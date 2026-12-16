@@ -3,7 +3,7 @@
 // AND output buffers; the PVRSRV error is one u32 field of the output, its place depends on the call,
 // see tools/bridgedec.py), PTR lines with 256 bytes behind each user pointer in a bridge input, mmap/munmap of
 // tracked fds, close, poll/ppoll (sync fd waits), dup. At submit 137.4 it dumps every readable
-// renderD/dmabuf mapping to $PVRDUMP (records: u64 addr, u64 size, data; max 4 MiB each).
+// renderD/dmabuf mapping to $PVRDUMP (also at compute submit 129.8) (records: u64 addr, u64 size, data; max 4 MiB each).
 // It never issues an ioctl of its own; it only forwards the caller's.
 #define _GNU_SOURCE
 #include <errno.h>
@@ -34,6 +34,7 @@ static int hex(char *b, int n, int cap, const void *p, uint32_t len) {
 static uint64_t ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 static void ptrs(const struct pvr_cmd *c, char *b, int cap) { // 256 bytes behind every u64 input field that is a readable user address
   for (uint32_t i = 0; i + 8 <= c->in_size; i += 4) { uint64_t q; memcpy(&q, (uint8_t *)c->in + i, 8); uint8_t m[256];
+    q &= 0x00ffffffffffffffull; // strip the heap pointer tag (top byte 0xb4 on this phone)
     if (q < 0x10000 || q >= 0x8000000000ull) continue;
     struct iovec l = {m, sizeof m}, r = {(void *)q, sizeof m}; if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != (ssize_t)sizeof m) continue;
     int n = snprintf(b, cap, "PTR %u.%u +%u 0x%lx ", c->group, c->func, i, (unsigned long)q); n = hex(b, n, cap, m, sizeof m); b[n++] = '\n'; out(b, n); }
@@ -92,7 +93,7 @@ int ioctl(int fd, int req, ...) {
   struct pvr_cmd c; int bridge = type == 'd' && nr == 0x40 && size == sizeof c;
   static char b[1 << 17]; int n;
   if (bridge) memcpy(&c, arg, sizeof c);
-  if (bridge && c.group == 137 && c.func == 4) { out("SUBMIT_DUMP\n", 12); dump(); }
+  if (bridge && ((c.group == 137 && c.func == 4) || (c.group == 129 && c.func == 8))) { out("SUBMIT_DUMP\n", 12); dump(); }
   n = snprintf(b, sizeof b, "%d %lu IOCTL fd=%d req=0x%08x", seq++, (unsigned long)ns(), fd, r);
   if (bridge) { n += snprintf(b + n, sizeof b - n, " BR %u.%u in=%u out=%u IN=", c.group, c.func, c.in_size, c.out_size); n = hex(b, n, sizeof b, (void *)c.in, c.in_size); }
   else if (size && arg && (r >> 30) & 1) { n += snprintf(b + n, sizeof b - n, " ARGW="); n = hex(b, n, sizeof b, arg, size); }
