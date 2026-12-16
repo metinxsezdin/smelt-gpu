@@ -1,11 +1,11 @@
 #!/bin/sh
 # Batch 3 capture: build, push, run on the phone, pull, analyse. Run from pvr/ on the computer with adb.
-# Needs: adb, python3, NDK (set NDK=/path/to/ndk if it is not in ~/Library/Android/sdk/ndk or C:/Android/sdk/ndk).
+# Needs: adb, python3, NDK (set NDK=/path/to/ndk if it is not in ~/Library/Android/sdk/ndk, ~/Android/sdk/ndk or C:/Android/sdk/ndk).
 # On Windows run it from Git Bash.
 set -e
 cd "$(dirname "$0")"
 export MSYS_NO_PATHCONV=1   # Git Bash on Windows: do not rewrite /data/... paths
-NDK=${NDK:-$(ls -d ~/Library/Android/sdk/ndk/* C:/Android/sdk/ndk/* 2>/dev/null | tail -1)}
+NDK=${NDK:-$(ls -d ~/Library/Android/sdk/ndk/* ~/Android/sdk/ndk/* C:/Android/sdk/ndk/* 2>/dev/null | tail -1)}
 B=$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin | head -1)
 CC=$B/aarch64-linux-android33-clang; [ -f "$CC" ] || CC=$CC.cmd
 export GLSLC=${GLSLC:-$(ls "$NDK"/shader-tools/*/glslc* | head -1)}
