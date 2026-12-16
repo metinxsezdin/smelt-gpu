@@ -1,5 +1,5 @@
 import struct,glob,os,re,collections
-D="C:/Android/work/pvr/"; pre=bytes.fromhex("f04200500dadd001980c0c04"); C={}
+from paths import D; pre=bytes.fromhex("f04200500dadd001980c0c04"); C={}
 for p in glob.glob(D+"out2/*.bin"):
     b=open(p,"rb").read();q=0;h=None
     while q<len(b) and h is None:

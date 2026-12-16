@@ -2,3 +2,7 @@
 *.so
 *.bin
 *.spv
+__pycache__/
+pvr/build/
+pvr/spv3/
+pvr/out3/

@@ -1,5 +1,5 @@
-import sys,subprocess,glob,concurrent.futures as cf
-out=sys.argv[1]; G=glob.glob("C:/Android/sdk/ndk/29.0.13846066/shader-tools/windows-x86_64/glslc.exe")[0]; S={}
+import os,paths,sys,subprocess,glob,concurrent.futures as cf
+out=sys.argv[1]; G=paths.glslc(); os.makedirs(out,exist_ok=True); S={}
 E={"sub":"r{i}-r{j}","shl":"r{i}<<(r{j}&31u)","and":"r{i}&r{j}","mul":"r{i}*r{j}"}
 for op,e in E.items():
     for i in range(8):

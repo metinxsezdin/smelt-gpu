@@ -1,5 +1,5 @@
-import sys,subprocess,glob,concurrent.futures as cf
-out=sys.argv[1]; G=glob.glob("C:/Android/sdk/ndk/29.0.13846066/shader-tools/windows-x86_64/glslc.exe")[0]
+import os,paths,sys,subprocess,glob,concurrent.futures as cf
+out=sys.argv[1]; G=paths.glslc(); os.makedirs(out,exist_ok=True)
 S={}
 for s in range(32): S[f"shl{s}"]=f"x<<{s}"; S[f"shr{s}"]=f"x>>{s}"; S[f"asr{s}"]=f"uint(int(x)>>{s})"
 for k in range(256): S[f"addk{k}"]=f"x+{k}u"
