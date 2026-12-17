@@ -256,3 +256,20 @@ sha256 634ce200...e1d0. cap22: 52/52 PASS (40 fit + 12 blind), `pvr/sh/gencap22.
   into the push matrix adds `33646180 1790a541 840c0eb8` and `6003f10a 80100200` (indexed shared read, not decoded).
 - Open for a full encoder: the fields of the 0x4a conversion groups and the 0x78/0xa0 integer groups, and where the
   second UBO's offset sits (DMA data words, not compared yet).
+
+## 11. Batch ci40 (2026-12-17 18:50-18:52, vendor captures, own GLSL only)
+
+29 fit + 10 blind, all pictures PASS, no fault, iOS off. Generator `pvr/sh/genint.py` (captri6), pred sha256 e8c947ce...c55b,
+rules frozen after the fit part in `pvr/sh/ci40-rules.txt` (sha256 73720297...67bf, commit 0035442) before the blind part ran.
+- S0..S(4n-2) = one 4-word record per uniform buffer in binding order {address lo, address hi, size in bytes, 0}, DMA'd
+  from 0x8000020c00 (4n-1 words, dst S0). Then one DMA per buffer over the used byte range (gaps included), src = base +
+  first used offset, ctrl = last << 31 | 1 << 28 | dst << 13 | words. The shader's literals come in a separate DMA from
+  0x8000376100 / 377100. Blind: xu_soy OK; xu_two48 FAIL only because my prediction forgot that u.m is also read
+  (UBO1 range is 17 words from 0, UBO2 src 00372038 2 words, as the rule says).
+- Integer groups seen: add immediate (low byte f0/b0, e.g. add1 `18000cf0 81b02020`, add8 `18030cb0 81b02030`), add two
+  registers (`000208b0 01b02020 040c0898 ...`), multiply (`18112cb0 83312004`; 5 and 7 take another form), shl k = mul 2^k,
+  shift/and/or/xor/bitfieldExtract are 0x78 groups (shr1 `0089a278 2fb42858 9a209640`; amount 1/2/3 in bits 13 and 29),
+  uint -> float a 0x4a group. The immediates of add, mul, and, shr >= 4 are not decoded: none is a plain binary field.
+- Blind 5/10: OK xi_shl3 (byte for byte), xi_add3, xi_and3, xi_addz, xu_soy; FAIL xi_shr4 (not the shr5 form),
+  xi_mul7 (2 words, not the mul5 literal form), xi_xor9 (other bits), xi_bfe2 (the compiler used an and/shift group),
+  xu_two48 (see above).
