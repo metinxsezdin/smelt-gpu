@@ -349,3 +349,9 @@ Texture: one mip level (captri has no mip upload), so LOD = 0 and the LOD source
   U * 0 + uv = uv exactly for finite U. 16 scaled axes use 2 magnitudes in +- pairs; the 4 weights are distinct.
 - Open: which groups write shared 0x1f/0x21/0x25 (the ALU D field is 3 bits, 0-7, everywhere; the `..b8` groups'
   destinations are not decoded), the B extension, the main program's description.
+- **Why A and B differ (corrected):** not abs-value merging. Each variant has exactly one k the vendor does not put in
+  the literal block: A's +0.025 (A also has -0.025, kept), B's +0.1 (B has no -0.1). So +0.025 and +0.1 are read from
+  the hardware constant table [inference: the only dropped value, positive, in both]; their mul group has another form
+  (B group 10 `14d007ef 85400949` vs the literal form `14d007ed 85400148`). Neither A nor B is an all-literal template:
+  each has one group with a table read, at a different slot. Literal 0 for an axis: U * 0 + uv = uv for finite U,
+  except uv = -0 becomes +0 (harmless for sampling).
