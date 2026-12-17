@@ -118,7 +118,7 @@ i.e. exactly the fragment negate A / negate C. The predictions were written with
   `0838`/`0828`): A = i, C = j, dst 0; condition bits **lt 44+48+49, le 44+49, gt 49, eq 48, ne none** (bit 45 always set
   in fcmp). Select group: dst = m, **A = r_l (false), C = r_k (true)**. b2f `a<b ? 1.0 : 0.0` is one add-form group with
   bits 17, 44, 48, 49 set and 53 clear (the lt condition bits; min/max set 53) [meas, 2 groups]. Training compare 3/3, select 2/3 (no 3-word
-  template); **held-out 0/2**: fsel_17540 is an 8-group form, fsel_60175's compare is 3 words (no training template)
+  template); **held-out 0/2**: fsel_17540 is an 8-group form, fsel_60175's compare is 3 words (correction, FLOW-NOTES 1: a 3-word training compare exists in fsel_12407 but the 2-group filter dropped it; it would still differ in word 2 and bit 54)
   and its select differs in bit 41 (varies with the row, undecoded, not guessed). Integer compares (icmp ult/slt) use a
   different 3-word group; ult vs slt differ in 2 bits. Not decoded.
 - **fsat, ffloor, ffract, fmix** [meas]: fsat/ffloor are convert-form groups (A = 0, C = source, bit 17); ffract has op

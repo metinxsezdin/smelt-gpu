@@ -21,7 +21,23 @@ field to read for an if without an else. The only control-flow candidates are 4-
 `04000080` (br_st1 g7, br_st3 g8, br_else4 g6). Body groups carry word 2 bit 90 (`0c84` vs `0c80`) in br_else4, a
 then/else predication candidate. None of this is decoded.
 
-## 4. Open (the planned batch flt2 was not run)
+## 4. Batch flt2 (prepared offline 2026-12-17; NOT RUN: PHONE-STOP created 05:53 by another agent)
 Planned: a one-bit-per-run register sweep of select on a 2-group row (m=1 kept as a form probe only), u32/i32/f32
 conditions, constant operands, fsat/floor/fract/mix, if/else with then and else lengths varied separately, nested if,
 early return, and fragment if/else on a push constant and on a varying, with at least 15 blind runs.
+
+Prepared: `pvr/tools/flt2_gen.py SP/flt2` gives 78 shaders, all compiled with spirv-val and opcode checks, 0 failures:
+51 compute fit (`SP/flt2/fit`), 13 compute blind (`SP/flt2/blind`), 10 fragment fit (`SP/flt2/frag`) and 4 fragment
+blind (`SP/flt2/fblind`), so 17 blind in total. Each directory holds predictions.json plus its sha256, written before
+any capture.
+- Select: base row m=3 i=0 j=4 k=7 l=6, one register changed per run. m=1 rows are deliberate 8-group probes.
+- Conditions: f32 lt/le/gt/ge/eq/ne, u32 lt/le/gt/ge/eq, i32 lt/le/gt/ge.
+- Constants: f32 0.5, 3.0 and 7.0, u32 5 and 100000, and a select of a register against 1.0.
+- UI ops: sat, floor, fract and mix.
+- Branches: every body stores to memory, so the compiler cannot if-convert it. Then/else lengths are (2,0) (6,0)
+  (2,2) (6,2) (2,6) (10,2), plus nested if and early return.
+- Fragment: select and if/else on a push constant (`p.c.x>0`) and on gl_FragCoord.x. The condition is always true, so
+  the picture is exact (tol 1).
+Run: `OUT=SP/flt2/fit FRAG=SP/flt2/frag sh pvr/tools/flt2_capture.sh`, then the same with `blind`/`fblind`. The script
+is a copy of flt_capture.sh with its own phone folders, a 90-minute lock wait and PHONE-STOP on a reboot, timeout or
+adb loss. flow.py is not written yet: it needs the data.
