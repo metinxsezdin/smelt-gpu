@@ -533,28 +533,12 @@ pub fn pds_pointers(l: &Layout, p: &Programs) -> Vec<Placed> {
 /// Unmeasured tile counts and linear sizes are refused by `Desc::check` unless forced (then: nearest, Guess).
 pub fn usc_words(d: &Desc) -> Vec<BitPatch> {
     let p = &d.programs;
-    let (mut w, ok) = d.usc_tile_words();
-    let mut k = if ok { Measured } else { Guess };
+    // One rule for every size [SPM rule, crate::size::usc_spm_words]; proven = the size is accepted (blind-right
+    // or measured), no second table.
+    let k = if d.size_accepted() { Measured } else { Guess };
+    let c_name = if d.target.linear() { "USC word +0xc of a linear target" } else { "USC tile-count word (+0xc)" };
     let mut out = Vec::new();
-    let mut c_name = "USC tile-count word (+0xc)";
-    if d.target.linear() {
-        let (c, ok_c) = d.usc_linear_c();
-        w[3] = c;
-        c_name = "USC word +0xc of a linear target";
-        match d.usc_linear_words() {
-            Some(abc) => {
-                w[..3].copy_from_slice(&abc);
-                k = Measured;
-            }
-            None => k = Guess,
-        }
-        if !ok_c {
-            k = Guess;
-        }
-    }
-    // The words themselves: the SPM rule (equal to the tables wherever they were measured); `k` keeps the tables'
-    // verdict on whether this size is proven.
-    w = d.usc_words_rule();
+    let w = d.usc_words_rule();
     let names = ["USC tile-count word (+0)", "USC tile-count word (+4)", "USC tile-count word (+8)", c_name];
     for (i, v) in w.into_iter().enumerate() {
         out.push(BitPatch { va: p.usc_tile_words + 4 * i as u64, mask: !0, value: v, src: Src { kind: k, name: names[i] } });

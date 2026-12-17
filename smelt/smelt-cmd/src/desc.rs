@@ -380,6 +380,17 @@ impl Desc {
         }
     }
 
+    /// Whether the USC words of this size are proven: an accepted optimal size (blind-right or measured), a measured
+    /// tile count, or a captured linear size. The words themselves always come from `usc_words_rule`.
+    pub fn size_accepted(&self) -> bool {
+        let (w, h) = (self.width(), self.height());
+        if self.target.linear() {
+            self.usc_linear_words().is_some() && self.usc_linear_c().1
+        } else {
+            crate::size::OPTIMAL_CAPTURED.contains(&(w, h)) || self.usc_tile_words().1
+        }
+    }
+
     pub fn check(&self) -> Result<(), Error> {
         let (w, h) = (self.width(), self.height());
         if w == 0 || h == 0 || w > 4096 || h > 4096 {
@@ -422,5 +433,20 @@ mod linear_c_tests {
         let ok = |w, h| Desc::new(Target { width: w, height: h, tiling: Tiling::Linear, format: Format::Rgba8 }).usc_linear_c().1;
         assert!(ok(32, 32) && ok(64, 64) && ok(64, 32) && ok(100, 36));
         assert!(ok(96, 48) && ok(128, 128) && ok(256, 32) && ok(1080, 2410) && !ok(4096, 4096) && !ok(4096, 64));
+    }
+}
+
+#[cfg(test)]
+mod accepted_tests {
+    use super::*;
+
+    #[test]
+    fn accepted_optimal_sizes_pass_check_with_rule_words() {
+        for &(w, h) in &crate::size::OPTIMAL_CAPTURED {
+            let t = Target { width: w, height: h, tiling: Tiling::Optimal, format: Format::Rgba8 };
+            let d = Desc::new(t);
+            assert!(d.size_accepted(), "{w}x{h}");
+            d.check().unwrap_or_else(|e| panic!("{w}x{h}: {e:?}"));
+        }
     }
 }

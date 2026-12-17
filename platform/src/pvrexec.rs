@@ -270,6 +270,27 @@ impl Drop for HostRegion {
 }
 
 /// Why a list was not run, or how its run ended. Every refusal is decided before the first bridge call.
+/// Own-run limits until the partial-render store program is built and checked (ATTACH-NOTES 16).
+pub const MAX_DRAWS_PER_PASS: usize = 64;
+pub const MAX_TRIANGLES_PER_PASS: u64 = 1000;
+pub const MAX_TARGET: (u64, u64) = (1080, 2410);
+
+/// The ATTACH-NOTES 16 limit. `fullscreen` = draws in the pass that cover the whole target.
+pub fn pass_limit(draws: usize, triangles: u64, width: u64, height: u64, fullscreen: usize) -> Result<(), ExecError> {
+    let why = if draws > MAX_DRAWS_PER_PASS {
+        format!("{draws} draws in one pass (at most {MAX_DRAWS_PER_PASS})")
+    } else if triangles > MAX_TRIANGLES_PER_PASS {
+        format!("{triangles} triangles in one pass (at most {MAX_TRIANGLES_PER_PASS})")
+    } else if fullscreen > 1 {
+        format!("{fullscreen} full-screen draws in one pass (or of unknown extent; repeated full-screen draws refused)")
+    } else if width > MAX_TARGET.0 || height > MAX_TARGET.1 {
+        format!("target {width}x{height} (at most {}x{})", MAX_TARGET.0, MAX_TARGET.1)
+    } else {
+        return Ok(());
+    };
+    Err(ExecError::PassLimit(why))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExecError {
     /// The list has no render pass, more than one, or something besides it (blit, compute).
@@ -278,6 +299,9 @@ pub enum ExecError {
     Translate(Missing),
     /// A load action other than Clear.
     LoadAction(u64),
+    /// Over the own-run limit until the partial-render store program is built and checked (ATTACH-NOTES 16):
+    /// at most 64 draws and 1,000 triangles per pass, no repeated full-screen draws, targets up to 1080x2410.
+    PassLimit(String),
     /// No draw, or more than one draw call in the pass.
     DrawCount(usize),
     /// Not a triangle list, or a vertex count that is not 3N (N >= 1).
@@ -323,6 +347,7 @@ impl ExecError {
             ExecError::Kmd(_) => "Kmd",
             ExecError::Hang { .. } => "Hang",
             ExecError::Hung => "Hung",
+            ExecError::PassLimit(_) => "PassLimit",
         }
     }
     /// The NSError the command buffer ends with: domain SmeltPvrExecutor, code 10 + variant, description
@@ -344,6 +369,7 @@ impl ExecError {
             ExecError::Kmd(_) => 12,
             ExecError::Hang { .. } => 13,
             ExecError::Hung => 14,
+            ExecError::PassLimit(_) => 15,
         };
         NsErrorText { domain: "SmeltPvrExecutor".into(), code, description: format!("{}: {self:?}", self.name()) }
     }
@@ -408,6 +434,25 @@ impl PvrExecutor {
     }
 
     /// The Desc a list becomes, or why it is refused. Touches no file and no device.
+    /// Whether a draw may cover the whole target: its clip-space x/y span [-1, 1] on both axes, or its positions
+    /// cannot be read (unknown vertex function or short buffer), which counts as full-screen to stay safe.
+    fn covers_target(&self, dr: &crate::translate::DrawDesc) -> bool {
+        let Some(pair) = self.shaders.0.iter().find(|k| k.vertex == dr.vertex_fn) else { return true };
+        let Some(vb) = dr.vertex_buffers.iter().find(|b| b.0 == pair.positions_index) else { return true };
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for v in dr.start..dr.start + dr.count {
+            let at = (pair.positions_offset + v * pair.positions_stride) as usize;
+            let Some(b) = vb.1.get(at..at + 8) else { return true };
+            for k in 0..2 {
+                let x = f32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+                if !x.is_finite() { return true; }
+                lo[k] = lo[k].min(x);
+                hi[k] = hi[k].max(x);
+            }
+        }
+        (0..2).all(|k| lo[k] <= -1.0 && hi[k] >= 1.0)
+    }
+
     pub fn plan(&self, list: &CommandList) -> Result<(Desc, crate::objects::PvrTexture, Fragment), ExecError> {
         let report = translate::translate(list);
         let f = &report.frame;
@@ -421,6 +466,9 @@ impl PvrExecutor {
         if p.load != LOAD_CLEAR {
             return Err(ExecError::LoadAction(p.load));
         }
+        let tris: u64 = p.draws.iter().map(|d| d.count / 3).sum();
+        let full = p.draws.iter().filter(|d| self.covers_target(d)).count();
+        pass_limit(p.draws.len(), tris, p.target.width, p.target.height, full)?;
         if p.draws.len() != 1 {
             return Err(ExecError::DrawCount(p.draws.len()));
         }
@@ -499,6 +547,8 @@ impl PvrExecutor {
     }
 
     fn run_desc(&self, d: &Desc, tex: &crate::objects::PvrTexture, frag: &Fragment, state: &mut State) -> Result<Timing, ExecError> {
+        let tris: u64 = d.draws.iter().map(|x| x.vertices as u64 / 3).sum();
+        pass_limit(d.draws.len(), tris, d.width() as u64, d.height() as u64, 0)?;
         let mut snap = Snapshot::load_tri(&self.data_dir).map_err(ExecError::VendorData)?;
         let base = Layout::vendor(&Target::new(32, 32));
         if !snap.is_baseline32() || !snap.bufs.iter().any(|b| b.va == base.consts) || snap.bufs.len() != 31 {
@@ -651,4 +701,18 @@ pub fn band_corners(pos: &[[f32; 2]]) -> Result<[[f32; 2]; 3], ExecError> {
         }
     }
     Ok(corners)
+}
+
+#[cfg(test)]
+mod pass_limit_tests {
+    use super::*;
+
+    #[test]
+    fn attach_notes_16_limit_refuses_by_name() {
+        assert!(pass_limit(1, 1, 1080, 2410, 1).is_ok());
+        assert!(pass_limit(64, 1000, 780, 1740, 1).is_ok());
+        for (d, t, w, h, f) in [(65, 1, 32, 32, 0), (1, 1001, 32, 32, 0), (2, 2, 32, 32, 2), (1, 1, 1081, 32, 0), (1, 1, 32, 2411, 0)] {
+            assert!(matches!(pass_limit(d, t, w, h, f), Err(ExecError::PassLimit(_))), "{d} {t} {w}x{h} {f}");
+        }
+    }
 }

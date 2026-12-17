@@ -486,7 +486,9 @@ fn refusals_are_named_and_send_nothing() {
         ("Shader", Pass { vertex_fn: "v_unknown", ..Default::default() }),
         ("MissingData", Pass { positions: TRI[..4].to_vec(), ..Default::default() }),
         ("Geometry", Pass { positions: skewed, draws: vec![(3, 0, 6)], ..Default::default() }),
-        ("Target", Pass { side: 4096, ..Default::default() }), // linear 4096x4096: padded size never measured
+        ("PassLimit", Pass { side: 4096, ..Default::default() }), // over 1080x2410 (ATTACH-NOTES 16)
+        ("PassLimit", Pass { draws: vec![(3, 0, 3); 65], ..Default::default() }), // over 64 draws
+        ("Target", Pass { side: 1000, ..Default::default() }), // linear 1000x1000: size never captured
         ("Translate", Pass { viewport: Some([0.0, 0.0, 16.0, 16.0, 0.0, 1.0]), ..Default::default() }),
         ("Shader", Pass { frag: "b22", ..Default::default() }), // dot: needs the splat convert, refused by the compiler
         ("Shader", Pass { frag: "t_unfused", ..Default::default() }), // c*k1+k2 without fma: needs a temporary, refused
