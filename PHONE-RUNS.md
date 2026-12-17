@@ -70,3 +70,11 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 
 | RT own textured draw (rawtex) PREPARED, NOT RUN (2026-12-17: PHONE-STOP present, own submits on hold) | `pvr/rawtex.c`, inputs `python3 pvr/tools/mkrawtex.py SP/mkown/lin SP/cap6/out/k02_linhost.va.ta3d SP/rawtex/k02rep` and `--sets`; plan TEXTURE-NOTES 13.3; vendor base captures `SP/cap9base` (k02L, pmlin, pmlinL; predictions in plan.txt) | 5 own + 3 vendor | own: needs the hold lifted | off | our raw submit, texture-state reservation 6.31/6.33 | textured triangle with our image/sampler words, address mode | none |
 | DR own draws (mkdraws) PREPARED, NOT RUN (2026-12-17: own submits on hold by the coordinator) | `python3 pvr/tools/mkdraws.py SP/gfxown/w3 SP/draws all-sets`, check `mkdraws.py check SP/cap4/out` (fit 389/389, held-out 722/722), dry loads `SP/draws/dry.txt`; plan and pictures pvr/DRAWS-NOTES.md 3 | 7 own (control mkown/lin, d2, d4, i16, i32f, sc, all) | needs the hold lifted | off | our raw submit, several draws, index records, per-draw scissor [guess form] | pictures per pixel in SP/draws/*/expect.txt | none |
+
+### Changed rules (user, 2026-12-17, after the 05:42 and 05:53 stops; these replace the stop line above)
+- Vendor-driver captures: a wrong picture or failed check is recorded as data and does NOT stop the batch or create PHONE-STOP.
+  They stop on: device lost, GPU error or fault, hang or timeout, uptime going backwards, adb loss, iOS on.
+- Our own submits: stop on a fence slower than 5 ms measured from AFTER the submit/kick call returns, or more than 20 ms in total
+  including the submit call, or an unexpected picture, GPU error or fault, uptime going backwards, iOS on. Real hangs measured 55-70 ms.
+- A stop means: create PHONE-STOP with the reason, release the lock, run nothing more. Only the user clears it.
+- No pkill, killall or kill by name or pattern on the Mac or the phone; only exact PIDs you started and saved.
