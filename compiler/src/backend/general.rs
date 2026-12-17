@@ -68,7 +68,8 @@ pub struct Group {
 #[derive(Clone, Debug, PartialEq)]
 pub enum VertexOut {
     /// Read temp t (output group bits 16-17 = t + 1, T1) right after the group that wrote it.
-    Temp { group: usize, t: u8 },
+    /// Read register `reg` of output temp file `t` (output group bits 16-17 = t + 1, source field = reg) right after `group`.
+    Temp { group: usize, t: u8, reg: u8 },
     /// A plain move (vertex.rs): attribute or shared register.
     Move(Kind, u8),
 }
@@ -244,19 +245,29 @@ impl<'a> Fx<'a> {
             Op::Bin(BinOp::FMul, x, y) => n(GOp::FMul, vec![(x, false), (y, false)]),
             Op::Bin(o @ (BinOp::FAdd | BinOp::FSub), x, y) => {
                 let neg_y = o == BinOp::FSub;
-                // contraction, only when the product is exact for normal results
+                // contraction only when it is exact for EVERY input (no fast-math flags in the IR): k = +-2^n with
+                // |k| <= 1 (x*k never overflows and is exact unless subnormal) and the addend a constant |c| >= 2^-100:
+                // a subnormal product is then below 1/8 ulp of c, so fused and unfused both give c; otherwise the
+                // product is exact and one rounding equals two. (Overflow with |k| > 1 and a small addend are not exact.)
+                let big_const = |w: V| match self.op(w) {
+                    Op::Const(c) => c[0].is_some_and(|b| {
+                        let f = f32::from_bits(b).abs();
+                        f.is_finite() && f >= 2f32.powi(-100)
+                    }),
+                    _ => false,
+                };
                 for (m, other, neg_m, neg_o) in [(x, y, false, neg_y), (y, x, neg_y, false)] {
                     if let Op::Bin(BinOp::FMul, p, q) = *self.op(m) {
                         if self.uses[m as usize] != 1 {
                             continue;
                         }
                         let k = |w: V| match self.op(w) {
-                            Op::Const(c) => c[0].filter(|&b| pow2(b)),
+                            Op::Const(c) => c[0].filter(|&b| pow2(b) && f32::from_bits(b).abs() <= 1.0),
                             _ => None,
                         };
-                        if k(p).is_some() || k(q).is_some() {
+                        if (k(p).is_some() || k(q).is_some()) && big_const(other) {
                             self.p.notes.push(format!(
-                                "v{v}: fmul by +-2^n then fadd -> fma (exact unless the product is subnormal or overflows)"
+                                "v{v}: fmul by +-2^n (|k| <= 1) then fadd of a constant >= 2^-100 -> fma (exact for every input)"
                             ));
                             return n(GOp::FFma, vec![(p, neg_m), (q, false), (other, neg_o)]);
                         }
@@ -507,6 +518,32 @@ impl<'a> Fx<'a> {
         {
             return Err(refuse("buffer store in a vertex program"));
         }
+        // uses of every value by the outputs (for freeing a kept value)
+        let mut left: BTreeMap<V, usize> = BTreeMap::new();
+        for (_, _, v) in &outs {
+            if let Op::Bin(_, x, y) | Op::Fma(x, y, _) = self.op(*v).clone() {
+                for z in [x, y] {
+                    *left.entry(z).or_default() += 1;
+                }
+            }
+            if let Op::Fma(_, _, z) = self.op(*v).clone() {
+                *left.entry(z).or_default() += 1;
+            }
+        }
+        // attribute registers R4/R5 that no input of the function uses may hold an ALU result (bit 24)
+        let Target::Vertex { attrs, .. } = self.t else { unreachable!() };
+        let used: Vec<u8> = self
+            .f
+            .insts
+            .iter()
+            .filter_map(|i| match &i.op {
+                Op::Input { input: Input::VertexAttr { location }, comp } => attrs.iter().find(|(k, _)| *k == (*location, *comp)).map(|x| x.1),
+                _ => None,
+            })
+            .collect();
+        let mut free_r: Vec<u8> = [4u8, 5].into_iter().filter(|r| !used.contains(r)).collect();
+        let mut free_i: Vec<u8> = vec![0, 1];
+        let mut kept: BTreeMap<V, Opd> = BTreeMap::new();
         for (o, comp, v) in outs {
             if let Some((op, neg)) = self.leaf(v)? {
                 let src = match (op, neg) {
@@ -515,30 +552,71 @@ impl<'a> Fx<'a> {
                         let b = if neg { b ^ 0x8000_0000 } else { b };
                         VertexOut::Move(Kind::Shared, self.literal(b)?)
                     }
-                    _ => return Err(refuse(
-                        "negated attribute/uniform moved to an output: no proven move with negate",
-                    )),
+                    _ => return Err(refuse("negated attribute/uniform moved to an output: no proven move with negate")),
                 };
                 self.p.vertex_outputs.push(((o, comp), src));
                 continue;
             }
             let n = self.norm(v)?;
-            let srcs = self.operands(&n)?;
-            if srcs.iter().any(|(o, _)| matches!(o, Opd::V(_))) {
-                return Err(refuse(format!(
-                    "v{v}: vertex ALU group reading another group's result: captured only through forwarding (TARGET4-NOTES 8.1), not used"
-                )));
+            let mut srcs = self.operands(&n)?;
+            for s in srcs.iter_mut() {
+                let Opd::V(x) = s.0 else { continue };
+                if let Some(k) = kept.get(&x) {
+                    s.0 = *k;
+                    continue;
+                }
+                // keep x in R4/R5 (dead attribute registers) or I0/I1: one group of leaf operands
+                let xn = self.norm(x)?;
+                let xs = self.operands(&xn)?;
+                if xs.iter().any(|(o, _)| matches!(o, Opd::V(_))) {
+                    return Err(refuse(format!("v{x}: a kept vertex value computed from another kept value: not seen (only one level)")));
+                }
+                let mut placed = None;
+                for (dst, pool) in [(Dst::Reg(0), &mut free_r), (Dst::Internal(0), &mut free_i)] {
+                    let Some(&r) = pool.first() else { continue };
+                    let dm = match dst {
+                        Dst::Reg(_) => Dst::Reg(1 << r),
+                        _ => Dst::Internal(1 << r),
+                    };
+                    if let Some(p) = legal::pick(Stage::Vertex, xn.op, &xs, dm) {
+                        self.p.groups.push(emit(p.form, p.regs, r)?);
+                        pool.remove(0);
+                        placed = Some(match dst {
+                            Dst::Reg(_) => Opd::Reg(Kind::Attr, r),
+                            _ => Opd::Reg(Kind::Temp, r),
+                        });
+                        break;
+                    }
+                }
+                let k = placed.ok_or_else(|| refuse(format!("v{x}: no free R4/R5/I0/I1 with a proven writer form for it (only mul S*R is seen)")))?;
+                kept.insert(x, k);
+                s.0 = k;
             }
-            let p = self.select(v, n.op, srcs, Dst::Temp(1 << t))?;
-            self.p.groups.push(emit(p.form, p.regs, t)?);
-            self.p.vertex_outputs.push((
-                (o, comp),
-                VertexOut::Temp {
-                    group: self.p.groups.len() - 1,
-                    t,
-                },
-            ));
-            t ^= 1; // the vendor alternates t0/t1 (P1, cap18); each temp is read by the output group right after
+            // the group into an output temp: alternate t0/t1 as the vendor does, D as the form allows
+            let p = self.select(v, n.op, srcs.clone(), Dst::Temp(0xffff))?;
+            let Dst::Temp(m) = p.form.dst else { unreachable!() };
+            let d = (0..16u8).filter(|d| (m >> d) & 1 == 1).min_by_key(|d| (d >> 3 != t) as u8).unwrap();
+            self.p.groups.push(emit(p.form, p.regs, d)?);
+            self.p.vertex_outputs.push(((o, comp), VertexOut::Temp { group: self.p.groups.len() - 1, t: d >> 3, reg: d & 7 }));
+            t = (d >> 3) ^ 1;
+            // free kept values with no uses left
+            for (x, _) in srcs.iter().filter_map(|(o, _)| Some(*o)).zip(0..) {
+                let _ = x;
+            }
+            for &(x, _) in &n.srcs {
+                if let Some(c) = left.get_mut(&x) {
+                    *c -= 1;
+                    if *c == 0 {
+                        if let Some(k) = kept.remove(&x) {
+                            match k {
+                                Opd::Reg(Kind::Attr, r) => free_r.push(r),
+                                Opd::Reg(Kind::Temp, r) => free_i.push(r),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(self.p)
     }
@@ -559,6 +637,7 @@ fn dst_name(d: Dst) -> &'static str {
         Dst::ByteKeep(_) => "a pixel byte + half",
         Dst::Temp(_) => "a temporary",
         Dst::Reg(_) => "a register",
+        Dst::Internal(_) => "an internal register",
         Dst::None => "nothing",
     }
 }

@@ -8,9 +8,9 @@
 //!   unspecified; the GPU's choice is not measured).
 //! - a constant with no proven form in that slot -> a shared register holding it (a literal the driver puts in the
 //!   DMA'd block, as vertex.rs does for vertex literals from S2): exact, costs one shared register.
-//! - `x * k + y` (an fmul with one use, then an fadd/fsub) -> `fma(x, k, y)` only when k = +-2^n: the product is then
-//!   exact, so one rounding equals two, EXCEPT when x*k is subnormal (or overflows): then the separate multiply rounds
-//!   (or flushes, if the GPU flushes denormals: not measured) and the fma does not. No other contraction is done.
+//! - `x * k + c` (an fmul with one use, then an fadd/fsub) -> `fma(x, k, c)` only when k = +-2^n with |k| <= 1 and c
+//!   is a constant with |c| >= 2^-100: exact for every input (a normal product is exact; a subnormal one is below
+//!   1/8 ulp of c, so both forms give c). |k| > 1 (overflow) or a computed/small addend: not contracted.
 //! - `fma(x, k, y)` -> `x * k` then `+ y` (the split) under the same condition. No proven form lets a float add read a
 //!   computed value today (fragment: only fma C and moves read the temporary; vertex: only forwarding), so the split
 //!   is never chosen; `split_is_exact` is the rule a later form can use.

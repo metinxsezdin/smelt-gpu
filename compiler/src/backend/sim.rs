@@ -27,6 +27,8 @@ pub struct State {
     pub attr: Vec<u32>,
     /// Temporaries: fragment f32 temporary = 0; vertex t0/t1; kernel t = 0, Rn = n.
     pub temp: Vec<u32>,
+    /// Vertex internal registers I0/I1 (written with bits 8+18, read with A bit 30 / B bit 34 / C bits 35-36).
+    pub internal: Vec<u32>,
     /// Pixel bytes as the f32 values converted (before the unorm8 conversion).
     pub bytes: [Option<u32>; 4],
     pub packed: bool,
@@ -49,6 +51,9 @@ fn src(f: &Form, i: usize, r: Option<u8>, s: &State) -> Result<u32, String> {
         Kind::Temp => {
             if let super::catalogue::Enc::FragMovT { half: Some(_), .. } = f.enc {
                 return Err(format!("{}: f16 half reads are not modelled", f.id));
+            }
+            if f.stage == Stage::Vertex {
+                return rd(&s.internal, "internal");
             }
             rd(&s.temp, "temporary")
         }
@@ -97,6 +102,18 @@ fn exec(f: &Form, r: Regs, d: u8, s: &mut State) -> Result<(), String> {
             if s.packed || s.bytes[d as usize].replace(res).is_some() {
                 return Err(format!("byte {d} written twice or after G4"));
             }
+        }
+        Dst::Reg(_) if f.stage == Stage::Vertex => {
+            if s.attr.len() <= d as usize {
+                s.attr.resize(d as usize + 1, 0);
+            }
+            s.attr[d as usize] = res;
+        }
+        Dst::Internal(_) => {
+            if s.internal.len() <= d as usize {
+                s.internal.resize(d as usize + 1, 0);
+            }
+            s.internal[d as usize] = res;
         }
         Dst::Temp(_) | Dst::Reg(_) => {
             if s.temp.len() <= d as usize {

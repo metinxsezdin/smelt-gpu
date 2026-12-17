@@ -91,8 +91,10 @@ pub enum Dst {
     ByteKeep(u64),
     /// A temporary register (fragment: the f32 temporary = 0; vertex: temp t = bit 41).
     Temp(u64),
-    /// Kernel register (0 = t, n = Rn).
+    /// Kernel register (0 = t, n = Rn); vertex: an attribute register R n overwritten by an ALU result (bit 24).
     Reg(u64),
+    /// Vertex internal register I n (bits 8+18, n = bit 4): survives until overwritten (BACKEND-NOTES, vertex temporaries).
+    Internal(u64),
 }
 
 /// How the bits of a group are made from the operands.
@@ -181,7 +183,11 @@ pub const V_A: [u32; 5] = [6, 12, 20, 19, 29];
 pub const V_B: [u32; 5] = [22, 32, 38, 40, 50];
 pub const V_C: [u32; 3] = [14, 21, 25];
 /// Destination temp t of a vertex float group (T1: bit 41).
-pub const V_T: [u32; 1] = [41];
+/// Destination of a vertex group writing the output temp: d = 8 * t + D, D = bits 4, 16, 24 and t = bit 41
+/// (the output group reads register D of temp file t; 518/518 output reads).
+pub const V_T: [u32; 4] = [4, 16, 24, 41];
+/// Destination number D of a vertex group writing I[D] or R[D].
+pub const V_D: [u32; 3] = [4, 16, 24];
 
 // ---------------------------------------------------------------- kernel integer (ISA-NOTES, ISA-ALU-NOTES, ALUOWN)
 pub const K_DST: [u32; 4] = [19, 41, 53, 59];
@@ -505,6 +511,7 @@ fn dn(d: Dst) -> &'static str {
         Dst::ByteKeep(_) => "bytekeep",
         Dst::Temp(_) => "temp",
         Dst::Reg(_) => "reg",
+        Dst::Internal(_) => "internal",
     }
 }
 
@@ -698,7 +705,7 @@ fn vertex_rows(v: &mut Vec<Form>) {
             neg_c: nc,
             abs: false,
             // temp 0 is what every I1 template wrote; temp 1 (bit 41) is T1 [fit cap7, M1/P1 alternation]
-            dst: Dst::Temp(mask(0, 1)),
+            dst: Dst::Temp(1 | 1 << 8),
             proof,
             src,
             enc: Enc::Template {
@@ -708,6 +715,48 @@ fn vertex_rows(v: &mut Vec<Form>) {
                 c: fc,
                 dst: &V_T,
             },
+        });
+    }
+}
+
+/// Vertex groups that keep a value for later groups (no forwarding; BACKEND-NOTES "vertex temporaries").
+/// Limited to what was seen: writers into I0/I1 (bits 8+18) and R4/R5 (bit 24), readers of I through A bit 30,
+/// B bit 34, C bits 35/36, and of R4/R5 through A bit 11 / the plain C field. Templates are single cap8 x_t3/x_t4 groups.
+fn vertex_temp_rows(v: &mut Vec<Form>) {
+    use Kind::*;
+    let src = "cap8 x_t3/x_t4 templates; rule fit 20/20, held out 40/40 component values (emulator), blind 1 miss (C bank)";
+    let s = slot(Shared, mask(0, 31));
+    let rb = slot(Attr, mask(0, 7));
+    let r45 = slot(Attr, mask(4, 5));
+    let i01 = slot(Temp, mask(0, 1));
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(&str, Op, [Option<Slot>; 3], [u32; 3], Dst, &'static [u32])> = vec![
+        ("w_mul_SR_I", Op::FMul, [s, rb, None], [0x040407af, 0x80400048, 0], Dst::Internal(mask(0, 1)), &V_D),
+        ("w_mul_SR_R", Op::FMul, [s, rb, None], [0x054006ff, 0x80400048, 0], Dst::Reg(mask(4, 5)), &V_D),
+        ("x_add_RI_T", Op::FAdd, [r45, None, i01], [0x05902e6b, 0x80400818, 0], Dst::Temp(1 << 4), &V_T),
+        ("x_add_IR_T", Op::FAdd, [i01, None, r45], [0x4780e67f, 0x80400a00, 0], Dst::Temp(1 << 13), &V_T),
+        ("x_mul_RI_T", Op::FMul, [r45, i01, None], [0x05900ead, 0x80400a0c, 0], Dst::Temp(1 << 12), &V_T),
+    ];
+    for (id, op, slots, w, dst, dbits) in rows {
+        let mut words = vec![w[0], w[1]];
+        let fa: &'static [u32] = if slots[0].is_some() { &V_A } else { &[] };
+        let fb: &'static [u32] = if slots[1].is_some() { &V_B } else { &[] };
+        let fc: &'static [u32] = if slots[2].is_some() { &V_C } else { &[] };
+        for f in [fa, fb, fc, dbits] {
+            put(&mut words, f, 0);
+        }
+        v.push(Form {
+            id: format!("vert.{id}"),
+            stage: Stage::Vertex,
+            op,
+            slots,
+            neg_a: false,
+            neg_c: false,
+            abs: false,
+            dst,
+            proof: Proof::HeldOut,
+            src,
+            enc: Enc::Template { words, a: fa, b: fb, c: fc, dst: dbits },
         });
     }
 }
@@ -792,6 +841,7 @@ pub fn catalogue() -> &'static [Form] {
         let mut v = vec![];
         frag_rows(&mut v);
         vertex_rows(&mut v);
+        vertex_temp_rows(&mut v);
         kernel_rows(&mut v);
         v
     })
@@ -825,7 +875,7 @@ pub fn encode(f: &Form, r: Regs, d: u8) -> Option<Vec<u32>> {
     }
     let dm = match f.dst {
         Dst::None => 1,
-        Dst::Byte(m) | Dst::ByteKeep(m) | Dst::Temp(m) | Dst::Reg(m) => m,
+        Dst::Byte(m) | Dst::ByteKeep(m) | Dst::Temp(m) | Dst::Reg(m) | Dst::Internal(m) => m,
     };
     if !allowed(dm, d) {
         return None;
@@ -1013,7 +1063,7 @@ pub fn decode(stage: Stage, words: &[u32]) -> Option<(&'static Form, Regs, u8)> 
         }
         let dm = match f.dst {
             Dst::None => 1,
-            Dst::Byte(m) | Dst::ByteKeep(m) | Dst::Temp(m) | Dst::Reg(m) => m,
+            Dst::Byte(m) | Dst::ByteKeep(m) | Dst::Temp(m) | Dst::Reg(m) | Dst::Internal(m) => m,
         };
         for d in 0..64u8 {
             if (dm >> d) & 1 == 0 {

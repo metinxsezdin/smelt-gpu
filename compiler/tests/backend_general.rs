@@ -84,7 +84,7 @@ fn catalogue_round_trip() {
         };
         let dm = match f.dst {
             Dst::None => 1,
-            Dst::Byte(m) | Dst::ByteKeep(m) | Dst::Temp(m) | Dst::Reg(m) => m,
+            Dst::Byte(m) | Dst::ByteKeep(m) | Dst::Temp(m) | Dst::Reg(m) | Dst::Internal(m) => m,
         };
         for a in regs(0) {
             for b in regs(1) {
@@ -226,7 +226,7 @@ fn random_fragment_equals_ir() {
     for (k, n) in v.iter().take(12) {
         eprintln!("  refused {n:5}  {k}");
     }
-    assert!(ok > 200, "too few compiled");
+    assert!(ok > 150, "too few compiled");
 }
 
 // ---------------------------------------------------------------- random vertex groups
@@ -235,14 +235,21 @@ fn random_vertex_equals_ir() {
     let mut r = Rng(0x1234_5678_9abc_def1);
     let attrs: Vec<((u32, u8), u8)> = (0..8).map(|k| ((k / 4, (k % 4) as u8), k as u8)).collect();
     let t = Target::Vertex { attrs, uniform_base: 0, literal_base: 4 };
-    let (mut ok, mut groups, mut checks) = (0, 0, 0);
+    let (mut ok, mut groups, mut checks, mut kept) = (0, 0, 0, 0);
     let mut refused: BTreeMap<String, usize> = BTreeMap::new();
     for _ in 0..3000 {
         let mut b = B::new(IrStage::Vertex);
         let a: Vec<V> = (0..8).map(|k| b.op(Scalar::F32, Op::Input { input: Input::VertexAttr { location: k / 4 }, comp: (k % 4) as u8 })).collect();
         let u: Vec<V> = (0..4).map(|k| b.load(Scalar::F32, 4 * k)).collect();
-        let mut leaf = |b: &mut B, r: &mut Rng| match r.below(5) {
-            0 | 1 => a[r.below(8)],
+        let wide = r.below(2) == 0; // half the programs leave attribute location 1 (R4-R7) unused
+        // a product kept for later groups: u.k * attr, used by both outputs
+        let pk = {
+            let (x, y) = (u[r.below(4)], a[r.below(4)]);
+            b.op(Scalar::F32, Op::Bin(BinOp::FMul, x, y))
+        };
+        let mut leaf = |b: &mut B, r: &mut Rng| match r.below(6) {
+            5 => pk,
+            0 | 1 => a[r.below(if wide { 8 } else { 4 })],
             2 | 3 => u[r.below(4)],
             _ => b.fc(KPOOL[r.below(KPOOL.len())]),
         };
@@ -274,6 +281,7 @@ fn random_vertex_equals_ir() {
             }
         };
         ok += 1;
+        kept += p.groups.iter().any(|g| g.form.id.starts_with("vert.w_")) as usize;
         for _ in 0..8 {
             let av: Vec<u32> = (0..8).map(|_| r.float()).collect();
             let uv: Vec<u32> = (0..4).map(|_| r.float()).collect();
@@ -283,28 +291,36 @@ fn random_vertex_equals_ir() {
                 env.set(Input::VertexAttr { location: k }, &av[4 * k as usize..4 * k as usize + 4]);
             }
             let want = interp::run(&f, &env, None).unwrap();
-            let mut s = State { sh: vec![0; 32], attr: av.clone(), temp: vec![0; 2], ..Default::default() };
+            let mut s = State { sh: vec![0; 32], attr: av.clone(), temp: vec![0; 16], internal: vec![0; 2], ..Default::default() };
             s.sh[..4].copy_from_slice(&uv);
             for &(reg, bits) in &p.literals {
                 s.sh[reg as usize] = bits;
             }
-            // each group is followed by its output group, which reads the temp: run group by group
-            for ((o, c), src) in &p.vertex_outputs {
-                let got = match src {
-                    VertexOut::Temp { group, t } => {
-                        run(Stage::Vertex, &p.groups[*group].words, &mut s).unwrap();
-                        groups += 1;
-                        s.temp[*t as usize]
+            // groups in program order; each output temp is read right after its group (the output group)
+            let mut got: BTreeMap<usize, u32> = BTreeMap::new();
+            for (i, g) in p.groups.iter().enumerate() {
+                run(Stage::Vertex, &g.words, &mut s).unwrap_or_else(|e| panic!("{e}\n{f}\n{p:?}"));
+                groups += 1;
+                for (k, (_, src)) in p.vertex_outputs.iter().enumerate() {
+                    if let VertexOut::Temp { group, t, reg } = src {
+                        if *group == i {
+                            got.insert(k, s.temp[(8 * t + reg) as usize]);
+                        }
                     }
+                }
+            }
+            for (k, ((o, c), src)) in p.vertex_outputs.iter().enumerate() {
+                let g = match src {
+                    VertexOut::Temp { .. } => got[&k],
                     VertexOut::Move(Kind::Attr, r) => av[*r as usize],
                     VertexOut::Move(_, r) => s.sh[*r as usize],
                 };
-                assert!(same(want.outputs[&(o.clone(), *c)], got), "{f}\n{p:?}");
+                assert!(same(want.outputs[&(o.clone(), *c)], g), "{f}\n{p:?}");
                 checks += 1;
             }
         }
     }
-    eprintln!("vertex: {ok} of 3000 random 2-output programs compiled, {checks} values equal ({groups} group runs)");
+    eprintln!("vertex: {ok} of 3000 random 2-output programs compiled ({kept} keep a value for later groups), {checks} values equal ({groups} group runs)");
     let mut v: Vec<_> = refused.into_iter().collect();
     v.sort_by(|a, b| b.1.cmp(&a.1));
     for (k, n) in v.iter().take(10) {
@@ -394,15 +410,28 @@ fn legaliser_rules() {
     let c0 = b.op(Scalar::F32, Op::Bin(BinOp::FSub, u[0], h));
     let c1 = b.op(Scalar::F32, Op::Bin(BinOp::FMul, u[1], k));
     let c2 = b.op(Scalar::F32, Op::Bin(BinOp::FMul, u[2], h));
-    let c3 = b.op(Scalar::F32, Op::Bin(BinOp::FAdd, c2, u[3])); // contracted: fma(u2, 0.5, u3)
+    let q = b.fc(0.25);
+    let c3 = b.op(Scalar::F32, Op::Bin(BinOp::FAdd, c2, q)); // contracted: fma(u2, 0.5, 0.25), exact for every input
     for (c, v) in [c0, c1, c3, u[3]].into_iter().enumerate() {
         b.f.push(Ty::NONE, Op::Output { output: Output::Color { target: 0 }, comp: c as u8, val: v });
     }
     let p = compile(&b.f, &Target::Fragment { ao: 1, literal_base: 5, max_words: 64 }).unwrap();
     let ids: Vec<&str> = p.groups.iter().map(|g| g.form.id.as_str()).collect();
     eprintln!("{ids:?}\n{:?}\n{:?}", p.literals, p.notes);
-    assert_eq!(p.literals[0], (5, 0.1f32.to_bits())); // 0.5 in fma B next to S in C: no row, so a literal too
+    assert_eq!(p.literals, vec![(5, 0.1f32.to_bits())]);
     assert!(ids[0].contains("FAdd") && ids[0].contains("-C") && ids[2].contains("FFma"));
+    // not exact for every input, so not contracted (a48954cef083cbd35's cases): x*2 + y (overflow) and x*0.5 + y
+    for k in [2.0f32, 0.5] {
+        let mut b = B::new(IrStage::Fragment);
+        let u: Vec<V> = (0..4).map(|k| b.load(Scalar::F32, 4 * k)).collect();
+        let kk = b.fc(k);
+        let m = b.op(Scalar::F32, Op::Bin(BinOp::FMul, u[0], kk));
+        let a = b.op(Scalar::F32, Op::Bin(BinOp::FAdd, m, u[1]));
+        for c in 0..4u8 {
+            b.f.push(Ty::NONE, Op::Output { output: Output::Color { target: 0 }, comp: c, val: if c == 0 { a } else { u[c as usize] } });
+        }
+        assert!(compile(&b.f, &Target::Fragment { ao: 1, literal_base: 5, max_words: 64 }).is_err(), "x*{k}+y must not be contracted");
+    }
 }
 
 // ---------------------------------------------------------------- vendor captures
