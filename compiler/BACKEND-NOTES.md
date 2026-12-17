@@ -136,3 +136,12 @@ New rule: contract only when **|k| ≤ 1 and the addend is a constant with |c| �
 - a subnormal product is below 1/8 ulp of c, so both forms give c.
 
 Everything else stays unfused and is refused when no form exists. t_unfused (x·0.5 + 0.25) still compiles. The test checks that x·2 + y and x·0.5 + y are refused.
+
+## 16-bit refusals (census 2026-12-17, 135,490 binds)
+- Vertex "8/16-bit integer input" (19.5 %) was never memory: all of it is a ushort `vertex_id` (and, after it, a ushort
+  `instance_id`). Lowered now as the 32-bit id AND 0xffff (exact truncation; i16 values are kept zero-extended). Those
+  binds now stop at "builtin vertex_id in a vertex program: not decoded" (9.3 %) and vertex `air.dot` (9.1 %). The mask
+  has no captured vertex form yet; selection refuses it until one is proven, so no draw-layer id limit is needed.
+- Fragment half uniforms (7.4 %) and i16/u16 loads (3.3 %): iw20 proved the vertex form only (the shared DMA delivers
+  the half; f16 load group `04909fad 80404008`). No fragment capture exists, so both stay refused. Prepared, not run:
+  `pvr/sh/genfh16.py` (4 runs, 3 fit + 1 blind, same data as iw20).

@@ -592,7 +592,13 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         let pty = *params
             .get(i)
             .ok_or_else(|| Error::Invalid("parameter index".into()))?;
-        if cx.nbits(pty).is_some() {
+        // LOWERED: a 16-bit vertex_id / instance_id is the 32-bit id AND 0xffff (exact truncation, zero-extended
+        // like every i16 value).
+        let narrow_vid = matches!(
+            pb.role,
+            ParamRole::Builtin(Builtin::VertexId | Builtin::InstanceId)
+        ) && cx.nbits(pty) == Some(16);
+        if cx.nbits(pty).is_some() && !narrow_vid {
             return Err(unsup(
                 "8/16-bit integer input: its register layout is not measured",
             ));
@@ -654,13 +660,14 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     continue;
                 }
                 let ty = cx.our_ty(pty)?;
-                LV::Val(cx.f.push(
+                let v = cx.f.push(
                     ty,
                     Op::Input {
                         input: Input::Builtin(name.into()),
                         comp: 0,
                     },
-                ))
+                );
+                LV::Val(if narrow_vid { cx.mask(v, 16) } else { v })
             }
             ParamRole::ColorInput {
                 index,
