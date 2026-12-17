@@ -142,3 +142,21 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
     decoded.
   - `intr.py mix`: `tile_mix(read_sw, uni_sw)` rebuilds i02, i01_rep, t2 and t3 word for word from these fields plus
     single-group templates. It refuses other scales, other push ao and read destinations other than 0.
+
+## 10. Coordinate signs in blur capture C (SP/blurC, offline, 2026-12-17)
+- The 22 coordinate groups (main groups 3-24 = my indices 1-24 without the entry groups) are two kinds.
+  - **8 add groups** (bit 13): one per distinct offset coordinate. blurC needs exactly 8: x-b, x-a, x+a, x+b,
+    y-b, y-a, y+a, y+b.
+  - **14 move groups** (convert form, A = B = 0, source in S = bits 14, 21, 25 or the temp via bit 36): they copy a
+    computed value or the varying into the (x, y) register pair a sample reads. **Moves carry no sign; none is needed.**
+- **Sign rule [fit, blurC 8/8 add groups]:** an add group has a negate bit exactly when its offset is negative:
+  4 adds with a negate bit (bit 47 = -A in 3, bit 52 = -C in 1) and 4 with none. The negate goes on the operand that
+  holds the product: bit 47 if the product is in A, bit 52 if it is in C.
+- Which operand holds the product is not settled here: it needs the entry program's register map, which
+  a0ad2b3c573c5d2e5 has. A1/A2/A3/A17 are the candidates. A1 is used by one minus and two plus adds.
+- **Prediction for capture D (written before it runs):**
+  1. Flipping the sign of one offset value (one distinct coordinate) changes exactly one add group: its negate bit
+     (47 or 52, whichever slot holds the product) flips, and nothing else in that group changes.
+  2. If the flip creates a new distinct value or removes one, the number of add groups follows the number of distinct
+     nonzero offsets, and the moves keep their form.
+  3. No move group gains a sign bit.
