@@ -166,3 +166,25 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   - still 14 moves with no sign bit;
   - only which computed value goes to which sample pair changes (move sources / sample order).
   If D shows a sign bit outside the 8 adds, the rule is wrong.
+
+## 11. Output-write word: a lookup with exact conditions (offline, 932 per-pixel programs from every va capture)
+- **No field rule.** The source register alone does not decide the word. Single-target writes of f16 results in
+  registers 0-1 use 11 different words (n per word: 56, 35, 25, 16, 12, 6, 5, 4, 4, 3, ...). The same last groups give
+  different words, and so do identical whole programs under different attachment sets.
+- **Partial fields [fit]:**
+  - Low 6 bits 0x2a; bit 6 / bit 7 are the end forms (..6a, ..aa, ..ea).
+  - Bits 17-19 = rev3(tile offset) in the packed `..76aa` form (section 7).
+  - Bit 15 is set when the result halves are in registers 2-3 instead of 0-1 (`8013e86a` vs `8013686a`, 9 vs 25
+    programs).
+  - Bit 24 appears with alpha taken from the uniform (tr1 t4) and in other one-off shapes [n small].
+- **Exact condition for safe use [checked on 932 programs: 931 consistent]:** the write word is a function of
+  (a) every per-pixel program word before it (tile reads and groups after `800101dc` included) and (b) the
+  attachment/target configuration (formats, count, offsets, transient/load/store masks, write mask, blend).
+  - Values held in shared registers (literals, uniforms, weights) are not program words and may change freely.
+  - The one exception: cap8/cap18 2-word write `1c12286a 80x10241`, bit 22 of word 2. It differs with the same
+    fragment program and job flags, probably from the paired vertex program: refuse that form.
+- **Compiler rule:** emit a write word only when the generated program up to the write and the target configuration are
+  word-for-word equal to a captured case; otherwise refuse by name. Changing only literal values (as the blur generator
+  does) keeps the captured word valid.
+- Open: the meaning of bits 8-14, 16 and 20-23 of the write word. A small controlled batch (same program, results moved
+  between register pairs and counts) would be needed.
