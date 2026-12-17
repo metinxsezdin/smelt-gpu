@@ -355,3 +355,18 @@ Texture: one mip level (captri has no mip upload), so LOD = 0 and the LOD source
   (B group 10 `14d007ef 85400949` vs the literal form `14d007ed 85400148`). Neither A nor B is an all-literal template:
   each has one group with a table read, at a different slot. Literal 0 for an axis: U * 0 + uv = uv for finite U,
   except uv = -0 becomes +0 (harmless for sampling).
+
+## 7. State at handover 2026-12-17
+- Works, checked on held-out runs: `compiler/src/sample.rs` `encode` for ONE texture, the canonical forms of section 4
+  (cap23 blind 8/8). `encode_multi`: only the captured n. `chain_from`/`chain_lits` are TESTING ONLY (they read a
+  captured program at run time) and must not ship.
+- Blur 020335d65f and the final output groups: see ISA-FRAG-NOTES section 8 (scores, evidence, next steps).
+- Corrections to 6.10 and later readings: the literal-slot field B is bits 22, 32, 38, 40, 50 in that order
+  (bit 40 = +8, bit 50 = +16); A/B literal j sits at shared 0x28 + j and is read as slot j + 8; C's literals at
+  shared 0x10 are read as slots 0/1 with word 1 bit 11 set. The "hardware constant table" reading of A/B's dropped
+  offsets is doubtful (under that slot rule they would read shared 0x1f/0x20). The A/B blur shaders (blur3) are not
+  the real blur's layout; blurC (real offset pattern, own values) is the template to use.
+- Refused: more than one result block except in seen positions; f16 arithmetic; offsets/patterns other than the
+  real blur's; any whole captured program in git.
+- Files outside git: /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/{blur3,blurC,blurD,taps,chain3,cap20,cap23}
+  (captures), .../local_only (vendor-derived test scripts: blur_emit.py, entry_emit.py, fin.py; never into git).
