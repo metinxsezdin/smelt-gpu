@@ -1,0 +1,136 @@
+# What iOS's most-bound shaders need from smelt-shaderc
+
+Source: recording `~/idroid-m0/run1` (M0-NOTES.md section 6), UI part (frames from 1245), 135,490 `setRenderPipelineState:` binds,
+302 distinct pipeline states once function constants are taken into account. Made by `smelt/tools/shader_needs.py` (2026-12-17).
+This file holds only names, counts and feature lists. It has no IR, constants or screen data.
+
+## Method
+- Every bound pipeline is traced to its vertex and fragment functions **with the function-constant values recorded** for
+  `newFunctionWithName:constantValues:error:`. `[spec]` is a hash of (library, name, constants). Pipelines are ranked by binds.
+- Each function is specialised with metal2vulkan-air's `specialize`, which binds the constants, runs SCCP, inlining and pruning
+  (a scratch Rust program, `airdump`, kept outside the repo). After that the script folds the constant `any(c != 0)` branches
+  that the canonicaliser leaves, keeps only blocks it can reach, removes dead values starting from `ret`, stores and side
+  effects, and counts what remains. Shuffles, extracts and GEPs count as free.
+- All 30 functions of the top 15 decoded and specialised. No undefined function constants were read, nothing failed, and
+  no pipeline is missing. The host's own present pass is #16 (source library, 1.4 %) and is not in the top 15.
+- Status: **C** = smelt-shaderc supports it. **H** = hardware encoding decoded (pvr/*NOTES.md) but missing from the compiler.
+  **P** = hardware encoding partly known. **U** = hardware encoding unknown. Statuses are taken from VERTEX-, TEXTURE-, ISA-FRAG-,
+  ISA-ALU-, PDS- and TARGET-NOTES. The "GPU operation table" in compiler/README.md is older than VERTEX-NOTES section 10 and
+  still lists vertex attribute read and position write as unknown.
+- Op counts are live AIR operations after specialisation (not GPU instructions). The vertex side of #1-#4, #9 and #11-#15 is
+  the same `fixed_vert_lph_spc` in three specialisations: a matrix transform with 7-11 f32 ops.
+
+## Top 15 specialised pipelines
+| # | binds | % | vertex [spec] | fragment [spec] | colours | V ops | F ops | varyings (type, interp) | F textures | colour outs | colour in |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 18225 | 13.5 | fixed_vert_lph_spc[9a08ab] | fixed_frag_lph_cph[9752b2] | c0:BGRA8Unorm+blend c1:RGBA16Float c2:R32Float | 9 | 2 | float2 smooth nopersp | 1 | c0:half4 | 0 |
+| 2 | 12338 | 9.1 | fixed_vert_lph_spc[9a08ab] | fixed_frag_lph_cph[8b732e] | c0:BGRA8Unorm c1:RGBA16Float c2:R32Float | 9 | 34 | float2 smooth nopersp | 1 | c0:half4 | 1 |
+| 3 | 10738 | 7.9 | fixed_vert_lph_spc[9a08ab] | fixed_frag_lph_cph[b27d93] | c0:BGRA8Unorm+blend c1:RGBA16Float c2:R32Float | 9 | 23 | float2 smooth nopersp | 2 | c0:half4 | 0 |
+| 4 | 9066 | 6.7 | fixed_vert_lph_spc[f5a357] | fixed_frag_lph_cph[78ae5b] | c0:BGRA8Unorm c1:RGBA16Float c2:R32Float | 7 | 1 | half4 smooth nopersp | 0 | c0:half4 | 0 |
+| 5 | 6182 | 4.6 | path_blit_vert_lph[67b43e] | path_clear_frag_lph[a9b991] | c0:BGRA8Unorm c1:RGBA16Float c2:R32Float | 16 | 0 | - | 0 | c2:float | 0 |
+| 6 | 6182 | 4.6 | path_cubic_vert_1_lph[08c1fb] | path_cubic_frag_lph[a1bdb9] | c0:BGRA8Unorm c1:RGBA16Float c2:R32Float+blend | 80 | 37 | float2 smooth, float2 smooth, float smooth, float smooth | 0 | c2:float | 0 |
+| 7 | 6182 | 4.6 | path_blit_vert_lph[67b43e] | path_blit_frag_lph[71be98] | c0:BGRA8Unorm+blend c1:RGBA16Float c2:R32Float | 16 | 6 | half4 Flat | 0 | c0:half4 c1:half4 c2:float | 1 |
+| 8 | 6166 | 4.6 | path_rect_vert_lph[412c73] | path_rect_frag_lph[b24039] | c0:BGRA8Unorm c1:RGBA16Float c2:R32Float+blend | 41 | 8 | float smooth, float smooth, float smooth | 0 | c2:float | 0 |
+| 9 | 5763 | 4.3 | fixed_vert_lph_spc[9a08ab] | fixed_frag_lph_cph[bfe42f] | c0:BGRA8Unorm+blend c1:RGBA16Float c2:R32Float | 9 | 2 | float2 smooth nopersp | 1 | c0:half4 | 0 |
+| 10 | 5675 | 4.2 | downsample_blur_vert_lph[a39d62] | variable_blur_downsample_frag_lph[a01e80] | c0:BGRA8Unorm c1:RGBA16Float | 9 | 49 | float2 smooth | 1 | c0:half4 | 0 |
+| 11 | 3626 | 2.7 | fixed_vert_lph_spc[9a08ab] | fixed_frag_lph_cph[c693f0] | c0:BGRA8Unorm c1:RGBA16Float c2:R32Float | 9 | 30 | - | 0 | c1:half4 | 1 |
+| 12 | 2322 | 1.7 | fixed_vert_lph_spc[3841e2] | fixed_frag_lph_cph[6967a7] | c0:BGRA8Unorm c1:RGBA16Float c2:R32Float | 11 | 82 | float2 smooth nopersp | 0 | c0:half4 | 2 |
+| 13 | 1986 | 1.5 | fixed_vert_lph_spc[9a08ab] | fixed_frag_lph_cph[4ff3f4] | c0:BGRA8Unorm c1:RGBA16Float c2:R32Float | 9 | 281 | float2 smooth nopersp | 0 | c0:half4 | 1 |
+| 14 | 1979 | 1.5 | fixed_vert_lph_spc[9a08ab] | fixed_frag_lph_cph[f137de] | c0:BGRA8Unorm c1:RGBA16Float c2:R32Float | 9 | 214 | float2 smooth nopersp | 0 | c0:half4 | 1 |
+| 15 | 1901 | 1.4 | fixed_vert_lph_spc[9a08ab] | fixed_frag_lph_cph[526254] | c0:BGRA8Unorm+blend c1:RGBA16Float c2:R32Float | 9 | 3 | float2 smooth nopersp, half4 smooth nopersp | 1 | c0:half4 | 0 |
+
+The top 15 cover 98,331 binds (72.6 %). Eleven of them are `fixed_vert_lph_spc` + `fixed_frag_lph_cph`, in 10 fragment
+specialisations: from 1 op up to 281 ops (branches, fwidth, sqrt, in-place reads). One shader name is therefore not one
+compiler target.
+
+
+### Need list (binds of the top 15 that need each feature)
+
+| feature | binds needing it | % of all binds | status |
+|---|---|---|---|
+| position write | 98331 | 72.6 | H |
+| uniform (constant buffer) loads | 98331 | 72.6 | C |
+| f32 arithmetic on computed values (temporaries) | 98331 | 72.6 | U |
+| varying write (vertex) | 98331 | 72.6 | P |
+| f16<->f32 conversion | 85967 | 63.4 | U |
+| f16 arithmetic | 79801 | 58.9 | U |
+| colour output unorm8 (BGRA8) | 76175 | 56.2 | C |
+| vertex attribute read | 73619 | 54.3 | H |
+| varying read, no-perspective | 64318 | 47.5 | P |
+| compare + select | 57701 | 42.6 | U |
+| fixed-function blending | 55157 | 40.7 | P |
+| texture sample with bias/lod/offset | 54640 | 40.3 | U |
+| 2D texture sample | 54640 | 40.3 | P |
+| sampler state | 54640 | 40.3 | U |
+| saturate/clamp | 47893 | 35.3 | P |
+| int<->float / int width conversion | 45363 | 33.5 | U |
+| dot / mix / fabs | 35555 | 26.2 | P |
+| fdiv / reciprocal | 35545 | 26.2 | U |
+| in-place attachment read [[color(n)]] | 28433 | 21.0 | U |
+| colour output R32Float | 24712 | 18.2 | U |
+| branches (non-uniform control flow) | 22251 | 16.4 | U |
+| device buffer loads | 18296 | 13.5 | P |
+| varying read, perspective | 18023 | 13.3 | P |
+| integer arithmetic (i8/i16) | 12130 | 9.0 | U |
+| colour output RGBA16Float / half | 9808 | 7.2 | U |
+| derivatives (fwidth) | 6287 | 4.6 | U |
+| sqrt/rsqrt/log2 | 6287 | 4.6 | U |
+| several render targets written | 6182 | 4.6 | U |
+| varying read, flat | 6182 | 4.6 | P |
+
+### Cumulative: features added in order, and the share of all 135490 UI binds that could then run
+
+| step | features added | pipelines now complete | cumulative binds | % |
+|---|---|---|---|---|
+| 0 | (what the compiler has: colour output unorm8 (BGRA8), f32 add/mul/fma/min/max, uniform sources, uniform (constant buffer) loads) | none | 0 | 0.0 |
+| 1 | 2D texture sample (P); f16 arithmetic (U); f16<->f32 conversion (U); f32 arithmetic on computed values (temporaries) (U); fixed-function blending (P); position write (H); sampler state (U); texture sample with bias/lod/offset (U); varying read, no-perspective (P); varying write (vertex) (P); vertex attribute read (H) | #1 #4 #9 #15 | 34955 | 25.8 |
+| 2 | varying read, perspective (P) | #10 | 40630 | 30.0 |
+| 3 | branches (non-uniform control flow) (U); compare + select (U); fdiv / reciprocal (U); in-place attachment read [[color(n)]] (U); saturate/clamp (P) | #2 | 52968 | 39.1 |
+| 4 | dot / mix / fabs (P); int<->float / int width conversion (U) | #3 | 63706 | 47.0 |
+| 5 | colour output R32Float (U) | #5 | 69888 | 51.6 |
+| 6 | device buffer loads (P) | #8 | 76054 | 56.1 |
+| 7 | integer arithmetic (i8/i16) (U) | #6 | 82236 | 60.7 |
+| 8 | colour output RGBA16Float / half (U) | #11 | 85862 | 63.4 |
+| 9 | several render targets written (U); varying read, flat (P) | #7 | 92044 | 67.9 |
+| 10 | derivatives (fwidth) (U); sqrt/rsqrt/log2 (U) | #12 #13 #14 | 98331 | 72.6 |
+
+Order: start from what the compiler can do now (step 0). At each step, add the pipeline that unlocks the most binds per
+new feature. Every step lists the features it adds.
+
+Common points:
+- **f16 is everywhere.** 63 % of all binds need f16<->f32 conversion, and 59 % need f16 arithmetic (Apple's `half4` colour
+  path, half texture results, half colour outputs). Its hardware encoding is unknown, so this is the largest gap after
+  temporaries.
+- **Computed-value (temporary) f32 arithmetic** is needed by every pipeline, because every vertex shader does a matrix
+  transform. Today the compiler only selects ops on uniform sources.
+- **In-place attachment reads** (`[[color(n)]]` inputs) appear in 7 of the top 15 (21 % of binds), mostly
+  `fixed_frag_lph_cph` specialisations that read colour 1 or 2.
+- **Colour 1/2:** the top fixed_* pipelines write only colour 0. The memoryless RGBA16Float / R32Float attachments are written by
+  path_* (R32Float coverage, #5 #6 #8), by path_blit (all three, #7) and by #11 (colour 1 only).
+- Not needed by any of the top 15: loops, discard, integer division, device-buffer stores, argument buffers.
+
+## First target
+**#4: `fixed_vert_lph_spc[f5a357]` + `fixed_frag_lph_cph[78ae5b]`, 9,066 binds (6.7 %), BGRA8 colour 0 without blending.**
+The vertex function has 7 live ops (attribute read float4/half4, matrix transform from a constant buffer, position plus one
+half4 varying). The fragment function has **1 op**: the non-perspective half4 colour varying times one half uniform, written as half4 to
+colour 0. Of its 9 needs, it already has: uniform loads (C) and the unorm8 BGRA8 output (C). It also needs:
+1. vertex attribute read and position write (H: decoded, add them to the compiler);
+2. varying write in the vertex shader and non-perspective varying read in the fragment shader (P: PDS DOUTI fields fit; the USC
+   per-pixel start words and the varying source of an ALU group are not decoded);
+3. f32 arithmetic on temporaries for the transform (U: bits 3, 35/36 open);
+4. f16 multiply and f16<->f32 conversion (U). Lowering half as f32 would most likely give the same pixel for this shader,
+   because ISA-FRAG-NOTES 3.1 already finds one f16 rounding at the output. That is a guess, not checked.
+
+Next after #4: #1, #9 and #15 (25.8 % together with #4). They add one 2D texture sample with LOD bias and offset (sampler
+words U, sample group P) and blending (P). #5 (`path_clear_frag`, 0 fragment ops) would be smaller in the fragment, but it
+writes only the R32Float colour 2 (U) and its vertex shader has 16 ops with compare/select and integer conversions.
+
+## Gaps in this analysis
+- The pipeline key includes the colour formats and whether blending is on, but not the blend factors.
+- Features are counted from metal2vulkan-air's printed IR with regexes. Free moves are not counted, and an AIR op is not the
+  same as a GPU instruction.
+- Only the top 15 were specialised (72.6 % of binds). The other 287 pipeline states (27.4 %) were not analysed.
+- The "status" column comes from the notes, not from new measurements.
+
+Rerun: `python3 smelt/tools/shader_needs.py ~/idroid-m0/run1 --airdump <airdump> --work <scratch dir> --top 15`
+(airdump = a ~40-line metal2vulkan-air program: decode, `specialize` with the constants, print the IR and the entry-point ABI).
