@@ -1,4 +1,4 @@
-# Float, constants, compare/select, branches: capture batch 5 (offline prep, 2026-12-17, nothing run)
+# Float, constants, compare/select, branches: capture batch 5 (2026-12-17; run, results in section 5)
 
 Tags as in ISA-ALU-NOTES: [meas] read from vendor code, [fit] rule fitted on data that includes what it explains,
 [test] predicted on held-out shaders with a rule fixed beforehand, [guess] not supported by a count.
@@ -86,3 +86,49 @@ Built offline with NDK 29 clang (comp_flt, libdumpsmall.so, libdump.so from unch
 numeric check (mismatch logged; STRICT=1 stops). Stops at the first error; rerun resumes (`NAME.ok`). Phone directory
 `/data/local/tmp/pvrflt`, removed at the end and on any stop. Then `flt_ana.py SP/flt/out SP/flt/spv SP/alu/out`
 writes `SP/flt/analysis.txt`.
+
+## 5. Run and results (2026-12-17, 60 of 60 main runs, no stop)
+Run: `flt_capture.sh` (lock, PHONE-STOP and iOS checked before every run, uptime rising, phone dir removed). All 60 exit 0,
+all numeric checks OK (hunpack not checked). Dumps 21 MB in all (dumplib runs about 1 MB each). Optional 47 not run.
+**Bit numbering**: tool bit numbers are `gint` numbers (word 0 = bits 0-31 of a little-endian u32). The batch 4 notes'
+fnadd "44 / 55" read the printed hex as a big-endian number: in gint numbers fnadd_320 is **47** and fnadd_457 is **52**,
+i.e. exactly the fragment negate A / negate C. The predictions were written with the wrong numbering.
+
+### 5.1 Score of the frozen predictions (`predictions.json` sha256 unchanged)
+| Prediction | Score | Note |
+|---|---|---|
+| fsub = fadd + one negate bit | 4/6 right | the misses are both "subtrahend in C": measured 52 (fragment bit), predicted 44/55 (numbering error above) |
+| fmin = fadd + 17, 44, 53; fmax = + 48 | **8/8 right** | fragment rule holds in compute |
+| constant index in slot B / C low 3 bits | 1/7 wrong | the constant is in **slot A**, not B/C; with slot A the fragment table matches 7/7 (post hoc: partly) |
+| 4.0, 3.0, -0.5 as words in a dumplib mapping | 3/3 found, **but only in the input buffer** (the input pattern contains them): uninformative, counted partly. No constant word outside the buffer: 4.0 and 3.0 are table entries too (A = 7 / 3, weight 8 unknown); -0.5 = index of 0.5 + negate A (47) |
+| br_if L <= 2 if-converted, >= 3 branch | not scored | branch groups not decoded |
+| base, fadd_623 identical to batch 4 | 2/2 right | capture is deterministic |
+
+### 5.2 Decode (`flt_ana.py --decode5`; rules fixed on training rows, then held-outs byte for byte)
+- **f32 add / sub / min / max** [test]: dst = m (4, 16, 24), A = higher source register, C = lower; add = bit 13;
+  sub = add + negate of the subtrahend's slot (**A 47, C 52**); min = 13+17+44+53, max = min + 48.
+  Training 8/10 (2 = no other training group of length 2), **held-out 4/4** (fsub 2/2, fmin 1/1, fmax 1/1).
+- **Constants** [fit, 10 groups]: `r * k` / `r + k` put the constant in **slot A** (register in B for mul, C for add).
+  Slot A = fragment table index: 2.0->0, 0.75->(13)5, 0.5->2, 0.25->6, 0.125->(9)1, 0.3->(8)0 (7/7 low 3 bits), new
+  4.0 -> 7 (or 15), 3.0 -> 3 (or 11). Negative constant = index of |k| + negate A (47). The A weight-8 bit and the
+  constant-vs-register marker: open (varying, not guessed).
+- **f16 (mediump)** [meas]: hadd_320 = fadd_320 and hmul_457 = fmul_457 byte for byte: RelaxedPrecision gives f32 forms
+  in compute. hpack/hunpack are 2/1 groups, not decoded.
+- **Compare / select** [fit, held-out failed]: `f(i)<f(j) ? r_k : r_l` is 2 groups. Compare group (word 1 starts
+  `0838`/`0828`): A = i, C = j, dst 0; condition bits **lt 44+48+49, le 44+49, gt 49, eq 48, ne none** (bit 45 always set
+  in fcmp). Select group: dst = m, **A = r_l (false), C = r_k (true)**. b2f `a<b ? 1.0 : 0.0` is one add-form group with
+  bits 17, 44, 48, 49 set and 53 clear (the lt condition bits; min/max set 53) [meas, 2 groups]. Training compare 3/3, select 2/3 (no 3-word
+  template); **held-out 0/2**: fsel_17540 is an 8-group form, fsel_60175's compare is 3 words (no training template)
+  and its select differs in bit 41 (varies with the row, undecoded, not guessed). Integer compares (icmp ult/slt) use a
+  different 3-word group; ult vs slt differ in 2 bits. Not decoded.
+- **fsat, ffloor, ffract, fmix** [meas]: fsat/ffloor are convert-form groups (A = 0, C = source, bit 17); ffract has op
+  bits 7 and 13; fmix is 3 groups. Meaning not decoded.
+- **Branches** [meas]: br_if 8/8/9/9/10 groups for L = 1/2/3/4/5; br_else 11/11/12. The groups with word 2 `..0c84` /
+  `..0c80` grow with the body. Offset fields: `flt_ana` fit candidates only (analysis.txt), nothing settled.
+- Integer self-test unchanged: fields recovered, rules+flags 9/10; frozen float rules on batch 4 still 9/12.
+
+### 5.3 Shared with the fragment layout (ISA-FRAG-NOTES 3.3)
+Same in compute and fragment: slots A/B/C, op bits 7/13 and min/max 17+44+53(+48), negate 47 (A) / 52 (C), the
+constant table indices. Different: compute dst 4/16/24 (fragment writes via convert form), and the constant goes to
+slot A in compute (fragment notes put it in B or C). So the compiler can share one ALU encoder for vertex, fragment and
+compute with a per-stage destination form.

@@ -3,6 +3,7 @@
   python3 flt_ana.py --int-selftest ALUDUMPS ALUSPEC  fit integer fields on batch 4 training rows, score held-outs
   python3 flt_ana.py --float-rules ALUDUMPS ALUSPEC   frozen float rules (flt_lib) on batch 4 float held-outs
   python3 flt_ana.py --loads ALUDUMPS ALUSPEC         load C/tag/count against the store registers (batch 4)
+  python3 flt_ana.py --decode5 DUMPS SPECDIR          batch 5 rules (fixed on training rows) on the held-outs
   python3 flt_ana.py DUMPS SPECDIR [ALUDUMPS]         the new batch: numeric checks, pre-registered predictions,
                                                       field fits + held-out byte-for-byte, branch/loop diffs, constants
 Op group = alu_ana2 rule F1 (last non-memory group between the last load and the first store); an end group 1c..0080
@@ -222,10 +223,77 @@ def new_batch(dumps, sd, alu_dumps):
                 print(f"    group {idx}: varies; fit {F}; unexplained {un}")
     print("== optional numbers for FLT-NOTES: run --int-selftest / --float-rules / --loads on batch 4")
 
+# ------------------------------------------------------------------ batch 5 decode (written after the run, FLT-NOTES 5)
+# Rules fixed from TRAINING rows only (holdout False), then applied byte for byte to the held-out rows.
+# Bit numbers are gint numbers (word 0 = bits 0-31 as a little-endian u32); hexg prints bytes, not big-endian u32s.
+NEG = {"A": 47, "C": 52}                         # = fragment 3.3 (and batch 4 fnadd_320 = 47, fnadd_457 = 52)
+OPB = {"fadd": (13,), "fsub": (13,), "fmin": (13, 17, 44, 53), "fmax": (13, 17, 44, 48, 53)}
+CMP = {"lt": (44, 48, 49), "le": (44, 49), "gt": (49,), "eq": (48,), "ne": ()}   # fcmp_* / fsel compare group [fit]
+def put_fields(v, q):
+    for n, k in q.items():
+        for i, b in enumerate(FL.FLT_SLOTS[n]):
+            v = L.put(v, (b[0],), k >> i & 1)
+        if k >> len(FL.FLT_SLOTS[n]): return None       # weight 8: no field bit known
+    return v
+def rule_addlike(s, tmpl):
+    a, b = s["srcs"]; hi, lo = max(a, b), min(a, b)
+    v = put_fields(tmpl, {"dst": s["m"], "A": hi, "C": lo})
+    if v is None: return None
+    for bit in (47, 52, 17, 44, 48, 53): v = L.put(v, (bit,), 0)
+    for bit in OPB[s["fam"]]: v = L.put(v, (bit,), 1)
+    if s["fam"] == "fsub": v = L.put(v, (NEG["A"] if b == hi else NEG["C"],), 1)
+    return v
+def sel_groups(c, N):
+    """(compare group, select group): the last two op groups of a 2-group fsel (word 1 bytes '0838' / '08x8..c0|40')"""
+    ops = FL.parts(c, N)[0]
+    return (ops[-2], ops[-1]) if len(ops) == 2 else (None, None)
+def rule_sel(s, tmpl):   # f(i)<f(j) ? r_k : r_l : select A = r_l (false), C = r_k (true), dst = m
+    i, j, k, l = s["srcs"]; return put_fields(tmpl, {"dst": s["m"], "A": l, "C": k})
+def rule_cmp(s, tmpl, cond="lt"):
+    i, j, k, l = s["srcs"]; v = put_fields(tmpl, {"A": i, "C": j})
+    for bit in (44, 48, 49): v = L.put(v, (bit,), int(bit in CMP[cond]))
+    return v
+def decode5(dumps, sd):
+    S = [s for s in json.load(open(os.path.join(sd, "spec.json"))) if not s["optional"]]
+    G = {}
+    for s in S:
+        f = os.path.join(dumps, s["name"] + ".bin")
+        if os.path.exists(f): G[s["name"]] = FL.program(f)[0]
+    tot = {}
+    def rec(fam, ok): t = tot.setdefault(fam, [0, 0]); t[0] += ok; t[1] += 1
+    for split in ("train", "held-out"):
+        print(f"== {split}: rule applied to a template of the same family and length taken from the TRAINING rows")
+        for s in S:
+            if s["holdout"] != (split == "held-out") or s["name"] not in G: continue
+            fam = s["fam"]; tr = [x for x in S if x["fam"] == fam and not x["holdout"] and x["name"] != s["name"] and x["name"] in G]
+            if fam in OPB:
+                w = FL.parts(G[s["name"]], 8)[0][-1]
+                tm = [FL.parts(G[x["name"]], 8)[0][-1] for x in tr]; tm = [t for t in tm if len(t) == len(w)]
+                if not tm: print(f"  {s['name']:12} no training template of length {len(w)}"); rec(fam + "/" + split, 0); continue
+                v = rule_addlike(s, L.gint(tm[0])); ok = v == L.gint(w)
+                print(f"  {s['name']:12} {'RIGHT' if ok else 'WRONG'}"); rec(fam + "/" + split, ok)
+            elif fam == "fsel":
+                cg, sg = sel_groups(G[s["name"]], 8)
+                if cg is None: print(f"  {s['name']:12} not the 2-group form ({len(FL.parts(G[s['name']], 8)[0])} op groups): WRONG"); rec("fsel/" + split, 0); continue
+                T = [sel_groups(G[x["name"]], 8) for x in tr]; T = [t for t in T if t[0] is not None]
+                tc = next((t[0] for t in T if len(t[0]) == len(cg)), None); ts = next((t[1] for t in T if len(t[1]) == len(sg)), None)
+                okc = tc is not None and rule_cmp(s, L.gint(tc)) == L.gint(cg); oks = ts is not None and rule_sel(s, L.gint(ts)) == L.gint(sg)
+                print(f"  {s['name']:12} compare {'RIGHT' if okc else 'WRONG'}, select {'RIGHT' if oks else 'WRONG'}")
+                rec("fsel-cmp/" + split, okc); rec("fsel-sel/" + split, oks)
+    print("DECODE5: " + ", ".join(f"{k} {v[0]}/{v[1]}" for k, v in sorted(tot.items())))
+    print("== constants (fmulk/faddk): slot A value (bits 6, 12, 20) vs the fragment table; negate A = 47")
+    for s in S:
+        if s["kind"] != "const" or s["name"] not in G: continue
+        v = L.gint(FL.parts(G[s["name"]], 8)[0][-1]); A = L.get(v, [6, 12, 20]); B = L.get(v, [22, 32, 38]); C = L.get(v, [14, 21, 25])
+        k = abs(s["const"]); idx = FL.FRAG_CONST.get(k)
+        print(f"  {s['name']:12} const {s['const']:6} A={A} B={B} C={C} neg47={v >> 47 & 1} table index {idx}"
+              + (f" low3 {idx % 8}: {'MATCH' if idx % 8 == A else 'NO'}" if idx is not None else " (not in table)"))
+
 if __name__ == "__main__":
     a = sys.argv[1:]
     if a[0] == "--check": sys.exit(check(a[1], a[2]))
     if a[0] == "--int-selftest": sys.exit(0 if int_selftest(a[1], a[2]) else 1)
     if a[0] == "--float-rules": float_rules(a[1], a[2]); sys.exit(0)
     if a[0] == "--loads": loads(a[1], a[2]); sys.exit(0)
+    if a[0] == "--decode5": decode5(a[1], a[2]); sys.exit(0)
     new_batch(a[0], a[1], a[2] if len(a) > 2 else None)
