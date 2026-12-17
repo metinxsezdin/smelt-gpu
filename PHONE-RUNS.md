@@ -158,3 +158,9 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - 2026-12-17 19:51:09-19:51:12, CAP27 h1_clr alone (the approved run that captri refused at 19:45; option check fixed, checked on the Mac with pvr/sh/optcheck.sh): lock cap27h1-attach, iOS 0, battery 54 % charging, one run, PASS 1024/1024, no stop. Lock released.
 
 - 2026-12-17 19:52: all 10 approved vendor captures done and PASS (cap27 4, genfh16 4, blur D, v10). PHONE-STOP back in place. Waiting for the user: hm_job p6 (1 own run), write-word w1/w2 (2 own runs).
+
+- 2026-12-17 20:20: PHONE-STOP cleared with the user's yes for 18 runs, once each: cap28 (4), taps (3), capbl (4), vid4 (3 fit + 1 blind) as vendor captures; own submits write-word w1, w2 and hm_job p6. First failure stops everything.
+- 2026-12-17 20:20:45-20:21:44, 17 of the 18 approved runs, once each, all PASS (iOS 0, battery 72 % charging, uptime 189041 -> 189100 continuous, no stop, own runs 0 clean-up errors, no fault):
+  - Vendor captures: cap28 s1-s4 (RGBA16F 390x102 load, 92x20 clear, 832x1792 load and clear), taps tap1-tap3, capbl bl1/bl3 with twins, vid4 fit (vid_sel, vid_u2f, vid_iid). cap28, taps and vid4 ran from copies of their scripts with --stop-on-fail added (go_stop.sh).
+  - Own: write word w1 (8012686a) 1024/1024, 4.2 ms; w2 (8013686a) 1024/1024, 3.5 ms; hm_job p6 1024/1024, 4.4 ms.
+  Left of the approval: vid4 blind (1), after its rules are frozen. Everything else needs a new yes.
