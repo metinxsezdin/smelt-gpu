@@ -384,8 +384,9 @@ fn d3_pass_words(d3: &mut Block, atts: &[Attachment], lay: &TileLayout) {
     // +0x10: (tile words - 1) / 2 [fit: 1 word 0, 4 words 1, 5 words 2].
     d3.set(0x10, (lay.words - 1) / 2, Fit, "(tile words - 1) / 2");
     if lay.words > 1 {
-        // +0x1f0: 0x08000001 with one word, 0x10000001 with 4 or 5 [fit].
-        d3.set(0x1f0, 0x1000_0001, Fit, "tile above one word");
+        // +0x1f0: 0x08000001 with one word or 2 words (cap30 t1, single RGBA16F: missed by the old rule, fixed after
+        // scoring), 0x10000001 with 3 to 5 [fit cap19/cap21]
+        d3.set(0x1f0, if lay.words <= 2 { 0x0800_0001 } else { 0x1000_0001 }, Fit, "tile above one word");
     }
     // +0x4c/+0x50 (UNKNOWN_3D_04C/050 = 0x47540): bit 6 off when an attachment loads; bits 16-19 = 3 above 4 tile
     // words [fit: one shape (D) only].

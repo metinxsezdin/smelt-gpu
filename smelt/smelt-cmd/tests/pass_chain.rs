@@ -21,7 +21,9 @@ fn rd(s: &Snapshot, a: u64, n: usize) -> Vec<u32> {
 pub fn score_run(dir: &std::path::Path, run: &str, w: u32, h: u32, linear: bool, atts: &[Attachment], force: bool) -> Option<(usize, usize, Vec<String>)> {
     let tr = Snapshot::load_capture(dir, run).unwrap_or_else(|e| panic!("{run}: {e}"));
     let t3 = &tr.parts["3D"];
-    let fmt = if atts[0].format == AttFormat::Bgra8 { Format::Bgra8 } else { Format::Rgba8 };
+    // pass words only: the target's own words are not scored here, so RGBA16F colour 0 keeps the RGBA8 target (as
+    // before) except in the cap30 check, which forces Format::Rgba16f past the readback refusal
+    let fmt = match atts[0].format { AttFormat::Bgra8 => Format::Bgra8, AttFormat::Rgba16f if force => Format::Rgba16f, _ => Format::Rgba8 };
     let mut d = Desc::new(Target { width: w, height: h, tiling: if linear { Tiling::Linear } else { Tiling::Optimal }, format: fmt });
     d.force = force;
     let heap = d.programs.pds_heap;
@@ -298,4 +300,21 @@ fn pass_chain_cap26_fit() {
 #[ignore]
 fn pass_chain_cap26_blind() {
     cap26("blind");
+}
+
+/// cap30 (RGBA16F 32x32, log mode, optimal + linear): pass words scored against plan.txt's prediction (pass_job with
+/// [Rgba16f Clear]); forced past the readback refusal (the copy command is what cap30 measures). Env SMELT_SP.
+#[test]
+fn cap30_rgba16f_pass_words() {
+    let Some(sp) = std::env::var_os("SMELT_SP").map(PathBuf::from) else { return };
+    let dir = sp.join("cap30/out");
+    let clr = smelt_cmd::passes::half_clear_words([0.1, 0.5, 2.5, -1.0]);
+    let att = Attachment { format: AttFormat::Rgba16f, load: LoadOp::Clear, store: true, memoryless: false, clear: clr };
+    for (run, lin) in [("t1_opt", false), ("t2_lin", true)] {
+        let r = score_run(&dir, run, 32, 32, lin, &[att], true);
+        match r {
+            Some((right, total, wrong)) => println!("cap30 {run}: {right}/{total} {wrong:?}"),
+            None => println!("cap30 {run}: refused"),
+        }
+    }
 }
