@@ -8,12 +8,14 @@
 pub mod abi;
 mod error;
 mod gpu;
+pub mod import;
 mod mem;
 pub mod transport;
 
 pub use error::{Error, Result};
 pub use gpu::{ComputeContext, Fence, FreeList, HwrtSet, RenderContext, RenderContextDesc, RenderKick, SyncBlock, Timeline,
     TransferContext, Update};
+pub use import::{Imports, Slice, VaAllocator};
 pub use mem::{Buffer, BufferSet, CacheOp, HeapInfo, MemContext, Place};
 pub use transport::{Packet, Recorder, Transport};
 

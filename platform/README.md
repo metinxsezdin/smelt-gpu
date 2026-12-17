@@ -26,8 +26,28 @@ Offline build. Keep the target directory out of the iDroid tree:
 - Every path into iDroid is set in `Cargo.toml` and nowhere else: reims-vgpu-vulkan, reims-vgpu (with
   `default-features = false`, so no SDL) and reims-vgpu-graphics (tests: the wire structs), plus the same
   `[patch]` to `work/src/metal2vulkan` that reims-vgpu itself uses.
-- Tests: 11 (4 in `tests/metaltri.rs`, 2 in `tests/guest_rings.rs`, 5 in `tests/lifecycle.rs`). The first build of reims-vgpu takes
+- Tests: 17 (4 in `tests/metaltri.rs`, 2 in `tests/guest_rings.rs`, 5 in `tests/lifecycle.rs`, 6 in `tests/pvrexec.rs`;
+  the pvrexec runs need `SMELT_TRI_DATA` = a folder with rawtri's 32x32 tri.cmd and tri_va.bin, refusals do not). The first build of reims-vgpu takes
   about 90 s; the target directory is about 6 GB (set `CARGO_INCREMENTAL=0` to keep it there).
+
+## PvrExecutor (src/pvrexec.rs, 2026-12-17)
+
+The first executor that runs a list: one render pass with a clear, one draw of 3N non-indexed triangles, a
+uniform colour and a linear RGBA8/BGRA8 target becomes a smelt-cmd `Desc` and runs through smelt-kmd exactly as
+smelt-cmd's `draw` (its examples/draw.rs is included), with the colour target a 22.0 wrap of a host mapping
+(`HostRegion`, a memfd on the phone) made through smelt-kmd's `import` layer (GPU address allocator, page
+rounding, one wrap per region, 13.1 clean before / invalidate after). Fences signalled within 5 ms give
+`Completed`; anything else is a named `ExecError` and `Error` status. A fence over 5 ms or none in 1 s is a hang:
+nothing is freed and the executor refuses everything after.
+
+Stand-ins: no shader is compiled. A run-time table (`KnownShaders`) maps a (vertex, fragment) pair to the vendor's
+tri.vert/tri.frag, fed with corners read from the guest's vertex buffer (Metal NDC, y flipped) and the colour from
+its fragment buffer; N triangles must be one shape in N horizontal bands (what tri.vert draws). Vendor bytes come
+from tri.cmd/tri_va.bin at run time. Only measured targets run (`Desc::check`: linear 32x32 and 100x36).
+
+Still blocking M4: our own USC/PDS for the guest's AIR (compiler), vertex fetch and fragment buffer reads by the GPU
+at the guest's addresses, the guest's own texture memory as the target (core gives a Box today), optimal targets,
+more than one draw/pass, blits/compute, and a phone run of examples/phone_tri.rs.
 
 ## Structure
 
@@ -40,6 +60,9 @@ Offline build. Keep the target directory out of the iDroid tree:
 | `src/cmd.rs` | `Cmd`, `CommandList`, `Refs` (the objects a list names), `library_hash` (SHA-256 of a library's bytes), the `Executor` trait, and `RecordingExecutor`. |
 | `src/api.rs` | `ApiPlatform`: `process` (one process-wide platform over a `RecordingExecutor`), `metal_device` (= `open_device`), `read_pixels` (the texture's CPU copy). Everything else keeps reims-vgpu's defaults. |
 | `src/translate.rs` | `TranslateExecutor`, `FrameDesc` (passes: target, load/store, clear and its ABGR word, draws with their functions by library hash + name and the bytes of their bound buffers; readbacks; dispatches) and `Missing`, the gaps against today's builders. |
+| `src/pvrexec.rs` | `PvrExecutor`, `KnownShaders`, `HostRegion`, `ExecError`; the render half of smelt-cmd's `draw` job with a wrapped target. |
+| `tests/pvrexec.rs` | Recording transport: packets equal to `draw --linear --bgra8` up to the kick (only the wrap and the 13.1 clean differ), command bytes equal; clean-up order; unsignalled and slow fences are hangs; every refusal named, no packet sent. |
+| `examples/phone_tri.rs` | Phone run (not run yet): platform API draws into a wrapped memfd, every pixel checked. |
 | `src/caps.rs` | What the device says about itself. |
 | `tests/metaltri.rs` | metaltri's host call sequence, run on `PvrPlatform` through the trait; the test checks the recorded list. Also the CPU shared events. |
 | `tests/lifecycle.rs` | metaltri's whole call order (device to `waitUntilCompleted`) replayed end to end against `RecordingExecutor` and then `TranslateExecutor`; encoder lifecycle (one open encoder, use after `endEncoding`, commit with an encoder open, second commit, wait before commit); refusals that name the selector; render state the translator reports; buffer/texture CPU memory. |

@@ -17,10 +17,12 @@ mod impls;
 mod m4;
 pub mod objects;
 pub mod platform;
+pub mod pvrexec;
 pub mod translate;
 
 pub use cmd::{Cmd, CommandList, Executor, RecordingExecutor, Refs};
 pub use translate::TranslateExecutor;
+pub use pvrexec::{ExecError, HostRegion, KnownPair, KnownShaders, PvrExecutor};
 pub use platform::PvrPlatform;
 
 /// What an unsupported method says.
