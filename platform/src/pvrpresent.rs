@@ -68,12 +68,34 @@ fn word_at(snap: &Snapshot, va: u64) -> Option<u32> {
 
 /// Builds the present of a `w` x `h` RGBA8 picture into a linear `w` x `h` RGBA8 target from the capture in `base`.
 pub fn prepare(base: &Path, w: u32, h: u32) -> Result<Prepared, String> {
+    prepare_with(base, None, w, h)
+}
+
+/// The driver's own CPU-visible buffers a fulllog capture does not dump (unmapped at both dumps) but rawtri's
+/// vadump input holds (sz32): PDS page 0, USC page 0, 0x8000000000.., the driver's image-entry buffer, ctxF +8.
+pub const DRIVER_BUFS: [u64; 7] = [0x80_0000_0000, 0x80_0002_1000, 0x80_0002_2000, 0x80_0012_0000, 0xda_0000_0000, 0xe0_0000_0000, 0xf0_0000_0000];
+
+/// As `prepare`; `fill`: a rawtri input (tri_va.bin, e.g. sz32) whose DRIVER_BUFS records are added where the
+/// capture lacks them.
+pub fn prepare_with(base: &Path, fill: Option<&Path>, w: u32, h: u32) -> Result<Prepared, String> {
     let mut snap = Snapshot::load_tri(base)?;
+    let mut filled = Vec::new();
+    if let Some(f) = fill {
+        let src = Snapshot::load_tri(f)?;
+        for va in DRIVER_BUFS {
+            if snap.bufs.iter().any(|b| b.va == va) { continue; }
+            let b = src.bufs.iter().find(|b| b.va == va).ok_or(format!("{}: no record at {va:#x}", f.display()))?;
+            filled.push(format!("driver buffer {va:#x} ({:#x} bytes, flags {:#x}, {} non-zero words) from {}", 4 * b.words.len(), b.flags,
+                b.words.iter().filter(|x| **x != 0).count(), f.display()));
+            snap.bufs.push(b.clone());
+        }
+        snap.bufs.sort_by_key(|b| b.va);
+    }
     let target = Target { width: w, height: h, tiling: Tiling::Linear, format: smelt_cmd::Format::Rgba8 };
     let mut d = Desc::new(target);
     d.draws = vec![Draw::triangles(1, Draw::BASE_CORNERS, 0)];
     d.check().map_err(|e| e.to_string())?;
-    let (mut changes, mut checks) = (Vec::new(), Vec::new());
+    let (mut changes, mut checks) = (filled, Vec::new());
     let l = d.layout.clone();
 
     // The capture must be of this size: TA +0x84 as smelt-cmd builds it.

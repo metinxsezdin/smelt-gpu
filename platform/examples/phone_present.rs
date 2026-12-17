@@ -6,6 +6,7 @@
 //   --base DIR  rawtex inputs of a capture of the same job at this size (pvr/tools/mkk03.py; k03L 32x32, p2 780x1740)
 //   --dry       Mac or phone: everything through the recording transport, no device
 //   --dump DIR  rawtri-form tri.cmd / tri_va.bin of what is submitted (pvr/tools/ptrcheck.py DIR)
+//   --fill DIR  rawtri input (sz32) for the driver's own buffers the capture lacks (pvrpresent::DRIVER_BUFS)
 //   --save FILE the target's bytes (present_ref.py check W H EXPECT FILE --tol 0)
 // Gates: PvrExecutor's (ATTACH-NOTES 16 limit, 5 ms after the kick / 20 ms total, hang = everything kept, exit 4).
 // The picture is smelt/tools/present_ref.py's (`picture W H`), built here the same way.
@@ -95,7 +96,7 @@ fn picture(w: u32, h: u32) -> Vec<u8> {
 }
 
 fn main() {
-    let (mut dry, mut base, mut w, mut h, mut dump, mut save) = (false, None, 0u32, 0u32, None, None);
+    let (mut dry, mut base, mut w, mut h, mut dump, mut save, mut fill) = (false, None, 0u32, 0u32, None, None, None::<PathBuf>);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -108,12 +109,13 @@ fn main() {
             "--height" => h = v.parse().unwrap_or(0),
             "--dump" => dump = Some(PathBuf::from(v)),
             "--save" => save = Some(PathBuf::from(v)),
+            "--fill" => fill = Some(PathBuf::from(v)),
             _ => { eprintln!("usage: phone_present [--dry] --base DIR --size N | --width W --height H [--dump DIR] [--save FILE]"); std::process::exit(2); }
         }
         i += 2;
     }
     let base = base.unwrap_or_else(|| { eprintln!("--base DIR needed"); std::process::exit(2) });
-    let p = match smelt_platform::pvrpresent::prepare(&base, w, h) {
+    let p = match smelt_platform::pvrpresent::prepare_with(&base, fill.as_deref(), w, h) {
         Ok(p) => p,
         Err(e) => { println!("REFUSED {e}"); std::process::exit(3) }
     };
