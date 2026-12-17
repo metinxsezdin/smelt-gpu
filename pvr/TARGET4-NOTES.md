@@ -405,6 +405,7 @@ the recipe below, and run it. A PASS (texture visible) puts the cause in vp_tex 
 picture puts it in the vb fragment/background state.
 
 - Prepared offline (2026-12-17, **NOT YET RUN** on phone): Test (a) `$B/present_a/present_a.sh` (`present/rt_job_32x32` with vendor vertex program + texture at `0x8040000000` + PM meta page `0xfa00002000` flags `0x4000133`; `tri_va.bin` sha256 `cb72bb32…`, `expect.map` `a2eed7b4…`; `ptrcheck --strict-spm`, `pageclass`, host dry run `CLEANUP done, 0 errors`, and `exitstub` `0 2 1 1 1 1 4` all passed).
+- [meas phone 21:47] Test (a) `present_a` ran once under the user's yes: clean run (`ios=0`, fault `0x0`, TA 3149 us, 3D 5 us, 6661 us total, `CLEANUP done, 0 errors`), **WRONG PICTURE** (exit 2, 0/1024, target untouched `HASH 63032dc5`). Rules out `vp_tex` and the vb vertex fetch layout: even `job_32x32` with the vendor vertex program draws nothing. Next single-change candidate: texture address `0x8040000000` (flags `0x33`) vs `0x8000370000` or the present job's remaining state (`present/rt_job_32x32` vs `k03full`/`fin_rgb_ours`).
 
 **Shape B: stopped with 110 reached words differing**
 - Capture: cap19 B_bgra8ld_mh_mr_32. Built with `examples/pass_assemble.rs DIR RUN OUT`, then compared with
