@@ -85,6 +85,7 @@ def main(out):
         SS = [s for s in S if s["blind"] == (sub == "blind")]; J = []
         os.makedirs(f"{out}/{sub}/push", exist_ok=True)
         for b in ("captri", "vadump_gfx.so", "fulllog_gfx.so"): shutil.copy(os.path.join(cap6, b), f"{out}/{sub}/push/")
+        if os.path.exists(f"{out}/captri12"): shutil.copy(f"{out}/captri12", f"{out}/{sub}/push/captri")  # pvr/captri12.c: f16 enabled
         for s in SS:
             d = f"{out}/{sub}/push/f/{s['name']}"; os.makedirs(d)
             open(d + "/tri.frag", "w").write(s["src"]); shutil.copy(os.path.join(paths.D, "sh", "tri.vert"), d + "/tri.vert")
