@@ -261,3 +261,25 @@ No code change. Census (run1, fresh baseline with the parallel vertex work): com
 (18.2 %), unchanged by this entry.
 Next capture (proposal): lane sweep with all four lanes live (so the vendor cannot compact), sqrt/rsqrt -> output in R/G/B/A,
 half uniform with the float before and after it at 3 distances.
+
+## 2026-12-18: program frame fit (offline); no general assembler yet
+
+Scripts: `$PVRSP/frame/frame1.py`, `frame2.py` (not in git). Only `$PVRSP/intrdec` carries per-pixel programs split into
+groups (65 programs: capintr2, capintr3, m16, plus the earlier intr runs); the other capture families have no group split.
+**Rules that hold in every capture where they apply:**
+- Tail = `800101dc` (or `0000029c 80xx0000` when the colour comes straight from an iterator / one-word 0x1a result) | one
+  write word | `8000031c`: 65/65. The write word is the existing `WRITE_WORDS` table (form + open bits); new forms seen:
+  `801370aa`, `801274aa`, `801270aa`, `83126c6a`, `805264ea` (each tied to one consumer shape, not separated).
+- Start word `a011140c` base (f32 iteration, one varying): 14/30 a0/20-family programs. Deltas each co-vary with a shape:
+  bit 7 = f16 iteration (5 runs + q_sqrt_h), bit 31 clear = move form (`a1000090` follows, 6 runs), bits 10-11 = dot /
+  two-lane iteration (4), bit 6 = with bits 10-11 (dotord, t_dot: 4), bit 13 = rsqrt with 2-word 0x1a (3), bit 14 = output
+  in B / m16 (4). Every start field has at most 2 values: none reaches the 3-value bar, so none is encoded.
+**Not done:** compiler/src/frame.rs. A general assembler would have to choose the start bits 6/10/11/13/14 and the write word
+per shape, which is a template per shape (refused). sqrt/rsqrt, dFdx/dFdy/fwidth, LoadHalf, vertex min/max/compare stay
+refused. Census unchanged (no code change).
+**Own runs that would replace decoding with a fixed choice (one change each vs a passing run, not prepared):**
+1. Our passing ALU program (ALU_START mul, k24 layout) with start bits 13 and 14 both set: if PASS, bits 13/14 are a
+   capacity/temp field and we may always emit the larger value.
+2. Same program with bits 10-11 set (and 6): if PASS, emit the dot/two-lane start for every ALU program.
+3. Our passing move program (MOVE_TAIL) with the colour routed through one ALU copy so the tail becomes `800101dc` +
+   `80126c6a`: if PASS, one tail for every program (drops the 0000029c form).
