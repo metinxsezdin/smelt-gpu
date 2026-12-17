@@ -1102,6 +1102,12 @@ fn own_pair_hm() {
     eprintln!("unlinked: {:?}", full.as_ref().map(|x| x.outputs));
     eprintln!("vs {:08x?}\nshared {:?}\nrecords {:08x?}\nlits {:08x?} litdma {:?}\nfetch {:?}\nvary {:?}", p.words, p.shared_dmas, p.buffer_records, p.literals, p.literal_dma, p.fetch, p.varyings);
     eprintln!("pix {:08x?} hi {} state {:?}", px.words, px.doutu_hi, px.state);
+    if let Ok(out) = std::env::var("SMELT_HM_OUT") {
+        let j = |w: &[u32]| w.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        let sh: Vec<String> = p.shared_dmas.iter().map(|d| format!("[{},{},{},{}]", d.binding, d.offset, d.words, d.dst)).collect();
+        std::fs::write(out, format!("{{\"vs\":[{}],\"pix\":[{}],\"doutu_hi\":{},\"shared\":[{}],\"outputs\":{}}}\n",
+            j(&p.words), j(&px.words), px.doutu_hi, sh.join(","), p.outputs)).unwrap();
+    }
     // variant: + b from the second buffer (two buffers after the link)
     let vb = drop_dead_varyings(&compile("vert", "vp_hmb").unwrap(), &live);
     match select_vertex(&vb, &la) {
