@@ -84,6 +84,39 @@ def guard(d0):
 def mainD(out):
     global PAT
     PAT = PATD; return mainC(out, "blurD")
+# Batch taps (proof captures for an own, unscheduled blur encoding): o = sum_i textureLod(t, U * k_i + uv, L) * w_i
+# for N = 1, 2, 3 taps (accumulated in source order), uniforms as the real buffer (L byte 0, U.x 4, U.y 8), own odd
+# literals, log mode, linear target. Proves per tap: the U*k+uv coordinate form, the sample's result register as the
+# number of taps grows (3 needed to see a rotation), the accumulate form and the write word of each program.
+TAPS = [(0.1119, -0.1342, 0.4111), (-0.1167, 0.1289, 0.2903), (0.2405, -0.2553, 0.2213)]
+def variantT(n):
+    L = "u.a.x"; body = ""
+    for i, (kx, ky, w) in enumerate(TAPS[:n]):
+        body += f"vec4 s{i} = textureLod(t, vec2(u.a.y * {kx} + v0.x, u.a.z * {ky} + v0.y), {L}); "
+    expr = f"s0 * {TAPS[0][2]}"
+    for i in range(1, n): expr = f"({expr}) + s{i} * {TAPS[i][2]}"
+    body += f"o = {expr};"
+    co = [(UV[0] + UC[0] * kx, UV[1] + UC[1] * ky) for kx, ky, w in TAPS[:n]]
+    for x, y in co: assert 0 < x < 1 and 0 < y < 1 and min(abs(x * 4 - round(x * 4)), abs(y * 4 - round(y * 4))) > 0.08, (x, y)
+    exp = [sum(G.tb(sample_word(x, y, 4, 4))[c] * TAPS[i][2] for i, (x, y) in enumerate(co)) for c in range(4)]
+    return dict(name=f"tap{n}", frag=HD.replace("vec4 a; vec4 b; vec4 c; vec4 d;", "vec4 a;") + "void main() { " + body + " }\n",
+                expect=G.W(exp), exp=exp)
+def mainT(out):
+    g = paths.glslc(); d0 = f"{out}/run"; guard(d0); shutil.rmtree(d0, ignore_errors=True); os.makedirs(d0 + "/push/tex")
+    shutil.copy(f"{out}/captri12v", d0 + "/push/captri")
+    for bn in ("vadump_gfx.so", "fulllog_gfx.so"): shutil.copy(os.path.join(os.path.dirname(out), "cap9", "push", bn), d0 + "/push/")
+    J = []; P = {}
+    for n in (1, 2, 3):
+        s = variantT(n); d = f"{d0}/push/tex/{s['name']}"; os.makedirs(d)
+        for fn, txt, st in (("tri.vert", G.vert(G.VXY), "vert"), ("tri.frag", s["frag"], "frag")):
+            open(f"{d}/{fn}", "w").write(txt)
+            r = subprocess.run([g, "--target-env=vulkan1.1", "-fshader-stage=" + st, f"{d}/{fn}", "-o", f"{d}/{fn}.spv"], capture_output=True, text=True)
+            if r.returncode: print("COMPILE FAIL", r.stderr[:400]); return 1
+        J.append(f"{s['name']} log {G.G4} format=bgra8 tiling=linear ubo=1 ubomap=1 ubol=0 ubox={UC[0]} uboy={UC[1]} expect=0x{s['expect']:08x} tol=2 dir=tex/{s['name']}")
+        P[s["name"]] = f"0x{s['expect']:08x}"; print(s["name"], P[s["name"]], [round(x, 4) for x in s["exp"]])
+    open(d0 + "/jobs.txt", "w").write("\n".join(J) + "\n"); pj = json.dumps(P)
+    open(d0 + "/predictions.json", "w").write(pj); open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
+    return 0
 def main(out):
     g = paths.glslc(); bad = 0
     d0 = f"{out}/run"; guard(d0); shutil.rmtree(d0, ignore_errors=True); os.makedirs(d0 + "/push/tex")
@@ -102,4 +135,4 @@ def main(out):
     open(d0 + "/predictions.json", "w").write(pj); open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
     print(len(S), "runs; failures", bad); return bad
 if __name__ == "__main__":
-    sys.exit(1 if (mainD(sys.argv[1]) if sys.argv[2:] == ["D"] else mainC(sys.argv[1]) if sys.argv[2:] == ["C"] else main(sys.argv[1])) else 0)
+    sys.exit(1 if (mainT(sys.argv[1]) if sys.argv[2:] == ["T"] else mainD(sys.argv[1]) if sys.argv[2:] == ["D"] else mainC(sys.argv[1]) if sys.argv[2:] == ["C"] else main(sys.argv[1])) else 0)
