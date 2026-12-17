@@ -1,4 +1,4 @@
-# Handover: independent PowerVR driver for the Pixel 10 Pro
+# Handover: Smelt, an independent Metal driver for the Pixel 10 Pro (PowerVR)
 
 Split on 2026-12-17 from the private repository `idroid-pixel10-handover` (iDroid patches, benchmarks and the signing key stay there). Commit IDs
 and sections named in the text below may refer to that repository. Start at "PVR: START HERE" at the end.
@@ -282,7 +282,7 @@ Captures and vendor dumps: `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026
 ### Target: a direct Metal driver (the user's decision, 2026-12-17)
 
 The driver is to take Metal directly (iDroid's iOS side) to PowerVR commands, without Vulkan or metal2vulkan in between. Not a Vulkan driver first.
-The GPU work so far (instructions, launch programs, commands, submits) is needed either way. Design: `METAL-DESIGN.md` (in preparation).
+The GPU work so far (instructions, launch programs, commands, submits) is needed either way. Design and milestones: `METAL-DESIGN.md`.
 
 ### PVR: START HERE (next steps)
 
