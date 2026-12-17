@@ -115,3 +115,13 @@ attachment). Pictures: 43 PASS, 5 NOCHECK, 3 FAIL by one rounding step (0.5 -> 0
 | RGBA16F + memoryless RGBA16F (+ memoryless R32F) | 4 (5) | rules (constant form for 5) | as above |
 The blocker for real iOS shaders is the fragment side: writes of computed values, reads into other registers and second
 reads are refused. Those words follow the source/destination registers of the ALU groups around them (ISA work).
+
+## 9. In the Rust command builder (`smelt/smelt-cmd/src/passes.rs`)
+`build_pass(atts, w, h, wide_eot)` -> tile layout, end-of-tile block, clear setup (clear words, second DMA, reload
+samples, clear values); `eot_pds_data`, `tile_read`, `tile_write`, `place` + `set_pointers` + `check_pointers` (3D +0x54,
++0x1c8/+0x1cc/+0x1d0, +0x1e0/+0x1e4/+0x1e8 are written only from the final placement and must each land on the start of a
+block of their kind). Refused by name: 4+ attachments, three RGBA16F, tiles above 4 words without the caller's program,
+reads into other registers. The wide end-of-tile program is code, so it is the caller's input (and the constant copy in
+`attach.py` is a check aid only). `tests/passes.rs` ($SMELT_ATTACH_DATA = folder with cap6/cap10/cap14): cap6 fit 232/232
+held 52/52; cap10 fit 91/92 (i06 two-draw PDS miss) held 51/51 + 1 refused; cap14 fit 139/139 + 5 refused, held 56/56 + 4
+refused (refusals = wide tiles without the program, e09).
