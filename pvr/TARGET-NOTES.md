@@ -321,3 +321,8 @@ place for size rules (pass end-of-tile words by tile count, cap19, belong there 
 - Vendor fence timing (first poll after the 130.10 kick already signalled in all 21 cap12/cap16 runs): upper bound
   on GPU time after the kick call returned 1.7-2.5 ms for every size, 2048x2048 and 1080x2410 included
   (1080x2410: kick call 3.25 ms, signalled by 5.75 ms).
+- USC +0/+8 rule (found offline after the blind runs, 29/29 linear sizes; leave-one-out 29/29 for +8): the words
+  are the USC store to the SPM buffer. High half = address bits 16..25 scattered (16->14, 17->13, 18->10, 19->3,
+  20->5, 21->8, 22->7, 23->6, 24->4, 25->11); +0 = scatter(SPM size page(Wp*Hp*4)), +8 = scatter(SPM address,
+  0x800036f000 + image size). The same map gives the optimal table USC_TILES (16 tiles: SPM 0x380000 -> +8 0x0128;
+  64 tiles: SPM 0x3b0000 -> 0x6128). Not yet tested blind; acceptance stays with the captured sizes.

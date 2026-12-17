@@ -53,18 +53,45 @@ pub const USC_LINEAR_08: [((u32, u32), (u32, u32)); 29] = [
     ((2400, 1080), (0x0800_019c, 0x44e0_019c)), ((300, 300), (0x0020_019c, 0x0528_019c)), ((640, 480), (0x0100_019c, 0x4088_019c)),
 ];
 
-/// Linear USC +0, +4, +8, or None when this exact size was never captured. +4 = 0x80000400 | 0x40 >> L for
-/// L = log2(Wp * Hp / 1024) <= 3, else 0x80000400 [fit: all 24, blind 6/6].
+/// Address bits 16..25 as USC +0/+8 carry them (high half of the word): bit 16 -> 14, 17 -> 13, 18 -> 10, 19 -> 3,
+/// 20 -> 5, 21 -> 8, 22 -> 7, 23 -> 6, 24 -> 4, 25 -> 11 [fit: all 29 captured sizes; bit 25 seen in +0 only; bits
+/// below 16 and above 25 never seen set, assumed absent].
+const SCATTER: [(u32, u32); 10] = [(16, 14), (17, 13), (18, 10), (19, 3), (20, 5), (21, 8), (22, 7), (23, 6), (24, 4), (25, 11)];
+
+fn scatter(x: u64) -> u32 {
+    SCATTER.iter().filter(|(a, _)| x >> a & 1 == 1).map(|(_, b)| 1 << b).sum::<u32>() << 16 | 0x019c
+}
+
+/// Rule for linear USC +0 and +8 (the USC store to the SPM buffer): +0 = scatter(SPM size page(Wp * Hp * 4)),
+/// +8 = scatter(SPM address = image 0x800036f000 + page(W * H * 4)). Found offline from the 29 sizes (leave-one-out
+/// 29/29 for +8 as a GF(2) map of the SPM page; +0 then by the same map of the size); not yet tested blind.
+pub fn linear_usc_rule(w: u32, h: u32) -> [u32; 2] {
+    let (wp, hp) = padded(w, h);
+    let spm = 0x80_0036_f000 + page(w as u64 * h as u64 * 4);
+    [scatter(page(wp as u64 * hp as u64 * 4)), scatter(spm)]
+}
+
+/// Linear USC +0, +4, +8, or None when this exact size was never captured (acceptance stays with the captured
+/// list; the words come from `linear_usc_rule`, equal to the table for every entry). +4 = 0x80000400 | 0x40 >> L
+/// for L = log2(Wp * Hp / 1024) <= 3, else 0x80000400 [fit: all 24, blind 6/6].
 pub fn linear_usc(w: u32, h: u32) -> Option<[u32; 3]> {
-    let &(_, (a, c)) = USC_LINEAR_08.iter().find(|(k, _)| *k == (w, h))?;
+    USC_LINEAR_08.iter().find(|(k, _)| *k == (w, h))?;
     let p = padded(w, h);
     let l = (p.0 as u64 * p.1 as u64 / 1024).ilog2();
+    let [a, c] = linear_usc_rule(w, h);
     Some([a, 0x8000_0400 | if l <= 3 { 0x40 >> l } else { 0 }, c])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usc_rule_reproduces_every_captured_size() {
+        for &((w, h), (a, c)) in &USC_LINEAR_08 {
+            assert_eq!(linear_usc_rule(w, h), [a, c], "{w}x{h}");
+        }
+    }
 
     #[test]
     fn buffers_and_words_of_known_sizes() {
