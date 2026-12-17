@@ -98,7 +98,7 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   draws, reboot and iOS on still stop everything. Order as before; vendor captures first (cap18a, cap18, cap17, cap16, flt3, cap19).
 - Take and release the phone only with `/Users/ecemnurerdem/idroid-build/phonelock.sh take NAME [minutes]` / `release NAME`. It refuses to
   remove a lock of another owner and waits for running captures. Never call mkdir/rmdir on phone.lock directly (a lock was lost that way 06:51).
-| 2026-12-17 06:53 | CAP19 DONE (attach agent) | 17 vendor fulllog captures (M0 pass shapes, 32/64/128), phonelock.sh, iOS off, no stop; 11 PASS, 5 NOCHECK, 3 picture FAIL (expected-value data). The 06:55 PHONE-STOP is the rawtex agent's. |
+| 2026-12-17 06:53 | CAP19 DONE (attach agent) | 17 vendor fulllog captures (M0 pass shapes, 32/64/128), phonelock.sh, iOS off, no stop; 9 PASS, 5 NOCHECK, 3 picture FAIL (= 17) (expected-value data). The 06:55 PHONE-STOP is the rawtex agent's. |
 - After the 06:55 stop (rawtex p1, empty target, no hang; likely texture-state pages not cleaned from the CPU cache, fixed in 7f4a61a) the user
   cleared the stop for everything (17 Dec 18:25). Order: vendor captures (cap17, cap20, cap16 blind, vertex fetch), then rawtex q1-q7, then phone_tri
   sizes and multi-pipeline draws, then ccown6. Our own draws only with the phone battery at 20 % or more or charging (it was 10 % at 18:25).
