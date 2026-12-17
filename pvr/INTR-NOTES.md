@@ -117,3 +117,16 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   coordinate groups (word 2 `80008400`/`80008600`/`80008608`); the tail groups reading A0/A1/A14/A22, where the sum
   seems to move between temporaries.
   Field tables (no vendor programs in git): durable scratchpad copy `intrdec/ch.py` and `roles_{chain3,chain6,chainu6,chainu13}.txt`.
+
+## 9. Tile read -> unpack -> f16 ALU -> tile write (target `o = subpassLoad(ip) * 0.5 + p.c * 0.5`), offline
+- **[meas]** The target is captured 4 times with identical programs (cap6 i02_mix, i05_bgra, i06_tex; cap10 i01_rep),
+  RGBA8 and BGRA8 alike. Shape after the read word: 1 unpack group, then per channel pair 2 one-word groups (the
+  p.c * 0.5 part) + 2 f16 fma groups (2- and 3-word), then the tile write: 11 groups. Push colour at ao 4.
+- **Unpack:** one 2-word group. In r08 (two reads) word 1 bit 9 differs: a candidate read-register bit [n=1, open].
+  The plain copy and swizzle (r01, i01) use a 4-word unpack form instead (bit 19 changes with the swizzle).
+- **f16 ALU:** A = 42 under the 6-bit A field, B 0-3 = the unpacked channels, D 0/1 [meas]. The one-word groups are
+  not decoded.
+- **Write source: not decoded.** r08 has the same D 0/0/1/1 groups but another write word (differing in bits 6, 12,
+  22), so the write word is not a function of the source register alone.
+- Batch SP/tr1 (4 shaders: weights 0.25/0.75, read swizzle, uniform swizzle, three channels + uniform alpha) prepared;
+  results below when run.
