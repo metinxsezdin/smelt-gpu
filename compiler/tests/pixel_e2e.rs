@@ -257,3 +257,26 @@ fn path_walk_interpreted() {
         }
     }
 }
+
+/// Private memory and nested aggregates lowered by forwarding: the interpreter gives the .ll's values before and
+/// after the passes.
+#[test]
+fn locals_and_nested_aggregates() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::{Input, Op, Output};
+    let ll = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vary/p_local.ll");
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pix_p_local.bc");
+    assert!(Command::new("clang").args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"]).arg(&ll).arg("-o").arg(&out).status().unwrap().success());
+    let f = lower::lower_bytes(&std::fs::read(out).unwrap(), "p_local").unwrap_or_else(|e| panic!("{e}"));
+    let g = passes::optimise(&f).unwrap();
+    let key = f.insts.iter().find_map(|i| match &i.op { Op::Input { input: i @ Input::Varying { .. }, .. } => Some(i.clone()), _ => None }).unwrap();
+    for v in [[0.25f32, -1.5, 3.0, 9.0], [1e-3, 2.0, -0.75, 0.0]] {
+        let mut env = Env::default();
+        env.set(key.clone(), &v.map(f32::to_bits));
+        let a = run(&passes::scalarise(&f).unwrap(), &env, None).unwrap();
+        let b = run(&g, &env, None).unwrap();
+        assert_eq!(a, b);
+        let got: Vec<f32> = (0..4).map(|c| f32::from_bits(b.outputs[&(Output::Color { target: 0 }, c)])).collect();
+        assert_eq!(got, vec![v[1], v[2] + 1.0, v[0] + v[0], v[2] * 2.0]);
+    }
+}

@@ -66,7 +66,16 @@ struct Cx<'a> {
     consts: HashMap<ConstId, LV>,
     /// AIR values of half type (lowered as f32; their memory accesses are refused).
     half_vals: std::collections::HashSet<Value>,
+    /// Private (stack) memory: (alloca number | LOCAL, byte offset) -> (scalar or vector value, its AIR type). Stores
+    /// are forwarded to later loads on the one path walked; the memory itself never reaches the GPU program.
+    locals: HashMap<(u32, u32), (LV, TypeId)>,
+    nalloca: u32,
+    /// AIR result type of every instruction lowered so far.
+    vtys: HashMap<Value, TypeId>,
 }
+
+/// Bindings of `alloca`s (private memory); never a real buffer binding.
+const LOCAL: u32 = 0xf000_0000;
 
 impl<'a> Cx<'a> {
     fn ty(&self, t: TypeId) -> &'a Type {
@@ -210,6 +219,103 @@ impl<'a> Cx<'a> {
     }
 
     /// True if IR value `x` is a varying input or lanes taken from one (shuffles, extracts, inserts into undef).
+    /// Record a store of `v` (AIR type `t`) at private (binding, off), member by member and lane by lane.
+    fn local_store(&mut self, b: u32, off: u32, v: LV, t: TypeId) -> Result<(), Error> {
+        match (self.ty(t).clone(), v) {
+            (Type::Struct { fields, packed, .. }, LV::Agg(a)) => {
+                for (k, f) in fields.iter().enumerate() {
+                    let o = off + self.field_offset(&fields, packed, k)?;
+                    match a.get(k).cloned().flatten() {
+                        Some(x) => self.local_store(b, o, x, *f)?,
+                        None => self.local_clear(b, o, *f)?,
+                    }
+                }
+            }
+            (Type::Array { elem, len }, LV::Agg(a)) => {
+                let (sz, _) = self.size_align(elem)?;
+                for k in 0..len as u32 {
+                    match a.get(k as usize).cloned().flatten() {
+                        Some(x) => self.local_store(b, off + k * sz, x, elem)?,
+                        None => self.local_clear(b, off + k * sz, elem)?,
+                    }
+                }
+            }
+            (Type::Vector { elem, len }, LV::Val(x)) => {
+                let (sz, _) = self.size_align(elem)?;
+                let et = self.our_ty(elem)?;
+                self.locals.insert((b, off), (LV::Val(x), t));
+                for k in 0..len {
+                    let e = self.f.push(et, Op::Extract(x, k as u8));
+                    self.locals.insert((b, off + k * sz), (LV::Val(e), elem));
+                }
+                // the whole-vector entry at `off` replaces lane 0's; a lane load checks the type
+                self.locals.insert((b, off), (LV::Val(x), t));
+            }
+            (_, x) => {
+                self.locals.insert((b, off), (x, t));
+            }
+        }
+        Ok(())
+    }
+
+    fn local_clear(&mut self, b: u32, off: u32, t: TypeId) -> Result<(), Error> {
+        let (sz, _) = self.size_align(t)?;
+        self.locals.retain(|(bb, o), _| !(*bb == b && *o >= off && *o < off + sz));
+        Ok(())
+    }
+
+    /// A load of AIR type `t` from private (binding, off): the value stored there with the same type, a lane of a
+    /// stored vector, a vector rebuilt from stored lanes, or a struct/array rebuilt member by member.
+    fn local_load(&mut self, b: u32, off: u32, t: TypeId) -> Result<LV, Error> {
+        if let Some((x, st)) = self.locals.get(&(b, off)).cloned() {
+            if st == t || self.ty(st) == self.ty(t) {
+                return Ok(x);
+            }
+        }
+        match self.ty(t).clone() {
+            Type::Vector { elem, len } => {
+                let (sz, _) = self.size_align(elem)?;
+                let ty = self.our_ty(t)?;
+                let mut v = self.f.push(ty, Op::Const(vec![None; len as usize]));
+                for k in 0..len {
+                    let LV::Val(e) = self.local_load(b, off + k * sz, elem)? else { return Err(unsup("private vector lane that is not a value")) };
+                    v = self.f.push(ty, Op::Insert(v, e, k as u8));
+                }
+                Ok(LV::Val(v))
+            }
+            Type::Struct { fields, packed, .. } => {
+                let mut a = vec![];
+                for (k, f) in fields.iter().enumerate() {
+                    let o = off + self.field_offset(&fields, packed, k)?;
+                    a.push(Some(self.local_load(b, o, *f)?));
+                }
+                Ok(LV::Agg(a))
+            }
+            Type::Array { elem, len } => {
+                let (sz, _) = self.size_align(elem)?;
+                let mut a = vec![];
+                for k in 0..len as u32 {
+                    a.push(Some(self.local_load(b, off + k * sz, elem)?));
+                }
+                Ok(LV::Agg(a))
+            }
+            _ => Err(unsup("load of private memory never stored on the path, or stored with another shape")),
+        }
+    }
+
+    /// Number of members of an aggregate type (struct fields or array elements).
+    fn agg_len(&self, t: TypeId) -> Option<(usize, Vec<TypeId>)> {
+        match self.ty(t) {
+            Type::Struct { fields, .. } => Some((fields.len(), fields.to_vec())),
+            Type::Array { elem, len } => Some((*len as usize, vec![*elem; *len as usize])),
+            _ => None,
+        }
+    }
+
+    fn value_ty(&self, v: Value) -> Result<TypeId, Error> {
+        self.vtys.get(&v).copied().ok_or_else(|| unsup("store to private memory of a parameter value"))
+    }
+
     fn depends_on_undef(&self, x: V) -> bool {
         let op = &self.f.insts[x as usize].op;
         matches!(op, Op::Const(k) if k.iter().any(|l| l.is_none())) || op.operands().iter().any(|&o| self.depends_on_undef(o))
@@ -359,7 +465,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
     // not lowered; a phi takes the value of the edge walked. A branch on a computed value, a loop or `unreachable` on
     // the path is refused by name.
     let name = String::from_utf8_lossy(m.symbols().get(func.name).unwrap_or(b"?")).into_owned();
-    let mut cx = Cx { m, f: Func { name, stage, insts: vec![] }, vals: HashMap::new(), consts: HashMap::new(), half_vals: Default::default() };
+    let mut cx = Cx { m, f: Func { name, stage, insts: vec![] }, vals: HashMap::new(), consts: HashMap::new(), half_vals: Default::default(), locals: HashMap::new(), nalloca: 0, vtys: HashMap::new() };
     let Type::Function { params, .. } = cx.ty(func.ty).clone() else {
         return Err(Error::Invalid("entry type is not a function".into()));
     };
@@ -425,6 +531,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         if cx.is_half(pty) {
             cx.half_vals.insert(Value::Arg(air::ArgIdx::new(pb.param)));
         }
+        cx.vtys.insert(Value::Arg(air::ArgIdx::new(pb.param)), pty);
         cx.vals.insert(Value::Arg(air::ArgIdx::new(pb.param)), lv);
     }
 
@@ -455,6 +562,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         let (bs, be) = (blk.start, blk.end);
     for (id, inst) in body.insts.iter().filter(|(id, _)| *id >= bs && *id < be) {
         let text = || metal2vulkan_air::ir::print::print_inst(m, id, inst);
+        cx.vtys.insert(Value::Inst(id), inst.ty);
         let branch = |cx: &mut Cx, c: Value| -> Result<Option<u32>, Error> {
             let v = cx.val(c)?;
             let g = crate::passes::fold(&cx.f);
@@ -573,21 +681,54 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     LV::Val(cx.f.push(ty, Op::Shuffle(a, b, mask)))
                 }
                 InstKind::InsertValue { agg, val, indices } => {
-                    let [k] = **indices else { return Err(unsup("nested insertvalue")) };
+                    // any depth: members along the path are created (undef) as the types say
+                    fn put(cx: &Cx, a: &mut Vec<Option<LV>>, t: TypeId, idx: &[u32], v: LV) -> Result<(), Error> {
+                        let (n, tys) = cx.agg_len(t).ok_or_else(|| unsup("insertvalue into a non-aggregate"))?;
+                        if a.len() < n {
+                            a.resize(n, None);
+                        }
+                        let k = idx[0] as usize;
+                        if k >= n {
+                            return Err(Error::Invalid("insertvalue index".into()));
+                        }
+                        if idx.len() == 1 {
+                            a[k] = Some(v);
+                            return Ok(());
+                        }
+                        let mut inner = match a[k].take() {
+                            Some(LV::Agg(x)) => x,
+                            None => vec![],
+                            Some(other) => return Err(unsup(format!("insertvalue into member {other:?}"))),
+                        };
+                        put(cx, &mut inner, tys[k], &idx[1..], v)?;
+                        a[k] = Some(LV::Agg(inner));
+                        Ok(())
+                    }
                     let mut a = match cx.lv(*agg)? {
                         LV::Agg(a) => a,
                         other => return Err(unsup(format!("insertvalue into {other:?}"))),
                     };
                     let v = cx.lv(*val)?;
-                    *a.get_mut(k as usize).ok_or_else(|| Error::Invalid("insertvalue index".into()))? = Some(v);
+                    put(&cx, &mut a, inst.ty, indices, v)?;
                     LV::Agg(a)
                 }
                 InstKind::ExtractValue { agg, indices } => {
-                    let [k] = **indices else { return Err(unsup("nested extractvalue")) };
-                    match cx.lv(*agg)? {
-                        LV::Agg(a) => a.get(k as usize).cloned().flatten().ok_or_else(|| unsup("extractvalue of an undef member"))?,
-                        other => return Err(unsup(format!("extractvalue from {other:?}"))),
+                    let mut cur = cx.lv(*agg)?;
+                    for &k in indices.iter() {
+                        cur = match cur {
+                            LV::Agg(a) => a.get(k as usize).cloned().flatten().ok_or_else(|| unsup("extractvalue of an undef member"))?,
+                            other => return Err(unsup(format!("extractvalue from {other:?}"))),
+                        };
                     }
+                    cur
+                }
+                InstKind::Alloca { ty, count, .. } => {
+                    if !matches!(count, Value::Const(_)) {
+                        return Err(unsup("alloca of a computed size"));
+                    }
+                    let _ = ty;
+                    cx.nalloca += 1;
+                    LV::Ptr { binding: LOCAL + cx.nalloca, off: 0, dyn_off: None }
                 }
                 InstKind::Gep { src_ty, base, indices, .. } => {
                     let LV::Ptr { binding, mut off, mut dyn_off } = cx.lv(*base)? else {
@@ -620,6 +761,12 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     let LV::Ptr { binding, off, dyn_off } = cx.lv(*ptr)? else {
                         return Err(unsup("load from a pointer that is not a buffer parameter"));
                     };
+                    if binding >= LOCAL {
+                        if dyn_off.is_some() {
+                            return Err(unsup("private memory at a computed index"));
+                        }
+                        return Ok(Some(cx.local_load(binding, off, inst.ty)?));
+                    }
                     let ty = cx.our_ty(inst.ty)?;
                     if cx.is_half(inst.ty) {
                         // 16-bit storage in the IR; every selector refuses it until its words are measured
@@ -636,6 +783,18 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     let LV::Ptr { binding, off, dyn_off } = cx.lv(*ptr)? else {
                         return Err(unsup("store to a pointer that is not a buffer parameter"));
                     };
+                    if binding >= LOCAL {
+                        if dyn_off.is_some() {
+                            return Err(unsup("private memory at a computed index"));
+                        }
+                        let t = match val {
+                            Value::Const(c) => cx.m.consts().get(*c).expect("verified").ty,
+                            v => cx.value_ty(*v)?,
+                        };
+                        let x = cx.lv(*val)?;
+                        cx.local_store(binding, off, x, t)?;
+                        return Ok(None);
+                    }
                     let half = match val {
                         Value::Const(c) => cx.is_half(cx.m.consts().get(*c).expect("verified").ty),
                         v => cx.half_vals.contains(v),
