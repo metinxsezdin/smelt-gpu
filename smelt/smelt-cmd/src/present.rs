@@ -51,3 +51,63 @@ pub fn present_draw(v: &Vendor, w: u32, h: u32) -> Result<PresentDraw, String> {
     let d = DrawIn { push, colour: [f(1.0), 0, 0, f(1.0)], count: 3, first: 0, index: None, scissor: None, viewport: None, vertex_offset: 0 };
     Ok(PresentDraw { draws: vec![d], ext: vec![DrawExt { pipe: 0, bindings: vec![], new_push: true }], pipes: vec![pipe], programs: p, progs: vec![Some(prog)], opts: vec![opt] })
 }
+
+/// The present input through assemble.rs (second caller after pairjob): ours from build.rs, fixed.rs, size.rs,
+/// passes.rs, present_draw/layout_prog_opt and the caller's `own` blocks (texture, its state, fragment program);
+/// the vendor's from `vendor` blocks, each named "vendor ... (capture)" and loaded by the caller from a local file.
+pub struct PresentJob {
+    pub desc: crate::Desc,
+    pub vendor: Vendor,
+    pub vendor_blocks: Vec<crate::Placed>,
+    pub own: Vec<crate::Placed>,
+    pub sync: u32,
+    /// Texture-state heap places of the image and sampler entries (the caller writes them in `own`).
+    pub image_entry: u64,
+    pub sampler_entry: u64,
+    /// SPM bytes for the bg USC words (size.rs).
+    pub spm_size: u64,
+}
+
+pub fn present_job(j: &PresentJob, alloc: &crate::assemble::Alloc, page0: &crate::assemble::Page0) -> Result<crate::snap::Snapshot, String> {
+    use crate::{Block, Placed};
+    let blk = |name: &'static str, va: u64, words: Vec<u32>| Placed { va, block: Block { name, src: vec![None; words.len()], words } };
+    let d = &j.desc;
+    let mut built = crate::build(d, &crate::fixed::geom_ctx_input(), j.sync).map_err(|e| e.to_string())?;
+    // The present makes no copy: no TDM stream or copy source state (the TDM command is cleared below, as pairjob).
+    built.mem.retain(|m| m.va != d.layout.tdm_stream && m.va != d.layout.copy_src_state && !m.block.name.starts_with("TDM"));
+    let mut blocks = crate::fixed::all_blocks(&d.layout);
+    blocks.retain(|b| !(b.block.name.contains("copy") || b.block.name.starts_with("TDM")));
+    blocks.push(blk("bg USC +0..+0xc (size.rs)", crate::fixed::U_SPM, crate::size::usc_spm_words(j.spm_size, d.layout.spm).to_vec()));
+    let pd = present_draw(&j.vendor, d.target.width, d.target.height)?;
+    let o = crate::draws::layout_prog_opt(&pd.draws, &pd.ext, &pd.pipes, &pd.programs, &pd.progs, &pd.opts);
+    blocks.push(blk("VDM stream (layout_prog_opt)", 0xeb_0000_2000, o.stream.clone()));
+    for (va, w) in &o.objects {
+        blocks.push(blk("draw object (layout_prog_opt)", *va, w.clone()));
+    }
+    // Draw 0's state (build.rs consts, at state0 after the literal block) with the textured-draw rules measured on
+    // k03L/p2: word 5 bit 31, outputs (6) << 24 | 1 << 16 in word 15, word 16 = 2.
+    let cb = &built.mem.iter().find(|m| m.va == d.layout.consts).ok_or("constants block")?.block.words;
+    let at = (o.state0.0 - d.layout.consts) as usize / 4;
+    let mut st: Vec<u32> = cb.get(at..).ok_or("state0 outside the constants block")?.to_vec();
+    st.truncate(23);
+    if st.len() < 23 {
+        return Err("state0: constants block too short".into());
+    }
+    st[5] |= 1 << 31;
+    st[15] = 6 << 24 | 1 << 16;
+    st[16] = 2;
+    blocks.push(blk("draw state (build.rs, textured-draw rules)", o.state0.0, st));
+    blocks.push(blk("state record word 0 (layout_prog_opt)", d.layout.state_record, vec![o.state_record[0]]));
+    blocks.push(blk("state record word 2 (layout_prog_opt)", d.layout.state_record + 8, vec![o.state_record[1]]));
+    // The fragment DMA's two words (DESC_PAGE): image-state and sampler-state indices (VA - 0xf000000000) >> 4.
+    let idx = |va: u64| ((va - 0xf0_0000_0000) >> 4) as u32;
+    blocks.push(blk("fragment texture-state indices", DESC_PAGE, vec![idx(j.image_entry), idx(j.sampler_entry)]));
+    blocks.extend(j.vendor_blocks.iter().cloned());
+    blocks.extend(j.own.iter().cloned());
+    let mut s = crate::assemble::assemble(&built, &blocks, alloc, page0)?;
+    s.parts.insert("TDM", vec![0; s.parts["TDM"].len()]);
+    for (off, v) in [(0x54, o.render_off), (0x1d0, o.bg_off), (0x1e8, o.eot_off)] {
+        s.parts.get_mut("3D").ok_or("no 3D")?[off / 4] = v;
+    }
+    Ok(s)
+}

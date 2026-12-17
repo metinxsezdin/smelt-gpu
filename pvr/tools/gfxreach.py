@@ -30,6 +30,7 @@ import pds  # noqa: E402
 
 PDS, USC, GEN = 0xda00000000, 0xe000000000, 0x8000000000
 STREAM, IMGSTATE, IND = 0xeb00002000, 0xf040000000, 0xed00000000
+TEXSTATE = 0xf000000000  # image entries (texstate.rs heap) [inf]
 CMD = {'frag': (0, 0x78), 'geom': (0x78, 0xf8), 'TA': (0x170, 176), '3D': (0x220, 584), 'TDM': (0x468, 56)}
 USC_END = (0x8000031c,)                 # 1c030080: end group (ISA-NOTES)
 USC_LAST = (0x8000071c, 0x80000b1c)     # 1c070080 / 1c0b0080: last group when the next word is 0 [meas, GFX-NOTES]
@@ -172,6 +173,18 @@ class G:
             if lo >> 24 == 0x04 and lo & 0xffffff:       # image-state index word (0x04001100, 0x04003100)
                 st = IMGSTATE + ((lo & 0xffffff) << 4)
                 s.mark(st, 0x28, 'state', why + ' +%#x image-state word %08x -> %#x [inf]' % (4 * i, lo, st))
+                # The word before it, in a fragment DMA source (phone_present: {image index, sampler word}): an image
+                # entry index x 16 bytes in 0xf000000000, then the texture the entry names (linear RGBA8, w*h*4 [inf]).
+                p = ws[i - 1] if i > 0 else 0
+                if 0 < p < 0x100000 and s.w(TEXSTATE + (p << 4), 4):
+                    e = TEXSTATE + (p << 4)
+                    s.mark(e, 0x20, 'state', why + ' +%#x image entry index %#x -> %#x [inf]' % (4 * (i - 1), p, e))
+                    w0, w1, w2, w3 = s.w(e, 4)
+                    tw = (w0 >> 27 | (w1 & 0x3ff) << 5) + 1
+                    th = (w1 >> 10 & 0x3fff) + 1
+                    tex = w2 | (w3 & 0xff) << 32
+                    if (tex >> 32) in HI and s.w(tex, 1):
+                        s.mark(tex, tw * th * 4, 'texture', why + ' image entry %#x -> %dx%d texture %#x [inf]' % (e, tw, th, tex))
 
     # ---------------------------------------------------------------- roots
     def render(s):
