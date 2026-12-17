@@ -10,6 +10,23 @@ See pvr/PDS-NOTES.md for what is measured and what is inferred.
                                   print the words the builder makes
   pds.py check DIR                build from each capture's inputs and compare byte for byte with
                                   DIR/*.va (vadump format: u64 va, u64 size, u64 flags, data)
+  pds.py own OUT [--wg N] [--buf VA] [--size N] [--shader VA] [--len N] [--code FILE]
+                 [--consts W,W,...] [--tail vendor|ours] [--b2 vendor|end|none] [--stream VA]
+                 [--expect FILE] [--expect-base FILE]
+                                  write our own structures for one dispatch to OUT in va.bin format, at
+                                  addresses the vendor never used (OWN_LAYOUT); for rawcompute --submit-own.
+                                  --code puts a 256-byte asm.py program at OWN_USC (shader/len then follow it).
+                                  --tail vendor: stream blocks 2-4 point at the vendor programs (va.bin 4, 11,
+                                  12, 17); ours (default): their PDS code, data and DMA words are ours too, only
+                                  the block-2 USC code 0xe00023aa80 (va.bin 11) stays the vendor's.
+                                  --b2 vendor|end|none (with tail ours): block-2 USC = the vendor's 0xe00023aa80
+                                  (default), our one-group program 1c030080 at OWN_B2USC, or no block 2 at all.
+                                  --expect FILE: 1024 expected words for the vendor sub_3_4 code with these
+                                  constants (model: rawcompute.c load_inputs, multiplier k = consts[k-1]);
+                                  --expect-base FILE: start from that file (mkraw.py) and redo only the products.
+  pds.py owncheck FILE            decode an OUT file again and print it (offline self-check)
+  pds.py owndumps DIR             build our placement from each capture's inputs and compare it with the vendor
+                                  structures word by word; only the moved-address words may differ
 
 Field layout: Mesa src/imagination/pdsc/pdsc_isa_pack.h (Volcanic, DOUT_EXT) where the captured words
 fit it. One difference measured: the 32-bit source field (bits 10-17) holds 2 x the data word index.
@@ -199,6 +216,204 @@ def check(d):
     return ok == len(files)
 
 
+# ---------------------------------------------------------------- our own placement
+
+# Heaps (6.25 output in the captures; pvr/rawtri.c heap_base): general 0x8000000000 (+0x2000000000, first 0x20000
+# reserved), PDS code and data 0xda00000000 (+0x100000000, first 0x10000 reserved), USC code 0xe000000000
+# (+0xfe000000, first 0x210000 reserved). Encodings: K1/K2 = PDS heap offset, bits 4-31 (16-byte aligned, < 4 GiB);
+# DOUT D sbase 40 bits; DOUT U exe = (USC address - 0xe000000000) >> 2 in 32 bits; FW command +0x18 64 bits.
+# Chosen: one page each, past every vendor buffer of the 7 captures (va.bin ends: general 0x80003b1000, PDS
+# 0xda0003f000, USC 0xe00024a000; NOREAD buffers end at 0x8000363000 and lie in 0xeb.., 0xfa..), and away from
+# rawcompute's own buffers (0x8000023000, 0x8000056000, 0x800036f000 +0x2000, 0x8000371000 +0x20000).
+OWN_STREAM = 0x8000400000          # control stream page (flag bit 32 in the record)
+OWN_DMA = 0x8000401000             # DMA sources: descriptor +0x000, constants +0x100, block-2 words +0x200
+OWN_PDS = 0xda00100000             # PDS page: 8 slots of 0x80 bytes
+OWN_USC = 0xe000400000             # kernel USC code (only with --code)
+GEN_LO, GEN_HI = 0x8000000000 + 0x20000, 0x8000000000 + 0x2000000000
+PDS_LO, PDS_HI = PDS_HEAP + 0x10000, PDS_HEAP + 0x100000000
+USC_LO, USC_HI = USC_HEAP + 0x210000, USC_HEAP + 0xfe000000
+VENDOR_CONSTS = [0x1023, 0x1045, 0x1067, 0x1089, 0x10ab, 0x10cd, 0x10ef, 0x400]  # measured, 7 of 7 captures
+BLOCK2_WORDS = [1, 0, 0, 0, 0, 0, 0, 0x8000]   # DMA'd by block 2 from 0x8000020700 (measured 6 of 6; meaning unknown)
+BLOCK2_USC = 0xe00023aa80                     # vendor USC code, va.bin 11 (not ours)
+STREAM_FLAG = 1 << 32
+
+
+def own_layout():
+    L = dict(stream=OWN_STREAM, desc=OWN_DMA, consts=OWN_DMA + 0x100, b2words=OWN_DMA + 0x200,
+             sd_code=OWN_PDS + 0x000, sd_data=OWN_PDS + 0x080, k_code=OWN_PDS + 0x100, k_data=OWN_PDS + 0x180,
+             b2_code=OWN_PDS + 0x200, b2_data=OWN_PDS + 0x280, b34_code=OWN_PDS + 0x300, b34_data=OWN_PDS + 0x380)
+    for k, a in L.items():
+        if k in ('stream', 'desc', 'consts', 'b2words'):
+            assert GEN_LO <= a < GEN_HI and a & 0xff == 0, k
+        else:
+            assert PDS_LO <= a < PDS_HI and a & 0x7f == 0, k
+    return L
+
+
+OWN_B2USC = OWN_USC + 0x1000       # block-2 USC program with --b2 end
+END_GROUP = 0x8000031c              # bytes 1c 03 00 80: last group of every program (pvr/ISA-NOTES.md)
+
+
+def build_own(wg=1, buf=0x800036f000, size=0x1000, shader=0xe000249280, code_len=168, consts=None, tail='ours',
+              stream=OWN_STREAM, b2='vendor'):
+    """{address: [words]} for our own placement. Blocks 0-1 through build(); blocks 2-4 as described in main."""
+    consts = list(VENDOR_CONSTS if consts is None else consts)
+    L = own_layout()
+    L['stream'] = stream
+    assert USC_HEAP <= shader < USC_HEAP + (1 << 34) and USC_HEAP <= BLOCK2_USC
+    out = build(wg=wg, buf=buf, size=size, shader=shader, code_len=code_len, consts=L['consts'],
+                n_consts=len(consts), layout=L)
+    # build() leaves data words beyond those it names unset: pad each data area to its K0 size (8 words), as the vendor.
+    out[L['k_data']] += [0, 0]
+    out[L['sd_data']] += [0, 0]
+    out[L['consts']] = consts
+    s = out[L['stream']]
+    if tail == 'ours':
+        # block 2: second shared-data program, sd_type USC (K1 low bits 0xa), as the vendor's 0xda0001ef00/ee80
+        out[L['b2_code']] = [0xf0001000, 0xf4001812]
+        b2usc = BLOCK2_USC if b2 == 'vendor' else OWN_B2USC
+        if b2 == 'end':
+            out[OWN_B2USC] = [END_GROUP]  # a one-group program: never measured on its own (risk)
+        out[L['b2_data']] = [L['b2words'] & 0xffffffff, L['b2words'] >> 32, 0x90000008, 0,
+                             (b2usc - USC_HEAP) >> 2, 0, 0, 0]
+        out[L['b2words']] = list(BLOCK2_WORDS)
+        # blocks 3, 4: type-3 blocks sharing one program and data, as the vendor's 0xda00019b00/9a80
+        out[L['b34_code']] = [0xdcb40002, 0xd2800000, 0xf4001003, 0xd2800000]
+        out[L['b34_data']] = [1, 0, 0, 0]
+        tl = list(STREAM_TAIL)
+        tl[1], tl[2] = pds_off(L['b2_data']) | 0xa, pds_off(L['b2_code'])
+        tl[9], tl[10] = pds_off(L['b34_data']) | 0x4, pds_off(L['b34_code'])
+        tl[17], tl[18] = pds_off(L['b34_data']) | 0x6, pds_off(L['b34_code'])
+        out[L['stream']] = s[:16] + tl
+        if b2 == 'none':  # stream without block 2: blocks 3, 4 move up (the vendor never did this: risk)
+            for k in ('b2_code', 'b2_data', 'b2words'):
+                del out[L[k]]
+            out[L['stream']] = s[:16] + tl[8:]
+        elif b2 not in ('vendor', 'end'):
+            raise ValueError('b2 must be vendor, end or none')
+    elif tail != 'vendor':
+        raise ValueError('tail must be vendor or ours')
+    return out, L
+
+
+def pages(out, code=None):
+    """Group the words into page records: [(va, flags, bytes)]."""
+    pg = {}
+    for a, ws in out.items():
+        base = a & ~0xfff
+        b = pg.setdefault(base, bytearray(0x1000))
+        o = a - base
+        assert o + 4 * len(ws) <= 0x1000, hex(a)
+        if any(b[o:o + 4 * len(ws)]):
+            raise ValueError('overlap at %#x' % a)
+        struct.pack_into('<%dI' % len(ws), b, o, *ws)
+    if code is not None:
+        b = pg.setdefault(OWN_USC, bytearray(0x1000))
+        assert not any(b[:len(code)])
+        b[:len(code)] = code
+    return [(va, 0x333, bytes(b)) for va, b in sorted(pg.items())]
+
+
+def write_records(path, recs, stream_va):
+    with open(path, 'wb') as f:
+        for va, fl, b in recs:
+            f.write(struct.pack('<QQQ', va, len(b), fl | (STREAM_FLAG if va == stream_va else 0)) + b)
+
+
+def seed(i):
+    i = ((i + 1) * 0x9E3779B1) & 0xffffffff
+    i ^= i >> 15
+    i = (i * 0x85EBCA77) & 0xffffffff
+    return i ^ i >> 13
+
+
+def vendor_expect(consts, base=None):
+    """rawcompute.c load_inputs model of the vendor sub_3_4 code, with multiplier k = consts[k-1] (k = 1..7) and
+    4097 for k = 0 (not in the constants: inferred immediate)."""
+    M = 0xffffffff
+    e = [seed(i) for i in range(1024)] if base is None else list(base)
+    mult = [4097] + list(consts[:7])
+    for b in range(32):
+        if base is None:
+            e[256 + b] = (seed(96 + b) - seed(128 + b)) & M
+        for k in range(8):
+            e[288 + 32 * k + b] = seed(32 * k + b) * mult[k] & M
+    return e
+
+
+def own_check(path):
+    """Read an OUT file back and decode its chain (offline self-check)."""
+    recs = load(path)
+    sva = [va for va, fl, b in recs if fl & STREAM_FLAG]
+    assert len(sva) == 1, 'exactly one stream record'
+    vas = sorted((va, va + len(b)) for va, fl, b in recs)
+    for (a0, a1), (b0, b1) in zip(vas, vas[1:]):
+        assert a1 <= b0, 'records overlap'
+    s = rd(recs, sva[0], 40)
+    print('stream %#x (%d records: %s)' % (sva[0], len(recs), ' '.join('%#x' % va for va, fl, b in recs)))
+    for b in range(5):
+        ws = s[8 * b:8 * b + 8]
+        print('  block %d: %s' % (b, cdm_block(ws)))
+        code_va, data_va = PDS_HEAP + (ws[2] & ~0xf), PDS_HEAP + (ws[1] & ~0xf)
+        try:
+            code, data = program_at(recs, code_va), rd(recs, data_va, 8 if b < 3 else 4)
+        except KeyError:
+            print('      (vendor program at %#x, not in this file)' % code_va)
+            continue
+        for l in dis(code):
+            print('      ' + l)
+        for l in explain_data(code, data):
+            print('    ' + l)
+
+
+VENDOR_OF = dict(stream=0x8000371000, desc=0x8000020c00, consts=0x8000391000, b2words=0x8000020700,
+                 sd_code=0xda0001d680, sd_data=0xda0001f000, k_code=0xda0001d700, k_data=0xda0001d780,
+                 b2_code=0xda0001ef00, b2_data=0xda0001ee80, b34_code=0xda00019b00, b34_data=0xda00019a80)
+
+
+def own_vs_dumps(d):
+    """For each capture: build our placement from its inputs (tail ours) and compare every structure word by word
+    with the vendor's at the vendor address. A difference is accepted only where the word is the address encoding
+    of a moved structure (own vs vendor: low/high 32 bits, PDS heap offset with its low flag bits)."""
+    import glob
+    import os
+    ok = 0
+    files = sorted(glob.glob(os.path.join(d, '*.va')))
+    for f in files:
+        B = load(f)
+        inp = inputs_of(B)
+        consts = rd(B, inp.pop('consts'), inp.pop('n_consts'))
+        out, L = build_own(consts=consts, **inp)
+        enc = {}
+        for k, own in L.items():
+            ven = VENDOR_OF[k]
+            enc[own & 0xffffffff] = ven & 0xffffffff
+            enc[own >> 32] = ven >> 32
+            if k not in ('stream', 'desc', 'consts', 'b2words'):
+                for lo in (0, 2, 4, 6, 0xa):
+                    enc[pds_off(own) | lo] = pds_off(ven) | lo
+        words = addr_words = 0
+        bad = []
+        for k, own in L.items():
+            if own not in out:
+                continue
+            ws = out[own]
+            got = rd(B, VENDOR_OF[k], len(ws))
+            for i, (x, y) in enumerate(zip(ws, got)):
+                words += 1
+                if x == y:
+                    continue
+                if enc.get(x) == y:
+                    addr_words += 1
+                else:
+                    bad.append('%s[%d] ours %08x vendor %08x' % (k, i, x, y))
+        print('%-8s %d words, %d differ only as moved addresses, %d other differences %s' % (
+            os.path.basename(f), words, addr_words, len(bad), '; '.join(bad)))
+        ok += not bad
+    print('%d of %d captures: our placement = vendor structures up to the moved addresses' % (ok, len(files)))
+    return ok == len(files)
+
+
 # ---------------------------------------------------------------- show
 
 CTX_NAMES = ['CDM_CONTEXT_PDS0', 'CDM_CONTEXT_PDS1', 'CDM_TERMINATE_PDS', 'CDM_TERMINATE_PDS1',
@@ -261,6 +476,45 @@ def main(a):
         show(a[1], a[2] if len(a) > 2 else None)
     elif a[0] == 'check':
         return 0 if check(a[1]) else 1
+    elif a[0] == 'own':
+        names = {'--wg': 'wg', '--buf': 'buf', '--size': 'size', '--shader': 'shader', '--len': 'code_len',
+                 '--stream': 'stream'}
+        kw, code, exp, base = {}, None, None, None
+        for k, v in zip(a[2::2], a[3::2]):
+            if k == '--code':
+                code = open(v, 'rb').read()
+                assert len(code) == 256, 'CODE must be 256 bytes (asm.py output)'
+                n = max(i + 1 for i in range(64) if struct.unpack_from('<I', code, 4 * i)[0])
+                assert struct.unpack_from('<I', code, 4 * n - 4)[0] >> 31, 'CODE does not end with a group end'
+                kw['shader'], kw['code_len'] = OWN_USC, 4 * n
+            elif k == '--consts':
+                kw['consts'] = [int(x, 0) for x in v.split(',')]
+            elif k == '--tail':
+                kw['tail'] = v
+            elif k == '--b2':
+                kw['b2'] = v
+            elif k == '--expect':
+                exp = v
+            elif k == '--expect-base':
+                base = [int(x, 16) for x in open(v).read().split()]
+                assert len(base) == 1024
+            else:
+                kw[names[k]] = int(v, 0)
+        out, L = build_own(**kw)
+        recs = pages(out, code)
+        write_records(a[1], recs, L['stream'])
+        for va, fl, b in recs:
+            print('%#x size 0x1000%s' % (va, '  (control stream)' if va == L['stream'] else ''))
+        for addr, ws in sorted(out.items()):
+            print('  %#x: %s' % (addr, ' '.join('%08x' % w for w in ws)))
+        if exp:
+            if code is not None and base is None:
+                raise SystemExit('with --code give --expect-base (mkraw.py expect file) as well')
+            open(exp, 'w').write('\n'.join('%08x' % x for x in vendor_expect(kw.get('consts', VENDOR_CONSTS), base)))
+    elif a[0] == 'owncheck':
+        own_check(a[1])
+    elif a[0] == 'owndumps':
+        return 0 if own_vs_dumps(a[1]) else 1
     elif a[0] == 'build':
         kw = {}
         names = {'--wg': 'wg', '--buf': 'buf', '--size': 'size', '--shader': 'shader', '--len': 'code_len', '--consts': 'consts'}

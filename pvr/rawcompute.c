@@ -5,10 +5,19 @@
 //   rawcompute --connect                       DRM version, connect, alignment check, disconnect
 //   rawcompute --alloc  [MASK]                 plus memory context, heaps, buffers, va.bin, CPU write/readback, free
 //   rawcompute --submit [MASK [CODE EXPECT]]   plus compute context, one KickCDM, wait (2 s), check 1024 words, free
+//   rawcompute --submit-own OWN [MASK [EXPECT]] as --submit, but also loads OWN (tools/pds.py own: va.bin format, records
+//                                              u64 va, size, flags, data; flags bit 32 marks the control stream) and
+//                                              takes the control stream from it (FW command +0x18 = its address).
+//                                              MASK default 0xffffff, 0 = no vendor buffer at all. EXPECT: 1024 hex
+//                                              words, default the vendor sub_3_4 model. Records must be page-aligned
+//                                              and must not overlap each other, rawcompute's own buffers or the va.bin
+//                                              buffers MASK selects: checked before the device is opened.
+//   rawcompute --check-own OWN [MASK]          only that check, no device (also builds and runs on the Mac)
 //
 // MASK chooses vendor-prepared buffers from ./va.bin by index (made by vadump.c with capcomp sub_3_4.spv; it holds
 // vendor shader code: do not commit it). Default 0xffffff = all CPU-readable 0x333 buffers. 0xe3fb10 is enough (4, 8, 9, 11-17,
-// 22, 23); 0xe35110, only those the trace below reaches, is not. Index 21 (the stream) is always written by us instead.
+// 22, 23); 0xe35110, only those the trace below reaches, is not (it lacks 11: the block-2 USC code 0xe00023aa80,
+// stored >> 2; see PDS-NOTES.md section 5, inferred). Index 21 (the stream) is always written by us instead.
 // CODE: a 256-byte file from tools/asm.py (asmrun's NEW.bin), written at the shader address; the PDS end word is
 // recomputed from its length. EXPECT: text file with the 1024 expected words (hex). Without CODE the vendor's
 // sub_3_4 code from va.bin runs and the expected words are computed here (t = r3 - r4).
@@ -236,23 +245,80 @@ static uint32_t code[64]; static int code_words; // 0 = keep the vendor code fro
 static struct { uint64_t heap, base; } H[16]; static struct buf X[32]; static int nx, nh;
 static uint32_t want = 0xffffff;
 static volatile uint32_t *cpu_at(uint64_t va) { for (int i = 0; i < nx; i++) if (X[i].va <= va && va < X[i].va + X[i].size) return (volatile uint32_t *)((uint8_t *)X[i].cpu + (va - X[i].va)); return 0; }
-static int do_extra(void) {
+static int make_heaps(void) {
+  if (nh) return 0;
   for (uint32_t i = 0; i < 16; i++) { if (i == HEAP_GENERAL) { H[i].heap = heap; H[i].base = HEAP_BASE; nh++; continue; }
     char hname[160] = {0}; struct in_hdetail ih = {(uint64_t)(uintptr_t)hname, 0, i, sizeof hname}; struct out_hdetail oh = {0};
     if (br("HEAPCFGHEAPDETAILS", 6, 25, &ih, sizeof ih, &oh, sizeof oh, 32)) return -1;
     struct in_heap ihc = {ctx, 0, i}; struct out_handle ohc = {0}; if (br("DEVMEMINTHEAPCREATE", 6, 11, &ihc, sizeof ihc, &ohc, sizeof ohc, 8)) return -1;
     H[i].heap = ohc.h; H[i].base = oh.base; nh++; }
+  return 0; }
+// Allocate one prepared buffer in the heap whose base is the highest one at or below va, and fill it from f.
+static int load_rec(FILE *f, uint64_t va, uint64_t size, const char *ann) {
+  if (nx == 32) return fail("too many prepared buffers", 0);
+  uint64_t best = 0, saved = heap; heap = 0; for (int i = 0; i < 16; i++) if (H[i].base <= va && H[i].base >= best) { best = H[i].base; heap = H[i].heap; }
+  struct buf *b = &X[nx++]; *b = (struct buf){va, size, 0x333, 0, 0, 0}; int r = alloc_buf(b, ann); heap = saved; if (r) return -1;
+  static uint32_t pg[1024]; volatile uint32_t *d = b->cpu; for (uint64_t k = 0; k < size / 4; k += 1024) { if (fread(pg, 4096, 1, f) != 1) return fail("short prepared-buffer file", 0); for (int j = 0; j < 1024; j++) d[k + j] = pg[j]; }
+  return 0; }
+static int do_extra(void) {
+  if (make_heaps()) return -1;
   FILE *f = fopen("va.bin", "rb"); if (!f) return fail("va.bin", errno);
-  uint64_t h[3]; int idx = 0; uint64_t saved = heap;
+  uint64_t h[3]; int idx = 0;
   while (fread(h, 8, 3, f) == 3) { int skip = h[0] == VA_AUX || h[0] == VA_STREAM || h[2] != 0x333 || !(want >> idx & 1); idx++;
     if (skip) { fseek(f, (long)h[1], SEEK_CUR); continue; }
-    if (nx == 32) { fclose(f); return fail("too many va.bin buffers", 0); }
-    uint64_t best = 0; heap = 0; for (int i = 0; i < 16; i++) if (H[i].base <= h[0] && H[i].base >= best) { best = H[i].base; heap = H[i].heap; }
-    struct buf *b = &X[nx++]; *b = (struct buf){h[0], h[1], 0x333, 0, 0, 0}; int r = alloc_buf(b, "rawcompute extra"); heap = saved; if (r) { fclose(f); return -1; }
-    static uint32_t pg[1024]; volatile uint32_t *d = b->cpu; for (uint64_t k = 0; k < h[1] / 4; k += 1024) { if (fread(pg, 4096, 1, f) != 1) { fclose(f); return fail("short va.bin", 0); } for (int j = 0; j < 1024; j++) d[k + j] = pg[j]; }
+    if (load_rec(f, h[0], h[1], "rawcompute extra")) { fclose(f); return -1; }
     printf("diag extra #%d 0x%llx size 0x%llx\n", idx - 1, (unsigned long long)h[0], (unsigned long long)h[1]); }
   fclose(f); return 0; }
+
+// Our own structures (pds.py own). The stream record (flags bit 32) at VA_STREAM is copied into bufs[2]; elsewhere it
+// is allocated like the others and the FW command's +0x18 is pointed at it.
+static const char *own_path, *own_expect; static uint64_t own_stream;
+struct span { uint64_t va, end; const char *what; };
+static int overlaps(struct span *s, int n, uint64_t va, uint64_t end, const char *what) {
+  for (int i = 0; i < n; i++) if (va < s[i].end && s[i].va < end) {
+    fprintf(stderr, "STOP: %s 0x%llx..0x%llx overlaps %s 0x%llx..0x%llx\n", what, (unsigned long long)va, (unsigned long long)end, s[i].what, (unsigned long long)s[i].va, (unsigned long long)s[i].end);
+    return 1; }
+  return 0; }
+// Before the device is opened: read the headers of OWN and of va.bin (MASK), refuse overlaps and bad records.
+static int own_precheck(void) {
+  static struct span s[80]; int n = 0; uint64_t h[3];
+  for (int i = 0; i < 4; i++) s[n++] = (struct span){bufs[i].va, bufs[i].va + bufs[i].size, "rawcompute buffer"};
+  FILE *f;
+  if (want) { if (!(f = fopen("va.bin", "rb"))) return fail("va.bin", errno);
+    int idx = 0; while (fread(h, 8, 3, f) == 3) { int skip = h[0] == VA_AUX || h[0] == VA_STREAM || h[2] != 0x333 || !(want >> idx & 1); idx++;
+      fseek(f, (long)h[1], SEEK_CUR); if (skip) continue;
+      if (n == 80) { fclose(f); return fail("too many records", 0); }
+      s[n++] = (struct span){h[0], h[0] + h[1], "va.bin buffer"}; }
+    fclose(f); }
+  if (!(f = fopen(own_path, "rb"))) return fail("OWN file", errno);
+  int nown = 0, nstream = 0;
+  while (fread(h, 8, 3, f) == 3) {
+    uint64_t va = h[0], size = h[1], fl = h[2];
+    if ((va | size) & 0xfff || !size || size > 0x100000 || (fl & 0xffffffffull) != 0x333 || fl >> 33) { fclose(f); fprintf(stderr, "STOP: OWN record 0x%llx size 0x%llx flags 0x%llx: need page-aligned, <= 1 MiB, flags 0x333 (+bit 32)\n", (unsigned long long)va, (unsigned long long)size, (unsigned long long)fl); return -1; }
+    if (fl >> 32) { nstream++; own_stream = va;
+      if (va == VA_STREAM) { if (size > bufs[2].size) { fclose(f); return fail("OWN stream larger than the stream buffer", 0); } fseek(f, (long)size, SEEK_CUR); nown++; continue; } }
+    if (n == 80 || nown == 24) { fclose(f); return fail("too many records", 0); }
+    if (overlaps(s, n, va, va + size, "OWN record")) { fclose(f); return -1; }
+    s[n++] = (struct span){va, va + size, "OWN record"}; nown++;
+    if (fseek(f, (long)size, SEEK_CUR)) { fclose(f); return fail("short OWN file", 0); } }
+  fclose(f);
+  if (nstream != 1) return fail("OWN needs exactly one control stream record (flags bit 32)", (uint32_t)nstream);
+  if (n - 4 > 32) return fail("va.bin and OWN buffers together exceed 32", (uint32_t)(n - 4));
+  printf("ok OWN %d records, stream 0x%llx, no overlap with %d other buffers\n", nown, (unsigned long long)own_stream, n - nown + (own_stream == VA_STREAM));
+  return 0; }
+static int do_own(void) {
+  if (make_heaps()) return -1;
+  FILE *f = fopen(own_path, "rb"); if (!f) return fail("OWN file", errno);
+  uint64_t h[3];
+  while (fread(h, 8, 3, f) == 3) {
+    if (h[2] >> 32 && h[0] == VA_STREAM) { // into our stream buffer
+      static uint32_t pg[1024]; volatile uint32_t *d = bufs[2].cpu;
+      for (uint64_t k = 0; k < h[1] / 4; k += 1024) { if (fread(pg, 4096, 1, f) != 1) { fclose(f); return fail("short OWN file", 0); } for (int j = 0; j < 1024; j++) d[k + j] = pg[j]; }
+    } else if (load_rec(f, h[0], h[1], "rawcompute own")) { fclose(f); return -1; }
+    printf("diag own 0x%llx size 0x%llx%s\n", (unsigned long long)h[0], (unsigned long long)h[1], h[2] >> 32 ? " (control stream)" : ""); }
+  fclose(f); __sync_synchronize(); return 0; }
 static int free_extra(void) { for (int i = nx - 1; i >= 0; i--) if (free_buf(&X[i])) return -1;
+  nx = 0;
   for (int i = 15; i >= 0; i--) if (nh && i != HEAP_GENERAL && H[i].heap && unref("DEVMEMINTHEAPDESTROY", 6, 12, H[i].heap)) return -1;
   return 0; }
 
@@ -284,12 +350,15 @@ static int do_submit(void) {
   uint64_t cctx = oc.h;
 
   volatile uint32_t *s = bufs[2].cpu, *d = bufs[3].cpu;
-  for (int i = 0; i < 40; i++) s[i] = stream_tmpl[i];
+  uint32_t fw[30]; memcpy(fw, fw_cmd, sizeof fw);
+  if (own_path) { fw[6] = (uint32_t)own_stream; fw[7] = (uint32_t)(own_stream >> 32); // stream from OWN, stream_tmpl unused
+    printf("diag FW command +0x18 = 0x%llx (OWN stream)\n", (unsigned long long)own_stream); }
+  else for (int i = 0; i < 40; i++) s[i] = stream_tmpl[i];
   for (uint32_t i = 0; i < 1024; i++) d[i] = seed(i);
   __sync_synchronize();
   char fence_name[32] = "Compute dispatch"; uint32_t dummy_flags[1] = {0};
-  struct in_kick ik = {0, cctx, 0, 0, (uint64_t)(uintptr_t)dummy_flags, (uint64_t)(uintptr_t)fw_cmd, (uint64_t)(uintptr_t)fence_name, 0, 0,
-                       -1, -1, tl, 0, sizeof fw_cmd, 1 /* CAPTURE job ref */, 0, 0 /* CAPTURE: workgroups/items 0 */, 0, 0};
+  struct in_kick ik = {0, cctx, 0, 0, (uint64_t)(uintptr_t)dummy_flags, (uint64_t)(uintptr_t)fw, (uint64_t)(uintptr_t)fence_name, 0, 0,
+                       -1, -1, tl, 0, sizeof fw, 1 /* CAPTURE job ref */, 0, 0 /* CAPTURE: workgroups/items 0 */, 0, 0};
   struct out_kick ok = {0, -1, 0};
   double t0 = now();
   if (br("RGXKICKCDM", 129, 8, &ik, sizeof ik, &ok, sizeof ok, 0)) { close(tl); return -1; }
@@ -314,38 +383,53 @@ static int do_submit(void) {
   return r ? -1 : (good == 1024 && !dirty ? 0 : -1);
 }
 
+static int read_expect(const char *path) {
+  FILE *f = fopen(path, "r"); if (!f) return fail("EXPECT file", errno);
+  for (int i = 0; i < 1024; i++) if (fscanf(f, "%x", &expect[i]) != 1) { fclose(f); return fail("EXPECT needs 1024 hex words", (uint32_t)i); }
+  fclose(f); return 0; }
+static void vendor_expect(void) { // vendor sub_3_4: v[256+b] = r3 - r4, v[288+32k+b] = rk * (4097 + 34k), the rest unchanged (measured 7 of 7 runs)
+  for (uint32_t i = 0; i < 1024; i++) expect[i] = seed(i);
+  for (uint32_t b = 0; b < 32; b++) { expect[256 + b] = seed(96 + b) - seed(128 + b);
+    for (uint32_t k = 0; k < 8; k++) expect[288 + 32 * k + b] = seed(32 * k + b) * (4097 + 34 * k); } }
 static int load_inputs(int argc, char **argv) {
+  if (own_path) { // --submit-own OWN [MASK [EXPECT]]
+    if (own_expect) return read_expect(own_expect);
+    vendor_expect(); return 0; }
   if (argc > 4) {
     FILE *f = fopen(argv[3], "rb"); if (!f) return fail("CODE file", errno);
     size_t n = fread(code, 1, sizeof code, f); fclose(f);
     if (n != sizeof code) return fail("CODE must be 256 bytes (asm.py output)", (uint32_t)n);
     for (int i = 0; i < 64; i++) if (code[i]) code_words = i + 1;
     if (code_words < 2 || !(code[code_words - 1] >> 31)) return fail("CODE does not end with a group end (bit 31)", (uint32_t)code_words);
-    f = fopen(argv[4], "r"); if (!f) return fail("EXPECT file", errno);
-    for (int i = 0; i < 1024; i++) if (fscanf(f, "%x", &expect[i]) != 1) { fclose(f); return fail("EXPECT needs 1024 hex words", (uint32_t)i); }
-    fclose(f);
+    if (read_expect(argv[4])) return -1;
   } else if (argc > 3) return fail("give both CODE and EXPECT", 0);
-  else { // vendor sub_3_4: v[256+b] = r3 - r4, v[288+32k+b] = rk * (4097 + 34k), the rest unchanged (measured 7 of 7 runs)
-    for (uint32_t i = 0; i < 1024; i++) expect[i] = seed(i);
-    for (uint32_t b = 0; b < 32; b++) { expect[256 + b] = seed(96 + b) - seed(128 + b);
-      for (uint32_t k = 0; k < 8; k++) expect[288 + 32 * k + b] = seed(32 * k + b) * (4097 + 34 * k); }
-  }
+  else vendor_expect();
   return 0;
 }
 
 int main(int argc, char **argv) {
   int stage = argc > 1 ? (!strcmp(argv[1], "--connect") ? 1 : !strcmp(argv[1], "--alloc") ? 2 : !strcmp(argv[1], "--submit") ? 3 : 0) : 0;
-  if (!stage) { fprintf(stderr, "usage: rawcompute --connect | --alloc [MASK] | --submit [MASK [CODE EXPECT]]\n"); return 2; }
-  if (argc > 2) want = (uint32_t)strtoul(argv[2], 0, 0);
+  int own = argc > 2 && (!strcmp(argv[1], "--submit-own") || !strcmp(argv[1], "--check-own"));
+  if (own) {
+    own_path = argv[2]; stage = argv[1][2] == 's' ? 3 : 0;
+    if (argc > 5 || (stage == 0 && argc > 4)) { fprintf(stderr, "usage: rawcompute --submit-own OWN [MASK [EXPECT]] | --check-own OWN [MASK]\n"); return 2; }
+    if (argc > 3) want = (uint32_t)strtoul(argv[3], 0, 0);
+    own_expect = argc > 4 ? argv[4] : 0;
+    if (own_precheck()) return 1;
+    if (!stage) { printf("DONE\n"); return 0; }
+  }
+  if (!stage) { fprintf(stderr, "usage: rawcompute --connect | --alloc [MASK] | --submit [MASK [CODE EXPECT]] | --submit-own OWN [MASK [EXPECT]] | --check-own OWN [MASK]\n"); return 2; }
+  if (!own && argc > 2) want = (uint32_t)strtoul(argv[2], 0, 0);
   if (load_inputs(argc, argv)) return 1;
   fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
   if (fd < 0) { fprintf(stderr, "STOP: open renderD128 errno %d\n", errno); return 1; }
   int r = do_connect();
   if (!r && stage >= 2) r = do_alloc();
   if (!r && stage >= 2 && want) r = do_extra();
+  if (!r && own_path) r = do_own();
   if (!r && stage >= 3) r = do_submit();
   if (r) { close(fd); printf("FAILED\n"); return 1; }
-  if (stage >= 2 && want && free_extra()) r = -1;
+  if (stage >= 2 && (want || own_path) && free_extra()) r = -1;
   if (stage >= 2 && !r && do_free()) r = -1;
   if (!r && do_disconnect()) r = -1;
   close(fd);
