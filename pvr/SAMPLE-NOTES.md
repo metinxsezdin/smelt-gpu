@@ -167,3 +167,22 @@ it is not derived. Tests: fit 5/5 (t2, t3, t4, t4_sh, B_t4_mu: the blind miss, u
    - then `800101dc`, `0000029c 8004|8010 0000`, the tile-write group (`8012686a` / `805260ea`, TEXTURE-NOTES 13.5)
      and the end group `8000031c`.
    The words around the sample are recorded here; their fields belong to the fragment backend (ISA-FRAG-NOTES).
+
+## 6. Batch lod13: the 020335d65f shape (SP/lod13, tools/lod13_gen.py, captri12; run 2026-12-17 18:58-18:59, no stop)
+Our own shader: 1-13 textureLod samples of one 4x4 texture, the first straight from a varying and the rest at computed
+coordinates (v0.xy*0.5 + k), unequal weights, o0 BGRA8 + o1 RGBA16F (weights reversed). 14 runs, 3 blind.
+- Pictures: fit 11/11, blind 3/3 (expected words hashed before capture, commit of tools/lod13_gen.py).
+- [meas] The main program is the third segment (page +0x100 after the 13- and 4-group ones). n1 10 groups, n2 25,
+  n4 49, n8 91, n13 94 (n13 with one output: one segment of 95 groups, a different layout, not read yet).
+- [meas] Order: the samples come in source order; each computed coordinate (2 groups) sits right before its sample.
+  For n <= 8 every sample is issued before the first consumer group (n4: samples at groups 1, 6, 9, 12, first fma at 13),
+  so up to 8 results are outstanding. n13: 10 samples back to back (groups 1-30), then 3 more interleaved with the
+  sums (40, 46, 61): the vendor keeps at most about 10 outstanding [fit, 1 run + blind B_n13r the same shape].
+- [meas] Sample word 1 varies only in bits 0-5, 16-17, 26 and 29 with the sample's position, and in bits 8-11 with the
+  LOD source (0x800 literal, 0x100 uniform), as in section 1. Bits 0-5/16-17/26/29 are the result register [guess:
+  not yet tied to the reading groups]. No separate wait group appears before the first consumer [meas]; how the
+  consumer waits is not decoded.
+- [meas] Two outputs end with the two groups `..1c`/`..dc` (marks), as in a single output; the RGBA16F write form is
+  not decoded.
+- Not proven, so sample.rs is not extended: the result register field and the wait. Next: one-change pairs (same n,
+  sample k moved) to tie word 1 bits to the reading group's source field.
