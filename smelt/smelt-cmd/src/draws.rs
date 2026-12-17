@@ -339,6 +339,58 @@ pub struct DrawProg {
     pub vs_outputs: u32,
 }
 
+/// A textured fragment job from its parameters alone: N literal words, M uniform words read from a buffer at
+/// byte offsets, one texture + sampler descriptor (7 words: image state + sampler), our USC program, and the
+/// pipeline's shared-program literals. Shared-register placement: the descriptor register comes from the USC
+/// program (`desc_ao`: the vendor compiler put it at 2, 4, 6 for N 3, 6, 9 but 24 for N 27, so it is no function of
+/// N), then uniforms at desc_ao + 7 and literals at uniforms + M + 2 [fit tap1/tap2 (N 3, M 3); held out, all words
+/// right: tap3 (N 9), blurC/blurD (N 6), blurBL (N 27, M 7 from offset 8)]; DMA order uniforms, literals, descriptor; shared block push 7 words to ao 1 + its literals 6 to ao 0xa.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FragJob {
+    pub lits: Vec<u32>,
+    /// (buffer address, byte offset of each uniform word)
+    pub ubo: (u64, Vec<u32>),
+    /// Descriptor address (image + sampler, 7 words), e.g. 0x8000020c00.
+    pub desc: u64,
+    /// First shared register of the descriptor, as the USC program reads it.
+    pub desc_ao: u32,
+    /// The pipeline's shared-program literal words (captures: 6 words, 0x55555556 ...).
+    pub shared_lits: Vec<u32>,
+    pub vs_outputs: u32,
+}
+
+/// Largest counts proven by a capture with this layout: literals 27 (blurBL), uniform words 7 (blurBL).
+pub const FRAG_JOB_MAX_LITS: usize = 27;
+pub const FRAG_JOB_MAX_UBO: usize = 7;
+
+/// [`FragJob`] -> the [`DrawProg`] for [`layout_prog_opt`]. Refuses by name what no capture proves: literal counts
+/// that are not a multiple of 3 up to 27, uniform words that are not 1..=7 contiguous words (offsets 0 and 8 seen).
+pub fn frag_job(j: &FragJob) -> Result<DrawProg, String> {
+    let n = j.lits.len();
+    if n == 0 || n % 3 != 0 || n > FRAG_JOB_MAX_LITS {
+        return Err(format!("refused: {n} literal words (proven: multiples of 3 up to {FRAG_JOB_MAX_LITS}; chaind13's 26-word form has another layout)"));
+    }
+    let (va, offs) = &j.ubo;
+    if offs.is_empty() || offs.len() > FRAG_JOB_MAX_UBO || offs[0] % 4 != 0 || offs.iter().enumerate().any(|(i, &o)| o != offs[0] + 4 * i as u32) {
+        return Err(format!("refused: uniform words at {offs:?} (proven: 1..={FRAG_JOB_MAX_UBO} contiguous words; split ones need a DMA each, unmeasured)"));
+    }
+    let m = offs.len() as u32;
+    let d = j.desc_ao;
+    let u = d + 7;
+    let l = u + m + 2;
+    Ok(DrawProg {
+        lits: vec![j.lits.clone(), j.shared_lits.clone()],
+        frag: vec![
+            Dma { src: Src::Va(va + offs[0] as u64), dst: u, words: m },
+            Dma { src: Src::Lit(0), dst: l, words: n as u32 },
+            Dma { src: Src::Va(j.desc), dst: d, words: 7 },
+        ],
+        frag_doutu: true,
+        shared: Some(vec![Dma { src: Src::Push(0), dst: 1, words: 7 }, Dma { src: Src::Lit(1), dst: 0xa, words: j.shared_lits.len() as u32 }]),
+        vs_outputs: j.vs_outputs,
+    })
+}
+
 /// VDM vertex block header by vertex output count [meas table, mkvary.py]; None for counts not seen.
 pub fn vertex_header(outputs: u32) -> Option<u32> {
     match outputs {
@@ -591,6 +643,18 @@ pub fn layout_prog_opt(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frag_job_rules() {
+        let j = |n: usize, offs: Vec<u32>, ao: u32| frag_job(&FragJob { lits: vec![0; n], ubo: (0x80_0037_2000, offs), desc: 0x80_0002_0c00, desc_ao: ao, shared_lits: vec![0; 6], vs_outputs: 4 });
+        // blurBL: 27 literals to ao 0x28, 7 uniform words from offset 8 to ao 0x1f, descriptor 7 words to ao 0x18
+        let p = j(27, (0..7).map(|i| 8 + 4 * i).collect(), 0x18).unwrap();
+        assert_eq!(p.frag, vec![Dma { src: Src::Va(0x80_0037_2008), dst: 0x1f, words: 7 }, Dma { src: Src::Lit(0), dst: 0x28, words: 27 }, Dma { src: Src::Va(0x80_0002_0c00), dst: 0x18, words: 7 }]);
+        assert!(j(39, vec![0, 4, 8], 2).unwrap_err().starts_with("refused"));
+        assert!(j(26, vec![0, 4, 8], 2).unwrap_err().starts_with("refused"));
+        assert!(j(3, vec![0, 8], 2).unwrap_err().starts_with("refused"));
+        assert!(j(3, (0..8).map(|i| 4 * i).collect(), 2).unwrap_err().starts_with("refused"));
+    }
+
     #[test]
     fn term_extent_sizes() {
         assert_eq!(term_extent(32, 32), 0);

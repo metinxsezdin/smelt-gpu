@@ -337,7 +337,7 @@ pub fn target_state(d: &Desc) -> Block {
         b.set(0x10, 0x100, Measured, "BGRA8 (0x100)");
     }
     if let Some(f) = d.target.rgba16f() {
-        b.set(0, f.image_state0, Measured, "RGBA16F 32x32: whole word [meas w03_h1]");
+        b.set(0, f.image_state0, Measured, "RGBA16F: (W-1) & 31 << 27 | 0x0e0299 (0x0e029c linear) [meas w03_h1, cap28 4 sizes]");
     }
     b
 }
@@ -507,8 +507,15 @@ pub fn fbc_entry(d: &Desc) -> Block {
     let mut b = Block::new("FBC table entry 0", 16);
     let (nib, measured) = d.fbc_nibble();
     let _ = nib; // the measured-size check stays with fbc_nibble; the value comes from the rule
-    b.set(0x00, ((d.layout.image >> 8) as u32) + crate::size::fbc_units(d.width(), d.height()), if measured { Measured } else { Guess },
-        "(image VA >> 8) + padded size in 64 KiB units (min 1)");
+    if d.target.rgba16f().is_some() {
+        // RGBA16F: padded bytes (next power of two, 8 bytes a pixel) >> 16, min 1 [meas cap28: 8 at 390x102, 1 at
+        // 92x20, 0x100 at 832x1792; 1 at 32x32 w03_h1]
+        let (wp, hp) = (d.width().next_power_of_two() as u64, d.height().next_power_of_two() as u64);
+        b.set(0x00, ((d.layout.image >> 8) as u32) + ((wp * hp * 8) >> 16).max(1) as u32, Measured, "(image VA >> 8) + RGBA16F padded bytes >> 16 (min 1)");
+    } else {
+        b.set(0x00, ((d.layout.image >> 8) as u32) + crate::size::fbc_units(d.width(), d.height()), if measured { Measured } else { Guess },
+            "(image VA >> 8) + padded size in 64 KiB units (min 1)");
+    }
     if let Some(f) = d.target.rgba16f().and_then(|f| f.fbc_format) {
         b.set(0x04, f, Measured, "RGBA16F format word [meas w03_h1]");
     } else {

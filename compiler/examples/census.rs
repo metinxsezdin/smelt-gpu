@@ -26,6 +26,23 @@ fn run(
     };
     let e = metal2vulkan_air::specialize(d, &r, &mut m)
         .map_err(|e| ("?".into(), format!("air specialize: {e:?}")))?;
+    if std::env::var("CENSUS_RTIN").is_ok() {
+        // colour targets read in place, from the entry's AIR metadata (no lowering needed): "?" = index not constant
+        let t: Vec<String> = e
+            .ep
+            .params
+            .iter()
+            .filter(|p| !p.unused)
+            .filter_map(|p| match &p.role {
+                metal2vulkan_air::abi::ParamRole::ColorInput { index, .. } => Some(match index {
+                    metal2vulkan_air::abi::AbiInt::Const(k) => k.to_string(),
+                    _ => "?".into(),
+                }),
+                _ => None,
+            })
+            .collect();
+        eprintln!("RTIN {}", t.join(","));
+    }
     let (f, coll) = lower::lower_collect(&e);
     let f = f.map_err(|e| ("?".into(), e.to_string()))?;
     let st = format!("{:?}", f.stage).to_lowercase();

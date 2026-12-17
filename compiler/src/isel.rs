@@ -422,7 +422,7 @@ pub const WRITE_WORDS: [(u32, u32, bool, &str); 4] = [
         0x8002_006a,
         0x8012_6c6a,
         true,
-        "own run passed, 35 programs",
+        "own runs passed (blurBL, HM1), 35 vendor programs",
     ),
     (0xf402_00aa, 0xf4b2_34aa, true, "own runs q6/q7/g3 passed"),
     (0x8000_00aa, 0x8000_76aa, true, "vendor word in 2 programs"),
