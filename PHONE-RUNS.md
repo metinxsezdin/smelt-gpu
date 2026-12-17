@@ -222,3 +222,7 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
     10 from our passes.rs, 35 from captures (clear program from capios ff1, second-background programs from cap21 B_lin_32), 9 by the
     single->B rule. **PASS** 1024/1024 (inside 128), same frozen prediction `ff9a4c77`. Not covered: the partial-render reload path.
     Census after marking this layout measured: drawable 300 -> 24,386 binds = 18.0 % (6 of 302 pipeline states). PHONE-STOP put back.
+- 2026-12-18 00:38, under the user's yes for `pm4` (`$B/ios3pm/pm4`). iOS 0, no fault, TA 1261 us, 3D 4 us, clean-up 0 errors.
+  - pm4 = pm3 with 7 more words from our passes.rs rules (`eot_desc_word`, `prbg_code`, `ed_word2`, `second_dma_word`, commit 3eb831d);
+    8 words differ from pm3 (second DMA word 04003100, no c0 image-state copy at +0x40, as in the CLEAR captures). **PASS** 1024/1024.
+    Still from captures: the clear program (12 words) and the second-background + DOUT U programs (25). PHONE-STOP put back.
