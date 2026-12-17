@@ -62,6 +62,35 @@ fn scatter(x: u64) -> u32 {
     SCATTER.iter().filter(|(a, _)| x >> a & 1 == 1).map(|(_, b)| 1 << b).sum::<u32>() << 16 | 0x019c
 }
 
+/// Low byte of +4 / +0xc: address bits 12..15 (12 -> 6, 13 -> 5, 14 -> 4, 15 -> 3).
+const SCATTER_LO: [(u32, u32); 4] = [(12, 6), (13, 5), (14, 4), (15, 3)];
+
+/// USC 0xe000249400 +0/+4/+8/+0xc for any target: two instructions holding the SPM buffer's size and address
+/// (`spm` = the layout's SPM address, `size` = page(Wp * Hp * 4)) [fit: 46 captures, cap2 s01-s16 (optimal, nofbc,
+/// linear), cap12, cap16, cap21; frozen d2f4854 before the capsz blind batch].
+pub fn usc_spm_words(size: u64, spm: u64) -> [u32; 4] {
+    let lo = |x: u64| SCATTER_LO.iter().filter(|(a, _)| x >> a & 1 == 1).map(|(_, b)| 1u32 << b).sum::<u32>();
+    [scatter(size), 0x8000_0400 | lo(size), scatter(spm), 0x8000_4400 | lo(spm)]
+}
+
+/// Optimal sizes captured whole and rebuilt word for word, accepted beyond the tile-count table: 1080x2410
+/// (cap21 single_opt_1080x2410; fit, the FBC header rule was read from it).
+pub const OPTIMAL_CAPTURED: [(u32, u32); 1] = [(1080, 2410)];
+
+/// FBC header of an optimal target: page(padded / 256) [fit: one page up to 1024x1024 padded, 0x20000 at
+/// 2048x4096 (cap21 single_opt_1080x2410)].
+pub fn fbc_header(w: u32, h: u32) -> u64 {
+    let (wp, hp) = padded(w, h);
+    page(wp as u64 * hp as u64 * 4 / 256)
+}
+
+/// What FBC entry 0 adds to (image VA >> 8): the padded size in 64 KiB units, at least 1 [fit: 1 up to 128x128,
+/// 4 at 256x256 (s06), 0x200 at 2048x4096 (cap21)].
+pub fn fbc_units(w: u32, h: u32) -> u32 {
+    let (wp, hp) = padded(w, h);
+    ((wp as u64 * hp as u64 * 4) >> 16).max(1) as u32
+}
+
 /// Rule for linear USC +0 and +8 (the USC store to the SPM buffer): +0 = scatter(SPM size page(Wp * Hp * 4)),
 /// +8 = scatter(SPM address = image 0x800036f000 + page(W * H * 4)). Found offline from the 29 sizes (leave-one-out
 /// 29/29 for +8 as a GF(2) map of the SPM page; +0 then by the same map of the size); not yet tested blind.

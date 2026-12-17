@@ -165,6 +165,15 @@ fn linear_sizes_against_cap12_and_cap16() {
         assert!(s.bufs > 20, "{run}: only {} buffers matched", s.bufs);
         bad.extend(s.wrong.iter().map(|x| format!("{run}: {x}")));
     }
+    // Optimal 1080x2410 (cap21, drawn in colour 0xc3965a21; fit: the FBC header rule was read from it).
+    if d.join("cap21/out/single_opt_1080x2410.log").is_file() {
+        let mut desc = Desc::new(target(1080, 2410, false, false));
+        desc.draws[0].colour = 0xc396_5a21;
+        desc.check().expect("optimal 1080x2410 accepted");
+        let s = score(&prepare(&sz32, &desc), &sz32, &truth(&d.join("cap21/out"), "single_opt_1080x2410"));
+        println!("cap21 single_opt_1080x2410: changed words {} / {}, all {} / {}", s.changed_right, s.changed, s.right, s.total);
+        bad.extend(s.wrong.iter().map(|x| format!("single_opt_1080x2410: {x}")));
+    }
     for b in &bad {
         println!("WRONG {b}");
     }

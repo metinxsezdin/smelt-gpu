@@ -156,7 +156,7 @@ impl Layout {
         let (w, h) = (t.width as u64, t.height as u64);
         let (wp, hp) = t.pow2();
         let padded = page(wp as u64 * hp as u64 * 4);
-        let image_size = if t.linear() { page(t.row_pitch() * h) } else { padded + 0x1000 };
+        let image_size = if t.linear() { page(t.row_pitch() * h) } else { padded + crate::size::fbc_header(t.width, t.height) };
         let image = 0x80_0036_f000;
         let spm = image + image_size;
         let vertex = spm + padded; // the SPM buffer keeps the padded size, even for linear (s13)
@@ -360,6 +360,13 @@ impl Desc {
         crate::size::linear_usc(self.width(), self.height())
     }
 
+    /// USC 0xe000249400 +0..+0xc by the SPM rule (crate::size::usc_spm_words), for any size and tiling.
+    pub fn usc_words_rule(&self) -> [u32; 4] {
+        let (wp, hp) = self.target.pow2();
+        // The vendor layout's SPM address, as measured (also for rawtri's fixed `Layout::keep`, lin32).
+        crate::size::usc_spm_words(page(wp as u64 * hp as u64 * 4), Layout::vendor(&self.target).spm)
+    }
+
     /// FBC entry 0 low nibble: 1 up to 128x128, 4 at 256x256 [meas s06 only], and whether it was measured.
     pub fn fbc_nibble(&self) -> (u32, bool) {
         let (w, h) = (self.width(), self.height());
@@ -379,13 +386,14 @@ impl Desc {
         }
         if !self.force {
             let (tx, ty) = self.target.tiles();
-            if !self.target.linear() && !self.usc_tile_words().1 {
+            let captured = !self.target.linear() && crate::size::OPTIMAL_CAPTURED.contains(&(w, h));
+            if !self.target.linear() && !captured && !self.usc_tile_words().1 {
                 return Err(Error::Unmeasured(format!("USC words for {} tiles of 32x32 ({w}x{h})", tx * ty)));
             }
             if self.target.linear() && self.usc_linear_words().is_none() {
                 return Err(Error::Unmeasured(format!("USC words of a linear {w}x{h} target (size not captured)")));
             }
-            if self.target.fbc() && !self.fbc_nibble().1 {
+            if self.target.fbc() && !captured && !self.fbc_nibble().1 {
                 return Err(Error::Unmeasured(format!("FBC entry of a {w}x{h} target")));
             }
         }

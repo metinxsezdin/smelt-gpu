@@ -482,8 +482,9 @@ unknowns! {
 pub fn fbc_entry(d: &Desc) -> Block {
     let mut b = Block::new("FBC table entry 0", 16);
     let (nib, measured) = d.fbc_nibble();
-    b.set(0x00, ((d.layout.image >> 8) as u32) | nib, if measured { Measured } else { Guess },
-        "(image VA >> 8) | 1 (4 at 256x256)");
+    let _ = nib; // the measured-size check stays with fbc_nibble; the value comes from the rule
+    b.set(0x00, ((d.layout.image >> 8) as u32) + crate::size::fbc_units(d.width(), d.height()), if measured { Measured } else { Guess },
+        "(image VA >> 8) + padded size in 64 KiB units (min 1)");
     let rgba = if d.target.format == Format::Rgba8 { 1 << 18 } else { 0 };
     b.set(0x04, UNKNOWN_FBC_004.value | rgba, Partial, "RGBA8 (bit 18) | UNKNOWN_FBC_004");
     b
@@ -544,6 +545,9 @@ pub fn usc_words(d: &Desc) -> Vec<BitPatch> {
             k = Guess;
         }
     }
+    // The words themselves: the SPM rule (equal to the tables wherever they were measured); `k` keeps the tables'
+    // verdict on whether this size is proven.
+    w = d.usc_words_rule();
     let names = ["USC tile-count word (+0)", "USC tile-count word (+4)", "USC tile-count word (+8)", c_name];
     for (i, v) in w.into_iter().enumerate() {
         out.push(BitPatch { va: p.usc_tile_words + 4 * i as u64, mask: !0, value: v, src: Src { kind: k, name: names[i] } });

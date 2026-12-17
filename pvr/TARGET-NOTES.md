@@ -333,3 +333,11 @@ place for size rules (pass end-of-tile words by tile count, cap19, belong there 
   missing, the drawable included. Most created: 104x32 (435), 512x224 (411), 164x164, 280x12, 74x6, 76x8,
   200x440, 202x442, 174x174. With the SPM scatter rule the USC words are predicted for any size; a few blind
   captures (780x1740, 512x224, 104x32) would test it before acceptance is widened.
+- One rule for all four USC words 0xe000249400 (frozen d2f4854, mksize usc_spm_words, smelt_cmd::size::usc_spm_words):
+  +0 = hi(size), +4 = 0x80000400 | lo(size), +8 = hi(spm), +c = 0x80004400 | lo(spm), size = page(Wp*Hp*4), lo =
+  address bits 12..15 (12->6, 13->5, 14->4, 15->3). The +4 "0x40 >> L" and the linear +c "rev4(k)" rules and the
+  nofbc +c low byte 0 are all this. FBC header = page(padded / 256); FBC entry 0 = (VA >> 8) + max(1, padded >> 16).
+  Fit (not blind): 46 captures right except cap21's colour inputs. cap21 single_opt_1080x2410: the rule as of
+  ad4f1ed (before I saw it) predicted +0 and +4 right and +8 wrong (6d20019c for 0928019c: one-page FBC header
+  assumed); the header and FBC entry rules were read from it. Optimal 1080x2410 is now accepted as a captured size
+  (312615/312615 words). Blind batch SP/capsz (15 iOS sizes, predictions in SP/capsz/pred.txt) waits for the phone.
