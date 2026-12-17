@@ -10,7 +10,9 @@
 pub mod build;
 pub mod desc;
 pub mod draws;
+pub mod fixed;
 pub mod passes;
+pub mod pds;
 pub mod size;
 pub mod snap;
 pub mod texstate;
