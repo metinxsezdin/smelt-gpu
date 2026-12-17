@@ -289,6 +289,8 @@ The GPU work so far (instructions, launch programs, commands, submits) is needed
 Done: register fields, group length, end of program, own sub/mul chains (bit 45), fill, compute and a triangle without the vendor libraries, our own
 operations of any length in compute; load/store count and stride on the GPU (`pvr/ISA-NOTES.md`); PDS data, descriptor and stream rebuilt byte
 for byte offline (`pvr/tools/pds.py`, `pvr/PDS-NOTES.md`, not run on the GPU).
+Target size: `pvr/tools/mksize.py` makes the 64x64 inputs from the 32x32 ones (equal to the capture in every word that can be checked; a fit to
+those two sizes, not run on the GPU). Uncompressed targets: not captured yet, plan of 16 captures in `pvr/TARGET-NOTES.md`.
 
 Next:
 1. Loads and stores: the store source register is not solved, the load destination (bits 61-63) is measured for two values only. Two safe runs are planned
