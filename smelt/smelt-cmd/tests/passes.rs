@@ -306,3 +306,74 @@ fn tile_mask_word_against_captures() {
     eprintln!("tile mask word: {right} right, wrong {wrong:?}");
     assert!(wrong.len() <= 1);
 }
+
+/// 3-target iOS pass layout (c0 BGRA8 stored, c1 RGBA16F memoryless, c2 R32F memoryless) for a draw writing only c0,
+/// checked word-for-word against capios/ff1..2, capff2/fv1..4, and cap19/B_premul_32. Needs $SMELT_SP or $SMELT_ATTACH_DATA.
+#[test]
+fn ios_3target_c0_only_against_captures() {
+    use smelt_cmd::build::target_state;
+    use smelt_cmd::fixed::TARGET_STATE_20;
+    use smelt_cmd::snap::Snapshot;
+    use smelt_cmd::{Desc, Format, Target, Tiling};
+    let Some(root) = std::env::var_os("SMELT_SP").or_else(|| std::env::var_os("SMELT_ATTACH_DATA")).map(PathBuf::from) else {
+        return;
+    };
+    let atts = [
+        Attachment { format: AttFormat::Bgra8, load: LoadOp::Clear, store: true, memoryless: false, clear: [0; 2] },
+        Attachment { format: AttFormat::Rgba16f, load: LoadOp::Clear, store: false, memoryless: true, clear: [0; 2] },
+        Attachment { format: AttFormat::R32f, load: LoadOp::Clear, store: false, memoryless: true, clear: [0; 2] },
+    ];
+    let lay = tile_layout(&atts).unwrap();
+    assert_eq!((lay.offsets.as_slice(), lay.words), ([0u32, 2, 1].as_slice(), 4));
+    let want_eot = eot_program_t(&atts, None, false).unwrap().words;
+    let cs = clear_setup(&atts).unwrap();
+    assert_eq!((cs.clear_words, cs.dma2_dest), (Some(4), Some(4)));
+    let want_mask = tile_mask_word(&atts).unwrap();
+    assert_eq!(want_mask, 0x000f_0004);
+    let want_pr = pr_program(&atts, 32, 32, pass_spm(&atts, 32, 32, false)).unwrap().words;
+    let d = Desc::new(Target { width: 32, height: 32, tiling: Tiling::Optimal, format: Format::Bgra8 });
+    let mut want_t0 = target_state(&d).words;
+    want_t0.extend_from_slice(&TARGET_STATE_20);
+
+    let runs = [
+        ("capios/out", "ff1_unpremul"),
+        ("capios/out", "ff2_cmpsel"),
+        ("capff2/out", "fv1_max0125"),
+        ("capff2/out", "fv2_nomax"),
+        ("capff2/out", "fv3_ge"),
+        ("capff2/out", "fv4_swap"),
+    ];
+    let mut checked = 0;
+    for (sub, name) in runs {
+        let p = root.join(sub).join(format!("{name}.va.ta3d"));
+        if !p.is_file() { continue; }
+        let m = load(&p);
+        assert_eq!(eot_of(&m).as_deref(), Some(want_eot.as_slice()), "{name}: eot");
+        assert_eq!(pds_after_eot(&m), (Some(4), Some(4)), "{name}: eot PDS DMAs");
+        assert_eq!(rd(&m, 0xda_0001_d684, 1), Some(vec![want_mask]), "{name}: tile_mask_word");
+        assert_eq!(rd(&m, 0xda_0001_d800, 2), Some(vec![0xf000_1000, 0xf400_1812]), "{name}: P_EOT_CODE");
+        let pr_ptr = rd(&m, 0xda_0001_d980, 1).unwrap()[0];
+        let got_pr = prog(&m, 0xe0_0000_0000 + 4 * pr_ptr as u64);
+        assert_eq!(got_pr.len(), want_pr.len(), "{name}: pr_program len");
+        for i in 0..got_pr.len() {
+            if i != 2 && i != 3 {
+                assert_eq!(got_pr[i], want_pr[i], "{name}: pr_program[{i}]");
+            }
+        }
+        assert_eq!(rd(&m, 0xf0_4001_1000, 10), Some(want_t0.clone()), "{name}: target_state");
+        assert_eq!(rd(&m, 0xed_0000_0d18, 1), Some(vec![0x0800_0101]), "{name}: 0xed word 2");
+        assert_eq!(rd(&m, 0xda_0001_f028, 1), Some(vec![0x9000_0004]), "{name}: frag colour DMA");
+        checked += 1;
+    }
+    assert_eq!(checked, 6, "expected all 6 capios/capff2 c0-only captures under {}", root.display());
+
+    let c19 = root.join("cap19/out");
+    if c19.join("B_premul_32.log").is_file() {
+        let tr = Snapshot::load_capture(&c19, "B_premul_32").unwrap();
+        let tr_rd = |va: u64, n: usize| tr.find(va, n).map(|(i, k)| tr.bufs[i].words[k..k + n].to_vec());
+        assert_eq!(tr_rd(0xf0_4001_1040, 10), tr_rd(0xf0_4001_1000, 10), "B_premul_32: target_state +0x40");
+        assert_eq!(tr_rd(0xed_0000_0d18, 1), Some(vec![0x0800_0101]), "B_premul_32: 0xed word 2");
+        assert_eq!(tr_rd(0xda_0001_f028, 1), Some(vec![0x9000_4004]), "B_premul_32: blended frag DMA");
+        assert_eq!(tr_rd(0x80_0037_d128, 1), Some(vec![0x022e_0f00]), "B_premul_32: draw state ISPA premul");
+    }
+}

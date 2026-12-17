@@ -426,6 +426,10 @@ Larger priority (count by another agent, 2026-12-17): 1,819 of the passes that u
 c1 or c2. So the single next thing to prove is the 3-target layout with a draw that writes only c0. The captures
 `$B/capios` and `$B/capff2` (variants ff1 and ff2) are in exactly that layout.
 
+Update (2026-12-17, Step 1):
+- [meas offline] Shape B (`B_bgra8ld_mh_mr_32`) `pass_assemble` reached-word diff is now **0** (`$B/passasm7`, `reachdiff_all.py`): `passes.rs` (`build_with_pass`) now emits `P_BG_DESC` (`tile_mask_word`), `P_EOT_CODE` (when `dma2_dest.is_some()`), and `target_state + 0x40` on `LoadOp::Load`, and `pass_assemble.rs` feeds capture inputs (`state_record`, `lits`, `frag`/`shared` DMAs, runtime USC/PDS blocks).
+- [meas offline] 3-target iOS c0-only layout (`c0` BGRA8 stored at tile offset 0, `c1` RGBA16F memoryless at 2, `c2` R32F memoryless at 1) verified word-for-word against `$B/capios` (`ff1_unpremul`, `ff2_cmpsel`), `$B/capff2` (`fv1..fv4`), and `$B/cap19` (`B_premul_32`) by `ios_3target_c0_only_against_captures` (`smelt/smelt-cmd/tests/passes.rs`) and `pvr/tools/attach.py check` (`capff2/out` 24/24, `capios/out` `ff1`/`ff2` 12/12).
+
 **Guarded run-script recipe**
 
 Examples: `$B/fma2own/fma2own.sh`, `$B/finown/fin_rgb/fin_rgb_ours.sh`, `$B/finown/fin_a/fin_a_ours.sh`,

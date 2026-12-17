@@ -215,7 +215,9 @@ def config(outp):
         tr, sm = int(fm[1], 16), int(fm[2], 16); af = [int(fm[i]) for i in (3, 4, 5)]
     else:
         c6 = re.search(r'attfmts=(\d+),(\d+) transient=(\d+)', t)
-        af = [0] + ([int(c6[1]), int(c6[2])] if c6 else [0, 0]); tr = (((1 << n) - 1) & ~1) if c6 and c6[3] == '1' else 0; sm = 0
+        c12x = re.search(r'CONFIG12X trmask=0x([0-9a-f]+)', t)
+        af = [0] + ([int(c6[1]), int(c6[2])] if c6 else [0, 0])
+        tr = int(c12x[1], 16) if c12x else ((((1 << n) - 1) & ~1) if c6 and c6[3] == '1' else 0); sm = 0
     for i in range(n):
         f = FMTN[af[i]] if i else ('bgra8' if bgra and af[0] == 0 else FMTN[af[0]])
         atts.append((i, f, bool((tr | sm) >> i & 1)))
