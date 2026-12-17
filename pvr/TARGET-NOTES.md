@@ -341,3 +341,11 @@ place for size rules (pass end-of-tile words by tile count, cap19, belong there 
   ad4f1ed (before I saw it) predicted +0 and +4 right and +8 wrong (6d20019c for 0928019c: one-page FBC header
   assumed); the header and FBC entry rules were read from it. Optimal 1080x2410 is now accepted as a captured size
   (312615/312615 words). Blind batch SP/capsz (15 iOS sizes, predictions in SP/capsz/pred.txt) waits for the phone.
+- capsz blind batch (18:48, 15 vendor captures of iOS sizes, all pictures PASS), scored once against d2f4854:
+  6 of 15 fully right: optimal 780x1740, 832x1792, 104x32; linear 780x1740, 512x224, 104x32 (now accepted, tests in
+  targets.rs). USC words right in all 15. Wrong, by class (refused):
+  - FBC entry 0 at padded 256..512 (164x164, 174x174, 512x224, 200x440, 202x442): want (VA>>8) + 0x10, rule gave
+    +4 / +8; s06 (256x256) has +4, so the entry follows the exact size, not the padded one. Unknown.
+  - Heights 12 and below (280x12, 74x6, 76x8, linear 74x6): the TDM stream and the readback/VDM words move by pages
+    or 0xc000 lines and the TA +0x84 / 3D +0x68.. size words differ: a minimum render size not modelled.
+  - 174x174: 3D +0x84/+0x88 one ulp off (the K84 constant). 

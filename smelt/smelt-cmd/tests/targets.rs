@@ -165,6 +165,17 @@ fn linear_sizes_against_cap12_and_cap16() {
         assert!(s.bufs > 20, "{run}: only {} buffers matched", s.bufs);
         bad.extend(s.wrong.iter().map(|x| format!("{run}: {x}")));
     }
+    // capsz blind batch (frozen d2f4854): the six sizes that were right, now accepted.
+    if d.join("capsz/out/o780x1740.log").is_file() {
+        for (run, w, h, lin) in [("o780x1740", 780, 1740, false), ("o832x1792", 832, 1792, false), ("o104x32", 104, 32, false),
+            ("l780x1740", 780, 1740, true), ("l512x224", 512, 224, true), ("l104x32", 104, 32, true)] {
+            let desc = Desc::new(target(w, h, lin, false));
+            desc.check().unwrap_or_else(|e| panic!("{run}: {e}"));
+            let s = score(&prepare(&sz32, &desc), &sz32, &truth(&d.join("capsz/out"), run));
+            println!("capsz {run}: changed words {} / {}, all {} / {}", s.changed_right, s.changed, s.right, s.total);
+            bad.extend(s.wrong.iter().map(|x| format!("{run}: {x}")));
+        }
+    }
     // Optimal 1080x2410 (cap21, drawn in colour 0xc3965a21; fit: the FBC header rule was read from it).
     if d.join("cap21/out/single_opt_1080x2410.log").is_file() {
         let mut desc = Desc::new(target(1080, 2410, false, false));

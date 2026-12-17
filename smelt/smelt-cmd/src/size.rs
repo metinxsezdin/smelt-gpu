@@ -40,7 +40,9 @@ pub fn extra_size(w: u32, h: u32) -> u64 {
 /// Linear USC +0 and +8 by exact size [meas: s08, s13, cap12, cap16 fit and blind]. Meaning unknown; no rule:
 /// +8 differs between sizes of the same padded size (blind cap16: 6 of 6 wrong when keyed by padded size), so
 /// only sizes captured exactly are accepted.
-pub const USC_LINEAR_08: [((u32, u32), (u32, u32)); 29] = [
+pub const USC_LINEAR_08: [((u32, u32), (u32, u32)); 32] = [
+    // capsz blind (frozen d2f4854): right word for word.
+    ((780, 1740), (0x0040_019c, 0x4048_019c)), ((512, 224), (0x0008_019c, 0x4528_019c)), ((104, 32), (0x0000_019c, 0x6520_019c)),
     ((32, 32), (0x0000_019c, 0x6520_019c)), ((100, 36), (0x0000_019c, 0x6520_019c)),
     ((64, 64), (0x0000_019c, 0x6520_019c)), ((128, 128), (0x4000_019c, 0x6520_019c)), ((256, 32), (0x0000_019c, 0x6520_019c)),
     ((32, 256), (0x0000_019c, 0x6520_019c)), ((96, 48), (0x0000_019c, 0x6520_019c)), ((64, 32), (0x0000_019c, 0x6520_019c)),
@@ -75,7 +77,8 @@ pub fn usc_spm_words(size: u64, spm: u64) -> [u32; 4] {
 
 /// Optimal sizes captured whole and rebuilt word for word, accepted beyond the tile-count table: 1080x2410
 /// (cap21 single_opt_1080x2410; fit, the FBC header rule was read from it).
-pub const OPTIMAL_CAPTURED: [(u32, u32); 1] = [(1080, 2410)];
+/// 780x1740, 832x1792, 104x32: right word for word in the capsz blind batch (frozen d2f4854).
+pub const OPTIMAL_CAPTURED: [(u32, u32); 4] = [(1080, 2410), (780, 1740), (832, 1792), (104, 32)];
 
 /// FBC header of an optimal target: page(padded / 256) [fit: one page up to 1024x1024 padded, 0x20000 at
 /// 2048x4096 (cap21 single_opt_1080x2410)].
