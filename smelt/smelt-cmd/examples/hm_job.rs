@@ -103,6 +103,16 @@ fn main() -> Result<(), String> {
         PDS + vs[4] as u64,
         &sh_block,
     );
+    let sh = DmaProgram {
+        preload: 0,
+        write: None,
+        fetch: None,
+        dmas: vec![(ubo, 3, 16), (rec, 0, 3)],
+        usc: None,
+    };
+    let (shcode, shdata) = sh.assemble();
+    cmp("shared PDS code (pds.rs)", PDS + 0x1db00, &shcode);
+    cmp("shared PDS data (pds.rs)", PDS + vs[4] as u64, &shdata);
     // layout_prog_opt with these operands (02d11ec): our vertex data and size word, no literals, no fragment block,
     // shared block without DOUTU
     let st = 0x80_0037_6100u64;
@@ -117,6 +127,7 @@ fn main() -> Result<(), String> {
         no_literals: true,
         no_frag_block: true,
         shared_no_doutu: true,
+        ..Default::default()
     };
     let pipe = Pipe {
         sh_code: 0x1db0,

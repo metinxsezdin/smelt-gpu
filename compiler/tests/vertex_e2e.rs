@@ -1109,8 +1109,11 @@ fn own_pair_hm() {
     if let Ok(out) = std::env::var("SMELT_HM_OUT") {
         let j = |w: &[u32]| w.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
         let sh: Vec<String> = p.shared_dmas.iter().map(|d| format!("[{},{},{},{}]", d.binding, d.offset, d.words, d.dst)).collect();
-        std::fs::write(out, format!("{{\"vs\":[{}],\"pix\":[{}],\"doutu_hi\":{},\"shared\":[{}],\"outputs\":{}}}\n",
-            j(&p.words), j(&px.words), px.doutu_hi, sh.join(","), p.outputs)).unwrap();
+        // varying iterator block and 0xed entry (HM1 places: per-pixel DOUTU block 0x1db80, iterator block 0x1dc00)
+        let douti = smelt_shaderc::varying::douti_block(&px.state.issues).unwrap();
+        let ie = smelt_shaderc::varying::indirect_entry(0x1db80, None, 0, Some(0x1dc00), &px.state.issues);
+        std::fs::write(out, format!("{{\"vs\":[{}],\"pix\":[{}],\"doutu_hi\":{},\"shared\":[{}],\"outputs\":{},\"douti\":[{}],\"ie\":[{}],\"vdm_w23_inputs\":{}}}\n",
+            j(&p.words), j(&px.words), px.doutu_hi, sh.join(","), p.outputs, j(&douti), j(&ie), p.vdm_w23_inputs)).unwrap();
     }
     // variant: + b from the second buffer (two buffers after the link)
     let vb = drop_dead_varyings(&compile("vert", "vp_hmb").unwrap(), &live);
