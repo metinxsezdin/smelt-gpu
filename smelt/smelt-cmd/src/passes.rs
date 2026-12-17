@@ -726,13 +726,22 @@ pub struct Rgba16fTarget {
     pub spm_state_10: u32,
 }
 
+/// Sizes with a checked RGBA16F colour 0 capture: optimal 32x32 (w03_h1, cap27), 390x102, 92x20, 832x1792 (cap28,
+/// load and clear, pictures right); linear 32x32 only (cap27 h3).
+pub const RGBA16F_SIZES: &[(u32, u32, bool)] = &[(32, 32, false), (390, 102, false), (92, 20, false), (832, 1792, false), (32, 32, true)];
+
 pub fn rgba16f_target(width: u32, height: u32, linear: bool) -> Result<Rgba16fTarget, Error> {
-    if (width, height) != (32, 32) {
-        return Err(refuse("RGBA16F colour 0: only 32x32 captured (image state size fields unchecked)"));
+    if !RGBA16F_SIZES.contains(&(width, height, linear)) {
+        return Err(refuse("RGBA16F colour 0: size/tiling not captured (RGBA16F_SIZES)"));
     }
+    let (wp, hp) = (width.next_power_of_two() as u64, height.next_power_of_two() as u64);
+    // +0 bits 27-31 = (W-1) low 5 bits, the RGBA8 size field [meas cap28 s1 0x28.., s2 0xd8..]; format bits 0x0e0299
+    let size_bits = ((width - 1) & 31) << 27;
     Ok(if linear {
-        Rgba16fTarget { fbc_format: None, image_state0: 0xf80e_029c, image_size: page(32 * 32 * 8), spm_state_10: 0x200 }
+        Rgba16fTarget { fbc_format: None, image_state0: size_bits | 0x000e_029c, image_size: page(32 * 32 * 8), spm_state_10: 0x200 }
     } else {
-        Rgba16fTarget { fbc_format: Some(0x8a04_1c00), image_state0: 0xf80e_0299, image_size: page(32 * 32 * 8) + crate::size::fbc_header(32, 32), spm_state_10: 0x200 }
+        // image = padded pixels at 8 bytes plus an FBC header of padded bytes / 256 [meas cap28: SPM address right in 4/4,
+        // 832x1792: header 0x10000, double RGBA8's]
+        Rgba16fTarget { fbc_format: Some(0x8a04_1c00), image_state0: size_bits | 0x000e_0299, image_size: page(wp * hp * 8) + page(wp * hp * 8 / 256), spm_state_10: 0x200 }
     })
 }

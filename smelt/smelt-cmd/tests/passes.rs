@@ -250,20 +250,23 @@ fn rgba16f_target_against_captures() {
     
     assert!(rgba16f_target(64, 64, false).is_err() && rgba16f_target(64, 64, true).is_err());
     let mut score = HashMap::new();
-    for cap in ["cap10", "cap14", "cap27"] {
+    for cap in ["cap10", "cap14", "cap27", "cap28"] {
         let dir = root.join(cap).join("out");
         let Ok(rd_dir) = std::fs::read_dir(&dir) else { continue };
         for e in rd_dir.filter_map(|e| e.ok()) {
             let f = e.file_name().into_string().unwrap();
             let Some(n) = f.strip_suffix(".va.ta3d") else { continue };
             let Ok(out) = std::fs::read_to_string(dir.join(format!("{n}.out"))) else { continue };
-            if !out.contains("fmt0=2 ") || !out.contains("size=32 ") { continue; }
+            if !out.contains("fmt0=2 ") { continue; }
+            let num = |k: &str| out.split(k).nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok());
+            let (w, h) = match (num(" size="), num(" width="), num(" height=")) { (Some(s), _, _) => (s, s), (_, Some(w), Some(h)) => (w, h), _ => continue };
             let lin = out.contains("tiling=linear");
-            let t = rgba16f_target(32, 32, lin).unwrap();
+            let Ok(t) = rgba16f_target(w, h, lin) else { continue };
             let m = load(&dir.join(&f));
             let single = out.contains("natt=1 ");
+            if cap == "cap28" { assert!(single); }
             // cap27 ran after the rule was committed (f851902): a blind check
-            let set = if n == "w03_h1" || n == "h3_lin" { "fit" } else if cap == "cap27" { "blind" } else { "seen" };
+            let set = if n == "w03_h1" || n == "h3_lin" || cap == "cap28" { "fit" } else if cap == "cap27" { "blind" } else { "seen" };
             let mut ok = vec![t.fbc_format.is_none() || rd(&m, 0xec_0000_0004, 1) == t.fbc_format.map(|v| vec![v]), rd(&m, 0xf0_4001_1000, 1) == Some(vec![t.image_state0])];
             if single {
                 ok.push(rd(&m, 0xf0_4001_0030, 1) == Some(vec![t.spm_state_10]));
