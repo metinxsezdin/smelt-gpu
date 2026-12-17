@@ -45,10 +45,38 @@ slot-2 write (a04, i04); bit 15 set in the R32F read. Fields NOT decoded; no bui
 captri4 = captri2 + `fmt0` (RGBA16F/R32F colour 0), `trmask`, `ldmask`, `dcmask`, `stmask` per attachment; a transient
 attachment may be the input attachment. 36 runs (N formats/order 11, L load/store 9, W written/components 5, I in-place
 11), 13 blind (HELD). Predictions (text + attach.py features) frozen in `plan.txt` at commit 5ef46ec.
-`runcap.py SP/cap10 --list`: 36 jobs, 0 problems. **Not run**: PHONE-STOP (05:53, cap9 runcap stop by another agent)
-present when ready. Blind score: none yet.
+`runcap.py SP/cap10 --list`: 36 jobs, 0 problems. Run 2026-12-17 05:54-05:56 (after PHONE-STOP was cleared): 36 of
+36, no stop; pictures 35 PASS, n03 FAIL by one step only (0.5 -> 0x80 in the second RGBA8 target, round half up, the
+prediction used halves down).
+
+## 7. Batch 10 results
+### 7.1 Blind score, once, rules frozen at 5ef46ec (`SP/cap10/score_frozen.txt`)
+13 blind runs, 64 features: **59/64**; runs fully right 8/13 (n09 l05 w03 w05 i07 i08 i09 i11). Misses: n10 n_store
+(other end-of-tile form), n11 reload samples (0, unexplained), l07 clear words (LOAD), l09 (extractor missed a store
+list starting at slot 1), i10 tile read (`802089ac`, destination bits). Non-blind with the frozen rules: 100/108.
+### 7.2 Rules after cap10 (fit = cap6 all + cap10 non-blind: 288/288 and 111/113; blind runs re-checked, not a new score: 66/67)
+- Tile offset of attachment i = sum of words per pixel of attachments 0..i-1, transient included [inf; every B/D fits].
+- Store group `0000019c A B C D 80010400 [8000021c] 0000x0aa 21000030 8000000e`:
+  A = `80000400 | {slot0 0, slot1 4, slot2 2}` (by slot, l06 and n04); B = (format code | offset bits) << 16 | 0x19c with
+  format code RGBA8/BGRA8 0x0080, RGBA16F 0x0400, R32F 0x6420, offset bits 0 at offset 0, 0x40 for a 1-word format at an
+  odd offset, 0x10 otherwise; C = `80004428` R32F else `80004420`; D = (k-base | 4 if 1-word format) << 12 | 0x19c,
+  k-base 0/2/8 for the 1st/2nd/3rd stored group. [fit 14 configurations; meaning of the bits not known]
+- More than 4 words per pixel (n10: three RGBA16F, 5 words) switches to another end-of-tile form (`80000410 6520019c ...
+  010014aa`) **not decoded**. iOS with an RGBA16F colour 0 (2+2+1 = 5 words) falls here.
+- Clear DMA: CLEAR attachments their words, LOAD 1 word [1 point], DONT_CARE 0 (l02 has none, l08 1). Second DMA dest
+  2 x (non-DONT_CARE attachments - 1). Reload program samples every non-DONT_CARE attachment (at least 1); n11 (two R32F)
+  has none, unexplained. Memoryless + DONT_CARE (l08, Metal memoryless) removes c1/c2 from clear and reload entirely.
+- Tile read word (first read into the usual register): offset 0 RGBA8 `802008ac`, RGBA16F at offset 1 `80204cac`,
+  R32F at offset 3 `802088ac`; bits 8 and 12 follow the destination register (`802089ac` i03/i10, `802098ac` i05,
+  `80205cac` i06) [lookup, not decoded]. Reads of memoryless attachments use the same word form as stored ones (i02 = i08).
+- Two draws, second reading the first through memoryless c1 (i06) or c2 (i10): pictures right, one program for both
+  draws, no extra kick; the dependency is tile-local (BY_REGION barrier only).
+- Per-pixel/clear write words (`..2a/..aa/..6a`) and the read+ALU+write programs: words captured for every cap10 shape
+  (`attach.py mine`), fields still not decoded.
 
 ## 6. What still blocks iOS's main pass shape (BGRA8/RGBA16F c0 stored, memoryless RGBA16F c1, R32F c2, in-place reads)
-- Store words for RGBA16F colour 0 and any (slot, format) pair other than the three measured.
-- Tile write/read word fields (register, tile offset, format, last bit): only looked up; reads of RGBA16F (slot 1) never seen.
-- Load/DONT_CARE backgrounds, per-attachment write words, two-draw dependency: all need cap10.
+(after cap10)
+- iOS with BGRA8 c0 (4 words): end-of-tile, clear/reload DMAs and the RGBA16F/R32F tile reads are buildable from rules
+  or measured words. With RGBA16F c0 (5 words) the end-of-tile form is not decoded.
+- Tile write and tile read words are not decoded into fields (destination register bits); a compiler can only emit the
+  shapes captured. This is what stops a general builder.

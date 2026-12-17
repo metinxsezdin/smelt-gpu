@@ -9,20 +9,17 @@
                                     rebuild the features for every capture whose .out has a CONFIG10/CONFIG6 natt line
                                     and compare; fit and held-out counted apart. 'unknown' (no rule) is not scored.
 
-Vendor bytes are read from the captures at run time. The per-attachment store words below are a LOOKUP of what cap6
-measured ([meas]); they are not decoded, and a (slot, format) pair not in the table is reported as unknown, never guessed.
+Vendor bytes are read from the captures at run time. Store-group words are built by the cap10 rule (ATTACH-NOTES 7);
+passes with more than 4 words per pixel use another end-of-tile form (not decoded) and are reported unknown.
 """
 import os, re, struct, sys
 
 WORDS = {'rgba8': 1, 'bgra8': 1, 'rgba16f': 2, 'r32f': 1}          # 32-bit words per pixel [meas: clear DMA count]
 FMTN = ['rgba8', 'bgra8', 'rgba16f', 'r32f']
-# store group words 0, 1/2, 4 (the 0x19c triple), [meas cap6]; key (slot, fmt); rgba8 = bgra8 at slot 0 (a02 vs a01)
-STORE = {(0, 'rgba8'): (0x80000400, 0x0080019c, 0x80004420, 0x0000419c),
-         (0, 'bgra8'): (0x80000400, 0x0080019c, 0x80004420, 0x0000419c),
-         (1, 'rgba16f'): (0x80000404, 0x0410019c, 0x80004420, 0x0000219c),
-         (2, 'r32f'): (0x80000402, 0x6460019c, 0x80004428, 0x0000c19c)}
 WRAP0, WRAP1 = (0x0000025c, 0x83800000), (0x0000025c, 0x93800000)   # [const] around 2+ store groups
-TILE_READ = {(0, 'rgba8'): 0x802008ac, (0, 'bgra8'): 0x802008ac, (2, 'r32f'): 0x802088ac}   # [meas] i01-i06
+TILE_READ = {(0, 'rgba8'): 0x802008ac, (0, 'bgra8'): 0x802008ac, (2, 'r32f'): 0x802088ac, (1, 'rgba16f'): 0x80204cac}
+# [lookup] first read in a program whose result goes to the usual register; bits 8 and 12 change with the destination
+# (802089ac, 802098ac, 80205cac seen) and are not decoded
 
 
 def parse(atts):
@@ -32,34 +29,52 @@ def parse(atts):
     return out
 
 
-def store_group(slot, fmt, k, last):
-    """One store group; None if (slot, fmt) was never measured."""
-    s = STORE.get((slot, fmt))
-    if s is None: return None
-    w = [0x0000019c, s[0], s[1], s[2], s[3], 0x80010400]
+FCODE = {'rgba8': 0x0080, 'bgra8': 0x0080, 'rgba16f': 0x0400, 'r32f': 0x6420}   # word B high half at offset 0 [fit cap10]
+
+
+def offsets(atts):
+    """Tile-buffer offset (32-bit words) of each attachment: packed in slot order, transient included [inf; fits B/D]."""
+    o, out = 0, {}
+    for s, f, _ in atts: out[s] = o; o += WORDS[f]
+    return out
+
+
+def store_group(slot, fmt, k, last, off):
+    """One store group (rule, cap10 fit). k = index among stored groups, off = tile offset in words."""
+    if fmt not in FCODE: return None
+    one = WORDS[fmt] == 1
+    b = FCODE[fmt] | (0 if off == 0 else 0x40 if one and off & 1 else 0x10)
+    d = {0: 0x0, 1: 0x2, 2: 0x8}[k] | (0x4 if one else 0)
+    w = [0x0000019c, 0x80000400 | {0: 0, 1: 4, 2: 2}[slot], b << 16 | 0x019c, 0x80004428 if fmt == 'r32f' else 0x80004420,
+         d << 12 | 0x019c, 0x80010400]
     if k: w.append(0x8000021c)                                     # [meas] before every group but the first
     w += [0x000050aa if last else 0x000010aa, 0x21000030, 0x8000000e]   # bit 14 = last store [fit k00 a01 a02]
     return w
 
 
 def eot(atts):
-    st = [(s, f) for s, f, t in atts if not t]
-    gs = [store_group(s, f, k, k == len(st) - 1) for k, (s, f) in enumerate(st)]
+    if sum(WORDS[f] for _, f, _ in atts) > 4: return None     # n10 (5 words) uses another store form, not decoded
+    of = offsets(atts); st = [(s, f) for s, f, t in atts if not t]
+    gs = [store_group(s, f, k, k == len(st) - 1, of[s]) for k, (s, f) in enumerate(st)]
     if any(g is None for g in gs): return None
     w = [x for g in gs for x in g]
     if len(st) > 1: w = list(WRAP0) + w + list(WRAP1)
     return w + [0x8000031c]
 
 
-def predict(atts, inattk=None):
-    p = {'n_store': sum(not t for _, _, t in atts),
-         'clear_words': sum(WORDS[f] for _, f, _ in atts),
-         'dma2_dest': 2 * (len(atts) - 1) if len(atts) > 1 else None,
-         'reload_samples': len(atts),
+def predict(atts, inattk=None, ld=0, dc=0):
+    """ld/dc: loadOp LOAD / DONT_CARE bit masks."""
+    live = [(s, f) for s, f, _ in atts if not dc >> s & 1]
+    cw = sum(1 if ld >> s & 1 else WORDS[f] for s, f in live)   # LOAD: 1 word [1 point, l07]; DONT_CARE: 0 [l02 l08]
+    big = sum(WORDS[f] for _, f, _ in atts) > 4
+    p = {'n_store': None if big else sum(not t for _, _, t in atts),
+         'clear_words': cw or None,
+         'dma2_dest': 2 * (len(live) - 1) if len(live) > 1 else None,
+         'reload_samples': max(1, len(live)),   # l02: 1 with its only attachment DONT_CARE
          'eot': eot(atts)}
     if inattk is not None:
         f = [f for s, f, _ in atts if s == inattk][0]
-        p['tile_read'] = TILE_READ.get((inattk, f))
+        p['tile_read'] = TILE_READ.get((inattk, f)) if (inattk, f) != (2, 'r32f') or not atts[inattk][2] else None
     return p
 
 
@@ -107,7 +122,8 @@ def features(B):
     d = rd(B, 0xda0001db80, 2)
     pp = prog(B, 0xe000000000 + 4 * d[0]) if d else []
     f['pp'] = pp
-    if pp and pp[0] == 0x800101dc and pp[1] & 0xff == 0xac: f['tile_read'] = pp[1]
+    for i in range(len(pp) - 1):
+        if pp[i] == 0x800101dc and pp[i + 1] & 0xff == 0xac: f['tile_read'] = pp[i + 1]; break
     rel = []
     for a, w in sorted(blocks(B)):
         if 0x80040000 in w and any(SAMP(x) for x in w): rel.append(w)
@@ -129,7 +145,7 @@ def features(B):
 def eot_join(B):
     """End-of-tile program: starts with `0000019c 80000400` or the wrap word, contains 0x8000000e, no 010054aa."""
     for a, w in sorted(blocks(B)):
-        if (w[:2] == [0x0000019c, 0x80000400] or w[:2] == list(WRAP0)) and 0x8000000e in w and 0x010054aa not in w:
+        if ((w[0] == 0x0000019c and w[1] & 0xfffffff0 == 0x80000400) or w[:2] == list(WRAP0)) and 0x8000000e in w and 0x010054aa not in w:
             return prog(B, a)
     return None
 
@@ -149,7 +165,8 @@ def config(outp):
         f = FMTN[af[i]] if i else ('bgra8' if bgra and af[0] == 0 else FMTN[af[0]])
         atts.append((i, f, bool((tr | sm) >> i & 1)))
     ik = re.search(r'inatt=1 inattk=(\d+)', t)
-    return atts, (int(ik[1]) if ik else None)
+    lm = re.search(r'ldmask=0x([0-9a-f]+) dcmask=0x([0-9a-f]+)', t)
+    return atts, (int(ik[1]) if ik else None), (int(lm[1], 16) if lm else 0), (int(lm[2], 16) if lm else 0)
 
 
 def check(cap, held=(), only=None):
@@ -159,8 +176,8 @@ def check(cap, held=(), only=None):
         n = fn[:-8]
         if only and n not in only: continue
         if not os.path.exists(os.path.join(cap, n + '.out')): continue
-        atts, ik = config(os.path.join(cap, n + '.out'))
-        pr = predict(atts, ik); me = features(load(os.path.join(cap, fn)))
+        atts, ik, ld, dc = config(os.path.join(cap, n + '.out'))
+        pr = predict(atts, ik, ld, dc); me = features(load(os.path.join(cap, fn)))
         k = 'held' if n in held else 'fit'; bad = []
         for key, v in pr.items():
             if v is None: continue
