@@ -406,3 +406,17 @@ import window nor the PM meta page is the cause, and the statement "best candida
 `HANDOVER.md` section 5 and `pvr/TARGET4-NOTES.md` 14.2; do not rerun these inputs.
 - Known failure: smelt-cmd draw_tri (draw_32_equals_tri: 334 vs 330 packets; draw_matches_phone_version). It has failed since 6efee4f
   (SPM buffer allocated at layout.spm); it passes at 174bd89. Not yet fixed. Details are in /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/INDEX.md.
+
+## 2026-12-18: guest memory without the copy, and the present host (offline, fakes only)
+- `platform/src/guestmem.rs` `GuestMem`: each guest allocation (buffer, linear image/IOSurface: offset+len in
+  `idroid-surfaces`) wrapped once with 22.0 (`KmdWrapper` = smelt-kmd `wrap_host`, `WRAP_FLAGS`), GPU VA cached by
+  guest id, shared wraps refcounted, unwrapped + VA freed on `release` (caller: only after the job's fences). Sub-page
+  offsets kept in the VA. Refuses with a reason: empty, outside the memfd, twiddled/tiled/compressed, bad pitch,
+  partial overlap with another wrap, id reused for another range, no VA, wrap error. Caches stay with the executor.
+- `platform/src/present_host.rs` `PresentHost`: per surface a bound target (memfd linear RGBA8 = proven present job
+  target; or AHardwareBuffer dma-buf via 11.0, linear modifier only), present = import source IOSurface + submit
+  present job + fence handoff: `CpuWaited` within gpu-host's 50 ms, else frame dropped and target kept busy;
+  `SyncFile` only if the device can export one (not decoded, default none).
+- Needs phone runs: `KmdWrapper` over the real `idroid-surfaces` mapping inside gpu-host; 11.0 dma-buf import of an
+  AHB (never run; AHB stride/modifier/compression unknown); pvr_sync fence -> sync_file export; wiring `Job` to
+  smelt-cmd's present job and to `idroid-display`. Not wired into pvrexec.rs/hybrid.rs (other agents' files).
