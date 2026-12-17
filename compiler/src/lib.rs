@@ -10,6 +10,7 @@ pub mod pair;
 pub mod passes;
 pub mod regalloc;
 pub mod sample;
+pub mod tileread_f32;
 pub mod varying;
 pub mod vertex;
 
