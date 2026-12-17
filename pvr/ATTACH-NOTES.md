@@ -211,13 +211,18 @@ to SP/cap21/blind). Rules frozen in 7a0bb7f; 49868b2 only changed the old test.
 - Open: word B bit 11 for R32F stored at tile offset 4. cap21 D_allst_32 (log, no copy) has 6c20019c; cap14 e01 (va, copy
   of colour 2) has 6420019c, with the same attachments. Batch 24 (4 runs, gencap24.py) crosses mode and copy.
   Prediction (frozen before the run): bit 11 follows the copy (absent with readatt=2), not the capture mode.
-- Batch 24 (18:49, 4 runs, no stop): bit 11 is present in all four (va and log, with and without the copy). The prediction
-  (it follows the copy) was wrong. cap14 e01 used the same captri binary, vadump library, CONFIG10 line and shaders (md5 and
-  diff checked) and still has 6420019c. The other cap14 runs with a group at tile offset 4 (e04, e06, e08, e09, e10, e12)
-  also lack the bit. So the bit does not follow the config. Reading: with the platexec agent's scatter of address bits
-  into `19c` immediates (high-half bit 11 = address bit 25), the tile-offset bits 6/4/11 are address bits 23/24/25
-  (offset x 8 MiB), and cap14 used another base for the third group. The rule keeps bit 11 (6 of 6 runs today);
-  cap14's seven offset-4 groups stay unexplained (attach.py check: cap14 fit 257/265 with the bit).
+- Batch 24 (18:49, 4 runs, no stop): bit 11 is present in all four runs (va and log, with and without the copy).
+  **Correction:** the "cap14 has 6420019c" claim above was my misreading of attach.py's output. In "eot want X got Y",
+  want is the rule and got is the capture, and I read them the other way round. The captures themselves: every store
+  group at tile offset 4 has bit 11. That is 13 groups in cap14 va (e01, e04, e05, e06, e08, e09, e10, e12 among
+  them), 2 in cap24 va, and D_allst/k1/k3 in log mode. There was no conflict, and the frozen prediction (bit follows
+  the copy) was tested against a difference that did not exist.
+  attach.py with the bit and n_store = stored attachments: cap6 301/301, cap10 189/194, cap14 264/265 (all misses
+  are destination-bit tile reads, refused by the builder).
+- Word B as an address (the platexec agent's 19c scatter): decoding the high half gives a per-format base
+  (BGRA8/RGBA8 0x400000, RGBA16F 0x40000, R32F 0x170000) plus the tile offset x 8 MiB (bits 6/4/11 = address bits
+  23/24/25). This fits every group in every capture (cap6/10/14/19/21/24, no exception). No buffer lives at those
+  addresses in any dump, so the reading is consistent but **open**: it does not show what the base is.
 
 ## 15. Passes with several draws: `passes::pass_draws` (draws.rs layout_ext + pass)
 
@@ -238,3 +243,48 @@ word is. Its outputs are the `PassPlaces` for `build_with_pass`.
   fragment-block size above), clear values address, second DMA source.
 - Captures of shape B with several draws and 2-3 pipelines (log mode) do not exist yet; the word-for-word check of
   stream + pass at once needs them after the draws.rs change. About 6 runs.
+
+
+## 16. The second end-of-tile program (partial render store), and batch 26 predictions
+
+**The second program.** Every pass has it, the single target included. Path: 3D +0x1e4 (`eot_code2`, PDS code
+`f0001000 f4001812`) -> PDS data 0xda0001d980 word 0 -> USC program. The USC address depends on the shape:
+- single target: 0xe000249400 (the four tile-count words of desc.rs);
+- one stored attachment, shapes A/B/C (and D): 0xe000249480;
+- two or more stored attachments: 0xe000249500.
+
+What 0xe000249500 holds is therefore just "the next program in the USC heap". In n08/n10 (2+ stored) it is this
+store program; in e02 (1 stored) it is something else and the store program sits at 0x249480.
+
+Contents: the same store groups as the end-of-tile program, but with SPM size and address words:
+- `0000019c 80000440 6520019c 80004440` single 32x32;
+- `80000410` = 4 tile words, A at 32x32;
+- 128x128 `0400019c 80000400 2128019c`;
+- 1080x2410 linear `80000401 6ae8019c 80004458`;
+- plus the `5158c210 ...` group, and emit `010054aa`, not `000050aa`.
+
+It is the program that stores the tiles to the SPM buffer when the parameter memory runs out mid-pass (a partial
+render; the name is inferred, no partial render was captured).
+
+**What this means for our own passes.** `build_with_pass` builds only the normal end-of-tile program. The 3D +0x1e4
+pointer and the program behind it come from the vendor layout, and desc.rs patches the tile words only at 0x249400
+(single target). A pass from our own code without the vendor program has no valid program there. If a partial render
+happens, the firmware runs whatever is at that address: a GPU fault, a hang, or a broken picture; tiles stored with a
+wrong SPM size/address are lost. Our fixed size words would also be wrong at other sizes.
+
+**Safe limit until this program is built and checked:** own passes stay far from parameter-memory overflow. At most 64
+draws and 1,000 triangles per pass, no full-screen-covering draws repeated, targets up to 1080x2410. This is a judgment,
+not a measurement: the largest vendor capture without a partial render is cap17 (300 small draws).
+
+**Batch 26 (prepared, 10 runs, 4 blind; captri19, gencap26.py).** Shape B with 2-16 draws and 1-3 pipelines, at 32,
+64, 128, 100x36 and 780x1740. Predictions, frozen with this commit:
+- The pass words do not depend on the draws or pipelines: 3D +0x10 = 1, +0x1f0 = 0x10000001, +0x4c/+0x50 load bit; the
+  end-of-tile program and the second program (above) are the same as one-draw B at the same size.
+- The clear values address is the term vector's last word (term + 4 * (count + 6)).
+- PDS data: render offset = layout_ext's offset + 0x10 for each multi-output fragment block. Each draw's fragment block
+  is 0x30 bytes, not 0x20, since every pipeline's shader reads its literals.
+- 780x1740 optimal is refused by desc.rs unless its tile words (1375 tiles) are added; the pass words are predicted
+  as above.
+
+pvr/captri4.c was replaced by another agent's program in 4aaf011 (cap18). captri19.c is my 4531c2a version (the one
+batches 14-24 used) plus `pipes=` and up to 64 draws.

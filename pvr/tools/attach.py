@@ -115,7 +115,7 @@ def predict(atts, inattk=None, ld=0, dc=0, two=False):
     # CLEAR: its words; any LOAD: 1 word in total (l04 both LOAD = 1); DONT_CARE: 0 [fit cap10+cap14]
     cw = sum(WORDS[f] for s, f in live if not ld >> s & 1) + (1 if any(ld >> s & 1 for s, _ in live) else 0)
     big = tile_words(atts) > 4
-    p = {'n_store': 2 if big else sum(not t for _, _, t in atts),
+    p = {'n_store': sum(not t for _, _, t in atts),   # plain groups above 4 words too (ATTACH-NOTES 14)
          'clear_words': cw or None,
          'dma2_dest': 2 * (len(live) - 1) if len(live) > 1 else None,
          # l02: 1 with its only attachment DONT_CARE; R32F colour 0 with 2+ attachments: none (n11 u01 u02 u03)
