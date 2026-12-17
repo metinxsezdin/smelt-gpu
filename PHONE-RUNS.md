@@ -234,3 +234,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - 2026-12-18 00:57, under the user's yes for one session running `capintr2` then `capm16s` (vendor captures, captri `ef44ca69…`; predictions sha256 `7ccb6b76…` / `42d7b7ff…` checked). iOS 0, uptime 205689 s after (no reboot), rc 0.
   - capintr2 s_sqrt, s_rsqrt, s_dfdx, s_dfdy, s_dot2zw, s_dotord: **PASS** 992/992 each, exact predicted colours.
   - capm16s h_o0/2/4/6/8, s_o0/2/4/34: **PASS** 992/992 each, exact predicted colours. PHONE-STOP put back.
+- 2026-12-18 01:04, under the user's yes for `captex2` (vendor captures, captri12v, `$PVRSP/captex2`, predictions sha256 `7b53a7b6…`). iOS 0.
+  - x_bgra, x_aaaa, x_rrr, x_id, x_vc: all **PASS** 992/992 at the predicted colours (tol 2). No reboot (uptime continuous). PHONE-STOP put back.
