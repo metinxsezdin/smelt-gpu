@@ -55,6 +55,14 @@ export PATH=$HOME/.rustup/toolchains/nightly-2026-11-03-aarch64-apple-darwin/bin
 for d in compiler platform smelt; do (cd $d && cargo --offline test); done
 ```
 
+Test state with `env.sh` sourced: compiler 77 pass; platform 24 pass, 1 fail; smelt 73 pass, 2 fail, 2 ignored. **Known failures:**
+- `smelt-cmd` `draw_tri`: `draw_32_equals_tri` (334 packets instead of 330) and `draw_matches_phone_version`. They fail since commit 6efee4f, which
+  made the render allocate its own SPM buffer. Probably an intended change the reference does not know, but nobody has shown that yet:
+  explain the four extra packets before changing the test.
+- `platform` `fences_under_the_limits_complete`: depends on timing; failed in the full parallel run, passed 3 of 3 alone.
+
+Without `env.sh` everything is green because these data tests skip.
+
 ## 4. Last results on the phone (2026-12-17, 20:51, all through our runner `rawtex`)
 
 | Own run | Result |
