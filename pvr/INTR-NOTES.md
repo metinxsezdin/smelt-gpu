@@ -210,3 +210,10 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
 - Not proven: other programs, formats, offsets or register pairs; bits 8, 9, 11-14 and 20-23 (never varied by us); any effect that does not show in this picture.
 - Rule (intr.py `canonical_write`, option `wword`): form = word with the open bits cleared; the tile offset (17-19), register pair (15), top byte and low byte stay set by rule. The open bits take the vendor's most frequent value for that form. Only phone-tested forms are allowed (8002006a -> 80126c6a, 800000aa -> 800076aa, f40200aa -> f4b234aa); everything else is refused. This sidesteps the untested bits only within those forms.
 - Blended single-register form seen in capbl bl3_vary_pm: f4b2286a (unblended: 8012686a). Captured, not yet run by us; refused until a phone pass.
+- Correction: the earlier per-form table (432 writes, "no 8012686a in 8002006a") used a loader that read only the program at one fixed PDS address and needed the end mark, so it missed most draws. A recount over all 991 captures with the per-draw loader (distinct programs) gives:
+  - form 8002006a: 80126c6a 35, 8013686a 22, 8012686a 19, 80126e6a 2, 8012486a 1;
+  - form 800000aa: 800076aa 2;
+  - form f40200aa: f4b234aa, f4b214aa and f41234aa, 1 each;
+  - form f402006a: f4b2286a 1 (bl3 only; bl1 is the packed form, f4b234aa).
+- HM own runs (hmown p1-p6): no 8002006a-form word in the buffer. The candidate end words are packed-form ones (800076aa and others). Which of them is HM's own program is not pinned down, so HM does not count as a second program for 8002006a.
+- Evidence labels in `canonical_write`: "own run passed" (8002006a, f40200aa); "vendor word seen in N programs", allowed when N >= 2 (800000aa, N=2); "single program", refused (f402006a, N=1). Outside these forms the open bits stay untested.

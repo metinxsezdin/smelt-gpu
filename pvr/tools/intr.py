@@ -184,17 +184,22 @@ def check_mix(sp):
 # (tile offset 17-19, register pair 15, top byte incl. blend, low byte incl. end bits 6/7).
 # Only forms that passed on the phone with the word below are allowed. Open bits are the vendor's most frequent value.
 WWORD_OPEN = sum(1 << b for b in list(range(8, 15)) + [16] + list(range(20, 24)))
+# labels: 'own run passed' | 'vendor word seen in N programs' (allowed if N >= 2) | 'single program' (refused)
+# N = distinct per-pixel programs in 991 captures (intrdec/wr7.py), same word, same form.
 CANON_WRITE = {
-    0x8002006a: (0x80126c6a, 'ALU result, one reg: own3 blurBL PASS; own5 8012686a/8013686a PASS, same hash (bits 10, 16 tested)'),
-    0x800000aa: (0x800076aa, 'packed output register: vendor runs, many PASS'),
-    0xf40200aa: (0xf4b234aa, 'packed output, premul over: q6/q7/g3 PASS (TEXTURE-NOTES 12.4/13.6)'),
+    0x8002006a: (0x80126c6a, 'own run passed', 35),     # blurBL own3; own5 8012686a/8013686a same hash
+    0xf40200aa: (0xf4b234aa, 'own run passed', 1),      # q6/q7/g3 (TEXTURE-NOTES 12.4/13.6)
+    0x800000aa: (0x800076aa, 'vendor word seen in N programs', 2),
+    0xf402006a: (0xf4b2286a, 'single program', 1),      # capbl bl3_vary_pm only; refused
 }
 
 
 def canonical_write(form):
     form &= ~WWORD_OPEN & 0xffffffff
-    if form not in CANON_WRITE: raise ValueError('write form %08x not phone-tested; refused' % form)
-    return CANON_WRITE[form][0]
+    e = CANON_WRITE.get(form)
+    if not e or (e[1] != 'own run passed' and e[2] < 2):
+        raise ValueError('write form %08x: %s; refused' % (form, e[1] if e else 'not in table'))
+    return e[0]
 
 
 if __name__ == '__main__':
