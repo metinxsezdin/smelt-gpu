@@ -17,6 +17,43 @@ fn rd(s: &Snapshot, a: u64, n: usize) -> Vec<u32> {
     s.find(a, n).map(|(i, k)| s.bufs[i].words[k..k + n].to_vec()).unwrap_or_default()
 }
 
+/// One run: built vs captured words; None when refused. `force` lets unmeasured sizes through (exploration only).
+pub fn score_run(dir: &std::path::Path, run: &str, w: u32, h: u32, linear: bool, atts: &[Attachment], force: bool) -> Option<(usize, usize, Vec<String>)> {
+    let tr = Snapshot::load_capture(dir, run).unwrap_or_else(|e| panic!("{run}: {e}"));
+    let t3 = &tr.parts["3D"];
+    let fmt = if atts[0].format == AttFormat::Bgra8 { Format::Bgra8 } else { Format::Rgba8 };
+    let mut d = Desc::new(Target { width: w, height: h, tiling: if linear { Tiling::Linear } else { Tiling::Optimal }, format: fmt });
+    d.force = force;
+    let heap = d.programs.pds_heap;
+    let (r, bgo, eo) = (t3[0x54 / 4], t3[0x1d0 / 4], t3[0x1e8 / 4]);
+    let rdata = rd(&tr, heap + r as u64, 12);
+    let one = atts.len() == 1;
+    d.layout.consts = (rdata[4] as u64 | (rdata[5] as u64) << 32) - if one { 0x1c0 } else { 0x1d0 };
+    d.layout.ta_ctrl = t3[0x90 / 4] as u64 | (t3[0x94 / 4] as u64) << 32; // allocator choice: input
+    let usc_word = rd(&tr, heap + bgo as u64 + 0x20, 1).first().copied().unwrap_or(0);
+    let pl = PassPlaces { render_data: r, bg_data: bgo, eot_data: eo, usc_word };
+    let b = match build_with_pass(&d, &tr.parts["ctxG"], 0, atts, &pl, None) {
+        Ok(b) => b,
+        Err(e) => { println!("REFUSED {run}: {e:?}"); return None; }
+    };
+    let (mut right, mut total, mut wrong) = (0, 0, Vec::new());
+    let mut cmp = |what: &str, got: &[u32], want: &[u32]| {
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            total += 1;
+            if g == w { right += 1 } else { wrong.push(format!("{what} +{:#x} got {g:08x} want {w:08x}", 4 * i)) }
+        }
+        if want.len() < got.len() { wrong.push(format!("{what}: capture too short")) }
+    };
+    cmp("3D", &b.d3.words, t3);
+    for p in &b.mem {
+        let pds = p.va >= heap && p.va < heap + 0x40000 && [r, bgo, eo].contains(&((p.va - heap) as u32));
+        if (pds && !one) || p.va == EOT_USC_VA {
+            cmp(p.block.name, &p.block.words, &rd(&tr, p.va, p.block.words.len()));
+        }
+    }
+    Some((right, total, wrong))
+}
+
 #[test]
 fn pass_chain_against_cap19() {
     let Some(dir) = std::env::var_os("SMELT_PASS19").map(PathBuf::from) else {
@@ -81,4 +118,68 @@ fn pass_chain_against_cap19() {
         }
     }
     println!("PASS CHAIN cap19: {right} / {total} words right, refused {refused:?}");
+}
+
+fn sh(name: &str) -> Vec<Attachment> {
+    use AttFormat::*;
+    use LoadOp::*;
+    match name {
+        "single" => vec![att(Rgba8, Clear, false)],
+        "A" => vec![att(Bgra8, Clear, false), att(Rgba16f, Clear, true)],
+        "B" => vec![att(Bgra8, Load, false), att(Rgba16f, Clear, true), att(R32f, Clear, true)],
+        "C" => vec![att(Rgba16f, Load, false), att(Rgba16f, Clear, true)],
+        "Dc1" => vec![att(Rgba16f, Clear, false), att(Rgba16f, Clear, false), att(R32f, Clear, true)],
+        "Dall" => vec![att(Rgba16f, Clear, false), att(Rgba16f, Clear, false), att(R32f, Clear, false)],
+        _ => panic!("{name}"),
+    }
+}
+
+/// cap21 runs: (name, shape, w, h, linear). Fit runs are in out/, blind ones in blind/ (scored once, see ATTACH-NOTES 13).
+pub const CAP21: &[(&str, &str, u32, u32, bool)] = &[
+    ("single_lin_32", "single", 32, 32, true), ("single_lin_64", "single", 64, 64, true), ("single_lin_100x36", "single", 100, 36, true),
+    ("B_lin_32", "B", 32, 32, true), ("B_lin_64", "B", 64, 64, true), ("B_lin_100x36", "B", 100, 36, true),
+    ("A_lin_32", "A", 32, 32, true), ("A_lin_64", "A", 64, 64, true), ("A_lin_100x36", "A", 100, 36, true),
+    ("C_lin_32", "C", 32, 32, true), ("C_lin_64", "C", 64, 64, true), ("C_lin_100x36", "C", 100, 36, true),
+    ("B_opt_100x36", "B", 100, 36, false), ("A_opt_100x36", "A", 100, 36, false),
+    ("D_c1st_32", "Dc1", 32, 32, false), ("D_allst_32", "Dall", 32, 32, false),
+    ("single_lin_1080x2410", "single", 1080, 2410, true), ("B_lin_1080x2410", "B", 1080, 2410, true),
+    ("A_lin_1080x2410", "A", 1080, 2410, true), ("C_lin_1080x2410", "C", 1080, 2410, true),
+    ("single_opt_1080x2410", "single", 1080, 2410, false), ("B_opt_1080x2410", "B", 1080, 2410, false),
+];
+
+fn cap21(sub: &str) {
+    let Some(dir) = std::env::var_os("SMELT_PASS21").map(PathBuf::from) else {
+        eprintln!("SKIP: set SMELT_PASS21 to SP/cap21");
+        return;
+    };
+    let force = std::env::var_os("SMELT_FORCE").is_some();
+    let dir = dir.join(sub);
+    let (mut r, mut t, mut refused) = (0, 0, Vec::new());
+    for &(run, s, w, h, lin) in CAP21 {
+        if !dir.join(format!("{run}.log")).is_file() {
+            continue;
+        }
+        match score_run(&dir, run, w, h, lin, &sh(s), force) {
+            Some((a, b, wr)) => {
+                println!("{sub} {run}: {a} / {b}");
+                for x in &wr { println!("  {x}"); }
+                r += a;
+                t += b;
+            }
+            None => refused.push(run),
+        }
+    }
+    println!("CAP21 {sub}: {r} / {t} words right, refused {refused:?}");
+}
+
+#[test]
+fn pass_chain_cap21_fit() {
+    cap21("out");
+}
+
+/// Run once, after the rules are frozen.
+#[test]
+#[ignore]
+fn pass_chain_cap21_blind() {
+    cap21("blind");
 }

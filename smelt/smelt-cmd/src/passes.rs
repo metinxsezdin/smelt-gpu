@@ -138,6 +138,12 @@ const END: u32 = 0x8000_031c;
 /// `wide`: the program for tiles above 4 words (the vendor's fixed program, code the caller supplies; it was identical
 /// in 9 captures whatever the formats and store mask). Three RGBA16F attachments: refused (e09 differs).
 pub fn eot_program(atts: &[Attachment], wide: Option<&[u32]>) -> Result<Block, Error> {
+    eot_program_t(atts, wide, false)
+}
+
+/// As [`eot_program`]; `linear`: the first store group's words 0, 1 (A) and 3 (C) differ on linear targets
+/// [fit cap21: A, B, C at 32, 64, 100x36, 1080x2410, all the same three words].
+pub fn eot_program_t(atts: &[Attachment], wide: Option<&[u32]>, linear: bool) -> Result<Block, Error> {
     let lay = tile_layout(atts)?;
     let mut b = Block::new("end-of-tile program", 0);
     let push = |b: &mut Block, v: u32, k: Kind, n: &'static str| {
@@ -148,13 +154,14 @@ pub fn eot_program(atts: &[Attachment], wide: Option<&[u32]>) -> Result<Block, E
         if atts.len() == 3 && atts.iter().all(|a| a.format == AttFormat::Rgba16f) {
             return Err(refuse("three RGBA16F attachments (6-word tile; end-of-tile differs from the wide form)"));
         }
-        let Some(w) = wide else {
-            return Err(refuse("tile above 4 words per pixel: needs the caller's wide end-of-tile program"));
-        };
-        for &v in w {
-            push(&mut b, v, Input, "wide end-of-tile program (caller's code)");
+        // The va-mode captures (cap6/10) showed a fixed wide program here; the log-mode captures (cap19 D at
+        // 32/64/128, cap21 D_c1st_32) show the plain store groups. The caller may still pass the wide program.
+        if let Some(w) = wide {
+            for &v in w {
+                push(&mut b, v, Input, "wide end-of-tile program (caller's code)");
+            }
+            return Ok(b);
         }
-        return Ok(b);
     }
     let st: Vec<usize> = (0..atts.len()).filter(|&i| atts[i].stored()).collect();
     if st.is_empty() {
@@ -170,10 +177,12 @@ pub fn eot_program(atts: &[Attachment], wide: Option<&[u32]>) -> Result<Block, E
         let one = a.format.words() == 1;
         let bw = a.format.store_code() | (off & 1) << 6 | (off >> 1 & 1) << 4;
         let d = [0x0, 0x2, 0x8][k] | if one { 0x4 } else { 0 };
-        push(&mut b, 0x0000_019c, Measured, "store group word 0");
-        push(&mut b, 0x8000_0400 | [0, 4, 2][i], Fit, "store group A: slot");
+        let lin = linear && k == 0;
+        push(&mut b, if lin { 0x2520_019c } else { 0x0000_019c }, Measured, "store group word 0 (linear: 0x2520019c)");
+        push(&mut b, 0x8000_0400 | [0, 4, 2][i] | if lin { 0x78 } else { 0 }, Fit, "store group A: slot (linear: | 0x78)");
         push(&mut b, bw << 16 | 0x019c, Fit, "store group B: format code and offset bits");
-        push(&mut b, if a.format == AttFormat::R32f { 0x8000_4428 } else { 0x8000_4420 }, Fit, "store group C: R32F or not");
+        let c = if a.format == AttFormat::R32f { 0x8000_4428 } else { 0x8000_4420 };
+        push(&mut b, if lin { c + 0x60 } else { c }, Fit, "store group C: R32F or not (linear: + 0x60)");
         push(&mut b, d << 12 | 0x019c, Fit, "store group D: store index and pixel size");
         push(&mut b, 0x8001_0400, Measured, "store group word 5");
         if k > 0 {
@@ -338,6 +347,14 @@ pub fn build_pass(atts: &[Attachment], width: u32, height: u32, wide_eot: Option
 /// Where the end-of-tile USC program sits [meas: every cap6/10/14/19 capture].
 pub const EOT_USC_VA: u64 = 0xe0_0024_a000;
 
+/// Pass sizes captured (fit runs): (width, height, linear). Others are refused unless `Desc::force`.
+pub const PASS_SIZES: &[(u32, u32, bool)] = &[(32, 32, false), (64, 64, false), (128, 128, false), (100, 36, false),
+    (1080, 2410, false), (32, 32, true), (64, 64, true), (100, 36, true), (1080, 2410, true)];
+
+pub fn pass_size_measured(w: u32, h: u32, linear: bool) -> bool {
+    PASS_SIZES.contains(&(w, h, linear))
+}
+
 /// Allocator choices of one pass: inputs, as the caller's layout gives them (PDS heap offsets, USC word).
 #[derive(Clone, Copy, Debug)]
 pub struct PassPlaces {
@@ -369,8 +386,10 @@ fn d3_pass_words(d3: &mut Block, atts: &[Attachment], lay: &TileLayout) {
     d3.set(0x50, v, Fit, "load and tile-size bits over 0x47540");
     // A second stored attachment gets its own target words at +0x110.. [fit cap19 B_add_r32 32 and 128: R32F only].
     let st: Vec<&Attachment> = atts.iter().filter(|a| a.stored()).collect();
-    if st.len() == 2 && st[1].format == AttFormat::R32f {
-        d3.set(0x110, d3.get(0xf8) & 0xff00_0000 | 0x006d_a108, Fit, "second target: clog2 sizes of +0xf8 | R32F bits");
+    if st.len() == 2 && st[1].format != AttFormat::Rgba8 && st[1].format != AttFormat::Bgra8 {
+        // Low bits by format: R32F 0x6da108 [fit cap19 2 runs], RGBA16F 0x5a2108 [fit cap21 D_c1st_32, 1 run].
+        let low = if st[1].format == AttFormat::R32f { 0x006d_a108 } else { 0x005a_2108 };
+        d3.set(0x110, d3.get(0xf8) & 0xff00_0000 | low, Fit, "second target: clog2 sizes of +0xf8 | format bits");
         d3.set(0x118, d3.get(0x100), Fit, "second target: H16-1");
         d3.set(0x11c, d3.get(0x104), Fit, "second target: W16-1");
         d3.set(0x124, d3.get(0x10c), Fit, "second target: row - 1");
@@ -392,8 +411,8 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         return crate::build(d, geom, sync);
     }
     let (w, h) = (d.target.width, d.target.height);
-    if !(w == h && [32, 64, 128].contains(&w)) || d.target.linear() {
-        return Err(refuse(&format!("{w}x{h} pass (captured: 32, 64, 128 square optimal)")));
+    if !d.force && !pass_size_measured(w, h, d.target.linear()) {
+        return Err(refuse(&format!("{w}x{h} {} pass (not captured; PASS_SIZES)", if d.target.linear() { "linear" } else { "optimal" })));
     }
     let mut d = d.clone();
     d.programs.render_data = pl.render_data;
@@ -404,7 +423,17 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
     let owned = [heap + pl.bg_data as u64, heap + pl.eot_data as u64];
     b.mem.retain(|p| !owned.contains(&p.va));
     d3_pass_words(&mut b.d3, atts, &lay);
-    let eot = eot_program(atts, wide)?;
+    if d.target.linear() {
+        // Linear multi-attachment targets: the 3D size words use the size rounded up to 8 [fit cap21 100x36, 1080x2410].
+        let mut p = d.clone();
+        p.target.width = w.div_ceil(8) * 8;
+        p.target.height = h.div_ceil(8) * 8;
+        let q = crate::build::d3(&p);
+        for off in (0x68..=0x88).step_by(4) {
+            b.d3.set(off, q.get(off), Fit, "size word, linear pass: size rounded up to 8");
+        }
+    }
+    let eot = eot_program_t(atts, wide, d.target.linear())?;
     let cs = clear_setup(atts)?;
     let clear_va = d.layout.consts + 0x1d0;
     let n = cs.clear_words.unwrap_or(0);
