@@ -568,3 +568,39 @@ fn narrow_integers_interpreted() {
         assert_eq!(got, want, "x = {x}");
     }
 }
+
+/// saturate / clamp as max then min (INTR-NOTES 7) and half fabs, in the interpreter, against Rust's clamp/abs.
+/// NaN is not tested: the GPU's NaN behaviour for these groups is not measured.
+#[test]
+fn saturate_and_clamp_interpreted() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::{Input, Op, Output};
+    let f = compile("p_clamp").unwrap_or_else(|e| panic!("{e}"));
+    let g = passes::optimise(&f).unwrap();
+    let key = g
+        .insts
+        .iter()
+        .find_map(|i| match &i.op {
+            Op::Input {
+                input: i @ Input::Varying { .. },
+                ..
+            } => Some(i.clone()),
+            _ => None,
+        })
+        .unwrap();
+    for (x, y) in [(-0.5f32, -3.0f32), (0.25, 0.0), (0.75, 1.0), (3.0, 0.2)] {
+        let mut env = Env::default();
+        env.set(key.clone(), &[x, y, 0.0, 0.0].map(f32::to_bits));
+        let r = run(&g, &env, None).unwrap();
+        let got: Vec<f32> = (0..4)
+            .map(|c| f32::from_bits(r.outputs[&(Output::Color { target: 0 }, c)]))
+            .collect();
+        let want = [
+            x.clamp(0.0, 1.0),
+            y.clamp(-0.5, 0.25),
+            x.abs(),
+            (x * 2.0).clamp(0.0, 1.0),
+        ];
+        assert_eq!(got, want, "{x} {y}");
+    }
+}

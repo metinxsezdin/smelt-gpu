@@ -1432,9 +1432,15 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         let v = cx.val(c.args[0])?;
                         LV::Val(cx.f.push(ty, Op::Cast(op, v)))
                     }
+                    // f16 fma / fabs / fmin / fmax on half lowered as the f32 op (half is computed as f32, see `our_ty`).
+                    // fabs/fmin/fmax are exact. fma: f32 fma then the later f16 rounding rounds twice; for fma the
+                    // double-rounding guarantee of two-operand ops (f32 >= 2 x 11 + 2 bits) does not hold, so a true
+                    // f16 fma can differ in the last f16 bit (known difference; the hardware group's own rounding,
+                    // INTR-NOTES 7 h_fma / B_h_fma, is matched on pictures only, not on the last bit).
                     InstKind::Call(c)
                         if matches!(&c.callee, Callee::Air { op: AirIntrinsic::Math(mm), .. }
-                        if mm.ty.elem == Elem::F32 && matches!(mm.f, MathFn::FMin | MathFn::FMax | MathFn::Fma | MathFn::Fabs)) =>
+                        if (mm.ty.elem == Elem::F32 && matches!(mm.f, MathFn::FMin | MathFn::FMax | MathFn::Fma | MathFn::Fabs))
+                            || (mm.ty.elem == Elem::F16 && matches!(mm.f, MathFn::Fma | MathFn::Fabs | MathFn::FMin | MathFn::FMax))) =>
                     {
                         // air.fmin / air.fmax / air.fma on f32 (scalar or vector); `fast_` spellings are the same here
                         let Callee::Air {
@@ -1646,6 +1652,25 @@ fn fold_intrinsic(
             }
             let n = rty.lanes.max(1) as usize;
             Ok(Some(konst(cx, vec![0; n])))
+        }
+        // clamp = max then min (INTR-NOTES 7: the measured max group then min group); saturate = clamp(x, 0, 1).
+        // NaN: the IR's fmax gives the other operand, so a NaN input gives lo (0 for saturate); the GPU's NaN
+        // behaviour for these groups is NOT measured.
+        "air.saturate" | "air.fast_saturate" | "air.clamp" | "air.fast_clamp" => {
+            let x = cx.val(args[0])?;
+            let lanes = rty.lanes.max(1) as usize;
+            let (lo, hi) = if base.ends_with("saturate") {
+                let z = cx.f.push(rty, Op::Const(vec![Some(0); lanes]));
+                let o = cx.f.push(rty, Op::Const(vec![Some(1f32.to_bits()); lanes]));
+                (z, o)
+            } else {
+                if args.len() != 3 {
+                    return Err(unsup(format!("call to {name}: {} arguments", args.len())));
+                }
+                (cx.val(args[1])?, cx.val(args[2])?)
+            };
+            let m = cx.f.push(rty, Op::Bin(BinOp::FMax, x, lo));
+            Ok(Some(LV::Val(cx.f.push(rty, Op::Bin(BinOp::FMin, m, hi)))))
         }
         "air.fmax" | "air.fmin" | "air.fast_fmax" | "air.fast_fmin" if half && args.len() == 2 => {
             let (a, b) = (cx.val(args[0])?, cx.val(args[1])?);
