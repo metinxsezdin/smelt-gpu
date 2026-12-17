@@ -532,7 +532,7 @@ The working tree also had an uncommitted edit to `compiler/src/tileread_f32.rs`,
   - no shader binds them writable (`CENSUS_BUFW`).
 
 **Not yet done for these programs**
-- **No phone run has used them.** Two own runs were being prepared by the command side and have not run.
+- **Own phone runs passed (2026-12-17 20:51):** fin_rgb_ours and fin_a_ours, our programs with the constant block built by the command side, PASS 1024/1024 (picture hashes ff7a4c77, 5c424242). The run1 iOS layout itself (two buffers) has not been drawn by us.
 - `doutu_hi` = 4 is a guess.
 - They are not drawable in run1, because c1 RGBA16F and c2 R32F stay live in their passes (next section).
 

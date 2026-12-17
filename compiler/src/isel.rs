@@ -424,12 +424,12 @@ pub const WRITE_OPEN_BITS: u32 = 0x7f00 | 1 << 16 | 0xf0_0000;
 
 /// The write-word table (a180a67ee73be1ea0, intr.py e18373f): form = word & !open bits -> the one word allowed. A form is
 /// allowed when an own run passed with its word, or the vendor used that exact word in 2+ different programs.
-pub const WRITE_WORDS: [(u32, u32, bool, &str); 4] = [
+pub const WRITE_WORDS: [(u32, u32, bool, &str); 5] = [
     (
         0x8002_006a,
         0x8012_6c6a,
         true,
-        "own runs passed (blurBL, HM1), 35 vendor programs",
+        "own runs passed (blurBL, HM1; single-sample fin_rgb_ours, fin_a_ours 1024/1024), 35 vendor programs",
     ),
     (0xf402_00aa, 0xf4b2_34aa, true, "own runs q6/q7/g3 passed"),
     (0x8000_00aa, 0x8000_76aa, true, "vendor word in 2 programs"),
@@ -439,6 +439,12 @@ pub const WRITE_WORDS: [(u32, u32, bool, &str); 4] = [
         true,
         "vendor word for an ALU colour in 2 programs (capbl2 pc1, pc3; intr e2a9d32), no own run; the iterator \
          form f4b2286a (after 0000029c 80040000) is in 2 more (bl3_vary_pm, pc2)",
+    ),
+    (
+        0x8002_00ea,
+        0x8053_60ea,
+        false,
+        "one own run passed (fma2own, with the vendor's program words), no program of ours emits it yet",
     ),
 ];
 
