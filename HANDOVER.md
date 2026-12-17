@@ -91,6 +91,8 @@ In the three runs that passed, the vertex program and the base of the job are st
 - **Phone proof**: Starting from passing `present_c` (`fill_32x32` + PM meta page `0xfa00002000`), `bisect_1` (`present_b` + `0xda0001dc88..94`) passed **1024/1024** (`HASH 3291e26c`, TA 18 us, 3D 9 us). `bisect_2` (`present_c` with only `0xda0001dc88..94` zeroed) gave 0/1024 + 58952 us 3D fence (`PHONE-STOP` left in place, clean recovery). Optionality of `0xf000010000 +0x00` was not separately tested due to `PHONE-STOP`.
 - **Fixed**: `gfxreach.py` (`douti_block`) and `present_job_local.rs` (6-word copy at `0xda0001dc80`, `reachdiff.py` 0 diffs at `32x32` & `780x1740`). See `pvr/TARGET4-NOTES.md` section 15 and `PHONE-RUNS.md`. Next step `own16` (RGBA16F) is prepared in scratchpad `$B/h16/own16` and waiting for user go.
 
+**2026-12-18 decision (user): first goal is the new path.** Shaders: iOS AIR -> metal2vulkan SPIR-V -> vendor compiler on the phone at runtime (nothing vendor in git); commands, memory, submit, sync, present: ours, no Vulkan API. Own compiler work (the list below, items on shader encodings) is paused. Proof in progress: `$PVRSP/vcomp/` (vendor capture of the home-screen pair), then own submit with vendor programs + our PDS data.
+
 ## 6. Next steps, in this order
 
 1. **Targets of the iOS passes:** DONE offline. Shape B reached-word diff is 0, but with the USC programs, literals and some PDS
