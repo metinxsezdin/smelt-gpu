@@ -414,11 +414,16 @@ impl Desc {
             return Err(Error::Size { width: w, height: h });
         }
         if self.target.format == Format::Rgba16f {
-            if self.target.linear() || (w, h) != (32, 32) || !self.target.fbc() {
-                return Err(Error::Unmeasured(format!("RGBA16F {w}x{h} {:?}: only 32x32 optimal is measured", self.target.tiling)));
+            let lin = self.target.linear();
+            if !crate::passes::RGBA16F_SIZES.contains(&(w, h, lin)) || (!lin && !self.target.fbc()) {
+                return Err(Error::Unmeasured(format!("RGBA16F {w}x{h} {:?}: not in passes::RGBA16F_SIZES (cap28, w03_h1)", self.target.tiling)));
+            }
+            if (w, h, lin) != (32, 32, false) {
+                return Err(Error::Unmeasured(format!("RGBA16F {w}x{h}: SPM state +0x20 whole word measured at 32x32 optimal only (w03_h1)")));
             }
             if !self.force {
-                return Err(Error::Unmeasured("RGBA16F run: the clear value in half and the 8-byte readback copy are not settled (batch 27)".into()));
+                return Err(Error::Unmeasured("RGBA16F run: the clear value in half, the 8-byte readback copy and PDS data +0x88 \
+                    (w03_h1 90000002, cap28 load runs 90000001) are not settled".into()));
             }
         }
         if !self.force {
