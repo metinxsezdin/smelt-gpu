@@ -225,6 +225,63 @@ first surprise.
 | q6 | G0 <- f10 G0 (A*B), A=1, B=2 | c3965a21 | **c3965a0c** (B field now [test] 6/6) |
 Fault risk is as before: no memory access or address registers change, and sources stay 1-4 (DMA-filled).
 
+## 8. State at handover 2026-12-17: final output groups and the blur tail (fin, fin2, finios, taps, blurC/D)
+All captures here were made on the vendor driver with our own shaders (pvr/tools/fin_gen.py, pvr/tools/blur_gen.py,
+captri12v.c / captri12w.c), log mode, linear BGRA8 target; every picture passed against a prediction hashed before
+the run. Program words stay out of git; the dumps are in /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/<batch>/run/out (`*.va.ta3d` = GPU-address dump made
+with pvr/tools/capmap.py from the `.log` + `.map.ta3d`). Field bits used below: A = 6,12,20,19,29,28,46;
+B = 22,32,38,40,50; C = 14,21,25,27,37,39; D = 4,16,24 (D0 = output channels 0/1, D1 = 2/3, as f16 halves).
+
+**Program tail (all programs ending in write form 8002006a):** 4 writer groups, then `800101dc`, the write word,
+`8000031c`. Odd halves (channels 1, 3) are written by 3-word groups, even halves by 1- or 2-word groups.
+No `0000029c` group when the colour is an ALU result (that group appears only for a colour straight from the iterator).
+Write word: canonical 80126c6a for form 8002006a (pvr/tools/intr.py `wword`; own runs passed).
+
+**Writer forms and evidence**
+- sample x uniform (f32), channel 1 (3-word mul, A = uniform register, B = sample channel): fitted on one program,
+  held out 3/3 (mul_uni -> B_b_v_mu, b_u_mu, fin_rgb). varying x uniform: held out 1/1 (k26 -> k27).
+- alpha move (3-word, C = 3 = s.a, D1 high half): seen identically in fin_rgb, fin_a, f2_amv, ios_a, ios_rgb.
+- fin_a fan-out (h * s.a into rgb): 3-word mul (word 2 80000c00), 3-word copy, 1-word copy, alpha move: fitted on
+  fin_a, held out on ios_a 4/4 (fields masked). The multiplier's register is NOT in the A field of that mul (A = 8
+  in fin_a, 0 in ios_a): not understood.
+- "bit-30 class" (word 0 bit 30): sample x literal (f2_lit, f2_amv) and sample x HALF uniform (ios_rgb) use it,
+  with 2-word groups for channels 0/2; its register field is not decoded (A reads 0). Refuse, or copy per position
+  for the exact captured layout.
+- mediump (f16) arithmetic gives other forms (word 2 80030700 / 80030500): refuse.
+- channels 0 and 2 (1-/2-word groups): lengths and constant bits seen once per class, not understood.
+- A first naive rule (most frequent word with fields masked, over the 48 captured programs with this tail) scored
+  2/9 and 1/10 held out; a class rule frozen before fin2 scored 1/6 on fin2; before finios 5/9 (ios_a 4/4, ios_rgb
+  1/4). So: no general always-legal writer form yet.
+
+**Two uniform buffers (finios, probe: uniformAndStorageBuffer16BitAccess present):** fragment PDS DMAs
+buffer 1 + 148 (1 word, h in its low half) -> shared 0xc, buffer 2 + 0 (bias) -> shared 0xd, descriptor 11 words
+-> shared 1. No f16->f32 conversion group: the multiply reads h directly (bit-30 class).
+
+**Blur's last step (fma, f2_fma2 fit, f2_fma3 held out):** per channel a 2-word mul `..07ed` (A = w1 shared,
+B = s1 channel) into the f32 temporary, then the writer fma (A = w0, B = s0 channel, C = the temporary, D = output
+pair). 3-word writers: held out 2/2 (fields masked). 2-word writers differ in C and bits 46/54: not fitted.
+**Open: write word 805360ea.** Both fma programs (and tap1) end in 805360ea = form 800200ea, which differs from
+8002006a only in bit 7 (end-form bit). It is refused by intr.py. f2_lit and tap1 have identical writer words but
+different write words, so the selector is earlier in the program; explicit LOD alone is not it (tap3 uses
+textureLod and ends in 8013686a). Prepared, not run: an own run of the f2_fma2 shape with vendor words and our data
+(/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/fma2own, prediction hashed in its README) to test 805360ea in our own submission.
+
+**Blur 020335d65f (13 samples), state**
+- Vendor shape for the real offset pattern captured as blurC (and blurD = all `a` signs flipped): literal block
+  b, a, wc, wA, wB, wC at shared 0x10; uniforms L, U.x, U.y at shared 0xb; per-draw entry computes U*k products.
+- Field rules: weight register = literal base + number of offsets + index (fitted on blur3 A/B, predicted C 15/15);
+  coordinate adds: negate bit 47 (product in A) / 52 (product in C) = sign of the offset (consistent with D).
+- Varyings are plain registers 0-3 in the ordinary A/B/C fields (cap20 c_tmp, c_tmp2, tap1).
+- Not solved: sample result-register rule for more than one sample (only seen positions), the 14 coordinate moves
+  in blurC, the general writer form, and 805360ea. A field-built emitter that rebuilds blurC/blurD word for word
+  exists only as a local test (/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/local_only/blur_emit.py: 29 of 102 groups by rule, the rest copied) and must not
+  go into git.
+- Next steps: (1) run the prepared own inputs /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/fma2own and /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/finown/fin_rgb, /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/finown/fin_a (fin_a needs a
+  texture whose alpha is not 0xff to test the fan-out); (2) find the 805360ea selector by comparing the 48+12 tails
+  (/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/local_only/fin.py mines them: `cd /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17 && python3
+  local_only/fin.py`); (3) one blur program from seen forms: tap3 layout (pvr/tools/blur_gen.py T, /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/taps) with
+  the fma pair as last step once its write word is proven.
+
 ## Open
 - The constant-vs-register marker and the 3-word constant bits.
 - abs (bit 70) and the high half (bit 79) each rest on one capture.
