@@ -1,4 +1,8 @@
 // captri19 (= captri4 of 4531c2a, used by batches 14-24, + pipes / many draws) = captri2 (unchanged when no batch-10 option is given) plus batch-10 options (sh/gencap10.py, ATTACH-NOTES):
+//   half     1: RGBA16F colour 0 check (fmt0=rgba16f natt=1): reads 8 bytes per pixel and compares the four halves with
+//            the expectation from float arithmetic, rounded to nearest-even half; tol = allowed half ULPs. No clamping.
+//   fcol / fcol2 / fclr   r,g,b,a floats (any value, e.g. 1.5,-0.25): colour of draw 1 / draw 2 / clear of colour 0
+//            (default: colour/colour2 bytes / 255, and the usual clear 0,0,0x40/255,1)
 //   fmt0     format of colour attachment 0: rgba16f or r32f (rgba8/bgra8 still with format=); readatt=0 needs a 4-byte format
 //   trmask   bit i: attachment i TRANSIENT + lazily allocated memory + storeOp DONT_CARE (transient=1 = all but 0)
 //   ldmask   bit i: loadOp LOAD (contents undefined: the shader must cover and overwrite what is checked)
@@ -115,6 +119,21 @@ static uint32_t MINF = 9, MAGF = 9, ADDRU = 9, ADDRV = 9, BORDER = VK_BORDER_COL
 static float LODBIAS = 0, MAXLOD = 0; static char SWZ[5] = "";
 static uint32_t TEX2 = 0, T2W = 2, T2H = 2, T2COL = 0xff20c040u, UPROW = 0, WMASK = 0xf, NATT = 1, AFMT[4] = {0, 0, 0, 0}, TRANSIENT = 0;
 static uint32_t READATT = 0, INATT = 0, INATTK = 0, EXPECT1 = 0, HAVE_EXPECT1 = 0;
+static uint32_t HALF = 0, HAVE_FCOL = 0, HAVE_FCOL2 = 0, HAVE_FCLR = 0;
+static float FCOL[4], FCOL2[4], FCLR[4];
+static int fquad(const char *e, float *o) { return sscanf(e, "%f,%f,%f,%f", &o[0], &o[1], &o[2], &o[3]) == 4; }
+static uint16_t f2h(float f) { // round to nearest even, IEEE half; overflow to inf, NaN kept
+  uint32_t x; memcpy(&x, &f, 4); uint32_t sgn = x >> 16 & 0x8000, e = x >> 23 & 0xff, m = x & 0x7fffff;
+  if (e == 0xff) return (uint16_t)(sgn | 0x7c00 | (m ? 0x200 : 0));
+  int ee = (int)e - 127 + 15;
+  if (ee >= 31) return (uint16_t)(sgn | 0x7c00);
+  if (ee <= 0) { if (ee < -10) return (uint16_t)sgn; m |= 0x800000; uint32_t sh = (uint32_t)(14 - ee), h = m >> sh, r = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+    if (r > half || (r == half && (h & 1))) h++; return (uint16_t)(sgn | h); }
+  uint32_t h = (uint32_t)ee << 10 | m >> 13, r = m & 0x1fff;
+  if (r > 0x1000 || (r == 0x1000 && (h & 1))) h++;
+  return (uint16_t)(sgn | h); }
+static float h2f(uint16_t h) { uint32_t e = h >> 10 & 31, m = h & 1023; float v = e == 0 ? ldexpf((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : ldexpf((float)(m | 1024), (int)e - 25);
+  return h >> 15 ? -v : v; }
 static uint32_t FMT0 = 9, TRM = 0, LDM = 0, DCM = 0, STM = 0, INATTK2 = 9, NOCHECK = 0;
 static VkFormat afmt(uint32_t k) { return k == 1 ? VK_FORMAT_B8G8R8A8_UNORM : k == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : k == 3 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM; }
 static uint16_t half(float f) { // f in [0, 1]; values below 2^-14 (never used: texels are 0 or >= 1/255... 0 only) flush to 0
@@ -255,6 +274,10 @@ int main(int argc, char **argv) {
         uint32_t f = 9; for (uint32_t j = 0; j < 4; j++) if (strlen(nm[j]) == l && !strncmp(t, nm[j], l)) f = j; if (f == 9) { printf("bad attfmts\n"); return 2; } AFMT[k] = f; t = t[l] ? t + l + 1 : 0; } }
     else if (!strcmp(o, "fmt0")) { if (!strcmp(e, "rgba16f")) FMT0 = 2; else if (!strcmp(e, "r32f")) FMT0 = 3; else { printf("bad fmt0\n"); return 2; } }
     else if (!strcmp(o, "inattk2")) INATTK2 = v; else if (!strcmp(o, "nocheck")) NOCHECK = v;
+    else if (!strcmp(o, "half")) HALF = v;
+    else if (!strcmp(o, "fcol")) { if (!fquad(e, FCOL)) { printf("bad fcol\n"); return 2; } HAVE_FCOL = 1; }
+    else if (!strcmp(o, "fcol2")) { if (!fquad(e, FCOL2)) { printf("bad fcol2\n"); return 2; } HAVE_FCOL2 = 1; }
+    else if (!strcmp(o, "fclr")) { if (!fquad(e, FCLR)) { printf("bad fclr\n"); return 2; } HAVE_FCLR = 1; }
     else if (!strcmp(o, "trmask")) TRM = v; else if (!strcmp(o, "ldmask")) LDM = v; else if (!strcmp(o, "dcmask")) DCM = v; else if (!strcmp(o, "stmask")) STM = v;
     else if (!strcmp(o, "transient")) TRANSIENT = v; else if (!strcmp(o, "readatt")) READATT = v;
     else if (!strcmp(o, "inatt")) INATT = v; else if (!strcmp(o, "inattk")) INATTK = v; else if (!strcmp(o, "expect1")) EXPECT1 = v, HAVE_EXPECT1 = 1;
@@ -262,6 +285,7 @@ int main(int argc, char **argv) {
     NEWOPT |= nw;
   }
   if (POS > 3 || W < 1 || W > 4096 || H < 1 || H > 4096 || TRIS < 1 || TRIS > 1000 || STORAGE > 1 || MUTABLE > 1 || HOST > 1) { printf("bad option value\n"); return 2; }
+  if (HALF && (FMT0 != 2 || NATT != 1 || READATT || NOCHECK || DRAWS > 2 || VRATE || CHECKTEX)) { printf("half=1 needs fmt0=rgba16f natt=1, no nocheck/tex/vrate, at most 2 draws\n"); return 2; }
   if (HOST && !LINEAR) { printf("host=1 needs tiling=linear\n"); return 2; }
   if (!HAVE_SC) { SCW = W; SCH = H; } else { if (!SCW) SCW = W - SCX; if (!SCH) SCH = H - SCY; }
   if (!VSTRIDE) VSTRIDE = VATTR2 == 1 ? (VOFF + 16 > 4 * VCOMP ? VOFF + 16 : 4 * VCOMP) : VOFF + 4 * VCOMP;
@@ -272,10 +296,10 @@ int main(int argc, char **argv) {
   if (TFMT == 5 && !SWZ[0]) memcpy(SWZ, "000r", 5);
   if (ADDRU > 3 || ADDRV > 3 || UNNORM > 1 || ANISO < 1 || ANISO > 16 || TEX2 > 2 || (TEX2 && !TEX) || T2W < 1 || T2W > 4096 || T2H < 1 || T2H > 4096 ||
       (UPROW && (UPROW < TW || TFMT == 4 || THOST)) || WMASK > 15 || NATT < 1 || NATT > 3 || TRANSIENT > 1 || READATT >= NATT || INATT > 1 || INATTK >= NATT ||
-      (TRANSIENT && TRM) || (FMT0 != 9 && BGRA) || ((TRM | LDM | DCM | STM) >> NATT) || (LDM & DCM) || (!NOCHECK && ((TRM | STM) >> READATT & 1)) || (INATTK2 != 9 && (!INATT || INATTK2 >= NATT || INATTK2 == INATTK)) || (TFMT == 4 && (TLIN || (TW & 3) || (TH & 3))) || (!NOCHECK && AFMT[READATT] == 2) || (INATT && DEPTH)) { printf("bad option value (batch 6)\n"); return 2; }
+      (TRANSIENT && TRM) || (FMT0 != 9 && BGRA) || ((TRM | LDM | DCM | STM) >> NATT) || (LDM & DCM) || (!NOCHECK && ((TRM | STM) >> READATT & 1)) || (INATTK2 != 9 && (!INATT || INATTK2 >= NATT || INATTK2 == INATTK)) || (TFMT == 4 && (TLIN || (TW & 3) || (TH & 3))) || (!NOCHECK && !HALF && AFMT[READATT] == 2) || (INATT && DEPTH)) { printf("bad option value (batch 6)\n"); return 2; }
   if (TRANSIENT) TRM = ((1u << NATT) - 1) & ~1u;
   if (FMT0 != 9) AFMT[0] = FMT0;
-  if (!NOCHECK && AFMT[READATT] == 2) { printf("bad option value (batch 10: readatt format)\n"); return 2; }
+  if (!NOCHECK && !HALF && AFMT[READATT] == 2) { printf("bad option value (batch 10: readatt format)\n"); return 2; }
   if (UNNORM && (MINF != MAGF || MIPMODE || ADDRU < 2 || ADDRV < 2 || ANISO > 1 || MAXLOD != 0)) { printf("unnorm=1 needs minf=magf, mipmode nearest, clamp modes, aniso 1, maxlod 0\n"); return 2; }
   if (BLEND > 6 || (READATT && CHECKTEX)) { printf("bad option value\n"); return 2; }
   if (THOST && !TLIN) { printf("texhost=1 needs textiling=linear\n"); return 2; }
@@ -296,6 +320,8 @@ int main(int argc, char **argv) {
     printf(" vcomp=%u vstride=%u voff=%u vloc=%u vattr2=%u vrate=%u pc3=%u\n", VCOMP, VSTRIDE, VOFF, VLOC, VATTR2, VRATE, PC3);
     printf("CONFIG6 swz=%s minf=%u magf=%u addru=%u addrv=%u border=%u unnorm=%u mipmode=%u lodbias=%g maxlod=%g aniso=%u tex2=%u tex2=%ux%u texcol2=0x%08x uprow=%u wmask=0x%x natt=%u attfmts=%u,%u transient=%u readatt=%u inatt=%u inattk=%u expect1=%s0x%08x\n",
       SWZ[0] ? SWZ : "rgba", MINF, MAGF, ADDRU, ADDRV, BORDER, UNNORM, MIPMODE, LODBIAS, MAXLOD, ANISO, TEX2, T2W, T2H, T2COL, UPROW, WMASK, NATT, AFMT[1], AFMT[2], TRANSIENT, READATT, INATT, INATTK, HAVE_EXPECT1 ? "" : "(none)", EXPECT1);
+    if (HALF || HAVE_FCOL || HAVE_FCOL2 || HAVE_FCLR) printf("CONFIG19 half=%u fcol=%g,%g,%g,%g fcol2=%g,%g,%g,%g fclr=%g,%g,%g,%g\n", HALF, FCOL[0], FCOL[1], FCOL[2], FCOL[3],
+      FCOL2[0], FCOL2[1], FCOL2[2], FCOL2[3], FCLR[0], FCLR[1], FCLR[2], FCLR[3]);
     printf("CONFIG10 fmt0=%u trmask=0x%x ldmask=0x%x dcmask=0x%x stmask=0x%x afmt=%u,%u,%u inattk2=%u nocheck=%u\n", FMT0, TRM, LDM, DCM, STM, AFMT[0], AFMT[1], AFMT[2], INATTK2, NOCHECK);
   }
 
@@ -542,7 +568,7 @@ int main(int argc, char **argv) {
   // Host-visible buffers: vertex positions (vb=1) and the readback.
   VkBuffer buf[2]; VkDeviceMemory bmem[2]; void *bp[2];
   const uint32_t nvert = TRIS * 3 * DRAWS;
-  VkDeviceSize bsz[2] = {NEWOPT ? (VkDeviceSize)nvert * VSTRIDE : (VkDeviceSize)TRIS * 3 * 8, (VkDeviceSize)W * H * 4};
+  VkDeviceSize bsz[2] = {NEWOPT ? (VkDeviceSize)nvert * VSTRIDE : (VkDeviceSize)TRIS * 3 * 8, (VkDeviceSize)W * H * (HALF ? 8 : 4)};
   VkBufferUsageFlags bu[2] = {VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_BUFFER_USAGE_TRANSFER_DST_BIT};
   for (int i = 0; i < 2; i++) if (mkbuf(pd, d, bsz[i], bu[i], &buf[i], &bmem[i], &bp[i])) return 1;
   if (!NEWOPT) { float *vtx = bp[0]; for (uint32_t t = 0; t < TRIS; t++) for (int k = 0; k < 3; k++) vertex(t, k, &vtx[(t * 3 + k) * 2], &vtx[(t * 3 + k) * 2 + 1]); }
@@ -562,12 +588,12 @@ int main(int argc, char **argv) {
       if (INDEX == 16) ((uint16_t *)xp[1])[at_] = (uint16_t)v; else ((uint32_t *)xp[1])[at_] = v;
     }
   }
-  uint32_t *px = bp[1]; for (uint32_t i = 0; i < W * H; i++) px[i] = 0xdeadbeef;
+  uint32_t *px = bp[1]; for (uint32_t i = 0; i < W * H * (HALF ? 2 : 1); i++) px[i] = 0xdeadbeef;
   struct { float v[6]; int32_t n; float pad; float c[4]; } pc, pc2;
   memcpy(pc.v, BASE[POS], sizeof pc.v); pc.n = (int32_t)TRIS; pc.pad = 0;
-  for (int i = 0; i < 4; i++) pc.c[i] = (float)(COLOUR >> (8 * i) & 0xff) / 255.0f;
+  for (int i = 0; i < 4; i++) pc.c[i] = HAVE_FCOL ? FCOL[i] : (float)(COLOUR >> (8 * i) & 0xff) / 255.0f;
   pc2 = pc; memcpy(pc2.v, BASE[POS2], sizeof pc2.v);
-  for (int i = 0; i < 4; i++) pc2.c[i] = (float)(COLOUR2 >> (8 * i) & 0xff) / 255.0f;
+  for (int i = 0; i < 4; i++) pc2.c[i] = HAVE_FCOL2 ? FCOL2[i] : (float)(COLOUR2 >> (8 * i) & 0xff) / 255.0f;
   float pc3v[12]; for (int k = 0; k < 3; k++) { vertex(0, k, &pc3v[4 * k], &pc3v[4 * k + 1]); pc3v[4 * k + 2] = 0.5f; pc3v[4 * k + 3] = 1.0f; }
 
   VkCommandPoolCreateInfo cpc = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; VkCommandPool cp; CK(vkCreateCommandPool(d, &cpc, 0, &cp));
@@ -609,6 +635,7 @@ int main(int argc, char **argv) {
   // Submit 1: the render pass alone.
   VkClearValue cv[4];
   for (uint32_t i = 0; i < NATT; i++) { cv[i].color.float32[0] = 0; cv[i].color.float32[1] = 0; cv[i].color.float32[2] = 0x40 / 255.0f; cv[i].color.float32[3] = 1; }
+  if (HAVE_FCLR) for (int i = 0; i < 4; i++) cv[0].color.float32[i] = FCLR[i];
   cv[NATT].depthStencil.depth = 1; cv[NATT].depthStencil.stencil = 0;
   VkRenderPassBeginInfo rbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = sc, .clearValueCount = NATT + DEPTH, .pClearValues = cv};
   vkBeginCommandBuffer(cb[0], &bg); vkCmdBeginRenderPass(cb[0], &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -660,7 +687,7 @@ int main(int argc, char **argv) {
   CK(vkQueueSubmit(q, 1, &si, fe)); CK(vkWaitForFences(d, 1, &fe, VK_TRUE, 2000000000ull));
 
   // host=1: the image memory read directly (linear layout from vkGetImageSubresourceLayout) must equal the copy.
-  if (HOST) {
+  if (HOST && !HALF) {
     void *ip; CK(vkMapMemory(d, imem[0], 0, VK_WHOLE_SIZE, 0, &ip)); uint32_t diff = 0;
     for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
       uint32_t w = *(uint32_t *)((char *)ip + lin_offset + y * lin_pitch + 4 * x);
@@ -669,6 +696,33 @@ int main(int argc, char **argv) {
     printf("DIRECT image memory vs copy: %u of %u pixels differ\n", diff, W * H);
   }
 
+  if (HALF) { // RGBA16F colour 0: four halves per pixel, layered expectation in float, one rounding per draw result
+    const uint16_t *hp = bp[1]; uint32_t ok = 0, bad = 0, skip = 0, inside = 0, worst = 0;
+    float cl[4]; for (int i = 0; i < 4; i++) cl[i] = cv[0].color.float32[i];
+    for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
+      float e[4]; for (int i = 0; i < 4; i++) e[i] = h2f(f2h(cl[i])); int edge = 0, cov = 0;
+      int insc = x >= SCX && x < SCX + SCW && y >= SCY && y < SCY + SCH;
+      for (uint32_t dr = 0; dr < DRAWS && insc && !CLEARONLY; dr++) {
+        int c = coveredp(dr ? POS2 : POS, x + 0.5f, y + 0.5f); if (c < 0) edge = 1; if (c != 1) continue;
+        cov = 1; const float *s = dr ? pc2.c : pc.c; float sa = s[3];
+        for (int i = 0; i < 4; i++) {
+          float r = s[i];
+          if (BLEND == 1) r = i < 3 ? s[i] * sa + e[i] * (1 - sa) : s[i] + e[i] * (1 - sa);
+          else if (BLEND == 2) r = s[i] + e[i];
+          else if (BLEND) { printf("half=1: blend=%u not modelled\n", BLEND); return 2; }
+          if (!(WMASK >> i & 1)) r = e[i];
+          e[i] = h2f(f2h(r)); }
+      }
+      if (edge) { skip++; continue; }
+      inside += cov; uint32_t md = 0; const uint16_t *g = hp + 4 * (y * W + x);
+      for (int i = 0; i < 4; i++) { uint16_t w = f2h(e[i]); uint32_t dd = g[i] > w ? g[i] - w : w - g[i]; if (dd > md) md = dd; }
+      if (md > worst) worst = md;
+      if (md <= TOL) ok++; else if (bad++ < 8) printf("BAD x=%u y=%u got %04x %04x %04x %04x want %04x %04x %04x %04x\n", x, y, g[0], g[1], g[2], g[3], f2h(e[0]), f2h(e[1]), f2h(e[2]), f2h(e[3]));
+    }
+    printf("PIXEL0 %04x %04x %04x %04x  CENTRE %04x %04x %04x %04x\n", hp[0], hp[1], hp[2], hp[3], hp[4 * (H / 2 * W + W / 2)], hp[4 * (H / 2 * W + W / 2) + 1], hp[4 * (H / 2 * W + W / 2) + 2], hp[4 * (H / 2 * W + W / 2) + 3]);
+    printf("MAXDIFF %u half ulps (tol %u)\nRESULT %s ok=%u bad=%u edge=%u covered=%u\n", worst, TOL, bad ? "FAIL" : "PASS", ok, bad, skip, inside);
+    return bad ? 1 : 0;
+  }
   // Check.
   uint32_t ok = 0, bad = 0, skip = 0, inside = 0, worst = 0;
   uint32_t hw[8] = {0}, hn[8] = {0}; // words seen in drawn pixels (batch-4 runs): the truth even when the check fails

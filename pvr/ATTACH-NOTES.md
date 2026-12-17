@@ -311,3 +311,20 @@ batches 14-24 used) plus `pipes=` and up to 64 draws.
   104x32, 256x256, 224x336, 124x128) pass through the extrapolated gate.
 - Open: lod13 n4 (ad3b887710aae8ba3) shows the term vector with c0 clear at word 12, c1 clear at 14 and the emit word at
   16, while the clear DMA in cap19 reads from word 16. Not reconciled yet.
+
+## 18. RGBA16F colour 0 as a single target (offline, 2026-12-17)
+Known [meas]:
+- Pass words: tile 2 words, end-of-tile group B `0400019c`, C `0000019c` (attach.py, passes.rs; w03_h1, cap21 C linear and
+  optimal incl. 1080x2410, scored fit 2746/2746 there); partial-render program W4 0x4020, size page(Wp*Hp*8).
+- Target words (w03_h1, the only single RGBA16F capture; the 10 multi-attachment RGBA16F-c0 runs agree on the first two,
+  but I had seen them before writing the rule, so they are a check, not a blind score):
+  FBC word `8a041c00` (RGBA8 8a040c00), image state +0 `f80e0299` (RGBA8 f8060299), image = page(W*H*8) + FBC header,
+  SPM state +0x10 `0x200`. `passes::rgba16f_target`, test `rgba16f_target_against_captures`: fit 4/4, other runs 20/20.
+- Per-pixel program: half4 output packing (`0482ce1b 80400800`) and tile write `80126a6a` (RGBA8 `8012686a`): the compiler's.
+- Clear: two words per pixel in the clear DMA (`90004004` vs `90002004`); the half encoding of a non-zero clear value at
+  colour 0 is unseen (lod13 has c1 `3c003404`-style words).
+Missing: any checked picture (every RGBA16F run so far was NOCHECK), values outside 0..1, rounding, blending in half,
+linear RGBA16F, sizes other than 32x32, the image-state size fields for 8-byte pixels.
+Batch 27 (`sh/gencap27.py`, SP/cap27, prepared, NOT run): 4 va runs with `captri19 half=1` (8-byte readback, halves
+compared with round-to-nearest-even of the float result): h1 clear 0.1,0.5,2.5,-1; h2 constant 1.5,-0.25,65504,0.333;
+h3 linear target; h4 src-over blend with an out-of-range second colour. `runcap.py --list`: 4 jobs, 0 problems.

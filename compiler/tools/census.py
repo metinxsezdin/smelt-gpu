@@ -49,7 +49,7 @@ def category(stage, r):
         (r'arm with another call', 'control flow: branch with another call'),
         (r'switch on', 'control flow: switch'),
         (r'branch on a value refused above', 'control flow: branch on a value refused earlier'),
-        (r'arms larger than one block', 'control flow: arms over one block or nested'),
+        (r'arms over the instruction limit', 'control flow: arms over the limit / cyclic / other exits'),
         (r'control flow|basic blocks', 'control flow: other branch shapes'),
         (r'sample|texture|get_null_texture', 'texture sampling'),
         (r'16-bit|half\) uniform|load of half|store of half', '16-bit memory'),
@@ -136,24 +136,38 @@ def main():
     vfmt = vertex_formats(a.run_dir)
     cache = {}
 
-    def one(spec, stage, fm=''):
+    keys = {}
+
+    def frag_keys(spec):
+        # the varying keys a fragment function reads (lowering + optimise; empty when it does not lower)
+        if not spec or spec[0] in ('?', 'source') or os.environ.get('CENSUS_NOLIVE'): return None
+        if spec not in keys:
+            blob = os.path.join(a.run_dir, 'blobs', spec[0])
+            cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
+            r = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=dict(os.environ, CENSUS_KEYS='1'))
+            m = re.search(r'^KEYS (.*)$', r.stderr, re.M)
+            keys[spec] = m.group(1) if m else None
+        return keys[spec]
+
+    def one(spec, stage, fm='', live=None):
         if not spec or spec[0] in ('?', 'source'): return False, ['%s: no library blob (source or unknown library)' % stage], ''
-        if (spec, fm) not in cache:
+        if (spec, fm, live) not in cache:
             blob = os.path.join(a.run_dir, 'blobs', spec[0])
             cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
             env = dict(os.environ, CENSUS_VFMT=fm)
+            if live is not None: env['CENSUS_LIVE'] = live
             out = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=env).stdout.strip()
-            if out.startswith('ACCEPT'): cache[(spec, fm)] = (True, None, out)
+            if out.startswith('ACCEPT'): cache[(spec, fm, live)] = (True, None, out)
             else:
                 parts = out.split(' ', 2) + ['', '']
                 cats = sorted({category(stage, x) for x in parts[2].split(' ;; ')}, key=lambda c: parts[2].find(c))
-                cache[(spec, fm)] = (False, cats, parts[2])
-        return cache[(spec, fm)]
+                cache[(spec, fm, live)] = (False, cats, parts[2])
+        return cache[(spec, fm, live)]
 
     total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []
     compiled = 0
     for (v, f, cols), n in uses.items():
-        rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), '')), one(f, 'fragment')
+        rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), ''), frag_keys(f)), one(f, 'fragment')
         reasons = [c for x in (rv, rf) if not x[0] for c in x[1]]
         if not reasons: compiled += n
         # draw refusals always (formats and blending do not depend on compiling; the vertex output count only
@@ -164,7 +178,7 @@ def main():
         else: first[reasons[0]] += n
         for r in set(reasons): allr[r] += n
     if a.raw:
-        for (spec, _), (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
+        for (spec, _, _), (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
         return
     w = print
     w('binds counted: %d over %d specialised pipeline states (%d binds with an unresolved pipeline not counted)' % (total, len(uses), sum(unresolved.values())))

@@ -151,3 +151,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   Still allowed: one vendor capture (blur shape C). Other own submits need a new yes.
 
 - 2026-12-17 19:37:43, F18 blurC, one vendor capture (approved by the user via the coordinator; lock blurC, iOS off, 48 %): `python3 pvr/tools/blur_gen.py SP/blurC C` (real blur offset pattern, own a/b/U/weights, uniforms at bytes 0/4/8 with captri12v ubomap=1, log mode, linear target), `pvr/sh/runcap.py SP/blurC/run`. PASS 992 ok, 0 bad. No repeat.
+
+- 2026-12-17 19:45: PHONE-STOP cleared with the user's yes for 10 vendor captures only, once each: cap27 (4, RGBA16F), genfh16 (4, fragment 16-bit loads), blur D (1), 10 vertex outputs (1). Own submits need a new yes.

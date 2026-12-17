@@ -710,3 +710,28 @@ mod live_tests {
         assert!(drop_dead(&atts, 0b10).is_err());
     }
 }
+
+/// Words of a single RGBA16F colour 0 target that differ from RGBA8 [meas cap14 w03_h1 (fit); held: cap10 n05_f0h and
+/// cap14 e01-e05, e09-e12 (RGBA16F colour 0 with more attachments): same FBC word and image state +0 in all 11].
+/// Only 32x32 optimal was captured; everything else is refused. The picture has never been checked (NOCHECK runs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgba16fTarget {
+    /// FBC state table entry 0 +4 (RGBA8 0x8a040c00, R32F 0x8a001200).
+    pub fbc_format: u32,
+    /// Image state 0xf040011000 +0 (RGBA8 0xf8060299).
+    pub image_state0: u32,
+    /// Colour image allocation: padded W*H*8 plus the FBC header page (the SPM buffer follows it).
+    pub image_size: u64,
+    /// SPM state +0x10 (0xf040010030): 0x100 per 4 bytes of pixel (RGBA8 0x100).
+    pub spm_state_10: u32,
+}
+
+pub fn rgba16f_target(width: u32, height: u32, linear: bool) -> Result<Rgba16fTarget, Error> {
+    if linear {
+        return Err(refuse("RGBA16F colour 0: linear target not captured (batch cap27 h3_lin)"));
+    }
+    if (width, height) != (32, 32) {
+        return Err(refuse("RGBA16F colour 0: only 32x32 optimal captured (image state size fields unchecked)"));
+    }
+    Ok(Rgba16fTarget { fbc_format: 0x8a04_1c00, image_state0: 0xf80e_0299, image_size: page(32 * 32 * 8) + crate::size::fbc_header(32, 32), spm_state_10: 0x200 })
+}

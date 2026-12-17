@@ -240,3 +240,37 @@ fn blur_shape_pds_blocks() {
     assert_eq!(at(0xda_0001_f090), vec![0x0037_d1d0, 0x80, 0x9000_0001, 0, 0x0037_d1e0, 0x80, 0x9000_0001, 0, 0]);
     assert_eq!(at(0xda_0001_f0a0), vec![0x0037_d1e0, 0x80, 0x9000_0001, 0, 0]);
 }
+
+/// `rgba16f_target` against every RGBA16F colour 0 capture (fmt0=2): fit w03_h1 (single target), held = the others.
+/// The SPM state word is checked on the single target only (more attachments change it). Counts printed apart.
+#[test]
+fn rgba16f_target_against_captures() {
+    use smelt_cmd::passes::rgba16f_target;
+    let Some(root) = std::env::var_os("SMELT_ATTACH_DATA").map(PathBuf::from) else { return };
+    let t = rgba16f_target(32, 32, false).unwrap();
+    assert!(rgba16f_target(32, 32, true).is_err() && rgba16f_target(64, 64, false).is_err());
+    let mut score = HashMap::new();
+    for cap in ["cap10", "cap14"] {
+        let dir = root.join(cap).join("out");
+        let Ok(rd_dir) = std::fs::read_dir(&dir) else { continue };
+        for e in rd_dir.filter_map(|e| e.ok()) {
+            let f = e.file_name().into_string().unwrap();
+            let Some(n) = f.strip_suffix(".va.ta3d") else { continue };
+            let Ok(out) = std::fs::read_to_string(dir.join(format!("{n}.out"))) else { continue };
+            if !out.contains("fmt0=2 ") || !out.contains("size=32 ") { continue; }
+            let m = load(&dir.join(&f));
+            let single = out.contains("natt=1 ");
+            let set = if n == "w03_h1" { "fit" } else { "held" };
+            let mut ok = vec![rd(&m, 0xec_0000_0004, 1) == Some(vec![t.fbc_format]), rd(&m, 0xf0_4001_1000, 1) == Some(vec![t.image_state0])];
+            if single {
+                ok.push(rd(&m, 0xf0_4001_0030, 1) == Some(vec![t.spm_state_10]));
+                // SPM buffer address = image + image size
+                ok.push(rd(&m, 0xf0_4001_0028, 1) == Some(vec![(0x36f000 + t.image_size) as u32]));
+            }
+            let s = score.entry(set).or_insert((0, 0));
+            for x in ok { if x { s.0 += 1 } else { s.1 += 1; eprintln!("{cap} {n}: rgba16f word differs") } }
+        }
+    }
+    eprintln!("rgba16f target: {score:?} (right, wrong)");
+    assert!(score.values().all(|v| v.1 == 0));
+}

@@ -1934,7 +1934,7 @@ fn arm_kind(
 ) -> &'static str {
     use metal2vulkan_air::intrinsics::AirIntrinsic as A;
     use metal2vulkan_air::ir::{Callee, InstKind};
-    let mut k = "arms over the instruction limit, a loop, or leaving other than through the join";
+    let mut k = "arms over the instruction limit, cyclic, or leaving other than through the join";
     for b in [t, f] {
         let Some(blk) = body.blocks.get(b) else {
             continue;
