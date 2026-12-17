@@ -367,9 +367,16 @@ vid_sel, vid_u2f, vid_iid; blind xvid_sel; all pictures PASS. Rules frozen in `S
 - Fit: id & 1 = `0091b278 25960c80 9a008258`, id & 2 = `2095b378 25960984 9a008258`; selects `14acffab c0c00a00`,
   `1488beaf c0c00a08`; then `11102ef0 81846088`, `04802e2b 80400a18`, `0ca036ef c0c00a88`. u2f `4017c9ca 800b1800`
   (after `3463a378 a5962848`, the shift), i2f `4013c9ca 80010810`, instance id conversion `4007caca 80090810`.
-- **Blind FAILED**: the prediction "xvid_sel = vid_sel word for word" was wrong. The vendor keeps the source order
+- **Blind FAILED: P1 (xvid_sel = vid_sel word for word) and P1' (the two and groups unchanged) both failed.** The vendor keeps the source order
   (id & 2 first) and the words move: `2091b378 25960984 9a008258`, `0095b278 25960c80 9a008258`, selects `148cbfaf
   c0c00a08`, `1688feab c0c00a00`, last `0cb026ef c0c00a88`.
 - Read afterwards (fit + blind, NOT proven, 4/4 after the fact): and word 1 = `25960c80` for K = 1, `25960984` for K = 2;
   word 0 bit 29 = K is 2; bit 18 = the second and group of the program (probably its destination register). The
   select words are not explained. Nothing of this is in the compiler; vertex_id stays refused.
+- Group by group, matched by function (fitted on vid_sel + xvid_sel, no held-out test): and K=1 fit/blind differ only
+  in bit 18, and K=2 likewise: bit 18 = the and is the program's second (its destination, probably). K = 1 vs 2: bit 42
+  vs bits 8, 29, 34, 40 (K field and form bits not separated). Selects: bits 8 and 18 follow which and result they read,
+  bits 21/25 (C field) and the last group's bit 12/20 (A field) follow source registers. No bit follows the compare
+  sense: the vendor turns != with swapped arms into the same select. The exact vid_sel form does NOT serve the census
+  shaders: their arms are uniforms, not vid_sel's literals, so the select source fields would differ.
+- Prepared, not run: `pvr/sh/genvid2.py` (2 held-out runs: K = 4/8, arms from a push constant).
