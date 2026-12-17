@@ -177,3 +177,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   - Vendor captures, once each, all PASS (992 ok, 0 bad, 32 edge): f2_lit, f2_amv, f2_h16, f2_h16l, f2_fma2, f2_fma3. Pictures match the predictions hashed before the run (45fbeeda). Phone folder removed, PHONE-STOP put back.
 - 2026-12-17 20:38:48-20:38:57, under the user's 20:37 yes for small vendor captures. Uptime continuous 190123 -> 190133, iOS 0, battery 79 % charging.
   - Vendor captures, once each, all PASS (1024 ok, 0 bad): caprf rf1_alpha, rf2_rgb, rf3_half, rf4_c0only (in-place read of a memoryless R32F colour 2). predict.txt 63075ba6. The va reader could not read two ranges per run (0x8000023000, 0x8000024000). Phone folder removed, PHONE-STOP put back.
+- 2026-12-17 20:39:24-20:39:28, under the user's 20:37 yes for small vendor captures. Uptime continuous 190159 -> 190164, iOS 0, battery 80 % charging.
+  - Vendor captures, once each, both PASS (992 ok, 0 bad, 32 edge): cap30 t1_opt, t2_lin (RGBA16F 32x32 clear + partial draw in log mode, for the readback copy command). plan.txt 825c0f6a. Phone folder removed, PHONE-STOP put back.
