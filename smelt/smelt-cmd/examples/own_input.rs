@@ -216,8 +216,8 @@ fn main() -> Result<(), String> {
     for l in finish(&mut s, fill)? {
         println!("{l}");
     }
-    // --mem VA WORDS: our own words in a prepared buffer (uniform buffer contents), after the comparison
-    if let Some(i) = a.iter().position(|x| x == "--mem") {
+    // --mem VA WORDS (repeatable): our own words in a prepared buffer (uniform buffer, texels), after the comparison
+    for i in a.iter().enumerate().filter(|(_, x)| *x == "--mem").map(|(i, _)| i) {
         let va = u64::from_str_radix(a[i + 1].trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
         let w = hexs(&a[i + 2])?;
         put(&mut s, va, &w, "--mem")?;
