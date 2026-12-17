@@ -101,3 +101,9 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   bit 3, not a destination bit. Each weight in the lod13 programs takes one A value, used once per channel and output:
   n4 A 10-13 (7-8 uses each), n8 A 11-18 (6-9 each), n13 A 13-24 (8 each). Which value holds which weight still
   needs the PDS shared-register layout. No simulator yet.
+- **Caveat (same day):** in chain6 the second sample (`202ca03e c2408810`, bit 26 clear) is issued while s0 is still
+  needed for the sum, yet bit 26 says block 0. So bit 26 alone is not the whole destination. Word 1 bit 15 is set on
+  exactly these "second" samples (chain3/chain6 sample 2, n2 s2, n1c) and is the candidate extra bit; which block it
+  selects is open. The bit-26 rule above is [fit] on the reads, not proven.
+- **Single-output c0 BGRA8 write (blur1, tri_va.bin built by mkk03) [meas]:** n4one and n13one end
+  `800101dc 80126c6a 8000031c`; chain6one ends `800101dc 801274aa 8000031c`. The source-register field is not decoded.

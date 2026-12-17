@@ -148,6 +148,75 @@ pub fn encode_multi(n: u32, uniform_loaded: bool) -> Result<Vec<Vec<u32>>, Strin
     Ok(w.iter().map(|g| g.to_vec()).collect())
 }
 
+
+/// A captured dependent-chain program (SAMPLE-NOTES 6.4/6.5: chainu6, chainu13) used as a template: the program words
+/// stay exactly as captured; only its literal block changes. Sample i >= 1 reads `offset[i] + prev.xy * push.y`; with
+/// push.y = 0 (a uniform, set per draw) every sample is independent, and `0 * prev` adds nothing because texels are
+/// finite. The template words are read from a capture at run time (vendor bytes never in the repo).
+#[derive(Clone, Debug)]
+pub struct Chain {
+    pub program: Vec<u32>,
+    pub lits: Vec<u32>,
+    /// literal slot of weight i
+    pub weight_slot: Vec<usize>,
+    /// literal slots of offset i (u, v); None = the value is a hardware constant (cannot change); index 0 unused
+    pub off_slot: Vec<[Option<usize>; 2]>,
+    /// the template's offsets (a hardware-constant offset can only keep its value)
+    pub off: Vec<(f32, f32)>,
+}
+
+fn slot_of(lits: &[u32], v: f32) -> Result<Option<usize>, String> {
+    let m: Vec<usize> = (0..lits.len()).filter(|&i| lits[i] == v.to_bits()).collect();
+    match m.len() {
+        0 => Ok(None),
+        1 => Ok(Some(m[0])),
+        _ => Err(format!("value {v} in several literal slots")),
+    }
+}
+
+/// Find each role's literal slot by the template's own source values (weights and offsets as compiled).
+pub fn chain_from(program: Vec<u32>, lits: Vec<u32>, w: &[f32], off: &[(f32, f32)]) -> Result<Chain, String> {
+    let weight_slot = w.iter().map(|&x| slot_of(&lits, x)?.ok_or(format!("weight {x} not in the literals"))).collect::<Result<Vec<_>, _>>()?;
+    let mut off_slot = vec![[None, None]];
+    for &(u, v) in &off[1..] {
+        off_slot.push([slot_of(&lits, u)?, slot_of(&lits, v)?]);
+    }
+    Ok(Chain { program, lits, weight_slot, off_slot, off: off.to_vec() })
+}
+
+/// The literal block for new weights and offsets. Refuses a change that the captured form cannot express: an offset
+/// held by a hardware constant, or two roles sharing one slot that would need different values.
+pub fn chain_lits(c: &Chain, w: &[f32], off: &[(f32, f32)]) -> Result<Vec<u32>, String> {
+    if w.len() != c.weight_slot.len() || off.len() != c.off_slot.len() {
+        return Err("sample count differs from the template".into());
+    }
+    let mut l = c.lits.clone();
+    let mut set: Vec<Option<u32>> = vec![None; l.len()];
+    let mut put = |s: usize, v: f32, l: &mut Vec<u32>| -> Result<(), String> {
+        if let Some(o) = set[s] {
+            if o != v.to_bits() {
+                return Err(format!("literal slot {s} shared by two roles with different values"));
+            }
+        }
+        set[s] = Some(v.to_bits());
+        l[s] = v.to_bits();
+        Ok(())
+    };
+    for (i, &x) in w.iter().enumerate() {
+        put(c.weight_slot[i], x, &mut l)?;
+    }
+    for i in 1..off.len() {
+        for (k, x) in [off[i].0, off[i].1].into_iter().enumerate() {
+            match c.off_slot[i][k] {
+                Some(s) => put(s, x, &mut l)?,
+                None if x == [c.off[i].0, c.off[i].1][k] => {}
+                None => return Err(format!("offset {i}.{k} is a hardware constant in the template")),
+            }
+        }
+    }
+    Ok(l)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +369,60 @@ mod tests {
         for (what, f) in cases {
             let e = encode(&f).unwrap_err();
             assert!(e.starts_with("sample form: ") && e.contains(what), "{e}");
+        }
+    }
+
+    /// chain template from SP/chain2 (captures, read at test time): program words of page 0xe000249600 up to the end
+    /// group, literal block = the nonzero words from the first 0.875 (0x3f600000) at 0xeb3bc in the dump file.
+    fn chain_capture(name: &str) -> Option<(Vec<u32>, Vec<u32>)> {
+        let d = std::fs::read(format!("{SP}/chain2/run/out/{name}.va.ta3d")).ok()?;
+        let k = d.windows(4).position(|w| w == 0x3f60_0000u32.to_le_bytes())?;
+        let lits: Vec<u32> = (0..32).map(|i| u32::from_le_bytes(d[k + 4 * i..k + 4 * i + 4].try_into().unwrap())).take_while(|&w| w != 0).collect();
+        let (mut o, mut prog) = (0usize, None);
+        while o + 24 <= d.len() {
+            let q = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+            let (va, ln) = (q(o), q(o + 8) as usize);
+            o += 24;
+            let a = 0xe0_0024_9600u64;
+            if va <= a && a + 1024 <= va + ln as u64 {
+                let s = o + (a - va) as usize;
+                let ws: Vec<u32> = (0..256).map(|i| u32::from_le_bytes(d[s + 4 * i..s + 4 * i + 4].try_into().unwrap())).collect();
+                let end = ws.iter().position(|&w| w == 0x8000_031c)?;
+                prog = Some(ws[..=end].to_vec());
+            }
+            o += ln;
+        }
+        Some((prog?, lits))
+    }
+    /// the generator's source values (tools/chain_gen.py chainu, regs_gen TEX), rounded as written in the shader
+    fn chain_src(n: usize) -> (Vec<f32>, Vec<(f32, f32)>) {
+        const TEX: [(u32, u32); 12] = [(1, 2), (3, 0), (0, 0), (2, 3), (0, 3), (3, 3), (1, 0), (2, 1), (0, 1), (3, 2), (1, 3), (2, 0)];
+        let t = (n * (n + 1) / 2) as f64;
+        let w = (0..n).map(|i| format!("{:.6}", (i + 1) as f64 / t).parse::<f32>().unwrap()).collect();
+        let off = (0..n).map(|i| { let (x, y) = TEX[i % 12]; ((x as f32 + 0.5) / 4.0, (y as f32 + 0.5) / 4.0) }).collect();
+        (w, off)
+    }
+    #[test]
+    fn chain_template_literals() {
+        for n in [6usize, 13] {
+            let Some((prog, lits)) = chain_capture(&format!("chainu{n}")) else { eprintln!("chainu{n}: capture absent"); continue };
+            let (w, off) = chain_src(n);
+            let c = chain_from(prog.clone(), lits.clone(), &w, &off).unwrap();
+            // same values -> the captured block word for word; program words untouched
+            assert_eq!(chain_lits(&c, &w, &off).unwrap(), lits);
+            assert_eq!(c.program, prog);
+            // new weights (a blur: any values) -> only the weight slots change
+            let w2: Vec<f32> = (0..n).map(|i| 0.5 / n as f32 + 0.01 * i as f32).collect();
+            let l2 = chain_lits(&c, &w2, &off).unwrap();
+            for (i, s) in c.weight_slot.iter().enumerate() {
+                assert_eq!(l2[*s], w2[i].to_bits());
+            }
+            assert_eq!(l2.iter().zip(&lits).filter(|(a, b)| a != b).count(), n);
+            // an offset held by a hardware constant (0.125) cannot change
+            let mut o3 = off.clone();
+            let j = (1..n).find(|&i| c.off_slot[i][0].is_none()).unwrap();
+            o3[j].0 = 0.3;
+            assert!(chain_lits(&c, &w, &o3).is_err());
         }
     }
 }

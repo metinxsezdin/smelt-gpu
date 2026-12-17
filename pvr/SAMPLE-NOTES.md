@@ -246,3 +246,19 @@ Pictures 8/8 as predicted (hash committed before the run). Main program = third 
 - So the shortcut shape exists in a capture (chain6: 6 samples, 2 result blocks reused, running sum in 4
   registers). Generator in sample.rs: not written yet; it needs the per-step words of chain6 as the template and the
   weight registers from draws::layout_prog.
+
+### 6.5 Batch chain2 and the chain generator (SP/chain2, 2 runs, 19:12, no stop; pictures 2/2 as predicted)
+- chainu6 / chainu13: dependent chains of 6 and 13 samples, one BGRA8 output, dependency factor read from the push
+  constant y (= 0 in captri's default push), so each sample is effectively independent: coordinate = offset + 0 * prev,
+  and 0 * a finite texel adds nothing. 44 and 93 groups.
+- The literals: one block holding, in first-use order, the offsets and weights that are not hardware constants (0.125
+  comes from the constant table).
+- compiler/src/sample.rs `chain_from` / `chain_lits`: the captured program (read from the capture at run time, never
+  stored) plus a new literal block for any weights and any offsets that sit in literal slots. Refused: an offset that the
+  template holds as a hardware constant, or two roles sharing one slot with new different values. Test
+  `chain_template_literals`: the same values give the captured block word for word (N = 6, 13); new weights change only
+  their N slots.
+- a180a67ee73be1ea0 (INTR-NOTES 8), later withdrawn by it (chain6 sample 2 contradicts): bit 26 = block 4 vs 0 (no first-sample
+  exception); weight field A = bits 6, 12, 20, 19, 29, 28 [fit on counts].
+- Open: offsets that the template takes from the constant table (choose template values off the table to free them);
+  a different N needs its own captured template.

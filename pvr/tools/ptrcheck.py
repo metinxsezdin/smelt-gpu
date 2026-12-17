@@ -9,6 +9,10 @@ Pointers checked (offsets in the 3D command / PDS heap, OWNGEN-NOTES, GFX-NOTES 
 - 3D +0x1c8 / +0x1e0  USC-start PDS   -> DOUTU word -> non-zero USC program
 - 3D +0x1cc / +0x1e4  DMA PDS code    -> a PDS code word (top nibble 0xf) at a block start
 - 3D +0x1d0 / +0x1e8  DMA PDS data    -> {addr lo, addr hi, ctrl 0x9.......}, source mapped
+- 3D +0x1e4 second end-of-tile program (partial render): PDS data 0xda0001d980 word 0 -> DOUTU -> USC program, whose
+  words +0..+0xc give the SPM buffer size and address (ATTACH-NOTES 16, size.rs scatter); [spm, spm+size) must lie
+  in tri_va.bin or in an allocation passed with --alloc VA:SIZE (the runner's hidden buffers). A partial render
+  writes there; unallocated means a page fault the first time the parameter buffer fills.
 - 0xed entry of st+0x14 (if bit 31)    -> per-pixel DOUTU block -> USC program; code >> 8 -> code word;
                                           word 3 -> DOUTI block (code word with the end bit after the pairs)
 A word is a block start when the word before it is zero or belongs to a 0x10-aligned slot boundary (the PDS heap
@@ -28,6 +32,11 @@ def load(d):
     for b in mksize.read_va(os.path.join(d, 'tri_va.bin')):
         for i, w in enumerate(b[3]): va[b[0] + 4 * i] = w or 0
     return c, va
+
+
+def load_w(d):
+    va = load(d)[1]
+    return va.get
 
 
 def check(d):
@@ -65,7 +74,39 @@ def check(d):
         if w(a + 4): errs.append('3D +0x54: second word %08x not 0' % w(a + 4))
     desc(cmd3(0x1c8), '3D +0x1c8 bg USC start'); code(cmd3(0x1cc), '3D +0x1cc bg code'); dma(cmd3(0x1d0), '3D +0x1d0 bg data')
     desc(cmd3(0x1e0), '3D +0x1e0 prbg USC start'); code(cmd3(0x1e4), '3D +0x1e4 prbg code'); dma(cmd3(0x1e8), '3D +0x1e8 prbg data')
+    errs += spm_errs(w, extra_allocs) if strict_spm else []
     return errs
+
+
+HI = {16: 14, 17: 13, 18: 10, 19: 3, 20: 5, 21: 8, 22: 7, 23: 6, 24: 4, 25: 11}   # address bit -> high-half bit
+LO = {12: 6, 13: 5, 14: 4, 15: 3}                                                  # address bit -> low-byte bit
+extra_allocs = []
+strict_spm = False   # --strict-spm: refuse; otherwise printed as a warning (no partial render seen at our sizes)
+
+
+def unscatter(hi_word, lo_word):
+    h, l = hi_word >> 16, lo_word & 0xff
+    a = sum(1 << b for b, k in HI.items() if h >> k & 1) + sum(1 << b for b, k in LO.items() if l >> k & 1)
+    return a
+
+
+def spm(w):
+    """(spm address, size) the partial-render USC program names, or None if there is none."""
+    u = w(PDS + 0x1d980)
+    if not u or u >> 16 != 0x9: return None
+    b = USC + ((u & 0xfffffff) << 2)
+    ws = [w(b + 4 * i) for i in range(4)]
+    if None in ws: return None
+    return 0x8000000000 | unscatter(ws[2], ws[3]), unscatter(ws[0], ws[1])
+
+
+def spm_errs(w, allocs):
+    r = spm(w)
+    if r is None: return []
+    a, n = r
+    covered = lambda x: w(x) is not None or any(v <= x < v + sz for v, sz in allocs)
+    miss = [x for x in range(a, a + max(n, 0x1000), 0x1000) if not covered(x)]
+    return ['3D +0x1e4 partial render: SPM %#x size %#x, pages not allocated: %s' % (a, n, ' '.join(hex(x) for x in miss[:4]))] if miss else []
 
 
 def check_dir(d):
@@ -75,11 +116,17 @@ def check_dir(d):
 
 if __name__ == '__main__':
     bad = 0
-    for d in [x for x in sys.argv[1:] if os.path.isfile(os.path.join(x, "tri.cmd"))]:
+    args = sys.argv[1:]
+    if '--strict-spm' in args: args.remove('--strict-spm'); strict_spm = True
+    while '--alloc' in args:
+        i = args.index('--alloc'); v, sz = args[i + 1].split(':'); extra_allocs.append((int(v, 16), int(sz, 16))); del args[i:i + 2]
+    for d in [x for x in args if os.path.isfile(os.path.join(x, "tri.cmd"))]:
         try:
             e = check(d)
         except Exception as x:  # a dump rawtri cannot load either
             print('%-60s unreadable (%s)' % (d, x)); continue
         bad |= bool(e)
+        if not strict_spm:
+            for x in spm_errs(load_w(d), extra_allocs): print('%-60s WARN %s' % (d, x))
         print('%-60s %s' % (d, 'ok' if not e else 'REFUSED\n  ' + '\n  '.join(e)))
     sys.exit(1 if bad else 0)
