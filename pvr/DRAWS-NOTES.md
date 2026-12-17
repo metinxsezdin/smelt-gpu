@@ -29,9 +29,8 @@ Addresses: CONSTS = 0x8000375000 (constants buffer), PDS data = 0xda0001f000, st
    index size, 1 if 32-bit} at rec, draw record {count, 1, firstIndex, 0} at rec + 0x10, tail = rec + 0x30.
    Tail block: `0 10000000 0 0` non-indexed, `0 0 4 20000000` indexed [copied, meaning unk].
 3. **Term** = last tail + 0x10: `02000000 tiles 0 0 | 400 w5 0 0 | 0 0 1 0 | clear 0 0 0 | eot_word`; bg data source
-   = term + 0x30, eot = term + 0x40 [meas]. **w5 = (eot PDS data offset - 0x1f000) / 8 - 1** [fit: 0x11 one draw,
-   0x1b two draws, md02/md03 0x11 with an indexed draw]. For our layouts this equals 0x11 + 10 x (draws - 1), so a
-   draw-count rule fits equally; a set with unequal PDS blocks per draw would separate them [unk].
+   = term + 0x30, eot = term + 0x40 [meas]. **w5 = (byte offset of the term word in the VDM stream) / 8 + 1**
+   [meas 219/219 existing captures, section 5]; the earlier PDS-offset rule was wrong (md01, md05, bl04, t07).
 4. **State record** 0x8000020d80: word 0 = (term + 0x10) >> 3, word 2 = lo(term + 0x20) [meas c00/md00].
 5. **PDS data** [fit c00/md00]: vs block (shared by all draws, 0x20), then per draw fs block (DOUTD colour, 0x20) and
    sh block (DOUTD push 7 words + literals, 0x30), then render / bg / eot (0x10 each); 3D +0x54 / +0x1d0 / +0x1e8 =
@@ -40,13 +39,17 @@ Addresses: CONSTS = 0x8000375000 (constants buffer), PDS data = 0xda0001f000, st
    `09000000 W<<16 H<<16 1`; draw k short form `08000000 04800000 shcode shsize shdata 0 st>>2 stw` (stw =
    0x01000020 | state bytes << 12 = 0x01008020 for the 2-word state); every draw then the vertex block and the
    `06000000` record block; end = term >> 2, `0100c020 0 0`.
-7. **Scissor for draw k > 0** [guess]: no capture changes the scissor between draws (captri sets it once). mkdraws
-   repeats the draw-0 long form for that draw (sh block, 0, `09000000 x0|x1<<16 y0|y1<<16 1`, `09000000 W H 1`,
-   `08000000 3 0a000000 st stw`). Set `sc` tests it; it is the least certain stream in this file.
-8. **Viewport other than the whole target: not decoded.** All captures use the full viewport; the 6-word viewport item
-   at CONSTS+0x130 reads 16 16 16 16 0 1.0 (Mesa order a0 m0 a1 m1 a2 m2 would fit, [guess]); a per-draw viewport would
-   also need a state header with that item. Not built.
-9. vertexOffset of indexed draws: not modelled (always 0); draw record word 3 is the candidate [unk].
+7. **Scissor / viewport between draws** [cap11 fit s1-s3 v3, test s4 s5 v5 v6]: draw 0's two `09000000 X Y 1` blocks are
+   the scissor rectangle and the viewport rectangle (X = x0 | x1 << 16, Y = y0 | y1 << 16, exclusive). A later draw
+   that changes either: `08000000 04800000 shcode shsize shdata 0 F`, then one `09000000 X Y n` block per changed
+   rectangle (scissor first, then viewport; n = 2 on the last block, 1 before it), then `0a000000 st>>2 stw`
+   (no `08000000 3`). F = 1 when the first block is the viewport (viewport-only change), else 0. Unchanged draws keep
+   the short form; the state persists (s4).
+8. **Viewport** [cap11 fit v1 v2 v3, test v4 v5 v6]: PPP item (draw 0 state +0x20, CONSTS+0x130) = {x + w/2, w/2,
+   y + h/2, h/2, 0, 1.0}. A later draw that changes it gets state header 0x880 = {0x880, fs offset, the 6 words}
+   (0x20 bytes, stw 0x01020020), records at st + 0x20. Pixels outside the viewport rectangle are clipped (v5).
+9. **vertexOffset** = draw record word 3, two's complement [cap11 o1-o4, x3]. **Index record word 2 = (firstIndex +
+   count) x size, the used range**, not the buffer size [cap11 x1-x3].
 
 ## 3. Sets and expected pictures (computed before any run; `expect.txt`, PX lines per predicted pixel)
 Draw 0 is always rawtri's baseline triangle (rawtri checks and rewrites its push constants; colour c3965a21).
@@ -68,7 +71,31 @@ Either tells which; anything else is unexpected. Risk order (my judgement): 0 < 
 (firstIndex in a mixed layout) < 5, 6 (per-draw scissor form [guess]); runs 5-6 are medium.
 Check after a run: `mkdraws.py verify SP/draws/<set> LOG` (counts bad predicted pixels and words above 3ff).
 
+## 5. Capture batch cap11 (2026-12-17, 18 vendor captures, `SP/cap11`, captri = `pvr/captri11.c`)
+Predictions frozen in `SP/cap11/pred.txt` before the run. Item 2 (term word 5) needed no run: the existing 219
+captures fit the stream-offset rule and break both the PDS-offset and the draw-count rule (v08/o01 0xe, i03 0x22).
+All 18 ran (05:58, no stop); 17 PASS, v5_vp3 FAIL = captri's own check does not clip to the viewport (data, not a stop).
+Score of the predictions: P1 (draw-0 long form repeated) **wrong**, alternative form decoded (rule 7); P2 viewport item
+order **right**, second `09000000` block = viewport rectangle **right**, header 0x880 **right**; P3 used range **right**;
+P4 vertexOffset in draw record word 3 **right**. `mkdraws.py check11 SP/cap11/out`: **fit 10/10 captures, 1376/1376
+words; held-out 8/8, 1434/1434** (vb runs o1/o2: records only).
+
+## 6. Own runs (2026-12-17, `SP/draws/runs`, `rawtri --kick c3965a21 0 --nocopy`, iOS off each time)
+| Run | Set | TA / 3D fence | Result |
+|---|---|---|---|
+| 1 | ctl (mkown/lin) | 905 / 12 us | PASS, fff157c5, 1024/1024 |
+| 2 | d2 | 1032 / 20 us | PASS, 1022 predicted pixels right (2 edges), hash 9a9f9660 |
+| 3 | d4 | 674 / 8 us | PASS, 1020/1020, hash 7b4a0d82 |
+| 4 | i16 | 494 / 7 us | PASS, fff157c5 as predicted |
+| 5 | i32f | 30 / 15 us | PASS, 1022/1022, hash 426df405 (firstIndex picks the lower band) |
+Fault 0x0, device status 1, uptime never back, nothing above TGT 3ff. **[meas]** several draws in one pass, 16/32-bit
+index buffers and firstIndex work from our own submit. Not run: vo, sc, vp, all (rebuilt after cap11; PHONE-STOP was
+created at 06:01 by another agent's run, 58 ms fence, so no further run).
+Ready (expected pictures redone): vo (vertexOffset -3, 2 edges, low), sc (per-draw scissor, new form, hash 9e1abb45,
+medium), vp (viewports changed per draw, 16 edges, medium), all (persistent scissor, firstVertex, both index sizes:
+A 5bcab737 / B 27df5802, medium).
+
 ## 4. Open
-- Per-draw scissor stream form, term w5 rule, vertexOffset, viewport item order and per-draw viewport, index record word
-  2 = used range or buffer size (our buffers hold exactly first + count indices, so both readings agree).
+- Settled by cap11 (section 5). Still open: word F's meaning beyond the 5 cases, the `08000000 3` word of draw 0,
+  the tail blocks, whether gl_VertexIndex includes firstVertex for non-indexed draws (set `all` A/B).
 - Mixed pipelines per draw (bl04 form) not built here.

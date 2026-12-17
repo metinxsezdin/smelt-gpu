@@ -38,6 +38,12 @@ CLEAR = 0xff400000
 def r4(n): return (n + 3) // 4 * 4
 
 
+def viewport_item(vp):
+    """PPP viewport item {a0 = x + w/2, m0 = w/2, a1 = y + h/2, m1 = h/2, a2 = 0, m2 = 1} [cap11 fit v1 v3, test v4 v5 v6]."""
+    x, y, w, h = vp
+    return [f32(x + w / 2), f32(w / 2), f32(y + h / 2), f32(h / 2), 0, f32(1.0)]
+
+
 def pdsdata(dmas, usc, hi, preload=0, w=None):
     code, data = vtx.dma_program(dmas, usc, hi, preload=preload, w=w)
     return code, data
@@ -60,27 +66,37 @@ def layout(draws, consts=CONSTS, pds_data=PDS_DATA, size=(32, 32), eot_word=0x04
         _, fs = pdsdata([(push + 0x20, 1, 4)], mkown.U_FRAG, 2); add('fs%d' % k, fs, r4(len(fs)))
         _, sh = pdsdata([(push, 1, 7), (lit, 0xa, 4)], mkown.U_SH, 0); add('sh%d' % k, sh, r4(len(sh)))
         st = p + 0x110
-        hdr = H0 if k == 0 else 0x80
-        if k: o[st] = [0x80, off['fs%d' % k]]
+        vp = d.get('vp')
+        hdr = H0 if k == 0 else (0x880 if vp else 0x80)
+        if k: o[st] = [hdr, off['fs%d' % k]] + (viewport_item(vp) if vp else [])
         dd = dict(st=st, header=hdr, count=d['count'], first=d['first'], index=d['index'])
         blk, objs, stw, nxt = texstate.draw_objects(dd); o.update(objs)
+        if d.get('vo'): o[nxt - 0x30 if d['index'] else nxt - 0x20][3] = d['vo'] & 0xffffffff  # draw record word 3 = vertexOffset [cap11]
+        if k == 0 and vp: o[st + 0x20] = viewport_item(vp)   # draw 0: the viewport item of the full PPP state [cap11]
         tail = nxt - 0x10
         o[tail] = [0, 0, 4, 0x20000000] if d['index'] else [0, 0x10000000, 0, 0]
         shw = [0x08000000, 0x04800000, 0x1db0, 0x10000 | (r4(len(sh)) // 4) << 1, off['sh%d' % k], 0]
-        if k == 0 or d.get('sc') is not None:
-            sc = d.get('sc') or (0, 0) + size
-            s += shw + [0, 0x09000000] + texstate.scissor(*sc) + [1, 0x09000000, size[0] << 16, size[1] << 16, 1,
-                                                                  0x08000000, 3, 0x0a000000, (st - GEN) >> 2, stw]
+        if k == 0:
+            sc = d.get('sc') or (0, 0) + size; v0 = vp or (0, 0) + size
+            s += shw + [0, 0x09000000] + texstate.scissor(*sc) + [1, 0x09000000] + texstate.scissor(*v0) + [1,
+                    0x08000000, 3, 0x0a000000, (st - GEN) >> 2, stw]
+        elif d.get('sc') is not None or vp:
+            # [cap11 fit s1-s3 v3 v6, test s4 s5 v5]: one 09000000 rect block per changed rectangle, scissor first, then
+            # viewport; last block word 3 = 2, others 1; word 6 of the sh block = 1 when the first block is the viewport
+            rects = ([d['sc']] if d.get('sc') is not None else []) + ([vp] if vp else [])
+            s += shw + [int(d.get('sc') is None)]
+            for j, r in enumerate(rects): s += [0x09000000] + texstate.scissor(*r) + [2 if j == len(rects) - 1 else 1]
+            s += [0x0a000000, (st - GEN) >> 2, stw]
         else:
             s += shw + [(st - GEN) >> 2, stw]
         s += [0x08200000, 0x04027e00, 0x10001da8, vtx.vin22({}) | (r4(len(vs_data) + vtx.VS_PRELOAD) // 4) << 1,
               off['vs'], 0, 0x00200080] + blk
         term = nxt; p = nxt
+    w5 = 4 * len(s) // 8 + 1          # term word 5 = byte offset of the term word in the stream / 8 + 1 [219/219 captures]
     s += [(term - GEN) >> 2, 0x0100c020, 0, 0]
     add('render', [(mkown.U_EOR - USC) >> 2, 0, 0], 4)
     add('bg', [(term + 0x30) & 0xffffffff, (term + 0x30) >> 32, vtx.ctrl(0, 1)], 4)
     add('eot', [(term + 0x40) & 0xffffffff, (term + 0x40) >> 32, vtx.ctrl(0, 1)], 4)
-    w5 = (off['eot'] - (pds_data - PDS)) // 8 - 1
     o[term] = [0x02000000, 0, 0, 0, 0x400, w5, 0, 0, 0, 0, 1, 0, CLEAR, 0, 0, 0, eot_word]
     o[pds_data] = area
     info = dict(off=off, term=term, w5=w5, staterec=[(term + 0x10 - GEN) >> 3, (term + 0x20) & 0xffffffff])
@@ -100,8 +116,8 @@ def push_of(corners, n):
 def colw(c): return [f32((c >> 8 * i & 0xff) / 255.0) for i in range(4)]
 
 
-def D(corners, colour, n=1, count=3, first=0, index=None, sc=None):
-    return dict(corners=corners, colour=colour, n=n, count=count, first=first, index=index, sc=sc)
+def D(corners, colour, n=1, count=3, first=0, index=None, sc=None, vp=None, vo=0):
+    return dict(corners=corners, colour=colour, n=n, count=count, first=first, index=index, sc=sc, vp=vp, vo=vo)
 
 
 GREEN, BLUE, YELLOW, MAGENTA, WHITE = 0xff00ff00, 0xffff0000, 0xff00ffff, 0xffff00ff, 0xffffffff
@@ -114,11 +130,14 @@ SETS = {
     'i16': [B0(index=('r3', 16))],
     'i32f': [B0(index=('r3', 32)), D([(2, 2), (12, 2), (2, 30)], GREEN, n=2, first=3, index=('r6', 32))],
     'sc': [B0(sc=(8, 12, 16, 8)), D([(0, 0), (30, 0), (0, 30)], GREEN, sc=(2, 2, 6, 20))],
+    'vp': [B0(vp=(4, 0, 24, 16)), D([(0, 0), (32, 0), (0, 32)], GREEN, vp=(16, 16, 16, 16)),
+           D([(32, 32), (0, 32), (32, 0)], BLUE)],
+    'vo': [B0(index=('r3', 16)), D([(2, 2), (12, 2), (2, 30)], GREEN, n=2, first=3, index=('r6', 16), vo=-3)],
     'all': [B0(sc=(4, 4, 24, 24)), D([(1, 2), (11, 2), (1, 8)], GREEN, n=2, first=3),
             D([(31, 2), (21, 2), (31, 8)], BLUE, n=2, first=3, index=('r6', 16)),
             D([(12, 18), (30, 18), (12, 30)], YELLOW, index=('r3', 32), sc=(14, 20, 10, 6))],
 }
-RUN_ORDER = ['d2', 'd4', 'i16', 'i32f', 'sc', 'all']
+RUN_ORDER = ['d2', 'd4', 'i16', 'i32f', 'vo', 'sc', 'vp', 'all']
 
 
 def index_buffers(draws):
@@ -143,7 +162,7 @@ def resolve(draws):
             # index record word 2 = (first + count) x size: buffers hold exactly that many indices
             assert len(IB[d['index'][0]]) == d['first'] + d['count']
         out.append(dict(push=push_of(d['corners'], d['n']), colour=colw(d['colour']), count=d['count'],
-                        first=d['first'], index=ix, sc=d['sc']))
+                        first=d['first'], index=ix, sc=d['sc'], vp=d['vp'], vo=d['vo']))
     return out, ib
 
 
@@ -151,19 +170,22 @@ def resolve(draws):
 def expect(draws, vertex_id_adds_first=True):
     """32x32 grid of words, None = edge pixel (not predicted). Later draws overwrite (md06 [meas])."""
     img = [[CLEAR] * 32 for _ in range(32)]; edge = set()
+    sc, vp = (0, 0, 32, 32), (0, 0, 32, 32)          # dynamic state persists until the next change [cap11 s4]
     for d in draws:
-        if d['index']: ids = IB[d['index'][0]][d['first']:d['first'] + d['count']]
+        if d['index']: ids = [i + d.get('vo', 0) for i in IB[d['index'][0]][d['first']:d['first'] + d['count']]]
         else: ids = [(d['first'] if vertex_id_adds_first else 0) + i for i in range(d['count'])]
-        sc = d['sc'] or (0, 0, 32, 32)
+        sc = d['sc'] or sc; vp = d.get('vp') or vp
         for t0 in range(0, len(ids), 3):
             tri = []
             for vid in ids[t0:t0 + 3]:
                 t = vid // 3; cx, cy = d['corners'][vid % 3]
                 ny = cy / 16.0 - 1.0; y = ((ny + 1) * 0.5 + t) / d['n'] * 2 - 1
-                tri.append((cx, (y + 1) * 16))
+                X = vp[0] + cx / 32.0 * vp[2]; Y = vp[1] + (y + 1) / 2 * vp[3]   # viewport maps NDC [a0 m0 a1 m1]
+                tri.append((X, Y))
             for py in range(32):
                 for px in range(32):
                     if not (sc[0] <= px < sc[0] + sc[2] and sc[1] <= py < sc[1] + sc[3]): continue
+                    if not (vp[0] <= px < vp[0] + vp[2] and vp[1] <= py < vp[1] + vp[3]): continue   # clipped [cap11 v5]
                     X, Y = px + 0.5, py + 0.5; e = []
                     for i in range(3):
                         (x0, y0), (x1, y1) = tri[i], tri[(i + 1) % 3]
@@ -278,6 +300,52 @@ def check(cap):
     return 0 if all(t[0] == t[1] for t in tot.values()) else 1
 
 
+FIT11 = {'s1_sc2', 's2_sc3', 's3_sc4full', 'v1_vpoff', 'v2_vpq', 'v3_vp2', 'x1_pad16', 'x2_pad32', 'o1_vo3', 'o2_vom2'}
+
+
+def check11(cap):
+    """cap11 (captri11): rebuild stream, states, records of each run from its CONFIG/CONFIG11 lines; push/colour values and
+    the index VA are operands. vb=1 runs: the vertex PDS block differs (not modelled) -> only records are compared."""
+    import glob
+    tot = {}
+    for p in sorted(glob.glob(os.path.join(cap, '*.va.ta3d'))):
+        n = os.path.basename(p)[:-8]; B = texstate.load(p); cfg = texstate.config(os.path.join(cap, n + '.out'))
+        idx = int(cfg.get('index', 0)); vb = cfg.get('vb') == '1'; consts = 0x8000376000 if idx else CONSTS
+        nd = int(cfg.get('draws', 1)); vo1 = int(cfg.get('vo1', 0))
+        r4_ = lambda k: tuple(int(x) for x in k.split(','))
+        draws = []; pp = consts; nop = 0
+        for k in range(nd):
+            push = texstate.rd(B, pp, 7); col = texstate.rd(B, pp + 0x20, 4); nop += 11
+            vp = r4_(cfg['vp%d' % k]) if 'vp%d' % k in cfg else None
+            sc = r4_(cfg['sc%d' % k]) if 'sc%d' % k in cfg else None
+            if k == 0 and sc is None: sc = tuple(int(x) for x in cfg.get('scissor', '0,0,32,32').split(','))
+            hdr = H0 if k == 0 else (0x880 if vp else 0x80); st = pp + 0x110
+            ix = None
+            if idx:
+                w = texstate.rd(B, st + texstate.pad16(texstate.state_bytes(hdr)), 2); ix = {'va': w[0] | w[1] << 32, 'bits': idx}; nop += 2
+            vo = ((0 if vb else -3 * k) + vo1) if (idx and k) else 0
+            draws.append(dict(push=push, colour=col, count=3, first=3 * k if (idx or vb) and k else 0, index=ix, sc=sc, vp=vp, vo=vo))
+            pp = st + texstate.pad16(texstate.state_bytes(hdr)) + (0x40 if ix else 0x20)
+        s, objs, info = layout(draws, consts)
+        good = total = 0; bad = []
+        def cmp(name, got, want):
+            nonlocal good, total
+            for i, (x, y) in enumerate(zip(got, want)):
+                total += 1; good += x == y
+                if x != y: bad.append('%s+%x got %08x want %08x' % (name, 4 * i, x, y))
+        if not vb:
+            cmp('stream', texstate.rd(B, STREAM, len(s) + 4), s + [0] * 4)
+            for a, ws in objs.items(): cmp('%x' % a, texstate.rd(B, a, len(ws)), ws)
+        else:   # records and states only
+            for a, ws in objs.items():
+                if a >> 32 == 0x80 and a - consts >= 0x110 and (a - consts) % 0x10 == 0 and len(ws) == 4 and ws != LITS: cmp('%x' % a, texstate.rd(B, a, 4), ws)
+            nop = 0
+        part = 'fit' if n in FIT11 else 'held-out'
+        t = tot.setdefault(part, [0, 0, 0, 0]); t[0] += not bad; t[1] += 1; t[2] += good - (nop if not vb else 0); t[3] += total - (nop if not vb else 0)
+        print('%-12s %-8s %d/%d %s' % (n, part, good, total, 'OK' if not bad else 'MISMATCH ' + '; '.join(bad[:5])))
+    for part, t in tot.items(): print('%-8s captures %d/%d words %d/%d' % (part, t[0], t[1], t[2], t[3]))
+
+
 def verify(d, log):
     import re
     t = open(log).read()
@@ -296,6 +364,7 @@ def verify(d, log):
 def main(a):
     if not a: print(__doc__); return 2
     if a[0] == 'check': return check(a[1])
+    if a[0] == 'check11': return check11(a[1])
     if a[0] == 'verify': return verify(a[1], a[2])
     base, out, which = a
     for n in (RUN_ORDER if which == 'all-sets' else [which]): build(base, n, out)
