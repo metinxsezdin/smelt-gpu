@@ -689,10 +689,20 @@ pub fn blur_pass(d: &crate::Desc, geom: &[u32], sync: u32, clear0: u32, draws: &
     let live = live_outputs(&full, 0, 0);
     debug_assert_eq!(live, BLUR_LIVE);
     let atts = drop_dead(&full, live)?;
-    let pd = pass_draws(&atts, draws, ext, pipes, dp, usc_word, progs)?;
+    pass_job(d, geom, sync, &atts, draws, ext, pipes, dp, usc_word, progs, pr)
+}
+
+/// Any pass shape with its draws, all attachments kept as given (no dead-output drop): the commands and pass blocks
+/// (`build_with_pass`) plus the draw objects (`pass_draws` on draws::layout_prog). For assemble.rs: the Built's
+/// d3/ta/mem and the DrawsOut objects are the job's blocks. [pass words: cap19/cap21 fit and blind, ATTACH-NOTES 13-16]
+#[allow(clippy::too_many_arguments)]
+pub fn pass_job(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[crate::draws::DrawExt],
+    pipes: &[crate::draws::Pipe], dp: &crate::draws::Programs, usc_word: u32, progs: &[Option<crate::draws::DrawProg>],
+    pr: Option<(u64, u64)>) -> Result<(crate::Built, crate::draws::DrawsOut), Error> {
+    let pd = pass_draws(atts, draws, ext, pipes, dp, usc_word, progs)?;
     let mut places = pd.places;
     places.pr = pr;
-    let b = build_with_pass(d, geom, sync, &atts, &places, None)?;
+    let b = build_with_pass(d, geom, sync, atts, &places, None)?;
     Ok((b, pd.draws))
 }
 
