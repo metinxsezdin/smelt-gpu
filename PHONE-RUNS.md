@@ -236,3 +236,6 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   - capm16s h_o0/2/4/6/8, s_o0/2/4/34: **PASS** 992/992 each, exact predicted colours. PHONE-STOP put back.
 - 2026-12-18 01:04, under the user's yes for `captex2` (vendor captures, captri12v, `$PVRSP/captex2`, predictions sha256 `7b53a7b6…`). iOS 0.
   - x_bgra, x_aaaa, x_rrr, x_id, x_vc: all **PASS** 992/992 at the predicted colours (tol 2). No reboot (uptime continuous). PHONE-STOP put back.
+- 2026-12-18 01:29-01:30, under the user's yes for `capintr3` (24 fragment sweep runs, pred `8e5bc7bd…`) and `valu4` (17 vertex ALU sweep
+  runs, pred `ac2e6806…`), vendor captures, back to back in one locked session. iOS 0. capintr3 24/24 PASS, valu4 17/17 PASS (exact predicted
+  colours). No reboot (uptime continuous). Blind runs not run. PHONE-STOP put back.
