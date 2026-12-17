@@ -296,3 +296,18 @@ chaind13: 13 distinct literal offsets and weights, none in the hardware constant
     not cover it (3/44). N = 6 needs its own description, or N <= 13 is emitted as 13 with zero weights [guess].
 - Still copied rather than computed: the group templates per role (single groups with fields cleared, in the tool),
   the per-position sample words, the special sums for the first and last two samples, group 86.
+
+### 6.8 sample.rs `chain_program(13)` / `chain13_literals` (field-built, no capture read)
+- Group 86 solved: the 1-word group uses the same A bits (6, 12, 20, 19, 29, 28) on template `8c004601`; it gives
+  chaind13's `9c085641` (A = 43) and chainu13's `ac105601` (A = 22).
+- Fit: chaind13 93/93 word for word (test `chain13_word_for_word`). Held out: chainu13 85/93 with A and C masked
+  before the group 86 fix, 86/93 after it; the 7 misses are its hardware-constant offsets, which our layout never
+  uses. Any N other than 13 is refused by name.
+- Sources: the generator takes offsets and weights as literals only (push.y must be 0 for the chain's dependency).
+  The real blur 020335d65f computes coordinates from the varying (uv * scale + offset, as in blur2 n13ubo, where the
+  vendor computes all coordinates up front from the varying and a uniform). That does NOT fit the chain form, whose
+  coordinate groups read the previous result, not the varying: the blur needs coordinate groups with B = the varying
+  (lod13 form) inside this schedule [open].
+- Downsample pair a1009610b5 / 1b92785ec7: INTEGRATION-NOTES 3b says "downsample 8 / 4" (8 and 4 samples) [not checked].
+- Own program for testing: SP/own13/own13.json (new offsets and weights, literals, 185 program words, expected
+  0xff5e654f).
