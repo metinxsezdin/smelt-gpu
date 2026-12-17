@@ -342,6 +342,12 @@ pub fn dump(p: &Prepared, picture: &[u8], dir: &Path) -> Result<(), String> {
     }
     std::fs::write(dir.join("tri.cmd"), c).map_err(|e| e.to_string())?;
     let mut recs: Vec<(u64, u64, Vec<u8>)> = p.snap.bufs.iter().map(|b| (b.va, b.flags, b.words.iter().flat_map(|x| x.to_le_bytes()).collect())).collect();
+    // rawtex inputs carry the PM meta table (every passing rawtex input has it; rawtex writes none): ours, fixed.rs.
+    if !p.snap.bufs.iter().any(|b| b.va == smelt_cmd::fixed::PM_META) {
+        let pm = smelt_cmd::fixed::all_blocks(&p.desc.layout).into_iter().find(|b| b.va == smelt_cmd::fixed::PM_META)
+            .ok_or("fixed.rs: no PM meta block")?;
+        recs.push((pm.va, 0x400_0133, pm.block.words.iter().flat_map(|x| x.to_le_bytes()).collect()));
+    }
     recs.extend(p.replay.tex_state.iter().map(|(va, w)| (*va, 0x1833 | BIT63, w.iter().flat_map(|x| x.to_le_bytes()).collect())));
     let mut t = picture.to_vec();
     t.resize(p.tex_size as usize, 0);
@@ -364,7 +370,8 @@ pub fn dump(p: &Prepared, picture: &[u8], dir: &Path) -> Result<(), String> {
 /// Replaces a prepared present's input with one built by smelt-cmd `assemble` (present.rs `present_job`, written by
 /// `assemble::write_tri`): commands and every buffer from `dir`. Our texture memfd stays the texture (the dir's copy
 /// is dropped), the texture-state pages go to the heap as before, the runner's own GPU-only buffers must be zero
-/// there (refused by name otherwise), and the PM meta page is dropped (the render writes its own).
+/// there (refused by name otherwise), and the PM meta page is dropped: phone_present's render allocates no page there
+/// and writes no table (the passing replay went without it: the k03L mapping is exempted as PM range, never allocated).
 pub fn use_assembled(p: &mut Prepared, dir: &Path) -> Result<Vec<String>, String> {
     let s = Snapshot::load_tri(dir)?;
     let mut notes = Vec::new();
@@ -386,7 +393,7 @@ pub fn use_assembled(p: &mut Prepared, dir: &Path) -> Result<Vec<String>, String
             t.1 = b.words;
             ts_seen += 1;
         } else if b.va == smelt_cmd::fixed::PM_META {
-            notes.push(format!("{:#x}: PM meta page dropped (the render writes its own)", b.va));
+            notes.push(format!("{:#x}: PM meta page dropped (phone_present runs without one, as the passing replay)", b.va));
         } else if let Some(h) = p.replay.hidden.iter().find(|h| b.va >= h.0 && b.va < h.0 + h.1) {
             if b.words.iter().any(|w| *w != 0) {
                 return Err(format!("{:#x}+{n:#x}: inside the runner's GPU-only buffer {:#x} ({}) but not zero", b.va, h.0, h.3));
