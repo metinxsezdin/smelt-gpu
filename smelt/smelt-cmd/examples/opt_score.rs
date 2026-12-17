@@ -3,7 +3,7 @@
 //! Operands read from each capture (programs' side, as draws::operands_from); everything else built and compared:
 //! VDM stream up to the term pointer, PDS area up to the pass blocks, push/colour/literal blocks, records, tail.
 //! Prints per capture `SCORE name right/total features` and each miss.
-use smelt_cmd::draws::{decode_pds_data, layout_prog_opt, vertex_header, Dma, DrawExt, DrawIn, DrawOpts, DrawProg, Pipe, Programs, Rect, Src, GEN, PDS, USC};
+use smelt_cmd::draws::{decode_pds_data, frag_job, layout_prog_opt, vertex_header, Dma, DrawExt, DrawIn, DrawOpts, DrawProg, FragJob, Pipe, Programs, Rect, Src, GEN, PDS, USC};
 use smelt_cmd::snap::Snapshot;
 use std::path::Path;
 
@@ -24,6 +24,13 @@ fn score(path: &Path) -> Result<(usize, usize, String, Vec<String>), String> {
     let mut lits: Vec<(u64, u32)> = fr.iter().flat_map(|f| f.0.iter()).chain(&sl).filter(|x| x.2 >= consts + 0x100 && x.2 < st).map(|x| (x.2, x.1)).collect();
     lits.sort();
     lits.dedup_by_key(|x| x.0);
+    if std::env::var("FRAGDUMP").is_ok() {
+        // (dst, words, src) per DMA; DOUTU (usc word, hi)
+        eprintln!("DUMP {} consts={consts:#x} st={st:#x} frag={:x?} shared={:x?}", path.display(), fr, (&sl, su));
+        for &(a, n) in &lits {
+            eprintln!("  lit {a:#x} = {:08x?}", rd(a, n as usize)?);
+        }
+    }
     let src = |a: u64| if a >= consts && a < consts + 0x100 { Src::Push((a - consts) as u32) } else if let Some(i) = lits.iter().position(|x| x.0 == a) { Src::Lit(i) } else { Src::Va(a) };
     let dmas = |l: &[(u32, u32, u64)]| l.iter().map(|&(d, w, a)| Dma { src: src(a), dst: d, words: w }).collect::<Vec<_>>();
     let mut lw = Vec::new();
@@ -38,7 +45,17 @@ fn score(path: &Path) -> Result<(usize, usize, String, Vec<String>), String> {
     let opt = DrawOpts { vs_data: Some((vs, vs_n, s[23] >> 22)), no_literals, no_frag_block: fr.is_none(), shared_no_doutu: su.is_none(), frag_doutu_hi: fr.as_ref().and_then(|f| f.1).map(|u| u.1) };
     let feats = format!("vsz={:08x} lits={} frag={} shDOUTU={}", s[23], !no_literals, fr.is_some(), su.is_some());
     let usc_frag = fr.as_ref().and_then(|f| f.1).map_or(0, |u| USC + ((u.0 as u64) << 2));
-    let prog = DrawProg { lits: lw.clone(), frag: fr.as_ref().map_or(vec![], |f| dmas(&f.0)), frag_doutu: fr.as_ref().is_some_and(|f| f.1.is_some()), shared: Some(dmas(&sl)), vs_outputs };
+    let prog_cap = DrawProg { lits: lw.clone(), frag: fr.as_ref().map_or(vec![], |f| dmas(&f.0)), frag_doutu: fr.as_ref().is_some_and(|f| f.1.is_some()), shared: Some(dmas(&sl)), vs_outputs };
+    // FROMPARAMS: the fragment program from its parameters alone (draws::frag_job), not the captured DMA list
+    let prog = if std::env::var("FROMPARAMS").is_ok() {
+        let fl = &fr.as_ref().ok_or("no fragment block")?.0;
+        let litv = fl.iter().find(|x| x.2 >= consts + 0x100 && x.2 < st).map(|x| rd(x.2, x.1 as usize)).ok_or("no literal DMA")??;
+        let ub = fl.iter().find(|x| x.2 >> 16 != consts >> 16 && x.2 != 0x80_0002_0c00).ok_or("no uniform DMA")?;
+        let shl = sl.iter().find(|x| x.2 >= consts + 0x100).map(|x| rd(x.2, x.1 as usize)).ok_or("no shared literals")??;
+        frag_job(&FragJob { lits: litv, ubo: (ub.2 & !0xff, (0..ub.1).map(|i| (ub.2 & 0xff) as u32 + 4 * i).collect()), desc: 0x80_0002_0c00, desc_ao: fl.iter().find(|x| x.2 == 0x80_0002_0c00).ok_or("no descriptor DMA")?.0, shared_lits: shl, vs_outputs })?
+    } else {
+        prog_cap
+    };
     let lit4: [u32; 4] = if !no_literals && lw.is_empty() { rd(consts + 0x100, 4)?.try_into().unwrap() } else { [0; 4] };
     let pipe = Pipe { sh_code: s[2], vs_code: s[22], usc_vs, usc_sh: su.map_or(0, |u| USC + ((u.0 as u64) << 2)), usc_frag, ed: full[5] & 0xfff, blend: false, fetch: false, literals: lit4 };
     let mut p = Programs::vendor32();
