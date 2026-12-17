@@ -46,13 +46,13 @@ fn present_job_local() {
     v.vs = rd(smelt_cmd::draws::PDS + st0[24] as u64, ((st0[23] >> 1) & 0x1ff) as usize * 4);
     let blk = |name: &'static str, va: u64, words: Vec<u32>| Placed { va, block: Block { name, src: vec![None; words.len()], words } };
     // Vendor parts, from the capture base (local file): the gl_VertexIndex vertex program, the fragment PDS code word
-    // and the 0xed entry's DOUTI code word.
+    // and the 0xed entry's 6-word DOUTI block (4 words of W/UV iterator descriptors + 2 DOUTI PDS words).
     let base = Snapshot::load_va(&Path::new(&ev("PRESENT_BASE")).join("tri_va.bin")).unwrap();
     let bw = |a: u64, n: usize| base.find(a, n).map(|(i, at)| base.bufs[i].words[at..at + n].to_vec()).unwrap();
     let vendor_blocks = vec![
         blk("vendor vertex USC program, gl_VertexIndex form (capture)", 0xe0_0024_9480, bw(0xe0_0024_9480, 0xe8 / 4)),
         blk("vendor fragment PDS code word (capture)", 0xda_0001_dc00, bw(0xda_0001_dc00, 1)),
-        blk("vendor 0xed DOUTI PDS code word (capture)", 0xda_0001_dc80, bw(0xda_0001_dc80, 1)),
+        blk("vendor 0xed DOUTI block (capture)", 0xda_0001_dc80, bw(0xda_0001_dc80, 6)),
         blk("vendor 0xed entry 0xd1 words 2-3, DOUTI block (capture)", 0xed_0000_0d18, bw(0xed_0000_0d18, 2)),
         blk("vendor sampler entry words 4-5 (capture)", 0xf0_4000_fff0, bw(0xf0_4000_fff0, 2)),
     ];
@@ -115,7 +115,7 @@ fn present_job_local() {
     } else {
         want.push(("0x800109e000".into(), 6));
     }
-    for (k, n) in [("0xda00010000", 165), ("0xda00019000", 127), ("0xda0001a000", 851), ("0xda0001e000", 232), ("0xda0001f000", 3),
+    for (k, n) in [("0xda00010000", 165), ("0xda00019000", 127), ("0xda0001a000", 847), ("0xda0001e000", 232), ("0xda0001f000", 3),
         ("0xe000210000", 770), ("0xe00023a000", 681), ("0xe00023b000", 7063), ("0xe000246000", 2347), ("0xed00000000", 626),
         ("0xf000010000", 3)] {
         want.push((k.into(), n));
