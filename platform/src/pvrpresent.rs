@@ -300,5 +300,8 @@ pub fn dump(p: &Prepared, picture: &[u8], dir: &Path) -> Result<(), String> {
         v.extend(fl.to_le_bytes());
         v.extend(data);
     }
-    std::fs::write(dir.join("tri_va.bin"), v).map_err(|e| e.to_string())
+    std::fs::write(dir.join("tri_va.bin"), v).map_err(|e| e.to_string())?;
+    // The runner's GPU-only buffers, as ptrcheck arguments (--spm-alloc for the SPM one, --alloc for the others).
+    let args: Vec<String> = p.replay.hidden.iter().map(|h| format!("{} {:x}:{:x}", if h.3 == "present SPM" { "--spm-alloc" } else { "--alloc" }, h.0, h.1)).collect();
+    std::fs::write(dir.join("ptrcheck_args.txt"), args.join(" ") + "\n").map_err(|e| e.to_string())
 }
