@@ -81,3 +81,16 @@ The rules were frozen in commit 2cc79d7 before the blind dumps were read, then s
 | tile read (first in program) | `802008ac` \| rev3(off)<<13 \| 0x400 for 2 words \| dest reg 1 = bit 12, reg 2 = bit 8; the format is not in the word | rebuilt cap6 9/9 and cap10 11/11 (fit), cap14 15/15 (held); dest proven by consumer C field (cap10 i05: 1; cap6 zz_i03, cap10 i03/i10: 2) | the second-read form (`8021466c`, `802477ec`, `8020836c`); dest above 2 |
 Dropped for now (coordinator order): sqrt/rsqrt (seen: one-word low 5 bits 0x1a, bits 17-18 = 01 sqrt step, 11
 rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f16 ops, and the batch proposal.
+
+## 8. Register numbers in fragment programs (lod13 n1/n1c/n2/n2sw, regs batch; offline, partial)
+- **[fit]** ALU source B = bits 22, 32, 38 + 8 x bit 50 is a 4-bit register index over the sample results. Each
+  sample's 4 channels are one block of 4, in sample order (n1/n1c: B0-3; n2/n2sw: s0 B0-3, s1 B4-7, checked against the
+  known weights). n8 reads B up to 15. Its sample-to-block map is not checked, because the sample destination is unknown.
+- **[fit]** ALU destination bits 4, 16, 24 (as before). Bit 19 is set on most n4/n8 groups and clear on others. It is
+  not settled (no program separates it).
+- **Ruled out:** sample word 1 bits 0-5 as the destination. The same value (n2 0x00, regs a4 0x08) serves two blocks.
+- **[guess, one pair]** write source in bits 11/15, reversed like rev3: c0 from s0 `8012486a`, from s1 `8012c02a`.
+  Candidate sample-destination bit: word 0 bit 26 (+4).
+- **Open:** the sample destination field; the full write-source field (n1 and n1c have the same ALU but different last
+  write words); `0000029c 80xx0000` (byte 0x04/0x10/0x20 for 1/2/3 samples). Separating captures: the last of 3 and
+  the last of 4 samples written straight to c0.
