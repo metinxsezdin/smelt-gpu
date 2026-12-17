@@ -155,6 +155,32 @@ class G:
             need = 0
         s.mark(data, 4 * max(need, ndata or 0, 1), 'PDS data', why + ' PDS data')
 
+    def douti_block(s, e, why):
+        a = PDS + e[3]
+        nd = ((e[2] >> 22) & 0x1f) * 4
+        if nd == 0:
+            w = s.w(a, 64) or []
+            i = 0
+            while i + 1 < len(w):
+                last = (w[i + 1] >> 31) & 1
+                i += 2
+                if last:
+                    break
+            nd = (i + 3) & ~3
+        if nd:
+            s.mark(a, 4 * nd, 'PDS data', why + ' data (%d words)' % nd)
+        cw = s.w(a + 4 * nd, 32) or []
+        n = 0
+        for x in cw:
+            if x == 0:
+                break
+            n += 1
+            if x >> 28 == 0xf and (x >> 26) & 1:
+                break
+            if x == 0xd2800000 and n > 2:
+                break
+        s.mark(a + 4 * nd, 4 * max(n, 1), 'PDS code', why + ' code (%d words)' % n)
+
     def ptr(s, v, why):
         a = v & 0xffffffffff
         if (a >> 32) in HI and s.idx(a) is not None:
@@ -243,8 +269,8 @@ class G:
         s.mark(ind, 16, 'state', 'state block +0x14 = %#x -> PDS indirect entry' % sb[5])
         if e[1] or sb[4]:
             s.pds_prog(PDS + (e[1] << 8), PDS + sb[4], 'fragment (state +0x10 data, 0xed entry code)')
-        if e[3]:   # word 3: DOUTI block (ptrcheck; varying.rs indirect_entry), run with the descriptor as data [inf]
-            s.pds_prog(PDS + e[3], PDS + (e[0] << 4), '0xed entry word 3 (DOUTI block)')
+        if e[3]:   # word 3: DOUTI block (varying.rs douti_block: nd data words + PDS DOUT.I code through end)
+            s.douti_block(e, '0xed entry word 3 (DOUTI block)')
         s.usc_desc(PDS + (e[0] << 4), '0xed entry word 0 (per-pixel)')
         s.pds_prog(PDS + (st[22] & 0xffffff) * 16, PDS + st[24], 'VDM w20-26 vertex', preload=4, ndata=sz(st[23]) - 4)
         s.mark(GEN + (st[28] << 3), 16, 'state', 'VDM w27-28 record (>> 3)')
