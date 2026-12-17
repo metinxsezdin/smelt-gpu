@@ -71,8 +71,35 @@ fn present_job_local() {
     let spm_size = args.split_whitespace().skip_while(|a| *a != "--spm-alloc").nth(1).map(|a| u64::from_str_radix(a.split_once(':').unwrap().1, 16).unwrap()).unwrap();
     d.layout.spm = d.layout.image + d.layout.image_size + 0x1000;
     d.layout.state_record = 0x80_0002_0e00;
-    let j = PresentJob { desc: d, vendor: v, vendor_blocks, own, sync: 0, spm_size, image_entry, sampler_entry };
+    let j = PresentJob { desc: d, vendor: v, vendor_blocks, own, sync: 0, spm_size, image_entry, sampler_entry, fetch: None };
     let s = present_job(&j, &alloc, &page0).unwrap();
+    // The vertex-buffer form (PRESENT_VS_JSON: compiler own_vertex_tex output), written to PRESENT_FETCH_OUT; checked
+    // with reachdiff.py against the gl_VertexIndex form (differences only in the vertex program, its PDS, the stream).
+    if let (Ok(js), Ok(fo)) = (std::env::var("PRESENT_VS_JSON"), std::env::var("PRESENT_FETCH_OUT")) {
+        let t = std::fs::read_to_string(js).unwrap();
+        let a = t.find("\"vs\":[").unwrap() + 6;
+        let usc: Vec<u32> = t[a..a + t[a..].find(']').unwrap()].split(',').map(|x| x.trim().parse().unwrap()).collect();
+        let vb = 0x80_4100_0000u64;
+        let f = |x: f32| x.to_bits();
+        let vert = |x: f32, y: f32, u: f32, v: f32| [f(x), f(y), 0, f(1.0), f(u), f(v), 0, 0];
+        let vertices = vec![vert(-1.0, -1.0, 0.0, 0.0), vert(3.0, -1.0, 2.0, 0.0), vert(-1.0, 3.0, 0.0, 2.0)];
+        let mut j2 = PresentJob { desc: j.desc.clone(), vendor: Vendor { st0: j.vendor.st0.clone(), ed: j.vendor.ed, sh_usc: j.vendor.sh_usc, vs: j.vendor.vs.clone() },
+            vendor_blocks: j.vendor_blocks.iter().filter(|b| !b.block.name.starts_with("vendor vertex USC")).cloned().collect(),
+            own: j.own.clone(), sync: 0, spm_size, image_entry, sampler_entry,
+            fetch: Some(smelt_cmd::present::Fetch { usc, vb, stride: 24, vertices }) };
+        let mut alloc2 = alloc.clone();
+        alloc2.bufs.push((vb, 0x1000, 0x333));
+        assert!(present_job(&j2, &alloc2, &page0).unwrap_err().contains("only 32 is measured"));
+        j2.fetch.as_mut().unwrap().stride = 32;
+        let s2 = present_job(&j2, &alloc2, &page0).unwrap();
+        write_tri(&s2, Path::new(&fo)).unwrap();
+        // VDM size word for 6 registers (nb 3) and a 20-word fetch block, as HM1 (0x00c0000a); stream w4 moves to the
+        // shared data after the larger vertex block; the vertex buffer is in place.
+        let st = |s: &Snapshot, k: usize| s.find(0xeb_0000_2000 + 4 * k as u64, 1).map(|(i, at)| s.bufs[i].words[at]).unwrap();
+        assert_eq!(st(&s2, 23), 0x00c0_000a);
+        assert_eq!((st(&s, 4), st(&s2, 4)), (0x1f030, 0x1f060));
+        assert_eq!(s2.find(vb, 24).map(|(i, at)| s2.bufs[i].words[at..at + 24].to_vec()).unwrap(), j2.fetch.as_ref().unwrap().vertices.concat());
+    }
     write_tri(&s, Path::new(&ev("PRESENT_OUT"))).unwrap();
     // Differences to the replay input by buffer: all unreached by gfxreach (reachdiff.py: 0 reached words differ at
     // both sizes, the texture and its image entry included). TA +0xa0 is the sync prim (run time).
