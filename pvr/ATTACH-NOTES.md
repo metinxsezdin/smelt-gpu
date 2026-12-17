@@ -173,3 +173,28 @@ Not blind: the rules were read from these runs. Inputs from the capture: PDS dat
 Missing captures for full screen: (1) optimal 1080x2410 single target (USC tile words for 2584 tiles); (2) the four
 pass shapes A-D at 1080x2410, optimal and linear (end-of-tile store words, +0x110 second target); (3) one
 non-square, non-power-of-two optimal pass (e.g. 100x36) to lift the square gate. About 10 fulllog runs.
+
+## 13. Batch 21 (fulllog, 22 runs, 18:33): linear, 100x36, 1080x2410, shape D with stores
+
+The runs: 16 PASS, 6 NOCHECK (C and D: RGBA16F colour 0, no copy), no stop, battery 37 %. Six were blind (moved unopened
+to SP/cap21/blind). Rules frozen in 7a0bb7f; 49868b2 only changed the old test.
+- Fit (16 runs): 2418/2418 words. Optimal 1080x2410 runs build only with `force` (2746/2746 then): the single-target
+  USC tile words for 2584 tiles are not in desc.rs. Measured at 0xe000249400: `0800019c 80000400 0928019c 80004478`
+  (single_opt_1080x2410). For the owner of desc.rs (USC_TILES).
+- Blind, scored once with 7a0bb7f: 1107/1116. B_lin_64, A_lin_100x36, C_lin_64, B_opt_100x36 and A_lin_1080x2410
+  all right (5/6 runs). D_allst_32 (three stored) was wrong in 9 words: a third target block at +0x128 and bit 11 of
+  word B for tile offset 4. Fixed afterwards, so these are fit now, not blind: 1116/1116.
+- New rules:
+  - Linear targets: the first store group has words 0/1/3 = `2520019c`, A | 0x78, C + 0x60 (A, B, C at 32, 64,
+    100x36 and 1080x2410).
+  - Linear passes: the 3D size words +0x68..+0x88 use the size rounded up to 8. A single linear target uses the
+    exact size.
+  - Each further stored target: +0x110 + 0x18*(k-1) = {clog2 bits of +0xf8 | R32F 0x6da108 / RGBA16F 0x5a2108,
+    -, H16-1, W16-1, -, row-1}.
+  - Above 4 words, log mode shows the plain store groups (cap19 D x3, D_c1st, D_allst). The va-mode wide program at
+    the same address (cap6/10/14) is an open conflict; the va-mode test counts those runs as refused.
+- Sizes accepted (`PASS_SIZES`): optimal 32, 64, 128, 100x36, 1080x2410 (the last needs desc.rs tile words); linear
+  32, 64, 100x36, 1080x2410. Allocator inputs taken from the capture: PDS offsets, USC word, constants address and
+  TA control page (+0x90; it moves at 1080x2410).
+- Still refused: three RGBA16F, a second 8-bit stored target, tile reads into other registers, other sizes unless
+  forced.

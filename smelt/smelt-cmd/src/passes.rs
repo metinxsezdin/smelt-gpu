@@ -175,7 +175,7 @@ pub fn eot_program_t(atts: &[Attachment], wide: Option<&[u32]>, linear: bool) ->
         let a = atts[i];
         let off = lay.offsets[i];
         let one = a.format.words() == 1;
-        let bw = a.format.store_code() | (off & 1) << 6 | (off >> 1 & 1) << 4;
+        let bw = a.format.store_code() | (off & 1) << 6 | (off >> 1 & 1) << 4 | (off >> 2 & 1) << 11; // bit 11: offset 4 [cap21 D_allst, after scoring]
         let d = [0x0, 0x2, 0x8][k] | if one { 0x4 } else { 0 };
         let lin = linear && k == 0;
         push(&mut b, if lin { 0x2520_019c } else { 0x0000_019c }, Measured, "store group word 0 (linear: 0x2520019c)");
@@ -384,15 +384,19 @@ fn d3_pass_words(d3: &mut Block, atts: &[Attachment], lay: &TileLayout) {
     }
     d3.set(0x4c, v, Fit, "load and tile-size bits over 0x47540");
     d3.set(0x50, v, Fit, "load and tile-size bits over 0x47540");
-    // A second stored attachment gets its own target words at +0x110.. [fit cap19 B_add_r32 32 and 128: R32F only].
-    let st: Vec<&Attachment> = atts.iter().filter(|a| a.stored()).collect();
-    if st.len() == 2 && st[1].format != AttFormat::Rgba8 && st[1].format != AttFormat::Bgra8 {
-        // Low bits by format: R32F 0x6da108 [fit cap19 2 runs], RGBA16F 0x5a2108 [fit cap21 D_c1st_32, 1 run].
-        let low = if st[1].format == AttFormat::R32f { 0x006d_a108 } else { 0x005a_2108 };
-        d3.set(0x110, d3.get(0xf8) & 0xff00_0000 | low, Fit, "second target: clog2 sizes of +0xf8 | format bits");
-        d3.set(0x118, d3.get(0x100), Fit, "second target: H16-1");
-        d3.set(0x11c, d3.get(0x104), Fit, "second target: W16-1");
-        d3.set(0x124, d3.get(0x10c), Fit, "second target: row - 1");
+    // Each further stored attachment gets target words at +0x110 + 0x18 * (k - 1) [fit cap19 B_add (R32F), cap21 D_c1st
+    // (RGBA16F); the 0x18 stride and a third target from the cap21 blind run D_allst_32, after scoring].
+    for (k, a) in atts.iter().filter(|a| a.stored()).enumerate().skip(1) {
+        let low = match a.format {
+            AttFormat::R32f => 0x006d_a108,
+            AttFormat::Rgba16f => 0x005a_2108,
+            _ => continue, // a second 8-bit target was never captured
+        };
+        let o = 0x110 + 0x18 * (k - 1);
+        d3.set(o, d3.get(0xf8) & 0xff00_0000 | low, Fit, "further target: clog2 sizes of +0xf8 | format bits");
+        d3.set(o + 8, d3.get(0x100), Fit, "further target: H16-1");
+        d3.set(o + 0xc, d3.get(0x104), Fit, "further target: W16-1");
+        d3.set(o + 0x14, d3.get(0x10c), Fit, "further target: row - 1");
     }
 }
 
