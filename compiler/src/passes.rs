@@ -28,6 +28,12 @@ pub fn scalarise(f: &Func) -> Result<Func, Error> {
                     out.push(t, Op::LoadBuf { binding: *binding, offset: o })
                 })
                 .collect(),
+            Op::LoadHalf { binding, offset } => (0..n)
+                .map(|k| {
+                    let o = lane_offset_by(&mut out, lanes[*offset as usize][0], k, 2);
+                    out.push(t, Op::LoadHalf { binding: *binding, offset: o })
+                })
+                .collect(),
             Op::StoreBuf { binding, offset, val } => {
                 for (k, &x) in lanes[*val as usize].clone().iter().enumerate() {
                     let o = lane_offset(&mut out, lanes[*offset as usize][0], k);
@@ -75,11 +81,14 @@ pub fn scalarise(f: &Func) -> Result<Func, Error> {
 }
 
 fn lane_offset(out: &mut Func, base: V, k: usize) -> V {
+    lane_offset_by(out, base, k, 4)
+}
+fn lane_offset_by(out: &mut Func, base: V, k: usize, size: u32) -> V {
     if k == 0 {
         return base;
     }
     let i = Ty::scalar(Scalar::I32);
-    let c = out.push(i, Op::Const(vec![Some(4 * k as u32)]));
+    let c = out.push(i, Op::Const(vec![Some(size * k as u32)]));
     out.push(i, Op::Bin(BinOp::Add, base, c))
 }
 

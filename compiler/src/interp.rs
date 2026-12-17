@@ -103,6 +103,14 @@ pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, E
                 }
                 Some(b[(o / 4) as usize])
             }
+            Op::LoadHalf { binding, offset } => {
+                let o = get(*offset, &ssa, &regs)?;
+                let b = buffers.get(binding).ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
+                if o % 2 != 0 || (o / 4) as usize >= b.len() {
+                    return Err(Error::Interp(format!("half load out of buffer {binding} at {o}")));
+                }
+                Some(half_to_f32(b[(o / 4) as usize] >> (8 * (o % 4)) & 0xffff))
+            }
             Op::StoreBuf { binding, offset, val } => {
                 let (o, x) = (get(*offset, &ssa, &regs)?, get(*val, &ssa, &regs)?);
                 let b = buffers.get_mut(binding).ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
@@ -143,4 +151,17 @@ pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, E
         }
     }
     Ok(Result_ { outputs, buffers })
+}
+
+/// IEEE half bits to f32 bits (exact).
+fn half_to_f32(h: u32) -> u32 {
+    let (s, e, m) = (h >> 15 & 1, h >> 10 & 31, h & 0x3ff);
+    let v = match (e, m) {
+        (0, 0) => 0.0,
+        (0, _) => m as f32 * 2f32.powi(-24),
+        (31, 0) => f32::INFINITY,
+        (31, _) => f32::NAN,
+        _ => (1.0 + m as f32 / 1024.0) * 2f32.powi(e as i32 - 15),
+    };
+    (if s == 1 { -v } else { v }).to_bits()
 }

@@ -294,6 +294,9 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
     };
     let uni = |v: u32| -> Result<Option<(u32, u32)>, Error> {
         let i = &f.insts[v as usize];
+        if let Op::LoadHalf { .. } = &i.op {
+            return Err(unsup("16-bit (half) uniform: its register form is not measured yet (cap15 pending)"));
+        }
         let Op::LoadBuf { binding, offset } = &i.op else { return Ok(None) };
         if i.ty.s != Scalar::F32 {
             return Err(unsup("uniform load that is not f32"));

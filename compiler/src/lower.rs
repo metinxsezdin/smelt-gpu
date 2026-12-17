@@ -545,10 +545,12 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                     let LV::Ptr { binding, off, dyn_off } = cx.lv(*ptr)? else {
                         return Err(unsup("load from a pointer that is not a buffer parameter"));
                     };
-                    if cx.is_half(inst.ty) {
-                        return Err(unsup("load of half from a buffer: 16-bit memory (hunpack) is not decoded"));
-                    }
                     let ty = cx.our_ty(inst.ty)?;
+                    if cx.is_half(inst.ty) {
+                        // 16-bit storage in the IR; every selector refuses it until its words are measured
+                        let o = cx.offset_value(off, dyn_off);
+                        return Ok(Some(LV::Val(cx.f.push(ty, Op::LoadHalf { binding, offset: o }))));
+                    }
                     if ty.s == Scalar::Bool {
                         return Err(unsup("load of a bool"));
                     }

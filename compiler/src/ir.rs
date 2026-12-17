@@ -117,6 +117,9 @@ pub enum Op {
     Input { input: Input, comp: u8 },
     /// Load the value's lanes from buffer `binding` at byte `offset` (an I32 value).
     LoadBuf { binding: u32, offset: V },
+    /// A 16-bit float (Metal `half`) loaded from buffer `binding` at byte `offset` and widened to f32 (the value is
+    /// F32 after the half lowering). The machine form (16-bit uniform storage) is not measured: selection refuses it.
+    LoadHalf { binding: u32, offset: V },
     StoreBuf { binding: u32, offset: V, val: V },
     Bin(BinOp, V, V),
     /// `a * b + c` with one rounding (`air.fma`).
@@ -138,7 +141,7 @@ impl Op {
     pub fn operands(&self) -> Vec<V> {
         match self {
             Op::Const(_) | Op::Input { .. } => vec![],
-            Op::LoadBuf { offset, .. } => vec![*offset],
+            Op::LoadBuf { offset, .. } | Op::LoadHalf { offset, .. } => vec![*offset],
             Op::StoreBuf { offset, val, .. } => vec![*offset, *val],
             Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Shuffle(a, b, _) | Op::Insert(a, b, _) => vec![*a, *b],
             Op::FNeg(a) | Op::FAbs(a) | Op::Cast(_, a) | Op::Extract(a, _) => vec![*a],
@@ -149,7 +152,7 @@ impl Op {
     pub fn map_operands(&mut self, f: impl Fn(V) -> V) {
         match self {
             Op::Const(_) | Op::Input { .. } => {}
-            Op::LoadBuf { offset, .. } => *offset = f(*offset),
+            Op::LoadBuf { offset, .. } | Op::LoadHalf { offset, .. } => *offset = f(*offset),
             Op::StoreBuf { offset, val, .. } => {
                 *offset = f(*offset);
                 *val = f(*val)

@@ -162,7 +162,7 @@ fn half_lowered_to_f32() {
 #[test]
 fn pixel_refusals() {
     for (src, want) in [
-        ("p_half_u", "load of half from a buffer"),
+        ("p_half_u", "16-bit (half) uniform"),
         ("p_mul_k", "varying times a constant"),
         ("v25", "flat varying"),
         ("v28", "2 varyings"),

@@ -118,7 +118,7 @@ pub fn needed_ops(f: &Func) -> Vec<GpuOp> {
             Op::Input { input: Input::VertexAttr { .. }, .. } => add(VertexAttrRead),
             Op::Input { input: Input::Varying { .. }, .. } => add(VaryingRead),
             Op::Input { input: Input::Builtin(_), .. } => add(BuiltinRead),
-            Op::LoadBuf { .. } => add(BufferLoad),
+            Op::LoadBuf { .. } | Op::LoadHalf { .. } => add(BufferLoad),
             Op::StoreBuf { .. } => add(BufferStore),
             Op::Bin(o, ..) => add(match o {
                 BinOp::Shl => IntShl,
