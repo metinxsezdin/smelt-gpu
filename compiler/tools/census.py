@@ -236,22 +236,24 @@ def main():
             for k in ks:
                 deadcols[k] = deadcols.get(k, dead - read) & (dead - read)
 
-    def one(spec, stage, fm='', live=None, dead=''):
+    def one(spec, stage, fm='', live=None, dead='', pm=''):
         if not spec or spec[0] in ('?', 'source'): return False, ['%s: no library blob (source or unknown library)' % stage], ''
-        if (spec, fm, live, dead) not in cache:
+        if (spec, fm, live, dead, pm) not in cache:
             blob = os.path.join(a.run_dir, 'blobs', spec[0])
             cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
             env = dict(os.environ, CENSUS_VFMT=fm)
             if live is not None: env['CENSUS_LIVE'] = live
             if dead: env['CENSUS_DEADCOL'] = dead
+            if pm: env['CENSUS_PM'] = pm
             out = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=env).stdout.strip()
-            if out.startswith('ACCEPT'): cache[(spec, fm, live, dead)] = (True, None, out)
+            if out.startswith('ACCEPT'): cache[(spec, fm, live, dead, pm)] = (True, None, out)
             else:
                 parts = out.split(' ', 2) + ['', '']
                 cats = sorted({category(stage, x) for x in parts[2].split(' ;; ')}, key=lambda c: parts[2].find(c))
-                cache[(spec, fm, live, dead)] = (False, cats, parts[2])
-        return cache[(spec, fm, live, dead)]
+                cache[(spec, fm, live, dead, pm)] = (False, cats, parts[2])
+        return cache[(spec, fm, live, dead, pm)]
 
+    pm_ok = set()
     total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []
     compiled = 0
     for (v, f, cols), n in uses.items():
@@ -259,17 +261,27 @@ def main():
         dc = sorted(deadcols.get((v, f, cols), set()))
         rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), ''), frag_keys(f)), one(f, 'fragment', dead=','.join(map(str, dc)))
         cols = ' '.join(c for c in cols.split() if int(c[1:c.index(':')]) not in dc)
+        # premultiplied over on a single live 8-bit colour 0: the fragment must also take the blended write
+        pmc = PM_COLS.get((v, f, cols0), set())
+        live_cols = cols.split()
+        if pmc and live_cols and len(live_cols) == 1 and live_cols[0].startswith('c0:') and 0 in pmc:
+            fmt = live_cols[0].split(':')[1].replace('+blend', '')
+            if fmt in DRAW_FORMATS:
+                rf2 = one(f, 'fragment', dead=','.join(map(str, dc)), pm=fmt)
+                if rf[0] and rf2[0]: pm_ok.add((v, f, cols0))
+                elif rf[0]: rf = rf2
         reasons = [c for x in (rv, rf) if not x[0] for c in x[1]]
         if not reasons: compiled += n
         # draw refusals always (formats and blending do not depend on compiling; the vertex output count only
         # when the vertex function was accepted)
-        reasons = reasons + [d for d in draw_refusals(cols, rv[2] if rv[0] else '', PM_COLS.get((v, f, cols0), ())) if d not in reasons]
+        reasons = reasons + [d for d in draw_refusals(cols, rv[2] if rv[0] else '', PM_COLS.get((v, f, cols0), ())) if d not in reasons
+                             and not (d.startswith('draw: premultiplied over') and (v, f, cols0) in pm_ok)]
         per.append((n, reasons))
         if not reasons: acc += n
         else: first[reasons[0]] += n
         for r in set(reasons): allr[r] += n
     if a.raw:
-        for (spec, _, _, _), (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
+        for (spec, _, _, _, _), (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
         return
     w = print
     w('binds counted: %d over %d specialised pipeline states (%d binds with an unresolved pipeline not counted)' % (total, len(uses), sum(unresolved.values())))

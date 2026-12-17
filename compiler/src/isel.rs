@@ -412,6 +412,40 @@ pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Erro
     }
 }
 
+/// Premultiplied over (ONE, ONE_MINUS_SRC_ALPHA, add, mask 0xf) on a single BGRA8/RGBA8 colour 0: the per-pixel program
+/// with its write word replaced, for the forms captured only (the program before the write equal to the captured
+/// case, the INTR-NOTES 11 condition):
+/// - packed-output write `800076aa` -> `f4b234aa` [meas cap6 b01/b02, pmlin, capbl bl1; phone q6/q7/g3];
+/// - the varying move form (varying::MOVE_TAIL, write `8012686a`) -> `f4b2286a` [meas capbl bl3 vs its twin].
+/// Every other write (the multiply form's `80126c6a`, other bits, other programs) is refused by name: no blended
+/// capture, and the w1/w2 result that bits 10/16 do not matter is for unblended writes only.
+pub fn premul_over(words: &[u32], format: &str) -> Result<Vec<u32>, Error> {
+    if !READ_FORMATS.contains(&format) {
+        return Err(unsup(format!(
+            "premultiplied over on a {format} target: not captured"
+        )));
+    }
+    let n = words.len();
+    let mv = &crate::varying::MOVE_TAIL;
+    let is_move = n == 1 + mv.len()
+        && words[0] & 0xffff == crate::varying::MOVE_START & 0xffff
+        && words[1..] == mv[..];
+    let mut w = words.to_vec();
+    if is_move {
+        w[n - 2] = 0xf4b2_286a;
+        return Ok(w);
+    }
+    let packed = w.iter().filter(|x| **x == 0x8000_76aa).count();
+    if packed == 1 && n >= 2 && w[n - 2] == 0x8000_76aa {
+        w[n - 2] = 0xf4b2_34aa;
+        return Err(unsup(
+            "premultiplied over of the packed-output write: word measured (f4b234aa), but the vendor's blended program also \
+             changes the groups before it (capbl bl1): not emitted",
+        ));
+    }
+    Err(unsup("premultiplied over: no blended capture of this program's write (only the varying move form is captured)"))
+}
+
 /// Tile layout offset and size of a single 8-bit 4-channel colour target: offset 0, one word.
 pub const READ_FORMATS: [&str; 2] = ["BGRA8Unorm", "RGBA8Unorm"];
 

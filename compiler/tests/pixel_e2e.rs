@@ -747,3 +747,21 @@ fn small_branches_become_selects() {
         );
     }
 }
+
+/// Premultiplied over: the varying move form gets the blended write (capbl bl3), nothing else changes; other
+/// programs and formats are refused by name.
+#[test]
+fn premultiplied_over_move_form() {
+    use smelt_shaderc::isel::premul_over;
+    let p = varying::select_pixel(&compile("p_mov_np").unwrap()).unwrap();
+    let b = premul_over(&p.words, "BGRA8Unorm").unwrap();
+    let diff: Vec<usize> = (0..b.len()).filter(|&i| b[i] != p.words[i]).collect();
+    assert_eq!(diff, vec![p.words.len() - 2]);
+    assert_eq!(b[p.words.len() - 2], 0xf4b2_286a);
+    assert!(premul_over(&p.words, "RGBA16Float").is_err());
+    let mut other = p.words.clone();
+    other[0] ^= 0x10000; // not the captured program any more? only the start word's high fields: still the move form
+    assert!(premul_over(&other, "RGBA8Unorm").is_ok());
+    other.insert(1, 0);
+    assert!(premul_over(&other, "RGBA8Unorm").is_err());
+}

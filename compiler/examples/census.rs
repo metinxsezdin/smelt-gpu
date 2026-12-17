@@ -179,9 +179,20 @@ fn run(
                     }
                 )
             }) {
-                isel::select_fragment(&f, isel::FragTarget::RAWTRI_GROWN).map(|_| String::new())
+                match std::env::var("CENSUS_PM") {
+                    Ok(_) => Err(smelt_shaderc::Error::Unsupported(
+                        "premultiplied over: no blended capture of the uniform-colour program"
+                            .into(),
+                    )),
+                    Err(_) => isel::select_fragment(&f, isel::FragTarget::RAWTRI_GROWN)
+                        .map(|_| String::new()),
+                }
             } else {
-                varying::select_pixel(&f).map(|_| String::new())
+                varying::select_pixel(&f).and_then(|p| match std::env::var("CENSUS_PM") {
+                    // CENSUS_PM = the format of the premultiplied-over colour 0
+                    Ok(fmt) => isel::premul_over(&p.words, &fmt).map(|_| String::new()),
+                    Err(_) => Ok(String::new()),
+                })
             }
         }
         _ => return Err((st, "not a vertex or fragment function".into())),
