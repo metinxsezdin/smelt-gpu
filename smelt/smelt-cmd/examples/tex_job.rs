@@ -14,7 +14,9 @@ fn main() -> Result<(), String> {
     let base = Snapshot::load_tri(Path::new(&a[1]))?;
     let page0 = Page0::load(&Path::new(&a[2]).join("tri_va.bin")).or_else(|_| Page0::load(Path::new(&a[2])))?;
     let tex_va = 0x80_0037_0000u64;
-    let mut alloc = Alloc { bufs: base.bufs.iter().map(|b| (b.va, 4 * b.words.len() as u64, b.flags)).collect() };
+    // flags 0x333 for the PDS data page and 0xf040011000 (the passing rawtex inputs' flags; pageclass.py)
+    let fl = |va: u64, f: u64| if [0xda_0001_f000, 0xf0_4001_1000].contains(&va) && f == 0x331 { 0x333 } else { f };
+    let mut alloc = Alloc { bufs: base.bufs.iter().map(|b| (b.va, 4 * b.words.len() as u64, fl(b.va, b.flags))).collect() };
     if !alloc.bufs.iter().any(|b| b.0 == tex_va) {
         alloc.bufs.push((tex_va, 0x1000, 0x333));
     }

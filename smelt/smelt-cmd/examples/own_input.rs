@@ -107,9 +107,12 @@ fn write(s: &Snapshot, out: &Path) -> Result<(), String> {
     std::fs::write(out.join("tri.cmd"), c).map_err(|e| e.to_string())?;
     let mut v = Vec::new();
     for b in &s.bufs {
+        // rawtex flags of the PDS data page and the 0xf040011000 state page: 0x333 as in the inputs that passed
+        // (hm_asm2, k03full; pageclass.py), not the capture's copy-path 0x331
+        let flags = if [0xda_0001_f000, 0xf0_4001_1000].contains(&b.va) && b.flags == 0x331 { 0x333 } else { b.flags };
         v.extend(b.va.to_le_bytes());
         v.extend((4 * b.words.len() as u64).to_le_bytes());
-        v.extend(b.flags.to_le_bytes());
+        v.extend(flags.to_le_bytes());
         v.extend(b.words.iter().flat_map(|x| x.to_le_bytes()));
     }
     std::fs::write(out.join("tri_va.bin"), v).map_err(|e| e.to_string())
