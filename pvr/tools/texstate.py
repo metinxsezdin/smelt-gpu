@@ -231,12 +231,12 @@ HELD6 = {'s06_clUV', 's09_bob', 's11_biasn', 's16_offn', 'z06_100x7', 'p04_r8w3'
 # format -> (code at bits 16+, channel map R,G,B,A (0-3 = memory channel, 4 = one, 5 = zero), word +0x10, word +0x1c)
 # [fit: rgba8 k00, bgra8 f01, r8 f02, rgba16f f04, astc r01, r32f i04 (attachment read); held-out r02 astc]
 SFMT = {'rgba8': (0x06, (0, 1, 2, 3), 0, 0), 'bgra8': (0x06, (2, 1, 0, 3), 0x100, 0),
-        'r8': (0x00, (0, 5, 5, 4), 0x100, 0), 'rgba16f': (0x0e, (0, 1, 2, 3), 0, 0),
+        'r8': (0x00, (0, 5, 5, 4), 0x100, 0), 'rg8': (0x03, (0, 1, 5, 4), 0x200, 0, 0x8000), 'rgba16f': (0x0e, (0, 1, 2, 3), 0, 0),
         'astc': (0x31, (0, 1, 2, 3), 0, 0x10000), 'r32f': (0x09, (0, 5, 5, 4), 0x100, 0)}
 # batch 25 (cap25lin, linear only): format codes and +0x10/+0x1c words TO BE MEASURED (code None = image entry not built);
 # channel maps are guesses (two-channel R,G,0,1 as r8's R,0,0,1; a8 0,0,0,A).
 SFMT.update({'r16f': (None, (0, 5, 5, 4), None, None), 'rg16f': (None, (0, 1, 5, 4), None, None),
-             'a8': (None, (5, 5, 5, 0), None, None), 'rg8': (None, (0, 1, 5, 4), None, None),
+             'a8': (None, (5, 5, 5, 0), None, None),
              'rg32f': (None, (0, 1, 5, 4), None, None)})
 BPP = {'rgba8': 4, 'bgra8': 4, 'r8': 1, 'rgba16f': 8, 'r32f': 4, 'r16f': 2, 'rg16f': 4, 'a8': 1, 'rg8': 2, 'rg32f': 8}
 TFMT6 = {'0': 'rgba8', '1': 'bgra8', '2': 'r8', '3': 'rgba16f', '4': 'astc', '5': 'r8',
@@ -267,10 +267,10 @@ def sampled_image(w, h, va, fmt='rgba8', swz='rgba', pitch=None):
     (H-1) << 10; +8/+0xc: VA bits 0-39 | 0x40000000 [copied] | linear: (rowPitch/bpp - 1) << 14 (row length in texels).
     Optimal uncompressed images of at least 8x8 use another +8/+0xc form, not decoded: those two words come back as
     None (not built), +0x1c = 0x20000 [copied]."""
-    code, _, w4, w7 = SFMT[fmt]
+    code, _, w4, w7 = SFMT[fmt][:4]
     if code is None: return [None] * 8                       # format code not measured yet
     layout = 4 if pitch else 1
-    w0 = ((w - 1) & 31) << 27 | code << 16 | swizzle(fmt, swz) << 3 | layout
+    w0 = ((w - 1) & 31) << 27 | code << 16 | (SFMT[fmt][4:] or (0,))[0] | swizzle(fmt, swz) << 3 | layout  # RG8: bit 15 too [capst]
     w1 = (w - 1) >> 5 | (h - 1) << 10
     other = not pitch and fmt != 'astc' and w >= 8 and h >= 8
     if other: return [w0, w1, None, None, w4, 0, 0, 0x20000]

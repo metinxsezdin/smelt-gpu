@@ -257,3 +257,33 @@ Captures one vendor batch would need (not prepared): (1) R32F target with write 
 blend (One/One, One/Zero); (2) Zero/1-SA and two more factor pairs on BGRA8 (factor fields need >= 3 points); (3)
 premul over on an RGBA16F target; (4) A8Unorm and RG8 sampled images; (5) optimal (twiddled) BGRA8/RGBA16F images
 >= 8x8 at 3 sizes; (6) a blended first draw in a pass.
+
+## 2026-12-18 (later): capst + capfmt decoded (offline; `SP/capst/out` textures with check=tex, `out.run1` the rest, `SP/capfmt/out`)
+All 28 capst and 10 capfmt jobs PASS. Diffs with a word-diff of the `.va.ta3d` dumps; USC code words (0xe0...) set apart.
+- **A8**: captured as R8 + view swizzle 000r; the entry rebuilds word for word (texstate.py check6, a_a8_lin) ->
+  `mtlstate::texture_from_metal(1, swz)` = R8 with the swizzle composed (rgb -> 0, a -> r).
+- **RG8**: +0 = `78038364` (lin) / `78038361` (opt): format field 0x07 **at bit 15** (bit 15 set; every earlier code was
+  even, so the field starts at bit 15: texstate.rs codes now <<15), selects R,G,0,1, +0x10 = 0x200, 2 bytes/texel
+  (pitch 0x20 -> `4003c080`). a_rg8_lin rebuilds; check6 capst 10/10, cap6/cap9 unchanged.
+- **Optimal >= 8x8: still refused.** +8 = `10000000` in all 8 entries whatever the allocation (no VA in the entry),
+  +0xc `40002000` / `4000a000` (2 values; set bit 15 iff the image is >= 1 KiB in all 8 + z04/x03, but 2 values),
+  +0x1c 0x20000. Where the texels are is not in the entry. +0/+4 follow the plain rule.
+- **c0 LOAD vs CLEAR** (32x32, 64x48, 780x1740): the same 18 words differ at every size: clear value -> `04001100`
+  marker, second DMA word |4, target image entry + sampler copied to target state + 0x40 (as the multi-attachment
+  load rule), and the background USC program at U_BG: 10 words of vendor code (load) instead of 5 (clear). Single
+  attachment LOAD was silently built as CLEAR by `build_with_pass`; now refused (reload program not in fixed::NEEDED).
+  3D words (+0x4c bit 6, ed) not in the va dump: not checked here.
+- **Blend / write mask**: factor and mask pairs differ only in USC code words (e_m1 vs m1add 4, d_b3 vs d_b1 3,
+  f_b4 vs b5 2, g_pm50 vs pm25 constants only). State side: ISPA bit 25 (consts + 0x118) is set for blending **and**
+  for a partial write mask without blending (e_r32f_m1 `022e0f00`, m15 `002e0f00`). 8-bit blended draws: colour DMA
+  `90004004` (ao 2), DOUTU hi 0, all tuples; erase (b7) reads alpha only: `0037502c 90002001` (1 word, ao 1).
+  R32F: `90000001` in all four. 10-bit premul onto clear: `9000a004` (differs from 8-bit).
+- **Blended first draw**: draws.rs writes ISPA | bit 25 at state0 + 8 (10 first-draw captures).
+- **capfmt 10-bit targets**: A2B10G10R10 / A2R10G10B10 differ from each other exactly as RGBA8 / BGRA8 (selects,
+  +0x10 0x100, 0xec word bit 18); format field 0x07, 0xec word bits 9-12 0xe00 (RGBA8 0xc00, R32F 0x1200).
+  `mtlstate::target10_from_metal`, `blend_for_target10` (off, mask 0, premul over on c0). build.rs has no 10-bit
+  target: the words are recorded, not built.
+Accepted (`blend_for_attachment`, c0 of a one-target pass): (SA,1-SA,One,1-SA), (SrcColor,1-SrcColor,One,Zero),
+(DstAlpha,Zero,One,Zero), premul on RGBA8/BGRA8/RGBA16F, R32F mask R or 15 without blend or One/One add.
+Refused: any of these on c1/c2 (home screen: R32F add on c2, RGBA16F premul on c1 of a 3-target pass; captured on c0
+only), erase (DMA form not built by draws.rs), uncaptured tuples. Tests: smelt-cmd tests/capst.rs (skips without PVRSP).

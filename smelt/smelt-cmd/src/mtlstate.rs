@@ -95,3 +95,110 @@ fn rect_in(x: u32, y: u32, w: u32, h: u32, tw: u32, th: u32, what: &str) -> Resu
     }
     Ok(Rect { x, y, w, h })
 }
+
+/// What a blended (or partially masked) attachment needs from the draw side once the vendor compiler has built the
+/// fragment program: ISPA bit 25 and nothing else in the state (capst 2026-12-18, DRAWS-NOTES): the blend equation
+/// and the write mask live in the compiled program (the factor and mask captures differ only in USC code words).
+/// `Blend::PremulOver` is the 8-bit form of this; `Blend::Programmed` names the other captured cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttBlend {
+    /// As `blend_from_metal` (off, premultiplied over, write mask 0).
+    Plain(Blend),
+    /// ISPA bit 25 set; fragment PDS words as the compiled program asks (8-bit targets: the colour DMA to ao 2 and
+    /// DOUTU hi 0, as `Blend::PremulOver`; R32F: unchanged from the unblended form, 90000001 in all four e_* runs).
+    Programmed,
+}
+
+/// Metal blend factors (MTLBlendFactor): Zero 0, One 1, SourceColor 2, OneMinusSourceColor 3, SourceAlpha 4,
+/// OneMinusSourceAlpha 5, DestinationAlpha 8.
+const CAPTURED_8BIT: [(u32, u32, u32, u32); 4] = [
+    (1, 5, 1, 5), // premultiplied over (cap6/cap19, capst d_b3_first)
+    (4, 5, 1, 5), // straight over (capst d_b1_first)
+    (2, 3, 1, 0), // SrcColor / 1-SrcColor, alpha One / Zero (capst f_bgra8_b4)
+    (8, 0, 1, 0), // DstAlpha / Zero, alpha One / Zero (capst f_bgra8_b5)
+];
+
+/// Blend state of colour attachment `slot` (0 = c0) with its format, from the capst captures. Accepted: everything
+/// `blend_from_metal` accepts; on c0 of a one-target pass: the four captured factor tuples above on RGBA8/BGRA8 (add,
+/// mask 15), premultiplied over on RGBA16F (g_f16_pm50/pm25), R32F with write mask R (Metal 8) without blending or
+/// with additive One/One rgb (e_r32f_m1, m1add, m1add2, capfmt r32f_add with mask 15; R32F has no alpha, so with mask R the alpha factors write
+/// nothing). Refused with the reason: other factor tuples (not captured), erase (Zero, 1-SA): the compiled program
+/// reads only colour alpha (1-word DMA from colour + 0xc to ao 1, f_bgra8_b7), a DMA form draws.rs does not build;
+/// any of these on c1/c2 (captured on c0 of a one-target pass only; the home screen has R32F on c2 and RGBA16F
+/// premul on c1 of a 3-target pass).
+pub fn blend_for_attachment(b: &MtlBlend, fmt: crate::passes::AttFormat, slot: usize) -> Result<AttBlend, String> {
+    use crate::passes::AttFormat::*;
+    let eight = matches!(fmt, Rgba8 | Bgra8);
+    if let Ok(p) = blend_from_metal(b, eight) { return Ok(AttBlend::Plain(p)); }
+    let factors = (b.src_rgb, b.dst_rgb, b.src_a, b.dst_a);
+    let what = format!("c{slot} {fmt:?} blend {} factors {}/{} {}/{} ops {}/{} mask {:#x}", b.enabled as u32,
+                       b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.op_rgb, b.op_a, b.write_mask);
+    if slot != 0 {
+        return Err(format!("{what}: blending/partial masks captured on c0 of a one-target pass only (capst)"));
+    }
+    match fmt {
+        Rgba8 | Bgra8 if b.enabled && b.write_mask == 15 && (b.op_rgb, b.op_a) == (0, 0) => {
+            if factors == (0, 5, 0, 5) {
+                return Err(format!("{what}: erase: the compiled program reads colour alpha only (1-word DMA to ao 1, f_bgra8_b7), form not built by draws.rs"));
+            }
+            if CAPTURED_8BIT.contains(&factors) { return Ok(AttBlend::Programmed); }
+        }
+        Rgba16f if b.enabled && b.write_mask == 15 && factors == (1, 5, 1, 5) && (b.op_rgb, b.op_a) == (0, 0) => {
+            return Ok(AttBlend::Programmed);
+        }
+        // mask R (capst e_r32f_m1/m1add/m1add2) or 15 (capfmt r32f_add: One/One both, blended draw 2 ISPA 022e0f00):
+        // R32F has one channel, so the two masks write the same
+        R32f if (b.write_mask == 8 || b.write_mask == 15) && (!b.enabled || (b.src_rgb, b.dst_rgb, b.op_rgb) == (1, 1, 0)) => {
+            return Ok(AttBlend::Programmed);
+        }
+        _ => {}
+    }
+    Err(format!("{what}: not captured"))
+}
+
+/// Metal texture pixel format (MTLPixelFormat) and view swizzle -> texstate format and the swizzle to build with.
+/// A8Unorm (1) is R8 with the view swizzle composed onto 0,0,0,r (capst a_a8_lin rebuilt word for word); RG8Unorm
+/// (30) has its own code (a_rg8_lin). Others by their captured name; everything else refused.
+pub fn texture_from_metal(pixel_format: u32, swizzle: &str) -> Result<(crate::texstate::Format, String), String> {
+    use crate::texstate::Format;
+    if swizzle.len() != 4 || !swizzle.chars().all(|c| "rgba01".contains(c)) { return Err(format!("swizzle {swizzle}")); }
+    let f = match pixel_format {
+        1 => return Ok((Format::R8, swizzle.chars().map(|c| match c { 'a' => 'r', 'r' | 'g' | 'b' => '0', x => x }).collect())),
+        10 => Format::R8, 30 => Format::Rg8, 55 => Format::R32f, 70 => Format::Rgba8, 80 => Format::Bgra8,
+        115 => Format::Rgba16f,
+        p => return Err(format!("Metal pixel format {p} not captured")),
+    };
+    Ok((f, swizzle.to_string()))
+}
+
+/// 10-bit colour targets (capfmt 2026-12-18, 4 runs each: clear, 2 opaque draws, premul over onto clear and onto a
+/// draw; all PASS). Measured words, next to the 8-bit ones they extend:
+/// - target image state +0 format field 0x07 (RGBA8/BGRA8 0x06, R32F 0x09), channel selects as RGBA8 (A2B10G10R10)
+///   or swapped as BGRA8 (A2R10G10B10), +0x10 0x100 for the swapped one as for BGRA8;
+/// - 0xec00000004 word 0x8a040e00 / 0x8a000e00 (RGBA8 0x8a040c00, BGRA8 0x8a000c00, R32F 0x8a001200: bits 9-12 take
+///   0xc00/0xe00/0x1200, bit 18 = R first).
+/// The single-target builder (build.rs) has no 10-bit target yet: these words are for it; a pass is not built here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tgt10 { pub image_state0_low: u32, pub image_state_10: u32, pub ec_word: u32 }
+
+/// Metal RGB10A2Unorm (90) = Vulkan A2B10G10R10, BGR10A2Unorm (94) = A2R10G10B10. Others refused.
+pub fn target10_from_metal(pixel_format: u32) -> Result<Tgt10, String> {
+    match pixel_format {
+        90 => Ok(Tgt10 { image_state0_low: 0x0007_0299, image_state_10: 0, ec_word: 0x8a04_0e00 }),
+        94 => Ok(Tgt10 { image_state0_low: 0x0007_2219, image_state_10: 0x100, ec_word: 0x8a00_0e00 }),
+        p => Err(format!("Metal pixel format {p}: not a captured 10-bit target")),
+    }
+}
+
+/// Blend on a 10-bit c0 target: off, write mask 0, or premultiplied over (One, 1-SA, add, mask 15: capfmt pmclr and
+/// pmdraw, ISPA bit 25 on the blended draw). The fragment PDS of the blended draw differs from the 8-bit form
+/// (pmclr: colour DMA 9000a004, 8-bit 90004004), so it must come from the compiled program (`Programmed`).
+/// Other factors, partial masks and c1/c2 are refused (not captured).
+pub fn blend_for_target10(b: &MtlBlend, slot: usize) -> Result<AttBlend, String> {
+    if b.write_mask == 0 { return Ok(AttBlend::Plain(Blend::NoWrite)); }
+    if slot != 0 { return Err(format!("10-bit target on c{slot}: captured as c0 of a one-target pass only (capfmt)")); }
+    if b.write_mask != 15 { return Err(format!("10-bit target write mask {:#x}: not captured", b.write_mask)); }
+    if !b.enabled { return Ok(AttBlend::Plain(Blend::Off)); }
+    if (b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.op_rgb, b.op_a) == (1, 5, 1, 5, 0, 0) { return Ok(AttBlend::Programmed); }
+    Err(format!("10-bit target blend {}/{} {}/{}: not captured", b.src_rgb, b.dst_rgb, b.src_a, b.dst_a))
+}

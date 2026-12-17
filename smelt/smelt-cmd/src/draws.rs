@@ -228,8 +228,8 @@ fn block_in(s: &mut Vec<u32>, pads: &mut Vec<usize>, w: &[u32], unit: usize) {
     s.extend_from_slice(w);
 }
 
-/// Several pipelines, vertex buffers and many draws (DRAWS-NOTES 8, rules 11-15). Draw 0 must not blend
-/// (its state is the caller's full state), and a pipeline change cannot come with a viewport change (not seen).
+/// Several pipelines, vertex buffers and many draws (DRAWS-NOTES 8, rules 11-15). Draw 0 may blend (ISPA bit 25
+/// over the caller's full state, capst), and a pipeline change cannot come with a viewport change (not seen).
 pub fn layout_ext(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs) -> DrawsOut {
     layout_frag(draws, ext, pipes, p, &[])
 }
@@ -623,7 +623,12 @@ pub fn layout_prog_opt(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Pr
         let newpipe = prev.is_some_and(|q| q != pi);
         let blendch = prev.is_some_and(|q| q.blend != pi.blend);
         let header = if k == 0 {
-            assert!(!pi.blend, "draw 0 with blending: full state not modelled");
+            if pi.blend {
+                // draw 0 blended: its full state's ISPA (consts + 0x118 = state0 + 8) gets bit 25; the fragment
+                // block above already has the blend form [meas capst d_b1/d_b3_first, e_*, f_*, g_*: 10 first-draw
+                // captures, ISPA 022e0f00, the rest of the draw state as unblended]
+                o.objects.push((st + 8, vec![ISPA | 1 << 25]));
+            }
             HEADER_FULL
         } else if blendch {
             HEADER_PIPE_BLEND
@@ -820,6 +825,16 @@ mod tests {
         assert_eq!(o.term, 0x80_0037_5190);
         assert_eq!(o.objects.iter().find(|x| x.0 == o.term).unwrap().1[5], 0x11);
         assert_eq!((o.render_off, o.bg_off, o.eot_off), (0x1f070, 0x1f080, 0x1f090));
+    }
+    #[test]
+    fn blended_first_draw() {
+        // capst d_b3_first: ISPA 022e0f00 at 0x8000375118 (state0 + 8), colour DMA 90004004 (ao 2)
+        let d = DrawIn { push: [0; 7], colour: [0; 4], count: 3, first: 0, index: None, scissor: None, viewport: None, vertex_offset: 0 };
+        let p = Programs::vendor32();
+        let pipe = Pipe { blend: true, ..Pipe::of(&p) };
+        let o = layout_ext(&[d], &[DrawExt { pipe: 0, bindings: vec![], new_push: true }], &[pipe], &p);
+        assert_eq!(o.state0.0 + 8, 0x80_0037_5118);
+        assert!(o.objects.iter().any(|x| x.0 == o.state0.0 + 8 && x.1 == [0x022e_0f00]));
     }
 }
 

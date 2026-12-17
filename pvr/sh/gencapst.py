@@ -2,8 +2,8 @@
 """Capture batch capst (prepared 2026-12-18, NOT run): draw/pass state smelt-cmd mtlstate.rs refuses (DRAWS-NOTES
 2026-12-18) plus first-milestone needs. captri19 (rg8 texture + blend 7 erase added for this batch), va mode.
 Each job varies one thing against its group's base. Groups:
-  a  A8 (R8 + swizzle 000r) and RG8 sampled textures, linear and optimal (16x16 grad, check=1)
-  b  optimal BGRA8 and RGBA16F textures at 8, 16, 32 (grad, check=1)
+  a  A8 (R8 + swizzle 000r) and RG8 sampled textures, linear and optimal (16x16 grad, check=tex)
+  b  optimal BGRA8 and RGBA16F textures at 8, 16, 32 (grad, check=tex)
   c  colour 0 loadOp LOAD vs CLEAR at 32x32, 64x48, 780x1740 (whole-target draw)
   d  blending on the first draw of a pass (blend 3 / 1 alone, blend 3 on draw 2 as reference)
   e  R32F target: mask RGBA, mask R, mask R + additive (One/One), mask R + additive over a first opaque draw
@@ -43,11 +43,11 @@ J = []  # (name, args, frag, prediction)
 
 for fmt, rd in (('a8', lambda t: wd([0, 0, 0, t & 255])), ('rg8', lambda t: (t & 0xffff) | 0xff000000)):
     for til in ('linear', 'optimal'):
-        J.append(('a_%s_%s' % (fmt, til[:3]), 'tex=1 texfmt=%s textiling=%s texw=16 texh=16 pattern=grad check=1 size=16 pos=2' % (fmt, til),
+        J.append(('a_%s_%s' % (fmt, til[:3]), 'tex=1 texfmt=%s textiling=%s texw=16 texh=16 pattern=grad check=tex size=16 pos=2' % (fmt, til),
                   TEXF(16, 16), 'all pixels texel(x,y); (8,8)=0x%08x (0,0)=0x%08x' % (rd(grad(8, 8)), rd(grad(0, 0)))))
 for fmt in ('bgra8', 'rgba16f'):
     for n in (8, 16, 32):
-        J.append(('b_%s_%d' % (fmt, n), 'tex=1 texfmt=%s texw=%d texh=%d pattern=grad check=1 size=%d pos=2%s' % (fmt, n, n, n, ' tol=1' if fmt == 'rgba16f' else ''),
+        J.append(('b_%s_%d' % (fmt, n), 'tex=1 texfmt=%s texw=%d texh=%d pattern=grad check=tex size=%d pos=2%s' % (fmt, n, n, n, ' tol=1' if fmt == 'rgba16f' else ''),
                   TEXF(n, n), 'all pixels texel(x,y) as R,G,B,A; (%d,%d)=0x%08x%s' % (n // 2, n // 2, grad(n // 2, n // 2), ' (+-1)' if fmt == 'rgba16f' else '')))
 for w, h in ((32, 32), (64, 48), (780, 1740)):
     for lo in ('clr', 'ld'):

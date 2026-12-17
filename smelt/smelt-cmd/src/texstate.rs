@@ -4,31 +4,33 @@
 
 /// Image formats with a captured hardware code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format { Rgba8, Bgra8, R8, Rgba16f, R32f, Astc4x4 }
+pub enum Format { Rgba8, Bgra8, R8, Rg8, Rgba16f, R32f, Astc4x4 }
 
 impl Format {
     /// Look a format up by name; uncaptured names are refused with the name in the error.
     pub fn by_name(n: &str) -> Result<Format, String> {
         Ok(match n {
-            "rgba8" => Format::Rgba8, "bgra8" => Format::Bgra8, "r8" => Format::R8,
+            "rgba8" => Format::Rgba8, "bgra8" => Format::Bgra8, "r8" => Format::R8, "rg8" => Format::Rg8,
             "rgba16f" => Format::Rgba16f, "r32f" => Format::R32f, "astc" | "astc4x4" => Format::Astc4x4,
             _ => return Err(format!("texture format {n} not captured")),
         })
     }
-    /// (hardware code, channel map, word 4, word 7)
+    /// (format field at +0 bits 15-26, channel map, word 4, word 7). Bit 15 was 0 for every format before RG8.
     fn spec(self) -> (u32, [u32; 4], u32, u32) {
         match self {
-            Format::Rgba8 => (0x06, [0, 1, 2, 3], 0, 0),
-            Format::Bgra8 => (0x06, [2, 1, 0, 3], 0x100, 0),
+            Format::Rgba8 => (0x0c, [0, 1, 2, 3], 0, 0),
+            Format::Bgra8 => (0x0c, [2, 1, 0, 3], 0x100, 0),
             Format::R8 => (0x00, [0, 5, 5, 4], 0x100, 0),
-            Format::Rgba16f => (0x0e, [0, 1, 2, 3], 0, 0),
-            Format::R32f => (0x09, [0, 5, 5, 4], 0x100, 0),
-            Format::Astc4x4 => (0x31, [0, 1, 2, 3], 0, 0x10000),
+            // capst a_rg8_lin / a_rg8_opt (2026-12-18): format field (bits 15+) 7: bit 15 set, so the field starts at bit 15, not 16 (earlier codes all even); R,G,0,1, +0x10 = 0x200 (both entries agree)
+            Format::Rg8 => (0x07, [0, 1, 5, 4], 0x200, 0),
+            Format::Rgba16f => (0x1c, [0, 1, 2, 3], 0, 0),
+            Format::R32f => (0x12, [0, 5, 5, 4], 0x100, 0),
+            Format::Astc4x4 => (0x62, [0, 1, 2, 3], 0, 0x10000),
         }
     }
     /// Bytes per texel of the uncompressed formats.
     pub fn bpp(self) -> Option<u32> {
-        match self { Format::Rgba8 | Format::Bgra8 | Format::R32f => Some(4), Format::R8 => Some(1),
+        match self { Format::Rgba8 | Format::Bgra8 | Format::R32f => Some(4), Format::R8 => Some(1), Format::Rg8 => Some(2),
                      Format::Rgba16f => Some(8), Format::Astc4x4 => None }
     }
 }
@@ -51,15 +53,17 @@ pub fn swizzle(f: Format, swz: &str) -> Result<u32, String> {
 pub const MAX_ROW_TEXELS: u32 = 1 << 18;
 
 /// Image entry. `pitch` Some(bytes) = linear image with that row pitch; None = optimal (twiddled). The optimal form
-/// for uncompressed images of 8x8 and more is not decoded and refused.
+/// for uncompressed images of 8x8 and more is not decoded and refused: its +8/+0xc hold no VA (+8 = 0x10000000 in all
+/// 8 capst/cap6 texture entries whatever the allocation; +0xc 0x40002000 or 0x4000a000, 2 values; the 32x32 attachment
+/// entries have +8 = 0 / 0x20000000), so where the texels are is not known (DRAWS-NOTES 2026-12-18 capst).
 pub fn sampled_image(w: u32, h: u32, va: u64, f: Format, swz: &str, pitch: Option<u32>) -> Result<[u32; 8], String> {
     if w == 0 || h == 0 || w > 8192 || h > 8192 { return Err(format!("image size {w}x{h}")); }
     if va >> 40 != 0 { return Err(format!("image va {va:#x} above 40 bits")); }
     let (code, _, w4, w7) = f.spec();
-    let w0 = ((w - 1) & 31) << 27 | code << 16 | swizzle(f, swz)? << 3 | if pitch.is_some() { 4 } else { 1 };
+    let w0 = ((w - 1) & 31) << 27 | code << 15 | swizzle(f, swz)? << 3 | if pitch.is_some() { 4 } else { 1 };
     let w1 = (w - 1) >> 5 | (h - 1) << 10;
     let stride = match pitch {
-        None if f != Format::Astc4x4 && w >= 8 && h >= 8 => return Err("optimal image of 8x8 or more: form not decoded".into()),
+        None if f != Format::Astc4x4 && w >= 8 && h >= 8 => return Err("optimal image of 8x8 or more: entry holds no VA (+8 0x10000000), +0xc 2 values; form not decoded".into()),
         None => 0,
         Some(p) => {
             let bpp = f.bpp().ok_or("linear compressed image not captured")?;

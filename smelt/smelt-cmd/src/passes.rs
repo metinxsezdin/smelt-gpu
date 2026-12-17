@@ -428,6 +428,13 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
     -> Result<crate::Built, Error> {
     let lay = tile_layout(atts)?;
     if atts.len() == 1 && lay.words == 1 {
+        if atts[0].load == LoadOp::Load {
+            // capst c_ld_* vs c_clr_* (32x32, 64x48, 780x1740): the same 18 words differ at every size (clear value ->
+            // 04001100 marker, second DMA word | 4, target image entry copied to target state + 0x40, and the
+            // background USC program at U_BG: 10 words of vendor code instead of the 5-word clear program, which
+            // fixed::NEEDED does not cover). crate::build has no LOAD form: it would clear.
+            return Err(refuse("single-attachment LOAD pass: the 10-word reload background program is vendor code not in fixed::NEEDED (capst c_ld_*)"));
+        }
         return crate::build(d, geom, sync);
     }
     let (w, h) = (d.target.width, d.target.height);
