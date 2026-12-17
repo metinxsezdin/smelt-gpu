@@ -19,6 +19,16 @@ def chain(n):
         b += f"vec4 s{i} = textureLod(s, vec2({u:.6f}, {v:.6f}) + s{i - 1}.xy * 0.05, 0.0); sum = s{i} * {w[i]:.6f} + sum; "
     run(f"chain{n}", b + "o = sum; o1 = vec4(0.25);", [sum(w[i] * T[i][k] for i in range(n)) for k in range(4)])
 chain(3); chain(6)
+def chainu(n):  # batch chain2: dependency factor from the push constant p.c.y (captri default push (1,0,0,1): 0)
+    w = [(i + 1) / (n * (n + 1) / 2) for i in range(n)]
+    b = R.smp(0) + f"vec4 sum = s0 * {w[0]:.6f}; "
+    for i in range(1, n):
+        u, v = ((TEX[i % len(TEX)][0] + .5) / 4, (TEX[i % len(TEX)][1] + .5) / 4)
+        b += f"vec4 s{i} = textureLod(s, vec2({u:.6f}, {v:.6f}) + s{i - 1}.xy * p.c.y, 0.0); sum = s{i} * {w[i]:.6f} + sum; "
+    S2.append(dict(name=f"chainu{n}", frag=G.HEAD + G.PC + G.VIN + G.OUT + "void main() { " + b + "o = sum; }\n",
+                   expect=G.W([sum(w[i] * T[i % len(TEX)][k] for i in range(n)) for k in range(4)])))
+S2 = []; chainu(6); chainu(13)
+if os.environ.get("CHAIN2"): S = S2
 def main(out):
     g = paths.glslc(); bad = 0
     d0 = f"{out}/run"; shutil.rmtree(d0, ignore_errors=True); os.makedirs(d0 + "/push/tex")
@@ -31,7 +41,7 @@ def main(out):
             open(f"{d}/{fn}", "w").write(txt)
             r = subprocess.run([g, "--target-env=vulkan1.1", "-fshader-stage=" + st, f"{d}/{fn}", "-o", f"{d}/{fn}.spv"], capture_output=True, text=True)
             if r.returncode: print("COMPILE FAIL", s["name"], r.stderr[:300]); bad += 1
-        J.append(f"{s['name']} va {G.G4} format=bgra8 natt=2 attfmts=rgba16f expect=0x{s['expect']:08x} tol=2 dir=tex/{s['name']}")
+        J.append(f"{s['name']} va {G.G4} format=bgra8{"" if os.environ.get("CHAIN2") else " natt=2 attfmts=rgba16f"} expect=0x{s['expect']:08x} tol=2 dir=tex/{s['name']}")
     open(d0 + "/jobs.txt", "w").write("\n".join(J) + "\n")
     pj = json.dumps({s["name"]: f"0x{s['expect']:08x}" for s in S}); open(d0 + "/predictions.json", "w").write(pj)
     open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
