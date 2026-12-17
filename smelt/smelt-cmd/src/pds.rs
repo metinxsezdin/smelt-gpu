@@ -165,39 +165,154 @@ pub struct DmaProgram {
     pub usc: Option<(u64, u32)>,
 }
 
+/// Validate a vertex fetch binding/attribute list against measured PDS fetch rules (VERTEX-NOTES 10.3, 11.3;
+/// TARGET4-NOTES 14). Refuses unmeasured layouts by name.
+pub fn validate_fetch(bs: &[Binding], ats: &[Attr]) -> Result<(), String> {
+    if bs.is_empty() || bs.len() > 2 {
+        return Err(format!(
+            "{} vertex bindings: only 1 or 2 bindings were captured (VERTEX-NOTES 10.3, 11.3)",
+            bs.len()
+        ));
+    }
+    if ats.is_empty() {
+        return Err("vertex fetch with 0 attributes: use DOUTW/DOUTU without fetch".into());
+    }
+    for (bi, b) in bs.iter().enumerate() {
+        if b.stride == 0 || b.stride % 4 != 0 {
+            return Err(format!(
+                "vertex binding {bi} stride {}: only non-zero 4-byte aligned strides were captured",
+                b.stride
+            ));
+        }
+        if b.size < b.stride {
+            return Err(format!(
+                "vertex binding {bi} size {} smaller than stride {}",
+                b.size, b.stride
+            ));
+        }
+        if !ats.iter().any(|a| a.binding == bi) {
+            return Err(format!(
+                "vertex binding {bi} has no attributes (unused binding was never captured)"
+            ));
+        }
+    }
+    let mut used_regs = 0u32;
+    for (ai, a) in ats.iter().enumerate() {
+        if a.binding >= bs.len() {
+            return Err(format!(
+                "vertex attr {ai} references binding {}, only {} bindings",
+                a.binding,
+                bs.len()
+            ));
+        }
+        let b = bs[a.binding];
+        if a.n == 0 || a.n > 8 {
+            return Err(format!(
+                "vertex attr {ai} word count {}: only 1..=8 measured",
+                a.n
+            ));
+        }
+        if a.ao + a.n > 32 {
+            return Err(format!(
+                "vertex attr {ai} registers R{}..R{}: R >= 32 not decoded",
+                a.ao,
+                a.ao + a.n
+            ));
+        }
+        let mask = ((1u32 << a.n) - 1) << a.ao;
+        if used_regs & mask != 0 {
+            return Err(format!(
+                "vertex attr {ai} registers R{}..R{} overlap an earlier attribute",
+                a.ao,
+                a.ao + a.n
+            ));
+        }
+        used_regs |= mask;
+        if a.off % 4 != 0 {
+            return Err(format!(
+                "vertex attr {ai} byte offset {}: only 4-byte aligned offsets were captured",
+                a.off
+            ));
+        }
+        let end = a
+            .off
+            .checked_add(4 * a.n as u64)
+            .ok_or_else(|| format!("vertex attr {ai} offset overflow"))?;
+        if end > b.stride as u64 {
+            return Err(format!(
+                "vertex attr {ai} bytes {}..{end} exceed binding {} stride {}",
+                a.off, a.binding, b.stride
+            ));
+        }
+        if b.addr.checked_add(a.off).is_none() {
+            return Err(format!("vertex attr {ai} address overflow"));
+        }
+    }
+    Ok(())
+}
+
 impl DmaProgram {
-    pub fn assemble(&self) -> (Vec<u32>, Vec<u32>) {
+    pub fn try_assemble(&self) -> Result<(Vec<u32>, Vec<u32>), String> {
         let mut s = Slots::new(self.preload);
         let mut ops: Vec<Op> = Vec::new();
         if let Some((field, v)) = self.write {
+            if field > 127 {
+                return Err(format!("DOUTW ptemp field {field} > 127"));
+            }
             let c = s.put(&[v]);
+            if c > 127 {
+                return Err(format!("DOUTW word index {c} > 127"));
+            }
             ops.push(Op::Dout { dst: Dst::W, src0: field, word: c as u8, end: false, cc: false });
         }
         if let Some((bs, ats)) = &self.fetch {
+            validate_fetch(bs, ats)?;
             let st: Vec<usize> = bs.iter().map(|b| s.put(&[b.stride])).collect();
+            let total_fetches = ats.len();
+            let mut emitted = 0usize;
             for (bi, b) in bs.iter().enumerate() {
+                if st[bi] > 127 {
+                    return Err(format!("vertex fetch stride word {} > 127", st[bi]));
+                }
                 let dq = s.put(&[b.addr as u32, (b.addr >> 32) as u32]) / 2;
                 s.put(&[b.size, 0]);
-                for (k, at) in ats.iter().enumerate().filter(|(_, a)| a.binding == bi) {
+                for at in ats.iter().filter(|a| a.binding == bi) {
                     let mut bq = dq;
                     if at.off != 0 {
                         let a = b.addr + at.off;
                         bq = s.put(&[a as u32, (a >> 32) as u32]) / 2;
                     }
-                    let c = dma_ctrl(at.ao, at.n, k == ats.len() - 1) & !(1 << 28);
+                    emitted += 1;
+                    let c = dma_ctrl(at.ao, at.n, emitted == total_fetches) & !(1 << 28);
                     let cq = s.put(&[c, (dq as u32) << 1 | 1]) / 2;
-                    ops.push(Op::Fetch { stride_word: st[bi] as u8, base: bq as u8, ctrl: cq as u8, inst: b.inst });
+                    if bq > 15 || cq > 15 {
+                        return Err(format!(
+                            "vertex fetch 64-bit register index overflow (base q{bq}, ctrl q{cq}; 4-bit field)"
+                        ));
+                    }
+                    ops.push(Op::Fetch {
+                        stride_word: st[bi] as u8,
+                        base: bq as u8,
+                        ctrl: cq as u8,
+                        inst: b.inst,
+                    });
                 }
             }
         }
         for (i, &(addr, ao, n)) in self.dmas.iter().enumerate() {
             let a = s.put(&[addr as u32, (addr >> 32) as u32]);
             let c = s.put(&[dma_ctrl(ao, n, i == self.dmas.len() - 1)]);
+            if a / 2 > 127 || c > 127 {
+                return Err(format!("DOUTD operand index overflow (q{}, word {c})", a / 2));
+            }
             ops.push(Op::Dout { dst: Dst::D, src0: (a / 2) as u8, word: c as u8, end: false, cc: false });
         }
         if let Some((usc, hi)) = self.usc {
             let u = s.put(&[usc_exe(usc), hi]);
             let c = s.put(&[0]);
+            if u / 2 > 127 || c > 127 {
+                return Err(format!("DOUTU operand index overflow (q{}, word {c})", u / 2));
+            }
             ops.push(Op::Dout { dst: Dst::U, src0: (u / 2) as u8, word: c as u8, end: false, cc: self.preload > 0 });
         }
         let n = ops.len();
@@ -205,8 +320,375 @@ impl DmaProgram {
             Op::Dout { dst, src0, word, cc, .. } => Op::Dout { dst, src0, word, cc, end: j == n - 1 }.encode(),
             o => o.encode(),
         }).collect();
-        (code, s.words())
+        Ok((code, s.words()))
     }
+
+    pub fn assemble(&self) -> (Vec<u32>, Vec<u32>) {
+        self.try_assemble().expect("DmaProgram::assemble")
+    }
+}
+
+/// Measured raw vertex attribute formats for PDS DMA fetch (no USC format conversion; TARGET4-NOTES 7, 10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrFormat {
+    F32,
+    F32x2,
+    F32x3,
+    F32x4,
+    F16x2,
+    F16x4,
+    /// Any format requiring USC 0x4a conversion (e.g. unorm8, snorm8, uint, rg16Unorm) or not captured.
+    Unmeasured(&'static str),
+}
+
+impl AttrFormat {
+    pub fn words(self) -> Result<u32, String> {
+        match self {
+            Self::F32 | Self::F16x2 => Ok(1),
+            Self::F32x2 | Self::F16x4 => Ok(2),
+            Self::F32x3 => Ok(3),
+            Self::F32x4 => Ok(4),
+            Self::Unmeasured(name) => Err(format!(
+                "vertex attribute format {name}: requires USC conversion or was never captured"
+            )),
+        }
+    }
+
+    pub fn is_half(self) -> bool {
+        matches!(self, Self::F16x2 | Self::F16x4)
+    }
+}
+
+/// One attribute required by the compiled vertex shader (mirrors `compiler::vertex::AttrBinding`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexAttrReq {
+    /// User vertex attribute at Metal `location`, fetched into `R[ao .. ao + words]`.
+    Vertex { location: u32, ao: u32, words: u32, half: bool },
+    /// Driver-supplied `vertex_id` bit-mask at location 30 (float4, stride 16, [`vertex_mask_words`]).
+    VertexMask { ao: u32, words: u32 },
+    /// Per-instance attribute lowered from `instance_id * stride + offset` (`passes::instance_attr`).
+    Instance {
+        buffer_binding: u32,
+        stride: u32,
+        offset: u32,
+        half: bool,
+        ao: u32,
+        words: u32,
+        /// True when `instance_id` was masked to 16 bits (`first_instance + instance_count <= 65536`).
+        bit16_id: bool,
+    },
+}
+
+/// Pipeline vertex attribute descriptor entry (`MTLVertexAttributeDescriptor`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexAttrDesc {
+    pub location: u32,
+    pub buffer_index: u32,
+    pub offset: u64,
+    pub format: AttrFormat,
+}
+
+/// Pipeline vertex buffer layout (`MTLVertexBufferLayoutDescriptor`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexBufferLayout {
+    pub buffer_index: u32,
+    pub stride: u32,
+    /// Step rate (only 1 is measured for both per-vertex and per-instance).
+    pub step_rate: u32,
+    pub inst: bool,
+}
+
+/// One vertex/instance buffer bound for a draw (`addr` = buffer VA + bind offset, `size` = bytes from `addr` to end).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundVertexBuffer {
+    pub buffer_index: u32,
+    pub addr: u64,
+    pub size: u32,
+}
+
+/// Driver-allocated vertex mask buffer for location 30 ([`vertex_mask_words`]), stride 16, per-vertex rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaskBuffer {
+    pub addr: u64,
+    pub size: u32,
+}
+
+/// Vertex index range of the draw, used to validate buffer bounds and negative effective indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexIndexRange {
+    Direct { first_vertex: u32, vertex_count: u32 },
+    Indexed { min_index: i64, max_index: i64 },
+}
+
+/// Draw vertex and instance range for binding validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexDrawRange {
+    pub indices: VertexIndexRange,
+    pub first_instance: u32,
+    pub instance_count: u32,
+}
+
+/// Output of [`bind_vertex_attrs`]: PDS code, data, and VDM metadata for `DrawPds` / `DrawOpts::vs_data`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VertexFetchOut {
+    pub bindings: Vec<Binding>,
+    pub attrs: Vec<Attr>,
+    pub code_vs: Vec<u32>,
+    pub data_vs: Vec<u32>,
+    /// Total words of the vertex PDS block including the 4-word preload, padded to 4.
+    pub vs_words: usize,
+    /// `VDM word 23 bits 22+` = `ceil(max(ao + n) / 2)`.
+    pub vdm_w23_inputs: u32,
+}
+
+/// Driver-supplied vertex mask words for `location = 30` (`lower::vertex_mask(i)`), `count` vertices from 0
+/// (stride 16 bytes = 4 `f32` words per vertex: `x = !(i & 1)`, `y = !(i & 2)`, `z = 1 - x`, `w = 1 - y`).
+pub fn vertex_mask_words(count: u32) -> Vec<u32> {
+    let mut w = Vec::with_capacity(4 * count as usize);
+    for i in 0..count {
+        let x = if i & 1 == 0 { 1.0f32 } else { 0.0f32 };
+        let y = if i & 2 == 0 { 1.0f32 } else { 0.0f32 };
+        w.extend([x.to_bits(), y.to_bits(), (1.0f32 - x).to_bits(), (1.0f32 - y).to_bits()]);
+    }
+    w
+}
+
+/// Resolve compiled vertex attribute requirements ([`VertexAttrReq`]) against the pipeline descriptor, bound buffers,
+/// optional `vertex_id` mask buffer, and draw range into PDS fetch code/data. Refuses unmeasured shapes by name.
+pub fn bind_vertex_attrs(
+    reqs: &[VertexAttrReq],
+    attr_descs: &[VertexAttrDesc],
+    layouts: &[VertexBufferLayout],
+    bound: &[BoundVertexBuffer],
+    mask_buf: Option<MaskBuffer>,
+    range: VertexDrawRange,
+    vs_usc: u64,
+    vs_hi: u32,
+) -> Result<VertexFetchOut, String> {
+    if reqs.is_empty() {
+        return Err("vertex fetch with 0 attributes: use DOUTW/DOUTU without fetch".into());
+    }
+    if range.instance_count == 0 {
+        return Err("instanceCount == 0".into());
+    }
+    let max_vertex_index = match range.indices {
+        VertexIndexRange::Direct { first_vertex, vertex_count } => {
+            if vertex_count == 0 {
+                return Err("vertexCount == 0".into());
+            }
+            (first_vertex as u64)
+                .checked_add(vertex_count as u64 - 1)
+                .ok_or_else(|| "vertex index range overflow".to_string())?
+        }
+        VertexIndexRange::Indexed { min_index, max_index } => {
+            if min_index < 0 {
+                return Err(format!("negative effective vertex index {min_index}"));
+            }
+            if min_index > max_index {
+                return Err(format!("empty indexed vertex range {min_index}..={max_index}"));
+            }
+            max_index as u64
+        }
+    };
+    for (i, d) in attr_descs.iter().enumerate() {
+        if attr_descs[..i].iter().any(|x| x.location == d.location) {
+            return Err(format!("duplicate vertex attribute descriptor for location {}", d.location));
+        }
+    }
+    for (i, l) in layouts.iter().enumerate() {
+        if layouts[..i].iter().any(|x| x.buffer_index == l.buffer_index) {
+            return Err(format!("duplicate vertex buffer layout for binding {}", l.buffer_index));
+        }
+    }
+    for (i, b) in bound.iter().enumerate() {
+        if bound[..i].iter().any(|x| x.buffer_index == b.buffer_index) {
+            return Err(format!("duplicate bound vertex buffer at index {}", b.buffer_index));
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum BindKey {
+        User(u32),
+        Mask,
+        Instance(u32),
+    }
+
+    struct ResolvedAttr {
+        key: BindKey,
+        binding: Binding,
+        off: u64,
+        ao: u32,
+        n: u32,
+    }
+
+    let mut resolved = Vec::with_capacity(reqs.len());
+    for req in reqs {
+        match *req {
+            VertexAttrReq::Vertex { location, ao, words, half } => {
+                let desc = attr_descs
+                    .iter()
+                    .find(|d| d.location == location)
+                    .ok_or_else(|| format!("vertex attribute location {location} missing from vertex descriptor"))?;
+                let layout = layouts
+                    .iter()
+                    .find(|l| l.buffer_index == desc.buffer_index)
+                    .ok_or_else(|| format!("vertex buffer layout for binding {} is missing", desc.buffer_index))?;
+                if layout.step_rate == 0 {
+                    return Err(format!(
+                        "vertex binding {} step rate 0 (constant) was never captured",
+                        desc.buffer_index
+                    ));
+                }
+                if layout.step_rate != 1 {
+                    return Err(format!(
+                        "vertex binding {} step rate {} != 1 was never captured",
+                        desc.buffer_index, layout.step_rate
+                    ));
+                }
+                let fmt_words = desc.format.words()?;
+                if desc.format.is_half() != half {
+                    return Err(format!(
+                        "vertex attribute location {location} format half={} does not match shader half={half}",
+                        desc.format.is_half()
+                    ));
+                }
+                if words == 0 || words > fmt_words {
+                    return Err(format!(
+                        "vertex attribute location {location} wants {words} words, format provides {fmt_words}"
+                    ));
+                }
+                let buf = bound
+                    .iter()
+                    .find(|b| b.buffer_index == desc.buffer_index)
+                    .ok_or_else(|| format!("vertex buffer {} is not bound", desc.buffer_index))?;
+                resolved.push(ResolvedAttr {
+                    key: BindKey::User(desc.buffer_index),
+                    binding: Binding { stride: layout.stride, addr: buf.addr, size: buf.size, inst: layout.inst },
+                    off: desc.offset,
+                    ao,
+                    n: words,
+                });
+            }
+            VertexAttrReq::VertexMask { ao, words } => {
+                if words != 4 {
+                    return Err(format!("vertex_id mask attribute wants {words} words, expected 4"));
+                }
+                let mb = mask_buf.ok_or_else(|| {
+                    "vertex_id mask attribute (location 30) requires a mask buffer".to_string()
+                })?;
+                resolved.push(ResolvedAttr {
+                    key: BindKey::Mask,
+                    binding: Binding { stride: 16, addr: mb.addr, size: mb.size, inst: false },
+                    off: 0,
+                    ao,
+                    n: 4,
+                });
+            }
+            VertexAttrReq::Instance { buffer_binding, stride, offset, half, ao, words, bit16_id } => {
+                let inst_end = (range.first_instance as u64) + (range.instance_count as u64);
+                if bit16_id && inst_end > 65536 {
+                    return Err(format!(
+                        "16-bit instance_id with baseInstance ({}) + instanceCount ({}) = {inst_end} > 65536",
+                        range.first_instance, range.instance_count
+                    ));
+                }
+                let max_words = if half { 2 } else { 4 };
+                if words == 0 || words > max_words {
+                    return Err(format!(
+                        "instance attribute (binding {buffer_binding} half={half}) wants {words} words, expected 1..={max_words}"
+                    ));
+                }
+                if layouts.iter().any(|l| l.buffer_index == buffer_binding) {
+                    return Err(format!(
+                        "buffer binding {buffer_binding} used by both vertex descriptor layout and per-instance load"
+                    ));
+                }
+                let buf = bound
+                    .iter()
+                    .find(|b| b.buffer_index == buffer_binding)
+                    .ok_or_else(|| format!("instance buffer binding {buffer_binding} is not bound"))?;
+                resolved.push(ResolvedAttr {
+                    key: BindKey::Instance(buffer_binding),
+                    binding: Binding { stride, addr: buf.addr, size: buf.size, inst: true },
+                    off: offset as u64,
+                    ao,
+                    n: words,
+                });
+            }
+        }
+    }
+
+    resolved.sort_by_key(|r| (r.key, r.ao));
+    let mut keys: Vec<BindKey> = Vec::new();
+    let mut bindings: Vec<Binding> = Vec::new();
+    let mut attrs: Vec<Attr> = Vec::new();
+    for r in resolved {
+        let bi = match keys.iter().position(|&k| k == r.key) {
+            Some(i) => i,
+            None => {
+                keys.push(r.key);
+                bindings.push(r.binding);
+                bindings.len() - 1
+            }
+        };
+        attrs.push(Attr { binding: bi, off: r.off, ao: r.ao, n: r.n });
+    }
+    if bindings.len() > 2 {
+        return Err(format!(
+            "{} vertex bindings: only 1 or 2 bindings were captured (VERTEX-NOTES 10.3, 11.3)",
+            bindings.len()
+        ));
+    }
+
+    for (bi, b) in bindings.iter().enumerate() {
+        if b.inst {
+            if range.first_instance != 0 {
+                return Err(format!(
+                    "firstInstance {} != 0 with instanced vertex fetch was never captured (v13 used 0)",
+                    range.first_instance
+                ));
+            }
+            let needed = (range.first_instance as u64 + range.instance_count as u64)
+                .checked_mul(b.stride as u64)
+                .ok_or_else(|| format!("instance binding {bi} byte span overflow"))?;
+            if (b.size as u64) < needed {
+                return Err(format!(
+                    "instance binding {bi} size {} smaller than {needed} needed for {} instances * stride {}",
+                    b.size, range.instance_count, b.stride
+                ));
+            }
+        } else {
+            let needed = (max_vertex_index + 1)
+                .checked_mul(b.stride as u64)
+                .ok_or_else(|| format!("vertex binding {bi} byte span overflow"))?;
+            if (b.size as u64) < needed {
+                return Err(format!(
+                    "vertex binding {bi} size {} smaller than {needed} needed for vertex index {max_vertex_index} * stride {}",
+                    b.size, b.stride
+                ));
+            }
+        }
+    }
+
+    validate_fetch(&bindings, &attrs)?;
+    let (code_vs, data_vs) = DmaProgram {
+        preload: VS_PRELOAD,
+        write: None,
+        fetch: Some((bindings.clone(), attrs.clone())),
+        dmas: vec![],
+        usc: Some((vs_usc, vs_hi)),
+    }
+    .try_assemble()?;
+    if 4 * code_vs.len() as u32 > SH_CODE - VS_CODE {
+        return Err(format!(
+            "vertex PDS code {} words exceeds {:#x} bytes before SH_CODE",
+            code_vs.len(),
+            SH_CODE - VS_CODE
+        ));
+    }
+    let vs_words = r4(data_vs.len() + VS_PRELOAD);
+    let vdm_w23_inputs = attrs.iter().map(|a| a.ao + a.n).max().unwrap_or(0).div_ceil(2);
+    Ok(VertexFetchOut { bindings, attrs, code_vs, data_vs, vs_words, vdm_w23_inputs })
 }
 
 fn r4(n: usize) -> usize {
@@ -253,7 +735,7 @@ pub struct DrawOut {
     pub sh_words: usize,
 }
 
-pub fn draw(f: &DrawPds) -> DrawOut {
+pub fn try_draw(f: &DrawPds) -> Result<DrawOut, String> {
     let vs = DmaProgram {
         preload: VS_PRELOAD,
         write: if f.vb.is_some() { None } else { Some((0x60, 0x8000_0001)) },
@@ -261,16 +743,16 @@ pub fn draw(f: &DrawPds) -> DrawOut {
         dmas: vec![],
         usc: Some((f.vs_usc, f.vs_hi)),
     };
-    let (code_vs, vs_data) = vs.assemble();
+    let (code_vs, vs_data) = vs.try_assemble()?;
     let mut blocks: Vec<(&'static str, Vec<u32>, usize)> = vec![("vs", vs_data.clone(), r4(vs_data.len() + VS_PRELOAD))];
     let mut code_fs = None;
     if let Some(d) = &f.fs_dmas {
-        let (c, data) = DmaProgram { dmas: d.clone(), usc: f.fs_usc, ..Default::default() }.assemble();
+        let (c, data) = DmaProgram { dmas: d.clone(), usc: f.fs_usc, ..Default::default() }.try_assemble()?;
         let n = r4(data.len());
         blocks.push(("fs", data, n));
         code_fs = Some(c);
     }
-    let (code_sh, sh_data) = DmaProgram { dmas: f.sh_dmas.clone(), usc: f.sh_usc.map(|u| (u, 0)), ..Default::default() }.assemble();
+    let (code_sh, sh_data) = DmaProgram { dmas: f.sh_dmas.clone(), usc: f.sh_usc.map(|u| (u, 0)), ..Default::default() }.try_assemble()?;
     let sh_words = r4(sh_data.len());
     blocks.push(("sh", sh_data, sh_words));
     blocks.push(("render", vec![usc_exe(f.render_usc), 0, 0], 4));
@@ -284,7 +766,11 @@ pub fn draw(f: &DrawPds) -> DrawOut {
         area.extend(&ws);
         area.resize(area.len() + size - ws.len(), 0);
     }
-    DrawOut { code_vs, code_sh, code_fs, area, offsets, vs_words: r4(vs_data.len() + VS_PRELOAD), sh_words }
+    Ok(DrawOut { code_vs, code_sh, code_fs, area, offsets, vs_words: r4(vs_data.len() + VS_PRELOAD), sh_words })
+}
+
+pub fn draw(f: &DrawPds) -> DrawOut {
+    try_draw(f).expect("pds::draw")
 }
 
 // ---------------------------------------------------------------- fixed-shape programs
