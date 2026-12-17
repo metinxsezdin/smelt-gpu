@@ -370,3 +370,23 @@ Texture: one mip level (captri has no mip upload), so LOD = 0 and the LOD source
   real blur's; any whole captured program in git.
 - Files outside git: /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/{blur3,blurC,blurD,taps,chain3,cap20,cap23}
   (captures), .../local_only (vendor-derived test scripts: blur_emit.py, entry_emit.py, fin.py; never into git).
+
+## 8. Census of the refused samples, 2026-12-18 (offline; run1, census.py, binds where sampling is a fragment refusal)
+Attribution keyed on each pipeline's own fragment variant (any 27,538 / first 27,351, as census.py). Forms and counts
+only. "alone" = binds whose only refusal is sampling.
+| group (one texture unless said) | binds | alone | sample part | what is unmeasured |
+|---|---|---|---|---|
+| bias uniform, varying coord, result feeds a long ALU tail (about 90 ops, selects, half uniforms) | 16,295 | 16,251 | measured (4, fin) | the result as an ALU source with other values live (6: result registers); f16 loads |
+| 4-16 samples of one texture, computed coords, bias or explicit LOD, weighted sum | 7,240 | 6,057 | not (6.x blur readings only) | destination/result registers of several samples |
+| bias uniform, coordinate computed from uniforms | 2,476 | 2,431 | group yes (4: computed coord) | the coordinate ALU from buffer loads in this layout |
+| (h*s.abg, s.r) | 745 | 745 | yes (fin_rgb) | B = 3/2/1 in the channel 0-2 mul forms, alpha move C = 0 |
+| s.aaaa | 388 | 329 | yes | moves into even halves; alpha move C = 3 only seen (ISA-FRAG 8) |
+| (h*s.rrr, s.r) | 142 | 142 | yes (fin_a) | fin_a fan-out with B = 0, alpha move C = 0 |
+| (h*s.rgb, other) | 112 | 112 | yes | the other alpha term |
+| s.rgba to output, bias | 112 | 97 | cap23 b_u (other layout, slot 1) | the fin-layout program (slot 13) with consumer 0x08: not in one capture |
+| bias not a uniform word / other swizzles | 31 | 10 | | |
+Nothing implemented: every refused form needs a field value or group form not seen in a capture (C = 0 in the move
+collides with the temporary-read form of ISA-FRAG-NOTES 147; stitching cap23 b_u's tail onto the fin layout would join
+two harnesses). Batch captex2 prepared, not run (5 runs, fin layout, `fin_gen.py SP/captex2 x`, predictions sha256
+`7b53a7b6...`, README there): x_bgra, x_aaaa, x_rrr, x_id, x_vc (result x varying x uniform, for the 16,295 group).
+x_aaaa's picture cannot tell the channel (grad alpha = 1); its words can.

@@ -41,6 +41,14 @@ HDIOS = ("#version 450\n#extension GL_EXT_shader_16bit_storage : require\n#exten
          "layout(set = 0, binding = 4) uniform B2 { float bias; } u2;\nlayout(location = 0) in vec4 v0;\nlayout(location = 1) in vec4 v1;\n" + G.OUT)
 RUNSIOS = [("ios_a", "vec4 s = texture(t, v0.xy, u2.bias); float h = float(u1.h); o = vec4(h * s.aaa, s.a);", [ta[3] * HH] * 3 + [ta[3]]),
            ("ios_rgb", "vec4 s = texture(t, v0.xy, u2.bias); float h = float(u1.h); o = vec4(h * s.rgb, s.a);", [a * HH for a in ta[:3]] + [ta[3]])]
+# Batch captex2 (2026-12-18): the fin-layout single-sample shapes the census still refuses (bias u.a.x, h u.a.y; fin
+# layout = isel's FIN_H_REG / bias slot 13): channel swizzles of the result, the plain result, and the result times a
+# varying and the uniform (where the sample result sits when it feeds ALU work with a second varying live).
+RUNSX = [("x_bgra", "vec4 s = texture(t, v0.xy, u.a.x); o = vec4(u.a.y * s.abg, s.r);", [ta[3] * K[1], ta[2] * K[1], ta[1] * K[1], ta[0]]),
+         ("x_aaaa", "o = texture(t, v0.xy, u.a.x).aaaa;", [ta[3]] * 4),
+         ("x_rrr", "vec4 s = texture(t, v0.xy, u.a.x); o = vec4(u.a.y * s.rrr, s.r);", [ta[0] * K[1]] * 3 + [ta[0]]),
+         ("x_id", "o = texture(t, v0.xy, u.a.x);", list(ta)),
+         ("x_vc", "vec4 s = texture(t, v0.xy, u.a.x); o = vec4(s.rgb * v1.rgb * u.a.y, s.a);", [a * c * K[1] for a, c in zip(ta[:3], VC)] + [ta[3]])]
 def main(out, runs=None):
     d0 = f"{out}/run"
     if os.path.isdir(d0 + "/out"): sys.exit(f"{d0}/out exists: refusing to overwrite a captured run")
@@ -63,4 +71,4 @@ def main(out, runs=None):
     open(d0 + "/predictions.json", "w").write(pj); open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
     return 0
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1], RUNS2 if sys.argv[2:] == ["2"] else RUNSIOS if sys.argv[2:] == ["ios"] else None))
+    sys.exit(main(sys.argv[1], RUNS2 if sys.argv[2:] == ["2"] else RUNSIOS if sys.argv[2:] == ["ios"] else RUNSX if sys.argv[2:] == ["x"] else None))
