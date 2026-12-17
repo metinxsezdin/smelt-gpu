@@ -498,3 +498,21 @@ Data: scratchpad `fragcap/` (copy in idroid-build/pvr-scratchpad-2026-12-17/frag
 The planned step B (p0 identity, p1 G0 S=2 -> c3965a5a, p2 = f01 code -> c396215a, p3 S=3 -> 96969696, p5 S=4 -> c3c3c3c3,
 p6 G0/G1 words 0-4 from f09 -> c3962d10) was refused by the permission check before the first run; nothing was pushed for it and
 the phone folder /data/local/tmp/pvrfrag was deleted. Patch files: scratchpad `fpatch/`.
+
+### Patched fragment code on the GPU (2026-12-17, iOS off) [meas]
+
+`rawtri --kick c3965a21 0 --patch pN.patch --expect ...`, one run each, all 1024 pixels checked. **6 of 6 as predicted**, no fault, no reboot.
+
+| Run | Change in the fragment shader | Predicted and measured triangle pixel |
+|---|---|---|
+| p0 | identity patch | c3965a21 |
+| p1 | G0 reads G instead of R | c3965a5a |
+| p2 | R and G sources exchanged | c396215a |
+| p3 | all four groups read B | 96969696 |
+| p5 | all four groups read A | c3c3c3c3 |
+| p6 | G0, G1 replaced by the `* 0.5` groups of vendor variant f09 | c3962d10 |
+
+- Measured: the program at 0xe000249680 makes the triangle's pixels, and word 0 bits 14, 21, 25 choose the source of each channel, as chosen by us.
+- Measured: 0x21 * 0.5 gives 0x10, as in f09 (rounding of halves still not settled).
+- Ours: the choice and mix of instructions in G0-G3. Still the vendor's: the pixel write (G4), the end group, and the words of the `* 0.5` groups (copied, not decoded).
+- This replaces the earlier note that no patched render had been run.

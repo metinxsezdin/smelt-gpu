@@ -274,6 +274,11 @@ No GPU reset, phone stayed up. Shaders, PDS programs, control stream and command
 `pvr/tools/mktri.py`; not in the repository). Details and the command words known so far: `pvr/GFX-NOTES.md`.
 Captures and vendor dumps: `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17` on the Mac.
 
+### PVR: our changes to the pixel shader (2026-12-17)
+
+`rawtri --patch` changes the fragment shader before the render: 6 of 6 runs as predicted (channels exchanged, copied, two of them halved). Table in
+`pvr/GFX-NOTES.md`. 12 vendor-compiled variants are captured for decoding float add and multiply.
+
 ### Target: a direct Metal driver (the user's decision, 2026-12-17)
 
 The driver is to take Metal directly (iDroid's iOS side) to PowerVR commands, without Vulkan or metal2vulkan in between. Not a Vulkan driver first.
