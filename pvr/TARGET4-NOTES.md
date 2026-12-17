@@ -404,6 +404,8 @@ words), and the texture moved to 0x8000370000 as in the passing inputs. Build it
 the recipe below, and run it. A PASS (texture visible) puts the cause in vp_tex or the vb vertex layout. A blank
 picture puts it in the vb fragment/background state.
 
+- Prepared offline (2026-12-17, **NOT YET RUN** on phone): Test (a) `$B/present_a/present_a.sh` (`present/rt_job_32x32` with vendor vertex program + texture at `0x8040000000` + PM meta page `0xfa00002000` flags `0x4000133`; `tri_va.bin` sha256 `cb72bb32…`, `expect.map` `a2eed7b4…`; `ptrcheck --strict-spm`, `pageclass`, host dry run `CLEANUP done, 0 errors`, and `exitstub` `0 2 1 1 1 1 4` all passed).
+
 **Shape B: stopped with 110 reached words differing**
 - Capture: cap19 B_bgra8ld_mh_mr_32. Built with `examples/pass_assemble.rs DIR RUN OUT`, then compared with
   `reachdiff.py OUT/ref OUT/ours`.
