@@ -26,7 +26,7 @@ XSEL = ('  float x = ((gl_VertexIndex & 2) != 0 ? 0.5 : 0.0) + ((gl_VertexIndex 
 def run(n, sel, vx, q, blind=False):
     vert = ('#version 450\nlayout(location = 0) out vec4 v;\nvoid main() {\n' + sel +
             '  v = vec4(%s, 0.25, 0.25, 0.25);\n  gl_Position = vec4(x, y, 0.5, 1.0);\n}\n' % vx)
-    RUNS[n] = dict(fam='VID', blind=blind, args='vcomp=4', q=q, exp=word([unorm8(Q)] * 4), tol=1, vert=vert, frag=FMOVE,
+    RUNS[n] = dict(fam='VID', blind=blind, args='', q=q, exp=word([unorm8(Q)] * 4), tol=1, vert=vert, frag=FMOVE,
                    comps=[], vals=[.25] * 4)
 
 
