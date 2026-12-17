@@ -201,10 +201,72 @@ def draw_refusals(cols, vout, pm=()):
     return sorted(set(r))
 
 
+def walk_queue(run_dir, since, until, queues, list_only=False):
+    """Like SN.walk, but only binds of encoders whose command queue is in `queues` (the trace has one device and one
+    stream; the queue is the only per-client handle: a command buffer's `commandBuffer` call has the queue as receiver,
+    m2v.split/m2v.part continuations are followed up to it) and frames since <= f < until.
+    list_only -> {queue: [binds, encoders, first frame, last frame]} over all frames instead."""
+    import m0_census as mc
+    uses = collections.Counter(); unresolved = collections.Counter(); info = {}
+    for stem, files in mc.segments_of(os.path.join(run_dir, 'm0')).items():
+        names, n, frames, lib, fn, pso, resby, encq = {}, 0, 0, {}, {}, {}, {}, {}
+
+        def queue_of(x):
+            for _ in range(20):
+                s = resby.get(x)
+                if not s: return None
+                if s[0] == 'commandBuffer': return s[1]
+                x = s[1]
+        for kind, p in mc.records(files):
+            if kind == 1:
+                n += 1; names[n] = bytes(p).decode('utf-8', 'replace'); continue
+            if kind != 3: continue
+            r = mc.Reader(p); sel = names.get(r.varint(), '?')
+            if sel == 'm2v.write': continue
+            recv, res = r.varint(), r.varint(); args = [r.value(names) for _ in range(r.varint())]
+            if res: resby[res] = (sel, recv)
+            if sel == 'm2v.present': frames += 1
+            elif sel == 'newLibraryWithData:error:' and args and isinstance(args[0], tuple): lib[res] = args[0][1]
+            elif sel.startswith('newLibraryWithSource'): lib[res] = 'source'
+            elif sel.startswith('newFunctionWithName') and args and res:
+                consts = []
+                if len(args) > 1 and isinstance(args[1], list):
+                    for c in args[1]:
+                        if not isinstance(c, dict): continue
+                        dt = c.get('dataType'); v = c.get('value') or []; size = SN.DT_SIZE.get(dt)
+                        consts.append((c.get('index'), dt, bytes(v[:size] if size else v).hex()))
+                fn[res] = (lib.get(recv, '?'), args[0], tuple(sorted(consts, key=lambda x: (x[0] is None, x[0]))))
+            elif sel.startswith('newRenderPipelineState') and args and isinstance(args[0], dict) and res:
+                d = args[0]; cols = []
+                for item in d.get('colors') or []:
+                    if isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict):
+                        c = item[1]
+                        cols.append('c%s:%s%s' % (item[0], mc.fmt_name(c.get('pixelFormat')), '+blend' if c.get('blendingEnabled') else ''))
+                pso[res] = (fn.get(mc.obj(d.get('vertex'))), fn.get(mc.obj(d.get('fragment'))), ' '.join(cols))
+            elif sel.startswith('renderCommandEncoder') and res: encq[res] = queue_of(recv)
+            elif sel == 'setRenderPipelineState:' and args and recv in encq:
+                q = encq[recv]
+                if list_only:
+                    i = info.setdefault(q, [0, 0, frames, frames]); i[0] += 1; i[3] = frames
+                elif q in queues and since <= frames < until:
+                    k = pso.get(mc.obj(args[0]))
+                    if k is None: unresolved['pso'] += 1
+                    else: uses[k] += 1
+    return info if list_only else (uses, unresolved)
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('run_dir'); ap.add_argument('--since-frame', type=int, default=1245)
+    ap.add_argument('--until-frame', type=int, default=1 << 60, help='with --queue: stop before this frame')
+    ap.add_argument('--queue', type=int, action='append', help='only binds of this Metal command queue id (repeatable); '
+                    'the render server (backboardd) is the queue with most binds, see --list-queues')
+    ap.add_argument('--list-queues', action='store_true', help='binds per command queue (all frames), then exit')
+    ap.add_argument('--pipelines', action='store_true', help='also list each pipeline with its binds and refusals (names of functions only)')
     ap.add_argument('--raw', action='store_true'); a = ap.parse_args()
-    uses, unresolved = SN.walk(a.run_dir, a.since_frame)
+    if a.list_queues:
+        for q, (b, e, f0, f1) in sorted(walk_queue(a.run_dir, 0, 0, (), True).items(), key=lambda x: -x[1][0]): print('queue %s: %d binds, frames %d-%d' % (q, b, f0, f1))
+        return
+    uses, unresolved = SN.walk(a.run_dir, a.since_frame) if not a.queue else walk_queue(a.run_dir, a.since_frame, a.until_frame, set(a.queue))
     vfmt = vertex_formats(a.run_dir)
     cache = {}
 
@@ -285,6 +347,9 @@ def main():
         if not reasons: acc += n
         else: first[reasons[0]] += n
         for r in set(reasons): allr[r] += n
+    if a.pipelines:
+        for (n, r), (v, f, cols) in sorted(zip(per, uses), key=lambda x: -x[0][0]):
+            print('PIPE %d | %s + %s | %s | %s' % (n, v[1] if v else '?', f[1] if f else '?', cols, '; '.join(r) or 'drawable'))
     if a.raw:
         for (spec, _, _, _, _), (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
         return

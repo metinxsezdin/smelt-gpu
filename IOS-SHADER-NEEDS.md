@@ -596,3 +596,46 @@ Top refusals (functions): other: air specialize, entry not found 12,892; kernel:
 Frameworks by functions (compile %): GESS 12,836 (0); MetalPerformanceShaders 7,928 (0); CoreImage 3,911 (0); ShaderGraph 3,282 (0); Espresso 1,988 (0); AvatarKit 971 (0.6); CoreRE 954 (0); VFX 651 (0.2); GPUToolsReplay 603 (0.2); ComputeGraph 561 (0); CorePhotogrammetry 556 (0); QuartzCore 498 (0.8); NRFV3 437 (0); Morpheus 364 (0); VectorKit 353 (0.8).
 
 Compared with run1 (18.7 % of the binds compile): the system libraries are mostly compute (58 % kernels) and not weighted by use. The bind census counts what the boot actually draws; this one counts everything shipped. Not in loose files: the dyld shared cache files are 6.25 GB in all, and the metallibs embedded in it (`__TEXT,__metallib`) were not extracted or measured.
+
+## 2026-12-18: what the Home Screen needs (census restricted to the render server)
+
+**How the Home Screen is identified.** The stream (`m0/10198.*`) is the host's, one device, no iOS process names (M0-NOTES gap 1).
+The one per-client handle is the Metal command queue: `commandBuffer` has the queue as receiver (`m2v.split`/`m2v.part`
+continuations are followed up to it). `census.py RUN --list-queues` gives six queues with binds; one is the render server
+(backboardd, the process that draws SpringBoard's UI and the only big GPU client in `census.txt`):
+
+| queue | binds (all frames) | frames |
+|---|---|---|
+| 33 (render server) | 151,651 | 0-3120 |
+| 19 (host's own present pass) | 3,121 | 1-3121 |
+| 18783 | 1,597 | 107-2963 |
+| 9467 | 701 | 98-173 |
+| 23032 | 311 | 2955-2961 |
+| 19970 | 5 | 134-255 |
+
+Queue 33 is the Home Screen; the others are one-off clients or the host. What the trace cannot do: separate idle Home Screen
+from page drags / folder / Control Center / Settings inside frames 1245+ (no timeline marks), or SpringBoard from backboardd
+inside queue 33. Added to census.py (default output unchanged): `--queue N` (repeatable), `--until-frame`, `--list-queues`, `--pipelines`.
+
+**Numbers** (`census.py RUN --queue 33`, frames from 1245): 131,857 binds (97.3 % of the 135,490) over 262 pipeline states.
+- compiles (both functions): 25,517 binds = **19.4 %**
+- drawable today: 24,559 binds = **18.6 %**, 9 of 262 pipeline states (the whole-trace figure above is 18.7 % / 0.2 %, measured earlier)
+
+Refusals, binds with the refusal first / any (top 10 by any):
+fragment texture sampling 27,067 / 27,198 (20.6 %); fragment 16-bit memory 19,477 / 25,613 (19.4 %); vertex ALU general rule 24,896 / 24,896 (18.9 %);
+fragment unsupported intrinsic call 17,582 / 20,191 (15.3 %); fragment branch on a refused value 0 / 16,903 (12.8 %);
+air.fwidth 3,067 / 14,436 (10.9 %); draw blending not measured 0 / 12,320 (9.3 %); fragment position input 0 / 12,318 (9.3 %);
+air.dot 2,886 / 8,413 (6.4 %); air.fast_sqrt 123 / 8,014 (6.1 %). Next: null struct constant 6,406; vertex other 6,096; RGBA16Float target not measured 5,643.
+
+**Pipelines (binds, blocker).** The largest by binds, all one colour layout c0 BGRA8 + c1 RGBA16Float (+ c2 R32Float):
+- 18,189 + 5,733 `fixed_vert_lph_spc`+`fixed_frag_lph_cph`, c0 blend: drawable.
+- 12,338 same pair, no blend: fragment texture sampling.
+- 10,738 same pair, blend: fragment unsupported intrinsic call.
+- 9,033 same pair: fragment 16-bit memory.  3,626 same pair: 16-bit memory + branch on a refused value.
+- 6,152 `path_blit_vert_lph`+`path_clear_frag_lph`: vertex ALU; fragment null struct constant.
+- 6,152 `path_cubic_vert_1_lph`+`path_cubic_frag_lph`: vertex ALU; fragment position input; blending not measured.
+- 6,152 `path_blit_vert_lph`+`path_blit_frag_lph`: vertex ALU; fragment other.
+- 6,136 `path_rect_vert_lph`+`path_rect_frag_lph`: vertex ALU; fragment position input; blending not measured.
+- 5,669 `downsample_blur_vert_lph`+`variable_blur_downsample_frag_lph`: fragment texture sampling.
+- 2,322 / 1,986 / 1,979 further `fixed` specialisations: intrinsics (fwidth, sqrt, rsqrt, dot), 16-bit memory, branch on a refused value.
+Full list: `census.py RUN --queue 33 --pipelines` (PIPE lines, 262 states).
