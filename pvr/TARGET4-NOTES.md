@@ -530,3 +530,12 @@ vid_sel, vid_u2f, vid_iid; blind xvid_sel; all pictures PASS. Rules frozen in `S
   42 -> 4 = S4 and bits 11, 12, 14, 15, 19, 21, 28 / 20); the last group A 3 -> 11. Still open: how the second arm and
   its negation are encoded, the uniform register mapping, the K field. The compiler takes the mask route instead
   (BACKEND-NOTES), so these fields are not needed now.
+
+## 15. Present blank-drawing root cause (2026-12-17, fixed in `present_job_local.rs` + `gfxreach.py`)
+
+- Root cause of the 0/1024 blank target across `vb_32x32`, `sepA`, `vb_rawtex_pm`, `present_a`, and `present_b`: `present_job_local.rs` copied only 1 word (`0xda0001dc80`) instead of the full 6-word per-pixel DOUTI block (`0xda0001dc80..0xda0001dc94`: 4 iterator descriptor words for W + UV padded to 4 words, followed by 2 `DOUT.I` PDS code words ending with `end` bit 26). Because the W iterator issue is non-last (`dest=0, last=0`), word 1 at `0xda0001dc84` is `0`, so `gfxreach.py`'s `pds_prog` stopped early on `x == 0` and marked only 1 word, causing `reachdiff.py` to report `0 reached words differ`.
+- Phone proof (`PHONE-RUNS.md` 22:23):
+  - `bisect_1` (`present_b` + the 4 tail words `0xda0001dc88..94` restored): **PASS 1024/1024** (`HASH 3291e26c`, TA 18 us, 3D 9 us, fault 0x0).
+  - `bisect_2` (`present_c` with ONLY `0xda0001dc88..94` zeroed): **0/1024** untouched (`HASH 63032dc5`) + 58952 us 3D fence (`STOP` rule > 5 ms HWR; `PHONE-STOP` left in place, clean recovery).
+- `sepA` failed for the exact same reason (word `+8..+0x14` zeroed at `0xda0001dc80`). Note: `bisect_1` kept `0xf000010000 +0x00` from `present_b`; because `PHONE-STOP` triggered on `bisect_2`, `present_a + dc88..94` was not separately tested, so whether `0xf000010000 +0x00` is optional on hardware remains untested.
+- Fixes: `pvr/tools/gfxreach.py` now parses `0xed` word 3 via `douti_block` (marking `(e[2] >> 22) & 0x1f` x 4 data words plus PDS code through `DOUT.I` `end`), catching all 4 zeroed words between `present_c` and `present_b`; `smelt/smelt-cmd/tests/present_job_local.rs` now copies all 6 words of `0xda0001dc80` and passes `reachdiff.py` (`0 reached words differ`) at both `32x32` and `780x1740`.

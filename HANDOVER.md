@@ -83,22 +83,11 @@ Without `env.sh` everything is green because these data tests skip.
 
 In the three runs that passed, the vertex program and the base of the job are still the vendor's. Every run ever made: `PHONE-RUNS.md`.
 
-## 5. Open problem: the present job with a vertex buffer
+## 5. Present job blank-drawing issue — SOLVED (2026-12-17)
 
-The same present input was sent four times, once per variant, and never drew a pixel (target untouched, no fault, no hang): vb_32x32 through
-`phone_present`, vb_rawtex (invalid test: a page was missing), then sepA and vbtex2 with that page. The cause is **not known**.
-
-- Ruled out: the missing PM meta page and the vertex buffer's address (both were our candidates and both were wrong); by comparison of the files
-  also the words we zero and the command words.
-- Left, unique to this input against everything that passes: our vertex program `vp_tex` (7 words) with its fetch layout and stream words, and
-  the texture at 0x8040000000 instead of 0x8000370000. An untouched target fits a triangle that is culled or clipped, but that is a guess.
-- The assembled job with the vendor's own vertex program (`job_32x32`) has never run. Through `phone_present` it equals a passing replay in every
-  word the GPU reaches.
-- Suggested next, one change per run: (a) `job_32x32`, vendor vertex program, vertex count and texture as assembled; (b) if it draws, put `vp_tex`
-  into a job that already draws (fin_rgb or HM1 base). Both need new guarded scripts and the user's yes. Do not rerun the four old inputs.
-
-Details and comparison script: `pvr/TARGET4-NOTES.md` 14.2, `sep/cmp4.py` in the durable folder. The notes suggest swapping the vertex stage and the
-texture address in one run; do these separately, otherwise the result is ambiguous.
+- **Root cause**: `smelt-cmd/tests/present_job_local.rs` only copied 1 word of `0xed` entry word 3's 6-word DOUTI block (`0xda0001dc80..0xda0001dc94`, zeroing words `+8..+0x14`), and `pvr/tools/gfxreach.py` missed the truncation because word 1 (`0` = high word of non-last W issue) tripped `pds_prog`'s `if x == 0: break`. That affected both the vendor-VS (`present_a`/`present_b`) and `vp_tex` (`sepA`/`vb_rawtex_pm`) assemblies.
+- **Phone proof**: Starting from passing `present_c` (`fill_32x32` + PM meta page `0xfa00002000`), `bisect_1` (`present_b` + `0xda0001dc88..94`) passed **1024/1024** (`HASH 3291e26c`, TA 18 us, 3D 9 us). `bisect_2` (`present_c` with only `0xda0001dc88..94` zeroed) gave 0/1024 + 58952 us 3D fence (`PHONE-STOP` left in place, clean recovery). Optionality of `0xf000010000 +0x00` was not separately tested due to `PHONE-STOP`.
+- **Fixed**: `gfxreach.py` (`douti_block`) and `present_job_local.rs` (6-word copy at `0xda0001dc80`, `reachdiff.py` 0 diffs at `32x32` & `780x1740`). See `pvr/TARGET4-NOTES.md` section 15 and `PHONE-RUNS.md`. Next step `own16` (RGBA16F) is prepared in scratchpad `$B/h16/own16` and waiting for user go.
 
 ## 6. Next steps, in this order
 
