@@ -235,3 +235,15 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
 - "No unorm8 unpack pair": hit, 4/4.
 - "f32->f16 conversion or f32 ALU before abs/clamp": undecided. The group after the read (`..2b 00400808 80000c40`, 3 words) is not decoded; nothing in the words shows a separate conversion.
 - "c0 written through a store group, not a single-word 8002006a write": miss. Each program writes c0 with 80124c6a (rf3: 8012442a), and 80124c6a is form 8002006a with a new open-bit value (bit 11 clear). Then come further write words for c1/c2 (8008c22a 805762ea; rf3 8208422a 8017ea6a). 80124c6a is a vendor word in 3 programs (rf1, rf2, rf4); our table still emits 80126c6a.
+
+### 11.z capmix scored (ran 20:44, 4/4 PASS; predict.txt sha256 76ee8d12... unchanged)
+- pb1_exact (path_blit arithmetic, c1/c2 stored, because captri12w has no trmask):
+  - "c2 read in the 802088ac family": miss, the read is 8020b26c.
+  - "c0 write 80124c6a, c1/c2 writes 8008c22a 805762ea": miss, the tail is 8012c42a 8016422a 824862ea.
+  - "Uniform from buffer 1, not the push block": consistent, but not decoded. The groups a011180c 85028e0f come before the mark.
+  - "No unorm8 unpack": hit.
+- pb2_s05 against pb1 (the held-out test): "nothing else differs" is a hit. Only the first group after the read changes (0606cf2b -> 160cff2b; the 3rd word is the same).
+  - "One extra f16 add group": miss. The +0.5 is folded into that existing group, so the group count is the same.
+- Stored vs memoryless does change program words. caprf (trmask=6, c1/c2 memoryless, as on iOS) reads with 802088ac and ends 80124c6a 8008c22a 805762ea. capmix (stored) reads with 8020b26c and ends 8012c42a 8016422a 824862ea. The register fields of the multiply groups also differ (04001685.. vs 04008685..).
+  - So capmix words are exact only for the stored configuration. iOS-exact words need the path_blit program with c1/c2 memoryless: captri19 (trmask) with a float uniform buffer, or captri12w with a trmask option.
+- ff1_unpremul and ff2_cmpsel: captured. Their groups are not decoded yet; ff1 ends 8013f0aa, ff2 805264ea (the tile_mix write word).
