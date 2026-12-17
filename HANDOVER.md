@@ -274,6 +274,11 @@ No GPU reset, phone stayed up. Shaders, PDS programs, control stream and command
 `pvr/tools/mktri.py`; not in the repository). Details and the command words known so far: `pvr/GFX-NOTES.md`.
 Captures and vendor dumps: `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17` on the Mac.
 
+### Target: a direct Metal driver (the user's decision, 2026-12-17)
+
+The driver is to take Metal directly (iDroid's iOS side) to PowerVR commands, without Vulkan or metal2vulkan in between. Not a Vulkan driver first.
+The GPU work so far (instructions, launch programs, commands, submits) is needed either way. Design: `METAL-DESIGN.md` (in preparation).
+
 ### PVR: START HERE (next steps)
 
 Done: register fields, group length, end of program, own sub/mul chains (bit 45), fill, compute and a triangle without the vendor libraries, our own

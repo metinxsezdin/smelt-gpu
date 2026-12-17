@@ -1,6 +1,6 @@
 # Pixel 10 PowerVR driver
 
-Work towards an independent GPU driver for the Pixel 10 Pro (PowerVR DXT-48-1536, kernel driver pvrsrvkm 26.1.6967606).
+Work towards an independent, direct Metal GPU driver for iDroid (iOS) on the Pixel 10 Pro (PowerVR DXT-48-1536, kernel driver pvrsrvkm 26.1.6967606).
 
 Working on the phone without the vendor's user-space libraries: a transfer fill, compute programs with our own instructions, and one 32x32 triangle.
 Shaders around our instructions, launch programs and most command words are still copied from captures of the vendor driver.
