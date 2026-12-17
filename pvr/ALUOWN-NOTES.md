@@ -32,3 +32,8 @@ more groups is enough between a register write and its read (p01-p03, p05-p10 ha
 p03 now sets bit 45: the group form equals the vendor's 8-byte adds (11 of 11, `ISA-ALU-NOTES.md` batch 4). p06 and p07 are put off:
 their stored block reaches R9-R11, where the vendor also changes the start group and store bits 52-56. Run order: p01, p02, p03, p08,
 p09, p10, p04, p05 (8 runs).
+
+## Runs on the phone (2026-12-17, iOS off) [meas]
+p01, p02, p03, p08, p09, p10, p04, p05, one run each: **8 of 8**, all 1024 words equal to the main prediction, no fault.
+So, as our own code: destination bits 19, 41, 53, 59 have weights 1, 2, 4, 8 (R5, R6, R7, R8 written); 8-byte add; mul and sub into a
+register; mul, one spacer group, add (a*b+c) with bit 45; store data register 1 (bit 25). Not run: p06, p07, the one-group mad.

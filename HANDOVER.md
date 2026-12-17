@@ -292,13 +292,13 @@ Done: register fields, group length, end of program, own sub/mul chains (bit 45)
 operations of any length in compute; load/store count and stride on the GPU (`pvr/ISA-NOTES.md`); PDS data, descriptor and stream rebuilt byte
 for byte offline (`pvr/tools/pds.py`, `pvr/PDS-NOTES.md`, run on the GPU: 7 of 7).
 Target size: `pvr/tools/mksize.py` makes the 64x64 inputs from the 32x32 ones (equal to the capture in every word that can be checked; a fit to
-those two sizes, not run on the GPU). Uncompressed targets: not captured yet, plan of 16 captures in `pvr/TARGET-NOTES.md`.
+those two sizes; 64x64 drawn by our own submit, 4032 of 4032 checked pixels right). Uncompressed targets: not captured yet, plan of 16 captures in `pvr/TARGET-NOTES.md`.
 Vertex side: PDS programs and the draw stream are rebuilt from fields, 16 of 16 held-out captures byte for byte (`pvr/tools/vtx.py`, `pvr/VERTEX-NOTES.md`);
 the vertex-buffer draw has one capture only, the vertex program's output groups are open.
 Rust: `smelt/` (crate `smelt-kmd`) is the kernel interface layer; its `tri` example sends the same packets as `rawtri --dry --kick` (330 of 330) and
 draws on the phone (2 of 2, every pixel right). Use the nightly-2026-11-03 toolchain by path and `cargo --offline` (see `smelt/README.md`).
 `smelt/smelt-cmd` builds the render commands from named fields (91 of 239 non-zero words understood, the rest named unknowns or input); its `draw` example
-equals `tri` at the defaults and adds N triangles and 64x64 (not run on the phone yet).
+equals `tri` at the defaults and adds N triangles and 64x64: 3 of 3 pictures right on the phone (default, 3 triangles, 64x64).
 Compiler: `compiler/` takes AIR to a register-allocated IR (straight-line code; checked with an interpreter); most GPU operations the first shader pair needs
 are not decoded yet (`compiler/README.md`).
 M0 (which Metal calls iOS uses): reims-vgpu's own recorder does it, no new APK; procedure and analysis script in `M0-NOTES.md`, not recorded yet.
@@ -310,7 +310,7 @@ Next:
 2. Compute with our own PDS programs, descriptor, constants and stream blocks: WORKS (7 of 7, `pvr/PDS-NOTES.md` 9). Left from the vendor: the context
    programs (buffer 8) and the template code in chain5.
 3. Drawing: other sizes, more triangles, then our own shader code in `rawtri`; a colour target that is not compressed.
-4. Integer add, sub, mul and mad fields are known from 150 captures (`pvr/ISA-ALU-NOTES.md` batch 4; not run as our own; pre-registered method 0 of 39, after fixes 7-9 of 39: float groups and constants are still not decoded). shl/and chains and the unknown bits 18, 19, 29, 39, 40; add, or, xor, floats, branches.
+4. Integer add, sub, mul and mad fields are known from 150 captures (`pvr/ISA-ALU-NOTES.md` batch 4); add, sub, mul and a*b+c into R5-R8 run as our own code on the GPU, 8 of 8 (`pvr/ALUOWN-NOTES.md`). (Field decoding: pre-registered method 0 of 39, after fixes 7-9 of 39: float groups and constants are still not decoded). shl/and chains and the unknown bits 18, 19, 29, 39, 40; add, or, xor, floats, branches.
 
 Before any raw submit: check that `adb shell 'ps -A -o NAME | grep -c ^libikernel'` gives 0. **Ask the user to shut iOS down first.**
 
