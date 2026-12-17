@@ -355,3 +355,12 @@ Batch 28 scored (ran 20:20 by the coordinator's run, 4/4 pictures right; plan.tx
 - Load path: only proven that a pass with LOAD set up draws correctly. s1/s3 (and cap27) draw over every pixel, so
   loaded contents were never seen to survive; no earlier RGBA16F capture checked them (all NOCHECK). **Open** (cap29 l1).
 - `rgba16f_target` now accepts RGBA16F_SIZES (optimal 32x32, 390x102, 92x20, 832x1792; linear 32x32): 24/24 fit.
+Batch 29 scored (ran 20:29, both PASS; plan.txt frozen in f95c324):
+- f1 102x222 (held out for the size rule): FBC entry 0 `800036f4` = padded bytes >> 16 (the size.rs fbc_units rule would
+  give 80003700), image state +0 `280e0299`, FBC word, SPM address 0x80003b0000 (image size incl. header), SPM +0x10,
+  clear words: all right; picture 22644/22644. Test: held 5/5.
+- l1 32x32: loaded contents survive outside the triangle (992 ok + 32 edge). **Load proven at 32x32** (other sizes:
+  load set-up only, s1/s3).
+- `rgba16f_target` is now a rule within limits: optimal, both sides >= 20, padded bytes (Wp*Hp*8) <= 16 MiB; linear
+  32x32 only. It also gives `fbc_units` = max(padded >> 16, 1). Covers 3,111 of run1's 3,547 RGBA16F-colour-0 passes;
+  outside: 280x12 (219), 74x6 / 76x8 (146), narrow 2..8 x 96..124 (~70).

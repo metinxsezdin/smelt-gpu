@@ -248,9 +248,9 @@ fn rgba16f_target_against_captures() {
     use smelt_cmd::passes::rgba16f_target;
     let Some(root) = std::env::var_os("SMELT_ATTACH_DATA").map(PathBuf::from) else { return };
     
-    assert!(rgba16f_target(64, 64, false).is_err() && rgba16f_target(64, 64, true).is_err());
+    assert!(rgba16f_target(64, 64, true).is_err() && rgba16f_target(74, 6, false).is_err() && rgba16f_target(2048, 2048, false).is_err());
     let mut score = HashMap::new();
-    for cap in ["cap10", "cap14", "cap27", "cap28"] {
+    for cap in ["cap10", "cap14", "cap27", "cap28", "cap29"] {
         let dir = root.join(cap).join("out");
         let Ok(rd_dir) = std::fs::read_dir(&dir) else { continue };
         for e in rd_dir.filter_map(|e| e.ok()) {
@@ -264,10 +264,11 @@ fn rgba16f_target_against_captures() {
             let Ok(t) = rgba16f_target(w, h, lin) else { continue };
             let m = load(&dir.join(&f));
             let single = out.contains("natt=1 ");
-            if cap == "cap28" { assert!(single); }
+            if cap == "cap28" || cap == "cap29" { assert!(single); }
             // cap27 ran after the rule was committed (f851902): a blind check
-            let set = if n == "w03_h1" || n == "h3_lin" || cap == "cap28" { "fit" } else if cap == "cap27" { "blind" } else { "seen" };
+            let set = if n == "w03_h1" || n == "h3_lin" || cap == "cap28" { "fit" } else if n == "f1_102x222_clr" { "held" } else if cap == "cap27" { "blind" } else { "seen" };
             let mut ok = vec![t.fbc_format.is_none() || rd(&m, 0xec_0000_0004, 1) == t.fbc_format.map(|v| vec![v]), rd(&m, 0xf0_4001_1000, 1) == Some(vec![t.image_state0])];
+            if !lin { ok.push(rd(&m, 0xec_0000_0000, 1) == Some(vec![0x8000_0000 | (0x36f000 >> 8) + t.fbc_units])); }
             if single {
                 ok.push(rd(&m, 0xf0_4001_0030, 1) == Some(vec![t.spm_state_10]));
                 // SPM buffer address = image + image size
