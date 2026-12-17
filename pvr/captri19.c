@@ -27,6 +27,13 @@
 //   blend    also 3 premultiplied (ONE, ONE_MINUS_SRC_ALPHA, rgb and a), 4 SRC_COLOR/ONE_MINUS_SRC_COLOR (a ONE/ZERO),
 //            5 DST_ALPHA/ZERO (a ONE/ZERO), 6 CONSTANT_COLOR/ONE_MINUS_CONSTANT_COLOR, constants (0.25,0.5,0.75,1) (a: CONSTANT_ALPHA)
 //            7 erase (capst): ZERO, ONE_MINUS_SRC_ALPHA (rgb and a); half=1 models blend 1, 2, 3 and 7
+//   fmt0     also a2r10 (A2R10G10B10_UNORM_PACK32) and a2b10 (A2B10G10R10_UNORM_PACK32) (capfmt): needs expect= and expclr=
+//            (and expect1= with draws=2) as memory words; tol= then counts per field (10,10,10,2 bits), no byte swap
+//   expclr   memory word expected where only the clear is (capfmt; any fmt0)
+//   fmtq     1 (capfmt): print FORMATQ (optimal/linear features, COLOR_ATTACHMENT and _BLEND bits) of A2R10G10B10, A2B10G10R10
+//            and R32_SFLOAT (+ R8G8B8A8 for reference), then RESULT QUERY and exit 0 before any device is made
+//   fmtchk   1 (capfmt): colour 0 format must have COLOR_ATTACHMENT (and _BLEND when blend!=0) in optimal tiling, else
+//            RESULT SKIP and exit 0 (clean, before vkCreateDevice)
 //   texfmt   also rg8 (capst): R8G8_UNORM, 2 bytes per texel (R, G), read back R,G,0,1
 //   wmask    colour write mask (default 0xf), on every attachment
 //   natt     colour attachments 1-3 (location k); attfmts formats of attachments 1.. (comma list of rgba8 bgra8 rgba16f r32f,
@@ -138,8 +145,9 @@ static uint16_t f2h(float f) { // round to nearest even, IEEE half; overflow to 
   return (uint16_t)(sgn | h); }
 static float h2f(uint16_t h) { uint32_t e = h >> 10 & 31, m = h & 1023; float v = e == 0 ? ldexpf((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : ldexpf((float)(m | 1024), (int)e - 25);
   return h >> 15 ? -v : v; }
+static uint32_t EXPCLR = 0, HAVE_EXPCLR = 0, FMTQ = 0, FMTCHK = 0;
 static uint32_t FMT0 = 9, TRM = 0, LDM = 0, DCM = 0, STM = 0, INATTK2 = 9, NOCHECK = 0;
-static VkFormat afmt(uint32_t k) { return k == 1 ? VK_FORMAT_B8G8R8A8_UNORM : k == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : k == 3 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM; }
+static VkFormat afmt(uint32_t k) { return k == 4 ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : k == 5 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : k == 1 ? VK_FORMAT_B8G8R8A8_UNORM : k == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : k == 3 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM; }
 static uint16_t half(float f) { // f in [0, 1]; values below 2^-14 (never used: texels are 0 or >= 1/255... 0 only) flush to 0
   if (f < 6.2e-5f) return 0; uint32_t b; memcpy(&b, &f, 4); uint32_t e = (b >> 23 & 255) - 127 + 15, m = b & 0x7fffff;
   uint32_t h = e << 10 | m >> 13; if (m >> 12 & 1) h++; return (uint16_t)h; } // round half up on the dropped bits
@@ -211,6 +219,10 @@ static uint32_t blendw(uint32_t s, uint32_t d) {
   }
   return o;
 }
+static uint32_t maxdiff10(uint32_t a, uint32_t b) { // A2 10:10:10 words: largest difference of the four fields
+  uint32_t m = 0; for (int i = 0; i < 4; i++) { uint32_t sh = 10 * i, mk = i < 3 ? 1023 : 3; int d = (int)(a >> sh & mk) - (int)(b >> sh & mk); if (d < 0) d = -d; if ((uint32_t)d > m) m = (uint32_t)d; }
+  return m;
+}
 static uint32_t maxdiff(uint32_t a, uint32_t b) {
   uint32_t m = 0; for (int i = 0; i < 4; i++) { int d = (int)(a >> 8 * i & 255) - (int)(b >> 8 * i & 255); if (d < 0) d = -d; if ((uint32_t)d > m) m = (uint32_t)d; }
   return m;
@@ -278,9 +290,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "uprow")) UPROW = v; else if (!strcmp(o, "wmask")) WMASK = v; else if (!strcmp(o, "natt")) NATT = v;
     else if (!strcmp(o, "attfmts")) { char *t = e; for (uint32_t k = 1; k < 4 && t && *t; k++) { const char *nm[4] = {"rgba8", "bgra8", "rgba16f", "r32f"}; size_t l = strcspn(t, ",");
         uint32_t f = 9; for (uint32_t j = 0; j < 4; j++) if (strlen(nm[j]) == l && !strncmp(t, nm[j], l)) f = j; if (f == 9) { printf("bad attfmts\n"); return 2; } AFMT[k] = f; t = t[l] ? t + l + 1 : 0; } }
-    else if (!strcmp(o, "fmt0")) { if (!strcmp(e, "rgba16f")) FMT0 = 2; else if (!strcmp(e, "r32f")) FMT0 = 3; else { printf("bad fmt0\n"); return 2; } }
+    else if (!strcmp(o, "fmt0")) { if (!strcmp(e, "rgba16f")) FMT0 = 2; else if (!strcmp(e, "r32f")) FMT0 = 3; else if (!strcmp(e, "a2r10")) FMT0 = 4; else if (!strcmp(e, "a2b10")) FMT0 = 5; else { printf("bad fmt0\n"); return 2; } }
     else if (!strcmp(o, "inattk2")) INATTK2 = v; else if (!strcmp(o, "nocheck")) NOCHECK = v;
     else if (!strcmp(o, "half")) HALF = v;
+    else if (!strcmp(o, "expclr")) EXPCLR = v, HAVE_EXPCLR = 1; else if (!strcmp(o, "fmtq")) FMTQ = v; else if (!strcmp(o, "fmtchk")) FMTCHK = v;
     else if (!strcmp(o, "fcol")) { if (!fquad(e, FCOL)) { printf("bad fcol\n"); return 2; } HAVE_FCOL = 1; }
     else if (!strcmp(o, "fcol2")) { if (!fquad(e, FCOL2)) { printf("bad fcol2\n"); return 2; } HAVE_FCOL2 = 1; }
     else if (!strcmp(o, "fpre")) { if (!fquad(e, FPRE)) { printf("bad fpre\n"); return 2; } HAVE_FPRE = 1; }
@@ -305,6 +318,8 @@ int main(int argc, char **argv) {
   if (ADDRU > 3 || ADDRV > 3 || UNNORM > 1 || ANISO < 1 || ANISO > 16 || TEX2 > 2 || (TEX2 && !TEX) || T2W < 1 || T2W > 4096 || T2H < 1 || T2H > 4096 ||
       (UPROW && (UPROW < TW || TFMT == 4 || THOST)) || WMASK > 15 || NATT < 1 || NATT > 3 || TRANSIENT > 1 || READATT >= NATT || INATT > 1 || INATTK >= NATT ||
       (TRANSIENT && TRM) || (FMT0 != 9 && BGRA) || ((TRM | LDM | DCM | STM) >> NATT) || (LDM & DCM) || (!NOCHECK && ((TRM | STM) >> READATT & 1)) || (INATTK2 != 9 && (!INATT || INATTK2 >= NATT || INATTK2 == INATTK)) || (TFMT == 4 && (TLIN || (TW & 3) || (TH & 3))) || (!NOCHECK && !HALF && AFMT[READATT] == 2) || (INATT && DEPTH)) { printf("bad option value (batch 6)\n"); return 2; }
+  if (FMTQ > 1 || FMTCHK > 1 || (HAVE_EXPCLR && BGRA) || (FMT0 >= 4 && FMT0 != 9 && (!HAVE_EXPECT || !HAVE_EXPCLR || (DRAWS == 2 && !HAVE_EXPECT1) || CHECKTEX || HALF || NOCHECK || READATT))) {
+    printf("fmt0=a2r10/a2b10 need expect= expclr= (expect1= with draws=2), no check=tex/half/nocheck/readatt; fmtq/fmtchk 0 or 1\n"); return 2; }
   if (TRANSIENT) TRM = ((1u << NATT) - 1) & ~1u;
   if (FMT0 != 9) AFMT[0] = FMT0;
   if (!NOCHECK && !HALF && AFMT[READATT] == 2) { printf("bad option value (batch 10: readatt format)\n"); return 2; }
@@ -337,6 +352,19 @@ int main(int argc, char **argv) {
   VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
   if (getenv("CAPTRI_PARSE_ONLY")) { printf("PARSE OK\n"); return 0; } // Mac check of the option rules (no Vulkan call before this)
   VkInstance in; CK(vkCreateInstance(&ic, 0, &in)); uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(in, &n, &pd);
+  if (FMTQ) { // capfmt: format properties as the vendor driver reports them
+    const VkFormat qf[4] = {VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM};
+    const char *qn[4] = {"A2R10G10B10_UNORM_PACK32", "A2B10G10R10_UNORM_PACK32", "R32_SFLOAT", "R8G8B8A8_UNORM"};
+    for (int i = 0; i < 4; i++) { VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(pd, qf[i], &fp);
+      printf("FORMATQ %s (%d) optimal 0x%08x linear 0x%08x buffer 0x%08x colour_attachment %u blend %u\n", qn[i], qf[i], fp.optimalTilingFeatures, fp.linearTilingFeatures,
+        fp.bufferFeatures, !!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT), !!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)); }
+    printf("RESULT QUERY\n"); return 0;
+  }
+  if (FMTCHK) { VkFormat f0 = FMT0 != 9 ? afmt(FMT0) : BGRA ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM; VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(pd, f0, &fp);
+    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | (BLEND ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT : 0);
+    printf("FORMATQ colour0 (%d) optimal 0x%08x needed 0x%x\n", f0, fp.optimalTilingFeatures, need);
+    if ((fp.optimalTilingFeatures & need) != need) { printf("RESULT SKIP colour 0 format lacks features 0x%x\n", need & ~fp.optimalTilingFeatures); return 0; }
+  }
   float pr = 1; VkDeviceQueueCreateInfo qc = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &pr};
   VkDeviceCreateInfo dc = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc};
   VkPhysicalDeviceFeatures feat; memset(&feat, 0, sizeof feat);
@@ -769,7 +797,7 @@ int main(int argc, char **argv) {
         continue;
       }
       // batch 4: layered expectation (clear, then each draw in order), scissor, texture, blend, expect=
-      int edge = 0, cov = 0; uint32_t e = AFMT[READATT] == 3 ? 0 : CLEAR_WORD; // R,G,B,A word before the target's format swap
+      int edge = 0, cov = 0; uint32_t e = HAVE_EXPCLR ? EXPCLR : AFMT[READATT] == 3 ? 0 : CLEAR_WORD; // R,G,B,A word before the target's format swap
       int insc = x >= SCX && x < SCX + SCW && y >= SCY && y < SCY + SCH;
       for (uint32_t dr = 0; dr < DRAWS && insc && !VRATE; dr++) {
         int c = coveredp(dr ? POS2 : POS, x + 0.5f, y + 0.5f);
@@ -780,11 +808,11 @@ int main(int argc, char **argv) {
         if (dr == DRAWS - 1) e = HAVE_EXPECT ? EXPECT : BLEND ? blendw(s, e) : s; else e = HAVE_EXPECT1 ? EXPECT1 : s;
       }
       want = (READATT ? AFMT[READATT] == 1 : BGRA) ? swaprb(e) : e;
-      if (rl < 64) row[rl++] = w == (AFMT[READATT] == 3 ? 0u : READATT ? (AFMT[READATT] == 1 ? swaprb(CLEAR_WORD) : CLEAR_WORD) : want_clear) ? '.' : w == want ? '#' : '?';
+      if (rl < 64) row[rl++] = w == (HAVE_EXPCLR ? EXPCLR : AFMT[READATT] == 3 ? 0u : READATT ? (AFMT[READATT] == 1 ? swaprb(CLEAR_WORD) : CLEAR_WORD) : want_clear) ? '.' : w == want ? '#' : '?';
       if (edge) { skip++; continue; }
       inside += cov;
       if (cov) { int k = 0; while (k < 8 && hn[k] && hw[k] != w) k++; if (k < 8) { hw[k] = w; hn[k]++; } }
-      uint32_t md = maxdiff(w, want); if (md > worst) worst = md;
+      uint32_t md = AFMT[READATT] >= 4 ? maxdiff10(w, want) : maxdiff(w, want); if (md > worst) worst = md;
       if (md <= TOL) ok++; else if (bad++ < 8) printf("BAD x=%u y=%u got 0x%08x want 0x%08x\n", x, y, w, want);
     }
     row[rl] = 0; if (W <= 64 && H <= 64) printf("ROW %3u %s\n", y, row);

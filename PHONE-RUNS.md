@@ -255,3 +255,10 @@ blend 7 erase). Folder $PVRSP/capst (README.txt has the one-line run, pred.txt s
 
 ## capst + vcompc (2026-12-18 02:38-02:41)
 capst 28 jobs (prepared 7cc669b): 18 exit 0 PASS (load vs clear incl. 780x1740, first-draw blend, R32F masks/additive, erase + 2 factor pairs, premul on RGBA16F). The 10 texture jobs were refused by captri19 (generator wrote check=1, the tool takes check=tex); rerun with check=tex: 10/10 exit 0. vcompc m2v_chol (vendor-compiled metal2vulkan compute kernel): PASS. iOS off, no reboot, PHONE-STOP re-armed. Outputs in $PVRSP/capst/out.run1 + out, vcomp/compute/cap/out.
+
+## capfmt (2026-12-18, prepared, not run)
+10 jobs for the formats runtime-floor.json lacks (50 home-screen pipelines A2R10G10B10 target, 2 R32F blend): FORMATQ query of
+A2R10G10B10/A2B10G10R10/R32_SFLOAT feature bits; per A2 format clear + 6 opaque colours, premul over onto clear and onto a draw;
+R32F additive over a draw. Missing feature bit -> RESULT SKIP, exit 0, before vkCreateDevice. Generator pvr/sh/gencapfmt.py,
+captri19 (+fmt0=a2r10/a2b10, expclr, fmtq, fmtchk). Folder $PVRSP/capfmt (README.txt one-line run, pred.txt sha256 4017abcf...).
+runcap --list: 0 problems.
