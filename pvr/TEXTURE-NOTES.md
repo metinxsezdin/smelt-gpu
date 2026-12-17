@@ -524,3 +524,29 @@ All USC/PDS program words (k02's per-draw program with the sample group `3010703
 end-of-tile), the descriptor page 0x8000020c00 (pair `00001002 04000ffe`), the driver sampler 0xf04000fff0 and the +0
 entry `000c5b6d 0 00021000 80` [constants, never vary], the vertex/PDS data, tri.cmd (mkown lin, 66 own / 56 constant).
 Own: image entry, sampler entry, coordinates, texture-state mapping, target layout words.
+
+### 13.5 Sample and blend groups, offline decode (`pvr/tools/sampdec.py`; batch 9 prepared, not run)
+Sample group (`..3e`), from cap4 + cap6:
+| Field | Rule | Label |
+|---|---|---|
+| form | 1 word: coordinate straight from a DOUTI varying (`b388303e`) or gl_FragCoord (`b3a8203e`); 2 words: coordinate in registers; 3 words: textureOffset | [meas] |
+| offset | third word `800c8100` for every offset; word 1 bit 31 clear when it follows; the offset value comes from an extra move group | [meas, 3 points] |
+| second sample in one program | word 1 bit 15 | [fit 58/58, held-out 15/15] |
+| word 1 bits 16-30 = 0x4240, bits 0-3 = 8 | constant (b37 bits 0-3 = 0: result feeds an fmul) | constant |
+| sampler/image settings | filter, address, border, bias, maxLod, aniso, unnorm, format, swizzle, size: no bit of the group changes | [meas] |
+| `c2400068` vs `c2400d28` | not the filter: s01 also moved u to 0.5; `d28` whenever u comes through the immediate/table move form, `068` when both coordinates are DMA'd | [fit] (corrects 12.4) |
+| components | rgba `3010703e`; .rg `1410703e`; .ba `2031a93e`/`2031e03e` | [meas], bit split open |
+Varying, not decoded: word 0 bits 7, 8-15, 19-21, 26-29; word 1 bits 4-11 (follow the coordinate register layout). The
+descriptor-pair register is not in word 1 (same word for pairs at shared 1 and 2) [open]. texelFetch `3010313e ca400c28` (1 point).
+
+Blend tile-write group, one RGBA8 target (words in 12.4): a second word appears iff the alpha factors differ from the
+colour factors [fit 8/8]; word 0 bits 9 and 14 (`76aa` vs `34aa`) are set iff no blend and mask 0xf, i.e. no destination
+read [fit 8/8]; dst ONE vs 1-SA with src ONE = bits 29-30 [fit, 2 points]. Factor codes, equation and mask: open.
+Batch 9 (`pvr/sh/gencap9.py`, `pvr/captri9.c` = captri2 + `bf=S,D,SA,DA,OP,AOP` with blend=7): 46 runs (20 sample,
+26 blend), 12 blind (expected words frozen in `SP/cap9/blind.json`, scored once by `sampdec.py SP/cap9`), 7 held out;
+not run (PHONE-STOP; cap8 goes first). In-place tile reads and several attachments moved to ATTACH-NOTES (other agent).
+
+What a compiler can emit today for one sample: PDS DMAs the descriptor pair (image index, sampler index) to shared 1-2
+and the coordinates to shared 6-7 (or DOUTI a varying); two convert moves `06228e0b 80400800` / `06a2ce1b 80400800`;
+the sample group `3010703e c2400068` verbatim, only with exactly that register layout (fields not decoded); all sampler
+and image settings go into the 0xf0... entries (12.2-12.3), none into the shader.
