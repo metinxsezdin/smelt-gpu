@@ -207,3 +207,8 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   - `own16`: WRONG PICTURE (exit 2), 0 of 1024, target untouched (`HASH 65433dc5`, `written_outside=0`). Cause found offline: `0xe00024a000 +0x00/+0x04` (end-of-tile store group, previously hardcoded as `2520019c 80000478` because all prior targets lived at `0x800036f000`) encodes the linear target address `0x0036f000` via `size.rs` `SCATTER`/`SCATTER_LO` (`0x003b6000` -> `0x6128019c 0x80000430`). `PHONE-STOP` left in place.
 - 2026-12-17 22:54:50-22:54:52, under the user's yes for `own16_b` (`own16` with ONLY `0xe00024a000 +0x00/+0x04` patched to `0x6128019c 0x80000430`). Uptime continuous 198287 -> 198287, iOS 0, fault `addr 0x0`, TA fence 621 us, 3D fence 6 us, 3867 us total, `CLEANUP done, 0 errors`.
   - `own16_b`: **PASS** (exit 0), **1024 of 1024** (`HASH df7381dc`, `inside=208`, `written_outside=0`, tol 2 half-ULPs). First own RGBA16F target and first moved linear target VA proven on hardware; `size.rs` `usc_addr_words` rule confirmed. `PHONE-STOP` put back.
+- 2026-12-18 00:02, under the user's yes for `pm1` (ios3pm step 1, `$B/ios3pm/pm1`). iOS 0, no fault, TA 286 us, 3D 2 us, clean-up 0 errors.
+  - pm1 (`fin_rgb_ours` + our premultiplied-over write word `f4b22c6a` from `isel::premul_over` at `0xe000249634` + texel (1,2) alpha ff -> 80;
+    prediction `ff9a4c77` frozen before the run, sha256 `507a8faa…`): WRONG PICTURE (exit 2), 896 ok / 128 bad. The 128 bad pixels (the half-alpha
+    texel's footprint, e.g. x=15..16 y=9..10) read `807a4c77` = the unblended value: the write word alone does not blend. Likely missing:
+    the draw-state blend word (`B_premul_32` has ISPA `022e0f00` at `0x800037d128`). PHONE-STOP put back.
