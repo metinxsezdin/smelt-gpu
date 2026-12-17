@@ -46,6 +46,27 @@ pub fn specialize(bytes: &[u8], entry: &str) -> Result<Entry, Error> {
         .map_err(|e| Error::Air(format!("specialize: {e:?}")))
 }
 
+/// As [`specialize`], with Metal function constants: (index, MTLDataType value, little-endian bytes), as recorded.
+pub fn specialize_with(bytes: &[u8], entry: &str, consts: &[(u32, u32, Vec<u8>)]) -> Result<Entry, Error> {
+    let bc = bitcode_of(bytes, entry)?;
+    let mut m = Meter::new(&Budget::default());
+    let d =
+        metal2vulkan_air::decode(bc, &mut m).map_err(|e| Error::Air(format!("decode: {e:?}")))?;
+    let mut constants = std::collections::BTreeMap::new();
+    for (i, t, b) in consts {
+        let ty = metal2vulkan_air::metal::DataType::try_from(*t)
+            .map_err(|_| Error::Invalid(format!("function constant {i}: MTLDataType {t} unknown")))?;
+        constants.insert(*i, metal2vulkan_air::ConstValue { ty, bytes: b.clone().into() });
+    }
+    let r = SpecRequest {
+        entry: entry.to_owned(),
+        constants,
+        ..Default::default()
+    };
+    metal2vulkan_air::specialize(d, &r, &mut m)
+        .map_err(|e| Error::Air(format!("specialize: {e:?}")))
+}
+
 /// Read AIR bytes and lower `entry` to our IR.
 pub fn lower_bytes(bytes: &[u8], entry: &str) -> Result<Func, Error> {
     lower(&specialize(bytes, entry)?)

@@ -283,3 +283,17 @@ refused. Census unchanged (no code change).
 2. Same program with bits 10-11 set (and 6): if PASS, emit the dot/two-lane start for every ALU program.
 3. Our passing move program (MOVE_TAIL) with the colour routed through one ALU copy so the tail becomes `800101dc` +
    `80126c6a`: if PASS, one tail for every program (drops the 0000029c form).
+
+## 2026-12-18: Home Screen vertex `fixed_vert_lph_spc` from our compiler (iOS step a)
+
+- The vertex function of the largest drawable Home Screen pipeline (queue 33, + `fixed_frag_lph_cph` blend, 18,189
+  binds) compiles: constants 0:bool 0, 3:uchar 0, 46:bool 0, 53:uchar 1, 54:uchar 0; descriptor 0 Float4, 1 Float2,
+  2 Float2, 3 Half4. IR = matrix (buffer 2) * position, uv * so.xy + so.zw (buffer 3), half4 colour moved.
+- Checked offline (`vertex_e2e::ios_home_fixed_vert`, blob read from ~/idroid-m0/run1, skipped if absent): interpreter
+  outputs equal those of the own replica vp_hm, and the words equal vp_hm's: full 60 words / 10 outputs, linked to the
+  colour-only fragment 54 words / 8 outputs (= vendor HM1, TARGET4-NOTES 14). The catalogue simulator does not run
+  P1 template words (`02a2ce0f ...` is not a catalogue form), so no word-level simulation.
+- API for platform: `vertex::from_air(blob, entry, consts, formats, live)` (consts = (index, MTLDataType, bytes),
+  formats = (location, MTLVertexFormat), live = `pair::live_varyings(frag)`), `vertex::air_func` for the IR + layout;
+  `lower::specialize_with` for function constants. Unread varyings are dropped before the layout, so their attributes
+  are not fetched (census.rs still builds the layout first; its accept/refuse is unchanged).

@@ -1255,6 +1255,78 @@ fn program_alu(slots: &[Src], kinds: &[Option<Kind>], pos_first: bool) -> Result
     Ok(w)
 }
 
+/// The IR and layout [`from_air`] compiles (for checking the program against the interpreter).
+pub fn air_func(
+    blob: &[u8],
+    entry: &str,
+    consts: &[(u32, u32, Vec<u8>)],
+    formats: &[(u32, u32)],
+    live: Option<&[String]>,
+) -> Result<(Func, Layout), Error> {
+    let (f, refused) = crate::lower::lower_collect(&crate::lower::specialize_with(blob, entry, consts)?);
+    let f = f?;
+    if let Some(r) = refused.first() {
+        return Err(unsup(r.clone()));
+    }
+    if f.stage != Stage::Vertex {
+        return Err(Error::Invalid(format!("{entry} is not a vertex function")));
+    }
+    let f = crate::passes::optimise(&f)?;
+    // unread varyings dropped first: the attributes only they read are then not fetched (vendor HM1 does the same)
+    let f = match live {
+        Some(k) => drop_dead_varyings(&f, k),
+        None => f,
+    };
+    let mut locs: Vec<u32> = f
+        .insts
+        .iter()
+        .filter_map(|i| match &i.op {
+            Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location),
+            _ => None,
+        })
+        .collect();
+    locs.sort();
+    locs.dedup();
+    let fm: std::collections::BTreeMap<u32, u32> = formats.iter().copied().collect();
+    let (mut attr_words, mut half_attrs) = (vec![], vec![]);
+    for k in locs {
+        // per-instance loads and the vertex_id mask are bound by select_vertex itself (as census.rs)
+        if crate::passes::instance_attr(k).is_some()
+            || (k == crate::lower::MASK_LOCATION && !fm.contains_key(&k))
+        {
+            continue;
+        }
+        // MTLVertexFormat: Float 28, Float2 29, Float3 30, Float4 31, Half2 25, Half4 27 [measured set, census.rs]
+        let w = match fm.get(&k) {
+            None => return Err(unsup(format!("attribute {k} not in the vertex descriptor"))),
+            Some(28) => 1,
+            Some(29) => 2,
+            Some(30) => 3,
+            Some(31) => 4,
+            Some(25) => { half_attrs.push(k); 1 }
+            Some(27) => { half_attrs.push(k); 2 }
+            Some(x) => return Err(unsup(format!("vertex format {x}: not measured"))),
+        };
+        attr_words.push((k, w));
+    }
+    let l = Layout { attr_words, half_attrs, ubo: true, ..Default::default() };
+    Ok((f, l))
+}
+
+/// Our vertex program for a recorded Metal vertex function: AIR library `blob`, `entry`, its function constants
+/// (index, MTLDataType, bytes), the pipeline's vertex descriptor (location, MTLVertexFormat), and the varying keys the
+/// paired fragment reads (`pair::live_varyings`; `None` keeps every output). The same path census.rs measures.
+pub fn from_air(
+    blob: &[u8],
+    entry: &str,
+    consts: &[(u32, u32, Vec<u8>)],
+    formats: &[(u32, u32)],
+    live: Option<&[String]>,
+) -> Result<VertexProgram, Error> {
+    let (f, l) = air_func(blob, entry, consts, formats, live)?;
+    select_vertex(&f, &l)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1138,3 +1138,99 @@ fn own_vertex_tex() {
         std::fs::write(out, format!("{{\"vs\":[{}],\"outputs\":{},\"vdm_w23_inputs\":{}}}\n", j(&p.words), p.outputs, p.vdm_w23_inputs)).unwrap();
     }
 }
+
+/// The Home Screen's vertex program `fixed_vert_lph_spc` (render-server queue 33, paired with the drawable blend
+/// variant of `fixed_frag_lph_cph`, 18,189 binds; IOS-SHADER-NEEDS 2026-12-18) from the recorded AIR library through
+/// `vertex::from_air`. Its IR computes the same outputs as the own replica vp_hm (interpreter, both linked and full);
+/// its words equal vp_hm's (linked: 8 outputs, = vendor HM1 per TARGET4-NOTES 14 / own_pair_hm; HM1 is a .map dump,
+/// not the .va.ta3d form `vcap` reads, so it is not re-read here).
+/// The blob is read at run time from ~/idroid-m0/run1/blobs (private recording data, never in git); skipped if absent.
+#[test]
+fn ios_home_fixed_vert() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::vertex::{air_func, drop_dead_varyings, from_air};
+    const BLOB: &str = "255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad";
+    // function constants and vertex descriptor of that pipeline as the recording binds them (census.py walk)
+    let consts: Vec<(u32, u32, Vec<u8>)> =
+        vec![(0, 53, vec![0]), (3, 49, vec![0]), (46, 53, vec![0]), (53, 49, vec![1]), (54, 49, vec![0])];
+    let formats = [(0, 31), (1, 29), (2, 29), (3, 27)];
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let path = Path::new(&home).join("idroid-m0/run1/blobs").join(BLOB);
+    let Ok(blob) = std::fs::read(&path) else {
+        eprintln!("skip: {} absent", path.display());
+        return;
+    };
+    let hm = compile("vert", "vp_hm").unwrap();
+    let colour = |f: &Func| -> String {
+        f.insts.iter().find_map(|i| match &i.op {
+            Op::Output { output: Output::Varying { key }, comp: 3, .. } => Some(key.clone()),
+            _ => None,
+        }).unwrap()
+    };
+    let lh = Layout { attr_words: vec![(0, 4), (1, 2), (2, 2)], half_attrs: vec![2], ubo: true, ..Default::default() };
+    for linked in [false, true] {
+        let live_home = linked.then(|| vec!["generated(9color_linDv4_Dh)".to_string()]);
+        let (f, l) = air_func(&blob, "fixed_vert_lph_spc", &consts, &formats, live_home.as_deref()).unwrap();
+        let p = from_air(&blob, "fixed_vert_lph_spc", &consts, &formats, live_home.as_deref()).unwrap();
+        assert_eq!(p, select_vertex(&f, &l).unwrap());
+        let (h, lh) = if linked {
+            let c = colour(&hm);
+            let la = Layout { attr_words: vec![(0, 4), (2, 2)], ..lh.clone() };
+            (drop_dead_varyings(&hm, &[c]), la)
+        } else {
+            (hm.clone(), lh.clone())
+        };
+        let q = select_vertex(&h, &lh).unwrap();
+        // same semantics: attributes in location order, matrix buffer (16 words) and scale/offset buffer (4 words)
+        let bufs = |f: &Func| -> (u32, Option<u32>) {
+            let mut n: HashMap<u32, u32> = HashMap::new();
+            for i in &f.insts {
+                if let Op::LoadBuf { binding, .. } = &i.op {
+                    *n.entry(*binding).or_default() += 1;
+                }
+            }
+            (*n.iter().find(|x| *x.1 == 16).unwrap().0, n.iter().find(|x| *x.1 == 4).map(|x| *x.0))
+        };
+        let locs = |f: &Func| -> Vec<u32> {
+            let mut v: Vec<u32> = f.insts.iter().filter_map(|i| match &i.op {
+                Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location),
+                _ => None,
+            }).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        let (ah, bh) = (locs(&f), bufs(&f));
+        let (ar, br) = (locs(&h), bufs(&h));
+        assert_eq!(ah.len(), ar.len());
+        for seed in 0..8u32 {
+            let v = |i: u32| ((seed * 7 + i * 13) % 17) as f32 / 8.0 - 1.0;
+            let env = |a: &[u32], b: (u32, Option<u32>)| {
+                let mut e = Env::default();
+                for (k, &loc) in a.iter().enumerate() {
+                    e.set(Input::VertexAttr { location: loc }, &(0..4).map(|c| v(4 * k as u32 + c).to_bits()).collect::<Vec<_>>());
+                }
+                e.buffers.insert(b.0, (0..16).map(|i| v(50 + i).to_bits()).collect());
+                if let Some(s) = b.1 {
+                    e.buffers.insert(s, (0..4).map(|i| v(80 + i).to_bits()).collect());
+                }
+                e
+            };
+            let (x, y) = (run(&f, &env(&ah, bh), None).unwrap(), run(&h, &env(&ar, br), None).unwrap());
+            let vals = |r: &smelt_shaderc::interp::Result_| -> Vec<u32> {
+                // position, then each varying by its component count (uv 2, colour 4: names differ), comps in order
+                let n = |o: &Output| r.outputs.keys().filter(|k| &k.0 == o).count();
+                let mut o: Vec<_> = r.outputs.iter().map(|((o, c), v)| (!matches!(o, Output::Position), n(o), *c, *v)).collect();
+                o.sort_by_key(|t| (t.0, t.1, t.2));
+                o.iter().map(|t| t.3).collect()
+            };
+            assert_eq!(vals(&x).len(), vals(&y).len(), "linked {linked}");
+            let (vx, vy) = (vals(&x), vals(&y));
+            assert_eq!(vx, vy, "linked {linked}: outputs");
+        }
+        assert_eq!((p.words.clone(), p.outputs), (q.words.clone(), q.outputs), "linked {linked}: words vs vp_hm");
+        assert_eq!(p.shared_dmas.iter().map(|d| (d.dst, d.words)).collect::<Vec<_>>(),
+                   q.shared_dmas.iter().map(|d| (d.dst, d.words)).collect::<Vec<_>>());
+        eprintln!("fixed_vert_lph_spc linked {linked}: {} words, {} outputs, = vp_hm", p.words.len(), p.outputs);
+    }
+}
