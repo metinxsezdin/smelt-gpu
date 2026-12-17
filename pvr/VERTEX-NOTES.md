@@ -216,3 +216,110 @@ PASS/FAIL is then not the result; the dump is.
 7. Constant stream/state words (section 3) stay copied; varyings (v22-v26) are needed as soon as the fragment shader
    reads one (not for M1's flat colour).
 8. Then the fragment half (other notes) and the per-render/bg/eot programs (still vendor code) for "no vendor bytes".
+
+## 7. Batch V1 results: 23 captures (scratchpad `cap3/vert`, 2026-12-17), analysed offline
+
+Captured: v00-v06, v14-v18, v20-v30 (v07-v13, v19 need captri options, not run). Picture FAIL as expected for v01, v06,
+v14, v18, v20, v26, v30; v05 also failed (y = 0.5x + 0.25 makes the triangle degenerate).
+
+### 7.1 Score of the genvert predictions (unchanged, scored before any refit; `genvert.py --score`)
+**12 right, 2 right only through a hedge (v15, v27), 5 partly (v05, v06, v16, v22, v23), 3 wrong (v04, v20, v30), 1 void (v21).**
+- v16 P: the literal block still holds `0x55555556` (`%3` stays, the prediction said it would go) and the shared PDS lost its USC task.
+- v04 W: 0.0 is not a special source; it is a literal (shared DMA `90004002`, cb+0x100 = `0 3f800000`, code = v00) [meas].
+- v20 W: the DOUTU high word stays 0 with temp-using ALU groups; so bits 33+ are **not** a temp count. High word 2 appears in
+  the base program, v15, v16, v17 (all with an indexed read `p.v[i]` / `k[i]`); 0 in v14, v05, v20, v29, v30 (ALU, no index)
+  [meas]. Indexed-read flag: [guess]. In v20 the stream, the vertex PDS data and the state words are identical to v00 [meas]:
+  no captured word outside the code carries a temp count.
+- v30 W: negation is not a modifier of the output group: two ALU groups `2f8e8204 00085080` / `2fce8204 000a5080` (bit 44 set,
+  the batch-4 fneg bit) write temps that the output groups read [meas]. v29 (x2) has the same shape with `af8e8814 08004080`.
+- v22 P: VDM w21/w26 do not change; **w20** does (below). v23 P: two places change (state+0x40 and the iterator words).
+- v21 V: identical to v00 (the compiler folded `* 0.0`).
+
+### 7.2 Output groups (one word, low 7 bits 0x3a, bit 31 = end of group)
+Sources are labelled mechanically by `tools/vtxout.py`: A0/A1 = first/second fetched attribute word, Sn = ao + position of
+the literal in the DMA'd block. Rule frozen on v00, v01, v03, v06, v18; everything else held out.
+
+| Bits | Meaning | Evidence |
+|---|---|---|
+| 18 | bank: 1 = attribute, 0 = shared literal | [fit] 5/5 captures, no counter-example in the held-out set |
+| 16-17, 21 | set when the source is an ALU temp (`8145..`, `8146..`, `8165..`, `8160..`) | [meas], not separated |
+| 12-15 | source nibble: A0 = 5, A1 = 4, S2 = 2, S3 = 3; S4 = 8 [guess, v18 alone] | [fit] 5/5; held-out 10/15, see below |
+| 24 / 25 | 1 / 0 on every output group but the last; the last has bit 25 (and 26 in v25) | [meas] 23/23 programs |
+| 20-23 | one bit set: 22 on non-last groups, 21 / 20 / 23 on the last (varies) | [meas], meaning [unk] |
+| 7, 8-11 | output slot plus something else | [unk] (below) |
+
+- Held-out 10/15 (multiset test, slot-free), but weak: v02, v04, v21 have group words all present in the fit set, and v20,
+  v27-v30 reuse v00's z/w words; only **v14 and v26 are independent passes**. Misses: v05 and v22-v25 (below). What the data
+  supports: in the 4-output layout with literals at ao 2, nibble 2/3 = S2/S3 and bit 12 = A0/A1 (v00-v04, v06).
+- Miss v05: it fetches one word only (ctrl `80000001`) and its A0 group reads nibble 4, not 5. So the attribute code is
+  not an absolute word number [meas]. v06 is consistent: the group with nibble 4 writes z = pos.y, nibble 5 writes w = pos.x.
+- **Varying programs break the shared rule:** the same word `81402e3a` reads 0.5 from S6 in v22 and from S4 in v24, and the
+  colour words S2.. are read with nibbles 8, 9, a, b [meas]: a counter-example to an absolute table, scored as MISS. Either the
+  varying programs see the shared bank at another base or the nibble is not an absolute index [unk].
+- **Output slot: not decoded.** With 4 outputs bit 8 = 1 exactly for z/w (20/20 groups of the fit set) [fit]; with 5 or more
+  outputs it fails (v22 z has bit 9 instead). Bit 7 is not slot and not source: v00 z and v03 z have the same slot and source
+  and differ only in bit 7 (and v18 x, y read the same S2 with bit 7 = 1, 0) [meas].
+- **Special sources 0 / 1: none seen.** 0.0, 0.5, 1.0, 2.0 all come as shared literals (v04, v18, v03, v29) [meas].
+- Shared literal DMA: one word per distinct literal, in first-use order (v06 `1.0, 0.5`; v03 one word) [meas]; ao 2 in vb
+  programs, ao 4 in v17, ao 0xa in the base.
+
+### 7.3 Varyings (v22-v26) and the words outside the code
+Output count n = 4 + varying components (+1 for gl_PointSize or one clip distance).
+
+| Where | Rule | Evidence |
+|---|---|---|
+| VDM w20 | `0x08000000 \| (2n) << 18 \| L`, L = 0 (n=4), 0x78 (5), 0x6c (6), 0x5c (8), 0x48 (12) | [meas] 5 values of n; L not explained |
+| state+0x3c | top byte = n; bit 18 = point size written (v27 `05050000`); bit 0 = clip distance (v28 `05010001`) | [meas] |
+| state+0x40 | smooth varying components in bits 0-9 (4, 2, 8), flat ones << 10 (`0x400`) | [meas] 5 captures |
+| state+0x10 / +0x14 | fragment PDS data offset 0, bit 31 set in `0x800000d1` when the fragment reads varyings | [meas] |
+| fragment PDS code | v22 `03000000 00000000 030d0202 80400000 f0000004 f400080c`; v23 flat `000c0202 80000000 00000000 00000000 f4000004`; v24 `..03050202..`; v25 two iterators `030d0202 00400000`, `030d0a0a 81400000` | [meas], fields not decoded (another agent's area) |
+| VDM w18/w28/w30 | +4/+2 when the state block moves by 0x10 (an extra literal line) | [meas], already built by vtx.py |
+
+Varying values in v22-v25 are written by one output group per component, after the position groups [meas]. v26 computes
+the varying with two ALU groups first.
+
+### 7.4 Built-ins and the vertex PDS without inputs
+- v14 (gl_VertexIndex): vertex PDS `f0002301 fc00281a`, ctrl `80000001` unchanged; first USC group `cac80340 10080980` is a
+  conversion (batch-4 `ca8...` family) [meas].
+- v15 (gl_InstanceIndex): two `dout.W ptemp64[0]` words, data words 4/5 = `00000001`, `80000042`; conversion group
+  `caca0740` instead of `cac80340` [meas]. Reading: vertex id = low word -> unified reg 0, instance id -> ctrl 0x42 (bits 0-1 = 2,
+  bit 6) [guess, one sample; Mesa puts ao at bit 13, which would give ao 0 for both].
+- v18 (constant position): vertex PDS is a single `fc003012` (DOUTU, end, cc), and VDM w23 loses bit 22
+  (`00400004` -> `00000004`): bit 22 = "the vertex PDS writes inputs" [guess, one sample].
+- v16, v17: the shared program loses its USC task when the push-constant arithmetic goes (v16) or gains a different one (v17).
+
+### 7.5 vtx.py vertex-buffer path: held-out test (rules unchanged)
+`inputs/build/compare` on v00, v02, v03, v04 with `{vb: 1, size: 32, tris: 1}`: **4/4 captures, 32/32 objects byte for
+byte** [test], as pre-registered. What it really exercised: v00, v02, v04 have vertex PDS code, data and stream words identical
+to r09 (fit), addresses included, so the fetch-word rule got no new input; v03 tests the shared DMA with one word
+(`90004001`, predicted beforehand). The only capture that varies the fetch ctrl is v05 (`80000001`, one word): 8/8, not
+pre-registered. Run afterwards: v01, v05, v06, v14, v20, v21, v29, v30 also 8/8; v27/v28 fail only on w20; v16, v18 fail
+(shared program without a USC task, no dout.W); v15, v17, v22-v26 are not parsed by `inputs()` (other layouts). Caveat:
+`inputs()` detects vb by `d[6] == 0x80000002` and misreads v05 (`80000001`) unless vb=1 is passed.
+
+## 8. First vertex program of ours (vertex-buffer path): plan, nothing run
+
+Output in scratchpad `vown/` (vendor data, not in the repository); run sheet `vown/stage/RUNS.txt`.
+- **Baseline = genvert v00_vb.va as tri_va.bin**: same 31 buffers as r03_va (only cb, PDS data/code, stream and the USC
+  buffer at 0xe000246000 differ) [meas]; tri.cmd unchanged (r02 and r09 commands differ only in TA +0xa0, GFX-NOTES).
+  The vertex buffer 0x8000372000 is not in the dump; rawtri allocates it zeroed. So rawtri needs `--vb` (diff
+  `vown/rawtri_vb.diff`, 43 lines): write the 6 position floats (+ shift) there, check cb+0x20 = c3965a21 instead of the
+  pos=0 push constants. Host build: under `--dry` all patches apply, no STOP; without `--vb` rawtri stops at the constant check.
+- **Our code = the 5-word vertex program at 0xe000249480**, patched in place with the existing `--patch` (USC range):
+  no PDS, stream or rawtri range change is needed for M1.
+- Encoded with decoded fields only: the source nibble (bit 12) of output groups. Copied from the vendor: all other bits of
+  each group (slot, bit 7, bits 20-25), the end group `1c030080`, the vertex/shared PDS code and data, the fetch word, the
+  stream, state and every other buffer.
+
+| Run | Change | Predicted picture | A failure means |
+|---|---|---|---|
+| R1 | none (`--vb`) | PASS, v00 map | vb replay or our vertex-buffer write broken (all '.' / '-' / fault) |
+| R2 | shift 4 in the vertex data | PASS (rawtri checks the shift) | GPU reads stale vertex data |
+| R3 | x <- A1, y <- A0 (bit 12 in groups 0, 1; = vendor v01 words) | exactly the v01 map (mirrored) | patch not reaching the program |
+| R4 | w <- S2 = 0.5 with the vendor v03 word `8220253a` | triangle doubled (`exp_r4.txt`) | wrong source or slot (z/w = 1.0 is not clipped: v03 drew with z = w) |
+| R5 | w <- S2 with our word `822025ba` (bit 12 only, bit 7 kept) | = R4 | bit 7 takes part in source/slot |
+
+For the Rust `draw`: the same two things (6 floats at the vertex buffer, the USC words) once it replays the vb layout.
+Still missing before a vertex program can be written without vendor words: the slot field and bit 7 (a batch varying only
+the output order with fixed sources: e.g. `vec4(pos, 0.5, 1.0)` vs `.yxzw`, `.xywz`, `.zwxy` with distinct literals), and
+the shared numbering of varying programs.

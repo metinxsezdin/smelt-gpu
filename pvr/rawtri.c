@@ -50,6 +50,7 @@ _Static_assert(sizeof(struct pvr_cmd) == 32, "bridge header");
 #define VA_CONST 0x8000375000ull    // push constants of the two shaders: 3 x,y float pairs, triangle count, pad, then RGBA floats at +0x20
 static uint32_t colour = 0xff0000ffu; static int shift; // triangle colour (ABGR) and shift to the right in pixels
 static uint32_t expect; static const char *patch_file;   // expected triangle pixel word; code patch file (or none)
+static int vb; // --vb: tri_va.bin is a vb=1 dump (genvert v00_vb.va): positions come from the vertex buffer 0x8000372000
 #define USC_LO 0xe000000000ull   // USC code heap (heap 4) up to the next heap base
 #define USC_HI 0xe900000000ull
 
@@ -386,6 +387,15 @@ static int set_constants(void) {
   volatile uint32_t *k = 0; for (int i = 0; i < nprep; i++) if (prep[i].va == VA_CONST) k = prep[i].cpu;
   static const float base[6] = {-0.5f, 0.5f, 0.5f, 0.5f, 0.0f, -0.5f}; uint32_t w;
   if (!k) return fail("no constants buffer", 0);
+  if (vb) { // v00_vb dump: no vertex push constants (cb+0 is zero), colour c3965a21 at cb+0x20; positions go to the vertex buffer
+    if (k[0] != 0 || k[6] != 0 || k[8] != 0x3e048485u) return fail("constants differ from genvert v00_vb, word", k[8]);
+    volatile uint32_t *v = hidden[16].cpu; if (hidden[16].va != 0x8000372000ull || !v) return fail("no vertex buffer", 0);
+    for (int i = 0; i < 6; i++) { float x = base[i] + (i % 2 ? 0.0f : (float)shift * 2 / SIZE); memcpy(&w, &x, 4); v[i] = w; }
+    for (int i = 0; i < 4; i++) { float c = (float)(colour >> (8 * i) & 0xff) / 255.0f; memcpy(&w, &c, 4); k[8 + i] = w; }
+    __sync_synchronize();
+    for (int i = 0; i < 6; i++) { float x = base[i] + (i % 2 ? 0.0f : (float)shift * 2 / SIZE); memcpy(&w, &x, 4); if (v[i] != w) return fail("vertex buffer readback, word", (uint32_t)i); }
+    return 0;
+  }
   for (int i = 0; i < 6; i++) { memcpy(&w, &base[i], 4); if (k[i] != w) return fail("constants differ from captri pos=0, word", (uint32_t)i); }
   if (k[6] != 1 || k[8] != 0x3f800000) return fail("constants differ from the baseline", k[6]);
   for (int i = 0; i < 3; i++) { float x = base[2 * i] + (float)shift * 2 / SIZE; memcpy(&w, &x, 4); k[2 * i] = w; }
@@ -451,6 +461,7 @@ int main(int argc, char **argv) {
   int has_expect = 0; char *av[8]; int ac = 0; // take --patch FILE and --expect ABGR out; the rest is parsed as before
   for (int i = 0; i < argc; i++) {
     if (i && i + 1 < argc && !strcmp(argv[i], "--patch")) { patch_file = argv[++i]; continue; }
+    if (i && !strcmp(argv[i], "--vb")) { vb = 1; continue; }
     if (i && i + 1 < argc && !strcmp(argv[i], "--expect")) { char *e; expect = (uint32_t)strtoul(argv[++i], &e, 16); if (*e) return 2; has_expect = 1; continue; }
     if (ac == 7) return 2;
     av[ac++] = argv[i];
@@ -460,7 +471,7 @@ int main(int argc, char **argv) {
   if (argc == 4 && !strcmp(argv[1], "--kick")) { colour = (uint32_t)strtoul(argv[2], 0, 16); shift = atoi(argv[3]); if (shift < -8 || shift > 8) return 2; argc = 2; }
   int stage = argc != 2 ? 0 : !strcmp(argv[1], "--connect") ? 1 : !strcmp(argv[1], "--alloc") ? 2 : !strcmp(argv[1], "--context") ? 3 : !strcmp(argv[1], "--kick") ? 4 : 0;
   if (!stage || ((patch_file || has_expect) && stage != 4)) {
-    fprintf(stderr, "usage: rawtri [--dry] --connect | --alloc | --context | --kick [COLOUR_ABGR_HEX SHIFT_PIXELS] [--patch FILE] [--expect ABGR_HEX]\n"); return 2; }
+    fprintf(stderr, "usage: rawtri [--dry] --connect | --alloc | --context | --kick [COLOUR_ABGR_HEX SHIFT_PIXELS] [--patch FILE] [--expect ABGR_HEX] [--vb]\n"); return 2; }
   if (!has_expect) expect = colour;
   setvbuf(stdout, 0, _IOLBF, 0);
   if (stage >= 3 && load_cmd()) return 1;

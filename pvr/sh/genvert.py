@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Vertex shader variants of tri.vert / tri_vb.vert, one open question each (see pvr/VERTEX-NOTES.md, "Batch V1").
 
-usage: genvert.py OUTDIR [--spv] [--list]
+usage: genvert.py OUTDIR [--spv] [--list] | --score
     writes OUTDIR/<name>/{tri.vert | tri_vb.vert, tri.frag} (+ .spv with --spv, host glslc from tools/paths.py)
     and prints, per variant: priority, captri arguments, what captri must be able to do, the question and the
     predicted change. --list prints the table only.
@@ -134,6 +134,29 @@ V = {
              'negate as a source modifier of the output group', 'same 4 groups with one more bit set in the x/y groups'),
 }
 
+# Scores of the predictions above, written after the 23 captures of 2026-12-17 (cap3/vert); the predictions are unchanged.
+# R right, P partly (one claim wrong), W wrong, H right only through a two-way hedge, V void (the variant did not test it).
+SCORE = {
+ 'v00_vb': ('R', 'identical to r09'), 'v01_yx': ('R', 'only the attribute groups change (bit 12)'),
+ 'v02_zw': ('R', 'code identical, cb+0x100 = 3e800000'), 'v03_w1z': ('R', '90004001, z and w read the same source nibble; bit 7 also moved'),
+ 'v04_z0': ('W', '0.0 is a literal: 90004002, cb+0x100 = 0, 1.0, code = v00'),
+ 'v05_xx': ('P', 'two ALU groups (12 + 8 bytes), not one; output reads a temp (right); fetch ctrl 80000001 (pos.y unused)'),
+ 'v06_ord': ('P', 'literal block reordered (1.0, 0.5) so shared sources renumber; attribute groups stay first, other output bits'),
+ 'v14_vid': ('R', 'PDS unchanged; cac80340 conversion group, then output groups'),
+ 'v15_iid': ('H', 'second dout.W (f0002b01, ctrl 80000042), not 80000002'),
+ 'v16_vonly': ('P', '17 groups and same vertex PDS right; 55555556 kept although %3 stays (the clause said without it); shared PDS changed (no USC task)'),
+ 'v17_k': ('R', 'no cb+0 DMA; table in the literal block (8 words, ao 4)'),
+ 'v18_const': ('R', 'fc003012 only; shared DOUTD-only (3 literals); stream w23 bit 22 cleared'),
+ 'v20_tmp': ('W', 'DOUTU high word stays 0 with temp-using ALU groups'),
+ 'v21_tmp8': ('V', 'byte-identical to v00: the compiler folded *0.0'),
+ 'v22_vary': ('P', '8 output groups and iterator words right; VDM w21/w26 unchanged, w20 changes instead'),
+ 'v23_flat': ('P', 'vertex code = v22 (right); state+0x40 AND the fragment PDS iterator words differ (two places, not one)'),
+ 'v24_v2': ('R', 'output count 6 (w20 field 12, state+0x3c 06)'), 'v25_two': ('R', '12 output groups'),
+ 'v26_attr': ('R', 'like v22 plus two ALU groups'), 'v27_psize': ('H', 'one extra output group (second branch)'),
+ 'v28_clip': ('R', 'one extra output group, count +1 (w20, state+0x3c)'), 'v29_w2': ('R', 'literal 2.0 + two fmul groups, no rcp'),
+ 'v30_neg': ('W', 'no source modifier: two separate fneg-like ALU groups (bit 44) feed the output groups'),
+}
+
 
 def body_src(vb, decl, body):
     return '#version 450\n' + decl + 'void main() {\n  ' + body + '\n}\n'
@@ -154,6 +177,11 @@ def frag_src(kind):
 def main():
     a = sys.argv[1:]
     if not a: print(__doc__); return 1
+    if a[0] == '--score':
+        for n, (k, why) in SCORE.items(): print('%s %-10s %s' % (k, n, why))
+        from collections import Counter
+        print(' '.join('%s %d' % kv for kv in sorted(Counter(k for k, _ in SCORE.values()).items())), 'of', len(SCORE))
+        return 0
     if a[0] == '--list':
         for n, v in V.items(): print('P%d %-10s %s\n   captri: %s\n   predict: %s' % (v[0], n, v[6], v[5], v[7]))
         print('%d variants (P1 %d, P2 %d, P3 %d)' % (len(V), *[sum(1 for v in V.values() if v[0] == k) for k in (1, 2, 3)]))
