@@ -651,3 +651,6 @@ the stop: o2 again after a 30 s pause, then o3 after a pause; or rawtex with raw
 | p6 | pmrep `--tol 1` | ff602010 | blended replay |
 | p7 | pm_own.set `--tol 1` | ffb04020 (B 0xaf/0xb0) | our texels under premultiplied blend |
 If p1 and p2 pass and p4 passes, o3 was explanation A.
+- **Change (coordinator, before any run):** no guessed packets go to the kernel driver. rawtex no longer sends 6.34/6.32;
+  the reservation, its two 'image_state' PMRs, heap 12 and the memory context are left to the disconnect/close (as the
+  vendor does). Everything else keeps rawtri's clean-up order. Dry loads p1-p7 redone: 0 packets 6.32/6.34, CLEANUP 0 errors.
