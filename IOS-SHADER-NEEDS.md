@@ -580,3 +580,19 @@ The first row is not overstated, but it is a format block.
 ### 2026-12-18 00:25: after pm3
 `census.py` counts c1 RGBA16Float and c2 R32Float as measured (`IOS3_EXTRA`, phone run pm3). Compiles 25,329 = 18.7 %; **drawable 24,386 binds
 = 18.0 %, 6 of 302 pipeline states** (was 300 = 0.2 %). 44 words of the pass in pm3 still come from captures (PHONE-RUNS.md pm3).
+
+## 2026-12-18: census of the iOS system metallibs (libcensus)
+`compiler/examples/libcensus.rs` over the loose `*.metallib` files of the iOS root on the phone (copied read-only, kept outside git): 316 files, 588 MB, 281 parse as metallibs (35 do not), 41,873 functions. Each function runs through `census` unspecialised (no function constants), so a function that needs constants counts as refused.
+
+| stage | compile |
+|---|---|
+| vertex | 6 / 1,414 = 0.4 % |
+| fragment | 20 / 2,579 = 0.8 % |
+| kernel | 0 / 24,472 = 0 % (census has no compute path: every kernel ends at "not a vertex or fragment function" at best) |
+| other (visible/extern/exported, not stages) | 0 / 13,408 |
+
+Top refusals (functions): other: air specialize, entry not found 12,892; kernel: builtin ThreadgroupPositionInGrid 4,954; kernel: builtin ThreadsPerGrid 4,624; kernel: 8/16-bit integer input 3,816; kernel: builtin ThreadPositionInThreadgroup 1,532; kernel: control flow 1,464; kernel: builtin ThreadIndexInSimdgroup 1,450; kernel: type Int 1,415; kernel: threadgroup parameter 1,042; kernel: 8/16-bit integer loads 862; kernel: texture form 524; other: air decode 513; vertex: patch (tessellation) stage 449; kernel: imageblock parameter 428; kernel: air specialize 339. Vertex/fragment only: vertex patch 449, fragment colour output form 265, fragment control flow 257, fast_rsqrt 256, conversion 234, FrontFacing 182.
+
+Frameworks by functions (compile %): GESS 12,836 (0); MetalPerformanceShaders 7,928 (0); CoreImage 3,911 (0); ShaderGraph 3,282 (0); Espresso 1,988 (0); AvatarKit 971 (0.6); CoreRE 954 (0); VFX 651 (0.2); GPUToolsReplay 603 (0.2); ComputeGraph 561 (0); CorePhotogrammetry 556 (0); QuartzCore 498 (0.8); NRFV3 437 (0); Morpheus 364 (0); VectorKit 353 (0.8).
+
+Compared with run1 (18.7 % of the binds compile): the system libraries are mostly compute (58 % kernels) and not weighted by use. The bind census counts what the boot actually draws; this one counts everything shipped. Not in loose files: the dyld shared cache files are 6.25 GB in all, and the metallibs embedded in it (`__TEXT,__metallib`) were not extracted or measured.
