@@ -75,6 +75,7 @@ def word(b): return sum((v & 255) << 8 * i for i, v in enumerate(b))
 
 
 RUNS = {}
+MAXRUNS = 60
 VH = '#version 450\nlayout(location = 0) in vec4 pos;\n'
 QD = 'layout(location = 1) in vec4 q;\n'
 UD = 'layout(push_constant) uniform U { mat4 m; vec4 a; vec4 b; } u;\n'
@@ -293,7 +294,7 @@ def main():
     if '--list' in a:
         for n, v in sorted(RUNS.items()): print('%-10s %s %-5s exp=%08x tol=%d  %s' % (n, v['fam'], 'BLIND' if v['blind'] else '', v['exp'], v['tol'], v['q']))
         print(len(RUNS), 'runs:', nfit, 'fit,', nbl, 'blind'); return 0
-    assert len(RUNS) <= 60 and nbl >= 15, (len(RUNS), nbl)
+    assert len(RUNS) <= MAXRUNS and nbl >= 15, (len(RUNS), nbl)
     cap = os.path.abspath(a[0])
     src = a[a.index('--push-from') + 1] if '--push-from' in a else None
     import paths
