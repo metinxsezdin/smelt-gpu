@@ -123,3 +123,4 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - Limit for all own runs until the partial-render store program (3D +0x1e4) is built and checked: at most 64 draws and 1,000 triangles per pass, no repeated
   full-screen draws, targets up to 1080x2410 (ATTACH-NOTES 16; a judgment, not a measurement). ccown6, capsz, g1-g3, pipes17 and ci40 are done without a stop; new own runs need
   the user's approval, vendor captures go on under the standing rules.
+| IR24 DONE (2026-12-17 18:57-18:58, vendor captures only, lock ir24) | `pvr/sh/genintr.py SP/ir24`, fit 12 then blind 6 after the rules froze (`pvr/sh/ir24-rules.txt`); TARGET4-NOTES section 12 | 18 | yes (standing approval) | off | vendor captures | 18/18 PASS, blind rules 4/6 | none |

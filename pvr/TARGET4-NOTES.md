@@ -273,3 +273,17 @@ rules frozen after the fit part in `pvr/sh/ci40-rules.txt` (sha256 73720297...67
 - Blind 5/10: OK xi_shl3 (byte for byte), xi_add3, xi_and3, xi_addz, xu_soy; FAIL xi_shr4 (not the shr5 form),
   xi_mul7 (2 words, not the mul5 literal form), xi_xor9 (other bits), xi_bfe2 (the compiler used an and/shift group),
   xu_two48 (see above).
+
+## 12. Batch ir24 (2026-12-17 18:57-18:58, vendor captures): integer register forms
+
+12 fit + 6 blind, all pictures PASS, iOS off. Generator `pvr/sh/genintr.py`, pred sha256 e428c227...c266, rules frozen
+after the fit part in `pvr/sh/ir24-rules.txt` (sha256 ad830f40...ccbe, commit c37d1d6) before the blind part.
+- add reg reg `000208b0 01b02020 040c0898 8000000x`; **sub = the same with word 2 `041c0898`** (bit 68 negates the second
+  source); mul reg reg `001228b0 03302004 040c0898 8000000x`; add of a uniform-derived temp `00824890 01b02000 840c0898`.
+  The last word's low byte changes with the operands (02/80/82). These are the register forms a compiler can use with a
+  constant loaded into a shared register by the PDS instead of an immediate.
+- and/or/xor/shifts on bytes of an rgba8 uint attribute: the compiler works on the raw 32-bit word with 0x78 groups
+  (`2093a278 2fb42108 9a009240`, ...), so these runs do not show a clean register-register and/or/xor.
+- Blind 4/6: OK xr_sub, xr_mul, xr_oru, xr_shru; FAIL xr_and (no 9a009240 word, a 4-word 1a009244 group instead), xr_xor
+  (9a009440 instead of 9a009240). Proven register forms: add, sub, mul. Still needing captures: and/or/xor/shl/shr with
+  two full 32-bit registers (r32 uint attributes), not byte fields.
