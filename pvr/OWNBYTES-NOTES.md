@@ -189,3 +189,82 @@ There are four programs at 0xda00012d00/50/90/e0. Each is 8 data words (`0000000
   only 3 groups to decode, and one ISA batch varying the clear colour or format would show them.
 - After that, shared (3 groups), then the vertex program (the vertex compiler).
 - The context programs are last. Test first whether an ordinary frame runs them at all: p_ctx.patch, its own approval.
+
+### 6.5 Platform build and dry runs (after f1b7289)
+- Built platform/ and the phone_tri example against origin/main (60bfdfa) in a worktree. The only change was a
+  local, uncommitted one: compiler/Cargo.toml's relative `../../idroid-build` path set to the absolute one. No
+  downloads. Result: builds, no errors, and all platform tests pass (6 test binaries, 24 tests).
+- Dry runs: `phone_tri --dry` for the 4 shapes of the run list: 32, `--rgba8` 32, 64, and 1080x2410.
+  - Method: a local, uncommitted dump in `run_desc` writes the final snapshot after `put_fragment` (the bytes that
+    are submitted). It was built once with pvrexec.rs before f1b7289 and once with it after.
+  - Result: all 4 snapshots are **byte-identical** (1291904 bytes each). The packet logs differ only in timing lines.
+- With `SMELT_NEEDED_ONLY=1` (runs 2, 3, 4, 6 of the list): 13051 words differ from the control, all of them cleared
+  words. The packet logs are the same apart from timing. RESULT FAIL is expected in dry mode (no GPU).
+
+### 6.6 Needed-only and context switches (why the run list must not be read as "safe for every frame")
+- The proofs that the cleared words are not needed are w3, lin, lin22 and s0_2080. Each is one short render with
+  no context switch, so they say nothing about what a context store/resume in the middle of a frame reads.
+- `NEEDED` keeps everything we know a context switch uses or may use:
+  - the 8 context store/resume USC programs (404 words);
+  - the 4 context SP programs (52);
+  - the generated context PDS programs and data;
+  - all four USC page 0 ranges (3 + 63 words, roles unknown; +0x800 is shaped like a context store).
+- They stay in `NEEDED` unless a run with a forced context switch shows otherwise. No such run exists yet.
+- Still cleared, though nothing known points at them: the rest of the context USC buffer 0xe000210000 (770 words) and
+  of the context PDS buffer 0xda00010000 (165 words), the whole of 0xe00023a000 / 0xe00023b000 (7744 USC words),
+  0xda00019000, 0xda0001e000, and most of 0xda0001a000 and 0xed00000000.
+  - gfxreach.py reaches none of these, not even from the context records.
+  - But it also reaches neither PDS page 0 nor USC page 0, and the phone showed both are needed. So the
+    reachability is incomplete, and these regions are possible targets of firmware or context-switch pointers we
+    do not know.
+- Consequence:
+  - needed-only must stay off for any render that can be preempted (every real frame) until a run with a forced
+    context switch passes;
+  - the phone run list in 6.2 proves only single uninterrupted renders.
+  - The 6.3 share does not depend on this: it counts these words neither as generated nor as needed.
+
+## 7. Batch bgpix: the background / per-pixel USC groups (prepared, not run)
+
+The background program (USC-start descriptor at PDS 0x1d680) and the per-pixel program (descriptor 0x1db80) are the
+same 4 groups in rawtri and in fragcap f00: `0b8e8204 00084080`, `dc010180`, `aa760080`, then the end `1c030080`
+(byte order as dis.py). Only the end group is decoded.
+- One older capture with a BGRA8 attachment (i07_c0bgra) has a background first group with one bit different: word 0
+  `04028e0b` instead of `04828e0b`, bit 23. So the target format does reach these groups.
+
+Tools:
+- `pvr/captri13.c` = captri12 + `clearcol=0xAABBGGRR`. The clear colour as R,G,B,A bytes is used for the clear value
+  and for the picture check, and printed as `CONFIG13`.
+- `pvr/sh/genbgpix.py OUTDIR SPVDIR` writes two CAPDIRs, fit (10) and blind (6), with jobs.txt in va mode.
+  `genbgpix.py --score CAPDIR` prints the bg and per-pixel words, found through their descriptors, and the
+  constants word +0x1c0.
+- Generated: SP `capbgpix/{fit,blind}`, with the default triangle .spv taken from cap21 single_lin_32; `runcap.py --list` ok.
+- **captri13 is not compiled:** no NDK on this Mac, and downloading one is not allowed. Whoever runs the batch builds
+  it as in GFX-NOTES "Build" into `capbgpix/{fit,blind}/push/captri`, together with vadump_gfx.so and fulllog_gfx.so.
+- Order: after intr1, the LOD sample batch and shape B, under the standing rules.
+
+| Fit | Args (all colour=0xc3965a21) | Blind | Args |
+|---|---|---|---|
+| f01_ctl | size=32 | b01_rgba | clearcol=0x11223344 |
+| f02_black | clearcol=0xff000000 | b02_bgra | format=bgra8 clearcol=0xff00ff00 |
+| f03_zero | clearcol=0x00000000 | b03_lin | tiling=linear clearcol=0x7f7f7f7f |
+| f04_white | clearcol=0xffffffff | b04_lin_bgra | tiling=linear format=bgra8 clearcol=0x00ff0000 |
+| f05_ramp | clearcol=0x80402010 | b05_s64 | size=64 clearcol=0x01020304 |
+| f06_bgra | format=bgra8 | b06_bgra2 | format=bgra8 clearcol=0xfedcba98 |
+| f07_bgra_ramp | format=bgra8 clearcol=0x80402010 | | |
+| f08_lin | tiling=linear | | |
+| f09_lin_bgra_ramp | tiling=linear format=bgra8 clearcol=0x80402010 | | |
+| f10_s64 | size=64 | | |
+
+### 7.3 Predictions, frozen with this commit (before any run)
+- P1 [inf]: constants +0x1c0 = the clearcol word in every run, RGBA8 and BGRA8 alike (s07: the constants stay as for RGBA8).
+- P2 [guess]: the clear colour does not change the background or per-pixel groups (the colour is DMA'd data).
+  So f02-f05 equal f01, and f07 equals f06.
+- P3 [guess, one sample i07]: BGRA8 clears bit 23 of the first word of the background's first group (`04028e0b`).
+  Per-pixel changes the same way.
+- P4 [guess]: neither linear tiling nor size changes the groups: f08 equals f01, f09 equals f07, f10 equals f01.
+- Blind: b01, b03, b05 have f01's programs; b02, b06 have f06's; b04 has f09's. Constants +0x1c0 = clearcol in all six.
+- What it can give:
+  - if P2 holds, the 3 groups are fixed for a format and need decoding by an ISA batch of their own (operand
+    variation, as ISA-NOTES), not by this one;
+  - if P3 holds, bit 23 of group 1 is a format bit, the first named field in these groups.
+  - Either way no vendor group goes into the repository.
