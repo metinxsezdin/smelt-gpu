@@ -40,6 +40,10 @@ fn run(
             eprintln!("{i}: {:?} {:?}", x.ty, x.op);
         }
     }
+    if std::env::var("CENSUS_SUM").is_ok() {
+        // local inspection only (stderr): the sample-sum shape of a recorded shader is never stored
+        eprintln!("{:?}", smelt_shaderc::isel::sample_sum(&f));
+    }
     let res = match f.stage {
         Stage::Vertex => {
             let mut locs: Vec<u32> = f

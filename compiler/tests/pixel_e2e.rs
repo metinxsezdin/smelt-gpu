@@ -605,11 +605,40 @@ fn saturate_and_clamp_interpreted() {
     }
 }
 
-/// The blur / downsample shape is recognised for the sample-chain generator; selection still refuses by name.
+/// The blur / downsample shape (centre + 3 groups of 4, each times one literal) is recognised with its sum order kept;
+/// selection still refuses by name until the template generator lands.
 #[test]
-fn sample_chain_shape_recognised() {
-    let g = passes::optimise(&compile("p_blur4").unwrap()).unwrap();
-    let c = smelt_shaderc::isel::sample_chain(&g).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(c.samples.len(), 4);
-    assert!(c.weights.iter().all(|w| w.len() == 4));
+fn sample_sum_shape_recognised() {
+    use smelt_shaderc::isel::{sample_sum, Axis, SumExpr};
+    let g = passes::optimise(&compile("p_sum13").unwrap()).unwrap();
+    let c = sample_sum(&g).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(c.samples.len(), 13);
+    assert_eq!(c.lod, Some((0, 8)), "buffer 0, LoadBuf offset 8");
+    assert!(matches!(
+        c.samples[0].axes[0],
+        Axis::Add {
+            comp: 0,
+            off_first: false,
+            ..
+        }
+    ));
+    let s = |i| Box::new(SumExpr::Sample(i));
+    let add = |a, b| Box::new(SumExpr::Add(a, b));
+    let lit = |w: f32| Box::new(SumExpr::Lit(w.to_bits()));
+    let grp = |a, b, c, d, w| Box::new(SumExpr::Mul(add(add(add(s(a), s(b)), s(c)), s(d)), lit(w)));
+    let want = SumExpr::Add(
+        add(
+            add(
+                grp(5, 2, 7, 10, 0.125),
+                Box::new(SumExpr::Mul(s(6), lit(0.125))),
+            ),
+            grp(3, 1, 9, 11, 0.0625),
+        ),
+        grp(4, 0, 8, 12, 0.03125),
+    );
+    assert_eq!(c.expr, want);
+    assert!(
+        smelt_shaderc::isel::select_fragment_prog(&g, smelt_shaderc::isel::FragTarget::RAWTRI)
+            .is_err()
+    );
 }

@@ -348,9 +348,10 @@ pub struct FragProgram {
 /// refuse.
 pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Error> {
     if f.insts.iter().any(|i| matches!(i.op, Op::Sample { .. })) {
-        let c = sample_chain(f)?;
+        // the fixed-template generator for this shape plugs in here; sample::chain_from stays test-only
+        let c = sample_sum(f)?;
         return Err(unsup(format!(
-            "{} [shape: {} samples of texture {}, weighted sum to colour 0; waits for the field generator in sample.rs]",
+            "{} [shape: {} samples of texture {}, weighted sum to colour 0; waits for the template generator]",
             crate::varying::SAMPLE_REFUSAL,
             c.samples.len(),
             c.texture
@@ -395,35 +396,150 @@ pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Erro
     }
 }
 
-/// One sample of a chain: its coordinate and LOD values (IR values of the function).
+/// One coordinate axis of a summed sample: the varying component alone, or `first + second` (operand order kept).
 #[derive(Clone, Debug, PartialEq)]
-pub struct ChainSample {
-    pub coord: [crate::ir::V; 2],
-    pub lod: Option<crate::ir::V>,
-    pub bias: Option<crate::ir::V>,
+pub enum Axis {
+    Varying {
+        comp: u8,
+    },
+    /// `off_first`: the offset is the first operand of the add.
+    Add {
+        comp: u8,
+        off: Off,
+        off_first: bool,
+    },
 }
 
-/// "N samples of one texture, weighted sum, one output" (the blur / downsample shape): what the sample-chain
-/// generator (sample.rs, being written from SAMPLE-NOTES 6.4) needs. `weights[c][i]` = the value multiplying
-/// component c of sample i in colour 0 (None: the sample enters unweighted).
+/// The offset added to a varying component.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SampleChain {
+pub enum Off {
+    /// A literal (f32 bits); 0 in the blur.
+    Lit(u32),
+    /// uniform f32 at (binding, byte) x literal; `uniform_first`: the uniform is the first operand of the multiply.
+    Scaled {
+        binding: u32,
+        byte: u32,
+        k: u32,
+        uniform_first: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SumSample {
+    pub axes: [Axis; 2],
+}
+
+/// The colour expression, the same for all four components, with operand order kept.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SumExpr {
+    Sample(usize),
+    Lit(u32),
+    Mul(Box<SumExpr>, Box<SumExpr>),
+    Add(Box<SumExpr>, Box<SumExpr>),
+}
+
+/// Weighted sums of samples of one texture (the blur / downsample shape), for the fixed-template generator.
+/// Samples are numbered in program order. Nothing is rewritten: sums of samples times one literal stay grouped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampleSum {
     pub texture: u32,
-    pub samples: Vec<ChainSample>,
-    pub weights: Vec<Vec<Option<crate::ir::V>>>,
+    /// The varying the coordinates come from.
+    pub varying: String,
+    /// Explicit LOD from a uniform (binding, byte offset); None: no LOD.
+    pub lod: Option<(u32, u32)>,
+    pub samples: Vec<SumSample>,
+    pub expr: SumExpr,
 }
 
-/// Recognise the chain shape, or refuse naming what differs. Only colour target 0 may be written.
-pub fn sample_chain(f: &Func) -> Result<SampleChain, Error> {
+fn const_bits(f: &Func, v: crate::ir::V) -> Option<u32> {
+    match &f.insts[v as usize].op {
+        Op::Const(c) if c.len() == 1 => c[0],
+        _ => None,
+    }
+}
+
+fn uniform_word(f: &Func, v: crate::ir::V) -> Option<(u32, u32)> {
+    match &f.insts[v as usize].op {
+        Op::LoadBuf { binding, offset } => Some((*binding, const_bits(f, *offset)?)),
+        _ => None,
+    }
+}
+
+/// Recognise the shape, or refuse naming the term that differs. Only colour target 0 may be written.
+pub fn sample_sum(f: &Func) -> Result<SampleSum, Error> {
     use crate::ir::V;
-    let mut samples: Vec<ChainSample> = vec![];
+    let mut varying: Option<String> = None;
+    let mut axis = |v: V| -> Result<Axis, Error> {
+        let var = |v: V, varying: &mut Option<String>| match &f.insts[v as usize].op {
+            Op::Input {
+                input: Input::Varying { key, .. },
+                comp,
+            } => {
+                if varying.get_or_insert_with(|| key.clone()) != key {
+                    return None;
+                }
+                Some(*comp as u8)
+            }
+            _ => None,
+        };
+        if let Some(c) = var(v, &mut varying) {
+            return Ok(Axis::Varying { comp: c });
+        }
+        let off = |o: V| -> Option<Off> {
+            if let Some(b) = const_bits(f, o) {
+                return Some(Off::Lit(b));
+            }
+            match f.insts[o as usize].op {
+                Op::Bin(BinOp::FMul, x, y) => {
+                    if let (Some((binding, byte)), Some(k)) = (uniform_word(f, x), const_bits(f, y))
+                    {
+                        return Some(Off::Scaled {
+                            binding,
+                            byte,
+                            k,
+                            uniform_first: true,
+                        });
+                    }
+                    let ((binding, byte), k) = (uniform_word(f, y)?, const_bits(f, x)?);
+                    Some(Off::Scaled {
+                        binding,
+                        byte,
+                        k,
+                        uniform_first: false,
+                    })
+                }
+                _ => None,
+            }
+        };
+        if let Op::Bin(BinOp::FAdd, x, y) = f.insts[v as usize].op {
+            if let (Some(o), Some(c)) = (off(x), var(y, &mut varying)) {
+                return Ok(Axis::Add {
+                    comp: c,
+                    off: o,
+                    off_first: true,
+                });
+            }
+            if let (Some(c), Some(o)) = (var(x, &mut varying), off(y)) {
+                return Ok(Axis::Add {
+                    comp: c,
+                    off: o,
+                    off_first: false,
+                });
+            }
+        }
+        Err(unsup(
+            "summed sample coordinate that is not varying (+ uniform x literal or literal)",
+        ))
+    };
+    let mut samples: Vec<([V; 2], SumSample)> = vec![];
     let mut texture = None;
+    let mut lod = None;
     let mut which = std::collections::BTreeMap::<V, (usize, u8)>::new();
     for (i, inst) in f.insts.iter().enumerate() {
         if let Op::Sample {
             texture: t,
             coord,
-            lod,
+            lod: l,
             bias,
             offset,
             comp,
@@ -431,79 +547,94 @@ pub fn sample_chain(f: &Func) -> Result<SampleChain, Error> {
         } = &inst.op
         {
             if *texture.get_or_insert(*t) != *t {
-                return Err(unsup("sample chain over two textures: not captured"));
+                return Err(unsup("sample sum over two textures: not captured"));
             }
-            if offset.is_some() {
-                return Err(unsup("sample chain with a texel offset: not captured"));
+            if offset.is_some() || bias.is_some() {
+                return Err(unsup(
+                    "sample sum with a texel offset or bias: not captured",
+                ));
             }
-            let s = ChainSample {
-                coord: *coord,
-                lod: *lod,
-                bias: *bias,
+            let l = match l {
+                Some(v) => Some(
+                    uniform_word(f, *v)
+                        .ok_or_else(|| unsup("sample LOD that is not a uniform word"))?,
+                ),
+                None => None,
             };
-            let k = samples.iter().position(|x| *x == s).unwrap_or_else(|| {
-                samples.push(s);
-                samples.len() - 1
-            });
+            if *lod.get_or_insert(l) != l {
+                return Err(unsup("sample sum with two LODs"));
+            }
+            let k = match samples.iter().position(|x| x.0 == *coord) {
+                Some(k) => k,
+                None => {
+                    let s = SumSample {
+                        axes: [axis(coord[0])?, axis(coord[1])?],
+                    };
+                    samples.push((*coord, s));
+                    samples.len() - 1
+                }
+            };
             which.insert(i as V, (k, *comp));
         }
     }
-    let mut weights = vec![vec![None; samples.len()]; 4];
-    let mut seen = vec![vec![false; samples.len()]; 4];
-    // terms of a sum: s, s * w, w * s, fma(s, w, rest), fma(w, s, rest), a + b
-    fn terms(f: &Func, v: V, out: &mut Vec<(V, Option<V>)>) -> bool {
+    fn tree(
+        f: &Func,
+        v: V,
+        comp: u8,
+        which: &std::collections::BTreeMap<V, (usize, u8)>,
+    ) -> Result<SumExpr, Error> {
+        if let Some(&(k, c)) = which.get(&v) {
+            return if c == comp {
+                Ok(SumExpr::Sample(k))
+            } else {
+                Err(unsup("sample sum mixing components"))
+            };
+        }
         match f.insts[v as usize].op {
-            Op::Bin(BinOp::FAdd, a, b) => terms(f, a, out) && terms(f, b, out),
+            Op::Const(_) => const_bits(f, v)
+                .map(SumExpr::Lit)
+                .ok_or_else(|| unsup("sample sum with a vector literal")),
+            Op::Bin(BinOp::FAdd, a, b) => Ok(SumExpr::Add(
+                Box::new(tree(f, a, comp, which)?),
+                Box::new(tree(f, b, comp, which)?),
+            )),
             Op::Bin(BinOp::FMul, a, b) => {
-                out.push((a, Some(b)));
-                true
+                let (x, y) = (tree(f, a, comp, which)?, tree(f, b, comp, which)?);
+                if !matches!(x, SumExpr::Lit(_)) && !matches!(y, SumExpr::Lit(_)) {
+                    return Err(unsup("sample sum term that is not literal x samples"));
+                }
+                Ok(SumExpr::Mul(Box::new(x), Box::new(y)))
             }
-            Op::Fma(a, b, c) => {
-                out.push((a, Some(b)));
-                terms(f, c, out)
-            }
-            Op::Sample { .. } => {
-                out.push((v, None));
-                true
-            }
-            // a +0.0 start of the sum
-            Op::Const(ref c) => c.iter().all(|x| x.map_or(true, |x| x == 0)),
-            _ => false,
+            _ => Err(unsup(
+                "sample sum term that is not add, literal multiply or sample",
+            )),
         }
     }
+    let mut expr: [Option<SumExpr>; 4] = Default::default();
     for inst in &f.insts {
         if let Op::Output { output, comp, val } = &inst.op {
             if *output != (Output::Color { target: 0 }) {
                 return Err(unsup(format!(
-                    "sample chain writing {output:?}: only colour 0 captured"
+                    "sample sum writing {output:?}: only colour 0 captured"
                 )));
             }
-            let mut t = vec![];
-            if !terms(f, *val, &mut t) {
-                return Err(unsup(
-                    "sample chain output that is not a weighted sum of samples",
-                ));
-            }
-            for (a, w) in t {
-                let (s, w) = match (which.get(&a), w.and_then(|w| which.get(&w))) {
-                    (Some(x), None) => (*x, w),
-                    (None, Some(x)) => (*x, Some(a)),
-                    _ => return Err(unsup("sample chain term that is not sample x weight")),
-                };
-                if s.1 != *comp || seen[*comp as usize][s.0] {
-                    return Err(unsup(
-                        "sample chain mixing components or using a sample twice",
-                    ));
-                }
-                seen[*comp as usize][s.0] = true;
-                weights[*comp as usize][s.0] = w;
-            }
+            expr[*comp as usize & 3] = Some(tree(f, *val, *comp, &which)?);
         }
     }
-    Ok(SampleChain {
+    let e0 = expr[0]
+        .clone()
+        .ok_or_else(|| unsup("sample sum without colour component 0"))?;
+    if expr.iter().any(|e| e.as_ref() != Some(&e0)) {
+        return Err(unsup(
+            "sample sum with a different expression or weight per component",
+        ));
+    }
+    Ok(SampleSum {
         texture: texture.unwrap_or(0),
-        samples,
-        weights,
+        varying: varying.unwrap_or_default(),
+        lod: lod.flatten(),
+        samples: samples.into_iter().map(|x| x.1).collect(),
+        expr: e0,
     })
 }
 
