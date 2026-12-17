@@ -98,9 +98,36 @@ fn run(
                 ubo: true,
                 ..Default::default()
             };
+            // CENSUS_LIVE = the varying keys the paired fragment reads ("|"-separated): unread outputs dropped first
+            let f = match std::env::var("CENSUS_LIVE") {
+                Ok(k) => vertex::drop_dead_varyings(
+                    &f,
+                    &k.split('|')
+                        .filter(|x| !x.is_empty())
+                        .map(String::from)
+                        .collect::<Vec<_>>(),
+                ),
+                Err(_) => f,
+            };
             vertex::select_vertex(&f, &l).map(|p| format!(" outputs={}", p.outputs))
         }
         Stage::Fragment => {
+            if std::env::var("CENSUS_KEYS").is_ok() {
+                let mut k: Vec<&str> = f
+                    .insts
+                    .iter()
+                    .filter_map(|i| match &i.op {
+                        Op::Input {
+                            input: Input::Varying { key, .. },
+                            ..
+                        } => Some(key.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                k.sort();
+                k.dedup();
+                eprintln!("KEYS {}", k.join("|"));
+            }
             if !f.insts.iter().any(|i| {
                 matches!(
                     i.op,
