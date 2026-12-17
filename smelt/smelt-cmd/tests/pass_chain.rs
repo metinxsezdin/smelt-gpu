@@ -4,6 +4,7 @@
 //! Inputs taken from the capture (allocator choices): PDS data offsets, the USC word, the constants address, the
 //! geometry context. Clear values are not scored (captri's values are input).
 
+use smelt_cmd::fixed::{P_BG_DESC, P_EOT_CODE};
 use smelt_cmd::passes::{build_with_pass, AttFormat, Attachment, LoadOp, PassPlaces, EOT_USC_VA};
 use smelt_cmd::snap::Snapshot;
 use smelt_cmd::{Desc, Format, Target, Tiling};
@@ -48,9 +49,12 @@ pub fn score_run(dir: &std::path::Path, run: &str, w: u32, h: u32, linear: bool,
         if want.len() < got.len() { wrong.push(format!("{what}: capture too short")) }
     };
     cmp("3D", &b.d3.words, t3);
+    let chk_st2 = atts[0].format != AttFormat::Rgba16f || d.target.format == Format::Rgba16f;
     for p in &b.mem {
         let pds = p.va >= heap && p.va < heap + 0x40000 && [r, bgo, eo].contains(&((p.va - heap) as u32));
-        if (pds && !one) || p.va == EOT_USC_VA || p.va == pr_usc || p.va == 0xda_0001_d980 {
+        let pass_fixed = [heap + P_BG_DESC as u64, heap + P_EOT_CODE as u64].contains(&p.va)
+            || (chk_st2 && p.va == d.layout.target_state + 0x40);
+        if (pds && !one) || pass_fixed || p.va == EOT_USC_VA || p.va == pr_usc || p.va == 0xda_0001_d980 {
             cmp(p.block.name, &p.block.words, &rd(&tr, p.va, p.block.words.len()));
         }
     }
@@ -110,9 +114,12 @@ fn pass_chain_against_cap19() {
             if want.len() < got.len() { wrong.push(format!("{what}: capture too short")) }
         };
         cmp("3D", &b.d3.words, t3);
+        let chk_st2 = atts[0].format != Rgba16f || d.target.format == Format::Rgba16f;
         for p in &b.mem {
             let pds = p.va >= heap + 0x1f000 && p.va < heap + 0x20000 && [r, bgo, eo].contains(&((p.va - heap) as u32));
-            if pds || p.va == EOT_USC_VA {
+            let pass_fixed = [heap + P_BG_DESC as u64, heap + P_EOT_CODE as u64].contains(&p.va)
+                || (chk_st2 && p.va == d.layout.target_state + 0x40);
+            if pds || pass_fixed || p.va == EOT_USC_VA {
                 cmp(p.block.name, &p.block.words, &rd(&tr, p.va, p.block.words.len()));
             }
         }
@@ -120,6 +127,7 @@ fn pass_chain_against_cap19() {
         for w in &wrong {
             println!("  {w}");
         }
+        assert!(wrong.is_empty(), "{run}: {wrong:?}");
     }
     println!("PASS CHAIN cap19: {right} / {total} words right, refused {refused:?}");
 }

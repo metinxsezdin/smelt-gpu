@@ -481,7 +481,14 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         Placed { va: heap + pl.eot_data as u64, block: ed },
         Placed { va: EOT_USC_VA, block: eot },
         Placed { va: clear_va, block: cs.clear_values },
+        crate::pds::usc_start("bg USC start", heap + crate::fixed::P_BG_DESC as u64, crate::fixed::U_BG, tile_mask_word(atts)?),
     ]);
+    if cs.dma2_dest.is_some() {
+        let mut ec = Block::new("prbg DMA + USC start code", 8);
+        ec.set(0, crate::pds::dout(crate::pds::Dst::D, 0, 2, false), Measured, "dout.D data[0:1], data[2]");
+        ec.set(4, crate::pds::dout(crate::pds::Dst::U, 2, 3, true), Measured, "dout.U data[2:3], data[4] end");
+        b.mem.push(Placed { va: heap + crate::fixed::P_EOT_CODE as u64, block: ec });
+    }
     // the second DMA's one word: the term vector's emit word, bit 2 set when an attachment loads [meas cap6/10/14:
     // 04001104 in all 8 load runs, 04001100 / 04003100 (textured) otherwise, left as layout_prog wrote it]
     if atts.iter().any(|a| a.load == LoadOp::Load) {
@@ -489,6 +496,13 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         w.words.push(0x0400_1104);
         w.src.push(Some(crate::Src { kind: Measured, name: "emit word | 4 with a LOAD" }));
         b.mem.push(Placed { va: second_va, block: w });
+        let t0 = crate::build::target_state(&d);
+        let mut st2 = Block::new("second target image state", 0x28);
+        st2.words[..8].copy_from_slice(&t0.words);
+        st2.src[..8].clone_from_slice(&t0.src);
+        st2.set(0x20, crate::fixed::TARGET_STATE_20[0], crate::Kind::Unknown, "target state +0x20");
+        st2.set(0x24, crate::fixed::TARGET_STATE_20[1], crate::Kind::Unknown, "target state +0x24");
+        b.mem.push(Placed { va: d.layout.target_state + 0x40, block: st2 });
     }
     if let Some((usc, data)) = pl.pr {
         let spm = pass_spm(atts, w, h, d.target.linear());
