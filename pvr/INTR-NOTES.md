@@ -320,3 +320,17 @@ Captures and helpers named below live in /Users/ecemnurerdem/idroid-build/pvr-sc
 3. Real branch and half-uniform buffer load for fixed_frag_lph_cph (19,192 binds): needs a heavier arm so the vendor does not if-convert it, and the half uniform from a buffer with captri12w/12x `u1h=`/`u1hoff=`.
 
 **Files outside git**: capios, capmix, caprf, capbl2, capff2, own5, tr1 (captures, 0.2-9 MB each); intrdec (analysis scripts); rtin_use (AIR of iOS fragments from the census; private, never into git); captri12x_mac.
+
+## 2026-12-18: batch capintr prepared (not run)
+
+`sh/gencapintr.py SP/capintr --push-from SP/capff2/push` (captri12x, own GLSL): the refusals of BACKEND-NOTES 2026-12-18.
+8 fit: `i_dot` (dot2/3/4 of varyings a, b), `i_sqrt`/`i_sqrt16` (sqrt, rsqrt f32/f16), `i_deriv`/`i_deriv16` (dFdx,
+dFdy, fwidth f32/f16), `m16_o0/o2/o6` (half uniform at byte 0/2/6, ushort at byte 34 -> float, varying f32->f16->f32).
+3 blind: `xb_dot`, `xb_f16`, `xm16_o4`. Varyings are constants times float(p.n) (= 1, not foldable); derivative input
+l = 4 * NDC, so dFdx = dFdy = 0.25 per pixel (G = 0 in `i_deriv` would mean dFdy < 0). Predictions frozen before any run:
+pred.txt sha256 `4778d6f1a6d354eedbbdd71194e8666f2250a36c062da7924ecb856ebf1b2d49`, blind/pred.txt
+`f1cd9680d860f217694f1b3c030c3a34f649825e97ef878c536b72201dff3e29`. Not covered: uchar loads (captri12x has no 8-bit
+storage), fast_sqrt/fast_rsqrt (no GLSL form).
+Run (coordinator; phone checks as capff2/go.sh; no --stop-on-fail, a FAIL picture is a result):
+`cd /Users/ecemnurerdem/pixel10-powervr-driver && ANDROID_SERIAL=172.19.5.82:5555 python3 pvr/sh/runcap.py $PVRSP/capintr --phone /data/local/tmp/smeltcapintr`
+then, after the fit rules are written, the same with `$PVRSP/capintr/blind`.
