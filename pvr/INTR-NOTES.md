@@ -107,3 +107,13 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   selects is open. The bit-26 rule above is [fit] on the reads, not proven.
 - **Single-output c0 BGRA8 write (blur1, tri_va.bin built by mkk03) [meas]:** n4one and n13one end
   `800101dc 80126c6a 8000031c`; chain6one ends `800101dc 801274aa 8000031c`. The source-register field is not decoded.
+- **Open: register banks (parked 2026-12-17; the blur keeps chaind13's schedule and registers fixed).** B is not an
+  absolute register number. In chainu6, groups 8-11 (mul, A8) and 12-15 (fma, A9 + temp) both read B0-3, i.e. s0*w0
+  and s1*w1, so two live samples appear under the same B numbers: B is relative to a bank. The likely bank select on
+  the sample side is word 1 bits 15/21 (the rotation `c2400920 / c2408900 / c2600900`, SAMPLE-NOTES 6.7). On the ALU
+  side the candidates are word 1 bits 0-4; open. Word 0 bit 26: in chainu13 only k1 has it set, and only k1's result
+  is read as B4-7, so it adds 4 within a bank [fit].
+  Groups with unknown role: the one-word groups `8c381601`, `8c380601`, `ac105601` before the last sums; the 3-word
+  coordinate groups (word 2 `80008400`/`80008600`/`80008608`); the tail groups reading A0/A1/A14/A22, where the sum
+  seems to move between temporaries.
+  Field tables (no vendor programs in git): durable scratchpad copy `intrdec/ch.py` and `roles_{chain3,chain6,chainu6,chainu13}.txt`.
