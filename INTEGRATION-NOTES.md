@@ -364,3 +364,41 @@ Step 0, **shadow mode, no picture from Smelt reaches the screen**:
 - Step 1 (only after step 0 shows zero mismatches): let Smelt write the real attachment for whole command buffers
   that qualify, with the CPU-wait ordering of section 2, same sticky fallback.
 Needs from iDroid: one patch in metal2vulkan, one in reims-vgpu, `--env` use only; nothing in ikernel or the guest.
+
+## State at handover 2026-12-17 (present path)
+
+Data: everything below lives in /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17 (see /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/INDEX.md). Before the tests, run `. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/env.sh`.
+Tests skip when their data variable is unset.
+
+**Works (checked on the Mac, cargo tests):**
+- smelt-cmd present_job (src/present.rs) assembles the textured present input from our own parts:
+  build.rs, fixed::all_blocks, size, the draw block from layout_prog_opt, the draw state, the state record,
+  and the texture-state indices at 0x8000020c00. Only blocks named "(capture)" are vendor.
+  - tests/present_job_local.rs compares it with a reference dump, per buffer, using the PRESENT_* variables.
+  - The optional Fetch (vertex buffer) variant needs PRESENT_VS_JSON=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/vtex/vp_tex.json and supports stride 32 and 3 vertices only.
+- term_extent (consts+0x194) now comes from draws.rs.
+- RGBA16F sizes: tests/rgba16f_sizes.rs.
+- phone_present --input DIR / --pattern 2 (platform pvrpresent::use_assembled):
+  - takes an assembled input; the texture comes from the memfd;
+  - drops the PM meta page 0xfa00002000;
+  - refuses buffers in 0x8040000000..0x8080000000 other than the texture.
+- On the Mac, the dump of the wt input fed through --input reproduces wt word for word.
+
+**Seen once, or only fitted:**
+- On the phone, the vertex-buffer input (vb_32x32) drew nothing under phone_present (all 0xdeadbeef). The cause is NOT known.
+- Best candidate: the vertex buffer placed inside the import window, which is now refused.
+- vb_rawtex was invalid (no PM meta page); pvrpresent::dump now adds that page.
+
+**Refused, by name:**
+- RGBA16F: the SPM +0x20 word at sizes other than 32x32 optimal, and any run without force
+  (half clear, 8-byte readback, PDS data +0x88 differs from cap28).
+
+**Next steps (phone; each needs the user's yes, iOS off, no /Users/ecemnurerdem/idroid-build/PHONE-STOP):**
+1. `sh /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/sep/sepA.sh`: rawtex with the vertex buffer at 0x8000373000.
+   - The input is frozen in sep/A; verify with `shasum -c /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/sep/A/input.sha256`.
+   - A pass means the vertex buffer and the shaders are fine, and the fault is in phone_present.
+2. If A passes, run `sh /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/sep/sepF.sh`: phone_present --input on sep/A_asm, using binF/phone_present.
+   - Exit codes: 0 = ok, 2 = only the picture is wrong, 1 = anything else.
+3. If A fails, run `sh /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/vbtex2/vbtex2.sh` instead: it tests the vertex program form.
+
+Run only ONE of steps 2 and 3. None of these scripts has been run yet.
