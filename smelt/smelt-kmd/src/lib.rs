@@ -14,7 +14,7 @@ pub mod transport;
 pub use error::{Error, Result};
 pub use gpu::{ComputeContext, Fence, FreeList, HwrtSet, RenderContext, RenderContextDesc, RenderKick, SyncBlock, Timeline,
     TransferContext, Update};
-pub use mem::{Buffer, BufferSet, HeapInfo, MemContext, Place};
+pub use mem::{Buffer, BufferSet, CacheOp, HeapInfo, MemContext, Place};
 pub use transport::{Packet, Recorder, Transport};
 
 use abi::{Call, Pod};

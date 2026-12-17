@@ -284,3 +284,123 @@ impl Drop for BufferSet<'_> {
         }
     }
 }
+
+// ---- Outside memory: pages the GPU uses without a copy (pvr/MEMSHARE-NOTES.md) ----
+
+/// CPU cache maintenance on a buffer range (PVRSRV_CACHE_OP values of the DDK: clean 1, invalidate 2, flush 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheOp {
+    /// Write dirty CPU lines back (before the GPU reads what the CPU wrote).
+    Clean = 1,
+    /// Drop CPU lines (after the GPU wrote, before the CPU reads).
+    Invalidate = 2,
+    /// Both.
+    Flush = 3,
+}
+
+impl<'d> MemContext<'d> {
+    /// A GPU address range for an outside PMR: the same placement rules as [`MemContext::alloc`].
+    fn reserve_va(&self, place: Place, size: u64) -> Result<(usize, u64)> {
+        let mut heaps = self.heaps.borrow_mut();
+        let (hi, va) = match place {
+            Place::At(va) => {
+                let hi = heaps.iter().enumerate().filter(|(_, h)| h.info.base <= va).max_by_key(|(_, h)| h.info.base)
+                    .map(|(i, _)| i).ok_or(Error::NoHeap(va))?;
+                (hi, va)
+            }
+            Place::Heap { index, align } => {
+                let hi = heaps.iter().position(|h| h.info.index == index).ok_or(Error::NoHeap(index as u64))?;
+                let va = heaps[hi].find(size, align).ok_or(Error::NoSpace { heap: index, size })?;
+                (hi, va)
+            }
+        };
+        heaps[hi].take(va, size)?;
+        Ok((hi, va))
+    }
+
+    /// Maps an outside PMR made by `make` (which returns the PMR handle) at a GPU address. The buffer has no
+    /// CPU map of its own: the pages stay where their owner mapped them.
+    fn map_outside(&self, place: Place, size: u64, flags: u64, make: impl FnOnce() -> Result<u64>) -> Result<Buffer<'_>> {
+        if size == 0 || !size.is_multiple_of(PAGE) {
+            return Err(Error::Input(format!("outside memory size {size:#x} is not a whole number of pages")));
+        }
+        let (hi, va) = self.reserve_va(place, size)?;
+        let mut b = Buffer { mem: self, heap: hi, va, size, flags, pmr: 0, res: 0, cpu: std::ptr::null_mut() };
+        b.pmr = make()?;
+        if b.pmr == 0 {
+            return Err(Error::NoHandle("outside PMR"));
+        }
+        let heap = self.heaps.borrow()[hi].handle;
+        let im = abi::InMap { addr: va, flags: flags & 0x7fff_bfff, len: size, heap, pmr: b.pmr };
+        let mut oh = abi::OutHandle::default();
+        self.dev.call(&abi::MAP_PMR, &im, &mut oh)?;
+        b.res = oh.h;
+        Ok(b)
+    }
+
+    /// 22.0 PHYSMEMWRAPEXTMEM: `size` bytes of this process's memory at `ptr` (for example a MAP_SHARED view of a
+    /// memfd the guest also maps) become a GPU buffer, without a copy. `ptr` and `size` must be page aligned
+    /// (4 KiB). Needs a kernel built with SUPPORT_WRAP_EXTMEM; on another kernel the call fails and the device
+    /// is poisoned, so probe it on a connection of its own. The memory must stay mapped until the buffer drops.
+    pub fn wrap_host(&self, place: Place, ptr: *mut u8, size: u64, flags: u64) -> Result<Buffer<'_>> {
+        let addr = ptr as u64;
+        if addr == 0 || !addr.is_multiple_of(PAGE) {
+            return Err(Error::Input(format!("host address {addr:#x} is not page aligned")));
+        }
+        self.map_outside(place, size, flags, || {
+            let mut o = abi::OutHandle::default();
+            self.dev.call(&abi::WRAP_EXT_MEM, &abi::InWrapExtMem { cpu_va: addr, flags, size }, &mut o)?;
+            Ok(o.h)
+        })
+    }
+
+    /// 11.0 PHYSMEMIMPORTDMABUF: a dma-buf fd becomes a GPU buffer. The kernel reports the size; `size` (whole
+    /// pages) is how much to map and must not exceed it. The caller keeps and closes `fd`.
+    pub fn import_dmabuf(&self, place: Place, fd: i32, size: u64, flags: u64, name: &str) -> Result<Buffer<'_>> {
+        if fd < 0 {
+            return Err(Error::Input(format!("bad dma-buf fd {fd}")));
+        }
+        let mut annot = name.as_bytes().to_vec();
+        annot.push(0);
+        self.map_outside(place, size, flags, || {
+            let ii = abi::InImportDmaBuf { flags, name: annot.as_ptr() as u64, fd, name_size: annot.len() as u32 };
+            let mut o = abi::OutImportDmaBuf::default();
+            self.dev.call(&abi::IMPORT_DMABUF, &ii, &mut o)?;
+            let (got, pmr) = (o.size, o.pmr);
+            if got < size {
+                self.dev.release(&abi::PMR_UNREF, pmr);
+                return Err(Error::Input(format!("dma-buf holds {got:#x} bytes, {size:#x} wanted")));
+            }
+            Ok(pmr)
+        })
+    }
+}
+
+impl Buffer<'_> {
+    /// The PMR handle.
+    pub fn pmr(&self) -> u64 {
+        self.pmr
+    }
+
+    /// 11.1 PHYSMEMEXPORTDMABUF: a dma-buf fd of this buffer's pages, for another process (ikernel) to mmap.
+    /// The caller owns the fd; the pages live while either the fd or the buffer does.
+    pub fn export_dmabuf(&self) -> Result<i32> {
+        let mut o = abi::OutExportDmaBuf::default();
+        self.mem.dev.call(&abi::EXPORT_DMABUF, &abi::InHandle { h: self.pmr }, &mut o)?;
+        let fd = o.fd;
+        if fd < 0 {
+            return Err(Error::NoHandle("dma-buf fd"));
+        }
+        Ok(fd)
+    }
+
+    /// 13.1 CACHEOPEXEC on `len` bytes from `offset`. `cpu` is where this process maps the range (null if it
+    /// does not); for a wrapped buffer pass the host address.
+    pub fn cache_op(&self, op: CacheOp, cpu: *const u8, offset: u64, len: u64) -> Result<()> {
+        if offset.checked_add(len).is_none_or(|e| e > self.size) {
+            return Err(Error::BadRange { va: self.va + offset, size: len });
+        }
+        let ic = abi::InCacheOpExec { addr: cpu as u64, offset, size: len, pmr: self.pmr, op: op as u32 };
+        self.mem.dev.call(&abi::CACHE_OP_EXEC, &ic, &mut abi::OutErr::default())
+    }
+}

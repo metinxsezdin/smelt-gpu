@@ -127,6 +127,15 @@ impl Transport for Recorder {
                     }
                 }
             }
+            // Outside memory: a dma-buf of 1 MiB, page aligned; exported dma-bufs get fake fds (19 + handle count).
+            (11, 0) => {
+                put_u64(output, 0, 0x1000);
+                put_u64(output, 8, 0x10_0000);
+            }
+            (11, 1) => {
+                let fd = (self.handle() - 0x100 + 19) as i32;
+                output[4..8].copy_from_slice(&fd.to_le_bytes());
+            }
             _ => {}
         }
         Ok(())

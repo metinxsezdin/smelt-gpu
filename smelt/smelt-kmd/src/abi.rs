@@ -108,7 +108,24 @@ packed! {
         upd_count: u32, cmd_size: u32, job_ref: u32, workgroups: u32, workitems: u32, pdump: u32,
         sync_count: u32 } = 112;
     pub struct OutKickCdm { err: u32, fence: i32, int_job_ref: u32 } = 12;
+
+    // Outside memory (pvr/MEMSHARE-NOTES.md). Not seen in any capture; layouts from TI 26.1.6967606
+    // generated/volcanic/{mmextmem,dmabuf,cache}_bridge/common_*_bridge.h.
+    /// 22.0 PhysmemWrapExtMem: a CPU range of the calling process (page aligned) becomes a PMR. Out: OutHandle.
+    pub struct InWrapExtMem { cpu_va: u64, flags: u64, size: u64 } = 24;
+    /// 11.0 PhysmemImportDmaBuf.
+    pub struct InImportDmaBuf { flags: u64, name: u64, fd: i32, name_size: u32 } = 24;
+    pub struct OutImportDmaBuf { align: u64, size: u64, pmr: u64, err: u32 } = 28;
+    /// 11.1 PhysmemExportDmaBuf: In is InHandle (the PMR).
+    pub struct OutExportDmaBuf { err: u32, fd: i32 } = 8;
+    /// 13.1 CacheOpExec: CPU cache maintenance on a PMR range; `addr` is the CPU address of the range, if mapped.
+    pub struct InCacheOpExec { addr: u64, offset: u64, size: u64, pmr: u64, op: u32 } = 36;
 }
+
+/// Bridge groups of outside memory (pvr_bridge.h): 11 is built on every Linux kernel, 22 only with SUPPORT_WRAP_EXTMEM.
+pub const GROUP_DMABUF: u32 = 11;
+pub const GROUP_CACHE: u32 = 13;
+pub const GROUP_MMEXTMEM: u32 = 22;
 
 /// One bridge function: group, function, name, where its output holds eError, and which input bytes are
 /// run-dependent: (offset, length, is a kernel handle); the others are user pointers, pid and timeline fds.
@@ -175,12 +192,22 @@ pub const TDM_SUBMIT: Call = Call { group: 137, func: 4, name: "RGXTDMSUBMITTRAN
         o!(InTransferSubmit, fw_cmd), o!(InTransferSubmit, fence_name), o!(InTransferSubmit, sync_pmrs),
         o!(InTransferSubmit, upd_blocks), o!(InTransferSubmit, timeline, 4)] };
 
+pub const WRAP_EXT_MEM: Call = Call { group: GROUP_MMEXTMEM, func: 0, name: "PHYSMEMWRAPEXTMEM", err_off: offset_of!(OutHandle, err),
+    mask: &[o!(InWrapExtMem, cpu_va)] };
+pub const IMPORT_DMABUF: Call = Call { group: GROUP_DMABUF, func: 0, name: "PHYSMEMIMPORTDMABUF", err_off: offset_of!(OutImportDmaBuf, err),
+    mask: &[o!(InImportDmaBuf, name), o!(InImportDmaBuf, fd, 4)] };
+pub const EXPORT_DMABUF: Call = Call { group: GROUP_DMABUF, func: 1, name: "PHYSMEMEXPORTDMABUF", err_off: offset_of!(OutExportDmaBuf, err),
+    mask: H };
+pub const CACHE_OP_EXEC: Call = Call { group: GROUP_CACHE, func: 1, name: "CACHEOPEXEC", err_off: 0,
+    mask: &[o!(InCacheOpExec, addr), h!(InCacheOpExec, pmr)] };
+
 /// Every call this crate makes, for lookups by (group, func).
 pub const CALLS: &[&Call] = &[
     &CONNECT, &DISCONNECT, &ALIGNMENTCHECK, &SYNC_ALLOC_BLOCK, &SYNC_FREE_BLOCK, &SYNC_PRIM_SET, &PMR_UNREF, &PMR_NEW_RAM,
     &CTX_CREATE, &CTX_DESTROY, &HEAP_CREATE, &HEAP_DESTROY, &MAP_PMR, &UNRESERVE, &SPARSE_ADD, &INVALIDATE_FBSC,
     &HEAP_DETAILS, &CDM_CREATE, &CDM_DESTROY, &CDM_KICK, &HWRT_DESTROY, &FREELIST_DESTROY, &RENDER_CTX_DESTROY,
     &KICK_TA3D, &HWRT_CREATE, &FREELIST_CREATE, &RENDER_CTX_CREATE, &TDM_CREATE, &TDM_DESTROY, &TDM_SUBMIT,
+    &WRAP_EXT_MEM, &IMPORT_DMABUF, &EXPORT_DMABUF, &CACHE_OP_EXEC,
 ];
 
 pub fn call_by_id(group: u32, func: u32) -> Option<&'static Call> {
