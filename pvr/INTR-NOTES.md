@@ -244,7 +244,7 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   - "No unorm8 unpack": hit.
 - pb2_s05 against pb1 (the held-out test): "nothing else differs" is a hit. Only the first group after the read changes (0606cf2b -> 160cff2b; the 3rd word is the same).
   - "One extra f16 add group": miss. The +0.5 is folded into that existing group, so the group count is the same.
-- Stored vs memoryless does change program words. caprf (trmask=6, c1/c2 memoryless, as on iOS) reads with 802088ac and ends 80124c6a 8008c22a 805762ea. capmix (stored) reads with 8020b26c and ends 8012c42a 8016422a 824862ea. The register fields of the multiply groups also differ (04001685.. vs 04008685..).
+- [WRONG, corrected in 11.w: capios with c1/c2 memoryless gives words identical to capmix; the caprf differences come from the programs.] Stored vs memoryless does change program words. caprf (trmask=6, c1/c2 memoryless, as on iOS) reads with 802088ac and ends 80124c6a 8008c22a 805762ea. capmix (stored) reads with 8020b26c and ends 8012c42a 8016422a 824862ea. The register fields of the multiply groups also differ (04001685.. vs 04008685..).
   - So capmix words are exact only for the stored configuration. iOS-exact words need the path_blit program with c1/c2 memoryless: captri19 (trmask) with a float uniform buffer, or captri12w with a trmask option.
 - ff1_unpremul and ff2_cmpsel: captured. Their groups are not decoded yet; ff1 ends 8013f0aa, ff2 805264ea (the tile_mix write word).
 
@@ -287,6 +287,18 @@ Captures and helpers named below live in /Users/ecemnurerdem/idroid-build/pvr-sc
   - Memoryless does not change any word compared with stored c1/c2 (capmix).
   - pb2 (s + 0.5) differs from pb1 only in the first group after the read: held-out hit.
 
+**capff2 scored (ran 20:49, 4/4 PASS; predict.txt sha256 288a4d1a... unchanged).** Each run is compared with its capios base.
+- fv1 (max constant 0.0625 -> 0.125): hit. Only group 4 changes, 009bac53 00611818 80008400 -> 2083ac53 00611818 80028400. The XOR is bits 19, 20 and 29 of word 0 and bit 17 of word 2.
+- fv2 (max removed): partly hit. The max group 009bac53... is gone, so the program has 12 groups instead of 13. But the group before it also changes (044116d5 00000809 80001700 -> 04c116d5 00400809 80000500), and 8005765a becomes a 2-word 0005765a 80000600. 840407a5 and the rest are unchanged.
+- fv3 (`>=` instead of `>`): miss as predicted. Group 5 changes (044417fd 80420809 -> 80431809, word 1 bits 12 and 16), and the two arm blocks (groups 6-12) swap places exactly as in fv4. The vendor compiles `a >= 0 ? T : E` as the inverted compare with the arms exchanged.
+- fv4 (arms swapped): miss. The arm blocks move as whole groups; it is not a register-field or polarity-bit change. Group 5 is unchanged.
+
+**Decoded forms (one-change evidence, n=1 each; fitted, not held out):**
+- f16 max with a constant: group `009bac53 00611818 80008400`. The constant lives in bits 19, 20 and 29 of word 0 and bit 17 of word 2 (0.0625 vs 0.125, an exponent step). Only two constant values are seen.
+- Divide: the reciprocal is `8005765a` (2-word `0005765a 80000600` without the max), followed by the multiply groups. Which group does the multiply is not separated.
+- Compare: group 5, `044417fd 80420809`. The condition is in word 1 bits 12 and 16 (`>` vs inverted `<`).
+- Select: two predicated arm blocks, groups 6-12, chosen by the compare. Their order is the arm order, and the arm groups differ in word 1 bit 31 (0x88.. vs 0x08..). That bit's role (predicate on/off) is a guess.
+
 **Seen once or fitted only**
 - 80124c6a (form 8002006a, bit 11 clear) appears in caprf rf1, rf2 and rf4. It is not in the table.
 - The ff1/ff2 groups (f16 max with a constant, divide, compare > 0, select) are captured (capios ff1_unpremul, ff2_cmpsel) but not decoded. Candidate groups, all guesses:
@@ -302,14 +314,9 @@ Captures and helpers named below live in /Users/ecemnurerdem/idroid-build/pvr-sc
 - Half uniforms loaded from a buffer: not captured.
 
 **Next steps**
-1. path_blit in `compiler/src/tileread_f32.rs`. Its state at handover (on main, or on the branch wip/tileread-f32-pathblit if unfinished) is described in that file. Finish it against `capios/out/pb1_exact.va.ta3d`, keeping pb2 held out, then wire it into the selection and the census.
-2. ff1/ff2 decode batch, already prepared in `capff2` and never run: four one-change variants in the iOS setup.
-   - fv1: max constant 0.125.
-   - fv2: max removed.
-   - fv3: `>=` instead of `>`.
-   - fv4: the two arms swapped.
-
-   Predictions are frozen (sha256 288a4d1a…). The Mac checks are done (`sh capff2/attcheck.sh`; `sh pvr/sh/optcheck.sh <dir> captri12x_mac`; `python3 pvr/sh/runcap.py <dir> --list`). Run `sh capff2/go.sh` only with the user's yes; it takes the phone lock and stops at the first failure.
-3. Real branch and half-uniform buffer load for fixed_frag_lph_cph (19,192 binds): needs a heavier arm so the vendor does not if-convert it.
+1. path_blit in `compiler/src/tileread_f32.rs`: commit it (see 4 below), then wire it into the selection and the census.
+2. (done: capff2 ran and is scored above.) Next for fixed_frag_lph_cph: hold out the compare/select rule with `<=` and with a different constant; encode the decoded forms in the compiler, refusing anything else.
+4. path_blit: compiler/src/tileread_f32.rs encode() for the iOS setup was written and passes cargo test word for word against capios pb1 (pb2 held out). It was left UNCOMMITTED in the working tree because the permission check refused the commit. The user has to review it and commit it (`git commit -- compiler/src/tileread_f32.rs`).
+3. Real branch and half-uniform buffer load for fixed_frag_lph_cph (19,192 binds): needs a heavier arm so the vendor does not if-convert it, and the half uniform from a buffer with captri12w/12x `u1h=`/`u1hoff=`.
 
 **Files outside git**: capios, capmix, caprf, capbl2, capff2, own5, tr1 (captures, 0.2-9 MB each); intrdec (analysis scripts); rtin_use (AIR of iOS fragments from the census; private, never into git); captri12x_mac.
