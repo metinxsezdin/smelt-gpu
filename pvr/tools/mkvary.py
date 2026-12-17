@@ -35,6 +35,22 @@ COLOUR = 0xc3965a21                      # rawtri --kick c3965a21: uniform float
 CORNERS = mkown.CORNERS
 ST = CONSTS + 0x110                      # state block (mkown: nl = 1 literal row)
 TOL = 1                                  # per byte, every pixel
+# Tile write words (per-pixel tail, top byte 0x80, low 6 bits 0x2a) ever run on a LINEAR target. v1_mv_sm (vendor b24
+# per-pixel words, word-identical to v22 except the target) locked the 3D stage on its first run (58 ms, 0 of 2048
+# words, not even the clear): its `8012686a` write (ATTACH-NOTES: the clear-background/reload form on FBC targets) was
+# never run on a linear target, and no vendor capture has a varying program on one. Inputs with any other tile write
+# are refused until a separating run or such a capture proves it.
+LINEAR_TILE_WRITES = {0x800076aa}
+BG_PIX = [0x04828e0b, 0x80400800, 0x800101dc, 0x800076aa, 0x8000031c]   # mkown's per-pixel program (lin, PASS)
+
+
+def tile_writes(words): return [w for w in words if w >> 24 == 0x80 and w & 0x3f == 0x2a]
+
+
+def refuse_unsafe(r):
+    bad = [w for w in tile_writes(r['pix']) if w not in LINEAR_TILE_WRITES]
+    if bad: return 'tile write %s never run on a linear target (v1_mv_sm locked the 3D stage)' % ' '.join('%08x' % w for w in bad)
+    return None
 
 
 def f32(x): return struct.unpack('<I', struct.pack('<f', x))[0]
@@ -68,8 +84,14 @@ def generate(base, r):
         b = m.buf[va]; b[2][:] = [0] * len(b[2]); b[3][:] = [None] * len(b[3])
     old = vtx.build(f_base())
     for nm, (a, ws) in old.items(): clear(m, a, len(ws))
-    clear(m, U_VS, 0xcc // 4); clear(m, U_PIX, 0x14 // 4); clear(m, CONSTS + 0x100, 4)
-    ob = vtx.build(f_vary(r))
+    why = refuse_unsafe(r)
+    if why: raise SystemExit(r['name'] + ': REFUSED: ' + why)
+    bg = r.get('bgfrag', False)
+    clear(m, U_VS, 0xcc // 4); clear(m, CONSTS + 0x100, 4)
+    if not bg: clear(m, U_PIX, 0x14 // 4)
+    f = f_vary(r)
+    if bg: f.update(fs_dmas=[(CONSTS + 0x20, 1, 4)], fs_usc=mkown.U_FRAG, fs_hi=2)
+    ob = vtx.build(f)
     for nm in ('code_vs', 'code_sh', 'code_fs'):
         if nm in ob: m.put(ob[nm][0], ob[nm][1], 'O', 'vtx.build ' + nm)
     a, ws = ob['pds_data']
@@ -90,13 +112,25 @@ def generate(base, r):
     m.put(ST + 0x14, [0x80000000 | ED_INDEX], 'O', 'st+0x14: 0xed index | bit 31 (varyings) [meas]')
     m.put(ST + 0x3c, [r['outputs'] << 24 | 1 << 16], 'O', 'OUTPUT_SEL vtxsize, rhw_pres [fit]')
     m.put(ST + 0x40, [4 << 16 if r['noperspective'] else 4], 'O', 'VARYING0: vec4 smooth 4 / no_perspective 4 << 16 [meas]')
-    m.put(U_PIX, r['pix'], 'O', 'per-pixel USC program (compiler varying.rs; tail words K there)')
-    m.put(PDS + P_PIX_DESC + 4, [r['doutu_hi']], 'O', 'per-pixel DOUTU hi word (2 move / 4 mul) [meas]')
+    if not bg:
+        m.put(U_PIX, r['pix'], 'O', 'per-pixel USC program (compiler varying.rs; tail words K there)')
+        m.put(PDS + P_PIX_DESC + 4, [r['doutu_hi']], 'O', 'per-pixel DOUTU hi word (2 move / 4 mul) [meas]')
     m.put(PDS + r['douti_at'], r['douti'], 'O', 'DOUTI block (compiler varying.rs)')
     e = 0xed00000000 + 16 * ED_INDEX
     m.put(e, r['ie'], 'O', '0xed entry (compiler varying.rs)')
     assert r['ie'][0] == P_PIX_DESC >> 4 and r['ie'][1] in (0, P_FRAG_CODE >> 8)
     return m
+
+
+def s1_from(r):
+    """S1 = v1 with mkown's own fragment side kept (per-draw colour program + BG per-pixel program, both PASS on the
+    linear target): only the varying vertex/TA/DOUTI state is new. DOUTI moves to 0x1dc80 behind mkown's fragment code
+    at 0x1dc00 (k24 placement); 0xed entry by varying.rs indirect_entry with mkown's 8 DMA data words."""
+    s = dict(r, name='s1_v1_bgfrag', bgfrag=True, pix=BG_PIX, uniform=None, douti_at=0x1dc80)
+    comps, issues = 4, 2 if r['persp'] else 1
+    w2 = 1 | 1 << 8 | (comps + 3) // 4 << 10 | (2 * issues + 3) // 4 << 22 | 8 // 4 << 27
+    s['ie'] = [P_PIX_DESC >> 4, P_FRAG_CODE >> 8, w2, 0x1dc80]
+    return s
 
 
 def expect(r):
@@ -111,6 +145,7 @@ def expect(r):
         for px in range(32):
             half = (py - 9) // 2 + 1 if 9 <= py <= 23 else 0
             if not (px + half >= 16 and px < 16 + half): out.append(CLEAR); continue
+            if r.get('bgfrag'): out.append(COLOUR); continue
             x, y = (px + 0.5) / 16 - 1, (py + 0.5) / 16 - 1
             v = [y, x, 0.25, 1.0] if grad else [0.25, 0.5, 0.75, 1.0]
             if r['uniform']:
@@ -136,6 +171,9 @@ def unorm8_alu(x):
 
 
 RUNS = [  # (run, risk, what a failure means)
+    ('s1_v1_bgfrag', 'medium: separating run for the v1 lock-up: v1 vertex + VDM/state + DOUTI/0xed, but mkown lin fragment '
+     '(colour DMA + per-draw program + BG per-pixel 800076aa); covered pixels = the kick colour',
+     'lock-up again = the varying TA/DOUTI/0xed state on the 3D side; PASS = the per-pixel program / 8012686a write on linear'),
     ('v1_mv_sm', 'low: smooth move (b24/k14 form; vertex = v22 shape, vb path, float2 pos); our words for all of it',
      'state/PDS for varyings wrong (N 0: per-pixel program or DOUTI; wrong colour: slots or issue offset)'),
     ('v2_mv_np', 'low: k20 form (no_perspective move, no W issue)', 'D1 or VARYING0 no_perspective wrong'),
@@ -148,12 +186,16 @@ RUNS = [  # (run, risk, what a failure means)
 
 
 def check(rundir, log):
+    """Exit 0 only on PASS. Pixels as mkdraws.py verify: `^TGT idx word$` lines (rawtri --nocopy prints all 1024)."""
+    import re
     exp = [int(x.split()[1], 16) for x in open(os.path.join(rundir, 'expect.txt')) if not x.startswith('#')]
-    got = [0] * 1024
-    for l in open(log):
-        if l.startswith('TGT '):
-            i, w = l.split()[1:3]; i = int(i, 16)
-            if i < 1024: got[i] = int(w, 16)
+    t = open(log, errors='replace').read().replace('\r', '')
+    tg = {int(a, 16): int(b, 16) for a, b in re.findall(r'^TGT ([0-9a-fA-F]+) ([0-9a-fA-F]+)$', t, re.M)}
+    m = re.search(r'words changed: (\d+) of', t)
+    if not tg:
+        print('FAIL: no TGT lines in %s%s' % (log, ' (the render wrote nothing: %s words changed)' % m.group(1) if m else ''))
+        return 3
+    got = [tg.get(i, 0) for i in range(1024)]
     bad = [i for i in range(1024) if any(abs((got[i] >> s & 255) - (exp[i] >> s & 255)) > TOL for s in (0, 8, 16, 24))]
     for i in bad[:10]: print('BAD x=%d y=%d got %08x want %08x' % (i % 32, i // 32, got[i], exp[i]))
     print('%s: %d of 1024 pixels within %d' % ('PASS' if not bad else 'FAIL', 1024 - len(bad), TOL)); return 1 if bad else 0
@@ -198,11 +240,15 @@ def main(a):
     if a[:1] == ['--check']: return check(a[1], a[2])
     if len(a) != 3: print(__doc__); return 2
     base, js, out = a; R = json.load(open(js))
+    R['s1_v1_bgfrag'] = s1_from(R['v1_mv_sm'])
     with open(os.path.join(out, 'RUNS.txt'), 'w') as runs:
         runs.write('# order = lowest risk first; stop at the first surprise. Each: cd RUN && rawtri --kick c3965a21 0 --nocopy > log;\n'
                    '# then mkvary.py --check RUN log (tolerance %d per byte on every pixel)\n' % TOL)
         for k, (name, risk, fail) in enumerate(RUNS, 1):
-            r = dict(R[name], name=name); m = generate(base, r); d = os.path.join(out, name)
+            r = dict(R[name], name=name); why = refuse_unsafe(r)
+            if why:
+                runs.write('-  %s | BLOCKED, not written: %s\n' % (name, why)); print(name, 'BLOCKED:', why); continue
+            m = generate(base, r); d = os.path.join(out, name)
             mkown.write(m, d); tot = mkown.print_counts(m)
             if tot['?']: raise SystemExit(name + ': unlabelled words')
             e = expect(r)
