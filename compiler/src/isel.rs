@@ -412,6 +412,39 @@ pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Erro
     }
 }
 
+/// Open bits of an output write word (INTR-NOTES 11, intr.py e18373f): 8-14, 16, 20-23.
+pub const WRITE_OPEN_BITS: u32 = 0x7f00 | 1 << 16 | 0xf0_0000;
+
+/// The write-word table (a180a67ee73be1ea0, intr.py e18373f): form = word & !open bits -> the one word allowed. A form is
+/// allowed when an own run passed with its word, or the vendor used that exact word in 2+ different programs.
+pub const WRITE_WORDS: [(u32, u32, bool, &str); 4] = [
+    (
+        0x8002_006a,
+        0x8012_6c6a,
+        true,
+        "own run passed, 35 programs",
+    ),
+    (0xf402_00aa, 0xf4b2_34aa, true, "own runs q6/q7/g3 passed"),
+    (0x8000_00aa, 0x8000_76aa, true, "vendor word in 2 programs"),
+    (
+        0xf402_006a,
+        0xf4b2_286a,
+        false,
+        "one vendor program (capbl bl3_vary_pm), no own run yet",
+    ),
+];
+
+/// The allowed write word of `w`'s form, or the named refusal.
+pub fn write_word_allowed(w: u32) -> Result<u32, Error> {
+    match WRITE_WORDS.iter().find(|x| x.0 == w & !WRITE_OPEN_BITS) {
+        Some(&(_, word, true, _)) => Ok(word),
+        Some(&(_, word, false, why)) => Err(unsup(format!("write word {word:08x}: {why}"))),
+        None => Err(unsup(format!(
+            "write word {w:08x}: its form is not in the write-word table"
+        ))),
+    }
+}
+
 /// Premultiplied over (ONE, ONE_MINUS_SRC_ALPHA, add, mask 0xf) on a single BGRA8/RGBA8 colour 0: the per-pixel program
 /// with its write word replaced, for the forms captured only (the program before the write equal to the captured
 /// case, the INTR-NOTES 11 condition):
@@ -433,6 +466,7 @@ pub fn premul_over(words: &[u32], format: &str) -> Result<Vec<u32>, Error> {
     let mut w = words.to_vec();
     if is_move {
         w[n - 2] = 0xf4b2_286a;
+        write_word_allowed(w[n - 2])?;
         return Ok(w);
     }
     let packed = w.iter().filter(|x| **x == 0x8000_76aa).count();

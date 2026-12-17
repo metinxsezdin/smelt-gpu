@@ -752,16 +752,13 @@ fn small_branches_become_selects() {
 /// programs and formats are refused by name.
 #[test]
 fn premultiplied_over_move_form() {
-    use smelt_shaderc::isel::premul_over;
+    use smelt_shaderc::isel::{premul_over, write_word_allowed};
     let p = varying::select_pixel(&compile("p_mov_np").unwrap()).unwrap();
-    let b = premul_over(&p.words, "BGRA8Unorm").unwrap();
-    let diff: Vec<usize> = (0..b.len()).filter(|&i| b[i] != p.words[i]).collect();
-    assert_eq!(diff, vec![p.words.len() - 2]);
-    assert_eq!(b[p.words.len() - 2], 0xf4b2_286a);
+    // the blended move write is measured once (capbl bl3) but no own run has passed with it: refused by name
+    let e = premul_over(&p.words, "BGRA8Unorm").unwrap_err().to_string();
+    assert!(e.contains("f4b2286a") && e.contains("no own run"), "{e}");
     assert!(premul_over(&p.words, "RGBA16Float").is_err());
-    let mut other = p.words.clone();
-    other[0] ^= 0x10000; // not the captured program any more? only the start word's high fields: still the move form
-    assert!(premul_over(&other, "RGBA8Unorm").is_ok());
-    other.insert(1, 0);
-    assert!(premul_over(&other, "RGBA8Unorm").is_err());
+    assert_eq!(write_word_allowed(0x8012_686a).unwrap(), 0x8012_6c6a);
+    assert_eq!(write_word_allowed(0xf4b2_34aa).unwrap(), 0xf4b2_34aa);
+    assert!(write_word_allowed(0x8000_0000).is_err());
 }
