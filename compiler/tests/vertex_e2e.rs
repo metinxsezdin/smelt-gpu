@@ -1073,3 +1073,33 @@ fn scale_offset_form() {
         assert_eq!(smelt_shaderc::vertex::scale_offset(&f, pos.unwrap()), None);
     }
 }
+
+/// Own pair for the 5ad492e8d7 shape (vp_hm + p_hm): the fragment reads only the colour, so the link drops uv, its
+/// fma and the second buffer: 8 outputs (measured header), one buffer (the matrix) at S4. SMELT_HM_OUT=FILE writes the
+/// words as JSON for the input builder.
+#[test]
+fn own_pair_hm() {
+    use smelt_shaderc::vertex::drop_dead_varyings;
+    let v = compile("vert", "vp_hm").unwrap();
+    let fsrc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vary/p_hm.ll");
+    let fr = passes::optimise(&lower::lower_bytes(&assemble(&fsrc), "p_hm").unwrap()).unwrap();
+    let live: Vec<String> = fr
+        .insts
+        .iter()
+        .filter_map(|i| match &i.op {
+            Op::Input { input: Input::Varying { key, .. }, .. } => Some(key.clone()),
+            _ => None,
+        })
+        .collect();
+    let l = Layout { attr_words: vec![(0, 4), (1, 2), (2, 2)], half_attrs: vec![2], ubo: true, ..Default::default() };
+    let full = select_vertex(&v, &l);
+    let vl = drop_dead_varyings(&v, &live);
+    let la = Layout { attr_words: vec![(0, 4), (2, 2)], half_attrs: vec![2], ubo: true, ..Default::default() };
+    let p = select_vertex(&vl, &la).unwrap_or_else(|e| panic!("linked vp_hm: {e}"));
+    let px = smelt_shaderc::varying::select_pixel(&fr).unwrap_or_else(|e| panic!("p_hm: {e}"));
+    assert_eq!(p.outputs, 8);
+    assert_eq!(p.shared_dmas.len(), 1);
+    eprintln!("unlinked: {:?}", full.as_ref().map(|x| x.outputs));
+    eprintln!("vs {:08x?}\nshared {:?}\nrecords {:08x?}\nlits {:08x?} litdma {:?}\nfetch {:?}\nvary {:?}", p.words, p.shared_dmas, p.buffer_records, p.literals, p.literal_dma, p.fetch, p.varyings);
+    eprintln!("pix {:08x?} hi {} state {:?}", px.words, px.doutu_hi, px.state);
+}

@@ -312,6 +312,24 @@ fn deps(f: &Func, v: u32, set: &mut std::collections::BTreeSet<u32>) {
 }
 
 /// Compile an optimised scalar vertex function that only moves attribute components and literals to its outputs.
+/// Link-time rule: drop the varyings the fragment stage never reads (`live` = the keys it reads), then the code that
+/// only fed them (dead code). A vertex output nobody reads needs no slot: fewer outputs, fewer uniforms and attributes.
+pub fn drop_dead_varyings(f: &Func, live: &[String]) -> Func {
+    let mut g = f.clone();
+    for i in &mut g.insts {
+        if let Op::Output {
+            output: Output::Varying { key },
+            ..
+        } = &i.op
+        {
+            if !live.iter().any(|k| k == key) {
+                i.op = Op::Const(vec![None]);
+            }
+        }
+    }
+    crate::passes::dce(&g)
+}
+
 pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     if f.stage != Stage::Vertex || !f.is_scalar() {
         return Err(Error::Invalid(
