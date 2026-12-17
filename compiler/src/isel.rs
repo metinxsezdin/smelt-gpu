@@ -348,7 +348,13 @@ pub struct FragProgram {
 /// refuse.
 pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Error> {
     if f.insts.iter().any(|i| matches!(i.op, Op::Sample { .. })) {
-        return Err(unsup(crate::varying::SAMPLE_REFUSAL));
+        let c = sample_chain(f)?;
+        return Err(unsup(format!(
+            "{} [shape: {} samples of texture {}, weighted sum to colour 0; waits for the field generator in sample.rs]",
+            crate::varying::SAMPLE_REFUSAL,
+            c.samples.len(),
+            c.texture
+        )));
     }
     use crate::backend::general;
     use crate::backend::Confidence;
@@ -387,6 +393,118 @@ pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Erro
         ))),
         Err(e) => Err(e),
     }
+}
+
+/// One sample of a chain: its coordinate and LOD values (IR values of the function).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChainSample {
+    pub coord: [crate::ir::V; 2],
+    pub lod: Option<crate::ir::V>,
+    pub bias: Option<crate::ir::V>,
+}
+
+/// "N samples of one texture, weighted sum, one output" (the blur / downsample shape): what the sample-chain
+/// generator (sample.rs, being written from SAMPLE-NOTES 6.4) needs. `weights[c][i]` = the value multiplying
+/// component c of sample i in colour 0 (None: the sample enters unweighted).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SampleChain {
+    pub texture: u32,
+    pub samples: Vec<ChainSample>,
+    pub weights: Vec<Vec<Option<crate::ir::V>>>,
+}
+
+/// Recognise the chain shape, or refuse naming what differs. Only colour target 0 may be written.
+pub fn sample_chain(f: &Func) -> Result<SampleChain, Error> {
+    use crate::ir::V;
+    let mut samples: Vec<ChainSample> = vec![];
+    let mut texture = None;
+    let mut which = std::collections::BTreeMap::<V, (usize, u8)>::new();
+    for (i, inst) in f.insts.iter().enumerate() {
+        if let Op::Sample {
+            texture: t,
+            coord,
+            lod,
+            bias,
+            offset,
+            comp,
+            ..
+        } = &inst.op
+        {
+            if *texture.get_or_insert(*t) != *t {
+                return Err(unsup("sample chain over two textures: not captured"));
+            }
+            if offset.is_some() {
+                return Err(unsup("sample chain with a texel offset: not captured"));
+            }
+            let s = ChainSample {
+                coord: *coord,
+                lod: *lod,
+                bias: *bias,
+            };
+            let k = samples.iter().position(|x| *x == s).unwrap_or_else(|| {
+                samples.push(s);
+                samples.len() - 1
+            });
+            which.insert(i as V, (k, *comp));
+        }
+    }
+    let mut weights = vec![vec![None; samples.len()]; 4];
+    let mut seen = vec![vec![false; samples.len()]; 4];
+    // terms of a sum: s, s * w, w * s, fma(s, w, rest), fma(w, s, rest), a + b
+    fn terms(f: &Func, v: V, out: &mut Vec<(V, Option<V>)>) -> bool {
+        match f.insts[v as usize].op {
+            Op::Bin(BinOp::FAdd, a, b) => terms(f, a, out) && terms(f, b, out),
+            Op::Bin(BinOp::FMul, a, b) => {
+                out.push((a, Some(b)));
+                true
+            }
+            Op::Fma(a, b, c) => {
+                out.push((a, Some(b)));
+                terms(f, c, out)
+            }
+            Op::Sample { .. } => {
+                out.push((v, None));
+                true
+            }
+            // a +0.0 start of the sum
+            Op::Const(ref c) => c.iter().all(|x| x.map_or(true, |x| x == 0)),
+            _ => false,
+        }
+    }
+    for inst in &f.insts {
+        if let Op::Output { output, comp, val } = &inst.op {
+            if *output != (Output::Color { target: 0 }) {
+                return Err(unsup(format!(
+                    "sample chain writing {output:?}: only colour 0 captured"
+                )));
+            }
+            let mut t = vec![];
+            if !terms(f, *val, &mut t) {
+                return Err(unsup(
+                    "sample chain output that is not a weighted sum of samples",
+                ));
+            }
+            for (a, w) in t {
+                let (s, w) = match (which.get(&a), w.and_then(|w| which.get(&w))) {
+                    (Some(x), None) => (*x, w),
+                    (None, Some(x)) => (*x, Some(a)),
+                    _ => return Err(unsup("sample chain term that is not sample x weight")),
+                };
+                if s.1 != *comp || seen[*comp as usize][s.0] {
+                    return Err(unsup(
+                        "sample chain mixing components or using a sample twice",
+                    ));
+                }
+                seen[*comp as usize][s.0] = true;
+                weights[*comp as usize][s.0] = w;
+            }
+        }
+    }
+    Ok(SampleChain {
+        texture: texture.unwrap_or(0),
+        samples,
+        weights,
+    })
 }
 
 /// As [`select_fragment_prog`]; a program that needs literal words is refused here (callers that DMA them use

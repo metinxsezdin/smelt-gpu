@@ -604,3 +604,12 @@ fn saturate_and_clamp_interpreted() {
         assert_eq!(got, want, "{x} {y}");
     }
 }
+
+/// The blur / downsample shape is recognised for the sample-chain generator; selection still refuses by name.
+#[test]
+fn sample_chain_shape_recognised() {
+    let g = passes::optimise(&compile("p_blur4").unwrap()).unwrap();
+    let c = smelt_shaderc::isel::sample_chain(&g).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(c.samples.len(), 4);
+    assert!(c.weights.iter().all(|w| w.len() == 4));
+}
