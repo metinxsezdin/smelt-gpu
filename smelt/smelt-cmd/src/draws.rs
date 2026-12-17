@@ -346,7 +346,30 @@ pub fn vertex_header(outputs: u32) -> Option<u32> {
 
 /// [`layout_ext`] with a [`DrawProg`] per draw (None = the old push-colour form).
 pub fn layout_prog(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs, progs: &[Option<DrawProg>]) -> DrawsOut {
+    layout_prog_opt(draws, ext, pipes, p, progs, &[])
+}
+
+/// Per-draw options of [`layout_prog_opt`] for draws built fully from our own parts (HM1: varying, two attributes,
+/// a uniform-buffer matrix) [fit HM1]. Default = `layout_prog` exactly.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DrawOpts {
+    /// Vertex PDS data from the caller (pds.rs: fetch DMAs + DOUTU): (words, block size in words, attribute
+    /// the high field of the VDM size word `nb << 22 | (size / 4) << 1`: ceil(R / 2), R = highest fetched register + 1,
+    /// aee9542a0f753fc1b's rule over ~800 va captures) [HM1: 20 words, R 6 -> nb 3 -> 0x00c0000a].
+    pub vs_data: Option<(Vec<u32>, usize, u32)>,
+    /// No literal block: the state follows the push block directly (consts + 0x100) [HM1].
+    pub no_literals: bool,
+    /// No per-draw fragment PDS data block: state word 4 = 0 (a plain varying draw) [HM1].
+    pub no_frag_block: bool,
+    /// The shared block has no DOUTU (no shared program) [HM1].
+    pub shared_no_doutu: bool,
+}
+
+/// [`layout_prog`] with [`DrawOpts`] per draw (missing entries = default).
+pub fn layout_prog_opt(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs, progs: &[Option<DrawProg>],
+    opts: &[DrawOpts]) -> DrawsOut {
     assert_eq!(draws.len(), ext.len());
+    let dflt = DrawOpts::default();
     let mut o = DrawsOut::default();
     let mut area: Vec<u32> = Vec::new();
     let full = Rect { x: 0, y: 0, w: p.width, h: p.height };
@@ -372,7 +395,11 @@ pub fn layout_prog(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
     for (k, (d, e)) in draws.iter().zip(ext).enumerate() {
         let pi = pipes[e.pipe];
         let prev = (k > 0).then(|| pipes[ext[k - 1].pipe]);
-        if pi.fetch || prev != Some(pi) {
+        let op = opts.get(k).unwrap_or(&dflt);
+        if let Some((w, n, nb)) = &op.vs_data {
+            vs_off = add(w, *n, &mut area);
+            vsz = nb << 22 | (*n as u32 / 4) << 1;
+        } else if pi.fetch || prev != Some(pi) {
             let (vs, n) = if pi.fetch {
                 let mut w = fetch_words(&e.bindings);
                 w.push(((pi.usc_vs - USC) >> 2) as u32);
@@ -410,6 +437,7 @@ pub fn layout_prog(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
                 }
                 after = a;
             }
+            _ if op.no_literals => after = lit,
             _ => o.objects.push((lit, pi.literals.to_vec())),
         }
         let resolve = |d: &Dma| FragDma {
@@ -426,9 +454,9 @@ pub fn layout_prog(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
             Some(g) => frag_block(&g.frag.iter().map(resolve).collect::<Vec<_>>(), if g.frag_doutu { usc } else { None }),
             _ => frag_block(&[FragDma { src: colour, dst: 1 + pi.blend as u32, words: 4 }], usc),
         };
-        let fs_off = add(&fs, r4(fs.len()), &mut area);
+        let fs_off = if op.no_frag_block { 0 } else { add(&fs, r4(fs.len()), &mut area) };
         let sh: Vec<u32> = if let Some(l) = pg.and_then(|g| g.shared.as_ref()) {
-            frag_block(&l.iter().map(resolve).collect::<Vec<_>>(), Some((pi.usc_sh, 0)))
+            frag_block(&l.iter().map(resolve).collect::<Vec<_>>(), if op.shared_no_doutu { None } else { Some((pi.usc_sh, 0)) })
         } else if pi.fetch {
             vec![lo(lit), hi(lit), ctrl(2, 2, true), 0]
         } else {
