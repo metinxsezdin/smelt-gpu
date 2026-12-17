@@ -1,0 +1,12 @@
+[package]
+name = "smelt-cmd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Smelt: render commands (TA, 3D, transfer, control stream, constants) built from named fields"
+# Licence: not chosen yet (see README).
+
+[dependencies]
+
+[dev-dependencies]
+smelt-kmd = { path = "../smelt-kmd" }

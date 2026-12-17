@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "smelt-cmd"
+version = "0.1.0"
+dependencies = [
+ "smelt-kmd",
+]
+
+[[package]]
 name = "smelt-kmd"
 version = "0.1.0"

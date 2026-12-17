@@ -297,6 +297,8 @@ Vertex side: PDS programs and the draw stream are rebuilt from fields, 16 of 16 
 the vertex-buffer draw has one capture only, the vertex program's output groups are open.
 Rust: `smelt/` (crate `smelt-kmd`) is the kernel interface layer; its `tri` example sends the same packets as `rawtri --dry --kick` (330 of 330) and
 draws on the phone (2 of 2, every pixel right). Use the nightly-2026-11-03 toolchain by path and `cargo --offline` (see `smelt/README.md`).
+`smelt/smelt-cmd` builds the render commands from named fields (91 of 239 non-zero words understood, the rest named unknowns or input); its `draw` example
+equals `tri` at the defaults and adds N triangles and 64x64 (not run on the phone yet).
 Compiler: `compiler/` takes AIR to a register-allocated IR (straight-line code; checked with an interpreter); most GPU operations the first shader pair needs
 are not decoded yet (`compiler/README.md`).
 M0 (which Metal calls iOS uses): reims-vgpu's own recorder does it, no new APK; procedure and analysis script in `M0-NOTES.md`, not recorded yet.
