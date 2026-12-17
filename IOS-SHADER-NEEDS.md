@@ -499,3 +499,70 @@ If solved (a pipeline counts once none of its refusals is left):
 | fragment: intrinsic air.fabs | 1338 | 1.0 | 105721 | 78.0 |
 | fragment: null struct constant | 1338 | 1.0 | 112157 | 82.8 |
 | vertex: other | 1338 | 1.0 | 116294 | 85.8 |
+
+## State at handover 2026-12-17: final census (main at 6863489)
+
+Command (offline; run1 trace and blobs live outside git in `~/idroid-m0/run1`):
+```
+cd compiler && cargo build --offline --release --example census
+python3 compiler/tools/census.py ~/idroid-m0/run1
+```
+The working tree also had an uncommitted edit to `compiler/src/tileread_f32.rs`, by another work stream. That file is not on the census path.
+
+**Definitions**
+- **compiles**: both functions of a pipeline lower, optimise and are selected by smelt-shaderc. For a fragment shader that means `varying::select_pixel` or the back-end selection.
+- **drawable**: it compiles, and smelt-cmd has measured its target formats (BGRA8Unorm/RGBA8Unorm), its blending and its vertex output count.
+- Binds are `setRenderPipelineState` calls from frame 1245 on; there are 135,490 of them over 302 pipeline states.
+
+**Result**
+- compiles: **25,329 binds = 18.7 %**
+- drawable: **300 binds = 0.2 %** (2 pipeline states)
+
+**What made the jump from 1.0 % to 18.7 %: single-sample programs**
+- The shape is one texture sample, coordinate from a varying, bias from a float uniform, multiplied by a half uniform h:
+  - fin_a shape: out = (h·s.a, h·s.a, h·s.a, s.a), 18,228 binds;
+  - fin_rgb shape: out = (h·s.rgb, s.a), 5,763 binds.
+- The code is `isel::single_sample_program`, which uses `isel::fin_a_program` and `isel::fin_rgb_program`, built from instruction forms with named fields.
+- Each program is checked word for word against a vendor capture of the same shape (fin_a, fin_rgb) in tests that read the capture locally.
+- The write word is compared by form: ours is 80126c6a, the vendor's 8013686a, both form 8002006a.
+- In the iOS shaders h is a half in buffer 1 at byte 148 and the bias a float in buffer 2. The command side therefore builds one constant block at commit, bias (f32) then h (half widened exactly to f32). That block is the `PixelProgram.block` field, read through `smelt-cmd draws::ConstSrc`.
+- Copying at commit is safe for run1, checked offline:
+  - all these draws bind real MTLBuffers, never setBytes;
+  - those buffers are never a compute, blit or render-target destination;
+  - no shader binds them writable (`CENSUS_BUFW`).
+
+**Not yet done for these programs**
+- **No phone run has used them.** Two own runs were being prepared by the command side and have not run.
+- `doutu_hi` = 4 is a guess.
+- They are not drawable in run1, because c1 RGBA16F and c2 R32F stay live in their passes (next section).
+
+**Liveness of extra colour targets** (the census reads in-place reads from the AIR metadata via `CENSUS_RTIN`; on the 75 fragments that lower it matches the lowered reads)
+- R32F is never stored in run1.
+- In passes with an RGBA16F c0, c1 is dead in 3,538 of 3,547; 3 read it in place and 6 are unknown.
+- Correction of an earlier statement in this file: the 1,301 premultiplied binds do not "keep a stored R32F c2". c2 is memoryless and kept live only by in-place reads from other pipelines of the pass.
+
+**Ranked blockers (sets that unlock whole pipelines)**
+
+| features to solve | binds | % |
+|---|---|---|
+| premultiplied over + R32F + RGBA16F target | 24,992 | 18.4 |
+| R32F + RGBA16F + branch on a value refused earlier | 14,489 | 10.7 |
+| R32F + RGBA16F + fragment 16-bit memory | 12,192 | 9.0 |
+| premultiplied over + RGBA16F + texture sampling | 11,159 | 8.2 |
+| RGBA16F + fmt554 + texture sampling | 10,557 | 7.8 |
+| blending + RGBA16F + texture sampling | 10,554 | 7.8 |
+| RGBA16F + texture sampling | 10,552 | 7.8 |
+| premultiplied over + texture sampling + vertex other | 8,080 | 6.0 |
+| premultiplied over + fmt554 + texture sampling | 7,951 | 5.9 |
+| premultiplied over + texture sampling | 7,950 | 5.9 |
+
+The first row is not overstated, but it is a format block.
+- Its pipelines are the two single-sample programs. They write only c0.
+- In 1,819 of their passes c1 and c2 are attached memoryless and untouched. In about 1,281 passes other pipelines (`fixed_frag_lph_cph` on c1, `path_blit_frag_lph` on c2) read them in place.
+- census.py checks the premultiplied write (`isel::premul_over`: f4b22c6a for an ALU colour) only when c0 is the single live target, so it is not reached here.
+- **What would unlock the row:** pass and target words for c0 8-bit + c1 RGBA16F + c2 R32F with a draw writing only c0; c0's tile offset in that layout; the per-draw output state. None is captured. A vendor capture of exactly that pass is the next step.
+- The premultiplied write f402006a is allowed on vendor evidence only (capbl2 pc1/pc3 for f4b22c6a, bl3/pc2 for f4b2286a); no own run has used it.
+
+**Files needed outside git**
+- `~/idroid-m0/run1`: the iOS trace and shader blobs.
+- `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/fin/run/out/{fin_a,fin_rgb}.va.ta3d`: the captures for the word-for-word tests. The tests in compiler/src/isel.rs read them from today's scratchpad path, and change that path to the durable one.
