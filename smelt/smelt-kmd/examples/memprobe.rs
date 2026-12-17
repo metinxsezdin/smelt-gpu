@@ -9,6 +9,14 @@
 //   wrap-fill     22.0 wrap of 64 KiB of a MAP_SHARED memfd at rawfill's destination address, clean (13.1 op 1),
 //                 rawfill's TDM fill (4 KiB), invalidate (13.1 op 2), CPU check of the memfd.
 //   wrap-fill-noinv   the same without the invalidate (exit 3 = stale lines seen: the GPU is not IO coherent).
+//   wrap-big MIB  22.0 wrap of MIB MiB of a MAP_SHARED memfd at 0x8040000000 (the guest window); first a misaligned
+//                 host address (page + 0x40) must be refused before any ioctl; the fill goes to the LAST 4 KiB page
+//                 of the wrap (stream +0x34 low 32 bits; +0x38 low byte 0x80 = bits 32-39, rawfill.c); the CPU checks
+//                 every word of the whole wrap (fill value in the last page, sentinel everywhere else).
+//   wrap-multi    wraps of 1, 4 and 11 MiB at once (three memfds, consecutive guest-window addresses), the fill into
+//                 the last page of the third; every word of all three checked.
+//   wrap-loop N   N times: wrap 11 MiB, 6.16 map, unmap, unref (no GPU job); prints the PMR handles and MemAvailable
+//                 before and after (leak check: MemAvailable back within 4 MiB; the handles are information).
 //   dmabuf-ipc    rawfill's fill into a 6.8 buffer, 11.1 export, the fd passed (SCM_RIGHTS) to a child forked
 //                 before the render node was opened; the child mmaps it and checks the pattern.
 //
@@ -36,6 +44,8 @@ const SENTINEL: u32 = 0xa5a5_a5a5;
 const WAIT_MS: i32 = 1000;
 /// A fence slower than this = probable GPU hang and recovery (earlier hangs took about 60 ms): stop, free nothing.
 const SLOW_MS: u128 = 5;
+/// ... or this long counting the submit call.
+const TOTAL_MS: u128 = 20;
 /// GPU r/w, CPU r/w, CPU_CACHE_INCOHERENT (3 << 11): the safe default of MEMSHARE-NOTES section 3. No ZERO_ON_ALLOC.
 const WRAP_FLAGS: u64 = 0x1833;
 /// va.bin records the fill needs: index, GPU address, size (flags 0x333).
@@ -293,10 +303,17 @@ fn vendor_bufs<'m>(dev: &Device, mem: &'m MemContext<'m>, set: &BufferSet<'m>, v
 
 /// rawfill's do_submit: transfer context, stream words, one 137.4, a timed wait (up to 1 s, so a hung job is over before we leave), context destroyed.
 fn fill(dev: &Device, mem: &MemContext, stream: &Buffer, value: u32) -> Result<()> {
+    fill_at(dev, mem, stream, value, VA_DST)
+}
+
+fn fill_at(dev: &Device, mem: &MemContext, stream: &Buffer, value: u32, dst: u64) -> Result<()> {
+    if dst >> 32 != 0x80 || dst % 0x1000 != 0 {
+        return Err(stop(&[dev], input(format!("fill destination {dst:#x}: only 0x80xxxxxxxx pages"))));
+    }
     let tl = Timeline::new(dev, "TV-memprobe")?;
     let tctx = TransferContext::new(mem, 1, 4, 0xffff_ffff, 0x10)?;
     let mut s = STREAM;
-    s[0x34 / 4] = VA_DST as u32;
+    s[0x34 / 4] = dst as u32;
     s[0x58 / 4] = value;
     let sb: Vec<u8> = s.iter().flat_map(|w| w.to_le_bytes()).collect();
     if !stream.write_bytes(0, &sb) {
@@ -311,7 +328,8 @@ fn fill(dev: &Device, mem: &MemContext, stream: &Buffer, value: u32) -> Result<(
     println!("fence: submit {} us, wait {} us (limit {WAIT_MS} ms){}", (t1 - t0).as_micros(), (t2 - t1).as_micros(),
         if r.is_err() { ": NOT SIGNALLED, probable hang; nothing is freed" } else { "" });
     r?;
-    if (t2 - t0).as_millis() >= SLOW_MS {
+    // PHONE-RUNS "Changed rules": over 5 ms after the submit call returned, or over 20 ms in all.
+    if (t2 - t1).as_millis() >= SLOW_MS || (t2 - t0).as_millis() >= TOTAL_MS {
         return Err(stop(&[dev], input(format!("fence after {} ms: probable hang and recovery", (t2 - t0).as_millis()))));
     }
     drop(f);
@@ -505,6 +523,113 @@ fn wrap_fill(o: &Opts, t: Box<dyn Transport>, invalidate: bool) -> Result<Verdic
     })
 }
 
+/// Guest window base (smelt_kmd::import::GUEST_WINDOW) where the big wraps go.
+const VA_BIG: u64 = 0x80_4000_0000;
+
+/// Checks every word of `host`: the last page holds `value` (if `filled`), everything else SENTINEL.
+fn check_all(host: &HostMem, value: u32, filled: bool) -> (usize, usize) {
+    let n = host.len / 4;
+    let fill_from = if filled { n - FILL_WORDS } else { n };
+    let good = (fill_from..n).filter(|&i| host.read(i) == value).count();
+    let bad_outside = (0..fill_from).filter(|&i| host.read(i) != SENTINEL).count();
+    (good, bad_outside)
+}
+
+/// Big wraps (sizes in MiB) at consecutive guest-window addresses; the fill into the last page of the last one.
+fn wrap_sizes(o: &Opts, t: Box<dyn Transport>, mib: &[u64]) -> Result<Verdict> {
+    let vendor = load_vendor(o)?;
+    let hosts: Vec<HostMem> = mib.iter().map(|&m| HostMem::new((m << 20) as usize, true)).collect::<Result<_>>()?;
+    for h in &hosts {
+        for i in 0..h.len / 4 {
+            h.write(i, SENTINEL);
+        }
+    }
+    let dev = connect(t)?;
+    let mem = MemContext::new(&dev)?;
+    open_heaps(&dev, &mem, [1].into_iter())?;
+    let set = BufferSet::new();
+    let stream = base_bufs(&dev, &mem, &set)?;
+    // A host address inside a page must be refused before any ioctl.
+    // SAFETY: refused by the alignment check before the kernel sees it (asserted below).
+    match unsafe { mem.wrap_host(Place::At(VA_BIG), hosts[0].ptr.wrapping_add(0x40), 0x1000, o.flags) } {
+        Err(Error::Input(m)) => println!("ok misaligned host address refused before the ioctl: {m}"),
+        Err(e) => return Err(e),
+        Ok(_) => return Err(stop(&[&dev], input("a misaligned host address was wrapped"))),
+    }
+    let mut at = VA_BIG;
+    let mut bufs = Vec::new();
+    for h in &hosts {
+        println!("22.0 wrap memfd cpu_va {:#x} size {:#x} flags {:#x} at GPU {at:#x}", h.ptr as u64, h.len, o.flags);
+        // SAFETY: our own memfd mapping, declared before `dev`; only read through volatile raw pointers.
+        let b = set.add(unsafe { mem.wrap_host(Place::At(at), h.ptr, h.len as u64, o.flags) }.inspect_err(|e| println!("RESULT {}", describe(e)))?);
+        println!("ok PMR {:#x} at {:#x}", b.pmr(), b.va());
+        bufs.push(b);
+        at += h.len as u64;
+    }
+    open_heaps(&dev, &mem, (0..16).filter(|&i| i != 1))?;
+    vendor_bufs(&dev, &mem, &set, &vendor)?;
+    for (b, h) in bufs.iter().zip(&hosts) {
+        b.cache_op(CacheOp::Clean, h.ptr, 0, h.len as u64)?;
+    }
+    println!("ok 13.1 clean (op 1) on every wrap");
+    let last = hosts.len() - 1;
+    let dst = at - 0x1000;
+    println!("fill into {dst:#x} (last page of wrap {last})");
+    fill_at(&dev, &mem, stream, o.value, dst)?;
+    for (b, h) in bufs.iter().zip(&hosts) {
+        b.cache_op(CacheOp::Invalidate, h.ptr, 0, h.len as u64)?;
+    }
+    println!("ok 13.1 invalidate (op 2) on every wrap");
+    let mut pass = true;
+    for (k, h) in hosts.iter().enumerate() {
+        let (good, bad) = check_all(h, o.value, k == last);
+        let want = if k == last { FILL_WORDS } else { 0 };
+        println!("RESULT wrap {k} ({} MiB): fill words={good} expected={want} other words changed={bad} of {}", h.len >> 20, h.len / 4 - want);
+        pass &= good == want && bad == 0;
+    }
+    drop(bufs);
+    drop(set);
+    drop(mem);
+    dev.close()?;
+    Ok(if pass { Verdict::Pass } else { Verdict::Fail })
+}
+
+fn mem_available_kib() -> u64 {
+    std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+        s.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse().ok()
+    }).unwrap_or(0)
+}
+
+/// N x (wrap 11 MiB, map, unmap, unref): no GPU job. Leak check by PMR handles and MemAvailable.
+fn wrap_loop(o: &Opts, t: Box<dyn Transport>, n: usize) -> Result<Verdict> {
+    let host = HostMem::new(11 << 20, true)?;
+    let dev = connect(t)?;
+    let mem = MemContext::new(&dev)?;
+    open_heaps(&dev, &mem, [1].into_iter())?;
+    // Touch every page first: the memfd's own 11 MiB must not count as a leak (run m5 of 06:21 did).
+    for i in (0..host.len / 4).step_by(1024) {
+        host.write(i, SENTINEL);
+    }
+    let mut before = mem_available_kib();
+    let mut handles = std::collections::BTreeSet::new();
+    for k in 0..n {
+        if k == 1 {
+            before = mem_available_kib(); // after one full wrap/unwrap
+        }
+        // SAFETY: our own memfd mapping, declared before `dev`; no GPU job uses it.
+        let b = unsafe { mem.wrap_host(Place::At(VA_BIG), host.ptr, host.len as u64, o.flags) }
+            .inspect_err(|e| println!("RESULT iteration {k}: {}", describe(e)))?;
+        handles.insert(b.pmr());
+        drop(b);
+    }
+    let after = mem_available_kib();
+    println!("RESULT {n} wraps of 11 MiB: {} distinct PMR handles; MemAvailable after wrap 1 {before} -> after wrap {n} {after} KiB", handles.len());
+    drop(mem);
+    dev.close()?;
+    let leak = before > after && before - after > 4096;
+    Ok(if leak { Verdict::Fail } else { Verdict::Pass })
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 /// The child's report: words right, words outside the fill not zero, errno of mmap (0 = mapped).
 type Report = [u32; 3];
@@ -694,7 +819,7 @@ fn transport(dry: bool) -> std::result::Result<Box<dyn Transport>, String> {
 }
 
 const USAGE: &str = "usage: memprobe [--dry] [--va VA_BIN] [--flags HEX] [--value HEX] \
-                     wrap-anon|dmabuf|wrap-fill|wrap-fill-noinv|dmabuf-ipc";
+                     wrap-anon|dmabuf|wrap-fill|wrap-fill-noinv|dmabuf-ipc|wrap-big MIB|wrap-multi|wrap-loop N";
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -708,7 +833,8 @@ fn main() {
     let va = flag("--va", true).unwrap_or_else(|| "va.bin".into());
     let flags = hex(flag("--flags", true), WRAP_FLAGS);
     let value = hex(flag("--value", true), 0x1122_3344).filter(|&v| v <= u32::MAX as u64);
-    let (Some(flags), Some(value), [sub]) = (flags, value, args.as_slice()) else {
+    let num = args.get(1).and_then(|s| s.parse::<u64>().ok());
+    let (Some(flags), Some(value), Some(sub)) = (flags, value, args.first().cloned()) else {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
@@ -729,6 +855,9 @@ fn main() {
         "wrap-fill" => wrap_fill(&o, t(), true),
         "wrap-fill-noinv" => wrap_fill(&o, t(), false),
         "dmabuf-ipc" => dmabuf_ipc(&o, t()),
+        "wrap-big" if matches!(num, Some(1..=16)) => wrap_sizes(&o, t(), &[num.unwrap_or(1)]),
+        "wrap-multi" => wrap_sizes(&o, t(), &[1, 4, 11]),
+        "wrap-loop" if matches!(num, Some(1..=1000)) => wrap_loop(&o, t(), num.unwrap_or(1) as usize),
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2);
