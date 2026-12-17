@@ -4,6 +4,8 @@
 //   ldmask   bit i: loadOp LOAD (contents undefined: the shader must cover and overwrite what is checked)
 //   dcmask   bit i: loadOp DONT_CARE         stmask  bit i: storeOp DONT_CARE without TRANSIENT usage (memory still bound)
 //   A transient attachment may be the input attachment (inattk): iOS reads memoryless attachments in place.
+//   inattk2  second input attachment (set 0 binding 3, input_attachment_index 1); needs inatt=1 and inattk2 != inattk
+//   nocheck  1: no copy back and no picture check (passes where no attachment is a stored 4-byte format)
 // captri2 = captri.c (batch 4, unchanged when no batch-6 option is given) plus batch-6 options (sh/gencap6.py,
 // TEXTURE-NOTES 11). Batch-6 options:
 //   texfmt   also rgba16f (R16G16B16A16_SFLOAT, texel c/255 as half), astc (ASTC_4x4_UNORM_BLOCK, one void-extent block
@@ -112,7 +114,7 @@ static uint32_t MINF = 9, MAGF = 9, ADDRU = 9, ADDRV = 9, BORDER = VK_BORDER_COL
 static float LODBIAS = 0, MAXLOD = 0; static char SWZ[5] = "";
 static uint32_t TEX2 = 0, T2W = 2, T2H = 2, T2COL = 0xff20c040u, UPROW = 0, WMASK = 0xf, NATT = 1, AFMT[4] = {0, 0, 0, 0}, TRANSIENT = 0;
 static uint32_t READATT = 0, INATT = 0, INATTK = 0, EXPECT1 = 0, HAVE_EXPECT1 = 0;
-static uint32_t FMT0 = 9, TRM = 0, LDM = 0, DCM = 0, STM = 0;
+static uint32_t FMT0 = 9, TRM = 0, LDM = 0, DCM = 0, STM = 0, INATTK2 = 9, NOCHECK = 0;
 static VkFormat afmt(uint32_t k) { return k == 1 ? VK_FORMAT_B8G8R8A8_UNORM : k == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : k == 3 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM; }
 static uint16_t half(float f) { // f in [0, 1]; values below 2^-14 (never used: texels are 0 or >= 1/255... 0 only) flush to 0
   if (f < 6.2e-5f) return 0; uint32_t b; memcpy(&b, &f, 4); uint32_t e = (b >> 23 & 255) - 127 + 15, m = b & 0x7fffff;
@@ -251,6 +253,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "attfmts")) { char *t = e; for (uint32_t k = 1; k < 4 && t && *t; k++) { const char *nm[4] = {"rgba8", "bgra8", "rgba16f", "r32f"}; size_t l = strcspn(t, ",");
         uint32_t f = 9; for (uint32_t j = 0; j < 4; j++) if (strlen(nm[j]) == l && !strncmp(t, nm[j], l)) f = j; if (f == 9) { printf("bad attfmts\n"); return 2; } AFMT[k] = f; t = t[l] ? t + l + 1 : 0; } }
     else if (!strcmp(o, "fmt0")) { if (!strcmp(e, "rgba16f")) FMT0 = 2; else if (!strcmp(e, "r32f")) FMT0 = 3; else { printf("bad fmt0\n"); return 2; } }
+    else if (!strcmp(o, "inattk2")) INATTK2 = v; else if (!strcmp(o, "nocheck")) NOCHECK = v;
     else if (!strcmp(o, "trmask")) TRM = v; else if (!strcmp(o, "ldmask")) LDM = v; else if (!strcmp(o, "dcmask")) DCM = v; else if (!strcmp(o, "stmask")) STM = v;
     else if (!strcmp(o, "transient")) TRANSIENT = v; else if (!strcmp(o, "readatt")) READATT = v;
     else if (!strcmp(o, "inatt")) INATT = v; else if (!strcmp(o, "inattk")) INATTK = v; else if (!strcmp(o, "expect1")) EXPECT1 = v, HAVE_EXPECT1 = 1;
@@ -268,10 +271,10 @@ int main(int argc, char **argv) {
   if (TFMT == 5 && !SWZ[0]) memcpy(SWZ, "000r", 5);
   if (ADDRU > 3 || ADDRV > 3 || UNNORM > 1 || ANISO < 1 || ANISO > 16 || TEX2 > 2 || (TEX2 && !TEX) || T2W < 1 || T2W > 4096 || T2H < 1 || T2H > 4096 ||
       (UPROW && (UPROW < TW || TFMT == 4 || THOST)) || WMASK > 15 || NATT < 1 || NATT > 3 || TRANSIENT > 1 || READATT >= NATT || INATT > 1 || INATTK >= NATT ||
-      (TRANSIENT && TRM) || (FMT0 != 9 && BGRA) || ((TRM | LDM | DCM | STM) >> NATT) || (LDM & DCM) || ((TRM | STM) >> READATT & 1) || (TFMT == 4 && (TLIN || (TW & 3) || (TH & 3))) || (AFMT[READATT] == 2) || (INATT && DEPTH)) { printf("bad option value (batch 6)\n"); return 2; }
+      (TRANSIENT && TRM) || (FMT0 != 9 && BGRA) || ((TRM | LDM | DCM | STM) >> NATT) || (LDM & DCM) || (!NOCHECK && ((TRM | STM) >> READATT & 1)) || (INATTK2 != 9 && (!INATT || INATTK2 >= NATT || INATTK2 == INATTK)) || (TFMT == 4 && (TLIN || (TW & 3) || (TH & 3))) || (!NOCHECK && AFMT[READATT] == 2) || (INATT && DEPTH)) { printf("bad option value (batch 6)\n"); return 2; }
   if (TRANSIENT) TRM = ((1u << NATT) - 1) & ~1u;
   if (FMT0 != 9) AFMT[0] = FMT0;
-  if (AFMT[READATT] == 2) { printf("bad option value (batch 10: readatt format)\n"); return 2; }
+  if (!NOCHECK && AFMT[READATT] == 2) { printf("bad option value (batch 10: readatt format)\n"); return 2; }
   if (UNNORM && (MINF != MAGF || MIPMODE || ADDRU < 2 || ADDRV < 2 || ANISO > 1 || MAXLOD != 0)) { printf("unnorm=1 needs minf=magf, mipmode nearest, clamp modes, aniso 1, maxlod 0\n"); return 2; }
   if (BLEND > 6 || (READATT && CHECKTEX)) { printf("bad option value\n"); return 2; }
   if (THOST && !TLIN) { printf("texhost=1 needs textiling=linear\n"); return 2; }
@@ -292,7 +295,7 @@ int main(int argc, char **argv) {
     printf(" vcomp=%u vstride=%u voff=%u vloc=%u vattr2=%u vrate=%u pc3=%u\n", VCOMP, VSTRIDE, VOFF, VLOC, VATTR2, VRATE, PC3);
     printf("CONFIG6 swz=%s minf=%u magf=%u addru=%u addrv=%u border=%u unnorm=%u mipmode=%u lodbias=%g maxlod=%g aniso=%u tex2=%u tex2=%ux%u texcol2=0x%08x uprow=%u wmask=0x%x natt=%u attfmts=%u,%u transient=%u readatt=%u inatt=%u inattk=%u expect1=%s0x%08x\n",
       SWZ[0] ? SWZ : "rgba", MINF, MAGF, ADDRU, ADDRV, BORDER, UNNORM, MIPMODE, LODBIAS, MAXLOD, ANISO, TEX2, T2W, T2H, T2COL, UPROW, WMASK, NATT, AFMT[1], AFMT[2], TRANSIENT, READATT, INATT, INATTK, HAVE_EXPECT1 ? "" : "(none)", EXPECT1);
-    printf("CONFIG10 fmt0=%u trmask=0x%x ldmask=0x%x dcmask=0x%x stmask=0x%x afmt=%u,%u,%u\n", FMT0, TRM, LDM, DCM, STM, AFMT[0], AFMT[1], AFMT[2]);
+    printf("CONFIG10 fmt0=%u trmask=0x%x ldmask=0x%x dcmask=0x%x stmask=0x%x afmt=%u,%u,%u inattk2=%u nocheck=%u\n", FMT0, TRM, LDM, DCM, STM, AFMT[0], AFMT[1], AFMT[2], INATTK2, NOCHECK);
   }
 
   VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
@@ -338,9 +341,9 @@ int main(int argc, char **argv) {
       .extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
       .tiling = !i && LINEAR ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
       .usage = isd ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                 : TRM >> i & 1 ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | (INATT && i == INATTK ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0))
+                 : TRM >> i & 1 ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | (INATT && (i == INATTK || i == INATTK2) ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0))
                  : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (STORAGE ? VK_IMAGE_USAGE_STORAGE_BIT : 0) |
-                    (INATT && i == INATTK ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0)),
+                    (INATT && (i == INATTK || i == INATTK2) ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0)),
       .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     CK(vkCreateImage(d, &ii, 0, &img[i])); VkMemoryRequirements mr; vkGetImageMemoryRequirements(d, img[i], &mr);
     VkMemoryPropertyFlags want = !i && HOST ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -428,19 +431,20 @@ int main(int argc, char **argv) {
     CK(vkCreateSampler(d, &sci, 0, &tsamp[k]));
   }
   if (TEX || INATT) {
-    VkDescriptorSetLayoutBinding lb[3]; uint32_t nb = 0; VkDescriptorPoolSize ps[2]; uint32_t nps = 0;
+    VkDescriptorSetLayoutBinding lb[4]; uint32_t nb = 0; VkDescriptorPoolSize ps[2]; uint32_t nps = 0;
     for (uint32_t k = 0; k < (TEX ? 1 + (TEX2 ? 1 : 0) : 0); k++) lb[nb++] = (VkDescriptorSetLayoutBinding){k, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0};
     if (nb) ps[nps++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nb};
-    if (INATT) { lb[nb++] = (VkDescriptorSetLayoutBinding){2, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}; ps[nps++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1}; }
+    if (INATT) { lb[nb++] = (VkDescriptorSetLayoutBinding){2, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}; ps[nps++] = (VkDescriptorPoolSize){VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, INATTK2 != 9 ? 2 : 1};
+      if (INATTK2 != 9) lb[nb++] = (VkDescriptorSetLayoutBinding){3, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}; }
     VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = nb, .pBindings = lb};
     CK(vkCreateDescriptorSetLayout(d, &lci, 0, &dsl));
     VkDescriptorPoolCreateInfo pci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = nps, .pPoolSizes = ps};
     VkDescriptorPool dp; CK(vkCreateDescriptorPool(d, &pci, 0, &dp));
     VkDescriptorSetAllocateInfo dai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl};
     CK(vkAllocateDescriptorSets(d, &dai, &dset));
-    VkDescriptorImageInfo dii[3] = {{tsamp[0], tview[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {tsamp[1], tview[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                    {0, view[INATTK], VK_IMAGE_LAYOUT_GENERAL}};
-    VkWriteDescriptorSet wds[3]; uint32_t nw = 0;
+    VkDescriptorImageInfo dii[4] = {{tsamp[0], tview[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {tsamp[1], tview[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                    {0, view[INATTK], VK_IMAGE_LAYOUT_GENERAL}, {0, view[INATTK2 != 9 ? INATTK2 : 0], VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet wds[4]; uint32_t nw = 0;
     for (uint32_t j = 0; j < nb; j++) wds[nw++] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = dset, .dstBinding = lb[j].binding, .descriptorCount = 1,
       .descriptorType = lb[j].descriptorType, .pImageInfo = &dii[lb[j].binding]};
     vkUpdateDescriptorSets(d, nw, wds, 0, 0);
@@ -448,17 +452,17 @@ int main(int argc, char **argv) {
 
   // Render pass: clear colour (and depth), store colour, end in TRANSFER_SRC for the copy.
   // at[0..NATT-1] colour, at[NATT] depth. Extra colour attachments: clear, store (transient: DONT_CARE).
-  VkAttachmentDescription at[4]; VkAttachmentReference cref[3], dref = {NATT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}, iref = {INATTK, VK_IMAGE_LAYOUT_GENERAL};
+  VkAttachmentDescription at[4]; VkAttachmentReference cref[3], dref = {NATT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}, iref[2] = {{INATTK, VK_IMAGE_LAYOUT_GENERAL}, {INATTK2 != 9 ? INATTK2 : 0, VK_IMAGE_LAYOUT_GENERAL}};
   for (uint32_t i = 0; i < NATT; i++) {
     const int tr = TRM >> i & 1, nost = tr || (STM >> i & 1);
     const VkAttachmentLoadOp lo = LDM >> i & 1 ? VK_ATTACHMENT_LOAD_OP_LOAD : DCM >> i & 1 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
     at[i] = (VkAttachmentDescription){0, i ? afmt(AFMT[i]) : cf, VK_SAMPLE_COUNT_1_BIT, lo, nost ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
       VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, nost ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
-    cref[i] = (VkAttachmentReference){i, INATT && i == INATTK ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    cref[i] = (VkAttachmentReference){i, INATT && (i == INATTK || i == INATTK2) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
   }
   at[NATT] = (VkAttachmentDescription){0, df, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
      VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-  VkSubpassDescription sp = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, .inputAttachmentCount = INATT, .pInputAttachments = &iref, .colorAttachmentCount = NATT, .pColorAttachments = cref,
+  VkSubpassDescription sp = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, .inputAttachmentCount = INATT + (INATTK2 != 9), .pInputAttachments = iref, .colorAttachmentCount = NATT, .pColorAttachments = cref,
     .pDepthStencilAttachment = DEPTH ? &dref : 0};
   VkSubpassDependency dep[2] = {{0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, 0},
@@ -630,6 +634,7 @@ int main(int argc, char **argv) {
   printf("SUBMIT render\n"); fflush(stdout);
   CK(vkQueueSubmit(q, 1, &si, fe)); CK(vkWaitForFences(d, 1, &fe, VK_TRUE, 2000000000ull)); CK(vkResetFences(d, 1, &fe));
 
+  if (NOCHECK) { printf("RESULT NOCHECK (render submitted, no copy)\n"); return 0; }
   // Submit 2: copy the colour image to the host buffer.
   vkBeginCommandBuffer(cb[1], &bg);
   VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
