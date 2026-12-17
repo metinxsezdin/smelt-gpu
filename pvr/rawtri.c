@@ -7,6 +7,12 @@
 //   rawtri --kick      plus one 130.10 render, wait; then one 137.4 copy to a CPU buffer and a check of every pixel
 //                      --kick COLOUR SHIFT: another triangle colour (ABGR hex) and a shift to the right of -8..8 pixels
 //   --dry before the stage: no driver at all; prints the packets (PKT lines) for comparison with a capture
+//   after --kick [COLOUR SHIFT], optional:
+//     --patch FILE   change words of the vendor USC code before the render (GFX-NOTES.md "Our own fragment code").
+//                    Lines "ADDR N OLD1..OLDN NEW1..NEWN" (hex, '#' starts a comment). Every OLD word is checked first;
+//                    one mismatch stops the program before anything is written. Only words inside a prepared buffer of
+//                    the USC code heap (0xe000000000..0xe900000000) may be patched.
+//     --expect ABGR  the pixel word expected inside the triangle (default: COLOUR); the constants still get COLOUR
 //
 // Inputs (tools/mktri.py makes them from captri captures; vendor data, do not commit): ./tri.cmd, ./tri_va.bin.
 // All GPU addresses are the vendor's, so copied commands, state and shaders stay valid. Layouts and evidence: GFX-NOTES.md.
@@ -43,6 +49,9 @@ _Static_assert(sizeof(struct pvr_cmd) == 32, "bridge header");
 #define CLEAR_WORD 0xff400000u
 #define VA_CONST 0x8000375000ull    // push constants of the two shaders: 3 x,y float pairs, triangle count, pad, then RGBA floats at +0x20
 static uint32_t colour = 0xff0000ffu; static int shift; // triangle colour (ABGR) and shift to the right in pixels
+static uint32_t expect; static const char *patch_file;   // expected triangle pixel word; code patch file (or none)
+#define USC_LO 0xe000000000ull   // USC code heap (heap 4) up to the next heap base
+#define USC_HI 0xe900000000ull
 
 struct in_connect { uint32_t build_opts, ddk_build, ddk_version, flags; } P;
 struct out_connect { uint64_t bvnc; uint32_t err, caps; uint8_t arch; } P;
@@ -335,6 +344,43 @@ static int wait_fence(const char *what, int fence) { // 0 ok, -2 not signalled: 
   fprintf(stderr, "STOP: %s fence not signalled after 2 s. Not freeing; exiting.\n", what); return -2;
 }
 
+// Code patch: read all records, check every old word, only then write; read back.
+#define MAXREC 64
+#define MAXW 16
+static struct { uint64_t va; uint32_t n, old[MAXW], new_[MAXW]; volatile uint32_t *p; } rec[MAXREC];
+static int apply_patch(void) {
+  FILE *f = fopen(patch_file, "r"); if (!f) return fail("patch file", (uint32_t)errno);
+  char line[1024]; int nrec = 0, ln = 0;
+  while (fgets(line, sizeof line, f)) {
+    ln++; char *c = strchr(line, '#'); if (c) *c = 0;
+    char *q = line, *e; unsigned long long v[2 + 2 * MAXW]; int k = 0;
+    for (;;) { while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') q++; if (!*q) break;
+      if (k == 2 + 2 * MAXW) { fclose(f); return fail("patch line too long, line", (uint32_t)ln); }
+      v[k++] = strtoull(q, &e, 16); if (e == q || (*e && *e != ' ' && *e != '\t' && *e != '\n' && *e != '\r')) { fclose(f); return fail("patch syntax, line", (uint32_t)ln); } q = e; }
+    if (!k) continue;
+    if (nrec == MAXREC || k < 4 || v[1] < 1 || v[1] > MAXW || (unsigned long long)k != 2 + 2 * v[1]) { fclose(f); return fail("patch record, line", (uint32_t)ln); }
+    uint64_t va = v[0]; uint32_t n = (uint32_t)v[1];
+    if (va & 3 || va < USC_LO || va + 4ull * n > USC_HI) { fclose(f); return fail("patch address unaligned or outside the USC code heap, line", (uint32_t)ln); }
+    volatile uint32_t *p = 0;
+    for (int i = 0; i < nprep; i++) if (prep[i].va <= va && va + 4ull * n <= prep[i].va + prep[i].size && prep[i].cpu) p = (volatile uint32_t *)prep[i].cpu + (va - prep[i].va) / 4;
+    if (!p) { fclose(f); return fail("patch address not inside one prepared USC buffer, line", (uint32_t)ln); }
+    for (int j = 0; j < nrec; j++) if (va < rec[j].va + 4ull * rec[j].n && rec[j].va < va + 4ull * n) { fclose(f); return fail("patch records overlap, line", (uint32_t)ln); }
+    rec[nrec].va = va; rec[nrec].n = n; rec[nrec].p = p;
+    for (uint32_t i = 0; i < n; i++) { if (v[2 + i] >> 32 || v[2 + n + i] >> 32) { fclose(f); return fail("patch word over 32 bits, line", (uint32_t)ln); }
+      rec[nrec].old[i] = (uint32_t)v[2 + i]; rec[nrec].new_[i] = (uint32_t)v[2 + n + i]; }
+    nrec++;
+  }
+  fclose(f);
+  if (!nrec) return fail("patch file has no records", 0);
+  for (int j = 0; j < nrec; j++) for (uint32_t i = 0; i < rec[j].n; i++) if (rec[j].p[i] != rec[j].old[i]) {
+    fprintf(stderr, "STOP: patch old word at 0x%llx is 0x%08x, file says 0x%08x. Nothing written.\n", (unsigned long long)(rec[j].va + 4 * i), rec[j].p[i], rec[j].old[i]); return -1; }
+  for (int j = 0; j < nrec; j++) for (uint32_t i = 0; i < rec[j].n; i++) {
+    rec[j].p[i] = rec[j].new_[i]; printf("PATCH 0x%llx 0x%08x -> 0x%08x\n", (unsigned long long)(rec[j].va + 4 * i), rec[j].old[i], rec[j].new_[i]); }
+  __sync_synchronize();
+  for (int j = 0; j < nrec; j++) for (uint32_t i = 0; i < rec[j].n; i++) if (rec[j].p[i] != rec[j].new_[i]) return fail("patch readback, record", (uint32_t)j);
+  printf("ok patch: %d records\n", nrec); return 0;
+}
+
 // Change colour and position in the shader constants (first check that they are the baseline's).
 static int set_constants(void) {
   volatile uint32_t *k = 0; for (int i = 0; i < nprep; i++) if (prep[i].va == VA_CONST) k = prep[i].cpu;
@@ -383,13 +429,13 @@ static int do_copy(void) {
   if (br("RGXTDMSUBMITTRANSFER2", 137, 4, &is, sizeof is, &os, sizeof os, 0)) return -1;
   int r = wait_fence("TDM", os.fence); if (r) return r;
   diag(os.fence);
-  uint32_t ok = 0, bad = 0, untouched = 0, outside = 0, red = 0;
+  uint32_t ok = 0, bad = 0, untouched = 0, outside = 0, red = 0; // red: pixels equal to the expected triangle word
   for (uint32_t y = 0; y < SIZE; y++) {
     char row[SIZE + 1]; row[SIZE] = 0;
     for (uint32_t x = 0; x < SIZE; x++) {
-      uint32_t w = px[y * SIZE + x], want = covered((int)x - shift, (int)y) ? colour : CLEAR_WORD;
-      row[x] = w == colour ? '#' : w == CLEAR_WORD ? '.' : w == 0xdeadbeef ? '-' : '?';
-      untouched += w == 0xdeadbeef; red += w == colour;
+      uint32_t w = px[y * SIZE + x], want = covered((int)x - shift, (int)y) ? expect : CLEAR_WORD;
+      row[x] = w == expect ? '#' : w == CLEAR_WORD ? '.' : w == 0xdeadbeef ? '-' : '?';
+      untouched += w == 0xdeadbeef; red += w == expect;
       if (w == want) ok++; else if (bad++ < 8) printf("BAD x=%u y=%u got 0x%08x want 0x%08x\n", x, y, w, want);
     }
     printf("ROW %3u %s\n", y, row);
@@ -402,15 +448,26 @@ static int do_copy(void) {
 }
 
 int main(int argc, char **argv) {
-  if (argc == 3 && !strcmp(argv[1], "--dry")) { dry = 1; argv++; argc--; }
+  int has_expect = 0; char *av[8]; int ac = 0; // take --patch FILE and --expect ABGR out; the rest is parsed as before
+  for (int i = 0; i < argc; i++) {
+    if (i && i + 1 < argc && !strcmp(argv[i], "--patch")) { patch_file = argv[++i]; continue; }
+    if (i && i + 1 < argc && !strcmp(argv[i], "--expect")) { char *e; expect = (uint32_t)strtoul(argv[++i], &e, 16); if (*e) return 2; has_expect = 1; continue; }
+    if (ac == 7) return 2;
+    av[ac++] = argv[i];
+  }
+  av[ac] = 0; argv = av; argc = ac;
+  if (argc >= 3 && !strcmp(argv[1], "--dry")) { dry = 1; argv++; argc--; }
   if (argc == 4 && !strcmp(argv[1], "--kick")) { colour = (uint32_t)strtoul(argv[2], 0, 16); shift = atoi(argv[3]); if (shift < -8 || shift > 8) return 2; argc = 2; }
   int stage = argc != 2 ? 0 : !strcmp(argv[1], "--connect") ? 1 : !strcmp(argv[1], "--alloc") ? 2 : !strcmp(argv[1], "--context") ? 3 : !strcmp(argv[1], "--kick") ? 4 : 0;
-  if (!stage) { fprintf(stderr, "usage: rawtri [--dry] --connect | --alloc | --context | --kick [COLOUR_ABGR_HEX SHIFT_PIXELS]\n"); return 2; }
+  if (!stage || ((patch_file || has_expect) && stage != 4)) {
+    fprintf(stderr, "usage: rawtri [--dry] --connect | --alloc | --context | --kick [COLOUR_ABGR_HEX SHIFT_PIXELS] [--patch FILE] [--expect ABGR_HEX]\n"); return 2; }
+  if (!has_expect) expect = colour;
   setvbuf(stdout, 0, _IOLBF, 0);
   if (stage >= 3 && load_cmd()) return 1;
   if (!dry) { fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC); if (fd < 0) { fprintf(stderr, "STOP: open renderD128 errno %d\n", errno); return 1; } }
   int r = do_connect(), wrong = 0;
   if (!r && stage >= 2) r = do_alloc();
+  if (!r && stage >= 4 && patch_file) r = apply_patch(); // after the buffers are filled, before any GPU job
   if (!r && stage >= 3) r = do_context();
   if (!r && stage >= 4) r = do_render();
   if (!r && stage >= 4) { r = do_copy(); if (r == 1) { wrong = 1; r = 0; } }

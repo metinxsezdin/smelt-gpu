@@ -63,6 +63,12 @@ P = [
      "memisa batch: loads v[b+s*k], k<n (34 programs); fields tested by prediction (21 of 21)"),
     ("st", "4e450400" "180e0818" "f0078000" "00020080", dict(MEMF, f=MEMR), {"cnt": set(range(3, 9)), "wrd": {1}, "str": {128}, "f": {3, 5, 6, 7, 8}},
      "memisa batch: stores v[b+32k]=..., k<n (nst/sts 3-8); count and f tested by prediction (10 of 10)"),
+    # fragment output conversion (rawtri fragment program + 12 vendor variants): one float shared register (S, bits 14/21/25)
+    # -> one unorm8 byte of the pixel; the byte follows the form (R/G/B/A below). S predicted f01-f03 exactly (6 of 6 words).
+    ("fcvt.r", "238f0604" "00084080", {"s": (14, 21, 25)}, {"s": {1, 2, 3, 4}}, "fragment G0 form"),
+    ("fcvt.g", "238f0604" "00084000" "00050080", {"s": (14, 21, 25)}, {"s": {1, 2, 3, 4}}, "fragment G1 form"),
+    ("fcvt.b", "038e0204" "00084080", {"s": (14, 21, 25)}, {"s": {1, 2, 3, 4}}, "fragment G2 form"),
+    ("fcvt.a", "038e8204" "00084000" "00050080", {"s": (14, 21, 25)}, {"s": {1, 2, 3, 4}}, "fragment G3 form"),
     ("end", "1c070080", {}, {}, "last group of every driver block and batch 1/2 shader"),
     ("end", "1c030080", {}, {}, "last group of batch 3 shaders (after 1c0b0080)"),
 ]
@@ -81,6 +87,8 @@ def fmt(name, f, v):
         s = f"{name}   count={q('cnt')} words={q('wrd')} stride={q('str')}B"
         if name == "st": s += f" f={q('f')}"
         return s + "  (other registers fixed as in the vendor form, not decoded)"
+    if name.startswith("fcvt"):
+        k = get(v, f["s"]); return f"fcvt pixel.{name[-1]} = unorm8(sh{k})" + ("" if 1 <= k <= 4 else "  (S not seen)")
     if name == "add.k":
         n = ADDK.get(get(v, ADDSEL)); return f"add x, #{n}" if n is not None else f"add x, #? (selector {get(v, ADDSEL):05b} not seen)"
     d = {k: get(v, b) for k, b in f.items()}

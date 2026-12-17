@@ -228,3 +228,14 @@ their non-end groups decode.
 6. **Destination bits 4, 9, 43 one at a time** (tree has 001): where the result goes.
 7. **fmin/fmax bit 40, popc/msb bit 93:** flip the bit in our program and compare results.
 8. **The 4-byte and:** run it with our own registers (R1 with R2, R3, R8) to confirm the short form decodes the same.
+
+## Fragment and background programs (rawtri render, offline, 2026-12-17)
+Details and evidence: GFX-NOTES.md "Our own fragment code". Nothing below is in dis.py/asm.py.
+- **[meas]** A program can end with a lone `1c0b0080` (the fragment program at 0xe000249680; no `1c030080` after it).
+- **[meas]** The fragment groups `23cf0604 00084080`, `238f2604 00084000 00050080`, `03ce2204 00084080`, `038e8206 00084000 00050080`
+  and the background group `0b8e8204 00084080` differ in word 0 only in bits 3, 5, 8, 14, 18, 21, 23, 25.
+- **[inf, 5 groups, post hoc]** bits 14, 21, 25 (weights 1, 2, 4) = source shared register: 1-4 in the fragment groups (colour
+  DMA'd to ao 1-4), 0 in the background group (clear word at ao 0). Patches p1-p3 in GFX-NOTES test it.
+- **Update (12 vendor variants, GFX-NOTES "Fragment variant captures"):** the source field is confirmed by held-out prediction:
+  from the base program it predicted the f01/f02/f03 programs exactly (6 of 6 changed words). In dis.py as `fcvt` (unorm8 output
+  conversion group, source sh S); the output byte follows the group, not a decoded field.

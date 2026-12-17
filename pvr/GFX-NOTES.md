@@ -239,7 +239,7 @@ Labels: **[meas]** measured, **[mesa]** matches Mesa, **[inf]** inferred, **[unk
 | 7-10, 11-14 | 09000000 00200000 00200000 00000001 (x2) | **[meas]** 0x200000 -> 0x400000 with size 64: width and height << 16. **[inf]** viewport and scissor |
 | 15-16 | 08000000 00000003 | **[meas]** fixed (also with 7 triangles). **[inf]** primitive topology (3 = triangle list?) |
 | 17-19 | 0a000000 000dd444 0105c020 | **[meas]** 0xdd444 << 2 = 0x375110 (constants, moves with size/depth). **[inf]** state block pointer + size |
-| 20-26 | 08200000 04027e00 10001da8 00400004 0001f000 0 00200080 | **[meas]** +23 = 0x400004 -> 0x400008 with vb=1; 0x1f000 = PDS data 0xda0001f000 (fragment/coeff programs **[inf]**) |
+| 20-26 | 08200000 04027e00 10001da8 00400004 0001f000 0 00200080 | **[meas]** +23 = 0x400004 -> 0x400008 with vb=1; 0x1f000 = PDS data 0xda0001f000, whose DOUTU starts USC 0xe000249480, the **vertex shader** (see "Our own fragment code"; the earlier "fragment/coeff" guess was wrong) |
 | 27-28 | 06000000 0006ea30 | **[meas]** 0x6ea30 << 3 = 0x375180 (moves with size/depth). **[inf]** link/state pointer stored >> 3 |
 | 29-30 | 00800010 000dd45c | **[meas]** the **draw**: pointer >> 2 to {vertex count, instance count} |
 | 31-34 | 00fc0020 000dd464 0100c020 0 | 0xdd464 << 2 = 0x375190 **[meas]**; meaning **[unk]** (terminate?) |
@@ -381,3 +381,120 @@ all destroy calls. Render runs (130.10 + 137.4 copy), **6 of 6 right, 1024 of 10
 - The colour and the positions are ours; the **shaders, PDS programs, control stream, commands and context data are still the vendor's captured bytes**.
 - The render changed only 90-101 of the 2048 words of the colour target: it is stored compressed. Only the 137.4 copy gives the linear picture.
 - Not tried: other sizes, more triangles, depth, our own shader code, fewer buffers.
+
+## Our own fragment code: preparation (offline, 2026-12-17, nothing run)
+
+Inputs: `tri_va.bin` (= r03_va), the fulllog dumps r02, r05 (clear only), r06 (green), r09 (vb=1). Labels as above.
+
+### Which USC program is which
+| USC start | Bytes | Started by (PDS data, DOUTU word) | Role | How sure |
+|---|---|---|---|---|
+| 0xe000249480 | 0xcc, 24 groups | 0xda0001f000 [2] 0x92520; VDM words 20-26 | **vertex shader** | **[meas]** it is the only program that changes with the vertex GLSL: with vb=1 (r09) it is gone and a 0x14-byte program of 4 `3a`/`ba` groups takes its place (the base program ends with a similar `ba` group). **[inf]** its PDS code (0xda0001da80) starts with `dout.W ptemp64[0]` (a hardware value, the vertex index) like the compute kernel |
+| 0xe000249580 | 0x14 | 0xda0001f040 [6] 0x92560; VDM words 0-4 (code 0xda0001db00) | vertex-stage program run after the PDS DMA of the push constants (0x8000375000, 7 words) and of `55555556 3f000000 3f800000 6` (/3 magic, 0.5, 1.0) from 0x8000375100 | **[meas]** the DMA words and the reference; it disappears with vb=1. **[inf]** a per-draw "shared data" program as in compute |
+| 0xe000249680 | 0x3c, 6 groups | 0xda0001f020 [4] 0x925a0, after `dout.D` of 4 words from **0x8000375020** (the colour) | **fragment shader** | **[meas]** chain: VDM words 17-19 -> state block 0x8000375110, which holds `0001f020` at 0x8000375120 (the only reference to 0x1f020); 0x1f020 is the only PDS block that reads the colour; with clear=1 (r05) 0x92520, 0x92560, 0x925a0, 0x90002004 and the `0001f020` word all disappear. The PDS data fits code `f0001000 f4001812` (0xda0001dc00 / 0xda0001ef00) index for index. **[inf]** that it runs per pixel and not once per draw: shape alone does not prove it (see the caveat below) |
+| 0xe000249280 (= 0xe000249600) | 0x14 | 3D +0x1c8 -> 0xda0001d680 (0x924a0); with 3D +0x1cc code 0x1d700 = `dout.D ... end` and +0x1d0 data 0x1f080 = 1 word from 0x80003751c0 (the clear word 0xff400000) | **background (clear)** | **[meas]** references; role **[inf]** (Rogue `pds_bgnd` pattern). 0x249600 is a byte-identical copy reached from 0xda0001db80, which nothing we know points to |
+| 0xe000249300 (= 0xe000249380) | 0x28 | 3D +0x1e0 -> 0xda0001d780 (0x924c0); data 0x1f090 = 1 word from 0x80003751d0 (`04001100`) | **end of tile** | references **[meas]**; role **[inf]** |
+| 0xe00024a000 | 0x28 | 3D +0x54 -> 0xda0001f070 (0x92800), no DMA | per render, not per draw | **[meas]** still present with clear=1. Role **[unk]**; same shape as 0xe000249400 (`9c` groups, `aa ... 0e`), which 0xda0001d980 starts and nothing known references |
+
+- **Length / end word [meas]:** the fragment program is 15 words, 0xe000249680..0xe0002496bb; the last word is at 0xe0002496b8.
+  `0x925ae` (last word >> 2) and its neighbours are **absent** from every buffer of tri_va.bin. Unlike compute, no PDS data
+  word holds the fragment length. The PDS data is {colour address, `90002004` (DOUTD: last, common store, ao 1, 4 words), 0, 0x925a0, 2}.
+- **[meas]** The fragment program ends with a lone `1c0b0080`. Until now `1c0b0080` was only seen directly before `1c030080`.
+  So an end-group cutter must accept `1c0b0080` as the last group.
+- **[meas]** r06 (green) has byte-identical vertex and fragment programs: the colour is only data.
+- **[unk]** The vertex PDS code at 0xda0001da80 (`f0002301 fc00281a`) reads data[4], data[5], data[6:7], but the DOUTU words are
+  at data[2:3] of 0xda0001f000. The 4-word offset is not explained; the other three PDS pairs line up exactly.
+- **Caveat [inf]:** 0x1f020 has the same shape as compute's shared-data block (DMA, then a USC program). For "per pixel":
+  the background program (per pixel by role) uses the same group family (below), and the fragment program has no memory group.
+
+### The fragment program, group by group
+Groups (bytes as stored): G0 `23cf0604 00084080`, G1 `238f2604 00084000 00050080`, G2 `03ce2204 00084080`,
+G3 `038e8206 00084000 00050080`, G4 `80001431 00208001 90080804 00002080`, end `1c0b0080`. Background program for
+comparison: BG `0b8e8204 00084080`, `dc010180`, `aa760080`, `1c030080`. dis.py decodes none of them.
+
+- **[meas]** Word 1 of G0-G3 and BG is the same (`00084080`, end bit cleared in the 3-word groups); G1 and G3 add the same
+  third word `00050080`. In word 0 the five groups differ only in bits 3, 5, 8, 14, 18, 21, 23, 25:
+
+  | | 3 | 5 | 8 | 14 | 18 | 21 | 23 | 25 | S = b14 + 2 b21 + 4 b25 |
+  |---|---|---|---|---|---|---|---|---|---|
+  | G0 | | 1 | 1 | 1 | 1 | | | | 1 |
+  | G1 | | 1 | 1 | | 1 | 1 | | | 2 |
+  | G2 | | | | 1 | | 1 | | | 3 |
+  | G3 | | | | | | | 1 | 1 | 4 |
+  | BG | 1 | | | | | | 1 | | 0 |
+
+- **[inf] S = source shared register:** S is 1..4 in G0..G3, which is where the DMA puts the 4 colour floats (ao 1, 4 words),
+  and 0 in BG, whose one word is DMA'd to ao 0. Found after the fact from 5 groups (several 3-bit choices were possible),
+  so it is a hypothesis, not a field. G0.w0 and G1.w0 differ only in S, so whatever chooses the output byte of G0 vs G1
+  is not in word 0 (word 1 end bit or word 2).
+- **[unk]** bits 5/8/18 (G0, G1 set), 23 (G3, BG), 3 (BG only), the third word, all of G4 and `dc`/`aa` of BG. Not known:
+  whether G0-G3 convert to unorm8 themselves or move floats that G4 or the end of tile packs; where the result goes
+  (output register, temp); whether G4 is the pixel write. Nothing here is put in dis.py/asm.py.
+- **Not possible with this shader:** arithmetic with our decoded groups. Those (shl/and/mul/sub, ISA-NOTES) read and write
+  R1-R8/t/D; we do not know which register holds the colour or the output here, so there is nothing to feed them.
+
+### Patches (tools/mkfpatch.py makes them from tri_va.bin into the scratchpad; all keep the length; none touches G4)
+Colour for all runs: `--kick c3965a21 0` (R 0x21, G 0x5a, B 0x96, A 0xc3; no byte equal to the clear word's 0x00/0x40/0xff;
+x/255 as float times 255 gives exactly x for all four, so rounding mode does not matter). Order: stop at the first surprise.
+
+| Patch | Change (word 0 only) | Prediction under S | Other outcome means | Status | Fault risk |
+|---|---|---|---|---|---|
+| p0 | no patch, then the same with an identity patch (old = new) | c3965a21 | a wrong byte: the conversion is not x/255 rounding; the patch path itself breaks something | understood | none beyond the 6 good runs |
+| p1 | G0: S 1 -> 2 (= G1's word 0) | **c3965a5a** (R byte = G) | R byte undefined, rest right: G0's word 0 selects the output byte, not the source. All unchanged: stale code or S is not a register | guess | low: the word is an existing vendor word |
+| p2 | swap S of G0 and G1 | **c396215a** | unchanged: S chooses source and byte together, or the GPU ran cached old code (check with p1 first) | guess | low: both words exist |
+| p3 | S = 3 in G0-G3 | **96969696** | (only S model predicts this) | guess | low: G3 gets a word not seen before (bit 23 kept) |
+| p4 | exchange bits 5, 8, 18 between G0 and G2, S kept | **c3965a21** if the byte is chosen elsewhere; **c3215a96** (R<->B) if 5/8/18 choose the byte pair | anything else: 5/8/18 are something else | guess | medium: new bit combinations of unknown meaning; a bad encoding could raise a USC exception or hang the 3D job (rawtri then stops after 2 s and frees nothing) |
+
+What could fault, all patches: none adds memory access or address registers; S = 0..4 only (registers the DMA or the
+background fills). A wrong result is a wrong picture, not a page fault, unless the changed bits are not what we think (p4 most).
+If p1 gives "unchanged", stop: either the firmware does not invalidate the USC code cache or S is wrong; repeat once with
+a different colour before any other patch.
+
+### Captures that would settle the ISA first (recommended before p3/p4)
+`sh/genfrag.py OUTDIR --spv` writes 12 variants of tri.frag (only the fragment shader changes; push constant offset 32,
+location 0, vec4) and prints the expected word: f00 base with the new colour, f01 `.yxzw`, f02 `.zyxw`, f03 `.wyzx`, f04 `.xxxx`,
+f05 `.wwww`, f06 `vec4(c.xyz, 1)`, f07 immediates only, f08 `vec4(c.x, 0, 0, 1)`, f09 `c*0.5`, f10 `c*c`, f11 `c+0.125`.
+**12 captri runs in "va" mode** (one each, dir = the variant folder, colour=c3965a21; captri's own check reports FAIL for every
+variant whose output differs from the input word, which is expected; read the pixel word from its BAD lines). Per run compare
+the fragment program and its PDS DMA block: f01-f05 test S directly (and show whether the driver swizzles by the DMA instead);
+f06-f08 show the immediate form; f09-f11 the float ALU forms next to the output. The vendor compiler runs on the phone, so
+these are phone runs; none was made.
+
+`rawtri --kick COLOUR SHIFT --patch FILE --expect WORD` (new, host-tested only): records `ADDR N OLD.. NEW..` (hex); all old words
+are checked before anything is written (a mismatch stops before any GPU job), each record must lie inside one prepared buffer
+in 0xe000000000..0xe900000000, overlaps are refused, the words are read back. `--expect` replaces COLOUR only in the pixel check.
+Checked on the host with `--dry`: without a patch the packets are the same as before (cmp.py against r02: same result as the
+old binary); p0-p4 apply; a wrong old word, an address in the constants, an unbacked USC address, an unaligned address,
+overlapping records and a bad hex word all stop the run. `--dry` now also accepts `--kick COLOUR SHIFT`.
+
+### Fragment variant captures (2026-12-17, 12 captri runs with vadump_gfx, colour=c3965a21) [meas]
+All 12 ran, exit 0 (f00 PASS) or 1 (expected FAIL: captri checks the input word), no fault lines in dmesg, uptime continuous, iOS 0.
+Data: scratchpad `fragcap/` (copy in idroid-build/pvr-scratchpad-2026-12-17/fragcap). The fragment program stays at 0xe000249680
+(except f07) and the vertex programs are unchanged in all.
+
+| Variant | Pixel word | Expected | Fragment program vs base | PDS colour DMA |
+|---|---|---|---|---|
+| f00 `c` | c3965a21 | same | identical | 4 words, ao 1 |
+| f01 `.yxzw` | c396215a | same | word 0 of G0/G1 exchanged (= patch p2, byte for byte) | same |
+| f02 `.zyxw` | c3215a96 | same | G0 S=3, G2 S=1 | same |
+| f03 `.wyzx` | 21965ac3 | same | G0 S=4, G3 S=1 (bit 23 kept) | same |
+| f04 `.xxxx`, f05 `.wwww` | 21212121, c3c3c3c3 | same | 16 words, new forms (one source register, splat) | 1 word (f05 from +0xc) |
+| f06 `vec4(c.xyz,1)` | ff965a21 | same | 13 words | 3 words |
+| f07 immediates | ffbf8040 | same | no program at 0x925a0; PDS layout changed (1-word DMA of 0x8000375100) | - |
+| f08 `vec4(c.x,0,0,1)` | ff000021 | same | 10 words, G4 changed | 1 word |
+| f09 `c*0.5` | **614b2d10** | 624b2d11 (wrong: two .5 cases rounded down) | G0-G3 replaced by `e7..`/`a7..`/`c7..`/`87..` groups, same sizes; G4 and end identical | same |
+| f10 `c*c` | 95582004 | same | same sizes, `e5..` family | same |
+| f11 `c+0.125` | e3b67a41 | same | four 3-word groups, 17 words | same |
+
+- **Source field S = word 0 bits 14, 21, 25 [meas, held-out]:** derived from the base program alone, it predicted the whole programs of
+  f01, f02 and f03 (15 words each, 6 changed words): **3 of 3 programs, 6 of 6 words**. The output byte stays with the group position
+  (G0 R, G1 G, G2 B, G3 A); the bits 5/8/18/23 and words 1-2 do not change when only the source does. So G0-G3 each convert one
+  float source to one output byte, and G4 + end are the same for every unorm output of this shape (f00-f03, f09, f10, f11).
+- **Rounding [meas]:** f09 gives 0x10 for 16.5 and 0x61 for 97.5: not round-half-up and not half-even (98). f00/f10/f11 values fit
+  round to nearest. Inferred: the multiply-and-convert rounds the product once, slightly below .5 here. Not settled.
+- **Not decoded:** the splat/immediate forms (f04-f08), the float multiply/add groups (f09-f11), G4. Only S goes into the notes as a field.
+
+### Patched renders: not run
+The planned step B (p0 identity, p1 G0 S=2 -> c3965a5a, p2 = f01 code -> c396215a, p3 S=3 -> 96969696, p5 S=4 -> c3c3c3c3,
+p6 G0/G1 words 0-4 from f09 -> c3962d10) was refused by the permission check before the first run; nothing was pushed for it and
+the phone folder /data/local/tmp/pvrfrag was deleted. Patch files: scratchpad `fpatch/`.
