@@ -121,6 +121,7 @@ pub fn prepare_with(base: &Path, fill: Option<&Path>, w: u32, h: u32) -> Result<
 
     // The vendor's texture: the record right after the target; its image entry rebuilt by texstate.
     let vtex = l.image + l.image_size;
+    let vtex_vendor = vtex;
     let vi = snap.bufs.iter().position(|b| b.va == vtex).ok_or(format!("no texture record at {vtex:#x} after the target"))?;
     let ventry: Vec<u32> = (0..8).map(|k| word_at(&snap, IMAGE_ENTRY + 4 * k).unwrap_or(0xdead)).collect();
     let vsize = 4 * snap.bufs[vi].words.len() as u64;
@@ -238,6 +239,36 @@ pub fn prepare_with(base: &Path, fill: Option<&Path>, w: u32, h: u32) -> Result<
         }
     }
     checks.push(format!("{} ranges, no overlap; every record page-sized, <= 1 MiB, flags & 0x30", r.len()));
+
+    // Every GPU mapping of the vendor's job (base/vendor_maps.txt, written by vmaps.py from the capture's log) is
+    // here (record, GPU-only buffer, texture-state page, render's own spill/PM set-up) or dropped with a reason:
+    // nothing we submit names it (exact high word after a low word inside it). Anything else refuses the kick.
+    let maps = std::fs::read_to_string(base.join("vendor_maps.txt")).map_err(|e| format!("vendor_maps.txt (vmaps.py): {e}"))?;
+    let words: Vec<&Vec<u32>> = snap.parts.values().chain(std::iter::once(&ta)).chain(snap.bufs.iter().map(|b| &b.words))
+        .chain(tex_state.iter().map(|t| &t.1)).collect();
+    let named = |va: u64, size: u64| words.iter().any(|w| w.windows(2).any(|p| {
+        let a = p[0] as u64 | (p[1] as u64) << 32;
+        a >= va && a < va + size.max(0x1000)
+    }));
+    let (mut here, mut dropped) = (0, 0);
+    for l in maps.lines() {
+        let t: Vec<u64> = l.split_whitespace().take(3).filter_map(|x| u64::from_str_radix(x, 16).ok()).collect();
+        let [va, size, fl] = t[..] else { continue };
+        let inside = |a: u64, n: u64| va >= a && va < a + n;
+        let ok = snap.bufs.iter().any(|b| inside(b.va, 4 * b.words.len() as u64)) || hidden.iter().any(|h| inside(h.0, h.1))
+            || inside(TS_BASE, TS_SIZE) || inside(SPILL.0, SPILL.1) || inside(0xfa_0000_0000, 0x80_0000_0000);
+        if ok {
+            here += 1;
+            continue;
+        }
+        if named(va, size) {
+            return Err(format!("vendor buffer {va:#x}+{size:#x} (flags {fl:#x}) is named by a word we submit but is not allocated"));
+        }
+        dropped += 1;
+        changes.push(format!("vendor buffer {va:#x}+{size:#x} (flags {fl:#x}) not allocated: no submitted word names it{}",
+            if fl & 0xfff == 0x331 { " (copy job)" } else if va == vtex_vendor { " (the vendor's texture, replaced)" } else { "" }));
+    }
+    checks.push(format!("vendor mappings: {here} here, {dropped} dropped with a reason, none named and missing"));
 
     let replay = Replay { hidden, ta, tex_state };
     Ok(Prepared { desc: d, snap, replay, tex_va: vtex, tex_size, changes, checks })
