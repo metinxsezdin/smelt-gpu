@@ -11,6 +11,26 @@ use std::collections::BTreeMap;
 pub struct Env {
     pub inputs: BTreeMap<(Input, u8), u32>,
     pub buffers: BTreeMap<u32, Vec<u32>>,
+    /// Textures by entry parameter number: level 0 only, sampled nearest with clamp to edge.
+    pub textures: BTreeMap<u32, Texture>,
+}
+
+/// A level-0 texture for the interpreter: `width` x `height` texels of f32 rgba, row major.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Texture {
+    pub width: u32,
+    pub height: u32,
+    pub texels: Vec<[f32; 4]>,
+}
+
+impl Texture {
+    /// Nearest texel at normalised (x, y) plus a texel offset, clamped to the edge.
+    pub fn nearest(&self, x: f32, y: f32, off: [i32; 2]) -> [f32; 4] {
+        let c = |v: f32, n: u32, o: i32| {
+            ((v * n as f32).floor() as i64 + o as i64).clamp(0, n as i64 - 1) as u32
+        };
+        self.texels[(c(y, self.height, off[1]) * self.width + c(x, self.width, off[0])) as usize]
+    }
 }
 
 impl Env {
@@ -149,6 +169,38 @@ pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, E
             Op::Bin(o, a, b) => Some(bin(*o, get(*a, &ssa, &regs)?, get(*b, &ssa, &regs)?)?),
             Op::FNeg(a) => Some(get(*a, &ssa, &regs)? ^ 0x8000_0000),
             Op::FAbs(a) => Some(get(*a, &ssa, &regs)? & 0x7fff_ffff),
+            Op::Sample {
+                texture,
+                coord,
+                lod,
+                bias,
+                offset,
+                comp,
+                ..
+            } => {
+                // level 0 only: an explicit LOD must be 0, a bias is refused (no mip chain here)
+                if let Some(l) = lod {
+                    if f32::from_bits(get(*l, &ssa, &regs)?) != 0.0 {
+                        return Err(Error::Interp(
+                            "sample at a LOD other than 0: level 0 only".into(),
+                        ));
+                    }
+                }
+                if bias.is_some() {
+                    return Err(Error::Interp(
+                        "sample with a LOD bias: no mip chain in the interpreter".into(),
+                    ));
+                }
+                let t = env
+                    .textures
+                    .get(texture)
+                    .ok_or_else(|| Error::Interp(format!("texture {texture} not given")))?;
+                let (x, y) = (
+                    f32::from_bits(get(coord[0], &ssa, &regs)?),
+                    f32::from_bits(get(coord[1], &ssa, &regs)?),
+                );
+                Some(t.nearest(x, y, offset.unwrap_or([0, 0]))[*comp as usize & 3].to_bits())
+            }
             Op::Fma(a, b, c) => {
                 let (a, b, c) = (
                     get(*a, &ssa, &regs)?,

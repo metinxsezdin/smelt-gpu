@@ -349,12 +349,21 @@ enum Chan {
 
 /// The per-pixel program for an optimised scalar fragment function whose colour is one varying (moved), or one
 /// varying times uniform floats, channel by channel. Refused by name: everything else (see the errors).
+/// Refusal of a program with texture samples until their registers are decoded.
+pub const SAMPLE_REFUSAL: &str = "texture sample (Op::Sample): the sample destination and result registers are not decoded yet (SAMPLE-NOTES 6); selection refuses it";
+
 pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
     let unsup = |s: &str| Error::Unsupported(s.to_string());
     if f.stage != Stage::Fragment || !f.is_scalar() {
         return Err(Error::Invalid(
             "select_pixel needs an optimised scalar fragment function".into(),
         ));
+    }
+    if f.insts
+        .iter()
+        .any(|i| matches!(i.op, crate::ir::Op::Sample { .. }))
+    {
+        return Err(unsup(SAMPLE_REFUSAL));
     }
     let mut out = [None; 4];
     for inst in &f.insts {

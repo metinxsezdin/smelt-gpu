@@ -347,6 +347,9 @@ pub struct FragProgram {
 /// The general back end first, the old selection as fallback when it refuses. Both refusals are named when both
 /// refuse.
 pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Error> {
+    if f.insts.iter().any(|i| matches!(i.op, Op::Sample { .. })) {
+        return Err(unsup(crate::varying::SAMPLE_REFUSAL));
+    }
     use crate::backend::general;
     use crate::backend::Confidence;
     let gt = general::Target::Fragment {

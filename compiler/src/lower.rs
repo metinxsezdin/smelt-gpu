@@ -1124,6 +1124,105 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         }
                         let lay = t.layout();
                         let arg = |r: TexRole| lay.index(r).and_then(|i| c.args.get(i).copied());
+                        // 2D sample with an explicit LOD or a bias (and a constant offset): Op::Sample per component
+                        if let TexOp::Sample {
+                            compare: false,
+                            lod: lm,
+                            ..
+                        } = &t.op
+                        {
+                            let im = t.image;
+                            if format!("{:?}", im.dim) == "D2" && !im.array && !im.depth && !im.ms {
+                                if let (Some(tv), Some(cv)) =
+                                    (arg(TexRole::Texture), arg(TexRole::Coord))
+                                {
+                                    let texture = match cx.lv(tv)? {
+                                        LV::Tex(p) if p != u32::MAX => p,
+                                        _ => return Err(unsup("texture form: sample of a null or computed texture handle")),
+                                    };
+                                    let sampler = match arg(TexRole::Sampler).map(|v| cx.lv(v)) {
+                                        Some(Ok(LV::Smp(p))) => p,
+                                        _ => u32::MAX, // a sampler made in the shader (constexpr): its state is the pipeline's
+                                    };
+                                    let LV::Val(cvec) = cx.lv(cv)? else {
+                                        return Err(unsup(
+                                            "texture form: coordinate that is not a value",
+                                        ));
+                                    };
+                                    let f32t = Ty::scalar(Scalar::F32);
+                                    let coord = [
+                                        cx.f.push(f32t, Op::Extract(cvec, 0)),
+                                        cx.f.push(f32t, Op::Extract(cvec, 1)),
+                                    ];
+                                    let offset = match arg(TexRole::Offset) {
+                                        None => None,
+                                        Some(Value::Const(k)) => {
+                                            match cx.m.consts().get(k).map(|c| &c.value) {
+                                                Some(Const::Null) => None,
+                                                Some(Const::Aggregate(e)) if e.len() == 2 => {
+                                                    let g = |k: ConstId| match cx
+                                                        .m
+                                                        .consts()
+                                                        .get(k)
+                                                        .map(|c| &c.value)
+                                                    {
+                                                        Some(Const::Int(x)) => Some(*x as i32),
+                                                        Some(Const::Null) => Some(0),
+                                                        _ => None,
+                                                    };
+                                                    match (g(e[0]), g(e[1])) {
+                                                    (Some(0), Some(0)) => None,
+                                                    (Some(x), Some(y)) => Some([x, y]),
+                                                    _ => return Err(unsup("texture form: sample offset not a constant")),
+                                                }
+                                                }
+                                                _ => return Err(unsup(
+                                                    "texture form: sample offset not a constant",
+                                                )),
+                                            }
+                                        }
+                                        Some(_) => {
+                                            return Err(unsup(
+                                                "texture form: sample offset not a constant",
+                                            ))
+                                        }
+                                    };
+                                    let lv =
+                                        arg(TexRole::LodValue).map(|v| cx.val(v)).transpose()?;
+                                    let level =
+                                        matches!(lm, metal2vulkan_air::intrinsics::LodMode::Level);
+                                    let (lod, bias) = if level { (lv, None) } else { (None, lv) };
+                                    let v4 = Ty {
+                                        s: Scalar::F32,
+                                        lanes: 4,
+                                    };
+                                    let mut acc = cx.f.push(v4, Op::Const(vec![None; 4]));
+                                    for comp in 0..4u8 {
+                                        let x = cx.f.push(
+                                            f32t,
+                                            Op::Sample {
+                                                texture,
+                                                sampler,
+                                                coord,
+                                                lod,
+                                                bias,
+                                                offset,
+                                                comp,
+                                            },
+                                        );
+                                        acc = cx.f.push(v4, Op::Insert(acc, x, comp));
+                                    }
+                                    // Metal's result struct {colour, residency}: the residency member is refused on use
+                                    if let Type::Struct { fields, .. } = cx.ty(inst.ty).clone() {
+                                        let mut a = vec![Some(LV::Val(acc))];
+                                        a.resize(fields.len(), None);
+                                        cx.tex_structs.insert(Value::Inst(id));
+                                        return Ok(Some(LV::Agg(a)));
+                                    }
+                                    return Ok(Some(LV::Val(acc)));
+                                }
+                            }
+                        }
                         let coord = match arg(TexRole::Coord) {
                             Some(v) => match cx.lv(v) {
                                 Ok(LV::Val(x)) if cx.from_varying(x) => "coord from a varying",

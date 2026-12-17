@@ -129,6 +129,27 @@ pub fn scalarise(f: &Func) -> Result<Func, Error> {
                     out.push(t, Op::Fma(a, b, c))
                 })
                 .collect(),
+            // scalar already (one op per component, lowering builds the vector with Insert)
+            Op::Sample {
+                texture,
+                sampler,
+                coord,
+                lod,
+                bias,
+                offset,
+                comp,
+            } => vec![out.push(
+                t,
+                Op::Sample {
+                    texture: *texture,
+                    sampler: *sampler,
+                    coord: [ln(&lanes, coord[0], 0), ln(&lanes, coord[1], 0)],
+                    lod: lod.map(|l| ln(&lanes, l, 0)),
+                    bias: bias.map(|b| ln(&lanes, b, 0)),
+                    offset: *offset,
+                    comp: *comp,
+                },
+            )],
             Op::Select(c, a, b) => (0..n)
                 .map(|k| {
                     let (c, a, b) = (ln(&lanes, *c, k), ln(&lanes, *a, k), ln(&lanes, *b, k));

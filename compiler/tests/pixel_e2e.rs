@@ -427,3 +427,76 @@ fn locals_and_nested_aggregates() {
         assert_eq!(got, vec![v[1], v[2] + 1.0, v[0] + v[0], v[2] * 2.0]);
     }
 }
+
+/// Op::Sample through lowering, the passes and the interpreter (own shader with the blur shape of 020335d65f): the
+/// weighted sum of 4 explicit-LOD samples at computed coordinates, against the same sum computed here.
+#[test]
+fn texture_samples_interpreted() {
+    use smelt_shaderc::interp::{run, Env, Texture};
+    use smelt_shaderc::ir::{Input, Op, Output};
+    let f = compile("p_blur4").unwrap_or_else(|e| panic!("{e}"));
+    let g = passes::optimise(&f).unwrap();
+    let ns = g
+        .insts
+        .iter()
+        .filter(|i| matches!(i.op, Op::Sample { .. }))
+        .count();
+    assert_eq!(ns, 16, "4 samples x 4 components");
+    let key = g
+        .insts
+        .iter()
+        .find_map(|i| match &i.op {
+            Op::Input {
+                input: i @ Input::Varying { .. },
+                ..
+            } => Some(i.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let tex = Texture {
+        width: 4,
+        height: 4,
+        texels: (0..16)
+            .map(|k| [k as f32 / 16.0, (k % 4) as f32, (k / 4) as f32, 1.0])
+            .collect(),
+    };
+    let tex_param = g
+        .insts
+        .iter()
+        .find_map(|i| match i.op {
+            Op::Sample { texture, .. } => Some(texture),
+            _ => None,
+        })
+        .unwrap();
+    let (d, w) = (
+        [(-1.5f32, -0.5f32), (0.5, -1.5), (1.5, 0.5), (-0.5, 1.5)],
+        [0.125f32, 0.25, 0.375, 0.25],
+    );
+    for uv in [[0.4f32, 0.6], [0.1, 0.9]] {
+        let step = [0.25f32, 0.25];
+        let mut env = Env::default();
+        env.set(key.clone(), &[uv[0].to_bits(), uv[1].to_bits()]);
+        env.buffers
+            .insert(0, [step[0], step[1], 0.0, 0.0].map(f32::to_bits).to_vec());
+        env.textures.insert(tex_param, tex.clone());
+        let r = run(&g, &env, None).unwrap();
+        let got: Vec<f32> = (0..4)
+            .map(|c| f32::from_bits(r.outputs[&(Output::Color { target: 0 }, c)]))
+            .collect();
+        let mut want = [0f32; 4];
+        for i in 0..4 {
+            let x = tex.nearest(uv[0] + d[i].0 * step[0], uv[1] + d[i].1 * step[1], [0, 0]);
+            for c in 0..4 {
+                want[c] += x[c] * w[i];
+            }
+        }
+        for c in 0..4 {
+            assert!(
+                (got[c] - want[c]).abs() < 1e-6,
+                "{uv:?} c{c}: {} vs {}",
+                got[c],
+                want[c]
+            );
+        }
+    }
+}

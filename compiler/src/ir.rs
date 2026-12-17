@@ -169,6 +169,18 @@ pub enum Op {
         comp: u8,
         val: V,
     },
+    /// Component `comp` of a 2D texture sample: texture / sampler = entry parameter numbers, `coord` (f32 x, y),
+    /// explicit `lod` or `bias` (f32, at most one), constant texel `offset`. Scalar f32 result; the back end merges
+    /// the components of one sample (same operands).
+    Sample {
+        texture: u32,
+        sampler: u32,
+        coord: [V; 2],
+        lod: Option<V>,
+        bias: Option<V>,
+        offset: Option<[i32; 2]>,
+        comp: u8,
+    },
 }
 
 impl Op {
@@ -183,6 +195,13 @@ impl Op {
             Op::FNeg(a) | Op::FAbs(a) | Op::Cast(_, a) | Op::Extract(a, _) => vec![*a],
             Op::Select(c, t, f) | Op::Fma(c, t, f) => vec![*c, *t, *f],
             Op::Output { val, .. } => vec![*val],
+            Op::Sample {
+                coord, lod, bias, ..
+            } => {
+                let mut v = coord.to_vec();
+                v.extend(lod.iter().chain(bias.iter()).copied());
+                v
+            }
         }
     }
     pub fn map_operands(&mut self, f: impl Fn(V) -> V) {
@@ -204,6 +223,18 @@ impl Op {
                 *e = f(*e)
             }
             Op::Output { val, .. } => *val = f(*val),
+            Op::Sample {
+                coord, lod, bias, ..
+            } => {
+                coord[0] = f(coord[0]);
+                coord[1] = f(coord[1]);
+                if let Some(l) = lod {
+                    *l = f(*l);
+                }
+                if let Some(b) = bias {
+                    *b = f(*b);
+                }
+            }
         }
     }
     /// Instructions that must be kept even when nothing reads them.

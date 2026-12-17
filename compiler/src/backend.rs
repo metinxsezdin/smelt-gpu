@@ -42,6 +42,8 @@ pub enum GpuOp {
     ColorToUnorm8,
     /// Writing the packed pixel out (the group after the conversions, "G4").
     PixelWrite,
+    /// A 2D texture sample (sample.rs).
+    TextureSample,
     End,
 }
 
@@ -169,6 +171,7 @@ pub fn needed_ops(f: &Func) -> Vec<GpuOp> {
                 add(PixelWrite)
             }
             Op::Extract(..) | Op::Insert(..) | Op::Shuffle(..) => {}
+            Op::Sample { .. } => add(TextureSample),
         }
     }
     add(End);
