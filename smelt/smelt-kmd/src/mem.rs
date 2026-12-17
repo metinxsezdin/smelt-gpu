@@ -133,7 +133,7 @@ impl<'d> MemContext<'d> {
             heaps[hi].take(va, size)?;
             (hi, va)
         };
-        let mut b = Buffer { mem: self, heap: hi, va, size, flags, pmr: 0, res: 0, cpu: std::ptr::null_mut() };
+        let mut b = Buffer { mem: self, heap: hi, va, size, kernel_size: size, flags, pmr: 0, res: 0, cpu: std::ptr::null_mut() };
         let mut annot = name.as_bytes().to_vec();
         annot.push(0);
         let map_table = [0u32; 1];
@@ -177,6 +177,8 @@ pub struct Buffer<'m> {
     heap: usize,
     va: u64,
     size: u64,
+    /// The PMR size the kernel reported (imports); otherwise `size`.
+    kernel_size: u64,
     flags: u64,
     pmr: u64,
     res: u64,
@@ -189,6 +191,10 @@ impl Buffer<'_> {
     }
     pub fn size(&self) -> u64 {
         self.size
+    }
+    /// For an imported dma-buf the size 11.0 reported (at least [`Buffer::size`]); otherwise the same as `size`.
+    pub fn kernel_size(&self) -> u64 {
+        self.kernel_size
     }
     pub fn flags(&self) -> u64 {
         self.flags
@@ -320,13 +326,14 @@ impl<'d> MemContext<'d> {
 
     /// Maps an outside PMR made by `make` (which returns the PMR handle) at a GPU address. The buffer has no
     /// CPU map of its own: the pages stay where their owner mapped them.
-    fn map_outside(&self, place: Place, size: u64, flags: u64, make: impl FnOnce() -> Result<u64>) -> Result<Buffer<'_>> {
+    /// `make` returns the PMR handle and the size the kernel reported for it.
+    fn map_outside(&self, place: Place, size: u64, flags: u64, make: impl FnOnce() -> Result<(u64, u64)>) -> Result<Buffer<'_>> {
         if size == 0 || !size.is_multiple_of(PAGE) {
             return Err(Error::Input(format!("outside memory size {size:#x} is not a whole number of pages")));
         }
         let (hi, va) = self.reserve_va(place, size)?;
-        let mut b = Buffer { mem: self, heap: hi, va, size, flags, pmr: 0, res: 0, cpu: std::ptr::null_mut() };
-        b.pmr = make()?;
+        let mut b = Buffer { mem: self, heap: hi, va, size, kernel_size: size, flags, pmr: 0, res: 0, cpu: std::ptr::null_mut() };
+        (b.pmr, b.kernel_size) = make()?;
         if b.pmr == 0 {
             return Err(Error::NoHandle("outside PMR"));
         }
@@ -340,9 +347,19 @@ impl<'d> MemContext<'d> {
 
     /// 22.0 PHYSMEMWRAPEXTMEM: `size` bytes of this process's memory at `ptr` (for example a MAP_SHARED view of a
     /// memfd the guest also maps) become a GPU buffer, without a copy. `ptr` and `size` must be page aligned
-    /// (4 KiB). Needs a kernel built with SUPPORT_WRAP_EXTMEM; on another kernel the call fails and the device
-    /// is poisoned, so probe it on a connection of its own. The memory must stay mapped until the buffer drops.
-    pub fn wrap_host(&self, place: Place, ptr: *mut u8, size: u64, flags: u64) -> Result<Buffer<'_>> {
+    /// (4 KiB); otherwise nothing is sent and `ptr` is not used. Needs a kernel built with SUPPORT_WRAP_EXTMEM; on
+    /// another kernel the call fails and the device is poisoned, so probe it on a connection of its own.
+    ///
+    /// # Safety
+    /// The GPU reads and writes `ptr..ptr + size` behind the compiler's back. The caller must make sure that:
+    /// - the range is a live mapping of this process (a mapping of its own, such as an mmap of a memfd, not
+    ///   memory owned by a Rust object);
+    /// - it is not unmapped, remapped or reused until the returned [`Buffer`] is dropped and, if the [`Device`]
+    ///   gets poisoned (then the buffer's drop frees nothing and the kernel keeps its pin), until the `Device`
+    ///   is dropped or closed;
+    /// - no Rust reference (`&`/`&mut`) to the range exists while a GPU job that may write it can run; read it
+    ///   with raw pointers (volatile) after the fence and the cache operation.
+    pub unsafe fn wrap_host(&self, place: Place, ptr: *mut u8, size: u64, flags: u64) -> Result<Buffer<'_>> {
         let addr = ptr as u64;
         if addr == 0 || !addr.is_multiple_of(PAGE) {
             return Err(Error::Input(format!("host address {addr:#x} is not page aligned")));
@@ -350,7 +367,7 @@ impl<'d> MemContext<'d> {
         self.map_outside(place, size, flags, || {
             let mut o = abi::OutHandle::default();
             self.dev.call(&abi::WRAP_EXT_MEM, &abi::InWrapExtMem { cpu_va: addr, flags, size }, &mut o)?;
-            Ok(o.h)
+            Ok((o.h, size))
         })
     }
 
@@ -371,7 +388,7 @@ impl<'d> MemContext<'d> {
                 self.dev.release(&abi::PMR_UNREF, pmr);
                 return Err(Error::Input(format!("dma-buf holds {got:#x} bytes, {size:#x} wanted")));
             }
-            Ok(pmr)
+            Ok((pmr, got))
         })
     }
 }

@@ -20,7 +20,8 @@ fn wrap_host_packets_and_cleanup() {
         let mem = MemContext::new(&dev).unwrap();
         let h = mem.open_heap(1).unwrap();
         let start = log.borrow().len();
-        let b = mem.wrap_host(Place::Heap { index: 1, align: 0x1000 }, host, 0x3000, RW).unwrap();
+        // SAFETY: `host` is our own page-aligned allocation, freed only after the device is closed; no GPU job runs.
+        let b = unsafe { mem.wrap_host(Place::Heap { index: 1, align: 0x1000 }, host, 0x3000, RW) }.unwrap();
         assert_eq!(b.va(), h.base + h.reserved);
         assert!(!b.is_cpu_mapped(), "the host keeps its own mapping");
         let p = log.borrow()[start..].to_vec();
@@ -50,9 +51,12 @@ fn wrap_host_refuses_unaligned_without_a_call() {
     mem.open_heap(1).unwrap();
     let n = log.borrow().len();
     let place = Place::Heap { index: 1, align: 0x1000 };
-    assert!(matches!(mem.wrap_host(place, 0x1234 as *mut u8, 0x1000, RW), Err(Error::Input(_))));
-    assert!(matches!(mem.wrap_host(place, 0x1000 as *mut u8, 0x1800, RW), Err(Error::Input(_))));
-    assert!(matches!(mem.wrap_host(place, std::ptr::null_mut(), 0x1000, RW), Err(Error::Input(_))));
+    // SAFETY: these pointers are refused (unaligned address or size, null) before they are used or sent.
+    unsafe {
+        assert!(matches!(mem.wrap_host(place, 0x1234 as *mut u8, 0x1000, RW), Err(Error::Input(_))));
+        assert!(matches!(mem.wrap_host(place, 0x1000 as *mut u8, 0x1800, RW), Err(Error::Input(_))));
+        assert!(matches!(mem.wrap_host(place, std::ptr::null_mut(), 0x1000, RW), Err(Error::Input(_))));
+    }
     assert_eq!(log.borrow().len(), n);
     assert!(!dev.is_poisoned());
     // the refused ranges were given back: the next buffer still starts at the heap's first free address
@@ -77,6 +81,10 @@ fn dmabuf_import_export() {
         assert_eq!(i32::from_le_bytes(p.input[16..20].try_into().unwrap()), 7);
         assert_eq!(u32::from_le_bytes(p.input[20..24].try_into().unwrap()), 14, "name with its NUL");
         assert_eq!(a.size(), 0x10_0000);
+        assert_eq!(a.kernel_size(), 0x10_0000);
+        let small = mem.import_dmabuf(place, 7, 0x4000, RW, "part").unwrap();
+        assert_eq!((small.size(), small.kernel_size()), (0x4000, 0x10_0000), "maps part, reports the whole dma-buf");
+        drop(small);
         // asking for more than the dma-buf holds: the PMR is unreferenced, no map, device fine
         let n = log.borrow().len();
         assert!(matches!(mem.import_dmabuf(place, 7, 0x20_0000, RW, "big"), Err(Error::Input(_))));

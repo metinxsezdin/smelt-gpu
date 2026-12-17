@@ -85,8 +85,9 @@ Cache coherence (applies to A and C):
 `smelt/smelt-kmd`:
 - `abi.rs`: `InWrapExtMem`, `InImportDmaBuf`, `OutImportDmaBuf`, `OutExportDmaBuf`, `InCacheOpExec` (size-checked);
   calls `WRAP_EXT_MEM` 22.0, `IMPORT_DMABUF` 11.0, `EXPORT_DMABUF` 11.1, `CACHE_OP_EXEC` 13.1 with packet masks.
-- `mem.rs`: `MemContext::wrap_host(place, ptr, size, flags)`, `MemContext::import_dmabuf(place, fd, size, flags,
-  name)`, `Buffer::export_dmabuf()`, `Buffer::cache_op(CacheOp, cpu, offset, len)`, `Buffer::pmr()`. Unaligned
+- `mem.rs`: `unsafe MemContext::wrap_host(place, ptr, size, flags)` (unsafe: the range must stay mapped until the
+  buffer drops, or until the `Device` drops if it was poisoned, and must not be Rust-owned memory), `MemContext::import_dmabuf(place, fd, size, flags,
+  name)`, `Buffer::export_dmabuf()`, `Buffer::cache_op(CacheOp, cpu, offset, len)`, `Buffer::pmr()`, `Buffer::kernel_size()` (size 11.0 reported). Unaligned
   input is refused before any call; outside buffers have no CPU map of their own and drop as unreserve + unref.
 - `transport.rs` (Recorder): answers 11.0 with a 1 MiB, 4 KiB-aligned dma-buf and 11.1 with a fake fd.
 - `tests/memshare.rs`: packets and sizes, clean-up order, refusals send nothing, oversize import unrefs its PMR.
@@ -94,7 +95,25 @@ Cache coherence (applies to A and C):
 Caveat: a call to a group the kernel does not have fails and **poisons** the `Device` (existing rule). Probe 22.0
 on its own connection (its own process run).
 
+- `examples/memprobe.rs`: runs 1-5 below, one subcommand per process (built 2026-12-17, not run).
+
 ## 5. Phone test plan (not run; at most 6 runs, lowest risk first)
+
+`memprobe [--dry] [--va va.bin] [--flags HEX] [--value HEX] SUB`, from a folder that holds `memprobe` and the fill
+`va.bin` (records 6 and 8 are used and checked first). Wrap flags default `0x1833` (GPU r/w, CPU r/w,
+CPU_CACHE_INCOHERENT). The fill is `rawfill --submit` unchanged: same buffers and addresses, destination
+`0x800036f000`, 4096 bytes (the only measured size); the 64 KiB destination keeps a sentinel outside the fill.
+Fences: 5 ms limit, then stop (nothing freed). Any failure poisons every open connection. Exit 0 PASS, 1 FAIL,
+2 usage, 3 STALE.
+
+| Run | Command | Calls |
+|-----|---------|-------|
+| 1 | `./memprobe wrap-anon` | 22.0 (+6.16), unreserve, unref. Prints ioctl ret / errno / eError |
+| 2 | `./memprobe dmabuf` | 6.8, 11.1, second connection 11.0, size compare, mmap fd, pattern both ways |
+| 3 | `./memprobe wrap-fill` | 22.0 at 0x800036f000, 13.1 op 1, fill, 13.1 op 2, CPU check |
+| 4 | `./memprobe wrap-fill-noinv` | as 3 without op 2; exit 3 = stale lines = not IO coherent |
+| 5 | `./memprobe dmabuf-ipc` | child forked first; fill into 6.8 buffer, 11.1, fd via SCM_RIGHTS, child mmaps and checks |
+
 
 1. **Probe 22.0** with a 4 KiB `mmap(MAP_ANONYMOUS)` page: CONNECT, CTX, heap 1, `wrap_host`, exit. Record ioctl
    errno / eError. Tells whether `SUPPORT_WRAP_EXTMEM` is built. (No GPU work.)
