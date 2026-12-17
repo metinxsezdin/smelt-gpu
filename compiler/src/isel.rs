@@ -789,6 +789,10 @@ pub enum TempModel {
 /// The pixel a per-draw fragment program writes, simulated on its machine operations (independent of the IR).
 /// `sh[k]` = shared register k. None for NaN or an operation outside this program shape.
 pub fn simulate(ops: &[MachineOp], sh: &[f32; 8], model: TempModel) -> Option<u32> {
+    if ops.iter().any(|m| matches!(m, MachineOp::Word { .. })) {
+        // the general back end's words: its simulator (one f32 temporary model; the general path never uses halves)
+        return simulate_words(ops, sh).ok();
+    }
     let (mut t, mut half, mut px) = (0f32, [0f32; 2], 0u32);
     for m in ops {
         let val = |s: FSrc| match s {
@@ -852,6 +856,38 @@ pub fn simulate(ops: &[MachineOp], sh: &[f32; 8], model: TempModel) -> Option<u3
         }
     }
     Some(px)
+}
+
+/// The pixel of a general back-end fragment program (all `MachineOp::Word`), or the named reason it cannot be
+/// predicted.
+pub fn simulate_words(ops: &[MachineOp], sh: &[f32; 8]) -> Result<u32, String> {
+    let words = ops
+        .iter()
+        .map(|m| match m {
+            MachineOp::Word { w, .. } => Ok(*w),
+            o => Err(format!(
+                "{o:?} mixed with general back-end words: not simulated"
+            )),
+        })
+        .collect::<Result<Vec<u32>, String>>()?;
+    let mut st = crate::backend::general::sim::State {
+        sh: sh.iter().map(|x| x.to_bits()).collect(),
+        temp: vec![0; 8],
+        ..Default::default()
+    };
+    crate::backend::general::sim::run(
+        crate::backend::general::catalogue::Stage::Fragment,
+        &words,
+        &mut st,
+    )?;
+    let mut px = 0u32;
+    for (ch, b) in st.bytes.iter().enumerate() {
+        let b = b.ok_or_else(|| format!("pixel byte {ch} not written"))?;
+        let u = unorm8_alu(f32::from_bits(b))
+            .ok_or_else(|| format!("pixel byte {ch}: unorm8 of {b:08x} not measured"))?;
+        px |= (u as u32) << (8 * ch);
+    }
+    Ok(px)
 }
 
 // ---------------------------------------------------------------- integer kernel in the batch 3 shell
