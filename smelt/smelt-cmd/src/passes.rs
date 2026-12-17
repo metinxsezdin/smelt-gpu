@@ -512,8 +512,18 @@ pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[cr
     // progs[k]: draw k's program data (draws.rs layout_prog: literal blocks, fragment/shared DMAs, DOUTU, outputs)
     let mut o = crate::draws::layout_prog(draws, ext, pipes, dp, progs);
     let render = o.render_off;
+    // one attachment of one tile word: build_with_pass hands over to crate::build, which does not write the PDS
+    // blocks itself, so keep layout_prog's own render/bg/eot blocks (ad3b, blur1 n4one: +0x54 pointed at zeros)
+    let single = atts.len() == 1 && tile_layout(atts)?.words == 1;
     let term_words = o.objects.iter().find(|x| x.0 == o.term).map(|x| x.1.len()).unwrap_or(0) as u64;
     // the area: cut the three single-target blocks, leave room for the pass's four (render, dma1, dma2, usc word)
+    if single {
+        return Ok(PassDraws {
+            places: PassPlaces { render_data: render, bg_data: o.bg_off, eot_data: o.eot_off, usc_word, pr: None },
+            clear_va: o.term + 4 * (term_words - 1),
+            draws: o,
+        });
+    }
     if let Some(a) = o.objects.iter_mut().find(|x| x.0 == dp.pds_data) {
         let keep = ((render as u64 + crate::draws::PDS - dp.pds_data) / 4) as usize;
         a.1.truncate(keep);
