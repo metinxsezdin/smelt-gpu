@@ -1,3 +1,7 @@
+// captri9.c (batch 25 too) texfmt also r16f (R16_SFLOAT), rg16f (R16G16_SFLOAT), rg8 (R8G8_UNORM), rg32f (R32G32_SFLOAT):
+//   float formats store texel byte c as c/255; read back R,G,0,1 (r16f R,0,0,1). a8khr: A8_UNORM_KHR when the device
+//   offers VK_KHR_maintenance5 (feature enabled), reads 0,0,0,R; otherwise prints "A8KHR fallback" and runs as texfmt=a8
+//   (R8_UNORM, view swizzle 000r unless swz= is given), same picture.
 // captri9.c = captri2.c + batch-9 option bf=S,D,SA,DA,OP,AOP (VkBlendFactor / VkBlendOp numbers; needs blend=7 and expect=).
 // captri2 = captri.c (batch 4, unchanged when no batch-6 option is given) plus batch-6 options (sh/gencap6.py,
 // TEXTURE-NOTES 11). Batch-6 options:
@@ -158,7 +162,9 @@ static uint32_t swzapply(uint32_t t) {
   return o; }
 static uint32_t texel_read(uint32_t x, uint32_t y) {
   uint32_t t = TFMT == 4 ? texel(x / 4, y / 4) : texel(x, y);
-  if (TFMT == 2 || TFMT == 5) t = (t & 0xff) | 0xff000000u;   // R8 reads R,0,0,1 before the view swizzle
+  if (TFMT == 2 || TFMT == 5 || TFMT == 6) t = (t & 0xff) | 0xff000000u;   // R8 reads R,0,0,1 before the view swizzle
+  else if (TFMT == 7 || TFMT == 9 || TFMT == 10) t = (t & 0xffff) | 0xff000000u;   // two-channel: R,G,0,1
+  else if (TFMT == 8) t = (t & 0xff) << 24;                    // A8: 0,0,0,A (A = the pattern's R byte)
   return swzapply(t); }
 
 static uint32_t blendw(uint32_t s, uint32_t d) {
@@ -219,7 +225,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "tris")) TRIS = v, nw = 0; else if (!strcmp(o, "vb")) VB = v, nw = 0; else if (!strcmp(o, "depth")) DEPTH = v, nw = 0;
     else if (!strcmp(o, "clear")) CLEARONLY = v, nw = 0; else if (!strcmp(o, "dir")) DIR = e, nw = 0;
     else if (!strcmp(o, "tex")) TEX = v; else if (!strcmp(o, "texw")) TW = v; else if (!strcmp(o, "texh")) TH = v;
-    else if (!strcmp(o, "texfmt")) { if (!strcmp(e, "rgba8")) TFMT = 0; else if (!strcmp(e, "bgra8")) TFMT = 1; else if (!strcmp(e, "r8")) TFMT = 2; else if (!strcmp(e, "rgba16f")) TFMT = 3; else if (!strcmp(e, "astc")) TFMT = 4; else if (!strcmp(e, "a8")) TFMT = 5; else { printf("bad texfmt\n"); return 2; } }
+    else if (!strcmp(o, "texfmt")) { if (!strcmp(e, "rgba8")) TFMT = 0; else if (!strcmp(e, "bgra8")) TFMT = 1; else if (!strcmp(e, "r8")) TFMT = 2; else if (!strcmp(e, "rgba16f")) TFMT = 3; else if (!strcmp(e, "astc")) TFMT = 4; else if (!strcmp(e, "a8")) TFMT = 5; else if (!strcmp(e, "r16f")) TFMT = 6; else if (!strcmp(e, "rg16f")) TFMT = 7; else if (!strcmp(e, "a8khr")) TFMT = 8; else if (!strcmp(e, "rg8")) TFMT = 9; else if (!strcmp(e, "rg32f")) TFMT = 10; else { printf("bad texfmt\n"); return 2; } }
     else if (!strcmp(o, "textiling")) { if (!strcmp(e, "linear")) TLIN = 1; else if (!strcmp(e, "optimal")) TLIN = 0; else { printf("bad textiling\n"); return 2; } }
     else if (!strcmp(o, "texhost")) THOST = v; else if (!strcmp(o, "texmap")) TMAP = v;
     else if (!strcmp(o, "filter")) { if (!strcmp(e, "nearest")) TFILT = 0; else if (!strcmp(e, "linear")) TFILT = 1; else { printf("bad filter\n"); return 2; } }
@@ -297,6 +303,17 @@ int main(int argc, char **argv) {
     if (ANISO > 1 && !have.samplerAnisotropy) { printf("FAIL no samplerAnisotropy\n"); return 1; }
     feat.textureCompressionASTC_LDR = TFMT == 4; feat.samplerAnisotropy = ANISO > 1; dc.pEnabledFeatures = &feat;
   }
+  VkPhysicalDeviceMaintenance5FeaturesKHR m5 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+  const char *m5name = VK_KHR_MAINTENANCE_5_EXTENSION_NAME;
+  if (TFMT == 8) { // batch 25: A8_UNORM_KHR needs VK_KHR_maintenance5 with its feature
+    uint32_t ne = 0, has = 0; vkEnumerateDeviceExtensionProperties(pd, 0, &ne, 0);
+    VkExtensionProperties *ep = calloc(ne ? ne : 1, sizeof *ep); vkEnumerateDeviceExtensionProperties(pd, 0, &ne, ep);
+    for (uint32_t i = 0; i < ne; i++) if (!strcmp(ep[i].extensionName, m5name)) has = 1;
+    free(ep);
+    if (has) { VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &m5}; vkGetPhysicalDeviceFeatures2(pd, &f2); has = m5.maintenance5; }
+    if (has) { m5.pNext = 0; m5.maintenance5 = VK_TRUE; dc.pNext = &m5; dc.enabledExtensionCount = 1; dc.ppEnabledExtensionNames = &m5name; printf("A8KHR VK_KHR_maintenance5 enabled\n"); }
+    else { TFMT = 5; if (!SWZ[0]) memcpy(SWZ, "000r", 5); printf("A8KHR fallback: no VK_KHR_maintenance5, R8_UNORM swizzle %s\n", SWZ); }
+  }
   VkDevice d; CK(vkCreateDevice(pd, &dc, 0, &d)); VkQueue q; vkGetDeviceQueue(d, 0, 0, &q);
 
   // Colour target (and depth): device-local images.
@@ -354,8 +371,9 @@ int main(int argc, char **argv) {
 
   // tex=1: the sampled image(s), sampler(s) and descriptor set. Filled later by their own submit. inatt=1 adds binding 2.
   VkFormat tf = TFMT == 5 || TFMT == 2 ? VK_FORMAT_R8_UNORM : TFMT == 1 ? VK_FORMAT_B8G8R8A8_UNORM : TFMT == 3 ? VK_FORMAT_R16G16B16A16_SFLOAT
-              : TFMT == 4 ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
-  uint32_t tbpp = TFMT == 2 || TFMT == 5 ? 1 : TFMT == 3 ? 8 : 4;
+              : TFMT == 6 ? VK_FORMAT_R16_SFLOAT : TFMT == 7 ? VK_FORMAT_R16G16_SFLOAT : TFMT == 8 ? VK_FORMAT_A8_UNORM_KHR
+              : TFMT == 9 ? VK_FORMAT_R8G8_UNORM : TFMT == 10 ? VK_FORMAT_R32G32_SFLOAT : TFMT == 4 ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
+  uint32_t tbpp = TFMT == 2 || TFMT == 5 || TFMT == 8 ? 1 : TFMT == 3 || TFMT == 10 ? 8 : TFMT == 6 || TFMT == 9 ? 2 : 4;
   VkImage timg[2] = {0, 0}; VkDeviceMemory tmem[2] = {0, 0}; VkImageView tview[2] = {0, 0}; VkSampler tsamp[2] = {0, 0}; VkDescriptorSetLayout dsl = 0; VkDescriptorSet dset = 0;
   VkBuffer tstage[2] = {0, 0}; VkDeviceMemory tsmem[2]; void *tsp = 0; uint32_t tupw[2] = {TW, T2W}, tuph[2] = {TH, T2H}, tuprow = 0;
   for (uint32_t k = 0; k < (TEX ? 1 + (TEX2 ? 1 : 0) : 0); k++) {
@@ -400,7 +418,10 @@ int main(int argc, char **argv) {
       }
     } else for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) {
       uint32_t t = k ? T2COL : texel(x, y); unsigned char *p = dst + toff + y * tpitch + x * bpp;
-      if (!k && (TFMT == 2 || TFMT == 5)) p[0] = t & 255;
+      if (!k && (TFMT == 2 || TFMT == 5 || TFMT == 8)) p[0] = t & 255;
+      else if (!k && TFMT == 9) { p[0] = t & 255; p[1] = t >> 8 & 255; }
+      else if (!k && (TFMT == 6 || TFMT == 7)) { for (int c = 0; c < (int)TFMT - 5; c++) { uint16_t v = half((float)(t >> 8 * c & 255) / 255.0f); memcpy(p + 2 * c, &v, 2); } }
+      else if (!k && TFMT == 10) { for (int c = 0; c < 2; c++) { float v = (float)(t >> 8 * c & 255) / 255.0f; memcpy(p + 4 * c, &v, 4); } }
       else if (!k && TFMT == 3) { for (int c = 0; c < 4; c++) { uint16_t v = half((float)(t >> 8 * c & 255) / 255.0f); memcpy(p + 2 * c, &v, 2); } }
       else { if (!k && TFMT == 1) t = swaprb(t); memcpy(p, &t, 4); }
     }

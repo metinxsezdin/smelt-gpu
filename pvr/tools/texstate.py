@@ -233,8 +233,21 @@ HELD6 = {'s06_clUV', 's09_bob', 's11_biasn', 's16_offn', 'z06_100x7', 'p04_r8w3'
 SFMT = {'rgba8': (0x06, (0, 1, 2, 3), 0, 0), 'bgra8': (0x06, (2, 1, 0, 3), 0x100, 0),
         'r8': (0x00, (0, 5, 5, 4), 0x100, 0), 'rgba16f': (0x0e, (0, 1, 2, 3), 0, 0),
         'astc': (0x31, (0, 1, 2, 3), 0, 0x10000), 'r32f': (0x09, (0, 5, 5, 4), 0x100, 0)}
-BPP = {'rgba8': 4, 'bgra8': 4, 'r8': 1, 'rgba16f': 8, 'r32f': 4}
-TFMT6 = {'0': 'rgba8', '1': 'bgra8', '2': 'r8', '3': 'rgba16f', '4': 'astc', '5': 'r8'}
+# batch 25 (cap25lin, linear only): format codes and +0x10/+0x1c words TO BE MEASURED (code None = image entry not built);
+# channel maps are guesses (two-channel R,G,0,1 as r8's R,0,0,1; a8 0,0,0,A).
+SFMT.update({'r16f': (None, (0, 5, 5, 4), None, None), 'rg16f': (None, (0, 1, 5, 4), None, None),
+             'a8': (None, (5, 5, 5, 0), None, None), 'rg8': (None, (0, 1, 5, 4), None, None),
+             'rg32f': (None, (0, 1, 5, 4), None, None)})
+BPP = {'rgba8': 4, 'bgra8': 4, 'r8': 1, 'rgba16f': 8, 'r32f': 4, 'r16f': 2, 'rg16f': 4, 'a8': 1, 'rg8': 2, 'rg32f': 8}
+TFMT6 = {'0': 'rgba8', '1': 'bgra8', '2': 'r8', '3': 'rgba16f', '4': 'astc', '5': 'r8',
+         '6': 'r16f', '7': 'rg16f', '8': 'a8', '9': 'rg8', '10': 'rg32f'}
+
+
+def tfmt(cfg, out):
+    """Texture format name of a run; texfmt=8 (a8khr) that fell back prints 'A8KHR fallback' and is R8 + swizzle."""
+    f = TFMT6[cfg.get('texfmt', '0')]
+    if f == 'a8' and 'A8KHR fallback' in open(out).read(): f = 'r8'
+    return f
 
 
 def swizzle(fmt, swz='rgba'):
@@ -255,6 +268,7 @@ def sampled_image(w, h, va, fmt='rgba8', swz='rgba', pitch=None):
     Optimal uncompressed images of at least 8x8 use another +8/+0xc form, not decoded: those two words come back as
     None (not built), +0x1c = 0x20000 [copied]."""
     code, _, w4, w7 = SFMT[fmt]
+    if code is None: return [None] * 8                       # format code not measured yet
     layout = 4 if pitch else 1
     w0 = ((w - 1) & 31) << 27 | code << 16 | swizzle(fmt, swz) << 3 | layout
     w1 = (w - 1) >> 5 | (h - 1) << 10
@@ -313,7 +327,7 @@ def check6(cap):
             if cfg.get('tex') != '1': continue
             d = rd(B, 0x8000020c00, 2)
         if cfg.get('tex') != '1': continue
-        fmt = TFMT6[cfg.get('texfmt', '0')]
+        fmt = tfmt(cfg, os.path.join(cap, n + '.out'))
         swz = cfg.get('swz', 'rgba')
         pitch = texlayout(os.path.join(cap, n + '.out')) if cfg.get('textiling') == '1' else None
         img = TEXSTATE + 16 * d[0]; got = rd(B, img, 8)
@@ -372,11 +386,13 @@ def texfix(caps, out):
             if cfg.get('tex') != '1' or cfg.get('inatt') == '1': continue
             B = load(os.path.join(cap, n + '.va.ta3d')); d = rd(B, 0x8000020c00, 2)
             if not d or rd(B, TEXSTATE + 16 * d[0], 8) is None: continue
-            fmt = TFMT6[cfg.get('texfmt', '0')]; swz = cfg.get('swz', 'rgba')
+            fmt = tfmt(cfg, o); swz = cfg.get('swz', 'rgba')
             pitch = texlayout(o) if cfg.get('textiling') == '1' else None
             got = rd(B, TEXSTATE + 16 * d[0], 8); va = got[2] | (got[3] & 0xff) << 32
             w, h = int(cfg['texw']), int(cfg['texh'])
-            if None not in sampled_image(w, h, va, fmt, swz, pitch) and fmt != 'astc':
+            if SFMT[fmt][0] is None:
+                print('MEASURE %s %s %dx%d pitch %s: %s' % (n, fmt, w, h, pitch, ' '.join('%08x' % x for x in got)))
+            elif None not in sampled_image(w, h, va, fmt, swz, pitch) and fmt != 'astc':
                 L.append('image %d %d %s %s %d %#x : %s  # %s' % (w, h, fmt, swz, pitch or 0, va, ' '.join('%08x' % x for x in got), n))
             sw = rd(B, TEXSTATE + 16 * d[1], 4)
             L.append('sampler %s %s %s %s %s %s %s %s %s %s : %s  # %s' % (cfg['magf'], cfg['minf'], cfg['mipmode'], cfg['addru'], cfg['addrv'],
