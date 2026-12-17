@@ -22,6 +22,7 @@ pub mod pvrtex;
 pub mod pvrpresent;
 pub mod guestmem;
 pub mod present_host;
+pub mod sync;
 pub mod translate;
 
 pub use cmd::{Cmd, CommandList, Executor, RecordingExecutor, Refs};

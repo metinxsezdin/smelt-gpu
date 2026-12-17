@@ -420,3 +420,13 @@ import window nor the PM meta page is the cause, and the statement "best candida
 - Needs phone runs: `KmdWrapper` over the real `idroid-surfaces` mapping inside gpu-host; 11.0 dma-buf import of an
   AHB (never run; AHB stride/modifier/compression unknown); pvr_sync fence -> sync_file export; wiring `Job` to
   smelt-cmd's present job and to `idroid-display`. Not wired into pvrexec.rs/hybrid.rs (other agents' files).
+
+## 2026-12-18: synchronisation layer (platform/src/sync.rs)
+
+`Tracker` keeps per resource the last writer and readers since (our jobs and Vulkan's opaque fences); a pass
+waits on RAW/WAR/WAW deps, untracked resources are skipped (Metal's hazard tracking). `Sync` waits Vulkan deps
+through a hybrid-provided CPU callback, and finishes our jobs under `Limits` (default 5 ms after the kick,
+20 ms in total, configurable). A hang (late, never, or failed fence) poisons the layer, runs the executor's
+cleanup once (device poisoned, nothing freed, fence leaked, mappings kept) and every later call answers
+`SyncError::FallBack`: Vulkan for the rest of the session. Unit-tested with fakes; not yet wired into
+hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on the phone.
