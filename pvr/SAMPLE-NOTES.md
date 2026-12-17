@@ -201,3 +201,20 @@ coordinates (v0.xy*0.5 + k), unequal weights, o0 BGRA8 + o1 RGBA16F (weights rev
   on the register, (b) a bit in the sample group (word 0 high bits differ: 34../24../30../20..), (c) a bit in the
   consumer word 1 (bit 18 is set in n8/n13 consumers, not in n4). Our compiler must copy a seen whole-program shape
   until this is separated.
+
+### 6.2 Batch pairs (SP/pairs, tools/pair_gen.py, 18 runs incl. 4 blind; run 19:02-19:03, no stop)
+- Pictures: 18/18 within tol 2 once the push colour is taken as captri's default (1, 0, 0, 1): the generator had
+  assumed K, so the hashed expected words were wrong for every run that reads p.c. That is a generator error, not a
+  GPU result; no blind score is claimed.
+- [meas] w1, w2, w4, w8: the vendor moved the uniform-only ALU chain into the per-draw program (second segment), so the
+  main programs are identical and the distance test did not happen. A future test needs ALU groups that depend on a
+  varying.
+- [meas] Sample consumer vs ALU control: in w0 the four groups after the sample are bit for bit the groups that read a
+  varying in c_var, except the last consumer group's word 1 **bit 9** (0x0a19 vs 0x0819). That bit is set on the last
+  ALU group of every program with a sample here and in lod13 (n4 group 44), and clear in c_var. [fit, guess: "sample
+  results in use / end" flag; not separated from interlock]. No other wait bit was seen: the result is read like an
+  input register, so the hardware interlock or a sample-side mechanism is the remaining explanation.
+- [meas] r_sum and r_sum_sw compile to identical programs (the vendor reorders), so swapping in source says nothing.
+- Seen-to-work encoding to copy (simple order): prologue group, sample group(s) back to back, then the same consumer
+  groups as for a varying, with word 1 bit 9 on the last ALU group, then the end groups. Copy whole programs of this
+  shape; do not schedule across samples.
