@@ -27,3 +27,8 @@ load identical to the base, store differs only in bits 25-26, every own group eq
 store unchanged so writes stay in v[256..543] of the 1024-word buffer; every pair of hypotheses gives a different result line.
 Assumed, not shown: R9-R11 hold the same values under rawcompute as under asmrun (same buffer VA 0x800036f000); a spacer of one or
 more groups is enough between a register write and its read (p01-p03, p05-p10 have >= 5 groups; p04 relies on bit 45 + one spacer).
+
+## After ALU batch 4 (2026-12-17)
+p03 now sets bit 45: the group form equals the vendor's 8-byte adds (11 of 11, `ISA-ALU-NOTES.md` batch 4). p06 and p07 are put off:
+their stored block reaches R9-R11, where the vendor also changes the start group and store bits 52-56. Run order: p01, p02, p03, p08,
+p09, p10, p04, p05 (8 runs).

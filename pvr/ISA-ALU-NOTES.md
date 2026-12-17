@@ -120,6 +120,106 @@ from the known add fields plus an invented 3-source form): 7 of 7; `--memisa`: f
 dst 20 of 20. Capture: `sh pvr/tools/alu_capture.sh` (own phone directory /data/local/tmp/pvralu, libikernel check before
 the batch and before each run, directory removed at the end also on error, dumps to the scratchpad `alu/`), 150 runs of `comp`.
 
+## Batch 4: the 150 ALU captures (alu_gen.py shell), analysed offline 2026-12-17
+Tags in this section: [meas] read from vendor code, [fit] rule found on data that includes what it explains (no test),
+[test] predicted on held-out shaders with a rule fixed before looking at them, [guess] not supported by a count.
+Programs: 150 of 150 found. Scripts: `alu_ana.py` (pre-registered, unchanged), `alu_ana2.py` (post-hoc fixes, below).
+
+### Honest score: the pre-registered tool, run first and unchanged
+`python3 pvr/tools/alu_ana.py SP/alu/out SP/alu/spv/spec.json` -> **TOTAL held-out right 17 of 39**. This is the
+recorded score, and it is worth nothing: **all 17 RIGHT are the end group `1c0b0080` compared with itself**. The tool takes
+the last non-memory group not in `base`; in every shell where the store is followed by `1c0b0080` (base has no such group)
+that is the end group, not the op. Real ALU groups predicted right by the pre-registered method: **0 of 39**.
+
+### Where the method's assumptions fail (fixed in alu_ana2.py, all post hoc)
+- F1 op group: take the last non-memory group between the last load and the final store, never `1c..0080`. [meas]
+- F2 commutative sources: the vendor puts the smaller register in the first source field and the larger in the second,
+  in every iadd/iadd16/imul/imad/isub group of the batch (checked by eye on the dumps and by the fits) [meas]. For sub the subtrahend is marked by
+  a negate bit instead (below).
+- F3 group form depends on the shell, and the shell depends on m (r_m is dead, so the vendor splits the loads around it):
+  the same add is 8 bytes in one shell and 12 in another, a float op is 4, 8 or 12 bytes. Template = training group of the
+  same length and same memory groups. [meas]
+- F4 fit per name on the rows that have it (alu_ana.py dropped b for families mixing iaddk/iadd).
+- Two shell flags in every integer form [fit, held-out shaders included in the count, so not a test]:
+  **bit 18 = 1 iff the final store is `4e84...` (program ends with the store, no trailing `1c0b0080`)**: 51 of 51.
+  **bit 87 (12-byte forms) = 1 iff the first load is `4ec1...`** (address group before both loads): 30 of 31 (iadd16_13_9_0
+  is the exception). Probably wait/dependency flags; meaning [guess].
+
+### Held-out results per family (right/total, byte for byte, the op group only)
+| Family | alu_ana.py (honest) | alu_ana2 fit only | alu_ana2 `--rules` | `--rules --flags` (post hoc) |
+|---|---|---|---|---|
+| iadd | 2/3 (both = end group) | 1/3 | **3/3** | 3/3 |
+| iadd16 | 1/2 (end group) | 0/2 | **1/2** (other: bit 87 only) | 1/2 |
+| isub | 1/1 (end group) | 0/1 | 0/1 (bit 87 only) | 1/1 |
+| imul | 0/1 | 0/1 | **1/1** | 1/1 |
+| imad | 0/3 | 2/3 | 2/3 (other: bits 18, 87) | 3/3 |
+| ineg | 1/1 (end group) | 0/1 | 0/1 | 0/1 |
+| iaddk | 2/3 (end group) | 0/3 | 0/3 | 0/3 |
+| fadd, fmul, fma, fmac, fmap, fnadd, faadd, fneg, fabs, fnmul | 7/17 (all end group) | 0/17 | 0/17 (`--pool`: faadd 1/1) | 0/17 |
+| fmulk, faddk | 2/4 (end group) | 0/4 | 0/4 | 0/4 |
+| fmul16 | 1/2 (end group) | 0/2 | 0/2 | 0/2 |
+| u2f, i2f, f2u, f2i | 0/4 | 0/4 | 0/4 | 0/4 |
+| **total** | **17/39 (0 real)** | 3/39 | **7/39** | 9/39 |
+
+`--rules` = the integer fields as written in this file BEFORE the batch (dst 19, 41, 53, 59; add a 15, 38, 37; b 6, 16, 17,
+36; mul a 42, 61, 57) plus two things fitted on this batch's training shaders: add a weight 8 = bit 40 (from iadd16_2_13_10)
+and imad c = 15, 38, 37. With F1-F3 being post hoc, the integer held-out numbers in that column are the cleanest test here:
+**iadd 3/3, iadd16 1/2, imul 1/1, imad 2/3, isub 0/1, every miss is only bit 18 or 87.** Fit consistency over all 51 integer
+op groups: dst = 19, 41, 53, 59 matches m in 50 of 51 (the miss is imad_1365, where the op is followed by 6 moves and F1
+picks the wrong group).
+
+### Integer encodings, compared with asm.py (aluown)
+`asm.alu("add", a, b, d, extra=(45,))` (the 8-byte add **inferred** from the 12-byte sub) equals the vendor 8-byte iadd
+**byte for byte in 11 of 11 vendor groups** (iadd, iadd16; d up to 14, b up to 12), once bit 18 is set by the shell rule
+(3 groups) [meas]. So the inferred add is now measured as a vendor encoding (still never run as our own code). Vendor adds
+here always have bit 45. `asm.alu("sub", a, b, d, 2, (45,))` = vendor isub_623 byte for byte; `asm.alu("mul", ...)` =
+vendor imul in 4 of 4 up to bits 18/87 [meas].
+- dst weight 8 = bit 59 [meas]: dst 9, 11, 13, 14 (iadd16) all use it.
+- second source weight 8 = bit 36 [meas] (b = 9, 11, 12, 13, 15). First source of add weight 8 = bit 40 [fit, 2 groups].
+- sub: sources sorted like add, **bit 84 = negate the first-source field, bit 85 = negate the second** (isub_320 r2-r0:
+  a field = r0 with 84; the other three: 85) [fit, 4 of 4].
+- imad `a*b+c` = ONE 12-byte group: mul fields for a, b (sorted), c in 15, 38, 37, and bits 5, 13, 14, 23, 35 differ from
+  mul [fit 6 training, held-out 2/3 (3/3 with the flag rule)]. ineg differs from sub in the same bits 5, 13, 14, 23, 35
+  plus source bits: not separated (open).
+- iaddk (small constants 1..255): bit 27 = 1 and bit 7 = 1, the "b" field then holds an index that is not K
+  (K -> b: 1->1, 2->13, 3->2, 4->13, 7->11, 8->14, 16->7, 24->0, 255->2, with bit 48 also varying) [meas]; the mapping is
+  not decoded (two values with b = 13 differ in bit 48). K = 1000 and 0x12345678: bit 27 = 0, **bit 28 = 0** (as in the
+  batch 3 constant muls) and b = 7 / 6: a constant-register bank.
+- **Where the constants are:** 1000 and 0x12345678 occur in none of the 17 dumped maps of their shaders, not as 32-bit
+  words and not as either 16-bit half (alu_ana2 search, done by hand; the same for float 0.1 = 0x3dcccccd) [meas]. Like
+  batch 3, the constant bank is filled from memory that dumpsmall does not capture. Not settled.
+
+### Floats, conversions, moves [fit, held-out 0]
+Float add/mul/fma come in 4-, 8- and 12-byte forms (`4b/5b/0b/1b..` add, `cd/dd/8d/9d..` mul, `49/59/09/19..` fma); per
+form there are 1-5 training groups, too few to separate fields: the fits give dst weight 1, 2, 4 = bits 4, 16, 24 in the
+8/12-byte forms (fmul16 adds 19 or 33 for weight 8, not separated); sources not separated. Nothing here is fit to encode.
+- Contraction: **`a*b+c` compiled without `precise` (glslc -O0, fmac) gives the same group as `fma()`** in 3 of 3 training
+  shaders (identical hex); `precise` (fmap) gives a separate mul then add [meas].
+- fneg / fnadd / fmulk(-1.0): bit 44 set against the plain form (`08085080` vs `08084080`); fnmul / faddk(-2.0): bit 47
+  (`08884080`); fmulk(-1.0) compiles to the fneg group. fabs/faadd use a 12-byte form whose third word is `40040080` or
+  `50040080` (bit 70, plus 68) [meas]; not separated.
+- Conversions u2f/i2f/f2u/f2i: one `ca8.....40` group each (8 or 12 bytes), and the store changes from `4e45/4e84` to
+  `4e04/4e05` [meas]. 0 of 4 held out.
+- Moves: the vendor does not reorder loads; rotation by k emits one move group per wrapped value (rot 1: 1, rot 3: 3,
+  rot 4: 4, reverse: 7) and stores from a later start register. dup = add + one move [meas]. Move dst/src not decoded.
+
+### Store data register (bits 25, 26, 27) [fit]
+mov_0..3 store from R1, R3, R4, R7 (data = 1, 3, 4, 7): **bit 27 = weight 4**, 4 of 4 (fitted on these). When the stored
+block reaches past R8 (mov_1..3) the vendor also changes the start group (`5b06/4b06 a306|a307`) and store bits 52-56
+(`ac` -> `bc/ec/fc`) [meas]; mov_0 (R1..R8) changes neither.
+
+### The 10 aluown programs against these facts
+- p01, p05-p10 (sub d = 5..8): encoding = vendor sub (byte for byte with bit 45; ours lacks 45, as the batch 3 subs that ran).
+  dst weights confirmed [meas]; p10 (bit 59 alone = R8) now has vendor support (weight 8, 4 groups). No prediction known wrong.
+- p02 (mul d7): = vendor imul form. Not known wrong.
+- **p03 (8-byte add): the encoding is now the vendor one except bit 45**, which every vendor add here has (our p03 has
+  extra=()). Not known wrong, but `extra=(45,)` would make it identical to vendor bytes. Bit 18 = 0 fits the shell rule
+  (the aluown shell ends with `1c0b0080 1c030080`) [guess that the rule carries over].
+- p04 (mad as mul + sub spacer + add): valid, but the vendor does `a*b+c` in one 12-byte group (imad above).
+- p05-p07 (store data 1, 2, 3): bits 25-26 confirmed; p06/p07 store blocks reaching R9-R11 is exactly the case where the vendor
+  also changed the start group and store bits 52-56 (mov_1..3); aluown leaves them. Risk, not shown wrong (in the batch 3
+  shell R9-R11 already exist as address registers).
+
 ## Mini compiler: spec (target: `v[b+32k+o] = a*b+c` style, uint, no branches)
 Input: `rN = v[b + 32k]`, `rN = rA op rB` (op in + - * & <<, constants), `v[b + 256 + 32k] = rN`.
 Output: a USC program for the batch 3 shell (rawcompute / asmrun):
@@ -136,3 +236,15 @@ intermediates in t (0) or D; stay below the address registers (batch 3: R9-R11).
 count rounded up to 4 [inf].
 Missing before `a*b+c` runs as our own code: one GPU run of `add R? = Ra + Rb` with a destination other than t/D, the
 store data bits above 26, and filling constant slots. The new batch settles the add/float fields, not the last two.
+
+### Encoding table after batch 4 (mini compiler)
+| Operation | Encoding fields | Confidence |
+|---|---|---|
+| add Rd = Ra + Rb (a <= b) | 8 bytes = sub's first 8 bytes + bit 63; dst 19, 41, 53, 59; a 15, 38, 37, 40; b 6, 16, 17, 36; bit 45 = 1; bit 18 = 1 iff the program ends with the store | vendor bytes 11/11 [meas]; held-out 3/3 + 1/2 [test]; never run as ours |
+| add, 12-byte form | 8-byte add without bit 63 + third word `980a8c84` (bit 87 = 1 iff first load `4ec1`) | [fit], held-out misses only on 87 |
+| sub Rd = Rx - Ry | 12 bytes (asm `sub`); sources sorted into a/b; bit 84 = negate a field, 85 = negate b field; dst as add | isub_623 byte for byte; [fit] 4/4; batch 3 subs ran on the GPU |
+| mul Rd = Ra * Rb | 12 bytes (asm `mul`); a 42, 61, 57, 74; b 6, 16, 17, 36; dst as add | [meas] 4/4 up to 18/87; held-out 1/1 |
+| mad Rd = Ra * Rb + Rc | mul + c in 15, 38, 37, bits 5, 13, 14, 23, 35 as vendor imad | [fit] 6 groups; held-out 2/3 (miss = flag bits) |
+| int constant K | small K: bit 27 = 1, bit 7 = 1, index in b (table not decoded); large K: bit 28 = 0, slot in b, slot filled from undumped memory | [meas] raw only; NOT encodable |
+| float add/mul/fma, neg/abs, conversions, moves | forms listed above | not decoded; held-out 0 |
+| store data register | bits 25, 26, 27 = weights 1, 2, 4 | [fit] 4/4 (mov) + 35/35 earlier; beyond R8 the vendor also edits 52-56 |

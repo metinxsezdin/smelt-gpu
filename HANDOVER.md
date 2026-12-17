@@ -310,7 +310,7 @@ Next:
 2. Compute with our own PDS programs, descriptor, constants and stream blocks: WORKS (7 of 7, `pvr/PDS-NOTES.md` 9). Left from the vendor: the context
    programs (buffer 8) and the template code in chain5.
 3. Drawing: other sizes, more triangles, then our own shader code in `rawtri`; a colour target that is not compressed.
-4. ALU destination = bits 19, 41, 53, (59) (`pvr/ISA-ALU-NOTES.md`, vendor code only, not run as our own); 150 shader captures are ready (`pvr/tools/alu_capture.sh`). shl/and chains and the unknown bits 18, 19, 29, 39, 40; add, or, xor, floats, branches.
+4. Integer add, sub, mul and mad fields are known from 150 captures (`pvr/ISA-ALU-NOTES.md` batch 4; not run as our own; pre-registered method 0 of 39, after fixes 7-9 of 39: float groups and constants are still not decoded). shl/and chains and the unknown bits 18, 19, 29, 39, 40; add, or, xor, floats, branches.
 
 Before any raw submit: check that `adb shell 'ps -A -o NAME | grep -c ^libikernel'` gives 0. **Ask the user to shut iOS down first.**
 

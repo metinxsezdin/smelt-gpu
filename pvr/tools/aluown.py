@@ -55,7 +55,7 @@ M7 = [("mul", 4, 5, 7, None)]
 prog("p02_mul_d7", M7, note="mul R7 = R4 * R5 (only change: sub -> mul)",
      alts=[("dst ignored, writes t", (M7, 0, TO_T)), ("lost", (M7, 0, NOWHERE))])
 A7 = [("add", 4, 5, 7, None)]
-prog("p03_add_d7", A7, note="add R7 = R4 + R5, 8-byte group = sub's first 8 bytes + end bit (inferred)",
+prog("p03_add_d7", A7, extra=(45,), note="add R7 = R4 + R5, 8-byte group with bit 45 as in all 11 vendor adds of batch 4",
      alts=[("computes a-b", ([("subab", 4, 5, 7, None)], 0, None)), ("computes b-a", ([("subba", 4, 5, 7, None)], 0, None)),
            ("dst ignored, writes t", (A7, 0, TO_T)), ("lost", (A7, 0, NOWHERE))])
 MAD = [("mul", 4, 5, 7, None), ("sub", 2, 3, 0, 2), ("add", 7, 6, 7, None)]
