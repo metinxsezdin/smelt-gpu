@@ -231,6 +231,13 @@ Each one ends in an all-pixels / all-words check like rawtri's, never "the fence
 | M9 | present without the Vulkan host: dma-buf import of the AHardwareBuffer, acquire/release fences to SurfaceFlinger | DMABUF bridge calls, gralloc layout/compression the display accepts, fence import into kicks |
 | M10 | Blurs/backdrops as compute or tile shaders; CA precompiled pipelines on | imageblocks/tile dispatch on USC, compute shared memory, barriers |
 
+**Order changed 2026-12-17 (user decision, after the M0 recording):**
+- Work for the shader pair `fixed_vert_lph_spc` / `fixed_frag_lph_cph` first (67 % of UI binds, M0-NOTES section 6): textures,
+  blending, several colour attachments, in-place reads. In-place reads and memoryless attachments move from M8 to before M7.
+  MSAA, mipmaps and most compute wait.
+- Undecoded values that never vary may be fixed constants, labelled as such. M1 therefore no longer has to be free of them.
+- Captures are collected into one large session (vertex cap5, texture cap6, float batch).
+
 ## 8. Main risks (plainly)
 
 - **Scale.** The existing Vulkan path is ~0.8M lines of Rust between the runtime and translator, plus a long patch
