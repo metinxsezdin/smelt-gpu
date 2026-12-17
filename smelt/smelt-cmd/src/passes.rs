@@ -920,3 +920,125 @@ mod half_tests {
         assert_eq!(super::half_clear_words([65520.0, 1.5, -0.25, 0.333]), [0x3e00_7c00, 0x3554_b400]);
     }
 }
+
+// ---------------------------------------------------------------- the iOS pass as proven on the phone (pm2 / pm4)
+
+/// Where a word of [`ios_pass`] comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IosOrigin {
+    /// Built here by our rules (passes.rs / draws.rs).
+    Ours,
+    /// Program words handed in by the caller from our compiler (e.g. `isel::premul_over`'s write word).
+    Compiler,
+    /// Copied from the caller's input blocks (today: from captures, never in git; no encoding rule yet).
+    Input,
+}
+
+/// One block of words to write at `va`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IosBlock {
+    pub va: u64,
+    pub words: Vec<u32>,
+    pub origin: IosOrigin,
+    pub name: &'static str,
+}
+
+/// The 37 words pm4 still takes from captures: caller input (platform passes them, the repository has none).
+#[derive(Clone, Debug)]
+pub struct IosInputs {
+    /// Clear (background) USC program, 12 words (pm4: capios ff1 at 0xe000249280).
+    pub clear_prog: [u32; 12],
+    /// Second-background USC program, 18 words (pm4: cap21 B_lin_32 at 0xe000249300).
+    pub bg2_prog: [u32; 18],
+    /// DOUT U USC program, 7 words (pm4: cap21 B_lin_32 at 0xe000249380).
+    pub dout_u_prog: [u32; 7],
+}
+
+/// Allocator choices of the job the pass goes into (addresses and the words the pass ORs into): inputs.
+#[derive(Clone, Copy, Debug)]
+pub struct IosPlaces {
+    pub pds_heap: u64,
+    /// Clear values (term vector, constants + 0x1d0 in pm4) and the second DMA's word right after them.
+    pub clear_values: u64,
+    pub second_word: u64,
+    /// The second DMA word as the draw layout wrote it (the term vector's emit word).
+    pub second_word_base: u32,
+    /// Background PDS data (its two DMAs, then the USC word).
+    pub bg_data: u64,
+    /// USC address >> 2 after the DMAs.
+    pub usc_word: u32,
+    pub clear_prog: u64,
+    pub bg2_prog: u64,
+    pub dout_u_prog: u64,
+    /// Partial-render store program (USC).
+    pub pr_usc: u64,
+    /// 0xed entry word 2 and its value without the pass bits.
+    pub ed: u64,
+    pub ed_base: u32,
+}
+
+impl IosPlaces {
+    /// The places of the rawtex input pm2 / pm3 / pm4 ran in (ios3pm, PHONE-RUNS 2026-12-18 00:07-00:38).
+    pub fn rawtex_pm4() -> IosPlaces {
+        IosPlaces { pds_heap: 0xda_0000_0000, clear_values: 0x80_0039_71d0, second_word: 0x80_0039_71e0, second_word_base: 0x0400_3100,
+            bg_data: 0xda_0002_0088 - 8, usc_word: 0x0009_24e0, clear_prog: 0xe0_0024_9280, bg2_prog: 0xe0_0024_9300,
+            dout_u_prog: 0xe0_0024_9380, pr_usc: 0xe0_0024_9400, ed: 0xed_0000_0d18, ed_base: 0x1040_0601 }
+    }
+}
+
+/// One draw of the pass: its draw-state ISPA word (pipeline value without blend) and the compiler's program words.
+#[derive(Clone, Debug)]
+pub struct IosDraw {
+    pub ispa_va: u64,
+    pub ispa: u32,
+    /// Premultiplied-over blend (ISPA bit 25, draws.rs HEADER_PIPE_BLEND) [meas pm1 fail / pm2 pass].
+    pub blend: bool,
+    /// (va, words) from our compiler, e.g. the write word of `isel::premul_over` (pm2: f4b22c6a at 0xe000249634).
+    pub programs: Vec<(u64, Vec<u32>)>,
+}
+
+/// The iOS 3-target attachments: c0 BGRA8 clear+store, c1 RGBA16F and c2 R32F memoryless clear (to 0).
+pub fn ios_attachments(clear_bgra8: u32) -> [Attachment; 3] {
+    let m = |format| Attachment { format, load: LoadOp::Clear, store: false, memoryless: true, clear: [0; 2] };
+    [Attachment { format: AttFormat::Bgra8, load: LoadOp::Clear, store: true, memoryless: false, clear: [clear_bgra8, 0] },
+        m(AttFormat::Rgba16f), m(AttFormat::R32f)]
+}
+
+/// The pass shape proven by pm2/pm4 (1024/1024 on the phone): the iOS 3-target layout around BGRA8 c0, with the
+/// draws' blend words. `spm`: the SPM buffer (None = [`pass_spm`] rule). Only 32x32 was run. Everything not marked
+/// Input or Compiler in the result is ours; the vertex buffer, constants and texture state stay the job's own.
+pub fn ios_pass(width: u32, height: u32, linear: bool, spm: Option<u64>, clear_bgra8: u32, draws: &[IosDraw],
+    pl: &IosPlaces, inp: &IosInputs) -> Result<Vec<IosBlock>, Error> {
+    if (width, height) != (32, 32) {
+        return Err(refuse("iOS pass other than 32x32 (only pm2/pm4 run)"));
+    }
+    let a = ios_attachments(clear_bgra8);
+    let cs = clear_setup(&a)?;
+    let (n, d2) = (cs.clear_words.unwrap_or(0), cs.dma2_dest.unwrap_or(0));
+    let spm = spm.unwrap_or_else(|| pass_spm(&a, width, height, linear));
+    let heap = pl.pds_heap;
+    let code = prbg_code(&a)?.ok_or_else(|| refuse("iOS pass without a second DMA"))?;
+    use IosOrigin::*;
+    let b = |va, words: Vec<u32>, origin, name| IosBlock { va, words, origin, name };
+    let mut v = vec![
+        b(heap + crate::fixed::P_BG_DESC as u64 + 4, vec![tile_mask_word(&a)?], Ours, "bg USC start: tile mask"),
+        b(heap + crate::fixed::P_EOT_DESC as u64 + 4, vec![eot_desc_word(&a)?], Ours, "prbg USC start descriptor"),
+        b(heap + crate::fixed::P_EOT_CODE as u64, code.to_vec(), Ours, "prbg DMA + USC start code"),
+        b(pl.clear_values, cs.clear_values.words.clone(), Ours, "clear values"),
+        b(pl.bg_data + 8, vec![0x9000_0000 | n], Ours, "bg DMA 1: clear words"),
+        b(pl.bg_data + 0x18, vec![0x9000_0001 | d2 << 12, 0, pl.usc_word], Ours, "bg DMA 2 + USC word"),
+        b(pl.second_word, vec![second_dma_word(pl.second_word_base, &a)], Ours, "second DMA word"),
+        b(pl.pr_usc, pr_program(&a, width, height, spm)?.words, Ours, "partial-render store program"),
+        b(pl.ed, vec![ed_word2(pl.ed_base, &a)], Ours, "0xed entry word 2"),
+        b(pl.clear_prog, inp.clear_prog.to_vec(), Input, "clear program"),
+        b(pl.bg2_prog, inp.bg2_prog.to_vec(), Input, "second-background program"),
+        b(pl.dout_u_prog, inp.dout_u_prog.to_vec(), Input, "DOUT U program"),
+    ];
+    for d in draws {
+        v.push(b(d.ispa_va, vec![d.ispa | (d.blend as u32) << 25], Ours, "draw ISPA (bit 25 blend)"));
+        for (va, w) in &d.programs {
+            v.push(b(*va, w.clone(), Compiler, "draw program words"));
+        }
+    }
+    Ok(v)
+}

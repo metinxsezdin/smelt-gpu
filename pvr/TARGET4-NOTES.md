@@ -557,3 +557,13 @@ pm2 and pm3 (read from $PVRSP). build_with_pass now writes the prbg descriptor 0
   pm4 leaves those zero (c1/c2 memoryless; open whether the hardware reads them). tri_va.bin is not pm3's: a phone run
   is needed. Checks: host dry run CLEANUP done, 0 errors; ptrcheck --strict-spm --spm-alloc 0x80003b8000:0x4000 ok;
   pageclass 26 pages ok; sh -n pm4.sh. NOT run.
+
+## 2026-12-18: `passes::ios_pass` (iOS integration step b)
+
+`smelt_cmd::passes::ios_pass(w, h, linear, spm, clear_bgra8, draws, &IosPlaces, &IosInputs) -> Vec<IosBlock>` builds
+the pass proven by pm2/pm4 (c0 BGRA8 clear+store, c1 RGBA16F, c2 R32F memoryless; draw ISPA bit 25 blend). Each block
+is tagged `Ours` (tile mask, prbg descriptor + code, clear values, both bg DMAs + USC word, second DMA word,
+partial-render program, 0xed bit 27, ISPA), `Compiler` (program words handed in, e.g. `isel::premul_over`'s write word)
+or `Input` (`IosInputs`: clear program 12, second-background 18, DOUT U 7 words, still from captures, never in git).
+`IosPlaces::rawtex_pm4()` holds the rawtex job's places. tests/ios_pass_pm4.rs: 14 blocks, all 31 of our words equal
+$PVRSP/ios3pm/pm4/tri_va.bin. Not built: vertex buffer, constants, texture state (the job's own). 32x32 only.
