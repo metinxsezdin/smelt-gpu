@@ -8,8 +8,8 @@
 //    like every other prepared buffer (flags 0x333), as rawtri does for the colour target.
 //  - any number of prepared buffers (20..40); a VA overlap check over everything mapped, also in --dry.
 //  - no copy job: the target must be the linear one (TARGET-NOTES 6.5); its first 1024 words are the picture.
-//  - after the render no clean-up calls: the vendor process frees nothing of the reservation (no 6.32/6.34 in its log),
-//    so their packets are unknown; closing the render node lets the kernel release everything.
+//  - clean-up after the render in rawtri's order, then 6.34/6.32 for the reservation ([guess] layouts: the vendor never
+//    calls them), memory, disconnect; every result printed (TEXTURE-NOTES 13.10). Skipped only after a hang.
 //
 //   rawtex [--dry] --connect | --alloc | --kick [--set FILE] [--expect ABGR] [--tol N]
 //   --set FILE   "ADDR N OLD1..OLDN NEW1..NEWN" (hex) in any CPU-mapped buffer (prepared or texture-state page); every OLD
@@ -462,6 +462,46 @@ static int check_target(void) {
   return bad || outside ? 1 : 0;
 }
 
+// Clean-up (rawtri's order, then the reservation, then memory, then disconnect). Every call is printed with its result;
+// an error does not end the clean-up (the remaining handles are still released; closing the node does the rest).
+static int nclean_err;
+static void cu(const char *n, uint32_t g, uint32_t f, uint64_t h) {
+  if (!h) return;
+  struct in_handle i = {h}; struct out_err o = {0}; int r = br(n, g, f, &i, sizeof i, &o, sizeof o, 0);
+  printf("CLEAN %s %u.%u -> %s\n", n, g, f, r ? "ERROR" : "ok"); nclean_err += r != 0;
+}
+static void cu_buf(struct buf *b) {
+  if (b->cpu) { if (dry) free(b->cpu); else munmap(b->cpu, b->size); b->cpu = 0; }
+  cu("DEVMEMINTUNRESERVERANGE", 6, 17, b->res); b->res = 0; cu("PMRUNREFPMR", 6, 7, b->pmr); b->pmr = 0;
+}
+// 6.34 unmap pages {reservation, page index, count} and 6.32 unreserve {reservation}: layouts [guess] from the DDK bridge
+// order (the vendor never calls them, so no capture shows them); a size mismatch comes back as a bridge error, printed.
+struct in_unmappages { uint64_t res; uint32_t index, count; } P;
+_Static_assert(sizeof(struct in_unmappages) == 16, "6.34");
+static void cleanup(void) {
+  for (int i = 2; i >= 0; i--) { for (int k = 1; k >= 0; k--) cu("RGXDESTROYHWRTDATASET", 130, 0, rt[i][k]); cu("RGXDESTROYFREELIST", 130, 5, fl_local[i]); }
+  cu("RGXDESTROYFREELIST", 130, 5, fl_global); cu("RGXDESTROYRENDERCONTEXT", 130, 6, rctx); cu("FREESYNCPRIMITIVEBLOCK", 2, 1, sync_block);
+  for (int i = 2; i >= 0; i--) { cu_buf(&pm_st[i]); cu_buf(&pm_ml[i]); cu_buf(&pm_fl[i]); }
+  cu_buf(&pm_global);
+  for (int i = 0; i < 2 && ts_res; i++) {
+    if (tsp[i].cpu) { if (dry) free(tsp[i].cpu); else munmap(tsp[i].cpu, 0x1000); tsp[i].cpu = 0; }
+    if (!tsp[i].pmr) continue;
+    struct in_unmappages iu = {ts_res, tsp[i].index, 1}; struct out_err oe = {0};
+    int r = br("DEVMEMINTUNMAPPAGES", 6, 34, &iu, sizeof iu, &oe, sizeof oe, 0);
+    printf("CLEAN DEVMEMINTUNMAPPAGES 6.34 page 0x%x -> %s\n", tsp[i].index, r ? "ERROR" : "ok"); nclean_err += r != 0;
+  }
+  cu("DEVMEMINTUNRESERVERANGE(6.31)", 6, 32, ts_res); ts_res = 0;
+  for (int i = 0; i < 2; i++) { cu("PMRUNREFPMR(image_state)", 6, 7, tsp[i].pmr); tsp[i].pmr = 0; }
+  for (int i = nprep - 1; i >= 0; i--) if (prep[i].pmr) cu_buf(&prep[i]);
+  cu_buf(&spill);
+  for (int i = NHIDDEN - 1; i >= 0; i--) cu_buf(&hidden[i]);
+  for (int i = 15; i >= 0; i--) cu("DEVMEMINTHEAPDESTROY", 6, 12, heaps[i]);
+  cu("DEVMEMINTCTXDESTROY", 6, 10, ctx);
+  if (fd >= 0 || dry) { uint32_t dummy = 0; struct out_err o = {0}; int r = br("DISCONNECT", 1, 1, &dummy, 0, &o, sizeof o, 0);
+    printf("CLEAN DISCONNECT 1.1 -> %s\n", r ? "ERROR" : "ok"); nclean_err += r != 0; }
+  printf("CLEANUP done, %d errors\n", nclean_err);
+}
+
 int main(int argc, char **argv) {
   char *av[8]; int ac = 0;
   for (int i = 0; i < argc; i++) {
@@ -486,7 +526,8 @@ int main(int argc, char **argv) {
   if (!r && stage >= 4) r = do_context();
   if (!r && stage >= 4) r = do_render();
   if (!r && stage >= 4) wrong = check_target();
-  // No clean-up calls (see the top comment): closing the render node releases everything.
+  // Clean-up on every path except a fence that never signalled (r == -2: the GPU may still use the memory).
+  if (r == -2) printf("NO CLEANUP: fence not signalled\n"); else if (stage >= 2) cleanup();
   if (fd >= 0) close(fd);
   printf("%s\n", r ? "FAILED" : slow ? "DONE, TOO SLOW (stop rule)" : wrong ? "DONE, WRONG PICTURE" : "DONE"); return r || wrong || slow ? 1 : 0;
 }

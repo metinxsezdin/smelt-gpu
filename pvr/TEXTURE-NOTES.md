@@ -619,3 +619,35 @@ A render that writes nothing at all (no clear) is not what a wrong coordinate do
 o2's process exited without clean-up calls, while the kernel/firmware may still have been releasing o2's render context,
 HWRT sets and the reservation (o3's TA fence took 792 us against 14 us in o1/o2). Test proposed, needs the user to clear
 the stop: o2 again after a 30 s pause, then o3 after a pause; or rawtex with rawtri's clean-up order before exit.
+
+### 13.10 After the o3 stop: clean-up, second look at o3, run plan (offline, 2026-12-17)
+- **Clean-up** [meas from the logs]: o1 (rawtri) made all 11 RGXDESTROY calls and DISCONNECT; o2 and o3 (rawtex) made none
+  (rawtex then exited without clean-up by design). rawtex now cleans up on every exit except an unsignalled fence:
+  HWRT sets, free lists, render context, sync block, PM buffers (rawtri's order), then 6.34 unmap of both texture-state
+  pages, 6.32 unreserve, unref of the two PMRs, all other buffers, heaps, memory context, disconnect; each call printed
+  (`CLEAN name g.f -> ok|ERROR`, `CLEANUP done, N errors`). 6.34 {reservation u64, page index u32, count u32} and 6.32
+  {reservation u64} are **[guess]** layouts (DDK bridge order; no vendor capture calls them): an ERROR on those two lines
+  alone is a bridge refusal, not a GPU event; it is not a stop by itself (written before any run).
+- **o2 vs o3, call by call** [meas, `SP/rawtex/runs`]: identical sequence and results up to the kick; the logs carry no
+  handles or sync values (all from fresh processes, same order). Differences: o3 has the 3 set records; o3's TA fence
+  792 us (o1/o2: 14 us) while its kick call took 1041 us against o2's 3096 us; then the empty target.
+- **What --set changes** [meas, code]: 14 words, of which 12 are same-value writes (image entry, sampler entry) and 2
+  are the coordinate floats at 0x8000376100 (DMA'd by the per-draw PDS block, `00376100 00000080 1000c003`). No page flag,
+  mapping or allocation changes; no cache operation in either run (rawtri/rawtex never clean caches: they rely on the
+  mapping attributes, as every passing run did). One ordering difference: the texture-state page writes happen after the
+  6.33 map in o3 (before it in o2), same values.
+- **Two explanations left**: (A) o2's uncleaned exit 1 s earlier left the firmware busy releasing its context
+  (TA fence 50x slower in o3 points to the geometry side, which the coordinates do not touch) [guess]; (B) something in
+  the --set path (post-map writes to the texture-state page, or the coordinate change itself) [guess; a wrong coordinate
+  alone should still give the clear colour].
+- **Run plan** (needs the coordinator's go; all dry-loaded with the new rawtex, CLEANUP 0 errors in dry runs):
+| # | Run | Expected | Separates |
+|---|---|---|---|
+| p1 | k02rep, new rawtex (with clean-up) | 93333845, CLEANUP lines printed | clean-up works on the phone |
+| p2 | k02rep again, straight after p1 | 93333845 | back-to-back runs after a clean exit |
+| p3 | own_same.set (same-value writes only, incl. coordinates) | 93333845 | --set path / post-map page writes (B) |
+| p4 | own_img.set | ff597050, b1d790c5 | coordinate change itself; if p1-p3 pass and p4 fails: B, coordinates |
+| p5 | own_clamp.set | ff5e5070, ff08d545 | sampler field (address mode) |
+| p6 | pmrep `--tol 1` | ff602010 | blended replay |
+| p7 | pm_own.set `--tol 1` | ffb04020 (B 0xaf/0xb0) | our texels under premultiplied blend |
+If p1 and p2 pass and p4 passes, o3 was explanation A.
