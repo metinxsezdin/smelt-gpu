@@ -65,3 +65,19 @@ intr1 runs only after ccown6 has finished and the phone lock is free.
 | f32 compare / select | any | cond bits 44/48/49, bit 45; select A=false, C=true | FLOW-NOTES 4, 8 |
 | sample (plain, bias, LOD, multi) | var / computed coord | compiler/src/sample.rs | SAMPLE-NOTES fit 17/17, held 8/8 |
 | sqrt, rsqrt, fwidth, dot, f16 ops | | not decoded | intr1 pictures only |
+
+## 7. Fields for output writes, fma, clamp/saturate and tile reads (2026-12-17, offline; tools/intr.py)
+The rules were frozen in commit 2cc79d7 before the blind dumps were read, then scored once: **blind 7/7**.
+`intr.py check` rebuilds all 338 groups of the intr1 fit programs (per-draw and per-pixel), 0 mismatches. Of these,
+168 are ALU groups built from named fields plus a captured residual (85 distinct residuals, not decoded); the other
+170 are templates or one-word groups. So the rebuild proves the fields, not the residual bits.
+
+| operation | fields | proof | open |
+|---|---|---|---|
+| BGRA8 c0 + RGBA16F c1 write | packed output: `8000c62a 801672aa`; first-word form bits 17-19 = rev3(offset) | measured in 7 runs (cap6/10/14, incl. held w03); offset [fit n=2, cap14 w13/w15] | the source register in the lod13 blur forms (`8013402a 80166a6a`, `0012442a 80010038 805762ea`, ...) |
+| fma / mul / add f32 and f16 | A 6,12,20; B 22,32,38+8*50; C 14,21,25+8*37; mul 7, add 13; f16 fma = the same group; a +0.0 channel becomes a mul; constant index C5 = 0.0625 (new) | fit h_fma; blind B_h_fma (3 fma + 1 mul, C {5,6,9}) | the f16 half select in the per-pixel form |
+| saturate | word 2 **bit 75** in a 3-word group whose result is used again; a clamp that goes straight to the unorm output is free (no bit) | fit 6/6 groups; blind B_sat 2/2, B_h_sat 1/1 | conflicts with ISA-FRAG 3.5, which reads bit 75 as "keep the f16 half" (b01 runs are unorm, so both readings fit those runs) |
+| clamp(x, lo, hi) | max group (17+44+53, +48) then min group (17+44+53) per component | fit 6/6 components; blind B_clamp 2+2 | |
+| tile read (first in program) | `802008ac` \| rev3(off)<<13 \| 0x400 for 2 words \| dest reg 1 = bit 12, reg 2 = bit 8; the format is not in the word | rebuilt cap6 9/9 and cap10 11/11 (fit), cap14 15/15 (held); dest proven by consumer C field (cap10 i05: 1; cap6 zz_i03, cap10 i03/i10: 2) | the second-read form (`8021466c`, `802477ec`, `8020836c`); dest above 2 |
+Dropped for now (coordinator order): sqrt/rsqrt (seen: one-word low 5 bits 0x1a, bits 17-18 = 01 sqrt step, 11
+rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f16 ops, and the batch proposal.
