@@ -2,8 +2,8 @@
 //! vertex fetch program, frag_block for the shared DMAs) and compared word for word with the HM1 capture (BASE =
 //! mkk03 base, vendor data in the scratchpad). Prints every word that differs and where layout_prog put it.
 use smelt_cmd::draws::{
-    frag_block, layout_prog, Binding, Dma, DrawExt, DrawIn, DrawProg, FragDma, Pipe, Programs, Src,
-    PDS,
+    frag_block, layout_prog_opt, Dma, DrawExt, DrawIn, DrawOpts, DrawProg, FragDma, Pipe, Programs,
+    Src, PDS,
 };
 use smelt_cmd::pds::{self, Attr, DmaProgram, VS_PRELOAD};
 use smelt_cmd::snap::Snapshot;
@@ -103,24 +103,36 @@ fn main() -> Result<(), String> {
         PDS + vs[4] as u64,
         &sh_block,
     );
-    // layout_prog with these operands
+    // layout_prog_opt with these operands (02d11ec): our vertex data and size word, no literals, no fragment block,
+    // shared block without DOUTU
+    let st = 0x80_0037_6100u64;
+    let consts = st - 0x100;
     let mut p = Programs::vendor32();
-    p.consts = 0x80_0037_6000;
+    p.consts = consts;
     p.pds_data = PDS + 0x1f000;
+    let r = 6u32; // highest fetched register + 1 (vertex.rs vdm_w23_inputs = 3)
+    let size = 8 + 8 * 1 + 4 * (2 - 1);
+    let opt = DrawOpts {
+        vs_data: Some((vdata.clone(), size, r.div_ceil(2))),
+        no_literals: true,
+        no_frag_block: true,
+        shared_no_doutu: true,
+    };
     let pipe = Pipe {
-        sh_code: vs[2],
-        vs_code: vs[22],
+        sh_code: 0x1db0,
+        vs_code: 0x1000_1da8,
         usc_vs: 0xe0_0024_9480,
-        usc_sh: 0xe0_0000_0000,
-        usc_frag: 0xe0_0000_0000,
+        usc_sh: 0,
+        usc_frag: 0,
         ed: 0xd1,
         blend: false,
-        fetch: true,
+        fetch: false,
         literals: [0; 4],
     };
+    // push and colour blocks: our pair reads no push constants; the capture's (captri's unused push data) are kept
     let draw = DrawIn {
-        push: [0; 7],
-        colour: [0; 4],
+        push: rd(consts, 7).unwrap().try_into().unwrap(),
+        colour: rd(consts + 0x20, 4).unwrap().try_into().unwrap(),
         count: 3,
         first: 0,
         index: None,
@@ -130,12 +142,8 @@ fn main() -> Result<(), String> {
     };
     let ext = DrawExt {
         pipe: 0,
-        bindings: vec![Binding {
-            stride: 32,
-            va: vb,
-            size: 0x60,
-        }],
-        new_push: false,
+        bindings: vec![],
+        new_push: true,
     };
     let prog = DrawProg {
         lits: vec![],
@@ -144,16 +152,14 @@ fn main() -> Result<(), String> {
         shared: Some(shared),
         vs_outputs: 8,
     };
-    let o = std::panic::catch_unwind(|| layout_prog(&[draw], &[ext], &[pipe], &p, &[Some(prog)]))
-        .map_err(|_| "layout_prog panicked")?;
-    let n = o.stream.len().min(40);
-    cmp("VDM stream (layout_prog)", STREAM, &o.stream[..n]);
+    let o = layout_prog_opt(&[draw], &[ext], &[pipe], &p, &[Some(prog)], &[opt]);
+    cmp("VDM stream (layout_prog_opt)", STREAM, &o.stream);
     println!(
-        "layout_prog: state0 {:x?} render {:#x} bg {:#x} eot {:#x} term {:#x} state_record {:08x?}",
+        "state0 {:x?} render {:#x} bg {:#x} eot {:#x} term {:#x} state_record {:08x?}",
         o.state0, o.render_off, o.bg_off, o.eot_off, o.term, o.state_record
     );
     for (va, w) in &o.objects {
-        cmp(&format!("object (layout_prog)"), *va, &w[..w.len().min(48)]);
+        cmp("object (layout_prog_opt)", *va, w);
     }
     Ok(())
 }
