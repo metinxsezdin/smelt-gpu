@@ -229,3 +229,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - 2026-12-18 00:42, under the user's yes for the `capintr` fit batch (vendor captures, captri12x, `$PVRSP/capintr`, predictions sha256 `4778d6f1…`). iOS 0.
   - i_dot, i_sqrt, i_sqrt16, i_deriv, i_deriv16: **PASS** (exact predicted colours). m16_o0: captri exited with signal 11 (exit 139) on the host
     side, no GPU fault reported; runcap stopped, m16_o2/m16_o6 not run. Blind runs not run. PHONE-STOP put back.
+- 2026-12-18 00:53, under the user's yes for the capintr `m16` re-run (`$PVRSP/capintr/jobs_m16.txt`, fixed captri sha256 `ef44ca69…`, predictions sha256 `4778d6f1…` checked). iOS 0, uptime 205389 s (no reboot).
+  - m16_o0, m16_o2, m16_o6: **PASS** 992/992 each (edge 32), exact predicted colours `ff203f60` / `ff203f9f` / `ff203fbf`. Blind runs not run. PHONE-STOP put back.

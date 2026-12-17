@@ -232,3 +232,9 @@ one-word product form; sqrt/rsqrt: channel of each 0x1a group and two extra 2-wo
 x/y direction bit, dFdx = dFdy = 0.25 in the capture). Lowering facts seen: the vendor shares one dot chain over
 dot2/dot3/dot4 prefixes; a float16_t() convert before dFdx/dFdy/fwidth leaves the program unchanged.
 Only change: the fragment dot refusal text. Census unchanged (25,329 compiles 18.7 %, 24,386 drawable 18.0 %).
+
+## 2026-12-18: m16 captures read, Op::LoadHalf still refused
+
+capintr m16_o0/o2/o6 PASS on hardware (pvr/INTR-NOTES.md 2026-12-18). The half uniform load is a 32-bit word load plus one
+extra group for the high half, but the load offset bits and the u16/f16 convert forms are not separable from these 3 captures,
+so no encoder was added (no guessing). cargo test 87 pass. Census unchanged: compiles 25,329 binds (18.7 %), drawable 24,386 (18.0 %).

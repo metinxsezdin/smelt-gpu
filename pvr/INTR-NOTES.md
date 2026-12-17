@@ -354,3 +354,19 @@ then, after the fit rules are written, the same with `$PVRSP/capintr/blind`.
 
 **Compiler: nothing new encoded.** Every op above needs a field that one capture cannot separate (dot: register field above 7 and the one-word product form; sqrt/rsqrt: which group is which channel and what the two 2-word 0x1a groups do; dFdx/dFdy: the direction bit). They stay refused (lower.rs refusal text for fragment dot now names capintr).
 **Next capture (proposal, not prepared):** sqrt vs rsqrt of the same lane in one channel each (other channels 1.0); dFdx(l.x) vs dFdy(l.x) with l.x != l.y slopes; dot2 of a.xy,b.xy alone, then a.zw,b.zw alone (register field above 7).
+
+## 2026-12-18: capintr m16_o0/o2/o6 scored and read (offline; all 3 PASS)
+
+**Prediction score (pred.txt `4778d6f1…`, scored once):** pixels 3/3 exact. Program: 1 partial, 2 miss.
+- half load: **partial.** The "32-bit load of the word + a half select" branch holds: o0 and o2 have the same load group
+  (`4223e84a 00001820 80400010`); o2 and o6 add one group `02868f23 00400800 80008400` (half select / move, meaning guess).
+  o6 differs from o2 only in the load group (`4247e84a 00220830`: word0 bits 18,21,22, word1 bits 4,12,17,21), so a byte offset 6 loads a different word,
+  but which of those 7 bits are offset and which are count/destination is not separable at n=1 (the ushort at byte 34 may share the load).
+- ushort load + u16->f32 + mul 2^-16: **miss.** No separate load or convert group visible; the per-draw program has 4 (o0) / 5 (o2, o6) groups total.
+- f32->f16->f32 of the varying: **miss.** No convert groups seen (the value 0.125 is exact in f16; likely folded or done in the shared groups, unknown).
+- Everything runs in the per-draw program (all inputs uniform); the per-pixel program is the same 4 groups in all three (output only).
+- o0 -> o2 also changes group 2 (`14f18178 25a60804` -> `14f18ff8 25b60800`, bits 7,9,10,11,34,52) and group 3 word 1 bit 24: the source of the
+  half convert moves, field not identified.
+
+**Compiler: nothing new encoded** (the offset field and the u16/f16 convert forms are not separable from 3 points; Op::LoadHalf stays refused).
+**Next capture (proposal):** half at byte 4 vs 0 with nothing else (blind xm16_o4 covers 4, but mixes a ushort at 18), and a ushort alone at 0/2/34.
