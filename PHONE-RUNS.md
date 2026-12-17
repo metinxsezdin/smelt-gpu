@@ -91,3 +91,6 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - After the 06:15 stop (rawtex o3, empty target, no hang) the user cleared the stop again for everything, including the corrected varying
   inputs SP/ccown6 v1-v6 (they pass ptrcheck.py). The old SP/ccown4 and ccown5 inputs must never run. Order: vendor captures, textured and
   blended draws, growing Metal triangle and multi-pipeline scenes, then ccown6 last. Every own input must pass ptrcheck.py where it applies.
+- After the 06:21 stop (memprobe wrap-loop, MemAvailable limit, no GPU job) the user cleared the stop and approved one more change: in tests
+  that send no GPU job, a measurement over its limit is noted and does NOT stop anything. Hang, GPU error or fault, wrong picture in our own
+  draws, reboot and iOS on still stop everything. Order as before; vendor captures first (cap18a, cap18, cap17, cap16, flt3, cap19).
