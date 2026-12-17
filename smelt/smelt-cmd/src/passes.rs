@@ -633,19 +633,70 @@ pub fn pr_pds_data(usc: u64) -> Block {
 /// RGBA16F colour 1 memoryless (dontCare/dontCare). `clear0` = BGRA8 clear word. Returns the full command set (with the
 /// partial-render program when `pr` is set) and the draws' objects (stream, push blocks, PDS area) from draws.rs.
 #[allow(clippy::too_many_arguments)]
+/// Live colour outputs of a pass: bit k is set when attachment k is stored, resolved (`resolved` bit k) or read by a
+/// later draw of the pass (`read_later` bit k, tile read). Any other output is dead: its attachment is dropped from
+/// the pass and the compiler drops the shader output (the mask is handed to it). Memoryless attachments are never
+/// stored. [meas M0 run1: all 5,708 variable_blur_downsample passes are one draw, one pipeline, c1 RGBA16F
+/// memoryless load/store dontCare, no resolve, so c1 is dead]
+pub fn live_outputs(atts: &[Attachment], resolved: u32, read_later: u32) -> u32 {
+    let mut m = 0;
+    for (k, a) in atts.iter().enumerate() {
+        let stored = a.store && !a.memoryless;
+        if stored || (resolved | read_later) >> k & 1 != 0 {
+            m |= 1 << k;
+        }
+    }
+    m
+}
+
+/// Keeps the live attachments only (in order); refuses a pass whose live outputs are not a prefix (k = 0..n), since
+/// renumbering outputs is the compiler's job, not done here.
+pub fn drop_dead(atts: &[Attachment], live: u32) -> Result<Vec<Attachment>, Error> {
+    let n = live.count_ones() as usize;
+    if live != (1u32 << n) - 1 {
+        return Err(refuse("live outputs are not c0..cn; renumbering not supported"));
+    }
+    Ok(atts[..n].to_vec())
+}
+
+/// The blur pass of pipeline 020335d65f (variable_blur_downsample): colour 0 BGRA8 clear/store, colour 1 RGBA16F
+/// memoryless dontCare. One draw per pass, so c1 is dead (`live_outputs` = 0b1): built as the plain single-target
+/// BGRA8 pass (cap19 single shape), and the fragment program must be compiled with output mask `BLUR_LIVE` (c0 only).
+pub const BLUR_LIVE: u32 = 0b1;
 pub fn blur_pass(d: &crate::Desc, geom: &[u32], sync: u32, clear0: u32, draws: &[crate::draws::DrawIn], ext: &[crate::draws::DrawExt],
     pipes: &[crate::draws::Pipe], dp: &crate::draws::Programs, usc_word: u32, progs: &[Option<crate::draws::DrawProg>],
     pr: Option<(u64, u64)>) -> Result<(crate::Built, crate::draws::DrawsOut), Error> {
-    let atts = [
+    let full = [
         Attachment { format: AttFormat::Bgra8, load: LoadOp::Clear, store: true, memoryless: false, clear: [clear0, 0] },
         Attachment { format: AttFormat::Rgba16f, load: LoadOp::DontCare, store: false, memoryless: true, clear: [0, 0] },
     ];
     if d.target.format != crate::Format::Bgra8 {
         return Err(refuse("blur pass: colour 0 is BGRA8 (Desc target format)"));
     }
+    if draws.len() != 1 {
+        return Err(refuse("blur pass: one draw per pass (M0); a later draw could read c1"));
+    }
+    let live = live_outputs(&full, 0, 0);
+    debug_assert_eq!(live, BLUR_LIVE);
+    let atts = drop_dead(&full, live)?;
     let pd = pass_draws(&atts, draws, ext, pipes, dp, usc_word, progs)?;
     let mut places = pd.places;
     places.pr = pr;
     let b = build_with_pass(d, geom, sync, &atts, &places, None)?;
     Ok((b, pd.draws))
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    #[test]
+    fn blur_c1_is_dead() {
+        let a = |store, memoryless| Attachment { format: AttFormat::Rgba16f, load: LoadOp::DontCare, store, memoryless, clear: [0, 0] };
+        let atts = [a(true, false), a(false, true)];
+        assert_eq!(live_outputs(&atts, 0, 0), 0b1);
+        assert_eq!(live_outputs(&atts, 0, 0b10), 0b11);
+        assert_eq!(live_outputs(&atts, 0b10, 0), 0b11);
+        assert_eq!(drop_dead(&atts, 0b1).unwrap().len(), 1);
+        assert!(drop_dead(&atts, 0b10).is_err());
+    }
 }
