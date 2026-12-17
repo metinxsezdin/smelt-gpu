@@ -94,3 +94,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - After the 06:21 stop (memprobe wrap-loop, MemAvailable limit, no GPU job) the user cleared the stop and approved one more change: in tests
   that send no GPU job, a measurement over its limit is noted and does NOT stop anything. Hang, GPU error or fault, wrong picture in our own
   draws, reboot and iOS on still stop everything. Order as before; vendor captures first (cap18a, cap18, cap17, cap16, flt3, cap19).
+- Take and release the phone only with `/Users/ecemnurerdem/idroid-build/phonelock.sh take NAME [minutes]` / `release NAME`. It refuses to
+  remove a lock of another owner and waits for running captures. Never call mkdir/rmdir on phone.lock directly (a lock was lost that way 06:51).
