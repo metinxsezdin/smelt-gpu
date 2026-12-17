@@ -328,3 +328,12 @@ linear RGBA16F, sizes other than 32x32, the image-state size fields for 8-byte p
 Batch 27 (`sh/gencap27.py`, SP/cap27, prepared, NOT run): 4 va runs with `captri19 half=1` (8-byte readback, halves
 compared with round-to-nearest-even of the float result): h1 clear 0.1,0.5,2.5,-1; h2 constant 1.5,-0.25,65504,0.333;
 h3 linear target; h4 src-over blend with an out-of-range second colour. `runcap.py --list`: 4 jobs, 0 problems.
+Batch 27 results (19:45, 3 of 4 ran; h1 refused by captri itself: `clear=1` takes no batch-4 option, so the clear-value
+encoding is still not seen):
+- Pictures right to the half ULP (MAXDIFF 0): h2 1.5,-0.25,65504,0.333 -> `3e00 b400 7bff 3554` (no clamping, max half
+  kept); h3 linear target accepted by the vendor, `3800 3400 3000 3c00`; h4 src-over blend with an out-of-range source,
+  992 pixels right (one rounding per draw result fits).
+- `rgba16f_target` scored blind on h2 and h4 (rule committed in f851902 before the run): 8/8.
+- Linear [fit h3]: no FBC entry, image state +0 `f80e029c`, +8 `0036f000`, +0xc `4007c080` (as RGBA8 linear), image
+  page(W*H*8), SPM at 0x8000371000; end-of-tile `2520019c 80000478 0400019c 80004480` (the linear rule). Now accepted at 32x32.
+- Still missing: clear value at colour 0 in half (h1 again, fixed option check), sizes other than 32x32.

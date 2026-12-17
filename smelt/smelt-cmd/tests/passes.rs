@@ -247,10 +247,10 @@ fn blur_shape_pds_blocks() {
 fn rgba16f_target_against_captures() {
     use smelt_cmd::passes::rgba16f_target;
     let Some(root) = std::env::var_os("SMELT_ATTACH_DATA").map(PathBuf::from) else { return };
-    let t = rgba16f_target(32, 32, false).unwrap();
-    assert!(rgba16f_target(32, 32, true).is_err() && rgba16f_target(64, 64, false).is_err());
+    
+    assert!(rgba16f_target(64, 64, false).is_err() && rgba16f_target(64, 64, true).is_err());
     let mut score = HashMap::new();
-    for cap in ["cap10", "cap14"] {
+    for cap in ["cap10", "cap14", "cap27"] {
         let dir = root.join(cap).join("out");
         let Ok(rd_dir) = std::fs::read_dir(&dir) else { continue };
         for e in rd_dir.filter_map(|e| e.ok()) {
@@ -258,10 +258,13 @@ fn rgba16f_target_against_captures() {
             let Some(n) = f.strip_suffix(".va.ta3d") else { continue };
             let Ok(out) = std::fs::read_to_string(dir.join(format!("{n}.out"))) else { continue };
             if !out.contains("fmt0=2 ") || !out.contains("size=32 ") { continue; }
+            let lin = out.contains("tiling=linear");
+            let t = rgba16f_target(32, 32, lin).unwrap();
             let m = load(&dir.join(&f));
             let single = out.contains("natt=1 ");
-            let set = if n == "w03_h1" { "fit" } else { "held" };
-            let mut ok = vec![rd(&m, 0xec_0000_0004, 1) == Some(vec![t.fbc_format]), rd(&m, 0xf0_4001_1000, 1) == Some(vec![t.image_state0])];
+            // cap27 ran after the rule was committed (f851902): a blind check
+            let set = if n == "w03_h1" || n == "h3_lin" { "fit" } else if cap == "cap27" { "blind" } else { "seen" };
+            let mut ok = vec![t.fbc_format.is_none() || rd(&m, 0xec_0000_0004, 1) == t.fbc_format.map(|v| vec![v]), rd(&m, 0xf0_4001_1000, 1) == Some(vec![t.image_state0])];
             if single {
                 ok.push(rd(&m, 0xf0_4001_0030, 1) == Some(vec![t.spm_state_10]));
                 // SPM buffer address = image + image size
