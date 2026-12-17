@@ -118,10 +118,16 @@ fn main() {
     let (mut dry, mut dir, mut format) = (false, PathBuf::from("."), 80u64);
     let (mut frag, mut entry, mut wid, mut hei) = (None, "cc1_move".to_string(), 32u64, 32u64);
     let dim = |n: &String| n.parse::<u64>().ok().filter(|n| (1..=4096).contains(n));
+    let mut save: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
             ("--dry", _) => dry = true,
+            ("--save", Some(f)) => {
+                // The texture's CPU copy as raw RGBA/BGRA rows (W*4 bytes each), for a picture on the Mac.
+                save = Some(PathBuf::from(f));
+                i += 1;
+            }
             ("--rgba8", _) => format = 70,
             ("--dir", Some(d)) => {
                 dir = PathBuf::from(d);
@@ -247,6 +253,11 @@ fn main() {
     let (colour, clear) = (d.target.pixel(d.draws[0].colour), d.target.pixel(d.clear));
     let mut texel = vec![0u8; (wid * hei * 4) as usize];
     p.read_pixels(&tex, &mut texel, (wid * 4) as usize);
+    if let Some(f) = &save {
+        if let Err(e) = std::fs::write(f, &texel) {
+            eprintln!("--save {}: {e}", f.display());
+        }
+    }
     let (mut ok, mut bad, mut edge, mut copy_bad) = (0, 0, 0, 0);
     // Rows are printed up to 128 wide; wider pictures print every row's run lengths ('.'/'#' counts).
     for y in 0..hei as usize {
