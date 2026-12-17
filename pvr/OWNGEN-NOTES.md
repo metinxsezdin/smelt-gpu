@@ -157,3 +157,24 @@ descriptor 0x1d980, the eor -> end (`p_eor.patch`, can hang the 3D stage), buffe
   batch or a decision to keep them as templates.
 - Buffer 0/2: who starts the stubs (section 3 guess) is not tested by the split inputs; a tri.cmd variant (the 0x20
   words moved to 0x80) would, but changes command words, so it is not in the plan.
+
+## 6. Phone results (2026-12-17, standing approval, `rawtri --kick c3965a21 0 --nocopy`, logs `SP/mkown/runs`)
+
+iOS off (libikernel 0) before each run; uptime never went back; fence status 1, fault address 0x0, device status 1 in all 4.
+
+| Run | Input | TA / 3D fence | N | Hash | Result |
+|---|---|---|---|---|---|
+| 1 | ctl_own | 16 us / 9 us | 184 | 9f7f0d65 | PASS (as w3) |
+| 2 | s0_2080 | 368 us / 15 us | 184 | 9f7f0d65 | PASS |
+| 3 | s0_20 | 21 us / 22 us | 0 | bcc31dc5 | render wrote nothing, fast |
+| 3b | s0_80 (plan: after N = 0 at 3) | **67336 us** / 18 us | 0 | bcc31dc5 | **TA fence > 5 ms: STOP** |
+
+Runs 4-9 (s2_000, s02_min80, r_both, r_0/r_60, lin22, lin) were not run: the 5 ms stop rule ended the session.
+The control was not re-run after the slow fence (stop rule takes precedence). The linear target without the copy is untested.
+
+**[meas]** The halt stub at buffer 0 +0x100 is not needed (s0_2080 passes). Each stub alone is not enough: both +0x20 and
++0x80 are needed. Zeroing +0x20 (s0_80) stalls the **TA** stage ~67 ms, like the zeroed buffer-14 stub (u14, 57.7 ms);
+zeroing +0x80 (s0_20) costs only the pixels, with fast fences.
+**[inf]** +0x20 is used on the geometry (TA) side, +0x80 on the 3D/pixel side; this contradicts the "one stub serves this
+render" reading of section 3. Buffer 2: no run reached it (open). Next, if approved: control first, then s2_000 and
+s02_min with +0x20 and +0x80 kept (s0_2080 as the buffer-0 base), then lin22/lin.
