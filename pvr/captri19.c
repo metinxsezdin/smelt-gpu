@@ -1,6 +1,8 @@
 // captri19 (= captri4 of 4531c2a, used by batches 14-24, + pipes / many draws) = captri2 (unchanged when no batch-10 option is given) plus batch-10 options (sh/gencap10.py, ATTACH-NOTES):
 //   half     1: RGBA16F colour 0 check (fmt0=rgba16f natt=1): reads 8 bytes per pixel and compares the four halves with
 //            the expectation from float arithmetic, rounded to nearest-even half; tol = allowed half ULPs. No clamping.
+//   fpre     r,g,b,a (half=1, ldmask=1, natt=1): known contents first. A clear-only render pass with these values runs in
+//            its own submit ("SUBMIT prefill"), then the load pass starts from them (initial layout colour attachment)
 //   fcol / fcol2 / fclr   r,g,b,a floats (any value, e.g. 1.5,-0.25): colour of draw 1 / draw 2 / clear of colour 0
 //            (default: colour/colour2 bytes / 255, and the usual clear 0,0,0x40/255,1)
 //   fmt0     format of colour attachment 0: rgba16f or r32f (rgba8/bgra8 still with format=); readatt=0 needs a 4-byte format
@@ -120,7 +122,7 @@ static float LODBIAS = 0, MAXLOD = 0; static char SWZ[5] = "";
 static uint32_t TEX2 = 0, T2W = 2, T2H = 2, T2COL = 0xff20c040u, UPROW = 0, WMASK = 0xf, NATT = 1, AFMT[4] = {0, 0, 0, 0}, TRANSIENT = 0;
 static uint32_t READATT = 0, INATT = 0, INATTK = 0, EXPECT1 = 0, HAVE_EXPECT1 = 0;
 static uint32_t HALF = 0, HAVE_FCOL = 0, HAVE_FCOL2 = 0, HAVE_FCLR = 0;
-static float FCOL[4], FCOL2[4], FCLR[4];
+static float FCOL[4], FCOL2[4], FCLR[4], FPRE[4]; static uint32_t HAVE_FPRE = 0;
 static int fquad(const char *e, float *o) { return sscanf(e, "%f,%f,%f,%f", &o[0], &o[1], &o[2], &o[3]) == 4; }
 static uint16_t f2h(float f) { // round to nearest even, IEEE half; overflow to inf, NaN kept
   uint32_t x; memcpy(&x, &f, 4); uint32_t sgn = x >> 16 & 0x8000, e = x >> 23 & 0xff, m = x & 0x7fffff;
@@ -277,6 +279,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "half")) HALF = v;
     else if (!strcmp(o, "fcol")) { if (!fquad(e, FCOL)) { printf("bad fcol\n"); return 2; } HAVE_FCOL = 1; }
     else if (!strcmp(o, "fcol2")) { if (!fquad(e, FCOL2)) { printf("bad fcol2\n"); return 2; } HAVE_FCOL2 = 1; }
+    else if (!strcmp(o, "fpre")) { if (!fquad(e, FPRE)) { printf("bad fpre\n"); return 2; } HAVE_FPRE = 1; }
     else if (!strcmp(o, "fclr")) { if (!fquad(e, FCLR)) { printf("bad fclr\n"); return 2; } HAVE_FCLR = 1; }
     else if (!strcmp(o, "trmask")) TRM = v; else if (!strcmp(o, "ldmask")) LDM = v; else if (!strcmp(o, "dcmask")) DCM = v; else if (!strcmp(o, "stmask")) STM = v;
     else if (!strcmp(o, "transient")) TRANSIENT = v; else if (!strcmp(o, "readatt")) READATT = v;
@@ -286,6 +289,7 @@ int main(int argc, char **argv) {
   }
   if (POS > 3 || W < 1 || W > 4096 || H < 1 || H > 4096 || TRIS < 1 || TRIS > 1000 || STORAGE > 1 || MUTABLE > 1 || HOST > 1) { printf("bad option value\n"); return 2; }
   if (HALF && (FMT0 != 2 || NATT != 1 || READATT || NOCHECK || DRAWS > 2 || VRATE || CHECKTEX)) { printf("half=1 needs fmt0=rgba16f natt=1, no nocheck/tex/vrate, at most 2 draws\n"); return 2; }
+  if (HAVE_FPRE && (!HALF || !(LDM & 1) || NATT != 1 || CLEARONLY || DEPTH)) { printf("fpre needs half=1 ldmask=1 natt=1, no clear=1\n"); return 2; }
   if (HOST && !LINEAR) { printf("host=1 needs tiling=linear\n"); return 2; }
   if (!HAVE_SC) { SCW = W; SCH = H; } else { if (!SCW) SCW = W - SCX; if (!SCH) SCH = H - SCY; }
   if (!VSTRIDE) VSTRIDE = VATTR2 == 1 ? (VOFF + 16 > 4 * VCOMP ? VOFF + 16 : 4 * VCOMP) : VOFF + 4 * VCOMP;
@@ -320,8 +324,8 @@ int main(int argc, char **argv) {
     printf(" vcomp=%u vstride=%u voff=%u vloc=%u vattr2=%u vrate=%u pc3=%u\n", VCOMP, VSTRIDE, VOFF, VLOC, VATTR2, VRATE, PC3);
     printf("CONFIG6 swz=%s minf=%u magf=%u addru=%u addrv=%u border=%u unnorm=%u mipmode=%u lodbias=%g maxlod=%g aniso=%u tex2=%u tex2=%ux%u texcol2=0x%08x uprow=%u wmask=0x%x natt=%u attfmts=%u,%u transient=%u readatt=%u inatt=%u inattk=%u expect1=%s0x%08x\n",
       SWZ[0] ? SWZ : "rgba", MINF, MAGF, ADDRU, ADDRV, BORDER, UNNORM, MIPMODE, LODBIAS, MAXLOD, ANISO, TEX2, T2W, T2H, T2COL, UPROW, WMASK, NATT, AFMT[1], AFMT[2], TRANSIENT, READATT, INATT, INATTK, HAVE_EXPECT1 ? "" : "(none)", EXPECT1);
-    if (HALF || HAVE_FCOL || HAVE_FCOL2 || HAVE_FCLR) printf("CONFIG19 half=%u fcol=%g,%g,%g,%g fcol2=%g,%g,%g,%g fclr=%g,%g,%g,%g\n", HALF, FCOL[0], FCOL[1], FCOL[2], FCOL[3],
-      FCOL2[0], FCOL2[1], FCOL2[2], FCOL2[3], FCLR[0], FCLR[1], FCLR[2], FCLR[3]);
+    if (HALF || HAVE_FCOL || HAVE_FCOL2 || HAVE_FCLR) printf("CONFIG19 half=%u fcol=%g,%g,%g,%g fcol2=%g,%g,%g,%g fclr=%g,%g,%g,%g fpre=%u\n", HALF, FCOL[0], FCOL[1], FCOL[2], FCOL[3],
+      FCOL2[0], FCOL2[1], FCOL2[2], FCOL2[3], FCLR[0], FCLR[1], FCLR[2], FCLR[3], HAVE_FPRE);
     printf("CONFIG10 fmt0=%u trmask=0x%x ldmask=0x%x dcmask=0x%x stmask=0x%x afmt=%u,%u,%u inattk2=%u nocheck=%u\n", FMT0, TRM, LDM, DCM, STM, AFMT[0], AFMT[1], AFMT[2], INATTK2, NOCHECK);
   }
 
@@ -498,7 +502,13 @@ int main(int argc, char **argv) {
      VK_DEPENDENCY_BY_REGION_BIT}};
   VkRenderPassCreateInfo rpc = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = NATT + DEPTH, .pAttachments = at,
     .subpassCount = 1, .pSubpasses = &sp, .dependencyCount = 1 + INATT, .pDependencies = dep};
-  VkRenderPass rp; CK(vkCreateRenderPass(d, &rpc, 0, &rp));
+  VkRenderPass rp, rp0 = 0;
+  if (HAVE_FPRE) { // the prefill pass: same attachment, CLEAR, stored, left in colour-attachment layout for the load pass
+    VkAttachmentDescription a0 = at[0]; a0.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; a0.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkRenderPassCreateInfo r0 = rpc; r0.pAttachments = &a0; r0.attachmentCount = 1; r0.dependencyCount = 0; CK(vkCreateRenderPass(d, &r0, 0, &rp0));
+    at[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  }
+  CK(vkCreateRenderPass(d, &rpc, 0, &rp));
   VkFramebufferCreateInfo fbc = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = NATT + DEPTH, .pAttachments = view,
     .width = W, .height = H, .layers = 1};
   VkFramebuffer fb; CK(vkCreateFramebuffer(d, &fbc, 0, &fb));
@@ -633,6 +643,16 @@ int main(int argc, char **argv) {
     si.pCommandBuffers = &cb[0];
   }
 
+  if (HAVE_FPRE) {
+    VkCommandBuffer pb; VkCommandBufferAllocateInfo pai = cai; pai.commandBufferCount = 1; CK(vkAllocateCommandBuffers(d, &pai, &pb));
+    VkClearValue pv; for (int i = 0; i < 4; i++) pv.color.float32[i] = FPRE[i];
+    VkRenderPassBeginInfo pbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp0, .framebuffer = fb, .renderArea = {{0, 0}, {W, H}}, .clearValueCount = 1, .pClearValues = &pv};
+    vkBeginCommandBuffer(pb, &bg); vkCmdBeginRenderPass(pb, &pbi, VK_SUBPASS_CONTENTS_INLINE); vkCmdEndRenderPass(pb); CK(vkEndCommandBuffer(pb));
+    if (!fe) CK(vkCreateFence(d, &fci, 0, &fe));
+    si.pCommandBuffers = &pb; printf("SUBMIT prefill\n"); fflush(stdout);
+    CK(vkQueueSubmit(q, 1, &si, fe)); CK(vkWaitForFences(d, 1, &fe, VK_TRUE, 2000000000ull)); CK(vkResetFences(d, 1, &fe));
+    si.pCommandBuffers = &cb[0];
+  }
   // Submit 1: the render pass alone.
   VkClearValue cv[4];
   for (uint32_t i = 0; i < NATT; i++) { cv[i].color.float32[0] = 0; cv[i].color.float32[1] = 0; cv[i].color.float32[2] = 0x40 / 255.0f; cv[i].color.float32[3] = 1; }
@@ -699,7 +719,7 @@ int main(int argc, char **argv) {
 
   if (HALF) { // RGBA16F colour 0: four halves per pixel, layered expectation in float, one rounding per draw result
     const uint16_t *hp = bp[1]; uint32_t ok = 0, bad = 0, skip = 0, inside = 0, worst = 0;
-    float cl[4]; for (int i = 0; i < 4; i++) cl[i] = cv[0].color.float32[i];
+    float cl[4]; for (int i = 0; i < 4; i++) cl[i] = HAVE_FPRE ? FPRE[i] : cv[0].color.float32[i]; // loaded contents or clear
     for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
       float e[4]; for (int i = 0; i < 4; i++) e[i] = h2f(f2h(cl[i])); int edge = 0, cov = 0;
       int insc = x >= SCX && x < SCX + SCW && y >= SCY && y < SCY + SCH;

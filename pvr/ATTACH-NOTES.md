@@ -343,7 +343,8 @@ encoding is still not seen):
 - Option rules are now checked on the Mac before a batch is listed: `pvr/sh/optcheck.sh BATCH captri19_mac`
   (captri19 built for the Mac, `CAPTRI_PARSE_ONLY=1` stops before the first Vulkan call).
 Batch 28 scored (ran 20:20 by the coordinator's run, 4/4 pictures right; plan.txt predictions frozen in 57003cc):
-- Per run, the 4 predicted state words: s1 390x102 3/4, s2 92x20 3/4, s3 832x1792 4/4, s4 4/4 (13/16). The two misses are
+- Per run, the 4 predicted state words: s1 390x102 3/4, s2 92x20 3/4, s3 832x1792 4/4, s4 4/4 (14/16; an earlier
+  report said 13/16, which was a counting error). The two misses are
   image state +0: I predicted the 32x32 word, but bits 27-31 carry (W-1) & 31, the RGBA8 size field (0x28.., 0xd8..);
   the format bits 0x0e0299 were right. The SPM address (so image size incl. the doubled FBC header guess) right 4/4;
   832x1792 confirms the header 0x10000 = padded*8/256. Partial-render words fit size.rs with size page(Wp*Hp*8) 4/4.
@@ -351,4 +352,6 @@ Batch 28 scored (ran 20:20 by the coordinator's run, 4/4 pictures right; plan.tx
   0xda0001d684/784/884 words `00030002`, are the same at every size.
 - FBC entry 0 +0 adds 8 (390x102), 1 (92x20), 0x100 (832x1792) to the image VA >> 8: fits padded bytes >> 16 (min 1),
   not size.rs fbc_units (0x10 at 390x102). Open for desc.rs.
+- Load path: only proven that a pass with LOAD set up draws correctly. s1/s3 (and cap27) draw over every pixel, so
+  loaded contents were never seen to survive; no earlier RGBA16F capture checked them (all NOCHECK). **Open** (cap29 l1).
 - `rgba16f_target` now accepts RGBA16F_SIZES (optimal 32x32, 390x102, 92x20, 832x1792; linear 32x32): 24/24 fit.
