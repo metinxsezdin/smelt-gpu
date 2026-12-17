@@ -9,14 +9,20 @@ use smelt_shaderc::ir::{Input, Op, Stage};
 use smelt_shaderc::{isel, lower, passes, varying, vertex};
 use std::collections::BTreeMap;
 
+/// -> (stage, every refusal found: lowering's instruction refusals, then selection's first)
 fn run(blob: &[u8], entry: &str, consts: BTreeMap<u32, ConstValue>) -> Result<String, (String, String)> {
     let bc = lower::bitcode_of(blob, entry).map_err(|e| ("?".into(), format!("air: {e}")))?;
     let mut m = Meter::new(&Budget::default());
     let d = metal2vulkan_air::decode(bc, &mut m).map_err(|e| ("?".into(), format!("air decode: {e:?}")))?;
     let r = SpecRequest { entry: entry.to_owned(), constants: consts, ..Default::default() };
     let e = metal2vulkan_air::specialize(d, &r, &mut m).map_err(|e| ("?".into(), format!("air specialize: {e:?}")))?;
-    let f = lower::lower(&e).map_err(|e| ("?".into(), e.to_string()))?;
+    let (f, coll) = lower::lower_collect(&e);
+    let f = f.map_err(|e| ("?".into(), e.to_string()))?;
     let st = format!("{:?}", f.stage).to_lowercase();
+    if !coll.is_empty() {
+        // further refusals behind these are not meaningful (placeholders): report the lowering list only
+        return Err((st, coll.join(" ;; ")));
+    }
     let f = passes::optimise(&f).map_err(|e| (st.clone(), e.to_string()))?;
     let res = match f.stage {
         Stage::Vertex => {

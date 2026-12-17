@@ -312,6 +312,19 @@ fn key(k: &[u8]) -> String {
 
 /// Lower a canonicalized entry point.
 pub fn lower(e: &Entry) -> Result<Func, Error> {
+    lower_inner(e, None)
+}
+
+/// Census mode: lower as far as possible, collecting every instruction-level refusal (each refused instruction's
+/// result becomes an undefined f32 so lowering continues). The Func is only for counting further refusals; it is not
+/// a correct program when the list is not empty.
+pub fn lower_collect(e: &Entry) -> (Result<Func, Error>, Vec<String>) {
+    let mut v = vec![];
+    let r = lower_inner(e, Some(&mut v));
+    (r, v)
+}
+
+fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func, Error> {
     let m = &e.module;
     let func = m.func(e.func).ok_or_else(|| Error::Invalid("entry function missing".into()))?;
     let body = func.body.as_ref().ok_or_else(|| Error::Invalid("entry has no body".into()))?;
@@ -321,18 +334,10 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
         AStage::Kernel { .. } => Stage::Kernel,
         ref s => return Err(unsup(format!("stage {s:?}"))),
     };
-    // Straight-line chains of blocks (each ends in an unconditional `br` to the next block in layout order, as the
-    // specialiser leaves after folding constant branches) are lowered as one block; phis then have one incoming value.
-    // Anything else is control flow and is refused.
-    {
-        let ids: Vec<_> = body.blocks.iter().map(|(id, _)| id).collect();
-        for (k, (_, b)) in body.blocks.iter().enumerate().take(ids.len().saturating_sub(1)) {
-            let last = body.insts.iter().rfind(|(id, _)| *id >= b.start && *id < b.end).map(|(_, i)| &i.kind);
-            if !matches!(last, Some(InstKind::Br { dest, .. }) if *dest == ids[k + 1]) {
-                return Err(unsup(format!("control flow: {} basic blocks that are not one straight chain (branches are not supported yet)", ids.len())));
-            }
-        }
-    }
+    // Control flow: the blocks are walked from the entry along the branches taken. Branch conditions must fold to
+    // constants (function constants specialised, SCCP'd by metal2vulkan-air, then our fold); blocks never reached are
+    // not lowered; a phi takes the value of the edge walked. A branch on a computed value, a loop or `unreachable` on
+    // the path is refused by name.
     let name = String::from_utf8_lossy(m.symbols().get(func.name).unwrap_or(b"?")).into_owned();
     let mut cx = Cx { m, f: Func { name, stage, insts: vec![] }, vals: HashMap::new(), consts: HashMap::new(), half_vals: Default::default() };
     let Type::Function { params, .. } = cx.ty(func.ty).clone() else {
@@ -417,8 +422,47 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
         outs.insert(ob.field, o);
     }
 
-    for (id, inst) in body.insts.iter() {
+    let nblocks = body.blocks.iter().count();
+    let mut cur = body.blocks.iter().next().map(|(id, _)| id).ok_or_else(|| Error::Invalid("no blocks".into()))?;
+    let mut pred = None;
+    let mut seen = std::collections::HashSet::new();
+    'walk: loop {
+        if !seen.insert(cur) {
+            return Err(unsup(format!("control flow: a loop ({nblocks} basic blocks)")));
+        }
+        let blk = body.blocks.get(cur).ok_or_else(|| Error::Invalid("branch to a missing block".into()))?;
+        let (bs, be) = (blk.start, blk.end);
+    for (id, inst) in body.insts.iter().filter(|(id, _)| *id >= bs && *id < be) {
         let text = || metal2vulkan_air::ir::print::print_inst(m, id, inst);
+        let branch = |cx: &mut Cx, c: Value| -> Result<Option<u32>, Error> {
+            let v = cx.val(c)?;
+            let g = crate::passes::fold(&cx.f);
+            Ok(match &g.insts[v as usize].op {
+                Op::Const(k) => k[0],
+                _ => None,
+            })
+        };
+        match &inst.kind {
+            InstKind::Br { dest, .. } => {
+                pred = Some(cur);
+                cur = *dest;
+                continue 'walk;
+            }
+            InstKind::CondBr { c, t, f, .. } => {
+                let k = branch(&mut cx, *c)?.ok_or_else(|| unsup(format!("control flow: a branch on a computed condition ({nblocks} basic blocks)")))?;
+                pred = Some(cur);
+                cur = if k & 1 == 1 { *t } else { *f };
+                continue 'walk;
+            }
+            InstKind::Switch { v, default, cases, .. } => {
+                let k = branch(&mut cx, *v)?.ok_or_else(|| unsup(format!("control flow: a switch on a computed value ({nblocks} basic blocks)")))?;
+                pred = Some(cur);
+                cur = cases.iter().find(|(x, _)| *x as u32 == k).map_or(*default, |(_, b)| *b);
+                continue 'walk;
+            }
+            InstKind::Unreachable => return Err(unsup("control flow: `unreachable` on the path taken")),
+            _ => {}
+        }
         let r = (|| -> Result<Option<LV>, Error> {
             Ok(Some(match &inst.kind {
                 InstKind::BinOp { op: ABin::FRem, .. } => return Err(unsup("frem")),
@@ -577,9 +621,10 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                     return Ok(None);
                 }
                 InstKind::Ret(None) => return Ok(None),
-                // a link of the straight chain checked above
-                InstKind::Br { .. } => return Ok(None),
-                InstKind::Phi { incoming, .. } if incoming.len() == 1 => cx.lv(incoming[0].0)?,
+                InstKind::Phi { incoming, .. } => {
+                    let v = incoming.iter().find(|(_, b)| Some(*b) == pred).ok_or_else(|| unsup("phi without an incoming value for the edge taken"))?.0;
+                    cx.lv(v)?
+                }
                 InstKind::Ret(Some(v)) => {
                     let parts: Vec<(u32, Option<LV>)> = match cx.lv(*v)? {
                         LV::Agg(a) => a.into_iter().enumerate().map(|(i, x)| (i as u32, x)).collect(),
@@ -644,9 +689,20 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                 cx.vals.insert(Value::Inst(id), lv);
             }
             Ok(None) => {}
+            Err(Error::Unsupported(s)) if collect.is_some() && !matches!(inst.kind, InstKind::Ret(_)) => {
+                collect.as_mut().unwrap().push(s);
+                let ty = cx.our_ty(inst.ty).unwrap_or(Ty::scalar(Scalar::F32));
+                let u = cx.f.push(ty, Op::Const(vec![None; ty.lanes.max(1) as usize]));
+                cx.vals.insert(Value::Inst(id), LV::Val(u));
+            }
             Err(Error::Unsupported(s)) => return Err(Error::Unsupported(format!("{s}: `{}`", text()))),
             Err(e) => return Err(e),
         }
+        if matches!(inst.kind, InstKind::Ret(_)) {
+            break 'walk;
+        }
+    }
+    return Err(Error::Invalid("block without a terminator".into()));
     }
     Ok(cx.f)
 }

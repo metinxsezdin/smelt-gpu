@@ -215,3 +215,16 @@ fn vary_run_list_out() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(Path::new(&dir).join("vary.json"), format!("{{{}}}\n", out.join(",\n"))).unwrap();
 }
+
+/// Control flow after specialisation: a constant branch, a phi and a dead block lower to the plain move (k20 words);
+/// a branch on a computed value is refused by name (if-conversion not done yet).
+#[test]
+fn constant_branches_folded() {
+    let a = varying::select_pixel(&compile("p_cfg_const").unwrap()).unwrap();
+    let b = varying::select_pixel(&compile("p_mov_np").unwrap()).unwrap();
+    assert_eq!(a.words, b.words);
+    match compile("p_cfg_dyn") {
+        Err(Error::Unsupported(s)) => assert!(s.contains("control flow: a branch on a computed condition"), "{s}"),
+        other => panic!("{other:?}"),
+    }
+}

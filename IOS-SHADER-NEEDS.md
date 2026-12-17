@@ -177,3 +177,45 @@ If solved (a pipeline counts once none of its refusals is left):
 | fragment: no library blob (source or unknown library) | 0 | 0.0 | 130621 | 96.4 |
 | vertex: no library blob (source or unknown library) | 0 | 0.0 | 132498 | 97.8 |
 | vertex: other | 0 | 0.0 | 134374 | 99.2 |
+
+### Census after control-flow folding (lower.rs walks the branches taken; compiler after 5ee784b)
+Constant-condition branches, unreachable blocks and phis are resolved while lowering (the path walk). Every function
+that was refused for control flow before (210 fragment and 11 vertex functions, 88-102 blocks) now lowers as one
+path except those that branch on a computed value (1.4 %% of binds, refused by name). Lowering now collects every
+instruction-level refusal of a function (census mode), so "any refusal" counts all lowering refusals; a selection
+refusal is counted only when lowering had none. Still bind-weighted, attributes still taken as float4.
+
+binds counted: 135490 over 302 specialised pipeline states (0 binds with an unresolved pipeline not counted)
+accepted (both functions): 0 binds = 0.0 %, 0 of 302 pipeline states
+
+| refusal category | binds (first refusal) | % | binds (any refusal) | % |
+|---|---|---|---|---|
+| vertex: matrix from R0-R3 (position input) | 104827 | 77.4 | 104827 | 77.4 |
+| fragment: texture sampling | 0 | 0.0 | 92333 | 68.1 |
+| vertex: 16/8-bit integers | 26461 | 19.5 | 26461 | 19.5 |
+| fragment: colour attachment input (in-place read) | 0 | 0.0 | 19783 | 14.6 |
+| fragment: unsupported intrinsic call | 0 | 0.0 | 12392 | 9.1 |
+| fragment: other | 0 | 0.0 | 6450 | 4.8 |
+| fragment: control flow (branches) | 0 | 0.0 | 1959 | 1.4 |
+| fragment: no library blob (source or unknown library) | 0 | 0.0 | 1877 | 1.4 |
+| vertex: no library blob (source or unknown library) | 1877 | 1.4 | 1877 | 1.4 |
+| vertex: other | 1876 | 1.4 | 1876 | 1.4 |
+| fragment: point coordinate input | 0 | 0.0 | 449 | 0.3 |
+| vertex: depth / point-size output | 449 | 0.3 | 449 | 0.3 |
+| fragment: extra colour outputs | 0 | 0.0 | 177 | 0.1 |
+| fragment: depth / point-size output | 0 | 0.0 | 84 | 0.1 |
+
+If solved (a pipeline counts once none of its refusals is left):
+
+| category solved | alone: binds accepted | % | cumulative (this and all above) | % |
+|---|---|---|---|---|
+| vertex: matrix from R0-R3 (position input) | 0 | 0.0 | 0 | 0.0 |
+| fragment: texture sampling | 0 | 0.0 | 89855 | 66.3 |
+| vertex: 16/8-bit integers | 0 | 0.0 | 90457 | 66.8 |
+| fragment: colour attachment input (in-place read) | 0 | 0.0 | 110240 | 81.4 |
+| fragment: unsupported intrinsic call | 0 | 0.0 | 122618 | 90.5 |
+| fragment: other | 0 | 0.0 | 129068 | 95.3 |
+| fragment: control flow (branches) | 0 | 0.0 | 131027 | 96.7 |
+| fragment: no library blob (source or unknown library) | 0 | 0.0 | 131027 | 96.7 |
+| vertex: no library blob (source or unknown library) | 0 | 0.0 | 132904 | 98.1 |
+| vertex: other | 0 | 0.0 | 134780 | 99.5 |

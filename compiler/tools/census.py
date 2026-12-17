@@ -59,7 +59,7 @@ def main():
     cache = {}
 
     def one(spec, stage):
-        if not spec or spec[0] in ('?', 'source'): return None, '%s: no library blob (source or unknown library)' % stage, ''
+        if not spec or spec[0] in ('?', 'source'): return False, ['%s: no library blob (source or unknown library)' % stage], ''
         if spec not in cache:
             blob = os.path.join(a.run_dir, 'blobs', spec[0])
             cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
@@ -67,19 +67,20 @@ def main():
             if out.startswith('ACCEPT'): cache[spec] = (True, None, '')
             else:
                 parts = out.split(' ', 2) + ['', '']
-                cache[spec] = (False, category(stage, parts[2]), parts[2])
+                cats = sorted({category(stage, x) for x in parts[2].split(' ;; ')}, key=lambda c: parts[2].find(c))
+                cache[spec] = (False, cats, parts[2])
         return cache[spec]
 
     total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []
     for (v, f, cols), n in uses.items():
         rv, rf = one(v, 'vertex'), one(f, 'fragment')
-        reasons = [x[1] for x in (rv, rf) if not x[0]]
+        reasons = [c for x in (rv, rf) if not x[0] for c in x[1]]
         per.append((n, reasons))
         if not reasons: acc += n
         else: first[reasons[0]] += n
         for r in set(reasons): allr[r] += n
     if a.raw:
-        for spec, (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else cat + ' | ' + raw)
+        for spec, (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
         return
     w = print
     w('binds counted: %d over %d specialised pipeline states (%d binds with an unresolved pipeline not counted)' % (total, len(uses), sum(unresolved.values())))
