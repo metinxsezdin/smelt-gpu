@@ -317,13 +317,14 @@ fn constant_branches_folded() {
     let a = varying::select_pixel(&compile("p_cfg_const").unwrap()).unwrap();
     let b = varying::select_pixel(&compile("p_mov_np").unwrap()).unwrap();
     assert_eq!(a.words, b.words);
-    match compile("p_cfg_dyn") {
-        Err(Error::Unsupported(s)) => assert!(
-            s.contains("control flow: a branch on a computed condition"),
-            "{s}"
-        ),
-        other => panic!("{other:?}"),
-    }
+    // a branch on a computed condition with empty arms: if-converted to one select per lane
+    let d = compile("p_cfg_dyn").unwrap();
+    let sel = d
+        .insts
+        .iter()
+        .filter(|i| matches!(i.op, smelt_shaderc::ir::Op::Select(..)))
+        .count();
+    assert_eq!(sel, 4);
 }
 
 /// The path walk against the source semantics: the same shader with K = 0, 1, 2, 3, 7 takes five different paths
@@ -713,4 +714,36 @@ fn in_place_read_first_only() {
         }
     })
     .contains("two attachments"));
+}
+
+/// Small branches on computed conditions whose arms only compute become selects (diamond and triangle), exact.
+#[test]
+fn small_branches_become_selects() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::Output;
+    let g = passes::optimise(&compile("p_if").unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    for (x, y) in [
+        (0.75f32, -0.25f32),
+        (0.25, 0.5),
+        (0.5, -0.0),
+        (f32::NAN, f32::NAN),
+        (1e30, -1e-40),
+    ] {
+        let mut env = Env::default();
+        env.buffers
+            .insert(0, [x, y, 0.0, 0.0].map(f32::to_bits).to_vec());
+        let r = run(&g, &env, None).unwrap();
+        let wr = if x > 0.5 { x * 2.0 } else { x * 0.5 };
+        let ws = if y < 0.0 { -y } else { y };
+        assert_eq!(
+            r.outputs[&(Output::Color { target: 0 }, 0)],
+            wr.to_bits(),
+            "{x}"
+        );
+        assert_eq!(
+            r.outputs[&(Output::Color { target: 0 }, 1)],
+            ws.to_bits(),
+            "{y}"
+        );
+    }
 }

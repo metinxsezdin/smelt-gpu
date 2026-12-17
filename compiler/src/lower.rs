@@ -742,6 +742,14 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         .ok_or_else(|| Error::Invalid("no blocks".into()))?;
     let mut pred = None;
     let mut seen = std::collections::HashSet::new();
+    // If-conversion of one small branch on a computed condition (see `if_arms`): (condition, join block, the block
+    // each edge into the join comes from (true, false), the second arm still to walk).
+    let mut ifc: Option<(
+        V,
+        metal2vulkan_air::ir::BlockId,
+        [metal2vulkan_air::ir::BlockId; 2],
+        Option<metal2vulkan_air::ir::BlockId>,
+    )> = None;
     'walk: loop {
         if !seen.insert(cur) {
             return Err(unsup(format!(
@@ -767,17 +775,44 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
             };
             match &inst.kind {
                 InstKind::Br { dest, .. } => {
+                    if let Some((_, join, _, next)) = ifc.as_mut() {
+                        if *dest == *join {
+                            if let Some(n) = next.take() {
+                                cur = n;
+                                continue 'walk;
+                            }
+                        } else if cur == *join {
+                            ifc = None;
+                        }
+                    }
                     pred = Some(cur);
                     cur = *dest;
                     continue 'walk;
                 }
                 InstKind::CondBr { c, t, f, .. } => {
-                    let Some(k) = branch(&mut cx, *c)? else {
+                    if ifc.as_ref().is_some_and(|x| x.1 == cur) {
+                        ifc = None;
+                    }
+                    let k = branch(&mut cx, *c)?;
+                    if k.is_none() && ifc.is_none() {
+                        if let Some((join, preds, first, second)) = if_arms(m, body, cur, *t, *f)? {
+                            let cv = cx.val(*c)?;
+                            if cx.f.ty(cv).lanes == 1 && !cx.depends_on_undef(cv) {
+                                ifc = Some((cv, join, preds, second));
+                                cur = first;
+                                continue 'walk;
+                            }
+                        }
+                    }
+                    let Some(k) = k else {
                         let v = cx.val(*c)?;
                         let msg = if cx.depends_on_undef(v) {
                             "control flow: a branch on a value refused above".to_string()
                         } else {
-                            format!("control flow: a branch on a computed condition ({nblocks} basic blocks)")
+                            format!(
+                                "control flow: a branch on a computed condition ({nblocks} basic blocks; {})",
+                                arm_kind(body, *t, *f)
+                            )
                         };
                         if let Some(col) = collect.as_mut() {
                             col.push(msg);
@@ -1192,6 +1227,27 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         return Ok(None);
                     }
                     InstKind::Ret(None) => return Ok(None),
+                    InstKind::Phi { incoming, .. } if ifc.as_ref().is_some_and(|x| x.1 == cur) => {
+                        let (c, _, [pt, pf], _) = ifc.clone().unwrap();
+                        let get = |b| {
+                            incoming
+                                .iter()
+                                .find(|(_, x)| *x == b)
+                                .map(|x| x.0)
+                                .ok_or_else(|| {
+                                    unsup("phi without an incoming value for an if-converted edge")
+                                })
+                        };
+                        let (vt, vf) = (get(pt)?, get(pf)?);
+                        let ty = cx.our_ty(inst.ty)?;
+                        let (a, b) = match (cx.lv(vt)?, cx.lv(vf)?) {
+                            (LV::Val(a), LV::Val(b)) => (a, b),
+                            _ => {
+                                return Err(unsup("control flow: if-converted phi of an aggregate"))
+                            }
+                        };
+                        LV::Val(cx.f.push(ty, Op::Select(c, a, b)))
+                    }
                     InstKind::Phi { incoming, .. } => {
                         let v = incoming
                             .iter()
@@ -1733,4 +1789,123 @@ fn half_to_f32_bits(h: u16) -> u32 {
         _ => (e + 112) << 23 | m << 13,
     };
     s << 31 | mag
+}
+
+/// A branch on a computed condition that can become selects exactly: each arm is at most one block that only
+/// computes (no memory access, no call but pure math/convert/pack/bool-reduce intrinsics, no integer division, no
+/// phi) and goes straight to the join. Returns (join, the block each edge into the join comes from (true, false),
+/// the first block to walk, the second arm), None when the shape differs (the branch is then refused as before).
+#[allow(clippy::type_complexity)]
+fn if_arms(
+    m: &metal2vulkan_air::ir::Module,
+    body: &metal2vulkan_air::ir::Body,
+    cur: metal2vulkan_air::ir::BlockId,
+    t: metal2vulkan_air::ir::BlockId,
+    f: metal2vulkan_air::ir::BlockId,
+) -> Result<
+    Option<(
+        metal2vulkan_air::ir::BlockId,
+        [metal2vulkan_air::ir::BlockId; 2],
+        metal2vulkan_air::ir::BlockId,
+        Option<metal2vulkan_air::ir::BlockId>,
+    )>,
+    Error,
+> {
+    use metal2vulkan_air::ir::{BinOp as ABin, Callee, InstKind};
+    let _ = m;
+    // (pure, the block it branches to unconditionally)
+    let arm = |b: metal2vulkan_air::ir::BlockId| -> Option<(bool, metal2vulkan_air::ir::BlockId)> {
+        let blk = body.blocks.get(b)?;
+        let mut pure = true;
+        let mut next = None;
+        for (_, inst) in body
+            .insts
+            .iter()
+            .filter(|(id, _)| *id >= blk.start && *id < blk.end)
+        {
+            match &inst.kind {
+                InstKind::Br { dest, .. } => next = Some(*dest),
+                InstKind::BinOp {
+                    op: ABin::UDiv | ABin::SDiv | ABin::URem | ABin::SRem,
+                    ..
+                } => pure = false,
+                InstKind::BinOp { .. }
+                | InstKind::FNeg { .. }
+                | InstKind::Cast { .. }
+                | InstKind::ICmp { .. }
+                | InstKind::FCmp { .. }
+                | InstKind::Select { .. }
+                | InstKind::Freeze(_)
+                | InstKind::ExtractElement { .. }
+                | InstKind::InsertElement { .. }
+                | InstKind::ShuffleVector { .. } => {}
+                InstKind::Call(c) => {
+                    use metal2vulkan_air::intrinsics::AirIntrinsic as A;
+                    if !matches!(
+                        &c.callee,
+                        Callee::Air {
+                            op: A::Math(_) | A::Convert(_) | A::Pack(_) | A::BoolReduce(_),
+                            ..
+                        }
+                    ) {
+                        pure = false
+                    }
+                }
+                _ => pure = false,
+            }
+        }
+        Some((pure, next?))
+    };
+    let at = arm(t);
+    let af = arm(f);
+    Ok(match (at, af) {
+        // diamond
+        (Some((true, jt)), Some((true, jf))) if jt == jf && jt != t && jt != f => {
+            Some((jt, [t, f], t, Some(f)))
+        }
+        // triangles: one arm, the other edge goes straight to the join
+        (Some((true, j)), _) if j == f => Some((f, [t, cur], t, None)),
+        (_, Some((true, j))) if j == t => Some((t, [cur, f], f, None)),
+        _ => None,
+    })
+}
+
+/// Why a branch was not if-converted, by what its two target blocks hold (census grouping).
+fn arm_kind(
+    body: &metal2vulkan_air::ir::Body,
+    t: metal2vulkan_air::ir::BlockId,
+    f: metal2vulkan_air::ir::BlockId,
+) -> &'static str {
+    use metal2vulkan_air::intrinsics::AirIntrinsic as A;
+    use metal2vulkan_air::ir::{Callee, InstKind};
+    let mut k = "arms larger than one block or nested";
+    for b in [t, f] {
+        let Some(blk) = body.blocks.get(b) else {
+            continue;
+        };
+        for (_, inst) in body
+            .insts
+            .iter()
+            .filter(|(id, _)| *id >= blk.start && *id < blk.end)
+        {
+            match &inst.kind {
+                InstKind::Call(c) => match &c.callee {
+                    Callee::Air {
+                        op: A::Texture(_), ..
+                    } => return "arm with a texture sample",
+                    Callee::Air {
+                        op: A::Fragment(_), ..
+                    } => return "arm with discard",
+                    Callee::Air {
+                        op: A::Math(_) | A::Convert(_) | A::Pack(_) | A::BoolReduce(_),
+                        ..
+                    } => {}
+                    _ => k = "arm with another call",
+                },
+                InstKind::Load { .. } | InstKind::Store { .. } => k = "arm with memory access",
+                _ => {}
+            }
+        }
+    }
+    k
 }
