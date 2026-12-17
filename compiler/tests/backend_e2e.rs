@@ -1030,3 +1030,69 @@ fn general_and_old_fragment_paths_agree() {
     eprintln!("general and old path agree on {both} programs; general only: {general_only}");
     assert!(both > 0);
 }
+
+/// t_unfused through the general back end (b22 stays refused): the words' simulation equals the IR interpreter bit for bit in
+/// f32 (before unorm8) on many inputs. t_unfused (x * 0.5 + 0.25): the multiply by 0.5 is exact for normal x, so a
+/// fused and an unfused result can differ only where x * 0.5 is inexact (subnormal x); those inputs are included.
+#[test]
+fn general_path_matches_interpreter_on_t_unfused() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::Output;
+    use smelt_shaderc::isel::{select_fragment_prog, simulate_words_f32, FragTarget};
+    let mut xs: Vec<f32> = vec![
+        0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 0.3, 1e-3, 255.5, 1e30, -1e30,
+    ];
+    xs.extend([1u32, 3, 5, 0x7f_ffff, 0x0040_0001, 0x8000_0001, 0x8000_0003].map(f32::from_bits)); // subnormal
+    let mut r = 0x1234_5678u32;
+    for _ in 0..400 {
+        r ^= r << 13;
+        r ^= r >> 17;
+        r ^= r << 5;
+        let x = f32::from_bits(r);
+        if x.is_finite() {
+            xs.push(x);
+        }
+    }
+    assert!(select_fragment_prog(
+        &compile("frag", "b22").unwrap(),
+        FragTarget {
+            ao: 1,
+            max_words: 64
+        }
+    )
+    .is_err());
+    for name in ["t_unfused"] {
+        let f = compile("frag", name).unwrap();
+        let p = select_fragment_prog(
+            &f,
+            FragTarget {
+                ao: 1,
+                max_words: 64,
+            },
+        )
+        .unwrap();
+        assert!(
+            p.general && p.literals.is_empty(),
+            "{name}: general path, no literals"
+        );
+        let (mut n, mut fused_differs) = (0, 0);
+        for w in xs.windows(4) {
+            let c = [w[0], w[1], w[2], w[3]];
+            let mut env = Env::default();
+            env.buffers.insert(0, c.map(f32::to_bits).to_vec());
+            let want = run(&f, &env, None).unwrap();
+            let mut sh = [0f32; 8];
+            sh[1..5].copy_from_slice(&c);
+            let got = simulate_words_f32(&p.ops, &sh).unwrap();
+            for ch in 0..4u8 {
+                let e = want.outputs[&(Output::Color { target: 0 }, ch)];
+                assert_eq!(got[ch as usize], e, "{name} {c:?} channel {ch}");
+                if name == "t_unfused" && c[ch as usize].mul_add(0.5, 0.25).to_bits() != e {
+                    fused_differs += 1;
+                }
+            }
+            n += 1;
+        }
+        eprintln!("{name}: {n} inputs equal; fused would differ on {fused_differs} channels");
+    }
+}

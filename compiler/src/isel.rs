@@ -858,9 +858,8 @@ pub fn simulate(ops: &[MachineOp], sh: &[f32; 8], model: TempModel) -> Option<u3
     Some(px)
 }
 
-/// The pixel of a general back-end fragment program (all `MachineOp::Word`), or the named reason it cannot be
-/// predicted.
-pub fn simulate_words(ops: &[MachineOp], sh: &[f32; 8]) -> Result<u32, String> {
+/// The f32 bits of the four pixel channels a general back-end program computes, before the unorm8 conversion.
+pub fn simulate_words_f32(ops: &[MachineOp], sh: &[f32; 8]) -> Result<[u32; 4], String> {
     let words = ops
         .iter()
         .map(|m| match m {
@@ -880,10 +879,20 @@ pub fn simulate_words(ops: &[MachineOp], sh: &[f32; 8]) -> Result<u32, String> {
         &words,
         &mut st,
     )?;
-    let mut px = 0u32;
+    let mut out = [0u32; 4];
     for (ch, b) in st.bytes.iter().enumerate() {
-        let b = b.ok_or_else(|| format!("pixel byte {ch} not written"))?;
-        let u = unorm8_alu(f32::from_bits(b))
+        out[ch] = b.ok_or_else(|| format!("pixel byte {ch} not written"))?;
+    }
+    Ok(out)
+}
+
+/// The pixel of a general back-end fragment program (all `MachineOp::Word`), or the named reason it cannot be
+/// predicted.
+pub fn simulate_words(ops: &[MachineOp], sh: &[f32; 8]) -> Result<u32, String> {
+    let bytes = simulate_words_f32(ops, sh)?;
+    let mut px = 0u32;
+    for (ch, b) in bytes.iter().enumerate() {
+        let u = unorm8_alu(f32::from_bits(*b))
             .ok_or_else(|| format!("pixel byte {ch}: unorm8 of {b:08x} not measured"))?;
         px |= (u as u32) << (8 * ch);
     }

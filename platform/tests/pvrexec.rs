@@ -491,7 +491,7 @@ fn refusals_are_named_and_send_nothing() {
         ("Target", Pass { side: 1000, ..Default::default() }), // linear 1000x1000: size never captured
         ("Translate", Pass { viewport: Some([0.0, 0.0, 16.0, 16.0, 0.0, 1.0]), ..Default::default() }),
         ("Shader", Pass { frag: "b22", ..Default::default() }), // dot: needs the splat convert, refused by the compiler
-        ("Shader", Pass { frag: "t_unfused", ..Default::default() }), // c*k1+k2 without fma: needs a temporary, refused
+        ("Shader", Pass { frag: "t_negtemp", ..Default::default() }), // lone negate: never captured, refused
         ("Region", Pass { side: 32, format: RGBA8, ..Default::default() }), // region below is too small
     ];
     for (want, pass) in cases {
@@ -532,9 +532,18 @@ fn fragment_is_compiled_from_air_and_put_in_the_job() {
     assert_eq!((w1.len(), b1), (FRAG_MIN_WORDS, 0), "a move: the 15-word slot, uniforms from buffer 0");
     let (w5, _, _, _) = compile_fragment(&air("cc5_quarter"), "cc5_quarter").expect("cc5_quarter compiles");
     assert_eq!(w5.len(), 17, "c * 0.25: 17 words (CCRUN-NOTES run 1)");
-    for n in ["b22", "t_unfused"] {
+    for n in ["b22", "t_negtemp"] {
         assert!(compile_fragment(&air(n), n).is_err(), "{n} is refused");
     }
+    // c*0.5+0.25: the general back end (fma, exact here: the product by 0.5 never rounds the sum differently; checked
+    // against the IR interpreter in compiler/tests/backend_e2e.rs), and the pixel is predicted.
+    let (_, _, _, ops) = compile_fragment(&air("t_unfused"), "t_unfused").expect("t_unfused compiles");
+    let mut sh = [0f32; 8];
+    sh[1..5].copy_from_slice(&[0.2, 0.4, 0.6, 0.8]);
+    let want = [0.2f32, 0.4, 0.6, 0.8].iter().enumerate().fold(0u32, |p, (i, &c)| p | (((c * 0.5 + 0.25) * 255.0).round() as u32) << (8 * i));
+    use smelt_shaderc::isel::{simulate, TempModel};
+    assert_eq!(simulate(&ops, &sh, TempModel::F32), Some(want));
+    assert_eq!(simulate(&ops, &sh, TempModel::PerOpF16), Some(want));
     assert!(compile_fragment(&air("cc1_move"), "no_such_entry").is_err());
 
     let Some(dir) = data_dir() else {
