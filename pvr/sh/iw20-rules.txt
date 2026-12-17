@@ -1,0 +1,11 @@
+iw20 rules frozen after the fit part (11/11 PASS), before the blind part. Checks on the vertex groups of each blind run.
+Fit forms: and r32,r32 0089b278 a5861804; or 5de9b278 a5861805; xor 5de9b278 20061805 9a008040; add r32,r32 00824cf0 81b02020;
+shl by register 49819ff8 a5921001, shr by register 14e18ff8 a5963840 (after an and-3 group 02939278 a5961988);
+float -> uint: folded into float ALU (049007ed 80400008), no integer group; 16-bit UBO loads: no unpack in USC, the u16
+loads of s0.y and s1.y give identical programs (the shared DMA delivers the half), f16 load 04909fad 80404008.
+  xw_and: a 2-word group, low byte 78, word 1 >> 16 == a586.
+  xw_xor: a 3-word group with word 2 == 9a008040.
+  xw_or: a 2-word group with (word 1 >> 8) == a58618.
+  xw_shr: a group with low byte f8 and word 1 >> 16 == a596.
+  xw_f2u: a 2-word group with low byte ed and word 1 == 80400008.
+  xw_ld16h: the vertex program equals w_ld16h's word for word.
