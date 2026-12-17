@@ -211,3 +211,11 @@ DOUTI issues and the uniform DMA (offset, words). Rules: TARGET4-NOTES I1 (start
 - Phone inputs: `pvr/tools/mkvary.py` (extends mkown.py --linear) from `SMELT_VARY_OUT=DIR cargo test --offline --test
   pixel_e2e vary_run_list_out`; `mkvary.py --compare` checks the whole state of the cap7 pairs k20/k24/k27 against the
   captures: 38/38 objects identical. Six runs written to SP/ccown4, not run.
+
+## Varying run list on the GPU (SP/ccown4, 2026-12-17, platexec agent)
+Control `mkown/lin` PASS (hash fff157c5, TA 426 us, 3D fast). **v1_mv_sm: stop.** TA fence 426 us, 3D fence
+**57968 us** (hang range), fence status 1, fault address 0, device status 1, uptime fine; `RENDER colour target words
+changed: 0 of 2048` (the render wrote nothing), hash bcc31dc5. `mkvary.py --check`: 0 of 1024 (this rawtri prints no
+TGT lines with `--nocopy`, so the check could not have passed anyway; the picture is judged by the zero-words line).
+v2, v3, v6, v4, v5 not run; PHONE-STOP created. Log: SP/platexec/runs2/c_v1_mv_sm.txt. Note: `mkvary.py --check`
+exits 0 even on FAIL.

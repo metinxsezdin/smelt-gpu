@@ -279,3 +279,15 @@ understood: right for 32x32 and 100x36, unknown elsewhere; (b) CPU cache attribu
 vendor's 0x...33 host-visible flags): a stale read would show 0 or old pixels, not a wrong render; the TDM copy
 distinguishes the two; (c) 0xf000010000 (vendor 0x1833, never captured, ours zero) worked for FBC but is untested
 for linear; (d) a wrong state +0xc stride would show as sheared rows, easy to see at 32x32.
+
+## 7. Linear targets of other sizes (cap12, 2026-12-17, 9 vendor captures, all pictures right)
+captri `tiling=linear` log mode, SP/cap12 (jobs.txt, pred.txt written first, out/). Sizes 64x64, 128x128, 256x32,
+32x256, 96x48, 64x32, 1080x2410, and 200x120, 48x80 (meant as held out; read together with the rest, so not blind).
+- **Prediction P1 (+0xc = (tx-1) << 5) was wrong.** USC 0xe000249400 +0xc low byte, all 11 linear sizes (with s08,
+  s13): **0x80004400 | rev4(k & 15) << 3, k = image pages - 1** = the SPM buffer's page offset from 0x8000370000
+  [fit, 11/11]. 64x64 0x60, 64x32 0x40, 128 0x78, 256x32 and 32x256 0x70, 96x48 0x10, 1080x2410 0x58. Meaning unknown.
+- Everything else of mksize.py --linear is right for 64x64 and 64x32 (311296/311296 words). Still wrong elsewhere:
+  +4 for 6 tiles is 0x80000408 (tiles rounded up to 8?); +0/+8 for 16+ tiles differ from the FBC table (128: +8
+  6520019c; 28 tiles: +0 2000019c; 2584 tiles: 0800019c/44e0019c); sides of 256: TDM stream one page higher (TDM +0x18,
+  PDS da0003f000 +0x80); 1080x2410: TA +0x10 / 3D +0x90 = 0376c000 and the TDM stream move.
+- smelt-cmd now accepts linear targets of 1, 2, 4 or 8 tiles with sides below 256.
