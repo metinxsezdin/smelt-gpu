@@ -12,8 +12,20 @@ publish = false
 [dependencies]
 reims-vgpu-vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-vulkan" }
 parking_lot = "0.12"
+# A library's name for the executor: SHA-256 of its bytes (cmd.rs `library_hash`).
+sha2 = { version = "0.11", default-features = false }
+# Core's public entry (`ApiPlatform`, `GraphicsDevice::with_platform`): `api` feature, src/api.rs.
+reims-vgpu = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu", default-features = false, optional = true }
+
+[features]
+default = ["api"]
+api = ["dep:reims-vgpu"]
 
 [dev-dependencies]
+# The test guest's wire messages (tests/guest_rings.rs).
+reims-vgpu = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu", default-features = false, features = ["testkit"] }
+reims-vgpu-graphics = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-graphics" }
+zerocopy = { version = "0.8", features = ["derive"] }
 reims-vgpu-vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-vulkan", features = ["testkit"] }
 
 # The same working copy of metal2vulkan reims-vgpu itself patches in (its Cargo.toml).

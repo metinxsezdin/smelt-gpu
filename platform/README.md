@@ -3,8 +3,15 @@
 `PvrPlatform` implements reims-vgpu core's `Platform` trait
 (`reims_vgpu_vulkan::core::platform::Platform`) for Smelt. It sits beside `RtPlatform`, which is the Vulkan
 implementation. So far it is only CPU-side objects. Command buffers record into our own `CommandList`, and
-`commit` hands that list to an `Executor`. The one executor today, `RecordingExecutor`, only records. The
-real executor will come from smelt-cmd: USC/PDS programs, then TA/3D/CDM kicks through smelt-kmd.
+`commit` hands that list, with the objects it names (`Refs`), to an `Executor`. Two executors exist, and
+both fail every commit honestly (no GPU): `RecordingExecutor` only records; `TranslateExecutor`
+(`src/translate.rs`) describes the list for smelt-cmd/smelt-compute and returns the precise list of what
+today's builders lack. The real executor will come from smelt-cmd: USC/PDS programs, then TA/3D/CDM kicks
+through smelt-kmd.
+
+`PvrPlatform` also implements reims-vgpu's `ApiPlatform` (`src/api.rs`, cargo feature `api`, on by
+default), so core's real decoder runs on it through `GraphicsDevice::with_platform`
+(`tests/guest_rings.rs`).
 
 Offline build. Keep the target directory out of the iDroid tree:
 
@@ -13,9 +20,14 @@ Offline build. Keep the target directory out of the iDroid tree:
 
 - `.cargo/config.toml` sets `RVG_COMMITTED_METALLIBS=1`. With it, reims-vgpu-vulkan's build script takes its
   committed metallibs, so the build needs no Xcode Metal toolchain.
-- `Cargo.lock` is a copy of reims-vgpu's, so the build resolves offline.
-- Every path into iDroid is set in `Cargo.toml` and nowhere else: the reims-vgpu-vulkan dependency, plus the
-  same `[patch]` to `work/src/metal2vulkan` that reims-vgpu itself uses.
+- `Cargo.lock` is a copy of reims-vgpu's whole lock file, so the build resolves offline. Re-copy it from
+  `work/src/reims-vgpu/Cargo.lock` if a new dependency fails offline: a pruned copy made cargo try to fetch
+  metal2vulkan from git.
+- Every path into iDroid is set in `Cargo.toml` and nowhere else: reims-vgpu-vulkan, reims-vgpu (with
+  `default-features = false`, so no SDL) and reims-vgpu-graphics (tests: the wire structs), plus the same
+  `[patch]` to `work/src/metal2vulkan` that reims-vgpu itself uses.
+- Tests: 6 (3 + 1 in `tests/metaltri.rs`, 2 in `tests/guest_rings.rs`). The first build of reims-vgpu takes
+  about 90 s; the target directory is about 6 GB (set `CARGO_INCREMENTAL=0` to keep it there).
 
 ## Structure
 
@@ -25,9 +37,12 @@ Offline build. Keep the target directory out of the iDroid tree:
 | `src/objects.rs` | One `Arc` node per object (`PvrDevice`, `PvrBuffer`, `PvrTexture`, …), with identity by `ObjId`. |
 | `src/impls.rs` | Every object trait and every method: 245 methods in total. Generated once from the trait files, then the M4 methods were filled by hand. |
 | `src/m4.rs` | The bodies of the M4 methods: buffers, textures, `replaceRegion`, pipelines, the pass, encoding, commit. |
-| `src/cmd.rs` | `Cmd`, `CommandList`, the `Executor` trait, and `RecordingExecutor`. |
+| `src/cmd.rs` | `Cmd`, `CommandList`, `Refs` (the objects a list names), `library_hash` (SHA-256 of a library's bytes), the `Executor` trait, and `RecordingExecutor`. |
+| `src/api.rs` | `ApiPlatform`: `process` (one process-wide platform over a `RecordingExecutor`), `metal_device` (= `open_device`), `read_pixels` (the texture's CPU copy). Everything else keeps reims-vgpu's defaults. |
+| `src/translate.rs` | `TranslateExecutor`, `FrameDesc` (passes: target, load/store, clear and its ABGR word, draws with their functions by library hash + name and the bytes of their bound buffers; readbacks; dispatches) and `Missing`, the gaps against today's builders. |
 | `src/caps.rs` | What the device says about itself. |
-| `tests/metaltri.rs` | metaltri's host call sequence, run on `PvrPlatform`; the test checks the recorded list. |
+| `tests/metaltri.rs` | metaltri's host call sequence, run on `PvrPlatform` through the trait; the test checks the recorded list. Also the CPU shared events. |
+| `tests/guest_rings.rs` | metaltri's first pass as wire messages, through core's real decoder (`GraphicsDevice::with_platform`) on `PvrPlatform`, with a minimal stand-in for the guest's control ring and one queue ring. Checks the committed list, then runs the same frame into `TranslateExecutor`. |
 
 ### What "unsupported" means
 
@@ -57,7 +72,7 @@ travel in one wire message, `RGFX_CMD_COMMAND_BUFFER`, and are replayed at commi
 | `newRenderPipelineState` x4 | `new_render_pipeline_state_full({vertex, fragment, colors[0]=BGRA8(80)})` | yes |
 | `newComputePipelineState` | `new_compute_pipeline_state_full({function: triple_plus_one})` | yes |
 | `newTextureWithDescriptor` x5 | `Platform::texture_descriptor(TextureDesc{BGRA8, 64x64 or 16x16, usage 5 or 1, Private or Shared})` -> `GpuDevice::new_texture` (via the default `new_texture_or_cause`) | yes |
-| `newBufferWith{Bytes,Length}` (Shared) | `GpuDevice::new_buffer(BufferDesc{length, [ResourceOptions], contents})` (via `new_buffer_or_cause`). The guest may send shared buffers as over-pages / host-memory buffers instead; that is unconfirmed. | yes (`new_buffer_over_host_memory`: later) |
+| `newBufferWith{Bytes,Length}` (Shared) | The guest bundle places Shared buffers in a region block granted to its context and sends `BUFFER_OVER_HOST_MEMORY`. Core (`managed.rs` `buffer_over_block`) calls `GpuDevice::new_buffer(BufferDesc{no_copy: true, contents: the region span, deallocator})`, then `gpu_address`. | yes: a no-copy buffer over the lent span (`Bytes::Lent`); the deallocator runs at the drop. `new_buffer_over_host_memory` too. A pinned GPU address: unsupported (no GPU VA allocator yet). |
 | `[queue commandBuffer]` | at commit: `CommandQueue::command_buffer` | yes |
 | render pass | `new_render_pass_descriptor`, `set_pass`, `set_color_attachment(0, {tex, load 2 Clear, store 1 Store, clear (0,0,1,1)})` | yes |
 | render encoder | `CommandBuffer::render_encoder(pass)`, then `RenderEncoder::encode`: `SetRenderPipelineState`, `SetVertexBuffer{0,0}`, `SetFragmentBuffer{0,0}`, `DrawPrimitives{3,0,3}`, `EndEncoding` | yes |
@@ -66,7 +81,26 @@ travel in one wire message, `RGFX_CMD_COMMAND_BUFFER`, and are replayed at commi
 | `commit` | `add_submission_handler`, `add_completion_seen_handler`, `CommandBuffer::commit`. `part`/`commit_part` are used only when core splits a buffer. | yes (`part`: later) |
 | `waitUntilCompleted`, `status`, `contents` | no platform call. The status reaches the guest through the completion handler's `CompletedInfo`. | yes |
 | `replaceRegion` (16x16, bpr 64) | `Texture::replace_region` | yes |
-| shared events (core's lane and signals) | `new_shared_event`, `CommandBuffer::encode_signal` | **later.** These answer nil or an error. They are the first thing to check once the decoder runs on us. |
+| shared events | `new_shared_event` (twice at device start), `new_event` (once) | yes, on the CPU: value, `setSignaledValue`, `waitUntilSignaledValue` (polled), `notifyListener` (run on a thread of its own once the value is reached). `CommandBuffer::encode_signal`/`encode_wait`: not called by this frame; still unsupported. |
+
+### What core really calls (measured, `tests/guest_rings.rs`)
+
+`seen_calls()` counts every call that got a plain default answer (nil, false, 0, refused) or an
+"unsupported" raise. For device start plus metaltri's first pass through the real decoder:
+
+| method | count | answer now |
+|---|---|---|
+| `new_shared_event`, `new_event` | 2, 1 | implemented (CPU), see above |
+| `gpu_resource_id` | 17 | 0: no GPU resource ids yet |
+| `gpu_address` (buffers) | 3 | 0: no GPU VA for guest buffers yet |
+| `heapBufferSizeAndAlignWithLength:options:` | 1 | unsupported (no heaps) |
+| `memory_heaps_total`, `own_memory_budget` | 1, 1 | 0: not measured |
+| `resource_index`, `unique_identifier` | 1, 1 | 0 |
+| `takes_private_render_state`, `makes_opencl_mode_pipelines`, `support_indirect_command_buffers`, `threadgroup_size_matches_tile_size` | 1 each | false |
+| `imageblock_sample_length`, `max_total_threads_per_threadgroup` | 1, 1 | 0 |
+
+No over-pages buffer (`BUFFER_OVER_PAGES`) is needed: that path needs a guest memory map, which a test
+device without one does not take. `part`/`commit_part` were not called.
 
 Count: about 40 of the 245 methods are on M4's path. All of them are implemented. A few cheap neighbours are
 also implemented, such as the texture-descriptor setters and the texture getters. Everything else is
@@ -97,14 +131,29 @@ Each claim grows only once a test on the phone shows it.
 
 - **Implementing the trait from outside the workspace: no blocker.** Every trait, value and associated type
   is `pub`. Nothing is sealed.
-- **Running core's real decoder on `PvrPlatform`: blocked.** `GraphicsDecoder` sits in a private module
-  (`reims-vgpu` `mod graphics` -> `mod decode`). The only public entry point is
-  `GraphicsDevice::with_platform`, which needs `P: ApiPlatform` and guest-ring emulation. Because of that,
-  `tests/metaltri.rs` drives the trait directly, in the traced order. The smallest upstream change is a
-  `pub use graphics::decode::GraphicsDecoder;` behind reims-vgpu's `testkit` feature. A test could then feed
-  recorded `RGFX_*` messages from a real metaltri run.
-- **gpu-host also needs `ApiPlatform` (reims-vgpu).** It is public. Its required methods are `process`,
-  `metal_device` and `read_pixels`; the rest have defaults. That is the next step after this skeleton.
+- **Running core's real decoder on `PvrPlatform`: done, no upstream patch.** `ApiPlatform` is public, and
+  `GraphicsDevice::with_platform`, `region_base` and `mmio_write` are enough for a test guest. core's own test
+  guest (`graphics/tests.rs`: `Guest`, `QueueRing`, the message builders) is `#[cfg(test)]` inside the private
+  `graphics` module and written against `super::*`, so it cannot be used by path; `tests/guest_rings.rs`
+  restates the smallest part of it over the public wire structs. A `testkit`-gated public test guest in
+  reims-vgpu would remove that copy; it is not needed now, so `platform/upstream/` has no patch.
+- **What metaltri's first frame still lacks, in order** (`TranslateExecutor`'s list for it, `Missing`):
+  1. USC code for `tri_vertex_buffer` and `tri_fragment_buffer` from their AIR (compiler).
+  2. Our own render PDS programs (vertex, shared, fragment, per-render, background); smelt-cmd takes the
+     vendor's from tri.cmd.
+  3. Vertex fetch from a bound buffer (`setVertexBuffer` index 0): outside smelt-cmd's model (r09).
+  4. A fragment uniform read from a bound buffer (`setFragmentBuffer` index 0): smelt-cmd only DMAs its own
+     colour word.
+  5. Guest memory import: the three Shared buffers are the guest's region pages; smelt-kmd only allocates its
+     own PMRs.
+  6. The readback into the guest's buffer: smelt-cmd's 137.4 copy writes its own linear buffer at the vendor
+     layout's address.
+  7. Submission: this crate does not link smelt-kmd yet (kicks, fence -> command buffer status).
+
+  Already covered for this frame: 64x64, BGRA8 (`Format::Bgra8`), Clear load action, the clear colour as an
+  ABGR word, one draw of 3 vertices.
+- **Not on this frame's path yet:** metaltri's compute pass (2 buffers; smelt-compute measures one),
+  `replaceRegion` upload, the other three pipelines.
 
 ## How gpu-host would select it at run time, with Vulkan as the fallback
 
@@ -113,7 +162,10 @@ The plan, smallest step first:
 
 1. Build `reims-vgpu-c` once for each platform (`Plat = RtPlatform` or `Plat = PvrPlatform`) under a cargo
    feature `pvr`. gpu-host `dlopen`s the pvr library when the environment asks for it
-   (`IDROID_GPU=pvr`) and `/dev/pvrsrvkm` opens. If the pvr device does not open, or the library is
+   (`IDROID_GPU=pvr`) and smelt-kmd's device opens: `Ioctl::open()` opens the DRM render node
+   `/dev/dri/renderD128` (plus `/dev/pvr_sync` for timelines), then checks the DRM version, the BVNC and the
+   DDK version (`smelt-kmd/src/transport.rs`, `src/lib.rs`). smelt-kmd does not open `/dev/pvrsrvkm`.
+   If the pvr device does not open, or the library is
    missing, it loads the Vulkan library. Nothing generic changes.
 2. Later, one library holding both platforms: `GraphicsDevice::<RtPlatform>` or
    `GraphicsDevice::<PvrPlatform>`, chosen at the device's start. The device is already generic, so

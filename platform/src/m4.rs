@@ -16,12 +16,13 @@ pub fn make_buffer(length: u64, options: u64, bytes: Option<&[u8]>) -> Option<Pv
         let n = b.len().min(len);
         v[..n].copy_from_slice(&b[..n]);
     }
-    Some(PvrBuffer::make(BufferData { bytes: v, options }))
+    Some(PvrBuffer::make(BufferData { bytes: Bytes::Own(v), options }))
 }
 
-pub fn buffer_from_desc(desc: &BufferDesc<'_>) -> RaiseResult<Option<PvrBuffer>> {
-    if desc.no_copy || desc.deallocator.is_some() || desc.pinned_gpu_address.is_some() || desc.pin_block.is_some() {
-        return Err(unsupported("newBuffer (no-copy / pinned address)"));
+pub fn buffer_from_desc(mut desc: BufferDesc<'_>) -> RaiseResult<Option<PvrBuffer>> {
+    // A pinned GPU address needs our own GPU VA allocator (smelt-kmd's heaps): not yet.
+    if desc.pinned_gpu_address.is_some() || desc.pin_block.is_some() {
+        return Err(unsupported("newBuffer (pinned GPU address)"));
     }
     let mut options = 0;
     for o in &desc.options {
@@ -35,7 +36,26 @@ pub fn buffer_from_desc(desc: &BufferDesc<'_>) -> RaiseResult<Option<PvrBuffer>>
         // SAFETY: HostRange's constructor proves ptr..ptr+len readable for its lifetime.
         unsafe { std::slice::from_raw_parts(r.ptr().as_ptr::<u8>() as *const u8, r.len() as usize) }
     });
+    if desc.no_copy {
+        let Some(r) = desc.contents.as_ref() else { return Err(unsupported("newBuffer (no-copy without bytes)")) };
+        if r.len() < desc.length {
+            return Err(unsupported("newBuffer (no-copy span shorter than length)"));
+        }
+        // SAFETY: as above; the span is the caller's for the buffer's life.
+        let r = unsafe { HostRange::new(r.ptr(), desc.length) };
+        let (at, len) = (r.ptr().as_ptr::<u8>() as usize, desc.length);
+        let dealloc: Option<NoCopyDeallocator> = desc.deallocator.take().map(|d| -> NoCopyDeallocator {
+            Box::new(move || d(HostPtr::from_ptr(at as *mut u8), len))
+        });
+        return Ok(lent_buffer(r, options, dealloc));
+    }
     Ok(make_buffer(desc.length, options, bytes))
+}
+
+/// A no-copy buffer over `bytes`, which stay the lender's: its deallocator runs at the drop.
+pub fn lent_buffer(bytes: HostRange<'_>, options: u64, dealloc: Option<NoCopyDeallocator>) -> Option<PvrBuffer> {
+    let len = usize::try_from(bytes.len()).ok()?;
+    Some(PvrBuffer::make(BufferData { bytes: Bytes::Lent { ptr: bytes.ptr().as_ptr::<u8>() as *mut u8, len, dealloc }, options }))
 }
 
 /// 2D, one level, one slice, one sample, a format we know: else nil (Metal's answer for a
@@ -95,8 +115,8 @@ pub fn render_pipeline(desc: &FullRenderPipelineDesc<'_, P>) -> Result<Option<Pv
         colors.push((*i, c.pixel_format));
     }
     Ok(Some(PvrRenderPipeline::make(RenderPipelineData {
-        vertex: desc.vertex.0.d.lock().name.clone(),
-        fragment: desc.fragment.map(|f| f.0.d.lock().name.clone()),
+        vertex: fn_ref(desc.vertex),
+        fragment: desc.fragment.map(fn_ref),
         colors,
     })))
 }
@@ -105,7 +125,12 @@ pub fn compute_pipeline(desc: &FullComputePipelineDesc<'_, P>) -> Result<Option<
     if desc.stage_input.is_some() {
         return Err(ns_unsupported("newComputePipelineStateWithDescriptor:"));
     }
-    Ok(Some(PvrComputePipeline::make(ComputePipelineData { function: desc.function.0.d.lock().name.clone() })))
+    Ok(Some(PvrComputePipeline::make(ComputePipelineData { function: fn_ref(desc.function) })))
+}
+
+fn fn_ref(f: &PvrFunction) -> FnRef {
+    let d = f.0.d.lock();
+    FnRef { library_hash: d.library_hash, function: d.name.clone() }
 }
 
 pub fn set_color(p: &PvrPassDesc, index: u64, set: &ColorAttachmentSet<'_, P>) -> RaiseResult<()> {
@@ -119,7 +144,9 @@ pub fn set_color(p: &PvrPassDesc, index: u64, set: &ColorAttachmentSet<'_, P>) -
     let c = &mut d.color0;
     if let Some(t) = set.texture {
         c.texture = t.map(|t| t.id());
+        d.color0_texture = t.map(Handle::clone_ref);
     }
+    let c = &mut d.color0;
     if let Some(v) = set.load_action {
         c.load = v;
     }
@@ -141,18 +168,17 @@ pub fn color_state(p: &PvrPassDesc, index: u64) -> AttachmentState {
     }
 }
 
-fn id<T: Handle>(o: Option<&T>) -> Option<ObjId> {
-    o.map(Handle::id)
-}
-
 pub fn render(cb: &PvrCmdBuf, cmd: RenderCmd<'_, P>) -> Encoded {
     let c = match cmd {
-        RenderCmd::SetRenderPipelineState { pipeline_state: Some(p) } => Cmd::SetRenderPipeline(p.id()),
-        RenderCmd::SetVertexBuffer { buffer, offset, index } => match id(buffer) {
+        RenderCmd::SetRenderPipelineState { pipeline_state: Some(p) } => {
+            cb.refs(|r| r.render_pipeline(p));
+            Cmd::SetRenderPipeline(p.id())
+        }
+        RenderCmd::SetVertexBuffer { buffer, offset, index } => match buffer.inspect(|b| cb.refs(|r| r.buffer(b))).map(Handle::id) {
             Some(buffer) => Cmd::SetVertexBuffer { buffer, offset, index },
             None => return Encoded::REFUSED,
         },
-        RenderCmd::SetFragmentBuffer { buffer, offset, index } => match id(buffer) {
+        RenderCmd::SetFragmentBuffer { buffer, offset, index } => match buffer.inspect(|b| cb.refs(|r| r.buffer(b))).map(Handle::id) {
             Some(buffer) => Cmd::SetFragmentBuffer { buffer, offset, index },
             None => return Encoded::REFUSED,
         },
@@ -171,7 +197,12 @@ pub fn blit(cb: &PvrCmdBuf, cmd: BlitCmd<'_, P>) -> Encoded {
         BlitCmd::CopyTextureToBuffer {
             source_texture, source_slice, source_level, source_origin: o, source_size: s,
             destination_buffer, destination_offset, destination_bytes_per_row, destination_bytes_per_image,
-        } => Cmd::CopyTextureToBuffer {
+        } => {
+            cb.refs(|r| {
+                r.texture(source_texture);
+                r.buffer(destination_buffer);
+            });
+            Cmd::CopyTextureToBuffer {
             texture: source_texture.id(),
             slice: source_slice,
             level: source_level,
@@ -181,7 +212,8 @@ pub fn blit(cb: &PvrCmdBuf, cmd: BlitCmd<'_, P>) -> Encoded {
             offset: destination_offset,
             bytes_per_row: destination_bytes_per_row,
             bytes_per_image: destination_bytes_per_image,
-        },
+            }
+        }
         BlitCmd::EndEncoding => Cmd::EndEncoding,
         _ => return Encoded::REFUSED,
     };
@@ -191,10 +223,14 @@ pub fn blit(cb: &PvrCmdBuf, cmd: BlitCmd<'_, P>) -> Encoded {
 
 pub fn compute(cb: &PvrCmdBuf, cmd: ComputeCmd<'_, P>) -> Encoded {
     match cmd {
-        ComputeCmd::SetComputePipelineState { state: Some(p) } => cb.push(Cmd::SetComputePipeline(p.id())),
+        ComputeCmd::SetComputePipelineState { state: Some(p) } => {
+            cb.refs(|r| r.compute_pipeline(p));
+            cb.push(Cmd::SetComputePipeline(p.id()))
+        }
         ComputeCmd::SetBuffers { buffers, offsets, range } => {
             for (i, (b, off)) in buffers.iter().zip(offsets).enumerate() {
                 let Some(b) = b else { return Encoded::REFUSED };
+                cb.refs(|r| r.buffer(b));
                 cb.push(Cmd::SetComputeBuffer { buffer: b.id(), offset: *off, index: range.location + i as u64 });
             }
         }
@@ -212,7 +248,7 @@ pub fn commit(cb: &PvrCmdBuf) {
     let (exec, list, submitted) = {
         let mut d = cb.0.d.lock();
         d.status = CommandBufferStatus::COMMITTED;
-        let list = CommandList { command_buffer: cb.id(), cmds: std::mem::take(&mut d.cmds) };
+        let list = CommandList { command_buffer: cb.id(), cmds: std::mem::take(&mut d.cmds), refs: std::mem::take(&mut d.refs) };
         (d.dev.executor.clone(), list, std::mem::take(&mut d.submitted))
     };
     for h in submitted {
@@ -230,5 +266,46 @@ pub fn commit(cb: &PvrCmdBuf) {
     };
     for h in completed {
         h(CompletedInfo { status, error: error.clone(), gpu_times_ns: None });
+    }
+}
+
+/// A shared event's new value (CPU side: `setSignaledValue:`). Notifications whose value is
+/// reached run on a thread of their own, as Metal runs them on the listener's queue, never on
+/// the caller's.
+pub fn signal(e: &PvrSharedEvent, value: u64) {
+    let due: Vec<_> = {
+        let mut d = e.0.d.lock();
+        d.value = value;
+        let (due, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut d.pending).into_iter().partition(|(v, _)| *v <= value);
+        d.pending = keep;
+        due
+    };
+    if !due.is_empty() {
+        std::thread::spawn(move || due.into_iter().for_each(|(_, n)| n()));
+    }
+}
+
+/// `notifyListener:atValue:block:`: at once (on its own thread) where the value is reached.
+pub fn notify(e: &PvrSharedEvent, value: u64, block: Notification) {
+    let mut d = e.0.d.lock();
+    if d.value >= value {
+        drop(d);
+        std::thread::spawn(block);
+    } else {
+        d.pending.push((value, block));
+    }
+}
+
+/// `waitUntilSignaledValue:timeoutMS:`, polled each millisecond.
+pub fn wait_value(e: &PvrSharedEvent, value: u64, ms: u64) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        if e.0.d.lock().value >= value {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }

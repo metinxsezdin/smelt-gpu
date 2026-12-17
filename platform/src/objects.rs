@@ -39,12 +39,56 @@ pub struct DeviceState {
     pub executor: Arc<dyn Executor>,
 }
 
-pub struct BufferData { pub bytes: Box<[u8]>, pub options: u64 }
+pub struct BufferData { pub bytes: Bytes, pub options: u64 }
+
+/// A buffer's bytes: our own allocation, or (no-copy) host memory core lends, such as a block of
+/// the guest's region for `BUFFER_OVER_HOST_MEMORY`. The lender's deallocator runs at the drop.
+pub enum Bytes {
+    Own(Box<[u8]>),
+    Lent { ptr: *mut u8, len: usize, dealloc: Option<reims_vgpu_vulkan::core::platform::device::NoCopyDeallocator> },
+}
+
+// SAFETY: a lent span stays valid until its deallocator runs (core's contract for no-copy
+// buffers); every access goes through the node's mutex.
+unsafe impl Send for Bytes {}
+
+impl Bytes {
+    pub fn ptr(&self) -> *mut u8 {
+        match self {
+            Bytes::Own(b) => b.as_ptr() as *mut u8,
+            Bytes::Lent { ptr, .. } => *ptr,
+        }
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            Bytes::Own(b) => b.len(),
+            Bytes::Lent { len, .. } => *len,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// The bytes as they are now (the guest may write a lent span at any time).
+    pub fn snapshot(&self) -> Vec<u8> {
+        // SAFETY: as for `Send` above.
+        unsafe { std::slice::from_raw_parts(self.ptr(), self.len()) }.to_vec()
+    }
+}
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        if let Bytes::Lent { dealloc, .. } = self
+            && let Some(d) = dealloc.take()
+        {
+            d();
+        }
+    }
+}
 pub struct TextureData { pub desc: TextureDesc, pub bytes: Box<[u8]> }
 #[derive(Default, Clone)]
 pub struct ColorAtt { pub texture: Option<ObjId>, pub load: u64, pub store: u64, pub clear: [f64; 4] }
 #[derive(Default)]
-pub struct PassData { pub color0: ColorAtt }
+pub struct PassData { pub color0: ColorAtt, pub color0_texture: Option<PvrTexture> }
 pub struct CmdBufData {
     pub dev: Arc<DeviceState>,
     pub cmds: Vec<Cmd>,
@@ -52,11 +96,21 @@ pub struct CmdBufData {
     pub completed: Vec<CompletedHandler>,
     pub submitted: Vec<ScheduledHandler>,
     pub open_encoder: bool,
+    pub refs: crate::cmd::Refs,
+}
+/// A shared event on the CPU: its value, and the notifications waiting for a value.
+#[derive(Default)]
+pub struct SharedEventData {
+    pub value: u64,
+    pub pending: Vec<(u64, reims_vgpu_vulkan::core::platform::event::Notification)>,
 }
 pub struct LibraryData { pub air: Vec<u8> }
-pub struct FunctionData { pub name: String }
-pub struct RenderPipelineData { pub vertex: String, pub fragment: Option<String>, pub colors: Vec<(u64, u64)> }
-pub struct ComputePipelineData { pub function: String }
+/// A shader function by what names it: the SHA-256 of its library's bytes, and its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FnRef { pub library_hash: [u8; 32], pub function: String }
+pub struct FunctionData { pub name: String, pub library_hash: [u8; 32] }
+pub struct RenderPipelineData { pub vertex: FnRef, pub fragment: Option<FnRef>, pub colors: Vec<(u64, u64)> }
+pub struct ComputePipelineData { pub function: FnRef }
 
 handle! {
     PvrDevice(Arc<DeviceState>);
@@ -79,7 +133,7 @@ handle! {
     PvrDepthStencil(());
     PvrFence(());
     PvrEvent(());
-    PvrSharedEvent(());
+    PvrSharedEvent(SharedEventData);
     PvrListener(());
     PvrSharedTextureHandle(());
     PvrFunctionHandle(());
@@ -97,4 +151,6 @@ pub struct PvrIcbCompute<'a>(pub PhantomData<&'a ()>);
 
 impl PvrCmdBuf {
     pub fn push(&self, c: Cmd) { self.0.d.lock().cmds.push(c); }
+    /// Keeps what a recorded command names, for the executor.
+    pub fn refs(&self, f: impl FnOnce(&mut crate::cmd::Refs)) { f(&mut self.0.d.lock().refs) }
 }

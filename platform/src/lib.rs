@@ -1,20 +1,26 @@
 //! PvrPlatform: reims-vgpu core's `Platform` for Smelt, the direct-Metal PowerVR driver (M4
 //! skeleton). Plain CPU-side objects; command buffers record into our own [`CommandList`], and a
-//! commit hands that list to an [`Executor`]. The only executor so far records; the real one
-//! (smelt-cmd: USC/PDS programs and firmware kicks through smelt-kmd) comes later.
+//! commit hands that list to an [`Executor`]. `RecordingExecutor` records; `TranslateExecutor`
+//! describes the list for smelt-cmd/smelt-compute and lists what they lack. Both fail every commit
+//! (no GPU). The real one (smelt-cmd programs, kicks through smelt-kmd) comes later. With feature
+//! `api`, `PvrPlatform` is also reims-vgpu's `ApiPlatform` (core's `GraphicsDevice::with_platform`).
 //!
 //! Every trait method is present. Those M4 does not need answer core's honest "unsupported":
 //! `Err(Raise)` / `Err(NsErrorText)` where the signature has an error, nil (`None`), zero or
 //! `Encoded::REFUSED` where it does not. Nothing panics across the boundary.
 
+#[cfg(feature = "api")]
+mod api;
 pub mod caps;
 pub mod cmd;
 mod impls;
 mod m4;
 pub mod objects;
 pub mod platform;
+pub mod translate;
 
-pub use cmd::{Cmd, CommandList, Executor, RecordingExecutor};
+pub use cmd::{Cmd, CommandList, Executor, RecordingExecutor, Refs};
+pub use translate::TranslateExecutor;
 pub use platform::PvrPlatform;
 
 /// What an unsupported method says.
@@ -41,10 +47,26 @@ use reims_vgpu_vulkan::core::platform::{Raise, types::NsErrorText};
 
 /// The raise an unsupported method answers with: a platform raise naming its selector.
 pub fn unsupported(sel: &'static str) -> Raise {
+    seen(sel);
     Raise::platform(sel).with_detail(UNSUPPORTED)
 }
 
 /// The NSError an unsupported maker answers with.
 pub fn ns_unsupported(sel: &'static str) -> NsErrorText {
+    seen(sel);
     NsErrorText { domain: "SmeltPvrPlatform".into(), code: 1, description: format!("{sel}: {UNSUPPORTED}") }
+}
+
+static SEEN: parking_lot::Mutex<std::collections::BTreeMap<&'static str, u64>> =
+    parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
+/// Notes a call that got an "unsupported" raise or NSError, or a method that answers a plain
+/// default (nil, false, zero, refused). Process-wide; for finding what core really calls.
+pub fn seen(name: &'static str) {
+    *SEEN.lock().entry(name).or_insert(0) += 1;
+}
+
+/// Every name [`seen`] so far, with its count.
+pub fn seen_calls() -> Vec<(&'static str, u64)> {
+    SEEN.lock().iter().map(|(k, v)| (*k, *v)).collect()
 }

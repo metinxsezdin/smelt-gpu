@@ -169,7 +169,6 @@ fn unsupported_is_an_error_or_nil_never_a_success() {
     let p = PvrPlatform::new(Arc::new(RecordingExecutor::default()));
     let dev = p.open_device(0).unwrap();
     assert!(dev.new_fence().is_err());
-    assert!(dev.new_shared_event().is_none());
     assert!(dev.new_sampler_state(&Default::default()).is_err());
     let td = TextureDesc { pixel_format: 115 /* RGBA16Float */, ..tex2d() };
     assert!(dev.new_texture(ON, &p.texture_descriptor(&td)).unwrap().is_none());
@@ -186,4 +185,23 @@ fn tex2d() -> TextureDesc {
 fn bytes<T>(v: &[T]) -> &[u8] {
     // SAFETY: plain f32 data.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+/// Shared events live on the CPU (core makes two at device start): the value, waits, and a
+/// listener's notification once the value is reached.
+#[test]
+fn shared_events_signal_wait_and_notify_on_the_cpu() {
+    use reims_vgpu_vulkan::core::platform::event::SharedEvent;
+    let p = PvrPlatform::new(Arc::new(RecordingExecutor::default()));
+    let dev = p.open_device(0).unwrap();
+    let e = dev.new_shared_event().expect("a shared event");
+    assert_eq!(e.signaled_value(), 0);
+    assert!(!e.wait_until_signaled_value(1, 2));
+    let (tx, rx) = std::sync::mpsc::channel();
+    e.notify_listener(&p.new_shared_event_listener(), 3, Box::new(move || tx.send(()).unwrap())).unwrap();
+    e.set_signaled_value(2).unwrap();
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err(), "not yet at 3");
+    e.set_signaled_value(3).unwrap();
+    rx.recv_timeout(std::time::Duration::from_secs(2)).expect("notified at 3");
+    assert!(e.wait_until_signaled_value(3, 0));
 }
