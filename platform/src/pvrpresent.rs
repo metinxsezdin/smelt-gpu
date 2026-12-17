@@ -279,46 +279,23 @@ pub fn prepare_with(base: &Path, fill: Option<&Path>, w: u32, h: u32) -> Result<
     Ok(Prepared { desc: d, snap, replay, tex_va: vtex, tex_size, changes, checks })
 }
 
-/// consts+0x190 +4 by size: measured at the two captured sizes only; the rule (ceil(w/32)-1) << 18 | (ceil(h/32)-1)
-/// fits both but waits for held-out sizes (ad3b887710aae8ba3).
-fn record_190_4(w: u32, h: u32) -> Result<u32, String> {
-    match (w, h) {
-        (32, 32) => Ok(0),
-        (780, 1740) => Ok(0x0060_0036),
-        _ => Err(format!("draw record consts+0x194 for {w}x{h}: measured at 32x32 and 780x1740 only (rule not yet held out)")),
-    }
-}
-
 /// Writes the one-texture draw's block from `draws::layout_prog_opt` over the capture's and returns a summary.
 /// Inputs from the capture (read, not built): the vertex/shared PDS code words and USC entries (the vendor's
 /// gl_VertexIndex vertex program), the vertex PDS data block. Ours: push constants (the oversized triangle),
 /// colour, literals (draws::LITERALS), the fragment descriptor DMA, vs_outputs 6, the layout.
 fn own_draw_block(snap: &mut Snapshot, w: u32, h: u32) -> Result<String, String> {
-    use smelt_cmd::draws::{layout_prog_opt, Dma, DrawExt, DrawIn, DrawOpts, DrawProg, Pipe, Programs, Src, GEN, LITERALS, PDS, USC};
+    use smelt_cmd::draws::{layout_prog_opt, PDS};
+    use smelt_cmd::present::{present_draw, record_190_4, Vendor};
     const STREAM: u64 = 0xeb_0000_2000;
-    const DESC_PAGE: u64 = 0x80_0002_0c00;
     let rd = |s: &Snapshot, a: u64, n: usize| s.find(a, n).map(|(i, at)| s.bufs[i].words[at..at + n].to_vec()).ok_or(format!("{a:#x}+{n} words not in the input"));
     let st0 = rd(snap, STREAM, 40)?;
-    let state = GEN + ((st0[18] as u64) << 2);
+    let mut v = Vendor { st0: st0.clone(), ed: 0, sh_usc: rd(snap, PDS + st0[4] as u64, 8)?[6], vs: vec![] };
+    let (state, consts) = (v.state(), v.consts());
     let full = rd(snap, state, 23)?;
-    let consts = state - 0x110;
-    let shb = rd(snap, PDS + st0[4] as u64, 8)?;
-    let vs_off = st0[24];
-    let vs_n = ((st0[23] >> 1) & 0x1ff) as usize * 4;
-    let vs = rd(snap, PDS + vs_off as u64, vs_n)?;
-    let usc_vs = USC + ((vs[vs.iter().rposition(|&x| x >> 16 == 0x9).ok_or("no vertex DOUTU")?] as u64 & 0xfff_ffff) << 2);
-    let prog = DrawProg { lits: vec![LITERALS.to_vec()], frag: vec![Dma { src: Src::Va(DESC_PAGE), dst: 0, words: 2 }], frag_doutu: false, shared: None, vs_outputs: 6 };
-    let opt = DrawOpts { vs_data: Some((vs.clone(), vs_n, st0[23] >> 22)), ..Default::default() };
-    let pipe = Pipe { sh_code: st0[2], vs_code: st0[22], usc_vs, usc_sh: USC + ((shb[6] as u64) << 2), usc_frag: USC, ed: full[5] & 0xfff, blend: false, fetch: false, literals: LITERALS };
-    let mut p = Programs::vendor32();
-    p.consts = consts;
-    p.pds_data = PDS + vs_off as u64;
-    p.width = w;
-    p.height = h;
-    let f = |x: f32| x.to_bits();
-    let push = [f(-1.0), f(-1.0), f(3.0), f(-1.0), f(-1.0), f(3.0), 1];
-    let d = DrawIn { push, colour: [f(1.0), 0, 0, f(1.0)], count: 3, first: 0, index: None, scissor: None, viewport: None, vertex_offset: 0 };
-    let o = layout_prog_opt(&[d], &[DrawExt { pipe: 0, bindings: vec![], new_push: true }], &[pipe], &p, &[Some(prog)], &[opt]);
+    v.ed = full[5];
+    v.vs = rd(snap, PDS + st0[24] as u64, ((st0[23] >> 1) & 0x1ff) as usize * 4)?;
+    let pd = present_draw(&v, w, h)?;
+    let o = layout_prog_opt(&pd.draws, &pd.ext, &pd.pipes, &pd.programs, &pd.progs, &pd.opts);
     let mut put: Vec<(u64, Vec<u32>)> = vec![(STREAM, o.stream.clone())];
     put.extend(o.objects.iter().cloned());
     let rec = consts + 0x194;
@@ -393,14 +370,4 @@ pub fn dump(p: &Prepared, picture: &[u8], dir: &Path) -> Result<(), String> {
     // The runner's GPU-only buffers, as ptrcheck arguments (--spm-alloc for the SPM one, --alloc for the others).
     let args: Vec<String> = p.replay.hidden.iter().map(|h| format!("{} {:x}:{:x}", if h.3 == "present SPM" { "--spm-alloc" } else { "--alloc" }, h.0, h.1)).collect();
     std::fs::write(dir.join("ptrcheck_args.txt"), args.join(" ") + "\n").map_err(|e| e.to_string())
-}
-
-#[cfg(test)]
-mod record_tests {
-    #[test]
-    fn record_190_4_measured_sizes_only() {
-        assert_eq!(super::record_190_4(32, 32), Ok(0));
-        assert_eq!(super::record_190_4(780, 1740), Ok(0x0060_0036));
-        assert!(super::record_190_4(64, 64).unwrap_err().contains("measured at 32x32 and 780x1740 only"));
-    }
 }
