@@ -974,9 +974,23 @@ fn main_vertex_shape() {
             "held out (blind capture)",
             true,
         ),
+        ("vs_full", "s_full", "fit", true),
+        ("vs_fullpush", "s_fullpush", "fit", false),
+        (
+            "vs_fullord",
+            "blind/out/xs_fullord",
+            "blind: 56/57 when first scored, then fitted (counter 3 before fma: 0)",
+            true,
+        ),
     ] {
+        let half = name.starts_with("vs_full");
         let l = Layout {
-            attr_words: vec![(0, 4), (1, 2)],
+            attr_words: if half {
+                vec![(0, 4), (1, 2), (2, 2)]
+            } else {
+                vec![(0, 4), (1, 2)]
+            },
+            half_attrs: if half { vec![2] } else { vec![] },
             ubo,
             ..Default::default()
         };

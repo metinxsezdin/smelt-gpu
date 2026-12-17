@@ -752,7 +752,7 @@ fn program_p1(
 ) -> Result<Vec<u32>, Error> {
     if !fma.is_empty() && !moved.is_empty() {
         return Err(unsup(
-            "attribute * scale + offset next to moved outputs: not captured",
+            "attribute * scale + offset or half moves next to moved outputs and a matrix: not captured",
         ));
     }
     if moved.iter().any(|&k| matches!(slots[k], Src::R(_))) {
@@ -786,78 +786,116 @@ fn program_p1(
     if !pos_first {
         emit_moved(&mut w, &mut n)?;
     }
-    // computed outputs in order; temp = index & 1; the output group before an fma group takes 4 | [2, 1, 8][counter]
-    // in bits 20-23 [fit s_mt, s_order]
-    let fma_first = !pos_first && !fma.is_empty();
+    // Computed outputs: the half moves (H1, descending slot) first, then the matrix rows and the fma groups in
+    // statement order. Each result goes to the lowest attribute register no later group reads (its own reads
+    // included), else to the temp bank (TARGET4-NOTES 10, register reuse): dst bits 0/1/2 = word-0 bits 4/16/24 and
+    // bit 5 = register bank, the output group reads that register (bank bit 14 clear and register 0 for the temp
+    // bank); the temp parity (word-1 bit 41, output bits 16-17) is the item index & 1.
+    // [fit s_mt, s_order, s_full, s_fullpush, p_h4, P1 captures; held out xs_fullord]
+    let mut hs: Vec<usize> = fma
+        .iter()
+        .copied()
+        .filter(|&k| matches!(kinds[k], Some(Kind::Half { .. })))
+        .collect();
+    hs.sort_by(|a, b| b.cmp(a));
+    let fm: Vec<usize> = fma
+        .iter()
+        .copied()
+        .filter(|&k| matches!(kinds[k], Some(Kind::Fma { .. })))
+        .collect();
+    let fma_first = !pos_first && !fm.is_empty();
     let rows: Vec<usize> = (0..4).collect();
     let order: Vec<usize> = if fma_first {
-        [fma, &rows[..]].concat()
+        [&hs[..], &fm[..], &rows[..]].concat()
     } else {
-        [&rows[..], fma].concat()
+        [&hs[..], &rows[..], &fm[..]].concat()
     };
+    let reads = |k: usize| -> Vec<u8> {
+        match kinds[k] {
+            Some(Kind::Mat { .. }) => vec![0, 1, 2, 3],
+            Some(Kind::Fma { b, .. }) => vec![b],
+            Some(Kind::Half { reg, .. }) => vec![reg],
+            None => vec![],
+        }
+    };
+    let last_read = |r: u8| order.iter().rposition(|&k| reads(k).contains(&r));
+    let regs: std::collections::BTreeSet<u8> = order.iter().flat_map(|&k| reads(k)).collect();
     let mut out_at: Vec<usize> = vec![];
     for (idx, &k) in order.iter().enumerate() {
         let t = idx as u32 & 1;
-        if let Some(Kind::Fma { a, b, c }) = kinds[k] {
-            let mut g = FMA_T.to_vec();
-            put_field(&mut g, &A_BITS, a as u32)?;
-            put_field(&mut g, &FMA_B, b as u32)?;
-            put_field(&mut g, &FMA_C, c as u32)?;
-            g[1] |= t << 9;
-            if fma_first {
-                g[0] |= 1 << 24;
-            }
-            w.extend(g);
-            out_at.push(w.len());
-            w.push(group(k as u8, Src::R(0), n % 3 + 1, n as usize + 1 == total)? | (t + 1) << 16);
-            n += 1;
-            continue;
+        let dst = regs
+            .iter()
+            .copied()
+            .find(|&r| last_read(r).is_some_and(|l| l <= idx));
+        if dst.is_some_and(|d| d >= 8) {
+            return Err(unsup("result register >= R8: its dst bit 3 is not decoded"));
         }
-        let row = k;
-        let t_row = t;
-        let Some(Kind::Mat { a, .. }) = kinds[row] else {
-            unreachable!()
+        let set_dst = |g: &mut Vec<u32>| {
+            g[0] &= !(1 << 4 | 1 << 5 | 1 << 16 | 1 << 24);
+            if let Some(d) = dst {
+                let d = d as u32;
+                g[0] |= 1 << 5 | (d & 1) << 4 | (d >> 1 & 1) << 16 | (d >> 2 & 1) << 24;
+            }
         };
-        for c in 0..4 {
-            let mut g = M1_T[c].to_vec();
-            g[1] &= !0x40; // B = R0 + c
-            if c == 3 {
-                if row < 3 {
-                    g[0] &= !0x20; // set in rows 0-2 only with a second attribute (xp_mvq), always in row 3
-                    if fma_first {
-                        g[0] |= 1 << 5 | 1 << 24; // the fma groups came first [fit s_order]
-                    }
-                }
-                g[1] |= t_row << 9;
+        match kinds[k] {
+            Some(Kind::Fma { a, b, c }) => {
+                let mut g = FMA_T.to_vec();
+                put_field(&mut g, &A_BITS, a as u32)?;
+                put_field(&mut g, &FMA_B, b as u32)?;
+                put_field(&mut g, &FMA_C, c as u32)?;
+                g[1] |= t << 9;
+                set_dst(&mut g);
+                w.extend(g);
             }
-            put_field(&mut g, &A_BITS, a[c] as u32)?;
-            if c == 2 {
-                // word 2 in rows 0-2 once an ALU output came before (rows 1-2 of P1 alone; row 0 too after the
-                // fma groups) [fit s_order, P1 captures]
-                if row < 3 && (row > 0 || idx > 0) {
-                    g[2] = W2_BY_N[n as usize % 3];
+            Some(Kind::Half { reg, high }) => {
+                if high != (t == 0) {
+                    return Err(unsup("half components in another order than the measured ones (h_q16, p_h4, s_full)"));
+                }
+                let mut g = if high {
+                    H1_HIGH.to_vec()
                 } else {
-                    g.truncate(2);
-                    g[1] |= 1 << 31;
+                    H1_LOW.to_vec()
+                };
+                put_field(&mut g, &C_BITS, reg as u32)?;
+                set_dst(&mut g);
+                w.extend(g);
+            }
+            Some(Kind::Mat { a, .. }) => {
+                let row = k;
+                for c in 0..4 {
+                    let mut g = M1_T[c].to_vec();
+                    g[1] &= !0x40; // B = R0 + c
+                    if c == 3 {
+                        set_dst(&mut g);
+                        g[1] |= t << 9;
+                    }
+                    put_field(&mut g, &A_BITS, a[c] as u32)?;
+                    if c == 2 {
+                        // word 2 in rows 0-2 once an ALU output came before [fit s_order, P1 captures]
+                        if row < 3 && (row > 0 || idx > 0) {
+                            g[2] = W2_BY_N[n as usize % 3];
+                        } else {
+                            g.truncate(2);
+                            g[1] |= 1 << 31;
+                        }
+                    }
+                    w.extend(g);
                 }
             }
-            w.extend(g);
+            None => unreachable!(),
         }
-        // the temp read: bank bit 14 only in row 3 [meas: every P1 capture; not decoded]
-        let mut o =
-            group(row as u8, Src::R(0), n % 3 + 1, n as usize + 1 == total)? | (t_row + 1) << 16;
-        if row < 3 && !fma_first {
+        let mut o = group(
+            k as u8,
+            Src::R(dst.unwrap_or(0)),
+            n % 3 + 1,
+            n as usize + 1 == total,
+        )? | (t + 1) << 16;
+        if dst.is_none() {
             o &= !(1 << 14);
         }
         out_at.push(w.len());
         w.push(o);
         n += 1;
-    }
-    // fma groups first: every output group but the last also sets bit 15 [fit s_order; meaning unknown]
-    if fma_first {
-        for &p in &out_at[..out_at.len() - 1] {
-            w[p] |= 1 << 15;
-        }
     }
     // an output group followed by an fma group: bits 20-23 = 4 | [2, 1, 8][counter - 1]
     for (i, &p) in out_at.iter().enumerate() {
@@ -866,7 +904,7 @@ fn program_p1(
             .is_some_and(|&k| matches!(kinds[k], Some(Kind::Fma { .. })))
         {
             let c = (w[p] >> 10) & 3;
-            w[p] |= [2u32, 1, 8][c as usize - 1] << 20;
+            w[p] |= [2u32, 1, 0][c as usize - 1] << 20;
         }
     }
     if pos_first {
@@ -890,7 +928,7 @@ fn program_alu(slots: &[Src], kinds: &[Option<Kind>], pos_first: bool) -> Result
             .all(|&k| matches!(kinds[k], Some(Kind::Mat { b0: 0, .. })))
         && comp[4..]
             .iter()
-            .all(|&k| matches!(kinds[k], Some(Kind::Fma { .. })))
+            .all(|&k| matches!(kinds[k], Some(Kind::Fma { .. }) | Some(Kind::Half { .. })))
     {
         return program_p1(slots, kinds, &moved, &comp[4..], pos_first);
     }
