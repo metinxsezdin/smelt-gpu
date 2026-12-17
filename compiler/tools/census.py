@@ -188,8 +188,8 @@ def draw_refusals(cols, vout, pm=()):
         if fmt.endswith('+blend'):
             # premultiplied over is measured for the packed-output write only (800076aa -> f4b234aa, TEXTURE-NOTES
             # 13.6; phone q6/q7/g3); our compiled programs write ALU results (8012686a family): not measured
-            r.append('draw: premultiplied over (write of a computed colour not measured)' if int(c[1:c.index(':')]) in pm
-                     else 'draw: blending not measured')
+            # pm2 (PHONE-RUNS.md 2026-12-18, PASS 1024/1024): our compiled premul over write (f4b22c6a) blends on BGRA8 with ISPA bit 25
+            if int(c[1:c.index(':')]) not in pm: r.append('draw: blending not measured')
             fmt = fmt[:-6]
         if fmt not in DRAW_FORMATS: r.append('draw: target format %s not measured' % fmt)
     m = re.search(r'outputs=(\d+)', vout or '')

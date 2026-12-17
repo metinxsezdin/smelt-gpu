@@ -566,3 +566,13 @@ The first row is not overstated, but it is a format block.
 **Files needed outside git**
 - `~/idroid-m0/run1`: the iOS trace and shader blobs.
 - `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/fin/run/out/{fin_a,fin_rgb}.va.ta3d`: the captures for the word-for-word tests (compiler/src/isel.rs reads them there).
+
+**Update 2026-12-18: premultiplied over measured (phone run pm2, PASS 1024/1024)**
+- census.py no longer refuses premultiplied-over pipelines; "draw: blending not measured" remains for other blend modes.
+- compiles: 25,329 binds = 18.7 % (unchanged); drawable: 300 binds = 0.2 %, 2 of 302 pipeline states (unchanged; the pipelines with premultiplied over are still held by other refusals, so the table below is the next lever).
+- "If solved", top 5 (alone / cumulative binds):
+  1. target format RGBA16Float: 1,206 (0.9 %) / 1,206 (0.9 %)
+  2. target format R32Float: 300 (0.2 %) / 25,292 (18.7 %)
+  3. branch on a value refused earlier: 307 (0.2 %) / 38,813 (28.6 %)
+  4. 16-bit memory: 312 (0.2 %) / 58,292 (43.0 %)
+  5. unsupported intrinsic call: 390 (0.3 %) / 70,428 (52.0 %)
