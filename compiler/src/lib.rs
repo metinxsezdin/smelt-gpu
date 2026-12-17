@@ -9,6 +9,7 @@ pub mod lower;
 pub mod passes;
 pub mod regalloc;
 pub mod varying;
+pub mod vertex;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {

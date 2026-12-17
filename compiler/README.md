@@ -55,8 +55,11 @@ Offline: nothing here talks to the phone.
   constant buffer; an `fcvt` that reads a computed value, as from a varying, is not known. The end groups.
 - **Partly:** float add/mul (first source only; constants and the second source not settled), add/shr with a
   constant, integer constants (only inside those selectors), buffer load/store (count, words and stride decoded;
-  registers and store source not), and the pixel write group G4.
-- **Unknown:** vertex attribute read, position and varying write, varying read, builtins, float constants, fsub,
+  registers and store source not), and the pixel write group G4. **Vertex attribute read, position write and varying
+  write** as direct moves (an attribute word or a literal into an output slot; `src/vertex.rs`, VERTEX-NOTES 10-11):
+  slots 0-3 ran on the GPU, varying slots up to 31 rest on captures, and bits 10-11 / 20-23 come from a fit rule whose
+  meaning is unknown. Attribute values as ALU operands are not decoded.
+- **Unknown:** vertex ALU on temporaries, varying read, builtins, float constants, fsub,
   fdiv, fneg, compare, select, conversions, or/xor, division.
 
 The encoder copies the templates and bit lists from `pvr/tools/dis.py` and `asm.py`. Anything outside them is an
@@ -72,8 +75,8 @@ instruction selection is done yet.
   2098 are static initialisers, not shaders. The most common refusals are textures (394), branches (about 330),
   argument buffers (110), colour inputs (63), imageblocks (47) and half (43).
 - What the first pair needs from the GPU (`needed_ops`):
-  - vertex: VertexAttrRead (unknown), ConstFloat 0.0/1.0 (unknown), PositionWrite (unknown), VaryingWrite
-    (unknown), End (decoded).
+  - vertex: VertexAttrRead (partly), ConstFloat 0.0/1.0 (unknown), PositionWrite (partly), VaryingWrite
+    (partly), End (decoded). Move-only vertex programs now compile (see "Vertex programs" below).
   - fragment: VaryingRead (unknown), ConstFloat 0.5/1.0 (unknown), ColorToUnorm8 (decoded), PixelWrite (partly),
     End (decoded).
 
@@ -143,12 +146,36 @@ when the slot is odd or a marker lies in word 2.
   program that reads iterated values is NOT decoded (start words, the `9c` group, the `aa` tail), so varying shaders are refused
   (`varying::REFUSAL`). no_perspective varyings are refused at lowering. `air.fabs` is now lowered (`Op::FAbs`).
 
+## Vertex programs (2026-12-17, offline)
+`vertex::select_vertex(func, &Layout)` compiles a vertex function whose outputs are only attribute components and
+literals. `Layout` is the pipeline's part: attribute words per location (Metal: the vertex descriptor), flat varying keys
+(Metal: the fragment's `[[flat]]`) and, optionally, the varying location order. It returns the USC words and the state:
+attribute fetch (ao per location, packed in location order; total words; VDM w23 field = ceil(words / 2)), the literal
+block for S2.. with its DMA control word, and the slot layout (0-3 position, then varyings packed by component, smooth
+before flat). The PDS fetch program itself is built by `pvr/tools/vtx.py` from that description.
+- Group word: dst and source fields from VERTEX-NOTES 10.1/11.2; group order (R groups by slot descending, then S groups
+  by register ascending, slot descending), the counter in bits 10-11 and bits 20-23 (4 on non-last groups; 2 / 1 / 8 on
+  the last for counter 1 / 2 / 3), bits 1, 3, 4, 5, 31, and the end word `8000031c` are constants or fit rules
+  **read off all the move-only captures** (no held-out set for them). Literals: one shared register per distinct value
+  from S2, in first-use store order (Metal: output struct field order).
+- Results (`SMELT_VERTCAP=SP cargo test --offline --test vertex_e2e -- --nocapture`, vendor bytes read at run time from
+  cap3/vert, cap4/out, cap5/out): **fit 8/8 programs (78/78 words), held out 29/29 (247/247 words)**, literal blocks and
+  DMA words 37/37. "Fit" = the 9 captures the slot/source fields were read from (o17 has a point size and is not
+  compiled). Not compiled: captures with ALU (v05, v11, v12, v14-v17, v19, v20, v26, v29, v30, o14), point size / clip
+  distance (v27, v28, o17, o18; not in the IR).
+- Through the Metal front end: `tests/vert/vv00.ll`, `vv22.ll`, `vo16.ll` give the same words as captures v00, v22, o16.
+- Refused by name: any computed value (`vertex::ALU_REFUSAL`: vertex ALU on temporaries, pvr/TARGET4-NOTES.md /
+  pvr/tools/valu.py had not landed), uniform/buffer loads (the literals move when push constants exist, v15-v17),
+  builtins (vertex_id ...), undefined components, gaps in a varying, slot/register >= 32. So iOS pipeline #4
+  (`fixed_vert_lph_spc[f5a357]`, a matrix transform) is still refused, for the ALU and for the uniform load.
+- On the GPU: only slots 0-3 (R5-R7). No phone run was prepared in this round.
+
 ## How to test
 
 ```
 cd compiler
 export PATH="$HOME/.rustup/toolchains/nightly-2026-11-03-aarch64-apple-darwin/bin:$PATH"   # cargo is not on PATH by default here
-cargo test --offline        # 22 tests; set SMELT_FRAGCAP / SMELT_CAP2 for the capture comparisons
+cargo test --offline        # 30 tests; set SMELT_FRAGCAP / SMELT_CAP2 / SMELT_VERTCAP for the capture comparisons
 cargo run --offline -- ../../idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan-validation/fixtures/public/engine/ob3_vertex_input.air ob3_vertex_input
 tools/census.sh
 ```
