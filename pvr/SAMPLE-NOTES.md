@@ -121,3 +121,49 @@ freeze23/blind23`, encoder `compiler/src/sample.rs` (`sample::encode(&Form) -> R
 | ... lod bias const, coord from a varying / computed | 1.1 % / 0.6 % | yes |
 These are "any refusal" shares, so they overlap, and pipelines with 2 or more textures are among them. The sample group
 covers these categories when the shader samples one texture; multi-texture pipelines stay refused.
+
+### 4.2 Recheck after the 18:41:38 overwrite of SP/cap23 by another agent
+Another agent wrote into SP/cap23 at 18:41:38 (blind/jobs.txt, blind/spec.json, and its own top-level files).
+- The blind captures (blind/out, last file 18:40:36) and fit captures (18:40:17) predate it.
+- `freeze23` reads only fit/out and the predictions written in sample.py. `blind23` reads frozen.json and blind/out.
+  Neither reads jobs.txt or spec.json.
+- Regenerating with `sample2_gen.py` into a new folder gives byte-identical fit jobs, spec and predictions. The blind
+  predictions keep their sha256. The 10 blind run lines in blind/runs.txt carry exactly the regenerated arguments.
+- The frozen t3/t4 words still equal the fit captures. A rescore (without touching blind_score.txt) gives the same
+  **9/10. The score still counts as blind.**
+- The overwritten blind/jobs.txt and spec.json are kept in SP/cap23/overwritten_1841; ours are restored. The durable
+  copy had taken the overwritten versions at 18:43 and was resynced.
+
+### 4.3 Several textures (`sample::encode_multi`)
+Proven shape only: n explicit-LOD samples (literal 0.0) of bindings 0..n-1, the same varying coordinate, results summed.
+Each sample has its own words. Word 1 bits 8-11 (the LOD slot) are 9 / 0 / 1 for n = 2 / 3 / 4 without a uniform, and 9
+for n = 4 with a uniform loaded. That is **not derivable** from the PDS constant offsets seen (6 / 8 / 10 words), so
+it is not derived. Tests: fit 5/5 (t2, t3, t4, t4_sh, B_t4_mu: the blind miss, used after scoring as fit), held out
+1/1 (B_t3_sh). Other counts, and n = 2 or 3 with a uniform: refused.
+
+## 5. For lowering: how to call `sample::encode` and what to supply around it
+1. **Map an AIR texture call to a `Form`.**
+   - `coord`: `Varying` when `cx.from_varying(coord)`, else `Computed`.
+   - `lod`: `None` for a plain sample (also when the offset argument is the null constant).
+   - LOD bias/level from a function constant, literal or uniform: `Bias{slot}` / `Level{slot}`. The slot is 8 for a
+     lone literal and 1 for a lone uniform (cap23); it follows the PDS constant layout, so pass the slot your layout
+     gives and expect only these values to be proven.
+   - LOD from a varying: `BiasVarying` / `LevelVarying`.
+   - `use_`: from the single user of the result.
+   - `textures`: the number sampled in the function. More than one goes through `encode_multi` or is refused.
+   - `offset`: the constant offset ((0,0) for null). `binding`: the texture parameter's binding.
+2. **PDS** (`Sample::desc`): DMA 2 words from descriptor page + `src_off` to shared 0. Constants come after them.
+3. **Program around the sample group** (cap23 fit programs, in order):
+   - the varying-iteration start group (`a011804c` with a varying coordinate; `a011124c` with a computed one; the
+     varying module's job);
+   - **computed coordinate only**: the ALU groups that write the coordinate temps before the sample (in l_t_u two
+     fmad-form groups `16289e0d 80480808`, `16e89e1d 80480808` for `v0.xy*0.5+0.25`, i.e. the ISA-FRAG float form
+     with dst = the coordinate temps);
+   - the sample group;
+   - **use_ = Output**: nothing between the sample and `800101dc`; the result goes out through the tile write;
+   - **use_ = MulUniform / MulVarying**: 4 output groups, one per channel (ISA-FRAG convert/slot form), multiplying
+     the sample result by the uniform (b_u_mu: `84001685`, `044016c5 00400808 80000500`, ...) or the literal (b_u_mk:
+     `94089e85`, ...) or the varying (b_u_mv);
+   - then `800101dc`, `0000029c 8004|8010 0000`, the tile-write group (`8012686a` / `805260ea`, TEXTURE-NOTES 13.5)
+     and the end group `8000031c`.
+   The words around the sample are recorded here; their fields belong to the fragment backend (ISA-FRAG-NOTES).

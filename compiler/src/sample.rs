@@ -132,6 +132,22 @@ pub fn encode(f: &Form) -> Result<Sample, String> {
     Ok(Sample { words, desc })
 }
 
+/// Several textures (cap23): the only proven shape is n explicit-LOD samples with a literal LOD 0.0, bindings 0..n-1
+/// (separate or shared samplers give the same words), the same varying coordinate, results summed and scaled. Each sample
+/// has its own words; the LOD slot moves with the PDS constant layout. `uniform_loaded` (a uniform is also read by the
+/// program) is proven for n = 4 only (cap23 t4 vs B_t4_mu: slot 1 -> 9). Everything else is refused: the slot is not
+/// derivable from the layout yet (n = 2: 9, n = 3: 0, n = 4: 1 / 9 with the same kind of literal).
+pub fn encode_multi(n: u32, uniform_loaded: bool) -> Result<Vec<Vec<u32>>, String> {
+    let w: &[&[u32]] = match (n, uniform_loaded) {
+        (2, false) => &[&[0x300e_303e, 0xc240_0900], &[0x240c_e83e, 0xc240_8901]],
+        (3, false) => &[&[0x300a_303e, 0xc240_0046], &[0x240a_e83e, 0xc240_0047], &[0x3008_a1be, 0xc240_8057]],
+        (4, false) => &[&[0x300e_303e, 0xc240_0146], &[0x240e_e83e, 0xc240_0147], &[0x300e_a1be, 0xc240_0157], &[0x340c_69be, 0xc240_8157]],
+        (4, true) => &[&[0x300e_303e, 0xc240_0946], &[0x240e_e83e, 0xc240_0947], &[0x300e_a1be, 0xc240_0957], &[0x340c_69be, 0xc240_8957]],
+        _ => return Err(format!("sample form: {n} textures{} (SAMPLE-NOTES 4: not captured)", if uniform_loaded { " with a uniform loaded" } else { "" })),
+    };
+    Ok(w.iter().map(|g| g.to_vec()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +264,27 @@ mod tests {
         let f = |b| encode(&Form { binding: b, ..form(Coord::Varying, Lod::Level { slot: 8 }, Use::Output) }).unwrap().desc;
         assert_eq!(f(2), DescDma { src_off: 16, dst_shared: 0, words: 2 });
         assert_eq!(f(3), DescDma { src_off: 24, dst_shared: 0, words: 2 });
+    }
+
+    /// FIT: cap23 t2, t3, t4, t4_sh. HELD: B_t3_sh (blind, frozen before reading). B_t4_mu was the blind MISS; the
+    /// (4, true) row was written from it after scoring, so it is checked here as fit, not as held out.
+    #[test]
+    fn multi_texture_word_for_word() {
+        let fit = [("cap23/fit/out/t2", 2, false), ("cap23/fit/out/t3", 3, false), ("cap23/fit/out/t4", 4, false),
+                   ("cap23/fit/out/t4_sh", 4, false), ("cap23/blind/out/B_t4_mu", 4, true)];
+        let held = [("cap23/blind/out/B_t3_sh", 3, false)];
+        for (set, rows) in [("fit", &fit[..]), ("held", &held[..])] {
+            let (mut ok, mut n) = (0, 0);
+            for (p, k, u) in rows {
+                let Some(g) = captured(&format!("{SP}/{p}.va.ta3d")) else { continue };
+                n += 1;
+                if g == encode_multi(*k, *u).unwrap() { ok += 1 } else { eprintln!("{p}: got {g:08x?}") }
+            }
+            eprintln!("multi {set} {ok}/{n}");
+            assert_eq!(ok, n);
+        }
+        assert!(encode_multi(3, true).unwrap_err().starts_with("sample form: 3 textures with a uniform"));
+        assert!(encode_multi(5, false).is_err());
     }
 
     #[test]
