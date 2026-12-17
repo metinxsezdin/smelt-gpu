@@ -451,3 +451,14 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
 - **Placeholders**: programs are `TODO(a)` (our vertex program, the specialised fragment compile); the pass blocks
   are `TODO(b)`: `passes::ios_pass` takes 32x32 + c0 clear only, this pass is 780x1740 with c0 load. Left out of the
   wire: the queue's fence pair, texture pixels, and c0 is a plain texture (the recording's is a surface view).
+
+## 2026-12-18: vendor compiler over the whole recording; program cache
+- All queue-33 render pipelines of run1 (since frame 1245; 268 distinct full descriptors = census's 262 split by blend
+  factors/write masks; 131,857 binds) through metal2vulkan (runtime-floor profile) with their function constants,
+  vertex descriptors and colour/blend state: 216 convert (119,199 binds = 90.4 %), every SPIR-V passes NDK spirv-val
+  vulkan1.2 (432 modules). 52 refused, all on attachment formats of the floor profile, not shaders: A2R10G10B10 colour
+  (50) and R32Float blend (2). The phone's real format support decides those. p000 equals the phone-PASS fixed3 bytes.
+  Outputs private in $PVRSP/vcomp/all (jobs.tsv, results.tsv, val.tsv, out/); driver m2vws/drv/src/bin/drvall.rs.
+- platform/src/progcache.rs: ProgramKey (library hash, functions, constants, vertex layout, colour formats/blend,
+  depth/stencil, samples) -> opaque vendor handle (VendorCompiler trait, for hybrid), SPIR-V from SpirvSource
+  (metal2vulkan), on-disk index dir/index.txt + <id>.<stage>.spv; refusals remembered. 6 unit tests with fakes.

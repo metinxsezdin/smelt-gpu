@@ -19,6 +19,7 @@ mod impls;
 mod m4;
 pub mod objects;
 pub mod platform;
+pub mod progcache;
 pub mod pvrexec;
 pub mod pvrtex;
 pub mod pvrpresent;
