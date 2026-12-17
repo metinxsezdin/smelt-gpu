@@ -291,3 +291,4 @@ captri `tiling=linear` log mode, SP/cap12 (jobs.txt, pred.txt written first, out
   6520019c; 28 tiles: +0 2000019c; 2584 tiles: 0800019c/44e0019c); sides of 256: TDM stream one page higher (TDM +0x18,
   PDS da0003f000 +0x80); 1080x2410: TA +0x10 / 3D +0x90 = 0376c000 and the TDM stream move.
 - smelt-cmd now accepts linear targets of 1, 2, 4 or 8 tiles with sides below 256.
+- **[meas] 64x64 linear ran** with our own words (platform API phone_tri, 06:14): PASS 4032/4032 inside pixels, nothing outside.
