@@ -244,6 +244,21 @@ copy). Baseline FBC render: **N = 90-101** [meas, GFX-NOTES]. If the picture che
 - Next (inputs `gfxown/split.py`, made, **not run, needs approval; each may hang the GPU once like h2**): h1 plus the
   unreached bytes of one buffer: u15, u8, u6, u14, u16.
 
+**Third batch (2026-12-17, 3 of 6 runs, stopped at u8; no reboot, no fault address):**
+
+| Run | Result |
+|---|---|
+| control h1 | PASS, N = 184, fences fast (the GPU is fine after h2) |
+| u15 | PASS, N = 184: the other 0xed entries are not needed |
+| u8 | render: N = 184, 3D fence 16 us. **Copy: fence after 68.5 ms, readback untouched** |
+| u6, u14, u16 | not run |
+
+- **[meas]** The copy job needs some byte of buffer 8 the walker calls unreached; the render wrote the same number of words as
+  the control without them. The final driver has no copy (linear target), so these bytes do not matter for it.
+- u8 does not explain h2's N = 0: at least one of u6, u14, u16 (or a combination) must.
+- `rawtri --nocopy` (new): render only, prints the raw target words and a hash to compare with a control.
+- Next (**not run, needs approval**): `--nocopy` on h1 twice (is the hash stable?), then u6, u14, u16. Stop on a fence > 5 ms.
+
 Every patch was also applied by `rawtri_dry` on g0, so runs 5-7, 9, 10 can fall back to the unchanged baseline if runs 2-4
 fail. g1-g5 differ from g0 only in buffer contents (dry packets equal apart from host pointers).
 

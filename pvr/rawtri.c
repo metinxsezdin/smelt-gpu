@@ -428,6 +428,12 @@ static int do_render(void) {
 static int covered(int x, int y) { // the vendor run's picture (captri baseline), row by row
   int half = y >= 9 && y <= 23 ? (y - 9) / 2 + 1 : 0; return x + half >= 16 && x < 16 + half;
 }
+// --nocopy: no transfer job. Prints the raw (compressed) target words and their FNV-1a hash, to compare with a control run.
+static void show_target(void) {
+  volatile uint32_t *im = image->cpu; uint32_t h = 0x811c9dc5u;
+  for (uint32_t i = 0; i < 0x800; i++) { uint32_t w = im[i]; for (int b = 0; b < 4; b++) h = (h ^ (w >> (8 * b) & 0xff)) * 0x01000193u; if (w) printf("TGT %03x %08x\n", i, w); }
+  printf("TARGET HASH %08x (no copy job, no picture check)\n", h);
+}
 static int do_copy(void) {
   int tl = timeline("rawtri-TDM"); if (tl < 0) return -1;
   uint8_t fw0[16] = {0}; struct in_tctx it = {0, priv, U(fw0), 1, 4, 0, 0xffffffffu, 0x10}; struct out_handle ot = {0};
@@ -458,10 +464,11 @@ static int do_copy(void) {
 }
 
 int main(int argc, char **argv) {
-  int has_expect = 0; char *av[8]; int ac = 0; // take --patch FILE and --expect ABGR out; the rest is parsed as before
+  int has_expect = 0, nocopy = 0; char *av[8]; int ac = 0; // take --patch FILE and --expect ABGR out; the rest is parsed as before
   for (int i = 0; i < argc; i++) {
     if (i && i + 1 < argc && !strcmp(argv[i], "--patch")) { patch_file = argv[++i]; continue; }
     if (i && !strcmp(argv[i], "--vb")) { vb = 1; continue; }
+    if (i && !strcmp(argv[i], "--nocopy")) { nocopy = 1; continue; }
     if (i && i + 1 < argc && !strcmp(argv[i], "--expect")) { char *e; expect = (uint32_t)strtoul(argv[++i], &e, 16); if (*e) return 2; has_expect = 1; continue; }
     if (ac == 7) return 2;
     av[ac++] = argv[i];
@@ -470,8 +477,8 @@ int main(int argc, char **argv) {
   if (argc >= 3 && !strcmp(argv[1], "--dry")) { dry = 1; argv++; argc--; }
   if (argc == 4 && !strcmp(argv[1], "--kick")) { colour = (uint32_t)strtoul(argv[2], 0, 16); shift = atoi(argv[3]); if (shift < -8 || shift > 8) return 2; argc = 2; }
   int stage = argc != 2 ? 0 : !strcmp(argv[1], "--connect") ? 1 : !strcmp(argv[1], "--alloc") ? 2 : !strcmp(argv[1], "--context") ? 3 : !strcmp(argv[1], "--kick") ? 4 : 0;
-  if (!stage || ((patch_file || has_expect) && stage != 4)) {
-    fprintf(stderr, "usage: rawtri [--dry] --connect | --alloc | --context | --kick [COLOUR_ABGR_HEX SHIFT_PIXELS] [--patch FILE] [--expect ABGR_HEX] [--vb]\n"); return 2; }
+  if (!stage || ((patch_file || has_expect || nocopy) && stage != 4)) {
+    fprintf(stderr, "usage: rawtri [--dry] --connect | --alloc | --context | --kick [COLOUR_ABGR_HEX SHIFT_PIXELS] [--patch FILE] [--expect ABGR_HEX] [--vb] [--nocopy]\n"); return 2; }
   if (!has_expect) expect = colour;
   setvbuf(stdout, 0, _IOLBF, 0);
   if (stage >= 3 && load_cmd()) return 1;
@@ -481,7 +488,8 @@ int main(int argc, char **argv) {
   if (!r && stage >= 4 && patch_file) r = apply_patch(); // after the buffers are filled, before any GPU job
   if (!r && stage >= 3) r = do_context();
   if (!r && stage >= 4) r = do_render();
-  if (!r && stage >= 4) { r = do_copy(); if (r == 1) { wrong = 1; r = 0; } }
+  if (!r && stage >= 4 && nocopy) show_target();
+  else if (!r && stage >= 4) { r = do_copy(); if (r == 1) { wrong = 1; r = 0; } }
   // After any failure: no clean-up calls; closing the render node lets the kernel release everything in its own order.
   if (!r && stage >= 3) r = undo_context();
   if (!r && stage >= 2) r = do_free();
