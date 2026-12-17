@@ -221,6 +221,57 @@ fn block(s: &mut Vec<u32>, w: &[u32]) {
 /// Several pipelines, vertex buffers and many draws (DRAWS-NOTES 8, rules 11-15). Draw 0 must not blend
 /// (its state is the caller's full state), and a pipeline change cannot come with a viewport change (not seen).
 pub fn layout_ext(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs) -> DrawsOut {
+    layout_frag(draws, ext, pipes, p, &[])
+}
+
+/// One DOUTD of a fragment PDS data block: `words` 32-bit words from `src` to shared register / ao `dst`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FragDma {
+    pub src: u64,
+    pub dst: u32,
+    pub words: u32,
+}
+
+/// Uniform-buffer records (TARGET4-NOTES 11): one {address lo, address hi, size in bytes, 0} per buffer in binding
+/// order. The caller writes them (e.g. at 0x8000020c00) and DMAs 4n-1 words of them to S0 as the first [`FragDma`].
+pub fn ubo_records(bufs: &[(u64, u32)]) -> Vec<u32> {
+    bufs.iter().flat_map(|&(va, size)| [lo(va), hi(va), size, 0]).collect()
+}
+
+/// A texture/sampler descriptor DMA (SAMPLE-NOTES 5): 2 words from the descriptor page + offset to shared 0.
+pub fn sample_desc_dma(desc: u64) -> FragDma {
+    FragDma { src: desc, dst: 0, words: 2 }
+}
+
+/// Fragment PDS data block: DOUTD operands in first-fit slots (64-bit pairs on even words), then DOUTU {usc, hi} and
+/// its control 0 (vtx.py `dma_program`). One colour DMA -> 0x20 bytes, two DMAs -> 0x30, none -> 0x10.
+pub fn frag_block(dmas: &[FragDma], usc: u64, usc_hi: u32) -> Vec<u32> {
+    let mut w: Vec<Option<u32>> = Vec::new();
+    let mut put = |vals: &[u32]| {
+        let n = vals.len();
+        let mut i = 0;
+        while (0..n).any(|k| w.get(i + k).is_some_and(|x| x.is_some())) || (n == 2 && i % 2 == 1) {
+            i += 1;
+        }
+        if w.len() < i + n {
+            w.resize(i + n, None);
+        }
+        for (k, v) in vals.iter().enumerate() {
+            w[i + k] = Some(*v);
+        }
+    };
+    for (i, d) in dmas.iter().enumerate() {
+        put(&[lo(d.src), hi(d.src)]);
+        put(&[ctrl(d.dst, d.words, i + 1 == dmas.len())]);
+    }
+    put(&[((usc - USC) >> 2) as u32, usc_hi]);
+    put(&[0]);
+    w.into_iter().map(|x| x.unwrap_or(0)).collect()
+}
+
+/// [`layout_ext`] with the fragment DMAs given per draw (`frag[k]`; missing or None = the push colour DMA, 4 words
+/// to ao 1, ao 2 when blending). The pipeline's literals, uniform records and sampler descriptors go in this list.
+pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs, frag: &[Option<Vec<FragDma>>]) -> DrawsOut {
     assert_eq!(draws.len(), ext.len());
     let mut o = DrawsOut::default();
     let mut area: Vec<u32> = Vec::new();
@@ -272,7 +323,11 @@ pub fn layout_ext(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Program
             base
         };
         o.objects.push((lit, pi.literals.to_vec()));
-        let fs = [lo(colour), hi(colour), ctrl(1 + pi.blend as u32, 4, true), 0, ((pi.usc_frag - USC) >> 2) as u32, 2 * !pi.blend as u32];
+        let dmas = match frag.get(k) {
+            Some(Some(l)) => l.clone(),
+            _ => vec![FragDma { src: colour, dst: 1 + pi.blend as u32, words: 4 }],
+        };
+        let fs = frag_block(&dmas, pi.usc_frag, 2 * !pi.blend as u32);
         let fs_off = add(&fs, r4(fs.len()), &mut area);
         let sh: Vec<u32> = if pi.fetch {
             vec![lo(lit), hi(lit), ctrl(2, 2, true), 0]
@@ -387,6 +442,16 @@ pub fn layout_ext(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Program
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frag_block_sizes() {
+        let c = FragDma { src: 0x80_0037_5020, dst: 1, words: 4 };
+        let l = FragDma { src: 0x80_0037_5100, dst: 5, words: 4 };
+        let u = 0xe0_0024_9680;
+        assert_eq!(frag_block(&[c], u, 2), vec![0x0037_5020, 0x80, 0x9000_2004, 0, 0x925a0, 2]);
+        assert_eq!(r4(frag_block(&[c, l], u, 2).len()), 12);
+        assert_eq!(r4(frag_block(&[], u, 2).len()), 4);
+        assert_eq!(ubo_records(&[(0x80_0037_2000, 0x40)]), vec![0x0037_2000, 0x80, 0x40, 0]);
+    }
     #[test]
     fn state_bytes_fit() {
         assert_eq!(state_bytes(HEADER_FULL), 0x5c);
