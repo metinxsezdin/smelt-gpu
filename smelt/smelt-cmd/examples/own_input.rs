@@ -42,11 +42,9 @@ pub fn build(base: &Snapshot, ops: &Operands) -> Result<Snapshot, String> {
     d.layout.state_record = ta[0x18 / 4] as u64 | ((ta[0x1c / 4] & 0xff) as u64) << 32; // hi 0x20080: bits 32-39 in the low byte
     d.layout.spm = 0x80_0000_0000 | rd(base, 0xf0_4001_0028, 1).ok_or("no SPM texture state")?[0] as u64;
     p.eot_word = 0x0400_3100; // [meas lod13, blur1: every textured capture; rawtri 0x04001100]
-    let (b, _) = passes::blur_pass(&d, &smelt_cmd::fixed::geom_ctx_input(), sync, d.clear, &[ops.draw.clone()], &[ops.ext.clone()],
+    let (b, o) = passes::blur_pass(&d, &smelt_cmd::fixed::geom_ctx_input(), sync, d.clear, &[ops.draw.clone()], &[ops.ext.clone()],
         &[ops.pipe], &p, 0, &[Some(ops.prog.clone())], None).map_err(|e| e.to_string())?;
-    // Single target: pass_draws cuts the render / background / end-of-tile blocks for build_with_pass, which then
-    // takes the plain build path and does not write them; layout_prog's own blocks are the right ones [meas blur1].
-    let o = smelt_cmd::draws::layout_prog(&[ops.draw.clone()], &[ops.ext.clone()], &[ops.pipe], &p, &[Some(ops.prog.clone())]);
+    // the draws part (stream, PDS data area with the pass blocks, constants) comes from blur_pass (passes.rs 9783224)
     // Of the single-target build keep the commands and the image / texture states. Its constants block, VDM stream
     // and PDS data patches belong to rawtri's one-triangle layout (layout_prog replaces them); its TDM stream, TDM PDS
     // data and copy source state are for the copy rawtex does not send.
