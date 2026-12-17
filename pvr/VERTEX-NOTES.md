@@ -323,3 +323,10 @@ For the Rust `draw`: the same two things (6 floats at the vertex buffer, the USC
 Still missing before a vertex program can be written without vendor words: the slot field and bit 7 (a batch varying only
 the output order with fixed sources: e.g. `vec4(pos, 0.5, 1.0)` vs `.yxzw`, `.xywz`, `.zwxy` with distinct literals), and
 the shared numbering of varying programs.
+
+## 9. Runs of section 8 on the phone (2026-12-17, iOS off) [meas]
+- R1 (vertex-buffer dump replayed), R2 (positions shifted 4 px in our vertex buffer), R3 (x and y sources swapped by bit 12 of two
+  groups): **3 of 3**, every predicted row equal. The vertex buffer is ours and patched vertex code runs.
+- **R4 failed:** the w group replaced by `8220253a` drew nothing (clear colour everywhere, no fault, the copy worked). So the reading
+  "that word writes w from S2 = 0.5" is wrong or incomplete here (source, slot or bit 7). Not explained yet.
+- R5 was not run (stop rule).
