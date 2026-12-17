@@ -768,3 +768,34 @@ fn premultiplied_over_move_form() {
     assert_eq!(write_word_allowed(0xf4b2_34aa).unwrap(), 0xf4b2_34aa);
     assert!(write_word_allowed(0x8000_0000).is_err());
 }
+
+/// mix(a, b, t) = fma(t, b - a, a) and llvm.fmuladd = fma (one rounding), scalar and v2, in the interpreter.
+#[test]
+fn mix_and_fmuladd_interpreted() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::{Input, Op, Output};
+    let f = compile("p_mix").unwrap_or_else(|e| panic!("{e}"));
+    let g = passes::optimise(&f).unwrap();
+    let key = g
+        .insts
+        .iter()
+        .find_map(|i| match &i.op {
+            Op::Input {
+                input: i @ Input::Varying { .. },
+                ..
+            } => Some(i.clone()),
+            _ => None,
+        })
+        .unwrap();
+    for (x, y, z) in [(0.0f32, 1.0f32, 0.25f32), (-3.5, 2.0, 0.7), (0.1, 0.3, 1.0), (5.0, -1.0, 0.0)] {
+        let mut env = Env::default();
+        env.set(key.clone(), &[x, y, z, 0.0].map(f32::to_bits));
+        let r = run(&g, &env, None).unwrap();
+        let got: Vec<u32> = (0..4)
+            .map(|c| r.outputs[&(Output::Color { target: 0 }, c)])
+            .collect();
+        let mix = |a: f32, b: f32, t: f32| t.mul_add(b - a, a);
+        let want = [mix(x, y, z), x.mul_add(y, z), mix(x, y, z), mix(y, x, z)].map(f32::to_bits);
+        assert_eq!(got, want, "{x} {y} {z}");
+    }
+}

@@ -1998,6 +1998,20 @@ fn fold_intrinsic(
             let m = cx.f.push(rty, Op::Bin(BinOp::FMax, x, lo));
             Ok(Some(LV::Val(cx.f.push(rty, Op::Bin(BinOp::FMin, m, hi)))))
         }
+        // mix(a, b, t) = fma(t, b - a, a): the measured fsub (add with negate, backend FSub) and fma groups
+        // (ISA-FRAG-NOTES 3.3 fit 52/52; FLOW-NOTES 4.2 shows the vendor's compute mix as sub then fma-like).
+        // Half: computed as f32 like air.fma on half (same last-bit caveat).
+        "air.mix" | "air.fast_mix" if args.len() == 3 => {
+            let (a, b, t) = (cx.val(args[0])?, cx.val(args[1])?, cx.val(args[2])?);
+            let d = cx.f.push(rty, Op::Bin(BinOp::FSub, b, a));
+            Ok(Some(LV::Val(cx.f.push(rty, Op::Fma(t, d, a)))))
+        }
+        // llvm.fmuladd may be fused or not: the measured fma group (one rounding), as `a*b+c` contracts on this GPU
+        // (ISA-ALU-NOTES: fmac = fma, identical words).
+        "llvm.fmuladd" if args.len() == 3 => {
+            let (a, b, c) = (cx.val(args[0])?, cx.val(args[1])?, cx.val(args[2])?);
+            Ok(Some(LV::Val(cx.f.push(rty, Op::Fma(a, b, c)))))
+        }
         "air.fmax" | "air.fmin" | "air.fast_fmax" | "air.fast_fmin" if half && args.len() == 2 => {
             let (a, b) = (cx.val(args[0])?, cx.val(args[1])?);
             let op = if base.ends_with("max") {

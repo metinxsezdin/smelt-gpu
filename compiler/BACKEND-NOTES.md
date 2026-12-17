@@ -208,3 +208,18 @@ Census (run1): this category 19,315 -> 8,548 first, 30,811 -> 17,254 any; compil
 shaders freed now stop on their real refusals (texture sample consumers, air.dot order, fwidth, 16-bit memory).
 What is left is a real dependency on a refused value (placeholder): fwidth, 16-bit memory, dot, mix, sqrt/rsqrt,
 8-bit conversions. It disappears when those are solved; no branch/predicate measurement is needed for it.
+
+## 2026-12-18: mix and llvm.fmuladd lowered; the other fragment intrinsics stay refused
+
+- `air.mix` / `air.fast_mix` (f32, f16 as f32): `fma(t, b - a, a)` from the measured fsub (backend FSub, add with
+  negate) and fma groups (ISA-FRAG-NOTES 3.3 fit 52/52; FLOW-NOTES 4.2: the vendor's compute mix is sub then fma-like).
+  `llvm.fmuladd` = fma (ISA-ALU-NOTES: `a*b+c` contracts to the same words as fma). Test `mix_and_fmuladd_interpreted`.
+- Census (run1): `intrinsic air.mix` 1,321 first / 11,531 any -> gone; compiles 25,329 (18.7 %) and drawable 24,386
+  (18.0 %) unchanged: every shader freed still has another refusal (fwidth, sqrt/rsqrt, dot, 16-bit memory, 8-bit).
+- Still refused, not measured: fragment dot order (one sample, b22); sqrt/rsqrt/fast_* (INTR-NOTES 7: one-word
+  0x1a form, bits 17-18 [guess, n=5]); fwidth/dFdx/dFdy (no capture); half loads/stores and 8/16-bit integer loads
+  and casts (no capture); f32<->f16 conversion of computed values; u8->f32 conversion.
+- Capture batch these would need (not prepared): fragment dot2/dot3/dot4 of two different varyings (lane order);
+  sqrt, rsqrt, fast_sqrt, fast_rsqrt of a varying lane (f32 and f16); fwidth, dfdx, dfdy of a varying (f32, f16);
+  half uniform loaded from a buffer at offsets 0/2/6; uchar and ushort buffer loads -> float; float -> half -> float
+  of a varying.
