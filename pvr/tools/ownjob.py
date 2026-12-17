@@ -14,7 +14,9 @@ BASE: a mkk03 base of a vendor capture (scratchpad only). Steps, in this order, 
   5. README.txt: inputs, the words that differ from BASE, the checks, the run form. No phone script is written.
 Vendor data in the inputs: never into the repository.
 """
-import argparse, hashlib, os, re, subprocess, sys
+import sys
+sys.path = [x for x in sys.path if x != sys.path[0]]  # tools/dis.py would shadow the standard dis module
+import argparse, hashlib, os, re, subprocess  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
