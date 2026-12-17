@@ -102,3 +102,26 @@ problems for both. Each directory has predictions.json and its sha256.
 - A texture read in one branch, so the body cannot fold (real jumps).
 Every condition has the same truth at every pixel, so the picture check is exact (expect=). Run when the coordinator
 says so: `python3 pvr/sh/runcap.py SP/flt3/fit --phone /data/local/tmp/pvrflt3` (and `blind`), under phone.lock.
+
+## 9. flt3 run (2026-12-17 06:51-06:52, 51 of 51, all pictures PASS) and decode
+The run overlapped another vendor batch for its first runs (a lock had been removed by mistake). Checked: all 51 PASS,
+and every family has one stable program shape, so nothing looks odd and nothing was repeated. Tools: `flow.py f3check`
+(fit), `f3freeze` (`SP/flt3/frozen.json`, sha256 `6e25e075...`), `f3blind` (scored once, `SP/flt3/blind_score.txt`).
+Program location: a uniform condition puts the program at 0x..9680 (0x..9600 then holds a 4-group stub); a varying
+condition puts it at 0x..9600.
+
+| Fragment field | Rule | Score |
+|---|---|---|
+| compare word 1, condition bits 44/48/49 | **same as compute**: lt 111, le 101, gt 001, ge 011, eq 010, ne 000 | fit 15/16, blind 7/9 byte for byte (the whole compare group) |
+| compare forms | uniform vs literal `0c2217af ..2888`; uniform vs uniform `04267723 ..0800` (bit 45 clear, bit 53 set); temp vs literal `4c220faf`; varying vs literal: fragcoord group + `4802c7af ..2828` | [meas] per form |
+| literal in a compare | slot C = fragment table index (0.5 -> 2, 2.0 -> 0); word 0 bits 2 + 27 and word 1 bit 39 set for a literal; 0.0 has no bit 27/39 (zero source); 0.3 and -1.0 add word 1 bit 37 | [fit]; 7.0 blind WRONG (its index was not known) |
+| the vendor rewrites conditions that are known false | ge(varying, 100) compiles as lt and le as gt, with the select arms swapped | fit 1 miss, blind 1 miss: **a compiler must emit the compare it wants, not expect a 1:1 copy** |
+| select | **no separate select op**: each output channel is a pair of convert-form output groups, the first with word 1 bit 62 (predicated). The sources are shared-register indices, which move with allocation (p.c.x is A=2 or A=4 depending on what else is read) | group count blind 3/4 (miss: a 1-channel select with both arms changed gave 9 groups, not 7). Byte-level select fields not decoded |
+| u32/i32 compare on a uniform | a 2-group integer compare (`06206350 8590..`), then the same output pairs | shape blind 1/1; fields not decoded |
+| texture read in one branch | **no jump**: the sample is issued unconditionally, then the output is predicated | shape blind 1/1. Real fragment jumps are still not seen |
+
+**Can compare + select be emitted in a fragment shader from field rules?** Partly. The compare group can be built
+from rules for the condition (all six) and for a table literal in C, given the form template of its operand kinds
+(blind 7/9 byte for byte). The select half cannot yet: it is a predicated pair of output groups per channel whose
+source fields are shared-register indices, and the allocation that numbers them is not decoded. A compiler can copy a
+captured program of the same shape and change the condition bits.

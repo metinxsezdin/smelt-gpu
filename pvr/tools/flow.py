@@ -173,3 +173,69 @@ def fblind(sp):
     L_.append(f"BLIND fragment {t[0]}/{t[1]}"); open(o, "w").write("\n".join(L_) + "\n"); print("\n".join(L_))
 if __name__ == "__main__" and sys.argv[1:2] == ["ffreeze"]: ffreeze(SPd(sys.argv[2:]))
 if __name__ == "__main__" and sys.argv[1:2] == ["fblind"]: fblind(SPd(sys.argv[2:]))
+
+# ---------------------------------------------------------------- flt3: fragment compare + select (FLOW-NOTES 9)
+def fsegs(p, a0=0xe000249600, n=256):
+    """non-zero segments [(addr, groups)] of the fragment code page; the uniform-condition programs are at 0x..9680,
+    the varying ones at 0x..9600 (0x..9600 holds a 4-group stub when 0x..9680 is used) [meas]"""
+    import frag_fields as FF
+    ws = FF.words(FF.load_dump(p), a0, n); S = []; i = 0
+    while i < n:
+        if ws[i] == 0: i += 1; continue
+        st = i; g, c = [], []
+        while i < n and not (ws[i] == 0 and not c):
+            c.append(ws[i]); i += 1
+            if c[-1] >> 31: g.append(c); c = []
+        S.append((a0 + 4 * st, g))
+    return S
+def fmain(p):
+    S = fsegs(p); return (S[1] if len(S) > 1 else S[0])[1]
+def cmpgroup(g):
+    """the f32 compare group: first 2-word group whose word 1 has bit 13 (45) set and bits 35/43 (`..08`, `..28`)"""
+    for x in g:
+        if len(x) == 2 and x[1] >> 11 & 1 and x[1] >> 31 and not x[1] & 0x7f000000: return x   # word 1 bit 43 set (bit 45 is clear in the register-register form)
+def setcond(x, cond):
+    w = x[1]
+    for b, v in zip(CBITS, FCOND[cond]): w = w & ~(1 << (b - 32)) | v << (b - 32)
+    return [x[0], w]
+def f3pred(sp):
+    d = os.path.join(sp, "flt3"); fit = {s["name"]: s for s in json.load(open(os.path.join(d, "fit", "spec.json")))}
+    P = {}
+    for s in json.load(open(os.path.join(d, "blind", "spec.json"))):
+        n = s["name"]
+        if s["kind"] == "cmp":   # template: a fit run with the same operand pair, any condition; condition bits replaced
+            t = next((m for m, f in fit.items() if f["kind"] == "cmp" and (f["a"], f["b"]) == (s["a"], s["b"])), "k_K2")   # k_K7: index of 7.0 unknown, expected WRONG
+            g = fmain(os.path.join(d, "fit", "out", t + ".va.ta3d")); P[n] = dict(kind="cmp", want=["%08x" % v for v in setcond(cmpgroup(g), s["cond"])], tmpl=t)
+        elif s["kind"] == "sel":  # structure: same group count as the fit select with the same channel count
+            t = next(m for m, f in fit.items() if f["kind"] == "sel" and f["n"] == s["n"])
+            P[n] = dict(kind="ngroups", want=len(fmain(os.path.join(d, "fit", "out", t + ".va.ta3d"))), tmpl=t)
+        elif s["kind"] == "icmp": P[n] = dict(kind="ngroups", want=len(fmain(os.path.join(d, "fit", "out", "i_slt.va.ta3d"))), tmpl="i_slt")
+        elif s["kind"] == "tex": P[n] = dict(kind="ngroups", want=len(fmain(os.path.join(d, "fit", "out", "x_var.va.ta3d"))), tmpl="x_var")
+    return P
+def f3freeze(sp):
+    f = os.path.join(sp, "flt3", "frozen.json")
+    if os.path.exists(f): sys.exit("frozen")
+    j = json.dumps(f3pred(sp), indent=0, sort_keys=True); open(f, "w").write(j)
+    h = hashlib.sha256(j.encode()).hexdigest(); open(f + ".sha256", "w").write(h + "\n"); print("frozen", h)
+def f3blind(sp):
+    o = os.path.join(sp, "flt3", "blind_score.txt"); f = os.path.join(sp, "flt3", "frozen.json")
+    if os.path.exists(o): sys.exit("already scored: " + open(o).read())
+    j = open(f).read(); assert hashlib.sha256(j.encode()).hexdigest() == open(f + ".sha256").read().strip()
+    L_ = []; t = [0, 0]
+    for n, p in sorted(json.loads(j).items()):
+        g = fmain(os.path.join(sp, "flt3", "blind", "out", n + ".va.ta3d"))
+        got = ["%08x" % v for v in (cmpgroup(g) or [])] if p["kind"] == "cmp" else len(g)
+        ok = got == p["want"]; t[0] += ok; t[1] += 1; L_.append(f"{n:14} {'RIGHT' if ok else 'WRONG'} want {p['want']} got {got}")
+    L_.append(f"BLIND flt3 {t[0]}/{t[1]}"); open(o, "w").write("\n".join(L_) + "\n"); print("\n".join(L_))
+def f3check(sp):   # fit: condition rule on every fit compare (template = c_lt of the same pair)
+    d = os.path.join(sp, "flt3", "fit"); S = json.load(open(os.path.join(d, "spec.json"))); ok = n = 0
+    for s in S:
+        if s["kind"] != "cmp" or s["name"].startswith("k_"): continue   # k_: the constant changes word 0/1 (not a condition test)
+        g = cmpgroup(fmain(os.path.join(d, "out", s["name"] + ".va.ta3d")))
+        tn = next(x["name"] for x in S if x["kind"] == "cmp" and (x["a"], x["b"]) == (s["a"], s["b"]) and x["name"] != s["name"]) if s["name"].startswith("c_") else "k_K2"
+        t = cmpgroup(fmain(os.path.join(d, "out", tn + ".va.ta3d")))
+        r = g is not None and setcond(t, s["cond"])[1] == g[1]; ok += r; n += 1
+        if not r: print("  fit", s["name"], g)
+    print(f"fit fragment condition word (word 1 from the same pair's lt run): {ok}/{n}")
+for _c, _f in (("f3freeze", f3freeze), ("f3blind", f3blind), ("f3check", f3check)):
+    if __name__ == "__main__" and sys.argv[1:2] == [_c]: _f(SPd(sys.argv[2:]))
