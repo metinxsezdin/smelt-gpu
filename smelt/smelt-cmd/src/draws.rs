@@ -242,6 +242,13 @@ pub struct FragDma {
     pub words: u32,
 }
 
+/// Term word 1: the last 32-pixel block index per axis, (ceil(w/32)-1) << 18 | (ceil(h/32)-1).
+/// [meas 148/150 sized captures, 56 sizes 32x32..2400x1080 (capsz, capsz2, cap12, cap16, obw, present p2 0x00600036);
+/// the 2 misses are cap6 z06_100x7, whose name is not its target size]
+pub fn term_extent(w: u32, h: u32) -> u32 {
+    (w.div_ceil(32) - 1) << 18 | (h.div_ceil(32) - 1)
+}
+
 /// Uniform-buffer records (TARGET4-NOTES 11): one {address lo, address hi, size in bytes, 0} per buffer in binding
 /// order. The caller writes them (e.g. at 0x8000020c00) and DMAs 4n-1 words of them to S0 as the first [`FragDma`].
 pub fn ubo_records(bufs: &[(u64, u32)]) -> Vec<u32> {
@@ -563,7 +570,7 @@ pub fn layout_prog_opt(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Pr
     }
     let np = pairs.len() / 2; // count word at 2n + 6, +2 for odd n (fit n = 1, 2, 8; cap24 n = 3, 11)
     let count = (2 * np + 6 + 2 * (np % 2)).max(10);
-    let mut tv = vec![0x0200_0000, 0, 0, 0];
+    let mut tv = vec![0x0200_0000, term_extent(p.width, p.height), 0, 0];
     tv.extend(&pairs);
     tv.resize(count, 0);
     tv.extend([(pairs.len() / 2) as u32, 0, p.clear, 0, 0, 0, p.eot_word]);
@@ -582,6 +589,16 @@ pub fn layout_prog_opt(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn term_extent_sizes() {
+        assert_eq!(term_extent(32, 32), 0);
+        assert_eq!(term_extent(780, 1740), 0x0060_0036);
+        assert_eq!(term_extent(1080, 2410), 0x0084_004b);
+        assert_eq!(term_extent(100, 36), 0x000c_0001);
+        assert_eq!(term_extent(2400, 1080), 0x0128_0021);
+        assert_eq!(term_extent(32, 192), 5);
+    }
+
     #[test]
     fn frag_block_sizes() {
         let c = FragDma { src: 0x80_0037_5020, dst: 1, words: 4 };
