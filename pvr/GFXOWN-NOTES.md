@@ -259,6 +259,22 @@ copy). Baseline FBC render: **N = 90-101** [meas, GFX-NOTES]. If the picture che
 - `rawtri --nocopy` (new): render only, prints the raw target words and a hash to compare with a control.
 - Next (**not run, needs approval**): `--nocopy` on h1 twice (is the hash stable?), then u6, u14, u16. Stop on a fence > 5 ms.
 
+**Fourth batch, `--nocopy` (2026-12-17, 4 of 5 runs, stopped at u14; no reboot, no fault address):**
+
+| Run | Result |
+|---|---|
+| h1 twice | N = 184, target hash 9f7f0d65 both times: the raw target is repeatable and usable as a check |
+| u6 | same hash: the unreached bytes of buffer 6 are not needed |
+| u14 | **N = 0, 3D fence after 57.7 ms** (hang and recovery [inf], as h2) |
+| u16 | not run |
+
+- **[meas]** u14 is enough to reproduce h2's failure. u14 had zeroed the word `f4001002` (dout.U, end) that sits 0x20 bytes after each
+  USC descriptor (0x1d6a0 bg, 0x1d7a0 prbg, 0x1dba0 per-pixel). ISA-FRAG-NOTES section 4 already had this word for
+  0x1db80; our walker did not follow it, so it was our mistake, not an unknown piece. **[inf]** that is why u14 hung; run w14 tests it.
+- `gfxreach.py` now marks descriptor + 0x20. Page 0xda00000000 holds the same word at +0x20 and +0x80.
+- Next (inputs `gfxown/fixed.py`, **not run, needs approval**), all `--nocopy`, expected hash 9f7f0d65: w14, w16, w2 (= h2
+  fixed), w3 (= h3 fixed), w3 + p_prbg, w3 + p_bg (the last must give another hash).
+
 Every patch was also applied by `rawtri_dry` on g0, so runs 5-7, 9, 10 can fall back to the unchanged baseline if runs 2-4
 fail. g1-g5 differ from g0 only in buffer contents (dry packets equal apart from host pointers).
 

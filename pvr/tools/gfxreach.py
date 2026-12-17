@@ -101,6 +101,8 @@ class G:
             return
         s.mark(a, 8, 'PDS data', why + ' (USC descriptor %08x %08x)' % tuple(ws))
         s.usc(USC + (ws[0] << 2), why)
+        if (s.w(a + 0x20) or [0])[0] == 0xf4001002:   # dout.U end: the PDS code that starts it [meas: u14, GFXOWN-NOTES]
+            s.mark(a + 0x20, 4, 'PDS code', why + ' (dout.U at descriptor + 0x20)')
 
     def pds_prog(s, code, data, why, preload=0, ndata=None):
         key = ('pds', code, data)
