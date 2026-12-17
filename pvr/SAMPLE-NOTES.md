@@ -319,3 +319,19 @@ chaind13: 13 distinct literal offsets and weights, none in the hardware constant
   and that no vendor binary or whole dump is stored (the test reads the capture from the scratchpad only).
 - Mac check: emitted words = chaind13 in all 93 groups (test); literal block for new values (own13) by
   chain13_literals; predicted picture by plain arithmetic (sum of w_k x texel_k, then the f16/unorm model).
+
+### 6.9 Batch blur3: the blur 020335d65f shape (own shader, tools/blur_gen.py, captri12v; 19:24, 2 runs, no stop)
+Shape from our IR (a48954cef083cbd35): 13 textureLod of one texture, LOD = UBO word 2, coordinate = (U.x, U.y) * k_i
++ uv with U = UBO words 4 and 8 (our UBO is at binding 3, the real one at 1), s6 = centre from uv,
+o = (((gA*wA) + (s6*wc)) + (gB*wB)) + (gC*wC), gA = ((s5+s2)+s7)+s10, gB = ((s3+s1)+s9)+s11, gC = ((s4+s0)+s8)+s12.
+Texture: one mip level (captri has no mip upload), so LOD = 0 and the LOD source is not tested by the picture.
+- Pictures: A 0xff3e4351, B 0xeb373e49 read in memory order (BGRA), both PASS against the predicted RGBA words.
+- [meas] The vendor splits the work: the main fragment program (page 0x9600, 93 groups) is **identical word for word in
+  A and B**. The products U * k go into a separate per-draw program (page 0x9900: mul groups + one-word stores into
+  shared registers), whose words depend on the literal layout: A 35 groups, B 36.
+- [meas] Literal block (consts, from file offset 0xeb3b8): the offsets k in sample order without the centre (x, y per
+  sample), then wc, wA, wB, wC. The vendor keeps one literal per |value|: A has k = 0.025 and -0.025, stored once (23
+  offset literals), B has 24 distinct values. That is the only reason A's and B's per-draw programs differ (groups
+  10-20 shift by one).
+- Held-out result: main program 93/93 on B with the template from A; per-draw program 29 of 36 groups equal, the rest
+  shifted by A's duplicate literal. With distinct |k| (the B case) the per-draw program is the generic form.
