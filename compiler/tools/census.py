@@ -111,6 +111,14 @@ def vertex_formats(run_dir):
                     if isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict):
                         c = item[1]
                         cols.append('c%s:%s%s' % (item[0], mc.fmt_name(c.get('pixelFormat')), '+blend' if c.get('blendingEnabled') else ''))
+                pmi = []
+                for item in d.get('colors') or []:
+                    if isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict):
+                        c = item[1]
+                        if c.get('blendingEnabled') and all(c.get(k, dflt) == v for k, v, dflt in PREMUL):
+                            pmi.append(int(item[0]))
+                key = (fn.get(mc.obj(d.get('vertex'))), fn.get(mc.obj(d.get('fragment'))), ' '.join(cols))
+                if pmi: PM_COLS[key] = set(pmi)
                 vd = d.get('vertexDescriptor'); at = (vd or {}).get('attributes') if isinstance(vd, dict) else None
                 fm = ','.join('%d=%d' % (x['attributeIndex'], x['format']) for x in at or [] if isinstance(x, dict) and x.get('format'))
                 out[(fn.get(mc.obj(d.get('vertex'))), fn.get(mc.obj(d.get('fragment'))), ' '.join(cols))] = fm
@@ -163,16 +171,26 @@ def pass_uses(run_dir):
     return out
 
 
+# premultiplied over: (sourceRgb, destRgb, sourceAlpha, destAlpha) = (one, oneMinusSourceAlpha) x2, add, all channels
+PREMUL = [('sourceRgbBlendFactor', 1, 1), ('destinationRgbBlendFactor', 5, 0), ('sourceAlphaBlendFactor', 1, 1),
+          ('destinationAlphaBlendFactor', 5, 0), ('rgbBlendOperation', 0, 0), ('alphaBlendOperation', 0, 0), ('writeMask', 15, 15)]
+PM_COLS = {}  # pso key -> colour indices with premultiplied-over blending (filled by vertex_formats)
+
 # what the command side can draw today (smelt-cmd passes.rs / draws.rs), checked after both functions compile
 DRAW_FORMATS = {'BGRA8Unorm', 'RGBA8Unorm'}
-VERTEX_HEADERS = {4, 5, 6, 8, 12}  # draws::vertex_header
+VERTEX_HEADERS = {4, 5, 6, 8, 10, 12}  # draws::vertex_header (10: 0x08500050, 0f371b6)
 
 
-def draw_refusals(cols, vout):
+def draw_refusals(cols, vout, pm=()):
     r = []
     for c in cols.split():
         fmt = c.split(':', 1)[1]
-        if fmt.endswith('+blend'): r.append('draw: blending not measured'); fmt = fmt[:-6]
+        if fmt.endswith('+blend'):
+            # premultiplied over is measured for the packed-output write only (800076aa -> f4b234aa, TEXTURE-NOTES
+            # 13.6; phone q6/q7/g3); our compiled programs write ALU results (8012686a family): not measured
+            r.append('draw: premultiplied over (write of a computed colour not measured)' if int(c[1:c.index(':')]) in pm
+                     else 'draw: blending not measured')
+            fmt = fmt[:-6]
         if fmt not in DRAW_FORMATS: r.append('draw: target format %s not measured' % fmt)
     m = re.search(r'outputs=(\d+)', vout or '')
     if m and int(m.group(1)) not in VERTEX_HEADERS: r.append('draw: %s vertex outputs (no vertex header)' % m.group(1))
@@ -237,6 +255,7 @@ def main():
     total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []
     compiled = 0
     for (v, f, cols), n in uses.items():
+        cols0 = cols
         dc = sorted(deadcols.get((v, f, cols), set()))
         rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), ''), frag_keys(f)), one(f, 'fragment', dead=','.join(map(str, dc)))
         cols = ' '.join(c for c in cols.split() if int(c[1:c.index(':')]) not in dc)
@@ -244,7 +263,7 @@ def main():
         if not reasons: compiled += n
         # draw refusals always (formats and blending do not depend on compiling; the vertex output count only
         # when the vertex function was accepted)
-        reasons = reasons + [d for d in draw_refusals(cols, rv[2] if rv[0] else '') if d not in reasons]
+        reasons = reasons + [d for d in draw_refusals(cols, rv[2] if rv[0] else '', PM_COLS.get((v, f, cols0), ())) if d not in reasons]
         per.append((n, reasons))
         if not reasons: acc += n
         else: first[reasons[0]] += n
