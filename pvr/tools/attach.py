@@ -5,7 +5,7 @@
                                     reload program, clear DMA words (all words, nothing interpreted)
   attach.py eot ATT...              end-of-tile program words; ATT = slot:fmt[:t] (t = not stored), fmt rgba8 bgra8 rgba16f r32f
   attach.py predict ATT...          every feature the rules predict for one attachment list
-  attach.py check CAPDIR [--held NAMES] [--only NAMES]
+  attach.py check CAPDIR [--held NAMES] [--only NAMES] [--wide CAPTURE.va.ta3d]
                                     rebuild the features for every capture whose .out has a CONFIG10/CONFIG6 natt line
                                     and compare; fit and held-out counted apart. 'unknown' (no rule) is not scored.
 
@@ -74,12 +74,15 @@ def tile_write(off, nregs):
     return 0x800076aa | rev3(off) << 17 | (0x120000 if nregs == 2 else 0)
 
 
-OTHER_EOT = [0x0000025c, 0x83800000, 0x0000019c, 0x80000410, 0x6520019c, 0x80004470, 0x0400019c, 0x80010488, 0x0000419c,
-             0x80014400, 0x5158c210, 0x0290340d, 0x04042208, 0x80000021, 0x010014aa, 0x21000030, 0x8000000e, 0x6520019c,
-             0x80004468, 0x0c00019c, 0x80010488, 0x5158c210, 0x0290340d, 0x04042208, 0x80000021, 0x8000061c, 0x010050aa,
-             0x21000030, 0x8000000e, 0x0000025c, 0x93800000, 0x8000031c]
+OTHER_EOT = None   # the wide end-of-tile program: vendor code, never stored here; load_wide() reads it from a capture
 # [const over 9 captures: e01 e02 e04 e06 e07 e08 e10 e12 n10] end-of-tile for a tile above 4 words, whatever the formats,
 # order or store mask. e09 (three RGBA16F) differs in two words (80004408, 80004418): refused.
+
+
+def load_wide(path):
+    """Reads the wide end-of-tile program from a capture of a >4-word pass (default cap10 n10_3h)."""
+    global OTHER_EOT
+    OTHER_EOT = eot_join(load(path))
 
 
 def store_group(slot, fmt, k, last, off):
@@ -97,7 +100,7 @@ def store_group(slot, fmt, k, last, off):
 
 def eot(atts):
     if tile_words(atts) > 4:
-        if [f for _, f, _ in atts] == ['rgba16f'] * 3: return None
+        if [f for _, f, _ in atts] == ['rgba16f'] * 3 or OTHER_EOT is None: return None
         return list(OTHER_EOT)
     of = offsets(atts); st = [(s, f) for s, f, t in atts if not t]
     gs = [store_group(s, f, k, k == len(st) - 1, of[s]) for k, (s, f) in enumerate(st)]
@@ -272,6 +275,7 @@ def main(a):
             f = features(load(os.path.join(a[1], n + '.va.ta3d'))); print(n)
             for k, v in f.items(): print('  %-14s %s' % (k, fmt(v)))
         return 0
+    if '--wide' in a: load_wide(a[a.index('--wide') + 1])
     if a[0] == 'check':
         held = a[a.index('--held') + 1].split(',') if '--held' in a else ()
         only = a[a.index('--only') + 1].split(',') if '--only' in a else None

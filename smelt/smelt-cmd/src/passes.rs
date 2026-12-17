@@ -325,5 +325,10 @@ pub fn build_pass(atts: &[Attachment], width: u32, height: u32, wide_eot: Option
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return Err(Error::Size { width, height });
     }
+    // Every multi-attachment capture is a 32x32 optimal (FBC) target. The end-of-tile `19c` words change with the tile
+    // count and with FBC off (TARGET-NOTES 6.2, 6.5), so other sizes are not proven.
+    if (width, height) != (32, 32) {
+        return Err(refuse(&format!("{width}x{height} multi-attachment pass (only 32x32 optimal targets captured)")));
+    }
     Ok(PassOut { layout: tile_layout(atts)?, eot: eot_program(atts, wide_eot)?, clear: clear_setup(atts)? })
 }

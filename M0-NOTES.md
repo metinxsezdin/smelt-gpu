@@ -261,14 +261,15 @@ not recorded). "Pass rules" = `smelt-cmd` `passes.rs` (ATTACH-NOTES 7-8: tile la
 | Shape | Passes | Draws | Pass rules |
 |---|---|---|---|
 | A: BGRA8 stored + memoryless RGBA16F (clear 8115, dontCare 327, load 113) | 8,555 (45.2 %) | 14,434 (9.7 %) | built (4-word tile) |
-| B: colour 0 "?" (load) + memoryless RGBA16F + memoryless R32F | 4,402 (23.3 %) | 121,755 (81.8 %) | built if colour 0 is a 1-word format (BGRA8: 4-word tile); RGBA16F would be 5 words: only with the caller's wide end-of-tile program |
+| B: colour 0 BGRA8 (the drawable: 99.8 % of pipeline binds in these passes name c0 BGRA8Unorm, 0.2 % fmt554) (load) + memoryless RGBA16F + memoryless R32F | 4,402 (23.3 %) | 121,755 (81.8 %) | built (4-word tile, 32x32 proven only) |
 | C: RGBA16F stored + memoryless RGBA16F (load 2188, clear 1340) | 3,528 (18.7 %) | 8,233 (5.5 %) | built (4-word tile) |
 | D: RGBA16F + memoryless RGBA16F + memoryless R32F | 0 | 0 | built with the caller's wide program |
 | single RGBA8 dontCare/store (host present) | 1,877 (9.9 %) | 2,449 (1.6 %) | single-target code (build.rs) |
 | rest: memoryless RG32Float + BGRA8 + Depth32Float_Stencil8 (c0 BGRA8 or fmt542), fmt550 | 550 (2.9 %) | 1,947 (1.3 %) | refused (RG32Float, depth/stencil, fmt542/550 not measured) |
 Biggest refused shape: BGRA8 load + memoryless RG32Float + memoryless BGRA8 + depth32f/stencil8 clear (280 passes, 426
 draws); by draws the fmt542 clear variant (97 passes, 1,091 draws). Whole recording: 21,569 passes, 176,493 draws, same order.
-The fragment side is separate: tile reads into other registers and writes of computed values are still refused.
+Shape B pipelines: c0 BGRA8 + blend (1,5,add) 46.0k binds, no blend 43.3k, c2 R32F + blend (1,1,add) 10.6k (additive
+blending into R32F: not captured yet). The fragment side is separate: tile reads into other registers and writes of computed values are still refused.
 
 Consequences for the order of work (proposal): textures + sampler, blending, several colour attachments and in-place reads
 before MSAA, mipmaps and most compute. First real target shader: the `fixed_*_lph` pair.

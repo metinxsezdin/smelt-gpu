@@ -125,3 +125,21 @@ reads into other registers. The wide end-of-tile program is code, so it is the c
 `attach.py` is a check aid only). `tests/passes.rs` ($SMELT_ATTACH_DATA = folder with cap6/cap10/cap14): cap6 fit 232/232
 held 52/52; cap10 fit 91/92 (i06 two-draw PDS miss) held 51/51 + 1 refused; cap14 fit 139/139 + 5 refused, held 56/56 + 4
 refused (refusals = wide tiles without the program, e09).
+
+## 10. The wide end-of-tile program (tiles above 4 words), offline reading
+Structure (words loaded from a capture, not copied here): wrap start; group 1 = three `19c` pairs + a 4-word group
+(`5158c210 ...`, the same group as the vendor's always-present 0x...9400 program) + an emit triple (not last);
+group 2 = two `19c` pairs + the 4-word group + `8000061c` + emit triple (last); wrap end.
+- Understood: wrap words, emit triples and their last bit (as the store groups), the `19c` pair shape (16-bit immediate
+  in the high half of word 0, destination selector in word 1; GFXOWN-NOTES 4).
+- Partly: the low byte of the first `19c` pair's word 1 follows the tile count (0x40 >> log2 tiles, TARGET-NOTES 6.2);
+  the wide program's `80000410` reads as 4 tiles for a 32x32 target, i.e. smaller tiles once a pixel needs more than
+  4 words [inf, not tested: all wide captures are 32x32].
+- Not understood: the 4-word group, the immediates 0x6520/0x0400/0x0c00, `8000061c` vs `8000021c`, and e09's two
+  different words (`..70`->`..08`, `..68`->`..18`). So our own wide program cannot be generated yet; the caller supplies it.
+- To settle: wide passes at 64x64 and 16x16 (tile-count field) and the e09 shape at two sizes.
+## 11. Wiring into the full command set: blocked on data
+cap6/cap10/cap14 are vadump ("va") captures: buffers only, no kick command. No capture has both a multi-attachment pass
+and its 3D command, so the 3D words of such a pass (FBC table entries per attachment, target words, +0x1c8.. pointers)
+cannot be checked word for word. `build_pass` therefore stays a separate call, refused outside 32x32. Batch 15 is
+prepared in SP/cap15 (fulllog "log" mode, the four shapes plus single-target controls, 32x32 and 64x64): not run.

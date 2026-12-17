@@ -328,3 +328,7 @@ Next:
 Before any raw submit: check that `adb shell 'ps -A -o NAME | grep -c ^libikernel'` gives 0. **Ask the user to shut iOS down first.**
 
 The user writes Turkish; answer in plain Turkish.
+
+## Vendor bytes in history (must be handled before the repository goes public)
+- Commit ad0bbc1 (2026-12-17, `pvr/tools/attach.py`, `OTHER_EOT`) contains a 32-word vendor end-of-tile USC program.
+  Removed again in a later commit (now loaded from a capture at run time with `--wide`); history not rewritten.
