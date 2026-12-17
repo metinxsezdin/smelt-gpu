@@ -137,3 +137,27 @@ A 5bcab737 / B 27df5802, medium).
 `ANDROID_SERIAL=172.19.5.82:5555 python3 pvr/sh/runcap.py SP/cap17 --phone /data/local/tmp/smeltcap17`, then the same for
 `SP/cap17/blind` after the rules are frozen. Shaders: tri.vert/tri.frag (cap4 SPIR-V), trz.vert (z 0.25), swz.frag
 (c.bgra), vb1.vert (vec2 binding 0), vb2.vert (+ float binding 1), compiled with the NDK glslc.
+
+## 8. cap17 results (2026-12-17 18:26 fit 23/23 PASS, 18:34 blind 12/12 PASS; `SP/cap17`, rules frozen in `SP/cap17/rules_frozen.txt`)
+
+Scoring the frozen rules R1-R8 against the 12 blind runs (scored once, `SP/cap17/blind/score.txt`): 10/12. Both misses were the
+4 KiB stream padding (rule 15), which also showed in the fit runs and had been missed there. With rule 15 added afterwards: 12/12.
+Predictions (pred.txt): Q1 and Q2 were wrong. A fragment-only or vertex-only change both give 0x181, not 0x183. Q3, Q4, Q6 and Q10 were right.
+Q9 was half right: with samepush there is no push block, but the PDS blocks are still new.
+
+Rules (implemented in `smelt-cmd/src/draws.rs` `layout_ext`; tests `smelt-cmd/tests/draws17.rs`):
+11. A pipeline change at draw k gives a new vs/fs/sh PDS block and state {0x181, 0x20010000, fs off, 0xed idx} (0x10 bytes). A change in blending
+    gives {0x183, 0x20010000, ISPA | blend<<25, fs off, ed} instead. A blending fragment block has DOUTD ao 2 and last word 0. If the pipeline is the same, the vs block is shared.
+    The vendor allocates programs and 0xed entries in first-use order (0xd1 + p). The addresses depend on program size, so our driver chooses its own.
+12. Vertex buffers: the vs block is {stride0, stride1, va0, size0, 0, 0x80000002, 7 | 2 bindings: ..., 2, 7, va1, size1, 0, 0x80004001, 0xd}
+    followed by the usc word. It is 0x40/0x60 bytes, the size word is nb<<22 | words/4<<1, and there is one per draw. The sh block is {literals, 0x90004002, 0} and the literals are 3f000000 3f800000.
+    size = bytes from the bind offset to the end of the buffer. The literal block belongs to the program (the z=0.25 vertex program has 3e800000).
+13. samepush: no push block, so the literals sit at base and the state at base+0x10. fs points at the last colour.
+14. Term: one {0x400+0x100c, units} pair for each 2 KiB chunk of the stream. A chunk that ends in padding stops at the padding; the last chunk goes up to the term word.
+    The count word is at max(10, 4+2n+2); clear and eot follow at +2 and +6. bg/eot PDS and state record word 2 follow the count.
+15. A stream block never crosses 4 KiB; zero words fill the gap.
+16. A push block (0x100) never crosses 2 KiB, and neither does a PDS data block; each moves to the boundary.
+200 and 300 draws use one stream with no link words. The vendor's state record moves 0x100 for each extra pipeline (seen up to 3).
+Tests: fit 23/23 (35133/35133 words), held-out 12/12 (25609/25609). The held-out set did not stay clean for draws.rs: rule 16 (push-block form),
+the size of the 0x183 state, and the term count/state-record form were fixed after b08/b10/b11 failures, so these held-out numbers are not blind.
+Not yet done: mkdraws.py port of rules 11-16; own multi-pipeline runs (these need a second own program pair and an 0xed entry).

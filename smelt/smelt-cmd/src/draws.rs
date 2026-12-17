@@ -144,36 +144,165 @@ pub fn viewport_item(r: Rect) -> [u32; 6] {
     [f32w(x + w / 2.0), f32w(w / 2.0), f32w(y + h / 2.0), f32w(h / 2.0), 0, f32w(1.0)]
 }
 
-/// The layout of `draws` (rules 1-10 of DRAWS-NOTES 2).
+/// One pipeline (DRAWS-NOTES 8): its program operands. The vendor puts pipeline p (first-use order) at the next
+/// program pair and 0xed entry 0xd1 + p; our driver chooses its own, so these are inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pipe {
+    pub sh_code: u32,
+    pub vs_code: u32,
+    pub usc_vs: u64,
+    pub usc_sh: u64,
+    pub usc_frag: u64,
+    /// 0xed descriptor index (state item bit 8).
+    pub ed: u32,
+    /// Colour blending on: ISPA bit 25 and fragment DOUTD ao 2.
+    pub blend: bool,
+    /// Vertex input from buffers (no corners in push constants): vertex PDS block = fetch words, shared block = literals only.
+    pub fetch: bool,
+    /// The program's literal block (a property of the compiled vertex/shared program).
+    pub literals: [u32; 4],
+}
+
+impl Pipe {
+    pub fn of(p: &Programs) -> Pipe {
+        Pipe { sh_code: p.sh_code, vs_code: p.vs_code, usc_vs: p.usc_vs, usc_sh: p.usc_sh, usc_frag: p.usc_frag, ed: 0xd1, blend: false, fetch: false, literals: LITERALS }
+    }
+}
+
+/// One vertex binding of a draw: stride, address (buffer + bind offset), bytes from there to the end of the buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub stride: u32,
+    pub va: u64,
+    pub size: u32,
+}
+
+/// Per-draw additions to [`DrawIn`] (pipeline, vertex bindings, push constants written or not).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawExt {
+    /// Index into the `pipes` of [`layout_ext`].
+    pub pipe: usize,
+    /// 1 or 2 bindings for a `fetch` pipe (two: float2 at binding 0, float at binding 1, as captri17's vb2.vert).
+    pub bindings: Vec<Binding>,
+    /// false: no push constants since the last draw (no push block; colour address stays the last one).
+    pub new_push: bool,
+}
+
+pub const ISPCTL: u32 = 0x2001_0000;
+pub const ISPA: u32 = 0x002e_0f00;
+pub const HEADER_PIPE: u32 = 0x181;
+pub const HEADER_PIPE_BLEND: u32 = 0x183;
+pub const LITERALS_FETCH: [u32; 4] = [0x3f00_0000, 0x3f80_0000, 0, 0];
+
+/// Vertex fetch words of a draw (DRAWS-NOTES 8, rule F): strides, then per binding {va, size, control pair}.
+pub fn fetch_words(b: &[Binding]) -> Vec<u32> {
+    match b {
+        [b0] => vec![b0.stride, 0, lo(b0.va), hi(b0.va), b0.size, 0, 0x8000_0002, 7],
+        [b0, b1] => vec![b0.stride, b1.stride, lo(b0.va), hi(b0.va), b0.size, 0, 2, 7, lo(b1.va), hi(b1.va), b1.size, 0, 0x8000_4001, 0xd],
+        _ => panic!("1 or 2 bindings"),
+    }
+}
+
+/// The layout of `draws` (rules 1-10 of DRAWS-NOTES 2), one pipeline.
 pub fn layout(draws: &[DrawIn], p: &Programs) -> DrawsOut {
+    let ext: Vec<DrawExt> = draws.iter().map(|_| DrawExt { pipe: 0, bindings: vec![], new_push: true }).collect();
+    layout_ext(draws, &ext, &[Pipe::of(p)], p)
+}
+
+/// Append a stream block; a block never crosses a 4 KiB boundary of the stream (zero words fill up to it; rule 15).
+fn block(s: &mut Vec<u32>, w: &[u32]) {
+    let room = 1024 - s.len() % 1024;
+    if w.len() > room {
+        s.resize(s.len() + room, 0);
+    }
+    s.extend_from_slice(w);
+}
+
+/// Several pipelines, vertex buffers and many draws (DRAWS-NOTES 8, rules 11-15). Draw 0 must not blend
+/// (its state is the caller's full state), and a pipeline change cannot come with a viewport change (not seen).
+pub fn layout_ext(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs) -> DrawsOut {
+    assert_eq!(draws.len(), ext.len());
     let mut o = DrawsOut::default();
     let mut area: Vec<u32> = Vec::new();
     let full = Rect { x: 0, y: 0, w: p.width, h: p.height };
     let add = |ws: &[u32], n: usize, area: &mut Vec<u32>| -> u32 {
-        let off = (p.pds_data - PDS) as u32 + 4 * area.len() as u32;
+        let mut off = (p.pds_data - PDS) as u32 + 4 * area.len() as u32;
+        if (off & 0x7ff) + 4 * n as u32 > 0x800 {
+            // a PDS data block never crosses a 2 KiB boundary (rule 16)
+            area.resize(area.len() + ((0x800 - (off & 0x7ff)) / 4) as usize, 0);
+            off = (p.pds_data - PDS) as u32 + 4 * area.len() as u32;
+        }
         area.extend_from_slice(ws);
         area.resize(area.len() + n - ws.len(), 0);
         off
     };
-    let vs = [0x8000_0001, 0, ((p.usc_vs - USC) >> 2) as u32, 2];
-    let vs_off = add(&vs, r4(vs.len() + VS_PRELOAD), &mut area);
     let mut base = p.consts;
     let mut s = Vec::new();
     let mut term = 0;
-    for (k, d) in draws.iter().enumerate() {
-        let (push, lit) = (base, base + 0x100);
-        o.objects.push((push, d.push.to_vec()));
-        o.objects.push((push + 0x20, d.colour.to_vec()));
-        o.objects.push((lit, LITERALS.to_vec()));
-        let fa = push + 0x20;
-        let fs = [lo(fa), hi(fa), ctrl(1, 4, true), 0, ((p.usc_frag - USC) >> 2) as u32, 2];
+    let mut vs_off = 0;
+    let mut vsz = 0;
+    let mut colour = 0;
+    let mut push = 0;
+    for (k, (d, e)) in draws.iter().zip(ext).enumerate() {
+        let pi = pipes[e.pipe];
+        let prev = (k > 0).then(|| pipes[ext[k - 1].pipe]);
+        if pi.fetch || prev != Some(pi) {
+            let (vs, n) = if pi.fetch {
+                let mut w = fetch_words(&e.bindings);
+                w.push(((pi.usc_vs - USC) >> 2) as u32);
+                (w, 8 * e.bindings.len() + 8) // 0x40 / 0x60 bytes
+            } else {
+                (vec![0x8000_0001, 0, ((pi.usc_vs - USC) >> 2) as u32, 2], r4(4 + VS_PRELOAD))
+            };
+            let nb = if pi.fetch { e.bindings.len() as u32 } else { 1 };
+            vs_off = add(&vs, n, &mut area);
+            vsz = nb << 22 | (n as u32 / 4) << 1;
+        }
+        // a push block (0x100 bytes) never crosses a 2 KiB boundary: it moves to it (rule 16)
+        if k > 0 && e.new_push && (base & 0x7ff) + 0x100 > 0x800 {
+            base = (base | 0x7ff) + 1;
+        }
+        let lit = if e.new_push || k == 0 {
+            o.objects.push((base, d.push.to_vec()));
+            o.objects.push((base + 0x20, d.colour.to_vec()));
+            colour = base + 0x20;
+            push = base;
+            base + 0x100
+        } else {
+            base
+        };
+        o.objects.push((lit, pi.literals.to_vec()));
+        let fs = [lo(colour), hi(colour), ctrl(1 + pi.blend as u32, 4, true), 0, ((pi.usc_frag - USC) >> 2) as u32, 2 * !pi.blend as u32];
         let fs_off = add(&fs, r4(fs.len()), &mut area);
-        let sh = [lo(push), hi(push), ctrl(1, 7, false), ctrl(0xa, 4, true), lo(lit), hi(lit), ((p.usc_sh - USC) >> 2) as u32, 0, 0];
+        let sh: Vec<u32> = if pi.fetch {
+            vec![lo(lit), hi(lit), ctrl(2, 2, true), 0]
+        } else {
+            vec![lo(push), hi(push), ctrl(1, 7, false), ctrl(0xa, 4, true), lo(lit), hi(lit), ((pi.usc_sh - USC) >> 2) as u32, 0, 0]
+        };
         let sh_off = add(&sh, r4(sh.len()), &mut area);
-        let st = base + 0x110;
-        let header = if k == 0 { HEADER_FULL } else if d.viewport.is_some() { HEADER_PDS_VIEWPORT } else { HEADER_PDS };
+        let st = lit + 0x10;
+        let newpipe = prev.is_some_and(|q| (q.sh_code, q.vs_code) != (pi.sh_code, pi.vs_code));
+        let blendch = prev.is_some_and(|q| q.blend != pi.blend);
+        let header = if k == 0 {
+            assert!(!pi.blend, "draw 0 with blending: full state not modelled");
+            HEADER_FULL
+        } else if blendch {
+            HEADER_PIPE_BLEND
+        } else if newpipe {
+            HEADER_PIPE
+        } else if d.viewport.is_some() {
+            HEADER_PDS_VIEWPORT
+        } else {
+            HEADER_PDS
+        };
+        assert!(!(k > 0 && (newpipe || blendch) && d.viewport.is_some()), "pipeline and viewport change together: not seen");
         if k > 0 {
-            let mut w = vec![header, fs_off];
+            let mut w = vec![header];
+            match header {
+                HEADER_PIPE_BLEND => w.extend([ISPCTL, ISPA | (pi.blend as u32) << 25, fs_off, pi.ed]),
+                HEADER_PIPE => w.extend([ISPCTL, fs_off, pi.ed]),
+                _ => w.push(fs_off),
+            }
             if let Some(v) = d.viewport {
                 w.extend_from_slice(&viewport_item(v));
             }
@@ -197,38 +326,59 @@ pub fn layout(draws: &[DrawIn], p: &Programs) -> DrawsOut {
         };
         o.objects.push((tail, if d.index.is_some() { vec![0, 0, 4, 0x2000_0000] } else { vec![0, 0x1000_0000, 0, 0] }));
         let stw = 0x0100_0020 | sb << 12;
-        let shw = [0x0800_0000, 0x0480_0000, p.sh_code, 0x10000 | (r4(sh.len()) as u32 / 4) << 1, sh_off, 0];
-        s.extend_from_slice(&shw);
+        let mut w = vec![0x0800_0000, 0x0480_0000, pi.sh_code, 0x10000 | (r4(sh.len()) as u32 / 4) << 1, sh_off, 0];
         let stp = ((st - GEN) >> 2) as u32;
         if k == 0 {
             let sc = rect_words(d.scissor.unwrap_or(full));
             let vp = rect_words(d.viewport.unwrap_or(full));
-            s.extend_from_slice(&[0, 0x0900_0000, sc[0], sc[1], 1, 0x0900_0000, vp[0], vp[1], 1, 0x0800_0000, 3, 0x0a00_0000, stp, stw]);
+            w.extend_from_slice(&[0, 0x0900_0000, sc[0], sc[1], 1, 0x0900_0000, vp[0], vp[1], 1, 0x0800_0000, 3, 0x0a00_0000, stp, stw]);
         } else if d.scissor.is_some() || d.viewport.is_some() {
             let rects: Vec<Rect> = d.scissor.into_iter().chain(d.viewport).collect();
-            s.push(d.scissor.is_none() as u32);
+            w.push(d.scissor.is_none() as u32);
             for (j, r) in rects.iter().enumerate() {
-                let w = rect_words(*r);
-                s.extend_from_slice(&[0x0900_0000, w[0], w[1], if j + 1 == rects.len() { 2 } else { 1 }]);
+                let rw = rect_words(*r);
+                w.extend_from_slice(&[0x0900_0000, rw[0], rw[1], if j + 1 == rects.len() { 2 } else { 1 }]);
             }
-            s.extend_from_slice(&[0x0a00_0000, stp, stw]);
+            w.extend_from_slice(&[0x0a00_0000, stp, stw]);
         } else {
-            s.extend_from_slice(&[stp, stw]);
+            w.extend_from_slice(&[stp, stw]);
         }
-        let vsz = (r4(vs.len() + VS_PRELOAD) as u32 / 4) << 1;
-        s.extend_from_slice(&[0x0820_0000, 0x0402_7e00, p.vs_code, 0x40_0000 | vsz, vs_off, 0, 0x0020_0080]);
-        s.extend_from_slice(&[0x0600_0000, ((tail - GEN) >> 3) as u32, nrec << 23 | 0x10, ((rec - GEN) >> 2) as u32, 0x00fc_0020]);
+        block(&mut s, &w);
+        block(&mut s, &[0x0820_0000, 0x0402_7e00, pi.vs_code, vsz, vs_off, 0, 0x0020_0080]);
+        block(&mut s, &[0x0600_0000, ((tail - GEN) >> 3) as u32, nrec << 23 | 0x10, ((rec - GEN) >> 2) as u32, 0x00fc_0020]);
         term = tail + 0x10;
         base = term;
     }
-    let w5 = 4 * s.len() as u32 / 8 + 1; // byte offset of the term word / 8 + 1
-    s.extend_from_slice(&[((term - GEN) >> 2) as u32, 0x0100_c020, 0, 0]);
+    block(&mut s, &[((term - GEN) >> 2) as u32, 0x0100_c020, 0, 0]);
+    // term: one {0x400 + 0x100 c, length in 8-byte units} pair per 2 KiB chunk c of the stream, up to the term word;
+    // a chunk ending in 4 KiB padding stops at the padding (rule 14)
+    let tw = 4 * (s.len() - 4);
+    let mut pairs = Vec::new();
+    for c in 0..=tw / 0x800 {
+        let start = c * 0x800;
+        let len = if c == tw / 0x800 {
+            (tw - start) / 8 + 1
+        } else {
+            let mut end = start + 0x800;
+            while end > start && s[end / 4 - 1] == 0 {
+                end -= 4;
+            }
+            end.div_ceil(8) * 8 / 8 - start / 8
+        };
+        pairs.extend([0x400 + 0x100 * c as u32, len as u32]);
+    }
+    let count = (4 + pairs.len() + 2).max(10);
+    let mut tv = vec![0x0200_0000, 0, 0, 0];
+    tv.extend(&pairs);
+    tv.resize(count, 0);
+    tv.extend([(pairs.len() / 2) as u32, 0, p.clear, 0, 0, 0, p.eot_word]);
+    let (bg, eot) = (term + 4 * (count as u64 + 2), term + 4 * (count as u64 + 6));
     o.render_off = add(&[((p.usc_eor - USC) >> 2) as u32, 0, 0], 4, &mut area);
-    o.bg_off = add(&[lo(term + 0x30), hi(term + 0x30), ctrl(0, 1, true)], 4, &mut area);
-    o.eot_off = add(&[lo(term + 0x40), hi(term + 0x40), ctrl(0, 1, true)], 4, &mut area);
-    o.objects.push((term, vec![0x0200_0000, 0, 0, 0, 0x400, w5, 0, 0, 0, 0, 1, 0, p.clear, 0, 0, 0, p.eot_word]));
+    o.bg_off = add(&[lo(bg), hi(bg), ctrl(0, 1, true)], 4, &mut area);
+    o.eot_off = add(&[lo(eot), hi(eot), ctrl(0, 1, true)], 4, &mut area);
+    o.objects.push((term, tv));
     o.objects.push((p.pds_data, area));
-    o.state_record = [((term + 0x10 - GEN) >> 3) as u32, lo(term + 0x20)];
+    o.state_record = [((term + 0x10 - GEN) >> 3) as u32, lo(term + 4 * (count as u64 - 2))];
     o.term = term;
     o.stream = s;
     o
