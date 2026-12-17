@@ -345,6 +345,11 @@ capture only in our 23 data words (matrix, vertices, colours). Not run yet.
   driver page-0 buffers were missing (not mapped). So the page-0 buffers stay an external input, whole.
   Not tested by any run: the HM1 unreached set is larger than w3's (the varying pair, 0xf000010000, 0xf04000fff0).
 
+- **[meas] Phone, 2026-12-17 20:30 (user's yes):** hm_asm1 (a2k: unreached words zero, 0xf000010000 and 0xf04000fff0
+  kept) and hm_asm2 (a2: those two zero too) both PASS 1024/1024, 5.0 and 3.4 ms, clean-up 0 errors, target hash
+  4d4be851 = p6's. So every word gfxreach does not reach is not needed by this job. Limits: one job (HM1 pair, one
+  draw, linear 32x32 RGBA8, rawtex), driver page-0 buffers kept whole (external input), fixed::NEEDED code kept.
+
 ## 15. Batch fh16 (2026-12-17 19:47-19:48, vendor captures, own GLSL only): 16-bit uniforms in a fragment program
 `pvr/sh/genfh16.py` (captri6 from iw20, sha 593a1f7f), 3 fit + 1 blind, all PASS, iOS off. Rules frozen after the fit
 in `SP/fh16b/rules.txt` (sha256 e80cd80f...6d28) before the blind run.
