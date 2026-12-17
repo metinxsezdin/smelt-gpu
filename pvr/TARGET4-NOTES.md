@@ -120,3 +120,33 @@ Predictions `SP/cap8/pred.txt` (sha256 cc17f9c0...cf00e) written before any run.
 3-5. Packed f16 fragment groups, half4 attribute, start-word / extra DOUT: cap8 F/H/W, not run.
 A matrix transform therefore still cannot be encoded from rules: S in A is decoded, an attribute in B is the usual case,
 but the temp/chain encoding of the accumulate (C = T, bits 8/18/23 and the word-2 one-hot) is not.
+
+## 7. Batch cap8 results (run 2026-12-17 05:50, 60 of 60 PASS; `valu.py cap8 SP/cap8`, blind: `--blind`, scored once)
+PHONE-STOP was cleared by the coordinator; one phone.lock hold, 45 fit then 15 blind, iOS off before every run, no stop.
+Rules were committed (2ce815d) before any blind dump was opened. **Fit: every rule below exact on its fit runs. Blind:
+23 of 23.** The blind B/N/X runs (random operand mixes) were NOT predicted: there is no general bank/length rule yet.
+
+| Rule | Content | fit | blind |
+|---|---|---|---|
+| P1 | captri3 without new options changes nothing: z_k30 = cap7 k30 (vertex + per-pixel program) | 1/1 | - |
+| F1 | register fields: A = bits 6, 12, 20, **19 (8), 29 (16)**; B = 22, 32, 38, **40 (8), 50 (16)**; C = 14, 21, 25 (ext not measured); S0-S17 in A, S0-S9 in B, R4-R7 in B, S4-S7 in C (h_ar32) | in M1 48/48 | in M1 12/12 |
+| M1 | **matrix x vec4 attribute q (R4-R7)** (uniform `u.m * q`, `q * u.m`, literal mat4 alike): per row r four groups, c = 0 `mul S(M[c][r]) * R4`, c = 1..3 `fma S * R(4+c) + T`; template words (A and bit 41 cleared) `040407af 80400048`, `0444072b 80400058`, `0404072b 00400059 W2[r]`, `04c0062b 80400059`; A = shared register of the entry (F1); bit 41 of c = 3 = r & 1; W2 = `80000402 80000410 80000420 80000402` (measured, not explained, constant in 4 runs) | 48/48 (m_uq, m_qu, m_lit) | xb_maff (`u.m*q + u.b`): 12/12 c = 1..3 groups |
+| K1 | constant table (not DMA'd): 2, 1, 0.5, 0.25, 0.125, 0.75, 3, 1.5, 4, 8, 16, 0.0625, 5, 6, 10, 0.1, 0.2, 1/3, 0.3, 0.6, -1, -2, -0.5. DMA'd to S: 0.375, 0.9, 32, 0.875, 0.625, 1.25, -0.25 and the other literals of cap7/cap8. B-slot code of `S * K` = bits 22 32 38 40 43 50 58 71: 3.0 `10110011`, 4.0 `00010111`, 16.0 `10010111`, 8.0 `11011011`, 5.0 `11011000`, 6.0 `00011001`, 10.0 `00110000`, 0.0625 `00011101` (1.5 = 6.0's code + word 2 bit 80: the code is incomplete; bit 43 is set for every table value, clear for S) | 24/24 membership | 4/4 membership, 2/2 codes |
+| H1 | **half4 attribute**: fetched packed, two halves per register (q.x, q.y in R4, q.z, q.w in R5); the conversion is in USC, not in the fetch (P5 of pred.txt wrong). As an f32 operand: B = R(4 + c/2), odd c = high half = word 2 bit 80 (3-word form), word 0 bit 10 clear (set for f32 sources). To a varying: one convert-move per component (`0282ce2f`/`02828e2f`, C = register, high half = word 2 bit 79, as ISA-FRAG 3.5) | 4/4 | xb_hq vertex = h_q16 exactly |
+| P | fragment f16 (#4 shape): c.y, c.z, c.w select by the uniform DMA only (f_cy = f_cz = k25 USC); smooth f16 = start word bit 16 + 20 (f_sm `a0111a8c`); two f16 varyings `a080128c` + four DOUTI pairs | measured | xb_fcw, xb_fsm, xb_two, xb_hq fragment 4/4 |
+
+Measured, not decoded:
+- Operand reuse: a source read by the previous group is often not re-encoded; the earlier group gets word 2 bit 73 (its B)
+  or 76 (its C) and the later one reads it with bits 34/35 (B) or 35/36 (C), like a temp (b_mul0 G0 -> G3, b_add0, n_sub0).
+  Together with bits 8/18/23/24 (they differ between groups with identical operand kinds) this is why the 1/2/3-word form
+  and the bank bits of an arbitrary group cannot be given as a rule yet. Seen: bit 11 tracks an attribute register in A,
+  bit 43 a table constant in B, bit 10 an f32 (vs f16 half) source.
+- Packed f16 fragment groups: k25 form unchanged; `v * 0.5` and `v * 0.375` give one identical combined group
+  (`1c12286a 80410241`), v * v and per-channel v * c other forms; fields not decoded.
+- w_vec2: start word `a00010cc`, three DOUT words; w_v2h4 (#15 shape) start words `a01430cc a051024c`.
+
+**Matrix transform:** yes for the #4 shape. `uniform (or literal) mat4 * vec4 attribute` can be emitted from M1 + F1
+(48/48 fit, 12/12 blind), with T1 for the outputs. Not covered: other operand mixes (the general bank and length rule),
+the first group of an affine `M*q + b`, a matrix applied to a temp, and S registers of 32 and above.
+Still blocking #4: the packed f16 fragment group fields (lowering half as f32 works, section 5), the general B/C bank and
+form rule, the start-word bits beyond I1.
