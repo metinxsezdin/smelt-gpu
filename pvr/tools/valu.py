@@ -3,6 +3,8 @@
 
   valu.py dump DIR...                    vertex program groups (+ decode) and fragment per-pixel program of every capture
   valu.py abank CAP7                     A-slot source rules S1/K1 on hand-labelled cap7 groups (TARGET4-NOTES section 6)
+  valu.py cap8 CAP8 [--blind]            batch-8 rules M1 F1 K1 H1 P1 (section 7 of TARGET4-NOTES); --blind scores the
+                                         frozen predictions on CAP8/blind once (rules fixed in this file beforehand)
   valu.py check CAP7 [OLD_DIR...]        score the rules: fit runs and held-out runs (spec.json `held`) of cap7 apart,
                                          OLD_DIR (cap3/vert, cap4/out, cap5/out, cap2/frag) = captures made before the
                                          rules, i.e. held out. Prints counts only. Exit 1 if a rule misses.
@@ -101,6 +103,117 @@ def abank(a):
     return 0 if all(o == t for o, t in sc.values()) else 1
 
 
+# ---- batch 8 (cap8). Frozen 2026-12-17 before any blind dump was opened. ------------------------------------------
+import struct as _st
+UVF = [(3 + 2 * k) / 128 for k in range(16)] + [(37 + 2 * k) / 128 for k in range(8)]          # captri3.c vertex push block
+FA = (6, 12, 20, 19, 29); FB = (22, 32, 38, 40, 50)                                         # F1: weights 1 2 4 8 16
+
+
+def put(ws, bits, v):
+    ws = list(ws)
+    for i, b in enumerate(bits):
+        ws[b // 32] = ws[b // 32] & ~(1 << b % 32) | ((v >> i) & 1) << b % 32
+    return ws
+
+
+def shmap(p):
+    """value (f32 word) -> first shared register, from the shared DMA (vtxout.capture)"""
+    import vtxout
+    return {v: rs[0] for v, rs in vtxout.capture(p)['sh'].items()}
+
+
+def sreg(sh, x): return sh.get(_st.unpack('<I', _st.pack('<f', x))[0])
+
+
+def alu(p): return [ws for ws in vprog(p) if not is_out(ws) and ws != [0x8000031c]]
+
+
+# M1: uniform/literal mat4 x vec4 attribute q (R4..R7). Row r = 4 groups c = 0..3: mul S(M[c][r]) * R4, then
+# fma S * R(4+c) + T. Template = m_uq's groups with the A field and bit 41 cleared; A = shared register of the entry
+# (F1 weights), bit 41 of the c = 3 group = r & 1 (temp ping-pong, T1), word 2 of the c = 2 group = W2[r] (measured).
+M1_T = [[0x040407af, 0x80400048], [0x0444072b, 0x80400058], [0x0404072b, 0x00400059, 0], [0x04c0062b, 0x80400059]]
+M1_W2 = [0x80000402, 0x80000410, 0x80000420, 0x80000402]
+
+
+def m1(entries):
+    """entries[r][c] = shared register of the matrix entry multiplying q[c] in output row r -> 16 groups"""
+    out = []
+    for r in range(4):
+        for c in range(4):
+            ws = put(M1_T[c], FA, entries[r][c])
+            if c == 2: ws[2] = M1_W2[r]
+            if c == 3: ws[1] |= (r & 1) << 9
+            out.append(ws)
+    return out
+
+
+# K1: constants the vertex compiler does NOT load into shared registers (constant table) [fit cap8 c_scan*, cap7]
+K1_TABLE = {2.0, 1.0, 0.5, 0.25, 0.125, 0.75, 3.0, 1.5, 4.0, 8.0, 16.0, 0.0625, 5.0, 6.0, 10.0, 0.1, 0.2, 1 / 3, 0.3, 0.6,
+            -1.0, -2.0, -0.5}
+# B-slot code of a table constant in `S * K` (bits 22 32 38 40 43 50 58 71 of a mul with A = S) [fit, one group each]
+K1_B = {3.0: 0b10110011, 4.0: 0b00010111, 16.0: 0b10010111, 8.0: 0b11011011, 5.0: 0b11011000, 6.0: 0b00011001,
+        1.5: 0b00011001, 10.0: 0b00110000, 0.0625: 0b00011101}
+K1_BITS = (22, 32, 38, 40, 43, 50, 58, 71)
+
+
+def cap8(a):
+    D = a[0]; blind = '--blind' in a; bad = 0
+    o = lambda n: os.path.join(D, 'out', n + '.va.ta3d')
+    if not blind:
+        # P1 control: z_k30 = cap7 k30 (vertex groups, fragment per-pixel program)
+        k30 = os.path.join(os.path.dirname(D.rstrip('/')), 'cap7', 'out', 'k30_t4.va.ta3d')
+        ok = vprog(o('z_k30')) == vprog(k30) and fprog(o('z_k30'))['pp'] == fprog(k30)['pp']
+        print('P1 z_k30 = cap7 k30 word for word      ', ok); bad += not ok
+        # M1 + F1 on the three matrix runs
+        for n, ent, val in (('m_uq', lambda r, c: 4 * c + r, None), ('m_qu', lambda r, c: 4 * r + c, None), ('m_lit', None, True)):
+            sh = shmap(o(n)); g = alu(o(n))
+            if val: LM = [k / 64 for k in range(5, 36, 2)]; E = [[sreg(sh, LM[4 * c + r]) for c in range(4)] for r in range(4)]
+            else: E = [[sreg(sh, UVF[ent(r, c)]) for c in range(4)] for r in range(4)]
+            pr = m1(E); k = sum(x == y for x, y in zip(pr, g))
+            print('M1/F1 %-6s groups byte for byte       %d of %d  (S up to S%d)' % (n, k, len(g), max(map(max, E))))
+            bad += k != len(g)
+        # K1 membership on the scans (DMA'd or not)
+        import json
+        spec = json.load(open(os.path.join(D, 'spec.json'))); kk = [0, 0]
+        for n in sorted(spec):
+            if not n.startswith('c_'): continue
+            sh = shmap(o(n))
+            for c in spec[n]['comps']:
+                x = c[2][2]; kk[0] += (sreg(sh, x) is None) == any(abs(x - t) < 1e-6 for t in K1_TABLE); kk[1] += 1
+        print('K1 table membership (scan constants)    %d of %d' % tuple(kk)); bad += kk[0] != kk[1]
+        # H1: half attribute: h_ar16 operand q[c] = B R(4 + c // 2), odd c: word 2 bit 80 (3 words), bit 10 clear
+        g = alu(o('h_ar16')); ok = sum(gr[0] >> 10 & 1 == 0 and g_(gr, (22, 32, 38)) == 4 + c // 2 and (len(gr) == 3 and gr[2] >> 16 & 1) == (c & 1)
+                                       for c, gr in enumerate(g))
+        print('H1 half operand: B = R(4+c/2), hi = b80 %d of %d' % (ok, len(g))); bad += ok != len(g)
+        return 1 if bad else 0
+    # ---- blind, once
+    B = os.path.join(D, 'blind'); ob = lambda n: os.path.join(B, 'out', n + '.va.ta3d'); sc = []
+    sh = shmap(ob('xb_maff')); g = alu(ob('xb_maff'))
+    E = [[sreg(sh, UVF[4 * c + r]) for c in range(4)] for r in range(4)]; pr = m1(E)
+    rows = [pr[4 * r + c] for r in range(4) for c in (1, 2, 3)]                   # c = 0 is an fma with C = b: not predicted
+    sc.append(('M1 xb_maff c=1..3 groups in the program', sum(x in g for x in rows), len(rows)))
+    sh = shmap(ob("xb_scan")); import json
+    spec = json.load(open(os.path.join(B, 'spec.json')))
+    vals = [c[2][2] for c in spec['xb_scan']['comps']]
+    sc.append(('K1 xb_scan membership', sum((sreg(sh, x) is None) == (x in K1_TABLE) for x in vals), 4))
+    gs = alu(ob('xb_scan')); hit = 0; tot = 0
+    for x in vals:
+        if x in K1_B: tot += 1; hit += any(g_(w, K1_BITS) == K1_B[x] for w in gs)
+    sc.append(('K1 B-slot code of 3.0 / 4.0', hit, tot))
+    ref = lambda d, n: os.path.join(D, d, n + '.va.ta3d') if d else o(n)
+    sc.append(('H1 xb_hq vertex = h_q16 vertex', int(vprog(ob('xb_hq')) == vprog(o('h_q16'))), 1))
+    sc.append(('P xb_hq fragment USC = h_q16 (c.y by DMA)', int(fprog(ob('xb_hq'))['pp'] == fprog(o('h_q16'))['pp']), 1))
+    sc.append(('P xb_fcw fragment USC = f_cy (c.w by DMA)', int(fprog(ob('xb_fcw'))['pp'] == fprog(o('f_cy'))['pp']), 1))
+    sc.append(('P xb_fsm fragment USC = f_sm', int(fprog(ob('xb_fsm'))['pp'] == fprog(o('f_sm'))['pp']), 1))
+    sc.append(('P xb_two fragment USC = w_two16', int(fprog(ob('xb_two'))['pp'] == fprog(o('w_two16'))['pp']), 1))
+    for t, k, n in sc: print('BLIND %-44s %d of %d' % (t, k, n))
+    print('BLIND total %d of %d' % (sum(x[1] for x in sc), sum(x[2] for x in sc)))
+    return 0
+
+
+g_ = g
+
+
 def check(a):
     cap = a[0]; spec = json.load(open(os.path.join(cap, 'spec.json'))); held = {n for n, v in spec.items() if v['held']}
     bad = 0
@@ -163,5 +276,5 @@ def dump(a):
 
 if __name__ == '__main__':
     a = sys.argv[1:]
-    if not a or a[0] not in ('dump', 'check', 'abank'): print(__doc__); sys.exit(2)
-    sys.exit({'check': check, 'abank': abank, 'dump': lambda x: dump(x) or 0}[a[0]](a[1:]))
+    if not a or a[0] not in ('dump', 'check', 'abank', 'cap8'): print(__doc__); sys.exit(2)
+    sys.exit({'check': check, 'abank': abank, 'cap8': cap8, 'dump': lambda x: dump(x) or 0}[a[0]](a[1:]))
