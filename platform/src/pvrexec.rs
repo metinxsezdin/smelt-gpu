@@ -564,7 +564,32 @@ impl PvrExecutor {
         smelt_cmd::fixed::prepare(&mut snap, d, sync_placeholder, smelt_cmd::fixed::needed_only_from_env())
             .map_err(ExecError::VendorData)?;
         put_fragment(&mut snap, &d.layout, frag).map_err(ExecError::VendorData)?;
+        self.run_prepared_in(d, &snap, tex, state)
+    }
 
+    /// Submit a prepared snapshot for `d` and copy the linear picture into `tex` (phone_present / phone_tex hook).
+    /// Same gates as `run_desc`: the ATTACH-NOTES 16 limit, `Desc::check`, the hang gate (5 ms after the kick,
+    /// 20 ms in total), and on a hang the target region is kept for good. The caller has put every page it writes
+    /// (texture state, vertex data) into `snap`; render() cleans them all before the kick.
+    #[allow(dead_code)] // phone_present / phone_tex hook
+    pub(crate) fn run_prepared(&self, d: &Desc, snap: &Snapshot, tex: &crate::objects::PvrTexture) -> Result<Timing, ExecError> {
+        let mut st = self.state.lock();
+        if st.hung {
+            return Err(ExecError::Hung);
+        }
+        self.run_prepared_in(d, snap, tex, &mut st)
+    }
+
+    fn run_prepared_in(&self, d: &Desc, snap: &Snapshot, tex: &crate::objects::PvrTexture, state: &mut State) -> Result<Timing, ExecError> {
+        let tris: u64 = d.draws.iter().map(|x| x.vertices as u64 / 3).sum();
+        pass_limit(d.draws.len(), tris, d.width() as u64, d.height() as u64, 0)?;
+        d.check().map_err(|e| ExecError::Target(e.to_string()))?;
+        if !d.target.linear() {
+            return Err(ExecError::Target("run_prepared copies a linear picture only".into()));
+        }
+        if (self.region.len as u64) < d.layout.image_size {
+            return Err(ExecError::Region(format!("{:#x} bytes needed", d.layout.image_size)));
+        }
         let t = (self.transport)().map_err(ExecError::Kmd)?;
         let dev = Device::connect(t).map_err(|e| ExecError::Kmd(e.to_string()))?;
         // The texture stays locked from the clean to the copy: nothing reads its bytes while the GPU runs.
@@ -578,7 +603,7 @@ impl PvrExecutor {
                 unsafe { std::ptr::copy_nonoverlapping(p, td.bytes.as_mut_ptr(), n) };
             };
             // SAFETY: the region's contract (HostRegion::new); on a hang it is kept for good below.
-            unsafe { draw::job::render(&dev, d, &snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &mut copy) }
+            unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &mut copy) }
         };
         match r {
             Ok(t) => match dev.close() {
