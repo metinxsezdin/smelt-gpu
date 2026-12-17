@@ -460,8 +460,28 @@ SP/tri SP/fragcap still 6/6 and 16/16; vbcheck cap3 + cap4 still 4/4 and 21/21.
   includes firstVertex and vertexOffset (cap11). instance id: one capture (v15); firstInstance not captured.
 - Integer and/compare/select on the id: batches vid4 (3 fit + 1 blind) and vid2 (2 held out), pictures all PASS;
   blind predictions failed except "and groups unchanged with uniform arms". Details: pvr/TARGET4-NOTES.md 16.
-- The compiler avoids integer ALU for the census shape with a mask attribute and lowers instance-indexed buffer
-  reads to per-instance attributes (compiler/BACKEND-NOTES.md, handover section); the draw side does not bind
-  either yet.
-- Prepared, not run: pvr/sh/genvalu4.py (vertex min/max, div, cmp+select, abs) with
-  /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/valu4/go.sh.
+- Wired offline (compiler + draw side, 2026-12-17):
+  - `compiler/src/vertex.rs`: `select_vertex` now binds lowered `vertex_id` mask (`MASK_LOCATION = 30`, float4) and
+    bit-31 `passes::instance_attr` attributes (`f32` and `half4`) automatically, and `VertexProgram.attr_bindings`
+    (`AttrBinding { kind: AttrKind::{Vertex, VertexMask, Instance}, ao, words }`) describes each fetch for the draw side.
+  - `smelt/smelt-cmd/src/pds.rs`: fixed `DmaProgram` fetch `last` bit (now set on the final emitted fetch regardless
+    of `Attr` input order); added `validate_fetch`, `DmaProgram::try_assemble`, `try_draw`, `vertex_mask_words`, and
+    `bind_vertex_attrs` (`AttrFormat`, `VertexAttrReq`, `VertexAttrDesc`, `VertexBufferLayout`, `BoundVertexBuffer`,
+    `MaskBuffer`, `VertexDrawRange`, `VertexFetchOut`).
+  - Verified offline: `smelt/smelt-cmd/tests/vertex_bind.rs` matches `v07_vec3`, `v08_vec4`, `v10_off8`, `v12_bind2`,
+    `v13_inst`, `o14_v4b2`, `o16_v3b2`, `b_add1`, and `b06_w2` word for word, covers `VertexMask` + `Instance` (`inst`
+    bit 15, `Half4` + `F32` sharing one instance binding, 16-bit 65536 bound), and verifies unit tests in `vertex.rs`.
+- Refused by name on the draw side (unmeasured / seen once / not separable):
+  - `0` or `>= 3` vertex bindings (including combining user vertex buffer + `VertexMask` + `Instance` = 3 bindings),
+    unused bindings, `stride == 0` or `stride % 4 != 0`, `offset % 4 != 0`, `offset + 4 * words > stride`,
+    `step_rate != 1` (constant 0 or divisor > 1), `firstInstance != 0` with `inst: true`, `16-bit instance_id` with
+    `first_instance + instance_count > 65536`, `vertexCount == 0` / `instanceCount == 0` / negative effective index /
+    insufficient buffer size, missing attribute locations / layouts / buffers / mask buffer, unmeasured formats
+    requiring USC `0x4a` conversion (`AttrFormat::Unmeasured`), `half` / word-count mismatches, `R >= 32`, overlapping
+    `ao` registers, and 4-bit PDS fetch register index overflow (`> q15`). Note: `inst: true` (`Binding.inst` bit 15)
+    is still based on `v13_inst` (`instanceCount = 1`) only; `instanceCount > 1` with `inst: true` has no capture yet.
+- Still open: `vertex.rs` refuses general vertex ALU (so `mask_select` `fma` awaits `backend::general` wiring + `valu4`).
+- Prepared in scratchpad, not run (`out/` absent, `PHONE-STOP` in place): `pvr/sh/genvalu4.py` (vertex min/max, div,
+  cmp+select, abs) is complete under `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/valu4/` (`go.sh`,
+  `jobs.txt`, `pred.txt`, `spec.json`, `push/captri` sha256 `593a1f7f`, `push/c8/{v_cmpsel,v_div,v_minmax}`, and
+  `blind/push/c8/xv_abs`). Needs user go to capture fit first, freeze `rules.txt` + `rules.sha256`, then blind.
