@@ -1122,3 +1122,19 @@ fn own_pair_hm() {
         Err(e) => eprintln!("vp_hmb refused: {e}"),
     }
 }
+
+/// phone_present with a vertex buffer (a7f92d01): vp_tex, float4 position + float2 uv passed through, no uniform
+/// buffer. With SMELT_TEX_OUT: JSON {vs, outputs, fetch, vdm_w23_inputs} for present_job.
+#[test]
+fn own_vertex_tex() {
+    let v = compile("vert", "vp_tex").unwrap();
+    let l = Layout { attr_words: vec![(0, 4), (1, 2)], ..Default::default() };
+    let p = select_vertex(&v, &l).unwrap_or_else(|e| panic!("vp_tex: {e}"));
+    eprintln!("vp_tex vs {:08x?}\noutputs {} fetch {:?} vary {:?} shared {:?} w23 {}", p.words, p.outputs, p.fetch, p.varyings, p.shared_dmas, p.vdm_w23_inputs);
+    assert_eq!(p.outputs, 6);
+    assert!(p.shared_dmas.is_empty());
+    if let Ok(out) = std::env::var("SMELT_TEX_OUT") {
+        let j = |w: &[u32]| w.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
+        std::fs::write(out, format!("{{\"vs\":[{}],\"outputs\":{},\"vdm_w23_inputs\":{}}}\n", j(&p.words), p.outputs, p.vdm_w23_inputs)).unwrap();
+    }
+}
