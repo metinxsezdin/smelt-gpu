@@ -681,3 +681,21 @@ in any runs.txt. So o3 was not --set, the coordinates or the missing clean-up: t
   (same input that failed in p1; with the clean all three must pass, 93333845, CACHE ok, READS agree); then q4 own_img
   (ff597050), q5 clamp (ff5e5070), q6 pmrep (ff602010 ±1), q7 pm_own (ffb04020 ±1). Evidence against the cause would be
   a q1-q3 failure with the cleans reported ok. All dry-loaded.
+
+### 13.12 q1-q7 (2026-12-17 18:32-18:33, phone on AC power, phonelock.sh; logs `SP/rawtex/runs/q*`)
+All 7 PASS, every hash exactly as frozen before the runs; both target reads agree in every run (no stale CPU view);
+every 13.1 clean ok; clean-up 0 errors; fault address 0, device status 1, uptime monotonic.
+| Run | Picture | Hash | Fences after kick / total |
+|---|---|---|---|
+| q1 k02rep (input that failed in p1) | ff4e5030 | 93333845 | 1984 us / 5561 us |
+| q2 k02rep | ff4e5030 | 93333845 | 1112 / 4416 |
+| q3 own_same (same-value --set) | ff4e5030 | 93333845 | 1193 / 4453 |
+| q4 own_img: our image + sampler words, coordinates to texel (2,3) | ff597050 | b1d790c5 | 1041 / 4558 |
+| q5 own_clamp: our sampler with U clamp-to-edge, u = 1.375 | ff5e5070 (texel (3,2)) | ff08d545 | 967 / 4652 |
+| q6 pmrep: premultiplied blended replay | ff602010 | 51233bc5 | 1100 / 4143 |
+| q7 pm_own: our image/sampler words, our texels 0x40804020, premultiplied over ff400000 | ffb04020 (B 0xb0) | 9f40bdc5 | 1063 / 4627 |
+[meas] With the texture-state pages cleaned (13.1 op 1) the textured draw is repeatable (3 of 3 on the input that failed
+twice without the clean): the cause of o3/p1 was the CPU-cached, uncleaned texture-state pages (13.11), now [meas] by
+the change of outcome, not by a direct look at the stale lines. Our image entry, our sampler entry (address mode field
+changes the picture as computed) and premultiplied blending of our own texels work without the vendor libraries.
+TA fences are ~1 ms now (14 us in o1/o2): within the limits, cause not known [open].
