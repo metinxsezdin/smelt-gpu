@@ -642,3 +642,75 @@ fn sample_sum_shape_recognised() {
             .is_err()
     );
 }
+
+/// In-place read (first read, single colour 0): lowered and interpreted; the read word comes from the INTR-NOTES 7
+/// fields; selection refuses by name (the unpack after the read is not decoded); other shapes refused by name.
+#[test]
+fn in_place_read_first_only() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::{Input, Output};
+    use smelt_shaderc::isel::{first_tile_read, select_fragment_prog, tile_read_word, FragTarget};
+    let g = passes::optimise(&compile("p_read").unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    let mut env = Env::default();
+    let (d, c) = ([0.2f32, 0.4, 0.6, 1.0], [1.0f32, 0.0, 0.5, 0.25]);
+    for k in 0..4u8 {
+        env.inputs
+            .insert((Input::ColorIn { target: 0 }, k), d[k as usize].to_bits());
+    }
+    env.buffers.insert(0, c.map(f32::to_bits).to_vec());
+    let r = run(&g, &env, None).unwrap();
+    for k in 0..4u8 {
+        let want = d[k as usize] * 0.5 + c[k as usize] * 0.5;
+        assert_eq!(r.outputs[&(Output::Color { target: 0 }, k)], want.to_bits());
+    }
+    assert_eq!(first_tile_read(&g, "BGRA8Unorm").unwrap(), 0x8020_08ac);
+    assert_eq!(first_tile_read(&g, "RGBA8Unorm").unwrap(), 0x8020_08ac);
+    assert!(first_tile_read(&g, "RGBA16Float")
+        .unwrap_err()
+        .to_string()
+        .contains("RGBA16Float"));
+    // words from the fields, as in the notes: R32F at offset 1, RGBA16F at 2 (2 words), destinations 1 and 2
+    assert_eq!(tile_read_word(1, 1, 0).unwrap(), 0x8020_88ac);
+    assert_eq!(tile_read_word(1, 1, 1).unwrap(), 0x8020_98ac);
+    assert_eq!(tile_read_word(1, 1, 2).unwrap(), 0x8020_89ac);
+    assert!(tile_read_word(1, 2, 0).is_err() && tile_read_word(0, 1, 3).is_err());
+    let e = select_fragment_prog(&g, FragTarget::RAWTRI)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("in-place read") && e.contains("802008ac"), "{e}");
+    // colour 1, a second read, a second attachment written: refused by name
+    use smelt_shaderc::ir::Op;
+    let with = |f: &dyn Fn(&mut smelt_shaderc::ir::Func)| {
+        let mut h = g.clone();
+        f(&mut h);
+        first_tile_read(&h, "BGRA8Unorm").unwrap_err().to_string()
+    };
+    let set = |h: &mut smelt_shaderc::ir::Func, only_first: bool, t: u32| {
+        for i in h.insts.iter_mut() {
+            if let Op::Input {
+                input: Input::ColorIn { target },
+                comp,
+            } = &mut i.op
+            {
+                if !only_first || *comp == 0 {
+                    *target = t;
+                }
+            }
+        }
+    };
+    assert!(with(&|h| set(h, false, 1)).contains("colour 1"));
+    assert!(with(&|h| set(h, true, 1)).contains("second in-place read"));
+    assert!(with(&|h| {
+        for i in h.insts.iter_mut() {
+            if let Op::Output {
+                output: Output::Color { target },
+                comp: 3,
+                ..
+            } = &mut i.op
+            {
+                *target = 1;
+            }
+        }
+    })
+    .contains("two attachments"));
+}

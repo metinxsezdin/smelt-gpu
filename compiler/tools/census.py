@@ -36,7 +36,7 @@ def category(stage, r):
         (r'GEP index that is not a 32-bit', 'GEP index not 32-bit'),
         (r'64-bit integer', '64-bit integer'),
         (r'scale \+ offset next to moved|scale \+ offset without|scale \+ offset of a half', 'attr * scale + offset beside other outputs (not captured)'),
-        (r'ColorInput', 'colour attachment input (in-place read)'),
+        (r'ColorInput|in-place read', 'colour attachment input (in-place read)'),
         (r'Int\(16\)|Int\(8\)', '16/8-bit integers'),
         (r'Depth|PointSize', 'depth / point-size output'),
         (r'PointCoord', 'point coordinate input'),

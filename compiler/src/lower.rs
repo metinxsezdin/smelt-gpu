@@ -662,6 +662,29 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     },
                 ))
             }
+            ParamRole::ColorInput {
+                index,
+                raster_order_group,
+            } => {
+                let target =
+                    match index {
+                        metal2vulkan_air::abi::AbiInt::Const(k) => *k,
+                        _ => return Err(unsup(
+                            "in-place read of a colour attachment chosen by a function constant",
+                        )),
+                    };
+                if raster_order_group.is_some() {
+                    return Err(unsup("in-place read in a raster order group: not captured"));
+                }
+                let ty = cx.our_ty(pty)?;
+                LV::Val(cx.f.push(
+                    ty,
+                    Op::Input {
+                        input: Input::ColorIn { target },
+                        comp: 0,
+                    },
+                ))
+            }
             ParamRole::Buffer(b) => {
                 let binding = match b.location.index {
                     metal2vulkan_air::abi::AbiInt::Const(k) => k,

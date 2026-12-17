@@ -347,6 +347,22 @@ pub struct FragProgram {
 /// The general back end first, the old selection as fallback when it refuses. Both refusals are named when both
 /// refuse.
 pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Error> {
+    if f.insts.iter().any(|i| {
+        matches!(
+            i.op,
+            Op::Input {
+                input: Input::ColorIn { .. },
+                ..
+            }
+        )
+    }) {
+        // the read word is built from fields; what consumes it is not decoded yet
+        let w = first_tile_read(f, "BGRA8Unorm")?;
+        return Err(unsup(format!(
+            "in-place read: read word {w:08x} from fields (INTR-NOTES 7), but the groups that unpack it into channels \
+             and the tile write of a computed result (ATTACH-NOTES 8.2) are not decoded"
+        )));
+    }
     if f.insts.iter().any(|i| matches!(i.op, Op::Sample { .. })) {
         // the fixed-template generator for this shape plugs in here; sample::chain_from stays test-only
         let c = sample_sum(f)?;
@@ -394,6 +410,75 @@ pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Erro
         ))),
         Err(e) => Err(e),
     }
+}
+
+/// Tile layout offset and size of a single 8-bit 4-channel colour target: offset 0, one word.
+pub const READ_FORMATS: [&str; 2] = ["BGRA8Unorm", "RGBA8Unorm"];
+
+fn rev3(o: u32) -> u32 {
+    (o & 1) << 2 | (o & 2) | (o >> 2 & 1)
+}
+
+/// The tile read word of the first in-place read in a program (INTR-NOTES 7, ATTACH-NOTES 8.2): `802008ac`
+/// | rev3(off) << 13 | 0x400 for 2 words | dest 1 = bit 12, dest 2 = bit 8. The format is not in the word.
+pub fn tile_read_word(off: u32, words: u32, dest: u32) -> Result<u32, Error> {
+    if off > 7 || !(1..=2).contains(&words) || (words == 2 && off & 1 == 1) {
+        return Err(unsup(format!(
+            "tile read at offset {off} of {words} words: not captured"
+        )));
+    }
+    let d = match dest {
+        0 => 0,
+        1 => 0x1000,
+        2 => 0x100,
+        _ => {
+            return Err(unsup(format!(
+                "tile read into register {dest}: not decoded"
+            )))
+        }
+    };
+    Ok(0x8020_08ac | rev3(off) << 13 | if words == 2 { 0x400 } else { 0 } | d)
+}
+
+/// The first in-place read of a single 8-bit colour target (`format`, colour 0 only): its read word, or the named
+/// refusal (another attachment, a second attachment written, another format).
+pub fn first_tile_read(f: &Func, format: &str) -> Result<u32, Error> {
+    let mut targets = std::collections::BTreeSet::new();
+    for i in &f.insts {
+        match &i.op {
+            Op::Input {
+                input: Input::ColorIn { target },
+                ..
+            } => {
+                targets.insert(*target);
+            }
+            Op::Output {
+                output: Output::Color { target },
+                ..
+            } if *target != 0 => {
+                return Err(unsup(
+                    "in-place read with two attachments: only a single colour target captured",
+                ));
+            }
+            _ => {}
+        }
+    }
+    if targets.len() > 1 {
+        return Err(unsup(
+            "second in-place read (another attachment): its form (8021466c, 802477ec) not decoded",
+        ));
+    }
+    if let Some(t) = targets.first().filter(|t| **t != 0) {
+        return Err(unsup(format!(
+            "in-place read of colour {t}: only colour 0 of a single target captured"
+        )));
+    }
+    if !READ_FORMATS.contains(&format) {
+        return Err(unsup(format!(
+            "in-place read of a {format} target: only BGRA8/RGBA8 captured here"
+        )));
+    }
+    tile_read_word(0, 1, 0)
 }
 
 /// One coordinate axis of a summed sample: the varying component alone, or `first + second` (operand order kept).

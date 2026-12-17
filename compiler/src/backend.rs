@@ -34,6 +34,7 @@ pub enum GpuOp {
     VertexAttrRead,
     VaryingRead,
     BuiltinRead,
+    TileRead,
     BufferLoad,
     BufferStore,
     PositionWrite,
@@ -91,6 +92,7 @@ pub const PVR_OPS: &[OpInfo] = &[
     OpInfo { op: ConstFloat, state: Partly, note: "7 hardware-table constants as a B/C source index (2.0,1.0,0.5,0.25,0.3,0.125,0.75), with UNKNOWN per-class marker bits; any other constant is refused" },
     OpInfo { op: VertexAttrRead, state: Partly, note: "as a direct move to an output (vertex.rs): R source of the output group, fetch ao packed by location; slots 0-3 ran on GPU (R5-R7), the rest identical to 37 of 37 vendor programs; not as an ALU operand" },
     OpInfo { op: VaryingRead, state: Unknown, note: "b24-b29: DOUTI words decoded (Mesa layout), per-pixel program first words not decoded" },
+    OpInfo { op: TileRead, state: Unknown, note: "first read word from fields (INTR-NOTES 7); the unpack groups after it not decoded" },
     OpInfo { op: BuiltinRead, state: Unknown, note: "gl_FragCoord b30-b33 captured, first group not decoded" },
     OpInfo { op: BufferLoad, state: Partly, note: "count/words/stride decoded; destination register inferred; address register fill unknown" },
     OpInfo { op: BufferStore, state: Partly, note: "count/stride/data register (25,26,27) decoded; other bits copied" },
@@ -132,6 +134,10 @@ pub fn needed_ops(f: &Func) -> Vec<GpuOp> {
                 input: Input::Builtin(_),
                 ..
             } => add(BuiltinRead),
+            Op::Input {
+                input: Input::ColorIn { .. },
+                ..
+            } => add(TileRead),
             Op::LoadBuf { .. } | Op::LoadHalf { .. } => add(BufferLoad),
             Op::StoreBuf { .. } => add(BufferStore),
             Op::Bin(o, ..) => add(match o {

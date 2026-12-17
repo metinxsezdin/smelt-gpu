@@ -56,6 +56,10 @@ pub enum Input {
         persp: bool,
     },
     Builtin(String),
+    /// In-place read of colour attachment `target` (Metal `[[color(n)]]` input, framebuffer fetch).
+    ColorIn {
+        target: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
