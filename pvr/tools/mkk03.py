@@ -26,25 +26,36 @@ def main(d, name, out):
         elif call == '6.33' and res is not None:
             pmr = u64(i, 8); page = struct.unpack_from('<I', i, 32)[0]
             va_of.setdefault(pmr, res + 0x1000 * page); ts.add(pmr)
-    maps, cur = {}, None
-    for l in log:
-        if l.startswith('SUBMIT_DUMP'): cur = l.strip() == 'SUBMIT_DUMP_TA3D'; m = {} if cur else None; maps = m if cur else maps; continue
-        t = l.split()
-        if cur and t and t[0] == 'MAPS' and 'renderD' in l: maps[int(t[1].split('-')[0], 16)] = int(t[3], 16)
-    dump = open(os.path.join(d, name + '.map.ta3d'), 'rb').read(); at = 0; recs = []
-    while at + 16 <= len(dump):
-        cpu, n = struct.unpack_from('<QQ', dump, at); at += 16; data = dump[at:at + n]; at += n
-        off = maps.get(cpu)
-        if off is None: continue
-        pmr = off >> 12
-        if pmr not in va_of: continue
-        fl = flags.get(pmr, 0x333) | (1 << 63 if pmr in ts else 0)
-        recs.append((va_of[pmr], data, fl))
+    def maps_of(ta3d):
+        sel, cur, m = {}, None, None
+        for l in log:
+            if l.startswith('SUBMIT_DUMP'):
+                if cur is not None and cur == ta3d: sel = m
+                cur = l.strip() == 'SUBMIT_DUMP_TA3D'; m = {}; continue
+            t = l.split()
+            if cur is not None and t and t[0] == 'MAPS' and 'renderD' in l: m[int(t[1].split('-')[0], 16)] = int(t[3], 16)
+        if cur is not None and cur == ta3d: sel = m
+        return sel
+    recs, seen = [], set()
+    # the dump at the 130.10 kick first, then the earlier one (as smelt-cmd Snapshot::load_capture): buffers the
+    # vendor had unmapped by the kick come from the earlier dump
+    for dname, ta3d in ((name + '.map.ta3d', True), (name + '.map', False)):
+        maps = maps_of(ta3d); dump = open(os.path.join(d, dname), 'rb').read(); at = 0
+        while at + 16 <= len(dump):
+            cpu, n = struct.unpack_from('<QQ', dump, at); at += 16; data = dump[at:at + n]; at += n
+            off = maps.get(cpu)
+            if off is None: continue
+            pmr = off >> 12
+            if pmr not in va_of or pmr in seen: continue
+            seen.add(pmr); fl = flags.get(pmr, 0x333) | (1 << 63 if pmr in ts else 0)
+            recs.append((va_of[pmr], data, fl, dname))
+    for pmr, va in sorted(va_of.items(), key=lambda x: x[1]):
+        if pmr not in seen and flags.get(pmr, 0) & 0x30 == 0x30: print('not in either dump: %#x (pmr %#x, flags %#x)' % (va, pmr, flags[pmr]))
     c = cmd_from_log(os.path.join(d, name + '.log'))
     if struct.unpack_from('<I', c, CMD3D + 0xf8)[0] not in (0x001a2100, 0x00182900): sys.exit("3D +0xf8 is not a linear-target form (RGBA8 0x1a2100, BGRA8 0x182900)")
     os.makedirs(out, exist_ok=True); open(os.path.join(out, 'tri.cmd'), 'wb').write(c)
     with open(os.path.join(out, 'tri_va.bin'), 'wb') as o:
-        for va, data, fl in sorted(recs, key=lambda r: r[0]):
+        for va, data, fl, _ in sorted(recs, key=lambda r: r[0]):
             data = data + bytes(-len(data) % 4096); o.write(struct.pack('<QQQ', va, len(data), fl)); o.write(data)
     print('wrote %s: %d records, ts pages %d' % (out, len(recs), sum(1 for r in recs if r[2] >> 63)))
 

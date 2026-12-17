@@ -498,7 +498,8 @@ static int do_render(void) {
   cmd.ta[0xa0 / 4] = sync_fw + 0x10; // as rawtri: firmware address of this set's sync prim
   printf("LOG sync block 0x%llx fw 0x%x ta+0xa0 0x%08x rctx 0x%llx hwrt 0x%llx\n", (unsigned long long)sync_block, sync_fw, cmd.ta[0xa0 / 4],
     (unsigned long long)rctx, (unsigned long long)rt[2][0]);
-  volatile uint32_t *im = image->cpu; for (uint32_t i = 0; i < words_img; i++) im[i] = 0; // the linear target starts zero
+  volatile uint32_t *im = image->cpu; for (uint32_t i = 0; i < words_img; i++) im[i] = i < 0x400 ? 0xa5a5a5a5u : 0; // pixels: sentinel (a store of zero shows), the rest zero
+  __sync_synchronize(); cacheop("target sentinel clean", image->cpu, image->pmr, image->size, 1);
   uint32_t off[1] = {0x10}, v3d[1] = {2}, vta[1] = {1}, none[1] = {0}; uint64_t blk[1] = {sync_block}, noblk[1] = {0};
   char nta[32] = "TA", n3d[32] = "3D";
 #define U(x) (uint64_t)(uintptr_t)(x)
@@ -532,7 +533,7 @@ static int check_target1(const char *tag) {
       uint32_t w = dry ? 0 : px[y * SIZE + x]; if (bgra) w = (w & 0xff00ff00u) | (w >> 16 & 0xff) | (w & 0xff) << 16;
       uint32_t ex = has_map ? emap[y * SIZE + x] : expect, want = covered((int)x, (int)y) ? ex : CLEAR_WORD;
       int good = covered((int)x, (int)y) ? near(w, ex) : w == CLEAR_WORD;
-      row[x] = covered((int)x, (int)y) && good ? '#' : w == CLEAR_WORD ? '.' : w == 0 ? '-' : '?';
+      row[x] = covered((int)x, (int)y) && good ? '#' : w == CLEAR_WORD ? '.' : w == 0 ? '-' : w == 0xa5a5a5a5u ? 's' : '?';
       hit += covered((int)x, (int)y) && good;
       if (good) ok++; else if (bad++ < 8) printf("BAD x=%u y=%u got 0x%08x want 0x%08x\n", x, y, w, want);
     }
