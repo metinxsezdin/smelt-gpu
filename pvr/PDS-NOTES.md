@@ -217,7 +217,7 @@ and context data.
   version is a one-group program that does nothing (`--b2 end`). A one-group program has never been run. `--b2 none`
   leaves block 2 out (the vendor never did).
 
-## 8. Run plan (not approved; iOS shut down, `ps -A -o NAME | grep -c ^libikernel` = 0 first)
+## 8. Run plan (runs 1-7 done, see section 9; 8 and 9 not approved; iOS shut down, `ps -A -o NAME | grep -c ^libikernel` = 0 first)
 
 Files in /data/local/tmp/pvrt: `rawcompute` (pvr/build), `va.bin` (= pvrcompute/va_compute.bin), from scratchpad `own/`:
 chain5.bin, chain5.txt, chain5_same.txt (= chain5.txt), vendor_k1.txt, vt.own, vt_s.own, ot.own, ot_k1.own,
@@ -249,3 +249,13 @@ unless said. Run `--check-own FILE MASK` (no device) before each `--submit-own`.
    preemption during the job would fault.
 10. Only if run 2 gave 0: `./rawcompute --submit 0xe3d910 chain5.bin chain5.txt` (+15, PDS Indirect State). 1024: 15 is
     the second needed buffer; 0: try 9 or 13 in a later, separately approved run.
+
+## 9. Runs of section 8 on the phone (2026-12-17, iOS off) [meas]
+Runs 1-7 in order, one time each: **7 of 7 as predicted**, every one `words=1024 expected=1024 written_outside=0`, no fault, no reboot.
+- Run 2: buffers 9, 13 and 15 are not needed; with run 1 and the earlier failed masks, 11 was the missing one.
+- Runs 3, 4: our control stream, PDS programs, descriptor, constants and DMA sources work at our own addresses.
+- Run 5: changing only constant 0 in our DMA source changed words 320..351 as predicted: the multiplier comes from the DMA'd constants.
+- Run 6: the chain5 code works at another address (0xe000400000).
+- Run 7: reading (a) of section 7: the vendor's block-2 program is not needed; an end group alone is enough.
+The only vendor buffer left is 8 (context programs, mask 0x100); the template code inside chain5 is also vendor code.
+Runs 8 (now pointless) and 9 were not made. Each result is a single run.
