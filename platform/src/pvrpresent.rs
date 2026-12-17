@@ -372,6 +372,11 @@ pub fn use_assembled(p: &mut Prepared, dir: &Path) -> Result<Vec<String>, String
     let mut ts_seen = 0;
     for b in s.bufs {
         let n = 4 * b.words.len() as u64;
+        let (g0, g1) = smelt_kmd::import::GUEST_WINDOW;
+        if b.va != p.tex_va && b.va < g1 && b.va + n > g0 {
+            // The import window holds wrapped host memory only; no own buffer has run there (vb_32x32, 20:30, drew nothing).
+            return Err(format!("{:#x}+{n:#x}: a prepared buffer inside the import window {g0:#x}..{g1:#x}", b.va));
+        }
         if b.va == p.tex_va {
             notes.push(format!("{:#x}: the texture, from our memfd (the input's copy not used)", b.va));
         } else if let Some(t) = p.replay.tex_state.iter_mut().find(|t| t.0 == b.va) {
