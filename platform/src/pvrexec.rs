@@ -75,7 +75,7 @@ mod draw {
         /// mapped until this returns and, if it returns [`JobError::Hang`] or the device is poisoned, for good.
         /// `read` gets the target after the fence and the invalidate, before the wrap goes away.
         pub unsafe fn render(dev: &Device, d: &Desc, snap: &Snapshot, target: *mut u8, wait_ms: i32, hang_us: u64,
-            total_us: u64, read: &mut dyn FnMut(*const u8)) -> std::result::Result<Timing, JobError> {
+            total_us: u64, tex_state: &[(u64, Vec<u32>)], read: &mut dyn FnMut(*const u8)) -> std::result::Result<Timing, JobError> {
             let mem = MemContext::new(dev)?;
             for i in 0..16u32 {
                 let h = mem.open_heap(i)?;
@@ -132,6 +132,14 @@ mod draw {
                 sets.push(HwrtSet::new(&mem, ml, st, &TAIL_PTR[i..i + 1], fl_local, &fl_global)?);
             }
             let sync = sync.ok_or(Error::NoHandle("sync block"))?;
+            // Texture state (image and sampler entries, pvrtex::plan) in the heap; it cleans its own pages and lives
+            // until this returns, after the fences.
+            let heap = if tex_state.is_empty() { None } else { Some(smelt_kmd::TextureStateHeap::new(&mem)?) };
+            if let Some(h) = &heap {
+                for (va, words) in tex_state {
+                    h.write(*va, words)?;
+                }
+            }
             // The CPU wrote the target last (or never): write its lines back before the GPU uses the pages.
             imports.clean_all()?;
             let timing = {
@@ -179,6 +187,7 @@ mod draw {
             drop(pm);
             drop(imports);
             drop(bufs);
+            drop(heap);
             drop(mem);
             Ok(timing)
         }
@@ -387,7 +396,7 @@ pub struct Run {
 
 type TransportFactory = Box<dyn Fn() -> Result<Box<dyn Transport>, String> + Send + Sync>;
 
-struct State {
+pub(crate) struct State {
     hung: bool,
     runs: Vec<Run>,
     /// After a hang: kept for good (never unmapped).
@@ -564,7 +573,7 @@ impl PvrExecutor {
         smelt_cmd::fixed::prepare(&mut snap, d, sync_placeholder, smelt_cmd::fixed::needed_only_from_env())
             .map_err(ExecError::VendorData)?;
         put_fragment(&mut snap, &d.layout, frag).map_err(ExecError::VendorData)?;
-        self.run_prepared_in(d, &snap, tex, state)
+        self.run_prepared_in(d, &snap, tex, &[], state)
     }
 
     /// Submit a prepared snapshot for `d` and copy the linear picture into `tex` (phone_present / phone_tex hook).
@@ -572,15 +581,17 @@ impl PvrExecutor {
     /// 20 ms in total), and on a hang the target region is kept for good. The caller has put every page it writes
     /// (texture state, vertex data) into `snap`; render() cleans them all before the kick.
     #[allow(dead_code)] // phone_present / phone_tex hook
-    pub(crate) fn run_prepared(&self, d: &Desc, snap: &Snapshot, tex: &crate::objects::PvrTexture) -> Result<Timing, ExecError> {
+    /// `tex_state`: texture-state heap entries (va, words) from pvrtex::plan, written before the kick; empty for none.
+    /// Does not call plan() and does not check for rawtri's 32x32 baseline; the caller relocates and prepares `snap`.
+    pub(crate) fn run_prepared(&self, d: &Desc, snap: &Snapshot, tex: &crate::objects::PvrTexture, tex_state: &[(u64, Vec<u32>)]) -> Result<Timing, ExecError> {
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
         }
-        self.run_prepared_in(d, snap, tex, &mut st)
+        self.run_prepared_in(d, snap, tex, tex_state, &mut st)
     }
 
-    fn run_prepared_in(&self, d: &Desc, snap: &Snapshot, tex: &crate::objects::PvrTexture, state: &mut State) -> Result<Timing, ExecError> {
+    fn run_prepared_in(&self, d: &Desc, snap: &Snapshot, tex: &crate::objects::PvrTexture, tex_state: &[(u64, Vec<u32>)], state: &mut State) -> Result<Timing, ExecError> {
         let tris: u64 = d.draws.iter().map(|x| x.vertices as u64 / 3).sum();
         pass_limit(d.draws.len(), tris, d.width() as u64, d.height() as u64, 0)?;
         d.check().map_err(|e| ExecError::Target(e.to_string()))?;
@@ -603,7 +614,7 @@ impl PvrExecutor {
                 unsafe { std::ptr::copy_nonoverlapping(p, td.bytes.as_mut_ptr(), n) };
             };
             // SAFETY: the region's contract (HostRegion::new); on a hang it is kept for good below.
-            unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &mut copy) }
+            unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, tex_state, &mut copy) }
         };
         match r {
             Ok(t) => match dev.close() {
