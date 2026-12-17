@@ -278,3 +278,21 @@ Pictures 8/8 as predicted (hash committed before the run). Main program = third 
   3-word form). Tail: `800101dc 8013686a 8000031c`.
 - Next: emit this description in a loop and compare all 44 + 93 groups word for word; offsets then always from literal
   registers (template choice C = literal), which needs one capture with 13 distinct non-table offsets.
+
+### 6.7 Field-built 13-sample program (tools/chain_emit.py) and batch chain3 (19:16, 1 run, no stop, picture PASS)
+chaind13: 13 distinct literal offsets and weights, none in the hardware constant table.
+- Register rule [fit on chaind13]: literals sit from shared register 7 up, in the order u1 v1 u2 v2 w1 w0, then
+  u_k v_k w_(k-1) for k = 3..12, then w12. Weight field A = bits 6, 12, 20, 19, 29, 28; offset field C = bits 14, 21,
+  25, 27, 37, 39 (6 bits, 0-63); B = 22, 32, 38, 50; D = 4, 16, 24.
+- Roles: prologue; sample 0; coord 1x/1y; sample 1; coord 2x/2y (3-word form); 8 sums of s1 and s0; sample 2; then per
+  k = 3..12: coord kx/ky, 4 sums of s_(k-1) (word 1 bit 9 on the 4th when k-1 is even), sample k; special sums for
+  s11 and s12; end. Sample groups are fixed per position (period 6 from k = 3; the three result blocks).
+- Score, field-built emit vs capture, word for word:
+  - chaind13 (rules made from it): 92/93; miss: group 86 (1-word sum of s12, its A bits differ from the 2-word layout).
+  - chainu13 (not used for the rules): 21/93 word for word; with A/C masked 85/93. The 72 A/C misses come from the
+    vendor's literal layout, which drops duplicate values and uses the hardware constant 0.125 (3-word constant form) in
+    7 coordinate groups; plus group 86. Our generator always places every offset as a literal, so this is expected.
+  - chainu6: a different schedule for N = 6 (the vendor interleaves s0/s1 sums later); the N = 13 description does
+    not cover it (3/44). N = 6 needs its own description, or N <= 13 is emitted as 13 with zero weights [guess].
+- Still copied rather than computed: the group templates per role (single groups with fields cleared, in the tool),
+  the per-position sample words, the special sums for the first and last two samples, group 86.
