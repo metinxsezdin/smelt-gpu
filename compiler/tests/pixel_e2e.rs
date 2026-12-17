@@ -754,9 +754,14 @@ fn small_branches_become_selects() {
 fn premultiplied_over_move_form() {
     use smelt_shaderc::isel::{premul_over, write_word_allowed};
     let p = varying::select_pixel(&compile("p_mov_np").unwrap()).unwrap();
-    // the blended move write is measured once (capbl bl3) but no own run has passed with it: refused by name
-    let e = premul_over(&p.words, "BGRA8Unorm").unwrap_err().to_string();
-    assert!(e.contains("f4b2286a") && e.contains("no own run"), "{e}");
+    // iterator colour: f4b2286a in place of the write, nothing else changes [capbl bl3, capbl2 pc2]
+    let w = premul_over(&p.words, "BGRA8Unorm").unwrap();
+    let d: Vec<usize> = (0..w.len()).filter(|&i| w[i] != p.words[i]).collect();
+    assert_eq!(d, vec![w.len() - 2]);
+    assert_eq!(w[w.len() - 2], 0xf4b2_286a);
+    // ALU colour: f4b22c6a [capbl2 pc1, pc3]
+    let a = [0x1234_5678, 0x8012_6c6a, 0];
+    assert_eq!(premul_over(&a, "BGRA8Unorm").unwrap()[1], 0xf4b2_2c6a);
     assert!(premul_over(&p.words, "RGBA16Float").is_err());
     assert_eq!(write_word_allowed(0x8012_686a).unwrap(), 0x8012_6c6a);
     assert_eq!(write_word_allowed(0xf4b2_34aa).unwrap(), 0xf4b2_34aa);

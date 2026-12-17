@@ -428,9 +428,10 @@ pub const WRITE_WORDS: [(u32, u32, bool, &str); 4] = [
     (0x8000_00aa, 0x8000_76aa, true, "vendor word in 2 programs"),
     (
         0xf402_006a,
-        0xf4b2_286a,
-        false,
-        "one vendor program (capbl bl3_vary_pm), no own run yet",
+        0xf4b2_2c6a,
+        true,
+        "vendor word for an ALU colour in 2 programs (capbl2 pc1, pc3; intr e2a9d32), no own run; the iterator \
+         form f4b2286a (after 0000029c 80040000) is in 2 more (bl3_vary_pm, pc2)",
     ),
 ];
 
@@ -465,8 +466,14 @@ pub fn premul_over(words: &[u32], format: &str) -> Result<Vec<u32>, Error> {
         && words[1..] == mv[..];
     let mut w = words.to_vec();
     if is_move {
+        // iterator colour: the bit-10-clear twin of the table word [meas capbl bl3, capbl2 pc2]
+        write_word_allowed(0xf4b2_286a)?;
         w[n - 2] = 0xf4b2_286a;
-        write_word_allowed(w[n - 2])?;
+        return Ok(w);
+    }
+    if n >= 2 && w[n - 2] == 0x8012_6c6a && !w.contains(&0x0000_029c) {
+        // ALU colour, no 029c group [meas capbl2 pc1, pc3]
+        w[n - 2] = write_word_allowed(0xf4b2_2c6a)?;
         return Ok(w);
     }
     let packed = w.iter().filter(|x| **x == 0x8000_76aa).count();
