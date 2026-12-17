@@ -287,3 +287,17 @@ after the fit part in `pvr/sh/ir24-rules.txt` (sha256 ad830f40...ccbe, commit c3
 - Blind 4/6: OK xr_sub, xr_mul, xr_oru, xr_shru; FAIL xr_and (no 9a009240 word, a 4-word 1a009244 group instead), xr_xor
   (9a009440 instead of 9a009240). Proven register forms: add, sub, mul. Still needing captures: and/or/xor/shl/shr with
   two full 32-bit registers (r32 uint attributes), not byte fields.
+
+## 13. Batch iw20 (2026-12-17 19:01-19:02, vendor captures): 32-bit bit ops, conversions, 16-bit UBO loads
+
+11 fit + 6 blind, all PASS, iOS off. `pvr/sh/geninti.py` (captri6; f16=1 now also enables 16-bit UBO/SSBO access), rules
+frozen after fit in `pvr/sh/iw20-rules.txt` (sha256 b21214da...ed8c, commit e5de051); **blind 6/6**.
+- Two full 32-bit attribute registers: and `0089b278 a5861804`, or `5de9b278 a5861805`, xor `5de9b278 20061805 9a008040`,
+  add `00824cf0 81b02020`; shl by a register `49819ff8 a5921001`, shr by a register `14e18ff8 a5963840`.
+  Caveat: with the fetch rule V1' the used components are packed, so x&y and x&w compile to the same words (xw_and =
+  w_and); the operand fields are not separated by this batch.
+- float -> uint of a uniform: folded into a float group (`049007ed 80400008`), no integer group. uint -> float `0x4a`.
+- 16-bit loads from a UBO: no unpack in USC; the shared DMA delivers the half (u16 loads of two different halves give
+  identical USC). f16 load `04909fad 80404008`.
+- iOS ranking (a670de09679b09199, counts only): compares, conversions, lane extract/insert, half <-> i16 reinterpret,
+  8/16-bit buffer loads, i16 shifts by a literal, masks with a literal, select; multiply and 8/16-bit stores never used.

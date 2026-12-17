@@ -126,3 +126,4 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   the user's approval, vendor captures go on under the standing rules.
 | IR24 DONE (2026-12-17 18:57-18:58, vendor captures only, lock ir24) | `pvr/sh/genintr.py SP/ir24`, fit 12 then blind 6 after the rules froze (`pvr/sh/ir24-rules.txt`); TARGET4-NOTES section 12 | 18 | yes (standing approval) | off | vendor captures | 18/18 PASS, blind rules 4/6 | none |
 | 2026-12-17 18:58 | CAP26 DONE (attach agent) | 10 vendor fulllog captures (shape B, 2-16 draws, 1-3 pipelines, up to 780x1740), phonelock.sh, iOS off, no stop; 2 PASS, 8 NOCHECK. |
+| IW20 DONE (2026-12-17 19:01-19:02, vendor captures only, lock iw20) | `pvr/sh/geninti.py SP/iw20` (captri6), fit 11 then blind 6 after the rules froze (`pvr/sh/iw20-rules.txt`); TARGET4-NOTES section 13 | 17 | yes (standing approval) | off | vendor captures | 17/17 PASS, blind rules 6/6 | none |
