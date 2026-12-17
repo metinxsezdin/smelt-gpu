@@ -371,8 +371,44 @@ pub fn dce(f: &Func) -> Func {
     out
 }
 
-/// The standard pipeline: scalarise, fold, dead code.
+/// `(x & c1) & c2` -> `x & (c1 & c2)` on scalar integers, constants in either operand position. Exact for every x
+/// (and is associative and commutative). Removes e.g. the 0xffff mask of a 16-bit vertex id before `& 1`.
+pub fn fold_and(f: &Func) -> Func {
+    let mut out = Func {
+        name: f.name.clone(),
+        stage: f.stage,
+        insts: vec![],
+    };
+    let mut map: Vec<V> = vec![];
+    // (non-constant operand, constant) of an `and` with exactly one constant operand
+    let split = |g: &Func, op: &Op| -> Option<(V, u32)> {
+        match op {
+            Op::Bin(BinOp::And, a, b) => match (konst(g, *a), konst(g, *b)) {
+                (None, Some(c)) => Some((*a, c)),
+                (Some(c), None) => Some((*b, c)),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
+    for inst in &f.insts {
+        let mut inst = inst.clone();
+        inst.op.map_operands(|v| map[v as usize]);
+        if let Some((y, c2)) = split(&out, &inst.op) {
+            let inner = out.insts[y as usize].op.clone();
+            if let Some((x, c1)) = split(&out, &inner) {
+                let k = out.push(inst.ty, Op::Const(vec![Some(c1 & c2)]));
+                inst.op = Op::Bin(BinOp::And, x, k);
+            }
+        }
+        map.push(out.insts.len() as V);
+        out.insts.push(inst);
+    }
+    out
+}
+
+/// The standard pipeline: scalarise, fold, and-of-and, dead code.
 pub fn optimise(f: &Func) -> Result<Func, Error> {
     let s = scalarise(f)?;
-    Ok(dce(&fold(&s)))
+    Ok(dce(&fold_and(&fold(&s))))
 }

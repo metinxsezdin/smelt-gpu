@@ -662,3 +662,31 @@ fn vertex_keep_stays_inside_fetched_words() {
         assert!(!p.groups.iter().any(|g| g.form.id.ends_with("w_mul_SR_R")), "R4/R5 written outside the fetched words");
     }
 }
+
+// (x & c1) & c2 -> x & (c1 & c2): exact, constants intersected (also for c2 above 0xffff).
+#[test]
+fn and_of_and_folds_exactly() {
+    for (c1, c2, want) in [(0xffffu32, 1u32, 1u32), (0xffff, 0x10001, 1), (0x10003, 0xffff, 3), (0xf0, 0x0f, 0)] {
+        let mut b = B::new(IrStage::Kernel);
+        let x = b.load(Scalar::I32, 0);
+        let k1 = b.op(Scalar::I32, Op::Const(vec![Some(c1)]));
+        let k2 = b.op(Scalar::I32, Op::Const(vec![Some(c2)]));
+        let m = b.op(Scalar::I32, Op::Bin(BinOp::And, x, k1));
+        let r = b.op(Scalar::I32, Op::Bin(BinOp::And, k2, m));
+        let k4 = b.op(Scalar::I32, Op::Const(vec![Some(4)]));
+        b.f.push(Ty::NONE, Op::StoreBuf { binding: 0, offset: k4, val: r });
+        let f = passes::optimise(&b.f).unwrap();
+        let ands: Vec<&Op> = f.insts.iter().map(|i| &i.op).filter(|o| matches!(o, Op::Bin(BinOp::And, ..))).collect();
+        assert_eq!(ands.len(), 1, "{c1:#x} {c2:#x}: {:?}", f.insts);
+        let Op::Bin(_, _, k) = ands[0] else { unreachable!() };
+        assert_eq!(f.insts[*k as usize].op, Op::Const(vec![Some(want)]));
+        for xv in [0u32, 1, 3, 0xffff, 0x10001, 0xdead_beef, u32::MAX] {
+            let mut env = interp::Env::default();
+            env.buffers.insert(0, vec![xv, 0]);
+            let a = interp::run(&b.f, &env, None).unwrap();
+            let g = interp::run(&f, &env, None).unwrap();
+            assert_eq!(format!("{a:?}"), format!("{g:?}"));
+            assert!(format!("{g:?}").contains(&format!("{}", xv & c1 & c2)));
+        }
+    }
+}
