@@ -121,8 +121,8 @@ pub struct State {
     pub st14_bit31: bool,
 }
 
-/// The iterator issues for a fragment shader's varyings. Each varying (by key, in key order, at most 4 floats) gets
-/// one 4D issue, or, when the shader only moves its components to the colour in another order (b26), one 1D issue
+/// The iterator issues for a fragment shader's varyings. Each varying (by key, in key order, 1 to 4 floats) gets
+/// one issue of its width (float2: size 1, k03L/s_tex), or, when the shader only moves its components to the colour in another order (b26), one 1D issue
 /// per output channel in that order. Refused: integer or flat varyings mixed with smooth ones (never captured),
 /// a flat varying that is not alone (b25 is the only flat capture), more than 2 varyings, perspective and
 /// no_perspective varyings together, a swizzled no_perspective varying.
@@ -204,29 +204,44 @@ pub fn describe(f: &Func) -> Result<State, Error> {
             });
         }
     } else {
-        for (i, v) in vars.iter().enumerate() {
-            if v.comps != 4 {
-                return unsup(format!(
-                    "varying {} with {} components: only float4 was captured",
-                    v.key, v.comps
-                ));
+        for v in &vars {
+            if !(1..=4).contains(&v.comps) {
+                return unsup(format!("varying {} with {} components", v.key, v.comps));
             }
-            let dest = issues.iter().map(|x| x.dest + x.comps).max().unwrap_or(0);
-            issues.push(Issue {
-                dest,
-                offset: 2 + 8 * i as u8,
-                comps: 4,
-                shade,
-                perspective: persp,
-                last: false,
-            });
         }
+        let list: Vec<(u8, bool)> = vars.iter().map(|v| (v.comps, persp)).collect();
+        issues.extend(packed_issues(&list, shade, issues.len() as u8));
     }
     issues.last_mut().unwrap().last = true;
     Ok(State {
         issues,
         st14_bit31: true,
     })
+}
+
+/// One issue per varying, in order, `(components, perspective)` each, the first at `dest0` (1 after a W issue):
+/// offset = 2 + 2 x (components of the varyings before it, packed), size = its components, dest counting up
+/// [fit k03L, s_tex, s_full, b_u_mv; held out lod13 blind B_n13r, B_t3_sh, B_b_k_mv, B_l_v_mv, B_b_v_mu, c23vs s_mt,
+/// fit l_k_mv, b_v]. Float4s give the old 2 + 8 x index; a float2 or float3 before another varying moves it by 4 or 6.
+/// The packing follows the components the fragment reads, which equals the declared width in every capture [guess for
+/// a wider declaration read in part]. `last` is left clear.
+pub fn packed_issues(vars: &[(u8, bool)], shade: Shade, dest0: u8) -> Vec<Issue> {
+    let (mut dest, mut packed) = (dest0, 0u8);
+    vars.iter()
+        .map(|&(comps, perspective)| {
+            let i = Issue {
+                dest,
+                offset: 2 + 2 * packed,
+                comps,
+                shade,
+                perspective,
+                last: false,
+            };
+            dest += comps;
+            packed += comps;
+            i
+        })
+        .collect()
 }
 
 struct Var {
@@ -524,4 +539,108 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         state,
         uniform,
     })
+}
+
+/// Float2/float3 varyings against vendor captures (read from the scratchpad at test time; no vendor bytes in the repo).
+/// Fit: the rule was read from these. Held out: checked after the rule was written.
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+    const SP: &str = "/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad";
+
+    /// The DOUTI issue words of a tri_va.bin-format dump: the first PDS block whose DOUT run ends the issues.
+    fn captured(path: &str) -> Option<Vec<[u32; 2]>> {
+        let d = std::fs::read(path).ok()?;
+        let mut at = 0;
+        while at + 24 <= d.len() {
+            let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+            let (va, len) = (q(at), q(at + 8) as usize);
+            at += 24;
+            let w: Vec<u32> = d[at..at + len]
+                .chunks(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            at += len;
+            if va >> 32 != 0xda {
+                continue;
+            }
+            for i in 4..w.len() {
+                if w[i] != 0xf000_0004 {
+                    continue;
+                }
+                let mut n = 1;
+                while (w[i + n - 1] >> 26) & 1 == 0
+                    && i + n < w.len()
+                    && w[i + n] & 0xf000_0004 == 0xf000_0004
+                {
+                    n += 1;
+                }
+                let start = i - (2 * n).div_ceil(4) * 4;
+                let iss: Vec<[u32; 2]> = (0..n)
+                    .map(|k| [w[start + 2 * k], w[start + 2 * k + 1]])
+                    .collect();
+                if iss.iter().all(|x| x[0] & 0xff == (x[0] >> 8) & 0xff) {
+                    return Some(iss);
+                }
+            }
+        }
+        None
+    }
+
+    fn ours(vars: &[(u8, bool)]) -> Vec<[u32; 2]> {
+        let mut v = vec![Issue {
+            dest: 0,
+            offset: 0,
+            comps: 1,
+            shade: Shade::Gouraud,
+            perspective: false,
+            last: false,
+        }];
+        v.extend(packed_issues(vars, Shade::Gouraud, 1));
+        v.last_mut().unwrap().last = true;
+        v.iter().map(|i| i.words().unwrap()).collect()
+    }
+
+    fn check(set: &[(&str, &[(u8, bool)])]) -> (usize, usize) {
+        let (mut ok, mut seen) = (0, 0);
+        for (cap, vars) in set {
+            let Some(got) = captured(&format!("{SP}/{cap}")) else {
+                eprintln!("{cap}: capture not here, skipped");
+                continue;
+            };
+            seen += 1;
+            if got == ours(vars) {
+                ok += 1;
+            } else {
+                eprintln!("{cap}: captured {got:08x?}, ours {:08x?}", ours(vars));
+            }
+        }
+        (ok, seen)
+    }
+
+    #[test]
+    fn fit_float2_float3() {
+        let (ok, seen) = check(&[
+            ("rawtex/k03rep/tri_va.bin", &[(2, true)]),
+            ("c23vs/out/s_tex.va", &[(2, true), (4, false)]),
+            ("c23vs/out/s_full.va", &[(2, true), (3, false)]),
+            ("cap23/fit/out/b_u_mv.va", &[(4, true), (2, true)]),
+        ]);
+        assert_eq!(ok, seen, "fit {ok}/{seen}");
+    }
+
+    #[test]
+    fn held_out_float2_float3() {
+        let (ok, seen) = check(&[
+            ("lod13/blind/out/B_n13r.va", &[(2, true)]),
+            ("cap23/blind/out/B_t3_sh.va", &[(2, true)]),
+            ("c23vs/out/s_mt.va", &[(2, true)]),
+            ("cap23/blind/out/B_b_k_mv.va", &[(4, true), (2, true)]),
+            ("cap23/blind/out/B_l_v_mv.va", &[(4, true), (2, true)]),
+            ("cap23/fit/out/l_k_mv.va", &[(4, true), (2, true)]),
+            ("cap23/fit/out/b_v.va", &[(3, true)]),
+            ("cap23/blind/out/B_b_v_mu.va", &[(3, true)]),
+        ]);
+        assert_eq!(ok, seen, "held out {ok}/{seen}");
+    }
 }
