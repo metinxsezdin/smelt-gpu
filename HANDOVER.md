@@ -302,7 +302,7 @@ draws on the phone (2 of 2, every pixel right). Use the nightly-2026-11-03 toolc
 equals `tri` at the defaults and adds N triangles and 64x64: 3 of 3 pictures right on the phone (default, 3 triangles, 64x64).
 Fragment float ALU: mul, add, fma, min, max, negate and seven constants are decoded, and pixels follow one f16 rounding (180 of 180 bytes);
 `pvr/ISA-FRAG-NOTES.md` 3. Patched into our render they give the predicted pixel, 6 of 6.
-`smelt/smelt-compute` builds compute jobs from named fields (equal to `pds.py` and to run 7's packets; its `compute` example has not run on the phone).
+`smelt/smelt-compute` builds compute jobs from named fields (equal to `pds.py` and to run 7's packets; its `compute` example ran right on the phone, 1024 of 1024 words).
 iDroid side: `platform/` has `PvrPlatform` (reims-vgpu's `Platform` trait, 245 methods, about 40 needed for M4); it only records commands so far.
 Compiler: `compiler/` takes AIR to a register-allocated IR (straight-line code; checked with an interpreter); most GPU operations the first shader pair needs
 are not decoded yet (`compiler/README.md`).
