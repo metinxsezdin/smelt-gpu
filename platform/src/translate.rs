@@ -130,6 +130,10 @@ pub enum Missing {
     /// A compute dispatch's limits in smelt-compute (one buffer, 1..=64 constants, one page of
     /// code).
     ComputeLimit(String),
+    /// Fixed-function render state other than its default (a viewport or scissor that is not the
+    /// whole target, face culling). smelt-cmd's ISP/PPP words are copied from tri.cmd; which
+    /// words carry viewport, scissor and cull is not decoded.
+    RenderState(String),
     /// Running it at all: this crate does not link smelt-kmd yet; an executor that kicks TA/3D/
     /// TDM/CDM and turns the fence into the command buffer's status is the last step.
     KmdSubmission,
@@ -183,6 +187,10 @@ pub fn translate(list: &CommandList) -> Report {
     let mut fbs: Vec<(u64, Vec<u8>, ObjId, bool)> = Vec::new();
     let mut kernel: Option<FnRef> = None;
     let mut cbufs: Vec<(u64, ObjId, bool)> = Vec::new();
+    // Render state set in this pass, as recorded: viewport, scissor, cull mode.
+    let mut viewport: Option<[f64; 6]> = None;
+    let mut scissor: Option<[u64; 4]> = None;
+    let mut cull = 0u64;
     fn set(v: &mut Vec<(u64, Vec<u8>, ObjId, bool)>, e: (u64, Vec<u8>, ObjId, bool)) {
         v.retain(|x| x.0 != e.0);
         v.push(e);
@@ -194,6 +202,7 @@ pub fn translate(list: &CommandList) -> Report {
                 pipeline = None;
                 vbs.clear();
                 fbs.clear();
+                (viewport, scissor, cull) = (None, None, 0);
                 let Some(t) = color0.and_then(|id| list.refs.textures.get(&id)) else {
                     bad.push(Missing::Malformed("render pass without a kept colour attachment 0".into()));
                     continue;
@@ -231,11 +240,25 @@ pub fn translate(list: &CommandList) -> Report {
                 Some((bytes, lent)) => set(&mut fbs, (*index, bytes, *buffer, lent)),
                 None => bad.push(Missing::Malformed(format!("fragment buffer {buffer:?} not kept"))),
             },
+            Cmd::SetViewport(v) => viewport = Some(*v),
+            Cmd::SetScissor(r) => scissor = Some(*r),
+            Cmd::SetCullMode(m) => cull = *m,
+            Cmd::SetFrontFacing(_) => {} // matters only with culling, which is reported itself
             Cmd::Draw { primitive, start, count } => {
                 let (Some(pass), Some((v, f))) = (frame.passes.last_mut().filter(|_| enc == Enc::Render), pipeline.clone()) else {
                     bad.push(Missing::Malformed("draw outside a render pass or without a pipeline".into()));
                     continue;
                 };
+                let (w, h) = (pass.target.width, pass.target.height);
+                if let Some(vp) = viewport.filter(|vp| *vp != [0.0, 0.0, w as f64, h as f64, 0.0, 1.0]) {
+                    bad.push(Missing::RenderState(format!("viewport {vp:?} (not the whole {w}x{h} target)")));
+                }
+                if let Some(r) = scissor.filter(|r| *r != [0, 0, w, h]) {
+                    bad.push(Missing::RenderState(format!("scissor {r:?} (not the whole {w}x{h} target)")));
+                }
+                if cull != 0 {
+                    bad.push(Missing::RenderState(format!("cull mode {cull}")));
+                }
                 pass.draws.push(DrawDesc {
                     primitive: *primitive,
                     start: *start,

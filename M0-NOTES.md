@@ -206,7 +206,7 @@ adb shell am force-stop $P
 adb shell run-as $P rm files/gpu-host.args
 # 4. Pull (run-as cannot adb pull directly: tar through stdout).
 mkdir -p ~/idroid-m0/run1 && cd ~/idroid-m0/run1
-adb exec-out run-as $P tar -C files -cf - m0 gpu-host.log ikernel.log | tar -xf -
+adb exec-out run-as $P tar -C files -cf - m0 blobs gpu-host.log ikernel.log | tar -xf -
 # 5. Free the phone.
 adb shell run-as $P rm -rf files/m0
 # 6. Analyse on the Mac.

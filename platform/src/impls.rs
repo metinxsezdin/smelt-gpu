@@ -51,8 +51,8 @@ impl GpuDevice<P> for PvrDevice {
 }
 
 impl CommandQueue<P> for PvrQueue {
-    fn command_buffer(&self, on: OnFault) -> RaiseResult<Option<<P as Platform>::CommandBuffer>> { Ok(Some(PvrCmdBuf::make(CmdBufData { dev: self.0.d.lock().clone(), cmds: Vec::new(), status: CommandBufferStatus::NOT_ENQUEUED, completed: Vec::new(), submitted: Vec::new(), open_encoder: false, refs: Default::default() }))) }
-    fn set_label(&self, label: &str) {}
+    fn command_buffer(&self, on: OnFault) -> RaiseResult<Option<<P as Platform>::CommandBuffer>> { Ok(Some(PvrCmdBuf::make(CmdBufData { dev: self.0.d.lock().clone(), cmds: Vec::new(), status: CommandBufferStatus::NOT_ENQUEUED, completed: Vec::new(), submitted: Vec::new(), open_encoder: None, refs: Default::default(), refused: Vec::new(), error: None }))) }
+    fn set_label(&self, label: &str) {} // debug name only; no effect on what runs
 }
 
 impl CommandBuffer<P> for PvrCmdBuf {
@@ -60,27 +60,28 @@ impl CommandBuffer<P> for PvrCmdBuf {
     fn add_scheduled_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()> { self.0.d.lock().submitted.push(block); Ok(()) }
     fn add_submission_handler(&self, on: OnFault, block: ScheduledHandler) -> RaiseResult<()> { self.0.d.lock().submitted.push(block); Ok(()) }
     fn add_completion_seen_handler(&self, on: OnFault, block: CompletedHandler) -> RaiseResult<()> { self.0.d.lock().completed.push(block); Ok(()) }
-    fn blit_encoder(&self, on: OnFault) -> RaiseResult<Option<<P as Platform>::BlitEncoder>> { self.push(Cmd::BeginBlit); Ok(Some(PvrBlitEnc::make(self.clone_ref()))) }
-    fn commit(&self, on: OnFault) -> RaiseResult<()> { commit(self); Ok(()) }
-    fn compute_encoder(&self, on: OnFault) -> RaiseResult<Option<<P as Platform>::ComputeEncoder>> { self.push(Cmd::BeginCompute); Ok(Some(PvrComputeEnc::make(self.clone_ref()))) }
-    fn device(&self) -> Option<<P as Platform>::Device> { crate::seen("device"); None }
+    fn blit_encoder(&self, on: OnFault) -> RaiseResult<Option<<P as Platform>::BlitEncoder>> { let e = PvrBlitEnc::make(self.clone_ref()); crate::m4::open_encoder(self, e.id(), Cmd::BeginBlit, "blitCommandEncoder")?; Ok(Some(e)) }
+    fn commit(&self, on: OnFault) -> RaiseResult<()> { commit(self) }
+    fn compute_encoder(&self, on: OnFault) -> RaiseResult<Option<<P as Platform>::ComputeEncoder>> { let e = PvrComputeEnc::make(self.clone_ref()); crate::m4::open_encoder(self, e.id(), Cmd::BeginCompute, "computeCommandEncoder")?; Ok(Some(e)) }
+    fn device(&self) -> Option<<P as Platform>::Device> { Some(PvrDevice(Arc::new(Node { id: ObjId(crate::PvrPlatform::REGISTRY_ID), d: parking_lot::Mutex::new(self.0.d.lock().dev.clone()) }))) }
     fn encode_signal(&self, event: Option<EventRef<'_, P>>, value: u64) -> RaiseResult<()> { Err(unsupported("encode_signal")) }
     fn encode_signal_when_scheduled( &self, signal_event_scheduled: Option<&<P as Platform>::SharedEvent>, value: u64, ) -> RaiseResult<()> { Err(unsupported("encode_signal_when_scheduled")) }
     fn encode_wait(&self, event: Option<EventRef<'_, P>>, value: u64) -> RaiseResult<()> { Err(unsupported("encode_wait")) }
-    fn error(&self) -> Option<NsErrorText> { (self.0.d.lock().status == CommandBufferStatus::ERROR).then(|| ns_unsupported("commit")) }
+    fn error(&self) -> Option<NsErrorText> { self.0.d.lock().error.clone() }
     fn render_encoder( &self, on: OnFault, render_pass_descriptor: &<P as Platform>::RenderPassDescriptor, ) -> RaiseResult<Option<<P as Platform>::RenderEncoder>> {
         let (c, t) = { let d = render_pass_descriptor.0.d.lock(); (d.color0.clone(), d.color0_texture.as_ref().map(Handle::clone_ref)) };
         if let Some(t) = &t { self.refs(|r| r.texture(t)); }
-        self.push(Cmd::BeginRender { color0: c.texture, load: c.load, store: c.store, clear: c.clear });
-        Ok(Some(PvrRenderEnc::make(self.clone_ref())))
+        let e = PvrRenderEnc::make(self.clone_ref());
+        crate::m4::open_encoder(self, e.id(), Cmd::BeginRender { color0: c.texture, load: c.load, store: c.store, clear: c.clear }, "renderCommandEncoderWithDescriptor:")?;
+        Ok(Some(e))
     }
     fn set_protection_options(&self, on: OnFault, options: u64) -> RaiseResult<()> { Err(unsupported("set_protection_options")) }
     fn status(&self) -> CommandBufferStatus { self.0.d.lock().status }
-    fn wait_until_completed(&self, on: OnFault) -> RaiseResult<()> { Err(unsupported("wait_until_completed")) }
-    fn wait_until_scheduled(&self) -> RaiseResult<()> { Err(unsupported("wait_until_scheduled")) }
+    fn wait_until_completed(&self, on: OnFault) -> RaiseResult<()> { crate::m4::wait(self, "waitUntilCompleted") }
+    fn wait_until_scheduled(&self) -> RaiseResult<()> { crate::m4::wait(self, "waitUntilScheduled") }
     fn compute_encoder_for_pass( &self, desc: &ComputePassDesc, ) -> RaiseResult<Option<<P as Platform>::ComputeEncoder>> {
-        if desc.dispatch_type.is_some_and(|t| t != 0) { return Ok(None); } // concurrent: nil, unsupported
-        self.push(Cmd::BeginCompute); Ok(Some(PvrComputeEnc::make(self.clone_ref())))
+        if desc.dispatch_type.is_some_and(|t| t != 0) { return Err(unsupported("computeCommandEncoderWithDescriptor: (concurrent dispatch)")); }
+        let e = PvrComputeEnc::make(self.clone_ref()); crate::m4::open_encoder(self, e.id(), Cmd::BeginCompute, "computeCommandEncoderWithDescriptor:")?; Ok(Some(e))
     }
     fn part(&self, on: OnFault) -> RaiseResult<Option<<P as Platform>::CommandBuffer>> { Err(unsupported("part")) }
     fn commit_part(&self, on: OnFault) -> RaiseResult<PartCut> { Err(unsupported("commit_part")) }
@@ -88,14 +89,14 @@ impl CommandBuffer<P> for PvrCmdBuf {
 }
 
 impl BlitEncoder<P> for PvrBlitEnc {
-    fn encode(&self, on: OnFault, cmd: BlitCmd<'_, P>) -> RaiseResult<Encoded> { Ok(blit(&self.0.d.lock(), cmd)) }
+    fn encode(&self, on: OnFault, cmd: BlitCmd<'_, P>) -> RaiseResult<Encoded> { Ok(blit(&self.0.d.lock(), self.id(), cmd)) }
     fn copy_from_guest_ram( &self, on: OnFault, runs: &[Range<u64>], destination: &<P as Platform>::Buffer, destination_offset: u64, ) -> RaiseResult<bool> { Err(unsupported("copy_from_guest_ram")) }
     fn copy_from_guest_ram_at( &self, on: OnFault, runs: &[(u64, Range<u64>)], destination: &<P as Platform>::Buffer, ) -> RaiseResult<bool> { Err(unsupported("copy_from_guest_ram_at")) }
     fn copy_to_guest_ram( &self, on: OnFault, source: &<P as Platform>::Buffer, runs: &[(u64, Range<u64>)], ) -> RaiseResult<bool> { Err(unsupported("copy_to_guest_ram")) }
 }
 
 impl ComputeEncoder<P> for PvrComputeEnc {
-    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, P>) -> RaiseResult<Encoded> { Ok(compute(&self.0.d.lock(), cmd)) }
+    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, P>) -> RaiseResult<Encoded> { Ok(compute(&self.0.d.lock(), self.id(), cmd)) }
     fn update_fence(&self, on: OnFault, fence: &<P as Platform>::Fence) -> RaiseResult<Encoded> { Err(unsupported("update_fence")) }
     fn encode_end_do_while( &self, buffer: Option<&<P as Platform>::Buffer>, offset: u64, comparison: u64, reference_value: u32, ) -> RaiseResult<bool> { Err(unsupported("encode_end_do_while")) }
     fn encode_end_if(&self) -> RaiseResult<bool> { Err(unsupported("encode_end_if")) }
@@ -103,7 +104,7 @@ impl ComputeEncoder<P> for PvrComputeEnc {
 }
 
 impl RenderEncoder<P> for PvrRenderEnc {
-    fn encode(&self, on: OnFault, cmd: RenderCmd<'_, P>) -> RaiseResult<Encoded> { Ok(render(&self.0.d.lock(), cmd)) }
+    fn encode(&self, on: OnFault, cmd: RenderCmd<'_, P>) -> RaiseResult<Encoded> { Ok(render(&self.0.d.lock(), self.id(), cmd)) }
     fn tile_height(&self) -> u64 { crate::seen("tile_height"); 0 }
     fn tile_width(&self) -> u64 { crate::seen("tile_width"); 0 }
 }
@@ -118,7 +119,7 @@ impl GpuResource<P> for PvrBuffer {
 
 impl Buffer<P> for PvrBuffer {
     fn contents(&self) -> HostPtr { HostPtr::from_ptr(self.0.d.lock().bytes.ptr()) }
-    fn did_modify_range(&self, on: OnFault, range: NsRange) -> RaiseResult<()> { Err(unsupported("did_modify_range")) }
+    fn did_modify_range(&self, on: OnFault, range: NsRange) -> RaiseResult<()> { crate::m4::did_modify_range(self, range) }
     fn gpu_address(&self) -> u64 { crate::seen("gpu_address"); 0 }
     fn length(&self) -> u64 { self.0.d.lock().bytes.len() as u64 }
     fn new_linear_texture( &self, descriptor: &<P as Platform>::TextureDescriptor, offset: u64, bytes_per_row: u64, bytes_per_image: u64, ) -> RaiseResult<Option<<P as Platform>::Texture>> { Err(unsupported("new_linear_texture")) }

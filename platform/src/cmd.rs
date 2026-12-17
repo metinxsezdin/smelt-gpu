@@ -16,6 +16,14 @@ pub enum Cmd {
     SetRenderPipeline(ObjId),
     SetVertexBuffer { buffer: ObjId, offset: u64, index: u64 },
     SetFragmentBuffer { buffer: ObjId, offset: u64, index: u64 },
+    /// `setViewport:`: origin x, y, width, height, znear, zfar.
+    SetViewport([f64; 6]),
+    /// `setScissorRect:`: x, y, width, height.
+    SetScissor([u64; 4]),
+    /// `setCullMode:` (0 none, 1 front, 2 back).
+    SetCullMode(u64),
+    /// `setFrontFacingWinding:` (0 clockwise, 1 counter-clockwise).
+    SetFrontFacing(u64),
     Draw { primitive: u64, start: u64, count: u64 },
     BeginBlit,
     CopyTextureToBuffer {

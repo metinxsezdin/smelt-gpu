@@ -55,7 +55,7 @@ pub fn buffer_from_desc(mut desc: BufferDesc<'_>) -> RaiseResult<Option<PvrBuffe
 /// A no-copy buffer over `bytes`, which stay the lender's: its deallocator runs at the drop.
 pub fn lent_buffer(bytes: HostRange<'_>, options: u64, dealloc: Option<NoCopyDeallocator>) -> Option<PvrBuffer> {
     let len = usize::try_from(bytes.len()).ok()?;
-    Some(PvrBuffer::make(BufferData { bytes: Bytes::Lent { ptr: bytes.ptr().as_ptr::<u8>() as *mut u8, len, dealloc }, options }))
+    Some(PvrBuffer::make(BufferData { bytes: Bytes::Lent { ptr: bytes.ptr().as_ptr::<u8>(), len, dealloc }, options }))
 }
 
 /// 2D, one level, one slice, one sample, a format we know: else nil (Metal's answer for a
@@ -162,13 +162,62 @@ pub fn set_color(p: &PvrPassDesc, index: u64, set: &ColorAttachmentSet<'_, P>) -
 pub fn color_state(p: &PvrPassDesc, index: u64) -> AttachmentState {
     let d = p.0.d.lock();
     if index == 0 {
-        AttachmentState { load_action: d.color0.load, store_action: d.color0.store, ..Default::default() }
+        AttachmentState { load_action: d.color0.load, store_action: d.color0.store }
     } else {
         AttachmentState::default()
     }
 }
 
-pub fn render(cb: &PvrCmdBuf, cmd: RenderCmd<'_, P>) -> Encoded {
+/// Is `enc` the encoder open on `cb`? If not, the command is refused (and noted, so the commit
+/// fails naming it): an encoder used after `endEncoding`, or after another one opened.
+fn live(cb: &PvrCmdBuf, enc: ObjId, sel: &'static str) -> bool {
+    let ok = cb.0.d.lock().open_encoder == Some(enc);
+    if !ok {
+        crate::seen(sel);
+        cb.refuse(format!("{sel}: encoder already ended"));
+    }
+    ok
+}
+
+/// A command M4 does not record: refused, and noted by its selector.
+fn refused(cb: &PvrCmdBuf, sel: &'static str) -> Encoded {
+    crate::seen(sel);
+    cb.refuse(format!("{sel}: {UNSUPPORTED}"));
+    Encoded::REFUSED
+}
+
+/// `endEncoding`: records the end and closes the encoder.
+fn end(cb: &PvrCmdBuf) -> Encoded {
+    let mut d = cb.0.d.lock();
+    d.cmds.push(Cmd::EndEncoding);
+    d.open_encoder = None;
+    Encoded::RECORDED
+}
+
+/// Opens an encoder on `cb`, first recording `begin`. Refused (an error naming why) while
+/// another encoder is open or once the buffer is committed.
+pub fn open_encoder(cb: &PvrCmdBuf, enc: ObjId, begin: Cmd, sel: &'static str) -> RaiseResult<()> {
+    let mut d = cb.0.d.lock();
+    if d.status != CommandBufferStatus::NOT_ENQUEUED {
+        drop(d);
+        cb.refuse(format!("{sel}: command buffer already committed"));
+        return Err(unsupported(sel).with_detail("command buffer already committed"));
+    }
+    if d.open_encoder.is_some() {
+        drop(d);
+        cb.refuse(format!("{sel}: another encoder is still open"));
+        return Err(unsupported(sel).with_detail("another encoder is still open (endEncoding first)"));
+    }
+    d.open_encoder = Some(enc);
+    d.cmds.push(begin);
+    Ok(())
+}
+
+pub fn render(cb: &PvrCmdBuf, enc: ObjId, cmd: RenderCmd<'_, P>) -> Encoded {
+    let sel = cmd.selector();
+    if !live(cb, enc, sel) {
+        return Encoded::REFUSED;
+    }
     let c = match cmd {
         RenderCmd::SetRenderPipelineState { pipeline_state: Some(p) } => {
             cb.refs(|r| r.render_pipeline(p));
@@ -176,23 +225,31 @@ pub fn render(cb: &PvrCmdBuf, cmd: RenderCmd<'_, P>) -> Encoded {
         }
         RenderCmd::SetVertexBuffer { buffer, offset, index } => match buffer.inspect(|b| cb.refs(|r| r.buffer(b))).map(Handle::id) {
             Some(buffer) => Cmd::SetVertexBuffer { buffer, offset, index },
-            None => return Encoded::REFUSED,
+            None => return refused(cb, sel),
         },
         RenderCmd::SetFragmentBuffer { buffer, offset, index } => match buffer.inspect(|b| cb.refs(|r| r.buffer(b))).map(Handle::id) {
             Some(buffer) => Cmd::SetFragmentBuffer { buffer, offset, index },
-            None => return Encoded::REFUSED,
+            None => return refused(cb, sel),
         },
+        RenderCmd::SetViewport { viewport: v } => Cmd::SetViewport([v.origin_x, v.origin_y, v.width, v.height, v.znear, v.zfar]),
+        RenderCmd::SetScissorRect { rect: r } => Cmd::SetScissor([r.x, r.y, r.width, r.height]),
+        RenderCmd::SetCullMode { cull_mode } if cull_mode <= 2 => Cmd::SetCullMode(cull_mode),
+        RenderCmd::SetFrontFacingWinding { front_facing_winding } if front_facing_winding <= 1 => Cmd::SetFrontFacing(front_facing_winding),
         RenderCmd::DrawPrimitives { primitive_type, vertex_start, vertex_count } if primitive_type == 3 => {
             Cmd::Draw { primitive: primitive_type, start: vertex_start, count: vertex_count }
         }
-        RenderCmd::EndEncoding => Cmd::EndEncoding,
-        _ => return Encoded::REFUSED, // not in M4: recorded nothing
+        RenderCmd::EndEncoding => return end(cb),
+        _ => return refused(cb, sel), // not in M4: recorded nothing
     };
     cb.push(c);
     Encoded::RECORDED
 }
 
-pub fn blit(cb: &PvrCmdBuf, cmd: BlitCmd<'_, P>) -> Encoded {
+pub fn blit(cb: &PvrCmdBuf, enc: ObjId, cmd: BlitCmd<'_, P>) -> Encoded {
+    let sel = cmd.selector();
+    if !live(cb, enc, sel) {
+        return Encoded::REFUSED;
+    }
     let c = match cmd {
         BlitCmd::CopyTextureToBuffer {
             source_texture, source_slice, source_level, source_origin: o, source_size: s,
@@ -214,14 +271,18 @@ pub fn blit(cb: &PvrCmdBuf, cmd: BlitCmd<'_, P>) -> Encoded {
             bytes_per_image: destination_bytes_per_image,
             }
         }
-        BlitCmd::EndEncoding => Cmd::EndEncoding,
-        _ => return Encoded::REFUSED,
+        BlitCmd::EndEncoding => return end(cb),
+        _ => return refused(cb, sel),
     };
     cb.push(c);
     Encoded::RECORDED
 }
 
-pub fn compute(cb: &PvrCmdBuf, cmd: ComputeCmd<'_, P>) -> Encoded {
+pub fn compute(cb: &PvrCmdBuf, enc: ObjId, cmd: ComputeCmd<'_, P>) -> Encoded {
+    let sel = cmd.selector();
+    if !live(cb, enc, sel) {
+        return Encoded::REFUSED;
+    }
     match cmd {
         ComputeCmd::SetComputePipelineState { state: Some(p) } => {
             cb.refs(|r| r.compute_pipeline(p));
@@ -229,7 +290,7 @@ pub fn compute(cb: &PvrCmdBuf, cmd: ComputeCmd<'_, P>) -> Encoded {
         }
         ComputeCmd::SetBuffers { buffers, offsets, range } => {
             for (i, (b, off)) in buffers.iter().zip(offsets).enumerate() {
-                let Some(b) = b else { return Encoded::REFUSED };
+                let Some(b) = b else { return refused(cb, sel) };
                 cb.refs(|r| r.buffer(b));
                 cb.push(Cmd::SetComputeBuffer { buffer: b.id(), offset: *off, index: range.location + i as u64 });
             }
@@ -237,24 +298,41 @@ pub fn compute(cb: &PvrCmdBuf, cmd: ComputeCmd<'_, P>) -> Encoded {
         ComputeCmd::DispatchThreads { threads_per_grid: g, threads_per_threadgroup: t } => {
             cb.push(Cmd::DispatchThreads { grid: [g.width, g.height, g.depth], group: [t.width, t.height, t.depth] })
         }
-        ComputeCmd::EndEncoding => cb.push(Cmd::EndEncoding),
-        _ => return Encoded::REFUSED,
+        ComputeCmd::EndEncoding => return end(cb),
+        _ => return refused(cb, sel),
     }
     Encoded::RECORDED
 }
 
 /// Commit: hand the list to the executor; the status says what it answered, never more.
-pub fn commit(cb: &PvrCmdBuf) {
-    let (exec, list, submitted) = {
+///
+/// Refused (an error, nothing changes) when the buffer was already committed. Ends in
+/// `Error` without reaching the executor when an encoder is still open or any command was
+/// refused: the error names each one. The executor runs synchronously, so once `commit`
+/// returns the status is final (`Completed` or `Error`).
+pub fn commit(cb: &PvrCmdBuf) -> RaiseResult<()> {
+    let sel = "commit";
+    let (exec, list, submitted, refused) = {
         let mut d = cb.0.d.lock();
+        if d.status != CommandBufferStatus::NOT_ENQUEUED {
+            return Err(unsupported(sel).with_detail("command buffer already committed"));
+        }
         d.status = CommandBufferStatus::COMMITTED;
+        let mut refused = std::mem::take(&mut d.refused);
+        if d.open_encoder.take().is_some() {
+            refused.push("commit: an encoder is still open (missing endEncoding)".into());
+        }
         let list = CommandList { command_buffer: cb.id(), cmds: std::mem::take(&mut d.cmds), refs: std::mem::take(&mut d.refs) };
-        (d.dev.executor.clone(), list, std::mem::take(&mut d.submitted))
+        (d.dev.executor.clone(), list, std::mem::take(&mut d.submitted), refused)
     };
     for h in submitted {
         h();
     }
-    let result = exec.submit(list);
+    let result = if refused.is_empty() {
+        exec.submit(list)
+    } else {
+        Err(NsErrorText { domain: "SmeltPvrPlatform".into(), code: 4, description: format!("not submitted; refused: {}", refused.join("; ")) })
+    };
     let (status, error) = match result {
         Ok(()) => (CommandBufferStatus::COMPLETED, None),
         Err(e) => (CommandBufferStatus::ERROR, Some(e)),
@@ -262,10 +340,34 @@ pub fn commit(cb: &PvrCmdBuf) {
     let completed = {
         let mut d = cb.0.d.lock();
         d.status = status;
+        d.error = error.clone();
         std::mem::take(&mut d.completed)
     };
     for h in completed {
         h(CompletedInfo { status, error: error.clone(), gpu_times_ns: None });
+    }
+    Ok(())
+}
+
+/// `waitUntilCompleted` / `waitUntilScheduled`: the executor is synchronous, so a committed
+/// buffer is already finished. Before the commit there is nothing to wait for: an error (Metal
+/// would block forever).
+pub fn wait(cb: &PvrCmdBuf, sel: &'static str) -> RaiseResult<()> {
+    let s = cb.0.d.lock().status;
+    if s == CommandBufferStatus::COMPLETED || s == CommandBufferStatus::ERROR {
+        Ok(())
+    } else {
+        Err(unsupported(sel).with_detail("command buffer not committed: waiting would never end"))
+    }
+}
+
+/// `didModifyRange:` on our CPU copy: the bytes are already where the executor reads them, so
+/// an in-range call has nothing to do; out of range is an error.
+pub fn did_modify_range(b: &PvrBuffer, range: NsRange) -> RaiseResult<()> {
+    let len = b.0.d.lock().bytes.len() as u64;
+    match range.location.checked_add(range.length) {
+        Some(end) if end <= len => Ok(()),
+        _ => Err(unsupported("didModifyRange:").with_detail("range past the buffer's end")),
     }
 }
 

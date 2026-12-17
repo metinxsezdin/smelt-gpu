@@ -26,7 +26,7 @@ Offline build. Keep the target directory out of the iDroid tree:
 - Every path into iDroid is set in `Cargo.toml` and nowhere else: reims-vgpu-vulkan, reims-vgpu (with
   `default-features = false`, so no SDL) and reims-vgpu-graphics (tests: the wire structs), plus the same
   `[patch]` to `work/src/metal2vulkan` that reims-vgpu itself uses.
-- Tests: 6 (3 + 1 in `tests/metaltri.rs`, 2 in `tests/guest_rings.rs`). The first build of reims-vgpu takes
+- Tests: 11 (4 in `tests/metaltri.rs`, 2 in `tests/guest_rings.rs`, 5 in `tests/lifecycle.rs`). The first build of reims-vgpu takes
   about 90 s; the target directory is about 6 GB (set `CARGO_INCREMENTAL=0` to keep it there).
 
 ## Structure
@@ -42,6 +42,7 @@ Offline build. Keep the target directory out of the iDroid tree:
 | `src/translate.rs` | `TranslateExecutor`, `FrameDesc` (passes: target, load/store, clear and its ABGR word, draws with their functions by library hash + name and the bytes of their bound buffers; readbacks; dispatches) and `Missing`, the gaps against today's builders. |
 | `src/caps.rs` | What the device says about itself. |
 | `tests/metaltri.rs` | metaltri's host call sequence, run on `PvrPlatform` through the trait; the test checks the recorded list. Also the CPU shared events. |
+| `tests/lifecycle.rs` | metaltri's whole call order (device to `waitUntilCompleted`) replayed end to end against `RecordingExecutor` and then `TranslateExecutor`; encoder lifecycle (one open encoder, use after `endEncoding`, commit with an encoder open, second commit, wait before commit); refusals that name the selector; render state the translator reports; buffer/texture CPU memory. |
 | `tests/guest_rings.rs` | metaltri's first pass as wire messages, through core's real decoder (`GraphicsDevice::with_platform`) on `PvrPlatform`, with a minimal stand-in for the guest's control ring and one queue ring. Checks the committed list, then runs the same frame into `TranslateExecutor`. |
 
 ### What "unsupported" means
@@ -102,9 +103,41 @@ travel in one wire message, `RGFX_CMD_COMMAND_BUFFER`, and are replayed at commi
 No over-pages buffer (`BUFFER_OVER_PAGES`) is needed: that path needs a guest memory map, which a test
 device without one does not take. `part`/`commit_part` were not called.
 
-Count: about 40 of the 245 methods are on M4's path. All of them are implemented. A few cheap neighbours are
-also implemented, such as the texture-descriptor setters and the texture getters. Everything else is
-unsupported, as described above.
+### M4 method count (2026-12-17)
+
+58 of the 245 methods are on M4's path (the trace above plus what core calls around it):
+
+| state | n | methods |
+|---|---|---|
+| implemented and tested | 41 | `open_device`, `reserve_resource_indices`, `texture_descriptor`, `identity_caps`, `caps`, `pixel_format_info`, `new_shared_event_listener`, `new_library`, `new_command_queue_with_max_command_buffer_count`, `new_function`, `new_function_with_constants`, `new_render_pipeline_state_full`, `new_compute_pipeline_state_full`, `new_texture`, `new_buffer`, `Buffer::length`, `did_modify_range`, `replace_region`, `command_buffer`, `new_render_pass_descriptor`, `set_color_attachment`, `render_encoder`, `blit_encoder`, `compute_encoder`, `compute_encoder_for_pass`, `RenderEncoder::encode`, `BlitEncoder::encode`, `ComputeEncoder::encode`, `add_submission_handler`, `add_completion_seen_handler`, `commit`, `status`, `error`, `wait_until_completed`, `wait_until_scheduled`, `CommandBuffer::device`, `new_shared_event`, `set_signaled_value`, `signaled_value`, `wait_until_signaled_value`, `notify_listener` |
+| implemented, untested (only exercised, nothing asserted) | 8 | `new_buffer_over_host_memory`, `new_event`, `Buffer::contents`, `copies_guest_ram`, `takes_private_render_state`, `clock`, `vm`, `threads` |
+| missing (answer 0 or an explicit unsupported error) | 9 | `Buffer::gpu_address`, `gpu_resource_id`, `memory_heaps_total`, `own_memory_budget`, `heapBufferSizeAndAlignWithLength:options:`, `part`, `commit_part`, `encode_signal`, `encode_wait` |
+
+All 9 missing ones need GPU knowledge or kmd plumbing we do not have yet: a GPU VA allocator
+(addresses, resource ids, heaps), measured memory, or GPU-side events. Inside `encode`, `SetBufferOffset`
+(compute) is still refused.
+
+What this round added (all CPU bookkeeping, no GPU knowledge):
+
+- Encoder lifecycle: one open encoder per command buffer. Opening a second one, or any encoder after commit,
+  is an error naming why; a command on an encoder after its `endEncoding` is refused.
+- Refusals are never silent: every refused command (by its Metal selector) and every lifecycle fault is
+  noted on the command buffer. Such a buffer is not handed to the executor; its commit ends in
+  `Error` with an NSError listing each one. A commit with an encoder still open does the same.
+- A second `commit` is refused. `error` returns the executor's real error. `waitUntilCompleted` and
+  `waitUntilScheduled` return at once after commit (the executor is synchronous) and are an error before it.
+- Render state recorded: `setViewport:`, `setScissorRect:`, `setCullMode:`, `setFrontFacingWinding:`
+  (`Cmd::SetViewport`, `SetScissor`, `SetCullMode`, `SetFrontFacing`). `TranslateExecutor` accepts the
+  defaults (whole-target viewport/scissor, no culling) and reports anything else as
+  `Missing::RenderState`, since the ISP/PPP words that carry them are not decoded.
+- `computeCommandEncoderWithDescriptor:` with concurrent dispatch is now an error, not nil.
+- `did_modify_range` checks bounds on our CPU copy. `TextureData::layout()` states the CPU copy's
+  layout (linear, rows top down, no padding); the GPU's own layout stays the executor's job.
+
+Presentation: `Platform` has no present or drawable method; presentation is core's, so there is no
+platform bookkeeping to add for it.
+
+Everything else is unsupported, as described above.
 
 ## Capabilities (`src/caps.rs`): what we claim
 

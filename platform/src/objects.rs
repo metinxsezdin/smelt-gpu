@@ -85,6 +85,19 @@ impl Drop for Bytes {
     }
 }
 pub struct TextureData { pub desc: TextureDesc, pub bytes: Box<[u8]> }
+
+/// How a texture's CPU copy is laid out: linear, rows top down, no padding. This is the layout of
+/// our CPU memory only; the GPU's own (twiddled/compressed) layout is not decoded and is the
+/// executor's business when it uploads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureLayout { pub bytes_per_pixel: u64, pub row_pitch: u64, pub len: u64 }
+
+impl TextureData {
+    pub fn layout(&self) -> TextureLayout {
+        let bpp = crate::caps::bpp(self.desc.pixel_format).unwrap_or(0);
+        TextureLayout { bytes_per_pixel: bpp, row_pitch: self.desc.width * bpp, len: self.bytes.len() as u64 }
+    }
+}
 #[derive(Default, Clone)]
 pub struct ColorAtt { pub texture: Option<ObjId>, pub load: u64, pub store: u64, pub clear: [f64; 4] }
 #[derive(Default)]
@@ -95,8 +108,14 @@ pub struct CmdBufData {
     pub status: CommandBufferStatus,
     pub completed: Vec<CompletedHandler>,
     pub submitted: Vec<ScheduledHandler>,
-    pub open_encoder: bool,
+    /// The encoder now open on this buffer (its `ObjId`), if any. Metal allows one at a time.
+    pub open_encoder: Option<ObjId>,
     pub refs: crate::cmd::Refs,
+    /// Every command or call this buffer refused (its selector and why). A buffer with any
+    /// refusal is not handed to the executor: its commit ends in an error naming them.
+    pub refused: Vec<String>,
+    /// The error the commit ended with (the executor's, or the refusals').
+    pub error: Option<reims_vgpu_vulkan::core::platform::types::NsErrorText>,
 }
 /// A shared event on the CPU: its value, and the notifications waiting for a value.
 #[derive(Default)]
@@ -151,6 +170,8 @@ pub struct PvrIcbCompute<'a>(pub PhantomData<&'a ()>);
 
 impl PvrCmdBuf {
     pub fn push(&self, c: Cmd) { self.0.d.lock().cmds.push(c); }
+    /// Notes a refusal; the commit will fail naming it.
+    pub fn refuse(&self, what: impl Into<String>) { self.0.d.lock().refused.push(what.into()); }
     /// Keeps what a recorded command names, for the executor.
     pub fn refs(&self, f: impl FnOnce(&mut crate::cmd::Refs)) { f(&mut self.0.d.lock().refs) }
 }
