@@ -1,0 +1,38 @@
+# gpu-host's library (libreims_vgpu) with Smelt as the Vulkan platform's offload executor:
+# reims-vgpu-c's C API as it is, plus ../src/hybrid.rs installed as the library loads. Built by
+# iDroid's scripts/build-gpu.sh when SMELT_HYBRID_LIB names this directory; off at run time unless
+# gpu-host starts with SMELT_HYBRID=shadow|replace. Own workspace, like ../Cargo.toml.
+[workspace]
+
+[package]
+name = "smelt-hybrid-lib"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "reims_vgpu_smelt"
+crate-type = ["cdylib"]
+
+[features]
+vulkan = ["reims-vgpu-c/vulkan"]
+
+[dependencies]
+reims-vgpu-c = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-c", default-features = false }
+reims-vgpu-vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-vulkan", features = ["smelt-hybrid"] }
+smelt-platform = { path = "..", features = ["hybrid"] }
+
+[patch."https://github.com/steelbrain/metal2vulkan"]
+metal2vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan" }
+metal2vulkan-air = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan-air" }
+metal2vulkan-runtime = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan-runtime" }
+
+# reims-vgpu's own (its Cargo.toml): objc2's exceptions unwind.
+[profile.release]
+panic = "unwind"
+overflow-checks = false
+debug = "line-tables-only"
+lto = "thin"
+
+[profile.dev]
+panic = "unwind"

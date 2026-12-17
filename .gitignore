@@ -7,3 +7,4 @@ pvr/build/
 pvr/spv3/
 pvr/out3/
 platform/target/
+platform/hybrid-lib/target/
