@@ -18,6 +18,8 @@ pub struct HeapInfo {
 struct Heap {
     info: HeapInfo,
     handle: u64,
+    /// Holds a reservation that only the disconnect releases (texture-state heap): not destroyed on drop.
+    keep: bool,
     /// Ranges in use, sorted by start: (start, end).
     used: Vec<(u64, u64)>,
 }
@@ -98,7 +100,7 @@ impl<'d> MemContext<'d> {
         let info = HeapInfo { index, base: oh.base, len: oh.len, reserved: oh.reserved };
         let mut o = abi::OutHandle::default();
         self.dev.call(&abi::HEAP_CREATE, &abi::InHeap { ctx: self.ctx, cfg: 0, idx: index }, &mut o)?;
-        self.heaps.borrow_mut().push(Heap { info, handle: o.h, used: Vec::new() });
+        self.heaps.borrow_mut().push(Heap { info, handle: o.h, keep: false, used: Vec::new() });
         Ok(info)
     }
 
@@ -162,12 +164,28 @@ impl<'d> MemContext<'d> {
     }
 }
 
+impl MemContext<'_> {
+    /// Handle of an opened heap, marked as holding a reservation that stays until the disconnect: this heap and the
+    /// context are then not destroyed on drop (the reservation's release packets are not captured; the vendor never
+    /// sends them). For [`crate::TextureStateHeap`].
+    pub(crate) fn heap_handle_kept(&self, index: u32) -> Option<u64> {
+        let mut heaps = self.heaps.borrow_mut();
+        let h = heaps.iter_mut().find(|h| h.info.index == index)?;
+        h.keep = true;
+        Some(h.handle)
+    }
+}
+
 impl Drop for MemContext<'_> {
     fn drop(&mut self) {
+        let mut kept = false;
         for h in self.heaps.get_mut().iter().rev() {
+            if h.keep { kept = true; continue; }
             self.dev.release(&abi::HEAP_DESTROY, h.handle);
         }
-        self.dev.release(&abi::CTX_DESTROY, self.ctx);
+        if !kept {
+            self.dev.release(&abi::CTX_DESTROY, self.ctx);
+        }
     }
 }
 

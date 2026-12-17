@@ -10,6 +10,7 @@ mod error;
 mod gpu;
 pub mod import;
 mod mem;
+mod texheap;
 pub mod transport;
 
 pub use error::{Error, Result};
@@ -17,6 +18,7 @@ pub use gpu::{ComputeContext, Fence, FreeList, HwrtSet, RenderContext, RenderCon
     TransferContext, Update};
 pub use import::{Imports, Slice, VaAllocator};
 pub use mem::{Buffer, BufferSet, CacheOp, HeapInfo, MemContext, Place};
+pub use texheap::TextureStateHeap;
 pub use transport::{Packet, Recorder, Transport};
 
 use abi::{Call, Pod};

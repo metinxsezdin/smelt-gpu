@@ -120,6 +120,12 @@ packed! {
     pub struct OutExportDmaBuf { err: u32, fd: i32 } = 8;
     /// 13.1 CacheOpExec: CPU cache maintenance on a PMR range; `addr` is the CPU address of the range, if mapped.
     pub struct InCacheOpExec { addr: u64, offset: u64, size: u64, pmr: u64, op: u32 } = 36;
+
+    // Texture-state heap (pvr/TEXTURE-NOTES 11.1, 13.1): vendor packets k00L/k02L seq 117-128; sent by rawtex on the phone (q1-q7).
+    /// 6.31 DEVMEMINTRESERVERANGE: base, size, heap handle. Out: OutHandle (reservation).
+    pub struct InReserveRange { base: u64, size: u64, heap: u64 } = 24;
+    /// 6.33 DEVMEMINTMAPPAGES: flags, PMR, reservation, page count, first PMR page, page index in the reservation.
+    pub struct InMapPages { flags: u64, pmr: u64, res: u64, count: u32, pmr_page: u32, index: u32 } = 36;
 }
 
 /// Bridge groups of outside memory (pvr_bridge.h): 11 is built on every Linux kernel, 22 only with SUPPORT_WRAP_EXTMEM.
@@ -198,6 +204,10 @@ pub const IMPORT_DMABUF: Call = Call { group: GROUP_DMABUF, func: 0, name: "PHYS
     mask: &[o!(InImportDmaBuf, name), o!(InImportDmaBuf, fd, 4)] };
 pub const EXPORT_DMABUF: Call = Call { group: GROUP_DMABUF, func: 1, name: "PHYSMEMEXPORTDMABUF", err_off: offset_of!(OutExportDmaBuf, err),
     mask: H };
+pub const RESERVE_RANGE: Call = Call { group: 6, func: 31, name: "DEVMEMINTRESERVERANGE", err_off: offset_of!(OutHandle, err),
+    mask: &[h!(InReserveRange, heap)] };
+pub const MAP_PAGES: Call = Call { group: 6, func: 33, name: "DEVMEMINTMAPPAGES", err_off: 0,
+    mask: &[h!(InMapPages, pmr), h!(InMapPages, res)] };
 pub const CACHE_OP_EXEC: Call = Call { group: GROUP_CACHE, func: 1, name: "CACHEOPEXEC", err_off: 0,
     mask: &[o!(InCacheOpExec, addr), h!(InCacheOpExec, pmr)] };
 
@@ -207,7 +217,7 @@ pub const CALLS: &[&Call] = &[
     &CTX_CREATE, &CTX_DESTROY, &HEAP_CREATE, &HEAP_DESTROY, &MAP_PMR, &UNRESERVE, &SPARSE_ADD, &INVALIDATE_FBSC,
     &HEAP_DETAILS, &CDM_CREATE, &CDM_DESTROY, &CDM_KICK, &HWRT_DESTROY, &FREELIST_DESTROY, &RENDER_CTX_DESTROY,
     &KICK_TA3D, &HWRT_CREATE, &FREELIST_CREATE, &RENDER_CTX_CREATE, &TDM_CREATE, &TDM_DESTROY, &TDM_SUBMIT,
-    &WRAP_EXT_MEM, &IMPORT_DMABUF, &EXPORT_DMABUF, &CACHE_OP_EXEC,
+    &WRAP_EXT_MEM, &IMPORT_DMABUF, &EXPORT_DMABUF, &CACHE_OP_EXEC, &RESERVE_RANGE, &MAP_PAGES,
 ];
 
 pub fn call_by_id(group: u32, func: u32) -> Option<&'static Call> {
