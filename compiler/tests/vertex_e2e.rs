@@ -1097,6 +1097,10 @@ fn own_pair_hm() {
     let la = Layout { attr_words: vec![(0, 4), (2, 2)], half_attrs: vec![2], ubo: true, ..Default::default() };
     let p = select_vertex(&vl, &la).unwrap_or_else(|e| panic!("linked vp_hm: {e}"));
     let px = smelt_shaderc::varying::select_pixel(&fr).unwrap_or_else(|e| panic!("p_hm: {e}"));
+    // the one entry point gives the same
+    let pr = smelt_shaderc::pair::compile_pair(&v, &fr, &la, smelt_shaderc::isel::FragTarget::RAWTRI_GROWN).unwrap();
+    assert_eq!((pr.vertex.words.clone(), pr.vertex.outputs, pr.outputs_unlinked), (p.words.clone(), 8, None));
+    assert!(matches!(&pr.fragment, smelt_shaderc::pair::Fragment::Pixel(q) if q.words == px.words));
     assert_eq!(p.outputs, 8);
     assert_eq!(p.shared_dmas.len(), 1);
     eprintln!("unlinked: {:?}", full.as_ref().map(|x| x.outputs));
