@@ -270,8 +270,97 @@ pub fn prepare_with(base: &Path, fill: Option<&Path>, w: u32, h: u32) -> Result<
     }
     checks.push(format!("vendor mappings: {here} here, {dropped} dropped with a reason, none named and missing"));
 
+    // The draw block (VDM stream, PDS data area, push/literal/state constants, 3D PDS offsets) from our builder
+    // draws::layout_prog_opt, compared with the capture word for word; refused on any difference not named here.
+    let own = own_draw_block(&mut snap, w, h)?;
+    checks.push(own);
+
     let replay = Replay { hidden, ta, tex_state };
     Ok(Prepared { desc: d, snap, replay, tex_va: vtex, tex_size, changes, checks })
+}
+
+/// consts+0x190 +4 by size: measured at the two captured sizes only; the rule (ceil(w/32)-1) << 18 | (ceil(h/32)-1)
+/// fits both but waits for held-out sizes (ad3b887710aae8ba3).
+fn record_190_4(w: u32, h: u32) -> Result<u32, String> {
+    match (w, h) {
+        (32, 32) => Ok(0),
+        (780, 1740) => Ok(0x0060_0036),
+        _ => Err(format!("draw record consts+0x194 for {w}x{h}: measured at 32x32 and 780x1740 only (rule not yet held out)")),
+    }
+}
+
+/// Writes the one-texture draw's block from `draws::layout_prog_opt` over the capture's and returns a summary.
+/// Inputs from the capture (read, not built): the vertex/shared PDS code words and USC entries (the vendor's
+/// gl_VertexIndex vertex program), the vertex PDS data block. Ours: push constants (the oversized triangle),
+/// colour, literals (draws::LITERALS), the fragment descriptor DMA, vs_outputs 6, the layout.
+fn own_draw_block(snap: &mut Snapshot, w: u32, h: u32) -> Result<String, String> {
+    use smelt_cmd::draws::{layout_prog_opt, Dma, DrawExt, DrawIn, DrawOpts, DrawProg, Pipe, Programs, Src, GEN, LITERALS, PDS, USC};
+    const STREAM: u64 = 0xeb_0000_2000;
+    const DESC_PAGE: u64 = 0x80_0002_0c00;
+    let rd = |s: &Snapshot, a: u64, n: usize| s.find(a, n).map(|(i, at)| s.bufs[i].words[at..at + n].to_vec()).ok_or(format!("{a:#x}+{n} words not in the input"));
+    let st0 = rd(snap, STREAM, 40)?;
+    let state = GEN + ((st0[18] as u64) << 2);
+    let full = rd(snap, state, 23)?;
+    let consts = state - 0x110;
+    let shb = rd(snap, PDS + st0[4] as u64, 8)?;
+    let vs_off = st0[24];
+    let vs_n = ((st0[23] >> 1) & 0x1ff) as usize * 4;
+    let vs = rd(snap, PDS + vs_off as u64, vs_n)?;
+    let usc_vs = USC + ((vs[vs.iter().rposition(|&x| x >> 16 == 0x9).ok_or("no vertex DOUTU")?] as u64 & 0xfff_ffff) << 2);
+    let prog = DrawProg { lits: vec![LITERALS.to_vec()], frag: vec![Dma { src: Src::Va(DESC_PAGE), dst: 0, words: 2 }], frag_doutu: false, shared: None, vs_outputs: 6 };
+    let opt = DrawOpts { vs_data: Some((vs.clone(), vs_n, st0[23] >> 22)), ..Default::default() };
+    let pipe = Pipe { sh_code: st0[2], vs_code: st0[22], usc_vs, usc_sh: USC + ((shb[6] as u64) << 2), usc_frag: USC, ed: full[5] & 0xfff, blend: false, fetch: false, literals: LITERALS };
+    let mut p = Programs::vendor32();
+    p.consts = consts;
+    p.pds_data = PDS + vs_off as u64;
+    p.width = w;
+    p.height = h;
+    let f = |x: f32| x.to_bits();
+    let push = [f(-1.0), f(-1.0), f(3.0), f(-1.0), f(-1.0), f(3.0), 1];
+    let d = DrawIn { push, colour: [f(1.0), 0, 0, f(1.0)], count: 3, first: 0, index: None, scissor: None, viewport: None, vertex_offset: 0 };
+    let o = layout_prog_opt(&[d], &[DrawExt { pipe: 0, bindings: vec![], new_push: true }], &[pipe], &p, &[Some(prog)], &[opt]);
+    let mut put: Vec<(u64, Vec<u32>)> = vec![(STREAM, o.stream.clone())];
+    put.extend(o.objects.iter().cloned());
+    let rec = consts + 0x194;
+    let rec_capture = rd(snap, rec, 1)?[0];
+    let mut bad = Vec::new();
+    let mut n = 0;
+    for (a, ws) in &put {
+        let old = rd(snap, *a, ws.len())?;
+        for (k, (g, x)) in ws.iter().zip(&old).enumerate() {
+            n += 1;
+            let va = a + 4 * k as u64;
+            if va == rec {
+                continue;
+            }
+            if g != x {
+                bad.push(format!("{va:#x} built {g:08x} capture {x:08x}"));
+            }
+        }
+        let (i, at) = snap.find(*a, ws.len()).ok_or("vanished")?;
+        snap.bufs[i].words[at..at + ws.len()].copy_from_slice(ws);
+    }
+    let r = record_190_4(w, h)?;
+    let (i, at) = snap.find(rec, 1).ok_or("record")?;
+    if rec_capture != r {
+        bad.push(format!("{rec:#x} measured {r:08x} capture {rec_capture:08x}"));
+    }
+    snap.bufs[i].words[at] = r;
+    let d3 = snap.parts.get_mut("3D").ok_or("no 3D")?;
+    for (off, v) in [(0x54, o.render_off), (0x1d0, o.bg_off), (0x1e8, o.eot_off)] {
+        n += 1;
+        if d3[off / 4] != v {
+            bad.push(format!("3D +{off:#x} built {v:08x} capture {:08x}", d3[off / 4]));
+        }
+        d3[off / 4] = v;
+    }
+    if o.state0 != (state, full[4]) {
+        bad.push(format!("state0 {:x?} capture ({state:#x}, {:#x})", o.state0, full[4]));
+    }
+    if !bad.is_empty() {
+        return Err(format!("own draw block differs from the capture: {}", bad.join("; ")));
+    }
+    Ok(format!("draw block from draws::layout_prog_opt: {n} words equal to the capture (consts+0x194 measured for {w}x{h})"))
 }
 
 /// rawtri-form inputs of a prepared present (for `pvr/tools/ptrcheck.py`): tri.cmd, and tri_va.bin with the
@@ -304,4 +393,14 @@ pub fn dump(p: &Prepared, picture: &[u8], dir: &Path) -> Result<(), String> {
     // The runner's GPU-only buffers, as ptrcheck arguments (--spm-alloc for the SPM one, --alloc for the others).
     let args: Vec<String> = p.replay.hidden.iter().map(|h| format!("{} {:x}:{:x}", if h.3 == "present SPM" { "--spm-alloc" } else { "--alloc" }, h.0, h.1)).collect();
     std::fs::write(dir.join("ptrcheck_args.txt"), args.join(" ") + "\n").map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod record_tests {
+    #[test]
+    fn record_190_4_measured_sizes_only() {
+        assert_eq!(super::record_190_4(32, 32), Ok(0));
+        assert_eq!(super::record_190_4(780, 1740), Ok(0x0060_0036));
+        assert!(super::record_190_4(64, 64).unwrap_err().contains("measured at 32x32 and 780x1740 only"));
+    }
 }
