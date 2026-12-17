@@ -216,6 +216,17 @@ copy). Baseline FBC render: **N = 90-101** [meas, GFX-NOTES]. If the picture che
   b1 = {13}, b2 = {11, 12, 17}, b3 = {0, 2} (first pages of the PDS and USC heaps), b4 = {1, 3, 18}. PASS = N 184 and
   1024/1024. If all four pass, the need is for either of two groups; then zero pairs.
 
+**Bisect result (2026-12-17, 4 runs, no fault, no reboot): b1 PASS, b2 PASS, b4 PASS (N = 184 each), b3 FAIL (N = 0).**
+
+- **[meas]** Buffers 1, 3, 11, 12, 13, 17, 18 are not needed, as far as zeroing b1, b2 and b4 one group at a time shows
+  (all seven together: run h1). At least one of buffer 0 (0xda00000000) and buffer 2 (0xe000000000) is needed.
+- **[meas]** Buffer 0 is three PDS words: `f4001002` at +0x20 and +0x80, `d2800000` at +0x100. Buffer 2 is a few short USC
+  programs at +0, +0x100, +0x130, +0x400 (a lone end group `8000031c`) and +0x800.
+- **[guess]** `f4001002` has the shape of the bg PDS code `f4001000`, and the eor has a descriptor but no PDS code we could
+  find: this may be the fixed program that starts the eor. N = 0 with clean fences fits an eor that never ran. Not tested.
+- Next (inputs `gfxown/next.py`, dry-loaded, **not run, needs approval**): b5 = {0}, b6 = {2}, then h1, h2, h3 = g1, g2, g3
+  with buffers 0 and 2 kept, then h3 + p_prbg and h3 + p_bg (old runs 5 and 6, same expectations, N = 184).
+
 Every patch was also applied by `rawtri_dry` on g0, so runs 5-7, 9, 10 can fall back to the unchanged baseline if runs 2-4
 fail. g1-g5 differ from g0 only in buffer contents (dry packets equal apart from host pointers).
 
