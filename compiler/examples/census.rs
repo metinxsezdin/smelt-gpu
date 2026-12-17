@@ -62,6 +62,15 @@ fn run(
         eprintln!("{:?}", smelt_shaderc::isel::sample_sum(&f));
     }
     if std::env::var("CENSUS_SFORM").is_ok() {
+        if let Some(r) = smelt_shaderc::isel::single_sample(&f) {
+            eprintln!(
+                "SINGLE {}",
+                match r {
+                    Ok(s) => format!("ok {s:?}"),
+                    Err(e) => e.to_string(),
+                }
+            );
+        }
         // the form of the texture samples (local census aid): distinct samples, LOD kind, coordinate source, result use
         use smelt_shaderc::ir::V;
         let mut groups: Vec<([V; 2], &'static str, u32)> = vec![];

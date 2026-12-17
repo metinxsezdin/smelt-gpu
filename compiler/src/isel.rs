@@ -363,6 +363,10 @@ pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Erro
              and the tile write of a computed result (ATTACH-NOTES 8.2) are not decoded"
         )));
     }
+    if let Some(r) = single_sample(f) {
+        let s = r?;
+        return Err(unsup(format!("{} [{s:?}]", crate::varying::SAMPLE_REFUSAL)));
+    }
     if f.insts.iter().any(|i| matches!(i.op, Op::Sample { .. })) {
         // the fixed-template generator for this shape plugs in here; sample::chain_from stays test-only
         let c = sample_sum(f)?;
@@ -623,6 +627,139 @@ fn uniform_word(f: &Func, v: crate::ir::V) -> Option<(u32, u32)> {
         Op::LoadBuf { binding, offset } => Some((*binding, const_bits(f, *offset)?)),
         _ => None,
     }
+}
+
+/// One sample (one texture, one coordinate, one bias) of a varying coordinate, bias from a uniform word: the most
+/// frequent iOS sampling form (run1: 27,740 binds, all with the bias a float uniform). What reads the result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SingleSample {
+    pub form: crate::sample::Form,
+    /// sampled channels (bit per component)
+    pub channels: u8,
+    /// colour output channel -> where it comes from
+    pub outs: [SingleOut; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleOut {
+    /// the sample's channel, unchanged
+    Chan(u8),
+    /// the sample's channel times a half uniform (binding, byte)
+    MulHalf(u8, u32, u32),
+    /// anything else
+    Other,
+}
+
+/// `None` when the function is not a single-sample program; else the recognised form, or the refusal naming the
+/// first part that is not proven (sample.rs encodes the full-rgba group; the consumer groups come from the backend).
+pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
+    use crate::ir::V;
+    let mut key = None;
+    let mut chans = 0u8;
+    let mut comp_of = std::collections::BTreeMap::<V, u8>::new();
+    for (i, x) in f.insts.iter().enumerate() {
+        if let Op::Sample {
+            texture,
+            sampler,
+            coord,
+            lod,
+            bias,
+            offset,
+            comp,
+        } = &x.op
+        {
+            let k = (*texture, *sampler, *coord, *lod, *bias, *offset);
+            if *key.get_or_insert(k) != k {
+                return None;
+            }
+            chans |= 1 << comp;
+            comp_of.insert(i as V, *comp as u8);
+        }
+    }
+    let (_, _, coord, lod, bias, offset) = key?;
+    Some((|| {
+        let vary = |v: V| {
+            matches!(
+                f.insts[v as usize].op,
+                Op::Input {
+                    input: Input::Varying { .. },
+                    ..
+                }
+            )
+        };
+        if !(vary(coord[0]) && vary(coord[1])) {
+            return Err(unsup(
+                "single sample: computed coordinate (this form: varying only)",
+            ));
+        }
+        if offset.is_some() || lod.is_some() {
+            return Err(unsup(
+                "single sample: offset or explicit LOD (this form: bias only)",
+            ));
+        }
+        let b = bias.ok_or_else(|| unsup("single sample without bias: not this form"))?;
+        if uniform_word(f, b).is_none() {
+            return Err(unsup("single sample: bias that is not a uniform word"));
+        }
+        let mut outs = [SingleOut::Other; 4];
+        for x in &f.insts {
+            if let Op::Output {
+                output: crate::ir::Output::Color { target },
+                comp,
+                val,
+            } = &x.op
+            {
+                if *target != 0 {
+                    return Err(unsup(
+                        "single sample: output to a colour target other than 0",
+                    ));
+                }
+                let o = if let Some(&c) = comp_of.get(val) {
+                    SingleOut::Chan(c)
+                } else if let Op::Bin(BinOp::FMul, a, s) = f.insts[*val as usize].op {
+                    match (&f.insts[a as usize].op, comp_of.get(&s)) {
+                        (Op::LoadHalf { binding, offset }, Some(&c)) => const_bits(f, *offset)
+                            .map_or(SingleOut::Other, |o| SingleOut::MulHalf(c, *binding, o)),
+                        _ => SingleOut::Other,
+                    }
+                } else {
+                    SingleOut::Other
+                };
+                outs[*comp as usize] = o;
+            }
+        }
+        let form = crate::sample::Form {
+            coord: crate::sample::Coord::Varying,
+            lod: crate::sample::Lod::Bias { slot: 1 },
+            use_: crate::sample::Use::MulUniform,
+            textures: 1,
+            offset: (0, 0),
+            binding: 0,
+        };
+        let s = SingleSample {
+            form,
+            channels: chans,
+            outs,
+        };
+        if outs.contains(&SingleOut::Other) {
+            return Err(unsup(format!(
+                "single sample: consumer other than channel or channel x half uniform {outs:?}"
+            )));
+        }
+        if chans != 0xf {
+            return Err(unsup(format!(
+                "single sample of channels {chans:#x}: the channel bits of the sample group are not fields (SAMPLE-NOTES 3.1); \
+                 sample.rs encodes rgba only"
+            )));
+        }
+        if !outs.iter().all(|o| matches!(o, SingleOut::MulHalf(..))) {
+            return Err(unsup(format!(
+                "single sample, rgb x half uniform with alpha unchanged {outs:?}: per-channel mixed consumer and the \
+                 half-uniform multiply groups not captured (vendor batch fin_a / fin_rgb)"
+            )));
+        }
+        Ok(s)
+    })())
 }
 
 /// Recognise the shape, or refuse naming the term that differs. Only colour target 0 may be written.
