@@ -97,7 +97,7 @@ In the three runs that passed, the vertex program and the base of the job are st
    placement, the rest is grouped by cause in `pvr/TARGET4-NOTES.md` 14.2.
 2. **Connect compiler and command side:** map `isel::BlockWord` to `draws::ConstSrc` in `platform/` (`pvr/DRAWS-NOTES.md`, last section).
 3. **The present job** (section 5).
-4. **First own RGBA16F target:** what is missing is listed in `pvr/ATTACH-NOTES.md`, last section.
+4. **First own RGBA16F target:** DONE (`own16_b` PASS 1024/1024 at 22:54; linear EOT target VA rule encoded in `size::usc_addr_words`).
 5. **In-place reads:** `path_blit` (6,202 binds) and `fixed_frag_lph_cph` (19,192 binds): `pvr/INTR-NOTES.md`, last section. For `path_blit` the
    compiler recognises the shape and refuses it. A version that returns the captured program group by group exists only locally
    (`local_only/path_blit_copy.patch` in the durable folder): it is a copy of the vendor's program, so it must not go into git. Its groups have to
