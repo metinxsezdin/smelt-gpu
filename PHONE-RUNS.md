@@ -52,3 +52,10 @@ Ordered by value for M1/M2, lowest risk first. Each session starts with iOS shut
 6. **S6: M0 recording, iOS ON, alone.** 2 runs (dry + real). Never in the same session as raw submits.
 
 Later, when the other agents finish: VX (vertex captures, into S1-type session) and RX (Rust draw, after S2).
+
+## Standing approval (user, 2026-12-17; ends when the user says stop)
+- No question needed: vendor-driver captures and our own low or medium risk runs, only with iOS off (`libikernel` count 0 before EVERY run).
+- Stop everything at the first: fence slower than 5 ms, GPU error or fault address, uptime going backwards, unexpected picture, iOS on.
+- Ask the user first: runs likely to hang the GPU (GFXOWN 7-10 and the like), downloads, any change to iDroid.
+- One phone user at a time: `mkdir /Users/ecemnurerdem/idroid-build/phone.lock` before, `rmdir` after. If it exists, wait; never remove another's lock.
+- If the file `/Users/ecemnurerdem/idroid-build/PHONE-STOP` exists, start no run.
