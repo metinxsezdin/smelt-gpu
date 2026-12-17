@@ -69,7 +69,14 @@ fn unconfirmed_is_refused() {
 #[test]
 fn only_decoded_ops_have_encodings() {
     let decoded: Vec<GpuOp> = PVR_OPS.iter().filter(|i| i.state == State::Decoded).map(|i| i.op).collect();
-    assert_eq!(decoded, [GpuOp::IntShl, GpuOp::IntAnd, GpuOp::IntMul, GpuOp::IntSub, GpuOp::ColorToUnorm8, GpuOp::End]);
+    assert_eq!(
+        decoded,
+        [
+            GpuOp::IntShl, GpuOp::IntAnd, GpuOp::IntMul, GpuOp::IntSub, GpuOp::IntAdd, GpuOp::FAdd, GpuOp::FMul, GpuOp::FSub, GpuOp::FMinMax,
+            GpuOp::FFma, GpuOp::ColorToUnorm8, GpuOp::End
+        ]
+    );
+    // (IntAdd and the float ops are encoded through MachineOp::IAlu / FAlu, see tests/backend_e2e.rs.)
     for i in PVR_OPS.iter().filter(|i| i.state != State::Decoded) {
         let m = MachineOp::Alu { op: i.op, dst: Reg::T, a: Reg::R(1), b: Reg::R(2) };
         assert!(Pvr.encode(&m).is_err(), "{:?}", i.op);

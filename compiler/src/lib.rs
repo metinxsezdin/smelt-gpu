@@ -3,6 +3,7 @@
 
 pub mod backend;
 pub mod interp;
+pub mod isel;
 pub mod ir;
 pub mod lower;
 pub mod passes;

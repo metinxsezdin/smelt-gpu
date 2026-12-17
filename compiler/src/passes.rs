@@ -45,6 +45,9 @@ pub fn scalarise(f: &Func) -> Result<Func, Error> {
             Op::Cmp(o, a, b) => (0..n).map(|k| { let (a, b) = (ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Cmp(*o, a, b)) }).collect(),
             Op::FNeg(a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::FNeg(a)) }).collect(),
             Op::Cast(o, a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::Cast(*o, a)) }).collect(),
+            Op::Fma(a, b, c) => (0..n)
+                .map(|k| { let (a, b, c) = (ln(&lanes, *a, k), ln(&lanes, *b, k), ln(&lanes, *c, k)); out.push(t, Op::Fma(a, b, c)) })
+                .collect(),
             Op::Select(c, a, b) => (0..n)
                 .map(|k| { let (c, a, b) = (ln(&lanes, *c, k), ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Select(c, a, b)) })
                 .collect(),
@@ -159,6 +162,10 @@ fn fold_bin(o: BinOp, x: u32, y: u32) -> Option<u32> {
         BinOp::FSub => float(fx - fy),
         BinOp::FMul => float(fx * fy),
         BinOp::FDiv => None,
+        // exact (one of the inputs); NaN and subnormals are refused by `float`
+        BinOp::FMin if !fx.is_nan() && !fy.is_nan() && !(fx == 0.0 && fy == 0.0) => float(fx.min(fy)),
+        BinOp::FMax if !fx.is_nan() && !fy.is_nan() && !(fx == 0.0 && fy == 0.0) => float(fx.max(fy)),
+        BinOp::FMin | BinOp::FMax => None,
     }
 }
 

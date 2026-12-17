@@ -308,8 +308,8 @@ in a test with metaltri's first pass; nothing reaches the GPU yet, the missing p
 `draw` also builds linear, BGRA8, non-square, 128 and 256 targets from the 32x32 input (equal to the vendor captures word for word): 8 of 8 pictures
 right on the phone, linear targets also read directly by the CPU.
 Vendor pieces left in the render: `pvr/GFXOWN-NOTES.md` (12 of 31 buffers are reached by the render, run plan to drop the rest).
-Compiler: `compiler/` takes AIR to a register-allocated IR (straight-line code; checked with an interpreter); most GPU operations the first shader pair needs
-are not decoded yet (`compiler/README.md`).
+Compiler: `compiler/` takes AIR to GPU code for straight-line fragment shaders of one uniform colour (28 of 31 programs identical to the vendor's) and
+for integer kernels in the batch 3 shell; varyings, temps, branches, textures are refused (`compiler/README.md`). Its code has not run on the phone yet.
 M0 (which Metal calls iOS uses): reims-vgpu's own recorder does it, no new APK; procedure and analysis script in `M0-NOTES.md`, not recorded yet.
 The recording holds Apple shaders and screen contents: keep it outside every repository.
 

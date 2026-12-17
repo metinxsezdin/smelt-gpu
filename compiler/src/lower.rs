@@ -7,7 +7,7 @@ use metal2vulkan_air::abi::{Builtin, Interpolation, OutputRole, ParamRole, Stage
 use metal2vulkan_air::budget::{Budget, Meter};
 use metal2vulkan_air::ir::{self as air, Const, ConstId, Module, Type, TypeId, Value};
 use metal2vulkan_air::ir::{BinOp as ABin, CastOp as ACast, FloatPredicate as FP, InstKind, IntPredicate as IP};
-use metal2vulkan_air::intrinsics::{AirIntrinsic, Elem, NumKind};
+use metal2vulkan_air::intrinsics::{AirIntrinsic, Elem, MathFn, NumKind};
 use metal2vulkan_air::ir::Callee;
 use metal2vulkan_air::{container, Entry, SpecRequest};
 use std::collections::HashMap;
@@ -555,6 +555,22 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                     let ty = cx.our_ty(inst.ty)?;
                     let v = cx.val(c.args[0])?;
                     LV::Val(cx.f.push(ty, Op::Cast(op, v)))
+                }
+                InstKind::Call(c)
+                    if matches!(&c.callee, Callee::Air { op: AirIntrinsic::Math(mm), .. }
+                        if mm.ty.elem == Elem::F32 && matches!(mm.f, MathFn::FMin | MathFn::FMax | MathFn::Fma)) =>
+                {
+                    // air.fmin / air.fmax / air.fma on f32 (scalar or vector); `fast_` spellings are the same here
+                    let Callee::Air { op: AirIntrinsic::Math(mm), .. } = &c.callee else { unreachable!() };
+                    let ty = cx.our_ty(inst.ty)?;
+                    let a: Vec<V> = c.args.iter().map(|x| cx.val(*x)).collect::<Result<_, _>>()?;
+                    let op = match (mm.f, a.len()) {
+                        (MathFn::FMin, 2) => Op::Bin(BinOp::FMin, a[0], a[1]),
+                        (MathFn::FMax, 2) => Op::Bin(BinOp::FMax, a[0], a[1]),
+                        (MathFn::Fma, 3) => Op::Fma(a[0], a[1], a[2]),
+                        _ => return Err(unsup(format!("math call {mm:?} with {} arguments", a.len()))),
+                    };
+                    LV::Val(cx.f.push(ty, op))
                 }
                 InstKind::Call(c) => {
                     let name = c.callee.func().and_then(|f| m.func(f)).and_then(|f| m.symbols().get(f.name));

@@ -51,6 +51,8 @@ fn bin(o: BinOp, x: u32, y: u32) -> Result<u32, Error> {
         BinOp::FSub => (fx - fy).to_bits(),
         BinOp::FMul => (fx * fy).to_bits(),
         BinOp::FDiv => (fx / fy).to_bits(),
+        BinOp::FMin => fx.min(fy).to_bits(),
+        BinOp::FMax => fx.max(fy).to_bits(),
     })
 }
 
@@ -116,6 +118,10 @@ pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, E
             }
             Op::Bin(o, a, b) => Some(bin(*o, get(*a, &ssa, &regs)?, get(*b, &ssa, &regs)?)?),
             Op::FNeg(a) => Some(get(*a, &ssa, &regs)? ^ 0x8000_0000),
+            Op::Fma(a, b, c) => {
+                let (a, b, c) = (get(*a, &ssa, &regs)?, get(*b, &ssa, &regs)?, get(*c, &ssa, &regs)?);
+                Some(f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(c)).to_bits())
+            }
             Op::Cmp(p, a, b) => Some(cmp(*p, get(*a, &ssa, &regs)?, get(*b, &ssa, &regs)?) as u32),
             Op::Cast(o, a) => Some(cast(*o, get(*a, &ssa, &regs)?)),
             Op::Select(c, t, e) => {
