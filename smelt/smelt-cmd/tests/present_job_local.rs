@@ -79,7 +79,9 @@ fn present_job_local() {
         let t = std::fs::read_to_string(js).unwrap();
         let a = t.find("\"vs\":[").unwrap() + 6;
         let usc: Vec<u32> = t[a..a + t[a..].find(']').unwrap()].split(',').map(|x| x.trim().parse().unwrap()).collect();
-        let vb = 0x80_4100_0000u64;
+        // PRESENT_VB: the vertex buffer page (default 0x8041000000, the first vb run; 0x8000373000 = an allocated
+        // ordinary page, as hm_asm2).
+        let vb = std::env::var("PRESENT_VB").map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap()).unwrap_or(0x80_4100_0000);
         let f = |x: f32| x.to_bits();
         let vert = |x: f32, y: f32, u: f32, v: f32| [f(x), f(y), 0, f(1.0), f(u), f(v), 0, 0];
         let vertices = vec![vert(-1.0, -1.0, 0.0, 0.0), vert(3.0, -1.0, 2.0, 0.0), vert(-1.0, 3.0, 0.0, 2.0)];
@@ -88,7 +90,9 @@ fn present_job_local() {
             own: j.own.clone(), sync: 0, spm_size, image_entry, sampler_entry,
             fetch: Some(smelt_cmd::present::Fetch { usc, vb, stride: 24, vertices }) };
         let mut alloc2 = alloc.clone();
-        alloc2.bufs.push((vb, 0x1000, 0x333));
+        if !alloc2.bufs.iter().any(|b| vb >= b.0 && vb < b.0 + b.1) {
+            alloc2.bufs.push((vb, 0x1000, 0x333));
+        }
         assert!(present_job(&j2, &alloc2, &page0).unwrap_err().contains("only 32 is measured"));
         j2.fetch.as_mut().unwrap().stride = 32;
         let s2 = present_job(&j2, &alloc2, &page0).unwrap();
