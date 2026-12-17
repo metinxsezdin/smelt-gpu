@@ -187,7 +187,8 @@ WWORD_OPEN = sum(1 << b for b in list(range(8, 15)) + [16] + list(range(20, 24))
 # labels: 'own run passed' | 'vendor word seen in N programs' (allowed if N >= 2) | 'single program' (refused)
 # N = distinct per-pixel programs in 991 captures (intrdec/wr7.py), same word, same form.
 CANON_WRITE = {
-    0x8002006a: (0x80126c6a, 'own run passed', 35),     # blurBL own3; own5 8012686a/8013686a same hash
+    0x8002006a: (0x80126c6a, 'own run passed', 35),     # 2 own programs: blurBL (own3, own5 8012686a/8013686a same hash)
+                                                         # and HM1 hm_own/hm_job (compiled word list ends 0000029c 80040000 8012686a)
     0xf40200aa: (0xf4b234aa, 'own run passed', 1),      # q6/q7/g3 (TEXTURE-NOTES 12.4/13.6)
     0x800000aa: (0x800076aa, 'vendor word seen in N programs', 2),
     0xf402006a: (0xf4b2286a, 'single program', 1),      # capbl bl3_vary_pm only; refused

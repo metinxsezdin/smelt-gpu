@@ -217,3 +217,10 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   - form f402006a: f4b2286a 1 (bl3 only; bl1 is the packed form, f4b234aa).
 - HM own runs (hmown p1-p6): no 8002006a-form word in the buffer. The candidate end words are packed-form ones (800076aa and others). Which of them is HM's own program is not pinned down, so HM does not count as a second program for 8002006a.
 - Evidence labels in `canonical_write`: "own run passed" (8002006a, f40200aa); "vendor word seen in N programs", allowed when N >= 2 (800000aa, N=2); "single program", refused (f402006a, N=1). Outside these forms the open bits stay untested.
+- Correction (HM): the HM1 per-pixel program that passed as an own run (hm_own and hm_job, compiled word list from aee9542's path, not a buffer search) ends in `800101dc 0000029c 80040000 8012686a 8000031c`. 8012686a with the open bits cleared is 8002006a (bit 17 stays set; "8000006a" was a slip). So 8002006a has two different own programs that passed: blurBL and HM1.
+- The `0000029c 80040000` group between the end mark and the write word (fitted over 991 captures, not proven):
+  - When the last word before the mark is an a1000090 / a000188c group (the colour comes straight from the iterator, as in HM1 and bl3, `o = v0`), the group is present in 286 of 286 cases.
+  - When the colour is an ALU result (the last group before the mark ends in ..0500, as in blurBL and tap1-3), it is absent in 173 of 174 cases.
+  - Other ends are mixed (56 present, 410 absent).
+  - Rule for now: emit the group only after an iterator-only colour, never after an ALU result. It is not part of the form and does not change the write word (bl3_nb/pm keep it with both 8012686a and f4b2286a). Its meaning (a wait for the iterator?) is a guess.
+- Batch capbl2 prepared, not run (SP/capbl2): 3 different programs with premultiplied over of a computed colour (v0*0.5, v0.bgra, v0.rgb*push.a), BGRA8, to lift f4b2286a from "single program". Predictions frozen (predict.txt sha256 b772a9cd...). optcheck ok 3/3, runcap --list ok, go.sh with --stop-on-fail.
