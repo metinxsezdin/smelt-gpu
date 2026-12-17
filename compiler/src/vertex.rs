@@ -89,6 +89,26 @@ pub struct VaryingSlot {
     pub flat: bool,
 }
 
+/// How the draw side must provide one fetched attribute in [`VertexProgram::fetch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrKind {
+    /// User vertex attribute at Metal `location` (`half` = packed f16 words, else f32 words).
+    Vertex { location: u32, half: bool },
+    /// Driver-supplied `vertex_id` bit-mask at `lower::MASK_LOCATION` (float4, stride 16, `lower::vertex_mask(i)`).
+    VertexMask,
+    /// Buffer load lowered from `instance_id * stride + offset` (`passes::instance_loads`): per-instance rate.
+    Instance(crate::passes::InstanceAttr),
+}
+
+/// Draw-side binding requirement for one entry of [`VertexProgram::fetch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttrBinding {
+    pub kind: AttrKind,
+    /// First unified-store register (`R[ao .. ao + words]`).
+    pub ao: u16,
+    pub words: u8,
+}
+
 /// A compiled vertex program and the state it needs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VertexProgram {
@@ -97,6 +117,8 @@ pub struct VertexProgram {
     /// Source of each output slot (0-3 position x y z w, then varyings).
     pub slots: Vec<Src>,
     pub fetch: Vec<AttrFetch>,
+    /// Draw-side binding kind (user vertex, `vertex_id` mask, or per-instance buffer) for each entry of `fetch`.
+    pub attr_bindings: Vec<AttrBinding>,
     /// Words the fetch writes per vertex (all attributes packed from ao 0).
     pub input_words: u32,
     /// VDM w23 bits 22+ = ceil(input words / 2) [fit, VERTEX-NOTES 10.3].
@@ -339,6 +361,75 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     // attribute layout: packed from ao 0 in location order [VERTEX-NOTES 10.3, 11.3: o16 vec3 + vec2 -> ao 3]
     let mut attrs = l.attr_words.clone();
     attrs.sort();
+    for w in attrs.windows(2) {
+        if w[0].0 == w[1].0 {
+            return Err(unsup(format!(
+                "duplicate attribute location {} in vertex layout",
+                w[0].0
+            )));
+        }
+    }
+    let mut used_max_comp: std::collections::BTreeMap<u32, u8> = Default::default();
+    for inst in &f.insts {
+        if let Op::Input {
+            input: Input::VertexAttr { location },
+            comp,
+        } = &inst.op
+        {
+            used_max_comp
+                .entry(*location)
+                .and_modify(|m| *m = (*m).max(*comp))
+                .or_insert(*comp);
+        }
+    }
+    let mut mask_synthesized = false;
+    for (&location, &max_comp) in &used_max_comp {
+        if let Some(ia) = crate::passes::instance_attr(location) {
+            if ia.stride == 0 || ia.stride % 4 != 0 || ia.offset % 4 != 0 {
+                return Err(unsup(format!(
+                    "instance attribute (binding {} stride {} offset {}): unaligned or zero stride",
+                    ia.binding, ia.stride, ia.offset
+                )));
+            }
+            let min_words = if ia.half {
+                max_comp / 2 + 1
+            } else {
+                max_comp + 1
+            };
+            if let Some((_, words)) = attrs.iter().find(|&&(loc, _)| loc == location) {
+                if *words < min_words || !(1..=4).contains(words) {
+                    return Err(unsup(format!(
+                        "instance attribute {location}: layout words {words} invalid for components 0..={max_comp}"
+                    )));
+                }
+                if ia.offset + 4 * (*words as u32) > ia.stride {
+                    return Err(unsup(format!(
+                        "instance attribute (binding {} offset {} words {}): exceeds stride {}",
+                        ia.binding, ia.offset, words, ia.stride
+                    )));
+                }
+            } else {
+                if ia.offset + 4 * (min_words as u32) > ia.stride {
+                    return Err(unsup(format!(
+                        "instance attribute (binding {} offset {} words {}): exceeds stride {}",
+                        ia.binding, ia.offset, min_words, ia.stride
+                    )));
+                }
+                attrs.push((location, min_words));
+            }
+        } else if location == crate::lower::MASK_LOCATION
+            && !attrs.iter().any(|&(loc, _)| loc == location)
+        {
+            if l.half_attrs.contains(&location) {
+                return Err(unsup(
+                    "vertex mask at location 30 cannot be a half attribute",
+                ));
+            }
+            attrs.push((location, 4));
+            mask_synthesized = true;
+        }
+    }
+    attrs.sort();
     let mut fetch = vec![];
     let mut ao = 0u16;
     for &(location, words) in &attrs {
@@ -437,7 +528,10 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         }
     }
     // computed output components of the measured shapes (TARGET4-NOTES 7): matrix rows (M1) and half attribute moves (H1)
-    let is_half = |loc: u32| l.half_attrs.contains(&loc);
+    let is_half = |loc: u32| {
+        l.half_attrs.contains(&loc)
+            || crate::passes::instance_attr(loc).is_some_and(|a| a.half)
+    };
     let mut uni: Option<u32> = None;
     // shared registers of the buffer words read at constant offsets
     let mut ranges: std::collections::BTreeMap<u32, (u32, u32)> = Default::default();
@@ -746,6 +840,26 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     }
     drop(kinds);
     let n = literals.len() as u32;
+    let attr_bindings = fetch
+        .iter()
+        .map(|a| {
+            let kind = if let Some(ia) = crate::passes::instance_attr(a.location) {
+                AttrKind::Instance(ia)
+            } else if mask_synthesized && a.location == crate::lower::MASK_LOCATION {
+                AttrKind::VertexMask
+            } else {
+                AttrKind::Vertex {
+                    location: a.location,
+                    half: is_half(a.location),
+                }
+            };
+            AttrBinding {
+                kind,
+                ao: a.ao,
+                words: a.words,
+            }
+        })
+        .collect();
     Ok(VertexProgram {
         words,
         outputs: slots.len() as u8,
@@ -755,6 +869,7 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         literal_dma: (n > 0).then_some(0x9000_0000 | (lit_base as u32) << 13 | n),
         literals,
         fetch,
+        attr_bindings,
         varyings,
         uniform_dma: uni.map(|b| (b, 0, 16)),
         buffer_records: if l.ubo {
@@ -1082,4 +1197,141 @@ fn program_alu(slots: &[Src], kinds: &[Option<Kind>], pos_first: bool) -> Result
     }
     w.push(END);
     Ok(w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BinOp, Func, Inst, Scalar, Ty};
+    use crate::passes;
+
+    fn scalar_fn() -> Func {
+        Func {
+            name: "vtest".into(),
+            stage: Stage::Vertex,
+            insts: vec![],
+        }
+    }
+
+    #[test]
+    fn instance_loads_bind_automatically_f32_and_half4() {
+        // Position from user attr 0 (float4, R0..R3) + per-instance f32 & half4 from buffer 1.
+        let mut f = scalar_fn();
+        let it = Ty::scalar(Scalar::I32);
+        let ft = Ty::scalar(Scalar::F32);
+        for c in 0..4 {
+            let p = f.push(ft, Op::Input { input: Input::VertexAttr { location: 0 }, comp: c });
+            f.push(Ty::NONE, Op::Output { output: Output::Position, comp: c, val: p });
+        }
+        let iid = f.push(it, Op::Input { input: Input::Builtin("instance_id".into()), comp: 0 });
+        let m = f.push(it, Op::Const(vec![Some(0xffff)]));
+        let x = f.push(it, Op::Bin(BinOp::And, iid, m));
+        let stride = f.push(it, Op::Const(vec![Some(48)]));
+        let base = f.push(it, Op::Bin(BinOp::Mul, x, stride));
+        // half4 at byte 32 (4 components -> R4..R5) + f32 at byte 20 (comp 1 of offset 16 -> R6..R7)
+        for k in 0..4u32 {
+            let off_k = f.push(it, Op::Const(vec![Some(32 + 2 * k)]));
+            let addr = f.push(it, Op::Bin(BinOp::Add, base, off_k));
+            let v = f.push(ft, Op::LoadHalf { binding: 1, offset: addr });
+            f.push(Ty::NONE, Op::Output { output: Output::Varying { key: "col".into() }, comp: k as u8, val: v });
+        }
+        let off_f = f.push(it, Op::Const(vec![Some(20)]));
+        let addr_f = f.push(it, Op::Bin(BinOp::Add, base, off_f));
+        let fv = f.push(ft, Op::LoadBuf { binding: 1, offset: addr_f });
+        f.push(Ty::NONE, Op::Output { output: Output::Varying { key: "extra".into() }, comp: 0, val: fv });
+
+        // First test f32 instance attr alone (move-only, no half4-with-moved mix).
+        let mut f_move = scalar_fn();
+        for c in 0..4 {
+            let p = f_move.push(ft, Op::Input { input: Input::VertexAttr { location: 0 }, comp: c });
+            f_move.push(Ty::NONE, Op::Output { output: Output::Position, comp: c, val: p });
+        }
+        let iid2 = f_move.push(it, Op::Input { input: Input::Builtin("instance_id".into()), comp: 0 });
+        let s2 = f_move.push(it, Op::Const(vec![Some(48)]));
+        let b2 = f_move.push(it, Op::Bin(BinOp::Mul, iid2, s2));
+        let o2 = f_move.push(it, Op::Const(vec![Some(20)]));
+        let a2 = f_move.push(it, Op::Bin(BinOp::Add, b2, o2));
+        let fv2 = f_move.push(ft, Op::LoadBuf { binding: 1, offset: a2 });
+        f_move.push(Ty::NONE, Op::Output { output: Output::Varying { key: "v".into() }, comp: 0, val: fv2 });
+
+        let opt_move = passes::optimise(&f_move).unwrap();
+        let l = Layout { attr_words: vec![(0, 4)], ..Default::default() };
+        let vp = select_vertex(&opt_move, &l).unwrap();
+        assert_eq!(vp.attr_bindings.len(), 2);
+        assert_eq!(vp.attr_bindings[0], AttrBinding { kind: AttrKind::Vertex { location: 0, half: false }, ao: 0, words: 4 });
+        assert_eq!(vp.attr_bindings[1], AttrBinding {
+            kind: AttrKind::Instance(passes::InstanceAttr { binding: 1, stride: 48, offset: 16, half: false }),
+            ao: 4,
+            words: 2,
+        });
+        assert_eq!(vp.input_words, 6);
+        assert_eq!(vp.vdm_w23_inputs, 3);
+
+        // Now test half4 instance attr (H1 form: pos + half4 varying, no extra moved varying).
+        let mut f_half = scalar_fn();
+        for c in 0..4 {
+            let p = f_half.push(ft, Op::Input { input: Input::VertexAttr { location: 0 }, comp: c });
+            f_half.push(Ty::NONE, Op::Output { output: Output::Position, comp: c, val: p });
+        }
+        let iid3 = f_half.push(it, Op::Input { input: Input::Builtin("instance_id".into()), comp: 0 });
+        let s3 = f_half.push(it, Op::Const(vec![Some(48)]));
+        let b3 = f_half.push(it, Op::Bin(BinOp::Mul, iid3, s3));
+        for k in 0..4u32 {
+            let off_k = f_half.push(it, Op::Const(vec![Some(32 + 2 * k)]));
+            let addr = f_half.push(it, Op::Bin(BinOp::Add, b3, off_k));
+            let v = f_half.push(ft, Op::LoadHalf { binding: 1, offset: addr });
+            f_half.push(Ty::NONE, Op::Output { output: Output::Varying { key: "col".into() }, comp: k as u8, val: v });
+        }
+        let opt_half = passes::optimise(&f_half).unwrap();
+        let vp_half = select_vertex(&opt_half, &l).unwrap();
+        assert_eq!(vp_half.attr_bindings[1], AttrBinding {
+            kind: AttrKind::Instance(passes::InstanceAttr { binding: 1, stride: 48, offset: 32, half: true }),
+            ao: 4,
+            words: 2,
+        });
+        assert_eq!(vp_half.input_words, 6);
+    }
+
+    #[test]
+    fn vertex_mask_binds_automatically_and_refusals() {
+        let mut f = scalar_fn();
+        let ft = Ty::scalar(Scalar::F32);
+        for c in 0..4 {
+            let p = f.push(ft, Op::Input { input: Input::VertexAttr { location: 0 }, comp: c });
+            f.push(Ty::NONE, Op::Output { output: Output::Position, comp: c, val: p });
+        }
+        let m0 = f.push(ft, Op::Input { input: Input::VertexAttr { location: crate::lower::MASK_LOCATION }, comp: 0 });
+        f.push(Ty::NONE, Op::Output { output: Output::Varying { key: "m".into() }, comp: 0, val: m0 });
+
+        let l = Layout { attr_words: vec![(0, 4)], ..Default::default() };
+        let vp = select_vertex(&f, &l).unwrap();
+        assert_eq!(vp.attr_bindings, vec![
+            AttrBinding { kind: AttrKind::Vertex { location: 0, half: false }, ao: 0, words: 4 },
+            AttrBinding { kind: AttrKind::VertexMask, ao: 4, words: 4 },
+        ]);
+        assert_eq!(vp.input_words, 8);
+        assert_eq!(vp.vdm_w23_inputs, 4);
+
+        // Refusal: vertex mask marked half_attrs
+        let bad_mask = Layout { attr_words: vec![(0, 4)], half_attrs: vec![crate::lower::MASK_LOCATION], ..Default::default() };
+        assert!(select_vertex(&f, &bad_mask).unwrap_err().to_string().contains("location 30"));
+
+        // Refusal: duplicate location in attr_words
+        let dup = Layout { attr_words: vec![(0, 2), (0, 4)], ..Default::default() };
+        assert!(select_vertex(&f, &dup).unwrap_err().to_string().contains("duplicate"));
+
+        // Refusal: unaligned stride on bit-31 instance location
+        let bad_inst_loc = passes::instance_location(passes::InstanceAttr { binding: 1, stride: 16, offset: 8, half: false });
+        let mut fi = scalar_fn();
+        for c in 0..4 {
+            let p = fi.push(ft, Op::Input { input: Input::VertexAttr { location: 0 }, comp: c });
+            fi.push(Ty::NONE, Op::Output { output: Output::Position, comp: c, val: p });
+        }
+        // comp 2 at offset 8 with stride 16 needs 3 words -> 8 + 12 = 20 > stride 16!
+        let iv = fi.push(ft, Op::Input { input: Input::VertexAttr { location: bad_inst_loc }, comp: 2 });
+        fi.push(Ty::NONE, Op::Output { output: Output::Varying { key: "i".into() }, comp: 0, val: iv });
+        let err = select_vertex(&fi, &l).unwrap_err().to_string();
+        assert!(err.contains("exceeds stride"), "{err}");
+        let _ = Inst { ty: Ty::NONE, op: Op::Const(vec![]) };
+    }
 }
