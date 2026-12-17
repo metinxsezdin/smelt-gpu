@@ -67,7 +67,7 @@ def variantC(name="blurC"):
     return dict(name=name, frag=HD.replace("vec4 a; vec4 b; vec4 c; vec4 d;", "vec4 a;") + "void main() { " + body + " }\n",
                 expect=G.W(exp), exp=exp, co=co)
 def mainC(out, name="blurC"):
-    g = paths.glslc(); s = variantC(name); d0 = f"{out}/run"; shutil.rmtree(d0, ignore_errors=True)
+    g = paths.glslc(); s = variantC(name); d0 = f"{out}/run"; guard(d0); shutil.rmtree(d0, ignore_errors=True)
     d = f"{d0}/push/tex/{name}"; os.makedirs(d); shutil.copy(f"{out}/captri12v", d0 + "/push/captri")
     for bn in ("vadump_gfx.so", "fulllog_gfx.so"): shutil.copy(os.path.join(os.path.dirname(out), "cap9", "push", bn), d0 + "/push/")
     for fn, txt, st in (("tri.vert", G.vert(G.VXY), "vert"), ("tri.frag", s["frag"], "frag")):
@@ -78,12 +78,15 @@ def mainC(out, name="blurC"):
     pj = json.dumps({name: dict(expect=f"0x{s['expect']:08x}", a=KA, b=KB, U=UC, w=WC_)})
     open(d0 + "/predictions.json", "w").write(pj); open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
     print(name, "expect 0x%08x" % s["expect"], [round(x, 4) for x in s["exp"]]); return 0
+def guard(d0):
+    """refuse to overwrite a run folder that already holds a capture"""
+    if os.path.isdir(d0 + "/out"): sys.exit(f"{d0}/out exists: refusing to overwrite a captured run")
 def mainD(out):
     global PAT
     PAT = PATD; return mainC(out, "blurD")
 def main(out):
     g = paths.glslc(); bad = 0
-    d0 = f"{out}/run"; shutil.rmtree(d0, ignore_errors=True); os.makedirs(d0 + "/push/tex")
+    d0 = f"{out}/run"; guard(d0); shutil.rmtree(d0, ignore_errors=True); os.makedirs(d0 + "/push/tex")
     shutil.copy(f"{out}/captri12v", d0 + "/push/captri")
     for bn in ("vadump_gfx.so", "fulllog_gfx.so"): shutil.copy(os.path.join(os.path.dirname(out), "cap9", "push", bn), d0 + "/push/")
     J = []

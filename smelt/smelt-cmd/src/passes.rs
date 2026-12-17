@@ -711,27 +711,28 @@ mod live_tests {
     }
 }
 
-/// Words of a single RGBA16F colour 0 target that differ from RGBA8 [meas cap14 w03_h1 (fit); held: cap10 n05_f0h and
-/// cap14 e01-e05, e09-e12 (RGBA16F colour 0 with more attachments): same FBC word and image state +0 in all 11].
-/// Only 32x32 optimal was captured; everything else is refused. The picture has never been checked (NOCHECK runs).
+/// Words of a single RGBA16F colour 0 target that differ from RGBA8 [meas cap14 w03_h1 (fit, optimal); cap27 h2/h4
+/// blind 8/8 (optimal, pictures right); cap27 h3 (fit, linear: image state +8/+0xc as RGBA8 linear, 0x36f000 / 0x4007c080)].
+/// Only 32x32 was captured; other sizes are refused. Pictures right in cap27 h2-h4 (values outside 0..1 kept, no clamp).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgba16fTarget {
-    /// FBC state table entry 0 +4 (RGBA8 0x8a040c00, R32F 0x8a001200).
-    pub fbc_format: u32,
-    /// Image state 0xf040011000 +0 (RGBA8 0xf8060299).
+    /// FBC state table entry 0 +4 (RGBA8 0x8a040c00); None for linear (no FBC entry).
+    pub fbc_format: Option<u32>,
+    /// Image state 0xf040011000 +0 (RGBA8 0xf8060299, linear 0xf806029c).
     pub image_state0: u32,
-    /// Colour image allocation: padded W*H*8 plus the FBC header page (the SPM buffer follows it).
+    /// Colour image allocation: page(W*H*8), plus the FBC header page when optimal (the SPM buffer follows it).
     pub image_size: u64,
-    /// SPM state +0x10 (0xf040010030): 0x100 per 4 bytes of pixel (RGBA8 0x100).
+    /// SPM state +0x10 (0xf040010030): 0x200 (RGBA8 0x100), optimal and linear.
     pub spm_state_10: u32,
 }
 
 pub fn rgba16f_target(width: u32, height: u32, linear: bool) -> Result<Rgba16fTarget, Error> {
-    if linear {
-        return Err(refuse("RGBA16F colour 0: linear target not captured (batch cap27 h3_lin)"));
-    }
     if (width, height) != (32, 32) {
-        return Err(refuse("RGBA16F colour 0: only 32x32 optimal captured (image state size fields unchecked)"));
+        return Err(refuse("RGBA16F colour 0: only 32x32 captured (image state size fields unchecked)"));
     }
-    Ok(Rgba16fTarget { fbc_format: 0x8a04_1c00, image_state0: 0xf80e_0299, image_size: page(32 * 32 * 8) + crate::size::fbc_header(32, 32), spm_state_10: 0x200 })
+    Ok(if linear {
+        Rgba16fTarget { fbc_format: None, image_state0: 0xf80e_029c, image_size: page(32 * 32 * 8), spm_state_10: 0x200 }
+    } else {
+        Rgba16fTarget { fbc_format: Some(0x8a04_1c00), image_state0: 0xf80e_0299, image_size: page(32 * 32 * 8) + crate::size::fbc_header(32, 32), spm_state_10: 0x200 }
+    })
 }
