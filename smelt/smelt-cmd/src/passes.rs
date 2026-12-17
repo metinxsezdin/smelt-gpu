@@ -595,15 +595,19 @@ pub fn pass_spm(atts: &[Attachment], w: u32, h: u32, linear: bool) -> u64 {
     a
 }
 
-/// SPM words: [hi(size), 0x80000400 | lo(size), hi(spm), 0x80004400 | lo(spm)] by size.rs `usc_spm_words`, plus size
-/// bit 27 -> low bit 0 [fit: B and C at 1080x2410 (4 tile words)]. Other bits above 25 are not measured.
+/// SPM words: [hi(size), 0x80000400 | lo(size), hi(spm), 0x80004400 | lo(spm)] by size.rs `usc_spm_words`, plus
+/// bit 27 -> low word bit 0 (size: cap21 B_lin, C_lin, B_opt, A_lin 1080x2410; address: B_opt_1080x2410) and
+/// address bit 26 -> high word bit 9 (cap21 B_lin, C_lin, A_lin 1080x2410) [fit, TARGET4-NOTES 2026-12-18].
+/// Size bit 26 and any bit above 27 never seen: refused.
 fn spm_words(size: u64, spm: u64) -> Result<[u32; 4], Error> {
-    let x = spm & 0xff_ffff_ffff;
-    if size >> 26 & !2 != 0 || (x - 0x80_0000_0000) >> 26 != 0 {
-        return Err(refuse(&format!("SPM size {size:#x} / address {spm:#x} above bit 25 (not measured)")));
+    let x = (spm & 0xff_ffff_ffff).wrapping_sub(0x80_0000_0000);
+    if size >> 26 & !2 != 0 || x >> 28 != 0 {
+        return Err(refuse(&format!("SPM size {size:#x} / address {spm:#x}: size bit 26 or a bit above 27 (not measured)")));
     }
-    let mut w = crate::size::usc_spm_words(size, spm);
+    let mut w = crate::size::usc_spm_words(size & 0x3ff_ffff, spm & !0xc00_0000);
     w[1] |= (size >> 27 & 1) as u32;
+    w[2] |= ((x >> 26 & 1) as u32) << 25;
+    w[3] |= (x >> 27 & 1) as u32;
     Ok(w)
 }
 
@@ -1009,8 +1013,11 @@ pub fn ios_attachments(clear_bgra8: u32) -> [Attachment; 3] {
 /// Input or Compiler in the result is ours; the vertex buffer, constants and texture state stay the job's own.
 pub fn ios_pass(width: u32, height: u32, linear: bool, spm: Option<u64>, clear_bgra8: u32, draws: &[IosDraw],
     pl: &IosPlaces, inp: &IosInputs) -> Result<Vec<IosBlock>, Error> {
-    if (width, height) != (32, 32) {
-        return Err(refuse("iOS pass other than 32x32 (only pm2/pm4 run)"));
+    // Only the partial-render program changes with the size (pr_program / spm_words); the other words we build were
+    // the same at 32, 64, 128, 100x36 (cap19, cap21 pass chains, 0 wrong). Sizes whose SPM words need unmeasured
+    // bits are refused there.
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(Error::Size { width, height });
     }
     let a = ios_attachments(clear_bgra8);
     let cs = clear_setup(&a)?;

@@ -326,3 +326,29 @@ fn cap30_rgba16f_pass_words() {
         }
     }
 }
+
+/// `ios_pass` at other sizes: its partial-render program (the one size-dependent block) against the captured program of
+/// shape B (same formats as iOS: BGRA8 + memoryless RGBA16F + R32F) at every captured size, optimal and linear.
+#[test]
+fn ios_pass_sizes_against_captures() {
+    use smelt_cmd::passes::{ios_pass, IosInputs, IosPlaces};
+    let Some(sp) = std::env::var_os("SMELT_SP").map(PathBuf::from) else { return };
+    let pl = IosPlaces::rawtex_pm4();
+    let inp = IosInputs { clear_prog: [0; 12], bg2_prog: [0; 18], dout_u_prog: [0; 7] };
+    let mut n = 0;
+    for (sub, r, w, h, l) in [("cap19/out", "B_bgra8ld_mh_mr_32", 32, 32, false), ("cap19/out", "B_bgra8ld_mh_mr_64", 64, 64, false),
+        ("cap19/out", "B_bgra8ld_mh_mr_128", 128, 128, false), ("cap21/out", "B_opt_100x36", 100, 36, false),
+        ("cap26/out", "B_d4_p2_780x1740", 780, 1740, false), ("cap21/out", "B_opt_1080x2410", 1080, 2410, false),
+        ("cap21/out", "B_lin_32", 32, 32, true), ("cap21/out", "B_lin_64", 64, 64, true), ("cap21/out", "B_lin_100x36", 100, 36, true),
+        ("cap21/out", "B_lin_1080x2410", 1080, 2410, true)] {
+        let dir = sp.join(sub);
+        if !dir.join(format!("{r}.log")).is_file() { continue; }
+        let s = Snapshot::load_capture(&dir, r).unwrap();
+        let d = rd(&s, 0xda_0001_d980, 1)[0];
+        let out = ios_pass(w, h, l, None, 0, &[], &pl, &inp).unwrap_or_else(|e| panic!("{r}: {e}"));
+        let pr = &out.iter().find(|b| b.name == "partial-render store program").unwrap().words;
+        assert_eq!(&rd(&s, 0xe0_0000_0000 + 4 * d as u64, pr.len()), pr, "{r}");
+        n += 1;
+    }
+    eprintln!("ios_pass sizes: {n} captures word for word");
+}

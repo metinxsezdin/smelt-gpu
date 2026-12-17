@@ -567,3 +567,13 @@ partial-render program, 0xed bit 27, ISPA), `Compiler` (program words handed in,
 or `Input` (`IosInputs`: clear program 12, second-background 18, DOUT U 7 words, still from captures, never in git).
 `IosPlaces::rawtex_pm4()` holds the rawtex job's places. tests/ios_pass_pm4.rs: 14 blocks, all 31 of our words equal
 $PVRSP/ios3pm/pm4/tri_va.bin. Not built: vertex buffer, constants, texture state (the job's own). 32x32 only.
+
+## 2026-12-18: ios_pass at any measured size
+
+`passes::ios_pass` no longer refuses sizes other than 32x32. Only the partial-render store program depends on the
+size; the other words we build were already identical at 32/64/128/100x36 (cap19, cap21 pass chains, 0 wrong).
+New SPM word bits (`spm_words`), fit: address bit 26 -> high word bit 9 (cap21 B_lin, C_lin, A_lin 1080x2410);
+bit 27 -> low word bit 0 for the size (cap21 B_lin, C_lin, B_opt, A_lin 1080x2410) and the address (B_opt_1080x2410).
+Size bit 26 (padded area x tile words = 2^26, e.g. iOS layout at 2048x2048 padded) and bits above 27 stay refused.
+Test `ios_pass_sizes_against_captures`: shape B (iOS formats) at 32, 64, 128, 100x36, 780x1740, 1080x2410 optimal and
+32, 100x36, 1080x2410 linear, word for word. cap21 B/C 1080x2410 pass chains, refused before, now 3110/3110.
