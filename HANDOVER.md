@@ -332,3 +332,7 @@ The user writes Turkish; answer in plain Turkish.
 ## Vendor bytes in history (must be handled before the repository goes public)
 - Commit ad0bbc1 (2026-12-17, `pvr/tools/attach.py`, `OTHER_EOT`) contains a 32-word vendor end-of-tile USC program.
   Removed again in a later commit (now loaded from a capture at run time with `--wide`); history not rewritten.
+- Commits bced266, 5fe08be (and the follow-up fixes in between) put `chain_program(13)` into `compiler/src/sample.rs`:
+  93 groups of one vendor capture (chaind13) as per-role templates. Removed again (2026-12-17); a local copy is kept
+  outside the repo. Also `pvr/tools/chain_emit.py` (same templates, from fff17f4 on) holds them: remove or rewrite
+  before going public. History not rewritten.

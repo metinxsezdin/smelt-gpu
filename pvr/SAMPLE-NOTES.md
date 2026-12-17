@@ -335,3 +335,6 @@ Texture: one mip level (captri has no mip upload), so LOD = 0 and the LOD source
   10-20 shift by one).
 - Held-out result: main program 93/93 on B with the template from A; per-draw program 29 of 36 groups equal, the rest
   shifted by A's duplicate literal. With distinct |k| (the B case) the per-draw program is the generic form.
+- 2026-12-17: `chain_program(13)` removed from sample.rs and `tools/chain_emit.py` from the repo (both held 93 copied
+  vendor groups); kept locally (scratchpad local_only/, durable copy). Listed in HANDOVER "Vendor bytes in history".
+  The blur does not use the chain form. Its template words for the test run are in local files only (SP/blur3/template).
