@@ -67,7 +67,20 @@ In the three runs that passed, the vertex program and the base of the job are st
 
 ## 5. Open problem: the present job with a vertex buffer
 
-Being compared offline while this file is written; see `pvr/TARGET4-NOTES.md` 14.2.
+The same present input was sent four times, once per variant, and never drew a pixel (target untouched, no fault, no hang): vb_32x32 through
+`phone_present`, vb_rawtex (invalid test: a page was missing), then sepA and vbtex2 with that page. The cause is **not known**.
+
+- Ruled out: the missing PM meta page and the vertex buffer's address (both were our candidates and both were wrong); by comparison of the files
+  also the words we zero and the command words.
+- Left, unique to this input against everything that passes: our vertex program `vp_tex` (7 words) with its fetch layout and stream words, and
+  the texture at 0x8040000000 instead of 0x8000370000. An untouched target fits a triangle that is culled or clipped, but that is a guess.
+- The assembled job with the vendor's own vertex program (`job_32x32`) has never run. Through `phone_present` it equals a passing replay in every
+  word the GPU reaches.
+- Suggested next, one change per run: (a) `job_32x32`, vendor vertex program, vertex count and texture as assembled; (b) if it draws, put `vp_tex`
+  into a job that already draws (fin_rgb or HM1 base). Both need new guarded scripts and the user's yes. Do not rerun the four old inputs.
+
+Details and comparison script: `pvr/TARGET4-NOTES.md` 14.2, `sep/cmp4.py` in the durable folder. The notes suggest swapping the vertex stage and the
+texture address in one run; do these separately, otherwise the result is ambiguous.
 
 ## 6. Next steps, in this order
 
