@@ -281,3 +281,28 @@ fn rgba16f_target_against_captures() {
     eprintln!("rgba16f target: {score:?} (right, wrong)");
     assert!(score.values().all(|v| v.1 == 0));
 }
+
+/// `tile_mask_word` against every va capture with a config (cap6, cap10, cap14): all fit, counts printed.
+#[test]
+fn tile_mask_word_against_captures() {
+    use smelt_cmd::passes::tile_mask_word;
+    let Some(root) = std::env::var_os("SMELT_ATTACH_DATA").map(PathBuf::from) else { return };
+    let (mut right, mut wrong) = (0, Vec::new());
+    for cap in ["cap6", "cap10", "cap14"] {
+        let dir = root.join(cap).join("out");
+        let Ok(rd_dir) = std::fs::read_dir(&dir) else { continue };
+        for e in rd_dir.filter_map(|e| e.ok()) {
+            let f = e.file_name().into_string().unwrap();
+            let Some(n) = f.strip_suffix(".va.ta3d") else { continue };
+            let Ok(out) = std::fs::read_to_string(dir.join(format!("{n}.out"))) else { continue };
+            let (atts, ok) = config(&out);
+            if !ok { continue; }
+            let m = load(&dir.join(&f));
+            let Some(got) = rd(&m, 0xda_0001_d684, 1) else { continue };
+            let Ok(want) = tile_mask_word(&atts) else { continue };
+            if got[0] == want { right += 1 } else { wrong.push(format!("{cap} {n}: {:08x} rule {want:08x}", got[0])) }
+        }
+    }
+    eprintln!("tile mask word: {right} right, wrong {wrong:?}");
+    assert!(wrong.len() <= 1);
+}

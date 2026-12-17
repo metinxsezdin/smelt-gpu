@@ -768,3 +768,16 @@ pub fn rgba16f_target(width: u32, height: u32, linear: bool) -> Result<Rgba16fTa
             fbc_units: ((wp * hp * 8) >> 16).max(1) as u32 }
     })
 }
+
+/// 3D PDS area words 0xda0001d684 / d784 / d884 (same value in all three): high half = mask of the tile words of the
+/// live attachments (load not DONT_CARE, or stored; holes and dead ones stay 0), low half = words of the cleared
+/// attachments rounded up to even, at least 2. [fit cap6/cap10/cap14 va runs, 157/158 (cap14 l04_ld01, two loads: 000d0004, unexplained), e.g. one 1-word target
+/// 00010002, BGRA8+RGBA16F+R32F all cleared 000f0004, RGBA16F+RGBA8+RGBA16F 00370006, l08 (c1, c2 dontCare) 00010002,
+/// l07 / l01 (one loaded) 000d0002; cap28 RGBA16F loaded 00030002]
+pub fn tile_mask_word(atts: &[Attachment]) -> Result<u32, Error> {
+    let t = tile_layout(atts)?;
+    let live = |a: &Attachment| a.load != LoadOp::DontCare || (a.store && !a.memoryless);
+    let mask = atts.iter().zip(&t.offsets).filter(|(a, _)| live(a)).fold(0u32, |m, (a, o)| m | ((1 << a.format.words()) - 1) << o);
+    let cleared: u32 = atts.iter().filter(|a| a.load == LoadOp::Clear).map(|a| a.format.words()).sum();
+    Ok(mask << 16 | (cleared.div_ceil(2) * 2).max(2))
+}
