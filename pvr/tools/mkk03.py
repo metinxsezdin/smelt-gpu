@@ -41,7 +41,7 @@ def main(d, name, out):
         fl = flags.get(pmr, 0x333) | (1 << 63 if pmr in ts else 0)
         recs.append((va_of[pmr], data, fl))
     c = cmd_from_log(os.path.join(d, name + '.log'))
-    if struct.unpack_from('<I', c, CMD3D + 0xf8)[0] != 0x001a2100: sys.exit('3D +0xf8 is not the linear-target form')
+    if struct.unpack_from('<I', c, CMD3D + 0xf8)[0] not in (0x001a2100, 0x00182900): sys.exit("3D +0xf8 is not a linear-target form (RGBA8 0x1a2100, BGRA8 0x182900)")
     os.makedirs(out, exist_ok=True); open(os.path.join(out, 'tri.cmd'), 'wb').write(c)
     with open(os.path.join(out, 'tri_va.bin'), 'wb') as o:
         for va, data, fl in sorted(recs, key=lambda r: r[0]):
