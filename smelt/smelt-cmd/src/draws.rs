@@ -245,7 +245,8 @@ pub fn sample_desc_dma(desc: u64) -> FragDma {
 
 /// Fragment PDS data block: DOUTD operands in first-fit slots (64-bit pairs on even words), then DOUTU {usc, hi} and
 /// its control 0 (vtx.py `dma_program`). One colour DMA -> 0x20 bytes, two DMAs -> 0x30, none -> 0x10.
-pub fn frag_block(dmas: &[FragDma], usc: u64, usc_hi: u32) -> Vec<u32> {
+/// `usc` None: no DOUTU (a fragment side folded to constants, no USC program; cap19 B_premul: one DMA, 0x10 bytes).
+pub fn frag_block(dmas: &[FragDma], usc: Option<(u64, u32)>) -> Vec<u32> {
     let mut w: Vec<Option<u32>> = Vec::new();
     let mut put = |vals: &[u32]| {
         let n = vals.len();
@@ -264,14 +265,24 @@ pub fn frag_block(dmas: &[FragDma], usc: u64, usc_hi: u32) -> Vec<u32> {
         put(&[lo(d.src), hi(d.src)]);
         put(&[ctrl(d.dst, d.words, i + 1 == dmas.len())]);
     }
-    put(&[((usc - USC) >> 2) as u32, usc_hi]);
-    put(&[0]);
+    if let Some((usc, usc_hi)) = usc {
+        put(&[((usc - USC) >> 2) as u32, usc_hi]);
+        put(&[0]);
+    }
     w.into_iter().map(|x| x.unwrap_or(0)).collect()
 }
 
-/// [`layout_ext`] with the fragment DMAs given per draw (`frag[k]`; missing or None = the push colour DMA, 4 words
-/// to ao 1, ao 2 when blending). The pipeline's literals, uniform records and sampler descriptors go in this list.
-pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs, frag: &[Option<Vec<FragDma>>]) -> DrawsOut {
+/// A draw's fragment PDS data: the DMA list (push colour, literals, uniform records, sampler descriptors, in the
+/// program's order) and whether the block ends with the DOUTU of the pipeline's fragment USC program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FragData {
+    pub dmas: Vec<FragDma>,
+    pub doutu: bool,
+}
+
+/// [`layout_ext`] with the fragment PDS data given per draw (`frag[k]`; missing or None = the push colour DMA, 4 words
+/// to ao 1, ao 2 when blending, with DOUTU).
+pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs, frag: &[Option<FragData>]) -> DrawsOut {
     assert_eq!(draws.len(), ext.len());
     let mut o = DrawsOut::default();
     let mut area: Vec<u32> = Vec::new();
@@ -323,11 +334,11 @@ pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
             base
         };
         o.objects.push((lit, pi.literals.to_vec()));
-        let dmas = match frag.get(k) {
-            Some(Some(l)) => l.clone(),
-            _ => vec![FragDma { src: colour, dst: 1 + pi.blend as u32, words: 4 }],
+        let usc = Some((pi.usc_frag, 2 * !pi.blend as u32));
+        let fs = match frag.get(k) {
+            Some(Some(f)) => frag_block(&f.dmas, if f.doutu { usc } else { None }),
+            _ => frag_block(&[FragDma { src: colour, dst: 1 + pi.blend as u32, words: 4 }], usc),
         };
-        let fs = frag_block(&dmas, pi.usc_frag, 2 * !pi.blend as u32);
         let fs_off = add(&fs, r4(fs.len()), &mut area);
         let sh: Vec<u32> = if pi.fetch {
             vec![lo(lit), hi(lit), ctrl(2, 2, true), 0]
@@ -447,9 +458,13 @@ mod tests {
         let c = FragDma { src: 0x80_0037_5020, dst: 1, words: 4 };
         let l = FragDma { src: 0x80_0037_5100, dst: 5, words: 4 };
         let u = 0xe0_0024_9680;
-        assert_eq!(frag_block(&[c], u, 2), vec![0x0037_5020, 0x80, 0x9000_2004, 0, 0x925a0, 2]);
-        assert_eq!(r4(frag_block(&[c, l], u, 2).len()), 12);
-        assert_eq!(r4(frag_block(&[], u, 2).len()), 4);
+        assert_eq!(frag_block(&[c], Some((u, 2))), vec![0x0037_5020, 0x80, 0x9000_2004, 0, 0x925a0, 2]);
+        assert_eq!(r4(frag_block(&[c, l], Some((u, 2))).len()), 12);
+        assert_eq!(r4(frag_block(&[], Some((u, 2))).len()), 4);
+        // cap19 A/B/C: colour 4 words to 2, literals 2 words to ao 8 (ctrl 0x90010002), DOUTU (0x30); B_premul: literals only, no DOUTU (0x10)
+        let a = frag_block(&[FragDma { src: 0x80_0037_6020, dst: 2, words: 4 }, FragDma { src: 0x80_0037_6100, dst: 8, words: 2 }], Some((u, 2)));
+        assert_eq!((a[2], a[3], r4(a.len())), (0x1000_4004, 0x9001_0002, 12));
+        assert_eq!(frag_block(&[FragDma { src: 0x80_0037_6100, dst: 2, words: 4 }], None), vec![0x0037_6100, 0x80, 0x9000_4004]);
         assert_eq!(ubo_records(&[(0x80_0037_2000, 0x40)]), vec![0x0037_2000, 0x80, 0x40, 0]);
     }
     #[test]
