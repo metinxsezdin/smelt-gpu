@@ -3,7 +3,7 @@
 iw20 (geninti.py) proved the vertex form only (the shared DMA delivers the half, f16 load group 04909fad 80404008).
 Same data and buffer as iw20 (captri6 ubo=1 f16=1; SO at byte 64: s0.y = 1.75 as f16 / 0x3f00 as u16, s1.y = 1.625).
 Question: which fragment group reads a half uniform as f32 (and a u16 one), and does the DMA again select the half.
-usage: genfh16.py CAPDIR [--list]
+usage: genfh16.py CAPDIR --push-from SP/iw20/push   (captri6 with vm/f16; the default captri3 refuses vm)
 """
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

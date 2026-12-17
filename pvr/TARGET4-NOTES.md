@@ -328,3 +328,19 @@ capture only in our 23 data words (matrix, vertices, colours). Not run yet.
 - The hm draw from our own parts (`smelt-cmd/examples/hm_job.rs`, draws::layout_prog_opt 02d11ec + pds.rs + frag_block):
   VDM stream, vertex PDS code and data, shared block, push/colour blocks, records, tail, term and the PDS area are
   word-identical to HM1.
+
+## 15. Batch fh16 (2026-12-17 19:47-19:48, vendor captures, own GLSL only): 16-bit uniforms in a fragment program
+`pvr/sh/genfh16.py` (captri6 from iw20, sha 593a1f7f), 3 fit + 1 blind, all PASS, iOS off. Rules frozen after the fit
+in `SP/fh16b/rules.txt` (sha256 e80cd80f...6d28) before the blind run.
+- PDS: the whole 32-bit word holding the half is DMA'd (f_ld16h and f_ld16u have the same PDS; f_hmul with two halves
+  DMAs 2 words). Blind xf_ld16h (the word at byte 68): the PDS differs only in the DMA source address, +4 bytes
+  (word +0x40 of the draw PDS data; the frozen rule had named +0x48/+0x4c: position wrong, change right).
+- USC f_ld16h `float(u.s0.y) * 0.25`: `02068f27 00400808 80008500` (C = 4, word 2 bit 15 = bit 79), then
+  `04949ba5 00404048 80010400` (A = 6 = table 0.25, B = 4 with bit 80 = high half, as cap8 H1), output, end.
+  **Blind: xf_ld16h's USC equals f_ld16h's word for word** (as predicted: the DMA selects the word, bit 79/80 the half).
+- u16 (f_ld16u): `4023e84a 00200820 80400010` (0x4a family) first, the first group with word 2 `80008502`, then
+  `24949de7 8040000c` (A = 7, a literal 1/65536 in data).
+- half * half (f_hmul): `021000c5 00000048 80039400` then `248489e5 00400808 80020400`.
+- Open: what the first 3-word group writes (the multiply reads S4 itself with the high-half bit), the low half (never
+  captured), and every form other than "uniform times a table constant". The compiler still refuses half uniforms
+  and 16-bit integer loads in fragment programs: one shape is not enough for the general back end.
