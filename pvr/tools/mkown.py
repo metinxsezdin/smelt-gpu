@@ -319,6 +319,8 @@ def write(m, out, drop=()):
         for va, b in m.buf.items():
             for i, (w, l) in enumerate(zip(b[2], b[3])):
                 if w: f.write('%x %08x %s %s\n' % (va + 4 * i, w, l[0] if l else '?', l[1] if l else 'UNLABELLED'))
+    import ptrcheck  # every builder's output: PDS/USC pointers must land on blocks of the right kind
+    ptrcheck.check_dir(out)
 
 
 def counts(m):
