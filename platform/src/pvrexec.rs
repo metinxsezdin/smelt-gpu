@@ -39,6 +39,11 @@ use std::path::PathBuf;
 mod draw {
     include!("../../smelt/smelt-cmd/examples/draw.rs");
 
+    /// rawtri's GPU-only buffers for `d` (pvrpresent starts from these).
+    pub(crate) fn hidden_of(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
+        hidden(d)
+    }
+
     /// The render half of `draw`'s `job`, with the colour target wrapped from host memory instead of allocated.
     /// Same packets as `job` up to the kick except the image (22.0 + 6.16 in place of 6.8 + 6.16 + CPU map) and the
     /// 13.1 clean before the kick; then 13.1 invalidate after the fences, no 137.4 copy, and `job`'s clean-up order.
@@ -70,12 +75,27 @@ mod draw {
             }
         }
 
+        /// What a replayed capture changes in `render` (pvrpresent); `Extra::default()` = rawtri's frame.
+        #[derive(Default)]
+        pub struct Extra<'a> {
+            /// GPU-only buffers in place of `hidden(d)` (the colour target is still the one at `d.layout.image`).
+            pub hidden: Option<&'a [(u64, u64, u64, &'static str)]>,
+            /// TA command words in place of `build::ta(d)`; +0xa0 gets the sync prim's firmware address.
+            pub ta: Option<&'a [u32]>,
+            /// Texture-state heap entries (va, words), written before the kick.
+            pub tex_state: &'a [(u64, Vec<u32>)],
+            /// More host mappings wrapped like the target (va, host address, bytes): the guest texture.
+            pub imports: &'a [(u64, *mut u8, u64)],
+        }
+
         /// # Safety
+        /// The target and every `extra.imports` range are live host mappings that stay mapped until this returns
+        /// and, after a hang or a poisoned device, for good.
         /// `target..target + d.layout.image_size` is a live host mapping (not owned by a Rust object) that stays
         /// mapped until this returns and, if it returns [`JobError::Hang`] or the device is poisoned, for good.
         /// `read` gets the target after the fence and the invalidate, before the wrap goes away.
         pub unsafe fn render(dev: &Device, d: &Desc, snap: &Snapshot, target: *mut u8, wait_ms: i32, hang_us: u64,
-            total_us: u64, tex_state: &[(u64, Vec<u32>)], read: &mut dyn FnMut(*const u8)) -> std::result::Result<Timing, JobError> {
+            total_us: u64, extra: &Extra, read: &mut dyn FnMut(*const u8)) -> std::result::Result<Timing, JobError> {
             let mem = MemContext::new(dev)?;
             for i in 0..16u32 {
                 let h = mem.open_heap(i)?;
@@ -85,13 +105,18 @@ mod draw {
             }
             let mut imports = Imports::new(&mem, GUEST_WINDOW, WRAP_FLAGS);
             let bufs = BufferSet::new();
-            for &(va, size, flags, name) in &hidden(d) {
+            let own_hidden = hidden(d);
+            for &(va, size, flags, name) in extra.hidden.unwrap_or(&own_hidden) {
                 if va == d.layout.image {
                     // SAFETY: the caller's contract for `target`.
                     unsafe { imports.import_at(va, target, size) }?;
                 } else {
                     bufs.add(mem.alloc(Place::At(va), size, flags, name)?);
                 }
+            }
+            for &(va, ptr, size) in extra.imports {
+                // SAFETY: the caller's contract for `extra.imports`.
+                unsafe { imports.import_at(va, ptr, size) }?;
             }
             let pages: Vec<u32> = (1..=0x17f).collect();
             bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
@@ -134,6 +159,7 @@ mod draw {
             let sync = sync.ok_or(Error::NoHandle("sync block"))?;
             // Texture state (image and sampler entries, pvrtex::plan) in the heap; it cleans its own pages and lives
             // until this returns, after the fences.
+            let tex_state = extra.tex_state;
             let heap = if tex_state.is_empty() { None } else { Some(smelt_kmd::TextureStateHeap::new(&mem)?) };
             if let Some(h) = &heap {
                 for (va, words) in tex_state {
@@ -144,8 +170,15 @@ mod draw {
             imports.clean_all()?;
             let timing = {
                 let (tla, tl3) = (Timeline::new(dev, "rawtri-TA")?, Timeline::new(dev, "rawtri-3D")?);
-                let ta = smelt_cmd::build::ta(d, sync.fw_addr() + 0x10);
-                let (ta, d3) = (ta.bytes(), bytes(&snap.parts["3D"]));
+                let ta = match extra.ta {
+                    Some(w) => {
+                        let mut w = w.to_vec();
+                        *w.get_mut(0xa0 / 4).ok_or_else(|| input("TA command too short"))? = sync.fw_addr() + 0x10;
+                        bytes(&w)
+                    }
+                    None => smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).bytes(),
+                };
+                let d3 = bytes(&snap.parts["3D"]);
                 let t0 = Instant::now();
                 let (fta, f3d) = rctx.kick(&RenderKick {
                     hwrt: &sets[2], sync: &sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
@@ -279,6 +312,18 @@ impl Drop for HostRegion {
 }
 
 /// Why a list was not run, or how its run ended. Every refusal is decided before the first bridge call.
+pub(crate) fn tri_hidden(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
+    draw::hidden_of(d)
+}
+
+/// A replayed capture's own parts (pvrpresent::prepare): GPU-only buffers, TA words, texture-state entries.
+#[derive(Clone, Debug, Default)]
+pub struct Replay {
+    pub hidden: Vec<(u64, u64, u64, &'static str)>,
+    pub ta: Vec<u32>,
+    pub tex_state: Vec<(u64, Vec<u32>)>,
+}
+
 /// Own-run limits until the partial-render store program is built and checked (ATTACH-NOTES 16).
 pub const MAX_DRAWS_PER_PASS: usize = 64;
 pub const MAX_TRIANGLES_PER_PASS: u64 = 1000;
@@ -591,6 +636,52 @@ impl PvrExecutor {
         self.run_prepared_in(d, snap, tex, tex_state, &mut st)
     }
 
+    /// Replay of a prepared capture (pvrpresent): `snap`'s 3D, contexts and buffers, `r.ta` as the TA command,
+    /// `r.hidden` as the GPU-only buffers, `r.tex_state` into the texture-state heap, and each `textures` region
+    /// wrapped at its GPU address like the target. The picture stays in the executor's region (the caller's memfd).
+    /// Gates as `run_prepared`; after a hang or a poisoned device the target and every texture region are kept.
+    pub fn run_replay(&self, d: &Desc, snap: &Snapshot, r: &Replay, textures: &[(u64, std::sync::Arc<HostRegion>)]) -> Result<Timing, ExecError> {
+        let mut st = self.state.lock();
+        if st.hung {
+            return Err(ExecError::Hung);
+        }
+        let tris: u64 = d.draws.iter().map(|x| x.vertices as u64 / 3).sum();
+        pass_limit(d.draws.len(), tris, d.width() as u64, d.height() as u64, 0)?;
+        d.check().map_err(|e| ExecError::Target(e.to_string()))?;
+        if !d.target.linear() {
+            return Err(ExecError::Target("run_replay reads a linear picture only".into()));
+        }
+        if (self.region.len as u64) < d.layout.image_size {
+            return Err(ExecError::Region(format!("{:#x} bytes needed", d.layout.image_size)));
+        }
+        let imports: Vec<(u64, *mut u8, u64)> = textures.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
+        let t = (self.transport)().map_err(ExecError::Kmd)?;
+        let dev = Device::connect(t).map_err(|e| ExecError::Kmd(e.to_string()))?;
+        let extra = draw::job::Extra { hidden: Some(&r.hidden), ta: Some(&r.ta), tex_state: &r.tex_state, imports: &imports };
+        // SAFETY: the regions' contract (HostRegion::new); on a hang or poison they are kept for good below.
+        let res = unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &extra, &mut |_| {}) };
+        let keep = |st: &mut State| {
+            st.kept.push(self.region.clone());
+            st.kept.extend(textures.iter().map(|t| t.1.clone()));
+        };
+        match res {
+            Ok(t) => dev.close().map(|()| t).map_err(|e| ExecError::Kmd(e.to_string())),
+            Err(draw::job::JobError::Hang { what, after_us, timed_out, timing, picture_read }) => {
+                std::mem::forget(dev);
+                keep(&mut st);
+                st.hung = true;
+                Err(ExecError::Hang { what, after_us, timed_out, timing, picture_read })
+            }
+            Err(draw::job::JobError::Kmd(e)) => {
+                if dev.is_poisoned() {
+                    keep(&mut st);
+                }
+                let _ = dev.close();
+                Err(ExecError::Kmd(e.to_string()))
+            }
+        }
+    }
+
     fn run_prepared_in(&self, d: &Desc, snap: &Snapshot, tex: &crate::objects::PvrTexture, tex_state: &[(u64, Vec<u32>)], state: &mut State) -> Result<Timing, ExecError> {
         let tris: u64 = d.draws.iter().map(|x| x.vertices as u64 / 3).sum();
         pass_limit(d.draws.len(), tris, d.width() as u64, d.height() as u64, 0)?;
@@ -614,7 +705,8 @@ impl PvrExecutor {
                 unsafe { std::ptr::copy_nonoverlapping(p, td.bytes.as_mut_ptr(), n) };
             };
             // SAFETY: the region's contract (HostRegion::new); on a hang it is kept for good below.
-            unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, tex_state, &mut copy) }
+            unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us,
+                &draw::job::Extra { tex_state, ..Default::default() }, &mut copy) }
         };
         match r {
             Ok(t) => match dev.close() {

@@ -346,6 +346,13 @@ pub fn copy_src_state(d: &Desc) -> Block {
 }
 
 /// SPM texture state, from +0x20 of its page: size word, then the SPM buffer address (twiddled, uncompressed).
+/// The SPM address the SPM state block holds (+0x08, +0x0c low byte), for tests.
+#[doc(hidden)]
+pub fn spm_state_for_test(d: &Desc) -> u64 {
+    let b = spm_state(d);
+    b.get(0x08) as u64 | ((b.get(0x0c) & 0xff) as u64) << 32
+}
+
 fn spm_state(d: &Desc) -> Block {
     let l = &d.layout;
     let mut b = Block::new("SPM texture state (+0x20)", 0x14);

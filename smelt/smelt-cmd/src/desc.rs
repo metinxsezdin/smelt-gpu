@@ -364,8 +364,8 @@ impl Desc {
     /// USC 0xe000249400 +0..+0xc by the SPM rule (crate::size::usc_spm_words), for any size and tiling.
     pub fn usc_words_rule(&self) -> [u32; 4] {
         let (wp, hp) = self.target.pow2();
-        // The vendor layout's SPM address, as measured (also for rawtri's fixed `Layout::keep`, lin32).
-        crate::size::usc_spm_words(page(wp as u64 * hp as u64 * 4), Layout::vendor(&self.target).spm)
+        // The SPM address of this layout: the same as the SPM state (build.rs spm_state) and the allocated buffer.
+        crate::size::usc_spm_words(page(wp as u64 * hp as u64 * 4), self.layout.spm)
     }
 
     /// FBC entry 0 low nibble: 1 up to 128x128, 4 at 256x256 [meas s06 only], and whether it was measured.
@@ -447,6 +447,30 @@ mod accepted_tests {
             let d = Desc::new(t);
             assert!(d.size_accepted(), "{w}x{h}");
             d.check().unwrap_or_else(|e| panic!("{w}x{h}: {e:?}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod spm_tests {
+    use super::*;
+
+    /// A layout moved off the vendor's (rawtri's kept 32x32 addresses, and a vendor layout shifted by a texture
+    /// page): the USC SPM words and the SPM state name the same address, inside [spm, vertex) that hidden() allocates.
+    #[test]
+    fn spm_words_and_state_follow_the_layout() {
+        let t = Target { tiling: Tiling::Linear, ..Target::new(32, 32) };
+        let mut moved = Layout::vendor(&t);
+        moved.spm += 0x1000;
+        moved.vertex += 0x1000;
+        for l in [Layout::keep(&t).expect("fits"), moved] {
+            let d = Desc { layout: l.clone(), ..Desc::new(t) };
+            let (wp, hp) = d.target.pow2();
+            let size = page(wp as u64 * hp as u64 * 4);
+            assert_eq!(d.usc_words_rule(), crate::size::usc_spm_words(size, l.spm));
+            let st = crate::build::spm_state_for_test(&d);
+            assert_eq!(st, l.spm, "SPM state and USC words name one address");
+            assert!(l.vertex >= l.spm + size, "the SPM buffer [spm, vertex) holds {size:#x} bytes");
         }
     }
 }

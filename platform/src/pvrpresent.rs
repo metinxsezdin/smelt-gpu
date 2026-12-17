@@ -1,0 +1,251 @@
+//! Smelt's own present pass (INTEGRATION-NOTES 3d), first form: a replay of the vendor's k03L job (linear RGBA8
+//! target, one oversized triangle from `gl_VertexIndex` with uv = (pos + 1) / 2, one texture, nearest, clamp) with
+//! the guest's picture as the texture. For 1:1 this is the host's present: every pixel centre samples the texel
+//! centre of the same pixel, v = 0 at the top.
+//!
+//! Base: rawtex inputs from a capture of that job at the target size (`pvr/tools/mkk03.py`: k03L for 32x32, p2 for
+//! 780x1740; vendor data, read at run time from the scratchpad, never in the repository).
+//!
+//! What we change on purpose (everything else is the capture, word for word; `prepare` lists each):
+//! - the texture: the vendor's record right after the target becomes our wrapped host memory at the same address
+//!   (no record-size limit, as the target), filled with the guest's picture;
+//! - the image entry in the texture-state heap: `texstate::guest_linear_image` for our size and pitch (the vendor's
+//!   entry for its 4x4 texture is rebuilt by the same function first, as a check);
+//! - texture-state pages go to `TextureStateHeap` (they are not mapped as buffers);
+//! - GPU-only buffers: rawtri's list for the size (the vendor's own ones for this job, as rawtex), without rawtri's
+//!   vertex, readback and image-state buffers, which the capture holds itself;
+//! - records the GPU job does not read (captri's copy destination) are dropped when larger than 1 MiB, after a check
+//!   that no command or buffer word holds their address;
+//! - TA +0xa0 (the sync prim, at run time, as rawtri).
+//! Checked, unchanged: the fragment program equals `pvrtex::program` (plain varying form) and the sampler entry
+//! equals `texstate::sampler` (nearest, clamp).
+
+use crate::pvrexec::Replay;
+use smelt_cmd::snap::{Buf, Snapshot};
+use smelt_cmd::texstate::{self, Format, Sampler};
+use smelt_cmd::{Desc, Draw, Target, Tiling};
+use smelt_shaderc::sample::{Coord, Form, Use};
+use std::path::Path;
+
+const TS_BASE: u64 = 0xf0_0001_0000;
+const TS_SIZE: u64 = 0x4000_0000;
+const IMAGE_ENTRY: u64 = TS_BASE + 0x20;
+const SAMPLER_ENTRY: u64 = 0xf0_4000_ffe0;
+const SPILL: (u64, u64) = (0x80_0012_3000, 0x24_0000);
+const BIT63: u64 = 1 << 63;
+const MAX_RECORD: usize = 0x10_0000;
+
+fn page(n: u64) -> u64 {
+    (n + 0xfff) & !0xfff
+}
+
+/// A prepared present: the description, the snapshot to submit, the replay parts, our texture's place.
+pub struct Prepared {
+    pub desc: Desc,
+    pub snap: Snapshot,
+    pub replay: Replay,
+    /// GPU address and size of our wrapped texture (the caller's memfd holds `w * h * 4` bytes of picture).
+    pub tex_va: u64,
+    pub tex_size: u64,
+    /// Every change from the capture, in words.
+    pub changes: Vec<String>,
+    /// Checks that passed (program, sampler, vendor image entry, overlaps, records).
+    pub checks: Vec<String>,
+}
+
+/// The plain one-texture form k03L draws with.
+pub fn form() -> Form {
+    Form { coord: Coord::Varying, lod: smelt_shaderc::sample::Lod::None, use_: Use::Output, textures: 1, offset: (0, 0), binding: 0 }
+}
+
+pub fn sampler_nearest_clamp() -> Sampler {
+    Sampler { aniso: 1, border: 4, u: 2, v: 2, w: 2, ..Default::default() }
+}
+
+fn word_at(snap: &Snapshot, va: u64) -> Option<u32> {
+    snap.find(va, 1).map(|(i, k)| snap.bufs[i].words[k])
+}
+
+/// Builds the present of a `w` x `h` RGBA8 picture into a linear `w` x `h` RGBA8 target from the capture in `base`.
+pub fn prepare(base: &Path, w: u32, h: u32) -> Result<Prepared, String> {
+    let mut snap = Snapshot::load_tri(base)?;
+    let target = Target { width: w, height: h, tiling: Tiling::Linear, format: smelt_cmd::Format::Rgba8 };
+    let mut d = Desc::new(target);
+    d.draws = vec![Draw::triangles(1, Draw::BASE_CORNERS, 0)];
+    d.check().map_err(|e| e.to_string())?;
+    let (mut changes, mut checks) = (Vec::new(), Vec::new());
+    let l = d.layout.clone();
+
+    // The capture must be of this size: TA +0x84 as smelt-cmd builds it.
+    let ta = snap.parts.get("TA").cloned().ok_or("tri.cmd without TA")?;
+    let want84 = smelt_cmd::build::ta(&d, 0).bytes();
+    let want84 = u32::from_le_bytes(want84[0x84..0x88].try_into().unwrap());
+    if ta.get(0x84 / 4) != Some(&want84) {
+        return Err(format!("{}: TA +0x84 {:#x?}, a {w}x{h} capture has {want84:#x}", base.display(), ta.get(0x84 / 4)));
+    }
+    checks.push(format!("TA +0x84 = {want84:#010x}: the capture is {w}x{h}"));
+
+    // Checked, unchanged: program and sampler.
+    let (prog, _) = crate::pvrtex::program(&form())?;
+    let found = snap.bufs.iter().find_map(|b| b.words.windows(prog.len()).position(|x| x == prog.as_slice()).map(|k| b.va + 4 * k as u64));
+    let pva = found.ok_or("pvrtex::program not found in the capture's USC code")?;
+    checks.push(format!("fragment program = pvrtex::program at {pva:#x}"));
+    let smp = texstate::sampler(&sampler_nearest_clamp())?;
+    let got: Vec<u32> = (0..4).map(|k| word_at(&snap, SAMPLER_ENTRY + 4 * k).unwrap_or(0xdead)).collect();
+    if got != smp {
+        return Err(format!("sampler entry {SAMPLER_ENTRY:#x} = {got:08x?}, texstate gives {smp:08x?}"));
+    }
+    checks.push(format!("sampler entry {SAMPLER_ENTRY:#x} = texstate::sampler(nearest, clamp)"));
+
+    // The vendor's texture: the record right after the target; its image entry rebuilt by texstate.
+    let vtex = l.image + l.image_size;
+    let vi = snap.bufs.iter().position(|b| b.va == vtex).ok_or(format!("no texture record at {vtex:#x} after the target"))?;
+    let ventry: Vec<u32> = (0..8).map(|k| word_at(&snap, IMAGE_ENTRY + 4 * k).unwrap_or(0xdead)).collect();
+    let vsize = 4 * snap.bufs[vi].words.len() as u64;
+    let rebuilt = texstate::guest_linear_image(vtex, vsize, 0, 4, 4, Format::Rgba8, "rgba", 16, 1)?;
+    if ventry != rebuilt {
+        return Err(format!("vendor image entry {ventry:08x?} != texstate::guest_linear_image(4x4) {rebuilt:08x?}"));
+    }
+    checks.push(format!("vendor image entry {IMAGE_ENTRY:#x} = texstate::guest_linear_image({vtex:#x}, 4x4, pitch 16)"));
+
+    // Our texture: wrapped host memory at the start of the guest window, clear of the vendor's buffers and of the
+    // partial-render (SPM) range the 3D command names right after the vendor's texture.
+    let tex_size = page(w as u64 * h as u64 * 4);
+    let tva = smelt_kmd::import::GUEST_WINDOW.0;
+    snap.bufs.remove(vi);
+    changes.push(format!("texture: vendor 4x4 record {vtex:#x} ({vsize:#x} bytes) dropped; ours is wrapped host memory {tva:#x}+{tex_size:#x} ({w}x{h} picture)"));
+    let vtex = tva;
+    let entry = texstate::guest_linear_image(vtex, tex_size, 0, w, h, Format::Rgba8, "rgba", w * 4, 1)?;
+    for (k, (a, b)) in ventry.iter().zip(entry.iter()).enumerate() {
+        if a != b {
+            changes.push(format!("image entry {:#x}: {a:08x} -> {b:08x}", IMAGE_ENTRY + 4 * k as u64));
+        }
+    }
+
+    // Texture-state pages to the heap; other 6.33 pages become ordinary buffers (flags 0x333, as rawtex).
+    let mut tex_state = Vec::new();
+    let mut bufs = Vec::new();
+    for mut b in std::mem::take(&mut snap.bufs) {
+        if b.flags & BIT63 != 0 && b.va >= TS_BASE && b.va < TS_BASE + TS_SIZE {
+            let mut words = b.words.clone();
+            if b.va == TS_BASE {
+                words[8..16].copy_from_slice(&entry);
+            }
+            tex_state.push((b.va, words));
+            changes.push(format!("texture-state page {:#x} -> TextureStateHeap (not a buffer)", b.va));
+            continue;
+        }
+        if b.flags & BIT63 != 0 {
+            b.flags = 0x333;
+            changes.push(format!("{:#x}: 6.33 page of the vendor -> buffer with flags 0x333 (as rawtex)", b.va));
+        }
+        bufs.push(b);
+    }
+    snap.bufs = bufs;
+
+    // Records over 1 MiB: dropped when no word refers to them.
+    let mut keep = Vec::new();
+    for b in std::mem::take(&mut snap.bufs) {
+        if b.words.len() * 4 > MAX_RECORD {
+            let (lo, hi) = (b.va as u32, (b.va >> 32) as u32);
+            let refd = snap.parts.values().chain(keep.iter().map(|x: &Buf| &x.words)).chain(tex_state.iter().map(|x| &x.1))
+                .any(|w| w.windows(2).any(|p| p[0] & !0xfff == lo & !0xfff && p[1] & 0xff == hi));
+            if refd {
+                return Err(format!("record {:#x} ({:#x} bytes) is over 1 MiB and referenced", b.va, b.words.len() * 4));
+            }
+            changes.push(format!("record {:#x} ({:#x} bytes, deadbeef, not referenced by any word) dropped", b.va, b.words.len() * 4));
+            continue;
+        }
+        keep.push(b);
+    }
+    snap.bufs = keep;
+
+    // GPU-only buffers: rawtri's for this size, without what the capture holds itself.
+    let mut hidden: Vec<_> = crate::pvrexec::tri_hidden(&d).into_iter()
+        .filter(|h| h.0 != l.vertex && h.0 != l.readback && h.0 != TS_BASE && h.0 != l.spm).collect();
+    // The partial-render (SPM) buffer where the capture's USC SPM words name it: one page after the vendor's texture.
+    let (wp, hp) = d.target.pow2();
+    let spm_size = page(wp as u64 * hp as u64 * 4);
+    let spm = l.image + l.image_size + 0x1000;
+    let want = smelt_cmd::size::usc_spm_words(spm_size, spm);
+    let got: Vec<u32> = (0..4).map(|k| word_at(&snap, d.programs.usc_tile_words + 4 * k).unwrap_or(0xdead)).collect();
+    if got != want {
+        return Err(format!("USC SPM words {got:08x?}: not SPM {spm:#x} size {spm_size:#x} ({want:08x?})"));
+    }
+    checks.push(format!("USC SPM words name SPM {spm:#x} size {spm_size:#x}; allocated there"));
+    hidden.push((spm, spm_size, 0x8000_0333, "present SPM"));
+    changes.push(format!("SPM buffer allocated at {spm:#x}+{spm_size:#x} (the vendor's, not in the capture's dump)"));
+    changes.push(format!("GPU-only buffers: rawtri's {} for {w}x{h} (not the vertex/readback/image-state ones)", hidden.len()));
+    // Large targets: the TA buffer where the capture's TA +0x10 points (3D +0x90 the same), the extra one after it.
+    if l.ta_buf_size != 0 {
+        let at = |w: &[u32], o: usize| w.get(o / 4).copied().unwrap_or(0) as u64 | (w.get(o / 4 + 1).copied().unwrap_or(0) as u64) << 32;
+        let (t10, d90) = (at(&ta, 0x10), at(snap.parts.get("3D").ok_or("no 3D")?, 0x90));
+        if t10 != d90 || t10 & 0xfff != 0 {
+            return Err(format!("TA +0x10 {t10:#x} / 3D +0x90 {d90:#x}: not one page-aligned TA buffer"));
+        }
+        for h in hidden.iter_mut() {
+            if h.0 == l.ta_buf {
+                changes.push(format!("TA buffer at the capture's {t10:#x} (rawtri layout {:#x})", l.ta_buf));
+                h.0 = t10;
+            } else if l.extra_size != 0 && h.0 == l.extra {
+                changes.push(format!("extra buffer at {:#x} (rawtri layout {:#x})", t10 + l.ta_buf_size, l.extra));
+                h.0 = t10 + l.ta_buf_size;
+            }
+        }
+    }
+
+    // Every record as render() takes it; nothing overlaps.
+    for b in &snap.bufs {
+        let size = 4 * b.words.len() as u64;
+        if size & 0xfff != 0 || size > MAX_RECORD as u64 || b.flags & 0x30 != 0x30 || b.flags & BIT63 != 0 {
+            return Err(format!("record {:#x}: size {size:#x} flags {:#x} refused by render", b.va, b.flags));
+        }
+    }
+    let mut r: Vec<(u64, u64, String)> = hidden.iter().map(|h| (h.0, h.1, format!("hidden {}", h.3))).collect();
+    r.extend(snap.bufs.iter().map(|b| (b.va, 4 * b.words.len() as u64, "record".to_string())));
+    r.push((vtex, tex_size, "our texture".into()));
+    r.push((TS_BASE, TS_SIZE, "texture-state reservation".into()));
+    r.push((SPILL.0, SPILL.1, "spill".into()));
+    if !hidden.iter().any(|h| h.0 == l.image && h.1 >= l.image_size) {
+        return Err("the target is not in the GPU-only list".into());
+    }
+    r.sort();
+    for p in r.windows(2) {
+        if p[0].0 + p[0].1 > p[1].0 {
+            return Err(format!("overlap: {} {:#x}+{:#x} and {} {:#x}", p[0].2, p[0].0, p[0].1, p[1].2, p[1].0));
+        }
+    }
+    checks.push(format!("{} ranges, no overlap; every record page-sized, <= 1 MiB, flags & 0x30", r.len()));
+
+    let replay = Replay { hidden, ta, tex_state };
+    Ok(Prepared { desc: d, snap, replay, tex_va: vtex, tex_size, changes, checks })
+}
+
+/// rawtri-form inputs of a prepared present (for `pvr/tools/ptrcheck.py`): tri.cmd, and tri_va.bin with the
+/// texture-state pages (flag bit 63, as mkk03) and our texture as records.
+pub fn dump(p: &Prepared, picture: &[u8], dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut c = Vec::new();
+    for (name, n) in smelt_cmd::snap::PARTS {
+        let w = if name == "TA" { &p.replay.ta } else { p.snap.parts.get(name).ok_or(format!("part {name}"))? };
+        let mut b: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        b.resize(n, 0);
+        c.extend(b);
+    }
+    std::fs::write(dir.join("tri.cmd"), c).map_err(|e| e.to_string())?;
+    let mut recs: Vec<(u64, u64, Vec<u8>)> = p.snap.bufs.iter().map(|b| (b.va, b.flags, b.words.iter().flat_map(|x| x.to_le_bytes()).collect())).collect();
+    recs.extend(p.replay.tex_state.iter().map(|(va, w)| (*va, 0x1833 | BIT63, w.iter().flat_map(|x| x.to_le_bytes()).collect())));
+    let mut t = picture.to_vec();
+    t.resize(p.tex_size as usize, 0);
+    recs.push((p.tex_va, 0x33, t));
+    recs.sort_by_key(|r| r.0);
+    let mut v = Vec::new();
+    for (va, fl, mut data) in recs {
+        data.resize(page(data.len() as u64) as usize, 0);
+        v.extend(va.to_le_bytes());
+        v.extend((data.len() as u64).to_le_bytes());
+        v.extend(fl.to_le_bytes());
+        v.extend(data);
+    }
+    std::fs::write(dir.join("tri_va.bin"), v).map_err(|e| e.to_string())
+}

@@ -57,6 +57,12 @@ fn report(kind: &str, name: &str, r: &[Cmp]) -> (usize, usize, Vec<String>) {
         (fr, ft, ir, it) = (fr + x.field_right, ft + x.field_total, ir + x.input_right, it + x.input_total);
         zero += x.total - x.field_total - x.input_total;
         for (off, got, want) in &x.wrong {
+            // lin32 keeps rawtri's 32x32 addresses: its SPM buffer is at the kept layout's spm (allocated there),
+            // while mksize --keeplayout (the truth here) names the vendor's linear SPM address.
+            if name == "lin32" && x.block.starts_with("USC word +0xc") {
+                println!("EXPECTED lin32: {} built {got:08x} (kept layout's SPM) truth {want:08x} (vendor's)", x.block);
+                continue;
+            }
             bad.push(format!("{name}: {} +{off:#x} built {got:08x} truth {want:08x}", x.block));
         }
     }

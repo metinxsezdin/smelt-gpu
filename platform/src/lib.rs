@@ -19,11 +19,12 @@ pub mod objects;
 pub mod platform;
 pub mod pvrexec;
 pub mod pvrtex;
+pub mod pvrpresent;
 pub mod translate;
 
 pub use cmd::{Cmd, CommandList, Executor, RecordingExecutor, Refs};
 pub use translate::TranslateExecutor;
-pub use pvrexec::{ExecError, Fragment, HostRegion, KnownShaders, KnownVertex, PvrExecutor};
+pub use pvrexec::{ExecError, Fragment, HostRegion, KnownShaders, KnownVertex, PvrExecutor, Replay};
 pub use platform::PvrPlatform;
 
 /// What an unsupported method says.

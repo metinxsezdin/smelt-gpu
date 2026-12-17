@@ -349,7 +349,9 @@ fn needed_only() {
             // Allowed: PDS page 0 +0x100 (the guessed halt: zeroed in s0_2080, PASS), and the copy job's buffers (TDM stream, copy PDS, copy source state, TDM scratch), which lin22
             // zeroes and a run with --nocopy does not use.
             for a in &diff {
-                assert!(*a == 0xda_0000_0100 || [0x80_0039_5000u64, 0xda_0003_f000, 0xf0_4003_1000, 0x80_0002_2000].iter().any(|b| *b <= *a && *a < b + 0x20000),
+                // Also allowed: USC +0xc (0xe00024940c), the SPM address low bits, now the kept layout's own SPM
+                // buffer (allocated by hidden()) where lin22 named the vendor's.
+                assert!(*a == 0xda_0000_0100 || *a == 0xe0_0024_940c || [0x80_0039_5000u64, 0xda_0003_f000, 0xf0_4003_1000, 0x80_0002_2000].iter().any(|b| *b <= *a && *a < b + 0x20000),
                     "{a:#x} differs from lin22");
             }
         }
