@@ -462,6 +462,7 @@ fn program_p1(slots: &[Src], kinds: &[Option<Kind>], moved: &[usize], pos_first:
     if !pos_first {
         emit_moved(&mut w, &mut n)?;
     }
+    #[allow(clippy::needless_range_loop)]
     for row in 0..4usize {
         let Some(Kind::Mat { a, .. }) = kinds[row] else { unreachable!() };
         for c in 0..4 {
