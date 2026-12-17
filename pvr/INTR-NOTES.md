@@ -37,3 +37,10 @@ refusal (ATTACH-NOTES 6: tile read words are captured shapes, not decoded fields
 One colour per program; saturate is made visible by scaling after the clamp; H = fract(gl_FragCoord.x) = 0.5 is a
 varying-derived operand; each channel uses a different operand order. Predictions (group kind + expected word) are
 written with sha256 before any capture.
+
+## 4. Order by opened passes (INTEGRATION-NOTES 3b), not binds
+1. Pipeline 020335d65f (30 % of passes): explicit-LOD sample of one texture = SAMPLE-NOTES / compiler/src/sample.rs
+   `Lod::Level{slot}` [fit 17/17, held 8/8]; a shader pair from a48954cef083cbd35 can be added to intr1 as fit runs.
+2. Tile reads (ATTACH-NOTES 6, 13). 3. fma (f32 proven; f16 in intr1). 4. constant LOD bias (sample.rs `Bias`).
+5. clamp/saturate, 6. fwidth, 7. dot + mix: all in intr1. 8. any/all (constant fold) and integer/conversion ops.
+intr1 runs only after ccown6 has finished and the phone lock is free.
