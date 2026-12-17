@@ -757,17 +757,22 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
                  8202006a, output registers 4-5) is in one vendor program only and no own run: not in the write table",
             ));
         }
-        if !(a_shape || rgb_shape || rrr_shape || id_shape || aaaa_shape) {
+        if aaaa_shape {
+            return Err(unsup(
+                "single sample s.aaaa: captured once (captex2 x_aaaa), groups not decoded from >=3 values; not emitted (no vendor program copies)",
+            ));
+        }
+        if !(a_shape || rgb_shape || rrr_shape || id_shape) {
             return Err(unsup(format!(
                 "single sample: channels {chans:#x}, outputs {outs:?}: only h*s.a x3, s.a (fin_a), h*s.rgb, s.a \
-                 (fin_rgb), h*s.r x3, s.r (x_rrr), s.rgba (x_id) and s.aaaa (x_aaaa) are captured"
+                 (fin_rgb), h*s.r x3, s.r (x_rrr) and s.rgba (x_id) are captured"
             )));
         }
         let form = crate::sample::Form {
             coord: crate::sample::Coord::Varying,
             // bias slot 13 with the bias (and h) uniforms loaded [meas fin_a, fin_rgb, captex2]; other layouts: not captured
             lod: crate::sample::Lod::Bias { slot: 13 },
-            use_: if id_shape || aaaa_shape {
+            use_: if id_shape {
                 crate::sample::Use::Output
             } else {
                 crate::sample::Use::MulUniform
@@ -810,7 +815,6 @@ pub fn single_sample_program(f: &Func) -> Option<Result<SinglePixel, Error>> {
             SingleOut::MulHalf(..) if s.channels == 0x8 => (fin_a_program(&s)?, 4),
             SingleOut::MulHalf(..) if s.channels == 0x1 => (fin_rrr_program(&s)?, 4),
             SingleOut::MulHalf(..) => (fin_rgb_program(&s)?, 4),
-            _ if s.channels == 0x8 => (fin_aaaa_program(&s)?, 2),
             _ => (fin_id_program(&s)?, 2),
         };
         // the second block word: h widened, or (no h) the bias again so the block keeps fin's 2-word shape
@@ -1634,38 +1638,6 @@ pub fn fin_id_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
     Ok(w)
 }
 
-/// x_aaaa (out = s.aaaa) groups after the sample group: (constant bits, C, D) [meas captex2 x_aaaa only; the 0x28
-/// consumer and these move forms are seen in this one program; C = 1/0 here does not follow the channel-register
-/// reading of the other runs (meaning UNKNOWN), so the program is emitted whole for this shape only].
-pub const AAAA_SAMPLE_W1: u32 = 0xc040_0d28;
-pub const AAAA_GROUPS: [(&[u32], u32, u32); 4] = [
-    (&[0x0002_8e03, 0x0000_0808, 0x8000_9e00], 1, 1),
-    (&[0x0002_8e03, 0x0040_0818, 0x8000_0500], 0, 1),
-    (&[0x8402_8e0b], 1, 0),
-    (&[0x0082_8e03, 0x0040_0a08, 0x8000_0500], 1, 1),
-];
-
-/// The per-pixel program of the x_aaaa shape (bias slot 13): start, the full sample group with consumer 0x28, the 4
-/// groups of AAAA_GROUPS, then `800101dc`, the write word (form 8002006a, the captured 8013686a), end.
-pub fn fin_aaaa_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
-    if s.channels != 0x8 || s.outs != [SingleOut::Chan(3); 4] || s.form.use_ != crate::sample::Use::Output {
-        return Err(unsup("x_aaaa program: not the s.aaaa shape"));
-    }
-    let sg = crate::sample::encode(&s.form).map_err(unsup)?;
-    if sg.words != [0x3008_303e, 0xc040_0d08] {
-        return Err(unsup("x_aaaa program: sample form other than the captured bias slot 13"));
-    }
-    let mut w = vec![SAMPLE_START, sg.words[0], AAAA_SAMPLE_W1];
-    for (k, c, d) in AAAA_GROUPS {
-        let mut g = k.to_vec();
-        crate::varying::put(&mut g, &FC, c, "C")?;
-        crate::varying::put(&mut g, &FD, d, "D (output half)")?;
-        w.extend(g);
-    }
-    w.extend([0x8001_01dc, write_word_allowed(0x8012_6c6a)?, 0x8000_031c]);
-    Ok(w)
-}
-
 #[cfg(test)]
 mod fin_tests {
     use super::*;
@@ -1829,19 +1801,6 @@ mod fin_tests {
         let mut t = s.clone();
         t.outs = [c(2), c(1), c(0), c(3)];
         assert!(fin_id_program(&t).is_err());
-    }
-
-    #[test]
-    fn x_aaaa_matches_capture() {
-        let s = SingleSample {
-            form: form(crate::sample::Use::Output),
-            channels: 0x8,
-            outs: [SingleOut::Chan(3); 4],
-        };
-        same_x(&fin_aaaa_program(&s).unwrap(), "x_aaaa");
-        let mut t = s.clone();
-        t.form.lod = crate::sample::Lod::Bias { slot: 1 };
-        assert!(fin_aaaa_program(&t).is_err());
     }
 
 }

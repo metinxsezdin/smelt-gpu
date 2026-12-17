@@ -414,3 +414,5 @@ against captex2. Refused: (h*s.abg, s.r) (write form 8202006a in one vendor prog
 run first); (h*s.rgb, other alpha) (no capture). Census run1: compiles 25,329 -> 25,971; drawable 24,386 -> 24,954
 binds (6 -> 11 states); sampling first refusal 27,351 -> 26,709. Next: own phone runs of x_rrr / x_id / x_aaaa, and
 of x_bgra to admit write form 8202006a.
+
+2026-12-18: s.aaaa removed from isel (single-capture templates), refused until decoded from a sweep.
