@@ -41,3 +41,13 @@ fn refusals_and_allocation() {
     assert_eq!(a.image().unwrap(), (0x1002, 0xf0_0001_0020));
     assert_eq!(a.sampler().unwrap(), (0x0400_0ffe, 0xf0_4000_ffe0));
 }
+
+#[test]
+fn guest_images() {
+    // the own_img entry of the phone runs: 4x4 RGBA8, 16-byte rows, at 0x8000371000
+    let e = guest_linear_image(0x80_0037_1000, 0x1000, 0, 4, 4, Format::Rgba8, "rgba", 16, 1).unwrap();
+    assert_eq!(e[..4], [0x1806_029c, 0xc00, 0x37_1000, 0x4000_c080]);
+    assert!(guest_linear_image(0x80_0037_1000, 0x1000, 0, 64, 64, Format::Rgba8, "rgba", 256, 1).is_err()); // too big
+    assert!(guest_linear_image(0x80_0037_1000, 0x1000, 0, 4, 4, Format::Rgba8, "rgba", 16, 3).is_err()); // mips
+    assert!(guest_linear_image(0x80_0037_1000, 0x1000, 0, 4, 4, Format::Astc4x4, "rgba", 16, 1).is_err());
+}

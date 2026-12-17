@@ -699,3 +699,28 @@ twice without the clean): the cause of o3/p1 was the CPU-cached, uncleaned textu
 the change of outcome, not by a direct look at the stale lines. Our image entry, our sampler entry (address mode field
 changes the picture as computed) and premultiplied blending of our own texels work without the vendor libraries.
 TA fences are ~1 ms now (14 us in o1/o2): within the limits, cause not known [open].
+
+### 13.13 Textures in the Rust driver; guest memory; what the M0 apps use (2026-12-17)
+
+- `smelt-kmd::TextureStateHeap`: 6.31 reservation, two 0x1833 PMRs, 6.33 at pages 0x3ffff and 0 (rawtex order); every
+  `write` cleans the whole page with 13.1 op 1, so no caller can forget it (o3/p1 cause, 13.12). No 6.34/6.32: the
+  reservation, PMRs and heap 12 stay to the disconnect (MemContext keeps heap 12 and the context). Test: tests/texheap.rs.
+- `smelt-cmd::texstate`: image and sampler builders (texstate.py rules), formats by name (rgba8 bgra8 r8 rgba16f r32f
+  astc; others refused with their name), optimal >= 8x8 refused (form not decoded), allocator (images from 0x1002,
+  samplers down from 0x04000ffe). tests/texstate.rs: **66 image and 70 sampler entries of cap6/cap9/cap9base equal word
+  for word** (fixture `texstate.py texfix`, SMELT_TEXFIX, scratchpad only). cap4 has no app config lines usable by the
+  fixture and is not in it (its entries are covered by check6 in texstate.py).
+- Guest memory: `guest_linear_image` = a wrapped memfd (22.0, flags 0x1833, MEMSHARE-NOTES 6) as a linear sampled
+  image. Limits: page-aligned whole-page wrap; pitch a multiple of the texel size, >= one row, <= 2^18 texels; image
+  inside the range; one level; uncompressed. CPU writes need 13.1 op 1 afterwards.
+- rawtex `--guest VA`: the prepared texture buffer becomes a memfd, wrapped and mapped at the same VA (image entry
+  unchanged). Dry loads pass; phone runs g1-g3 not made (PHONE-RUNS).
+- M0 census (~/idroid-m0/run1, counts only): formats RGBA16F 6892, BGRA8 3187, R16F 1720, R8 795, R32F 563, RG16F 450,
+  RGBA8 433, A8 335, RG32F 215, RG8 192, D32S8 169, R8Uint 135, ASTC_4x4 43, three unknown codes. Covered by our
+  rules: RGBA16F, BGRA8, R8, R32F, RGBA8 (about 79 % of textures); not captured: R16F, RG16F, A8, RG32F, RG8, R8Uint,
+  D32S8. Samplers: 24 distinct, no mip filter, anisotropy 1, 4 unnormalised, address repeat 16 / clamp 8 - all inside
+  the sampler rule. Mipmaps nearly absent (7 mipmap generations); 4835 buffer-backed (linear) textures plus
+  newLinearTexture. The census has no texture types, mip counts or per-draw bindings.
+- So: linear single-level textures wrap directly. Mipmapped textures: wrap level 0 only, or copy into a GPU-owned
+  optimal image (not built). ASTC (43, linear form not captured): must be copied/kept as an optimal image, or decoded
+  on the CPU to RGBA8 - low priority.

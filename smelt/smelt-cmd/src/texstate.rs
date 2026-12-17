@@ -109,3 +109,21 @@ impl Allocator {
         let i = self.next_sampler; self.next_sampler -= 1; Ok((i, STATE_BASE + 16 * i as u64))
     }
 }
+
+/// A linear sampled image whose texels are guest memory: a MAP_SHARED memfd range wrapped with 22.0
+/// (`smelt_kmd::MemContext::wrap_host`, flags 0x1833) and mapped at `buf_va` (`buf_size` bytes). Only linear
+/// single-level uncompressed images can be wrapped: the guest writes rows of `pitch` bytes and the texture unit
+/// reads them as they are. Limits: the wrap is whole 4 KiB pages at a page-aligned host address (wrap_host);
+/// pitch a multiple of the texel size, at least one row, at most MAX_ROW_TEXELS texels; the image (offset +
+/// pitch * (h - 1) + w * bpp) must lie inside the wrapped range. Mipmapped images (several levels) and ASTC are
+/// refused: the linear form holds one level, compressed linear was never captured. After every CPU write the caller
+/// cleans the range (13.1 op 1, `Buffer::cache_op`), as the GPU is not IO-coherent here (MEMSHARE-NOTES 6).
+pub fn guest_linear_image(buf_va: u64, buf_size: u64, offset: u64, w: u32, h: u32, f: Format, swz: &str, pitch: u32,
+                          levels: u32) -> Result<[u32; 8], String> {
+    if levels != 1 { return Err(format!("{levels} mip levels: a wrapped linear image holds one")); }
+    let bpp = f.bpp().ok_or("compressed (ASTC) images cannot be wrapped linear")? as u64;
+    if buf_va & 0xfff != 0 || buf_size & 0xfff != 0 { return Err("wrapped range not whole pages".into()); }
+    let end = offset + pitch as u64 * (h as u64 - 1) + w as u64 * bpp;
+    if end > buf_size { return Err(format!("image ends at {end:#x}, wrapped range is {buf_size:#x}")); }
+    sampled_image(w, h, buf_va + offset, f, swz, Some(pitch))
+}

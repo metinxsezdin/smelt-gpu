@@ -12,7 +12,10 @@
 //    reservation, its two PMRs, heap 12 and the memory context are left to the disconnect (no guessed 6.34/6.32 packets).
 //    Skipped only after a hang.
 //
-//   rawtex [--dry] --connect | --alloc | --kick [--set FILE] [--expect ABGR] [--tol N]
+//   rawtex [--dry] --connect | --alloc | --kick [--set FILE] [--guest VA] [--expect ABGR] [--tol N]
+//   --guest VA   the prepared buffer at VA (the texture's memory) is guest memory: a MAP_SHARED memfd of this process,
+//                filled from tri_va.bin, wrapped with 22.0 PHYSMEMWRAPEXTMEM (flags 0x1833, as memprobe wrap-fill) and mapped
+//                with 6.16 at the same VA, so the image entry is unchanged. Cleaned (13.1 op 1) after the fill and --set.
 //   --set FILE   "ADDR N OLD1..OLDN NEW1..NEWN" (hex) in any CPU-mapped buffer (prepared or texture-state page); every OLD
 //                word is checked before anything is written. Our own words (image/sampler entries, coordinates) go here.
 //   --expect W   pixel word inside covered() (rawtri's triangle); others must be the clear word 0xff400000. --tol: per byte.
@@ -60,6 +63,8 @@ struct in_hdetail { uint64_t name; uint32_t cfg, idx, namesz; } P;
 struct out_hdetail { uint64_t base, len, reserved, name; uint32_t err, mgr_flags, log2page, log2imp, vmra; } P;
 struct in_heap { uint64_t ctx; uint32_t cfg, idx; } P;
 struct out_handle { uint64_t h; uint32_t err; } P;
+struct in_wrap { uint64_t cpu_va, flags, size; } P; // 22.0 (24 in; out handle, error = 12)
+_Static_assert(sizeof(struct in_wrap) == 24, "22.0");
 struct in_handle { uint64_t h; } P;
 struct in_alloc { uint64_t flags, size, maptable, annot; uint32_t annot_len, log2page, nphys, nvirt, pdump, pid; } P;
 struct out_alloc { uint64_t out_flags, pmr; uint32_t err; } P;
@@ -171,11 +176,30 @@ static struct buf pm_st[3] = {{0xfa00003000, 0x1000, 0x4004103, "PMRenderStateBu
   {0xfa00009000, 0x1000, 0x4004103, "PMRenderStateBuffer", 0, 0, 0}};
 static const uint64_t tail_ptr[3] = {0x8000020400, 0x8000020b00, 0x8000020e00}; // CAPTURE: 130.11 tail pointer arrays (1 entry each)
 static struct buf prep[40]; static int nprep;
+static uint64_t guest_va; static int guest_fd = -1; // --guest
 
 static uint64_t heap_of(uint64_t va) { int b = 0; for (int i = 0; i < 16; i++) if (heap_base[i] <= va && heap_base[i] >= heap_base[b]) b = i; return heaps[b]; }
 static int alloc_buf(struct buf *b) {
   uint32_t maptable[1] = {0}, nvirt = b == &spill ? 0x240 : 1;
   const char *ann = b->name[0] ? b->name : "PMR sub-allocated";
+  if (guest_va && b->va == guest_va) { // --guest: memfd mapping wrapped with 22.0, then 6.16 as below
+    if (dry) b->cpu = calloc(1, b->size); else {
+      guest_fd = (int)syscall(279 /* memfd_create, arm64 */, "rawtex-guest", 1u /* MFD_CLOEXEC */);
+      if (guest_fd < 0 || ftruncate(guest_fd, (off_t)b->size)) return fail("memfd", (uint32_t)errno);
+      b->cpu = mmap(0, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, guest_fd, 0);
+      if (b->cpu == MAP_FAILED) { b->cpu = 0; return fail("mmap memfd", (uint32_t)errno); }
+    }
+    if (!b->cpu) return fail("guest buffer", 0);
+    b->flags = 0x1833;
+    struct in_wrap iw = {(uint64_t)(uintptr_t)b->cpu, b->flags, b->size}; struct out_handle ow = {0};
+    if (br("PHYSMEMWRAPEXTMEM", 22, 0, &iw, sizeof iw, &ow, sizeof ow, 8)) return -1;
+    b->pmr = ow.h;
+    struct in_map im = {b->va, b->flags & 0x7fffbfffull, b->size, heap_of(b->va), b->pmr}; struct out_handle oh = {0};
+    if (br("DEVMEMINTRESERVERANGEANDMAPPMR", 6, 16, &im, sizeof im, &oh, sizeof oh, 8)) return -1;
+    b->res = oh.h;
+    printf("LOG guest 0x%llx size 0x%llx memfd %d cpu %p wrapped pmr 0x%llx\n", (unsigned long long)b->va, (unsigned long long)b->size, guest_fd, b->cpu, (unsigned long long)b->pmr);
+    return 0;
+  }
   struct in_alloc ia = {b->flags, b->size, (uint64_t)(uintptr_t)maptable, (uint64_t)(uintptr_t)ann, (uint32_t)strlen(ann) + 1, 12, 1, nvirt, 0, (uint32_t)getpid()};
   struct out_alloc oa = {0};
   if (br("PHYSMEMNEWRAMBACKEDPMR", 6, 8, &ia, sizeof ia, &oa, sizeof oa, 16)) return -1;
@@ -313,7 +337,9 @@ static int do_alloc(void) {
     __sync_synchronize();
     for (uint64_t k = 0; k < prep[i].size / 4; k++) if (d[k] != src[k]) return fail("readback of prepared buffer", (uint32_t)i);
     free(src);
+    if (guest_va == prep[i].va && cacheop("guest texture after fill", prep[i].cpu, prep[i].pmr, prep[i].size, 1)) return -1;
   }
+  if (guest_va) { int g = 0; for (int i = 0; i < nprep; i++) g += prep[i].va == guest_va; if (g != 1) return fail("--guest VA is not a prepared buffer", 0); }
   struct in_fbsc fb = {1, ctx}; struct out_err oe = {0};
   if (br("DEVMEMINVALIDATEFBSCTABLE", 6, 21, &fb, sizeof fb, &oe, sizeof oe, 0)) return -1;
   for (int i = 0; i < nprep; i++) printf("LOG prep 0x%llx size 0x%llx flags 0x%llx cpu-cache %llu pmr 0x%llx\n", (unsigned long long)prep[i].va,
@@ -428,6 +454,7 @@ static int apply_set(void) {
     rec[j].p[i] = rec[j].new_[i]; printf("SET 0x%llx 0x%08x -> 0x%08x\n", (unsigned long long)(rec[j].va + 4 * i), rec[j].old[i], rec[j].new_[i]); }
   __sync_synchronize();
   for (int j = 0; j < nrec; j++) for (uint32_t i = 0; i < rec[j].n; i++) if (rec[j].p[i] != rec[j].new_[i]) return fail("set readback, record", (uint32_t)j);
+  for (int i = 0; i < nprep; i++) if (prep[i].va == guest_va && cacheop("guest texture after --set", prep[i].cpu, prep[i].pmr, prep[i].size, 1)) return -1;
   for (int i = 0; i < 2; i++) if (tsp[i].cpu && cacheop("texture-state page after --set", tsp[i].cpu, tsp[i].pmr, 0x1000, 1)) return -1;
   printf("ok set: %d records\n", nrec); return 0;
 }
@@ -505,6 +532,7 @@ static void cleanup(void) {
   for (int i = 0; i < 2; i++) if (tsp[i].cpu) { if (dry) free(tsp[i].cpu); else munmap(tsp[i].cpu, 0x1000); tsp[i].cpu = 0; }
   for (int i = nprep - 1; i >= 0; i--) if (prep[i].pmr) cu_buf(&prep[i]);
   cu_buf(&spill);
+  if (guest_fd >= 0) { close(guest_fd); guest_fd = -1; }
   for (int i = NHIDDEN - 1; i >= 0; i--) cu_buf(&hidden[i]);
   for (int i = 15; i >= 0; i--) if (i != 12) cu("DEVMEMINTHEAPDESTROY", 6, 12, heaps[i]);
   if (fd >= 0 || dry) { uint32_t dummy = 0; struct out_err o = {0}; int r = br("DISCONNECT", 1, 1, &dummy, 0, &o, sizeof o, 0);
@@ -525,6 +553,7 @@ int main(int argc, char **argv) {
   for (int i = 0; i < argc; i++) {
     if (i && i + 1 < argc && !strcmp(argv[i], "--set")) { set_file = argv[++i]; continue; }
     if (i && i + 1 < argc && !strcmp(argv[i], "--expect")) { char *e; expect = (uint32_t)strtoul(argv[++i], &e, 16); if (*e) return 2; has_expect = 1; continue; }
+    if (i && i + 1 < argc && !strcmp(argv[i], "--guest")) { char *e; guest_va = strtoull(argv[++i], &e, 16); if (*e || !guest_va || guest_va & 0xfff) return 2; continue; }
     if (i && i + 1 < argc && !strcmp(argv[i], "--tol")) { tol = (uint32_t)atoi(argv[++i]); if (tol > 8) return 2; continue; }
     if (ac == 7) return 2;
     av[ac++] = argv[i];
@@ -532,7 +561,7 @@ int main(int argc, char **argv) {
   av[ac] = 0; argv = av; argc = ac;
   if (argc >= 3 && !strcmp(argv[1], "--dry")) { dry = 1; argv++; argc--; }
   int stage = argc != 2 ? 0 : !strcmp(argv[1], "--connect") ? 1 : !strcmp(argv[1], "--alloc") ? 2 : !strcmp(argv[1], "--kick") ? 4 : 0;
-  if (!stage || ((set_file || has_expect) && stage != 4)) {
+  if (!stage || ((set_file || has_expect || guest_va) && stage != 4)) {
     fprintf(stderr, "usage: rawtex [--dry] --connect | --alloc | --kick [--set FILE] [--expect ABGR_HEX] [--tol N]\n"); return 2; }
   setvbuf(stdout, 0, _IOLBF, 0);
   if (stage >= 4 && load_cmd()) return 1;
