@@ -83,6 +83,16 @@ pub fn build(base: &Snapshot, ops: &Operands) -> Result<Snapshot, String> {
     for (off, v) in [(0x54, o.render_off), (0x1d0, o.bg_off), (0x1e8, o.eot_off)] {
         d3[off / 4] = v;
     }
+    // DOUTU second word of the fragment block: layout_prog writes 2 (cap19: the fragment program writes the
+    // outputs); a per-draw program that only writes shared registers (blurBL 0xe000249900) has 0 [meas blurBL]
+    if ops.prog.frag_doutu {
+        let fs = PDS + o.state0.1 as u64;
+        let u = ((ops.pipe.usc_frag - smelt_cmd::draws::USC) >> 2) as u32;
+        let blk = rd(&s, fs, 16).ok_or("fragment block")?;
+        let i = blk.iter().position(|&w| w == u).ok_or("DOUTU word not in the fragment block")?;
+        let hi = rd(base, fs + 4 * i as u64 + 4, 1).ok_or("base DOUTU")?[0];
+        put(&mut s, fs + 4 * i as u64 + 4, &[hi], "DOUTU second word (from the base: program kind)")?;
+    }
     Ok(s)
 }
 
@@ -150,7 +160,17 @@ fn main() -> Result<(), String> {
     let (base, out) = (Path::new(&a[1]), Path::new(&a[2]));
     let fill = a.iter().position(|x| x == "--fill").map(|i| Path::new(&a[i + 1]));
     let snap = Snapshot::load_tri(base)?;
-    let ops = operands_from(&|va, n| rd(&snap, va, n), STREAM)?;
+    let mut ops = operands_from(&|va, n| rd(&snap, va, n), STREAM)?;
+    // --lit K WORDS: our own literal block K (comma-separated hex, same length as the captured one)
+    let hexs = |t: &str| t.split(',').map(|x| u32::from_str_radix(x, 16).map_err(|e| e.to_string())).collect::<Result<Vec<u32>, String>>();
+    if let Some(i) = a.iter().position(|x| x == "--lit") {
+        let k: usize = a[i + 1].parse().map_err(|_| "--lit K")?;
+        let w = hexs(&a[i + 2])?;
+        if w.len() != ops.prog.lits[k].len() {
+            return Err(format!("--lit {k}: {} words, the captured block has {}", w.len(), ops.prog.lits[k].len()));
+        }
+        ops.prog.lits[k] = w;
+    }
     eprintln!("operands: {:x?}\n{:x?}\nconsts {:x} pds_data {:x}", ops.pipe, ops.prog, ops.programs.consts, ops.programs.pds_data);
     let s = build(&snap, &ops)?;
     let mut n = 0;
@@ -174,6 +194,13 @@ fn main() -> Result<(), String> {
     let mut s = s;
     for l in finish(&mut s, fill)? {
         println!("{l}");
+    }
+    // --mem VA WORDS: our own words in a prepared buffer (uniform buffer contents), after the comparison
+    if let Some(i) = a.iter().position(|x| x == "--mem") {
+        let va = u64::from_str_radix(a[i + 1].trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
+        let w = hexs(&a[i + 2])?;
+        put(&mut s, va, &w, "--mem")?;
+        println!("MEM {va:#x} {}", w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "));
     }
     write(&s, out)
 }
