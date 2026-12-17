@@ -35,6 +35,13 @@ These are counts on a recording, not pictures. Definitions, command and ranked b
 - **Commit and push your work yourself** to `main` of this repository (`metinxsezdin/smelt-gpu`), without asking each time (the user's wish).
   Small commits by path, after the tests; `git pull --ff-only` first. Look at `git diff` before each commit: no vendor programs, captures,
   iOS recordings or keys. No force push or history rewrite, and do not make the repository public, without asking.
+- **Use as little of the user's quota as possible** (the user's wish; this replaces any older note about always working in parallel):
+  - One task at a time, in the order of section 6. No parallel agents unless the user asks.
+  - Read only the section you need: search with `grep -n`, then read those lines. Do not read `HISTORY.md`, `PHONE-RUNS.md` or whole notes files
+    from start to end. Never print captures, logs or full test output; filter to the lines that matter.
+  - Run only the tests of the part you changed; all suites once before a push that touches code.
+  - Do not repeat analysis whose result is in the notes. Write new results there, short, so nobody has to redo them.
+  - Short answers to the user. If two attempts at a problem fail, stop and ask instead of trying on.
 - Ask before any change to iDroid. Its tree `/Users/ecemnurerdem/idroid-build/iDroid` is read only for this work.
 
 ## 3. Where things are
