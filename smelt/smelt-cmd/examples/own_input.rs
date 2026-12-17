@@ -36,16 +36,42 @@ pub fn build(base: &Snapshot, ops: &Operands) -> Result<Snapshot, String> {
     p.clear = d.clear;
     d.programs.pds_heap = PDS;
     // Allocator positions a sampled texture moves (inputs here, from the base; not modelled by Layout::vendor):
-    // constants (the shared block's push DMA), state record (TA +0x18), image (target image state word 2).
+    // constants (the shared block's push DMA), state record (TA +0x18), SPM buffer (SPM texture state word 2).
     d.layout.consts = p.consts;
     let ta = &base.parts["TA"];
     d.layout.state_record = ta[0x18 / 4] as u64 | ((ta[0x1c / 4] & 0xff) as u64) << 32; // hi 0x20080: bits 32-39 in the low byte
-    d.layout.image = 0x80_0000_0000 | rd(base, 0xf0_4001_1008, 1).ok_or("no target image state")?[0] as u64;
-    let (b, o) = passes::blur_pass(&d, &smelt_cmd::fixed::geom_ctx_input(), sync, d.clear, &[ops.draw.clone()], &[ops.ext.clone()],
+    d.layout.spm = 0x80_0000_0000 | rd(base, 0xf0_4001_0028, 1).ok_or("no SPM texture state")?[0] as u64;
+    p.eot_word = 0x0400_3100; // [meas lod13, blur1: every textured capture; rawtri 0x04001100]
+    let (b, _) = passes::blur_pass(&d, &smelt_cmd::fixed::geom_ctx_input(), sync, d.clear, &[ops.draw.clone()], &[ops.ext.clone()],
         &[ops.pipe], &p, 0, &[Some(ops.prog.clone())], None).map_err(|e| e.to_string())?;
+    // Single target: pass_draws cuts the render / background / end-of-tile blocks for build_with_pass, which then
+    // takes the plain build path and does not write them; layout_prog's own blocks are the right ones [meas blur1].
+    let o = smelt_cmd::draws::layout_prog(&[ops.draw.clone()], &[ops.ext.clone()], &[ops.pipe], &p, &[Some(ops.prog.clone())]);
+    // Of the single-target build keep the commands and the image / texture states. Its constants block, VDM stream
+    // and PDS data patches belong to rawtri's one-triangle layout (layout_prog replaces them); its TDM stream, TDM PDS
+    // data and copy source state are for the copy rawtex does not send.
+    let keep = |n: &str| n.contains("image state") && !n.contains("copy source") || n.contains("texture state");
+    let consts_blk = b.mem.iter().find(|m| m.va == d.layout.consts).ok_or("no constants block")?.block.words.clone();
+    let mut b = b;
+    b.mem.retain(|m| keep(m.block.name));
+    // textured runs: the colour target's image state sits at 0xf040031000 (0xf040011000 holds a 4x4 state of the
+    // sampled image, not modelled: the base's stays) [meas blur1]
+    for m in b.mem.iter_mut().filter(|m| m.block.name == "colour target image state") {
+        m.va = 0xf0_4003_1000;
+    }
+    // USC size bit (rawtri linear form 0x80004400; textured captures 0x80004420, mkrawtex LINEAR): the base's stays
+    b.bits.clear();
     s.apply(&b)?;
     // rawtex sends no TDM copy (linear target read directly): the base's TDM part (zero) stays
     s.parts.insert("TDM", base.parts["TDM"].clone());
+    // draw 0's full state (build.rs consts +0x110, 23 words) at layout_prog's place, with our fragment data offset
+    // and the vertex output count (word 15 bits 24-31, [meas lod13: 6 outputs 0x06010000, rawtri 4 0x04010000])
+    let mut st = consts_blk[0x110 / 4..0x110 / 4 + 23].to_vec();
+    st[4] = o.state0.1;
+    st[5] |= 0x8000_0000; // [meas lod13, blur1: set in every textured capture, clear in rawtri; meaning open]
+    st[16] = 2; // [meas lod13, blur1: 2 in every textured capture, 0 in rawtri; meaning open]
+    st[15] = st[15] & 0x00ff_ffff | ops.prog.vs_outputs << 24;
+    put(&mut s, o.state0.0, &st, "draw 0 full state")?;
     // fixed program blocks (fixed::all_blocks, PDS page 0): not in a mkk03 base; the base's own code stays
     for (a, w) in &o.objects {
         put(&mut s, *a, w, "draws object")?;
@@ -86,7 +112,7 @@ fn main() -> Result<(), String> {
     let (base, out) = (Path::new(&a[1]), Path::new(&a[2]));
     let snap = Snapshot::load_tri(base)?;
     let ops = operands_from(&|va, n| rd(&snap, va, n), STREAM)?;
-    eprintln!("operands: {:x?}", ops.pipe);
+    eprintln!("operands: {:x?}\n{:x?}\nconsts {:x} pds_data {:x}", ops.pipe, ops.prog, ops.programs.consts, ops.programs.pds_data);
     let s = build(&snap, &ops)?;
     let mut n = 0;
     for (name, _) in PARTS {

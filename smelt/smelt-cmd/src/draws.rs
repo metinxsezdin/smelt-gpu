@@ -89,6 +89,9 @@ pub struct DrawsOut {
     pub term: u64,
     /// State record (0x8000020d80) words 0 and 2.
     pub state_record: [u32; 2],
+    /// Draw 0's full state: (address, fragment PDS data offset). Its words come from build.rs `consts` (the
+    /// constants block's +0x110 state), moved here when literals push it later (layout_prog).
+    pub state0: (u64, u32),
 }
 
 pub const GEN: u64 = 0x80_0000_0000;
@@ -433,6 +436,9 @@ pub fn layout_prog(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
         };
         let sh_off = add(&sh, r4(sh.len()), &mut area);
         let st = after;
+        if k == 0 {
+            o.state0 = (st, fs_off);
+        }
         let newpipe = prev.is_some_and(|q| q != pi);
         let blendch = prev.is_some_and(|q| q.blend != pi.blend);
         let header = if k == 0 {
