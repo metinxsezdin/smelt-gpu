@@ -88,3 +88,51 @@ The core can take these as new catalogue rows (`Kind::Temp` sources with a regis
 - `isel::select_fragment` can call `general::compile(f, &Target::Fragment { ao, literal_base: ao + 4, max_words })` first, and fall back to the old path on refusal. b01's half sharing is the one shape the core does not yet do.
 - `vertex.rs`: take `Program.vertex_outputs` (`Temp { group, t }`) and put each group just before its output group (bits 16-17 = t + 1).
 - Kernel shell (isel::select_shell_kernel / ccown.py): `Target::Kernel { outputs: [(store offset, reg)] }`, with the loaded words in R1-R8.
+
+## Vertex temporaries: values kept for later groups, without forwarding (2026-12-17, offline, existing captures only)
+**Rule** (bit n = bit n%32 of word n/32). D = bit 4 + 2·bit 16 + 4·bit 24.
+
+Writers:
+- **Bits 8 + 18:** the result goes to internal register I[D]. Only I0 and I1 are seen. The value survives until it is overwritten; reads were seen up to 16 groups later (cap13 a_tmp).
+- **Bit 24 without bit 23:** the result goes to attribute register R[D]. Only R4 and R5 are seen, and only when the attribute in that register is dead.
+- **Bit 23:** the result goes to output temp T[bit 41][D]. The output group then reads register D with bits 16-17 = bit 41 + 1 (518 of 518 output reads).
+- Bit 47 negates the product.
+
+Readers:
+- **I[n]:** A with bit 30, B with bit 34, or C with bits 35/36.
+- **R4/R5:** A with bit 11, or the plain C field.
+
+"Forwarding" (TARGET4 8.1) turns out to be this I file. It is not a path to the next group only.
+
+**Evidence.** An emulator (SP/fwd/emu6.py) runs the rule and compares against the GLSL values:
+- every component containing a nested product: **fit 20/20** (cap8 b/n/x), **held out 40/40** (cap8 m, cap13 a_aff/a_affl/h_s32/h_s32b, and others);
+- **one blind miss** (cap8 xb_add0 w). The cause is the C bank: C field 5 was read as R5 where the GLSL needs a shared register. This is not the temporaries rule.
+
+**Open:**
+- whether the word-2 copy file (bit 67, select bits 73/76) is separate from I;
+- the C bank (S vs R vs constant) in general;
+- the one-word compact form;
+- writers with bit 8 and no bit 18;
+- I2/I3 and R6/R7, never seen.
+
+**In the catalogue** (proof HeldOut; templates are single cap8 x_t3/x_t4 groups):
+- `vert.w_mul_SR_I`: mul S*R into I0/I1.
+- `vert.w_mul_SR_R`: mul S*R into R4/R5.
+- `vert.x_add_RI_T`, `vert.x_add_IR_T`, `vert.x_mul_RI_T`: groups that read I0/I1 next to R4/R5 and write T, with the template's t and D.
+- Existing I1 templates read a value kept in R4/R5 through their R slots.
+- T destinations now carry t and D (`VertexOut::Temp { group, t, reg }`). vertex.rs's output group must read source register `reg` of file `t`.
+
+**Selection:**
+- A value used by later groups must be one mul S*R of leaves. It is kept first in a free R4/R5 (an attribute register no input of the function uses), otherwise in I0/I1, and freed after its last use.
+- Everything else is refused by name: a kept value computed from another kept value, other writer ops, I2+, R6+.
+
+**Result:** of 3000 random 2-output vertex programs, 289 compile, 191 of them keep a value. 4624 values equal the IR interpreter; the group interpreter models the I file and the R writes.
+
+## Contraction limited (2026-12-17)
+a48954cef083cbd35 showed two cases where `fmul(x, ±2^n) + y` → fma is not exact: overflow with |k| > 1, and a subnormal product with a small addend.
+
+New rule: contract only when **|k| ≤ 1 and the addend is a constant with |c| ≥ 2^-100**. Under that rule:
+- a normal product is exact, so one rounding equals two;
+- a subnormal product is below 1/8 ulp of c, so both forms give c.
+
+Everything else stays unfused and is refused when no form exists. t_unfused (x·0.5 + 0.25) still compiles. The test checks that x·2 + y and x·0.5 + y are refused.
