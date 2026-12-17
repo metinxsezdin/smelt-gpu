@@ -191,13 +191,18 @@ CANON_WRITE = {
                                                          # and HM1 hm_own/hm_job (compiled word list ends 0000029c 80040000 8012686a)
     0xf40200aa: (0xf4b234aa, 'own run passed', 1),      # q6/q7/g3 (TEXTURE-NOTES 12.4/13.6)
     0x800000aa: (0x800076aa, 'vendor word seen in N programs', 2),
-    0xf402006a: (0xf4b2286a, 'single program', 1),      # capbl bl3_vary_pm only; refused
+    0xf402006a: (0xf4b22c6a, 'vendor word seen in N programs', 2),  # ALU colour: capbl2 pc1, pc3
+}
+# colour straight from the iterator (after 0000029c 80040000): the vendor clears bit 10 (8012686a, f4b2286a)
+ITER_WRITE = {
+    0x8002006a: (0x8012686a, 'own run passed', 19),     # HM1 own runs; bl3_vary_nb
+    0xf402006a: (0xf4b2286a, 'vendor word seen in N programs', 2),  # bl3_vary_pm, capbl2 pc2
 }
 
 
-def canonical_write(form):
+def canonical_write(form, iterator=False):
     form &= ~WWORD_OPEN & 0xffffffff
-    e = CANON_WRITE.get(form)
+    e = (ITER_WRITE if iterator and form in ITER_WRITE else CANON_WRITE).get(form)
     if not e or (e[1] != 'own run passed' and e[2] < 2):
         raise ValueError('write form %08x: %s; refused' % (form, e[1] if e else 'not in table'))
     return e[0]

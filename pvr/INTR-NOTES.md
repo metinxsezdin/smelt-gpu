@@ -224,3 +224,8 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   - Other ends are mixed (56 present, 410 absent).
   - Rule for now: emit the group only after an iterator-only colour, never after an ALU result. It is not part of the form and does not change the write word (bl3_nb/pm keep it with both 8012686a and f4b2286a). Its meaning (a wait for the iterator?) is a guess.
 - Batch capbl2 prepared, not run (SP/capbl2): 3 different programs with premultiplied over of a computed colour (v0*0.5, v0.bgra, v0.rgb*push.a), BGRA8, to lift f4b2286a from "single program". Predictions frozen (predict.txt sha256 b772a9cd...). optcheck ok 3/3, runcap --list ok, go.sh with --stop-on-fail.
+- capbl2 scored (ran 20:29, 3/3 pictures PASS; predict.txt sha256 b772a9cd... unchanged). The prediction "each ends in f4b2286a" held for 1 of 3 programs:
+  - pc2_swz (`o = v0.bgra`, colour straight from the iterator): ends `0000029c 80040000 f4b2286a`, as predicted.
+  - pc1_half (`v0 * 0.5`) and pc3_push (`v0.rgb * p.c.a`), both ALU results: end `f4b22c6a` with no 029c group. Failed prediction.
+  - The word is decided by where the colour comes from: an ALU result sets bit 10, an iterator-only colour clears it and adds the 029c group. This is the same split as 80126c6a (ALU: blurBL) / 8012686a (iterator: HM1, bl3_nb), so it holds in both forms.
+- Table now: f402006a is "vendor word seen in N programs", allowed. ALU colour f4b22c6a (N=2: pc1, pc3); iterator colour f4b2286a (N=2: bl3_vary_pm, pc2), via `canonical_write(form, iterator=True)`. No own run yet for f402006a.
