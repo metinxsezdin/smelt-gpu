@@ -186,6 +186,55 @@ const H1_HIGH: [u32; 3] = [0x0082_8e2f, 0x0040_0800, 0x8000_8400];
 const H1_LOW: [u32; 2] = [0x0082_8e2f, 0x8040_0a00];
 const C_BITS: [usize; 3] = [14, 21, 25];
 
+/// Vertex fmin / fmax group, A = shared register, C = attribute register, result to temp t [fit valu4 w_min, w_max,
+/// w_miny, w_minzc, w_minwc, w_minz, w_minw (2026-12-18)]. Template = FMA_T + the fragment min bits 13, 17, 44, 53
+/// (max: + 48, as ISA-FRAG / FLT-NOTES 5.2) + bit 43 (no B operand, as the fragment) + bit 2 (C is a register).
+/// A on A_BITS, C on C_BITS, temp on bit 41 (T1). Other operand kinds (both shared: v_minmax sets other bits) refused.
+const MINMAX_T: [u32; 2] = [0x0482_262f, 0x8060_1800];
+
+pub fn minmax_group(max: bool, a_shared: u8, c_reg: u8, temp: u8) -> Result<Vec<u32>, Error> {
+    if temp > 1 {
+        return Err(unsup("vertex ALU temp > 1: not decoded"));
+    }
+    let mut g = MINMAX_T.to_vec();
+    put_field(&mut g, &A_BITS, a_shared as u32)?;
+    put_field(&mut g, &C_BITS, c_reg as u32)?;
+    if max {
+        g[1] |= 1 << 16; // bit 48
+    }
+    g[1] |= (temp as u32) << 9; // bit 41
+    Ok(g)
+}
+
+/// valu4 w_min family program: position moved from R0..R3, a vec4 varying with one fmin/fmax component and the other
+/// components shared registers. Order [fit w_min, w_max, w_miny, w_minzc, w_minwc]: the R moves in descending slot
+/// order (last one + bit 21, as H1), the ALU group, the output group reading temp 0, then the shared-register moves in
+/// descending slot order; the output counter runs on. Used by tests only until the literal placement next to a uniform
+/// DMA (S6 in these captures) is decoded: `select_vertex` still refuses those programs.
+pub fn program_minmax(slots: &[Src], k: usize, alu: &[u32]) -> Result<Vec<u32>, Error> {
+    let r: Vec<usize> = (0..slots.len()).filter(|&i| i != k && matches!(slots[i], Src::R(_))).collect();
+    let s: Vec<usize> = (0..slots.len()).filter(|&i| i != k && matches!(slots[i], Src::S(_))).collect();
+    if r != [0, 1, 2, 3] || slots.len() != 8 || !(4..8).contains(&k) {
+        return Err(unsup("vertex min/max program other than position moved + one vec4 varying (valu4)"));
+    }
+    let mut w = vec![];
+    let mut n = 0u8;
+    for &i in r.iter().rev() {
+        w.push(group(i as u8, slots[i], n % 3 + 1, false)?);
+        n += 1;
+    }
+    *w.last_mut().unwrap() |= 1 << 21;
+    w.extend_from_slice(alu);
+    w.push(group(k as u8, Src::R(0), n % 3 + 1, false)? | 1 << 16);
+    n += 1;
+    for (j, &i) in s.iter().rev().enumerate() {
+        w.push(group(i as u8, slots[i], n % 3 + 1, j + 1 == s.len())?);
+        n += 1;
+    }
+    w.push(END);
+    Ok(w)
+}
+
 fn put_field(w: &mut [u32], bits: &[usize], v: u32) -> Result<(), Error> {
     if v >> bits.len() != 0 {
         return Err(Error::Encode(format!(
@@ -1367,4 +1416,29 @@ mod tests {
         }
     }
 
+    /// valu4 captures (2026-12-18), whole vertex programs byte for byte: fmin/fmax(pos.z = R2, u.a.y = S3) to v.k,
+    /// 0.25 (S6) elsewhere.
+    #[test]
+    fn valu4_minmax_programs() {
+        let head = [0x814475ba, 0x8144693a, 0x81445cba, 0x8164443a];
+        let cases: [(bool, usize, [u32; 4]); 5] = [
+            (false, 4, [0x81454a3a, 0x8140afba, 0x8140a73a, 0x8210aaba]),
+            (true, 4, [0x81454a3a, 0x8140afba, 0x8140a73a, 0x8210aaba]),
+            (false, 5, [0x81454aba, 0x8140afba, 0x8140a73a, 0x8210aa3a]),
+            (false, 6, [0x81454b3a, 0x8140afba, 0x8140a6ba, 0x8210aa3a]),
+            (false, 7, [0x81454bba, 0x8140af3a, 0x8140a6ba, 0x8210aa3a]),
+        ];
+        for (max, k, tail) in cases {
+            let g = minmax_group(max, 3, 2, 0).unwrap();
+            assert_eq!(g, [0x04a2366f, if max { 0x80611800 } else { 0x80601800 }]);
+            let mut slots: Vec<Src> = (0..4).map(Src::R).collect();
+            slots.extend([Src::S(6); 4]);
+            slots[k] = Src::R(0);
+            let mut want = head.to_vec();
+            want.extend(&g);
+            want.extend(tail);
+            want.push(END);
+            assert_eq!(program_minmax(&slots, k, &g).unwrap(), want, "k {k} max {max}");
+        }
+    }
 }

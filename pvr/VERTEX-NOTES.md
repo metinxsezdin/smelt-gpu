@@ -520,3 +520,19 @@ SP/tri SP/fragcap still 6/6 and 16/16; vbcheck cap3 + cap4 still 4/4 and 21/21.
   consumer of a temporary (add, min, mul), output component of min (x..w). Old 4 runs byte-identical (spv sha
   unchanged). pred.txt sha256 ac2e6806e5b04548d8bd098eae8b84319aa39e9417c641df99e8570593019117. Run command in
   $PVRSP/valu4/README.md (`sh $PVRSP/valu4/go.sh`). Not covered: fabs, cast, int ops (plane, 796 binds).
+
+## 2026-12-18: valu4 decoded (17/17 pictures PASS), fmin/fmax group in vertex.rs
+- Frozen predictions scored once: A1 PASS (uniform-only min/max are NOT hoisted, one group each, fragment op bits),
+  A2 FAIL (div = one fmul group; the reciprocal of the uniform is not in the vertex program, folded per draw),
+  A3/B3 PASS (only cond bits change: eq 48, gt 49, lt 44+48+49, = compute/fragment), B1 div FAIL, B2 FAIL (w_min,
+  w_minz, w_minw byte-identical: the one used uniform word goes to S3 whatever its component, = our own placement
+  rule), B4 partly, B5 PASS. Vendor folded nothing of pos.z (R2 read in every w_* run).
+- Shared with the fragment float form: min 13/17/44/53, max + 48, "no B" bit 43; A on 6,12,20,19,29, C on 14,21,25.
+  `vertex::minmax_group` (A shared, C attribute register, temp bit 41) and `program_minmax` reproduce w_min, w_max,
+  w_miny, w_minzc, w_minwc byte for byte (test `valu4_minmax_programs`). Not wired into `select_vertex`: every
+  captured shape also has literals next to a uniform DMA (literal at S6 / S10, not decoded), still refused.
+- Not implemented (one value or unexplained): fcmp + select operand fields, uniform-only form (bit 27 on temp
+  output groups), fma/fmul temp chains (tmin/tmul), div. Census unchanged by this: compiles 25,583, drawable 24,625,
+  vertex ALU refusals 25,812 binds.
+- $PVRSP/valu4/rules.txt + rules.sha256 (a8029b49...) frozen. Blind xv_abs is uniform-only + abs, a form the compiler
+  does not emit: low value, run only if a phone slot is free anyway.
