@@ -238,3 +238,14 @@ Only change: the fragment dot refusal text. Census unchanged (25,329 compiles 18
 capintr m16_o0/o2/o6 PASS on hardware (pvr/INTR-NOTES.md 2026-12-18). The half uniform load is a 32-bit word load plus one
 extra group for the high half, but the load offset bits and the u16/f16 convert forms are not separable from these 3 captures,
 so no encoder was added (no guessing). cargo test 87 pass. Census unchanged: compiles 25,329 binds (18.7 %), drawable 24,386 (18.0 %).
+
+## 2026-12-18: fragment f32 dot lowered (capintr2 s_dotord); 16-bit loads, sqrt, derivatives stay refused
+
+pvr/INTR-NOTES 2026-12-18 (capintr2 + capm16s, 15/15 PASS). Fragment `air.dot` (f32, 2-4 lanes) = mul lane 1, fma
+lane 0, fma lanes 2, 3 with the existing fmul/fma forms: s_dotord shows lane 2 added after lanes 0+1 (R 0.5, G 0),
+b22 starts at lane 1, capintr i_dot is one prefix chain (lane 3 last). Test `fragment_dot_order_interpreted` reproduces
+the measured R = 0.5, G = 0. Half dot stays refused. No new encoding: the half-load offset lives in the PDS address
+constant (base + off & ~3, 3 values) and the high-half select is one USC word (`80008400`), but the f16 convert word's
+source/format bits are not separable (one sh slot in every run); sqrt/rsqrt and dFdx/dFdy forms are one sample each.
+cargo test pass. Census (run1): compiles 25,329 (18.7 %), drawable 24,386 (18.0 %) unchanged: the f32-dot shaders still
+hit other refusals (half dot, rsqrt, fwidth, 16-bit memory); remaining `air.dot` refusals are f16.

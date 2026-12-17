@@ -799,3 +799,37 @@ fn mix_and_fmuladd_interpreted() {
         assert_eq!(got, want, "{x} {y} {z}");
     }
 }
+
+/// Fragment dot: mul lane 1, fma lane 0, fma lanes 2, 3 (b22, capintr i_dot prefix chain, capintr2 s_dotord PASS:
+/// lanes (2^24, -2^24, 0.5) give 0.5 and lanes (0.5, 2^24, -2^24) give 0, the measured R = 0x80, G = 0).
+#[test]
+fn fragment_dot_order_interpreted() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::{Input, Op, Output};
+    let g = compile("p_dot").unwrap_or_else(|e| panic!("{e}"));
+    let key = g
+        .insts
+        .iter()
+        .find_map(|i| match &i.op {
+            Op::Input {
+                input: i @ Input::Varying { .. },
+                ..
+            } => Some(i.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let t = 16777216.0f32;
+    for v in [[t, -t, 0.5, 1.0], [0.1f32, 0.3, -0.7, 1.0], [1.5, 2.25, 3.0, 0.5]] {
+        let mut env = Env::default();
+        env.set(key.clone(), &v.map(f32::to_bits));
+        let r = run(&g, &env, None).unwrap();
+        let got: Vec<u32> = (0..4).map(|c| r.outputs[&(Output::Color { target: 0 }, c)]).collect();
+        let [x, y, z, w] = v;
+        let d3 = |a: f32, b: f32, c: f32| c.mul_add(w, a.mul_add(w, b * w));
+        let want = [d3(x, y, z), d3(z, x, y), x.mul_add(x, y * y), w.mul_add(w, z.mul_add(z, x.mul_add(x, y * y)))];
+        assert_eq!(got, want.map(f32::to_bits), "{v:?}");
+        if v[0] == t {
+            assert_eq!((f32::from_bits(got[0]), f32::from_bits(got[1])), (0.5, 0.0));
+        }
+    }
+}

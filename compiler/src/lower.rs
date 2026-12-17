@@ -1929,21 +1929,24 @@ fn fold_intrinsic(
             Ok(Some(LV::Val(acc)))
         }
         // dot(a, b) = a0*b0, then fma(ai, bi, t) for i = 1.. in lane order: the vendor's vertex order (matrix rows
-        // M1, k06/k07 dot4/dot3: mul c = 0, then fma c = 1..3). Each step rounds once (f32). Vertex only: the one
-        // fragment capture (b22, dot3 of a vector with itself) starts at lane 1 (mul y*y, fma x, fma z), one sample,
-        // so the fragment order is not known in general. Half dot is refused (its f16 rounding is not matched).
-        "air.dot" | "air.fast_dot" if cx.f.stage != Stage::Vertex => Err(unsup(format!(
-            "call to {name}: fragment dot: order not separated (b22; capintr i_dot shares one chain over dot2/3/4, register fields above 7 not decoded)"
-        ))),
+        // M1, k06/k07 dot4/dot3: mul c = 0, then fma c = 1..3). Each step rounds once (f32).
+        // Fragment: mul of lane 1, fma lane 0, then fma lanes 2, 3 (b22: dot3 starts at lane 1, then x, then z;
+        // capintr2 s_dotord PASS: lane 2 is added after lanes 0 and 1; capintr i_dot: dot2/dot3/dot4 are prefixes of
+        // one chain, so lane 3 comes last). Half dot is refused (its f16 rounding is not matched).
         "air.dot" | "air.fast_dot" if !half => {
             let a = cx.val(args[0])?;
             let b = cx.val(args[1])?;
             let n = cx.f.insts[a as usize].ty.lanes.max(1);
             let st = Ty::scalar(Scalar::F32);
             let lane = |cx: &mut Cx, v: V, k: u8| if n == 1 { v } else { cx.f.push(st, Op::Extract(v, k)) };
-            let (a0, b0) = (lane(cx, a, 0), lane(cx, b, 0));
+            let order: Vec<u8> = if cx.f.stage != Stage::Vertex && n >= 2 {
+                [1u8, 0].into_iter().chain(2..n).collect()
+            } else {
+                (0..n).collect()
+            };
+            let (a0, b0) = (lane(cx, a, order[0]), lane(cx, b, order[0]));
             let mut acc = cx.f.push(st, Op::Bin(BinOp::FMul, a0, b0));
-            for k in 1..n {
+            for &k in &order[1..] {
                 let (ak, bk) = (lane(cx, a, k), lane(cx, b, k));
                 acc = cx.f.push(st, Op::Fma(ak, bk, acc));
             }

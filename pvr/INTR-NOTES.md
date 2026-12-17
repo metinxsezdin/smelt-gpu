@@ -370,3 +370,25 @@ then, after the fit rules are written, the same with `$PVRSP/capintr/blind`.
 
 **Compiler: nothing new encoded** (the offset field and the u16/f16 convert forms are not separable from 3 points; Op::LoadHalf stays refused).
 **Next capture (proposal):** half at byte 4 vs 0 with nothing else (blind xm16_o4 covers 4, but mixes a ushort at 18), and a ushort alone at 0/2/34.
+
+## 2026-12-18: capintr2 and capm16s run and read (15/15 PASS)
+
+`sh/gencapm16s.py` (new): 9 runs, one 16-bit uniform load each (half at byte 0/2/4/6/8, ushort at 0/2/4/34). Decoded
+words in `$PVRSP/intrdec/intr2.txt`, `m16s.txt` (not in git).
+**Prediction score (scored once):** pixels 15/15 exact. Programs: capintr2 s_dfdx hit, s_dot2zw hit (2 groups),
+s_dotord hit (R 0.5, G 0), s_sqrt partial (two 0x1a groups `8102101a`, `9000511a` + a mul, not one), s_rsqrt miss (one
+2-word `0002341a 80001200` plus extra groups, not "s_sqrt with bits 17-18 changed"), s_dfdy partial (value hit; form is
+2-word `0404872f c0400808` vs dFdx 1-word `8404a7af`, not one bit). capm16s halves miss (no USC load at all), ushort hit
+(load `4023e84a`, convert, mul).
+**Fields (explained by all runs):**
+- 16-bit uniform offset is not in USC words: PDS data word 8 (and 72) = buffer address + (byte offset & ~3):
+  `0x371000/0x371004/0x371008` for byte 0,2|4,6|8 (3 values), `0x371020` for ushort byte 34. h_o0 = h_o4 = h_o8 and
+  h_o2 = h_o6 in every USC word.
+- half select: the per-draw f16 group is `02868f23 80400800` (low half, offset%4 = 0) or `02868f23 00400800 80008400`
+  (high half, %4 = 2); 2 values, 5/5 runs. ushort high half: load group `4023e84a 80011830` -> `4023e84a 00200820
+  80400010`, store word0 bit 15 (`31040080` -> `31048080`), PDS word 11 `10010001` -> `10010002`; 4/4 runs.
+- dot order: s_dotord fixes lane 2 after lanes 0 and 1 (lanes 0/1 commute in the sum; which is the mul stays b22's
+  lane 1). Lane 3 last from the capintr i_dot prefix chain.
+**Not decoded (n = 1 per form):** sqrt vs rsqrt forms (different group counts), dFdx/dFdy direction (1-word vs 2-word
+form, not one bit), dot register field above 7 (`844497ad`, `05809651 80400818` one sample), the f16 source/format bits
+of `02868f23` (sh slot identical in all runs, not separable from the source register field).

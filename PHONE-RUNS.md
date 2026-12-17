@@ -231,3 +231,6 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
     side, no GPU fault reported; runcap stopped, m16_o2/m16_o6 not run. Blind runs not run. PHONE-STOP put back.
 - 2026-12-18 00:53, under the user's yes for the capintr `m16` re-run (`$PVRSP/capintr/jobs_m16.txt`, fixed captri sha256 `ef44ca69…`, predictions sha256 `4778d6f1…` checked). iOS 0, uptime 205389 s (no reboot).
   - m16_o0, m16_o2, m16_o6: **PASS** 992/992 each (edge 32), exact predicted colours `ff203f60` / `ff203f9f` / `ff203fbf`. Blind runs not run. PHONE-STOP put back.
+- 2026-12-18 00:57, under the user's yes for one session running `capintr2` then `capm16s` (vendor captures, captri `ef44ca69…`; predictions sha256 `7ccb6b76…` / `42d7b7ff…` checked). iOS 0, uptime 205689 s after (no reboot), rc 0.
+  - capintr2 s_sqrt, s_rsqrt, s_dfdx, s_dfdy, s_dot2zw, s_dotord: **PASS** 992/992 each, exact predicted colours.
+  - capm16s h_o0/2/4/6/8, s_o0/2/4/34: **PASS** 992/992 each, exact predicted colours. PHONE-STOP put back.
