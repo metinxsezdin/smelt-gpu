@@ -311,3 +311,11 @@ chaind13: 13 distinct literal offsets and weights, none in the hardware constant
 - Downsample pair a1009610b5 / 1b92785ec7: INTEGRATION-NOTES 3b says "downsample 8 / 4" (8 and 4 samples) [not checked].
 - Own program for testing: SP/own13/own13.json (new offsets and weights, literals, 185 program words, expected
   0xff5e654f).
+- **Status of `chain_program(13)` (read before going public):** it is a fixed template taken from one vendor capture
+  (chaind13: schedule, sample words, register numbers, group templates), re-expressed as per-role groups with register
+  fields; only the literal values change. It is not general code generation. A licence review would need: the list of
+  group templates and per-position sample words in compiler/src/sample.rs (CHAIN_SMP and the cgrp templates), the
+  fact that they were measured from the vendor compiler's output on our own shader (pvr/tools/chain_gen.py CHAIN3),
+  and that no vendor binary or whole dump is stored (the test reads the capture from the scratchpad only).
+- Mac check: emitted words = chaind13 in all 93 groups (test); literal block for new values (own13) by
+  chain13_literals; predicted picture by plain arithmetic (sum of w_k x texel_k, then the f16/unorm model).

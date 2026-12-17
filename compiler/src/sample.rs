@@ -219,7 +219,12 @@ pub fn chain_lits(c: &Chain, w: &[f32], off: &[(f32, f32)]) -> Result<Vec<u32>, 
     Ok(l)
 }
 
-// ---- Field-built 13-sample chain (SAMPLE-NOTES 6.7; pvr/tools/chain_emit.py). No capture is read here. ----
+// ---- 13-sample chain (SAMPLE-NOTES 6.7-6.9; pvr/tools/chain_emit.py). No capture is read here. ----
+// FIXED TEMPLATE, not general code generation: the schedule, the sample words and every register are those of ONE
+// vendor capture (chaind13). Only the literal block (offsets, weights) varies. Any other sample count or register
+// placement is refused. Group 86 (1-word sum of s12) keeps the captured word; its weight register (7 + 36 = 43) is
+// fixed by chain13_literals, so it never moves. The register-bank rule behind the result blocks is not decoded and is
+// not needed while the schedule is copied as is.
 const CF_A: [u32; 6] = [6, 12, 20, 19, 29, 28];
 const CF_B: [u32; 4] = [22, 32, 38, 50];
 const CF_C: [u32; 6] = [14, 21, 25, 27, 37, 39];
