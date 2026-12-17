@@ -192,3 +192,35 @@ words can be copied for the exact shapes captured; general f16 operand fields re
   `048086dd 00400008 80030500`, tile write `805264ea`; BGRA8 colour 0 gives the same USC; two extra constant outputs
   add `06028e0b 80400800 0602ce1b 80400800 0ca38e0f 80400a88 8009c22a` and tail `801672aa`. 16-bit storage for the
   uniform: not asked (captri enables no device features).
+
+## 9. Batch cap18 (2026-12-17 06:53-06:55, vendor captures, own test shaders only)
+
+cap18a: 2 log runs PASS (optimal twin of a_sm_linlog; constant colour on linear). cap18: 39 fit + 12 blind, no fault,
+no hang, iOS off. All checked runs PASS; the 12 u.m*pos runs have no expected picture by design and all draw the same
+112 covered pixels. Predictions `SP/cap18/pred.txt` (sha256 4dff26d5...1d9c), generator `pvr/sh/gencap18.py`.
+
+- u.m * pos to gl_Position (R0..R3). p_base = p_base2 = cap15 b_mvp word for word (P1 holds). Row r of gl_Position is
+  four groups c = 0..3 reading A = S(4c + r) and B = R(c): column-major storage, gl_Position[r] = sum_c m[c][r] pos[c],
+  the same orientation the value-checked cap8 matrix runs (M1, m_uq/m_qu) fixed. `pos * u.m` gives A = S(4r + c), the
+  transposed walk, and nothing else changes. `+ u.b` adds one group per row (`2490260b 80400818`, A = S20+r).
+  Word 1 bit 9 (bit 41) of the c = 3 group alternates temp 0/1 and the output group reads it (bits 16-17 = t+1).
+  Word 2 of the c = 2 group is one of 80000402/80000410/80000420 or absent; the assignment to rows moves with
+  neighbours and statement order while the arithmetic is unchanged; every variant ran without fault (scheduling).
+  Bit 5 and bit 24 of the c = 3 word 0 are set in rows 0-2 only when attribute q (R4..R7) is also read.
+- 16-bit uniform. The device reports storagePushConstant16 = storageBuffer16 = uniform16 = shaderFloat16 = 1.
+  Route s (f16vec4 push) and route u (uint + unpackHalf2x16) give byte-identical USC; c.x/c.y/c.z/c.w also give the
+  same fragment group `1c12286a 80010242` (k25 form with 80410241 -> 80010242): the half is converted before the
+  USC program (shared/uniform load), the USC sees f32 in S. Mixed moved/multiplied channels: partial form 805264ea.
+- fma C register. Isolated fma(q.x, S, q.y|q.z|q.w) give the same USC (C field 5): the attribute register of a
+  component depends on which components the shader uses (set in the vertex fetch, not in USC). This explains the
+  cap13 i16/i19 "R6 read with field 5". fma(q.w, S, q.z) reads B7 C6 and pos.z reads C2 (blind).
+- Constant in C (code in the C field): 0.5 -> 2, 0.25 -> 6, 0.0625 -> 5, 0.1 -> 7 (two words); 0.125 -> 17 and
+  0.75 -> 21 with word 2 `80008400`; 0.2 -> 17 with word 1 ...e8. Prediction C2 held for 0.5 and 0.25 only.
+- Packed f16 fragment: v * 0.25 / 4 / 0.75 / 0.125 are all `1c12286a 80410241` (the constant is in the start/
+  coefficient data, not in the group, G1 holds); xy swizzle forms equal the plain form.
+- Blind (scored once): 12/12 pictures PASS; constants in C 3/3 (0.5 -> C2, 0.25 -> C6, 0.125 -> C17 three words);
+  G1 xg_m125 byte for byte; U xu_mulw s = u byte for byte. The attribute-register rule was found after the blind
+  runs were read and is not scored.
+- #4: the vertex gl_Position = u.m * pos is encodable from proven forms (b_mvp groups with M1 S fields, b_mvp word 2
+  pattern). A 16-bit uniform needs no USC change. Still missing for a full #4: the vertex-fetch rule that maps used
+  attribute components to registers (PDS side), and any #4 op outside the forms listed in sections 6-9.
