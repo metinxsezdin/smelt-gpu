@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
            s16.storageBuffer16BitAccess, s16.uniformAndStorageBuffer16BitAccess, f16f.shaderFloat16);
     if (F16 == 1) {
       if (!s16.storagePushConstant16 || !f16f.shaderFloat16) { printf("FAIL 16-bit features missing\n"); return 1; }
-      static VkPhysicalDevice16BitStorageFeatures es = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, .storagePushConstant16 = VK_TRUE};
+      static VkPhysicalDevice16BitStorageFeatures es = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, .storagePushConstant16 = VK_TRUE, .uniformAndStorageBuffer16BitAccess = VK_TRUE, .storageBuffer16BitAccess = VK_TRUE};
       static VkPhysicalDeviceShaderFloat16Int8Features ef = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, .pNext = &es, .shaderFloat16 = VK_TRUE};
       dc.pNext = &ef; dc.enabledExtensionCount = 2; dc.ppEnabledExtensionNames = ext16;
     }
