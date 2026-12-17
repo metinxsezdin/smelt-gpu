@@ -290,6 +290,59 @@ pub struct FragData {
 /// [`layout_ext`] with the fragment PDS data given per draw (`frag[k]`; missing or None = the push colour DMA, 4 words
 /// to ao 1, ao 2 when blending, with DOUTU).
 pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs, frag: &[Option<FragData>]) -> DrawsOut {
+    let progs: Vec<Option<DrawProg>> = frag.iter().map(|f| f.as_ref().map(|f| DrawProg {
+        lits: vec![],
+        frag: f.dmas.iter().map(|d| Dma { src: Src::Va(d.src), dst: d.dst, words: d.words }).collect(),
+        frag_doutu: f.doutu,
+        shared: None,
+        vs_outputs: 4,
+    })).collect();
+    layout_prog(draws, ext, pipes, p, &progs)
+}
+
+/// Source of a PDS DMA in a [`DrawProg`]: an offset in the draw's push block, one of its literal blocks, or an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Src {
+    Push(u32),
+    Lit(usize),
+    Va(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dma {
+    pub src: Src,
+    pub dst: u32,
+    pub words: u32,
+}
+
+/// The constants and PDS data a compiled program pair needs for one draw (lod13 / 020335d65f shape, SAMPLE-NOTES 6):
+/// literal blocks placed after the push block (each padded to 16 bytes, cap lod13 n4: +0x100 fragment literals,
+/// +0x130 shared literals, state after them), the fragment DMA list (+ DOUTU or not), the shared DMA list (None = the
+/// push 7 words to ao 1 + the pipeline literals 4 words to ao 0xa), and the vertex output count (VDM vertex header:
+/// 4 0x08200000, 5 0x08280078, 6 0x0830006c, 8 0x0840005c, 12 0x08600048 [meas, mkvary.py]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DrawProg {
+    pub lits: Vec<Vec<u32>>,
+    pub frag: Vec<Dma>,
+    pub frag_doutu: bool,
+    pub shared: Option<Vec<Dma>>,
+    pub vs_outputs: u32,
+}
+
+/// VDM vertex block header by vertex output count [meas table, mkvary.py]; None for counts not seen.
+pub fn vertex_header(outputs: u32) -> Option<u32> {
+    match outputs {
+        4 => Some(0x0820_0000),
+        5 => Some(0x0828_0078),
+        6 => Some(0x0830_006c),
+        8 => Some(0x0840_005c),
+        12 => Some(0x0860_0048),
+        _ => None,
+    }
+}
+
+/// [`layout_ext`] with a [`DrawProg`] per draw (None = the old push-colour form).
+pub fn layout_prog(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs, progs: &[Option<DrawProg>]) -> DrawsOut {
     assert_eq!(draws.len(), ext.len());
     let mut o = DrawsOut::default();
     let mut area: Vec<u32> = Vec::new();
@@ -341,20 +394,45 @@ pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
         } else {
             base
         };
-        o.objects.push((lit, pi.literals.to_vec()));
+        let pg = progs.get(k).and_then(|x| x.as_ref());
+        let mut lit_va = Vec::new();
+        let mut after = lit + 0x10;
+        match pg {
+            Some(g) if !g.lits.is_empty() => {
+                let mut a = lit;
+                for l in &g.lits {
+                    o.objects.push((a, l.clone()));
+                    lit_va.push(a);
+                    a += pad16(4 * l.len() as u64);
+                }
+                after = a;
+            }
+            _ => o.objects.push((lit, pi.literals.to_vec())),
+        }
+        let resolve = |d: &Dma| FragDma {
+            src: match d.src {
+                Src::Push(x) => push + x as u64,
+                Src::Lit(i) => lit_va[i],
+                Src::Va(v) => v,
+            },
+            dst: d.dst,
+            words: d.words,
+        };
         let usc = Some((pi.usc_frag, 2 * !pi.blend as u32));
-        let fs = match frag.get(k) {
-            Some(Some(f)) => frag_block(&f.dmas, if f.doutu { usc } else { None }),
+        let fs = match pg {
+            Some(g) => frag_block(&g.frag.iter().map(resolve).collect::<Vec<_>>(), if g.frag_doutu { usc } else { None }),
             _ => frag_block(&[FragDma { src: colour, dst: 1 + pi.blend as u32, words: 4 }], usc),
         };
         let fs_off = add(&fs, r4(fs.len()), &mut area);
-        let sh: Vec<u32> = if pi.fetch {
+        let sh: Vec<u32> = if let Some(l) = pg.and_then(|g| g.shared.as_ref()) {
+            frag_block(&l.iter().map(resolve).collect::<Vec<_>>(), Some((pi.usc_sh, 0)))
+        } else if pi.fetch {
             vec![lo(lit), hi(lit), ctrl(2, 2, true), 0]
         } else {
             vec![lo(push), hi(push), ctrl(1, 7, false), ctrl(0xa, 4, true), lo(lit), hi(lit), ((pi.usc_sh - USC) >> 2) as u32, 0, 0]
         };
         let sh_off = add(&sh, r4(sh.len()), &mut area);
-        let st = lit + 0x10;
+        let st = after;
         let newpipe = prev.is_some_and(|q| q != pi);
         let blendch = prev.is_some_and(|q| q.blend != pi.blend);
         let header = if k == 0 {
@@ -419,7 +497,8 @@ pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
         }
         block(&mut s, &mut pads, &w[..6]); // the 6-word header is a block; the rest may cross (cap24 c03/c04)
         s.extend_from_slice(&w[6..]);
-        block(&mut s, &mut pads, &[0x0820_0000, 0x0402_7e00, pi.vs_code, vsz, vs_off, 0]);
+        let vh = vertex_header(pg.map_or(4, |g| g.vs_outputs)).expect("vertex output count not measured");
+        block(&mut s, &mut pads, &[vh, 0x0402_7e00, pi.vs_code, vsz, vs_off, 0]);
         block(&mut s, &mut pads, &[0x0020_0080, 0x0600_0000, ((tail - GEN) >> 3) as u32, nrec << 23 | 0x10, ((rec - GEN) >> 2) as u32, 0x00fc_0020]);
         term = tail + 0x10;
         base = term;
