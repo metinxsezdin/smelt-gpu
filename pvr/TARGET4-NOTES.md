@@ -150,3 +150,45 @@ Measured, not decoded:
 the first group of an affine `M*q + b`, a matrix applied to a temp, and S registers of 32 and above.
 Still blocking #4: the packed f16 fragment group fields (lowering half as f32 works, section 5), the general B/C bank and
 form rule, the start-word bits beyond I1.
+
+## 8. Batches cap13 (73 runs) and cap15 (15 runs), 2026-12-17 06:0x-06:14 [`valu.py cap13 SP/cap13`, `--blind` once]
+Runs: cap13 57 fit + 16 blind, all PASS; cap15 13 PASS, b_mvp/b_full FAIL as predicted (the push matrix is not identity).
+One phone.lock hold each, released before analysis, no stop. Rules of cap13 committed (d93e949) before the blind dumps were read.
+
+### 8.1 Destination of a vertex float group (offline, cap3/5/7/8/13: 386 groups)
+**Bit 23 = result to a temp register** (read by an output group, T1 bit 41 = temp number): 188 of 233 groups followed by an
+output. **Bits 8 + 18 = result forwarded to the next ALU group**, read there with bits 35/36 (C) or 34/35 (B): 119 of 152
+groups followed by an ALU group. So bits 8/18/23 are the destination, not context; the "reuse" (word 2 bits 73/76 with
+34-36 reads) is the same forwarding path applied to a source. A group whose result goes to an output and that reads no
+forwarded value (isolated, cap13 I family) never has 8/18, 73/76 or 34-36: **P1 right, 40 of 40 fit groups**.
+
+### 8.2 Safe forms for a compiler (no forwarding, result to a temp)
+- **I1 [fit 6/6 register steps, blind 3/3]**: an isolated group = the template of its (op, operand kinds) with the F1
+  register fields rewritten. Templates (from cap13, one run each; regs < 8 in C): `valu.py` `itemplates()`; examples
+  `fma R*S+S` `0680462b 80400040` (A = S, B = R, C = S), `mul S*R` `04c006af 80400048`, `fma R*R+S` `04d01e6b 80400040`,
+  `fma S*R+S` `0490062b 80400001`, `add R+S` `0680262f 80400800`, `sub R-S` (+47) `0680662f 80408800`.
+  Blind: 3 of 3 byte for byte where a template exists; 9 blind keys had none (new table constants, slot ambiguity in
+  the fit run, uniform-only S*S / S*S+S which the driver moves out of the vertex program, see below).
+- **Uniform-only arithmetic** (S*S, S*S+S, i05/i24) leaves the vertex program: the group reads one shared register
+  holding the precomputed value (the shared/once-per-draw program does it). A compiler may do the same or emit the op.
+- F1 extended: **A weight 32 = bit 28** (h_s32: S32-S41 read in A); **C weight 16 = bit 37** (a_aff, S20 in C).
+- **Affine M*q + b**: row = `fma S(m) * R4 + S(b)` `0604072b 80400060` (C = b's register, F1) followed by M1 c = 1..3.
+- Not safe yet: K (table constant) in C for an arbitrary value, R in C of an fma (i16/i19 read R6 with C field 5: not
+  understood), every pairing not in the template table, forwarding chains other than the M1 template.
+
+### 8.3 Packed f16 fragment groups (cap13 G, measured; field meaning not decoded)
+Per op the vendor's two groups (x,y then z,w) with the varying in B: mul uniform = k25 (`0400868d .. 048086dd ..`), mul 2.0
+`0400a60b 00000800 80029500` + `0480a65b 00400818 80028500`, add/mad forms have 3-word groups with word 2 `8002x500`/`8003x500`;
+mov uniform / mov constant and v*K use the combined form `1c12286a 8041 0241` (iteration+multiply in the tail word). These
+words can be copied for the exact shapes captured; general f16 operand fields remain open.
+
+### 8.4 cap15 (for the linear hang and #4)
+- A: linear and optimal targets give identical USC/PDS programs; varying moves use tile write `8012686a`, v*c.x
+  `80126c6a` on linear too (vendor ran them, PASS). The difference is in target/3D state (fulllog of the linear smooth
+  move in SP/cap15/out/a_sm_linlog.*; no optimal fulllog twin yet).
+- B: `u.m * pos` to gl_Position (R0-R3): M1 holds with B = R0..R3 for 10 of 16 groups; the other 6 differ in word-1 bit 31 /
+  missing word 2 on c = 2 (rows 0, 3) and bit 5 of word 0 on c = 3 (rows 0-2): the one-hot word 2 is optional and is a
+  scheduling field. Partial fragment (x, y move, z, w * c.x): start words `a00450cc 204002cc a1000090`, one f16 group
+  `048086dd 00400008 80030500`, tile write `805264ea`; BGRA8 colour 0 gives the same USC; two extra constant outputs
+  add `06028e0b 80400800 0602ce1b 80400800 0ca38e0f 80400a88 8009c22a` and tail `801672aa`. 16-bit storage for the
+  uniform: not asked (captri enables no device features).
