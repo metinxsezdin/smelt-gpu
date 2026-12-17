@@ -13,6 +13,7 @@ pub mod draws;
 pub mod passes;
 pub mod size;
 pub mod snap;
+pub mod texstate;
 
 pub use build::{build, Built};
 pub use desc::{Desc, Draw, Format, Layout, Programs, Target, Tiling};

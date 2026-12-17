@@ -359,11 +359,37 @@ def checkraw(d):
     print('checkraw: %d bad' % bad); return 1 if bad else 0
 
 
+def texfix(caps, out):
+    """Fixture for smelt-cmd's texstate.rs tests (word for word): one line per built entry of every capture with the
+    texture-state pages dumped (cap6, cap9, cap9base): 'image W H FMT SWZ PITCH VA : 8 words' (PITCH 0 = optimal) and
+    'sampler MAG MIN MIP U V BIAS MAXLOD ANISO UNNORM BORDER : 4 words'; the words are the dumped ones. Entries of the
+    undecoded optimal 'other form' are left out. Vendor state words: write OUT into the scratchpad, never the repository."""
+    L = []
+    for cap in caps:
+        for n in sorted(os.listdir(cap)):
+            if not n.endswith('.out') or not os.path.exists(os.path.join(cap, n[:-4] + '.va.ta3d')): continue
+            n = n[:-4]; o = os.path.join(cap, n + '.out'); cfg = config(o)
+            if cfg.get('tex') != '1' or cfg.get('inatt') == '1': continue
+            B = load(os.path.join(cap, n + '.va.ta3d')); d = rd(B, 0x8000020c00, 2)
+            if not d or rd(B, TEXSTATE + 16 * d[0], 8) is None: continue
+            fmt = TFMT6[cfg.get('texfmt', '0')]; swz = cfg.get('swz', 'rgba')
+            pitch = texlayout(o) if cfg.get('textiling') == '1' else None
+            got = rd(B, TEXSTATE + 16 * d[0], 8); va = got[2] | (got[3] & 0xff) << 32
+            w, h = int(cfg['texw']), int(cfg['texh'])
+            if None not in sampled_image(w, h, va, fmt, swz, pitch) and fmt != 'astc':
+                L.append('image %d %d %s %s %d %#x : %s  # %s' % (w, h, fmt, swz, pitch or 0, va, ' '.join('%08x' % x for x in got), n))
+            sw = rd(B, TEXSTATE + 16 * d[1], 4)
+            L.append('sampler %s %s %s %s %s %s %s %s %s %s : %s  # %s' % (cfg['magf'], cfg['minf'], cfg['mipmode'], cfg['addru'], cfg['addrv'],
+                     cfg['lodbias'], cfg['maxlod'], cfg['aniso'], cfg['unnorm'], cfg['border'], ' '.join('%08x' % x for x in sw), n))
+    open(out, 'w').write('\n'.join(L) + '\n'); print('%d fixture lines -> %s' % (len(L), out)); return 0
+
+
 def main(a):
     if not a: print(__doc__); return 1
     if a[0] == 'check': return check(a[1])
     if a[0] == 'check6': return check6(a[1])
     if a[0] == 'checkraw': return checkraw(a[1])
+    if a[0] == 'texfix': return texfix(a[2:], a[1])
     if a[0] == 'simage':
         fmt = a[a.index('--fmt') + 1] if '--fmt' in a else 'rgba8'
         swz = a[a.index('--swz') + 1] if '--swz' in a else 'rgba'

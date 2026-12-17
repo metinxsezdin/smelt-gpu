@@ -1,0 +1,111 @@
+//! Texture-state entries (image 8 words, sampler 4 words) the texture unit reads from the texture-state heap
+//! (smelt_kmd::TextureStateHeap). Rules ported from pvr/tools/texstate.py, checked word for word against the
+//! cap6/cap9 captures (TEXTURE-NOTES 12.2, 12.3, 13). Formats that were never captured are refused by name.
+
+/// Image formats with a captured hardware code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format { Rgba8, Bgra8, R8, Rgba16f, R32f, Astc4x4 }
+
+impl Format {
+    /// Look a format up by name; uncaptured names are refused with the name in the error.
+    pub fn by_name(n: &str) -> Result<Format, String> {
+        Ok(match n {
+            "rgba8" => Format::Rgba8, "bgra8" => Format::Bgra8, "r8" => Format::R8,
+            "rgba16f" => Format::Rgba16f, "r32f" => Format::R32f, "astc" | "astc4x4" => Format::Astc4x4,
+            _ => return Err(format!("texture format {n} not captured")),
+        })
+    }
+    /// (hardware code, channel map, word 4, word 7)
+    fn spec(self) -> (u32, [u32; 4], u32, u32) {
+        match self {
+            Format::Rgba8 => (0x06, [0, 1, 2, 3], 0, 0),
+            Format::Bgra8 => (0x06, [2, 1, 0, 3], 0x100, 0),
+            Format::R8 => (0x00, [0, 5, 5, 4], 0x100, 0),
+            Format::Rgba16f => (0x0e, [0, 1, 2, 3], 0, 0),
+            Format::R32f => (0x09, [0, 5, 5, 4], 0x100, 0),
+            Format::Astc4x4 => (0x31, [0, 1, 2, 3], 0, 0x10000),
+        }
+    }
+    /// Bytes per texel of the uncompressed formats.
+    pub fn bpp(self) -> Option<u32> {
+        match self { Format::Rgba8 | Format::Bgra8 | Format::R32f => Some(4), Format::R8 => Some(1),
+                     Format::Rgba16f => Some(8), Format::Astc4x4 => None }
+    }
+}
+
+/// 4 x 3-bit selects at bits 3-14 (R 12-14 ... A 3-5); view swizzle "rgba", "1rgb", "000r" ... composed with the
+/// format's channel map. Codes 0-3 channel, 4 one, 5 zero.
+pub fn swizzle(f: Format, swz: &str) -> Result<u32, String> {
+    let base = f.spec().1;
+    if swz.len() != 4 { return Err(format!("swizzle {swz}")); }
+    let mut v = 0;
+    for (i, c) in swz.chars().enumerate() {
+        let sel = match c { '0' => 5, '1' => 4,
+            'r' => base[0], 'g' => base[1], 'b' => base[2], 'a' => base[3], _ => return Err(format!("swizzle {swz}")) };
+        v |= sel << (3 * (3 - i));
+    }
+    Ok(v)
+}
+
+/// Largest linear row length in texels the 18-bit field at +0xc bits 14-31 holds.
+pub const MAX_ROW_TEXELS: u32 = 1 << 18;
+
+/// Image entry. `pitch` Some(bytes) = linear image with that row pitch; None = optimal (twiddled). The optimal form
+/// for uncompressed images of 8x8 and more is not decoded and refused.
+pub fn sampled_image(w: u32, h: u32, va: u64, f: Format, swz: &str, pitch: Option<u32>) -> Result<[u32; 8], String> {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 { return Err(format!("image size {w}x{h}")); }
+    if va >> 40 != 0 { return Err(format!("image va {va:#x} above 40 bits")); }
+    let (code, _, w4, w7) = f.spec();
+    let w0 = ((w - 1) & 31) << 27 | code << 16 | swizzle(f, swz)? << 3 | if pitch.is_some() { 4 } else { 1 };
+    let w1 = (w - 1) >> 5 | (h - 1) << 10;
+    let stride = match pitch {
+        None if f != Format::Astc4x4 && w >= 8 && h >= 8 => return Err("optimal image of 8x8 or more: form not decoded".into()),
+        None => 0,
+        Some(p) => {
+            let bpp = f.bpp().ok_or("linear compressed image not captured")?;
+            if p % bpp != 0 || p / bpp < w || p / bpp > MAX_ROW_TEXELS { return Err(format!("row pitch {p:#x}")); }
+            (p / bpp - 1) << 14
+        }
+    };
+    Ok([w0, w1, va as u32, 0x4000_0000 | stride | (va >> 32) as u32 & 0xff, w4, 0, 0, w7])
+}
+
+/// Sampler description, Vulkan codes (filter 0 nearest 1 linear; address 0 repeat 1 mirror 2 clamp edge 3 border).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Sampler { pub mag: u32, pub min: u32, pub mip: u32, pub u: u32, pub v: u32, pub w: u32,
+                     pub bias: f32, pub maxlod: f32, pub aniso: u32, pub unnorm: u32, pub border: u32 }
+
+/// Sampler entry (4 words).
+pub fn sampler(s: &Sampler) -> Result<[u32; 4], String> {
+    let a = |m: u32| match m { 0 => Ok(0), 1 => Ok(1), 2 => Ok(2), 3 => Ok(4), _ => Err(format!("address mode {m}")) };
+    if s.mag > 1 || s.min > 1 || s.mip > 1 || s.unnorm > 1 { return Err("sampler field out of range".into()); }
+    let lod = (s.maxlod * 2.0).round() as u32;
+    if lod > 31 { return Err("maxlod".into()); }
+    let an = if s.aniso > 1 { (31 - s.aniso.leading_zeros()) << 5 } else { 0 };
+    let w1 = lod | an | s.mag << 8 | s.min << 10 | s.mip << 12 | a(s.u)? << 13 | a(s.v)? << 16 | a(s.w)? << 19 | s.unnorm << 24;
+    Ok([(0xfffi32 + (s.bias * 256.0).round() as i32) as u32, w1, s.border >> 1, 0])
+}
+
+/// Entry addresses: entry = heap base 0xf000000000 + 16 * index. Images ascend from 0x1002 (0x1000/0x1001 are the
+/// driver's own), samplers descend from 0x04000ffe (0x04000fff the driver's) — the indices the vendor driver uses.
+pub struct Allocator { next_image: u32, next_sampler: u32 }
+
+pub const STATE_BASE: u64 = 0xf0_0000_0000;
+const IMAGE_FIRST: u32 = 0x1002;
+const IMAGE_END: u32 = 0x1000 + 0x1000 / 16; // first page (image page 0 of the reservation)
+const SAMPLER_FIRST: u32 = 0x0400_0ffe;
+const SAMPLER_END: u32 = 0x0400_0f00; // sampler page 0x3ffff
+
+impl Default for Allocator { fn default() -> Self { Allocator { next_image: IMAGE_FIRST, next_sampler: SAMPLER_FIRST } } }
+
+impl Allocator {
+    /// Index of a free image entry (8 words = 2 slots) and its VA.
+    pub fn image(&mut self) -> Result<(u32, u64), String> {
+        if self.next_image + 2 > IMAGE_END { return Err("image page full".into()); }
+        let i = self.next_image; self.next_image += 2; Ok((i, STATE_BASE + 16 * i as u64))
+    }
+    pub fn sampler(&mut self) -> Result<(u32, u64), String> {
+        if self.next_sampler < SAMPLER_END { return Err("sampler page full".into()); }
+        let i = self.next_sampler; self.next_sampler -= 1; Ok((i, STATE_BASE + 16 * i as u64))
+    }
+}

@@ -1,0 +1,43 @@
+//! Word-for-word check of the texture-state builders against the captured entries. The fixture holds vendor state
+//! words, so it lives in the scratchpad, never in the repository: SMELT_TEXFIX=<texfix.txt> (written by
+//! `pvr/tools/texstate.py texfix OUT cap6/out cap9/out cap9base/out`). Without it the capture test is skipped.
+use smelt_cmd::texstate::*;
+
+fn hex(s: &str) -> u32 { u32::from_str_radix(s, 16).unwrap() }
+
+#[test]
+fn captured_entries_word_for_word() {
+    let Ok(p) = std::env::var("SMELT_TEXFIX") else { eprintln!("SMELT_TEXFIX not set, skipped"); return };
+    let (mut ni, mut ns) = (0, 0);
+    for l in std::fs::read_to_string(p).unwrap().lines() {
+        let (l, name) = l.split_once("  # ").unwrap();
+        let (a, w) = l.split_once(" : ").unwrap();
+        let a: Vec<&str> = a.split(' ').collect();
+        let want: Vec<u32> = w.split(' ').map(hex).collect();
+        if a[0] == "image" {
+            let pitch: u32 = a[5].parse().unwrap();
+            let va = u64::from_str_radix(a[6].trim_start_matches("0x"), 16).unwrap();
+            let got = sampled_image(a[1].parse().unwrap(), a[2].parse().unwrap(), va, Format::by_name(a[3]).unwrap(), a[4],
+                                    if pitch == 0 { None } else { Some(pitch) }).unwrap();
+            assert_eq!(got.to_vec(), want, "image {name}"); ni += 1;
+        } else {
+            let f = |i: usize| a[i].parse::<u32>().unwrap();
+            let s = Sampler { mag: f(1), min: f(2), mip: f(3), u: f(4), v: f(5), w: f(4), bias: a[6].parse().unwrap(),
+                              maxlod: a[7].parse().unwrap(), aniso: f(8), unnorm: f(9), border: f(10) };
+            assert_eq!(sampler(&s).unwrap().to_vec(), want, "sampler {name}"); ns += 1;
+        }
+    }
+    eprintln!("{ni} images, {ns} samplers equal");
+    assert!(ni > 50 && ns > 50);
+}
+
+#[test]
+fn refusals_and_allocation() {
+    assert!(Format::by_name("rg16f").unwrap_err().contains("rg16f"));
+    assert!(sampled_image(64, 64, 0x1000, Format::Rgba8, "rgba", None).is_err()); // optimal other form
+    assert!(sampled_image(32, 32, 0x1000, Format::Rgba8, "rgba", Some(64)).is_err()); // pitch < row
+    assert!(sampled_image(4, 4, 0x1000, Format::Astc4x4, "rgba", Some(64)).is_err()); // linear ASTC
+    let mut a = Allocator::default();
+    assert_eq!(a.image().unwrap(), (0x1002, 0xf0_0001_0020));
+    assert_eq!(a.sampler().unwrap(), (0x0400_0ffe, 0xf0_4000_ffe0));
+}
