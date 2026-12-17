@@ -116,8 +116,14 @@ pub struct Layout {
     pub tdm_stream: u64,
     /// Per-render state record (TA +0x18).
     pub state_record: u64,
-    /// GPU-only page (TA +0x10, 3D +0x90).
+    /// TA +0x10, 3D +0x90: the GPU-only page 0x8000122100, or the start of `ta_buf` when there is one.
     pub ta_ctrl: u64,
+    /// Buffer after the constants when 8 * tiles > 0xf00 (flags 0x0500000000000103; size 0 = none) [fit cap16].
+    pub ta_buf: u64,
+    pub ta_buf_size: u64,
+    /// Unreferenced 0x80000333 buffer after it when max(Wp, Hp) >= 256 (size 0 = none) [fit cap16, s06].
+    pub extra: u64,
+    pub extra_size: u64,
     /// GPU-only addresses of TA +0x48 / +0x50 (3D +0x98.. too).
     pub geom_a: u64,
     pub geom_b: u64,
@@ -157,9 +163,10 @@ impl Layout {
         let readback = vertex + 0x1000;
         let readback_size = page(w * h * 4 + 1);
         let consts = readback + readback_size;
-        // More than 16 tiles: one more vendor page (unreferenced) before the TDM stream [meas s06 only].
-        let (tx, ty) = t.tiles();
-        let extra = if tx * ty > 16 { 0x1000 } else { 0 };
+        // After the constants: the ta buffer, the extra buffer, then the TDM stream (crate::size) [fit cap16].
+        let ta_buf_size = crate::size::ta_buf_size(t.width, t.height);
+        let extra_size = crate::size::extra_size(t.width, t.height);
+        let ta_buf = consts + 0x20000;
         Layout {
             image,
             image_size,
@@ -168,9 +175,13 @@ impl Layout {
             readback,
             readback_size,
             consts,
-            tdm_stream: consts + 0x20000 + extra,
+            tdm_stream: consts + 0x20000 + ta_buf_size + extra_size,
             state_record: 0x80_0002_0d80,
-            ta_ctrl: 0x80_0012_2100,
+            ta_ctrl: if ta_buf_size != 0 { ta_buf } else { 0x80_0012_2100 },
+            ta_buf,
+            ta_buf_size,
+            extra: ta_buf + ta_buf_size,
+            extra_size,
             geom_a: 0x80_0011_f080,
             geom_b: 0x80_0011_f100,
             fbc_table: 0xec_0000_0000,
@@ -336,14 +347,17 @@ impl Desc {
 
     /// USC +0xc for a linear target, and whether this size is covered. Rule [fit: cap12 (9 linear sizes, 64x64 to
     /// 1080x2410) + s08 + s13, all 11 right]: 0x80004400 | rev4(k & 15) << 3, k = pages of the image - 1. Meaning
-    /// unknown. Covered: 1, 2, 4 or 8 tiles below 256 on both sides (cap12: the other USC words and the TDM stream
-    /// address are right there; 6 tiles, 16+ tiles and sides of 256 differ elsewhere).
+    /// unknown. Covered: the padded sizes of `size::USC_LINEAR_08` (cap12 + cap16).
     pub fn usc_linear_c(&self) -> (u32, bool) {
         let (w, h) = (self.width() as u64, self.height() as u64);
         let k = (page(w * 4 * h) / 0x1000 - 1) as u32;
         let c = 0x8000_4400 | ((k & 15).reverse_bits() >> 28) << 3;
-        let (tx, ty) = self.target.tiles();
-        (c, [1, 2, 4, 8].contains(&(tx * ty)) && w < 256 && h < 256)
+        (c, crate::size::linear_usc(w as u32, h as u32).is_some())
+    }
+
+    /// Linear USC +0/+4/+8 (crate::size), None for a padded size never measured.
+    pub fn usc_linear_words(&self) -> Option<[u32; 3]> {
+        crate::size::linear_usc(self.width(), self.height())
     }
 
     /// FBC entry 0 low nibble: 1 up to 128x128, 4 at 256x256 [meas s06 only], and whether it was measured.
@@ -365,11 +379,11 @@ impl Desc {
         }
         if !self.force {
             let (tx, ty) = self.target.tiles();
-            if !self.usc_tile_words().1 {
+            if !self.target.linear() && !self.usc_tile_words().1 {
                 return Err(Error::Unmeasured(format!("USC words for {} tiles of 32x32 ({w}x{h})", tx * ty)));
             }
-            if self.target.linear() && !self.usc_linear_c().1 {
-                return Err(Error::Unmeasured(format!("USC +0xc of a linear {w}x{h} target")));
+            if self.target.linear() && self.usc_linear_words().is_none() {
+                return Err(Error::Unmeasured(format!("USC words of a linear {w}x{h} target (padded size not measured)")));
             }
             if self.target.fbc() && !self.fbc_nibble().1 {
                 return Err(Error::Unmeasured(format!("FBC entry of a {w}x{h} target")));
@@ -398,6 +412,6 @@ mod linear_c_tests {
         }
         let ok = |w, h| Desc::new(Target { width: w, height: h, tiling: Tiling::Linear, format: Format::Rgba8 }).usc_linear_c().1;
         assert!(ok(32, 32) && ok(64, 64) && ok(64, 32) && ok(100, 36));
-        assert!(!ok(96, 48) && !ok(128, 128) && !ok(256, 32) && !ok(1080, 2410));
+        assert!(ok(96, 48) && ok(128, 128) && ok(256, 32) && ok(1080, 2410) && !ok(4096, 4096) && !ok(4096, 64));
     }
 }

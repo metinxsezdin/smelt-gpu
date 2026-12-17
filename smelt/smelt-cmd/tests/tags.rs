@@ -51,13 +51,15 @@ fn draws_and_sizes_are_checked() {
     assert!(matches!(build(&d, &geom(), 0).err(), Some(Error::Unmeasured(_))));
     d.force = true;
     assert!(build(&d, &geom(), 0).is_ok());
-    // Measured tile counts are accepted (48: 4 tiles, 100x36: 8 tiles), linear by the cap12 rule (1/2/4/8 tiles, sides below 256).
+    // Measured tile counts are accepted (48: 4 tiles, 100x36: 8 tiles), linear by padded size.
     assert!(build(&Desc::baseline(48), &geom(), 0).is_ok());
     assert!(build(&Desc::new(Target::new(100, 36)), &geom(), 0).is_ok());
     let lin = |w, h| Desc::new(Target { tiling: Tiling::Linear, ..Target::new(w, h) });
     assert!(build(&lin(100, 36), &geom(), 0).is_ok());
     assert!(build(&lin(64, 64), &geom(), 0).is_ok());
-    assert!(matches!(build(&lin(256, 32), &geom(), 0).err(), Some(Error::Unmeasured(_))));
+    // Linear: the padded sizes of smelt_cmd::size (cap12 + cap16), full screen included; 4096 wide is not measured.
+    assert!(build(&lin(256, 32), &geom(), 0).is_ok() && build(&lin(1080, 2410), &geom(), 0).is_ok());
+    assert!(matches!(build(&lin(4096, 64), &geom(), 0).err(), Some(Error::Unmeasured(_))));
     // FBC entry: measured at 256x256 only past 128.
     assert!(build(&Desc::baseline(256), &geom(), 0).is_ok());
     assert!(matches!(build(&Desc::new(Target::new(256, 128)), &geom(), 0).err(), Some(Error::Unmeasured(_))));

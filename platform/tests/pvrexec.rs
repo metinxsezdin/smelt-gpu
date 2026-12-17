@@ -451,6 +451,23 @@ fn linear_64x64_runs_on_the_recorder() {
     assert_eq!((d.layout.image_size, d.usc_linear_c()), (0x4000, (0x8000_4460, true)), "cap12 l64");
 }
 
+/// Larger linear targets (cap16 rules, smelt_cmd::size): 256x256 has the extra buffer, 512x512 the same, the TDM
+/// stream behind it; both are planned and submitted on the recorder.
+#[test]
+fn linear_256_and_512_run_on_the_recorder() {
+    let Some(dir) = data_dir() else {
+        eprintln!("SKIP: no SMELT_TRI_DATA");
+        return;
+    };
+    for (side, extra, ta) in [(256u64, 0x1000u64, 0u64), (512, 0x1000, 0)] {
+        let r = rig(dir.clone(), true, 0, (side * side * 4) as usize);
+        let (status, err, _) = commit(r.exec.clone(), &Pass { side, ..Default::default() });
+        assert_eq!(status, CommandBufferStatus::COMPLETED, "{side}: {err:?}");
+        let l = r.exec.runs()[0].desc.clone().unwrap().layout;
+        assert_eq!((l.extra_size, l.ta_buf_size, l.tdm_stream), (extra, ta, l.consts + 0x20000 + extra), "{side}");
+    }
+}
+
 #[test]
 fn refusals_are_named_and_send_nothing() {
     let dir = data_dir().unwrap_or_else(|| PathBuf::from("/nonexistent"));
@@ -469,7 +486,7 @@ fn refusals_are_named_and_send_nothing() {
         ("Shader", Pass { vertex_fn: "v_unknown", ..Default::default() }),
         ("MissingData", Pass { positions: TRI[..4].to_vec(), ..Default::default() }),
         ("Geometry", Pass { positions: skewed, draws: vec![(3, 0, 6)], ..Default::default() }),
-        ("Target", Pass { side: 256, ..Default::default() }), // linear sides of 256: TDM stream address differs (cap12)
+        ("Target", Pass { side: 4096, ..Default::default() }), // linear 4096x4096: padded size never measured
         ("Translate", Pass { viewport: Some([0.0, 0.0, 16.0, 16.0, 0.0, 1.0]), ..Default::default() }),
         ("Shader", Pass { frag: "b22", ..Default::default() }), // dot: needs the splat convert, refused by the compiler
         ("Shader", Pass { frag: "t_unfused", ..Default::default() }), // c*k1+k2 without fma: needs a temporary, refused

@@ -180,7 +180,8 @@ def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, 
     if t in tab: words = list(tab[t])
     else:
         n = max(x for x in tab if x <= t) if t >= 1 else 1
-        words = list(tab[n]); warn('warning: USC words for %d tiles unknown; those of %d tiles used [guess]' % (t, n))
+        words = list(tab[n])
+        if not (linear and (p2(W), p2(H)) in USC_LINEAR_08): warn('warning: USC words for %d tiles unknown; those of %d tiles used [guess]' % (t, n))
     if not fbc_on and not linear: words[3] = words[3] & ~0xff   # s10, s11: +c low byte 0 [meas, 32x32 only]
     if linear and (p2(W), p2(H)) in USC_LINEAR_08:
         u8 = USC_LINEAR_08[(p2(W), p2(H))]; L = (p2(W) * p2(H) // 1024).bit_length() - 1

@@ -292,3 +292,21 @@ captri `tiling=linear` log mode, SP/cap12 (jobs.txt, pred.txt written first, out
   PDS da0003f000 +0x80); 1080x2410: TA +0x10 / 3D +0x90 = 0376c000 and the TDM stream move.
 - smelt-cmd now accepts linear targets of 1, 2, 4 or 8 tiles with sides below 256.
 - **[meas] 64x64 linear ran** with our own words (platform API phone_tri, 06:14): PASS 4032/4032 inside pixels, nothing outside.
+
+## 8. Large linear targets (cap16, 2026-12-17)
+
+Rules from 12 cap16 fit captures (160x32 to 2048x2048, 720x1280), frozen in pvr/tools/mksize.py before the blind
+batch; with cap12 all 18 linear captures are rebuilt word for word (mksize --check and
+smelt-cmd/tests/targets.rs `linear_sizes_against_cap12_and_cap16`). Code: smelt/smelt-cmd/src/size.rs, the one
+place for size rules (pass end-of-tile words by tile count, cap19, belong there too).
+
+- After the constants (consts + 0x20000), in order: the ta buffer, the extra buffer, the TDM stream.
+- ta buffer: flags 0x0500000000000103, page(8 * tiles), present when 8 * tiles > 0xf00 (512+ tiles yes, 256 no).
+  TA +0x10 and 3D +0x90 then point to its start instead of 0x8000122100.
+- Extra buffer: flags 0x80000333, unreferenced, page(m * m / 64) for m = max(Wp, Hp) >= 256 (s06 has it too).
+- Linear USC 0xe000249400 +0/+8: a table by padded size (19 sizes, no rule). +4 = 0x80000400 | 0x40 >> L for
+  L = log2(Wp * Hp / 1024) <= 3, else 0x80000400 (this is the "+4 at 6 tiles" case: 96x48 pads to 128x64, L = 3).
+- Blind batch (6 sizes, SP/cap16/blind) not run yet: PHONE-STOP. iOS layer sizes: none in M0-NOTES.
+- Vendor fence timing (first poll after the 130.10 kick already signalled in all 21 cap12/cap16 runs): upper bound
+  on GPU time after the kick call returned 1.7-2.5 ms for every size, 2048x2048 and 1080x2410 included
+  (1080x2410: kick call 3.25 ms, signalled by 5.75 ms).

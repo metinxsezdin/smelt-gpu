@@ -138,6 +138,13 @@ fn hidden(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
     v.push((l.vertex, 0x1000, Z | 0x333, "rawtri vertex"));
     v.push((l.readback, l.readback_size, Z | 0x33, "rawtri readback"));
     v.push((0xf0_0001_0000, 0x1000, Z | 0x333, "rawtri image_state"));
+    // Large targets [fit cap16]: the buffer TA +0x10 / 3D +0x90 point to, and the unreferenced one after it.
+    if l.ta_buf_size != 0 {
+        v.push((l.ta_buf, l.ta_buf_size, 0x0500_0000_0000_0103, SUB));
+    }
+    if l.extra_size != 0 {
+        v.push((l.extra, l.extra_size, Z | 0x333, SUB));
+    }
     v
 }
 

@@ -1,0 +1,75 @@
+//! Size rules: everything that changes with the target size, in one place (TARGET-NOTES 7, 8; pvr/tools/mksize.py,
+//! whose rules were frozen before the cap16 blind runs). `desc.rs` (single target) uses it; the pass builder
+//! (`passes.rs`, end-of-tile words by tile count, cap19) should put its per-size words here too.
+//!
+//! Measured on linear targets [fit: cap12 9 sizes + cap16 12 sizes + s08 s13; all 18 captures word for word]:
+//! - the allocations after the constants (`ta_buf_size`, `extra_size`), which move the TDM stream;
+//! - the linear USC words 0xe000249400 +0/+4/+8 (`linear_usc`), by padded size.
+
+fn page(n: u64) -> u64 {
+    (n + 0xfff) & !0xfff
+}
+
+/// The padded (power-of-two) size.
+pub fn padded(w: u32, h: u32) -> (u32, u32) {
+    (w.next_power_of_two(), h.next_power_of_two())
+}
+
+/// 32x32 tiles of the exact size.
+pub fn tiles(w: u32, h: u32) -> u32 {
+    w.div_ceil(32) * h.div_ceil(32)
+}
+
+/// Bytes of the buffer (flags 0x0500000000000103) the vendor allocates right after the constants when 8 * tiles >
+/// 0xf00; TA +0x10 and 3D +0x90 then point to its start instead of 0x8000122100. 0 = none [fit cap16: present at
+/// 512 tiles and more, absent at 256 and fewer].
+pub fn ta_buf_size(w: u32, h: u32) -> u64 {
+    let t = tiles(w, h) as u64;
+    if 8 * t > 0xf00 { page(8 * t) } else { 0 }
+}
+
+/// Bytes of the unreferenced 0x80000333 buffer after the ta buffer: page(m * m / 64) for m = max(Wp, Hp) >= 256,
+/// else 0 [fit cap16; s06 (256x256 optimal) has it too].
+pub fn extra_size(w: u32, h: u32) -> u64 {
+    let (wp, hp) = padded(w, h);
+    let m = wp.max(hp) as u64;
+    if m >= 256 { page(m * m / 64) } else { 0 }
+}
+
+/// Linear USC +0 and +8 by padded size [meas cap12, cap16, s08, s13]. Meaning unknown: no rule, a table.
+pub const USC_LINEAR_08: [((u32, u32), (u32, u32)); 19] = [
+    ((32, 32), (0x0000_019c, 0x6520_019c)), ((64, 32), (0x0000_019c, 0x6520_019c)), ((32, 64), (0x0000_019c, 0x6520_019c)),
+    ((64, 64), (0x0000_019c, 0x6520_019c)), ((128, 64), (0x0000_019c, 0x6520_019c)), ((64, 128), (0x0000_019c, 0x6520_019c)),
+    ((256, 32), (0x0000_019c, 0x6520_019c)), ((32, 256), (0x0000_019c, 0x6520_019c)),
+    ((128, 128), (0x4000_019c, 0x6520_019c)), ((256, 128), (0x2000_019c, 0x0128_019c)), ((256, 256), (0x0400_019c, 0x2128_019c)),
+    ((512, 256), (0x0008_019c, 0x2528_019c)), ((512, 512), (0x0020_019c, 0x2480_019c)), ((1024, 512), (0x0100_019c, 0x24a0_019c)),
+    ((1024, 1024), (0x0080_019c, 0x25a0_019c)), ((2048, 1024), (0x0040_019c, 0x2560_019c)), ((1024, 2048), (0x0040_019c, 0x6588_019c)),
+    ((2048, 2048), (0x0010_019c, 0x2530_019c)), ((2048, 4096), (0x0800_019c, 0x44e0_019c)),
+];
+
+/// Linear USC +0, +4, +8, or None when the padded size was never measured. +4 = 0x80000400 | 0x40 >> L for L =
+/// log2(Wp * Hp / 1024) <= 3, else 0x80000400 [fit: all 18].
+pub fn linear_usc(w: u32, h: u32) -> Option<[u32; 3]> {
+    let p = padded(w, h);
+    let &(_, (a, c)) = USC_LINEAR_08.iter().find(|(k, _)| *k == p)?;
+    let l = (p.0 as u64 * p.1 as u64 / 1024).ilog2();
+    Some([a, 0x8000_0400 | if l <= 3 { 0x40 >> l } else { 0 }, c])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffers_and_words_of_known_sizes() {
+        assert_eq!((ta_buf_size(1080, 2410), extra_size(1080, 2410)), (0x6000, 0x40000));
+        assert_eq!((ta_buf_size(1024, 512), extra_size(512, 256)), (0x1000, 0x1000));
+        assert_eq!(ta_buf_size(512, 256), 0);
+        assert_eq!((ta_buf_size(256, 256), extra_size(256, 256)), (0, 0x1000));
+        assert_eq!((ta_buf_size(128, 128), extra_size(128, 128)), (0, 0));
+        assert_eq!(linear_usc(96, 48), Some([0x0000_019c, 0x8000_0408, 0x6520_019c]));
+        assert_eq!(linear_usc(64, 64), Some([0x0000_019c, 0x8000_0410, 0x6520_019c]));
+        assert_eq!(linear_usc(1080, 2410), Some([0x0800_019c, 0x8000_0400, 0x44e0_019c]));
+        assert_eq!(linear_usc(4096, 4096), None);
+    }
+}

@@ -533,6 +533,13 @@ pub fn usc_words(d: &Desc) -> Vec<BitPatch> {
         let (c, ok_c) = d.usc_linear_c();
         w[3] = c;
         c_name = "USC word +0xc of a linear target";
+        match d.usc_linear_words() {
+            Some(abc) => {
+                w[..3].copy_from_slice(&abc);
+                k = Measured;
+            }
+            None => k = Guess,
+        }
         if !ok_c {
             k = Guess;
         }

@@ -134,3 +134,36 @@ fn targets_against_the_16_runs() {
     }
     assert!(bad.is_empty(), "{} wrong words with the full rules", bad.len());
 }
+
+/// Linear targets of cap12 and cap16 (TARGET-NOTES 7, 8): the rules in `smelt_cmd::size` against all 18 captures
+/// word for word. Needs $SMELT_CMD_DATA with `sz32/`, `cap12/out/` and `cap16/out/`; skipped otherwise.
+#[test]
+fn linear_sizes_against_cap12_and_cap16() {
+    let Some(d) = std::env::var_os("SMELT_CMD_DATA").map(PathBuf::from).filter(|d| d.join("cap16/out/f256.log").is_file()) else {
+        eprintln!("SKIP: set SMELT_CMD_DATA to the folder with sz32/, cap12/out/ and cap16/out/ (vendor data, not in the repo)");
+        return;
+    };
+    let sz32 = Snapshot::load_tri(&d.join("sz32")).expect("sz32");
+    let runs: [(&str, &str, u32, u32); 18] = [
+        ("cap16", "f160x32", 160, 32), ("cap16", "f192x32", 192, 32), ("cap16", "f32x192", 32, 192), ("cap16", "f224x32", 224, 32),
+        ("cap16", "f256", 256, 256), ("cap16", "f512x256", 512, 256), ("cap16", "f512", 512, 512), ("cap16", "f1024x512", 1024, 512),
+        ("cap16", "f1024", 1024, 1024), ("cap16", "f2048x1024", 2048, 1024), ("cap16", "f2048", 2048, 2048),
+        ("cap16", "f720x1280", 720, 1280), ("cap12", "lscr", 1080, 2410), ("cap12", "h_200x120", 200, 120),
+        ("cap12", "h_48x80", 48, 80), ("cap12", "l96x48", 96, 48), ("cap12", "l128", 128, 128), ("cap12", "lwide", 256, 32),
+    ];
+    let mut bad = Vec::new();
+    for (cap, run, w, h) in runs {
+        let t = target(w, h, true, false);
+        let desc = Desc::new(t);
+        desc.check().unwrap_or_else(|e| panic!("{run}: {e}"));
+        let tr = truth(&d.join(cap).join("out"), run);
+        let s = score(&prepare(&sz32, &desc), &sz32, &tr);
+        println!("{cap} {run} {w}x{h}: changed words {} / {}, all {} / {} in {} buffers", s.changed_right, s.changed, s.right, s.total, s.bufs);
+        assert!(s.bufs > 20, "{run}: only {} buffers matched", s.bufs);
+        bad.extend(s.wrong.iter().map(|x| format!("{run}: {x}")));
+    }
+    for b in &bad {
+        println!("WRONG {b}");
+    }
+    assert!(bad.is_empty(), "{} wrong words", bad.len());
+}
