@@ -78,7 +78,7 @@ fn main() -> Result<(), String> {
             usc: pix_words.clone().unwrap_or_else(|| rd(smelt_cmd::fixed::U_PIX, pix_end as usize + 1).unwrap()),
             desc: rd(PDS + 0x1db80, 4).unwrap().try_into().unwrap(),
             code: rd(PDS + 0x1dc00, 4).unwrap(),
-            douti: rd(PDS + 0x1dc80, 1).unwrap(),
+            douti: rd(PDS + 0x1dc80, 6).unwrap(), // the whole 6-word DOUTI block (TARGET4-NOTES 15)
             ie: rd(0xed_0000_0d10, 4).unwrap().try_into().unwrap(),
         },
         image: smelt_cmd::texstate::sampled_image(4, 4, tex_va, smelt_cmd::texstate::Format::Rgba8, "rgba", None)?,

@@ -1,6 +1,8 @@
 # Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-17, evening)
 
-Read this first. It assumes no knowledge of earlier conversations. Older steps and results: `HISTORY.md`.
+Read this first. It assumes no knowledge of earlier conversations.
+
+**2026-12-17, 23:40: the work is back with Claude (Gemini stopped by the user). Gemini: do not resume unless the user asks.** Older steps and results: `HISTORY.md`.
 
 ## 1. What this is
 
@@ -91,12 +93,11 @@ In the three runs that passed, the vertex program and the base of the job are st
 
 ## 6. Next steps, in this order
 
-1. **Targets of the iOS passes** (24,992 binds = 18.4 %). The two sampling shapes compile, but their passes also carry an RGBA16F and an R32F target
-   that those draws do not touch (1,819 passes). To prove: the pass and target words of that 3-target layout for a draw that writes only colour 0.
-   `capios/` and `capff2/` hold vendor captures in this layout. Our builder still differs in 110 words from the shape B capture: 71 are program
-   placement, the rest is grouped by cause in `pvr/TARGET4-NOTES.md` 14.2.
-2. **Connect compiler and command side:** map `isel::BlockWord` to `draws::ConstSrc` in `platform/` (`pvr/DRAWS-NOTES.md`, last section).
-3. **The present job** (section 5).
+1. **Targets of the iOS passes:** DONE offline. Shape B reached-word diff is 0, but with the USC programs, literals and some PDS
+   blocks taken from the capture (`examples/pass_assemble.rs`), so the pass words are ours, the shader parts are not yet. 3-target c0-only
+   layout checked against 7 captures (`tests/passes.rs`, `ios_3target_c0_only_against_captures`).
+2. **Connect compiler and command side:** DONE (`platform/src/pvrtex.rs`, `fin_frag_job`). map `isel::BlockWord` to `draws::ConstSrc` in `platform/` (`pvr/DRAWS-NOTES.md`, last section).
+3. **The present job:** SOLVED (section 5); the same 1-word copy was also fixed in `examples/tex_job.rs`.
 4. **First own RGBA16F target:** DONE (`own16_b` PASS 1024/1024 at 22:54; linear EOT target VA rule encoded in `size::usc_addr_words`).
 5. **In-place reads:** `path_blit` (6,202 binds) and `fixed_frag_lph_cph` (19,192 binds): `pvr/INTR-NOTES.md`, last section. For `path_blit` the
    compiler recognises the shape and refuses it. A version that returns the captured program group by group exists only locally
