@@ -5,6 +5,7 @@
   valu.py abank CAP7                     A-slot source rules S1/K1 on hand-labelled cap7 groups (TARGET4-NOTES section 6)
   valu.py cap8 CAP8 [--blind]            batch-8 rules M1 F1 K1 H1 P1 (section 7 of TARGET4-NOTES); --blind scores the
                                          frozen predictions on CAP8/blind once (rules fixed in this file beforehand)
+  valu.py cap13 CAP13 [--blind]          isolated-group form table I1 (TARGET4-NOTES section 8); --blind scores it once
   valu.py check CAP7 [OLD_DIR...]        score the rules: fit runs and held-out runs (spec.json `held`) of cap7 apart,
                                          OLD_DIR (cap3/vert, cap4/out, cap5/out, cap2/frag) = captures made before the
                                          rules, i.e. held out. Prints counts only. Exit 1 if a rule misses.
@@ -213,6 +214,91 @@ def cap8(a):
 
 g_ = g
 
+# ---- batch 13 (cap13): isolated single operations (one ALU group, result to a temp read by an output) -------------
+# I1: such a group = TEMPLATE(op, operand kinds) with the register fields rewritten (F1; C = 14, 21, 25, regs < 8).
+# Template and slot of each operand come from one fit run of the same key; a table constant keeps its template code.
+FC = (14, 21, 25)
+SLOTF = {'A': FA, 'B': FB, 'C': FC}
+RIDX = {'z': 2, 'w': 3, 'q0': 4, 'q1': 5, 'q2': 6, 'q3': 7}
+
+
+def operands(comp, sh):
+    out = []
+    for k, name, val in comp[1:]:
+        if k == 'R': out.append(('R', RIDX[name]))
+        else:
+            r = sreg(sh, val)
+            out.append(('S', r) if r is not None else ('K', val))
+    return out
+
+
+def ikey(op, ops):
+    ks = [k for k, _ in ops]
+    if op in ('mul', 'fma', 'nfma', 'add'): ks[:2] = sorted(ks[:2])
+    return (op, tuple(ks))
+
+
+def islots(ws, ops):
+    """slot of every R/S operand: the unique slot whose F1 field equals its register (None if not unique)"""
+    sl = []
+    for k, r in ops:
+        if k == 'K': sl.append(None); continue
+        c = [s for s, f in SLOTF.items() if g(ws, f) == r]
+        sl.append(c[0] if len(c) == 1 else None)
+    return sl
+
+
+def itemplates(D):
+    import json
+    spec = json.load(open(os.path.join(D, 'spec.json'))); T = {}
+    for n in sorted(spec):
+        if spec[n]['fam'] != 'I': continue
+        p = os.path.join(D, 'out', n + '.va.ta3d'); a_ = alu(p)
+        if len(a_) != 1: continue
+        ops = operands(spec[n]['comps'][0], shmap(p)); sl = islots(a_[0], ops)
+        if any(x is None for (k, _), x in zip(ops, sl) if k != 'K'): continue
+        ks = [k for k, _ in ops]
+        T.setdefault(ikey(spec[n]['comps'][0][0], ops), (n, a_[0], ops, sl))
+    return T
+
+
+def ipredict(T, op, ops):
+    t = T.get(ikey(op, ops))
+    if not t: return None
+    n, ws, tops, tsl = t
+    # pair operands by kind in template order (commutative pairs were sorted in the key)
+    used = [False] * len(tops); ws = list(ws)
+    for k, r in ops:
+        j = next((j for j in range(len(tops)) if not used[j] and tops[j][0] == k and (k != 'K' or tops[j][1] == r)), None)
+        if j is None: return None
+        used[j] = True
+        if k != 'K': ws = put(ws, SLOTF[tsl[j]], r)
+    return ws
+
+
+def cap13(a):
+    import json
+    D = a[0]; T = itemplates(D)
+    if '--blind' not in a:
+        print('I0 isolated fit groups with an unambiguous slot for every R/S operand: %d keys' % len(T))
+        spec = json.load(open(os.path.join(D, 'spec.json'))); ok = 0
+        steps = [n for n in sorted(spec) if n.endswith('_step') and n != T[('fma', ('R', 'S', 'S'))][0]]
+        for n in steps:
+            p = os.path.join(D, 'out', n + '.va.ta3d'); c = spec[n]['comps'][0]
+            ok += ipredict(T, c[0], operands(c, shmap(p))) == alu(p)[0]
+        print('I1 register steps (fma R S S, other registers) from the template run %s: %d of %d'
+              % (T[('fma', ('R', 'S', 'S'))][0], ok, len(steps)))
+        return 0
+    B = os.path.join(D, 'blind'); spec = json.load(open(os.path.join(B, 'spec.json'))); ok = tot = np_ = 0
+    for n in sorted(spec):
+        if spec[n]['fam'] != 'I': continue
+        p = os.path.join(B, 'out', n + '.va.ta3d'); c = spec[n]['comps'][0]; a_ = alu(p)
+        pr = ipredict(T, c[0], operands(c, shmap(p)))
+        if pr is None: np_ += 1; print('BLIND %-16s no template' % n); continue
+        tot += 1; ok += len(a_) == 1 and pr == a_[0]; print('BLIND %-16s %s' % (n, 'R' if len(a_) == 1 and pr == a_[0] else 'W'))
+    print('BLIND I1 isolated groups byte for byte %d of %d (%d without a template)' % (ok, tot, np_))
+    return 0
+
 
 def check(a):
     cap = a[0]; spec = json.load(open(os.path.join(cap, 'spec.json'))); held = {n for n, v in spec.items() if v['held']}
@@ -276,5 +362,5 @@ def dump(a):
 
 if __name__ == '__main__':
     a = sys.argv[1:]
-    if not a or a[0] not in ('dump', 'check', 'abank', 'cap8'): print(__doc__); sys.exit(2)
-    sys.exit({'check': check, 'abank': abank, 'cap8': cap8, 'dump': lambda x: dump(x) or 0}[a[0]](a[1:]))
+    if not a or a[0] not in ('dump', 'check', 'abank', 'cap8', 'cap13'): print(__doc__); sys.exit(2)
+    sys.exit({'check': check, 'abank': abank, 'cap8': cap8, 'cap13': cap13, 'dump': lambda x: dump(x) or 0}[a[0]](a[1:]))
