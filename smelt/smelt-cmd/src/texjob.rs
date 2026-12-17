@@ -83,7 +83,7 @@ pub fn tex_job(j: &TexJob, pl: &Pipeline, alloc: &Alloc, page0: &Page0) -> Resul
     let mut st = consts_blk[0x110 / 4..0x110 / 4 + 23].to_vec();
     st[4] = o.state0.1;
     st[5] |= 0x8000_0000;
-    st[16] = 2;
+    st[16] = prog.vs_outputs - 4; // [meas: 2 with 6 outputs, 4 with 8 (f2_fma2)]
     st[15] = st[15] & 0x00ff_ffff | prog.vs_outputs << 24;
     blocks.push(blk("draw 0 full state", o.state0.0, st));
     for (a, w) in &o.objects {

@@ -67,7 +67,7 @@ pub fn build(base: &Snapshot, ops: &Operands) -> Result<Snapshot, String> {
     let mut st = consts_blk[0x110 / 4..0x110 / 4 + 23].to_vec();
     st[4] = o.state0.1;
     st[5] |= 0x8000_0000; // [meas lod13, blur1: set in every textured capture, clear in rawtri; meaning open]
-    st[16] = 2; // [meas lod13, blur1: 2 in every textured capture, 0 in rawtri; meaning open]
+    st[16] = ops.prog.vs_outputs - 4; // [meas: 2 with 6 outputs (lod13, blur1, blurC), 4 with 8 (f2_fma2), 0 in rawtri (4); varying words]
     st[15] = st[15] & 0x00ff_ffff | ops.prog.vs_outputs << 24;
     put(&mut s, o.state0.0, &st, "draw 0 full state")?;
     // fixed program blocks (fixed::all_blocks, PDS page 0): not in a mkk03 base; the base's own code stays
