@@ -5,6 +5,7 @@
   valu.py abank CAP7                     A-slot source rules S1/K1 on hand-labelled cap7 groups (TARGET4-NOTES section 6)
   valu.py cap8 CAP8 [--blind]            batch-8 rules M1 F1 K1 H1 P1 (section 7 of TARGET4-NOTES); --blind scores the
                                          frozen predictions on CAP8/blind once (rules fixed in this file beforehand)
+  valu.py sec9 CAP15 CAP18 VS54 CAP22         P1 walk (column-major), fetch registers V1/V1' (TARGET4-NOTES 9-10)
   valu.py cap13 CAP13 [--blind]          isolated-group form table I1 (TARGET4-NOTES section 8); --blind scores it once
   valu.py check CAP7 [OLD_DIR...]        score the rules: fit runs and held-out runs (spec.json `held`) of cap7 apart,
                                          OLD_DIR (cap3/vert, cap4/out, cap5/out, cap2/frag) = captures made before the
@@ -360,7 +361,73 @@ def dump(a):
                                                               ' '.join('%08x' % w for w in f['douti'])))
 
 
+# ------------------------------------------------------------------ section 9 / 10 checks (cap15, cap18, vs54, cap22)
+def _fields(ws):
+    bit = lambda b: (ws[b // 32] >> (b % 32)) & 1 if b // 32 < len(ws) else 0
+    f = lambda bs: sum(bit(b) << i for i, b in enumerate(bs))
+    return f([6, 12, 20, 19, 29, 28]), f([22, 32, 38, 40, 50])
+
+
+def _rows(gs):
+    """matrix rows: 4 consecutive 2/3-word groups with B = R0..R3 followed by a one-word output group"""
+    out, i = [], 0
+    while i + 4 < len(gs):
+        w = gs[i:i + 4]
+        if all(len(g) > 1 for g in w) and len(gs[i + 4]) == 1 and [_fields(g)[1] for g in w] == [0, 1, 2, 3]:
+            out.append([_fields(g)[0] for g in w]); i += 5
+        elif all(len(g) > 1 for g in w) and i + 5 < len(gs) and len(gs[i + 5]) == 1 and [_fields(g)[1] for g in w] == [0, 1, 2, 3]:
+            out.append([_fields(g)[0] for g in w]); i += 6          # + u.b: one affine group after the four
+        else: i += 1
+    return out
+
+
+def _fetch(p):
+    import vtx
+    B = vtx.load_va(p); s = vtx.rd(B, vtx.STREAM, 40); i = s.index(0x10001da8); gd = vtx.rd(B, vtx.PDS + s[i + 2], 24)
+    reg = {}
+    for k in range(4, len(gd) - 1):
+        if gd[k + 1] != 7 or gd[k] & 0x7fff0000 and gd[k] >> 31 == 0 and gd[k] > 0x80000000: continue
+        ao, n = (gd[k] >> 13) & 0x3f, gd[k] & 0x1fff
+        off = (gd[k - 2] & 0xff) if gd[k - 1] == 0x80 else 0
+        for j in range(n): reg[off // 4 + j] = ao + j                # record word -> register
+    return {c: reg[4 + c] for c in range(4) if 4 + c in reg}
+
+
+def sec9(a):
+    """valu.py sec9 CAP15 CAP18 VS54 CAP22: rules of TARGET4-NOTES sections 9-10 over the captures; each line says whether
+    the rule was written before (pred) or after (fit) the capture was read."""
+    cap15, cap18, vs54, cap22 = a[:4]
+    when = {cap15: 'after', cap18: 'after', vs54: 'before', cap22: 'before'}
+    sc = []
+    # P1 orientation: u.m * pos row r reads A = base + 4c + r; pos * u.m reads base + 4r + c
+    for d in (cap15, cap18, vs54):
+        for p in sorted(glob.glob(os.path.join(d, 'out', '*.va.ta3d')) + glob.glob(os.path.join(d, 'blind', 'out', '*.va.ta3d'))):
+            n = name(p)
+            try: rows = _rows(vprog(p))
+            except (ValueError, TypeError): continue
+            if len(rows) != 4: continue
+            tr = n in ('p_order', 'xp_out2o')
+            b = rows[0][0]
+            ok = all(rows[r][c] == b + ((4 * r + c) if tr else (4 * c + r)) for r in range(4) for c in range(4))
+            sc.append(('P1 column-major walk' + (' (pos*u.m)' if tr else ''), n, ok, when[d]))
+    # V1' fetch registers (cap22 n_*): q.x used -> used components packed from R4 in component order, else R(4 + c)
+    for p in sorted(glob.glob(os.path.join(cap22, 'out', 'n_*.va.ta3d')) + glob.glob(os.path.join(cap22, 'blind', 'out', 'xn_*.va.ta3d'))):
+        n = name(p); used = sorted({'xyzw'.index(ch) for ch in n.split('_')[1] if ch in 'xyzw'})
+        if n == 'n_pz': used = [1]
+        got = _fetch(p)
+        v1 = {c: 4 + used[0] + i for i, c in enumerate(used)}
+        v1b = {c: 4 + i for i, c in enumerate(used)} if 0 in used else {c: 4 + c for c in used}
+        sc.append(("V1  (pred, 4 + first + rank)", n, got == v1, 'before'))
+        sc.append(("V1' (x used: packed, else natural)", n, got == v1b, 'after (written from cap22)'))
+    tot = {}
+    for rule, n, ok, w in sc:
+        print('%-40s %-12s %-5s rule written %s' % (rule, n, 'OK' if ok else 'FAIL', w))
+        k = (rule, w); t = tot.setdefault(k, [0, 0]); t[0] += ok; t[1] += 1
+    for (rule, w), (r, m) in tot.items(): print('TOTAL %-40s written %-28s %d/%d' % (rule, w, r, m))
+    return 0
+
+
 if __name__ == '__main__':
     a = sys.argv[1:]
-    if not a or a[0] not in ('dump', 'check', 'abank', 'cap8', 'cap13'): print(__doc__); sys.exit(2)
-    sys.exit({'check': check, 'abank': abank, 'cap8': cap8, 'cap13': cap13, 'dump': lambda x: dump(x) or 0}[a[0]](a[1:]))
+    if not a or a[0] not in ('dump', 'check', 'abank', 'cap8', 'cap13', 'sec9'): print(__doc__); sys.exit(2)
+    sys.exit({'check': check, 'abank': abank, 'cap8': cap8, 'cap13': cap13, 'sec9': sec9, 'dump': lambda x: dump(x) or 0}[a[0]](a[1:]))

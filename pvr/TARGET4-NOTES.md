@@ -224,3 +224,35 @@ no hang, iOS off. All checked runs PASS; the 12 u.m*pos runs have no expected pi
 - #4: the vertex gl_Position = u.m * pos is encodable from proven forms (b_mvp groups with M1 S fields, b_mvp word 2
   pattern). A 16-bit uniform needs no USC change. Still missing for a full #4: the vertex-fetch rule that maps used
   attribute components to registers (PDS side), and any #4 op outside the forms listed in sections 6-9.
+
+## 10. Batches vs54 (SP/c23vs) and cap22 (2026-12-17 18:42-18:45, vendor captures, own GLSL only)
+
+vs54: 25/25 PASS (18 fit + 7 blind), `pvr/sh/genvs54.py`, captri6 (`pvr/captri6.c`: vm, ubo, ubo2off, a3, a2=4), pred
+sha256 634ce200...e1d0. cap22: 52/52 PASS (40 fit + 12 blind), `pvr/sh/gencap22.py`, captri5 (a2f, a2sz), pred sha256
+0a226cfc...05a9. No fault, no hang, iOS off. Check: `valu.py sec9 SP/cap15 SP/cap18 SP/c23vs SP/cap22`.
+
+- Orientation proven by a picture: vm=1 matrix columns (1,0,0,0) (0,1,0,0) (0,0,0.5,0) (0,0,0.25,1) (the transposed walk
+  gives w = 1.125, a smaller triangle). P1 walk A = base + 4c + r: 12/12 cap15+cap18 (rule read off them), **21/21 vs54
+  (written before)**; pos * u.m walk A = base + 4r + c 2/2. With UBOs only the S base moves.
+- c = 3 bits 5/24 in rows 0-2: set when another attribute's groups are scheduled before the matrix (p_h4, s_full, s_order),
+  clear when after (s_mt). Word 2 one-hot as in section 9.
+- half4 attribute moved to a noperspective varying: cap8 h_q16 form (`0282ce0f 00400800 80008400`, `0382ce3f 80400a00`,
+  ...), unchanged by statement order, + u.b and the 16-bit fragment (H1 holds). unorm8x4 moved: one unpack group
+  `402388ca 807b1010` and four output moves.
+- uv = q * so.xy + so.zw: one fma group per component (UBO `0ca8062b 80400040`, `0ce8466b 80400240`; push `24a0062b
+  80400060`, `24e0466b 80400260`).
+- Second UBO = a separate DMA in the shared PDS program: push only `f4001000`; one UBO `f0001000 f4001810`; two UBOs
+  `f0001000 f0001810 f4004018`. The offset of so in the second UBO (0/16/32/48) changes neither USC nor PDS code.
+- Whole #4 pair (rgb * 16-bit uniform, alpha moved, two constant outputs, BGRA8) and texture at uv * colour: PASS.
+- Vertex fetch (cap22, rule V1' written after reading cap22, 18/18; the prediction V1 scored 16/18 before):
+  a DMA per run of consecutive used words of the record (ctrl = last << 31 | ao << 13 | words, base + byte offset);
+  pos (R0..R3) always; **if q.x is used, q's used components are packed from R4 in component order, otherwise component c
+  goes to R(4 + c)**. The shader's order of use does not matter (n_zx = n_xz). Formats: the raw words are fetched (rgba8,
+  rg8, rg16, half2 pair: 1 word; rgba16: 2; rg32: 2; rgba32: 4; half4 z/w only: the second word alone).
+- Conversion is in USC, one group with low 7 bits 0x4a before the first use; its second word names the format:
+  unorm8 `807b1010`, snorm8 `803b0010`, uscaled8 and uint32 byte split `80391010`, bgra8 3 words `00180010 80400010`,
+  rg8 `826b1010`, rg16/rgba16 unorm `826b1000` (rgba16: two groups), snorm16 `822b0000`. Integer shifts, masks,
+  bitfieldExtract, add and multiply use 2-3 word groups with low byte 0x78 or 0xa0 (not decoded yet); a dynamic index
+  into the push matrix adds `33646180 1790a541 840c0eb8` and `6003f10a 80100200` (indexed shared read, not decoded).
+- Open for a full encoder: the fields of the 0x4a conversion groups and the 0x78/0xa0 integer groups, and where the
+  second UBO's offset sits (DMA data words, not compared yet).
