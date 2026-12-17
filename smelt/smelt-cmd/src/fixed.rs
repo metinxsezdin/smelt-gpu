@@ -85,11 +85,13 @@ pub const TERM_HEADER: u32 = 0x0200_0000;
 pub const TERM_ONLY_W1: u32 = 0x0004_0003;
 /// Image state page 0xf040010000 +0/+4, before the SPM state at +0x20 [meas, never varied; meaning unknown].
 pub const SPM_PAGE_HEAD: [u32; 2] = [0xffff_efff, 0x0112_401f];
-/// Image state words +0x20/+0x24 that build.rs's target_state and copy_src_state leave out, and copy +0x10
-/// [meas, never varied in 108 / 73 inputs; meaning unknown].
+/// Image state words +0x20/+0x24 after build.rs's 0x20-byte target_state [meas, never varied in 108 inputs;
+/// meaning unknown]. (The copy source's +0x10/+0x20/+0x24 are build.rs UNKNOWN_TEX_COPY_*.)
 pub const TARGET_STATE_20: [u32; 2] = [0xfff, 0x0102_4000];
-pub const COPY_STATE_10: u32 = 0x100;
-pub const COPY_STATE_20: [u32; 2] = [0xfff, 0x0002_4000];
+/// PM meta table 0xfa00002000 (GFX-NOTES "PMMETA" [inf]): one 0x100-byte entry per PM buffer, +8 = 64-bit address
+/// 0xfa_0000_0000 + offset; entry 0 is offset 0 (only its high word is non-zero) [meas: identical in 112 inputs].
+pub const PM_META: u64 = 0xfa_0000_2000;
+pub const PM_META_OFFSETS: [u64; 6] = [0, 0x1000, 0x4000, 0x5000, 0x7000, 0x8000];
 
 /// The fixed blocks outside the PDS heap (0xed entry, terminate-only stream). `pds::render_blocks` has the rest.
 pub fn render_blocks(l: &Layout) -> Vec<Placed> {
@@ -109,17 +111,17 @@ pub fn render_blocks(l: &Layout) -> Vec<Placed> {
     let mut ts = Block::new("target state +0x20", 8);
     ts.set(0, TARGET_STATE_20[0], Unknown, "target state +0x20");
     ts.set(4, TARGET_STATE_20[1], Unknown, "target state +0x24");
-    let mut cs = Block::new("copy source state +0x10..", 0x18);
-    cs.set(0, COPY_STATE_10, Unknown, "copy source state +0x10");
-    cs.set(0x10, COPY_STATE_20[0], Unknown, "copy source state +0x20");
-    cs.set(0x14, COPY_STATE_20[1], Unknown, "copy source state +0x24");
+    let mut pm = Block::new("PM meta table", 0x100 * PM_META_OFFSETS.len());
+    for (i, off) in PM_META_OFFSETS.iter().enumerate() {
+        pm.set64(0x100 * i + 8, 0xfa_0000_0000 + off, Measured, "PM buffer address (0xfa heap + offset)");
+    }
     vec![
         Placed { va: ED_TABLE + 16 * ED_INDEX as u64, block: e },
         Placed { va: TERM_ONLY_STREAM, block: s },
         Placed { va: TERM_ONLY, block: t },
         Placed { va: l.spm_state - 0x20, block: h },
         Placed { va: l.target_state + 0x20, block: ts },
-        Placed { va: l.copy_src_state + 0x10, block: cs },
+        Placed { va: PM_META, block: pm },
     ]
 }
 
@@ -144,4 +146,73 @@ pub fn apply(s: &mut crate::snap::Snapshot, blocks: &[Placed]) -> Result<usize, 
         }
     }
     Ok(changed)
+}
+
+// ---------------------------------------------------------------- what the render still needs from the file
+
+/// Address ranges (start, bytes, what) the render still reads from the caller's file: program code only.
+/// Everything else is built (build.rs), generated (pds.rs, this module) or compiled. Addresses only; the
+/// bytes are the caller's at run time. OWNBYTES-NOTES.md section 1.
+pub const NEEDED: [(u64, u64, &str); 15] = [
+    (0xe0_0000_0000, 0x00c, "USC page 0 program +0 (started by the PDS page 0 stubs [inf])"),
+    (0xe0_0000_0100, 0x03c, "USC page 0 program +0x100 (role unknown)"),
+    (0xe0_0000_0400, 0x004, "USC page 0 lone end group +0x400"),
+    (0xe0_0000_0800, 0x0bc, "USC page 0 program +0x800 (context-store shaped)"),
+    (0xe0_0021_6300, 0x650, "context store/resume USC programs (8)"),
+    (0xda_0001_2d00, 0x120, "context SP programs (4; PDS SP words not decoded)"),
+    (U_BG, 0x14, "bg USC program"),
+    (U_PRBG, 0x28, "prbg USC program"),
+    (U_SPM + 0x10, 0x30, "USC 0xe000249400 tail (the first 4 words are build.rs patches)"),
+    (U_VS, 0xcc, "vertex USC program (tri.vert stand-in)"),
+    (U_SH, 0x14, "shared USC program"),
+    (U_PIX, 0x14, "per-pixel USC program"),
+    (U_FRAG, 0x3c, "per-draw fragment USC program (replaced by the compiler's in pvrexec)"),
+    (U_EOR, 0x0c, "end-of-render USC +0..+8 (+0/+4 build.rs patches when linear)"),
+    (U_EOR + 0xc, 0x1c, "end-of-render USC +0xc..+0x24 (+0xc build.rs patch when linear)"),
+];
+
+/// Zeroes every word of the caller's buffers except the `NEEDED` ranges. Returns the number of non-zero words cleared.
+pub fn keep_needed_only(s: &mut crate::snap::Snapshot) -> usize {
+    let mut n = 0;
+    for b in &mut s.bufs {
+        for (i, w) in b.words.iter_mut().enumerate() {
+            let va = b.va + 4 * i as u64;
+            if *w != 0 && !NEEDED.iter().any(|(a, len, _)| *a <= va && va < a + len) {
+                *w = 0;
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// What `prepare` did: words written by build.rs and by pds.rs/fixed.rs, and words cleared by needed-only.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Prepared {
+    pub built_written: usize,
+    pub built_changed: usize,
+    pub own_changed: usize,
+    pub cleared: usize,
+}
+
+/// The common preparation of pvrexec `run_desc` and examples/draw.rs, after `relocate` (and the FBC table drop):
+/// build with our own geometry context input, apply, then write pds.rs + fixed.rs blocks. With `needed_only`
+/// (off by default; not run on the phone yet) every word outside `NEEDED` is cleared first.
+pub fn prepare(s: &mut crate::snap::Snapshot, d: &crate::Desc, sync_fw_addr: u32, needed_only: bool)
+    -> Result<(crate::Built, Prepared), String> {
+    let built = crate::build(d, &geom_ctx_input(), sync_fw_addr).map_err(|e| e.to_string())?;
+    let mut p = Prepared::default();
+    if needed_only {
+        p.cleared = keep_needed_only(s);
+    }
+    let (n, c) = s.apply(&built)?;
+    p.built_written = n;
+    p.built_changed = c;
+    p.own_changed = apply(s, &all_blocks(&d.layout))?;
+    Ok((built, p))
+}
+
+/// The switch for `prepare`'s needed-only mode: environment variable SMELT_NEEDED_ONLY=1 (default off).
+pub fn needed_only_from_env() -> bool {
+    std::env::var("SMELT_NEEDED_ONLY").is_ok_and(|v| v == "1")
 }
