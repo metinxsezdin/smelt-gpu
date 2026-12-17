@@ -1,22 +1,31 @@
-//! Varyings in fragment shaders: the state a varying needs, from the captures b24-b33 (ISA-FRAG-NOTES 5-6,
-//! decoded 2026-12-17). What is decoded is the PDS side: the DOUTI (iterator) issues, their PDS block, and the
-//! fragment entry of the PDS indirect-state heap (0xed00000000 + 16 x st+0x14 index). What is NOT decoded is the
-//! per-pixel USC program that reads the iterated values: its first words (`2011188c a1000090`, `a0111a0c`,
-//! `a091120c`, ...), the `9c` group and the `aa` tail word. So no varying program is emitted; `describe` gives the
-//! state only, and instruction selection refuses with `REFUSAL`.
+//! Varyings in fragment shaders: the PDS state a varying needs (ISA-FRAG-NOTES 5-6) and the per-pixel USC program
+//! that reads the iterated values (pvr/TARGET4-NOTES.md rules I1, I2, D1; captures cap7 and cap2 b24-b29).
 //!
+//! PDS side [fit b24, b28; held out b25-b27, b31, b32]: the DOUTI (iterator) issues, their PDS block, and the fragment
+//! entry of the PDS indirect-state heap (0xed00000000 + 16 x st+0x14 index).
 //! Field layout (bit n = bit n%32 of word n/32 of the 64-bit DOUTI source, Mesa `pdsc_douti_src0` names):
 //! offset 0-7 and 8-15 (always equal in the captures; Mesa: f16 / f32 offset), perspective 16, size 18-19
 //! (components - 1), shade model 24-25 (3 = gouraud, 0 = flat from vertex 0), dest 54-61, last 63.
 //! The issue order: W first (dest 0, offset 0, 1D, gouraud, no perspective) when a perspective varying or FC.w
-//! is used; then each varying, offset 2 + 8 x index + 2 x component, dest counting up.
+//! is used; then each varying, offset 2 + 8 x index + 2 x component, dest counting up. A no_perspective varying has no
+//! W issue: one issue dest 0, perspective 0 (`030c0202 80000000`, rule D1) [fit k20; held out k16, k17, k22, k24, k27].
+//!
+//! USC side (`select_pixel`), two forms, both one varying of 4 components:
+//! - move (`colour = v`, any order: the order is in the issues, b26): `2000188c | p a1000090`, then constant words;
+//! - multiply (`colour.k = v.k * u.j`, u a uniform float): start word `a0001a0c | p`, one float ALU group per channel
+//!   (A = the uniform's shared register, B = the iterated component, rule I2), then constant words.
+//!
+//! `p` = bits 16 and 20 of the start word = perspective iteration (rule I1; bit 20 alone = W used, b31, one sample).
+//! Bit 7 of the start word = f16 iteration with packed f16 groups (k25, k29, k30): **not emitted** (fields not decoded);
+//! half shaders are lowered to f32 (lower.rs) and get the f32 form.
+//! Constant words (never vary across the captures that have the form, meaning UNKNOWN) are named `*_TAIL`.
 
-use crate::ir::{Func, Input, Op, Output};
+use crate::ir::{BinOp, Func, Input, Op, Output, Scalar, Stage};
 use crate::Error;
 
-/// Error text for a fragment shader that reads a varying.
-pub const REFUSAL: &str = "varying input: the per-pixel USC program that reads iterated values is not decoded (start \
-words 2011188c a1000090 / a0111a0c, the 9c group, the aa tail); the PDS state is available from varying::describe";
+/// Error text for a per-draw fragment program (isel::select_fragment) that reads a varying.
+pub const REFUSAL: &str = "varying input in the per-draw fragment program: varyings are read by the per-pixel program, \
+use varying::select_pixel";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shade {
@@ -96,29 +105,27 @@ pub struct State {
 /// The iterator issues for a fragment shader's varyings. Each varying (by key, in key order, at most 4 floats) gets
 /// one 4D issue, or, when the shader only moves its components to the colour in another order (b26), one 1D issue
 /// per output channel in that order. Refused: integer or flat varyings mixed with smooth ones (never captured),
-/// a flat varying that is not alone (b25 is the only flat capture), more than 2 varyings.
+/// a flat varying that is not alone (b25 is the only flat capture), more than 2 varyings, perspective and
+/// no_perspective varyings together, a swizzled no_perspective varying.
 pub fn describe(f: &Func) -> Result<State, Error> {
     let unsup = |s: String| Err(Error::Unsupported(s));
-    let mut vars: Vec<(String, bool, u8)> = vec![]; // key, flat, components used (max comp + 1)
-    for inst in &f.insts {
-        if let Op::Input { input: Input::Varying { key, flat }, comp } = &inst.op {
-            let n = comp + inst.ty.lanes.max(1);
-            match vars.iter_mut().find(|v| &v.0 == key) {
-                Some(v) => v.2 = v.2.max(n),
-                None => vars.push((key.clone(), *flat, n)),
-            }
-        }
-    }
-    vars.sort();
+    let vars = varyings(f);
     if vars.is_empty() {
         return unsup("no varying".into());
     }
     if vars.len() > 2 {
         return unsup(format!("{} varyings: at most 2 were captured (b28)", vars.len()));
     }
-    let flat = vars.iter().filter(|v| v.1).count();
+    let flat = vars.iter().filter(|v| v.flat).count();
     if flat > 0 && vars.len() > 1 {
         return unsup("a flat varying next to another: never captured".into());
+    }
+    let np = vars.iter().filter(|v| !v.flat && !v.persp).count();
+    if np > 0 && np < vars.len() {
+        return unsup("perspective and no_perspective varyings together: never captured".into());
+    }
+    if np > 1 {
+        return unsup("two no_perspective varyings: never captured".into());
     }
     // a pure swizzle of one varying to the colour (b24, b26)
     let mut sw = [None; 4];
@@ -132,23 +139,23 @@ pub fn describe(f: &Func) -> Result<State, Error> {
         }
     }
     let mut issues = vec![];
-    let persp = flat == 0;
+    let persp = flat == 0 && np == 0;
     if persp {
         issues.push(Issue { dest: 0, offset: 0, comps: 1, shade: Shade::Gouraud, perspective: false, last: false });
     }
-    let shade = if persp { Shade::Gouraud } else { Shade::FlatVertex0 };
+    let shade = if flat == 0 { Shade::Gouraud } else { Shade::FlatVertex0 };
     let swizzled = vars.len() == 1 && sw.iter().all(|s| s.is_some()) && sw != [Some(0), Some(1), Some(2), Some(3)];
     if swizzled {
         if !persp {
-            return unsup("swizzled flat varying: never captured".into());
+            return unsup("swizzled flat or no_perspective varying: never captured".into());
         }
         for (k, s) in sw.iter().enumerate() {
             issues.push(Issue { dest: 1 + k as u8, offset: 2 + 2 * s.unwrap(), comps: 1, shade, perspective: true, last: false });
         }
     } else {
         for (i, v) in vars.iter().enumerate() {
-            if v.2 != 4 {
-                return unsup(format!("varying {} with {} components: only float4 was captured", v.0, v.2));
+            if v.comps != 4 {
+                return unsup(format!("varying {} with {} components: only float4 was captured", v.key, v.comps));
             }
             let dest = issues.iter().map(|x| x.dest + x.comps).max().unwrap_or(0);
             issues.push(Issue { dest, offset: 2 + 8 * i as u8, comps: 4, shade, perspective: persp, last: false });
@@ -156,4 +163,209 @@ pub fn describe(f: &Func) -> Result<State, Error> {
     }
     issues.last_mut().unwrap().last = true;
     Ok(State { issues, st14_bit31: true })
+}
+
+struct Var {
+    key: String,
+    flat: bool,
+    persp: bool,
+    /// components used (max comp + 1)
+    comps: u8,
+}
+
+/// The varyings a function reads, in key order.
+fn varyings(f: &Func) -> Vec<Var> {
+    let mut vars: Vec<Var> = vec![];
+    for inst in &f.insts {
+        if let Op::Input { input: Input::Varying { key, flat, persp }, comp } = &inst.op {
+            let n = comp + inst.ty.lanes.max(1);
+            match vars.iter_mut().find(|v| &v.key == key) {
+                Some(v) => v.comps = v.comps.max(n),
+                None => vars.push(Var { key: key.clone(), flat: *flat, persp: *persp, comps: n }),
+            }
+        }
+    }
+    vars.sort_by(|a, b| a.key.cmp(&b.key));
+    vars
+}
+
+// ---------------------------------------------------------------- the per-pixel USC program
+
+/// Move form, after the start word: `a1000090` and the tail [meas constant: b24, b26, k14-k18, k20-k22].
+pub const MOVE_TAIL: [u32; 6] = [0xa100_0090, 0x8001_01dc, 0x0000_029c, 0x8004_0000, 0x8012_686a, 0x8000_031c];
+/// Multiply form, after the groups [meas constant: b27, b29, k24, k26-k28].
+pub const ALU_TAIL: [u32; 3] = [0x8001_01dc, 0x8012_6c6a, 0x8000_031c];
+/// Start words without the perspective bits [fit, rule I1].
+pub const MOVE_START: u32 = 0x2000_188c;
+pub const ALU_START: u32 = 0xa000_1a0c;
+/// The multiply group of each output channel with A = B = 0 [fit k24; the words of b27 differ only in A]. Channel 0 is
+/// a one-word group (bit 31 = end of group); channels 1 and 3 carry a third word with bit 72 (as the per-draw slot rule
+/// of ISA-FRAG 1); channels 2 and 3 have bit 4, channel 3 bit 23 (the byte-3 slot bit of the per-draw groups). Everything but A and B: constant, meaning UNKNOWN.
+pub const MUL_GROUP: [&[u32]; 4] = [&[0x8400_0685], &[0x0400_0685, 0x0040_0808, 0x8000_0500], &[0x0400_0695, 0x8040_0808], &[0x0480_0695, 0x0040_0808, 0x8000_0500]];
+/// A field (first source: the uniform's shared register) and B field (second source: iterated component) [ISA-FRAG 3.3,
+/// rule I2].
+pub const A_BITS: [usize; 3] = [6, 12, 20];
+pub const B_BITS: [usize; 3] = [22, 32, 38];
+/// DOUTU data word 1 of the per-pixel program: 2 for the move form, 4 for the f32 multiply form [meas: every capture].
+pub const DOUTU_HI_MOVE: u32 = 2;
+pub const DOUTU_HI_MUL: u32 = 4;
+
+/// The uniform words the PDS copies to shared registers 0.. before the per-pixel program (DOUT D from the fragment
+/// DMA program: code `f4001000`, data {address lo, hi, `dma_ctrl(words)`}) [fit k24, b27; held out k26, k27].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniformDma {
+    pub binding: u32,
+    /// Byte offset in the buffer of the first word copied.
+    pub offset: u32,
+    pub words: u32,
+}
+
+/// The fragment DMA program's code: one DOUT D (data[0:1] address, data[2] control), end [meas k24-k31, b27, b32;
+/// = pvr/tools/vtx.py `dout(0, 0, 4, end=1)`].
+pub const DMA_CODE: u32 = 0xf400_1000;
+
+/// DMA control word: last (bit 31) | bit 28 [meas constant] | ao 0 << 13 | words (vtx.py `ctrl`).
+pub fn dma_ctrl(words: u32) -> u32 {
+    0x9000_0000 | words
+}
+
+/// A per-pixel program and the state it needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PixelProgram {
+    pub words: Vec<u32>,
+    pub doutu_hi: u32,
+    pub state: State,
+    pub uniform: Option<UniformDma>,
+}
+
+fn put(w: &mut [u32], bits: &[usize], v: u32, what: &str) -> Result<(), Error> {
+    for (i, &b) in bits.iter().enumerate() {
+        if v >> i & 1 == 1 {
+            let x = w.get_mut(b / 32).ok_or_else(|| Error::Encode(format!("{what} = {v} needs bit {b}: not in this group form")))?;
+            *x |= 1 << (b % 32);
+        }
+    }
+    if v >> bits.len() != 0 {
+        return Err(Error::Encode(format!("{what} = {v} wider than its field")));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Chan {
+    Move(u8),
+    /// varying component, uniform binding, byte offset
+    Mul(u8, u32, u32),
+}
+
+/// The per-pixel program for an optimised scalar fragment function whose colour is one varying (moved), or one
+/// varying times uniform floats, channel by channel. Refused by name: everything else (see the errors).
+pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
+    let unsup = |s: &str| Error::Unsupported(s.to_string());
+    if f.stage != Stage::Fragment || !f.is_scalar() {
+        return Err(Error::Invalid("select_pixel needs an optimised scalar fragment function".into()));
+    }
+    let mut out = [None; 4];
+    for inst in &f.insts {
+        match &inst.op {
+            Op::Output { output: Output::Color { target: 0 }, comp, val } if *comp < 4 => out[*comp as usize] = Some(*val),
+            Op::Output { output, .. } => return Err(unsup(&format!("output {output:?}"))),
+            Op::StoreBuf { .. } => return Err(unsup("buffer store in a fragment shader")),
+            Op::Input { input: Input::Builtin(b), .. } if b == "position" => {
+                return Err(unsup("gl_FragCoord: start words 4301e1e0 d091a13a (b30, b33) not decoded"))
+            }
+            Op::Input { input: Input::Varying { .. }, .. } => {}
+            Op::Input { input, .. } => return Err(unsup(&format!("input {input:?}"))),
+            _ => {}
+        }
+    }
+    let vars = varyings(f);
+    if vars.len() != 1 {
+        return Err(unsup(&format!("{} varyings: only one varying per program is decoded (b28's two-varying start word a091120c is not)", vars.len())));
+    }
+    if vars[0].flat {
+        return Err(unsup("flat varying: the per-pixel family `40..ca 00000800 80400034` (b25, k23) is not decoded"));
+    }
+    let state = describe(f)?;
+    let p = if vars[0].persp { 1 << 16 | 1 << 20 } else { 0 };
+    let is_var = |v: u32| match &f.insts[v as usize].op {
+        Op::Input { input: Input::Varying { .. }, comp } => Some(*comp),
+        _ => None,
+    };
+    let uni = |v: u32| -> Result<Option<(u32, u32)>, Error> {
+        let i = &f.insts[v as usize];
+        let Op::LoadBuf { binding, offset } = &i.op else { return Ok(None) };
+        if i.ty.s != Scalar::F32 {
+            return Err(unsup("uniform load that is not f32"));
+        }
+        match &f.insts[*offset as usize].op {
+            Op::Const(o) => match o[0] {
+                Some(o) if o % 4 == 0 => Ok(Some((*binding, o))),
+                _ => Err(unsup("uniform at an unaligned or undefined offset")),
+            },
+            _ => Err(unsup("uniform load at a computed offset")),
+        }
+    };
+    let mut ch = vec![];
+    for (k, v) in out.iter().enumerate() {
+        let v = v.ok_or_else(|| unsup(&format!("colour channel {k} not written")))?;
+        if let Some(c) = is_var(v) {
+            ch.push(Chan::Move(c));
+            continue;
+        }
+        let c = match &f.insts[v as usize].op {
+            Op::Bin(BinOp::FMul, x, y) => match (is_var(*x), is_var(*y), uni(*x)?, uni(*y)?) {
+                (Some(c), _, _, Some((b, o))) | (_, Some(c), Some((b, o)), _) => Chan::Mul(c, b, o),
+                (Some(_), _, _, _) | (_, Some(_), _, _) => {
+                    let other = if is_var(*x).is_some() { *y } else { *x };
+                    return Err(unsup(match f.insts[other as usize].op {
+                        Op::Const(_) => "varying times a constant: the constant-in-A form (b29 table 0.5, k28 materialised 0.375) is not decoded",
+                        _ => "varying times a computed value: needs a temporary, not captured",
+                    }));
+                }
+                _ => return Err(unsup(&format!("colour channel {k}: a multiply without a varying"))),
+            },
+            Op::FNeg(_) => return Err(unsup("negated varying: never captured")),
+            other => return Err(unsup(&format!("colour channel {k}: {other:?} of a varying; only moves and varying * uniform are decoded"))),
+        };
+        ch.push(c);
+    }
+    let words;
+    let doutu_hi;
+    let mut uniform = None;
+    if ch.iter().all(|c| matches!(c, Chan::Move(_))) {
+        // the component order is in the iterator issues (describe); the program is the same for any order
+        words = [vec![MOVE_START | p], MOVE_TAIL.to_vec()].concat();
+        doutu_hi = DOUTU_HI_MOVE;
+    } else if ch.iter().all(|c| matches!(c, Chan::Mul(..))) {
+        let m: Vec<(u8, u32, u32)> = ch.iter().map(|c| if let Chan::Mul(a, b, o) = *c { (a, b, o) } else { unreachable!() }).collect();
+        if m.iter().enumerate().any(|(k, x)| x.0 as usize != k) {
+            return Err(unsup("varying components in another order in the multiply form: never captured (B = channel in every capture)"));
+        }
+        if m.iter().any(|x| x.1 != m[0].1) {
+            return Err(unsup("more than one uniform buffer (one PDS DMA is known)"));
+        }
+        // one component for all channels: a one-word DMA to sh0, A = 0 (k24, k27); the whole vec4: four words, A = k (b27)
+        let (dma, a): (UniformDma, Vec<u32>) = if m.iter().all(|x| x.2 == m[0].2) {
+            (UniformDma { binding: m[0].1, offset: m[0].2, words: 1 }, vec![0; 4])
+        } else if m.iter().enumerate().all(|(k, x)| x.2 == m[0].2 + 4 * k as u32) {
+            (UniformDma { binding: m[0].1, offset: m[0].2, words: 4 }, (0..4).collect())
+        } else {
+            return Err(unsup("uniform components in another mix than one splat or the vec4 in order: never captured"));
+        };
+        let mut w = vec![ALU_START | p];
+        for k in 0..4 {
+            let mut g = MUL_GROUP[k].to_vec();
+            put(&mut g, &A_BITS, a[k], "A")?;
+            put(&mut g, &B_BITS, k as u32, "B")?;
+            w.extend(g);
+        }
+        w.extend(ALU_TAIL);
+        words = w;
+        doutu_hi = DOUTU_HI_MUL;
+        uniform = Some(dma);
+    } else {
+        return Err(unsup("channels mixing moves and multiplies: never captured"));
+    }
+    Ok(PixelProgram { words, doutu_hi, state, uniform })
 }

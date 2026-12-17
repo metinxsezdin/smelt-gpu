@@ -196,7 +196,12 @@ form there are 1-5 training groups, too few to separate fields: the fits give ds
 - Contraction: **`a*b+c` compiled without `precise` (glslc -O0, fmac) gives the same group as `fma()`** in 3 of 3 training
   shaders (identical hex); `precise` (fmap) gives a separate mul then add [meas].
 - fneg / fnadd / fmulk(-1.0): bit 44 set against the plain form (`08085080` vs `08084080`); fnmul / faddk(-2.0): bit 47
-  (`08884080`); fmulk(-1.0) compiles to the fneg group. fabs/faadd use a 12-byte form whose third word is `40040080` or
+  (`08884080`); fmulk(-1.0) compiles to the fneg group.
+  **Correction (2026-12-17, FLT-NOTES 5):** these bit numbers read the printed hex as a big-endian number. In the
+  little-endian (gint) numbering used everywhere else, the fnadd negates "44 / 55" are **bit 52 (negate C) and bit 47
+  (negate A)**: FLT-NOTES 5.1/5.2 measured fnadd_320 = 47 and fnadd_457 = 52 on batch 5, and the fragment encoder
+  (compiler/src/backend.rs, negate 47 = A, 52 = C) re-encodes 95/95 captured float groups with them. The same byte swap
+  maps the "47" given here for fnmul / faddk(-2.0) to bit 55; that one was not re-measured, treat it as open. fabs/faadd use a 12-byte form whose third word is `40040080` or
   `50040080` (bit 70, plus 68) [meas]; not separated.
 - Conversions u2f/i2f/f2u/f2i: one `ca8.....40` group each (8 or 12 bytes), and the store changes from `4e45/4e84` to
   `4e04/4e05` [meas]. 0 of 4 held out.

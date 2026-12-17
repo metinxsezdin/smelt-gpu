@@ -40,7 +40,9 @@ pub enum Stage {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Input {
     VertexAttr { location: u32 },
-    Varying { key: String, flat: bool },
+    /// `persp`: perspective-correct interpolation (Metal `[[center_perspective]]`, the default); false for
+    /// `[[center_no_perspective]]`. Ignored (true) when `flat`.
+    Varying { key: String, flat: bool, persp: bool },
     Builtin(String),
 }
 

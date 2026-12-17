@@ -86,7 +86,7 @@ fn fragment_varying_color() {
     let (f, g) = compile_ll(&fixture("fragment_varying_color.ll"), "fragment_varying_color");
     for s in SAMPLES {
         let mut env = Env::default();
-        env.set(Input::Varying { key: "generated(2uvDv2_f)".into(), flat: false }, &[fb(s[0]), fb(s[1])]);
+        env.set(Input::Varying { key: "generated(2uvDv2_f)".into(), flat: false, persp: true }, &[fb(s[0]), fb(s[1])]);
         let r = run_all(&f, &g, &env);
         assert_eq!(out(&r, Output::Color { target: 0 }, 4), [fb(s[0]), fb(s[1]), fb(0.5), fb(1.0)]);
     }
@@ -104,8 +104,8 @@ fn fragment_center_flat() {
     let (f, g) = compile_ll(&fixture("fragment_center_flat.ll"), "center_flat");
     for (id, w) in [(0u32, 1.5f32), (7, -2.0), (0xffff_ffff, 0.0), (16_777_217, 3.0)] {
         let mut env = Env::default();
-        env.set(Input::Varying { key: "user(id)".into(), flat: true }, &[id]);
-        env.set(Input::Varying { key: "user(w)".into(), flat: true }, &[fb(w)]);
+        env.set(Input::Varying { key: "user(id)".into(), flat: true, persp: true }, &[id]);
+        env.set(Input::Varying { key: "user(w)".into(), flat: true, persp: true }, &[fb(w)]);
         let r = run_all(&f, &g, &env);
         assert_eq!(out(&r, Output::Color { target: 0 }, 4), [fb(id as f32), fb(w), 0, 0]);
     }
@@ -169,7 +169,7 @@ fn fragment_uniform_tint_and_folding() {
     let tint = [0.5f32, 2.0, 0.1, 1.0];
     for s in SAMPLES {
         let mut env = Env::default();
-        env.set(Input::Varying { key: "user(color)".into(), flat: false }, &s.map(fb));
+        env.set(Input::Varying { key: "user(color)".into(), flat: false, persp: true }, &s.map(fb));
         env.buffers.insert(0, tint.map(fb).to_vec());
         let r = run_all(&f, &g, &env);
         let c: Vec<f32> = (0..4).map(|k| s[k] * tint[k]).collect();
@@ -220,8 +220,10 @@ fn unsupported(rel: &str, entry: &str) -> String {
 fn branches_textures_and_16_bit_are_refused() {
     assert!(unsupported("fragment_interpolate_in_branch_and_loop.ll", "interpolate_in_branch_and_loop").contains("control flow"));
     assert!(unsupported("kernel_texture_reads_and_queries.ll", "kernel_texture_reads_and_queries").contains("texture"));
+    // half is lowered as f32 now; this kernel is refused at its half buffer access or its f16 math call
     let h = unsupported("kernel_half4_exp_and_logs.ll", "kernel_half4_exp_and_logs");
-    assert!(h.contains("16-bit float") && h.contains("half"), "{h}");
+    assert!(h.contains("half") || h.contains("f16"), "{h}");
+    eprintln!("kernel_half4_exp_and_logs: {h}");
 }
 
 /// The first vertex+fragment pair and what it needs from the GPU.

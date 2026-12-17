@@ -1,0 +1,217 @@
+//! Per-pixel varying programs (varying::select_pixel) and their PDS state against vendor captures read at run time:
+//!   SMELT_CAP2     batch 2 (frag/bNN_*.va.ta3d): b24, b26, b27, and the refused b25, b28, b29
+//!   SMELT_VERTCAP  the scratchpad; batch cap7 is read from $SMELT_VERTCAP/cap7/out (k14-k31)
+//! Without them the comparisons print SKIPPED and pass. Nothing vendor-made is stored here.
+//!
+//! Fit = the captures the rules were read from (k20 move no_perspective, b24 move smooth, k24 multiply A = 0,
+//! b27 multiply A = channel). Held out = every other capture with the same form. The cap7 rules (TARGET4-NOTES I1,
+//! I2, D1) were written after cap7 had been dumped, so the cap7 held-out set is a consistency check; cap2 b26 is older.
+
+use smelt_shaderc::ir::Func;
+use smelt_shaderc::varying::{self, PixelProgram};
+use smelt_shaderc::{lower, passes, Error};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn compile(name: &str) -> Result<Func, Error> {
+    let ll = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vary").join(format!("{name}.ll"));
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pix_{name}.bc"));
+    let st = Command::new("clang").args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"]).arg(&ll).arg("-o").arg(&out).status().expect("clang");
+    assert!(st.success(), "clang failed on {}", ll.display());
+    passes::optimise(&lower::lower_bytes(&std::fs::read(out).unwrap(), name)?)
+}
+
+type Dump = Vec<(u64, Vec<u8>)>;
+fn load_dump(p: &Path) -> Dump {
+    let d = std::fs::read(p).unwrap();
+    let (mut o, mut b) = (0, vec![]);
+    while o + 24 <= d.len() {
+        let q = |i: usize| u64::from_le_bytes(d[o + i..o + i + 8].try_into().unwrap());
+        let (va, ln) = (q(0), q(8) as usize);
+        o += 24;
+        b.push((va, d[o..o + ln].to_vec()));
+        o += ln;
+    }
+    b
+}
+fn words(b: &Dump, a: u64, n: usize) -> Vec<u32> {
+    b.iter()
+        .find(|(va, x)| *va <= a && a + 4 * n as u64 <= va + x.len() as u64)
+        .map(|(va, x)| {
+            let o = (a - va) as usize;
+            (0..n).map(|i| u32::from_le_bytes(x[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect()
+        })
+        .unwrap_or_else(|| vec![0xdead_dead; n])
+}
+fn hex(w: &[u32]) -> String {
+    w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ")
+}
+fn find(dir: &Path, prefix: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
+        let n = p.file_name().unwrap().to_string_lossy();
+        n.starts_with(prefix) && n.ends_with(".va.ta3d")
+    })
+}
+
+const PP_DOUTU: u64 = 0xda00_01db80; // DOUTU data of the per-pixel program (frag_fields.PP_DOUTU)
+const IE: u64 = 0xed00_000d10; // fragment entry of the PDS indirect-state heap (index 0xd1)
+const PUSH: u32 = 0x0037_5020; // captri: the push constant block (offset 32) the uniform DMA reads, low word
+
+/// Every word of our program and state against one capture: (what, ours, vendor).
+fn compare(p: &PixelProgram, b: &Dump) -> Vec<(&'static str, Vec<u32>, Vec<u32>)> {
+    let mut r = vec![];
+    let du = words(b, PP_DOUTU, 2);
+    r.push(("per-pixel program", p.words.clone(), words(b, 0xe0_0000_0000 + ((du[0] as u64) << 2), p.words.len())));
+    r.push(("DOUTU temps word", vec![p.doutu_hi], vec![du[1]]));
+    let (dma_code, iter) = if p.uniform.is_some() { (Some(0x1dc00), 0x1dc80) } else { (None, 0x1dc00) };
+    let blk = varying::douti_block(&p.state.issues).unwrap();
+    r.push(("DOUTI block", blk.clone(), words(b, 0xda_0000_0000 + iter, blk.len())));
+    let ie = varying::indirect_entry(0x1db80, dma_code, if p.uniform.is_some() { 3 } else { 0 }, Some(iter as u32), &p.state.issues);
+    r.push(("indirect entry", ie.to_vec(), words(b, IE, 4)));
+    // the state block: header 00ff0d87 at st+0; st+0x10 = fragment DMA data offset (0 without), st+0x14 = 0xed index | bit 31
+    let cb = words(b, 0x80_0037_5000, 0x80);
+    let st = cb.iter().position(|&w| w == 0x00ff_0d87).expect("state header");
+    r.push(("st+0x14 bit 31 | index", vec![(p.state.st14_bit31 as u32) << 31 | 0xd1], vec![cb[st + 5]]));
+    match p.uniform {
+        Some(u) => {
+            let d = cb[st + 4];
+            r.push(("st+0x10 != 0", vec![1], vec![(d != 0) as u32]));
+            r.push(("DMA code", vec![varying::DMA_CODE], words(b, 0xda_0000_0000 + 0x1dc00, 1)));
+            let got = words(b, 0xda_0000_0000 + d as u64, 3);
+            r.push(("DMA data (offset from the push block, ctrl)", vec![u.offset, varying::dma_ctrl(u.words)], vec![got[0].wrapping_sub(PUSH), got[2]]));
+        }
+        None => r.push(("st+0x10", vec![0], vec![cb[st + 4]])),
+    }
+    r
+}
+
+#[test]
+fn pixel_programs_vs_captures() {
+    let (Ok(c2), Ok(sp)) = (std::env::var("SMELT_CAP2"), std::env::var("SMELT_VERTCAP")) else {
+        eprintln!("SKIPPED: set SMELT_CAP2 and SMELT_VERTCAP");
+        return;
+    };
+    let c2 = Path::new(&c2).join("frag");
+    let c7 = Path::new(&sp).join("cap7/out");
+    // (shader, capture, fit)
+    let cases: &[(&str, &str, bool)] = &[
+        ("p_mov_np", "k20_", true),
+        ("v24", "b24", true),
+        ("p_mul_np_x", "k24_", true),
+        ("p_mul_sm_v", "b27", true),
+        ("p_mov_np", "k16_", false),
+        ("p_mov_np", "k17_", false),
+        ("p_mov_np", "k22_", false),
+        ("v24", "k14_", false),
+        ("v24", "k15_", false),
+        ("v24", "k18_", false),
+        ("v24", "k21_", false),
+        ("v26", "b26", false),
+        ("p_mul_sm_x", "k26_", false),
+        ("p_mul_np_y", "k27_", false),
+    ];
+    let (mut n, mut ok) = ([0u32; 2], [0u32; 2]);
+    let (mut wn, mut wok) = ([0u32; 2], [0u32; 2]);
+    let mut progs_ok = [0u32; 2];
+    let mut progs = [0u32; 2];
+    for &(src, cap, fit) in cases {
+        let k = (!fit) as usize;
+        let dir = if cap.starts_with('b') { &c2 } else { &c7 };
+        let Some(path) = find(dir, cap) else {
+            eprintln!("{cap}: capture missing in {}", dir.display());
+            n[k] += 1;
+            continue;
+        };
+        let f = compile(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let p = varying::select_pixel(&f).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let b = load_dump(&path);
+        let mut all = true;
+        for (what, ours, got) in compare(&p, &b) {
+            let same = ours == got;
+            all &= same;
+            n[k] += 1;
+            ok[k] += same as u32;
+            wn[k] += ours.len() as u32;
+            wok[k] += ours.iter().zip(&got).filter(|(a, b)| a == b).count() as u32;
+            if !same {
+                eprintln!("  {cap} {what}: DIFFERS\n     vendor {}\n     ours   {}", hex(&got), hex(&ours));
+            }
+        }
+        progs[k] += 1;
+        progs_ok[k] += all as u32;
+        eprintln!("{src} vs {cap} ({}): {}", if fit { "fit" } else { "held out" }, if all { "IDENTICAL" } else { "DIFFERS" });
+    }
+    eprintln!(
+        "pixel programs + state: fit {}/{} captures ({}/{} objects, {}/{} words); held out {}/{} captures ({}/{} objects, {}/{} words)",
+        progs_ok[0], progs[0], ok[0], n[0], wok[0], wn[0], progs_ok[1], progs[1], ok[1], n[1], wok[1], wn[1]
+    );
+    assert_eq!((progs_ok, ok), (progs, n));
+}
+
+/// The #4 look-alike with a float uniform: half is lowered to f32, so we emit the f32 form (= k24 word for word); the
+/// vendor compiled the mediump version to the f16 form (k25: start bit 7, two packed groups, DOUTU 2), which we do not.
+#[test]
+fn half_lowered_to_f32() {
+    let f = compile("p_half_np").unwrap();
+    let h = varying::select_pixel(&f).unwrap();
+    let g = varying::select_pixel(&compile("p_mul_np_x").unwrap()).unwrap();
+    assert_eq!(h, g, "half4 * float uniform = the f32 program");
+    assert_eq!(h.words[0] & 0x80, 0, "no f16 start bit");
+}
+
+#[test]
+fn pixel_refusals() {
+    for (src, want) in [
+        ("p_half_u", "load of half from a buffer"),
+        ("p_mul_k", "varying times a constant"),
+        ("v25", "flat varying"),
+        ("v28", "2 varyings"),
+    ] {
+        match compile(src).and_then(|f| varying::select_pixel(&f)) {
+            Err(Error::Unsupported(s)) => {
+                assert!(s.contains(want), "{src}: {s}");
+                eprintln!("{src}: refused: {s}");
+            }
+            other => panic!("{src}: expected a refusal naming `{want}`, got {other:?}"),
+        }
+    }
+}
+
+/// SMELT_VARY_OUT=DIR: write the run list's compiled programs (vertex + per-pixel, and the state words that come from
+/// the compiler) as DIR/vary.json for pvr/tools/mkvary.py. Also the cap7/cap3 reference pairs (k20, k24, k27, v22).
+#[test]
+fn vary_run_list_out() {
+    use smelt_shaderc::vertex::{self, Layout};
+    let Ok(dir) = std::env::var("SMELT_VARY_OUT") else { return };
+    let runs: &[(&str, &str, &str, u8)] = &[
+        // name, vertex .ll, fragment .ll, position attribute words
+        ("v1_mv_sm", "vlit", "v24", 2),
+        ("v2_mv_np", "vlit", "p_mov_np", 2),
+        ("v3_mul_np_x", "vlit", "p_mul_np_x", 2),
+        ("v4_mv_np_grad", "vgrad", "p_mov_np", 2),
+        ("v5_mul_np_grad", "vgrad", "p_mul_np_x", 2),
+        ("v6_mul_np_y", "vlit", "p_mul_np_y", 2),
+        ("ref_k20", "vk20", "p_mov_np", 4),
+        ("ref_k24", "vk20", "p_mul_np_x", 4),
+        ("ref_k27", "vk20", "p_mul_np_y", 4),
+    ];
+    let j = |w: &[u32]| format!("[{}]", w.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+    let mut out = vec![];
+    for &(name, vs, fs, pw) in runs {
+        let v = compile(vs).unwrap();
+        let vp = vertex::select_vertex(&v, &Layout { attr_words: vec![(0, pw)], ..Default::default() }).unwrap_or_else(|e| panic!("{vs}: {e}"));
+        let p = varying::select_pixel(&compile(fs).unwrap()).unwrap_or_else(|e| panic!("{fs}: {e}"));
+        let (dma, iter) = if p.uniform.is_some() { (Some(0x1dc00), 0x1dc80) } else { (None, 0x1dc00) };
+        let ie = varying::indirect_entry(0x1db80, dma, if p.uniform.is_some() { 3 } else { 0 }, Some(iter), &p.state.issues);
+        let np = p.state.issues.iter().any(|i| i.comps == 4 && !i.perspective);
+        out.push(format!(
+            "\"{name}\": {{\"vs\": {}, \"literals\": {}, \"literal_dma\": {}, \"outputs\": {}, \"input_words\": {}, \"pix\": {}, \"doutu_hi\": {}, \"douti\": {}, \"douti_at\": {iter}, \"ie\": {}, \"uniform\": {}, \"persp\": {}, \"noperspective\": {np}}}",
+            j(&vp.words), j(&vp.literals), vp.literal_dma.unwrap_or(0), vp.outputs, vp.input_words, j(&p.words), p.doutu_hi,
+            j(&varying::douti_block(&p.state.issues).unwrap()), j(&ie),
+            p.uniform.map_or("null".into(), |u| format!("[{}, {}, {}]", u.offset, u.words, varying::dma_ctrl(u.words))),
+            p.state.issues.iter().any(|i| i.perspective)
+        ));
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(Path::new(&dir).join("vary.json"), format!("{{{}}}\n", out.join(",\n"))).unwrap();
+}

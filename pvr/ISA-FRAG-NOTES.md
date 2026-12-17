@@ -111,6 +111,12 @@ Caveat: the check bytes had been printed before the rules were written, so this 
 | op | 7 / 13 / 17+44+53 / 48 | **mul = A*B** (bit 7), **add = A+C** (bit 13), **fma = A*B+C** (neither), min = 13+17+44+53, **max = min + bit 48** |
 | negate | **47** = -A, **52** = -C | b03 G0-G2 `y-x` use 52, b03 G3 `x-w` uses 47; b04/b05 (-x) use 47; b20/b21 (-0.5) use 52 |
 | constant index | B or C slot value | **2.0->0, 1.0->1, 0.5->2, 0.25->6, 0.3->8, 0.125->9, 0.75->13**. The same index for the same value in both slots: 0.5 (B: f09, b14; C: b10, b18-b21), 0.3 (B b09, C b11), 0.75 (B b08, C b05), 0.25 (B b06, C b14) |
+- **Correction (2026-12-17, FLT-NOTES 5.2/5.3):** in compute, `r * k` and `r + k` put the constant in **slot A** (the
+  register goes to B for mul, C for add), not B/C as in these fragment groups; the slot-A index uses the same table (7/7
+  low 3 bits). Two more table entries from compute: **4.0 -> 7 and 3.0 -> 3** (low 3 bits; the weight-8 bit is open, so
+  7/15 and 3/11 are not separated). The vertex groups of cap7 agree (k04 `z * 3.0`: A = 3, TARGET4-NOTES 1), and the
+  per-pixel varying multiply b29 `v * 0.5` has 0.5 in A too (A = 2). 3.0 and 4.0 were never seen in a fragment slot, so
+  the fragment encoder still refuses them.
 - **[guess]** A hardware constant table indexed by 4 bits. Not separated: which bit marks a slot as constant rather than
   register (index 1 = 1.0 and register 1 = R collide in b04 and still compute 1-x). Candidates from the data:
   - word 1 bits 40/58 (2-word groups with a constant in B);

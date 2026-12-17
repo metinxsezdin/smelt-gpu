@@ -59,6 +59,8 @@ struct Cx<'a> {
     f: Func,
     vals: HashMap<Value, LV>,
     consts: HashMap<ConstId, LV>,
+    /// AIR values of half type (lowered as f32; their memory accesses are refused).
+    half_vals: std::collections::HashSet<Value>,
 }
 
 impl<'a> Cx<'a> {
@@ -72,7 +74,13 @@ impl<'a> Cx<'a> {
             Type::Int(1) => Ok(Scalar::Bool),
             Type::Int(32) => Ok(Scalar::I32),
             Type::Float => Ok(Scalar::F32),
-            Type::Half | Type::BFloat => Err(unsup(format!("16-bit float type {t:?}"))),
+            // LOWERED: half is computed as f32 (the f16 ALU forms are not decoded, TARGET4-NOTES 5.3). Each half op
+            // rounds to f16 in Metal; here only the final unorm8 conversion rounds (one f16 rounding, ISA-FRAG 3.1),
+            // so a chain of half ops can differ from Metal by the f16 rounding of the intermediate results (for
+            // `v * u` one rounding is skipped: at most 1 unorm8 step, at exact halves of a step). Memory of half type
+            // is refused (loads, stores, vertex attributes): its 16-bit layout would be read as f32.
+            Type::Half => Ok(Scalar::F32),
+            Type::BFloat => Err(unsup(format!("16-bit float type {t:?}"))),
             Type::Int(16) | Type::Int(8) => Err(unsup(format!("narrow integer type {t:?}"))),
             other => Err(unsup(format!("type {other:?}"))),
         };
@@ -80,6 +88,15 @@ impl<'a> Cx<'a> {
             Type::Vector { elem, len } if *len <= 4 => Ok(Ty { s: scalar(self.ty(*elem))?, lanes: *len as u8 }),
             Type::Vector { len, .. } => Err(unsup(format!("vector of {len} lanes"))),
             other => Ok(Ty::scalar(scalar(other)?)),
+        }
+    }
+
+    /// True if `t` is half or a vector of half.
+    fn is_half(&self, t: TypeId) -> bool {
+        match self.ty(t) {
+            Type::Half => true,
+            Type::Vector { elem, .. } => matches!(self.ty(*elem), Type::Half),
+            _ => false,
         }
     }
 
@@ -149,10 +166,12 @@ impl<'a> Cx<'a> {
             }
             _ => {
                 let ty = self.our_ty(k.ty)?;
+                let half = self.is_half(k.ty);
+                let fl = |b: u64| if half { half_to_f32_bits(b as u16) } else { b as u32 };
                 let n = ty.lanes as usize;
                 let lanes: Vec<Option<u32>> = match &k.value {
                     Const::Int(v) => vec![Some(*v as u32); n],
-                    Const::Float(b) => vec![Some(*b as u32); n],
+                    Const::Float(b) => vec![Some(fl(*b)); n],
                     Const::Null => vec![Some(0); n],
                     Const::Undef | Const::Poison => vec![None; n],
                     Const::Aggregate(e) => {
@@ -161,7 +180,7 @@ impl<'a> Cx<'a> {
                             let x = self.m.consts().get(*x).expect("verified");
                             l.push(match x.value {
                                 Const::Int(v) => Some(v as u32),
-                                Const::Float(b) => Some(b as u32),
+                                Const::Float(b) => Some(fl(b)),
                                 Const::Null => Some(0),
                                 Const::Undef | Const::Poison => None,
                                 ref o => return Err(unsup(format!("vector constant lane {o:?}"))),
@@ -306,7 +325,7 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
         return Err(unsup(format!("control flow: {} basic blocks (branches are not supported yet)", body.blocks.len())));
     }
     let name = String::from_utf8_lossy(m.symbols().get(func.name).unwrap_or(b"?")).into_owned();
-    let mut cx = Cx { m, f: Func { name, stage, insts: vec![] }, vals: HashMap::new(), consts: HashMap::new() };
+    let mut cx = Cx { m, f: Func { name, stage, insts: vec![] }, vals: HashMap::new(), consts: HashMap::new(), half_vals: Default::default() };
     let Type::Function { params, .. } = cx.ty(func.ty).clone() else {
         return Err(Error::Invalid("entry type is not a function".into()));
     };
@@ -317,6 +336,9 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
         let pty = *params.get(i).ok_or_else(|| Error::Invalid("parameter index".into()))?;
         let lv = match &pb.role {
             ParamRole::VertexInput { location } | ParamRole::StageIn { location } => {
+                if cx.is_half(pty) {
+                    return Err(unsup("half vertex attribute: the 16-bit fetch format is not captured"));
+                }
                 let loc = match location.index {
                     metal2vulkan_air::abi::AbiInt::Const(k) => k,
                     _ => return Err(unsup("vertex input location from a function constant")),
@@ -325,18 +347,18 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                 LV::Val(cx.f.push(ty, Op::Input { input: Input::VertexAttr { location: loc }, comp: 0 }))
             }
             ParamRole::FragmentInput(v) => {
+                // LOWERED: a half varying is iterated and computed as f32 (see `our_ty`). The vertex side writes f32
+                // varyings whatever the precision (TARGET4-NOTES 2), so only the iteration precision differs.
                 let ty = cx.our_ty(pty)?;
                 let flat = matches!(v.interpolation, Interpolation::Flat) || ty.s != Scalar::F32;
+                let mut persp = true;
                 if let Interpolation::Smooth { sampling, perspective } = v.interpolation {
                     if !matches!(sampling, metal2vulkan_air::abi::Sampling::Center) {
                         return Err(unsup(format!("varying sampling {sampling:?}")));
                     }
-                    if !perspective {
-                        // the IR has no field for it, and no varying with no_perspective was captured (only FC.z, b31)
-                        return Err(unsup("no_perspective varying"));
-                    }
+                    persp = perspective;
                 }
-                LV::Val(cx.f.push(ty, Op::Input { input: Input::Varying { key: key(&v.key.0), flat }, comp: 0 }))
+                LV::Val(cx.f.push(ty, Op::Input { input: Input::Varying { key: key(&v.key.0), flat, persp: persp || flat }, comp: 0 }))
             }
             ParamRole::Builtin(b) => {
                 let name = match b {
@@ -366,6 +388,9 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                 return Err(unsup(format!("parameter role {}", s.split(['(', ' ', '{']).next().unwrap_or(&s))));
             }
         };
+        if cx.is_half(pty) {
+            cx.half_vals.insert(Value::Arg(air::ArgIdx::new(pb.param)));
+        }
         cx.vals.insert(Value::Arg(air::ArgIdx::new(pb.param)), lv);
     }
 
@@ -420,6 +445,9 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                         (ACast::FPToUI, Scalar::F32, Scalar::I32) => CastOp::FToUI,
                         (ACast::Bitcast, Scalar::I32, Scalar::F32) | (ACast::Bitcast, Scalar::F32, Scalar::I32) => CastOp::Bitcast,
                         (ACast::Bitcast, a, b) if a == b => return Ok(Some(LV::Val(v))),
+                        // LOWERED: half <-> float is the identity, half being computed as f32 (see `our_ty`); double
+                        // is refused by `our_ty`, so an fpext/fptrunc between two f32 values is a half conversion
+                        (ACast::FPExt | ACast::FPTrunc, Scalar::F32, Scalar::F32) => return Ok(Some(LV::Val(v))),
                         _ => return Err(unsup(format!("cast {} from {from:?} to {:?}", op.mnemonic(), ty.s))),
                     };
                     LV::Val(cx.f.push(ty, Op::Cast(c, v)))
@@ -509,6 +537,9 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                     let LV::Ptr { binding, off, dyn_off } = cx.lv(*ptr)? else {
                         return Err(unsup("load from a pointer that is not a buffer parameter"));
                     };
+                    if cx.is_half(inst.ty) {
+                        return Err(unsup("load of half from a buffer: 16-bit memory (hunpack) is not decoded"));
+                    }
                     let ty = cx.our_ty(inst.ty)?;
                     if ty.s == Scalar::Bool {
                         return Err(unsup("load of a bool"));
@@ -520,6 +551,13 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                     let LV::Ptr { binding, off, dyn_off } = cx.lv(*ptr)? else {
                         return Err(unsup("store to a pointer that is not a buffer parameter"));
                     };
+                    let half = match val {
+                        Value::Const(c) => cx.is_half(cx.m.consts().get(*c).expect("verified").ty),
+                        v => cx.half_vals.contains(v),
+                    };
+                    if half {
+                        return Err(unsup("store of half to a buffer: 16-bit memory is not decoded"));
+                    }
                     let v = cx.val(*val)?;
                     if cx.f.ty(v).s == Scalar::Bool {
                         return Err(unsup("store of a bool"));
@@ -587,6 +625,9 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
         })();
         match r {
             Ok(Some(lv)) => {
+                if cx.is_half(inst.ty) {
+                    cx.half_vals.insert(Value::Inst(id));
+                }
                 cx.vals.insert(Value::Inst(id), lv);
             }
             Ok(None) => {}
@@ -607,3 +648,16 @@ fn const_index(m: &Module, v: Value) -> Option<u8> {
     }
 }
 
+
+/// IEEE half bits -> f32 bits (exact).
+fn half_to_f32_bits(h: u16) -> u32 {
+    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
+    let mag = match (e, m) {
+        (0, 0) => 0,
+        (0, _) => (m as f32 * 2f32.powi(-24)).to_bits(),
+        (31, 0) => 0x7f80_0000,
+        (31, _) => 0x7fc0_0000 | m << 13,
+        _ => (e + 112) << 23 | m << 13,
+    };
+    s << 31 | mag
+}

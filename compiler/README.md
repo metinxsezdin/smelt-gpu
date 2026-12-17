@@ -187,3 +187,27 @@ tools/census.sh
   unoptimised scalar IR, the optimised IR, and the optimised IR with registers allocated in a 24-register file with
   2 reserved.
 - The encoder tests check every encoded group by running the notes' own disassembler, `pvr/tools/dis.py`, unmodified.
+
+## Per-pixel varying programs (2026-12-17, offline)
+`varying::select_pixel(func)` compiles a fragment function whose colour is one float4 varying, moved (any component
+order: the order goes into the DOUTI issues, b26) or multiplied channel by channel by uniform floats (`v * u.k` or
+`v * u`). Smooth and no_perspective; flat is refused. It returns the per-pixel USC words, the DOUTU temps word, the
+DOUTI issues and the uniform DMA (offset, words). Rules: TARGET4-NOTES I1 (start word bits 16/20 = perspective), I2
+(A = uniform shared register, B = iterated component), D1 (no_perspective: one issue, no W). Constant words (named
+`MOVE_TAIL`, `ALU_TAIL`, `MUL_GROUP` in varying.rs) never vary in the captures that have the form.
+- Results (`SMELT_CAP2=SP/cap2 SMELT_VERTCAP=SP cargo test --offline --test pixel_e2e -- --nocapture`): program + state
+  (per-pixel words, DOUTU word, DOUTI block, 0xed entry, st+0x10/+0x14, uniform DMA code/data) **fit 4/4 captures
+  (k20, b24, k24, b27; 96/96 words), held out 10/10 (k14-k18, k21, k22, k26, k27, b26; 225/225 words)**. cap7 held-out
+  runs were dumped before the rules but seen while writing them: a consistency check; b26 and the k-move runs are the
+  stronger part. The first try of the multiply groups missed channel 3's bit 23 (the byte-3 slot bit): fixed on the fit set.
+- Half: `half` is lowered as f32 (lower.rs, labelled LOWERED): half varyings, half arithmetic and fpext/fptrunc. The
+  vendor's mediump form (start bit 7, packed f16 groups, k25) is not emitted. Rounding difference: Metal rounds each half
+  op to f16; we round once (the unorm8 conversion's f16 rounding). For `v * u` that skips the rounding of v and u to f16
+  before the multiply: the result can differ by 1 unorm8 step near exact half steps. Memory of half type (buffer loads
+  and stores, vertex attributes) is refused: its 16-bit layout is not decoded.
+- Refused by name: half uniform loads (so **#4's fragment half, `half4 v * half u`, is refused**), varying times a constant
+  (b29/k28 forms), flat (b25 family), two varyings (b28), FragCoord, swizzles in the multiply form, mixed move/multiply
+  channels, mixed perspective/no_perspective. BGRA8 targets are not handled here (never captured).
+- Phone inputs: `pvr/tools/mkvary.py` (extends mkown.py --linear) from `SMELT_VARY_OUT=DIR cargo test --offline --test
+  pixel_e2e vary_run_list_out`; `mkvary.py --compare` checks the whole state of the cap7 pairs k20/k24/k27 against the
+  captures: 38/38 objects identical. Six runs written to SP/ccown4, not run.
