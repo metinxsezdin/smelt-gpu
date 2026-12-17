@@ -147,9 +147,10 @@ def main():
     for (v, f, cols), n in uses.items():
         rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), '')), one(f, 'fragment')
         reasons = [c for x in (rv, rf) if not x[0] for c in x[1]]
-        if not reasons:
-            compiled += n
-            reasons = draw_refusals(cols, rv[2])
+        if not reasons: compiled += n
+        # draw refusals always (formats and blending do not depend on compiling; the vertex output count only
+        # when the vertex function was accepted)
+        reasons = reasons + [d for d in draw_refusals(cols, rv[2] if rv[0] else '') if d not in reasons]
         per.append((n, reasons))
         if not reasons: acc += n
         else: first[reasons[0]] += n
@@ -171,6 +172,21 @@ def main():
         alone = acc + sum(n for n, r in per if r and set(r) <= {k})
         done.add(k); cum = acc + sum(n for n, r in per if r and set(r) <= done)
         w('| %s | %d | %.1f | %d | %.1f |' % (k, alone, 100.0 * alone / total, cum, 100.0 * cum / total))
+    # Full refusal set per pipeline: all lowering refusals of both functions (collect mode) + draw refusals. A selection
+    # refusal shows only once lowering passes, so a set can still grow when its features are solved.
+    sets = collections.Counter()
+    for n, r in per:
+        if r: sets[frozenset(r)] += n
+    w('\nSmallest feature sets that make whole pipelines drawable (a set unlocks every pipeline whose full refusal set')
+    w('is inside it; sets of up to 3 features, ranked by binds unlocked; selection refusals behind lowering ones unseen):\n')
+    w('| features to solve | n | binds unlocked | % | pipeline states |'); w('|---|---|---|---|---|')
+    cand = {S for S in sets if len(S) <= 3}
+    rows = []
+    for S in cand:
+        b = sum(m for T, m in sets.items() if T <= S); k = sum(1 for nn, r in per if r and set(r) <= S)
+        rows.append((b, -len(S), sorted(S), k))
+    for b, l, S, k in sorted(rows, reverse=True)[:10]:
+        w('| %s | %d | %d | %.1f | %d |' % (' + '.join(S), -l, b, 100.0 * b / total, k))
 
 
 if __name__ == '__main__':
