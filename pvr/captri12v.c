@@ -109,7 +109,7 @@ static int NEWOPT = 0;
 static uint32_t MINF = 9, MAGF = 9, ADDRU = 9, ADDRV = 9, BORDER = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, UNNORM = 0, MIPMODE = 0, ANISO = 1;
 static float LODBIAS = 0, MAXLOD = 0; static char SWZ[5] = "";
 static uint32_t NTEX = 0, TEX2 = 0, T2W = 2, T2H = 2, T2COL = 0xff20c040u, UPROW = 0, WMASK = 0xf, NATT = 1, AFMT[4] = {0, 0, 0, 0}, TRANSIENT = 0;
-static uint32_t UBO1 = 0; static float UBOL = 0, UBOX = 0.5f, UBOY = 0.5f; // captri12v: ubol/ubox/uboy = UBO words 2, 4, 8
+static uint32_t UBO1 = 0, UBOMAP = 0; static float UBOL = 0, UBOX = 0.5f, UBOY = 0.5f; // captri12v: ubol/ubox/uboy = UBO words 2, 4, 8 (ubomap=1: words 0, 1, 2 = bytes 0, 4, 8 as in the real blur buffer)
 static uint32_t READATT = 0, INATT = 0, INATTK = 0, EXPECT1 = 0, HAVE_EXPECT1 = 0;
 static VkFormat afmt(uint32_t k) { return k == 1 ? VK_FORMAT_B8G8R8A8_UNORM : k == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : k == 3 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM; }
 static uint16_t half(float f) { // f in [0, 1]; values below 2^-14 (never used: texels are 0 or >= 1/255... 0 only) flush to 0
@@ -246,7 +246,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "lodbias")) LODBIAS = strtof(e, 0); else if (!strcmp(o, "maxlod")) MAXLOD = strtof(e, 0);
     else if (!strcmp(o, "swz")) { if (strlen(e) != 4 || strspn(e, "rgba01") != 4) { printf("bad swz\n"); return 2; } memcpy(SWZ, e, 5); }
     else if (!strcmp(o, "ntex")) NTEX = v; else if (!strcmp(o, "tex2")) TEX2 = v; else if (!strcmp(o, "tex2w")) T2W = v; else if (!strcmp(o, "tex2h")) T2H = v; else if (!strcmp(o, "texcol2")) T2COL = v;
-    else if (!strcmp(o, "uprow")) UPROW = v; else if (!strcmp(o, "wmask")) WMASK = v; else if (!strcmp(o, "natt")) NATT = v; else if (!strcmp(o, "ubo")) UBO1 = v; else if (!strcmp(o, "ubol")) UBOL = strtof(e, 0); else if (!strcmp(o, "ubox")) UBOX = strtof(e, 0); else if (!strcmp(o, "uboy")) UBOY = strtof(e, 0);
+    else if (!strcmp(o, "uprow")) UPROW = v; else if (!strcmp(o, "wmask")) WMASK = v; else if (!strcmp(o, "natt")) NATT = v; else if (!strcmp(o, "ubo")) UBO1 = v; else if (!strcmp(o, "ubol")) UBOL = strtof(e, 0); else if (!strcmp(o, "ubox")) UBOX = strtof(e, 0); else if (!strcmp(o, "uboy")) UBOY = strtof(e, 0); else if (!strcmp(o, "ubomap")) UBOMAP = v;
     else if (!strcmp(o, "attfmts")) { char *t = e; for (uint32_t k = 1; k < 4 && t && *t; k++) { const char *nm[4] = {"rgba8", "bgra8", "rgba16f", "r32f"}; size_t l = strcspn(t, ",");
         uint32_t f = 9; for (uint32_t j = 0; j < 4; j++) if (strlen(nm[j]) == l && !strncmp(t, nm[j], l)) f = j; if (f == 9) { printf("bad attfmts\n"); return 2; } AFMT[k] = f; t = t[l] ? t + l + 1 : 0; } }
     else if (!strcmp(o, "transient")) TRANSIENT = v; else if (!strcmp(o, "readatt")) READATT = v;
@@ -429,7 +429,7 @@ int main(int argc, char **argv) {
   }
   VkBuffer ubuf = 0; VkDeviceMemory umem; void *up; VkDescriptorBufferInfo dbi;
   if (UBO1) { if (mkbuf(pd, d, 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &ubuf, &umem, &up)) return 1;
-    float uf[16] = {0}; uf[2] = UBOL; uf[4] = UBOX; uf[8] = UBOY; printf("UBO words 2,4,8 = %g %g %g\n", UBOL, UBOX, UBOY); memcpy(up, uf, 64); dbi = (VkDescriptorBufferInfo){ubuf, 0, VK_WHOLE_SIZE}; }
+    float uf[16] = {0}; if (UBOMAP) { uf[0] = UBOL; uf[1] = UBOX; uf[2] = UBOY; } else { uf[2] = UBOL; uf[4] = UBOX; uf[8] = UBOY; } printf("UBO map %u: L x y = %g %g %g\n", UBOMAP, UBOL, UBOX, UBOY); memcpy(up, uf, 64); dbi = (VkDescriptorBufferInfo){ubuf, 0, VK_WHOLE_SIZE}; }
   if (TEX || INATT || UBO1) {
     VkDescriptorSetLayoutBinding lb[6]; uint32_t nb = 0; VkDescriptorPoolSize ps[3]; uint32_t nps = 0;
     for (uint32_t k = 0; k < NTX; k++) lb[nb++] = (VkDescriptorSetLayoutBinding){k, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0};

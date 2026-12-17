@@ -149,3 +149,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   4. blurown (13-sample blur, vendor programs read from a local file; our literals, uniforms, texels): 1024/1024, 128 covered, tol 2; 3.8 ms in total.
   The k03L base that gave t1's all-zero target passes with the missing driver buffers added. Strong support for that cause; t1 itself was not repeated.
   Still allowed: one vendor capture (blur shape C). Other own submits need a new yes.
+
+- 2026-12-17 19:37:43, F18 blurC, one vendor capture (approved by the user via the coordinator; lock blurC, iOS off, 48 %): `python3 pvr/tools/blur_gen.py SP/blurC C` (real blur offset pattern, own a/b/U/weights, uniforms at bytes 0/4/8 with captri12v ubomap=1, log mode, linear target), `pvr/sh/runcap.py SP/blurC/run`. PASS 992 ok, 0 bad. No repeat.
