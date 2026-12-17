@@ -218,3 +218,23 @@ to SP/cap21/blind). Rules frozen in 7a0bb7f; 49868b2 only changed the old test.
   into `19c` immediates (high-half bit 11 = address bit 25), the tile-offset bits 6/4/11 are address bits 23/24/25
   (offset x 8 MiB), and cap14 used another base for the third group. The rule keeps bit 11 (6 of 6 runs today);
   cap14's seven offset-4 groups stay unexplained (attach.py check: cap14 fit 257/265 with the bit).
+
+## 15. Passes with several draws: `passes::pass_draws` (draws.rs layout_ext + pass)
+
+`pass_draws(atts, draws, ext, pipes, programs, usc_word, multi_output)` runs `draws::layout_ext` (draws.rs, not
+edited) and swaps the area's three single-target blocks for the pass blocks (render, bg = render + 0x10, end-of-tile =
+render + 0x20, USC word block). The clear values go to the term vector's last word, where the single target's emit
+word is. Its outputs are the `PassPlaces` for `build_with_pass`.
+- Rule checked against the captures: clear values address = term + 4 * (count + 6): 5/5 cap19 runs (A, B load, B clear,
+  C, B premul).
+- Not yet right: the PDS offsets. layout_ext's fragment PDS block is one colour DMA (0x20 bytes). The vendor's block
+  follows the shader's data. A multi-output shader that reads its own literals has a second DMA, 0x30 bytes (cap19 A/B/C/D:
+  render 0x1f080, not 0x1f070). A shader with no push colour (B_premul) has only the literal DMA, 0x1f060. So
+  `pass_draws` refuses `multi_output = true`, which covers every real shape-B pipeline. Needed from draws.rs (owner
+  ad3b887710aae8ba3): a per-pipeline list of fragment DMAs (source, words, destination) instead of the fixed colour DMA.
+- Values still taken from a capture or from the caller: the constants buffer address, the USC word (program placement:
+  compiler / program allocator), the PDS code words and USC entries of each pipeline (as in draws17), and the TA control
+  page at 1080x2410. Now rules instead of captured values: render/bg/eot data offsets (from layout_ext, apart from the
+  fragment-block size above), clear values address, second DMA source.
+- Captures of shape B with several draws and 2-3 pipelines (log mode) do not exist yet; the word-for-word check of
+  stream + pass at once needs them after the draws.rs change. About 6 runs.

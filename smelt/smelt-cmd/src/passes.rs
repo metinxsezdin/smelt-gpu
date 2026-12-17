@@ -461,3 +461,50 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
     ]);
     Ok(b)
 }
+
+// ---------------------------------------------------------------- draws (draws.rs layout_ext) + pass
+
+/// A pass with several draws: `draws::layout_ext` lays out the stream, push blocks, states and the PDS data area; the
+/// pass replaces the area's last three blocks (per-render, background, end-of-tile) with its own and puts the clear
+/// values where the single target's emit word is.
+#[derive(Clone, Debug)]
+pub struct PassDraws {
+    pub draws: crate::draws::DrawsOut,
+    /// Where the pass blocks went (PDS heap offsets) and the USC word: feed to [`build_with_pass`].
+    pub places: PassPlaces,
+    /// Clear values address: the term vector's last word (the single target's emit word) [rule: = constants + 0x1d0 for one draw, cap19].
+    pub clear_va: u64,
+}
+
+/// Rules (no captured allocator values): the area offsets come from `layout_ext` (render block where it puts its own),
+/// bg = render + 0x10, end-of-tile = render + 0x20, then the USC word block [meas cap19: all 14 runs];
+/// clear values at the single target's emit word.
+/// Not modelled by `layout_ext` and so refused here: fragment programs whose PDS data differs from one colour DMA
+/// (multi-output shaders read their literals too: the vendor's block is 0x30 bytes, not 0x20; cap19 A/B/C/D).
+pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[crate::draws::DrawExt], pipes: &[crate::draws::Pipe],
+    dp: &crate::draws::Programs, usc_word: u32, multi_output_shaders: bool) -> Result<PassDraws, Error> {
+    if multi_output_shaders {
+        return Err(refuse("fragment PDS data of a multi-output shader (layout_ext models one colour DMA; draws.rs)"));
+    }
+    if pipes.len() > 3 {
+        return Err(refuse("more than 3 pipelines in a pass (not captured)"));
+    }
+    tile_layout(atts)?;
+    let mut o = crate::draws::layout_ext(draws, ext, pipes, dp);
+    let render = o.render_off;
+    let term_words = o.objects.iter().find(|x| x.0 == o.term).map(|x| x.1.len()).unwrap_or(0) as u64;
+    // the area: cut the three single-target blocks, leave room for the pass's four (render, dma1, dma2, usc word)
+    if let Some(a) = o.objects.iter_mut().find(|x| x.0 == dp.pds_data) {
+        let keep = ((render as u64 + crate::draws::PDS - dp.pds_data) / 4) as usize;
+        a.1.truncate(keep);
+        a.1.resize(keep + 16, 0);
+    }
+    o.bg_off = render + 0x10;
+    o.eot_off = render + 0x20;
+    Ok(PassDraws {
+        places: PassPlaces { render_data: render, bg_data: render + 0x10, eot_data: render + 0x20, usc_word },
+        // the term vector ends with the emit word (layout_ext: term + 4 * (count + 6)); the clear values replace it
+        clear_va: o.term + 4 * (term_words - 1),
+        draws: o,
+    })
+}
