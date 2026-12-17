@@ -375,3 +375,37 @@ RGBA16F run blockers (offline, after cap29):
 - Readback: the TDM stream for 8-byte pixels is in the va dumps (cap27 h2/h3 0x8000398000: +0x84 002d2100 vs RGBA8
   002da100), the TDM command is not (va mode). Batch 30 (`sh/gencap30.py`, SP/cap30/go.sh, 2 log runs, optimal and
   linear, predictions frozen, optcheck + runcap --list clean): prepared, not run.
+
+## State at handover 2026-12-17
+
+Paths below: D = /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17 (outside git, holds vendor data; never commit it).
+
+What works (and how it was checked):
+- Pass builder smelt/smelt-cmd/src/passes.rs (pass_job, clear setup, end-of-tile store groups, partial-render program, tile_mask_word, RGBA16F target rule rgba16f_target, half_clear_words). Checked offline against vendor captures by `cargo test --offline --test pass_chain --test passes -- --include-ignored` with SMELT_SP=D: CAP26 blind 796/796, CAP21 blind 1035/1035 (4 refused at 1080x2410, SPM above bit 25), cap30 t1_opt (RGBA16F optimal 32x32) 173/173 and t2_lin (RGBA16F linear 32x32) 173/173.
+- 3D +0x1f0: 08000001 for 1-2 tile words, 10000001 for 3-5 (fitted on cap30; earlier batches agree).
+- RGBA16F 32x32 linear is allowed by desc.rs: SPM state +0x20 f8118361, the same as optimal (w03_h1 and cap30 t2_lin).
+- Vendor captures cap27..cap30 all gave PASS pictures on the phone (RGBA16F clear, load, draw).
+
+Seen once or fitted only: tile_mask_word (157/158; open miss cap14 l04_ld01, 000d0004 against the rule's 000d0002); the RGBA16F size range (sides >= 20, padded <= 16 MiB) is a rule over 5 sizes.
+
+Refused and why: RGBA16F other than 32x32 (SPM +0x20 not measured); RGBA16F without force (TDM readback command for 8-byte pixels not decoded; not needed for a linear target that rawtex reads directly).
+
+Own RGBA16F 32x32 run through rawtex: NOT built. Work so far in D/h16:
+- D/h16/vlin = rawtex input made from cap30 t2_lin (vendor, `pvr/tools/mkk03.py D/cap30/out t2_lin OUT D/hmasm/a2k`); D/h16/v8lin = the same from cap21 single_lin_32 (RGBA8).
+- D/h16/rdiff.py A B [C]: reached-word diff (gfxreach). Outputs D/h16/v8_v16.txt, D/h16/a2k_v8_v16.txt.
+- Base: D/hmasm/a2k (own HM1 job, passed as hm_asm1/hm_asm2; run script D/hmasm/asmjob2.sh).
+- Words that the format forces, to apply to a2k (tri.cmd is the same for RGBA8 and RGBA16F, so the commands stay a2k's):
+  ours (passes.rs rules): PDS 0xda0001a000+0x3684 and +0x3784 00010002 -> 00030002 (tile mask); 0xda0001f000+0x88 90000001 -> 90000002
+  (two clear words, with half clear words at the DMA source, e.g. a2k clear ff400000 -> 34040000 3c000000); end-of-tile 0xe00024a000+0x8
+  0080019c -> 0400019c, +0x10 0000419c -> 0000019c; image state 0xf040011000+0 f806029c -> f80e029c; SPM state 0xf040010000+0x20
+  f80c0b61 -> f8118361, +0x30 0x100 -> 0x200; partial-render program 0xe000249400 SPM size 0x1000 -> 0x2000 (words +0x4 80000440 -> 80000420,
+  +0x8.. per vlin).
+  vendor encodings (half pack and 2-word tile write): background USC 0xe000246000+0x3280..0x3298 (04028e0b 80400800 0482ce1b 80400800 800101dc
+  801276aa 8000031c), partial-render background +0x3320 8012686a -> 80126a6a.
+- Missing: (1) the per-pixel program must pack halves: either patch the HM1 pixel program's tail (pack 0482ce1b 80400800, tile write
+  80126a6a; decode with pvr/tools/dis.py first) or take the vendor's cap30 fragment program (colour from a 4-word DMA, then the picture is
+  inside 3e00 b400 3800 3c00); (2) room: the 0x2000 target and the 0x2000 SPM collide with a2k's buffers at 0x8000370000 and 0x8000373000.
+  Plan: put both in free space after 0x80003b6000 (target pointers are only 0xf040011000+0x8 and 0xf040031000+0x8, value 0036f000; SPM pointers
+  are the SPM state +0x28 and the partial-render program); (3) a rawtex copy with a target VA option, a 0x2000-byte picture (2 words per pixel),
+  half compare with a tolerance in half ULPs, a guard page for the written-outside check, a pinned sha256; (4) pvr/tools/pageclass.py NEW
+  D/hmasm/a2k, ptrcheck --strict-spm --spm-alloc, a host dry run, a run script copied from D/hmasm/asmjob2.sh, sh -n. No phone run was made.
