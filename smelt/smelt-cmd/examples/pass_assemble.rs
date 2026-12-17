@@ -151,6 +151,19 @@ fn main() -> Result<(), String> {
             },
         });
     }
+    // the pass's PDS data blocks (render, bg, eot) sit inside layout_prog's PDS area object: written again after it
+    for p in &b.mem {
+        if p.va >> 32 == 0xda
+            && o.objects
+                .iter()
+                .any(|(va, w)| p.va >= *va && p.va < va + 4 * w.len() as u64)
+        {
+            blocks.push(Placed {
+                va: p.va,
+                block: p.block.clone(),
+            });
+        }
+    }
     let alloc = Alloc {
         bufs: tr
             .bufs
