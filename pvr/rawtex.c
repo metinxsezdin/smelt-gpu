@@ -180,6 +180,11 @@ static struct buf pm_st[3] = {{0xfa00003000, 0x1000, 0x4004103, "PMRenderStateBu
   {0xfa00009000, 0x1000, 0x4004103, "PMRenderStateBuffer", 0, 0, 0}};
 static const uint64_t tail_ptr[3] = {0x8000020400, 0x8000020b00, 0x8000020e00}; // CAPTURE: 130.11 tail pointer arrays (1 entry each)
 static struct buf prep[40]; static int nprep;
+// SPM buffer of the partial-render program (ptrcheck.py spm(): PDS 0xda0001d980 word 0 -> DOUTU -> USC words 0-3 =
+// scattered size and address, ATTACH-NOTES 16). Allocated here when no prepared buffer holds it; the overlap check
+// then refuses inputs whose SPM falls on another buffer (k02rep, pmrep: inside the colour target).
+static struct buf spmbuf = {0, 0, Z | 0x303, "rawtex SPM", 0, 0, 0};
+static int bgra; // 3D +0xf8 = 0x00182900: BGRA8 linear 32x32 target; pixels compared after an R/B swap
 static uint64_t guest_va; static int guest_fd = -1; // --guest
 
 static uint64_t heap_of(uint64_t va) { int b = 0; for (int i = 0; i < 16; i++) if (heap_base[i] <= va && heap_base[i] >= heap_base[b]) b = i; return heaps[b]; }
@@ -267,12 +272,33 @@ static int do_texstate(void) {
 static int is_ts(uint64_t va) { return va >= TS_BASE && va < TS_BASE + TS_SIZE; }
 
 // Every mapped range (hidden, spill, prepared, PM, the whole reservation) must be disjoint.
+static uint32_t *prep_word(uint64_t va) {
+  for (int i = 0; i < nprep; i++) if (prep[i].va <= va && va + 4 <= prep[i].va + prep[i].size) return (uint32_t *)prep[i].cpu + (va - prep[i].va) / 4;
+  return 0;
+}
+static uint64_t unscatter(uint32_t hi, uint32_t lo) {
+  static const int H[][2] = {{16, 14}, {17, 13}, {18, 10}, {19, 3}, {20, 5}, {21, 8}, {22, 7}, {23, 6}, {24, 4}, {25, 11}}, L[][2] = {{12, 6}, {13, 5}, {14, 4}, {15, 3}};
+  uint64_t a = 0; for (int i = 0; i < 10; i++) if (hi >> 16 >> H[i][1] & 1) a |= 1ull << H[i][0];
+  for (int i = 0; i < 4; i++) if ((lo & 0xff) >> L[i][1] & 1) a |= 1ull << L[i][0];
+  return a;
+}
+static int find_spm(void) {
+  uint32_t *u = prep_word(0xda0001d980ull);
+  if (!u || *u >> 16 != 0x9) { printf("LOG no partial-render program\n"); return 0; }
+  uint64_t b = 0xe000000000ull + ((uint64_t)(*u & 0xfffffff) << 2); uint32_t w[4];
+  for (int i = 0; i < 4; i++) { uint32_t *p = prep_word(b + 4 * i); if (!p) return fail("partial-render USC program not in tri_va.bin", i); w[i] = *p; }
+  uint64_t va = 0x8000000000ull | unscatter(w[2], w[3]), n = unscatter(w[0], w[1]);
+  if (!n || va & 0xfff || n & 0xfff) return fail("SPM address/size not whole pages", (uint32_t)n);
+  for (int i = 0; i < nprep; i++) if (prep[i].va <= va && va + n <= prep[i].va + prep[i].size) { printf("LOG SPM 0x%llx size 0x%llx inside prepared buffer\n", (unsigned long long)va, (unsigned long long)n); return 0; }
+  spmbuf.va = va; spmbuf.size = n; printf("LOG SPM 0x%llx size 0x%llx: own buffer\n", (unsigned long long)va, (unsigned long long)n); return 0;
+}
 static int overlaps(void) {
   struct { uint64_t a, n; } r[80]; int k = 0;
   for (int i = 0; i < NHIDDEN; i++) { r[k].a = hidden[i].va; r[k++].n = hidden[i].size; }
   r[k].a = spill.va; r[k++].n = spill.size; r[k].a = pm_global.va; r[k++].n = pm_global.size;
   for (int i = 0; i < 3; i++) { r[k].a = pm_fl[i].va; r[k++].n = 0x1000; r[k].a = pm_ml[i].va; r[k++].n = 0x2000; r[k].a = pm_st[i].va; r[k++].n = 0x1000; }
   r[k].a = TS_BASE; r[k++].n = TS_SIZE;
+  if (spmbuf.va) { r[k].a = spmbuf.va; r[k++].n = spmbuf.size; }
   for (int i = 0; i < nprep; i++) { r[k].a = prep[i].va; r[k++].n = prep[i].size; }
   for (int i = 0; i < k; i++) for (int j = i + 1; j < k; j++) if (r[i].a < r[j].a + r[j].n && r[j].a < r[i].a + r[i].n) {
     fprintf(stderr, "STOP: VA ranges overlap: 0x%llx+0x%llx and 0x%llx+0x%llx\n", (unsigned long long)r[i].a, (unsigned long long)r[i].n,
@@ -286,7 +312,8 @@ static int load_cmd(void) {
   size_t n = fread(&cmd, 1, sizeof cmd, f); int more = fgetc(f) != EOF; fclose(f);
   if (n != sizeof cmd || more) return fail("tri.cmd size", (uint32_t)n);
   if (cmd.ta[4] != 0x00122100 || (cmd.ta[6] != 0x00020d80 && cmd.ta[6] != 0x00020e00) || cmd.ta[33] != 0x001f001f || cmd.d3[26] != 0x001f001f) return fail("tri.cmd is not the 32x32 baseline", cmd.ta[33]);
-  if (cmd.d3[0xf8 / 4] != 0x001a2100) return fail("tri.cmd is not the linear target form (3D +0xf8)", cmd.d3[0xf8 / 4]);
+  if (cmd.d3[0xf8 / 4] != 0x001a2100 && cmd.d3[0xf8 / 4] != 0x00182900) return fail("tri.cmd is not a linear target form (3D +0xf8)", cmd.d3[0xf8 / 4]);
+  bgra = cmd.d3[0xf8 / 4] == 0x00182900; if (bgra) printf("LOG BGRA8 linear target\n");
   for (int i = 0; i < 14; i++) if (cmd.tdm[i]) return fail("tri.cmd has a copy command; rawtex makes no copy", (uint32_t)i);
   return 0;
 }
@@ -315,6 +342,7 @@ static int read_inputs(void) {
   }
   fclose(f);
   if (nprep < 20 || !tsp[0].have || !tsp[1].have) return fail("tri_va.bin needs 20..40 buffers and both texture-state pages, buffers", (uint32_t)nprep);
+  if (find_spm()) return -1;
   for (int i = 0; i < nprep; i++) if (prep[i].va == VA_IMAGE + 0x1000) { image->size = 0x1000; words_img = 0x400; printf("LOG target 0x1000 bytes (prepared buffer at 0x%llx)\n", (unsigned long long)prep[i].va); }
   return overlaps();
 }
@@ -334,6 +362,7 @@ static int do_alloc(void) {
   if (do_texstate()) return -1;
   for (int i = 0; i < NHIDDEN; i++) if (alloc_buf(&hidden[i])) return -1;
   if (alloc_buf(&spill)) return -1;
+  if (spmbuf.va && alloc_buf(&spmbuf)) return -1;
   for (int i = 0; i < nprep; i++) {
     uint32_t *src = prep[i].cpu; prep[i].cpu = 0;
     if (alloc_buf(&prep[i])) return -1;
@@ -500,7 +529,8 @@ static int check_target1(const char *tag) {
   for (uint32_t y = 0; y < SIZE; y++) {
     char row[SIZE + 1]; row[SIZE] = 0;
     for (uint32_t x = 0; x < SIZE; x++) {
-      uint32_t w = dry ? 0 : px[y * SIZE + x], ex = has_map ? emap[y * SIZE + x] : expect, want = covered((int)x, (int)y) ? ex : CLEAR_WORD;
+      uint32_t w = dry ? 0 : px[y * SIZE + x]; if (bgra) w = (w & 0xff00ff00u) | (w >> 16 & 0xff) | (w & 0xff) << 16;
+      uint32_t ex = has_map ? emap[y * SIZE + x] : expect, want = covered((int)x, (int)y) ? ex : CLEAR_WORD;
       int good = covered((int)x, (int)y) ? near(w, ex) : w == CLEAR_WORD;
       row[x] = covered((int)x, (int)y) && good ? '#' : w == CLEAR_WORD ? '.' : w == 0 ? '-' : '?';
       hit += covered((int)x, (int)y) && good;
@@ -537,6 +567,7 @@ static void cleanup(void) {
   for (int i = 0; i < 2; i++) if (tsp[i].cpu) { if (dry) free(tsp[i].cpu); else munmap(tsp[i].cpu, 0x1000); tsp[i].cpu = 0; }
   for (int i = nprep - 1; i >= 0; i--) if (prep[i].pmr) cu_buf(&prep[i]);
   cu_buf(&spill);
+  if (spmbuf.pmr) cu_buf(&spmbuf);
   if (guest_fd >= 0) { close(guest_fd); guest_fd = -1; }
   for (int i = NHIDDEN - 1; i >= 0; i--) cu_buf(&hidden[i]);
   for (int i = 15; i >= 0; i--) if (i != 12) cu("DEVMEMINTHEAPDESTROY", 6, 12, heaps[i]);
