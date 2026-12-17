@@ -1,7 +1,7 @@
 //! No vendor data needed: every non-zero built word has a name, and size/draw changes touch only the words the
 //! notes say they do.
 
-use smelt_cmd::{build, Desc, Draw, Error};
+use smelt_cmd::{build, Desc, Draw, Error, Format, Target, Tiling};
 
 fn geom() -> Vec<u32> {
     // Stand-in for the caller's geometry context data: any non-zero values, so input words are counted.
@@ -16,8 +16,13 @@ fn all(b: &smelt_cmd::Built) -> Vec<&smelt_cmd::Block> {
 
 #[test]
 fn every_nonzero_word_is_named() {
-    for size in [32, 64] {
-        let b = build(&Desc::baseline(size), &geom(), 0x40da_6010).unwrap();
+    let mut targets: Vec<Target> = [32, 64, 128, 256].map(|n| Target::new(n, n)).to_vec();
+    targets.push(Target::new(100, 36));
+    targets.push(Target { tiling: Tiling::Linear, ..Target::new(32, 32) });
+    targets.push(Target { tiling: Tiling::Linear, format: Format::Bgra8, ..Target::new(100, 36) });
+    targets.push(Target { format: Format::Bgra8, ..Target::new(64, 32) });
+    for t in targets {
+        let b = build(&Desc::new(t), &geom(), 0x40da_6010).unwrap();
         for blk in all(&b) {
             assert_eq!(blk.coverage().untagged, 0, "{} has untagged words", blk.name);
         }
@@ -41,14 +46,36 @@ fn size_32_to_64_changes_49_words() {
 
 #[test]
 fn draws_and_sizes_are_checked() {
-    let mut d = Desc::baseline(48);
-    assert_eq!(build(&d, &geom(), 0).err(), Some(Error::Size { width: 48, height: 48 }));
+    // 9 tiles: no USC words measured for that count.
+    let mut d = Desc::baseline(96);
+    assert!(matches!(build(&d, &geom(), 0).err(), Some(Error::Unmeasured(_))));
     d.force = true;
     assert!(build(&d, &geom(), 0).is_ok());
+    // Measured tile counts are accepted (48: 4 tiles, 100x36: 8 tiles), linear only at 32x32 and 100x36.
+    assert!(build(&Desc::baseline(48), &geom(), 0).is_ok());
+    assert!(build(&Desc::new(Target::new(100, 36)), &geom(), 0).is_ok());
+    let lin = |w, h| Desc::new(Target { tiling: Tiling::Linear, ..Target::new(w, h) });
+    assert!(build(&lin(100, 36), &geom(), 0).is_ok());
+    assert!(matches!(build(&lin(64, 64), &geom(), 0).err(), Some(Error::Unmeasured(_))));
+    // FBC entry: measured at 256x256 only past 128.
+    assert!(build(&Desc::baseline(256), &geom(), 0).is_ok());
+    assert!(matches!(build(&Desc::new(Target::new(256, 128)), &geom(), 0).err(), Some(Error::Unmeasured(_))));
+    assert_eq!(build(&Desc::baseline(0), &geom(), 0).err(), Some(Error::Size { width: 0, height: 0 }));
     let mut d = Desc::baseline(32);
     d.draws.push(d.draws[0]);
     assert_eq!(build(&d, &geom(), 0).err(), Some(Error::Draws(2)));
     d.draws = vec![Draw { vertices: 4, ..d.draws[0] }];
     assert_eq!(build(&d, &geom(), 0).err(), Some(Error::Vertices(4)));
     assert_eq!(build(&Desc::baseline(32), &[0; 3], 0).err(), Some(Error::GeomInput(3)));
+}
+
+#[test]
+fn linear_has_no_fbc_entry_and_bgra_swaps() {
+    let lin = Desc::new(Target { tiling: Tiling::Linear, ..Target::new(32, 32) });
+    let b = build(&lin, &geom(), 0).unwrap();
+    assert!(b.mem.iter().all(|p| p.va != lin.layout.fbc_table));
+    assert!(build(&Desc::baseline(32), &geom(), 0).unwrap().mem.iter().any(|p| p.va == lin.layout.fbc_table));
+    let t = Target { format: Format::Bgra8, ..Target::new(32, 32) };
+    assert_eq!(t.pixel(0xff00_00ff), 0xffff_0000);
+    assert_eq!(t.pixel(Desc::CLEAR_WORD), 0xff00_0040);
 }

@@ -3,6 +3,11 @@
 //! 137.4, and the same contents of every CPU-mapped buffer at the kick and when it is unmapped.
 //!
 //! Needs tri.cmd and tri_va.bin in $SMELT_TRI_DATA (vendor data, never in the repository); skipped otherwise.
+//!
+//! `draw_matches_phone_version`: 32x32 and 64x64, now computed from the 32x32 input, must send the same packets,
+//! command bytes and buffer contents as the version that drew both on the phone (commit fdf7d46, 64x64 from
+//! mksize.py output). $SMELT_DRAW_GOLDEN = folder with golden32.bin and golden64.bin written by that version with
+//! `serialise` below (vendor bytes inside: never in the repository).
 
 #[allow(dead_code, clippy::all)]
 mod tri {
@@ -23,7 +28,7 @@ use std::rc::Rc;
 
 /// What a run did, beyond the packets: command bytes, and buffer contents (pmr, bytes) at the kick and at unmap.
 #[derive(Default, PartialEq, Debug)]
-struct Seen {
+pub struct Seen {
     cmds: Vec<(String, Vec<u8>)>,
     at_kick: Vec<(u64, Vec<u8>)>,
     at_unmap: Vec<(u64, Vec<u8>)>,
@@ -167,7 +172,7 @@ fn draw_32_equals_tri() {
 #[test]
 fn pixel_rule_matches_captri() {
     for (size, tris, covered, edge) in [(32, 1, 112, 32), (64, 1, 480, 64), (32, 7, 40, 224)] {
-        let d = draw::Opts { size, tris, ..Default::default() }.desc();
+        let d = draw::Opts { width: size, height: size, tris, ..Default::default() }.desc().unwrap();
         let (mut c, mut e) = (0, 0);
         for y in 0..size {
             for x in 0..size {
@@ -179,5 +184,59 @@ fn pixel_rule_matches_captri() {
             }
         }
         assert_eq!((c, e), (covered, edge), "size {size}, {tris} triangles");
+    }
+}
+
+/// Serialised run: masked packets, command blobs, buffers at kick and unmap (the format of the golden files).
+pub fn serialise(p: &[Packet], s: &Seen) -> Vec<u8> {
+    let mut o = Vec::new();
+    let put = |b: &[u8], o: &mut Vec<u8>| {
+        o.extend((b.len() as u64).to_le_bytes());
+        o.extend(b);
+    };
+    for k in p {
+        put(&[k.group.to_le_bytes(), k.func.to_le_bytes(), (k.out_size as u32).to_le_bytes()].concat(), &mut o);
+        put(&abi::mask_packet(k.group, k.func, &k.input, false), &mut o);
+    }
+    for (n, b) in &s.cmds {
+        put(n.as_bytes(), &mut o);
+        put(b, &mut o);
+    }
+    for (pmr, b) in s.at_kick.iter().chain(&s.at_unmap) {
+        put(&pmr.to_le_bytes(), &mut o);
+        put(b, &mut o);
+    }
+    o
+}
+
+#[test]
+fn draw_matches_phone_version() {
+    let (Some(g), Some(data)) = (std::env::var_os("SMELT_DRAW_GOLDEN").map(PathBuf::from), std::env::var_os("SMELT_TRI_DATA").map(PathBuf::from)) else {
+        eprintln!("SKIP: set SMELT_DRAW_GOLDEN (golden32.bin, golden64.bin) and SMELT_TRI_DATA (32x32 tri.cmd + tri_va.bin)");
+        return;
+    };
+    for size in [32u32, 64] {
+        let want = std::fs::read(g.join(format!("golden{size}.bin"))).expect("golden file");
+        let (d, dp, dseen) = deep();
+        let o = draw::run(d, &data, &draw::Opts { width: size, height: size, ..Default::default() }).expect("draw");
+        let got = serialise(&dp.borrow(), &dseen.borrow());
+        let first = got.iter().zip(&want).position(|(a, b)| a != b);
+        println!("{size}x{size}: {} packets, {} bytes serialised, relocated {} words, built changed {}; first difference: {first:?}",
+            dp.borrow().len(), got.len(), o.relocated, o.built_changed);
+        assert!(got == want, "{size}x{size} differs from the phone version (lengths {} / {}, first at {first:?})", got.len(), want.len());
+    }
+}
+
+/// Every run list target goes through the whole path without a driver (packets only).
+#[test]
+fn run_list_dry() {
+    let Some(data) = std::env::var_os("SMELT_TRI_DATA").map(PathBuf::from) else { return };
+    let o = |w, h, linear, bgra8, keep_layout| draw::Opts { width: w, height: h, linear, bgra8, keep_layout, ..Default::default() };
+    for opts in [o(32, 32, true, false, true), o(32, 32, true, false, false), o(32, 32, true, true, false), o(32, 32, false, true, false),
+        o(64, 32, false, false, false), o(100, 36, false, false, false), o(100, 36, true, false, false), o(128, 128, false, false, false),
+        o(256, 256, false, false, false)] {
+        let (d, _, _) = deep();
+        let r = draw::run(d, &data, &opts).unwrap_or_else(|e| panic!("{opts:?}: {e}"));
+        assert!(r.direct.is_some() == opts.linear);
     }
 }

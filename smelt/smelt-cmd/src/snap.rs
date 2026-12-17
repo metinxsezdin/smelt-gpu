@@ -3,6 +3,7 @@
 //! (log + CPU dumps, matched to GPU addresses as pvr/tools/capmap.py does). Vendor data: read at run time only.
 
 use crate::build::{Built, CTX_FRAG_BYTES, CTX_GEOM_BYTES, D3_BYTES, TA_BYTES, TDM_BYTES};
+use crate::desc::Layout;
 use crate::Block;
 use std::collections::HashMap;
 use std::path::Path;
@@ -51,15 +52,104 @@ impl Snapshot {
             at += n;
         }
         let v = std::fs::read(dir.join("tri_va.bin")).map_err(|e| format!("tri_va.bin: {e}"))?;
+        s.read_bufs(&v).map_err(|e| format!("tri_va.bin: {e}"))?;
+        Ok(s)
+    }
+
+    /// A vadump_gfx dump (`NAME.va`, the tri_va.bin format: va, length, flags, bytes per buffer); no commands.
+    pub fn load_va(path: &Path) -> Result<Snapshot, String> {
+        let v = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut s = Snapshot::default();
+        s.read_bufs(&v)?;
+        Ok(s)
+    }
+
+    fn read_bufs(&mut self, v: &[u8]) -> Result<(), String> {
         let mut at = 0;
         while at + 24 <= v.len() {
-            let (va, len, flags) = (u64_at(&v, at), u64_at(&v, at + 8) as usize, u64_at(&v, at + 16));
+            let (va, len, flags) = (u64_at(v, at), u64_at(v, at + 8) as usize, u64_at(v, at + 16));
             at += 24;
-            let data = v.get(at..at + len).ok_or(format!("tri_va.bin: record at {va:#x} cut short"))?;
-            s.bufs.push(Buf { va, flags, words: words(data) });
+            let data = v.get(at..at + len).ok_or(format!("record at {va:#x} cut short"))?;
+            self.bufs.push(Buf { va, flags, words: words(data) });
             at += len;
         }
-        Ok(s)
+        Ok(())
+    }
+
+    /// True if the commands are rawtri's 32x32 baseline (TA +0x84 and 3D +0x68 = 0x001f001f, as rawtri checks).
+    pub fn is_baseline32(&self) -> bool {
+        let at = |p: &str, off: usize| self.parts.get(p).and_then(|w| w.get(off / 4)).copied();
+        at("TA", 0x84) == Some(0x001f_001f) && at("3D", 0x68) == Some(0x001f_001f)
+    }
+
+    /// Moves the caller's 32x32 input (`from` = its layout) to the layout `to`, as pvr/tools/mksize.py does:
+    /// buffers inside the moving window (image .. end of the TDM stream) change address, and so do the pointers
+    /// to them: 64-bit pointers (low word, then a word whose low byte is 0x80) in every buffer and in the TDM
+    /// command, the >> 2 / >> 3 forms in the VDM stream and >> 3 in the state record page. Record order is kept.
+    /// The builders then rewrite every field they know (they cover all pointers at 64x64). Returns the number of
+    /// words changed.
+    pub fn relocate(&mut self, from: &Layout, to: &Layout) -> usize {
+        let keys = |l: &Layout| [l.spm, l.vertex, l.readback, l.consts, l.tdm_stream, l.end()];
+        let (k0, k1) = (keys(from), keys(to));
+        let (lo, hi) = (from.spm as u32, from.end() as u32);
+        let mv = |v: u64| -> u64 {
+            let o = v & 0xffff_ffff;
+            for i in 0..5 {
+                if (k0[i] & 0xffff_ffff) <= o && o < (k0[i + 1] & 0xffff_ffff) {
+                    return v.wrapping_add(k1[i]).wrapping_sub(k0[i]);
+                }
+            }
+            v
+        };
+        let mut n = 0;
+        let reloc = |w: &mut [u32], raw: bool, shifts: &[u32], n: &mut usize| {
+            for i in 0..w.len() {
+                let v = w[i];
+                let mut nv = v;
+                if raw && lo <= v && v < hi && w.get(i + 1).is_some_and(|x| x & 0xff == 0x80) {
+                    nv = mv(v as u64) as u32;
+                }
+                for &sh in shifts {
+                    if lo >> sh <= v && v < hi >> sh {
+                        nv = (mv((v as u64) << sh) >> sh) as u32;
+                    }
+                }
+                if nv != v {
+                    w[i] = nv;
+                    *n += 1;
+                }
+            }
+        };
+        if from == to {
+            return 0;
+        }
+        for b in &mut self.bufs {
+            if from.spm <= b.va && b.va < from.end() {
+                b.va = mv(b.va);
+            }
+        }
+        for b in &mut self.bufs {
+            reloc(&mut b.words, true, &[], &mut n);
+        }
+        let (vdm, sr) = (from.vdm, from.state_record & !0xfff);
+        for b in &mut self.bufs {
+            if b.va == vdm {
+                reloc(&mut b.words, false, &[2, 3], &mut n);
+            } else if b.va == sr {
+                reloc(&mut b.words, false, &[3], &mut n);
+            }
+        }
+        if let Some(w) = self.parts.get_mut("TDM") {
+            reloc(w, true, &[], &mut n);
+        }
+        n
+    }
+
+    /// Removes the buffer at `va` (the FBC table of a linear target); true if there was one.
+    pub fn remove(&mut self, va: u64) -> bool {
+        let n = self.bufs.len();
+        self.bufs.retain(|b| b.va != va);
+        self.bufs.len() != n
     }
 
     /// A fulllog_gfx capture `dir/NAME.log` with its dumps `NAME.map.ta3d` (at 130.10) and `NAME.map` (at the copy).

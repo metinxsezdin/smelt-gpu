@@ -24,13 +24,83 @@ impl Draw {
     }
 }
 
-/// GPU addresses of everything the commands point to. [`Layout::vendor`] gives the vendor's placement, which the
-/// caller's prepared buffers (tri_va.bin, or pvr/tools/mksize.py output for 64x64) assume.
+/// Memory layout of the colour target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tiling {
+    /// Twiddled and FBC-compressed (the vendor's default for a render target).
+    Optimal,
+    /// Row-major, uncompressed, row pitch W*4 [meas s08, s13: no row alignment seen]. No FBC table entry.
+    Linear,
+}
+
+/// Pixel format of the colour target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Rgba8,
+    /// B8G8R8A8: the pixel back end swaps R and B; the clear word and colour constants stay as for RGBA8 [meas s07].
+    Bgra8,
+}
+
+/// The colour target: size, tiling, format (TARGET-NOTES.md section 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub width: u32,
+    pub height: u32,
+    pub tiling: Tiling,
+    pub format: Format,
+}
+
+fn rup(n: u32, m: u32) -> u32 {
+    n.div_ceil(m) * m
+}
+
+impl Target {
+    pub fn new(width: u32, height: u32) -> Target {
+        Target { width, height, tiling: Tiling::Optimal, format: Format::Rgba8 }
+    }
+    pub fn linear(&self) -> bool {
+        self.tiling == Tiling::Linear
+    }
+    /// FBC compression (and its table entry) is used for optimal targets only [meas s08, s14].
+    pub fn fbc(&self) -> bool {
+        self.tiling == Tiling::Optimal
+    }
+    /// Size the render works on: rounded up to 8 (optimal), exact (linear) [meas s05, s13].
+    pub fn size8(&self) -> (u32, u32) {
+        if self.linear() { (self.width, self.height) } else { (rup(self.width, 8), rup(self.height, 8)) }
+    }
+    /// Rounded up to 16 (optimal), exact (linear) [meas s05, s13].
+    pub fn size16(&self) -> (u32, u32) {
+        if self.linear() { (self.width, self.height) } else { (rup(self.width, 16), rup(self.height, 16)) }
+    }
+    /// Next powers of two: the twiddled image's padded size [meas: 48 -> 64, 100x36 -> 128x64].
+    pub fn pow2(&self) -> (u32, u32) {
+        (self.width.next_power_of_two(), self.height.next_power_of_two())
+    }
+    /// 32x32 tiles of the exact size, also for linear [meas s04, s05].
+    pub fn tiles(&self) -> (u32, u32) {
+        (self.width.div_ceil(32), self.height.div_ceil(32))
+    }
+    /// Bytes per row of a linear target.
+    pub fn row_pitch(&self) -> u64 {
+        self.width as u64 * 4
+    }
+    /// The pixel word the target holds for a colour given as ABGR (R in the low byte).
+    pub fn pixel(&self, abgr: u32) -> u32 {
+        match self.format {
+            Format::Rgba8 => abgr,
+            Format::Bgra8 => (abgr & 0xff00_ff00) | (abgr & 0xff) << 16 | (abgr >> 16 & 0xff),
+        }
+    }
+}
+
+/// GPU addresses of everything the commands point to. [`Layout::vendor`] gives the vendor's placement for a target;
+/// the caller's 32x32 input (tri_va.bin) is moved to it by `Snapshot::prepare`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
-    /// Colour target (compressed; addressed through the FBC table only).
+    /// Colour target (optimal: compressed, addressed through the FBC table; linear: through its image state).
     pub image: u64,
-    /// Bytes of the colour target allocation: page(W*H*4) + one page (FBC header?) [meas: 32, 64].
+    /// Bytes of the colour target allocation: page(Wp*Hp*4) + one page (FBC header) optimal, page(pitch*H) linear.
     pub image_size: u64,
     /// The vendor's SPM buffer (not allocated by us; only named in its texture state).
     pub spm: u64,
@@ -38,7 +108,7 @@ pub struct Layout {
     pub vertex: u64,
     /// Linear target of the 137.4 copy.
     pub readback: u64,
-    /// Reservation of the readback buffer: page(W*H*4) + one free page [meas: 32, 64].
+    /// Reservation of the readback buffer: page(W*H*4 + 1) [fit: all 16 runs].
     pub readback_size: u64,
     /// Push constants, draw record and per-render state (0x20000 bytes).
     pub consts: u64,
@@ -51,7 +121,7 @@ pub struct Layout {
     /// GPU-only addresses of TA +0x48 / +0x50 (3D +0x98.. too).
     pub geom_a: u64,
     pub geom_b: u64,
-    /// FBC state table (heap 0xec), entry 0 = colour target.
+    /// FBC state table (heap 0xec), entry 0 = colour target (optimal targets only).
     pub fbc_table: u64,
     /// VDM control stream.
     pub vdm: u64,
@@ -62,10 +132,11 @@ pub struct Layout {
     /// Geometry context data +0x08 (component-control heap base) and +0x10.
     pub geom_ctx_base: u64,
     pub geom_ctx_ptr: u64,
-    /// Texture states: the copy source, and the two SPM states (+0x20 of the first page, +0 of the second).
+    /// Image states: the copy source, the SPM state (+0x20 of its page) and the colour target's own state
+    /// (0xf040011000, index 0x1100 of the end-of-tile word 0x04001100 [inf]).
     pub copy_src_state: u64,
-    pub spm_state_a: u64,
-    pub spm_state_b: u64,
+    pub spm_state: u64,
+    pub target_state: u64,
 }
 
 fn page(n: u64) -> u64 {
@@ -73,20 +144,31 @@ fn page(n: u64) -> u64 {
 }
 
 impl Layout {
-    /// The vendor's addresses for a W x H target [meas: 32, 64 (r02, r07); three growth tiers as in mksize.py].
-    /// Every allocation after the image moves by the growth of what lies before it.
-    pub fn vendor(width: u32, height: u32) -> Layout {
-        let data = page(width as u64 * height as u64 * 4);
-        let grow = data - 0x1000;
+    /// The vendor's addresses for a target (pvr/tools/mksize.py `layout`) [fit: r02 r07 s01-s16]. Every allocation
+    /// after the image moves by the growth of what lies before it.
+    pub fn vendor(t: &Target) -> Layout {
+        let (w, h) = (t.width as u64, t.height as u64);
+        let (wp, hp) = t.pow2();
+        let padded = page(wp as u64 * hp as u64 * 4);
+        let image_size = if t.linear() { page(t.row_pitch() * h) } else { padded + 0x1000 };
+        let image = 0x80_0036_f000;
+        let spm = image + image_size;
+        let vertex = spm + padded; // the SPM buffer keeps the padded size, even for linear (s13)
+        let readback = vertex + 0x1000;
+        let readback_size = page(w * h * 4 + 1);
+        let consts = readback + readback_size;
+        // More than 16 tiles: one more vendor page (unreferenced) before the TDM stream [meas s06 only].
+        let (tx, ty) = t.tiles();
+        let extra = if tx * ty > 16 { 0x1000 } else { 0 };
         Layout {
-            image: 0x80_0036_f000,
-            image_size: data + 0x1000,
-            spm: 0x80_0037_1000 + grow,
-            vertex: 0x80_0037_2000 + 2 * grow,
-            readback: 0x80_0037_3000 + 2 * grow,
-            readback_size: data + 0x1000,
-            consts: 0x80_0037_5000 + 3 * grow,
-            tdm_stream: 0x80_0039_5000 + 3 * grow,
+            image,
+            image_size,
+            spm,
+            vertex,
+            readback,
+            readback_size,
+            consts,
+            tdm_stream: consts + 0x20000 + extra,
             state_record: 0x80_0002_0d80,
             ta_ctrl: 0x80_0012_2100,
             geom_a: 0x80_0011_f080,
@@ -98,9 +180,23 @@ impl Layout {
             geom_ctx_base: 0xeb_0000_0000,
             geom_ctx_ptr: 0x80_000b_a080,
             copy_src_state: 0xf0_4003_1000,
-            spm_state_a: 0xf0_4001_0000,
-            spm_state_b: 0xf0_4001_1000,
+            spm_state: 0xf0_4001_0020,
+            target_state: 0xf0_4001_1000,
         }
+    }
+
+    /// The 32x32 optimal layout (rawtri's compiled-in addresses) for a target whose image and readback fit its
+    /// 0x2000-byte windows (e.g. 32x32 linear); None otherwise. Nothing moves: the GPU needs consistent
+    /// addresses, not the vendor's.
+    pub fn keep(t: &Target) -> Option<Layout> {
+        let base = Layout::vendor(&Target::new(32, 32));
+        let own = Layout::vendor(t);
+        (own.image_size <= base.image_size && own.readback_size <= base.readback_size).then_some(base)
+    }
+
+    /// End of the region that moves with the target size (end of the TDM stream).
+    pub fn end(&self) -> u64 {
+        self.tdm_stream + 0x20000
     }
 }
 
@@ -132,8 +228,10 @@ pub struct Programs {
     pub tdm_a: u32,
     pub tdm_b: u32,
     pub tdm_data: u32,
-    /// Two USC words (in the program at 0xe000249400) with a size field in bits 4-7 [fit: 4 at 32, 1 at 64].
-    pub usc_size_words: [u64; 2],
+    /// Four USC words that change with the tile count (0xe000249400 +0..+0xc) [meas, table].
+    pub usc_tile_words: u64,
+    /// The per-render USC program of 3D +0x54: +0, +4, +0xc change when FBC is off [meas s08 s10-s13].
+    pub usc_render_words: u64,
 }
 
 impl Programs {
@@ -156,46 +254,122 @@ impl Programs {
             tdm_a: 0x3f000,
             tdm_b: 0x3f100,
             tdm_data: 0x3f080,
-            usc_size_words: [0xe0_0024_9404, 0xe0_0024_940c],
+            usc_tile_words: 0xe0_0024_9400,
+            usc_render_words: 0xe0_0024_a000,
         }
     }
 }
 
-/// A whole render: clear + draws into a W x H RGBA8 target, then a copy to a linear buffer.
+/// USC words 0xe000249400 +0/+4/+8/+0xc by number of 32x32 tiles [meas, table only]: +4/+0xc low byte 0x40 >>
+/// log2(tiles) up to 8 tiles; 16 and 64 tiles change +0 and +8 too. 16 and 64 come from the held-out runs s03, s06.
+pub const USC_TILES: [(u32, [u32; 4]); 6] = [
+    (1, [0x0000_019c, 0x8000_0440, 0x6520_019c, 0x8000_4440]),
+    (2, [0x0000_019c, 0x8000_0420, 0x6520_019c, 0x8000_4420]),
+    (4, [0x0000_019c, 0x8000_0410, 0x6520_019c, 0x8000_4410]),
+    (8, [0x0000_019c, 0x8000_0408, 0x6520_019c, 0x8000_4408]),
+    (16, [0x4000_019c, 0x8000_0400, 0x0128_019c, 0x8000_4400]),
+    (64, [0x0400_019c, 0x8000_0400, 0x6128_019c, 0x8000_4400]),
+];
+pub const USC_TILES_HELD_OUT: [u32; 2] = [16, 64];
+/// Linear targets: USC 0xe000249400 +0xc by size [meas s08 32x32, s13 100x36]; rule unknown. 100x36 is from s13.
+pub const USC_LINEAR_C: [((u32, u32), u32); 2] = [((32, 32), 0x8000_4400), ((100, 36), 0x8000_4460)];
+pub const USC_LINEAR_HELD_OUT: (u32, u32) = (100, 36);
+
+/// A whole render: clear + draws into a colour target, then a copy to a linear buffer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Desc {
-    pub width: u32,
-    pub height: u32,
-    /// Clear pixel word, ABGR.
+    pub target: Target,
+    /// Clear pixel word, ABGR (as for RGBA8; the target holds `target.pixel(clear)`).
     pub clear: u32,
     pub draws: Vec<Draw>,
     pub layout: Layout,
     pub programs: Programs,
-    /// Allow sizes other than 32x32 and 64x64 (formulas extrapolated, nothing measured).
+    /// Allow what no capture measured (tile counts and linear sizes outside the tables, FBC entries past
+    /// 256x256): the nearest measured value is used, a guess.
     pub force: bool,
+    /// Use only what the fit runs taught (TARGET-NOTES 6.4 `--fitonly`): drop the table entries read from the
+    /// held-out runs s03, s06, s13 and use the +0x84 constant fitted without s13. For held-out scores only.
+    pub fit_only: bool,
 }
 
 impl Desc {
     pub const CLEAR_WORD: u32 = 0xff40_0000;
     pub const RED: u32 = 0xff00_00ff;
 
-    /// rawtri's render at `size` x `size`: clear 0xff400000, one red centred triangle, vendor layout.
+    /// rawtri's render at `size` x `size`: optimal RGBA8, clear 0xff400000, one red centred triangle, vendor layout.
     pub fn baseline(size: u32) -> Desc {
+        Desc::new(Target::new(size, size))
+    }
+
+    /// The baseline render into any target, vendor layout.
+    pub fn new(target: Target) -> Desc {
         Desc {
-            width: size,
-            height: size,
+            target,
             clear: Self::CLEAR_WORD,
             draws: vec![Draw::triangles(1, Draw::BASE_CORNERS, Self::RED)],
-            layout: Layout::vendor(size, size),
+            layout: Layout::vendor(&target),
             programs: Programs::vendor(),
             force: false,
+            fit_only: false,
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.target.width
+    }
+    pub fn height(&self) -> u32 {
+        self.target.height
+    }
+
+    /// The four USC tile words for this target, and whether they were measured for its tile count.
+    pub fn usc_tile_words(&self) -> ([u32; 4], bool) {
+        let (tx, ty) = self.target.tiles();
+        let t = tx * ty;
+        let tab: Vec<_> = USC_TILES.iter().filter(|(n, _)| !(self.fit_only && USC_TILES_HELD_OUT.contains(n))).collect();
+        match tab.iter().find(|(n, _)| *n == t) {
+            Some((_, w)) => (*w, true),
+            None => (tab.iter().rev().find(|(n, _)| *n <= t).unwrap_or(&tab[0]).1, false),
+        }
+    }
+
+    /// USC +0xc for a linear target, and whether it was measured for this size.
+    pub fn usc_linear_c(&self) -> (u32, bool) {
+        let s = (self.width(), self.height());
+        let tab: Vec<_> = USC_LINEAR_C.iter().filter(|(k, _)| !(self.fit_only && *k == USC_LINEAR_HELD_OUT)).collect();
+        match tab.iter().find(|(k, _)| *k == s) {
+            Some((_, w)) => (*w, true),
+            None => (tab[0].1, false),
+        }
+    }
+
+    /// FBC entry 0 low nibble: 1 up to 128x128, 4 at 256x256 [meas s06 only], and whether it was measured.
+    pub fn fbc_nibble(&self) -> (u32, bool) {
+        let (w, h) = (self.width(), self.height());
+        if w.max(h) < 256 {
+            (1, true)
+        } else if self.fit_only {
+            (1, false)
+        } else {
+            (4, (w, h) == (256, 256))
         }
     }
 
     pub fn check(&self) -> Result<(), Error> {
-        let measured = self.width == self.height && (self.width == 32 || self.width == 64);
-        if !measured && (!self.force || self.width == 0 || self.height == 0 || self.width > 4096 || self.height > 4096) {
-            return Err(Error::Size { width: self.width, height: self.height });
+        let (w, h) = (self.width(), self.height());
+        if w == 0 || h == 0 || w > 4096 || h > 4096 {
+            return Err(Error::Size { width: w, height: h });
+        }
+        if !self.force {
+            let (tx, ty) = self.target.tiles();
+            if !self.usc_tile_words().1 {
+                return Err(Error::Unmeasured(format!("USC words for {} tiles of 32x32 ({w}x{h})", tx * ty)));
+            }
+            if self.target.linear() && !self.usc_linear_c().1 {
+                return Err(Error::Unmeasured(format!("USC +0xc of a linear {w}x{h} target")));
+            }
+            if self.target.fbc() && !self.fbc_nibble().1 {
+                return Err(Error::Unmeasured(format!("FBC entry of a {w}x{h} target")));
+            }
         }
         if self.draws.len() != 1 {
             return Err(Error::Draws(self.draws.len()));

@@ -12,14 +12,14 @@ pub mod desc;
 pub mod snap;
 
 pub use build::{build, Built};
-pub use desc::{Desc, Draw, Layout, Programs};
+pub use desc::{Desc, Draw, Format, Layout, Programs, Target, Tiling};
 
 /// How a word's value is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
     /// Seen directly in captures (an address we placed, a value that follows what we asked for).
     Measured,
-    /// A formula fitted to the captured sizes (32 and 64 only).
+    /// A formula fitted to the captured sizes (TARGET-NOTES.md 6.2 [fit]).
     Fit,
     /// Inferred, not checked by a capture that varied it.
     Guess,
@@ -165,8 +165,10 @@ pub struct BitPatch {
 /// Why a description cannot be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Only 32x32 and 64x64 are backed by captures (`force` lifts this).
+    /// Size 0 or past 4096.
     Size { width: u32, height: u32 },
+    /// A value no capture measured for this target (`force` lifts this and uses the nearest measured one).
+    Unmeasured(String),
     /// Exactly one draw is measured (one draw of 3N vertices for N triangles).
     Draws(usize),
     /// A draw's vertex count must be a positive multiple of 3 (triangle list).
@@ -178,7 +180,8 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Size { width, height } => write!(f, "size {width}x{height} is not backed by captures (only 32x32 and 64x64); force to try"),
+            Error::Size { width, height } => write!(f, "size {width}x{height}: must be 1..4096 on both axes"),
+            Error::Unmeasured(what) => write!(f, "{what}: not measured by any capture; force to use the nearest measured value"),
             Error::Draws(n) => write!(f, "{n} draws: only one draw (of 3N vertices) is measured"),
             Error::Vertices(v) => write!(f, "vertex count {v}: must be a positive multiple of 3"),
             Error::GeomInput(n) => write!(f, "geometry context data has {n} words, expected {}", build::CTX_GEOM_BYTES / 4),

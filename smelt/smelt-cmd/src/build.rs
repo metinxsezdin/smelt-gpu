@@ -1,8 +1,8 @@
 //! The builders. Offsets are byte offsets in the block. Labels: Measured / Fit / Guess as in `crate::Kind`;
 //! evidence in pvr/GFX-NOTES.md ("TA command", "3D command", "Control stream", "Other buffers") and
-//! pvr/TARGET-NOTES.md ("Size words", "Addresses that follow the allocations").
+//! pvr/TARGET-NOTES.md section 6 (size, tiling and format rules; 6.2 wins over the older guesses of section 1).
 
-use crate::desc::{Desc, Layout, Programs};
+use crate::desc::{Desc, Format, Layout, Programs};
 use crate::{unknowns, BitPatch, Block, Error, Kind, Placed, Src};
 use Kind::{Fit, Guess, Input, Measured, Partial};
 
@@ -44,17 +44,18 @@ pub fn build(d: &Desc, geom_input: &[u32], sync_fw_addr: u32) -> Result<Built, E
     let mut mem = vec![
         Placed { va: l.consts, block: consts(d) },
         Placed { va: l.vdm, block: vdm(d) },
-        Placed { va: l.fbc_table, block: fbc_entry(l) },
+    ];
+    // The FBC table entry only when the target is compressed: a linear target has no FBC table at all [meas s14].
+    if d.target.fbc() {
+        mem.push(Placed { va: l.fbc_table, block: fbc_entry(d) });
+    }
+    mem.extend([
         Placed { va: l.state_record, block: state_record(l) },
         Placed { va: l.tdm_stream, block: tdm_stream(d) },
-        Placed { va: l.copy_src_state, block: tex_state_size("copy source texture state", d, UNKNOWN_TEX_COPY_000, 0x28) },
-        Placed { va: l.spm_state_a + 0x20, block: spm_state(d) },
-        Placed { va: l.spm_state_b, block: tex_state_size("SPM texture state b", d, UNKNOWN_TEX_SPMB_000, 8) },
-    ];
-    {
-        let b = &mut mem[5].block;
-        b.unknowns(&[UNKNOWN_TEX_COPY_00C, UNKNOWN_TEX_COPY_010, UNKNOWN_TEX_COPY_01C, UNKNOWN_TEX_COPY_020, UNKNOWN_TEX_COPY_024]);
-    }
+        Placed { va: l.copy_src_state, block: copy_src_state(d) },
+        Placed { va: l.spm_state, block: spm_state(d) },
+        Placed { va: l.target_state, block: target_state(d) },
+    ]);
     mem.extend(pds_pointers(l, p));
     Ok(Built {
         ctx_frag: ctx_frag(l),
@@ -63,7 +64,7 @@ pub fn build(d: &Desc, geom_input: &[u32], sync_fw_addr: u32) -> Result<Built, E
         d3: d3(d),
         tdm: tdm(l),
         mem,
-        bits: usc_size_bits(d),
+        bits: usc_words(d),
     })
 }
 
@@ -73,8 +74,13 @@ fn lo(a: u64) -> u32 {
 fn f(x: f32) -> u32 {
     x.to_bits()
 }
-fn log2(n: u32) -> u32 {
-    31 - n.max(1).leading_zeros()
+/// ceil(log2(n)), 0 for n <= 1.
+fn clog2(n: u32) -> u32 {
+    n.max(1).next_power_of_two().trailing_zeros()
+}
+/// f32 of an exact double computation (as pvr/tools/mksize.py does; bit exact on all runs).
+fn f64f(x: f64) -> u32 {
+    (x as f32).to_bits()
 }
 
 // ---------------------------------------------------------------- context data
@@ -118,9 +124,10 @@ unknowns! {
     UNKNOWN_TA_090 @ 0x90 = 3,
 }
 
-/// Packed (W-1) | (H-1) << 16 [fit: 32, 64; which half is W is not settled, square only].
+/// Packed (W8-1) | (H8-1) << 16: W low [meas s01, s02], rounded up to 8 for optimal (s05), exact for linear (s13).
 fn size_word(d: &Desc) -> u32 {
-    (d.width - 1) | (d.height - 1) << 16
+    let (w8, h8) = d.target.size8();
+    (w8 - 1) | (h8 - 1) << 16
 }
 
 /// TA command, 176 bytes. +0x00..+0x0c: CMDTA3D_SHARED, written by the kernel.
@@ -135,7 +142,7 @@ pub fn ta(d: &Desc, sync_fw_addr: u32) -> Block {
     b.set64(0x50, l.geom_b, Measured, "GPU-only address B (0 without geometry)");
     b.set(0x5c, 0x10000, Guess, "has geometry (0 with clear only)");
     b.unknowns(&[UNKNOWN_TA_068, UNKNOWN_TA_070, UNKNOWN_TA_074, UNKNOWN_TA_078]);
-    b.set(0x84, size_word(d), Fit, "(W-1) | (H-1) << 16");
+    b.set(0x84, size_word(d), Measured, "(W8-1) | (H8-1) << 16");
     b.unknown(UNKNOWN_TA_090);
     b.set(0xa0, sync_fw_addr, Measured, "firmware address of the TA sync prim (run time)");
     b
@@ -157,43 +164,56 @@ unknowns! {
     UNKNOWN_3D_1F0 @ 0x1f0 = 0x0800_0001,
     UNKNOWN_3D_210 @ 0x210 = 0x88,
     UNKNOWN_3D_238 @ 0x238 = 0x10,
-    /// Low 24 bits of +0xf8 (the top byte is the size code).
-    UNKNOWN_3D_0F8_LOW @ 0xf8 = 0x005a_2108,
+    /// Bits of +0xf8 that never changed (layout, format, FBC and size bits are named fields).
+    UNKNOWN_3D_0F8_LOW @ 0xf8 = 0x0018_2100,
 }
 
-/// The three float pairs of 3D +0x74..+0x88 at 32x32; the values scale exactly with 1/size and size [fit: 32, 64
-/// differ by the exponent only; which word is W and which H is not settled].
+/// The float pairs of 3D +0x74..+0x80 at 32x32: they scale exactly with 1/W8, 1/H8 [meas, bit exact on all runs].
 const SCALE_INV_A_AT_32: u32 = 0x3c09_309c;
 const SCALE_INV_B_AT_32: u32 = 0x3d5d_b3d9;
-const SCALE_MUL_AT_32: u32 = 0x43ae_d9e8;
+/// 3D +0x84/+0x88 = f32(K * W8), f32(K * H8) [fit]; the second K was fitted without s13 (for held-out scores).
+const K84: f64 = 10.92820011;
+const K84_FIT_ONLY: f64 = 10.928199958801269;
 
 /// 3D command, 584 bytes.
 pub fn d3(d: &Desc) -> Block {
     let (l, p) = (&d.layout, &d.programs);
-    let (w, h) = (d.width as f32, d.height as f32);
+    let t = &d.target;
+    let (w8, h8) = t.size8();
+    let (w16, h16) = t.size16();
     let mut b = Block::new("3D command", D3_BYTES);
     b.unknowns(&[UNKNOWN_3D_038, UNKNOWN_3D_044, UNKNOWN_3D_048, UNKNOWN_3D_04C, UNKNOWN_3D_050]);
     b.set(0x54, p.render_data, Input, "per-render PDS data offset");
-    b.set(0x68, size_word(d), Fit, "(W-1) | (H-1) << 16");
-    b.set(0x6c, size_word(d), Fit, "(W-1) | (H-1) << 16");
-    let inv_a = f32::from_bits(SCALE_INV_A_AT_32) * 32.0;
-    let inv_b = f32::from_bits(SCALE_INV_B_AT_32) * 32.0;
-    let mul = f32::from_bits(SCALE_MUL_AT_32) / 32.0;
-    b.set(0x74, f(inv_a / w), Fit, "k_a / W");
-    b.set(0x78, f(inv_a / h), Fit, "k_a / H");
-    b.set(0x7c, f(inv_b / w), Fit, "k_b / W");
-    b.set(0x80, f(inv_b / h), Fit, "k_b / H");
-    b.set(0x84, f(mul * w), Fit, "k_c * W");
-    b.set(0x88, f(mul * h), Fit, "k_c * H");
+    b.set(0x68, size_word(d), Measured, "(W8-1) | (H8-1) << 16");
+    b.set(0x6c, size_word(d), Measured, "(W8-1) | (H8-1) << 16");
+    let inv = |at32: u32, n: u32| f64f(f32::from_bits(at32) as f64 * 32.0 / n as f64);
+    b.set(0x74, inv(SCALE_INV_A_AT_32, w8), Measured, "tan15 / W8");
+    b.set(0x78, inv(SCALE_INV_A_AT_32, h8), Measured, "tan15 / H8");
+    b.set(0x7c, inv(SCALE_INV_B_AT_32, w8), Measured, "sqrt3 / W8");
+    b.set(0x80, inv(SCALE_INV_B_AT_32, h8), Measured, "sqrt3 / H8");
+    let k = if d.fit_only { K84_FIT_ONLY } else { K84 };
+    b.set(0x84, f64f(k * w8 as f64), Fit, "K * W8");
+    b.set(0x88, f64f(k * h8 as f64), Fit, "K * H8");
     b.set64(0x90, l.ta_ctrl, Measured, "GPU-only page 0x8000122000 + 0x100 (= TA +0x10)");
     b.set64(0x98, l.geom_a, Measured, "GPU-only address A (= TA +0x48)");
     b.set64(0xa0, l.geom_b, Measured, "GPU-only address B (= TA +0x50)");
     b.set64(0xa8, l.geom_b, Measured, "GPU-only address B again");
-    let lg = log2(d.width.max(d.height));
-    b.set(0xf8, UNKNOWN_3D_0F8_LOW.value | lg << 24 | (2 * lg) << 28, Partial, "size code: log2 | 2*log2 << 4 in the top byte");
-    b.set(0x100, d.width - 1, Fit, "W-1");
-    b.set(0x104, d.height - 1, Fit, "H-1");
-    b.set(0x10c, d.width - 1, Fit, "W-1");
+    // +0xf8/+0xfc, one 64-bit word [meas s01-s13]: clog2(W) bits 24-27 and clog2(H) bits 29-32 (0 for linear);
+    // bit 22 twiddled; bit 17 RGBA8 / bit 11 BGRA8; bit 3 FBC on.
+    let mut q = UNKNOWN_3D_0F8_LOW.value as u64;
+    if !t.linear() {
+        q |= (clog2(t.width) as u64) << 24 | (clog2(t.height) as u64) << 29 | 1 << 22;
+    }
+    if t.fbc() {
+        q |= 1 << 3;
+    }
+    q |= if t.format == Format::Bgra8 { 1 << 11 } else { 1 << 17 };
+    b.set(0xf8, q as u32, Partial, "clog2 W, clog2 H, twiddled, format, FBC bits over UNKNOWN_3D_0F8_LOW");
+    b.set(0xfc, (q >> 32) as u32, Measured, "bit 0: clog2(H) bit 3");
+    b.set(0x100, h16 - 1, Measured, "H16-1");
+    b.set(0x104, w16 - 1, Measured, "W16-1");
+    let row = if t.linear() { t.width } else { t.pow2().0 };
+    b.set(0x10c, row - 1, Measured, "Wp-1 (optimal) / W-1 = row pitch / 4 - 1 (linear)");
     b.unknowns(&[UNKNOWN_3D_1B8, UNKNOWN_3D_1BC, UNKNOWN_3D_1C0, UNKNOWN_3D_1C4]);
     b.set(0x1c8, p.bg_code, Input, "background PDS code");
     b.set(0x1cc, p.bg_code2, Input, "background PDS code (second)");
@@ -235,19 +255,20 @@ pub fn tdm(l: &Layout) -> Block {
     b
 }
 
-/// TDM control stream, first 0xcc bytes: sizes and the linear destination.
+/// TDM control stream, first 0xcc bytes: sizes (exact, also linear) and the linear destination.
 pub fn tdm_stream(d: &Desc) -> Block {
     let (l, p) = (&d.layout, &d.programs);
+    let (w, h) = (d.width(), d.height());
     let mut b = Block::new("TDM stream", 0xcc);
     b.unknowns(&[UNKNOWN_TDMS_000, UNKNOWN_TDMS_080, UNKNOWN_TDMS_084]);
-    b.set(0x8c, d.width - 1, Fit, "W-1");
-    b.set(0x90, d.height - 1, Fit, "H-1");
-    b.set(0x98, d.width - 1, Fit, "W-1");
+    b.set(0x8c, h - 1, Measured, "H-1");
+    b.set(0x90, w - 1, Measured, "W-1");
+    b.set(0x98, w - 1, Measured, "W-1");
     b.set(0x9c, lo(l.readback), Measured, "destination (readback) bits 0-31");
     b.set(0xa0, UNKNOWN_TDMS_0A0_HIGH.value | (l.readback >> 32) as u32, Partial, "destination bits 32-39 | UNKNOWN_TDMS_0A0_HIGH");
     b.unknowns(&[UNKNOWN_TDMS_0A4, UNKNOWN_TDMS_0A8]);
-    b.set(0xac, d.width - 1, Fit, "W-1");
-    b.set(0xb0, d.height - 1, Fit, "H-1");
+    b.set(0xac, w - 1, Measured, "W-1");
+    b.set(0xb0, h - 1, Measured, "H-1");
     b.set(0xb4, p.tdm_a, Input, "TDM PDS offset");
     b.set(0xb8, p.tdm_b, Input, "TDM PDS offset");
     b.set(0xc0, p.tdm_data, Input, "TDM PDS data offset");
@@ -255,38 +276,77 @@ pub fn tdm_stream(d: &Desc) -> Block {
     b
 }
 
-// ---------------------------------------------------------------- texture states (size bits)
+// ---------------------------------------------------------------- image states
 
 unknowns! {
-    /// Low bits of the 64-bit size word of the copy source / SPM state a (size is at bits 27-40, 42-55).
-    UNKNOWN_TEX_COPY_000 @ 0x00 = 0x000c_0b61,
-    UNKNOWN_TEX_COPY_00C @ 0x0c = 0x4000_2000,
+    /// Bits of word +0 of the copy source / SPM state that never changed (layout bits 0-2 and size are fields).
+    UNKNOWN_TEX_COPY_000 @ 0x00 = 0x000c_0b60,
     UNKNOWN_TEX_COPY_010 @ 0x10 = 0x100,
-    UNKNOWN_TEX_COPY_01C @ 0x1c = 0x0002_0000,
     UNKNOWN_TEX_COPY_020 @ 0x20 = 0xfff,
     UNKNOWN_TEX_COPY_024 @ 0x24 = 0x0002_4000,
-    UNKNOWN_TEX_SPMB_000 @ 0x00 = 0x0006_0299,
-    /// Upper bits of SPM state a +0x0c (bits 32-39 of the SPM address are the low byte).
-    UNKNOWN_TEX_SPMA_00C_HIGH @ 0x0c = 0x4000_0000,
+    /// Bits of word +0 of the colour target's state that never changed (layout, format and size are fields).
+    UNKNOWN_TGT_000 @ 0x00 = 0x0006_0218,
+    /// Upper bits of state +0x0c (bits 32-39 of the address, the stride and the FBC bit are fields).
+    UNKNOWN_TEX_00C_HIGH @ 0x0c = 0x4000_0000,
     UNKNOWN_TEX_SPMA_010 @ 0x10 = 0x100,
 }
 
-/// A texture state whose first 64-bit word holds (A-1) at bits 27-40 and (B-1) at bits 42-55 [fit: square only,
-/// A = W assumed], over the unknown low bits `low`.
-fn tex_state_size(name: &'static str, d: &Desc, low: crate::Unknown, bytes: usize) -> Block {
+/// First 64-bit word of an image state: (W-1) bits 27-40, (H-1) bits 42-55, exact [meas s01 s02 s05], over `low`.
+fn size_bits(d: &Desc, low: u64) -> u64 {
+    low | ((d.width() - 1) as u64) << 27 | ((d.height() - 1) as u64) << 42
+}
+
+/// An image state that names the colour target (its own state, or the copy's source) [meas s07 s08 s12 s13]:
+/// +0 bits 0-2 layout (1 twiddled, 4 linear); +8 image VA bits 0-31 (0 with FBC: the FBC table has it);
+/// +0xc 0x40000000 | 0x2000 with FBC, else VA bits 32-39 | (row pitch / 4 - 1) << 14 for linear; +0x1c 0x20000 with FBC.
+fn image_state(name: &'static str, d: &Desc, low: u64, bytes: usize) -> Block {
+    let (t, l) = (&d.target, &d.layout);
     let mut b = Block::new(name, bytes);
-    let q = low.value as u64 | ((d.width - 1) as u64) << 27 | ((d.height - 1) as u64) << 42;
-    b.set(0, q as u32, Partial, "size: (W-1) << 27 (bits 27-31) over UNKNOWN low bits");
-    b.set(4, (q >> 32) as u32, Fit, "size: (W-1) >> 5 | (H-1) << 10");
+    let q = size_bits(d, low | if t.linear() { 4 } else { 1 });
+    b.set(0, q as u32, Partial, "layout (bits 0-2), (W-1) << 27 over UNKNOWN low bits");
+    b.set(4, (q >> 32) as u32, Measured, "size: (W-1) >> 5 | (H-1) << 10");
+    if t.fbc() {
+        b.set(0x0c, UNKNOWN_TEX_00C_HIGH.value | 0x2000, Partial, "FBC (bit 13) | UNKNOWN high bits");
+        b.set(0x1c, 0x0002_0000, Measured, "FBC on (0x20000)");
+    } else {
+        b.set(0x08, lo(l.image), Measured, "colour target bits 0-31");
+        let stride = if t.linear() { ((t.row_pitch() / 4 - 1) as u32) << 14 } else { 0 };
+        b.set(0x0c, UNKNOWN_TEX_00C_HIGH.value | (l.image >> 32) as u32 | stride, Partial,
+            "colour target bits 32-39 | (row pitch / 4 - 1) << 14 | UNKNOWN high bits");
+    }
     b
 }
 
-/// SPM texture state a, from +0x20 of its page: size word, then the SPM buffer address.
+/// The colour target's own state 0xf040011000 (section 1 called it "SPM texture state b"), 0x20 bytes;
+/// BGRA8: +0 bit 7 -> bit 13 and +0x10 = 0x100 [meas s07 s12].
+pub fn target_state(d: &Desc) -> Block {
+    let bgra = d.target.format == Format::Bgra8;
+    let low = UNKNOWN_TGT_000.value as u64 | if bgra { 1 << 13 } else { 1 << 7 };
+    let mut b = image_state("colour target image state", d, low, 0x20);
+    let w0 = b.get(0);
+    b.set(0, w0, Partial, "layout (bits 0-2), format (bit 7 RGBA8 / bit 13 BGRA8), (W-1) << 27 over UNKNOWN low bits");
+    if bgra {
+        b.set(0x10, 0x100, Measured, "BGRA8 (0x100)");
+    }
+    b
+}
+
+/// The 137.4 copy's source state 0xf040031000 (the colour target; its format does not change with BGRA8).
+pub fn copy_src_state(d: &Desc) -> Block {
+    let mut b = image_state("copy source image state", d, UNKNOWN_TEX_COPY_000.value as u64, 0x28);
+    b.unknowns(&[UNKNOWN_TEX_COPY_010, UNKNOWN_TEX_COPY_020, UNKNOWN_TEX_COPY_024]);
+    b
+}
+
+/// SPM texture state, from +0x20 of its page: size word, then the SPM buffer address (twiddled, uncompressed).
 fn spm_state(d: &Desc) -> Block {
     let l = &d.layout;
-    let mut b = tex_state_size("SPM texture state a (+0x20)", d, UNKNOWN_TEX_COPY_000, 0x14);
+    let mut b = Block::new("SPM texture state (+0x20)", 0x14);
+    let q = size_bits(d, UNKNOWN_TEX_COPY_000.value as u64 | 1);
+    b.set(0, q as u32, Partial, "size: (W-1) << 27 over UNKNOWN low bits");
+    b.set(4, (q >> 32) as u32, Measured, "size: (W-1) >> 5 | (H-1) << 10");
     b.set(0x08, lo(l.spm), Measured, "SPM buffer bits 0-31");
-    b.set(0x0c, UNKNOWN_TEX_SPMA_00C_HIGH.value | (l.spm >> 32) as u32, Partial, "SPM buffer bits 32-39 | UNKNOWN high bits");
+    b.set(0x0c, UNKNOWN_TEX_00C_HIGH.value | (l.spm >> 32) as u32, Partial, "SPM buffer bits 32-39 | UNKNOWN high bits");
     b.unknown(UNKNOWN_TEX_SPMA_010);
     b
 }
@@ -332,18 +392,19 @@ pub fn consts(d: &Desc) -> Block {
     b.unknowns(&[UNKNOWN_K_10C, UNKNOWN_K_110, UNKNOWN_K_114, UNKNOWN_K_118, UNKNOWN_K_11C]);
     b.set(0x120, d.programs.frag_data, Input, "fragment PDS data offset (state block)");
     b.unknown(UNKNOWN_K_124);
-    let (tx, ty) = (d.width.div_ceil(32), d.height.div_ceil(32));
-    b.set(0x128, 0x8000_0000 | (tx - 1), Fit, "0x80000000 | (tiles_x - 1), 32x32 tiles");
-    b.set(0x12c, ty - 1, Fit, "tiles_y - 1");
-    for (o, n) in [(0x130, d.width), (0x134, d.height), (0x138, d.width), (0x13c, d.height)] {
-        b.set(o, f(n as f32 / 2.0), Fit, "viewport scale: size / 2");
+    let (tx, ty) = d.target.tiles();
+    b.set(0x128, 0x8000_0000 | (tx - 1), Measured, "0x80000000 | (tiles_x - 1), 32x32 tiles");
+    b.set(0x12c, ty - 1, Measured, "tiles_y - 1");
+    let (w, h) = (d.width(), d.height());
+    for (o, n, name) in [(0x130, w, "viewport scale: W / 2"), (0x134, w, "viewport scale: W / 2"),
+        (0x138, h, "viewport scale: H / 2"), (0x13c, h, "viewport scale: H / 2")] {
+        b.set(o, f64f(n as f64 / 2.0), Measured, name);
     }
     b.unknowns(&[UNKNOWN_K_144, UNKNOWN_K_148, UNKNOWN_K_14C, UNKNOWN_K_15C]);
     b.set(0x170, dr.vertices, Measured, "draw record: vertex count");
     b.set(0x174, 1, Guess, "draw record: instance count");
     b.unknowns(&[UNKNOWN_K_184, UNKNOWN_K_190]);
-    let tiles = if tx * ty == 1 { 0 } else { 0x0004_0001 };
-    b.set(0x194, tiles, Fit, "0 for 1 tile, 0x40001 for 2x2 tiles (two points)");
+    b.set(0x194, (ty - 1) | (tx - 1) << 18, Measured, "(tiles_y - 1) | (tiles_x - 1) << 18");
     b.unknowns(&[UNKNOWN_K_1A0, UNKNOWN_K_1A4, UNKNOWN_K_1B8]);
     b.set(0x1c0, d.clear, Guess, "clear pixel word (DMA'd by the background program)");
     b.unknown(UNKNOWN_K_1D0);
@@ -384,11 +445,11 @@ pub fn vdm(d: &Desc) -> Block {
     b.unknown(UNKNOWN_VDM_00C);
     b.set(0x10, p.shared_data, Input, "shared PDS data offset");
     b.unknown(UNKNOWN_VDM_01C);
-    b.set(0x20, d.width << 16, Fit, "viewport W << 16");
-    b.set(0x24, d.height << 16, Fit, "viewport H << 16");
+    b.set(0x20, d.width() << 16, Measured, "viewport W << 16");
+    b.set(0x24, d.height() << 16, Measured, "viewport H << 16");
     b.unknowns(&[UNKNOWN_VDM_028, UNKNOWN_VDM_02C]);
-    b.set(0x30, d.width << 16, Fit, "scissor W << 16");
-    b.set(0x34, d.height << 16, Fit, "scissor H << 16");
+    b.set(0x30, d.width() << 16, Measured, "scissor W << 16");
+    b.set(0x34, d.height() << 16, Measured, "scissor H << 16");
     b.unknowns(&[UNKNOWN_VDM_038, UNKNOWN_VDM_03C]);
     b.set(0x40, 3, Guess, "primitive topology: triangle list");
     b.unknown(UNKNOWN_VDM_044);
@@ -410,18 +471,21 @@ pub fn vdm(d: &Desc) -> Block {
 // ---------------------------------------------------------------- FBC table entry, state record
 
 unknowns! {
-    /// Format/layout word of the FBC entry for RGBA8 (same at 32 and 64).
-    UNKNOWN_FBC_004 @ 0x04 = 0x8a04_0c00,
+    /// Bits of the FBC entry's format word that never changed (bit 18 = RGBA8 is a field).
+    UNKNOWN_FBC_004 @ 0x04 = 0x8a00_0c00,
     UNKNOWN_SR_004 @ 0x04 = 0x2010,
     /// Upper bits of state record +0x0c (bits 32-39 of the address are the low byte).
     UNKNOWN_SR_00C_HIGH @ 0x0c = 0x0001_0000,
 }
 
-/// FBC state table entry 0 (16 bytes): the colour target.
-pub fn fbc_entry(l: &Layout) -> Block {
+/// FBC state table entry 0 (16 bytes): the colour target (optimal targets only).
+pub fn fbc_entry(d: &Desc) -> Block {
     let mut b = Block::new("FBC table entry 0", 16);
-    b.set(0x00, ((l.image >> 8) | 1) as u32, Measured, "(image VA >> 8) | 1");
-    b.unknown(UNKNOWN_FBC_004);
+    let (nib, measured) = d.fbc_nibble();
+    b.set(0x00, ((d.layout.image >> 8) as u32) | nib, if measured { Measured } else { Guess },
+        "(image VA >> 8) | 1 (4 at 256x256)");
+    let rgba = if d.target.format == Format::Rgba8 { 1 << 18 } else { 0 };
+    b.set(0x04, UNKNOWN_FBC_004.value | rgba, Partial, "RGBA8 (bit 18) | UNKNOWN_FBC_004");
     b
 }
 
@@ -456,13 +520,32 @@ pub fn pds_pointers(l: &Layout, p: &Programs) -> Vec<Placed> {
     ]
 }
 
-/// Size field (bits 4-7) of two USC words [fit: 4 at 32, 1 at 64; other sizes not known, left alone].
-pub fn usc_size_bits(d: &Desc) -> Vec<BitPatch> {
-    let v = match d.width.max(d.height) {
-        32 => 4,
-        64 => 1,
-        _ => return Vec::new(),
-    };
-    let src = Src { kind: Fit, name: "USC size field, bits 4-7" };
-    d.programs.usc_size_words.iter().map(|&va| BitPatch { va, mask: 0xf0, value: v << 4, src }).collect()
+/// Whole-word patches of the caller's USC code [meas, tables in desc.rs]: the four tile-count words, and the
+/// three words of the per-render program that change when FBC is off (size-independent in 32x32 and 100x36).
+/// Unmeasured tile counts and linear sizes are refused by `Desc::check` unless forced (then: nearest, Guess).
+pub fn usc_words(d: &Desc) -> Vec<BitPatch> {
+    let p = &d.programs;
+    let (mut w, ok) = d.usc_tile_words();
+    let mut k = if ok { Measured } else { Guess };
+    let mut out = Vec::new();
+    let mut c_name = "USC tile-count word (+0xc)";
+    if d.target.linear() {
+        let (c, ok_c) = d.usc_linear_c();
+        w[3] = c;
+        c_name = "USC word +0xc of a linear target";
+        if !ok_c {
+            k = Guess;
+        }
+    }
+    let names = ["USC tile-count word (+0)", "USC tile-count word (+4)", "USC tile-count word (+8)", c_name];
+    for (i, v) in w.into_iter().enumerate() {
+        out.push(BitPatch { va: p.usc_tile_words + 4 * i as u64, mask: !0, value: v, src: Src { kind: k, name: names[i] } });
+    }
+    if !d.target.fbc() {
+        for (off, v) in [(0, 0x2520_019c), (4, 0x8000_0478), (0xc, 0x8000_4480)] {
+            out.push(BitPatch { va: p.usc_render_words + off, mask: !0, value: v,
+                src: Src { kind: Measured, name: "per-render USC word without FBC" } });
+        }
+    }
+    out
 }

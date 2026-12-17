@@ -1,18 +1,22 @@
-// draw: clear + N triangles into a W x W target, with the commands built by smelt-cmd from named fields, then a
-// 137.4 copy to a linear buffer and a check of every pixel that is not on a triangle edge.
+// draw: clear + N triangles into a W x H colour target (optimal or linear, RGBA8 or BGRA8), with the commands built
+// by smelt-cmd from named fields; then a 137.4 copy to a linear buffer and a check of every pixel that is not on a
+// triangle edge. A linear target is also read directly from its memory after the render fence and checked on its own.
 //
-//   draw [--dry] [--dir DIR] [--size 32|64] [--force] [--tris N] [--colour ABGR_HEX] [--shift PIXELS]
+//   draw [--dry] [--dir DIR] [--size N | --width W --height H] [--linear] [--bgra8] [--keeplayout] [--force]
+//        [--tris N] [--colour ABGR_HEX] [--shift PIXELS]
 //
-// DIR (default .) holds tri.cmd and tri_va.bin for that size (pvr/tools/mktri.py, and mksize.py for 64): the
-// caller's programs, context words and buffers, vendor data never in the repository. The TA/3D/TDM commands,
-// context data, constants, VDM stream, FBC entry, state record, texture state sizes and program address patches
-// are built here and written over the input; `BUILT` reports how many input words they changed.
+// DIR (default .) holds rawtri's 32x32 tri.cmd and tri_va.bin (pvr/tools/mktri.py): the caller's programs, context
+// words and buffers, vendor data never in the repository. Every other size, tiling and format is computed here
+// from it (TARGET-NOTES.md section 6): buffers and pointers move to the vendor layout of the target, then the
+// TA/3D/TDM commands, context data, constants, VDM stream, FBC entry (optimal only), state record, image states and
+// USC words are built and written over the input; `BUILT` reports how many input words changed.
+// --keeplayout: keep the 32x32 addresses (only targets whose image and readback fit them, e.g. 32x32 linear).
 // 32x32 with the defaults sends exactly the packets and buffer contents of smelt-kmd's `tri` (test draw_tri).
-// Sizes other than 32 and 64 are refused unless --force. --dry: no driver, prints the packets.
+// Tile counts and linear sizes no capture measured are refused unless --force. --dry: no driver, prints the packets.
 // Run on the phone only with iOS shut down. Kernel driver 26.1.6967606 only.
 
 use smelt_cmd::snap::Snapshot;
-use smelt_cmd::{build, Desc, Draw};
+use smelt_cmd::{build, Desc, Draw, Format, Layout, Target, Tiling};
 use smelt_kmd::{Buffer, BufferSet, Device, Error, FreeList, HwrtSet, MemContext, Place, RenderContext, RenderContextDesc,
     RenderKick, Result, SyncBlock, Timeline, TransferContext, Transport, Update};
 use std::path::Path;
@@ -31,7 +35,11 @@ const TAIL_PTR: [u64; 3] = [0x80_0002_0400, 0x80_0002_0b00, 0x80_0002_0e00]; // 
 /// What to draw.
 #[derive(Clone, Debug)]
 pub struct Opts {
-    pub size: u32,
+    pub width: u32,
+    pub height: u32,
+    pub linear: bool,
+    pub bgra8: bool,
+    pub keep_layout: bool,
     pub force: bool,
     pub tris: u32,
     pub colour: u32,
@@ -40,18 +48,45 @@ pub struct Opts {
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { size: 32, force: false, tris: 1, colour: Desc::RED, shift: 0 }
+        Opts { width: 32, height: 32, linear: false, bgra8: false, keep_layout: false, force: false, tris: 1, colour: Desc::RED, shift: 0 }
     }
 }
 
 impl Opts {
-    pub fn desc(&self) -> Desc {
-        let mut d = Desc::baseline(self.size);
+    pub fn target(&self) -> Target {
+        Target {
+            width: self.width,
+            height: self.height,
+            tiling: if self.linear { Tiling::Linear } else { Tiling::Optimal },
+            format: if self.bgra8 { Format::Bgra8 } else { Format::Rgba8 },
+        }
+    }
+    pub fn desc(&self) -> Result<Desc> {
+        let t = self.target();
+        let mut d = Desc::new(t);
+        if self.keep_layout {
+            d.layout = Layout::keep(&t).ok_or_else(|| input(format!("--keeplayout: a {}x{} {:?} target does not fit the 32x32 windows",
+                t.width, t.height, t.tiling)))?;
+        }
         d.force = self.force;
-        let dx = self.shift as f32 * 2.0 / self.size as f32;
+        let dx = self.shift as f32 * 2.0 / self.width as f32;
         let c = Draw::BASE_CORNERS.map(|[x, y]| [x + dx, y]);
         d.draws = vec![Draw::triangles(self.tris, c, self.colour)];
-        d
+        Ok(d)
+    }
+}
+
+/// One pixel check.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Check {
+    pub ok: u32,
+    pub bad: u32,
+    pub edge: u32,
+}
+
+impl Check {
+    pub fn pass(&self) -> bool {
+        self.bad == 0
     }
 }
 
@@ -59,11 +94,20 @@ impl Opts {
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub built_changed: usize,
+    /// Input words moved by the relocation to the target's layout (0 at 32x32 optimal).
+    pub relocated: usize,
     pub image_words_changed: u32,
-    pub ok: u32,
-    pub bad: u32,
-    pub edge: u32,
+    /// The vendor-style copy (137.4) to the readback buffer.
+    pub copy: Check,
     pub written_outside: u32,
+    /// Linear targets: the image memory read directly after the render fence.
+    pub direct: Option<Check>,
+}
+
+impl Outcome {
+    pub fn pass(&self) -> bool {
+        self.copy.pass() && self.written_outside == 0 && self.direct.is_none_or(|c| c.pass())
+    }
 }
 
 fn input(e: impl std::fmt::Display) -> Error {
@@ -86,7 +130,11 @@ fn hidden(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
         (0x80_0010_7000, 0x19000, Z | 0x303, SUB), // TA +0x48/+0x50 and 3D +0x98.. point here
         (0x80_0012_2000, 0x1000, 0x0500_0000_0000_0103, SUB), // TA +0x10, 3D +0x90; exact vendor flags
     ];
-    v.push((l.image, l.image_size, Z | 0x333, "rawtri colour"));
+    // Linear: the image is read by the CPU, so it gets the cache mode of the vendor's host-visible linear image
+    // (s09: flags ...0x33, GPU and CPU uncached write-combined, pvrsrv_memallocflags.h bits 8-10 and 11-13 zero),
+    // the same as our readback buffer. 0x333 (optimal, as rawtri) is GPU cache-incoherent, CPU uncached WC.
+    let image_flags = if d.target.linear() { Z | 0x33 } else { Z | 0x333 };
+    v.push((l.image, l.image_size, image_flags, "rawtri colour"));
     v.push((l.vertex, 0x1000, Z | 0x333, "rawtri vertex"));
     v.push((l.readback, l.readback_size, Z | 0x33, "rawtri readback"));
     v.push((0xf0_0001_0000, 0x1000, Z | 0x333, "rawtri image_state"));
@@ -95,16 +143,23 @@ fn hidden(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
 
 /// The whole run: connect, buffers, contexts, render, copy, check, clean-up in rawtri's order.
 pub fn run(t: Box<dyn Transport>, dir: &Path, o: &Opts) -> Result<Outcome> {
-    let d = o.desc();
+    let d = o.desc()?;
     d.check().map_err(input)?;
     let mut snap = Snapshot::load_tri(dir).map_err(input)?;
-    if !snap.bufs.iter().any(|b| b.va == d.layout.consts) {
-        return Err(input(format!("{} is not prepared for {}x{} (no constants at {:#x}); make it with pvr/tools/mksize.py",
-            dir.display(), d.width, d.height, d.layout.consts)));
+    let base = Layout::vendor(&Target::new(32, 32));
+    if !snap.is_baseline32() || !snap.bufs.iter().any(|b| b.va == base.consts) {
+        return Err(input(format!("{} is not rawtri's 32x32 input (pvr/tools/mktri.py); other sizes are computed from it", dir.display())));
     }
     if snap.bufs.len() != 31 {
         return Err(input(format!("tri_va.bin must hold 31 buffers, has {}", snap.bufs.len())));
     }
+    let relocated = snap.relocate(&base, &d.layout);
+    if !d.target.fbc() {
+        snap.remove(d.layout.fbc_table);
+    }
+    println!("TARGET {}x{} {:?} {:?}, image {:#x} ({:#x} bytes), readback {:#x}, constants {:#x}, TDM stream {:#x}; {relocated} input words relocated",
+        d.width(), d.height(), d.target.tiling, d.target.format, d.layout.image, d.layout.image_size, d.layout.readback, d.layout.consts,
+        d.layout.tdm_stream);
     // Everything but the run-time sync address is built now, so a bad input stops before any bridge call.
     let geom = snap.parts.get("ctxG").cloned().unwrap_or_default();
     // TA +0xa0 keeps the input's word until the kick (so BUILT counts only real changes).
@@ -113,7 +168,10 @@ pub fn run(t: Box<dyn Transport>, dir: &Path, o: &Opts) -> Result<Outcome> {
     let (n, changed) = snap.apply(&built).map_err(input)?;
     println!("BUILT {n} words written, {changed} differ from the input (positions, colour, counts and run-time words are ours)");
     let dev = Device::connect(t)?;
-    let r = job(&dev, &d, &snap, changed);
+    let r = job(&dev, &d, &snap, changed).map(|mut o| {
+        o.relocated = relocated;
+        o
+    });
     let c = dev.close();
     let out = r?;
     c.map(|_| out)
@@ -147,7 +205,9 @@ fn job(dev: &Device, d: &Desc, snap: &Snapshot, built_changed: usize) -> Result<
             return Err(input(format!("readback of prepared buffer {k}")));
         }
     }
-    mem.invalidate_fbsc_table(1)?;
+    if d.target.fbc() {
+        mem.invalidate_fbsc_table(1)?; // the vendor calls it for compressed targets only (not in s08, s14)
+    }
     println!("ok {} hidden + 1 sparse + {} prepared buffers", hl.len(), snap.bufs.len());
 
     let (frag, geom) = (bytes(&snap.parts["ctxF"]), bytes(&snap.parts["ctxG"]));
@@ -186,9 +246,16 @@ fn job(dev: &Device, d: &Desc, snap: &Snapshot, built_changed: usize) -> Result<
         })?;
         fta.wait(WAIT_MS)?;
         f3d.wait(WAIT_MS)?;
+        // The fence has signalled; order the reads after it. The mapping is uncached (see `hidden`): no cache op.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         let n = (d.layout.image_size / 4) as usize;
         out.image_words_changed = (0..n).filter(|&i| image.read(i).unwrap_or(0) != 0).count() as u32;
         println!("RENDER colour target words changed: {} of {n} (0 = the render wrote nothing)", out.image_words_changed);
+        if d.target.linear() {
+            let pitch = (d.target.row_pitch() / 4) as usize;
+            let c = check(d, "DIRECT", |x, y| image.read(y * pitch + x));
+            out.direct = Some(c);
+        }
     }
     {
         let tl = Timeline::new(dev, "rawtri-TDM")?;
@@ -198,7 +265,23 @@ fn job(dev: &Device, d: &Desc, snap: &Snapshot, built_changed: usize) -> Result<
         }
         let f = tctx.submit(&bytes(&snap.parts["TDM"]), &tl, 4, 0x4000_0000, "TDM")?;
         f.wait(WAIT_MS)?;
-        check(readback, d, &mut out);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let w = d.width() as usize;
+        out.copy = check(d, "COPY", |x, y| readback.read(y * w + x));
+        let px = (d.width() * d.height()) as usize;
+        out.written_outside = (px..(d.layout.readback_size / 4) as usize).filter(|&i| readback.read(i) != Some(0xdead_beef)).count() as u32;
+        println!("RESULT-COPY {} ok={} bad={} edge={} written_outside={}", if out.copy.pass() && out.written_outside == 0 { "PASS" } else { "FAIL" },
+            out.copy.ok, out.copy.bad, out.copy.edge, out.written_outside);
+        if let Some(c) = out.direct {
+            println!("RESULT-DIRECT {} ok={} bad={} edge={}", if c.pass() { "PASS" } else { "FAIL" }, c.ok, c.bad, c.edge);
+            let verdict = match (c.pass(), out.copy.pass() && out.written_outside == 0) {
+                (true, true) => "both agree",
+                (true, false) => "image right, copy wrong: the 137.4 copy of a linear source (copy source state) is at fault",
+                (false, true) => "copy right, direct read wrong: CPU view of the image (mapping, cache, row pitch), not the render",
+                (false, false) => "both wrong: the render (target state, stride, USC words) is at fault",
+            };
+            println!("VERDICT {verdict}");
+        }
     }
     while let Some(s) = sets.pop() {
         drop(s);
@@ -222,7 +305,7 @@ pub fn classify(d: &Desc, px: f32, py: f32) -> Option<bool> {
     for t in 0..n {
         let v: Vec<(f32, f32)> = dr.corners.iter().map(|[x, y]| {
             let y = ((y + 1.0) * 0.5 + t as f32) / n as f32 * 2.0 - 1.0;
-            ((x + 1.0) * 0.5 * d.width as f32, (y + 1.0) * 0.5 * d.height as f32)
+            ((x + 1.0) * 0.5 * d.width() as f32, (y + 1.0) * 0.5 * d.height() as f32)
         }).collect();
         let area = (v[1].0 - v[0].0) * (v[2].1 - v[0].1) - (v[1].1 - v[0].1) * (v[2].0 - v[0].0);
         let s = if area > 0.0 { 1.0 } else { -1.0 };
@@ -243,30 +326,33 @@ pub fn classify(d: &Desc, px: f32, py: f32) -> Option<bool> {
     if edge { None } else { Some(false) }
 }
 
-fn check(px: &Buffer, d: &Desc, out: &mut Outcome) {
-    let (w, h, colour) = (d.width as usize, d.height as usize, d.draws[0].colour);
+/// Checks every pixel by captri's rule; `px(x, y)` reads one pixel word. Expected words are those the target holds
+/// (R and B swapped for BGRA8). Prints the rows up to 64 wide ('#' colour, '.' clear, '-' untouched, '?' other).
+fn check(d: &Desc, what: &str, px: impl Fn(usize, usize) -> Option<u32>) -> Check {
+    let (w, h) = (d.width() as usize, d.height() as usize);
+    let (colour, clear) = (d.target.pixel(d.draws[0].colour), d.target.pixel(d.clear));
+    let mut c = Check::default();
     for y in 0..h {
         let mut row = String::new();
         for x in 0..w {
-            let v = px.read(y * w + x).unwrap_or(0);
-            row.push(if v == colour { '#' } else if v == d.clear { '.' } else if v == 0xdead_beef { '-' } else { '?' });
+            let v = px(x, y).unwrap_or(0);
+            row.push(if v == colour { '#' } else if v == clear { '.' } else if v == 0xdead_beef { '-' } else { '?' });
             match classify(d, x as f32 + 0.5, y as f32 + 0.5) {
-                None => out.edge += 1,
-                Some(inside) if v == if inside { colour } else { d.clear } => out.ok += 1,
-                Some(_) => out.bad += 1,
+                None => c.edge += 1,
+                Some(inside) if v == if inside { colour } else { clear } => c.ok += 1,
+                Some(_) => c.bad += 1,
             }
         }
         if w <= 64 {
-            println!("ROW {y:3} {row}");
+            println!("{what} {y:3} {row}");
         }
     }
-    out.written_outside = (w * h..(d.layout.readback_size / 4) as usize).filter(|&i| px.read(i) != Some(0xdead_beef)).count() as u32;
-    println!("RESULT {} ok={} bad={} edge={} written_outside={}", if out.bad == 0 && out.written_outside == 0 { "PASS" } else { "FAIL" },
-        out.ok, out.bad, out.edge, out.written_outside);
+    c
 }
 
 fn usage() -> ! {
-    eprintln!("usage: draw [--dry] [--dir DIR] [--size 32|64] [--force] [--tris N(1..64)] [--colour ABGR_HEX] [--shift PIXELS(-8..8)]");
+    eprintln!("usage: draw [--dry] [--dir DIR] [--size N | --width W --height H] [--linear] [--bgra8] [--keeplayout] [--force] \
+        [--tris N(1..64)] [--colour ABGR_HEX] [--shift PIXELS(-8..8)]");
     std::process::exit(2);
 }
 
@@ -280,11 +366,16 @@ fn main() {
         let ok = match args[i].as_str() {
             "--dry" => { dry = true; i += 1; true }
             "--force" => { o.force = true; i += 1; true }
+            "--linear" => { o.linear = true; i += 1; true }
+            "--bgra8" => { o.bgra8 = true; i += 1; true }
+            "--keeplayout" => { o.keep_layout = true; i += 1; true }
             flag => {
                 i += 2;
                 match (flag, v) {
                     ("--dir", Some(v)) => { dir = v.clone(); true }
-                    ("--size", Some(v)) => v.parse().map(|n| o.size = n).is_ok(),
+                    ("--size", Some(v)) => v.parse().map(|n| (o.width, o.height) = (n, n)).is_ok(),
+                    ("--width", Some(v)) => v.parse().map(|n| o.width = n).is_ok(),
+                    ("--height", Some(v)) => v.parse().map(|n| o.height = n).is_ok(),
                     ("--tris", Some(v)) => v.parse().map(|n| o.tris = n).is_ok(),
                     ("--colour", Some(v)) => u32::from_str_radix(v, 16).map(|n| o.colour = n).is_ok(),
                     ("--shift", Some(v)) => v.parse().map(|n| o.shift = n).is_ok(),
@@ -317,8 +408,8 @@ fn main() {
         }
     };
     match run(t, Path::new(&dir), &o) {
-        Ok(r) if dry => println!("DONE (dry: packets only, picture not checked; {} words checked)", r.ok + r.bad),
-        Ok(r) if r.bad == 0 && r.written_outside == 0 => println!("DONE"),
+        Ok(r) if dry => println!("DONE (dry: packets only, picture not checked; {} pixels checked)", r.copy.ok + r.copy.bad),
+        Ok(r) if r.pass() => println!("DONE"),
         Ok(_) => {
             println!("DONE, WRONG PICTURE");
             std::process::exit(1);

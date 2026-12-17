@@ -8,7 +8,7 @@
 //! never compared.
 
 use smelt_cmd::snap::{Cmp, Snapshot};
-use smelt_cmd::{build, Desc, Draw};
+use smelt_cmd::{build, Desc, Draw, Layout, Target, Tiling};
 use std::path::PathBuf;
 
 fn data() -> Option<PathBuf> {
@@ -65,10 +65,17 @@ fn report(kind: &str, name: &str, r: &[Cmp]) -> (usize, usize, Vec<String>) {
     (fr, ft, bad)
 }
 
+fn lin32_desc() -> Desc {
+    let t = Target { tiling: Tiling::Linear, ..Target::new(32, 32) };
+    Desc { layout: Layout::keep(&t).expect("fits"), ..Desc::new(t) }
+}
+
 #[test]
 fn blocks_against_captures() {
     let Some(d) = data() else { return };
     let sz32 = Snapshot::load_tri(&d.join("sz32")).expect("sz32");
+    // lin32: mksize.py --linear --keeplayout output (32x32 addresses kept).
+    let lin32 = Snapshot::load_tri(&d.join("lin32")).expect("lin32");
     let geom = sz32.parts["ctxG"].clone();
     let tri = d.join("tri");
     let cap = |n: &str| Snapshot::load_capture(&tri, n).unwrap_or_else(|e| panic!("{n}: {e}"));
@@ -78,6 +85,7 @@ fn blocks_against_captures() {
     let fits = vec![
         Case { name: "sz32", desc: Desc::baseline(32), truth: sz32.clone() },
         Case { name: "sz64", desc: Desc::baseline(64), truth: Snapshot::load_tri(&d.join("sz64")).expect("sz64") },
+        Case { name: "lin32", desc: lin32_desc(), truth: lin32 },
         Case { name: "r02_base", desc: Desc::baseline(32), truth: cap("r02_base") },
         Case { name: "r07_s64", desc: Desc::baseline(64), truth: cap("r07_s64") },
         Case { name: "r06_green", desc: desc(32, 1, base, 0xff00_ff00), truth: cap("r06_green") },

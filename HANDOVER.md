@@ -304,6 +304,7 @@ Fragment float ALU: mul, add, fma, min, max, negate and seven constants are deco
 `pvr/ISA-FRAG-NOTES.md` 3. Patched into our render they give the predicted pixel, 6 of 6.
 `smelt/smelt-compute` builds compute jobs from named fields (equal to `pds.py` and to run 7's packets; its `compute` example ran right on the phone, 1024 of 1024 words).
 iDroid side: `platform/` has `PvrPlatform` (reims-vgpu's `Platform` trait, 245 methods, about 40 needed for M4); it only records commands so far.
+`draw` also builds linear, BGRA8, non-square, 128 and 256 targets from the 32x32 input (equal to the vendor captures word for word; not run on the phone yet).
 Compiler: `compiler/` takes AIR to a register-allocated IR (straight-line code; checked with an interpreter); most GPU operations the first shader pair needs
 are not decoded yet (`compiler/README.md`).
 M0 (which Metal calls iOS uses): reims-vgpu's own recorder does it, no new APK; procedure and analysis script in `M0-NOTES.md`, not recorded yet.
