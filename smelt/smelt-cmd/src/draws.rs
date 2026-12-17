@@ -571,3 +571,119 @@ mod tests {
         assert_eq!((o.render_off, o.bg_off, o.eot_off), (0x1f070, 0x1f080, 0x1f090));
     }
 }
+
+// ---------------------------------------------------------------- operands of one captured draw (own inputs)
+
+/// What a compiled program pair brings to one draw, read from a capture or from a compiler: the pipe (USC entries,
+/// PDS code words, 0xed entry), the draw (push block, count) and the program data ([`DrawProg`]). The layout rules
+/// (`layout_prog`, `passes::blur_pass`) build everything else. A generated program is dropped in by replacing
+/// `prog.lits`, `prog.frag` and `pipe.usc_frag`; several vertex attributes / a uniform-buffer matrix by `prog.shared`
+/// and `ext.bindings`.
+#[derive(Clone, Debug)]
+pub struct Operands {
+    pub draw: DrawIn,
+    pub ext: DrawExt,
+    pub pipe: Pipe,
+    pub prog: DrawProg,
+    pub programs: Programs,
+}
+
+/// Slot positions (address pair, control) of n DOUTDs, then DOUTU (pair, control) if `u`; and the block length.
+fn dma_slots(n: usize, u: bool) -> (Vec<(usize, usize)>, Option<(usize, usize)>, usize) {
+    let mut used: Vec<bool> = Vec::new();
+    let mut put = |k: usize| {
+        let mut i = 0;
+        while (0..k).any(|j| used.get(i + j) == Some(&true)) || (k == 2 && i % 2 == 1) {
+            i += 1;
+        }
+        if used.len() < i + k {
+            used.resize(i + k, false);
+        }
+        for j in 0..k {
+            used[i + j] = true;
+        }
+        i
+    };
+    let d: Vec<(usize, usize)> = (0..n).map(|_| (put(2), put(1))).collect();
+    let uu = u.then(|| (put(2), put(1)));
+    (d, uu, used.len())
+}
+
+/// A PDS data block as (dst, words, source address) per DOUTD and the DOUTU (usc word, hi), if any.
+pub fn decode_pds_data(w: &[u32]) -> Option<(Vec<(u32, u32, u64)>, Option<(u32, u32)>)> {
+    for n in (1..5).rev() {
+        for u in [true, false] {
+            let (d, uu, len) = dma_slots(n, u);
+            if len > w.len() {
+                continue;
+            }
+            let ok = d.iter().enumerate().all(|(i, &(_, c))| w[c] >> 28 & 1 == 1 && (w[c] >> 31 == 1) == (i + 1 == n))
+                && w[len..(len.div_ceil(4) * 4).min(w.len())].iter().all(|&x| x == 0)
+                && uu.map_or(true, |(a, c)| w[c] == 0 && w[a] != 0 && w[a] >> 28 == 0);
+            if ok {
+                let l = d.iter().map(|&(a, c)| (w[c] >> 13 & 0x1fff, w[c] & 0xfff, w[a] as u64 | (w[a + 1] as u64) << 32)).collect();
+                return Some((l, uu.map(|(a, _)| (w[a], w[a + 1]))));
+            }
+        }
+    }
+    None
+}
+
+/// The operands of draw 0 of a one-draw capture whose VDM stream is at `stream` (`rd(va, words)` reads memory).
+/// Only the compiled programs' side is read: USC entries, PDS code words, DMA destinations / sizes, literal contents,
+/// descriptor addresses, the push block, the constants and PDS data bases.
+pub fn operands_from(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, stream: u64) -> Result<Operands, String> {
+    let r = |a: u64, n: usize| rd(a, n).ok_or(format!("{a:#x} (+{n} words) not in the input"));
+    let s = r(stream, 40)?;
+    let vs_outputs = (2..=16).find(|&n| vertex_header(n) == Some(s[20])).ok_or(format!("vertex header {:08x}", s[20]))?;
+    let st = GEN + ((s[18] as u64) << 2);
+    let full = r(st, 23)?;
+    let (sh_off, fs_off, vs_off) = (s[4], full[4], s[24]);
+    let vsb = r(PDS + vs_off as u64, 4)?;
+    let (fl, fu) = decode_pds_data(&r(PDS + fs_off as u64, 16)?).ok_or("fragment PDS data not decoded")?;
+    let (sl, su) = decode_pds_data(&r(PDS + sh_off as u64, 16)?).ok_or("shared PDS data not decoded")?;
+    let consts = sl[0].2; // the shared block's first DMA is the push block
+    let mut lits: Vec<(u64, u32)> = fl.iter().chain(&sl).filter(|x| x.2 >= consts + 0x100 && x.2 < st).map(|x| (x.2, x.1)).collect();
+    lits.sort();
+    lits.dedup_by_key(|x| x.0);
+    let src = |a: u64| {
+        if a >= consts && a < consts + 0x100 {
+            Src::Push((a - consts) as u32)
+        } else if let Some(i) = lits.iter().position(|x| x.0 == a) {
+            Src::Lit(i)
+        } else {
+            Src::Va(a)
+        }
+    };
+    let dmas = |l: &Vec<(u32, u32, u64)>| l.iter().map(|&(d, w, a)| Dma { src: src(a), dst: d, words: w }).collect::<Vec<_>>();
+    let mut lw = Vec::new();
+    for &(a, n) in &lits {
+        lw.push(r(a, n as usize)?);
+    }
+    let prog = DrawProg { lits: lw, frag: dmas(&fl), frag_doutu: fu.is_some(), shared: Some(dmas(&sl)), vs_outputs };
+    let mut programs = Programs::vendor32();
+    programs.consts = consts;
+    programs.pds_data = PDS + vs_off as u64;
+    let pipe = Pipe {
+        sh_code: s[2],
+        vs_code: s[22],
+        usc_vs: USC + ((vsb[2] as u64) << 2),
+        usc_sh: USC + ((su.ok_or("shared block without DOUTU")?.0 as u64) << 2),
+        usc_frag: USC + ((fu.map_or(0x925a0, |u| u.0) as u64) << 2),
+        ed: full[5] & 0xfff,
+        blend: false,
+        fetch: false,
+        literals: [0; 4],
+    };
+    let draw = DrawIn {
+        push: r(consts, 7)?.try_into().unwrap(),
+        colour: r(consts + 0x20, 4)?.try_into().unwrap(),
+        count: 3,
+        first: 0,
+        index: None,
+        scissor: None,
+        viewport: None,
+        vertex_offset: 0,
+    };
+    Ok(Operands { draw, ext: DrawExt { pipe: 0, bindings: vec![], new_push: true }, pipe, prog, programs })
+}
