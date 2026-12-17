@@ -422,8 +422,9 @@ impl Desc {
             if !lin && !self.target.fbc() {
                 return Err(Error::Unmeasured(format!("RGBA16F {w}x{h}: optimal without FBC not captured")));
             }
-            if (w, h, lin) != (32, 32, false) {
-                return Err(Error::Unmeasured(format!("RGBA16F {w}x{h}: SPM state +0x20 whole word measured at 32x32 optimal only (w03_h1)")));
+            // SPM state +0x20 f8118361: w03_h1 (optimal) and cap30 t2_lin (linear) both 32x32
+            if (w, h) != (32, 32) {
+                return Err(Error::Unmeasured(format!("RGBA16F {w}x{h}: SPM state +0x20 whole word measured at 32x32 optimal only (w03_h1) and 32x32 linear (cap30 t2_lin)")));
             }
             if !self.force {
                 // settled: the half clear (passes::half_clear_words, cap27 h1 / cap29) and PDS +0x88 (= the clear DMA's
