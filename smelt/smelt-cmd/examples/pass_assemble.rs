@@ -70,8 +70,11 @@ fn main() -> Result<(), String> {
         new_push: true,
     };
     let lit = dp.consts + 0x100;
+    // the fragment's 8-word literal block (c1/c2 constants): taken from the capture at consts + 0x100 (shader data,
+    // no compiler for this shader yet), placed by layout_prog
+    let lits = rd(&tr, lit, 8);
     let fd = DrawProg {
-        lits: vec![],
+        lits: vec![lits],
         frag: vec![
             Dma {
                 src: Src::Va(dp.consts + 0x20),
@@ -79,7 +82,7 @@ fn main() -> Result<(), String> {
                 words: 4,
             },
             Dma {
-                src: Src::Va(lit),
+                src: Src::Lit(0),
                 dst: 8,
                 words: 2,
             },
