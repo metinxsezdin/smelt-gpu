@@ -45,6 +45,14 @@ K84, K84_FIT = 10.92820011, 10.928199958801269   # 3D +0x84/+0x88 = f32(K * n) [
 
 
 def page(n): return (n + 0xfff) & ~0xfff
+# Address bit -> word bit. High half (+0, +8): bits 16..25; low byte (+4, +c): bits 12..15.
+SCAT_HI = {16: 14, 17: 13, 18: 10, 19: 3, 20: 5, 21: 8, 22: 7, 23: 6, 24: 4, 25: 11}
+SCAT_LO = {12: 6, 13: 5, 14: 4, 15: 3}
+def scat(x, m): return sum(1 << b for a, b in m.items() if x >> a & 1)
+def usc_spm_words(size, spm):
+    """USC 0xe000249400 +0/+4/+8/+c from the SPM size and address [fit: cap2 s01-s16, cap12, cap16 fit+blind]."""
+    return [scat(size, SCAT_HI) << 16 | 0x019c, 0x80000400 | scat(size, SCAT_LO),
+            scat(spm, SCAT_HI) << 16 | 0x019c, 0x80004400 | scat(spm, SCAT_LO)]
 def rup(n, m): return (n + m - 1) // m * m
 def p2(n): return 1 << max(0, (n - 1).bit_length())
 def clog2(n): return max(0, (n - 1).bit_length())
@@ -59,7 +67,8 @@ def layout(W, H, linear, fbc=True, fitonly=False):
     Readback buffer W*H*4; the next allocation follows at page(W*H*4 + 1)."""
     Wp, Hp = p2(W), p2(H)
     a = {'image': IMAGE}
-    a['spm'] = IMAGE + (page(W * 4 * H) if linear else page(Wp * Hp * 4) + (0x1000 if fbc else 0))
+    # FBC header page(padded / 256) [fit: one page up to 1024x1024 padded; 0x20000 at 2048x4096, cap21 single_opt_1080x2410]
+    a['spm'] = IMAGE + (page(W * 4 * H) if linear else page(Wp * Hp * 4) + (page(Wp * Hp * 4 // 256) if fbc else 0))
     a['vert'] = a['spm'] + page(Wp * Hp * 4)
     a['rb'] = a['vert'] + 0x1000
     a['const'] = a['rb'] + page(W * H * 4 + 1)
@@ -170,26 +179,10 @@ def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, 
     c[0x128 // 4] = 0x80000000 | (tx - 1); c[0x12c // 4] = ty - 1
     for o, n in ((0x130, W), (0x134, W), (0x138, H), (0x13c, H)): c[o // 4] = f32(n / 2)
     c[0x194 // 4] = (ty - 1) | (tx - 1) << 18
-    # USC words at 0xe000249400 [meas table].
-    u = rec[0xe000246000][3]; t = tx * ty
-    tab = {n: w for n, w in USC_TILES.items() if not (fitonly and n in HELD_TILES)}
-    if t in tab: words = list(tab[t])
-    else:
-        n = max(x for x in tab if x <= t) if t >= 1 else 1
-        words = list(tab[n])
-        if not (linear and (W, H) in USC_LINEAR_08): warn('warning: USC words for %d tiles unknown; those of %d tiles used [guess]' % (t, n))
-    if not fbc_on and not linear: words[3] = words[3] & ~0xff   # s10, s11: +c low byte 0 [meas, 32x32 only]
-    if linear and (W, H) in USC_LINEAR_08:
-        u8 = USC_LINEAR_08[(W, H)]; L = (p2(W) * p2(H) // 1024).bit_length() - 1
-        words[0], words[2] = u8
-        words[1] = 0x80000400 | (0x40 >> L if L <= 3 else 0)
-    elif linear:
-        warn('warning: linear USC +0/+8 for %dx%d not captured [guess]' % (W, H))
-    if linear:
-        # [fit cap12, 11 sizes incl. s08 s13]: low byte = bit-reversed (k & 15) << 3, k = pages of the image - 1
-        # (= the SPM buffer's page offset from 0x8000370000). Meaning unknown; bits of k above 3 never show.
-        k = (W * 4 * H + 0xfff) // 0x1000 - 1
-        words[3] = 0x80004400 | int('{:04b}'.format(k & 15)[::-1], 2) << 3
+    # USC words at 0xe000249400 [rule, fit 2026-12-17 after cap16 blind]: two instructions holding the SPM buffer's
+    # size page(Wp*Hp*4) (+0/+4) and address (+8/+c), bits scattered by usc_spm_words. Covers optimal, nofbc, linear.
+    u = rec[0xe000246000][3]
+    words = usc_spm_words(page(p2(W) * p2(H) * 4), A1['spm'])
     u[0x3400 // 4:0x3410 // 4] = words
     # USC words at 0xe00024a000 (program of 3D +0x54) [meas s08 s10 s11 s12 s13]: +0/+4/+c change, size-independent,
     # when there is no FBC (linear, storage, mutable).
@@ -221,9 +214,9 @@ def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, 
     if fbc:
         if not fbc_on: B.remove(fbc)
         else:
-            big = max(W, H) >= 256 and not fitonly
-            fbc[3][0] = (IMAGE >> 8 & 0xffffffff) | (4 if big else 1)
-            if big and (W, H) != (256, 256): warn('warning: FBC entry nibble 4 measured at 256x256 only [guess]')
+            # (VA >> 8) + padded size in 64 KiB units, at least 1 [fit: 1 up to 128x128, 4 at 256x256 (s06),
+            # 0x200 at 2048x4096 padded (cap21 single_opt_1080x2410)]
+            fbc[3][0] = (IMAGE >> 8 & 0xffffffff) + max(1, p2(W) * p2(H) * 4 >> 16)
             if bgra: fbc[3][1] &= ~(1 << 18)
     return cmd, B
 
