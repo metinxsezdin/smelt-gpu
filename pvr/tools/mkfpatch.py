@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Code patches for the fragment shader of the rawtri render (USC 0xe000249680), for `rawtri --kick ... --patch FILE`.
 
-usage: mkfpatch.py TRI_VA_BIN OUTDIR      writes OUTDIR/p0.patch .. p4.patch and prints the predictions
+usage: mkfpatch.py TRI_VA_BIN OUTDIR [FRAGCAP_DIR]
+       writes OUTDIR/p0.patch .. p4.patch and prints the predictions; with FRAGCAP_DIR (batch-1 captures, an.txt) also
+       q1.patch .. q6.patch (ISA-FRAG-NOTES.md section 7): groups of the vendor variants f09/f10/f11, read from the
+       captures at run time, with the source fields set by us. Expected words from frag_fields.unorm8 (the f16 model
+       that fits all 180 measured pixel bytes).
 
 The old words are read from tri_va.bin (vendor data), so this file holds only bit positions, no vendor code.
 The patch files hold vendor words: keep them out of the repository.
@@ -11,6 +15,8 @@ register read: G0..G3 = 1..4 = R, G, B, A (the PDS DMA puts the 4 colour floats 
 matching group has S = 0 (its one word is DMA'd to ao 0).
 """
 import struct, sys, os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from frag_fields import load_an, groups as fgroups, setf, unorm8, f32, word, chans, A_FIELD, B_FIELD
 
 FRAG = 0xe000249680
 S_BITS = (14, 21, 25)
@@ -75,6 +81,44 @@ def main():
         for k in sorted(ch): lines.append('%x 1 %08x %08x' % (a0[k], w0[k], ch[k]))
         open(os.path.join(out, name + '.patch'), 'w').write('\n'.join(lines) + '\n')
         print('%s  expect %08x  %s' % (name, pred, what)); print('      alt: %s' % alt)
+    if len(sys.argv) > 3: qpatches(w, G, out, load_an(sys.argv[3]))
+
+
+def qpatches(w, G, out, L):
+    """q1-q6: replace base groups by equal-size vendor groups with our source fields. Base: colour at ao 1..4 = sources 1..4."""
+    f = {k[:3]: fgroups(L[k]) for k in L if k[:3] in ('f09', 'f10', 'f11')}
+    base = [g for _, g in G]; addr = [a for a, _ in G]
+    def put(ch, k, g):
+        if len(g) != len(base[k]): raise SystemExit('size mismatch G%d: %d vs %d' % (k, len(g), len(base[k])))
+        ch[k] = g
+    def exp(col, fn):   # fn(c) -> {byte: float result}; other bytes are moves (exact)
+        c = chans(col); b = [(col >> 8 * i) & 255 for i in range(4)]
+        for i, x in fn(c).items(): b[i] = unorm8(x)
+        return word(b)
+    K = COLOUR; M = 0x0d0bff07
+    Q = {}
+    ch = {}; put(ch, 0, setf(f['f09'][0], A_FIELD, 4))
+    Q['q1'] = ('G0 <- f09 G0 (fmul A*0.5) with A=4: R byte = A*0.5', ch, K, exp(K, lambda c: {0: f32(c[3] * .5)}))
+    ch = {}; put(ch, 2, setf(f['f09'][2], A_FIELD, 1))
+    Q['q2'] = ('G2 <- f09 G2 with A=1: B byte = R*0.5', ch, K, exp(K, lambda c: {2: f32(c[0] * .5)}))
+    ch = {}; put(ch, 1, setf(f['f11'][1], A_FIELD, 4))
+    Q['q3'] = ('G1 <- f11 G1 (fadd A+0.125, 3 words) with A=4: G byte = A+0.125', ch, K, exp(K, lambda c: {1: f32(c[3] + .125)}))
+    ch = {}; put(ch, 3, setf(f['f11'][3], A_FIELD, 1))
+    Q['q4'] = ('G3 <- f11 G3 with A=1: A byte = R+0.125', ch, K, exp(K, lambda c: {3: f32(c[0] + .125)}))
+    ch = {}
+    for k in range(4): put(ch, k, f['f09'][k])
+    Q['q5'] = ('G0-G3 <- f09 groups (c*0.5), colour 0d0bff07: rounding on the GPU with our program (vendor b23 gave 07068003)',
+               ch, M, exp(M, lambda c: {i: f32(c[i] * .5) for i in range(4)}))
+    ch = {}; put(ch, 0, setf(setf(f['f10'][0], A_FIELD, 1), B_FIELD, 2))
+    Q['q6'] = ('G0 <- f10 G0 (fmul A*B) with A=1, B=2: R byte = R*G', ch, K, exp(K, lambda c: {0: f32(c[0] * c[1])}))
+    for name, (what, ch, col, pred) in Q.items():
+        lines = ['# %s: %s' % (name, what), '# rawtri --kick %08x 0 --patch %s.patch --expect %08x' % (col, name, pred),
+                 '# fields used: A=(6,12,20), B=(22,32,38) [meas, held-out in batch 2]; value model f16 [fit 180/180]']
+        for k in sorted(ch):
+            for i, (o, n) in enumerate(zip(base[k], ch[k])):
+                if o != n: lines.append('%x 1 %08x %08x' % (addr[k] + 4 * i, o, n))
+        open(os.path.join(out, name + '.patch'), 'w').write('\n'.join(lines) + '\n')
+        print('%s  --kick %08x  expect %08x  %s' % (name, col, pred, what))
 
 
 if __name__ == '__main__':

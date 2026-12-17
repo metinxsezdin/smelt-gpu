@@ -6,9 +6,11 @@ vendor bytes stay there) and the memisa `op_*` programs (`memisa/codes.txt`). Co
 Words are 32-bit little endian; bit n of a group = bit n%32 of word n/32 (as in ISA-NOTES). Groups G0-G3 = the four
 groups before G4 in program order; "byte k" = output channel R, G, B, A of the pixel word.
 
-Tool: `pvr/tools/frag_fields.py FRAGCAP_DIR` repeats every test below (reads the capture, prints RIGHT/differs per group).
+Tool: `pvr/tools/frag_fields.py FRAGCAP_DIR [CAP2_DIR]` repeats every test below. It reads the captures, and nothing
+vendor-made is stored in it. With CAP2_DIR it also scores batch 2 (sections 3-6).
 
-**[meas]** = read from captures or GPU runs. **[inf]** = inferred. **[test]** = predicted before comparing, with the score.
+**[meas]** = read from captures or GPU runs. **[fit]** = a rule that fits data it was made from (or data already seen).
+**[guess]** = not shown. **[test]** = predicted before comparing, with the score. **[inf]** (batch 1 text) = [fit].
 
 ## 1. Float multiply / add (f09 `c*0.5`, f10 `c*c`, f11 `c+0.125`)
 
@@ -32,7 +34,7 @@ Tool: `pvr/tools/frag_fields.py FRAGCAP_DIR` repeats every test below (reads the
 | S (convert form) | word 0: 14, 21, 25 (w 1, 2, 4) | shared reg 1-4 | f00 | **[test]** f01-f03 whole programs: **3 of 3** (6 of 6 words), earlier; repeated by frag_fields.py |
 | slot (output byte) | word 0: {5, 8, 18} for bytes 0-1, none for byte 2, {23} for byte 3; odd bytes have a word 2 with bit 72 (a 2-word group gets `80000500` appended, end bit moved) | - | f00 | f09 (training, 3 of 3) |
 | A = first source (float ALU form) | word 0: **6, 12, 20** (w 1, 2, 4) | shared reg 1-4 | f09 | **[test]** f11 G1-G3 predicted from f11 G0 + slot + A: **3 of 3 byte for byte**. Caveat: the word-2 bit-72 part of the slot rule was written after f11's third words had been seen, so f11 is only partly held out. f10: A matches in 4 of 4 groups, whole groups 0 of 3 (below) |
-| B = second source (fmul reg*reg) | **22, 32, 38** (w 1, 2, 4), bit 35 set | shared reg 1-4 | f10, **post hoc** | none: the f10 residuals after A+slot are exactly {22,32}, {32}, {22,38} = B 1->2, 1->3, 1->4. Not held out; batch 2 b00/b01 and patch q6 test it |
+| B = second source (fmul reg*reg) | **22, 32, 38** (w 1, 2, 4), bit 35 set | shared reg 1-4 | f10, **post hoc** | f10 residuals after A+slot were exactly {22,32}, {32}, {22,38}. **[test] batch 2: 6 of 6 groups** (b00 4, b01 2; values 4-7, colour at ao 4), section 3.2 |
 | fmul vs fadd | word 0 bit **7** (mul) / bit **13** (add) | - | f09/f11 vs memisa op_fmul/op_fadd | **[meas, 2 contexts]** memisa `dd868184` (fmul) vs `5ba68184` (fadd) also differ in bits 7 and 13 the same way (plus 1, 2). One program each, not a prediction |
 
 Score of held-out predictions in this file: f01-f03 3/3 programs; f11 3/3 groups (partly held out); f10 0/3 groups
@@ -44,17 +46,14 @@ Score of held-out predictions in this file: f01-f03 3/3 programs; f11 3/3 groups
   is a constant chosen by a few bits: most likely a hardware constant table (Rogue has a fixed table of float constants read
   as a register bank). Which bits are bank and which are index: not separable with two constants. Batch 2 b06-b11 (0.25, 2.0,
   0.75, 0.3, +0.5, +0.3) settle it; 0.3 should show the fallback (PDS-copied word or a literal) if it is not in the table.
+  **Batch 2: no fallback; the constant is selected by an index in the B or C slot (3.2, 3.3).**
 - Also inferred: the float ALU form writes the unorm8 byte itself (G0-G3 stay one group per channel, G4 unchanged), i.e.
   the multiply/add and the output conversion are one group. Not proven: it could also be that the conversion is in G4.
 
-### Rounding of exact halves [meas + inf]
-- Measured: 0x21*0.5 -> 0x10 and 0xc3*0.5 -> 0x61 (f09; 0x10 again on the GPU in patch p6). f00, f10, f11 fit round to nearest.
-- In f32, (33/255)*0.5*255 rounds to exactly 16.5 and (195/255)*0.5*255 to exactly 97.5; the exact products are slightly
-  above .5 (16.5000009, 97.5000018). Two models fit all 4 pixel words (f00, f09, f10, f11), half-even and half-up do not:
-  1. x*255 rounded to f32, then **halves rounded down** (toward zero);
-  2. the values held at **f16** precision before the conversion (f16(33/255)*0.5*255 = 16.4978), any rounding.
-- Not settled. Discriminator (computed): `c*0.5` with colour `0d0bff07` gives **06057f03** (model 1), **07068003** (model 2),
-  06068004 (f32 half-even). Batch 2 b23 and patch q5 below.
+### Rounding of exact halves (settled by batch 2, see 3.1)
+- Batch 1: 0x21*0.5 -> 0x10 and 0xc3*0.5 -> 0x61, which ruled out f32 with half-up or half-even. The two models left were
+  (1) f32 with halves rounded down and (2) f16 precision. The discriminator b23 (`c*0.5`, colour 0d0bff07) measured
+  **07068003**, the model-2 value. Model 1 is wrong (3.1).
 
 ## 2. Splat and immediate forms (f04-f08) [meas; decode open]
 | Variant | PDS colour DMA | Fragment groups (word 0, S field) | G4 word 0 |
@@ -71,31 +70,138 @@ Score of held-out predictions in this file: f01-f03 3/3 programs; f11 3/3 groups
   bit 75); in f06/f08 a group seems to write two channels (one with a constant 0.0/1.0), so the channel is not always given by
   the slot bits alone, and G4 word 0 bits 5, 6, 7, 24, 30 change with the number of groups. Not tested; nothing here goes in dis.py.
 
-## 3. Capture batch 2 (proposed, not run): `sh/genfrag.py OUTDIR --spv --batch2`
-39 variants, one captri "va" run each, same push-constant layout; each prints `push=` (the colour word) and `expect=`
-(computed with the half-down model). Groups: fmul/fadd with second register source and constants (b00-b11; b12 four forms in
-one program), negated operands (b03-b05), fma (b13-b15), min/max (b16-b19), saturate (b20), abs (b21), dot (b22), rounding
-(b23, colour 0d0bff07), **varyings** b24-b29 (genfrag writes a tri.vert variant with two constant outputs into the variant
-folder; captri unchanged), **gl_FragCoord** b30-b33, **texture last** b34-b38.
-captri changes needed (listed, not made): (1) an `expect=` option separate from the push colour (b23 uses colour 0d0bff07;
-or read the word from the FAIL line as in batch 1); (2) texture variants only: one combined image sampler at set 0 binding 0,
-a 1x1 RGBA8 image holding c3965a21, nearest filter, clamp, image layout transition before the render pass, and vadump of the
-descriptor and image memory (to find how the PDS/USC get the texture state).
+## 3. Batch 2 results (34 captri "va" runs b00-b33, 2026-12-17)
+Data: scratchpad `cap2/frag/bNN_*.{out,va.ta3d}` and `cap2/runs.txt` (vendor bytes, not in the repository). Every run
+exited 0/1 as expected, and each FAIL showed one uniform pixel word (8 BAD lines, all equal). b24, b25 and b32 PASS
+(c3965a21). Texture variants b34-b38 were not run. `frag_fields.py FRAGCAP CAP2` prints every number below.
 
-## 4. Patched runs proposed (not approved, not run)
-All on rawtri's base program (tri_va.bin), `--kick c3965a21 0` unless noted, replacing groups by equal-size groups (as p6),
-only word fields marked tested above. Order: stop at the first surprise.
-| Run | Change | Predicted pixel | Tests |
+### 3.1 Value model: one f16 rounding, then x255 to nearest [fit 180/180, b23 held out]
+- Model: inputs are f32 (x/255). The ALU result is rounded **once to f16, nearest even**, then clamped to [0,1], times
+  255, rounded to nearest. A plain move (f00-f03, b24) is exact.
+- Score: **180 of 180** measured bytes, all channels, both batches (f00-f06, f08-f11, b00-b33; f07 left out because the
+  driver packs it on the CPU). The batch-1 model (f32 x255, halves down) gets 161 of 180. It misses 19 bytes, for example
+  b18/b19/b30 0.5 -> 0x80 (GPU-computed 127.5 rounds up), b23 and b06/b10/b11/b21.
+- Held out: b23 was predicted as 07068003 under f16 before the run, and measured 07068003 **[test]**. 20 bytes separate the
+  f16 and f32 models; all 20 go the f16 way.
+- What is not settled:
+  - The f16 rounding direction: nearest-even fits 180/180, truncation 170 and round-up 166.
+  - Half-up vs half-even at x255: no capture separates them. Half-down is excluded (127.5 -> 128).
+  - Per-op vs final-only rounding: a variant that rounds every op to f16 also fits, but only if the constant 0.3 stays
+    f32. Single-op shaders cannot tell them apart; the chained ones (b13-b15, b20-b22) don't either.
+- Constant 0.3 needs more than f16 precision: b09 requires k <= 0.30002, and f16(0.3) = 0.30005 **[fit]**.
+
+### 3.2 Score of the notes' predictions, written before batch 2
+| Prediction (sections 1, 3, genfrag) | Result |
+|---|---|
+| B = bits 22, 32, 38 (w 1, 2, 4), fmul reg*reg second source | **[test] 6 of 6 groups** (b00 G0-G3, b01 G0-G1). Note: in b00, b01, b02, b03, b13, b16 and b17 the driver DMAs the colour to **ao 4** (`90008004`), so the sources there are 4-7, not 1-4. Scored with the ao read from each capture |
+| fmul = word 0 bit 7, fadd = bit 13 | **[test]** mul 37 of 37 groups, add 49 of 49 (min/max included). New: fma has neither bit (18 of 18) |
+| b12 "four forms in one program" | **[test]** b12 = f09 G0 + f11 G1 + f10 G2 + f00 G3 + f00 G4/end, **15 of 15 words**. Groups are position-independent and compose |
+| 0.3 "falls back to a PDS-copied word or a literal" | **wrong.** The PDS colour DMA and the constant block at 0x8000375100 are unchanged. No 0x3e99999a/b word is in any buffer. b09 (x0.3) differs from b07 (x2.0) only in bit 50 of each group. 0.3 comes from a code-selected constant source (3.3) |
+| Rounding: model 1 or 2 | model 2 (3.1) |
+
+### 3.3 Float ALU groups: sources, op, negate, min/max, fma, constants [fit, derive 52/52, check 52/52]
+Rules made from the DERIVE captures (f09 f10 f11 b02 b03 b13 b16 b17, and for the constant table f09 b06 b07 b08 b09 b04
+f11). They were scored by script on the CHECK captures (b00 b01 b05 b10 b11 b12 b14 b15 b18-b23): **52 of 52 groups**.
+Caveat: the check bytes had been printed before the rules were written, so this is a consistency check, not a blind test.
+| Field | Bits | Meaning |
+|---|---|---|
+| A | word 0: 6, 12, 20 | first source (register: ao + channel) |
+| B | 22, 32, 38, plus 8 x bit 50 | multiplier source: register, or a constant index |
+| C | **14, 21, 25** (= the convert-form S field), plus 8 x bit 37 | addend / second add operand: register, constant index, or 0 with bit 36 = a temp (b22) |
+| op | 7 / 13 / 17+44+53 / 48 | **mul = A*B** (bit 7), **add = A+C** (bit 13), **fma = A*B+C** (neither), min = 13+17+44+53, **max = min + bit 48** |
+| negate | **47** = -A, **52** = -C | b03 G0-G2 `y-x` use 52, b03 G3 `x-w` uses 47; b04/b05 (-x) use 47; b20/b21 (-0.5) use 52 |
+| constant index | B or C slot value | **2.0->0, 1.0->1, 0.5->2, 0.25->6, 0.3->8, 0.125->9, 0.75->13**. The same index for the same value in both slots: 0.5 (B: f09, b14; C: b10, b18-b21), 0.3 (B b09, C b11), 0.75 (B b08, C b05), 0.25 (B b06, C b14) |
+- **[guess]** A hardware constant table indexed by 4 bits. Not separated: which bit marks a slot as constant rather than
+  register (index 1 = 1.0 and register 1 = R collide in b04 and still compute 1-x). Candidates from the data:
+  - word 1 bits 40/58 (2-word groups with a constant in B);
+  - word 2 bits 71/80 (3-word groups, b06/b08);
+  - word 2 bit 79 and word 0 bits 27/39 (constant in C).
+  Nothing here goes into dis.py.
+- **[meas]** Word 0 bits 0-2 and word 1 bits 35/36/43 vary with the source kinds (mul rr `..5`, add rr `..3`, with a
+  constant `..7`, fma rrr `..1`). Not decoded.
+- **[meas]** b01 `c*c.wzyx`: the compiler computes x*w and y*z once (G0, G1, word 2 `80000c00`/`80000d00`). G2/G3 are
+  convert-form groups with S=0 and word 1 bits 35/36 that read them back (G2 has word 2 bit 79). So 35/36 + word 2
+  select a temp, **[guess]**.
+
+### 3.4 abs, saturate, dot [meas words, meaning guess]
+- **abs** (b21 `abs(c-0.5)`): 8 groups. Per channel there is a sub group (`A + -0.5`, word 0 bit 3 set), followed by a
+  convert-form group (S=0, word 1 bit 36, word 2 `80000440`/`80000540`) that reads its result. The abs flag is one of
+  word 0 bit 2 or word 2 bit 70 (both only in these groups). Not separable with one capture.
+- **saturate** (b20 `clamp(c*2-0.5)`): the same group count and shape as b14 (one fma per channel, A*2.0 + -0.5), with no
+  extra group. The clamp is free because the unorm8 conversion clamps; no saturate bit can be seen with a unorm output.
+- **dot** (b22 `dot(c.xyz,c.xyz)` splat): G0 `mul y*y` (bit 3 set), G1 `fma x*x + T`, G2 `fma z*z + T` (C=0 + bit 36),
+  then two 3-word convert groups (word 2 `80024500`) that write the splat. 18 words. Result 7c7c7c7c fits the f16 model.
+
+## 4. Who writes the pixel: the per-pixel program, G4 and the program start
+- **[meas]** Every one of the 46 captures has a DOUTU at PDS data **0xda0001db80** {0x92580 (0xe000249600), 2/4/8} with
+  code `f4001002`. In every non-varying capture that program is the 5-word BG-shaped
+  `04828e0b 80400800 800101dc 800076aa 8000031c`: a convert-form group with **S=0**, then the `dc`/`aa` pair and the end.
+- **[meas]** In f07 (all immediates) the PDS DMAs the packed word ffbf8040 to **ao 2** (`90004001`), and there is no
+  0x925a0 program. Its per-pixel word 0 is `04a28e0b` = the same group with **S=2** (bit 21).
+- **[meas]** In every varying / gl_FragCoord capture (b24-b33) the 0x925a0 program is gone. The arithmetic is in the
+  program at 0x92580 (0x925a0 in b28, where the vertex program grew), which ends with the same `800101dc 80xxxxaa 8000031c`
+  tail.
+- **[fit] Two programs.** The 0xe000249680 program (G0-G4, started from block 0x1f020 after the colour DMA) runs on the
+  shared data and leaves the packed pixel word in **shared register 0**. The per-pixel program at 0xe000249600 reads
+  shared register S (0, or 2 in f07) and writes it to the tile with `dc`/`aa`. Under this reading, **G4 is the
+  "pack + store to sh0" group, not the tile write** (G4 is word-identical in b00-b23 and in f00-f03/f09-f11).
+  This also settles the "per pixel or per draw" caveat in GFX-NOTES: 0x249680 runs per draw, and 0xda0001db80 is the
+  fragment PDS. The patches p0-p6 and q1-q6 stay valid either way: they change only G0-G3.
+- **[meas]** The `aa` word of the tail varies: `800076aa` (packed in sh), `8012686a` (b24/b26), `801274aa` (b25),
+  `80126c6a` (b27-b29, b32), `801370aa` (b30, b33), `805264ea` (b31). It probably names the output register or format,
+  **[guess]**.
+- **Program start [meas].** The per-draw program starts directly with G0 (no prologue). The varying / FragCoord
+  per-pixel programs start with:
+  - `2011188c a1000090` (b24, b26);
+  - a single word `a0111a0c` (b27, b29), `a091120c` (b28), `a010140c` (b31) or `a000360c` (b32);
+  - `4301e1e0 d091a13a` (b30, b33: gl_FragCoord.xy).
+  None of these is decoded.
+
+## 5. Varyings (b24-b29): PDS DOUTI words [meas; layout = Mesa `pdsc_douti_src0`, fit]
+The DOUTI data pairs sit at 0xda0001dc00. The code (`f0000004`, `f000080c`, ..., last with the end bit) is DOUT with
+dst=4. The Mesa fields (last 63, dest 54-61, shademodel 24-25, size 18-19, perspective 16, f32_offset 8-15) give:
+| Run | DOUTI issues | USC per-pixel program |
+|---|---|---|
+| b24 `o=v0` | dest 0 off 0 1D gouraud non-persp (W, **[guess]**); dest 1 off 2 **4D gouraud persp**, last | 7 words |
+| b25 flat | one issue: dest 0 off 2 4D **shademodel 0 (flat vertex 0)**, no W, last | 25 words: four groups of a new family `40..ca 00000800 80400034` interleaved with convert-form groups |
+| b26 `v0.wzyx` | W, then four **1D** issues: off 8 -> dest 1, 6 -> 2, 4 -> 3, 2 -> 4 | **identical to b24**: the swizzle is done by the iterator order |
+| b28 `v0+v1` | W; v0 off 2 -> dest 1; v1 **off 10** -> dest 5 (4D, 2 offset units per component) | 12 words |
+| b29 `v0*0.5` | as b24 | 13 words, fmul groups (`..85`) |
+| b27 `v0*c`, b32 `c*FC.w` | no DOUTI found (pattern search over all 0xda buffers); dc00 holds only `f4001000`, and block 0x1f020 still DMAs the colour (ao 0, `90000004`) with no DOUTU | 13 / 15 words |
+- DOUTU word 1 of the per-pixel program: 2 (no varying, b24, b26, b30, b33), 4 (b25, b27, b29, b31, b32), 8 (b28). In
+  Mesa's layout that reads as sample_rate 1/2 and temps 1, **[guess]**.
+- Values: b24-b29 all fit the f16 model (3.1). Varyings arrive as f32: b24 passes exactly.
+
+## 6. gl_FragCoord (b30-b33) [meas]
+- b30 `fract(FC.xy)` -> 0x80 0x80, b33 `*0.5` -> 0x40: pixel centres at .5. No DOUTI, so xy come from a hardware
+  source read by the first group `4301e1e0 d091a13a`, **[fit]**.
+- b31 `FC.z*0.5, FC.w`: DOUTI W (dest 0) + one issue dest 1, off 2, 1D, gouraud, **non-perspective** (z is linear).
+  Result 0x40 (z = 0.5) and 0xff (w = 1).
+- b32 `c*FC.w` passes (w = 1).
+- State word 0x8000375124 has bit 31 set exactly in b31 and b32, the two runs that use z or w. 0x8000375120 (normally
+  `0001f020`, the per-draw PDS block) is 0 in b30, b31 and b33, which use no push constants.
+
+## 7. Patched runs q1-q6 (proposed, not approved, not run)
+`tools/mkfpatch.py TRI_VA_BIN OUTDIR FRAGCAP_DIR` writes them. Old words come from tri_va.bin and new groups from f09,
+f10 and f11, both read at run time. Our part is the source fields (A, B) only. Each group replaces a base group of
+equal size, and G4/end are untouched. Expected words are computed with `frag_fields.unorm8` (3.1). Order: stop at the
+first surprise.
+| Run | Change | `--kick` | Expected pixel |
 |---|---|---|---|
-| q1 | G0 <- f09 G0 with A = 4 | c3965a61 | A field on the GPU |
-| q2 | G2 <- f09 G2 with A = 1 | c3105a21 | A field, byte-2 slot |
-| q3 | G1 <- f11 G1 with A = 4 (3 words = base G1 size) | c396e321 | fadd form inside our program |
-| q4 | G3 <- f11 G3 with A = 1 | 41965a21 | same, byte 3 |
-| q5 | G0-G3 <- f09 groups, `--kick 0d0bff07 0` | 06057f03 (half-down) / 07068003 (f16) / 06068004 (half-even) | rounding |
-| q6 | G0 <- f10 G0 with B = 2 (post-hoc field: guess) | c3965a0c | B field; run last |
-Fault risk: no memory access or address registers change; sources stay in 1-4 (DMA-filled). A wrong field gives a wrong
-byte, not a fault, unless the bits mean something else (q6 most).
+| q1 | G0 <- f09 G0 (A*0.5), A=4 | c3965a21 | **c3965a61** |
+| q2 | G2 <- f09 G2, A=1 | c3965a21 | **c3105a21** |
+| q3 | G1 <- f11 G1 (A+0.125, 3 words), A=4 | c3965a21 | **c396e321** |
+| q4 | G3 <- f11 G3, A=1 | c3965a21 | **41965a21** |
+| q5 | G0-G3 <- f09 groups (= vendor b23 code) | 0d0bff07 | **07068003** (one prediction now; the vendor run gave it) |
+| q6 | G0 <- f10 G0 (A*B), A=1, B=2 | c3965a21 | **c3965a0c** (B field now [test] 6/6) |
+Fault risk is as before: no memory access or address registers change, and sources stay 1-4 (DMA-filled).
 
 ## Open
-B field and the constant-select bits (bank vs index); the splat/two-channel forms and G4; rounding model 1 vs 2; whether
-conversion is in the ALU group or in G4; destination of G0-G3 (the slot bits are a pattern, not a decoded register field).
+- The constant-vs-register marker and the 3-word constant bits.
+- The abs bit (2 or 70).
+- Temps (bits 3, 35/36, word 2).
+- The pair/splat convert groups and the f04-f08 G4 variants.
+- The per-pixel `dc`/`aa` words and the varying-program first words.
+- f16 per-op vs final rounding; half-up vs half-even at x255.
+- Iteration source in b27/b32.
+- Texture b34-b38 (captri changes still needed).

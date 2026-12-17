@@ -300,6 +300,8 @@ Rust: `smelt/` (crate `smelt-kmd`) is the kernel interface layer; its `tri` exam
 draws on the phone (2 of 2, every pixel right). Use the nightly-2026-11-03 toolchain by path and `cargo --offline` (see `smelt/README.md`).
 `smelt/smelt-cmd` builds the render commands from named fields (91 of 239 non-zero words understood, the rest named unknowns or input); its `draw` example
 equals `tri` at the defaults and adds N triangles and 64x64: 3 of 3 pictures right on the phone (default, 3 triangles, 64x64).
+Fragment float ALU: mul, add, fma, min, max, negate and seven constants are decoded, and pixels follow one f16 rounding (180 of 180 bytes);
+`pvr/ISA-FRAG-NOTES.md` 3. Not run as our own yet (patches q1-q6 are ready).
 Compiler: `compiler/` takes AIR to a register-allocated IR (straight-line code; checked with an interpreter); most GPU operations the first shader pair needs
 are not decoded yet (`compiler/README.md`).
 M0 (which Metal calls iOS uses): reims-vgpu's own recorder does it, no new APK; procedure and analysis script in `M0-NOTES.md`, not recorded yet.
@@ -311,7 +313,7 @@ Next:
 2. Compute with our own PDS programs, descriptor, constants and stream blocks: WORKS (7 of 7, `pvr/PDS-NOTES.md` 9). Left from the vendor: the context
    programs (buffer 8) and the template code in chain5.
 3. Drawing: other sizes, more triangles, then our own shader code in `rawtri`; a colour target that is not compressed.
-4. Integer add, sub, mul and mad fields are known from 150 captures (`pvr/ISA-ALU-NOTES.md` batch 4); add, sub, mul and a*b+c into R5-R8 run as our own code on the GPU, 8 of 8 (`pvr/ALUOWN-NOTES.md`). (Field decoding: pre-registered method 0 of 39, after fixes 7-9 of 39: float groups and constants are still not decoded). shl/and chains and the unknown bits 18, 19, 29, 39, 40; add, or, xor, floats, branches.
+4. Integer add, sub, mul and mad fields are known from 150 captures (`pvr/ISA-ALU-NOTES.md` batch 4); add, sub, mul and a*b+c into R5-R8 run as our own code on the GPU, 8 of 8 (`pvr/ALUOWN-NOTES.md`). (Field decoding: pre-registered method 0 of 39, after fixes 7-9 of 39: float groups and constants of compute programs are still not decoded, see ISA-FRAG-NOTES for the fragment ones). shl/and chains and the unknown bits 18, 19, 29, 39, 40; add, or, xor, floats, branches.
 
 Before any raw submit: check that `adb shell 'ps -A -o NAME | grep -c ^libikernel'` gives 0. **Ask the user to shut iOS down first.**
 
