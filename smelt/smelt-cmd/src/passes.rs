@@ -332,3 +332,102 @@ pub fn build_pass(atts: &[Attachment], width: u32, height: u32, wide_eot: Option
     }
     Ok(PassOut { layout: tile_layout(atts)?, eot: eot_program(atts, wide_eot)?, clear: clear_setup(atts)? })
 }
+
+// ---------------------------------------------------------------- the whole chain (fulllog captures, batch 19)
+
+/// Where the end-of-tile USC program sits [meas: every cap6/10/14/19 capture].
+pub const EOT_USC_VA: u64 = 0xe0_0024_a000;
+
+/// Allocator choices of one pass: inputs, as the caller's layout gives them (PDS heap offsets, USC word).
+#[derive(Clone, Copy, Debug)]
+pub struct PassPlaces {
+    pub render_data: u32,
+    pub bg_data: u32,
+    pub eot_data: u32,
+    /// Word after the two DMAs in the background and end-of-tile data with 2+ tile words (USC address >> 2).
+    pub usc_word: u32,
+}
+
+/// 3D words that change with the pass [fit cap19: A, B, C, D shapes at 32/64/128 against single_32/128].
+fn d3_pass_words(d3: &mut Block, atts: &[Attachment], lay: &TileLayout) {
+    // +0x10: (tile words - 1) / 2 [fit: 1 word 0, 4 words 1, 5 words 2].
+    d3.set(0x10, (lay.words - 1) / 2, Fit, "(tile words - 1) / 2");
+    if lay.words > 1 {
+        // +0x1f0: 0x08000001 with one word, 0x10000001 with 4 or 5 [fit].
+        d3.set(0x1f0, 0x1000_0001, Fit, "tile above one word");
+    }
+    // +0x4c/+0x50 (UNKNOWN_3D_04C/050 = 0x47540): bit 6 off when an attachment loads; bits 16-19 = 3 above 4 tile
+    // words [fit: one shape (D) only].
+    let mut v = 0x0004_7540u32;
+    if atts.iter().any(|a| a.load == LoadOp::Load) {
+        v &= !0x40;
+    }
+    if lay.words > 4 {
+        v = v & !0xf_0000 | 0x3_0000;
+    }
+    d3.set(0x4c, v, Fit, "load and tile-size bits over 0x47540");
+    d3.set(0x50, v, Fit, "load and tile-size bits over 0x47540");
+    // A second stored attachment gets its own target words at +0x110.. [fit cap19 B_add_r32 32 and 128: R32F only].
+    let st: Vec<&Attachment> = atts.iter().filter(|a| a.stored()).collect();
+    if st.len() == 2 && st[1].format == AttFormat::R32f {
+        d3.set(0x110, d3.get(0xf8) & 0xff00_0000 | 0x006d_a108, Fit, "second target: clog2 sizes of +0xf8 | R32F bits");
+        d3.set(0x118, d3.get(0x100), Fit, "second target: H16-1");
+        d3.set(0x11c, d3.get(0x104), Fit, "second target: W16-1");
+        d3.set(0x124, d3.get(0x10c), Fit, "second target: row - 1");
+    }
+}
+
+fn dma(b: &mut Block, off: usize, src: u64, word: u32, k: Kind) {
+    b.set64(off, src, Input, "DMA source");
+    b.set(off + 8, word, k, "DMA control");
+}
+
+/// The full call chain: the single-target build (`crate::build`) with the pass on top: tile layout, end-of-tile
+/// program, clear values, the three PDS data blocks and the 3D words. One single-word attachment = `build` as is.
+/// The clear values sit at constants + 0x1d0 (where the single target's emit word is) [fit cap19].
+pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachment], pl: &PassPlaces, wide: Option<&[u32]>)
+    -> Result<crate::Built, Error> {
+    let lay = tile_layout(atts)?;
+    if atts.len() == 1 && lay.words == 1 {
+        return crate::build(d, geom, sync);
+    }
+    let (w, h) = (d.target.width, d.target.height);
+    if !(w == h && [32, 64, 128].contains(&w)) || d.target.linear() {
+        return Err(refuse(&format!("{w}x{h} pass (captured: 32, 64, 128 square optimal)")));
+    }
+    let mut d = d.clone();
+    d.programs.render_data = pl.render_data;
+    d.programs.bg_data = pl.bg_data;
+    d.programs.eot_data = pl.eot_data;
+    let mut b = crate::build(&d, geom, sync)?;
+    let heap = d.programs.pds_heap;
+    let owned = [heap + pl.bg_data as u64, heap + pl.eot_data as u64];
+    b.mem.retain(|p| !owned.contains(&p.va));
+    d3_pass_words(&mut b.d3, atts, &lay);
+    let eot = eot_program(atts, wide)?;
+    let cs = clear_setup(atts)?;
+    let clear_va = d.layout.consts + 0x1d0;
+    let n = cs.clear_words.unwrap_or(0);
+    let second_va = clear_va + (4 * n as u64).div_ceil(16) * 16;
+    let first = (clear_va, 0x9000_0000 | n);
+    let second = (second_va, 0x9000_0001 | cs.dma2_dest.unwrap_or(0) << 12);
+    let mut rd = Block::new("per-render PDS data", 0x30);
+    rd.set(0, 0x0009_2800, Measured, "per-render word 0");
+    dma(&mut rd, 0x10, first.0, first.1, Fit);
+    dma(&mut rd, 0x20, second.0, second.1, Fit);
+    let mut bg = Block::new("background PDS data", 0x24);
+    dma(&mut bg, 0, first.0, first.1, Fit);
+    dma(&mut bg, 0x10, second.0, second.1, Fit);
+    bg.set(0x20, pl.usc_word, Input, "USC program >> 2");
+    let mut ed = Block::new("end-of-tile PDS data", 0x14);
+    dma(&mut ed, 0, second.0, second.1, Fit);
+    ed.set(0x10, pl.usc_word, Input, "USC program >> 2");
+    b.mem.extend([
+        Placed { va: heap + pl.render_data as u64, block: rd },
+        Placed { va: heap + pl.bg_data as u64, block: bg },
+        Placed { va: heap + pl.eot_data as u64, block: ed },
+        Placed { va: EOT_USC_VA, block: eot },
+        Placed { va: clear_va, block: cs.clear_values },
+    ]);
+    Ok(b)
+}

@@ -145,3 +145,19 @@ cannot be checked word for word. `build_pass` therefore stays a separate call, r
 prepared in SP/cap19 (`sh/gencap19.py`, fulllog "log" mode, 17 runs: the four M0 shapes by name, B with LOAD,
 premultiplied and additive blending, single-target controls, 32/64/128 pixels). (It was first written into SP/cap15 by
 mistake, a folder of another finished batch; moved and cap15 restored, its jobs regenerated from gencap15.py = runs.txt.)
+
+## 12. Batch 19 (fulllog, 17 runs, 06:53) and the whole call chain
+
+`passes::build_with_pass` = `build` (single target) + pass: 3D words, the three PDS data blocks, end-of-tile program,
+clear values at constants + 0x1d0. Test `smelt-cmd/tests/pass_chain.rs` ($SMELT_PASS19 = SP/cap19/out): 2512/2512
+words (3D command, PDS data, end-of-tile program) in 14 runs (single, A, B load/clear/premul/additive, C; 32/64/128).
+Not blind: the rules were read from these runs. Inputs from the capture: PDS data offsets, USC word, constants address.
+- 3D +0x10 = (tile words - 1) / 2; +0x1f0 = 0x10000001 above 1 word; +0x4c/+0x50 = 0x47540, bit 6 off with a LOAD,
+  bits 16-19 = 3 above 4 words (one shape only); a second stored R32F target: +0x110 (clog2 bits of +0xf8 | 0x6da108),
+  +0x118/+0x11c/+0x124 = +0x100/+0x104/+0x10c (2 runs).
+- PDS data: per-render {0x92800, clear DMA, second DMA}; background {clear DMA, second DMA, USC word};
+  end-of-tile {second DMA, USC word}. Second DMA source = clear values + clear size rounded up to 16 bytes.
+- End-of-tile programs are the same at 32, 64 and 128 (the chain accepts these square optimal sizes).
+- Conflict, not resolved: shape D (RGBA16F + memoryless RGBA16F + memoryless R32F, 5 words) uses the plain one-group
+  program in batch 19, not the wide program of cap6/10. `eot_program` still refuses it; a run must tell them apart.
+- Picture FAILs in B_add_r32 (2) and B_premul: captri's expected values; data, not stops.
