@@ -508,7 +508,7 @@ fn rev3(o: u32) -> u32 {
 }
 
 /// The tile read word of the first in-place read in a program (INTR-NOTES 7, ATTACH-NOTES 8.2): `802008ac`
-/// | rev3(off) << 13 | 0x400 for 2 words | dest 1 = bit 12, dest 2 = bit 8. The format is not in the word.
+/// | rev3(off) << 13 | 0x400 for 2 words | dest 1 = bit 12, dest 2 = bit 8, dest 3 = both. The format is not in the word.
 pub fn tile_read_word(off: u32, words: u32, dest: u32) -> Result<u32, Error> {
     if off > 7 || !(1..=2).contains(&words) || (words == 2 && off & 1 == 1) {
         return Err(unsup(format!(
@@ -519,6 +519,7 @@ pub fn tile_read_word(off: u32, words: u32, dest: u32) -> Result<u32, Error> {
         0 => 0,
         1 => 0x1000,
         2 => 0x100,
+        3 => 0x1100,
         _ => {
             return Err(unsup(format!(
                 "tile read into register {dest}: not decoded"

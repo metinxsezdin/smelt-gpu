@@ -12,7 +12,11 @@
 
 use crate::ir::{BinOp, Func, Input, Op, Output, V};
 use crate::isel::tile_read_word;
+use crate::varying::{put, A_BITS};
 use crate::Error;
+
+const C_BITS: [usize; 3] = [14, 21, 25];
+const D_BITS: [usize; 3] = [4, 16, 24];
 
 fn unsup(s: impl Into<String>) -> Error {
     Error::Unsupported(s.into())
@@ -140,6 +144,54 @@ pub fn read_word() -> Result<u32, Error> {
     tile_read_word(C2_OFFSET, 1, 0)
 }
 
+/// One-word zero clear move (`84028e0f` with D at bits 4,16,24): dst=2 (`84038e0f`, caprf) or dst=4 (`85028e0f`, capios pb1/pb2).
+pub fn zero_move_word(dst: u32) -> Result<u32, Error> {
+    if dst > 7 {
+        return Err(unsup(format!("zero_move_word dst {dst} out of range")));
+    }
+    let mut g = [0x8402_8e0f];
+    put(&mut g, &D_BITS, dst, "dst")?;
+    Ok(g[0])
+}
+
+/// Abs+saturate group of `c2.x`: `sat=1` (bit 75) + source C at bits 14,21,25; bit 1 of word 2 is observed set at `c_reg = 5`
+/// (`capios`/`capmix` pb1 `g04`), so unmeasured `c_reg >= 4 && c_reg != 5` is refused.
+pub fn sat_abs_group(c_reg: u32) -> Result<[u32; 3], Error> {
+    if c_reg > 5 || c_reg == 4 {
+        return Err(unsup(format!("sat_abs_group c_reg {c_reg}: word-2 bit 1 is not measured above 3 except at 5")));
+    }
+    let mut g = [0x0406_8f2b, 0x0040_0808, 0x8000_0c40 | if c_reg == 5 { 2 } else { 0 }];
+    put(&mut g, &C_BITS, c_reg, "C")?;
+    Ok(g)
+}
+
+/// Multiply-by-`s` group for one component (`col[a_reg] * s` into `dst` lo/hi half). Varying inputs (`from_varying=true`,
+/// `a_reg <= 3`, `dst <= 1`) use bit 15 (`0x8000`); push-bank inputs (`from_varying=false`) omit bit 15 and are accepted
+/// for `a_reg` in `2..=4` (refusing `a_reg == 5` because word 0 bit 23 on rf3/rf4 channel 3 is unseparated).
+pub fn mul_s_group(a_reg: u32, dst: u32, hi_half: bool, from_varying: bool) -> Result<Vec<u32>, Error> {
+    if from_varying {
+        if a_reg > 3 || dst > 1 {
+            return Err(unsup(format!("mul_s_group varying a={a_reg} dst={dst}: out of 0..=3 / 0..=1 range")));
+        }
+    } else if !(2..=4).contains(&a_reg) || dst > 1 {
+        return Err(unsup(format!("mul_s_group push a={a_reg} dst={dst}: only A in 2..=4 and dst in 0..=1 are proven")));
+    }
+    let w0 = if from_varying { 0x0400_8685 } else { 0x0400_0685 };
+    let mut g = if hi_half {
+        vec![w0, 0x0040_080c, 0x8000_0500]
+    } else {
+        vec![w0, 0x8040_080c]
+    };
+    put(&mut g, &A_BITS, a_reg, "A")?;
+    put(&mut g, &D_BITS, dst, "dst")?;
+    Ok(g)
+}
+
+/// All four `varying * s` multiply groups (`capios`/`capmix` pb1/pb2 `g05..g08`).
+pub fn mul_varying_s_groups() -> Result<Vec<Vec<u32>>, Error> {
+    (0..4u32).map(|ch| mul_s_group(ch, ch / 2, ch % 2 == 1, true)).collect()
+}
+
 /// The groups this module can generate, in program order, with the ALU section left out (marked by its position):
 /// prologue, read, then the writes and end. Used by `encode` and the tests.
 pub fn known_groups() -> Result<(Vec<Vec<u32>>, Vec<Vec<u32>>), Error> {
@@ -149,16 +201,18 @@ pub fn known_groups() -> Result<(Vec<Vec<u32>>, Vec<Vec<u32>>), Error> {
     ))
 }
 
-/// The per-pixel program for the path_blit shape, or the named refusal. Today this always refuses at the ALU
-/// section: the abs/saturate group, the colour*s multiply on an iterated half4, the rgb*uniform multiply and the
-/// half packing groups before the writes (caprf groups 4-9 and `04028e0b`/`0482ce1b`) are not decoded, and no capture
-/// has this exact arithmetic.
+/// The per-pixel program for the path_blit shape, or the named refusal. Decodes 7 of 16 `capios` pb1 groups from
+/// named fields (`zero_move_word(4)`, `PRE1`, `sat_abs_group(5)`, `mul_varying_s_groups()`, `END`); refuses at the 4
+/// unseparated pieces (`g00` varying start, `g03` `dest=5` tile read, `g09..g11` `rgb * uniform`, `g12..g14` 3-target writes).
 pub fn encode(f: &Func, formats: &[&str]) -> Result<Vec<Vec<u32>>, Error> {
     match_path_blit(f, formats)?;
     known_groups()?;
+    let _ = zero_move_word(4)?;
+    let _ = sat_abs_group(5)?;
+    let _ = mul_varying_s_groups()?;
     Err(Error::Encode(
-        "R32F c2 path_blit: ALU groups after the read (abs/saturate of c2.x, varying colour * s, rgb * uniform, \
-         half packing before 80124c6a) not decoded; only the prologue, read word 802088ac, the writes and the end are"
+        "R32F c2 path_blit: decoded zero_move/sat_abs/varying*s ALU groups; unseparated groups remain \
+         (g00 varying start, g03 dest=5 tile read, g09..g11 rgb*uniform + half pack, g12..g14 3-target writes)"
             .into(),
     ))
 }
@@ -210,9 +264,34 @@ mod tests {
     #[test]
     fn read_word_rule() {
         assert_eq!(read_word().unwrap(), 0x802088ac);
-        // rf1: the same read, destination bits 12 and 8 both set (register 3): only bit 12/8 alone are decoded
-        assert_eq!(RF1_READ & !0x1100, 0x802088ac);
+        assert_eq!(tile_read_word(C2_OFFSET, 1, 3).unwrap(), RF1_READ);
         assert_eq!(tile_read_word(C2_OFFSET, 1, 1).unwrap(), 0x802098ac);
+        assert!(tile_read_word(C2_OFFSET, 1, 5).is_err());
+    }
+
+    #[test]
+    fn field_encoded_path_blit_groups() {
+        assert_eq!(zero_move_word(2).unwrap(), PRE0);
+        assert_eq!(zero_move_word(4).unwrap(), 0x8502_8e0f);
+        assert_eq!(&sat_abs_group(0).unwrap()[..], RF2[3]);
+        assert_eq!(sat_abs_group(3).unwrap(), [0x0426_cf2b, 0x0040_0808, 0x8000_0c40]);
+        assert_eq!(sat_abs_group(5).unwrap(), [0x0606_cf2b, 0x0040_0808, 0x8000_0c42]);
+        assert!(sat_abs_group(4).is_err());
+        assert!(sat_abs_group(6).is_err());
+        assert_eq!(mul_s_group(2, 0, false, false).unwrap(), RF2[5]);
+        assert_eq!(mul_s_group(3, 0, true, false).unwrap(), RF2[6]);
+        assert_eq!(mul_s_group(4, 1, false, false).unwrap(), RF2[7]);
+        assert!(mul_s_group(5, 1, true, false).is_err());
+        let vs = mul_varying_s_groups().unwrap();
+        assert_eq!(
+            vs,
+            vec![
+                vec![0x0400_8685, 0x8040_080c],
+                vec![0x0400_86c5, 0x0040_080c, 0x8000_0500],
+                vec![0x0400_9695, 0x8040_080c],
+                vec![0x0400_96d5, 0x0040_080c, 0x8000_0500],
+            ]
+        );
     }
 
     #[test]
@@ -235,7 +314,7 @@ mod tests {
         let f = path_blit();
         assert!(match_path_blit(&f, &FORMATS).is_ok());
         match encode(&f, &FORMATS) {
-            Err(Error::Encode(s)) => assert!(s.contains("ALU groups")),
+            Err(Error::Encode(s)) => assert!(s.contains("unseparated groups")),
             r => panic!("{r:?}"),
         }
     }

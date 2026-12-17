@@ -670,11 +670,12 @@ fn in_place_read_first_only() {
         .unwrap_err()
         .to_string()
         .contains("RGBA16Float"));
-    // words from the fields, as in the notes: R32F at offset 1, RGBA16F at 2 (2 words), destinations 1 and 2
+    // words from the fields, as in the notes: R32F at offset 1, RGBA16F at 2 (2 words), destinations 1-3
     assert_eq!(tile_read_word(1, 1, 0).unwrap(), 0x8020_88ac);
     assert_eq!(tile_read_word(1, 1, 1).unwrap(), 0x8020_98ac);
     assert_eq!(tile_read_word(1, 1, 2).unwrap(), 0x8020_89ac);
-    assert!(tile_read_word(1, 2, 0).is_err() && tile_read_word(0, 1, 3).is_err());
+    assert_eq!(tile_read_word(1, 1, 3).unwrap(), 0x8020_99ac);
+    assert!(tile_read_word(1, 2, 0).is_err() && tile_read_word(0, 1, 4).is_err());
     let e = select_fragment_prog(&g, FragTarget::RAWTRI)
         .unwrap_err()
         .to_string();
