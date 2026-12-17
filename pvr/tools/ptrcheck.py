@@ -83,7 +83,7 @@ def check(d):
         fa = PDS + w(0x8000000000 + (st << 2) + 16); start(fa, 'fragment PDS data (state word 4)')
         blk = [w(fa + 4 * i) or 0 for i in range(16)]
         for i in range(0, 12, 2):  # DOUTU sits on an even slot after the DOUTDs (0x10-byte block of up to 12 words)
-            if blk[i] >> 16 == 0x9 and blk[i] & 0xffff and blk[i + 1] < 0x100:
+            if blk[i] >> 16 == 0x9 and blk[i] & 0xffff and blk[i + 1] < 0x80:  # DOUTU hi 0 or 2; a DMA source hi word is 0x80 (a57a)
                 usc(blk[i], 'fragment PDS data DOUTU (per-draw program)')
     errs += spm_errs(w, extra_allocs) if strict_spm else []
     return errs
