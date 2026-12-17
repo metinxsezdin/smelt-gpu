@@ -94,7 +94,7 @@ fn run(
                 ubo: true,
                 ..Default::default()
             };
-            vertex::select_vertex(&f, &l).map(|_| ())
+            vertex::select_vertex(&f, &l).map(|p| format!(" outputs={}", p.outputs))
         }
         Stage::Fragment => {
             if !f.insts.iter().any(|i| {
@@ -106,14 +106,15 @@ fn run(
                     }
                 )
             }) {
-                isel::select_fragment(&f, isel::FragTarget::RAWTRI_GROWN).map(|_| ())
+                isel::select_fragment(&f, isel::FragTarget::RAWTRI_GROWN).map(|_| String::new())
             } else {
-                varying::select_pixel(&f).map(|_| ())
+                varying::select_pixel(&f).map(|_| String::new())
             }
         }
         _ => return Err((st, "not a vertex or fragment function".into())),
     };
-    res.map(|_| st.clone()).map_err(|e| (st, e.to_string()))
+    res.map(|x| format!("{st}{x}"))
+        .map_err(|e| (st, e.to_string()))
 }
 
 fn main() {

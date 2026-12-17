@@ -25,6 +25,7 @@ def category(stage, r):
     m = re.search(r'call to (air\.[\w.]+)', r)
     if m: return '%s: intrinsic %s' % (stage, re.sub(r'\.v\d+\w+$|\.[fi]\d+$', '', m.group(1)))
     rules = [
+        (r'varying .* components: only float4', 'varying narrower than float4'),
         (r'extractvalue from Val', 'struct member of a call result'),
         (r'residency', 'texture residency member'),
         (r'pointer that is not a buffer', 'local pointer (alloca/threadgroup)'),
@@ -104,6 +105,22 @@ def vertex_formats(run_dir):
     return out
 
 
+# what the command side can draw today (smelt-cmd passes.rs / draws.rs), checked after both functions compile
+DRAW_FORMATS = {'BGRA8Unorm', 'RGBA8Unorm'}
+VERTEX_HEADERS = {4, 5, 6, 8, 12}  # draws::vertex_header
+
+
+def draw_refusals(cols, vout):
+    r = []
+    for c in cols.split():
+        fmt = c.split(':', 1)[1]
+        if fmt.endswith('+blend'): r.append('draw: blending not measured'); fmt = fmt[:-6]
+        if fmt not in DRAW_FORMATS: r.append('draw: target format %s not measured' % fmt)
+    m = re.search(r'outputs=(\d+)', vout or '')
+    if m and int(m.group(1)) not in VERTEX_HEADERS: r.append('draw: %s vertex outputs (no vertex header)' % m.group(1))
+    return sorted(set(r))
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('run_dir'); ap.add_argument('--since-frame', type=int, default=1245)
     ap.add_argument('--raw', action='store_true'); a = ap.parse_args()
@@ -118,7 +135,7 @@ def main():
             cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
             env = dict(os.environ, CENSUS_VFMT=fm)
             out = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=env).stdout.strip()
-            if out.startswith('ACCEPT'): cache[(spec, fm)] = (True, None, '')
+            if out.startswith('ACCEPT'): cache[(spec, fm)] = (True, None, out)
             else:
                 parts = out.split(' ', 2) + ['', '']
                 cats = sorted({category(stage, x) for x in parts[2].split(' ;; ')}, key=lambda c: parts[2].find(c))
@@ -126,9 +143,13 @@ def main():
         return cache[(spec, fm)]
 
     total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []
+    compiled = 0
     for (v, f, cols), n in uses.items():
         rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), '')), one(f, 'fragment')
         reasons = [c for x in (rv, rf) if not x[0] for c in x[1]]
+        if not reasons:
+            compiled += n
+            reasons = draw_refusals(cols, rv[2])
         per.append((n, reasons))
         if not reasons: acc += n
         else: first[reasons[0]] += n
@@ -138,7 +159,8 @@ def main():
         return
     w = print
     w('binds counted: %d over %d specialised pipeline states (%d binds with an unresolved pipeline not counted)' % (total, len(uses), sum(unresolved.values())))
-    w('accepted (both functions): %d binds = %.1f %%, %d of %d pipeline states\n' % (acc, 100.0 * acc / total, sum(1 for n, r in per if not r), len(per)))
+    w('compiles (both functions): %d binds = %.1f %%' % (compiled, 100.0 * compiled / total))
+    w('drawable today (compiles, and target formats, blending and vertex output count measured): %d binds = %.1f %%, %d of %d pipeline states\n' % (acc, 100.0 * acc / total, sum(1 for n, r in per if not r), len(per)))
     w('| refusal category | binds (first refusal) | % | binds (any refusal) | % |'); w('|---|---|---|---|---|')
     for k, n in allr.most_common():
         w('| %s | %d | %.1f | %d | %.1f |' % (k, first[k], 100.0 * first[k] / total, n, 100.0 * n / total))
