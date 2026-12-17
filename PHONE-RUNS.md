@@ -212,3 +212,8 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
     prediction `ff9a4c77` frozen before the run, sha256 `507a8faa…`): WRONG PICTURE (exit 2), 896 ok / 128 bad. The 128 bad pixels (the half-alpha
     texel's footprint, e.g. x=15..16 y=9..10) read `807a4c77` = the unblended value: the write word alone does not blend. Likely missing:
     the draw-state blend word (`B_premul_32` has ISPA `022e0f00` at `0x800037d128`). PHONE-STOP put back.
+- 2026-12-18 00:07, under the user's yes for `pm2` (`$B/ios3pm/pm2`). iOS 0, no fault, TA 15 us, 3D 9 us, clean-up 0 errors.
+  - pm2 = pm1 + one change: draw-state ISPA at `0x8000397128` `002e0f00` -> `022e0f00` (bit 25 = blend, as in `B_premul_32` and `draws.rs`
+    HEADER_PIPE_BLEND). **PASS** 1024/1024 (inside 128), same frozen prediction `ff9a4c77` tol 2. Our compiled premultiplied-over write
+    (`isel::premul_over`, `f4b22c6a`) blends on hardware once ISPA bit 25 is set. Still vendor's: vertex program, pass/PDS words, texture state.
+    Next: the 3-target iOS layout (c1 RGBA16F, c2 R32F memoryless) with this draw. PHONE-STOP put back.
