@@ -1,0 +1,15 @@
+ci40 rules frozen after the fit part (29/29 PASS), before the blind part. Each blind run is scored once with the check named.
+Shared PDS (U): S0.. = 4-word record per UBO {addr lo, addr hi, size, 0} by binding, DMA'd from 0x8000020c00 (4n-1 words, dst S0);
+  then per buffer one DMA of the used range, src = base + first used byte offset, ctrl = 1<<28 | dst<<13 | words (last<<31).
+  xu_soy: a DMA with src 00371044 and ctrl 10006001.
+  xu_two48: a DMA with src 00372038 (so.zw at 48+8) of 2 words, a DMA with src 00371040 of 1 word, records DMA 90000007.
+Integer groups (I), checks on the first ALU group of the program:
+  shl k = mul 2^k (i_shl1 == i_mul2); shift amount 1/2/3: bit 13 = 1, bit 29 = 2, and for 3 word 1 low byte 58 -> d0.
+  xi_shl3 = 2089a278 2fb408d0 9a209640 (shl1 with the shr1 -> shr3 change).
+  xi_shr4: (w0 & 0xdfffdfff) == 00898278 and w1 byte 2 == b5 (the shr5 form, bit 48 set).
+  xi_mul7: 3 words, last word 840c4a98 (the mul5 literal form).
+  xi_add3: w0 low byte f0 or b0, w1 >> 16 in {81b0, 81b1} (add-immediate family).
+  xi_and3: w0 low byte 78, w1 >> 24 in {a5, 25} (and family).
+  xi_xor9: w0 low 16 bits 9278, w2 == 9a009440 (xor family).
+  xi_addz: 4 words, w2 == 040c0898 (add of two registers, as i_addv).
+  xi_bfe2: a 4-word group with w2 == 1a018340 (bitfieldExtract family, as i_bfe).
