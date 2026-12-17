@@ -2,6 +2,7 @@
 """Vertex ALU temps, varying iteration and the #4 fragment: rules from batch cap7 (pvr/TARGET4-NOTES.md).
 
   valu.py dump DIR...                    vertex program groups (+ decode) and fragment per-pixel program of every capture
+  valu.py abank CAP7                     A-slot source rules S1/K1 on hand-labelled cap7 groups (TARGET4-NOTES section 6)
   valu.py check CAP7 [OLD_DIR...]        score the rules: fit runs and held-out runs (spec.json `held`) of cap7 apart,
                                          OLD_DIR (cap3/vert, cap4/out, cap5/out, cap2/frag) = captures made before the
                                          rules, i.e. held out. Prints counts only. Exit 1 if a rule misses.
@@ -20,6 +21,11 @@ Rules (bit n of a group = bit n%32 of word n/32):
                   (0..3 for one vec4), A field (6, 12, 20) = the uniform (shared register, DMA'd component) or constant.
   D1 [fit]        move-form varying: DOUTI pair `030c0202 80000000` (dest 0, 4D, perspective bit 16 = 0, no W issue)
                   for noperspective; `03000000 00000000` (W) + `030d0202 80400000` (perspective 1) for smooth.
+  S1 [fit cap7]   A field (6, 12, 20) of a vertex float group whose A operand is a shared register (a DMA'd literal)
+                  = that register number (k08 -> k30: -1.5 moves S2 -> S6 and only bit 20 of G1 changes).
+  K1 [fit cap7]   A operand from the constant table: index = A field + 8 x bit 29; the fragment indices hold for
+                  0.75 (13), 0.25 (6), 0.5 (2), 2.0 (0). 3.0 -> 11, -1.0 -> 10, 1.5 -> 1 (with bit 19) are single
+                  observations; what tells 1.5 (1) from the fragment's 1.0 (1) is not decoded.
 """
 import glob, json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -70,6 +76,29 @@ T2_LABEL = {'k01_c2': [0, 1], 'k02_c2y': [0, 1], 'k03_c4': [0, 1, 1], 'k04_fma':
             'k06_dot4': [0, 1, 0, 1], 'k07_dot3': [0, 1, 0, 1], 'k10_prec': [0, 1, 1], 'k11_neg': [0, 1, 1],
             'k08_mat': [0, 1, 0, 1, 0, 1, 0, 1], 'k09_matT': [0, 1, 0, 1, 0, 1, 0, 1],
             'k12_cse': [0, 0, 1, 1, 1, 0, 0], 'k13_ind': [0, 1, 1, 0, 1, 1, 0, 0]}
+
+
+# A-slot labels: (run, ALU group index) -> ('S', register) or ('K', value). Written from the GLSL, the shared-literal
+# DMA map (vtxout.capture) and the group order; not from the A field.
+A_LABEL = {('k03_c4', 2): ('S', 2), ('k04_fma', 2): ('S', 2), ('k10_prec', 2): ('S', 2), ('k13_ind', 1): ('S', 2),
+           ('k13_ind', 4): ('S', 3), ('k08_mat', 1): ('S', 2), ('k08_mat', 5): ('S', 3), ('k30_t4', 1): ('S', 6),
+           ('k30_t4', 5): ('S', 2), ('k31_t4a', 1): ('S', 2), ('k31_t4a', 5): ('S', 3),
+           ('k08_mat', 4): ('K', 0.25), ('k08_mat', 6): ('K', 0.5), ('k08_mat', 7): ('K', 0.75), ('k05_tab', 0): ('K', 2.0),
+           ('k30_t4', 4): ('K', 0.25), ('k30_t4', 6): ('K', 0.5), ('k30_t4', 7): ('K', 0.75)}
+FRAG_TABLE = {2.0: 0, 1.0: 1, 0.5: 2, 0.25: 6, 0.3: 8, 0.125: 9, 0.75: 13}
+
+
+def abank(a):
+    sc = {'S1': [0, 0], 'K1': [0, 0]}
+    for (n, i), (k, v) in sorted(A_LABEL.items()):
+        alu = [ws for ws in vprog(os.path.join(a[0], 'out', n + '.va.ta3d')) if not is_out(ws) and ws != [0x8000031c]]
+        ws = alu[i]; A = g(ws, (6, 12, 20))
+        if k == 'S': ok = A == v; r = 'S1'
+        else: ok = A + 8 * (ws[0] >> 29 & 1) == FRAG_TABLE[v]; r = 'K1'
+        sc[r][0] += ok; sc[r][1] += 1
+        if not ok: print('MISS', r, n, i, k, v, ' '.join('%08x' % w for w in ws))
+    for r, (o, t) in sc.items(): print('%s %s fit %d of %d' % (r, 'A = shared register     ' if r == 'S1' else 'A + 8*b29 = frag index  ', o, t))
+    return 0 if all(o == t for o, t in sc.values()) else 1
 
 
 def check(a):
@@ -134,5 +163,5 @@ def dump(a):
 
 if __name__ == '__main__':
     a = sys.argv[1:]
-    if not a or a[0] not in ('dump', 'check'): print(__doc__); sys.exit(2)
-    sys.exit(check(a[1:]) if a[0] == 'check' else dump(a[1:]) or 0)
+    if not a or a[0] not in ('dump', 'check', 'abank'): print(__doc__); sys.exit(2)
+    sys.exit({'check': check, 'abank': abank, 'dump': lambda x: dump(x) or 0}[a[0]](a[1:]))

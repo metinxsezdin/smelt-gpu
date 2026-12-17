@@ -76,3 +76,47 @@ P10 R; P11 R for the fragment (k30 = k25 word for word), P for the vertex (liter
 4. A real half4 attribute (R16G16B16A16_SFLOAT fetch): captri has no such vertex format; not captured.
 5. The other bits of the iteration start word (component count / destination; b28 two varyings `a091120c`) and the extra
    PDS DOUT of the f16 case.
+
+## 6. Existing captures mined again, batch cap8 prepared (2026-12-17; NOT run: PHONE-STOP present)
+Phone: `/Users/ecemnurerdem/idroid-build/PHONE-STOP` was created at 05:42 by another agent (platexec a3_phone_tri, 3D
+fence 6.1 ms). The standing approval says start no run while it exists, so no cap8 run was started and the lock was not
+taken. Nothing below comes from new captures.
+
+### 6.1 How far cap2-cap5, cap7 and fragcap get [fit, `valu.py abank SP/cap7`]
+- Coverage, vertex float groups with known operands (cap7 T/P runs, cap3 v05/v14/v20/v26/v29/v30, cap5 o14): **S
+  registers and table constants are only ever seen in slot A; B is always an attribute register (R2/R3) or, in the
+  dot/matrix groups, the second factor; C is an attribute register or a temp (bit 36).** No S or constant in B or C, no
+  temp in A or B, no R above R5, no S above S6. cap2/cap4/fragcap vertex programs are the vb=0 base program (index
+  arithmetic, not float). So the bank of B and C cannot be read from what exists.
+- **S1 [fit, 11 of 11 groups, 5 runs]**: when A reads a shared register (a DMA'd literal), the A field (6, 12, 20) is
+  the register number. Minimal pair k08 -> k30 G1: -1.5 moves S2 -> S6 and the word changes in bit 20 only.
+- **K1 [fit, 7 of 7 groups]**: an A operand from the constant table has index = A field + 8 x **bit 29**; the fragment
+  indices hold for 0.75 (13), 0.25 (6), 0.5 (2), 2.0 (0). Single observations: 3.0 -> 11 (k04/k08), -1.0 -> 10 (k05),
+  1.5 -> 1 with bit 19 (k08 G3, k13 G3) although the fragment table has 1.0 at 1: one more bit (19, 28 or 46 are the
+  candidates that move with the constant) separates the two pages. Not decoded.
+- Candidate only [guess, one pair]: bit 11 = A is an attribute register (k03 G1 `04043f6b` A = R3 vs k13 G4 `0404376b`
+  A = S3, same op and C). Two groups with identical operand labels (k04 G2 `0480362b`, k13 G1 `0404372b`, both T + S2)
+  differ in bits 8, 18, 23: those depend on something other than the sources (destination or scheduling), so the
+  1/2/3-word rule cannot be read off the operands yet; every 3-word group has word 2 bits 74, 95 and one of 65/67/68/69,
+  and those move between k08 and k30/k31 with no source change (advisor's point: word 2 is not a source field of its group).
+
+### 6.2 Batch cap8 (prepared; run it when PHONE-STOP is cleared)
+`sh/gencap8.py SP/cap8` (60 runs: 45 fit in SP/cap8, 15 blind in SP/cap8/blind, own CAPDIR so no glob reads them),
+captri from `pvr/captri3.c` = captri2 + `vpush=1` (24-float vertex push block UV, fragment colour at 96), `a2=1|2` (second
+vec4 attribute Q2 in f32 or f16), `vhalf=1` (R16G16B16A16_SFLOAT position). Every arithmetic result goes through a smooth
+vec4 varying the fragment copies, so the picture checks all four values (inputs are equal at every vertex: pos.z, pos.w,
+Q2, UV, literals; all dyadic). Families: B one op per component with operand kinds R/S/K/L/T for mul, add, fma (12 + 12 +
+16 combinations); N sub/negated fma; X 3-4 live temps; C constant scan (20 values + 4 negatives); M uniform mat4 * q,
+q * mat4, literal mat4 with 16 non-table values; H half4 position, half4 attribute -> noperspective mediump varying (the #4
+pipeline) with its f32 pair, half attribute in f32 arithmetic; F k25 variants (c.y, c.z, vec4 c, table and non-table
+constant, v*v, swizzle, sub, fma, smooth); W two varyings f16/f32, float2 + half4 (#15 shape), vec2; Z cap7 k30 again
+(must equal cap7 word for word). Blind: new combinations of the same factors (mul/add/fma/mix/neg, a scan, affine
+`u.m * q + u.b`, temps, f16 c.w / swizzle+table / smooth c.y, half attribute * c.y, two varyings exchanged).
+Predictions `SP/cap8/pred.txt` (sha256 cc17f9c0...cf00e) written before any run. `runcap.py --list`: 0 problems both dirs.
+
+### 6.3 Still blocking #4 (unchanged from section 5, except as noted)
+1. Bank bits of B and C and the form (1/2/3 words): needs cap8 B/N/X. S in A and table constants in A: S1/K1 above.
+2. Constant table: 0.75/0.25/0.5/2.0 in A as in the fragment, 3.0/-1.0/1.5 single samples; the rest needs cap8 C.
+3-5. Packed f16 fragment groups, half4 attribute, start-word / extra DOUT: cap8 F/H/W, not run.
+A matrix transform therefore still cannot be encoded from rules: S in A is decoded, an attribute in B is the usual case,
+but the temp/chain encoding of the accumulate (C = T, bits 8/18/23 and the word-2 one-hot) is not.
