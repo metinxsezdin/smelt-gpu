@@ -347,7 +347,7 @@ impl Desc {
 
     /// USC +0xc for a linear target, and whether this size is covered. Rule [fit: cap12 (9 linear sizes, 64x64 to
     /// 1080x2410) + s08 + s13, all 11 right]: 0x80004400 | rev4(k & 15) << 3, k = pages of the image - 1. Meaning
-    /// unknown. Covered: the padded sizes of `size::USC_LINEAR_08` (cap12 + cap16).
+    /// unknown. Covered: the exact sizes of `size::USC_LINEAR_08` (cap12 + cap16).
     pub fn usc_linear_c(&self) -> (u32, bool) {
         let (w, h) = (self.width() as u64, self.height() as u64);
         let k = (page(w * 4 * h) / 0x1000 - 1) as u32;
@@ -355,7 +355,7 @@ impl Desc {
         (c, crate::size::linear_usc(w as u32, h as u32).is_some())
     }
 
-    /// Linear USC +0/+4/+8 (crate::size), None for a padded size never measured.
+    /// Linear USC +0/+4/+8 (crate::size), None for a size never captured.
     pub fn usc_linear_words(&self) -> Option<[u32; 3]> {
         crate::size::linear_usc(self.width(), self.height())
     }
@@ -383,7 +383,7 @@ impl Desc {
                 return Err(Error::Unmeasured(format!("USC words for {} tiles of 32x32 ({w}x{h})", tx * ty)));
             }
             if self.target.linear() && self.usc_linear_words().is_none() {
-                return Err(Error::Unmeasured(format!("USC words of a linear {w}x{h} target (padded size not measured)")));
+                return Err(Error::Unmeasured(format!("USC words of a linear {w}x{h} target (size not captured)")));
             }
             if self.target.fbc() && !self.fbc_nibble().1 {
                 return Err(Error::Unmeasured(format!("FBC entry of a {w}x{h} target")));

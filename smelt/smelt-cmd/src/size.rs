@@ -4,7 +4,7 @@
 //!
 //! Measured on linear targets [fit: cap12 9 sizes + cap16 12 sizes + s08 s13; all 18 captures word for word]:
 //! - the allocations after the constants (`ta_buf_size`, `extra_size`), which move the TDM stream;
-//! - the linear USC words 0xe000249400 +0/+4/+8 (`linear_usc`), by padded size.
+//! - the linear USC words 0xe000249400 +0/+4/+8 (`linear_usc`), by exact size.
 
 fn page(n: u64) -> u64 {
     (n + 0xfff) & !0xfff
@@ -20,12 +20,13 @@ pub fn tiles(w: u32, h: u32) -> u32 {
     w.div_ceil(32) * h.div_ceil(32)
 }
 
-/// Bytes of the buffer (flags 0x0500000000000103) the vendor allocates right after the constants when 8 * tiles >
-/// 0xf00; TA +0x10 and 3D +0x90 then point to its start instead of 0x8000122100. 0 = none [fit cap16: present at
-/// 512 tiles and more, absent at 256 and fewer].
+/// Bytes of the buffer (flags 0x0500000000000103) the vendor allocates right after the constants: page(8 * n) when
+/// 8 * n > 0xf00, n = tiles with each axis rounded up to a multiple of 4; TA +0x10 and 3D +0x90 then point to its
+/// start instead of 0x8000122100. 0 = none. [fit cap16; the rounding to 4 was read from the blind runs (exact tile
+/// counts were one page short at 1080x1920, 2400x1080, 1440x3120): post-hoc, fits all 24 cap12/cap16 runs.]
 pub fn ta_buf_size(w: u32, h: u32) -> u64 {
-    let t = tiles(w, h) as u64;
-    if 8 * t > 0xf00 { page(8 * t) } else { 0 }
+    let n = (w.div_ceil(32).next_multiple_of(4) * h.div_ceil(32).next_multiple_of(4)) as u64;
+    if 8 * n > 0xf00 { page(8 * n) } else { 0 }
 }
 
 /// Bytes of the unreferenced 0x80000333 buffer after the ta buffer: page(m * m / 64) for m = max(Wp, Hp) >= 256,
@@ -36,22 +37,27 @@ pub fn extra_size(w: u32, h: u32) -> u64 {
     if m >= 256 { page(m * m / 64) } else { 0 }
 }
 
-/// Linear USC +0 and +8 by padded size [meas cap12, cap16, s08, s13]. Meaning unknown: no rule, a table.
-pub const USC_LINEAR_08: [((u32, u32), (u32, u32)); 19] = [
-    ((32, 32), (0x0000_019c, 0x6520_019c)), ((64, 32), (0x0000_019c, 0x6520_019c)), ((32, 64), (0x0000_019c, 0x6520_019c)),
-    ((64, 64), (0x0000_019c, 0x6520_019c)), ((128, 64), (0x0000_019c, 0x6520_019c)), ((64, 128), (0x0000_019c, 0x6520_019c)),
-    ((256, 32), (0x0000_019c, 0x6520_019c)), ((32, 256), (0x0000_019c, 0x6520_019c)),
-    ((128, 128), (0x4000_019c, 0x6520_019c)), ((256, 128), (0x2000_019c, 0x0128_019c)), ((256, 256), (0x0400_019c, 0x2128_019c)),
-    ((512, 256), (0x0008_019c, 0x2528_019c)), ((512, 512), (0x0020_019c, 0x2480_019c)), ((1024, 512), (0x0100_019c, 0x24a0_019c)),
-    ((1024, 1024), (0x0080_019c, 0x25a0_019c)), ((2048, 1024), (0x0040_019c, 0x2560_019c)), ((1024, 2048), (0x0040_019c, 0x6588_019c)),
-    ((2048, 2048), (0x0010_019c, 0x2530_019c)), ((2048, 4096), (0x0800_019c, 0x44e0_019c)),
+/// Linear USC +0 and +8 by exact size [meas: s08, s13, cap12, cap16 fit and blind]. Meaning unknown; no rule:
+/// +8 differs between sizes of the same padded size (blind cap16: 6 of 6 wrong when keyed by padded size), so
+/// only sizes captured exactly are accepted.
+pub const USC_LINEAR_08: [((u32, u32), (u32, u32)); 29] = [
+    ((32, 32), (0x0000_019c, 0x6520_019c)), ((100, 36), (0x0000_019c, 0x6520_019c)),
+    ((64, 64), (0x0000_019c, 0x6520_019c)), ((128, 128), (0x4000_019c, 0x6520_019c)), ((256, 32), (0x0000_019c, 0x6520_019c)),
+    ((32, 256), (0x0000_019c, 0x6520_019c)), ((96, 48), (0x0000_019c, 0x6520_019c)), ((64, 32), (0x0000_019c, 0x6520_019c)),
+    ((1080, 2410), (0x0800_019c, 0x44e0_019c)), ((200, 120), (0x2000_019c, 0x0128_019c)), ((48, 80), (0x0000_019c, 0x6520_019c)),
+    ((1024, 1024), (0x0080_019c, 0x25a0_019c)), ((1024, 512), (0x0100_019c, 0x24a0_019c)), ((160, 32), (0x0000_019c, 0x6520_019c)),
+    ((192, 32), (0x0000_019c, 0x6520_019c)), ((2048, 2048), (0x0010_019c, 0x2530_019c)), ((2048, 1024), (0x0040_019c, 0x2560_019c)),
+    ((224, 32), (0x0000_019c, 0x6520_019c)), ((256, 256), (0x0400_019c, 0x2128_019c)), ((32, 192), (0x0000_019c, 0x6520_019c)),
+    ((512, 512), (0x0020_019c, 0x2480_019c)), ((512, 256), (0x0008_019c, 0x2528_019c)), ((720, 1280), (0x0040_019c, 0x6588_019c)),
+    ((1024, 768), (0x0080_019c, 0x2580_019c)), ((1080, 1920), (0x0010_019c, 0x4560_019c)), ((1440, 3120), (0x0800_019c, 0x4098_019c)),
+    ((2400, 1080), (0x0800_019c, 0x44e0_019c)), ((300, 300), (0x0020_019c, 0x0528_019c)), ((640, 480), (0x0100_019c, 0x4088_019c)),
 ];
 
-/// Linear USC +0, +4, +8, or None when the padded size was never measured. +4 = 0x80000400 | 0x40 >> L for L =
-/// log2(Wp * Hp / 1024) <= 3, else 0x80000400 [fit: all 18].
+/// Linear USC +0, +4, +8, or None when this exact size was never captured. +4 = 0x80000400 | 0x40 >> L for
+/// L = log2(Wp * Hp / 1024) <= 3, else 0x80000400 [fit: all 24, blind 6/6].
 pub fn linear_usc(w: u32, h: u32) -> Option<[u32; 3]> {
+    let &(_, (a, c)) = USC_LINEAR_08.iter().find(|(k, _)| *k == (w, h))?;
     let p = padded(w, h);
-    let &(_, (a, c)) = USC_LINEAR_08.iter().find(|(k, _)| *k == p)?;
     let l = (p.0 as u64 * p.1 as u64 / 1024).ilog2();
     Some([a, 0x8000_0400 | if l <= 3 { 0x40 >> l } else { 0 }, c])
 }
@@ -71,5 +77,7 @@ mod tests {
         assert_eq!(linear_usc(64, 64), Some([0x0000_019c, 0x8000_0410, 0x6520_019c]));
         assert_eq!(linear_usc(1080, 2410), Some([0x0800_019c, 0x8000_0400, 0x44e0_019c]));
         assert_eq!(linear_usc(4096, 4096), None);
+        assert_eq!(linear_usc(1000, 2410), None); // same padded size as 1080x2410, not captured
+        assert_eq!(ta_buf_size(1080, 1920), 0x5000);
     }
 }

@@ -135,7 +135,7 @@ fn targets_against_the_16_runs() {
     assert!(bad.is_empty(), "{} wrong words with the full rules", bad.len());
 }
 
-/// Linear targets of cap12 and cap16 (TARGET-NOTES 7, 8): the rules in `smelt_cmd::size` against all 18 captures
+/// Linear targets of cap12 and cap16 (TARGET-NOTES 7, 8): the rules in `smelt_cmd::size` against all 24 captures
 /// word for word. Needs $SMELT_CMD_DATA with `sz32/`, `cap12/out/` and `cap16/out/`; skipped otherwise.
 #[test]
 fn linear_sizes_against_cap12_and_cap16() {
@@ -144,12 +144,15 @@ fn linear_sizes_against_cap12_and_cap16() {
         return;
     };
     let sz32 = Snapshot::load_tri(&d.join("sz32")).expect("sz32");
-    let runs: [(&str, &str, u32, u32); 18] = [
+    let runs: [(&str, &str, u32, u32); 24] = [
         ("cap16", "f160x32", 160, 32), ("cap16", "f192x32", 192, 32), ("cap16", "f32x192", 32, 192), ("cap16", "f224x32", 224, 32),
         ("cap16", "f256", 256, 256), ("cap16", "f512x256", 512, 256), ("cap16", "f512", 512, 512), ("cap16", "f1024x512", 1024, 512),
         ("cap16", "f1024", 1024, 1024), ("cap16", "f2048x1024", 2048, 1024), ("cap16", "f2048", 2048, 2048),
         ("cap16", "f720x1280", 720, 1280), ("cap12", "lscr", 1080, 2410), ("cap12", "h_200x120", 200, 120),
         ("cap12", "h_48x80", 48, 80), ("cap12", "l96x48", 96, 48), ("cap12", "l128", 128, 128), ("cap12", "lwide", 256, 32),
+        // Blind (cap16/blind; the frozen rules got +8 wrong in all 6 and the ta buffer one page short in 3).
+        ("cap16/blind", "b1080x1920", 1080, 1920), ("cap16/blind", "b640x480", 640, 480), ("cap16/blind", "b300x300", 300, 300),
+        ("cap16/blind", "b1024x768", 1024, 768), ("cap16/blind", "b2400x1080", 2400, 1080), ("cap16/blind", "b1440x3120", 1440, 3120),
     ];
     let mut bad = Vec::new();
     for (cap, run, w, h) in runs {

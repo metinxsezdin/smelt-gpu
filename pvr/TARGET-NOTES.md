@@ -301,12 +301,23 @@ smelt-cmd/tests/targets.rs `linear_sizes_against_cap12_and_cap16`). Code: smelt/
 place for size rules (pass end-of-tile words by tile count, cap19, belong there too).
 
 - After the constants (consts + 0x20000), in order: the ta buffer, the extra buffer, the TDM stream.
-- ta buffer: flags 0x0500000000000103, page(8 * tiles), present when 8 * tiles > 0xf00 (512+ tiles yes, 256 no).
+- ta buffer: flags 0x0500000000000103, page(8 * n), present when 8 * n > 0xf00; n = tiles, each axis rounded up to 4
+  (the rounding added after the blind runs).
   TA +0x10 and 3D +0x90 then point to its start instead of 0x8000122100.
 - Extra buffer: flags 0x80000333, unreferenced, page(m * m / 64) for m = max(Wp, Hp) >= 256 (s06 has it too).
-- Linear USC 0xe000249400 +0/+8: a table by padded size (19 sizes, no rule). +4 = 0x80000400 | 0x40 >> L for
+- Linear USC 0xe000249400 +0/+8: a table (no rule; by padded size before the blind runs, by exact size now). +4 = 0x80000400 | 0x40 >> L for
   L = log2(Wp * Hp / 1024) <= 3, else 0x80000400 (this is the "+4 at 6 tiles" case: 96x48 pads to 128x64, L = 3).
-- Blind batch (6 sizes, SP/cap16/blind) not run yet: PHONE-STOP. iOS layer sizes: none in M0-NOTES.
+- Blind batch (18:28, 6 sizes 1080x1920 640x480 300x300 1024x768 2400x1080 1440x3120, all pictures PASS), scored
+  once with the frozen rules (sha256 c6d7c48c): 0 of 6 fully right.
+  - USC +8 wrong in 6 of 6: it is NOT a function of the padded size (1080x2410 0x44e0019c, 1440x3120 0x4098019c,
+    both 2048x4096). +0, +4 and +0xc right in every blind run where the size was in the table. 2400x1080 (padded
+    4096x2048) was not in the table: +0 wrong.
+  - TDM stream (TDM +0x18, PDS da0003f000 +0x80) one page short at 1080x1920, 2400x1080, 1440x3120: the ta buffer
+    uses tiles with each axis rounded up to a multiple of 4 (34x60 -> 36x60 = 0x5000). Read from the blind runs,
+    so post-hoc; it fits all 24 runs.
+  - Consequence: smelt_cmd::size keys USC +0/+8 by EXACT size; only the 29 captured linear sizes are accepted
+    (1080x2410 and the 6 blind ones included). All 24 cap12/cap16 runs rebuilt word for word after the change.
+- iOS layer sizes: none in M0-NOTES.
 - Vendor fence timing (first poll after the 130.10 kick already signalled in all 21 cap12/cap16 runs): upper bound
   on GPU time after the kick call returned 1.7-2.5 ms for every size, 2048x2048 and 1080x2410 included
   (1080x2410: kick call 3.25 ms, signalled by 5.75 ms).

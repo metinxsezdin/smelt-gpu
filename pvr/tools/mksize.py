@@ -39,13 +39,8 @@ USC_LINEAR_C = {(32, 32): 0x80004400, (100, 36): 0x80004460}
 HELD_LINEAR = {(100, 36)}
 # Linear USC +0/+8 by padded size (Wp, Hp) [meas cap12, cap16; table only, frozen before the blind runs]; +4 is
 # 0x80000400 | (0x40 >> log2(Wp*Hp/1024)) (0 from 16 units on); +c the rule below. Optimal/FBC keeps USC_TILES.
-USC_LINEAR_08 = {(32, 32): (0x0000019c, 0x6520019c), (64, 32): (0x0000019c, 0x6520019c), (32, 64): (0x0000019c, 0x6520019c),
-                 (64, 64): (0x0000019c, 0x6520019c), (128, 64): (0x0000019c, 0x6520019c), (64, 128): (0x0000019c, 0x6520019c),
-                 (256, 32): (0x0000019c, 0x6520019c), (32, 256): (0x0000019c, 0x6520019c), (128, 128): (0x4000019c, 0x6520019c),
-                 (256, 128): (0x2000019c, 0x0128019c), (256, 256): (0x0400019c, 0x2128019c), (512, 256): (0x0008019c, 0x2528019c),
-                 (512, 512): (0x0020019c, 0x2480019c), (1024, 512): (0x0100019c, 0x24a0019c), (1024, 1024): (0x0080019c, 0x25a0019c),
-                 (2048, 1024): (0x0040019c, 0x2560019c), (1024, 2048): (0x0040019c, 0x6588019c), (2048, 2048): (0x0010019c, 0x2530019c),
-                 (2048, 4096): (0x0800019c, 0x44e0019c)}
+# Linear USC +0/+8 by EXACT size [meas s08 s13 cap12 cap16 fit+blind]; +8 is not a function of the padded size.
+USC_LINEAR_08 = {(32, 32): (0x0000019c, 0x6520019c), (100, 36): (0x0000019c, 0x6520019c), (64, 64): (0x0000019c, 0x6520019c), (128, 128): (0x4000019c, 0x6520019c), (256, 32): (0x0000019c, 0x6520019c), (32, 256): (0x0000019c, 0x6520019c), (96, 48): (0x0000019c, 0x6520019c), (64, 32): (0x0000019c, 0x6520019c), (1080, 2410): (0x0800019c, 0x44e0019c), (200, 120): (0x2000019c, 0x0128019c), (48, 80): (0x0000019c, 0x6520019c), (1024, 1024): (0x0080019c, 0x25a0019c), (1024, 512): (0x0100019c, 0x24a0019c), (160, 32): (0x0000019c, 0x6520019c), (192, 32): (0x0000019c, 0x6520019c), (2048, 2048): (0x0010019c, 0x2530019c), (2048, 1024): (0x0040019c, 0x2560019c), (224, 32): (0x0000019c, 0x6520019c), (256, 256): (0x0400019c, 0x2128019c), (32, 192): (0x0000019c, 0x6520019c), (512, 512): (0x0020019c, 0x2480019c), (512, 256): (0x0008019c, 0x2528019c), (720, 1280): (0x0040019c, 0x6588019c), (1024, 768): (0x0080019c, 0x2580019c), (1080, 1920): (0x0010019c, 0x4560019c), (1440, 3120): (0x0800019c, 0x4098019c), (2400, 1080): (0x0800019c, 0x44e0019c), (300, 300): (0x0020019c, 0x0528019c), (640, 480): (0x0100019c, 0x4088019c)}
 K84, K84_FIT = 10.92820011, 10.928199958801269   # 3D +0x84/+0x88 = f32(K * n) [fit]; K84_FIT without s13
 
 
@@ -76,7 +71,8 @@ def layout(W, H, linear, fbc=True, fitonly=False):
     # max(Wp, Hp) >= 256 a 0x80000333 buffer of page(max(Wp, Hp)^2 / 64), unreferenced (s06's "extra page").
     t = ((W + 31) // 32) * ((H + 31) // 32)
     m = max(Wp, Hp)
-    a['ta'] = page(8 * t) if 8 * t > 0xf00 else 0
+    n = -(-((W + 31) // 32) // 4) * 4 * (-(-((H + 31) // 32) // 4) * 4)   # [after blind: axes rounded up to 4]
+    a['ta'] = page(8 * n) if 8 * n > 0xf00 else 0
     a['extra'] = page(m * m // 64) if m >= 256 else 0
     if fitonly: a['ta'] = a['extra'] = 0
     a['tabuf'] = a['const'] + 0x20000
@@ -181,14 +177,14 @@ def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, 
     else:
         n = max(x for x in tab if x <= t) if t >= 1 else 1
         words = list(tab[n])
-        if not (linear and (p2(W), p2(H)) in USC_LINEAR_08): warn('warning: USC words for %d tiles unknown; those of %d tiles used [guess]' % (t, n))
+        if not (linear and (W, H) in USC_LINEAR_08): warn('warning: USC words for %d tiles unknown; those of %d tiles used [guess]' % (t, n))
     if not fbc_on and not linear: words[3] = words[3] & ~0xff   # s10, s11: +c low byte 0 [meas, 32x32 only]
-    if linear and (p2(W), p2(H)) in USC_LINEAR_08:
-        u8 = USC_LINEAR_08[(p2(W), p2(H))]; L = (p2(W) * p2(H) // 1024).bit_length() - 1
+    if linear and (W, H) in USC_LINEAR_08:
+        u8 = USC_LINEAR_08[(W, H)]; L = (p2(W) * p2(H) // 1024).bit_length() - 1
         words[0], words[2] = u8
         words[1] = 0x80000400 | (0x40 >> L if L <= 3 else 0)
     elif linear:
-        warn('warning: linear USC +0/+4/+8 for padded %dx%d unknown [guess]' % (p2(W), p2(H)))
+        warn('warning: linear USC +0/+8 for %dx%d not captured [guess]' % (W, H))
     if linear:
         # [fit cap12, 11 sizes incl. s08 s13]: low byte = bit-reversed (k & 15) << 3, k = pages of the image - 1
         # (= the SPM buffer's page offset from 0x8000370000). Meaning unknown; bits of k above 3 never show.
