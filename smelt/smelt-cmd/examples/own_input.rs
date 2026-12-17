@@ -105,9 +105,50 @@ fn write(s: &Snapshot, out: &Path) -> Result<(), String> {
     std::fs::write(out.join("tri_va.bin"), v).map_err(|e| e.to_string())
 }
 
+/// The driver's own CPU-visible buffers a fulllog capture does not dump but rawtri's sz32 input holds (as
+/// platform pvrpresent::DRIVER_BUFS, 7b852bb): PDS page 0, USC page 0, 0x8000000000.., image-entry buffer, ctxF +8.
+const DRIVER_BUFS: [u64; 7] = [0x80_0000_0000, 0x80_0002_1000, 0x80_0002_2000, 0x80_0012_0000, 0xda_0000_0000, 0xe0_0000_0000, 0xf0_0000_0000];
+/// Texture-state and image-state pages every textured input needs (0xf040031000 colour target and companions).
+const STATE_PAGES: [u64; 5] = [0xf0_0001_0000, 0xf0_4000_f000, 0xf0_4001_0000, 0xf0_4001_1000, 0xf0_4003_1000];
+/// Our own 4x4 RGBA8 linear texture (rawtex --guest TEX_VA makes it guest memory): 16 distinct texels.
+const TEX_VA: u64 = 0x80_0037_0000;
+const IMAGE_ENTRY: u64 = 0xf0_0001_0020;
+pub fn own_texels() -> [u32; 16] {
+    std::array::from_fn(|i| 0xff00_0000 | (0x11 * (i as u32 + 1)) << 16 | (0xf0 - 0x0f * i as u32) << 8 | (0x30 + 0x09 * ((5 * i as u32) % 16)))
+}
+
+/// After the word-for-word comparison: driver buffers from `fill`, our own linear texture at TEX_VA with its
+/// image entry (texstate::guest_linear_image), and the completeness check. Returns the lines to report.
+fn finish(s: &mut Snapshot, fill: Option<&Path>) -> Result<Vec<String>, String> {
+    let mut r = Vec::new();
+    if let Some(f) = fill {
+        let src = Snapshot::load_tri(f)?;
+        for va in DRIVER_BUFS {
+            if s.bufs.iter().any(|b| b.va == va) {
+                continue;
+            }
+            let b = src.bufs.iter().find(|b| b.va == va).ok_or(format!("{}: no record at {va:#x}", f.display()))?;
+            r.push(format!("FILL {va:#x} {:#x} bytes flags {:#x} from {}", 4 * b.words.len(), b.flags, f.display()));
+            s.bufs.push(b.clone());
+        }
+    }
+    s.bufs.retain(|b| b.va != TEX_VA);
+    let mut words = vec![0u32; 0x400];
+    words[..16].copy_from_slice(&own_texels());
+    s.bufs.push(smelt_cmd::snap::Buf { va: TEX_VA, flags: 0x333, words });
+    s.bufs.sort_by_key(|b| b.va);
+    let e = smelt_cmd::texstate::guest_linear_image(TEX_VA, 0x1000, 0, 4, 4, smelt_cmd::texstate::Format::Rgba8, "rgba", 16, 1)?;
+    put(s, IMAGE_ENTRY, &e, "image entry")?;
+    r.push(format!("TEXTURE own 4x4 RGBA8 linear at {TEX_VA:#x} (pitch 16), entry {IMAGE_ENTRY:#x} = {e:08x?}"));
+    let miss: Vec<String> = DRIVER_BUFS.iter().chain(&STATE_PAGES).filter(|&&v| s.find(v, 1).is_none()).map(|v| format!("{v:#x}")).collect();
+    r.push(if miss.is_empty() { "COMPLETE driver buffers and state pages present".into() } else { format!("INCOMPLETE missing {}", miss.join(" ")) });
+    Ok(r)
+}
+
 fn main() -> Result<(), String> {
     let a: Vec<String> = std::env::args().collect();
     let (base, out) = (Path::new(&a[1]), Path::new(&a[2]));
+    let fill = a.iter().position(|x| x == "--fill").map(|i| Path::new(&a[i + 1]));
     let snap = Snapshot::load_tri(base)?;
     let ops = operands_from(&|va, n| rd(&snap, va, n), STREAM)?;
     eprintln!("operands: {:x?}\n{:x?}\nconsts {:x} pds_data {:x}", ops.pipe, ops.prog, ops.programs.consts, ops.programs.pds_data);
@@ -130,5 +171,9 @@ fn main() -> Result<(), String> {
         }
     }
     println!("TOTAL {n} words differ");
+    let mut s = s;
+    for l in finish(&mut s, fill)? {
+        println!("{l}");
+    }
     write(&s, out)
 }
