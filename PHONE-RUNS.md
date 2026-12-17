@@ -141,3 +141,11 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - 2026-12-17 19:23: PHONE-STOP of t1_k03rep cleared with the user's yes, ONLY for two vendor captures (blur shape A and B). Own submits stay blocked until the cause of t1 is known and the user agrees again.
 
 - 2026-12-17 19:27: PHONE-STOP cleared again with the user's yes, ONLY for two vendor captures: blurBL (SP/blur4, log mode, linear target) and k03L with the full vadump2 memory dump. Own submits stay blocked.
+
+- 2026-12-17 19:36, four own runs, approved by the user, all PASS, no stop, uptime continuous (186407 to 186411 s), iOS off, AC 48 %:
+  1. phone_present 32x32 (base k03L, --fill sz32): 1024/1024, tol 0; kick 3.7 ms, 3D done 5.0 ms.
+  2. phone_present 780x1740 (base p2, --fill sz32): 1,357,200/1,357,200, tol 0; kick 4.3 ms, 3D done 5.5 ms.
+  3. hm_own (our compiler's vertex and pixel programs, word-identical to the vendor's; our matrix, vertices, colours): 1024/1024, tol 2; 4.3 ms in total.
+  4. blurown (13-sample blur, vendor programs read from a local file; our literals, uniforms, texels): 1024/1024, 128 covered, tol 2; 3.8 ms in total.
+  The k03L base that gave t1's all-zero target passes with the missing driver buffers added. Strong support for that cause; t1 itself was not repeated.
+  Still allowed: one vendor capture (blur shape C). Other own submits need a new yes.
