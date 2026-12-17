@@ -7,6 +7,7 @@
 //!
 //! std only, no driver calls: the blocks are plain words. `smelt-kmd` submits them.
 
+pub mod assemble;
 pub mod build;
 pub mod desc;
 pub mod draws;
