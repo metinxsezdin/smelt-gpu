@@ -1,6 +1,7 @@
-# Textures, blending, scissor, several draws, vertex formats: capture batch 4 (plan, not run)
+# Textures, blending, scissor, several draws, vertex formats: capture batch 4
 
-Status 2026-12-17: **prepared offline, nothing run.** No phone, no adb. Labels as elsewhere: **[meas]** seen in a
+Status 2026-12-17: **run; 43 of 43 non-vertex pictures right; analysed offline (sections 6-10).** Sections 1-5 are the
+plan as written before the runs (unchanged). The 8 vertex runs (v07-v13, v19) are analysed elsewhere. Labels as elsewhere: **[meas]** seen in a
 capture, **[guess]** not shown, **[inf]** inferred. Everything under "Predictions" is [guess] until scored.
 
 Files:
@@ -100,3 +101,219 @@ Blits (TQ copy/fill) are not in this batch: fill was replayed already; copy-to-t
   a 1-step rounding difference, WORDS/MAXDIFF record it.
 - captri's new checking path was exercised only against the stub (all 51 job lines parse and run to RESULT without a
   crash); the pictures themselves are untested until the phone runs.
+
+---
+
+# Results (2026-12-17, offline analysis of scratchpad `cap4/out`)
+
+Inputs: 43 runs (b34-b38, t00-t18 + t00L, bl00-bl05, sc00-sc03, md00-md06, c00), each `.out` + `.va.ta3d` (render
+dump at 130.10; t00L: `.log` + `.map(.ta3d)`). All 43 pictures right (RESULT PASS, MAXDIFF 0 where tol=0).
+Scratchpad helpers (vendor data stays there): `texana/d.py A B` (word diff of two dumps), `texana/nz.py RUN LO HI`.
+Labels: **[meas]** read from a capture, **[fit]** rule reproducing every capture of its fit set, **[test]** a fit that
+also predicted held-out captures, **[guess]**, **[unk]**, **[open]** not visible in any dump.
+
+## 6. Score of the predictions (section 3 and `plan.txt`, unchanged)
+
+| Run | Score | Why |
+|---|---|---|
+| b34 | partly | one sample group: right. Wrong: the PDS does not DMA the image state; it DMAs 2 index words (7.3); one output group, not f00's four |
+| b35 | partly | sample group differs in a few bits: right (`3010313e ca400c28`). Wrong: the image index moves to the per-draw constants (`04000fff`), only 1 word from the vendor page |
+| b36 | right | DOUTI words (dc80 `03000000 0 03050202 80400000`), per-pixel program `a011804c b388303e` + tail |
+| b37 | right | sample group, then f09-shaped fmul groups (`940c9fa5 ...`) |
+| b38 | right | sample group word-identical to b34; swizzle in the convert groups after it |
+| t00 | partly | layout of the state found (sizes at 27-40/42-55, low word 0x18.., high 0x0c00, no FBC, VA at +8/+0xc): right. Bits 0-2 = 4, not 1. No sampler block found. And the state found belongs to the upload job (7.1) |
+| t00L | partly | texture memory dumped (16 texels, no NOREAD): right. Descriptor heap page 0xf000010000 logged and mapped, but the sampling image state with the texture VA is in none of the dumps |
+| t01, t02 | right, right | W-1 at 27-40, H-1 at 42-55 |
+| t03 HELD | partly | exact sizes (4, 2): right; "padded to 8x4 like the twiddled target": wrong (linear stride of 5 texels, 0x40010080) |
+| t04 | wrong | no dumped word changes at all (not even the upload state) |
+| t05 | right | +0 bits 18-19 (0x000c0000) clear; USC identical to t00 |
+| t06 | right | bits 0-2 = 4, stride 3 << 14; but t00 (optimal) has the same words |
+| t07 HELD | wrong | no state with the texture VA anywhere in the dump; nothing to compare with t06 |
+| t08 | partly | image state identical: right; sampler words not visible; the USC sample group changes (7.4) |
+| t09, t10, t11 | open | pictures right; no dumped word changes except the constant coordinate (sampler not in dumps) |
+| t12 HELD | open | as t10/t11 |
+| t13 | partly | no FBC, sizes 63/63: right; image 0x5000 bytes, not 0x4000 |
+| t14 HELD | right | every dumped word equal to t13 |
+| t15 | right | gl_FragCoord start `4301e1e0 d091a13a`, two fmul-shaped groups, sample `b3a8203e`, tail |
+| t16 HELD | right | code word-identical to t15; only addresses/state sizes change |
+| t17 | right | DOUTI + per-pixel `a011804c b388303e` (= b36) |
+| t18 | right | per-draw program and PDS code equal to c00 (no texture DMA) |
+| bl00 | partly | in the fragment program: right; not as fmad groups: the per-pixel tile-write `aa` group becomes `70b234aa 80010032` (8.1); plus ISPA bit 25 |
+| bl01 | partly | same structure: right; not an fadd: only the `aa` word changes (`94b234aa`) |
+| bl02, bl03 HELD | right, right | code equal to bl00; bl03 pixels = clear |
+| bl04 | right | two programs, two state sets, one stream |
+| bl05 HELD | right | blend code equal; target +0 0299 -> 2219, +0x10 0x100, FBC word bit 18 |
+| sc00 | partly | a word pair x0\|x1, y0\|y1 (16-bit): right; x1/y1 exclusive (24) and in the VDM stream, not the 3D/TA state |
+| sc01 | right | words equal to sc00 |
+| sc02 | partly | only y-max differs from full target: right; value 16 (exclusive), not 15 |
+| sc03 HELD | partly | fields right, values off by one (exclusive 12/14, predicted 11/13) |
+| md00 | right | second draw block, second PDS data block, same USC |
+| md01 | right | same vertex PDS, draw record word 2 = 3 |
+| md02 | partly | index VA + size: right; they are in a 4-word index record the stream points to, not in the VDM words |
+| md03 | right | bytes 6 -> 12 and word 3 = 1 (32-bit); address same |
+| md04 | right | md02 + the vb fetch, nothing new |
+| md05 HELD | right | second block; firstIndex 3 in the draw record, index address unchanged |
+| md06 | right | |
+| c00 | right | f00 code and PDS shape, addresses moved |
+
+**Fit (34 runs): 19 right, 11 partly, 1 wrong, 3 open. Held out (9): 5 right, 2 partly, 1 wrong, 1 open.**
+What was systematically wrong: (a) where the sampler/sampling state lives (not in any CPU dump), (b) inclusive vs
+exclusive scissor maxima, (c) blending as separate ALU groups (it is one tile-write group).
+
+## 7. Textures
+
+### 7.1 Image state words [meas; builder `texstate.py image`, check 7.6]
+Every run with an upload submit leaves, at **0xf040011000** (index 0x1100), an image state of the texture (VA = texture
+memory, sizes = texture's), written for the **upload (TQ) job**: it is allocated with the job's other buffers (flags
+0x331, with 0x8000377000 = `04001100` + TDM stream and PDS data 0xda0001f000 `f4001000`, descriptor `00005ce8 2`).
+The render target state moves to 0xf040031000 (end-of-tile word 0x04003100) in these runs.
+
+| Word | Value | Field |
+|---|---|---|
+| +0 | `180c0b64` (4x4) | bits 27-31 = (W-1) & 31 [meas t01/t13]; bits 18-19 = format: RGBA8 and BGRA8 0x000c0000, R8 0 [fit t05, t04 held]; 0xb60 [copied]; bits 0-2 = layout |
+| +4 | `00000c00` | bit 0.. = (W-1) >> 5, (H-1) << 10 [meas t02, t13 `0000fc01`] |
+| +8 | VA low 32 | [meas] |
+| +0xc | `4000c080` | VA bits 32-39 (0x80), (pitch/4 - 1) << 14 (3 at 4 wide, 4 at 5 wide, 63 at 64) [meas t00, t03, t13]; 0x40000000 [copied] |
+| +0x10 | `00000100` | [copied] (target states: 0, BGRA target 0x100) |
+| +0x20/+0x24 | `00000fff 00024000` | next 16-byte entry [copied]; target states have `00000fff 01024000` |
+
+- Layout bits 0-2: **4 (linear, TARGET 6.3) for every size from 4x4 to 64x64, optimal tiling included**; 1 only for 1x1
+  (stride field 0) [meas]. So either this vendor keeps sampled RGBA8 images linear, or this is only the TQ's view of
+  them [unk]. t06 (linear tiling) gives the same state words as t00 (optimal) [meas]; only the TDM stream word
+  0x8000377084 changes (`426da100` -> `002da100`).
+- BGRA8 vs RGBA8: no dumped word differs [meas t04]: the swizzle is in a state we do not see (the sampling state).
+- t13 64x64: no FBC bit, but TEXIMAGE size 0x5000 = 64·64·4 + 0x1000 [meas]: one extra page as for an FBC header [unk].
+- t07 (host-written linear, no transfer) has **no state with the texture VA anywhere in the dump** [meas: all words
+  0x0036e000..0x00376000 searched]. So the state the texture unit reads is outside the CPU-dumped memory.
+
+### 7.2 Where the sampling state is [meas negative, inf]
+- The render's fragment PDS DMAs, besides the coordinate constants, 2 words from the vendor page **0x8000020c00 =
+  `00001002 04000ffe`** to shared registers ao 1-2 (`90002002`); 0x8000020c80 = `04001000` (DMA'd by the unused PDS
+  data 0x1da00, 11 words) [meas, identical in every texture run].
+- texelFetch (b35): the per-draw constant block gets **`04000fff`** (ao 4, `10008002`) and only `00001002` comes from
+  the vendor page (ao 1, `90002001`) [meas].
+- Read with the end-of-tile index rule (0x04000000 | (addr - 0xf040000000) / 16, TARGET 6.3, [inf]): `04000ffe` ->
+  0xf04000ffe0, `04000fff` -> 0xf04000fff0, `04001000` -> 0xf040010000 (= `ffffefff 0112401f`, dumped) and
+  `00001002` (no 0x04 tag) would be 0xf040010020 = a 32x32 twiddled image state of the SPM buffer [guess].
+- t00L's fulllog dump has a page logged as **'image_state[?:?]' (flags 0x1833)** whose only non-zero words are at
+  +0xfe0..+0xff7: **`00000fff 00000000 00000002 00000000` / `fe000fff 0124801f 00000000 00000000`** [meas]. The offsets
+  match index 0xffe and 0xfff exactly if that page is GPU 0xf04000f000 (capmap labels it 0xf000010000 "(x)") [inf].
+  The second entry has the shape of 0xf040010000 `ffffefff 0112401f` (both `...fff 01..01f`) [meas shape] — a
+  sampler-like word pair [guess]. Neither entry holds the texture VA, so the image state the sampler uses is still
+  not seen [open].
+- Filter / address mode / border / BGRA: **zero dumped words change** apart from the coordinate constants and (filter)
+  the sample group [meas t04, t08-t12]. Sampler words: **[open]**; no encoding written.
+
+### 7.3 Shader side [meas]
+Per-draw fragment program (0xe000249680, PDS code 0x1dc00 `f0001000 f0001810 f400401a` = DOUTD q0->word 2, DOUTD q2->
+word 3, DOUTU end), t00:
+`06228e0b 80400800` / `06a2ce1b 80400800` (two convert-form moves of the coordinates sh6/sh7) / **`3010703e c2400068`**
+(sample) / `10148000 01802000 04080890 80200000` (pack/store group, f00's `31140080 ...` shape) / `80000b1c` end.
+Sample groups seen (all end in byte **0x3e**, as the prbg target read `3380303e 42400008 820d0100`) [meas, decode open]:
+
+| Run | Coordinates | Sample group |
+|---|---|---|
+| t00 | 2 constants (0.375, 0.625) DMA'd, ao 6 n 3 | `3010703e c2400068` |
+| b34 | 1 constant word (0) | `3010703e c2400928` |
+| t08 linear filter | 1 constant (0.625) n 2 | `3010703e c2400d28` |
+| b35 texelFetch | integer 0, index word in sh4 | `3010313e ca400c28` |
+| t15 | gl_FragCoord * const (per-pixel program) | `b3a8203e` (1 word) |
+| b36, t17 | DOUTI varying | `b388303e` (1 word), after `a011804c` |
+
+The coordinate moves and the DMA'd constants change with the constants, so the sample word bits cannot be split into
+filter / source fields from these 6 forms [open]. b37: fmul groups read the sample result; b38: the swizzle is in the
+convert groups after the sample.
+
+### 7.4 PDS indirect entry with a texture [meas]
+w2 `10000101` -> `18000101` (t00, b34, ...; bit 27), `08000201` (t15), `08400601` + w3 0x1dc80 (b36, t17, DOUTI).
+
+### 7.5 Upload (TQ) job leftovers [meas]
+0xda0001f000 `f4001000`, data {0x8000377000, 1 word `04001100` (dst state index)}, descriptor `00005ce8 00000002`;
+TDM stream at 0x8000377080 (`20000005 426da100 0 3 3 0 3 <src 0x371000> 00168080 2 54000000 3 3 ...`). R8: `00168080`
+-> `00140080`, descriptor `00004000 4`. Not analysed further (blits are not on the M6 path).
+
+### 7.6 `tools/texstate.py check cap4/out` [results]
+| Object | Fit | Held out |
+|---|---|---|
+| image state (10 words at 0xf040011000) | **5/5** captures (t00 t01 t05 t13 b34), 50/50 words | **18/18**, 180/180 (t02 t03 t04 t06 t08-t12 t14-t18 b35-b38) |
+| scissor (2 VDM words) | **2/2** (sc00 sc02), 4/4 | **40/40**, 80/80 (sc01, sc03 and every full-target run) |
+| draw stream + draw records + index records | **4/4** (c00 md00 md02 md03), 158/158 | **36/38**, 1368/1370 |
+The 2 held-out misses are b36 and t17: the vertex block header is `0830006c` instead of `08200000` when the vertex
+program writes varyings (vertex-side field, not modelled here). Multi-draw held-out runs md01, md04, md05, md06, bl04
+all byte-exact. Operand words taken from the capture (not counted): per draw the shared/vertex PDS code, size and data
+words and the state address; the texture and index VAs.
+
+## 8. Blending, scissor, several draws
+
+### 8.1 Blending = the per-pixel tile-write group + one ISP bit [meas]
+- bl00 (src-alpha over) vs c00: ISPA (state word 2) `002e0f00` -> `022e0f00` (bit 25) [meas; Mesa name not checked].
+- The per-pixel program (0xe000249600) becomes `04028e0b 80400800` / `0482ce1b 80400800` / `800101dc` /
+  **`70b234aa 80010032`** / `8000031c` (base: `04828e0b 80400800 800101dc 800076aa 8000031c`). Additive (bl01): the same
+  with **`94b234aa`** (one word). So the blend equation sits in the `aa` group, the tile read is implicit [meas]; no
+  fmad/fadd groups.
+- The per-draw program no longer packs: it writes 4 floats (`04268f23 ... 94e08eb8 ... 94e08fb8`), the colour DMA moves
+  to ao 2 (`90004004`) and its DOUTU word 1 becomes 0 [meas].
+- Alpha 1 / alpha 0 (bl02/bl03): code identical to bl00 [meas]. BGRA target (bl05): only the target-state bits [meas].
+- bl04 (opaque + blended): the second pipeline has its own PDS entry 0xd2 (`00001dd8 000001de 10000101`), its own
+  vertex/shared PDS (0x1dc8/0x1dd0) and a 5-word state `00000183 20010000 022e0f00 0001f090 000000d2` (ispctl, ISPA with
+  bit 25, ptr1, ptr2) [meas]. Factor fields inside `70b234aa 80010032` / `94b234aa`: **[open]** (2 modes only).
+
+### 8.2 Scissor [test]
+VDM stream +0x20 = x0 | x1 << 16, +0x24 = y0 | y1 << 16, x1 = x + w, y1 = y + h (exclusive), in the first `09000000`
+block; the second `09000000` block (+0x30/+0x34) stays W << 16, H << 16. Static and dynamic scissor give the same
+words. Fit sc00/sc02, held-out sc03 (5,3,7,11 -> `000c0005 000e0003`) right.
+
+### 8.3 Several draws and index buffers [fit 4 captures, test 5 multi-draw held-out]
+Stream (all 32-bit words, `texstate.stream`):
+- draw 0: `08000000 04800000 <sh code> <sh size> <sh data> 0 0`, `09000000 <scissor x> <scissor y> 1`,
+  `09000000 W<<16 H<<16 1`, `08000000 3 0a000000 <st>>2> <stw>`;
+- draw k>0: `08000000 04800000 <sh code> <sh size> <sh data> 0 <st>>2> <stw>` (no scissor/viewport repeat);
+- every draw: `08200000 04027e00 <vs code> <vs size> <vs data> 0 00200080`, then
+  `06000000 <tail>>3> <nrec<<23 | 0x10> <rec>>2> 00fc0020`;
+- end: `<term>>2> 0100c020 0 0`.
+- **stw = 0x01000020 | bytes << 12**, bytes of the PPP state = 4 x (1 + item widths of its header): 0x00ff0d87 -> 0x5c
+  (23 words; this is GFXOWN 3.1's "24th word" = padding, with stream-out program 2 words [guess Mesa]), 0x80 -> 8,
+  0x183 -> 0x14 [fit].
+- rec = st + pad16(bytes). Non-indexed: rec = draw record **{count, instances, first vertex, 0}**, tail = rec + 0x10.
+  Indexed: rec = **index record {VA lo, VA hi, (first+count) x size, 1 if 32-bit}**, rec + 0x10 = draw record with
+  word 2 = firstIndex, nrec = 2, tail = rec + 0x30 [fit md02/md03, test md04/md05]. Whether word 2 of the index record
+  is the used range or the buffer size is not separable here (buffer sizes equal the used range) [unk].
+- term = tail + 0x10. The tail block is `0 10000000 0 0` (non-indexed) / `0 0 4 20000000` (indexed) [copied]; term word
+  5 is 0x11 with one draw, 0x1b with two [unk, copied].
+- Per draw the vendor makes a new per-draw fragment PDS data block (new push constants), keeps the USC programs; a
+  second draw with the same pipeline gets a 2-word state (header 0x80 = only pds_state_ptr1) [meas md00].
+
+## 9. What M6 and M7 need, in order
+
+M6 (textured quad from a linear texture, our own submit):
+1. **Get the sampling state into view** (blocking): the image state and sampler the texture unit reads are not in any
+   dump (7.2). Captures 10.1-10.3 below. Without them, the only route is trial on the phone (put a TARGET-6.3/7.1-form
+   image state at 0xf04000fff0, use texelFetch's `04000fff` path, 10.4).
+2. Start from t15/t16 (gl_FragCoord path, no varyings; t16 = 1 texel per pixel): replay them in rawtri with the vendor
+   bytes, including the vendor page 0x8000020c00 and the 'image_state' page, checked pixel by pixel.
+3. Then replace, one at a time, with ours: image state (texstate.image_state, linear, pitch = W*4), the index words,
+   the PDS DMA (vtx.dma_program), the stream (texstate.stream), keeping the vendor sample group `b3a8203e` and its
+   neighbours as copied code.
+4. Texture memory: our own linear allocation (no TQ upload needed: t07 shows a host-written linear texture is sampled
+   correctly) [meas].
+5. BGRA8/R8: format bits only for R8 known (7.1); BGRA8 needs the sampling state (step 1).
+
+M7 (blending, several draws, scissor):
+1. Scissor: done (8.2, texstate.scissor).
+2. Several draws + index buffers: done for the stream/records (8.3); per-draw PDS data blocks with vtx.dma_program.
+3. Blending: copy the vendor `aa` groups (`70b234aa 80010032` over, `94b234aa` add) and the float-output per-draw
+   program of bl00, set ISPA bit 25; replay bl04 first. Our own factor encoding needs 10.5.
+
+## 10. Captures that would settle the rest
+
+1. **t00, t04, t08, t10, t11, t12 in fulllog mode** (`t00L`-style): dumps the 'image_state' page each time; shows which
+   words of entries 0xffe/0xfff change with filter, address mode, border and BGRA (the sampler and swizzle fields).
+2. **vadump that also dumps flag-0x1833 PMRs** (or a captri option that maps the descriptor memory): the sampling image
+   state with the texture VA should appear; t07 with it settles linear sampling directly.
+3. **Two textures in one shader** (different sizes): shows how the index words (`04000ffe` / `00001002`) step per
+   binding, i.e. whether 0xffe/0xfff are one 32-byte entry or image + sampler.
+4. **Raw rawtri trials** (phone, separate approval): t16 replay with the 'image_state' page and 0x8000020c00 moved to our
+   buffers; then with a 7.1-form state written at 0xf04000fff0 for texelFetch (b35 path).
+5. Blend factors: src-colour/one-minus, dst-alpha, constant colour, colour write mask (one pipeline each, constant
+   colour) to split the `aa` word fields; blend with a texture source.
+6. A 96-wide or non-square linear texture with pitch != W*4 (TEXLAYOUT rowPitch padded) to separate pitch from W.
