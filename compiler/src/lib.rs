@@ -2,6 +2,7 @@
 //! The AIR reader is metal2vulkan-air (path dependency, see Cargo.toml and README).
 
 pub mod backend;
+pub mod fixedfrag;
 pub mod interp;
 pub mod ir;
 pub mod isel;
