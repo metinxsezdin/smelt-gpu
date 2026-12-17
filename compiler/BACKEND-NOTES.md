@@ -145,3 +145,7 @@ Everything else stays unfused and is refused when no form exists. t_unfused (x·
 - Fragment half uniforms (7.4 %) and i16/u16 loads (3.3 %): iw20 proved the vertex form only (the shared DMA delivers
   the half; f16 load group `04909fad 80404008`). No fragment capture exists, so both stay refused. Prepared, not run:
   `pvr/sh/genfh16.py` (4 runs, 3 fit + 1 blind, same data as iw20).
+- Vertex `air.dot` (f32): lowered as a0*b0, then fma(ak, bk, t) for k = 1.., which is the vendor's vertex order (M1 rows,
+  k06/k07). Each step rounds once in f32, like the vendor chain. Fragment dot is refused by name: the order is not
+  measured; the one sample, b22, starts at lane 1. Half dot is refused. Census: vertex air.dot 12,398 binds -> 0;
+  those binds now stop at the vertex_id builtin (18.5 % first refusal).
