@@ -350,6 +350,96 @@ capture only in our 23 data words (matrix, vertices, colours). Not run yet.
   4d4be851 = p6's. So every word gfxreach does not reach is not needed by this job. Limits: one job (HM1 pair, one
   draw, linear 32x32 RGBA8, rawtex), driver page-0 buffers kept whole (external input), fixed::NEEDED code kept.
 
+### 14.2 State at handover 2026-12-17 (vertex placement, assembly, guarded run scripts)
+
+Durable folder for the scratch files named here: `B=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17`.
+
+**Works, and how it was checked**
+- [meas] The whole HM1 input built from our parts (14.1): hm_asm1 and hm_asm2 PASS on the phone.
+  - Builder: `smelt-cmd/src/pairjob.rs` (`PairJob::from_json`, `pair_job`) on top of `assemble.rs`; example `hm_assemble`.
+  - Local test: `SMELT_HM_LOCAL=1 cargo test --offline --test hm_assemble_local`. It needs `$B/hmasm/local`
+    (alloc.txt, page0.va, hm.json, expect.json) and checks the per-buffer diff counts against p6 (total 12989).
+- [meas offline] `pvr/tools/reachdiff.py REF OURS`, a pointer walk built on gfxreach.py: 0 reached words differ between
+  hm a2 and p6. Limit: page-0 buffers 0xda00000000 and 0xe000000000 are needed but not reached, so keep page 0 whole.
+- [offline] Test `own_vertex_tex` (compiler/tests/vert/vp_tex.ll): our moves-only vertex program (pos in o0-3, uv in o4-5).
+  Not yet run on the phone.
+
+**Not confirmed, or seen only once**
+- vb_32x32 through phone_present FAILED: the target was untouched.
+  - Candidate cause: its vertex buffer at 0x8041000000 lay inside phone_present's texture import window
+    0x8040000000..0x8080000000. Commit 1a36f97 now refuses buffers there. Not proven.
+  - vb_rawtex FAIL was an invalid test: its input lacked the PM meta page 0xfa00002000.
+  - Two runs would separate the causes. Both are frozen and have never run:
+    - `$B/sep/sepA.sh`: vertex buffer moved to 0x8000373000.
+    - `$B/vbtex2/vbtex2.sh`: PM page restored.
+
+**Shape B: stopped with 110 reached words differing**
+- Capture: cap19 B_bgra8ld_mh_mr_32. Built with `examples/pass_assemble.rs DIR RUN OUT`, then compared with
+  `reachdiff.py OUT/ref OUT/ours`.
+- reachdiff.py prints only the first 40 lines; a copy without that limit is `$B/passasm6/reachdiff_all.py`.
+- The full list is in `$B/passasm6/reachdiff.txt`.
+
+| Group | Words | Cause |
+|---|---|---|
+| USC code | 71 (vertex 27, fragment 15, second background 15, background 14) | Programs not written at the capture's addresses. The Pipe's usc_* fields must become inputs taken from the capture. |
+| PDS data | 12 (VDM shared 3, fragment 3, vertex 1, 0xed entry 2, backgrounds 1+1) | Program addresses 0x20 off from the capture's (the placement above); fragment DMA count 2 where the capture has 3. |
+| PDS code | 4 (fragment 2, second background 2) | Same causes as PDS data. |
+| DMA sources | 14 (VDM shared 7, fragment literals 4, background 2+1) | Shared data not put into DrawProg.shared; the fragment DMA lists are missing; background clear words were partly fixed by cd6391b, not re-diffed. |
+| Image state at 0xf040011040 | 7 (second background, pr_bgnd) | Not built. Needs these 7 words plus the matching 0xf040011000 words. |
+| State | 3 (TA +0x18 record 2, state block +0x14 entry 1) | Follow from the groups above. |
+
+Next step for shape B: make the draw-program addresses and the 3 fragment DMA lists inputs of pass_job, then re-run.
+Only the image-state group should remain.
+
+Larger priority (count by another agent, 2026-12-17): 1,819 of the passes that use our two sampling shapes never touch
+c1 or c2. So the single next thing to prove is the 3-target layout with a draw that writes only c0. The captures
+`$B/capios` and `$B/capff2` (variants ff1 and ff2) are in exactly that layout.
+
+**Guarded run-script recipe**
+
+Examples: `$B/fma2own/fma2own.sh`, `$B/finown/fin_rgb/fin_rgb_ours.sh`, `$B/finown/fin_a/fin_a_ours.sh`,
+`$B/vbtex2/vbtex2.sh`, `$B/sep/sepA.sh`. Never start one without the user's go.
+
+1. Checks before the phone lock. Each failure exits 5.
+   - PHONE-STOP absent (exit 4 if present).
+   - `bin/rawtex` sha256 equals the one in the script header.
+   - `shasum -a 256 -c -s` of input.sha256 (tri.cmd, tri_va.bin) and of the expected-picture hash (expect.map or
+     prediction.txt). Run it from the folder when the hash file holds relative paths.
+   - The prediction word is still in prediction.txt.
+   - The host dry run log shows `CLEANUP done, 0 errors`.
+   - `python3 pvr/tools/pageclass.py NEW $B/hmasm/a2 $B/rawtex/k03full` is ok.
+2. What pageclass.py checks:
+   - A fixed-place page is one outside 0x8000300000..0x8100000000.
+   - Every fixed-place page that both passing inputs have must be in NEW, with the flags of one of them.
+   - Copy-path pages (flags 0x331 in the references) are exempt. No other exemption (decision 2026-12-17): fix the
+     input instead. fma2own and finown had 0xda0001f000 and 0xf040011000 at 0x331; they were set to 0x333.
+3. `phonelock.sh take NAME 90` (exit 3 if not taken), then exactly one run through `hmown/ownrun.sh`. iOS must be off:
+   the log must show ios=0.
+4. Exit codes after the run:
+
+   | Exit | Meaning |
+   |---|---|
+   | 0 | ALLOK |
+   | 2 | Run clean, only the picture wrong (log has `DONE, WRONG PICTURE`, `exit=1`, `RESULT after-invalidate FAIL`) |
+   | 1 | Anything else: no log, iOS not off, a fault/STOP/FAILED line, a clean-up error, a fence over 5 ms, phone uptime went back |
+
+   Exits 1 and 2 both write PHONE-STOP and release the lock.
+5. Testing a script:
+   - `sh -n`.
+   - A copy whose phonelock, PHONE-STOP and `cd` lines point to stubs in `$B/exitstub`. Its stub ownrun.sh takes
+     CASE=pass|pic|slow|fault|nolog|reboot.
+   - Expected exits for those cases: 0 2 1 1 1 1, and 4 when PHONE-STOP is present.
+6. rawtex takes `--expect` as ABGR. On a BGRA8 target (3D +0xf8 = 0x00182900) it swaps R and B before comparing.
+
+Frozen and never run. sha256 of each input's tri_va.bin (full hashes are in each folder's input.sha256):
+
+| Input | tri_va.bin sha256 (prefix) |
+|---|---|
+| fma2own | a7125e0d… |
+| fin_rgb ours | f7b1e76d… |
+| fin_a ours | ec1fb9d5… |
+| vbtex2 | fef88db7… |
+
 ## 15. Batch fh16 (2026-12-17 19:47-19:48, vendor captures, own GLSL only): 16-bit uniforms in a fragment program
 `pvr/sh/genfh16.py` (captri6 from iw20, sha 593a1f7f), 3 fit + 1 blind, all PASS, iOS off. Rules frozen after the fit
 in `SP/fh16b/rules.txt` (sha256 e80cd80f...6d28) before the blind run.
