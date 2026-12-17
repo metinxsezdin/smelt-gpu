@@ -258,3 +258,58 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   - pb1 "tail as caprf": miss (8012c42a 8016422a 824862ea, as capmix).
   - pb2 "differs from pb1 only in the first group after the read": hit (held out).
 - Correction to 11.z: stored vs memoryless c1/c2 does NOT change the program words. The caprf/capmix differences come from the programs themselves: caprf takes its colour and alpha from the push block and writes different values, while capmix/capios use a varying, a uniform buffer and the iOS arithmetic. So the capios words are the iOS-setup words for path_blit.
+
+## State at handover 2026-12-17
+Captures and helpers named below live in /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/<name>. Load a capture's per-pixel groups with
+`python3 -c "import sys;sys.path.insert(0,'pvr/tools');import intr;print(intr.load('<dir>/out/<job>.va.ta3d')['perpixel'])"`.
+
+**Works (checked)**
+- `pvr/tools/intr.py` (encoder for fields, tile reads and tile_mix):
+  - `check`, `blind` and `tiles` rebuild captured groups;
+  - `mix` rebuilds all 4 tile_mix programs identically, with t4 held out 3/3 (section 9).
+- Write-word table: `canonical_write(form, iterator=False)` and `python3 pvr/tools/intr.py wword <hex>`; the Rust copy is `compiler/src/isel.rs` WRITE_WORDS.
+
+  | Form | Word | Evidence |
+  |---|---|---|
+  | 8002006a | 80126c6a | own runs blurBL and HM1; own5 showed bits 10 and 16 don't change the picture |
+  | f40200aa | f4b234aa | own runs q6, q7, g3 |
+  | 800000aa | 800076aa | vendor word in 2 programs |
+  | f402006a | f4b22c6a (ALU colour), f4b2286a (iterator colour) | vendor words in 2 programs each; the colour-source rule was fitted after capbl2 and has no held-out test |
+
+  Every other form is refused.
+- `0000029c 80040000` before the write: present when the colour comes straight from the iterator (286/286), absent after an ALU result (173/174). Fitted over 991 captures, not proven.
+- `pvr/captri12x.c`: captri12w plus `trmask` (memoryless extra attachments, the input attachment allowed) and `clr1`/`clr2` (clear values for extra attachments).
+  - Built with NDK android33-clang `-Wall -Wextra -Werror -lvulkan -lm`.
+  - Mac parse-only build: `captri12x_mac`.
+  - Ran 4/4 on the phone in capios.
+- capios: the path_blit_frag_lph arithmetic in the iOS setup, 4/4 PASS with non-zero pictures.
+  - The setup is c0 BGRA8, c1 RGBA16F and c2 R32F memoryless, with c2 cleared to 0.6 and a float uniform at byte 0 of buffer 1.
+  - Memoryless does not change any word compared with stored c1/c2 (capmix).
+  - pb2 (s + 0.5) differs from pb1 only in the first group after the read: held-out hit.
+
+**Seen once or fitted only**
+- 80124c6a (form 8002006a, bit 11 clear) appears in caprf rf1, rf2 and rf4. It is not in the table.
+- The ff1/ff2 groups (f16 max with a constant, divide, compare > 0, select) are captured (capios ff1_unpremul, ff2_cmpsel) but not decoded. Candidate groups, all guesses:
+  - max with a constant: 009bac53 00611818 80008400;
+  - divide: 8005765a or 840407a5;
+  - compare: 0600ae43, 0400ae43 or 0400ae53.
+- Write-word open bits 8, 9, 11-14 and 20-23 were never varied by us.
+- Bank select and the unpack word-1 bits are open (sections 8 and 9).
+
+**Refused, and why**
+- R32F/RGBA16F in-place reads other than the exact path_blit shape (`compiler/src/tileread_f32.rs`): no captures.
+- Real fragment branches, discard, general-weight mix and dot: not captured.
+- Half uniforms loaded from a buffer: not captured.
+
+**Next steps**
+1. path_blit in `compiler/src/tileread_f32.rs`. Its state at handover (on main, or on the branch wip/tileread-f32-pathblit if unfinished) is described in that file. Finish it against `capios/out/pb1_exact.va.ta3d`, keeping pb2 held out, then wire it into the selection and the census.
+2. ff1/ff2 decode batch, already prepared in `capff2` and never run: four one-change variants in the iOS setup.
+   - fv1: max constant 0.125.
+   - fv2: max removed.
+   - fv3: `>=` instead of `>`.
+   - fv4: the two arms swapped.
+
+   Predictions are frozen (sha256 288a4d1a…). The Mac checks are done (`sh capff2/attcheck.sh`; `sh pvr/sh/optcheck.sh <dir> captri12x_mac`; `python3 pvr/sh/runcap.py <dir> --list`). Run `sh capff2/go.sh` only with the user's yes; it takes the phone lock and stops at the first failure.
+3. Real branch and half-uniform buffer load for fixed_frag_lph_cph (19,192 binds): needs a heavier arm so the vendor does not if-convert it.
+
+**Files outside git**: capios, capmix, caprf, capbl2, capff2, own5, tr1 (captures, 0.2-9 MB each); intrdec (analysis scripts); rtin_use (AIR of iOS fragments from the census; private, never into git); captri12x_mac.
