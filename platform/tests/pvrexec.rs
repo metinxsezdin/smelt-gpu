@@ -413,10 +413,42 @@ fn slow_fence_over_the_limit_is_a_hang() {
     let r = rig(dir, true, 4, 0x1000); // two fences, 4 ms each: over 5 ms
     let (status, err, _) = commit(r.exec.clone(), &Pass::default());
     assert_eq!((status, name(&err).as_str()), (CommandBufferStatus::ERROR, "Hang"));
-    assert!(err.unwrap().description.contains("timed_out: false"));
+    let e = err.unwrap().description;
+    assert!(e.contains("timed_out: false") && e.contains("picture_read: true"), "{e}");
+    match &r.exec.runs()[0].result {
+        Err(ExecError::Hang { timing, picture_read: true, .. }) => assert!(timing.d3_us - timing.kick_us > 5000 && timing.ta_us > 0),
+        other => panic!("{other:?}"),
+    }
     let l = r.log.lock().unwrap();
     let k = find(&l.packets, 130, 10)[0];
-    assert_eq!(l.packets.len(), k + 1, "nothing freed after the kick");
+    let after: Vec<(u32, u32)> = l.packets[k + 1..].iter().map(|p| (p.group, p.func)).collect();
+    assert_eq!(after, vec![(13, 1)], "only the invalidate (op 2) after the kick: the picture is read, nothing freed");
+}
+
+#[test]
+fn fences_under_the_limits_complete() {
+    let Some(dir) = data_dir() else {
+        eprintln!("SKIP: no SMELT_TRI_DATA");
+        return;
+    };
+    let r = rig(dir, true, 1, 0x1000); // two fences, 1 ms each: about 2-3 ms after the kick, under 5 ms and 20 ms
+    let (status, err, _) = commit(r.exec.clone(), &Pass::default());
+    assert_eq!(status, CommandBufferStatus::COMPLETED, "{err:?}");
+    let Ok(t) = r.exec.runs()[0].result else { panic!() };
+    assert!(t.kick_us <= t.ta_us && t.ta_us <= t.d3_us && t.d3_us - t.kick_us < 5000);
+}
+
+#[test]
+fn linear_64x64_runs_on_the_recorder() {
+    let Some(dir) = data_dir() else {
+        eprintln!("SKIP: no SMELT_TRI_DATA");
+        return;
+    };
+    let r = rig(dir, true, 0, 0x4000);
+    let (status, err, _) = commit(r.exec.clone(), &Pass { side: 64, ..Default::default() });
+    assert_eq!(status, CommandBufferStatus::COMPLETED, "{err:?}");
+    let d = r.exec.runs()[0].desc.clone().unwrap();
+    assert_eq!((d.layout.image_size, d.usc_linear_c()), (0x4000, (0x8000_4460, true)), "cap12 l64");
 }
 
 #[test]
@@ -437,7 +469,7 @@ fn refusals_are_named_and_send_nothing() {
         ("Shader", Pass { vertex_fn: "v_unknown", ..Default::default() }),
         ("MissingData", Pass { positions: TRI[..4].to_vec(), ..Default::default() }),
         ("Geometry", Pass { positions: skewed, draws: vec![(3, 0, 6)], ..Default::default() }),
-        ("Target", Pass { side: 64, ..Default::default() }), // linear 64x64 is not measured
+        ("Target", Pass { side: 256, ..Default::default() }), // linear sides of 256: TDM stream address differs (cap12)
         ("Translate", Pass { viewport: Some([0.0, 0.0, 16.0, 16.0, 0.0, 1.0]), ..Default::default() }),
         ("Shader", Pass { frag: "b22", ..Default::default() }), // dot: needs the splat convert, refused by the compiler
         ("Shader", Pass { frag: "t_unfused", ..Default::default() }), // c*k1+k2 without fma: needs a temporary, refused

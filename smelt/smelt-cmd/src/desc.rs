@@ -272,8 +272,10 @@ pub const USC_TILES: [(u32, [u32; 4]); 6] = [
 ];
 pub const USC_TILES_HELD_OUT: [u32; 2] = [16, 64];
 /// Linear targets: USC 0xe000249400 +0xc by size [meas s08 32x32, s13 100x36]; rule unknown. 100x36 is from s13.
-pub const USC_LINEAR_C: [((u32, u32), u32); 2] = [((32, 32), 0x8000_4400), ((100, 36), 0x8000_4460)];
-pub const USC_LINEAR_HELD_OUT: (u32, u32) = (100, 36);
+/// Measured linear USC +0xc words (the rule in `Desc::usc_linear_c` reproduces each).
+pub const USC_LINEAR_C: [((u32, u32), u32); 11] = [((32, 32), 0x8000_4400), ((100, 36), 0x8000_4460), ((64, 64), 0x8000_4460),
+    ((128, 128), 0x8000_4478), ((256, 32), 0x8000_4470), ((32, 256), 0x8000_4470), ((96, 48), 0x8000_4410), ((64, 32), 0x8000_4440),
+    ((1080, 2410), 0x8000_4458), ((200, 120), 0x8000_4470), ((48, 80), 0x8000_4460)];
 
 /// A whole render: clear + draws into a colour target, then a copy to a linear buffer.
 #[derive(Clone, Debug, PartialEq)]
@@ -332,14 +334,16 @@ impl Desc {
         }
     }
 
-    /// USC +0xc for a linear target, and whether it was measured for this size.
+    /// USC +0xc for a linear target, and whether this size is covered. Rule [fit: cap12 (9 linear sizes, 64x64 to
+    /// 1080x2410) + s08 + s13, all 11 right]: 0x80004400 | rev4(k & 15) << 3, k = pages of the image - 1. Meaning
+    /// unknown. Covered: 1, 2, 4 or 8 tiles below 256 on both sides (cap12: the other USC words and the TDM stream
+    /// address are right there; 6 tiles, 16+ tiles and sides of 256 differ elsewhere).
     pub fn usc_linear_c(&self) -> (u32, bool) {
-        let s = (self.width(), self.height());
-        let tab: Vec<_> = USC_LINEAR_C.iter().filter(|(k, _)| !(self.fit_only && *k == USC_LINEAR_HELD_OUT)).collect();
-        match tab.iter().find(|(k, _)| *k == s) {
-            Some((_, w)) => (*w, true),
-            None => (tab[0].1, false),
-        }
+        let (w, h) = (self.width() as u64, self.height() as u64);
+        let k = (page(w * 4 * h) / 0x1000 - 1) as u32;
+        let c = 0x8000_4400 | ((k & 15).reverse_bits() >> 28) << 3;
+        let (tx, ty) = self.target.tiles();
+        (c, [1, 2, 4, 8].contains(&(tx * ty)) && w < 256 && h < 256)
     }
 
     /// FBC entry 0 low nibble: 1 up to 128x128, 4 at 256x256 [meas s06 only], and whether it was measured.
@@ -379,5 +383,21 @@ impl Desc {
             return Err(Error::Vertices(v));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod linear_c_tests {
+    use super::*;
+
+    #[test]
+    fn linear_usc_c_rule_reproduces_every_capture() {
+        for &((w, h), want) in &USC_LINEAR_C {
+            let t = Target { width: w, height: h, tiling: Tiling::Linear, format: Format::Rgba8 };
+            assert_eq!(Desc::new(t).usc_linear_c().0, want, "{w}x{h}");
+        }
+        let ok = |w, h| Desc::new(Target { width: w, height: h, tiling: Tiling::Linear, format: Format::Rgba8 }).usc_linear_c().1;
+        assert!(ok(32, 32) && ok(64, 64) && ok(64, 32) && ok(100, 36));
+        assert!(!ok(96, 48) && !ok(128, 128) && !ok(256, 32) && !ok(1080, 2410));
     }
 }

@@ -20,9 +20,10 @@
 //! - The target: the GPU renders into a host mapping the executor was given ([`HostRegion`], on the phone a
 //!   `MAP_SHARED` memfd), wrapped with 22.0 at the vendor layout's image address. After the fence and the 13.1
 //!   invalidate the pixels are copied into the texture's CPU copy (what `read_pixels` and later blits read).
-//! - Hangs: a fence not signalled within `wait_ms` (default 1 s) or signalled later than `hang_us` after the kick
-//!   (default 5 ms) is a hang: the device is poisoned, nothing is freed, the render node stays open and the target
-//!   mapping is kept for good; the executor refuses every later submit ([`ExecError::Hung`]).
+//! - Hangs: a fence not signalled within `wait_ms` (default 1 s), or signalled later than `hang_us` (default 5 ms)
+//!   after the kick call returned or later than `total_us` (default 20 ms) counting the kick call (PHONE-RUNS.md
+//!   "Changed rules"). If the fences did signal, the picture is still invalidated and copied out first.
+//!   A hang poisons the device: nothing is freed, the render node stays open and the target mapping is kept for good; the executor refuses every later submit ([`ExecError::Hung`]).
 
 use crate::cmd::{CommandList, Executor};
 use crate::objects::FnRef;
@@ -58,7 +59,9 @@ mod draw {
         pub enum JobError {
             Kmd(Error),
             /// Not signalled in `wait_ms` (`timed_out`), or later than the hang limit. The device is poisoned.
-            Hang { what: &'static str, after_us: u64, timed_out: bool },
+            /// `timing`: what was measured (0 = not reached). `picture_read`: both fences signalled (too late), so the
+            /// target was invalidated and handed to `read` before the device was poisoned.
+            Hang { what: &'static str, after_us: u64, timed_out: bool, timing: Timing, picture_read: bool },
         }
 
         impl From<Error> for JobError {
@@ -72,7 +75,7 @@ mod draw {
         /// mapped until this returns and, if it returns [`JobError::Hang`] or the device is poisoned, for good.
         /// `read` gets the target after the fence and the invalidate, before the wrap goes away.
         pub unsafe fn render(dev: &Device, d: &Desc, snap: &Snapshot, target: *mut u8, wait_ms: i32, hang_us: u64,
-            read: &mut dyn FnMut(*const u8)) -> std::result::Result<Timing, JobError> {
+            total_us: u64, read: &mut dyn FnMut(*const u8)) -> std::result::Result<Timing, JobError> {
             let mem = MemContext::new(dev)?;
             for i in 0..16u32 {
                 let h = mem.open_heap(i)?;
@@ -142,16 +145,26 @@ mod draw {
                 })?;
                 let us = |t: Instant| t.duration_since(t0).as_micros() as u64;
                 let kick_us = us(Instant::now());
-                let hang = |what, after_us, timed_out| JobError::Hang { what, after_us, timed_out };
-                fta.wait(wait_ms).map_err(|_| hang("TA", us(Instant::now()), true))?;
+                let hang = |what, after_us, timed_out, timing, picture_read| JobError::Hang { what, after_us, timed_out, timing, picture_read };
+                let t = Timing { kick_us, ..Timing::default() };
+                fta.wait(wait_ms).map_err(|_| hang("TA", us(Instant::now()), true, t, false))?;
                 let ta_us = us(Instant::now());
-                f3d.wait(wait_ms).map_err(|_| hang("3D", us(Instant::now()), true))?;
+                let t = Timing { ta_us, ..t };
+                f3d.wait(wait_ms).map_err(|_| hang("3D", us(Instant::now()), true, t, false))?;
                 let d3_us = us(Instant::now());
-                if d3_us > hang_us {
+                let t = Timing { d3_us, ..t };
+                // PHONE-RUNS "Changed rules": a fence later than hang_us after the kick call returned, or later than
+                // total_us counting the kick call, stops everything.
+                if d3_us - kick_us > hang_us || d3_us > total_us {
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    let read_ok = imports.invalidate_all().is_ok();
+                    if read_ok {
+                        read(target);
+                    }
                     dev.poison(Error::FenceTimeout("render signalled after the hang limit"));
-                    return Err(hang("3D", d3_us, false));
+                    return Err(hang("3D", d3_us, false, t, read_ok));
                 }
-                Timing { kick_us, ta_us, d3_us }
+                t
             };
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             imports.invalidate_all()?;
@@ -285,8 +298,9 @@ pub enum ExecError {
     VendorData(String),
     /// smelt-kmd failed (bridge call, kernel).
     Kmd(String),
-    /// A fence did not signal in time, or signalled after the hang limit. Nothing was freed.
-    Hang { what: &'static str, after_us: u64, timed_out: bool },
+    /// A fence did not signal in time, or signalled after a limit. Nothing was freed. `timing` holds what was
+    /// measured; `picture_read`: the fences did signal and the texture's CPU copy holds the picture.
+    Hang { what: &'static str, after_us: u64, timed_out: bool, timing: Timing, picture_read: bool },
     /// An earlier submit hung: the executor runs nothing more.
     Hung,
 }
@@ -362,8 +376,10 @@ pub struct PvrExecutor {
     region: std::sync::Arc<HostRegion>,
     /// Longest fence wait (ms); default 1000.
     pub wait_ms: i32,
-    /// Hang limit after the kick (µs); default 5000.
+    /// Hang limit, from the return of the kick call to the last fence (µs); default 5000.
     pub hang_us: u64,
+    /// Hang limit from just before the kick call (µs); default 20000.
+    pub total_us: u64,
     state: Mutex<State>,
 }
 
@@ -378,6 +394,7 @@ impl PvrExecutor {
             region: std::sync::Arc::new(region),
             wait_ms: 1000,
             hang_us: 5000,
+            total_us: 20000,
             state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new() }),
         }
     }
@@ -510,19 +527,19 @@ impl PvrExecutor {
                 unsafe { std::ptr::copy_nonoverlapping(p, td.bytes.as_mut_ptr(), n) };
             };
             // SAFETY: the region's contract (HostRegion::new); on a hang it is kept for good below.
-            unsafe { draw::job::render(&dev, d, &snap, self.region.ptr, self.wait_ms, self.hang_us, &mut copy) }
+            unsafe { draw::job::render(&dev, d, &snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &mut copy) }
         };
         match r {
             Ok(t) => match dev.close() {
                 Ok(()) => Ok(t),
                 Err(e) => Err(ExecError::Kmd(e.to_string())),
             },
-            Err(draw::job::JobError::Hang { what, after_us, timed_out }) => {
+            Err(draw::job::JobError::Hang { what, after_us, timed_out, timing, picture_read }) => {
                 // Free nothing: keep the render node open and the target mapped for good.
                 std::mem::forget(dev);
                 state.kept.push(self.region.clone());
                 state.hung = true;
-                Err(ExecError::Hang { what, after_us, timed_out })
+                Err(ExecError::Hang { what, after_us, timed_out, timing, picture_read })
             }
             Err(draw::job::JobError::Kmd(e)) => {
                 if dev.is_poisoned() {

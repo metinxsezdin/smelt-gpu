@@ -10,9 +10,10 @@
 // compiler/tests/frag/cc1_move.ll, `clang -c -emit-llvm -x ir`): its fragment function ENTRY (default cc1_move) is
 // compiled by the executor; the vertex function name "tri_vertex" is mapped to the vendor's tri.vert.
 //
-// Hang rule: a fence later than 5 ms after the kick, or none within 1 s, is a hang: the executor frees nothing and
-// this program stops at once (exit 4) without unmapping the memfd or closing the device; the kernel cleans up at
-// process exit, as after rawtri. Exit: 0 PASS, 1 FAIL (wrong picture), 2 usage, 3 refused or kernel error, 4 hang.
+// Hang rule (PHONE-RUNS "Changed rules"): the last fence later than 5 ms after the kick call returned, later than
+// 20 ms counting the kick call, or none within 1 s, is a hang: the executor frees nothing. If the fences did signal,
+// the picture is still judged (printed, RESULT line); then this program exits 4 without unmapping the memfd or
+// closing the device; the kernel cleans up at process exit, as after rawtri. Exit: 0 PASS, 1 FAIL (wrong picture), 2 usage, 3 refused or kernel error, 4 hang.
 // Run on the phone only with iOS shut down. Kernel driver 26.1.6967606 only.
 
 use reims_vgpu::ApiPlatform;
@@ -208,11 +209,25 @@ fn main() {
     if let Some(f) = runs.last().and_then(|r| r.fragment.as_ref()) {
         println!("FRAG {entry}: {} words ({}), buffer {}, predicted pixel {:08x}", f.words.len(), f.confidence, f.binding, f.pixel);
     }
-    if exec.hung() {
-        println!("HANG: stopping; nothing freed, memfd stays mapped, device stays open");
-        std::process::exit(4); // no destructors: the executor and its region are never dropped
+    let hang = runs.last().and_then(|r| match &r.result {
+        Err(smelt_platform::ExecError::Hang { timing, picture_read, .. }) => Some((*timing, *picture_read)),
+        _ => None,
+    });
+    if let Some((t, _)) = hang {
+        println!("TIMES kick {} us, TA {} us after the kick, 3D {} us after the kick, total {} us",
+            t.kick_us, t.ta_us.saturating_sub(t.kick_us), t.d3_us.saturating_sub(t.kick_us), t.d3_us);
+    } else if let Some(Ok(t)) = runs.last().map(|r| &r.result) {
+        println!("TIMES kick {} us, TA {} us after the kick, 3D {} us after the kick, total {} us",
+            t.kick_us, t.ta_us - t.kick_us, t.d3_us - t.kick_us, t.d3_us);
     }
-    if status != CommandBufferStatus::COMPLETED {
+    let stop = |why: &str| -> ! {
+        println!("HANG: stopping ({why}); nothing freed, memfd stays mapped, device stays open");
+        std::process::exit(4); // no destructors: the executor and its region are never dropped
+    };
+    if exec.hung() && !matches!(hang, Some((_, true))) {
+        stop("no picture: a fence did not signal");
+    }
+    if status != CommandBufferStatus::COMPLETED && hang.is_none() {
         println!("FAILED");
         std::process::exit(3);
     }
@@ -245,6 +260,9 @@ fn main() {
     let pass = bad == 0 && copy_bad == 0 && written_outside == 0;
     println!("RESULT {} ok={ok} bad={bad} edge={edge} texture_copy_mismatch={copy_bad} written_outside={written_outside}",
         if pass { "PASS" } else { "FAIL" });
+    if hang.is_some() {
+        stop("fence over the limit; the picture above was judged");
+    }
     if dry {
         println!("DONE (dry: packets only, picture not checked)");
         return;

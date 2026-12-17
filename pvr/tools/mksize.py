@@ -162,9 +162,10 @@ def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, 
         words = list(tab[n]); warn('warning: USC words for %d tiles unknown; those of %d tiles used [guess]' % (t, n))
     if not fbc_on and not linear: words[3] = words[3] & ~0xff   # s10, s11: +c low byte 0 [meas, 32x32 only]
     if linear:
-        lc = {s: w for s, w in USC_LINEAR_C.items() if not (fitonly and s in HELD_LINEAR)}
-        if (W, H) in lc: words[3] = lc[(W, H)]
-        else: words[3] = lc[(32, 32)]; warn('warning: linear USC +0xc for %dx%d unknown; 32x32 value used [guess]' % (W, H))
+        # [fit cap12, 11 sizes incl. s08 s13]: low byte = bit-reversed (k & 15) << 3, k = pages of the image - 1
+        # (= the SPM buffer's page offset from 0x8000370000). Meaning unknown; bits of k above 3 never show.
+        k = (W * 4 * H + 0xfff) // 0x1000 - 1
+        words[3] = 0x80004400 | int('{:04b}'.format(k & 15)[::-1], 2) << 3
     u[0x3400 // 4:0x3410 // 4] = words
     # USC words at 0xe00024a000 (program of 3D +0x54) [meas s08 s10 s11 s12 s13]: +0/+4/+c change, size-independent,
     # when there is no FBC (linear, storage, mutable).
