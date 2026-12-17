@@ -42,8 +42,11 @@ S = [variant("blurA", TA_, [0.071, 0.19, 0.053, 0.083]), variant("blurB", TB_, [
 KA, KB = 0.0833, 0.1671; UC = (2.1, 1.9); WC_ = dict(wA=0.0943, wc=0.2117, wB=0.0661, wC=0.0379)
 PAT = {0: ("-b", "0"), 1: ("-a", "-a"), 2: ("-a", "0"), 3: ("-a", "+a"), 4: ("0", "-b"), 5: ("0", "-a"),
        7: ("0", "+a"), 8: ("0", "+b"), 9: ("+a", "-a"), 10: ("+a", "0"), 11: ("+a", "+a"), 12: ("+b", "0")}
+# Batch blurD: C with the sign of every a flipped (b, zeros, sum, registers, literals unchanged). Each a-sample moves to
+# its mirror within the same group, so the group sets and the picture equal C's; the program differs only in the signs.
+PATD = {i: tuple(("+a" if t == "-a" else "-a" if t == "+a" else t) for t in xy) for i, xy in PAT.items()}
 def kval(t): return 0.0 if t == "0" else (1 if t[0] == "+" else -1) * (KA if t[1] == "a" else KB)
-def variantC():
+def variantC(name="blurC"):
     L = "u.a.x"; Ux = ("u.a.y", "u.a.z")
     def ax(i, c):
         t = PAT[i][c]; v = "v0." + "xy"[c]
@@ -61,20 +64,23 @@ def variantC():
     tx = {i: G.tb(sample_word(x, y, 4, 4)) for i, (x, y) in co.items()}
     gsum = lambda g, c: sum(tx[j][c] for j in g)
     exp = [gsum(GROUPS[0], c) * w['wA'] + tx[CENTRE][c] * w['wc'] + gsum(GROUPS[1], c) * w['wB'] + gsum(GROUPS[2], c) * w['wC'] for c in range(4)]
-    return dict(name="blurC", frag=HD.replace("vec4 a; vec4 b; vec4 c; vec4 d;", "vec4 a;") + "void main() { " + body + " }\n",
+    return dict(name=name, frag=HD.replace("vec4 a; vec4 b; vec4 c; vec4 d;", "vec4 a;") + "void main() { " + body + " }\n",
                 expect=G.W(exp), exp=exp, co=co)
-def mainC(out):
-    g = paths.glslc(); s = variantC(); d0 = f"{out}/run"; shutil.rmtree(d0, ignore_errors=True)
-    d = f"{d0}/push/tex/blurC"; os.makedirs(d); shutil.copy(f"{out}/captri12v", d0 + "/push/captri")
+def mainC(out, name="blurC"):
+    g = paths.glslc(); s = variantC(name); d0 = f"{out}/run"; shutil.rmtree(d0, ignore_errors=True)
+    d = f"{d0}/push/tex/{name}"; os.makedirs(d); shutil.copy(f"{out}/captri12v", d0 + "/push/captri")
     for bn in ("vadump_gfx.so", "fulllog_gfx.so"): shutil.copy(os.path.join(os.path.dirname(out), "cap9", "push", bn), d0 + "/push/")
     for fn, txt, st in (("tri.vert", G.vert(G.VXY), "vert"), ("tri.frag", s["frag"], "frag")):
         open(f"{d}/{fn}", "w").write(txt)
         r = subprocess.run([g, "--target-env=vulkan1.1", "-fshader-stage=" + st, f"{d}/{fn}", "-o", f"{d}/{fn}.spv"], capture_output=True, text=True)
         if r.returncode: print("COMPILE FAIL", r.stderr[:400]); return 1
-    open(d0 + "/jobs.txt", "w").write(f"blurC log {G.G4} format=bgra8 tiling=linear ubo=1 ubomap=1 ubol=0 ubox={UC[0]} uboy={UC[1]} expect=0x{s['expect']:08x} tol=2 dir=tex/blurC\n")
-    pj = json.dumps(dict(blurC=dict(expect=f"0x{s['expect']:08x}", a=KA, b=KB, U=UC, w=WC_)))
+    open(d0 + "/jobs.txt", "w").write(f"{name} log {G.G4} format=bgra8 tiling=linear ubo=1 ubomap=1 ubol=0 ubox={UC[0]} uboy={UC[1]} expect=0x{s['expect']:08x} tol=2 dir=tex/{name}\n")
+    pj = json.dumps({name: dict(expect=f"0x{s['expect']:08x}", a=KA, b=KB, U=UC, w=WC_)})
     open(d0 + "/predictions.json", "w").write(pj); open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
-    print("blurC expect 0x%08x" % s["expect"], [round(x, 4) for x in s["exp"]]); return 0
+    print(name, "expect 0x%08x" % s["expect"], [round(x, 4) for x in s["exp"]]); return 0
+def mainD(out):
+    global PAT
+    PAT = PATD; return mainC(out, "blurD")
 def main(out):
     g = paths.glslc(); bad = 0
     d0 = f"{out}/run"; shutil.rmtree(d0, ignore_errors=True); os.makedirs(d0 + "/push/tex")
@@ -93,4 +99,4 @@ def main(out):
     open(d0 + "/predictions.json", "w").write(pj); open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
     print(len(S), "runs; failures", bad); return bad
 if __name__ == "__main__":
-    sys.exit(1 if (mainC(sys.argv[1]) if sys.argv[2:] == ["C"] else main(sys.argv[1])) else 0)
+    sys.exit(1 if (mainD(sys.argv[1]) if sys.argv[2:] == ["D"] else mainC(sys.argv[1]) if sys.argv[2:] == ["C"] else main(sys.argv[1])) else 0)
