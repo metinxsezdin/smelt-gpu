@@ -160,3 +160,9 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   2. If the flip creates a new distinct value or removes one, the number of add groups follows the number of distinct
      nonzero offsets, and the moves keep their form.
   3. No move group gains a sign bit.
+- **Prediction for D as prepared (blur_gen variant D: every a sign flipped), written before it runs:** the distinct
+  offsets stay the same set (x-a and x+a, y-a and y+a are all still used, only by other samples). So:
+  - still 8 add groups with the same 4 negated / 4 plain split, the same set of add words (order may change);
+  - still 14 moves with no sign bit;
+  - only which computed value goes to which sample pair changes (move sources / sample order).
+  If D shows a sign bit outside the 8 adds, the rule is wrong.
