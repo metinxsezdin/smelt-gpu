@@ -258,7 +258,7 @@ Pictures 8/8 as predicted (hash committed before the run). Main program = third 
   template holds as a hardware constant, or two roles sharing one slot with new different values. Test
   `chain_template_literals`: the same values give the captured block word for word (N = 6, 13); new weights change only
   their N slots.
-- a180a67ee73be1ea0 (INTR-NOTES 8): sample word 0 bit 26 = result block 4 vs 0 for every sample (no first-sample
+- a180a67ee73be1ea0 (INTR-NOTES 8), later withdrawn by it (chain6 sample 2 contradicts): bit 26 = block 4 vs 0 (no first-sample
   exception); weight field A = bits 6, 12, 20, 19, 29, 28 [fit on counts].
 - Open: offsets that the template takes from the constant table (choose template values off the table to free them);
   a different N needs its own captured template.
