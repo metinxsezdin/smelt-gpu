@@ -11,7 +11,8 @@ Pointers checked (offsets in the 3D command / PDS heap, OWNGEN-NOTES, GFX-NOTES 
 - 3D +0x1d0 / +0x1e8  DMA PDS data    -> {addr lo, addr hi, ctrl 0x9.......}, source mapped
 - 3D +0x1e4 second end-of-tile program (partial render): PDS data 0xda0001d980 word 0 -> DOUTU -> USC program, whose
   words +0..+0xc give the SPM buffer size and address (ATTACH-NOTES 16, size.rs scatter); [spm, spm+size) must lie
-  in tri_va.bin or in an allocation passed with --alloc VA:SIZE (the runner's hidden buffers). A partial render
+  in a buffer named as SPM (--spm-alloc VA:SIZE) and overlap no prepared buffer
+  and no other runner buffer (--alloc VA:SIZE, the hidden list). A partial render
   writes there; unallocated means a page fault the first time the parameter buffer fills.
 - 0xed entry of st+0x14 (if bit 31)    -> per-pixel DOUTU block -> USC program; code >> 8 -> code word;
                                           word 3 -> DOUTI block (code word with the end bit after the pairs)
@@ -81,6 +82,7 @@ def check(d):
 HI = {16: 14, 17: 13, 18: 10, 19: 3, 20: 5, 21: 8, 22: 7, 23: 6, 24: 4, 25: 11}   # address bit -> high-half bit
 LO = {12: 6, 13: 5, 14: 4, 15: 3}                                                  # address bit -> low-byte bit
 extra_allocs = []
+spm_alloc_list = []   # --spm-alloc VA:SIZE: the buffer the runner gives the SPM
 strict_spm = False   # --strict-spm: refuse; otherwise printed as a warning (no partial render seen at our sizes)
 
 
@@ -100,13 +102,20 @@ def spm(w):
     return 0x8000000000 | unscatter(ws[2], ws[3]), unscatter(ws[0], ws[1])
 
 
-def spm_errs(w, allocs):
+def spm_errs(w, allocs, spm_allocs=None):
+    """Each SPM page must lie in a buffer named as SPM (--spm-alloc) and in no other buffer: not a prepared buffer
+    of tri_va.bin, not another runner buffer (--alloc)."""
+    spm_allocs = spm_allocs if spm_allocs is not None else spm_alloc_list
     r = spm(w)
     if r is None: return []
     a, n = r
-    covered = lambda x: w(x) is not None or any(v <= x < v + sz for v, sz in allocs)
-    miss = [x for x in range(a, a + max(n, 0x1000), 0x1000) if not covered(x)]
-    return ['3D +0x1e4 partial render: SPM %#x size %#x, pages not allocated: %s' % (a, n, ' '.join(hex(x) for x in miss[:4]))] if miss else []
+    inside = lambda x, l: any(v <= x < v + sz for v, sz in l)
+    errs = []
+    for x in range(a, a + max(n, 0x1000), 0x1000):
+        if w(x) is not None: errs.append('%#x is a prepared buffer of tri_va.bin' % x)
+        elif inside(x, allocs): errs.append('%#x is in another runner buffer (--alloc)' % x)
+        elif not inside(x, spm_allocs): errs.append('%#x not allocated as SPM (--spm-alloc)' % x)
+    return ['3D +0x1e4 partial render: SPM %#x size %#x: %s' % (a, n, '; '.join(errs[:4]))] if errs else []
 
 
 def check_dir(d):
@@ -118,6 +127,8 @@ if __name__ == '__main__':
     bad = 0
     args = sys.argv[1:]
     if '--strict-spm' in args: args.remove('--strict-spm'); strict_spm = True
+    while '--spm-alloc' in args:
+        i = args.index('--spm-alloc'); v, sz = args[i + 1].split(':'); spm_alloc_list.append((int(v, 16), int(sz, 16))); del args[i:i + 2]
     while '--alloc' in args:
         i = args.index('--alloc'); v, sz = args[i + 1].split(':'); extra_allocs.append((int(v, 16), int(sz, 16))); del args[i:i + 2]
     for d in [x for x in args if os.path.isfile(os.path.join(x, "tri.cmd"))]:
