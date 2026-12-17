@@ -32,7 +32,7 @@ fn hm1_draw_part() {
         shared: Some(sl.iter().map(|&(d, w, a)| Dma { src: if a >= consts && a < consts + 0x100 { Src::Push((a - consts) as u32) } else { Src::Va(a) }, dst: d, words: w }).collect()),
         vs_outputs: (2..=16).find(|&n| smelt_cmd::draws::vertex_header(n) == Some(s[20])).unwrap(),
     };
-    let opt = DrawOpts { vs_data: Some((vs.clone(), vs_n, s[23] >> 22)), no_literals: true, no_frag_block: true, shared_no_doutu: true };
+    let opt = DrawOpts { vs_data: Some((vs.clone(), vs_n, s[23] >> 22)), no_literals: true, no_frag_block: true, shared_no_doutu: true, frag_doutu_hi: None };
     let pipe = Pipe { sh_code: s[2], vs_code: s[22], usc_vs, usc_sh: 0, usc_frag: 0, ed: full[5] & 0xfff, blend: false, fetch: false, literals: [0; 4] };
     let mut p = Programs::vendor32();
     p.consts = consts;

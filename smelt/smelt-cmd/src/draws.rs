@@ -339,6 +339,7 @@ pub fn vertex_header(outputs: u32) -> Option<u32> {
         5 => Some(0x0828_0078),
         6 => Some(0x0830_006c),
         8 => Some(0x0840_005c),
+        10 => Some(0x0850_0050), // [meas v10_all, aee9542a0f753fc1b, matched its prediction]
         12 => Some(0x0860_0048),
         _ => None,
     }
@@ -354,7 +355,8 @@ pub fn layout_prog(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DrawOpts {
     /// Vertex PDS data from the caller (pds.rs: fetch DMAs + DOUTU): (words, block size in words, attribute
-    /// the high field of the VDM size word `nb << 22 | (size / 4) << 1`: ceil(R / 2), R = highest fetched register + 1,
+    /// the high field of the VDM size word `nb << 22 | (size / 4) << 1`: from the compiled program (vertex.rs
+    /// VertexProgram.vdm_w23_inputs; ceil(R / 2) of the R registers it uses, fetched ones in 410 of 424 captures,
     /// aee9542a0f753fc1b's rule over ~800 va captures) [HM1: 20 words, R 6 -> nb 3 -> 0x00c0000a].
     pub vs_data: Option<(Vec<u32>, usize, u32)>,
     /// No literal block: the state follows the push block directly (consts + 0x100) [HM1].
@@ -363,6 +365,10 @@ pub struct DrawOpts {
     pub no_frag_block: bool,
     /// The shared block has no DOUTU (no shared program) [HM1].
     pub shared_no_doutu: bool,
+    /// Second word of the fragment block's DOUTU, from the compiled program (None = 2, the layout_prog form).
+    /// [meas: 2 in cap19 and most captures; 0 in blurBL (per-draw program), c23vs p_pair/p_pairo, cap24 k2/k4;
+    /// rule open]
+    pub frag_doutu_hi: Option<u32>,
 }
 
 /// [`layout_prog`] with [`DrawOpts`] per draw (missing entries = default).
@@ -449,7 +455,7 @@ pub fn layout_prog_opt(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Pr
             dst: d.dst,
             words: d.words,
         };
-        let usc = Some((pi.usc_frag, 2 * !pi.blend as u32));
+        let usc = Some((pi.usc_frag, op.frag_doutu_hi.unwrap_or(2 * !pi.blend as u32)));
         let fs = match pg {
             Some(g) => frag_block(&g.frag.iter().map(resolve).collect::<Vec<_>>(), if g.frag_doutu { usc } else { None }),
             _ => frag_block(&[FragDma { src: colour, dst: 1 + pi.blend as u32, words: 4 }], usc),
