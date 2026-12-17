@@ -211,3 +211,10 @@ to SP/cap21/blind). Rules frozen in 7a0bb7f; 49868b2 only changed the old test.
 - Open: word B bit 11 for R32F stored at tile offset 4. cap21 D_allst_32 (log, no copy) has 6c20019c; cap14 e01 (va, copy
   of colour 2) has 6420019c, with the same attachments. Batch 24 (4 runs, gencap24.py) crosses mode and copy.
   Prediction (frozen before the run): bit 11 follows the copy (absent with readatt=2), not the capture mode.
+- Batch 24 (18:49, 4 runs, no stop): bit 11 is present in all four (va and log, with and without the copy). The prediction
+  (it follows the copy) was wrong. cap14 e01 used the same captri binary, vadump library, CONFIG10 line and shaders (md5 and
+  diff checked) and still has 6420019c. The other cap14 runs with a group at tile offset 4 (e04, e06, e08, e09, e10, e12)
+  also lack the bit. So the bit does not follow the config. Reading: with the platexec agent's scatter of address bits
+  into `19c` immediates (high-half bit 11 = address bit 25), the tile-offset bits 6/4/11 are address bits 23/24/25
+  (offset x 8 MiB), and cap14 used another base for the third group. The rule keeps bit 11 (6 of 6 runs today);
+  cap14's seven offset-4 groups stay unexplained (attach.py check: cap14 fit 257/265 with the bit).

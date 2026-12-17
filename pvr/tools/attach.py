@@ -89,7 +89,7 @@ def store_group(slot, fmt, k, last, off):
     """One store group (rule, cap10 fit). k = index among stored groups, off = tile offset in words."""
     if fmt not in FCODE: return None
     one = WORDS[fmt] == 1
-    b = FCODE[fmt] | (off & 1) << 6 | (off >> 1 & 1) << 4      # [fit; off 3 -> 0x50 in e05]
+    b = FCODE[fmt] | (off & 1) << 6 | (off >> 1 & 1) << 4 | (off >> 2 & 1) << 11  # [fit; off 3 -> 0x50 in e05; bit 11: cap21/cap24, absent in cap14]
     d = {0: 0x0, 1: 0x2, 2: 0x8}[k] | (0x4 if one else 0)
     w = [0x0000019c, 0x80000400 | {0: 0, 1: 4, 2: 2}[slot], b << 16 | 0x019c, 0x80004428 if fmt == 'r32f' else 0x80004420,
          d << 12 | 0x019c, 0x80010400]
