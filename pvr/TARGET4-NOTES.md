@@ -364,14 +364,45 @@ Durable folder for the scratch files named here: `B=/Users/ecemnurerdem/idroid-b
 - [offline] Test `own_vertex_tex` (compiler/tests/vert/vp_tex.ll): our moves-only vertex program (pos in o0-3, uv in o4-5).
   Not yet run on the phone.
 
-**Not confirmed, or seen only once**
-- vb_32x32 through phone_present FAILED: the target was untouched.
-  - Candidate cause: its vertex buffer at 0x8041000000 lay inside phone_present's texture import window
-    0x8040000000..0x8080000000. Commit 1a36f97 now refuses buffers there. Not proven.
-  - vb_rawtex FAIL was an invalid test: its input lacked the PM meta page 0xfa00002000.
-  - Two runs would separate the causes. Both are frozen and have never run:
-    - `$B/sep/sepA.sh`: vertex buffer moved to 0x8000373000.
-    - `$B/vbtex2/vbtex2.sh`: PM page restored.
+**Phone results 2026-12-17 20:51 (user's yes, rawtex)**
+- [meas] fin_rgb_ours, fin_a_ours and fma2own PASS 1024/1024. These are the first phone runs of our compiler's
+  per-pixel program (fin_*) and of write form 805360ea (fma2own).
+- [meas] sepA and vbtex2 draw NOTHING: 0/1024, target untouched (0xa5a5a5a5), no fault, every fence under 5 ms.
+  Logs: `$B/hmown/runs/sepA.txt` and `vb_rawtex_pm.txt`. So neither the vertex buffer address (import window) nor the
+  missing PM page is the cause of the vb_32x32 failure. Those two candidates are withdrawn.
+
+**Offline comparison: sep/A against k03full (passes), hm_asm2 and fin_rgb_ours (both pass)**
+- Script: `$B/sep/cmp4.py $B`, which compares every page, flag and word. tri.cmd was compared separately.
+- tri.cmd:
+  - TA +0xa0 is 0 in sep/A, vbtex and vbtex2 (the sync word). Not a cause: rawtex overwrites it with its own sync
+    address (sepA log line 51).
+  - 3D +0x54/+0x1d0/+0x1e8 differ only by the PDS placement, which also differs between the passing inputs.
+  - The target words are equal to the passing inputs (target 0x800036f000 in all of them).
+- Words zeroed as unreached:
+  - Only 5 words are zero in sep/A and non-zero in all three passing inputs.
+  - 0xda0001f080..88: k03full's PDS block, which sep/A has 0x20 further on.
+  - 0xe00024954c/50: leftover code after our vertex program, which gfxreach shows is not reached.
+  - The fixed::NEEDED code that hm_asm2 keeps is otherwise present in sep/A, and the zeroed heaps match hm_asm2's,
+    which passes. Not a cause.
+- Programs (gfxreach): the per-pixel program at 0xe000249600..0x61c is the same reached range as in k03full. The
+  vertex slot 0xe000249480 holds our 7-word vp_tex; k03full's vertex program there runs to 0x249568.
+- Pages: sep/A alone has its texture at 0x8040000000 with flags 0x33. The three passing inputs have it at 0x8000370000
+  (flags 0xa900000000000033 in k03full), and sep/A lacks 0x8000370000 and 0x8000374000.
+
+**Ranked causes for "nothing drawn"**
+1. The vertex stage of the assembled vb job. The job has never drawn in any form: with vp_tex (sepA, vbtex2), with the
+   vendor wt program through phone_present (vb_32x32), and job_32x32 has never run. A target that stays untouched
+   with no fault fits primitives that are culled or clipped, or zero vertices. Unique to sep/A among the four inputs:
+   vp_tex (6 outputs, uv in slots 4-5, w23 = 3), the vertex fetch layout (stride 0x20, binding size 0x60) and the vb
+   VDM words. hm_asm2 also fetches vertices and passes, so fetching as such works.
+2. Texture page and image state: address 0x8040000000 and flags 0x33, unlike every passing input. A wrong sample would
+   still write pixels, so this ranks below 1.
+3. Zeroed words and tri.cmd: ruled out above.
+
+**The one next run:** sep/A with the vertex stage of hm_asm2 (HM's vertex program, its varying state words, its VDM
+words), and the texture moved to 0x8000370000 as in the passing inputs. Build it with pairjob.rs, freeze it with
+the recipe below, and run it. A PASS (texture visible) puts the cause in vp_tex or the vb vertex layout. A blank
+picture puts it in the vb fragment/background state.
 
 **Shape B: stopped with 110 reached words differing**
 - Capture: cap19 B_bgra8ld_mh_mr_32. Built with `examples/pass_assemble.rs DIR RUN OUT`, then compared with
@@ -398,7 +429,7 @@ c1 or c2. So the single next thing to prove is the 3-target layout with a draw t
 **Guarded run-script recipe**
 
 Examples: `$B/fma2own/fma2own.sh`, `$B/finown/fin_rgb/fin_rgb_ours.sh`, `$B/finown/fin_a/fin_a_ours.sh`,
-`$B/vbtex2/vbtex2.sh`, `$B/sep/sepA.sh`. Never start one without the user's go.
+`$B/vbtex2/vbtex2.sh`, `$B/sep/sepA.sh` (all five ran at 20:51; results above). Never start one without the user's go.
 
 1. Checks before the phone lock. Each failure exits 5.
    - PHONE-STOP absent (exit 4 if present).
@@ -431,7 +462,7 @@ Examples: `$B/fma2own/fma2own.sh`, `$B/finown/fin_rgb/fin_rgb_ours.sh`, `$B/fino
    - Expected exits for those cases: 0 2 1 1 1 1, and 4 when PHONE-STOP is present.
 6. rawtex takes `--expect` as ABGR. On a BGRA8 target (3D +0xf8 = 0x00182900) it swaps R and B before comparing.
 
-Frozen and never run. sha256 of each input's tri_va.bin (full hashes are in each folder's input.sha256):
+Run 20:51: fma2own/fin_rgb/fin_a PASS, vbtex2 drew nothing. sha256 of each input's tri_va.bin (full hashes are in each folder's input.sha256):
 
 | Input | tri_va.bin sha256 (prefix) |
 |---|---|
