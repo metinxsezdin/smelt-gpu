@@ -426,8 +426,10 @@ impl Desc {
                 return Err(Error::Unmeasured(format!("RGBA16F {w}x{h}: SPM state +0x20 whole word measured at 32x32 optimal only (w03_h1)")));
             }
             if !self.force {
-                return Err(Error::Unmeasured("RGBA16F run: the clear value in half, the 8-byte readback copy and PDS data +0x88 \
-                    (w03_h1 90000002, cap28 load runs 90000001) are not settled".into()));
+                // settled: the half clear (passes::half_clear_words, cap27 h1 / cap29) and PDS +0x88 (= the clear DMA's
+                // word count, passes::clear_setup: 2 with CLEAR, 1 with LOAD; build an RGBA16F target with passes::pass_job)
+                return Err(Error::Unmeasured("RGBA16F run: the TDM readback command for 8-byte pixels is not captured \
+                    (stream +0x84 002d2100 is, cap27; command: batch cap30, log mode)".into()));
             }
         }
         if !self.force {

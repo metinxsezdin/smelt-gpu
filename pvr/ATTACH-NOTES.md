@@ -364,3 +364,14 @@ Batch 29 scored (ran 20:29, both PASS; plan.txt frozen in f95c324):
 - `rgba16f_target` is now a rule within limits: optimal, both sides >= 20, padded bytes (Wp*Hp*8) <= 16 MiB; linear
   32x32 only. It also gives `fbc_units` = max(padded >> 16, 1). Covers 3,111 of run1's 3,547 RGBA16F-colour-0 passes;
   outside: 280x12 (219), 74x6 / 76x8 (146), narrow 2..8 x 96..124 (~70).
+RGBA16F run blockers (offline, after cap29):
+- PDS data +0x88 = the clear DMA's word count (clear_setup: CLEAR RGBA16F 2 -> 90000002 in w03_h1, LOAD 1 -> 90000001
+  in cap28 s1/s3): settled by building RGBA16F targets with `pass_job` (tile words 2), not the single-word path.
+- Half clear: `passes::half_clear_words` (cap27 h1, w03_h1). Clear values with a LOAD: 04001100 first, then the cleared
+  attachments' words in attachment order; the second DMA word 04001104 with a LOAD (cap6/10/14 load runs, cap19 B).
+- Clear values address: term + 4 * (term words - 5), right on cap19 5/5 with the shader's real literal block; the
+  draw state address is checked too now (pass_draws_placement_cap19).
+- `tile_mask_word` (d684/784/884): 157/158; **open: cap14 l04_ld01** (two loads, 000d0004 vs rule 000d0002).
+- Readback: the TDM stream for 8-byte pixels is in the va dumps (cap27 h2/h3 0x8000398000: +0x84 002d2100 vs RGBA8
+  002da100), the TDM command is not (va mode). Batch 30 (`sh/gencap30.py`, SP/cap30/go.sh, 2 log runs, optimal and
+  linear, predictions frozen, optcheck + runcap --list clean): prepared, not run.

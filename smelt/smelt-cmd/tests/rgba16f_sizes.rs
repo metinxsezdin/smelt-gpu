@@ -22,5 +22,5 @@ fn rgba16f_fbc_and_image_state_per_size() {
     let mut d = desc(74, 6); // below the rule's 20-pixel side (64x64 is inside the rule since 36db112)
     assert!(d.check().unwrap_err().to_string().contains("not in passes::RGBA16F_SIZES"));
     d = desc(32, 32);
-    assert!(d.check().unwrap_err().to_string().contains("PDS data +0x88"));
+    assert!(d.check().unwrap_err().to_string().contains("TDM readback command"));
 }

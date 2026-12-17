@@ -795,3 +795,37 @@ pub fn tile_mask_word(atts: &[Attachment]) -> Result<u32, Error> {
     let cleared: u32 = atts.iter().filter(|a| a.load == LoadOp::Clear).map(|a| a.format.words()).sum();
     Ok(mask << 16 | (cleared.div_ceil(2) * 2).max(2))
 }
+
+/// RGBA16F clear value words: R | G << 16, B | A << 16, each float rounded to the nearest half (ties to even), no clamp
+/// [meas cap27 h1, cap29 f1, w03_h1].
+pub fn half_clear_words(c: [f32; 4]) -> [u32; 2] {
+    let h = |f: f32| -> u32 {
+        let x = f.to_bits();
+        let (s, e, m) = (x >> 16 & 0x8000, (x >> 23 & 0xff) as i32, x & 0x7f_ffff);
+        if e == 0xff { return s | 0x7c00 | if m != 0 { 0x200 } else { 0 }; }
+        let ee = e - 127 + 15;
+        if ee >= 31 { return s | 0x7c00; }
+        if ee <= 0 {
+            if ee < -10 { return s; }
+            let m = m | 0x80_0000;
+            let sh = (14 - ee) as u32;
+            let (mut v, r, half) = (m >> sh, m & ((1 << sh) - 1), 1u32 << (sh - 1));
+            if r > half || (r == half && v & 1 == 1) { v += 1; }
+            return s | v;
+        }
+        let (mut v, r) = ((ee as u32) << 10 | m >> 13, m & 0x1fff);
+        if r > 0x1000 || (r == 0x1000 && v & 1 == 1) { v += 1; }
+        s | v
+    };
+    [h(c[0]) | h(c[1]) << 16, h(c[2]) | h(c[3]) << 16]
+}
+
+#[cfg(test)]
+mod half_tests {
+    #[test]
+    fn half_clear_words_measured() {
+        assert_eq!(super::half_clear_words([0.1, 0.5, 2.5, -1.0]), [0x3800_2e66, 0xbc00_4100]); // cap27 h1
+        assert_eq!(super::half_clear_words([0.0, 0.0, 0x40 as f32 / 255.0, 1.0]), [0, 0x3c00_3404]); // w03_h1
+        assert_eq!(super::half_clear_words([65520.0, 1.5, -0.25, 0.333]), [0x3e00_7c00, 0x3554_b400]);
+    }
+}
