@@ -303,3 +303,73 @@ accepted (both functions): 0 binds = 0.0 %, 0 of 302 pipeline states
 | fragment: texture query, D2, lod -, no coord | 0 | 0.0 | 84 | 0.1 |
 | fragment: depth / point-size output | 0 | 0.0 | 84 | 0.1 |
 
+
+## Census after the main vertex shape (80e7549) and the texture result struct
+
+Vertex: P1 + uv fma from a second buffer is selected (cap23 7/7 identical). Texture calls now return {colour, residency}; the struct-member refusal is gone (residency use is refused by name; none in run1). Accepted share: 0.0 %. The first vertex refusal (60.0 %) is the same uv fma next to a moved colour (s_full shape, captured in c23vs, not yet selected). Fragment intrinsics are named one by one.
+
+binds counted: 135490 over 302 specialised pipeline states (0 binds with an unresolved pipeline not counted)
+accepted (both functions): 0 binds = 0.0 %, 0 of 302 pipeline states
+
+| refusal category | binds (first refusal) | % | binds (any refusal) | % |
+|---|---|---|---|---|
+| vertex: attr * scale + offset beside other outputs (not captured) | 81347 | 60.0 | 81347 | 60.0 |
+| fragment: control flow (branches) | 808 | 0.6 | 55160 | 40.7 |
+| fragment: 16/8-bit integers | 0 | 0.0 | 51330 | 37.9 |
+| fragment: intrinsic air.any | 0 | 0.0 | 50987 | 37.6 |
+| fragment: texture sample offset, D2, lod bias | 0 | 0.0 | 49249 | 36.3 |
+| fragment: colour attachment input (in-place read) | 0 | 0.0 | 39862 | 29.4 |
+| vertex: 16/8-bit integers | 26461 | 19.5 | 26461 | 19.5 |
+| fragment: intrinsic air.fast_saturate | 0 | 0.0 | 15461 | 11.4 |
+| vertex: matrix form not captured | 13729 | 10.1 | 13729 | 10.1 |
+| fragment: 16-bit memory | 0 | 0.0 | 10043 | 7.4 |
+| fragment: texture sample offset, D2, lod level | 6808 | 5.0 | 6808 | 5.0 |
+| fragment: null struct constant | 0 | 0.0 | 6436 | 4.8 |
+| fragment: integer / conversion ops | 0 | 0.0 | 4652 | 3.4 |
+| fragment: intrinsic air.fast_clamp | 0 | 0.0 | 4038 | 3.0 |
+| fragment: intrinsic air.fwidth | 0 | 0.0 | 2875 | 2.1 |
+| fragment: texture sample offset, D2, lod bias const | 301 | 0.2 | 2263 | 1.7 |
+| fragment: no library blob (source or unknown library) | 0 | 0.0 | 1877 | 1.4 |
+| vertex: no library blob (source or unknown library) | 1877 | 1.4 | 1877 | 1.4 |
+| vertex: output undef / not plain | 1876 | 1.4 | 1876 | 1.4 |
+| fragment: intrinsic air.dot | 0 | 0.0 | 1874 | 1.4 |
+| vertex: other | 1834 | 1.4 | 1834 | 1.4 |
+| fragment: intrinsic air.mix | 0 | 0.0 | 1709 | 1.3 |
+| fragment: intrinsic air.fmax | 0 | 0.0 | 1657 | 1.2 |
+| fragment: intrinsic air.fast_sqrt | 0 | 0.0 | 1614 | 1.2 |
+| fragment: intrinsic air.fma | 0 | 0.0 | 1217 | 0.9 |
+| fragment: unsupported intrinsic call | 0 | 0.0 | 719 | 0.5 |
+| vertex: depth / point-size output | 449 | 0.3 | 449 | 0.3 |
+| fragment: point coordinate input | 0 | 0.0 | 449 | 0.3 |
+| fragment: extra colour outputs | 0 | 0.0 | 405 | 0.3 |
+| fragment: intrinsic air.saturate | 0 | 0.0 | 276 | 0.2 |
+| fragment: intrinsic air.rsqrt | 0 | 0.0 | 258 | 0.2 |
+| fragment: intrinsic air.fast_rsqrt | 0 | 0.0 | 258 | 0.2 |
+| fragment: 64-bit integer | 0 | 0.0 | 256 | 0.2 |
+| fragment: GEP index not 32-bit | 0 | 0.0 | 256 | 0.2 |
+| fragment: local pointer (alloca/threadgroup) | 0 | 0.0 | 256 | 0.2 |
+| fragment: intrinsic air.fast_floor | 0 | 0.0 | 229 | 0.2 |
+| fragment: intrinsic air.fmin | 0 | 0.0 | 146 | 0.1 |
+| fragment: texture query, D2, lod - | 0 | 0.0 | 84 | 0.1 |
+| fragment: depth / point-size output | 0 | 0.0 | 84 | 0.1 |
+| fragment: intrinsic air.fabs | 0 | 0.0 | 41 | 0.0 |
+| fragment: intrinsic air.fract | 0 | 0.0 | 32 | 0.0 |
+| fragment: intrinsic air.clamp | 0 | 0.0 | 15 | 0.0 |
+| fragment: insertvalue | 0 | 0.0 | 14 | 0.0 |
+| fragment: struct member of a call result | 0 | 0.0 | 14 | 0.0 |
+| fragment: array type | 0 | 0.0 | 14 | 0.0 |
+
+If solved (a pipeline counts once none of its refusals is left):
+
+| category solved | alone: binds accepted | % | cumulative (this and all above) | % |
+|---|---|---|---|---|
+| vertex: attr * scale + offset beside other outputs (not captured) | 0 | 0.0 | 0 | 0.0 |
+| fragment: control flow (branches) | 808 | 0.6 | 808 | 0.6 |
+| fragment: 16/8-bit integers | 0 | 0.0 | 808 | 0.6 |
+| fragment: intrinsic air.any | 0 | 0.0 | 808 | 0.6 |
+| fragment: texture sample offset, D2, lod bias | 0 | 0.0 | 42298 | 31.2 |
+| fragment: colour attachment input (in-place read) | 0 | 0.0 | 72537 | 53.5 |
+| vertex: 16/8-bit integers | 0 | 0.0 | 79150 | 58.4 |
+| fragment: intrinsic air.fast_saturate | 0 | 0.0 | 91528 | 67.6 |
+| vertex: matrix form not captured | 1338 | 1.0 | 94977 | 70.1 |
+| fragment: 16-bit memory | 0 | 0.0 | 105020 | 77.5 |

@@ -19,8 +19,22 @@ def category(stage, r):
     """Refusal text -> a short operation category (no names, no numbers)."""
     r = re.sub(r'`[^`]*`', '', r)
     m = re.search(r'texture form: ([^(]*)', r)
-    if m: return '%s: texture %s' % (stage, m.group(1).strip().rstrip(','))
+    if m:  # the coordinate source alone never decides a pass: merged (proposal of the pass analysis)
+        f = re.sub(r', (coord from a varying|computed coord|no coord)$', '', m.group(1).strip().rstrip(','))
+        return '%s: texture %s' % (stage, f)
+    m = re.search(r'call to (air\.[\w.]+)', r)
+    if m: return '%s: intrinsic %s' % (stage, re.sub(r'\.v\d+\w+$|\.[fi]\d+$', '', m.group(1)))
     rules = [
+        (r'extractvalue from Val', 'struct member of a call result'),
+        (r'residency', 'texture residency member'),
+        (r'pointer that is not a buffer', 'local pointer (alloca/threadgroup)'),
+        (r'struct constant Null', 'null struct constant'),
+        (r'undef or not a plain value', 'output undef / not plain'),
+        (r'insertvalue', 'insertvalue'),
+        (r'type Array', 'array type'),
+        (r'GEP index that is not a 32-bit', 'GEP index not 32-bit'),
+        (r'64-bit integer', '64-bit integer'),
+        (r'scale \+ offset next to moved|scale \+ offset without|scale \+ offset of a half', 'attr * scale + offset beside other outputs (not captured)'),
         (r'ColorInput', 'colour attachment input (in-place read)'),
         (r'Int\(16\)|Int\(8\)', '16/8-bit integers'),
         (r'Depth|PointSize', 'depth / point-size output'),

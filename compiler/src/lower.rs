@@ -85,6 +85,8 @@ struct Cx<'a> {
     nalloca: u32,
     /// AIR result type of every instruction lowered so far.
     vtys: HashMap<Value, TypeId>,
+    /// Texture calls returning {colour, residency} (Metal's sample result struct).
+    tex_structs: std::collections::HashSet<Value>,
 }
 
 /// Bindings of `alloca`s (private memory); never a real buffer binding.
@@ -541,6 +543,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         locals: HashMap::new(),
         nalloca: 0,
         vtys: HashMap::new(),
+        tex_structs: Default::default(),
     };
     let Type::Function { params, .. } = cx.ty(func.ty).clone() else {
         return Err(Error::Invalid("entry type is not a function".into()));
@@ -884,6 +887,9 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         LV::Agg(a)
                     }
                     InstKind::ExtractValue { agg, indices } => {
+                        if cx.tex_structs.contains(agg) && indices.first() != Some(&0) {
+                            return Err(unsup("texture residency member used (sparse textures): no hardware form known"));
+                        }
                         let mut cur = cx.lv(*agg)?;
                         for &k in indices.iter() {
                             cur = match cur {
@@ -1267,7 +1273,20 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                 Err(Error::Unsupported(s))
                     if collect.is_some() && !matches!(inst.kind, InstKind::Ret(_)) =>
                 {
+                    let texture = s.starts_with("texture form:");
                     collect.as_mut().unwrap().push(s);
+                    // a refused texture call returning {colour, residency}: a placeholder colour member, the residency
+                    // member left out (its use is refused by name below)
+                    if let (true, Type::Struct { fields, .. }) = (texture, cx.ty(inst.ty).clone()) {
+                        let ty = cx.our_ty(fields[0]).unwrap_or(Ty::scalar(Scalar::F32));
+                        let u =
+                            cx.f.push(ty, Op::Const(vec![None; ty.lanes.max(1) as usize]));
+                        let mut a = vec![Some(LV::Val(u))];
+                        a.resize(fields.len(), None);
+                        cx.tex_structs.insert(Value::Inst(id));
+                        cx.vals.insert(Value::Inst(id), LV::Agg(a));
+                        continue;
+                    }
                     let ty = cx.our_ty(inst.ty).unwrap_or(Ty::scalar(Scalar::F32));
                     let u =
                         cx.f.push(ty, Op::Const(vec![None; ty.lanes.max(1) as usize]));
