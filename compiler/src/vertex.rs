@@ -44,6 +44,9 @@ pub struct Layout {
     pub flat: Vec<String>,
     /// Varying keys in location order; empty = the order of their first store.
     pub varying_order: Vec<String>,
+    /// Locations whose vertex format is half (Metal `MTLVertexFormatHalf4`): fetched packed, two halves per register
+    /// (TARGET4-NOTES 7, H1); give their words in `attr_words` (half4 = 2).
+    pub half_attrs: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +93,42 @@ pub struct VertexProgram {
     pub varyings: Vec<VaryingSlot>,
     /// Output slot count.
     pub outputs: u8,
+    /// Uniform words the shared PDS program copies to S0.. (binding, byte offset, words) for a matrix transform
+    /// (`90000010` = 16 words to ao 0 in m_uq / m_qu) [meas].
+    pub uniform_dma: Option<(u32, u32, u32)>,
+}
+
+/// A computed output component (TARGET4-NOTES 7).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    /// One row of `uniform mat4 * vec4 attribute`; `a[c]` = shared register multiplied by attribute component c (M1).
+    Mat { a: [u8; 4] },
+    /// A half attribute component moved to a varying: register, high half (rule H1).
+    Half { reg: u8, high: bool },
+}
+
+/// M1 group templates (A and bit 41 cleared; B = R4 + c built in) [fit cap8 m_uq, m_qu, m_lit 48/48; blind xb_maff 12/12
+/// for c = 1..3]. Word 2 of the c = 2 group per row (W2) is measured, not explained.
+const M1_T: [&[u32]; 4] = [&[0x0404_07af, 0x8040_0048], &[0x0444_072b, 0x8040_0058], &[0x0404_072b, 0x0040_0059, 0], &[0x04c0_062b, 0x8040_0059]];
+const M1_W2: [u32; 4] = [0x8000_0402, 0x8000_0410, 0x8000_0420, 0x8000_0402];
+/// A field with the F1 weights (1, 2, 4, 8, 16).
+const A_BITS: [usize; 5] = [6, 12, 20, 19, 29];
+/// H1 convert-move of a half register to a temp: high half (odd component, temp 0) / low half (even, temp 1); C field
+/// (14, 21, 25) = the register [fit cap8 h_q16; xb_hq is the same program].
+const H1_HIGH: [u32; 3] = [0x0082_8e2f, 0x0040_0800, 0x8000_8400];
+const H1_LOW: [u32; 2] = [0x0082_8e2f, 0x8040_0a00];
+const C_BITS: [usize; 3] = [14, 21, 25];
+
+fn put_field(w: &mut [u32], bits: &[usize], v: u32) -> Result<(), Error> {
+    if v >> bits.len() != 0 {
+        return Err(Error::Encode(format!("field value {v} wider than {} bits", bits.len())));
+    }
+    for (i, &b) in bits.iter().enumerate() {
+        if v >> i & 1 == 1 {
+            *w.get_mut(b / 32).ok_or_else(|| Error::Encode(format!("bit {b} outside the group")))? |= 1 << (b % 32);
+        }
+    }
+    Ok(())
 }
 
 /// First shared register for literals when the program has no push constants [meas: v00, v18, v22, o00-o22].
@@ -133,6 +172,31 @@ pub fn program(slots: &[Src]) -> Result<Vec<u32>, Error> {
     }
     w.push(END);
     Ok(w)
+}
+
+/// Products of a sum tree (fadd / fmul / fma), or None if the tree has another node.
+fn products(f: &Func, v: u32, out: &mut Vec<(u32, u32)>) -> bool {
+    match f.insts[v as usize].op {
+        Op::Bin(crate::ir::BinOp::FAdd, x, y) => products(f, x, out) && products(f, y, out),
+        Op::Bin(crate::ir::BinOp::FMul, x, y) => {
+            out.push((x, y));
+            true
+        }
+        Op::Fma(x, y, z) => {
+            out.push((x, y));
+            products(f, z, out)
+        }
+        _ => false,
+    }
+}
+
+/// Every instruction a value depends on.
+fn deps(f: &Func, v: u32, set: &mut std::collections::BTreeSet<u32>) {
+    if set.insert(v) {
+        for o in f.insts[v as usize].op.operands() {
+            deps(f, o, set);
+        }
+    }
 }
 
 /// Compile an optimised scalar vertex function that only moves attribute components and literals to its outputs.
@@ -213,9 +277,79 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
             _ => {}
         }
     }
-    // a computed value anywhere is refused even if unused by an output (it would have been removed by the passes)
+    // computed output components of the measured shapes (TARGET4-NOTES 7): matrix rows (M1) and half attribute moves (H1)
+    let is_half = |loc: u32| l.half_attrs.contains(&loc);
+    let mut uni: Option<u32> = None;
+    let classify = |v: u32, uni: &mut Option<u32>| -> Result<Option<Kind>, Error> {
+        if let Op::Input { input: Input::VertexAttr { location }, comp } = &f.insts[v as usize].op {
+            if !is_half(*location) {
+                return Ok(None);
+            }
+            let a = fetch.iter().find(|a| a.location == *location).ok_or_else(|| unsup(format!("attribute {location} not in the vertex layout")))?;
+            return Ok(Some(Kind::Half { reg: (a.ao + *comp as u16 / 2) as u8, high: comp % 2 == 1 }));
+        }
+        let mut pr = vec![];
+        if !products(f, v, &mut pr) {
+            return Ok(None);
+        }
+        let mut a = [None; 4];
+        let mut loc = None;
+        for (x, y) in pr {
+            let (m, q) = match (&f.insts[x as usize].op, &f.insts[y as usize].op) {
+                (Op::LoadBuf { .. }, Op::Input { .. }) => (x, y),
+                (Op::Input { .. }, Op::LoadBuf { .. }) => (y, x),
+                _ => return Err(unsup("vertex ALU other than a uniform mat4 * vec4 attribute row (M1, TARGET4-NOTES 7): the general bank/length rule is not decoded")),
+            };
+            let Op::Input { input: Input::VertexAttr { location }, comp } = &f.insts[q as usize].op else {
+                return Err(unsup("matrix operand that is not a vertex attribute"));
+            };
+            let Op::LoadBuf { binding, offset } = &f.insts[m as usize].op else { unreachable!() };
+            let Op::Const(o) = &f.insts[*offset as usize].op else { return Err(unsup("matrix entry at a computed offset")) };
+            let o = o[0].ok_or_else(|| unsup("undef offset"))?;
+            if *uni.get_or_insert(*binding) != *binding {
+                return Err(unsup("matrix entries from two buffers"));
+            }
+            if *loc.get_or_insert(*location) != *location || is_half(*location) {
+                return Err(unsup("matrix row over two attributes or a half attribute: not captured"));
+            }
+            let c = *comp as usize;
+            if c >= 4 || a[c].is_some() || o % 4 != 0 {
+                return Err(unsup("matrix row with a repeated or out-of-range component"));
+            }
+            // a mat4 at buffer offset 0, DMA'd to S0..S15: the entry at byte o is S(o / 4) (A = 4c + r for `m * q`,
+            // 4r + c for `q * m`, both measured)
+            if o >= 64 {
+                return Err(unsup("matrix entry outside a mat4 at buffer offset 0 (the measured 16-word DMA)"));
+            }
+            a[c] = Some((o / 4) as u8);
+        }
+        if a.iter().any(|x| x.is_none()) {
+            return Err(unsup("matrix row of fewer than 4 terms (the affine first group, xb_maff, is not decoded)"));
+        }
+        let at = fetch.iter().find(|x| Some(x.location) == loc).ok_or_else(|| unsup("matrix attribute not in the layout"))?;
+        if at.ao != 4 || at.words != 4 {
+            return Err(unsup(format!("matrix operand attribute at R{}: only R4-R7 (a vec4 after a vec4 position) was captured (M1)", at.ao)));
+        }
+        Ok(Some(Kind::Mat { a: a.map(|x| x.unwrap()) }))
+    };
+    let mut kinds: Vec<Option<Kind>> = vec![];
+    let mut covered = std::collections::BTreeSet::new();
+    {
+        let mut all: Vec<u32> = pos.iter().map(|p| p.unwrap()).collect();
+        for (_, comps) in &var {
+            all.extend(comps.iter().flatten().copied());
+        }
+        for v in all {
+            let k = classify(v, &mut uni)?;
+            if k.is_some() {
+                deps(f, v, &mut covered);
+            }
+            kinds.push(k);
+        }
+    }
+    // a computed value anywhere else is refused even if unused by an output (it would have been removed by the passes)
     for (i, inst) in f.insts.iter().enumerate() {
-        if inst.op.defines() {
+        if inst.op.defines() && !covered.contains(&(i as u32)) {
             let _ = src_of(i as u32)?;
         }
     }
@@ -248,6 +382,9 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     // literals in store order of first use
     let mut literals: Vec<u32> = vec![];
     for (_, _, v) in &stores {
+        if covered.contains(v) {
+            continue;
+        }
         if let Err(b) = src_of(*v)? {
             if !literals.contains(&b) {
                 literals.push(b);
@@ -259,12 +396,22 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     }
     let mut slots = vec![];
     for v in &slot_val {
+        if covered.contains(v) {
+            slots.push(Src::R(0)); // placeholder: a computed slot
+            continue;
+        }
         slots.push(match src_of(*v)? {
             Ok(s) => s,
             Err(b) => Src::S(LITERAL_BASE + literals.iter().position(|x| *x == b).unwrap() as u8),
         });
     }
-    let words = program(&slots)?;
+    // kinds are in slot order (position then varyings) only if the varying order was not changed; recompute by value
+    let kind_of: Vec<Option<Kind>> = slot_val.iter().map(|v| classify(*v, &mut uni)).collect::<Result<_, _>>()?;
+    let words = if kind_of.iter().all(|k| k.is_none()) { program(&slots)? } else { program_alu(&slots, &kind_of)? };
+    if uni.is_some() && !literals.is_empty() {
+        return Err(unsup("literals next to a uniform buffer: the vendor moves them (v15-v17), not modelled"));
+    }
+    drop(kinds);
     let n = literals.len() as u32;
     Ok(VertexProgram {
         words,
@@ -276,5 +423,75 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         literals,
         fetch,
         varyings,
+        uniform_dma: uni.map(|b| (b, 0, 16)),
     })
+}
+
+/// Program with computed slots, in the measured orders: the moved slots as `program` does (without its end), then
+/// either the matrix rows in row order (m_uq: 4 M1 groups, then the output group reading the row's temp r & 1), or the
+/// half components in descending slot order (h_q16: convert-move to temp, then the output group reading it). The
+/// output-group counter runs on over all output groups. Other mixes: refused.
+fn program_alu(slots: &[Src], kinds: &[Option<Kind>]) -> Result<Vec<u32>, Error> {
+    let moved: Vec<usize> = (0..slots.len()).filter(|&k| kinds[k].is_none()).collect();
+    let comp: Vec<usize> = (0..slots.len()).filter(|&k| kinds[k].is_some()).collect();
+    if moved.iter().any(|&k| k >= 4) || moved.len() != 4 || comp.len() != 4 || comp != [4, 5, 6, 7] {
+        return Err(unsup("computed outputs other than one vec4 varying after a moved position: not captured"));
+    }
+    let mut order: Vec<usize> = moved.iter().copied().filter(|&k| matches!(slots[k], Src::R(_))).collect();
+    order.sort_by(|a, b| b.cmp(a));
+    let mut sh: Vec<usize> = moved.iter().copied().filter(|&k| matches!(slots[k], Src::S(_))).collect();
+    sh.sort_by_key(|&k| (match slots[k] { Src::S(r) => r, Src::R(_) => 0 }, std::cmp::Reverse(k)));
+    order.extend(sh);
+    let mut w = vec![];
+    let mut n = 0u8;
+    for &k in &order {
+        w.push(group(k as u8, slots[k], n % 3 + 1, false)?);
+        n += 1;
+    }
+    let out_t = |w: &mut Vec<u32>, n: &mut u8, dst: usize, t: u32, last: bool| -> Result<(), Error> {
+        w.push(group(dst as u8, Src::R(0), *n % 3 + 1, last)? | (t + 1) << 16);
+        *n += 1;
+        Ok(())
+    };
+    match kinds[4] {
+        Some(Kind::Mat { .. }) => {
+            for (i, &k) in comp.iter().enumerate() {
+                let Some(Kind::Mat { a }) = kinds[k] else { return Err(unsup("matrix rows mixed with other computed outputs")) };
+                let row = i as u8;
+                for c in 0..4 {
+                    let mut g = M1_T[c].to_vec();
+                    put_field(&mut g, &A_BITS, a[c] as u32)?;
+                    if c == 2 {
+                        g[2] = M1_W2[i];
+                    }
+                    if c == 3 {
+                        g[1] |= (row as u32 & 1) << 9; // bit 41 = temp r & 1 (T1)
+                    }
+                    w.extend(g);
+                }
+                out_t(&mut w, &mut n, k, row as u32 & 1, i == 3)?;
+            }
+        }
+        Some(Kind::Half { .. }) => {
+            // Output-group bits 20-23 in the H1 program [lookup, fit h_q16 only (xb_hq = the same shader); NOT decoded,
+            // probably wait/dependency counts]: the last moved group +bit 21, the half output groups +bit 20, +23, +21.
+            const H1_WAIT: [u32; 4] = [1 << 20, 1 << 23, 1 << 21, 0];
+            *w.last_mut().unwrap() |= 1 << 21;
+            for (i, &k) in comp.iter().rev().enumerate() {
+                let Some(Kind::Half { reg, high }) = kinds[k] else { return Err(unsup("half moves mixed with other computed outputs")) };
+                let t = (i % 2) as u32;
+                if reg < 4 || high != (t == 0) || k - 4 != (reg as usize - 4) * 2 + high as usize {
+                    return Err(unsup("half attribute components in another order than the measured vec4 (h_q16)"));
+                }
+                let mut g = if high { H1_HIGH.to_vec() } else { H1_LOW.to_vec() };
+                put_field(&mut g, &C_BITS, reg as u32)?;
+                w.extend(g);
+                out_t(&mut w, &mut n, k, t, i == 3)?;
+                *w.last_mut().unwrap() |= H1_WAIT[i];
+            }
+        }
+        None => unreachable!(),
+    }
+    w.push(END);
+    Ok(w)
 }

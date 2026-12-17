@@ -321,8 +321,17 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
         AStage::Kernel { .. } => Stage::Kernel,
         ref s => return Err(unsup(format!("stage {s:?}"))),
     };
-    if body.blocks.len() != 1 {
-        return Err(unsup(format!("control flow: {} basic blocks (branches are not supported yet)", body.blocks.len())));
+    // Straight-line chains of blocks (each ends in an unconditional `br` to the next block in layout order, as the
+    // specialiser leaves after folding constant branches) are lowered as one block; phis then have one incoming value.
+    // Anything else is control flow and is refused.
+    {
+        let ids: Vec<_> = body.blocks.iter().map(|(id, _)| id).collect();
+        for (k, (_, b)) in body.blocks.iter().enumerate().take(ids.len().saturating_sub(1)) {
+            let last = body.insts.iter().rfind(|(id, _)| *id >= b.start && *id < b.end).map(|(_, i)| &i.kind);
+            if !matches!(last, Some(InstKind::Br { dest, .. }) if *dest == ids[k + 1]) {
+                return Err(unsup(format!("control flow: {} basic blocks that are not one straight chain (branches are not supported yet)", ids.len())));
+            }
+        }
     }
     let name = String::from_utf8_lossy(m.symbols().get(func.name).unwrap_or(b"?")).into_owned();
     let mut cx = Cx { m, f: Func { name, stage, insts: vec![] }, vals: HashMap::new(), consts: HashMap::new(), half_vals: Default::default() };
@@ -336,9 +345,8 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
         let pty = *params.get(i).ok_or_else(|| Error::Invalid("parameter index".into()))?;
         let lv = match &pb.role {
             ParamRole::VertexInput { location } | ParamRole::StageIn { location } => {
-                if cx.is_half(pty) {
-                    return Err(unsup("half vertex attribute: the 16-bit fetch format is not captured"));
-                }
+                // A half attribute is lowered as f32 like every half value; its packed fetch and conversion come from
+                // the pipeline's vertex format (vertex::Layout::half_attrs, TARGET4-NOTES 7 H1).
                 let loc = match location.index {
                     metal2vulkan_air::abi::AbiInt::Const(k) => k,
                     _ => return Err(unsup("vertex input location from a function constant")),
@@ -567,6 +575,9 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                     return Ok(None);
                 }
                 InstKind::Ret(None) => return Ok(None),
+                // a link of the straight chain checked above
+                InstKind::Br { .. } => return Ok(None),
+                InstKind::Phi { incoming, .. } if incoming.len() == 1 => cx.lv(incoming[0].0)?,
                 InstKind::Ret(Some(v)) => {
                     let parts: Vec<(u32, Option<LV>)> = match cx.lv(*v)? {
                         LV::Agg(a) => a.into_iter().enumerate().map(|(i, x)| (i as u32, x)).collect(),

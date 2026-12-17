@@ -90,6 +90,7 @@ fn func(s: &Spec) -> (Func, Layout) {
         attr_words: s.attrs.to_vec(),
         flat: s.flat.iter().map(|i| format!("v{i}")).collect(),
         varying_order: (0..s.vary.len()).map(|i| format!("v{i}")).collect(),
+        ..Default::default()
     };
     (f, l)
 }
@@ -262,4 +263,30 @@ fn vertex_refusals() {
     let s = unsup(select_vertex(&f, &Layout::default()));
     assert!(s.contains("not in the vertex layout"), "{s}");
     let _ = Src::S(0);
+}
+
+/// cap8 matrix (M1) and half attribute (H1) shapes from own shaders, against the captures (SMELT_VERTCAP/cap8).
+/// fit = the captures the M1/H1 templates came from (m_uq, h_q16); m_qu: the valu fit set, counted apart;
+/// xb_hq: blind capture of the same shader as h_q16 (same words expected, not an independent test).
+#[test]
+fn cap8_matrix_and_half() {
+    let root = std::env::var("SMELT_VERTCAP").ok();
+    let mat = Layout { attr_words: vec![(0, 4), (1, 4)], ..Default::default() };
+    let half = Layout { attr_words: vec![(0, 4), (1, 2)], half_attrs: vec![1], ..Default::default() };
+    for (name, cap, part, l) in [
+        ("vm_uq", "out/m_uq", "fit", &mat),
+        ("vm_qu", "out/m_qu", "fit(valu)", &mat),
+        ("vh_q16", "out/h_q16", "fit", &half),
+        ("vh_q16", "blind/out/xb_hq", "blind-same-shader", &half),
+    ] {
+        let f = compile("vert", name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let p = select_vertex(&f, l).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let Some(root) = &root else { eprintln!("{name}: compiled, {} words (no SMELT_VERTCAP)", p.words.len()); continue };
+        let Some(b) = load(&Path::new(root).join("cap8").join(format!("{cap}.va.ta3d"))) else { panic!("{cap} missing") };
+        let c = vcap(&b, p.words.len()).expect("capture layout");
+        let nw = c.prog.iter().zip(&p.words).filter(|(a, b)| a == b).count();
+        eprintln!("{name:7} {cap:18} {part:18} {}/{} words {}", nw, p.words.len(),
+            if c.prog == p.words { "IDENTICAL".to_string() } else { format!("ours {:08x?}\n   vendor {:08x?}", p.words, c.prog) });
+        assert_eq!(c.prog, p.words, "{name} vs {cap}");
+    }
 }
