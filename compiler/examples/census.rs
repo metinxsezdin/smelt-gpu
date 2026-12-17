@@ -55,9 +55,42 @@ fn run(
                 .collect();
             locs.sort();
             locs.dedup();
-            // formats are not in the function: every attribute taken as float4 (the commonest recorded format)
+            // formats from the pipeline's vertex descriptor (CENSUS_VFMT = "loc=MTLVertexFormat,..."), else float4
+            let fm: BTreeMap<u32, u32> = std::env::var("CENSUS_VFMT")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|x| {
+                    let (l, f) = x.split_once('=')?;
+                    Some((l.parse().ok()?, f.parse().ok()?))
+                })
+                .collect();
+            let mut attr_words = vec![];
+            let mut half_attrs = vec![];
+            for &k in &locs {
+                let w = match fm.get(&k) {
+                    None if fm.is_empty() => 4,
+                    None => {
+                        return Err((st, format!("attribute {k} not in the vertex descriptor")))
+                    }
+                    Some(28) => 1,
+                    Some(29) => 2,
+                    Some(30) => 3,
+                    Some(31) => 4,
+                    Some(25) | Some(27) => {
+                        half_attrs.push(k);
+                        if fm[&k] == 25 {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    Some(f) => return Err((st, format!("vertex format {f}: not measured"))),
+                };
+                attr_words.push((k, w));
+            }
             let l = vertex::Layout {
-                attr_words: locs.iter().map(|&k| (k, 4)).collect(),
+                attr_words,
+                half_attrs,
                 ubo: true,
                 ..Default::default()
             };

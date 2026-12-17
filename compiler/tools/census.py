@@ -69,35 +69,72 @@ def category(stage, r):
     return '%s: other' % stage
 
 
+def vertex_formats(run_dir):
+    """-> {(vspec, fspec, colours): "loc=MTLVertexFormat,..."} from each pipeline's vertex descriptor (same keys as walk)."""
+    import m0_census as mc
+    out = {}
+    for stem, files in mc.segments_of(os.path.join(run_dir, 'm0')).items():
+        names, n, lib, fn = {}, 0, {}, {}
+        for kind, p in mc.records(files):
+            if kind == 1:
+                n += 1; names[n] = bytes(p).decode('utf-8', 'replace'); continue
+            if kind != 3: continue
+            r = mc.Reader(p); sel = names.get(r.varint(), '?')
+            if sel == 'm2v.write': continue
+            recv, res = r.varint(), r.varint(); args = [r.value(names) for _ in range(r.varint())]
+            if sel == 'newLibraryWithData:error:' and args and isinstance(args[0], tuple): lib[res] = args[0][1]
+            elif sel.startswith('newLibraryWithSource'): lib[res] = 'source'
+            elif sel.startswith('newFunctionWithName') and args and res:
+                consts = []
+                if len(args) > 1 and isinstance(args[1], list):
+                    for c in args[1]:
+                        if not isinstance(c, dict): continue
+                        dt = c.get('dataType'); v = c.get('value') or []; size = SN.DT_SIZE.get(dt)
+                        consts.append((c.get('index'), dt, bytes(v[:size] if size else v).hex()))
+                fn[res] = (lib.get(recv, '?'), args[0], tuple(sorted(consts, key=lambda x: (x[0] is None, x[0]))))
+            elif sel.startswith('newRenderPipelineState') and args and isinstance(args[0], dict) and res:
+                d = args[0]; cols = []
+                for item in d.get('colors') or []:
+                    if isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict):
+                        c = item[1]
+                        cols.append('c%s:%s%s' % (item[0], mc.fmt_name(c.get('pixelFormat')), '+blend' if c.get('blendingEnabled') else ''))
+                vd = d.get('vertexDescriptor'); at = (vd or {}).get('attributes') if isinstance(vd, dict) else None
+                fm = ','.join('%d=%d' % (x['attributeIndex'], x['format']) for x in at or [] if isinstance(x, dict) and x.get('format'))
+                out[(fn.get(mc.obj(d.get('vertex'))), fn.get(mc.obj(d.get('fragment'))), ' '.join(cols))] = fm
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument('run_dir'); ap.add_argument('--since-frame', type=int, default=1245)
     ap.add_argument('--raw', action='store_true'); a = ap.parse_args()
     uses, unresolved = SN.walk(a.run_dir, a.since_frame)
+    vfmt = vertex_formats(a.run_dir)
     cache = {}
 
-    def one(spec, stage):
+    def one(spec, stage, fm=''):
         if not spec or spec[0] in ('?', 'source'): return False, ['%s: no library blob (source or unknown library)' % stage], ''
-        if spec not in cache:
+        if (spec, fm) not in cache:
             blob = os.path.join(a.run_dir, 'blobs', spec[0])
             cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
-            out = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL).stdout.strip()
-            if out.startswith('ACCEPT'): cache[spec] = (True, None, '')
+            env = dict(os.environ, CENSUS_VFMT=fm)
+            out = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=env).stdout.strip()
+            if out.startswith('ACCEPT'): cache[(spec, fm)] = (True, None, '')
             else:
                 parts = out.split(' ', 2) + ['', '']
                 cats = sorted({category(stage, x) for x in parts[2].split(' ;; ')}, key=lambda c: parts[2].find(c))
-                cache[spec] = (False, cats, parts[2])
-        return cache[spec]
+                cache[(spec, fm)] = (False, cats, parts[2])
+        return cache[(spec, fm)]
 
     total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []
     for (v, f, cols), n in uses.items():
-        rv, rf = one(v, 'vertex'), one(f, 'fragment')
+        rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), '')), one(f, 'fragment')
         reasons = [c for x in (rv, rf) if not x[0] for c in x[1]]
         per.append((n, reasons))
         if not reasons: acc += n
         else: first[reasons[0]] += n
         for r in set(reasons): allr[r] += n
     if a.raw:
-        for spec, (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
+        for (spec, _), (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
         return
     w = print
     w('binds counted: %d over %d specialised pipeline states (%d binds with an unresolved pipeline not counted)' % (total, len(uses), sum(unresolved.values())))

@@ -113,6 +113,18 @@ pub struct VertexProgram {
     pub uniform_dma: Option<(u32, u32, u32)>,
     /// The buffer DMAs the program's shared-register reads assume (empty without buffer reads).
     pub shared_dmas: Vec<SharedDma>,
+    /// Uniform-buffer records (ubo layout): one {address lo, address hi, size in bytes, 0} per buffer in binding order,
+    /// written by the driver and DMA'd as 4n - 1 words to S0 as the last DMA (ctrl 1 << 31 | 1 << 28 | 4n - 1)
+    /// [meas ci40, cap23; TARGET4-NOTES 11]. The bindings, in order; empty without buffers.
+    pub buffer_records: Vec<u32>,
+}
+
+impl VertexProgram {
+    /// DMA control of the record block (none without buffers).
+    pub fn record_dma(&self) -> Option<u32> {
+        let n = self.buffer_records.len() as u32;
+        (n > 0).then(|| 0x9000_0000 | (4 * n - 1))
+    }
 }
 
 /// A computed output component (TARGET4-NOTES 7).
@@ -674,6 +686,14 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         .map(|v| classify(*v, &mut uni))
         .collect::<Result<_, _>>()?;
     let pos_first = matches!(stores.first(), Some((None, ..)));
+    if l.ubo
+        && !shared_dmas.is_empty()
+        && !kind_of.iter().any(|k| matches!(k, Some(Kind::Fma { .. })))
+    {
+        return Err(unsup(
+            "uniform-buffer data without the uv fma: the vendor starts it at S(4n - 1) there (ci40 u_*), S(4n) with it (cap23); rule not settled",
+        ));
+    }
     let words = if kind_of.iter().all(|k| k.is_none()) {
         program(&slots)?
     } else {
@@ -703,6 +723,16 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         fetch,
         varyings,
         uniform_dma: uni.map(|b| (b, 0, 16)),
+        buffer_records: if l.ubo {
+            shared_dmas
+                .iter()
+                .map(|d| d.binding)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            vec![]
+        },
         shared_dmas,
     })
 }

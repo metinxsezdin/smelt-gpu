@@ -1009,6 +1009,13 @@ fn main_vertex_shape() {
             .map(|(k, _)| ((k >> 13) & 0x1fff, k & 0xfff))
             .collect();
         assert_eq!(ours, vend, "{name} vs {cap}: shared DMAs");
+        // the record block: 4n - 1 words to S0, last (two buffers 90000007, one 90000003 [meas ci40 / cap23])
+        let want = match (ubo, p.shared_dmas.len()) {
+            (true, 2) => Some(0x9000_0007),
+            (true, 1) => Some(0x9000_0003),
+            _ => None,
+        };
+        assert_eq!(p.record_dma(), want, "{name}: record DMA");
         assert_eq!(c.prog, p.words, "{name} vs {cap}");
     }
 }
