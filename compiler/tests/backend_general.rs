@@ -9,9 +9,7 @@
 
 pub use smelt_shaderc::{interp, ir, Error};
 
-#[path = "../src/backend/general.rs"]
-#[allow(dead_code)]
-mod general;
+use smelt_shaderc::backend::general;
 
 use general::catalogue::{self, catalogue, decode, encode, Dst, Kind, Op as GOp, Proof, Stage};
 use general::legal::{pick, Opd};

@@ -334,7 +334,72 @@ impl Fx<'_> {
 /// two f16 halves, each written next to a pixel byte (bit 75) and read by a move: a channel whose single group equals an
 /// earlier channel's reads that channel's half (b01), when no f32 temporary is used in the program and the half (the
 /// writer byte's parity) is still free.
+/// A per-draw fragment program and the literal words the driver must DMA into its shared registers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FragProgram {
+    pub ops: Vec<MachineOp>,
+    /// (shared register, bits): literals of the general back end, at `ao + 4 ..= 7`.
+    pub literals: Vec<(u8, u32)>,
+    /// True if the general back end (backend::general) made it, false for the old path.
+    pub general: bool,
+}
+
+/// The general back end first, the old selection as fallback when it refuses. Both refusals are named when both
+/// refuse.
+pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Error> {
+    use crate::backend::general;
+    use crate::backend::Confidence;
+    let gt = general::Target::Fragment {
+        ao: t.ao,
+        literal_base: t.ao + 4,
+        max_words: t.max_words,
+    };
+    let general_err = match general::compile(f, &gt) {
+        Ok(p) => {
+            let mut ops = vec![];
+            for g in &p.groups {
+                let conf = match g.form.proof {
+                    general::catalogue::Proof::Gpu => Confidence::ProvenOnGpu,
+                    _ => Confidence::DecodedFromCaptures,
+                };
+                ops.extend(g.words.iter().map(|&w| MachineOp::Word { w, conf }));
+            }
+            return Ok(FragProgram {
+                ops,
+                literals: p.literals,
+                general: true,
+            });
+        }
+        Err(Error::Unsupported(s)) => s,
+        Err(e) => return Err(e),
+    };
+    match select_fragment_old(f, t) {
+        Ok(ops) => Ok(FragProgram {
+            ops,
+            literals: vec![],
+            general: false,
+        }),
+        Err(Error::Unsupported(s)) => Err(Error::Unsupported(format!(
+            "{s} (general back end: {general_err})"
+        ))),
+        Err(e) => Err(e),
+    }
+}
+
+/// As [`select_fragment_prog`]; a program that needs literal words is refused here (callers that DMA them use
+/// `select_fragment_prog`).
 pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error> {
+    let p = select_fragment_prog(f, t)?;
+    if !p.literals.is_empty() {
+        return Err(unsup(
+            "literal words for the shared registers: use select_fragment_prog and DMA them",
+        ));
+    }
+    Ok(p.ops)
+}
+
+/// The old per-draw fragment selection (uniform colour programs).
+pub fn select_fragment_old(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error> {
     if f.stage != Stage::Fragment || !f.is_scalar() {
         return Err(Error::Invalid(
             "select_fragment needs an optimised scalar fragment function".into(),

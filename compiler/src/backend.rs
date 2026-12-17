@@ -247,8 +247,13 @@ pub enum Confidence {
     Fit,
 }
 
+#[path = "backend/general.rs"]
+pub mod general;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineOp {
+    /// One word of a group emitted by the general back end (backend::general), with the proof of its form.
+    Word { w: u32, conf: Confidence },
     /// `dst = a op b` for IntShl/IntAnd/IntMul/IntSub.
     Alu { op: GpuOp, dst: Reg, a: Reg, b: Reg },
     /// `dst = b - a` (the sub form with the other negate bit); `op` is ignored (always IntSub).
@@ -709,6 +714,7 @@ impl Pvr {
                 "vendor words, ran unchanged in every rawtri run; fields UNKNOWN".into(),
             )),
             MachineOp::FragEnd => p(bytes(template("1c0b0080").0, 4)),
+            MachineOp::Word { w, conf } => Ok((w.to_le_bytes().to_vec(), conf, String::new())),
             _ => self
                 .encode(m)
                 .map(|b| (b, Confidence::ProvenOnGpu, String::new())),
@@ -739,6 +745,7 @@ impl Backend for Pvr {
             | MachineOp::FMovT { .. }
             | MachineOp::IAlu { .. }
             | MachineOp::FragPack
+            | MachineOp::Word { .. }
             | MachineOp::FragEnd => self.encode_tagged(m).map(|t| t.0),
             MachineOp::Alu { dst, .. } | MachineOp::RSub { dst, .. } if dst != Reg::T => Err(
                 Error::Encode(format!("ALU destination {dst:?}: only t is decoded")),

@@ -354,7 +354,7 @@ fn frag_words(
     f: &Func,
     ao: u8,
 ) -> Result<(Vec<MachineOp>, Vec<u32>, Confidence, Vec<String>), Error> {
-    let ops = isel::select_fragment(f, FragTarget { ao, max_words: 64 })?;
+    let ops = isel::select_fragment_old(f, FragTarget { ao, max_words: 64 })?;
     let p = Pvr;
     let (mut w, mut conf, mut notes) = (vec![], Confidence::ProvenOnGpu, vec![]);
     for m in &ops {
@@ -549,18 +549,18 @@ fn fragment_refusals() {
     for n in ["b01", "b21", "b22b"] {
         let f = compile("frag", n).unwrap();
         assert!(
-            isel::select_fragment(&f, FragTarget::RAWTRI).is_err(),
+            isel::select_fragment_old(&f, FragTarget::RAWTRI).is_err(),
             "{n}"
         );
         assert!(
-            isel::select_fragment(&f, FragTarget::RAWTRI_GROWN).is_ok(),
+            isel::select_fragment_old(&f, FragTarget::RAWTRI_GROWN).is_ok(),
             "{n}"
         );
     }
     // uses of an intermediate value that were never captured are refused
     for n in ["t_unfused", "t_tempmul", "t_absin", "t_negtemp"] {
         let f = compile("frag", n).unwrap();
-        let e = isel::select_fragment(&f, FragTarget::RAWTRI_GROWN);
+        let e = isel::select_fragment_old(&f, FragTarget::RAWTRI_GROWN);
         eprintln!("{n}: {e:?}");
         assert!(matches!(e, Err(Error::Unsupported(_))), "{n}");
     }
@@ -719,7 +719,7 @@ fn fragment_run_list() {
         let f = compile("frag", src).unwrap_or_else(|e| panic!("{n}: {e}"));
         if grown {
             assert!(
-                isel::select_fragment(&f, FragTarget::RAWTRI).is_err(),
+                isel::select_fragment_old(&f, FragTarget::RAWTRI).is_err(),
                 "{n} fits 15 words: belongs in the first list"
             );
         }
@@ -897,7 +897,7 @@ fn varying_state_vs_captures() {
         let f = compile("vary", src).unwrap_or_else(|e| panic!("{src}: {e}"));
         let st = varying::describe(&f).unwrap_or_else(|e| panic!("{src}: {e}"));
         assert!(
-            isel::select_fragment(&f, FragTarget::RAWTRI_GROWN).is_err(),
+            isel::select_fragment_old(&f, FragTarget::RAWTRI_GROWN).is_err(),
             "varying programs are refused"
         );
         cases.push((
@@ -970,4 +970,63 @@ fn varying_state_vs_captures() {
     }
     eprintln!("varying state words: fit {fit_ok} of {fit}; held out {held_ok} of {held}");
     assert_eq!(fit_ok, fit);
+}
+
+/// Both fragment paths on the same shaders: where the general back end (tried first by select_fragment_prog) and
+/// the old selection both accept, the group interpreter's pixel equals the old simulation's (colour 0xc3965a80).
+#[test]
+fn general_and_old_fragment_paths_agree() {
+    use smelt_shaderc::backend::general::catalogue::Stage as GStage;
+    use smelt_shaderc::backend::general::sim::{run, State};
+    let kick = 0xc396_5a80u32;
+    let (mut both, mut general_only) = (0, 0);
+    for n in VENDOR {
+        let f = compile("frag", n).unwrap();
+        let t = FragTarget {
+            ao: 1,
+            max_words: 64,
+        };
+        let Ok(p) = isel::select_fragment_prog(&f, t) else {
+            continue;
+        };
+        if !p.general {
+            continue;
+        }
+        let words: Vec<u32> = p
+            .ops
+            .iter()
+            .map(|m| match m {
+                MachineOp::Word { w, .. } => *w,
+                _ => unreachable!(),
+            })
+            .collect();
+        let mut s = State {
+            sh: vec![0; 8],
+            ..Default::default()
+        };
+        for (k, x) in isel::colour_floats(kick).iter().enumerate() {
+            s.sh[1 + k] = x.to_bits();
+        }
+        for &(r, b) in &p.literals {
+            s.sh[r as usize] = b;
+        }
+        run(GStage::Fragment, &words, &mut s).unwrap_or_else(|e| panic!("{n}: {e}"));
+        let ours: Option<Vec<u8>> = s
+            .bytes
+            .iter()
+            .map(|b| b.and_then(|b| isel::unorm8_alu(f32::from_bits(b))))
+            .collect();
+        let Ok(old) = isel::select_fragment_old(&f, t) else {
+            general_only += 1;
+            continue;
+        };
+        let mut sh = [0f32; 8];
+        sh[1..5].copy_from_slice(&isel::colour_floats(kick));
+        let o = isel::simulate(&old, &sh, isel::TempModel::F32);
+        let ours = ours.map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        assert_eq!(ours, o, "{n}: general vs old path");
+        both += 1;
+    }
+    eprintln!("general and old path agree on {both} programs; general only: {general_only}");
+    assert!(both > 0);
 }
