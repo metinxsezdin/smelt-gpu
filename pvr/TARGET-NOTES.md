@@ -326,3 +326,10 @@ place for size rules (pass end-of-tile words by tile count, cap19, belong there 
   20->5, 21->8, 22->7, 23->6, 24->4, 25->11); +0 = scatter(SPM size page(Wp*Hp*4)), +8 = scatter(SPM address,
   0x800036f000 + image size). The same map gives the optimal table USC_TILES (16 tiles: SPM 0x380000 -> +8 0x0128;
   64 tiles: SPM 0x3b0000 -> 0x6128). Not yet tested blind; acceptance stays with the captured sizes.
+- iOS render targets (M0 run1 recording, m0_census.py in full; counts only): 519 distinct stored render-target
+  sizes (4466 private + 64 shared creations; 4582 memoryless attachments), largest side 1792; the drawable is
+  780x1740 RGBA8 (10 creations). None is a linear texture (550 linear textures, none with renderTarget usage): iOS
+  renders into optimal targets. Only 64x64, 128x128 and 256x256 are among our 29 captured linear sizes; 516 are
+  missing, the drawable included. Most created: 104x32 (435), 512x224 (411), 164x164, 280x12, 74x6, 76x8,
+  200x440, 202x442, 174x174. With the SPM scatter rule the USC words are predicted for any size; a few blind
+  captures (780x1740, 512x224, 104x32) would test it before acceptance is widened.
