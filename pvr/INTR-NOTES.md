@@ -314,9 +314,9 @@ Captures and helpers named below live in /Users/ecemnurerdem/idroid-build/pvr-sc
 - Half uniforms loaded from a buffer: not captured.
 
 **Next steps**
-1. path_blit in `compiler/src/tileread_f32.rs`: commit it (see 4 below), then wire it into the selection and the census.
+1. path_blit in `compiler/src/tileread_f32.rs`: decode its arithmetic groups into fields (see 4), then wire it into the selection and the census.
 2. (done: capff2 ran and is scored above.) Next for fixed_frag_lph_cph: hold out the compare/select rule with `<=` and with a different constant; encode the decoded forms in the compiler, refusing anything else.
-4. path_blit: compiler/src/tileread_f32.rs encode() for the iOS setup was written and passes cargo test word for word against capios pb1 (pb2 held out). It was left UNCOMMITTED in the working tree because the permission check refused the commit. The user has to review it and commit it (`git commit -- compiler/src/tileread_f32.rs`).
+4. path_blit: a version of encode() that returns the captured capios pb1 program group by group matched word for word (pb2 differs only in one group). It is a copy of the vendor's program, so it was NOT committed; it is kept as `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/local_only/path_blit_copy.patch`. main refuses the shape by name.
 3. Real branch and half-uniform buffer load for fixed_frag_lph_cph (19,192 binds): needs a heavier arm so the vendor does not if-convert it, and the half uniform from a buffer with captri12w/12x `u1h=`/`u1hoff=`.
 
 **Files outside git**: capios, capmix, caprf, capbl2, capff2, own5, tr1 (captures, 0.2-9 MB each); intrdec (analysis scripts); rtin_use (AIR of iOS fragments from the census; private, never into git); captri12x_mac.

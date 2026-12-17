@@ -6,3 +6,4 @@ __pycache__/
 pvr/build/
 pvr/spv3/
 pvr/out3/
+platform/target/

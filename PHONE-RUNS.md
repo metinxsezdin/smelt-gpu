@@ -1,8 +1,8 @@
-# Phone runs waiting (2026-12-17)
+# Phone runs: log and older plans (2026-12-17)
 
-All jobs below need the phone and adb. Nothing here has been run.
+The log of runs is in the rows marked DONE/RUN and in the dated list at the end. Every further run needs the user's yes (`HANDOVER.md` 2).
 SP = scratchpad `/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad`
-(may be wiped by a reboot). DUR = durable copy `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17` (older; has no
+(may be wiped by a reboot; use DUR instead, see its INDEX.md). DUR = durable copy `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17` (had no
 `tgt/`, `cap2/`, `b2test/`, `alu_spv/`, `alu/`). HB = `/Users/ecemnurerdem/idroid-pixel10-handover/pvr/build`
 (this repo has no `pvr/build/`; PDS-NOTES "rawcompute (pvr/build)" means HB or `SP/own/rawcompute`, which are byte-identical).
 

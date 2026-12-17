@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dis  # noqa: E402  (read-only use: groups, gint, get, put, hexg)
 
 SCRATCH = [os.environ.get("PVR_SCRATCH", ""),
-           "/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad",
+           "/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17",
            "/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17"]
 def scratch(sub):
     for s in SCRATCH:

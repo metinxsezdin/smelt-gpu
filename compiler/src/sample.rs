@@ -225,7 +225,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    const SP: &str = "/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad";
+    const SP: &str = "/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17";
 
     /// sample groups of a vadump `.va.ta3d` file (fragment code page 0xe000249600, 256 words); None if absent
     fn captured(path: &str) -> Option<Vec<Vec<u32>>> {

@@ -95,4 +95,4 @@ def main(out):
         open(f"{out}/{sub}/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
     print(f"{len(S)} runs, {sum(s['blind'] for s in S)} blind; failures {bad}"); return bad
 if __name__ == "__main__":
-    sys.exit(1 if main(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.environ.get("PVR_SCRATCH", "/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad"), "flt3")) else 0)
+    sys.exit(1 if main(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.environ.get("PVR_SCRATCH", "/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17"), "flt3")) else 0)

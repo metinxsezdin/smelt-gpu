@@ -532,7 +532,7 @@ The working tree also had an uncommitted edit to `compiler/src/tileread_f32.rs`,
   - no shader binds them writable (`CENSUS_BUFW`).
 
 **Not yet done for these programs**
-- **Own phone runs passed (2026-12-17 20:51):** fin_rgb_ours and fin_a_ours, our programs with the constant block built by the command side, PASS 1024/1024 (picture hashes ff7a4c77, 5c424242). The run1 iOS layout itself (two buffers) has not been drawn by us.
+- **Own phone runs passed (2026-12-17 20:51):** fin_rgb_ours and fin_a_ours, our programs with the constant block built by the command side, PASS 1024/1024 (expected colours ff7a4c77, 5c424242, ABGR). The run1 iOS layout itself (two buffers) has not been drawn by us.
 - `doutu_hi` = 4 is a guess.
 - They are not drawable in run1, because c1 RGBA16F and c2 R32F stay live in their passes (next section).
 
@@ -565,4 +565,4 @@ The first row is not overstated, but it is a format block.
 
 **Files needed outside git**
 - `~/idroid-m0/run1`: the iOS trace and shader blobs.
-- `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/fin/run/out/{fin_a,fin_rgb}.va.ta3d`: the captures for the word-for-word tests. The tests in compiler/src/isel.rs read them from today's scratchpad path, and change that path to the durable one.
+- `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/fin/run/out/{fin_a,fin_rgb}.va.ta3d`: the captures for the word-for-word tests (compiler/src/isel.rs reads them there).

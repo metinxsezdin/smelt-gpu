@@ -1563,7 +1563,7 @@ pub fn fin_a_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
 #[cfg(test)]
 mod fin_tests {
     use super::*;
-    const SP: &str = "/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad";
+    const SP: &str = "/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17";
 
     /// fragment program of a vadump `.va.ta3d` (page 0xe000249600) up to the end group; None if absent (local only)
     fn captured(path: &str) -> Option<Vec<u32>> {

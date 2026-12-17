@@ -216,7 +216,7 @@ What works, and how it was checked:
   state words 8-9 {0fff, 01024000}, state word 16 = vertex outputs - 4.
 - Rawtex page flags: 0xda0001f000 and 0xf040011000 are written 0x333 (as in inputs that passed); `pageclass.py` checks.
 
-Prepared own inputs, none run yet (scripts written separately, each folder has README.txt, prediction.txt hashed
+Own inputs, all three run once on 2026-12-17 20:51 and right, 1024 of 1024 pixels (scripts written separately, each folder has README.txt, prediction.txt hashed
 first, dry run with 0 clean-up errors, strict ptrcheck, pageclass):
 - `finown/fin_rgb` and `finown/fin_a`: ours/ = our compiler's per-pixel program, own/ = vendor program words
   (fallback); bias 0, h 0.7193, own 4x4 texture (fin_a: texel (1,2) alpha 0x5c). Expect ff7a4c77 / 5c424242, tol 2.

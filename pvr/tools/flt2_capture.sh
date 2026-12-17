@@ -11,7 +11,7 @@
 # Inputs (made offline by flt_gen.py, NOT regenerated here so the predictions stay fixed): OUT/spv. Outputs: OUT/out.
 set -u
 T=$(cd "$(dirname "$0")" && pwd); P=$(dirname "$T")
-SP=${PVR_SCRATCH:-/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad}
+SP=${PVR_SCRATCH:-/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17}
 OUT=${OUT:?set OUT}; R=/data/local/tmp/pvrflt2_$(basename "$OUT")
 NDK=${NDK:-$HOME/Android/sdk/ndk/29.0.14206865}
 CC=$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin | head -1)/aarch64-linux-android33-clang

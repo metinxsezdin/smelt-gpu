@@ -7,7 +7,7 @@ import math, os, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import alu_lib as L  # noqa: E402
 
-SPDEF = "/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad"
+SPDEF = "/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17"
 SP = os.environ.get("PVR_SCRATCH") or SPDEF
 
 # ------------------------------------------------------------------ f32 model

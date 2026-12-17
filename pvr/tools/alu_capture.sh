@@ -6,7 +6,7 @@
 # Needs: adb, python3, NDK (NDK=/path/to/ndk if it is not found automatically).
 set -e
 T=$(cd "$(dirname "$0")" && pwd); P=$(dirname "$T")
-SP=${PVR_SCRATCH:-/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad}
+SP=${PVR_SCRATCH:-/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17}
 OUT=${OUT:-$SP/alu}
 R=/data/local/tmp/pvralu                      # own directory on the phone, removed at the end
 export MSYS_NO_PATHCONV=1

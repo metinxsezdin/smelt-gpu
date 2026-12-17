@@ -401,4 +401,6 @@ Tests skip when their data variable is unset.
    - Exit codes: 0 = ok, 2 = only the picture is wrong, 1 = anything else.
 3. If A fails, run `sh /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/vbtex2/vbtex2.sh` instead: it tests the vertex program form.
 
-Run only ONE of steps 2 and 3. None of these scripts has been run yet.
+**Result (2026-12-17 20:51):** step 1 (sepA) and step 3 (vbtex2) ran: both draw nothing (0 of 1024 pixels, no fault, no hang). So neither the
+import window nor the PM meta page is the cause, and the statement "best candidate" above is out of date. sepF was not run. Continue with
+`HANDOVER.md` section 5 and `pvr/TARGET4-NOTES.md` 14.2; do not rerun these inputs.

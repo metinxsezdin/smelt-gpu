@@ -564,7 +564,7 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
 #[cfg(test)]
 mod packed_tests {
     use super::*;
-    const SP: &str = "/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad";
+    const SP: &str = "/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17";
 
     /// The DOUTI issue words of a tri_va.bin-format dump: the first PDS block whose DOUT run ends the issues.
     fn captured(path: &str) -> Option<Vec<[u32; 2]>> {

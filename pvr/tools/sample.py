@@ -13,7 +13,7 @@ import hashlib, json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flow as F  # noqa: E402
 
-SPD = "/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad"
+SPD = "/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17"
 def samples(p):
     out = []
     for a, g in F.fsegs(p):
