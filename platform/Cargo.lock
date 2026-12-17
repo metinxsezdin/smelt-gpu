@@ -607,7 +607,15 @@ dependencies = [
  "sha2 0.11.1",
  "smelt-cmd",
  "smelt-kmd",
+ "smelt-shaderc",
  "zerocopy",
+]
+
+[[package]]
+name = "smelt-shaderc"
+version = "0.1.0"
+dependencies = [
+ "metal2vulkan-air",
 ]
 
 [[package]]
