@@ -473,3 +473,54 @@ sampler: descending; a shared sampler gives the same index twice). Base (nearest
   25 was not re-checked here.
 - In-place reads: tile-read word `802008ac` / `802088ac` and the writes are seen, fields not decoded; programs for
   multi-target pipelines sit at other addresses than the one-target ones.
+
+## 13. Our own textured draw: rawtex, inputs, expected pictures (2026-12-17, offline; no phone run)
+
+No phone run in this session: PHONE-STOP was present from 05:42 (another agent's 6.1 ms fence), and the coordinator then
+put a hold on own raw submits. Everything below is offline (dry runs, compares, predictions written before any run).
+
+### 13.1 rawtex.c [built; dry run only]
+`pvr/rawtex.c` = rawtri.c's bridge, connect (driver 26.1.6967606 / BVNC / alignment table checked as rawtri), heaps,
+context and kick code, plus:
+- **Texture-state heap**: 6.31 reserve {base 0xf000010000, size 0x40000000, heap 12 handle} (out: handle, error at +8),
+  then per page 6.8 (flags **0x1833**, 0x1000, annotation `image_state[?:?]`, log2 12, 1/1 pages), mmap, 6.33
+  {flags 0x301, PMR, reservation, count 1, PMR page 0, page index} at index **0x3ffff** (0xf04000f000, samplers) and
+  **0** (0xf000010000, images). Vendor packets: k00L_base seq 117-128. `--dry` packets vs the vendor's: 5 of 5 equal with
+  handles, user pointers and pid masked [meas, `SP/rawtex/cmp_pkts.txt`]. The vendor never calls 6.32/6.34 for it, so
+  rawtex makes no clean-up calls after the render (closing the render node releases everything).
+- Other 6.33 pages of the dump (VkDeviceMemory: texture 0x8000371000, host buffers) are mapped with 6.16, flags 0x333.
+- Any 20..40 prepared buffers; a VA overlap check over every mapped range (also in `--dry`: 60 ranges disjoint).
+- No copy job: refuses a tri.cmd without the linear 3D +0xf8 `001a2100` or with a TDM command. Checks the 32x32 linear
+  target in place: `covered()` pixels within `--tol` of `--expect`, the rest 0xff400000, words 0x400-0x7ff zero; FNV hash
+  of 0x800 words (mkown's rule; our hash code gives fff157c5 for the lin control picture, as OWNGEN-NOTES 2 measured).
+- `--set FILE`: our own words into any CPU-mapped buffer or texture-state page, every old word checked first.
+Builds: NDK clang `-O2 -Wall -Wextra -Werror` and host cc. rawtri.c unchanged.
+
+### 13.2 Inputs (`pvr/tools/mkrawtex.py`; vendor data stays in `SP/rawtex/k02rep`)
+Base: cap6 **k02_linhost** (4x4 RGBA8 grad, linear, CPU-written, no image-state upload) `.va.ta3d`, 34 records.
+- tri.cmd: no k02 log exists (the k02L capture was prepared in `SP/cap9base` but not run). Taken from mkown `lin`
+  (w3 base, linear) with 3D +0x54/+0x1d0/+0x1e8 + 0x10 (0x1f080/0x1f090/0x1f0a0) [inf: k00L's PDS data block layout
+  equals k02's (`da0001f000` vs k00's `da00020000`, identical words but VAs), and k00L has these three at +0x80/+0x90/+0xa0
+  of its block]. TA +0x18 kept at w3's 0x20d80 (k00L: 0x20e00) [unk which; k02L would settle both].
+- Buffers: the 8 linear-target words of TARGET-NOTES 6.5 with old-value checks, FBC header page zeroed. One old value
+  differs from w3: USC 0x249400 +0xc is `80004420` in texture runs (w3 `80004440`); set to `80004400` [guess, rule unknown].
+- `texstate.py checkraw SP/rawtex/k02rep`: image entry (0xf000010020) and sampler entry (0xf04000ffe0) of k02 equal our
+  builders `sampled_image(4,4,va,pitch=16)` / `sampler()` word for word; set-file old words present: **0 bad**.
+
+### 13.3 Run plan (frozen predictions; written before any run; all `rawtex --kick` in the input folder)
+| Run | Input / set | Expected (hash of 0x800 words) | Other outcome means |
+|---|---|---|---|
+| 1 | control `SP/mkown/lin` with rawtri `--kick c3965a21 0 --nocopy` | covered() c3965a21, **fff157c5** | setup changed: stop |
+| 2 | k02rep as captured, `--expect ff4e5030` (texel (1,2)) | **93333845** | N=0: texture-state pages or tri.cmd [inf] wrong |
+| 3 | `own_img.set`: our image + sampler words, coordinate (0.625, 0.875) | ff597050 texel (2,3), **b1d790c5** | ff4e5030: constants not used; other: pitch/size |
+| 4 | `own_clamp.set`: sampler U clamp-to-edge, u = 1.375 | ff5e5070 texel (3,2), **ff08d545** | ff4e5030: address bits not read (repeat) |
+| 5 | blended (needs cap9base pmlin + pmlinL captures first) | premultiplied 0x80402010 over clear: ff602010 ±1 | |
+In runs 3-4 our words equal the vendor's for the image entry (same texture), so the image test is the coordinate move
+to row 3 (a wrong pitch reads another texel); the sampler test changes a field. Filter linear is not planned: it also
+changes the sample group (12.4), so it is not a state-only change.
+
+### 13.4 What is still copied in the textured draw
+All USC/PDS program words (k02's per-draw program with the sample group `3010703e c2400068`, the per-pixel program,
+end-of-tile), the descriptor page 0x8000020c00 (pair `00001002 04000ffe`), the driver sampler 0xf04000fff0 and the +0
+entry `000c5b6d 0 00021000 80` [constants, never vary], the vertex/PDS data, tri.cmd (mkown lin, 66 own / 56 constant).
+Own: image entry, sampler entry, coordinates, texture-state mapping, target layout words.

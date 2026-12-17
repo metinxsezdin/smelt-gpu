@@ -337,10 +337,33 @@ def check6(cap):
     return 1 if fails else 0
 
 
+def checkraw(d):
+    """rawtex inputs (TEXTURE-NOTES 13): DIR/tri_va.bin from mkrawtex.py. Checks that the image entry at 0xf000010020 and
+    the sampler entry at 0xf04000ffe0 are what sampled_image/sampler build for the capture's texture (linear 4x4 RGBA8,
+    pitch 16, nearest, repeat), that every OLD word of DIR/*.set is in the input, and that the linear-target words are set."""
+    B = load(os.path.join(d, 'tri_va.bin')); bad = 0
+    def chk(name, a, want):
+        nonlocal bad
+        got = rd(B, a, len(want)); ok = got == want; bad += not ok
+        print('%-14s %s %s' % (name, 'OK ' if ok else 'BAD', ' '.join('%08x' % x for x in got)))
+    chk('image entry', 0xf000010020, sampled_image(4, 4, 0x8000371000, pitch=16))
+    chk('sampler entry', 0xf04000ffe0, sampler())
+    chk('target state', 0xf040011000, [0xf806029c, rd(B, 0xf040011004, 1)[0], 0x0036f000, 0x4007c080])
+    for n in sorted(os.listdir(d)):
+        if not n.endswith('.set'): continue
+        for l in open(os.path.join(d, n)):
+            l = l.split('#')[0].split()
+            if not l: continue
+            a, k = int(l[0], 16), int(l[1], 16)
+            chk(n + ' old', a, [int(x, 16) for x in l[2:2 + k]])
+    print('checkraw: %d bad' % bad); return 1 if bad else 0
+
+
 def main(a):
     if not a: print(__doc__); return 1
     if a[0] == 'check': return check(a[1])
     if a[0] == 'check6': return check6(a[1])
+    if a[0] == 'checkraw': return checkraw(a[1])
     if a[0] == 'simage':
         fmt = a[a.index('--fmt') + 1] if '--fmt' in a else 'rgba8'
         swz = a[a.index('--swz') + 1] if '--swz' in a else 'rgba'

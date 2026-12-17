@@ -65,3 +65,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - Ask the user first: runs likely to hang the GPU (GFXOWN 7-10 and the like), downloads, any change to iDroid.
 - One phone user at a time: `mkdir /Users/ecemnurerdem/idroid-build/phone.lock` before, `rmdir` after. If it exists, wait; never remove another's lock.
 - If the file `/Users/ecemnurerdem/idroid-build/PHONE-STOP` exists, start no run.
+
+| RT own textured draw (rawtex) PREPARED, NOT RUN (2026-12-17: PHONE-STOP present, own submits on hold) | `pvr/rawtex.c`, inputs `python3 pvr/tools/mkrawtex.py SP/mkown/lin SP/cap6/out/k02_linhost.va.ta3d SP/rawtex/k02rep` and `--sets`; plan TEXTURE-NOTES 13.3; vendor base captures `SP/cap9base` (k02L, pmlin, pmlinL; predictions in plan.txt) | 5 own + 3 vendor | own: needs the hold lifted | off | our raw submit, texture-state reservation 6.31/6.33 | textured triangle with our image/sampler words, address mode | none |
