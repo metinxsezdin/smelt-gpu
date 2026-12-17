@@ -227,6 +227,23 @@ copy). Baseline FBC render: **N = 90-101** [meas, GFX-NOTES]. If the picture che
 - Next (inputs `gfxown/next.py`, dry-loaded, **not run, needs approval**): b5 = {0}, b6 = {2}, then h1, h2, h3 = g1, g2, g3
   with buffers 0 and 2 kept, then h3 + p_prbg and h3 + p_bg (old runs 5 and 6, same expectations, N = 184).
 
+**Second batch (2026-12-17, 4 of 7 runs, stopped at h2; no reboot, no fault address):**
+
+| Run | Result |
+|---|---|
+| b5 = {0} | FAIL, N = 0, fences fast |
+| b6 = {2} | FAIL, N = 0, fences fast |
+| h1 (g1, 0 and 2 kept) | PASS, N = 184 |
+| h2 (g2, 0 and 2 kept) | **FAIL, N = 0, readback untouched; 3D fence after 59.6 ms, copy fence after 52.9 ms** (normal: well under 5 ms) |
+| h3, h3 + p_prbg, h3 + p_bg | not run |
+
+- **[meas]** Both first heap pages (buffers 0 and 2) are needed. Buffers 1, 3, 11, 12, 13, 17, 18 are not, all seven together.
+- **[meas]** Some unreached byte of buffers 6, 8, 14, 15, 16 is needed, by the render and perhaps by the copy.
+- **[inf]** The two slow fences look like a GPU hang and recovery by the firmware. The fences still signalled status 1 and
+  the device status stayed ok, so **status alone does not show a hang: also stop on any fence slower than 5 ms**.
+- Next (inputs `gfxown/split.py`, made, **not run, needs approval; each may hang the GPU once like h2**): h1 plus the
+  unreached bytes of one buffer: u15, u8, u6, u14, u16.
+
 Every patch was also applied by `rawtri_dry` on g0, so runs 5-7, 9, 10 can fall back to the unchanged baseline if runs 2-4
 fail. g1-g5 differ from g0 only in buffer contents (dry packets equal apart from host pointers).
 

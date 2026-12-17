@@ -311,7 +311,7 @@ Vendor pieces left in the render: `pvr/GFXOWN-NOTES.md` (12 of 31 buffers are re
 Compiler: `compiler/` takes AIR to GPU code for straight-line fragment shaders of one uniform colour (28 of 31 programs identical to the vendor's) and
 for integer kernels in the batch 3 shell; varyings, temps, branches, textures are refused (`compiler/README.md`). Its first 8 programs ran on the phone
 (2026-12-17): 8 of 8 right (4 fragment, 4 compute). Zeroing the nine buffers nothing points to made the render write
-nothing, and a bisect pins it on heap page 0xda00000000 or 0xe000000000 (GFXOWN-NOTES, Results; next 7 runs need approval).
+nothing, because heap pages 0xda00000000 and 0xe000000000 are both needed; the other seven are not (GFXOWN-NOTES, Results; next 5 runs need approval).
 Guest memory without a copy: `pvr/MEMSHARE-NOTES.md`, code in smelt-kmd, not run on the phone (probe 22.0 first).
 M0 (which Metal calls iOS uses): reims-vgpu's own recorder does it, no new APK; procedure and analysis script in `M0-NOTES.md`, not recorded yet.
 The recording holds Apple shaders and screen contents: keep it outside every repository.
