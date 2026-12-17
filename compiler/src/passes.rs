@@ -1,6 +1,6 @@
 //! Passes over the straight-line IR: scalarise, constant folding, dead code.
 
-use crate::ir::{BinOp, CastOp, Cmp, Func, Op, Scalar, Ty, V};
+use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Scalar, Stage, Ty, V};
 use crate::Error;
 
 /// Split every vector value into one value per lane. Vector ops (extract, insert, shuffle)
@@ -407,8 +407,100 @@ pub fn fold_and(f: &Func) -> Func {
     out
 }
 
-/// The standard pipeline: scalarise, fold, and-of-and, dead code.
+/// A per-instance attribute made from a buffer read indexed by the instance id (see [`instance_loads`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InstanceAttr {
+    /// The buffer index the shader reads.
+    pub binding: u32,
+    /// The record size in bytes (the per-instance stride).
+    pub stride: u32,
+    /// Byte offset of the attribute in the record (16-byte aligned for f32, 8 for half).
+    pub offset: u32,
+    /// half4 (`R16G16B16A16_SFLOAT`) when true, else float4.
+    pub half: bool,
+}
+
+/// Attribute locations made by [`instance_loads`]: bit 31 set (Metal has 31 locations, so none collides).
+pub fn instance_location(a: InstanceAttr) -> u32 {
+    0x8000_0000 | (a.half as u32) << 30 | (a.binding & 0x3f) << 24 | (a.stride / 4 & 0xfff) << 12 | (a.offset / 4 & 0xfff)
+}
+
+/// The inverse of [`instance_location`]; None for an ordinary location.
+pub fn instance_attr(location: u32) -> Option<InstanceAttr> {
+    (location & 0x8000_0000 != 0).then(|| InstanceAttr {
+        binding: location >> 24 & 0x3f,
+        stride: (location >> 12 & 0xfff) * 4,
+        offset: (location & 0xfff) * 4,
+        half: location >> 30 & 1 == 1,
+    })
+}
+
+/// Vertex stage: a load from buffer b at byte iid * S + c (iid = instance_id, or instance_id & 0xffff for a 16-bit
+/// id) becomes a per-instance attribute: the draw side binds buffer b as a vertex buffer with stride S and the
+/// instance step rate (pds.rs `inst`, measured on v13 only), and declares a float4 (or half4 for 16-bit loads) at
+/// [`instance_attr`]'s offset. The fetch index is baseInstance + instance, as Metal's instance_id, so a draw with
+/// baseInstance != 0 is fine; with the 16-bit mask the draw side must refuse baseInstance + instanceCount > 65536.
+/// Loads of one buffer with different strides, or not of this form, are left as they are (and refused later).
+pub fn instance_loads(f: &Func) -> Func {
+    if f.stage != Stage::Vertex {
+        return f.clone();
+    }
+    let op = |v: V| &f.insts[v as usize].op;
+    let k = |v: V| konst(f, v);
+    let is_iid = |v: V| {
+        let id = |v: V| matches!(op(v), Op::Input { input: Input::Builtin(n), .. } if n == "instance_id");
+        id(v) || matches!(op(v), Op::Bin(BinOp::And, a, b) if (id(*a) && k(*b) == Some(0xffff)) || (id(*b) && k(*a) == Some(0xffff)))
+    };
+    // offset -> (stride, constant)
+    fn split(f: &Func, v: V, is_iid: &dyn Fn(V) -> bool, depth: u32) -> Option<(u32, u32)> {
+        if depth > 8 {
+            return None;
+        }
+        match &f.insts[v as usize].op {
+            Op::Bin(BinOp::Mul, a, b) => match (konst(f, *a), konst(f, *b)) {
+                (None, Some(s)) if is_iid(*a) => Some((s, 0)),
+                (Some(s), None) if is_iid(*b) => Some((s, 0)),
+                _ => None,
+            },
+            Op::Bin(BinOp::Add, a, b) => match (konst(f, *a), konst(f, *b)) {
+                (None, Some(c)) => split(f, *a, is_iid, depth + 1).map(|(s, d)| (s, d.wrapping_add(c))),
+                (Some(c), None) => split(f, *b, is_iid, depth + 1).map(|(s, d)| (s, d.wrapping_add(c))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let mut found: Vec<(usize, u32, u32, u32, bool)> = vec![];
+    let mut stride: std::collections::BTreeMap<u32, Option<u32>> = Default::default();
+    for (i, inst) in f.insts.iter().enumerate() {
+        let (binding, offset, half) = match &inst.op {
+            Op::LoadBuf { binding, offset } if inst.ty == Ty::scalar(Scalar::F32) => (*binding, *offset, false),
+            Op::LoadHalf { binding, offset } if inst.ty == Ty::scalar(Scalar::F32) => (*binding, *offset, true),
+            _ => continue,
+        };
+        let Some((s, c)) = split(f, offset, &is_iid, 0) else { continue };
+        let e = stride.entry(binding).or_insert(Some(s));
+        if *e != Some(s) {
+            *e = None;
+        }
+        found.push((i, binding, s, c, half));
+    }
+    let mut g = f.clone();
+    for (i, binding, s, c, half) in found {
+        let (unit, lanes) = if half { (2, 4) } else { (4, 4) };
+        let ok = stride.get(&binding) == Some(&Some(s)) && s % 4 == 0 && s / 4 <= 0xfff && c % unit == 0 && c < s;
+        if !ok {
+            continue;
+        }
+        let group = unit * lanes;
+        let a = InstanceAttr { binding, stride: s, offset: c / group * group, half };
+        g.insts[i].op = Op::Input { input: Input::VertexAttr { location: instance_location(a) }, comp: ((c % group) / unit) as u8 };
+    }
+    g
+}
+
+/// The standard pipeline: scalarise, fold, and-of-and, per-instance loads, dead code.
 pub fn optimise(f: &Func) -> Result<Func, Error> {
     let s = scalarise(f)?;
-    Ok(dce(&fold_and(&fold(&s))))
+    Ok(dce(&instance_loads(&fold_and(&fold(&s)))))
 }

@@ -159,3 +159,40 @@ Everything else stays unfused and is refused when no form exists. t_unfused (x·
   A shader that reads location 30 itself is refused by name. Test: lower::mask_tests (ids 0..7, 0xfffc..0x10003,
   arms +-0, +-3e38). Census: the 9.3 % group now stops at "vertex ALU (general rule not decoded)"; the 9.1 % group at
   "builtin instance_id". Compiles unchanged at 1.0 %.
+
+## State at handover 2026-12-17 (general back end, 16-bit, vertex id / instance id)
+Works (checked by `cargo test --offline --release` in compiler/, platform/, smelt/; all green at handover):
+- General back end (compiler/src/backend/general.rs, catalogue.rs, legal.rs, kernel.rs, sim.rs): fragment, vertex
+  and kernel selection from a catalogue of captured groups; tests in compiler/tests/backend_general.rs compare the
+  group interpreter with the IR interpreter and the encodings with captures read at run time.
+- Vertex values kept in R4/R5 only inside the fetched attribute words (test vertex_keep_stays_inside_fetched_words).
+- Lowering: ushort vertex_id / instance_id = 32-bit id & 0xffff; passes::fold_and folds (x & c1) & c2 (test
+  and_of_and_folds_exactly); vertex air.dot = mul then fma in lane order (vendor vertex order M1, k06/k07;
+  fragment dot refused, order not measured).
+- Mask route (lower.rs id_bit_test / mask_select, test lower::mask_tests): selects on (vertex_id & 1|2) with
+  nnan+ninf+nsz become fma with a driver mask attribute at location 30.
+- Per-instance loads (passes::instance_loads, test instance_loads_become_attributes): buffer reads at
+  instance_id * S + c become attributes with a location that has bit 31 set (passes::instance_attr decodes it).
+  Only a structural test; no interpreter test of the per-instance semantics.
+Missing on the draw side (nothing binds these yet, so no real draw can use such programs):
+- Location 30: a float4 vertex buffer, per-vertex rate, stride 16, entry i = lower::vertex_mask(i), entries for
+  every index the draw uses (firstVertex + i or index + vertexOffset).
+- Bit-31 locations: the app's buffer at the decoded binding as a vertex buffer with the decoded stride, instance
+  step rate (pds.rs `inst`, measured on capture v13 only), float4 or half4 at the decoded offset; with the 16-bit
+  mask refuse baseInstance + instanceCount > 65536 at encode. (Interface agreed with the draw-side owner, also in pvr/DRAWS-NOTES.md as a next step.)
+Refused and why: half uniforms and 16-bit integer loads in fragment programs (one captured shape, batch fh16; the
+first group's destination undecoded); vertex integer and/compare/select (batches vid4/vid2: fields not separated,
+blind predictions failed); fragment dot (order not measured).
+Census (python3 compiler/tools/census.py ~/idroid-m0/run1, after `cargo build --offline --release --example census`
+in compiler/): compiles 1.0 % of 135,490 binds. instance_id route: path_blit_vert draws are 12,305 with
+instanceCount 2, 247 with 1, 125 without instancing, so a per-draw constant covers only ~370 binds; the
+per-instance attribute route covers all 12,404 and those binds now stop at "buffer/uniform load in a vertex program".
+The next vertex blocker (13,174 binds) is large stroke/rect shapes needing vertex min/max, divide, abs and float
+compare+select.
+Next steps:
+1. Draw side: bind location 30 and the bit-31 attributes (smelt/smelt-cmd/src/pds.rs, draws.rs).
+2. Run the prepared batch valu4 (vertex min/max, div, cmp+select, abs; 3 fit + 1 blind):
+   sh /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/valu4/go.sh (fit), freeze /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/valu4/rules.txt + rules.sha256, then sh /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/valu4/go.sh blind; needs the user's yes.
+3. Separate the vertex AND field with /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/vid2 data (TARGET4-NOTES 16) if the integer route is wanted.
+Files outside git: /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/fh16b, /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/vid4, /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/vid2, /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/valu4 (captures, rules, generators' output, run scripts);
+/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/iw20/push/captri (captri6 build, sha256 593a1f7f..., used by all these batches).

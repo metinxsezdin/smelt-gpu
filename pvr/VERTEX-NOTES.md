@@ -453,3 +453,15 @@ SP/tri SP/fragcap still 6/6 and 16/16; vbcheck cap3 + cap4 still 4/4 and 21/21.
 - Where flat vs smooth is told to the iterator (fragment PDS / state words): not compared in this batch.
 - Bits 20-23 and 10-11 (counter, not needed per R7), ALU temp numbering (bits 16-17), dst/src >= 32 (not seen).
 - Bits 28/29 rest on captures; one raw run with a dst 16+ group would put them on the GPU.
+
+## State at handover 2026-12-17 (vertex id, instance id, vertex ALU)
+- gl_VertexIndex: vertex PDS dout.W with ctrl 80000001 (id to unified register 0), first group a ca8-family
+  conversion; fitted on genvert v14/v15, held out on cap11 (18/18, but only "vertex id" / "no id" cases). It
+  includes firstVertex and vertexOffset (cap11). instance id: one capture (v15); firstInstance not captured.
+- Integer and/compare/select on the id: batches vid4 (3 fit + 1 blind) and vid2 (2 held out), pictures all PASS;
+  blind predictions failed except "and groups unchanged with uniform arms". Details: pvr/TARGET4-NOTES.md 16.
+- The compiler avoids integer ALU for the census shape with a mask attribute and lowers instance-indexed buffer
+  reads to per-instance attributes (compiler/BACKEND-NOTES.md, handover section); the draw side does not bind
+  either yet.
+- Prepared, not run: pvr/sh/genvalu4.py (vertex min/max, div, cmp+select, abs) with
+  /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/valu4/go.sh.

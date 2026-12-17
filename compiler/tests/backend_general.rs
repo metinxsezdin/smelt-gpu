@@ -690,3 +690,34 @@ fn and_of_and_folds_exactly() {
         }
     }
 }
+
+// Buffer reads indexed by the instance id become per-instance attributes; other strides are left alone.
+#[test]
+fn instance_loads_become_attributes() {
+    let mut b = B::new(IrStage::Vertex);
+    let iid = b.op(Scalar::I32, Op::Input { input: Input::Builtin("instance_id".into()), comp: 0 });
+    let m = b.op(Scalar::I32, Op::Const(vec![Some(0xffff)]));
+    let x = b.op(Scalar::I32, Op::Bin(BinOp::And, iid, m));
+    let s = b.op(Scalar::I32, Op::Const(vec![Some(48)]));
+    let base = b.op(Scalar::I32, Op::Bin(BinOp::Mul, x, s));
+    let c = b.op(Scalar::I32, Op::Const(vec![Some(20)]));
+    let off = b.op(Scalar::I32, Op::Bin(BinOp::Add, base, c));
+    let v = b.op(Scalar::F32, Op::LoadBuf { binding: 1, offset: off });
+    let c2 = b.op(Scalar::I32, Op::Const(vec![Some(34)]));
+    let off2 = b.op(Scalar::I32, Op::Bin(BinOp::Add, base, c2));
+    let h = b.op(Scalar::F32, Op::LoadHalf { binding: 1, offset: off2 });
+    for (k, val) in [v, h].into_iter().enumerate() {
+        b.f.push(Ty::NONE, Op::Output { output: Output::Varying { key: "v".into() }, comp: k as u8, val });
+    }
+    let f = passes::optimise(&b.f).unwrap();
+    let ins: Vec<(u32, u8)> = f.insts.iter().filter_map(|i| match &i.op {
+        Op::Input { input: Input::VertexAttr { location }, comp } => Some((*location, *comp)),
+        _ => None,
+    }).collect();
+    assert_eq!(ins.len(), 2, "{:?}", f.insts);
+    let a = passes::instance_attr(ins[0].0).unwrap();
+    assert_eq!((a.binding, a.stride, a.offset, a.half, ins[0].1), (1, 48, 16, false, 1));
+    let h = passes::instance_attr(ins[1].0).unwrap();
+    assert_eq!((h.binding, h.stride, h.offset, h.half, ins[1].1), (1, 48, 32, true, 1));
+    assert!(!f.insts.iter().any(|i| matches!(&i.op, Op::Input { input: Input::Builtin(_), .. })));
+}
