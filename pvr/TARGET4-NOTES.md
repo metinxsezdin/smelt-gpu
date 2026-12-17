@@ -301,3 +301,18 @@ frozen after fit in `pvr/sh/iw20-rules.txt` (sha256 b21214da...ed8c, commit e5de
   identical USC). f16 load `04909fad 80404008`.
 - iOS ranking (a670de09679b09199, counts only): compares, conversions, lane extract/insert, half <-> i16 reinterpret,
   8/16-bit buffer loads, i16 shifts by a literal, masks with a literal, select; multiply and 8/16-bit stores never used.
+
+## 14. Own pair hm (5ad492e8d7 shape) and HM1 (2026-12-17)
+
+Own pair `compiler/tests/vert/vp_hm.ll` + `compiler/tests/vary/p_hm.ll`: matrix uniform * float4 position, uv fma from a
+second buffer, half4 colour to a noperspective varying, fragment o = colour. Link rule (vertex.rs `drop_dead_varyings`):
+varyings the fragment never reads are dropped with their code, 10 -> 8 outputs; the vendor does the same (HM1, vendor
+log capture, linear 32x32 RGBA8, PASS: header 0840005c). After the two rules below our vertex and per-pixel programs are
+word-identical to HM1's; the own input (`smelt-cmd/examples/own_hm.rs` over a mkk03 eea68f0 base) differs from the
+capture only in our 23 data words (matrix, vertices, colours). Not run yet.
+- Buffer placement, **copied from captures, meaning open**: one uniform buffer at S3 = S(4n-1) right after the 3 record
+  words (ci40 u_b, u_so, u_soz, u_mso; HM1), but S4 when the program has an fma (cap23 s_same); two buffers at S8
+  (cap23). Three or more: never captured, refused.
+- Bit 20 of the second half output group when a whole half4 is moved next to a matrix (`0382ce3f 80400a00 8156db3a`,
+  all 8 captures of that form: p_h4, p_h4b, p_h4o, p_pair, p_pairo, HM1; not in the 3-move s_full): **copied from
+  captures, meaning open** (probably a wait count like the fma rule's bits 20-23).
