@@ -222,3 +222,21 @@ fn pr_program_against_va_captures() {
     }
     eprintln!("PR program va: {right} right, {wrong} wrong, {refused} refused (SPM address words apart); SPM address rule {spm_right} right, wrong in {spm_wrong:?}");
 }
+
+/// Shape A with colour 1 memoryless and dontCare (the blur pass of 020335d65f): PDS data as cap10 l08_dc12 shows it
+/// (one clear word, second DMA of one word to dest 0, no USC word).
+#[test]
+fn blur_shape_pds_blocks() {
+    use smelt_cmd::{Desc, Format, Target, Tiling};
+    let mut d = Desc::new(Target { width: 104, height: 32, tiling: Tiling::Optimal, format: Format::Bgra8 });
+    d.layout.consts = 0x80_0037_d000;
+    let atts = [
+        Attachment { format: AttFormat::Bgra8, load: LoadOp::Clear, store: true, memoryless: false, clear: [0xff40_0000, 0] },
+        Attachment { format: AttFormat::Rgba16f, load: LoadOp::DontCare, store: false, memoryless: true, clear: [0, 0] },
+    ];
+    let pl = PassPlaces { render_data: 0x1f080, bg_data: 0x1f090, eot_data: 0x1f0a0, usc_word: 0x924e0, pr: None };
+    let b = build_with_pass(&d, &[0; 62], 0, &atts, &pl, None).expect("104x32 optimal pass");
+    let at = |va: u64| b.mem.iter().find(|p| p.va == va).map(|p| p.block.words.clone()).unwrap();
+    assert_eq!(at(0xda_0001_f090), vec![0x0037_d1d0, 0x80, 0x9000_0001, 0, 0x0037_d1e0, 0x80, 0x9000_0001, 0, 0]);
+    assert_eq!(at(0xda_0001_f0a0), vec![0x0037_d1e0, 0x80, 0x9000_0001, 0, 0]);
+}

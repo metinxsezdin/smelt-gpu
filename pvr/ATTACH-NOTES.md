@@ -288,3 +288,26 @@ not a measurement: the largest vendor capture without a partial render is cap17 
 
 pvr/captri4.c was replaced by another agent's program in 4aaf011 (cap18). captri19.c is my 4531c2a version (the one
 batches 14-24 used) plus `pipes=` and up to 64 draws.
+
+## 17. Partial-render store program built; blur pass (020335d65f)
+
+- `pr_program(atts, w, h, spm)`, `pr_pds_data(usc)` and `pass_spm`; `build_with_pass` writes them when `PassPlaces.pr` is set.
+  - Rules:
+    - SPM size = page(Wp*Hp*4*tw) with tw = tile words rounded up to 1/2/4;
+    - word 4 = 0x2420/0x4020/0x0400 by tw;
+    - above 4 words: two wrapped groups, the second at spm + size with word 4 = 0x0c00;
+    - SPM address = 0x800036f000 + every attachment's image + FBC header (memoryless ones as optimal images).
+  - Fit: va 159/160 (cap10 l02_dc0, a single DONT_CARE colour 0, holds another program: refused), log 39/43 (the four
+    1080x2410 passes refused: size/address bits above 25 not measured).
+  - SPM address rule: 109 va + 39 log right; the 50 misses are all runs with sampled textures (their images move it).
+  - cap26 (shape B, 2-16 draws, 1-3 pipelines), pass words + PDS pass blocks + both store programs: fit 6 runs
+    1194/1194 (780x1740 accepted from its fit run), blind 3 runs 597/597 scored once with cee298d (blind 780x1740 was
+    refused by the size gate then).
+- `pass_draws` now runs on `draws::layout_frag`. PDS offsets and clear address are right in 5/5 cap19 runs.
+- Pass sizes: captured sizes, plus any optimal size the single-target rules accept. This is an extrapolation: the pass
+  words were identical at all 7 captured optimal sizes.
+- Memoryless + DONT_CARE (the blur pass's colour 1): the PDS data drops the USC word (cap6/cap10 l08_dc12).
+- `blur_pass(...)`: shape A, BGRA8 cleared and stored, RGBA16F memoryless dontCare, one draw; its sizes (512x224,
+  104x32, 256x256, 224x336, 124x128) pass through the extrapolated gate.
+- Open: lod13 n4 (ad3b887710aae8ba3) shows the term vector with c0 clear at word 12, c1 clear at 14 and the emit word at
+  16, while the clear DMA in cap19 reads from word 16. Not reconciled yet.

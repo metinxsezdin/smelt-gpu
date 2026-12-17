@@ -352,6 +352,15 @@ pub fn pass_size_measured(w: u32, h: u32, linear: bool) -> bool {
     PASS_SIZES.contains(&(w, h, linear))
 }
 
+/// Pass gate: captured sizes, plus optimal targets the single-target size rules accept (`Desc::check`). The pass words
+/// were identical at all 7 captured optimal sizes (32 to 1080x2410, non-square and non-power-of-two included), so an
+/// optimal size the single target builds is taken as covered [extrapolation, labelled: e.g. the blur sizes 104x32,
+/// 512x224]. Linear stays at captured sizes (the linear store words changed with the target).
+pub fn pass_size_ok(d: &crate::Desc) -> bool {
+    let (w, h, lin) = (d.target.width, d.target.height, d.target.linear());
+    pass_size_measured(w, h, lin) || (!lin && d.check().is_ok())
+}
+
 /// Allocator choices of one pass: inputs, as the caller's layout gives them (PDS heap offsets, USC word).
 #[derive(Clone, Copy, Debug)]
 pub struct PassPlaces {
@@ -415,7 +424,7 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         return crate::build(d, geom, sync);
     }
     let (w, h) = (d.target.width, d.target.height);
-    if !d.force && !pass_size_measured(w, h, d.target.linear()) {
+    if !d.force && !pass_size_ok(d) {
         return Err(refuse(&format!("{w}x{h} {} pass (not captured; PASS_SIZES)", if d.target.linear() { "linear" } else { "optimal" })));
     }
     let mut d = d.clone();
@@ -451,10 +460,15 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
     let mut bg = Block::new("background PDS data", 0x24);
     dma(&mut bg, 0, first.0, first.1, Fit);
     dma(&mut bg, 0x10, second.0, second.1, Fit);
-    bg.set(0x20, pl.usc_word, Input, "USC program >> 2");
+    // the USC word only with 2+ live attachments; memoryless + DONT_CARE attachments leave one [meas cap6/cap10 l08_dc12]
+    if cs.dma2_dest.is_some() {
+        bg.set(0x20, pl.usc_word, Input, "USC program >> 2");
+    }
     let mut ed = Block::new("end-of-tile PDS data", 0x14);
     dma(&mut ed, 0, second.0, second.1, Fit);
-    ed.set(0x10, pl.usc_word, Input, "USC program >> 2");
+    if cs.dma2_dest.is_some() {
+        ed.set(0x10, pl.usc_word, Input, "USC program >> 2");
+    }
     b.mem.extend([
         Placed { va: heap + pl.render_data as u64, block: rd },
         Placed { va: heap + pl.bg_data as u64, block: bg },
@@ -611,4 +625,26 @@ pub fn pr_pds_data(usc: u64) -> Block {
     let mut b = Block::new("partial-render PDS data", 4);
     b.set(0, ((usc - 0xe0_0000_0000) >> 2) as u32, Input, "partial-render USC program >> 2");
     b
+}
+
+
+/// The blur pass of pipeline 020335d65f (M0: 5,679 passes, one draw each): shape A, BGRA8 colour 0 cleared and stored,
+/// RGBA16F colour 1 memoryless (dontCare/dontCare). `clear0` = BGRA8 clear word. Returns the full command set (with the
+/// partial-render program when `pr` is set) and the draws' objects (stream, push blocks, PDS area) from draws.rs.
+#[allow(clippy::too_many_arguments)]
+pub fn blur_pass(d: &crate::Desc, geom: &[u32], sync: u32, clear0: u32, draws: &[crate::draws::DrawIn], ext: &[crate::draws::DrawExt],
+    pipes: &[crate::draws::Pipe], dp: &crate::draws::Programs, usc_word: u32, frag: &[Option<crate::draws::FragData>],
+    pr: Option<(u64, u64)>) -> Result<(crate::Built, crate::draws::DrawsOut), Error> {
+    let atts = [
+        Attachment { format: AttFormat::Bgra8, load: LoadOp::Clear, store: true, memoryless: false, clear: [clear0, 0] },
+        Attachment { format: AttFormat::Rgba16f, load: LoadOp::DontCare, store: false, memoryless: true, clear: [0, 0] },
+    ];
+    if d.target.format != crate::Format::Bgra8 {
+        return Err(refuse("blur pass: colour 0 is BGRA8 (Desc target format)"));
+    }
+    let pd = pass_draws(&atts, draws, ext, pipes, dp, usc_word, frag)?;
+    let mut places = pd.places;
+    places.pr = pr;
+    let b = build_with_pass(d, geom, sync, &atts, &places, None)?;
+    Ok((b, pd.draws))
 }
