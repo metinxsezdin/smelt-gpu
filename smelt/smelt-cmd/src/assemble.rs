@@ -153,3 +153,43 @@ pub fn diff(ours: &Snapshot, r: &Snapshot) -> Vec<(String, u32, u32)> {
     }
     d
 }
+
+/// Differences grouped by buffer (or command part): (name, count, first).
+pub fn by_buffer(r: &Snapshot, dd: &[(String, u32, u32)]) -> Vec<(String, usize, String)> {
+    let mut by: Vec<(String, usize, String)> = Vec::new();
+    for (w, x, y) in dd {
+        let key = u64::from_str_radix(w.trim_start_matches("0x"), 16)
+            .ok()
+            .and_then(|v| {
+                r.bufs
+                    .iter()
+                    .find(|b| v >= b.va && v < b.va + 4 * b.words.len() as u64)
+            })
+            .map_or(w.split('+').next().unwrap_or("").to_string(), |b| {
+                format!("{:#x}", b.va)
+            });
+        match by.iter_mut().find(|e| e.0 == key) {
+            Some(e) => e.1 += 1,
+            None => by.push((key, 1, format!("{w} ours {x:08x} ref {y:08x}"))),
+        }
+    }
+    by
+}
+
+/// Writes `dir/tri.cmd` and `dir/tri_va.bin`.
+pub fn write_tri(s: &Snapshot, out: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let mut c = Vec::new();
+    for (name, _) in PARTS {
+        c.extend(s.parts[name].iter().flat_map(|x| x.to_le_bytes()));
+    }
+    std::fs::write(out.join("tri.cmd"), c).map_err(|e| e.to_string())?;
+    let mut v = Vec::new();
+    for b in &s.bufs {
+        v.extend(b.va.to_le_bytes());
+        v.extend((4 * b.words.len() as u64).to_le_bytes());
+        v.extend(b.flags.to_le_bytes());
+        v.extend(b.words.iter().flat_map(|x| x.to_le_bytes()));
+    }
+    std::fs::write(out.join("tri_va.bin"), v).map_err(|e| e.to_string())
+}

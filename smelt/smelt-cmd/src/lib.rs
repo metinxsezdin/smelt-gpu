@@ -13,6 +13,7 @@ pub mod desc;
 pub mod draws;
 pub mod fixed;
 pub mod passes;
+pub mod pairjob;
 pub mod pds;
 pub mod present;
 pub mod size;
