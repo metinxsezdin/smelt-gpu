@@ -178,3 +178,47 @@ fn pointers_follow_final_placement() {
     bad.set(0x1e8, d3.get(0x1d0), smelt_cmd::Kind::Input, "wrong");
     assert!(check_pointers(&bad, &placed, heap).unwrap_err().contains("BgData"));
 }
+
+/// The partial-render store program (`pr_program`) against every va capture: the program PDS data 0xda0001d980 names.
+/// Fit = the runs the rule was read from (cap6, cap10, cap14 at 32x32 plus all sizes); scored together, not blind.
+#[test]
+fn pr_program_against_va_captures() {
+    let Some(root) = std::env::var_os("SMELT_ATTACH_DATA").map(PathBuf::from) else { return };
+    let (mut right, mut wrong, mut refused, mut spm_right, mut spm_wrong) = (0, 0, 0, 0, Vec::new());
+    for cap in ["cap6", "cap10", "cap14", "cap24"] {
+        let dir = root.join(cap).join("out");
+        if !dir.is_dir() { continue; }
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(".va.ta3d").map(String::from)).collect();
+        names.sort();
+        for n in names {
+            let Ok(out) = std::fs::read_to_string(dir.join(format!("{n}.out"))) else { continue };
+            let Some(cl) = out.lines().find(|l| l.starts_with("CONFIG ")) else { continue };
+            let g = |k: &str| cl.split_whitespace().find_map(|t| t.strip_prefix(k).and_then(|v| v.parse::<u32>().ok()));
+            let (w, h) = (g("width=").unwrap_or(32), g("height=").unwrap_or(32));
+            let linear = cl.contains("tiling=linear");
+            let (mut atts, _) = config(&out);
+            if !out.contains("CONFIG10") && !out.contains("CONFIG6") {
+                atts = vec![Attachment { format: if cl.contains("format=bgra8") { AttFormat::Bgra8 } else { AttFormat::Rgba8 }, load: LoadOp::Clear, store: true, memoryless: false, clear: [0, 0] }];
+                if cl.contains("format=") && !cl.contains("format=bgra8") && !cl.contains("format=rgba8") { continue; } // other formats: not modelled
+            }
+            let m = load(&dir.join(format!("{n}.va.ta3d")));
+            let Some(d) = rd(&m, 0xda_0001_d980, 1) else { continue };
+            let got = prog(&m, 0xe0_0000_0000 + 4 * d[0] as u64);
+            // SPM address words (+8/+0xc, and +0x44/+0x48 in the wide form) are scored apart: the address is the
+            // layout's (textures and other images move it); the rule `pass_spm` covers passes without other images.
+            let spm_at = |b: &[u32]| -> Vec<usize> { if b[0] == 0x25c { vec![4, 5, 19, 20] } else { vec![2, 3] } };
+            match pr_program(&atts, w, h, pass_spm(&atts, w, h, linear)) {
+                Ok(b) => {
+                    let sp = spm_at(&b.words);
+                    let same_len = b.words.len() == got.len();
+                    let rest = same_len && (0..got.len()).all(|i| sp.contains(&i) || b.words[i] == got[i]);
+                    let spm_ok = same_len && sp.iter().all(|&i| b.words[i] == got[i]);
+                    if rest { right += 1 } else { wrong += 1; eprintln!("PR {cap} {n} {w}x{h} lin={linear}: built {:08x?}\n   capture {:08x?}", b.words, got); }
+                    if spm_ok { spm_right += 1 } else if rest { spm_wrong.push(format!("{cap} {n}")) }
+                }
+                Err(e) => { refused += 1; eprintln!("PR {cap} {n}: {e}"); }
+            }
+        }
+    }
+    eprintln!("PR program va: {right} right, {wrong} wrong, {refused} refused (SPM address words apart); SPM address rule {spm_right} right, wrong in {spm_wrong:?}");
+}

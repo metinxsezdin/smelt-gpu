@@ -360,6 +360,9 @@ pub struct PassPlaces {
     pub eot_data: u32,
     /// Word after the two DMAs in the background and end-of-tile data with 2+ tile words (USC address >> 2).
     pub usc_word: u32,
+    /// Where the partial-render store program goes (USC; vendor 0xe000249400/480/500 by program order) and its PDS
+    /// data (vendor 0xda0001d980): both written by `build_with_pass` when set.
+    pub pr: Option<(u64, u64)>,
 }
 
 /// 3D words that change with the pass [fit cap19: A, B, C, D shapes at 32/64/128 against single_32/128].
@@ -459,6 +462,11 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         Placed { va: EOT_USC_VA, block: eot },
         Placed { va: clear_va, block: cs.clear_values },
     ]);
+    if let Some((usc, data)) = pl.pr {
+        let spm = pass_spm(atts, w, h, d.target.linear());
+        b.mem.push(Placed { va: usc, block: pr_program(atts, w, h, spm)? });
+        b.mem.push(Placed { va: data, block: pr_pds_data(usc) });
+    }
     Ok(b)
 }
 
@@ -502,9 +510,107 @@ pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[cr
     o.bg_off = render + 0x10;
     o.eot_off = render + 0x20;
     Ok(PassDraws {
-        places: PassPlaces { render_data: render, bg_data: render + 0x10, eot_data: render + 0x20, usc_word },
+        places: PassPlaces { render_data: render, bg_data: render + 0x10, eot_data: render + 0x20, usc_word, pr: None },
         // the term vector ends with the emit word (layout_ext: term + 4 * (count + 6)); the clear values replace it
         clear_va: o.term + 4 * (term_words - 1),
         draws: o,
     })
+}
+
+// ---------------------------------------------------------------- the second store program (partial render)
+
+/// The four-word group every store-to-SPM group ends with [meas: all 200+ captures, constant].
+const PR_GROUP: [u32; 4] = [0x5158_c210, 0x0290_340d, 0x0404_2208, 0x8000_0021];
+
+fn page(x: u64) -> u64 {
+    x.div_ceil(0x1000) * 0x1000
+}
+
+/// SPM buffer address of a pass: 0x800036f000 + every attachment's image (memoryless included) + its FBC header
+/// (optimal) [fit: 109 va + 39 log captures, every one without sampled textures; textures move it (50 cap6 runs)].
+/// Image = page(Wp * Hp * bytes) + FBC header page(Wp * Hp * bytes / 256) for optimal targets and for memoryless
+/// attachments (optimal images even in a linear pass); page(W * H * bytes) for stored linear ones.
+pub fn pass_spm(atts: &[Attachment], w: u32, h: u32, linear: bool) -> u64 {
+    let (wp, hp) = crate::size::padded(w, h);
+    let mut a = 0x80_0036_f000u64;
+    for t in atts {
+        let b = 4 * t.format.words() as u64;
+        a += if linear && !t.memoryless { page(w as u64 * h as u64 * b) } else { page(wp as u64 * hp as u64 * b) + page(wp as u64 * hp as u64 * b / 256) };
+    }
+    a
+}
+
+/// SPM words: [hi(size), 0x80000400 | lo(size), hi(spm), 0x80004400 | lo(spm)] by size.rs `usc_spm_words`, plus size
+/// bit 27 -> low bit 0 [fit: B and C at 1080x2410 (4 tile words)]. Other bits above 25 are not measured.
+fn spm_words(size: u64, spm: u64) -> Result<[u32; 4], Error> {
+    let x = spm & 0xff_ffff_ffff;
+    if size >> 26 & !2 != 0 || (x - 0x80_0000_0000) >> 26 != 0 {
+        return Err(refuse(&format!("SPM size {size:#x} / address {spm:#x} above bit 25 (not measured)")));
+    }
+    let mut w = crate::size::usc_spm_words(size, spm);
+    w[1] |= (size >> 27 & 1) as u32;
+    Ok(w)
+}
+
+/// The second store program (3D +0x1e4 -> PDS data 0xda0001d980 -> USC; ATTACH-NOTES 16): tiles to the SPM buffer.
+/// Tile words 1 / 2 / 4 (3 rounds up to 4) set the size and word 4 [fit: 0x2420 / 0x4020 / 0x0400]; above 4 words
+/// two groups (first 4 words, then the rest at spm + size, word 4 = 0x0c00), wrapped [fit: cap10 n10, cap14 e*, cap19 D].
+/// `spm`: the SPM buffer address (the caller's layout; [`pass_spm`] is the rule for a pass without other images).
+pub fn pr_program(atts: &[Attachment], w: u32, h: u32, spm: u64) -> Result<Block, Error> {
+    if atts.len() == 1 && atts[0].load == LoadOp::DontCare {
+        return Err(refuse("single DONT_CARE attachment: another program sits there (cap6/cap10 l02_dc0, not decoded)"));
+    }
+    let lay = tile_layout(atts)?;
+    let tw = lay.words.min(4).next_power_of_two();
+    let (wp, hp) = crate::size::padded(w, h);
+    let size = page(wp as u64 * hp as u64 * 4 * tw as u64);
+    let mut b = Block::new("partial-render store program", 0);
+    let mut push = |v: u32, k: Kind, n: &'static str| {
+        b.words.push(v);
+        b.src.push(Some(crate::Src { kind: k, name: n }));
+    };
+    let wide = lay.words > 4;
+    if wide {
+        push(WRAP0[0], Measured, "store list start");
+        push(WRAP0[1], Measured, "store list start");
+    }
+    for (i, v) in spm_words(size, spm)?.into_iter().enumerate() {
+        push(v, Fit, if i < 2 { "SPM size (scattered)" } else { "SPM address (scattered)" });
+    }
+    let w4 = match tw { 1 => 0x2420, 2 => 0x4020, _ => 0x0400 };
+    push(w4 << 16 | 0x019c, Fit, "tile words code");
+    push(0x8001_0488, Measured, "store word 5");
+    push(0x0000_419c, Measured, "store word 6");
+    push(0x8001_4400, Measured, "store word 7");
+    for v in PR_GROUP {
+        push(v, Measured, "store group");
+    }
+    push(if wide { 0x0100_14aa } else { 0x0100_54aa }, Fit, "store emit (bit 14 = last)");
+    push(0x2100_0030, Measured, "store emit");
+    push(0x8000_000e, Measured, "store emit");
+    if wide {
+        let s2 = spm_words(size, spm + size)?;
+        push(s2[2], Fit, "second SPM address (spm + size)");
+        push(s2[3], Fit, "second SPM address (spm + size)");
+        push(0x0c00_019c, Fit, "tile words code, second part");
+        push(0x8001_0488, Measured, "store word 5");
+        for v in PR_GROUP {
+            push(v, Measured, "store group");
+        }
+        push(0x8000_061c, Measured, "second part");
+        push(0x0100_50aa, Fit, "store emit (last)");
+        push(0x2100_0030, Measured, "store emit");
+        push(0x8000_000e, Measured, "store emit");
+        push(WRAP1[0], Measured, "store list end");
+        push(WRAP1[1], Measured, "store list end");
+    }
+    push(END, Measured, "program end");
+    Ok(b)
+}
+
+/// PDS data of the second program (at 0xda0001d980 in the vendor layout): USC address >> 2 [meas].
+pub fn pr_pds_data(usc: u64) -> Block {
+    let mut b = Block::new("partial-render PDS data", 4);
+    b.set(0, ((usc - 0xe0_0000_0000) >> 2) as u32, Input, "partial-render USC program >> 2");
+    b
 }

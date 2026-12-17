@@ -31,7 +31,8 @@ pub fn score_run(dir: &std::path::Path, run: &str, w: u32, h: u32, linear: bool,
     d.layout.consts = (rdata[4] as u64 | (rdata[5] as u64) << 32) - if one { 0x1c0 } else { 0x1d0 };
     d.layout.ta_ctrl = t3[0x90 / 4] as u64 | (t3[0x94 / 4] as u64) << 32; // allocator choice: input
     let usc_word = rd(&tr, heap + bgo as u64 + 0x20, 1).first().copied().unwrap_or(0);
-    let pl = PassPlaces { render_data: r, bg_data: bgo, eot_data: eo, usc_word };
+    let pr_usc = 0xe0_0000_0000 + 4 * rd(&tr, 0xda_0001_d980, 1)[0] as u64; // program placement: input
+    let pl = PassPlaces { render_data: r, bg_data: bgo, eot_data: eo, usc_word, pr: Some((pr_usc, 0xda_0001_d980)) };
     let b = match build_with_pass(&d, &tr.parts["ctxG"], 0, atts, &pl, None) {
         Ok(b) => b,
         Err(e) => { println!("REFUSED {run}: {e:?}"); return None; }
@@ -47,7 +48,7 @@ pub fn score_run(dir: &std::path::Path, run: &str, w: u32, h: u32, linear: bool,
     cmp("3D", &b.d3.words, t3);
     for p in &b.mem {
         let pds = p.va >= heap && p.va < heap + 0x40000 && [r, bgo, eo].contains(&((p.va - heap) as u32));
-        if (pds && !one) || p.va == EOT_USC_VA {
+        if (pds && !one) || p.va == EOT_USC_VA || p.va == pr_usc || p.va == 0xda_0001_d980 {
             cmp(p.block.name, &p.block.words, &rd(&tr, p.va, p.block.words.len()));
         }
     }
@@ -88,7 +89,8 @@ fn pass_chain_against_cap19() {
         let rdata = rd(&tr, heap + r as u64, 12);
         d.layout.consts = (rdata[4] as u64 | (rdata[5] as u64) << 32) - if atts.len() == 1 { 0x1c0 } else { 0x1d0 };
         let usc_word = rd(&tr, heap + bgo as u64 + 0x20, 1).first().copied().unwrap_or(0);
-        let pl = PassPlaces { render_data: r, bg_data: bgo, eot_data: eo, usc_word };
+        let pr_usc = 0xe0_0000_0000 + 4 * rd(&tr, 0xda_0001_d980, 1)[0] as u64; // program placement: input
+    let pl = PassPlaces { render_data: r, bg_data: bgo, eot_data: eo, usc_word, pr: Some((pr_usc, 0xda_0001_d980)) };
         let b = match build_with_pass(&d, &tr.parts["ctxG"], 0, &atts, &pl, None) {
             Ok(b) => b,
             Err(e) => {
@@ -206,4 +208,46 @@ fn pass_draws_placement_cap19() {
             p.places.render_data, t3[0x54 / 4], p.places.bg_data, t3[0x1d0 / 4], p.places.eot_data, t3[0x1e8 / 4], p.clear_va, clear);
         assert_eq!(p.clear_va, clear, "{run}: clear values address");
     }
+}
+
+/// `pr_program` against the log captures (cap19, cap21 fit + blind, cap24, cap26 fit): the program 0xda0001d980 names.
+/// SPM address words scored apart (rule `pass_spm`).
+#[test]
+fn pr_program_against_log_captures() {
+    use smelt_cmd::passes::{pass_spm, pr_program};
+    let Some(sp) = std::env::var_os("SMELT_SP").map(PathBuf::from) else { return };
+    let mut runs: Vec<(&str, String, u32, u32, bool, Vec<Attachment>)> = Vec::new();
+    for &(r, s, w, h, l) in CAP21 {
+        let sub = if sp.join("cap21/blind").join(format!("{r}.log")).is_file() { "cap21/blind" } else { "cap21/out" };
+        runs.push((sub, r.to_string(), w, h, l, sh(s)));
+    }
+    let c19 = [("single_32", "single", 32), ("single_128", "single", 128), ("A_bgra8_mh_32", "A", 32), ("A_bgra8_mh_64", "A", 64), ("A_bgra8_mh_128", "A", 128),
+        ("B_bgra8ld_mh_mr_32", "B", 32), ("B_bgra8ld_mh_mr_64", "B", 64), ("B_bgra8ld_mh_mr_128", "B", 128), ("C_hld_mh_32", "C", 32), ("C_hld_mh_128", "C", 128)];
+    for (r, s, n) in c19 { runs.push(("cap19/out", r.to_string(), n, n, false, sh(s))); }
+    let dsh = vec![att(AttFormat::Rgba16f, LoadOp::Clear, false), att(AttFormat::Rgba16f, LoadOp::Clear, true), att(AttFormat::R32f, LoadOp::Clear, true)];
+    for n in [32, 64, 128] { runs.push(("cap19/out", format!("D_h_mh_mr_{n}"), n, n, false, dsh.clone())); }
+    for r in ["k1_log_copy", "k3_log_nocopy"] { runs.push(("cap24/out", r.to_string(), 32, 32, false, sh("Dall"))); }
+    for (r, w, h) in [("B_d2_p1_32", 32, 32), ("B_d2_p2_32", 32, 32), ("B_d3_p3_32", 32, 32), ("B_d8_p2_32", 32, 32), ("B_d6_p3_64", 64, 64), ("B_d4_p2_780x1740", 780, 1740)] {
+        runs.push(("cap26/out", r.to_string(), w, h, false, sh("B")));
+    }
+    let (mut right, mut wrong, mut refused, mut spm_ok, mut spm_bad) = (0, 0, 0, 0, Vec::new());
+    for (sub, r, w, h, lin, atts) in runs {
+        let dir = sp.join(sub);
+        if !dir.join(format!("{r}.log")).is_file() { continue; }
+        let s = Snapshot::load_capture(&dir, &r).unwrap();
+        let d = rd(&s, 0xda_0001_d980, 1)[0];
+        let mut got = rd(&s, 0xe0_0000_0000 + 4 * d as u64, 40);
+        if let Some(e) = got.iter().position(|&x| x == 0x8000_031c) { got.truncate(e + 1); }
+        match pr_program(&atts, w, h, pass_spm(&atts, w, h, lin)) {
+            Ok(b) => {
+                let sp_at: Vec<usize> = if b.words[0] == 0x25c { vec![4, 5, 19, 20] } else { vec![2, 3] };
+                let same = b.words.len() == got.len();
+                let rest = same && (0..got.len()).all(|i| sp_at.contains(&i) || b.words[i] == got[i]);
+                if rest { right += 1 } else { wrong += 1; println!("PR {sub} {r}: built {:08x?}\n   capture {:08x?}", b.words, got); }
+                if same && sp_at.iter().all(|&i| b.words[i] == got[i]) { spm_ok += 1 } else { spm_bad.push(r.clone()) }
+            }
+            Err(e) => { refused += 1; println!("PR {sub} {r}: {e}"); }
+        }
+    }
+    println!("PR program log: {right} right, {wrong} wrong, {refused} refused; SPM address rule {spm_ok} right, wrong in {spm_bad:?}");
 }
