@@ -462,3 +462,23 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
 - platform/src/progcache.rs: ProgramKey (library hash, functions, constants, vertex layout, colour formats/blend,
   depth/stencil, samples) -> opaque vendor handle (VendorCompiler trait, for hybrid), SPIR-V from SpirvSource
   (metal2vulkan), on-disk index dir/index.txt + <id>.<stage>.spv; refusals remembered. 6 unit tests with fakes.
+
+## 2026-12-18: hook wired to plan_ios, programs adapter, Android build of hybrid-lib (offline)
+
+- `platform/src/hybrid.rs` `SmeltOffload::ios(bridge, IosTable, VendorCompiler, IosGpu, Limits)`: offered pass ->
+  bridge `CommandList` -> `plan_ios` -> `pvrexec::ios_buildable` -> `VendorCompiler::programs(ProgKey)` per draw ->
+  `IosGpu::layout` -> `passes::ios_pass` -> `IosGpu::kick` under `sync::Sync` (Limits; a hang poisons and runs the
+  GPU side's `poison_keep`, = `PvrExecutor::poison_keep`) -> `pixels`. `Step::Refuse` declines (not ours),
+  `Step::Fault`/hang is `Err` (hook off for the session). An accepted plan is no longer an error (`over_plan` removed).
+- Refused with reasons for now: c0 load and A8 fragment textures (`ios_buildable`, being measured), c0 clear word
+  other than 0 (BGRA8 word order vs `clear_abgr` not pinned). The run1 fixture's draw 13 is refused by c0 load
+  (asserted in tests/ios_rings.rs; the frozen prediction is unchanged).
+- TODO(a) adapter: `ProgKey` (vertex, fragment, colours) until platform/src/progcache.rs lands; `VulkanCompiler`
+  refuses. **Measurement missing**: in a captrim2v job (vcomp out/m2v_fixed.va*, PASS 02:21), which VA ranges hold
+  the vertex/fragment USC code and their PDS programs, and whether those words run unchanged at our addresses
+  (one phone run with them relocated into our job). `VK_KHR_pipeline_binary` is no help: feature=0 on the device.
+- `PvrExecutor` as `IosGpu` refuses at `layout`: assembling `IosBlock`s + places/ISPA words into a job is not built.
+- Android: `iDroid/gpu/env.sh` finds NDK 29 in ~/dev/env/android-sdk, ~/Android/sdk (this Mac) or
+  ~/Library/Android/sdk unless ANDROID_NDK is set. hybrid-lib builds for aarch64-linux-android (soname
+  libreims_vgpu.so, 161 MB with line tables; kept at platform/hybrid-lib/target/aarch64-linux-android/release/).
+  reims-vgpu-vulkan's own tests do not build on this Mac (Metal toolchain missing; no download).

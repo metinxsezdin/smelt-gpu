@@ -482,6 +482,15 @@ impl PvrExecutor {
     pub fn hung(&self) -> bool {
         self.state.lock().hung
     }
+    /// The hang cleanup for jobs run outside `submit` (hybrid's `sync::Sync` on_hang): the executor is poisoned,
+    /// nothing is freed and the target stays mapped for good. Idempotent.
+    pub fn poison_keep(&self) {
+        let mut st = self.state.lock();
+        if !st.hung {
+            st.hung = true;
+            st.kept.push(self.region.clone());
+        }
+    }
     /// Every submit so far.
     pub fn runs(&self) -> Vec<Run> {
         self.state.lock().runs.clone()
@@ -905,6 +914,8 @@ pub struct IosJob {
     pub more: Vec<IosAttachment>,
     pub draws: Vec<IosDrawPlan>,
     pub build: String,
+    /// smelt-cmd's clear word of c0 (`PassDesc::clear_abgr`), where c0 is cleared. Not in `lines`.
+    pub clear_abgr: Option<u32>,
 }
 
 impl IosJob {
@@ -1071,5 +1082,19 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         format!("TODO(b) passes::ios_pass: 32x32 clear only; this pass is {w}x{h}, c0 {}", if p.load == 2 { "clear" } else { "load" })
     };
     let target = IosAttachment { index: 0, format: BGRA8, width: w, height: h, load: p.load, store: p.store };
-    Ok(IosJob { target, more, draws, build })
+    Ok(IosJob { target, more, draws, build, clear_abgr: p.clear_abgr })
+}
+
+/// What the iOS pass builder (smelt-cmd `passes::ios_pass`) cannot take yet, as a refusal with the reason: the
+/// pass stays on Vulkan. c0 load and A8 textures are being measured separately (2026-12-18); until then refused.
+pub fn ios_buildable(job: &IosJob) -> Result<(), ExecError> {
+    if job.target.load != 2 {
+        return Err(ExecError::Target(format!("c0 load action {} (only clear is measured for the iOS pass; c0 load is being measured)", job.target.load)));
+    }
+    for (i, d) in job.draws.iter().enumerate() {
+        if let Some(t) = d.fragment_textures.iter().find(|t| t.1 == 1) {
+            return Err(ExecError::Target(format!("draw {i}: fragment texture {} is A8Unorm {}x{} (A8 sampling is being measured)", t.0, t.2, t.3)));
+        }
+    }
+    Ok(())
 }

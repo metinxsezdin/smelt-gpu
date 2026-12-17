@@ -384,7 +384,13 @@ fn play(name: &str) -> Option<Result<Vec<String>, String>> {
     let lists = exec.lists.lock();
     assert_eq!(lists.len(), 1, "one committed command buffer");
     drop(device);
-    Some(plan_ios(&lists[0], &table).map(|j| j.lines()).map_err(|e| match e {
+    let planned = plan_ios(&lists[0], &table);
+    if let Ok(j) = &planned {
+        // c0 load (and A8) are refused before building until measured (hybrid's path declines the pass).
+        let why = format!("{:?}", smelt_platform::pvrexec::ios_buildable(j).unwrap_err());
+        assert!(why.contains("c0 load"), "{why}");
+    }
+    Some(planned.map(|j| j.lines()).map_err(|e| match e {
         smelt_platform::pvrexec::ExecError::Shader { why, .. } => format!("refuse {why}"),
         e => format!("refuse {e:?}"),
     }))
