@@ -228,3 +228,32 @@ fn constant_branches_folded() {
         other => panic!("{other:?}"),
     }
 }
+
+/// The path walk against the source semantics: the same shader with K = 0, 1, 2, 3, 7 takes five different paths
+/// (switch cases and default, a nested branch, two levels of phis, phis listing values of skipped blocks). The IR
+/// interpreter must give the value the .ll computes on that path, before and after the passes.
+#[test]
+fn path_walk_interpreted() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::{Input, Op, Output};
+    for k in [0u32, 1, 2, 3, 7] {
+        let name = format!("p_cfg_k{k}");
+        let ll = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vary").join(format!("{name}.ll"));
+        let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pix_{name}.bc"));
+        assert!(Command::new("clang").args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"]).arg(&ll).arg("-o").arg(&out).status().unwrap().success());
+        let f = lower::lower_bytes(&std::fs::read(out).unwrap(), &name).unwrap();
+        let g = passes::optimise(&f).unwrap();
+        let key = f.insts.iter().find_map(|i| match &i.op { Op::Input { input: i @ Input::Varying { .. }, .. } => Some(i.clone()), _ => None }).unwrap();
+        for x in [0.75f32, -2.5, 4.0, 1e-3] {
+            let r = match k { 0 => x * 2.0, 1 => x + 1.0, 2 => (x - 3.0) * (x - 3.0), _ => x * x };
+            let t = if k == 0 { r + 10.0 } else { r };
+            let mut env = Env::default();
+            env.set(key.clone(), &[x.to_bits(), 0, 0, 0]);
+            let a = run(&passes::scalarise(&f).unwrap(), &env, None).unwrap();
+            let b = run(&g, &env, None).unwrap();
+            assert_eq!(a, b, "{name}: passes changed the result");
+            let got: Vec<u32> = (0..4).map(|c| b.outputs[&(Output::Color { target: 0 }, c)]).collect();
+            assert_eq!(got, vec![t.to_bits(), t.to_bits(), r.to_bits(), x.to_bits()], "{name} x={x}");
+        }
+    }
+}
