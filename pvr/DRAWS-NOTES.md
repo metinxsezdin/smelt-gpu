@@ -115,3 +115,25 @@ A 5bcab737 / B 27df5802, medium).
 - Settled by cap11 (section 5). Still open: word F's meaning beyond the 5 cases, the `08000000 3` word of draw 0,
   the tail blocks, whether gl_VertexIndex includes firstVertex for non-indexed draws (set `all` A/B).
 - Mixed pipelines per draw (bl04 form) not built here.
+
+## 7. Pipeline switches, vertex buffers per draw, many draws (2026-12-17; offline part done, cap17 prepared, not run)
+
+### 7.1 From existing captures [meas bl04 (cap4), b03_pmtwo (cap6), md00/md01 (cap4)]
+- **Pipeline switch** (bl04, b03: opaque pipeline then a blended one, same shaders source): the second pipeline brings its
+  own copies of everything program-side: shared PDS code 0x1dd0 (draw 0: 0x1db0) in the sh block word, vertex PDS code
+  0x1dc8 (0x1da8) in the vertex block, new USC entries (vertex 0x925c0, shared 0x92600, fragment 0x92640), its own 0xed
+  entry 0xd2 = {0x1dd8, 0x1de, 0x10000101} next to 0xd1, and per draw a new **vs data block** (0x1f070) as well as
+  fs (0x1f090; DOUTD ao 2 / `90004004`, USC hi word 0 for the float-output program) and sh (0x1f0b0) blocks. State of
+  the switched draw: header 0x183 = {0x183, ISPCTL 0x20010000, ISPA (bit 25 = blend), fs offset, 0xed index}, 0x14
+  bytes, stw 0x01014020; records at st + 0x20.
+- **Vertex buffer draws** (md01, vb=1, same pipeline): every draw gets its own vs data block (fetch stride 8, buffer VA,
+  size, control) even when the buffer is the same (0x1f000 and 0x1f070); non-vb draws share draw 0's vs block (md00).
+  firstVertex is in the draw record (word 2), not in the fetch address.
+- Not answerable from existing data: a different vertex or fragment *program*, switching back, other strides / two
+  bindings per draw, more than 3 draws. That is cap17.
+
+### 7.2 cap17 (prepared; `pvr/captri17.c`, `SP/cap17` 23 fit + `SP/cap17/blind` 12 blind, predictions frozen in
+`SP/cap17/pred.txt`). Not run: PHONE-STOP from the rawtex agent (06:15) was present when the batch was ready. Run:
+`ANDROID_SERIAL=172.19.5.82:5555 python3 pvr/sh/runcap.py SP/cap17 --phone /data/local/tmp/smeltcap17`, then the same for
+`SP/cap17/blind` after the rules are frozen. Shaders: tri.vert/tri.frag (cap4 SPIR-V), trz.vert (z 0.25), swz.frag
+(c.bgra), vb1.vert (vec2 binding 0), vb2.vert (+ float binding 1), compiled with the NDK glslc.
