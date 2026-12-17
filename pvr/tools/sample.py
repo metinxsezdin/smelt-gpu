@@ -60,3 +60,29 @@ if __name__ == "__main__":
         for x in samples(a[1]): print(x, fields(x))
     elif a[0] == "freeze": freeze(sp)
     elif a[0] == "blind": blind(sp)
+
+# ---------------------------------------------------------------- cap23: canonical forms (SAMPLE-NOTES 4)
+# Rules fixed on the cap23 fit runs: word 1 bit 25 lod(1)/bias(0); word 1 bits 8-11 = LOD/bias source (8 literal, 1 uniform;
+# a varying source = 3-word form, word 0 bits 24-25 set, word 2 800c1100); computed coordinate clears word 0 bit 28, sets
+# bit 15; result consumed by a multiply: word 1 low byte 0x20 (uniform / literal) or 0x21 with word 0 +0x04400000 (varying);
+# zero offset = no offset (plain form); the texture binding is not in the group (PDS descriptor DMA, 8 bytes per binding).
+B23 = {"B_b_v_mu": ["3308303e 40400020 800c1100"], "B_o0_l_u": ["3008303e c2400108"], "B_l_v_mv": ["3748303e 42400021 800c1100"],
+       "B_t3_sh": "t3", "B_l_t_v": ["2308b03e 42400008 800c1100"], "B_o0_b_v": ["3308303e 40400008 800c1100"], "B_t4_mu": "t4",
+       "B_b_k_mv": ["3448303e c0400821"], "B_t_only1": ["3008303e c2400808"], "B_b_t_v": ["2308b03e 40400008 800c1100"]}
+def freeze23(sp):
+    f = f"{sp}/cap23/frozen.json"
+    if os.path.exists(f): sys.exit("frozen")
+    P = {n: (w if isinstance(w, list) else samples(f"{sp}/cap23/fit/out/{w}.va.ta3d")) for n, w in B23.items()}
+    j = json.dumps(P, indent=0, sort_keys=True); open(f, "w").write(j)
+    h = hashlib.sha256(j.encode()).hexdigest(); open(f + ".sha256", "w").write(h + "\n"); print("frozen", h)
+def blind23(sp):
+    o = f"{sp}/cap23/blind_score.txt"; f = f"{sp}/cap23/frozen.json"
+    if os.path.exists(o): sys.exit("already scored:\n" + open(o).read())
+    j = open(f).read(); assert hashlib.sha256(j.encode()).hexdigest() == open(f + ".sha256").read().strip()
+    L = []; t = [0, 0]
+    for n, want in sorted(json.loads(j).items()):
+        got = samples(f"{sp}/cap23/blind/out/{n}.va.ta3d"); ok = got == want; t[0] += ok; t[1] += 1
+        L.append(f"{n:12} {'RIGHT' if ok else 'WRONG'} want {want} got {got}")
+    L.append(f"BLIND cap23 sample groups byte for byte {t[0]}/{t[1]}"); open(o, "w").write("\n".join(L) + "\n"); print("\n".join(L))
+if __name__ == "__main__" and sys.argv[1:2] == ["freeze23"]: freeze23(SPD)
+if __name__ == "__main__" and sys.argv[1:2] == ["blind23"]: blind23(SPD)

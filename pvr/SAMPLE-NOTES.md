@@ -78,3 +78,46 @@ Rule: "the sample group of the fit form that the blind change touches the most".
 All of these are form copies plus the decoded bits (texture index, second sample, lod/bias, offset). Measured blind:
 8/16 byte for byte. Not possible yet: the channel/consumer bits in general, a temp coordinate combined with
 bias or offset, 3 and 4 textures (captri9 limit).
+
+## 4. Canonical forms for the compiler (cap23, 2026-12-17 18:39, 33 of 33 runs; 3 times-uniform pictures differ from the generator expect = data)
+Generator `pvr/tools/sample2_gen.py`, captri copy `pvr/captri10.c` (= captri9 + `ntex=3|4`), analysis `pvr/tools/sample.py
+freeze23/blind23`, encoder `compiler/src/sample.rs` (`sample::encode(&Form) -> Result<Sample, String>`).
+- **iOS offset flag** (checked locally on ~/idroid-m0/run1 with a scratch build of the census example): the offset
+  argument is a null constant, i.e. (0, 0), in 163 of 163 functions that have one (4 have none). On the GPU,
+  `textureOffset(.., ivec2(0))` gives **the plain form byte for byte** (o0 = b_none, o0_b_u = b_u, lo0_k = l_k).
+- **PDS side** (sampdec pds_ctx on cap23): the descriptor pair is DMA'd from the descriptor page (0x8000020c00) at
+  offset **8 x binding** to **shared 0**, 2 words per texture (4 / 6 / 8 words for 2 / 3 / 4 textures); the constants
+  DMA follows at shared 2 x textures (+2 when a uniform is read). Sampling binding 1, 2 or 3 alone gives the group of
+  binding 0. The coordinate varying is chosen by the PDS iterator (cap20: any location or components, same group).
+- **Sample group rules** [fit cap23 17/17, blind 9/10, scored once (`SP/cap23/frozen.json` sha256 `e5a8fae1...`)]:
+  | Field | Bits |
+  |---|---|
+  | base (bias/LOD from a shared register) | `3008303e c04000xx` |
+  | explicit LOD vs bias | word 1 bit 25 (1 = LOD) |
+  | shared slot of the bias/LOD value | word 1 bits 8-11 (8 literal alone, 1 uniform alone, 9 literal when uniforms are also loaded) |
+  | bias/LOD from a varying | 3 words: word 0 bits 24-25 set, word 1 bit 31 clear, word 2 `800c1100` |
+  | computed coordinate | word 0 bit 28 clear, bit 15 set |
+  | consumer | word 1 bits 0-7: 0x08 output, 0x20 times a uniform/literal, 0x21 times a varying (+ word 0 bits 22, 26) |
+  | plain sample of a varying to the output | 1 word `b388303e` |
+  The blind miss: B_t4_mu, a 4-texture form (the LOD slot moved to 9 because a uniform was loaded too). The rule for
+  "which slot" depends on the PDS constant layout, so the caller passes the slot.
+- **Several textures**: 2, 3 and 4 textures have their own group words (2nd/3rd/4th samples, `..be` low byte from the 3rd);
+  separate and shared samplers give identical words. Recorded, not encoded (refused by sample.rs).
+- **Output groups after the sample**: times varying / uniform / literal follow as 4 output groups
+  (b_u_mv, b_u_mu, b_u_mk). Their words are the fragment output forms of ISA-FRAG-NOTES. sample.rs covers only the
+  sample group: it sets the consumer bits, and the output groups come from the fragment backend.
+- `compiler/src/sample.rs` tests: fit 17/17 and held out (cap23 blind runs) 8/8 **word for word**, read from the
+  captures in the scratchpad at test time (no vendor bytes in the repo). Descriptor DMA per binding and refusals by
+  name are also tested. Refused: more than one texture, a non-zero offset, a plain sample with a computed coordinate
+  or another consumer, and a LOD slot above 15.
+
+### 4.1 Share of iOS binds (IOS-SHADER-NEEDS census categories)
+| iOS form | binds | encodable by sample.rs |
+|---|---|---|
+| sample offset (0,0), D2, lod bias, coord from a varying | 33.9 % | yes (bias from a uniform, literal or varying) |
+| ... lod level, computed coord | 5.0 % | yes (the caller computes into the coordinate temps) |
+| ... lod level, coord from a varying | 4.2 % | yes |
+| ... lod bias, computed coord | 2.5 % | yes |
+| ... lod bias const, coord from a varying / computed | 1.1 % / 0.6 % | yes |
+These are "any refusal" shares, so they overlap, and pipelines with 2 or more textures are among them. The sample group
+covers these categories when the shader samples one texture; multi-texture pipelines stay refused.

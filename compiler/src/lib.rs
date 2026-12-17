@@ -3,11 +3,12 @@
 
 pub mod backend;
 pub mod interp;
-pub mod isel;
 pub mod ir;
+pub mod isel;
 pub mod lower;
 pub mod passes;
 pub mod regalloc;
+pub mod sample;
 pub mod varying;
 pub mod vertex;
 
