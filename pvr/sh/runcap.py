@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Run a captri capture batch on the phone, one run at a time (template; modelled on the cap2 run.py).
 
-usage: runcap.py CAPDIR [--list | --dry] [--from NAME] [--jobs FILE]
+usage: runcap.py CAPDIR [--list | --dry] [--from NAME] [--jobs FILE] [--phone DIR] [--stop-on-fail]
     CAPDIR/jobs.txt   lines "<name> <mode> <captri args...>" (sh/gentex.py writes it); mode va | log | plain
     CAPDIR/push/      pushed as is to the phone folder: captri, vadump_gfx.so, fulllog_gfx.so, tex/<name>/*.spv
     CAPDIR/out/       per run: <name>.out (captri stdout+stderr), .va.ta3d/.va (va) or .log/.map/.map.ta3d (log)
     CAPDIR/runs.txt   the log (appended)
     --list  parse the jobs, check every dir= exists in push/ with the .spv captri will load; no adb at all
     --dry   as --list, and print the exact adb commands it would run; no adb at all
+    --phone DIR      phone folder (default /data/local/tmp/smeltcap4)
+    --stop-on-fail   also stop at the first FAIL picture (for batches where every run must PASS)
+Also stops before a run when /Users/ecemnurerdem/idroid-build/PHONE-STOP exists (PHONE-RUNS.md standing approval).
 Device: ANDROID_SERIAL must be set (passed as adb -s), so a second phone or an emulator is never used by mistake.
 
 Before each run: iOS must be off (`ps -A -o NAME | grep -c ^libikernel` = 0), uptime read. Temperature (battery and
@@ -20,6 +23,7 @@ import os, re, shlex, subprocess, sys, time
 
 PHONE = '/data/local/tmp/smeltcap4'
 PRE = {'va': 'LD_PRELOAD=./vadump_gfx.so VADUMP=o/{n}.va', 'log': 'LD_PRELOAD=./fulllog_gfx.so PVRLOG=o/{n}.log PVRDUMP=o/{n}.map', 'plain': ''}
+STOPFILE = '/Users/ecemnurerdem/idroid-build/PHONE-STOP'
 RUN_TIMEOUT = 30          # seconds, the phone-side `timeout` for one captri run
 ADB_TIMEOUT = 120
 
@@ -94,6 +98,9 @@ def main():
         return 1 if bad else 0
     if bad: return 1
     dry = '--dry' in a
+    global PHONE
+    if '--phone' in a: PHONE = a[a.index('--phone') + 1]
+    sof = '--stop-on-fail' in a
     serial = os.environ.get('ANDROID_SERIAL', 'DRY-SERIAL' if dry else '')
     if not serial: print('ANDROID_SERIAL is not set'); return 2
     os.makedirs(out, exist_ok=True)
@@ -119,11 +126,12 @@ def main():
         ph.sh('cd %s; chmod 755 captri' % PHONE)
         done = 0
         for n, m, args in jobs:
+            if os.path.exists(STOPFILE): stop('PHONE-STOP file present')
             up0, ios, t = ph.state()
             if ios: stop('iOS is on')
             pre = PRE[m].format(n=n)
             c = '%s timeout %d ./captri %s' % (pre, RUN_TIMEOUT, ' '.join(shlex.quote(x) for x in args))
-            r = ph.sh('cd %s; %s > o/%s.out 2>&1; echo exit=$?; grep -hE "RESULT|FAIL|BAD|WORDS|NOREAD" o/%s.out | head -4' % (PHONE, c, n, n),
+            r = ph.sh('cd %s; %s > o/%s.out 2>&1; echo exit=$?; (grep -hE "RESULT|FAIL|BAD|WORDS" o/%s.out; grep -h NOREAD o/%s.out) | head -4' % (PHONE, c, n, n, n),
                       t=RUN_TIMEOUT + 60).stdout.strip().replace('\n', ' | ')
             up1, ios1, _ = ph.state(); done += 1
             log('%s [%s %s] %s %s' % (n, m, ' '.join(args), t, r))
@@ -137,6 +145,7 @@ def main():
             if not x: stop('no exit code from the phone: ' + r[:200])
             if int(x[1]) >= 124: stop('timeout or signal: exit %s' % x[1])
             if re.search(r'FAIL \S.* -4\b', r): stop('VK_ERROR_DEVICE_LOST')
+            if sof and (re.search(r'\bFAIL\b|BAD', r) or int(x[1])): stop('unexpected picture or exit: ' + r[:200])
         log('ALL DONE %d runs' % done); clean()
     except subprocess.TimeoutExpired: stop('phone does not answer')
     except RuntimeError as e: stop(str(e))

@@ -13,7 +13,7 @@ import re, struct, sys
 
 def allocs(log):
     """pmr -> GPU va (first mapping seen)."""
-    out = {}; pend = {}; res = None
+    out = {}; pend = {}; res = None; resv = {}
     for l in open(log):
         m = re.search(r'IOCTL .* BR (\d+)\.(\d+) in=\d+ out=\d+ IN=([0-9a-f]*) .*OUT=([0-9a-f]*)', l)
         if not m: continue
@@ -21,8 +21,10 @@ def allocs(log):
         u = lambda b, a, n=8: int.from_bytes(b[a:a + n], 'little')
         if (g, f) == (6, 8): pend[u(o, 8)] = u(i, 8)
         elif (g, f) == (6, 16): out.setdefault(u(i, 32), u(i, 0))
-        elif (g, f) == (6, 31): res = u(i, 0)
-        elif (g, f) == (6, 33) and res is not None: out.setdefault(u(i, 8), res)
+        elif (g, f) == (6, 31): res = u(i, 0); resv[u(o, 0)] = res
+        elif (g, f) == (6, 33) and res is not None:
+            # +16 reservation, +28 first PMR page, +32 page index in the reservation: va of PMR page 0
+            out.setdefault(u(i, 8), resv.get(u(i, 16), res) + (u(i, 32, 4) - u(i, 28, 4)) * 4096)
     return out
 
 

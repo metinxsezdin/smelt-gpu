@@ -317,3 +317,66 @@ M7 (blending, several draws, scissor):
 5. Blend factors: src-colour/one-minus, dst-alpha, constant colour, colour write mask (one pipeline each, constant
    colour) to split the `aa` word fields; blend with a texture source.
 6. A 96-wide or non-square linear texture with pitch != W*4 (TEXLAYOUT rowPitch padded) to separate pitch from W.
+
+## 11. Where the sampling state is, and capture batch 6 (2026-12-17, offline; nothing run)
+
+### 11.1 Why the dumps missed it [meas, t00L log + dumps]
+- vadump.c / vadump_gfx.c add a buffer only on **6.16** (map PMR at a VA). The texture-state pages are mapped
+  differently: **6.31** reserves a range (t00L seq 117: base 0xf000010000, size 0x40000000, out handle 0x1d) and
+  **6.33** maps PMR pages into it (in +8 PMR, +16 reservation, +24 page count, +28 first PMR page, +32 page index in
+  the reservation). The two 'image_state[?:?]' PMRs (flags 0x1833: CPU-readable) are mapped at page 0x3ffff (PMR 0x1e
+  -> **0xf04000f000**) and page 0 (PMR 0x23 -> **0xf000010000**). No 6.16 call carries either PMR, so vadump never
+  listed them (not even a NOREAD line). Every 'VK PHYSICAL ALLOCATION' (VkDeviceMemory) is mapped the same way.
+- fulllog_gfx did dump both pages (they are CPU-mapped), but tools/allocs.py and tools/capmap.py ignore the 6.33 page
+  index and label both pages with the reservation base 0xf000010000; in capmap's VA-keyed dict one page hides the
+  other. Section 7.2 looked at the 0xf04000f000 page only. (Fixed 2026-12-17: both tools now place a 6.33 mapping at
+  reservation base + (page index - first PMR page) x 4096; t00L gives 0xf000010000 (PMR 0x23, 7 words) and 0xf04000f000
+  (PMR 0x1e) apart; vtx.py check and texstate.py check unchanged.)
+- Not a size limit, not mapping time (both pages are mapped at seq 120/128, before every submit), not sparse in the
+  sense of unbacked: only the 6.31/6.33 path.
+
+### 11.2 The sampling state, read from t00L's existing dump [meas; rule = inf, fits every index seen]
+- Page 0xf000010000 (PMR 0x23): +0x00 `000c5b6d 00000000 00021000 00000080` [unk entry], **+0x20 `18060299 00000c00
+  00371000 40000080`** = a 4x4 image state (W-1, H-1 = 3 at bits 27-40/42-55), layout bits 0-2 = **1 (twiddled)**,
+  format low bits 0x299 = the RGBA8 render-target code, VA **0x8000371000 = the texture** (TEXIMAGE, memory type 0,
+  flags ...0003 = GPU-only). So the 7.1 state (linear, VA = staging-side) was the transfer job's view only.
+- Rule: **texture-state address = 0xf000000000 + 16 x index** (32-bit index; the "0x04 tag" is just bit 26 = +0x40000000):
+  `00001002` -> 0xf000010020 (the image above), `04000ffe` -> 0xf04000ffe0 (sampler of the app: `00000fff 0 2 0`),
+  `04000fff` -> 0xf04000fff0 (texelFetch: driver sampler `fe000fff 0124801f 0 0`), `04001000/04001100/04003100` ->
+  the states at 0xf040010000/11000/31000 already dumped. Base 0xf000000000 = the 'Texture state Memory' heap (6.16).
+- Descriptor memory 0x8000020c00 holds per combined image sampler the pair (image index, sampler index); the
+  fragment PDS DMAs it (7.2). Image entries ascend from 0xf000010000, sampler entries descend from 0xf04000fff0 [guess
+  from one capture; batch 6 x01/x02 test it].
+
+### 11.3 vadump2.c [built, not run]
+`pvr/vadump2.c` = vadump_gfx.c + 6.8 (PMR -> flags, size), 6.31 (reservation -> base) and 6.33 (pages) tracking;
+dumps each 6.33 mapping at base + index*4096, only the mapped pages, flags with bit 63 set; readability from the 6.8
+flag 0x10 checked before mmap (no SIGBUS on GPU-only PMRs: NOREAD line instead). Also writes the first 137.4/129.8
+before the render (captri's upload) to `$VADUMP.pre`. Same record format, so texstate.py / d.py read it.
+- **CPU-readable now**: the texture-state pages (image states, samplers), the descriptor memory, host-visible
+  VkDeviceMemory (flags ...33: staging, vertex/index buffers, linear host textures, captri's texmap), everything vadump read.
+- **Only by a GPU copy**: device-local VkDeviceMemory (flags ...03: optimal textures of memory type 0, colour targets);
+  captri's readback copy is the route (or alias a TRANSFER_SRC buffer on the same memory).
+- **Unreachable through Vulkan**: 'PMR sub-allocated' 0x303/0x3 buffers, PM/free-list buffers at 0xfa.., firmware
+  memory, lazily allocated (transient) attachments. Only our own raw submits could copy these (phone work).
+
+### 11.4 Batch 6 (72 runs, 13 held out; scratchpad `cap6/`)
+`captri2.c` = captri.c + batch-6 options (top comment): texfmt rgba16f/astc/a8, swz, minf/magf, addru/addrv, border,
+unnorm, mipmode, lodbias, maxlod, aniso, tex2 (second texture, own or shared sampler), uprow, blend 3-6 (3 = premultiplied,
+iOS), wmask, natt/attfmts/transient/readatt (iOS c0 BGRA8, c1 RGBA16F, c2 R32F), inatt/inattk (input attachment of the
+attachment being written, self-dependency BY_REGION), expect1. Offline check: linked against the cap4 logging stub,
+all 51 cap4 job lines give byte-identical call sequences and stdout to captri.c (CONFIG6 line aside); all 72 cap6 lines
+reach RESULT on the stub. NDK clang `-O1 -Wall -Wextra -Werror`. `sh/gencap6.py OUTDIR --spv` writes shaders (NDK glslc,
+0 failures), jobs.txt, plan.txt (predictions per run, written before any run). Groups: K controls 4 (k00 va + k00L log
+cross-check), S sampler 19 (one setting at a time; shader bias, explicit LOD, offset, bias+offset; unnormalised and
+anisotropy last), F formats 7 (BGRA8, R8, A8, RGBA16F, R8 linear, ASTC 16x16 / 8x8 last), Z sizes 6, P pitch 5, W swizzle 4,
+T two textures 5, B blending 9 (premultiplied first), A attachments 7, I in-place reads 6.
+push/: `captri` = captri2, `vadump_gfx.so` = **vadump2** (runcap.py pushes fixed names), fulllog_gfx.so = cap4's.
+
+    python3 pvr/sh/gencap6.py $SCRATCH/cap6 --spv     # already done
+    ANDROID_SERIAL=<serial> python3 pvr/sh/runcap.py $SCRATCH/cap6
+
+Risks: ASTC/unnorm/aniso/transient/input-attachment runs could fail validation-free paths in the vendor driver (they are
+last; a device-lost stops runcap, use `--from`); A8 is R8 + swizzle (true A8_UNORM_KHR needs maintenance5, not tried);
+RGBA16F texels are checked with tol=1; vendor linear pitch is W*bpp for every case seen so far (p01-p04 may not pad,
+p05 changes only the transfer source pitch); stale 6.33 entries after a 6.34 unmap would be dumped as they are at dump time.
