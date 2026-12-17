@@ -1,0 +1,3 @@
+[target.aarch64-linux-android]
+# NDK 29; adjust the path if the NDK lives elsewhere.
+linker = "/Users/ecemnurerdem/Android/sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android33-clang"

@@ -1,0 +1,3 @@
+[workspace]
+members = ["smelt-kmd"]
+resolver = "2"

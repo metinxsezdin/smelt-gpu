@@ -1,0 +1,9 @@
+[package]
+name = "smelt-kmd"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Smelt: pvrsrvkm kernel interface (bridge calls) for DDK 26.1.6967606"
+# Licence: not chosen yet (see README).
+
+[dependencies]

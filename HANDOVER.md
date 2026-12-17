@@ -291,6 +291,8 @@ operations of any length in compute; load/store count and stride on the GPU (`pv
 for byte offline (`pvr/tools/pds.py`, `pvr/PDS-NOTES.md`, not run on the GPU).
 Target size: `pvr/tools/mksize.py` makes the 64x64 inputs from the 32x32 ones (equal to the capture in every word that can be checked; a fit to
 those two sizes, not run on the GPU). Uncompressed targets: not captured yet, plan of 16 captures in `pvr/TARGET-NOTES.md`.
+Rust: `smelt/` (crate `smelt-kmd`) is the kernel interface layer; its `tri` example sends the same packets as `rawtri --dry --kick` (330 of 330), not run on
+the phone. Use the nightly-2026-11-03 toolchain by path and `cargo --offline` (see `smelt/README.md`).
 
 Next:
 1. Loads and stores: the store source register is not solved, the load destination (bits 61-63) is measured for two values only. Two safe runs are planned

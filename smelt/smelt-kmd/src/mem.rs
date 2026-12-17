@@ -1,0 +1,286 @@
+//! Memory context, heaps, GPU address ranges and buffers (PMR + reserve/map + CPU map).
+
+use crate::abi;
+use crate::{Device, Error, Result};
+use std::cell::RefCell;
+
+const PAGE: u64 = 0x1000;
+
+/// What the kernel reported for an opened heap.
+#[derive(Clone, Copy, Debug)]
+pub struct HeapInfo {
+    pub index: u32,
+    pub base: u64,
+    pub len: u64,
+    pub reserved: u64,
+}
+
+struct Heap {
+    info: HeapInfo,
+    handle: u64,
+    /// Ranges in use, sorted by start: (start, end).
+    used: Vec<(u64, u64)>,
+}
+
+impl Heap {
+    fn take(&mut self, va: u64, size: u64) -> Result<()> {
+        let end = va.checked_add(size).ok_or(Error::BadRange { va, size })?;
+        if !va.is_multiple_of(PAGE) || size == 0 || !size.is_multiple_of(PAGE) || va < self.info.base || end > self.info.base + self.info.len {
+            return Err(Error::BadRange { va, size });
+        }
+        let i = self.used.partition_point(|r| r.1 <= va);
+        if self.used.get(i).is_some_and(|r| r.0 < end) {
+            return Err(Error::BadRange { va, size });
+        }
+        self.used.insert(i, (va, end));
+        Ok(())
+    }
+    /// First fit after the reserved start of the heap.
+    fn find(&self, size: u64, align: u64) -> Option<u64> {
+        let align = align.max(PAGE);
+        let up = |x: u64| x.div_ceil(align) * align;
+        let mut at = up(self.info.base + self.info.reserved);
+        for &(s, e) in &self.used {
+            if e <= at {
+                continue;
+            }
+            if s >= at + size {
+                break;
+            }
+            at = up(e);
+        }
+        (at + size <= self.info.base + self.info.len).then_some(at)
+    }
+    fn give_back(&mut self, va: u64) {
+        self.used.retain(|r| r.0 != va);
+    }
+}
+
+/// Where a buffer goes: a fixed GPU address (its heap is the open heap with the highest base below it), or the
+/// first free range of a heap.
+#[derive(Clone, Copy, Debug)]
+pub enum Place {
+    At(u64),
+    Heap { index: u32, align: u64 },
+}
+
+/// A device memory context and the heaps opened in it. Heaps are destroyed in reverse order, then the context.
+pub struct MemContext<'d> {
+    dev: &'d Device,
+    ctx: u64,
+    private: u64,
+    heaps: RefCell<Vec<Heap>>,
+}
+
+impl<'d> MemContext<'d> {
+    pub fn new(dev: &'d Device) -> Result<Self> {
+        let mut oc = abi::OutCtx::default();
+        dev.call(&abi::CTX_CREATE, &abi::InCtx { kernel_ctx: 0 }, &mut oc)?;
+        Ok(MemContext { dev, ctx: oc.ctx, private: oc.private, heaps: RefCell::default() })
+    }
+    pub fn device(&self) -> &'d Device {
+        self.dev
+    }
+    /// The private data handle the context-creating calls need.
+    pub fn private_data(&self) -> u64 {
+        self.private
+    }
+    pub fn handle(&self) -> u64 {
+        self.ctx
+    }
+
+    /// Heap details (config 0) and heap creation.
+    pub fn open_heap(&self, index: u32) -> Result<HeapInfo> {
+        let mut name = [0u8; 160];
+        let ih = abi::InHeapDetails { name: name.as_mut_ptr() as u64, cfg: 0, idx: index, name_size: name.len() as u32 };
+        let mut oh = abi::OutHeapDetails::default();
+        self.dev.call(&abi::HEAP_DETAILS, &ih, &mut oh)?;
+        let info = HeapInfo { index, base: oh.base, len: oh.len, reserved: oh.reserved };
+        let mut o = abi::OutHandle::default();
+        self.dev.call(&abi::HEAP_CREATE, &abi::InHeap { ctx: self.ctx, cfg: 0, idx: index }, &mut o)?;
+        self.heaps.borrow_mut().push(Heap { info, handle: o.h, used: Vec::new() });
+        Ok(info)
+    }
+
+    /// DEVMEMINVALIDATEFBSCTABLE (the vendor calls it with 1 before it maps a compressed image).
+    pub fn invalidate_fbsc_table(&self, entries: u64) -> Result<()> {
+        self.dev.call(&abi::INVALIDATE_FBSC, &abi::InFbsc { entries, ctx: self.ctx }, &mut abi::OutErr::default())
+    }
+
+    /// A RAM-backed buffer: PMR, reserve+map at a GPU address, CPU map when flags have both CPU bits (0x30).
+    /// `name` is the PMR annotation. Flags: GPU r/w bits 0-1, CPU r/w bits 4-5, ZERO_ON_ALLOC bit 31.
+    pub fn alloc(&self, place: Place, size: u64, flags: u64, name: &str) -> Result<Buffer<'_>> {
+        self.alloc_sparse(place, size, flags, name, 1, &[])
+    }
+
+    /// As [`MemContext::alloc`], with `virt_chunks` virtual pages of which page 0 is backed, then the
+    /// `pages` added by SPARSEADDBACKING (as the vendor's spill buffer).
+    pub fn alloc_sparse(&self, place: Place, size: u64, flags: u64, name: &str, virt_chunks: u32, pages: &[u32]) -> Result<Buffer<'_>> {
+        let (hi, va) = {
+            let mut heaps = self.heaps.borrow_mut();
+            let (hi, va) = match place {
+                Place::At(va) => {
+                    let hi = heaps.iter().enumerate().filter(|(_, h)| h.info.base <= va).max_by_key(|(_, h)| h.info.base)
+                        .map(|(i, _)| i).ok_or(Error::NoHeap(va))?;
+                    (hi, va)
+                }
+                Place::Heap { index, align } => {
+                    let hi = heaps.iter().position(|h| h.info.index == index).ok_or(Error::NoHeap(index as u64))?;
+                    let va = heaps[hi].find(size, align).ok_or(Error::NoSpace { heap: index, size })?;
+                    (hi, va)
+                }
+            };
+            heaps[hi].take(va, size)?;
+            (hi, va)
+        };
+        let mut b = Buffer { mem: self, heap: hi, va, size, flags, pmr: 0, res: 0, cpu: std::ptr::null_mut() };
+        let mut annot = name.as_bytes().to_vec();
+        annot.push(0);
+        let map_table = [0u32; 1];
+        let ia = abi::InAlloc {
+            flags, size, map_table: map_table.as_ptr() as u64, annot: annot.as_ptr() as u64, annot_len: annot.len() as u32,
+            log2_page: 12, n_phys: 1, n_virt: virt_chunks, pdump: 0, pid: std::process::id(),
+        };
+        let mut oa = abi::OutAlloc::default();
+        self.dev.call(&abi::PMR_NEW_RAM, &ia, &mut oa)?;
+        b.pmr = oa.pmr;
+        let heap = self.heaps.borrow()[hi].handle;
+        // Mapping flags in every captured call: the alloc flags without bits 14, 31 and 32 up.
+        let im = abi::InMap { addr: va, flags: flags & 0x7fff_bfff, len: size, heap, pmr: b.pmr };
+        let mut oh = abi::OutHandle::default();
+        self.dev.call(&abi::MAP_PMR, &im, &mut oh)?;
+        b.res = oh.h;
+        if !pages.is_empty() {
+            let is = abi::InSparse { res: b.res, pages: pages.as_ptr() as u64, count: pages.len() as u32 };
+            self.dev.call(&abi::SPARSE_ADD, &is, &mut abi::OutErr::default())?;
+        }
+        if flags & 0x30 == 0x30 {
+            let len = usize::try_from(size).map_err(|_| Error::BadRange { va, size })?;
+            b.cpu = self.dev.transport().map(b.pmr, len).map_err(|errno| Error::Os { what: "mmap", errno })?;
+        }
+        Ok(b)
+    }
+}
+
+impl Drop for MemContext<'_> {
+    fn drop(&mut self) {
+        for h in self.heaps.get_mut().iter().rev() {
+            self.dev.release(&abi::HEAP_DESTROY, h.handle);
+        }
+        self.dev.release(&abi::CTX_DESTROY, self.ctx);
+    }
+}
+
+/// One GPU buffer. On drop: CPU unmap, unreserve, PMR unref (the last two not after a poison).
+pub struct Buffer<'m> {
+    mem: &'m MemContext<'m>,
+    heap: usize,
+    va: u64,
+    size: u64,
+    flags: u64,
+    pmr: u64,
+    res: u64,
+    cpu: *mut u8,
+}
+
+impl Buffer<'_> {
+    pub fn va(&self) -> u64 {
+        self.va
+    }
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+    pub fn flags(&self) -> u64 {
+        self.flags
+    }
+    /// The reservation handle (free lists and HWRT sets take it).
+    pub fn reservation(&self) -> u64 {
+        self.res
+    }
+    pub fn is_cpu_mapped(&self) -> bool {
+        !self.cpu.is_null()
+    }
+    fn word(&self, i: usize) -> Option<*mut u32> {
+        (!self.cpu.is_null() && (i as u64 + 1) * 4 <= self.size).then(|| (self.cpu as *mut u32).wrapping_add(i))
+    }
+    /// Word `i` (volatile), or None outside the buffer / without a CPU map.
+    pub fn read(&self, i: usize) -> Option<u32> {
+        // SAFETY: in bounds of the live mapping.
+        self.word(i).map(|p| unsafe { p.read_volatile() })
+    }
+    /// Writes word `i` (volatile); false outside the buffer / without a CPU map.
+    pub fn write(&self, i: usize, v: u32) -> bool {
+        // SAFETY: in bounds of the live mapping.
+        self.word(i).map(|p| unsafe { p.write_volatile(v) }).is_some()
+    }
+    /// Copies little-endian words in from word `at`; false if they do not fit.
+    pub fn write_bytes(&self, at: usize, bytes: &[u8]) -> bool {
+        if bytes.len() % 4 != 0 || self.word(at + bytes.len() / 4 - 1).is_none() && !bytes.is_empty() {
+            return false;
+        }
+        for (k, c) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            self.write(at + k, u32::from_le_bytes(*c));
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+}
+
+impl Drop for Buffer<'_> {
+    fn drop(&mut self) {
+        let dev = self.mem.dev;
+        if !self.cpu.is_null() {
+            // SAFETY: cpu/size come from map() in alloc_sparse; the buffer is going away.
+            unsafe { dev.transport().unmap(self.cpu, self.size as usize) };
+        }
+        dev.release(&abi::UNRESERVE, self.res);
+        dev.release(&abi::PMR_UNREF, self.pmr);
+        if !dev.is_poisoned() {
+            self.mem.heaps.borrow_mut()[self.heap].give_back(self.va);
+        }
+    }
+}
+
+/// The buffers of one job: add in any order, get references that live as long as the set; freed in reverse order.
+pub struct BufferSet<'m> {
+    bufs: RefCell<Vec<*mut Buffer<'m>>>,
+}
+
+impl<'m> BufferSet<'m> {
+    pub fn new() -> Self {
+        BufferSet { bufs: RefCell::default() }
+    }
+    pub fn add(&self, b: Buffer<'m>) -> &Buffer<'m> {
+        let p = Box::into_raw(Box::new(b));
+        self.bufs.borrow_mut().push(p);
+        // SAFETY: the box is only freed in Drop, which needs &mut self, so no reference handed out outlives it.
+        unsafe { &*p }
+    }
+    /// Buffers in the order they were added.
+    pub fn iter(&self) -> impl Iterator<Item = &Buffer<'m>> {
+        let v: Vec<*mut Buffer<'m>> = self.bufs.borrow().clone();
+        // SAFETY: as in add().
+        v.into_iter().map(|p| unsafe { &*p })
+    }
+    pub fn len(&self) -> usize {
+        self.bufs.borrow().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for BufferSet<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for BufferSet<'_> {
+    fn drop(&mut self) {
+        while let Some(p) = self.bufs.get_mut().pop() {
+            // SAFETY: made by Box::into_raw in add(), dropped once.
+            drop(unsafe { Box::from_raw(p) });
+        }
+    }
+}
