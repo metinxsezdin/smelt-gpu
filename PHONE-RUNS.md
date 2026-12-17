@@ -80,3 +80,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   including the submit call, or an unexpected picture, GPU error or fault, uptime going backwards, iOS on. Real hangs measured 55-70 ms.
 - A stop means: create PHONE-STOP with the reason, release the lock, run nothing more. Only the user clears it.
 - No pkill, killall or kill by name or pattern on the Mac or the phone; only exact PIDs you started and saved.
+- After the 06:01 hang (ccown4 v1_mv_sm, 3D fence 58 ms) the user cleared the stop again for everything EXCEPT the compiler's varying
+  inputs (SP/ccown4 v1-v6 and anything else built by mkvary.py). Those stay blocked until the cause is found and the user agrees.
