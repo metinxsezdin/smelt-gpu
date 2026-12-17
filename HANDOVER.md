@@ -293,6 +293,8 @@ operations of any length in compute; load/store count and stride on the GPU (`pv
 for byte offline (`pvr/tools/pds.py`, `pvr/PDS-NOTES.md`, not run on the GPU).
 Target size: `pvr/tools/mksize.py` makes the 64x64 inputs from the 32x32 ones (equal to the capture in every word that can be checked; a fit to
 those two sizes, not run on the GPU). Uncompressed targets: not captured yet, plan of 16 captures in `pvr/TARGET-NOTES.md`.
+Vertex side: PDS programs and the draw stream are rebuilt from fields, 16 of 16 held-out captures byte for byte (`pvr/tools/vtx.py`, `pvr/VERTEX-NOTES.md`);
+the vertex-buffer draw has one capture only, the vertex program's output groups are open.
 Rust: `smelt/` (crate `smelt-kmd`) is the kernel interface layer; its `tri` example sends the same packets as `rawtri --dry --kick` (330 of 330), not run on
 the phone. Use the nightly-2026-11-03 toolchain by path and `cargo --offline` (see `smelt/README.md`).
 Compiler: `compiler/` takes AIR to a register-allocated IR (straight-line code; checked with an interpreter); most GPU operations the first shader pair needs
