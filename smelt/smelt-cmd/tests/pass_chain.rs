@@ -251,3 +251,33 @@ fn pr_program_against_log_captures() {
     }
     println!("PR program log: {right} right, {wrong} wrong, {refused} refused; SPM address rule {spm_ok} right, wrong in {spm_bad:?}");
 }
+
+/// cap26 (shape B, several draws and pipelines): the pass words, PDS pass blocks, end-of-tile and partial-render
+/// programs with `score_run`; fit in out/, blind in blind/ (scored once with cee298d).
+fn cap26(sub: &str) {
+    let Some(sp) = std::env::var_os("SMELT_SP").map(PathBuf::from) else { return };
+    let dir = sp.join("cap26").join(sub);
+    let (mut r, mut t) = (0, 0);
+    for (run, w, h) in [("B_d2_p1_32", 32, 32), ("B_d2_p2_32", 32, 32), ("B_d3_p3_32", 32, 32), ("B_d8_p2_32", 32, 32), ("B_d6_p3_64", 64, 64),
+        ("B_d4_p2_780x1740", 780, 1740), ("B_d5_p3_32", 32, 32), ("B_d16_p2_128", 128, 128), ("B_d3_p2_100x36", 100, 36), ("B_d12_p3_780x1740", 780, 1740)] {
+        if !dir.join(format!("{run}.log")).is_file() { continue; }
+        if let Some((a, b, wr)) = score_run(&dir, run, w, h, false, &sh("B"), false) {
+            println!("cap26 {sub} {run}: {a} / {b}");
+            for x in &wr { println!("  {x}"); }
+            r += a;
+            t += b;
+        }
+    }
+    println!("CAP26 {sub}: {r} / {t}");
+}
+
+#[test]
+fn pass_chain_cap26_fit() {
+    cap26("out");
+}
+
+#[test]
+#[ignore]
+fn pass_chain_cap26_blind() {
+    cap26("blind");
+}

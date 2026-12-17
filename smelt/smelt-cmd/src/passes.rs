@@ -346,7 +346,7 @@ pub const EOT_USC_VA: u64 = 0xe0_0024_a000;
 
 /// Pass sizes captured (fit runs): (width, height, linear). Others are refused unless `Desc::force`.
 pub const PASS_SIZES: &[(u32, u32, bool)] = &[(32, 32, false), (64, 64, false), (128, 128, false), (100, 36, false),
-    (1080, 2410, false), (32, 32, true), (64, 64, true), (100, 36, true), (1080, 2410, true)];
+    (1080, 2410, false), (780, 1740, false), (32, 32, true), (64, 64, true), (100, 36, true), (1080, 2410, true)];
 
 pub fn pass_size_measured(w: u32, h: u32, linear: bool) -> bool {
     PASS_SIZES.contains(&(w, h, linear))
