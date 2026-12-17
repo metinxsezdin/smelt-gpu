@@ -297,11 +297,11 @@ M0 (which Metal calls iOS uses): reims-vgpu's own recorder does it, no new APK; 
 The recording holds Apple shaders and screen contents: keep it outside every repository.
 
 Next:
-1. Loads and stores: the store source register is not solved, the load destination (bits 61-63) is measured for two values only. Two safe runs are planned
+1. Loads and stores: the store data register is bits 25-26 (35 of 35 on vendor code, not run on the GPU; higher bits unknown), the load destination (bits 61-63) is measured for two values only. Two safe runs are planned
    (end of `pvr/ISA-NOTES.md`). Do not change store bits 52-56: such stores wrote nothing into the buffer, reason unknown.
 2. Compute with our own PDS and descriptor tables from `pds.py`; then without the vendor's stream blocks 2-4.
 3. Drawing: other sizes, more triangles, then our own shader code in `rawtri`; a colour target that is not compressed.
-4. shl/and chains and the unknown bits 18, 19, 29, 39, 40; add, or, xor, floats, branches.
+4. ALU destination = bits 19, 41, 53, (59) (`pvr/ISA-ALU-NOTES.md`, vendor code only, not run as our own); 150 shader captures are ready (`pvr/tools/alu_capture.sh`). shl/and chains and the unknown bits 18, 19, 29, 39, 40; add, or, xor, floats, branches.
 
 Before any raw submit: check that `adb shell 'ps -A -o NAME | grep -c ^libikernel'` gives 0. **Ask the user to shut iOS down first.**
 
