@@ -9,6 +9,7 @@
 
 pub mod assemble;
 pub mod build;
+pub mod compute;
 pub mod desc;
 pub mod draws;
 pub mod fixed;

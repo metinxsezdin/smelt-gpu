@@ -23,3 +23,20 @@ Command side, what exists vs missing for compute:
   arbitrary workgroup counts/sizes, no push-constant/shared-register upload for compute, no threadgroup (local) memory
   setup, no multiple dispatches per kick, no barriers between dispatches, no indirect dispatch; the vendor USC/PDS of
   a real kernel (this capture) is not yet seen.
+
+## 2026-12-18: smelt-cmd compute.rs (offline, no phone)
+
+- `smelt/smelt-cmd/src/compute.rs`: CDM stream encoder ([sd, kernel] x n + write-back + 2 type-3 blocks), shared-data
+  program assembler (DOUTD common-store DMAs + optional USC start, Slots packing), `check()` refusals, `NEEDED` list.
+  Tests rebuild the stream, shared-data code+data and write-back program word for word from a1, a2, g2, off, op, pad
+  and m2v_chol (2 dispatches; read from $PVRSP at run time, skipped if absent): 7 of 7.
+- New finding: m2v_chol is 2 dispatches in one kick = [sd, kernel, sd, kernel, wb, t3, t3]; same kernel PDS, sd data
+  0x1f000/0x1f030; no extra block between them (Vulkan had no barrier between the dispatches). Its sd program DMAs a
+  72-byte push block as ao 14 bsize 18 + ao 34 bsize 24 and starts a USC task (sd K0 data size 3).
+- Measured (>=3 values): DOUTD ao 0/6/14/34, bsize 3/8/18/24; K0 data size ceil(words/4) 1/2/3; data packing.
+  Group count x-1 in word 3: dumps give only 0, 1; g5 (5 groups) by run result, no dump -> accepted 1..=5 only.
+- Refused: x>5, y/z != 1, group size != 32x1x1, threadgroup memory != 0 (no stream field moves), >2 dispatches,
+  barrier between dispatches, indirect dispatch. Word 6 (sd 0x02000001/0x02000004, kernel 0x1000/0x80001001) and the
+  kernel K0 are copied per capture shape (SHAPE_SUB, SHAPE_PUSH), meaning unknown.
+- One vendor batch to lift them (not prepared): x 3/7/64, y 2/3/5, z 2/4; group size 16/64/128 + non-1 y/z; local
+  memory 512/2048/8192 B; push 4/16/128 B; 3-4 dispatches with/without compute barrier; indirect dispatch.
