@@ -203,6 +203,16 @@ static uint64_t ts_res;
 struct in_reserve { uint64_t base, size, heap; } P;              // 6.31 (24 bytes in, 12 out: handle, error)
 struct in_mappages { uint64_t flags, pmr, res; uint32_t count, pmr_page, index; } P; // 6.33 (36 in, 4 out)
 _Static_assert(sizeof(struct in_reserve) == 24 && sizeof(struct in_mappages) == 36, "6.31 6.33");
+// 13.1 CACHEOPEXEC {CPU address, offset, size, PMR, op} (op 1 clean, 2 invalidate; layout and ops measured on this
+// phone by memprobe wrap-fill, MEMSHARE-NOTES). The texture-state PMRs (flags 0x1833) are CPU_CACHE_INCOHERENT (bits
+// 11-13 = 3): CPU writes to them stay in the CPU cache until cleaned; the GPU is not IO-coherent here (MEMSHARE-NOTES).
+struct in_cacheop { uint64_t addr, offset, size, pmr; uint32_t op; } P;
+_Static_assert(sizeof(struct in_cacheop) == 36, "13.1");
+static int cacheop(const char *what, void *cpu, uint64_t pmr, uint64_t size, uint32_t op) {
+  struct in_cacheop ic = {(uint64_t)(uintptr_t)cpu, 0, size, pmr, op}; struct out_err oe = {0};
+  int r = br("CACHEOPEXEC", 13, 1, &ic, sizeof ic, &oe, sizeof oe, 0);
+  printf("CACHE %s op %u size 0x%llx -> %s\n", what, op, (unsigned long long)size, r ? "ERROR" : "ok"); return r;
+}
 static int do_texstate(void) {
   struct in_reserve ir = {TS_BASE, TS_SIZE, heaps[12]}; struct out_handle oh = {0};
   if (br("DEVMEMINTRESERVERANGE", 6, 31, &ir, sizeof ir, &oh, sizeof oh, 8)) return -1;
@@ -219,6 +229,8 @@ static int do_texstate(void) {
     for (int j = 0; j < 1024; j++) d[j] = tsp[i].data[j];
     __sync_synchronize();
     for (int j = 0; j < 1024; j++) if (d[j] != tsp[i].data[j]) return fail("texture-state page readback, word", (uint32_t)j);
+    if (cacheop(i ? "texture-state page 0 (images)" : "texture-state page 0x3ffff (samplers)", p, oa.pmr, 0x1000, 1)) return -1;
+    printf("LOG texture-state page 0x%x pmr 0x%llx cpu %p\n", tsp[i].index, (unsigned long long)oa.pmr, p);
     struct in_mappages im = {0x301, oa.pmr, ts_res, 1, 0, tsp[i].index}; struct out_err oe = {0};
     if (br("DEVMEMINTMAPPAGES", 6, 33, &im, sizeof im, &oe, sizeof oe, 0)) return -1;
   }
@@ -304,6 +316,10 @@ static int do_alloc(void) {
   }
   struct in_fbsc fb = {1, ctx}; struct out_err oe = {0};
   if (br("DEVMEMINVALIDATEFBSCTABLE", 6, 21, &fb, sizeof fb, &oe, sizeof oe, 0)) return -1;
+  for (int i = 0; i < nprep; i++) printf("LOG prep 0x%llx size 0x%llx flags 0x%llx cpu-cache %llu pmr 0x%llx\n", (unsigned long long)prep[i].va,
+    (unsigned long long)prep[i].size, (unsigned long long)prep[i].flags, (unsigned long long)(prep[i].flags >> 11 & 7), (unsigned long long)prep[i].pmr);
+  printf("LOG target 0x%llx flags 0x%llx cpu-cache %llu pmr 0x%llx; texture-state flags 0x1833 cpu-cache 3\n", (unsigned long long)image->va,
+    (unsigned long long)image->flags, (unsigned long long)(image->flags >> 11 & 7), (unsigned long long)image->pmr);
   printf("ok texture-state reservation + %d hidden + 1 sparse + %d prepared buffers\n", NHIDDEN, nprep); return 0;
 }
 
@@ -412,12 +428,15 @@ static int apply_set(void) {
     rec[j].p[i] = rec[j].new_[i]; printf("SET 0x%llx 0x%08x -> 0x%08x\n", (unsigned long long)(rec[j].va + 4 * i), rec[j].old[i], rec[j].new_[i]); }
   __sync_synchronize();
   for (int j = 0; j < nrec; j++) for (uint32_t i = 0; i < rec[j].n; i++) if (rec[j].p[i] != rec[j].new_[i]) return fail("set readback, record", (uint32_t)j);
+  for (int i = 0; i < 2; i++) if (tsp[i].cpu && cacheop("texture-state page after --set", tsp[i].cpu, tsp[i].pmr, 0x1000, 1)) return -1;
   printf("ok set: %d records\n", nrec); return 0;
 }
 
 static int do_render(void) {
   int tla = timeline("rawtex-TA"), tl3 = timeline("rawtex-3D"); if (tla < 0 || tl3 < 0) return -1;
   cmd.ta[0xa0 / 4] = sync_fw + 0x10; // as rawtri: firmware address of this set's sync prim
+  printf("LOG sync block 0x%llx fw 0x%x ta+0xa0 0x%08x rctx 0x%llx hwrt 0x%llx\n", (unsigned long long)sync_block, sync_fw, cmd.ta[0xa0 / 4],
+    (unsigned long long)rctx, (unsigned long long)rt[2][0]);
   volatile uint32_t *im = image->cpu; for (uint32_t i = 0; i < 0x800; i++) im[i] = 0; // the linear target starts zero
   uint32_t off[1] = {0x10}, v3d[1] = {2}, vta[1] = {1}, none[1] = {0}; uint64_t blk[1] = {sync_block}, noblk[1] = {0};
   char nta[32] = "TA", n3d[32] = "3D";
@@ -443,7 +462,7 @@ static int do_render(void) {
 static int covered(int x, int y) { int half = y >= 9 && y <= 23 ? (y - 9) / 2 + 1 : 0; return x + half >= 16 && x < 16 + half; }
 static int near(uint32_t a, uint32_t b) { for (int i = 0; i < 32; i += 8) { int d = (int)(a >> i & 0xff) - (int)(b >> i & 0xff); if (d > (int)tol || d < -(int)tol) return 0; } return 1; }
 // The linear target: words 0..0x3ff are the 32x32 picture; 0x400..0x7ff must stay zero. FNV-1a hash over all 0x800 words (mkown rule).
-static int check_target(void) {
+static int check_target1(const char *tag) {
   volatile uint32_t *px = image->cpu; uint32_t h = 0x811c9dc5u, ok = 0, bad = 0, outside = 0, hit = 0;
   for (uint32_t i = 0; i < 0x800; i++) { uint32_t w = dry ? 0 : px[i]; for (int b = 0; b < 4; b++) h = (h ^ (w >> (8 * b) & 0xff)) * 0x01000193u; if (i >= 0x400) outside += w != 0; }
   for (uint32_t y = 0; y < SIZE; y++) {
@@ -455,11 +474,11 @@ static int check_target(void) {
       hit += covered((int)x, (int)y) && good;
       if (good) ok++; else if (bad++ < 8) printf("BAD x=%u y=%u got 0x%08x want 0x%08x\n", x, y, w, want);
     }
-    printf("ROW %3u %s\n", y, row);
+    printf("ROW %s %3u %s\n", tag, y, row);
   }
-  printf("TARGET HASH %08x\n", h);
-  if (!has_expect) { printf("RESULT (no --expect) inside=%u\n", hit); return 0; }
-  printf("RESULT %s ok=%u bad=%u inside=%u written_outside=%u (expect 0x%08x tol %u)\n", bad || outside ? "FAIL" : "PASS", ok, bad, hit, outside, expect, tol);
+  printf("TARGET %s HASH %08x\n", tag, h);
+  if (!has_expect) { printf("RESULT %s (no --expect) inside=%u\n", tag, hit); return 0; }
+  printf("RESULT %s %s ok=%u bad=%u inside=%u written_outside=%u (expect 0x%08x tol %u)\n", tag, bad || outside ? "FAIL" : "PASS", ok, bad, hit, outside, expect, tol);
   return bad || outside ? 1 : 0;
 }
 
@@ -493,6 +512,14 @@ static void cleanup(void) {
   printf("CLEANUP done, %d errors\n", nclean_err);
 }
 
+// The target is read twice: as it is, then after a 13.1 invalidate of its range; both results printed, the second counts.
+static int check_target(void) {
+  int a = check_target1("before-invalidate");
+  cacheop("target invalidate", image->cpu, image->pmr, image->size, 2);
+  int b = check_target1("after-invalidate");
+  printf("TARGET READS %s\n", a == b ? "agree" : "DIFFER (stale CPU view before the invalidate)");
+  return b;
+}
 int main(int argc, char **argv) {
   char *av[8]; int ac = 0;
   for (int i = 0; i < argc; i++) {

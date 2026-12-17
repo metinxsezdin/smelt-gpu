@@ -654,3 +654,30 @@ If p1 and p2 pass and p4 passes, o3 was explanation A.
 - **Change (coordinator, before any run):** no guessed packets go to the kernel driver. rawtex no longer sends 6.34/6.32;
   the reservation, its two 'image_state' PMRs, heap 12 and the memory context are left to the disconnect/close (as the
   vendor does). Everything else keeps rawtri's clean-up order. Dry loads p1-p7 redone: 0 packets 6.32/6.34, CLEANUP 0 errors.
+
+### 13.11 p1 failed like o3: the cause is the CPU cache of the texture-state pages (offline, 2026-12-17)
+p1 (06:55, same input as the passing o2, new rawtex with clean-up) gave the same empty target (hash bcc31dc5) with a slow
+TA fence (861 us; o2 14 us), fast 3D, no fault, clean-up 0 errors: STOP. No other phone job ran at 06:15:41 or 06:55:38
+in any runs.txt. So o3 was not --set, the coordinates or the missing clean-up: the failure is not deterministic.
+- **Memory flags** (PMR flag bits 11-13 = CPU cache mode, MEMSHARE-NOTES): every prepared buffer, the target and all hidden
+  buffers are 0x...333/0x33/0x331/0x103: CPU mode 0 = **uncached write-combined**. Only the two texture-state PMRs are
+  **0x1833: CPU_CACHE_INCOHERENT (3 << 11)** [meas from the flags; the vendor allocates them so]. rawtex writes the
+  image and sampler entries through that cached mapping and made **no cache clean** (no 13.1 at all; neither does rawtri).
+  The GPU is not IO-coherent on this phone (MEMSHARE: wrap-fill-noinv, 992 of 1024 words stale). So the GPU reads
+  whatever of the two pages has been written back by eviction: sometimes all (o2), sometimes not (o3, p1).
+- **Why rawtri --nocopy never showed it**: rawtri maps 0xf000010000 as its own Z|0x333 (uncached WC, zero-filled) buffer
+  and does not map 0xf04000f000 at all; nothing it writes is CPU-cached.
+- **Stale target read (the coordinator's first candidate) refuted for the read side**: the target is 0x80000333 = WC,
+  CPU reads go to memory. rawtex now reads it twice (before and after a 13.1 op 2 on its range) and prints both;
+  `TARGET READS agree|DIFFER`. Stale *inputs* explain it: the texture-state entries (image, samplers incl. the driver
+  sampler 0xf04000fff0 and the +0 entry at 0xf000010000) are what the per-tile programs read; how a missing state stops
+  even the clear store is [inf, not shown]. The slower TA fence in both failures is not explained by this [open].
+  Vendor: no 13.x call in k02L; it presumably cleans with user-mode cache instructions (not visible in the log) [guess].
+- **Fix in rawtex**: after filling each texture-state page and after `--set`, 13.1 CACHEOPEXEC op 1 (clean) on the whole
+  page {CPU address, offset 0, size 0x1000, PMR, op}; layout and op values as measured by memprobe wrap-fill (not guessed).
+  Logged from now on: flags and CPU cache mode of every buffer, PMR handles and CPU addresses of the texture-state pages,
+  sync block, firmware sync address, TA +0xa0, render context and HWRT handles; the CACHE results.
+- **Run plan to confirm (q1-q7, `SP/rawtex/qbatch.sh`, phonelock.sh take/release rawtex)**: q1-q3 k02rep three times
+  (same input that failed in p1; with the clean all three must pass, 93333845, CACHE ok, READS agree); then q4 own_img
+  (ff597050), q5 clamp (ff5e5070), q6 pmrep (ff602010 ±1), q7 pm_own (ffb04020 ±1). Evidence against the cause would be
+  a q1-q3 failure with the cleans reported ok. All dry-loaded.
