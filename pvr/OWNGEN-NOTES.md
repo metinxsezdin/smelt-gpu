@@ -178,3 +178,17 @@ zeroing +0x80 (s0_20) costs only the pixels, with fast fences.
 **[inf]** +0x20 is used on the geometry (TA) side, +0x80 on the 3D/pixel side; this contradicts the "one stub serves this
 render" reading of section 3. Buffer 2: no run reached it (open). Next, if approved: control first, then s2_000 and
 s02_min with +0x20 and +0x80 kept (s0_2080 as the buffer-0 base), then lin22/lin.
+
+### 6b. Second session (2026-12-17, after the 67 ms stop; user approved control, lin22, lin)
+
+iOS off before each run, own phone folder, `rawtri` = `gfxown/bin/rawtri --kick c3965a21 0 --nocopy`, logs `SP/mkown/runs`
+(`run2.sh`, `chk.py`). Fence status 1, fault 0x0, device status 1, uptime never back in all 3.
+
+| Run | Input | TA / 3D fence | N | Hash | Result |
+|---|---|---|---|---|---|
+| ctl_own2 | ctl_own | 2373 us / 18 us | 184 | 9f7f0d65 | PASS (control; PHONE-STOP removed after it) |
+| lin22 | lin22 | 22 us / 15 us | 1024 | fff157c5 | **PASS**: TGT 000-3ff = `covered()` picture (0 bad), nothing above 3ff |
+| lin | lin | 28 us / 20 us | 1024 | fff157c5 | **PASS**, same picture |
+
+**[meas]** M2 base: the render writes a linear, uncompressed 32x32 RGBA8 target that the CPU reads directly, no copy job.
+Buffer 22 is not needed by the render (lin = lin22). The hash prediction of section 2 held exactly.
