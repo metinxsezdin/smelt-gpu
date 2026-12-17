@@ -186,3 +186,18 @@ coordinates (v0.xy*0.5 + k), unequal weights, o0 BGRA8 + o1 RGBA16F (weights rev
   not decoded.
 - Not proven, so sample.rs is not extended: the result register field and the wait. Next: one-change pairs (same n,
   sample k moved) to tie word 1 bits to the reading group's source field.
+
+### 6.1 Correction and first offline decode (2026-12-17, lod13 dumps only)
+- **Outstanding, corrected [meas]:** samples issued before the first consumer group: n4 4 (groups 1-12, first fma
+  13), n8 6 (groups 1-18, consumer 19; samples 7-8 at 25 and 31 among the sums), n13 10 (groups 1-30, consumer 34;
+  the rest at 40, 46, 61). "Up to 8" in section 6 was wrong. The vendor issued 6 of 8 early but 10 of 13, so the count
+  is the scheduler's choice for this program, not a limit seen in the data: no capture shows a cap.
+- **Consumers in n4 [meas]:** groups 13-28 are the 16 products (4 samples x 4 channels). With the ISA-FRAG 3.3 slot
+  bits, (A, B) runs over exactly {2..5} x {4..7}, and word 1 bits 0 and 4 change with them. So the 3-bit slot fields
+  are only part of the register number here; the sample word 1 bits (0-5, 15-17, 26, 29) cannot yet be tied to them
+  [open]. Nothing goes into sample.rs.
+- **Wait [open]:** no group between the last sample and the first consumer, and the consumers of sample results have
+  no bit that the coordinate groups (ALU results) lack in the bits read so far. Not ruled out: (a) hardware interlock
+  on the register, (b) a bit in the sample group (word 0 high bits differ: 34../24../30../20..), (c) a bit in the
+  consumer word 1 (bit 18 is set in n8/n13 consumers, not in n4). Our compiler must copy a seen whole-program shape
+  until this is separated.
