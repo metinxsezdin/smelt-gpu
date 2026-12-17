@@ -2,7 +2,7 @@
 // into a MAP_SHARED memfd that the executor wraps (22.0) as the colour target; then the CPU checks every pixel of
 // the memfd directly and of the texture's CPU copy (read_pixels).
 //
-//   phone_tri [--dry] [--dir DIR] [--rgba8] [--frag FILE ENTRY] [--size N]
+//   phone_tri [--dry] [--dir DIR] [--rgba8] [--frag FILE ENTRY] [--size N | --width W --height H]
 //
 // DIR (default .) holds rawtri's 32x32 tri.cmd and tri_va.bin (vendor data, never in the repository). The pass:
 // NxN (default 32) linear BGRA8 (RGBA8 with --rgba8), clear (0, 0, 0.25, 1), the centred triangle in Metal NDC,
@@ -28,7 +28,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 const ON: OnFault = OnFault::Return;
-const REGION: usize = 0x1_0000;
+/// Sentinel bytes after the image (checked: nothing written there).
+const TAIL: usize = 0x1_0000;
 const SENTINEL: u32 = 0xdead_beef;
 const TRI: [f32; 6] = [-0.5, -0.5, 0.5, -0.5, 0.0, 0.5];
 const COLOUR: [f32; 4] = [1.0, 0.5, 0.25, 1.0];
@@ -115,7 +116,8 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut dry, mut dir, mut format) = (false, PathBuf::from("."), 80u64);
-    let (mut frag, mut entry, mut side) = (None, "cc1_move".to_string(), 32u64);
+    let (mut frag, mut entry, mut wid, mut hei) = (None, "cc1_move".to_string(), 32u64, 32u64);
+    let dim = |n: &String| n.parse::<u64>().ok().filter(|n| (1..=4096).contains(n));
     let mut i = 0;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
@@ -130,22 +132,32 @@ fn main() {
                 entry = args[i + 2].clone();
                 i += 2;
             }
-            ("--size", Some(n)) if n.parse::<u64>().is_ok_and(|n| (1..=64).contains(&n)) => {
-                side = n.parse().unwrap_or(32);
+            ("--size", Some(n)) if dim(n).is_some() => {
+                (wid, hei) = (dim(n).unwrap_or(32), dim(n).unwrap_or(32));
+                i += 1;
+            }
+            ("--width", Some(n)) if dim(n).is_some() => {
+                wid = dim(n).unwrap_or(32);
+                i += 1;
+            }
+            ("--height", Some(n)) if dim(n).is_some() => {
+                hei = dim(n).unwrap_or(32);
                 i += 1;
             }
             _ => {
-                eprintln!("usage: phone_tri [--dry] [--dir DIR] [--rgba8] [--frag FILE ENTRY] [--size N<=64]");
+                eprintln!("usage: phone_tri [--dry] [--dir DIR] [--rgba8] [--frag FILE ENTRY] [--size N | --width W --height H] (1..4096)");
                 std::process::exit(2);
             }
         }
         i += 1;
     }
-    let (ptr, release) = host::memfd(REGION).unwrap_or_else(|e| {
+    let image = ((wid * hei * 4) as usize + 0xfff) & !0xfff;
+    let region_len = image + TAIL;
+    let (ptr, release) = host::memfd(region_len).unwrap_or_else(|e| {
         eprintln!("STOP: {e}");
         std::process::exit(3);
     });
-    for k in 0..REGION / 4 {
+    for k in 0..region_len / 4 {
         // SAFETY: inside our mapping; nothing else uses it yet.
         unsafe { (ptr as *mut u32).add(k).write_volatile(SENTINEL) };
     }
@@ -161,7 +173,7 @@ fn main() {
         positions_stride: 8,
     };
     // SAFETY: our own memfd mapping, page aligned, released only by the executor's drop (never after a hang).
-    let region = unsafe { HostRegion::new(ptr, REGION, Some(release)) };
+    let region = unsafe { HostRegion::new(ptr, region_len, Some(release)) };
     let exec = Arc::new(PvrExecutor::new(Box::new(move || transport(dry)), dir, KnownShaders(vec![pair]), region));
     println!("LIMITS fence wait {} ms, hang after {} us", exec.wait_ms, exec.hang_us);
 
@@ -175,7 +187,7 @@ fn main() {
         ..FullRenderPipelineDesc::new(&v, Some(&f))
     };
     let pipe = dev.new_render_pipeline_state_full(&desc).unwrap().unwrap();
-    let td = TextureDesc { usage: 5, resource_options: Some(0x20), ..smelt_platform::caps::tex2d(format, side, side) };
+    let td = TextureDesc { usage: 5, resource_options: Some(0x20), ..smelt_platform::caps::tex2d(format, wid, hei) };
     let tex = dev.new_texture(ON, &p.texture_descriptor(&td)).unwrap().unwrap();
     let vb = buffer(&dev, &f32_bytes(&TRI));
     let ub = buffer(&dev, &f32_bytes(&COLOUR));
@@ -233,13 +245,14 @@ fn main() {
     }
     let d = runs.last().and_then(|r| r.desc.clone()).expect("desc");
     let (colour, clear) = (d.target.pixel(d.draws[0].colour), d.target.pixel(d.clear));
-    let mut texel = vec![0u8; (side * side * 4) as usize];
-    p.read_pixels(&tex, &mut texel, (side * 4) as usize);
+    let mut texel = vec![0u8; (wid * hei * 4) as usize];
+    p.read_pixels(&tex, &mut texel, (wid * 4) as usize);
     let (mut ok, mut bad, mut edge, mut copy_bad) = (0, 0, 0, 0);
-    for y in 0..side as usize {
+    // Rows are printed up to 128 wide; wider pictures print every row's run lengths ('.'/'#' counts).
+    for y in 0..hei as usize {
         let mut row = String::new();
-        for x in 0..side as usize {
-            let k = y * side as usize + x;
+        for x in 0..wid as usize {
+            let k = y * wid as usize + x;
             // SAFETY: after the fence and the executor's invalidate; inside our mapping; raw volatile read.
             let w = unsafe { (ptr as *const u32).add(k).read_volatile() };
             if u32::from_le_bytes(texel[4 * k..4 * k + 4].try_into().unwrap()) != w {
@@ -252,10 +265,16 @@ fn main() {
                 Some(_) => bad += 1,
             }
         }
-        println!("MEMFD {y:3} {row}");
+        if wid <= 128 {
+            println!("MEMFD {y:3} {row}");
+        } else if y % (hei as usize / 32).max(1) == 0 || row.contains(['-', '?']) {
+            let hashes = row.matches('#').count();
+            let first = row.find('#').map_or(-1, |i| i as i64);
+            println!("MEMFD {y:4} '#' {hashes} from x={first}, '-' {}, '?' {}", row.matches('-').count(), row.matches('?').count());
+        }
     }
     // SAFETY: as above, past the image (the region is 64 KiB, the image 4 KiB).
-    let outside = (side * side) as usize..REGION / 4;
+    let outside = (wid * hei) as usize..region_len / 4;
     let written_outside = outside.filter(|&k| unsafe { (ptr as *const u32).add(k).read_volatile() } != SENTINEL).count();
     let pass = bad == 0 && copy_bad == 0 && written_outside == 0;
     println!("RESULT {} ok={ok} bad={bad} edge={edge} texture_copy_mismatch={copy_bad} written_outside={written_outside}",

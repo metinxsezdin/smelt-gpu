@@ -37,6 +37,15 @@ HELD_TILES = {16, 64}                      # learned from s03, s06
 # Linear: +c differs from +4 [meas]: 32x32 -> 0x00 (s08), 100x36 -> 0x60 (s13). Rule unknown.
 USC_LINEAR_C = {(32, 32): 0x80004400, (100, 36): 0x80004460}
 HELD_LINEAR = {(100, 36)}
+# Linear USC +0/+8 by padded size (Wp, Hp) [meas cap12, cap16; table only, frozen before the blind runs]; +4 is
+# 0x80000400 | (0x40 >> log2(Wp*Hp/1024)) (0 from 16 units on); +c the rule below. Optimal/FBC keeps USC_TILES.
+USC_LINEAR_08 = {(32, 32): (0x0000019c, 0x6520019c), (64, 32): (0x0000019c, 0x6520019c), (32, 64): (0x0000019c, 0x6520019c),
+                 (64, 64): (0x0000019c, 0x6520019c), (128, 64): (0x0000019c, 0x6520019c), (64, 128): (0x0000019c, 0x6520019c),
+                 (256, 32): (0x0000019c, 0x6520019c), (32, 256): (0x0000019c, 0x6520019c), (128, 128): (0x4000019c, 0x6520019c),
+                 (256, 128): (0x2000019c, 0x0128019c), (256, 256): (0x0400019c, 0x2128019c), (512, 256): (0x0008019c, 0x2528019c),
+                 (512, 512): (0x0020019c, 0x2480019c), (1024, 512): (0x0100019c, 0x24a0019c), (1024, 1024): (0x0080019c, 0x25a0019c),
+                 (2048, 1024): (0x0040019c, 0x2560019c), (1024, 2048): (0x0040019c, 0x6588019c), (2048, 2048): (0x0010019c, 0x2530019c),
+                 (2048, 4096): (0x0800019c, 0x44e0019c)}
 K84, K84_FIT = 10.92820011, 10.928199958801269   # 3D +0x84/+0x88 = f32(K * n) [fit]; K84_FIT without s13
 
 
@@ -62,8 +71,16 @@ def layout(W, H, linear, fbc=True, fitonly=False):
     # 256x256 (64 tiles): one more 0x1000 vendor allocation (flags 0x80000333, unreferenced, not dumped) lies between
     # the constants and the TDM stream [meas s06; threshold between 16 and 64 tiles a guess]. Matters only for
     # equality with vendor captures, not for rawtri.
-    extra = 0x1000 if ((W + 31) // 32) * ((H + 31) // 32) > 16 and not fitonly else 0
-    a['tdm'] = a['const'] + 0x20000 + extra
+    # [fit cap16, frozen before the blind runs] After the constants: (1) when 8 * tiles > 0xf00 a 0x0500..0103
+    # buffer of page(8 * tiles) that TA +0x10 / 3D +0x90 point to (instead of 0x8000122100); (2) when
+    # max(Wp, Hp) >= 256 a 0x80000333 buffer of page(max(Wp, Hp)^2 / 64), unreferenced (s06's "extra page").
+    t = ((W + 31) // 32) * ((H + 31) // 32)
+    m = max(Wp, Hp)
+    a['ta'] = page(8 * t) if 8 * t > 0xf00 else 0
+    a['extra'] = page(m * m // 64) if m >= 256 else 0
+    if fitonly: a['ta'] = a['extra'] = 0
+    a['tabuf'] = a['const'] + 0x20000
+    a['tdm'] = a['const'] + 0x20000 + a['ta'] + a['extra']
     a['end'] = a['tdm'] + 0x20000
     return a
 
@@ -121,6 +138,10 @@ def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, 
     reloc(rec[0xeb00002000][3], raw=False, sh=(2, 3))
     reloc(rec[0x8000020000][3], raw=False, sh=(3,))
     reloc(cmd['TDM'])
+    if A1.get('ta'):  # [fit cap16] TA +0x10 / 3D +0x90 point to the grown buffer (offset 0)
+        for part, o in (('TA', 0x10), ('3D', 0x90)):
+            assert cmd[part][o // 4] == 0x00122100 and cmd[part][o // 4 + 1] & 0xff == 0x80, part
+            cmd[part][o // 4] = A1['tabuf'] & 0xffffffff
 
     # Render size words [meas s05 vs s13]: optimal rounds up to 8 (+0x68, floats), 16 (+0x100/+0x104) and a power
     # of two (+0x10c); linear uses the exact size. Low half / first of a pair = width [meas s01, s02].
@@ -161,6 +182,12 @@ def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, 
         n = max(x for x in tab if x <= t) if t >= 1 else 1
         words = list(tab[n]); warn('warning: USC words for %d tiles unknown; those of %d tiles used [guess]' % (t, n))
     if not fbc_on and not linear: words[3] = words[3] & ~0xff   # s10, s11: +c low byte 0 [meas, 32x32 only]
+    if linear and (p2(W), p2(H)) in USC_LINEAR_08:
+        u8 = USC_LINEAR_08[(p2(W), p2(H))]; L = (p2(W) * p2(H) // 1024).bit_length() - 1
+        words[0], words[2] = u8
+        words[1] = 0x80000400 | (0x40 >> L if L <= 3 else 0)
+    elif linear:
+        warn('warning: linear USC +0/+4/+8 for padded %dx%d unknown [guess]' % (p2(W), p2(H)))
     if linear:
         # [fit cap12, 11 sizes incl. s08 s13]: low byte = bit-reversed (k & 15) << 3, k = pages of the image - 1
         # (= the SPM buffer's page offset from 0x8000370000). Meaning unknown; bits of k above 3 never show.
