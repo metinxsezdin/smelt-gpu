@@ -234,3 +234,15 @@ Pictures 8/8 as predicted (hash committed before the run). Main program = third 
   from s1 `8012c02a` (bits 11/15 candidate block field, one pair only) [guess].
 - Running-sum shortcut (one fixed sample register): not buildable now. The late samples in n8/n13 carry different word 1
   codes, and the weights sit in registers loaded outside the program (n4 B 4..7), whose upload is not decoded.
+
+### 6.4 Batch chain (SP/chain, tools/chain_gen.py, 4 runs, 19:10, no stop): pictures 4/4 as predicted
+- last3 / last4: the vendor drops the unused samples; one sample (word 1 `c2400908`) written straight to c0 with
+  the same write group as a1 (`805240ea` family). Does not separate the write-source field (a180a67ee73be1ea0's ask).
+- chain3 / chain6 [meas]: the dependent chain gives the simple order: 2 coordinate groups (reading the previous
+  result as B 0-1 or 4-5), the sample, then 4 fma groups that add it to the running sum (A = weight register 0-7,
+  B = the result's block, C = the sum). Each later sample's result is read as B 0-3 or B 4-7, alternating, and the
+  block alternates with the sample's word 0 (bit 26 set -> read as B 0-3 in chain6 groups 7, 25; clear -> B 4-7 in 18,
+  32; the first sample is the exception, bit 26 clear and read as B 0-1) [fit, 1 program; needs one more bit].
+- So the shortcut shape exists in a capture (chain6: 6 samples, 2 result blocks reused, running sum in 4
+  registers). Generator in sample.rs: not written yet; it needs the per-step words of chain6 as the template and the
+  weight registers from draws::layout_prog.
