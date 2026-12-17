@@ -141,5 +141,7 @@ group 2 = two `19c` pairs + the 4-word group + `8000061c` + emit triple (last); 
 ## 11. Wiring into the full command set: blocked on data
 cap6/cap10/cap14 are vadump ("va") captures: buffers only, no kick command. No capture has both a multi-attachment pass
 and its 3D command, so the 3D words of such a pass (FBC table entries per attachment, target words, +0x1c8.. pointers)
-cannot be checked word for word. `build_pass` therefore stays a separate call, refused outside 32x32. Batch 15 is
-prepared in SP/cap15 (fulllog "log" mode, the four shapes plus single-target controls, 32x32 and 64x64): not run.
+cannot be checked word for word. `build_pass` therefore stays a separate call, refused outside 32x32. Batch 19 is
+prepared in SP/cap19 (`sh/gencap19.py`, fulllog "log" mode, 17 runs: the four M0 shapes by name, B with LOAD,
+premultiplied and additive blending, single-target controls, 32/64/128 pixels). (It was first written into SP/cap15 by
+mistake, a folder of another finished batch; moved and cap15 restored, its jobs regenerated from gencap15.py = runs.txt.)
