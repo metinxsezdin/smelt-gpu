@@ -459,7 +459,13 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
             .map(|(&b, &(lo, hi))| ((hi - lo) / 4 + 1, b, lo))
             .collect();
         bs.sort();
-        let mut dst = 4 * bs.len() as u32;
+        // first buffer register: S3 = S(4n-1) with one buffer (right after the 3 record words: ci40 u_b, u_so, u_soz,
+        // u_mso, HM1), S8 = S(4n) with two (cap23 s_mt, s_full, s_fu2) [meas]; more buffers: S(4n), not captured
+        let mut dst = if bs.len() == 1 {
+            3
+        } else {
+            4 * bs.len() as u32
+        };
         for (words, binding, offset) in bs {
             if offset % 4 != 0 {
                 return Err(unsup("buffer word at an unaligned offset"));
