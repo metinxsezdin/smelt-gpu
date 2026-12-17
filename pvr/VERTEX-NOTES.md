@@ -498,3 +498,25 @@ SP/tri SP/fragcap still 6/6 and 16/16; vbcheck cap3 + cap4 still 4/4 and 21/21.
   blit, both forms, 12,638) and "vertex ALU (general rule)" (path rect, 6,176). Those are the real next blockers.
 - Open on the draw side once those compile: per-instance fetch with instanceCount > 1 (`inst` bit 15 is from
   v13_inst, instanceCount = 1 only); no batch prepared yet because the compiler refuses these programs earlier.
+
+## 2026-12-18: the two census vertex blockers are one (vertex ALU); valu4 extended to 18 runs (not run)
+- Binds by vertex function (census run1, first refusal): ALU 13,174 = path cubic 6,202 + path rect 6,176 + plane
+  772 + plane image stretch 14 + accumulator gradient 10; "uniform/buffer load (non-M1)" 12,638 = path blit alone.
+- Ops: path blit = mask-select fma on per-instance attributes then a 2D affine (temp * S + temp * S + S); path rect =
+  fmul/fadd/fsub/fmin/fmax/fma on temporaries, float cmp (lt, eq) + select; path cubic = the same plus fdiv, fabs,
+  int->float cast and dynamic device-buffer loads (binding 1, offset not constant); plane* = int and/or, int cmp
+  (eq, ugt) + select, fma.
+- Loads: every load of path blit / path rect is a uniform word at a constant, word-aligned offset (blit: one buffer,
+  6 words in bytes 0..52; rect: two buffers). Their shared-register placement is the measured DMA form (cap23 ubo
+  layout; PDS data word = buffer address + (offset & ~3), capm16s) - nothing to capture for them. Unmeasured on the
+  vertex side: dynamic device-buffer loads (path cubic, behind ALU anyway) and gapped word ranges (6 of 14 words,
+  one DMA vs several: open). No load run added.
+- Code: `select_vertex` no longer refuses a constant-offset buffer word that is not yet used; the refusal lands on its
+  ALU user (test `constant_buffer_word_refused_at_its_alu_user`). Census: ALU 25,812 binds, load 0. Relabel only:
+  drawable is unchanged by this change (checked with the change reverted on the same tree: 24,954 both).
+- valu4 was not valid as left: no pred.sha256, a stale /private/tmp path in jobs.txt, one value per field, and its
+  4 runs are uniform-only, which TARGET4 8.2 says leaves the vertex program. 14 runs added with one per-vertex operand
+  R2 = pos.z (0.5, vcomp=4): op (min, max, div), shared index of min (y, z, w), predicate under select (lt, eq, gt),
+  consumer of a temporary (add, min, mul), output component of min (x..w). Old 4 runs byte-identical (spv sha
+  unchanged). pred.txt sha256 ac2e6806e5b04548d8bd098eae8b84319aa39e9417c641df99e8570593019117. Run command in
+  $PVRSP/valu4/README.md (`sh $PVRSP/valu4/go.sh`). Not covered: fabs, cast, int ops (plane, 796 binds).

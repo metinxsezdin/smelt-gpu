@@ -726,6 +726,13 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     // a computed value anywhere else is refused even if unused by an output (it would have been removed by the passes)
     for (i, inst) in f.insts.iter().enumerate() {
         if inst.op.defines() && !covered.contains(&(i as u32)) {
+            // a buffer word at a constant offset is a shared register of the measured DMA (cap23, ubo layout): the
+            // refusal belongs to the value using it (census 2026-12-18: path blit, 12,638 binds, stopped here)
+            if let Op::LoadBuf { offset, .. } = &inst.op {
+                if matches!(&f.insts[*offset as usize].op, Op::Const(o) if o.first().is_some_and(|x| x.is_some())) {
+                    continue;
+                }
+            }
             let _ = src_of(i as u32)?;
         }
     }
@@ -1334,4 +1341,30 @@ mod tests {
         assert!(err.contains("exceeds stride"), "{err}");
         let _ = Inst { ty: Ty::NONE, op: Op::Const(vec![]) };
     }
+
+    /// A uniform word at a constant offset that feeds ALU is refused as the ALU (census path blit, 2026-12-18); a
+    /// uniform word written straight to an output keeps the buffer refusal.
+    #[test]
+    fn constant_buffer_word_refused_at_its_alu_user() {
+        let it = Ty::scalar(Scalar::I32);
+        let ft = Ty::scalar(Scalar::F32);
+        let l = Layout { attr_words: vec![(0, 4)], ..Default::default() };
+        for alu in [true, false] {
+            let mut f = scalar_fn();
+            let mut p = vec![];
+            for c in 0..4 {
+                let v = f.push(ft, Op::Input { input: Input::VertexAttr { location: 0 }, comp: c });
+                f.push(Ty::NONE, Op::Output { output: Output::Position, comp: c, val: v });
+                p.push(v);
+            }
+            let o = f.push(it, Op::Const(vec![Some(4)]));
+            let u = f.push(ft, Op::LoadBuf { binding: 2, offset: o });
+            let val = if alu { f.push(ft, Op::Bin(BinOp::FAdd, p[0], u)) } else { u };
+            f.push(Ty::NONE, Op::Output { output: Output::Varying { key: "v".into() }, comp: 0, val });
+            let e = select_vertex(&f, &l).unwrap_err().to_string();
+            assert_eq!(e.contains("vertex ALU"), alu, "{e}");
+            assert_eq!(e.contains("buffer/uniform load"), !alu, "{e}");
+        }
+    }
+
 }
