@@ -318,8 +318,9 @@ capture only in our 23 data words (matrix, vertices, colours). Not run yet.
   captures, meaning open** (probably a wait count like the fma rule's bits 20-23).
 - VDM vertex block header: **10 outputs measured** = `08500050` (vendor capture v10_all, 19:45, PASS, all 10 outputs read;
   `pvr/sh/genv10.py`), as predicted (low field 80 or 81). Known: 4 `08200000`, 5 `08280078`, 6 `0830006c`, 8 `0840005c`,
-  10 `08500050`, 12 `08600048` (high = outputs << 19). The low field fits floor(A / (n + b)) + c (16 fits): 7 -> 99 in all
-  fits, 9 -> 85/86, 11 -> 75/76: predicted only, refused.
+  10 `08500050`, 12 `08600048` (high = outputs << 19); also seen in held-out captures: 7 `08380064` (cap23 b_v, l_v, B_*),
+  9 `08480054` (c23vs s_full, s_fullpush). The floor(A / (n + b)) + c fits predicted 7 -> 99 and 9 -> 85/86: **wrong**
+  (100, 84), so the low field has no known rule; 11 and above stay refused.
 - VDM vertex block size word (w23): bits 22+ = ceil(R / 2), R = registers of the vertex program's input bank; equals the
   fetched words in 410 va captures, but 14 integer captures (i00_mul_RR, i16, n_zx, w_shl, ...) fetch 6 and have 4:
   the program's R temporaries count too (not checked further). Bits 1+ = block words / 4 with block words
