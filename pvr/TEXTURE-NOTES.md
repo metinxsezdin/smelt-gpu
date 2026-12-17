@@ -714,7 +714,7 @@ TA fences are ~1 ms now (14 us in o1/o2): within the limits, cause not known [op
   image. Limits: page-aligned whole-page wrap; pitch a multiple of the texel size, >= one row, <= 2^18 texels; image
   inside the range; one level; uncompressed. CPU writes need 13.1 op 1 afterwards.
 - rawtex `--guest VA`: the prepared texture buffer becomes a memfd, wrapped and mapped at the same VA (image entry
-  unchanged). Dry loads pass; phone runs g1-g3 not made (PHONE-RUNS).
+  unchanged). Phone runs g1-g3 (18:49): 3 of 3 PASS, same hashes as the PMR-backed q1, q4, q7 (PHONE-RUNS).
 - M0 census (~/idroid-m0/run1, counts only): formats RGBA16F 6892, BGRA8 3187, R16F 1720, R8 795, R32F 563, RG16F 450,
   RGBA8 433, A8 335, RG32F 215, RG8 192, D32S8 169, R8Uint 135, ASTC_4x4 43, three unknown codes. Covered by our
   rules: RGBA16F, BGRA8, R8, R32F, RGBA8 (about 79 % of textures); not captured: R16F, RG16F, A8, RG32F, RG8, R8Uint,
