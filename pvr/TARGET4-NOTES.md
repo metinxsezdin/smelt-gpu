@@ -380,3 +380,9 @@ vid_sel, vid_u2f, vid_iid; blind xvid_sel; all pictures PASS. Rules frozen in `S
   sense: the vendor turns != with swapped arms into the same select. The exact vid_sel form does NOT serve the census
   shaders: their arms are uniforms, not vid_sel's literals, so the select source fields would differ.
 - Prepared, not run: `pvr/sh/genvid2.py` (2 held-out runs: K = 4/8, arms from a push constant).
+- Check of the vid4 field reading on the other integer captures (ir24, iw20, c23vs, cap13, cap22; 0x78 groups):
+  "bit 18 = the and is not the first 0x78 group" holds in **33 of 67** groups (34 misses: r_and, r_or, r_shl, r_shr x2,
+  r_xor, xr_and x2, xr_shru, xr_xor, w_shl, w_shr, xw_shr, i_idx2 x2, i_rg16, i_s16 x4, i_s32 x2, i_u16 x3, i_u16m x3,
+  i_u32bf x3, i_u8m x3): **rejected**; bit 18 belongs to a register field that position alone does not give. The K
+  bits, the select bits 8/18 and the A/C register bits cannot be checked there: no other capture has the and-literal
+  form (word 2 `9a008258`) or these selects. genvid2 now makes vid_uarm the census shape with a computed picture.
