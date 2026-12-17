@@ -191,7 +191,7 @@ fn pass_chain_cap21_blind() {
 /// layout_ext, so the check is run with `multi_output_shaders = false` and the known 0x10 shift is reported, not hidden.
 #[test]
 fn pass_draws_placement_cap19() {
-    use smelt_cmd::draws::{DrawExt, DrawIn, FragData, FragDma, Pipe, Programs};
+    use smelt_cmd::draws::{DrawExt, DrawIn, DrawProg, Dma, Pipe, Programs, Src};
     use smelt_cmd::passes::pass_draws;
     let Some(dir) = std::env::var_os("SMELT_PASS19").map(PathBuf::from) else { return };
     for (run, s) in [("A_bgra8_mh_32", "A"), ("B_bgra8ld_mh_mr_32", "B"), ("B_clear_32", "B"), ("C_hld_mh_32", "C"), ("B_premul_32", "B")] {
@@ -207,9 +207,10 @@ fn pass_draws_placement_cap19() {
         // dst 8 with DOUTU; B_premul (no push colour) one literal DMA of 4 words to dst 2, no DOUTU
         let lit = dp.consts + 0x100;
         let fd = if run == "B_premul_32" {
-            FragData { dmas: vec![FragDma { src: lit, dst: 2, words: 4 }], doutu: false }
+            DrawProg { lits: vec![], frag: vec![Dma { src: Src::Va(lit), dst: 2, words: 4 }], frag_doutu: false, shared: None, vs_outputs: 4 }
         } else {
-            FragData { dmas: vec![FragDma { src: dp.consts + 0x20, dst: 1, words: 4 }, FragDma { src: lit, dst: 8, words: 2 }], doutu: true }
+            DrawProg { lits: vec![], frag: vec![Dma { src: Src::Va(dp.consts + 0x20), dst: 1, words: 4 }, Dma { src: Src::Va(lit), dst: 8, words: 2 }],
+                frag_doutu: true, shared: None, vs_outputs: 4 }
         };
         let p = pass_draws(&sh(s), &[d], &[e], &[Pipe::of(&dp)], &dp, 0x924e0, &[Some(fd)]).unwrap();
         println!("{run}: render {:#x} (capture {:#x}), bg {:#x} ({:#x}), eot {:#x} ({:#x}), clear {:#x} ({:#x})",

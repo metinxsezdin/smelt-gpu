@@ -504,13 +504,13 @@ pub struct PassDraws {
 /// Not modelled by `layout_ext` and so refused here: fragment programs whose PDS data differs from one colour DMA
 /// (multi-output shaders read their literals too: the vendor's block is 0x30 bytes, not 0x20; cap19 A/B/C/D).
 pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[crate::draws::DrawExt], pipes: &[crate::draws::Pipe],
-    dp: &crate::draws::Programs, usc_word: u32, frag: &[Option<crate::draws::FragData>]) -> Result<PassDraws, Error> {
+    dp: &crate::draws::Programs, usc_word: u32, progs: &[Option<crate::draws::DrawProg>]) -> Result<PassDraws, Error> {
     if pipes.len() > 3 {
         return Err(refuse("more than 3 pipelines in a pass (not captured)"));
     }
     tile_layout(atts)?;
-    // frag[k]: draw k's fragment PDS data (draws.rs layout_frag); a multi-output shader also DMAs its literals
-    let mut o = crate::draws::layout_frag(draws, ext, pipes, dp, frag);
+    // progs[k]: draw k's program data (draws.rs layout_prog: literal blocks, fragment/shared DMAs, DOUTU, outputs)
+    let mut o = crate::draws::layout_prog(draws, ext, pipes, dp, progs);
     let render = o.render_off;
     let term_words = o.objects.iter().find(|x| x.0 == o.term).map(|x| x.1.len()).unwrap_or(0) as u64;
     // the area: cut the three single-target blocks, leave room for the pass's four (render, dma1, dma2, usc word)
@@ -524,6 +524,7 @@ pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[cr
     Ok(PassDraws {
         places: PassPlaces { render_data: render, bg_data: render + 0x10, eot_data: render + 0x20, usc_word, pr: None },
         // the term vector ends with the emit word (layout_ext: term + 4 * (count + 6)); the clear values replace it
+        // [open: lod13 n4 (two cleared targets) may place them earlier; not checked]
         clear_va: o.term + 4 * (term_words - 1),
         draws: o,
     })
@@ -633,7 +634,7 @@ pub fn pr_pds_data(usc: u64) -> Block {
 /// partial-render program when `pr` is set) and the draws' objects (stream, push blocks, PDS area) from draws.rs.
 #[allow(clippy::too_many_arguments)]
 pub fn blur_pass(d: &crate::Desc, geom: &[u32], sync: u32, clear0: u32, draws: &[crate::draws::DrawIn], ext: &[crate::draws::DrawExt],
-    pipes: &[crate::draws::Pipe], dp: &crate::draws::Programs, usc_word: u32, frag: &[Option<crate::draws::FragData>],
+    pipes: &[crate::draws::Pipe], dp: &crate::draws::Programs, usc_word: u32, progs: &[Option<crate::draws::DrawProg>],
     pr: Option<(u64, u64)>) -> Result<(crate::Built, crate::draws::DrawsOut), Error> {
     let atts = [
         Attachment { format: AttFormat::Bgra8, load: LoadOp::Clear, store: true, memoryless: false, clear: [clear0, 0] },
@@ -642,7 +643,7 @@ pub fn blur_pass(d: &crate::Desc, geom: &[u32], sync: u32, clear0: u32, draws: &
     if d.target.format != crate::Format::Bgra8 {
         return Err(refuse("blur pass: colour 0 is BGRA8 (Desc target format)"));
     }
-    let pd = pass_draws(&atts, draws, ext, pipes, dp, usc_word, frag)?;
+    let pd = pass_draws(&atts, draws, ext, pipes, dp, usc_word, progs)?;
     let mut places = pd.places;
     places.pr = pr;
     let b = build_with_pass(d, geom, sync, &atts, &places, None)?;
