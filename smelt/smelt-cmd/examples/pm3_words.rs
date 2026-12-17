@@ -14,11 +14,15 @@ fn main() -> Result<(), String> {
     ];
     for (n, a, s) in [("one", &one[..], spm1), ("three", &three[..], spm)] {
         let e = |x: smelt_cmd::Error| format!("{x:?}");
+        let hex = |w: &[u32]| w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ");
         let lay = tile_layout(a).map_err(e)?;
         let cs = clear_setup(a).map_err(e)?;
-        let hex = |w: &[u32]| w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ");
         println!("{n} offsets {:?} words {} d3_0x10 {}", lay.offsets, lay.words, (lay.words - 1) / 2);
         println!("{n} tile_mask {:08x}", tile_mask_word(a).map_err(e)?);
+        println!("{n} eot_desc {:08x}", eot_desc_word(a).map_err(e)?);
+        println!("{n} prbg_code {}", prbg_code(a).map_err(e)?.map(|c| hex(&c)).unwrap_or("none".into()));
+        println!("{n} ed_bit27 {}", ed_word2(0, a) >> 27 & 1);
+        println!("{n} second_dma_or {:08x}", second_dma_word(0, a));
         println!("{n} clear_words {:?} dma2_dest {:?} clear_values {}", cs.clear_words, cs.dma2_dest, hex(&cs.clear_values.words));
         println!("{n} eot_linear {}", hex(&eot_program_t(a, None, true).map_err(e)?.words));
         println!("{n} pr {}", hex(&pr_program(a, 32, 32, s).map_err(e)?.words));

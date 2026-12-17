@@ -484,17 +484,19 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         Placed { va: clear_va, block: cs.clear_values },
         crate::pds::usc_start("bg USC start", heap + crate::fixed::P_BG_DESC as u64, crate::fixed::U_BG, tile_mask_word(atts)?),
     ]);
-    if cs.dma2_dest.is_some() {
+    if let Some(code) = prbg_code(atts)? {
         let mut ec = Block::new("prbg DMA + USC start code", 8);
-        ec.set(0, crate::pds::dout(crate::pds::Dst::D, 0, 2, false), Measured, "dout.D data[0:1], data[2]");
-        ec.set(4, crate::pds::dout(crate::pds::Dst::U, 2, 3, true), Measured, "dout.U data[2:3], data[4] end");
+        ec.set(0, code[0], Measured, "dout.D data[0:1], data[2]");
+        ec.set(4, code[1], Measured, "dout.U data[2:3], data[4] end");
         b.mem.push(Placed { va: heap + crate::fixed::P_EOT_CODE as u64, block: ec });
+        b.mem.push(crate::pds::usc_start("prbg USC start", heap + crate::fixed::P_EOT_DESC as u64, crate::fixed::U_PRBG,
+            eot_desc_word(atts)?));
     }
     // the second DMA's one word: the term vector's emit word, bit 2 set when an attachment loads [meas cap6/10/14:
     // 04001104 in all 8 load runs, 04001100 / 04003100 (textured) otherwise, left as layout_prog wrote it]
     if atts.iter().any(|a| a.load == LoadOp::Load) {
         let mut w = Block::new("second DMA word (load)", 0);
-        w.words.push(0x0400_1104);
+        w.words.push(second_dma_word(0x0400_1100, atts));
         w.src.push(Some(crate::Src { kind: Measured, name: "emit word | 4 with a LOAD" }));
         b.mem.push(Placed { va: second_va, block: w });
         let t0 = crate::build::target_state(&d);
@@ -810,6 +812,79 @@ pub fn tile_mask_word(atts: &[Attachment]) -> Result<u32, Error> {
     let mask = atts.iter().zip(&t.offsets).filter(|(a, _)| live(a)).fold(0u32, |m, (a, o)| m | ((1 << a.format.words()) - 1) << o);
     let cleared: u32 = atts.iter().filter(|a| a.load == LoadOp::Clear).map(|a| a.format.words()).sum();
     Ok(mask << 16 | (cleared.div_ceil(2) * 2).max(2))
+}
+
+/// 3D PDS area word 0xda0001d784 (the second background / prbg USC-start descriptor's high word): high half = the
+/// [`tile_mask_word`] mask, low half = the larger of its low half and 2 x live attachments (load not DONT_CARE).
+/// [fit 198/200 cap6/cap10/cap14/cap19/cap21/capios/capff2, e.g. 1 target 00010002, A BGRA8+RGBA16F 000d0004,
+/// B/ff1 BGRA8+RGBA16F+R32F 000f0006, C RGBA16F(load)+RGBA16F 000f0004, D 001f0006; refused: no live attachment
+/// (cap10 l02 has 0), three attachments with R32F first (cap14 u03_rrr 00070004, unexplained)]
+pub fn eot_desc_word(atts: &[Attachment]) -> Result<u32, Error> {
+    let live = atts.iter().filter(|a| a.load != LoadOp::DontCare).count() as u32;
+    if live == 0 {
+        return Err(refuse("second background descriptor with no live attachment (cap10 l02: word 0)"));
+    }
+    if atts[0].format == AttFormat::R32f && atts.len() > 2 {
+        return Err(refuse("second background descriptor, 3 attachments with R32F first (cap14 u03 unexplained)"));
+    }
+    let t = tile_mask_word(atts)?;
+    Ok(t & 0xffff_0000 | (t & 0xffff).max(2 * live))
+}
+
+/// PDS code at 0xda0001d800 of the second background program: `dout.D data[0:1], data[2]` then `dout.U data[2:3],
+/// data[4] end` (f0001000 f4001812) with 2+ live attachments; None leaves the one-target code (f4001000).
+/// [meas every multi-attachment capture with a second DMA]
+pub fn prbg_code(atts: &[Attachment]) -> Result<Option<[u32; 2]>, Error> {
+    use crate::pds::{dout, Dst};
+    Ok(clear_setup(atts)?.dma2_dest.map(|_| [dout(Dst::D, 0, 2, false), dout(Dst::U, 2, 3, true)]))
+}
+
+/// 0xed entry word 2 of the pass: bit 27 set with more than one attachment [fit cap19, cap21 log runs 31/31 and
+/// capios/capff2 8/8; the va runs of cap6/10/14 also set it on some one-target passes: the bit is not natt alone].
+pub fn ed_word2(base: u32, atts: &[Attachment]) -> u32 {
+    base | if atts.len() > 1 { 1 << 27 } else { 0 }
+}
+
+/// The second DMA's one word (the emit word): bit 2 set when an attachment loads, else unchanged
+/// [meas cap6/10/14 8 load runs, cap19/cap21: B/C load 04001104, A/B_clear/D 04001100].
+pub fn second_dma_word(emit: u32, atts: &[Attachment]) -> u32 {
+    emit | if atts.iter().any(|a| a.load == LoadOp::Load) { 4 } else { 0 }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+    fn a(format: AttFormat, load: LoadOp, store: bool, memoryless: bool) -> Attachment {
+        Attachment { format, load, store, memoryless, clear: [0; 2] }
+    }
+    use AttFormat::*;
+    use LoadOp::*;
+    #[test]
+    fn pass_words_measured() {
+        let one = [a(Bgra8, Clear, true, false)];
+        let ios = [a(Bgra8, Clear, true, false), a(Rgba16f, Clear, false, true), a(R32f, Clear, false, true)];
+        let bld = [a(Bgra8, Load, true, false), a(Rgba16f, Clear, false, true), a(R32f, Clear, false, true)];
+        let aa = [a(Bgra8, Clear, true, false), a(Rgba16f, Clear, false, true)];
+        let c = [a(Rgba16f, Load, true, false), a(Rgba16f, Clear, false, true)];
+        let dd = [a(Rgba16f, Clear, true, false), a(Rgba16f, Clear, true, false), a(R32f, Clear, false, true)];
+        let l08 = [a(Bgra8, Clear, true, false), a(Rgba16f, DontCare, false, true), a(R32f, DontCare, false, true)];
+        let n11 = [a(R32f, Clear, true, false), a(R32f, Clear, true, false)];
+        for (x, d684, d784) in [(&one[..], 0x0001_0002, 0x0001_0002), (&ios[..], 0x000f_0004, 0x000f_0006),
+            (&bld[..], 0x000f_0004, 0x000f_0006), (&aa[..], 0x000d_0004, 0x000d_0004), (&c[..], 0x000f_0002, 0x000f_0004),
+            (&dd[..], 0x001f_0006, 0x001f_0006), (&l08[..], 0x0001_0002, 0x0001_0002), (&n11[..], 0x0003_0002, 0x0003_0004)] {
+            assert_eq!(tile_mask_word(x).unwrap(), d684, "{x:?}");
+            assert_eq!(eot_desc_word(x).unwrap(), d784, "{x:?}");
+        }
+        let r = a(R32f, Clear, true, false);
+        assert!(eot_desc_word(&[r, r, r]).is_err());
+        assert_eq!(prbg_code(&one).unwrap(), None);
+        assert_eq!(prbg_code(&l08).unwrap(), None);
+        assert_eq!(prbg_code(&ios).unwrap(), Some([0xf000_1000, 0xf400_1812]));
+        assert_eq!(ed_word2(0x1040_0601, &ios), 0x1840_0601);
+        assert_eq!(ed_word2(0x1000_0101, &one), 0x1000_0101);
+        assert_eq!(second_dma_word(0x0400_3100, &ios), 0x0400_3100);
+        assert_eq!(second_dma_word(0x0400_1100, &bld), 0x0400_1104);
+    }
 }
 
 /// RGBA16F clear value words: R | G << 16, B | A << 16, each float rounded to the nearest half (ties to even), no clamp

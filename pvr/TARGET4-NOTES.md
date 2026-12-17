@@ -539,3 +539,21 @@ vid_sel, vid_u2f, vid_iid; blind xvid_sel; all pictures PASS. Rules frozen in `S
   - `bisect_2` (`present_c` with ONLY `0xda0001dc88..94` zeroed): **0/1024** untouched (`HASH 63032dc5`) + 58952 us 3D fence (`STOP` rule > 5 ms HWR; `PHONE-STOP` left in place, clean recovery).
 - `sepA` failed for the exact same reason (word `+8..+0x14` zeroed at `0xda0001dc80`). Note: `bisect_1` kept `0xf000010000 +0x00` from `present_b`; because `PHONE-STOP` triggered on `bisect_2`, `present_a + dc88..94` was not separately tested, so whether `0xf000010000 +0x00` is optional on hardware remains untested.
 - Fixes: `pvr/tools/gfxreach.py` now parses `0xed` word 3 via `douti_block` (marking `(e[2] >> 22) & 0x1f` x 4 data words plus PDS code through `DOUT.I` `end`), catching all 4 zeroed words between `present_c` and `present_b`; `smelt/smelt-cmd/tests/present_job_local.rs` now copies all 6 words of `0xda0001dc80` and passes `reachdiff.py` (`0 reached words differ`) at both `32x32` and `780x1740`.
+
+## pm4: the iOS 3-target pass words from our rules (2026-12-18, offline)
+`smelt-cmd` passes.rs gains `eot_desc_word` (0xda0001d784: tile-mask high half, low half max(tile-mask low, 2 x live
+attachments) [fit 198/200 over cap6/10/14/19/21/capios/capff2; refused: no live attachment (l02), R32F-first 3 targets
+(u03)]), `prbg_code` (0xda0001d800 `f0001000 f4001812` from the PDS encoder, with 2+ live attachments), `ed_word2`
+(0xed entry bit 27 with 2+ attachments [fit cap19/cap21 log 31/31, capios/capff2 8/8; some va one-target runs set it
+too]) and `second_dma_word` (bit 2 only with a LOAD). Test `tests/pass_words_caps.rs` checks them against capios, capff2,
+pm2 and pm3 (read from $PVRSP). build_with_pass now writes the prbg descriptor 0xda0001d780 with `eot_desc_word`.
+- `$B/ios3pm/pm4` (mk_pm4.py, pm4.sh): pm3's words now from our code, apart from the three USC programs at 0xe000249280
+  (12), 0xe000249300 (18), 0xe000249380 (7), still from captures ff1_unpremul / B_lin_32: the group fields of the clear
+  program (bits 4/14/16/21/23/24/25) did not give one rule over the A/B/D shapes, and the tile-write pair 8012462a 8017f2aa
+  is outside `tile_write`.
+- pm4 differs from pm3 in 8 words, all from the LOAD rule pm3 copied from B_lin_32 (c0 LOAD) into this CLEAR pass:
+  0x80003971e0 04003104 -> 04003100 and the c0 image-state copy at 0xf040031040 (7 words) removed. The CLEAR captures
+  (cap19 B_clear_32, capios ff1) have 04001100 and hold c1's RGBA16F state (and c2's R32F state at +0x80) there instead;
+  pm4 leaves those zero (c1/c2 memoryless; open whether the hardware reads them). tri_va.bin is not pm3's: a phone run
+  is needed. Checks: host dry run CLEANUP done, 0 errors; ptrcheck --strict-spm --spm-alloc 0x80003b8000:0x4000 ok;
+  pageclass 26 pages ok; sh -n pm4.sh. NOT run.
