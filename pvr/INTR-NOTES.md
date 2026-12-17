@@ -193,3 +193,14 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   My routing part was wrong: the routing to sample pairs did not change, and the add groups swapped their sign instead.
   Each product register has one minus and one plus add. Result: the sign = the negate bit on the product slot
   [held out, D].
+- **Correlation test (432 single-word writes, 10 distinct open-bit values):** no feature decides the open bits.
+  Tested: program words, groups, write position mod 4/8/16, sample count, a 0000029c wait before the write. No feature
+  value maps to a single open-bit value more than about half the time.
+- **Own experiment prepared, not run (SP/own5, needs the user's yes):** blurBL (passed on the phone, write 80126c6a)
+  with only the write word replaced by two captured words of the same form, offset bits and end bits. w1 = 8012686a
+  (bit 10 cleared, n=303 captured), w2 = 8013686a (bits 10 and 16 differ, n=25). Bits 20-24, 15, 17-19 and the low byte
+  are unchanged, so no offset, register-pair or end-form change. ptrcheck ok (same SPM warning as blurBL). Dry runs
+  match blurBL's own dry run. Script own5/wbatch.sh (from bbatch.sh): w1 then w2, stop at the first failure.
+  - Risk: bits 10/16 are used by the vendor for this same single-target f16 write in hundreds of captures. Excluded:
+    bits 17-19 (tile offset: could write outside the tile), bit 15 (register pair), bit 24, and the end bits 6/7
+    (program end / wait).
