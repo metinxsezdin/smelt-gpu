@@ -643,3 +643,22 @@ fn kernel_groups_against_asm_py() {
     eprintln!("kernel: {n} of 21 groups equal pvr/tools/asm.py alu() (the generator of the ALUOWN runs)");
     let _ = catalogue::mask(0, 1);
 }
+
+// A kept value may sit in R4/R5 only when those registers are fetched (inside the vertex size field).
+#[test]
+fn vertex_keep_stays_inside_fetched_words() {
+    let attrs: Vec<((u32, u8), u8)> = (0..4).map(|k| ((0, k as u8), k as u8)).collect();
+    let t = Target::Vertex { attrs, uniform_base: 0, literal_base: 4 };
+    let mut b = B::new(IrStage::Vertex);
+    let a: Vec<V> = (0..4).map(|k| b.op(Scalar::F32, Op::Input { input: Input::VertexAttr { location: 0 }, comp: k })).collect();
+    let u = b.load(Scalar::F32, 0);
+    let pk = b.op(Scalar::F32, Op::Bin(BinOp::FMul, u, a[0]));
+    for c in 0..2u8 {
+        let v = b.op(Scalar::F32, Op::Bin(BinOp::FAdd, pk, a[1 + c as usize]));
+        b.f.push(Ty::NONE, Op::Output { output: Output::Varying { key: "v".into() }, comp: c, val: v });
+    }
+    let f = passes::optimise(&b.f).unwrap();
+    if let Ok(p) = compile(&f, &t) {
+        assert!(!p.groups.iter().any(|g| g.form.id.ends_with("w_mul_SR_R")), "R4/R5 written outside the fetched words");
+    }
+}

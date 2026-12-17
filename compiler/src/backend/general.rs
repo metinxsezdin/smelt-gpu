@@ -541,7 +541,10 @@ impl<'a> Fx<'a> {
                 _ => None,
             })
             .collect();
-        let mut free_r: Vec<u8> = [4u8, 5].into_iter().filter(|r| !used.contains(r)).collect();
+        // Only registers inside the fetched words: the vendor counts a register written beyond them in the vertex
+        // size field (14 integer captures: 6 words fetched, field 4), which the target does not carry here.
+        let fetched = |r: u8| attrs.iter().any(|x| x.1 == r);
+        let mut free_r: Vec<u8> = [4u8, 5].into_iter().filter(|r| !used.contains(r) && fetched(*r)).collect();
         let mut free_i: Vec<u8> = vec![0, 1];
         let mut kept: BTreeMap<V, Opd> = BTreeMap::new();
         for (o, comp, v) in outs {
