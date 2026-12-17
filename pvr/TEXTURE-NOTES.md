@@ -601,3 +601,21 @@ Final list, frozen expectations (hash over 0x800 words), lowest risk first; the 
 | 4 | own_clamp.set | ff5e5070, ff08d545 | low after 2 |
 | 5 | pmrep `--expect ff602010 --tol 1` | 51233bc5 if exact | medium: blended pipeline replay |
 | 6 | pm_own.set (texels A=0x40) `--expect ffb04020 --tol 1` | 9f40bdc5 (B 0xb0) / 12f97545 (0xaf) | low after 5 |
+
+### 13.9 Own runs (2026-12-17 06:15, rules of PHONE-RUNS "Changed rules"; logs `SP/rawtex/runs`)
+Pre-check against the full vendor capture (k02L / pmlinL fulllog dumps mapped by capmap.py, `SP/rawtex/precheck.txt`):
+all 25 buffers the vendor dump holds are word-identical to our inputs (programs, descriptor page, PDS data, both
+texture-state pages, texture) except the 8 intended linear-target words and the zeroed FBC header page.
+| Run | Result | Fences (after kick / total) |
+|---|---|---|
+| o1 control (rawtri, mkown/lin) | **PASS** hash fff157c5 | 14 + 8 us |
+| o2 k02rep (textured replay, our texture-state reservation) | **PASS** hash 93333845 exactly as predicted, 1024/1024 pixels, texel (1,2) inside | 155 us / 3251 us |
+| o3 own_img (our image+sampler words = vendor's, coordinates (0.625, 0.875)) | **FAIL: target all zero** (hash bcc31dc5, not even the clear), no fault, device status 1 | 1139 us / 2180 us |
+o3 was an unexpected picture: **STOP** (PHONE-STOP written, lock released); o4-o6 not run.
+[meas] A textured draw submitted by us without the vendor libraries works: our 6.31/6.33 texture-state mapping, the
+linear host texture and the linear target, with image and sampler entries equal to our builders' words.
+[open] o3: its only changed words are the two coordinate floats at 0x8000376100 (image/sampler writes were same-value).
+A render that writes nothing at all (no clear) is not what a wrong coordinate does. Candidate [guess]: o3 started 1 s after
+o2's process exited without clean-up calls, while the kernel/firmware may still have been releasing o2's render context,
+HWRT sets and the reservation (o3's TA fence took 792 us against 14 us in o1/o2). Test proposed, needs the user to clear
+the stop: o2 again after a 30 s pause, then o3 after a pause; or rawtex with rawtri's clean-up order before exit.

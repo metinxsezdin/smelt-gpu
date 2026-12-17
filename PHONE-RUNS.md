@@ -84,3 +84,4 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - No pkill, killall or kill by name or pattern on the Mac or the phone; only exact PIDs you started and saved.
 - After the 06:01 hang (ccown4 v1_mv_sm, 3D fence 58 ms) the user cleared the stop again for everything EXCEPT the compiler's varying
   inputs (SP/ccown4 v1-v6 and anything else built by mkvary.py). Those stay blocked until the cause is found and the user agrees.
+| RT own textured draws (rawtex) RUN 2026-12-17 06:15: STOPPED at o3 | `SP/rawtex/ownbatch.sh` (ownrun.sh per run), list TEXTURE-NOTES 13.8 | 3 of 6 | yes (cleared by user) | off | our raw submit, texture-state reservation | o1 control PASS, **o2 textured replay PASS (hash 93333845 as predicted)**, o3 own_img target all zero | **stop: unexpected picture at o3 (fast fences, no fault); PHONE-STOP written** |
