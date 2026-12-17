@@ -77,7 +77,11 @@ instruction selection is done yet.
   - fragment: VaryingRead (unknown), ConstFloat 0.5/1.0 (unknown), ColorToUnorm8 (decoded), PixelWrite (partly),
     End (decoded).
 
-## Back half (2026-12-17, offline; nothing of it has run on the GPU as compiler output)
+## Back half (2026-12-17)
+
+**Ran on the GPU as compiler output (2026-12-17): 8 of 8 right.** Compute k1-k4: every checked value right. Fragment
+cc1 c3965a21, cc2 07068003, cc3 fff07be4, cc4 a158a521: 1024/1024 pixels each, equal to the predictions. Status words
+below that say "not run" date from before these runs.
 
 IR additions: `BinOp::FMin`/`FMax` and `Op::Fma`, lowered from `air.fmin`/`air.fmax`/`air.fma` (f32). fmin/fmax fold
 exactly (not with NaN or two zeros); fma never folds.

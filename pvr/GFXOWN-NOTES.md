@@ -200,6 +200,22 @@ copy). Baseline FBC render: **N = 90-101** [meas, GFX-NOTES]. If the picture che
 | 9 | g3 + `p_spm.patch` | USC 0xe000249400 -> end | PASS if it is the partial-render store | it runs on every render (then it is an end-of-tile program and its tile words matter). An end-of-tile task that emits nothing may stall the pixel pipe: **separate approval**, GPU hang possible | medium-high |
 | 10 | g3 + `p_eor.patch` | eor USC 0xe00024a000 -> end | the render completes, N = 0 (target untouched), readback garbage/zero | N still 90-101: the eor is not what writes the target. **Separate approval, last**: a pixel-event program with no emit can hang the 3D stage (firmware reset, maybe reboot) | high |
 
+### Results (2026-12-17, iOS off, no fault, no reboot)
+
+| Run | Result |
+|---|---|
+| 1 g0 + p_id | PASS 1024/1024, N = 184 |
+| 2 g1 | **FAIL: N = 0**, all 1024 pixels 0. Fences signalled ok, no fault address, device status ok |
+| 3-6 | not run: g2 and g3 contain g1's zeroing |
+
+- The N 90-101 above is the value for the plain red triangle. For c3965a21 on this picture N is **184** (w1, s3, run 1).
+- **[meas]** At least one of buffers 0 1 2 3 11 12 13 17 18 is needed by the render, although no address we supply points
+  to it: the "unused?" labels of section 1 for these nine are wrong as a set. Which one, and whether the render read it
+  as code or as data, is not known.
+- Next: bisect, each run zeroing one group only (`gfxown/bisect.py`, inputs made, dry-loaded, **not run, needs approval**):
+  b1 = {13}, b2 = {11, 12, 17}, b3 = {0, 2} (first pages of the PDS and USC heaps), b4 = {1, 3, 18}. PASS = N 184 and
+  1024/1024. If all four pass, the need is for either of two groups; then zero pairs.
+
 Every patch was also applied by `rawtri_dry` on g0, so runs 5-7, 9, 10 can fall back to the unchanged baseline if runs 2-4
 fail. g1-g5 differ from g0 only in buffer contents (dry packets equal apart from host pointers).
 
