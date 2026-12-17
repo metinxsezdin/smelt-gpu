@@ -134,3 +134,46 @@ writes only the R32Float colour 2 (U) and its vertex shader has 16 ops with comp
 
 Rerun: `python3 smelt/tools/shader_needs.py ~/idroid-m0/run1 --airdump <airdump> --work <scratch dir> --top 15`
 (airdump = a ~40-line metal2vulkan-air program: decode, `specialize` with the constants, print the IR and the entry-point ABI).
+
+## Census: what smelt-shaderc accepts today (2026-12-17, compiler at 68dbce0+)
+Made by `compiler/tools/census.py ~/idroid-m0/run1` (driver: compiler/examples/census.rs; pipelines and function constants via
+smelt/tools/shader_needs.py walk). Every one of the 302 specialised pipeline states of the UI part, weighted by `setRenderPipelineState:`
+binds (draw counts are not in walk(); not weighted by draws yet). Vertex attributes are taken as float4 (formats are not in the
+function). Each function reports only its **first** refusal (the compiler stops there), so "any refusal" counts one reason per
+function and the cumulative column below is an upper bound: refusals hidden behind the first one (e.g. behind control flow) are not seen.
+
+binds counted: 135490 over 302 specialised pipeline states (0 binds with an unresolved pipeline not counted)
+accepted (both functions): 0 binds = 0.0 %, 0 of 302 pipeline states
+
+| refusal category | binds (first refusal) | % | binds (any refusal) | % |
+|---|---|---|---|---|
+| vertex: matrix from R0-R3 (position input) | 104827 | 77.4 | 104827 | 77.4 |
+| fragment: control flow (branches) | 0 | 0.0 | 84632 | 62.5 |
+| vertex: 16/8-bit integers | 25957 | 19.2 | 25957 | 19.2 |
+| fragment: texture sampling | 0 | 0.0 | 22887 | 16.9 |
+| fragment: unsupported intrinsic call | 0 | 0.0 | 12378 | 9.1 |
+| fragment: colour attachment input (in-place read) | 0 | 0.0 | 6561 | 4.8 |
+| fragment: other | 0 | 0.0 | 6450 | 4.8 |
+| fragment: no library blob (source or unknown library) | 0 | 0.0 | 1877 | 1.4 |
+| vertex: no library blob (source or unknown library) | 1877 | 1.4 | 1877 | 1.4 |
+| vertex: other | 1876 | 1.4 | 1876 | 1.4 |
+| vertex: control flow (branches) | 504 | 0.4 | 504 | 0.4 |
+| vertex: depth / point-size output | 449 | 0.3 | 449 | 0.3 |
+| fragment: point coordinate input | 0 | 0.0 | 444 | 0.3 |
+| fragment: extra colour outputs | 0 | 0.0 | 177 | 0.1 |
+| fragment: depth / point-size output | 0 | 0.0 | 84 | 0.1 |
+
+If solved (a pipeline counts once none of its refusals is left):
+
+| category solved | alone: binds accepted | % | cumulative (this and all above) | % |
+|---|---|---|---|---|
+| vertex: matrix from R0-R3 (position input) | 0 | 0.0 | 0 | 0.0 |
+| fragment: control flow (branches) | 0 | 0.0 | 84068 | 62.0 |
+| vertex: 16/8-bit integers | 0 | 0.0 | 84437 | 62.3 |
+| fragment: texture sampling | 0 | 0.0 | 105246 | 77.7 |
+| fragment: unsupported intrinsic call | 0 | 0.0 | 117624 | 86.8 |
+| fragment: colour attachment input (in-place read) | 0 | 0.0 | 124185 | 91.7 |
+| fragment: other | 0 | 0.0 | 130621 | 96.4 |
+| fragment: no library blob (source or unknown library) | 0 | 0.0 | 130621 | 96.4 |
+| vertex: no library blob (source or unknown library) | 0 | 0.0 | 132498 | 97.8 |
+| vertex: other | 0 | 0.0 | 134374 | 99.2 |

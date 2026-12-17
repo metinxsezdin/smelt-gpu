@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Dry census of the recorded iOS pipelines through smelt-shaderc (IOS-SHADER-NEEDS.md, section "Census").
+
+usage: census.py RUN_DIR [--since-frame 1245] [--work DIR] [--raw]
+RUN_DIR   the M0 recording (~/idroid-m0/run1; never in git). Pipelines and function-constant values are read with
+          smelt/tools/shader_needs.py's walk(); each specialised function goes through compiler/examples/census.rs
+          (build: cd compiler && cargo build --offline --release --example census).
+Output (stdout, Markdown): counts and refusal categories only. --raw prints the full refusal texts for local
+inspection (they can name shader inputs: do not paste them into the repo).
+"""
+import argparse, collections, os, re, subprocess, sys
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, 'smelt', 'tools'))
+import shader_needs as SN  # noqa: E402
+BIN = os.path.join(ROOT, 'compiler', 'target', 'release', 'examples', 'census')
+
+
+def category(stage, r):
+    """Refusal text -> a short operation category (no names, no numbers)."""
+    r = re.sub(r'`[^`]*`', '', r)
+    rules = [
+        (r'ColorInput', 'colour attachment input (in-place read)'),
+        (r'Int\(16\)|Int\(8\)', '16/8-bit integers'),
+        (r'Depth|PointSize', 'depth / point-size output'),
+        (r'PointCoord', 'point coordinate input'),
+        (r'saturate', 'unsupported intrinsic call'),
+        (r'air (decode|specialize)', 'AIR decode/specialise failed'),
+        (r'control flow|basic blocks', 'control flow (branches)'),
+        (r'sample|texture|get_null_texture', 'texture sampling'),
+        (r'16-bit|half\) uniform|load of half|store of half', '16-bit memory'),
+        (r'buffer/uniform load in a vertex|uniform/buffer', 'vertex uniform/buffer load (non-M1)'),
+        (r'matrix operand attribute at R', 'matrix from R0-R3 (position input)'),
+        (r'computed outputs other than', 'computed output layout (e.g. matrix to position)'),
+        (r'matrix', 'matrix form not captured'),
+        (r'vertex ALU', 'vertex ALU (general rule not decoded)'),
+        (r'output Color \{ target: [1-9]|output Colo', 'extra colour outputs'),
+        (r'mixing moves and multiplies', 'mixed move/multiply channels'),
+        (r'varyings: only one|\d+ varyings', 'several varyings'),
+        (r'flat', 'flat varying'),
+        (r'FragCoord|position', 'fragment position input'),
+        (r'times a constant', 'varying times a constant'),
+        (r'computed value|temporar', 'varying times a computed value'),
+        (r'builtin', 'builtin input'),
+        (r'call|intrinsic|air\.', 'unsupported intrinsic call'),
+        (r'integer|i32|bitcast|Cast', 'integer / conversion ops'),
+        (r'store', 'buffer store'),
+        (r'select|Cmp|compare', 'select / compare'),
+        (r'not in the vertex layout|attribute', 'attribute layout'),
+    ]
+    for pat, name in rules:
+        if re.search(pat, r, re.I): return '%s: %s' % (stage, name)
+    return '%s: other' % stage
+
+
+def main():
+    ap = argparse.ArgumentParser(); ap.add_argument('run_dir'); ap.add_argument('--since-frame', type=int, default=1245)
+    ap.add_argument('--raw', action='store_true'); a = ap.parse_args()
+    uses, unresolved = SN.walk(a.run_dir, a.since_frame)
+    cache = {}
+
+    def one(spec, stage):
+        if not spec or spec[0] in ('?', 'source'): return None, '%s: no library blob (source or unknown library)' % stage, ''
+        if spec not in cache:
+            blob = os.path.join(a.run_dir, 'blobs', spec[0])
+            cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
+            out = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL).stdout.strip()
+            if out.startswith('ACCEPT'): cache[spec] = (True, None, '')
+            else:
+                parts = out.split(' ', 2) + ['', '']
+                cache[spec] = (False, category(stage, parts[2]), parts[2])
+        return cache[spec]
+
+    total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []
+    for (v, f, cols), n in uses.items():
+        rv, rf = one(v, 'vertex'), one(f, 'fragment')
+        reasons = [x[1] for x in (rv, rf) if not x[0]]
+        per.append((n, reasons))
+        if not reasons: acc += n
+        else: first[reasons[0]] += n
+        for r in set(reasons): allr[r] += n
+    if a.raw:
+        for spec, (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else cat + ' | ' + raw)
+        return
+    w = print
+    w('binds counted: %d over %d specialised pipeline states (%d binds with an unresolved pipeline not counted)' % (total, len(uses), sum(unresolved.values())))
+    w('accepted (both functions): %d binds = %.1f %%, %d of %d pipeline states\n' % (acc, 100.0 * acc / total, sum(1 for n, r in per if not r), len(per)))
+    w('| refusal category | binds (first refusal) | % | binds (any refusal) | % |'); w('|---|---|---|---|---|')
+    for k, n in allr.most_common():
+        w('| %s | %d | %.1f | %d | %.1f |' % (k, first[k], 100.0 * first[k] / total, n, 100.0 * n / total))
+    w('\nIf solved (a pipeline counts once none of its refusals is left):\n')
+    w('| category solved | alone: binds accepted | % | cumulative (this and all above) | % |'); w('|---|---|---|---|---|')
+    done = set()
+    for k, _ in allr.most_common(10):
+        alone = acc + sum(n for n, r in per if r and set(r) <= {k})
+        done.add(k); cum = acc + sum(n for n, r in per if r and set(r) <= done)
+        w('| %s | %d | %.1f | %d | %.1f |' % (k, alone, 100.0 * alone / total, cum, 100.0 * cum / total))
+
+
+if __name__ == '__main__':
+    main()
