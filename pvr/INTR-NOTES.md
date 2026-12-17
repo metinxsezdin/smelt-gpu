@@ -247,3 +247,14 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
 - Stored vs memoryless does change program words. caprf (trmask=6, c1/c2 memoryless, as on iOS) reads with 802088ac and ends 80124c6a 8008c22a 805762ea. capmix (stored) reads with 8020b26c and ends 8012c42a 8016422a 824862ea. The register fields of the multiply groups also differ (04001685.. vs 04008685..).
   - So capmix words are exact only for the stored configuration. iOS-exact words need the path_blit program with c1/c2 memoryless: captri19 (trmask) with a float uniform buffer, or captri12w with a trmask option.
 - ff1_unpremul and ff2_cmpsel: captured. Their groups are not decoded yet; ff1 ends 8013f0aa, ff2 805264ea (the tile_mix write word).
+
+### 11.w capios scored (ran 20:47, 4/4 PASS, pictures non-zero; predict.txt sha256 7054732a... unchanged; captri12x)
+- Setup confirmed by the run log: trmask=0x6, attachments 1 and 2 transient on lazily allocated memory, clr2=0.6 for pb.
+- Every program word is identical to capmix (c1/c2 stored).
+  - ff1/ff2 "groups the same as capmix except register fields": hit (even the register fields are equal).
+  - ff1/ff2 "tail as caprf (a c0 write in form 8002006a)": miss. The tails stay 8013f0aa and 805264ea, as in capmix.
+  - pb1 "c2 read 802088ac": miss (8020b26c, as capmix).
+  - pb1 "arithmetic as capmix": hit.
+  - pb1 "tail as caprf": miss (8012c42a 8016422a 824862ea, as capmix).
+  - pb2 "differs from pb1 only in the first group after the read": hit (held out).
+- Correction to 11.z: stored vs memoryless c1/c2 does NOT change the program words. The caprf/capmix differences come from the programs themselves: caprf takes its colour and alpha from the push block and writes different values, while capmix/capios use a varying, a uniform buffer and the iOS arithmetic. So the capios words are the iOS-setup words for path_blit.
