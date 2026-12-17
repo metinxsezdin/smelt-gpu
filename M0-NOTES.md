@@ -230,3 +230,31 @@ counts, may be quoted in notes.
 - `smelt/tools/m0_census.py`: the analysis script.
 - `smelt/tools/test_m0_census.py`: its tests (synthetic stream, no guest data).
 - `M0-NOTES.md`: this file.
+
+## 6. Results of the recording (2026-12-17, done)
+
+One boot, recorded from start: 1,314,954 calls, 3121 frames. Boot plus idle Home Screen = frames before 1245; then page
+drags, a folder, Control Center, Notification Center (opened out of order, no effect on the sums) and Settings.
+140 MB of stream, 55 MB of libraries (121 files, all match their SHA-256). Data in `~/idroid-m0/run1`, never in git.
+Section 4's "reboot between dry run and real run" was not needed: the stream can be copied while iOS runs.
+Procedure fixes: libraries go to `files/blobs`, beside `m0`, not inside it; an existing `gpu-host.args` must be kept
+and extended, not replaced (it held `M2V_SHARED_COHERENT=0`; restored afterwards).
+
+UI part (frames from 1245, 135,490 pipeline binds):
+- **One shader pair dominates:** `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (one library), with different colour formats, blend states
+  and function constants. The four largest entries alone are 90,908 binds = 67 %. Vertex formats: float4, float2, float2, half4.
+- Then path drawing (`path_*`), downsample / variable blur, glass background, luma boost, EDR scale, and the host's own
+  present pass.
+- **Pass shape:** colour 0 BGRA8 or RGBA16Float stored, plus a memoryless RGBA16Float colour 1, often a memoryless R32Float
+  colour 2. Single-colour passes are only the host's present. Multiple colour attachments are needed from the start.
+- **In-place attachment reads are used:** the host counted 48,261 `rt-attachment-in-place-reads` over the whole recording (6668
+  by the first copy). The feature table says "not seen" because the script cannot see them (section 1, gap 4).
+- Blend factors seen on the top pipelines: (1, 5, add) = one / one-minus-source-alpha, and (1, 1, add).
+- Textures made: RGBA16Float 5374, BGRA8 3012, A8 300, fmt542 112, RGBA8 110, depth32f-stencil8 105, ASTC 4x4 40.
+- Draws: 131,789 indexed, 29,712 not indexed. Compute in the UI part: 20 dispatches only; at boot about 2060 and some 8400
+  compute pipelines made, so pipeline creation time matters.
+- Not seen: argument buffers, imageblocks / tile dispatch. MSAA resolve: 6, all in the boot part.
+
+Consequences for the order of work (proposal): textures + sampler, blending, several colour attachments and in-place reads
+before MSAA, mipmaps and most compute. First real target shader: the `fixed_*_lph` pair.
+
