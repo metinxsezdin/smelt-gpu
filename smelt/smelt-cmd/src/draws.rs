@@ -209,10 +209,17 @@ pub fn layout(draws: &[DrawIn], p: &Programs) -> DrawsOut {
     layout_ext(draws, &ext, &[Pipe::of(p)], p)
 }
 
-/// Append a stream block; a block never crosses a 4 KiB boundary of the stream (zero words fill up to it; rule 15).
-fn block(s: &mut Vec<u32>, w: &[u32]) {
-    let room = 1024 - s.len() % 1024;
+/// Append a stream block; a block never crosses a 2 KiB boundary of the stream (zero words fill up to it; rule 15,
+/// corrected by cap24 c04: the vertex block is 6 words and 0x00200080 starts the draw block).
+fn block(s: &mut Vec<u32>, pads: &mut Vec<usize>, w: &[u32]) {
+    block_in(s, pads, w, 512)
+}
+
+/// The state part of a draw pads only at 4 KiB (cap24 c03: it may cross 2 KiB).
+fn block_in(s: &mut Vec<u32>, pads: &mut Vec<usize>, w: &[u32], unit: usize) {
+    let room = unit - s.len() % unit;
     if w.len() > room {
+        pads.push(s.len());
         s.resize(s.len() + room, 0);
     }
     s.extend_from_slice(w);
@@ -305,6 +312,7 @@ pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
     let mut vsz = 0;
     let mut colour = 0;
     let mut push = 0;
+    let mut pads = Vec::new();
     for (k, (d, e)) in draws.iter().zip(ext).enumerate() {
         let pi = pipes[e.pipe];
         let prev = (k > 0).then(|| pipes[ext[k - 1].pipe]);
@@ -409,13 +417,14 @@ pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
         } else {
             w.extend_from_slice(&[stp, stw]);
         }
-        block(&mut s, &w);
-        block(&mut s, &[0x0820_0000, 0x0402_7e00, pi.vs_code, vsz, vs_off, 0, 0x0020_0080]);
-        block(&mut s, &[0x0600_0000, ((tail - GEN) >> 3) as u32, nrec << 23 | 0x10, ((rec - GEN) >> 2) as u32, 0x00fc_0020]);
+        block(&mut s, &mut pads, &w[..6]); // the 6-word header is a block; the rest may cross (cap24 c03/c04)
+        s.extend_from_slice(&w[6..]);
+        block(&mut s, &mut pads, &[0x0820_0000, 0x0402_7e00, pi.vs_code, vsz, vs_off, 0]);
+        block(&mut s, &mut pads, &[0x0020_0080, 0x0600_0000, ((tail - GEN) >> 3) as u32, nrec << 23 | 0x10, ((rec - GEN) >> 2) as u32, 0x00fc_0020]);
         term = tail + 0x10;
         base = term;
     }
-    block(&mut s, &[((term - GEN) >> 2) as u32, 0x0100_c020, 0, 0]);
+    block(&mut s, &mut pads, &[((term - GEN) >> 2) as u32, 0x0100_c020, 0, 0]);
     // term: one {0x400 + 0x100 c, length in 8-byte units} pair per 2 KiB chunk c of the stream, up to the term word;
     // a chunk ending in 4 KiB padding stops at the padding (rule 14)
     let tw = 4 * (s.len() - 4);
@@ -425,15 +434,14 @@ pub fn layout_frag(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Progra
         let len = if c == tw / 0x800 {
             (tw - start) / 8 + 1
         } else {
-            let mut end = start + 0x800;
-            while end > start && s[end / 4 - 1] == 0 {
-                end -= 4;
-            }
-            end.div_ceil(8) * 8 / 8 - start / 8
+            // a chunk that ends in padding stops where the padding starts
+            let end = pads.iter().map(|&p| 4 * p).find(|&p| p > start && p < start + 0x800).unwrap_or(start + 0x800);
+            (end - start).div_ceil(8)
         };
         pairs.extend([0x400 + 0x100 * c as u32, len as u32]);
     }
-    let count = (4 + pairs.len() + 2).max(10);
+    let np = pairs.len() / 2; // count word at 2n + 6, +2 for odd n (fit n = 1, 2, 8; cap24 n = 3, 11)
+    let count = (2 * np + 6 + 2 * (np % 2)).max(10);
     let mut tv = vec![0x0200_0000, 0, 0, 0];
     tv.extend(&pairs);
     tv.resize(count, 0);

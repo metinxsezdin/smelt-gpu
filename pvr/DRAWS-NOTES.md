@@ -167,3 +167,19 @@ exchanged, 0xed entry 0xd2, state 0x181; R and B swapped as predicted), p2back (
 2 KiB push moves, 4 KiB stream padding, 2/8-pair term). All 5 PASS, bad 0; fences 16-903 us. Before the runs the streams were
 compared with cap17 f02/f05/f16/f22: the only differences were the constants base and the program addresses.
 Fix found by that comparison: a pipeline change is any change of pipeline, not only of the PDS code words (draws.rs).
+
+## 9. cap24: index buffers with offsets, per-draw scissor, 4 pipelines (2026-12-17 18:59-19:01; fit 8, blind 4, all PASS)
+Predictions frozen in `SP/cap24/pred.txt`. P1-P4 came out right: the index VA is the buffer plus the bind offset; the scissor
+form is as in rule 5; a scissor change together with a pipeline switch works; and the TA command at +0x18 points at the state
+record, wherever it is. a08 had 4 pipelines and TA +0x18 = 0x8000372080, the f18 place, so the state record is just an
+allocation the command names. Fit 7/7 (2256 words). Blind first score: 2/4. c03 and c04 (40 and 200 draws with scissors) did
+not fit, and rules 14 and 15 were corrected on them, so the blind result is not blind. After the corrections all sets pass:
+cap4, cap11, cap17 and cap24 (4/4, 16605 words).
+- Rule 15 corrected: the vertex block (6 words), the draw block (0x00200080 + 5 words) and the 6-word sh header never cross
+  a 2 KiB boundary of the stream; zero words fill the gap. The state and scissor words after the header may cross.
+- Rule 14 corrected: a chunk that ends in padding stops at the padding, which is now tracked rather than seen as zeros. The
+  count word is at 2n + 6, plus 2 when n is odd (minimum 10).
+- The pipes17d own runs used the older 4 KiB form and passed; the 200-draw stream happened not to need the difference.
+- Per-pass numbers from the M0 recording (shape B, 4402 passes): draws median 12 / 90 % 97 / max 188; pipelines 8/15/36;
+  switches 8/85/169; scissor sets 3/11/29; every indexed draw is 16-bit with a nonzero offset; vertex buffer slots 3/4/4,
+  1 buffer object; no inline constants (setVertexBytes/setFragmentBytes 0). Script: `SP/passstats/passstats.py` (counts only).
