@@ -31,17 +31,35 @@ pub fn compile(f: &Func, outputs: &[(u32, u8)]) -> Result<Program, Error> {
         let v = v as V;
         match &i.op {
             Op::LoadBuf { binding: 0, offset } if i.ty.s == Scalar::I32 => {
-                let o = konst(f, *offset).ok_or_else(|| refuse("load at a computed offset: the shell loads byte 4k into R(k+1)"))?;
+                let o = konst(f, *offset).ok_or_else(|| {
+                    refuse("load at a computed offset: the shell loads byte 4k into R(k+1)")
+                })?;
                 if o % 4 != 0 || o / 4 >= 8 {
-                    return Err(refuse(format!("load at byte {o}: the shell loads bytes 0-28 only")));
+                    return Err(refuse(format!(
+                        "load at byte {o}: the shell loads bytes 0-28 only"
+                    )));
                 }
                 input.insert(v, (o / 4 + 1) as u8);
             }
-            Op::StoreBuf { binding: 0, offset, val } => {
+            Op::StoreBuf {
+                binding: 0,
+                offset,
+                val,
+            } => {
                 let o = konst(f, *offset).ok_or_else(|| refuse("store at a computed offset"))?;
-                let r = outputs.iter().find(|x| x.0 == o).ok_or_else(|| refuse(format!("store at byte {o}: no output register in the target")))?.1;
+                let r = outputs
+                    .iter()
+                    .find(|x| x.0 == o)
+                    .ok_or_else(|| {
+                        refuse(format!(
+                            "store at byte {o}: no output register in the target"
+                        ))
+                    })?
+                    .1;
                 if store.insert(*val, r).is_some_and(|x| x != r) {
-                    return Err(refuse("one value stored to two output registers: no proven move"));
+                    return Err(refuse(
+                        "one value stored to two output registers: no proven move",
+                    ));
                 }
             }
             Op::Const(_) | Op::Bin(..) => {}
@@ -56,7 +74,9 @@ pub fn compile(f: &Func, outputs: &[(u32, u8)]) -> Result<Program, Error> {
     for (v, r) in &store {
         if let Some(&ir) = input.get(v) {
             if ir != *r {
-                return Err(refuse(format!("loaded word stored from another register (R{ir} -> {r}): no proven move group")));
+                return Err(refuse(format!(
+                    "loaded word stored from another register (R{ir} -> {r}): no proven move group"
+                )));
             }
         }
     }
@@ -70,12 +90,18 @@ pub fn compile(f: &Func, outputs: &[(u32, u8)]) -> Result<Program, Error> {
         need[v as usize] = true;
         match &f.insts[v as usize].op {
             Op::Bin(_, a, b) => stack.extend([*a, *b]),
-            Op::Const(_) => return Err(refuse("integer constant operand: no proven literal form for integer groups")),
+            Op::Const(_) => {
+                return Err(refuse(
+                    "integer constant operand: no proven literal form for integer groups",
+                ))
+            }
             other => return Err(refuse(format!("{other:?}: no proven group"))),
         }
     }
     let gop = |v: V| -> Result<(GOp, V, V), Error> {
-        let Op::Bin(o, a, b) = f.insts[v as usize].op else { unreachable!() };
+        let Op::Bin(o, a, b) = f.insts[v as usize].op else {
+            unreachable!()
+        };
         Ok((
             match o {
                 BinOp::Add => GOp::IAdd,
@@ -89,11 +115,16 @@ pub fn compile(f: &Func, outputs: &[(u32, u8)]) -> Result<Program, Error> {
             b,
         ))
     };
-    let ops: Vec<V> = (0..f.insts.len() as V).filter(|v| need[*v as usize]).collect();
+    let ops: Vec<V> = (0..f.insts.len() as V)
+        .filter(|v| need[*v as usize])
+        .collect();
     for &v in &ops {
         let (o, a, b) = gop(v)?;
-        if matches!(o, GOp::IShl | GOp::IAnd) && !(input.contains_key(&a) && input.contains_key(&b)) {
-            return Err(refuse("shl/and of a computed value: shl/and ran only on loaded words, without bit 45"));
+        if matches!(o, GOp::IShl | GOp::IAnd) && !(input.contains_key(&a) && input.contains_key(&b))
+        {
+            return Err(refuse(
+                "shl/and of a computed value: shl/and ran only on loaded words, without bit 45",
+            ));
         }
     }
     // list scheduling: avoid reading the previous group's result
@@ -106,7 +137,9 @@ pub fn compile(f: &Func, outputs: &[(u32, u8)]) -> Result<Program, Error> {
             .filter(|v| !done.contains(v))
             .filter(|&v| {
                 let (_, a, b) = gop(v).unwrap();
-                [a, b].iter().all(|x| input.contains_key(x) || done.contains(x))
+                [a, b]
+                    .iter()
+                    .all(|x| input.contains_key(x) || done.contains(x))
             })
             .collect();
         let prev = order.last().copied();
@@ -122,7 +155,11 @@ pub fn compile(f: &Func, outputs: &[(u32, u8)]) -> Result<Program, Error> {
         done.push(v);
     }
     // live intervals [def, last use] in schedule positions; inputs defined at -1; stored values live to the end
-    let pos: BTreeMap<V, i64> = order.iter().enumerate().map(|(i, v)| (*v, i as i64)).collect();
+    let pos: BTreeMap<V, i64> = order
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (*v, i as i64))
+        .collect();
     let mut iv: BTreeMap<V, (i64, i64)> = BTreeMap::new();
     for (&v, _) in &input {
         iv.insert(v, (-1, -1));
@@ -157,19 +194,29 @@ pub fn compile(f: &Func, outputs: &[(u32, u8)]) -> Result<Program, Error> {
     }
     for (&v, &r) in &store {
         if !input.contains_key(&v) && !take(&mut reg, v, r) {
-            return Err(refuse(format!("output register {r} is busy while v{v} must stay in it")));
+            return Err(refuse(format!(
+                "output register {r} is busy while v{v} must stay in it"
+            )));
         }
     }
     for &v in &order {
         if reg.contains_key(&v) {
             if matches!(gop(v)?.0, GOp::IShl | GOp::IAnd) && reg[&v] != 0 {
-                return Err(refuse("shl/and result stored from a register other than t: shl/and write t only"));
+                return Err(refuse(
+                    "shl/and result stored from a register other than t: shl/and write t only",
+                ));
             }
             continue;
         }
-        let tries: &[u8] = if matches!(gop(v)?.0, GOp::IShl | GOp::IAnd) { &[0] } else { &PREF };
+        let tries: &[u8] = if matches!(gop(v)?.0, GOp::IShl | GOp::IAnd) {
+            &[0]
+        } else {
+            &PREF
+        };
         if !tries.iter().any(|&r| take(&mut reg, v, r)) {
-            return Err(refuse(format!("v{v}: out of registers (t, R1-R8 all live; no spill code is known)")));
+            return Err(refuse(format!(
+                "v{v}: out of registers (t, R1-R8 all live; no spill code is known)"
+            )));
         }
     }
     // emit with spacers
@@ -179,7 +226,10 @@ pub fn compile(f: &Func, outputs: &[(u32, u8)]) -> Result<Program, Error> {
             .iter()
             .filter(|f| f.stage == Stage::Kernel && f.op == o)
             .filter(|f| matches!(f.dst, Dst::Reg(m) if (m >> d) & 1 == 1))
-            .filter(|f| f.slots[0].is_some_and(|s| (s.regs >> a) & 1 == 1) && f.slots[1].is_some_and(|s| (s.regs >> b) & 1 == 1))
+            .filter(|f| {
+                f.slots[0].is_some_and(|s| (s.regs >> a) & 1 == 1)
+                    && f.slots[1].is_some_and(|s| (s.regs >> b) & 1 == 1)
+            })
             .collect();
         rows.sort_by_key(|f| std::cmp::Reverse(f.proof));
         rows.first().copied()
@@ -194,18 +244,30 @@ pub fn compile(f: &Func, outputs: &[(u32, u8)]) -> Result<Program, Error> {
             std::mem::swap(&mut ra, &mut rb);
             form = form_for(o, d, ra, rb);
             if form.is_some() {
-                p.notes.push(format!("v{v}: operands swapped so the first source fits its 3-bit field (exact)"));
+                p.notes.push(format!(
+                    "v{v}: operands swapped so the first source fits its 3-bit field (exact)"
+                ));
             }
         }
         let form = form.ok_or_else(|| refuse(format!("v{v}: {o:?} r{d} = r{ra}, r{rb}: no proven form (first source field holds t, R1-R7)")))?;
         if last_dst.is_some_and(|w| w == ra || w == rb) {
             // a spacer: sub into a register free at this point, reading registers the previous group did not write
-            let free = |r: u8| !reg.iter().any(|(w, &rr)| rr == r && iv[w].0 <= i as i64 - 1 && iv[w].1 >= i as i64);
-            let sd = PREF.iter().copied().find(|&r| free(r) && Some(r) != last_dst).ok_or_else(|| refuse("no free register for a spacer group"))?;
+            let free = |r: u8| {
+                !reg.iter()
+                    .any(|(w, &rr)| rr == r && iv[w].0 <= i as i64 - 1 && iv[w].1 >= i as i64)
+            };
+            let sd = PREF
+                .iter()
+                .copied()
+                .find(|&r| free(r) && Some(r) != last_dst)
+                .ok_or_else(|| refuse("no free register for a spacer group"))?;
             let ss = (1..=7u8).find(|&r| Some(r) != last_dst && r != sd).unwrap();
             let sf = form_for(GOp::ISub, sd, ss, ss).unwrap();
             p.groups.push(emit(sf, [Some(ss), Some(ss), None], sd)?);
-            p.notes.push(format!("spacer sub r{sd} before v{v}: it reads r{} written by the group before", last_dst.unwrap()));
+            p.notes.push(format!(
+                "spacer sub r{sd} before v{v}: it reads r{} written by the group before",
+                last_dst.unwrap()
+            ));
         }
         p.groups.push(emit(form, [Some(ra), Some(rb), None], d)?);
         last_dst = Some(d);

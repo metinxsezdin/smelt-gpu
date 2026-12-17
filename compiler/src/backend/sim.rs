@@ -34,9 +34,14 @@ pub struct State {
 }
 
 fn src(f: &Form, i: usize, r: Option<u8>, s: &State) -> Result<u32, String> {
-    let Some(Slot { kind, .. }) = f.slots[i] else { return Ok(0) };
+    let Some(Slot { kind, .. }) = f.slots[i] else {
+        return Ok(0);
+    };
     let r = r.map(|x| x as usize);
-    let rd = |v: &Vec<u32>, what: &str| r.and_then(|r| v.get(r).copied()).ok_or_else(|| format!("{}: {what} register {r:?} not set", f.id));
+    let rd = |v: &Vec<u32>, what: &str| {
+        r.and_then(|r| v.get(r).copied())
+            .ok_or_else(|| format!("{}: {what} register {r:?} not set", f.id))
+    };
     match kind {
         Kind::Table(b) => Ok(b),
         Kind::Shared => rd(&s.sh, "shared"),
@@ -111,7 +116,8 @@ pub fn run(stage: Stage, words: &[u32], s: &mut State) -> Result<Vec<&'static st
         if s.ended {
             return Err("group after the end word".into());
         }
-        let (f, r, d) = decode(stage, &g).ok_or_else(|| format!("group {:08x?} is not a catalogue form", g))?;
+        let (f, r, d) =
+            decode(stage, &g).ok_or_else(|| format!("group {:08x?} is not a catalogue form", g))?;
         exec(f, r, d, s)?;
         ids.push(f.id.as_str());
     }

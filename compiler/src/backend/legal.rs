@@ -42,9 +42,25 @@ pub fn split_is_exact(k: u32) -> bool {
 fn fits(s: &Option<Slot>, o: Option<Opd>, temp_reg: Option<u8>) -> Option<Option<u8>> {
     match (s, o) {
         (None, None) => Some(None),
-        (Some(Slot { kind: Kind::Table(b), .. }), Some(Opd::K(k))) if *b == k => Some(None),
-        (Some(Slot { kind, regs }), Some(Opd::Reg(k, r))) if kind == &k && r < 64 && (regs >> r) & 1 == 1 => Some(Some(r)),
-        (Some(Slot { kind: Kind::Temp, regs }), Some(Opd::V(_))) => {
+        (
+            Some(Slot {
+                kind: Kind::Table(b),
+                ..
+            }),
+            Some(Opd::K(k)),
+        ) if *b == k => Some(None),
+        (Some(Slot { kind, regs }), Some(Opd::Reg(k, r)))
+            if kind == &k && r < 64 && (regs >> r) & 1 == 1 =>
+        {
+            Some(Some(r))
+        }
+        (
+            Some(Slot {
+                kind: Kind::Temp,
+                regs,
+            }),
+            Some(Opd::V(_)),
+        ) => {
             let r = temp_reg.unwrap_or(regs.trailing_zeros() as u8);
             ((regs >> r) & 1 == 1).then_some(Some(r))
         }
@@ -67,13 +83,19 @@ pub fn pick(stage: Stage, op: Op, srcs: &[(Opd, bool)], dst: Dst) -> Option<Pick
     let mut places: Vec<[Option<usize>; 3]> = vec![];
     match (op, srcs.len()) {
         (Op::FMul, 2) => places.extend([[Some(0), Some(1), None], [Some(1), Some(0), None]]),
-        (Op::FAdd | Op::FMin | Op::FMax, 2) => places.extend([[Some(0), None, Some(1)], [Some(1), None, Some(0)]]),
+        (Op::FAdd | Op::FMin | Op::FMax, 2) => {
+            places.extend([[Some(0), None, Some(1)], [Some(1), None, Some(0)]])
+        }
         (Op::FFma, 3) => places.extend([[Some(0), Some(1), Some(2)], [Some(1), Some(0), Some(2)]]),
         (Op::FMov, 1) => places.push([None, None, Some(0)]),
         _ => return None,
     }
     let mut best: Option<(Pick, (bool, Proof))> = None;
-    for f in catalogue().iter().filter(|f| f.stage == stage && f.op == op && std::mem::discriminant(&f.dst) == std::mem::discriminant(&dst)) {
+    for f in catalogue().iter().filter(|f| {
+        f.stage == stage
+            && f.op == op
+            && std::mem::discriminant(&f.dst) == std::mem::discriminant(&dst)
+    }) {
         for p in &places {
             // negates: on A / C as the row has them; a negated factor of mul or of fma's B has no row
             let neg = |i: Option<usize>| i.map_or(false, |i| srcs[i].1);
@@ -84,7 +106,11 @@ pub fn pick(stage: Stage, op: Op, srcs: &[(Opd, bool)], dst: Dst) -> Option<Pick
                 continue;
             }
             let o = |i: Option<usize>| i.map(|i| srcs[i].0);
-            let (Some(a), Some(b), Some(c)) = (fits(&f.slots[0], o(p[0]), None), fits(&f.slots[1], o(p[1]), None), fits(&f.slots[2], o(p[2]), None)) else {
+            let (Some(a), Some(b), Some(c)) = (
+                fits(&f.slots[0], o(p[0]), None),
+                fits(&f.slots[1], o(p[1]), None),
+                fits(&f.slots[2], o(p[2]), None),
+            ) else {
                 continue;
             };
             let regs = [a, b, c];

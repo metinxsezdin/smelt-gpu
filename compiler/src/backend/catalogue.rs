@@ -107,7 +107,13 @@ pub enum Enc {
     /// Fixed words.
     Fixed(&'static [u32]),
     /// A one-group template with register fields (bit lists per slot A, B, C and the destination).
-    Template { words: Vec<u32>, a: &'static [u32], b: &'static [u32], c: &'static [u32], dst: &'static [u32] },
+    Template {
+        words: Vec<u32>,
+        a: &'static [u32],
+        b: &'static [u32],
+        c: &'static [u32],
+        dst: &'static [u32],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -147,13 +153,13 @@ const SH17: u64 = mask(1, 7);
 /// Hardware-table constants of the fragment float group: (f32 bits, index, class, seen in B, seen in C)
 /// [fit, f09 f11 b04-b11 b14 b15 b18-b21]. Class selects marker bits whose meaning is UNKNOWN.
 pub const FRAG_K: [(u32, u32, u8, bool, bool); 7] = [
-    (0x4000_0000, 0, b'a', true, false),  // 2.0
-    (0x3f80_0000, 1, b'n', false, true),  // 1.0
-    (0x3f00_0000, 2, b'a', true, true),   // 0.5
-    (0x3e80_0000, 6, b'b', true, true),   // 0.25
-    (0x3e99_999a, 8, b'a', true, true),   // 0.3
-    (0x3e00_0000, 9, b'g', false, true),  // 0.125
-    (0x3f40_0000, 13, b'g', true, true),  // 0.75
+    (0x4000_0000, 0, b'a', true, false), // 2.0
+    (0x3f80_0000, 1, b'n', false, true), // 1.0
+    (0x3f00_0000, 2, b'a', true, true),  // 0.5
+    (0x3e80_0000, 6, b'b', true, true),  // 0.25
+    (0x3e99_999a, 8, b'a', true, true),  // 0.3
+    (0x3e00_0000, 9, b'g', false, true), // 0.125
+    (0x3f40_0000, 13, b'g', true, true), // 0.75
 ];
 
 fn frag_markers(class: u8, in_b: bool) -> (&'static [u32], &'static [u32]) {
@@ -187,8 +193,13 @@ pub const K_SHL_B: [u32; 4] = [13, 17, 34, 29];
 pub const K_T: [u32; 0] = [];
 
 pub fn hex_words(h: &str) -> Vec<u32> {
-    let b: Vec<u8> = (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect();
-    b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    let b: Vec<u8> = (0..h.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+        .collect();
+    b.chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
 }
 
 pub fn setb(w: &mut [u32], bit: u32, v: bool) {
@@ -196,7 +207,8 @@ pub fn setb(w: &mut [u32], bit: u32, v: bool) {
     w[i] = w[i] & !(1 << k) | (v as u32) << k;
 }
 pub fn getb(w: &[u32], bit: u32) -> u32 {
-    w.get((bit / 32) as usize).map_or(0, |x| (x >> (bit % 32)) & 1)
+    w.get((bit / 32) as usize)
+        .map_or(0, |x| (x >> (bit % 32)) & 1)
 }
 pub fn put(w: &mut [u32], bits: &[u32], v: u32) -> bool {
     if bits.len() < 32 && v >> bits.len() != 0 {
@@ -223,45 +235,182 @@ fn frag_rows(v: &mut Vec<Form>) {
     let kc: Vec<Kind> = FRAG_K.iter().filter(|k| k.4).map(|k| Table(k.0)).collect();
     let bytes = Dst::Byte(mask(0, 3));
     let mut push = |op, b: Option<Kind>, c: Option<Kind>, na, nc, dst, proof, src| {
-        let mk = |k: Option<Kind>| k.map(|k| Slot { kind: k, regs: if matches!(k, Shared) { SH17 } else if k == Temp { 1 } else { 0 } });
-        let id = format!("frag.{op:?}.{}{}{}{}.{}", kn(b), kn(c), if na { ".-A" } else { "" }, if nc { ".-C" } else { "" }, dn(dst));
-        v.push(Form { id, stage: Stage::Fragment, op, slots: [sh(SH17), mk(b), mk(c)], neg_a: na, neg_c: nc, abs: false, dst, proof, src, enc: Enc::FragFloat });
+        let mk = |k: Option<Kind>| {
+            k.map(|k| Slot {
+                kind: k,
+                regs: if matches!(k, Shared) {
+                    SH17
+                } else if k == Temp {
+                    1
+                } else {
+                    0
+                },
+            })
+        };
+        let id = format!(
+            "frag.{op:?}.{}{}{}{}.{}",
+            kn(b),
+            kn(c),
+            if na { ".-A" } else { "" },
+            if nc { ".-C" } else { "" },
+            dn(dst)
+        );
+        v.push(Form {
+            id,
+            stage: Stage::Fragment,
+            op,
+            slots: [sh(SH17), mk(b), mk(c)],
+            neg_a: na,
+            neg_c: nc,
+            abs: false,
+            dst,
+            proof,
+            src,
+            enc: Enc::FragFloat,
+        });
     };
     let fit = "ISA-FRAG-NOTES 3.3: field model fit 95/95 groups (f00-f11, b00-b23); whole programs 30/31 identical";
     // mul: B register or table constant
     for b in std::iter::once(Shared).chain(kb.iter().copied()) {
-        let p = if b == Table(0x3f00_0000) { Proof::Gpu } else { Proof::Fit };
-        push(Op::FMul, Some(b), None, false, false, bytes, p, if p == Proof::Gpu { "x*0.5 into bytes 0/1 ran (p6, f09 words); cc1-cc4 isel runs" } else { fit });
+        let p = if b == Table(0x3f00_0000) {
+            Proof::Gpu
+        } else {
+            Proof::Fit
+        };
+        push(
+            Op::FMul,
+            Some(b),
+            None,
+            false,
+            false,
+            bytes,
+            p,
+            if p == Proof::Gpu {
+                "x*0.5 into bytes 0/1 ran (p6, f09 words); cc1-cc4 isel runs"
+            } else {
+                fit
+            },
+        );
     }
     // add / min / max: C register or constant; add with any negate (sub)
     for c in std::iter::once(Shared).chain(kc.iter().copied()) {
         for (na, nc) in [(false, false), (true, false), (false, true)] {
             push(Op::FAdd, None, Some(c), na, nc, bytes, Proof::Fit, fit);
         }
-        push(Op::FMin, None, Some(c), false, false, bytes, Proof::Fit, fit);
-        push(Op::FMax, None, Some(c), false, false, bytes, Proof::Fit, fit);
+        push(
+            Op::FMin,
+            None,
+            Some(c),
+            false,
+            false,
+            bytes,
+            Proof::Fit,
+            fit,
+        );
+        push(
+            Op::FMax,
+            None,
+            Some(c),
+            false,
+            false,
+            bytes,
+            Proof::Fit,
+            fit,
+        );
     }
     // fma: B register with C register/constant; B and C constants (with negate C, b20)
     for c in std::iter::once(Shared).chain(kc.iter().copied()) {
-        push(Op::FFma, Some(Shared), Some(c), false, false, bytes, Proof::Fit, fit);
+        push(
+            Op::FFma,
+            Some(Shared),
+            Some(c),
+            false,
+            false,
+            bytes,
+            Proof::Fit,
+            fit,
+        );
     }
     for b in &kb {
         for c in &kc {
             for nc in [false, true] {
-                push(Op::FFma, Some(*b), Some(*c), false, nc, bytes, Proof::Fit, fit);
+                push(
+                    Op::FFma,
+                    Some(*b),
+                    Some(*c),
+                    false,
+                    nc,
+                    bytes,
+                    Proof::Fit,
+                    fit,
+                );
             }
         }
     }
     // the f32 temporary (ISA-FRAG-NOTES 3.5): fit 7/7 (b01, b22), held out 9/9 (b21, f04 G1)
     let t = "ISA-FRAG-NOTES 3.5: temp groups fit 7/7 (b01, b22), held out 9/9 (b21 all 8 groups, f04 G1)";
-    push(Op::FMul, Some(Shared), None, false, false, Dst::Temp(1), Proof::HeldOut, t);
-    push(Op::FFma, Some(Shared), Some(Temp), false, false, Dst::Temp(1), Proof::Fit, t);
-    push(Op::FFma, Some(Shared), Some(Temp), false, false, bytes, Proof::Fit, t);
+    push(
+        Op::FMul,
+        Some(Shared),
+        None,
+        false,
+        false,
+        Dst::Temp(1),
+        Proof::HeldOut,
+        t,
+    );
+    push(
+        Op::FFma,
+        Some(Shared),
+        Some(Temp),
+        false,
+        false,
+        Dst::Temp(1),
+        Proof::Fit,
+        t,
+    );
+    push(
+        Op::FFma,
+        Some(Shared),
+        Some(Temp),
+        false,
+        false,
+        bytes,
+        Proof::Fit,
+        t,
+    );
     for c in &kc {
-        push(Op::FAdd, None, Some(*c), false, true, Dst::Temp(1), Proof::Fit, t);
+        push(
+            Op::FAdd,
+            None,
+            Some(*c),
+            false,
+            true,
+            Dst::Temp(1),
+            Proof::Fit,
+            t,
+        );
     }
-    push(Op::FMul, Some(Shared), None, false, false, Dst::ByteKeep(mask(0, 3)), Proof::Fit, t);
-    push(Op::FFma, Some(Shared), Some(Temp), false, false, Dst::ByteKeep(mask(0, 3)), Proof::Fit, t);
+    push(
+        Op::FMul,
+        Some(Shared),
+        None,
+        false,
+        false,
+        Dst::ByteKeep(mask(0, 3)),
+        Proof::Fit,
+        t,
+    );
+    push(
+        Op::FFma,
+        Some(Shared),
+        Some(Temp),
+        false,
+        false,
+        Dst::ByteKeep(mask(0, 3)),
+        Proof::Fit,
+        t,
+    );
     // moves
     v.push(Form {
         id: "frag.FMov.sh".into(),
@@ -289,9 +438,30 @@ fn frag_rows(v: &mut Vec<Form>) {
         src,
         enc: Enc::FragMovT { half, abs },
     };
-    v.push(mv("frag.FMov.T.abs", slot(Temp, 1), None, true, Proof::HeldOut, "b21 G1/G3/G5/G7 held out (abs = word 2 bit 70)"));
-    v.push(mv("frag.FMov.half.lo", slot(Temp, 1 << 0), Some(false), false, Proof::HeldOut, "b01 G3 fit, f04 G1 held out"));
-    v.push(mv("frag.FMov.half.hi", slot(Temp, 1 << 1), Some(true), false, Proof::Fit, "bit 79 from b01 G2 only"));
+    v.push(mv(
+        "frag.FMov.T.abs",
+        slot(Temp, 1),
+        None,
+        true,
+        Proof::HeldOut,
+        "b21 G1/G3/G5/G7 held out (abs = word 2 bit 70)",
+    ));
+    v.push(mv(
+        "frag.FMov.half.lo",
+        slot(Temp, 1 << 0),
+        Some(false),
+        false,
+        Proof::HeldOut,
+        "b01 G3 fit, f04 G1 held out",
+    ));
+    v.push(mv(
+        "frag.FMov.half.hi",
+        slot(Temp, 1 << 1),
+        Some(true),
+        false,
+        Proof::Fit,
+        "bit 79 from b01 G2 only",
+    ));
     let fixed = |id: &str, op, w: &'static [u32], src| Form {
         id: id.into(),
         stage: Stage::Fragment,
@@ -305,8 +475,18 @@ fn frag_rows(v: &mut Vec<Form>) {
         src,
         enc: Enc::Fixed(w),
     };
-    v.push(fixed("frag.G4", Op::FragPack, &[0x3114_0080, 0x0180_2000, 0x0408_0890, 0x8020_0000], "G4 after four one-byte groups: ran unchanged in every rawtri run; fields UNKNOWN"));
-    v.push(fixed("frag.end", Op::FragEnd, &[0x8000_0b1c], "lone end word: every rawtri run"));
+    v.push(fixed(
+        "frag.G4",
+        Op::FragPack,
+        &[0x3114_0080, 0x0180_2000, 0x0408_0890, 0x8020_0000],
+        "G4 after four one-byte groups: ran unchanged in every rawtri run; fields UNKNOWN",
+    ));
+    v.push(fixed(
+        "frag.end",
+        Op::FragEnd,
+        &[0x8000_0b1c],
+        "lone end word: every rawtri run",
+    ));
 }
 
 fn kn(k: Option<Kind>) -> String {
@@ -341,21 +521,146 @@ fn vertex_rows(v: &mut Vec<Form>) {
     let blind = "cap13: I1 fit; blind 1/1 byte for byte (TARGET4 8.2)";
     let fit = "cap13 I1 template, one fit run; register fields F1 (fit 48/48, blind 12/12 in M1)";
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(&str, Op, [Option<Slot>; 3], bool, bool, &[u32], Proof, &'static str)> = vec![
-        ("i11_add_RK", Op::FAdd, [k(0.5), None, rc], false, false, &[0x1688be2f, 0x80400800], Proof::Fit, fit),
-        ("i08_add_RR", Op::FAdd, [ra, None, rc], false, false, &[0x04b02e2f, 0x80400800], Proof::Fit, fit),
-        ("i21_fma_RKS", Op::FFma, [k(0.5), rb, sc], false, false, &[0x14c89e2b, 0x80400001], Proof::Fit, fit),
-        ("i27_fma_RRK", Op::FFma, [ra, rb, k(0.125)], false, false, &[0x00805e6f, 0x00400029, 0x80008400], Proof::Fit, fit),
-        ("i23_fma_RRS", Op::FFma, [ra, rb, sc], false, false, &[0x04d01e6b, 0x80400040], Proof::Blind, blind),
-        ("i26_fma_SRK", Op::FFma, [sa, rb, k(0.25)], false, false, &[0x06e0062f, 0x80480048], Proof::Fit, fit),
-        ("i17_fma_RSS", Op::FFma, [sa, rb, sc], false, false, &[0x04d8162b, 0x80400040], Proof::Blind,
-         "cap13: register steps 6/6 held out, blind xi06 1/1 (TARGET4 8.2)"),
-        ("i03_mul_RK", Op::FMul, [k(2.0), rb, None], false, false, &[0x14888eaf, 0x80400048], Proof::Fit, fit),
-        ("i06_mul_RS", Op::FMul, [sa, rb, None], false, false, &[0x048016af, 0x80400048], Proof::Blind, blind),
-        ("i33_nfma_SRR", Op::FFma, [sa, rb, rc], true, false, &[0x04a0462f, 0x80408040], Proof::Fit, fit),
-        ("i31_sub_RK", Op::FAdd, [k(0.5), None, rc], true, false, &[0x14a8fe2f, 0x80408800], Proof::Fit, fit),
-        ("i28_sub_RR", Op::FAdd, [ra, None, rc], false, true, &[0x04b03e2f, 0x80500800], Proof::Fit, fit),
-        ("i30_sub_SR", Op::FAdd, [sa, None, rc], false, true, &[0x06a0362f, 0x80500800], Proof::Fit, fit),
+    let rows: Vec<(
+        &str,
+        Op,
+        [Option<Slot>; 3],
+        bool,
+        bool,
+        &[u32],
+        Proof,
+        &'static str,
+    )> = vec![
+        (
+            "i11_add_RK",
+            Op::FAdd,
+            [k(0.5), None, rc],
+            false,
+            false,
+            &[0x1688be2f, 0x80400800],
+            Proof::Fit,
+            fit,
+        ),
+        (
+            "i08_add_RR",
+            Op::FAdd,
+            [ra, None, rc],
+            false,
+            false,
+            &[0x04b02e2f, 0x80400800],
+            Proof::Fit,
+            fit,
+        ),
+        (
+            "i21_fma_RKS",
+            Op::FFma,
+            [k(0.5), rb, sc],
+            false,
+            false,
+            &[0x14c89e2b, 0x80400001],
+            Proof::Fit,
+            fit,
+        ),
+        (
+            "i27_fma_RRK",
+            Op::FFma,
+            [ra, rb, k(0.125)],
+            false,
+            false,
+            &[0x00805e6f, 0x00400029, 0x80008400],
+            Proof::Fit,
+            fit,
+        ),
+        (
+            "i23_fma_RRS",
+            Op::FFma,
+            [ra, rb, sc],
+            false,
+            false,
+            &[0x04d01e6b, 0x80400040],
+            Proof::Blind,
+            blind,
+        ),
+        (
+            "i26_fma_SRK",
+            Op::FFma,
+            [sa, rb, k(0.25)],
+            false,
+            false,
+            &[0x06e0062f, 0x80480048],
+            Proof::Fit,
+            fit,
+        ),
+        (
+            "i17_fma_RSS",
+            Op::FFma,
+            [sa, rb, sc],
+            false,
+            false,
+            &[0x04d8162b, 0x80400040],
+            Proof::Blind,
+            "cap13: register steps 6/6 held out, blind xi06 1/1 (TARGET4 8.2)",
+        ),
+        (
+            "i03_mul_RK",
+            Op::FMul,
+            [k(2.0), rb, None],
+            false,
+            false,
+            &[0x14888eaf, 0x80400048],
+            Proof::Fit,
+            fit,
+        ),
+        (
+            "i06_mul_RS",
+            Op::FMul,
+            [sa, rb, None],
+            false,
+            false,
+            &[0x048016af, 0x80400048],
+            Proof::Blind,
+            blind,
+        ),
+        (
+            "i33_nfma_SRR",
+            Op::FFma,
+            [sa, rb, rc],
+            true,
+            false,
+            &[0x04a0462f, 0x80408040],
+            Proof::Fit,
+            fit,
+        ),
+        (
+            "i31_sub_RK",
+            Op::FAdd,
+            [k(0.5), None, rc],
+            true,
+            false,
+            &[0x14a8fe2f, 0x80408800],
+            Proof::Fit,
+            fit,
+        ),
+        (
+            "i28_sub_RR",
+            Op::FAdd,
+            [ra, None, rc],
+            false,
+            true,
+            &[0x04b03e2f, 0x80500800],
+            Proof::Fit,
+            fit,
+        ),
+        (
+            "i30_sub_SR",
+            Op::FAdd,
+            [sa, None, rc],
+            false,
+            true,
+            &[0x06a0362f, 0x80500800],
+            Proof::Fit,
+            fit,
+        ),
     ];
     for (id, op, slots, na, nc, w, proof, src) in rows {
         let mut words = w.to_vec();
@@ -369,9 +674,21 @@ fn vertex_rows(v: &mut Vec<Form>) {
         if slots[2].is_some_and(|s| !matches!(s.kind, Table(_))) {
             put(&mut words, &V_C, 0);
         }
-        let fa: &'static [u32] = if slots[0].is_some_and(|s| !matches!(s.kind, Table(_))) { &V_A } else { &[] };
-        let fb: &'static [u32] = if slots[1].is_some_and(|s| !matches!(s.kind, Table(_))) { &V_B } else { &[] };
-        let fc: &'static [u32] = if slots[2].is_some_and(|s| !matches!(s.kind, Table(_))) { &V_C } else { &[] };
+        let fa: &'static [u32] = if slots[0].is_some_and(|s| !matches!(s.kind, Table(_))) {
+            &V_A
+        } else {
+            &[]
+        };
+        let fb: &'static [u32] = if slots[1].is_some_and(|s| !matches!(s.kind, Table(_))) {
+            &V_B
+        } else {
+            &[]
+        };
+        let fc: &'static [u32] = if slots[2].is_some_and(|s| !matches!(s.kind, Table(_))) {
+            &V_C
+        } else {
+            &[]
+        };
         v.push(Form {
             id: format!("vert.{id}"),
             stage: Stage::Vertex,
@@ -384,7 +701,13 @@ fn vertex_rows(v: &mut Vec<Form>) {
             dst: Dst::Temp(mask(0, 1)),
             proof,
             src,
-            enc: Enc::Template { words, a: fa, b: fb, c: fc, dst: &V_T },
+            enc: Enc::Template {
+                words,
+                a: fa,
+                b: fb,
+                c: fc,
+                dst: &V_T,
+            },
         });
     }
 }
@@ -433,7 +756,10 @@ fn kernel_rows(v: &mut Vec<Form>) {
         }
     }
     // shl / and: result in t only (dis.py templates; own runs, ISA-NOTES table)
-    for (op, h) in [(Op::IShl, "783000490510b2a5"), (Op::IAnd, "783000000418b6a5")] {
+    for (op, h) in [
+        (Op::IShl, "783000490510b2a5"),
+        (Op::IAnd, "783000000418b6a5"),
+    ] {
         let mut words = hex_words(h);
         put(&mut words, &K_SHL_A, 0);
         put(&mut words, &K_SHL_B, 0);
@@ -448,7 +774,13 @@ fn kernel_rows(v: &mut Vec<Form>) {
             dst: Dst::Reg(1),
             proof: Proof::Gpu,
             src: "ISA-NOTES table: t = Ra op Rb, own runs (56 / 50 programs)",
-            enc: Enc::Template { words, a: &K_SHL_A, b: &K_SHL_B, c: &[], dst: &K_T },
+            enc: Enc::Template {
+                words,
+                a: &K_SHL_A,
+                b: &K_SHL_B,
+                c: &[],
+                dst: &K_T,
+            },
         });
     }
 }
@@ -479,7 +811,13 @@ fn allowed(m: u64, r: u8) -> bool {
 pub fn encode(f: &Form, r: Regs, d: u8) -> Option<Vec<u32>> {
     for (s, x) in f.slots.iter().zip(r) {
         match (s, x) {
-            (Some(Slot { kind: Kind::Table(_), .. }), _) => {}
+            (
+                Some(Slot {
+                    kind: Kind::Table(_),
+                    ..
+                }),
+                _,
+            ) => {}
             (Some(s), Some(x)) if allowed(s.regs, x) => {}
             (None, None) => {}
             _ => return None,
@@ -494,7 +832,13 @@ pub fn encode(f: &Form, r: Regs, d: u8) -> Option<Vec<u32>> {
     }
     match &f.enc {
         Enc::Fixed(w) => Some(w.to_vec()),
-        Enc::Template { words, a, b, c, dst } => {
+        Enc::Template {
+            words,
+            a,
+            b,
+            c,
+            dst,
+        } => {
             let mut w = words.clone();
             for (bits, x) in [(a, r[0]), (b, r[1]), (c, r[2])] {
                 if !bits.is_empty() && !put(&mut w, bits, x? as u32) {
@@ -507,7 +851,12 @@ pub fn encode(f: &Form, r: Regs, d: u8) -> Option<Vec<u32>> {
             Some(w)
         }
         Enc::FragCvt => {
-            let t = ["238f060400084080", "238f06040008400000050080", "038e020400084080", "038e82040008400000050080"];
+            let t = [
+                "238f060400084080",
+                "238f06040008400000050080",
+                "038e020400084080",
+                "038e82040008400000050080",
+            ];
             let mut w = hex_words(t[d as usize]);
             put(&mut w, &F_C, r[2]? as u32);
             Some(w)
@@ -647,9 +996,18 @@ pub fn decode(stage: Stage, words: &[u32]) -> Option<(&'static Form, Regs, u8)> 
         let mut r: Regs = [None; 3];
         for i in 0..3 {
             r[i] = match f.slots[i] {
-                None | Some(Slot { kind: Kind::Table(_), .. }) => None,
+                None
+                | Some(Slot {
+                    kind: Kind::Table(_),
+                    ..
+                }) => None,
                 // a temp slot without a field (fragment): its one register is fixed by the form
-                Some(Slot { kind: Kind::Temp, regs }) if fields[i].is_empty() || f.enc == Enc::FragFloat => Some(regs.trailing_zeros() as u8),
+                Some(Slot {
+                    kind: Kind::Temp,
+                    regs,
+                }) if fields[i].is_empty() || f.enc == Enc::FragFloat => {
+                    Some(regs.trailing_zeros() as u8)
+                }
                 Some(_) => Some(get(words, fields[i]) as u8),
             };
         }
