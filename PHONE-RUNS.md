@@ -252,3 +252,6 @@ metal2vulkan SPIR-V of fixed_vert_lph_spc + fixed_frag_lph_cph (18,189-bind blen
 BGRA8/RGBA16F textures at 8/16/32, c0 loadOp LOAD vs CLEAR at 32x32/64x48/780x1740, blend on the first draw, R32F mask R
 with/without additive, BGRA8 erase + 2 factor pairs, premul over on RGBA16F. Generator pvr/sh/gencapst.py, captri19 (+rg8,
 blend 7 erase). Folder $PVRSP/capst (README.txt has the one-line run, pred.txt sha256 7052ee53...). runcap --list: 0 problems.
+
+## capst + vcompc (2026-12-18 02:38-02:41)
+capst 28 jobs (prepared 7cc669b): 18 exit 0 PASS (load vs clear incl. 780x1740, first-draw blend, R32F masks/additive, erase + 2 factor pairs, premul on RGBA16F). The 10 texture jobs were refused by captri19 (generator wrote check=1, the tool takes check=tex); rerun with check=tex: 10/10 exit 0. vcompc m2v_chol (vendor-compiled metal2vulkan compute kernel): PASS. iOS off, no reboot, PHONE-STOP re-armed. Outputs in $PVRSP/capst/out.run1 + out, vcomp/compute/cap/out.
