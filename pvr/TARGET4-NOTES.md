@@ -391,7 +391,7 @@ Durable folder for the scratch files named here: `B=/Users/ecemnurerdem/idroid-b
 
 **Ranked causes for "nothing drawn"**
 1. The vertex stage of the assembled vb job. The job has never drawn in any form: with vp_tex (sepA, vbtex2), with the
-   vendor wt program through phone_present (vb_32x32), and job_32x32 has never run. A target that stays untouched
+   vendor wt program it has not run at all: vb_32x32 (phone_present) also used vp_tex, and job_32x32 has never run. A target that stays untouched
    with no fault fits primitives that are culled or clipped, or zero vertices. Unique to sep/A among the four inputs:
    vp_tex (6 outputs, uv in slots 4-5, w23 = 3), the vertex fetch layout (stride 0x20, binding size 0x60) and the vb
    VDM words. hm_asm2 also fetches vertices and passes, so fetching as such works.
