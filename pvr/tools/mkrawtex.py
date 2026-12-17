@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Inputs for rawtex (pvr/rawtex.c) from a cap6-style linear-host texture capture (TEXTURE-NOTES 13).
 
-usage: mkrawtex.py CMDBASE VA_TA3D OUT      CMDBASE: dir with the linear tri.cmd of mkown (SP/mkown/lin)
+usage: mkrawtex.py CMDBASE VA_TA3D OUT      CMDBASE: fulllog .log of the same run (k02L), or mkown lin dir (old)
                                              VA_TA3D: vadump2 dump at the 130.10 kick (e.g. cap6/out/k02_linhost.va.ta3d)
        mkrawtex.py --sets OUT               writes OUT/*.set (our own words) and OUT/expect.txt
 Writes OUT/tri.cmd and OUT/tri_va.bin (vendor data: never commit). Every changed word is checked against its old value.
@@ -32,12 +32,27 @@ LINEAR = [(0xe000246000, 0x340c, 0x80004420, 0x80004400),   # USC 0x249400 +c: t
           (0xf040011000, 0x1c, 0x00020000, 0x00000000)]
 CMD3D = 0x78 + 0xf8 + 176
 
+def cmd_from_log(log):
+    """tri.cmd parts from a fulllog log (as mktri.py; first 130.13/130.10 packets), TDM part zero."""
+    want = [('PTR 130.13 +16 ', 0x78), ('PTR 130.13 +32 ', 0xf8), ('CMD 130.10 TA ', 176), ('CMD 130.10 3D ', 584)]; got = {}
+    for l in open(log):
+        for p, n in want:
+            if l.startswith(p) and p not in got: got[p] = bytes.fromhex(l.split()[-1])[:n]
+    if len(got) != 4: sys.exit('log lacks a command')
+    return bytearray(b''.join(got[p] for p, _ in want) + bytes(56))
+
 def build(base, va, out):
-    c = bytearray(open(os.path.join(base, 'tri.cmd'), 'rb').read())
-    for off in (0x54, 0x1d0, 0x1e8):
-        v = struct.unpack_from('<I', c, CMD3D + off)[0]
-        if v not in (0x1f070, 0x1f080, 0x1f090): sys.exit('3D +0x%x = %x: not the w3 form' % (off, v))
-        struct.pack_into('<I', c, CMD3D + off, v + 0x10)
+    """base: a .log of the same run (preferred: exact commands) or mkown lin's folder (old [inf] form)."""
+    if base.endswith('.log'):
+        c = cmd_from_log(base)
+        if struct.unpack_from('<I', c, CMD3D + 0xf8)[0] != 0xa55a2108: sys.exit('3D +0xf8 is not the compressed-target form')
+        struct.pack_into('<I', c, CMD3D + 0xf8, 0x001a2100)          # linear target (TARGET-NOTES 6.5)
+    else:
+        c = bytearray(open(os.path.join(base, 'tri.cmd'), 'rb').read())
+        for off in (0x54, 0x1d0, 0x1e8):
+            v = struct.unpack_from('<I', c, CMD3D + off)[0]
+            if v not in (0x1f070, 0x1f080, 0x1f090): sys.exit('3D +0x%x = %x: not the w3 form' % (off, v))
+            struct.pack_into('<I', c, CMD3D + off, v + 0x10)
     rs = recs(va); by = {r[0]: r for r in rs}
     for b, off, old, new in LINEAR: setw(by[b], off, old, new)
     by[0xec00000000][3][:] = bytes(len(by[0xec00000000][3]))   # FBC header: unused by a linear target (mkown lin)

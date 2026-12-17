@@ -47,7 +47,7 @@ _Static_assert(sizeof(struct pvr_cmd) == 32, "bridge header");
 #define CLEAR_WORD 0xff400000u
 #define TS_BASE 0xf000010000ull     // texture-state reservation (vendor 6.31)
 #define TS_SIZE 0x40000000ull
-static uint32_t expect = 0, tol; static int has_expect; static const char *set_file;
+static int slow; static uint32_t expect = 0, tol; static int has_expect; static const char *set_file;
 
 struct in_connect { uint32_t build_opts, ddk_build, ddk_version, flags; } P;
 struct out_connect { uint64_t bvnc; uint32_t err, caps; uint8_t arch; } P;
@@ -244,7 +244,7 @@ static int load_cmd(void) {
   FILE *f = fopen("tri.cmd", "rb"); if (!f) return fail("tri.cmd", (uint32_t)errno);
   size_t n = fread(&cmd, 1, sizeof cmd, f); int more = fgetc(f) != EOF; fclose(f);
   if (n != sizeof cmd || more) return fail("tri.cmd size", (uint32_t)n);
-  if (cmd.ta[4] != 0x00122100 || cmd.ta[6] != 0x00020d80 || cmd.ta[33] != 0x001f001f || cmd.d3[26] != 0x001f001f) return fail("tri.cmd is not the 32x32 baseline", cmd.ta[33]);
+  if (cmd.ta[4] != 0x00122100 || (cmd.ta[6] != 0x00020d80 && cmd.ta[6] != 0x00020e00) || cmd.ta[33] != 0x001f001f || cmd.d3[26] != 0x001f001f) return fail("tri.cmd is not the 32x32 baseline", cmd.ta[33]);
   if (cmd.d3[0xf8 / 4] != 0x001a2100) return fail("tri.cmd is not the linear target form (3D +0xf8)", cmd.d3[0xf8 / 4]);
   for (int i = 0; i < 14; i++) if (cmd.tdm[i]) return fail("tri.cmd has a copy command; rawtex makes no copy", (uint32_t)i);
   return 0;
@@ -427,9 +427,15 @@ static int do_render(void) {
     .size3d = sizeof cmd.d3, .n_upd3d = 1, .n_updta = 1, .job_ref = 1, .pr_off = 0x10, .pr_val = 1, .sizeta = sizeof cmd.ta, .kick3d = 1, .kickpr = 1, .kickta = 1};
   struct out_render o = {0, -1, -1};
   __sync_synchronize();
+  double t0 = now();
   if (br("RGXKICKTA3D2", 130, 10, &in, sizeof in, &o, sizeof o, 0)) return -1;
+  double t1 = now();
   int r = wait_fence("TA", o.fence_ta); if (!r) r = wait_fence("3D", o.fence_3d);
+  double t2 = now();
   if (r) return r;
+  // PHONE-RUNS "Changed rules": both fences within 5 ms after the kick call returned and 20 ms including the call.
+  printf("TIMING kick call %.0f us, fences done %.0f us after it, %.0f us in total\n", t1 - t0, t2 - t1, t2 - t0);
+  if (!dry && (t2 - t1 > 5000 || t2 - t0 > 20000)) { fprintf(stderr, "STOP: render slower than 5 ms after the kick or 20 ms in total\n"); slow = 1; }
   diag(o.fence_3d);
   return 0;
 }
@@ -482,5 +488,5 @@ int main(int argc, char **argv) {
   if (!r && stage >= 4) wrong = check_target();
   // No clean-up calls (see the top comment): closing the render node releases everything.
   if (fd >= 0) close(fd);
-  printf("%s\n", r ? "FAILED" : wrong ? "DONE, WRONG PICTURE" : "DONE"); return r || wrong ? 1 : 0;
+  printf("%s\n", r ? "FAILED" : slow ? "DONE, TOO SLOW (stop rule)" : wrong ? "DONE, WRONG PICTURE" : "DONE"); return r || wrong || slow ? 1 : 0;
 }

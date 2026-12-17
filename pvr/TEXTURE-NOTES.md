@@ -550,3 +550,54 @@ What a compiler can emit today for one sample: PDS DMAs the descriptor pair (ima
 and the coordinates to shared 6-7 (or DOUTI a varying); two convert moves `06228e0b 80400800` / `06a2ce1b 80400800`;
 the sample group `3010703e c2400068` verbatim, only with exactly that register layout (fields not decoded); all sampler
 and image settings go into the 0xf0... entries (12.2-12.3), none into the shader.
+
+### 13.6 Batch 9 and base captures run (2026-12-17 05:52-06:01, 49 vendor runs, no device stop)
+cap9base k02L, pmlin, pmlinL: all PASS as predicted. cap9: 46 runs; stopped once at s08_vswap (05:53, old wrong-picture rule),
+resumed from s09 under the changed rules (wrong picture = data). Pictures differing from the generator's `expect`: s08_vswap,
+s16_tex3, s17_rev, s19_frag. s08: **test error**, not the driver: the vertex shader writes v0 = (0.625, 0.375), so `v0.yx`
+= (0.375, 0.625) = texel (1,2) = ff4e5030, which is what the GPU gave; the generator's expect ff533050 assumed the
+opposite order. s16/s17 (tex2, no expect given) and s19 (check=tex, 8x8 full target) are check settings of the generator,
+not stops; their programs are dumped and used.
+
+**Blind score (rules of sampdec.py as committed in d2bf6fb, frozen; scored once): 11 of 12 right.** Wrong: s05_vary, the
+word `b388303e` was right but it sits in the per-pixel program, not the per-draw one predicted. Rule checks: 3-word form iff
+word 1 bit 31 clear fit 9/9, held 4/4, blind 5/5; second-sample bit 15 fit 9/9, held 3/4, blind 5/5; constant bits fit 8/9,
+held 4/4, blind 5/5. New sample words [meas]: .r `1010503e`, .rg `1010703e`, three textures `1450503e`/`0071a93e`/`3014d03e`
+(`c2400148`, third `c2408148`), textureLod(v) `3328303e 42400008 800c1100`, texelFetch(v) `3000213e ca400c08`, varying .x/.y
+swapped components `a388b03e` (s07). Register fields still not decoded.
+
+Blend tile-write words, one RGBA8 target, `bf=` colour src,dst / alpha src,dst / ops (Vulkan enums) [meas; fields not decoded]:
+| bf | words | bf | words |
+|---|---|---|---|
+| 1,7,1,7 (premult) | `f4b234aa` | 1,1,1,1 add | `94b234aa` |
+| 6,7,1,7 | `70b234aa 80010032` | 2,3,1,0 | `103234aa 800100b1` |
+| 1,0,1,0 (= no blend) | `800076aa` | 1,3,1,3 | `54b234aa 800100b0` |
+| 1,4,1,4 | `34b234aa 800104b0` | 1,5,1,5 | `541234aa 80010530` |
+| 1,6,1,6 | `f41234aa` | 1,8,1,8 | `14b234aa 80010530` |
+| 6,1,6,1 | `08b234aa 80010032` | 8,1,8,1 | `14b234aa 80010270` |
+| 4,1,4,1 | `14b234aa 80010073` | 10,1,10,1 | `1cb234aa 80010241` |
+| 1,7,1,1 | `b4b234aa` | 1,7,0,1 | `a4b234aa` |
+| 1,7,6,7 | `ecb234aa` | add/sub/rsub/min/max (1,1) | `94b234aa`, `14b234aa 80012830`, `..8001c030`, `..8001e830`, `..80310030` |
+Seen: ONE/ZERO compiles to the no-blend word; a second word appears when the pair is outside a one-word set
+(ONE or 1-SA as dst with ONE src, SA src); equation sits in the second word's bits 11-15 and 20-21 (sub 0x28, rsub 0xc0,
+min 0xe8, max bit 21). Factor codes: open (the second word mixes them).
+
+### 13.7 k02 tri.cmd corrected from k02L
+Against the k02L log the [inf] tri.cmd of 13.2 had the three PDS data pointers right (0x1f080/0x1f090/0x1f0a0) and **TA
++0x18 wrong: 0x20e00, not w3's 0x20d80** (pmlinL the same). mkrawtex.py now takes the commands from the run's own log
+(`mkrawtex.py k02L.log k02_linhost.va.ta3d OUT`), only 3D +0xf8 set to the linear form; rawtex accepts TA +0x18 0x20d80
+or 0x20e00. rawtex now also applies the changed timing rule (fences within 5 ms after the kick call returns and 20 ms in
+total, else STOP). Blended inputs: `mkrawtex.py pmlinL.log pmlin.va.ta3d SP/rawtex/pmrep` (per-pixel `f4b234aa`; image and
+sampler entries equal our builders: checkraw 0 bad). Dry loads: k02rep, own_img, own_clamp, pmrep, pm_own all load
+(60 ranges disjoint, sets applied).
+
+### 13.8 Own runs: not run (PHONE-STOP 06:01 by another agent, 58 ms fence)
+Final list, frozen expectations (hash over 0x800 words), lowest risk first; the helper is `SP/rawtex/ownrun.sh`:
+| # | Run | Expect | Risk |
+|---|---|---|---|
+| 1 | control rawtri on mkown/lin `--kick c3965a21 0 --nocopy` | fff157c5 | low (passed twice before) |
+| 2 | k02rep, `--expect ff4e5030` | 93333845 | medium: first 6.31/6.33 reservation of ours |
+| 3 | own_img.set | ff597050, b1d790c5 | low after 2 (only data words) |
+| 4 | own_clamp.set | ff5e5070, ff08d545 | low after 2 |
+| 5 | pmrep `--expect ff602010 --tol 1` | 51233bc5 if exact | medium: blended pipeline replay |
+| 6 | pm_own.set (texels A=0x40) `--expect ffb04020 --tol 1` | 9f40bdc5 (B 0xb0) / 12f97545 (0xaf) | low after 5 |
