@@ -243,8 +243,8 @@ pub struct FragDma {
 }
 
 /// Term word 1: the last 32-pixel block index per axis, (ceil(w/32)-1) << 18 | (ceil(h/32)-1).
-/// [meas 148/150 sized captures, 56 sizes 32x32..2400x1080 (capsz, capsz2, cap12, cap16, obw, present p2 0x00600036);
-/// the 2 misses are cap6 z06_100x7, whose name is not its target size]
+/// [meas 150/150 sized captures, 56 sizes 32x32..2400x1080 (capsz, capsz2, cap12, cap16, obw, present p2 0x00600036)]
+/// Not measured with a scissor on a target above 32x32 (a05_sc / a06_scsw are 32x32): layout_prog_opt refuses it.
 pub fn term_extent(w: u32, h: u32) -> u32 {
     (w.div_ceil(32) - 1) << 18 | (h.div_ceil(32) - 1)
 }
@@ -384,6 +384,8 @@ pub struct DrawOpts {
 pub fn layout_prog_opt(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Programs, progs: &[Option<DrawProg>],
     opts: &[DrawOpts]) -> DrawsOut {
     assert_eq!(draws.len(), ext.len());
+    assert!(!(draws.iter().any(|d| d.scissor.is_some()) && (p.width > 32 || p.height > 32)),
+        "refused: scissor on a target above 32x32 (term_extent unmeasured there; a05_sc/a06_scsw are 32x32)");
     let dflt = DrawOpts::default();
     let mut o = DrawsOut::default();
     let mut area: Vec<u32> = Vec::new();

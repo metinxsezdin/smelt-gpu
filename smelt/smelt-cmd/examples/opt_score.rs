@@ -3,7 +3,7 @@
 //! Operands read from each capture (programs' side, as draws::operands_from); everything else built and compared:
 //! VDM stream up to the term pointer, PDS area up to the pass blocks, push/colour/literal blocks, records, tail.
 //! Prints per capture `SCORE name right/total features` and each miss.
-use smelt_cmd::draws::{decode_pds_data, layout_prog_opt, vertex_header, Dma, DrawExt, DrawIn, DrawOpts, DrawProg, Pipe, Programs, Src, GEN, PDS, USC};
+use smelt_cmd::draws::{decode_pds_data, layout_prog_opt, vertex_header, Dma, DrawExt, DrawIn, DrawOpts, DrawProg, Pipe, Programs, Rect, Src, GEN, PDS, USC};
 use smelt_cmd::snap::Snapshot;
 use std::path::Path;
 
@@ -50,6 +50,14 @@ fn score(path: &Path) -> Result<(usize, usize, String, Vec<String>), String> {
     }
     let d = DrawIn { push: rd(consts, 7)?.try_into().unwrap(), colour: rd(consts + 0x20, 4)?.try_into().unwrap(), count: rd(rec, 1)?[0], first: rd(rec + 8, 1)?[0],
         index: None, scissor: None, viewport: None, vertex_offset: 0 };
+    // draw 0's scissor rect is stream words 8 and 9 (x | (x + w) << 16, y | (y + h) << 16); pass it when it is not
+    // the whole target [a05_sc, a06_scsw: 8x8 in a 32x32 target]
+    let rect = |a: u32, b: u32| Rect { x: a & 0xffff, y: b & 0xffff, w: (a >> 16) - (a & 0xffff), h: (b >> 16) - (b & 0xffff) };
+    let mut d = d;
+    let sc = rect(s[8], s[9]);
+    if (sc.x, sc.y, sc.w, sc.h) != (0, 0, p.width, p.height) {
+        d.scissor = Some(sc);
+    }
     let o = layout_prog_opt(&[d], &[DrawExt { pipe: 0, bindings: vec![], new_push: true }], &[pipe], &p, &[Some(prog)], &[opt]);
     let (mut right, mut total, mut bad) = (0, 0, Vec::new());
     let mut cmp = |what: String, got: &[u32], want: &[u32]| {
@@ -58,7 +66,10 @@ fn score(path: &Path) -> Result<(usize, usize, String, Vec<String>), String> {
             if g == w { right += 1 } else { bad.push(format!("{what}+{:#x} got {g:08x} want {w:08x}", 4 * i)) }
         }
     };
-    let n = o.stream.len() - 3;
+    // a05_sc / a06_scsw hold a second draw (stream word 32 = 0x08000000, a new block) after the scissored one: only
+    // the first draw's words are this one-draw case; the stream end of a one-draw layout is not compared there
+    let two = rd(STREAM + 0x80, 1)?[0] == 0x0800_0000;
+    let n = if two { 32 } else { o.stream.len() - 3 };
     cmp("stream".into(), &o.stream[..n], &rd(STREAM, n)?);
     for (a, ws) in &o.objects {
         if *a == o.term {
