@@ -170,3 +170,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   - Vendor captures, once each, all PASS: cap29 (f1_102x222_clr, l1_32_pre: loaded contents survive outside the triangle), capbl2 (pc1, pc2, pc3), vid2 (vid_k48, vid_uarm). A first call of vid2's script without its argument ran nothing; the coordinator's batch was restarted from there.
   - Own: hm_asm1 1024/1024, 5.0 ms; hm_asm2 1024/1024, 3.4 ms (every unreached vendor word zero, page-0 buffers kept).
   - Own: vb_32x32 FAIL: target untouched (0xdeadbeef in all 1024 pixels), kick 3.9 ms, 3D done 4.75 ms, no fault line, no hang, no reboot. Batch stopped, PHONE-STOP written, vb_780x1740 NOT run. No rerun without a cause and a new yes.
+- 2026-12-17 20:33:18-20:33:28, user's yes for these 4 (the same yes covers small vendor captures that become ready today while iOS is off; own submits still need their own yes). Uptime continuous 189794 -> 189804, iOS 0, battery 77 % charging.
+  - Vendor captures, once each, all PASS (992 ok, 0 bad, 32 edge): fin_wk, fin_vc, fin_a, fin_rgb. Pictures match the predictions hashed before the run (54b69be9). Phone folder removed, PHONE-STOP put back.
