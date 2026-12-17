@@ -102,7 +102,7 @@ pub struct VertexProgram {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     /// One row of `uniform mat4 * vec4 attribute`; `a[c]` = shared register multiplied by attribute component c (M1).
-    Mat { a: [u8; 4] },
+    Mat { a: [u8; 4], b0: u16 },
     /// A half attribute component moved to a varying: register, high half (rule H1).
     Half { reg: u8, high: bool },
 }
@@ -111,6 +111,9 @@ enum Kind {
 /// for c = 1..3]. Word 2 of the c = 2 group per row (W2) is measured, not explained.
 const M1_T: [&[u32]; 4] = [&[0x0404_07af, 0x8040_0048], &[0x0444_072b, 0x8040_0058], &[0x0404_072b, 0x0040_0059, 0], &[0x04c0_062b, 0x8040_0059]];
 const M1_W2: [u32; 4] = [0x8000_0402, 0x8000_0410, 0x8000_0420, 0x8000_0402];
+/// Word 2 of the c = 2 group by the row's output-group index n: [n % 3] [fit: m_uq, m_qu rows n = 4..7; b_mvp, p_pfirst,
+/// p_out2 rows 1-2 (cap15/cap18)]. For M1 it reproduces M1_W2.
+const W2_BY_N: [u32; 3] = [0x8000_0420, 0x8000_0402, 0x8000_0410];
 /// A field with the F1 weights (1, 2, 4, 8, 16).
 const A_BITS: [usize; 5] = [6, 12, 20, 19, 29];
 /// H1 convert-move of a half register to a temp: high half (odd component, temp 0) / low half (even, temp 1); C field
@@ -133,6 +136,8 @@ fn put_field(w: &mut [u32], bits: &[usize], v: u32) -> Result<(), Error> {
 
 /// First shared register for literals when the program has no push constants [meas: v00, v18, v22, o00-o22].
 pub const LITERAL_BASE: u8 = 2;
+/// First literal register next to a matrix-to-position (P1) uniform DMA [meas b_mvp, p_base, p_out2: moves read S18..].
+pub const P1_LITERAL_BASE: u8 = 18;
 pub const END: u32 = 0x8000_031c;
 
 fn unsup(s: impl Into<String>) -> Error {
@@ -327,10 +332,10 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
             return Err(unsup("matrix row of fewer than 4 terms (the affine first group, xb_maff, is not decoded)"));
         }
         let at = fetch.iter().find(|x| Some(x.location) == loc).ok_or_else(|| unsup("matrix attribute not in the layout"))?;
-        if at.ao != 4 || at.words != 4 {
-            return Err(unsup(format!("matrix operand attribute at R{}: only R4-R7 (a vec4 after a vec4 position) was captured (M1)", at.ao)));
+        if !(at.ao == 4 || at.ao == 0) || at.words != 4 {
+            return Err(unsup(format!("matrix operand attribute at R{}: only R0-R3 (P1) and R4-R7 (M1) were captured", at.ao)));
         }
-        Ok(Some(Kind::Mat { a: a.map(|x| x.unwrap()) }))
+        Ok(Some(Kind::Mat { a: a.map(|x| x.unwrap()), b0: at.ao }))
     };
     let mut kinds: Vec<Option<Kind>> = vec![];
     let mut covered = std::collections::BTreeSet::new();
@@ -394,6 +399,9 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     if LITERAL_BASE as usize + literals.len() > 32 {
         return Err(unsup(format!("{} literals: shared registers >= 32 not decoded", literals.len())));
     }
+    // P1 (matrix to position): the literals follow the 16-word matrix at S18 [meas b_mvp, p_base, p_out2]
+    let p1_pre = slot_val.first().map(|v| classify(*v, &mut uni)).transpose()?.flatten();
+    let lit_base = if matches!(p1_pre, Some(Kind::Mat { b0: 0, .. })) { P1_LITERAL_BASE } else { LITERAL_BASE };
     let mut slots = vec![];
     for v in &slot_val {
         if covered.contains(v) {
@@ -402,13 +410,15 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         }
         slots.push(match src_of(*v)? {
             Ok(s) => s,
-            Err(b) => Src::S(LITERAL_BASE + literals.iter().position(|x| *x == b).unwrap() as u8),
+            Err(b) => Src::S(lit_base + literals.iter().position(|x| *x == b).unwrap() as u8),
         });
     }
     // kinds are in slot order (position then varyings) only if the varying order was not changed; recompute by value
     let kind_of: Vec<Option<Kind>> = slot_val.iter().map(|v| classify(*v, &mut uni)).collect::<Result<_, _>>()?;
-    let words = if kind_of.iter().all(|k| k.is_none()) { program(&slots)? } else { program_alu(&slots, &kind_of)? };
-    if uni.is_some() && !literals.is_empty() {
+    let pos_first = matches!(stores.first(), Some((None, ..)));
+    let words = if kind_of.iter().all(|k| k.is_none()) { program(&slots)? } else { program_alu(&slots, &kind_of, pos_first)? };
+    let p1 = matches!(kind_of.first(), Some(Some(Kind::Mat { b0: 0, .. })));
+    if uni.is_some() && !literals.is_empty() && !p1 {
         return Err(unsup("literals next to a uniform buffer: the vendor moves them (v15-v17), not modelled"));
     }
     drop(kinds);
@@ -419,7 +429,7 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         slots,
         input_words: ao as u32,
         vdm_w23_inputs: (ao as u32).div_ceil(2),
-        literal_dma: (n > 0).then_some(0x9000_0000 | (LITERAL_BASE as u32) << 13 | n),
+        literal_dma: (n > 0).then_some(0x9000_0000 | (lit_base as u32) << 13 | n),
         literals,
         fetch,
         varyings,
@@ -427,13 +437,78 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     })
 }
 
+/// P1: `uniform mat4 * vec4 position attribute` (R0-R3) to gl_Position, the other outputs moved from shared registers
+/// (literals). Rows = the M1 groups with B = R0+c (word 1 bit 38 clear) and word 0 bit 5 of c = 3 clear; word 2 of
+/// c = 2 only in rows 1 and 2, value by the row's output-group index (W2_BY_N), word 1 bit 31 set when it is absent;
+/// bit 41 of c = 3 and the output group's temp = row & 1. Order: moved outputs first (b_mvp, p_base, p_out2), or the
+/// matrix first when gl_Position is stored first (p_pfirst). [fit b_mvp, p_base, p_base2, p_pfirst, p_out2, p_order]
+/// Refused: a moved output from an attribute register (xp_mvq: bits 5/24 change, not captured as a rule).
+fn program_p1(slots: &[Src], kinds: &[Option<Kind>], moved: &[usize], pos_first: bool) -> Result<Vec<u32>, Error> {
+    if moved.iter().any(|&k| matches!(slots[k], Src::R(_))) {
+        return Err(unsup("matrix to position next to an attribute moved to a varying: the c = 3 bits 5/24 change (xp_mvq), not a rule yet"));
+    }
+    let mut sh: Vec<usize> = moved.to_vec();
+    sh.sort_by_key(|&k| (match slots[k] { Src::S(r) => r, Src::R(_) => 0 }, std::cmp::Reverse(k)));
+    let mut w = vec![];
+    let mut n = 0u8;
+    let total = slots.len();
+    let emit_moved = |w: &mut Vec<u32>, n: &mut u8| -> Result<(), Error> {
+        for &k in &sh {
+            w.push(group(k as u8, slots[k], *n % 3 + 1, *n as usize + 1 == total)?);
+            *n += 1;
+        }
+        Ok(())
+    };
+    if !pos_first {
+        emit_moved(&mut w, &mut n)?;
+    }
+    for row in 0..4usize {
+        let Some(Kind::Mat { a, .. }) = kinds[row] else { unreachable!() };
+        for c in 0..4 {
+            let mut g = M1_T[c].to_vec();
+            g[1] &= !0x40; // B = R0 + c
+            if c == 3 {
+                if row < 3 {
+                    g[0] &= !0x20; // set in rows 0-2 only with a second attribute (xp_mvq), always in row 3
+                }
+                g[1] |= (row as u32 & 1) << 9;
+            }
+            put_field(&mut g, &A_BITS, a[c] as u32)?;
+            if c == 2 {
+                if row == 1 || row == 2 {
+                    g[2] = W2_BY_N[n as usize % 3];
+                } else {
+                    g.truncate(2);
+                    g[1] |= 1 << 31;
+                }
+            }
+            w.extend(g);
+        }
+        // the temp read: bank bit 14 only in row 3 [meas: every P1 capture; not decoded]
+        let mut o = group(row as u8, Src::R(0), n % 3 + 1, n as usize + 1 == total)? | ((row as u32 & 1) + 1) << 16;
+        if row < 3 {
+            o &= !(1 << 14);
+        }
+        w.push(o);
+        n += 1;
+    }
+    if pos_first {
+        emit_moved(&mut w, &mut n)?;
+    }
+    w.push(END);
+    Ok(w)
+}
+
 /// Program with computed slots, in the measured orders: the moved slots as `program` does (without its end), then
 /// either the matrix rows in row order (m_uq: 4 M1 groups, then the output group reading the row's temp r & 1), or the
 /// half components in descending slot order (h_q16: convert-move to temp, then the output group reading it). The
 /// output-group counter runs on over all output groups. Other mixes: refused.
-fn program_alu(slots: &[Src], kinds: &[Option<Kind>]) -> Result<Vec<u32>, Error> {
+fn program_alu(slots: &[Src], kinds: &[Option<Kind>], pos_first: bool) -> Result<Vec<u32>, Error> {
     let moved: Vec<usize> = (0..slots.len()).filter(|&k| kinds[k].is_none()).collect();
     let comp: Vec<usize> = (0..slots.len()).filter(|&k| kinds[k].is_some()).collect();
+    if comp == [0, 1, 2, 3] && comp.iter().all(|&k| matches!(kinds[k], Some(Kind::Mat { b0: 0, .. }))) {
+        return program_p1(slots, kinds, &moved, pos_first);
+    }
     if moved.iter().any(|&k| k >= 4) || moved.len() != 4 || comp.len() != 4 || comp != [4, 5, 6, 7] {
         return Err(unsup("computed outputs other than one vec4 varying after a moved position: not captured"));
     }
@@ -456,7 +531,7 @@ fn program_alu(slots: &[Src], kinds: &[Option<Kind>]) -> Result<Vec<u32>, Error>
     match kinds[4] {
         Some(Kind::Mat { .. }) => {
             for (i, &k) in comp.iter().enumerate() {
-                let Some(Kind::Mat { a }) = kinds[k] else { return Err(unsup("matrix rows mixed with other computed outputs")) };
+                let Some(Kind::Mat { a, .. }) = kinds[k] else { return Err(unsup("matrix rows mixed with other computed outputs")) };
                 let row = i as u8;
                 for c in 0..4 {
                     let mut g = M1_T[c].to_vec();

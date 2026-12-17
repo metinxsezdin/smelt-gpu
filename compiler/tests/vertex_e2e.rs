@@ -290,3 +290,52 @@ fn cap8_matrix_and_half() {
         assert_eq!(c.prog, p.words, "{name} vs {cap}");
     }
 }
+
+/// Matrix to gl_Position (P1, TARGET4-NOTES 8/9) from own shaders against cap15/cap18. fit = the captures the rule was
+/// read from; p_base2 and b_mvp repeat p_base's shader (same words expected, not independent).
+#[test]
+fn p1_matrix_to_position() {
+    let root = std::env::var("SMELT_VERTCAP").ok();
+    let l = Layout { attr_words: vec![(0, 4)], ..Default::default() };
+    for (name, cap, part) in [
+        ("vp_base", "cap18/out/p_base", "fit"),
+        ("vp_base", "cap18/out/p_base2", "fit (same shader)"),
+        ("vp_base", "cap15/out/b_mvp", "fit (same shader)"),
+        ("vp_order", "cap18/out/p_order", "fit"),
+        ("vp_pfirst", "cap18/out/p_pfirst", "fit"),
+        ("vp_out2", "cap18/out/p_out2", "fit"),
+    ] {
+        let f = compile("vert", name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let p = select_vertex(&f, &l).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let Some(root) = &root else { continue };
+        let b = load(&Path::new(root).join(format!("{cap}.va.ta3d"))).unwrap_or_else(|| panic!("{cap} missing"));
+        let c = vcap(&b, p.words.len()).expect("capture layout");
+        let nw = c.prog.iter().zip(&p.words).filter(|(a, b)| a == b).count();
+        eprintln!("{name:9} {cap:22} {part:18} {nw}/{} words {}", p.words.len(),
+            if c.prog == p.words { "IDENTICAL".to_string() } else { format!("\n ours   {:08x?}\n vendor {:08x?}", p.words, c.prog) });
+        assert_eq!(c.prog, p.words, "{name} vs {cap}");
+    }
+}
+
+/// Unsymmetric matrix: the IR of vp_base / vp_order computes gl_Position[r] = sum_c m[c][r] * pos[c] (m * pos) and
+/// sum_c m[r][c] * pos[c] (pos * m) with m[c][r] stored at byte 16c + 4r; P1 reads S(4c + r) resp. S(4r + c) for
+/// group c of row r (TARGET4-NOTES 9), which is the offset / 4 the selection takes from the same loads.
+#[test]
+fn p1_unsymmetric_matrix() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::{Input, Output};
+    let m: Vec<f32> = (0..16).map(|k| 1.0 + k as f32 * 0.5 + (k * k) as f32 * 0.03125).collect(); // m[c][r] = m[4c + r]
+    let pos = [0.5f32, -1.25, 2.0, 0.75];
+    for (name, row_major) in [("vp_base", false), ("vp_order", true)] {
+        let f = compile("vert", name).unwrap();
+        let mut env = Env::default();
+        env.set(Input::VertexAttr { location: 0 }, &pos.map(f32::to_bits));
+        env.buffers.insert(0, m.iter().map(|x| x.to_bits()).collect());
+        let r = run(&f, &env, None).unwrap();
+        for row in 0..4 {
+            let want: f32 = (0..4).map(|c| if row_major { m[4 * row + c] } else { m[4 * c + row] } * pos[c]).fold(0.0, |a, x| a + x);
+            let got = f32::from_bits(r.outputs[&(Output::Position, row as u8)]);
+            assert!((got - want).abs() < 1e-5, "{name} row {row}: {got} vs {want}");
+        }
+    }
+}
