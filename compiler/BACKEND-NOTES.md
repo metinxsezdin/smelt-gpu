@@ -249,3 +249,15 @@ constant (base + off & ~3, 3 values) and the high-half select is one USC word (`
 source/format bits are not separable (one sh slot in every run); sqrt/rsqrt and dFdx/dFdy forms are one sample each.
 cargo test pass. Census (run1): compiles 25,329 (18.7 %), drawable 24,386 (18.0 %) unchanged: the f32-dot shaders still
 hit other refusals (half dot, rsqrt, fwidth, 16-bit memory); remaining `air.dot` refusals are f16.
+
+## 2026-12-18: capintr3 read; sqrt/rsqrt, dFdx/dFdy/fwidth, LoadHalf, dot fields stay refused
+
+pvr/INTR-NOTES 2026-12-18 (capintr3, 24/24 PASS; score 10 hit / 9 partial / 5 miss). No encoder added: the lane and varying
+location sweeps give identical USC and DOUTI words (the vendor compacts the used component), so no op field got a second
+value; sqrt/rsqrt program shape depends on the consumer (n = 1 per shape); dest channel B is not one field; f16 sqrt n = 1;
+the half's DMA slot takes only 2 values and the float group / store bits are unexplained. A whole per-pixel program for
+these shapes (start words a0111x0c, output tails) is not in the compiler and would be a template: refused.
+No code change. Census (run1, fresh baseline with the parallel vertex work): compiles 25,583 (18.9 %), drawable 24,625
+(18.2 %), unchanged by this entry.
+Next capture (proposal): lane sweep with all four lanes live (so the vendor cannot compact), sqrt/rsqrt -> output in R/G/B/A,
+half uniform with the float before and after it at 3 distances.

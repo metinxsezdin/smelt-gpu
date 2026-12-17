@@ -392,3 +392,27 @@ s_dotord hit (R 0.5, G 0), s_sqrt partial (two 0x1a groups `8102101a`, `9000511a
 **Not decoded (n = 1 per form):** sqrt vs rsqrt forms (different group counts), dFdx/dFdy direction (1-word vs 2-word
 form, not one bit), dot register field above 7 (`844497ad`, `05809651 80400818` one sample), the f16 source/format bits
 of `02868f23` (sh slot identical in all runs, not separable from the source register field).
+
+## 2026-12-18: capintr3 scored and read (offline; 24/24 PASS)
+
+Decoded words: `$PVRSP/intrdec/intr3.txt` (not in git). **Prediction score (pred.txt `8e5bc7bd…`, scored once):** pixels 24/24
+exact. Programs: 10 hit (d_dx/dy_y/z, d_fw_x/y/z, t_dot_* shapes), 9 partial (q_sqrt_y/xG/xB, q_rsq_y/w, q_sqrt_h, h_slot0/8/20),
+5 miss (q_sqrt_z, q_rsq_z, h_vary_x/y/z). Every "the source lane / varying location moves a field" clause is a miss.
+**What the sweep shows:**
+- Lane sweeps are degenerate: the per-pixel USC words AND the DOUTI issues (`03000000 00000000 | 03010202 80400000`) are
+  identical for d_dx_y = d_dx_z = s_dfdx, d_dy_y = d_dy_z = s_dfdy, q_rsq_y = q_rsq_w = s_rsqrt, q_sqrt_y = s_sqrt (except the
+  mul tail), h_vary_x/y/z, d_fw_x/y/z, and t_dot_mq = t_dot_qs = t_dot_rs (4 issues, same words). The vendor packs the one used
+  component into the first iterated slot (vertex output layout), so the lane is not a fragment-side field at all.
+- Program shape follows the consumer, not the op: sqrt/rsqrt -> mul vs -> output give different group counts (q_sqrt_z and
+  q_rsq_z are each one 0x1a word `8102111a`, n = 1). 8102101a vs 8102111a is bit 8 (a forwarding bit in TARGET4, not an op bit).
+- Dest channel: xG changes only the output tail; xB changes the start word (a011540c), the iterator move and both 0x1a words
+  (`8102129a 9000531a`): not one field.
+- f16 sqrt (q_sqrt_h): `8106105a 9004515a` = s_sqrt words + bits 6 and 18 in both, start word bit 7; no convert groups. n = 1.
+- h_vary: no convert word; start word `2011148c` (bit 7 = f16 iteration), same DOUTI as f32. The f32->f16->f32 round trip is
+  done by f16 iteration.
+- h_slot PDS (3 values, explained by all 3 runs): DMA source = buffer + lowest loaded offset (`0x371000/08/10` for half at
+  0/8/20 with float at 16, refuting "offset & ~3" alone), PDS word 10 = `10008000 | words` (5/3/2), word 11 bits 13-15 = 4/2/0.
+  So the half sits at DMA slot 0, 0, 1: only 2 values. USC: convert `02068f23 80400800` (not 02868f23; bit 14 set for slot20),
+  float group `0c868f23/06a68f23/06868f23 00400800 80000500` (bits 21, 25 on F_C, plus bit 27), store word1 `01802140/20/00`.
+  Bits 27 and the store bits 5-6 are not explained by a register rule: not decoded.
+**Fields decoded:** only the h_slot PDS DMA start/count (3 values). No USC field reached 3 values.
