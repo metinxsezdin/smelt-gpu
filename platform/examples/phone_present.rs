@@ -7,6 +7,8 @@
 //   --dry       Mac or phone: everything through the recording transport, no device
 //   --dump DIR  rawtri-form tri.cmd / tri_va.bin of what is submitted (pvr/tools/ptrcheck.py DIR)
 //   --fill DIR  rawtri input (sz32) for the driver's own buffers the capture lacks (pvrpresent::DRIVER_BUFS)
+//   --input DIR an input built by smelt-cmd assemble (present_job): its commands and buffers replace the replay's
+//   --pattern 2 a second picture (new data: an old result cannot pass by accident)
 //   --save FILE the target's bytes (present_ref.py check W H EXPECT FILE --tol 0)
 // Gates: PvrExecutor's (ATTACH-NOTES 16 limit, 5 ms after the kick / 20 ms total, hang = everything kept, exit 4).
 // The picture is smelt/tools/present_ref.py's (`picture W H`), built here the same way.
@@ -80,7 +82,22 @@ fn transport(dry: bool) -> Result<Box<dyn Transport>, String> {
 }
 
 /// present_ref.py `picture`: R = x ramp, G = y ramp, B = checker (7 x 3), A = 0x80 on the top row and left column.
-fn picture(w: u32, h: u32) -> Vec<u8> {
+fn picture(w: u32, h: u32, pattern: u32) -> Vec<u8> {
+    if pattern == 2 {
+        // R = y ramp, G = x ramp inverted, B = checker (5 x 11), A = 0xc0 on the bottom row and right column.
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let r = (y * 255) / (h - 1).max(1);
+                let g = 255 - (x * 255) / (w - 1).max(1);
+                let b = if ((x / 5) + (y / 11)) & 1 == 1 { 0x30 } else { 0xd0 };
+                let a = if y == h - 1 || x == w - 1 { 0xc0 } else { 0xff };
+                let i = ((y * w + x) * 4) as usize;
+                out[i..i + 4].copy_from_slice(&[r as u8, g as u8, b, a]);
+            }
+        }
+        return out;
+    }
     let mut out = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
@@ -97,6 +114,7 @@ fn picture(w: u32, h: u32) -> Vec<u8> {
 
 fn main() {
     let (mut dry, mut base, mut w, mut h, mut dump, mut save, mut fill) = (false, None, 0u32, 0u32, None, None, None::<PathBuf>);
+    let (mut input, mut pattern) = (None::<PathBuf>, 1u32);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -110,18 +128,27 @@ fn main() {
             "--dump" => dump = Some(PathBuf::from(v)),
             "--save" => save = Some(PathBuf::from(v)),
             "--fill" => fill = Some(PathBuf::from(v)),
+            "--input" => input = Some(PathBuf::from(v)),
+            "--pattern" => pattern = v.parse().unwrap_or(0),
             _ => { eprintln!("usage: phone_present [--dry] --base DIR --size N | --width W --height H [--dump DIR] [--save FILE]"); std::process::exit(2); }
         }
         i += 2;
     }
     let base = base.unwrap_or_else(|| { eprintln!("--base DIR needed"); std::process::exit(2) });
-    let p = match smelt_platform::pvrpresent::prepare_with(&base, fill.as_deref(), w, h) {
+    if pattern != 1 && pattern != 2 { eprintln!("--pattern 1 or 2"); std::process::exit(2); }
+    let mut p = match smelt_platform::pvrpresent::prepare_with(&base, fill.as_deref(), w, h) {
         Ok(p) => p,
         Err(e) => { println!("REFUSED {e}"); std::process::exit(3) }
     };
+    if let Some(d) = &input {
+        match smelt_platform::pvrpresent::use_assembled(&mut p, d) {
+            Ok(n) => for c in n { println!("CHANGE {c}"); },
+            Err(e) => { println!("REFUSED {e}"); std::process::exit(3) }
+        }
+    }
     for c in &p.checks { println!("CHECK {c}"); }
     for c in &p.changes { println!("CHANGE {c}"); }
-    let pic = picture(w, h);
+    let pic = picture(w, h, pattern);
     if let Some(dir) = &dump {
         smelt_platform::pvrpresent::dump(&p, &pic, dir).unwrap_or_else(|e| { eprintln!("dump: {e}"); std::process::exit(3) });
         println!("DUMP {}", dir.display());

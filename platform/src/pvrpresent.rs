@@ -360,3 +360,42 @@ pub fn dump(p: &Prepared, picture: &[u8], dir: &Path) -> Result<(), String> {
     let args: Vec<String> = p.replay.hidden.iter().map(|h| format!("{} {:x}:{:x}", if h.3 == "present SPM" { "--spm-alloc" } else { "--alloc" }, h.0, h.1)).collect();
     std::fs::write(dir.join("ptrcheck_args.txt"), args.join(" ") + "\n").map_err(|e| e.to_string())
 }
+
+/// Replaces a prepared present's input with one built by smelt-cmd `assemble` (present.rs `present_job`, written by
+/// `assemble::write_tri`): commands and every buffer from `dir`. Our texture memfd stays the texture (the dir's copy
+/// is dropped), the texture-state pages go to the heap as before, the runner's own GPU-only buffers must be zero
+/// there (refused by name otherwise), and the PM meta page is dropped (the render writes its own).
+pub fn use_assembled(p: &mut Prepared, dir: &Path) -> Result<Vec<String>, String> {
+    let s = Snapshot::load_tri(dir)?;
+    let mut notes = Vec::new();
+    let mut bufs = Vec::new();
+    let mut ts_seen = 0;
+    for b in s.bufs {
+        let n = 4 * b.words.len() as u64;
+        if b.va == p.tex_va {
+            notes.push(format!("{:#x}: the texture, from our memfd (the input's copy not used)", b.va));
+        } else if let Some(t) = p.replay.tex_state.iter_mut().find(|t| t.0 == b.va) {
+            if t.1.len() != b.words.len() {
+                return Err(format!("texture-state page {:#x}: {} words, the heap page has {}", b.va, b.words.len(), t.1.len()));
+            }
+            t.1 = b.words;
+            ts_seen += 1;
+        } else if b.va == smelt_cmd::fixed::PM_META {
+            notes.push(format!("{:#x}: PM meta page dropped (the render writes its own)", b.va));
+        } else if let Some(h) = p.replay.hidden.iter().find(|h| b.va >= h.0 && b.va < h.0 + h.1) {
+            if b.words.iter().any(|w| *w != 0) {
+                return Err(format!("{:#x}+{n:#x}: inside the runner's GPU-only buffer {:#x} ({}) but not zero", b.va, h.0, h.3));
+            }
+        } else {
+            bufs.push(b);
+        }
+    }
+    if ts_seen != p.replay.tex_state.len() {
+        return Err(format!("{} of {} texture-state pages in the input", ts_seen, p.replay.tex_state.len()));
+    }
+    p.replay.ta = s.parts.get("TA").cloned().ok_or("no TA")?;
+    p.snap.parts = s.parts;
+    notes.push(format!("assembled input {}: {} buffers, commands replaced", dir.display(), bufs.len()));
+    p.snap.bufs = bufs;
+    Ok(notes)
+}
