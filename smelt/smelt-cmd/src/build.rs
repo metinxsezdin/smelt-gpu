@@ -572,7 +572,8 @@ pub fn usc_words(d: &Desc) -> Vec<BitPatch> {
         out.push(BitPatch { va: p.usc_tile_words + 4 * i as u64, mask: !0, value: v, src: Src { kind: k, name: names[i] } });
     }
     if !d.target.fbc() {
-        for (off, v) in [(0, 0x2520_019c), (4, 0x8000_0478), (0xc, 0x8000_4480)] {
+        let [e0, e1] = crate::size::usc_addr_words(d.layout.image);
+        for (off, v) in [(0, e0), (4, e1), (0xc, 0x8000_4480)] {
             out.push(BitPatch { va: p.usc_render_words + off, mask: !0, value: v,
                 src: Src { kind: Measured, name: "per-render USC word without FBC" } });
         }

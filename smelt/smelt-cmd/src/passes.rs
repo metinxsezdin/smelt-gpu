@@ -175,8 +175,9 @@ pub fn eot_program_t(atts: &[Attachment], wide: Option<&[u32]>, linear: bool) ->
         let bw = a.format.store_code() | (off & 1) << 6 | (off >> 1 & 1) << 4 | (off >> 2 & 1) << 11; // bit 11: offset 4 [cap21 D_allst, after scoring]
         let d = [0x0, 0x2, 0x8][k] | if one { 0x4 } else { 0 };
         let lin = linear && k == 0;
-        push(&mut b, if lin { 0x2520_019c } else { 0x0000_019c }, Measured, "store group word 0 (linear: 0x2520019c)");
-        push(&mut b, 0x8000_0400 | [0, 4, 2][i] | if lin { 0x78 } else { 0 }, Fit, "store group A: slot (linear: | 0x78)");
+        let [lin0, lin1] = crate::size::usc_addr_words(0x80_0036_f000);
+        push(&mut b, if lin { lin0 } else { 0x0000_019c }, Measured, "store group word 0 (linear target VA)");
+        push(&mut b, (if lin { lin1 } else { 0x8000_0400 }) | [0, 4, 2][i], Fit, "store group A: slot and linear target VA");
         push(&mut b, bw << 16 | 0x019c, Fit, "store group B: format code and offset bits");
         let c = if a.format == AttFormat::R32f { 0x8000_4428 } else { 0x8000_4420 };
         push(&mut b, if lin { c + 0x60 } else { c }, Fit, "store group C: R32F or not (linear: + 0x60)");

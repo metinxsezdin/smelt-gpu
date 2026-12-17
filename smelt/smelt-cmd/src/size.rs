@@ -67,12 +67,23 @@ fn scatter(x: u64) -> u32 {
 /// Low byte of +4 / +0xc: address bits 12..15 (12 -> 6, 13 -> 5, 14 -> 4, 15 -> 3).
 const SCATTER_LO: [(u32, u32); 4] = [(12, 6), (13, 5), (14, 4), (15, 3)];
 
+fn scatter_lo(x: u64) -> u32 {
+    SCATTER_LO.iter().filter(|(a, _)| x >> a & 1 == 1).map(|(_, b)| 1u32 << b).sum()
+}
+
+/// Two USC load words holding a buffer address (bits 12..25 scattered as in `usc_spm_words`), proven on hardware
+/// for linear end-of-tile store targets (`0x800036f000` -> `0x2520019c, 0x80000478`; `0x80003b6000` ->
+/// `0x6128019c, 0x80000430` in `own16_b`, PASS 1024/1024).
+pub fn usc_addr_words(va: u64) -> [u32; 2] {
+    [scatter(va), 0x8000_0400 | scatter_lo(va)]
+}
+
 /// USC 0xe000249400 +0/+4/+8/+0xc for any target: two instructions holding the SPM buffer's size and address
 /// (`spm` = the layout's SPM address, `size` = page(Wp * Hp * 4)) [fit: 46 captures, cap2 s01-s16 (optimal, nofbc,
 /// linear), cap12, cap16, cap21; frozen d2f4854 before the capsz blind batch].
 pub fn usc_spm_words(size: u64, spm: u64) -> [u32; 4] {
-    let lo = |x: u64| SCATTER_LO.iter().filter(|(a, _)| x >> a & 1 == 1).map(|(_, b)| 1u32 << b).sum::<u32>();
-    [scatter(size), 0x8000_0400 | lo(size), scatter(spm), 0x8000_4400 | lo(spm)]
+    let [s0, s1] = usc_addr_words(size);
+    [s0, s1, scatter(spm), 0x8000_4400 | scatter_lo(spm)]
 }
 
 /// Optimal sizes captured whole and rebuilt word for word, accepted beyond the tile-count table: 1080x2410
@@ -150,5 +161,7 @@ mod tests {
         assert_eq!(linear_usc(4096, 4096), None);
         assert_eq!(linear_usc(1000, 2410), None); // same padded size as 1080x2410, not captured
         assert_eq!(ta_buf_size(1080, 1920), 0x5000);
+        assert_eq!(usc_addr_words(0x80_0036_f000), [0x2520_019c, 0x8000_0478]);
+        assert_eq!(usc_addr_words(0x80_003b_6000), [0x6128_019c, 0x8000_0430]);
     }
 }
