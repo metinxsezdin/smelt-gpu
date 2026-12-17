@@ -78,7 +78,11 @@ pub fn usc_spm_words(size: u64, spm: u64) -> [u32; 4] {
 /// Optimal sizes captured whole and rebuilt word for word, accepted beyond the tile-count table: 1080x2410
 /// (cap21 single_opt_1080x2410; fit, the FBC header rule was read from it).
 /// 780x1740, 832x1792, 104x32: right word for word in the capsz blind batch (frozen d2f4854).
-pub const OPTIMAL_CAPTURED: [(u32, u32); 4] = [(1080, 2410), (780, 1740), (832, 1792), (104, 32)];
+/// capsz2 (blind, frozen 27936a7, 18 iOS sizes): 15 fully right, added; 92x20, 72x44, 74x44 refused (FBC entry 0
+/// +0x10, not +1, for padded <= 64 KiB).
+pub const OPTIMAL_CAPTURED: [(u32, u32); 19] = [(1080, 2410), (780, 1740), (832, 1792), (104, 32),
+    (390, 102), (352, 352), (190, 298), (704, 352), (224, 336), (354, 786), (198, 438), (194, 194), (224, 112),
+    (192, 224), (416, 160), (192, 192), (478, 243), (524, 28), (512, 512)];
 
 /// FBC header of an optimal target: page(padded / 256) [fit: one page up to 1024x1024 padded, 0x20000 at
 /// 2048x4096 (cap21 single_opt_1080x2410)].
