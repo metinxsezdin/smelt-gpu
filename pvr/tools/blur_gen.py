@@ -117,6 +117,25 @@ def mainT(out):
     open(d0 + "/jobs.txt", "w").write("\n".join(J) + "\n"); pj = json.dumps(P)
     open(d0 + "/predictions.json", "w").write(pj); open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
     return 0
+# Batch cell1: the one missing cell for an own blur from single-operation groups: a varying and a shared register as the
+# two operands of one add whose result is the sample's coordinate temp (no literal, no product): o = textureLod(t,
+# v0.xy + U, L) * 1. U chosen so the coordinate stays inside the texel grid away from edges.
+UCELL = (0.2371, -0.2617)
+def mainCell(out):
+    g = paths.glslc(); d0 = f"{out}/run"; guard(d0); shutil.rmtree(d0, ignore_errors=True)
+    d = f"{d0}/push/tex/cell1"; os.makedirs(d); shutil.copy(f"{out}/captri12v", d0 + "/push/captri")
+    for bn in ("vadump_gfx.so", "fulllog_gfx.so"): shutil.copy(os.path.join(os.path.dirname(out), "cap9", "push", bn), d0 + "/push/")
+    frag = HD.replace("vec4 a; vec4 b; vec4 c; vec4 d;", "vec4 a;") + "void main() { o = textureLod(t, v0.xy + vec2(u.a.y, u.a.z), u.a.x); }\n"
+    x, y = UV[0] + UCELL[0], UV[1] + UCELL[1]
+    assert 0 < x < 1 and 0 < y < 1 and min(abs(x * 4 - round(x * 4)), abs(y * 4 - round(y * 4))) > 0.08, (x, y)
+    e = G.W(G.tb(sample_word(x, y, 4, 4)))
+    for fn, txt, st in (("tri.vert", G.vert(G.VXY), "vert"), ("tri.frag", frag, "frag")):
+        open(f"{d}/{fn}", "w").write(txt)
+        r = subprocess.run([g, "--target-env=vulkan1.1", "-fshader-stage=" + st, f"{d}/{fn}", "-o", f"{d}/{fn}.spv"], capture_output=True, text=True)
+        if r.returncode: print("COMPILE FAIL", r.stderr[:400]); return 1
+    open(d0 + "/jobs.txt", "w").write(f"cell1 log {G.G4} format=bgra8 tiling=linear ubo=1 ubomap=1 ubol=0 ubox={UCELL[0]} uboy={UCELL[1]} expect=0x{e:08x} tol=2 dir=tex/cell1\n")
+    pj = json.dumps(dict(cell1=f"0x{e:08x}")); open(d0 + "/predictions.json", "w").write(pj)
+    open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n"); print("cell1 expect", pj); return 0
 def main(out):
     g = paths.glslc(); bad = 0
     d0 = f"{out}/run"; guard(d0); shutil.rmtree(d0, ignore_errors=True); os.makedirs(d0 + "/push/tex")
@@ -135,4 +154,4 @@ def main(out):
     open(d0 + "/predictions.json", "w").write(pj); open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
     print(len(S), "runs; failures", bad); return bad
 if __name__ == "__main__":
-    sys.exit(1 if (mainT(sys.argv[1]) if sys.argv[2:] == ["T"] else mainD(sys.argv[1]) if sys.argv[2:] == ["D"] else mainC(sys.argv[1]) if sys.argv[2:] == ["C"] else main(sys.argv[1])) else 0)
+    sys.exit(1 if (mainCell(sys.argv[1]) if sys.argv[2:] == ["cell"] else mainT(sys.argv[1]) if sys.argv[2:] == ["T"] else mainD(sys.argv[1]) if sys.argv[2:] == ["D"] else mainC(sys.argv[1]) if sys.argv[2:] == ["C"] else main(sys.argv[1])) else 0)
