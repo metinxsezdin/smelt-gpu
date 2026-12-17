@@ -10,7 +10,8 @@ Tools (new):
   MAPS lines after each dump is PMR << 12, and the log gives PMR -> GPU address. Exact; no content matching.
 - `tools/pbe_fields.py LOGDIR BASE RUN... [--copy] [--all]`: every changed word between captures in the commands,
   context data, TDM command and the target-related buffers, with the names below.
-- `tools/mksize.py IN W H OUT [--check LOG MAP]`: tri.cmd/tri_va.bin for another size from the 32x32 baseline.
+- `tools/mksize.py IN W H OUT [--linear] [--bgra8] [--nofbc] [--keeplayout] [--fitonly] [--check LOG MAP] [--checkva VA]`:
+  tri.cmd/tri_va.bin for any size, linear or optimal, rgba8/bgra8, from the 32x32 baseline (rules: section 6).
 
 ## 1. Where the colour target is described
 
@@ -142,3 +143,139 @@ captri prints FAIL and exits for unsupported combinations before any submit.
 - W vs H in every size word (runs 1-2), non-pow2 forms (4-5), +0x194 and the USC word (3, 6).
 - The FBC format word fields (7, 12) and the header size inside the image allocation.
 - 3D +0x44/+0x48, +0xf8 low 24 bits, f000010000.
+
+## 6. Results of the 16 runs (2026-12-17, cap2/size s01..s16, all 16 pictures right)
+Inputs: scratchpad `cap2/size/sNN.{out,log,map,map.ta3d}` (s14, s15: `.va`, `.va.ta3d`), baseline `tri/r02_base`, `tri/r07_s64`;
+rawtri baseline inputs `sz32/` (= r03_va). sNN = run NN of section 4. Labels: **[meas]** seen in these captures,
+**[fit]** a rule that reproduces every capture it was fitted on, **[guess]** one point or none, **[inf]** inferred.
+Sections 1-5 above are kept as written; where they disagree with this section, this section wins.
+
+### 6.1 Predictions of section 4, scored
+| # | Prediction | Outcome |
+|---|---|---|
+| 1 | TA +0x84 = 0x001f003f if W is the low half; SPM bits 27-40 = 63 if A = W | **right**: 0x001f003f; SPM high word 0x00007c01 (A-1 = 63) |
+| 2 | mirror of 1 | **right**: 0x003f001f; B-1 = 63 (0x0000fc00); the float pairs split as W, H (see 6.2) |
+| 3 | +0xf8 top byte e7 | **right** (e7). +0x194 = 0x000c0003, USC words take another form (6.2) |
+| 4 | image 0x3000 or, if padded to 64x64, 0x5000; tiles 2x2 | **right** (one of the two named): 0x5000, padded to 64x64; tiles 2x2 |
+| 5 | settles ceil vs pad on both axes | **partly**: pads both axes (image 0x9000 = 128x64x4 + header) but powers of two and multiples of 32 give the same for 48, 100 and 36: not settled |
+| 6 | +0x128 = 0x80000007 with 32x32 tiles | **right** |
+| 7 | FBC format word changes; 0x04001100 may change | **right**: 8a040c00 -> 8a000c00; 0x04001100 unchanged |
+| 8 | no FBC entry; image VA raw in a state block (0xf040..., 3D cmd) | **right** for the state block (0xf040011000 +8 and 0xf040031000 +8); **wrong** for the 3D command (not there) |
+| 9 | rowPitch = W*4; DIRECT 0 differ | **right**: rowPitch 0x80, "0 of 1024 pixels differ" |
+| 10 | 6.8 flags without 0x29.. **or** no FBC entry | first alternative **wrong** (flags still 0x2900000000000003), second **right**: no FBC entry, image 0x1000 |
+| 11 | as 10 | as 10: identical to s10 word for word |
+| 12 | the format field found in 8 changes | **right**: same bits as optimal bgra8 (3D +0xf8 bits 17/11, state +0 bits 7/13, +0x10) |
+| 13 | rowPitch and stride field | found: rowPitch 0x190 = W*4; stride field (W-1) << 14 in state +0xc (0x4018c080) |
+| 14 | (va mode) | 30 buffers: the baseline set without 0xec00000000 |
+| 15 | mksize output equal to it | **right**: 323584 / 323584 words in all 31 buffers, the 8 never checked before included |
+| 16 | 0 changed words except TA +0xa0 | **right**, and better: 0 changed words at all against s08 (TA +0xa0 included) |
+Failed: 8 (3D-command half), 10/11 (flags half), 5 only half-settled. Also falsified, from the old mksize/section 1
+guesses marked "order not settled": 3D +0x100/+0x104 were taken as W/H (truth H16/W16); constants +0x130..+0x13c as
+W,H,W,H (truth W,W,H,H); TDM +0x8c/+0x90 as W/H (truth H/W); and the "+0xf8 high nibble = 2*log2" reading (s01 a6,
+s06 08 + carry: it is clog2 H at bit 29). Also wrong from section 1: "the address is only in the
+FBC table" holds only for FBC targets; and the section-1 guess "bit 13 of the state high word = FBC" is now **[meas]** (s10).
+
+### 6.2 Size fields, settled [meas unless marked]
+W = width, H = height. W8 = W rounded up to 8, W16 = up to 16, Wp = next power of two (optimal targets only; **linear
+uses the exact W, H in every field**). Tiles: tx = ceil(W/32), ty = ceil(H/32) on the exact size, also for linear.
+| Place | Rule | Runs that settle it |
+|---|---|---|
+| TA +0x84, 3D +0x68, +0x6c | (W8-1) \| (H8-1) << 16 | s01/s02 (W low), s05 (100x36 -> 0x00270067), s13 (exact) |
+| 3D +0x74 / +0x78 | f32(tan15 / W8) / f32(tan15 / H8), from the 32x32 value * 32 / n: bit exact on all runs | s01, s05 |
+| 3D +0x7c / +0x80 | sqrt3 / W8, sqrt3 / H8, same way | s01, s05 |
+| 3D +0x84 / +0x88 | f32(K * W8) / f32(K * H8), K = 10.92820011 **[fit]**; 32x32 value * n / 32 is 1 ulp off for 100, 104 | s05, s13 |
+| 3D +0xf8/+0xfc (64-bit) | bits 24-27 clog2(W), bits 29-32 clog2(H) (256 sets +0xfc bit 0); 0 for linear | s01 a6, s02 c5, s04 c6, s05 c7, s06 08/+0xfc 1 |
+| 3D +0x100 / +0x104 | H16-1 / W16-1 (36 -> 47, 100 -> 111) | s01, s02, s05, s13 |
+| 3D +0x10c | Wp-1 (optimal: 48 -> 63, 100 -> 127); linear W-1 = rowPitch/4-1 (not separable: pitch = W*4 here) | s04, s05, s13 |
+| VDM 0xeb00002000 +0x20/+0x30, +0x24/+0x34 | W << 16, H << 16, exact | s01, s05 |
+| constants +0x128 / +0x12c | 0x80000000 \| (tx-1), ty-1: **32x32 tiles** (48 -> 2, 100x36 -> 4x2) | s04, s05 |
+| constants +0x130..+0x13c | f32(W/2), f32(W/2), f32(H/2), f32(H/2), exact | s05 |
+| constants +0x194 | (ty-1) \| (tx-1) << 18 (2x1 -> 0x40000, 4x2 -> 0xc0001, 8x8 -> 0x1c0007) | s01-s06 |
+| USC 0xe000249400 +4 (+c) | low byte 0x40 >> log2(tx*ty): 1 tile 0x40, 2 0x20, 4 0x10, 8 0x08. 16 and 64 tiles: low byte 0 and **+0 and +8 change too** (4000019c/0128019c; 0400019c/6128019c). Table only; 3, 5, 6, 7, 9..15 tiles unmeasured **[guess]** | s01-s06 |
+| USC 0xe000249400 +c | = +4 for FBC targets; 0x80004400 without FBC (32x32 linear, storage, mutable); 0x80004460 linear 100x36. Rule **unknown** | s08, s10, s13 |
+| texture/image states (SPM +0x20, target +0, copy source +0) | (W-1) bits 27-40, (H-1) bits 42-55, exact (100 -> low word 0x18.., high 0x8c03) | s01, s02, s05 |
+| TDM stream +0x8c/+0xb0, +0x90/+0x98/+0xac | H-1, W-1, exact | s01, s02, s05 |
+| image allocation (6.8) | optimal FBC: page(Wp*Hp*4) + 0x1000 (header); optimal no FBC: page(Wp*Hp*4); linear: page(rowPitch*H), no header | s03-s06, s08, s10, s13 |
+| SPM buffer | page(Wp*Hp*4), padded even for linear (s13: 0x8000) | s05, s13 |
+| readback buffer, next allocation | W*H*4 exact; the constants follow at page(W*H*4 + 1) (an extra page when W*H*4 is a multiple of 4 KiB) **[fit]** | all |
+| TDM stream address | constants + 0x20000; at 256x256 one more vendor page (flags 0x80000333, unreferenced, not dumped) lies between **[meas, one point]** | s06 |
+| FBC entry 0 low nibble | 1 up to 128x128, **4** at 256x256 (0x800036f4). Rule unknown **[guess: >= 256]** | s06 |
+Non-power-of-two rule in one line: the render (3D, TA) works on W rounded to 8 (+0x68, floats) and to 16 (+0x100/+0x104);
+the twiddled image is laid out at powers of two (or multiples of 32: not separated by 48, 100, 36; a 96- or 160-wide
+run would separate them); viewport, scissor, constants, tiles and texture sizes are exact.
+
+### 6.3 The colour target, uncompressed and linear [meas]
+- **The target is described by an image state, 0xf040011000** (heap 0xf040000000, 16-byte units: the end-of-tile word
+  **0x04001100** = 0x04000000 | index 0x1100 -> 0xf040011000 **[inf]**; the word is the same in all 16 runs). In the FBC
+  case this state has address 0 and the FBC table entry carries the address; without FBC the state carries it.
+  Section 1's "texture state 2 of the SPM buffer" was this state.
+- Words of 0xf040011000 (the copy source 0xf040031000 changes the same way, except format):
+
+| Word | optimal + FBC (base) | linear (s08) | optimal, no FBC (s10 storage, s11 mutable) |
+|---|---|---|---|
+| +0 | f8060299: bits 0-2 = 1 (twiddled) | f806029c: bits 0-2 = **4** (linear) | f8060299 |
+| +4 | 00007c00 (size, 6.2) | same | same |
+| +8 | 0 | **0036f000** = image VA low 32 | 0036f000 |
+| +0xc | 40002000: 0x2000 = FBC | **4007c080**: 0x80 = VA bits 32-39, (rowPitch/4-1) << 14 | 40000080 |
+| +0x1c | 00020000 (FBC) | 0 | 0 |
+- Stride: (rowPitch/4 - 1) << 14 (31 at 32, 99 at 100; rowPitch = W*4 exactly, 0x190 for 100: no row alignment seen).
+  Pitch vs W is not separable in these runs (pitch = W*4 in both). **FBC is off** for linear: no 0xec00000000 buffer
+  at all, image allocation without header, 3D +0xf8 bit 3 clear.
+- 3D command, linear vs optimal: only +0xf8 changes: a55a2108 -> 001a2100 (log2 fields 0, bit 22 "twiddled" clear,
+  bit 3 "FBC" clear). storage=1/mutable=1: a55a2100 (only bit 3): **they keep the twiddled layout and drop FBC**.
+  The address is **not** in the 3D command, TA command, contexts or any other buffer (searched at shifts 0..19 and
+  at every bit position for shifts 4..15; the only other hits, 12 in USC code 0xe00023b000 at shift 15, are present
+  in the FBC baseline r02 too: code coincidences).
+- End-of-tile state: PDS data and 0x04001100 unchanged. Changes: USC 0xe000249400 +c (above) and **USC 0xe00024a000**
+  (program of 3D +0x54): +0 0000019c -> 2520019c, +4 80000400 -> 80000478, +c 80004420 -> 80004480 whenever FBC is off
+  (s08 s10 s11 s12 s13; size-independent in 32x32 and 100x36).
+- host=1 (s09): image flags 0x2900000000000033 instead of ...03 and otherwise **0 changed words**; the pixels read
+  straight from image memory equal the copy (0 of 1024 differ). s16 = s08 repeated: 0 changed words.
+- bgra8 [meas s07, s12]: 3D +0xf8 bit 17 -> bit 11 (5a2108 -> 582908; linear 1a2100 -> 182900); target state +0
+  bit 7 -> bit 13 (0299 -> 2219, linear 029c -> 221c) and +0x10 0 -> 0x100; FBC format word bit 18 cleared
+  (8a040c00 -> 8a000c00). The copy source state does not change. Nothing else.
+
+### 6.4 Generator check, fit and held-out (tools/mksize.py, `--check LOG MAP` / `--checkva VA [--only ..]`)
+Honesty first: all 16 diffs were read before the rules were written. `--fitonly` removes the table entries and the
+constant taken from held-out runs (USC words of 16/64 tiles, linear USC +c of 100x36, FBC nibble 4, K without s13),
+not the insight. s13 is **not** a clean held-out for linear: at 32x32 (s08) exact-vs-rounded size, +0x10c = W-1, the
+stride (W-1 vs pitch/4-1 vs Wp-1), and the unpadded linear image with padded SPM all give the same words; only s13
+separates them, and those rules were taken from s13. s14 and s15 repeat fit arguments (s08, r07) in va mode.
+Score = **words that differ from the 32x32 baseline** (whole-buffer totals are ~99.98 % copied words; printed too).
+| Set | tri.cmd changed words | buffer changed words | wrong |
+|---|---|---|---|
+| fit: r02 r07 s01 s02 s04 s05 s07 s08 s10 s11 | 68 / 68 | 243 / 243 | 0 |
+| held out s03 128x128 | 14 / 14 | 33 / 37 | USC 0xe000249400 +0..+c (16 tiles: other form) |
+| held out s06 256x256 | 14 / 15 | 26 / 38 (6 of them in the TDM stream, placed one page low and so not found: counted wrong) | TDM +0x18, PDS 0xda0003f000 +0x80, TDM stream (extra vendor page), 4 USC words, FBC nibble 4 |
+| held out s12 linear bgra8 (combination of s07 and s08) | 2 / 2 | 27 / 27 | 0 |
+| **held out s03 + s06 + s12** | **30 / 31** | **86 / 102** | all in the [guess]/table items of 6.2 |
+| s13 linear 100x36 (partly fitted, see above) | 13 / 14 | 46 / 47 | 3D +0x84 1 ulp (K), USC +c 0x60 |
+| s15 64x64 va: the 8 buffers never checked before | - | 11264 / 11264 words; 0 of them change with size | 0 |
+| s15 all 31 buffers / s14 linear all 30 buffers | - | 35 / 35 and 26 / 26 changed words | 0 |
+After adding the held-out table entries every run is 100 % (s09, s16 too). Untested: tile counts not in
+{1, 2, 4, 8, 16, 64}; widths that separate pow2 from 32-padding (96, 160); linear USC +c except 32x32 and 100x36;
+sizes past 256; linear pitch != W*4.
+
+### 6.5 What a first uncompressed linear render of ours needs (rawtri / smelt `draw`)
+Smallest step: **32x32 linear rgba8 in rawtri's present layout** (`mksize.py sz32 32 32 OUT --linear --keeplayout`).
+The GPU needs consistent addresses, not the vendor's, so nothing moves; relative to the 32x32 baseline it is exactly:
+1. 3D +0xf8: a55a2108 -> **001a2100**.
+2. Drop the FBC table buffer 0xec00000000 from tri_va.bin (or leave it: with +0xf8 bit 3 and state +0x1c clear it
+   should be unused **[inf]**; the vendor does not allocate it).
+3. Image state 0xf040011000: +0 f8060299 -> **f806029c**, +8 -> **0036f000**, +0xc -> **4007c080**, +0x1c -> **0**.
+4. USC 0xe000249400 +c: 80004440 -> **80004400**; USC 0xe00024a000 +0/+4/+c -> **2520019c / 80000478 / 80004480**.
+5. Only for the vendor-style cross-check copy: 0xf040031000 the same as 3 (+0 f80c0b61 -> f80c0b64).
+6. rawtri.c (another agent's file, not changed here): after the 130.10 fence, read `image->cpu` (VA 0x800036f000,
+   already mapped CPU-visible, flags Z|0x333) as 32 rows of 0x80 bytes and run the same pixel check as `do_copy`;
+   keep the TDM copy as a second opinion (it must then agree), then drop it. Nothing else in rawtri depends on FBC.
+   rawtri's baseline guard (ta[33]/d3[26] == 0x001f001f) still passes, so no other rawtri change is needed.
+   For other sizes: generate without `--keeplayout` and make rawtri take the image/readback/constants/vertex
+   addresses and SIZE from the inputs instead of the #defines (VA_IMAGE, VA_READBACK, VA_CONST, 0x8000372000, SIZE).
+The Rust `draw` needs the same 9 words (3D +0xf8, 4 image-state, 4 USC; 4 more copy-source words only for the cross-check copy) as parameters of the target (layout bit, FBC bit, state +0/+8/+0xc/+0x1c,
+two USC patches), the size rules of 6.2, and no FBC table.
+Risk: **low-medium**. Every word is measured on a vendor linear render that drew correctly (s08, s14, s16 agree,
+and s09 shows the image memory itself holds the final linear pixels). Open: (a) the two USC patches are copied, not
+understood: right for 32x32 and 100x36, unknown elsewhere; (b) CPU cache attributes of our image mapping (0x333 vs the
+vendor's 0x...33 host-visible flags): a stale read would show 0 or old pixels, not a wrong render; the TDM copy
+distinguishes the two; (c) 0xf000010000 (vendor 0x1833, never captured, ours zero) worked for FBC but is untested
+for linear; (d) a wrong state +0xc stride would show as sheared rows, easy to see at 32x32.

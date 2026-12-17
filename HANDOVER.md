@@ -292,7 +292,8 @@ Done: register fields, group length, end of program, own sub/mul chains (bit 45)
 operations of any length in compute; load/store count and stride on the GPU (`pvr/ISA-NOTES.md`); PDS data, descriptor and stream rebuilt byte
 for byte offline (`pvr/tools/pds.py`, `pvr/PDS-NOTES.md`, run on the GPU: 7 of 7).
 Target size: `pvr/tools/mksize.py` makes the 64x64 inputs from the 32x32 ones (equal to the capture in every word that can be checked; a fit to
-those two sizes; 64x64 drawn by our own submit, 4032 of 4032 checked pixels right). Uncompressed targets: not captured yet, plan of 16 captures in `pvr/TARGET-NOTES.md`.
+those two sizes; 64x64 drawn by our own submit, 4032 of 4032 checked pixels right). Any size, linear and BGRA8 targets are decoded from 16
+captures (`pvr/TARGET-NOTES.md` 6; not run as our own yet, the first linear render is prepared there).
 Vertex side: PDS programs and the draw stream are rebuilt from fields, 16 of 16 held-out captures byte for byte (`pvr/tools/vtx.py`, `pvr/VERTEX-NOTES.md`);
 the vertex-buffer draw has one capture only, the vertex program's output groups are open.
 Rust: `smelt/` (crate `smelt-kmd`) is the kernel interface layer; its `tri` example sends the same packets as `rawtri --dry --kick` (330 of 330) and

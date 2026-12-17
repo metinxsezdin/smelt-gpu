@@ -1,29 +1,71 @@
 #!/usr/bin/env python3
-"""Make rawtri inputs (tri.cmd, tri_va.bin) for another target size from the 32x32 baseline, using the size
-formulas of TARGET-NOTES.md. Optionally compare the result with a vendor capture of that size.
+"""Make rawtri inputs (tri.cmd, tri_va.bin) for another target size, tiling and format from the 32x32 optimal rgba8
+baseline, using the rules of TARGET-NOTES.md section 6. Optionally compare with vendor captures.
 
-usage: mksize.py IN_DIR W H OUT_DIR [--check LOG MAP]
+usage: mksize.py IN_DIR W H OUT_DIR [--linear] [--bgra8] [--fitonly] [--strict] [--check LOG MAP]... [--checkva VA]...
 IN_DIR   holds the 32x32 baseline tri.cmd and tri_va.bin (tools/mktri.py output; vendor data, keep out of the repo)
-W H      new size. Only W == H, multiples of 32, are backed by measurements (32 and 64); others are refused
-         unless --force (the allocation padding and the w/h order of the fields are not settled).
+W H      new size, 1..4096 (rules fitted on 32..256; see the [fit]/[guess] marks).
+--linear linear (uncompressed) target: no FBC table, image address in the target's image state, stride field.
+--bgra8  B8G8R8A8 instead of R8G8B8A8.
+--nofbc  optimal (twiddled) but uncompressed, as the vendor does for storage=1 or mutable=1 [meas 32x32 only].
+--fitonly use only what was learned from the fit runs (r02 r07 s01 s02 s04 s05 s07 s08 s10 s11): drops the table
+         entries read from the held-out runs s03, s06, s13 (USC words for 16/64 tiles, linear USC +0xc of 100x36,
+         FBC nibble at 256) and uses the +0x84 constant fitted without s13. For the held-out score.
+--keeplayout keep every baseline address (rawtri's compiled-in layout); only sizes whose image and readback fit
+         the baseline windows (e.g. 32x32 linear). Output then differs from the vendor's in addresses only.
+--strict refuse when a rule is a [guess] (warnings).
 OUT_DIR  receives tri.cmd and tri_va.bin (vendor data, do not commit).
---check LOG MAP   fulllog_gfx log and its dump taken at the copy submit (NAME.log, NAME.map) of a vendor run of
-         that size: prints right/total words for tri.cmd and for every buffer of tri_va.bin (buffers matched to the
-         dump by size and content), and lists the wrong words.
+--check LOG MAP  fulllog_gfx log + dump at the copy submit (NAME.log, NAME.map) of a vendor run with the same
+         arguments: right/total for tri.cmd and for every buffer of tri_va.bin found in the dump.
+--only VA,VA..   with --checkva: score only these buffers (hex GPU addresses).
+--checkva VA     vadump_gfx dump (NAME.va) of a vendor run with the same arguments: right/total over every buffer.
 
-Not handled (rawtri itself): rawtri.c has the 32x32 addresses, image size and pixel check compiled in; a run at
-another size also needs those changed.
+Not handled (rawtri itself): rawtri.c has the 32x32 image size, pixel check and readback layout compiled in.
 """
 import struct, sys
 
 PARTS = [('ctxF', 0x78), ('ctxG', 0xf8), ('TA', 176), ('3D', 584), ('TDM', 56)]
-IMAGE = 0x800036f000          # colour target VA in the baseline (6.31/6.33 mapping)
-MOVE_FROM = 0x8000371000      # everything of heap 0x80 from here on is allocated after the image [meas]
-MOVE_TO = 0x8000400000
+IMAGE = 0x800036f000          # colour target VA: first heap-0x80 allocation of the run, does not move [meas]
 BASE = 32
+
+# USC words 0xe000249400 +0/+4/+8/+c (= 0xe000246000 +0x3400..) by number of 32x32 tiles [meas, table only]:
+# +4/+c low byte 0x40 >> log2(tiles) up to 8 tiles; 16 and 64 tiles change +0 and +8 too (another form).
+USC_TILES = {1: (0x0000019c, 0x80000440, 0x6520019c, 0x80004440), 2: (0x0000019c, 0x80000420, 0x6520019c, 0x80004420),
+             4: (0x0000019c, 0x80000410, 0x6520019c, 0x80004410), 8: (0x0000019c, 0x80000408, 0x6520019c, 0x80004408),
+             16: (0x4000019c, 0x80000400, 0x0128019c, 0x80004400), 64: (0x0400019c, 0x80000400, 0x6128019c, 0x80004400)}
+HELD_TILES = {16, 64}                      # learned from s03, s06
+# Linear: +c differs from +4 [meas]: 32x32 -> 0x00 (s08), 100x36 -> 0x60 (s13). Rule unknown.
+USC_LINEAR_C = {(32, 32): 0x80004400, (100, 36): 0x80004460}
+HELD_LINEAR = {(100, 36)}
+K84, K84_FIT = 10.92820011, 10.928199958801269   # 3D +0x84/+0x88 = f32(K * n) [fit]; K84_FIT without s13
 
 
 def page(n): return (n + 0xfff) & ~0xfff
+def rup(n, m): return (n + m - 1) // m * m
+def p2(n): return 1 << max(0, (n - 1).bit_length())
+def clog2(n): return max(0, (n - 1).bit_length())
+def f32(x): return struct.unpack('<I', struct.pack('<f', x))[0]
+def fl(u): return struct.unpack('<f', struct.pack('<I', u))[0]
+
+
+def layout(W, H, linear, fbc=True, fitonly=False):
+    """Heap-0x80 addresses after the image [fit: r02 r07 s01 s02 s04 s05 s08].
+    Optimal: image padded to powers of two (rounding to 32 fits the same runs) + one page (FBC header).
+    Linear: rowPitch = W*4, no header. The SPM buffer keeps the padded size even for linear (s13).
+    Readback buffer W*H*4; the next allocation follows at page(W*H*4 + 1)."""
+    Wp, Hp = p2(W), p2(H)
+    a = {'image': IMAGE}
+    a['spm'] = IMAGE + (page(W * 4 * H) if linear else page(Wp * Hp * 4) + (0x1000 if fbc else 0))
+    a['vert'] = a['spm'] + page(Wp * Hp * 4)
+    a['rb'] = a['vert'] + 0x1000
+    a['const'] = a['rb'] + page(W * H * 4 + 1)
+    # 256x256 (64 tiles): one more 0x1000 vendor allocation (flags 0x80000333, unreferenced, not dumped) lies between
+    # the constants and the TDM stream [meas s06; threshold between 16 and 64 tiles a guess]. Matters only for
+    # equality with vendor captures, not for rawtri.
+    extra = 0x1000 if ((W + 31) // 32) * ((H + 31) // 32) > 16 and not fitonly else 0
+    a['tdm'] = a['const'] + 0x20000 + extra
+    a['end'] = a['tdm'] + 0x20000
+    return a
 
 
 def read_cmd(p):
@@ -40,133 +82,205 @@ def write_cmd(p, r):
 def read_va(p):
     d = open(p, 'rb').read(); o = 0; B = []
     while o + 24 <= len(d):
-        va, ln, fl = struct.unpack('<QQQ', d[o:o + 24]); o += 24
-        B.append([va, ln, fl, list(struct.unpack('<%dI' % (ln // 4), d[o:o + ln]))]); o += ln
+        va, ln, fl_ = struct.unpack('<QQQ', d[o:o + 24]); o += 24
+        B.append([va, ln, fl_, list(struct.unpack('<%dI' % (ln // 4), d[o:o + ln]))]); o += ln
     return B
 
 
 def write_va(p, B):
-    open(p, 'wb').write(b''.join(struct.pack('<QQQ', va, ln, fl) + struct.pack('<%dI' % len(w), *w) for va, ln, fl, w in B))
+    open(p, 'wb').write(b''.join(struct.pack('<QQQ', va, ln, f) + struct.pack('<%dI' % len(w), *w) for va, ln, f, w in B))
 
 
-def f32(x): return struct.unpack('<I', struct.pack('<f', x))[0]
-def fl(u): return struct.unpack('<f', struct.pack('<I', u))[0]
+def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, nofbc=False, keep=False):
+    fbc_on = not (linear or nofbc)
+    A0, A1 = layout(BASE, BASE, False), layout(W, H, linear, fbc_on, fitonly)
+    if keep:  # rawtri's fixed layout: image window 0x2000 at IMAGE, nothing moves (the GPU needs no vendor layout)
+        if A1['spm'] - IMAGE > A0['spm'] - IMAGE or page(W * H * 4 + 1) > 0x2000:
+            raise SystemExit('--keeplayout: %dx%d does not fit rawtri\'s 0x2000 image and readback windows' % (W, H))
+        A1 = A0
+    keys = ['spm', 'vert', 'rb', 'const', 'tdm']
+    lo, hi = A0['spm'] & 0xffffffff, A0['end'] & 0xffffffff
 
-
-def generate(cmd, B, W, H):
-    # [inf, one point] every allocation after the image grows by page(w*h*4) - page(32*32*4): the image itself (data +
-    # one header page), the SPM buffer and the vendor's second w*h*4 image. 64x64: 3 * 0x3000 = 0x9000 [meas].
-    # Allocation order after the image [meas, allocs.py]: SPM buffer (w*h*4), vertex buffer (1 page), readback buffer
-    # (w*h*4, then one free page), constants and the rest. Each moves by the growth of what lies before it.
-    grow = page(W * H * 4) - page(BASE * BASE * 4); delta = 3 * grow
-    lo, hi = MOVE_FROM & 0xffffffff, MOVE_TO & 0xffffffff
-
-    def mv(v):  # v: full or low-32 address in [MOVE_FROM, MOVE_TO)
+    def mv(v):  # full or low-32 address inside a moving region of the baseline
         o = v & 0xffffffff
-        return v + (grow if o < 0x372000 else 2 * grow if o < 0x375000 else 3 * grow)
+        for k, nk in zip(keys, keys[1:] + ['end']):
+            if A0[k] & 0xffffffff <= o < A0[nk] & 0xffffffff: return v + A1[k] - A0[k]
+        return v
     rec = {b[0]: b for b in B}
 
-    def reloc_list(w, raw=True, sh=(), need_hi=True):
+    def reloc(w, raw=True, sh=()):
         for i in range(len(w)):
             v = w[i]
-            if raw and lo <= v < hi and (not need_hi or (i + 1 < len(w) and w[i + 1] & 0xff == 0x80)): w[i] = mv(v)
+            if raw and lo <= v < hi and i + 1 < len(w) and w[i + 1] & 0xff == 0x80: w[i] = mv(v)
             for s in sh:
                 if lo >> s <= v < hi >> s: w[i] = mv(v << s) >> s
-    # Buffers that move.
     for b in B:
-        if MOVE_FROM <= b[0] < MOVE_TO: b[0] = mv(b[0])
-    # References: 64-bit pointers (low word, then a word whose low byte is 0x80 = bits 32-39) anywhere [meas: PDS data
-    # 0xda0001f000, 0x8000020d88, texture state 0xf040010000 +0x28, TDM stream 0x8000395000 +0x9c];
-    # >> 2 and >> 3 forms only where measured (VDM stream, the state record at 0x8000020d80).
-    for b in B: reloc_list(b[3])
-    reloc_list(rec[0xeb00002000][3], raw=False, sh=(2, 3))
-    reloc_list(rec[0x8000020000][3], raw=False, sh=(3,))
-    reloc_list(cmd['TDM'])
-    # Size words [meas, square only: order of w and h not settled].
-    sz = (W - 1) | (H - 1) << 16
-    cmd['TA'][0x84 // 4] = sz; cmd['3D'][0x68 // 4] = sz; cmd['3D'][0x6c // 4] = sz
-    for o, v in ((0x100, W - 1), (0x104, H - 1), (0x10c, W - 1)): cmd['3D'][o // 4] = v
-    # Floats: k/size and k*size [meas: exponent only]. x/y assignment guessed.
-    for o, n, inv in ((0x74, W, 1), (0x78, H, 1), (0x7c, W, 1), (0x80, H, 1), (0x84, W, 0), (0x88, H, 0)):
-        v = fl(cmd['3D'][o // 4]); cmd['3D'][o // 4] = f32(v * BASE / n if inv else v * n / BASE)
-    # +0xf8 top byte: two nibbles; 32 -> a5, 64 -> c6. Fits lo = log2, hi = 2*log2 (or bits 29-31 = log2).
-    L = max(W, H).bit_length() - 1
-    cmd['3D'][0xf8 // 4] = (cmd['3D'][0xf8 // 4] & 0x00ffffff) | (L << 24) | ((2 * L) << 28)
-    # VDM viewport/scissor: size << 16 [meas].
+        if A0['spm'] <= b[0] < A0['end']: b[0] = mv(b[0])
+    # 64-bit pointers (low word, then a word whose low byte is 0x80) anywhere; >> 2 / >> 3 forms where measured.
+    for b in B: reloc(b[3])
+    reloc(rec[0xeb00002000][3], raw=False, sh=(2, 3))
+    reloc(rec[0x8000020000][3], raw=False, sh=(3,))
+    reloc(cmd['TDM'])
+
+    # Render size words [meas s05 vs s13]: optimal rounds up to 8 (+0x68, floats), 16 (+0x100/+0x104) and a power
+    # of two (+0x10c); linear uses the exact size. Low half / first of a pair = width [meas s01, s02].
+    W8, H8 = (W, H) if linear else (rup(W, 8), rup(H, 8))
+    W16, H16 = (W, H) if linear else (rup(W, 16), rup(H, 16))
+    sz = (W8 - 1) | (H8 - 1) << 16
+    cmd['TA'][0x84 // 4] = sz
+    d = cmd['3D']
+    d[0x68 // 4] = d[0x6c // 4] = sz
+    d[0x100 // 4] = H16 - 1; d[0x104 // 4] = W16 - 1
+    d[0x10c // 4] = (W if linear else p2(W)) - 1      # linear: W-1 = rowPitch/4 - 1 (not separable here)
+    for o, n in ((0x74, W8), (0x7c, W8), (0x78, H8), (0x80, H8)):
+        d[o // 4] = f32(fl(d[o // 4]) * BASE / n)       # k/n [meas, bit exact on all runs]
+    k = K84_FIT if fitonly else K84
+    d[0x84 // 4] = f32(k * W8); d[0x88 // 4] = f32(k * H8)
+    # 3D +0xf8/+0xfc as one 64-bit word [meas]: bits 24-27 clog2(W), 29-32 clog2(H) (0 for linear); bit 22 twiddled
+    # (clear for linear); bit 3 FBC on (clear for linear, storage, mutable); rgba8 bit 17, bgra8 bit 11.
+    q = d[0xf8 // 4] | d[0xfc // 4] << 32
+    q &= ~((0xf << 24) | (0xf << 29) | (1 << 22) | (1 << 3) | (1 << 17) | (1 << 11))
+    if not linear: q |= clog2(W) << 24 | clog2(H) << 29 | 1 << 22
+    if fbc_on: q |= 1 << 3
+    q |= (1 << 11) if bgra else (1 << 17)
+    d[0xf8 // 4], d[0xfc // 4] = q & 0xffffffff, q >> 32
+    # VDM viewport/scissor [meas]: exact W << 16 at +0x20/+0x30, H << 16 at +0x24/+0x34.
     v = rec[0xeb00002000][3]
     for o, n in ((0x20, W), (0x24, H), (0x30, W), (0x34, H)): v[o // 4] = n << 16
-    # Constants: tiles - 1 (32x32 tiles inferred), size/2 floats, +0x194 (two points only).
-    c = rec[0x8000375000][3]
+    # Constants [meas]: 32x32 tiles of the exact size; floats W/2, W/2, H/2, H/2; +0x194 = (ty-1) | (tx-1) << 18.
+    c = rec[0x8000375000][3]          # rec is keyed by baseline addresses
     tx, ty = (W + 31) // 32, (H + 31) // 32
     c[0x128 // 4] = 0x80000000 | (tx - 1); c[0x12c // 4] = ty - 1
-    for o, n in ((0x130, W), (0x134, H), (0x138, W), (0x13c, H)): c[o // 4] = f32(n / 2)
-    c[0x194 // 4] = 0 if tx * ty == 1 else 0x00040001        # [meas] 1 tile: 0, 2x2 tiles: 0x40001; others unknown
-    # USC code at 0xe000249400 (+0x3404/+0x340c of 0xe000246000): 0x40 (32) / 0x10 (64) in bits 4-7 [meas, 2 points].
-    u = rec[0xe000246000][3]
-    nib = {32: 0x4, 64: 0x1}.get(max(W, H))
-    if nib is None: print('warning: USC word for size %d unknown, kept' % max(W, H))
+    for o, n in ((0x130, W), (0x134, W), (0x138, H), (0x13c, H)): c[o // 4] = f32(n / 2)
+    c[0x194 // 4] = (ty - 1) | (tx - 1) << 18
+    # USC words at 0xe000249400 [meas table].
+    u = rec[0xe000246000][3]; t = tx * ty
+    tab = {n: w for n, w in USC_TILES.items() if not (fitonly and n in HELD_TILES)}
+    if t in tab: words = list(tab[t])
     else:
-        for o in (0x3404, 0x340c): u[o // 4] = (u[o // 4] & ~0xf0) | nib << 4
-    # SPM texture states: (A-1) at bits 27-40, (B-1) at bits 42-55 of the 64-bit word [meas, square only].
-    # TDM-time buffers (they exist only in the dump at the copy): the copy's source texture state 0xf040031000 (same
-    # layout) and the TDM stream (+0x8c, +0x90, +0x98, +0xac, +0xb0 = size - 1, order not settled) [meas].
-    ts = [b for b in B if b[0] == 0x8000395000 + delta]
+        n = max(x for x in tab if x <= t) if t >= 1 else 1
+        words = list(tab[n]); warn('warning: USC words for %d tiles unknown; those of %d tiles used [guess]' % (t, n))
+    if not fbc_on and not linear: words[3] = words[3] & ~0xff   # s10, s11: +c low byte 0 [meas, 32x32 only]
+    if linear:
+        lc = {s: w for s, w in USC_LINEAR_C.items() if not (fitonly and s in HELD_LINEAR)}
+        if (W, H) in lc: words[3] = lc[(W, H)]
+        else: words[3] = lc[(32, 32)]; warn('warning: linear USC +0xc for %dx%d unknown; 32x32 value used [guess]' % (W, H))
+    u[0x3400 // 4:0x3410 // 4] = words
+    # USC words at 0xe00024a000 (program of 3D +0x54) [meas s08 s10 s11 s12 s13]: +0/+4/+c change, size-independent,
+    # when there is no FBC (linear, storage, mutable).
+    if not fbc_on:
+        p = rec[0xe00024a000][3]; p[0], p[1], p[3] = 0x2520019c, 0x80000478, 0x80004480
+    # TDM stream [meas]: +0x8c H-1, +0x90 W-1, +0x98 W-1, +0xac W-1, +0xb0 H-1 (exact size, also linear).
+    ts = rec.get(0x8000395000)
     if ts:
-        for o, n in ((0x8c, W), (0x90, H), (0x98, W), (0xac, W), (0xb0, H)): ts[0][3][o // 4] = n - 1
+        for o, n in ((0x8c, H), (0x90, W), (0x98, W), (0xac, W), (0xb0, H)): ts[3][o // 4] = n - 1
+    # Texture/image states [meas]: 64-bit word, (W-1) bits 27-40, (H-1) bits 42-55, exact size.
     for base, o in ((0xf040010000, 0x20), (0xf040011000, 0), (0xf040031000, 0)):
         if base not in rec: continue
-        t = rec[base][3]; q = t[o // 4] | t[o // 4 + 1] << 32
+        t_ = rec[base][3]; q = t_[o // 4] | t_[o // 4 + 1] << 32
         q &= ~((0x3fff << 27) | (0x3fff << 42)); q |= (W - 1) << 27 | (H - 1) << 42
-        t[o // 4], t[o // 4 + 1] = q & 0xffffffff, q >> 32
+        t_[o // 4], t_[o // 4 + 1] = q & 0xffffffff, q >> 32
+    # Target image state 0xf040011000 and copy source 0xf040031000 [meas s07 s08 s10 s12 s13]: +0 bits 0-2 layout
+    # (1 twiddled, 4 linear); +8 VA low 32 (0 with FBC); +0xc 0x40000000 | VA bits 32-39 | (rowPitch/4-1) << 14 for
+    # linear, | 0x2000 with FBC; +0x1c 0x20000 with FBC. bgra8 (target state only): +0 bit 7 -> bit 13, +0x10 = 0x100.
+    for base in (0xf040011000, 0xf040031000):
+        if base not in rec: continue
+        t_ = rec[base][3]
+        if linear:
+            t_[0] = (t_[0] & ~7) | 4; t_[3] = 0x40000000 | (IMAGE >> 32) | (W - 1) << 14
+        elif not fbc_on: t_[3] = 0x40000000 | (IMAGE >> 32)
+        if not fbc_on: t_[2] = IMAGE & 0xffffffff; t_[7] = 0
+        if bgra and base == 0xf040011000: t_[0] = (t_[0] & ~0x80) | 0x2000; t_[4] = 0x100
+    # FBC state table [meas]: entry 0 = (VA >> 8) | 1 (| 4 at 256x256, s06), format word bit 18 = rgba8.
+    fbc = rec.get(0xec00000000)
+    if fbc:
+        if not fbc_on: B.remove(fbc)
+        else:
+            big = max(W, H) >= 256 and not fitonly
+            fbc[3][0] = (IMAGE >> 8 & 0xffffffff) | (4 if big else 1)
+            if big and (W, H) != (256, 256): warn('warning: FBC entry nibble 4 measured at 256x256 only [guess]')
+            if bgra: fbc[3][1] &= ~(1 << 18)
     return cmd, B
 
 
-def check(cmd, B, log, mp, ref_cmd=None, ref_B=None):
-    import re
+def check_log(cmd, B, log, mp, base=None):
+    import re, os
     truth = {}
     for l in open(log):
         m = re.match(r'CMD 130.10 (\S+) size=(\d+) (\w+)', l)
         if m and m.group(1) in ('TA', '3D'): truth[m.group(1)] = bytes.fromhex(m.group(3))
         for k, pre, n in (('ctxF', 'PTR 130.13 +16 ', 0x78), ('ctxG', 'PTR 130.13 +32 ', 0xf8), ('TDM', 'PTR 137.4 +40 ', 56)):
             if l.startswith(pre) and k not in truth: truth[k] = bytes.fromhex(l.split()[-1])[:n]
-    R = T = 0; bad = []
-    skip = {('TA', 0xa0)}  # sync prim FW address: set by rawtri per run
+    R = T = CR = CT = 0; bad = []
     for k, n in PARTS:
         t = struct.unpack('<%dI' % (n // 4), truth[k][:n])
         for i, (a, b) in enumerate(zip(cmd[k], t)):
-            if (k, 4 * i) in skip: continue
+            if (k, 4 * i) == ('TA', 0xa0): continue   # sync prim FW address: set by rawtri per run
             T += 1; R += a == b
+            if base and base[0][k][i] != b: CT += 1; CR += a == b
             if a != b: bad.append('%s +%03x got %08x want %08x' % (k, 4 * i, a, b))
-    print('tri.cmd: %d / %d words right (TA +0xa0 excluded)' % (R, T))
-    sys.path.insert(0, __import__('os').path.dirname(__file__)); import capmap
-    G = capmap.gpu_buffers(log, mp); R2 = T2 = 0; unmatched = 0
-    for va, ln, fl_, w in B:
-        if va not in G or len(G[va]) != ln:
-            unmatched += 1; print('  %x (%x bytes): not in the dump%s' % (va, ln, '' if va not in G else ' with this size')); continue
-        y = struct.unpack('<%dI' % (ln // 4), G[va]); r = sum(1 for p, q in zip(w, y) if p == q); R2 += r; T2 += len(w)
+    print('tri.cmd: %d / %d words right (TA +0xa0 excluded)%s' % (R, T, '; changed from the baseline: %d / %d' % (CR, CT) if base else ''))
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import capmap
+    R2, T2, bad2 = cmp_bufs(B, capmap.gpu_buffers(log, mp), 'dump', base)
+    report(bad + bad2)
+    return (R, T), (R2, T2)
+
+
+def cmp_bufs(B, G, what, base=None, only=None):
+    R = T = n = CR = CT = 0; bad = []; miss = []
+    for va, ln, _, w in B:
+        if va not in G or len(G[va]) != ln: miss.append('%x' % va); continue
+        if only and va not in only: continue
+        y = struct.unpack('<%dI' % (ln // 4), G[va]); n += 1
+        w0 = base[1].get(id(w)) if base else None
         for i, (p, q) in enumerate(zip(w, y)):
+            T += 1; R += p == q
+            if w0 is not None and w0[i] != q: CT += 1; CR += p == q
             if p != q: bad.append('%x +%05x got %08x want %08x' % (va, 4 * i, p, q))
-    print('tri_va.bin: %d / %d words right in %d buffers found in the dump (%d not found)' % (R2, T2, len(B) - unmatched, unmatched))
-    for x in bad[:60]: print('  WRONG', x)
-    if len(bad) > 60: print('  ... %d more' % (len(bad) - 60))
-    return R + R2, T + T2
+    print('tri_va.bin: %d / %d words right in %d buffers found in the %s%s; not there: %s' % (R, T, n, what,
+          '; changed from the baseline: %d / %d' % (CR, CT) if base else '', ' '.join(miss) or '-'))
+    return R, T, bad
+
+
+def check_va(B, vadump, base=None, only=None):
+    G = {va: struct.pack('<%dI' % len(w), *w) for va, ln, f, w in read_va(vadump)}
+    for va in sorted(set(G) - {b[0] for b in B}): print('  %x: in the vendor dump, not generated' % va)
+    R, T, bad = cmp_bufs(B, G, 'va dump', base, only); report(bad)
+    return R, T
+
+
+def report(bad):
+    for x in bad[:40]: print('  WRONG', x)
+    if len(bad) > 40: print('  ... %d more' % (len(bad) - 40))
 
 
 def main():
-    a = sys.argv[1:]; force = '--force' in a; a = [x for x in a if x != '--force']
-    chk = None
-    if '--check' in a:
-        i = a.index('--check'); chk = a[i + 1:i + 3]; a = a[:i] + a[i + 3:]
+    a = sys.argv[1:]
+    flags = {x for x in a if x in ('--linear', '--bgra8', '--strict', '--fitonly', '--nofbc', '--keeplayout')}
+    a = [x for x in a if x not in flags]
+    chk, chv = [], []; a8 = None
+    if '--only' in a:
+        i = a.index('--only'); a8 = a[i + 1]; a = a[:i] + a[i + 2:]
+    while '--check' in a:
+        i = a.index('--check'); chk.append(a[i + 1:i + 3]); a = a[:i] + a[i + 3:]
+    while '--checkva' in a:
+        i = a.index('--checkva'); chv.append(a[i + 1]); a = a[:i] + a[i + 2:]
     if len(a) != 4: sys.exit(__doc__)
     ind, W, H, out = a[0], int(a[1], 0), int(a[2], 0), a[3]
-    if not force and (W != H or W % 32 or W < 32 or W > 64):
-        sys.exit('size %dx%d is not backed by measurements (only 32x32 and 64x64); --force to try' % (W, H))
-    cmd = read_cmd(ind + '/tri.cmd'); B = read_va(ind + '/tri_va.bin')
-    cmd, B = generate(cmd, B, W, H)
+    lin, bgra = '--linear' in flags, '--bgra8' in flags
+    if not (1 <= W <= 4096 and 1 <= H <= 4096): sys.exit('size out of range')
+    warns = []
+    cmd0, B0 = read_cmd(ind + '/tri.cmd'), read_va(ind + '/tri_va.bin')
+    base = ({k: list(v) for k, v in cmd0.items()}, {id(b[3]): list(b[3]) for b in B0})  # for the changed-word score
+    cmd, B = generate(cmd0, B0, W, H, lin, bgra, '--fitonly' in flags, warns.append, '--nofbc' in flags, '--keeplayout' in flags)
+    for w in warns: print(w)
+    if '--strict' in flags and warns: sys.exit('refused (--strict)')
     import os; os.makedirs(out, exist_ok=True)
     write_cmd(out + '/tri.cmd', cmd); write_va(out + '/tri_va.bin', B)
-    print('wrote %s/tri.cmd and %s/tri_va.bin for %dx%d' % (out, out, W, H))
-    if chk: check(cmd, B, chk[0], chk[1])
+    print('wrote %s/tri.cmd and %s/tri_va.bin for %dx%d %s %s' % (out, out, W, H, 'linear' if lin else 'optimal', 'bgra8' if bgra else 'rgba8'))
+    only = {int(x, 16) for x in a8.split(',')} if a8 else None
+    for log, mp in chk: check_log(cmd, B, log, mp, base)
+    for v in chv: check_va(B, v, base, only)
 
 
 if __name__ == '__main__':
