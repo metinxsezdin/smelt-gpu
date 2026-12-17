@@ -527,7 +527,7 @@ impl PvrExecutor {
             return Err(ExecError::DrawCount(p.draws.len()));
         }
         let dr = &p.draws[0];
-        if dr.primitive != TRIANGLE || dr.count == 0 || dr.count % 3 != 0 {
+        if dr.primitive != TRIANGLE || dr.count == 0 || dr.count % 3 != 0 || dr.index.is_some() {
             return Err(ExecError::Primitive { primitive: dr.primitive, count: dr.count });
         }
         let format = match p.target.pixel_format {
@@ -843,4 +843,233 @@ mod pass_limit_tests {
             assert!(matches!(pass_limit(d, t, w, h, f), Err(ExecError::PassLimit(_))), "{d} {t} {w}x{h} {f}");
         }
     }
+}
+
+// ---------------------------------------------------------------- the iOS render-server pass (step c, offline)
+
+/// A pipeline the iOS path draws: both functions with their constants, and the colour formats (index, format).
+/// The table is the caller's input (from the census of a recording, never in git).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IosPipeline {
+    pub vertex: FnRef,
+    pub fragment: FnRef,
+    pub colors: Vec<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IosTable(pub Vec<IosPipeline>);
+
+/// Premultiplied over on c0: (one, oneMinusSourceAlpha, add) for RGB and alpha, all channels (census.py PREMUL).
+const PREMUL_OVER: crate::objects::Blend = [1, 5, 0, 1, 5, 0, 15];
+/// The iOS 3-target layout around c0 (IOS-SHADER-NEEDS 2026-12-18; smelt-cmd `passes::ios_attachments`):
+/// c1 RGBA16Float, c2 R32Float, neither loaded nor stored.
+const IOS_MORE: [(u64, u64); 2] = [(1, 115), (2, 55)];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IosAttachment {
+    pub index: u64,
+    pub format: u64,
+    pub width: u64,
+    pub height: u64,
+    pub load: u64,
+    pub store: u64,
+}
+
+/// One planned draw: everything the job reads, as offsets into the buffers the draw bound.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IosDrawPlan {
+    pub vertex: FnRef,
+    pub fragment: FnRef,
+    pub primitive: u64,
+    pub index: translate::IndexDesc,
+    /// Lowest and highest vertex the indices name.
+    pub vertices: (u32, u32),
+    pub layout: crate::objects::VertexLayout,
+    /// (index, offset in the buffer, bytes the layout needs (0 for buffers the layout does not read)).
+    pub vertex_buffers: Vec<(u64, u64, u64)>,
+    pub fragment_buffers: Vec<(u64, u64)>,
+    /// (index, format, width, height).
+    pub fragment_textures: Vec<(u64, u64, u64, u64)>,
+    pub fragment_samplers: Vec<(u64, [u64; 3])>,
+    pub viewport: [f64; 6],
+    pub scissor: [u64; 4],
+    /// The programs: TODO hooks until step (a) lands (our vertex program, the specialised fragment compile).
+    pub vertex_program: String,
+    pub fragment_program: String,
+}
+
+/// The planned job for one iOS pass. `build` is the pass builder's hook (smelt-cmd `passes::ios_pass`, step b).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IosJob {
+    pub target: IosAttachment,
+    pub more: Vec<IosAttachment>,
+    pub draws: Vec<IosDrawPlan>,
+    pub build: String,
+}
+
+impl IosJob {
+    /// The job as text lines: the format of the frozen prediction (hybrid/ios-pass-prediction.txt).
+    pub fn lines(&self) -> Vec<String> {
+        let t = &self.target;
+        let mut v = vec!["accept".to_string(), format!("target c0 fmt={} {}x{} load={} store={}", t.format, t.width, t.height, t.load, t.store)];
+        for a in &self.more {
+            v.push(format!("attachment c{} fmt={} load={} store={}", a.index, a.format, a.load, a.store));
+        }
+        let list = |x: &[u32]| x.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        for (i, d) in self.draws.iter().enumerate() {
+            v.push(format!("draw {i} vertex={} constants={} fragment={} constants={} blend=premul-over primitive={}",
+                d.vertex.function, d.vertex.constants.len(), d.fragment.function, d.fragment.constants.len(), d.primitive));
+            let w = if d.index.index_type == 0 { 2 } else { 4 };
+            v.push(format!("draw {i} index type={} count={} offset={} bytes={} values={} vertices={}..={}", d.index.index_type,
+                d.index.values.len(), d.index.offset, w * d.index.values.len(), list(&d.index.values), d.vertices.0, d.vertices.1));
+            let attrs: Vec<String> = d.layout.attributes.iter().map(|a| format!("{}:{}@{}", a.0, a.1, a.2)).collect();
+            let (lb, stride) = d.layout.layouts[0];
+            v.push(format!("draw {i} layout buffer={lb} stride={stride} attributes={}", attrs.join(",")));
+            for (k, off, need) in &d.vertex_buffers {
+                v.push(if *need > 0 { format!("draw {i} vertex-buffer {k} offset={off} needed={need}") } else { format!("draw {i} vertex-buffer {k} offset={off}") });
+            }
+            for (k, off) in &d.fragment_buffers {
+                v.push(format!("draw {i} fragment-buffer {k} offset={off}"));
+            }
+            for (k, f, w, h) in &d.fragment_textures {
+                v.push(format!("draw {i} fragment-texture {k} fmt={f} {w}x{h}"));
+            }
+            for (k, f) in &d.fragment_samplers {
+                v.push(format!("draw {i} fragment-sampler {k} min={} mag={} mip={}", f[0], f[1], f[2]));
+            }
+            let vp = d.viewport;
+            let s = d.scissor;
+            v.push(format!("draw {i} viewport={},{},{},{} scissor={},{},{},{}", vp[0], vp[1], vp[2], vp[3], s[0], s[1], s[2], s[3]));
+            v.push(format!("draw {i} program vertex={}", d.vertex_program));
+            v.push(format!("draw {i} program fragment={}", d.fragment_program));
+        }
+        v.push(format!("build {}", self.build));
+        v
+    }
+}
+
+/// The iOS render-server pass shape (step c of the integration plan): one render pass with c0 BGRA8 (load or
+/// clear, stored) and the c1 RGBA16Float / c2 R32Float companions, indexed triangle draws whose pipelines are all
+/// in `table` with premultiplied-over blending on c0, a vertex descriptor, fragment buffers / textures / samplers.
+/// Anything else is refused with the reason (the pass then stays on Vulkan). Plans only: nothing is built or run;
+/// the programs and the pass blocks are TODO hooks for steps (a) and (b).
+pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecError> {
+    let report = translate::translate(list);
+    let f = &report.frame;
+    if f.passes.len() != 1 || !f.readbacks.is_empty() || !f.computes.is_empty() {
+        return Err(ExecError::NotOneRenderPass { passes: f.passes.len(), blits: f.readbacks.len(), computes: f.computes.len() });
+    }
+    // Viewport and scissor are checked here per draw; any other gap the translator names refuses the pass.
+    let state_ok = |m: &Missing| matches!(m, Missing::RenderState(s) if s.starts_with("viewport") || s.starts_with("scissor"));
+    if let Some(m) = report.missing.iter().find(|m| matches!(m, Missing::Malformed(_) | Missing::RenderState(_)) && !state_ok(m)) {
+        return Err(ExecError::Translate(m.clone()));
+    }
+    let p: &PassDesc = &f.passes[0];
+    let (w, h) = (p.target.width, p.target.height);
+    if p.target.pixel_format != BGRA8 {
+        return Err(ExecError::TargetFormat(p.target.pixel_format));
+    }
+    if !matches!(p.load, 1 | 2) || p.store != 1 {
+        return Err(ExecError::LoadAction(p.load));
+    }
+    let tex_desc = |id: &reims_vgpu_vulkan::core::platform::ObjId| list.refs.textures.get(id).map(|t| t.0.d.lock().desc);
+    let mut more = Vec::new();
+    for (k, &(index, format)) in IOS_MORE.iter().enumerate() {
+        let m = p.more.get(k).filter(|m| m.0 == index)
+            .ok_or_else(|| ExecError::Target(format!("colour attachment {index} missing (the iOS 3-target layout)")))?;
+        let d = m.1.as_ref().and_then(tex_desc).ok_or_else(|| ExecError::Target(format!("c{index} texture not kept")))?;
+        if d.pixel_format != format || (d.width, d.height) != (w, h) || m.3 != 0 {
+            return Err(ExecError::Target(format!("c{index}: format {} {}x{} store {} (the iOS layout: {format} {w}x{h}, not stored)",
+                d.pixel_format, d.width, d.height, m.3)));
+        }
+        more.push(IosAttachment { index, format, width: w, height: h, load: m.2, store: m.3 });
+    }
+    if p.more.len() != IOS_MORE.len() {
+        return Err(ExecError::Target(format!("{} colour attachments (the iOS layout has 3)", p.more.len() + 1)));
+    }
+    if p.draws.is_empty() {
+        return Err(ExecError::DrawCount(0));
+    }
+    let tris: u64 = p.draws.iter().map(|d| d.count / 3).sum();
+    pass_limit(p.draws.len(), tris, w, h, 0)?;
+    let buf_len = |id| list.refs.buffers.get(id).map(|b| b.0.d.lock().bytes.len() as u64).unwrap_or(0);
+    let mut draws = Vec::new();
+    for (i, d) in p.draws.iter().enumerate() {
+        let pl = list.refs.render_pipelines.get(&d.pipeline).ok_or_else(|| ExecError::Translate(Missing::Malformed("pipeline not kept".into())))?;
+        let pd = pl.0.d.lock();
+        let frag = d.fragment_fn.clone();
+        let blend = pd.blends.iter().find(|b| b.0 == 0).map(|b| b.1);
+        let names = format!("{} + {}", d.vertex_fn.function, frag.as_ref().map_or("(none)", |f| f.function.as_str()));
+        let refuse = |why: String| ExecError::Shader { vertex: Box::new(d.vertex_fn.clone()), fragment: frag.clone().map(Box::new), why: format!("draw {i}: {why}") };
+        let known = frag.as_ref().is_some_and(|f| table.0.iter().any(|k| k.vertex == d.vertex_fn && &k.fragment == f && k.colors == pd.colors));
+        if !known {
+            return Err(refuse(format!("pipeline {names} (c0 blend {}) is not in the iOS table", if blend.is_some() { "on" } else { "off" })));
+        }
+        if blend != Some(PREMUL_OVER) {
+            return Err(refuse(format!("pipeline {names}: c0 blend {blend:?} is not premultiplied over")));
+        }
+        let index = d.index.clone().filter(|_| d.primitive == TRIANGLE && d.count > 0 && d.count % 3 == 0)
+            .ok_or(ExecError::Primitive { primitive: d.primitive, count: d.count })?;
+        let layout = pd.layout.clone().filter(|l| l.layouts.len() == 1 && l.layouts[0].1 > 0)
+            .ok_or_else(|| refuse("not one vertex buffer layout".into()))?;
+        let (lb, stride) = layout.layouts[0];
+        let lo = *index.values.iter().min().unwrap_or(&0);
+        let hi = *index.values.iter().max().unwrap_or(&0);
+        let need = (u64::from(hi) + 1) * stride;
+        let mut vbs: Vec<(u64, u64, u64)> = Vec::new();
+        for (k, bytes, id, _) in &d.vertex_buffers {
+            let n = if *k == lb { need } else { 0 };
+            if n > bytes.len() as u64 {
+                return Err(ExecError::MissingData(format!("draw {i}: vertex buffer {k} holds {} bytes, {n} needed", bytes.len())));
+            }
+            vbs.push((*k, buf_len(id) - bytes.len() as u64, n));
+        }
+        if !vbs.iter().any(|b| b.0 == lb) {
+            return Err(ExecError::MissingData(format!("draw {i}: vertex buffer {lb} (the layout's) not bound")));
+        }
+        vbs.sort();
+        let mut fbs: Vec<(u64, u64)> = d.fragment_buffers.iter().map(|(k, b, id, _)| (*k, buf_len(id) - b.len() as u64)).collect();
+        fbs.sort();
+        let mut texs = Vec::new();
+        for (k, t) in &d.fragment_textures {
+            let td = tex_desc(t).ok_or_else(|| ExecError::Translate(Missing::Malformed(format!("fragment texture {k} not kept"))))?;
+            texs.push((*k, td.pixel_format, td.width, td.height));
+        }
+        texs.sort();
+        let mut smps = d.fragment_samplers.clone();
+        smps.sort();
+        let full = [0.0, 0.0, w as f64, h as f64, 0.0, 1.0];
+        let viewport = d.viewport.unwrap_or(full);
+        if viewport != full {
+            return Err(refuse(format!("viewport {viewport:?} (not the whole {w}x{h} target)")));
+        }
+        let scissor = d.scissor.unwrap_or([0, 0, w, h]);
+        if scissor[2] == 0 || scissor[3] == 0 || scissor[0] + scissor[2] > w || scissor[1] + scissor[3] > h {
+            return Err(refuse(format!("scissor {scissor:?} outside the {w}x{h} target")));
+        }
+        draws.push(IosDrawPlan {
+            vertex_program: format!("TODO(a) {}: our vertex program", d.vertex_fn.function),
+            fragment_program: format!("TODO(a) {}: compile the specialised function", frag.as_ref().map_or("", |f| f.function.as_str())),
+            vertex: d.vertex_fn.clone(),
+            fragment: frag.unwrap_or_else(|| d.vertex_fn.clone()),
+            primitive: d.primitive,
+            vertices: (lo, hi),
+            index,
+            layout,
+            vertex_buffers: vbs,
+            fragment_buffers: fbs,
+            fragment_textures: texs,
+            fragment_samplers: smps,
+            viewport,
+            scissor,
+        });
+    }
+    // Step (b): smelt-cmd passes::ios_pass builds the pass blocks, today for 32x32 with c0 Clear only (pm2/pm4).
+    let build = if (w, h) == (32, 32) && p.load == 2 {
+        "TODO(b) passes::ios_pass: inputs (IosPlaces, IosInputs) not wired".to_string()
+    } else {
+        format!("TODO(b) passes::ios_pass: 32x32 clear only; this pass is {w}x{h}, c0 {}", if p.load == 2 { "clear" } else { "load" })
+    };
+    let target = IosAttachment { index: 0, format: BGRA8, width: w, height: h, load: p.load, store: p.store };
+    Ok(IosJob { target, more, draws, build })
 }

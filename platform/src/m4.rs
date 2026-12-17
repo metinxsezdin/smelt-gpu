@@ -101,16 +101,27 @@ pub fn replace_region(t: &PvrTexture, region: MtlRegion, level: u64, slice: u64,
 
 pub fn render_pipeline(desc: &FullRenderPipelineDesc<'_, P>) -> Result<Option<PvrRenderPipeline>, NsErrorText> {
     let sel = "newRenderPipelineStateWithDescriptor:error:";
-    if desc.vertex_descriptor.is_some() || desc.raster_sample_count > 1 || desc.depth_pixel_format != 0 || desc.stencil_pixel_format != 0 {
+    if desc.raster_sample_count > 1 || desc.depth_pixel_format != 0 || desc.stencil_pixel_format != 0 {
         return Err(ns_unsupported(sel));
     }
+    // Vertex descriptor and blending are kept for the executor, which decides per pass (pvrexec plan_ios);
+    // nothing is promised here beyond keeping them.
+    let layout = desc.vertex_descriptor.as_ref().map(|v| crate::objects::VertexLayout {
+        layouts: v.layouts.iter().map(|l| (l.buffer_index, l.stride)).collect(),
+        attributes: v.attributes.iter().map(|a| (a.attribute_index, a.format, a.offset, a.buffer_index)).collect(),
+    });
     let mut colors = Vec::new();
+    let mut blends = Vec::new();
     for (i, c) in &desc.colors {
         if c.pixel_format == 0 {
             continue;
         }
-        if crate::caps::bpp(c.pixel_format).is_none() || c.blending_enabled {
+        if crate::caps::bpp(c.pixel_format).is_none() {
             return Err(ns_unsupported(sel));
+        }
+        if c.blending_enabled {
+            blends.push((*i, [c.source_rgb_blend_factor, c.destination_rgb_blend_factor, c.rgb_blend_operation,
+                c.source_alpha_blend_factor, c.destination_alpha_blend_factor, c.alpha_blend_operation, c.write_mask]));
         }
         colors.push((*i, c.pixel_format));
     }
@@ -119,6 +130,8 @@ pub fn render_pipeline(desc: &FullRenderPipelineDesc<'_, P>) -> Result<Option<Pv
         fragment: desc.fragment.map(fn_ref),
         fragment_air: desc.fragment.map(|f| f.0.d.lock().air.clone()),
         colors,
+        blends,
+        layout,
     })))
 }
 
@@ -131,23 +144,35 @@ pub fn compute_pipeline(desc: &FullComputePipelineDesc<'_, P>) -> Result<Option<
 
 fn fn_ref(f: &PvrFunction) -> FnRef {
     let d = f.0.d.lock();
-    FnRef { library_hash: d.library_hash, function: d.name.clone() }
+    FnRef { library_hash: d.library_hash, function: d.name.clone(), constants: d.constants.clone() }
 }
 
 pub fn set_color(p: &PvrPassDesc, index: u64, set: &ColorAttachmentSet<'_, P>) -> RaiseResult<()> {
-    if index != 0 {
-        return Err(unsupported("colorAttachments[n>0]"));
+    if index > 7 {
+        return Err(unsupported("colorAttachments[n>7]"));
     }
     if set.resolve_texture.is_some_and(|t| t.is_some()) {
         return Err(unsupported("resolveTexture"));
     }
     let mut d = p.0.d.lock();
-    let c = &mut d.color0;
+    let d = &mut *d;
+    let (c, tex) = if index == 0 {
+        (&mut d.color0, &mut d.color0_texture)
+    } else {
+        let at = match d.more.iter().position(|m| m.0 == index) {
+            Some(at) => at,
+            None => {
+                d.more.push((index, Default::default(), None));
+                d.more.len() - 1
+            }
+        };
+        let m = &mut d.more[at];
+        (&mut m.1, &mut m.2)
+    };
     if let Some(t) = set.texture {
         c.texture = t.map(|t| t.id());
-        d.color0_texture = t.map(Handle::clone_ref);
+        *tex = t.map(Handle::clone_ref);
     }
-    let c = &mut d.color0;
     if let Some(v) = set.load_action {
         c.load = v;
     }
@@ -164,6 +189,8 @@ pub fn color_state(p: &PvrPassDesc, index: u64) -> AttachmentState {
     let d = p.0.d.lock();
     if index == 0 {
         AttachmentState { load_action: d.color0.load, store_action: d.color0.store }
+    } else if let Some(m) = d.more.iter().find(|m| m.0 == index) {
+        AttachmentState { load_action: m.1.load, store_action: m.1.store }
     } else {
         AttachmentState::default()
     }
@@ -238,6 +265,24 @@ pub fn render(cb: &PvrCmdBuf, enc: ObjId, cmd: RenderCmd<'_, P>) -> Encoded {
         RenderCmd::SetFrontFacingWinding { front_facing_winding } if front_facing_winding <= 1 => Cmd::SetFrontFacing(front_facing_winding),
         RenderCmd::DrawPrimitives { primitive_type, vertex_start, vertex_count } if primitive_type == 3 => {
             Cmd::Draw { primitive: primitive_type, start: vertex_start, count: vertex_count }
+        }
+        RenderCmd::SetFragmentTexture { texture, index } => {
+            if let Some(t) = texture {
+                cb.refs(|r| r.texture(t));
+            }
+            Cmd::SetFragmentTexture { texture: texture.map(Handle::id), index }
+        }
+        RenderCmd::SetFragmentSamplerStates { samplers, range } if samplers.len() as u64 == range.length => {
+            for (k, s) in samplers.iter().enumerate() {
+                cb.push(Cmd::SetFragmentSampler { filters: s.map(|s| s.0.d.lock().filters), index: range.location + k as u64 });
+            }
+            return Encoded::RECORDED;
+        }
+        RenderCmd::DrawIndexedPrimitives { primitive_type, index_count, index_type, index_buffer, index_buffer_offset }
+            if primitive_type == 3 && index_type <= 1 =>
+        {
+            cb.refs(|r| r.buffer(index_buffer));
+            Cmd::DrawIndexed { primitive: primitive_type, count: index_count, index_type, buffer: index_buffer.id(), offset: index_buffer_offset }
         }
         RenderCmd::EndEncoding => return end(cb),
         _ => return refused(cb, sel), // not in M4: recorded nothing

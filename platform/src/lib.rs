@@ -12,6 +12,8 @@
 #[cfg(feature = "api")]
 mod api;
 pub mod caps;
+#[cfg(feature = "hybrid")]
+pub mod hybrid;
 pub mod cmd;
 mod impls;
 mod m4;

@@ -13,7 +13,14 @@ use reims_vgpu_vulkan::core::platform::types::NsErrorText;
 pub enum Cmd {
     /// A render pass: colour attachment 0's target, load/store actions and clear colour.
     BeginRender { color0: Option<ObjId>, load: u64, store: u64, clear: [f64; 4] },
+    /// Colour attachment `index` > 0 of the pass just begun (texture, load, store); they follow `BeginRender`.
+    ColorAttachment { index: u64, texture: Option<ObjId>, load: u64, store: u64 },
     SetRenderPipeline(ObjId),
+    SetFragmentTexture { texture: Option<ObjId>, index: u64 },
+    /// A fragment sampler at `index`: its (min, mag, mip) filters.
+    SetFragmentSampler { filters: Option<[u64; 3]>, index: u64 },
+    /// `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:` (index_type 0: u16, 1: u32).
+    DrawIndexed { primitive: u64, count: u64, index_type: u64, buffer: ObjId, offset: u64 },
     SetVertexBuffer { buffer: ObjId, offset: u64, index: u64 },
     SetFragmentBuffer { buffer: ObjId, offset: u64, index: u64 },
     /// `setViewport:`: origin x, y, width, height, znear, zfar.

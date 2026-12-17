@@ -101,7 +101,7 @@ impl TextureData {
 #[derive(Default, Clone)]
 pub struct ColorAtt { pub texture: Option<ObjId>, pub load: u64, pub store: u64, pub clear: [f64; 4] }
 #[derive(Default)]
-pub struct PassData { pub color0: ColorAtt, pub color0_texture: Option<PvrTexture> }
+pub struct PassData { pub color0: ColorAtt, pub color0_texture: Option<PvrTexture>, pub more: Vec<(u64, ColorAtt, Option<PvrTexture>)> }
 pub struct CmdBufData {
     pub dev: Arc<DeviceState>,
     pub cmds: Vec<Cmd>,
@@ -126,11 +126,20 @@ pub struct SharedEventData {
 pub struct LibraryData { pub air: Arc<Vec<u8>> }
 /// A shader function by what names it: the SHA-256 of its library's bytes, and its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FnRef { pub library_hash: [u8; 32], pub function: String }
+pub struct FnRef { pub library_hash: [u8; 32], pub function: String, pub constants: Vec<FnConstant> }
+/// A function constant as `newFunctionWithName:constantValues:` set it: index, `MTLDataType`, the value's bytes.
+pub type FnConstant = (u32, u32, Vec<u8>);
 /// `air`: the library's bytes, kept so that an executor can compile the function.
-pub struct FunctionData { pub name: String, pub library_hash: [u8; 32], pub air: Arc<Vec<u8>> }
+pub struct FunctionData { pub name: String, pub library_hash: [u8; 32], pub air: Arc<Vec<u8>>, pub constants: Vec<FnConstant> }
 /// `fragment_air`: the fragment function's library bytes (for the executor's compiler).
-pub struct RenderPipelineData { pub vertex: FnRef, pub fragment: Option<FnRef>, pub fragment_air: Option<Arc<Vec<u8>>>, pub colors: Vec<(u64, u64)> }
+pub struct RenderPipelineData { pub vertex: FnRef, pub fragment: Option<FnRef>, pub fragment_air: Option<Arc<Vec<u8>>>, pub colors: Vec<(u64, u64)>, pub blends: Vec<(u64, Blend)>, pub layout: Option<VertexLayout> }
+/// A blending colour attachment: source/destination RGB factor, RGB op, source/destination alpha factor, alpha op, write mask.
+pub type Blend = [u64; 7];
+/// The pipeline's vertex descriptor: (buffer index, stride) per layout, (attribute, format, offset, buffer index) per attribute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VertexLayout { pub layouts: Vec<(u64, u64)>, pub attributes: Vec<(u64, u64, u64, u64)> }
+/// A sampler as the executor needs it today: min, mag and mip filter.
+pub struct SamplerData { pub filters: [u64; 3] }
 pub struct ComputePipelineData { pub function: FnRef }
 
 handle! {
@@ -150,7 +159,7 @@ handle! {
     PvrComputePipeline(ComputePipelineData);
     // Never made by the M4 skeleton (their makers answer unsupported); present for the types.
     PvrHeap(());
-    PvrSampler(());
+    PvrSampler(SamplerData);
     PvrDepthStencil(());
     PvrFence(());
     PvrEvent(());

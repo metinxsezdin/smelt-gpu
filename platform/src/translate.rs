@@ -42,6 +42,27 @@ pub struct DrawDesc {
     /// (index, bytes from the bound offset to the buffer's end, buffer, lent from the guest?)
     pub vertex_buffers: Vec<(u64, Vec<u8>, ObjId, bool)>,
     pub fragment_buffers: Vec<(u64, Vec<u8>, ObjId, bool)>,
+    /// The pipeline the draw used.
+    pub pipeline: ObjId,
+    /// An indexed draw's indices: `count` above is the index count, `start` 0.
+    pub index: Option<IndexDesc>,
+    /// (index, texture) and (index, (min, mag, mip) filters) bound for the fragment stage.
+    pub fragment_textures: Vec<(u64, ObjId)>,
+    pub fragment_samplers: Vec<(u64, [u64; 3])>,
+    /// Viewport and scissor as set in the pass (None: never set).
+    pub viewport: Option<[f64; 6]>,
+    pub scissor: Option<[u64; 4]>,
+}
+
+/// The index buffer of an indexed draw.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexDesc {
+    /// 0: u16, 1: u32 (`MTLIndexType`).
+    pub index_type: u64,
+    pub buffer: ObjId,
+    pub offset: u64,
+    /// The indices as read from the buffer.
+    pub values: Vec<u32>,
 }
 
 /// One render pass: colour attachment 0 and its draws.
@@ -55,6 +76,8 @@ pub struct PassDesc {
     /// smelt-cmd's clear word (ABGR, unorm8, as `Desc::clear`), where there is a clear.
     pub clear_abgr: Option<u32>,
     pub draws: Vec<DrawDesc>,
+    /// Colour attachments 1..: (index, texture, load, store).
+    pub more: Vec<(u64, Option<ObjId>, u64, u64)>,
 }
 
 /// A texture-to-buffer copy (blit).
@@ -191,6 +214,9 @@ pub fn translate(list: &CommandList) -> Report {
     let mut viewport: Option<[f64; 6]> = None;
     let mut scissor: Option<[u64; 4]> = None;
     let mut cull = 0u64;
+    let mut tex: Vec<(u64, ObjId)> = Vec::new();
+    let mut smp: Vec<(u64, [u64; 3])> = Vec::new();
+    let mut pipe: Option<ObjId> = None;
     fn set(v: &mut Vec<(u64, Vec<u8>, ObjId, bool)>, e: (u64, Vec<u8>, ObjId, bool)) {
         v.retain(|x| x.0 != e.0);
         v.push(e);
@@ -223,12 +249,16 @@ pub fn translate(list: &CommandList) -> Report {
                     clear: is_clear.then_some(*clear),
                     clear_abgr: is_clear.then(|| abgr(*clear)),
                     draws: Vec::new(),
+                    more: Vec::new(),
                 });
+                (tex, smp) = (Vec::new(), Vec::new());
+                pipe = None;
             }
             Cmd::SetRenderPipeline(id) => match list.refs.render_pipelines.get(id) {
                 Some(p) => {
                     let d = p.0.d.lock();
                     pipeline = Some((d.vertex.clone(), d.fragment.clone()));
+                    pipe = Some(*id);
                 }
                 None => bad.push(Missing::Malformed(format!("render pipeline {id:?} not kept"))),
             },
@@ -244,8 +274,44 @@ pub fn translate(list: &CommandList) -> Report {
             Cmd::SetScissor(r) => scissor = Some(*r),
             Cmd::SetCullMode(m) => cull = *m,
             Cmd::SetFrontFacing(_) => {} // matters only with culling, which is reported itself
-            Cmd::Draw { primitive, start, count } => {
-                let (Some(pass), Some((v, f))) = (frame.passes.last_mut().filter(|_| enc == Enc::Render), pipeline.clone()) else {
+            Cmd::ColorAttachment { index, texture, load, store } => match frame.passes.last_mut().filter(|_| enc == Enc::Render) {
+                Some(p) => p.more.push((*index, *texture, *load, *store)),
+                None => bad.push(Missing::Malformed("colour attachment outside a render pass".into())),
+            },
+            Cmd::SetFragmentTexture { texture, index } => {
+                tex.retain(|x| x.0 != *index);
+                if let Some(t) = texture {
+                    tex.push((*index, *t));
+                }
+            }
+            Cmd::SetFragmentSampler { filters, index } => {
+                smp.retain(|x| x.0 != *index);
+                if let Some(f) = filters {
+                    smp.push((*index, *f));
+                }
+            }
+            Cmd::Draw { .. } | Cmd::DrawIndexed { .. } => {
+                let (primitive, start, count) = match c {
+                    Cmd::Draw { primitive, start, count } => (primitive, *start, count),
+                    Cmd::DrawIndexed { primitive, count, .. } => (primitive, 0, count),
+                    _ => unreachable!(),
+                };
+                let mut index = None;
+                if let Cmd::DrawIndexed { count, index_type, buffer, offset, .. } = c {
+                    let w = if *index_type == 0 { 2 } else { 4 };
+                    let values = bound(list, *buffer, *offset).and_then(|(b, _)| {
+                        let b = b.get(..usize::try_from(*count).ok()?.checked_mul(w)?)?.to_vec();
+                        Some(b.chunks(w).map(|c| if w == 2 { u32::from(u16::from_le_bytes([c[0], c[1]])) } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) }).collect::<Vec<u32>>())
+                    });
+                    match values {
+                        Some(values) => index = Some(IndexDesc { index_type: *index_type, buffer: *buffer, offset: *offset, values }),
+                        None => {
+                            bad.push(Missing::Malformed(format!("index buffer {buffer:?}: {count} indices not kept")));
+                            continue;
+                        }
+                    }
+                }
+                let (Some(pass), Some((v, f)), Some(pid)) = (frame.passes.last_mut().filter(|_| enc == Enc::Render), pipeline.clone(), pipe) else {
                     bad.push(Missing::Malformed("draw outside a render pass or without a pipeline".into()));
                     continue;
                 };
@@ -261,12 +327,18 @@ pub fn translate(list: &CommandList) -> Report {
                 }
                 pass.draws.push(DrawDesc {
                     primitive: *primitive,
-                    start: *start,
+                    start,
                     count: *count,
                     vertex_fn: v,
                     fragment_fn: f,
                     vertex_buffers: vbs.clone(),
                     fragment_buffers: fbs.clone(),
+                    pipeline: pid,
+                    index: index.take(),
+                    fragment_textures: tex.clone(),
+                    fragment_samplers: smp.clone(),
+                    viewport,
+                    scissor,
                 });
             }
             Cmd::BeginBlit => enc = Enc::Blit,

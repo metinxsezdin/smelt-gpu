@@ -41,7 +41,7 @@ impl GpuDevice<P> for PvrDevice {
     fn new_buffer(&self, desc: BufferDesc<'_>) -> RaiseResult<Option<<P as Platform>::Buffer>> { buffer_from_desc(desc) }
     fn new_heap(&self, desc: &HeapDesc) -> RaiseResult<HeapMade<P>> { Err(unsupported("new_heap")) }
     fn new_heap_over_host_memory( &self, bytes: HostRange<'_>, desc: &HeapDesc, deallocator: Option<NoCopyDeallocator>, ) -> RaiseResult<HeapMade<P>> { Err(unsupported("new_heap_over_host_memory")) }
-    fn new_sampler_state(&self, desc: &SamplerDesc) -> RaiseResult<Option<<P as Platform>::SamplerState>> { Err(unsupported("new_sampler_state")) }
+    fn new_sampler_state(&self, desc: &SamplerDesc) -> RaiseResult<Option<<P as Platform>::SamplerState>> { Ok(Some(PvrSampler::make(SamplerData { filters: [desc.min_filter.unwrap_or(0), desc.mag_filter.unwrap_or(0), desc.mip_filter.unwrap_or(0)] }))) }
     fn new_depth_stencil_state( &self, desc: &DepthStencilDesc, ) -> RaiseResult<Option<<P as Platform>::DepthStencilState>> { Err(unsupported("new_depth_stencil_state")) }
     fn new_indirect_command_buffer( &self, desc: &IcbDesc, max_count: u64, options: u64, ) -> RaiseResult<Option<<P as Platform>::Icb>> { Err(unsupported("new_indirect_command_buffer")) }
     fn new_render_pipeline_state( &self, desc: &RenderPipelineDesc<'_, P>, ) -> Result<Option<<P as Platform>::RenderPipeline>, NsErrorText> { Err(ns_unsupported("new_render_pipeline_state")) }
@@ -73,6 +73,11 @@ impl CommandBuffer<P> for PvrCmdBuf {
         if let Some(t) = &t { self.refs(|r| r.texture(t)); }
         let e = PvrRenderEnc::make(self.clone_ref());
         crate::m4::open_encoder(self, e.id(), Cmd::BeginRender { color0: c.texture, load: c.load, store: c.store, clear: c.clear }, "renderCommandEncoderWithDescriptor:")?;
+        let more: Vec<_> = render_pass_descriptor.0.d.lock().more.iter().map(|(i, c, t)| (*i, c.clone(), t.as_ref().map(Handle::clone_ref))).collect();
+        for (index, c, t) in more {
+            if let Some(t) = &t { self.refs(|r| r.texture(t)); }
+            self.push(Cmd::ColorAttachment { index, texture: c.texture, load: c.load, store: c.store });
+        }
         Ok(Some(e))
     }
     fn set_protection_options(&self, on: OnFault, options: u64) -> RaiseResult<()> { Err(unsupported("set_protection_options")) }
@@ -190,8 +195,18 @@ impl SharedEvent<P> for PvrSharedEvent {
 
 impl Library<P> for PvrLibrary {
     fn function_names(&self) -> Vec<String> { crate::seen("function_names"); Default::default() }
-    fn new_function(&self, on: OnFault, function_name: &str) -> RaiseResult<Option<<P as Platform>::Function>> { let air = self.0.d.lock().air.clone(); Ok(Some(PvrFunction::make(FunctionData { name: function_name.into(), library_hash: crate::cmd::library_hash(&air), air }))) }
-    fn new_function_with_constants( &self, on: OnFault, function_name: &str, constants: &[FunctionConstant], ) -> RaiseResult<Option<<P as Platform>::Function>> { if constants.is_empty() { self.new_function(on, function_name) } else { Err(unsupported("newFunctionWithName:constantValues:error:")) } }
+    fn new_function(&self, on: OnFault, function_name: &str) -> RaiseResult<Option<<P as Platform>::Function>> { let air = self.0.d.lock().air.clone(); Ok(Some(PvrFunction::make(FunctionData { name: function_name.into(), library_hash: crate::cmd::library_hash(&air), air, constants: Vec::new() }))) }
+    fn new_function_with_constants( &self, on: OnFault, function_name: &str, constants: &[FunctionConstant], ) -> RaiseResult<Option<<P as Platform>::Function>> {
+        // Kept, not applied: the function's identity for the executor (plan_ios's table); specialising is the compiler's.
+        let f = self.new_function(on, function_name)?;
+        if let Some(f) = &f {
+            f.0.d.lock().constants = constants.iter().map(|c| {
+                let n = reims_vgpu_vulkan::core::platform::resource::FunctionConstant::size_of(c.data_type).unwrap_or(c.value.len()).min(c.value.len());
+                (c.index, c.data_type, c.value[..n].to_vec())
+            }).collect();
+        }
+        Ok(f)
+    }
     fn new_function_with_options( &self, on: OnFault, function_name: &str, constants: &[FunctionConstant], options: u64, specialized_name: Option<&str>, ) -> RaiseResult<Option<<P as Platform>::Function>> { Err(unsupported("new_function_with_options")) }
 }
 

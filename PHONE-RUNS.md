@@ -243,3 +243,6 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   - fr1 = pm2 with start word `a011804c` -> `a011e04c` (bits 13+14): **WRONG PICTURE** (exit 2), 896 ok / 128 bad, clean run. The half-alpha
     texel pixels come out as other colours (e.g. `ff0cad23`, `ff318c84`): bits 13/14 carry meaning for this program, not a free capacity
     field. fr2 not run (runner stops at the first non-PASS). PHONE-STOP put back.
+
+## vcomp (2026-12-18 02:21)
+metal2vulkan SPIR-V of fixed_vert_lph_spc + fixed_frag_lph_cph (18,189-bind blend variant) compiled by the vendor driver at runtime and drawn by captrim2v: m2v_fixed va att=3 pbin=0, exit 0, PASS 1024/1024 against the frozen prediction (pred sha 932d8fdd...). iOS off, no reboot, PHONE-STOP re-armed. pbin (pipeline binary) not tried yet.

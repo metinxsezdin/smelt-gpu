@@ -25,6 +25,8 @@ reims-vgpu = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vg
 [features]
 default = ["api"]
 api = ["dep:reims-vgpu"]
+# Smelt as the Vulkan platform's offload executor (src/hybrid.rs; hybrid-lib/ builds gpu-host's library with it).
+hybrid = ["reims-vgpu-vulkan/smelt-hybrid"]
 
 [dev-dependencies]
 # The test guest's wire messages (tests/guest_rings.rs).
