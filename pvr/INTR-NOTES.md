@@ -94,3 +94,10 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
 - **Open:** the sample destination field; the full write-source field (n1 and n1c have the same ALU but different last
   write words); `0000029c 80xx0000` (byte 0x04/0x10/0x20 for 1/2/3 samples). Separating captures: the last of 3 and
   the last of 4 samples written straight to c0.
+- **Update (chain3/chain6, SAMPLE-NOTES 6.4):** sample word 0 **bit 26 = result block 4 (B 4-7)**, clear = block 0,
+  for every sample: chain3 3/3, chain6 6/6, n2/n2sw [fit]. There is no first-sample exception. The 4 sum groups after a
+  sample read the PREVIOUS sample's block (the vendor overlaps them). Only the 2 coordinate groups read the new one.
+- **A field = bits 6, 12, 20, 19, 29, 28 (6 bits)**, the vertex S1 layout (valu.py `_fields`) [fit]. Bit 19 is A
+  bit 3, not a destination bit. Each weight in the lod13 programs takes one A value, used once per channel and output:
+  n4 A 10-13 (7-8 uses each), n8 A 11-18 (6-9 each), n13 A 13-24 (8 each). Which value holds which weight still
+  needs the PDS shared-register layout. No simulator yet.
