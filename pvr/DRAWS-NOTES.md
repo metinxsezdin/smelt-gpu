@@ -207,7 +207,8 @@ What works, and how it was checked:
   resolved at COMMIT from the draw's bound buffers into a fresh per-draw block; refuses unbound, GPU-writable,
   misaligned, out-of-range, more than 7 words. `half_to_f32` exact on all 65536 halves (unit tests). The compiler side
   is `varying::PixelProgram.block` (isel::BlockWord, same two forms); the mapping BlockWord -> ConstSrc belongs where
-  both crates meet (platform), not done.
+  both crates meet (platform), now wired in `platform/src/pvrtex.rs` (`const_src`/`const_block`, `commit_pixel_block`,
+  and `fin_frag_job`).
 - `texjob::tex_job`: a whole rawtex input from nothing through `assemble.rs` (no capture base patched). Against
   tap1, tap2, tap3, blurC: 0 differing words of everything the GPU reaches (gfxreach.py ranges), tri.cmd identical,
   strict ptrcheck ok. With our compiler's fin_rgb / fin_a programs (`--pix`): 1 reached word differs, the write word

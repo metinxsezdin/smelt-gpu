@@ -11,8 +11,11 @@
 //! Not joined yet: smelt-shaderc's lowering refuses texture calls ("texture form: ... not in selection yet"), so the
 //! `Form` comes from the caller until the compiler maps an AIR sample onto it (SAMPLE-NOTES 5, step 1).
 
+use smelt_cmd::draws::{self, BoundBuf, ConstBlock, ConstSrc, DrawProg, FragJob};
 use smelt_cmd::texstate::{self, Allocator, Format, Sampler};
+use smelt_shaderc::isel::BlockWord;
 use smelt_shaderc::sample::{self, Coord, DescDma, Form, Use};
+use smelt_shaderc::varying::PixelProgram;
 
 /// RGBA8 tile write without blending, as in every cap23 one-texture program.
 pub const TILE_WRITE_RGBA8: u32 = 0x8012_686a;
@@ -76,4 +79,55 @@ pub fn plan(form: &Form, tex: &GuestTexture, swizzle: &str, smp: &Sampler, alloc
 pub fn write_entries(heap: &smelt_kmd::TextureStateHeap<'_>, d: &TexturedDraw) -> Result<(), String> {
     heap.write(d.image_va, &d.image).map_err(|e| e.to_string())?;
     heap.write(d.sampler_va, &d.sampler).map_err(|e| e.to_string())
+}
+
+/// Maps one compiler constant-block word (`isel::BlockWord`) to the command side's `draws::ConstSrc`.
+pub fn const_src(w: BlockWord) -> ConstSrc {
+    match w {
+        BlockWord::F32 { binding, byte } => ConstSrc::F32 { binding, byte },
+        BlockWord::HalfToF32 { binding, byte } => ConstSrc::HalfToF32 { binding, byte },
+    }
+}
+
+/// Maps a compiler `PixelProgram::block` slice to a command-side `draws::ConstBlock`.
+pub fn const_block(words: &[BlockWord]) -> ConstBlock {
+    ConstBlock { words: words.iter().copied().map(const_src).collect() }
+}
+
+/// Resolves a compiled `PixelProgram`'s per-draw constant block at commit time from the draw's bound fragment buffers.
+pub fn commit_pixel_block<'a>(
+    prog: &PixelProgram,
+    bound: &dyn Fn(u32) -> Option<BoundBuf<'a>>,
+) -> Result<Vec<u32>, String> {
+    if prog.uniform.is_some() {
+        return Err("refused: PixelProgram uses uniform DMA, not a per-draw constant block".into());
+    }
+    draws::commit_const_block(&const_block(&prog.block), bound)
+}
+
+/// Builds the fin-form `DrawProg` (no literals, no fragment DOUTU, descriptor at sh 0, 2 uniform words at sh 7)
+/// for a compiled `PixelProgram` whose constant block was written at `block_va`.
+pub fn fin_frag_job(
+    prog: &PixelProgram,
+    block_va: u64,
+    desc_va: u64,
+    shared_lits: Vec<u32>,
+    vs_outputs: u32,
+) -> Result<DrawProg, String> {
+    if prog.uniform.is_some() {
+        return Err("refused: fin_frag_job expects a constant-block PixelProgram, not uniform DMA".into());
+    }
+    if prog.block.is_empty() {
+        return Err("refused: fin_frag_job requires a non-empty PixelProgram.block".into());
+    }
+    let offs = (0..prog.block.len() as u32).map(|i| 4 * i).collect();
+    draws::frag_job(&FragJob {
+        lits: vec![],
+        ubo: (block_va, offs),
+        desc: desc_va,
+        desc_ao: 0,
+        shared_lits,
+        doutu: false,
+        vs_outputs,
+    })
 }
