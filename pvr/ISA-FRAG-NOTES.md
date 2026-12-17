@@ -121,16 +121,31 @@ Caveat: the check bytes had been printed before the rules were written, so this 
   constant `..7`, fma rrr `..1`). Not decoded.
 - **[meas]** b01 `c*c.wzyx`: the compiler computes x*w and y*z once (G0, G1, word 2 `80000c00`/`80000d00`). G2/G3 are
   convert-form groups with S=0 and word 1 bits 35/36 that read them back (G2 has word 2 bit 79). So 35/36 + word 2
-  select a temp, **[guess]**.
+  select a temp; decoded in 3.5.
 
 ### 3.4 abs, saturate, dot [meas words, meaning guess]
 - **abs** (b21 `abs(c-0.5)`): 8 groups. Per channel there is a sub group (`A + -0.5`, word 0 bit 3 set), followed by a
-  convert-form group (S=0, word 1 bit 36, word 2 `80000440`/`80000540`) that reads its result. The abs flag is one of
-  word 0 bit 2 or word 2 bit 70 (both only in these groups). Not separable with one capture.
+  convert-form group (S=0, word 1 bit 36, word 2 `80000440`/`80000540`) that reads its result. **The abs flag is word 2
+  bit 70 [fit, b21 only].** Word 0 bit 2 is not abs: it is part of the f32-temporary read (bits 2 and 36), and b22 has it
+  in the fma that reads the temporary in C, with no abs (3.5).
 - **saturate** (b20 `clamp(c*2-0.5)`): the same group count and shape as b14 (one fma per channel, A*2.0 + -0.5), with no
   extra group. The clamp is free because the unorm8 conversion clamps; no saturate bit can be seen with a unorm output.
 - **dot** (b22 `dot(c.xyz,c.xyz)` splat): G0 `mul y*y` (bit 3 set), G1 `fma x*x + T`, G2 `fma z*z + T` (C=0 + bit 36),
   then two 3-word convert groups (word 2 `80024500`) that write the splat. 18 words. Result 7c7c7c7c fits the f16 model.
+
+### 3.5 Temporaries [fit 7/7 groups, held out 9/9; compiler/tests/backend_e2e.rs]
+Decoded 2026-12-17 by the compiler work (compiler/src/backend.rs `FDst`, `TRead`); every number below is repeated by
+`backend_e2e` against the captures (vendor bytes read at run time).
+- **f32 temporary, write:** a group that writes only the temporary has word 0 **bit 3** with slot bits **{5, 8}** (no 18)
+  (b21 G0/G2/G4/G6, b22 G0/G1).
+- **f32 temporary, read:** C field 0 with bits **2 and 36** (in an fma's C, b22), or the same in a convert-form move (b21).
+- **f16 halves:** a group that writes a pixel byte and also keeps its result in a half has word 2 **bit 75** (b01 G0/G1,
+  b22 G2). The half is the written byte's parity. A move reads a half with word 1 **bits 35 and 36, bit 26 clear**; **bit
+  79 = the high half** (odd byte). Bit 79 is **[fit] from b01 G2 only**; f04 G1 agrees with the low-half read.
+- Not known: whether the halves and the f32 temporary are one register; add/sub/min/max reading a computed value (b22
+  channel 0 stays refused, the one program of 31 not reproduced).
+- Score: compiled programs identical to the vendor's **30 of 31** (the 31st, b22, refused by name), predicted pixel bytes
+  120 of 120. The temp groups: fit 7 of 7 (the captures the rule came from), held out 9 of 9.
 
 ## 4. Who writes the pixel: the per-pixel program, G4 and the program start
 - **[meas]** Every one of the 46 captures has a DOUTU at PDS data **0xda0001db80** {0x92580 (0xe000249600), 2/4/8} with
@@ -167,9 +182,14 @@ dst=4. The Mesa fields (last 63, dest 54-61, shademodel 24-25, size 18-19, persp
 | b26 `v0.wzyx` | W, then four **1D** issues: off 8 -> dest 1, 6 -> 2, 4 -> 3, 2 -> 4 | **identical to b24**: the swizzle is done by the iterator order |
 | b28 `v0+v1` | W; v0 off 2 -> dest 1; v1 **off 10** -> dest 5 (4D, 2 offset units per component) | 12 words |
 | b29 `v0*0.5` | as b24 | 13 words, fmul groups (`..85`) |
-| b27 `v0*c`, b32 `c*FC.w` | no DOUTI found (pattern search over all 0xda buffers); dc00 holds only `f4001000`, and block 0x1f020 still DMAs the colour (ao 0, `90000004`) with no DOUTU | 13 / 15 words |
+| b27 `v0*c`, b32 `c*FC.w` | **DOUTI present at 0xda0001dc80** (not dc00: the uniform DMA program code is at dc00 when push constants are used, word 1 = `000001dc`). The block is named by **word 3 of the indirect entry** (`0001dc80`). b27 as b24 (W + 4D persp); b32 W only (dest 0, 1D, last). The earlier "no DOUTI found" was wrong [meas, backend_e2e] | 13 / 15 words |
 - DOUTU word 1 of the per-pixel program: 2 (no varying, b24, b26, b30, b33), 4 (b25, b27, b29, b31, b32), 8 (b28). In
   Mesa's layout that reads as sample_rate 1/2 and temps 1, **[guess]**.
+- **Indirect-state entry** (16 bytes at 0xed00000000 + 16 x the st+0x14 index; 0xed00000d10 here) **[fit f00, b24, b28;
+  held out f07, b25, b26, b27, b30, b31, b32: 12 of 12 words]**: word 0 = per-pixel DOUTU block >> 4; word 1 = uniform DMA
+  program code >> 8 (0 if none); **word 2 = bit 0 (DMA program present) | bit 8 (always set) | ceil(iterated components /
+  4) << 10 | (iterator data words / 4) << 22 | (DMA data words / 4) << 27**; word 3 = iterator block address (0 if none).
+  Examples: b24 `00400900`, b32 `08400501`, f00 `10000101`, b30 `00000100`. Encoded in compiler/src/varying.rs.
 - Values: b24-b29 all fit the f16 model (3.1). Varyings arrive as f32: b24 passes exactly.
 
 ## 6. gl_FragCoord (b30-b33) [meas]
@@ -201,10 +221,9 @@ Fault risk is as before: no memory access or address registers change, and sourc
 
 ## Open
 - The constant-vs-register marker and the 3-word constant bits.
-- The abs bit (2 or 70).
-- Temps (bits 3, 35/36, word 2).
+- abs (bit 70) and the high half (bit 79) each rest on one capture.
+- Temps: one register or two; ALU ops other than fma-C reading a temp.
 - The pair/splat convert groups and the f04-f08 G4 variants.
 - The per-pixel `dc`/`aa` words and the varying-program first words.
 - f16 per-op vs final rounding; half-up vs half-even at x255.
-- Iteration source in b27/b32.
 - Texture b34-b38 (captri changes still needed).
