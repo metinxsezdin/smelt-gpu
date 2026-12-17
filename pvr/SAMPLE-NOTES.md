@@ -262,3 +262,19 @@ Pictures 8/8 as predicted (hash committed before the run). Main program = third 
   exception); weight field A = bits 6, 12, 20, 19, 29, 28 [fit on counts].
 - Open: offsets that the template takes from the constant table (choose template values off the table to free them);
   a different N needs its own captured template.
+
+### 6.6 chainu13 as role + fields (offline; A = bits 6,12,20,19,29,28, B = 22,32,38,50, C = 14,21,25,37, D = 4,16,24)
+[meas, one program] Groups 0 prologue; then per step k >= 1 (7 groups):
+- 2 coordinate fmas: A = 2 (the push-y register), B = 0 / 1 (previous result x, y), C = the offset: 7 (literal
+  register), 2 / 6 (with word 0 bit 27 set), 9 (3-word form, word 2 `80008400/8600/8608`: hardware constant 0.125);
+  D = 4 / 5.
+- the sample group: word 1 cycles through three forms `c2400920`, `c2408900`, `c26009xx` (three result blocks in
+  rotation, not two); word 0 varies with the coordinate temps.
+- 4 sum fmas into the running sum: A = the weight register (8, 9, 11, 12, 13, 15, 16, ..., 22: one per weight, rising),
+  B = 0..3 (channel), C/D = (0,0) (1,1) (7,7) (6,6): the 4 sum registers; two fixed word templates
+  (`04040729 80400818`, `04000609 80400808`), last one with word 1 bit 9 on every other step.
+- Not following the pattern (open): step 1 (groups 7-14: 8 sum groups, both s0 and s1 summed), the last step (81-89:
+  different templates, A = 0/1), the three-way sample rotation's word 0 bits, and the offset-kind bits (27 and the
+  3-word form). Tail: `800101dc 8013686a 8000031c`.
+- Next: emit this description in a loop and compare all 44 + 93 groups word for word; offsets then always from literal
+  registers (template choice C = literal), which needs one capture with 13 distinct non-table offsets.

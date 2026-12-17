@@ -153,6 +153,8 @@ pub fn encode_multi(n: u32, uniform_loaded: bool) -> Result<Vec<Vec<u32>>, Strin
 /// stay exactly as captured; only its literal block changes. Sample i >= 1 reads `offset[i] + prev.xy * push.y`; with
 /// push.y = 0 (a uniform, set per draw) every sample is independent, and `0 * prev` adds nothing because texels are
 /// finite. The template words are read from a capture at run time (vendor bytes never in the repo).
+/// TESTING ONLY: this path needs a captured vendor program at run time and cannot ship; the field-built generator
+/// replaces it.
 #[derive(Clone, Debug)]
 pub struct Chain {
     pub program: Vec<u32>,
