@@ -392,10 +392,9 @@ impl<'a> Cx<'a> {
     }
 
     fn depends_on_undef(&self, x: V) -> bool {
-        let op = &self.f.insts[x as usize].op;
-        matches!(op, Op::Const(k) if k.iter().any(|l| l.is_none()))
-            || op.operands().iter().any(|&o| self.depends_on_undef(o))
+        undef_lanes(&self.f, x) != 0
     }
+
 
     #[allow(clippy::wrong_self_convention)]
     fn from_varying(&self, x: V) -> bool {
@@ -1778,6 +1777,69 @@ pub fn vertex_mask(i: u32) -> [f32; 4] {
     [x, y, 1.0 - x, 1.0 - y]
 }
 
+/// Lanes of `x` that may depend on an undefined value (a source undef/poison or a census placeholder). Lane-aware
+/// through extract/insert/shuffle and lane-wise ops, so a defined lane taken out of a partly undefined vector
+/// (e.g. `insertelement undef, x, 0` then lane 0) is not counted as undefined.
+fn undef_lanes(f: &Func, x: V) -> u64 {
+    undef_lanes_m(f, x, &mut HashMap::new())
+}
+
+fn undef_lanes_m(f: &Func, x: V, memo: &mut HashMap<V, u64>) -> u64 {
+    if let Some(&m) = memo.get(&x) {
+        return m;
+    }
+    let inst = &f.insts[x as usize];
+    let n = inst.ty.lanes.clamp(1, 64) as u32;
+    let all = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let lane = |m: u64, i: u32| (m >> i) & 1;
+    let m = match &inst.op {
+        Op::Const(k) => k
+            .iter()
+            .enumerate()
+            .filter(|(i, l)| l.is_none() && *i < 64)
+            .fold(0, |a, (i, _)| a | 1 << i),
+        Op::Input { .. } => 0,
+        Op::Extract(a, i) => {
+            if lane(undef_lanes_m(f, *a, memo), *i as u32) != 0 { all } else { 0 }
+        }
+        Op::Insert(a, b, i) => {
+            let ma = undef_lanes_m(f, *a, memo) & !(1u64 << *i);
+            ma | (undef_lanes_m(f, *b, memo) & 1) << *i
+        }
+        Op::Shuffle(a, b, mask) => {
+            let na = f.ty(*a).lanes.max(1) as u8;
+            let (ma, mb) = (undef_lanes_m(f, *a, memo), undef_lanes_m(f, *b, memo));
+            mask.iter().enumerate().take(64).fold(0, |acc, (i, s)| {
+                let u = match s {
+                    None => 1,
+                    Some(s) if *s < na => lane(ma, *s as u32),
+                    Some(s) => lane(mb, (*s - na) as u32),
+                };
+                acc | u << i
+            })
+        }
+        Op::Bin(..) | Op::Fma(..) | Op::FNeg(_) | Op::FAbs(_) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) => {
+            // lane-wise: a scalar operand feeds every lane; a vector operand of the same width feeds lane i
+            inst.op.operands().iter().fold(0, |acc, &o| {
+                let mo = undef_lanes_m(f, o, memo);
+                let no = f.ty(o).lanes.max(1) as u32;
+                acc | if mo == 0 {
+                    0
+                } else if no == n {
+                    mo
+                } else {
+                    all
+                }
+            })
+        }
+        _ => {
+            if inst.op.operands().iter().any(|&o| undef_lanes_m(f, o, memo) != 0) { all } else { 0 }
+        }
+    };
+    memo.insert(x, m);
+    m
+}
+
 #[cfg(test)]
 mod mask_tests {
     use super::*;
@@ -2127,4 +2189,35 @@ fn impure_kind(k: &metal2vulkan_air::ir::InstKind) -> &'static str {
 enum Arm {
     Blk(metal2vulkan_air::ir::BlockId),
     Node(V, Box<Arm>, Box<Arm>),
+}
+
+#[cfg(test)]
+mod undef_tests {
+    use super::*;
+
+    // a branch condition from the defined lane of a partly undefined vector is not "refused above"; an undefined
+    // lane, a census placeholder, and anything combining them still are.
+    #[test]
+    fn undef_lanes_follow_lanes() {
+        let mut f = Func { name: "t".into(), stage: Stage::Fragment, insts: vec![] };
+        let (s, v2) = (Ty::scalar(Scalar::F32), Ty { s: Scalar::F32, lanes: 2 });
+        let x = f.push(s, Op::Input { input: Input::VertexAttr { location: 0 }, comp: 0 });
+        let u = f.push(v2, Op::Const(vec![None, None]));
+        let ins = f.push(v2, Op::Insert(u, x, 0));
+        let l0 = f.push(s, Op::Extract(ins, 0));
+        let l1 = f.push(s, Op::Extract(ins, 1));
+        let sh = f.push(v2, Op::Shuffle(ins, ins, vec![Some(0), Some(2)]));
+        let sh1 = f.push(v2, Op::Shuffle(ins, ins, vec![Some(0), Some(1)]));
+        let c0 = f.push(Ty::scalar(Scalar::Bool), Op::Cmp(Cmp::IEq, l0, x));
+        let c1 = f.push(Ty::scalar(Scalar::Bool), Op::Cmp(Cmp::IEq, l1, x));
+        let add = f.push(v2, Op::Bin(BinOp::FAdd, sh1, sh));
+        assert_eq!(undef_lanes(&f, ins), 0b10);
+        assert_eq!(undef_lanes(&f, c0), 0);
+        assert_eq!(undef_lanes(&f, c1), 1);
+        assert_eq!(undef_lanes(&f, sh), 0);
+        assert_eq!(undef_lanes(&f, add), 0b10);
+        let p = f.push(s, Op::Const(vec![None]));
+        let c2 = f.push(Ty::scalar(Scalar::Bool), Op::Cmp(Cmp::IEq, p, x));
+        assert_eq!(undef_lanes(&f, c2), 1);
+    }
 }

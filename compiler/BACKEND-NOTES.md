@@ -196,3 +196,15 @@ Next steps:
 3. Separate the vertex AND field with /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/vid2 data (TARGET4-NOTES 16) if the integer route is wanted.
 Files outside git: /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/fh16b, /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/vid4, /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/vid2, /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/valu4 (captures, rules, generators' output, run scripts);
 /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/iw20/push/captri (captri6 build, sha256 593a1f7f..., used by all these batches).
+
+## 2026-12-18: "branch on a value refused above" is lane-aware
+
+The census category "control flow: branch on a value refused earlier" (19,315 first / 30,811 any binds) came from
+`depends_on_undef`, which marked a branch condition as undefined when any operand anywhere had any undef lane. Many
+conditions are a defined lane of a vector built by `insertelement undef, x, 0` (or a shuffle of one). It is now
+lane-aware (`undef_lanes` in lower.rs: extract/insert/shuffle per lane, lane-wise ops per lane, anything else
+conservative). No hardware rule involved; test `undef_tests::undef_lanes_follow_lanes`.
+Census (run1): this category 19,315 -> 8,548 first, 30,811 -> 17,254 any; compiles unchanged (25,329): the
+shaders freed now stop on their real refusals (texture sample consumers, air.dot order, fwidth, 16-bit memory).
+What is left is a real dependency on a refused value (placeholder): fwidth, 16-bit memory, dot, mix, sqrt/rsqrt,
+8-bit conversions. It disappears when those are solved; no branch/predicate measurement is needed for it.
