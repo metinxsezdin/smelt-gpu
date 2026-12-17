@@ -286,6 +286,8 @@ The GPU work so far (instructions, launch programs, commands, submits) is needed
 
 ### PVR: START HERE (next steps)
 
+Waiting phone runs, in order, with risk and stop rules: `PHONE-RUNS.md`.
+
 Done: register fields, group length, end of program, own sub/mul chains (bit 45), fill, compute and a triangle without the vendor libraries, our own
 operations of any length in compute; load/store count and stride on the GPU (`pvr/ISA-NOTES.md`); PDS data, descriptor and stream rebuilt byte
 for byte offline (`pvr/tools/pds.py`, `pvr/PDS-NOTES.md`, not run on the GPU).

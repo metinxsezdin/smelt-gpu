@@ -61,3 +61,30 @@ def run(tests, tmp):
         t = "" if e is None else "t OK" if all(w[256 + b] == e([V[32 * k + b] for k in range(8)]) & M for b in range(32)) else "t WRONG"
         print(f"{n}: {t} rest {'OK' if side else 'CHANGED'}")
     return W
+# ---- Additions 2026-12-17 (ISA-ALU-NOTES.md): destination register, add, store data register. Nothing below is run yet.
+DST = (19, 41, 53, 59)  # ALU destination, 8-/12-byte integer forms; 0 = t. Weights 1, 2, 4 tested on vendor code, 8 (bit 59) one sample
+ST_DATA = (25, 26)      # store: register of the first stored element (registers 0-3 only; higher bits unknown)
+def _set(g, bits, x):
+    v = int.from_bytes(g, "little"); assert 0 <= x < 1 << len(bits)
+    for s, k in enumerate(bits): v = v & ~(1 << k) | (x >> s & 1) << k
+    return v.to_bytes(len(g), "little")
+def setbits(g, bits):
+    """Set the listed bits (e.g. 45, the wait/order bit of dependent chains) in a group."""
+    v = int.from_bytes(g, "little")
+    for k in bits: v |= 1 << k
+    return v.to_bytes(len(g), "little")
+def alu(name, a, b, d=0, neg=None, extra=()):
+    """sub, mul or add with register numbers a, b and destination register d (0 = t, as op()).
+    add [inf]: the first 8 bytes of the 12-byte sub with the end bit (63) set (vendor op_add/op_sub pair); no negate bits."""
+    if name == "add": g = _set(op("sub", a, b)[:8], (63,), 1)
+    else: g = op(name, a, b, neg)
+    return setbits(_set(g, DST, d), extra)
+def st_data(g, n):
+    """Store group with its data register field (bits 25-26) set to n. Bits 52-56 are never touched."""
+    assert g[0] == 0x4e and len(g) == 16
+    return _set(g, ST_DATA, n)
+def build_st(base, groups, data):
+    """build() with the store data register of the (only) store set to `data`."""
+    c = build(base, groups); n = len(c.rstrip(b"\0")); i = n - 8 - 16   # store = last 16 bytes before the two end groups
+    assert c[i] == 0x4e and c[n - 8:n] == bytes.fromhex("1c0b00801c030080")
+    return c[:i] + st_data(c[i:i + 16], data) + c[i + 16:]
