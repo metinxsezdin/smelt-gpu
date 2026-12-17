@@ -1,0 +1,15 @@
+[package]
+name = "smelt-compute"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Smelt: compute (CDM) jobs from our own PDS programs and tables, D-Series"
+# Licence: not chosen yet (see ../README.md).
+
+# Own workspace for now: not yet a member of ../Cargo.toml.
+[workspace]
+
+[dependencies]
+
+[dev-dependencies]
+smelt-kmd = { path = "../smelt-kmd" }
