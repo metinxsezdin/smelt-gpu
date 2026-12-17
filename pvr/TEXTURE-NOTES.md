@@ -380,3 +380,96 @@ Risks: ASTC/unnorm/aniso/transient/input-attachment runs could fail validation-f
 last; a device-lost stops runcap, use `--from`); A8 is R8 + swizzle (true A8_UNORM_KHR needs maintenance5, not tried);
 RGBA16F texels are checked with tol=1; vendor linear pitch is W*bpp for every case seen so far (p01-p04 may not pad,
 p05 changes only the transfer source pitch); stale 6.33 entries after a 6.34 unmap would be dumped as they are at dump time.
+
+## 12. Batch 6 results (2026-12-17, 72 of 72 run, all PASS, no stop)
+
+Control k00 first (checked: both texture-state pages dumped by vadump2, words exactly as 11.2), then the other 71.
+Every picture was the expected one (b02/a02/a05/a06/i05 report the BGRA-swapped word of a BGRA8 target, as planned).
+No device lost, no timeout, uptime and iOS fine. k00L (fulllog) gives the same four entries through the fixed capmap.py.
+Data: `SP/cap6/out`, copy in `idroid-build/pvr-scratchpad-2026-12-17/cap6`. Program words below come from the dumps
+(per-pixel program 0xe000249600, per-draw 0xe000249680 in one-target runs; other addresses where named).
+
+### 12.1 Score of the frozen predictions (plan.txt, unchanged)
+**51 right, 15 partly, 6 wrong**; held-out (13): **9 right, 1 partly, 3 wrong**.
+- Wrong: s12 (maxLod is in sampler word +4, not word +0), s14 (textureLod 0 compiles to the same code as texture()),
+  s16 [H] (the offset is not a field of s15's extra word: `800c8100` is the same for (1,0) and (-1,2)), p03 and
+  p04 [H] (linear stride = rowPitch/bpp - 1, not rowPitch/4 - 1; R8 shows it), b08 [H] (blend + write mask is a
+  shader blend: tile read `802009ac` + ALU, not the b01 word plus a mask).
+- Partly: s01/s02/s10 (filter and bias bits found, but in +4 / +0 rather than the word predicted), s13 (sampler unchanged
+  yes; bias moves the sample to the per-pixel program), f02 (low bits are the swizzle, not a format code), p05 (state
+  right; TDM stride not checked), x03 [H] (sizes right, but an 8x8 image uses another +8/+0xc form), b01 (one word
+  `f4b234aa`, no second word; ISPA not checked), b04-b07 (word changes + a second word appears), a02 (two write words in
+  the program for three outputs, three end-of-tile stores), a05 (only c0's write is a blend-form word), i03 (kick count
+  not checked).
+- Everything else right, among them all image-state size/layout/format/swizzle predictions, border codes, address mode
+  fields, two textures (descriptor pairs, sampler index descending, shared sampler), ASTC sizes, transient = no store.
+
+### 12.2 Image entry (what the texture unit reads) [meas; rule fit, held-out in 12.5]
+Address = 0xf000000000 + 16 x image index; the index is the first word of the descriptor pair (0x1002 first texture,
+0x1004 second, 0x1006 when an input attachment also has one). Entries are 32 bytes, ascending.
+
+| Word | Field |
+|---|---|
+| +0 | bits 27-31 (W-1)&31; **bits 16+ format**: RGBA8 and BGRA8 0x06, R8 0x00, RGBA16F 0x0e, R32F 0x09 (attachment read), ASTC 0x31 (16x16 and 8x8 textures, same code); **bits 3-14 swizzle** 4 x 3 bits, R select at 12-14, G 9-11, B 6-8, A 3-5, codes 0-3 = memory channel, 4 = one, 5 = zero, composed with the format's own map (BGRA8 = RGBA8 code with R/B selects swapped; R8 = r,0,0,1; A8 = R8 + 0,0,0,r); **bits 0-2 layout**: 1 optimal (twiddled), 4 linear |
+| +4 | (W-1) >> 5, (H-1) << 10 (100x7: `00001803`) |
+| +8/+0xc | VA bits 0-39; 0x40000000 [constant]; linear: **(rowPitch / bytes per texel - 1) << 14** (k02 3, p01 4, p02 99, R8 w5 4, w3 2, w4 3) |
+| +0x10 | 0x100 for BGRA8, R8, R32F; 0 for RGBA8, RGBA16F, ASTC [fit] |
+| +0x1c | ASTC 0x10000; "other form" 0x20000; else 0 |
+
+- "Other form": optimal uncompressed images of 8x8 and more (x03 8x8, z04 64x64, the 32x32 attachments) have +8/+0xc =
+  `10000000 4000a000` (z04), `10000000 40002000` (x03), `00000000 4000a000` / `20000000 4000a000` (attachments) and no
+  VA in the entry; the image has one extra page (TEXIMAGE 0x5000 for 64x64). These words vary and are **not decoded**
+  (compressed/FBC layout likely [guess]). z01 8x4, z02 4x8, z06 100x7 use the plain form. ASTC 16x16 uses the plain form.
+- Optimal = twiddled, not linear: the 7.1 "layout 4 for every size" was the upload job's view only.
+- k01 (no texture) has only the +0 entry `000c5b6d 0 00021000 80` [constant] and the driver sampler.
+
+### 12.3 Sampler entry [meas; rule fit, held-out s06 s09 s11 s16 right]
+Address = 0xf000000000 + 16 x sampler index (second word of the pair, 0x04000ffe first, 0x04000ffd the next own
+sampler: descending; a shared sampler gives the same index twice). Base (nearest, repeat, bias 0): `00000fff 0 2 0`.
+
+| Word | Field |
+|---|---|
+| +0 | **0xfff + mipLodBias x 256** (1.0 -> `10ff`, -2.5 -> `0d7f` [held-out]) |
+| +4 | bits 0-4 maxLod x 2 (4.0 -> 8) [1 point]; anisotropy 4 -> 0x40 (log2 << 5 [1 point]); bit 8 mag linear; bit 10 min linear; bit 12 mipmap linear; **bits 13-15 U, 16-18 V, 19-21 W** (codes: repeat 0, mirrored 1, clamp to edge 2, clamp to border 4); bit 24 unnormalised |
+| +8 | border colour: float transparent black 0, opaque black 1, opaque white 2 (= Vulkan value / 2) |
+| +0xc | 0 |
+
+- Driver sampler 0xf04000fff0 `fe000fff 0124801f 0 0` [constant] (texelFetch: unnormalised, clamp, 0x1f = maxLod 15.5
+  by the rule above [inf]; word +0 high byte and bit 15 not decoded).
+
+### 12.4 Shader side, blending, attachments [meas; decode open where not said]
+- Descriptor DMA in the fragment PDS: `90002002` (2 words) -> `90002004` with two textures; x04 (only texture 2
+  used) DMAs 1 pair from descriptor +8 (`00020c08`); x05 (same texture twice) one pair.
+- Sample groups: k00 `3010703e c2400068`; magnification linear `c2400d28`; two textures `1410703e c2400148` and
+  `2031a93e c2408148`; same texture twice `1410703e c2400048`, `2031e03e c2408048`; shader bias (s13) moves the
+  sample to the per-pixel program: `3008303e c2400908`; offset (s15/s16/s17): coordinate group added and the sample
+  group gets a third word `800c8100`, word 1 bit 31 clear (`42400068` / `42400468`); explicit LOD 0 = no change.
+  Formats, swizzle, sizes, ASTC, unnorm, aniso: sample code identical to k00 (all in the state).
+- Blend (per-pixel tile-write group; no-blend `800076aa`): premultiplied (ONE, 1-SRC_ALPHA) `f4b234aa`; b04 `103234aa
+  800100b1`; b05 `141234aa 80010230`; b06 `3c1234aa 80050341`; write mask 7 without blend `849234aa`; blend + mask:
+  shader blend (b08). BGRA target: same word (b02). Factor fields **not decoded** (2-3 points per field).
+- Several attachments: end-of-tile program 0xe00024a000 has one store group (`... xxxx0aa 21000030 8000000e`) per
+  stored attachment, wrapped in `0000025c 83800000` / `0000025c 93800000` for 2+; transient attachments are not
+  stored (a06/a07 end-of-tile program = the one-target one). Per-pixel writes: 2 targets `8000c62a 801772aa`, c2 only
+  `800876aa` (c0 only: `800076aa`).
+- In-place reads (input attachment of the target being written): per-pixel program starts `800101dc 802008ac` (tile
+  read; c2/R32F: `802088ac`), then ALU, then the write (`8013686a`, `805264ea`, R32F `80086e6a`). BGRA target: same
+  code (i05). The attachment also gets image entries (two identical 32x32 "other form" entries, index 0x1004).
+
+### 12.5 `tools/texstate.py check6 SP/cap6/out` [results]
+| Object | Fit | Held out |
+|---|---|---|
+| image entry (8 words; +8 VA is an operand) | **45/45**, 348/348 words (12 other-form words not built) | **11/11**, 86/86 (2 not built) |
+| sampler entry (4 words) | **40/40**, 160/160 | **10/10**, 40/40 |
+`texstate.py check cap4/out` unchanged (image 18/18, scissor 40/40, stream 36/38 held-out).
+
+### 12.6 What still blocks
+- Textured quad (M6): image + sampler entries are now buildable for RGBA8/BGRA8/R8 up to 8 texels on one side and for
+  linear textures of any size; the **other form (+8/+0xc of optimal images >= 8x8)** is not decoded, so our driver
+  should use **linear** textures (fully built) or small optimal ones. Still needed for our own submit: writing the
+  0xf0... texture-state heap (6.31/6.33 reservation) ourselves and the sample-group fields (register/coordinate
+  operands) for our compiler.
+- Blended quad: one-word blend groups are known as words for 4 factor sets; their fields are not decoded, and ISPA bit
+  25 was not re-checked here.
+- In-place reads: tile-read word `802008ac` / `802088ac` and the writes are seen, fields not decoded; programs for
+  multi-target pipelines sit at other addresses than the one-target ones.

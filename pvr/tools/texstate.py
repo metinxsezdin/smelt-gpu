@@ -8,11 +8,18 @@ at run time; nothing vendor-made is stored here except the constant words marked
   texstate.py image W H [--fmt rgba8|bgra8|r8] [--va VA]      print the image-state words
   texstate.py scissor X Y W H                                  print the two VDM scissor words
   texstate.py stream                                           print a 1-draw and a 2-draw stream for the c00 layout
+  texstate.py check6 CAPDIR        batch 6 (cap6/out): sampled image states (0xf0000xxxxx entries) and sampler words
+                                   (0xf04000ffxx) rebuilt from the app config; fit and held-out (HELD6) apart
+  texstate.py simage W H [--fmt F] [--swz rgba] [--linear PITCH] [--va VA]   sampled image state (8 words)
+  texstate.py sampler [--mag 0|1] [--min 0|1] [--mip 0|1] [--u M] [--v M] [--bias F] [--maxlod F] [--aniso N]
+                      [--unnorm] [--border VK]                 sampler words (4); M = Vulkan address mode 0-3
 
 CAPDIR = scratchpad cap4/out (NAME.out + NAME.va.ta3d). Fields come from the app config (CONFIG/CONFIG4 lines of
 NAME.out) and from *operands* (addresses the vendor chose, PDS code/data words); never from the words being checked.
 
-What is NOT here, because no capture shows it: the sampler words (filter, address modes, border) and the image state
+Batch 6 (TEXTURE-NOTES 12) adds the state the texture unit reads: image entries at 0xf000000000 + 16 x image index and
+sampler entries at 0xf000000000 + 16 x sampler index (indices = the descriptor pair, an operand).
+Older text, batch 4 only: what is NOT here, because no capture shows it: the sampler words (filter, address modes, border) and the image state
 the texture unit reads when sampling. The image state built here is the one the vendor writes for the texture as the
 destination of the upload (TQ) job; its fields are the texture's (size, format, VA, stride). See TEXTURE-NOTES 6.
 """
@@ -217,9 +224,135 @@ def check(cap):
     return 0 if all(t[0] == t[1] for t in tot.values()) else 1
 
 
+# ------------------------------------------------------------------ batch 6: sampled image state and sampler
+TEXSTATE = 0xf000000000
+HELD6 = {'s06_clUV', 's09_bob', 's11_biasn', 's16_offn', 'z06_100x7', 'p04_r8w3', 'w03_1rgb', 'x03_size',
+         'b08_pmmask', 'b09_pmtex', 'a07_tr2', 'i05_bgra', 'r02_astc8'}
+# format -> (code at bits 16+, channel map R,G,B,A (0-3 = memory channel, 4 = one, 5 = zero), word +0x10, word +0x1c)
+# [fit: rgba8 k00, bgra8 f01, r8 f02, rgba16f f04, astc r01, r32f i04 (attachment read); held-out r02 astc]
+SFMT = {'rgba8': (0x06, (0, 1, 2, 3), 0, 0), 'bgra8': (0x06, (2, 1, 0, 3), 0x100, 0),
+        'r8': (0x00, (0, 5, 5, 4), 0x100, 0), 'rgba16f': (0x0e, (0, 1, 2, 3), 0, 0),
+        'astc': (0x31, (0, 1, 2, 3), 0, 0x10000), 'r32f': (0x09, (0, 5, 5, 4), 0x100, 0)}
+BPP = {'rgba8': 4, 'bgra8': 4, 'r8': 1, 'rgba16f': 8, 'r32f': 4}
+TFMT6 = {'0': 'rgba8', '1': 'bgra8', '2': 'r8', '3': 'rgba16f', '4': 'astc', '5': 'r8'}
+
+
+def swizzle(fmt, swz='rgba'):
+    """4 x 3 bits at bits 3-14: R select at 12-14, G 9-11, B 6-8, A 3-5; codes 0-3 = channel, 4 = one, 5 = zero.
+    The view swizzle is composed with the format's channel map (BGRA8 = RGBA8 code + swapped selects) [fit k00 f01 f02
+    f03 w01 w02 w04; held-out w03]."""
+    base = SFMT[fmt][1]; v = 0
+    for i, c in enumerate(swz):
+        sel = 5 if c == '0' else 4 if c == '1' else base['rgba'.index(c)]
+        v |= sel << (3 * (3 - i))
+    return v
+
+
+def sampled_image(w, h, va, fmt='rgba8', swz='rgba', pitch=None):
+    """Image entry the texture unit reads (8 words, +0..+0x1c) [meas k00/t00L; fit batch 6, see TEXTURE-NOTES 12.2].
+    +0: (W-1)&31 << 27 | format << 16 | swizzle << 3 | layout (1 twiddled = optimal, 4 linear); +4: (W-1) >> 5 |
+    (H-1) << 10; +8/+0xc: VA bits 0-39 | 0x40000000 [copied] | linear: (rowPitch/bpp - 1) << 14 (row length in texels).
+    Optimal uncompressed images of at least 8x8 use another +8/+0xc form, not decoded: those two words come back as
+    None (not built), +0x1c = 0x20000 [copied]."""
+    code, _, w4, w7 = SFMT[fmt]
+    layout = 4 if pitch else 1
+    w0 = ((w - 1) & 31) << 27 | code << 16 | swizzle(fmt, swz) << 3 | layout
+    w1 = (w - 1) >> 5 | (h - 1) << 10
+    other = not pitch and fmt != 'astc' and w >= 8 and h >= 8
+    if other: return [w0, w1, None, None, w4, 0, 0, 0x20000]
+    stride = (pitch // BPP[fmt] - 1) << 14 if pitch else 0
+    return [w0, w1, va & 0xffffffff, 0x40000000 | stride | (va >> 32) & 0xff, w4, 0, 0, w7]
+
+
+ADDR = {0: 0, 1: 1, 2: 2, 3: 4}   # Vulkan address mode -> 3-bit code (repeat, mirror, clamp edge, clamp border)
+
+
+def sampler(mag=0, mn=0, mip=0, u=0, v=0, w=None, bias=0.0, maxlod=0.0, aniso=1, unnorm=0, border=4):
+    """Sampler entry (4 words) [fit batch 6 S group, held-out s06 s09 s11 s16; TEXTURE-NOTES 12.3].
+    +0 = 0xfff + bias x 256; +4 = maxLod x 2 (bits 0-4) | log2(aniso) << 5 | mag << 8 | min << 10 | mip << 12 |
+    U << 13 | V << 16 | W << 19 (3-bit codes) | unnorm << 24; +8 = border (float colours: VK value / 2); +0xc = 0.
+    Fields seen at one value only (maxLod, aniso, unnorm) are [fit, 1 point]."""
+    w = u if w is None else w
+    a = (aniso.bit_length() - 1) << 5 if aniso > 1 else 0
+    w1 = (int(round(maxlod * 2)) | a | mag << 8 | mn << 10 | mip << 12 | ADDR[u] << 13 | ADDR[v] << 16 | ADDR[w] << 19
+          | unnorm << 24)
+    return [(0xfff + int(round(bias * 256))) & 0xffffffff, w1, border >> 1, 0]
+
+
+def texlayout(p):
+    for l in open(p):
+        m = re.match(r'TEXLAYOUT .* rowPitch (0x[0-9a-f]+)', l)
+        if m: return int(m.group(1), 16)
+    return None
+
+
+def check6(cap):
+    names = [n[:-4] for n in sorted(os.listdir(cap)) if n.endswith('.out')
+             and os.path.exists(os.path.join(cap, n[:-4] + '.va.ta3d'))]
+    tot = {}; fails = 0
+
+    def cmp(kind, n, got, want):
+        nonlocal fails
+        part = 'held-out' if n in HELD6 else 'fit'
+        idx = [i for i, x in enumerate(want) if x is not None]
+        ok = all(got[i] == want[i] for i in idx)
+        t = tot.setdefault((kind, part), [0, 0, 0, 0, 0])
+        t[0] += ok; t[1] += 1; t[2] += sum(got[i] == want[i] for i in idx); t[3] += len(idx); t[4] += len(want) - len(idx)
+        if not ok:
+            fails += 1
+            print('  FAIL %-7s %-12s got %s want %s' % (kind, n, ' '.join('%08x' % x for x in got),
+                                                         ' '.join('--------' if x is None else '%08x' % x for x in want)))
+    for n in names:
+        cfg = config(os.path.join(cap, n + '.out')); B = load(os.path.join(cap, n + '.va.ta3d'))
+        d = rd(B, 0x8000020c00, 4)                                           # descriptor pairs (operand)
+        if cfg.get('inatt') == '1':                                          # attachment read: 32x32 target entry
+            fmt = 'r32f' if cfg.get('inattk') == '2' else 'bgra8' if cfg.get('format') == 'bgra8' else 'rgba8'
+            if cfg.get('tex') == '1': d = [d[2]]                             # i06: pair (texture) first, then target
+            img = TEXSTATE + 16 * d[0]
+            cmp('image', n, rd(B, img, 8), sampled_image(32, 32, 0, fmt))
+            if cfg.get('tex') != '1': continue
+            d = rd(B, 0x8000020c00, 2)
+        if cfg.get('tex') != '1': continue
+        fmt = TFMT6[cfg.get('texfmt', '0')]
+        swz = cfg.get('swz', 'rgba')
+        pitch = texlayout(os.path.join(cap, n + '.out')) if cfg.get('textiling') == '1' else None
+        img = TEXSTATE + 16 * d[0]; got = rd(B, img, 8)
+        va = got[2] | (got[3] & 0xff) << 32                                  # operand: the vendor's allocation
+        cmp('image', n, got, sampled_image(int(cfg['texw']), int(cfg['texh']), va, fmt, swz, pitch))
+        cmp('sampler', n, rd(B, TEXSTATE + 16 * d[1], 4),
+            sampler(int(cfg['magf']), int(cfg['minf']), int(cfg['mipmode']), int(cfg['addru']), int(cfg['addrv']),
+                    bias=float(cfg['lodbias']), maxlod=float(cfg['maxlod']), aniso=int(cfg['aniso']),
+                    unnorm=int(cfg['unnorm']), border=int(cfg['border'])))
+        if cfg.get('tex2') in ('1', '2'):
+            d2 = rd(B, 0x8000020c08, 2); w2, h2 = map(int, re.findall(r'tex2=(\d+)x(\d+)', open(os.path.join(cap, n + '.out')).read())[0])
+            got = rd(B, TEXSTATE + 16 * d2[0], 8); va = got[2] | (got[3] & 0xff) << 32
+            cmp('image', n, got, sampled_image(w2, h2, va))
+            if cfg.get('tex2') == '1':                                       # own sampler: captri's clamp/nearest
+                cmp('sampler', n, rd(B, TEXSTATE + 16 * d2[1], 4), sampler(u=2, v=2))
+    print()
+    for kind in ('image', 'sampler'):
+        for part in ('fit', 'held-out'):
+            t = tot.get((kind, part))
+            if t: print('%-8s %-9s objects %3d/%-3d words %4d/%d (%d words not built)' % (kind, part, *t))
+    return 1 if fails else 0
+
+
 def main(a):
     if not a: print(__doc__); return 1
     if a[0] == 'check': return check(a[1])
+    if a[0] == 'check6': return check6(a[1])
+    if a[0] == 'simage':
+        fmt = a[a.index('--fmt') + 1] if '--fmt' in a else 'rgba8'
+        swz = a[a.index('--swz') + 1] if '--swz' in a else 'rgba'
+        pitch = int(a[a.index('--linear') + 1], 0) if '--linear' in a else None
+        va = int(a[a.index('--va') + 1], 0) if '--va' in a else 0x8000371000
+        print(' '.join('--------' if x is None else '%08x' % x
+                       for x in sampled_image(int(a[1]), int(a[2]), va, fmt, swz, pitch))); return 0
+    if a[0] == 'sampler':
+        g = lambda k, d, f=int: f(a[a.index(k) + 1]) if k in a else d
+        print(' '.join('%08x' % x for x in sampler(g('--mag', 0), g('--min', 0), g('--mip', 0), g('--u', 0), g('--v', 0),
+              bias=g('--bias', 0.0, float), maxlod=g('--maxlod', 0.0, float), aniso=g('--aniso', 1),
+              unnorm=int('--unnorm' in a), border=g('--border', 4)))); return 0
     if a[0] == 'image':
         w, h = int(a[1]), int(a[2]); fmt = 'rgba8'; va = 0x8000372000
         if '--fmt' in a: fmt = a[a.index('--fmt') + 1]
