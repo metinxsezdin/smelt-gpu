@@ -20,6 +20,8 @@ pub enum GpuOp {
     FSub,
     FDiv,
     FNeg,
+    /// Metal fabs.
+    FAbs,
     /// Metal fmin/fmax.
     FMinMax,
     /// a*b+c, one rounding.
@@ -77,6 +79,7 @@ pub const PVR_OPS: &[OpInfo] = &[
     OpInfo { op: FSub, state: Decoded, note: "add with negate bit 47 (-A) or 52 (-C); b03-b05, b21" },
     OpInfo { op: FDiv, state: Unknown, note: "not captured" },
     OpInfo { op: FNeg, state: Partly, note: "only as an operand negate of add (A, C) and fma (C); a lone -x is not captured" },
+    OpInfo { op: FAbs, state: Partly, note: "only on a move from the f32 temp: word 2 bit 70 (b21; bit 2 is the temp-read kind, b22) [fit, one capture]" },
     OpInfo { op: FMinMax, state: Decoded, note: "min = bits 13,17,44,53, max = min + 48; A, C as add (b16-b19)" },
     OpInfo { op: FFma, state: Decoded, note: "fma = A * B + C (neither bit 7 nor 13); b13-b15, b20" },
     OpInfo { op: Compare, state: Unknown, note: "not captured" },
@@ -133,6 +136,7 @@ pub fn needed_ops(f: &Func) -> Vec<GpuOp> {
                 BinOp::FMin | BinOp::FMax => FMinMax,
             }),
             Op::FNeg(_) => add(FNeg),
+            Op::FAbs(_) => add(FAbs),
             Op::Fma(..) => add(FFma),
             Op::Cmp(..) => add(Compare),
             Op::Select(..) => add(Select),
@@ -165,6 +169,29 @@ pub enum Reg {
 pub enum FSrc {
     Sh(u8),
     K(u32),
+    /// The f32 temporary written by a group with destination `FDst::Temp` (C slot only: C field 0, bits 2 and 36; b22).
+    T,
+}
+
+/// Where a float ALU group writes (ISA-FRAG-NOTES 3.3/3.4, temporaries decoded 2026-12-17 from b01, b21, b22).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FDst {
+    /// Pixel byte `n` (slot bits {5,8,18} / +72 / {} / {23}).
+    Byte(u8),
+    /// Pixel byte `n`, and also the f16 half temporary of the byte's parity (word 2 bit 75; b01 G0/G1, b22 G2).
+    ByteKeep(u8),
+    /// The f32 temporary only: bit 3 and slot bits {5,8} (b21 G0/G2/G4/G6, b22 G0/G1).
+    Temp,
+}
+
+/// What a temp move reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TRead {
+    /// The f32 temporary (C field 0, bits 2 and 36; b21).
+    Temp,
+    /// The f16 half kept by an `FDst::ByteKeep` group: low = written from an even byte, high = odd (bits 35 and 36, bit 26
+    /// clear, high = bit 79; b01 G2/G3, f04 G1).
+    Half { high: bool },
 }
 
 /// Operation of the float ALU group (ISA-FRAG-NOTES 3.3). mul = A*B, add/min/max use A and C, fma = A*B+C.
@@ -211,7 +238,9 @@ pub enum MachineOp {
     End { after_mem_bit8: bool },
     /// Pixel byte `channel` = unorm8(op(A, B, C)): the float ALU group of the per-draw fragment program.
     /// `a` is a shared register; `neg_a` / `neg_c` negate A / C (bits 47 / 52).
-    FAlu { op: FOp, channel: u8, a: u8, b: Option<FSrc>, c: Option<FSrc>, neg_a: bool, neg_c: bool },
+    FAlu { op: FOp, dst: FDst, a: u8, b: Option<FSrc>, c: Option<FSrc>, neg_a: bool, neg_c: bool },
+    /// Pixel byte `channel` = unorm8(a temporary), with abs (word 2 bit 70) on the f32 temporary.
+    FMovT { channel: u8, from: TRead, abs: bool },
     /// G4 of a per-draw fragment program made of four one-channel groups (pack the pixel into sh0).
     FragPack,
     /// The lone end word of the per-draw fragment program.
@@ -319,22 +348,28 @@ fn freg(r: u8, what: &str) -> Result<u32, Error> {
 }
 
 /// The float ALU group and how much of it is backed.
-fn falu(op: FOp, ch: u8, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, nc: bool) -> Result<(Vec<u8>, Confidence, String), Error> {
+fn falu(op: FOp, dst: FDst, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, nc: bool) -> Result<(Vec<u8>, Confidence, String), Error> {
     use FSrc::*;
     let e = |m: String| Err(Error::Encode(m));
-    if ch > 3 {
-        return e(format!("float ALU channel {ch}"));
-    }
+    let ch = match dst {
+        FDst::Byte(c) | FDst::ByteKeep(c) if c <= 3 => c,
+        FDst::Temp => 0,
+        _ => return e(format!("float ALU destination {dst:?}")),
+    };
     let kind = |x: Option<FSrc>| match x {
         None => 'n',
         Some(Sh(_)) => 'r',
         Some(K(_)) => 'k',
+        Some(T) => 't',
     };
+    if b == Some(T) {
+        return e("the temporary in slot B: never captured (only in C, b22)".into());
+    }
     let (bk, ck) = (kind(b), kind(c));
     // source-kind signatures seen in the captures
     let seen = matches!(
         (op, bk, ck),
-        (FOp::Mul, 'r' | 'k', 'n') | (FOp::Add | FOp::Min | FOp::Max, 'n', 'r' | 'k') | (FOp::Fma, 'r', 'r' | 'k') | (FOp::Fma, 'k', 'k')
+        (FOp::Mul, 'r' | 'k', 'n') | (FOp::Add | FOp::Min | FOp::Max, 'n', 'r' | 'k') | (FOp::Fma, 'r', 'r' | 'k' | 't') | (FOp::Fma, 'k', 'k')
     );
     if !seen {
         return e(format!("float ALU {op:?} with B {bk}, C {ck}: source kinds never captured"));
@@ -366,7 +401,10 @@ fn falu(op: FOp, ch: u8, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, nc: 
     if bk != 'r' {
         v |= (1 << 1) | (1 << 43);
     }
-    if ck != 'r' {
+    if ck == 't' {
+        // C = the f32 temporary: C field 0, bits 2 and 36, not 35 (b22 G1/G2) [decoded]
+        v |= (1 << 2) | (1 << 36);
+    } else if ck != 'r' {
         v |= (1 << 2) | (1 << 35);
     }
     set(&mut v, &F_A, freg(a, "A")?);
@@ -376,6 +414,7 @@ fn falu(op: FOp, ch: u8, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, nc: 
         match x {
             None => {}
             Some(Sh(r)) => set(&mut v, field, freg(r, if in_b { "B" } else { "C" })?),
+            Some(T) => {}
             Some(K(bits)) => {
                 let Some(&(_, idx, cls, sb, sc)) = KTAB.iter().find(|t| t.0 == bits) else {
                     return e(format!("float constant {} ({bits:#010x}) is not in the captured table", f32::from_bits(bits)));
@@ -406,17 +445,27 @@ fn falu(op: FOp, ch: u8, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, nc: 
         v |= 1 << 52;
     }
     // output byte (slot) bits; odd bytes have word 2 bit 72 [meas, ISA-FRAG-NOTES 1]
-    for k in match ch {
-        0 | 1 => &[5u32, 8, 18][..],
-        2 => &[][..],
-        _ => &[23][..],
-    } {
-        v |= 1 << k;
+    let byte = dst != FDst::Temp;
+    if byte {
+        slot_bits(&mut v, ch);
+    } else {
+        // temporary only: bit 3 with slot bits 5 and 8, no 18 (b21, b22) [decoded]
+        v |= (1 << 3) | (1 << 5) | (1 << 8);
     }
-    if ch & 1 == 1 {
-        v |= 1 << 72;
+    if let FDst::ByteKeep(_) = dst {
+        v |= 1 << 75;
     }
-    let three = ch & 1 == 1 || (v >> 64) as u32 & !(1 << 10) != 0; // anything in word 2 beyond the base bit 74
+    // combinations of destination and op seen in the captures
+    let seen_dst = match dst {
+        FDst::Byte(_) => true,
+        FDst::ByteKeep(_) => matches!((op, bk, ck), (FOp::Mul, 'r', 'n') | (FOp::Fma, 'r', 't')),
+        FDst::Temp => matches!((op, bk, ck, na, nc), (FOp::Mul, 'r', 'n', false, false) | (FOp::Fma, 'r', 't', false, false) | (FOp::Add, 'n', 'k', false, true)),
+    };
+    if !seen_dst {
+        conf = conf.max(Confidence::Fit);
+        note += &format!("{op:?} into {dst:?}: destination bits seen only with other ops; ");
+    }
+    let three = (byte && ch & 1 == 1) || (v >> 64) as u32 & !(1 << 10) != 0; // anything in word 2 beyond the base bit 74
     let n = if three { 12 } else { 8 };
     v |= 1 << (n * 8 - 1); // end of group
     if three {
@@ -425,9 +474,66 @@ fn falu(op: FOp, ch: u8, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, nc: 
         v &= (1u128 << 64) - 1;
     }
     // proven: x*0.5 in slots 0/1 reading its own channel = the f09 G0/G1 words that ran in p6
-    if op == FOp::Mul && b == Some(K(0x3f00_0000)) && ch < 2 && a == ch + 1 && !na {
+    if dst == FDst::Byte(ch) && op == FOp::Mul && b == Some(K(0x3f00_0000)) && ch < 2 && a == ch + 1 && !na {
         conf = Confidence::ProvenOnGpu;
     }
+    Ok((bytes(v, n), conf, note))
+}
+
+fn slot_bits(v: &mut u128, ch: u8) {
+    for k in match ch {
+        0 | 1 => &[5u32, 8, 18][..],
+        2 => &[][..],
+        _ => &[23][..],
+    } {
+        *v |= 1 << k;
+    }
+    if ch & 1 == 1 {
+        *v |= 1 << 72;
+    }
+}
+
+/// The convert-form group reading a temporary (b01 G2/G3, b21 G1/G3/G5/G7; f04 G1 agrees).
+fn fmovt(ch: u8, from: TRead, abs: bool) -> Result<(Vec<u8>, Confidence, String), Error> {
+    if ch > 3 {
+        return Err(Error::Encode(format!("temp move channel {ch}")));
+    }
+    let mut v: u128 = 0;
+    // convert-form base (f00 G0-G3 without the S field and slot) [meas]
+    for k in [0u32, 1, 9, 10, 11, 15, 17, 26, 43, 54, 74] {
+        v |= 1 << k;
+    }
+    let (mut conf, mut note) = (Confidence::DecodedFromCaptures, String::new());
+    match (from, abs) {
+        (TRead::Temp, a) => {
+            v |= (1 << 2) | (1 << 36);
+            if a {
+                v |= 1 << 70;
+                conf = Confidence::Fit;
+                note += "abs = word 2 bit 70 from one capture (b21; bit 2 is the temp-read kind, as in b22); ";
+            } else {
+                conf = Confidence::Fit;
+                note += "move from the f32 temporary seen only with abs (b21); ";
+            }
+        }
+        (TRead::Half { .. }, true) => return Err(Error::Encode("abs on a half-temporary move: never captured".into())),
+        (TRead::Half { high }, false) => {
+            v |= (1 << 35) | (1 << 36);
+            v &= !(1 << 26);
+            if high {
+                v |= 1 << 79;
+                conf = Confidence::Fit;
+                note += "high half = bit 79 from one capture (b01 G2); ";
+            }
+        }
+    }
+    slot_bits(&mut v, ch);
+    let three = ch & 1 == 1 || (v >> 64) as u32 & !(1 << 10) != 0;
+    let n = if three { 12 } else { 8 };
+    if !three {
+        v &= (1u128 << 64) - 1;
+    }
+    v |= 1 << (n * 8 - 1);
     Ok((bytes(v, n), conf, note))
 }
 
@@ -480,7 +586,8 @@ impl Pvr {
     pub fn encode_tagged(&self, m: &MachineOp) -> Result<(Vec<u8>, Confidence, String), Error> {
         let p = |b: Vec<u8>| Ok((b, Confidence::ProvenOnGpu, String::new()));
         match *m {
-            MachineOp::FAlu { op, channel, a, b, c, neg_a, neg_c } => falu(op, channel, a, b, c, neg_a, neg_c),
+            MachineOp::FAlu { op, dst, a, b, c, neg_a, neg_c } => falu(op, dst, a, b, c, neg_a, neg_c),
+            MachineOp::FMovT { channel, from, abs } => fmovt(channel, from, abs),
             MachineOp::IAlu { op, dst, a, b, wait } => ialu(op, dst, a, b, wait),
             MachineOp::FragPack => Ok((
                 bytes(template("80001431002080019008080400002080").0, 16),
@@ -512,7 +619,7 @@ impl Backend for Pvr {
             })
         };
         match *m {
-            MachineOp::FAlu { .. } | MachineOp::IAlu { .. } | MachineOp::FragPack | MachineOp::FragEnd => {
+            MachineOp::FAlu { .. } | MachineOp::FMovT { .. } | MachineOp::IAlu { .. } | MachineOp::FragPack | MachineOp::FragEnd => {
                 self.encode_tagged(m).map(|t| t.0)
             }
             MachineOp::Alu { dst, .. } | MachineOp::RSub { dst, .. } if dst != Reg::T => {

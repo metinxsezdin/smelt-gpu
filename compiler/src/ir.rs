@@ -120,6 +120,8 @@ pub enum Op {
     /// `a * b + c` with one rounding (`air.fma`).
     Fma(V, V, V),
     FNeg(V),
+    /// `air.fabs`: clear the sign bit.
+    FAbs(V),
     Cmp(Cmp, V, V),
     Select(V, V, V),
     Cast(CastOp, V),
@@ -137,7 +139,7 @@ impl Op {
             Op::LoadBuf { offset, .. } => vec![*offset],
             Op::StoreBuf { offset, val, .. } => vec![*offset, *val],
             Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Shuffle(a, b, _) | Op::Insert(a, b, _) => vec![*a, *b],
-            Op::FNeg(a) | Op::Cast(_, a) | Op::Extract(a, _) => vec![*a],
+            Op::FNeg(a) | Op::FAbs(a) | Op::Cast(_, a) | Op::Extract(a, _) => vec![*a],
             Op::Select(c, t, f) | Op::Fma(c, t, f) => vec![*c, *t, *f],
             Op::Output { val, .. } => vec![*val],
         }
@@ -154,7 +156,7 @@ impl Op {
                 *a = f(*a);
                 *b = f(*b)
             }
-            Op::FNeg(a) | Op::Cast(_, a) | Op::Extract(a, _) => *a = f(*a),
+            Op::FNeg(a) | Op::FAbs(a) | Op::Cast(_, a) | Op::Extract(a, _) => *a = f(*a),
             Op::Select(c, t, e) | Op::Fma(c, t, e) => {
                 *c = f(*c);
                 *t = f(*t);

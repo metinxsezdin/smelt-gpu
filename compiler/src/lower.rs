@@ -327,9 +327,13 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
             ParamRole::FragmentInput(v) => {
                 let ty = cx.our_ty(pty)?;
                 let flat = matches!(v.interpolation, Interpolation::Flat) || ty.s != Scalar::F32;
-                if let Interpolation::Smooth { sampling, .. } = v.interpolation {
+                if let Interpolation::Smooth { sampling, perspective } = v.interpolation {
                     if !matches!(sampling, metal2vulkan_air::abi::Sampling::Center) {
                         return Err(unsup(format!("varying sampling {sampling:?}")));
+                    }
+                    if !perspective {
+                        // the IR has no field for it, and no varying with no_perspective was captured (only FC.z, b31)
+                        return Err(unsup("no_perspective varying"));
                     }
                 }
                 LV::Val(cx.f.push(ty, Op::Input { input: Input::Varying { key: key(&v.key.0), flat }, comp: 0 }))
@@ -558,7 +562,7 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                 }
                 InstKind::Call(c)
                     if matches!(&c.callee, Callee::Air { op: AirIntrinsic::Math(mm), .. }
-                        if mm.ty.elem == Elem::F32 && matches!(mm.f, MathFn::FMin | MathFn::FMax | MathFn::Fma)) =>
+                        if mm.ty.elem == Elem::F32 && matches!(mm.f, MathFn::FMin | MathFn::FMax | MathFn::Fma | MathFn::Fabs)) =>
                 {
                     // air.fmin / air.fmax / air.fma on f32 (scalar or vector); `fast_` spellings are the same here
                     let Callee::Air { op: AirIntrinsic::Math(mm), .. } = &c.callee else { unreachable!() };
@@ -568,6 +572,7 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
                         (MathFn::FMin, 2) => Op::Bin(BinOp::FMin, a[0], a[1]),
                         (MathFn::FMax, 2) => Op::Bin(BinOp::FMax, a[0], a[1]),
                         (MathFn::Fma, 3) => Op::Fma(a[0], a[1], a[2]),
+                        (MathFn::Fabs, 1) => Op::FAbs(a[0]),
                         _ => return Err(unsup(format!("math call {mm:?} with {} arguments", a.len()))),
                     };
                     LV::Val(cx.f.push(ty, op))

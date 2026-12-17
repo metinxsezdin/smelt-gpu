@@ -8,7 +8,7 @@
 //! Without them the comparisons print SKIPPED and pass. SMELT_CCOWN_OUT=DIR also writes the compiled run list
 //! (cc*/k* shaders) for compiler/tools/ccown.py.
 
-use smelt_shaderc::backend::{Confidence, FOp, FSrc, MachineOp, Pvr, Reg};
+use smelt_shaderc::backend::{Confidence, FDst, FOp, FSrc, MachineOp, Pvr, Reg, TRead};
 use smelt_shaderc::interp::{run, Env};
 use smelt_shaderc::ir::{Func, Input, Output};
 use smelt_shaderc::isel::{self, FragTarget};
@@ -167,7 +167,7 @@ fn decode_falu(g: &[u32], ch: u8) -> Option<MachineOp> {
     if c == Some(FSrc::Sh(0)) || b == Some(FSrc::Sh(0)) || a == 0 {
         return None; // register 0 = a temp
     }
-    Some(MachineOp::FAlu { op, channel: ch, a, b, c, neg_a: bit(g, 47) == 1, neg_c: bit(g, 52) == 1 })
+    Some(MachineOp::FAlu { op, dst: FDst::Byte(ch), a, b, c, neg_a: bit(g, 47) == 1, neg_c: bit(g, 52) == 1 })
 }
 
 fn hex(w: &[u32]) -> String {
@@ -240,6 +240,7 @@ const VENDOR: [&str; 31] = [
 ];
 
 /// The program words of a compiled fragment shader, its lowest confidence, and notes.
+#[allow(clippy::type_complexity)]
 fn frag_words(f: &Func, ao: u8) -> Result<(Vec<MachineOp>, Vec<u32>, Confidence, Vec<String>), Error> {
     let ops = isel::select_fragment(f, FragTarget { ao, max_words: 64 })?;
     let p = Pvr;
@@ -255,22 +256,30 @@ fn frag_words(f: &Func, ao: u8) -> Result<(Vec<MachineOp>, Vec<u32>, Confidence,
     Ok((ops, w, conf, notes))
 }
 
-/// Pixel predicted for uniform colour `abgr`: the interpreter gives the f32 channel values, the f16 model
-/// (moves exact) gives the bytes.
-fn predict(f: &Func, ops: &[MachineOp], abgr: u32) -> Option<u32> {
+/// Pixel predicted for uniform colour `abgr` with the colour at sh`ao`..: the machine operations simulated
+/// (isel::simulate, temporaries kept f32), cross-checked against the IR interpreter plus the f16 model.
+fn predict_ao(f: &Func, ops: &[MachineOp], abgr: u32, ao: u8) -> Option<u32> {
+    let mut sh = [0f32; 8];
+    for (k, x) in isel::colour_floats(abgr).iter().enumerate() {
+        sh[ao as usize + k] = *x;
+    }
+    let sim = isel::simulate(ops, &sh, isel::TempModel::F32)?;
+    // IR interpreter: f32 channel values, one f16 rounding unless the channel is a move of a uniform
     let mut env = Env::default();
     env.buffers.insert(0, isel::colour_floats(abgr).iter().map(|x| x.to_bits()).collect());
     let r = run(f, &env, None).unwrap();
     let mut px = 0;
     for ch in 0..4u8 {
         let x = f32::from_bits(r.outputs[&(Output::Color { target: 0 }, ch)]);
-        let b = match ops[ch as usize] {
-            MachineOp::Fcvt { .. } => isel::unorm8_move(x)?,
-            _ => isel::unorm8_alu(x)?,
-        };
+        let mv = ops.iter().any(|m| matches!(m, MachineOp::Fcvt { channel, .. } if *channel == ch));
+        let b = if mv { isel::unorm8_move(x)? } else { isel::unorm8_alu(x)? };
         px |= (b as u32) << (8 * ch);
     }
-    Some(px)
+    assert_eq!(sim, px, "machine-op simulation and IR interpreter disagree");
+    Some(sim)
+}
+fn predict(f: &Func, ops: &[MachineOp], abgr: u32) -> Option<u32> {
+    predict_ao(f, ops, abgr, 1)
 }
 
 #[test]
@@ -299,7 +308,7 @@ fn fragment_shaders_vs_vendor_programs() {
             Ok((ops, w, conf, _)) => {
                 let eq = w == c.prog;
                 same += eq as u32;
-                let pred = predict(&f, &ops, c.colour);
+                let pred = predict_ao(&f, &ops, c.colour, c.ao);
                 if let (Some(p), Some(g)) = (pred, c.pixel) {
                     for k in 0..4 {
                         px_tot += 1;
@@ -320,7 +329,7 @@ fn fragment_shaders_vs_vendor_programs() {
     }
     if caps.is_some() {
         eprintln!("programs identical to the vendor's: {same} of {cmp}; predicted pixel bytes right: {px_ok} of {px_tot}");
-        assert!(same >= 27, "fewer identical programs than when this test was written");
+        assert!(same >= 30, "fewer identical programs than when this test was written");
         assert_eq!(px_ok, px_tot);
     }
 }
@@ -330,18 +339,18 @@ fn fragment_refusals() {
     // things the selection must refuse rather than guess
     let p = Pvr;
     let bad = [
-        MachineOp::FAlu { op: FOp::Mul, channel: 0, a: 1, b: Some(FSrc::K(0x3f80_0000)), c: None, neg_a: false, neg_c: false }, // 1.0 in B: class never seen in B
-        MachineOp::FAlu { op: FOp::Mul, channel: 0, a: 1, b: Some(FSrc::K(0x4040_0000)), c: None, neg_a: false, neg_c: false }, // 3.0: not in the table
-        MachineOp::FAlu { op: FOp::Mul, channel: 0, a: 1, b: Some(FSrc::Sh(2)), c: None, neg_a: true, neg_c: false },           // negated mul
-        MachineOp::FAlu { op: FOp::Fma, channel: 0, a: 1, b: Some(FSrc::K(0x3f00_0000)), c: Some(FSrc::Sh(2)), neg_a: false, neg_c: false }, // fma r*k+r
-        MachineOp::FAlu { op: FOp::Add, channel: 0, a: 8, b: None, c: Some(FSrc::Sh(2)), neg_a: false, neg_c: false },          // sh8
+        MachineOp::FAlu { op: FOp::Mul, dst: FDst::Byte(0), a: 1, b: Some(FSrc::K(0x3f80_0000)), c: None, neg_a: false, neg_c: false }, // 1.0 in B: class never seen in B
+        MachineOp::FAlu { op: FOp::Mul, dst: FDst::Byte(0), a: 1, b: Some(FSrc::K(0x4040_0000)), c: None, neg_a: false, neg_c: false }, // 3.0: not in the table
+        MachineOp::FAlu { op: FOp::Mul, dst: FDst::Byte(0), a: 1, b: Some(FSrc::Sh(2)), c: None, neg_a: true, neg_c: false },           // negated mul
+        MachineOp::FAlu { op: FOp::Fma, dst: FDst::Byte(0), a: 1, b: Some(FSrc::K(0x3f00_0000)), c: Some(FSrc::Sh(2)), neg_a: false, neg_c: false }, // fma r*k+r
+        MachineOp::FAlu { op: FOp::Add, dst: FDst::Byte(0), a: 8, b: None, c: Some(FSrc::Sh(2)), neg_a: false, neg_c: false },          // sh8
         MachineOp::IAlu { op: smelt_shaderc::backend::IOp::Add, dst: Reg::R(7), a: Reg::R(1), b: Reg::R(2), wait: false },      // add without bit 45
     ];
     for m in bad {
         assert!(matches!(p.encode_tagged(&m), Err(Error::Encode(_))), "{m:?} should be refused");
     }
     // fits are tagged
-    let fit = MachineOp::FAlu { op: FOp::Add, channel: 0, a: 1, b: None, c: Some(FSrc::K(0x4000_0000)), neg_a: false, neg_c: false };
+    let fit = MachineOp::FAlu { op: FOp::Add, dst: FDst::Byte(0), a: 1, b: None, c: Some(FSrc::K(0x4000_0000)), neg_a: false, neg_c: false };
     assert_eq!(p.encode_tagged(&fit).unwrap().1, Confidence::Fit);
     // pixel model spot checks (ISA-FRAG-NOTES 3.1): 0x21*0.5 -> 0x10, 0.5 -> 0x80, b23 discriminator
     assert_eq!(isel::unorm8_alu(0x21 as f32 / 255.0 * 0.5), Some(0x10));
@@ -349,10 +358,26 @@ fn fragment_refusals() {
     let c = isel::colour_floats(0x0d0bff07);
     let b23: Vec<u8> = c.iter().map(|x| isel::unorm8_alu(x * 0.5).unwrap()).collect();
     assert_eq!(b23, [0x03, 0x80, 0x06, 0x07]);
-    // shaders that need temporaries are refused (b01 is compiled but differs: the vendor shares x*w)
-    for (n, want) in [("b01", true)] {
+    // temporaries make programs longer than rawtri's 15-word base: refused there, accepted when grown
+    for n in ["b01", "b21", "b22b"] {
         let f = compile("frag", n).unwrap();
-        assert_eq!(isel::select_fragment(&f, FragTarget::RAWTRI).is_ok(), want, "{n}");
+        assert!(isel::select_fragment(&f, FragTarget::RAWTRI).is_err(), "{n}");
+        assert!(isel::select_fragment(&f, FragTarget::RAWTRI_GROWN).is_ok(), "{n}");
+    }
+    // uses of an intermediate value that were never captured are refused
+    for n in ["t_unfused", "t_tempmul", "t_absin", "t_negtemp"] {
+        let f = compile("frag", n).unwrap();
+        let e = isel::select_fragment(&f, FragTarget::RAWTRI_GROWN);
+        eprintln!("{n}: {e:?}");
+        assert!(matches!(e, Err(Error::Unsupported(_))), "{n}");
+    }
+    // temp encodings that were never captured are refused
+    for m in [
+        MachineOp::FAlu { op: FOp::Mul, dst: FDst::Byte(0), a: 1, b: Some(FSrc::T), c: None, neg_a: false, neg_c: false }, // T in B
+        MachineOp::FAlu { op: FOp::Add, dst: FDst::Byte(0), a: 1, b: None, c: Some(FSrc::T), neg_a: false, neg_c: false }, // add reading T
+        MachineOp::FMovT { channel: 0, from: TRead::Half { high: false }, abs: true },                                     // abs of a half
+    ] {
+        assert!(matches!(p.encode_tagged(&m), Err(Error::Encode(_))), "{m:?} should be refused");
     }
 }
 
@@ -432,26 +457,154 @@ fn shell_kernels() {
 }
 
 /// The fragment run list for rawtri (cc*): words, kick colour and expected pixel, for tools/ccown.py.
+/// SMELT_CCOWN_OUT gets cc1-cc4 (15 words, ran 2026-12-17); SMELT_CCOWN2_OUT gets the second list: growth past the
+/// 15-word base (cc5) and the temporaries (cc6-cc10). Every expected pixel is the same under both temporary models
+/// (f32 temporary / per-op f16) for the chosen kick colour; the test checks that.
 #[test]
 fn fragment_run_list() {
     let out = std::env::var("SMELT_CCOWN_OUT").ok().map(PathBuf::from);
-    for (n, kick) in [("cc1_move", 0xc3965a21u32), ("cc2_half", 0x0d0bff07), ("cc3_add", 0xc3965a21), ("cc4_mix", 0xc3965a21), ("cc5_quarter", 0xc3965a21)] {
-        let f = compile("frag", n).unwrap_or_else(|e| panic!("{n}: {e}"));
-        if n == "cc5_quarter" {
-            // 17 words: refused by the rawtri slot (15); kept out of the run list
-            let e = isel::select_fragment(&f, FragTarget::RAWTRI).unwrap_err();
-            eprintln!("{n}: {e}");
-            continue;
+    let out2 = std::env::var("SMELT_CCOWN2_OUT").ok().map(PathBuf::from);
+    let list: [(&str, &str, u32, bool); 10] = [
+        ("cc1_move", "cc1_move", 0xc3965a21, false),
+        ("cc2_half", "cc2_half", 0x0d0bff07, false),
+        ("cc3_add", "cc3_add", 0xc3965a21, false),
+        ("cc4_mix", "cc4_mix", 0xc3965a21, false),
+        ("cc5_quarter", "cc5_quarter", 0xc3965a21, true),
+        ("cc6_keep", "cc6_keep", 0xc3965a21, true),
+        ("cc7_b01", "b01", 0xc3965a21, true),
+        ("cc8_fmachain", "cc8_fmachain", 0xc3965a21, true),
+        ("cc9_dot", "cc9_dot", 0x00406080, true),
+        ("cc10_abs", "b21", 0xc3965a21, true),
+    ];
+    for (n, src, kick, grown) in list {
+        let f = compile("frag", src).unwrap_or_else(|e| panic!("{n}: {e}"));
+        if grown {
+            assert!(isel::select_fragment(&f, FragTarget::RAWTRI).is_err(), "{n} fits 15 words: belongs in the first list");
         }
         let (ops, w, conf, notes) = frag_words(&f, 1).unwrap_or_else(|e| panic!("{n}: {e}"));
-        assert!(isel::select_fragment(&f, FragTarget::RAWTRI).is_ok());
         let px = predict(&f, &ops, kick).unwrap();
+        let mut sh = [0f32; 8];
+        sh[1..5].copy_from_slice(&isel::colour_floats(kick));
+        let alt = isel::simulate(&ops, &sh, isel::TempModel::PerOpF16).unwrap();
+        assert_eq!(px, alt, "{n}: the two temporary models disagree for this colour");
         let tags: Vec<String> = ops.iter().map(|m| format!("{:?}", Pvr.encode_tagged(m).unwrap().1)).collect();
         eprintln!("{n}: {} words, {conf:?}, kick {kick:08x} expect {px:08x}: {}  [{}] {notes:?}", w.len(), hex(&w), tags.join(","));
-        if let Some(o) = &out {
+        if let Some(o) = if grown { &out2 } else { &out } {
             std::fs::create_dir_all(o).unwrap();
-            let s = format!("kick {kick:08x}\nexpect {px:08x}\nconfidence {conf:?}\ngroups {}\nwords {}\n", tags.join(","), hex(&w));
+            let s = format!("kick {kick:08x}\nexpect {px:08x}\nconfidence {conf:?}\ngroups {}\nwords {}\nnotes {}\n", tags.join(","), hex(&w), notes.join(" | "));
             std::fs::write(o.join(format!("{n}.frag")), s).unwrap();
         }
     }
+}
+
+/// Every captured group that writes or reads a temporary, re-encoded from a hand decode. Fit set: b01 and b22 (the
+/// rules were written from them). Held out: b21 (all 8 groups; the abs bit 70 was chosen with b21 G1 in view, so
+/// b21 G1 is not a test of it) and f04 G1. f04 G2/G3 are left out: f04 has another G4 (`71140020`) and other slot bits.
+#[test]
+fn temp_groups_vs_captures() {
+    let Some(caps) = captures() else {
+        eprintln!("SKIPPED: set SMELT_FRAGCAP and SMELT_CAP2");
+        return;
+    };
+    use FDst::*;
+    let fa = |op, dst, a, b: Option<FSrc>, c: Option<FSrc>, nc| MachineOp::FAlu { op, dst, a, b, c, neg_a: false, neg_c: nc };
+    let mv = |ch, from, abs| MachineOp::FMovT { channel: ch, from, abs };
+    let half = |high| TRead::Half { high };
+    let k5 = Some(FSrc::K(0x3f00_0000));
+    let mut cases: Vec<(&str, usize, bool, MachineOp)> = vec![
+        ("b01", 0, true, fa(FOp::Mul, ByteKeep(0), 7, Some(FSrc::Sh(4)), None, false)),
+        ("b01", 1, true, fa(FOp::Mul, ByteKeep(1), 6, Some(FSrc::Sh(5)), None, false)),
+        ("b01", 2, true, mv(2, half(true), false)),
+        ("b01", 3, true, mv(3, half(false), false)),
+        ("b22", 0, true, fa(FOp::Mul, Temp, 2, Some(FSrc::Sh(2)), None, false)),
+        ("b22", 1, true, fa(FOp::Fma, Temp, 1, Some(FSrc::Sh(1)), Some(FSrc::T), false)),
+        ("b22", 2, true, fa(FOp::Fma, ByteKeep(0), 3, Some(FSrc::Sh(3)), Some(FSrc::T), false)),
+        ("f04", 1, false, mv(1, half(false), false)),
+    ];
+    for k in 0..4u8 {
+        cases.push(("b21", 2 * k as usize, false, fa(FOp::Add, Temp, k + 1, None, k5, true)));
+        cases.push(("b21", 2 * k as usize + 1, false, mv(k, TRead::Temp, true)));
+    }
+    let (mut fit, mut fit_ok, mut held, mut held_ok) = (0, 0, 0, 0);
+    for (n, gi, is_fit, m) in cases {
+        let g = groups(&caps[n].prog);
+        let ours = to_words(&Pvr.encode_tagged(&m).unwrap().0);
+        let ok = ours == g[gi];
+        if is_fit {
+            fit += 1;
+            fit_ok += ok as u32;
+        } else {
+            held += 1;
+            held_ok += ok as u32;
+        }
+        if !ok {
+            eprintln!("  MISS {n} G{gi} {m:?}\n     vendor {}\n     ours   {}", hex(&g[gi]), hex(&ours));
+        }
+    }
+    eprintln!("temp groups: fit {fit_ok} of {fit}; held out {held_ok} of {held}");
+    assert_eq!((fit_ok, held_ok), (fit, held));
+}
+
+/// Varying state against the captures: DOUTI blocks (PDS 0xda0001dc00, or 0xda0001dc80 when the uniform DMA program
+/// is there too) and the fragment entry of the PDS indirect-state heap (0xed00000d10). Fit: f00, b24, b28. Held out:
+/// f07, b25, b26, b27, b30, b31, b32. b24-b28 are described from their compiled IR (varying::describe), b30-b32
+/// (gl_FragCoord) by hand.
+#[test]
+#[allow(clippy::type_complexity)]
+fn varying_state_vs_captures() {
+    use smelt_shaderc::varying::{self, Issue, Shade};
+    let (Ok(f1), Ok(f2)) = (std::env::var("SMELT_FRAGCAP"), std::env::var("SMELT_CAP2")) else {
+        eprintln!("SKIPPED: set SMELT_FRAGCAP and SMELT_CAP2");
+        return;
+    };
+    let find = |dir: &str, n: &str| -> Vec<(u64, Vec<u8>)> {
+        let d = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path());
+        let p = d.into_iter().find(|p| p.file_name().unwrap().to_string_lossy().starts_with(n) && p.to_string_lossy().ends_with(".va.ta3d")).unwrap();
+        load_dump(&p)
+    };
+    let frag2 = format!("{f2}/frag");
+    let w = Issue { dest: 0, offset: 0, comps: 1, shade: Shade::Gouraud, perspective: false, last: false };
+    // (name, issues, dma (code, data words), iterator block)
+    let mut cases: Vec<(&str, bool, Vec<Issue>, Option<(u32, u32)>, Option<u32>)> = vec![];
+    for (n, src) in [("b24", "v24"), ("b26", "v26"), ("b28", "v28"), ("b25", "v25")] {
+        let f = compile("vary", src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let st = varying::describe(&f).unwrap_or_else(|e| panic!("{src}: {e}"));
+        assert!(isel::select_fragment(&f, FragTarget::RAWTRI_GROWN).is_err(), "varying programs are refused");
+        cases.push((n, matches!(n, "b24" | "b28"), st.issues, None, Some(0x1dc00)));
+    }
+    let z = Issue { dest: 1, offset: 2, comps: 1, shade: Shade::Gouraud, perspective: false, last: true };
+    let wl = Issue { last: true, ..w };
+    cases.push(("b31", false, vec![w, z], None, Some(0x1dc00)));
+    cases.push(("b32", false, vec![wl], Some((0x1dc00, 4)), Some(0x1dc80)));
+    // b27 v0*c: v0 as b24, plus the colour DMA
+    let b27 = cases[0].2.clone();
+    cases.push(("b27", false, b27, Some((0x1dc00, 4)), Some(0x1dc80)));
+    cases.push(("b30", false, vec![], None, None));
+    cases.push(("f00", true, vec![], Some((0x1dc00, 6)), None));
+    cases.push(("f07", false, vec![], Some((0x1dc00, 3)), None));
+    let (mut fit, mut fit_ok, mut held, mut held_ok) = (0, 0, 0, 0);
+    for (n, is_fit, issues, dma, blk) in cases {
+        let b = if n.starts_with('f') { find(&f1, n) } else { find(&frag2, n) };
+        let mut checks = vec![];
+        if let Some(a) = blk {
+            let ours = varying::douti_block(&issues).unwrap();
+            let got = words(&b, 0xda00000000 + a as u64, ours.len()).unwrap();
+            checks.push(("DOUTI block", ours, got));
+        }
+        let ours = varying::indirect_entry(0x1db80, dma.map(|d| d.0), dma.map_or(0, |d| d.1), blk, &issues).to_vec();
+        checks.push(("indirect entry", ours, words(&b, 0xed00000d10, 4).unwrap()));
+        for (what, ours, got) in checks {
+            let ok = ours == got;
+            if is_fit {
+                fit += 1;
+                fit_ok += ok as u32;
+            } else {
+                held += 1;
+                held_ok += ok as u32;
+            }
+            eprintln!("{n} {what}: {} {}{}", if ok { "IDENTICAL" } else { "DIFFERS" }, hex(&got), if ok { String::new() } else { format!("\n   ours {}", hex(&ours)) });
+        }
+    }
+    eprintln!("varying state words: fit {fit_ok} of {fit}; held out {held_ok} of {held}");
+    assert_eq!(fit_ok, fit);
 }

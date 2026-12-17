@@ -44,6 +44,7 @@ pub fn scalarise(f: &Func) -> Result<Func, Error> {
             Op::Bin(o, a, b) => (0..n).map(|k| { let (a, b) = (ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Bin(*o, a, b)) }).collect(),
             Op::Cmp(o, a, b) => (0..n).map(|k| { let (a, b) = (ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Cmp(*o, a, b)) }).collect(),
             Op::FNeg(a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::FNeg(a)) }).collect(),
+            Op::FAbs(a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::FAbs(a)) }).collect(),
             Op::Cast(o, a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::Cast(*o, a)) }).collect(),
             Op::Fma(a, b, c) => (0..n)
                 .map(|k| { let (a, b, c) = (ln(&lanes, *a, k), ln(&lanes, *b, k), ln(&lanes, *c, k)); out.push(t, Op::Fma(a, b, c)) })
@@ -119,6 +120,7 @@ pub fn fold(f: &Func) -> Func {
                 _ => None,
             },
             Op::FNeg(a) => k(*a).and_then(|x| c(x ^ 0x8000_0000)),
+            Op::FAbs(a) => k(*a).and_then(|x| c(x & 0x7fff_ffff)),
             Op::Cmp(p, a, b) => match (k(*a), k(*b)) {
                 (Some(x), Some(y)) => fold_cmp(*p, x, y).and_then(|r| c(r as u32)),
                 _ => None,
@@ -208,8 +210,8 @@ fn fold_cast(o: CastOp, x: u32) -> Option<u32> {
         CastOp::TruncBool => Some(x & 1),
         CastOp::SIToF => Some((x as i32 as f32).to_bits()),
         CastOp::UIToF => Some((x as f32).to_bits()),
-        CastOp::FToSI => (!subnormal(x) && f > -2147483904.0 && f < 2147483648.0).then(|| f as i32 as u32),
-        CastOp::FToUI => (!subnormal(x) && f > -1.0 && f < 4294967296.0).then(|| f as u32),
+        CastOp::FToSI => (!subnormal(x) && f > -2147483904.0 && f < 2147483648.0).then_some(f as i32 as u32),
+        CastOp::FToUI => (!subnormal(x) && f > -1.0 && f < 4294967296.0).then_some(f as u32),
         CastOp::Bitcast => Some(x),
     }
 }

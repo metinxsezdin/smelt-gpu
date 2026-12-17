@@ -127,6 +127,22 @@ when the slot is odd or a marker lies in word 2.
   the varying source of the ALU group are not decoded, and the DOUTI words live in PDS memory that rawtri's patch (USC heap
   only) cannot write.
 
+## Temporaries and varyings (2026-12-17, offline)
+- **Temporaries** (`FDst::{Temp, ByteKeep}`, `FSrc::T`, `MachineOp::FMovT`; from b01, b21, b22):
+  one f32 temp, written by a group with bit 3 + slot bits {5,8} and no 18, read in fma C (field 0, bits 2 and 36) or by a convert-form move
+  (bits 2, 36; abs = word 2 bit 70 [fit, one capture]); two f16 halves, written next to a pixel byte with word 2 bit 75 (half = byte parity),
+  read by a move (bits 35, 36, bit 26 clear, high half = bit 79 [fit, b01 only]). Selection: abs of one group, fma chains through C, and a
+  channel equal to an earlier one reads its half. Refused: add/mul/min/max of a computed value (incl. unfused `c*k1+k2`), T in B, abs inside
+  an expression, negated temp, half+abs, b22's two-channel convert word `80024500`.
+- Results: temp groups **fit 7/7 (b01, b22), held out 9/9 (b21 all 8 groups, f04 G1)**. Whole programs **30 of 31** identical (b01 and
+  b21 now identical; b22 refused, the splat convert is not decoded); pixel bytes 120/120. `isel::simulate` runs machine ops under two temp
+  models; run-list colours are picked where they agree.
+- Programs with temporaries are longer than 15 words: `FragTarget::RAWTRI_GROWN` (growth not yet run; cc5_quarter tests it).
+- **Varyings** (`src/varying.rs`): DOUTI issue words, the iterator PDS block, and the fragment entry of the PDS indirect-state heap
+  (0xed00000d10) are encoded; **fit 5/5 words (f00, b24, b28), held out 12/12 (f07, b25, b26, b27, b30, b31, b32)**. The per-pixel USC
+  program that reads iterated values is NOT decoded (start words, the `9c` group, the `aa` tail), so varying shaders are refused
+  (`varying::REFUSAL`). no_perspective varyings are refused at lowering. `air.fabs` is now lowered (`Op::FAbs`).
+
 ## How to test
 
 ```

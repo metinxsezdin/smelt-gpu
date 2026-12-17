@@ -3,9 +3,11 @@
 //! 1. Per-draw fragment program (rawtri slot, ISA-FRAG-NOTES 3-4): `colour = f(uniform vec4, constants)`,
 //!    one group per output channel, in channel order, then the pack group G4 and the end word. Each
 //!    channel is a move of one uniform float, or ONE float ALU group: mul, add/sub, fma, min, max over
-//!    uniform floats and hardware-table constants, with the negates the captures show. Anything that needs
-//!    a temporary (a second op on a channel, shared subexpressions, abs, dot), a lone negate, a constant-only
-//!    channel, or fewer than four channels is refused.
+//!    uniform floats and hardware-table constants, with the negates the captures show. Temporaries as the
+//!    vendor uses them (see `select_fragment`): abs of one group, fma chains through the C slot, and a group
+//!    shared between channels through the f16 halves. Refused: any other use of an intermediate value (an add,
+//!    mul, min or max of a computed value, dot written as mul + add), a lone negate, a constant-only channel,
+//!    fewer than four channels, varyings.
 //! 2. Integer kernel in the batch 3 shell (ALUOWN-NOTES): the shell loads `v[tid + 32k]` into R1..R8,
 //!    runs our groups, multiplies each R(k+1) in place by `0x1001 + 34k`, and stores t to `v[256 + tid]`
 //!    and R(k+1) to `v[288 + 32k + tid]`. The kernel must store `v[256 + tid] = v[tid+32] - v[tid+64]`
@@ -13,7 +15,7 @@
 //!    where e is `x op y` (add, sub, mul) or `x * y + z` of loaded words. The multiply is the shell's and is
 //!    checked, not emitted.
 
-use crate::backend::{FOp, FSrc, IOp, MachineOp, Reg};
+use crate::backend::{FDst, FOp, FSrc, IOp, MachineOp, Reg, TRead};
 use crate::ir::{BinOp, Func, Input, Op, Output, Scalar, Stage, V};
 use crate::Error;
 
@@ -82,6 +84,9 @@ pub struct FragTarget {
 impl FragTarget {
     /// The rawtri slot: colour at sh1-4, the base program's 15 words.
     pub const RAWTRI: FragTarget = FragTarget { ao: 1, max_words: 15 };
+    /// The rawtri slot grown into the zero words after it (at most 64 words here). Growth past 15 words has NOT run
+    /// yet: cc5_quarter is the run that tests it, and programs with temporaries need it.
+    pub const RAWTRI_GROWN: FragTarget = FragTarget { ao: 1, max_words: 64 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,7 +142,17 @@ impl Fx<'_> {
             (_, true) => Err(unsup(format!("negated {what} operand: never captured"))),
         }
     }
-    fn channel(&mut self, ch: u8, v: V) -> Result<MachineOp, Error> {
+    /// True if `v` is a uniform float or a constant (with negates): an operand a group reads directly.
+    fn is_term(&self, v: V) -> bool {
+        match self.op(v) {
+            Op::FNeg(x) => self.is_term(*x),
+            Op::Const(_) | Op::LoadBuf { .. } => true,
+            _ => false,
+        }
+    }
+    /// One float ALU group computing `v` into `dst`. An fma whose addend is not a term reads the temporary in C:
+    /// the caller must have put the addend there.
+    fn single(&mut self, v: V, dst: FDst) -> Result<MachineOp, Error> {
         let src = |l: Leaf| match l {
             Leaf::Sh(r) => FSrc::Sh(r),
             Leaf::K(k) => FSrc::K(k),
@@ -147,10 +162,6 @@ impl Fx<'_> {
             Leaf::K(_) => None,
         };
         match self.op(v).clone() {
-            Op::LoadBuf { .. } => {
-                let Leaf::Sh(r) = self.pos(v, "moved")? else { unreachable!() };
-                Ok(MachineOp::Fcvt { channel: ch, src: Reg::Sh(r) })
-            }
             Op::Const(_) => Err(unsup("constant colour channel: the vendor packs it differently (f06-f08), not decoded")),
             Op::FNeg(_) => Err(unsup("lone negate: never captured")),
             Op::Bin(BinOp::FMul, x, y) => {
@@ -162,9 +173,12 @@ impl Fx<'_> {
                     (None, Some(q)) => (q, x),
                     _ => return Err(unsup("constant * constant (not folded)")),
                 };
-                Ok(MachineOp::FAlu { op: FOp::Mul, channel: ch, a, b: Some(src(b)), c: None, neg_a: false, neg_c: false })
+                Ok(MachineOp::FAlu { op: FOp::Mul, dst, a, b: Some(src(b)), c: None, neg_a: false, neg_c: false })
             }
             Op::Bin(o @ (BinOp::FAdd | BinOp::FSub | BinOp::FMin | BinOp::FMax), x, y) => {
+                if !self.is_term(x) || !self.is_term(y) {
+                    return Err(unsup("add/sub/min/max of a computed value: the temporary was seen only as the fma addend (b22) and in moves"));
+                }
                 let (fop, minmax) = match o {
                     BinOp::FMin => (FOp::Min, true),
                     BinOp::FMax => (FOp::Max, true),
@@ -182,25 +196,75 @@ impl Fx<'_> {
                     (None, Some(q)) => ((q, y.1), x),
                     _ => return Err(unsup("constant op constant (not folded)")),
                 };
-                Ok(MachineOp::FAlu { op: fop, channel: ch, a, b: None, c: Some(src(c)), neg_a: na, neg_c: nc })
+                Ok(MachineOp::FAlu { op: fop, dst, a, b: None, c: Some(src(c)), neg_a: na, neg_c: nc })
             }
             Op::Fma(x, y, z) => {
                 let (x, y) = (self.pos(x, "fma multiplicand")?, self.pos(y, "fma multiplicand")?);
-                let (c, nc) = self.term(z)?;
+                let (c, nc) = if self.is_term(z) {
+                    let (l, n) = self.term(z)?;
+                    (src(l), n)
+                } else {
+                    (FSrc::T, false)
+                };
                 let (a, b) = match (reg(x), reg(y)) {
                     (Some(p), Some(q)) => (p.max(q), Leaf::Sh(p.min(q))),
                     (Some(p), None) => (p, y),
                     (None, Some(q)) => (q, x),
                     _ => return Err(unsup("fma of two constants (not folded)")),
                 };
-                Ok(MachineOp::FAlu { op: FOp::Fma, channel: ch, a, b: Some(src(b)), c: Some(src(c)), neg_a: false, neg_c: nc })
+                Ok(MachineOp::FAlu { op: FOp::Fma, dst, a, b: Some(src(b)), c: Some(c), neg_a: false, neg_c: nc })
             }
-            other => Err(unsup(format!("colour channel {ch}: {other:?} has no decoded group"))),
+            Op::FAbs(_) => Err(unsup("abs inside an expression: only abs of the whole channel was captured (b21)")),
+            other => Err(unsup(format!("{other:?} has no decoded group"))),
+        }
+    }
+    /// Groups leaving `v` in the f32 temporary: one group, or an fma chain (each link reads the previous one in C, b22).
+    fn emit_temp(&mut self, v: V, out: &mut Vec<MachineOp>) -> Result<(), Error> {
+        if let Op::Fma(_, _, z) = *self.op(v) {
+            if !self.is_term(z) {
+                self.emit_temp(z, out)?;
+            }
+        }
+        if self.is_term(v) {
+            return Err(unsup("a uniform or constant moved to the temporary: never captured"));
+        }
+        out.push(self.single(v, FDst::Temp)?);
+        Ok(())
+    }
+    fn channel(&mut self, ch: u8, v: V) -> Result<Vec<MachineOp>, Error> {
+        match self.op(v).clone() {
+            Op::LoadBuf { .. } => {
+                let Leaf::Sh(r) = self.pos(v, "moved")? else { unreachable!() };
+                Ok(vec![MachineOp::Fcvt { channel: ch, src: Reg::Sh(r) }])
+            }
+            Op::FAbs(x) => {
+                // b21: the value into the temporary, then a move with abs
+                let mut out = vec![];
+                self.emit_temp(x, &mut out)?;
+                out.push(MachineOp::FMovT { channel: ch, from: TRead::Temp, abs: true });
+                Ok(out)
+            }
+            Op::Fma(_, _, z) if !self.is_term(z) => {
+                let mut out = vec![];
+                self.emit_temp(z, &mut out)?;
+                out.push(self.single(v, FDst::Byte(ch))?);
+                Ok(out)
+            }
+            _ => self.single(v, FDst::Byte(ch)).map(|m| vec![m]).map_err(|e| match e {
+                Error::Unsupported(s) => unsup(format!("colour channel {ch}: {s}")),
+                e => e,
+            }),
         }
     }
 }
 
 /// Machine operations of the per-draw fragment program for an optimised scalar fragment function.
+///
+/// Temporaries (ISA-FRAG-NOTES 3.3/3.4, decoded 2026-12-17): one f32 temporary, written by groups with bit 3 and read
+/// in C of an fma or by a move (abs: `abs(e)`, fma chains `fma(a, b, e)` with `e` one group or another such chain); and
+/// two f16 halves, each written next to a pixel byte (bit 75) and read by a move: a channel whose single group equals an
+/// earlier channel's reads that channel's half (b01), when no f32 temporary is used in the program and the half (the
+/// writer byte's parity) is still free.
 pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error> {
     if f.stage != Stage::Fragment || !f.is_scalar() {
         return Err(Error::Invalid("select_fragment needs an optimised scalar fragment function".into()));
@@ -211,17 +275,21 @@ pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error>
             Op::Output { output: Output::Color { target: 0 }, comp, val } if *comp < 4 => out[*comp as usize] = Some(*val),
             Op::Output { output, .. } => return Err(unsup(format!("output {output:?}"))),
             Op::StoreBuf { .. } => return Err(unsup("buffer store in a fragment shader")),
-            Op::Input { input: Input::Varying { .. }, .. } => return Err(unsup("varying input: per-pixel program start and DOUTI not encodable")),
+            Op::Input { input: Input::Varying { .. }, .. } => return Err(unsup(crate::varying::REFUSAL)),
             Op::Input { input, .. } => return Err(unsup(format!("input {input:?}"))),
             _ => {}
         }
     }
     let mut cx = Fx { f, t, binding: None };
-    let mut ops = vec![];
+    let mut chans = vec![];
     for (ch, v) in out.iter().enumerate() {
         let v = v.ok_or_else(|| unsup(format!("colour channel {ch} not written: G4 for fewer channels is not decoded")))?;
-        ops.push(cx.channel(ch as u8, v)?);
+        chans.push(cx.channel(ch as u8, v)?);
     }
+    // a channel computed exactly like an earlier one reads that channel's f16 half (b01; b22 does it after an fma chain)
+    let shared = share_halves(&chans);
+    let chans = shared.unwrap_or(chans);
+    let mut ops: Vec<MachineOp> = chans.into_iter().flatten().collect();
     ops.push(MachineOp::FragPack);
     ops.push(MachineOp::FragEnd);
     let p = crate::backend::Pvr;
@@ -230,6 +298,100 @@ pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error>
         return Err(unsup(format!("program of {n} words does not fit the {}-word slot", t.max_words)));
     }
     Ok(ops)
+}
+
+/// Channels whose groups equal an earlier channel's (up to the byte written) become a move from that channel's f16
+/// half; the writer's last group gets bit 75. None if nothing is shared, or if a group writing the f32 temporary would
+/// follow the first bit-75 group (whether the halves and the f32 temporary are one register is not known).
+fn share_halves(chans: &[Vec<MachineOp>]) -> Option<Vec<Vec<MachineOp>>> {
+    let norm = |c: &[MachineOp]| -> Option<Vec<MachineOp>> {
+        let mut v = c.to_vec();
+        match v.last_mut()? {
+            MachineOp::FAlu { dst: dst @ FDst::Byte(_), .. } => *dst = FDst::Byte(0),
+            _ => return None,
+        }
+        Some(v)
+    };
+    let mut out = chans.to_vec();
+    let mut writer: [Option<usize>; 2] = [None; 2];
+    let mut any = false;
+    for j in 1..chans.len() {
+        let Some(kj) = norm(&chans[j]) else { continue };
+        // the first equal channel is never itself a reader
+        let Some(i) = (0..j).find(|&i| norm(&chans[i]).as_ref() == Some(&kj)) else { continue };
+        let half = i & 1;
+        if writer[half].is_some_and(|w| w != i) {
+            continue; // that half already holds another value
+        }
+        writer[half] = Some(i);
+        if let Some(MachineOp::FAlu { dst, .. }) = out[i].last_mut() {
+            *dst = FDst::ByteKeep(i as u8);
+        }
+        out[j] = vec![MachineOp::FMovT { channel: j as u8, from: TRead::Half { high: half == 1 }, abs: false }];
+        any = true;
+    }
+    let flat: Vec<&MachineOp> = out.iter().flatten().collect();
+    let first = flat.iter().position(|m| matches!(m, MachineOp::FAlu { dst: FDst::ByteKeep(_), .. }))?;
+    if !any || flat[first + 1..].iter().any(|m| matches!(m, MachineOp::FAlu { dst: FDst::Temp, .. } | MachineOp::FMovT { from: TRead::Temp, .. })) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Value models for a temporary (ISA-FRAG-NOTES 3.1 leaves per-op vs final-only f16 rounding open).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempModel {
+    /// The f32 temporary keeps f32; every ALU-written byte (and a move from the f32 temporary) gets one f16 rounding.
+    F32,
+    /// Every ALU result, the f32 temporary included, is rounded to f16.
+    PerOpF16,
+}
+
+/// The pixel a per-draw fragment program writes, simulated on its machine operations (independent of the IR).
+/// `sh[k]` = shared register k. None for NaN or an operation outside this program shape.
+pub fn simulate(ops: &[MachineOp], sh: &[f32; 8], model: TempModel) -> Option<u32> {
+    let (mut t, mut half, mut px) = (0f32, [0f32; 2], 0u32);
+    for m in ops {
+        let val = |s: FSrc| match s {
+            FSrc::Sh(r) => sh[r as usize],
+            FSrc::K(k) => f32::from_bits(k),
+            FSrc::T => t,
+        };
+        match *m {
+            MachineOp::Fcvt { channel, src: Reg::Sh(r) } => px |= (unorm8_move(*sh.get(r as usize)?)? as u32) << (8 * channel),
+            MachineOp::FAlu { op, dst, a, b, c, neg_a, neg_c } => {
+                let a = if neg_a { -sh[a as usize] } else { sh[a as usize] };
+                let c = c.map(|c| if neg_c { -val(c) } else { val(c) });
+                let r = match op {
+                    FOp::Mul => a * val(b?),
+                    FOp::Add => a + c?,
+                    FOp::Min => a.min(c?),
+                    FOp::Max => a.max(c?),
+                    FOp::Fma => a.mul_add(val(b?), c?),
+                };
+                match dst {
+                    FDst::Temp => t = if model == TempModel::PerOpF16 { f16_round(r) as f32 } else { r },
+                    FDst::Byte(ch) | FDst::ByteKeep(ch) => {
+                        px |= (unorm8_alu(r)? as u32) << (8 * ch);
+                        if let FDst::ByteKeep(_) = dst {
+                            half[(ch & 1) as usize] = f16_round(r) as f32;
+                        }
+                    }
+                }
+            }
+            MachineOp::FMovT { channel, from, abs } => {
+                let x = match from {
+                    TRead::Temp => t,
+                    TRead::Half { high } => half[high as usize],
+                };
+                let x = if abs { x.abs() } else { x };
+                px |= (unorm8_alu(x)? as u32) << (8 * channel);
+            }
+            MachineOp::FragPack | MachineOp::FragEnd => {}
+            _ => return None,
+        }
+    }
+    Some(px)
 }
 
 // ---------------------------------------------------------------- integer kernel in the batch 3 shell
@@ -307,7 +469,7 @@ pub fn select_shell_kernel(f: &Func) -> Result<Vec<MachineOp>, Error> {
                 }
                 t_ok = true;
             }
-            Some((4, c)) if c >= 1024 + 128 * 5 && c <= 1024 + 128 * 8 && c % 128 == 0 => {
+            Some((4, c)) if (1024 + 128 * 5..=1024 + 128 * 8).contains(&c) && c % 128 == 0 => {
                 if res.is_some() {
                     return Err(unsup("more than one result store"));
                 }

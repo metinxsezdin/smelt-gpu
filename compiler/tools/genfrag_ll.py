@@ -35,14 +35,24 @@ S = {
     'b13': per(fma, 'xyzw', 'yzwx', 'zwxy'), 'b14': per(fma, 'xyzw', .5, .25), 'b15': per(fma, 'xyzw', 'xyzw', .125),
     'b16': per(mn, 'xyzw', 'yzwx'), 'b17': per(mx, 'xyzw', 'yzwx'), 'b18': per(mn, 'xyzw', .5), 'b19': per(mx, 'xyzw', .5),
     'b20': per(fma, 'xyzw', 2.0, -.5), 'b23': per(mul, 'xyzw', .5),
-    'b21': per(lambda a, b: fabs(sub(a, b)), 'xyzw', .5),                         # refused: air.fabs is not lowered
+    'b21': per(lambda a, b: fabs(sub(a, b)), 'xyzw', .5),
     'b22': [add(add(mul('%x', '%x'), mul('%y', '%y')), mul('%z', '%z'))] * 4,     # dot(c.xyz, c.xyz) written out: needs temps
+    'b22b': [fma('%z', '%z', fma('%x', '%x', mul('%y', '%y')))] * 4,                # b22's own form (vendor: y*y, fma x, fma z)
+    # temporaries that must be refused (never captured)
+    't_unfused': per(lambda a: add(mul(a, .5), .25), 'xyzw'),                       # add reading a computed value
+    't_tempmul': per(lambda a, b: mul(mul(a, b), a), 'xyzw', 'yzwx'),               # mul reading a computed value
+    't_absin': per(lambda a: mul(fabs(sub(a, .5)), .5), 'xyzw'),                    # abs inside an expression
+    't_negtemp': per(lambda a, b: fma(a, b, neg(mul(a, a))), 'xyzw', 'yzwx'),      # negated temporary
     # our own run list (SP/ccown); cc4 mixes the four group families in one program
     'cc1_move': list('%' + c for c in 'xyzw'),
     'cc2_half': per(mul, 'xyzw', .5),
     'cc3_add': per(add, 'xyzw', 'wxyz'),
     'cc4_mix': [mn('%x', .5), sub(1.0, '%y'), mul('%z', '%z'), fma('%w', .5, .25)],
     'cc5_quarter': per(mul, 'xyzw', .25),
+    # temporaries (SP/ccown2): cc7 = b01 and cc10 = b21 are compiled from b01.ll / b21.ll
+    'cc6_keep': [mul('%x', '%w'), mul('%y', '%z'), mul('%w', '%x'), '%y'],         # x*w kept in the low half, read by byte 2
+    'cc8_fmachain': per(lambda a, b, c, d: fma(a, b, mul(c, d)), 'xyzw', 'yzwx', 'zwxy', 'wxyz'),
+    'cc9_dot': [fma('%z', '%z', fma('%x', '%x', mul('%y', '%y')))] * 4,
 }
 
 def emit(name, chans):
