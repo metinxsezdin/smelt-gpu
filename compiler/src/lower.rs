@@ -752,7 +752,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
     // If-conversion of branches on computed conditions (see `if_region`), innermost last: (condition, join block, the
     // block each edge into the join comes from (true, false), the arm being walked, the false arm still to walk).
     type Blk = metal2vulkan_air::ir::BlockId;
-    let mut ifs: Vec<(V, Blk, [Blk; 2], usize, Option<Blk>)> = vec![];
+    let mut ifs: Vec<(V, Blk, [Arm; 2], usize, Option<Blk>)> = vec![];
     'walk: loop {
         if !seen.insert(cur) {
             return Err(unsup(format!(
@@ -781,15 +781,25 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     if ifs.last().is_some_and(|x| x.1 == cur) {
                         ifs.pop(); // leaving a join
                     }
-                    if let Some((_, join, preds, arm, next)) = ifs.last_mut() {
-                        if *dest == *join {
-                            preds[*arm] = cur;
-                            if let Some(n) = next.take() {
-                                *arm = 1;
-                                cur = n;
-                                continue 'walk;
-                            }
+                    // an arm reaching its join: record its edge; an inner branch sharing the join becomes a node of
+                    // the outer one once both its arms are in
+                    let mut edge = Arm::Blk(cur);
+                    while let Some((_, join, preds, arm, next)) = ifs.last_mut() {
+                        if *dest != *join {
+                            break;
                         }
+                        preds[*arm] = edge;
+                        if let Some(n) = next.take() {
+                            *arm = 1;
+                            cur = n;
+                            continue 'walk;
+                        }
+                        let below = ifs.len() >= 2 && ifs[ifs.len() - 2].1 == *dest;
+                        if !below {
+                            break;
+                        }
+                        let (c, _, [p0, p1], _, _) = ifs.pop().unwrap();
+                        edge = Arm::Node(c, Box::new(p0), Box::new(p1));
                     }
                     pred = Some(cur);
                     cur = *dest;
@@ -801,17 +811,11 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     }
                     let k = branch(&mut cx, *c)?;
                     if k.is_none() {
-                        if let Some(join) = if_region(body, cur, *t, *f) {
+                        if let Ok(join) = if_region(body, cur, *t, *f) {
                             let cv = cx.val(*c)?;
-                            if cx.f.ty(cv).lanes == 1
-                                && !cx.depends_on_undef(cv)
-                                && ifs.iter().all(|x| x.1 != join)
-                            {
+                            if cx.f.ty(cv).lanes == 1 && !cx.depends_on_undef(cv) {
                                 // an empty arm: its edge comes from the branch block
-                                let preds = [
-                                    if *t == join { cur } else { *t },
-                                    if *f == join { cur } else { *f },
-                                ];
+                                let preds = [Arm::Blk(cur), Arm::Blk(cur)];
                                 let (first, arm, second) = if *t != join {
                                     (*t, 0, (*f != join).then_some(*f))
                                 } else {
@@ -831,7 +835,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         } else {
                             format!(
                                 "control flow: a branch on a computed condition ({nblocks} basic blocks; {})",
-                                arm_kind(body, *t, *f)
+                                if_region(body, cur, *t, *f).err().unwrap_or("condition not scalar, or join shared with an outer branch")
                             )
                         };
                         if let Some(col) = collect.as_mut() {
@@ -1248,25 +1252,35 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     }
                     InstKind::Ret(None) => return Ok(None),
                     InstKind::Phi { incoming, .. } if ifs.last().is_some_and(|x| x.1 == cur) => {
-                        let (c, _, [pt, pf], _, _) = *ifs.last().unwrap();
-                        let get = |b| {
-                            incoming
-                                .iter()
-                                .find(|(_, x)| *x == b)
-                                .map(|x| x.0)
-                                .ok_or_else(|| {
-                                    unsup("phi without an incoming value for an if-converted edge")
-                                })
-                        };
-                        let (vt, vf) = (get(pt)?, get(pf)?);
+                        let (c, _, [p0, p1], _, _) = ifs.last().unwrap();
                         let ty = cx.our_ty(inst.ty)?;
-                        let (a, b) = match (cx.lv(vt)?, cx.lv(vf)?) {
-                            (LV::Val(a), LV::Val(b)) => (a, b),
-                            _ => {
-                                return Err(unsup("control flow: if-converted phi of an aggregate"))
+                        let tree = Arm::Node(*c, Box::new(p0.clone()), Box::new(p1.clone()));
+                        fn eval(
+                            cx: &mut Cx,
+                            a: &Arm,
+                            incoming: &[(Value, metal2vulkan_air::ir::BlockId)],
+                            ty: Ty,
+                        ) -> Result<V, Error> {
+                            match a {
+                                Arm::Blk(b) => {
+                                    let v = incoming.iter().find(|(_, x)| x == b).map(|x| x.0).ok_or_else(|| {
+                                        unsup("phi without an incoming value for an if-converted edge")
+                                    })?;
+                                    match cx.lv(v)? {
+                                        LV::Val(v) => Ok(v),
+                                        _ => Err(unsup(
+                                            "control flow: if-converted phi of an aggregate",
+                                        )),
+                                    }
+                                }
+                                Arm::Node(c, x, y) => {
+                                    let (x, y) =
+                                        (eval(cx, x, incoming, ty)?, eval(cx, y, incoming, ty)?);
+                                    Ok(cx.f.push(ty, Op::Select(*c, x, y)))
+                                }
                             }
-                        };
-                        LV::Val(cx.f.push(ty, Op::Select(c, a, b)))
+                        }
+                        LV::Val(eval(&mut cx, &tree, incoming, ty)?)
                     }
                     InstKind::Phi { incoming, .. } => {
                         let v = incoming
@@ -1855,7 +1869,7 @@ fn if_region(
     cur: metal2vulkan_air::ir::BlockId,
     t: metal2vulkan_air::ir::BlockId,
     f: metal2vulkan_air::ir::BlockId,
-) -> Option<metal2vulkan_air::ir::BlockId> {
+) -> Result<metal2vulkan_air::ir::BlockId, &'static str> {
     use metal2vulkan_air::ir::{BlockId, InstKind};
     let succ = |b: BlockId| -> Vec<BlockId> {
         let Some(blk) = body.blocks.get(b) else {
@@ -1888,10 +1902,10 @@ fn if_region(
     };
     let (rt, rf) = (reach(t), reach(f));
     if rt.contains(&cur) || rf.contains(&cur) {
-        return None; // a loop
+        return Err("cyclic");
     }
     // the join: the first block reachable from both arms that every path of the region reaches
-    let join = *rt.iter().find(|b| rf.contains(b))?;
+    let join = *rt.iter().find(|b| rf.contains(b)).ok_or("no join")?;
     // the region: blocks reachable from either arm without passing the join
     let mut region: Vec<BlockId> = vec![];
     let mut q: Vec<BlockId> = [t, f].into_iter().filter(|b| *b != join).collect();
@@ -1902,66 +1916,64 @@ fn if_region(
         region.push(x);
         let s = succ(x);
         if s.is_empty() {
-            return None; // ret / switch / unreachable inside an arm
+            return Err("arm leaving other than through the join (return, switch, unreachable)");
         }
         q.extend(s.into_iter().filter(|y| *y != join));
     }
     if region.contains(&join) || region.len() > 64 {
-        return None;
+        return Err("no single join");
     }
     let mut n = 0;
     for b in &region {
-        let blk = body.blocks.get(*b)?;
+        let blk = body.blocks.get(*b).ok_or("missing block")?;
         for (_, inst) in body
             .insts
             .iter()
             .filter(|(id, _)| *id >= blk.start && *id < blk.end)
         {
             if !pure_inst(&inst.kind) {
-                return None;
+                return Err(impure_kind(&inst.kind));
             }
             n += 1;
         }
     }
-    (n <= IF_LIMIT).then_some(join)
+    if n <= IF_LIMIT {
+        Ok(join)
+    } else {
+        Err("arms over the instruction limit")
+    }
 }
 
-/// Why a branch was not if-converted, by what its two target blocks hold (census grouping).
-fn arm_kind(
-    body: &metal2vulkan_air::ir::Body,
-    t: metal2vulkan_air::ir::BlockId,
-    f: metal2vulkan_air::ir::BlockId,
-) -> &'static str {
+fn impure_kind(k: &metal2vulkan_air::ir::InstKind) -> &'static str {
     use metal2vulkan_air::intrinsics::AirIntrinsic as A;
     use metal2vulkan_air::ir::{Callee, InstKind};
-    let mut k = "arms over the instruction limit, cyclic, or leaving other than through the join";
-    for b in [t, f] {
-        let Some(blk) = body.blocks.get(b) else {
-            continue;
-        };
-        for (_, inst) in body
-            .insts
-            .iter()
-            .filter(|(id, _)| *id >= blk.start && *id < blk.end)
-        {
-            match &inst.kind {
-                InstKind::Call(c) => match &c.callee {
-                    Callee::Air {
-                        op: A::Texture(_), ..
-                    } => return "arm with a texture sample",
-                    Callee::Air {
-                        op: A::Fragment(_), ..
-                    } => return "arm with discard",
-                    Callee::Air {
-                        op: A::Math(_) | A::Convert(_) | A::Pack(_) | A::BoolReduce(_),
-                        ..
-                    } => {}
-                    _ => k = "arm with another call",
-                },
-                InstKind::Load { .. } | InstKind::Store { .. } => k = "arm with memory access",
-                _ => {}
-            }
-        }
+    match k {
+        InstKind::Call(c) => match &c.callee {
+            Callee::Air {
+                op: A::Texture(_), ..
+            } => "arm with a texture sample",
+            Callee::Air {
+                op: A::Fragment(_), ..
+            } => "arm with discard",
+            Callee::Air {
+                op: A::Derivative(_),
+                ..
+            } => "arm with a derivative",
+            _ => "arm with another call",
+        },
+        InstKind::Load { .. }
+        | InstKind::Store { .. }
+        | InstKind::Gep { .. }
+        | InstKind::Alloca { .. } => "arm with memory access",
+        InstKind::BinOp { .. } => "arm with integer division",
+        _ => "arm with another instruction",
     }
-    k
+}
+
+/// An edge into an if-converted join: the block it comes from, or an inner branch sharing the join (its condition
+/// and its two arms).
+#[derive(Clone, Debug)]
+enum Arm {
+    Blk(metal2vulkan_air::ir::BlockId),
+    Node(V, Box<Arm>, Box<Arm>),
 }
