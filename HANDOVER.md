@@ -122,6 +122,19 @@ State of each area, with evidence and next commands, is in the section "State at
 `INTEGRATION-NOTES.md`, `compiler/BACKEND-NOTES.md`, and in `pvr/`: `DRAWS`, `ATTACH`, `INTR`, `SAMPLE` (7), `ISA-FRAG` (8), `VERTEX`,
 `TARGET4` (14.2) `-NOTES.md`.
 
+### Brief for helper agents (cheaper model, e.g. Sonnet at low effort)
+
+Give routine work (reading, running tests, pre-run checks, word compares) to a cheaper helper with these facts in its brief; without
+them a test helper stalled three times on 2026-12-17. Keep debugging, new code and the last check before a phone run on the main model.
+- Rust: `export PATH=$HOME/.rustup/toolchains/nightly-2026-11-03-aarch64-apple-darwin/bin:$PATH` (platform/ does not build on stable);
+  `cargo test --offline --no-fail-fast`.
+- Data: `. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/env.sh` first, or data tests skip silently.
+- A separate worktree must sit next to the repo, e.g. `/Users/ecemnurerdem/smelt-wt-test`: compiler/ and platform/ find `metal2vulkan`
+  through a relative path (`../idroid-build/...`). Remove it afterwards.
+- Known results at b6e2b8d: compiler 85 pass; smelt about 85 pass, 2 fail (`draw_tri`: `draw_32_equals_tri`, `draw_matches_phone_version`,
+  old), 2 ignored.
+- Always in the brief: no phone, no scripts from the scratchpad, never kill processes by name, no rustup or downloads, no commit or push.
+
 ## 8. Before sharing or publishing
 
 - Giving another assistant or person access is sharing. The iOS recording contains Apple's shaders and screen contents; the durable folder contains
