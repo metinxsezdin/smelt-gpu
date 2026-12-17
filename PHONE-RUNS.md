@@ -139,3 +139,5 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 | RT phone_tex t1 STOP (2026-12-17 19:20, AC power, 41 %) | `SP/rawtex/tbatch.sh` (rawtex sha256 ae20fc6e...1fee5d, k03L base, own SPM 0x8000371000) | 1 | yes | off | our raw submit | **t1 FAIL**: target all zero (0 of 1024 pixels right, nothing written; both reads agree, no fault address); fences 3.2 ms after kick, 5.8 ms total; clean-up 0 errors; uptime 185409 -> 185410. t2 not run. Cause open (offline). | PHONE-STOP (rawtex t1_k03rep) |
 
 - 2026-12-17 19:23: PHONE-STOP of t1_k03rep cleared with the user's yes, ONLY for two vendor captures (blur shape A and B). Own submits stay blocked until the cause of t1 is known and the user agrees again.
+
+- 2026-12-17 19:27: PHONE-STOP cleared again with the user's yes, ONLY for two vendor captures: blurBL (SP/blur4, log mode, linear target) and k03L with the full vadump2 memory dump. Own submits stay blocked.
