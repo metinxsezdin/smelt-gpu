@@ -80,3 +80,38 @@ list starting at slot 1), i10 tile read (`802089ac`, destination bits). Non-blin
   or measured words. With RGBA16F c0 (5 words) the end-of-tile form is not decoded.
 - Tile write and tile read words are not decoded into fields (destination register bits); a compiler can only emit the
   shapes captured. This is what stops a general builder.
+
+## 8. Batch 14 (SP/cap14, `sh/gencap14.py`, 51 runs, 15 blind; run 2026-12-17 06:12-06:14, no stop)
+captri4 got `inattk2` (second input attachment, binding 3) and `nocheck` (no copy-back, for passes without a stored 4-byte
+attachment). Pictures: 43 PASS, 5 NOCHECK, 3 FAIL by one rounding step (0.5 -> 0x80, my expected value rounded down).
+### 8.1 Scores
+- **Blind, once, with the rules frozen before the batch (commit 5114edc): 64/66 features** (misses l04 clear words, r12
+  first read of two). Fit runs with the same rules 161/166. Kept in `SP/cap14/score_prev_rules.txt`.
+- The new rules (8.2) were fitted after I had looked at every cap14 program, the blind ones included, so their results
+  are **not a blind score**: cap6 290/290 + 11/11, cap10 117/121 + 72/73, cap14 186/187 + 77/77. Every remaining miss is a
+  tile read into another destination register, which the builder refuses.
+### 8.2 Rules (attach.py; `Refuse` names every unproven case)
+- **Tile layout** (`offsets`): slot order, each attachment at the lowest free offset aligned to its size; 1-word formats
+  fill holes. iOS BGRA8 + RGBA16F + R32F: c0 0, **c2 1**, c1 2-3 (4 words). RGBA16F + RGBA16F + R32F: 0-1, 2-3, 4 (5 words).
+- **End-of-tile above 4 words**: one constant 32-word program (`OTHER_EOT`), identical in 9 captures whatever the formats,
+  order and store mask (memoryless or not). Three RGBA16F (6 words, e09) differs in two words: refused. Up to 4 words:
+  the plain store groups of section 7, with B offset bits = (offset bit 0) << 6 | (offset bit 1) << 4 (offset 3 -> 0x50).
+- **Tile read** (`tile_read(off, words)`): `802008ac | rev3(off) << 13 | 0x400 if 2 words`, rev3 = the 3 offset bits
+  reversed. Fits offsets 0, 1, 2 and 1/2-word formats. Bits 8 and 12 change with the destination register (`802089ac`,
+  `802098ac`, `80205cac`): not decoded, refused. A second read in one program uses another form (`8021466c`, `802477ec`): refused.
+- **Tile write** (`tile_write(off, nregs)`): only the form that writes the packed output register (`800076aa`):
+  `800076aa | rev3(off) << 17 | 0x120000 for 2 registers`; contiguous outputs are one write (c0 + c2 of iOS = 2 registers
+  at 0). Writes of ALU or read results (`8012686a`, `80126c6a`, `80006e6a`, `805264ea`, ...), blends, write masks and
+  non-contiguous outputs (`8000462a 810572aa`) keep their words but are not decoded: refused. f16 (mediump) and f32
+  sources gave the same `800076aa` (the pack group does the conversion).
+- **Clear DMA**: CLEAR attachments their words, any LOAD adds 1 word in total (l04: both LOAD = 1), DONT_CARE 0.
+- **Reload samples**: R32F colour 0 with 2+ attachments and a tile up to 4 words has none (n11, u01-u03; e08 with a 6-word
+  tile has 3).
+### 8.3 What iOS's pass shapes need now (M0 section 6 gives the shapes but no per-pass counts, so no share can be given)
+| Shape | Tile | Pass words (end-of-tile, clear, reload) | Fragment tile words |
+|---|---|---|---|
+| BGRA8 + memoryless RGBA16F + memoryless R32F | 4 | rules | direct writes and first read: rules; others refused |
+| BGRA8 + memoryless RGBA16F | 4 | rules | as above |
+| RGBA16F + memoryless RGBA16F (+ memoryless R32F) | 4 (5) | rules (constant form for 5) | as above |
+The blocker for real iOS shaders is the fragment side: writes of computed values, reads into other registers and second
+reads are refused. Those words follow the source/destination registers of the ALU groups around them (ISA work).
