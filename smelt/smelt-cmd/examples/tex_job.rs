@@ -29,19 +29,25 @@ fn main() -> Result<(), String> {
     let full = rd(0x80_0000_0000 + ((s[18] as u64) << 2), 23).ok_or("state")?;
     let (fl, fu) = decode_pds_data(&rd(PDS + full[4] as u64, 16).ok_or("frag block")?).ok_or("frag decode")?;
     let consts = pl.programs.consts;
-    let lit = fl.iter().find(|x| x.2 >= consts + 0x100 && x.2 < consts + 0x200).ok_or("literal DMA")?;
+    let lit = fl.iter().find(|x| x.2 >= consts + 0x100 && x.2 < consts + 0x200).copied();
     let ub = fl.iter().find(|x| x.2 >> 16 != consts >> 16 && x.2 != 0x80_0002_0c00).ok_or("uniform DMA")?;
     let desc_ao = fl.iter().find(|x| x.2 == 0x80_0002_0c00).ok_or("descriptor DMA")?.0;
     let (sl, _) = decode_pds_data(&rd(PDS + s[4] as u64, ((s[3] >> 1) & 0xff) as usize * 4).ok_or("shared")?).ok_or("shared decode")?;
     let shl = sl.iter().find(|x| x.2 >= consts + 0x100).ok_or("shared literals")?;
-    let u = fu.ok_or("no DOUTU")?;
-    let usc_va = USC + ((u.0 as u64) << 2);
-    let mut usc = rd(usc_va, 0x40).ok_or("usc")?;
-    let mut lits = rd(lit.2, lit.1 as usize).unwrap();
+    // fin form: no DOUTU (per-pixel program from the 0xed entry), no literals
+    let u = fu.unwrap_or((0, 0));
+    let usc_va = if fu.is_some() { USC + ((u.0 as u64) << 2) } else { 0 };
+    let mut usc = if fu.is_some() { rd(usc_va, 0x40).ok_or("usc")? } else { vec![] };
+    let mut lits = lit.map_or(vec![], |l| rd(l.2, l.1 as usize).unwrap());
+    let mut pix_words: Option<Vec<u32>> = None;
     for (k, v) in a.iter().enumerate() {
         if v == "--usc" {
             let t = std::fs::read_to_string(&a[k + 1]).map_err(|e| e.to_string())?;
             usc = t.split(|c: char| c == ',' || c.is_whitespace()).filter(|x| !x.is_empty()).map(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).unwrap()).collect();
+        }
+        if v == "--pix" {
+            let t = std::fs::read_to_string(&a[k + 1]).map_err(|e| e.to_string())?;
+            pix_words = Some(t.split_whitespace().map(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).unwrap()).collect());
         }
         if v == "--lits" {
             lits = a[k + 1].split(',').map(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).unwrap()).collect();
@@ -61,7 +67,7 @@ fn main() -> Result<(), String> {
             desc_ao,
             shared_lits: rd(shl.2, shl.1 as usize).unwrap(),
             vs_outputs: pl.prog.vs_outputs,
-            doutu: true,
+            doutu: fu.is_some(),
         },
         ubo_words: rd(ubo_va, 16).ok_or("ubo")?,
         texels: smelt_cmd::texjob::own_texels(),
@@ -69,7 +75,7 @@ fn main() -> Result<(), String> {
         desc_words: rd(0x80_0002_0c00, 8).ok_or("desc")?.try_into().unwrap(),
         vs: rd(smelt_cmd::fixed::U_VS, vs_end as usize + 1).unwrap(),
         pix: smelt_cmd::texjob::PixProg {
-            usc: rd(smelt_cmd::fixed::U_PIX, pix_end as usize + 1).unwrap(),
+            usc: pix_words.clone().unwrap_or_else(|| rd(smelt_cmd::fixed::U_PIX, pix_end as usize + 1).unwrap()),
             desc: rd(PDS + 0x1db80, 4).unwrap().try_into().unwrap(),
             code: rd(PDS + 0x1dc00, 4).unwrap(),
             douti: rd(PDS + 0x1dc80, 1).unwrap(),

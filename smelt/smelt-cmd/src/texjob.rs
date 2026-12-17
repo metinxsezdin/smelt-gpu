@@ -92,15 +92,17 @@ pub fn tex_job(j: &TexJob, pl: &Pipeline, alloc: &Alloc, page0: &Page0) -> Resul
     blocks.push(blk("VDM stream", STREAM, o.stream.clone()));
     blocks.push(blk("state record word 0", j.state_record, vec![o.state_record[0]]));
     blocks.push(blk("state record word 2", j.state_record + 8, vec![o.state_record[1]]));
-    // DOUTU second word of our fragment block
-    let fs = PDS + o.state0.1 as u64;
-    let u = ((j.usc_va - USC) >> 2) as u32;
-    let fb = o.objects.iter().find(|(a, _)| *a == p.pds_data).ok_or("PDS data area")?;
-    let k = ((fs - p.pds_data) / 4) as usize;
-    let i = fb.1[k..k + 16].iter().position(|&w| w == u).ok_or("DOUTU word not in the fragment block")?;
-    blocks.push(blk("DOUTU second word", fs + 4 * (i as u64 + 1), vec![j.doutu_hi]));
+    // DOUTU second word of our fragment block (tap/blur forms); the fin form has no DOUTU
+    if prog.frag_doutu {
+        let fs = PDS + o.state0.1 as u64;
+        let u = ((j.usc_va - USC) >> 2) as u32;
+        let fb = o.objects.iter().find(|(a, _)| *a == p.pds_data).ok_or("PDS data area")?;
+        let k = ((fs - p.pds_data) / 4) as usize;
+        let i = fb.1[k..k + 16].iter().position(|&w| w == u).ok_or("DOUTU word not in the fragment block")?;
+        blocks.push(blk("DOUTU second word", fs + 4 * (i as u64 + 1), vec![j.doutu_hi]));
+        blocks.push(blk("fragment USC (ours)", j.usc_va, j.usc.clone()));
+    }
     // programs and data
-    blocks.push(blk("fragment USC (ours)", j.usc_va, j.usc.clone()));
     blocks.push(blk("descriptor + uniform record", j.frag.desc, j.desc_words.to_vec()));
     blocks.push(blk("uniform buffer", j.frag.ubo.0, j.ubo_words.clone()));
     blocks.push(blk("texture", j.tex_va, j.texels.to_vec()));
