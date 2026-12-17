@@ -275,6 +275,19 @@ copy). Baseline FBC render: **N = 90-101** [meas, GFX-NOTES]. If the picture che
 - Next (inputs `gfxown/fixed.py`, **not run, needs approval**), all `--nocopy`, expected hash 9f7f0d65: w14, w16, w2 (= h2
   fixed), w3 (= h3 fixed), w3 + p_prbg, w3 + p_bg (the last must give another hash).
 
+**Fifth batch, `--nocopy` (2026-12-17, 6 of 6 as expected; all fences under 1 ms, no reboot, no fault):**
+
+| Run | Result |
+|---|---|
+| w14, w16 | hash 9f7f0d65 (= control): the missing dout.U words were the cause of u14 and h2 |
+| w2, w3 | hash 9f7f0d65: everything the fixed walker calls unreached is gone, 13940 -> 890 non-zero words in the 31 buffers (copy job pieces included) |
+| w3 + p_prbg | hash 9f7f0d65: the program at 3D +0x1e0 does not matter for this render |
+| w3 + p_bg | hash 5d56374b, N = 177, fences fast: the program at 3D +0x1c8 does affect the target (picture not decoded; no copy) |
+
+`gfxown/w3` is the new smallest base for M1. Still needed besides what the commands reach: buffers 0 and 2 (first PDS and USC
+pages; which words is open). Scope: one 32x32 triangle, no partial render, no context switch; prbg and the context
+programs may still matter in larger work.
+
 Every patch was also applied by `rawtri_dry` on g0, so runs 5-7, 9, 10 can fall back to the unchanged baseline if runs 2-4
 fail. g1-g5 differ from g0 only in buffer contents (dry packets equal apart from host pointers).
 
