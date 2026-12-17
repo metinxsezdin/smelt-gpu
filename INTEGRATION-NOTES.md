@@ -430,3 +430,24 @@ through a hybrid-provided CPU callback, and finishes our jobs under `Limits` (de
 cleanup once (device poisoned, nothing freed, fence leaked, mappings kept) and every later call answers
 `SyncError::FallBack`: Vulkan for the rest of the session. Unit-tested with fakes; not yet wired into
 hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on the phone.
+
+## 2026-12-18: step (c), a real render-server pass planned offline (platform `plan_ios`)
+
+- **No queue-33 pass of run1 is made of the drawable variant alone** (`fixed_vert_lph_spc` + `fixed_frag_lph_cph`,
+  c0 BGRA8 premul blend, c1 RGBA16Float, c2 R32Float; 18,189 binds). Every pass that holds it has other draws:
+  most often 1 of 12 or 1 of 4 draws (frames from 1245). Taken: frame 1245, encoder 44446: 780x1740, c0 load + store,
+  c1/c2 not stored, 16 indexed draws (u16, 6 or 54 indices). Its draw 13 is the only drawable one (6 indices,
+  4 vertices, scissor 448,800,64,96, an A8 89x43 texture + a 32x32 BGRA8 one, one linear sampler, fragment
+  buffers 1/2/5, vertex buffers 1/2/3, all in one 256 KiB buffer).
+- **Test** (`platform/tests/ios_rings.rs`): a private fixture (scratchpad `hybrid/`, made from run1 by a scratchpad
+  extractor; never in git) is sent as wire messages through core's decoder on `PvrPlatform` (library by
+  LIBRARY_FROM_REGION, pipelines with their constants and vertex descriptors, 3-target pass, indexed draws).
+  Draw 13 alone is accepted and its planned job equals the prediction frozen before the code (SHA-256 `6678c72a...`);
+  draws 0 + 13 are refused naming draw 0's pipeline (not in the iOS table: c0 blend off). Without the fixture the
+  tests print SKIP.
+- **Platform**: function constants, vertex descriptors and blending kept on pipelines; samplers (filters),
+  fragment textures, indexed draws and colour attachments 1-7 recorded; RGBA16Float / R32Float / A8 textures kept
+  and described (`caps::kept_bpp`). `pvrexec::plan_ios(list, &IosTable)` plans; it builds and runs nothing.
+- **Placeholders**: programs are `TODO(a)` (our vertex program, the specialised fragment compile); the pass blocks
+  are `TODO(b)`: `passes::ios_pass` takes 32x32 + c0 clear only, this pass is 780x1740 with c0 load. Left out of the
+  wire: the queue's fence pair, texture pixels, and c0 is a plain texture (the recording's is a surface view).

@@ -61,7 +61,7 @@ pub fn lent_buffer(bytes: HostRange<'_>, options: u64, dealloc: Option<NoCopyDea
 /// 2D, one level, one slice, one sample, a format we know: else nil (Metal's answer for a
 /// descriptor it refuses).
 pub fn make_texture(d: &TextureDesc) -> Option<PvrTexture> {
-    let bpp = crate::caps::bpp(d.pixel_format)?;
+    let bpp = crate::caps::kept_bpp(d.pixel_format)?;
     if d.texture_type != 2 || d.mipmap_level_count != 1 || d.array_length != 1 || d.sample_count != 1 || d.depth != 1 {
         return None;
     }
@@ -116,7 +116,7 @@ pub fn render_pipeline(desc: &FullRenderPipelineDesc<'_, P>) -> Result<Option<Pv
         if c.pixel_format == 0 {
             continue;
         }
-        if crate::caps::bpp(c.pixel_format).is_none() {
+        if crate::caps::kept_bpp(c.pixel_format).is_none() {
             return Err(ns_unsupported(sel));
         }
         if c.blending_enabled {

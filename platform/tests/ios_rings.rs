@@ -1,0 +1,415 @@
+//! Step (c) of the iOS integration plan, offline: one real render-server pass from the M0 recording
+//! (~/idroid-m0/run1, queue 33, frame 1245) sent as wire messages through reims-vgpu core's real decoder on
+//! `PvrPlatform`, then `pvrexec::plan_ios` on the committed list. Recording data never enters git: the pass is
+//! read from a private fixture (`SMELT_IOS_FIXTURE`, default the scratchpad's `hybrid/`, made by a scratchpad
+//! extractor from run1); without it the tests print why and pass. The planned job is compared with a prediction
+//! frozen before the code (its SHA-256 is below).
+//!
+//! What the stand-in guest leaves out of the recorded pass: the queue's waitForFence/updateFence pair (ordering
+//! between this queue's passes only), the pixels of the textures (the plan reads none), and c0 is a plain BGRA8
+//! texture where the recording has a view of the render server's surface. Draws are filtered (see the fixture):
+//! no queue-33 pass of run1 is made of the drawable variant alone.
+
+use reims_vgpu::{GraphicsCallbacks, GraphicsConfig, GraphicsDevice, GuestArch};
+use reims_vgpu_graphics::ops::render::*;
+use reims_vgpu_graphics::ops::{
+    RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_END, RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT, RGFX_PASS_FLAG_RT_SIZE,
+    RGFX_RENDER_PASS_COLOR_OFFSET, RgfxCommandBuffer, RgfxOpHeader, RgfxRenderPassColorAttachment, RgfxRenderPassDesc,
+};
+use reims_vgpu_graphics::wire::*;
+use smelt_platform::pvrexec::{IosPipeline, IosTable, plan_ios};
+use smelt_platform::{PvrPlatform, RecordingExecutor};
+use smelt_platform::objects::FnRef;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use zerocopy::{FromBytes, IntoBytes};
+
+/// SHA-256 of hybrid/ios-pass-prediction.txt, written before plan_ios (2026-12-18).
+const PREDICTION_SHA256: &str = "6678c72a6866ff54e82a50cde06e80e7bb8102511075877e16cf229cbb0c0bf8";
+
+const RING_DATA: u64 = RGFX_CONTROL_RING_DATA_SIZE as u64;
+const PATIENCE: u32 = 20_000; // polls, 1 ms apart
+const CTX: u32 = 1;
+const Q_DATA: u32 = 0x1_0000;
+const SUBMIT_OFF: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+const COMPLETE_OFF: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x2_0000;
+/// The guest's block of Shared buffers (the bundle's allocator hands buffers out of granted
+/// region blocks): 64 KiB after the queue's rings.
+const BLOCK_OFF: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x4_0000;
+const BLOCK_LEN: u64 = 0x4_0000;
+
+fn obj(n: u64) -> u64 {
+    (u64::from(CTX) << RGFX_CONTEXT_OBJ_ID_SHIFT) | n
+}
+
+/// One ring pair in the region: submission at `submit`, completion at `complete`, `data` bytes each.
+struct Ring {
+    base: *mut u8,
+    submit: u64,
+    complete: u64,
+    data: u64,
+    doorbell: u32,
+    produced: u64,
+    consumed: u64,
+    seqno: u64,
+}
+
+impl Ring {
+    // SAFETY (all accesses): `base` is the live device's region; every offset lies in this
+    // ring pair's fields, which only this stand-in guest writes on the guest's side.
+    fn at(&self, off: u64) -> *mut u8 {
+        unsafe { self.base.add(off as usize) }
+    }
+    fn u64_at(&self, off: u64) -> &AtomicU64 {
+        unsafe { AtomicU64::from_ptr(self.at(off).cast()) }
+    }
+
+    fn send<P: reims_vgpu::ApiPlatform>(&mut self, device: &GraphicsDevice<P>, mut m: Vec<u8>) -> u64 {
+        self.seqno += 1;
+        let len = m.len() as u32;
+        m[4..8].copy_from_slice(&len.to_le_bytes());
+        m[8..16].copy_from_slice(&self.seqno.to_le_bytes());
+        let left = self.data - self.produced % self.data;
+        unsafe {
+            if left < m.len() as u64 {
+                let mut pad = [0u8; 8];
+                pad[4..8].copy_from_slice(&(left as u32).to_le_bytes());
+                std::ptr::copy_nonoverlapping(pad.as_ptr(), self.at(self.submit + 256 + self.produced % self.data), 8);
+                self.produced += left;
+            }
+            std::ptr::copy_nonoverlapping(m.as_ptr(), self.at(self.submit + 256 + self.produced % self.data), m.len());
+        }
+        self.produced += m.len() as u64;
+        self.u64_at(self.submit).store(self.produced, Ordering::SeqCst);
+        device.mmio_write(RGFX_REG_DOORBELL.into(), self.doorbell);
+        self.seqno
+    }
+
+    /// The next completion event that is not a pad or a `CB_SCHEDULED`.
+    fn event(&mut self) -> Option<Vec<u8>> {
+        for _ in 0..PATIENCE {
+            while self.u64_at(self.complete).load(Ordering::SeqCst) != self.consumed {
+                let at = self.complete + 256 + self.consumed % self.data;
+                let mut head = [0u8; 8];
+                unsafe { std::ptr::copy_nonoverlapping(self.at(at), head.as_mut_ptr(), 8) };
+                let ty = u32::from_le_bytes(head[0..4].try_into().unwrap());
+                let size = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+                let mut v = vec![0u8; size];
+                unsafe { std::ptr::copy_nonoverlapping(self.at(at), v.as_mut_ptr(), size) };
+                self.consumed += size as u64;
+                self.u64_at(self.complete + 0x40).store(self.consumed, Ordering::SeqCst);
+                if ty != RGFX_MSG_PAD && ty != RGFX_EVT_CB_SCHEDULED {
+                    return Some(v);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        None
+    }
+
+    /// Sends `m` and waits for its `COMPLETE`: its status.
+    fn answered<P: reims_vgpu::ApiPlatform>(&mut self, device: &GraphicsDevice<P>, m: Vec<u8>) -> u32 {
+        let seq = self.send(device, m);
+        let e = self.event().expect("a COMPLETE");
+        let c = RgfxComplete::read_from_bytes(&e).unwrap_or_else(|_| panic!("a COMPLETE record, got type {:#x} len {}", u32::from_le_bytes(e[0..4].try_into().unwrap()), e.len()));
+        assert_eq!((c.header.r#type, c.header.seqno), (RGFX_EVT_COMPLETE, seq));
+        c.status
+    }
+}
+
+fn hdr(ty: u32) -> RgfxMsgHeader {
+    RgfxMsgHeader { r#type: ty, size: 0, seqno: 0 }
+}
+
+fn block_grant(offset: u64, size: u64) -> Vec<u8> {
+    RgfxBlockRelease { header: hdr(RGFX_CMD_BLOCK_GRANT), context: CTX, flags: 0, offset, size }.as_bytes().to_vec()
+}
+
+fn padded(mut v: Vec<u8>) -> Vec<u8> {
+    v.resize(v.len().next_multiple_of(8), 0);
+    v
+}
+
+fn dir() -> PathBuf {
+    std::env::var_os("SMELT_IOS_FIXTURE").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/hybrid"))
+}
+
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn n(s: &str) -> u64 {
+    s.parse().unwrap_or_else(|_| panic!("number: {s}"))
+}
+
+/// "i:type:hex,..." or "-".
+fn consts(s: &str) -> Vec<(u32, u32, Vec<u8>)> {
+    if s == "-" {
+        return Vec::new();
+    }
+    s.split(',').map(|c| {
+        let v: Vec<&str> = c.split(':').collect();
+        let bytes = (0..v[2].len() / 2).map(|k| u8::from_str_radix(&v[2][2 * k..2 * k + 2], 16).unwrap()).collect();
+        (n(v[0]) as u32, n(v[1]) as u32, bytes)
+    }).collect()
+}
+
+fn wire_consts(c: &[(u32, u32, Vec<u8>)]) -> Vec<u8> {
+    let mut v = Vec::new();
+    for (index, data_type, bytes) in c {
+        let mut value = [0u8; RGFX_FUNCTION_CONSTANT_VALUE_BYTES];
+        value[..bytes.len()].copy_from_slice(bytes);
+        v.extend_from_slice(RgfxFunctionConstant { index: *index, data_type: *data_type, value }.as_bytes());
+    }
+    v
+}
+
+/// `pipeline id vname vconsts fname fconsts layouts;attributes colours`.
+fn pipeline_create(id: u64, library: u64, f: &[&str]) -> Vec<u8> {
+    let (vs, vc, fs, fc) = (f[0], wire_consts(&consts(f[1])), f[2], wire_consts(&consts(f[3])));
+    let (lay, att) = f[4].split_once(';').unwrap();
+    let mut lv = Vec::new();
+    for l in lay.split(',') {
+        let x: Vec<u64> = l.split(':').map(n).collect();
+        lv.extend_from_slice(RgfxVertexBufferLayout { buffer_index: x[0] as u32, stride: x[1] as u32, step_function: 1, step_rate: 1 }.as_bytes());
+    }
+    let mut av = Vec::new();
+    for a in att.split(',') {
+        let x: Vec<u64> = a.split(':').map(n).collect();
+        av.extend_from_slice(RgfxVertexAttribute { attribute_index: x[0] as u32, format: x[1] as u32, offset: x[2] as u32, buffer_index: x[3] as u32 }.as_bytes());
+    }
+    let mut colors = [RgfxColorAttachmentDesc::default(); 8];
+    let mut count = 0;
+    for c in f[5].split(',') {
+        let x: Vec<u32> = c.split(':').map(|s| n(s) as u32).collect();
+        colors[x[0] as usize] = RgfxColorAttachmentDesc {
+            pixel_format: x[1], blending_enabled: x[2], source_rgb_blend_factor: x[3], destination_rgb_blend_factor: x[4],
+            rgb_blend_operation: x[5], source_alpha_blend_factor: x[6], destination_alpha_blend_factor: x[7],
+            alpha_blend_operation: x[8], write_mask: x[9], reserved_24: 0,
+        };
+        count = count.max(x[0] + 1);
+    }
+    let head = size_of::<RgfxRenderPipelineCreate>() as u32;
+    let at = |k: u32| head + k;
+    let (o_vs, o_fs) = (at(0), at(vs.len() as u32));
+    let o_vc = (o_fs + fs.len() as u32).next_multiple_of(8);
+    let o_fc = o_vc + vc.len() as u32;
+    let o_l = o_fc + fc.len() as u32;
+    let o_a = o_l + lv.len() as u32;
+    let m = RgfxRenderPipelineCreate {
+        header: hdr(RGFX_CMD_RENDER_PIPELINE_CREATE),
+        obj_id: id,
+        vertex_library_obj_id: library,
+        fragment_library_obj_id: library,
+        vertex_name_offset: o_vs,
+        vertex_name_len: vs.len() as u32,
+        fragment_name_offset: o_fs,
+        fragment_name_len: fs.len() as u32,
+        vertex_constants_offset: o_vc,
+        vertex_constant_count: (vc.len() / size_of::<RgfxFunctionConstant>()) as u32,
+        fragment_constants_offset: o_fc,
+        fragment_constant_count: (fc.len() / size_of::<RgfxFunctionConstant>()) as u32,
+        vertex_layouts_offset: o_l,
+        vertex_layout_count: (lv.len() / size_of::<RgfxVertexBufferLayout>()) as u32,
+        vertex_attributes_offset: o_a,
+        vertex_attribute_count: (av.len() / size_of::<RgfxVertexAttribute>()) as u32,
+        raster_sample_count: 1,
+        color_attachment_count: count,
+        flags: RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED,
+        max_vertex_amplification_count: 1,
+        colors,
+        ..RgfxRenderPipelineCreate::default()
+    };
+    let mut v = m.as_bytes().to_vec();
+    v.extend_from_slice(vs.as_bytes());
+    v.extend_from_slice(fs.as_bytes());
+    v.resize(o_vc as usize, 0);
+    for p in [vc, fc, lv, av] {
+        v.extend(p);
+    }
+    padded(v)
+}
+
+fn op<T: IntoBytes + zerocopy::Immutable>(tag: u16, m: T) -> (u16, Vec<u8>) {
+    (tag, m.as_bytes().to_vec())
+}
+
+/// Plays `name` (hybrid/ios-*.ops) to the decoder; returns the committed lists' plan.
+fn play(name: &str) -> Option<Result<Vec<String>, String>> {
+    let path = dir().join(name);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        println!("SKIP: no private fixture {} (made from ~/idroid-m0/run1, never in git)", path.display());
+        return None;
+    };
+    let exec = Arc::new(RecordingExecutor::default());
+    let config = GraphicsConfig { callbacks: GraphicsCallbacks::default(), window: None, memory_map: None, guest_arch: GuestArch::Arm64, doorbell_pages: false, ..GraphicsConfig::default() };
+    let device = GraphicsDevice::with_platform(Arc::new(PvrPlatform::new(exec.clone())), config).expect("core's device on PvrPlatform");
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let base = device.region_base();
+    let mut control = Ring { base, submit: RGFX_CONTROL_SUBMIT_OFFSET, complete: RGFX_CONTROL_COMPLETE_OFFSET, data: RING_DATA,
+        doorbell: RGFX_CONTROL_RING_ID, produced: 0, consumed: 0, seqno: 0 };
+    let span = u64::from(RGFX_RING_HEADER_SIZE + Q_DATA);
+    control.send(&device, block_grant(SUBMIT_OFF, span));
+    control.send(&device, block_grant(COMPLETE_OFF, span));
+    let q = RgfxQueueCreate { header: hdr(RGFX_CMD_QUEUE_CREATE), obj_id: obj(1), submit_offset: SUBMIT_OFF, complete_offset: COMPLETE_OFF,
+        submit_data_size: Q_DATA, complete_data_size: Q_DATA, priority: 2, vector: 0 };
+    assert_eq!(control.answered(&device, q.as_bytes().to_vec()), RGFX_STATUS_OK, "QUEUE_CREATE");
+    control.send(&device, RgfxResourceIdChunk { header: hdr(RGFX_CMD_RESOURCE_ID_CHUNK), context: CTX, chunk: 7 }.as_bytes().to_vec());
+    let mut rid = 1 + 7 * RGFX_RESOURCE_ID_CHUNK;
+    control.send(&device, block_grant(BLOCK_OFF, BLOCK_LEN));
+    let id = |k: u64| obj(0x1000 + k); // recorded object k -> our guest's id
+    let mut ops: Vec<(u16, Vec<u8>)> = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        match f[0] {
+            "library" => {
+                // LIBRARY_FROM_REGION in chunks through a granted block (the library is larger than the control ring).
+                let bytes = std::fs::read(f[1]).expect("the library blob (run1/blobs)");
+                const LIB_OFF: u64 = BLOCK_OFF + BLOCK_LEN;
+                const CHUNK: u64 = 0x4_0000;
+                let ack = LIB_OFF + CHUNK;
+                control.send(&device, block_grant(LIB_OFF, CHUNK + 0x1000));
+                let mut status = None;
+                for (k, c) in bytes.chunks(CHUNK as usize).enumerate() {
+                    unsafe { std::ptr::copy_nonoverlapping(c.as_ptr(), base.add(LIB_OFF as usize), c.len()) };
+                    let m = RgfxLibraryFromRegion { header: hdr(RGFX_CMD_LIBRARY_FROM_REGION), obj_id: obj(2), region_offset: LIB_OFF,
+                        byte_length: c.len() as u64, total_length: bytes.len() as u64, chunk_offset: k as u64 * CHUNK, ack_offset: ack,
+                        ack_value: k as u64 + 1, ..RgfxLibraryFromRegion::default() };
+                    if (k as u64 + 1) * CHUNK >= bytes.len() as u64 {
+                        status = Some(control.answered(&device, m.as_bytes().to_vec()));
+                    } else {
+                        control.send(&device, m.as_bytes().to_vec());
+                    }
+                    let slot = unsafe { AtomicU64::from_ptr(base.add(ack as usize).cast()) };
+                    let mut waited = 0;
+                    while slot.load(Ordering::SeqCst) != k as u64 + 1 {
+                        std::thread::sleep(Duration::from_millis(1));
+                        waited += 1;
+                        assert!(waited < PATIENCE, "chunk {k} not taken");
+                    }
+                }
+                assert_eq!(status, Some(RGFX_STATUS_OK), "LIBRARY_FROM_REGION");
+            }
+            "buffer" => {
+                let bytes = std::fs::read(f[2]).expect("buffer bytes");
+                assert!(bytes.len() as u64 <= BLOCK_LEN && n(f[3]) == bytes.len() as u64);
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(BLOCK_OFF as usize), bytes.len()) };
+                control.send(&device, RgfxBufferOverHostMemory { header: hdr(RGFX_CMD_BUFFER_OVER_HOST_MEMORY), obj_id: id(n(f[1])),
+                    gpu_address: 0, region_offset: BLOCK_OFF, length: bytes.len() as u64, options: 0, reserved_34: 0 }.as_bytes().to_vec());
+            }
+            "texture" => {
+                let m = RgfxTextureCreate { header: hdr(RGFX_CMD_TEXTURE_CREATE), obj_id: id(n(f[1])), resource_id: rid,
+                    desc: RgfxTextureDescriptor { pixel_format: n(f[2]) as u32, texture_type: 2, width: n(f[3]) as u32, height: n(f[4]) as u32,
+                        depth: 1, mipmap_level_count: 1, array_length: 1, sample_count: 1, usage: n(f[5]) as u32, options: 0x20,
+                        ..RgfxTextureDescriptor::default() },
+                    ..RgfxTextureCreate::default() };
+                rid += 1;
+                control.send(&device, m.as_bytes().to_vec());
+            }
+            "sampler" => {
+                let m = RgfxSamplerCreate { header: hdr(RGFX_CMD_SAMPLER_CREATE), obj_id: id(n(f[1])), min_filter: n(f[2]) as u32,
+                    mag_filter: n(f[3]) as u32, mip_filter: n(f[4]) as u32, max_anisotropy: 1, lod_max_clamp_bits: f32::MAX.to_bits(),
+                    flags: 1, ..RgfxSamplerCreate::default() };
+                control.send(&device, m.as_bytes().to_vec());
+                let e = control.event().expect("a SAMPLER_STATE answer");
+                assert_eq!(u32::from_le_bytes(e[0..4].try_into().unwrap()), RGFX_EVT_SAMPLER_STATE, "SAMPLER_CREATE");
+            }
+            "pipeline" => {
+                let seq = control.send(&device, pipeline_create(id(n(f[1])), obj(2), &f[2..]));
+                let e = control.event().expect("a pipeline reflection");
+                let r = RgfxPipelineReflection::read_from_prefix(&e).expect("reflection").0;
+                assert_eq!((r.header.r#type, r.header.seqno, r.status), (RGFX_EVT_PIPELINE_REFLECTION, seq, RGFX_PIPELINE_OK), "pipeline {}", f[1]);
+            }
+            "pass" => {
+                let at: Vec<Vec<u64>> = f[3..].iter().map(|a| a.split(':').map(n).collect()).collect();
+                let mut pass = RgfxRenderPassDesc { color_count: at.len() as u32, flags: RGFX_PASS_FLAG_RT_SIZE | RGFX_PASS_FLAG_DEFAULT_RASTER_SAMPLE_COUNT,
+                    render_target_width: n(f[1]) as u32, render_target_height: n(f[2]) as u32, default_raster_sample_count: 1,
+                    ..RgfxRenderPassDesc::default() }.as_bytes().to_vec();
+                pass.resize(RGFX_RENDER_PASS_COLOR_OFFSET as usize, 0);
+                for a in &at {
+                    pass.extend_from_slice(RgfxRenderPassColorAttachment { texture_obj_id: id(a[1]), load_action: a[2] as u32,
+                        store_action: a[3] as u32, ..RgfxRenderPassColorAttachment::default() }.as_bytes());
+                }
+                ops.push((RGFX_OP_ENCODER_BEGIN_RENDER, pass));
+            }
+            "op" => ops.push(match f[1] {
+                "pipeline" => op(RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE, RgfxOpSetRenderPipelineState { pipeline_obj_id: id(n(f[2])) }),
+                "vb" => op(RGFX_OP_RENDER_SET_VERTEX_BUFFER, RgfxOpSetVertexBuffer { buffer_obj_id: id(n(f[2])), offset: n(f[3]), index: n(f[4]) }),
+                "fb" => op(RGFX_OP_RENDER_SET_FRAGMENT_BUFFER, RgfxOpSetFragmentBuffer { buffer_obj_id: id(n(f[2])), offset: n(f[3]), index: n(f[4]) }),
+                "tex" => op(RGFX_OP_RENDER_SET_FRAGMENT_TEXTURE, RgfxOpSetFragmentTexture { texture_obj_id: id(n(f[2])), index: n(f[3]) }),
+                "smp" => {
+                    let mut b = RgfxOpSetFragmentSamplerStates { range_location: n(f[3]), range_length: 1 }.as_bytes().to_vec();
+                    b.extend_from_slice(RgfxSamplerBinding { sampler_obj_id: id(n(f[2])) }.as_bytes());
+                    (RGFX_OP_RENDER_SET_FRAGMENT_SAMPLER_STATES, b)
+                }
+                "viewport" => {
+                    let v: Vec<u64> = f[2..8].iter().map(|s| s.parse::<f64>().unwrap().to_bits()).collect();
+                    op(RGFX_OP_RENDER_SET_VIEWPORT, RgfxOpSetViewport { origin_x_bits: v[0], origin_y_bits: v[1], width_bits: v[2], height_bits: v[3], znear_bits: v[4], zfar_bits: v[5] })
+                }
+                "scissor" => op(RGFX_OP_RENDER_SET_SCISSOR_RECT, RgfxOpSetScissorRect { x: n(f[2]), y: n(f[3]), width: n(f[4]), height: n(f[5]) }),
+                "drawidx" => op(RGFX_OP_RENDER_DRAW_INDEXED_PRIMITIVES, RgfxOpDrawIndexedPrimitives { primitive_type: n(f[2]), index_count: n(f[3]),
+                    index_type: n(f[4]), index_buffer_obj_id: id(n(f[5])), index_buffer_offset: n(f[6]) }),
+                other => panic!("op {other}"),
+            }),
+            other => panic!("fixture line {other}"),
+        }
+    }
+    ops.push((RGFX_OP_ENCODER_END, vec![]));
+    let mut stream = Vec::new();
+    for (tag, body) in &ops {
+        stream.extend_from_slice(RgfxOpHeader { tag: *tag, flags: 0, len: (8 + body.len()) as u32 }.as_bytes());
+        stream.extend_from_slice(body);
+    }
+    let mut cbm = RgfxCommandBuffer { header: hdr(RGFX_CMD_COMMAND_BUFFER), queue_obj_id: obj(1), cb_obj_id: 100, op_bytes: stream.len() as u64 }.as_bytes().to_vec();
+    cbm.extend(stream);
+    let mut queue = Ring { base, submit: SUBMIT_OFF, complete: COMPLETE_OFF, data: u64::from(Q_DATA), doorbell: SUBMIT_OFF as u32, produced: 0, consumed: 0, seqno: 0 };
+    queue.send(&device, cbm);
+    let done = queue.event().expect("a CB_COMPLETE");
+    let done = RgfxCbComplete::read_from_bytes(&done).expect("CB_COMPLETE record");
+    assert_eq!((done.header.r#type, done.cb_obj_id), (RGFX_EVT_CB_COMPLETE, 100));
+    assert_ne!(done.status, RGFX_CB_OK, "the recording executor runs nothing: never a fake success");
+    let table = std::fs::read_to_string(dir().join("ios-table.txt")).expect("ios-table.txt");
+    let t: Vec<&str> = table.split_whitespace().collect();
+    let lib = smelt_platform::translate::library_hash(&std::fs::read(text.lines().next().unwrap().split_whitespace().nth(1).unwrap()).unwrap());
+    let colors = t[4].split(',').map(|c| { let (a, b) = c.split_once(':').unwrap(); (n(a), n(b)) }).collect();
+    let table = IosTable(vec![IosPipeline {
+        vertex: FnRef { library_hash: lib, function: t[0].into(), constants: consts(t[1]) },
+        fragment: FnRef { library_hash: lib, function: t[2].into(), constants: consts(t[3]) },
+        colors,
+    }]);
+    let lists = exec.lists.lock();
+    assert_eq!(lists.len(), 1, "one committed command buffer");
+    drop(device);
+    Some(plan_ios(&lists[0], &table).map(|j| j.lines()).map_err(|e| match e {
+        smelt_platform::pvrexec::ExecError::Shader { why, .. } => format!("refuse {why}"),
+        e => format!("refuse {e:?}"),
+    }))
+}
+
+/// The prediction, checked against its frozen hash: (accept lines, refuse lines).
+fn prediction() -> Option<(Vec<String>, Vec<String>)> {
+    let text = std::fs::read_to_string(dir().join("ios-pass-prediction.txt")).ok()?;
+    assert_eq!(sha256_hex(text.as_bytes()), PREDICTION_SHA256, "the prediction was changed after it was frozen");
+    let keep = |s: &str| s.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).map(String::from).collect::<Vec<_>>();
+    let (a, r) = text.split_once("---\n").unwrap();
+    Some((keep(a), keep(r)))
+}
+
+#[test]
+fn ios_render_server_draw_is_planned_as_predicted() {
+    let Some((want, _)) = prediction() else { return println!("SKIP: no prediction file") };
+    let Some(got) = play("ios-accept.ops") else { return };
+    let got = got.unwrap_or_else(|e| panic!("refused: {e}"));
+    assert_eq!(got, want);
+}
+
+#[test]
+fn ios_render_server_pass_with_other_pipelines_is_refused() {
+    let Some((_, want)) = prediction() else { return println!("SKIP: no prediction file") };
+    let Some(got) = play("ios-refuse.ops") else { return };
+    assert_eq!(got.err().map(|e| vec![e]), Some(want));
+}

@@ -173,7 +173,7 @@ fn main() {
         std::process::exit(3);
     });
     let pair = KnownVertex {
-        vertex: FnRef { library_hash: library_hash(&lib_bytes), function: "tri_vertex".into() },
+        vertex: FnRef { library_hash: library_hash(&lib_bytes), function: "tri_vertex".into(), constants: Vec::new() },
         positions_index: 0,
         positions_offset: 0,
         positions_stride: 8,

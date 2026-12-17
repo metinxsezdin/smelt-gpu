@@ -167,7 +167,7 @@ fn rig(dir: PathBuf, signal: bool, poll_delay_ms: u64, region_len: usize) -> Rig
     });
     // tri.vert stands in for "v0" of every library the tests use.
     let known = ["cc1_move", "cc5_quarter", "b22", "t_unfused"].map(|n| KnownVertex {
-        vertex: FnRef { library_hash: library_hash(&air(n)), function: "v0".into() },
+        vertex: FnRef { library_hash: library_hash(&air(n)), function: "v0".into(), constants: Vec::new() },
         positions_index: 0,
         positions_offset: 0,
         positions_stride: 8,

@@ -169,8 +169,9 @@ fn unsupported_is_an_error_or_nil_never_a_success() {
     let p = PvrPlatform::new(Arc::new(RecordingExecutor::default()));
     let dev = p.open_device(0).unwrap();
     assert!(dev.new_fence().is_err());
-    assert!(dev.new_sampler_state(&Default::default()).is_err());
-    let td = TextureDesc { pixel_format: 115 /* RGBA16Float */, ..tex2d() };
+    // Samplers are kept (filters, for plan_ios); RGBA16Float / R32Float / A8 textures are kept (caps::kept_bpp).
+    assert!(dev.new_sampler_state(&Default::default()).unwrap().is_some());
+    let td = TextureDesc { pixel_format: 10 /* R8Unorm */, ..tex2d() };
     assert!(dev.new_texture(ON, &p.texture_descriptor(&td)).unwrap().is_none());
     let q = dev.new_command_queue().unwrap();
     let cb = q.command_buffer(ON).unwrap().unwrap();
