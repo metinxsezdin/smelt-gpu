@@ -191,7 +191,7 @@ fn pass_chain_cap21_blind() {
 /// layout_ext, so the check is run with `multi_output_shaders = false` and the known 0x10 shift is reported, not hidden.
 #[test]
 fn pass_draws_placement_cap19() {
-    use smelt_cmd::draws::{DrawExt, DrawIn, Pipe, Programs};
+    use smelt_cmd::draws::{DrawExt, DrawIn, FragData, FragDma, Pipe, Programs};
     use smelt_cmd::passes::pass_draws;
     let Some(dir) = std::env::var_os("SMELT_PASS19").map(PathBuf::from) else { return };
     for (run, s) in [("A_bgra8_mh_32", "A"), ("B_bgra8ld_mh_mr_32", "B"), ("B_clear_32", "B"), ("C_hld_mh_32", "C"), ("B_premul_32", "B")] {
@@ -203,10 +203,19 @@ fn pass_draws_placement_cap19() {
         dp.consts = clear - 0x1d0; // the constants buffer: the caller's allocation
         let d = DrawIn { push: [0; 7], colour: [0; 4], count: 3, first: 0, index: None, scissor: None, viewport: None, vertex_offset: 0 };
         let e = DrawExt { pipe: 0, bindings: vec![], new_push: true };
-        let p = pass_draws(&sh(s), &[d], &[e], &[Pipe::of(&dp)], &dp, 0x924e0, false).unwrap();
+        // fragment PDS data as the captures show it (ATTACH-NOTES 15): colour push 4 words to dst 2 plus literals 2 words to
+        // dst 8 with DOUTU; B_premul (no push colour) one literal DMA of 4 words to dst 2, no DOUTU
+        let lit = dp.consts + 0x100;
+        let fd = if run == "B_premul_32" {
+            FragData { dmas: vec![FragDma { src: lit, dst: 2, words: 4 }], doutu: false }
+        } else {
+            FragData { dmas: vec![FragDma { src: dp.consts + 0x20, dst: 1, words: 4 }, FragDma { src: lit, dst: 8, words: 2 }], doutu: true }
+        };
+        let p = pass_draws(&sh(s), &[d], &[e], &[Pipe::of(&dp)], &dp, 0x924e0, &[Some(fd)]).unwrap();
         println!("{run}: render {:#x} (capture {:#x}), bg {:#x} ({:#x}), eot {:#x} ({:#x}), clear {:#x} ({:#x})",
             p.places.render_data, t3[0x54 / 4], p.places.bg_data, t3[0x1d0 / 4], p.places.eot_data, t3[0x1e8 / 4], p.clear_va, clear);
         assert_eq!(p.clear_va, clear, "{run}: clear values address");
+        assert_eq!((p.places.render_data, p.places.bg_data, p.places.eot_data), (t3[0x54 / 4], t3[0x1d0 / 4], t3[0x1e8 / 4]), "{run}: PDS offsets");
     }
 }
 

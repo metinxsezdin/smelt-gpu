@@ -490,15 +490,13 @@ pub struct PassDraws {
 /// Not modelled by `layout_ext` and so refused here: fragment programs whose PDS data differs from one colour DMA
 /// (multi-output shaders read their literals too: the vendor's block is 0x30 bytes, not 0x20; cap19 A/B/C/D).
 pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[crate::draws::DrawExt], pipes: &[crate::draws::Pipe],
-    dp: &crate::draws::Programs, usc_word: u32, multi_output_shaders: bool) -> Result<PassDraws, Error> {
-    if multi_output_shaders {
-        return Err(refuse("fragment PDS data of a multi-output shader (layout_ext models one colour DMA; draws.rs)"));
-    }
+    dp: &crate::draws::Programs, usc_word: u32, frag: &[Option<crate::draws::FragData>]) -> Result<PassDraws, Error> {
     if pipes.len() > 3 {
         return Err(refuse("more than 3 pipelines in a pass (not captured)"));
     }
     tile_layout(atts)?;
-    let mut o = crate::draws::layout_ext(draws, ext, pipes, dp);
+    // frag[k]: draw k's fragment PDS data (draws.rs layout_frag); a multi-output shader also DMAs its literals
+    let mut o = crate::draws::layout_frag(draws, ext, pipes, dp, frag);
     let render = o.render_off;
     let term_words = o.objects.iter().find(|x| x.0 == o.term).map(|x| x.1.len()).unwrap_or(0) as u64;
     // the area: cut the three single-target blocks, leave room for the pass's four (render, dma1, dma2, usc word)
