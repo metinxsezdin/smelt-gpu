@@ -312,7 +312,8 @@ Compiler: `compiler/` takes AIR to GPU code for straight-line fragment shaders o
 for integer kernels in the batch 3 shell; varyings, temps, branches, textures are refused (`compiler/README.md`). Its first 8 programs ran on the phone
 (2026-12-17): 8 of 8 right (4 fragment, 4 compute). Vendor leftovers: the render is right with 890 of
 13940 non-zero words left (`gfxown/w3`, GFXOWN-NOTES fifth batch); heap pages 0xda00000000 and 0xe000000000 are needed.
-Guest memory without a copy: `pvr/MEMSHARE-NOTES.md`, code in smelt-kmd, not run on the phone (probe 22.0 first).
+Guest memory without a copy: `pvr/MEMSHARE-NOTES.md`, works on the phone (2026-12-17): wrap a memfd with 22.0,
+invalidate with 13.1 before the CPU reads.
 M0 (which Metal calls iOS uses): reims-vgpu's own recorder does it, no new APK; procedure and analysis script in `M0-NOTES.md`, recorded 2026-12-17, results in section 6: one shader pair is 67 % of the UI draws.
 The recording holds Apple shaders and screen contents: keep it outside every repository.
 

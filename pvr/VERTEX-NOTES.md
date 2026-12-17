@@ -407,3 +407,8 @@ Every varying feeds the fragment output (sum of literal vectors = c3965a21, tol 
 - o14-o16, o22 second binding: R4/R5 read directly (bit 15 in bank 1), vec3 + 2nd attribute at R3 or R4 (Ao3/Ao4).
 - o17/o18 point size / clip with a varying (Ps4/PsN); o20 repeated literal at dst 4-11 then distinct (H19);
   o21 flat + smooth; o00 control (= v00).
+
+### 10.6 R5-R7 on the GPU (2026-12-17): 3 of 3 as the decode (H1) predicts, fences fast
+R5 (`822025ba`, a word the vendor never emitted) = exp_r4 (doubled), R6 (bit 7 only) = exp_r3 (mirrored), R7 (bits 10-11 = 0) =
+exp_r1, 32/32 rows each. So slot = bit 7 | bits 8-9 << 1 holds on the GPU for slots 0-3 (bit 7 is not inert), and the counter
+in bits 10-11 is not needed for this program. Bits 19 and 26 still rest on captures (cap5).

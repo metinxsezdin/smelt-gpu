@@ -1,6 +1,6 @@
 # Sharing guest memory with the GPU (no copy)
 
-Status 2026-12-17, written offline. Nothing in this file has run on the phone. Evidence tags: **[src]** = a header
+Status 2026-12-17: written offline, then runs 1-4 were done on the phone; **section 6 has the results and overrides the [unknown]s above it.** Evidence tags: **[src]** = a header
 line in the TI sources, **[cap]** = vendor captures, **[idroid]** = iDroid source, **[unknown]** = not settled by
 anything we have offline.
 
@@ -127,3 +127,18 @@ Fences: 5 ms limit, then stop (nothing freed). Any failure poisons every open co
    model). Check the pattern there.
 6. Inside gpu-host: `--surface-ram` with the chosen way (A wrap of `idroid-surfaces`, or C exported dma-buf), run
    `metaltri` to M5 and check the IOSurface contents with no copy in the log.
+
+## 6. Phone results (2026-12-17, iOS off, no fault, no reboot)
+
+| Run | Result |
+|---|---|
+| wrap-anon | PASS: **22.0 is in this kernel** (ioctl 0, eError 0), 6.16 map ok |
+| dmabuf | PASS: 11.1 and 11.0 work, sizes equal (0x4000), bytes right both ways |
+| wrap-fill | PASS: GPU fill into a wrapped `MAP_SHARED` memfd, 1024/1024 words after 13.1 op 2, nothing outside; submit 3.4 ms + fence wait 0.5 ms |
+| wrap-fill-noinv | STALE: only 32 of 1024 words seen, 992 old |
+| dmabuf-ipc | not run: fallback, not needed |
+
+- **[meas]** Way A (wrap gpu-host's own mapping, no iDroid change) works for a memfd of 64 KiB.
+- **[meas]** GPU writes do not update or invalidate the CPU's cached lines here: 13.1 op 2 (invalidate) is required before the
+  CPU reads. The clean before the job (op 1) is accepted; whether it is needed was not tested.
+- Open: cost and limits for large ranges (surface RAM is 1 GiB), `MAP_NORESERVE` holes, and use inside gpu-host.
