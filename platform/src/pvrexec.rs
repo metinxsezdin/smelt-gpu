@@ -7,10 +7,14 @@
 //! time. Everything else is refused with a named [`ExecError`] before any bridge call.
 //!
 //! What stands in for the missing pieces, honestly:
-//! - Shaders: no USC is compiled from the guest's AIR. A pipeline runs only when its (vertex, fragment) pair is in
-//!   the run-time table of [`KnownShaders`]: the pair is then executed by the vendor's `tri.vert`/`tri.frag` programs
-//!   from tri.cmd (position from index, colour from a constant), fed with the corners read from the guest's vertex
-//!   buffer and the colour read from its fragment buffer. Any other function is refused ([`ExecError::Shader`]).
+//! - Fragment shader: compiled from the guest's AIR by smelt-shaderc (compiler/): lowering, `isel::select_fragment`
+//!   for rawtri's slot (colour vec4 of one fragment buffer DMA'd to sh1-4), `Pvr` encoding. The words replace the
+//!   vendor's fragment program at [`FRAG_PROGRAM`]; the guest's exact 16 bytes of that buffer become the push
+//!   constant the PDS DMA reads; the pixel the GPU should write is predicted by `isel::simulate` (both temporary
+//!   models must agree). Anything the compiler refuses is refused here ([`ExecError::Shader`], with its message).
+//! - Vertex shader: still not compiled. A pipeline runs only when its vertex function is in the run-time table of
+//!   [`KnownShaders`]; the vendor's `tri.vert` from tri.cmd (position from index) then stands in for it, fed with the
+//!   corners read from the guest's vertex buffer. Any other vertex function is refused ([`ExecError::Shader`]).
 //! - Vendor bytes (tri.cmd, tri_va.bin: programs, context words, buffers) are read from `data_dir` at each submit,
 //!   never stored in the repository.
 //! - The target: the GPU renders into a host mapping the executor was given ([`HostRegion`], on the phone a
@@ -42,9 +46,11 @@ mod draw {
         use smelt_kmd::import::{Imports, GUEST_WINDOW, WRAP_FLAGS};
         use std::time::Instant;
 
-        /// How long each fence took after the kick, in microseconds.
+        /// Microseconds from just before the kick call: its return (`kick_us`, the submit ioctl), and each fence.
+        /// The hang limit applies to `d3_us`, which includes the kick call.
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
         pub struct Timing {
+            pub kick_us: u64,
             pub ta_us: u64,
             pub d3_us: u64,
         }
@@ -135,6 +141,7 @@ mod draw {
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: 1,
                 })?;
                 let us = |t: Instant| t.duration_since(t0).as_micros() as u64;
+                let kick_us = us(Instant::now());
                 let hang = |what, after_us, timed_out| JobError::Hang { what, after_us, timed_out };
                 fta.wait(wait_ms).map_err(|_| hang("TA", us(Instant::now()), true))?;
                 let ta_us = us(Instant::now());
@@ -144,7 +151,7 @@ mod draw {
                     dev.poison(Error::FenceTimeout("render signalled after the hang limit"));
                     return Err(hang("3D", d3_us, false));
                 }
-                Timing { ta_us, d3_us }
+                Timing { kick_us, ta_us, d3_us }
             };
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             imports.invalidate_all()?;
@@ -174,23 +181,42 @@ const RGBA8: u64 = 70;
 const LOAD_CLEAR: u64 = 2;
 const TRIANGLE: u64 = 3;
 
-/// A (vertex, fragment) pair the executor runs with the vendor's `tri.vert`/`tri.frag`, and where the guest keeps
-/// the data those programs need.
+/// A vertex function the executor runs with the vendor's `tri.vert`, and where the guest keeps its positions.
 #[derive(Debug, Clone, PartialEq)]
-pub struct KnownPair {
+pub struct KnownVertex {
     pub vertex: FnRef,
-    pub fragment: FnRef,
     /// Vertex buffer index of the positions: float x, y at `offset + vertex * stride` (Metal NDC, y up).
     pub positions_index: u64,
     pub positions_offset: u64,
     pub positions_stride: u64,
-    /// Fragment buffer index of the colour: float4 r, g, b, a at offset 0.
-    pub colour_index: u64,
 }
 
-/// The run-time shader table. Empty by default: nothing runs until the caller says which functions it may stand in for.
+/// The run-time vertex shader table. Empty by default: nothing runs until the caller says which vertex functions
+/// `tri.vert` may stand in for. Fragment functions are compiled, never looked up here.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct KnownShaders(pub Vec<KnownPair>);
+pub struct KnownShaders(pub Vec<KnownVertex>);
+
+/// USC address of the per-draw fragment program in rawtri's input (pvr/CCRUN-NOTES.md, compiler/tools/ccown.py).
+pub const FRAG_PROGRAM: u64 = 0xe0_0024_9680;
+/// End of the prepared USC buffer that holds it: a compiled program may grow into the zero words before this.
+pub const FRAG_BUFFER_END: u64 = 0xe0_0024_a000;
+/// The vendor's program is 15 words; compiled programs of 15 to 25 words ran (CCRUN-NOTES runs 1-6).
+pub const FRAG_MIN_WORDS: usize = 15;
+pub const FRAG_MAX_WORDS: usize = 25;
+
+/// A compiled fragment program and what it reads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fragment {
+    /// USC words for [`FRAG_PROGRAM`].
+    pub words: Vec<u32>,
+    /// Fragment buffer index the program's uniforms come from, and its first 16 bytes (sh1-4).
+    pub binding: u32,
+    pub uniform: [u8; 16],
+    /// Lowest encoder confidence of its groups (smelt-shaderc `Confidence`), as text.
+    pub confidence: String,
+    /// The pixel word predicted for it (ABGR as for RGBA8).
+    pub pixel: u32,
+}
 
 /// Memory the GPU renders into: a host mapping of the caller's (on the phone a `MAP_SHARED` memfd).
 pub struct HostRegion {
@@ -247,8 +273,8 @@ pub enum ExecError {
     TargetFormat(u64),
     /// A target smelt-cmd refuses (`Desc::check`: unmeasured linear sizes, more than one draw, ...).
     Target(String),
-    /// A pipeline function pair the run-time table does not hold.
-    Shader { vertex: FnRef, fragment: Option<FnRef> },
+    /// A vertex function the run-time table does not hold, or a fragment function the compiler refuses (`why`).
+    Shader { vertex: Box<FnRef>, fragment: Option<Box<FnRef>>, why: String },
     /// A buffer the shader pair reads is not bound, or too short.
     MissingData(String),
     /// The triangles are not what `tri.vert` draws (N triangles in N horizontal bands of one shape).
@@ -315,6 +341,8 @@ pub struct Run {
     pub result: Result<Timing, ExecError>,
     /// The Desc it ran (None when refused before).
     pub desc: Option<Desc>,
+    /// The compiled fragment program it ran (None when refused before).
+    pub fragment: Option<Fragment>,
 }
 
 type TransportFactory = Box<dyn Fn() -> Result<Box<dyn Transport>, String> + Send + Sync>;
@@ -363,7 +391,7 @@ impl PvrExecutor {
     }
 
     /// The Desc a list becomes, or why it is refused. Touches no file and no device.
-    pub fn plan(&self, list: &CommandList) -> Result<(Desc, crate::objects::PvrTexture), ExecError> {
+    pub fn plan(&self, list: &CommandList) -> Result<(Desc, crate::objects::PvrTexture, Fragment), ExecError> {
         let report = translate::translate(list);
         let f = &report.frame;
         if f.passes.len() != 1 || !f.readbacks.is_empty() || !f.computes.is_empty() {
@@ -388,12 +416,19 @@ impl PvrExecutor {
             BGRA8 => Format::Bgra8,
             other => return Err(ExecError::TargetFormat(other)),
         };
-        let pair = self.shaders.0.iter().find(|k| k.vertex == dr.vertex_fn && Some(&k.fragment) == dr.fragment_fn.as_ref())
-            .ok_or_else(|| ExecError::Shader { vertex: dr.vertex_fn.clone(), fragment: dr.fragment_fn.clone() })?;
+        let refuse = |why: String| ExecError::Shader { vertex: Box::new(dr.vertex_fn.clone()), fragment: dr.fragment_fn.clone().map(Box::new), why };
+        let pair = self.shaders.0.iter().find(|k| k.vertex == dr.vertex_fn)
+            .ok_or_else(|| refuse("vertex function not in the run-time table".into()))?;
+        let ffn = dr.fragment_fn.as_ref().ok_or_else(|| refuse("no fragment function".into()))?;
+        let air = list.refs.render_pipelines.values().find_map(|p| {
+            let d = p.0.d.lock();
+            (d.fragment.as_ref() == Some(ffn)).then(|| d.fragment_air.clone()).flatten()
+        }).ok_or_else(|| refuse("the fragment function's library bytes are not kept".into()))?;
+        let (words, binding, confidence, ops) = compile_fragment(&air, &ffn.function).map_err(refuse)?;
         let vb = dr.vertex_buffers.iter().find(|b| b.0 == pair.positions_index)
             .ok_or_else(|| ExecError::MissingData(format!("vertex buffer {} (positions) not bound", pair.positions_index)))?;
-        let fb = dr.fragment_buffers.iter().find(|b| b.0 == pair.colour_index)
-            .ok_or_else(|| ExecError::MissingData(format!("fragment buffer {} (colour) not bound", pair.colour_index)))?;
+        let fb = dr.fragment_buffers.iter().find(|b| b.0 == binding as u64)
+            .ok_or_else(|| ExecError::MissingData(format!("fragment buffer {binding} (the shader's uniforms) not bound")))?;
         let f32_at = |b: &[u8], at: u64| -> Option<f32> {
             let at = usize::try_from(at).ok()?;
             Some(f32::from_le_bytes(b.get(at..at.checked_add(4)?)?.try_into().ok()?))
@@ -406,11 +441,17 @@ impl PvrExecutor {
                 _ => return Err(ExecError::MissingData(format!("vertex {v}: positions buffer holds {} bytes", vb.1.len()))),
             }
         }
-        let c: Vec<f32> = (0..4).filter_map(|k| f32_at(&fb.1, 4 * k)).collect();
-        if c.len() != 4 {
-            return Err(ExecError::MissingData(format!("colour buffer holds {} bytes, 16 needed", fb.1.len())));
+        let uniform: [u8; 16] = fb.1.get(..16).and_then(|b| b.try_into().ok())
+            .ok_or_else(|| ExecError::MissingData(format!("fragment buffer {binding} holds {} bytes, 16 needed", fb.1.len())))?;
+        let mut sh = [0f32; 8];
+        for k in 0..4 {
+            sh[1 + k] = f32::from_le_bytes(uniform[4 * k..4 * k + 4].try_into().unwrap_or_default());
         }
-        let colour = abgr([c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64]);
+        use smelt_shaderc::isel::{simulate, TempModel};
+        let colour = match (simulate(&ops, &sh, TempModel::F32), simulate(&ops, &sh, TempModel::PerOpF16)) {
+            (Some(a), Some(b)) if a == b => a,
+            (a, b) => return Err(refuse(format!("no single predicted pixel for these uniforms ({a:x?} / {b:x?})"))),
+        };
         let corners = band_corners(&pos)?;
         let n = dr.count as u32 / 3;
         let target = Target { width: p.target.width as u32, height: p.target.height as u32, tiling: Tiling::Linear, format };
@@ -427,19 +468,20 @@ impl PvrExecutor {
         }
         let tex = list.refs.textures.get(&p.target.texture).map(reims_vgpu_vulkan::core::platform::Handle::clone_ref)
             .ok_or_else(|| ExecError::Translate(Missing::Malformed("target texture not kept".into())))?;
-        Ok((d, tex))
+        let fragment = Fragment { words, binding, uniform, confidence, pixel: colour };
+        Ok((d, tex, fragment))
     }
 
     fn run(&self, list: &CommandList, state: &mut State) -> Run {
-        let (d, tex) = match self.plan(list) {
+        let (d, tex, frag) = match self.plan(list) {
             Ok(x) => x,
-            Err(e) => return Run { result: Err(e), desc: None },
+            Err(e) => return Run { result: Err(e), desc: None, fragment: None },
         };
-        let r = self.run_desc(&d, &tex, state);
-        Run { result: r, desc: Some(d) }
+        let r = self.run_desc(&d, &tex, &frag, state);
+        Run { result: r, desc: Some(d), fragment: Some(frag) }
     }
 
-    fn run_desc(&self, d: &Desc, tex: &crate::objects::PvrTexture, state: &mut State) -> Result<Timing, ExecError> {
+    fn run_desc(&self, d: &Desc, tex: &crate::objects::PvrTexture, frag: &Fragment, state: &mut State) -> Result<Timing, ExecError> {
         let mut snap = Snapshot::load_tri(&self.data_dir).map_err(ExecError::VendorData)?;
         let base = Layout::vendor(&Target::new(32, 32));
         if !snap.is_baseline32() || !snap.bufs.iter().any(|b| b.va == base.consts) || snap.bufs.len() != 31 {
@@ -453,6 +495,7 @@ impl PvrExecutor {
         let sync_placeholder = snap.parts.get("TA").and_then(|w| w.get(0xa0 / 4)).copied().unwrap_or(0);
         let built = smelt_cmd::build(d, &geom, sync_placeholder).map_err(|e| ExecError::Target(e.to_string()))?;
         snap.apply(&built).map_err(ExecError::VendorData)?;
+        put_fragment(&mut snap, &d.layout, frag).map_err(ExecError::VendorData)?;
 
         let t = (self.transport)().map_err(ExecError::Kmd)?;
         let dev = Device::connect(t).map_err(|e| ExecError::Kmd(e.to_string()))?;
@@ -496,7 +539,7 @@ impl PvrExecutor {
 impl Executor for PvrExecutor {
     fn submit(&self, list: CommandList) -> Result<(), NsErrorText> {
         let mut st = self.state.lock();
-        let run = if st.hung { Run { result: Err(ExecError::Hung), desc: None } } else { self.run(&list, &mut st) };
+        let run = if st.hung { Run { result: Err(ExecError::Hung), desc: None, fragment: None } } else { self.run(&list, &mut st) };
         let out = run.result.clone().map(|_| ()).map_err(|e| e.ns_error());
         st.runs.push(run);
         out
@@ -512,10 +555,54 @@ impl Drop for PvrExecutor {
     }
 }
 
-/// unorm8 of each channel, packed ABGR (smelt-cmd's colour word), as the translator packs the clear.
-fn abgr(c: [f64; 4]) -> u32 {
-    let u = |x: f64| (x.clamp(0.0, 1.0) * 255.0).round() as u32;
-    u(c[3]) << 24 | u(c[2]) << 16 | u(c[1]) << 8 | u(c[0])
+type Compiled = (Vec<u32>, u32, String, Vec<smelt_shaderc::backend::MachineOp>);
+
+/// The guest's fragment function `entry` in library `air` -> (USC words, uniform buffer index, lowest confidence,
+/// machine operations). Every refusal of the compiler is passed on as text; so is a program that reads no uniform
+/// buffer or more than one, or whose length never ran in rawtri's slot.
+pub fn compile_fragment(air: &[u8], entry: &str) -> Result<Compiled, String> {
+    use smelt_shaderc::backend::{Confidence, Pvr};
+    use smelt_shaderc::ir::Op;
+    use smelt_shaderc::isel::{select_fragment, FragTarget};
+    let f = smelt_shaderc::compile(air, entry).map_err(|e| format!("compiler: {e}"))?;
+    let ops = select_fragment(&f, FragTarget { ao: 1, max_words: FRAG_MAX_WORDS }).map_err(|e| format!("compiler: {e}"))?;
+    let mut bindings: Vec<u32> = f.insts.iter().filter_map(|i| match i.op { Op::LoadBuf { binding, .. } => Some(binding), _ => None }).collect();
+    bindings.dedup();
+    let [binding] = bindings[..] else {
+        return Err(format!("the program reads uniform buffers {bindings:?}: exactly one is DMA'd to sh1-4"));
+    };
+    let (mut bytes, mut conf) = (Vec::new(), Confidence::ProvenOnGpu);
+    for m in &ops {
+        let (b, c, _) = Pvr.encode_tagged(m).map_err(|e| format!("encoder: {e}"))?;
+        bytes.extend(b);
+        conf = conf.max(c);
+    }
+    if bytes.len() % 4 != 0 {
+        return Err(format!("program of {} bytes is not whole words", bytes.len()));
+    }
+    let words: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if !(FRAG_MIN_WORDS..=FRAG_MAX_WORDS).contains(&words.len()) {
+        return Err(format!("program of {} words: only {FRAG_MIN_WORDS}-{FRAG_MAX_WORDS} ran in this slot", words.len()));
+    }
+    Ok((words, binding, format!("{conf:?}"), ops))
+}
+
+/// Puts a compiled program and its uniforms into the prepared input: the words at [`FRAG_PROGRAM`] (the words after
+/// the vendor's 15 must be zero up to [`FRAG_BUFFER_END`], as `ccown.py` checks), the uniforms at the push constant
+/// the fragment PDS DMA reads (constants + 0x20, smelt-cmd build.rs), in place of the colour's byte/255 floats.
+pub fn put_fragment(snap: &mut Snapshot, l: &Layout, f: &Fragment) -> Result<(), String> {
+    let tail = ((FRAG_BUFFER_END - FRAG_PROGRAM) / 4) as usize - FRAG_MIN_WORDS;
+    let (b, w) = snap.find(FRAG_PROGRAM, FRAG_MIN_WORDS + tail).ok_or("the fragment program's USC buffer is not in tri_va.bin")?;
+    let words = &mut snap.bufs[b].words;
+    if words[w + FRAG_MIN_WORDS..w + FRAG_MIN_WORDS + tail].iter().any(|&x| x != 0) {
+        return Err("USC words after the vendor's fragment program are not zero".into());
+    }
+    words[w..w + f.words.len()].copy_from_slice(&f.words);
+    let (b, w) = snap.find(l.consts + 0x20, 4).ok_or("the push constants are not in tri_va.bin")?;
+    for k in 0..4 {
+        snap.bufs[b].words[w + k] = u32::from_le_bytes(f.uniform[4 * k..4 * k + 4].try_into().unwrap_or_default());
+    }
+    Ok(())
 }
 
 /// The corners `Draw::triangles(N, corners, _)` needs to draw exactly these N triangles (Vulkan NDC), each in the

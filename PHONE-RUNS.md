@@ -58,6 +58,7 @@ Ordered by value for M1/M2, lowest risk first. Each session starts with iOS shut
 6. **S6: M0 recording, iOS ON, alone.** 2 runs (dry + real). Never in the same session as raw submits.
 
 Later, when the other agents finish: VX (vertex captures, into S1-type session) and RX (Rust draw, after S2).
+| PX platexec STOPPED (2026-12-17, 3 runs) | `SP/platexec/RUN-PLAN.md`: rawtri control, then `phone_tri --dir data` twice; logs `SP/platexec/runs` | 3 | yes | off | our raw submit through the platform API (PvrExecutor), target = 22.0 wrap of a memfd | platform API -> GPU pixels | fence > 5 ms: hit on run 3 | control PASS (hash fff157c5, TA 507 us, 3D 7 us); phone_tri 1 PASS ok=992 bad=0 edge=32 (TA 4757 us, 3D 4779 us from before the kick call, kick ioctl included); phone_tri 2 Hang 3D 6123 us, exit 4, no picture read, no fault, uptime fine -> PHONE-STOP. Compiled-fragment and 64x64 runs not run (own-submit hold) |
 
 ## Standing approval (user, 2026-12-17; ends when the user says stop)
 - No question needed: vendor-driver captures and our own low or medium risk runs, only with iOS off (`libikernel` count 0 before EVERY run).

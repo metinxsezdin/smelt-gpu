@@ -22,7 +22,7 @@ impl GpuDevice<P> for PvrDevice {
     fn new_shader_library(&self) -> Result<Option<<P as Platform>::Library>, NsErrorText> { Err(ns_unsupported("new_shader_library")) }
     fn new_event(&self, on: OnFault) -> RaiseResult<Option<<P as Platform>::Event>> { Ok(Some(PvrEvent::make(()))) }
     fn new_fence(&self) -> RaiseResult<Option<<P as Platform>::Fence>> { Err(unsupported("new_fence")) }
-    fn new_library(&self, data: &[u8]) -> RaiseResult<Result<Option<<P as Platform>::Library>, NsErrorText>> { Ok(Ok(Some(PvrLibrary::make(LibraryData { air: data.to_vec() })))) }
+    fn new_library(&self, data: &[u8]) -> RaiseResult<Result<Option<<P as Platform>::Library>, NsErrorText>> { Ok(Ok(Some(PvrLibrary::make(LibraryData { air: std::sync::Arc::new(data.to_vec()) })))) }
     fn new_dynamic_library( &self, library: &<P as Platform>::Library, ) -> RaiseResult<Result<Option<<P as Platform>::DynamicLibrary>, NsErrorText>> { Err(unsupported("new_dynamic_library")) }
     fn new_rate_map(&self, descriptor: &<P as Platform>::RateMapDescriptor) -> RaiseResult<Option<<P as Platform>::RateMap>> { Err(unsupported("new_rate_map")) }
     fn new_shared_event(&self) -> Option<<P as Platform>::SharedEvent> { Some(PvrSharedEvent::make(SharedEventData::default())) }
@@ -190,7 +190,7 @@ impl SharedEvent<P> for PvrSharedEvent {
 
 impl Library<P> for PvrLibrary {
     fn function_names(&self) -> Vec<String> { crate::seen("function_names"); Default::default() }
-    fn new_function(&self, on: OnFault, function_name: &str) -> RaiseResult<Option<<P as Platform>::Function>> { Ok(Some(PvrFunction::make(FunctionData { name: function_name.into(), library_hash: crate::cmd::library_hash(&self.0.d.lock().air) }))) }
+    fn new_function(&self, on: OnFault, function_name: &str) -> RaiseResult<Option<<P as Platform>::Function>> { let air = self.0.d.lock().air.clone(); Ok(Some(PvrFunction::make(FunctionData { name: function_name.into(), library_hash: crate::cmd::library_hash(&air), air }))) }
     fn new_function_with_constants( &self, on: OnFault, function_name: &str, constants: &[FunctionConstant], ) -> RaiseResult<Option<<P as Platform>::Function>> { if constants.is_empty() { self.new_function(on, function_name) } else { Err(unsupported("newFunctionWithName:constantValues:error:")) } }
     fn new_function_with_options( &self, on: OnFault, function_name: &str, constants: &[FunctionConstant], options: u64, specialized_name: Option<&str>, ) -> RaiseResult<Option<<P as Platform>::Function>> { Err(unsupported("new_function_with_options")) }
 }

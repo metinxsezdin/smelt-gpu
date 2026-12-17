@@ -17,6 +17,8 @@ sha2 = { version = "0.11", default-features = false }
 # The executor (src/pvrexec.rs): commands from smelt-cmd, submission through smelt-kmd.
 smelt-cmd = { path = "../smelt/smelt-cmd" }
 smelt-kmd = { path = "../smelt/smelt-kmd" }
+# The fragment half: the guest's AIR compiled to USC words (compiler/, used as it is, never edited from here).
+smelt-shaderc = { path = "../compiler" }
 # Core's public entry (`ApiPlatform`, `GraphicsDevice::with_platform`): `api` feature, src/api.rs.
 reims-vgpu = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu", default-features = false, optional = true }
 

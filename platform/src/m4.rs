@@ -117,6 +117,7 @@ pub fn render_pipeline(desc: &FullRenderPipelineDesc<'_, P>) -> Result<Option<Pv
     Ok(Some(PvrRenderPipeline::make(RenderPipelineData {
         vertex: fn_ref(desc.vertex),
         fragment: desc.fragment.map(fn_ref),
+        fragment_air: desc.fragment.map(|f| f.0.d.lock().air.clone()),
         colors,
     })))
 }

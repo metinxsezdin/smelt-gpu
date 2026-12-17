@@ -2,12 +2,13 @@
 // into a MAP_SHARED memfd that the executor wraps (22.0) as the colour target; then the CPU checks every pixel of
 // the memfd directly and of the texture's CPU copy (read_pixels).
 //
-//   phone_tri [--dry] [--dir DIR] [--rgba8]
+//   phone_tri [--dry] [--dir DIR] [--rgba8] [--frag FILE ENTRY] [--size N]
 //
 // DIR (default .) holds rawtri's 32x32 tri.cmd and tri_va.bin (vendor data, never in the repository). The pass:
-// 32x32 linear BGRA8 (RGBA8 with --rgba8), clear (0, 0, 0.25, 1), the centred triangle in Metal NDC, colour
-// (1, 0.5, 0.25, 1) from fragment buffer 0. The functions are placeholders the executor's table maps to the
-// vendor's tri.vert/tri.frag (no shader is compiled).
+// NxN (default 32) linear BGRA8 (RGBA8 with --rgba8), clear (0, 0, 0.25, 1), the centred triangle in Metal NDC,
+// uniform (1, 0.5, 0.25, 1) in fragment buffer 0. The library is FILE (default DIR/frag.bc, our own bitcode of
+// compiler/tests/frag/cc1_move.ll, `clang -c -emit-llvm -x ir`): its fragment function ENTRY (default cc1_move) is
+// compiled by the executor; the vertex function name "tri_vertex" is mapped to the vendor's tri.vert.
 //
 // Hang rule: a fence later than 5 ms after the kick, or none within 1 s, is a hang: the executor frees nothing and
 // this program stops at once (exit 4) without unmapping the memfd or closing the device; the kernel cleans up at
@@ -21,15 +22,13 @@ use reims_vgpu_vulkan::core::raise::OnFault;
 use smelt_kmd::Transport;
 use smelt_platform::cmd::library_hash;
 use smelt_platform::objects::FnRef;
-use smelt_platform::{HostRegion, KnownPair, KnownShaders, PvrExecutor, PvrPlatform};
+use smelt_platform::{HostRegion, KnownShaders, KnownVertex, PvrExecutor, PvrPlatform};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 const ON: OnFault = OnFault::Return;
-const SIDE: u64 = 32;
 const REGION: usize = 0x1_0000;
 const SENTINEL: u32 = 0xdead_beef;
-const LIB: &[u8] = b"smelt phone_tri placeholder library";
 const TRI: [f32; 6] = [-0.5, -0.5, 0.5, -0.5, 0.0, 0.5];
 const COLOUR: [f32; 4] = [1.0, 0.5, 0.25, 1.0];
 
@@ -115,6 +114,7 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut dry, mut dir, mut format) = (false, PathBuf::from("."), 80u64);
+    let (mut frag, mut entry, mut side) = (None, "cc1_move".to_string(), 32u64);
     let mut i = 0;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
@@ -124,8 +124,17 @@ fn main() {
                 dir = PathBuf::from(d);
                 i += 1;
             }
+            ("--frag", Some(f)) if i + 2 < args.len() => {
+                frag = Some(PathBuf::from(f));
+                entry = args[i + 2].clone();
+                i += 2;
+            }
+            ("--size", Some(n)) if n.parse::<u64>().is_ok_and(|n| (1..=64).contains(&n)) => {
+                side = n.parse().unwrap_or(32);
+                i += 1;
+            }
             _ => {
-                eprintln!("usage: phone_tri [--dry] [--dir DIR] [--rgba8]");
+                eprintln!("usage: phone_tri [--dry] [--dir DIR] [--rgba8] [--frag FILE ENTRY] [--size N<=64]");
                 std::process::exit(2);
             }
         }
@@ -139,14 +148,16 @@ fn main() {
         // SAFETY: inside our mapping; nothing else uses it yet.
         unsafe { (ptr as *mut u32).add(k).write_volatile(SENTINEL) };
     }
-    let h = library_hash(LIB);
-    let pair = KnownPair {
-        vertex: FnRef { library_hash: h, function: "tri_vertex".into() },
-        fragment: FnRef { library_hash: h, function: "tri_fragment".into() },
+    let lib_path = frag.unwrap_or_else(|| dir.join("frag.bc"));
+    let lib_bytes = std::fs::read(&lib_path).unwrap_or_else(|e| {
+        eprintln!("STOP: {}: {e}", lib_path.display());
+        std::process::exit(3);
+    });
+    let pair = KnownVertex {
+        vertex: FnRef { library_hash: library_hash(&lib_bytes), function: "tri_vertex".into() },
         positions_index: 0,
         positions_offset: 0,
         positions_stride: 8,
-        colour_index: 0,
     };
     // SAFETY: our own memfd mapping, page aligned, released only by the executor's drop (never after a hang).
     let region = unsafe { HostRegion::new(ptr, REGION, Some(release)) };
@@ -155,15 +166,15 @@ fn main() {
 
     let p = PvrPlatform::new(exec.clone());
     let dev = p.open_device(PvrPlatform::REGISTRY_ID).expect("device");
-    let lib = dev.new_library(LIB).expect("library").expect("library").expect("library");
+    let lib = dev.new_library(&lib_bytes).expect("library").expect("library").expect("library");
     let v = lib.new_function_with_constants(ON, "tri_vertex", &[]).unwrap().unwrap();
-    let f = lib.new_function_with_constants(ON, "tri_fragment", &[]).unwrap().unwrap();
+    let f = lib.new_function_with_constants(ON, &entry, &[]).unwrap().unwrap();
     let desc = FullRenderPipelineDesc::<PvrPlatform> {
         colors: vec![(0, ColorAttachmentDesc { pixel_format: format, ..Default::default() })],
         ..FullRenderPipelineDesc::new(&v, Some(&f))
     };
     let pipe = dev.new_render_pipeline_state_full(&desc).unwrap().unwrap();
-    let td = TextureDesc { usage: 5, resource_options: Some(0x20), ..smelt_platform::caps::tex2d(format, SIDE, SIDE) };
+    let td = TextureDesc { usage: 5, resource_options: Some(0x20), ..smelt_platform::caps::tex2d(format, side, side) };
     let tex = dev.new_texture(ON, &p.texture_descriptor(&td)).unwrap().unwrap();
     let vb = buffer(&dev, &f32_bytes(&TRI));
     let ub = buffer(&dev, &f32_bytes(&COLOUR));
@@ -194,6 +205,9 @@ fn main() {
     let runs = exec.runs();
     println!("STATUS {status:?} {:?}", cb.error().map(|e| e.description));
     println!("RUN {:?}", runs.last().map(|r| &r.result));
+    if let Some(f) = runs.last().and_then(|r| r.fragment.as_ref()) {
+        println!("FRAG {entry}: {} words ({}), buffer {}, predicted pixel {:08x}", f.words.len(), f.confidence, f.binding, f.pixel);
+    }
     if exec.hung() {
         println!("HANG: stopping; nothing freed, memfd stays mapped, device stays open");
         std::process::exit(4); // no destructors: the executor and its region are never dropped
@@ -204,13 +218,13 @@ fn main() {
     }
     let d = runs.last().and_then(|r| r.desc.clone()).expect("desc");
     let (colour, clear) = (d.target.pixel(d.draws[0].colour), d.target.pixel(d.clear));
-    let mut texel = vec![0u8; (SIDE * SIDE * 4) as usize];
-    p.read_pixels(&tex, &mut texel, (SIDE * 4) as usize);
+    let mut texel = vec![0u8; (side * side * 4) as usize];
+    p.read_pixels(&tex, &mut texel, (side * 4) as usize);
     let (mut ok, mut bad, mut edge, mut copy_bad) = (0, 0, 0, 0);
-    for y in 0..SIDE as usize {
+    for y in 0..side as usize {
         let mut row = String::new();
-        for x in 0..SIDE as usize {
-            let k = y * SIDE as usize + x;
+        for x in 0..side as usize {
+            let k = y * side as usize + x;
             // SAFETY: after the fence and the executor's invalidate; inside our mapping; raw volatile read.
             let w = unsafe { (ptr as *const u32).add(k).read_volatile() };
             if u32::from_le_bytes(texel[4 * k..4 * k + 4].try_into().unwrap()) != w {
@@ -226,7 +240,7 @@ fn main() {
         println!("MEMFD {y:3} {row}");
     }
     // SAFETY: as above, past the image (the region is 64 KiB, the image 4 KiB).
-    let outside = (SIDE * SIDE) as usize..REGION / 4;
+    let outside = (side * side) as usize..REGION / 4;
     let written_outside = outside.filter(|&k| unsafe { (ptr as *const u32).add(k).read_volatile() } != SENTINEL).count();
     let pass = bad == 0 && copy_bad == 0 && written_outside == 0;
     println!("RESULT {} ok={ok} bad={bad} edge={edge} texture_copy_mismatch={copy_bad} written_outside={written_outside}",

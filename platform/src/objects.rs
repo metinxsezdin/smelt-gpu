@@ -123,12 +123,14 @@ pub struct SharedEventData {
     pub value: u64,
     pub pending: Vec<(u64, reims_vgpu_vulkan::core::platform::event::Notification)>,
 }
-pub struct LibraryData { pub air: Vec<u8> }
+pub struct LibraryData { pub air: Arc<Vec<u8>> }
 /// A shader function by what names it: the SHA-256 of its library's bytes, and its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnRef { pub library_hash: [u8; 32], pub function: String }
-pub struct FunctionData { pub name: String, pub library_hash: [u8; 32] }
-pub struct RenderPipelineData { pub vertex: FnRef, pub fragment: Option<FnRef>, pub colors: Vec<(u64, u64)> }
+/// `air`: the library's bytes, kept so that an executor can compile the function.
+pub struct FunctionData { pub name: String, pub library_hash: [u8; 32], pub air: Arc<Vec<u8>> }
+/// `fragment_air`: the fragment function's library bytes (for the executor's compiler).
+pub struct RenderPipelineData { pub vertex: FnRef, pub fragment: Option<FnRef>, pub fragment_air: Option<Arc<Vec<u8>>>, pub colors: Vec<(u64, u64)> }
 pub struct ComputePipelineData { pub function: FnRef }
 
 handle! {
