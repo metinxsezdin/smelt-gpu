@@ -262,3 +262,6 @@ A2R10G10B10/A2B10G10R10/R32_SFLOAT feature bits; per A2 format clear + 6 opaque 
 R32F additive over a draw. Missing feature bit -> RESULT SKIP, exit 0, before vkCreateDevice. Generator pvr/sh/gencapfmt.py,
 captri19 (+fmt0=a2r10/a2b10, expclr, fmtq, fmtchk). Folder $PVRSP/capfmt (README.txt one-line run, pred.txt sha256 4017abcf...).
 runcap --list: 0 problems.
+
+## capfmt (2026-12-18 02:50)
+10/10 exit 0: q_formats query, A2R10G10B10 + A2B10G10R10 opaque and premul-over (clear and draw) PASS, R32F additive PASS (0.25+0.5=0.75). The phone supports both A2 formats as blended colour targets and R32F blend. iOS off, no reboot, PHONE-STOP re-armed. Outputs $PVRSP/capfmt/out.
