@@ -179,6 +179,25 @@ def check_mix(sp):
     print('held out t4: read/uniform channel fields %d/%d' % (ok, len(want)))
 
 
+# ---------------------------------------------------------------- canonical write word (section 11), named option, refuses by default
+# form = write word with the open bits (8-14, 16, 20-23) cleared; it keeps the fields that matter
+# (tile offset 17-19, register pair 15, top byte incl. blend, low byte incl. end bits 6/7).
+# Only forms that passed on the phone with the word below are allowed. Open bits are the vendor's most frequent value.
+WWORD_OPEN = sum(1 << b for b in list(range(8, 15)) + [16] + list(range(20, 24)))
+CANON_WRITE = {
+    0x8002006a: (0x80126c6a, 'ALU result, one reg: own3 blurBL PASS; own5 8012686a/8013686a PASS, same hash (bits 10, 16 tested)'),
+    0x800000aa: (0x800076aa, 'packed output register: vendor runs, many PASS'),
+    0xf40200aa: (0xf4b234aa, 'packed output, premul over: q6/q7/g3 PASS (TEXTURE-NOTES 12.4/13.6)'),
+}
+
+
+def canonical_write(form):
+    form &= ~WWORD_OPEN & 0xffffffff
+    if form not in CANON_WRITE: raise ValueError('write form %08x not phone-tested; refused' % form)
+    return CANON_WRITE[form][0]
+
+
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['wword']: print('%08x' % canonical_write(int(sys.argv[2], 16))); sys.exit(0)
     if sys.argv[1:2] == ['mix']: check_mix(sys.argv[2]); sys.exit(0)
     _main()

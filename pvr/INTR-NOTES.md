@@ -204,3 +204,9 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   - Risk: bits 10/16 are used by the vendor for this same single-target f16 write in hundreds of captures. Excluded:
     bits 17-19 (tile offset: could write outside the tile), bit 15 (register pair), bit 24, and the end bits 6/7
     (program end / wait).
+
+### 11.x Canonical write word (own5 result, 2026-12-17)
+- Proven: own5 w1 (8012686a) and w2 (8013686a) each passed once, 1024/1024, picture hash 53b027c5. That is the same hash as the original blurBL own run (80126c6a, own3). So bits 10 and 16 made no visible difference, but only for one program (blurBL), one format (BGRA8 linear), tile offset 0 and register pair 0, in the form 8002006a.
+- Not proven: other programs, formats, offsets or register pairs; bits 8, 9, 11-14 and 20-23 (never varied by us); any effect that does not show in this picture.
+- Rule (intr.py `canonical_write`, option `wword`): form = word with the open bits cleared; the tile offset (17-19), register pair (15), top byte and low byte stay set by rule. The open bits take the vendor's most frequent value for that form. Only phone-tested forms are allowed (8002006a -> 80126c6a, 800000aa -> 800076aa, f40200aa -> f4b234aa); everything else is refused. This sidesteps the untested bits only within those forms.
+- Blended single-register form seen in capbl bl3_vary_pm: f4b2286a (unblended: 8012686a). Captured, not yet run by us; refused until a phone pass.
