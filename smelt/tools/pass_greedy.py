@@ -22,7 +22,22 @@ import shader_needs as SN  # noqa: E402
 import census as CE  # noqa: E402
 
 BUILT_FMT = {'BGRA8Unorm', 'RGBA16Float', 'R32Float', 'RGBA8Unorm', '?'}
-PASS_SIZES = {(32, 32), (64, 64), (128, 128), (100, 36), (1080, 2410)}
+
+
+def accepted_sizes():
+    """Sizes smelt-cmd accepts, read from its source so reruns follow it: multi-target passes = passes.rs PASS_SIZES
+    (w, h, linear); single targets = size.rs OPTIMAL_CAPTURED (optimal) and USC_LINEAR_08 keys (linear) plus PASS_SIZES."""
+    src = lambda f: open(os.path.join(ROOT, 'smelt', 'smelt-cmd', 'src', f)).read()
+    ps = src('passes.rs'); sz = src('size.rs')
+    blk = lambda text, name: text[text.index(name):text.index(';', text.index(name))]
+    multi = {(int(w), int(h), l == 'true') for w, h, l in re.findall(r'\((\d+), (\d+), (true|false)\)', blk(ps, 'pub const PASS_SIZES'))}
+    single = set(multi)
+    single |= {(int(w), int(h), False) for w, h in re.findall(r'\((\d+), (\d+)\)', blk(sz, 'pub const OPTIMAL_CAPTURED'))}
+    single |= {(int(w), int(h), True) for w, h in re.findall(r'\(\((\d+), (\d+)\),', blk(sz, 'pub const USC_LINEAR_08'))}
+    return multi, single
+
+
+MULTI_SIZES, SINGLE_SIZES = accepted_sizes()
 
 
 def fine(stage, x):
@@ -111,9 +126,10 @@ def pass_reasons(e):
     if nstored16 >= 3: r.add('pass: three RGBA16F targets')
     if e['atts']:
         w, h = e['atts'][0][1][1], e['atts'][0][1][2]
+        lin = e['atts'][0][1][4] == 'shared'  # [guess] shared = linear; private/memoryless = optimal
+        ok = SINGLE_SIZES if len(e['atts']) == 1 else MULTI_SIZES
         if w is None: r.add('pass: colour 0 not created in stream (drawable), size unknown')
-        elif (w, h) not in PASS_SIZES and (h, w) not in PASS_SIZES: r.add('pass: colour-0 size not in PASS_SIZES')
-        elif (w, h) in ((1080, 2410), (2410, 1080)) and e['atts'][0][1][4] != 'shared': r.add('pass: optimal full-screen tile words (desc.rs)')
+        elif (w, h, lin) not in ok: r.add('pass: colour-0 size not accepted by smelt-cmd')
     n = len(e['tex'])
     if n == 1: r.add('pass: 1 texture bound')
     elif n >= 2: r.add('pass: 2+ textures bound')
@@ -191,6 +207,13 @@ def main():
         print('| %d | %s%s | %d | %.1f | %d | %.1f | %d | %.1f |' % (step, best, '' if gain else ' (opens nothing alone: most blocking)', len(op), 100.0 * len(op) / tp,
               sum(p[1] for p in op), 100.0 * sum(p[1] for p in op) / max(td, 1), fopen(), 100.0 * fopen() / max(tf, 1)))
         if step >= 25 and len(op) * 4 >= tp * 3: break
+
+        if step == 6 or best.startswith('pass: host present'):
+            full = [fi for fi in range(tf) if all(p[2] <= done for p in P if p[0] == fi)]
+            only = sum(1 for fi in full if all(any(k != 'unresolved' and k[0] and k[0][0] == 'source' for k in p[3]) for p in P if p[0] == fi))
+            npass = collections.Counter(sum(1 for p in P if p[0] == fi) for fi in full)
+            print('|  | (full frames now %d: %d hold nothing but the present pass; passes per full frame %s) |  |  |  |  |  |  |'
+                  % (len(full), only, dict(sorted(npass.items()))))
 
     # 3. smallest pipeline sets (pass reasons assumed solved)
     print('\nSmallest pipeline sets (greedy cover, pass-level reasons assumed solved; "host present" pipelines included):\n')

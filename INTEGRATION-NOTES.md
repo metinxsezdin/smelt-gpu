@@ -115,11 +115,10 @@ texture-form refusal, so it is almost surely the struct that a texture sample re
 
 | reason | pipelines | binds | % binds | passes blocked | % passes |
 |---|---|---|---|---|---|
-| vertex: attr * scale + offset (cap22 pending) | 218 | 91098 | 67.2 | 16319 | 86.3 |
-| fragment: struct member of a call result (texture sample / intrinsic returning a struct) | 116 | 58334 | 43.1 | 15121 | 80.0 |
-| pass: colour-0 size not in PASS_SIZES | - | - | - | 14417 | 76.2 |
+| pass: colour-0 size not accepted by smelt-cmd | - | - | - | 14417 | 76.2 |
 | pass: 1 texture bound | - | - | - | 13879 | 73.4 |
 | fragment: control flow (branches) | 143 | 55160 | 40.7 | 9460 | 50.0 |
+| vertex: attribute layout | 194 | 81347 | 60.0 | 7916 | 41.9 |
 | fragment: 16/8-bit integers | 120 | 51330 | 37.9 | 7739 | 40.9 |
 | fragment: any/all on bool vectors | 116 | 50987 | 37.6 | 7435 | 39.3 |
 | fragment: texture sample offset, D2, lod bias | 88 | 49249 | 36.3 | 7303 | 38.6 |
@@ -136,6 +135,7 @@ texture-form refusal, so it is almost surely the struct that a texture sample re
 | fragment: intrinsic air.fwidth | 18 | 2875 | 2.1 | 2005 | 10.6 |
 | pass: host present pass (source library) | 1 | 1877 | 1.4 | 1877 | 9.9 |
 | vertex: output undef / not plain | 1 | 1876 | 1.4 | 1876 | 9.9 |
+| vertex: other | 4 | 1834 | 1.4 | 1584 | 8.4 |
 | vertex: 16/8-bit integers | 48 | 26461 | 19.5 | 1375 | 7.3 |
 | fragment: intrinsic air.dot | 28 | 1874 | 1.4 | 1168 | 6.2 |
 | fragment: intrinsic air.mix | 24 | 1709 | 1.3 | 1101 | 5.8 |
@@ -143,9 +143,9 @@ texture-form refusal, so it is almost surely the struct that a texture sample re
 | fragment: null struct constant | 5 | 6436 | 4.8 | 830 | 4.4 |
 | pass: attachment format RG32Float | - | - | - | 545 | 2.9 |
 | pass: depth/stencil attachment | - | - | - | 545 | 2.9 |
-| fragment: load/GEP through a local pointer (alloca / threadgroup) | 4 | 256 | 0.2 | 256 | 1.4 |
-| fragment: GEP index not 32-bit | 4 | 256 | 0.2 | 256 | 1.4 |
 | fragment: 64-bit integers | 4 | 256 | 0.2 | 256 | 1.4 |
+| fragment: GEP index not 32-bit | 4 | 256 | 0.2 | 256 | 1.4 |
+| fragment: load/GEP through a local pointer (alloca / threadgroup) | 4 | 256 | 0.2 | 256 | 1.4 |
 | fragment: extra colour outputs | 8 | 405 | 0.3 | 253 | 1.3 |
 | fragment: point coordinate input | 8 | 449 | 0.3 | 184 | 1.0 |
 | vertex: depth / point-size output | 8 | 449 | 0.3 | 184 | 1.0 |
@@ -158,6 +158,7 @@ texture-form refusal, so it is almost surely the struct that a texture sample re
 | fragment: depth / point-size output | 4 | 84 | 0.1 | 56 | 0.3 |
 | fragment: intrinsic air.fabs | 3 | 41 | 0.0 | 41 | 0.2 |
 | fragment: intrinsic air.fract | 1 | 32 | 0.0 | 32 | 0.2 |
+| fragment: struct member of a call result (texture sample / intrinsic returning a struct) | 1 | 14 | 0.0 | 14 | 0.1 |
 | fragment: insertvalue into a value | 1 | 14 | 0.0 | 14 | 0.1 |
 | fragment: local array type | 1 | 14 | 0.0 | 14 | 0.1 |
 | pass: attachment format fmt550 | - | - | - | 5 | 0.0 |
@@ -168,31 +169,35 @@ is marked. Cumulative:
 
 | step | feature added | passes open | % | draws | % | frames all open | % |
 |---|---|---|---|---|---|---|---|
-| 1 | pass: colour-0 size not in PASS_SIZES | 2 | 0.0 | 0 | 0.0 | 0 | 0.0 |
+| 1 | pass: colour-0 size not accepted by smelt-cmd | 2 | 0.0 | 0 | 0.0 | 0 | 0.0 |
 | 2 | pass: colour 0 not created in stream (drawable), size unknown | 4 | 0.0 | 0 | 0.0 | 0 | 0.0 |
 | 3 | vertex: matrix form not captured | 5 | 0.0 | 4 | 0.0 | 0 | 0.0 |
 | 4 | fragment: 16-bit memory | 27 | 0.1 | 170 | 0.1 | 0 | 0.0 |
-| 5 | pass: 1 texture bound + fragment: control flow (branches) | 170 | 0.9 | 592 | 0.4 | 0 | 0.0 |
-| 6 | pass: host present pass (source library) | 2047 | 10.8 | 2469 | 1.5 | 232 | 12.4 |
-| 7 | vertex: attr * scale + offset (cap22 pending) | 2652 | 14.0 | 3535 | 2.2 | 232 | 12.4 |
-| 8 | fragment: colour attachment input (in-place read) | 3008 | 15.9 | 4854 | 3.0 | 232 | 12.4 |
-| 9 | pass: 2+ textures bound | 3454 | 18.3 | 6171 | 3.8 | 232 | 12.4 |
-| 10 | fragment: struct member of a call result (texture sample / intrinsic returning a struct) + fragment: texture sample offset, D2, lod level | 9138 | 48.3 | 11855 | 7.3 | 232 | 12.4 |
-| 11 | fragment: fma / fmuladd | 10261 | 54.3 | 13796 | 8.5 | 232 | 12.4 |
-| 12 | fragment: texture sample offset, D2, lod bias const | 10265 | 54.3 | 13800 | 8.5 | 232 | 12.4 |
-| 13 | fragment: clamp / saturate | 10562 | 55.8 | 14097 | 8.7 | 232 | 12.4 |
-| 14 | fragment: intrinsic air.fwidth | 10715 | 56.7 | 14556 | 9.0 | 232 | 12.4 |
-| 15 | fragment: intrinsic air.dot + fragment: intrinsic air.mix | 10845 | 57.3 | 14686 | 9.1 | 232 | 12.4 |
-| 16 | fragment: 16/8-bit integers (opens nothing alone: most blocking) | 10845 | 57.3 | 14686 | 9.1 | 232 | 12.4 |
-| 17 | fragment: any/all on bool vectors + fragment: texture sample offset, D2, lod bias | 13111 | 69.3 | 26098 | 16.2 | 234 | 12.5 |
-| 18 | fragment: integer / conversion ops | 15047 | 79.6 | 37867 | 23.4 | 286 | 15.2 |
-| 19 | vertex: output undef / not plain | 16741 | 88.5 | 84667 | 52.4 | 1217 | 64.8 |
-| 20 | fragment: intrinsic air.fast_sqrt | 17278 | 91.4 | 92362 | 57.2 | 1264 | 67.3 |
-| 21 | fragment: extra colour outputs | 17307 | 91.5 | 93048 | 57.6 | 1264 | 67.3 |
-| 22 | fragment: intrinsic air.fmin | 17314 | 91.6 | 93606 | 58.0 | 1266 | 67.4 |
-| 23 | fragment: intrinsic air.fabs | 17323 | 91.6 | 93739 | 58.0 | 1268 | 67.6 |
-| 24 | pass: attachment format fmt550 | 17328 | 91.6 | 93754 | 58.1 | 1268 | 67.6 |
-| 25 | vertex: 16/8-bit integers + fragment: null struct constant | 18054 | 95.5 | 156667 | 97.0 | 1697 | 90.4 |
+| 5 | pass: 1 texture bound + fragment: texture sample offset, D2, lod level | 5711 | 30.2 | 5854 | 3.6 | 0 | 0.0 |
+| 6 | pass: host present pass (source library) | 7588 | 40.1 | 7731 | 4.8 | 232 | 12.4 |
+|  | (full frames now 232: 232 hold nothing but the present pass; passes per full frame {1: 232}) |  |  |  |  |  |  |
+| 7 | fragment: fma / fmuladd | 8668 | 45.8 | 9403 | 5.8 | 232 | 12.4 |
+| 8 | fragment: control flow (branches) | 9416 | 49.8 | 10891 | 6.7 | 232 | 12.4 |
+| 9 | fragment: colour attachment input (in-place read) | 9661 | 51.1 | 11564 | 7.2 | 232 | 12.4 |
+| 10 | vertex: attribute layout | 9814 | 51.9 | 12477 | 7.7 | 232 | 12.4 |
+| 11 | pass: 2+ textures bound | 9826 | 52.0 | 12545 | 7.8 | 232 | 12.4 |
+| 12 | vertex: other | 10261 | 54.3 | 13796 | 8.5 | 232 | 12.4 |
+| 13 | fragment: texture sample offset, D2, lod bias const | 10265 | 54.3 | 13800 | 8.5 | 232 | 12.4 |
+| 14 | fragment: clamp / saturate | 10562 | 55.8 | 14097 | 8.7 | 232 | 12.4 |
+| 15 | fragment: intrinsic air.fwidth | 10715 | 56.7 | 14556 | 9.0 | 232 | 12.4 |
+| 16 | fragment: intrinsic air.dot + fragment: intrinsic air.mix | 10845 | 57.3 | 14686 | 9.1 | 232 | 12.4 |
+| 17 | fragment: 16/8-bit integers (opens nothing alone: most blocking) | 10845 | 57.3 | 14686 | 9.1 | 232 | 12.4 |
+| 18 | fragment: any/all on bool vectors + fragment: texture sample offset, D2, lod bias | 13111 | 69.3 | 26098 | 16.2 | 234 | 12.5 |
+| 19 | fragment: integer / conversion ops | 15047 | 79.6 | 37867 | 23.4 | 286 | 15.2 |
+| 20 | vertex: output undef / not plain | 16741 | 88.5 | 84667 | 52.4 | 1217 | 64.8 |
+| 21 | fragment: intrinsic air.fast_sqrt | 17278 | 91.4 | 92362 | 57.2 | 1264 | 67.3 |
+| 22 | fragment: extra colour outputs | 17307 | 91.5 | 93048 | 57.6 | 1264 | 67.3 |
+| 23 | fragment: intrinsic air.fmin | 17314 | 91.6 | 93606 | 58.0 | 1266 | 67.4 |
+| 24 | fragment: intrinsic air.fabs | 17323 | 91.6 | 93739 | 58.0 | 1268 | 67.6 |
+| 25 | pass: attachment format fmt550 | 17328 | 91.6 | 93754 | 58.1 | 1268 | 67.6 |
+
+**Rerun after fcb7906 (780x1740 accepted) and the compiler as of 5bf4e81**: the table above is that rerun (sizes are now read from smelt-cmd `passes.rs` PASS_SIZES, `size.rs` OPTIMAL_CAPTURED and USC_LINEAR_08). Earlier order (d026d34..8a190e0) had the present at step 6 too.
+**Why full frames stop at 12.4 % [meas]:** all 232 open frames hold nothing but the present pass: they are idle frames where iOS redrew nothing. No frame with iOS content opens before its own passes do.
 
 Reading [meas]:
 - Steps 1-5 are cheap and open almost nothing.
@@ -206,11 +211,11 @@ Reading [meas]:
 Smallest pipeline sets (greedy cover, pass-level reasons assumed solved; "host present" pipelines included):
 
 - 1 % of passes: 1 pipelines open 5679 passes: 020335d65f
-  - 020335d65f: fragment: struct member of a call result (texture sample / intrinsic returning a struct); fragment: texture sample offset, D2, lod level; vertex: attr * scale + offset (cap22 pending)
+  - 020335d65f: fragment: texture sample offset, D2, lod level
 - 5 % of passes: 1 pipelines open 5679 passes: 020335d65f
-  - 020335d65f: fragment: struct member of a call result (texture sample / intrinsic returning a struct); fragment: texture sample offset, D2, lod level; vertex: attr * scale + offset (cap22 pending)
+  - 020335d65f: fragment: texture sample offset, D2, lod level
 - 25 % of passes: 1 pipelines open 5679 passes: 020335d65f
-  - 020335d65f: fragment: struct member of a call result (texture sample / intrinsic returning a struct); fragment: texture sample offset, D2, lod level; vertex: attr * scale + offset (cap22 pending)
+  - 020335d65f: fragment: texture sample offset, D2, lod level
 
 So for a first 1 %, 5 % and 25 % of passes, the answer is one pipeline: **020335d65f** (hash = sha256 of its key in pass_greedy.py,
 first 10 hex digits). Alone it covers 5,679 passes (30 %), because each of those passes holds only it. It still needs vertex
@@ -232,6 +237,52 @@ first 10 hex digits). Alone it covers 5,679 passes (30 %), because each of those
   - the guest frame's texture readable by our GPU context: it is an IOSurface over the memfd, so linear and shareable (section 2).
 - Because it is host code, Smelt can carry a hand-built version (fixed USC/PDS program), with no compiler needed. **This is
   the cheapest way to have full frames counted at all.** Without it no frame is all-Smelt.
+
+## 3d. Smelt's own present pass (offline build plan, 2026-12-17)
+**Reference [code]:** reims-vgpu `graphics/sink.rs:592-598, 1185-1210`. It is a triangle strip of 4 vertices with fixed
+positions (-1,-1)(-1,1)(1,-1)(1,1) and texture coordinates (0,1)(0,0)(1,1)(1,0), from two vertex buffers (index 0 float4, index 1 float2).
+The region comes from the viewport and scissor; it binds one fragment texture and has no blending. The sampler is linear, clamp to edge, normalized.
+
+**Ours (written for Smelt, nothing copied).** Each piece and its state:
+| Piece | What | Status |
+|---|---|---|
+| vertex | a normal vertex buffer, interleaved (x, y, z, w, u, v) per corner, 4 corners as above; a move-only program: attribute 0 -> position, attribute 1 -> one varying | move-only vertex programs: `compiler/src/vertex.rs` (offline); own vertex programs on the phone: RV R1-R3 right, R4 drew nothing (PHONE-RUNS) [not proven for this layout] |
+| assumption | the host's two `constant` arrays read by `vertex_id` hold exactly the 4 corners in strip order, so 4 vertex-buffer entries give the same vertices [code, sink.rs]; the second (gamma) fragment variant is not covered | |
+| fragment | plain sample of the varying to the output: sample group `b388303e` (`sample::encode`, Form coord Varying, lod None, use Output, 1 texture), then tile write and end (SAMPLE-NOTES 5) | form measured blind 8/8 (cap23) |
+| texture state | `texstate::guest_linear_image(.., Format::Rgba8 or Bgra8, "rgba", pitch)` in TextureStateHeap; sampler `texstate::sampler` linear, clamp | linear image, linear filter (t08), clamp (t09-t12) measured; guest-memory texture runs g1-g3 PASS (32x32) |
+| target | RGBA8Unorm 780x1740, single colour, dontCare/store, optimal or linear | accepted in size.rs since fcb7906 (blind word for word) |
+| draw | strip of 4 through `draws::layout_ext` | strips: [not captured; fallback: 6 vertices as two triangles, same result] |
+
+**RGBA8 vs BGRA8** [read from smelt-cmd and the notes]:
+- Render target, measured on s07 and s12 (TARGET-NOTES 6, held-out s12 right):
+  - 3D +0xf8: bit 17 (RGBA8) becomes bit 11 (BGRA8);
+  - target state +0: bit 7 becomes bit 13, and +0x10 = 0x100 for BGRA8;
+  - FBC entry +0x04 bit 18 is set only for RGBA8 (build.rs:202-210, 321-329, 488).
+- Shader side: the tile-write word is the same for both formats (`800076aa` / `8012686a`, ATTACH-NOTES 2). Pass formats share one code, 0x0080 (passes.rs:34).
+- Sampled texture: BGRA8 has its own format code and channel map (t04, texstate `Format::Bgra8`); the fragment words stay the same.
+- What no capture proves: RGBA8 at 780x1740 *optimal* with a textured draw (capsz had no texture), and an RGBA8 FBC entry at that size. Captures to ask for, at most 4, and only after ccown6 under the standing rules:
+  (1) vendor textured quad 780x1740 RGBA8 optimal, linear filter, clamp, linear source;
+  (2) the same with a BGRA8 target;
+  (3) the same at 32x32 RGBA8 as the control;
+  (4) a 4-vertex triangle strip of (1) (strip VDM words).
+
+**Example `phone_present` (prepared as a plan; not built).** The platform layer has no texture binding yet; ae16bf2dca0d1639a is joining it.
+`platform/` belongs to that agent, so the example waits for the join. It will be a copy of phone_tri's frame:
+- a MAP_SHARED memfd source holding `present_ref.py picture SW SH` (wrapped with 22.0, clean 13.1 op 1);
+- a memfd target TW x TH RGBA8, linear so the CPU can read it;
+- the pass above;
+- then every pixel checked with `present_ref.py check` (1:1 needs `--tol 0`, scaled needs `--tol 2`);
+- `--dry` (Mac: build everything, no device), and `--dump DIR` writing a rawtri-form `tri.cmd`/`tri_va.bin` so that `pvr/tools/ptrcheck.py DIR` checks the PDS/USC pointers before any run.
+- Tool, ready and tested: `smelt/tools/present_ref.py` (selftest: picture asymmetric under flip, turn and R/B swap; 1:1 reference is an exact copy).
+
+**Run list (proposal, standing rules, iOS off, stop on a hang; small sizes first):**
+1. `phone_present --dry --dump d32` on the Mac, then `ptrcheck.py d32`; the same for 780x1740.
+2. 32x32 target, 32x32 source (1:1), tol 0.
+3. 32x32 target, 13x9 source (scaled, linear filter), tol 2.
+4. 780x1740 linear target, 780x1740 source (1:1), tol 0.
+5. 780x1740 linear target, 390x870 source (scaled), tol 2.
+6. 780x1740 BGRA8 source, RGBA8 target (1:1), tol 0.
+7. Only after captures (1) and (2): 780x1740 optimal target, read back by the copy job, tol 0.
 
 ## 4. Proposed first step (small, switchable, cannot break iOS) [proposal]
 Step 0, **shadow mode, no picture from Smelt reaches the screen**:
