@@ -18,6 +18,8 @@ BIN = os.path.join(ROOT, 'compiler', 'target', 'release', 'examples', 'census')
 def category(stage, r):
     """Refusal text -> a short operation category (no names, no numbers)."""
     r = re.sub(r'`[^`]*`', '', r)
+    m = re.search(r'texture form: ([^(]*)', r)
+    if m: return '%s: texture %s' % (stage, m.group(1).strip().rstrip(','))
     rules = [
         (r'ColorInput', 'colour attachment input (in-place read)'),
         (r'Int\(16\)|Int\(8\)', '16/8-bit integers'),

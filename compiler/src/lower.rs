@@ -52,6 +52,11 @@ enum LV {
     Agg(Vec<Option<LV>>),
     /// An i64 that is the sign/zero extension of an I32 value: only usable as a GEP index.
     Wide(V),
+    /// A texture handle (entry parameter number; u32::MAX for `get_null_texture`) or a sampler handle.
+    #[allow(dead_code)]
+    Tex(u32),
+    #[allow(dead_code)]
+    Smp(u32),
 }
 
 struct Cx<'a> {
@@ -201,6 +206,21 @@ impl<'a> Cx<'a> {
         match v {
             Value::Const(c) => self.constant(c),
             _ => self.vals.get(&v).cloned().ok_or_else(|| unsup(format!("use of an unlowered value {v:?}"))),
+        }
+    }
+
+    /// True if IR value `x` is a varying input or lanes taken from one (shuffles, extracts, inserts into undef).
+    fn depends_on_undef(&self, x: V) -> bool {
+        let op = &self.f.insts[x as usize].op;
+        matches!(op, Op::Const(k) if k.iter().any(|l| l.is_none())) || op.operands().iter().any(|&o| self.depends_on_undef(o))
+    }
+
+    #[allow(clippy::wrong_self_convention)]
+    fn from_varying(&self, x: V) -> bool {
+        match &self.f.insts[x as usize].op {
+            Op::Input { input: Input::Varying { .. }, .. } => true,
+            Op::Shuffle(a, _, _) | Op::Extract(a, _) => self.from_varying(*a),
+            _ => false,
         }
     }
 
@@ -394,8 +414,9 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                 };
                 LV::Ptr { binding, off: 0, dyn_off: None }
             }
-            ParamRole::Texture(_) => return Err(unsup("texture parameter (textures are not supported yet)")),
-            ParamRole::Sampler { .. } => return Err(unsup("sampler parameter (textures are not supported yet)")),
+            // handles: every use (sample, read, query) is refused below by its form (TEXTURE-NOTES 13 not in selection yet)
+            ParamRole::Texture(_) => LV::Tex(pb.param),
+            ParamRole::Sampler { .. } => LV::Smp(pb.param),
             other => {
                 let s = format!("{other:?}");
                 return Err(unsup(format!("parameter role {}", s.split(['(', ' ', '{']).next().unwrap_or(&s))));
@@ -449,13 +470,23 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                 continue 'walk;
             }
             InstKind::CondBr { c, t, f, .. } => {
-                let k = branch(&mut cx, *c)?.ok_or_else(|| unsup(format!("control flow: a branch on a computed condition ({nblocks} basic blocks)")))?;
+                let Some(k) = branch(&mut cx, *c)? else {
+                    let v = cx.val(*c)?;
+                    let msg = if cx.depends_on_undef(v) { "control flow: a branch on a value refused above".to_string() } else { format!("control flow: a branch on a computed condition ({nblocks} basic blocks)") };
+                    if let Some(col) = collect.as_mut() { col.push(msg); return Ok(cx.f); }
+                    return Err(unsup(msg));
+                };
                 pred = Some(cur);
                 cur = if k & 1 == 1 { *t } else { *f };
                 continue 'walk;
             }
             InstKind::Switch { v, default, cases, .. } => {
-                let k = branch(&mut cx, *v)?.ok_or_else(|| unsup(format!("control flow: a switch on a computed value ({nblocks} basic blocks)")))?;
+                let Some(k) = branch(&mut cx, *v)? else {
+                    let x = cx.val(*v)?;
+                    let msg = if cx.depends_on_undef(x) { "control flow: a branch on a value refused above".to_string() } else { format!("control flow: a switch on a computed value ({nblocks} basic blocks)") };
+                    if let Some(col) = collect.as_mut() { col.push(msg); return Ok(cx.f); }
+                    return Err(unsup(msg));
+                };
                 pred = Some(cur);
                 cur = cases.iter().find(|(x, _)| *x as u32 == k).map_or(*default, |(_, b)| *b);
                 continue 'walk;
@@ -638,6 +669,49 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         cx.f.push(Ty::NONE, Op::Output { output: o, comp: 0, val: x });
                     }
                     return Ok(None);
+                }
+                InstKind::Call(c) if matches!(c.callee, Callee::Air { op: AirIntrinsic::Texture(_), .. }) => {
+                    let Callee::Air { op: AirIntrinsic::Texture(t), .. } = &c.callee else { unreachable!() };
+                    use metal2vulkan_air::intrinsics::{TexOp, TexRole};
+                    if matches!(t.op, TexOp::GetNull) {
+                        return Ok(Some(LV::Tex(u32::MAX)));
+                    }
+                    if matches!(t.op, TexOp::IsNull) {
+                        // a null handle folds; a bound texture's nullness is the pipeline's binding, not the shader's
+                        if let Some(LV::Tex(u32::MAX)) = c.args.first().map(|a| cx.lv(*a)).transpose()? {
+                            return Ok(Some(LV::Val(cx.f.push(Ty::scalar(Scalar::Bool), Op::Const(vec![Some(1)])))));
+                        }
+                        return Err(unsup("texture form: is_null_texture of a bound texture (needs the pipeline's bindings)"));
+                    }
+                    let lay = t.layout();
+                    let arg = |r: TexRole| lay.index(r).and_then(|i| c.args.get(i).copied());
+                    let coord = match arg(TexRole::Coord) {
+                        Some(v) => match cx.lv(v) {
+                            Ok(LV::Val(x)) if cx.from_varying(x) => "coord from a varying",
+                            _ => "computed coord",
+                        },
+                        None => "no coord",
+                    };
+                    let lod = match (&t.op, arg(TexRole::LodValue)) {
+                        (TexOp::Sample { lod: metal2vulkan_air::intrinsics::LodMode::Level, .. }, _) => "level",
+                        (TexOp::Sample { .. }, Some(Value::Const(k))) if matches!(cx.m.consts().get(k).map(|c| &c.value), Some(Const::Float(_)) | Some(Const::Null)) => "bias const",
+                        (TexOp::Sample { .. }, _) => "bias",
+                        _ => "-",
+                    };
+                    let op = match &t.op {
+                        TexOp::Sample { compare, offset, .. } => format!("sample{}{}", if *compare { " compare" } else { "" }, if *offset { " offset" } else { "" }),
+                        TexOp::SampleGrad { .. } => "sample grad".into(),
+                        TexOp::Gather { .. } => "gather".into(),
+                        TexOp::Read => "read".into(),
+                        TexOp::Write => "write".into(),
+                        TexOp::Query(_) => "query".into(),
+                        other => format!("{other:?}").split([' ', '{', '(']).next().unwrap_or("?").to_lowercase(),
+                    };
+                    let im = t.image;
+                    return Err(unsup(format!(
+                        "texture form: {op}, {:?}{}{}{}, lod {lod}, {coord} (TEXTURE-NOTES 13: not in selection yet)",
+                        im.dim, if im.array { " array" } else { "" }, if im.depth { " depth" } else { "" }, if im.ms { " ms" } else { "" }
+                    )));
                 }
                 InstKind::Call(c) if matches!(c.callee, Callee::Air { op: AirIntrinsic::Convert(_), .. }) => {
                     let Callee::Air { op: AirIntrinsic::Convert(cv), .. } = &c.callee else { unreachable!() };
