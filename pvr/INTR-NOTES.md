@@ -188,3 +188,8 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   does) keeps the captured word valid.
 - Open: the meaning of bits 8-14, 16 and 20-23 of the write word. A small controlled batch (same program, results moved
   between register pairs and counts) would be needed.
+- **Capture D (held out) against the prediction in 43e5c44:** the sign rule held. Only the negate bit (bit 47) changed,
+  in 4 add groups; the 8 adds and the 4/4 split stayed; the 14 moves are word-identical; no sign bit outside the adds.
+  My routing part was wrong: the routing to sample pairs did not change, and the add groups swapped their sign instead.
+  Each product register has one minus and one plus add. Result: the sign = the negate bit on the product slot
+  [held out, D].
