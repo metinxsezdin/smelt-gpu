@@ -218,14 +218,15 @@ def main():
         return keys[spec]
 
     def colour_in(spec):
-        # colour targets the fragment reads in place
-        if not spec or spec[0] in ('?', 'source'): return set()
+        # colour targets the fragment reads in place, from the entry's AIR metadata (census.rs CENSUS_RTIN; agrees
+        # with the lowered ColorIn on every fragment that lowers); unknown (no blob, index by constant) = all read
+        if not spec or spec[0] in ('?', 'source'): return set(range(8))
         if ('ci', spec) not in keys:
             blob = os.path.join(a.run_dir, 'blobs', spec[0])
             cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
-            r = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=dict(os.environ, CENSUS_KEYS='1'))
-            m = re.search(r'^COLORIN (.*)$', r.stderr, re.M)
-            keys[('ci', spec)] = {int(x) for x in m.group(1).split(',') if x} if m else set()
+            r = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=dict(os.environ, CENSUS_RTIN='1'))
+            m = re.search(r'^RTIN (.*)$', r.stderr, re.M)
+            keys[('ci', spec)] = set(range(8)) if not m or '?' in m.group(1) else {int(x) for x in m.group(1).split(',') if x}
         return keys[('ci', spec)]
 
     # colour targets dead in every pass a pipeline is used in (none when CENSUS_ALLCOLS is set)
