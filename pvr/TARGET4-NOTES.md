@@ -391,3 +391,9 @@ vid_sel, vid_u2f, vid_iid; blind xvid_sel; all pictures PASS. Rules frozen in `S
   i_u32bf x3, i_u8m x3): **rejected**; bit 18 belongs to a register field that position alone does not give. The K
   bits, the select bits 8/18 and the A/C register bits cannot be checked there: no other capture has the and-literal
   form (word 2 `9a008258`) or these selects. genvid2 now makes vid_uarm the census shape with a computed picture.
+- vid2 (20:30, both held out, pictures PASS). Q1 vid_k48 FAILED: the vendor folds (id*4) & 4 to id & 1, the program
+  equals vid_sel word for word, no shift group; the K field stays unseparated. Q2 vid_uarm (census shape, uniform
+  arms) RIGHT: both and groups equal vid_sel's (2/2). Its selects differ from vid_sel only in the arm source (A field
+  42 -> 4 = S4 and bits 11, 12, 14, 15, 19, 21, 28 / 20); the last group A 3 -> 11. Still open: how the second arm and
+  its negation are encoded, the uniform register mapping, the K field. The compiler takes the mask route instead
+  (BACKEND-NOTES), so these fields are not needed now.
