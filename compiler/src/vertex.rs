@@ -459,12 +459,19 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
             .map(|(&b, &(lo, hi))| ((hi - lo) / 4 + 1, b, lo))
             .collect();
         bs.sort();
-        // first buffer register: S3 = S(4n-1) with one buffer (right after the 3 record words: ci40 u_b, u_so, u_soz,
-        // u_mso, HM1), S8 = S(4n) with two (cap23 s_mt, s_full, s_fu2) [meas]; more buffers: S(4n), not captured
-        let mut dst = if bs.len() == 1 {
-            3
-        } else {
-            4 * bs.len() as u32
+        // first buffer register [meas]: one buffer at S3 = S(4n-1), right after the 3 record words (ci40 u_b, u_so,
+        // u_soz, u_mso; HM1), but at S4 when the program has an fma (cap23 s_same: so.xy / so.zw as fma operands; why
+        // is open); two buffers at S8 = S(4n) (cap23 s_mt, s_full, s_fu2, s_off*, s_order, s_tex). Three or more: never
+        // captured, refused.
+        if bs.len() > 2 {
+            return Err(unsup(
+                "three or more uniform buffers: their register placement was never captured",
+            ));
+        }
+        let has_fma = f.insts.iter().any(|i| matches!(i.op, Op::Fma(..)));
+        let mut dst = match bs.len() {
+            1 if !has_fma => 3,
+            n => 4 * n as u32,
         };
         for (words, binding, offset) in bs {
             if offset % 4 != 0 {
@@ -933,6 +940,20 @@ fn program_p1(
             let c = (w[p] >> 10) & 3;
             w[p] |= [2u32, 1, 0][c as usize - 1] << 20;
         }
+    }
+    // A whole half4 moved next to a matrix (four half outputs): the second half output group (after the first
+    // low-half move) has bit 20 [meas: set in all 8 captures of the form, 0382ce3f 80400a00 8156db3a: p_h4, p_h4b,
+    // p_h4o, p_pair, p_pairo, HM1; never in the 3-move s_full]. Meaning NOT decoded (probably a wait count, as the
+    // fma rule above and the H1 bits 20-23); the vendor's value is copied in this one position.
+    let halves: Vec<usize> = (0..out_at.len())
+        .filter(|&i| matches!(kinds[order[i]], Some(Kind::Half { .. })))
+        .collect();
+    if halves.len() == 4
+        && order
+            .iter()
+            .any(|&k| matches!(kinds[k], Some(Kind::Mat { .. })))
+    {
+        w[out_at[halves[1]]] |= 1 << 20;
     }
     if pos_first {
         emit_moved(&mut w, &mut n)?;
