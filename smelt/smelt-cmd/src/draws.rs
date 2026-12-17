@@ -338,7 +338,9 @@ pub fn vertex_header(outputs: u32) -> Option<u32> {
         4 => Some(0x0820_0000),
         5 => Some(0x0828_0078),
         6 => Some(0x0830_006c),
+        7 => Some(0x0838_0064), // [meas cap23 b_v, l_v, B_*]
         8 => Some(0x0840_005c),
+        9 => Some(0x0848_0054), // [meas c23vs s_full, s_fullpush]
         10 => Some(0x0850_0050), // [meas v10_all, aee9542a0f753fc1b, matched its prediction]
         12 => Some(0x0860_0048),
         _ => None,
