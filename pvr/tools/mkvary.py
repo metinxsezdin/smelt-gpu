@@ -40,7 +40,7 @@ TOL = 1                                  # per byte, every pixel
 # words, not even the clear): its `8012686a` write (ATTACH-NOTES: the clear-background/reload form on FBC targets) was
 # never run on a linear target, and no vendor capture has a varying program on one. Inputs with any other tile write
 # are refused until a separating run or such a capture proves it.
-LINEAR_TILE_WRITES = {0x800076aa}
+LINEAR_TILE_WRITES = {0x800076aa, 0x8012686a, 0x80126c6a}  # the last two: vendor on linear, cap15 a_sm_lin / a_vu_lin
 BG_PIX = [0x04828e0b, 0x80400800, 0x800101dc, 0x800076aa, 0x8000031c]   # mkown's per-pixel program (lin, PASS)
 
 
@@ -88,7 +88,8 @@ def generate(base, r):
     if why: raise SystemExit(r['name'] + ': REFUSED: ' + why)
     bg = r.get('bgfrag', False)
     clear(m, U_VS, 0xcc // 4); clear(m, CONSTS + 0x100, 4)
-    if not bg: clear(m, U_PIX, 0x14 // 4)
+    clear(m, mkown.U_SH, 0x14 // 4)   # no shared USC program here (the vendor has none either)
+    if not bg: clear(m, U_PIX, 0x14 // 4); clear(m, mkown.U_FRAG, 0x3c // 4)   # unreferenced without the per-draw program
     f = f_vary(r)
     if bg: f.update(fs_dmas=[(CONSTS + 0x20, 1, 4)], fs_usc=mkown.U_FRAG, fs_hi=2)
     ob = vtx.build(f)
@@ -96,6 +97,17 @@ def generate(base, r):
         if nm in ob: m.put(ob[nm][0], ob[nm][1], 'O', 'vtx.build ' + nm)
     a, ws = ob['pds_data']
     for i, w in enumerate(ws): m.put(a + 4 * i, [w], 'O', 'vtx.build pds_data')
+    # The per-render PDS data blocks move when the draw's blocks change size (no colour DMA here): the 3D command
+    # must point at them where vtx.build put them. v1_mv_sm kept mkown's 0x1f070/0x1f080/0x1f090, so the
+    # end-of-render program started from a DMA block (USC address 0x3751d0 << 2) and the bg/prbg DMAs read zeros:
+    # the 3D lock-up (vendor linear smooth move a_sm_linlog: 0x1f050/0x1f060/0x1f070, the layout vtx.build gives).
+    def blk(first, nxt):
+        for i in range(len(ws) - 1):
+            if ws[i] == first and ws[i + 1] == nxt: return a - PDS + 4 * i
+        raise SystemExit('per-render PDS block %08x %08x not found' % (first, nxt))
+    m.c('3D', 0x54, blk(0x00092800, 0), 'O', 'per-render PDS data (eor descriptor), as laid out by vtx.build')
+    m.c('3D', 0x1d0, blk(0x003751c0, 0x80), 'O', 'bg DMA PDS data, as laid out by vtx.build')
+    m.c('3D', 0x1e8, blk(0x003751d0, 0x80), 'O', 'prbg DMA PDS data, as laid out by vtx.build')
     a, ws = ob['stream']; KV = {0x00, 0x04, 0x0c, 0x1c, 0x28, 0x2c, 0x38, 0x3c, 0x44, 0x4c, 0x50, 0x54, 0x5c, 0x68, 0x6c,
                                 0x74, 0x7c, 0x84}
     hdr = ws.index(0x08200000)
