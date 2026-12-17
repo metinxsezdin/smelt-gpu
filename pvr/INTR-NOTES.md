@@ -336,3 +336,21 @@ Run (coordinator; phone checks as capff2/go.sh; no --stop-on-fail, a FAIL pictur
 then, after the fit rules are written, the same with `$PVRSP/capintr/blind`.
 
 - 2026-12-18: capintr m16_o0 SIGSEGV (exit 139) = captri12x bug: ubo=1 without tex built the set 0 layout but left it out of the pipeline layout and never bound it (captri12x.c:510, :645). Fixed (use dsl/dset); earlier ubo=1 runs all had tex=1. New capintr/push/captri (+blind) sha256 ef44ca69...; predictions unchanged.
+
+## 2026-12-18: capintr fit scored and read (offline; 5 of 8 ran, m16_* not run: m16_o0 exit 139, the rest never started)
+
+**Prediction score (pred.txt sha256 4778d6f1... unchanged, scored once):** 1 hit, 1 partial, 3 miss of 5 run; m16_o0/o2/o6 not run (no score).
+- i_dot: **miss.** Predicted a mul + fma chain per channel (9 products) or dot groups. Seen: 4 product-shaped groups for 9 products, so the vendor shares one chain over dot2 -> dot3 -> dot4 (R, G, B are prefixes of one sum). "No sqrt/derivative words" holds.
+- i_sqrt: **partial.** Four one-word low-5-bit 0x1a groups: hit. Bits 17-18 are 01, 01, 10, 10 (predicted 01 sqrt / 11 rsqrt: the value 11 is wrong). Two extra 2-word 0x1a groups follow (`0006629a 80001200`, `0006701a 80001200`), so "no Newton steps" is not confirmed. The channel of each group is not identified.
+- i_sqrt16: **miss.** Three one-word 0x1a groups plus a 2-word `010653da 80000600`, not "i_sqrt plus one half bit".
+- i_deriv: **hit (shape).** Four derivative-candidate groups (two one-word: `8404a7bf`, `8401b68f`; two 2-word, word 1 `c0400808`, XOR of the pair = bits 6 and 12 only), then one add whose word 2 is `80000440` (the abs convert form, ISA-FRAG 3.4) = fwidth's |dx|+|dy|. The x/y select bit is NOT identified.
+- i_deriv16: **miss.** Per-pixel and per-draw words are identical to i_deriv: no f16 bit and no converts (the f16 conversion of an f32 varying before a derivative is dropped).
+
+**What the words show (n=1 each, [meas words, meaning guess]):**
+- DOUTI: i_dot iterates a (4D, dest 1) and b (4D, dest 5), so both are complete in registers 1-8; i_sqrt 4 components in dests 1-3 (1D, 1D, 2D); i_sqrt16 dests 1 (3D) and 4 (1D); i_deriv l.xyz (3D, dest 1).
+- dot: with a = regs 1-4 and b = 5-8, the 2-word groups read (A, B) = (6, 2) and (7, 3), i.e. b.y*a.y and b.z*a.z; the third has A=4 and B=0, so b.w (reg 8) needs a field bit outside B 22,32,38,50 [unknown]. The fourth product is the one-word `845487ed` (form not decoded). Accumulation order not separable: all products are exact in this capture.
+- derivatives: the 2-word pair differs only in the A field (1 vs 2), so either the direction is not in that word or the pair is not (dFdx(l.x), dFdy(l.y)). dFdx and dFdy give the same value (0.25) here, so pixels cannot separate them either.
+- Shared output tail (`0a028e17 00400808 80008500`, `0402ce03 80400818`, `04028e03/04828e03 ...`) appears in i_dot and i_deriv: output packing, not part of the ops.
+
+**Compiler: nothing new encoded.** Every op above needs a field that one capture cannot separate (dot: register field above 7 and the one-word product form; sqrt/rsqrt: which group is which channel and what the two 2-word 0x1a groups do; dFdx/dFdy: the direction bit). They stay refused (lower.rs refusal text for fragment dot now names capintr).
+**Next capture (proposal, not prepared):** sqrt vs rsqrt of the same lane in one channel each (other channels 1.0); dFdx(l.x) vs dFdy(l.x) with l.x != l.y slopes; dot2 of a.xy,b.xy alone, then a.zw,b.zw alone (register field above 7).

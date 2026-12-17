@@ -223,3 +223,12 @@ What is left is a real dependency on a refused value (placeholder): fwidth, 16-b
   sqrt, rsqrt, fast_sqrt, fast_rsqrt of a varying lane (f32 and f16); fwidth, dfdx, dfdy of a varying (f32, f16);
   half uniform loaded from a buffer at offsets 0/2/6; uchar and ushort buffer loads -> float; float -> half -> float
   of a varying.
+
+## 2026-12-18: capintr read; dot, sqrt/rsqrt, dFdx/dFdy/fwidth stay refused
+
+INTR-NOTES 2026-12-18 (capintr: i_dot, i_sqrt, i_sqrt16, i_deriv, i_deriv16; prediction score 1 hit, 1 partial, 3 miss).
+No encoder was added: each op needs a field one capture does not separate (dot: a source register above 7 and a
+one-word product form; sqrt/rsqrt: channel of each 0x1a group and two extra 2-word 0x1a groups; derivatives: the
+x/y direction bit, dFdx = dFdy = 0.25 in the capture). Lowering facts seen: the vendor shares one dot chain over
+dot2/dot3/dot4 prefixes; a float16_t() convert before dFdx/dFdy/fwidth leaves the program unchanged.
+Only change: the fragment dot refusal text. Census unchanged (25,329 compiles 18.7 %, 24,386 drawable 18.0 %).

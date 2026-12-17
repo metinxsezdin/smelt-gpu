@@ -1933,7 +1933,7 @@ fn fold_intrinsic(
         // fragment capture (b22, dot3 of a vector with itself) starts at lane 1 (mul y*y, fma x, fma z), one sample,
         // so the fragment order is not known in general. Half dot is refused (its f16 rounding is not matched).
         "air.dot" | "air.fast_dot" if cx.f.stage != Stage::Vertex => Err(unsup(format!(
-            "call to {name}: fragment dot: order not measured (one sample, b22)"
+            "call to {name}: fragment dot: order not separated (b22; capintr i_dot shares one chain over dot2/3/4, register fields above 7 not decoded)"
         ))),
         "air.dot" | "air.fast_dot" if !half => {
             let a = cx.val(args[0])?;
