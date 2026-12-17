@@ -26,6 +26,8 @@
 //   uprow    upload staging row length in texels (bufferRowLength; > texw), the TQ source pitch
 //   blend    also 3 premultiplied (ONE, ONE_MINUS_SRC_ALPHA, rgb and a), 4 SRC_COLOR/ONE_MINUS_SRC_COLOR (a ONE/ZERO),
 //            5 DST_ALPHA/ZERO (a ONE/ZERO), 6 CONSTANT_COLOR/ONE_MINUS_CONSTANT_COLOR, constants (0.25,0.5,0.75,1) (a: CONSTANT_ALPHA)
+//            7 erase (capst): ZERO, ONE_MINUS_SRC_ALPHA (rgb and a); half=1 models blend 1, 2, 3 and 7
+//   texfmt   also rg8 (capst): R8G8_UNORM, 2 bytes per texel (R, G), read back R,G,0,1
 //   wmask    colour write mask (default 0xf), on every attachment
 //   natt     colour attachments 1-3 (location k); attfmts formats of attachments 1.. (comma list of rgba8 bgra8 rgba16f r32f,
 //            default rgba8); transient 1: attachments 1.. are TRANSIENT, lazily allocated if such memory exists (printed),
@@ -188,6 +190,7 @@ static uint32_t swzapply(uint32_t t) {
 static uint32_t texel_read(uint32_t x, uint32_t y) {
   uint32_t t = TFMT == 4 ? texel(x / 4, y / 4) : texel(x, y);
   if (TFMT == 2 || TFMT == 5) t = (t & 0xff) | 0xff000000u;   // R8 reads R,0,0,1 before the view swizzle
+  else if (TFMT == 9) t = (t & 0xffff) | 0xff000000u;       // RG8 reads R,G,0,1
   return swzapply(t); }
 
 static uint32_t blendw(uint32_t s, uint32_t d) {
@@ -200,6 +203,7 @@ static uint32_t blendw(uint32_t s, uint32_t d) {
     else if (BLEND == 3) r = sc + dc * (1 - sa);
     else if (BLEND == 4) r = i < 3 ? sc * sc + dc * (1 - sc) : sc;
     else if (BLEND == 5) r = i < 3 ? sc * da : sc;
+    else if (BLEND == 7) r = dc * (1 - sa);
     else r = sc * K[i] + dc * (1 - K[i]);
     if (r > 1) r = 1;
     if (!(WMASK >> i & 1)) r = dc;
@@ -248,7 +252,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "tris")) TRIS = v, nw = 0; else if (!strcmp(o, "vb")) VB = v, nw = 0; else if (!strcmp(o, "depth")) DEPTH = v, nw = 0;
     else if (!strcmp(o, "clear")) CLEARONLY = v, nw = 0; else if (!strcmp(o, "dir")) DIR = e, nw = 0;
     else if (!strcmp(o, "tex")) TEX = v; else if (!strcmp(o, "texw")) TW = v; else if (!strcmp(o, "texh")) TH = v;
-    else if (!strcmp(o, "texfmt")) { if (!strcmp(e, "rgba8")) TFMT = 0; else if (!strcmp(e, "bgra8")) TFMT = 1; else if (!strcmp(e, "r8")) TFMT = 2; else if (!strcmp(e, "rgba16f")) TFMT = 3; else if (!strcmp(e, "astc")) TFMT = 4; else if (!strcmp(e, "a8")) TFMT = 5; else { printf("bad texfmt\n"); return 2; } }
+    else if (!strcmp(o, "texfmt")) { if (!strcmp(e, "rgba8")) TFMT = 0; else if (!strcmp(e, "bgra8")) TFMT = 1; else if (!strcmp(e, "r8")) TFMT = 2; else if (!strcmp(e, "rgba16f")) TFMT = 3; else if (!strcmp(e, "astc")) TFMT = 4; else if (!strcmp(e, "a8")) TFMT = 5; else if (!strcmp(e, "rg8")) TFMT = 9; else { printf("bad texfmt\n"); return 2; } }
     else if (!strcmp(o, "textiling")) { if (!strcmp(e, "linear")) TLIN = 1; else if (!strcmp(e, "optimal")) TLIN = 0; else { printf("bad textiling\n"); return 2; } }
     else if (!strcmp(o, "texhost")) THOST = v; else if (!strcmp(o, "texmap")) TMAP = v;
     else if (!strcmp(o, "filter")) { if (!strcmp(e, "nearest")) TFILT = 0; else if (!strcmp(e, "linear")) TFILT = 1; else { printf("bad filter\n"); return 2; } }
@@ -305,7 +309,7 @@ int main(int argc, char **argv) {
   if (FMT0 != 9) AFMT[0] = FMT0;
   if (!NOCHECK && !HALF && AFMT[READATT] == 2) { printf("bad option value (batch 10: readatt format)\n"); return 2; }
   if (UNNORM && (MINF != MAGF || MIPMODE || ADDRU < 2 || ADDRV < 2 || ANISO > 1 || MAXLOD != 0)) { printf("unnorm=1 needs minf=magf, mipmode nearest, clamp modes, aniso 1, maxlod 0\n"); return 2; }
-  if (BLEND > 6 || (READATT && CHECKTEX)) { printf("bad option value\n"); return 2; }
+  if (BLEND > 7 || (READATT && CHECKTEX)) { printf("bad option value\n"); return 2; }
   if (THOST && !TLIN) { printf("texhost=1 needs textiling=linear\n"); return 2; }
   if ((VCOMP != 2 || VOFF || VLOC || VATTR2 || VRATE || VSTRIDE != 8) && !VB) { printf("vertex layout options need vb=1\n"); return 2; }
   if (VATTR2 == 1 && VSTRIDE < VOFF + 16) { printf("vattr2=1 needs vstride >= voff+16\n"); return 2; }
@@ -399,8 +403,8 @@ int main(int argc, char **argv) {
 
   // tex=1: the sampled image(s), sampler(s) and descriptor set. Filled later by their own submit. inatt=1 adds binding 2.
   VkFormat tf = TFMT == 5 || TFMT == 2 ? VK_FORMAT_R8_UNORM : TFMT == 1 ? VK_FORMAT_B8G8R8A8_UNORM : TFMT == 3 ? VK_FORMAT_R16G16B16A16_SFLOAT
-              : TFMT == 4 ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
-  uint32_t tbpp = TFMT == 2 || TFMT == 5 ? 1 : TFMT == 3 ? 8 : 4;
+              : TFMT == 4 ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : TFMT == 9 ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+  uint32_t tbpp = TFMT == 2 || TFMT == 5 ? 1 : TFMT == 3 ? 8 : TFMT == 9 ? 2 : 4;
   VkImage timg[2] = {0, 0}; VkDeviceMemory tmem[2] = {0, 0}; VkImageView tview[2] = {0, 0}; VkSampler tsamp[2] = {0, 0}; VkDescriptorSetLayout dsl = 0; VkDescriptorSet dset = 0;
   VkBuffer tstage[2] = {0, 0}; VkDeviceMemory tsmem[2]; void *tsp = 0; uint32_t tupw[2] = {TW, T2W}, tuph[2] = {TH, T2H}, tuprow = 0;
   for (uint32_t k = 0; k < (TEX ? 1 + (TEX2 ? 1 : 0) : 0); k++) {
@@ -446,6 +450,7 @@ int main(int argc, char **argv) {
     } else for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) {
       uint32_t t = k ? T2COL : texel(x, y); unsigned char *p = dst + toff + y * tpitch + x * bpp;
       if (!k && (TFMT == 2 || TFMT == 5)) p[0] = t & 255;
+      else if (!k && TFMT == 9) { p[0] = t & 255; p[1] = t >> 8 & 255; }
       else if (!k && TFMT == 3) { for (int c = 0; c < 4; c++) { uint16_t v = half((float)(t >> 8 * c & 255) / 255.0f); memcpy(p + 2 * c, &v, 2); } }
       else { if (!k && TFMT == 1) t = swaprb(t); memcpy(p, &t, 4); }
     }
@@ -569,6 +574,8 @@ int main(int argc, char **argv) {
       VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xf};
     if (bl == 5) cba = (VkPipelineColorBlendAttachmentState){VK_TRUE, VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
       VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xf};
+    if (bl == 7) cba = (VkPipelineColorBlendAttachmentState){VK_TRUE, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+      VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, 0xf};
     if (bl == 6) cba = (VkPipelineColorBlendAttachmentState){VK_TRUE, VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_OP_ADD,
       VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA, VK_BLEND_OP_ADD, 0xf};
     cba.colorWriteMask = WMASK; for (uint32_t j = 0; j < NATT; j++) cbav[j] = cba;
@@ -730,6 +737,8 @@ int main(int argc, char **argv) {
           float r = s[i];
           if (BLEND == 1) r = i < 3 ? s[i] * sa + e[i] * (1 - sa) : s[i] + e[i] * (1 - sa);
           else if (BLEND == 2) r = s[i] + e[i];
+          else if (BLEND == 3) r = s[i] + e[i] * (1 - sa);
+          else if (BLEND == 7) r = e[i] * (1 - sa);
           else if (BLEND) { printf("half=1: blend=%u not modelled\n", BLEND); return 2; }
           if (!(WMASK >> i & 1)) r = e[i];
           e[i] = h2f(f2h(r)); }

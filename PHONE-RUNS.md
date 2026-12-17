@@ -246,3 +246,9 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 
 ## vcomp (2026-12-18 02:21)
 metal2vulkan SPIR-V of fixed_vert_lph_spc + fixed_frag_lph_cph (18,189-bind blend variant) compiled by the vendor driver at runtime and drawn by captrim2v: m2v_fixed va att=3 pbin=0, exit 0, PASS 1024/1024 against the frozen prediction (pred sha 932d8fdd...). iOS off, no reboot, PHONE-STOP re-armed. pbin (pipeline binary) not tried yet.
+
+## capst (2026-12-18, prepared, not run)
+28 vendor captures (va) of the state smelt-cmd mtlstate.rs refuses + first-milestone needs: A8/RG8 textures lin+opt, optimal
+BGRA8/RGBA16F textures at 8/16/32, c0 loadOp LOAD vs CLEAR at 32x32/64x48/780x1740, blend on the first draw, R32F mask R
+with/without additive, BGRA8 erase + 2 factor pairs, premul over on RGBA16F. Generator pvr/sh/gencapst.py, captri19 (+rg8,
+blend 7 erase). Folder $PVRSP/capst (README.txt has the one-line run, pred.txt sha256 7052ee53...). runcap --list: 0 problems.
