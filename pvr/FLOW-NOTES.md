@@ -81,3 +81,24 @@ bit 41), sel_m0k5 (bit 41), uc_le_i2 and ic_gt_j5 (integer fields; predicted to 
 - Integer compare register fields, the constant marker in compares, mix.
 - Fragment branch bodies that do not fold; fragment compare fields.
 - Old checks re-run, unchanged: decode5 as in FLT-NOTES 5.2, integer self-test 9/10, float rules 9/12.
+
+## 8. Fragment fields mapped onto the compute rules (offline, flt2 fragment runs) and batch flt3 (prepared, NOT RUN)
+| Field | Compute | Fragment (flt2 fr_sel_uni / fr_sel_var) | Same? |
+|---|---|---|---|
+| compare word 1, condition gt | bytes `08284280` (bits 35, 43, 45, 49, 54, 63) | uniform compare word 1 = `08284280`, byte for byte | **yes** [meas, 1 condition] |
+| condition bits 44/48/49 | lt 111 ... ne 000 | gt = 001 in both fragment compares | yes for gt; the other 5 conditions are untested in fragment |
+| bit 45 (always set in fcmp) | set | set | yes |
+| constant marker | word 0 bit 2 set when C is a literal (selk runs `af..` vs `ab..`) | uniform-vs-0.0 compare word 0 `af..`, bit 2 set | candidate, same bit [fit] |
+| A / C slots | 6, 12, 20 / 14, 21, 25 = registers | uniform compare A = 2 (push colour component), C = 0 (with the literal marker) | layout plausibly the same; the shared-register numbering is not decoded |
+| varying compare | - | 2 groups: a fragcoord group, then a compare whose word 1 byte 0 is `a8` (bits 37/39, as in the compute constant compares) | not decoded |
+| select groups | dst 4/16/24, A = false, C = true | 4 convert-form groups (one per channel), not mapped | open |
+
+Batch flt3 (`pvr/tools/flt3_gen.py SP/flt3`): 51 fragment runs (37 fit, 14 blind). `sh/runcap.py --list` reports 0
+problems for both. Each directory has predictions.json and its sha256.
+- Compares: six conditions x four operand pairs (uniform-constant, varying-constant, uniform-uniform, temp-constant).
+- Constant marker / index: literals 2.0, 0.3, 7.0, 0.0 and -1.0.
+- Selects of 1, 3 and 4 channels, with one source component changed at a time.
+- u32/i32 compares on the uniform (ult, slt, ueq, sge).
+- A texture read in one branch, so the body cannot fold (real jumps).
+Every condition has the same truth at every pixel, so the picture check is exact (expect=). Run when the coordinator
+says so: `python3 pvr/sh/runcap.py SP/flt3/fit --phone /data/local/tmp/pvrflt3` (and `blind`), under phone.lock.
