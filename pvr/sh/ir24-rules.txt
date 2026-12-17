@@ -1,0 +1,9 @@
+ir24 rules frozen after the fit part (12/12 PASS), before the blind part. Checks on the vertex groups of each blind run.
+Register forms seen in the fit part: add reg reg 000208b0 01b02020 040c0898 80000002; sub = add with word 2 041c0898 (bit 68
+= negate the second source); mul reg reg 001228b0 03302004 040c0898 80000002; add of a uniform-derived temp
+00824890 01b02000 840c0898. and/or/xor/shl/shr of two bytes of one rgba8 uint attribute: a 0x78 group on the packed word
+(2093a278 2fb42108 9a009240 first), i.e. the compiler works on the raw 32-bit attribute word.
+  xr_sub: a 4-word group with word 2 == 041c0898.
+  xr_mul: a 4-word group, word 0 low byte b0, word 1 >> 16 == 0330, word 2 == 040c0898.
+  xr_and, xr_xor, xr_oru: a group with low byte 78 and word 2 == 9a009240.
+  xr_shru: a group with low byte 78.
