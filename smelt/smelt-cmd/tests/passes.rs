@@ -35,6 +35,10 @@ fn prog(m: &HashMap<u64, Vec<u8>>, a: u64) -> Vec<u32> {
     o
 }
 fn eot_of(m: &HashMap<u64, Vec<u8>>) -> Option<Vec<u32>> {
+    // Always at 0xe00024a000; the scan below once found the second store program at 0xe000249500 first (ATTACH-NOTES 14).
+    if let Some(w) = rd(m, 0xe0_0024_a000, 2) {
+        if w == [0x19c, 0x8000_0400] || w == [0x25c, 0x8380_0000] { return Some(prog(m, 0xe0_0024_a000)); }
+    }
     let mut a = 0xe0_0024_9000u64;
     while a < 0xe0_0024_b000 {
         if let Some(w) = rd(m, a, 32) {
@@ -114,13 +118,7 @@ fn passes_rebuild_captures() {
             let m = load(&dir.join(format!("{n}.va.ta3d")));
             let set = if held.contains(&n) { "held" } else { "fit" };
             let e = tot.entry((cap, set)).or_insert([0u32; 3]); // right, wrong, refused
-            // Above 4 words the va-mode captures (cap6/10/14) hold the fixed wide program at 0xe00024a000, the log-mode
-            // ones (cap19, cap21) the plain store groups: an open conflict (ATTACH-NOTES 13), counted as refused here.
-            let r = if tile_layout(&atts).map(|l| l.words > 4).unwrap_or(false) {
-                Err(smelt_cmd::Error::Unmeasured("refused: va/log conflict above 4 words".into()))
-            } else {
-                eot_program(&atts, None)
-            };
+            let r = eot_program(&atts, None);
             match r {
                 Ok(b) => { if Some(b.words) == eot_of(&m) { e[0] += 1 } else { e[1] += 1; eprintln!("{cap} {n}: end-of-tile differs") } }
                 Err(err) => { e[2] += 1; eprintln!("{cap} {n}: {err}") }
@@ -155,7 +153,7 @@ fn builders_and_refusals() {
     assert_eq!(tile_write(2, 2).unwrap(), 0x8016_76aa);
     assert_eq!(tile_write(1, 1).unwrap(), 0x8008_76aa);
     let h3 = [a(AttFormat::Rgba16f, false), a(AttFormat::Rgba16f, false), a(AttFormat::Rgba16f, false)];
-    assert!(format!("{}", eot_program(&h3, Some(&[0])).unwrap_err()).contains("three RGBA16F"));
+    assert!(eot_program(&h3, None).is_ok()); // e09: plain groups [cap14, after the 0xe00024a000 fix]
     let wide = [a(AttFormat::Rgba16f, false), a(AttFormat::Rgba16f, true), a(AttFormat::R32f, true)];
     assert_eq!(eot_program(&wide, None).unwrap().words.len(), 10); // plain one-group program [log mode, cap19/cap21]
     assert!(tile_read_to(0, 1, 1).is_err());

@@ -151,9 +151,6 @@ pub fn eot_program_t(atts: &[Attachment], wide: Option<&[u32]>, linear: bool) ->
         b.src.push(Some(crate::Src { kind: k, name: n }));
     };
     if lay.words > 4 {
-        if atts.len() == 3 && atts.iter().all(|a| a.format == AttFormat::Rgba16f) {
-            return Err(refuse("three RGBA16F attachments (6-word tile; end-of-tile differs from the wide form)"));
-        }
         // The va-mode captures (cap6/10) showed a fixed wide program here; the log-mode captures (cap19 D at
         // 32/64/128, cap21 D_c1st_32) show the plain store groups. The caller may still pass the wide program.
         if let Some(w) = wide {

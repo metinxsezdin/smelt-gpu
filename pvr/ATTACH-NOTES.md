@@ -198,3 +198,16 @@ to SP/cap21/blind). Rules frozen in 7a0bb7f; 49868b2 only changed the old test.
   TA control page (+0x90; it moves at 1080x2410).
 - Still refused: three RGBA16F, a second 8-bit stored target, tile reads into other registers, other sizes unless
   forced.
+
+## 14. No "wide" end-of-tile program: an extraction error (offline), and the offset-4 bit question
+
+- The end-of-tile program is at 0xe00024a000 in every capture, va and log mode, above 4 words too (cap10 n10,
+  cap14 e01-e12 all hold plain store groups there). The "wide program" of sections 7 and 10 was a second store
+  program at 0xe000249500. It holds SPM words (`80000410 6520019c`), is called from PDS code at 0xda0001d980, and
+  appears in some passes (n08, n10) but not in others (e02). attach.py and the Rust test scanned from 0xe000249000 and
+  found it first. Both now read 0xe00024a000. Rescored: cap10 fit 91/92 (the old i06 miss), held 52/52; cap14 fit
+  144/144, held 60/60, no refusals (e09, three RGBA16F, now builds). What the 0x249500 program does and when it is
+  present is open; it is not part of the compared words.
+- Open: word B bit 11 for R32F stored at tile offset 4. cap21 D_allst_32 (log, no copy) has 6c20019c; cap14 e01 (va, copy
+  of colour 2) has 6420019c, with the same attachments. Batch 24 (4 runs, gencap24.py) crosses mode and copy.
+  Prediction (frozen before the run): bit 11 follows the copy (absent with readatt=2), not the capture mode.

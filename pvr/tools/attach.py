@@ -99,9 +99,8 @@ def store_group(slot, fmt, k, last, off):
 
 
 def eot(atts):
-    if tile_words(atts) > 4:
-        if [f for _, f, _ in atts] == ['rgba16f'] * 3 or OTHER_EOT is None: return None
-        return list(OTHER_EOT)
+    if tile_words(atts) > 4 and OTHER_EOT is not None:
+        return list(OTHER_EOT)   # caller's override only; the plain groups hold above 4 words too (ATTACH-NOTES 14)
     of = offsets(atts); st = [(s, f) for s, f, t in atts if not t]
     gs = [store_group(s, f, k, k == len(st) - 1, of[s]) for k, (s, f) in enumerate(st)]
     if any(g is None for g in gs): return None
@@ -195,6 +194,11 @@ def features(B):
 
 def eot_join(B):
     """End-of-tile program: starts with `0000019c 80000400` or the wrap word, contains 0x8000000e, no 010054aa."""
+    # The end-of-tile program is always at 0xe00024a000 [meas cap6/10/14/19/21]. Scanning from 0xe000249000 first
+    # found a second store program at 0xe000249500 (SPM words, present in some passes) and took it for a "wide" form.
+    w = rd(B, 0xe00024a000, 4)
+    if w and (w[:2] == [0x0000019c, 0x80000400] or w[:2] == list(WRAP0)):
+        return prog(B, 0xe00024a000)
     for a, w in sorted(blocks(B)):
         if ((w[0] == 0x0000019c and w[1] & 0xfffffff0 == 0x80000400) or w[:2] == list(WRAP0)) and 0x8000000e in w and 0x010054aa not in w:
             return prog(B, a)
