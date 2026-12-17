@@ -730,7 +730,8 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
         }
         let form = crate::sample::Form {
             coord: crate::sample::Coord::Varying,
-            lod: crate::sample::Lod::Bias { slot: 1 },
+            // bias slot 13 with the bias and h uniforms loaded [meas fin_a, fin_rgb]; other layouts: not captured
+            lod: crate::sample::Lod::Bias { slot: 13 },
             use_: crate::sample::Use::MulUniform,
             textures: 1,
             offset: (0, 0),
@@ -746,19 +747,32 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
                 "single sample: consumer other than channel or channel x half uniform {outs:?}"
             )));
         }
-        if chans != 0xf {
+        // the two captured shapes only (fin_a, fin_rgb; phone PASS): the vendor emits the same full-rgba sample group
+        // for the alpha-only read, so the channel set does not reach the group [meas fin_a]
+        let h = match outs[0] {
+            SingleOut::MulHalf(_, b, o) => (b, o),
+            _ => (u32::MAX, 0),
+        };
+        let m = |c| SingleOut::MulHalf(c, h.0, h.1);
+        let a_shape = chans == 0x8 && outs == [m(3), m(3), m(3), SingleOut::Chan(3)];
+        let rgb_shape = chans == 0xf && outs == [m(0), m(1), m(2), SingleOut::Chan(3)];
+        if !(a_shape || rgb_shape) {
             return Err(unsup(format!(
-                "single sample of channels {chans:#x}: the channel bits of the sample group are not fields (SAMPLE-NOTES 3.1); \
-                 sample.rs encodes rgba only"
+                "single sample: channels {chans:#x}, outputs {outs:?}: only h*s.a x3, s.a (fin_a) and h*s.rgb, s.a \
+                 (fin_rgb) are captured"
             )));
         }
-        if !outs.iter().all(|o| matches!(o, SingleOut::MulHalf(..))) {
-            return Err(unsup(format!(
-                "single sample, rgb x half uniform with alpha unchanged {outs:?}: per-channel mixed consumer and the \
-                 half-uniform multiply groups not captured (vendor batch fin_a / fin_rgb)"
-            )));
-        }
-        Ok(s)
+        // fin_a / fin_rgb read h as a float from the same uniform block as the bias (one PDS DMA, bias slot 13); a half h
+        // needs a conversion group, and two buffers a second DMA that moves the slots: neither is captured
+        let bb = uniform_word(f, b).map(|x| x.0);
+        let _ = s;
+        Err(unsup(format!(
+            "single sample {}: h is a half uniform (binding {}, byte {}) and the bias is in binding {bb:?}: the captured \
+             shape has a float h in the bias's block; the 4 writer groups wait for their fields",
+            if a_shape { "h*s.a (fin_a shape)" } else { "h*s.rgb (fin_rgb shape)" },
+            h.0,
+            h.1
+        )))
     })())
 }
 
