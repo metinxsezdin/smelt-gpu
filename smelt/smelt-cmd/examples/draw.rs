@@ -135,8 +135,8 @@ fn hidden(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
     // the same as our readback buffer. 0x333 (optimal, as rawtri) is GPU cache-incoherent, CPU uncached WC.
     let image_flags = if d.target.linear() { Z | 0x33 } else { Z | 0x333 };
     v.push((l.image, l.image_size, image_flags, "rawtri colour"));
-    // The partial-render (SPM) buffer the 3D command's PR program and texture state name: [spm, vertex).
-    v.push((l.spm, l.vertex - l.spm, Z | 0x333, "rawtri SPM"));
+    // No SPM buffer here: the phone-proven tri/draw runs (golden32/64, tri.cmd) allocate none, and an extra entry
+    // shifts hid[] indices (readback) and adds 4 packets (draw_tri). pvrpresent allocates its own ("present SPM").
     v.push((l.vertex, 0x1000, Z | 0x333, "rawtri vertex"));
     v.push((l.readback, l.readback_size, Z | 0x33, "rawtri readback"));
     v.push((0xf0_0001_0000, 0x1000, Z | 0x333, "rawtri image_state"));
