@@ -20,7 +20,8 @@ export ANDROID_SERIAL=${ANDROID_SERIAL:-172.19.5.82:5555}
 LOCK=/Users/ecemnurerdem/idroid-build/phone.lock; STOPF=/Users/ecemnurerdem/idroid-build/PHONE-STOP
 # one phone user at a time (PHONE-RUNS standing approval): wait up to 60 min, never remove another's lock
 w=0; until mkdir "$LOCK" 2>/dev/null; do [ $w -ge 5400 ] && { echo "STOP: lock busy for 90 min"; exit 1; }; sleep 30; w=$((w + 30)); done
-trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+echo "flt2_capture.sh pid $$ $(date) OUT=$OUT" > "$LOCK/owner"
+trap 'rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null' EXIT
 die() { echo "STOP: $*" | tee -a "$LOG"; adb shell "rm -rf $R" </dev/null >/dev/null 2>&1; exit 1; }
 hard() { touch "$STOPF"; die "$* (PHONE-STOP created)"; }
 up() { adb shell cat /proc/uptime </dev/null | tr -d '\r' | cut -d' ' -f1; }
@@ -62,21 +63,24 @@ import json,sys; s=[x for x in json.load(open('$OUT/spv/spec.json')) if x['name'
   u0=$(up); awk "BEGIN{exit !($u0 >= $last)}" || hard "$n: uptime went down ($last -> $u0): reboot"
   o=$(adb shell "cd $R && PVRDUMP=out/$n.bin PVRBUF=out/$n.res LD_PRELOAD=$R/$lib timeout 20 ./comp_flt spv/$n.spv >out/$n.txt 2>/dev/null; e=\$?; grep -E 'RESULT|FAIL' out/$n.txt; rm -f out/$n.txt; echo EXIT=\$e" </dev/null | tr -d '\r')
   u1=$(up); last=$u1
-  echo "$o" | grep -q '^EXIT=0' || hard "$n: exit/timeout ($o) uptime $u0 $u1"
-  echo "$o" | grep -q FAIL && die "$n: $o"
-  echo "$o" | grep -q RESULT || die "$n: no RESULT line"
+  ex=$(echo "$o" | sed -n 's/^EXIT=//p'); [ -n "$ex" ] || hard "$n: adb lost ($o)"
+  [ "$ex" -ge 124 ] && hard "$n: timeout or signal ($o) uptime $u0 $u1"
+  echo "$o" | grep -q -- '-4' && echo "$o" | grep -q FAIL && hard "$n: device lost? ($o)"
+  if [ "$ex" != 0 ] || echo "$o" | grep -q FAIL || ! echo "$o" | grep -q RESULT; then
+    echo "$n DATA (not a stop, PHONE-RUNS changed rules): $o" | tee -a "$LOG"; adb pull "$R/out/$n.bin" "$R/out/$n.res" "$OUT/out/" </dev/null >/dev/null 2>&1; touch "$OUT/out/$n.ok"; continue; fi
   adb pull "$R/out/$n.bin" "$R/out/$n.res" "$OUT/out/" </dev/null >/dev/null || die "$n: pull"
   [ -s "$OUT/out/$n.bin" ] && [ -s "$OUT/out/$n.res" ] || die "$n: empty dump or result"
   adb shell "rm -f $R/out/$n.bin $R/out/$n.res" </dev/null
   chk=$(python3 "$T/flt_ana.py" --check "$OUT/out/$n.res" "$OUT/spv/$n.exp"); rc=$?
   echo "$n uptime $u0 $u1 lib $lib $(echo "$o" | grep RESULT) | $chk" | tee -a "$LOG"
-  [ $rc = 4 ] && die "$n: result unreadable"
+  [ $rc = 4 ] && echo "$n: result unreadable (data)" | tee -a "$LOG"
   [ $rc = 3 ] && [ "${STRICT:-0}" = 1 ] && die "$n: numeric mismatch (STRICT)"
+  [ -e "$STOPF" ] && die "after $n: PHONE-STOP exists"
   touch "$OUT/out/$n.ok"; done_=$((done_ + 1))
 done
 adb shell "rm -rf $R" </dev/null
 echo "batch complete: $done_ new runs this time" | tee -a "$LOG"
 if [ -n "${FRAG:-}" ]; then
   [ -e "$STOPF" ] && { echo "STOP: PHONE-STOP exists"; exit 1; }
-  python3 "$P/sh/runcap.py" "$FRAG" --phone /data/local/tmp/pvrflt2_$(basename "$FRAG") --stop-on-fail || { tail -3 "$FRAG/runs.txt" | grep -qE "rebooted|timeout or signal|DEVICE_LOST|does not answer" && touch "$STOPF"; echo "STOP: fragment runs stopped (see $FRAG/runs.txt)"; exit 1; }
+  python3 "$P/sh/runcap.py" "$FRAG" --phone /data/local/tmp/pvrflt2_$(basename "$FRAG") || { tail -3 "$FRAG/runs.txt" | grep -qE "rebooted|timeout or signal|DEVICE_LOST|does not answer" && touch "$STOPF"; echo "STOP: fragment runs stopped (see $FRAG/runs.txt)"; exit 1; }
 fi

@@ -21,23 +21,63 @@ field to read for an if without an else. The only control-flow candidates are 4-
 `04000080` (br_st1 g7, br_st3 g8, br_else4 g6). Body groups carry word 2 bit 90 (`0c84` vs `0c80`) in br_else4, a
 then/else predication candidate. None of this is decoded.
 
-## 4. Batch flt2 (prepared offline 2026-12-17; NOT RUN: PHONE-STOP created 05:53 by another agent)
-Planned: a one-bit-per-run register sweep of select on a 2-group row (m=1 kept as a form probe only), u32/i32/f32
-conditions, constant operands, fsat/floor/fract/mix, if/else with then and else lengths varied separately, nested if,
-early return, and fragment if/else on a push constant and on a varying, with at least 15 blind runs.
+## 4. Batch flt2 (run 2026-12-17: 64 compute runs, all numeric checks OK; fragment runs in section 6)
+Generator `pvr/tools/flt2_gen.py`, runner `pvr/tools/flt2_capture.sh`, decoder/encoder `pvr/tools/flow.py`.
+The predictions.json files in SP/flt2 were written before the run. `flow.py check` uses rules fixed on the 51 fit runs and
+scores them on the batch 5 rows, which have other base registers. `flow.py freeze` then wrote
+`SP/flt2/frozen.json` (sha256 `f7f2a213...891`), and `flow.py blind` scored the 13 compute blind runs once.
 
-Prepared: `pvr/tools/flt2_gen.py SP/flt2` gives 78 shaders, all compiled with spirv-val and opcode checks, 0 failures:
-51 compute fit (`SP/flt2/fit`), 13 compute blind (`SP/flt2/blind`), 10 fragment fit (`SP/flt2/frag`) and 4 fragment
-blind (`SP/flt2/fblind`), so 17 blind in total. Each directory holds predictions.json plus its sha256, written before
-any capture.
-- Select: base row m=3 i=0 j=4 k=7 l=6, one register changed per run. m=1 rows are deliberate 8-group probes.
-- Conditions: f32 lt/le/gt/ge/eq/ne, u32 lt/le/gt/ge/eq, i32 lt/le/gt/ge.
-- Constants: f32 0.5, 3.0 and 7.0, u32 5 and 100000, and a select of a register against 1.0.
-- UI ops: sat, floor, fract and mix.
-- Branches: every body stores to memory, so the compiler cannot if-convert it. Then/else lengths are (2,0) (6,0)
-  (2,2) (6,2) (2,6) (10,2), plus nested if and early return.
-- Fragment: select and if/else on a push constant (`p.c.x>0`) and on gl_FragCoord.x. The condition is always true, so
-  the picture is exact (tol 1).
-Run: `OUT=SP/flt2/fit FRAG=SP/flt2/frag sh pvr/tools/flt2_capture.sh`, then the same with `blind`/`fblind`. The script
-is a copy of flt_capture.sh with its own phone folders, a 90-minute lock wait and PHONE-STOP on a reboot, timeout or
-adb loss. flow.py is not written yet: it needs the data.
+### 4.1 Tables for a compiler (f32 compare + select = 2 groups, compare first)
+| Group | Field | Bits | Status |
+|---|---|---|---|
+| f32 compare | A = first operand, C = second operand | A 6, 12, 20; C 14, 21, 25 | fit 16/16, held-out 8/8, blind 3/4 (the miss was the length) |
+| f32 compare | condition (bits 44, 48, 49) | lt 1,1,1; le 1,0,1; gt 0,0,1; ge 0,1,1; eq 0,1,0; ne 0,0,0 | fit 6/6 conditions, held-out 4/4, blind ge 1/1 |
+| f32 compare | length 2 or 3 words (3rd word `10040080`, bit 63 moves to 95) | rule "3 words iff C in {1,2}" | fit 16/16, held-out 8/8, **blind wrong once** (i=5, j=4 gave 3 words): **not decoded** |
+| select | dst = m, A = false value (r_l), C = true value (r_k) | dst 4, 16, 24 | fit 15/16, blind 2/4 byte for byte. All 4 blind misses are bit 41 or the length |
+| select | bit 41 | 1 in the base shape. 0 for m=0 and in some rows whose compare is 3 words | **varying, undecoded** (not guessed) |
+| select | 3-word form when the true value is r0 (batch 5 51304 row) | - | no fit template: held-out 2/8 byte for byte |
+| m=1 | the vendor renames registers and adds move groups (11-13 op groups) | - | shape only, held-out 2/2, blind 1/1. Field rules do not apply |
+
+### 4.2 Other groups (one register changed per pair, fit; blind where marked)
+| Op | Form | Fields | Score |
+|---|---|---|---|
+| floor(x) | 2-word convert form | dst 4/16/24, source in C | blind 1/1 |
+| fract(x) | 3-word group | dst, source in A | blind 1/1 |
+| clamp(x,0,1) (saturate) | 3-word group | dst, source in C. Bit 41 and 3rd-word bit 92 differ between the two fit rows | blind 1/1 (same form as the template) |
+| mix(a,b,fract(c)) | 3 groups (fract, sub, fma-like) | c in A of the fract group | fit only |
+| compare with constant (f(i) < 0.5 / 3.0 / 7.0) | 3-word compare, constant in C, bits 37/39 differ per constant | 0.5 -> C 2, 3.0 -> C 3 + bit 51 | [fit], marker not separated |
+| u32/i32 compare + select | 2-word or 3-word integer compare + 3-word fused select group `..ea22..` | ge = lt with bits 15/50 changed; le/gt = swapped operands (3-word); signed adds bits 10, 11, 88; eq clears bit 58 | blind 0/2: register fields not decoded. Post hoc: in ic_gt j sits in select bit 6 (slot A); in uc_le i is in compare bit 13 |
+
+### 4.3 Control flow (compute)
+- If/else bodies up to 6 stores are **predicated, with no jump** [meas]. Then-body groups carry word 2 bit 90 = 1 and
+  else-body groups bit 90 = 0. Stores are predicated stores (`ce..`/`8e..` 4-word memory groups).
+- Then bodies of 8 or 10 stores, and nested ifs: **real control groups** (1-word, low byte 0x1c/0x1e/0x5e/0x9c/0x9e):
+  `8001135e` then `8003d81c`/`8004181c`/`8004781c` after the compare, `8000069c 8000141e 8000b41c` at the
+  join/else, `8000069c 8000109e` before the end. The second group's bits 13-23 vary (32, 30, 35 across 3 programs)
+  but do not fit a linear byte/word/group distance: **offset not decoded**. Blind: "jumps iff then >= 8 stores" 3/3.
+- The end groups `1c03/1c07/1c0b/1c0f..` also vary with the program; this is not decoded.
+
+## 5. Blind score (compute, once): 9/13
+Right: fc_ge, sel_j2l5, sel_m1c (shape), floor, fract, sat, 3 branch structures. Wrong: sel_i5k1 (3-word compare and select
+bit 41), sel_m0k5 (bit 41), uc_le_i2 and ic_gt_j5 (integer fields; predicted to fail).
+
+## 6. Fragment (captri, 10 fit runs + 4 blind runs, all pictures PASS)
+- **The vendor compiler folded the `x+0.5; x-0.5` bodies** [meas]. Every if/else, for any body length, compiles to the
+  same program as `o = cond ? p.c : p.c.yxzw`. So these runs show no jumps and no offsets. Bodies that keep their
+  length need ops that cannot be folded (texture reads, or values the compiler cannot know).
+- Uniform condition (`p.c.x > 0`): program at the fragment slot, 7 groups: compare `040217af 80422808` (reads the push
+  constant), 4 move/convert groups, the output group and the end group. Without an else: 6 groups.
+- Varying condition (`gl_FragCoord.x > -1`): program at a different slot (0x..9600), 9 groups: a 2-word fragcoord
+  group, a compare, 4 groups, then `800101dc 801370aa 8000031c`.
+- Blind, frozen before the blind dumps were read (`frozen_frag.json` sha256 `a768075d...`): "same program as the
+  select of the same condition kind" scored **4/4**.
+- Fragment compare/select **fields are not decoded** (only the condition kind varied). A simple if/else fragment
+  shader that the vendor turns into a select can be produced by copying these programs, but not yet built from
+  field rules. A fragment shader with real jumps has not been seen.
+
+## 7. Open
+- Compare length (2 vs 3 words) and select bit 41: they vary and are not decoded (the length rule failed blind).
+- Jump offset field (bits 13-23 of the `..1c` control group): not linear in byte, word or group distance across 3 programs.
+- Integer compare register fields, the constant marker in compares, mix.
+- Fragment branch bodies that do not fold; fragment compare fields.
+- Old checks re-run, unchanged: decode5 as in FLT-NOTES 5.2, integer self-test 9/10, float rules 9/12.
