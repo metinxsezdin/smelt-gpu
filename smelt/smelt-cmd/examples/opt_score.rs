@@ -49,10 +49,10 @@ fn score(path: &Path) -> Result<(usize, usize, String, Vec<String>), String> {
     // FROMPARAMS: the fragment program from its parameters alone (draws::frag_job), not the captured DMA list
     let prog = if std::env::var("FROMPARAMS").is_ok() {
         let fl = &fr.as_ref().ok_or("no fragment block")?.0;
-        let litv = fl.iter().find(|x| x.2 >= consts + 0x100 && x.2 < st).map(|x| rd(x.2, x.1 as usize)).ok_or("no literal DMA")??;
+        let litv = match fl.iter().find(|x| x.2 >= consts + 0x100 && x.2 < st) { Some(x) => rd(x.2, x.1 as usize)?, None => vec![] };
         let ub = fl.iter().find(|x| x.2 >> 16 != consts >> 16 && x.2 != 0x80_0002_0c00).ok_or("no uniform DMA")?;
         let shl = sl.iter().find(|x| x.2 >= consts + 0x100).map(|x| rd(x.2, x.1 as usize)).ok_or("no shared literals")??;
-        frag_job(&FragJob { lits: litv, ubo: (ub.2 & !0xff, (0..ub.1).map(|i| (ub.2 & 0xff) as u32 + 4 * i).collect()), desc: 0x80_0002_0c00, desc_ao: fl.iter().find(|x| x.2 == 0x80_0002_0c00).ok_or("no descriptor DMA")?.0, shared_lits: shl, vs_outputs })?
+        frag_job(&FragJob { lits: litv, ubo: (ub.2 & !0xff, (0..ub.1).map(|i| (ub.2 & 0xff) as u32 + 4 * i).collect()), desc: 0x80_0002_0c00, desc_ao: fl.iter().find(|x| x.2 == 0x80_0002_0c00).ok_or("no descriptor DMA")?.0, shared_lits: shl, vs_outputs, doutu: fr.as_ref().is_some_and(|f| f.1.is_some()) })?
     } else {
         prog_cap
     };

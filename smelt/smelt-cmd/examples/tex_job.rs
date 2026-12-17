@@ -59,6 +59,7 @@ fn main() -> Result<(), String> {
             desc_ao,
             shared_lits: rd(shl.2, shl.1 as usize).unwrap(),
             vs_outputs: pl.prog.vs_outputs,
+            doutu: true,
         },
         ubo_words: rd(ubo_va, 16).ok_or("ubo")?,
         texels: smelt_cmd::texjob::own_texels(),

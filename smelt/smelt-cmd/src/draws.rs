@@ -356,6 +356,9 @@ pub struct FragJob {
     pub desc_ao: u32,
     /// The pipeline's shared-program literal words (captures: 6 words, 0x55555556 ...).
     pub shared_lits: Vec<u32>,
+    /// A per-draw USC program started by the fragment block's DOUTU (tap/blur forms); false: the per-pixel program
+    /// runs from the 0xed entry and the block has no DOUTU (fin_rgb / fin_a, N = 0) [meas].
+    pub doutu: bool,
     pub vs_outputs: u32,
 }
 
@@ -367,26 +370,34 @@ pub const FRAG_JOB_MAX_UBO: usize = 7;
 /// that are not a multiple of 3 up to 27, uniform words that are not 1..=7 contiguous words (offsets 0 and 8 seen).
 pub fn frag_job(j: &FragJob) -> Result<DrawProg, String> {
     let n = j.lits.len();
-    if n == 0 || n % 3 != 0 || n > FRAG_JOB_MAX_LITS {
-        return Err(format!("refused: {n} literal words (proven: multiples of 3 up to {FRAG_JOB_MAX_LITS}; chaind13's 26-word form has another layout)"));
+    if n % 3 != 0 || n > FRAG_JOB_MAX_LITS || (n == 0) == j.doutu {
+        return Err(format!("refused: {n} literal words (proven: multiples of 3 up to {FRAG_JOB_MAX_LITS} with a DOUTU, 0 without (fin); chaind13's 26-word form has another layout)"));
     }
     let (va, offs) = &j.ubo;
     if offs.is_empty() || offs.len() > FRAG_JOB_MAX_UBO || offs[0] % 4 != 0 || offs.iter().enumerate().any(|(i, &o)| o != offs[0] + 4 * i as u32) {
         return Err(format!("refused: uniform words at {offs:?} (proven: 1..={FRAG_JOB_MAX_UBO} contiguous words; split ones need a DMA each, unmeasured)"));
     }
+    if n == 0 && (j.desc_ao != 0 || offs.len() != 2) {
+        return Err(format!("refused: fin form (no literals, no DOUTU) with descriptor at sh {} and {} uniform words: the program reads bias at sh 7 and h at sh 8 (A = 8) only as fin placed them (descriptor sh 0, 2 words at sh 7)", j.desc_ao, offs.len()));
+    }
     let m = offs.len() as u32;
     let d = j.desc_ao;
     let u = d + 7;
     let l = u + m + 2;
+    let mut frag = vec![Dma { src: Src::Va(va + offs[0] as u64), dst: u, words: m }];
+    let mut lits = vec![];
+    if n > 0 {
+        frag.push(Dma { src: Src::Lit(0), dst: l, words: n as u32 });
+        lits.push(j.lits.clone());
+    }
+    frag.push(Dma { src: Src::Va(j.desc), dst: d, words: 7 });
+    let sl = lits.len();
+    lits.push(j.shared_lits.clone());
     Ok(DrawProg {
-        lits: vec![j.lits.clone(), j.shared_lits.clone()],
-        frag: vec![
-            Dma { src: Src::Va(va + offs[0] as u64), dst: u, words: m },
-            Dma { src: Src::Lit(0), dst: l, words: n as u32 },
-            Dma { src: Src::Va(j.desc), dst: d, words: 7 },
-        ],
-        frag_doutu: true,
-        shared: Some(vec![Dma { src: Src::Push(0), dst: 1, words: 7 }, Dma { src: Src::Lit(1), dst: 0xa, words: j.shared_lits.len() as u32 }]),
+        lits,
+        frag,
+        frag_doutu: j.doutu,
+        shared: Some(vec![Dma { src: Src::Push(0), dst: 1, words: 7 }, Dma { src: Src::Lit(sl), dst: 0xa, words: j.shared_lits.len() as u32 }]),
         vs_outputs: j.vs_outputs,
     })
 }
@@ -754,10 +765,16 @@ mod tests {
 
     #[test]
     fn frag_job_rules() {
-        let j = |n: usize, offs: Vec<u32>, ao: u32| frag_job(&FragJob { lits: vec![0; n], ubo: (0x80_0037_2000, offs), desc: 0x80_0002_0c00, desc_ao: ao, shared_lits: vec![0; 6], vs_outputs: 4 });
+        let j = |n: usize, offs: Vec<u32>, ao: u32| frag_job(&FragJob { lits: vec![0; n], ubo: (0x80_0037_2000, offs), desc: 0x80_0002_0c00, desc_ao: ao, shared_lits: vec![0; 6], vs_outputs: 4, doutu: n > 0 });
         // blurBL: 27 literals to ao 0x28, 7 uniform words from offset 8 to ao 0x1f, descriptor 7 words to ao 0x18
         let p = j(27, (0..7).map(|i| 8 + 4 * i).collect(), 0x18).unwrap();
         assert_eq!(p.frag, vec![Dma { src: Src::Va(0x80_0037_2008), dst: 0x1f, words: 7 }, Dma { src: Src::Lit(0), dst: 0x28, words: 27 }, Dma { src: Src::Va(0x80_0002_0c00), dst: 0x18, words: 7 }]);
+        // fin: no literals, no DOUTU, bias + h to sh 7/8, descriptor to sh 0; elsewhere refused
+        let f = |ao: u32, offs: Vec<u32>| frag_job(&FragJob { lits: vec![], ubo: (0x80_0037_2000, offs), desc: 0x80_0002_0c00, desc_ao: ao, shared_lits: vec![0; 6], vs_outputs: 8, doutu: false });
+        let p = f(0, vec![0, 4]).unwrap();
+        assert_eq!(p.frag, vec![Dma { src: Src::Va(0x80_0037_2000), dst: 7, words: 2 }, Dma { src: Src::Va(0x80_0002_0c00), dst: 0, words: 7 }]);
+        assert!(f(2, vec![0, 4]).unwrap_err().contains("fin form"));
+        assert!(f(0, vec![0, 4, 8]).unwrap_err().contains("fin form"));
         assert!(j(39, vec![0, 4, 8], 2).unwrap_err().starts_with("refused"));
         assert!(j(26, vec![0, 4, 8], 2).unwrap_err().starts_with("refused"));
         assert!(j(3, vec![0, 8], 2).unwrap_err().starts_with("refused"));
