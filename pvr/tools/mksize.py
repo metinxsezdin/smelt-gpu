@@ -41,10 +41,19 @@ HELD_LINEAR = {(100, 36)}
 # 0x80000400 | (0x40 >> log2(Wp*Hp/1024)) (0 from 16 units on); +c the rule below. Optimal/FBC keeps USC_TILES.
 # Linear USC +0/+8 by EXACT size [meas s08 s13 cap12 cap16 fit+blind]; +8 is not a function of the padded size.
 USC_LINEAR_08 = {(32, 32): (0x0000019c, 0x6520019c), (100, 36): (0x0000019c, 0x6520019c), (64, 64): (0x0000019c, 0x6520019c), (128, 128): (0x4000019c, 0x6520019c), (256, 32): (0x0000019c, 0x6520019c), (32, 256): (0x0000019c, 0x6520019c), (96, 48): (0x0000019c, 0x6520019c), (64, 32): (0x0000019c, 0x6520019c), (1080, 2410): (0x0800019c, 0x44e0019c), (200, 120): (0x2000019c, 0x0128019c), (48, 80): (0x0000019c, 0x6520019c), (1024, 1024): (0x0080019c, 0x25a0019c), (1024, 512): (0x0100019c, 0x24a0019c), (160, 32): (0x0000019c, 0x6520019c), (192, 32): (0x0000019c, 0x6520019c), (2048, 2048): (0x0010019c, 0x2530019c), (2048, 1024): (0x0040019c, 0x2560019c), (224, 32): (0x0000019c, 0x6520019c), (256, 256): (0x0400019c, 0x2128019c), (32, 192): (0x0000019c, 0x6520019c), (512, 512): (0x0020019c, 0x2480019c), (512, 256): (0x0008019c, 0x2528019c), (720, 1280): (0x0040019c, 0x6588019c), (1024, 768): (0x0080019c, 0x2580019c), (1080, 1920): (0x0010019c, 0x4560019c), (1440, 3120): (0x0800019c, 0x4098019c), (2400, 1080): (0x0800019c, 0x44e0019c), (300, 300): (0x0020019c, 0x0528019c), (640, 480): (0x0100019c, 0x4088019c)}
+C84 = struct.unpack('<f', struct.pack('<I', 0x3dbb67b2))[0]
 K84, K84_FIT = 10.92820011, 10.928199958801269   # 3D +0x84/+0x88 = f32(K * n) [fit]; K84_FIT without s13
 
 
 def page(n): return (n + 0xfff) & ~0xfff
+def fbc_units(W, H):
+    """FBC entry 0 = (image VA >> 8) + this [fit: 1 up to 64 KiB padded (s01-s05, capsz 104x32 280x12); exact powers
+    of two padded >> 16 (s06 256x256 only); otherwise the FBC header in 256-byte units, page(padded / 256) >> 8
+    (capsz 164x164 174x174 512x224 200x440 202x442 780x1740 832x1792, cap21 1080x2410)]."""
+    P = p2(W) * p2(H) * 4
+    if P <= 0x10000: return 1
+    if (W, H) == (p2(W), p2(H)): return P >> 16
+    return page(P // 256) >> 8
 # Address bit -> word bit. High half (+0, +8): bits 16..25; low byte (+4, +c): bits 12..15.
 SCAT_HI = {16: 14, 17: 13, 18: 10, 19: 3, 20: 5, 21: 8, 22: 7, 23: 6, 24: 4, 25: 11}
 SCAT_LO = {12: 6, 13: 5, 14: 4, 15: 3}
@@ -69,7 +78,7 @@ def layout(W, H, linear, fbc=True, fitonly=False):
     a = {'image': IMAGE}
     # FBC header page(padded / 256) [fit: one page up to 1024x1024 padded; 0x20000 at 2048x4096, cap21 single_opt_1080x2410]
     a['spm'] = IMAGE + (page(W * 4 * H) if linear else page(Wp * Hp * 4) + (page(Wp * Hp * 4 // 256) if fbc else 0))
-    a['vert'] = a['spm'] + page(Wp * Hp * 4)
+    a['vert'] = a['spm'] + page(Wp * max(Hp, 32) * 4)   # SPM buffer: height at least 32 [fit capsz 280x12, 74x6, 76x8]
     a['rb'] = a['vert'] + 0x1000
     a['const'] = a['rb'] + page(W * H * 4 + 1)
     # 256x256 (64 tiles): one more 0x1000 vendor allocation (flags 0x80000333, unreferenced, not dumped) lies between
@@ -161,7 +170,10 @@ def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, 
     for o, n in ((0x74, W8), (0x7c, W8), (0x78, H8), (0x80, H8)):
         d[o // 4] = f32(fl(d[o // 4]) * BASE / n)       # k/n [meas, bit exact on all runs]
     k = K84_FIT if fitonly else K84
-    d[0x84 // 4] = f32(k * W8); d[0x88 // 4] = f32(k * H8)
+    # [fit 2026-12-17: 17 distinct n in all captures incl. capsz 174x174] f32(n / C), C = f32 0x3dbb67b2 (0.0915064);
+    # the old f32(K * n) was one ulp off at n = 176. fitonly keeps the old multiply for the held-out score.
+    if fitonly: d[0x84 // 4] = f32(k * W8); d[0x88 // 4] = f32(k * H8)
+    else: d[0x84 // 4] = f32(W8 / C84); d[0x88 // 4] = f32(H8 / C84)
     # 3D +0xf8/+0xfc as one 64-bit word [meas]: bits 24-27 clog2(W), 29-32 clog2(H) (0 for linear); bit 22 twiddled
     # (clear for linear); bit 3 FBC on (clear for linear, storage, mutable); rgba8 bit 17, bgra8 bit 11.
     q = d[0xf8 // 4] | d[0xfc // 4] << 32
@@ -216,7 +228,7 @@ def generate(cmd, B, W, H, linear=False, bgra=False, fitonly=False, warn=print, 
         else:
             # (VA >> 8) + padded size in 64 KiB units, at least 1 [fit: 1 up to 128x128, 4 at 256x256 (s06),
             # 0x200 at 2048x4096 padded (cap21 single_opt_1080x2410)]
-            fbc[3][0] = (IMAGE >> 8 & 0xffffffff) + max(1, p2(W) * p2(H) * 4 >> 16)
+            fbc[3][0] = (IMAGE >> 8 & 0xffffffff) + fbc_units(W, H)
             if bgra: fbc[3][1] &= ~(1 << 18)
     return cmd, B
 

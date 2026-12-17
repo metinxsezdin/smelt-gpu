@@ -192,8 +192,15 @@ pub fn d3(d: &Desc) -> Block {
     b.set(0x7c, inv(SCALE_INV_B_AT_32, w8), Measured, "sqrt3 / W8");
     b.set(0x80, inv(SCALE_INV_B_AT_32, h8), Measured, "sqrt3 / H8");
     let k = if d.fit_only { K84_FIT_ONLY } else { K84 };
-    b.set(0x84, f64f(k * w8 as f64), Fit, "K * W8");
-    b.set(0x88, f64f(k * h8 as f64), Fit, "K * H8");
+    if d.fit_only {
+        b.set(0x84, f64f(k * w8 as f64), Fit, "K * W8");
+        b.set(0x88, f64f(k * h8 as f64), Fit, "K * H8");
+    } else {
+        // f32(n / C), C = f32 0x3dbb67b2 [fit: 17 distinct n, capsz 174x174 included; f32(K * n) was 1 ulp off at 176].
+        let c = f32::from_bits(0x3dbb_67b2);
+        b.set(0x84, (w8 as f32 / c).to_bits(), Fit, "W8 / C");
+        b.set(0x88, (h8 as f32 / c).to_bits(), Fit, "H8 / C");
+    }
     b.set64(0x90, l.ta_ctrl, Measured, "GPU-only page 0x8000122000 + 0x100 (= TA +0x10)");
     b.set64(0x98, l.geom_a, Measured, "GPU-only address A (= TA +0x48)");
     b.set64(0xa0, l.geom_b, Measured, "GPU-only address B (= TA +0x50)");

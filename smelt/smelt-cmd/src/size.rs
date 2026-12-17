@@ -87,11 +87,19 @@ pub fn fbc_header(w: u32, h: u32) -> u64 {
     page(wp as u64 * hp as u64 * 4 / 256)
 }
 
-/// What FBC entry 0 adds to (image VA >> 8): the padded size in 64 KiB units, at least 1 [fit: 1 up to 128x128,
-/// 4 at 256x256 (s06), 0x200 at 2048x4096 (cap21)].
+/// What FBC entry 0 adds to (image VA >> 8) [fit]: 1 up to 64 KiB padded (s01-s05, capsz 104x32, 280x12); exact
+/// powers of two: padded >> 16 (s06 256x256 only); otherwise the FBC header in 256-byte units, page(padded / 256)
+/// >> 8 (capsz 164x164, 174x174, 512x224, 200x440, 202x442, 780x1740, 832x1792; cap21 1080x2410).
 pub fn fbc_units(w: u32, h: u32) -> u32 {
     let (wp, hp) = padded(w, h);
-    ((wp as u64 * hp as u64 * 4) >> 16).max(1) as u32
+    let p = wp as u64 * hp as u64 * 4;
+    if p <= 0x10000 {
+        1
+    } else if (w, h) == (wp, hp) {
+        (p >> 16) as u32
+    } else {
+        (page(p / 256) >> 8) as u32
+    }
 }
 
 /// Rule for linear USC +0 and +8 (the USC store to the SPM buffer): +0 = scatter(SPM size page(Wp * Hp * 4)),

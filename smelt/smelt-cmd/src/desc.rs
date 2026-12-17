@@ -159,7 +159,8 @@ impl Layout {
         let image_size = if t.linear() { page(t.row_pitch() * h) } else { padded + crate::size::fbc_header(t.width, t.height) };
         let image = 0x80_0036_f000;
         let spm = image + image_size;
-        let vertex = spm + padded; // the SPM buffer keeps the padded size, even for linear (s13)
+        // The SPM buffer keeps the padded size with a height of at least 32 [fit capsz 280x12, 74x6, 76x8].
+        let vertex = spm + page(wp as u64 * (hp as u64).max(32) * 4); // the SPM buffer keeps the padded size, even for linear (s13)
         let readback = vertex + 0x1000;
         let readback_size = page(w * h * 4 + 1);
         let consts = readback + readback_size;
