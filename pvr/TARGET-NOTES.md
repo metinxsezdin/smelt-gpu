@@ -349,3 +349,12 @@ place for size rules (pass end-of-tile words by tile count, cap19, belong there 
   - Heights 12 and below (280x12, 74x6, 76x8, linear 74x6): the TDM stream and the readback/VDM words move by pages
     or 0xc000 lines and the TA +0x84 / 3D +0x68.. size words differ: a minimum render size not modelled.
   - 174x174: 3D +0x84/+0x88 one ulp off (the K84 constant). 
+- Rules after capsz [fit: cap2, cap12, cap16, cap21, capsz 13/15], frozen in 27936a7: FBC entry 0 = (image>>8) +
+  units (1 when padded <= 64 KiB; padded>>16 when both sides are powers of two; else page(padded/256)>>8);
+  3D +0x84/+0x88 = f32(n / C), C = f32 bits 0x3dbb67b2 (17/17 values incl. 174x174); SPM buffer height max(Hp, 32).
+  Still unexplained: optimal 74x6 and 76x8 (exact W-1/H-1 size words, no FBC header at 74x6).
+- capsz2 blind batch 2 (19:02, 18 optimal iOS sizes by draw count, all pictures PASS), scored once against 27936a7:
+  15 of 18 fully right (312320/312320 words each): 390x102, 352x352, 190x298, 704x352, 224x336, 354x786, 198x438,
+  194x194, 224x112, 192x224, 416x160, 192x192, 478x243, 524x28, 512x512 (pow2 FBC branch); accepted
+  (size::OPTIMAL_CAPTURED, ade6ff9). Refused: 92x20, 72x44, 74x44, one word each: FBC entry 0 wants +0x10, the rule
+  gave +1 for padded <= 64 KiB (164x164-class sizes also want +0x10: the small-size branch is wrong).
