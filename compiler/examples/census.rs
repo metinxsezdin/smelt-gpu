@@ -83,12 +83,6 @@ fn run(
         // local inspection only (stderr): the sample-sum shape of a recorded shader is never stored
         eprintln!("{:?}", smelt_shaderc::isel::sample_sum(&f));
     }
-    if f.stage == Stage::Fragment {
-        // the single-sample shapes in the constant-block layout (fin_a / fin_rgb programs + smelt-cmd ConstBlock)
-        if let Some(Ok(_)) = smelt_shaderc::isel::single_sample_program(&f) {
-            return Ok(st);
-        }
-    }
     if std::env::var("CENSUS_SFORM").is_ok() {
         if let Some(r) = smelt_shaderc::isel::single_sample(&f) {
             eprintln!(

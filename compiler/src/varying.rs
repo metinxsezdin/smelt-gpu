@@ -336,6 +336,9 @@ pub struct PixelProgram {
     pub doutu_hi: u32,
     pub state: State,
     pub uniform: Option<UniformDma>,
+    /// Per-draw constant block the command side builds at commit (smelt-cmd draws::ConstBlock), in place of `uniform`;
+    /// empty for programs without one. Only the single-sample programs (isel::single_sample_program) use it.
+    pub block: Vec<crate::isel::BlockWord>,
 }
 
 pub(crate) fn put(w: &mut [u32], bits: &[usize], v: u32, what: &str) -> Result<(), Error> {
@@ -378,7 +381,21 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         .iter()
         .any(|i| matches!(i.op, crate::ir::Op::Sample { .. }))
     {
-        return Err(unsup(SAMPLE_REFUSAL));
+        // the fin_a / fin_rgb shapes with their constant block; every other sample stays refused
+        return match crate::isel::single_sample_program(f) {
+            Some(r) => {
+                let (words, block) = r?;
+                Ok(PixelProgram {
+                    words,
+                    // [guess: the multiply form's 4; check against the fin PDS before an own run]
+                    doutu_hi: DOUTU_HI_MUL,
+                    state: describe(f)?,
+                    uniform: None,
+                    block,
+                })
+            }
+            None => Err(unsup(SAMPLE_REFUSAL)),
+        };
     }
     let mut out = [None; 4];
     for inst in &f.insts {
@@ -538,6 +555,7 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         doutu_hi,
         state,
         uniform,
+        block: vec![],
     })
 }
 
