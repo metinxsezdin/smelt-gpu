@@ -391,6 +391,79 @@ pub fn frag_job(j: &FragJob) -> Result<DrawProg, String> {
     })
 }
 
+/// One word of a per-draw constant block (a48954cef083cbd35's ConstBlock): a 32-bit float, or a half widened to a
+/// float, read from the buffer bound at fragment `binding`, `byte` bytes in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstSrc {
+    F32 { binding: u32, byte: u32 },
+    HalfToF32 { binding: u32, byte: u32 },
+}
+
+/// The compiler's description of the block: one entry per 32-bit word, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ConstBlock {
+    pub words: Vec<ConstSrc>,
+}
+
+/// A buffer bound at a fragment index for one draw, as the commit sees it.
+pub struct BoundBuf<'a> {
+    pub bytes: &'a [u8],
+    /// The GPU may write this buffer (compute / blit destination, render target, or a shader store through a writable
+    /// argument): its contents at commit are not what the GPU would read.
+    pub gpu_writable: bool,
+}
+
+/// IEEE half -> float, exact (every half is a float): zeros, subnormals (renormalised), infinities, NaNs (payload
+/// kept in the top mantissa bits).
+pub fn half_to_f32(h: u16) -> u32 {
+    let s = (h as u32 & 0x8000) << 16;
+    let e = (h >> 10) as u32 & 0x1f;
+    let m = h as u32 & 0x3ff;
+    match (e, m) {
+        (0, 0) => s,
+        (0, _) => {
+            // subnormal: m * 2^-24; shift the leading 1 to bit 10
+            let k = m.leading_zeros() - 21; // bits to shift so bit 10 is set
+            let m2 = (m << k) & 0x3ff;
+            s | (127 - 15 + 1 - k) << 23 | m2 << 13
+        }
+        (0x1f, _) => s | 0x7f80_0000 | m << 13,
+        _ => s | (e + 127 - 15) << 23 | m << 13,
+    }
+}
+
+/// Resolves the block at COMMIT time (never at encode) from the draw's bound fragment buffers: one fresh word list
+/// per draw, which the caller writes into a block the GPU is not reading (a per-draw allocation, not reused before
+/// that draw's fence) and points the uniform DMA at (FragJob.ubo = (block address, 0, 4, ..)). Refused by name: an
+/// unbound binding, a buffer the GPU may write, a misaligned offset (F32 4 bytes, half 2 bytes), an offset out of
+/// range, more words than one uniform DMA proven (FRAG_JOB_MAX_UBO).
+pub fn commit_const_block<'a>(b: &ConstBlock, bound: &dyn Fn(u32) -> Option<BoundBuf<'a>>) -> Result<Vec<u32>, String> {
+    if b.words.is_empty() || b.words.len() > FRAG_JOB_MAX_UBO {
+        return Err(format!("refused: constant block of {} words (proven 1..={FRAG_JOB_MAX_UBO})", b.words.len()));
+    }
+    let mut out = Vec::with_capacity(b.words.len());
+    for (i, w) in b.words.iter().enumerate() {
+        let (binding, byte, size) = match *w {
+            ConstSrc::F32 { binding, byte } => (binding, byte, 4usize),
+            ConstSrc::HalfToF32 { binding, byte } => (binding, byte, 2usize),
+        };
+        let buf = bound(binding).ok_or(format!("refused: word {i}: nothing bound at fragment buffer {binding}"))?;
+        if buf.gpu_writable {
+            return Err(format!("refused: word {i}: fragment buffer {binding} can be written by the GPU (a copy at commit is not what the GPU reads)"));
+        }
+        let at = byte as usize;
+        if at % size != 0 {
+            return Err(format!("refused: word {i}: offset {byte} in fragment buffer {binding} not {size}-byte aligned"));
+        }
+        let x = buf.bytes.get(at..at + size).ok_or(format!("refused: word {i}: bytes {byte}..{} outside fragment buffer {binding} ({} bytes)", at + size, buf.bytes.len()))?;
+        out.push(match size {
+            4 => u32::from_le_bytes([x[0], x[1], x[2], x[3]]),
+            _ => half_to_f32(u16::from_le_bytes([x[0], x[1]])),
+        });
+    }
+    Ok(out)
+}
+
 /// VDM vertex block header by vertex output count [meas table, mkvary.py]; None for counts not seen.
 pub fn vertex_header(outputs: u32) -> Option<u32> {
     match outputs {
@@ -643,6 +716,42 @@ pub fn layout_prog_opt(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn half_conversion() {
+        for (h, f) in [(0u16, 0.0f32), (0x8000, -0.0), (0x3c00, 1.0), (0xc000, -2.0), (0x3555, 0.333251953125), (0x7bff, 65504.0),
+            (0x0001, 5.960464477539063e-8), (0x03ff, 6.097555160522461e-5), (0x0400, 6.103515625e-5), (0x8001, -5.960464477539063e-8),
+            (0x0200, 3.0517578125e-5), (0x7c00, f32::INFINITY), (0xfc00, f32::NEG_INFINITY)] {
+            assert_eq!(half_to_f32(h), f.to_bits(), "{h:#06x}");
+        }
+        assert!(f32::from_bits(half_to_f32(0x7e00)).is_nan());
+        // every half: exact against an f64 reference for finite values
+        for h in 0..=0xffffu16 {
+            let (e, m) = ((h >> 10) & 0x1f, (h & 0x3ff) as f64);
+            if e == 0x1f { continue; }
+            let v = if e == 0 { m * 2f64.powi(-24) } else { (1.0 + m / 1024.0) * 2f64.powi(e as i32 - 15) };
+            let v = if h & 0x8000 != 0 { -v } else { v };
+            assert_eq!(f32::from_bits(half_to_f32(h)) as f64, v, "{h:#06x}");
+        }
+    }
+
+    #[test]
+    fn const_block_commit() {
+        let b2: Vec<u8> = 0.25f32.to_le_bytes().iter().copied().chain([0; 4]).collect();
+        let mut b1 = vec![0u8; 160];
+        b1[148..150].copy_from_slice(&0x39c1u16.to_le_bytes()); // half 0.71923828125
+        let blk = ConstBlock { words: vec![ConstSrc::F32 { binding: 2, byte: 0 }, ConstSrc::HalfToF32 { binding: 1, byte: 148 }] };
+        let bound = |i: u32| match i { 1 => Some(BoundBuf { bytes: &b1, gpu_writable: false }), 2 => Some(BoundBuf { bytes: &b2, gpu_writable: false }), _ => None };
+        assert_eq!(commit_const_block(&blk, &bound).unwrap(), vec![0.25f32.to_bits(), 0.71923828125f32.to_bits()]);
+        let e = |b: ConstBlock| commit_const_block(&b, &bound).unwrap_err();
+        assert!(e(ConstBlock { words: vec![ConstSrc::F32 { binding: 2, byte: 2 }] }).contains("aligned"));
+        assert!(e(ConstBlock { words: vec![ConstSrc::HalfToF32 { binding: 1, byte: 159 }] }).contains("aligned"));
+        assert!(e(ConstBlock { words: vec![ConstSrc::F32 { binding: 2, byte: 8 }] }).contains("outside"));
+        assert!(e(ConstBlock { words: vec![ConstSrc::F32 { binding: 3, byte: 0 }] }).contains("nothing bound"));
+        let w = |i: u32| (i == 2).then(|| BoundBuf { bytes: &b2, gpu_writable: true });
+        assert!(commit_const_block(&ConstBlock { words: vec![ConstSrc::F32 { binding: 2, byte: 0 }] }, &w).unwrap_err().contains("written by the GPU"));
+        assert!(e(ConstBlock { words: vec![ConstSrc::F32 { binding: 2, byte: 0 }; 8] }).contains("refused"));
+    }
+
     #[test]
     fn frag_job_rules() {
         let j = |n: usize, offs: Vec<u32>, ao: u32| frag_job(&FragJob { lits: vec![0; n], ubo: (0x80_0037_2000, offs), desc: 0x80_0002_0c00, desc_ao: ao, shared_lits: vec![0; 6], vs_outputs: 4 });

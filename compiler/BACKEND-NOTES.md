@@ -149,3 +149,13 @@ Everything else stays unfused and is refused when no form exists. t_unfused (x·
   k06/k07). Each step rounds once in f32, like the vendor chain. Fragment dot is refused by name: the order is not
   measured; the one sample, b22, starts at lane 1. Half dot is refused. Census: vertex air.dot 12,398 binds -> 0;
   those binds now stop at the vertex_id builtin (18.5 % first refusal).
+- Vertex id bit selects (mask route): select(((id [& 0xffff]) & K) ==/!= 0, t, f), K = 1 or 2, scalar f32, vertex
+  stage, select flags containing nnan + ninf + nsz, becomes fma(t, m, f * mbar). m/mbar come from a driver-supplied
+  float4 attribute at `lower::MASK_LOCATION` = 30 (`lower::vertex_mask(i)`: x/y = bit 0/1 of i clear, z/w = 1 - x/y),
+  fetched by the same index as any attribute (firstVertex + i, or index + vertexOffset; the pattern repeats every 4,
+  so the 16-bit wrap keeps it). The draw side must bind it with entries for every index the draw uses.
+  Exactness: the select's own nnan/ninf make an inf/NaN arm poison; nsz makes the zero sign insignificant, the only
+  difference left. Census flags: these selects and their users all carry fast (127) and fast_math_enable is set.
+  A shader that reads location 30 itself is refused by name. Test: lower::mask_tests (ids 0..7, 0xfffc..0x10003,
+  arms +-0, +-3e38). Census: the 9.3 % group now stops at "vertex ALU (general rule not decoded)"; the 9.1 % group at
+  "builtin instance_id". Compiles unchanged at 1.0 %.

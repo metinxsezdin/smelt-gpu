@@ -338,7 +338,7 @@ pub struct PixelProgram {
     pub uniform: Option<UniformDma>,
 }
 
-fn put(w: &mut [u32], bits: &[usize], v: u32, what: &str) -> Result<(), Error> {
+pub(crate) fn put(w: &mut [u32], bits: &[usize], v: u32, what: &str) -> Result<(), Error> {
     for (i, &b) in bits.iter().enumerate() {
         if v >> i & 1 == 1 {
             let x = w.get_mut(b / 32).ok_or_else(|| {

@@ -229,3 +229,9 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   - pc1_half (`v0 * 0.5`) and pc3_push (`v0.rgb * p.c.a`), both ALU results: end `f4b22c6a` with no 029c group. Failed prediction.
   - Rule, fitted after capbl2 with no held-out test yet: the word is decided by where the colour comes from: an ALU result sets bit 10, an iterator-only colour clears it and adds the 029c group. This is the same split as 80126c6a (ALU: blurBL) / 8012686a (iterator: HM1, bl3_nb), so it holds in both forms.
 - Table now: f402006a is "vendor word seen in N programs", allowed (source rule fitted after capbl2, no held-out test). ALU colour f4b22c6a (N=2: pc1, pc3); iterator colour f4b2286a (N=2: bl3_vary_pm, pc2), via `canonical_write(form, iterator=True)`. No own run yet for f402006a.
+
+### 11.y caprf scored (ran 20:38, 4/4 PASS, predict.txt sha256 63075ba6... unchanged)
+- "One c2 tile read in the 802088ac/802098ac family": hit, 4/4. rf2, rf3 and rf4 use 802088ac; rf1 uses 802099ac (an extra bit 8, the second destination bit).
+- "No unorm8 unpack pair": hit, 4/4.
+- "f32->f16 conversion or f32 ALU before abs/clamp": undecided. The group after the read (`..2b 00400808 80000c40`, 3 words) is not decoded; nothing in the words shows a separate conversion.
+- "c0 written through a store group, not a single-word 8002006a write": miss. Each program writes c0 with 80124c6a (rf3: 8012442a), and 80124c6a is form 8002006a with a new open-bit value (bit 11 clear). Then come further write words for c1/c2 (8008c22a 805762ea; rf3 8208422a 8017ea6a). 80124c6a is a vendor word in 3 programs (rf1, rf2, rf4); our table still emits 80126c6a.

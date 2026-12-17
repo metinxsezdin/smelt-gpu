@@ -74,6 +74,8 @@ enum LV {
 
 struct Cx<'a> {
     m: &'a Module,
+    /// The shader itself reads attribute location MASK_LOCATION (then the vertex mask cannot be added).
+    user_mask_loc: bool,
     f: Func,
     vals: HashMap<Value, LV>,
     consts: HashMap<ConstId, LV>,
@@ -579,6 +581,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         half_vals: Default::default(),
         locals: HashMap::new(),
         nalloca: 0,
+        user_mask_loc: false,
         vtys: HashMap::new(),
         tex_structs: Default::default(),
     };
@@ -611,6 +614,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     metal2vulkan_air::abi::AbiInt::Const(k) => k,
                     _ => return Err(unsup("vertex input location from a function constant")),
                 };
+                cx.user_mask_loc |= loc == MASK_LOCATION;
                 let ty = cx.our_ty(pty)?;
                 LV::Val(cx.f.push(
                     ty,
@@ -1003,9 +1007,18 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         let (a, b) = (cx.val(*a)?, cx.val(*b)?);
                         LV::Val(cx.f.push(ty, Op::Cmp(p, a, b)))
                     }
-                    InstKind::Select { c, t, f, .. } => {
+                    InstKind::Select { c, t, f, fmf } => {
                         let ty = cx.our_ty(inst.ty)?;
                         let (c, t, f) = (cx.val(*c)?, cx.val(*t)?, cx.val(*f)?);
+                        let fast = fmf.contains(air::FastMath::NNAN.union(air::FastMath::NINF).union(air::FastMath::NSZ));
+                        if fast && ty == Ty::scalar(Scalar::F32) && cx.f.stage == Stage::Vertex {
+                            if let Some((comp, bit_clear)) = id_bit_test(&cx.f, c) {
+                                if cx.user_mask_loc {
+                                    return Err(unsup("vertex id bit select: attribute location 30 (the vertex mask) is used by the shader"));
+                                }
+                                return Ok(Some(LV::Val(mask_select(&mut cx.f, comp, bit_clear, t, f))));
+                            }
+                        }
                         if cx.f.ty(c).lanes != 1 && cx.f.ty(c).lanes != ty.lanes {
                             return Err(Error::Invalid("select lanes".into()));
                         }
@@ -1698,6 +1711,123 @@ fn round_f16(b: u32) -> u32 {
         return f32::copysign(f32::INFINITY, x).to_bits();
     }
     r.to_bits()
+}
+
+/// Attribute location of the driver-supplied vertex mask (float4 per vertex, indexed like any attribute by the
+/// vertex index): x = ((i & 1) == 0 ? 1 : 0), y = ((i & 2) == 0 ? 1 : 0), z = 1 - x, w = 1 - y. A vertex function
+/// that reads it needs the draw side to bind that buffer (stride 16, entries for every index the draw uses).
+pub const MASK_LOCATION: u32 = 30;
+
+/// `c` = ((vertex_id [& 0xffff]) & K) ==/!= 0 with K = 1 or 2 -> (mask component of K, c is true when the bit is clear).
+fn id_bit_test(f: &Func, c: V) -> Option<(u8, bool)> {
+    let op = |v: V| &f.insts[v as usize].op;
+    let konst = |v: V| match op(v) {
+        Op::Const(l) if l.len() == 1 => l[0],
+        _ => None,
+    };
+    let (p, a, b) = match op(c) {
+        Op::Cmp(p @ (Cmp::IEq | Cmp::INe), a, b) => (*p, *a, *b),
+        _ => return None,
+    };
+    let x = match (konst(a), konst(b)) {
+        (None, Some(0)) => a,
+        (Some(0), None) => b,
+        _ => return None,
+    };
+    let and_k = |v: V| match op(v) {
+        Op::Bin(BinOp::And, y, z) => match (konst(*y), konst(*z)) {
+            (None, Some(k)) => Some((*y, k)),
+            (Some(k), None) => Some((*z, k)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (mut y, k) = and_k(x)?;
+    if let Some((z, 0xffff)) = and_k(y) {
+        y = z;
+    }
+    if !matches!(op(y), Op::Input { input: Input::Builtin(n), .. } if n == "vertex_id") {
+        return None;
+    }
+    let comp = match k {
+        1 => 0,
+        2 => 1,
+        _ => return None,
+    };
+    Some((comp, p == Cmp::IEq))
+}
+
+/// select(c, t, f) = t * m + f * (1 - m), m = 1 where c holds (from the vertex mask attribute). Only for a select
+/// with nnan, ninf and nsz: its own flags make an inf/NaN arm poison and the sign of a zero insignificant, so the
+/// product of the unchosen arm with 0 and the zero sign of the sum are allowed.
+fn mask_select(fun: &mut Func, comp: u8, bit_clear: bool, t: V, f: V) -> V {
+    let st = Ty::scalar(Scalar::F32);
+    let (mt, mf) = if bit_clear { (comp, comp + 2) } else { (comp + 2, comp) };
+    let attr = |fun: &mut Func, k: u8| {
+        fun.push(st, Op::Input { input: Input::VertexAttr { location: MASK_LOCATION }, comp: k })
+    };
+    let (m, n) = (attr(fun, mt), attr(fun, mf));
+    let fb = fun.push(st, Op::Bin(BinOp::FMul, f, n));
+    fun.push(st, Op::Fma(t, m, fb))
+}
+
+/// The vertex mask attribute for vertex index `i` (the id the fetch uses: firstVertex + i, or index + vertexOffset).
+pub fn vertex_mask(i: u32) -> [f32; 4] {
+    let x = if i & 1 == 0 { 1.0 } else { 0.0 };
+    let y = if i & 2 == 0 { 1.0 } else { 0.0 };
+    [x, y, 1.0 - x, 1.0 - y]
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::*;
+    use crate::interp;
+
+    // select((id [& 0xffff] & K) ==/!= 0, t, f) and its mask form agree for ids 0..7 and around 0xffff, with arms
+    // +-0, large finite and ordinary values (zero sign ignored: nsz).
+    #[test]
+    fn mask_select_equals_select() {
+        let arms = [0.0f32, -0.0, 3.0e38, -3.0e38, 1.5, -0.25];
+        for k in [1u32, 2] {
+            for (p, masked) in [(Cmp::IEq, false), (Cmp::INe, true)] {
+                for &a in &arms {
+                    for &b in &arms {
+                        let st = Ty::scalar(Scalar::F32);
+                        let it = Ty::scalar(Scalar::I32);
+                        let mut f = Func { name: "t".into(), stage: Stage::Vertex, insts: vec![] };
+                        let id = f.push(it, Op::Input { input: Input::Builtin("vertex_id".into()), comp: 0 });
+                        let mut x = id;
+                        if masked {
+                            let m = f.push(it, Op::Const(vec![Some(0xffff)]));
+                            x = f.push(it, Op::Bin(BinOp::And, id, m));
+                        }
+                        let kk = f.push(it, Op::Const(vec![Some(k)]));
+                        let z = f.push(it, Op::Const(vec![Some(0)]));
+                        let y = f.push(it, Op::Bin(BinOp::And, x, kk));
+                        let c = f.push(Ty::scalar(Scalar::Bool), Op::Cmp(p, y, z));
+                        let ta = f.push(st, Op::Const(vec![Some(a.to_bits())]));
+                        let tb = f.push(st, Op::Const(vec![Some(b.to_bits())]));
+                        let (comp, clear) = id_bit_test(&f, c).expect("pattern");
+                        let mut g = f.clone();
+                        let r1 = f.push(st, Op::Select(c, ta, tb));
+                        let r2 = mask_select(&mut g, comp, clear, ta, tb);
+                        for (fun, r) in [(&mut f, r1), (&mut g, r2)] {
+                            fun.push(Ty::NONE, Op::Output { output: Output::Varying { key: "v".into() }, comp: 0, val: r });
+                        }
+                        for i in (0u32..8).chain(0xfffc..0x10004) {
+                            let mut env = interp::Env::default();
+                            env.set(Input::Builtin("vertex_id".into()), &[i]);
+                            env.set(Input::VertexAttr { location: MASK_LOCATION }, &vertex_mask(i).map(f32::to_bits));
+                            let (u, v) = (interp::run(&f, &env, None).unwrap(), interp::run(&g, &env, None).unwrap());
+                            let (u, v) = (format!("{u:?}"), format!("{v:?}"));
+                            let norm = |s: &str| s.replace(&format!("{}", (-0.0f32).to_bits()), &format!("{}", 0u32));
+                            assert_eq!(norm(&u), norm(&v), "k {k} {p:?} a {a} b {b} id {i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Intrinsics lowered exactly or folded when their operands are function constants (INTR-NOTES): `any` / `all`

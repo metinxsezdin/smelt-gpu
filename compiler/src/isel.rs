@@ -730,7 +730,8 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
         }
         let form = crate::sample::Form {
             coord: crate::sample::Coord::Varying,
-            lod: crate::sample::Lod::Bias { slot: 1 },
+            // bias slot 13 with the bias and h uniforms loaded [meas fin_a, fin_rgb]; other layouts: not captured
+            lod: crate::sample::Lod::Bias { slot: 13 },
             use_: crate::sample::Use::MulUniform,
             textures: 1,
             offset: (0, 0),
@@ -746,19 +747,32 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
                 "single sample: consumer other than channel or channel x half uniform {outs:?}"
             )));
         }
-        if chans != 0xf {
+        // the two captured shapes only (fin_a, fin_rgb; phone PASS): the vendor emits the same full-rgba sample group
+        // for the alpha-only read, so the channel set does not reach the group [meas fin_a]
+        let h = match outs[0] {
+            SingleOut::MulHalf(_, b, o) => (b, o),
+            _ => (u32::MAX, 0),
+        };
+        let m = |c| SingleOut::MulHalf(c, h.0, h.1);
+        let a_shape = chans == 0x8 && outs == [m(3), m(3), m(3), SingleOut::Chan(3)];
+        let rgb_shape = chans == 0xf && outs == [m(0), m(1), m(2), SingleOut::Chan(3)];
+        if !(a_shape || rgb_shape) {
             return Err(unsup(format!(
-                "single sample of channels {chans:#x}: the channel bits of the sample group are not fields (SAMPLE-NOTES 3.1); \
-                 sample.rs encodes rgba only"
+                "single sample: channels {chans:#x}, outputs {outs:?}: only h*s.a x3, s.a (fin_a) and h*s.rgb, s.a \
+                 (fin_rgb) are captured"
             )));
         }
-        if !outs.iter().all(|o| matches!(o, SingleOut::MulHalf(..))) {
-            return Err(unsup(format!(
-                "single sample, rgb x half uniform with alpha unchanged {outs:?}: per-channel mixed consumer and the \
-                 half-uniform multiply groups not captured (vendor batch fin_a / fin_rgb)"
-            )));
-        }
-        Ok(s)
+        // fin_a / fin_rgb read h as a float from the same uniform block as the bias (one PDS DMA, bias slot 13); a half h
+        // needs a conversion group, and two buffers a second DMA that moves the slots: neither is captured
+        let bb = uniform_word(f, b).map(|x| x.0);
+        let _ = s;
+        Err(unsup(format!(
+            "single sample {}: h is a half uniform (binding {}, byte {}) and the bias is in binding {bb:?}: the captured \
+             shape has a float h in the bias's block; the 4 writer groups wait for their fields",
+            if a_shape { "h*s.a (fin_a shape)" } else { "h*s.rgb (fin_rgb shape)" },
+            h.0,
+            h.1
+        )))
     })())
 }
 
@@ -1414,4 +1428,121 @@ pub fn select_shell_kernel(f: &Func) -> Result<Vec<MachineOp>, Error> {
         }
     }
     Ok(ops)
+}
+
+// ---------------------------------------------------------------- single sample x uniform: the fin_rgb program
+
+/// Field bits of the fragment ALU groups (a0ad2b3c573c5d2e5, fin/fin2): A = first source (shared register),
+/// B = second source, C = move source, D = destination (D0 = channels 0/1, D1 = 2/3 as f16 halves).
+pub const FA: [usize; 7] = [6, 12, 20, 19, 29, 28, 46];
+pub const FB: [usize; 5] = [22, 32, 38, 40, 50];
+pub const FC: [usize; 6] = [14, 21, 25, 27, 37, 39];
+pub const FD: [usize; 3] = [4, 16, 24];
+/// Varying-iteration start with a varying coordinate (SAMPLE-NOTES 5.3) [meas cap23, fin].
+pub const SAMPLE_START: u32 = 0xa011_804c;
+/// The move of a sample channel into an output half: constant bits with C = D = 0 [seen fin_rgb, fin_a, f2_amv
+/// identically; meaning UNKNOWN].
+pub const MOVE_GROUP: [u32; 3] = [0x0482_8e03, 0x0040_0a08, 0x8000_0500];
+/// h's shared register in the fin layout (bias + h in one block) [meas fin_rgb; weight-register rule, blur C].
+pub const FIN_H_REG: u32 = 8;
+
+/// The per-pixel program of the fin_rgb shape (out = h * s.rgb, s.a; f32 h in the bias's block, one PDS DMA): start,
+/// sample group (sample::encode), the 3 multiply groups (varying::MUL_GROUP forms, A = h, B = channel), the alpha
+/// move, then `800101dc`, the write word of form 8002006a and the end. Everything else is refused by name.
+pub fn fin_rgb_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
+    let h = match s.outs[0] {
+        SingleOut::MulHalf(_, b, o) => (b, o),
+        _ => return Err(unsup("fin_rgb program: not the h*s.rgb, s.a shape")),
+    };
+    let m = |c| SingleOut::MulHalf(c, h.0, h.1);
+    if s.channels != 0xf || s.outs != [m(0), m(1), m(2), SingleOut::Chan(3)] {
+        return Err(unsup("fin_rgb program: not the h*s.rgb, s.a shape"));
+    }
+    let sg = crate::sample::encode(&s.form).map_err(unsup)?;
+    let mut w = vec![SAMPLE_START];
+    w.extend(sg.words);
+    for c in 0..3u32 {
+        let mut g = crate::varying::MUL_GROUP[c as usize].to_vec();
+        // MUL_GROUP 2 already carries D bit 4 (D1); clear it so D is set by field
+        g[0] &= !(1 << FD[0]);
+        crate::varying::put(&mut g, &FA, FIN_H_REG, "A (h register)")?;
+        crate::varying::put(&mut g, &FB, c, "B (sample channel)")?;
+        crate::varying::put(&mut g, &FD, c / 2, "D (output half)")?;
+        w.extend(g);
+    }
+    let mut g = MOVE_GROUP.to_vec();
+    crate::varying::put(&mut g, &FC, 3, "C (sample channel)")?;
+    crate::varying::put(&mut g, &FD, 1, "D (output half)")?;
+    w.extend(g);
+    w.extend([0x8001_01dc, write_word_allowed(0x8012_6c6a)?, 0x8000_031c]);
+    Ok(w)
+}
+
+#[cfg(test)]
+mod fin_tests {
+    use super::*;
+    const SP: &str = "/private/tmp/claude-501/-Users-ecemnurerdem-idroid-pixel10-handover/cf5b4eb4-a271-5f19-9395-1b0e6aa8c7ec/scratchpad";
+
+    /// fragment program of a vadump `.va.ta3d` (page 0xe000249600) up to the end group; None if absent (local only)
+    fn captured(path: &str) -> Option<Vec<u32>> {
+        let d = std::fs::read(path).ok()?;
+        let mut o = 0usize;
+        while o + 24 <= d.len() {
+            let q = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+            let (va, ln) = (q(o), q(o + 8) as usize);
+            o += 24;
+            let a = 0xe0_0024_9600u64;
+            if va <= a && a + 1024 <= va + ln as u64 {
+                let s = o + (a - va) as usize;
+                let ws: Vec<u32> = (0..256)
+                    .map(|i| u32::from_le_bytes(d[s + 4 * i..s + 4 * i + 4].try_into().unwrap()))
+                    .collect();
+                let e = ws.iter().position(|&w| w == 0x8000_031c)?;
+                let st = ws.iter().position(|&w| w != 0)?;
+                return Some(ws[st..=e].to_vec());
+            }
+            o += ln;
+        }
+        None
+    }
+
+    /// word for word against the fin_rgb capture, the write word compared by form (the capture's 8013686a and our
+    /// canonical 80126c6a share form 8002006a; bits 10/16 do not matter for unblended writes, w1/w2)
+    #[test]
+    fn fin_rgb_matches_capture() {
+        let s = SingleSample {
+            form: crate::sample::Form {
+                coord: crate::sample::Coord::Varying,
+                lod: crate::sample::Lod::Bias { slot: 13 },
+                use_: crate::sample::Use::MulUniform,
+                textures: 1,
+                offset: (0, 0),
+                binding: 0,
+            },
+            channels: 0xf,
+            outs: [
+                SingleOut::MulHalf(0, 0, 4),
+                SingleOut::MulHalf(1, 0, 4),
+                SingleOut::MulHalf(2, 0, 4),
+                SingleOut::Chan(3),
+            ],
+        };
+        let w = fin_rgb_program(&s).unwrap();
+        let Some(c) = captured(&format!("{SP}/fin/run/out/fin_rgb.va.ta3d")) else {
+            eprintln!("fin_rgb capture absent: skipped");
+            return;
+        };
+        assert_eq!(w.len(), c.len());
+        for (i, (a, b)) in w.iter().zip(&c).enumerate() {
+            if *a == 0x8012_6c6a {
+                assert_eq!(a & !WRITE_OPEN_BITS, b & !WRITE_OPEN_BITS, "write form");
+            } else {
+                assert_eq!(a, b, "word {i}: {a:08x} vs {b:08x}");
+            }
+        }
+        // other shapes refused by name
+        let mut t = s.clone();
+        t.outs[3] = SingleOut::MulHalf(3, 0, 4);
+        assert!(fin_rgb_program(&t).is_err());
+    }
 }

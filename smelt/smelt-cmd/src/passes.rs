@@ -207,7 +207,8 @@ pub struct ClearSetup {
     pub dma2_dest: Option<u32>,
     /// Sample groups in the reload program.
     pub reload_samples: u32,
-    /// The clear values the first DMA reads, slot order [guess: order not checked by a capture].
+    /// The clear values the first DMA reads: with any LOAD attachment the word 0x04001100 first, then the CLEAR
+    /// attachments' words in attachment order [meas cap10/cap14 l01 l03, cap19 B (c0 load: 04001100 0 3c003404 0)].
     pub clear_values: Block,
 }
 
@@ -218,6 +219,10 @@ pub fn clear_setup(atts: &[Attachment]) -> Result<ClearSetup, Error> {
         + if live.iter().any(|a| a.load == LoadOp::Load) { 1 } else { 0 };
     let reload = if atts[0].format == AttFormat::R32f && atts.len() > 1 && lay.words <= 4 { 0 } else { live.len().max(1) as u32 };
     let mut v = Block::new("clear values", 0);
+    if live.iter().any(|a| a.load == LoadOp::Load) {
+        v.words.push(0x0400_1100);
+        v.src.push(Some(crate::Src { kind: Measured, name: "load marker word (first with a LOAD attachment)" }));
+    }
     for a in atts.iter().filter(|a| a.load == LoadOp::Clear) {
         for &c in &a.clear[..a.format.words() as usize] {
             v.words.push(c);
@@ -476,6 +481,14 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         Placed { va: EOT_USC_VA, block: eot },
         Placed { va: clear_va, block: cs.clear_values },
     ]);
+    // the second DMA's one word: the term vector's emit word, bit 2 set when an attachment loads [meas cap6/10/14:
+    // 04001104 in all 8 load runs, 04001100 / 04003100 (textured) otherwise, left as layout_prog wrote it]
+    if atts.iter().any(|a| a.load == LoadOp::Load) {
+        let mut w = Block::new("second DMA word (load)", 0);
+        w.words.push(0x0400_1104);
+        w.src.push(Some(crate::Src { kind: Measured, name: "emit word | 4 with a LOAD" }));
+        b.mem.push(Placed { va: second_va, block: w });
+    }
     if let Some((usc, data)) = pl.pr {
         let spm = pass_spm(atts, w, h, d.target.linear());
         b.mem.push(Placed { va: usc, block: pr_program(atts, w, h, spm)? });
@@ -520,7 +533,7 @@ pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[cr
     if single {
         return Ok(PassDraws {
             places: PassPlaces { render_data: render, bg_data: o.bg_off, eot_data: o.eot_off, usc_word, pr: None },
-            clear_va: o.term + 4 * (term_words - 1),
+            clear_va: o.term + 4 * (term_words - 5),
             draws: o,
         });
     }
@@ -533,9 +546,10 @@ pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[cr
     o.eot_off = render + 0x20;
     Ok(PassDraws {
         places: PassPlaces { render_data: render, bg_data: render + 0x10, eot_data: render + 0x20, usc_word, pr: None },
-        // the term vector ends with the emit word (layout_ext: term + 4 * (count + 6)); the clear values replace it
-        // [open: lod13 n4 (two cleared targets) may place them earlier; not checked]
-        clear_va: o.term + 4 * (term_words - 1),
+        // the clear values sit 4 words before the end of the term vector: term + 4 * (term words - 5) [fit cap19 5/5
+        // with the shader's real literal block (state0 checked too); the old "last word" rule only fit while the
+        // literal block was 0x10 too short]
+        clear_va: o.term + 4 * (term_words - 5),
         draws: o,
     })
 }
@@ -780,4 +794,38 @@ pub fn tile_mask_word(atts: &[Attachment]) -> Result<u32, Error> {
     let mask = atts.iter().zip(&t.offsets).filter(|(a, _)| live(a)).fold(0u32, |m, (a, o)| m | ((1 << a.format.words()) - 1) << o);
     let cleared: u32 = atts.iter().filter(|a| a.load == LoadOp::Clear).map(|a| a.format.words()).sum();
     Ok(mask << 16 | (cleared.div_ceil(2) * 2).max(2))
+}
+
+/// RGBA16F clear value words: R | G << 16, B | A << 16, each float rounded to the nearest half (ties to even), no clamp
+/// [meas cap27 h1, cap29 f1, w03_h1].
+pub fn half_clear_words(c: [f32; 4]) -> [u32; 2] {
+    let h = |f: f32| -> u32 {
+        let x = f.to_bits();
+        let (s, e, m) = (x >> 16 & 0x8000, (x >> 23 & 0xff) as i32, x & 0x7f_ffff);
+        if e == 0xff { return s | 0x7c00 | if m != 0 { 0x200 } else { 0 }; }
+        let ee = e - 127 + 15;
+        if ee >= 31 { return s | 0x7c00; }
+        if ee <= 0 {
+            if ee < -10 { return s; }
+            let m = m | 0x80_0000;
+            let sh = (14 - ee) as u32;
+            let (mut v, r, half) = (m >> sh, m & ((1 << sh) - 1), 1u32 << (sh - 1));
+            if r > half || (r == half && v & 1 == 1) { v += 1; }
+            return s | v;
+        }
+        let (mut v, r) = ((ee as u32) << 10 | m >> 13, m & 0x1fff);
+        if r > 0x1000 || (r == 0x1000 && v & 1 == 1) { v += 1; }
+        s | v
+    };
+    [h(c[0]) | h(c[1]) << 16, h(c[2]) | h(c[3]) << 16]
+}
+
+#[cfg(test)]
+mod half_tests {
+    #[test]
+    fn half_clear_words_measured() {
+        assert_eq!(super::half_clear_words([0.1, 0.5, 2.5, -1.0]), [0x3800_2e66, 0xbc00_4100]); // cap27 h1
+        assert_eq!(super::half_clear_words([0.0, 0.0, 0x40 as f32 / 255.0, 1.0]), [0, 0x3c00_3404]); // w03_h1
+        assert_eq!(super::half_clear_words([65520.0, 1.5, -0.25, 0.333]), [0x3e00_7c00, 0x3554_b400]);
+    }
 }
