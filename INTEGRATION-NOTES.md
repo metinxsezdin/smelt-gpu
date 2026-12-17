@@ -284,6 +284,56 @@ The region comes from the viewport and scissor; it binds one fragment texture an
 6. 780x1740 BGRA8 source, RGBA8 target (1:1), tol 0.
 7. Only after captures (1) and (2): 780x1740 optimal target, read back by the copy job, tol 0.
 
+## 3e. 8/16-bit integer operations by operation [meas, script `smelt/tools/int_ops.py`]
+Every specialised function was dumped with airdump (IR stays in the scratchpad). An instruction counts when its result or an operand is
+i8/i16, or when an operand comes from such an instruction. Binds and passes are those of the pipelines that contain the operation
+(UI part, from frame 1245). Sources: literal = a number or a constant cN; argument = stage input; buffer load = value of a load;
+computed = anything else.
+
+vertex stage: binds 135490, passes 18911
+
+| operation | functions | pipelines | binds | % | passes | % | instructions | operand sources (instructions) |
+|---|---|---|---|---|---|---|---|---|
+| shift | 3 | 4 | 6276 | 4.6 | 645 | 3.4 | 3 | argument 3, literal 3 |
+| mask | 15 | 38 | 7637 | 5.6 | 1148 | 6.1 | 23 | computed 13, literal 11, argument 10 |
+| add | 1 | 1 | 10 | 0.0 | 10 | 0.1 | 1 | argument 1, literal 1 |
+| multiply | 0 | 0 | 0 | 0.0 | 0 | 0.0 | 0 | - |
+| compare | 15 | 37 | 1445 | 1.1 | 545 | 2.9 | 52 | literal 52, computed 26, argument 23, buffer load 3 |
+| convert | 11 | 20 | 6696 | 4.9 | 837 | 4.4 | 12 | computed 11, buffer load 1 |
+| bit reinterpret | 0 | 0 | 0 | 0.0 | 0 | 0.0 | 0 | - |
+| extract/insert | 2 | 3 | 155 | 0.1 | 97 | 0.5 | 6 | literal 6, buffer load 4, computed 4 |
+| 8/16-bit load | 3 | 4 | 165 | 0.1 | 97 | 0.5 | 9 | literal 9, computed 9 |
+| store | 0 | 0 | 0 | 0.0 | 0 | 0.0 | 0 | - |
+| select/phi | 15 | 37 | 1445 | 1.1 | 545 | 2.9 | 19 | computed 19, buffer load 1, literal 1 |
+| min/max/other call | 2 | 2 | 20 | 0.0 | 10 | 0.1 | 2 | buffer load 2 |
+
+fragment stage: binds 135490, passes 18911
+
+| operation | functions | pipelines | binds | % | passes | % | instructions | operand sources (instructions) |
+|---|---|---|---|---|---|---|---|---|
+| shift | 28 | 29 | 11415 | 8.4 | 4347 | 23.0 | 155 | literal 155, computed 155 |
+| mask | 39 | 44 | 6924 | 5.1 | 3293 | 17.4 | 91 | computed 91, literal 89 |
+| add | 5 | 5 | 320 | 0.2 | 304 | 1.6 | 5 | literal 5, computed 5 |
+| multiply | 0 | 0 | 0 | 0.0 | 0 | 0.0 | 0 | - |
+| compare | 193 | 206 | 82917 | 61.2 | 8714 | 46.1 | 534 | literal 534, computed 76, buffer load 10 |
+| convert | 37 | 42 | 16591 | 12.2 | 5541 | 29.3 | 183 | computed 157, buffer load 26 |
+| bit reinterpret | 57 | 62 | 13192 | 9.7 | 5191 | 27.4 | 152 | computed 152, literal 78 |
+| extract/insert | 45 | 47 | 24250 | 17.9 | 5317 | 28.1 | 182 | computed 182, literal 170 |
+| 8/16-bit load | 30 | 35 | 14615 | 10.8 | 5111 | 27.0 | 38 | literal 38, computed 38 |
+| store | 0 | 0 | 0 | 0.0 | 0 | 0.0 | 0 | - |
+| select/phi | 43 | 52 | 9522 | 7.0 | 4965 | 26.3 | 88 | computed 88, literal 42, buffer load 2 |
+| min/max/other call | 195 | 205 | 80705 | 59.6 | 8536 | 45.1 | 470 | computed 451, literal 19, buffer load 2 |
+
+Reading:
+- **Folding first:** 448 of the 534 fragment compares are `icmp ne <N x i8> cN, zeroinitializer`, a constant vector against zero. They feed the
+  any/all calls (min/max/other row, 59.6 % of binds). Both sides are constants, so specialisation/SCCP should fold them away before
+  selection. That is a compiler fix with no new hardware form [guess: why they are not folded today].
+- **Real register forms:** in the fragment stage, i16 shifts and masks of computed values by literals (155 / 91 instructions, 23 % / 17 % of passes), conversions
+  (zext/trunc of computed values, 29 % of passes), half-to-i16 bit reinterpret (27 %), and 8/16-bit buffer loads (27 %). In the vertex stage, masks,
+  shifts and conversions of attributes (about 5 % of binds).
+- **Never used by iOS in run1:** multiply (both stages), store of 8/16-bit values; in the vertex stage also bit reinterpret.
+  add is almost absent (5 fragment functions, 1 vertex function).
+
 ## 4. Proposed first step (small, switchable, cannot break iOS) [proposal]
 Step 0, **shadow mode, no picture from Smelt reaches the screen**:
 - Switch: `SMELT_SHADOW=1` via gpu-host `--env` (off = unset = no Smelt code runs, no library loaded).
