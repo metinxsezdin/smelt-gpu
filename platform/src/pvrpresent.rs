@@ -285,12 +285,12 @@ pub fn prepare_with(base: &Path, fill: Option<&Path>, w: u32, h: u32) -> Result<
 /// colour, literals (draws::LITERALS), the fragment descriptor DMA, vs_outputs 6, the layout.
 fn own_draw_block(snap: &mut Snapshot, w: u32, h: u32) -> Result<String, String> {
     use smelt_cmd::draws::{layout_prog_opt, PDS};
-    use smelt_cmd::present::{present_draw, record_190_4, Vendor};
+    use smelt_cmd::present::{present_draw, Vendor};
     const STREAM: u64 = 0xeb_0000_2000;
     let rd = |s: &Snapshot, a: u64, n: usize| s.find(a, n).map(|(i, at)| s.bufs[i].words[at..at + n].to_vec()).ok_or(format!("{a:#x}+{n} words not in the input"));
     let st0 = rd(snap, STREAM, 40)?;
     let mut v = Vendor { st0: st0.clone(), ed: 0, sh_usc: rd(snap, PDS + st0[4] as u64, 8)?[6], vs: vec![] };
-    let (state, consts) = (v.state(), v.consts());
+    let state = v.state();
     let full = rd(snap, state, 23)?;
     v.ed = full[5];
     v.vs = rd(snap, PDS + st0[24] as u64, ((st0[23] >> 1) & 0x1ff) as usize * 4)?;
@@ -298,8 +298,6 @@ fn own_draw_block(snap: &mut Snapshot, w: u32, h: u32) -> Result<String, String>
     let o = layout_prog_opt(&pd.draws, &pd.ext, &pd.pipes, &pd.programs, &pd.progs, &pd.opts);
     let mut put: Vec<(u64, Vec<u32>)> = vec![(STREAM, o.stream.clone())];
     put.extend(o.objects.iter().cloned());
-    let rec = consts + 0x194;
-    let rec_capture = rd(snap, rec, 1)?[0];
     let mut bad = Vec::new();
     let mut n = 0;
     for (a, ws) in &put {
@@ -307,9 +305,6 @@ fn own_draw_block(snap: &mut Snapshot, w: u32, h: u32) -> Result<String, String>
         for (k, (g, x)) in ws.iter().zip(&old).enumerate() {
             n += 1;
             let va = a + 4 * k as u64;
-            if va == rec {
-                continue;
-            }
             if g != x {
                 bad.push(format!("{va:#x} built {g:08x} capture {x:08x}"));
             }
@@ -317,12 +312,6 @@ fn own_draw_block(snap: &mut Snapshot, w: u32, h: u32) -> Result<String, String>
         let (i, at) = snap.find(*a, ws.len()).ok_or("vanished")?;
         snap.bufs[i].words[at..at + ws.len()].copy_from_slice(ws);
     }
-    let r = record_190_4(w, h)?;
-    let (i, at) = snap.find(rec, 1).ok_or("record")?;
-    if rec_capture != r {
-        bad.push(format!("{rec:#x} measured {r:08x} capture {rec_capture:08x}"));
-    }
-    snap.bufs[i].words[at] = r;
     let d3 = snap.parts.get_mut("3D").ok_or("no 3D")?;
     for (off, v) in [(0x54, o.render_off), (0x1d0, o.bg_off), (0x1e8, o.eot_off)] {
         n += 1;
@@ -337,7 +326,7 @@ fn own_draw_block(snap: &mut Snapshot, w: u32, h: u32) -> Result<String, String>
     if !bad.is_empty() {
         return Err(format!("own draw block differs from the capture: {}", bad.join("; ")));
     }
-    Ok(format!("draw block from draws::layout_prog_opt: {n} words equal to the capture (consts+0x194 measured for {w}x{h})"))
+    Ok(format!("draw block from draws::layout_prog_opt: {n} words equal to the capture"))
 }
 
 /// rawtri-form inputs of a prepared present (for `pvr/tools/ptrcheck.py`): tri.cmd, and tri_va.bin with the

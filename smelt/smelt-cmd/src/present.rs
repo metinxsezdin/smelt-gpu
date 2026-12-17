@@ -29,16 +29,6 @@ pub struct PresentDraw {
     pub opts: Vec<DrawOpts>,
 }
 
-/// consts+0x194: measured at the two captured sizes only (the rule (ceil(w/32)-1) << 18 | (ceil(h/32)-1) fits
-/// both, not yet held out).
-pub fn record_190_4(w: u32, h: u32) -> Result<u32, String> {
-    match (w, h) {
-        (32, 32) => Ok(0),
-        (780, 1740) => Ok(0x0060_0036),
-        _ => Err(format!("draw record consts+0x194 for {w}x{h}: measured at 32x32 and 780x1740 only (rule not yet held out)")),
-    }
-}
-
 pub fn present_draw(v: &Vendor, w: u32, h: u32) -> Result<PresentDraw, String> {
     let st0 = &v.st0;
     let vs_off = st0[24];
@@ -60,14 +50,4 @@ pub fn present_draw(v: &Vendor, w: u32, h: u32) -> Result<PresentDraw, String> {
     let push = [f(-1.0), f(-1.0), f(3.0), f(-1.0), f(-1.0), f(3.0), 1];
     let d = DrawIn { push, colour: [f(1.0), 0, 0, f(1.0)], count: 3, first: 0, index: None, scissor: None, viewport: None, vertex_offset: 0 };
     Ok(PresentDraw { draws: vec![d], ext: vec![DrawExt { pipe: 0, bindings: vec![], new_push: true }], pipes: vec![pipe], programs: p, progs: vec![Some(prog)], opts: vec![opt] })
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn record_190_4_measured_sizes_only() {
-        assert_eq!(super::record_190_4(32, 32), Ok(0));
-        assert_eq!(super::record_190_4(780, 1740), Ok(0x0060_0036));
-        assert!(super::record_190_4(64, 64).unwrap_err().contains("measured at 32x32 and 780x1740 only"));
-    }
 }
