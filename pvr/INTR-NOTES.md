@@ -130,3 +130,15 @@ rsqrt [guess, n=5]), fwidth, dot, mix, floor (bit 57 [guess, n=2]), the other f1
   22), so the write word is not a function of the source register alone.
 - Batch SP/tr1 (4 shaders: weights 0.25/0.75, read swizzle, uniform swizzle, three channels + uniform alpha) prepared;
   results below when run.
+- **tr1 results (run 19:39, 4/4 pictures PASS).** The vendor factors `read*0.5 + c*0.5` as (read + c) then * 0.5.
+  - One-word add group: read channel = bit 14 + 2 x bit 21, uniform channel = bit 6 + 2 x bit 12 (relative to ao 4),
+    temp slot = bit 4 (first of a pair 1, second 0). Fit: i02, t2, t3 (12 groups). **Tested on t4 (held out): 3/3.**
+  - Mul x 0.5 group (A 42): slot in B (1/0), output register D 0/1, 2-word = low half, 3-word = high half [fit, fixed
+    positions].
+  - t1 (weights 0.25/0.75) is not factored: 4 fma groups (A6 * read channel B0-3 + C0-3) and an extra PDS DMA. Its
+    fields are not fitted (one capture).
+  - The unpack word 1 changes with the channels used (t4, 3 channels: bits 11, 20, 25 of word 1) [n=1, open]. The write
+    word is the same for i02/t1/t2/t3; t4 (alpha from the uniform into reg 2) adds bit 24. The write source is still not
+    decoded.
+  - `intr.py mix`: `tile_mix(read_sw, uni_sw)` rebuilds i02, i01_rep, t2 and t3 word for word from these fields plus
+    single-group templates. It refuses other scales, other push ao and read destinations other than 0.
