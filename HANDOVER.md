@@ -131,7 +131,7 @@ them a test helper stalled three times on 2026-12-17. Keep debugging, new code a
 - Data: `. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/env.sh` first, or data tests skip silently.
 - A separate worktree must sit next to the repo, e.g. `/Users/ecemnurerdem/smelt-wt-test`: compiler/ and platform/ find `metal2vulkan`
   through a relative path (`../idroid-build/...`). Remove it afterwards.
-- Known results at b6e2b8d: compiler 85 pass; smelt about 85 pass, 2 fail (`draw_tri`: `draw_32_equals_tri`, `draw_matches_phone_version`,
+- Known results at b6e2b8d: compiler 85 pass; platform 27 pass (nightly); smelt about 85 pass, 2 fail (`draw_tri`: `draw_32_equals_tri`, `draw_matches_phone_version`,
   old), 2 ignored.
 - Always in the brief: no phone, no scripts from the scratchpad, never kill processes by name, no rustup or downloads, no commit or push.
 
