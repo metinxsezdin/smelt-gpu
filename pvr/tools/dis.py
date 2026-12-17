@@ -44,6 +44,10 @@ SHIFT = {"1000100": 1, "0010100": 2, "1010010": 3, "1100100": 4, "0000101": 5, "
 ADDSEL = (6, 16, 17, 36, 48)
 ADDK = {0b00001: 1, 0b01101: 2, 0b10010: 3, 0b11101: 4, 0b11011: 7, 0b01110: 8, 0b00111: 16, 0b10000: 24, 0b00010: 255, 0b00100: -1}
 
+# Memory groups (memisa batch, ISA-NOTES "Loads and stores"): count of elements, 32-bit words per element, byte stride.
+MEMF = {"cnt": tuple(range(73, 79)), "wrd": (87, 88, 89), "str": tuple(range(98, 114))}
+MEMR = (42, 43, 44, 50)   # 'f': same value in the load and the store of one program; meaning not known (address register?)
+
 # name, template (hex bytes as in the dumps), fields {name: bits}, seen values {name: set} (None = any seen), source
 P = [
     ("shl", "783000490510b2a5", {"a": (25, 36, 44, 47), "b": (13, 17, 34, 29)}, {}, "batch 3 (56 programs) + asm runs"),
@@ -55,11 +59,15 @@ P = [
     ("shl.k", "78ba0149" "2900b2a5", {"k": SEL}, {}, "batch 2 shl 1-31 (29 programs), source not decoded"),
     ("shr.k", "78aa6114" "6828b6a5", {"k": SEL}, {}, "batch 2 shr 1-31 (29 programs), source not decoded"),
     ("add.k", "f04c907800009081", {"k": ADDSEL}, {}, "batch 2 add constants (one program per constant), source not decoded"),
+    ("ld", "4e890500" "1e020c18" "80058000" "00020080", MEMF, {"cnt": set(range(1, 17)) - {12}, "wrd": {1, 2, 3}, "str": {1, 12, 16, 32, 64, 128, 256, 512, 896, 1024}},
+     "memisa batch: loads v[b+s*k], k<n (34 programs); fields tested by prediction (21 of 21)"),
+    ("st", "4e450400" "180e0818" "f0078000" "00020080", dict(MEMF, f=MEMR), {"cnt": set(range(3, 9)), "wrd": {1}, "str": {128}, "f": {3, 5, 6, 7, 8}},
+     "memisa batch: stores v[b+32k]=..., k<n (nst/sts 3-8); count and f tested by prediction (10 of 10)"),
     ("end", "1c070080", {}, {}, "last group of every driver block and batch 1/2 shader"),
     ("end", "1c030080", {}, {}, "last group of batch 3 shaders (after 1c0b0080)"),
 ]
 # exact groups whose place is known but not their meaning
-NOTE = {0x80000b1c: "  (seen only directly before 1c030080)"}
+NOTE = {0x80000b1c: "  (before 1c030080 instead of 1c070080 when the last memory group has bit 8 set: 126 of 126)"}
 PAT = [(n, H(t), len(t) // 2, f, s, src) for n, t, f, s, src in P]
 
 def fmt(name, f, v):
@@ -67,6 +75,12 @@ def fmt(name, f, v):
     if name in ("shl.k", "shr.k"):
         k = "".join(map(str, (v >> b & 1 for b in SEL))); n = SHIFT.get(k)
         return f"{name[:3]} x, #{n}" if n is not None else f"{name[:3]} x, #? (selector {k} not seen)"
+    if name in ("ld", "st"):
+        d = {k: get(v, b) for k, b in f.items()}; sn = dict((x[0], x[3]) for x in P)[name]
+        q = lambda k: f"{d[k]}" + ("" if d[k] in sn[k] else "?")
+        s = f"{name}   count={q('cnt')} words={q('wrd')} stride={q('str')}B"
+        if name == "st": s += f" f={q('f')}"
+        return s + "  (other registers fixed as in the vendor form, not decoded)"
     if name == "add.k":
         n = ADDK.get(get(v, ADDSEL)); return f"add x, #{n}" if n is not None else f"add x, #? (selector {get(v, ADDSEL):05b} not seen)"
     d = {k: get(v, b) for k, b in f.items()}
@@ -134,7 +148,16 @@ def selftest():
         want = {"shl": f"{R(i)} << {R(j)}", "and": f"{R(lo)} & {R(hi)}", "mul": f"{R(lo)} * {R(hi)}", "sub": f"{R(i)} - {R(j)}"}[op]
         if not k or not s.endswith(want) or not s.split()[0].startswith(op): bad += 1; print("batch 3 FAIL", nm, s, "want", want)
         n3 += 1
-    print(f"self-test: asm round trip and {n3} batch 3 programs, {bad} failures")
+    # 3. memory groups: vendor groups (memisa batch) decode to the count/words/stride of their GLSL, and asm.ld/st round trip
+    M = [("4e8905001e020c18801f800000020080", "ld   count=15 words=1 stride=128B"), ("4e8905001e020c188003000104000080", "ld   count=1 words=2 stride=1B"),
+         ("4e8905001e020c188005800000080080", "ld   count=2 words=1 stride=512B"), ("4e8905001e020c1880058000000e0080", "ld   count=2 words=1 stride=896B"),
+         ("4e45040018160818f00b800000020080", "st   count=5 words=1 stride=128B f=5"), ("4e45040018020c18f011800000020080", "st   count=8 words=1 stride=128B f=8")]
+    M += [(asm.ld(n, s).hex(), f"ld   count={n} words=1 stride={s}B") for n, s in ((2, 12), (16, 1024), (9, 128))]
+    M += [(asm.st(n, f).hex(), f"st   count={n} words=1 stride=128B f={f}") for n, f in ((3, 3), (7, 7), (8, 8))]
+    for h, want in M:
+        s, k = decode(groups(bytes.fromhex(h))[0][0])
+        if not k or not s.startswith(want + " "): bad += 1; print("memory FAIL", h, s, "want", want)
+    print(f"self-test: asm round trip, {n3} batch 3 programs and {len(M)} memory groups, {bad} failures")
     return bad
 
 if __name__ == "__main__":

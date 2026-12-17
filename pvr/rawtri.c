@@ -1,0 +1,423 @@
+// rawtri: one render (clear + one triangle, 32x32) submitted through the pvrsrvkm bridge without the vendor Vulkan
+// libraries. Kernel driver build 26.1.6967606 only (checked first). WORKS since 2026-12-17. Run only with iOS shut down.
+//
+//   rawtri --connect   DRM version, connect, alignment check, disconnect
+//   rawtri --alloc     plus memory context, 16 heaps, all buffers, prepared data from ./tri_va.bin, free
+//   rawtri --context   plus render context, free lists, 3 HWRT data sets, destroy all. No GPU job.
+//   rawtri --kick      plus one 130.10 render, wait; then one 137.4 copy to a CPU buffer and a check of every pixel
+//                      --kick COLOUR SHIFT: another triangle colour (ABGR hex) and a shift to the right of -8..8 pixels
+//   --dry before the stage: no driver at all; prints the packets (PKT lines) for comparison with a capture
+//
+// Inputs (tools/mktri.py makes them from captri captures; vendor data, do not commit): ./tri.cmd, ./tri_va.bin.
+// All GPU addresses are the vendor's, so copied commands, state and shaders stay valid. Layouts and evidence: GFX-NOTES.md.
+// A signalled fence proves nothing: the copy target is prefilled with 0xdeadbeef and every pixel is compared.
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <time.h>
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e6 + t.tv_nsec / 1e3; }
+
+#define P __attribute__((packed))
+struct pvr_cmd { uint32_t group, func; uint64_t in, out; uint32_t in_size, out_size; };
+_Static_assert(sizeof(struct pvr_cmd) == 32, "bridge header");
+#define PVR_IOCTL 0xc0206440u      // DRM_IOWR(0x40, 32 bytes), measured
+#define DRM_VERSION_IOCTL 0xc0406400u
+#define SYNC_RENAME_IOCTL 0x40206441u // PVR_SYNC_IOC_RENAME, 32-byte name, measured on /dev/pvr_sync
+
+#define DDK_BUILD 6967606u
+#define DDK_VERSION 0x1a0001u
+#define BVNC 0x470002099004bcull
+#define VA_IMAGE 0x800036f000ull    // colour target, 32x32 RGBA8, compressed layout (header at 0xec00000000)
+#define VA_READBACK 0x8000373000ull // target of the 137.4 copy (linear)
+#define VA_SPILL 0x8000123000ull
+#define ERROR_RETRY 25u             // PVRSRV_ERROR_RETRY: the firmware still uses the object
+#define SIZE 32u
+#define CLEAR_WORD 0xff400000u
+#define VA_CONST 0x8000375000ull    // push constants of the two shaders: 3 x,y float pairs, triangle count, pad, then RGBA floats at +0x20
+static uint32_t colour = 0xff0000ffu; static int shift; // triangle colour (ABGR) and shift to the right in pixels
+
+struct in_connect { uint32_t build_opts, ddk_build, ddk_version, flags; } P;
+struct out_connect { uint64_t bvnc; uint32_t err, caps; uint8_t arch; } P;
+struct in_align { uint64_t ptr; uint32_t size; } P;
+struct out_err { uint32_t err; } P;
+struct in_ctx { uint8_t kernel_ctx; } P;
+struct out_ctx { uint64_t ctx, priv; uint32_t err, cacheline; } P;
+struct in_hdetail { uint64_t name; uint32_t cfg, idx, namesz; } P;
+struct out_hdetail { uint64_t base, len, reserved, name; uint32_t err, mgr_flags, log2page, log2imp, vmra; } P;
+struct in_heap { uint64_t ctx; uint32_t cfg, idx; } P;
+struct out_handle { uint64_t h; uint32_t err; } P;
+struct in_handle { uint64_t h; } P;
+struct in_alloc { uint64_t flags, size, maptable, annot; uint32_t annot_len, log2page, nphys, nvirt, pdump, pid; } P;
+struct out_alloc { uint64_t out_flags, pmr; uint32_t err; } P;
+struct in_map { uint64_t addr, flags, len, heap, pmr; } P;
+struct in_tctx { uint64_t robust, priv, fwcmd; int32_t prio; uint32_t flags, fwcmd_size, deadline_ms, ccb_u88; } P;
+struct in_submit { uint64_t deadline_us, tctx, sync_flags, upd_off, upd_val, fwcmd, fence_name, sync_pmrs, upd_blocks;
+  int32_t check_fence, export_fence, timeline; uint32_t ch1, ch2, upd_count, cmd_size, job_ref, pdump, sync_count; } P;
+struct out_submit { uint32_t err; int32_t fence; } P;
+struct in_sparse { uint64_t res, pages; uint32_t count; } P;
+struct in_fbsc { uint64_t entries, ctx; } P;
+struct out_sync { uint64_t block, pmr; uint32_t err, size, fwaddr; } P;
+struct in_syncset { uint64_t block; uint32_t index, value; } P;
+struct in_rctx { uint64_t robust, priv, frag, framework, geom; int32_t prio; uint32_t flags, frag_size, framework_size, geom_size, max3d_ms, maxta_ms, ccb; } P;
+struct in_freelist { uint64_t res, priv, global; uint32_t grow, threshold, init, max; uint8_t check; } P;
+struct in_hwrt { uint64_t vheap, mlists, pmstates, tailptrs, out_handles, freelists; uint16_t max_rts; } P;
+struct in_render { uint64_t deadline, hwrt, msaa, pr_block, rctx, zs, upd3d_off, upd3d_val, tafence_off, tafence_val, updta_off, updta_val, sync_flags,
+  cmd3d, cmdpr, cmdta, name_ta, name_3d, upd3d_blocks, tafence_blocks, updta_blocks, sync_pmrs;
+  int32_t check_ta, check_3d, tl_ta, tl_3d; uint32_t size3d, sizepr, n_upd3d, n_tafence, n_updta, job_ref, draws, indices, mrts, pdump,
+  pr_off, pr_val, rt_size, n_syncpmr, sizeta; uint8_t abort, kick3d, kickpr, kickta; } P;
+struct out_render { uint32_t err; int32_t fence_ta, fence_3d; } P;
+_Static_assert(sizeof(struct in_tctx) == 44 && sizeof(struct in_submit) == 112 && sizeof(struct out_submit) == 8, "137");
+_Static_assert(sizeof(struct in_sparse) == 20 && sizeof(struct in_fbsc) == 16 && sizeof(struct out_sync) == 28 && sizeof(struct in_syncset) == 16, "6.18 6.21 2.x");
+_Static_assert(sizeof(struct in_rctx) == 72 && sizeof(struct in_freelist) == 41 && sizeof(struct in_hwrt) == 50, "130.13 130.12 130.11");
+_Static_assert(sizeof(struct in_render) == 256 && sizeof(struct out_render) == 12, "130.10");
+_Static_assert(sizeof(struct in_connect) == 16 && sizeof(struct out_connect) == 17, "1.0");
+_Static_assert(sizeof(struct in_align) == 12 && sizeof(struct out_ctx) == 24 && sizeof(struct in_hdetail) == 20, "1.10 6.9 6.25");
+_Static_assert(sizeof(struct out_hdetail) == 52 && sizeof(struct in_heap) == 16 && sizeof(struct out_handle) == 12, "6.25 6.11");
+_Static_assert(sizeof(struct in_alloc) == 56 && sizeof(struct out_alloc) == 20 && sizeof(struct in_map) == 40, "6.8 6.16");
+struct drm_version_s { int32_t major, minor, patch; uint32_t pad; uint64_t name_len, name, date_len, date, desc_len, desc; };
+_Static_assert(sizeof(struct drm_version_s) == 64, "drm_version");
+
+static int fd = -1, dry;
+static uint64_t dry_handle = 0x100;
+static int fail(const char *what, uint32_t err) { fprintf(stderr, "STOP at %s: %u\n", what, err); return -1; }
+
+// One bridge call. err_off: byte offset of eError in the output, from the header.
+static int br(const char *name, uint32_t g, uint32_t f, void *in, uint32_t insz, void *out, uint32_t outsz, uint32_t err_off) {
+  if (dry) { // print the packet, hand out fake handles
+    printf("PKT %u.%u out=%u IN=", g, f, outsz); for (uint32_t i = 0; i < insz; i++) printf("%02x", ((uint8_t *)in)[i]);
+    printf("\n"); memset(out, 0, outsz);
+    if (g == 6 && f == 8) { uint64_t h = ++dry_handle; memcpy((uint8_t *)out + 8, &h, 8); }
+    else if (err_off >= 8) { for (uint32_t i = 0; i + 8 <= err_off; i += 8) { uint64_t h = ++dry_handle; memcpy((uint8_t *)out + i, &h, 8); } }
+    return 0;
+  }
+  struct pvr_cmd c = {g, f, (uint64_t)(uintptr_t)in, (uint64_t)(uintptr_t)out, insz, outsz};
+  int r = 0; uint32_t e = 0;
+  for (int tries = 0; tries < 200; tries++) { // RETRY only for destroy calls (8-byte input, 4-byte output)
+    r = ioctl(fd, PVR_IOCTL, &c);
+    if (r) { fprintf(stderr, "STOP at %s (%u.%u): ioctl ret %d errno %d\n", name, g, f, r, errno); return -1; }
+    memcpy(&e, (uint8_t *)out + err_off, 4);
+    if (e != ERROR_RETRY || insz != 8 || outsz != 4) break;
+    usleep(10000);
+  }
+  if (e) { fprintf(stderr, "STOP at %s (%u.%u): PVRSRV error %u (names: include/pvrsrv_errors.h)\n", name, g, f, e); return -1; }
+  if (g == 130 || g == 137 || g == 1) printf("ok %s\n", name);
+  return 0;
+}
+static int unref(const char *n, uint32_t g, uint32_t f, uint64_t h) { struct in_handle i = {h}; struct out_err o = {0}; return br(n, g, f, &i, sizeof i, &o, sizeof o, 0); }
+
+// CAPTURE: client alignment table sent by the vendor (36 words). The kernel compares it with its
+// own firmware struct layout, so a mismatch here means the FW interface differs from 26.1.6967606.
+static const uint32_t align_checks[36] = {
+  0x1b8, 0, 8, 0x1b0, 0x1b4, 0xf30, 8, 0xdb0, 0xde8, 0x448, 8, 0x234, 0x9a0, 0x910, 0x934, 0x958, 0x97c, 0xb0,
+  0x10, 0x248, 0x10, 0x78, 8, 0x48, 0, 8, 0x10, 0x18, 0x20, 0x100, 0x50, 0x58, 0x70, 0x10, 0x38, 8};
+
+static int do_connect(void) {
+  char name[16] = {0}; struct drm_version_s v = {0}; v.name_len = sizeof name - 1; v.name = (uint64_t)(uintptr_t)name;
+  if (dry) { v.major = 0x1a; v.minor = 1; v.patch = (int)DDK_BUILD; v.name_len = 3; }
+  else if (ioctl(fd, DRM_VERSION_IOCTL, &v)) return fail("DRM_IOCTL_VERSION", errno);
+  printf("drm %d.%d.%d %s\n", v.major, v.minor, v.patch, name);
+  if (v.major != 0x1a || v.minor != 1 || v.patch != (int)DDK_BUILD || v.name_len != 3) return fail("driver version is not 26.1.6967606", 0);
+  // CAPTURE: build options 0x80020010 and flags 0x20 (meaning not looked up).
+  struct in_connect ic = {0x80020010u, DDK_BUILD, DDK_VERSION, 0x20}; struct out_connect oc = {0};
+  if (br("CONNECT", 1, 0, &ic, sizeof ic, &oc, sizeof oc, 8)) return -1;
+  if (!dry && oc.bvnc != BVNC) return fail("unexpected BVNC", 0);
+  struct in_align ia = {(uint64_t)(uintptr_t)align_checks, 36}; struct out_err oe = {0};
+  return br("ALIGNMENTCHECK", 1, 10, &ia, sizeof ia, &oe, sizeof oe, 0);
+}
+static int do_disconnect(void) { uint32_t dummy = 0; struct out_err o = {0}; return br("DISCONNECT", 1, 1, &dummy, 0, &o, sizeof o, 0); }
+
+// Heap bases by index, heap config 0 (6.25 output in the captures; checked at run time).
+static const uint64_t heap_base[16] = {0x8000, 0x8000000000, 0xb800000000, 0xda00000000, 0xe000000000, 0xe900000000, 0xeb00000000, 0xec00000000,
+  0xec40000000, 0xed00000000, 0xee00000000, 0xef00000000, 0xf000000000, 0xf200000000, 0xfa00000000, 0xfa40000000};
+static uint64_t ctx, priv, heaps[16];
+
+// Buffers the CPU cannot read, so they are not in tri_va.bin. The vendor allocates them without ZERO_ON_ALLOC and submits no
+// job before this render, so their start contents cannot matter (inferred). Ours are zeroed (bit 31) to be repeatable, except 0x8000122000.
+// Flags are the vendor's otherwise; DENY_MOVE (bit 38) and the PM device flag (bit 26) are needed by the PM buffers.
+struct buf { uint64_t va, size, flags; const char *name; uint64_t pmr, res; void *cpu; };
+#define Z 0x80000000ull
+static struct buf hidden[] = {
+  {0x8000023000, 0x1000, Z | 0x303, "", 0, 0, 0}, {0x8000024000, 0x19000, Z | 0x303, "", 0, 0, 0}, {0x800003d000, 0x19000, Z | 0x303, "", 0, 0, 0},
+  {0x8000056000, 0x1000, Z | 0x3, "", 0, 0, 0}, {0x8000057000, 0x19000, Z | 0x303, "", 0, 0, 0}, {0x8000070000, 0x19000, Z | 0x303, "", 0, 0, 0},
+  {0x8000089000, 0x19000, Z | 0x303, "", 0, 0, 0}, {0x80000a2000, 0x19000, Z | 0x303, "", 0, 0, 0}, {0x80000bb000, 0x1000, Z | 0x3, "", 0, 0, 0},
+  {0xeb00000000, 0x1000, Z | 0x303, "", 0, 0, 0}, // geometry context data points here
+  {0x80000bc000, 0x19000, Z | 0x303, "", 0, 0, 0}, {0x80000d5000, 0x19000, Z | 0x303, "", 0, 0, 0}, {0x80000ee000, 0x19000, Z | 0x303, "", 0, 0, 0},
+  {0x8000107000, 0x19000, Z | 0x303, "", 0, 0, 0}, // TA +0x48/+0x50 and 3D +0x98.. point here
+  {0x8000122000, 0x1000, 0x500000000000103ull, "", 0, 0, 0}, // TA +0x10, 3D +0x88; exact vendor flags
+  {VA_IMAGE, 0x2000, Z | 0x333, "rawtri colour", 0, 0, 0},       // ours: CPU-visible, to see whether the render wrote at all
+  {0x8000372000, 0x1000, Z | 0x333, "rawtri vertex", 0, 0, 0},
+  {VA_READBACK, 0x2000, Z | 0x33, "rawtri readback", 0, 0, 0},
+  {0xf000010000, 0x1000, Z | 0x333, "rawtri image_state", 0, 0, 0}, // vendor: 0x1833, contents never captured
+};
+#define NHIDDEN ((int)(sizeof hidden / sizeof hidden[0]))
+static struct buf spill = {VA_SPILL, 0x240000, 0x40303, "Spill buffer", 0, 0, 0};
+static struct buf *image = &hidden[15], *readback = &hidden[17];
+_Static_assert(sizeof hidden / sizeof hidden[0] == 19, "image/readback index");
+// PM buffers: the global free list, then per HWRT set a local free list, MLists and a PM state buffer.
+static struct buf pm_global = {0xfa40000000, 0x41000, 0x4004004103ull, "PMFreeListAndStateBuffer", 0, 0, 0};
+static struct buf pm_fl[3] = {{0xfa40041000, 0x1000, 0x4004004103ull, "PMFreeListAndStateBuffer", 0, 0, 0}, {0xfa40042000, 0x1000, 0x4004004103ull, "PMFreeListAndStateBuffer", 0, 0, 0},
+  {0xfa40043000, 0x1000, 0x4004004103ull, "PMFreeListAndStateBuffer", 0, 0, 0}};
+static struct buf pm_ml[3] = {{0xfa00000000, 0x2000, 0x4000103, "MLIST", 0, 0, 0}, {0xfa00004000, 0x2000, 0x4000103, "MLIST", 0, 0, 0}, {0xfa00007000, 0x2000, 0x4000103, "MLIST", 0, 0, 0}};
+static struct buf pm_st[3] = {{0xfa00003000, 0x1000, 0x4004103, "PMRenderStateBuffer", 0, 0, 0}, {0xfa00006000, 0x1000, 0x4004103, "PMRenderStateBuffer", 0, 0, 0},
+  {0xfa00009000, 0x1000, 0x4004103, "PMRenderStateBuffer", 0, 0, 0}};
+static const uint64_t tail_ptr[3] = {0x8000020400, 0x8000020b00, 0x8000020e00}; // CAPTURE: 130.11 tail pointer arrays (1 entry each)
+static struct buf prep[40]; static int nprep;
+
+static uint64_t heap_of(uint64_t va) { int b = 0; for (int i = 0; i < 16; i++) if (heap_base[i] <= va && heap_base[i] >= heap_base[b]) b = i; return heaps[b]; }
+static int alloc_buf(struct buf *b) {
+  uint32_t maptable[1] = {0}, nvirt = b == &spill ? 0x240 : 1;
+  const char *ann = b->name[0] ? b->name : "PMR sub-allocated";
+  struct in_alloc ia = {b->flags, b->size, (uint64_t)(uintptr_t)maptable, (uint64_t)(uintptr_t)ann, (uint32_t)strlen(ann) + 1, 12, 1, nvirt, 0, (uint32_t)getpid()};
+  struct out_alloc oa = {0};
+  if (br("PHYSMEMNEWRAMBACKEDPMR", 6, 8, &ia, sizeof ia, &oa, sizeof oa, 16)) return -1;
+  b->pmr = oa.pmr;
+  // Mapping flags in every captured call: alloc flags without bits 14, 31 and 32 up.
+  struct in_map im = {b->va, b->flags & 0x7fffbfffull, b->size, heap_of(b->va), b->pmr}; struct out_handle oh = {0};
+  if (br("DEVMEMINTRESERVERANGEANDMAPPMR", 6, 16, &im, sizeof im, &oh, sizeof oh, 8)) return -1;
+  b->res = oh.h;
+  if (b == &spill) { // the vendor adds pages 1..0x17f right away
+    static uint32_t pages[0x17f]; for (uint32_t i = 0; i < 0x17f; i++) pages[i] = i + 1;
+    struct in_sparse is = {b->res, (uint64_t)(uintptr_t)pages, 0x17f}; struct out_err oe = {0};
+    if (br("SPARSEADDBACKING", 6, 18, &is, sizeof is, &oe, sizeof oe, 0)) return -1;
+  }
+  if ((b->flags & 0x30) == 0x30) { // CPU mapping: offset = PMR handle << 12 (measured in every vendor mmap)
+    void *p = dry ? calloc(1, b->size) : mmap(0, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)(b->pmr << 12));
+    if (!p || p == MAP_FAILED) return fail("mmap", (uint32_t)errno);
+    b->cpu = p;
+  }
+  return 0;
+}
+static int free_buf(struct buf *b) {
+  if (b->cpu) { if (dry) free(b->cpu); else munmap(b->cpu, b->size); b->cpu = 0; }
+  if (b->res && unref("DEVMEMINTUNRESERVERANGE", 6, 17, b->res)) return -1;
+  b->res = 0;
+  if (b->pmr && unref("PMRUNREFPMR", 6, 7, b->pmr)) return -1;
+  b->pmr = 0; return 0;
+}
+
+static struct { uint32_t frag[0x78 / 4], geom[0xf8 / 4], ta[176 / 4], d3[584 / 4], tdm[56 / 4]; } cmd;
+_Static_assert(sizeof cmd == 0x78 + 0xf8 + 176 + 584 + 56, "tri.cmd");
+static int load_cmd(void) {
+  FILE *f = fopen("tri.cmd", "rb"); if (!f) return fail("tri.cmd", (uint32_t)errno);
+  size_t n = fread(&cmd, 1, sizeof cmd, f); int more = fgetc(f) != EOF; fclose(f);
+  if (n != sizeof cmd || more) return fail("tri.cmd size", (uint32_t)n);
+  // Known addresses and the size word must be where the capture had them.
+  if (cmd.ta[4] != 0x00122100 || cmd.ta[6] != 0x00020d80 || cmd.ta[33] != 0x001f001f || cmd.d3[26] != 0x001f001f) return fail("tri.cmd is not the 32x32 baseline", cmd.ta[33]);
+  return 0;
+}
+
+static int do_alloc(void) {
+  struct in_ctx ic = {0}; struct out_ctx oc = {0};
+  if (br("DEVMEMINTCTXCREATE", 6, 9, &ic, sizeof ic, &oc, sizeof oc, 16)) return -1;
+  ctx = oc.ctx; priv = oc.priv;
+  for (uint32_t i = 0; i < 16; i++) {
+    char hname[160] = {0}; struct in_hdetail ih = {(uint64_t)(uintptr_t)hname, 0, i, sizeof hname}; struct out_hdetail oh = {0};
+    if (br("HEAPCFGHEAPDETAILS", 6, 25, &ih, sizeof ih, &oh, sizeof oh, 32)) return -1;
+    if (!dry && oh.base != heap_base[i]) return fail("heap layout differs from the capture, heap", i);
+    struct in_heap ihc = {ctx, 0, i}; struct out_handle ohc = {0};
+    if (br("DEVMEMINTHEAPCREATE", 6, 11, &ihc, sizeof ihc, &ohc, sizeof ohc, 8)) return -1;
+    heaps[i] = ohc.h;
+  }
+  for (int i = 0; i < NHIDDEN; i++) if (alloc_buf(&hidden[i])) return -1;
+  if (alloc_buf(&spill)) return -1;
+  // Prepared buffers: records of u64 va, size, flags, data.
+  FILE *f = fopen("tri_va.bin", "rb"); if (!f) return fail("tri_va.bin", (uint32_t)errno);
+  uint64_t h[3];
+  while (fread(h, 8, 3, f) == 3) {
+    if (nprep == 40 || h[1] & 0xfff || h[1] > 0x100000 || (h[2] & 0x30) != 0x30) { fclose(f); return fail("tri_va.bin record", (uint32_t)nprep); }
+    struct buf *b = &prep[nprep++]; *b = (struct buf){h[0], h[1], h[2], "", 0, 0, 0};
+    if (alloc_buf(b)) { fclose(f); return -1; }
+    static uint32_t pg[1024]; volatile uint32_t *d = b->cpu;
+    for (uint64_t k = 0; k < h[1] / 4; k += 1024) {
+      if (fread(pg, 4096, 1, f) != 1) { fclose(f); return fail("short tri_va.bin", (uint32_t)nprep); }
+      for (int j = 0; j < 1024; j++) d[k + (uint64_t)j] = pg[j];
+    }
+    __sync_synchronize();
+    if (d[h[1] / 4 - 1] != pg[1023]) { fclose(f); return fail("readback of prepared buffer", (uint32_t)nprep); }
+  }
+  fclose(f);
+  if (nprep != 31) return fail("tri_va.bin must hold 31 buffers, has", (uint32_t)nprep);
+  struct in_fbsc fb = {1, ctx}; struct out_err oe = {0}; // the vendor does this before it maps the compressed image
+  if (br("DEVMEMINVALIDATEFBSCTABLE", 6, 21, &fb, sizeof fb, &oe, sizeof oe, 0)) return -1;
+  printf("ok %d hidden + 1 sparse + %d prepared buffers\n", NHIDDEN, nprep); return 0;
+}
+static int do_free(void) {
+  for (int i = nprep - 1; i >= 0; i--) if (free_buf(&prep[i])) return -1;
+  if (free_buf(&spill)) return -1;
+  for (int i = NHIDDEN - 1; i >= 0; i--) if (free_buf(&hidden[i])) return -1;
+  for (int i = 15; i >= 0; i--) if (heaps[i] && unref("DEVMEMINTHEAPDESTROY", 6, 12, heaps[i])) return -1;
+  return ctx ? unref("DEVMEMINTCTXDESTROY", 6, 10, ctx) : 0;
+}
+
+static uint64_t rctx, fl_global, fl_local[3], rt[3][2], sync_block; static uint32_t sync_fw;
+static int free_list(const struct buf *b, uint64_t global, uint32_t grow, uint32_t thr, uint32_t init, uint32_t max, uint64_t *out) {
+  struct in_freelist in = {b->res, priv, global, grow, thr, init, max, 0}; struct out_handle o = {0};
+  if (br("RGXCREATEFREELIST", 130, 12, &in, sizeof in, &o, sizeof o, 8)) return -1;
+  *out = o.h; return 0;
+}
+static int do_context(void) {
+  uint8_t fw0[16] = {0};
+  struct in_rctx ir = {0, priv, (uint64_t)(uintptr_t)cmd.frag, (uint64_t)(uintptr_t)fw0, (uint64_t)(uintptr_t)cmd.geom, 1, 0, sizeof cmd.frag, 0, sizeof cmd.geom, 0xffffffffu, 0xffffffffu, 0};
+  struct out_handle o = {0};
+  if (br("RGXCREATERENDERCONTEXT", 130, 13, &ir, sizeof ir, &o, sizeof o, 8)) return -1;
+  rctx = o.h;
+  if (alloc_buf(&pm_global) || free_list(&pm_global, 0, 0x100, 0xd, 0x200, 0x10000, &fl_global)) return -1;
+  for (int i = 0; i < 3; i++) { // the vendor's render uses the third set; 0xfa00002000 (prepared) lists all three
+    if (alloc_buf(&pm_fl[i]) || free_list(&pm_fl[i], fl_global, 0, 0, 0x4a, 0x60, &fl_local[i]) || alloc_buf(&pm_ml[i]) || alloc_buf(&pm_st[i])) return -1;
+    if (!i) {
+      uint32_t dummy = 0; struct out_sync os = {0};
+      if (br("ALLOCSYNCPRIMITIVEBLOCK", 2, 0, &dummy, 0, &os, sizeof os, 16)) return -1;
+      sync_block = os.block; sync_fw = os.fwaddr;
+    }
+    for (uint32_t k = 0; k < 2; k++) {
+      struct in_syncset ss = {sync_block, (uint32_t)i * 2 + k, 0}; struct out_err oe = {0};
+      if (br("SYNCPRIMSET", 2, 2, &ss, sizeof ss, &oe, sizeof oe, 0)) return -1;
+    }
+    uint64_t tp[1] = {tail_ptr[i]}, fls[2] = {fl_local[i], fl_global};
+    struct in_hwrt ih = {0, pm_ml[i].res, pm_st[i].res, (uint64_t)(uintptr_t)tp, (uint64_t)(uintptr_t)rt[i], (uint64_t)(uintptr_t)fls, 1}; struct out_handle oh = {0};
+    if (br("RGXCREATEHWRTDATASET", 130, 11, &ih, sizeof ih, &oh, sizeof oh, 8)) return -1;
+    if (dry) { rt[i][0] = ++dry_handle; rt[i][1] = ++dry_handle; }
+    if (!rt[i][0] || !rt[i][1]) return fail("no HWRT handles, set", (uint32_t)i);
+  }
+  return 0;
+}
+static int undo_context(void) {
+  for (int i = 2; i >= 0; i--) {
+    for (int k = 1; k >= 0; k--) if (rt[i][k] && unref("RGXDESTROYHWRTDATASET", 130, 0, rt[i][k])) return -1;
+    if (fl_local[i] && unref("RGXDESTROYFREELIST", 130, 5, fl_local[i])) return -1;
+  }
+  if (fl_global && unref("RGXDESTROYFREELIST", 130, 5, fl_global)) return -1;
+  if (rctx && unref("RGXDESTROYRENDERCONTEXT", 130, 6, rctx)) return -1;
+  if (sync_block && unref("FREESYNCPRIMITIVEBLOCK", 2, 1, sync_block)) return -1;
+  for (int i = 2; i >= 0; i--) if (free_buf(&pm_st[i]) || free_buf(&pm_ml[i]) || free_buf(&pm_fl[i])) return -1;
+  return free_buf(&pm_global);
+}
+// Read-only diagnostics after the wait; they print but never stop the program.
+struct sync_fence_info_s { char obj[32], drv[32]; int32_t status; uint32_t flags; uint64_t ts; };
+struct sync_file_info_s { char name[32]; int32_t status; uint32_t flags, num, pad; uint64_t fences; };
+_Static_assert(sizeof(struct sync_file_info_s) == 56 && sizeof(struct sync_fence_info_s) == 80, "sync_file uapi");
+static void diag(int fence) {
+  if (dry) return;
+  struct sync_fence_info_s fi[4]; memset(fi, 0, sizeof fi);
+  struct sync_file_info_s si = {0}; si.num = 4; si.fences = (uint64_t)(uintptr_t)fi;
+  if (ioctl(fence, 0xc0383e04u /* SYNC_IOC_FILE_INFO */, &si)) printf("diag FILE_INFO errno %d\n", errno);
+  else { printf("diag fence '%s' status %d (1 = signalled ok, <0 = error) n=%u\n", si.name, si.status, si.num);
+    for (uint32_t i = 0; i < si.num && i < 4; i++) printf("diag  %s/%s status %d\n", fi[i].drv, fi[i].obj, fi[i].status); }
+  struct in_handle ih = {ctx}; struct { uint64_t addr; uint32_t err; } P fa = {0, 0};
+  struct pvr_cmd c = {6, 29, (uint64_t)(uintptr_t)&ih, (uint64_t)(uintptr_t)&fa, sizeof ih, sizeof fa};
+  int r = ioctl(fd, PVR_IOCTL, &c); printf("diag DEVMEMGETFAULTADDRESS ret %d err %u addr 0x%llx\n", r, fa.err, (unsigned long long)fa.addr);
+  struct { uint32_t err, status; } P ds = {0, 0}; uint32_t dummy = 0;
+  struct pvr_cmd c2 = {1, 11, (uint64_t)(uintptr_t)&dummy, (uint64_t)(uintptr_t)&ds, 0, sizeof ds};
+  r = ioctl(fd, PVR_IOCTL, &c2); printf("diag GETDEVICESTATUS ret %d err %u status %u\n", r, ds.err, ds.status);
+}
+
+static int timeline(const char *name) {
+  if (dry) return 10;
+  int tl = open("/dev/pvr_sync", O_RDWR | O_CLOEXEC); char n[32] = {0}; snprintf(n, sizeof n, "%s", name);
+  if (tl >= 0 && ioctl(tl, SYNC_RENAME_IOCTL, n)) { close(tl); tl = -1; }
+  if (tl < 0) fail("pvr_sync timeline", (uint32_t)errno);
+  return tl;
+}
+static int wait_fence(const char *what, int fence) { // 0 ok, -2 not signalled: then nothing may be freed
+  if (dry) return 0;
+  struct pollfd pf = {fence, POLLIN, 0}; double t0 = now(); int r = poll(&pf, 1, 2000);
+  printf("diag %s fence: poll %d after %.0f us\n", what, r, now() - t0);
+  if (r == 1) return 0;
+  diag(fence);
+  fprintf(stderr, "STOP: %s fence not signalled after 2 s. Not freeing; exiting.\n", what); return -2;
+}
+
+// Change colour and position in the shader constants (first check that they are the baseline's).
+static int set_constants(void) {
+  volatile uint32_t *k = 0; for (int i = 0; i < nprep; i++) if (prep[i].va == VA_CONST) k = prep[i].cpu;
+  static const float base[6] = {-0.5f, 0.5f, 0.5f, 0.5f, 0.0f, -0.5f}; uint32_t w;
+  if (!k) return fail("no constants buffer", 0);
+  for (int i = 0; i < 6; i++) { memcpy(&w, &base[i], 4); if (k[i] != w) return fail("constants differ from captri pos=0, word", (uint32_t)i); }
+  if (k[6] != 1 || k[8] != 0x3f800000) return fail("constants differ from the baseline", k[6]);
+  for (int i = 0; i < 3; i++) { float x = base[2 * i] + (float)shift * 2 / SIZE; memcpy(&w, &x, 4); k[2 * i] = w; }
+  for (int i = 0; i < 4; i++) { float c = (float)(colour >> (8 * i) & 0xff) / 255.0f; memcpy(&w, &c, 4); k[8 + i] = w; }
+  __sync_synchronize(); return 0;
+}
+static int do_render(void) {
+  if (set_constants()) return -1;
+  int tla = timeline("rawtri-TA"), tl3 = timeline("rawtri-3D"); if (tla < 0 || tl3 < 0) return -1;
+  // TA +0xa0 is the firmware address of the sync prim of this set: the only run-dependent word of both commands.
+  cmd.ta[0xa0 / 4] = sync_fw + 0x10;
+  uint32_t off[1] = {0x10}, v3d[1] = {2}, vta[1] = {1}, none[1] = {0}; uint64_t blk[1] = {sync_block}, noblk[1] = {0};
+  char nta[32] = "TA", n3d[32] = "3D";
+#define U(x) (uint64_t)(uintptr_t)(x)
+  struct in_render in = {.hwrt = rt[2][0], .pr_block = sync_block, .rctx = rctx, .upd3d_off = U(off), .upd3d_val = U(v3d), .tafence_off = U(none), .tafence_val = U(none),
+    .updta_off = U(off), .updta_val = U(vta), .sync_flags = U(none), .cmd3d = U(cmd.d3), .cmdta = U(cmd.ta), .name_ta = U(nta), .name_3d = U(n3d),
+    .upd3d_blocks = U(blk), .tafence_blocks = U(noblk), .updta_blocks = U(blk), .sync_pmrs = U(noblk), .check_ta = -1, .check_3d = -1, .tl_ta = tla, .tl_3d = tl3,
+    .size3d = sizeof cmd.d3, .n_upd3d = 1, .n_updta = 1, .job_ref = 1, .pr_off = 0x10, .pr_val = 1, .sizeta = sizeof cmd.ta, .kick3d = 1, .kickpr = 1, .kickta = 1};
+  struct out_render o = {0, -1, -1};
+  __sync_synchronize();
+  if (br("RGXKICKTA3D2", 130, 10, &in, sizeof in, &o, sizeof o, 0)) return -1;
+  int r = wait_fence("TA", o.fence_ta); if (!r) r = wait_fence("3D", o.fence_3d);
+  if (r) return r;
+  diag(o.fence_3d);
+  if (!dry) { close(o.fence_ta); close(o.fence_3d); close(tla); close(tl3); }
+  volatile uint32_t *im = image->cpu; uint32_t n = 0; for (uint32_t i = 0; i < 0x800; i++) n += im[i] != 0;
+  printf("RENDER colour target words changed: %u of 2048 (0 = the render wrote nothing)\n", n);
+  return 0;
+}
+static int covered(int x, int y) { // the vendor run's picture (captri baseline), row by row
+  int half = y >= 9 && y <= 23 ? (y - 9) / 2 + 1 : 0; return x + half >= 16 && x < 16 + half;
+}
+static int do_copy(void) {
+  int tl = timeline("rawtri-TDM"); if (tl < 0) return -1;
+  uint8_t fw0[16] = {0}; struct in_tctx it = {0, priv, U(fw0), 1, 4, 0, 0xffffffffu, 0x10}; struct out_handle ot = {0};
+  if (br("RGXTDMCREATETRANSFERCONTEXT", 137, 0, &it, sizeof it, &ot, sizeof ot, 8)) return -1;
+  volatile uint32_t *px = readback->cpu; for (uint32_t i = 0; i < 0x800; i++) px[i] = 0xdeadbeef;
+  __sync_synchronize();
+  char name[32] = "TDM";
+  struct in_submit is = {0, ot.h, 0, 0, 0, U(cmd.tdm), U(name), 0, 0, -1, -1, tl, 0, 0, 0, sizeof cmd.tdm, 4, 0x40000000, 0}; struct out_submit os = {0, -1};
+  if (br("RGXTDMSUBMITTRANSFER2", 137, 4, &is, sizeof is, &os, sizeof os, 0)) return -1;
+  int r = wait_fence("TDM", os.fence); if (r) return r;
+  diag(os.fence);
+  uint32_t ok = 0, bad = 0, untouched = 0, outside = 0, red = 0;
+  for (uint32_t y = 0; y < SIZE; y++) {
+    char row[SIZE + 1]; row[SIZE] = 0;
+    for (uint32_t x = 0; x < SIZE; x++) {
+      uint32_t w = px[y * SIZE + x], want = covered((int)x - shift, (int)y) ? colour : CLEAR_WORD;
+      row[x] = w == colour ? '#' : w == CLEAR_WORD ? '.' : w == 0xdeadbeef ? '-' : '?';
+      untouched += w == 0xdeadbeef; red += w == colour;
+      if (w == want) ok++; else if (bad++ < 8) printf("BAD x=%u y=%u got 0x%08x want 0x%08x\n", x, y, w, want);
+    }
+    printf("ROW %3u %s\n", y, row);
+  }
+  for (uint32_t i = SIZE * SIZE; i < 0x800; i++) outside += px[i] != 0xdeadbeef;
+  printf("RESULT %s ok=%u bad=%u red=%u untouched=%u written_outside=%u\n", bad || outside ? "FAIL" : "PASS", ok, bad, red, untouched, outside);
+  if (!dry) { close(os.fence); close(tl); }
+  if (unref("RGXTDMDESTROYTRANSFERCONTEXT", 137, 1, ot.h)) return -1;
+  return bad || outside ? 1 : 0; // 1: wrong picture, but the job ended, so freeing is safe
+}
+
+int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "--dry")) { dry = 1; argv++; argc--; }
+  if (argc == 4 && !strcmp(argv[1], "--kick")) { colour = (uint32_t)strtoul(argv[2], 0, 16); shift = atoi(argv[3]); if (shift < -8 || shift > 8) return 2; argc = 2; }
+  int stage = argc != 2 ? 0 : !strcmp(argv[1], "--connect") ? 1 : !strcmp(argv[1], "--alloc") ? 2 : !strcmp(argv[1], "--context") ? 3 : !strcmp(argv[1], "--kick") ? 4 : 0;
+  if (!stage) { fprintf(stderr, "usage: rawtri [--dry] --connect | --alloc | --context | --kick [COLOUR_ABGR_HEX SHIFT_PIXELS]\n"); return 2; }
+  setvbuf(stdout, 0, _IOLBF, 0);
+  if (stage >= 3 && load_cmd()) return 1;
+  if (!dry) { fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC); if (fd < 0) { fprintf(stderr, "STOP: open renderD128 errno %d\n", errno); return 1; } }
+  int r = do_connect(), wrong = 0;
+  if (!r && stage >= 2) r = do_alloc();
+  if (!r && stage >= 3) r = do_context();
+  if (!r && stage >= 4) r = do_render();
+  if (!r && stage >= 4) { r = do_copy(); if (r == 1) { wrong = 1; r = 0; } }
+  // After any failure: no clean-up calls; closing the render node lets the kernel release everything in its own order.
+  if (!r && stage >= 3) r = undo_context();
+  if (!r && stage >= 2) r = do_free();
+  if (!r) r = do_disconnect();
+  if (fd >= 0) close(fd);
+  printf("%s\n", r ? "FAILED" : wrong ? "DONE, WRONG PICTURE" : "DONE"); return r || wrong ? 1 : 0;
+}

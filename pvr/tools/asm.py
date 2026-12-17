@@ -17,6 +17,21 @@ def op(name, a, b, neg=None):
     for bits, x in ((fa, a), (fb, b)) + ((((84, 85), neg),) if neg else ()):
         for s, k in enumerate(bits): v = v & ~(1 << k) | (x >> s & 1) << k
     return v.to_bytes(n, "little")
+# Memory groups (ISA-NOTES "Loads and stores"; fields tested by predicting vendor code, never run as our own code).
+LD = "4e8905001e020c188005800000020080"    # vendor load of v[b+32k], 2 elements (nld_2); registers as the vendor chose them
+ST = "4e450400180e0818f007800000020080" # vendor store v[b+32k], 3 elements (nst_3)
+def _mem(t, cnt, words, stride, f=None):
+    v = int.from_bytes(bytes.fromhex(t), "little")
+    for bits, x in ((tuple(range(73, 79)), cnt), ((87, 88, 89), words), (tuple(range(98, 114)), stride)) + ((((42, 43, 44, 50), f),) if f is not None else ()):
+        assert 0 <= x < 1 << len(bits)
+        for s, k in enumerate(bits): v = v & ~(1 << k) | (x >> s & 1) << k
+    return v.to_bytes(16, "little")
+def ld(cnt, stride, words=1):
+    """Load group: cnt elements of `words` 32-bit words, `stride` bytes apart. Other bits copied from nld_2."""
+    return _mem(LD, cnt, words, stride)
+def st(cnt, f, stride=128, words=1):
+    """Store group of the nst_3 form with count and the 'f' field (equal to the f bits of the program's load)."""
+    return _mem(ST, cnt, words, stride, f)
 CODES = None
 def code(base):
     global CODES
