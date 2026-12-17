@@ -364,7 +364,7 @@ pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Erro
         )));
     }
     if let Some(r) = single_sample_program(f) {
-        let (_, b) = r?;
+        let b = r?.block;
         return Err(unsup(format!(
             "{} [single sample program built, constant block {b:?}: the PixelProgram has no constant-block field yet]",
             crate::varying::SAMPLE_REFUSAL
@@ -738,42 +738,49 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
                 outs[*comp as usize] = o;
             }
         }
-        let form = crate::sample::Form {
-            coord: crate::sample::Coord::Varying,
-            // bias slot 13 with the bias and h uniforms loaded [meas fin_a, fin_rgb]; other layouts: not captured
-            lod: crate::sample::Lod::Bias { slot: 13 },
-            use_: crate::sample::Use::MulUniform,
-            textures: 1,
-            offset: (0, 0),
-            binding: 0,
-        };
-        let s = SingleSample {
-            form,
-            channels: chans,
-            outs,
-        };
-        if outs.contains(&SingleOut::Other) {
-            return Err(unsup(format!(
-                "single sample: consumer other than channel or channel x half uniform {outs:?}"
-            )));
-        }
-        // the two captured shapes only (fin_a, fin_rgb; phone PASS): the vendor emits the same full-rgba sample group
-        // for the alpha-only read, so the channel set does not reach the group [meas fin_a]
+        // the captured shapes only (fin_a, fin_rgb, captex2 x_id / x_rrr / x_aaaa; vendor runs PASS). The channel set
+        // does reach the group: an r-only read emits another sample group (x_rrr), alpha-only does not (fin_a)
         let h = match outs[0] {
             SingleOut::MulHalf(_, b, o) => (b, o),
             _ => (u32::MAX, 0),
         };
         let m = |c| SingleOut::MulHalf(c, h.0, h.1);
-        let a_shape = chans == 0x8 && outs == [m(3), m(3), m(3), SingleOut::Chan(3)];
-        let rgb_shape = chans == 0xf && outs == [m(0), m(1), m(2), SingleOut::Chan(3)];
-        if !(a_shape || rgb_shape) {
+        let ch = SingleOut::Chan;
+        let a_shape = chans == 0x8 && outs == [m(3), m(3), m(3), ch(3)];
+        let rgb_shape = chans == 0xf && outs == [m(0), m(1), m(2), ch(3)];
+        let rrr_shape = chans == 0x1 && outs == [m(0), m(0), m(0), ch(0)];
+        let id_shape = chans == 0xf && outs == [ch(0), ch(1), ch(2), ch(3)];
+        let aaaa_shape = chans == 0x8 && outs == [ch(3); 4];
+        if chans == 0xf && outs == [m(3), m(2), m(1), ch(0)] {
+            return Err(unsup(
+                "single sample (h*s.abg, s.r): captured (captex2 x_bgra), but its write word 8213686a (form \
+                 8202006a, output registers 4-5) is in one vendor program only and no own run: not in the write table",
+            ));
+        }
+        if !(a_shape || rgb_shape || rrr_shape || id_shape || aaaa_shape) {
             return Err(unsup(format!(
-                "single sample: channels {chans:#x}, outputs {outs:?}: only h*s.a x3, s.a (fin_a) and h*s.rgb, s.a \
-                 (fin_rgb) are captured"
+                "single sample: channels {chans:#x}, outputs {outs:?}: only h*s.a x3, s.a (fin_a), h*s.rgb, s.a \
+                 (fin_rgb), h*s.r x3, s.r (x_rrr), s.rgba (x_id) and s.aaaa (x_aaaa) are captured"
             )));
         }
-        let _ = (a_shape, rgb_shape, h);
-        Ok(s)
+        let form = crate::sample::Form {
+            coord: crate::sample::Coord::Varying,
+            // bias slot 13 with the bias (and h) uniforms loaded [meas fin_a, fin_rgb, captex2]; other layouts: not captured
+            lod: crate::sample::Lod::Bias { slot: 13 },
+            use_: if id_shape || aaaa_shape {
+                crate::sample::Use::Output
+            } else {
+                crate::sample::Use::MulUniform
+            },
+            textures: 1,
+            offset: (0, 0),
+            binding: 0,
+        };
+        Ok(SingleSample {
+            form,
+            channels: chans,
+            outs,
+        })
     })())
 }
 
@@ -787,7 +794,7 @@ pub enum BlockWord {
 /// The single-sample program in the fin layout plus its constant block: word 0 = the bias (f32), word 1 = h (half
 /// widened exactly to f32 at commit). The command side DMAs the block where fin's one uniform block lands; the
 /// program reads them where fin_a / fin_rgb do (bias slot 13, h register FIN_H_REG). Other shapes: refused by name.
-pub fn single_sample_program(f: &Func) -> Option<Result<(Vec<u32>, Vec<BlockWord>), Error>> {
+pub fn single_sample_program(f: &Func) -> Option<Result<SinglePixel, Error>> {
     let bias = f.insts.iter().find_map(|x| match x.op {
         Op::Sample { bias: Some(b), .. } => uniform_word(f, b),
         _ => None,
@@ -795,28 +802,40 @@ pub fn single_sample_program(f: &Func) -> Option<Result<(Vec<u32>, Vec<BlockWord
     single_sample(f).map(|r| {
         let s = r?;
         let (bb, bo) = bias.ok_or_else(|| unsup("single sample: bias not a uniform word"))?;
-        let SingleOut::MulHalf(_, hb, ho) = s.outs[0] else {
-            return Err(unsup("single sample: no h"));
+        let bw = BlockWord::F32 {
+            binding: bb,
+            byte: bo,
         };
-        let words = if s.channels == 0x8 {
-            fin_a_program(&s)?
-        } else {
-            fin_rgb_program(&s)?
+        let (words, doutu_hi) = match s.outs[0] {
+            SingleOut::MulHalf(..) if s.channels == 0x8 => (fin_a_program(&s)?, 4),
+            SingleOut::MulHalf(..) if s.channels == 0x1 => (fin_rrr_program(&s)?, 4),
+            SingleOut::MulHalf(..) => (fin_rgb_program(&s)?, 4),
+            _ if s.channels == 0x8 => (fin_aaaa_program(&s)?, 2),
+            _ => (fin_id_program(&s)?, 2),
         };
-        Ok((
+        // the second block word: h widened, or (no h) the bias again so the block keeps fin's 2-word shape
+        let w1 = match s.outs[0] {
+            SingleOut::MulHalf(_, hb, ho) => BlockWord::HalfToF32 {
+                binding: hb,
+                byte: ho,
+            },
+            _ => bw,
+        };
+        Ok(SinglePixel {
             words,
-            vec![
-                BlockWord::F32 {
-                    binding: bb,
-                    byte: bo,
-                },
-                BlockWord::HalfToF32 {
-                    binding: hb,
-                    byte: ho,
-                },
-            ],
-        ))
+            block: vec![bw, w1],
+            doutu_hi,
+        })
     })
+}
+
+/// A single-sample per-pixel program, its constant block and its DOUTU high word (temporary register count, as the
+/// vendor set it per program: fin_a/fin_rgb/x_rrr 4, x_id/x_aaaa 2, x_bgra 6, x_vc 10 [meas]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SinglePixel {
+    pub words: Vec<u32>,
+    pub block: Vec<BlockWord>,
+    pub doutu_hi: u32,
 }
 
 /// Recognise the shape, or refuse naming the term that differs. Only colour target 0 may be written.
@@ -1561,6 +1580,92 @@ pub fn fin_a_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
     Ok(w)
 }
 
+/// Sample group of an r-only read (bias slot 13, consumer 0x20): the result lands in register 2 (x_rrr's B = C = 2)
+/// [meas captex2 x_rrr only; word 0 bits 13/22/29 differ from the full-rgba 3008303e, meaning UNKNOWN].
+pub const R_ONLY_SAMPLE: [u32; 2] = [0x1048_103e, 0xc040_0d20];
+/// Register of the r-only sample result [meas x_rrr: mul B = 2, move C = 2].
+pub const R_ONLY_REG: u32 = 2;
+
+/// The per-pixel program of the x_rrr shape (out = h * s.r x3, s.r): fin_a's program with the r-only sample group and
+/// B = C = 2 (the register the r-only group writes). Fields: A = FIN_H_REG, B/C = source register, D = output half.
+pub fn fin_rrr_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
+    let h = match s.outs[0] {
+        SingleOut::MulHalf(_, b, o) => (b, o),
+        _ => return Err(unsup("x_rrr program: not the h*s.r x3, s.r shape")),
+    };
+    let m = SingleOut::MulHalf(0, h.0, h.1);
+    if s.channels != 0x1 || s.outs != [m, m, m, SingleOut::Chan(0)] || s.form.use_ != crate::sample::Use::MulUniform
+    {
+        return Err(unsup("x_rrr program: not the h*s.r x3, s.r shape"));
+    }
+    if s.form.lod != (crate::sample::Lod::Bias { slot: 13 }) {
+        return Err(unsup("x_rrr program: bias slot other than 13 not captured"));
+    }
+    let mut w = vec![SAMPLE_START];
+    w.extend(R_ONLY_SAMPLE);
+    let mut g = FIN_A_MUL.to_vec();
+    crate::varying::put(&mut g, &FA, FIN_H_REG, "A (h register, fin layout only)")?;
+    crate::varying::put(&mut g, &FB, R_ONLY_REG, "B (sample register)")?;
+    w.extend(g);
+    w.extend(FIN_A_COPY0);
+    let mut g = vec![FIN_A_COPY1];
+    crate::varying::put(&mut g, &FD, 1, "D (output half)")?;
+    w.extend(g);
+    let mut g = MOVE_GROUP.to_vec();
+    crate::varying::put(&mut g, &FC, R_ONLY_REG, "C (sample register)")?;
+    crate::varying::put(&mut g, &FD, 1, "D (output half)")?;
+    w.extend(g);
+    w.extend([0x8001_01dc, write_word_allowed(0x8012_6c6a)?, 0x8000_031c]);
+    Ok(w)
+}
+
+/// The per-pixel program of the x_id shape (out = s.rgba, bias slot 13): start, sample group (sample::encode, consumer
+/// 0x08), then the iterator-colour tail of varying::MOVE_TAIL (`800101dc 0000029c 80040000 8012686a` end) [meas
+/// captex2 x_id, word for word].
+pub fn fin_id_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
+    let c = SingleOut::Chan;
+    if s.channels != 0xf || s.outs != [c(0), c(1), c(2), c(3)] || s.form.use_ != crate::sample::Use::Output {
+        return Err(unsup("x_id program: not the s.rgba shape"));
+    }
+    let sg = crate::sample::encode(&s.form).map_err(unsup)?;
+    let mut w = vec![SAMPLE_START];
+    w.extend(sg.words);
+    w.extend(&crate::varying::MOVE_TAIL[1..]);
+    Ok(w)
+}
+
+/// x_aaaa (out = s.aaaa) groups after the sample group: (constant bits, C, D) [meas captex2 x_aaaa only; the 0x28
+/// consumer and these move forms are seen in this one program; C = 1/0 here does not follow the channel-register
+/// reading of the other runs (meaning UNKNOWN), so the program is emitted whole for this shape only].
+pub const AAAA_SAMPLE_W1: u32 = 0xc040_0d28;
+pub const AAAA_GROUPS: [(&[u32], u32, u32); 4] = [
+    (&[0x0002_8e03, 0x0000_0808, 0x8000_9e00], 1, 1),
+    (&[0x0002_8e03, 0x0040_0818, 0x8000_0500], 0, 1),
+    (&[0x8402_8e0b], 1, 0),
+    (&[0x0082_8e03, 0x0040_0a08, 0x8000_0500], 1, 1),
+];
+
+/// The per-pixel program of the x_aaaa shape (bias slot 13): start, the full sample group with consumer 0x28, the 4
+/// groups of AAAA_GROUPS, then `800101dc`, the write word (form 8002006a, the captured 8013686a), end.
+pub fn fin_aaaa_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
+    if s.channels != 0x8 || s.outs != [SingleOut::Chan(3); 4] || s.form.use_ != crate::sample::Use::Output {
+        return Err(unsup("x_aaaa program: not the s.aaaa shape"));
+    }
+    let sg = crate::sample::encode(&s.form).map_err(unsup)?;
+    if sg.words != [0x3008_303e, 0xc040_0d08] {
+        return Err(unsup("x_aaaa program: sample form other than the captured bias slot 13"));
+    }
+    let mut w = vec![SAMPLE_START, sg.words[0], AAAA_SAMPLE_W1];
+    for (k, c, d) in AAAA_GROUPS {
+        let mut g = k.to_vec();
+        crate::varying::put(&mut g, &FC, c, "C")?;
+        crate::varying::put(&mut g, &FD, d, "D (output half)")?;
+        w.extend(g);
+    }
+    w.extend([0x8001_01dc, write_word_allowed(0x8012_6c6a)?, 0x8000_031c]);
+    Ok(w)
+}
+
 #[cfg(test)]
 mod fin_tests {
     use super::*;
@@ -1668,4 +1773,75 @@ mod fin_tests {
         t.outs[3] = SingleOut::MulHalf(3, 0, 4);
         assert!(fin_rgb_program(&t).is_err());
     }
+    fn form(use_: crate::sample::Use) -> crate::sample::Form {
+        crate::sample::Form {
+            coord: crate::sample::Coord::Varying,
+            lod: crate::sample::Lod::Bias { slot: 13 },
+            use_,
+            textures: 1,
+            offset: (0, 0),
+            binding: 0,
+        }
+    }
+
+    /// captex2 (vendor, 2026-12-18 01:04, all PASS): GPU-address dumps made from the logs in intrdec/captex2
+    fn same_x(w: &[u32], name: &str) {
+        let Some(c) = captured(&format!("{SP}/intrdec/captex2/{name}.va.ta3d")) else {
+            eprintln!("{name} capture absent: skipped");
+            return;
+        };
+        assert_eq!(w.len(), c.len(), "{name}");
+        for (i, (a, b)) in w.iter().zip(&c).enumerate() {
+            if *a == 0x8012_6c6a {
+                assert_eq!(a & !WRITE_OPEN_BITS, b & !WRITE_OPEN_BITS, "{name} write form");
+            } else {
+                assert_eq!(a, b, "{name} word {i}: {a:08x} vs {b:08x}");
+            }
+        }
+    }
+
+    #[test]
+    fn x_rrr_matches_capture() {
+        let m = SingleOut::MulHalf(0, 0, 4);
+        let s = SingleSample {
+            form: form(crate::sample::Use::MulUniform),
+            channels: 0x1,
+            outs: [m, m, m, SingleOut::Chan(0)],
+        };
+        same_x(&fin_rrr_program(&s).unwrap(), "x_rrr");
+        let mut t = s.clone();
+        t.outs[3] = SingleOut::Chan(3);
+        assert!(fin_rrr_program(&t).is_err());
+    }
+
+    #[test]
+    fn x_id_matches_capture() {
+        let c = SingleOut::Chan;
+        let s = SingleSample {
+            form: form(crate::sample::Use::Output),
+            channels: 0xf,
+            outs: [c(0), c(1), c(2), c(3)],
+        };
+        let w = fin_id_program(&s).unwrap();
+        same_x(&w, "x_id");
+        // the exact captured write word, not only its form
+        assert_eq!(w[w.len() - 2], 0x8012_686a);
+        let mut t = s.clone();
+        t.outs = [c(2), c(1), c(0), c(3)];
+        assert!(fin_id_program(&t).is_err());
+    }
+
+    #[test]
+    fn x_aaaa_matches_capture() {
+        let s = SingleSample {
+            form: form(crate::sample::Use::Output),
+            channels: 0x8,
+            outs: [SingleOut::Chan(3); 4],
+        };
+        same_x(&fin_aaaa_program(&s).unwrap(), "x_aaaa");
+        let mut t = s.clone();
+        t.form.lod = crate::sample::Lod::Bias { slot: 1 };
+        assert!(fin_aaaa_program(&t).is_err());
+    }
+
 }

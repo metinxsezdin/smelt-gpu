@@ -381,17 +381,17 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         .iter()
         .any(|i| matches!(i.op, crate::ir::Op::Sample { .. }))
     {
-        // the fin_a / fin_rgb shapes with their constant block; every other sample stays refused
+        // the captured single-sample shapes (isel::single_sample) with their constant block; every other sample stays refused
         return match crate::isel::single_sample_program(f) {
             Some(r) => {
-                let (words, block) = r?;
+                let p = r?;
                 Ok(PixelProgram {
-                    words,
-                    // [guess: the multiply form's 4; check against the fin PDS before an own run]
-                    doutu_hi: DOUTU_HI_MUL,
+                    words: p.words,
+                    // per program, as the vendor set it in the same capture [meas fin, captex2]
+                    doutu_hi: p.doutu_hi,
                     state: describe(f)?,
                     uniform: None,
-                    block,
+                    block: p.block,
                 })
             }
             None => Err(unsup(SAMPLE_REFUSAL)),

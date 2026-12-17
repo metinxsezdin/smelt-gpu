@@ -390,3 +390,27 @@ collides with the temporary-read form of ISA-FRAG-NOTES 147; stitching cap23 b_u
 two harnesses). Batch captex2 prepared, not run (5 runs, fin layout, `fin_gen.py SP/captex2 x`, predictions sha256
 `7b53a7b6...`, README there): x_bgra, x_aaaa, x_rrr, x_id, x_vc (result x varying x uniform, for the 16,295 group).
 x_aaaa's picture cannot tell the channel (grad alpha = 1); its words can.
+
+## 9. captex2 read, 2026-12-18 (vendor runs 01:04, 5/5 PASS; offline decode, groups in $PVRSP/intrdec/captex2)
+**Frozen predictions (picture words, sha256 7b53a7b6... verified): 5/5 exact, MAXDIFF 0.** The field expectations
+of section 8 were not frozen; scored here anyway: x_bgra B = 3/2/1, C = 0 right, but the outputs went to D = 4/5, not
+0/1 (write word 8213686a); x_rrr expected B = C = 0, got 2/2 with another sample group (1048103e); x_aaaa expected C = 3,
+got C = 1/0 with consumer byte 0x28. 2 of 3 field predictions wrong.
+
+Fields (all fin + captex2 runs, FA/FB/FC/FD of ISA-FRAG 8):
+- B (multiply 2nd source) = source register: 0,1,2 fin_rgb; 3 fin_a, x_bgra; 2 x_rrr; 0,1,5,6,7 x_vc.
+- C (move source) = source register: 3 fin_rgb/fin_a; 0 x_bgra; 2 x_rrr; 8 x_vc; 7,8,9,13 fin_wk.
+- D = destination register (pairs of f16 halves): 0/1 fin_rgb/fin_a/fin_wk, 2/3 fin_vc, 4/5 x_bgra. The write word's
+  source follows it: bit 15 for 2 (fin_vc 8013e86a), bit 25 for 4 (x_bgra 8213686a).
+- Which register holds which channel is a property of the sample group: full rgba group (consumer 0x20/0x08) = identity;
+  the r-only group (x_rrr, 1048103e c0400d20) puts r in register 2; the 0x28 group (x_aaaa): its C = 1/0 does not
+  fit the identity reading, UNKNOWN. The channel set does reach the group (r-only differs; a-only (fin_a) does not).
+- DOUTU high word = temporaries: 4 fin_a/fin_rgb/x_rrr, 6 x_bgra, 2 x_id/x_aaaa, 10 x_vc.
+- Multiply group length (1/2/3 words) is not a function of the output channel (fin_rgb 1,3,2 vs x_bgra 2,3,1).
+
+Compiler (isel single_sample): added x_rrr (fin_a's program, r-only sample group, B = C = 2), x_id (encode Output +
+MOVE_TAIL, exact words), x_aaaa (whole captured program for this shape only); doutu per program; tests word for word
+against captex2. Refused: (h*s.abg, s.r) (write form 8202006a in one vendor program, no own run: needs an own phone
+run first); (h*s.rgb, other alpha) (no capture). Census run1: compiles 25,329 -> 25,971; drawable 24,386 -> 24,954
+binds (6 -> 11 states); sampling first refusal 27,351 -> 26,709. Next: own phone runs of x_rrr / x_id / x_aaaa, and
+of x_bgra to admit write form 8202006a.
