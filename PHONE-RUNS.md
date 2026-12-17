@@ -217,3 +217,8 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
     HEADER_PIPE_BLEND). **PASS** 1024/1024 (inside 128), same frozen prediction `ff9a4c77` tol 2. Our compiled premultiplied-over write
     (`isel::premul_over`, `f4b22c6a`) blends on hardware once ISPA bit 25 is set. Still vendor's: vertex program, pass/PDS words, texture state.
     Next: the 3-target iOS layout (c1 RGBA16F, c2 R32F memoryless) with this draw. PHONE-STOP put back.
+- 2026-12-18 00:18, under the user's yes for `pm3` (`$B/ios3pm/pm3`). iOS 0, no fault, TA 997 us, 3D 4 us, clean-up 0 errors.
+  - pm3 = pm2's draw in the iOS 3-target layout (c0 BGRA8 stored, c1 RGBA16F and c2 R32F memoryless, tile offsets 0/2/1): 54 words vs pm2,
+    10 from our passes.rs, 35 from captures (clear program from capios ff1, second-background programs from cap21 B_lin_32), 9 by the
+    single->B rule. **PASS** 1024/1024 (inside 128), same frozen prediction `ff9a4c77`. Not covered: the partial-render reload path.
+    Census after marking this layout measured: drawable 300 -> 24,386 binds = 18.0 % (6 of 302 pipeline states). PHONE-STOP put back.

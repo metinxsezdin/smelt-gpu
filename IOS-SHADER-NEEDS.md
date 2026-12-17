@@ -576,3 +576,7 @@ The first row is not overstated, but it is a format block.
   3. branch on a value refused earlier: 307 (0.2 %) / 38,813 (28.6 %)
   4. 16-bit memory: 312 (0.2 %) / 58,292 (43.0 %)
   5. unsupported intrinsic call: 390 (0.3 %) / 70,428 (52.0 %)
+
+### 2026-12-18 00:25: after pm3
+`census.py` counts c1 RGBA16Float and c2 R32Float as measured (`IOS3_EXTRA`, phone run pm3). Compiles 25,329 = 18.7 %; **drawable 24,386 binds
+= 18.0 %, 6 of 302 pipeline states** (was 300 = 0.2 %). 44 words of the pass in pm3 still come from captures (PHONE-RUNS.md pm3).

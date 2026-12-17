@@ -178,6 +178,7 @@ PM_COLS = {}  # pso key -> colour indices with premultiplied-over blending (fill
 
 # what the command side can draw today (smelt-cmd passes.rs / draws.rs), checked after both functions compile
 DRAW_FORMATS = {'BGRA8Unorm', 'RGBA8Unorm'}
+IOS3_EXTRA = {(1, 'RGBA16Float'), (2, 'R32Float')}
 VERTEX_HEADERS = {4, 5, 6, 8, 10, 12}  # draws::vertex_header (10: 0x08500050, 0f371b6)
 
 
@@ -191,6 +192,9 @@ def draw_refusals(cols, vout, pm=()):
             # pm2 (PHONE-RUNS.md 2026-12-18, PASS 1024/1024): our compiled premul over write (f4b22c6a) blends on BGRA8 with ISPA bit 25
             if int(c[1:c.index(':')]) not in pm: r.append('draw: blending not measured')
             fmt = fmt[:-6]
+        # pm3 (PHONE-RUNS.md 2026-12-18, PASS 1024/1024): the iOS 3-target layout, c1 RGBA16Float and c2 R32Float memoryless
+        # next to c0 BGRA8, with our premul-over draw writing c0 only
+        if (int(c[1:c.index(':')]), fmt) in IOS3_EXTRA: continue
         if fmt not in DRAW_FORMATS: r.append('draw: target format %s not measured' % fmt)
     m = re.search(r'outputs=(\d+)', vout or '')
     if m and int(m.group(1)) not in VERTEX_HEADERS: r.append('draw: %s vertex outputs (no vertex header)' % m.group(1))
