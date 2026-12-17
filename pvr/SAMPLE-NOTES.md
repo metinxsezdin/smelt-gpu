@@ -218,3 +218,13 @@ coordinates (v0.xy*0.5 + k), unequal weights, o0 BGRA8 + o1 RGBA16F (weights rev
 - Seen-to-work encoding to copy (simple order): prologue group, sample group(s) back to back, then the same consumer
   groups as for a varying, with word 1 bit 9 on the last ALU group, then the end groups. Copy whole programs of this
   shape; do not schedule across samples.
+
+### 6.3 Batch regs (SP/regs, tools/regs_gen.py, 8 runs agreed with a180a67ee73be1ea0; 19:07, no stop)
+Pictures 8/8 as predicted (hash committed before the run). Main program = third segment. [meas, offline reading]
+- Sample word 1 bits 0-5 differ per run and per sample and look like the destination: a1/a2/a4 (results only
+  written) 0x08, a3/a8 (one sample, then ALU) 0x20, a6 s0/s1/s2 = 0x06/0x07/0x1f, L4 = 0x05/0x15/0x07/0x06 [guess:
+  destination register; the unit (1 or 4 registers) not tied yet].
+- The c0 write when a sample goes straight out: group `0000029c 80xx0000` after the `..dc` mark, with word 1 byte 2 =
+  0x04 (a1, a2), 0x10 (a4), 0x20 (a6) [meas]; a2 (c1 = s0) has the same write group with one ALU group before it.
+- Decode of the source fields is shared with a180a67ee73be1ea0 (output writes) and a8f0e907a6d33f129 (temps); no
+  rule in sample.rs until one field is tied on both sides.
