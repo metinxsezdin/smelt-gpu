@@ -412,3 +412,44 @@ Every varying feeds the fragment output (sum of literal vectors = c3965a21, tol 
 R5 (`822025ba`, a word the vendor never emitted) = exp_r4 (doubled), R6 (bit 7 only) = exp_r3 (mirrored), R7 (bits 10-11 = 0) =
 exp_r1, 32/32 rows each. So slot = bit 7 | bits 8-9 << 1 holds on the GPU for slots 0-3 (bit 7 is not inert), and the counter
 in bits 10-11 is not needed for this program. Bits 19 and 26 still rest on captures (cap5).
+
+## 11. Batch cap5 results: 23 vertex captures (vendor driver, 2026-12-17, iOS off), analysed offline
+`runcap.py SP/cap5` (lock taken, PHONE-STOP absent, iOS count 0 before every run, uptime 134878 s at start and never going back (runcap checks it before each run), no fault,
+no device lost): 23/23 ran. Pictures as predicted: 16 PASS, 7 FAIL that pred.txt expected (o01, o02, o15, o16, o19, o22
+read maps; o02 draws nothing). Output in `SP/cap5/out`, log `SP/cap5/runs.txt`; phone folder removed.
+
+### 11.1 Score of the unchanged predictions (pred.txt)
+- Per run, the hypothesis named first or the one that survives: **22 R, 0 P, 1 W.** W = o21 (flat + smooth: H1 said
+  "location order either way"; the flat location goes after the smooth one). Losing alternatives: H19 (bit 19 follows the
+  source) dead on o05/o06/o20; H26 (bit 26 = end mark) dead on o06/o07; Al (4-aligned slots) dead on o09-o13; Ps4 dead on
+  o17/o18; Ao4 dead on o16.
+- `vtxout.py` with the section-10 decode, unchanged: 16/23 captures, 194/226 slots. Misses: o07/o08/o22 (dst 16-19 and
+  S16-S19 need a bit outside 10.1, as predicted, not its position), o17/o18 (src.json had no slot for the point size / clip
+  literal), o21 (flat order), o20 (tool: rounded floats in src.json did not match the literal exactly; fixed, not a decode miss).
+
+### 11.2 Decode now [fit on o07_n4, o17_psize_v, o21_flatmix = FIT5; held-out the other 20]
+| Bits | Field | Evidence |
+|---|---|---|
+| 19 | dst bit 3 | held-out: o05/o06/o07/o08/o20/o21/o22 with distinct sources (H19 dead) |
+| 26 | src bit 3, also on non-last groups | held-out: S8-S15 in o05-o08, o21 |
+| **28** | **dst bit 4** (slots 16-19) | fit o07; held-out o08 (S sources), o22 (R sources) |
+| **29** | **src bit 4** (S16-S19) | fit o07; held-out o08 |
+| 15 (bank 1) | R4/R5 read directly = src bit 2 as for S | held-out o15, o22 |
+| 24 / 25 | not last / last group | all 23 |
+| 20-23 | 4 on non-last groups; last group 1, 2 or 8 (8 when the last is a varying/psize slot, 1/2 for gl_Position) | [meas], meaning [unk] |
+Slot layout: 0-3 gl_Position; varyings packed by component in location order (float, vec2: no alignment, o09-o13);
+**smooth locations first, flat locations after them** (o21: flat loc 0 at 8-11, smooth loc 1 at 4-7; only 1 capture
+with both, v23 has one flat only); gl_PointSize / gl_ClipDistance after the varyings (o17/o18 slot 8; v27/v28 slot 4 with
+none). Shared literals in first-read order, now up to S19.
+`vtxout.py` after the update: cap5 fit 3/3 (41/41 slots), held-out 20/20 (187/187); every R/S group also re-encodes
+byte for byte with `enc()` (new check). Old: cap3/vert + cap4/out 6/6 and 25/25 (110/110).
+
+### 11.3 Second binding [held-out, `vtx.py vbcheck SP/cap5/out` 23/23 byte for byte]
+cap5 entries added to FETCH_CFG with the section-10.3 rules unchanged: binding 1 attribute at ao = words of binding 0
+(vec4 -> ao 4: o14/o15/o22; vec3 -> **ao 3, packed**, o16, Ao3), its own stride word and {base, size}. `vtx.py check`
+SP/tri SP/fragcap still 6/6 and 16/16; vbcheck cap3 + cap4 still 4/4 and 21/21.
+
+### 11.4 Open
+- Where flat vs smooth is told to the iterator (fragment PDS / state words): not compared in this batch.
+- Bits 20-23 and 10-11 (counter, not needed per R7), ALU temp numbering (bits 16-17), dst/src >= 32 (not seen).
+- Bits 28/29 rest on captures; one raw run with a dst 16+ group would put them on the GPU.

@@ -188,6 +188,15 @@ FETCH_CFG = {
 for _n in ('v20_tmp', 'v21_tmp8', 'v22_vary', 'v23_flat', 'v24_v2', 'v25_two', 'v26_attr', 'v27_psize', 'v28_clip',
            'v29_w2', 'v30_neg', 'v01_yx', 'v02_zw', 'v03_w1z', 'v04_z0', 'v06_ord'):
     FETCH_CFG[_n] = FETCH_CFG['v00_vb']
+# cap5 (sh/genvout.py, VERTEX-NOTES 11): all held out. vattr2=2: binding 1 attribute packed right after binding 0's
+_B2 = dict(stride=8, addr=VB1, size=24)
+for _n in ('o00_ctrl', 'o03_zw_after', 'o04_n1', 'o05_n2', 'o06_n3', 'o07_n4', 'o08_n4rev', 'o09_f1', 'o10_f2', 'o11_f3',
+           'o12_f4', 'o13_vec2x2', 'o17_psize_v', 'o18_clip_v', 'o19_mix', 'o20_dup', 'o21_flatmix'):
+    FETCH_CFG[_n] = FETCH_CFG['v00_vb']
+for _n in ('o01_v4yx', 'o02_v4wzyx'): FETCH_CFG[_n] = FETCH_CFG['v08_vec4']
+for _n in ('o14_v4b2', 'o15_v4b2dir', 'o22_n4attr'):
+    FETCH_CFG[_n] = ([B1(16), _B2], [dict(binding=0, ao=0, n=4), dict(binding=1, ao=4, n=2)])
+FETCH_CFG['o16_v3b2'] = ([B1(12), _B2], [dict(binding=0, ao=0, n=3), dict(binding=1, ao=3, n=2)])
 
 
 def vbcheck(dirs):

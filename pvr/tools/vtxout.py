@@ -6,8 +6,10 @@ from one set of captures and tested slot by slot on the others. See pvr/VERTEX-N
   vtxout.py dec WORD...   decode output-group words
 
 Decode ([fit] on FIT, everything else held out):
-  dst  = bit 7 | bits 8-9 << 1 | bit 19 << 3          output slot: 0-3 = gl_Position x y z w, then varyings / psize
-  src  = bits 12-13 | bit 15 << 2 | bit 26 << 3       register number
+  dst  = bit 7 | bits 8-9 << 1 | bit 19 << 3 | bit 28 << 4   output slot: 0-3 = gl_Position x y z w, then varyings
+         (packed, smooth before flat, each location in order), then point size / clip distance
+  src  = bits 12-13 | bit 15 << 2 | bit 26 << 3 | bit 29 << 4   register number
+  (bits 28/29 fit on o07_n4 of cap5 [FIT5]; bits 19/26 confirmed held out on cap5 with distinct sources)
   bank = bit 18 (1: unified-store register R, where the vertex fetch puts the attributes at ao..; 0: shared S)
   bit 14 = 1 with bank 1, 0 with bank 0 in every sample [meas]; bits 16-17 non-zero = ALU-written temp (T) [meas]
   bits 10-11 = 1,2,3,1,2,3... over the output groups of a program (not slot, not source) [meas, meaning unk]
@@ -22,6 +24,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from vtx import load_va, rd, usc_groups, PDS, USC, STREAM  # noqa: E402
 
 FIT = ['v00_vb', 'v01_yx', 'v06_ord', 'v22_vary', 'v24_v2', 'v25_two']   # the rule was read from these (2026-12-17)
+FIT5 = ['o07_n4', 'o17_psize_v', 'o21_flatmix']   # cap5: bits 28/29, psize after the varyings, flat after smooth
+# Slot layout fixes for cap5 runs whose src.json (written before the runs) lacks a slot or used location order:
+# ('append', v) = point size / clip literal after the varyings; ('flat', [locs]) = these vec4 locations go last
+LAYOUT = {'o17_psize_v': ('append', 3.), 'o18_clip_v': ('append', .75), 'o21_flatmix': ('flat', [0])}
 
 F = lambda x: struct.unpack('<I', struct.pack('<f', x))[0]
 C = [33 / 255, 90 / 255, 150 / 255, 195 / 255]
@@ -45,8 +51,8 @@ SRC = {
 
 
 def dec(w):
-    dst = (w >> 7 & 1) | (w >> 8 & 3) << 1 | (w >> 19 & 1) << 3
-    r = (w >> 12 & 3) | (w >> 15 & 1) << 2 | (w >> 26 & 1) << 3
+    dst = (w >> 7 & 1) | (w >> 8 & 3) << 1 | (w >> 19 & 1) << 3 | (w >> 28 & 1) << 4
+    r = (w >> 12 & 3) | (w >> 15 & 1) << 2 | (w >> 26 & 1) << 3 | (w >> 29 & 1) << 4
     if w >> 16 & 3: src = 'T%d.%d' % (w >> 16 & 3, r)     # ALU temp: register numbering not decoded
     else: src = ('R%d' if w >> 18 & 1 else 'S%d') % r
     return dict(dst=dst, src=src, ctr=w >> 10 & 3, last=w >> 25 & 1, b14=w >> 14 & 1, bank=w >> 18 & 1)
@@ -54,9 +60,10 @@ def dec(w):
 
 def enc(dst, src, ctr, last, base):
     """Re-encode slot/source into a vendor word `base` (all other bits kept). src 'Sn' or 'Rn'."""
-    r = int(src[1:]); w = base & ~(1 << 7 | 3 << 8 | 1 << 19 | 3 << 12 | 1 << 15 | 1 << 26 | 3 << 10)
-    w |= (dst & 1) << 7 | (dst >> 1 & 3) << 8 | (dst >> 3 & 1) << 19
-    w |= (r & 3) << 12 | (r >> 2 & 1) << 15 | (r >> 3 & 1) << 26 | ctr << 10
+    r = int(src[1:]); assert dst < 32 and r < 32
+    w = base & ~(1 << 7 | 3 << 8 | 1 << 19 | 1 << 28 | 3 << 12 | 1 << 15 | 1 << 26 | 1 << 29 | 3 << 10)
+    w |= (dst & 1) << 7 | (dst >> 1 & 3) << 8 | (dst >> 3 & 1) << 19 | (dst >> 4 & 1) << 28
+    w |= (r & 3) << 12 | (r >> 2 & 1) << 15 | (r >> 3 & 1) << 26 | (r >> 4 & 1) << 29 | ctr << 10
     return w
 
 
@@ -82,12 +89,30 @@ def capture(p):
     return dict(fao=fao or [0], sh=sh, groups=groups)
 
 
+def layout(name):
+    v = list(SRC[name]); fx = LAYOUT.get(name)
+    if fx and fx[0] == 'append': v.append(fx[1])
+    elif fx and fx[0] == 'flat':
+        locs = [v[4 + 4 * l:8 + 4 * l] for l in range((len(v) - 4) // 4)]
+        v = v[:4] + sum([x for l, x in enumerate(locs) if l not in fx[1]], []) + sum([locs[l] for l in fx[1]], [])
+    return v
+
+
+def shreg(c, x):
+    """shared registers holding float x (src.json floats are rounded: match within 1e-6 relative)"""
+    r = []
+    for v, rs in c['sh'].items():
+        f = struct.unpack('<f', struct.pack('<I', v))[0]
+        if abs(f - x) <= 1e-6 * max(1., abs(x)): r += rs
+    return sorted(r)
+
+
 def expected(name, c):
     out = []
-    for v in SRC[name]:
+    for v in layout(name):
         if v is None: out.append(None)
         elif isinstance(v, str): out.append('R%d' % (c['fao']['AB'.index(v[0])] + int(v[1:])) if 'AB'.index(v[0]) < len(c['fao']) else 'R?')
-        else: out.append('/'.join('S%d' % r for r in c['sh'].get(F(v), [])) or 'S?')   # any register holding it
+        else: out.append('/'.join('S%d' % r for r in shreg(c, v)) or 'S?')   # any register holding it
     return out
 
 
@@ -103,11 +128,13 @@ def main(a):
         for name in sorted(SRC):
             p = os.path.join(dr, name + '.va.ta3d')
             if not os.path.exists(p): continue
-            c = capture(p); part = 'fit' if name in FIT else 'held-out'
+            c = capture(p); part = 'fit' if name in FIT + FIT5 else 'held-out'
             exp = expected(name, c); g = [dec(w) for w in c['groups']]
             by = {}
             for x in g: by.setdefault(x['dst'], []).append(x['src'])
             uniq = all(len(v) == 1 for v in by.values()) and sorted(by) == list(range(len(exp)))
+            rt = all(enc(x['dst'], x['src'], x['ctr'], 0, w) == w for x, w in zip(g, c['groups']) if x['src'][0] in 'RS')
+            uniq = uniq and rt                   # encoder round trip on every R/S group
             ok = 0
             for k, e in enumerate(exp):
                 got = by.get(k, ['-'])[0]
