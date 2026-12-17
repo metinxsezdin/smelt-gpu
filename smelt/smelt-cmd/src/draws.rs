@@ -281,7 +281,7 @@ pub fn layout_ext(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Program
         };
         let sh_off = add(&sh, r4(sh.len()), &mut area);
         let st = lit + 0x10;
-        let newpipe = prev.is_some_and(|q| (q.sh_code, q.vs_code) != (pi.sh_code, pi.vs_code));
+        let newpipe = prev.is_some_and(|q| q != pi);
         let blendch = prev.is_some_and(|q| q.blend != pi.blend);
         let header = if k == 0 {
             assert!(!pi.blend, "draw 0 with blending: full state not modelled");

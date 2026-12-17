@@ -212,11 +212,12 @@ def write_expect(path, draws):
         alt, aedge = expect(draws, False)
     with open(path, 'w') as f:
         f.write('# rows: letters per colour, ? = edge (not predicted), . = clear\n')
-        cols = {CLEAR: '.', RAWTRI_COLOUR: 'R', GREEN: 'G', BLUE: 'B', YELLOW: 'Y', MAGENTA: 'M', WHITE: 'W'}
+        cols = {CLEAR: '.', RAWTRI_COLOUR: 'R', GREEN: 'G', BLUE: 'B', YELLOW: 'Y', MAGENTA: 'M', WHITE: 'W', RED: 'r',
+                rbswap(RAWTRI_COLOUR): 'q'}
         for name, im, ed in (('A', img, edge),) + ((('B', alt, aedge),) if alt else ()):
             f.write('PICTURE %s edges=%d hash=%s\n' % (name, len(ed), '%08x' % fnv(im) if not ed else 'n/a'))
             for y in range(32):
-                f.write('ROW %2d %s\n' % (y, ''.join('?' if (x, y) in ed else cols[im[y][x]] for x in range(32))))
+                f.write('ROW %2d %s\n' % (y, ''.join('?' if (x, y) in ed else cols.get(im[y][x], '*') for x in range(32))))
             for y in range(32):
                 for x in range(32):
                     if (x, y) not in ed: f.write('PX %s %03x %08x\n' % (name, y * 32 + x, im[y][x]))
@@ -361,11 +362,107 @@ def verify(d, log):
               ' '.join('%03x:%08x/%08x' % (i, tg.get(i, 0), e[i]) for i in bad[:8])))
 
 
+# ------------------------------------------------------------------ pipelines and many draws (DRAWS-NOTES 8): layout from smelt-cmd
+# The layout comes from smelt-cmd `draws::layout_ext` (examples/draws_objs), so the rules live in one place.
+# Pipeline 1 = our second fragment program: a copy of the fragment USC program (read from BASE at run time) at U_FRAG2
+# with the source field S (word 0 bits 14, 21, 25 [meas, held-out; ISA-FRAG-NOTES]) of G0 and G2 exchanged (R <-> B),
+# and its own 0xed entry ED2 (same PDS programs as entry 0xd1). Its draws show the push colour with R and B exchanged.
+RED = 0xff0000ff
+U_FRAG2, ED2 = 0xe000249700, 0xd2
+SMELT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'smelt')
+
+
+def rbswap(c): return (c & 0xff00ff00) | (c >> 16 & 0xff) | (c & 0xff) << 16
+
+
+def grid(n, cell=4, cols=8):
+    out = []
+    for k in range(n):
+        x, y = (k % cols) * cell, (k // cols % cols) * cell
+        out.append([(x, y), (x + cell, y), (x, y + cell)])
+    return out
+
+
+PAL = [GREEN, BLUE, YELLOW, MAGENTA, WHITE]
+SETS2 = {
+    'p0ctl': [(0, B0()), (0, D([(1, 1), (11, 1), (1, 7)], GREEN))],
+    'p1sw': [(0, B0()), (1, D([(1, 1), (11, 1), (1, 7)], BLUE))],
+    'p2back': [(0, B0()), (1, D([(1, 1), (11, 1), (1, 7)], BLUE)), (0, D([(31, 1), (21, 1), (31, 7)], BLUE))],
+    'n40': [(0, B0())] + [((k + 1) % 2, D(c, PAL[k % 5])) for k, c in enumerate(grid(39))],
+    'n200': [(0, B0())] + [((k + 1) % 2, D(c, PAL[k % 5])) for k, c in enumerate(grid(199))],
+}
+
+
+def layout2(draws, pipes):
+    lines = ['P ' + ' '.join('%x' % v for v in p) for p in pipes]
+    for pi, d in draws:
+        lines.append('D %x ' % pi + ' '.join('%x' % v for v in d['push'] + d['colour'] + [d['count'], d['first']]))
+    import subprocess
+    exe = os.path.join(SMELT, 'target', 'debug', 'examples', 'draws_objs')
+    out = subprocess.run([exe], input='\n'.join(lines), capture_output=True, text=True, check=True).stdout
+    r = {'O': {}}
+    for l in out.splitlines():
+        f = l.split()
+        if f[0] == 'O': r['O'][int(f[1], 16)] = [int(x, 16) for x in f[2:]]
+        else: r[f[0]] = [int(x, 16) for x in f[1:]]
+    return r
+
+
+def build2(base, name, out):
+    spec = SETS2[name]
+    draws, _ = resolve([d for _, d in spec])
+    m = mkown.generate(base, linear=True, keep22=False)
+    for va in mkown.LIN_DROP + [0xf040010000]:
+        b = m.buf[va]; b[2][:] = [0] * len(b[2]); b[3][:] = [None] * len(b[3])
+    def clear(a, n):
+        b, i = m.find(a); b[2][i:i + n // 4] = [0] * (n // 4); b[3][i:i + n // 4] = [None] * (n // 4)
+    clear(CONSTS + 0x170, 0x1000 - 0x170); clear(PDS_DATA, 0x400); clear(STREAM, 0x1000)
+    draws[0]['push'] = [m.find(CONSTS + 4 * i)[0][2][i] for i in range(7)]
+    draws[0]['colour'] = [m.find(CONSTS + 0x20 + 4 * i)[0][2][8 + i] for i in range(4)]
+    lit = LITS
+    P0 = [0x1db0, 0x10001da8, mkown.U_VS, mkown.U_SH, mkown.U_FRAG, mkown.ED_INDEX, 0, 0] + lit
+    P1 = [0x1db0, 0x10001da8, mkown.U_VS, mkown.U_SH, U_FRAG2, ED2, 0, 0] + lit
+    pipes = [P0, P1] if any(p for p, _ in spec) else [P0]
+    r = layout2([(p, d) for (p, _), d in zip(spec, draws)], pipes)
+    s = r['S']; term = r['TERM'][0]
+    # limits: everything inside the buffers rawtri maps, and inside the areas cleared above or untouched by mkown
+    lim = {CONSTS: 0x20000, PDS_DATA: 0x20000, STREAM: 0x20000}
+    assert 4 * len(s) + 16 <= lim[STREAM], 'stream too long'
+    for a, ws in r['O'].items():
+        for va, n in lim.items():
+            if va <= a < va + n: assert a + 4 * len(ws) <= va + n, 'object %#x crosses its buffer' % a
+        m.find(a); m.find(a + 4 * len(ws) - 4)
+    for a, ws in sorted(r['O'].items()): m.put(a, ws, 'O', 'draws_objs object %#x' % a)
+    m.put(STREAM, s, 'O', 'draws_objs VDM stream')
+    m.put(mkown.STATE_RECORD, [r['SR'][0]], 'O', 'state record: (term+0x10)>>3')
+    m.put(mkown.STATE_RECORD + 8, [r['SR'][1]], 'O', 'state record word 2')
+    for off, v in zip((0x54, 0x1d0, 0x1e8), r['OFF']): m.c('3D', off, v, 'O', 'render/bg/eot PDS data')
+    if len(pipes) > 1:
+        fr = [m.find(mkown.U_FRAG + 4 * i)[0][2][m.find(mkown.U_FRAG + 4 * i)[1]] for i in range(15)]
+        import mkfpatch
+        G, cur, at = [], [], 0
+        for i, x in enumerate(fr):
+            cur.append(i)
+            if x >> 31: G.append(cur); cur = []
+        assert [len(g) for g in G] == [2, 3, 2, 3, 4, 1] and [mkfpatch.get_s(fr[g[0]]) for g in G[:4]] == [1, 2, 3, 4], 'fragment program shape'
+        f2 = list(fr); f2[G[0][0]] = mkfpatch.set_s(fr[G[0][0]], 3); f2[G[2][0]] = mkfpatch.set_s(fr[G[2][0]], 1)
+        m.put(U_FRAG2, f2, 'O', 'our second fragment program: base fragment program with S of G0/G2 exchanged')
+        e1, e2 = 0xed00000000 + 16 * mkown.ED_INDEX, 0xed00000000 + 16 * ED2
+        ent = [m.find(e1 + 4 * i)[0][2][m.find(e1 + 4 * i)[1]] for i in range(3)]
+        m.put(e2, ent, 'O', 'our second 0xed entry (copy of entry %#x)' % mkown.ED_INDEX)
+    d = os.path.join(out, name); mkown.write(m, d)
+    ex = [dict(dd, colour=rbswap(dd['colour']) if p else dd['colour']) for p, dd in spec]
+    img, edge, alt = write_expect(os.path.join(d, 'expect.txt'), ex)
+    print('%-6s draws %d pipes %d stream %#x bytes, consts end %#x, term %#x, edges %d hash %s' % (
+        name, len(spec), len(pipes), 4 * len(s), term + 0x50, term, len(edge), '%08x' % fnv(img) if not edge else 'n/a'))
+
+
 def main(a):
     if not a: print(__doc__); return 2
     if a[0] == 'check': return check(a[1])
     if a[0] == 'check11': return check11(a[1])
     if a[0] == 'verify': return verify(a[1], a[2])
+    if a[0] == 'build2': build2(a[1], a[3], a[2]); return 0
     base, out, which = a
     for n in (RUN_ORDER if which == 'all-sets' else [which]): build(base, n, out)
     return 0

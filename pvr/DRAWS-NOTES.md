@@ -161,3 +161,9 @@ Rules (implemented in `smelt-cmd/src/draws.rs` `layout_ext`; tests `smelt-cmd/te
 Tests: fit 23/23 (35133/35133 words), held-out 12/12 (25609/25609). The held-out set did not stay clean for draws.rs: rule 16 (push-block form),
 the size of the 0x183 state, and the term count/state-record form were fixed after b08/b10/b11 failures, so these held-out numbers are not blind.
 Not yet done: mkdraws.py port of rules 11-16; own multi-pipeline runs (these need a second own program pair and an 0xed entry).
+Own runs (18:50, `SP/pipes17d`, inputs from `mkdraws.py build2` = smelt-cmd `draws_objs` = `layout_ext`, so there is one implementation):
+p0ctl (byte-identical to the d2 input that passed earlier), p1sw (draw 1 on pipeline 2: our fragment program with S of G0/G2
+exchanged, 0xed entry 0xd2, state 0x181; R and B swapped as predicted), p2back (0, 1, 0), n40 and n200 (pipelines alternating;
+2 KiB push moves, 4 KiB stream padding, 2/8-pair term). All 5 PASS, bad 0; fences 16-903 us. Before the runs the streams were
+compared with cap17 f02/f05/f16/f22: the only differences were the constants base and the program addresses.
+Fix found by that comparison: a pipeline change is any change of pipeline, not only of the PDS code words (draws.rs).
