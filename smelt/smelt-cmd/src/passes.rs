@@ -207,7 +207,8 @@ pub struct ClearSetup {
     pub dma2_dest: Option<u32>,
     /// Sample groups in the reload program.
     pub reload_samples: u32,
-    /// The clear values the first DMA reads, slot order [guess: order not checked by a capture].
+    /// The clear values the first DMA reads: with any LOAD attachment the word 0x04001100 first, then the CLEAR
+    /// attachments' words in attachment order [meas cap10/cap14 l01 l03, cap19 B (c0 load: 04001100 0 3c003404 0)].
     pub clear_values: Block,
 }
 
@@ -218,6 +219,10 @@ pub fn clear_setup(atts: &[Attachment]) -> Result<ClearSetup, Error> {
         + if live.iter().any(|a| a.load == LoadOp::Load) { 1 } else { 0 };
     let reload = if atts[0].format == AttFormat::R32f && atts.len() > 1 && lay.words <= 4 { 0 } else { live.len().max(1) as u32 };
     let mut v = Block::new("clear values", 0);
+    if live.iter().any(|a| a.load == LoadOp::Load) {
+        v.words.push(0x0400_1100);
+        v.src.push(Some(crate::Src { kind: Measured, name: "load marker word (first with a LOAD attachment)" }));
+    }
     for a in atts.iter().filter(|a| a.load == LoadOp::Clear) {
         for &c in &a.clear[..a.format.words() as usize] {
             v.words.push(c);
@@ -476,6 +481,14 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         Placed { va: EOT_USC_VA, block: eot },
         Placed { va: clear_va, block: cs.clear_values },
     ]);
+    // the second DMA's one word: the term vector's emit word, bit 2 set when an attachment loads [meas cap6/10/14:
+    // 04001104 in all 8 load runs, 04001100 / 04003100 (textured) otherwise, left as layout_prog wrote it]
+    if atts.iter().any(|a| a.load == LoadOp::Load) {
+        let mut w = Block::new("second DMA word (load)", 0);
+        w.words.push(0x0400_1104);
+        w.src.push(Some(crate::Src { kind: Measured, name: "emit word | 4 with a LOAD" }));
+        b.mem.push(Placed { va: second_va, block: w });
+    }
     if let Some((usc, data)) = pl.pr {
         let spm = pass_spm(atts, w, h, d.target.linear());
         b.mem.push(Placed { va: usc, block: pr_program(atts, w, h, spm)? });
