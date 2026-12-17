@@ -520,7 +520,7 @@ pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[cr
     if single {
         return Ok(PassDraws {
             places: PassPlaces { render_data: render, bg_data: o.bg_off, eot_data: o.eot_off, usc_word, pr: None },
-            clear_va: o.term + 4 * (term_words - 1),
+            clear_va: o.term + 4 * (term_words - 5),
             draws: o,
         });
     }
@@ -533,9 +533,10 @@ pub fn pass_draws(atts: &[Attachment], draws: &[crate::draws::DrawIn], ext: &[cr
     o.eot_off = render + 0x20;
     Ok(PassDraws {
         places: PassPlaces { render_data: render, bg_data: render + 0x10, eot_data: render + 0x20, usc_word, pr: None },
-        // the term vector ends with the emit word (layout_ext: term + 4 * (count + 6)); the clear values replace it
-        // [open: lod13 n4 (two cleared targets) may place them earlier; not checked]
-        clear_va: o.term + 4 * (term_words - 1),
+        // the clear values sit 4 words before the end of the term vector: term + 4 * (term words - 5) [fit cap19 5/5
+        // with the shader's real literal block (state0 checked too); the old "last word" rule only fit while the
+        // literal block was 0x10 too short]
+        clear_va: o.term + 4 * (term_words - 5),
         draws: o,
     })
 }

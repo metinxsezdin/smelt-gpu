@@ -19,7 +19,7 @@ fn rgba16f_fbc_and_image_state_per_size() {
         let e = d.check().unwrap_err().to_string();
         assert!(e.contains("SPM state +0x20 whole word measured at 32x32 optimal only"), "{e}");
     }
-    let mut d = desc(64, 64);
+    let mut d = desc(74, 6); // below the rule's 20-pixel side (64x64 is inside the rule since 36db112)
     assert!(d.check().unwrap_err().to_string().contains("not in passes::RGBA16F_SIZES"));
     d = desc(32, 32);
     assert!(d.check().unwrap_err().to_string().contains("PDS data +0x88"));

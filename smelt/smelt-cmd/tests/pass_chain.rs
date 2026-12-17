@@ -206,15 +206,23 @@ fn pass_draws_placement_cap19() {
         // fragment PDS data as the captures show it (ATTACH-NOTES 15): colour push 4 words to dst 2 plus literals 2 words to
         // dst 8 with DOUTU; B_premul (no push colour) one literal DMA of 4 words to dst 2, no DOUTU
         let lit = dp.consts + 0x100;
+        // the draw state: VDM stream word 18 -> state address >> 2 (ptrcheck.py); the fragment literal block is
+        // everything from consts + 0x100 up to it, taken from the capture (the shader's constants: compiler input)
+        let st_cap = 0x80_0000_0000 + 4 * rd(&tr, 0xeb_0000_2000 + 18 * 4, 1)[0] as u64;
+        let lits = vec![rd(&tr, lit, ((st_cap - lit) / 4) as usize)];
+        let fd_len = lits[0].len();
         let fd = if run == "B_premul_32" {
-            DrawProg { lits: vec![], frag: vec![Dma { src: Src::Va(lit), dst: 2, words: 4 }], frag_doutu: false, shared: None, vs_outputs: 4 }
+            DrawProg { lits, frag: vec![Dma { src: Src::Lit(0), dst: 2, words: 4 }], frag_doutu: false, shared: None, vs_outputs: 4 }
         } else {
-            DrawProg { lits: vec![], frag: vec![Dma { src: Src::Va(dp.consts + 0x20), dst: 1, words: 4 }, Dma { src: Src::Va(lit), dst: 8, words: 2 }],
+            DrawProg { lits, frag: vec![Dma { src: Src::Va(dp.consts + 0x20), dst: 1, words: 4 }, Dma { src: Src::Lit(0), dst: 8, words: 2 }],
                 frag_doutu: true, shared: None, vs_outputs: 4 }
         };
         let p = pass_draws(&sh(s), &[d], &[e], &[Pipe::of(&dp)], &dp, 0x924e0, &[Some(fd)]).unwrap();
         println!("{run}: render {:#x} (capture {:#x}), bg {:#x} ({:#x}), eot {:#x} ({:#x}), clear {:#x} ({:#x})",
             p.places.render_data, t3[0x54 / 4], p.places.bg_data, t3[0x1d0 / 4], p.places.eot_data, t3[0x1e8 / 4], p.clear_va, clear);
+        println!("{run}: clear {:#x} (capture {clear:#x}) lits {:#x}", p.clear_va, 4 * fd_len);
+        println!("{run}: state0 {:#x} (capture {st_cap:#x})", p.draws.state0.0);
+        assert_eq!(p.draws.state0.0, st_cap, "{run}: draw state address");
         assert_eq!(p.clear_va, clear, "{run}: clear values address");
         assert_eq!((p.places.render_data, p.places.bg_data, p.places.eot_data), (t3[0x54 / 4], t3[0x1d0 / 4], t3[0x1e8 / 4]), "{run}: PDS offsets");
     }
