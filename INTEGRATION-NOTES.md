@@ -12,7 +12,10 @@ Nothing in iDroid was changed. This is a proposal; every iDroid change needs the
   `command.rs:1006 CommandBuffer::commit` -> `submit.rs:3590 submit` (one timeline-semaphore signal per batch).
 - Render encoder -> `render_encoder.rs:1132`, `cmd_begin_rendering` (dynamic rendering); two-subpass render pass
   (`render_pass.rs:886`) for in-place reads ("own inputs"). Pipelines: `render.rs:1322 new_render_pipeline_state`
-  (AIR -> SPIR-V), `create_graphics_pipelines` at `render.rs:3306/3567/3575`, `own.rs:183`.
+  (AIR -> SPIR-V), `create_graphics_pipelines` at `render.rs:3306/3567/3575`, `own.rs:183` and `own.rs:283`.
+  Checked by opening the files (metal2vulkan 3a385b9, reims-vgpu 15d8d38): render.rs lines and `cmdbuf.rs:1761
+  decode_command_buffer` are right; the search agent missed `own.rs:283`. Per-pass point: `cmdbuf.rs:4556`
+  `cb.render_encoder(ON, &pass)` (one call per guest render encoder); commit `cmdbuf.rs:1126 cb.commit(ON)`.
 - Memory: surface RAM is a memfd made by gpu-host (`gpu-host.cpp:364`); imports are dma-buf and host pointer
   (`import.rs:71-73,1082`); exports dma-buf (`export.rs`). Textures are OPTIMAL tiling; images placed over guest
   memory are LINEAR (`surface.rs:114-143`, dma-buf with the linear DRM modifier `surface.rs:677`). Shared memory type:
@@ -94,11 +97,147 @@ pass share, because almost every pass also contains a pipeline with a refusal ou
 present pass (no library blob, ~10 % of passes, one per frame) has no Smelt version. A first run inside iOS makes sense
 when the per-pass share is visible (a few %, i.e. one shape-B pass type); re-run this script after each compiler step.
 
+## 3b. Which feature order opens passes [meas, script `smelt/tools/pass_greedy.py`]
+The scenarios in section 3 open nothing, because every pass is blocked by several reasons at once. Here every pass
+gets all its reasons: the refusals of all its pipelines, named more finely than census.py does (census.py's "other" is split up, and
+its intrinsics are named), plus pass reasons:
+- attachment shape or format not built;
+- colour-0 size not in ATTACH-NOTES 13 `PASS_SIZES` (32, 64, 128, 100x36, 1080x2410);
+- drawable of unknown size;
+- textures bound;
+- the host present pass.
+Pass reasons are a model of smelt-cmd as it is written up, not a run [guess].
+
+**Split of "other" [meas]:** "extractvalue from Val(N)" (a struct member read from a value that the
+lowering keeps as a plain value) appears in 116 pipelines, 43 % of binds and 80 % of passes. In 105 of 106 specialised functions it comes with a
+texture-form refusal, so it is almost surely the struct that a texture sample returns [guess on the cause; code
+`compiler/src/lower.rs:895`]. The rest is small: local pointers (alloca), null struct constants, output undef, a local array and insertvalue.
+
+| reason | pipelines | binds | % binds | passes blocked | % passes |
+|---|---|---|---|---|---|
+| vertex: attr * scale + offset (cap22 pending) | 218 | 91098 | 67.2 | 16319 | 86.3 |
+| fragment: struct member of a call result (texture sample / intrinsic returning a struct) | 116 | 58334 | 43.1 | 15121 | 80.0 |
+| pass: colour-0 size not in PASS_SIZES | - | - | - | 14417 | 76.2 |
+| pass: 1 texture bound | - | - | - | 13879 | 73.4 |
+| fragment: control flow (branches) | 143 | 55160 | 40.7 | 9460 | 50.0 |
+| fragment: 16/8-bit integers | 120 | 51330 | 37.9 | 7739 | 40.9 |
+| fragment: any/all on bool vectors | 116 | 50987 | 37.6 | 7435 | 39.3 |
+| fragment: texture sample offset, D2, lod bias | 88 | 49249 | 36.3 | 7303 | 38.6 |
+| fragment: texture sample offset, D2, lod level | 7 | 6808 | 5.0 | 6807 | 36.0 |
+| fragment: clamp / saturate | 68 | 19780 | 14.6 | 5412 | 28.6 |
+| vertex: matrix form not captured | 26 | 13729 | 10.1 | 5239 | 27.7 |
+| pass: 2+ textures bound | - | - | - | 4796 | 25.4 |
+| fragment: colour attachment input (in-place read) | 99 | 39862 | 29.4 | 4684 | 24.8 |
+| pass: colour 0 not created in stream (drawable), size unknown | - | - | - | 4402 | 23.3 |
+| fragment: integer / conversion ops | 18 | 4652 | 3.4 | 3156 | 16.7 |
+| fragment: fma / fmuladd | 31 | 3296 | 2.4 | 2862 | 15.1 |
+| fragment: 16-bit memory | 2 | 10043 | 7.4 | 2730 | 14.4 |
+| fragment: texture sample offset, D2, lod bias const | 20 | 2263 | 1.7 | 2013 | 10.6 |
+| fragment: intrinsic air.fwidth | 18 | 2875 | 2.1 | 2005 | 10.6 |
+| pass: host present pass (source library) | 1 | 1877 | 1.4 | 1877 | 9.9 |
+| vertex: output undef / not plain | 1 | 1876 | 1.4 | 1876 | 9.9 |
+| vertex: 16/8-bit integers | 48 | 26461 | 19.5 | 1375 | 7.3 |
+| fragment: intrinsic air.dot | 28 | 1874 | 1.4 | 1168 | 6.2 |
+| fragment: intrinsic air.mix | 24 | 1709 | 1.3 | 1101 | 5.8 |
+| fragment: intrinsic air.fast_sqrt | 22 | 1614 | 1.2 | 1036 | 5.5 |
+| fragment: null struct constant | 5 | 6436 | 4.8 | 830 | 4.4 |
+| pass: attachment format RG32Float | - | - | - | 545 | 2.9 |
+| pass: depth/stencil attachment | - | - | - | 545 | 2.9 |
+| fragment: load/GEP through a local pointer (alloca / threadgroup) | 4 | 256 | 0.2 | 256 | 1.4 |
+| fragment: GEP index not 32-bit | 4 | 256 | 0.2 | 256 | 1.4 |
+| fragment: 64-bit integers | 4 | 256 | 0.2 | 256 | 1.4 |
+| fragment: extra colour outputs | 8 | 405 | 0.3 | 253 | 1.3 |
+| fragment: point coordinate input | 8 | 449 | 0.3 | 184 | 1.0 |
+| vertex: depth / point-size output | 8 | 449 | 0.3 | 184 | 1.0 |
+| fragment: intrinsic air.fast_floor | 4 | 229 | 0.2 | 181 | 1.0 |
+| pass: attachment format fmt542 | - | - | - | 167 | 0.9 |
+| fragment: intrinsic air.fmin | 7 | 146 | 0.1 | 146 | 0.8 |
+| fragment: intrinsic air.fast_rsqrt | 10 | 258 | 0.2 | 129 | 0.7 |
+| fragment: intrinsic air.rsqrt | 10 | 258 | 0.2 | 129 | 0.7 |
+| fragment: texture query, D2, lod -, no coord | 2 | 84 | 0.1 | 84 | 0.4 |
+| fragment: depth / point-size output | 4 | 84 | 0.1 | 56 | 0.3 |
+| fragment: intrinsic air.fabs | 3 | 41 | 0.0 | 41 | 0.2 |
+| fragment: intrinsic air.fract | 1 | 32 | 0.0 | 32 | 0.2 |
+| fragment: insertvalue into a value | 1 | 14 | 0.0 | 14 | 0.1 |
+| fragment: local array type | 1 | 14 | 0.0 | 14 | 0.1 |
+| pass: attachment format fmt550 | - | - | - | 5 | 0.0 |
+
+**Greedy order.** Each step adds the feature that opens the most passes (ties broken by draws). Where no single feature opens a pass, the
+best pair among the 15 most blocking is added; where no pair opens one either, the most blocking feature is added and the row
+is marked. Cumulative:
+
+| step | feature added | passes open | % | draws | % | frames all open | % |
+|---|---|---|---|---|---|---|---|
+| 1 | pass: colour-0 size not in PASS_SIZES | 2 | 0.0 | 0 | 0.0 | 0 | 0.0 |
+| 2 | pass: colour 0 not created in stream (drawable), size unknown | 4 | 0.0 | 0 | 0.0 | 0 | 0.0 |
+| 3 | vertex: matrix form not captured | 5 | 0.0 | 4 | 0.0 | 0 | 0.0 |
+| 4 | fragment: 16-bit memory | 27 | 0.1 | 170 | 0.1 | 0 | 0.0 |
+| 5 | pass: 1 texture bound + fragment: control flow (branches) | 170 | 0.9 | 592 | 0.4 | 0 | 0.0 |
+| 6 | pass: host present pass (source library) | 2047 | 10.8 | 2469 | 1.5 | 232 | 12.4 |
+| 7 | vertex: attr * scale + offset (cap22 pending) | 2652 | 14.0 | 3535 | 2.2 | 232 | 12.4 |
+| 8 | fragment: colour attachment input (in-place read) | 3008 | 15.9 | 4854 | 3.0 | 232 | 12.4 |
+| 9 | pass: 2+ textures bound | 3454 | 18.3 | 6171 | 3.8 | 232 | 12.4 |
+| 10 | fragment: struct member of a call result (texture sample / intrinsic returning a struct) + fragment: texture sample offset, D2, lod level | 9138 | 48.3 | 11855 | 7.3 | 232 | 12.4 |
+| 11 | fragment: fma / fmuladd | 10261 | 54.3 | 13796 | 8.5 | 232 | 12.4 |
+| 12 | fragment: texture sample offset, D2, lod bias const | 10265 | 54.3 | 13800 | 8.5 | 232 | 12.4 |
+| 13 | fragment: clamp / saturate | 10562 | 55.8 | 14097 | 8.7 | 232 | 12.4 |
+| 14 | fragment: intrinsic air.fwidth | 10715 | 56.7 | 14556 | 9.0 | 232 | 12.4 |
+| 15 | fragment: intrinsic air.dot + fragment: intrinsic air.mix | 10845 | 57.3 | 14686 | 9.1 | 232 | 12.4 |
+| 16 | fragment: 16/8-bit integers (opens nothing alone: most blocking) | 10845 | 57.3 | 14686 | 9.1 | 232 | 12.4 |
+| 17 | fragment: any/all on bool vectors + fragment: texture sample offset, D2, lod bias | 13111 | 69.3 | 26098 | 16.2 | 234 | 12.5 |
+| 18 | fragment: integer / conversion ops | 15047 | 79.6 | 37867 | 23.4 | 286 | 15.2 |
+| 19 | vertex: output undef / not plain | 16741 | 88.5 | 84667 | 52.4 | 1217 | 64.8 |
+| 20 | fragment: intrinsic air.fast_sqrt | 17278 | 91.4 | 92362 | 57.2 | 1264 | 67.3 |
+| 21 | fragment: extra colour outputs | 17307 | 91.5 | 93048 | 57.6 | 1264 | 67.3 |
+| 22 | fragment: intrinsic air.fmin | 17314 | 91.6 | 93606 | 58.0 | 1266 | 67.4 |
+| 23 | fragment: intrinsic air.fabs | 17323 | 91.6 | 93739 | 58.0 | 1268 | 67.6 |
+| 24 | pass: attachment format fmt550 | 17328 | 91.6 | 93754 | 58.1 | 1268 | 67.6 |
+| 25 | vertex: 16/8-bit integers + fragment: null struct constant | 18054 | 95.5 | 156667 | 97.0 | 1697 | 90.4 |
+
+Reading [meas]:
+- Steps 1-5 are cheap and open almost nothing.
+- **Step 6, the host present pass, opens 10.8 % of passes and the first full frames.** It is 1 pipeline, 1 draw, once per frame.
+- **The big jump is step 10: struct member + sample with lod level, to 48 % of passes but 7 % of draws.** It needs step 7 (`attr*scale+offset`) and
+  textures (step 5) first. These are single-draw passes of one pipeline: a downsample/blur chain [guess from the shape].
+- Draws stay low until the main shader pair opens. That takes branches, any/all, 8/16-bit integers, lod-bias sampling,
+  in-place reads and the vertex "output undef" (steps 16-19). Only then do draws pass 50 % and frames 65 %.
+- The step-1 size rule never decides alone: every size-blocked pass also has shader reasons.
+
+Smallest pipeline sets (greedy cover, pass-level reasons assumed solved; "host present" pipelines included):
+
+- 1 % of passes: 1 pipelines open 5679 passes: 020335d65f
+  - 020335d65f: fragment: struct member of a call result (texture sample / intrinsic returning a struct); fragment: texture sample offset, D2, lod level; vertex: attr * scale + offset (cap22 pending)
+- 5 % of passes: 1 pipelines open 5679 passes: 020335d65f
+  - 020335d65f: fragment: struct member of a call result (texture sample / intrinsic returning a struct); fragment: texture sample offset, D2, lod level; vertex: attr * scale + offset (cap22 pending)
+- 25 % of passes: 1 pipelines open 5679 passes: 020335d65f
+  - 020335d65f: fragment: struct member of a call result (texture sample / intrinsic returning a struct); fragment: texture sample offset, D2, lod level; vertex: attr * scale + offset (cap22 pending)
+
+So for a first 1 %, 5 % and 25 % of passes, the answer is one pipeline: **020335d65f** (hash = sha256 of its key in pass_greedy.py,
+first 10 hex digits). Alone it covers 5,679 passes (30 %), because each of those passes holds only it. It still needs vertex
+`attr*scale+offset` (cap22), sample with lod level, the struct member, and the pass reasons (1 texture, its target size).
+
+## 3c. The present pass [meas + code]
+- Measured: 1,877 passes, one per frame (9.9 % of passes), 1 draw each, 1 texture bound. Colour 0 is RGBA8Unorm 780x1740,
+  private, load dontCare, store store. No depth, no blending. The library comes from source, so there is no blob in the recording.
+- Code: the functions are reims-vgpu's own `displayPresentVertex` / `displayPresentFragment`
+  (`reims-vgpu-vulkan/src/gpu/shaders.metal:19-36`, `core/display/pipeline.rs:13-18`); iDroid's code, not Apple's.
+  - Vertex: position (float4) and texture coordinate (float2) are read from two constant buffers indexed by `vertex_id`;
+    there are no vertex attributes.
+  - Fragment: one 2D sample, normalized coordinates, clamp to edge, linear filter, implicit lod, output = the sample.
+  - A second variant with a gamma table (1D-array texture) and a colour matrix exists (same file, :72). It was not bound in run1 [meas: 1 pipeline only].
+- What a Smelt version needs:
+  - buffer loads indexed by `vertex_id` in the vertex stage;
+  - one linear clamped 2D sample;
+  - an RGBA8 single target at 780x1740 (not in PASS_SIZES; optimal tile words for that size not captured);
+  - the guest frame's texture readable by our GPU context: it is an IOSurface over the memfd, so linear and shareable (section 2).
+- Because it is host code, Smelt can carry a hand-built version (fixed USC/PDS program), with no compiler needed. **This is
+  the cheapest way to have full frames counted at all.** Without it no frame is all-Smelt.
+
 ## 4. Proposed first step (small, switchable, cannot break iOS) [proposal]
 Step 0, **shadow mode, no picture from Smelt reaches the screen**:
 - Switch: `SMELT_SHADOW=1` via gpu-host `--env` (off = unset = no Smelt code runs, no library loaded).
-- Files: metal2vulkan `render.rs` (`new_render_pipeline_state`): ask Smelt's compiler too, record accept/refuse per
-  pipeline (log only). reims-vgpu `decode/cmdbuf.rs` after commit: for a pass whose pipelines all were accepted,
+- Files (checked, see section 0): metal2vulkan `render.rs:1322` (`new_render_pipeline_state`): ask Smelt's compiler too, record accept/refuse per
+  pipeline (log only). reims-vgpu `decode/cmdbuf.rs` at `render_encoder` (4556) to note the pass, after `commit` (1126): for a pass whose pipelines all were accepted,
   record the pass (descriptor, draws, bound buffers) and replay it on Smelt **into Smelt's own private target**
   after the Vulkan command buffer completed, never into guest memory. As a git patch in `gpu/patches/` (iDroid's way).
 - Comparison: read back the Vulkan pass's colour 0 (a copy to a host-visible buffer, `readback.rs`) and Smelt's
@@ -107,6 +246,8 @@ Step 0, **shadow mode, no picture from Smelt reaches the screen**:
 - Fallback: any Smelt error, refusal or fence timeout (5 ms limit as in our tools) turns Smelt off for the rest of the
   boot (sticky flag) and logs once; Vulkan's result is always the one used, so iOS is never affected. A GPU hang in our
   context: the firmware resets that context [guess]; Vulkan's context should survive, which step 0 itself measures.
+- Order of the first passes to shadow (section 3b): first the present pass (hand-built), then the single-pipeline passes of
+  020335d65f.
 - Step 1 (only after step 0 shows zero mismatches): let Smelt write the real attachment for whole command buffers
   that qualify, with the CPU-wait ordering of section 2, same sticky fallback.
 Needs from iDroid: one patch in metal2vulkan, one in reims-vgpu, `--env` use only; nothing in ikernel or the guest.
