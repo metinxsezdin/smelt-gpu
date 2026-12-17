@@ -228,3 +228,9 @@ Pictures 8/8 as predicted (hash committed before the run). Main program = third 
   0x04 (a1, a2), 0x10 (a4), 0x20 (a6) [meas]; a2 (c1 = s0) has the same write group with one ALU group before it.
 - Decode of the source fields is shared with a180a67ee73be1ea0 (output writes) and a8f0e907a6d33f129 (temps); no
   rule in sample.rs until one field is tied on both sides.
+- **Correction (a180a67ee73be1ea0, offline):** word 1 bits 0-5 are NOT the destination (a4: both samples 0x08, read
+  as B 0-3 and B 4-7; lod13 n2 both 0x00). ALU source B (bits 22, 32, 38 + 8 x bit 50) indexes the sample results in
+  blocks of 4, block order = sample issue order (n1, n1c, n2, n2sw; n8 up to B15). Write source: c0 from s0 `8012486a`,
+  from s1 `8012c02a` (bits 11/15 candidate block field, one pair only) [guess].
+- Running-sum shortcut (one fixed sample register): not buildable now. The late samples in n8/n13 carry different word 1
+  codes, and the weights sit in registers loaded outside the program (n4 B 4..7), whose upload is not decoded.
