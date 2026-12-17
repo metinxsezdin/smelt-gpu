@@ -507,7 +507,7 @@ int main(int argc, char **argv) {
   const uint32_t vpc = PC3 ? 48 : 32; // vertex push bytes; the fragment colour follows
   VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, vpc}, {VK_SHADER_STAGE_FRAGMENT_BIT, vpc, 16}};
   VkPipelineLayoutCreateInfo plc = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = VB ? 1 : 2, .pPushConstantRanges = VB ? &pcr[1] : pcr};
-  if (TEX || INATT) { plc.setLayoutCount = 1; plc.pSetLayouts = &dsl; }
+  if (dsl) { plc.setLayoutCount = 1; plc.pSetLayouts = &dsl; } // 2026-12-18: also ubo=1/ubo2=1 without a texture (m16_o0 SIGSEGV: shader used set 0, layout had none)
   VkPipelineLayout pl; CK(vkCreatePipelineLayout(d, &plc, 0, &pl));
   uint32_t *vs, *fs; size_t vl, fl;
   if (load(VB ? "tri_vb.vert.spv" : "tri.vert.spv", &vs, &vl) || load("tri.frag.spv", &fs, &fl)) return 1;
@@ -642,7 +642,7 @@ int main(int argc, char **argv) {
         VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT};
         vkCmdPipelineBarrier(cb[0], VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_DEPENDENCY_BY_REGION_BIT, 1, &mb, 0, 0, 0, 0);
       }
-      if (dr == 0 && (TEX || INATT)) vkCmdBindDescriptorSets(cb[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, 0);
+      if (dr == 0 && dset) vkCmdBindDescriptorSets(cb[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &dset, 0, 0);
       void *pcd = dr ? (void *)&pc2 : (void *)&pc;
       if (PC3) vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 48, pc3v);
       else if (!VB) vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 32, pcd);

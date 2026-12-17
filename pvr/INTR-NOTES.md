@@ -334,3 +334,5 @@ storage), fast_sqrt/fast_rsqrt (no GLSL form).
 Run (coordinator; phone checks as capff2/go.sh; no --stop-on-fail, a FAIL picture is a result):
 `cd /Users/ecemnurerdem/pixel10-powervr-driver && ANDROID_SERIAL=172.19.5.82:5555 python3 pvr/sh/runcap.py $PVRSP/capintr --phone /data/local/tmp/smeltcapintr`
 then, after the fit rules are written, the same with `$PVRSP/capintr/blind`.
+
+- 2026-12-18: capintr m16_o0 SIGSEGV (exit 139) = captri12x bug: ubo=1 without tex built the set 0 layout but left it out of the pipeline layout and never bound it (captri12x.c:510, :645). Fixed (use dsl/dset); earlier ubo=1 runs all had tex=1. New capintr/push/captri (+blind) sha256 ef44ca69...; predictions unchanged.
