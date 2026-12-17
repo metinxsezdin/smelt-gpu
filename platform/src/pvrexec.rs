@@ -508,10 +508,11 @@ impl PvrExecutor {
         if !d.target.fbc() {
             snap.remove(d.layout.fbc_table);
         }
-        let geom = snap.parts.get("ctxG").cloned().unwrap_or_default();
         let sync_placeholder = snap.parts.get("TA").and_then(|w| w.get(0xa0 / 4)).copied().unwrap_or(0);
-        let built = smelt_cmd::build(d, &geom, sync_placeholder).map_err(|e| ExecError::Target(e.to_string()))?;
-        snap.apply(&built).map_err(ExecError::VendorData)?;
+        // build.rs + pds.rs/fixed.rs (OWNBYTES-NOTES 4); SMELT_NEEDED_ONLY=1 clears all but the program ranges.
+        d.check().map_err(|e| ExecError::Target(e.to_string()))?;
+        smelt_cmd::fixed::prepare(&mut snap, d, sync_placeholder, smelt_cmd::fixed::needed_only_from_env())
+            .map_err(ExecError::VendorData)?;
         put_fragment(&mut snap, &d.layout, frag).map_err(ExecError::VendorData)?;
 
         let t = (self.transport)().map_err(ExecError::Kmd)?;

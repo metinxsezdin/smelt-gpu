@@ -81,7 +81,7 @@ Needed words (commands 122 + buffers non-zero in w3: 109 + 137 + 17 + 630 = 893)
 - Against everything phone_tri loads (14065 non-zero words), 13050 are not needed at all [meas for rawtri's path:
   w3, lin, lin22 drew right]. Dropping them is not "generated" and is counted apart.
 
-## 4. Hook-up (proposal for the owners of platform/ and examples/draw.rs; not done here)
+## 4. Hook-up (first proposal; done, see section 6)
 
 In `run_desc` (and draw.rs), after `snap.apply(&built)`:
 ```rust
@@ -107,3 +107,85 @@ the 31 buffers, copy in only the file-needed ranges (OWNGEN `COPIED` list), then
    compiler exists; 249400 tail and eor tail need the store-group decoding (ATTACH/size.rs).
 7. **USC page 0 programs** (66): roles unknown (OWNGEN 3); first test which are needed (split inputs s2_* exist, not run).
 8. **Context store/resume USC programs** (404): largest; decode or keep as a template outside the repo.
+
+## 6. Second batch (2026-12-17, offline; nothing run on the phone)
+
+### 6.1 Hook-up done
+`fixed::prepare(snap, desc, sync, needed_only)` = build with `geom_ctx_input()` + `Snapshot::apply` + `fixed::apply(all_blocks)`.
+pvrexec `run_desc` and examples/draw.rs call it in place of build + apply (owner told first; no conflict).
+Test `prepare_submits_the_same_bytes`: for 32 and 64 optimal, 32 linear RGBA8 (kept layout) and BGRA8, 100x36 and
+1080x2410 linear, the snapshot after `prepare(.., false)` equals the old sequence word for word (commands and every
+buffer; 0 differ, own blocks change 0 words). So the submitted bytes are identical. The platform crate was not
+compiled here: its lockfile only resolves in the main tree. smelt-cmd and its examples build without warnings.
+
+Changed in pds.rs/fixed.rs:
+- halt and jump are marked GUESS and are no longer in any generated block. PDS page 0 +0x100 (the halt) is not
+  generated (s0_2080 PASS without it). A test checks that no generated word decodes as halt or jump.
+- The copy-source +0x10/+0x20/+0x24 constants are taken out of fixed.rs: build.rs already has them (`UNKNOWN_TEX_COPY_*`).
+- New: the PM meta table (11 words) is generated. It is an entry every 0x100 bytes, with
+  +8 = 0xfa_0000_0000 + {0, 0x1000, 0x4000, 0x5000, 0x7000, 0x8000}. This is the same in all 112 inputs, and GFX-NOTES [inf]
+  reads it as the PM buffers.
+
+### 6.2 Needed-only mode (switch, off by default)
+`SMELT_NEEDED_ONLY=1` (pvrexec and draw) makes `prepare` clear every buffer word outside `fixed::NEEDED` first. `NEEDED` lists
+15 address ranges, all program code: USC page 0 (4), context USC, context SP, bg, prbg, 249400 tail, vertex, shared,
+per-pixel, fragment, and eor (2). It lists addresses only. Test `needed_only`:
+- 13303-13305 non-zero words cleared per target; 887-891 buffer words left.
+- 32x32 linear RGBA8, kept layout, compared with mkown's lin22 (PASS on the phone, OWNGEN 6b):
+  - The commands are equal except the TDM command (the copy, unused with `--nocopy`; lin22 zeroes it).
+  - 32 buffer words differ. All of them are in the copy job's buffers (TDM stream 11, copy PDS 7, copy source
+    state 7), plus PDS page 0 +0x100 (the halt, absent here, which s0_2080 showed is not needed).
+- `ptrcheck.py`: ok on all 6 written inputs (SP `obw/needed/*`) and on rawtri.
+
+The two image-state words of section 1 are the FBC-on words (+0x1c = 0x20000) of the target and copy-source states.
+The file still carries them for linear targets. build.rs writes them only for FBC targets. In needed-only mode they are
+0, as in lin22 (PASS). So they are dropped, not generated, and are no longer needed.
+
+**Phone run list (not run; for separate approval)**:
+- Conditions: iOS off, `libikernel` count 0, one run each. Stop at the first surprise or at any fence > 5 ms.
+- Set `SMELT_NEEDED_ONLY=1` only where the table says so; the rawtri 32x32 input is in the folder.
+
+| # | Command | Expected | Other outcome means |
+|---|---|---|---|
+| 1 | `phone_tri --size 32` (switch off) | PASS, as before | setup changed: stop |
+| 2 | `SMELT_NEEDED_ONLY=1 phone_tri --size 32` | PASS, same picture | a cleared word is needed: bisect with draw `--linear --keeplayout` |
+| 3 | `SMELT_NEEDED_ONLY=1 phone_tri --rgba8 --size 32` | PASS | as 2 |
+| 4 | `SMELT_NEEDED_ONLY=1 phone_tri --size 64` | PASS | moved-layout word missing |
+| 5 | `phone_tri --width 1080 --height 2410` (switch off) | PASS, as before | full-screen setup changed: stop |
+| 6 | `SMELT_NEEDED_ONLY=1 phone_tri --width 1080 --height 2410` | PASS | as 2, full screen |
+
+Risk: low-medium. Zeroing whole buffers gave fast N = 0 failures before (b5, b6). The one hang seen came from a zeroed
+PDS stub that is still generated here (u14, s0_80).
+
+### 6.3 Share (full screen 1080x2410 linear BGRA8, needed-only)
+Needed words: 123 commands + 890 buffer words = **1013**.
+- From the file: **616**. USC 564 = page 0 66, context 404, bg 5, prbg 10, 249400 tail 12, vertex 51, shared 5,
+  per-pixel 5, eor 6. PDS SP 52.
+- Generated: **397 / 1013 = 39 %** (was 38 %; 20 % before the first batch). The fragment program's 15 words come from the
+  compiler and are counted as generated.
+- Nothing else in the submitted input comes from the file once the switch is on.
+
+### 6.4 Context SP programs (52 words, still from the file)
+There are four programs at 0xda00012d00/50/90/e0. Each is 8 data words (`00000003 0 a00013b0|a0001410 0000000d 0 31000000|30400000 0
+10000000|0`), then SP words `d1300002 d1340040 d3b3000c b18cd015 e0650207 d008|d000 0067 [d0200003] d0800000 d2800000`.
+- None of the SP words decodes with Mesa's SP layout (PDS-NOTES).
+- The data words are not tied to any field.
+- Only geometry context records point at them (TASK2 [guess]).
+- Not generated: generating them would mean copying them under new names, which this task forbids.
+- Open: decode the SP forms (one capture that varies the stream-out / context state would help), or keep them as caller input.
+
+### 6.5 The 564 USC words: when they run, and what is understood
+| Program | Words | Runs | Evidence | Understood groups |
+|---|---|---|---|---|
+| bg, prbg, per-pixel, shared, vertex, 249400 tail, eor | 5+10+5+5+51+12+6 = 94 | every frame | 3D/PDS pointers of every render (ptrcheck) | only the end groups `1c030080` / `1c070080` |
+| USC page 0 +0 | 3 | every frame [inf] | started by the PDS page 0 stubs, both needed (s0_20, s0_80) | end group only |
+| USC page 0 +0x100, +0x400, +0x800 | 15+1+47 | unknown; +0x800 is context-store shaped [guess: firmware store] | no pointer known; split inputs s2_* not run | end group only |
+| context store/resume (8) | 404 | only on context store/resume (geometry context records) [inf] | not tested (p_ctx.patch, higher risk) | end group only |
+
+- `dis.py` decodes only the end groups in all of them, and `compiler/` emits none of their other groups (checked by search).
+- Background group `0b8e8204 00084080` (also in per-pixel): ISA-NOTES says it differs from a known group in 8 bits; it is not decoded.
+- So none of the 564 can be generated from understood groups yet. No vendor group was put in the repository.
+- Easiest next targets: bg/per-pixel. They are the same 4 groups `0b8e8204 00084080, dc010180, aa760080, 1c030080`,
+  only 3 groups to decode, and one ISA batch varying the clear colour or format would show them.
+- After that, shared (3 groups), then the vertex program (the vertex compiler).
+- The context programs are last. Test first whether an ordinary frame runs them at all: p_ctx.patch, its own approval.

@@ -18,6 +18,7 @@ mod m4;
 pub mod objects;
 pub mod platform;
 pub mod pvrexec;
+pub mod pvrtex;
 pub mod translate;
 
 pub use cmd::{Cmd, CommandList, Executor, RecordingExecutor, Refs};

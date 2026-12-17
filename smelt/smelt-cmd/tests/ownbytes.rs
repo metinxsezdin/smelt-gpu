@@ -232,3 +232,126 @@ fn inventory() {
         let _ = PDS_HEAP;
     }
 }
+
+// ---------------------------------------------------------------- hook-up and needed-only mode
+
+fn same(a: &Snapshot, b: &Snapshot) -> usize {
+    let mut n = 0;
+    for p in smelt_cmd::snap::PARTS.iter().map(|p| p.0) {
+        n += a.parts[p].iter().zip(&b.parts[p]).filter(|(x, y)| x != y).count();
+    }
+    assert_eq!(a.bufs.len(), b.bufs.len());
+    for (x, y) in a.bufs.iter().zip(&b.bufs) {
+        assert_eq!(x.va, y.va);
+        n += x.words.iter().zip(&y.words).filter(|(p, q)| p != q).count();
+    }
+    n
+}
+
+fn targets() -> Vec<(Target, bool)> {
+    let lin = |w, h, f| Target { width: w, height: h, tiling: Tiling::Linear, format: f };
+    vec![(Target::new(32, 32), false), (Target::new(64, 64), false), (lin(32, 32, Format::Rgba8), true),
+        (lin(32, 32, Format::Bgra8), false), (lin(1080, 2410, Format::Bgra8), false), (lin(100, 36, Format::Rgba8), false)]
+}
+
+fn prep(raw: &PathBuf, t: Target, keep: bool) -> (Desc, Snapshot) {
+    let mut d = Desc::new(t);
+    if keep {
+        d.layout = Layout::keep(&t).unwrap();
+    }
+    let mut s = Snapshot::load_tri(raw).unwrap();
+    s.relocate(&Layout::vendor(&Target::new(32, 32)), &d.layout);
+    if !t.fbc() {
+        s.remove(d.layout.fbc_table);
+    }
+    (d, s)
+}
+
+/// The hook-up (fixed::prepare, switch off) submits exactly the bytes of the old sequence
+/// (build with the file's ctxG + apply).
+#[test]
+fn prepare_submits_the_same_bytes() {
+    let Some(raw) = data("rawtri") else { return };
+    for (t, keep) in targets() {
+        let (d, mut old) = prep(&raw, t, keep);
+        let mut new = old.clone();
+        let sync = old.parts["TA"][0xa0 / 4];
+        let built = smelt_cmd::build(&d, &old.parts["ctxG"].clone(), sync).unwrap();
+        old.apply(&built).unwrap();
+        let (_, p) = fixed::prepare(&mut new, &d, sync, false).unwrap();
+        let n = same(&old, &new);
+        eprintln!("{}x{} {:?} {:?}: {n} words differ, own blocks changed {}", t.width, t.height, t.tiling, t.format, p.own_changed);
+        assert_eq!((n, p.own_changed), (0, 0));
+    }
+}
+
+fn write(s: &Snapshot, dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut c = Vec::new();
+    for p in smelt_cmd::snap::PARTS.iter().map(|p| p.0) {
+        c.extend(s.parts[p].iter().flat_map(|w| w.to_le_bytes()));
+    }
+    std::fs::write(dir.join("tri.cmd"), c).unwrap();
+    let mut v = Vec::new();
+    for b in &s.bufs {
+        v.extend(b.va.to_le_bytes());
+        v.extend((4 * b.words.len() as u64).to_le_bytes());
+        v.extend(b.flags.to_le_bytes());
+        v.extend(b.words.iter().flat_map(|w| w.to_le_bytes()));
+    }
+    std::fs::write(dir.join("tri_va.bin"), v).unwrap();
+}
+
+/// Needed-only mode: writes each target's input to $SMELT_OWN_OUT/<name> (for ptrcheck.py) and compares the
+/// 32x32 linear RGBA8 kept-layout input with mkown's lin22 (PASS on the phone, OWNGEN 6b) in $SMELT_CMD_DATA/obw/lin22.
+#[test]
+fn needed_only() {
+    let Some(raw) = data("rawtri") else { return };
+    let out = std::env::var_os("SMELT_OWN_OUT").map(PathBuf::from);
+    for (t, keep) in targets() {
+        let (d, mut s) = prep(&raw, t, keep);
+        let sync = s.parts["TA"][0xa0 / 4];
+        let (_, p) = fixed::prepare(&mut s, &d, sync, true).unwrap();
+        let nz: usize = s.bufs.iter().map(|b| b.words.iter().filter(|w| **w != 0).count()).sum();
+        let name = format!("{}x{}_{}_{}{}", t.width, t.height, if t.linear() { "lin" } else { "opt" },
+            if t.format == Format::Bgra8 { "bgra" } else { "rgba" }, if keep { "_keep" } else { "" });
+        eprintln!("{name}: {} words cleared, {nz} non-zero buffer words left", p.cleared);
+        if let Some(o) = &out {
+            write(&s, &o.join(&name));
+        }
+        if name == "32x32_lin_rgba_keep" {
+            let Some(l) = data("obw/lin22") else { continue };
+            let r = Snapshot::load_tri(&l).unwrap();
+            let mut diff = Vec::new();
+            for b in &s.bufs {
+                let Some(rb) = r.bufs.iter().find(|x| x.va == b.va) else { continue };
+                for (i, (x, y)) in b.words.iter().zip(&rb.words).enumerate() {
+                    if x != y {
+                        diff.push(b.va + 4 * i as u64);
+                    }
+                }
+            }
+            let mut by: std::collections::BTreeMap<u64, usize> = Default::default();
+            for a in &diff {
+                let b = s.bufs.iter().find(|b| b.va <= *a && *a < b.va + 4 * b.words.len() as u64).unwrap();
+                *by.entry(b.va).or_default() += 1;
+            }
+            eprintln!("vs lin22: {} buffer words differ, by buffer {:x?}", diff.len(), by);
+            for p in smelt_cmd::snap::PARTS.iter().map(|p| p.0) {
+                for (i, (a, b)) in s.parts[p].iter().zip(&r.parts[p]).enumerate() {
+                    if a != b {
+                        eprintln!("  {p}+{:#x}: ours {a:08x} lin22 {b:08x}", 4 * i);
+                        // Allowed: the TDM (copy) command, which lin22 zeroes (run with --nocopy).
+                        assert_eq!(p, "TDM");
+                    }
+                }
+            }
+            // Allowed: PDS page 0 +0x100 (the guessed halt: zeroed in s0_2080, PASS), and the copy job's buffers (TDM stream, copy PDS, copy source state, TDM scratch), which lin22
+            // zeroes and a run with --nocopy does not use.
+            for a in &diff {
+                assert!(*a == 0xda_0000_0100 || [0x80_0039_5000u64, 0xda_0003_f000, 0xf0_4003_1000, 0x80_0002_2000].iter().any(|b| *b <= *a && *a < b + 0x20000),
+                    "{a:#x} differs from lin22");
+            }
+        }
+    }
+}

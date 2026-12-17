@@ -16,7 +16,7 @@
 // Run on the phone only with iOS shut down. Kernel driver 26.1.6967606 only.
 
 use smelt_cmd::snap::Snapshot;
-use smelt_cmd::{build, Desc, Draw, Format, Layout, Target, Tiling};
+use smelt_cmd::{Desc, Draw, Format, Layout, Target, Tiling};
 use smelt_kmd::{Buffer, BufferSet, Device, Error, FreeList, HwrtSet, MemContext, Place, RenderContext, RenderContextDesc,
     RenderKick, Result, SyncBlock, Timeline, TransferContext, Transport, Update};
 use std::path::Path;
@@ -168,12 +168,13 @@ pub fn run(t: Box<dyn Transport>, dir: &Path, o: &Opts) -> Result<Outcome> {
         d.width(), d.height(), d.target.tiling, d.target.format, d.layout.image, d.layout.image_size, d.layout.readback, d.layout.consts,
         d.layout.tdm_stream);
     // Everything but the run-time sync address is built now, so a bad input stops before any bridge call.
-    let geom = snap.parts.get("ctxG").cloned().unwrap_or_default();
     // TA +0xa0 keeps the input's word until the kick (so BUILT counts only real changes).
     let sync_placeholder = snap.parts.get("TA").and_then(|w| w.get(0xa0 / 4)).copied().unwrap_or(0);
-    let built = build(&d, &geom, sync_placeholder).map_err(input)?;
-    let (n, changed) = snap.apply(&built).map_err(input)?;
-    println!("BUILT {n} words written, {changed} differ from the input (positions, colour, counts and run-time words are ours)");
+    // build.rs + pds.rs/fixed.rs (OWNBYTES-NOTES 4); SMELT_NEEDED_ONLY=1 clears all but the program ranges.
+    let (_, p) = smelt_cmd::fixed::prepare(&mut snap, &d, sync_placeholder, smelt_cmd::fixed::needed_only_from_env()).map_err(input)?;
+    let (n, changed) = (p.built_written, p.built_changed);
+    println!("BUILT {n} words written, {changed} differ from the input (positions, colour, counts and run-time words are ours); \
+        own {} differ, {} cleared", p.own_changed, p.cleared);
     let dev = Device::connect(t)?;
     let r = job(&dev, &d, &snap, changed).map(|mut o| {
         o.relocated = relocated;

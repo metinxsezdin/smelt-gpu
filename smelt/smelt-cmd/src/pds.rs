@@ -9,7 +9,7 @@
 //! from Mesa), dst 0 = D (DMA to registers), 1 = W (write registers), 2 = U (start a USC task).
 
 use crate::desc::Layout;
-use crate::Kind::{self, Guess, Measured, Unknown};
+use crate::Kind::{self, Measured, Unknown};
 use crate::{Block, Placed};
 
 pub const PDS_HEAP: u64 = 0xda_0000_0000;
@@ -34,9 +34,11 @@ pub enum Op {
     /// Vertex fetch (VERTEX-NOTES 10.3): stride in data word `stride_word`, base address q`base`, DMA control
     /// q`ctrl`, `inst` = per-instance rate. Bits 4-6 = 1 [unknown meaning, constant].
     Fetch { stride_word: u8, base: u8, ctrl: u8, inst: bool },
-    /// `d2800000`: last word of programs that do not end with `dout ... end` [guess: halt].
+    /// GUESS, not decoded: `d2800000`, the last word of programs that do not end with `dout ... end` (halt?).
+    /// Only for decoding and tests: no block this crate submits contains it.
     Halt,
-    /// `dcb4000n`: conditional jump to instruction n [guess].
+    /// GUESS, not decoded: `dcb4000n`, a conditional jump to instruction n? Only for decoding and tests: no
+    /// block this crate submits contains it.
     Jump(u8),
 }
 
@@ -328,11 +330,11 @@ pub fn render_blocks(l: &Layout) -> Vec<Placed> {
     use crate::fixed::*;
     let mut v = Vec::new();
     let at = |off: u32| PDS_HEAP + off as u64;
-    // PDS heap page 0: two USC-start stubs and the halt [meas s0_2080: +0x20 (TA side) and +0x80 (3D side) needed].
-    let mut p0 = Block::new("PDS page 0 stubs", 0x104);
+    // PDS heap page 0: two USC-start stubs [meas s0_2080: +0x20 (TA side) and +0x80 (3D side) needed; the
+    // guessed halt at +0x100 is not needed and not generated].
+    let mut p0 = Block::new("PDS page 0 stubs", 0x84);
     p0.set(0x20, usc_start_code(), Measured, "PDS page 0 +0x20: dout.U data[0:1], data[2] end (TA side)");
     p0.set(0x80, usc_start_code(), Measured, "PDS page 0 +0x80: dout.U data[0:1], data[2] end (3D side)");
-    p0.set(0x100, Op::Halt.encode(), Guess, "PDS page 0 +0x100: halt? (not needed, s0_2080)");
     v.push(Placed { va: PDS_HEAP, block: p0 });
     for i in 0..8 {
         v.push(ctx_program(CTX_PDS + 0x40 * i as u64, CTX_BUF[i / 2], CTX_USC[i]));
@@ -420,5 +422,17 @@ mod tests {
         assert_eq!(s.put(&[2, 3]), 2);
         assert_eq!(s.put(&[4]), 1);
         assert_eq!(s.words(), vec![1, 4, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod no_guess {
+    #[test]
+    fn nothing_submitted_holds_a_guessed_word() {
+        for p in crate::fixed::all_blocks(&crate::desc::Layout::vendor(&crate::desc::Target::new(32, 32))) {
+            for w in &p.block.words {
+                assert!(!matches!(super::Op::decode(*w), Some(super::Op::Halt | super::Op::Jump(_))), "{}", p.block.name);
+            }
+        }
     }
 }
