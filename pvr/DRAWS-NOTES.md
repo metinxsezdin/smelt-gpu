@@ -50,6 +50,17 @@ Addresses: CONSTS = 0x8000375000 (constants buffer), PDS data = 0xda0001f000, st
    (0x20 bytes, stw 0x01020020), records at st + 0x20. Pixels outside the viewport rectangle are clipped (v5).
 9. **vertexOffset** = draw record word 3, two's complement [cap11 o1-o4, x3]. **Index record word 2 = (firstIndex +
    count) x size, the used range**, not the buffer size [cap11 x1-x3].
+10. **Vertex ids** [meas, own runs i32f, vo, all]: gl_VertexIndex = firstVertex + i for non-indexed draws (set `all`
+   drew picture A), index + vertexOffset for indexed draws; firstIndex selects the indices.
+11. **Persistence** [cap11 s4, own run all]: scissor and viewport stay in force for later draws until changed; a draw that
+   changes neither uses the short form.
+12. **3D command** [meas md00 layout, own runs]: 3D +0x54 / +0x1d0 / +0x1e8 = render / bg / eot PDS data offsets (they
+   move to the end of the per-draw blocks). Nothing else in TA/3D changes with the draw count in our runs.
+
+Implementation: `smelt/smelt-cmd/src/draws.rs` (`draws::layout(&[DrawIn], &Programs) -> DrawsOut`: stream, objects,
+3D offsets, term, state-record words). Test `smelt-cmd/tests/draws.rs` with `SMELT_CMD_DATA=SP`: cap4 fit 3/3
+(391/391 words), held-out 6/6 (724/724); cap11 fit 10/10 (1388/1388), held-out 8/8 (1462/1462). Python twin:
+`pvr/tools/mkdraws.py` (`check`, `check11`).
 
 ## 3. Sets and expected pictures (computed before any run; `expect.txt`, PX lines per predicted pixel)
 Draw 0 is always rawtri's baseline triangle (rawtri checks and rewrites its push constants; colour c3965a21).
@@ -88,9 +99,14 @@ words; held-out 8/8, 1434/1434** (vb runs o1/o2: records only).
 | 3 | d4 | 674 / 8 us | PASS, 1020/1020, hash 7b4a0d82 |
 | 4 | i16 | 494 / 7 us | PASS, fff157c5 as predicted |
 | 5 | i32f | 30 / 15 us | PASS, 1022/1022, hash 426df405 (firstIndex picks the lower band) |
+| 6 | ctl again | 456 / 5 us | PASS, fff157c5 |
+| 7 | vo (vertexOffset -3) | 1252 / 18 us | PASS, 1022/1022, hash 209cc530 |
+| 8 | sc (scissor per draw) | 759 / 14 us | PASS, hash 9e1abb45 as predicted |
+| 9 | vp (viewport per draw) | 468 / 4 us | PASS, 1008/1008, hash 32d3c575 |
+| 10 | all | 1050 / 8 us | PASS, picture A, hash 5bcab737 as predicted (B: 7 bad) |
+Runs 6-10 at 06:14 after the user cleared PHONE-STOP.
 Fault 0x0, device status 1, uptime never back, nothing above TGT 3ff. **[meas]** several draws in one pass, 16/32-bit
-index buffers and firstIndex work from our own submit. Not run: vo, sc, vp, all (rebuilt after cap11; PHONE-STOP was
-created at 06:01 by another agent's run, 58 ms fence, so no further run).
+index buffers and firstIndex work from our own submit. vo, sc, vp, all ran in a second group (runs 6-10).
 Ready (expected pictures redone): vo (vertexOffset -3, 2 edges, low), sc (per-draw scissor, new form, hash 9e1abb45,
 medium), vp (viewports changed per draw, 16 edges, medium), all (persistent scissor, firstVertex, both index sizes:
 A 5bcab737 / B 27df5802, medium).

@@ -9,6 +9,7 @@
 
 pub mod build;
 pub mod desc;
+pub mod draws;
 pub mod snap;
 
 pub use build::{build, Built};
