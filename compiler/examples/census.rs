@@ -44,6 +44,48 @@ fn run(
         // local inspection only (stderr): the sample-sum shape of a recorded shader is never stored
         eprintln!("{:?}", smelt_shaderc::isel::sample_sum(&f));
     }
+    if std::env::var("CENSUS_KEYS").is_ok() {
+        let mut t: Vec<u32> = f
+            .insts
+            .iter()
+            .filter_map(|i| match &i.op {
+                Op::Input {
+                    input: Input::ColorIn { target },
+                    ..
+                } => Some(*target),
+                _ => None,
+            })
+            .collect();
+        t.sort();
+        t.dedup();
+        eprintln!(
+            "COLORIN {}",
+            t.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    // CENSUS_DEADCOL = colour targets dead in every pass the pipeline is used in: their outputs are dropped
+    let f = match std::env::var("CENSUS_DEADCOL") {
+        Ok(d) if f.stage == Stage::Fragment => {
+            let dead: Vec<u32> = d.split(',').filter_map(|x| x.parse().ok()).collect();
+            let mut g = f.clone();
+            for i in g.insts.iter_mut() {
+                let d = matches!(&i.op, Op::Output { output: smelt_shaderc::ir::Output::Color { target }, .. } if dead.contains(target));
+                if d {
+                    // a dead constant in place of the output (indices stay)
+                    i.op = Op::Const(vec![Some(0)]);
+                    i.ty = smelt_shaderc::ir::Ty {
+                        s: smelt_shaderc::ir::Scalar::I32,
+                        lanes: 1,
+                    };
+                }
+            }
+            passes::optimise(&g).map_err(|e| (st.clone(), e.to_string()))?
+        }
+        _ => f,
+    };
     let res = match f.stage {
         Stage::Vertex => {
             let mut locs: Vec<u32> = f

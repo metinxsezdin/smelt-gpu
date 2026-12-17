@@ -117,6 +117,52 @@ def vertex_formats(run_dir):
     return out
 
 
+def pass_uses(run_dir):
+    """-> [(dead colour indices of the pass, {pso key used in it})] for every render pass (all frames). A colour
+    attachment is dead in a pass when it has a texture, no store (dontCare) and no resolve (smelt-cmd
+    passes::live_outputs; in-place reads are taken out by the caller)."""
+    import m0_census as mc
+    out = []
+
+    class W(mc.Census):
+        def __init__(self):
+            super().__init__(); self.lib2, self.fn2, self.pso2, self.enc = {}, {}, {}, {}
+
+        def call(self, sel, recv, result, args, answers):
+            super().call(sel, recv, result, args, answers)
+            if sel == 'newLibraryWithData:error:' and args and isinstance(args[0], tuple): self.lib2[result] = args[0][1]
+            elif sel.startswith('newLibraryWithSource'): self.lib2[result] = 'source'
+            elif sel.startswith('newFunctionWithName') and args and result:
+                consts = []
+                if len(args) > 1 and isinstance(args[1], list):
+                    for c in args[1]:
+                        if not isinstance(c, dict): continue
+                        dt = c.get('dataType'); v = c.get('value') or []; size = SN.DT_SIZE.get(dt)
+                        consts.append((c.get('index'), dt, bytes(v[:size] if size else v).hex()))
+                self.fn2[result] = (self.lib2.get(recv, '?'), args[0], tuple(sorted(consts, key=lambda x: (x[0] is None, x[0]))))
+            elif sel.startswith('newRenderPipelineState') and args and isinstance(args[0], dict) and result:
+                d = args[0]; cols = []
+                for item in d.get('colors') or []:
+                    if isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict):
+                        c = item[1]
+                        cols.append('c%s:%s%s' % (item[0], mc.fmt_name(c.get('pixelFormat')), '+blend' if c.get('blendingEnabled') else ''))
+                self.pso2[result] = (self.fn2.get(mc.obj(d.get('vertex'))), self.fn2.get(mc.obj(d.get('fragment'))), ' '.join(cols))
+            elif sel == 'renderCommandEncoderWithDescriptor:' and args and result:
+                d = self.pass_desc.get(mc.obj(args[0])) or {'colors': {}}
+                dead = {int(i) for i, c in d['colors'].items() if mc.obj(c.get('texture')) and c.get('storeAction', 0) == 0
+                        and not mc.obj(c.get('resolveTexture'))}
+                self.enc[result] = (dead, set())
+            elif sel == 'setRenderPipelineState:' and recv in self.enc and args:
+                k = self.pso2.get(mc.obj(args[0]))
+                if k: self.enc[recv][1].add(k)
+            elif sel == 'endEncoding' and recv in self.enc:
+                out.append(self.enc.pop(recv))
+
+    for stem, files in mc.segments_of(os.path.join(run_dir, 'm0')).items():
+        W().feed(files)
+    return out
+
+
 # what the command side can draw today (smelt-cmd passes.rs / draws.rs), checked after both functions compile
 DRAW_FORMATS = {'BGRA8Unorm', 'RGBA8Unorm'}
 VERTEX_HEADERS = {4, 5, 6, 8, 12}  # draws::vertex_header
@@ -153,25 +199,47 @@ def main():
             keys[spec] = m.group(1) if m else None
         return keys[spec]
 
-    def one(spec, stage, fm='', live=None):
+    def colour_in(spec):
+        # colour targets the fragment reads in place
+        if not spec or spec[0] in ('?', 'source'): return set()
+        if ('ci', spec) not in keys:
+            blob = os.path.join(a.run_dir, 'blobs', spec[0])
+            cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
+            r = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=dict(os.environ, CENSUS_KEYS='1'))
+            m = re.search(r'^COLORIN (.*)$', r.stderr, re.M)
+            keys[('ci', spec)] = {int(x) for x in m.group(1).split(',') if x} if m else set()
+        return keys[('ci', spec)]
+
+    # colour targets dead in every pass a pipeline is used in (none when CENSUS_ALLCOLS is set)
+    deadcols = {}
+    if not os.environ.get('CENSUS_ALLCOLS'):
+        for dead, ks in pass_uses(a.run_dir):
+            read = set().union(*[colour_in(k[1]) for k in ks]) if ks else set()
+            for k in ks:
+                deadcols[k] = deadcols.get(k, dead - read) & (dead - read)
+
+    def one(spec, stage, fm='', live=None, dead=''):
         if not spec or spec[0] in ('?', 'source'): return False, ['%s: no library blob (source or unknown library)' % stage], ''
-        if (spec, fm, live) not in cache:
+        if (spec, fm, live, dead) not in cache:
             blob = os.path.join(a.run_dir, 'blobs', spec[0])
             cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
             env = dict(os.environ, CENSUS_VFMT=fm)
             if live is not None: env['CENSUS_LIVE'] = live
+            if dead: env['CENSUS_DEADCOL'] = dead
             out = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=env).stdout.strip()
-            if out.startswith('ACCEPT'): cache[(spec, fm, live)] = (True, None, out)
+            if out.startswith('ACCEPT'): cache[(spec, fm, live, dead)] = (True, None, out)
             else:
                 parts = out.split(' ', 2) + ['', '']
                 cats = sorted({category(stage, x) for x in parts[2].split(' ;; ')}, key=lambda c: parts[2].find(c))
-                cache[(spec, fm, live)] = (False, cats, parts[2])
-        return cache[(spec, fm, live)]
+                cache[(spec, fm, live, dead)] = (False, cats, parts[2])
+        return cache[(spec, fm, live, dead)]
 
     total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []
     compiled = 0
     for (v, f, cols), n in uses.items():
-        rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), ''), frag_keys(f)), one(f, 'fragment')
+        dc = sorted(deadcols.get((v, f, cols), set()))
+        rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), ''), frag_keys(f)), one(f, 'fragment', dead=','.join(map(str, dc)))
+        cols = ' '.join(c for c in cols.split() if int(c[1:c.index(':')]) not in dc)
         reasons = [c for x in (rv, rf) if not x[0] for c in x[1]]
         if not reasons: compiled += n
         # draw refusals always (formats and blending do not depend on compiling; the vertex output count only
@@ -182,7 +250,7 @@ def main():
         else: first[reasons[0]] += n
         for r in set(reasons): allr[r] += n
     if a.raw:
-        for (spec, _, _), (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
+        for (spec, _, _, _), (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
         return
     w = print
     w('binds counted: %d over %d specialised pipeline states (%d binds with an unresolved pipeline not counted)' % (total, len(uses), sum(unresolved.values())))
