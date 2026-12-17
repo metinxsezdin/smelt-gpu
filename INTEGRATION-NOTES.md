@@ -482,3 +482,22 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   ~/Library/Android/sdk unless ANDROID_NDK is set. hybrid-lib builds for aarch64-linux-android (soname
   libreims_vgpu.so, 161 MB with line tables; kept at platform/hybrid-lib/target/aarch64-linux-android/release/).
   reims-vgpu-vulkan's own tests do not build on this Mac (Metal toolchain missing; no download).
+
+## 2026-12-18: gap (c), the iOS GPU side (platform `iosgpu.rs`), offline
+
+- `iosgpu::IosBase`: the only iOS-layout job that ran (pm4 rawtex input, `$PVRSP/ios3pm/pm4`, read at run time) as the
+  base our blocks go over. Places `IosPlaces::rawtex_pm4()`, the 37 input words read from the base at them, ISPA from
+  pm2's slot 0x8000397128 (bit 25 cleared). `assemble` writes `ios_pass` blocks + the caller's opaque program ranges,
+  refusing any block outside the base's buffers or overlapping another. `IosExec<K: Kicker>` implements hybrid's
+  `IosGpu`; `ReplayKicker` = `PvrExecutor::run_replay` (synchronous: its fence is decided, a hang maps to TimedOut so
+  `Sync` poisons and runs `poison_keep`); `PvrExecutor::target_bytes` reads c0. Not wired into hybrid.rs (no edit there).
+- Refused with reasons: target size / draw count other than the base's (32x32, one draw), and at the kick the job's
+  own data (vertex/index/fragment buffers, textures: where the vendor programs' PDS DMAs read them is not measured),
+  unless `base_data_is_the_jobs` (a replay of the base's own draw). guestmem is not used yet (only the target is
+  wrapped, by run_replay).
+- Tests: `ios_rings::ios_draw13_job_words_against_ios_pass_and_pm4`: ios_pass with pm4's arguments assembled into
+  the base changes 0 of 69 words; run1 draw 13 is refused by `layout` (780x1740); its 780x1740 blocks with the base's
+  places and fake programs assemble (70 words, 7 differ from pm4) and read back word for word. 5 unit tests with a
+  fake kicker: signalled -> pixels, timed out / failed -> poison once, hung -> layout faults, outside/overlap refused.
+- Note: `cargo test` without `--features hybrid` fails right now in reims-vgpu-vulkan (`crate::offload` used in
+  rt_platform/library.rs outside the feature): the bridge agent's in-progress edit, not this change.

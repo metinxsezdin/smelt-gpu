@@ -491,6 +491,20 @@ impl PvrExecutor {
             st.kept.push(self.region.clone());
         }
     }
+    /// The first `n` bytes of the target region (after a finished `run_replay`), or why not: hung or too short.
+    pub fn target_bytes(&self, n: usize) -> Result<Vec<u8>, ExecError> {
+        let st = self.state.lock();
+        if st.hung {
+            return Err(ExecError::Hung);
+        }
+        if n > self.region.len {
+            return Err(ExecError::Region(format!("{n:#x} bytes asked, region holds {:#x}", self.region.len)));
+        }
+        let mut v = vec![0u8; n];
+        // SAFETY: the region holds `len >= n` bytes (HostRegion::new contract); no job runs while the state is locked.
+        unsafe { std::ptr::copy_nonoverlapping(self.region.ptr, v.as_mut_ptr(), n) };
+        Ok(v)
+    }
     /// Every submit so far.
     pub fn runs(&self) -> Vec<Run> {
         self.state.lock().runs.clone()

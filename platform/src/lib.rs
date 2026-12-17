@@ -24,6 +24,7 @@ pub mod pvrexec;
 pub mod pvrtex;
 pub mod pvrpresent;
 pub mod guestmem;
+pub mod iosgpu;
 pub mod present_host;
 pub mod sync;
 pub mod translate;

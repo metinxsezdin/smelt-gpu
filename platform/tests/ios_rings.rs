@@ -240,6 +240,13 @@ fn op<T: IntoBytes + zerocopy::Immutable>(tag: u16, m: T) -> (u16, Vec<u8>) {
 
 /// Plays `name` (hybrid/ios-*.ops) to the decoder; returns the committed lists' plan.
 fn play(name: &str) -> Option<Result<Vec<String>, String>> {
+    play_job(name).map(|planned| planned.map(|j| j.lines()).map_err(|e| match e {
+        smelt_platform::pvrexec::ExecError::Shader { why, .. } => format!("refuse {why}"),
+        e => format!("refuse {e:?}"),
+    }))
+}
+
+fn play_job(name: &str) -> Option<Result<smelt_platform::pvrexec::IosJob, smelt_platform::pvrexec::ExecError>> {
     let path = dir().join(name);
     let Ok(text) = std::fs::read_to_string(&path) else {
         println!("SKIP: no private fixture {} (made from ~/idroid-m0/run1, never in git)", path.display());
@@ -390,10 +397,7 @@ fn play(name: &str) -> Option<Result<Vec<String>, String>> {
         let why = format!("{:?}", smelt_platform::pvrexec::ios_buildable(j).unwrap_err());
         assert!(why.contains("c0 load"), "{why}");
     }
-    Some(planned.map(|j| j.lines()).map_err(|e| match e {
-        smelt_platform::pvrexec::ExecError::Shader { why, .. } => format!("refuse {why}"),
-        e => format!("refuse {e:?}"),
-    }))
+    Some(planned)
 }
 
 /// The prediction, checked against its frozen hash: (accept lines, refuse lines).
@@ -418,4 +422,44 @@ fn ios_render_server_pass_with_other_pipelines_is_refused() {
     let Some((_, want)) = prediction() else { return println!("SKIP: no prediction file") };
     let Some(got) = play("ios-refuse.ops") else { return };
     assert_eq!(got.err().map(|e| vec![e]), Some(want));
+}
+
+/// Gap (c): the run1 draw 13 job against the one iOS-layout base that ran (pm4, read at test time from
+/// $PVRSP/ios3pm/pm4, never in git). The base itself: ios_pass with pm4's arguments changes 0 words of it.
+/// Draw 13 (780x1740): `layout` refuses the size; its blocks built with the base's places/inputs/ISPA at
+/// 780x1740 and fake programs are assembled and read back word for word, or refused at a block outside the base.
+#[test]
+fn ios_draw13_job_words_against_ios_pass_and_pm4() {
+    use smelt_cmd::passes::{ios_pass, IosDraw};
+    use smelt_platform::iosgpu::IosBase;
+    let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+    let Ok(base) = IosBase::load_pm4(&PathBuf::from(sp).join("ios3pm/pm4")) else { return println!("SKIP: no pm4 input") };
+    let (pl, inp, ispa) = (base.places, base.inputs().unwrap(), base.ispa().unwrap());
+    let rd = |va, n| { let (i, at) = base.snap.find(va, n).unwrap(); base.snap.bufs[i].words[at..at + n].to_vec() };
+    let fw = 0xe0_0024_9634;
+    let d = IosDraw { ispa_va: ispa[0].0, ispa: ispa[0].1, blend: true, programs: vec![(fw, rd(fw, 1))] };
+    let pm4 = ios_pass(32, 32, true, Some(0x80_003b_8000), 0xff40_0000, &[d], &pl, &inp).unwrap();
+    let (_, n, changed) = base.assemble(&pm4).unwrap();
+    assert_eq!(changed, 0, "ios_pass with pm4's arguments must reproduce the pm4 base");
+    println!("pm4 base: {} blocks, {n} words, 0 changed", pm4.len());
+
+    let Some(job) = play_job("ios-accept.ops") else { return };
+    let job = job.unwrap_or_else(|e| panic!("refused: {e:?}"));
+    let why = base.layout(&job).unwrap_err();
+    assert!(why.contains("780x1740"), "{why}");
+    assert!(base.data_refusal(&job).is_some());
+    let fake = vec![0xdead_0000u32, 0xdead_0001];
+    let d = IosDraw { ispa_va: ispa[0].0, ispa: ispa[0].1, blend: true, programs: vec![(fw, fake.clone())] };
+    let (w, h) = (job.target.width as u32, job.target.height as u32);
+    let blocks = ios_pass(w, h, true, None, 0, &[d], &pl, &inp).unwrap();
+    match base.assemble(&blocks) {
+        Ok((snap, n, changed)) => {
+            for b in &blocks {
+                let (i, at) = snap.find(b.va, b.words.len()).unwrap();
+                assert_eq!(snap.bufs[i].words[at..at + b.words.len()], b.words[..], "{} at {:#x}", b.name, b.va);
+            }
+            println!("draw 13 at {w}x{h}: {} blocks, {n} words written, {changed} changed vs pm4", blocks.len());
+        }
+        Err(e) => println!("draw 13 at {w}x{h}: assembly refused: {e}"),
+    }
 }
