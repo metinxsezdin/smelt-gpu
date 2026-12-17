@@ -135,9 +135,50 @@ def tiles(sp):
         print('%-5s %-4s first-form tile reads rebuilt %d/%d' % (cap, tag, ok, n))
 
 
-if __name__ == '__main__':
+def _main():
     a = sys.argv[1:]
     if not a: print(__doc__); sys.exit(2)
     if a[0] == 'check': sys.exit(1 if check(a[1] + '/fit/out') else 0)
     if a[0] == 'blind': sys.exit(blind(a[1] + '/blind/out'))
     if a[0] == 'tiles': tiles(a[1]); sys.exit(0)
+
+
+# ---------------------------------------------------------------- tile read mix: o = read.sw * 0.5 + p.c.sw * 0.5 (section 9)
+# Fields fitted on cap6 i02 + tr1 t2/t3 (12 one-word groups); r/u tested on tr1 t4 (3 groups, not used to fit).
+#   one-word add group (read channel + uniform channel into a temp slot): read channel r = bit 14 + 2 x bit 21,
+#   uniform channel u = bit 6 + 2 x bit 12 (relative to ao 4; other ao not seen), temp slot = bit 4 (1 first, 0 second)
+#   then per pair a mul x 0.5 (A = 42) reading slot B 1 / 0 into output register D 0 / 1 (2-word = low half, 3-word = high)
+# Single-group templates (field bits cleared) and the write word are measured, not decoded (write source open).
+ADD1 = 0x8404272b          # one-word add, r/u/slot bits cleared
+MULS = [[0x14489e85, 0x8040080c], [0x14089e85, 0x0040080c, 0x80000500], [0x14489e95, 0x8040080c], [0x14889e95, 0x0040080c, 0x80000500]]
+UNPACK = [0x400381ca, 0x80731210]
+MIXWRITE = 0x805264ea
+
+
+def tile_mix(read_sw=(0, 1, 2, 3), uni_sw=(0, 1, 2, 3), ao=4, scale=0.5, read_dest=0):
+    if scale != 0.5 or ao != 4 or read_dest != 0: raise ValueError('only scale 0.5, push at ao 4, read dest 0 are fitted')
+    g = [list(UNPACK)]
+    for p in (0, 1):
+        for k in (0, 1):
+            c = 2 * p + k; r, u = read_sw[c], uni_sw[c]
+            g.append([ADD1 | (r & 1) << 14 | (r >> 1) << 21 | (u & 1) << 6 | (u >> 1) << 12 | (1 - k) << 4])
+        g += [list(MULS[2 * p]), list(MULS[2 * p + 1])]
+    return g + [[MIXWRITE]]
+
+
+def check_mix(sp):
+    cases = {('cap6', 'i02_mix'): ((0, 1, 2, 3), (0, 1, 2, 3)), ('cap10', 'i01_rep'): ((0, 1, 2, 3), (0, 1, 2, 3)),
+             ('tr1', 't2_rswz'): ((1, 0, 3, 2), (0, 1, 2, 3)), ('tr1', 't3_cswz'): ((0, 1, 2, 3), (3, 2, 1, 0))}
+    for (c, n), (rs, us) in cases.items():
+        r = load('%s/%s/out/%s.va.ta3d' % (sp, c, n)); pp = r['perpixel']
+        i = pp.index([0x800101dc]); got = pp[i + 2:-1]
+        print('%-6s %-9s rebuilt %s' % (c, n, 'identical' if got == tile_mix(rs, us) else 'DIFFERENT'))
+    r = load('%s/tr1/out/t4_three.va.ta3d' % sp); ones = [g[0] for g in r['perpixel'] if len(g) == 1 and g[0] >> 24 == 0x84]
+    want = [(2, 0), (1, 1), (0, 2)]
+    ok = sum(((w >> 14 & 1) | (w >> 21 & 1) << 1, (w >> 6 & 1) | (w >> 12 & 1) << 1) == x for w, x in zip(ones, want))
+    print('held out t4: read/uniform channel fields %d/%d' % (ok, len(want)))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['mix']: check_mix(sys.argv[2]); sys.exit(0)
+    _main()

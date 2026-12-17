@@ -172,7 +172,28 @@ fn main() -> Result<(), String> {
         ops.prog.lits[k] = w;
     }
     eprintln!("operands: {:x?}\n{:x?}\nconsts {:x} pds_data {:x}", ops.pipe, ops.prog, ops.programs.consts, ops.programs.pds_data);
-    let s = build(&snap, &ops)?;
+    let mut s = build(&snap, &ops)?;
+    // --prog VA FILE (repeatable): our program words (hex, whitespace separated) at USC address VA, replacing the
+    // capture's. Slot = VA up to the next program entry (pipe entries, other --prog addresses) or the buffer end; a
+    // program longer than its slot is refused. The words that differ from the capture are listed below with the rest.
+    let progs: Vec<(u64, Vec<u32>)> = a.iter().enumerate().filter(|(_, x)| *x == "--prog").map(|(i, _)| -> Result<(u64, Vec<u32>), String> {
+        let va = u64::from_str_radix(a[i + 1].trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
+        let t = std::fs::read_to_string(&a[i + 2]).map_err(|e| format!("{}: {e}", a[i + 2]))?;
+        let w = t.split_whitespace().map(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).map_err(|e| e.to_string())).collect::<Result<Vec<u32>, String>>()?;
+        Ok((va, w))
+    }).collect::<Result<_, _>>()?;
+    for (va, w) in &progs {
+        let (bi, _) = s.find(*va, 1).ok_or(format!("--prog {va:#x}: no buffer"))?;
+        let bend = s.bufs[bi].va + 4 * s.bufs[bi].words.len() as u64;
+        let end = [ops.pipe.usc_vs, ops.pipe.usc_sh, ops.pipe.usc_frag].into_iter().chain(progs.iter().map(|p| p.0))
+            .filter(|&x| x > *va).fold(bend, u64::min);
+        let slot = ((end - va) / 4) as usize;
+        if w.is_empty() || w.len() > slot {
+            return Err(format!("--prog {va:#x}: {} words, slot {slot} words (to {end:#x})", w.len()));
+        }
+        put(&mut s, *va, w, "--prog")?;
+        println!("PROG {va:#x} {} words, slot {slot} words (to {end:#x})", w.len());
+    }
     let mut n = 0;
     for (name, _) in PARTS {
         for (i, (x, y)) in snap.parts[name].iter().zip(&s.parts[name]).enumerate() {
