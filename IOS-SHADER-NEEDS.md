@@ -440,3 +440,62 @@ If solved (a pipeline counts once none of its refusals is left):
 | fragment: null struct constant | 1338 | 1.0 | 105116 | 77.6 |
 | vertex: other | 1338 | 1.0 | 110918 | 81.9 |
 | fragment: texture sampling | 7022 | 5.2 | 116616 | 86.1 |
+
+## Census after constant folding of intrinsics and 8/16-bit integers in the IR
+
+`any`/`all` lowered exactly (or/and of lanes) and folded with the function constants, so the branches on them fold too; sqrt/fwidth of constants folded (fwidth of a constant = 0), half fmax/fmin exact; i8/i16 kept zero-extended in I32 with masks and sign extension (memory, inputs refused). Accepted share unchanged at 1.0 %; control flow fell from 40.7 % to 4.4 % of binds (any refusal).
+
+binds counted: 135490 over 302 specialised pipeline states (0 binds with an unresolved pipeline not counted)
+accepted (both functions): 1338 binds = 1.0 %, 7 of 302 pipeline states
+
+| refusal category | binds (first refusal) | % | binds (any refusal) | % |
+|---|---|---|---|---|
+| fragment: colour attachment input (in-place read) | 27236 | 20.1 | 39862 | 29.4 |
+| fragment: texture sampling | 33938 | 25.0 | 33952 | 25.1 |
+| vertex: 16-bit memory | 26461 | 19.5 | 26461 | 19.5 |
+| fragment: intrinsic air.fast_saturate | 2821 | 2.1 | 15461 | 11.4 |
+| fragment: 16-bit memory | 14689 | 10.8 | 14976 | 11.1 |
+| fragment: unsupported intrinsic call | 11505 | 8.5 | 14329 | 10.6 |
+| fragment: intrinsic air.saturate | 0 | 0.0 | 14101 | 10.4 |
+| fragment: intrinsic air.fabs | 0 | 0.0 | 13875 | 10.2 |
+| fragment: null struct constant | 0 | 0.0 | 6436 | 4.8 |
+| vertex: other | 6111 | 4.5 | 6111 | 4.5 |
+| fragment: control flow (branches) | 1332 | 1.0 | 5965 | 4.4 |
+| fragment: intrinsic air.fwidth | 0 | 0.0 | 4540 | 3.4 |
+| fragment: intrinsic air.fast_clamp | 3528 | 2.6 | 3814 | 2.8 |
+| vertex: no library blob (source or unknown library) | 1877 | 1.4 | 1877 | 1.4 |
+| fragment: no library blob (source or unknown library) | 0 | 0.0 | 1877 | 1.4 |
+| vertex: output undef / not plain | 1876 | 1.4 | 1876 | 1.4 |
+| fragment: intrinsic air.dot | 0 | 0.0 | 1874 | 1.4 |
+| fragment: intrinsic air.mix | 0 | 0.0 | 1709 | 1.3 |
+| fragment: intrinsic air.fast_sqrt | 0 | 0.0 | 1614 | 1.2 |
+| fragment: intrinsic air.fma | 1124 | 0.8 | 1217 | 0.9 |
+| vertex: matrix form not captured | 977 | 0.7 | 977 | 0.7 |
+| vertex: depth / point-size output | 449 | 0.3 | 449 | 0.3 |
+| fragment: point coordinate input | 0 | 0.0 | 449 | 0.3 |
+| fragment: extra colour outputs | 228 | 0.2 | 405 | 0.3 |
+| fragment: intrinsic air.rsqrt | 0 | 0.0 | 258 | 0.2 |
+| fragment: intrinsic air.fast_rsqrt | 0 | 0.0 | 258 | 0.2 |
+| fragment: intrinsic air.fast_floor | 0 | 0.0 | 229 | 0.2 |
+| fragment: texture query, D2, lod - | 0 | 0.0 | 84 | 0.1 |
+| fragment: depth / point-size output | 0 | 0.0 | 84 | 0.1 |
+| fragment: intrinsic air.clamp | 0 | 0.0 | 48 | 0.0 |
+| fragment: intrinsic air.fract | 0 | 0.0 | 32 | 0.0 |
+| fragment: struct member of a call result | 0 | 0.0 | 14 | 0.0 |
+| fragment: array type | 0 | 0.0 | 14 | 0.0 |
+| fragment: insertvalue | 0 | 0.0 | 14 | 0.0 |
+
+If solved (a pipeline counts once none of its refusals is left):
+
+| category solved | alone: binds accepted | % | cumulative (this and all above) | % |
+|---|---|---|---|---|
+| fragment: colour attachment input (in-place read) | 28574 | 21.1 | 28574 | 21.1 |
+| fragment: texture sampling | 35276 | 26.0 | 62512 | 46.1 |
+| vertex: 16-bit memory | 1338 | 1.0 | 69139 | 51.0 |
+| fragment: intrinsic air.fast_saturate | 1338 | 1.0 | 81517 | 60.2 |
+| fragment: 16-bit memory | 14200 | 10.5 | 94379 | 69.7 |
+| fragment: unsupported intrinsic call | 1338 | 1.0 | 94379 | 69.7 |
+| fragment: intrinsic air.saturate | 1338 | 1.0 | 94379 | 69.7 |
+| fragment: intrinsic air.fabs | 1338 | 1.0 | 105721 | 78.0 |
+| fragment: null struct constant | 1338 | 1.0 | 112157 | 82.8 |
+| vertex: other | 1338 | 1.0 | 116294 | 85.8 |

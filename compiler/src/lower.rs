@@ -110,7 +110,10 @@ impl<'a> Cx<'a> {
             // is refused (loads, stores, vertex attributes): its 16-bit layout would be read as f32.
             Type::Half => Ok(Scalar::F32),
             Type::BFloat => Err(unsup(format!("16-bit float type {t:?}"))),
-            Type::Int(16) | Type::Int(8) => Err(unsup(format!("narrow integer type {t:?}"))),
+            // LOWERED: i8 / i16 values are kept zero-extended in an I32; every op that could leave the width is
+            // masked, signed ops sign-extend their operands first (`narrow`): exact integer semantics. Memory,
+            // inputs and outputs of these types are refused (their 8/16-bit layouts are not measured).
+            Type::Int(16) | Type::Int(8) => Ok(Scalar::I32),
             other => Err(unsup(format!("type {other:?}"))),
         };
         match self.ty(t) {
@@ -124,6 +127,39 @@ impl<'a> Cx<'a> {
     }
 
     /// True if `t` is half or a vector of half.
+    /// Width of an i8 / i16 scalar or vector type.
+    fn nbits(&self, t: TypeId) -> Option<u32> {
+        let w = |t: &Type| match t {
+            Type::Int(8) => Some(8),
+            Type::Int(16) => Some(16),
+            _ => None,
+        };
+        match self.ty(t) {
+            Type::Vector { elem, .. } => w(self.ty(*elem)),
+            t => w(t),
+        }
+    }
+
+    /// `v` masked to `n` bits (n < 32).
+    fn mask(&mut self, v: V, n: u32) -> V {
+        let ty = self.f.ty(v);
+        let m = self.f.push(
+            ty,
+            Op::Const(vec![Some((1u32 << n) - 1); ty.lanes.max(1) as usize]),
+        );
+        self.f.push(ty, Op::Bin(BinOp::And, v, m))
+    }
+
+    /// `v` (n-bit, zero-extended) sign-extended to 32 bits.
+    fn sext(&mut self, v: V, n: u32) -> V {
+        let ty = self.f.ty(v);
+        let k = self
+            .f
+            .push(ty, Op::Const(vec![Some(32 - n); ty.lanes.max(1) as usize]));
+        let x = self.f.push(ty, Op::Bin(BinOp::Shl, v, k));
+        self.f.push(ty, Op::Bin(BinOp::AShr, x, k))
+    }
+
     fn is_half(&self, t: TypeId) -> bool {
         match self.ty(t) {
             Type::Half => true,
@@ -199,6 +235,7 @@ impl<'a> Cx<'a> {
             _ => {
                 let ty = self.our_ty(k.ty)?;
                 let half = self.is_half(k.ty);
+                let nmask = self.nbits(k.ty).map_or(u32::MAX, |n| (1u32 << n) - 1);
                 let fl = |b: u64| {
                     if half {
                         half_to_f32_bits(b as u16)
@@ -208,7 +245,7 @@ impl<'a> Cx<'a> {
                 };
                 let n = ty.lanes as usize;
                 let lanes: Vec<Option<u32>> = match &k.value {
-                    Const::Int(v) => vec![Some(*v as u32); n],
+                    Const::Int(v) => vec![Some(*v as u32 & nmask); n],
                     Const::Float(b) => vec![Some(fl(*b)); n],
                     Const::Null => vec![Some(0); n],
                     Const::Undef | Const::Poison => vec![None; n],
@@ -217,7 +254,7 @@ impl<'a> Cx<'a> {
                         for x in e.iter() {
                             let x = self.m.consts().get(*x).expect("verified");
                             l.push(match x.value {
-                                Const::Int(v) => Some(v as u32),
+                                Const::Int(v) => Some(v as u32 & nmask),
                                 Const::Float(b) => Some(fl(b)),
                                 Const::Null => Some(0),
                                 Const::Undef | Const::Poison => None,
@@ -555,6 +592,11 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         let pty = *params
             .get(i)
             .ok_or_else(|| Error::Invalid("parameter index".into()))?;
+        if cx.nbits(pty).is_some() {
+            return Err(unsup(
+                "8/16-bit integer input: its register layout is not measured",
+            ));
+        }
         let lv = match &pb.role {
             ParamRole::VertexInput { location } | ParamRole::StageIn { location } => {
                 // A half attribute is lowered as f32 like every half value; its packed fetch and conversion come from
@@ -696,7 +738,8 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                 let g = crate::passes::fold(&cx.f);
                 Ok(match &g.insts[v as usize].op {
                     Op::Const(k) => k[0],
-                    _ => None,
+                    // lanes of vectors fold only after scalarising (e.g. `any` of a constant compare)
+                    _ => const_lanes(&cx.f, v).and_then(|l| l.first().copied()),
                 })
             };
             match &inst.kind {
@@ -756,8 +799,21 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     InstKind::BinOp { op: ABin::FRem, .. } => return Err(unsup("frem")),
                     InstKind::BinOp { op, a, b, .. } => {
                         let ty = cx.our_ty(inst.ty)?;
-                        let (a, b) = (cx.val(*a)?, cx.val(*b)?);
-                        LV::Val(cx.f.push(ty, Op::Bin(bin(*op), a, b)))
+                        let (mut a, mut b) = (cx.val(*a)?, cx.val(*b)?);
+                        let o = bin(*op);
+                        match cx.nbits(inst.ty) {
+                            None => LV::Val(cx.f.push(ty, Op::Bin(o, a, b))),
+                            Some(n) => {
+                                if matches!(o, BinOp::AShr | BinOp::SDiv | BinOp::SRem) {
+                                    a = cx.sext(a, n);
+                                    if o != BinOp::AShr {
+                                        b = cx.sext(b, n);
+                                    }
+                                }
+                                let r = cx.f.push(ty, Op::Bin(o, a, b));
+                                LV::Val(cx.mask(r, n))
+                            }
+                        }
                     }
                     InstKind::FNeg { v, .. } => {
                         let ty = cx.our_ty(inst.ty)?;
@@ -774,10 +830,45 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         }
                         LV::Wide(v)
                     }
-                    InstKind::Cast { op, v } => {
+                    InstKind::Cast { op, v: av } => {
                         let ty = cx.our_ty(inst.ty)?;
-                        let v = cx.val(*v)?;
+                        let mut v = cx.val(*av)?;
                         let from = cx.f.ty(v).s;
+                        let src_t = cx.vtys.get(av).copied().or_else(|| match av {
+                            Value::Const(k) => cx.m.consts().get(*k).map(|c| c.ty),
+                            _ => None,
+                        });
+                        let (nf, nt) = (src_t.and_then(|t| cx.nbits(t)), cx.nbits(inst.ty));
+                        if nf.is_some() || nt.is_some() {
+                            // narrow integers (zero-extended in an I32)
+                            match (op, from, ty.s) {
+                                (ACast::ZExt, Scalar::I32, Scalar::I32) => {
+                                    return Ok(Some(LV::Val(v)))
+                                }
+                                (ACast::SExt, Scalar::I32, Scalar::I32) => {
+                                    let x = cx.sext(v, nf.unwrap_or(32));
+                                    return Ok(Some(LV::Val(match nt {
+                                        Some(n) => cx.mask(x, n),
+                                        None => x,
+                                    })));
+                                }
+                                (ACast::Trunc, Scalar::I32, Scalar::I32) => {
+                                    return Ok(Some(LV::Val(cx.mask(v, nt.unwrap_or(32)))))
+                                }
+                                (ACast::SIToFP, Scalar::I32, Scalar::F32) => {
+                                    v = cx.sext(v, nf.unwrap_or(32));
+                                }
+                                (ACast::ZExt | ACast::SExt | ACast::Trunc, Scalar::Bool, _)
+                                | (ACast::Trunc, _, Scalar::Bool)
+                                | (ACast::UIToFP | ACast::FPToSI | ACast::FPToUI, _, _) => {}
+                                _ => {
+                                    return Err(unsup(format!(
+                                        "8/16-bit integer cast {}",
+                                        op.mnemonic()
+                                    )))
+                                }
+                            }
+                        }
                         let c = match (op, from, ty.s) {
                             (ACast::ZExt, Scalar::Bool, Scalar::I32) => CastOp::ZExtBool,
                             (ACast::SExt, Scalar::Bool, Scalar::I32) => CastOp::SExtBool,
@@ -802,11 +893,25 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                                 )))
                             }
                         };
-                        LV::Val(cx.f.push(ty, Op::Cast(c, v)))
+                        let r = cx.f.push(ty, Op::Cast(c, v));
+                        LV::Val(match nt {
+                            Some(n) => cx.mask(r, n),
+                            None => r,
+                        })
                     }
-                    InstKind::ICmp { pred, a, b } => {
+                    InstKind::ICmp { pred, a: aa, b } => {
                         let ty = cx.our_ty(inst.ty)?;
-                        let (a, b) = (cx.val(*a)?, cx.val(*b)?);
+                        let (mut a, mut b) = (cx.val(*aa)?, cx.val(*b)?);
+                        let at = cx.vtys.get(aa).copied().or_else(|| match aa {
+                            Value::Const(k) => cx.m.consts().get(*k).map(|c| c.ty),
+                            _ => None,
+                        });
+                        if let Some(n) = at.and_then(|t| cx.nbits(t)) {
+                            if matches!(pred, IP::Sgt | IP::Sge | IP::Slt | IP::Sle) {
+                                a = cx.sext(a, n);
+                                b = cx.sext(b, n);
+                            }
+                        }
                         LV::Val(cx.f.push(ty, Op::Cmp(icmp(*pred), a, b)))
                     }
                     InstKind::FCmp { pred, a, b, .. } => {
@@ -962,6 +1067,11 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             dyn_off,
                         }
                     }
+                    InstKind::Load { .. } if cx.nbits(inst.ty).is_some() => {
+                        return Err(unsup(
+                            "load of 8/16-bit integers: their memory layout is not measured",
+                        ))
+                    }
                     InstKind::Load {
                         ptr,
                         volatile: false,
@@ -997,6 +1107,13 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         }
                         let o = cx.offset_value(off, dyn_off);
                         LV::Val(cx.f.push(ty, Op::LoadBuf { binding, offset: o }))
+                    }
+                    InstKind::Store { val, .. }
+                        if cx.vtys.get(val).is_some_and(|t| cx.nbits(*t).is_some()) =>
+                    {
+                        return Err(unsup(
+                            "store of 8/16-bit integers: their memory layout is not measured",
+                        ))
                     }
                     InstKind::Store {
                         val,
@@ -1356,6 +1473,9 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         let name = name
                             .map(|n| String::from_utf8_lossy(n).into_owned())
                             .unwrap_or_else(|| "indirect call".into());
+                        if let Some(lv) = fold_intrinsic(&mut cx, &name, &c.args, inst.ty)? {
+                            return Ok(Some(lv));
+                        }
                         return Err(unsup(format!("call to {name}")));
                     }
                     k => return Err(unsup(format!("instruction {:?}", k.opcode()))),
@@ -1403,6 +1523,141 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         return Err(Error::Invalid("block without a terminator".into()));
     }
     Ok(cx.f)
+}
+
+/// The lanes of `v` if they fold to constants (function constants only: buffers and inputs never fold): the
+/// function is scalarised and folded with the passes' own rules, so the rounding is the GPU type's.
+fn const_lanes(f: &Func, v: V) -> Option<Vec<u32>> {
+    let n = f.insts[v as usize].ty.lanes.max(1);
+    let mut g = f.clone();
+    for k in 0..n {
+        let x = if n == 1 {
+            v
+        } else {
+            g.push(Ty::scalar(f.insts[v as usize].ty.s), Op::Extract(v, k))
+        };
+        g.push(
+            Ty::scalar(Scalar::I32),
+            Op::Output {
+                output: crate::ir::Output::Varying {
+                    key: "__fold".into(),
+                },
+                comp: k,
+                val: x,
+            },
+        );
+    }
+    let g = crate::passes::fold(&crate::passes::scalarise(&g).ok()?);
+    let mut out = vec![None; n as usize];
+    for i in &g.insts {
+        if let Op::Output {
+            output: crate::ir::Output::Varying { key },
+            comp,
+            val,
+        } = &i.op
+        {
+            if key == "__fold" {
+                if let Op::Const(c) = &g.insts[*val as usize].op {
+                    out[*comp as usize] = c[0];
+                }
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// f32 bits rounded to the nearest f16 value (ties to even), back as f32 bits.
+fn round_f16(b: u32) -> u32 {
+    let x = f32::from_bits(b);
+    if !x.is_finite() || x == 0.0 {
+        return b;
+    }
+    let e = x.abs().log2().floor().max(-14.0);
+    let q = 2f32.powi(e as i32 - 10);
+    let r = (x / q).round_ties_even() * q;
+    if r.abs() > 65504.0 {
+        return f32::copysign(f32::INFINITY, x).to_bits();
+    }
+    r.to_bits()
+}
+
+/// Intrinsics lowered exactly or folded when their operands are function constants (INTR-NOTES): `any` / `all`
+/// (an or / and of the lanes, exact for any operand), `sqrt` / `fast_sqrt` and `fwidth` of constants (fwidth of a
+/// constant is 0), `fmax` / `fmin` on half (exact: the result is one of the operands). None: not handled here.
+fn fold_intrinsic(
+    cx: &mut Cx,
+    name: &str,
+    args: &[Value],
+    ty: TypeId,
+) -> Result<Option<LV>, Error> {
+    let base = name.split('.').take(2).collect::<Vec<_>>().join(".");
+    let half = cx.is_half(ty);
+    let rty = cx.our_ty(ty)?;
+    let konst = |cx: &mut Cx, b: Vec<u32>| -> LV {
+        LV::Val(cx.f.push(rty, Op::Const(b.into_iter().map(Some).collect())))
+    };
+    match base.as_str() {
+        "air.any" | "air.all" => {
+            let v = cx.val(args[0])?;
+            let n = cx.f.insts[v as usize].ty.lanes.max(1);
+            let bt = Ty::scalar(Scalar::Bool);
+            let op = if base == "air.any" {
+                BinOp::Or
+            } else {
+                BinOp::And
+            };
+            let mut acc = if n == 1 {
+                v
+            } else {
+                cx.f.push(bt, Op::Extract(v, 0))
+            };
+            for k in 1..n {
+                let x = cx.f.push(bt, Op::Extract(v, k));
+                acc = cx.f.push(bt, Op::Bin(op, acc, x));
+            }
+            Ok(Some(LV::Val(acc)))
+        }
+        "air.sqrt" | "air.fast_sqrt" => {
+            let v = cx.val(args[0])?;
+            let Some(l) = const_lanes(&cx.f, v) else {
+                return Err(unsup(format!(
+                    "call to {name}: sqrt of a computed value has no measured hardware form"
+                )));
+            };
+            let r: Vec<u32> = l
+                .iter()
+                .map(|&b| {
+                    let y = f32::from_bits(b).sqrt().to_bits();
+                    if half {
+                        round_f16(y)
+                    } else {
+                        y
+                    }
+                })
+                .collect();
+            Ok(Some(konst(cx, r)))
+        }
+        "air.fwidth" => {
+            let v = cx.val(args[0])?;
+            if const_lanes(&cx.f, v).is_none() {
+                return Err(unsup(format!(
+                    "call to {name}: fwidth of a computed value has no measured hardware form"
+                )));
+            }
+            let n = rty.lanes.max(1) as usize;
+            Ok(Some(konst(cx, vec![0; n])))
+        }
+        "air.fmax" | "air.fmin" | "air.fast_fmax" | "air.fast_fmin" if half && args.len() == 2 => {
+            let (a, b) = (cx.val(args[0])?, cx.val(args[1])?);
+            let op = if base.ends_with("max") {
+                BinOp::FMax
+            } else {
+                BinOp::FMin
+            };
+            Ok(Some(LV::Val(cx.f.push(rty, Op::Bin(op, a, b)))))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn const_index(m: &Module, v: Value) -> Option<u8> {

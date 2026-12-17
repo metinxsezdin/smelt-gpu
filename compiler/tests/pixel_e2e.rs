@@ -500,3 +500,71 @@ fn texture_samples_interpreted() {
         }
     }
 }
+
+/// Intrinsics of constants folded in lowering (any of a constant i8 compare, sqrt, fwidth = 0, half fmax), checked
+/// in the interpreter: the folded program equals the expected values and the unfolded (scalarised) one.
+#[test]
+fn intrinsics_of_constants_folded() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::{Input, Op, Output};
+    let f = compile("p_fold").unwrap_or_else(|e| panic!("{e}"));
+    let g = passes::optimise(&f).unwrap();
+    let key = g
+        .insts
+        .iter()
+        .find_map(|i| match &i.op {
+            Op::Input {
+                input: i @ Input::Varying { .. },
+                ..
+            } => Some(i.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut env = Env::default();
+    env.set(key, &[7.5f32, 0.0, 0.0, 0.0].map(f32::to_bits));
+    let a = run(&passes::scalarise(&f).unwrap(), &env, None).unwrap();
+    let b = run(&g, &env, None).unwrap();
+    assert_eq!(a, b);
+    let got: Vec<f32> = (0..4)
+        .map(|c| f32::from_bits(b.outputs[&(Output::Color { target: 0 }, c)]))
+        .collect();
+    assert_eq!(got, vec![7.5, 1.5, 0.0, 2.0]);
+}
+
+/// 8/16-bit integers kept zero-extended in I32 with masks and sign extension: wrapping mul/add, ashr, signed
+/// compare, sext, zext + i16 mul + trunc, against the same arithmetic on Rust's u8/i8/u16.
+#[test]
+fn narrow_integers_interpreted() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::{Input, Op, Output};
+    let f = compile("p_narrow").unwrap_or_else(|e| panic!("{e}"));
+    let g = passes::optimise(&f).unwrap();
+    let key = g
+        .insts
+        .iter()
+        .find_map(|i| match &i.op {
+            Op::Input {
+                input: i @ Input::Varying { .. },
+                ..
+            } => Some(i.clone()),
+            _ => None,
+        })
+        .unwrap();
+    for x in [0u8, 7, 20, 85, 100, 200, 255] {
+        let mut env = Env::default();
+        env.set(key.clone(), &[x as f32, 0.0, 0.0, 0.0].map(f32::to_bits));
+        let r = run(&g, &env, None).unwrap();
+        let got: Vec<f32> = (0..4)
+            .map(|c| f32::from_bits(r.outputs[&(Output::Color { target: 0 }, c)]))
+            .collect();
+        let a = x.wrapping_mul(3).wrapping_add(200u8);
+        let t = ((a as u16).wrapping_mul(300)) as u8;
+        let want = [
+            a as i8 as f32,
+            (a as i8 >> 2) as f32,
+            ((a as i8) < 0) as u8 as f32,
+            t as f32,
+        ];
+        assert_eq!(got, want, "x = {x}");
+    }
+}
