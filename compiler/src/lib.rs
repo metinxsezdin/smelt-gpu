@@ -6,6 +6,7 @@ pub mod interp;
 pub mod ir;
 pub mod isel;
 pub mod lower;
+pub mod pair;
 pub mod passes;
 pub mod regalloc;
 pub mod sample;
