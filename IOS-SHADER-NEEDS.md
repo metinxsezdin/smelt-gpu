@@ -268,3 +268,38 @@ If solved (a pipeline counts once none of its refusals is left):
 | vertex: 16/8-bit integers | 0 | 0.0 | 100477 | 74.2 |
 | vertex: matrix form not captured | 1338 | 1.0 | 103926 | 76.7 |
 | fragment: 16-bit memory | 0 | 0.0 | 113969 | 84.1 |
+
+## Census after locals and the named scale/offset refusal (115818d and next)
+
+Locals and nested aggregates did not change any count. The 67.2 % non-M1 vertex load is now named `attr * scale + offset (cap22 pending)`. Accepted share: 0.0 %. If-solved in order: 0.9 % after control flow, 2.2 % after 16/8-bit, 32.8 % after the lod-bias texture form.
+
+binds counted: 135490 over 302 specialised pipeline states (0 binds with an unresolved pipeline not counted)
+accepted (both functions): 0 binds = 0.0 %, 0 of 302 pipeline states
+
+| refusal category | binds (first refusal) | % | binds (any refusal) | % |
+|---|---|---|---|---|
+| vertex: attr * scale + offset (cap22 pending) | 91098 | 67.2 | 91098 | 67.2 |
+| fragment: unsupported intrinsic call | 0 | 0.0 | 67074 | 49.5 |
+| fragment: other | 0 | 0.0 | 64770 | 47.8 |
+| fragment: control flow (branches) | 0 | 0.0 | 55160 | 40.7 |
+| fragment: 16/8-bit integers | 0 | 0.0 | 51330 | 37.9 |
+| fragment: texture sample offset, D2, lod bias, coord from a varying | 0 | 0.0 | 45886 | 33.9 |
+| fragment: colour attachment input (in-place read) | 0 | 0.0 | 39862 | 29.4 |
+| vertex: 16/8-bit integers | 26461 | 19.5 | 26461 | 19.5 |
+| vertex: matrix form not captured | 13729 | 10.1 | 13729 | 10.1 |
+| fragment: 16-bit memory | 0 | 0.0 | 10043 | 7.4 |
+| fragment: texture sample offset, D2, lod level, computed coord | 0 | 0.0 | 6808 | 5.0 |
+| fragment: texture sample offset, D2, lod level, coord from a varying | 0 | 0.0 | 5684 | 4.2 |
+| fragment: integer / conversion ops | 0 | 0.0 | 4652 | 3.4 |
+| fragment: texture sample offset, D2, lod bias, computed coord | 0 | 0.0 | 3363 | 2.5 |
+| vertex: no library blob (source or unknown library) | 1877 | 1.4 | 1877 | 1.4 |
+| fragment: no library blob (source or unknown library) | 0 | 0.0 | 1877 | 1.4 |
+| vertex: other | 1876 | 1.4 | 1876 | 1.4 |
+| fragment: texture sample offset, D2, lod bias const, coord from a varying | 0 | 0.0 | 1543 | 1.1 |
+| fragment: texture sample offset, D2, lod bias const, computed coord | 0 | 0.0 | 850 | 0.6 |
+| fragment: point coordinate input | 0 | 0.0 | 449 | 0.3 |
+| vertex: depth / point-size output | 449 | 0.3 | 449 | 0.3 |
+| fragment: extra colour outputs | 0 | 0.0 | 405 | 0.3 |
+| fragment: texture query, D2, lod -, no coord | 0 | 0.0 | 84 | 0.1 |
+| fragment: depth / point-size output | 0 | 0.0 | 84 | 0.1 |
+

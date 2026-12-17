@@ -30,6 +30,7 @@ def category(stage, r):
         (r'control flow|basic blocks', 'control flow (branches)'),
         (r'sample|texture|get_null_texture', 'texture sampling'),
         (r'16-bit|half\) uniform|load of half|store of half', '16-bit memory'),
+        (r'scale \+ offset from a second buffer', 'attr * scale + offset (cap22 pending)'),
         (r'buffer/uniform load in a vertex|uniform/buffer', 'vertex uniform/buffer load (non-M1)'),
         (r'matrix operand attribute at R', 'matrix from R0-R3 (position input)'),
         (r'computed outputs other than', 'computed output layout (e.g. matrix to position)'),
