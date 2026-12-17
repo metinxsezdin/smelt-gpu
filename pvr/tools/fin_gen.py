@@ -2,7 +2,8 @@
 registers that differ between runs (own shaders and values, nothing from a recording). Vendor driver only, captri12v
 (ubomap=1: UBO words 0, 1, 2 = ubol, ubox, uboy), log mode, linear target, one 4x4 grad texture, nearest.
   fin_wk  sample * literal + uniform colour      fin_vc  sample * varying colour (the top iOS form)
-  fin_uc  sample * uniform colour                fin_sat clamp(sample * varying * literal + uniform, 0, 1), no channel clamped (aims at the 3-word form)
+  fin_a   iOS top shape (a48954cef083cbd35, 13.5 % of binds): bias from a uniform, out = (h * s.a, h * s.a, h * s.a, s.a)
+  fin_rgb iOS second shape (4.8 %): bias from a uniform, out = (h * s.rgb, s.a); h = a uniform (one mip level: bias has no effect) (aims at the 3-word form)
 python3 fin_gen.py SPDIR   (needs SPDIR/captri12v; refuses to overwrite a run folder that has out/)"""
 import hashlib, json, os, shutil, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
@@ -15,9 +16,8 @@ HD = ("#version 450\nlayout(set = 0, binding = 0) uniform sampler2D t;\nlayout(s
 ta = G.tb(sample_word(G.U0, G.V0, 4, 4)); K = list(UBO)
 RUNS = [("fin_wk", f"o = texture(t, v0.xy) * {WK} + vec4(u.a.xyz, {AK});", [a * WK + k for a, k in zip(ta, K + [AK])]),
         ("fin_vc", "o = texture(t, v0.xy) * v1;", [a * c for a, c in zip(ta, VC)]),
-        ("fin_uc", f"o = texture(t, v0.xy) * vec4(u.a.xyz, {UA});", [a * k for a, k in zip(ta, K + [UA])]),
-        ("fin_sat", f"o = clamp(texture(t, v0.xy) * v1 * {SK} + vec4(u.a.xyz, {SA}), 0.0, 1.0);",
-         [a * c * SK + k for a, c, k in zip(ta, VC, K + [SA])])]
+        ("fin_a", "vec4 s = texture(t, v0.xy, u.a.x); o = vec4(u.a.y * s.aaa, s.a);", [ta[3] * K[1]] * 3 + [ta[3]]),
+        ("fin_rgb", "vec4 s = texture(t, v0.xy, u.a.x); o = vec4(u.a.y * s.rgb, s.a);", [a * K[1] for a in ta[:3]] + [ta[3]])]
 def main(out):
     d0 = f"{out}/run"
     if os.path.isdir(d0 + "/out"): sys.exit(f"{d0}/out exists: refusing to overwrite a captured run")
