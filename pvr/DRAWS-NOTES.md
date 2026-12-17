@@ -236,3 +236,24 @@ Next steps:
    frozen prediction with gentex's nearest model) to lift the 27-literal limit; or pack the blur to 6 literals.
 3. Vertex mask buffer at location 30 (float4, stride 16, per-vertex, entries lower::vertex_mask(i)) and per-instance
    attributes (passes::instance_attr): agreed interface, not implemented on the draw side.
+
+## 2026-12-18: home-screen draw/pass state from Metal (smelt-cmd mtlstate.rs, offline)
+Census of M0 run1 queue 33 (render server, all frames; counts are binds/calls): 151.7k pipeline binds, 17.5k passes.
+- **Depth/stencil: 0 uses** (no setDepthStencilState, no depth/stencil pixel format in any pipeline). Nothing to do.
+- **Viewport** 17.5k (once per pass), all integer, znear 0 / zfar 1 -> `viewport_from_metal` (rule 8). **Scissor** 37.8k
+  -> `scissor_from_metal` (rules 5/7, cap24). Both inside the target or refused.
+- **Samplers**: 3 objects, 32.9k binds: nearest clamp-to-edge (10.9k), linear clamp-to-edge (21.4k), nearest
+  clamp-to-zero (0.4k); none mipmapped, lodMaxClamp FLT_MAX. `sampler_from_metal`: not mipmapped = the maxlod 0 / mip
+  nearest form; clamp-to-zero = clamp to border, transparent black. Test: 61 captured cap6/cap9 sampler entries
+  rebuilt word for word through the Metal path (SMELT_TEXFIX, skipped without it).
+- **Textures** 112.9k binds: A8Unorm 44.7k (format not captured), RGBA16F/RGBA8/BGRA8 shared (linear) and private
+  (optimal >= 8x8: form not decoded), R8 2.9k, ASTC 0.2k, RG8 0.3k (not captured), two unnamed formats 542/550.
+- **Colour blend per attachment** (pipeline binds): premul over (One, 1-SA, add, mask 15) on c0 BGRA8 64.1k -> ISPA
+  bit 25 (`Blend::PremulOver`); write mask 0 on c1/c2 in most pipelines -> dead output (`Blend::NoWrite`); refused:
+  c2 R32F additive (One/One rgb, One/Zero alpha, mask R) 12.3k, R32F mask R without blend 12.3k, erase (Zero, 1-SA)
+  0.16k, premul on c1 RGBA16F 0.45k.
+Still open on the draw side: draws.rs refuses blending on draw 0 of a pass (state not modelled).
+Captures one vendor batch would need (not prepared): (1) R32F target with write mask R, without and with additive
+blend (One/One, One/Zero); (2) Zero/1-SA and two more factor pairs on BGRA8 (factor fields need >= 3 points); (3)
+premul over on an RGBA16F target; (4) A8Unorm and RG8 sampled images; (5) optimal (twiddled) BGRA8/RGBA16F images
+>= 8x8 at 3 sizes; (6) a blended first draw in a pass.

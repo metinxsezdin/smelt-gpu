@@ -12,6 +12,7 @@ pub mod build;
 pub mod desc;
 pub mod draws;
 pub mod fixed;
+pub mod mtlstate;
 pub mod passes;
 pub mod pairjob;
 pub mod pds;
