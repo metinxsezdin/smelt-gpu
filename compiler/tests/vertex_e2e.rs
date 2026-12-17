@@ -659,7 +659,7 @@ fn vcap(b: &Dump, nwords: usize) -> Option<VCap> {
             dm.push((sd[4] as u64 | (sd[5] as u64) << 32, sd[3]));
         }
         for (a, c) in dm {
-            dmas.push((c, rd(b, a, (c & 0xfff) as usize)?));
+            dmas.push((c, rd(b, a, (c & 0xfff) as usize).unwrap_or_default()));
         }
     }
     Some(VCap {
@@ -952,5 +952,103 @@ fn p1_unsymmetric_matrix() {
                 "{name} row {row}: {got} vs {want}"
             );
         }
+    }
+}
+
+/// iOS's main vertex shape (cap23, TARGET4-NOTES 10): gl_Position = u.m * pos (P1) and uv = q * so.xy + so.zw (one fma
+/// group per component) from a second uniform buffer, the same buffer, or push data, against SMELT_VERTCAP/c23vs.
+/// fit = the captures the fma fields and the buffer layout were read from; held out = not looked at for the rule.
+#[test]
+fn main_vertex_shape() {
+    let root = std::env::var("SMELT_VERTCAP").ok();
+    for (name, cap, part, ubo) in [
+        ("vs_mt", "s_mt", "fit", true),
+        ("vs_order", "s_order", "fit", true),
+        ("vs_same", "s_push", "fit", false),
+        ("vs_same", "s_same", "held out", true),
+        ("vs_off16", "s_off16", "held out", true),
+        ("vs_off48", "s_off48", "held out", true),
+        (
+            "vs_off32",
+            "blind/out/xs_off32",
+            "held out (blind capture)",
+            true,
+        ),
+    ] {
+        let l = Layout {
+            attr_words: vec![(0, 4), (1, 2)],
+            ubo,
+            ..Default::default()
+        };
+        let f = compile("vert", name).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let p = select_vertex(&f, &l).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let Some(root) = &root else { continue };
+        let b = load(&Path::new(root).join(if cap.contains('/') {
+            format!("c23vs/{cap}.va.ta3d")
+        } else {
+            format!("c23vs/out/{cap}.va.ta3d")
+        }))
+        .unwrap_or_else(|| panic!("{cap} missing"));
+        let c = vcap(&b, p.words.len()).expect("capture layout");
+        let nw = c.prog.iter().zip(&p.words).filter(|(a, b)| a == b).count();
+        eprintln!(
+            "{name:9} {cap:9} {part:24} {nw}/{} words {}",
+            p.words.len(),
+            if c.prog == p.words {
+                "IDENTICAL".to_string()
+            } else {
+                format!("\n ours   {:08x?}\n vendor {:08x?}", p.words, c.prog)
+            }
+        );
+        // the buffer DMAs: destination and length as the vendor's (the literal DMA after them is not compared)
+        let ours: Vec<(u32, u32)> = p.shared_dmas.iter().map(|d| (d.dst, d.words)).collect();
+        let vend: Vec<(u32, u32)> = c
+            .dmas
+            .iter()
+            .take(ours.len())
+            .map(|(k, _)| ((k >> 13) & 0x1fff, k & 0xfff))
+            .collect();
+        assert_eq!(ours, vend, "{name} vs {cap}: shared DMAs");
+        assert_eq!(c.prog, p.words, "{name} vs {cap}");
+    }
+}
+
+/// scale_offset() finds `q.c * so[c] + so[c + 2]` in the uv outputs: (location, comp, binding, scale byte, offset byte).
+#[test]
+fn scale_offset_form() {
+    use smelt_shaderc::ir::{Op, Output};
+    for (name, binding, base) in [("vs_mt", 4, 0), ("vs_off48", 4, 48), ("vs_same", 3, 64)] {
+        let f = compile("vert", name).unwrap();
+        let mut got = vec![];
+        for inst in &f.insts {
+            if let Op::Output {
+                output: Output::Varying { .. },
+                comp,
+                val,
+            } = &inst.op
+            {
+                got.push((*comp, smelt_shaderc::vertex::scale_offset(&f, *val)));
+            }
+        }
+        got.sort_by_key(|g| g.0);
+        let want: Vec<_> = (0..2u8)
+            .map(|c| {
+                (
+                    c,
+                    Some((1, c, binding, base + 4 * c as u32, base + 8 + 4 * c as u32)),
+                )
+            })
+            .collect();
+        assert_eq!(got, want, "{name}");
+        // the matrix rows are not this form
+        let pos = f.insts.iter().find_map(|i| match &i.op {
+            Op::Output {
+                output: Output::Position,
+                val,
+                ..
+            } => Some(*val),
+            _ => None,
+        });
+        assert_eq!(smelt_shaderc::vertex::scale_offset(&f, pos.unwrap()), None);
     }
 }

@@ -48,6 +48,20 @@ pub struct Layout {
     /// Locations whose vertex format is half (Metal `MTLVertexFormatHalf4`): fetched packed, two halves per register
     /// (TARGET4-NOTES 7, H1); give their words in `attr_words` (half4 = 2).
     pub half_attrs: Vec<u32>,
+    /// Shared buffers as the vendor lays out uniform buffers (cap23 s_mt, s_same): one DMA per buffer of its used word
+    /// range, buffers in order of (words, binding) from S(4 * buffers) on [fit s_mt, s_push; held out s_same, s_off*;
+    /// what S0..S(4n-1) hold is not known]. false: one buffer, its byte o at S(o / 4) (push-constant form).
+    pub ubo: bool,
+}
+
+/// One shared-register DMA of a uniform buffer: `words` words from byte `offset` of `binding` to S`dst`
+/// (ctrl = last << 31 | 1 << 28 | dst << 13 | words [meas cap23]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedDma {
+    pub binding: u32,
+    pub offset: u32,
+    pub words: u32,
+    pub dst: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +111,8 @@ pub struct VertexProgram {
     /// Uniform words the shared PDS program copies to S0.. (binding, byte offset, words) for a matrix transform
     /// (`90000010` = 16 words to ao 0 in m_uq / m_qu) [meas].
     pub uniform_dma: Option<(u32, u32, u32)>,
+    /// The buffer DMAs the program's shared-register reads assume (empty without buffer reads).
+    pub shared_dmas: Vec<SharedDma>,
 }
 
 /// A computed output component (TARGET4-NOTES 7).
@@ -106,7 +122,15 @@ enum Kind {
     Mat { a: [u8; 4], b0: u16 },
     /// A half attribute component moved to a varying: register, high half (rule H1).
     Half { reg: u8, high: bool },
+    /// `attribute R(b) * S(a) + S(c)` (one fma group, iOS's uv = q * so.xy + so.zw) [fit cap23 s_mt, s_push, s_order].
+    Fma { a: u8, b: u8, c: u8 },
 }
+
+/// Fma group with A, B, C and the temp cleared: A on A_BITS, C on FMA_C, B on FMA_B, temp on bit 41, bit 24 when the
+/// fma groups come before the matrix rows [fit cap23 s_mt, s_push, s_order; held out s_same, s_off16/48, xs_off32].
+const FMA_T: [u32; 2] = [0x0480_062b, 0x8040_0000];
+const FMA_C: [usize; 5] = [14, 21, 25, 27, 37];
+const FMA_B: [usize; 3] = [22, 32, 38];
 
 /// M1 group templates (A and bit 41 cleared; B = R4 + c built in) [fit cap8 m_uq, m_qu, m_lit 48/48; blind xb_maff 12/12
 /// for c = 1..3]. Word 2 of the c = 2 group per row (W2) is measured, not explained.
@@ -385,6 +409,67 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     // computed output components of the measured shapes (TARGET4-NOTES 7): matrix rows (M1) and half attribute moves (H1)
     let is_half = |loc: u32| l.half_attrs.contains(&loc);
     let mut uni: Option<u32> = None;
+    // shared registers of the buffer words read at constant offsets
+    let mut ranges: std::collections::BTreeMap<u32, (u32, u32)> = Default::default();
+    for inst in &f.insts {
+        if let Op::LoadBuf { binding, offset } = &inst.op {
+            if let Op::Const(o) = &f.insts[*offset as usize].op {
+                if let Some(o) = o[0] {
+                    let e = ranges.entry(*binding).or_insert((o, o));
+                    e.0 = e.0.min(o);
+                    e.1 = e.1.max(o);
+                }
+            }
+        }
+    }
+    let mut shared_dmas = vec![];
+    if l.ubo {
+        let mut bs: Vec<(u32, u32, u32)> = ranges
+            .iter()
+            .map(|(&b, &(lo, hi))| ((hi - lo) / 4 + 1, b, lo))
+            .collect();
+        bs.sort();
+        let mut dst = 4 * bs.len() as u32;
+        for (words, binding, offset) in bs {
+            if offset % 4 != 0 {
+                return Err(unsup("buffer word at an unaligned offset"));
+            }
+            shared_dmas.push(SharedDma {
+                binding,
+                offset,
+                words,
+                dst,
+            });
+            dst += words;
+        }
+    } else if let Some((&binding, &(_, hi))) = ranges.iter().next() {
+        shared_dmas.push(SharedDma {
+            binding,
+            offset: 0,
+            words: hi / 4 + 1,
+            dst: 0,
+        });
+    }
+    let sreg = |binding: u32, o: u32| -> Result<u8, Error> {
+        let d = shared_dmas
+            .iter()
+            .find(|d| d.binding == binding)
+            .ok_or_else(|| {
+                unsup(format!(
+                    "buffer {binding} read in more than one block (push form)"
+                ))
+            })?;
+        if o % 4 != 0 || o < d.offset {
+            return Err(unsup("buffer word at an unaligned offset"));
+        }
+        let r = d.dst + (o - d.offset) / 4;
+        if r >= 32 {
+            return Err(unsup(format!(
+                "buffer word at S{r}: shared registers >= 32 not decoded"
+            )));
+        }
+        Ok(r as u8)
+    };
     let classify = |v: u32, uni: &mut Option<u32>| -> Result<Option<Kind>, Error> {
         if let Op::Input {
             input: Input::VertexAttr { location },
@@ -404,9 +489,20 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
             }));
         }
         if let Some((loc, c, b, so, oo)) = scale_offset(f, v) {
-            return Err(unsup(format!(
-                "attribute * scale + offset from a second buffer (attr {loc}.{c} * u{b}[{so}] + u{b}[{oo}]): its words are not captured yet (cap22 pending)"
-            )));
+            let at = fetch
+                .iter()
+                .find(|a| a.location == loc)
+                .ok_or_else(|| unsup(format!("attribute {loc} not in the vertex layout")))?;
+            if is_half(loc) || c as u16 >= at.words as u16 {
+                return Err(unsup(
+                    "attribute * scale + offset of a half attribute: not captured",
+                ));
+            }
+            return Ok(Some(Kind::Fma {
+                a: sreg(b, so)?,
+                b: (at.ao + c as u16) as u8,
+                c: sreg(b, oo)?,
+            }));
         }
         let mut pr = vec![];
         if !products(f, v, &mut pr) {
@@ -455,7 +551,7 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
                     "matrix entry outside a mat4 at buffer offset 0 (the measured 16-word DMA)",
                 ));
             }
-            a[c] = Some((o / 4) as u8);
+            a[c] = Some(sreg(*binding, o)?);
         }
         if a.iter().any(|x| x.is_none()) {
             return Err(unsup("matrix row of fewer than 4 terms (the affine first group, xb_maff, is not decoded)"));
@@ -584,6 +680,11 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         program_alu(&slots, &kind_of, pos_first)?
     };
     let p1 = matches!(kind_of.first(), Some(Some(Kind::Mat { b0: 0, .. })));
+    if l.ubo && !literals.is_empty() {
+        return Err(unsup(
+            "literals next to uniform-buffer DMAs: the literal DMA's target is not decoded (cap23 90000003)",
+        ));
+    }
     if uni.is_some() && !literals.is_empty() && !p1 {
         return Err(unsup(
             "literals next to a uniform buffer: the vendor moves them (v15-v17), not modelled",
@@ -602,6 +703,7 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         fetch,
         varyings,
         uniform_dma: uni.map(|b| (b, 0, 16)),
+        shared_dmas,
     })
 }
 
@@ -615,8 +717,14 @@ fn program_p1(
     slots: &[Src],
     kinds: &[Option<Kind>],
     moved: &[usize],
+    fma: &[usize],
     pos_first: bool,
 ) -> Result<Vec<u32>, Error> {
+    if !fma.is_empty() && !moved.is_empty() {
+        return Err(unsup(
+            "attribute * scale + offset next to moved outputs: not captured",
+        ));
+    }
     if moved.iter().any(|&k| matches!(slots[k], Src::R(_))) {
         return Err(unsup("matrix to position next to an attribute moved to a varying: the c = 3 bits 5/24 change (xp_mvq), not a rule yet"));
     }
@@ -648,8 +756,35 @@ fn program_p1(
     if !pos_first {
         emit_moved(&mut w, &mut n)?;
     }
-    #[allow(clippy::needless_range_loop)]
-    for row in 0..4usize {
+    // computed outputs in order; temp = index & 1; the output group before an fma group takes 4 | [2, 1, 8][counter]
+    // in bits 20-23 [fit s_mt, s_order]
+    let fma_first = !pos_first && !fma.is_empty();
+    let rows: Vec<usize> = (0..4).collect();
+    let order: Vec<usize> = if fma_first {
+        [fma, &rows[..]].concat()
+    } else {
+        [&rows[..], fma].concat()
+    };
+    let mut out_at: Vec<usize> = vec![];
+    for (idx, &k) in order.iter().enumerate() {
+        let t = idx as u32 & 1;
+        if let Some(Kind::Fma { a, b, c }) = kinds[k] {
+            let mut g = FMA_T.to_vec();
+            put_field(&mut g, &A_BITS, a as u32)?;
+            put_field(&mut g, &FMA_B, b as u32)?;
+            put_field(&mut g, &FMA_C, c as u32)?;
+            g[1] |= t << 9;
+            if fma_first {
+                g[0] |= 1 << 24;
+            }
+            w.extend(g);
+            out_at.push(w.len());
+            w.push(group(k as u8, Src::R(0), n % 3 + 1, n as usize + 1 == total)? | (t + 1) << 16);
+            n += 1;
+            continue;
+        }
+        let row = k;
+        let t_row = t;
         let Some(Kind::Mat { a, .. }) = kinds[row] else {
             unreachable!()
         };
@@ -659,12 +794,17 @@ fn program_p1(
             if c == 3 {
                 if row < 3 {
                     g[0] &= !0x20; // set in rows 0-2 only with a second attribute (xp_mvq), always in row 3
+                    if fma_first {
+                        g[0] |= 1 << 5 | 1 << 24; // the fma groups came first [fit s_order]
+                    }
                 }
-                g[1] |= (row as u32 & 1) << 9;
+                g[1] |= t_row << 9;
             }
             put_field(&mut g, &A_BITS, a[c] as u32)?;
             if c == 2 {
-                if row == 1 || row == 2 {
+                // word 2 in rows 0-2 once an ALU output came before (rows 1-2 of P1 alone; row 0 too after the
+                // fma groups) [fit s_order, P1 captures]
+                if row < 3 && (row > 0 || idx > 0) {
                     g[2] = W2_BY_N[n as usize % 3];
                 } else {
                     g.truncate(2);
@@ -674,13 +814,30 @@ fn program_p1(
             w.extend(g);
         }
         // the temp read: bank bit 14 only in row 3 [meas: every P1 capture; not decoded]
-        let mut o = group(row as u8, Src::R(0), n % 3 + 1, n as usize + 1 == total)?
-            | ((row as u32 & 1) + 1) << 16;
-        if row < 3 {
+        let mut o =
+            group(row as u8, Src::R(0), n % 3 + 1, n as usize + 1 == total)? | (t_row + 1) << 16;
+        if row < 3 && !fma_first {
             o &= !(1 << 14);
         }
+        out_at.push(w.len());
         w.push(o);
         n += 1;
+    }
+    // fma groups first: every output group but the last also sets bit 15 [fit s_order; meaning unknown]
+    if fma_first {
+        for &p in &out_at[..out_at.len() - 1] {
+            w[p] |= 1 << 15;
+        }
+    }
+    // an output group followed by an fma group: bits 20-23 = 4 | [2, 1, 8][counter - 1]
+    for (i, &p) in out_at.iter().enumerate() {
+        if order
+            .get(i + 1)
+            .is_some_and(|&k| matches!(kinds[k], Some(Kind::Fma { .. })))
+        {
+            let c = (w[p] >> 10) & 3;
+            w[p] |= [2u32, 1, 8][c as usize - 1] << 20;
+        }
     }
     if pos_first {
         emit_moved(&mut w, &mut n)?;
@@ -696,12 +853,22 @@ fn program_p1(
 fn program_alu(slots: &[Src], kinds: &[Option<Kind>], pos_first: bool) -> Result<Vec<u32>, Error> {
     let moved: Vec<usize> = (0..slots.len()).filter(|&k| kinds[k].is_none()).collect();
     let comp: Vec<usize> = (0..slots.len()).filter(|&k| kinds[k].is_some()).collect();
-    if comp == [0, 1, 2, 3]
-        && comp
+    if comp.len() >= 4
+        && comp[..4] == [0, 1, 2, 3]
+        && comp[..4]
             .iter()
             .all(|&k| matches!(kinds[k], Some(Kind::Mat { b0: 0, .. })))
+        && comp[4..]
+            .iter()
+            .all(|&k| matches!(kinds[k], Some(Kind::Fma { .. })))
     {
-        return program_p1(slots, kinds, &moved, pos_first);
+        return program_p1(slots, kinds, &moved, &comp[4..], pos_first);
+    }
+    if comp
+        .iter()
+        .any(|&k| matches!(kinds[k], Some(Kind::Fma { .. })))
+    {
+        return Err(unsup("attribute * scale + offset without a matrix to position before or after it: not captured"));
     }
     if moved.iter().any(|&k| k >= 4) || moved.len() != 4 || comp.len() != 4 || comp != [4, 5, 6, 7]
     {
@@ -743,6 +910,7 @@ fn program_alu(slots: &[Src], kinds: &[Option<Kind>], pos_first: bool) -> Result
             Ok(())
         };
     match kinds[4] {
+        Some(Kind::Fma { .. }) => unreachable!("refused above"),
         Some(Kind::Mat { .. }) => {
             for (i, &k) in comp.iter().enumerate() {
                 let Some(Kind::Mat { a, .. }) = kinds[k] else {

@@ -58,6 +58,7 @@ fn run(
             // formats are not in the function: every attribute taken as float4 (the commonest recorded format)
             let l = vertex::Layout {
                 attr_words: locs.iter().map(|&k| (k, 4)).collect(),
+                ubo: true,
                 ..Default::default()
             };
             vertex::select_vertex(&f, &l).map(|_| ())

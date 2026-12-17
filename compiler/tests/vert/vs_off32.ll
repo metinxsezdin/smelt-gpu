@@ -1,0 +1,93 @@
+; Own vertex shader mirroring cap23 s_off32: gl_Position = u.m * pos, uv = q * so.xy + so.zw (so in u2 at byte 32).
+source_filename = "vs_off32.ll"
+
+define <{ <4 x float>, <2 x float> }> @vs_off32(<4 x float> %pos, <2 x float> %q, ptr addrspace(2) %u, ptr addrspace(2) %u2) {
+  %cp0 = getelementptr inbounds <4 x float>, ptr addrspace(2) %u, i64 0
+  %col0 = load <4 x float>, ptr addrspace(2) %cp0, align 16
+  %q0 = extractelement <4 x float> %pos, i32 0
+  %cp1 = getelementptr inbounds <4 x float>, ptr addrspace(2) %u, i64 1
+  %col1 = load <4 x float>, ptr addrspace(2) %cp1, align 16
+  %q1 = extractelement <4 x float> %pos, i32 1
+  %cp2 = getelementptr inbounds <4 x float>, ptr addrspace(2) %u, i64 2
+  %col2 = load <4 x float>, ptr addrspace(2) %cp2, align 16
+  %q2 = extractelement <4 x float> %pos, i32 2
+  %cp3 = getelementptr inbounds <4 x float>, ptr addrspace(2) %u, i64 3
+  %col3 = load <4 x float>, ptr addrspace(2) %cp3, align 16
+  %q3 = extractelement <4 x float> %pos, i32 3
+  %m00 = extractelement <4 x float> %col0, i32 0
+  %t00 = fmul contract float %m00, %q0
+  %m01 = extractelement <4 x float> %col1, i32 0
+  %t01 = fmul contract float %m01, %q1
+  %m02 = extractelement <4 x float> %col2, i32 0
+  %t02 = fmul contract float %m02, %q2
+  %m03 = extractelement <4 x float> %col3, i32 0
+  %t03 = fmul contract float %m03, %q3
+  %s0a = fadd contract float %t00, %t01
+  %s0b = fadd contract float %s0a, %t02
+  %s0 = fadd contract float %s0b, %t03
+  %p0 = insertelement <4 x float> undef, float %s0, i32 0
+  %m10 = extractelement <4 x float> %col0, i32 1
+  %t10 = fmul contract float %m10, %q0
+  %m11 = extractelement <4 x float> %col1, i32 1
+  %t11 = fmul contract float %m11, %q1
+  %m12 = extractelement <4 x float> %col2, i32 1
+  %t12 = fmul contract float %m12, %q2
+  %m13 = extractelement <4 x float> %col3, i32 1
+  %t13 = fmul contract float %m13, %q3
+  %s1a = fadd contract float %t10, %t11
+  %s1b = fadd contract float %s1a, %t12
+  %s1 = fadd contract float %s1b, %t13
+  %p1 = insertelement <4 x float> %p0, float %s1, i32 1
+  %m20 = extractelement <4 x float> %col0, i32 2
+  %t20 = fmul contract float %m20, %q0
+  %m21 = extractelement <4 x float> %col1, i32 2
+  %t21 = fmul contract float %m21, %q1
+  %m22 = extractelement <4 x float> %col2, i32 2
+  %t22 = fmul contract float %m22, %q2
+  %m23 = extractelement <4 x float> %col3, i32 2
+  %t23 = fmul contract float %m23, %q3
+  %s2a = fadd contract float %t20, %t21
+  %s2b = fadd contract float %s2a, %t22
+  %s2 = fadd contract float %s2b, %t23
+  %p2 = insertelement <4 x float> %p1, float %s2, i32 2
+  %m30 = extractelement <4 x float> %col0, i32 3
+  %t30 = fmul contract float %m30, %q0
+  %m31 = extractelement <4 x float> %col1, i32 3
+  %t31 = fmul contract float %m31, %q1
+  %m32 = extractelement <4 x float> %col2, i32 3
+  %t32 = fmul contract float %m32, %q2
+  %m33 = extractelement <4 x float> %col3, i32 3
+  %t33 = fmul contract float %m33, %q3
+  %s3a = fadd contract float %t30, %t31
+  %s3b = fadd contract float %s3a, %t32
+  %s3 = fadd contract float %s3b, %t33
+  %p3 = insertelement <4 x float> %p2, float %s3, i32 3
+  %sop = getelementptr inbounds i8, ptr addrspace(2) %u2, i64 32
+  %so = load <4 x float>, ptr addrspace(2) %sop, align 16
+  %qq0 = extractelement <2 x float> %q, i32 0
+  %sc0 = extractelement <4 x float> %so, i32 0
+  %of0 = extractelement <4 x float> %so, i32 2
+  %f0 = call float @air.fma.f32(float %qq0, float %sc0, float %of0)
+  %uv0 = insertelement <2 x float> undef, float %f0, i32 0
+  %qq1 = extractelement <2 x float> %q, i32 1
+  %sc1 = extractelement <4 x float> %so, i32 1
+  %of1 = extractelement <4 x float> %so, i32 3
+  %f1 = call float @air.fma.f32(float %qq1, float %sc1, float %of1)
+  %uv1 = insertelement <2 x float> %uv0, float %f1, i32 1
+  %o0 = insertvalue <{ <4 x float>, <2 x float> }> undef, <4 x float> %p3, 0
+  %o1 = insertvalue <{ <4 x float>, <2 x float> }> %o0, <2 x float> %uv1, 1
+  ret <{ <4 x float>, <2 x float> }> %o1
+}
+
+declare float @air.fma.f32(float, float, float)
+
+!air.vertex = !{!0}
+!0 = !{ptr @vs_off32, !1, !20}
+!1 = !{!2, !3}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!3 = !{!"air.vertex_output", !"user(uv)", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!20 = !{!21, !22, !23, !24}
+!21 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!22 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float2", !"air.arg_name", !"q"}
+!23 = !{i32 2, !"air.buffer", !"air.buffer_size", i32 96, !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"U", !"air.arg_name", !"u"}
+!24 = !{i32 3, !"air.buffer", !"air.buffer_size", i32 48, !"air.location_index", i32 4, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"U2", !"air.arg_name", !"u2"}
