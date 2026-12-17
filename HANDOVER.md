@@ -32,6 +32,9 @@ These are counts on a recording, not pictures. Definitions, command and ranked b
 - The phone's internet is metered; ask before downloads. Never run `rustup`; use the installed toolchain and `cargo --offline`.
 - No vendor program listings and no iOS recordings in git. Single instruction encodings with named fields are fine; mark each as proven, seen
   once, or not understood.
+- **Commit and push your work yourself** to `main` of this repository (`metinxsezdin/smelt-gpu`), without asking each time (the user's wish).
+  Small commits by path, after the tests; `git pull --ff-only` first. Look at `git diff` before each commit: no vendor programs, captures,
+  iOS recordings or keys. No force push or history rewrite, and do not make the repository public, without asking.
 - Ask before any change to iDroid. Its tree `/Users/ecemnurerdem/idroid-build/iDroid` is read only for this work.
 
 ## 3. Where things are
