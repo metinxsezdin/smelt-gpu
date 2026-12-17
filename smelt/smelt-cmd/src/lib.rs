@@ -18,6 +18,7 @@ pub mod pds;
 pub mod present;
 pub mod size;
 pub mod snap;
+pub mod texjob;
 pub mod texstate;
 
 pub use build::{build, Built};
