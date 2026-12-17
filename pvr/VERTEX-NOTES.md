@@ -485,3 +485,16 @@ SP/tri SP/fragcap still 6/6 and 16/16; vbcheck cap3 + cap4 still 4/4 and 21/21.
   cmp+select, abs) is complete under `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/valu4/` (`go.sh`,
   `jobs.txt`, `pred.txt`, `spec.json`, `push/captri` sha256 `593a1f7f`, `push/c8/{v_cmpsel,v_div,v_minmax}`, and
   `blind/push/c8/xv_abs`). Needs user go to capture fit first, freeze `rules.txt` + `rules.sha256`, then blind.
+
+## 2026-12-18: census "vertex: attribute layout" (18,814 binds, 13.9 %) was a census harness artefact
+- Three layouts, all in the path-drawing vertex programs: (a) a vertex descriptor on buffer 1 (stride 48, per-vertex
+  step, float4 @0, float2 @16, float2 @24, half4 @32) plus the lowered vertex_id mask (location 30); (b) and (c) no
+  vertex descriptor, per-instance struct loads from a buffer (instance stride 24 and 20 bytes, loads at offset 16).
+- No hardware gap and nothing missing in `select_vertex`: `compiler/examples/census.rs` gave every attribute location
+  a word count from the descriptor (or float4 when there is none), so the bit-31 instance locations got 4 words
+  (offset 16 + 16 > stride 24/20) and the synthesised mask (30) was "not in the vertex descriptor". census.rs now
+  leaves both to `select_vertex`, which binds them itself (state at handover 2026-12-17).
+- Census after the fix: the category is 0; the same binds now stop at "vertex uniform/buffer load (non-M1)" (path
+  blit, both forms, 12,638) and "vertex ALU (general rule)" (path rect, 6,176). Those are the real next blockers.
+- Open on the draw side once those compile: per-instance fetch with instanceCount > 1 (`inst` bit 15 is from
+  v13_inst, instanceCount = 1 only); no batch prepared yet because the compiler refuses these programs earlier.

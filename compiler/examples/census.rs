@@ -226,6 +226,13 @@ fn run(
             let mut attr_words = vec![];
             let mut half_attrs = vec![];
             for &k in &locs {
+                // bit-31 per-instance loads and the vertex_id mask (location 30) are not in the descriptor:
+                // select_vertex binds them itself (VERTEX-NOTES state at handover 2026-12-17, note 2026-12-18)
+                if passes::instance_attr(k).is_some()
+                    || (k == smelt_shaderc::lower::MASK_LOCATION && !fm.contains_key(&k))
+                {
+                    continue;
+                }
                 let w = match fm.get(&k) {
                     None if fm.is_empty() => 4,
                     None => {
