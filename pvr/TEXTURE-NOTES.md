@@ -724,3 +724,17 @@ TA fences are ~1 ms now (14 us in o1/o2): within the limits, cause not known [op
 - So: linear single-level textures wrap directly. Mipmapped textures: wrap level 0 only, or copy into a GPU-owned
   optimal image (not built). ASTC (43, linear form not captured): must be copied/kept as an optimal image, or decoded
   on the CPU to RGBA8 - low priority.
+
+### 13.14 k03 base and phone_tex (2026-12-17 19:04)
+- k03base (SP/k03base, gencap25.py --k03, fulllog): k03L PASS (linear 32x32 target, uv varying, nearest, clamp, 4x4
+  linear RGBA8, each texel an 8x8 block), k03L_rgba PASS (optimal target). k03L_lin not drawn: linearTilingFeatures of
+  RGBA8 lack SAMPLED_IMAGE_FILTER_LINEAR (0x1000) - a Vulkan format flag, no hardware evidence either way. k03L_lino
+  (linear filter over an OPTIMAL texture) ran; its picture is not in the dump (only 8 BAD lines).
+- k03L's per-pixel program is `a011804c b388303e 800101dc 0000029c 80040000 8012686a 8000031c` at 0xe000249600 =
+  pvrtex::program(plain varying form) word for word; image entry 0xf000010020 = linear 4x4 at 0x8000370000, pitch 16;
+  sampler 0xf04000ffe0 = `fff 124000 2 0` = texstate sampler(clamp) word for word.
+- Inputs: `tools/mkk03.py` (rawtex inputs from a fulllog .map.ta3d capture), `tools/mkphonetex.py` (vendor and own
+  per-pixel maps, own texels distinct and not equal under U/V swap, flips or a wrong pitch). rawtex `--map FILE`
+  (expected word per pixel) and a 0x1000-byte target when a buffer follows it. ptrcheck ok; dry loads clean.
+- Bilinear (t3, prepared only): pixel centres fall on 1/8-texel steps, so exact weights; tolerance 1 = rounding of the
+  result only (the hardware's filter precision is not measured).

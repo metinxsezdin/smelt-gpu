@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""rawtex inputs (tri.cmd, tri_va.bin) from a fulllog capture with a .map.ta3d dump (k03L: linear 32x32 target,
+varying-uv textured draw). Vendor data: write OUT into the scratchpad, never the repository.
+
+usage: mkk03.py DIR NAME OUT
+tri.cmd: first 130.13/130.10 packets of NAME.log (as mkrawtex cmd_from_log); 3D +0xf8 must already be the linear form.
+tri_va.bin: every CPU-mapped PMR of NAME.map.ta3d at its GPU VA (6.16, or 6.33 into the texture-state reservation:
+flag bit 63 set, as vadump2 marks 6.33 pages), flags = the 6.8 allocation flags of that PMR.
+"""
+import os, struct, sys
+sys.path.insert(0, os.path.dirname(__file__))
+from mkrawtex import cmd_from_log, CMD3D
+
+def main(d, name, out):
+    log = open(os.path.join(d, name + '.log')).read().splitlines()
+    u64 = lambda b, o: struct.unpack_from('<Q', b, o)[0]
+    flags, va_of, ts, res = {}, {}, set(), None
+    for l in log:
+        t = l.split()
+        if 'BR' not in t: continue
+        call = t[t.index('BR') + 1]; f = {x.split('=')[0]: x.split('=', 1)[1] for x in t if '=' in x}
+        i = bytes.fromhex(f.get('IN', '')); o = bytes.fromhex(f.get('OUT', ''))
+        if call == '6.8' and len(o) >= 16: flags.setdefault(u64(o, 8), u64(i, 0))
+        elif call == '6.16': va_of.setdefault(u64(i, 32), u64(i, 0))
+        elif call == '6.31': res = u64(i, 0)
+        elif call == '6.33' and res is not None:
+            pmr = u64(i, 8); page = struct.unpack_from('<I', i, 32)[0]
+            va_of.setdefault(pmr, res + 0x1000 * page); ts.add(pmr)
+    maps, cur = {}, None
+    for l in log:
+        if l.startswith('SUBMIT_DUMP'): cur = l.strip() == 'SUBMIT_DUMP_TA3D'; m = {} if cur else None; maps = m if cur else maps; continue
+        t = l.split()
+        if cur and t and t[0] == 'MAPS' and 'renderD' in l: maps[int(t[1].split('-')[0], 16)] = int(t[3], 16)
+    dump = open(os.path.join(d, name + '.map.ta3d'), 'rb').read(); at = 0; recs = []
+    while at + 16 <= len(dump):
+        cpu, n = struct.unpack_from('<QQ', dump, at); at += 16; data = dump[at:at + n]; at += n
+        off = maps.get(cpu)
+        if off is None: continue
+        pmr = off >> 12
+        if pmr not in va_of: continue
+        fl = flags.get(pmr, 0x333) | (1 << 63 if pmr in ts else 0)
+        recs.append((va_of[pmr], data, fl))
+    c = cmd_from_log(os.path.join(d, name + '.log'))
+    if struct.unpack_from('<I', c, CMD3D + 0xf8)[0] != 0x001a2100: sys.exit('3D +0xf8 is not the linear-target form')
+    os.makedirs(out, exist_ok=True); open(os.path.join(out, 'tri.cmd'), 'wb').write(c)
+    with open(os.path.join(out, 'tri_va.bin'), 'wb') as o:
+        for va, data, fl in sorted(recs, key=lambda r: r[0]):
+            data = data + bytes(-len(data) % 4096); o.write(struct.pack('<QQQ', va, len(data), fl)); o.write(data)
+    print('wrote %s: %d records, ts pages %d' % (out, len(recs), sum(1 for r in recs if r[2] >> 63)))
+
+if __name__ == '__main__': main(*sys.argv[1:4])

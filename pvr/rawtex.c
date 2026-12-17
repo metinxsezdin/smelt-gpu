@@ -52,6 +52,10 @@ _Static_assert(sizeof(struct pvr_cmd) == 32, "bridge header");
 #define TS_BASE 0xf000010000ull     // texture-state reservation (vendor 6.31)
 #define TS_SIZE 0x40000000ull
 static int slow; static uint32_t expect = 0, tol; static int has_expect; static const char *set_file;
+// --map FILE: 32 lines of 32 hex ABGR words, the expected word of every pixel (a full-target draw such as k03L);
+// --tol applies per byte. Then covered() is every pixel.
+static const char *map_file; static uint32_t emap[1024]; static int has_map;
+static uint32_t words_img = 0x800; // 0x400 when a prepared buffer follows the 0x1000-byte target (k03L layout)
 
 struct in_connect { uint32_t build_opts, ddk_build, ddk_version, flags; } P;
 struct out_connect { uint64_t bvnc; uint32_t err, caps; uint8_t arch; } P;
@@ -311,6 +315,7 @@ static int read_inputs(void) {
   }
   fclose(f);
   if (nprep < 20 || !tsp[0].have || !tsp[1].have) return fail("tri_va.bin needs 20..40 buffers and both texture-state pages, buffers", (uint32_t)nprep);
+  for (int i = 0; i < nprep; i++) if (prep[i].va == VA_IMAGE + 0x1000) { image->size = 0x1000; words_img = 0x400; printf("LOG target 0x1000 bytes (prepared buffer at 0x%llx)\n", (unsigned long long)prep[i].va); }
   return overlaps();
 }
 
@@ -464,7 +469,7 @@ static int do_render(void) {
   cmd.ta[0xa0 / 4] = sync_fw + 0x10; // as rawtri: firmware address of this set's sync prim
   printf("LOG sync block 0x%llx fw 0x%x ta+0xa0 0x%08x rctx 0x%llx hwrt 0x%llx\n", (unsigned long long)sync_block, sync_fw, cmd.ta[0xa0 / 4],
     (unsigned long long)rctx, (unsigned long long)rt[2][0]);
-  volatile uint32_t *im = image->cpu; for (uint32_t i = 0; i < 0x800; i++) im[i] = 0; // the linear target starts zero
+  volatile uint32_t *im = image->cpu; for (uint32_t i = 0; i < words_img; i++) im[i] = 0; // the linear target starts zero
   uint32_t off[1] = {0x10}, v3d[1] = {2}, vta[1] = {1}, none[1] = {0}; uint64_t blk[1] = {sync_block}, noblk[1] = {0};
   char nta[32] = "TA", n3d[32] = "3D";
 #define U(x) (uint64_t)(uintptr_t)(x)
@@ -486,17 +491,17 @@ static int do_render(void) {
   diag(o.fence_3d);
   return 0;
 }
-static int covered(int x, int y) { int half = y >= 9 && y <= 23 ? (y - 9) / 2 + 1 : 0; return x + half >= 16 && x < 16 + half; }
+static int covered(int x, int y) { if (has_map) return 1; int half = y >= 9 && y <= 23 ? (y - 9) / 2 + 1 : 0; return x + half >= 16 && x < 16 + half; }
 static int near(uint32_t a, uint32_t b) { for (int i = 0; i < 32; i += 8) { int d = (int)(a >> i & 0xff) - (int)(b >> i & 0xff); if (d > (int)tol || d < -(int)tol) return 0; } return 1; }
 // The linear target: words 0..0x3ff are the 32x32 picture; 0x400..0x7ff must stay zero. FNV-1a hash over all 0x800 words (mkown rule).
 static int check_target1(const char *tag) {
   volatile uint32_t *px = image->cpu; uint32_t h = 0x811c9dc5u, ok = 0, bad = 0, outside = 0, hit = 0;
-  for (uint32_t i = 0; i < 0x800; i++) { uint32_t w = dry ? 0 : px[i]; for (int b = 0; b < 4; b++) h = (h ^ (w >> (8 * b) & 0xff)) * 0x01000193u; if (i >= 0x400) outside += w != 0; }
+  for (uint32_t i = 0; i < words_img; i++) { uint32_t w = dry ? 0 : px[i]; for (int b = 0; b < 4; b++) h = (h ^ (w >> (8 * b) & 0xff)) * 0x01000193u; if (i >= 0x400) outside += w != 0; }
   for (uint32_t y = 0; y < SIZE; y++) {
     char row[SIZE + 1]; row[SIZE] = 0;
     for (uint32_t x = 0; x < SIZE; x++) {
-      uint32_t w = dry ? 0 : px[y * SIZE + x], want = covered((int)x, (int)y) ? expect : CLEAR_WORD;
-      int good = covered((int)x, (int)y) ? near(w, expect) : w == CLEAR_WORD;
+      uint32_t w = dry ? 0 : px[y * SIZE + x], ex = has_map ? emap[y * SIZE + x] : expect, want = covered((int)x, (int)y) ? ex : CLEAR_WORD;
+      int good = covered((int)x, (int)y) ? near(w, ex) : w == CLEAR_WORD;
       row[x] = covered((int)x, (int)y) && good ? '#' : w == CLEAR_WORD ? '.' : w == 0 ? '-' : '?';
       hit += covered((int)x, (int)y) && good;
       if (good) ok++; else if (bad++ < 8) printf("BAD x=%u y=%u got 0x%08x want 0x%08x\n", x, y, w, want);
@@ -504,7 +509,7 @@ static int check_target1(const char *tag) {
     printf("ROW %s %3u %s\n", tag, y, row);
   }
   printf("TARGET %s HASH %08x\n", tag, h);
-  if (!has_expect) { printf("RESULT %s (no --expect) inside=%u\n", tag, hit); return 0; }
+  if (!has_expect && !has_map) { printf("RESULT %s (no --expect) inside=%u\n", tag, hit); return 0; }
   printf("RESULT %s %s ok=%u bad=%u inside=%u written_outside=%u (expect 0x%08x tol %u)\n", tag, bad || outside ? "FAIL" : "PASS", ok, bad, hit, outside, expect, tol);
   return bad || outside ? 1 : 0;
 }
@@ -552,6 +557,7 @@ int main(int argc, char **argv) {
   char *av[8]; int ac = 0;
   for (int i = 0; i < argc; i++) {
     if (i && i + 1 < argc && !strcmp(argv[i], "--set")) { set_file = argv[++i]; continue; }
+    if (i && i + 1 < argc && !strcmp(argv[i], "--map")) { map_file = argv[++i]; continue; }
     if (i && i + 1 < argc && !strcmp(argv[i], "--expect")) { char *e; expect = (uint32_t)strtoul(argv[++i], &e, 16); if (*e) return 2; has_expect = 1; continue; }
     if (i && i + 1 < argc && !strcmp(argv[i], "--guest")) { char *e; guest_va = strtoull(argv[++i], &e, 16); if (*e || !guest_va || guest_va & 0xfff) return 2; continue; }
     if (i && i + 1 < argc && !strcmp(argv[i], "--tol")) { tol = (uint32_t)atoi(argv[++i]); if (tol > 8) return 2; continue; }
@@ -561,7 +567,10 @@ int main(int argc, char **argv) {
   av[ac] = 0; argv = av; argc = ac;
   if (argc >= 3 && !strcmp(argv[1], "--dry")) { dry = 1; argv++; argc--; }
   int stage = argc != 2 ? 0 : !strcmp(argv[1], "--connect") ? 1 : !strcmp(argv[1], "--alloc") ? 2 : !strcmp(argv[1], "--kick") ? 4 : 0;
-  if (!stage || ((set_file || has_expect || guest_va) && stage != 4)) {
+  if (map_file) { FILE *mf = fopen(map_file, "r"); int k = 0; unsigned v;
+    if (!mf) return 2; while (k < 1024 && fscanf(mf, "%x", &v) == 1) emap[k++] = v; fclose(mf);
+    if (k != 1024) { fprintf(stderr, "--map: %d words, 1024 needed\n", k); return 2; } has_map = 1; }
+  if (!stage || ((set_file || has_expect || has_map || guest_va) && stage != 4)) {
     fprintf(stderr, "usage: rawtex [--dry] --connect | --alloc | --kick [--set FILE] [--expect ABGR_HEX] [--tol N]\n"); return 2; }
   setvbuf(stdout, 0, _IOLBF, 0);
   if (stage >= 4 && load_cmd()) return 1;
