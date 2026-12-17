@@ -338,3 +338,14 @@ Texture: one mip level (captri has no mip upload), so LOD = 0 and the LOD source
 - 2026-12-17: `chain_program(13)` removed from sample.rs and `tools/chain_emit.py` from the repo (both held 93 copied
   vendor groups); kept locally (scratchpad local_only/, durable copy). Listed in HANDOVER "Vendor bytes in history".
   The blur does not use the chain form. Its template words for the test run are in local files only (SP/blur3/template).
+
+### 6.10 blur3 fragment entry (0x9900, 36 groups in B), first field reading [meas, offline]
+- Pairs of (mul, 1-word `..b8` group): mul A = 33 or 37 alternating (= shared 0x21 U.x, 0x25 U.y, the uniform DMA
+  targets), B = 0, 1, 2, ... 15, then 8..15 again (the literal slot, low 4 bits; the extension bits that reach the
+  24 slots are not yet separated), D = 0. Later pairs use 2-word `14e0..b8 a5b6..` groups with A = 32/40.
+- Each offset slot is read by its own mul, so a symmetric blur (equal or opposite k) computes per slot from its own
+  literal: repeated values need no merging [structure argument; arithmetic simulation not done].
+- Real blur (a48954cef083cbd35): 8 of 24 axes add a literal 0 instead of U * k; with k = 0 the template gives
+  U * 0 + uv = uv exactly for finite U. 16 scaled axes use 2 magnitudes in +- pairs; the 4 weights are distinct.
+- Open: which groups write shared 0x1f/0x21/0x25 (the ALU D field is 3 bits, 0-7, everywhere; the `..b8` groups'
+  destinations are not decoded), the B extension, the main program's description.
