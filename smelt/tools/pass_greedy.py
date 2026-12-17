@@ -146,14 +146,17 @@ def main():
     frames = W.out_frames
     cache = {}
 
-    def refusals(spec, stage):
+    vfmt = CE.vertex_formats(a.run_dir) if hasattr(CE, 'vertex_formats') else {}
+
+    def refusals(spec, stage, fm=''):
         if not spec or spec[0] in ('?', 'source'): return ['pass: host present pass (source library)'] if spec and spec[0] == 'source' else ['%s: no library blob' % stage]
-        if spec not in cache:
+        if (spec, fm) not in cache:
             blob = os.path.join(a.run_dir, 'blobs', spec[0])
             cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
-            out = subprocess.run([CE.BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL).stdout.strip()
-            cache[spec] = set() if out.startswith('ACCEPT') else {fine(stage, x) for x in (out.split(' ', 2) + ['', ''])[2].split(' ;; ') if x.strip()}
-        return cache[spec]
+            out = subprocess.run([CE.BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL,
+                                 env=dict(os.environ, CENSUS_VFMT=fm)).stdout.strip()
+            cache[(spec, fm)] = set() if out.startswith('ACCEPT') else {fine(stage, x) for x in (out.split(' ', 2) + ['', ''])[2].split(' ;; ') if x.strip()}
+        return cache[(spec, fm)]
 
     pid = lambda k: hashlib.sha256(repr(k).encode()).hexdigest()[:10]
     preason = {}
@@ -161,7 +164,7 @@ def main():
         for e in f:
             for k in e['psos']:
                 if k not in preason:
-                    preason[k] = {'unresolved pipeline'} if k == 'unresolved' else set(refusals(k[0], 'vertex')) | set(refusals(k[1], 'fragment'))
+                    preason[k] = {'unresolved pipeline'} if k == 'unresolved' else set(refusals(k[0], 'vertex', vfmt.get(k, ''))) | set(refusals(k[1], 'fragment'))
     P = []  # (frame index, draws, reasons, pipeline set)
     for fi, f in enumerate(frames):
         for e in f:

@@ -221,6 +221,18 @@ So for a first 1 %, 5 % and 25 % of passes, the answer is one pipeline: **020335
 first 10 hex digits). Alone it covers 5,679 passes (30 %), because each of those passes holds only it. It still needs vertex
 `attr*scale+offset` (cap22), sample with lod level, the struct member, and the pass reasons (1 texture, its target size).
 
+**Rerun 2026-12-17 19:15 (compiler d966832: 7 pipelines accepted, 1.0 % of binds; sizes ade6ff9; pass_greedy now passes census.py's vertex formats, CENSUS_VFMT) [meas]:**
+- Open today: 0 passes when pass reasons count. 5 passes (4 draws) have every pipeline accepted.
+- Shortest feature lists (greedy over the reason sets of passes):
+  - 10 % and 30 %: 3 features (sampling in the blur fragment, 1 bound texture, colour-0 size) give 30.1 % of passes but 3.5 % of draws.
+  - 50 %: 9 features give 58.8 % of passes and 7.6 % of draws. The 9: those three, plus the present pass, fma, clamp/saturate, branches, any/all, 8/16-bit ints.
+- Pipelines that alone complete the most passes, once every other pipeline in the pass is accepted:
+  - 020335d65f, variable blur downsample: 30.0 %. Its refusal is a 2-component varying, since only float4 is captured.
+  - 2bba8eacee, host present: 9.9 %.
+  - 505d43e5bc and 01475ff319, the main fixed pair: 7.3 % and 6.3 %, but each needs 4 features.
+  - a1009610b5 and 1b92785ec7, downsample 8 / 4: 2.8 % and 2.5 %, fma only.
+  - 8683de7acf, clamp downsample: 1.6 %, clamp only.
+
 ## 3c. The present pass [meas + code]
 - Measured: 1,877 passes, one per frame (9.9 % of passes), 1 draw each, 1 texture bound. Colour 0 is RGBA8Unorm 780x1740,
   private, load dontCare, store store. No depth, no blending. The library comes from source, so there is no blob in the recording.
