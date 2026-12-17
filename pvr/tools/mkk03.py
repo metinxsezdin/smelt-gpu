@@ -2,7 +2,9 @@
 """rawtex inputs (tri.cmd, tri_va.bin) from a fulllog capture with a .map.ta3d dump (k03L: linear 32x32 target,
 varying-uv textured draw). Vendor data: write OUT into the scratchpad, never the repository.
 
-usage: mkk03.py DIR NAME OUT
+usage: mkk03.py DIR NAME OUT [FILLDIR]
+FILLDIR: a rawtri/rawtex input (tri_va.bin) whose records at the same VA and size stand in for CPU-visible buffers in
+neither dump (the driver's own pages 0x8000000000, 0xe000000000, ...; k03L had them unmapped at both dumps).
 tri.cmd: first 130.13/130.10 packets of NAME.log (as mkrawtex cmd_from_log); 3D +0xf8 must already be the linear form.
 tri_va.bin: every CPU-mapped PMR of NAME.map.ta3d at its GPU VA (6.16, or 6.33 into the texture-state reservation:
 flag bit 63 set, as vadump2 marks 6.33 pages), flags = the 6.8 allocation flags of that PMR.
@@ -11,7 +13,7 @@ import os, struct, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from mkrawtex import cmd_from_log, CMD3D
 
-def main(d, name, out):
+def main(d, name, out, fill=None):
     log = open(os.path.join(d, name + '.log')).read().splitlines()
     u64 = lambda b, o: struct.unpack_from('<Q', b, o)[0]
     flags, va_of, ts, res = {}, {}, set(), None
@@ -50,7 +52,16 @@ def main(d, name, out):
             seen.add(pmr); fl = flags.get(pmr, 0x333) | (1 << 63 if pmr in ts else 0)
             recs.append((va_of[pmr], data, fl, dname))
     for pmr, va in sorted(va_of.items(), key=lambda x: x[1]):
-        if pmr not in seen and flags.get(pmr, 0) & 0x30 == 0x30: print('not in either dump: %#x (pmr %#x, flags %#x)' % (va, pmr, flags[pmr]))
+        if pmr not in seen and flags.get(pmr, 0) & 0x30 == 0x30:
+            got = None
+            if fill:
+                F = open(os.path.join(fill, 'tri_va.bin'), 'rb').read(); o = 0
+                while o < len(F):
+                    fva, fn, ffl = struct.unpack_from('<QQQ', F, o); o += 24
+                    if fva == va: got = F[o:o + fn]
+                    o += fn
+            print('not in either dump: %#x (pmr %#x, flags %#x)%s' % (va, pmr, flags[pmr], ' -> from %s, %#x bytes' % (fill, len(got)) if got else ''))
+            if got: recs.append((va, got, flags[pmr], 'fill'))
     c = cmd_from_log(os.path.join(d, name + '.log'))
     if struct.unpack_from('<I', c, CMD3D + 0xf8)[0] not in (0x001a2100, 0x00182900): sys.exit("3D +0xf8 is not a linear-target form (RGBA8 0x1a2100, BGRA8 0x182900)")
     os.makedirs(out, exist_ok=True); open(os.path.join(out, 'tri.cmd'), 'wb').write(c)
@@ -59,4 +70,4 @@ def main(d, name, out):
             data = data + bytes(-len(data) % 4096); o.write(struct.pack('<QQQ', va, len(data), fl)); o.write(data)
     print('wrote %s: %d records, ts pages %d' % (out, len(recs), sum(1 for r in recs if r[2] >> 63)))
 
-if __name__ == '__main__': main(*sys.argv[1:4])
+if __name__ == '__main__': main(*sys.argv[1:5])
