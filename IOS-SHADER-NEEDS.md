@@ -219,3 +219,52 @@ If solved (a pipeline counts once none of its refusals is left):
 | fragment: no library blob (source or unknown library) | 0 | 0.0 | 131027 | 96.7 |
 | vertex: no library blob (source or unknown library) | 0 | 0.0 | 132904 | 98.1 |
 | vertex: other | 0 | 0.0 | 134780 | 99.5 |
+
+### Census after P1 (matrix to position) and texture forms (compiler 2f4b4db)
+Texture uses are now reached and named by form (op, dimension, lod mode, coordinate source). Still bind-weighted, attributes float4.
+
+binds counted: 135490 over 302 specialised pipeline states (0 binds with an unresolved pipeline not counted)
+accepted (both functions): 0 binds = 0.0 %, 0 of 302 pipeline states
+
+| refusal category | binds (first refusal) | % | binds (any refusal) | % |
+|---|---|---|---|---|
+| vertex: vertex uniform/buffer load (non-M1) | 91098 | 67.2 | 91098 | 67.2 |
+| fragment: unsupported intrinsic call | 0 | 0.0 | 67074 | 49.5 |
+| fragment: other | 0 | 0.0 | 64770 | 47.8 |
+| fragment: control flow (branches) | 0 | 0.0 | 55160 | 40.7 |
+| fragment: 16/8-bit integers | 0 | 0.0 | 51330 | 37.9 |
+| fragment: texture sample offset, D2, lod bias, coord from a varying | 0 | 0.0 | 45886 | 33.9 |
+| fragment: colour attachment input (in-place read) | 0 | 0.0 | 39862 | 29.4 |
+| vertex: 16/8-bit integers | 26461 | 19.5 | 26461 | 19.5 |
+| vertex: matrix form not captured | 13729 | 10.1 | 13729 | 10.1 |
+| fragment: 16-bit memory | 0 | 0.0 | 10043 | 7.4 |
+| fragment: texture sample offset, D2, lod level, computed coord | 0 | 0.0 | 6808 | 5.0 |
+| fragment: texture sample offset, D2, lod level, coord from a varying | 0 | 0.0 | 5684 | 4.2 |
+| fragment: integer / conversion ops | 0 | 0.0 | 4652 | 3.4 |
+| fragment: texture sample offset, D2, lod bias, computed coord | 0 | 0.0 | 3363 | 2.5 |
+| fragment: no library blob (source or unknown library) | 0 | 0.0 | 1877 | 1.4 |
+| vertex: no library blob (source or unknown library) | 1877 | 1.4 | 1877 | 1.4 |
+| vertex: other | 1876 | 1.4 | 1876 | 1.4 |
+| fragment: texture sample offset, D2, lod bias const, coord from a varying | 0 | 0.0 | 1543 | 1.1 |
+| fragment: texture sample offset, D2, lod bias const, computed coord | 0 | 0.0 | 850 | 0.6 |
+| fragment: point coordinate input | 0 | 0.0 | 449 | 0.3 |
+| vertex: depth / point-size output | 449 | 0.3 | 449 | 0.3 |
+| fragment: extra colour outputs | 0 | 0.0 | 405 | 0.3 |
+| fragment: buffer store | 0 | 0.0 | 224 | 0.2 |
+| fragment: texture query, D2, lod -, no coord | 0 | 0.0 | 84 | 0.1 |
+| fragment: depth / point-size output | 0 | 0.0 | 84 | 0.1 |
+
+If solved (a pipeline counts once none of its refusals is left):
+
+| category solved | alone: binds accepted | % | cumulative (this and all above) | % |
+|---|---|---|---|---|
+| vertex: vertex uniform/buffer load (non-M1) | 0 | 0.0 | 0 | 0.0 |
+| fragment: unsupported intrinsic call | 0 | 0.0 | 0 | 0.0 |
+| fragment: other | 0 | 0.0 | 0 | 0.0 |
+| fragment: control flow (branches) | 0 | 0.0 | 1243 | 0.9 |
+| fragment: 16/8-bit integers | 0 | 0.0 | 2972 | 2.2 |
+| fragment: texture sample offset, D2, lod bias, coord from a varying | 0 | 0.0 | 44462 | 32.8 |
+| fragment: colour attachment input (in-place read) | 0 | 0.0 | 74701 | 55.1 |
+| vertex: 16/8-bit integers | 0 | 0.0 | 100477 | 74.2 |
+| vertex: matrix form not captured | 1338 | 1.0 | 103926 | 76.7 |
+| fragment: 16-bit memory | 0 | 0.0 | 113969 | 84.1 |

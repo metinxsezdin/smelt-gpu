@@ -24,6 +24,12 @@ fn run(blob: &[u8], entry: &str, consts: BTreeMap<u32, ConstValue>) -> Result<St
         return Err((st, coll.join(" ;; ")));
     }
     let f = passes::optimise(&f).map_err(|e| (st.clone(), e.to_string()))?;
+    if std::env::var("CENSUS_DUMP").is_ok() {
+        // local inspection only (stderr): the IR of a recorded shader is never stored
+        for (i, x) in f.insts.iter().enumerate() {
+            eprintln!("{i}: {:?} {:?}", x.ty, x.op);
+        }
+    }
     let res = match f.stage {
         Stage::Vertex => {
             let mut locs: Vec<u32> = f.insts.iter().filter_map(|i| match &i.op {
