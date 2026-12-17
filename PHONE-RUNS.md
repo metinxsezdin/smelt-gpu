@@ -265,3 +265,12 @@ runcap --list: 0 problems.
 
 ## capfmt (2026-12-18 02:50)
 10/10 exit 0: q_formats query, A2R10G10B10 + A2B10G10R10 opaque and premul-over (clear and draw) PASS, R32F additive PASS (0.25+0.5=0.75). The phone supports both A2 formats as blended colour targets and R32F blend. iOS off, no reboot, PHONE-STOP re-armed. Outputs $PVRSP/capfmt/out.
+
+## vcown (2026-12-18, prepared, not run)
+Own submit (rawtex, pm4's tri.cmd and pass words) drawing the vcomp quad with the vendor-compiled metal2vulkan vertex +
+fragment programs (vcomp m2v_fixed) kept at their own VAs: built by pvr/tools/mkvcown.py from pm4 + m2v_fixed.va.ta3d
+(gfxreach root split: VDM/fragment/0xed/state-block ranges from vcomp, 3D background/end-of-render from pm4). Two moves:
+vcomp shared PDS data +0x70 -> +0x100 (VDM w4), pm4 background DOUT D sources -> 0x80003aa200/210. Texture page
+synthesised (2x2, all ff2060a0, not in the dump); descriptor arrays trimmed to fit rawtex (40 records, <= 1 MiB).
+ptrcheck (SPM 0x80003b8000:0x4000), pageclass, host --dry (CLEANUP 0 errors) ok. Prediction pred.map (white 8..23 on
+ff400000) sha256 8218b355... Folder $PVRSP/vcown/v1 (README.txt: relocations, risks, run line `sh $PVRSP/vcown/v1/vcown.sh`).
