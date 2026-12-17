@@ -26,6 +26,28 @@ fn run(
     };
     let e = metal2vulkan_air::specialize(d, &r, &mut m)
         .map_err(|e| ("?".into(), format!("air specialize: {e:?}")))?;
+    if std::env::var("CENSUS_BUFW").is_ok() {
+        // buffer slots the entry may store to (device space, access not read-only; argument buffers count as all)
+        use metal2vulkan_air::abi::{AbiInt, Access, ParamRole};
+        let mut t: Vec<String> = vec![];
+        for p in e.ep.params.iter().filter(|p| !p.unused) {
+            let (b, arg) = match &p.role {
+                ParamRole::Buffer(b) => (b, false),
+                ParamRole::ArgumentBuffer(b) => (b, true),
+                _ => continue,
+            };
+            let w = arg || (b.access != Access::Read && format!("{:?}", b.space) == "Device");
+            if w {
+                t.push(match (b.location.index, b.location.count) {
+                    (AbiInt::Const(i), AbiInt::Const(n)) => {
+                        format!("{i}+{n}{}", if arg { "a" } else { "" })
+                    }
+                    _ => "?".into(),
+                });
+            }
+        }
+        eprintln!("BUFW {}", t.join(","));
+    }
     if std::env::var("CENSUS_RTIN").is_ok() {
         // colour targets read in place, from the entry's AIR metadata (no lowering needed): "?" = index not constant
         let t: Vec<String> = e
@@ -60,6 +82,12 @@ fn run(
     if std::env::var("CENSUS_SUM").is_ok() {
         // local inspection only (stderr): the sample-sum shape of a recorded shader is never stored
         eprintln!("{:?}", smelt_shaderc::isel::sample_sum(&f));
+    }
+    if f.stage == Stage::Fragment {
+        // the single-sample shapes in the constant-block layout (fin_a / fin_rgb programs + smelt-cmd ConstBlock)
+        if let Some(Ok(_)) = smelt_shaderc::isel::single_sample_program(&f) {
+            return Ok(st);
+        }
     }
     if std::env::var("CENSUS_SFORM").is_ok() {
         if let Some(r) = smelt_shaderc::isel::single_sample(&f) {
