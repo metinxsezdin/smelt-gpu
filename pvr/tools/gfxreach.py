@@ -121,6 +121,18 @@ class G:
         s.mark(code, 4 * len(ws), 'PDS code', why + ' PDS code (%d words)' % len(ws))
         need = 0
         for x in ws:
+            if x >> 30 == 0 and (x >> 4) & 7 == 1:   # vertex fetch (pds.rs Op::Fetch): base, ctrl pair -> binding
+                base, ctrl = (x >> 7) & 0xf, x & 0xf
+                i0, ic = 2 * base - preload, 2 * ctrl - preload
+                need = max(need, i0 + 2, ic + 2)
+                dw = s.w(data, max(i0 + 2, ic + 2))
+                dq = dw[ic + 1] >> 1
+                bd = s.w(data, 2 * dq - preload + 3)
+                b0 = bd[2 * dq - preload] | bd[2 * dq - preload + 1] << 32
+                size = bd[2 * dq - preload + 2]
+                need = max(need, 2 * dq - preload + 3)
+                s.mark(b0 & 0xffffffffff, size, 'DMA source', why + ' vertex fetch binding (%#x bytes)' % size)
+                continue
             if x >> 28 != 0xf:
                 continue
             s0, s1, dst = (x >> 3) & 0x7f, (x >> 10) & 0xff, x & 7
@@ -213,10 +225,13 @@ class G:
         stb = GEN + (st[18] << 2)
         s.mark(stb, 0x60, 'state', 'VDM w17-19 state block')
         sb = s.w(stb, 6)
-        ind = IND + sb[5] * 16
+        ind = IND + (sb[5] & 0xfff) * 16   # bit 31 set with a varying (DOUTI) pair [meas HM1]
         e = s.w(ind, 4)
         s.mark(ind, 16, 'state', 'state block +0x14 = %#x -> PDS indirect entry' % sb[5])
-        s.pds_prog(PDS + (e[1] << 8), PDS + sb[4], 'fragment (state +0x10 data, 0xed entry code)')
+        if e[1] or sb[4]:
+            s.pds_prog(PDS + (e[1] << 8), PDS + sb[4], 'fragment (state +0x10 data, 0xed entry code)')
+        if e[3]:   # word 3: DOUTI block (ptrcheck; varying.rs indirect_entry), run with the descriptor as data [inf]
+            s.pds_prog(PDS + e[3], PDS + (e[0] << 4), '0xed entry word 3 (DOUTI block)')
         s.usc_desc(PDS + (e[0] << 4), '0xed entry word 0 (per-pixel)')
         s.pds_prog(PDS + (st[22] & 0xffffff) * 16, PDS + st[24], 'VDM w20-26 vertex', preload=4, ndata=sz(st[23]) - 4)
         s.mark(GEN + (st[28] << 3), 16, 'state', 'VDM w27-28 record (>> 3)')
@@ -229,6 +244,8 @@ class G:
         s.ptr(lo | hi << 32, 'TDM +0x8')
         lo, hi = s.c('TDM', 0x18, 2)
         a = lo | hi << 32
+        if not a:   # no copy job (rawtex: TDM not sent)
+            return
         s.mark(a, 0x50, 'stream', 'TDM +0x18 copy stream')
         t = s.w(a, 20)
         s.mark(a & ~0xff, 4, 'state', 'TDM stream page word 0')

@@ -336,7 +336,9 @@ fn main() -> Result<(), String> {
         ]);
         blocks.push(blk("vertex buffer", vb + 32 * v as u64, w));
     }
-    let s = assemble::assemble(&built, &blocks, &alloc, &page0)?;
+    let mut s = assemble::assemble(&built, &blocks, &alloc, &page0)?;
+    // rawtex makes no copy: no TDM command
+    s.parts.insert("TDM", vec![0; s.parts["TDM"].len()]);
     if let Some(r) = a.get(5) {
         let r = Snapshot::load_tri(Path::new(r))?;
         let dd = assemble::diff(&s, &r);

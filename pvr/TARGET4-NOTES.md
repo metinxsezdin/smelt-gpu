@@ -329,6 +329,22 @@ capture only in our 23 data words (matrix, vertices, colours). Not run yet.
   VDM stream, vertex PDS code and data, shared block, push/colour blocks, records, tail, term and the PDS area are
   word-identical to HM1.
 
+### 14.1 Whole HM1 input from our parts (assemble.rs, hm_assemble; offline)
+
+- Correction: "every word is ours or an allocator input" held only for the blocks compared (hm_job, hm_full), not
+  for the whole input. The whole input, built by `smelt-cmd/src/assemble.rs` from zeroed allocator buffers, differs
+  from p6 in 12989 words (no TDM command).
+- `gfxreach.py` (pointer walk from TA, 3D, geometry/fragment context and the VDM stream; now also the vertex fetch
+  bindings and the 0xed entry's DOUTI block, state word 5 masked to 12 bits): every word it reaches outside the page-0
+  buffers is equal in our input and p6. All 12989 differing words are unreached: vendor heaps 0xda00019000,
+  0xda0001e000, 0xe00023a000, 0xe00023b000, most of 0xe000210000/0xe000246000/0xda0001a000/0xda00010000, the other 626
+  0xed entries, 0x8000363000, 0xf000010000, 0xf04000fff0, the record page outside 0x20c00 and 0x20e00, unread data
+  beyond our matrix, and the colour block.
+- Validation on gfxown g0: the seven buffers the bisect found not needed (b1, b2, b4, h1) are all unreached. Limits of the
+  method: page-0 buffers 0xda00000000 and 0xe000000000 are unreached but needed (b3, b5, b6), and t1 failed when the
+  driver page-0 buffers were missing (not mapped). So the page-0 buffers stay an external input, whole.
+  Not tested by any run: the HM1 unreached set is larger than w3's (the varying pair, 0xf000010000, 0xf04000fff0).
+
 ## 15. Batch fh16 (2026-12-17 19:47-19:48, vendor captures, own GLSL only): 16-bit uniforms in a fragment program
 `pvr/sh/genfh16.py` (captri6 from iw20, sha 593a1f7f), 3 fit + 1 blind, all PASS, iOS off. Rules frozen after the fit
 in `SP/fh16b/rules.txt` (sha256 e80cd80f...6d28) before the blind run.
