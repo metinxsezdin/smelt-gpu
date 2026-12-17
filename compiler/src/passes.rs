@@ -6,7 +6,11 @@ use crate::Error;
 /// Split every vector value into one value per lane. Vector ops (extract, insert, shuffle)
 /// disappear; loads/stores/inputs/outputs become one per component.
 pub fn scalarise(f: &Func) -> Result<Func, Error> {
-    let mut out = Func { name: f.name.clone(), stage: f.stage, insts: vec![] };
+    let mut out = Func {
+        name: f.name.clone(),
+        stage: f.stage,
+        insts: vec![],
+    };
     let mut lanes: Vec<Vec<V>> = Vec::with_capacity(f.insts.len());
     let undef = |out: &mut Func, s: Scalar| out.push(Ty::scalar(s), Op::Const(vec![None]));
     for inst in &f.insts {
@@ -15,48 +19,121 @@ pub fn scalarise(f: &Func) -> Result<Func, Error> {
         // Lane `k` of operand `v`; a 1-lane operand used with a vector (select condition) broadcasts.
         let ln = |lanes: &Vec<Vec<V>>, v: V, k: usize| {
             let l = &lanes[v as usize];
-            if l.len() == 1 { l[0] } else { l[k] }
+            if l.len() == 1 {
+                l[0]
+            } else {
+                l[k]
+            }
         };
         let r: Vec<V> = match &inst.op {
             Op::Const(c) => c.iter().map(|x| out.push(t, Op::Const(vec![*x]))).collect(),
-            Op::Input { input, comp } => {
-                (0..n).map(|k| out.push(t, Op::Input { input: input.clone(), comp: comp + k as u8 })).collect()
-            }
+            Op::Input { input, comp } => (0..n)
+                .map(|k| {
+                    out.push(
+                        t,
+                        Op::Input {
+                            input: input.clone(),
+                            comp: comp + k as u8,
+                        },
+                    )
+                })
+                .collect(),
             Op::LoadBuf { binding, offset } => (0..n)
                 .map(|k| {
                     let o = lane_offset(&mut out, lanes[*offset as usize][0], k);
-                    out.push(t, Op::LoadBuf { binding: *binding, offset: o })
+                    out.push(
+                        t,
+                        Op::LoadBuf {
+                            binding: *binding,
+                            offset: o,
+                        },
+                    )
                 })
                 .collect(),
             Op::LoadHalf { binding, offset } => (0..n)
                 .map(|k| {
                     let o = lane_offset_by(&mut out, lanes[*offset as usize][0], k, 2);
-                    out.push(t, Op::LoadHalf { binding: *binding, offset: o })
+                    out.push(
+                        t,
+                        Op::LoadHalf {
+                            binding: *binding,
+                            offset: o,
+                        },
+                    )
                 })
                 .collect(),
-            Op::StoreBuf { binding, offset, val } => {
+            Op::StoreBuf {
+                binding,
+                offset,
+                val,
+            } => {
                 for (k, &x) in lanes[*val as usize].clone().iter().enumerate() {
                     let o = lane_offset(&mut out, lanes[*offset as usize][0], k);
-                    out.push(Ty::NONE, Op::StoreBuf { binding: *binding, offset: o, val: x });
+                    out.push(
+                        Ty::NONE,
+                        Op::StoreBuf {
+                            binding: *binding,
+                            offset: o,
+                            val: x,
+                        },
+                    );
                 }
                 vec![]
             }
             Op::Output { output, comp, val } => {
                 for (k, &x) in lanes[*val as usize].clone().iter().enumerate() {
-                    out.push(Ty::NONE, Op::Output { output: output.clone(), comp: comp + k as u8, val: x });
+                    out.push(
+                        Ty::NONE,
+                        Op::Output {
+                            output: output.clone(),
+                            comp: comp + k as u8,
+                            val: x,
+                        },
+                    );
                 }
                 vec![]
             }
-            Op::Bin(o, a, b) => (0..n).map(|k| { let (a, b) = (ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Bin(*o, a, b)) }).collect(),
-            Op::Cmp(o, a, b) => (0..n).map(|k| { let (a, b) = (ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Cmp(*o, a, b)) }).collect(),
-            Op::FNeg(a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::FNeg(a)) }).collect(),
-            Op::FAbs(a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::FAbs(a)) }).collect(),
-            Op::Cast(o, a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::Cast(*o, a)) }).collect(),
+            Op::Bin(o, a, b) => (0..n)
+                .map(|k| {
+                    let (a, b) = (ln(&lanes, *a, k), ln(&lanes, *b, k));
+                    out.push(t, Op::Bin(*o, a, b))
+                })
+                .collect(),
+            Op::Cmp(o, a, b) => (0..n)
+                .map(|k| {
+                    let (a, b) = (ln(&lanes, *a, k), ln(&lanes, *b, k));
+                    out.push(t, Op::Cmp(*o, a, b))
+                })
+                .collect(),
+            Op::FNeg(a) => (0..n)
+                .map(|k| {
+                    let a = ln(&lanes, *a, k);
+                    out.push(t, Op::FNeg(a))
+                })
+                .collect(),
+            Op::FAbs(a) => (0..n)
+                .map(|k| {
+                    let a = ln(&lanes, *a, k);
+                    out.push(t, Op::FAbs(a))
+                })
+                .collect(),
+            Op::Cast(o, a) => (0..n)
+                .map(|k| {
+                    let a = ln(&lanes, *a, k);
+                    out.push(t, Op::Cast(*o, a))
+                })
+                .collect(),
             Op::Fma(a, b, c) => (0..n)
-                .map(|k| { let (a, b, c) = (ln(&lanes, *a, k), ln(&lanes, *b, k), ln(&lanes, *c, k)); out.push(t, Op::Fma(a, b, c)) })
+                .map(|k| {
+                    let (a, b, c) = (ln(&lanes, *a, k), ln(&lanes, *b, k), ln(&lanes, *c, k));
+                    out.push(t, Op::Fma(a, b, c))
+                })
                 .collect(),
             Op::Select(c, a, b) => (0..n)
-                .map(|k| { let (c, a, b) = (ln(&lanes, *c, k), ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Select(c, a, b)) })
+                .map(|k| {
+                    let (c, a, b) = (ln(&lanes, *c, k), ln(&lanes, *a, k), ln(&lanes, *b, k));
+                    out.push(t, Op::Select(c, a, b))
+                })
                 .collect(),
             Op::Extract(v, k) => vec![lanes[*v as usize][*k as usize]],
             Op::Insert(v, x, k) => {
@@ -153,7 +230,11 @@ fn fold_bin(o: BinOp, x: u32, y: u32) -> Option<u32> {
     let (fx, fy) = (f32::from_bits(x), f32::from_bits(y));
     let float = |r: f32| {
         let r = r.to_bits();
-        if subnormal(x) || subnormal(y) || subnormal(r) || f32::from_bits(r).is_nan() { None } else { Some(r) }
+        if subnormal(x) || subnormal(y) || subnormal(r) || f32::from_bits(r).is_nan() {
+            None
+        } else {
+            Some(r)
+        }
     };
     match o {
         BinOp::Add => Some(x.wrapping_add(y)),
@@ -167,15 +248,21 @@ fn fold_bin(o: BinOp, x: u32, y: u32) -> Option<u32> {
         BinOp::AShr => (y < 32).then(|| ((x as i32) >> y) as u32),
         BinOp::UDiv => (y != 0).then(|| x / y),
         BinOp::URem => (y != 0).then(|| x % y),
-        BinOp::SDiv => (y != 0 && !(x == 0x8000_0000 && y == u32::MAX)).then(|| ((x as i32) / (y as i32)) as u32),
-        BinOp::SRem => (y != 0 && !(x == 0x8000_0000 && y == u32::MAX)).then(|| ((x as i32) % (y as i32)) as u32),
+        BinOp::SDiv => (y != 0 && !(x == 0x8000_0000 && y == u32::MAX))
+            .then(|| ((x as i32) / (y as i32)) as u32),
+        BinOp::SRem => (y != 0 && !(x == 0x8000_0000 && y == u32::MAX))
+            .then(|| ((x as i32) % (y as i32)) as u32),
         BinOp::FAdd => float(fx + fy),
         BinOp::FSub => float(fx - fy),
         BinOp::FMul => float(fx * fy),
         BinOp::FDiv => None,
         // exact (one of the inputs); NaN and subnormals are refused by `float`
-        BinOp::FMin if !fx.is_nan() && !fy.is_nan() && !(fx == 0.0 && fy == 0.0) => float(fx.min(fy)),
-        BinOp::FMax if !fx.is_nan() && !fy.is_nan() && !(fx == 0.0 && fy == 0.0) => float(fx.max(fy)),
+        BinOp::FMin if !fx.is_nan() && !fy.is_nan() && !(fx == 0.0 && fy == 0.0) => {
+            float(fx.min(fy))
+        }
+        BinOp::FMax if !fx.is_nan() && !fy.is_nan() && !(fx == 0.0 && fy == 0.0) => {
+            float(fx.max(fy))
+        }
         BinOp::FMin | BinOp::FMax => None,
     }
 }
@@ -193,7 +280,12 @@ pub fn cmp(p: Cmp, x: u32, y: u32) -> bool {
         Cmp::ISge => sx >= sy,
         Cmp::ISlt => sx < sy,
         Cmp::ISle => sx <= sy,
-        Cmp::F { lt, eq, gt, unordered } => {
+        Cmp::F {
+            lt,
+            eq,
+            gt,
+            unordered,
+        } => {
             let (a, b) = (f32::from_bits(x), f32::from_bits(y));
             if a.is_nan() || b.is_nan() {
                 unordered
@@ -219,7 +311,9 @@ fn fold_cast(o: CastOp, x: u32) -> Option<u32> {
         CastOp::TruncBool => Some(x & 1),
         CastOp::SIToF => Some((x as i32 as f32).to_bits()),
         CastOp::UIToF => Some((x as f32).to_bits()),
-        CastOp::FToSI => (!subnormal(x) && f > -2147483904.0 && f < 2147483648.0).then_some(f as i32 as u32),
+        CastOp::FToSI => {
+            (!subnormal(x) && f > -2147483904.0 && f < 2147483648.0).then_some(f as i32 as u32)
+        }
         CastOp::FToUI => (!subnormal(x) && f > -1.0 && f < 4294967296.0).then_some(f as u32),
         CastOp::Bitcast => Some(x),
     }
@@ -240,7 +334,11 @@ pub fn dce(f: &Func) -> Func {
         }
     }
     let mut map = vec![u32::MAX; n];
-    let mut out = Func { name: f.name.clone(), stage: f.stage, insts: vec![] };
+    let mut out = Func {
+        name: f.name.clone(),
+        stage: f.stage,
+        insts: vec![],
+    };
     for i in 0..n {
         if live[i] {
             let mut inst = f.insts[i].clone();

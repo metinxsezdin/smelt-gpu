@@ -18,13 +18,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn assemble(ll: &Path) -> Vec<u8> {
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(ll.file_name().unwrap()).with_extension("bc");
-    let st = Command::new("clang").args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"]).arg(ll).arg("-o").arg(&out).status().expect("clang");
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(ll.file_name().unwrap())
+        .with_extension("bc");
+    let st = Command::new("clang")
+        .args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"])
+        .arg(ll)
+        .arg("-o")
+        .arg(&out)
+        .status()
+        .expect("clang");
     assert!(st.success(), "clang failed on {}", ll.display());
     std::fs::read(out).unwrap()
 }
 fn compile(dir: &str, name: &str) -> Result<Func, Error> {
-    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(dir).join(format!("{name}.ll"));
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(dir)
+        .join(format!("{name}.ll"));
     passes::optimise(&lower::lower_bytes(&assemble(&p), name)?)
 }
 
@@ -42,10 +53,14 @@ fn load_dump(p: &Path) -> Vec<(u64, Vec<u8>)> {
     b
 }
 fn words(b: &[(u64, Vec<u8>)], a: u64, n: usize) -> Option<Vec<u32>> {
-    b.iter().find(|(va, x)| *va <= a && a + 4 * n as u64 <= va + x.len() as u64).map(|(va, x)| {
-        let o = (a - va) as usize;
-        (0..n).map(|i| u32::from_le_bytes(x[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect()
-    })
+    b.iter()
+        .find(|(va, x)| *va <= a && a + 4 * n as u64 <= va + x.len() as u64)
+        .map(|(va, x)| {
+            let o = (a - va) as usize;
+            (0..n)
+                .map(|i| u32::from_le_bytes(x[o + 4 * i..o + 4 * i + 4].try_into().unwrap()))
+                .collect()
+        })
 }
 
 struct Cap {
@@ -57,21 +72,50 @@ struct Cap {
 
 /// {name: capture}; names f00..f11 and b00..b33 (frag_fields.py's readers, in Rust).
 fn captures() -> Option<BTreeMap<String, Cap>> {
-    let (Ok(f1), Ok(f2)) = (std::env::var("SMELT_FRAGCAP"), std::env::var("SMELT_CAP2")) else { return None };
+    let (Ok(f1), Ok(f2)) = (std::env::var("SMELT_FRAGCAP"), std::env::var("SMELT_CAP2")) else {
+        return None;
+    };
     let mut m = BTreeMap::new();
     // batch 1: an.txt; pixels from GFX-NOTES (also in frag_fields.B1_PIXEL), colour c3965a21
     let b1px: BTreeMap<&str, u32> = [
-        ("f00", 0xc3965a21), ("f01", 0xc396215a), ("f02", 0xc3215a96), ("f03", 0x21965ac3), ("f09", 0x614b2d10), ("f10", 0x95582004), ("f11", 0xe3b67a41),
+        ("f00", 0xc3965a21),
+        ("f01", 0xc396215a),
+        ("f02", 0xc3215a96),
+        ("f03", 0x21965ac3),
+        ("f09", 0x614b2d10),
+        ("f10", 0x95582004),
+        ("f11", 0xe3b67a41),
     ]
     .into();
     let mut cur = String::new();
-    for l in std::fs::read_to_string(Path::new(&f1).join("an.txt")).ok()?.lines() {
+    for l in std::fs::read_to_string(Path::new(&f1).join("an.txt"))
+        .ok()?
+        .lines()
+    {
         if l.starts_with("==") {
-            cur = l.split_whitespace().nth(1).unwrap_or("").split('.').next().unwrap_or("")[..3].to_string();
+            cur = l
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .split('.')
+                .next()
+                .unwrap_or("")[..3]
+                .to_string();
         } else if let Some(i) = l.find("e000249680 len ") {
             let hex = l[i..].split(": ").nth(1).unwrap_or("");
-            let prog = hex.split_whitespace().map(|h| u32::from_le_bytes(u32::from_str_radix(h, 16).unwrap().to_be_bytes())).collect();
-            m.insert(cur.clone(), Cap { ao: 1, prog, colour: 0xc3965a21, pixel: b1px.get(cur.as_str()).copied() });
+            let prog = hex
+                .split_whitespace()
+                .map(|h| u32::from_le_bytes(u32::from_str_radix(h, 16).unwrap().to_be_bytes()))
+                .collect();
+            m.insert(
+                cur.clone(),
+                Cap {
+                    ao: 1,
+                    prog,
+                    colour: 0xc3965a21,
+                    pixel: b1px.get(cur.as_str()).copied(),
+                },
+            );
         }
     }
     // batch 2
@@ -80,9 +124,14 @@ fn captures() -> Option<BTreeMap<String, Cap>> {
     for l in runs.lines() {
         let Some(i) = l.find(" frag b") else { continue };
         let n = l[i + 6..i + 9].to_string();
-        let Some(j) = l.find("[colour=0x") else { continue };
+        let Some(j) = l.find("[colour=0x") else {
+            continue;
+        };
         let col = u32::from_str_radix(&l[j + 10..j + 18], 16).unwrap();
-        let got = l.find("got 0x").map(|g| u32::from_str_radix(&l[g + 6..g + 14], 16).unwrap()).unwrap_or(col);
+        let got = l
+            .find("got 0x")
+            .map(|g| u32::from_str_radix(&l[g + 6..g + 14], 16).unwrap())
+            .unwrap_or(col);
         px.insert(n, (col, got));
     }
     for e in std::fs::read_dir(Path::new(&f2).join("frag")).ok()? {
@@ -93,7 +142,9 @@ fn captures() -> Option<BTreeMap<String, Cap>> {
         }
         let n = fname[..3].to_string();
         let b = load_dump(&p);
-        let Some(pd) = words(&b, 0xda0001f000, 40) else { continue };
+        let Some(pd) = words(&b, 0xda0001f000, 40) else {
+            continue;
+        };
         let mut cap = None;
         for i in 0..pd.len() - 4 {
             if pd[i] == 0x375020 && pd[i + 1] == 0x80 && (0x92000..0x93000).contains(&pd[i + 4]) {
@@ -101,7 +152,12 @@ fn captures() -> Option<BTreeMap<String, Cap>> {
                 let w = words(&b, 0xe000000000 + ((pd[i + 4] as u64) << 2), 64).unwrap();
                 let prog: Vec<u32> = w.into_iter().take_while(|&x| x != 0).collect();
                 let (colour, got) = px.get(&n).copied().unwrap_or((0, 0));
-                cap = Some(Cap { ao, prog, colour, pixel: Some(got) });
+                cap = Some(Cap {
+                    ao,
+                    prog,
+                    colour,
+                    pixel: Some(got),
+                });
             }
         }
         if let Some(c) = cap {
@@ -122,7 +178,9 @@ fn groups(w: &[u32]) -> Vec<Vec<u32>> {
     g
 }
 fn to_words(b: &[u8]) -> Vec<u32> {
-    b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    b.chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
 }
 fn bit(g: &[u32], k: usize) -> u32 {
     g.get(k / 32).map_or(0, |w| (w >> (k % 32)) & 1)
@@ -135,17 +193,19 @@ fn field(g: &[u32], bits: &[usize]) -> u32 {
 /// 47/52) and the kind flags (B not a register: bit 1; C not a register: bit 2). None for move/temp forms.
 fn decode_falu(g: &[u32], ch: u8) -> Option<MachineOp> {
     let kidx = |i: u32| -> Option<u32> {
-        Some(match i {
-            0 => 2.0f32,
-            1 => 1.0,
-            2 => 0.5,
-            6 => 0.25,
-            8 => 0.3,
-            9 => 0.125,
-            13 => 0.75,
-            _ => return None,
-        }
-        .to_bits())
+        Some(
+            match i {
+                0 => 2.0f32,
+                1 => 1.0,
+                2 => 0.5,
+                6 => 0.25,
+                8 => 0.3,
+                9 => 0.125,
+                13 => 0.75,
+                _ => return None,
+            }
+            .to_bits(),
+        )
     };
     if bit(g, 3) == 1 || bit(g, 75) == 1 || field(g, &[11, 15]) != 0 {
         return None; // temp destination (bit 3), also-write-a-temp (word 2 bit 75, b01/f04), or the move form (11, 15)
@@ -161,17 +221,42 @@ fn decode_falu(g: &[u32], ch: u8) -> Option<MachineOp> {
     let a = field(g, &[6, 12, 20]) as u8;
     let bv = field(g, &[22, 32, 38]) + 8 * bit(g, 50);
     let cv = field(g, &[14, 21, 25]) + 8 * bit(g, 37);
-    let src = |notreg: u32, v: u32| if notreg == 1 { kidx(v).map(FSrc::K) } else { Some(FSrc::Sh(v as u8)) };
-    let b = if matches!(op, FOp::Mul | FOp::Fma) { Some(src(bit(g, 1), bv)?) } else { None };
-    let c = if op != FOp::Mul { Some(src(bit(g, 2), cv)?) } else { None };
+    let src = |notreg: u32, v: u32| {
+        if notreg == 1 {
+            kidx(v).map(FSrc::K)
+        } else {
+            Some(FSrc::Sh(v as u8))
+        }
+    };
+    let b = if matches!(op, FOp::Mul | FOp::Fma) {
+        Some(src(bit(g, 1), bv)?)
+    } else {
+        None
+    };
+    let c = if op != FOp::Mul {
+        Some(src(bit(g, 2), cv)?)
+    } else {
+        None
+    };
     if c == Some(FSrc::Sh(0)) || b == Some(FSrc::Sh(0)) || a == 0 {
         return None; // register 0 = a temp
     }
-    Some(MachineOp::FAlu { op, dst: FDst::Byte(ch), a, b, c, neg_a: bit(g, 47) == 1, neg_c: bit(g, 52) == 1 })
+    Some(MachineOp::FAlu {
+        op,
+        dst: FDst::Byte(ch),
+        a,
+        b,
+        c,
+        neg_a: bit(g, 47) == 1,
+        neg_c: bit(g, 52) == 1,
+    })
 }
 
 fn hex(w: &[u32]) -> String {
-    w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ")
+    w.iter()
+        .map(|x| format!("{x:08x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // ---------------------------------------------------------------- 1. encoders against captured groups
@@ -195,21 +280,36 @@ fn encoders_vs_captured_groups() {
         }
         for (ch, grp) in g[..4].iter().enumerate() {
             // moves: the convert form with S = source (fcvt encoder), only sh1-4 exists in it
-            if field(grp, &[11, 15]) == 3 && bit(grp, 3) == 0 && bit(grp, 75) == 0 && field(grp, &[6, 12, 20]) == 0 {
+            if field(grp, &[11, 15]) == 3
+                && bit(grp, 3) == 0
+                && bit(grp, 75) == 0
+                && field(grp, &[6, 12, 20]) == 0
+            {
                 let s = field(grp, &[14, 21, 25]) as u8;
                 if s == 0 {
                     continue;
                 }
                 mv_total += 1;
-                let got = p.encode_tagged(&MachineOp::Fcvt { channel: ch as u8, src: Reg::Sh(s) }).map(|t| to_words(&t.0));
+                let got = p
+                    .encode_tagged(&MachineOp::Fcvt {
+                        channel: ch as u8,
+                        src: Reg::Sh(s),
+                    })
+                    .map(|t| to_words(&t.0));
                 if got.as_deref() == Ok(&grp[..]) {
                     mv_right += 1;
                 } else {
-                    eprintln!("  move miss {n} G{ch}: {} vs {:?}", hex(grp), got.map(|w| hex(&w)));
+                    eprintln!(
+                        "  move miss {n} G{ch}: {} vs {:?}",
+                        hex(grp),
+                        got.map(|w| hex(&w))
+                    );
                 }
                 continue;
             }
-            let Some(m) = decode_falu(grp, ch as u8) else { continue };
+            let Some(m) = decode_falu(grp, ch as u8) else {
+                continue;
+            };
             total += 1;
             match p.encode_tagged(&m) {
                 Ok((b, conf, _)) => {
@@ -219,7 +319,11 @@ fn encoders_vs_captured_groups() {
                         right += 1;
                         e.0 += 1;
                     } else {
-                        eprintln!("  MISS {n} G{ch} {m:?}\n     vendor {}\n     ours   {}", hex(grp), hex(&to_words(&b)));
+                        eprintln!(
+                            "  MISS {n} G{ch} {m:?}\n     vendor {}\n     ours   {}",
+                            hex(grp),
+                            hex(&to_words(&b))
+                        );
                     }
                 }
                 Err(e) => refused.push(format!("{n} G{ch}: {e}")),
@@ -229,19 +333,27 @@ fn encoders_vs_captured_groups() {
     eprintln!("float ALU groups re-encoded from their decoded fields: {right} of {total} byte-identical; by confidence {by_conf:?}");
     eprintln!("refused: {} {refused:?}", refused.len());
     eprintln!("move (fcvt) groups: {mv_right} of {mv_total}");
-    assert_eq!(right + refused.len(), total, "an encoder disagrees with a captured group");
+    assert_eq!(
+        right + refused.len(),
+        total,
+        "an encoder disagrees with a captured group"
+    );
     assert_eq!(mv_right, mv_total);
 }
 
 // ---------------------------------------------------------------- 2./3. fragment shaders end to end
 const VENDOR: [&str; 31] = [
-    "f00", "f01", "f02", "f03", "f09", "f10", "f11", "b00", "b01", "b02", "b03", "b04", "b05", "b06", "b07", "b08", "b09", "b10", "b11", "b12", "b13", "b14",
-    "b15", "b16", "b17", "b18", "b19", "b20", "b23", "b21", "b22",
+    "f00", "f01", "f02", "f03", "f09", "f10", "f11", "b00", "b01", "b02", "b03", "b04", "b05",
+    "b06", "b07", "b08", "b09", "b10", "b11", "b12", "b13", "b14", "b15", "b16", "b17", "b18",
+    "b19", "b20", "b23", "b21", "b22",
 ];
 
 /// The program words of a compiled fragment shader, its lowest confidence, and notes.
 #[allow(clippy::type_complexity)]
-fn frag_words(f: &Func, ao: u8) -> Result<(Vec<MachineOp>, Vec<u32>, Confidence, Vec<String>), Error> {
+fn frag_words(
+    f: &Func,
+    ao: u8,
+) -> Result<(Vec<MachineOp>, Vec<u32>, Confidence, Vec<String>), Error> {
     let ops = isel::select_fragment(f, FragTarget { ao, max_words: 64 })?;
     let p = Pvr;
     let (mut w, mut conf, mut notes) = (vec![], Confidence::ProvenOnGpu, vec![]);
@@ -266,13 +378,25 @@ fn predict_ao(f: &Func, ops: &[MachineOp], abgr: u32, ao: u8) -> Option<u32> {
     let sim = isel::simulate(ops, &sh, isel::TempModel::F32)?;
     // IR interpreter: f32 channel values, one f16 rounding unless the channel is a move of a uniform
     let mut env = Env::default();
-    env.buffers.insert(0, isel::colour_floats(abgr).iter().map(|x| x.to_bits()).collect());
+    env.buffers.insert(
+        0,
+        isel::colour_floats(abgr)
+            .iter()
+            .map(|x| x.to_bits())
+            .collect(),
+    );
     let r = run(f, &env, None).unwrap();
     let mut px = 0;
     for ch in 0..4u8 {
         let x = f32::from_bits(r.outputs[&(Output::Color { target: 0 }, ch)]);
-        let mv = ops.iter().any(|m| matches!(m, MachineOp::Fcvt { channel, .. } if *channel == ch));
-        let b = if mv { isel::unorm8_move(x)? } else { isel::unorm8_alu(x)? };
+        let mv = ops
+            .iter()
+            .any(|m| matches!(m, MachineOp::Fcvt { channel, .. } if *channel == ch));
+        let b = if mv {
+            isel::unorm8_move(x)?
+        } else {
+            isel::unorm8_alu(x)?
+        };
         px |= (b as u32) << (8 * ch);
     }
     assert_eq!(sim, px, "machine-op simulation and IR interpreter disagree");
@@ -329,7 +453,10 @@ fn fragment_shaders_vs_vendor_programs() {
     }
     if caps.is_some() {
         eprintln!("programs identical to the vendor's: {same} of {cmp}; predicted pixel bytes right: {px_ok} of {px_tot}");
-        assert!(same >= 30, "fewer identical programs than when this test was written");
+        assert!(
+            same >= 30,
+            "fewer identical programs than when this test was written"
+        );
         assert_eq!(px_ok, px_tot);
     }
 }
@@ -339,30 +466,96 @@ fn fragment_refusals() {
     // things the selection must refuse rather than guess
     let p = Pvr;
     let bad = [
-        MachineOp::FAlu { op: FOp::Mul, dst: FDst::Byte(0), a: 1, b: Some(FSrc::K(0x3f80_0000)), c: None, neg_a: false, neg_c: false }, // 1.0 in B: class never seen in B
-        MachineOp::FAlu { op: FOp::Mul, dst: FDst::Byte(0), a: 1, b: Some(FSrc::K(0x4040_0000)), c: None, neg_a: false, neg_c: false }, // 3.0: not in the table
-        MachineOp::FAlu { op: FOp::Mul, dst: FDst::Byte(0), a: 1, b: Some(FSrc::Sh(2)), c: None, neg_a: true, neg_c: false },           // negated mul
-        MachineOp::FAlu { op: FOp::Fma, dst: FDst::Byte(0), a: 1, b: Some(FSrc::K(0x3f00_0000)), c: Some(FSrc::Sh(2)), neg_a: false, neg_c: false }, // fma r*k+r
-        MachineOp::FAlu { op: FOp::Add, dst: FDst::Byte(0), a: 8, b: None, c: Some(FSrc::Sh(2)), neg_a: false, neg_c: false },          // sh8
-        MachineOp::IAlu { op: smelt_shaderc::backend::IOp::Add, dst: Reg::R(7), a: Reg::R(1), b: Reg::R(2), wait: false },      // add without bit 45
+        MachineOp::FAlu {
+            op: FOp::Mul,
+            dst: FDst::Byte(0),
+            a: 1,
+            b: Some(FSrc::K(0x3f80_0000)),
+            c: None,
+            neg_a: false,
+            neg_c: false,
+        }, // 1.0 in B: class never seen in B
+        MachineOp::FAlu {
+            op: FOp::Mul,
+            dst: FDst::Byte(0),
+            a: 1,
+            b: Some(FSrc::K(0x4040_0000)),
+            c: None,
+            neg_a: false,
+            neg_c: false,
+        }, // 3.0: not in the table
+        MachineOp::FAlu {
+            op: FOp::Mul,
+            dst: FDst::Byte(0),
+            a: 1,
+            b: Some(FSrc::Sh(2)),
+            c: None,
+            neg_a: true,
+            neg_c: false,
+        }, // negated mul
+        MachineOp::FAlu {
+            op: FOp::Fma,
+            dst: FDst::Byte(0),
+            a: 1,
+            b: Some(FSrc::K(0x3f00_0000)),
+            c: Some(FSrc::Sh(2)),
+            neg_a: false,
+            neg_c: false,
+        }, // fma r*k+r
+        MachineOp::FAlu {
+            op: FOp::Add,
+            dst: FDst::Byte(0),
+            a: 8,
+            b: None,
+            c: Some(FSrc::Sh(2)),
+            neg_a: false,
+            neg_c: false,
+        }, // sh8
+        MachineOp::IAlu {
+            op: smelt_shaderc::backend::IOp::Add,
+            dst: Reg::R(7),
+            a: Reg::R(1),
+            b: Reg::R(2),
+            wait: false,
+        }, // add without bit 45
     ];
     for m in bad {
-        assert!(matches!(p.encode_tagged(&m), Err(Error::Encode(_))), "{m:?} should be refused");
+        assert!(
+            matches!(p.encode_tagged(&m), Err(Error::Encode(_))),
+            "{m:?} should be refused"
+        );
     }
     // fits are tagged
-    let fit = MachineOp::FAlu { op: FOp::Add, dst: FDst::Byte(0), a: 1, b: None, c: Some(FSrc::K(0x4000_0000)), neg_a: false, neg_c: false };
+    let fit = MachineOp::FAlu {
+        op: FOp::Add,
+        dst: FDst::Byte(0),
+        a: 1,
+        b: None,
+        c: Some(FSrc::K(0x4000_0000)),
+        neg_a: false,
+        neg_c: false,
+    };
     assert_eq!(p.encode_tagged(&fit).unwrap().1, Confidence::Fit);
     // pixel model spot checks (ISA-FRAG-NOTES 3.1): 0x21*0.5 -> 0x10, 0.5 -> 0x80, b23 discriminator
     assert_eq!(isel::unorm8_alu(0x21 as f32 / 255.0 * 0.5), Some(0x10));
     assert_eq!(isel::unorm8_alu(0.5), Some(0x80));
     let c = isel::colour_floats(0x0d0bff07);
-    let b23: Vec<u8> = c.iter().map(|x| isel::unorm8_alu(x * 0.5).unwrap()).collect();
+    let b23: Vec<u8> = c
+        .iter()
+        .map(|x| isel::unorm8_alu(x * 0.5).unwrap())
+        .collect();
     assert_eq!(b23, [0x03, 0x80, 0x06, 0x07]);
     // temporaries make programs longer than rawtri's 15-word base: refused there, accepted when grown
     for n in ["b01", "b21", "b22b"] {
         let f = compile("frag", n).unwrap();
-        assert!(isel::select_fragment(&f, FragTarget::RAWTRI).is_err(), "{n}");
-        assert!(isel::select_fragment(&f, FragTarget::RAWTRI_GROWN).is_ok(), "{n}");
+        assert!(
+            isel::select_fragment(&f, FragTarget::RAWTRI).is_err(),
+            "{n}"
+        );
+        assert!(
+            isel::select_fragment(&f, FragTarget::RAWTRI_GROWN).is_ok(),
+            "{n}"
+        );
     }
     // uses of an intermediate value that were never captured are refused
     for n in ["t_unfused", "t_tempmul", "t_absin", "t_negtemp"] {
@@ -373,11 +566,34 @@ fn fragment_refusals() {
     }
     // temp encodings that were never captured are refused
     for m in [
-        MachineOp::FAlu { op: FOp::Mul, dst: FDst::Byte(0), a: 1, b: Some(FSrc::T), c: None, neg_a: false, neg_c: false }, // T in B
-        MachineOp::FAlu { op: FOp::Add, dst: FDst::Byte(0), a: 1, b: None, c: Some(FSrc::T), neg_a: false, neg_c: false }, // add reading T
-        MachineOp::FMovT { channel: 0, from: TRead::Half { high: false }, abs: true },                                     // abs of a half
+        MachineOp::FAlu {
+            op: FOp::Mul,
+            dst: FDst::Byte(0),
+            a: 1,
+            b: Some(FSrc::T),
+            c: None,
+            neg_a: false,
+            neg_c: false,
+        }, // T in B
+        MachineOp::FAlu {
+            op: FOp::Add,
+            dst: FDst::Byte(0),
+            a: 1,
+            b: None,
+            c: Some(FSrc::T),
+            neg_a: false,
+            neg_c: false,
+        }, // add reading T
+        MachineOp::FMovT {
+            channel: 0,
+            from: TRead::Half { high: false },
+            abs: true,
+        }, // abs of a half
     ] {
-        assert!(matches!(p.encode_tagged(&m), Err(Error::Encode(_))), "{m:?} should be refused");
+        assert!(
+            matches!(p.encode_tagged(&m), Err(Error::Encode(_))),
+            "{m:?} should be refused"
+        );
     }
 }
 
@@ -403,7 +619,11 @@ fn shell_expect(f: &Func, d: u32) -> Vec<u32> {
         w[(256 + b) as usize] = o[(256 + b) as usize];
         for j in 1..=8u32 {
             let i = (256 + 32 * j + b) as usize;
-            w[i] = if j == d { o[i] } else { v[(32 * (j - 1) + b) as usize].wrapping_mul(isel::shell_mul(j - 1)) };
+            w[i] = if j == d {
+                o[i]
+            } else {
+                v[(32 * (j - 1) + b) as usize].wrapping_mul(isel::shell_mul(j - 1))
+            };
         }
     }
     w
@@ -411,11 +631,26 @@ fn shell_expect(f: &Func, d: u32) -> Vec<u32> {
 
 fn asm_py(expr: &str) -> Option<String> {
     let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pvr/tools");
-    let o = Command::new("python3").arg("-c").arg(format!("import sys; sys.path.insert(0, {:?}); import asm; print({expr})", tools)).output().ok()?;
-    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    let o = Command::new("python3")
+        .arg("-c")
+        .arg(format!(
+            "import sys; sys.path.insert(0, {:?}); import asm; print({expr})",
+            tools
+        ))
+        .output()
+        .ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-const KERNELS: [(&str, u32); 5] = [("k1_sub_d7", 7), ("k2_add_d7", 7), ("k3_mad_d7", 7), ("k4_mul_d8", 8), ("k5_rsub_d5", 5)];
+const KERNELS: [(&str, u32); 5] = [
+    ("k1_sub_d7", 7),
+    ("k2_add_d7", 7),
+    ("k3_mad_d7", 7),
+    ("k4_mul_d8", 8),
+    ("k5_rsub_d5", 5),
+];
 
 #[test]
 fn shell_kernels() {
@@ -451,7 +686,11 @@ fn shell_kernels() {
             // k5 (RSub into a register, never run) is not in the 8-run list
             std::fs::create_dir_all(o).unwrap();
             std::fs::write(o.join(format!("{n}.groups")), lines.join("\n") + "\n").unwrap();
-            std::fs::write(o.join(format!("{n}.txt")), exp.iter().map(|x| format!("{x:08x}\n")).collect::<String>()).unwrap();
+            std::fs::write(
+                o.join(format!("{n}.txt")),
+                exp.iter().map(|x| format!("{x:08x}\n")).collect::<String>(),
+            )
+            .unwrap();
         }
     }
 }
@@ -479,16 +718,30 @@ fn fragment_run_list() {
     for (n, src, kick, grown) in list {
         let f = compile("frag", src).unwrap_or_else(|e| panic!("{n}: {e}"));
         if grown {
-            assert!(isel::select_fragment(&f, FragTarget::RAWTRI).is_err(), "{n} fits 15 words: belongs in the first list");
+            assert!(
+                isel::select_fragment(&f, FragTarget::RAWTRI).is_err(),
+                "{n} fits 15 words: belongs in the first list"
+            );
         }
         let (ops, w, conf, notes) = frag_words(&f, 1).unwrap_or_else(|e| panic!("{n}: {e}"));
         let px = predict(&f, &ops, kick).unwrap();
         let mut sh = [0f32; 8];
         sh[1..5].copy_from_slice(&isel::colour_floats(kick));
         let alt = isel::simulate(&ops, &sh, isel::TempModel::PerOpF16).unwrap();
-        assert_eq!(px, alt, "{n}: the two temporary models disagree for this colour");
-        let tags: Vec<String> = ops.iter().map(|m| format!("{:?}", Pvr.encode_tagged(m).unwrap().1)).collect();
-        eprintln!("{n}: {} words, {conf:?}, kick {kick:08x} expect {px:08x}: {}  [{}] {notes:?}", w.len(), hex(&w), tags.join(","));
+        assert_eq!(
+            px, alt,
+            "{n}: the two temporary models disagree for this colour"
+        );
+        let tags: Vec<String> = ops
+            .iter()
+            .map(|m| format!("{:?}", Pvr.encode_tagged(m).unwrap().1))
+            .collect();
+        eprintln!(
+            "{n}: {} words, {conf:?}, kick {kick:08x} expect {px:08x}: {}  [{}] {notes:?}",
+            w.len(),
+            hex(&w),
+            tags.join(",")
+        );
         if let Some(o) = if grown { &out2 } else { &out } {
             std::fs::create_dir_all(o).unwrap();
             let s = format!("kick {kick:08x}\nexpect {px:08x}\nconfidence {conf:?}\ngroups {}\nwords {}\nnotes {}\n", tags.join(","), hex(&w), notes.join(" | "));
@@ -507,22 +760,71 @@ fn temp_groups_vs_captures() {
         return;
     };
     use FDst::*;
-    let fa = |op, dst, a, b: Option<FSrc>, c: Option<FSrc>, nc| MachineOp::FAlu { op, dst, a, b, c, neg_a: false, neg_c: nc };
-    let mv = |ch, from, abs| MachineOp::FMovT { channel: ch, from, abs };
+    let fa = |op, dst, a, b: Option<FSrc>, c: Option<FSrc>, nc| MachineOp::FAlu {
+        op,
+        dst,
+        a,
+        b,
+        c,
+        neg_a: false,
+        neg_c: nc,
+    };
+    let mv = |ch, from, abs| MachineOp::FMovT {
+        channel: ch,
+        from,
+        abs,
+    };
     let half = |high| TRead::Half { high };
     let k5 = Some(FSrc::K(0x3f00_0000));
     let mut cases: Vec<(&str, usize, bool, MachineOp)> = vec![
-        ("b01", 0, true, fa(FOp::Mul, ByteKeep(0), 7, Some(FSrc::Sh(4)), None, false)),
-        ("b01", 1, true, fa(FOp::Mul, ByteKeep(1), 6, Some(FSrc::Sh(5)), None, false)),
+        (
+            "b01",
+            0,
+            true,
+            fa(FOp::Mul, ByteKeep(0), 7, Some(FSrc::Sh(4)), None, false),
+        ),
+        (
+            "b01",
+            1,
+            true,
+            fa(FOp::Mul, ByteKeep(1), 6, Some(FSrc::Sh(5)), None, false),
+        ),
         ("b01", 2, true, mv(2, half(true), false)),
         ("b01", 3, true, mv(3, half(false), false)),
-        ("b22", 0, true, fa(FOp::Mul, Temp, 2, Some(FSrc::Sh(2)), None, false)),
-        ("b22", 1, true, fa(FOp::Fma, Temp, 1, Some(FSrc::Sh(1)), Some(FSrc::T), false)),
-        ("b22", 2, true, fa(FOp::Fma, ByteKeep(0), 3, Some(FSrc::Sh(3)), Some(FSrc::T), false)),
+        (
+            "b22",
+            0,
+            true,
+            fa(FOp::Mul, Temp, 2, Some(FSrc::Sh(2)), None, false),
+        ),
+        (
+            "b22",
+            1,
+            true,
+            fa(FOp::Fma, Temp, 1, Some(FSrc::Sh(1)), Some(FSrc::T), false),
+        ),
+        (
+            "b22",
+            2,
+            true,
+            fa(
+                FOp::Fma,
+                ByteKeep(0),
+                3,
+                Some(FSrc::Sh(3)),
+                Some(FSrc::T),
+                false,
+            ),
+        ),
         ("f04", 1, false, mv(1, half(false), false)),
     ];
     for k in 0..4u8 {
-        cases.push(("b21", 2 * k as usize, false, fa(FOp::Add, Temp, k + 1, None, k5, true)));
+        cases.push((
+            "b21",
+            2 * k as usize,
+            false,
+            fa(FOp::Add, Temp, k + 1, None, k5, true),
+        ));
         cases.push(("b21", 2 * k as usize + 1, false, mv(k, TRead::Temp, true)));
     }
     let (mut fit, mut fit_ok, mut held, mut held_ok) = (0, 0, 0, 0);
@@ -538,7 +840,11 @@ fn temp_groups_vs_captures() {
             held_ok += ok as u32;
         }
         if !ok {
-            eprintln!("  MISS {n} G{gi} {m:?}\n     vendor {}\n     ours   {}", hex(&g[gi]), hex(&ours));
+            eprintln!(
+                "  MISS {n} G{gi} {m:?}\n     vendor {}\n     ours   {}",
+                hex(&g[gi]),
+                hex(&ours)
+            );
         }
     }
     eprintln!("temp groups: fit {fit_ok} of {fit}; held out {held_ok} of {held}");
@@ -558,21 +864,58 @@ fn varying_state_vs_captures() {
         return;
     };
     let find = |dir: &str, n: &str| -> Vec<(u64, Vec<u8>)> {
-        let d = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path());
-        let p = d.into_iter().find(|p| p.file_name().unwrap().to_string_lossy().starts_with(n) && p.to_string_lossy().ends_with(".va.ta3d")).unwrap();
+        let d = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path());
+        let p = d
+            .into_iter()
+            .find(|p| {
+                p.file_name().unwrap().to_string_lossy().starts_with(n)
+                    && p.to_string_lossy().ends_with(".va.ta3d")
+            })
+            .unwrap();
         load_dump(&p)
     };
     let frag2 = format!("{f2}/frag");
-    let w = Issue { dest: 0, offset: 0, comps: 1, shade: Shade::Gouraud, perspective: false, last: false };
+    let w = Issue {
+        dest: 0,
+        offset: 0,
+        comps: 1,
+        shade: Shade::Gouraud,
+        perspective: false,
+        last: false,
+    };
     // (name, issues, dma (code, data words), iterator block)
     let mut cases: Vec<(&str, bool, Vec<Issue>, Option<(u32, u32)>, Option<u32>)> = vec![];
-    for (n, src) in [("b24", "v24"), ("b26", "v26"), ("b28", "v28"), ("b25", "v25")] {
+    for (n, src) in [
+        ("b24", "v24"),
+        ("b26", "v26"),
+        ("b28", "v28"),
+        ("b25", "v25"),
+    ] {
         let f = compile("vary", src).unwrap_or_else(|e| panic!("{src}: {e}"));
         let st = varying::describe(&f).unwrap_or_else(|e| panic!("{src}: {e}"));
-        assert!(isel::select_fragment(&f, FragTarget::RAWTRI_GROWN).is_err(), "varying programs are refused");
-        cases.push((n, matches!(n, "b24" | "b28"), st.issues, None, Some(0x1dc00)));
+        assert!(
+            isel::select_fragment(&f, FragTarget::RAWTRI_GROWN).is_err(),
+            "varying programs are refused"
+        );
+        cases.push((
+            n,
+            matches!(n, "b24" | "b28"),
+            st.issues,
+            None,
+            Some(0x1dc00),
+        ));
     }
-    let z = Issue { dest: 1, offset: 2, comps: 1, shade: Shade::Gouraud, perspective: false, last: true };
+    let z = Issue {
+        dest: 1,
+        offset: 2,
+        comps: 1,
+        shade: Shade::Gouraud,
+        perspective: false,
+        last: true,
+    };
     let wl = Issue { last: true, ..w };
     cases.push(("b31", false, vec![w, z], None, Some(0x1dc00)));
     cases.push(("b32", false, vec![wl], Some((0x1dc00, 4)), Some(0x1dc80)));
@@ -584,14 +927,25 @@ fn varying_state_vs_captures() {
     cases.push(("f07", false, vec![], Some((0x1dc00, 3)), None));
     let (mut fit, mut fit_ok, mut held, mut held_ok) = (0, 0, 0, 0);
     for (n, is_fit, issues, dma, blk) in cases {
-        let b = if n.starts_with('f') { find(&f1, n) } else { find(&frag2, n) };
+        let b = if n.starts_with('f') {
+            find(&f1, n)
+        } else {
+            find(&frag2, n)
+        };
         let mut checks = vec![];
         if let Some(a) = blk {
             let ours = varying::douti_block(&issues).unwrap();
             let got = words(&b, 0xda00000000 + a as u64, ours.len()).unwrap();
             checks.push(("DOUTI block", ours, got));
         }
-        let ours = varying::indirect_entry(0x1db80, dma.map(|d| d.0), dma.map_or(0, |d| d.1), blk, &issues).to_vec();
+        let ours = varying::indirect_entry(
+            0x1db80,
+            dma.map(|d| d.0),
+            dma.map_or(0, |d| d.1),
+            blk,
+            &issues,
+        )
+        .to_vec();
         checks.push(("indirect entry", ours, words(&b, 0xed00000d10, 4).unwrap()));
         for (what, ours, got) in checks {
             let ok = ours == got;
@@ -602,7 +956,16 @@ fn varying_state_vs_captures() {
                 held += 1;
                 held_ok += ok as u32;
             }
-            eprintln!("{n} {what}: {} {}{}", if ok { "IDENTICAL" } else { "DIFFERS" }, hex(&got), if ok { String::new() } else { format!("\n   ours {}", hex(&ours)) });
+            eprintln!(
+                "{n} {what}: {} {}{}",
+                if ok { "IDENTICAL" } else { "DIFFERS" },
+                hex(&got),
+                if ok {
+                    String::new()
+                } else {
+                    format!("\n   ours {}", hex(&ours))
+                }
+            );
         }
     }
     eprintln!("varying state words: fit {fit_ok} of {fit}; held out {held_ok} of {held}");

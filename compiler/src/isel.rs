@@ -33,7 +33,14 @@ pub fn f16_round(x: f32) -> f64 {
     }
     let e = x.abs().log2().floor().max(-14.0) as i32;
     // guard against log2 rounding at powers of two
-    let e = if x.abs() < 2f64.powi(e) { e - 1 } else if x.abs() >= 2f64.powi(e + 1) { e + 1 } else { e }.max(-14);
+    let e = if x.abs() < 2f64.powi(e) {
+        e - 1
+    } else if x.abs() >= 2f64.powi(e + 1) {
+        e + 1
+    } else {
+        e
+    }
+    .max(-14);
     let ulp = 2f64.powi(e - 10);
     let q = x / ulp;
     let y = q.round_ties_even() * ulp;
@@ -83,10 +90,16 @@ pub struct FragTarget {
 
 impl FragTarget {
     /// The rawtri slot: colour at sh1-4, the base program's 15 words.
-    pub const RAWTRI: FragTarget = FragTarget { ao: 1, max_words: 15 };
+    pub const RAWTRI: FragTarget = FragTarget {
+        ao: 1,
+        max_words: 15,
+    };
     /// The rawtri slot grown into the zero words after it (at most 64 words here). Growth past 15 words has NOT run
     /// yet: cc5_quarter is the run that tests it, and programs with temporaries need it.
-    pub const RAWTRI_GROWN: FragTarget = FragTarget { ao: 1, max_words: 64 };
+    pub const RAWTRI_GROWN: FragTarget = FragTarget {
+        ao: 1,
+        max_words: 64,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,11 +142,15 @@ impl Fx<'_> {
                 };
                 let o = o[0].ok_or_else(|| unsup("undef offset"))?;
                 if o % 4 != 0 || o / 4 > 3 {
-                    return Err(unsup(format!("uniform load at byte {o}: only the first vec4 is DMA'd")));
+                    return Err(unsup(format!(
+                        "uniform load at byte {o}: only the first vec4 is DMA'd"
+                    )));
                 }
                 Ok((Leaf::Sh(self.t.ao + (o / 4) as u8), false))
             }
-            other => Err(unsup(format!("colour operand {other:?} needs a temporary (one group per channel)"))),
+            other => Err(unsup(format!(
+                "colour operand {other:?} needs a temporary (one group per channel)"
+            ))),
         }
     }
     fn pos(&mut self, v: V, what: &str) -> Result<Leaf, Error> {
@@ -162,7 +179,9 @@ impl Fx<'_> {
             Leaf::K(_) => None,
         };
         match self.op(v).clone() {
-            Op::Const(_) => Err(unsup("constant colour channel: the vendor packs it differently (f06-f08), not decoded")),
+            Op::Const(_) => Err(unsup(
+                "constant colour channel: the vendor packs it differently (f06-f08), not decoded",
+            )),
             Op::FNeg(_) => Err(unsup("lone negate: never captured")),
             Op::Bin(BinOp::FMul, x, y) => {
                 let (x, y) = (self.pos(x, "mul")?, self.pos(y, "mul")?);
@@ -173,7 +192,15 @@ impl Fx<'_> {
                     (None, Some(q)) => (q, x),
                     _ => return Err(unsup("constant * constant (not folded)")),
                 };
-                Ok(MachineOp::FAlu { op: FOp::Mul, dst, a, b: Some(src(b)), c: None, neg_a: false, neg_c: false })
+                Ok(MachineOp::FAlu {
+                    op: FOp::Mul,
+                    dst,
+                    a,
+                    b: Some(src(b)),
+                    c: None,
+                    neg_a: false,
+                    neg_c: false,
+                })
             }
             Op::Bin(o @ (BinOp::FAdd | BinOp::FSub | BinOp::FMin | BinOp::FMax), x, y) => {
                 if !self.is_term(x) || !self.is_term(y) {
@@ -184,7 +211,14 @@ impl Fx<'_> {
                     BinOp::FMax => (FOp::Max, true),
                     _ => (FOp::Add, false),
                 };
-                let (x, mut y) = if minmax { ((self.pos(x, "min/max")?, false), (self.pos(y, "min/max")?, false)) } else { (self.term(x)?, self.term(y)?) };
+                let (x, mut y) = if minmax {
+                    (
+                        (self.pos(x, "min/max")?, false),
+                        (self.pos(y, "min/max")?, false),
+                    )
+                } else {
+                    (self.term(x)?, self.term(y)?)
+                };
                 if o == BinOp::FSub {
                     y.1 = !y.1;
                 }
@@ -196,10 +230,21 @@ impl Fx<'_> {
                     (None, Some(q)) => ((q, y.1), x),
                     _ => return Err(unsup("constant op constant (not folded)")),
                 };
-                Ok(MachineOp::FAlu { op: fop, dst, a, b: None, c: Some(src(c)), neg_a: na, neg_c: nc })
+                Ok(MachineOp::FAlu {
+                    op: fop,
+                    dst,
+                    a,
+                    b: None,
+                    c: Some(src(c)),
+                    neg_a: na,
+                    neg_c: nc,
+                })
             }
             Op::Fma(x, y, z) => {
-                let (x, y) = (self.pos(x, "fma multiplicand")?, self.pos(y, "fma multiplicand")?);
+                let (x, y) = (
+                    self.pos(x, "fma multiplicand")?,
+                    self.pos(y, "fma multiplicand")?,
+                );
                 let (c, nc) = if self.is_term(z) {
                     let (l, n) = self.term(z)?;
                     (src(l), n)
@@ -212,9 +257,19 @@ impl Fx<'_> {
                     (None, Some(q)) => (q, x),
                     _ => return Err(unsup("fma of two constants (not folded)")),
                 };
-                Ok(MachineOp::FAlu { op: FOp::Fma, dst, a, b: Some(src(b)), c: Some(c), neg_a: false, neg_c: nc })
+                Ok(MachineOp::FAlu {
+                    op: FOp::Fma,
+                    dst,
+                    a,
+                    b: Some(src(b)),
+                    c: Some(c),
+                    neg_a: false,
+                    neg_c: nc,
+                })
             }
-            Op::FAbs(_) => Err(unsup("abs inside an expression: only abs of the whole channel was captured (b21)")),
+            Op::FAbs(_) => Err(unsup(
+                "abs inside an expression: only abs of the whole channel was captured (b21)",
+            )),
             other => Err(unsup(format!("{other:?} has no decoded group"))),
         }
     }
@@ -226,7 +281,9 @@ impl Fx<'_> {
             }
         }
         if self.is_term(v) {
-            return Err(unsup("a uniform or constant moved to the temporary: never captured"));
+            return Err(unsup(
+                "a uniform or constant moved to the temporary: never captured",
+            ));
         }
         out.push(self.single(v, FDst::Temp)?);
         Ok(())
@@ -234,14 +291,23 @@ impl Fx<'_> {
     fn channel(&mut self, ch: u8, v: V) -> Result<Vec<MachineOp>, Error> {
         match self.op(v).clone() {
             Op::LoadBuf { .. } => {
-                let Leaf::Sh(r) = self.pos(v, "moved")? else { unreachable!() };
-                Ok(vec![MachineOp::Fcvt { channel: ch, src: Reg::Sh(r) }])
+                let Leaf::Sh(r) = self.pos(v, "moved")? else {
+                    unreachable!()
+                };
+                Ok(vec![MachineOp::Fcvt {
+                    channel: ch,
+                    src: Reg::Sh(r),
+                }])
             }
             Op::FAbs(x) => {
                 // b21: the value into the temporary, then a move with abs
                 let mut out = vec![];
                 self.emit_temp(x, &mut out)?;
-                out.push(MachineOp::FMovT { channel: ch, from: TRead::Temp, abs: true });
+                out.push(MachineOp::FMovT {
+                    channel: ch,
+                    from: TRead::Temp,
+                    abs: true,
+                });
                 Ok(out)
             }
             Op::Fma(_, _, z) if !self.is_term(z) => {
@@ -250,10 +316,13 @@ impl Fx<'_> {
                 out.push(self.single(v, FDst::Byte(ch))?);
                 Ok(out)
             }
-            _ => self.single(v, FDst::Byte(ch)).map(|m| vec![m]).map_err(|e| match e {
-                Error::Unsupported(s) => unsup(format!("colour channel {ch}: {s}")),
-                e => e,
-            }),
+            _ => self
+                .single(v, FDst::Byte(ch))
+                .map(|m| vec![m])
+                .map_err(|e| match e {
+                    Error::Unsupported(s) => unsup(format!("colour channel {ch}: {s}")),
+                    e => e,
+                }),
         }
     }
 }
@@ -267,23 +336,40 @@ impl Fx<'_> {
 /// writer byte's parity) is still free.
 pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error> {
     if f.stage != Stage::Fragment || !f.is_scalar() {
-        return Err(Error::Invalid("select_fragment needs an optimised scalar fragment function".into()));
+        return Err(Error::Invalid(
+            "select_fragment needs an optimised scalar fragment function".into(),
+        ));
     }
     let mut out = [None; 4];
     for inst in &f.insts {
         match &inst.op {
-            Op::Output { output: Output::Color { target: 0 }, comp, val } if *comp < 4 => out[*comp as usize] = Some(*val),
+            Op::Output {
+                output: Output::Color { target: 0 },
+                comp,
+                val,
+            } if *comp < 4 => out[*comp as usize] = Some(*val),
             Op::Output { output, .. } => return Err(unsup(format!("output {output:?}"))),
             Op::StoreBuf { .. } => return Err(unsup("buffer store in a fragment shader")),
-            Op::Input { input: Input::Varying { .. }, .. } => return Err(unsup(crate::varying::REFUSAL)),
+            Op::Input {
+                input: Input::Varying { .. },
+                ..
+            } => return Err(unsup(crate::varying::REFUSAL)),
             Op::Input { input, .. } => return Err(unsup(format!("input {input:?}"))),
             _ => {}
         }
     }
-    let mut cx = Fx { f, t, binding: None };
+    let mut cx = Fx {
+        f,
+        t,
+        binding: None,
+    };
     let mut chans = vec![];
     for (ch, v) in out.iter().enumerate() {
-        let v = v.ok_or_else(|| unsup(format!("colour channel {ch} not written: G4 for fewer channels is not decoded")))?;
+        let v = v.ok_or_else(|| {
+            unsup(format!(
+                "colour channel {ch} not written: G4 for fewer channels is not decoded"
+            ))
+        })?;
         chans.push(cx.channel(ch as u8, v)?);
     }
     // a channel computed exactly like an earlier one reads that channel's f16 half (b01; b22 does it after an fma chain)
@@ -293,9 +379,15 @@ pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error>
     ops.push(MachineOp::FragPack);
     ops.push(MachineOp::FragEnd);
     let p = crate::backend::Pvr;
-    let n: usize = ops.iter().map(|m| p.encode_tagged(m).map(|t| t.0.len() / 4)).sum::<Result<_, _>>()?;
+    let n: usize = ops
+        .iter()
+        .map(|m| p.encode_tagged(m).map(|t| t.0.len() / 4))
+        .sum::<Result<_, _>>()?;
     if n > t.max_words {
-        return Err(unsup(format!("program of {n} words does not fit the {}-word slot", t.max_words)));
+        return Err(unsup(format!(
+            "program of {n} words does not fit the {}-word slot",
+            t.max_words
+        )));
     }
     Ok(ops)
 }
@@ -307,7 +399,10 @@ fn share_halves(chans: &[Vec<MachineOp>]) -> Option<Vec<Vec<MachineOp>>> {
     let norm = |c: &[MachineOp]| -> Option<Vec<MachineOp>> {
         let mut v = c.to_vec();
         match v.last_mut()? {
-            MachineOp::FAlu { dst: dst @ FDst::Byte(_), .. } => *dst = FDst::Byte(0),
+            MachineOp::FAlu {
+                dst: dst @ FDst::Byte(_),
+                ..
+            } => *dst = FDst::Byte(0),
             _ => return None,
         }
         Some(v)
@@ -318,7 +413,9 @@ fn share_halves(chans: &[Vec<MachineOp>]) -> Option<Vec<Vec<MachineOp>>> {
     for j in 1..chans.len() {
         let Some(kj) = norm(&chans[j]) else { continue };
         // the first equal channel is never itself a reader
-        let Some(i) = (0..j).find(|&i| norm(&chans[i]).as_ref() == Some(&kj)) else { continue };
+        let Some(i) = (0..j).find(|&i| norm(&chans[i]).as_ref() == Some(&kj)) else {
+            continue;
+        };
         let half = i & 1;
         if writer[half].is_some_and(|w| w != i) {
             continue; // that half already holds another value
@@ -327,12 +424,37 @@ fn share_halves(chans: &[Vec<MachineOp>]) -> Option<Vec<Vec<MachineOp>>> {
         if let Some(MachineOp::FAlu { dst, .. }) = out[i].last_mut() {
             *dst = FDst::ByteKeep(i as u8);
         }
-        out[j] = vec![MachineOp::FMovT { channel: j as u8, from: TRead::Half { high: half == 1 }, abs: false }];
+        out[j] = vec![MachineOp::FMovT {
+            channel: j as u8,
+            from: TRead::Half { high: half == 1 },
+            abs: false,
+        }];
         any = true;
     }
     let flat: Vec<&MachineOp> = out.iter().flatten().collect();
-    let first = flat.iter().position(|m| matches!(m, MachineOp::FAlu { dst: FDst::ByteKeep(_), .. }))?;
-    if !any || flat[first + 1..].iter().any(|m| matches!(m, MachineOp::FAlu { dst: FDst::Temp, .. } | MachineOp::FMovT { from: TRead::Temp, .. })) {
+    let first = flat.iter().position(|m| {
+        matches!(
+            m,
+            MachineOp::FAlu {
+                dst: FDst::ByteKeep(_),
+                ..
+            }
+        )
+    })?;
+    if !any
+        || flat[first + 1..].iter().any(|m| {
+            matches!(
+                m,
+                MachineOp::FAlu {
+                    dst: FDst::Temp,
+                    ..
+                } | MachineOp::FMovT {
+                    from: TRead::Temp,
+                    ..
+                }
+            )
+        })
+    {
         return None;
     }
     Some(out)
@@ -358,9 +480,24 @@ pub fn simulate(ops: &[MachineOp], sh: &[f32; 8], model: TempModel) -> Option<u3
             FSrc::T => t,
         };
         match *m {
-            MachineOp::Fcvt { channel, src: Reg::Sh(r) } => px |= (unorm8_move(*sh.get(r as usize)?)? as u32) << (8 * channel),
-            MachineOp::FAlu { op, dst, a, b, c, neg_a, neg_c } => {
-                let a = if neg_a { -sh[a as usize] } else { sh[a as usize] };
+            MachineOp::Fcvt {
+                channel,
+                src: Reg::Sh(r),
+            } => px |= (unorm8_move(*sh.get(r as usize)?)? as u32) << (8 * channel),
+            MachineOp::FAlu {
+                op,
+                dst,
+                a,
+                b,
+                c,
+                neg_a,
+                neg_c,
+            } => {
+                let a = if neg_a {
+                    -sh[a as usize]
+                } else {
+                    sh[a as usize]
+                };
                 let c = c.map(|c| if neg_c { -val(c) } else { val(c) });
                 let r = match op {
                     FOp::Mul => a * val(b?),
@@ -370,7 +507,13 @@ pub fn simulate(ops: &[MachineOp], sh: &[f32; 8], model: TempModel) -> Option<u3
                     FOp::Fma => a.mul_add(val(b?), c?),
                 };
                 match dst {
-                    FDst::Temp => t = if model == TempModel::PerOpF16 { f16_round(r) as f32 } else { r },
+                    FDst::Temp => {
+                        t = if model == TempModel::PerOpF16 {
+                            f16_round(r) as f32
+                        } else {
+                            r
+                        }
+                    }
                     FDst::Byte(ch) | FDst::ByteKeep(ch) => {
                         px |= (unorm8_alu(r)? as u32) << (8 * ch);
                         if let FDst::ByteKeep(_) = dst {
@@ -402,7 +545,13 @@ pub fn shell_mul(k: u32) -> u32 {
 }
 
 /// t = R2 - R3, the first group of every shell program (and the spacer of the a*b+c chain).
-pub const SHELL_T0: MachineOp = MachineOp::IAlu { op: IOp::Sub, dst: Reg::T, a: Reg::R(2), b: Reg::R(3), wait: false };
+pub const SHELL_T0: MachineOp = MachineOp::IAlu {
+    op: IOp::Sub,
+    dst: Reg::T,
+    a: Reg::R(2),
+    b: Reg::R(3),
+    wait: false,
+};
 
 struct Kx<'a> {
     f: &'a Func,
@@ -416,7 +565,10 @@ impl Kx<'_> {
     fn affine(&self, v: V) -> Option<(u32, u32)> {
         Some(match self.op(v) {
             Op::Const(c) => (0, c[0]?),
-            Op::Input { input: Input::Builtin(b), comp: 0 } if b == "thread_position_in_grid" => (1, 0),
+            Op::Input {
+                input: Input::Builtin(b),
+                comp: 0,
+            } if b == "thread_position_in_grid" => (1, 0),
             Op::Bin(BinOp::Add, a, b) => {
                 let (a, b) = (self.affine(*a)?, self.affine(*b)?);
                 (a.0.wrapping_add(b.0), a.1.wrapping_add(b.1))
@@ -437,9 +589,13 @@ impl Kx<'_> {
         match self.op(v) {
             Op::LoadBuf { binding: 0, offset } => match self.affine(*offset) {
                 Some((4, c)) if c % 128 == 0 && c / 128 < 8 => Ok((c / 128 + 1) as u8),
-                o => Err(unsup(format!("load at {o:?}: the shell loads only v[tid + 32k], k < 8"))),
+                o => Err(unsup(format!(
+                    "load at {o:?}: the shell loads only v[tid + 32k], k < 8"
+                ))),
             },
-            other => Err(unsup(format!("kernel operand {other:?}: only loaded words (no temporaries yet)"))),
+            other => Err(unsup(format!(
+                "kernel operand {other:?}: only loaded words (no temporaries yet)"
+            ))),
         }
     }
 }
@@ -451,19 +607,30 @@ fn sorted(a: u8, b: u8) -> (Reg, Reg) {
 /// Our groups for the batch 3 shell (T0 first), for an optimised scalar kernel of the form above.
 pub fn select_shell_kernel(f: &Func) -> Result<Vec<MachineOp>, Error> {
     if f.stage != Stage::Kernel || !f.is_scalar() {
-        return Err(Error::Invalid("select_shell_kernel needs an optimised scalar kernel".into()));
+        return Err(Error::Invalid(
+            "select_shell_kernel needs an optimised scalar kernel".into(),
+        ));
     }
     let k = Kx { f };
     let (mut t_ok, mut res) = (false, None);
     for inst in &f.insts {
-        let Op::StoreBuf { binding, offset, val } = &inst.op else { continue };
+        let Op::StoreBuf {
+            binding,
+            offset,
+            val,
+        } = &inst.op
+        else {
+            continue;
+        };
         if *binding != 0 {
             return Err(unsup("store to a buffer other than 0 (the shell has one)"));
         }
         match k.affine(*offset) {
             Some((4, 1024)) => {
                 // t must be R2 - R3, as the shell programs that ran
-                let Op::Bin(BinOp::Sub, x, y) = k.op(*val) else { return Err(unsup("v[256 + tid] must be v[tid+32] - v[tid+64] (t)")) };
+                let Op::Bin(BinOp::Sub, x, y) = k.op(*val) else {
+                    return Err(unsup("v[256 + tid] must be v[tid+32] - v[tid+64] (t)"));
+                };
                 if (k.reg(*x)?, k.reg(*y)?) != (2, 3) {
                     return Err(unsup("v[256 + tid] must be v[tid+32] - v[tid+64] (t)"));
                 }
@@ -475,18 +642,27 @@ pub fn select_shell_kernel(f: &Func) -> Result<Vec<MachineOp>, Error> {
                 }
                 let d = ((c - 1024) / 128) as u8;
                 // the shell's multiply by 0x1001 + 34(d-1)
-                let Op::Bin(BinOp::Mul, e, m) = k.op(*val) else { return Err(unsup("result store without the shell multiply")) };
+                let Op::Bin(BinOp::Mul, e, m) = k.op(*val) else {
+                    return Err(unsup("result store without the shell multiply"));
+                };
                 let (e, m) = match (k.op(*e), k.op(*m)) {
                     (_, Op::Const(c)) => (*e, c[0]),
                     (Op::Const(c), _) => (*m, c[0]),
                     _ => return Err(unsup("result store without the shell multiply")),
                 };
                 if m != Some(shell_mul(d as u32 - 1)) {
-                    return Err(unsup(format!("result multiplier {m:?} is not the shell's {:#x}", shell_mul(d as u32 - 1))));
+                    return Err(unsup(format!(
+                        "result multiplier {m:?} is not the shell's {:#x}",
+                        shell_mul(d as u32 - 1)
+                    )));
                 }
                 res = Some((d, e));
             }
-            o => return Err(unsup(format!("store at {o:?}: the shell stores t and R1..R8 only; results go to R5-R8"))),
+            o => {
+                return Err(unsup(format!(
+                    "store at {o:?}: the shell stores t and R1..R8 only; results go to R5-R8"
+                )))
+            }
         }
     }
     if !t_ok {
@@ -499,34 +675,84 @@ pub fn select_shell_kernel(f: &Func) -> Result<Vec<MachineOp>, Error> {
         Op::Bin(BinOp::Add, x, y) => {
             // a*b + c: mul, spacer, add, all with bit 45 (ALUOWN p04, ran)
             let mulside = |v: V| matches!(k.op(v), Op::Bin(BinOp::Mul, ..));
-            let (m, z) = if mulside(x) { (Some(x), y) } else if mulside(y) { (Some(y), x) } else { (None, y) };
+            let (m, z) = if mulside(x) {
+                (Some(x), y)
+            } else if mulside(y) {
+                (Some(y), x)
+            } else {
+                (None, y)
+            };
             if let Some(m) = m {
-                let Op::Bin(BinOp::Mul, p, q) = k.op(m).clone() else { unreachable!() };
+                let Op::Bin(BinOp::Mul, p, q) = k.op(m).clone() else {
+                    unreachable!()
+                };
                 let (p, q, z) = (k.reg(p)?, k.reg(q)?, k.reg(z)?);
                 if z == d {
-                    return Err(unsup("a*b + c with c in the destination register (overwritten by the multiply)"));
+                    return Err(unsup(
+                        "a*b + c with c in the destination register (overwritten by the multiply)",
+                    ));
                 }
                 let (a, b) = sorted(p, q);
                 let (a2, b2) = sorted(d, z);
-                ops.push(MachineOp::IAlu { op: IOp::Mul, dst, a, b, wait: true });
-                ops.push(MachineOp::IAlu { op: IOp::Sub, dst: Reg::T, a: Reg::R(2), b: Reg::R(3), wait: true });
-                ops.push(MachineOp::IAlu { op: IOp::Add, dst, a: a2, b: b2, wait: true });
+                ops.push(MachineOp::IAlu {
+                    op: IOp::Mul,
+                    dst,
+                    a,
+                    b,
+                    wait: true,
+                });
+                ops.push(MachineOp::IAlu {
+                    op: IOp::Sub,
+                    dst: Reg::T,
+                    a: Reg::R(2),
+                    b: Reg::R(3),
+                    wait: true,
+                });
+                ops.push(MachineOp::IAlu {
+                    op: IOp::Add,
+                    dst,
+                    a: a2,
+                    b: b2,
+                    wait: true,
+                });
             } else {
                 let (a, b) = sorted(k.reg(x)?, k.reg(y)?);
-                ops.push(MachineOp::IAlu { op: IOp::Add, dst, a, b, wait: true });
+                ops.push(MachineOp::IAlu {
+                    op: IOp::Add,
+                    dst,
+                    a,
+                    b,
+                    wait: true,
+                });
             }
         }
         Op::Bin(BinOp::Sub, x, y) => {
             let (x, y) = (k.reg(x)?, k.reg(y)?);
             let op = if x <= y { IOp::Sub } else { IOp::RSub };
             let (a, b) = sorted(x, y);
-            ops.push(MachineOp::IAlu { op, dst, a, b, wait: false });
+            ops.push(MachineOp::IAlu {
+                op,
+                dst,
+                a,
+                b,
+                wait: false,
+            });
         }
         Op::Bin(BinOp::Mul, x, y) => {
             let (a, b) = sorted(k.reg(x)?, k.reg(y)?);
-            ops.push(MachineOp::IAlu { op: IOp::Mul, dst, a, b, wait: false });
+            ops.push(MachineOp::IAlu {
+                op: IOp::Mul,
+                dst,
+                a,
+                b,
+                wait: false,
+            });
         }
-        other => return Err(unsup(format!("kernel expression {other:?}: only add, sub, mul and a*b+c of loaded words"))),
+        other => {
+            return Err(unsup(format!(
+                "kernel expression {other:?}: only add, sub, mul and a*b+c of loaded words"
+            )))
+        }
     }
     Ok(ops)
 }

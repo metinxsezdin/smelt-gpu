@@ -15,7 +15,13 @@ fn main() {
         println!("== lowered\n{f}");
         let g = passes::optimise(&f)?;
         println!("== scalarised, folded, dead code removed\n{g}");
-        let al = regalloc::allocate(&g, &regalloc::RegFile { num_regs: nregs, reserved: vec![] })?;
+        let al = regalloc::allocate(
+            &g,
+            &regalloc::RegFile {
+                num_regs: nregs,
+                reserved: vec![],
+            },
+        )?;
         println!("== registers ({} at most live of {nregs})", al.max_live);
         for (i, r) in al.reg.iter().enumerate() {
             if let Some(r) = r {
@@ -25,7 +31,12 @@ fn main() {
         println!("== GPU operations needed");
         for op in backend::needed_ops(&g) {
             let i = backend::info(op);
-            println!("  {:16} {:8} {}", format!("{op:?}"), format!("{:?}", i.state), i.note);
+            println!(
+                "  {:16} {:8} {}",
+                format!("{op:?}"),
+                format!("{:?}", i.state),
+                i.note
+            );
         }
         Ok(())
     };

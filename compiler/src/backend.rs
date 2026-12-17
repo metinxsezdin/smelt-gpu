@@ -100,7 +100,10 @@ pub const PVR_OPS: &[OpInfo] = &[
 ];
 
 pub fn info(op: GpuOp) -> &'static OpInfo {
-    PVR_OPS.iter().find(|i| i.op == op).expect("every op is in the table")
+    PVR_OPS
+        .iter()
+        .find(|i| i.op == op)
+        .expect("every op is in the table")
 }
 
 /// The GPU operations a scalar function needs, in first-use order, plus the end group.
@@ -115,9 +118,18 @@ pub fn needed_ops(f: &Func) -> Vec<GpuOp> {
         match &inst.op {
             Op::Const(_) if inst.ty.s == Scalar::F32 => add(ConstFloat),
             Op::Const(_) => add(ConstInt),
-            Op::Input { input: Input::VertexAttr { .. }, .. } => add(VertexAttrRead),
-            Op::Input { input: Input::Varying { .. }, .. } => add(VaryingRead),
-            Op::Input { input: Input::Builtin(_), .. } => add(BuiltinRead),
+            Op::Input {
+                input: Input::VertexAttr { .. },
+                ..
+            } => add(VertexAttrRead),
+            Op::Input {
+                input: Input::Varying { .. },
+                ..
+            } => add(VaryingRead),
+            Op::Input {
+                input: Input::Builtin(_),
+                ..
+            } => add(BuiltinRead),
             Op::LoadBuf { .. } | Op::LoadHalf { .. } => add(BufferLoad),
             Op::StoreBuf { .. } => add(BufferStore),
             Op::Bin(o, ..) => add(match o {
@@ -141,9 +153,18 @@ pub fn needed_ops(f: &Func) -> Vec<GpuOp> {
             Op::Cmp(..) => add(Compare),
             Op::Select(..) => add(Select),
             Op::Cast(..) => add(Convert),
-            Op::Output { output: Output::Position, .. } => add(PositionWrite),
-            Op::Output { output: Output::Varying { .. }, .. } => add(VaryingWrite),
-            Op::Output { output: Output::Color { .. }, .. } => {
+            Op::Output {
+                output: Output::Position,
+                ..
+            } => add(PositionWrite),
+            Op::Output {
+                output: Output::Varying { .. },
+                ..
+            } => add(VaryingWrite),
+            Op::Output {
+                output: Output::Color { .. },
+                ..
+            } => {
                 add(ColorToUnorm8);
                 add(PixelWrite)
             }
@@ -238,7 +259,15 @@ pub enum MachineOp {
     End { after_mem_bit8: bool },
     /// Pixel byte `channel` = unorm8(op(A, B, C)): the float ALU group of the per-draw fragment program.
     /// `a` is a shared register; `neg_a` / `neg_c` negate A / C (bits 47 / 52).
-    FAlu { op: FOp, dst: FDst, a: u8, b: Option<FSrc>, c: Option<FSrc>, neg_a: bool, neg_c: bool },
+    FAlu {
+        op: FOp,
+        dst: FDst,
+        a: u8,
+        b: Option<FSrc>,
+        c: Option<FSrc>,
+        neg_a: bool,
+        neg_c: bool,
+    },
     /// Pixel byte `channel` = unorm8(a temporary), with abs (word 2 bit 70) on the f32 temporary.
     FMovT { channel: u8, from: TRead, abs: bool },
     /// G4 of a per-draw fragment program made of four one-channel groups (pack the pixel into sh0).
@@ -246,7 +275,13 @@ pub enum MachineOp {
     /// The lone end word of the per-draw fragment program.
     FragEnd,
     /// Integer `dst = a op b` with a destination register; `wait` = bit 45 (set in dependent chains).
-    IAlu { op: IOp, dst: Reg, a: Reg, b: Reg, wait: bool },
+    IAlu {
+        op: IOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        wait: bool,
+    },
 }
 
 pub trait Backend {
@@ -265,7 +300,10 @@ fn set(v: &mut u128, bits: &[u32], x: u32) {
 }
 
 fn template(hex: &str) -> (u128, usize) {
-    let b: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let b: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
     let mut x = [0u8; 16];
     x[..b.len()].copy_from_slice(&b);
     (u128::from_le_bytes(x), b.len())
@@ -280,10 +318,16 @@ fn src(r: Reg, width: usize) -> Result<u32, Error> {
     let n = match r {
         Reg::T => 0,
         Reg::R(n @ 1..=8) => n as u32,
-        other => return Err(Error::Encode(format!("ALU source {other:?}: only t and R1-R8 are known"))),
+        other => {
+            return Err(Error::Encode(format!(
+                "ALU source {other:?}: only t and R1-R8 are known"
+            )))
+        }
     };
     if n >= 1 << width {
-        return Err(Error::Encode(format!("ALU source {r:?} does not fit the {width}-bit field")));
+        return Err(Error::Encode(format!(
+            "ALU source {r:?} does not fit the {width}-bit field"
+        )));
     }
     Ok(n)
 }
@@ -343,12 +387,22 @@ fn freg(r: u8, what: &str) -> Result<u32, Error> {
     if (1..=7).contains(&r) {
         Ok(r as u32)
     } else {
-        Err(Error::Encode(format!("float ALU {what} sh{r}: only shared registers 1-7 were seen (3-bit field)")))
+        Err(Error::Encode(format!(
+            "float ALU {what} sh{r}: only shared registers 1-7 were seen (3-bit field)"
+        )))
     }
 }
 
 /// The float ALU group and how much of it is backed.
-fn falu(op: FOp, dst: FDst, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, nc: bool) -> Result<(Vec<u8>, Confidence, String), Error> {
+fn falu(
+    op: FOp,
+    dst: FDst,
+    a: u8,
+    b: Option<FSrc>,
+    c: Option<FSrc>,
+    na: bool,
+    nc: bool,
+) -> Result<(Vec<u8>, Confidence, String), Error> {
     use FSrc::*;
     let e = |m: String| Err(Error::Encode(m));
     let ch = match dst {
@@ -369,10 +423,15 @@ fn falu(op: FOp, dst: FDst, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, n
     // source-kind signatures seen in the captures
     let seen = matches!(
         (op, bk, ck),
-        (FOp::Mul, 'r' | 'k', 'n') | (FOp::Add | FOp::Min | FOp::Max, 'n', 'r' | 'k') | (FOp::Fma, 'r', 'r' | 'k' | 't') | (FOp::Fma, 'k', 'k')
+        (FOp::Mul, 'r' | 'k', 'n')
+            | (FOp::Add | FOp::Min | FOp::Max, 'n', 'r' | 'k')
+            | (FOp::Fma, 'r', 'r' | 'k' | 't')
+            | (FOp::Fma, 'k', 'k')
     );
     if !seen {
-        return e(format!("float ALU {op:?} with B {bk}, C {ck}: source kinds never captured"));
+        return e(format!(
+            "float ALU {op:?} with B {bk}, C {ck}: source kinds never captured"
+        ));
     }
     let mut conf = Confidence::DecodedFromCaptures;
     let mut note = String::new();
@@ -383,7 +442,11 @@ fn falu(op: FOp, dst: FDst, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, n
             conf = Confidence::Fit;
             note += "negate C on fma seen only with B and C constants (b20); ";
         }
-        _ => return e(format!("float ALU {op:?} with negate A={na} C={nc}: never captured")),
+        _ => {
+            return e(format!(
+                "float ALU {op:?} with negate A={na} C={nc}: never captured"
+            ))
+        }
     }
     let mut v: u128 = 0;
     for k in F_ALWAYS {
@@ -417,14 +480,24 @@ fn falu(op: FOp, dst: FDst, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, n
             Some(T) => {}
             Some(K(bits)) => {
                 let Some(&(_, idx, cls, sb, sc)) = KTAB.iter().find(|t| t.0 == bits) else {
-                    return e(format!("float constant {} ({bits:#010x}) is not in the captured table", f32::from_bits(bits)));
+                    return e(format!(
+                        "float constant {} ({bits:#010x}) is not in the captured table",
+                        f32::from_bits(bits)
+                    ));
                 };
                 let Some((on, off)) = markers(cls, in_b) else {
-                    return e(format!("constant {} in slot B: its class was never seen in B", f32::from_bits(bits)));
+                    return e(format!(
+                        "constant {} in slot B: its class was never seen in B",
+                        f32::from_bits(bits)
+                    ));
                 };
                 if !(if in_b { sb } else { sc }) {
                     conf = Confidence::Fit;
-                    note += &format!("constant {} in slot {} only by class analogy; ", f32::from_bits(bits), if in_b { 'B' } else { 'C' });
+                    note += &format!(
+                        "constant {} in slot {} only by class analogy; ",
+                        f32::from_bits(bits),
+                        if in_b { 'B' } else { 'C' }
+                    );
                 }
                 set(&mut v, field, idx & 7);
                 set(&mut v, &[hi], idx >> 3);
@@ -459,7 +532,12 @@ fn falu(op: FOp, dst: FDst, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, n
     let seen_dst = match dst {
         FDst::Byte(_) => true,
         FDst::ByteKeep(_) => matches!((op, bk, ck), (FOp::Mul, 'r', 'n') | (FOp::Fma, 'r', 't')),
-        FDst::Temp => matches!((op, bk, ck, na, nc), (FOp::Mul, 'r', 'n', false, false) | (FOp::Fma, 'r', 't', false, false) | (FOp::Add, 'n', 'k', false, true)),
+        FDst::Temp => matches!(
+            (op, bk, ck, na, nc),
+            (FOp::Mul, 'r', 'n', false, false)
+                | (FOp::Fma, 'r', 't', false, false)
+                | (FOp::Add, 'n', 'k', false, true)
+        ),
     };
     if !seen_dst {
         conf = conf.max(Confidence::Fit);
@@ -474,7 +552,13 @@ fn falu(op: FOp, dst: FDst, a: u8, b: Option<FSrc>, c: Option<FSrc>, na: bool, n
         v &= (1u128 << 64) - 1;
     }
     // proven: x*0.5 in slots 0/1 reading its own channel = the f09 G0/G1 words that ran in p6
-    if dst == FDst::Byte(ch) && op == FOp::Mul && b == Some(K(0x3f00_0000)) && ch < 2 && a == ch + 1 && !na {
+    if dst == FDst::Byte(ch)
+        && op == FOp::Mul
+        && b == Some(K(0x3f00_0000))
+        && ch < 2
+        && a == ch + 1
+        && !na
+    {
         conf = Confidence::ProvenOnGpu;
     }
     Ok((bytes(v, n), conf, note))
@@ -516,7 +600,11 @@ fn fmovt(ch: u8, from: TRead, abs: bool) -> Result<(Vec<u8>, Confidence, String)
                 note += "move from the f32 temporary seen only with abs (b21); ";
             }
         }
-        (TRead::Half { .. }, true) => return Err(Error::Encode("abs on a half-temporary move: never captured".into())),
+        (TRead::Half { .. }, true) => {
+            return Err(Error::Encode(
+                "abs on a half-temporary move: never captured".into(),
+            ))
+        }
         (TRead::Half { high }, false) => {
             v |= (1 << 35) | (1 << 36);
             v &= !(1 << 26);
@@ -541,7 +629,13 @@ fn fmovt(ch: u8, from: TRead, abs: bool) -> Result<(Vec<u8>, Confidence, String)
 /// outside a, b, dst, negate (84/85), 45 and 63 are copied and their meaning is UNKNOWN; bits 18 and 87 are the ones the
 /// vendor sets differently by context (bit 18 = 1 iff the program ends with the store, bit 87 with the first load
 /// `4ec1`, ISA-ALU-NOTES batch 4) and are left as in the batch 3 shell programs that ran.
-fn ialu(op: IOp, dst: Reg, a: Reg, b: Reg, wait: bool) -> Result<(Vec<u8>, Confidence, String), Error> {
+fn ialu(
+    op: IOp,
+    dst: Reg,
+    a: Reg,
+    b: Reg,
+    wait: bool,
+) -> Result<(Vec<u8>, Confidence, String), Error> {
     let d = match dst {
         Reg::T => 0,
         Reg::R(n @ 1..=15) => n as u32,
@@ -559,7 +653,9 @@ fn ialu(op: IOp, dst: Reg, a: Reg, b: Reg, wait: bool) -> Result<(Vec<u8>, Confi
         IOp::RSub => set(&mut v, &[84, 85], 1),
         IOp::Add => {
             if !wait {
-                return Err(Error::Encode("8-byte add without bit 45: every vendor add and our run had it".into()));
+                return Err(Error::Encode(
+                    "8-byte add without bit 45: every vendor add and our run had it".into(),
+                ));
             }
             v &= (1u128 << 64) - 1;
             v |= 1 << 63;
@@ -577,7 +673,11 @@ fn ialu(op: IOp, dst: Reg, a: Reg, b: Reg, wait: bool) -> Result<(Vec<u8>, Confi
         _ if ran_dst => Confidence::ProvenOnGpu,
         _ => Confidence::DecodedFromCaptures,
     };
-    let note = if conf == Confidence::ProvenOnGpu { String::new() } else { format!("{op:?} into {dst:?}: vendor form, not run as ours") };
+    let note = if conf == Confidence::ProvenOnGpu {
+        String::new()
+    } else {
+        format!("{op:?} into {dst:?}: vendor form, not run as ours")
+    };
     Ok((bytes(v, n), conf, note))
 }
 
@@ -586,16 +686,32 @@ impl Pvr {
     pub fn encode_tagged(&self, m: &MachineOp) -> Result<(Vec<u8>, Confidence, String), Error> {
         let p = |b: Vec<u8>| Ok((b, Confidence::ProvenOnGpu, String::new()));
         match *m {
-            MachineOp::FAlu { op, dst, a, b, c, neg_a, neg_c } => falu(op, dst, a, b, c, neg_a, neg_c),
+            MachineOp::FAlu {
+                op,
+                dst,
+                a,
+                b,
+                c,
+                neg_a,
+                neg_c,
+            } => falu(op, dst, a, b, c, neg_a, neg_c),
             MachineOp::FMovT { channel, from, abs } => fmovt(channel, from, abs),
-            MachineOp::IAlu { op, dst, a, b, wait } => ialu(op, dst, a, b, wait),
+            MachineOp::IAlu {
+                op,
+                dst,
+                a,
+                b,
+                wait,
+            } => ialu(op, dst, a, b, wait),
             MachineOp::FragPack => Ok((
                 bytes(template("80001431002080019008080400002080").0, 16),
                 Confidence::ProvenOnGpu,
                 "vendor words, ran unchanged in every rawtri run; fields UNKNOWN".into(),
             )),
             MachineOp::FragEnd => p(bytes(template("1c0b0080").0, 4)),
-            _ => self.encode(m).map(|b| (b, Confidence::ProvenOnGpu, String::new())),
+            _ => self
+                .encode(m)
+                .map(|b| (b, Confidence::ProvenOnGpu, String::new())),
         }
     }
 }
@@ -619,16 +735,20 @@ impl Backend for Pvr {
             })
         };
         match *m {
-            MachineOp::FAlu { .. } | MachineOp::FMovT { .. } | MachineOp::IAlu { .. } | MachineOp::FragPack | MachineOp::FragEnd => {
-                self.encode_tagged(m).map(|t| t.0)
-            }
-            MachineOp::Alu { dst, .. } | MachineOp::RSub { dst, .. } if dst != Reg::T => {
-                Err(Error::Encode(format!("ALU destination {dst:?}: only t is decoded")))
-            }
+            MachineOp::FAlu { .. }
+            | MachineOp::FMovT { .. }
+            | MachineOp::IAlu { .. }
+            | MachineOp::FragPack
+            | MachineOp::FragEnd => self.encode_tagged(m).map(|t| t.0),
+            MachineOp::Alu { dst, .. } | MachineOp::RSub { dst, .. } if dst != Reg::T => Err(
+                Error::Encode(format!("ALU destination {dst:?}: only t is decoded")),
+            ),
             MachineOp::Alu { op, a, b, .. } | MachineOp::RSub { op, a, b, .. } => {
                 let rsub = matches!(m, MachineOp::RSub { .. });
                 let op = if rsub { IntSub } else { op };
-                let (t, fa, fb) = alu(op).ok_or_else(|| Error::Encode(format!("{op:?}: state {:?}, no encoding", info(op).state)))?;
+                let (t, fa, fb) = alu(op).ok_or_else(|| {
+                    Error::Encode(format!("{op:?}: state {:?}, no encoding", info(op).state))
+                })?;
                 let (mut v, n) = template(t);
                 set(&mut v, fa, src(a, fa.len())?);
                 set(&mut v, fb, src(b, fb.len())?);
@@ -639,17 +759,28 @@ impl Backend for Pvr {
             }
             MachineOp::Fcvt { channel, src } => {
                 let Reg::Sh(s @ 1..=4) = src else {
-                    return Err(Error::Encode(format!("fcvt source {src:?}: only shared registers sh1-sh4 were seen")));
+                    return Err(Error::Encode(format!(
+                        "fcvt source {src:?}: only shared registers sh1-sh4 were seen"
+                    )));
                 };
-                let t = ["238f060400084080", "238f06040008400000050080", "038e020400084080", "038e82040008400000050080"]
-                    .get(channel as usize)
-                    .ok_or_else(|| Error::Encode(format!("fcvt channel {channel}")))?;
+                let t = [
+                    "238f060400084080",
+                    "238f06040008400000050080",
+                    "038e020400084080",
+                    "038e82040008400000050080",
+                ]
+                .get(channel as usize)
+                .ok_or_else(|| Error::Encode(format!("fcvt channel {channel}")))?;
                 let (mut v, n) = template(t);
                 set(&mut v, &[14, 21, 25], s as u32);
                 Ok(bytes(v, n))
             }
-            MachineOp::End { after_mem_bit8: false } => Ok(bytes(template("1c070080").0, 4)),
-            MachineOp::End { after_mem_bit8: true } => Ok(bytes(template("1c0b00801c030080").0, 8)),
+            MachineOp::End {
+                after_mem_bit8: false,
+            } => Ok(bytes(template("1c070080").0, 4)),
+            MachineOp::End {
+                after_mem_bit8: true,
+            } => Ok(bytes(template("1c0b00801c030080").0, 8)),
         }
     }
 }

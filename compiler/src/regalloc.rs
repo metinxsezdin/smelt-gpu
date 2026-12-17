@@ -24,8 +24,12 @@ pub struct Allocation {
 
 /// Live interval `[def, last use]` of every value (last use = def when nothing reads it).
 pub fn intervals(f: &Func) -> Vec<Option<(usize, usize)>> {
-    let mut iv: Vec<Option<(usize, usize)>> =
-        f.insts.iter().enumerate().map(|(i, x)| x.op.defines().then_some((i, i))).collect();
+    let mut iv: Vec<Option<(usize, usize)>> = f
+        .insts
+        .iter()
+        .enumerate()
+        .map(|(i, x)| x.op.defines().then_some((i, i)))
+        .collect();
     for (i, inst) in f.insts.iter().enumerate() {
         for v in inst.op.operands() {
             if let Some((_, end)) = &mut iv[v as usize] {
@@ -42,7 +46,10 @@ pub fn allocate(f: &Func, rf: &RegFile) -> Result<Allocation, Error> {
     }
     let iv = intervals(f);
     // Free registers, lowest number first.
-    let mut free: Vec<u32> = (0..rf.num_regs).rev().filter(|r| !rf.reserved.contains(r)).collect();
+    let mut free: Vec<u32> = (0..rf.num_regs)
+        .rev()
+        .filter(|r| !rf.reserved.contains(r))
+        .collect();
     let mut active: Vec<(usize, u32)> = vec![]; // (end, reg)
     let mut reg = vec![None; f.insts.len()];
     let mut max_live = 0;
@@ -73,5 +80,9 @@ pub fn allocate(f: &Func, rf: &RegFile) -> Result<Allocation, Error> {
         active.push((end, r));
         max_live = max_live.max(active.len() as u32);
     }
-    Ok(Allocation { num_regs: rf.num_regs, reg, max_live })
+    Ok(Allocation {
+        num_regs: rf.num_regs,
+        reg,
+        max_live,
+    })
 }

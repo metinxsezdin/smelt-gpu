@@ -18,12 +18,18 @@ pub struct Ty {
 }
 
 impl Ty {
-    pub const NONE: Ty = Ty { s: Scalar::I32, lanes: 0 };
+    pub const NONE: Ty = Ty {
+        s: Scalar::I32,
+        lanes: 0,
+    };
     pub fn scalar(s: Scalar) -> Ty {
         Ty { s, lanes: 1 }
     }
     pub fn lane(self) -> Ty {
-        Ty { s: self.s, lanes: 1 }
+        Ty {
+            s: self.s,
+            lanes: 1,
+        }
     }
 }
 
@@ -39,10 +45,16 @@ pub enum Stage {
 /// Where an input comes from. `comp` is the first component the value holds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Input {
-    VertexAttr { location: u32 },
+    VertexAttr {
+        location: u32,
+    },
     /// `persp`: perspective-correct interpolation (Metal `[[center_perspective]]`, the default); false for
     /// `[[center_no_perspective]]`. Ignored (true) when `flat`.
-    Varying { key: String, flat: bool, persp: bool },
+    Varying {
+        key: String,
+        flat: bool,
+        persp: bool,
+    },
     Builtin(String),
 }
 
@@ -107,20 +119,38 @@ pub enum Cmp {
     ISlt,
     ISle,
     /// Float predicate as LLVM's: (ordered?, unordered?, lt, eq, gt) bits.
-    F { lt: bool, eq: bool, gt: bool, unordered: bool },
+    F {
+        lt: bool,
+        eq: bool,
+        gt: bool,
+        unordered: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     /// One entry per lane: the lane's 32 bits, `None` for undef/poison.
     Const(Vec<Option<u32>>),
-    Input { input: Input, comp: u8 },
+    Input {
+        input: Input,
+        comp: u8,
+    },
     /// Load the value's lanes from buffer `binding` at byte `offset` (an I32 value).
-    LoadBuf { binding: u32, offset: V },
+    LoadBuf {
+        binding: u32,
+        offset: V,
+    },
     /// A 16-bit float (Metal `half`) loaded from buffer `binding` at byte `offset` and widened to f32 (the value is
     /// F32 after the half lowering). The machine form (16-bit uniform storage) is not measured: selection refuses it.
-    LoadHalf { binding: u32, offset: V },
-    StoreBuf { binding: u32, offset: V, val: V },
+    LoadHalf {
+        binding: u32,
+        offset: V,
+    },
+    StoreBuf {
+        binding: u32,
+        offset: V,
+        val: V,
+    },
     Bin(BinOp, V, V),
     /// `a * b + c` with one rounding (`air.fma`).
     Fma(V, V, V),
@@ -134,7 +164,11 @@ pub enum Op {
     Insert(V, V, u8),
     /// Lanes of `a` then `b`; `None` = undef.
     Shuffle(V, V, Vec<Option<u8>>),
-    Output { output: Output, comp: u8, val: V },
+    Output {
+        output: Output,
+        comp: u8,
+        val: V,
+    },
 }
 
 impl Op {
@@ -143,7 +177,9 @@ impl Op {
             Op::Const(_) | Op::Input { .. } => vec![],
             Op::LoadBuf { offset, .. } | Op::LoadHalf { offset, .. } => vec![*offset],
             Op::StoreBuf { offset, val, .. } => vec![*offset, *val],
-            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Shuffle(a, b, _) | Op::Insert(a, b, _) => vec![*a, *b],
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Shuffle(a, b, _) | Op::Insert(a, b, _) => {
+                vec![*a, *b]
+            }
             Op::FNeg(a) | Op::FAbs(a) | Op::Cast(_, a) | Op::Extract(a, _) => vec![*a],
             Op::Select(c, t, f) | Op::Fma(c, t, f) => vec![*c, *t, *f],
             Op::Output { val, .. } => vec![*val],
@@ -212,14 +248,21 @@ impl fmt::Display for Func {
         for (i, inst) in self.insts.iter().enumerate() {
             if inst.op.defines() {
                 let t = format!("{:?}", inst.ty.s).to_lowercase();
-                let t = if inst.ty.lanes == 1 { t } else { format!("{t}x{}", inst.ty.lanes) };
+                let t = if inst.ty.lanes == 1 {
+                    t
+                } else {
+                    format!("{t}x{}", inst.ty.lanes)
+                };
                 write!(f, "  v{i}: {t} = ")?;
             } else {
                 write!(f, "  ")?;
             }
             match &inst.op {
                 Op::Const(l) => {
-                    let s: Vec<String> = l.iter().map(|x| x.map_or("undef".into(), |b| format!("{b:#x}"))).collect();
+                    let s: Vec<String> = l
+                        .iter()
+                        .map(|x| x.map_or("undef".into(), |b| format!("{b:#x}")))
+                        .collect();
                     writeln!(f, "const {}", s.join(", "))?
                 }
                 op => writeln!(f, "{op:?}")?,

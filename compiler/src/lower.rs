@@ -5,10 +5,12 @@ use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Output, Scalar, Stage, Ty, 
 use crate::Error;
 use metal2vulkan_air::abi::{Builtin, Interpolation, OutputRole, ParamRole, Stage as AStage};
 use metal2vulkan_air::budget::{Budget, Meter};
-use metal2vulkan_air::ir::{self as air, Const, ConstId, Module, Type, TypeId, Value};
-use metal2vulkan_air::ir::{BinOp as ABin, CastOp as ACast, FloatPredicate as FP, InstKind, IntPredicate as IP};
 use metal2vulkan_air::intrinsics::{AirIntrinsic, Elem, MathFn, NumKind};
 use metal2vulkan_air::ir::Callee;
+use metal2vulkan_air::ir::{self as air, Const, ConstId, Module, Type, TypeId, Value};
+use metal2vulkan_air::ir::{
+    BinOp as ABin, CastOp as ACast, FloatPredicate as FP, InstKind, IntPredicate as IP,
+};
 use metal2vulkan_air::{container, Entry, SpecRequest};
 use std::collections::HashMap;
 
@@ -23,7 +25,9 @@ pub fn bitcode_of<'a>(bytes: &'a [u8], entry: &str) -> Result<&'a [u8], Error> {
         container::Library::Metallib(lib) => {
             let f = lib.functions.iter().find(|f| f.name == entry);
             let f = f.ok_or_else(|| Error::Air(format!("no function {entry} in the metallib")))?;
-            container::bitcode_stream(f.bitcode).map(|(_, s)| s).map_err(|e| Error::Air(format!("{e:?}")))
+            container::bitcode_stream(f.bitcode)
+                .map(|(_, s)| s)
+                .map_err(|e| Error::Air(format!("{e:?}")))
         }
     }
 }
@@ -32,9 +36,14 @@ pub fn bitcode_of<'a>(bytes: &'a [u8], entry: &str) -> Result<&'a [u8], Error> {
 pub fn specialize(bytes: &[u8], entry: &str) -> Result<Entry, Error> {
     let bc = bitcode_of(bytes, entry)?;
     let mut m = Meter::new(&Budget::default());
-    let d = metal2vulkan_air::decode(bc, &mut m).map_err(|e| Error::Air(format!("decode: {e:?}")))?;
-    let r = SpecRequest { entry: entry.to_owned(), ..Default::default() };
-    metal2vulkan_air::specialize(d, &r, &mut m).map_err(|e| Error::Air(format!("specialize: {e:?}")))
+    let d =
+        metal2vulkan_air::decode(bc, &mut m).map_err(|e| Error::Air(format!("decode: {e:?}")))?;
+    let r = SpecRequest {
+        entry: entry.to_owned(),
+        ..Default::default()
+    };
+    metal2vulkan_air::specialize(d, &r, &mut m)
+        .map_err(|e| Error::Air(format!("specialize: {e:?}")))
 }
 
 /// Read AIR bytes and lower `entry` to our IR.
@@ -47,7 +56,11 @@ pub fn lower_bytes(bytes: &[u8], entry: &str) -> Result<Func, Error> {
 enum LV {
     Val(V),
     /// A pointer into buffer `binding`: byte offset `off` plus the I32 value `dyn_off`.
-    Ptr { binding: u32, off: u32, dyn_off: Option<V> },
+    Ptr {
+        binding: u32,
+        off: u32,
+        dyn_off: Option<V>,
+    },
     /// A struct/array value (the returned struct).
     Agg(Vec<Option<LV>>),
     /// An i64 that is the sign/zero extension of an I32 value: only usable as a GEP index.
@@ -99,7 +112,10 @@ impl<'a> Cx<'a> {
             other => Err(unsup(format!("type {other:?}"))),
         };
         match self.ty(t) {
-            Type::Vector { elem, len } if *len <= 4 => Ok(Ty { s: scalar(self.ty(*elem))?, lanes: *len as u8 }),
+            Type::Vector { elem, len } if *len <= 4 => Ok(Ty {
+                s: scalar(self.ty(*elem))?,
+                lanes: *len as u8,
+            }),
             Type::Vector { len, .. } => Err(unsup(format!("vector of {len} lanes"))),
             other => Ok(Ty::scalar(scalar(other)?)),
         }
@@ -181,7 +197,13 @@ impl<'a> Cx<'a> {
             _ => {
                 let ty = self.our_ty(k.ty)?;
                 let half = self.is_half(k.ty);
-                let fl = |b: u64| if half { half_to_f32_bits(b as u16) } else { b as u32 };
+                let fl = |b: u64| {
+                    if half {
+                        half_to_f32_bits(b as u16)
+                    } else {
+                        b as u32
+                    }
+                };
                 let n = ty.lanes as usize;
                 let lanes: Vec<Option<u32>> = match &k.value {
                     Const::Int(v) => vec![Some(*v as u32); n],
@@ -214,7 +236,11 @@ impl<'a> Cx<'a> {
     fn lv(&mut self, v: Value) -> Result<LV, Error> {
         match v {
             Value::Const(c) => self.constant(c),
-            _ => self.vals.get(&v).cloned().ok_or_else(|| unsup(format!("use of an unlowered value {v:?}"))),
+            _ => self
+                .vals
+                .get(&v)
+                .cloned()
+                .ok_or_else(|| unsup(format!("use of an unlowered value {v:?}"))),
         }
     }
 
@@ -260,7 +286,8 @@ impl<'a> Cx<'a> {
 
     fn local_clear(&mut self, b: u32, off: u32, t: TypeId) -> Result<(), Error> {
         let (sz, _) = self.size_align(t)?;
-        self.locals.retain(|(bb, o), _| !(*bb == b && *o >= off && *o < off + sz));
+        self.locals
+            .retain(|(bb, o), _| !(*bb == b && *o >= off && *o < off + sz));
         Ok(())
     }
 
@@ -278,7 +305,9 @@ impl<'a> Cx<'a> {
                 let ty = self.our_ty(t)?;
                 let mut v = self.f.push(ty, Op::Const(vec![None; len as usize]));
                 for k in 0..len {
-                    let LV::Val(e) = self.local_load(b, off + k * sz, elem)? else { return Err(unsup("private vector lane that is not a value")) };
+                    let LV::Val(e) = self.local_load(b, off + k * sz, elem)? else {
+                        return Err(unsup("private vector lane that is not a value"));
+                    };
                     v = self.f.push(ty, Op::Insert(v, e, k as u8));
                 }
                 Ok(LV::Val(v))
@@ -299,7 +328,9 @@ impl<'a> Cx<'a> {
                 }
                 Ok(LV::Agg(a))
             }
-            _ => Err(unsup("load of private memory never stored on the path, or stored with another shape")),
+            _ => Err(unsup(
+                "load of private memory never stored on the path, or stored with another shape",
+            )),
         }
     }
 
@@ -313,18 +344,25 @@ impl<'a> Cx<'a> {
     }
 
     fn value_ty(&self, v: Value) -> Result<TypeId, Error> {
-        self.vtys.get(&v).copied().ok_or_else(|| unsup("store to private memory of a parameter value"))
+        self.vtys
+            .get(&v)
+            .copied()
+            .ok_or_else(|| unsup("store to private memory of a parameter value"))
     }
 
     fn depends_on_undef(&self, x: V) -> bool {
         let op = &self.f.insts[x as usize].op;
-        matches!(op, Op::Const(k) if k.iter().any(|l| l.is_none())) || op.operands().iter().any(|&o| self.depends_on_undef(o))
+        matches!(op, Op::Const(k) if k.iter().any(|l| l.is_none()))
+            || op.operands().iter().any(|&o| self.depends_on_undef(o))
     }
 
     #[allow(clippy::wrong_self_convention)]
     fn from_varying(&self, x: V) -> bool {
         match &self.f.insts[x as usize].op {
-            Op::Input { input: Input::Varying { .. }, .. } => true,
+            Op::Input {
+                input: Input::Varying { .. },
+                ..
+            } => true,
             Op::Shuffle(a, _, _) | Op::Extract(a, _) => self.from_varying(*a),
             _ => false,
         }
@@ -338,7 +376,8 @@ impl<'a> Cx<'a> {
     }
 
     fn i32_const(&mut self, k: u32) -> V {
-        self.f.push(Ty::scalar(Scalar::I32), Op::Const(vec![Some(k)]))
+        self.f
+            .push(Ty::scalar(Scalar::I32), Op::Const(vec![Some(k)]))
     }
 
     /// The byte offset of a pointer as one I32 value.
@@ -347,12 +386,20 @@ impl<'a> Cx<'a> {
         match dyn_off {
             None => k,
             Some(d) if off == 0 => d,
-            Some(d) => self.f.push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Add, d, k)),
+            Some(d) => self
+                .f
+                .push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Add, d, k)),
         }
     }
 
     /// `base + idx * stride` into the dynamic offset.
-    fn add_index(&mut self, dyn_off: Option<V>, off: &mut u32, idx: Value, stride: u32) -> Result<Option<V>, Error> {
+    fn add_index(
+        &mut self,
+        dyn_off: Option<V>,
+        off: &mut u32,
+        idx: Value,
+        stride: u32,
+    ) -> Result<Option<V>, Error> {
         if let Value::Const(c) = idx {
             if let Some(Const::Int(k)) = self.m.consts().get(c).map(|k| &k.value) {
                 *off = off.wrapping_add((*k as u32).wrapping_mul(stride));
@@ -367,10 +414,14 @@ impl<'a> Cx<'a> {
             return Err(unsup("GEP index that is not a 32-bit integer"));
         }
         let s = self.i32_const(stride);
-        let scaled = self.f.push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Mul, i, s));
+        let scaled = self
+            .f
+            .push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Mul, i, s));
         Ok(Some(match dyn_off {
             None => scaled,
-            Some(d) => self.f.push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Add, d, scaled)),
+            Some(d) => self
+                .f
+                .push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Add, d, scaled)),
         }))
     }
 }
@@ -399,7 +450,14 @@ fn bin(op: ABin) -> BinOp {
 }
 
 fn fcmp(p: FP) -> Option<Cmp> {
-    let c = |lt, eq, gt, unordered| Some(Cmp::F { lt, eq, gt, unordered });
+    let c = |lt, eq, gt, unordered| {
+        Some(Cmp::F {
+            lt,
+            eq,
+            gt,
+            unordered,
+        })
+    };
     match p {
         FP::Oeq => c(false, true, false, false),
         FP::Ogt => c(false, false, true, false),
@@ -452,8 +510,13 @@ pub fn lower_collect(e: &Entry) -> (Result<Func, Error>, Vec<String>) {
 
 fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func, Error> {
     let m = &e.module;
-    let func = m.func(e.func).ok_or_else(|| Error::Invalid("entry function missing".into()))?;
-    let body = func.body.as_ref().ok_or_else(|| Error::Invalid("entry has no body".into()))?;
+    let func = m
+        .func(e.func)
+        .ok_or_else(|| Error::Invalid("entry function missing".into()))?;
+    let body = func
+        .body
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("entry has no body".into()))?;
     let stage = match e.ep.stage {
         AStage::Vertex { patch: None } => Stage::Vertex,
         AStage::Fragment { .. } => Stage::Fragment,
@@ -465,7 +528,20 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
     // not lowered; a phi takes the value of the edge walked. A branch on a computed value, a loop or `unreachable` on
     // the path is refused by name.
     let name = String::from_utf8_lossy(m.symbols().get(func.name).unwrap_or(b"?")).into_owned();
-    let mut cx = Cx { m, f: Func { name, stage, insts: vec![] }, vals: HashMap::new(), consts: HashMap::new(), half_vals: Default::default(), locals: HashMap::new(), nalloca: 0, vtys: HashMap::new() };
+    let mut cx = Cx {
+        m,
+        f: Func {
+            name,
+            stage,
+            insts: vec![],
+        },
+        vals: HashMap::new(),
+        consts: HashMap::new(),
+        half_vals: Default::default(),
+        locals: HashMap::new(),
+        nalloca: 0,
+        vtys: HashMap::new(),
+    };
     let Type::Function { params, .. } = cx.ty(func.ty).clone() else {
         return Err(Error::Invalid("entry type is not a function".into()));
     };
@@ -473,7 +549,9 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
     // Parameters.
     for pb in &e.ep.params {
         let i = pb.param as usize;
-        let pty = *params.get(i).ok_or_else(|| Error::Invalid("parameter index".into()))?;
+        let pty = *params
+            .get(i)
+            .ok_or_else(|| Error::Invalid("parameter index".into()))?;
         let lv = match &pb.role {
             ParamRole::VertexInput { location } | ParamRole::StageIn { location } => {
                 // A half attribute is lowered as f32 like every half value; its packed fetch and conversion come from
@@ -483,7 +561,13 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     _ => return Err(unsup("vertex input location from a function constant")),
                 };
                 let ty = cx.our_ty(pty)?;
-                LV::Val(cx.f.push(ty, Op::Input { input: Input::VertexAttr { location: loc }, comp: 0 }))
+                LV::Val(cx.f.push(
+                    ty,
+                    Op::Input {
+                        input: Input::VertexAttr { location: loc },
+                        comp: 0,
+                    },
+                ))
             }
             ParamRole::FragmentInput(v) => {
                 // LOWERED: a half varying is iterated and computed as f32 (see `our_ty`). The vertex side writes f32
@@ -491,13 +575,27 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                 let ty = cx.our_ty(pty)?;
                 let flat = matches!(v.interpolation, Interpolation::Flat) || ty.s != Scalar::F32;
                 let mut persp = true;
-                if let Interpolation::Smooth { sampling, perspective } = v.interpolation {
+                if let Interpolation::Smooth {
+                    sampling,
+                    perspective,
+                } = v.interpolation
+                {
                     if !matches!(sampling, metal2vulkan_air::abi::Sampling::Center) {
                         return Err(unsup(format!("varying sampling {sampling:?}")));
                     }
                     persp = perspective;
                 }
-                LV::Val(cx.f.push(ty, Op::Input { input: Input::Varying { key: key(&v.key.0), flat, persp: persp || flat }, comp: 0 }))
+                LV::Val(cx.f.push(
+                    ty,
+                    Op::Input {
+                        input: Input::Varying {
+                            key: key(&v.key.0),
+                            flat,
+                            persp: persp || flat,
+                        },
+                        comp: 0,
+                    },
+                ))
             }
             ParamRole::Builtin(b) => {
                 let name = match b {
@@ -511,21 +609,34 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     continue;
                 }
                 let ty = cx.our_ty(pty)?;
-                LV::Val(cx.f.push(ty, Op::Input { input: Input::Builtin(name.into()), comp: 0 }))
+                LV::Val(cx.f.push(
+                    ty,
+                    Op::Input {
+                        input: Input::Builtin(name.into()),
+                        comp: 0,
+                    },
+                ))
             }
             ParamRole::Buffer(b) => {
                 let binding = match b.location.index {
                     metal2vulkan_air::abi::AbiInt::Const(k) => k,
                     _ => return Err(unsup("buffer index from a function constant")),
                 };
-                LV::Ptr { binding, off: 0, dyn_off: None }
+                LV::Ptr {
+                    binding,
+                    off: 0,
+                    dyn_off: None,
+                }
             }
             // handles: every use (sample, read, query) is refused below by its form (TEXTURE-NOTES 13 not in selection yet)
             ParamRole::Texture(_) => LV::Tex(pb.param),
             ParamRole::Sampler { .. } => LV::Smp(pb.param),
             other => {
                 let s = format!("{other:?}");
-                return Err(unsup(format!("parameter role {}", s.split(['(', ' ', '{']).next().unwrap_or(&s))));
+                return Err(unsup(format!(
+                    "parameter role {}",
+                    s.split(['(', ' ', '{']).next().unwrap_or(&s)
+                )));
             }
         };
         if cx.is_half(pty) {
@@ -541,7 +652,11 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         let o = match &ob.role {
             OutputRole::Position { .. } => Output::Position,
             OutputRole::VertexOutput(k) => Output::Varying { key: key(&k.0) },
-            OutputRole::RenderTarget { attachment, index: 0, .. } => match attachment {
+            OutputRole::RenderTarget {
+                attachment,
+                index: 0,
+                ..
+            } => match attachment {
                 metal2vulkan_air::abi::AbiInt::Const(k) => Output::Color { target: *k },
                 _ => return Err(unsup("render target index from a function constant")),
             },
@@ -551,391 +666,623 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
     }
 
     let nblocks = body.blocks.iter().count();
-    let mut cur = body.blocks.iter().next().map(|(id, _)| id).ok_or_else(|| Error::Invalid("no blocks".into()))?;
+    let mut cur = body
+        .blocks
+        .iter()
+        .next()
+        .map(|(id, _)| id)
+        .ok_or_else(|| Error::Invalid("no blocks".into()))?;
     let mut pred = None;
     let mut seen = std::collections::HashSet::new();
     'walk: loop {
         if !seen.insert(cur) {
-            return Err(unsup(format!("control flow: a loop ({nblocks} basic blocks)")));
+            return Err(unsup(format!(
+                "control flow: a loop ({nblocks} basic blocks)"
+            )));
         }
-        let blk = body.blocks.get(cur).ok_or_else(|| Error::Invalid("branch to a missing block".into()))?;
+        let blk = body
+            .blocks
+            .get(cur)
+            .ok_or_else(|| Error::Invalid("branch to a missing block".into()))?;
         let (bs, be) = (blk.start, blk.end);
-    for (id, inst) in body.insts.iter().filter(|(id, _)| *id >= bs && *id < be) {
-        let text = || metal2vulkan_air::ir::print::print_inst(m, id, inst);
-        cx.vtys.insert(Value::Inst(id), inst.ty);
-        let branch = |cx: &mut Cx, c: Value| -> Result<Option<u32>, Error> {
-            let v = cx.val(c)?;
-            let g = crate::passes::fold(&cx.f);
-            Ok(match &g.insts[v as usize].op {
-                Op::Const(k) => k[0],
-                _ => None,
-            })
-        };
-        match &inst.kind {
-            InstKind::Br { dest, .. } => {
-                pred = Some(cur);
-                cur = *dest;
-                continue 'walk;
-            }
-            InstKind::CondBr { c, t, f, .. } => {
-                let Some(k) = branch(&mut cx, *c)? else {
-                    let v = cx.val(*c)?;
-                    let msg = if cx.depends_on_undef(v) { "control flow: a branch on a value refused above".to_string() } else { format!("control flow: a branch on a computed condition ({nblocks} basic blocks)") };
-                    if let Some(col) = collect.as_mut() { col.push(msg); return Ok(cx.f); }
-                    return Err(unsup(msg));
-                };
-                pred = Some(cur);
-                cur = if k & 1 == 1 { *t } else { *f };
-                continue 'walk;
-            }
-            InstKind::Switch { v, default, cases, .. } => {
-                let Some(k) = branch(&mut cx, *v)? else {
-                    let x = cx.val(*v)?;
-                    let msg = if cx.depends_on_undef(x) { "control flow: a branch on a value refused above".to_string() } else { format!("control flow: a switch on a computed value ({nblocks} basic blocks)") };
-                    if let Some(col) = collect.as_mut() { col.push(msg); return Ok(cx.f); }
-                    return Err(unsup(msg));
-                };
-                pred = Some(cur);
-                cur = cases.iter().find(|(x, _)| *x as u32 == k).map_or(*default, |(_, b)| *b);
-                continue 'walk;
-            }
-            InstKind::Unreachable => return Err(unsup("control flow: `unreachable` on the path taken")),
-            _ => {}
-        }
-        let r = (|| -> Result<Option<LV>, Error> {
-            Ok(Some(match &inst.kind {
-                InstKind::BinOp { op: ABin::FRem, .. } => return Err(unsup("frem")),
-                InstKind::BinOp { op, a, b, .. } => {
-                    let ty = cx.our_ty(inst.ty)?;
-                    let (a, b) = (cx.val(*a)?, cx.val(*b)?);
-                    LV::Val(cx.f.push(ty, Op::Bin(bin(*op), a, b)))
+        for (id, inst) in body.insts.iter().filter(|(id, _)| *id >= bs && *id < be) {
+            let text = || metal2vulkan_air::ir::print::print_inst(m, id, inst);
+            cx.vtys.insert(Value::Inst(id), inst.ty);
+            let branch = |cx: &mut Cx, c: Value| -> Result<Option<u32>, Error> {
+                let v = cx.val(c)?;
+                let g = crate::passes::fold(&cx.f);
+                Ok(match &g.insts[v as usize].op {
+                    Op::Const(k) => k[0],
+                    _ => None,
+                })
+            };
+            match &inst.kind {
+                InstKind::Br { dest, .. } => {
+                    pred = Some(cur);
+                    cur = *dest;
+                    continue 'walk;
                 }
-                InstKind::FNeg { v, .. } => {
-                    let ty = cx.our_ty(inst.ty)?;
-                    let v = cx.val(*v)?;
-                    LV::Val(cx.f.push(ty, Op::FNeg(v)))
-                }
-                InstKind::Cast { op: ACast::SExt | ACast::ZExt, v } if cx.ty(inst.ty) == &Type::Int(64) => {
-                    let v = cx.val(*v)?;
-                    if cx.f.ty(v) != Ty::scalar(Scalar::I32) {
-                        return Err(unsup("64-bit integer type"));
-                    }
-                    LV::Wide(v)
-                }
-                InstKind::Cast { op, v } => {
-                    let ty = cx.our_ty(inst.ty)?;
-                    let v = cx.val(*v)?;
-                    let from = cx.f.ty(v).s;
-                    let c = match (op, from, ty.s) {
-                        (ACast::ZExt, Scalar::Bool, Scalar::I32) => CastOp::ZExtBool,
-                        (ACast::SExt, Scalar::Bool, Scalar::I32) => CastOp::SExtBool,
-                        (ACast::Trunc, Scalar::I32, Scalar::Bool) => CastOp::TruncBool,
-                        (ACast::SIToFP, Scalar::I32, Scalar::F32) => CastOp::SIToF,
-                        (ACast::UIToFP, Scalar::I32, Scalar::F32) => CastOp::UIToF,
-                        (ACast::FPToSI, Scalar::F32, Scalar::I32) => CastOp::FToSI,
-                        (ACast::FPToUI, Scalar::F32, Scalar::I32) => CastOp::FToUI,
-                        (ACast::Bitcast, Scalar::I32, Scalar::F32) | (ACast::Bitcast, Scalar::F32, Scalar::I32) => CastOp::Bitcast,
-                        (ACast::Bitcast, a, b) if a == b => return Ok(Some(LV::Val(v))),
-                        // LOWERED: half <-> float is the identity, half being computed as f32 (see `our_ty`); double
-                        // is refused by `our_ty`, so an fpext/fptrunc between two f32 values is a half conversion
-                        (ACast::FPExt | ACast::FPTrunc, Scalar::F32, Scalar::F32) => return Ok(Some(LV::Val(v))),
-                        _ => return Err(unsup(format!("cast {} from {from:?} to {:?}", op.mnemonic(), ty.s))),
-                    };
-                    LV::Val(cx.f.push(ty, Op::Cast(c, v)))
-                }
-                InstKind::ICmp { pred, a, b } => {
-                    let ty = cx.our_ty(inst.ty)?;
-                    let (a, b) = (cx.val(*a)?, cx.val(*b)?);
-                    LV::Val(cx.f.push(ty, Op::Cmp(icmp(*pred), a, b)))
-                }
-                InstKind::FCmp { pred, a, b, .. } => {
-                    let ty = cx.our_ty(inst.ty)?;
-                    let p = fcmp(*pred).ok_or_else(|| unsup(format!("fcmp {}", pred.mnemonic())))?;
-                    let (a, b) = (cx.val(*a)?, cx.val(*b)?);
-                    LV::Val(cx.f.push(ty, Op::Cmp(p, a, b)))
-                }
-                InstKind::Select { c, t, f, .. } => {
-                    let ty = cx.our_ty(inst.ty)?;
-                    let (c, t, f) = (cx.val(*c)?, cx.val(*t)?, cx.val(*f)?);
-                    if cx.f.ty(c).lanes != 1 && cx.f.ty(c).lanes != ty.lanes {
-                        return Err(Error::Invalid("select lanes".into()));
-                    }
-                    LV::Val(cx.f.push(ty, Op::Select(c, t, f)))
-                }
-                InstKind::ExtractElement { vec, idx } => {
-                    let ty = cx.our_ty(inst.ty)?;
-                    let k = const_index(m, *idx).ok_or_else(|| unsup("extractelement with a dynamic lane"))?;
-                    let v = cx.val(*vec)?;
-                    LV::Val(cx.f.push(ty, Op::Extract(v, k)))
-                }
-                InstKind::InsertElement { vec, elt, idx } => {
-                    let ty = cx.our_ty(inst.ty)?;
-                    let k = const_index(m, *idx).ok_or_else(|| unsup("insertelement with a dynamic lane"))?;
-                    let (v, x) = (cx.val(*vec)?, cx.val(*elt)?);
-                    LV::Val(cx.f.push(ty, Op::Insert(v, x, k)))
-                }
-                InstKind::ShuffleVector { a, b, mask } => {
-                    let ty = cx.our_ty(inst.ty)?;
-                    let (a, b) = (cx.val(*a)?, cx.val(*b)?);
-                    let mask = mask.iter().map(|x| x.map(|k| k as u8)).collect();
-                    LV::Val(cx.f.push(ty, Op::Shuffle(a, b, mask)))
-                }
-                InstKind::InsertValue { agg, val, indices } => {
-                    // any depth: members along the path are created (undef) as the types say
-                    fn put(cx: &Cx, a: &mut Vec<Option<LV>>, t: TypeId, idx: &[u32], v: LV) -> Result<(), Error> {
-                        let (n, tys) = cx.agg_len(t).ok_or_else(|| unsup("insertvalue into a non-aggregate"))?;
-                        if a.len() < n {
-                            a.resize(n, None);
-                        }
-                        let k = idx[0] as usize;
-                        if k >= n {
-                            return Err(Error::Invalid("insertvalue index".into()));
-                        }
-                        if idx.len() == 1 {
-                            a[k] = Some(v);
-                            return Ok(());
-                        }
-                        let mut inner = match a[k].take() {
-                            Some(LV::Agg(x)) => x,
-                            None => vec![],
-                            Some(other) => return Err(unsup(format!("insertvalue into member {other:?}"))),
+                InstKind::CondBr { c, t, f, .. } => {
+                    let Some(k) = branch(&mut cx, *c)? else {
+                        let v = cx.val(*c)?;
+                        let msg = if cx.depends_on_undef(v) {
+                            "control flow: a branch on a value refused above".to_string()
+                        } else {
+                            format!("control flow: a branch on a computed condition ({nblocks} basic blocks)")
                         };
-                        put(cx, &mut inner, tys[k], &idx[1..], v)?;
-                        a[k] = Some(LV::Agg(inner));
-                        Ok(())
-                    }
-                    let mut a = match cx.lv(*agg)? {
-                        LV::Agg(a) => a,
-                        other => return Err(unsup(format!("insertvalue into {other:?}"))),
-                    };
-                    let v = cx.lv(*val)?;
-                    put(&cx, &mut a, inst.ty, indices, v)?;
-                    LV::Agg(a)
-                }
-                InstKind::ExtractValue { agg, indices } => {
-                    let mut cur = cx.lv(*agg)?;
-                    for &k in indices.iter() {
-                        cur = match cur {
-                            LV::Agg(a) => a.get(k as usize).cloned().flatten().ok_or_else(|| unsup("extractvalue of an undef member"))?,
-                            other => return Err(unsup(format!("extractvalue from {other:?}"))),
-                        };
-                    }
-                    cur
-                }
-                InstKind::Alloca { ty, count, .. } => {
-                    if !matches!(count, Value::Const(_)) {
-                        return Err(unsup("alloca of a computed size"));
-                    }
-                    let _ = ty;
-                    cx.nalloca += 1;
-                    LV::Ptr { binding: LOCAL + cx.nalloca, off: 0, dyn_off: None }
-                }
-                InstKind::Gep { src_ty, base, indices, .. } => {
-                    let LV::Ptr { binding, mut off, mut dyn_off } = cx.lv(*base)? else {
-                        return Err(unsup("getelementptr on a pointer that is not a buffer parameter"));
-                    };
-                    let mut t = *src_ty;
-                    for (n, idx) in indices.iter().enumerate() {
-                        if n == 0 {
-                            let (s, _) = cx.size_align(t)?;
-                            dyn_off = cx.add_index(dyn_off, &mut off, *idx, s)?;
-                            continue;
+                        if let Some(col) = collect.as_mut() {
+                            col.push(msg);
+                            return Ok(cx.f);
                         }
-                        match cx.ty(t).clone() {
-                            Type::Struct { fields, packed, .. } => {
-                                let k = const_index(m, *idx).ok_or_else(|| Error::Invalid("struct index".into()))? as usize;
-                                off += cx.field_offset(&fields, packed, k)?;
-                                t = fields[k];
+                        return Err(unsup(msg));
+                    };
+                    pred = Some(cur);
+                    cur = if k & 1 == 1 { *t } else { *f };
+                    continue 'walk;
+                }
+                InstKind::Switch {
+                    v, default, cases, ..
+                } => {
+                    let Some(k) = branch(&mut cx, *v)? else {
+                        let x = cx.val(*v)?;
+                        let msg = if cx.depends_on_undef(x) {
+                            "control flow: a branch on a value refused above".to_string()
+                        } else {
+                            format!("control flow: a switch on a computed value ({nblocks} basic blocks)")
+                        };
+                        if let Some(col) = collect.as_mut() {
+                            col.push(msg);
+                            return Ok(cx.f);
+                        }
+                        return Err(unsup(msg));
+                    };
+                    pred = Some(cur);
+                    cur = cases
+                        .iter()
+                        .find(|(x, _)| *x as u32 == k)
+                        .map_or(*default, |(_, b)| *b);
+                    continue 'walk;
+                }
+                InstKind::Unreachable => {
+                    return Err(unsup("control flow: `unreachable` on the path taken"))
+                }
+                _ => {}
+            }
+            let r = (|| -> Result<Option<LV>, Error> {
+                Ok(Some(match &inst.kind {
+                    InstKind::BinOp { op: ABin::FRem, .. } => return Err(unsup("frem")),
+                    InstKind::BinOp { op, a, b, .. } => {
+                        let ty = cx.our_ty(inst.ty)?;
+                        let (a, b) = (cx.val(*a)?, cx.val(*b)?);
+                        LV::Val(cx.f.push(ty, Op::Bin(bin(*op), a, b)))
+                    }
+                    InstKind::FNeg { v, .. } => {
+                        let ty = cx.our_ty(inst.ty)?;
+                        let v = cx.val(*v)?;
+                        LV::Val(cx.f.push(ty, Op::FNeg(v)))
+                    }
+                    InstKind::Cast {
+                        op: ACast::SExt | ACast::ZExt,
+                        v,
+                    } if cx.ty(inst.ty) == &Type::Int(64) => {
+                        let v = cx.val(*v)?;
+                        if cx.f.ty(v) != Ty::scalar(Scalar::I32) {
+                            return Err(unsup("64-bit integer type"));
+                        }
+                        LV::Wide(v)
+                    }
+                    InstKind::Cast { op, v } => {
+                        let ty = cx.our_ty(inst.ty)?;
+                        let v = cx.val(*v)?;
+                        let from = cx.f.ty(v).s;
+                        let c = match (op, from, ty.s) {
+                            (ACast::ZExt, Scalar::Bool, Scalar::I32) => CastOp::ZExtBool,
+                            (ACast::SExt, Scalar::Bool, Scalar::I32) => CastOp::SExtBool,
+                            (ACast::Trunc, Scalar::I32, Scalar::Bool) => CastOp::TruncBool,
+                            (ACast::SIToFP, Scalar::I32, Scalar::F32) => CastOp::SIToF,
+                            (ACast::UIToFP, Scalar::I32, Scalar::F32) => CastOp::UIToF,
+                            (ACast::FPToSI, Scalar::F32, Scalar::I32) => CastOp::FToSI,
+                            (ACast::FPToUI, Scalar::F32, Scalar::I32) => CastOp::FToUI,
+                            (ACast::Bitcast, Scalar::I32, Scalar::F32)
+                            | (ACast::Bitcast, Scalar::F32, Scalar::I32) => CastOp::Bitcast,
+                            (ACast::Bitcast, a, b) if a == b => return Ok(Some(LV::Val(v))),
+                            // LOWERED: half <-> float is the identity, half being computed as f32 (see `our_ty`); double
+                            // is refused by `our_ty`, so an fpext/fptrunc between two f32 values is a half conversion
+                            (ACast::FPExt | ACast::FPTrunc, Scalar::F32, Scalar::F32) => {
+                                return Ok(Some(LV::Val(v)))
                             }
-                            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-                                let (s, _) = cx.size_align(elem)?;
+                            _ => {
+                                return Err(unsup(format!(
+                                    "cast {} from {from:?} to {:?}",
+                                    op.mnemonic(),
+                                    ty.s
+                                )))
+                            }
+                        };
+                        LV::Val(cx.f.push(ty, Op::Cast(c, v)))
+                    }
+                    InstKind::ICmp { pred, a, b } => {
+                        let ty = cx.our_ty(inst.ty)?;
+                        let (a, b) = (cx.val(*a)?, cx.val(*b)?);
+                        LV::Val(cx.f.push(ty, Op::Cmp(icmp(*pred), a, b)))
+                    }
+                    InstKind::FCmp { pred, a, b, .. } => {
+                        let ty = cx.our_ty(inst.ty)?;
+                        let p = fcmp(*pred)
+                            .ok_or_else(|| unsup(format!("fcmp {}", pred.mnemonic())))?;
+                        let (a, b) = (cx.val(*a)?, cx.val(*b)?);
+                        LV::Val(cx.f.push(ty, Op::Cmp(p, a, b)))
+                    }
+                    InstKind::Select { c, t, f, .. } => {
+                        let ty = cx.our_ty(inst.ty)?;
+                        let (c, t, f) = (cx.val(*c)?, cx.val(*t)?, cx.val(*f)?);
+                        if cx.f.ty(c).lanes != 1 && cx.f.ty(c).lanes != ty.lanes {
+                            return Err(Error::Invalid("select lanes".into()));
+                        }
+                        LV::Val(cx.f.push(ty, Op::Select(c, t, f)))
+                    }
+                    InstKind::ExtractElement { vec, idx } => {
+                        let ty = cx.our_ty(inst.ty)?;
+                        let k = const_index(m, *idx)
+                            .ok_or_else(|| unsup("extractelement with a dynamic lane"))?;
+                        let v = cx.val(*vec)?;
+                        LV::Val(cx.f.push(ty, Op::Extract(v, k)))
+                    }
+                    InstKind::InsertElement { vec, elt, idx } => {
+                        let ty = cx.our_ty(inst.ty)?;
+                        let k = const_index(m, *idx)
+                            .ok_or_else(|| unsup("insertelement with a dynamic lane"))?;
+                        let (v, x) = (cx.val(*vec)?, cx.val(*elt)?);
+                        LV::Val(cx.f.push(ty, Op::Insert(v, x, k)))
+                    }
+                    InstKind::ShuffleVector { a, b, mask } => {
+                        let ty = cx.our_ty(inst.ty)?;
+                        let (a, b) = (cx.val(*a)?, cx.val(*b)?);
+                        let mask = mask.iter().map(|x| x.map(|k| k as u8)).collect();
+                        LV::Val(cx.f.push(ty, Op::Shuffle(a, b, mask)))
+                    }
+                    InstKind::InsertValue { agg, val, indices } => {
+                        // any depth: members along the path are created (undef) as the types say
+                        fn put(
+                            cx: &Cx,
+                            a: &mut Vec<Option<LV>>,
+                            t: TypeId,
+                            idx: &[u32],
+                            v: LV,
+                        ) -> Result<(), Error> {
+                            let (n, tys) = cx
+                                .agg_len(t)
+                                .ok_or_else(|| unsup("insertvalue into a non-aggregate"))?;
+                            if a.len() < n {
+                                a.resize(n, None);
+                            }
+                            let k = idx[0] as usize;
+                            if k >= n {
+                                return Err(Error::Invalid("insertvalue index".into()));
+                            }
+                            if idx.len() == 1 {
+                                a[k] = Some(v);
+                                return Ok(());
+                            }
+                            let mut inner = match a[k].take() {
+                                Some(LV::Agg(x)) => x,
+                                None => vec![],
+                                Some(other) => {
+                                    return Err(unsup(format!("insertvalue into member {other:?}")))
+                                }
+                            };
+                            put(cx, &mut inner, tys[k], &idx[1..], v)?;
+                            a[k] = Some(LV::Agg(inner));
+                            Ok(())
+                        }
+                        let mut a = match cx.lv(*agg)? {
+                            LV::Agg(a) => a,
+                            other => return Err(unsup(format!("insertvalue into {other:?}"))),
+                        };
+                        let v = cx.lv(*val)?;
+                        put(&cx, &mut a, inst.ty, indices, v)?;
+                        LV::Agg(a)
+                    }
+                    InstKind::ExtractValue { agg, indices } => {
+                        let mut cur = cx.lv(*agg)?;
+                        for &k in indices.iter() {
+                            cur = match cur {
+                                LV::Agg(a) => a
+                                    .get(k as usize)
+                                    .cloned()
+                                    .flatten()
+                                    .ok_or_else(|| unsup("extractvalue of an undef member"))?,
+                                other => return Err(unsup(format!("extractvalue from {other:?}"))),
+                            };
+                        }
+                        cur
+                    }
+                    InstKind::Alloca { ty, count, .. } => {
+                        if !matches!(count, Value::Const(_)) {
+                            return Err(unsup("alloca of a computed size"));
+                        }
+                        let _ = ty;
+                        cx.nalloca += 1;
+                        LV::Ptr {
+                            binding: LOCAL + cx.nalloca,
+                            off: 0,
+                            dyn_off: None,
+                        }
+                    }
+                    InstKind::Gep {
+                        src_ty,
+                        base,
+                        indices,
+                        ..
+                    } => {
+                        let LV::Ptr {
+                            binding,
+                            mut off,
+                            mut dyn_off,
+                        } = cx.lv(*base)?
+                        else {
+                            return Err(unsup(
+                                "getelementptr on a pointer that is not a buffer parameter",
+                            ));
+                        };
+                        let mut t = *src_ty;
+                        for (n, idx) in indices.iter().enumerate() {
+                            if n == 0 {
+                                let (s, _) = cx.size_align(t)?;
                                 dyn_off = cx.add_index(dyn_off, &mut off, *idx, s)?;
-                                t = elem;
+                                continue;
                             }
-                            other => return Err(unsup(format!("getelementptr into {other:?}"))),
+                            match cx.ty(t).clone() {
+                                Type::Struct { fields, packed, .. } => {
+                                    let k = const_index(m, *idx)
+                                        .ok_or_else(|| Error::Invalid("struct index".into()))?
+                                        as usize;
+                                    off += cx.field_offset(&fields, packed, k)?;
+                                    t = fields[k];
+                                }
+                                Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                                    let (s, _) = cx.size_align(elem)?;
+                                    dyn_off = cx.add_index(dyn_off, &mut off, *idx, s)?;
+                                    t = elem;
+                                }
+                                other => {
+                                    return Err(unsup(format!("getelementptr into {other:?}")))
+                                }
+                            }
+                        }
+                        LV::Ptr {
+                            binding,
+                            off,
+                            dyn_off,
                         }
                     }
-                    LV::Ptr { binding, off, dyn_off }
-                }
-                InstKind::Load { ptr, volatile: false, atomic: None, .. } => {
-                    let LV::Ptr { binding, off, dyn_off } = cx.lv(*ptr)? else {
-                        return Err(unsup("load from a pointer that is not a buffer parameter"));
-                    };
-                    if binding >= LOCAL {
-                        if dyn_off.is_some() {
-                            return Err(unsup("private memory at a computed index"));
-                        }
-                        return Ok(Some(cx.local_load(binding, off, inst.ty)?));
-                    }
-                    let ty = cx.our_ty(inst.ty)?;
-                    if cx.is_half(inst.ty) {
-                        // 16-bit storage in the IR; every selector refuses it until its words are measured
-                        let o = cx.offset_value(off, dyn_off);
-                        return Ok(Some(LV::Val(cx.f.push(ty, Op::LoadHalf { binding, offset: o }))));
-                    }
-                    if ty.s == Scalar::Bool {
-                        return Err(unsup("load of a bool"));
-                    }
-                    let o = cx.offset_value(off, dyn_off);
-                    LV::Val(cx.f.push(ty, Op::LoadBuf { binding, offset: o }))
-                }
-                InstKind::Store { val, ptr, volatile: false, atomic: None, .. } => {
-                    let LV::Ptr { binding, off, dyn_off } = cx.lv(*ptr)? else {
-                        return Err(unsup("store to a pointer that is not a buffer parameter"));
-                    };
-                    if binding >= LOCAL {
-                        if dyn_off.is_some() {
-                            return Err(unsup("private memory at a computed index"));
-                        }
-                        let t = match val {
-                            Value::Const(c) => cx.m.consts().get(*c).expect("verified").ty,
-                            v => cx.value_ty(*v)?,
+                    InstKind::Load {
+                        ptr,
+                        volatile: false,
+                        atomic: None,
+                        ..
+                    } => {
+                        let LV::Ptr {
+                            binding,
+                            off,
+                            dyn_off,
+                        } = cx.lv(*ptr)?
+                        else {
+                            return Err(unsup(
+                                "load from a pointer that is not a buffer parameter",
+                            ));
                         };
-                        let x = cx.lv(*val)?;
-                        cx.local_store(binding, off, x, t)?;
+                        if binding >= LOCAL {
+                            if dyn_off.is_some() {
+                                return Err(unsup("private memory at a computed index"));
+                            }
+                            return Ok(Some(cx.local_load(binding, off, inst.ty)?));
+                        }
+                        let ty = cx.our_ty(inst.ty)?;
+                        if cx.is_half(inst.ty) {
+                            // 16-bit storage in the IR; every selector refuses it until its words are measured
+                            let o = cx.offset_value(off, dyn_off);
+                            return Ok(Some(LV::Val(
+                                cx.f.push(ty, Op::LoadHalf { binding, offset: o }),
+                            )));
+                        }
+                        if ty.s == Scalar::Bool {
+                            return Err(unsup("load of a bool"));
+                        }
+                        let o = cx.offset_value(off, dyn_off);
+                        LV::Val(cx.f.push(ty, Op::LoadBuf { binding, offset: o }))
+                    }
+                    InstKind::Store {
+                        val,
+                        ptr,
+                        volatile: false,
+                        atomic: None,
+                        ..
+                    } => {
+                        let LV::Ptr {
+                            binding,
+                            off,
+                            dyn_off,
+                        } = cx.lv(*ptr)?
+                        else {
+                            return Err(unsup("store to a pointer that is not a buffer parameter"));
+                        };
+                        if binding >= LOCAL {
+                            if dyn_off.is_some() {
+                                return Err(unsup("private memory at a computed index"));
+                            }
+                            let t = match val {
+                                Value::Const(c) => cx.m.consts().get(*c).expect("verified").ty,
+                                v => cx.value_ty(*v)?,
+                            };
+                            let x = cx.lv(*val)?;
+                            cx.local_store(binding, off, x, t)?;
+                            return Ok(None);
+                        }
+                        let half = match val {
+                            Value::Const(c) => {
+                                cx.is_half(cx.m.consts().get(*c).expect("verified").ty)
+                            }
+                            v => cx.half_vals.contains(v),
+                        };
+                        if half {
+                            return Err(unsup(
+                                "store of half to a buffer: 16-bit memory is not decoded",
+                            ));
+                        }
+                        let v = cx.val(*val)?;
+                        if cx.f.ty(v).s == Scalar::Bool {
+                            return Err(unsup("store of a bool"));
+                        }
+                        let o = cx.offset_value(off, dyn_off);
+                        cx.f.push(
+                            Ty::NONE,
+                            Op::StoreBuf {
+                                binding,
+                                offset: o,
+                                val: v,
+                            },
+                        );
                         return Ok(None);
                     }
-                    let half = match val {
-                        Value::Const(c) => cx.is_half(cx.m.consts().get(*c).expect("verified").ty),
-                        v => cx.half_vals.contains(v),
-                    };
-                    if half {
-                        return Err(unsup("store of half to a buffer: 16-bit memory is not decoded"));
+                    InstKind::Ret(None) => return Ok(None),
+                    InstKind::Phi { incoming, .. } => {
+                        let v = incoming
+                            .iter()
+                            .find(|(_, b)| Some(*b) == pred)
+                            .ok_or_else(|| {
+                                unsup("phi without an incoming value for the edge taken")
+                            })?
+                            .0;
+                        cx.lv(v)?
                     }
-                    let v = cx.val(*val)?;
-                    if cx.f.ty(v).s == Scalar::Bool {
-                        return Err(unsup("store of a bool"));
-                    }
-                    let o = cx.offset_value(off, dyn_off);
-                    cx.f.push(Ty::NONE, Op::StoreBuf { binding, offset: o, val: v });
-                    return Ok(None);
-                }
-                InstKind::Ret(None) => return Ok(None),
-                InstKind::Phi { incoming, .. } => {
-                    let v = incoming.iter().find(|(_, b)| Some(*b) == pred).ok_or_else(|| unsup("phi without an incoming value for the edge taken"))?.0;
-                    cx.lv(v)?
-                }
-                InstKind::Ret(Some(v)) => {
-                    let parts: Vec<(u32, Option<LV>)> = match cx.lv(*v)? {
-                        LV::Agg(a) => a.into_iter().enumerate().map(|(i, x)| (i as u32, x)).collect(),
-                        x => vec![(0, Some(x))],
-                    };
-                    for (field, x) in parts {
-                        let Some(o) = outs.get(&field).cloned() else { continue };
-                        let Some(LV::Val(x)) = x else {
-                            return Err(unsup(format!("output field {field} is undef or not a plain value")));
+                    InstKind::Ret(Some(v)) => {
+                        let parts: Vec<(u32, Option<LV>)> = match cx.lv(*v)? {
+                            LV::Agg(a) => a
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, x)| (i as u32, x))
+                                .collect(),
+                            x => vec![(0, Some(x))],
                         };
-                        cx.f.push(Ty::NONE, Op::Output { output: o, comp: 0, val: x });
-                    }
-                    return Ok(None);
-                }
-                InstKind::Call(c) if matches!(c.callee, Callee::Air { op: AirIntrinsic::Texture(_), .. }) => {
-                    let Callee::Air { op: AirIntrinsic::Texture(t), .. } = &c.callee else { unreachable!() };
-                    use metal2vulkan_air::intrinsics::{TexOp, TexRole};
-                    if matches!(t.op, TexOp::GetNull) {
-                        return Ok(Some(LV::Tex(u32::MAX)));
-                    }
-                    if matches!(t.op, TexOp::IsNull) {
-                        // a null handle folds; a bound texture's nullness is the pipeline's binding, not the shader's
-                        if let Some(LV::Tex(u32::MAX)) = c.args.first().map(|a| cx.lv(*a)).transpose()? {
-                            return Ok(Some(LV::Val(cx.f.push(Ty::scalar(Scalar::Bool), Op::Const(vec![Some(1)])))));
+                        for (field, x) in parts {
+                            let Some(o) = outs.get(&field).cloned() else {
+                                continue;
+                            };
+                            let Some(LV::Val(x)) = x else {
+                                return Err(unsup(format!(
+                                    "output field {field} is undef or not a plain value"
+                                )));
+                            };
+                            cx.f.push(
+                                Ty::NONE,
+                                Op::Output {
+                                    output: o,
+                                    comp: 0,
+                                    val: x,
+                                },
+                            );
                         }
-                        return Err(unsup("texture form: is_null_texture of a bound texture (needs the pipeline's bindings)"));
+                        return Ok(None);
                     }
-                    let lay = t.layout();
-                    let arg = |r: TexRole| lay.index(r).and_then(|i| c.args.get(i).copied());
-                    let coord = match arg(TexRole::Coord) {
-                        Some(v) => match cx.lv(v) {
-                            Ok(LV::Val(x)) if cx.from_varying(x) => "coord from a varying",
-                            _ => "computed coord",
-                        },
-                        None => "no coord",
-                    };
-                    let lod = match (&t.op, arg(TexRole::LodValue)) {
-                        (TexOp::Sample { lod: metal2vulkan_air::intrinsics::LodMode::Level, .. }, _) => "level",
-                        (TexOp::Sample { .. }, Some(Value::Const(k))) if matches!(cx.m.consts().get(k).map(|c| &c.value), Some(Const::Float(_)) | Some(Const::Null)) => "bias const",
-                        (TexOp::Sample { .. }, _) => "bias",
-                        _ => "-",
-                    };
-                    let op = match &t.op {
-                        TexOp::Sample { compare, offset, .. } => format!("sample{}{}", if *compare { " compare" } else { "" }, if *offset { " offset" } else { "" }),
-                        TexOp::SampleGrad { .. } => "sample grad".into(),
-                        TexOp::Gather { .. } => "gather".into(),
-                        TexOp::Read => "read".into(),
-                        TexOp::Write => "write".into(),
-                        TexOp::Query(_) => "query".into(),
-                        other => format!("{other:?}").split([' ', '{', '(']).next().unwrap_or("?").to_lowercase(),
-                    };
-                    let im = t.image;
-                    return Err(unsup(format!(
+                    InstKind::Call(c)
+                        if matches!(
+                            c.callee,
+                            Callee::Air {
+                                op: AirIntrinsic::Texture(_),
+                                ..
+                            }
+                        ) =>
+                    {
+                        let Callee::Air {
+                            op: AirIntrinsic::Texture(t),
+                            ..
+                        } = &c.callee
+                        else {
+                            unreachable!()
+                        };
+                        use metal2vulkan_air::intrinsics::{TexOp, TexRole};
+                        if matches!(t.op, TexOp::GetNull) {
+                            return Ok(Some(LV::Tex(u32::MAX)));
+                        }
+                        if matches!(t.op, TexOp::IsNull) {
+                            // a null handle folds; a bound texture's nullness is the pipeline's binding, not the shader's
+                            if let Some(LV::Tex(u32::MAX)) =
+                                c.args.first().map(|a| cx.lv(*a)).transpose()?
+                            {
+                                return Ok(Some(LV::Val(
+                                    cx.f.push(Ty::scalar(Scalar::Bool), Op::Const(vec![Some(1)])),
+                                )));
+                            }
+                            return Err(unsup("texture form: is_null_texture of a bound texture (needs the pipeline's bindings)"));
+                        }
+                        let lay = t.layout();
+                        let arg = |r: TexRole| lay.index(r).and_then(|i| c.args.get(i).copied());
+                        let coord = match arg(TexRole::Coord) {
+                            Some(v) => match cx.lv(v) {
+                                Ok(LV::Val(x)) if cx.from_varying(x) => "coord from a varying",
+                                _ => "computed coord",
+                            },
+                            None => "no coord",
+                        };
+                        let lod = match (&t.op, arg(TexRole::LodValue)) {
+                            (
+                                TexOp::Sample {
+                                    lod: metal2vulkan_air::intrinsics::LodMode::Level,
+                                    ..
+                                },
+                                _,
+                            ) => "level",
+                            (TexOp::Sample { .. }, Some(Value::Const(k)))
+                                if matches!(
+                                    cx.m.consts().get(k).map(|c| &c.value),
+                                    Some(Const::Float(_)) | Some(Const::Null)
+                                ) =>
+                            {
+                                "bias const"
+                            }
+                            (TexOp::Sample { .. }, _) => "bias",
+                            _ => "-",
+                        };
+                        let op = match &t.op {
+                            TexOp::Sample {
+                                compare, offset, ..
+                            } => format!(
+                                "sample{}{}",
+                                if *compare { " compare" } else { "" },
+                                if *offset { " offset" } else { "" }
+                            ),
+                            TexOp::SampleGrad { .. } => "sample grad".into(),
+                            TexOp::Gather { .. } => "gather".into(),
+                            TexOp::Read => "read".into(),
+                            TexOp::Write => "write".into(),
+                            TexOp::Query(_) => "query".into(),
+                            other => format!("{other:?}")
+                                .split([' ', '{', '('])
+                                .next()
+                                .unwrap_or("?")
+                                .to_lowercase(),
+                        };
+                        let im = t.image;
+                        return Err(unsup(format!(
                         "texture form: {op}, {:?}{}{}{}, lod {lod}, {coord} (TEXTURE-NOTES 13: not in selection yet)",
                         im.dim, if im.array { " array" } else { "" }, if im.depth { " depth" } else { "" }, if im.ms { " ms" } else { "" }
                     )));
-                }
-                InstKind::Call(c) if matches!(c.callee, Callee::Air { op: AirIntrinsic::Convert(_), .. }) => {
-                    let Callee::Air { op: AirIntrinsic::Convert(cv), .. } = &c.callee else { unreachable!() };
-                    let plain = cv.src_fp8.is_none() && cv.rounding.is_none() && !cv.saturate;
-                    let op = match (cv.src.elem, cv.src_kind, cv.dst.elem, cv.dst_kind) {
-                        (Elem::I32, NumKind::Signed, Elem::F32, NumKind::Float) => CastOp::SIToF,
-                        (Elem::I32, NumKind::Unsigned, Elem::F32, NumKind::Float) => CastOp::UIToF,
-                        (Elem::F32, NumKind::Float, Elem::I32, NumKind::Signed) => CastOp::FToSI,
-                        (Elem::F32, NumKind::Float, Elem::I32, NumKind::Unsigned) => CastOp::FToUI,
-                        _ => return Err(unsup(format!("conversion {cv:?}"))),
-                    };
-                    if !plain || c.args.len() != 1 {
-                        return Err(unsup(format!("conversion with rounding/saturation/fp8 {cv:?}")));
                     }
-                    let ty = cx.our_ty(inst.ty)?;
-                    let v = cx.val(c.args[0])?;
-                    LV::Val(cx.f.push(ty, Op::Cast(op, v)))
-                }
-                InstKind::Call(c)
-                    if matches!(&c.callee, Callee::Air { op: AirIntrinsic::Math(mm), .. }
+                    InstKind::Call(c)
+                        if matches!(
+                            c.callee,
+                            Callee::Air {
+                                op: AirIntrinsic::Convert(_),
+                                ..
+                            }
+                        ) =>
+                    {
+                        let Callee::Air {
+                            op: AirIntrinsic::Convert(cv),
+                            ..
+                        } = &c.callee
+                        else {
+                            unreachable!()
+                        };
+                        let plain = cv.src_fp8.is_none() && cv.rounding.is_none() && !cv.saturate;
+                        let op = match (cv.src.elem, cv.src_kind, cv.dst.elem, cv.dst_kind) {
+                            (Elem::I32, NumKind::Signed, Elem::F32, NumKind::Float) => {
+                                CastOp::SIToF
+                            }
+                            (Elem::I32, NumKind::Unsigned, Elem::F32, NumKind::Float) => {
+                                CastOp::UIToF
+                            }
+                            (Elem::F32, NumKind::Float, Elem::I32, NumKind::Signed) => {
+                                CastOp::FToSI
+                            }
+                            (Elem::F32, NumKind::Float, Elem::I32, NumKind::Unsigned) => {
+                                CastOp::FToUI
+                            }
+                            _ => return Err(unsup(format!("conversion {cv:?}"))),
+                        };
+                        if !plain || c.args.len() != 1 {
+                            return Err(unsup(format!(
+                                "conversion with rounding/saturation/fp8 {cv:?}"
+                            )));
+                        }
+                        let ty = cx.our_ty(inst.ty)?;
+                        let v = cx.val(c.args[0])?;
+                        LV::Val(cx.f.push(ty, Op::Cast(op, v)))
+                    }
+                    InstKind::Call(c)
+                        if matches!(&c.callee, Callee::Air { op: AirIntrinsic::Math(mm), .. }
                         if mm.ty.elem == Elem::F32 && matches!(mm.f, MathFn::FMin | MathFn::FMax | MathFn::Fma | MathFn::Fabs)) =>
+                    {
+                        // air.fmin / air.fmax / air.fma on f32 (scalar or vector); `fast_` spellings are the same here
+                        let Callee::Air {
+                            op: AirIntrinsic::Math(mm),
+                            ..
+                        } = &c.callee
+                        else {
+                            unreachable!()
+                        };
+                        let ty = cx.our_ty(inst.ty)?;
+                        let a: Vec<V> = c
+                            .args
+                            .iter()
+                            .map(|x| cx.val(*x))
+                            .collect::<Result<_, _>>()?;
+                        let op = match (mm.f, a.len()) {
+                            (MathFn::FMin, 2) => Op::Bin(BinOp::FMin, a[0], a[1]),
+                            (MathFn::FMax, 2) => Op::Bin(BinOp::FMax, a[0], a[1]),
+                            (MathFn::Fma, 3) => Op::Fma(a[0], a[1], a[2]),
+                            (MathFn::Fabs, 1) => Op::FAbs(a[0]),
+                            _ => {
+                                return Err(unsup(format!(
+                                    "math call {mm:?} with {} arguments",
+                                    a.len()
+                                )))
+                            }
+                        };
+                        LV::Val(cx.f.push(ty, op))
+                    }
+                    InstKind::Call(c) => {
+                        let name = c
+                            .callee
+                            .func()
+                            .and_then(|f| m.func(f))
+                            .and_then(|f| m.symbols().get(f.name));
+                        let name = name
+                            .map(|n| String::from_utf8_lossy(n).into_owned())
+                            .unwrap_or_else(|| "indirect call".into());
+                        return Err(unsup(format!("call to {name}")));
+                    }
+                    k => return Err(unsup(format!("instruction {:?}", k.opcode()))),
+                }))
+            })();
+            match r {
+                Ok(Some(lv)) => {
+                    if cx.is_half(inst.ty) {
+                        cx.half_vals.insert(Value::Inst(id));
+                    }
+                    cx.vals.insert(Value::Inst(id), lv);
+                }
+                Ok(None) => {}
+                Err(Error::Unsupported(s))
+                    if collect.is_some() && !matches!(inst.kind, InstKind::Ret(_)) =>
                 {
-                    // air.fmin / air.fmax / air.fma on f32 (scalar or vector); `fast_` spellings are the same here
-                    let Callee::Air { op: AirIntrinsic::Math(mm), .. } = &c.callee else { unreachable!() };
-                    let ty = cx.our_ty(inst.ty)?;
-                    let a: Vec<V> = c.args.iter().map(|x| cx.val(*x)).collect::<Result<_, _>>()?;
-                    let op = match (mm.f, a.len()) {
-                        (MathFn::FMin, 2) => Op::Bin(BinOp::FMin, a[0], a[1]),
-                        (MathFn::FMax, 2) => Op::Bin(BinOp::FMax, a[0], a[1]),
-                        (MathFn::Fma, 3) => Op::Fma(a[0], a[1], a[2]),
-                        (MathFn::Fabs, 1) => Op::FAbs(a[0]),
-                        _ => return Err(unsup(format!("math call {mm:?} with {} arguments", a.len()))),
-                    };
-                    LV::Val(cx.f.push(ty, op))
+                    collect.as_mut().unwrap().push(s);
+                    let ty = cx.our_ty(inst.ty).unwrap_or(Ty::scalar(Scalar::F32));
+                    let u =
+                        cx.f.push(ty, Op::Const(vec![None; ty.lanes.max(1) as usize]));
+                    cx.vals.insert(Value::Inst(id), LV::Val(u));
                 }
-                InstKind::Call(c) => {
-                    let name = c.callee.func().and_then(|f| m.func(f)).and_then(|f| m.symbols().get(f.name));
-                    let name = name.map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| "indirect call".into());
-                    return Err(unsup(format!("call to {name}")));
+                Err(Error::Unsupported(s)) => {
+                    return Err(Error::Unsupported(format!("{s}: `{}`", text())))
                 }
-                k => return Err(unsup(format!("instruction {:?}", k.opcode()))),
-            }))
-        })();
-        match r {
-            Ok(Some(lv)) => {
-                if cx.is_half(inst.ty) {
-                    cx.half_vals.insert(Value::Inst(id));
-                }
-                cx.vals.insert(Value::Inst(id), lv);
+                Err(e) => return Err(e),
             }
-            Ok(None) => {}
-            Err(Error::Unsupported(s)) if collect.is_some() && !matches!(inst.kind, InstKind::Ret(_)) => {
-                collect.as_mut().unwrap().push(s);
-                let ty = cx.our_ty(inst.ty).unwrap_or(Ty::scalar(Scalar::F32));
-                let u = cx.f.push(ty, Op::Const(vec![None; ty.lanes.max(1) as usize]));
-                cx.vals.insert(Value::Inst(id), LV::Val(u));
+            if matches!(inst.kind, InstKind::Ret(_)) {
+                break 'walk;
             }
-            Err(Error::Unsupported(s)) => return Err(Error::Unsupported(format!("{s}: `{}`", text()))),
-            Err(e) => return Err(e),
         }
-        if matches!(inst.kind, InstKind::Ret(_)) {
-            break 'walk;
-        }
-    }
-    return Err(Error::Invalid("block without a terminator".into()));
+        return Err(Error::Invalid("block without a terminator".into()));
     }
     Ok(cx.f)
 }
@@ -950,10 +1297,13 @@ fn const_index(m: &Module, v: Value) -> Option<u8> {
     }
 }
 
-
 /// IEEE half bits -> f32 bits (exact).
 fn half_to_f32_bits(h: u16) -> u32 {
-    let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
+    let (s, e, m) = (
+        (h >> 15) as u32,
+        ((h >> 10) & 0x1f) as u32,
+        (h & 0x3ff) as u32,
+    );
     let mag = match (e, m) {
         (0, 0) => 0,
         (0, _) => (m as f32 * 2f32.powi(-24)).to_bits(),

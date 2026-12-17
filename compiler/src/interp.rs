@@ -35,7 +35,9 @@ fn bin(o: BinOp, x: u32, y: u32) -> Result<u32, Error> {
         BinOp::Add => x.wrapping_add(y),
         BinOp::Sub => x.wrapping_sub(y),
         BinOp::Mul => x.wrapping_mul(y),
-        BinOp::UDiv | BinOp::URem | BinOp::SDiv | BinOp::SRem if y == 0 => return ub("division by zero"),
+        BinOp::UDiv | BinOp::URem | BinOp::SDiv | BinOp::SRem if y == 0 => {
+            return ub("division by zero")
+        }
         BinOp::UDiv => x / y,
         BinOp::URem => x % y,
         BinOp::SDiv => (x as i32).wrapping_div(y as i32) as u32,
@@ -75,7 +77,9 @@ fn cast(o: CastOp, x: u32) -> u32 {
 /// of `alloc.num_regs` and is read back from there, so a wrong allocation changes the result.
 pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, Error> {
     if !f.is_scalar() {
-        return Err(Error::Interp("the interpreter runs scalar IR (run scalarise first)".into()));
+        return Err(Error::Interp(
+            "the interpreter runs scalar IR (run scalarise first)".into(),
+        ));
     }
     let n = f.insts.len();
     let mut ssa: Vec<Option<u32>> = vec![None; n];
@@ -93,29 +97,47 @@ pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, E
         let r: Option<u32> = match &inst.op {
             Op::Const(l) => l[0],
             Op::Input { input, comp } => Some(
-                *env.inputs.get(&(input.clone(), *comp)).ok_or_else(|| Error::Interp(format!("input {input:?}.{comp} not given")))?,
+                *env.inputs
+                    .get(&(input.clone(), *comp))
+                    .ok_or_else(|| Error::Interp(format!("input {input:?}.{comp} not given")))?,
             ),
             Op::LoadBuf { binding, offset } => {
                 let o = get(*offset, &ssa, &regs)?;
-                let b = buffers.get(binding).ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
+                let b = buffers
+                    .get(binding)
+                    .ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
                 if o % 4 != 0 || (o / 4) as usize >= b.len() {
-                    return Err(Error::Interp(format!("load out of buffer {binding} at {o}")));
+                    return Err(Error::Interp(format!(
+                        "load out of buffer {binding} at {o}"
+                    )));
                 }
                 Some(b[(o / 4) as usize])
             }
             Op::LoadHalf { binding, offset } => {
                 let o = get(*offset, &ssa, &regs)?;
-                let b = buffers.get(binding).ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
+                let b = buffers
+                    .get(binding)
+                    .ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
                 if o % 2 != 0 || (o / 4) as usize >= b.len() {
-                    return Err(Error::Interp(format!("half load out of buffer {binding} at {o}")));
+                    return Err(Error::Interp(format!(
+                        "half load out of buffer {binding} at {o}"
+                    )));
                 }
                 Some(half_to_f32(b[(o / 4) as usize] >> (8 * (o % 4)) & 0xffff))
             }
-            Op::StoreBuf { binding, offset, val } => {
+            Op::StoreBuf {
+                binding,
+                offset,
+                val,
+            } => {
                 let (o, x) = (get(*offset, &ssa, &regs)?, get(*val, &ssa, &regs)?);
-                let b = buffers.get_mut(binding).ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
+                let b = buffers
+                    .get_mut(binding)
+                    .ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
                 if o % 4 != 0 || (o / 4) as usize >= b.len() {
-                    return Err(Error::Interp(format!("store out of buffer {binding} at {o}")));
+                    return Err(Error::Interp(format!(
+                        "store out of buffer {binding} at {o}"
+                    )));
                 }
                 b[(o / 4) as usize] = x;
                 None
@@ -128,8 +150,16 @@ pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, E
             Op::FNeg(a) => Some(get(*a, &ssa, &regs)? ^ 0x8000_0000),
             Op::FAbs(a) => Some(get(*a, &ssa, &regs)? & 0x7fff_ffff),
             Op::Fma(a, b, c) => {
-                let (a, b, c) = (get(*a, &ssa, &regs)?, get(*b, &ssa, &regs)?, get(*c, &ssa, &regs)?);
-                Some(f32::from_bits(a).mul_add(f32::from_bits(b), f32::from_bits(c)).to_bits())
+                let (a, b, c) = (
+                    get(*a, &ssa, &regs)?,
+                    get(*b, &ssa, &regs)?,
+                    get(*c, &ssa, &regs)?,
+                );
+                Some(
+                    f32::from_bits(a)
+                        .mul_add(f32::from_bits(b), f32::from_bits(c))
+                        .to_bits(),
+                )
             }
             Op::Cmp(p, a, b) => Some(cmp(*p, get(*a, &ssa, &regs)?, get(*b, &ssa, &regs)?) as u32),
             Op::Cast(o, a) => Some(cast(*o, get(*a, &ssa, &regs)?)),

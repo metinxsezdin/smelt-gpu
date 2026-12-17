@@ -14,9 +14,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn compile(name: &str) -> Result<Func, Error> {
-    let ll = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vary").join(format!("{name}.ll"));
+    let ll = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/vary")
+        .join(format!("{name}.ll"));
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pix_{name}.bc"));
-    let st = Command::new("clang").args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"]).arg(&ll).arg("-o").arg(&out).status().expect("clang");
+    let st = Command::new("clang")
+        .args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"])
+        .arg(&ll)
+        .arg("-o")
+        .arg(&out)
+        .status()
+        .expect("clang");
     assert!(st.success(), "clang failed on {}", ll.display());
     passes::optimise(&lower::lower_bytes(&std::fs::read(out).unwrap(), name)?)
 }
@@ -39,18 +47,27 @@ fn words(b: &Dump, a: u64, n: usize) -> Vec<u32> {
         .find(|(va, x)| *va <= a && a + 4 * n as u64 <= va + x.len() as u64)
         .map(|(va, x)| {
             let o = (a - va) as usize;
-            (0..n).map(|i| u32::from_le_bytes(x[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect()
+            (0..n)
+                .map(|i| u32::from_le_bytes(x[o + 4 * i..o + 4 * i + 4].try_into().unwrap()))
+                .collect()
         })
         .unwrap_or_else(|| vec![0xdead_dead; n])
 }
 fn hex(w: &[u32]) -> String {
-    w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" ")
+    w.iter()
+        .map(|x| format!("{x:08x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 fn find(dir: &Path, prefix: &str) -> Option<PathBuf> {
-    std::fs::read_dir(dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| {
-        let n = p.file_name().unwrap().to_string_lossy();
-        n.starts_with(prefix) && n.ends_with(".va.ta3d")
-    })
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with(prefix) && n.ends_with(".va.ta3d")
+        })
 }
 
 const PP_DOUTU: u64 = 0xda00_01db80; // DOUTU data of the per-pixel program (frag_fields.PP_DOUTU)
@@ -61,24 +78,57 @@ const PUSH: u32 = 0x0037_5020; // captri: the push constant block (offset 32) th
 fn compare(p: &PixelProgram, b: &Dump) -> Vec<(&'static str, Vec<u32>, Vec<u32>)> {
     let mut r = vec![];
     let du = words(b, PP_DOUTU, 2);
-    r.push(("per-pixel program", p.words.clone(), words(b, 0xe0_0000_0000 + ((du[0] as u64) << 2), p.words.len())));
+    r.push((
+        "per-pixel program",
+        p.words.clone(),
+        words(b, 0xe0_0000_0000 + ((du[0] as u64) << 2), p.words.len()),
+    ));
     r.push(("DOUTU temps word", vec![p.doutu_hi], vec![du[1]]));
-    let (dma_code, iter) = if p.uniform.is_some() { (Some(0x1dc00), 0x1dc80) } else { (None, 0x1dc00) };
+    let (dma_code, iter) = if p.uniform.is_some() {
+        (Some(0x1dc00), 0x1dc80)
+    } else {
+        (None, 0x1dc00)
+    };
     let blk = varying::douti_block(&p.state.issues).unwrap();
-    r.push(("DOUTI block", blk.clone(), words(b, 0xda_0000_0000 + iter, blk.len())));
-    let ie = varying::indirect_entry(0x1db80, dma_code, if p.uniform.is_some() { 3 } else { 0 }, Some(iter as u32), &p.state.issues);
+    r.push((
+        "DOUTI block",
+        blk.clone(),
+        words(b, 0xda_0000_0000 + iter, blk.len()),
+    ));
+    let ie = varying::indirect_entry(
+        0x1db80,
+        dma_code,
+        if p.uniform.is_some() { 3 } else { 0 },
+        Some(iter as u32),
+        &p.state.issues,
+    );
     r.push(("indirect entry", ie.to_vec(), words(b, IE, 4)));
     // the state block: header 00ff0d87 at st+0; st+0x10 = fragment DMA data offset (0 without), st+0x14 = 0xed index | bit 31
     let cb = words(b, 0x80_0037_5000, 0x80);
-    let st = cb.iter().position(|&w| w == 0x00ff_0d87).expect("state header");
-    r.push(("st+0x14 bit 31 | index", vec![(p.state.st14_bit31 as u32) << 31 | 0xd1], vec![cb[st + 5]]));
+    let st = cb
+        .iter()
+        .position(|&w| w == 0x00ff_0d87)
+        .expect("state header");
+    r.push((
+        "st+0x14 bit 31 | index",
+        vec![(p.state.st14_bit31 as u32) << 31 | 0xd1],
+        vec![cb[st + 5]],
+    ));
     match p.uniform {
         Some(u) => {
             let d = cb[st + 4];
             r.push(("st+0x10 != 0", vec![1], vec![(d != 0) as u32]));
-            r.push(("DMA code", vec![varying::DMA_CODE], words(b, 0xda_0000_0000 + 0x1dc00, 1)));
+            r.push((
+                "DMA code",
+                vec![varying::DMA_CODE],
+                words(b, 0xda_0000_0000 + 0x1dc00, 1),
+            ));
             let got = words(b, 0xda_0000_0000 + d as u64, 3);
-            r.push(("DMA data (offset from the push block, ctrl)", vec![u.offset, varying::dma_ctrl(u.words)], vec![got[0].wrapping_sub(PUSH), got[2]]));
+            r.push((
+                "DMA data (offset from the push block, ctrl)",
+                vec![u.offset, varying::dma_ctrl(u.words)],
+                vec![got[0].wrapping_sub(PUSH), got[2]],
+            ));
         }
         None => r.push(("st+0x10", vec![0], vec![cb[st + 4]])),
     }
@@ -134,12 +184,20 @@ fn pixel_programs_vs_captures() {
             wn[k] += ours.len() as u32;
             wok[k] += ours.iter().zip(&got).filter(|(a, b)| a == b).count() as u32;
             if !same {
-                eprintln!("  {cap} {what}: DIFFERS\n     vendor {}\n     ours   {}", hex(&got), hex(&ours));
+                eprintln!(
+                    "  {cap} {what}: DIFFERS\n     vendor {}\n     ours   {}",
+                    hex(&got),
+                    hex(&ours)
+                );
             }
         }
         progs[k] += 1;
         progs_ok[k] += all as u32;
-        eprintln!("{src} vs {cap} ({}): {}", if fit { "fit" } else { "held out" }, if all { "IDENTICAL" } else { "DIFFERS" });
+        eprintln!(
+            "{src} vs {cap} ({}): {}",
+            if fit { "fit" } else { "held out" },
+            if all { "IDENTICAL" } else { "DIFFERS" }
+        );
     }
     eprintln!(
         "pixel programs + state: fit {}/{} captures ({}/{} objects, {}/{} words); held out {}/{} captures ({}/{} objects, {}/{} words)",
@@ -182,7 +240,9 @@ fn pixel_refusals() {
 #[test]
 fn vary_run_list_out() {
     use smelt_shaderc::vertex::{self, Layout};
-    let Ok(dir) = std::env::var("SMELT_VARY_OUT") else { return };
+    let Ok(dir) = std::env::var("SMELT_VARY_OUT") else {
+        return;
+    };
     let runs: &[(&str, &str, &str, u8)] = &[
         // name, vertex .ll, fragment .ll, position attribute words
         ("v1_mv_sm", "vlit", "v24", 2),
@@ -195,15 +255,45 @@ fn vary_run_list_out() {
         ("ref_k24", "vk20", "p_mul_np_x", 4),
         ("ref_k27", "vk20", "p_mul_np_y", 4),
     ];
-    let j = |w: &[u32]| format!("[{}]", w.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
+    let j = |w: &[u32]| {
+        format!(
+            "[{}]",
+            w.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
     let mut out = vec![];
     for &(name, vs, fs, pw) in runs {
         let v = compile(vs).unwrap();
-        let vp = vertex::select_vertex(&v, &Layout { attr_words: vec![(0, pw)], ..Default::default() }).unwrap_or_else(|e| panic!("{vs}: {e}"));
-        let p = varying::select_pixel(&compile(fs).unwrap()).unwrap_or_else(|e| panic!("{fs}: {e}"));
-        let (dma, iter) = if p.uniform.is_some() { (Some(0x1dc00), 0x1dc80) } else { (None, 0x1dc00) };
-        let ie = varying::indirect_entry(0x1db80, dma, if p.uniform.is_some() { 3 } else { 0 }, Some(iter), &p.state.issues);
-        let np = p.state.issues.iter().any(|i| i.comps == 4 && !i.perspective);
+        let vp = vertex::select_vertex(
+            &v,
+            &Layout {
+                attr_words: vec![(0, pw)],
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{vs}: {e}"));
+        let p =
+            varying::select_pixel(&compile(fs).unwrap()).unwrap_or_else(|e| panic!("{fs}: {e}"));
+        let (dma, iter) = if p.uniform.is_some() {
+            (Some(0x1dc00), 0x1dc80)
+        } else {
+            (None, 0x1dc00)
+        };
+        let ie = varying::indirect_entry(
+            0x1db80,
+            dma,
+            if p.uniform.is_some() { 3 } else { 0 },
+            Some(iter),
+            &p.state.issues,
+        );
+        let np = p
+            .state
+            .issues
+            .iter()
+            .any(|i| i.comps == 4 && !i.perspective);
         out.push(format!(
             "\"{name}\": {{\"vs\": {}, \"literals\": {}, \"literal_dma\": {}, \"outputs\": {}, \"input_words\": {}, \"pix\": {}, \"doutu_hi\": {}, \"douti\": {}, \"douti_at\": {iter}, \"ie\": {}, \"uniform\": {}, \"persp\": {}, \"noperspective\": {np}}}",
             j(&vp.words), j(&vp.literals), vp.literal_dma.unwrap_or(0), vp.outputs, vp.input_words, j(&p.words), p.doutu_hi,
@@ -213,7 +303,11 @@ fn vary_run_list_out() {
         ));
     }
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(Path::new(&dir).join("vary.json"), format!("{{{}}}\n", out.join(",\n"))).unwrap();
+    std::fs::write(
+        Path::new(&dir).join("vary.json"),
+        format!("{{{}}}\n", out.join(",\n")),
+    )
+    .unwrap();
 }
 
 /// Control flow after specialisation: a constant branch, a phi and a dead block lower to the plain move (k20 words);
@@ -224,7 +318,10 @@ fn constant_branches_folded() {
     let b = varying::select_pixel(&compile("p_mov_np").unwrap()).unwrap();
     assert_eq!(a.words, b.words);
     match compile("p_cfg_dyn") {
-        Err(Error::Unsupported(s)) => assert!(s.contains("control flow: a branch on a computed condition"), "{s}"),
+        Err(Error::Unsupported(s)) => assert!(
+            s.contains("control flow: a branch on a computed condition"),
+            "{s}"
+        ),
         other => panic!("{other:?}"),
     }
 }
@@ -238,22 +335,52 @@ fn path_walk_interpreted() {
     use smelt_shaderc::ir::{Input, Op, Output};
     for k in [0u32, 1, 2, 3, 7] {
         let name = format!("p_cfg_k{k}");
-        let ll = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vary").join(format!("{name}.ll"));
+        let ll = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vary")
+            .join(format!("{name}.ll"));
         let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pix_{name}.bc"));
-        assert!(Command::new("clang").args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"]).arg(&ll).arg("-o").arg(&out).status().unwrap().success());
+        assert!(Command::new("clang")
+            .args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"])
+            .arg(&ll)
+            .arg("-o")
+            .arg(&out)
+            .status()
+            .unwrap()
+            .success());
         let f = lower::lower_bytes(&std::fs::read(out).unwrap(), &name).unwrap();
         let g = passes::optimise(&f).unwrap();
-        let key = f.insts.iter().find_map(|i| match &i.op { Op::Input { input: i @ Input::Varying { .. }, .. } => Some(i.clone()), _ => None }).unwrap();
+        let key = f
+            .insts
+            .iter()
+            .find_map(|i| match &i.op {
+                Op::Input {
+                    input: i @ Input::Varying { .. },
+                    ..
+                } => Some(i.clone()),
+                _ => None,
+            })
+            .unwrap();
         for x in [0.75f32, -2.5, 4.0, 1e-3] {
-            let r = match k { 0 => x * 2.0, 1 => x + 1.0, 2 => (x - 3.0) * (x - 3.0), _ => x * x };
+            let r = match k {
+                0 => x * 2.0,
+                1 => x + 1.0,
+                2 => (x - 3.0) * (x - 3.0),
+                _ => x * x,
+            };
             let t = if k == 0 { r + 10.0 } else { r };
             let mut env = Env::default();
             env.set(key.clone(), &[x.to_bits(), 0, 0, 0]);
             let a = run(&passes::scalarise(&f).unwrap(), &env, None).unwrap();
             let b = run(&g, &env, None).unwrap();
             assert_eq!(a, b, "{name}: passes changed the result");
-            let got: Vec<u32> = (0..4).map(|c| b.outputs[&(Output::Color { target: 0 }, c)]).collect();
-            assert_eq!(got, vec![t.to_bits(), t.to_bits(), r.to_bits(), x.to_bits()], "{name} x={x}");
+            let got: Vec<u32> = (0..4)
+                .map(|c| b.outputs[&(Output::Color { target: 0 }, c)])
+                .collect();
+            assert_eq!(
+                got,
+                vec![t.to_bits(), t.to_bits(), r.to_bits(), x.to_bits()],
+                "{name} x={x}"
+            );
         }
     }
 }
@@ -266,17 +393,37 @@ fn locals_and_nested_aggregates() {
     use smelt_shaderc::ir::{Input, Op, Output};
     let ll = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vary/p_local.ll");
     let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pix_p_local.bc");
-    assert!(Command::new("clang").args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"]).arg(&ll).arg("-o").arg(&out).status().unwrap().success());
-    let f = lower::lower_bytes(&std::fs::read(out).unwrap(), "p_local").unwrap_or_else(|e| panic!("{e}"));
+    assert!(Command::new("clang")
+        .args(["-c", "-emit-llvm", "-x", "ir", "-Wno-override-module"])
+        .arg(&ll)
+        .arg("-o")
+        .arg(&out)
+        .status()
+        .unwrap()
+        .success());
+    let f = lower::lower_bytes(&std::fs::read(out).unwrap(), "p_local")
+        .unwrap_or_else(|e| panic!("{e}"));
     let g = passes::optimise(&f).unwrap();
-    let key = f.insts.iter().find_map(|i| match &i.op { Op::Input { input: i @ Input::Varying { .. }, .. } => Some(i.clone()), _ => None }).unwrap();
+    let key = f
+        .insts
+        .iter()
+        .find_map(|i| match &i.op {
+            Op::Input {
+                input: i @ Input::Varying { .. },
+                ..
+            } => Some(i.clone()),
+            _ => None,
+        })
+        .unwrap();
     for v in [[0.25f32, -1.5, 3.0, 9.0], [1e-3, 2.0, -0.75, 0.0]] {
         let mut env = Env::default();
         env.set(key.clone(), &v.map(f32::to_bits));
         let a = run(&passes::scalarise(&f).unwrap(), &env, None).unwrap();
         let b = run(&g, &env, None).unwrap();
         assert_eq!(a, b);
-        let got: Vec<f32> = (0..4).map(|c| f32::from_bits(b.outputs[&(Output::Color { target: 0 }, c)])).collect();
+        let got: Vec<f32> = (0..4)
+            .map(|c| f32::from_bits(b.outputs[&(Output::Color { target: 0 }, c)]))
+            .collect();
         assert_eq!(got, vec![v[1], v[2] + 1.0, v[0] + v[0], v[2] * 2.0]);
     }
 }

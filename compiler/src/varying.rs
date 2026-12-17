@@ -24,7 +24,8 @@ use crate::ir::{BinOp, Func, Input, Op, Output, Scalar, Stage};
 use crate::Error;
 
 /// Error text for a per-draw fragment program (isel::select_fragment) that reads a varying.
-pub const REFUSAL: &str = "varying input in the per-draw fragment program: varyings are read by the per-pixel program, \
+pub const REFUSAL: &str =
+    "varying input in the per-draw fragment program: varyings are read by the per-pixel program, \
 use varying::select_pixel";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +58,8 @@ impl Issue {
             Shade::Gouraud => 3,
             Shade::FlatVertex0 => 0,
         };
-        let lo = o | o << 8 | (self.perspective as u32) << 16 | (self.comps as u32 - 1) << 18 | sm << 24;
+        let lo =
+            o | o << 8 | (self.perspective as u32) << 16 | (self.comps as u32 - 1) << 18 | sm << 24;
         let hi = (self.dest as u32) << 22 | (self.last as u32) << 31;
         Ok([lo, hi])
     }
@@ -77,7 +79,9 @@ pub fn douti_block(issues: &[Issue]) -> Result<Vec<u32>, Error> {
         w.push(0);
     }
     for k in 0..issues.len() as u32 {
-        w.push(0xf000_0004 | k << 3 | (2 * k) << 10 | ((k + 1 == issues.len() as u32) as u32) << 26);
+        w.push(
+            0xf000_0004 | k << 3 | (2 * k) << 10 | ((k + 1 == issues.len() as u32) as u32) << 26,
+        );
     }
     Ok(w)
 }
@@ -87,11 +91,26 @@ pub fn douti_block(issues: &[Issue]) -> Result<Vec<u32>, Error> {
 /// bit 0 (DMA program present) | bit 8 (always) | ceil(iterated components / 4) << 10 | iterator data words / 4 << 22 |
 /// DMA data words / 4 << 27; word 3 = the iterator block address (0 if none).
 /// [fit f00, b24, b28; held out f07, b25, b26, b27, b30, b31, b32]
-pub fn indirect_entry(doutu_block: u32, dma_code: Option<u32>, dma_data_words: u32, iter_block: Option<u32>, issues: &[Issue]) -> [u32; 4] {
+pub fn indirect_entry(
+    doutu_block: u32,
+    dma_code: Option<u32>,
+    dma_data_words: u32,
+    iter_block: Option<u32>,
+    issues: &[Issue],
+) -> [u32; 4] {
     let comps: u32 = issues.iter().map(|i| i.comps as u32).sum();
     let data = (2 * issues.len() as u32).div_ceil(4);
-    let w2 = dma_code.is_some() as u32 | 1 << 8 | comps.div_ceil(4) << 10 | data << 22 | dma_data_words.div_ceil(4) << 27;
-    [doutu_block >> 4, dma_code.map_or(0, |c| c >> 8), w2, iter_block.unwrap_or(0)]
+    let w2 = dma_code.is_some() as u32
+        | 1 << 8
+        | comps.div_ceil(4) << 10
+        | data << 22
+        | dma_data_words.div_ceil(4) << 27;
+    [
+        doutu_block >> 4,
+        dma_code.map_or(0, |c| c >> 8),
+        w2,
+        iter_block.unwrap_or(0),
+    ]
 }
 
 /// The state a fragment shader's varyings need.
@@ -114,7 +133,10 @@ pub fn describe(f: &Func) -> Result<State, Error> {
         return unsup("no varying".into());
     }
     if vars.len() > 2 {
-        return unsup(format!("{} varyings: at most 2 were captured (b28)", vars.len()));
+        return unsup(format!(
+            "{} varyings: at most 2 were captured (b28)",
+            vars.len()
+        ));
     }
     let flat = vars.iter().filter(|v| v.flat).count();
     if flat > 0 && vars.len() > 1 {
@@ -130,8 +152,17 @@ pub fn describe(f: &Func) -> Result<State, Error> {
     // a pure swizzle of one varying to the colour (b24, b26)
     let mut sw = [None; 4];
     for inst in &f.insts {
-        if let Op::Output { output: Output::Color { target: 0 }, comp, val } = &inst.op {
-            if let Op::Input { input: Input::Varying { .. }, comp: c } = &f.insts[*val as usize].op {
+        if let Op::Output {
+            output: Output::Color { target: 0 },
+            comp,
+            val,
+        } = &inst.op
+        {
+            if let Op::Input {
+                input: Input::Varying { .. },
+                comp: c,
+            } = &f.insts[*val as usize].op
+            {
                 if (*comp as usize) < 4 {
                     sw[*comp as usize] = Some(*c);
                 }
@@ -141,28 +172,61 @@ pub fn describe(f: &Func) -> Result<State, Error> {
     let mut issues = vec![];
     let persp = flat == 0 && np == 0;
     if persp {
-        issues.push(Issue { dest: 0, offset: 0, comps: 1, shade: Shade::Gouraud, perspective: false, last: false });
+        issues.push(Issue {
+            dest: 0,
+            offset: 0,
+            comps: 1,
+            shade: Shade::Gouraud,
+            perspective: false,
+            last: false,
+        });
     }
-    let shade = if flat == 0 { Shade::Gouraud } else { Shade::FlatVertex0 };
-    let swizzled = vars.len() == 1 && sw.iter().all(|s| s.is_some()) && sw != [Some(0), Some(1), Some(2), Some(3)];
+    let shade = if flat == 0 {
+        Shade::Gouraud
+    } else {
+        Shade::FlatVertex0
+    };
+    let swizzled = vars.len() == 1
+        && sw.iter().all(|s| s.is_some())
+        && sw != [Some(0), Some(1), Some(2), Some(3)];
     if swizzled {
         if !persp {
             return unsup("swizzled flat or no_perspective varying: never captured".into());
         }
         for (k, s) in sw.iter().enumerate() {
-            issues.push(Issue { dest: 1 + k as u8, offset: 2 + 2 * s.unwrap(), comps: 1, shade, perspective: true, last: false });
+            issues.push(Issue {
+                dest: 1 + k as u8,
+                offset: 2 + 2 * s.unwrap(),
+                comps: 1,
+                shade,
+                perspective: true,
+                last: false,
+            });
         }
     } else {
         for (i, v) in vars.iter().enumerate() {
             if v.comps != 4 {
-                return unsup(format!("varying {} with {} components: only float4 was captured", v.key, v.comps));
+                return unsup(format!(
+                    "varying {} with {} components: only float4 was captured",
+                    v.key, v.comps
+                ));
             }
             let dest = issues.iter().map(|x| x.dest + x.comps).max().unwrap_or(0);
-            issues.push(Issue { dest, offset: 2 + 8 * i as u8, comps: 4, shade, perspective: persp, last: false });
+            issues.push(Issue {
+                dest,
+                offset: 2 + 8 * i as u8,
+                comps: 4,
+                shade,
+                perspective: persp,
+                last: false,
+            });
         }
     }
     issues.last_mut().unwrap().last = true;
-    Ok(State { issues, st14_bit31: true })
+    Ok(State {
+        issues,
+        st14_bit31: true,
+    })
 }
 
 struct Var {
@@ -177,11 +241,20 @@ struct Var {
 fn varyings(f: &Func) -> Vec<Var> {
     let mut vars: Vec<Var> = vec![];
     for inst in &f.insts {
-        if let Op::Input { input: Input::Varying { key, flat, persp }, comp } = &inst.op {
+        if let Op::Input {
+            input: Input::Varying { key, flat, persp },
+            comp,
+        } = &inst.op
+        {
             let n = comp + inst.ty.lanes.max(1);
             match vars.iter_mut().find(|v| &v.key == key) {
                 Some(v) => v.comps = v.comps.max(n),
-                None => vars.push(Var { key: key.clone(), flat: *flat, persp: *persp, comps: n }),
+                None => vars.push(Var {
+                    key: key.clone(),
+                    flat: *flat,
+                    persp: *persp,
+                    comps: n,
+                }),
             }
         }
     }
@@ -192,7 +265,14 @@ fn varyings(f: &Func) -> Vec<Var> {
 // ---------------------------------------------------------------- the per-pixel USC program
 
 /// Move form, after the start word: `a1000090` and the tail [meas constant: b24, b26, k14-k18, k20-k22].
-pub const MOVE_TAIL: [u32; 6] = [0xa100_0090, 0x8001_01dc, 0x0000_029c, 0x8004_0000, 0x8012_686a, 0x8000_031c];
+pub const MOVE_TAIL: [u32; 6] = [
+    0xa100_0090,
+    0x8001_01dc,
+    0x0000_029c,
+    0x8004_0000,
+    0x8012_686a,
+    0x8000_031c,
+];
 /// Multiply form, after the groups [meas constant: b27, b29, k24, k26-k28].
 pub const ALU_TAIL: [u32; 3] = [0x8001_01dc, 0x8012_6c6a, 0x8000_031c];
 /// Start words without the perspective bits [fit, rule I1].
@@ -201,7 +281,12 @@ pub const ALU_START: u32 = 0xa000_1a0c;
 /// The multiply group of each output channel with A = B = 0 [fit k24; the words of b27 differ only in A]. Channel 0 is
 /// a one-word group (bit 31 = end of group); channels 1 and 3 carry a third word with bit 72 (as the per-draw slot rule
 /// of ISA-FRAG 1); channels 2 and 3 have bit 4, channel 3 bit 23 (the byte-3 slot bit of the per-draw groups). Everything but A and B: constant, meaning UNKNOWN.
-pub const MUL_GROUP: [&[u32]; 4] = [&[0x8400_0685], &[0x0400_0685, 0x0040_0808, 0x8000_0500], &[0x0400_0695, 0x8040_0808], &[0x0480_0695, 0x0040_0808, 0x8000_0500]];
+pub const MUL_GROUP: [&[u32]; 4] = [
+    &[0x8400_0685],
+    &[0x0400_0685, 0x0040_0808, 0x8000_0500],
+    &[0x0400_0695, 0x8040_0808],
+    &[0x0480_0695, 0x0040_0808, 0x8000_0500],
+];
 /// A field (first source: the uniform's shared register) and B field (second source: iterated component) [ISA-FRAG 3.3,
 /// rule I2].
 pub const A_BITS: [usize; 3] = [6, 12, 20];
@@ -241,7 +326,11 @@ pub struct PixelProgram {
 fn put(w: &mut [u32], bits: &[usize], v: u32, what: &str) -> Result<(), Error> {
     for (i, &b) in bits.iter().enumerate() {
         if v >> i & 1 == 1 {
-            let x = w.get_mut(b / 32).ok_or_else(|| Error::Encode(format!("{what} = {v} needs bit {b}: not in this group form")))?;
+            let x = w.get_mut(b / 32).ok_or_else(|| {
+                Error::Encode(format!(
+                    "{what} = {v} needs bit {b}: not in this group form"
+                ))
+            })?;
             *x |= 1 << (b % 32);
         }
     }
@@ -263,18 +352,32 @@ enum Chan {
 pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
     let unsup = |s: &str| Error::Unsupported(s.to_string());
     if f.stage != Stage::Fragment || !f.is_scalar() {
-        return Err(Error::Invalid("select_pixel needs an optimised scalar fragment function".into()));
+        return Err(Error::Invalid(
+            "select_pixel needs an optimised scalar fragment function".into(),
+        ));
     }
     let mut out = [None; 4];
     for inst in &f.insts {
         match &inst.op {
-            Op::Output { output: Output::Color { target: 0 }, comp, val } if *comp < 4 => out[*comp as usize] = Some(*val),
+            Op::Output {
+                output: Output::Color { target: 0 },
+                comp,
+                val,
+            } if *comp < 4 => out[*comp as usize] = Some(*val),
             Op::Output { output, .. } => return Err(unsup(&format!("output {output:?}"))),
             Op::StoreBuf { .. } => return Err(unsup("buffer store in a fragment shader")),
-            Op::Input { input: Input::Builtin(b), .. } if b == "position" => {
-                return Err(unsup("gl_FragCoord: start words 4301e1e0 d091a13a (b30, b33) not decoded"))
+            Op::Input {
+                input: Input::Builtin(b),
+                ..
+            } if b == "position" => {
+                return Err(unsup(
+                    "gl_FragCoord: start words 4301e1e0 d091a13a (b30, b33) not decoded",
+                ))
             }
-            Op::Input { input: Input::Varying { .. }, .. } => {}
+            Op::Input {
+                input: Input::Varying { .. },
+                ..
+            } => {}
             Op::Input { input, .. } => return Err(unsup(&format!("input {input:?}"))),
             _ => {}
         }
@@ -289,15 +392,22 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
     let state = describe(f)?;
     let p = if vars[0].persp { 1 << 16 | 1 << 20 } else { 0 };
     let is_var = |v: u32| match &f.insts[v as usize].op {
-        Op::Input { input: Input::Varying { .. }, comp } => Some(*comp),
+        Op::Input {
+            input: Input::Varying { .. },
+            comp,
+        } => Some(*comp),
         _ => None,
     };
     let uni = |v: u32| -> Result<Option<(u32, u32)>, Error> {
         let i = &f.insts[v as usize];
         if let Op::LoadHalf { .. } = &i.op {
-            return Err(unsup("16-bit (half) uniform: its register form is not measured yet (cap15 pending)"));
+            return Err(unsup(
+                "16-bit (half) uniform: its register form is not measured yet (cap15 pending)",
+            ));
         }
-        let Op::LoadBuf { binding, offset } = &i.op else { return Ok(None) };
+        let Op::LoadBuf { binding, offset } = &i.op else {
+            return Ok(None);
+        };
         if i.ty.s != Scalar::F32 {
             return Err(unsup("uniform load that is not f32"));
         }
@@ -341,7 +451,16 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         words = [vec![MOVE_START | p], MOVE_TAIL.to_vec()].concat();
         doutu_hi = DOUTU_HI_MOVE;
     } else if ch.iter().all(|c| matches!(c, Chan::Mul(..))) {
-        let m: Vec<(u8, u32, u32)> = ch.iter().map(|c| if let Chan::Mul(a, b, o) = *c { (a, b, o) } else { unreachable!() }).collect();
+        let m: Vec<(u8, u32, u32)> = ch
+            .iter()
+            .map(|c| {
+                if let Chan::Mul(a, b, o) = *c {
+                    (a, b, o)
+                } else {
+                    unreachable!()
+                }
+            })
+            .collect();
         if m.iter().enumerate().any(|(k, x)| x.0 as usize != k) {
             return Err(unsup("varying components in another order in the multiply form: never captured (B = channel in every capture)"));
         }
@@ -350,9 +469,27 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         }
         // one component for all channels: a one-word DMA to sh0, A = 0 (k24, k27); the whole vec4: four words, A = k (b27)
         let (dma, a): (UniformDma, Vec<u32>) = if m.iter().all(|x| x.2 == m[0].2) {
-            (UniformDma { binding: m[0].1, offset: m[0].2, words: 1 }, vec![0; 4])
-        } else if m.iter().enumerate().all(|(k, x)| x.2 == m[0].2 + 4 * k as u32) {
-            (UniformDma { binding: m[0].1, offset: m[0].2, words: 4 }, (0..4).collect())
+            (
+                UniformDma {
+                    binding: m[0].1,
+                    offset: m[0].2,
+                    words: 1,
+                },
+                vec![0; 4],
+            )
+        } else if m
+            .iter()
+            .enumerate()
+            .all(|(k, x)| x.2 == m[0].2 + 4 * k as u32)
+        {
+            (
+                UniformDma {
+                    binding: m[0].1,
+                    offset: m[0].2,
+                    words: 4,
+                },
+                (0..4).collect(),
+            )
         } else {
             return Err(unsup("uniform components in another mix than one splat or the vec4 in order: never captured"));
         };
@@ -368,7 +505,14 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         doutu_hi = DOUTU_HI_MUL;
         uniform = Some(dma);
     } else {
-        return Err(unsup("channels mixing moves and multiplies: never captured"));
+        return Err(unsup(
+            "channels mixing moves and multiplies: never captured",
+        ));
     }
-    Ok(PixelProgram { words, doutu_hi, state, uniform })
+    Ok(PixelProgram {
+        words,
+        doutu_hi,
+        state,
+        uniform,
+    })
 }
