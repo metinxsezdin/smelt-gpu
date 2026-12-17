@@ -742,14 +742,10 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
         .ok_or_else(|| Error::Invalid("no blocks".into()))?;
     let mut pred = None;
     let mut seen = std::collections::HashSet::new();
-    // If-conversion of one small branch on a computed condition (see `if_arms`): (condition, join block, the block
-    // each edge into the join comes from (true, false), the second arm still to walk).
-    let mut ifc: Option<(
-        V,
-        metal2vulkan_air::ir::BlockId,
-        [metal2vulkan_air::ir::BlockId; 2],
-        Option<metal2vulkan_air::ir::BlockId>,
-    )> = None;
+    // If-conversion of branches on computed conditions (see `if_region`), innermost last: (condition, join block, the
+    // block each edge into the join comes from (true, false), the arm being walked, the false arm still to walk).
+    type Blk = metal2vulkan_air::ir::BlockId;
+    let mut ifs: Vec<(V, Blk, [Blk; 2], usize, Option<Blk>)> = vec![];
     'walk: loop {
         if !seen.insert(cur) {
             return Err(unsup(format!(
@@ -775,14 +771,17 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
             };
             match &inst.kind {
                 InstKind::Br { dest, .. } => {
-                    if let Some((_, join, _, next)) = ifc.as_mut() {
+                    if ifs.last().is_some_and(|x| x.1 == cur) {
+                        ifs.pop(); // leaving a join
+                    }
+                    if let Some((_, join, preds, arm, next)) = ifs.last_mut() {
                         if *dest == *join {
+                            preds[*arm] = cur;
                             if let Some(n) = next.take() {
+                                *arm = 1;
                                 cur = n;
                                 continue 'walk;
                             }
-                        } else if cur == *join {
-                            ifc = None;
                         }
                     }
                     pred = Some(cur);
@@ -790,15 +789,29 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     continue 'walk;
                 }
                 InstKind::CondBr { c, t, f, .. } => {
-                    if ifc.as_ref().is_some_and(|x| x.1 == cur) {
-                        ifc = None;
+                    if ifs.last().is_some_and(|x| x.1 == cur) {
+                        ifs.pop();
                     }
                     let k = branch(&mut cx, *c)?;
-                    if k.is_none() && ifc.is_none() {
-                        if let Some((join, preds, first, second)) = if_arms(m, body, cur, *t, *f)? {
+                    if k.is_none() {
+                        if let Some(join) = if_region(body, cur, *t, *f) {
                             let cv = cx.val(*c)?;
-                            if cx.f.ty(cv).lanes == 1 && !cx.depends_on_undef(cv) {
-                                ifc = Some((cv, join, preds, second));
+                            if cx.f.ty(cv).lanes == 1
+                                && !cx.depends_on_undef(cv)
+                                && ifs.iter().all(|x| x.1 != join)
+                            {
+                                // an empty arm: its edge comes from the branch block
+                                let preds = [
+                                    if *t == join { cur } else { *t },
+                                    if *f == join { cur } else { *f },
+                                ];
+                                let (first, arm, second) = if *t != join {
+                                    (*t, 0, (*f != join).then_some(*f))
+                                } else {
+                                    (*f, 1, None)
+                                };
+                                ifs.push((cv, join, preds, arm, second));
+                                pred = Some(cur);
                                 cur = first;
                                 continue 'walk;
                             }
@@ -1227,8 +1240,8 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         return Ok(None);
                     }
                     InstKind::Ret(None) => return Ok(None),
-                    InstKind::Phi { incoming, .. } if ifc.as_ref().is_some_and(|x| x.1 == cur) => {
-                        let (c, _, [pt, pf], _) = ifc.clone().unwrap();
+                    InstKind::Phi { incoming, .. } if ifs.last().is_some_and(|x| x.1 == cur) => {
+                        let (c, _, [pt, pf], _, _) = *ifs.last().unwrap();
                         let get = |b| {
                             incoming
                                 .iter()
@@ -1791,83 +1804,119 @@ fn half_to_f32_bits(h: u16) -> u32 {
     s << 31 | mag
 }
 
-/// A branch on a computed condition that can become selects exactly: each arm is at most one block that only
-/// computes (no memory access, no call but pure math/convert/pack/bool-reduce intrinsics, no integer division, no
-/// phi) and goes straight to the join. Returns (join, the block each edge into the join comes from (true, false),
-/// the first block to walk, the second arm), None when the shape differs (the branch is then refused as before).
-#[allow(clippy::type_complexity)]
-fn if_arms(
-    m: &metal2vulkan_air::ir::Module,
+/// Largest number of instructions in the arms of one if-converted branch (both arms always run).
+pub const IF_LIMIT: usize = 96;
+
+fn pure_inst(k: &metal2vulkan_air::ir::InstKind) -> bool {
+    use metal2vulkan_air::intrinsics::AirIntrinsic as A;
+    use metal2vulkan_air::ir::{BinOp as ABin, Callee, InstKind};
+    match k {
+        InstKind::BinOp {
+            op: ABin::UDiv | ABin::SDiv | ABin::URem | ABin::SRem,
+            ..
+        } => false,
+        InstKind::BinOp { .. }
+        | InstKind::FNeg { .. }
+        | InstKind::Cast { .. }
+        | InstKind::ICmp { .. }
+        | InstKind::FCmp { .. }
+        | InstKind::Select { .. }
+        | InstKind::Freeze(_)
+        | InstKind::ExtractElement { .. }
+        | InstKind::InsertElement { .. }
+        | InstKind::ShuffleVector { .. }
+        | InstKind::Phi { .. }
+        | InstKind::Br { .. }
+        | InstKind::CondBr { .. } => true,
+        InstKind::Call(c) => matches!(
+            &c.callee,
+            Callee::Air {
+                op: A::Math(_) | A::Convert(_) | A::Pack(_) | A::BoolReduce(_),
+                ..
+            }
+        ),
+        _ => false,
+    }
+}
+
+/// A branch from `cur` on a computed condition that can become selects exactly: the blocks between the branch and
+/// its join (arms of any number of blocks, nested branches included, converted inside out by the walk) only compute
+/// (no memory access, no call but pure math/convert/pack/bool-reduce intrinsics, no integer division), hold at most
+/// IF_LIMIT instructions, have no loop and leave only through the join. Returns the join, or None (refused as before).
+fn if_region(
     body: &metal2vulkan_air::ir::Body,
     cur: metal2vulkan_air::ir::BlockId,
     t: metal2vulkan_air::ir::BlockId,
     f: metal2vulkan_air::ir::BlockId,
-) -> Result<
-    Option<(
-        metal2vulkan_air::ir::BlockId,
-        [metal2vulkan_air::ir::BlockId; 2],
-        metal2vulkan_air::ir::BlockId,
-        Option<metal2vulkan_air::ir::BlockId>,
-    )>,
-    Error,
-> {
-    use metal2vulkan_air::ir::{BinOp as ABin, Callee, InstKind};
-    let _ = m;
-    // (pure, the block it branches to unconditionally)
-    let arm = |b: metal2vulkan_air::ir::BlockId| -> Option<(bool, metal2vulkan_air::ir::BlockId)> {
-        let blk = body.blocks.get(b)?;
-        let mut pure = true;
-        let mut next = None;
+) -> Option<metal2vulkan_air::ir::BlockId> {
+    use metal2vulkan_air::ir::{BlockId, InstKind};
+    let succ = |b: BlockId| -> Vec<BlockId> {
+        let Some(blk) = body.blocks.get(b) else {
+            return vec![];
+        };
+        match body
+            .insts
+            .iter()
+            .filter(|(id, _)| *id >= blk.start && *id < blk.end)
+            .last()
+            .map(|x| &x.1.kind)
+        {
+            Some(InstKind::Br { dest, .. }) => vec![*dest],
+            Some(InstKind::CondBr { t, f, .. }) => vec![*t, *f],
+            _ => vec![],
+        }
+    };
+    // blocks reachable from b, in breadth-first order
+    let reach = |b: BlockId| -> Vec<BlockId> {
+        let (mut out, mut q) = (vec![b], std::collections::VecDeque::from([b]));
+        while let Some(x) = q.pop_front() {
+            for y in succ(x) {
+                if !out.contains(&y) && out.len() < 512 {
+                    out.push(y);
+                    q.push_back(y);
+                }
+            }
+        }
+        out
+    };
+    let (rt, rf) = (reach(t), reach(f));
+    if rt.contains(&cur) || rf.contains(&cur) {
+        return None; // a loop
+    }
+    // the join: the first block reachable from both arms that every path of the region reaches
+    let join = *rt.iter().find(|b| rf.contains(b))?;
+    // the region: blocks reachable from either arm without passing the join
+    let mut region: Vec<BlockId> = vec![];
+    let mut q: Vec<BlockId> = [t, f].into_iter().filter(|b| *b != join).collect();
+    while let Some(x) = q.pop() {
+        if region.contains(&x) {
+            continue;
+        }
+        region.push(x);
+        let s = succ(x);
+        if s.is_empty() {
+            return None; // ret / switch / unreachable inside an arm
+        }
+        q.extend(s.into_iter().filter(|y| *y != join));
+    }
+    if region.contains(&join) || region.len() > 64 {
+        return None;
+    }
+    let mut n = 0;
+    for b in &region {
+        let blk = body.blocks.get(*b)?;
         for (_, inst) in body
             .insts
             .iter()
             .filter(|(id, _)| *id >= blk.start && *id < blk.end)
         {
-            match &inst.kind {
-                InstKind::Br { dest, .. } => next = Some(*dest),
-                InstKind::BinOp {
-                    op: ABin::UDiv | ABin::SDiv | ABin::URem | ABin::SRem,
-                    ..
-                } => pure = false,
-                InstKind::BinOp { .. }
-                | InstKind::FNeg { .. }
-                | InstKind::Cast { .. }
-                | InstKind::ICmp { .. }
-                | InstKind::FCmp { .. }
-                | InstKind::Select { .. }
-                | InstKind::Freeze(_)
-                | InstKind::ExtractElement { .. }
-                | InstKind::InsertElement { .. }
-                | InstKind::ShuffleVector { .. } => {}
-                InstKind::Call(c) => {
-                    use metal2vulkan_air::intrinsics::AirIntrinsic as A;
-                    if !matches!(
-                        &c.callee,
-                        Callee::Air {
-                            op: A::Math(_) | A::Convert(_) | A::Pack(_) | A::BoolReduce(_),
-                            ..
-                        }
-                    ) {
-                        pure = false
-                    }
-                }
-                _ => pure = false,
+            if !pure_inst(&inst.kind) {
+                return None;
             }
+            n += 1;
         }
-        Some((pure, next?))
-    };
-    let at = arm(t);
-    let af = arm(f);
-    Ok(match (at, af) {
-        // diamond
-        (Some((true, jt)), Some((true, jf))) if jt == jf && jt != t && jt != f => {
-            Some((jt, [t, f], t, Some(f)))
-        }
-        // triangles: one arm, the other edge goes straight to the join
-        (Some((true, j)), _) if j == f => Some((f, [t, cur], t, None)),
-        (_, Some((true, j))) if j == t => Some((t, [cur, f], f, None)),
-        _ => None,
-    })
+    }
+    (n <= IF_LIMIT).then_some(join)
 }
 
 /// Why a branch was not if-converted, by what its two target blocks hold (census grouping).
@@ -1878,7 +1927,7 @@ fn arm_kind(
 ) -> &'static str {
     use metal2vulkan_air::intrinsics::AirIntrinsic as A;
     use metal2vulkan_air::ir::{Callee, InstKind};
-    let mut k = "arms larger than one block or nested";
+    let mut k = "arms over the instruction limit, a loop, or leaving other than through the join";
     for b in [t, f] {
         let Some(blk) = body.blocks.get(b) else {
             continue;
