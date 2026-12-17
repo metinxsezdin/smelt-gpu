@@ -360,3 +360,16 @@ in `SP/fh16b/rules.txt` (sha256 e80cd80f...6d28) before the blind run.
 - Open: what the first 3-word group writes (the multiply reads S4 itself with the high-half bit), the low half (never
   captured), and every form other than "uniform times a table constant". The compiler still refuses half uniforms
   and 16-bit integer loads in fragment programs: one shape is not enough for the general back end.
+
+## 16. Batch vid4 (2026-12-17 20:21-20:22, vendor captures, own GLSL only): vertex id in integer and/compare/select
+`pvr/sh/genvid.py` (captri6 593a1f7f, no vertex buffer, the centred triangle drawn from gl_VertexIndex alone). Fit
+vid_sel, vid_u2f, vid_iid; blind xvid_sel; all pictures PASS. Rules frozen in `SP/vid4/rules.txt` (sha256 0bf9d591...).
+- Fit: id & 1 = `0091b278 25960c80 9a008258`, id & 2 = `2095b378 25960984 9a008258`; selects `14acffab c0c00a00`,
+  `1488beaf c0c00a08`; then `11102ef0 81846088`, `04802e2b 80400a18`, `0ca036ef c0c00a88`. u2f `4017c9ca 800b1800`
+  (after `3463a378 a5962848`, the shift), i2f `4013c9ca 80010810`, instance id conversion `4007caca 80090810`.
+- **Blind FAILED**: the prediction "xvid_sel = vid_sel word for word" was wrong. The vendor keeps the source order
+  (id & 2 first) and the words move: `2091b378 25960984 9a008258`, `0095b278 25960c80 9a008258`, selects `148cbfaf
+  c0c00a08`, `1688feab c0c00a00`, last `0cb026ef c0c00a88`.
+- Read afterwards (fit + blind, NOT proven, 4/4 after the fact): and word 1 = `25960c80` for K = 1, `25960984` for K = 2;
+  word 0 bit 29 = K is 2; bit 18 = the second and group of the program (probably its destination register). The
+  select words are not explained. Nothing of this is in the compiler; vertex_id stays refused.
