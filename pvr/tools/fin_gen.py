@@ -1,0 +1,41 @@
+"""Batch fin: the final group "a * b (+ c) -> output pair 0, half c" before write form 8002006a, with operand classes and
+registers that differ between runs (own shaders and values, nothing from a recording). Vendor driver only, captri12v
+(ubomap=1: UBO words 0, 1, 2 = ubol, ubox, uboy), log mode, linear target, one 4x4 grad texture, nearest.
+  fin_wk  sample * literal + uniform colour      fin_vc  sample * varying colour (the top iOS form)
+  fin_uc  sample * uniform colour                fin_sat clamp(sample * varying * literal + uniform, 0, 1), no channel clamped (aims at the 3-word form)
+python3 fin_gen.py SPDIR   (needs SPDIR/captri12v; refuses to overwrite a run folder that has out/)"""
+import hashlib, json, os, shutil, subprocess, sys
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
+import sample_gen as G  # noqa: E402
+import paths  # noqa: E402
+from gentex import sample_word  # noqa: E402
+UBO = (0.2113, 0.4371, 0.1789); VC = (0.31, 0.57, 0.73, 0.89); WK, AK, UA, SK, SA = 0.3711, 0.1293, 0.6129, 1.7, -0.9
+HD = ("#version 450\nlayout(set = 0, binding = 0) uniform sampler2D t;\nlayout(set = 0, binding = 3) uniform B { vec4 a; } u;\n"
+      "layout(location = 0) in vec4 v0;\nlayout(location = 1) in vec4 v1;\n" + G.OUT)
+ta = G.tb(sample_word(G.U0, G.V0, 4, 4)); K = list(UBO)
+RUNS = [("fin_wk", f"o = texture(t, v0.xy) * {WK} + vec4(u.a.xyz, {AK});", [a * WK + k for a, k in zip(ta, K + [AK])]),
+        ("fin_vc", "o = texture(t, v0.xy) * v1;", [a * c for a, c in zip(ta, VC)]),
+        ("fin_uc", f"o = texture(t, v0.xy) * vec4(u.a.xyz, {UA});", [a * k for a, k in zip(ta, K + [UA])]),
+        ("fin_sat", f"o = clamp(texture(t, v0.xy) * v1 * {SK} + vec4(u.a.xyz, {SA}), 0.0, 1.0);",
+         [a * c * SK + k for a, c, k in zip(ta, VC, K + [SA])])]
+def main(out):
+    d0 = f"{out}/run"
+    if os.path.isdir(d0 + "/out"): sys.exit(f"{d0}/out exists: refusing to overwrite a captured run")
+    shutil.rmtree(d0, ignore_errors=True); os.makedirs(d0 + "/push/tex"); g = paths.glslc()
+    shutil.copy(f"{out}/captri12v", d0 + "/push/captri")
+    for bn in ("vadump_gfx.so", "fulllog_gfx.so"): shutil.copy(os.path.join(os.path.dirname(out), "cap9", "push", bn), d0 + "/push/")
+    J, P = [], {}
+    for name, body, exp in RUNS:
+        d = f"{d0}/push/tex/{name}"; os.makedirs(d)
+        for fn, txt, st in (("tri.vert", G.vert(G.VXY, "vec4(%s)" % ", ".join(map(str, VC))), "vert"), ("tri.frag", HD + "void main() { " + body + " }\n", "frag")):
+            open(f"{d}/{fn}", "w").write(txt)
+            r = subprocess.run([g, "--target-env=vulkan1.1", "-fshader-stage=" + st, f"{d}/{fn}", "-o", f"{d}/{fn}.spv"], capture_output=True, text=True)
+            if r.returncode: print("COMPILE FAIL", name, r.stderr[:400]); return 1
+        e = G.W(exp); P[name] = f"0x{e:08x}"
+        J.append(f"{name} log {G.G4} format=bgra8 tiling=linear ubo=1 ubomap=1 ubol={UBO[0]} ubox={UBO[1]} uboy={UBO[2]} expect=0x{e:08x} tol=2 dir=tex/{name}")
+        print(name, P[name], [round(min(max(x, 0), 1), 4) for x in exp])
+    open(d0 + "/jobs.txt", "w").write("\n".join(J) + "\n"); pj = json.dumps(P)
+    open(d0 + "/predictions.json", "w").write(pj); open(d0 + "/predictions.sha256", "w").write(hashlib.sha256(pj.encode()).hexdigest() + "\n")
+    return 0
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))
