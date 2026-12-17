@@ -44,6 +44,71 @@ fn run(
         // local inspection only (stderr): the sample-sum shape of a recorded shader is never stored
         eprintln!("{:?}", smelt_shaderc::isel::sample_sum(&f));
     }
+    if std::env::var("CENSUS_SFORM").is_ok() {
+        // the form of the texture samples (local census aid): distinct samples, LOD kind, coordinate source, result use
+        use smelt_shaderc::ir::V;
+        let mut groups: Vec<([V; 2], &'static str, u32)> = vec![];
+        let mut res: Vec<V> = vec![];
+        for (i, x) in f.insts.iter().enumerate() {
+            if let Op::Sample {
+                coord,
+                lod,
+                bias,
+                texture,
+                ..
+            } = &x.op
+            {
+                let k = if lod.is_some() {
+                    "explicit"
+                } else if bias.is_some() {
+                    "bias"
+                } else {
+                    "implicit"
+                };
+                if !groups
+                    .iter()
+                    .any(|g| g.0 == *coord && g.1 == k && g.2 == *texture)
+                {
+                    groups.push((*coord, k, *texture));
+                }
+                res.push(i as V);
+            }
+        }
+        if !groups.is_empty() {
+            let vary = |v: V| {
+                matches!(
+                    f.insts[v as usize].op,
+                    Op::Input {
+                        input: Input::Varying { .. },
+                        ..
+                    }
+                )
+            };
+            let coord = if groups.iter().all(|g| vary(g.0[0]) && vary(g.0[1])) {
+                "varying"
+            } else {
+                "computed"
+            };
+            let mut lods: Vec<&str> = groups.iter().map(|g| g.1).collect();
+            lods.sort();
+            lods.dedup();
+            let mut tex: Vec<u32> = groups.iter().map(|g| g.2).collect();
+            tex.sort();
+            tex.dedup();
+            let direct = f.insts.iter().all(|x| {
+                x.op.operands().iter().all(|o| !res.contains(o))
+                    || matches!(x.op, Op::Output { .. })
+            });
+            eprintln!(
+                "SFORM n={} tex={} lod={} coord={} use={}",
+                groups.len(),
+                tex.len(),
+                lods.join("+"),
+                coord,
+                if direct { "output" } else { "arith" }
+            );
+        }
+    }
     if std::env::var("CENSUS_KEYS").is_ok() {
         let mut t: Vec<u32> = f
             .insts
