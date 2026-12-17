@@ -686,12 +686,15 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         .map(|v| classify(*v, &mut uni))
         .collect::<Result<_, _>>()?;
     let pos_first = matches!(stores.first(), Some((None, ..)));
-    if l.ubo
-        && !shared_dmas.is_empty()
-        && !kind_of.iter().any(|k| matches!(k, Some(Kind::Fma { .. })))
+    // Buffer data is placed by us at S(4n) upward, after the 4n-1 record words at S0: no overlap, every DMA 1-40 words,
+    // nothing above S41 (TARGET4-NOTES 10-11 and the placement limits read off every capture; the vendor's own choice,
+    // S(4n - 1) or S(4n), is not needed). Registers >= 32 are still refused by `sreg` (encoding not decoded).
+    if shared_dmas
+        .iter()
+        .any(|d| d.words == 0 || d.words > 40 || d.dst + d.words > 42)
     {
         return Err(unsup(
-            "uniform-buffer data without the uv fma: the vendor starts it at S(4n - 1) there (ci40 u_*), S(4n) with it (cap23); rule not settled",
+            "buffer data outside the proven placement limits (1-40 words per DMA, up to S41)",
         ));
     }
     let words = if kind_of.iter().all(|k| k.is_none()) {
