@@ -404,3 +404,5 @@ Tests skip when their data variable is unset.
 **Result (2026-12-17 20:51):** step 1 (sepA) and step 3 (vbtex2) ran: both draw nothing (0 of 1024 pixels, no fault, no hang). So neither the
 import window nor the PM meta page is the cause, and the statement "best candidate" above is out of date. sepF was not run. Continue with
 `HANDOVER.md` section 5 and `pvr/TARGET4-NOTES.md` 14.2; do not rerun these inputs.
+- Known failure: smelt-cmd draw_tri (draw_32_equals_tri: 334 vs 330 packets; draw_matches_phone_version). It has failed since 6efee4f
+  (SPM buffer allocated at layout.spm); it passes at 174bd89. Not yet fixed. Details are in /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/INDEX.md.
