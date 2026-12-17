@@ -183,3 +183,55 @@ cap4, cap11, cap17 and cap24 (4/4, 16605 words).
 - Per-pass numbers from the M0 recording (shape B, 4402 passes): draws median 12 / 90 % 97 / max 188; pipelines 8/15/36;
   switches 8/85/169; scissor sets 3/11/29; every indexed draw is 16-bit with a nonzero offset; vertex buffer slots 3/4/4,
   1 buffer object; no inline constants (setVertexBytes/setFragmentBytes 0). Script: `SP/passstats/passstats.py` (counts only).
+
+## State at handover 2026-12-17 (own textured inputs: frag_job, tex_job, constant block, ownjob.py)
+Durable copies of the scratchpad folders named here: `/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/<name>`
+(vendor data: never into git). Code: `smelt/smelt-cmd/src/draws.rs`, `src/texjob.rs`, `examples/own_input.rs`,
+`examples/tex_job.rs`, `examples/opt_score.rs`, `pvr/tools/ownjob.py`. Toolchain: `export PATH=$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH`, build in `smelt/`.
+
+What works, and how it was checked:
+- `draws::layout_prog_opt` (VDM stream, PDS data, literals, state, records, term) against one-draw vendor captures:
+  84/84 captures, 6783/6783 words (`opt_score` over cap23, ci40, c23vs, cap24). Scissored captures are scored on the first
+  draw only (a05_sc, a06_scsw hold two draws). Vertex headers: 4-10 and 12 outputs [meas].
+- `draws::term_extent(w, h)` = (ceil(w/32)-1) << 18 | (ceil(h/32)-1), the term-block word 1: 150/150 sized captures,
+  56 sizes from 32x32 to 2400x1080 [test]. A scissor on a target above 32x32 is refused (unmeasured).
+- `draws::frag_job(FragJob)`: a textured fragment job from parameters (N literals, M contiguous uniform words, one
+  texture + sampler descriptor and its first shared register, shared literals). Placement: uniforms at descriptor
+  register + 7, literals at uniforms + M + 2; DMA order uniforms, literals, descriptor. Fit tap1/tap2, held out tap3,
+  blurC, blurD, blurBL (27 literals, 7 uniforms from offset 8): all words right (`FROMPARAMS=1 opt_score ...`).
+  The descriptor register is NOT a function of N (2, 4, 6 for N 3/6/9; 24 for N 27): it comes from the program.
+  Fin form (no literals, no DOUTU, per-pixel program from the 0xed entry): 2 uniform words to sh 7 (bias) / 8 (h),
+  descriptor to sh 0, everything else refused; fin_rgb and fin_a 86/86 words.
+  Limits proven: 27 literals, 7 uniform words. Above that refused by name (a 13-tap blur with 39 literals included).
+- `draws::commit_const_block(ConstBlock, bound)`: per-draw constant block (words F32 / HalfToF32 {binding, byte}),
+  resolved at COMMIT from the draw's bound buffers into a fresh per-draw block; refuses unbound, GPU-writable,
+  misaligned, out-of-range, more than 7 words. `half_to_f32` exact on all 65536 halves (unit tests). The compiler side
+  is `varying::PixelProgram.block` (isel::BlockWord, same two forms); the mapping BlockWord -> ConstSrc belongs where
+  both crates meet (platform), not done.
+- `texjob::tex_job`: a whole rawtex input from nothing through `assemble.rs` (no capture base patched). Against
+  tap1, tap2, tap3, blurC: 0 differing words of everything the GPU reaches (gfxreach.py ranges), tri.cmd identical,
+  strict ptrcheck ok. With our compiler's fin_rgb / fin_a programs (`--pix`): 1 reached word differs, the write word
+  (ours 80126c6a, vendor 8013686a). Inputs of the check: `tj/` (bases, reach_*.txt, reachdiff.py).
+  Measured constants without a rule: the driver's own sampler 0x04000fff {fe000fff, 0124801f}, colour target image
+  state words 8-9 {0fff, 01024000}, state word 16 = vertex outputs - 4.
+- Rawtex page flags: 0xda0001f000 and 0xf040011000 are written 0x333 (as in inputs that passed); `pageclass.py` checks.
+
+Prepared own inputs, none run yet (scripts written separately, each folder has README.txt, prediction.txt hashed
+first, dry run with 0 clean-up errors, strict ptrcheck, pageclass):
+- `finown/fin_rgb` and `finown/fin_a`: ours/ = our compiler's per-pixel program, own/ = vendor program words
+  (fallback); bias 0, h 0.7193, own 4x4 texture (fin_a: texel (1,2) alpha 0x5c). Expect ff7a4c77 / 5c424242, tol 2.
+- `fma2own`: vendor program with write word 805360ea, our two literals and texture. Expect d85b8895, tol 2.
+
+How to make an own input (one call):
+  python3 pvr/tools/ownjob.py OUT --base BASE --expect P --why "model" [--prog VA FILE] [--lit K hex,..] [--mem VA hex,..]
+BASE = `python3 pvr/tools/mkk03.py CAPDIR NAME BASE <durable>/sz32` of a passing vendor capture. Texel i of the own
+4x4 texture is at 0x8000370000 + 4 i (own_texels: R = 0x30 + 9((5i)%16), G = 0xf0 - 0x0f i, B = 0x11 (i+1), A = ff).
+Needs `<durable>/n13chk/rawtex_host` (host build of rawtex for the dry run) and `<durable>/hmasm/a2` (pageclass ref).
+
+Next steps:
+1. Run finown/fin_rgb and fin_a (ours) on the phone with their guarded scripts; first phone test of our compiler's
+   per-pixel program. Then let the platform map PixelProgram.block to ConstBlock and call frag_job (fin form).
+2. A vendor capture with 39 literals (13-tap blur in the tap3 form, `textureLod(t, vec2(u.a.y*c + v0.x, ...))`,
+   frozen prediction with gentex's nearest model) to lift the 27-literal limit; or pack the blur to 6 literals.
+3. Vertex mask buffer at location 30 (float4, stride 16, per-vertex, entries lower::vertex_mask(i)) and per-instance
+   attributes (passes::instance_attr): agreed interface, not implemented on the draw side.
