@@ -14,6 +14,7 @@ Pointers checked (offsets in the 3D command / PDS heap, OWNGEN-NOTES, GFX-NOTES 
   in a buffer named as SPM (--spm-alloc VA:SIZE) and overlap no prepared buffer
   and no other runner buffer (--alloc VA:SIZE, the hidden list). A partial render
   writes there; unallocated means a page fault the first time the parameter buffer fills.
+- VDM word 18 -> state word 4: fragment PDS data; a DOUTU there -> non-zero USC program (per-draw program)
 - 0xed entry of st+0x14 (if bit 31)    -> per-pixel DOUTU block -> USC program; code >> 8 -> code word;
                                           word 3 -> DOUTI block (code word with the end bit after the pairs)
 A word is a block start when the word before it is zero or belongs to a 0x10-aligned slot boundary (the PDS heap
@@ -75,6 +76,15 @@ def check(d):
         if w(a + 4): errs.append('3D +0x54: second word %08x not 0' % w(a + 4))
     desc(cmd3(0x1c8), '3D +0x1c8 bg USC start'); code(cmd3(0x1cc), '3D +0x1cc bg code'); dma(cmd3(0x1d0), '3D +0x1d0 bg data')
     desc(cmd3(0x1e0), '3D +0x1e0 prbg USC start'); code(cmd3(0x1e4), '3D +0x1e4 prbg code'); dma(cmd3(0x1e8), '3D +0x1e8 prbg data')
+    # draw 0's fragment PDS data block (VDM stream word 18 -> full state, word 4 = PDS offset): a DOUTU there starts
+    # the per-draw program (blurBL 0xe000249900); it must name a non-zero USC program [ad3b, with a57a]
+    st = w(0xeb00002000 + 18 * 4)
+    if st is not None and w(0x8000000000 + (st << 2) + 16) is not None:
+        fa = PDS + w(0x8000000000 + (st << 2) + 16); start(fa, 'fragment PDS data (state word 4)')
+        blk = [w(fa + 4 * i) or 0 for i in range(16)]
+        for i in range(0, 12, 2):  # DOUTU sits on an even slot after the DOUTDs (0x10-byte block of up to 12 words)
+            if blk[i] >> 16 == 0x9 and blk[i] & 0xffff and blk[i + 1] < 0x100:
+                usc(blk[i], 'fragment PDS data DOUTU (per-draw program)')
     errs += spm_errs(w, extra_allocs) if strict_spm else []
     return errs
 
