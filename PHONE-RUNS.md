@@ -226,3 +226,6 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   - pm4 = pm3 with 7 more words from our passes.rs rules (`eot_desc_word`, `prbg_code`, `ed_word2`, `second_dma_word`, commit 3eb831d);
     8 words differ from pm3 (second DMA word 04003100, no c0 image-state copy at +0x40, as in the CLEAR captures). **PASS** 1024/1024.
     Still from captures: the clear program (12 words) and the second-background + DOUT U programs (25). PHONE-STOP put back.
+- 2026-12-18 00:42, under the user's yes for the `capintr` fit batch (vendor captures, captri12x, `$PVRSP/capintr`, predictions sha256 `4778d6f1…`). iOS 0.
+  - i_dot, i_sqrt, i_sqrt16, i_deriv, i_deriv16: **PASS** (exact predicted colours). m16_o0: captri exited with signal 11 (exit 139) on the host
+    side, no GPU fault reported; runcap stopped, m16_o2/m16_o6 not run. Blind runs not run. PHONE-STOP put back.
