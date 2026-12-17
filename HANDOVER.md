@@ -295,6 +295,8 @@ Target size: `pvr/tools/mksize.py` makes the 64x64 inputs from the 32x32 ones (e
 those two sizes, not run on the GPU). Uncompressed targets: not captured yet, plan of 16 captures in `pvr/TARGET-NOTES.md`.
 Rust: `smelt/` (crate `smelt-kmd`) is the kernel interface layer; its `tri` example sends the same packets as `rawtri --dry --kick` (330 of 330), not run on
 the phone. Use the nightly-2026-11-03 toolchain by path and `cargo --offline` (see `smelt/README.md`).
+Compiler: `compiler/` takes AIR to a register-allocated IR (straight-line code; checked with an interpreter); most GPU operations the first shader pair needs
+are not decoded yet (`compiler/README.md`).
 M0 (which Metal calls iOS uses): reims-vgpu's own recorder does it, no new APK; procedure and analysis script in `M0-NOTES.md`, not recorded yet.
 The recording holds Apple shaders and screen contents: keep it outside every repository.
 

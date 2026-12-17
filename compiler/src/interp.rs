@@ -1,0 +1,139 @@
+//! Interpreter for scalar IR, in SSA form or with the register allocation applied.
+
+use crate::ir::{BinOp, CastOp, Func, Input, Op, Output, Scalar};
+use crate::passes::cmp;
+use crate::regalloc::Allocation;
+use crate::Error;
+use std::collections::BTreeMap;
+
+/// Inputs of one invocation: input components and buffer words.
+#[derive(Clone, Debug, Default)]
+pub struct Env {
+    pub inputs: BTreeMap<(Input, u8), u32>,
+    pub buffers: BTreeMap<u32, Vec<u32>>,
+}
+
+impl Env {
+    pub fn set(&mut self, input: Input, vals: &[u32]) -> &mut Self {
+        for (k, v) in vals.iter().enumerate() {
+            self.inputs.insert((input.clone(), k as u8), *v);
+        }
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Result_ {
+    pub outputs: BTreeMap<(Output, u8), u32>,
+    pub buffers: BTreeMap<u32, Vec<u32>>,
+}
+
+fn bin(o: BinOp, x: u32, y: u32) -> Result<u32, Error> {
+    let (fx, fy) = (f32::from_bits(x), f32::from_bits(y));
+    let ub = |what: &str| Err(Error::Interp(format!("undefined behaviour: {what}")));
+    Ok(match o {
+        BinOp::Add => x.wrapping_add(y),
+        BinOp::Sub => x.wrapping_sub(y),
+        BinOp::Mul => x.wrapping_mul(y),
+        BinOp::UDiv | BinOp::URem | BinOp::SDiv | BinOp::SRem if y == 0 => return ub("division by zero"),
+        BinOp::UDiv => x / y,
+        BinOp::URem => x % y,
+        BinOp::SDiv => (x as i32).wrapping_div(y as i32) as u32,
+        BinOp::SRem => (x as i32).wrapping_rem(y as i32) as u32,
+        BinOp::Shl | BinOp::LShr | BinOp::AShr if y >= 32 => return ub("shift >= 32"),
+        BinOp::Shl => x << y,
+        BinOp::LShr => x >> y,
+        BinOp::AShr => ((x as i32) >> y) as u32,
+        BinOp::And => x & y,
+        BinOp::Or => x | y,
+        BinOp::Xor => x ^ y,
+        BinOp::FAdd => (fx + fy).to_bits(),
+        BinOp::FSub => (fx - fy).to_bits(),
+        BinOp::FMul => (fx * fy).to_bits(),
+        BinOp::FDiv => (fx / fy).to_bits(),
+    })
+}
+
+fn cast(o: CastOp, x: u32) -> u32 {
+    let f = f32::from_bits(x);
+    match o {
+        CastOp::ZExtBool | CastOp::TruncBool => x & 1,
+        CastOp::SExtBool => (x & 1).wrapping_neg(),
+        CastOp::SIToF => (x as i32 as f32).to_bits(),
+        CastOp::UIToF => (x as f32).to_bits(),
+        // Out of range is poison in LLVM; the interpreter chooses to saturate (NaN -> 0), as Rust's `as`.
+        // The folder never folds those cases.
+        CastOp::FToSI => f as i32 as u32,
+        CastOp::FToUI => f as u32,
+        CastOp::Bitcast => x,
+    }
+}
+
+/// Run scalar IR. With `alloc`, every value lives in its physical register of a register file
+/// of `alloc.num_regs` and is read back from there, so a wrong allocation changes the result.
+pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, Error> {
+    if !f.is_scalar() {
+        return Err(Error::Interp("the interpreter runs scalar IR (run scalarise first)".into()));
+    }
+    let n = f.insts.len();
+    let mut ssa: Vec<Option<u32>> = vec![None; n];
+    let mut regs: Vec<Option<u32>> = vec![None; alloc.map_or(0, |a| a.num_regs as usize)];
+    let mut buffers = env.buffers.clone();
+    let mut outputs = BTreeMap::new();
+    for (i, inst) in f.insts.iter().enumerate() {
+        let get = |v: u32, ssa: &Vec<Option<u32>>, regs: &Vec<Option<u32>>| -> Result<u32, Error> {
+            let x = match alloc {
+                Some(a) => regs[a.reg[v as usize].expect("allocated") as usize],
+                None => ssa[v as usize],
+            };
+            x.ok_or_else(|| Error::Interp(format!("v{i} reads undef v{v}")))
+        };
+        let r: Option<u32> = match &inst.op {
+            Op::Const(l) => l[0],
+            Op::Input { input, comp } => Some(
+                *env.inputs.get(&(input.clone(), *comp)).ok_or_else(|| Error::Interp(format!("input {input:?}.{comp} not given")))?,
+            ),
+            Op::LoadBuf { binding, offset } => {
+                let o = get(*offset, &ssa, &regs)?;
+                let b = buffers.get(binding).ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
+                if o % 4 != 0 || (o / 4) as usize >= b.len() {
+                    return Err(Error::Interp(format!("load out of buffer {binding} at {o}")));
+                }
+                Some(b[(o / 4) as usize])
+            }
+            Op::StoreBuf { binding, offset, val } => {
+                let (o, x) = (get(*offset, &ssa, &regs)?, get(*val, &ssa, &regs)?);
+                let b = buffers.get_mut(binding).ok_or_else(|| Error::Interp(format!("buffer {binding} not given")))?;
+                if o % 4 != 0 || (o / 4) as usize >= b.len() {
+                    return Err(Error::Interp(format!("store out of buffer {binding} at {o}")));
+                }
+                b[(o / 4) as usize] = x;
+                None
+            }
+            Op::Output { output, comp, val } => {
+                outputs.insert((output.clone(), *comp), get(*val, &ssa, &regs)?);
+                None
+            }
+            Op::Bin(o, a, b) => Some(bin(*o, get(*a, &ssa, &regs)?, get(*b, &ssa, &regs)?)?),
+            Op::FNeg(a) => Some(get(*a, &ssa, &regs)? ^ 0x8000_0000),
+            Op::Cmp(p, a, b) => Some(cmp(*p, get(*a, &ssa, &regs)?, get(*b, &ssa, &regs)?) as u32),
+            Op::Cast(o, a) => Some(cast(*o, get(*a, &ssa, &regs)?)),
+            Op::Select(c, t, e) => {
+                let c = get(*c, &ssa, &regs)?;
+                Some(get(if c & 1 == 1 { *t } else { *e }, &ssa, &regs)?)
+            }
+            Op::Extract(..) | Op::Insert(..) | Op::Shuffle(..) => unreachable!("scalar IR"),
+        };
+        let r = match (r, inst.ty.s) {
+            (Some(x), Scalar::Bool) => Some(x & 1),
+            (r, _) => r,
+        };
+        if inst.op.defines() {
+            match alloc {
+                Some(a) => regs[a.reg[i].expect("allocated") as usize] = r,
+                None => ssa[i] = r,
+            }
+        }
+    }
+    Ok(Result_ { outputs, buffers })
+}

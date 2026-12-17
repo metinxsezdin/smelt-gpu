@@ -1,0 +1,588 @@
+//! AIR (as canonicalized by metal2vulkan-air) -> our IR. Anything outside the straight-line,
+//! 32-bit subset is an `Error::Unsupported` naming the AIR construct; nothing is guessed.
+
+use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Output, Scalar, Stage, Ty, V};
+use crate::Error;
+use metal2vulkan_air::abi::{Builtin, Interpolation, OutputRole, ParamRole, Stage as AStage};
+use metal2vulkan_air::budget::{Budget, Meter};
+use metal2vulkan_air::ir::{self as air, Const, ConstId, Module, Type, TypeId, Value};
+use metal2vulkan_air::ir::{BinOp as ABin, CastOp as ACast, FloatPredicate as FP, InstKind, IntPredicate as IP};
+use metal2vulkan_air::intrinsics::{AirIntrinsic, Elem, NumKind};
+use metal2vulkan_air::ir::Callee;
+use metal2vulkan_air::{container, Entry, SpecRequest};
+use std::collections::HashMap;
+
+fn unsup(s: impl Into<String>) -> Error {
+    Error::Unsupported(s.into())
+}
+
+/// The bitcode of `entry` in a metallib, a wrapped .air, or raw bitcode.
+pub fn bitcode_of<'a>(bytes: &'a [u8], entry: &str) -> Result<&'a [u8], Error> {
+    match container::parse(bytes).map_err(|e| Error::Air(format!("{e:?}")))? {
+        container::Library::Module(m) => Ok(m.stream),
+        container::Library::Metallib(lib) => {
+            let f = lib.functions.iter().find(|f| f.name == entry);
+            let f = f.ok_or_else(|| Error::Air(format!("no function {entry} in the metallib")))?;
+            container::bitcode_stream(f.bitcode).map(|(_, s)| s).map_err(|e| Error::Air(format!("{e:?}")))
+        }
+    }
+}
+
+/// Decode and canonicalize one entry point with metal2vulkan-air (no function constants).
+pub fn specialize(bytes: &[u8], entry: &str) -> Result<Entry, Error> {
+    let bc = bitcode_of(bytes, entry)?;
+    let mut m = Meter::new(&Budget::default());
+    let d = metal2vulkan_air::decode(bc, &mut m).map_err(|e| Error::Air(format!("decode: {e:?}")))?;
+    let r = SpecRequest { entry: entry.to_owned(), ..Default::default() };
+    metal2vulkan_air::specialize(d, &r, &mut m).map_err(|e| Error::Air(format!("specialize: {e:?}")))
+}
+
+/// Read AIR bytes and lower `entry` to our IR.
+pub fn lower_bytes(bytes: &[u8], entry: &str) -> Result<Func, Error> {
+    lower(&specialize(bytes, entry)?)
+}
+
+/// A lowered AIR value.
+#[derive(Clone, Debug)]
+enum LV {
+    Val(V),
+    /// A pointer into buffer `binding`: byte offset `off` plus the I32 value `dyn_off`.
+    Ptr { binding: u32, off: u32, dyn_off: Option<V> },
+    /// A struct/array value (the returned struct).
+    Agg(Vec<Option<LV>>),
+    /// An i64 that is the sign/zero extension of an I32 value: only usable as a GEP index.
+    Wide(V),
+}
+
+struct Cx<'a> {
+    m: &'a Module,
+    f: Func,
+    vals: HashMap<Value, LV>,
+    consts: HashMap<ConstId, LV>,
+}
+
+impl<'a> Cx<'a> {
+    fn ty(&self, t: TypeId) -> &'a Type {
+        self.m.types().get(t).expect("verified module")
+    }
+
+    /// Our type for an AIR first-class value type.
+    fn our_ty(&self, t: TypeId) -> Result<Ty, Error> {
+        let scalar = |t: &Type| match t {
+            Type::Int(1) => Ok(Scalar::Bool),
+            Type::Int(32) => Ok(Scalar::I32),
+            Type::Float => Ok(Scalar::F32),
+            Type::Half | Type::BFloat => Err(unsup(format!("16-bit float type {t:?}"))),
+            Type::Int(16) | Type::Int(8) => Err(unsup(format!("narrow integer type {t:?}"))),
+            other => Err(unsup(format!("type {other:?}"))),
+        };
+        match self.ty(t) {
+            Type::Vector { elem, len } if *len <= 4 => Ok(Ty { s: scalar(self.ty(*elem))?, lanes: *len as u8 }),
+            Type::Vector { len, .. } => Err(unsup(format!("vector of {len} lanes"))),
+            other => Ok(Ty::scalar(scalar(other)?)),
+        }
+    }
+
+    /// Size and alignment in bytes, for GEP offsets (computed from the types, not the data layout).
+    fn size_align(&self, t: TypeId) -> Result<(u32, u32), Error> {
+        Ok(match self.ty(t) {
+            Type::Int(8) => (1, 1),
+            Type::Int(16) | Type::Half => (2, 2),
+            Type::Int(32) | Type::Float => (4, 4),
+            Type::Vector { elem, len } => {
+                let (s, _) = self.size_align(*elem)?;
+                let n = (s * len).next_power_of_two();
+                (n, n)
+            }
+            Type::Array { elem, len } => {
+                let (s, a) = self.size_align(*elem)?;
+                (s * *len as u32, a)
+            }
+            Type::Struct { fields, packed, .. } => {
+                let (mut off, mut al) = (0u32, 1u32);
+                for fl in fields.iter() {
+                    let (s, a) = self.size_align(*fl)?;
+                    let a = if *packed { 1 } else { a };
+                    off = off.div_ceil(a) * a + s;
+                    al = al.max(a);
+                }
+                (off.div_ceil(al) * al, al)
+            }
+            other => return Err(unsup(format!("type {other:?} in an address computation"))),
+        })
+    }
+
+    fn field_offset(&self, fields: &[TypeId], packed: bool, k: usize) -> Result<u32, Error> {
+        let mut off = 0u32;
+        for (i, fl) in fields.iter().enumerate() {
+            let (s, a) = self.size_align(*fl)?;
+            let a = if packed { 1 } else { a };
+            off = off.div_ceil(a) * a;
+            if i == k {
+                return Ok(off);
+            }
+            off += s;
+        }
+        Err(Error::Invalid("struct field out of range".into()))
+    }
+
+    fn constant(&mut self, c: ConstId) -> Result<LV, Error> {
+        if let Some(lv) = self.consts.get(&c) {
+            return Ok(lv.clone());
+        }
+        let k = self.m.consts().get(c).expect("verified module").clone();
+        let lv = match (self.ty(k.ty), &k.value) {
+            (Type::Struct { fields, .. }, v) => {
+                let elems: Vec<Option<ConstId>> = match v {
+                    Const::Aggregate(e) => e.iter().map(|x| Some(*x)).collect(),
+                    Const::Undef | Const::Poison => vec![None; fields.len()],
+                    other => return Err(unsup(format!("struct constant {other:?}"))),
+                };
+                let mut out = vec![];
+                for e in elems {
+                    out.push(match e {
+                        Some(e) => Some(self.constant(e)?),
+                        None => None,
+                    });
+                }
+                LV::Agg(out)
+            }
+            _ => {
+                let ty = self.our_ty(k.ty)?;
+                let n = ty.lanes as usize;
+                let lanes: Vec<Option<u32>> = match &k.value {
+                    Const::Int(v) => vec![Some(*v as u32); n],
+                    Const::Float(b) => vec![Some(*b as u32); n],
+                    Const::Null => vec![Some(0); n],
+                    Const::Undef | Const::Poison => vec![None; n],
+                    Const::Aggregate(e) => {
+                        let mut l = vec![];
+                        for x in e.iter() {
+                            let x = self.m.consts().get(*x).expect("verified");
+                            l.push(match x.value {
+                                Const::Int(v) => Some(v as u32),
+                                Const::Float(b) => Some(b as u32),
+                                Const::Null => Some(0),
+                                Const::Undef | Const::Poison => None,
+                                ref o => return Err(unsup(format!("vector constant lane {o:?}"))),
+                            });
+                        }
+                        l
+                    }
+                    other => return Err(unsup(format!("constant {other:?}"))),
+                };
+                LV::Val(self.f.push(ty, Op::Const(lanes)))
+            }
+        };
+        self.consts.insert(c, lv.clone());
+        Ok(lv)
+    }
+
+    fn lv(&mut self, v: Value) -> Result<LV, Error> {
+        match v {
+            Value::Const(c) => self.constant(c),
+            _ => self.vals.get(&v).cloned().ok_or_else(|| unsup(format!("use of an unlowered value {v:?}"))),
+        }
+    }
+
+    fn val(&mut self, v: Value) -> Result<V, Error> {
+        match self.lv(v)? {
+            LV::Val(x) => Ok(x),
+            other => Err(unsup(format!("{other:?} used as a plain value"))),
+        }
+    }
+
+    fn i32_const(&mut self, k: u32) -> V {
+        self.f.push(Ty::scalar(Scalar::I32), Op::Const(vec![Some(k)]))
+    }
+
+    /// The byte offset of a pointer as one I32 value.
+    fn offset_value(&mut self, off: u32, dyn_off: Option<V>) -> V {
+        let k = self.i32_const(off);
+        match dyn_off {
+            None => k,
+            Some(d) if off == 0 => d,
+            Some(d) => self.f.push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Add, d, k)),
+        }
+    }
+
+    /// `base + idx * stride` into the dynamic offset.
+    fn add_index(&mut self, dyn_off: Option<V>, off: &mut u32, idx: Value, stride: u32) -> Result<Option<V>, Error> {
+        if let Value::Const(c) = idx {
+            if let Some(Const::Int(k)) = self.m.consts().get(c).map(|k| &k.value) {
+                *off = off.wrapping_add((*k as u32).wrapping_mul(stride));
+                return Ok(dyn_off);
+            }
+        }
+        let i = match self.lv(idx)? {
+            LV::Wide(v) | LV::Val(v) => v,
+            other => return Err(unsup(format!("GEP index {other:?}"))),
+        };
+        if self.f.ty(i) != Ty::scalar(Scalar::I32) {
+            return Err(unsup("GEP index that is not a 32-bit integer"));
+        }
+        let s = self.i32_const(stride);
+        let scaled = self.f.push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Mul, i, s));
+        Ok(Some(match dyn_off {
+            None => scaled,
+            Some(d) => self.f.push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Add, d, scaled)),
+        }))
+    }
+}
+
+fn bin(op: ABin) -> BinOp {
+    match op {
+        ABin::Add => BinOp::Add,
+        ABin::Sub => BinOp::Sub,
+        ABin::Mul => BinOp::Mul,
+        ABin::UDiv => BinOp::UDiv,
+        ABin::SDiv => BinOp::SDiv,
+        ABin::URem => BinOp::URem,
+        ABin::SRem => BinOp::SRem,
+        ABin::Shl => BinOp::Shl,
+        ABin::LShr => BinOp::LShr,
+        ABin::AShr => BinOp::AShr,
+        ABin::And => BinOp::And,
+        ABin::Or => BinOp::Or,
+        ABin::Xor => BinOp::Xor,
+        ABin::FAdd => BinOp::FAdd,
+        ABin::FSub => BinOp::FSub,
+        ABin::FMul => BinOp::FMul,
+        ABin::FDiv => BinOp::FDiv,
+        ABin::FRem => BinOp::FDiv, // never reached: refused before
+    }
+}
+
+fn fcmp(p: FP) -> Option<Cmp> {
+    let c = |lt, eq, gt, unordered| Some(Cmp::F { lt, eq, gt, unordered });
+    match p {
+        FP::Oeq => c(false, true, false, false),
+        FP::Ogt => c(false, false, true, false),
+        FP::Oge => c(false, true, true, false),
+        FP::Olt => c(true, false, false, false),
+        FP::Ole => c(true, true, false, false),
+        FP::One => c(true, false, true, false),
+        FP::Ueq => c(false, true, false, true),
+        FP::Ugt => c(false, false, true, true),
+        FP::Uge => c(false, true, true, true),
+        FP::Ult => c(true, false, false, true),
+        FP::Ule => c(true, true, false, true),
+        FP::Une => c(true, false, true, true),
+        _ => None,
+    }
+}
+
+fn icmp(p: IP) -> Cmp {
+    match p {
+        IP::Eq => Cmp::IEq,
+        IP::Ne => Cmp::INe,
+        IP::Ugt => Cmp::IUgt,
+        IP::Uge => Cmp::IUge,
+        IP::Ult => Cmp::IUlt,
+        IP::Ule => Cmp::IUle,
+        IP::Sgt => Cmp::ISgt,
+        IP::Sge => Cmp::ISge,
+        IP::Slt => Cmp::ISlt,
+        IP::Sle => Cmp::ISle,
+    }
+}
+
+fn key(k: &[u8]) -> String {
+    String::from_utf8_lossy(k).into_owned()
+}
+
+/// Lower a canonicalized entry point.
+pub fn lower(e: &Entry) -> Result<Func, Error> {
+    let m = &e.module;
+    let func = m.func(e.func).ok_or_else(|| Error::Invalid("entry function missing".into()))?;
+    let body = func.body.as_ref().ok_or_else(|| Error::Invalid("entry has no body".into()))?;
+    let stage = match e.ep.stage {
+        AStage::Vertex { patch: None } => Stage::Vertex,
+        AStage::Fragment { .. } => Stage::Fragment,
+        AStage::Kernel { .. } => Stage::Kernel,
+        ref s => return Err(unsup(format!("stage {s:?}"))),
+    };
+    if body.blocks.len() != 1 {
+        return Err(unsup(format!("control flow: {} basic blocks (branches are not supported yet)", body.blocks.len())));
+    }
+    let name = String::from_utf8_lossy(m.symbols().get(func.name).unwrap_or(b"?")).into_owned();
+    let mut cx = Cx { m, f: Func { name, stage, insts: vec![] }, vals: HashMap::new(), consts: HashMap::new() };
+    let Type::Function { params, .. } = cx.ty(func.ty).clone() else {
+        return Err(Error::Invalid("entry type is not a function".into()));
+    };
+
+    // Parameters.
+    for pb in &e.ep.params {
+        let i = pb.param as usize;
+        let pty = *params.get(i).ok_or_else(|| Error::Invalid("parameter index".into()))?;
+        let lv = match &pb.role {
+            ParamRole::VertexInput { location } | ParamRole::StageIn { location } => {
+                let loc = match location.index {
+                    metal2vulkan_air::abi::AbiInt::Const(k) => k,
+                    _ => return Err(unsup("vertex input location from a function constant")),
+                };
+                let ty = cx.our_ty(pty)?;
+                LV::Val(cx.f.push(ty, Op::Input { input: Input::VertexAttr { location: loc }, comp: 0 }))
+            }
+            ParamRole::FragmentInput(v) => {
+                let ty = cx.our_ty(pty)?;
+                let flat = matches!(v.interpolation, Interpolation::Flat) || ty.s != Scalar::F32;
+                if let Interpolation::Smooth { sampling, .. } = v.interpolation {
+                    if !matches!(sampling, metal2vulkan_air::abi::Sampling::Center) {
+                        return Err(unsup(format!("varying sampling {sampling:?}")));
+                    }
+                }
+                LV::Val(cx.f.push(ty, Op::Input { input: Input::Varying { key: key(&v.key.0), flat }, comp: 0 }))
+            }
+            ParamRole::Builtin(b) => {
+                let name = match b {
+                    Builtin::Position(_) => "position",
+                    Builtin::VertexId => "vertex_id",
+                    Builtin::InstanceId => "instance_id",
+                    Builtin::ThreadPositionInGrid => "thread_position_in_grid",
+                    other => return Err(unsup(format!("builtin input {other:?}"))),
+                };
+                if pb.unused {
+                    continue;
+                }
+                let ty = cx.our_ty(pty)?;
+                LV::Val(cx.f.push(ty, Op::Input { input: Input::Builtin(name.into()), comp: 0 }))
+            }
+            ParamRole::Buffer(b) => {
+                let binding = match b.location.index {
+                    metal2vulkan_air::abi::AbiInt::Const(k) => k,
+                    _ => return Err(unsup("buffer index from a function constant")),
+                };
+                LV::Ptr { binding, off: 0, dyn_off: None }
+            }
+            ParamRole::Texture(_) => return Err(unsup("texture parameter (textures are not supported yet)")),
+            ParamRole::Sampler { .. } => return Err(unsup("sampler parameter (textures are not supported yet)")),
+            other => {
+                let s = format!("{other:?}");
+                return Err(unsup(format!("parameter role {}", s.split(['(', ' ', '{']).next().unwrap_or(&s))));
+            }
+        };
+        cx.vals.insert(Value::Arg(air::ArgIdx::new(pb.param)), lv);
+    }
+
+    // Outputs: by struct field (or field 0 for a non-struct return).
+    let mut outs: HashMap<u32, Output> = HashMap::new();
+    for ob in &e.ep.outputs {
+        let o = match &ob.role {
+            OutputRole::Position { .. } => Output::Position,
+            OutputRole::VertexOutput(k) => Output::Varying { key: key(&k.0) },
+            OutputRole::RenderTarget { attachment, index: 0, .. } => match attachment {
+                metal2vulkan_air::abi::AbiInt::Const(k) => Output::Color { target: *k },
+                _ => return Err(unsup("render target index from a function constant")),
+            },
+            other => return Err(unsup(format!("output role {other:?}"))),
+        };
+        outs.insert(ob.field, o);
+    }
+
+    for (id, inst) in body.insts.iter() {
+        let text = || metal2vulkan_air::ir::print::print_inst(m, id, inst);
+        let r = (|| -> Result<Option<LV>, Error> {
+            Ok(Some(match &inst.kind {
+                InstKind::BinOp { op: ABin::FRem, .. } => return Err(unsup("frem")),
+                InstKind::BinOp { op, a, b, .. } => {
+                    let ty = cx.our_ty(inst.ty)?;
+                    let (a, b) = (cx.val(*a)?, cx.val(*b)?);
+                    LV::Val(cx.f.push(ty, Op::Bin(bin(*op), a, b)))
+                }
+                InstKind::FNeg { v, .. } => {
+                    let ty = cx.our_ty(inst.ty)?;
+                    let v = cx.val(*v)?;
+                    LV::Val(cx.f.push(ty, Op::FNeg(v)))
+                }
+                InstKind::Cast { op: ACast::SExt | ACast::ZExt, v } if cx.ty(inst.ty) == &Type::Int(64) => {
+                    let v = cx.val(*v)?;
+                    if cx.f.ty(v) != Ty::scalar(Scalar::I32) {
+                        return Err(unsup("64-bit integer type"));
+                    }
+                    LV::Wide(v)
+                }
+                InstKind::Cast { op, v } => {
+                    let ty = cx.our_ty(inst.ty)?;
+                    let v = cx.val(*v)?;
+                    let from = cx.f.ty(v).s;
+                    let c = match (op, from, ty.s) {
+                        (ACast::ZExt, Scalar::Bool, Scalar::I32) => CastOp::ZExtBool,
+                        (ACast::SExt, Scalar::Bool, Scalar::I32) => CastOp::SExtBool,
+                        (ACast::Trunc, Scalar::I32, Scalar::Bool) => CastOp::TruncBool,
+                        (ACast::SIToFP, Scalar::I32, Scalar::F32) => CastOp::SIToF,
+                        (ACast::UIToFP, Scalar::I32, Scalar::F32) => CastOp::UIToF,
+                        (ACast::FPToSI, Scalar::F32, Scalar::I32) => CastOp::FToSI,
+                        (ACast::FPToUI, Scalar::F32, Scalar::I32) => CastOp::FToUI,
+                        (ACast::Bitcast, Scalar::I32, Scalar::F32) | (ACast::Bitcast, Scalar::F32, Scalar::I32) => CastOp::Bitcast,
+                        (ACast::Bitcast, a, b) if a == b => return Ok(Some(LV::Val(v))),
+                        _ => return Err(unsup(format!("cast {} from {from:?} to {:?}", op.mnemonic(), ty.s))),
+                    };
+                    LV::Val(cx.f.push(ty, Op::Cast(c, v)))
+                }
+                InstKind::ICmp { pred, a, b } => {
+                    let ty = cx.our_ty(inst.ty)?;
+                    let (a, b) = (cx.val(*a)?, cx.val(*b)?);
+                    LV::Val(cx.f.push(ty, Op::Cmp(icmp(*pred), a, b)))
+                }
+                InstKind::FCmp { pred, a, b, .. } => {
+                    let ty = cx.our_ty(inst.ty)?;
+                    let p = fcmp(*pred).ok_or_else(|| unsup(format!("fcmp {}", pred.mnemonic())))?;
+                    let (a, b) = (cx.val(*a)?, cx.val(*b)?);
+                    LV::Val(cx.f.push(ty, Op::Cmp(p, a, b)))
+                }
+                InstKind::Select { c, t, f, .. } => {
+                    let ty = cx.our_ty(inst.ty)?;
+                    let (c, t, f) = (cx.val(*c)?, cx.val(*t)?, cx.val(*f)?);
+                    if cx.f.ty(c).lanes != 1 && cx.f.ty(c).lanes != ty.lanes {
+                        return Err(Error::Invalid("select lanes".into()));
+                    }
+                    LV::Val(cx.f.push(ty, Op::Select(c, t, f)))
+                }
+                InstKind::ExtractElement { vec, idx } => {
+                    let ty = cx.our_ty(inst.ty)?;
+                    let k = const_index(m, *idx).ok_or_else(|| unsup("extractelement with a dynamic lane"))?;
+                    let v = cx.val(*vec)?;
+                    LV::Val(cx.f.push(ty, Op::Extract(v, k)))
+                }
+                InstKind::InsertElement { vec, elt, idx } => {
+                    let ty = cx.our_ty(inst.ty)?;
+                    let k = const_index(m, *idx).ok_or_else(|| unsup("insertelement with a dynamic lane"))?;
+                    let (v, x) = (cx.val(*vec)?, cx.val(*elt)?);
+                    LV::Val(cx.f.push(ty, Op::Insert(v, x, k)))
+                }
+                InstKind::ShuffleVector { a, b, mask } => {
+                    let ty = cx.our_ty(inst.ty)?;
+                    let (a, b) = (cx.val(*a)?, cx.val(*b)?);
+                    let mask = mask.iter().map(|x| x.map(|k| k as u8)).collect();
+                    LV::Val(cx.f.push(ty, Op::Shuffle(a, b, mask)))
+                }
+                InstKind::InsertValue { agg, val, indices } => {
+                    let [k] = **indices else { return Err(unsup("nested insertvalue")) };
+                    let mut a = match cx.lv(*agg)? {
+                        LV::Agg(a) => a,
+                        other => return Err(unsup(format!("insertvalue into {other:?}"))),
+                    };
+                    let v = cx.lv(*val)?;
+                    *a.get_mut(k as usize).ok_or_else(|| Error::Invalid("insertvalue index".into()))? = Some(v);
+                    LV::Agg(a)
+                }
+                InstKind::ExtractValue { agg, indices } => {
+                    let [k] = **indices else { return Err(unsup("nested extractvalue")) };
+                    match cx.lv(*agg)? {
+                        LV::Agg(a) => a.get(k as usize).cloned().flatten().ok_or_else(|| unsup("extractvalue of an undef member"))?,
+                        other => return Err(unsup(format!("extractvalue from {other:?}"))),
+                    }
+                }
+                InstKind::Gep { src_ty, base, indices, .. } => {
+                    let LV::Ptr { binding, mut off, mut dyn_off } = cx.lv(*base)? else {
+                        return Err(unsup("getelementptr on a pointer that is not a buffer parameter"));
+                    };
+                    let mut t = *src_ty;
+                    for (n, idx) in indices.iter().enumerate() {
+                        if n == 0 {
+                            let (s, _) = cx.size_align(t)?;
+                            dyn_off = cx.add_index(dyn_off, &mut off, *idx, s)?;
+                            continue;
+                        }
+                        match cx.ty(t).clone() {
+                            Type::Struct { fields, packed, .. } => {
+                                let k = const_index(m, *idx).ok_or_else(|| Error::Invalid("struct index".into()))? as usize;
+                                off += cx.field_offset(&fields, packed, k)?;
+                                t = fields[k];
+                            }
+                            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                                let (s, _) = cx.size_align(elem)?;
+                                dyn_off = cx.add_index(dyn_off, &mut off, *idx, s)?;
+                                t = elem;
+                            }
+                            other => return Err(unsup(format!("getelementptr into {other:?}"))),
+                        }
+                    }
+                    LV::Ptr { binding, off, dyn_off }
+                }
+                InstKind::Load { ptr, volatile: false, atomic: None, .. } => {
+                    let LV::Ptr { binding, off, dyn_off } = cx.lv(*ptr)? else {
+                        return Err(unsup("load from a pointer that is not a buffer parameter"));
+                    };
+                    let ty = cx.our_ty(inst.ty)?;
+                    if ty.s == Scalar::Bool {
+                        return Err(unsup("load of a bool"));
+                    }
+                    let o = cx.offset_value(off, dyn_off);
+                    LV::Val(cx.f.push(ty, Op::LoadBuf { binding, offset: o }))
+                }
+                InstKind::Store { val, ptr, volatile: false, atomic: None, .. } => {
+                    let LV::Ptr { binding, off, dyn_off } = cx.lv(*ptr)? else {
+                        return Err(unsup("store to a pointer that is not a buffer parameter"));
+                    };
+                    let v = cx.val(*val)?;
+                    if cx.f.ty(v).s == Scalar::Bool {
+                        return Err(unsup("store of a bool"));
+                    }
+                    let o = cx.offset_value(off, dyn_off);
+                    cx.f.push(Ty::NONE, Op::StoreBuf { binding, offset: o, val: v });
+                    return Ok(None);
+                }
+                InstKind::Ret(None) => return Ok(None),
+                InstKind::Ret(Some(v)) => {
+                    let parts: Vec<(u32, Option<LV>)> = match cx.lv(*v)? {
+                        LV::Agg(a) => a.into_iter().enumerate().map(|(i, x)| (i as u32, x)).collect(),
+                        x => vec![(0, Some(x))],
+                    };
+                    for (field, x) in parts {
+                        let Some(o) = outs.get(&field).cloned() else { continue };
+                        let Some(LV::Val(x)) = x else {
+                            return Err(unsup(format!("output field {field} is undef or not a plain value")));
+                        };
+                        cx.f.push(Ty::NONE, Op::Output { output: o, comp: 0, val: x });
+                    }
+                    return Ok(None);
+                }
+                InstKind::Call(c) if matches!(c.callee, Callee::Air { op: AirIntrinsic::Convert(_), .. }) => {
+                    let Callee::Air { op: AirIntrinsic::Convert(cv), .. } = &c.callee else { unreachable!() };
+                    let plain = cv.src_fp8.is_none() && cv.rounding.is_none() && !cv.saturate;
+                    let op = match (cv.src.elem, cv.src_kind, cv.dst.elem, cv.dst_kind) {
+                        (Elem::I32, NumKind::Signed, Elem::F32, NumKind::Float) => CastOp::SIToF,
+                        (Elem::I32, NumKind::Unsigned, Elem::F32, NumKind::Float) => CastOp::UIToF,
+                        (Elem::F32, NumKind::Float, Elem::I32, NumKind::Signed) => CastOp::FToSI,
+                        (Elem::F32, NumKind::Float, Elem::I32, NumKind::Unsigned) => CastOp::FToUI,
+                        _ => return Err(unsup(format!("conversion {cv:?}"))),
+                    };
+                    if !plain || c.args.len() != 1 {
+                        return Err(unsup(format!("conversion with rounding/saturation/fp8 {cv:?}")));
+                    }
+                    let ty = cx.our_ty(inst.ty)?;
+                    let v = cx.val(c.args[0])?;
+                    LV::Val(cx.f.push(ty, Op::Cast(op, v)))
+                }
+                InstKind::Call(c) => {
+                    let name = c.callee.func().and_then(|f| m.func(f)).and_then(|f| m.symbols().get(f.name));
+                    let name = name.map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_else(|| "indirect call".into());
+                    return Err(unsup(format!("call to {name}")));
+                }
+                k => return Err(unsup(format!("instruction {:?}", k.opcode()))),
+            }))
+        })();
+        match r {
+            Ok(Some(lv)) => {
+                cx.vals.insert(Value::Inst(id), lv);
+            }
+            Ok(None) => {}
+            Err(Error::Unsupported(s)) => return Err(Error::Unsupported(format!("{s}: `{}`", text()))),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(cx.f)
+}
+
+fn const_index(m: &Module, v: Value) -> Option<u8> {
+    match v {
+        Value::Const(c) => match m.consts().get(c)?.value {
+            Const::Int(k) => u8::try_from(k).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+

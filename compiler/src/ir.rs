@@ -1,0 +1,218 @@
+//! Our IR: one straight-line function in SSA form. Value `v` is the result of instruction `v`;
+//! operands always name earlier instructions. Before `scalarise` values may be small vectors
+//! (1-4 lanes); after it every value has one lane.
+
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Scalar {
+    Bool,
+    I32,
+    F32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Ty {
+    pub s: Scalar,
+    pub lanes: u8,
+}
+
+impl Ty {
+    pub const NONE: Ty = Ty { s: Scalar::I32, lanes: 0 };
+    pub fn scalar(s: Scalar) -> Ty {
+        Ty { s, lanes: 1 }
+    }
+    pub fn lane(self) -> Ty {
+        Ty { s: self.s, lanes: 1 }
+    }
+}
+
+pub type V = u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+    Kernel,
+}
+
+/// Where an input comes from. `comp` is the first component the value holds.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Input {
+    VertexAttr { location: u32 },
+    Varying { key: String, flat: bool },
+    Builtin(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Output {
+    Position,
+    Varying { key: String },
+    Color { target: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    UDiv,
+    SDiv,
+    URem,
+    SRem,
+    Shl,
+    LShr,
+    AShr,
+    And,
+    Or,
+    Xor,
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CastOp {
+    /// i1 -> i32, 0/1.
+    ZExtBool,
+    /// i1 -> i32, 0/-1.
+    SExtBool,
+    /// i32 -> i1, low bit.
+    TruncBool,
+    SIToF,
+    UIToF,
+    FToSI,
+    FToUI,
+    /// i32 <-> f32, same bits.
+    Bitcast,
+}
+
+/// Comparison predicates. Float ones follow LLVM's ordered/unordered meaning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cmp {
+    IEq,
+    INe,
+    IUgt,
+    IUge,
+    IUlt,
+    IUle,
+    ISgt,
+    ISge,
+    ISlt,
+    ISle,
+    /// Float predicate as LLVM's: (ordered?, unordered?, lt, eq, gt) bits.
+    F { lt: bool, eq: bool, gt: bool, unordered: bool },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    /// One entry per lane: the lane's 32 bits, `None` for undef/poison.
+    Const(Vec<Option<u32>>),
+    Input { input: Input, comp: u8 },
+    /// Load the value's lanes from buffer `binding` at byte `offset` (an I32 value).
+    LoadBuf { binding: u32, offset: V },
+    StoreBuf { binding: u32, offset: V, val: V },
+    Bin(BinOp, V, V),
+    FNeg(V),
+    Cmp(Cmp, V, V),
+    Select(V, V, V),
+    Cast(CastOp, V),
+    Extract(V, u8),
+    Insert(V, V, u8),
+    /// Lanes of `a` then `b`; `None` = undef.
+    Shuffle(V, V, Vec<Option<u8>>),
+    Output { output: Output, comp: u8, val: V },
+}
+
+impl Op {
+    pub fn operands(&self) -> Vec<V> {
+        match self {
+            Op::Const(_) | Op::Input { .. } => vec![],
+            Op::LoadBuf { offset, .. } => vec![*offset],
+            Op::StoreBuf { offset, val, .. } => vec![*offset, *val],
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Shuffle(a, b, _) | Op::Insert(a, b, _) => vec![*a, *b],
+            Op::FNeg(a) | Op::Cast(_, a) | Op::Extract(a, _) => vec![*a],
+            Op::Select(c, t, f) => vec![*c, *t, *f],
+            Op::Output { val, .. } => vec![*val],
+        }
+    }
+    pub fn map_operands(&mut self, f: impl Fn(V) -> V) {
+        match self {
+            Op::Const(_) | Op::Input { .. } => {}
+            Op::LoadBuf { offset, .. } => *offset = f(*offset),
+            Op::StoreBuf { offset, val, .. } => {
+                *offset = f(*offset);
+                *val = f(*val)
+            }
+            Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Shuffle(a, b, _) | Op::Insert(a, b, _) => {
+                *a = f(*a);
+                *b = f(*b)
+            }
+            Op::FNeg(a) | Op::Cast(_, a) | Op::Extract(a, _) => *a = f(*a),
+            Op::Select(c, t, e) => {
+                *c = f(*c);
+                *t = f(*t);
+                *e = f(*e)
+            }
+            Op::Output { val, .. } => *val = f(*val),
+        }
+    }
+    /// Instructions that must be kept even when nothing reads them.
+    pub fn has_effect(&self) -> bool {
+        matches!(self, Op::StoreBuf { .. } | Op::Output { .. })
+    }
+    /// Whether the instruction defines a value (needs a register).
+    pub fn defines(&self) -> bool {
+        !self.has_effect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inst {
+    pub ty: Ty,
+    pub op: Op,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Func {
+    pub name: String,
+    pub stage: Stage,
+    pub insts: Vec<Inst>,
+}
+
+impl Func {
+    pub fn push(&mut self, ty: Ty, op: Op) -> V {
+        self.insts.push(Inst { ty, op });
+        (self.insts.len() - 1) as V
+    }
+    pub fn ty(&self, v: V) -> Ty {
+        self.insts[v as usize].ty
+    }
+    pub fn is_scalar(&self) -> bool {
+        self.insts.iter().all(|i| i.ty.lanes <= 1)
+    }
+}
+
+impl fmt::Display for Func {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{:?} {}", self.stage, self.name)?;
+        for (i, inst) in self.insts.iter().enumerate() {
+            if inst.op.defines() {
+                let t = format!("{:?}", inst.ty.s).to_lowercase();
+                let t = if inst.ty.lanes == 1 { t } else { format!("{t}x{}", inst.ty.lanes) };
+                write!(f, "  v{i}: {t} = ")?;
+            } else {
+                write!(f, "  ")?;
+            }
+            match &inst.op {
+                Op::Const(l) => {
+                    let s: Vec<String> = l.iter().map(|x| x.map_or("undef".into(), |b| format!("{b:#x}"))).collect();
+                    writeln!(f, "const {}", s.join(", "))?
+                }
+                op => writeln!(f, "{op:?}")?,
+            }
+        }
+        Ok(())
+    }
+}

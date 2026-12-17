@@ -1,0 +1,12 @@
+[package]
+name = "smelt-shaderc"
+version = "0.1.0"
+edition = "2021"
+publish = false
+# Licence still open; see README ("Licence").
+
+[dependencies]
+# THE ONE PLACE the metal2vulkan-air path is set. Change it here only.
+metal2vulkan-air = { path = "../../idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan-air" }
+
+[workspace]

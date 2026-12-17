@@ -1,0 +1,241 @@
+//! Passes over the straight-line IR: scalarise, constant folding, dead code.
+
+use crate::ir::{BinOp, CastOp, Cmp, Func, Op, Scalar, Ty, V};
+use crate::Error;
+
+/// Split every vector value into one value per lane. Vector ops (extract, insert, shuffle)
+/// disappear; loads/stores/inputs/outputs become one per component.
+pub fn scalarise(f: &Func) -> Result<Func, Error> {
+    let mut out = Func { name: f.name.clone(), stage: f.stage, insts: vec![] };
+    let mut lanes: Vec<Vec<V>> = Vec::with_capacity(f.insts.len());
+    let undef = |out: &mut Func, s: Scalar| out.push(Ty::scalar(s), Op::Const(vec![None]));
+    for inst in &f.insts {
+        let n = inst.ty.lanes as usize;
+        let t = inst.ty.lane();
+        // Lane `k` of operand `v`; a 1-lane operand used with a vector (select condition) broadcasts.
+        let ln = |lanes: &Vec<Vec<V>>, v: V, k: usize| {
+            let l = &lanes[v as usize];
+            if l.len() == 1 { l[0] } else { l[k] }
+        };
+        let r: Vec<V> = match &inst.op {
+            Op::Const(c) => c.iter().map(|x| out.push(t, Op::Const(vec![*x]))).collect(),
+            Op::Input { input, comp } => {
+                (0..n).map(|k| out.push(t, Op::Input { input: input.clone(), comp: comp + k as u8 })).collect()
+            }
+            Op::LoadBuf { binding, offset } => (0..n)
+                .map(|k| {
+                    let o = lane_offset(&mut out, lanes[*offset as usize][0], k);
+                    out.push(t, Op::LoadBuf { binding: *binding, offset: o })
+                })
+                .collect(),
+            Op::StoreBuf { binding, offset, val } => {
+                for (k, &x) in lanes[*val as usize].clone().iter().enumerate() {
+                    let o = lane_offset(&mut out, lanes[*offset as usize][0], k);
+                    out.push(Ty::NONE, Op::StoreBuf { binding: *binding, offset: o, val: x });
+                }
+                vec![]
+            }
+            Op::Output { output, comp, val } => {
+                for (k, &x) in lanes[*val as usize].clone().iter().enumerate() {
+                    out.push(Ty::NONE, Op::Output { output: output.clone(), comp: comp + k as u8, val: x });
+                }
+                vec![]
+            }
+            Op::Bin(o, a, b) => (0..n).map(|k| { let (a, b) = (ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Bin(*o, a, b)) }).collect(),
+            Op::Cmp(o, a, b) => (0..n).map(|k| { let (a, b) = (ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Cmp(*o, a, b)) }).collect(),
+            Op::FNeg(a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::FNeg(a)) }).collect(),
+            Op::Cast(o, a) => (0..n).map(|k| { let a = ln(&lanes, *a, k); out.push(t, Op::Cast(*o, a)) }).collect(),
+            Op::Select(c, a, b) => (0..n)
+                .map(|k| { let (c, a, b) = (ln(&lanes, *c, k), ln(&lanes, *a, k), ln(&lanes, *b, k)); out.push(t, Op::Select(c, a, b)) })
+                .collect(),
+            Op::Extract(v, k) => vec![lanes[*v as usize][*k as usize]],
+            Op::Insert(v, x, k) => {
+                let mut l = lanes[*v as usize].clone();
+                l[*k as usize] = lanes[*x as usize][0];
+                l
+            }
+            Op::Shuffle(a, b, mask) => {
+                let mut both = lanes[*a as usize].clone();
+                both.extend(&lanes[*b as usize]);
+                mask.iter()
+                    .map(|m| match m {
+                        Some(i) => both[*i as usize],
+                        None => undef(&mut out, t.s),
+                    })
+                    .collect()
+            }
+        };
+        lanes.push(r);
+    }
+    Ok(out)
+}
+
+fn lane_offset(out: &mut Func, base: V, k: usize) -> V {
+    if k == 0 {
+        return base;
+    }
+    let i = Ty::scalar(Scalar::I32);
+    let c = out.push(i, Op::Const(vec![Some(4 * k as u32)]));
+    out.push(i, Op::Bin(BinOp::Add, base, c))
+}
+
+fn konst(f: &Func, v: V) -> Option<u32> {
+    match &f.insts[v as usize].op {
+        Op::Const(l) if l.len() == 1 => l[0],
+        _ => None,
+    }
+}
+
+/// Subnormal (not zero): its folding would depend on whether the GPU flushes denormals, which is
+/// not known, so nothing touching one is folded.
+fn subnormal(b: u32) -> bool {
+    b & 0x7f80_0000 == 0 && b & 0x007f_ffff != 0
+}
+
+/// Constant folding on scalar IR, keeping Metal's float rules:
+/// - float add/sub/mul are folded in f32 (round to nearest even, as IEEE and Metal's default),
+///   never through f64; not folded when an input or the result is subnormal or the result is NaN;
+/// - fdiv is never folded (Metal allows 2.5 ulp for `/` without fast math, so the GPU result may
+///   differ from a correctly rounded fold);
+/// - fneg is a sign flip; no algebraic identities (x*0, x-x, x+0) on floats;
+/// - integer division by zero, signed overflow division and shifts >= 32 are not folded;
+/// - float -> int is folded only for in-range, non-NaN inputs;
+/// - select with a constant condition forwards the chosen operand.
+pub fn fold(f: &Func) -> Func {
+    let mut g = f.clone();
+    let mut alias: Vec<V> = (0..g.insts.len() as V).collect();
+    for i in 0..g.insts.len() {
+        let mut op = g.insts[i].op.clone();
+        op.map_operands(|v| alias[v as usize]);
+        let k = |v: V| konst(&g, v);
+        let ty = g.insts[i].ty;
+        let c = |x: u32| Some(Op::Const(vec![Some(x)]));
+        let new = match &op {
+            Op::Bin(o, a, b) => match (k(*a), k(*b)) {
+                (Some(x), Some(y)) => fold_bin(*o, x, y).and_then(c),
+                _ => None,
+            },
+            Op::FNeg(a) => k(*a).and_then(|x| c(x ^ 0x8000_0000)),
+            Op::Cmp(p, a, b) => match (k(*a), k(*b)) {
+                (Some(x), Some(y)) => fold_cmp(*p, x, y).and_then(|r| c(r as u32)),
+                _ => None,
+            },
+            Op::Cast(o, a) => k(*a).and_then(|x| fold_cast(*o, x)).and_then(c),
+            Op::Select(cnd, t, e) => {
+                if let Some(x) = k(*cnd) {
+                    alias[i] = if x & 1 == 1 { *t } else { *e };
+                }
+                None
+            }
+            _ => None,
+        };
+        let _ = ty;
+        g.insts[i].op = new.unwrap_or(op);
+    }
+    g
+}
+
+fn fold_bin(o: BinOp, x: u32, y: u32) -> Option<u32> {
+    let (fx, fy) = (f32::from_bits(x), f32::from_bits(y));
+    let float = |r: f32| {
+        let r = r.to_bits();
+        if subnormal(x) || subnormal(y) || subnormal(r) || f32::from_bits(r).is_nan() { None } else { Some(r) }
+    };
+    match o {
+        BinOp::Add => Some(x.wrapping_add(y)),
+        BinOp::Sub => Some(x.wrapping_sub(y)),
+        BinOp::Mul => Some(x.wrapping_mul(y)),
+        BinOp::And => Some(x & y),
+        BinOp::Or => Some(x | y),
+        BinOp::Xor => Some(x ^ y),
+        BinOp::Shl => (y < 32).then(|| x << y),
+        BinOp::LShr => (y < 32).then(|| x >> y),
+        BinOp::AShr => (y < 32).then(|| ((x as i32) >> y) as u32),
+        BinOp::UDiv => (y != 0).then(|| x / y),
+        BinOp::URem => (y != 0).then(|| x % y),
+        BinOp::SDiv => (y != 0 && !(x == 0x8000_0000 && y == u32::MAX)).then(|| ((x as i32) / (y as i32)) as u32),
+        BinOp::SRem => (y != 0 && !(x == 0x8000_0000 && y == u32::MAX)).then(|| ((x as i32) % (y as i32)) as u32),
+        BinOp::FAdd => float(fx + fy),
+        BinOp::FSub => float(fx - fy),
+        BinOp::FMul => float(fx * fy),
+        BinOp::FDiv => None,
+    }
+}
+
+pub fn cmp(p: Cmp, x: u32, y: u32) -> bool {
+    let (sx, sy) = (x as i32, y as i32);
+    match p {
+        Cmp::IEq => x == y,
+        Cmp::INe => x != y,
+        Cmp::IUgt => x > y,
+        Cmp::IUge => x >= y,
+        Cmp::IUlt => x < y,
+        Cmp::IUle => x <= y,
+        Cmp::ISgt => sx > sy,
+        Cmp::ISge => sx >= sy,
+        Cmp::ISlt => sx < sy,
+        Cmp::ISle => sx <= sy,
+        Cmp::F { lt, eq, gt, unordered } => {
+            let (a, b) = (f32::from_bits(x), f32::from_bits(y));
+            if a.is_nan() || b.is_nan() {
+                unordered
+            } else {
+                (lt && a < b) || (eq && a == b) || (gt && a > b)
+            }
+        }
+    }
+}
+
+fn fold_cmp(p: Cmp, x: u32, y: u32) -> Option<bool> {
+    if matches!(p, Cmp::F { .. }) && (subnormal(x) || subnormal(y)) {
+        return None;
+    }
+    Some(cmp(p, x, y))
+}
+
+fn fold_cast(o: CastOp, x: u32) -> Option<u32> {
+    let f = f32::from_bits(x);
+    match o {
+        CastOp::ZExtBool => Some(x & 1),
+        CastOp::SExtBool => Some(if x & 1 == 1 { u32::MAX } else { 0 }),
+        CastOp::TruncBool => Some(x & 1),
+        CastOp::SIToF => Some((x as i32 as f32).to_bits()),
+        CastOp::UIToF => Some((x as f32).to_bits()),
+        CastOp::FToSI => (!subnormal(x) && f > -2147483904.0 && f < 2147483648.0).then(|| f as i32 as u32),
+        CastOp::FToUI => (!subnormal(x) && f > -1.0 && f < 4294967296.0).then(|| f as u32),
+        CastOp::Bitcast => Some(x),
+    }
+}
+
+/// Remove instructions whose result nothing needs; renumber the rest.
+pub fn dce(f: &Func) -> Func {
+    let n = f.insts.len();
+    let mut live = vec![false; n];
+    for i in (0..n).rev() {
+        if f.insts[i].op.has_effect() {
+            live[i] = true;
+        }
+        if live[i] {
+            for v in f.insts[i].op.operands() {
+                live[v as usize] = true;
+            }
+        }
+    }
+    let mut map = vec![u32::MAX; n];
+    let mut out = Func { name: f.name.clone(), stage: f.stage, insts: vec![] };
+    for i in 0..n {
+        if live[i] {
+            let mut inst = f.insts[i].clone();
+            inst.op.map_operands(|v| map[v as usize]);
+            map[i] = out.insts.len() as V;
+            out.insts.push(inst);
+        }
+    }
+    out
+}
+
+/// The standard pipeline: scalarise, fold, dead code.
+pub fn optimise(f: &Func) -> Result<Func, Error> {
+    let s = scalarise(f)?;
+    Ok(dce(&fold(&s)))
+}
