@@ -236,6 +236,9 @@ v14, v18, v20, v26, v30; v05 also failed (y = 0.5x + 0.25 makes the triangle deg
 - v21 V: identical to v00 (the compiler folded `* 0.0`).
 
 ### 7.2 Output groups (one word, low 7 bits 0x3a, bit 31 = end of group)
+**Superseded by section 10.1** (slot and source decoded; A0 = nibble 5 below is wrong: nibble 4 = first attribute word,
+"bit 7 is not slot" and "varying programs break the shared rule" came from assuming group order = slot order).
+
 Sources are labelled mechanically by `tools/vtxout.py`: A0/A1 = first/second fetched attribute word, Sn = ao + position of
 the literal in the DMA'd block. Rule frozen on v00, v01, v03, v06, v18; everything else held out.
 
@@ -316,7 +319,7 @@ Output in scratchpad `vown/` (vendor data, not in the repository); run sheet `vo
 | R1 | none (`--vb`) | PASS, v00 map | vb replay or our vertex-buffer write broken (all '.' / '-' / fault) |
 | R2 | shift 4 in the vertex data | PASS (rawtri checks the shift) | GPU reads stale vertex data |
 | R3 | x <- A1, y <- A0 (bit 12 in groups 0, 1; = vendor v01 words) | exactly the v01 map (mirrored) | patch not reaching the program |
-| R4 | w <- S2 = 0.5 with the vendor v03 word `8220253a` | triangle doubled (`exp_r4.txt`) | wrong source or slot (z/w = 1.0 is not clipped: v03 drew with z = w) |
+| R4 | w <- S2 = 0.5 with the vendor v03 word `8220253a` | triangle doubled (`exp_r4.txt`) | wrong source or slot (z/w = 1.0 is not clipped: v03 drew with z = w = 1.0; note: in v03 that word writes z, section 10) |
 | R5 | w <- S2 with our word `822025ba` (bit 12 only, bit 7 kept) | = R4 | bit 7 takes part in source/slot |
 
 For the Rust `draw`: the same two things (6 floats at the vertex buffer, the USC words) once it replays the vb layout.
@@ -330,3 +333,77 @@ the shared numbering of varying programs.
 - **R4 failed:** the w group replaced by `8220253a` drew nothing (clear colour everywhere, no fault, the copy worked). So the reading
   "that word writes w from S2 = 0.5" is wrong or incomplete here (source, slot or bit 7). Not explained yet.
 - R5 was not run (stop rule).
+- **Explained (section 10.2):** `8220253a` = dst 2 (z) <- S2. In v03 the vendor emitted the w group before the z group
+  (both read the single literal 1.0), so the last group there writes z. R4 therefore wrote z twice and never wrote w. What
+  an unwritten output holds is not measured; "nothing drawn" fits any w <= 0 or garbage.
+
+## 10. Output groups decoded, vertex fetch decoded, R4 explained, batch cap5 (offline, 2026-12-17)
+
+### 10.1 Output group = (dst slot, source) [fit]
+Read from v00, v01, v06, v22, v24, v25 (FIT in `tools/vtxout.py`), checked on the other 25 captures of cap3 + cap4
+slot by slot: **25/25 captures, 110/110 slots, every program has dst 0..n-1 exactly once.** This is a fit consistent
+with 25 inspected captures, not a blind test: the rule was written after dumping all of them. v19 (all ALU) tests only
+the dst set; v15/v16 are matched by "a register holding the literal" (0.5 sits in several).
+
+| Bits | Field | Evidence |
+|---|---|---|
+| 7, 8-9 | dst bits 0, 1-2: slot 0-3 = gl_Position x y z w, 4.. varyings in location order, point size / clip at 4 with no varying | [fit] 31 programs |
+| 19 | dst bit 3 (slots 8-11) | [fit, 1 capture: v25, all four groups read the same S6] |
+| 12-13, 15 | source register bits 0-1, 2 (S4 = nibble 8, S5 = 9, S7 = b: v17 at ao 4, v22, v24) | [fit] |
+| 26 | source bit 3 (S8 v25 last group; S11/S12 non-last in v15/v16, second DMA ao 0xa) | [fit, 3 captures] |
+| 18 (+14) | bank: 1 = unified-store register R (the fetch DMA writes attribute word i to R(ao+i)); 0 = shared S; bit 14 = 1 exactly with bank 1 | [fit] / [meas] |
+| 16-17 | non-zero: ALU result (temp numbering not decoded) | [meas] |
+| 10-11 | 1,2,3,1,2,3 along the output groups of a program (resets after ALU in v14/v16/v17); not slot, not source | [meas], meaning [unk] |
+| 24 / 25 | not last / last output group | [meas] |
+| 20-23 | 22 on most groups, 20/21/23 vary | [unk] |
+Not seen: dst >= 16, source >= 16, R >= 4 read directly. First attribute word = R0 = nibble 4 [meas: v05 fetches one
+word, its x group reads nibble 4]. Shared literals: one register per distinct value, allocated in the order the
+emitted output groups first read them (v26 `.25, 1, .5`; v22 colours first) [fit]. Encoder: `vtxout.enc()` keeps all
+other bits of a vendor word.
+
+### 10.2 R4: the readings
+| Reading | v00-v30, cap4 | R1-R3 | R4 blank | Status |
+|---|---|---|---|---|
+| H1 (10.1): `8220253a` = z <- S2, w never written | all slots | yes | yes | **survives** |
+| H1 with bit 19 or bit 26 meaning something else | same (dst < 8 / src < 8 here) | yes | yes | survives (cap5 o05/o06/o20) |
+| old 7.2: nibble = absolute source, bit 8 = z/w, bit 7 inert | v22/v24 same word, two sources | yes | predicts doubled | ruled out |
+| slot = group order | v00 + v05 (group 0 reads pos.y: picture would be transposed) | R3 would be unchanged | - | ruled out [meas] |
+| bit 7 part of the source (src = nibble, b7) | v03 then reads two registers with one literal DMA'd | - | yes | ruled out (v03 drew) |
+| depth/w clipping of z/w = 0.5/0.5 | v03 drew with z/w = 1 | - | no | ruled out |
+| literal renumbering in v03 | v03 has one literal (S2); both its groups read S2 | - | no | ruled out |
+
+### 10.3 Vertex fetch (PDS word) and its data [fit on v00, v10, v12, v13; held-out 21/21 byte for byte]
+`vtx.py vbcheck DIR...` rebuilds code, data block and VDM w23 from the captri layout. Weak held-out: 16 of the 21 have
+v00's fetch; only v05, v07, v08, v11 vary it, and the w23 rule was read off v07/v08/v11. `vtx.py check` still 10/10.
+- Fetch word: bits 20-26 = stride as a 32-bit word index (incl. the 4 preloaded words; v12: words 4 and 5 = two
+  strides) [fit]; 7-10 base 64-bit reg; 0-3 DMA ctrl 64-bit reg; 4-6 = 1 [unk]; **bit 15 = instance rate** [meas, v13 only].
+- Data, first fit: one stride word per binding, then per binding {base, size = 3 x stride}, then per fetch
+  {base + offset, only when offset != 0 (v10: `00372008` next to the unoffset base)}, {ctrl, ctrl_hi}.
+- ctrl = last << 31 | ao << 13 | words (v07 3, v08 4, v05 1, v12 second fetch `80004002` ao 2, first not last);
+  **ctrl_hi = (q of the binding's {base, size}) << 1 | 1**: 7 (q3), 0xd (q6, v12) [fit]. The earlier "count << 1 | 1" guess is dead.
+- Two attributes in one binding (v11) come as ONE 4-word fetch [meas]; vec4 needs no shared program (v08: stream starts
+  at the VDM words, no 7 shared words) [meas].
+- VDM w23 bits 22+ = ceil(input words / 2): 0 (v18), 1 (1-2 words), 2 (3-4 words: v07 v08 v11 v12) [fit].
+
+Score of the genvert predictions (unchanged): v07 R, v08 R, v09 R, v12 R; v10 P (stride right; code changed
+`00400296`, base + 8 in a new pair, data[2:3] kept); v11 P (adds right; one 4-word fetch, not two); v13 P (the fetch word
+changes, bit 15, not field value 2); v19 P (12 words right, ao 0 not 1). **4 R, 4 P, 0 W.**
+
+### 10.4 Single runs that separate better than captures (patches in `vown/stage`, RUNS.txt updated)
+| Run | Patch | H1 | bit 7 inert |
+|---|---|---|---|
+| R5 | w group -> `822025ba` (dst 3 <- S2 = 0.5) | doubled triangle `exp_r4.txt` | blank (= R4) |
+| R6 | bit 7 only in groups 0/1: `8144543a 814448ba` | v01 map `exp_r3.txt` | v00 map `exp_r1.txt` |
+| R7 | bits 10-11 cleared in all 4 groups | v00 map if the counter is not used | - (anything else: the encoder must emit it) |
+R5 + R6 settle slot and bit 7 on the GPU with our own words, no depth risk in R6. Do them before cap5.
+
+### 10.5 Batch cap5 (`sh/genvout.py SP/cap5`, 23 runs, all compiled with the NDK glslc, `runcap.py --list`: 0 problems)
+Predictions per hypothesis in `SP/cap5/pred.txt`, slot values in `SP/cap5/src.json` (read by `vtxout.py SP/cap5/out`).
+Every varying feeds the fragment output (sum of literal vectors = c3965a21, tol 1, or the floats themselves).
+- o01/o02 permuted vec4 attribute (distinct R sources), o19 swapped x/y + distinct z literal: slot vs order.
+- o04-o07 1-4 vec4 varyings, all literals distinct (S up to S19, dst up to 19): bit 19 with distinct sources (H19),
+  bit 26 on non-last groups (H26), the unseen dst bit 4 and source bit 4; o08 same with reverse source order.
+- o09-o12 1-4 float varyings, o13 two vec2: packed (Pk) or 4-aligned (Al) slots.
+- o14-o16, o22 second binding: R4/R5 read directly (bit 15 in bank 1), vec3 + 2nd attribute at R3 or R4 (Ao3/Ao4).
+- o17/o18 point size / clip with a varying (Ps4/PsN); o20 repeated literal at dst 4-11 then distinct (H19);
+  o21 flat + smooth; o00 control (= v00).

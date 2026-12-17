@@ -6,6 +6,7 @@ decoder and builder. See pvr/VERTEX-NOTES.md for what is measured, inferred or g
   vtx.py show TRI FRAG NAME    decode one capture: stream, PDS data blocks, PDS code, vertex USC groups
   vtx.py check TRI FRAG        rebuild every object from named fields for every capture and compare byte for byte;
                                prints the fit set and the held-out set separately
+  vtx.py vbcheck DIR...        vertex fetch (formats, stride, offset, 2nd binding, instance rate): rebuild + compare
   vtx.py build [--vb] [--w N] [--h N] [--tris N] [--cb VA]   print the words the builder makes for one draw
 
 TRI = folder with the captri fulllog captures (rNN_*.log + .map.ta3d, r03_va.va.ta3d, runs.txt), FRAG = folder with
@@ -34,10 +35,33 @@ def dout(dst, src0, src1, end=0, cc=0):
     return 0xf << 28 | cc << 27 | end << 26 | src1 << 10 | src0 << 3 | dst
 
 
-def vfetch(stride_w, base_q, ctrl_q, idx=0, b4=1):
-    """[guess, one sample] the vb=1 vertex PDS word 00400195 split as: 19-26 stride (32-bit field), 11-18 index
-    (field 0 = preloaded word 0), 7-10 base (64-bit reg), 4-6 = 1 (unknown), 0-3 DMA control (64-bit reg)."""
-    return stride_w << 19 | idx << 11 | base_q << 7 | b4 << 4 | ctrl_q
+def vfetch(stride_word, base_q, ctrl_q, inst=0):
+    """Vertex fetch word (VERTEX-NOTES 10.3). 20-26 stride: 32-bit word index (with the 4 preloaded words) [fit: v12
+    has strides in words 4 and 5]; 15 instance rate [meas, v13 only]; 7-10 base address (64-bit reg); 4-6 = 1 [unk];
+    0-3 DMA ctrl (64-bit reg). 00400195 = stride word 4, base q3, ctrl q5."""
+    return stride_word << 20 | inst << 15 | base_q << 7 | 1 << 4 | ctrl_q
+
+
+def vb_fetch(bindings, attrs, s):
+    """Operands of the vertex fetches into Slots s, vendor order [fit v00, v10, v12]: one stride word per binding,
+    then per binding {base, size}, then per fetch of that binding {base + offset (only if offset != 0)}, {ctrl, ctrl_hi}.
+    ctrl_hi = (q of the binding's {base, size}) << 1 | 1 [fit: 7 = q3 in v00/v07/v08/v10/v11, 0xd = q6 in v12].
+    bindings: [dict(stride, addr, size, inst)]; attrs: [dict(binding, off, ao, n)] (one entry per fetch DMA).
+    Returns the list of fetch code words."""
+    st = [s.put([b['stride']]) for b in bindings]
+    code = []
+    for bi, b in enumerate(bindings):
+        dq = s.put([b['addr'] & 0xffffffff, b['addr'] >> 32]) // 2; s.put([b['size'], 0])
+        for k, at in enumerate(attrs):
+            if at['binding'] != bi: continue
+            bq = dq
+            if at.get('off'):
+                a = b['addr'] + at['off']; bq = s.put([a & 0xffffffff, a >> 32]) // 2
+            last = int(k == len(attrs) - 1)
+            c = at['ctrl'] if 'ctrl' in at else last << 31 | at['ao'] << 13 | at['n']
+            cq = s.put([c, at.get('ctrl_hi', dq << 1 | 1)]) // 2
+            code.append(vfetch(st[bi], bq, cq, b.get('inst', 0)))
+    return code
 
 
 def ctrl(ao, n, last=1, common=1):
@@ -74,9 +98,10 @@ def dma_program(dmas, usc=None, usc_hi=0, preload=0, w=None, fetch=None):
     if w:
         c = s.put([w[1]]); code.append(('W', w[0], c))
     if fetch:
-        st = s.put([fetch['stride']]); b = s.put([fetch['addr'] & 0xffffffff, fetch['addr'] >> 32])
-        s.put([fetch['size'], 0]); k = s.put([fetch['ctrl'], fetch['ctrl_hi']])
-        code.append(('F', st, b, k))
+        if 'bindings' not in fetch:             # old single-binding form (inputs()): one fetch, ctrl given
+            fetch = dict(bindings=[dict(stride=fetch['stride'], addr=fetch['addr'], size=fetch['size'])],
+                         attrs=[dict(binding=0, ctrl=fetch['ctrl'], ctrl_hi=fetch['ctrl_hi'])])
+        code += [('F', w) for w in vb_fetch(fetch['bindings'], fetch['attrs'], s)]
     for i, (addr, ao, n) in enumerate(dmas):
         a = s.put([addr & 0xffffffff, addr >> 32]); c = s.put([ctrl(ao, n, last=int(i == len(dmas) - 1))])
         code.append(('D', a, c))
@@ -87,13 +112,19 @@ def dma_program(dmas, usc=None, usc_hi=0, preload=0, w=None, fetch=None):
     for j, ins in enumerate(code):
         end = int(j == len(code) - 1)
         if ins[0] == 'W': out.append(dout(1, ins[1], 2 * ins[2], end))
-        elif ins[0] == 'F': out.append(vfetch(2 * ins[1], ins[2] // 2, ins[3] // 2))
+        elif ins[0] == 'F': out.append(ins[1])
         elif ins[0] == 'D': out.append(dout(0, ins[1] // 2, 2 * ins[2], end))
         else: out.append(dout(2, ins[1] // 2, 2 * ins[2], end, cc=int(preload > 0)))
     return out, s.words()
 
 
 # ------------------------------------------------------------------ the draw
+def vin22(f):
+    """VDM word 23 bits 22+: ceil(input words / 2) [fit: 0 words 0 (v18), 1-2 -> 1, 3-4 -> 2 (v07 v08 v11 v12)]."""
+    n = f.get('vin_words', 2 if f.get('vb') else 1)
+    return (n + 1) // 2 << 22
+
+
 def build(f):
     """f: named fields (see inputs()). Returns {object name: (address, [words])}."""
     o = {}
@@ -129,12 +160,59 @@ def build(f):
     s = [0x08000000, 0x04800000, SH_CODE >> 4, 0x10000 | (r4(len(sh_data)) // 4) << 1, off['sh'], 0, 0]
     for _ in range(2): s += [0x09000000, f['w'] << 16, f['h'] << 16, 1]
     s += [0x08000000, 3, 0x0a000000, (st - GEN) >> 2, 0x0105c020]
-    s += [0x08200000, 0x04027e00, 0x10000000 | VS_CODE >> 4, 0x400000 | (r4(len(vs_data) + VS_PRELOAD) // 4) << 1,
+    s += [0x08200000, 0x04027e00, 0x10000000 | VS_CODE >> 4, vin22(f) | (r4(len(vs_data) + VS_PRELOAD) // 4) << 1,
           off['vs'], 0, 0x00200080]
     s += [0x06000000, (st + 0x70 - GEN) >> 3, 0x00800010, (st + 0x60 - GEN) >> 2, 0x00fc0020, (t - GEN) >> 2,
           0x0100c020, 0, 0]
     o['stream'] = (STREAM, s)
     return o
+
+
+# ------------------------------------------------------------------ vertex fetch check (VERTEX-NOTES 10.3)
+VB0, VB1 = 0x8000372000, 0x8000375000     # captri vertex buffers (binding 0 / 1) [meas]
+FETCH_FIT = ['v00_vb', 'v10_off8', 'v12_bind2', 'v13_inst']   # rules read here; w23 bits 22+ also fit on v07 v08 v11
+# per capture: captri layout (stride, offset, binding count, instance rate) and the DMAs the compiler chose
+# (n = attribute words the shader reads; v11's two attributes of one binding come as ONE 4-word fetch [meas])
+B1 = lambda st, inst=0: dict(stride=st, addr=VB0, size=3 * st, inst=inst)
+FETCH_CFG = {
+    'v00_vb': ([B1(8)], [dict(binding=0, ao=0, n=2)]),
+    'v05_xx': ([B1(8)], [dict(binding=0, ao=0, n=1)]),
+    'v07_vec3': ([B1(12)], [dict(binding=0, ao=0, n=3)]),
+    'v08_vec4': ([B1(16)], [dict(binding=0, ao=0, n=4)]),
+    'v09_loc1': ([B1(8)], [dict(binding=0, ao=0, n=2)]),
+    'v10_off8': ([B1(16)], [dict(binding=0, ao=0, n=2, off=8)]),
+    'v11_two': ([B1(16)], [dict(binding=0, ao=0, n=4)]),
+    'v12_bind2': ([B1(8), dict(stride=8, addr=VB1, size=24)], [dict(binding=0, ao=0, n=2), dict(binding=1, ao=2, n=2)]),
+    'v13_inst': ([B1(8, 1)], [dict(binding=0, ao=0, n=2)]),
+}
+for _n in ('v20_tmp', 'v21_tmp8', 'v22_vary', 'v23_flat', 'v24_v2', 'v25_two', 'v26_attr', 'v27_psize', 'v28_clip',
+           'v29_w2', 'v30_neg', 'v01_yx', 'v02_zw', 'v03_w1z', 'v04_z0', 'v06_ord'):
+    FETCH_CFG[_n] = FETCH_CFG['v00_vb']
+
+
+def vbcheck(dirs):
+    """Rebuild the vertex PDS code, its data block and VDM word 23 from FETCH_CFG (+ the USC start operand read from
+    the capture) and compare word for word."""
+    tot = {'fit': [0, 0], 'held-out': [0, 0]}
+    for dr in dirs:
+        for name, (bs, ats) in sorted(FETCH_CFG.items()):
+            p = os.path.join(dr, name + '.va.ta3d')
+            if not os.path.exists(p): continue
+            B = load_va(p); s = rd(B, STREAM, 40); i = s.index(0x10001da8)
+            gc = rd(B, PDS + VS_CODE, 8); gd = rd(B, PDS + s[i + 2], 24)
+            u = [w for w in gc if w >> 28 == 0xf and w & 7 == 2][0]; uq = (u >> 3) & 0x7f
+            usc = USC + (gd[2 * uq - VS_PRELOAD] << 2)
+            code, data = dma_program([], usc, 0, preload=VS_PRELOAD, fetch=dict(bindings=bs, attrs=ats))
+            w23 = vin22(dict(vin_words=sum(a['n'] for a in ats))) | (r4(len(data) + VS_PRELOAD) // 4) << 1
+            ok = gc[:len(code)] == code and gd[:len(data)] == data and s[i + 1] == w23
+            part = 'fit' if name in FETCH_FIT else 'held-out'; tot[part][0] += ok; tot[part][1] += 1
+            print('%-10s %-8s %s  code %s  data %s  w23 %08x' % (name, part, 'OK  ' if ok else 'FAIL',
+                  ' '.join('%08x' % x for x in code), ' '.join('%08x' % x for x in data), w23))
+            if not ok:
+                print('    got code %s data %s w23 %08x' % (' '.join('%08x' % x for x in gc[:len(code)]),
+                      ' '.join('%08x' % x for x in gd[:len(data)]), s[i + 1]))
+    for k, (r, n) in tot.items(): print('%s: %d/%d' % (k, r, n))
+    return 0
 
 
 # ------------------------------------------------------------------ captures
@@ -250,8 +328,9 @@ def dis_word(w):
         t += ', word %d' % (s1 // 2) + (' end' if (w >> 26) & 1 else '') + (' cc' if (w >> 27) & 1 else '')
         return t
     if w >> 30 == 0:
-        return ('fetch? [guess] stride word %d, index field %d, base q%d, bits4-6 %d, ctrl q%d (Mesa: MAD dst/src)'
-                % (((w >> 19) & 0xff) // 2, (w >> 11) & 0xff, (w >> 7) & 0xf, (w >> 4) & 7, w & 0xf))
+        return ('fetch: stride word %d, base q%d, ctrl q%d%s, bits4-6 %d, other bits %#x'
+                % ((w >> 20) & 0x7f, (w >> 7) & 0xf, w & 0xf, ' instance' if (w >> 15) & 1 else '', (w >> 4) & 7,
+                   w & ~(0x7f << 20 | 1 << 15 | 0xf << 7 | 7 << 4 | 0xf)))
     return 'unknown %08x' % w
 
 
@@ -284,6 +363,7 @@ def main(a):
     if not a: print(__doc__); return 1
     if a[0] == 'dis': [print('%s  %s' % (x, dis_word(int(x, 16)))) for x in a[1:]]; return 0
     if a[0] == 'check': return check(a[1], a[2])
+    if a[0] == 'vbcheck': return vbcheck(a[1:])
     if a[0] == 'show': show(a[1], a[2], a[3]); return 0
     if a[0] == 'build':
         o = dict(w=32, h=32, tris=1, cb=0x8000375000, vb=False)
@@ -296,10 +376,10 @@ def main(a):
                  clear_word=0xff400000, eot_word=0x04001100, vs_usc=0xe000249480,
                  fs_dmas=[(cb + 0x20, 1, 4)], fs_usc=0xe000249680, fs_hi=2)
         if o['vb']:
-            # size and ctrl high word: 0x18 / 7 measured for 3 vertices only; the scaling with the vertex count
-            # (size = 8 x count, high = count << 1 | 1, Mesa DDMADT msize/test) is a [guess]
+            # size = stride x vertex count [fit, 3 vertices only]; ctrl high word = q of {base, size} << 1 | 1 = 7
+            # (VERTEX-NOTES 10.3: 0xd when that pair is q6 in v12), not a vertex count
             nv = 3 * o['tris']
-            f.update(vb=dict(stride=8, addr=0x8000372000, size=8 * nv, ctrl=0x80000002, ctrl_hi=nv << 1 | 1), vs_hi=0,
+            f.update(vb=dict(stride=8, addr=0x8000372000, size=8 * nv, ctrl=0x80000002, ctrl_hi=7), vs_hi=0,
                      sh_dmas=[(cb + 0x100, 2, 2)], sh_usc=None)
         else:
             f.update(vb=None, vs_hi=2, sh_dmas=[(cb, 1, 7), (cb + 0x100, 0xa, 4)], sh_usc=0xe000249580)
