@@ -214,6 +214,7 @@ pub fn d3(d: &Desc) -> Block {
     if t.fbc() {
         q |= 1 << 3;
     }
+    // RGBA16F: no command capture (w03_h1 is a memory dump); kept as RGBA8 [guess].
     q |= if t.format == Format::Bgra8 { 1 << 11 } else { 1 << 17 };
     b.set(0xf8, q as u32, Partial, "clog2 W, clog2 H, twiddled, format, FBC bits over UNKNOWN_3D_0F8_LOW");
     b.set(0xfc, (q >> 32) as u32, Measured, "bit 0: clog2(H) bit 3");
@@ -335,6 +336,9 @@ pub fn target_state(d: &Desc) -> Block {
     if bgra {
         b.set(0x10, 0x100, Measured, "BGRA8 (0x100)");
     }
+    if let Some(f) = d.target.rgba16f() {
+        b.set(0, f.image_state0, Measured, "RGBA16F 32x32: whole word [meas w03_h1]");
+    }
     b
 }
 
@@ -361,7 +365,13 @@ fn spm_state(d: &Desc) -> Block {
     b.set(4, (q >> 32) as u32, Measured, "size: (W-1) >> 5 | (H-1) << 10");
     b.set(0x08, lo(l.spm), Measured, "SPM buffer bits 0-31");
     b.set(0x0c, UNKNOWN_TEX_00C_HIGH.value | (l.spm >> 32) as u32, Partial, "SPM buffer bits 32-39 | UNKNOWN high bits");
-    b.unknown(UNKNOWN_TEX_SPMA_010);
+    match d.target.rgba16f() {
+        Some(f) => {
+            b.set(0x10, f.spm_state_10, Measured, "RGBA16F: 0x100 per 4 bytes of pixel [meas w03_h1]");
+            b.set(0, 0xf811_8361, Measured, "RGBA16F 32x32: whole word [fit w03_h1 only]");
+        }
+        None => b.unknown(UNKNOWN_TEX_SPMA_010),
+    }
     b
 }
 
@@ -499,8 +509,12 @@ pub fn fbc_entry(d: &Desc) -> Block {
     let _ = nib; // the measured-size check stays with fbc_nibble; the value comes from the rule
     b.set(0x00, ((d.layout.image >> 8) as u32) + crate::size::fbc_units(d.width(), d.height()), if measured { Measured } else { Guess },
         "(image VA >> 8) + padded size in 64 KiB units (min 1)");
-    let rgba = if d.target.format == Format::Rgba8 { 1 << 18 } else { 0 };
-    b.set(0x04, UNKNOWN_FBC_004.value | rgba, Partial, "RGBA8 (bit 18) | UNKNOWN_FBC_004");
+    if let Some(f) = d.target.rgba16f().and_then(|f| f.fbc_format) {
+        b.set(0x04, f, Measured, "RGBA16F format word [meas w03_h1]");
+    } else {
+        let rgba = if d.target.format == Format::Rgba8 { 1 << 18 } else { 0 };
+        b.set(0x04, UNKNOWN_FBC_004.value | rgba, Partial, "RGBA8 (bit 18) | UNKNOWN_FBC_004");
+    }
     b
 }
 

@@ -190,3 +190,34 @@ fn linear_sizes_against_cap12_and_cap16() {
     }
     assert!(bad.is_empty(), "{} wrong words", bad.len());
 }
+
+/// RGBA16F 32x32 optimal (Format::Rgba16f) against cap14 w03_h1 (memory dump only, colour 0xc3965a21, its own
+/// fragment program): prints every word that differs; the four format words and the SPM address must be right.
+#[test]
+fn rgba16f_32x32_against_w03_h1() {
+    let Some(d) = data() else { return };
+    let va = d.join("cap14/out/w03_h1.va.ta3d");
+    if !va.is_file() {
+        return;
+    }
+    let sz32 = Snapshot::load_tri(&d.join("sz32")).expect("sz32");
+    let t = Target { width: 32, height: 32, tiling: Tiling::Optimal, format: Format::Rgba16f };
+    let mut dd = Desc::new(t);
+    assert!(dd.check().is_err(), "running RGBA16F stays refused");
+    assert!(Desc::new(Target { tiling: Tiling::Linear, ..t }).check().is_err());
+    assert!(Desc::new(Target { width: 64, height: 64, ..t }).check().is_err());
+    dd.force = true;
+    let tr = Snapshot::load_va(&va).expect("w03_h1");
+    let s = score(&prepare(&sz32, &dd), &sz32, &tr);
+    println!("w03_h1: changed words {} / {}, all {} / {} in {} buffers", s.changed_right, s.changed, s.right, s.total, s.bufs);
+    for w in &s.wrong {
+        println!("  differs: {w}");
+    }
+    assert_eq!(dd.layout.spm, 0x80_0037_2000);
+    // Known and refused for a run (Desc::check): per-pixel-size PDS DMA words (0xda0001a000/0xda0001f000), the
+    // end-of-tile store words (0xe00024a000 +8/+0x10) and the caller's programs (0xe000246000, 16-bit tile writes);
+    // consts 0x8000377000 are the draw's own inputs (positions, colour, half clear value).
+    for key in ["0xec00000000 +0x4 ", "0xf040011000 +0x0 ", "0xf040010000 +0x30 ", "0xf040010000 +0x28 ", "0xf040010000 +0x20 "] {
+        assert!(!s.wrong.iter().any(|w| w.starts_with(key)), "{key} wrong");
+    }
+}

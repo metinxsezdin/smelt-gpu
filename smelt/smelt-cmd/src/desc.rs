@@ -39,6 +39,9 @@ pub enum Format {
     Rgba8,
     /// B8G8R8A8: the pixel back end swaps R and B; the clear word and colour constants stay as for RGBA8 [meas s07].
     Bgra8,
+    /// R16G16B16A16 float, 8 bytes a pixel: 32x32 optimal only (passes::rgba16f_target, cap14 w03_h1); `check`
+    /// refuses every other size and tiling, and running it (half clear value, 8-byte readback copy) until batch 27.
+    Rgba16f,
 }
 
 /// The colour target: size, tiling, format (TARGET-NOTES.md section 6).
@@ -83,13 +86,23 @@ impl Target {
     }
     /// Bytes per row of a linear target.
     pub fn row_pitch(&self) -> u64 {
-        self.width as u64 * 4
+        self.width as u64 * self.bytes_per_pixel()
+    }
+    /// 4 (RGBA8, BGRA8) or 8 (RGBA16F).
+    pub fn bytes_per_pixel(&self) -> u64 {
+        if self.format == Format::Rgba16f { 8 } else { 4 }
+    }
+    /// RGBA16F's measured words (passes::rgba16f_target); None for the 8-bit formats or a size not captured.
+    pub fn rgba16f(&self) -> Option<crate::passes::Rgba16fTarget> {
+        (self.format == Format::Rgba16f).then(|| crate::passes::rgba16f_target(self.width, self.height, self.linear()).ok()).flatten()
     }
     /// The pixel word the target holds for a colour given as ABGR (R in the low byte).
     pub fn pixel(&self, abgr: u32) -> u32 {
         match self.format {
             Format::Rgba8 => abgr,
             Format::Bgra8 => (abgr & 0xff00_ff00) | (abgr & 0xff) << 16 | (abgr >> 16 & 0xff),
+            // Not a 32-bit pixel; no RGBA16F picture is read by this crate (refused in `check`).
+            Format::Rgba16f => abgr,
         }
     }
 }
@@ -156,11 +169,15 @@ impl Layout {
         let (w, h) = (t.width as u64, t.height as u64);
         let (wp, hp) = t.pow2();
         let padded = page(wp as u64 * hp as u64 * 4);
-        let image_size = if t.linear() { page(t.row_pitch() * h) } else { padded + crate::size::fbc_header(t.width, t.height) };
+        let image_size = match t.rgba16f() {
+            Some(f) => f.image_size, // page(W*H*8) + FBC header [meas w03_h1: SPM at 0x8000372000]
+            None if t.linear() => page(t.row_pitch() * h),
+            None => padded + crate::size::fbc_header(t.width, t.height),
+        };
         let image = 0x80_0036_f000;
         let spm = image + image_size;
         // The SPM buffer keeps the padded size with a height of at least 32 [fit capsz 280x12, 74x6, 76x8].
-        let vertex = spm + page(wp as u64 * (hp as u64).max(32) * 4); // the SPM buffer keeps the padded size, even for linear (s13)
+        let vertex = spm + page(wp as u64 * (hp as u64).max(32) * t.bytes_per_pixel()); // the SPM buffer keeps the padded size, even for linear (s13)
         let readback = vertex + 0x1000;
         let readback_size = page(w * h * 4 + 1);
         let consts = readback + readback_size;
@@ -365,7 +382,7 @@ impl Desc {
     pub fn usc_words_rule(&self) -> [u32; 4] {
         let (wp, hp) = self.target.pow2();
         // The SPM address of this layout: the same as the SPM state (build.rs spm_state) and the allocated buffer.
-        crate::size::usc_spm_words(page(wp as u64 * hp as u64 * 4), self.layout.spm)
+        crate::size::usc_spm_words(page(wp as u64 * hp as u64 * self.target.bytes_per_pixel()), self.layout.spm)
     }
 
     /// FBC entry 0 low nibble: 1 up to 128x128, 4 at 256x256 [meas s06 only], and whether it was measured.
@@ -395,6 +412,14 @@ impl Desc {
         let (w, h) = (self.width(), self.height());
         if w == 0 || h == 0 || w > 4096 || h > 4096 {
             return Err(Error::Size { width: w, height: h });
+        }
+        if self.target.format == Format::Rgba16f {
+            if self.target.linear() || (w, h) != (32, 32) || !self.target.fbc() {
+                return Err(Error::Unmeasured(format!("RGBA16F {w}x{h} {:?}: only 32x32 optimal is measured", self.target.tiling)));
+            }
+            if !self.force {
+                return Err(Error::Unmeasured("RGBA16F run: the clear value in half and the 8-byte readback copy are not settled (batch 27)".into()));
+            }
         }
         if !self.force {
             let (tx, ty) = self.target.tiles();
