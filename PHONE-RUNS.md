@@ -239,3 +239,7 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
 - 2026-12-18 01:29-01:30, under the user's yes for `capintr3` (24 fragment sweep runs, pred `8e5bc7bd…`) and `valu4` (17 vertex ALU sweep
   runs, pred `ac2e6806…`), vendor captures, back to back in one locked session. iOS 0. capintr3 24/24 PASS, valu4 17/17 PASS (exact predicted
   colours). No reboot (uptime continuous). Blind runs not run. PHONE-STOP put back.
+- 2026-12-18 ~02:05, under the user's yes for `fr1` + `fr2` (`$PVRSP/frame/go3.sh`, stop at first non-PASS). iOS 0, no fault, no reboot.
+  - fr1 = pm2 with start word `a011804c` -> `a011e04c` (bits 13+14): **WRONG PICTURE** (exit 2), 896 ok / 128 bad, clean run. The half-alpha
+    texel pixels come out as other colours (e.g. `ff0cad23`, `ff318c84`): bits 13/14 carry meaning for this program, not a free capacity
+    field. fr2 not run (runner stops at the first non-PASS). PHONE-STOP put back.
