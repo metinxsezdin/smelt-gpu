@@ -181,7 +181,10 @@ dst=4. The Mesa fields (last 63, dest 54-61, shademodel 24-25, size 18-19, persp
 - State word 0x8000375124 has bit 31 set exactly in b31 and b32, the two runs that use z or w. 0x8000375120 (normally
   `0001f020`, the per-draw PDS block) is 0 in b30, b31 and b33, which use no push constants.
 
-## 7. Patched runs q1-q6 (proposed, not approved, not run)
+## 7. Patched runs q1-q6: run 2026-12-17, 6 of 6 as predicted [meas]
+rawtri, iOS off, one run each, 1024 of 1024 pixels every time, no fault. Our source fields A and B, the vendor's mul / add / mul reg*reg
+groups and the f16 rounding work inside our own submit.
+
 `tools/mkfpatch.py TRI_VA_BIN OUTDIR FRAGCAP_DIR` writes them. Old words come from tri_va.bin and new groups from f09,
 f10 and f11, both read at run time. Our part is the source fields (A, B) only. Each group replaces a base group of
 equal size, and G4/end are untouched. Expected words are computed with `frag_fields.unorm8` (3.1). Order: stop at the

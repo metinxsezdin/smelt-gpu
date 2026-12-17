@@ -1,0 +1,4 @@
+# reims-vgpu-vulkan's build script: take its committed metallibs (no Metal toolchain needed).
+[env]
+RVG_COMMITTED_METALLIBS = "1"
+enable_zone_allocator = "no"
