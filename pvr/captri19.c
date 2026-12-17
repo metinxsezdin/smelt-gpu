@@ -307,7 +307,7 @@ int main(int argc, char **argv) {
   if (VATTR2 == 1 && VSTRIDE < VOFF + 16) { printf("vattr2=1 needs vstride >= voff+16\n"); return 2; }
   if (VRATE && (TRIS != 1 || DRAWS != 1 || INDEX)) { printf("vrate=1 needs tris=1 draws=1 index=0\n"); return 2; }
   if (PC3 && (VB || TRIS != 1 || DRAWS != 1)) { printf("pc3=1 needs vb=0 tris=1 draws=1\n"); return 2; }
-  if (CLEARONLY && NEWOPT) { printf("clear=1 takes no batch-4 option\n"); return 2; }
+  if (CLEARONLY && NEWOPT && !HALF) { printf("clear=1 takes no batch-4 option\n"); return 2; }
   // Expected words in memory: `colour` and the clear colour are R,G,B,A bytes; BGRA stores B,G,R,A.
   const uint32_t want_colour = BGRA ? swaprb(COLOUR) : COLOUR, want_clear = BGRA ? swaprb(CLEAR_WORD) : CLEAR_WORD;
   if (W == H) printf("CONFIG colour=0x%08x pos=%u size=%u tris=%u vb=%u depth=%u clear=%u", COLOUR, POS, W, TRIS, VB, DEPTH, CLEARONLY);
@@ -327,6 +327,7 @@ int main(int argc, char **argv) {
 
   VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_1};
   VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
+  if (getenv("CAPTRI_PARSE_ONLY")) { printf("PARSE OK\n"); return 0; } // Mac check of the option rules (no Vulkan call before this)
   VkInstance in; CK(vkCreateInstance(&ic, 0, &in)); uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(in, &n, &pd);
   float pr = 1; VkDeviceQueueCreateInfo qc = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &pr};
   VkDeviceCreateInfo dc = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc};

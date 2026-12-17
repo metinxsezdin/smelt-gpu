@@ -337,3 +337,8 @@ encoding is still not seen):
 - Linear [fit h3]: no FBC entry, image state +0 `f80e029c`, +8 `0036f000`, +0xc `4007c080` (as RGBA8 linear), image
   page(W*H*8), SPM at 0x8000371000; end-of-tile `2520019c 80000478 0400019c 80004480` (the linear rule). Now accepted at 32x32.
 - Still missing: clear value at colour 0 in half (h1 again, fixed option check), sizes other than 32x32.
+- h1 (19:51, run alone after the option fix): clear 0.1,0.5,2.5,-1 -> `2e66 3800 4100 bc00` everywhere, PASS. **Clear value
+  encoding at colour 0 [meas h1, w03_h1]: two words, R | G << 16 and B | A << 16, each float rounded to nearest-even half,
+  no clamping** (h1 `38002e66 bc004100`; w03_h1 default clear 0,0,0x40/255,1 -> `00000000 3c003404` at consts +0x1c0).
+- Option rules are now checked on the Mac before a batch is listed: `pvr/sh/optcheck.sh BATCH captri19_mac`
+  (captri19 built for the Mac, `CAPTRI_PARSE_ONLY=1` stops before the first Vulkan call).
