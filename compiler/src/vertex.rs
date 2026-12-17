@@ -861,6 +861,11 @@ fn program_p1(
             .iter()
             .copied()
             .find(|&r| last_read(r).is_some_and(|l| l <= idx));
+        // The VDM block size field (vdm_w23_inputs) is ceil(fetched words / 2). A result register here is always one
+        // of `regs`, the attribute registers this program reads (fetched by construction), never a register beyond
+        // the inputs: those would have to be counted too (14 integer captures, i00_mul_RR ..., fetch 6 words and have
+        // 4). Programs from other generators that write beyond the inputs must be refused until that rule is checked.
+        debug_assert!(dst.map_or(true, |d| regs.contains(&d)));
         if dst.is_some_and(|d| d >= 8) {
             return Err(unsup("result register >= R8: its dst bit 3 is not decoded"));
         }
