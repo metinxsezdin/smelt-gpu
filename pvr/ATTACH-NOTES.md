@@ -161,3 +161,15 @@ Not blind: the rules were read from these runs. Inputs from the capture: PDS dat
 - Conflict, not resolved: shape D (RGBA16F + memoryless RGBA16F + memoryless R32F, 5 words) uses the plain one-group
   program in batch 19, not the wide program of cap6/10. `eot_program` still refuses it; a run must tell them apart.
 - Picture FAILs in B_add_r32 (2) and B_premul: captri's expected values; data, not stops.
+
+### 12.1 Full screen 1080x2410 (joined with size.rs, c5aa50a; offline)
+`build_with_pass` runs `Desc::check` (size.rs rules) first, then its own pass gate (square optimal 32/64/128).
+- Optimal 1080x2410: refused by the single-target rules already (USC tile words for 2584 tiles not measured).
+- Linear 1080x2410: the single target builds, but size.rs shows the linear USC words at 0xe000249400 are a store group
+  (`0800019c 80000400 44e0019c`: word B changes with the padded size). The pass's store groups at 0xe00024a000 have
+  the same shape, so on linear targets they will very likely change with size too; no linear pass was captured. Refused.
+- The pass words themselves (3D +0x10, +0x1f0, +0x4c/+0x50, +0x110.., PDS data, end-of-tile program) did not change
+  between 32, 64 and 128 optimal.
+Missing captures for full screen: (1) optimal 1080x2410 single target (USC tile words for 2584 tiles); (2) the four
+pass shapes A-D at 1080x2410, optimal and linear (end-of-tile store words, +0x110 second target); (3) one
+non-square, non-power-of-two optimal pass (e.g. 100x36) to lift the square gate. About 10 fulllog runs.
