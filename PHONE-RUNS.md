@@ -336,3 +336,7 @@ Hybrid hook in shadow COUNT mode on v0.9 iDroid, lib sha 3a13d72f. Loaded (smelt
 
 ## captw (2026-12-18 04:02)
 8/8 exit 0: uncompressed optimal (texnocomp) BGRA8 8x8/32x32/64x64, 16x8, 8x16, 32x16, 64x16, RGBA16F 16x16, pattern=idx. iOS off, no reboot, PHONE-STOP kept. Outputs $PVRSP/captw/out.
+
+## caphome1 (2026-12-18 04:21)
+3/3 ran (m2v_h_blurds, m2v_h_luma, m2v_h_afford; captrim2v m2v, va att=3). iOS off. Picture FAIL expected (0xff000040 vs
+white: scene data is the fixed pipeline's), dumps are the data. No hang, no reboot; PHONE-STOP restored. Outputs $PVRSP/caphome1/out.

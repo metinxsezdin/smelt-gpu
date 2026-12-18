@@ -683,3 +683,17 @@ block, one with a second colour attachment or different varyings count (e.g. by 
   now 27900a21 (previous backup/libreims_vgpu.so.count3-fc415ec6).
 - Phone must check: stderr "vendorgrab: N ioctl slot(s) in <lib>" (N>0, which libs); no hang/timeout from the draw on
   the offload thread; snapshot cost (all readable PMRs ever mapped, 6.34 unmaps not followed: stale entries).
+
+## 2026-12-18 vcown find() over eight m2v dumps (vcomp, vcomp2, caphome1)
+caphome1 (3 home pipelines, PHONE-RUNS 04:21) against the five vcomp/vcomp2 dumps. Same in all eight: non-0x80 buffer set
+(except the USC tail below), pushed BDA at state buffer +0 (all 0x800037a000 in caphome1), vertex-output word, image state.
+Generalised (three values each, explained by all eight): state block at its buffer +0x150/+0x160/+0x170 = end of the
+shared PDS program's DOUT D source (the fragment PDS data before it grows with the shader); TA record targets and
+background slots at state block +0x90/+0xa0/+0xb0/+0xc0 (were +0x1e0.. from the buffer); the 0x11000 USC heap tail
+buffer at 0xe00024a000 + 0/0x2000/0x3000 (blurds/afford give the per-pixel program its own buffer at 0xe00024a000; the
+moved tail is unreached). New refusal: a draw range outside the heaps and taken buffers. Result: 7 of 8 accepted;
+luma refused by name (fragment PDS program at 0xe000245680, below the USC heap window, data at 0xf04000fff0: one dump,
+not explained). place() not yet run on blurds/afford (its programs at 0xe00024a000.. may need base mappings).
+Census 1300 dumps, 7 accepted. vcown v2 447488 words still equal.
+Next capture (minimal): two more pipelines with luma's fragment shape (std_vert1_lph + a fragment using ImageFetch,
+e.g. vcomp/all rows with luma_boost-like push 44..92) to see if the 0xe000245680/0xf04000fff0 placement is a rule.
