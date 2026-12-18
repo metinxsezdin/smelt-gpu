@@ -614,3 +614,18 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   `--trace-pipelines` maps pipeline IDs to shader names (refusal tables by shader); 3823e89 quiets default
   verbose logs (our warn lines still pass); ce8e7bf/78a8b1d change completion wake-ups and hidden-display
   pacing. Rebaseline perf on v0.10 before comparing.
+
+## 2026-12-18: iOS pass plan accepts c0 alone and c0 RGBA8 (count1 refusal table)
+
+- count1's two plan-side blockers: 1 colour attachment (1223 passes) and c0 format 70 (958). 70 = MTLPixelFormatRGBA8Unorm
+  (smelt/tools/m0_census.py table; pvrexec RGBA8 = 70, BGRA8 = 80).
+- run1 (census.txt) records no render-server pipeline with c0 RGBA8 and no c0-alone pipeline other than TC_vertex (RG8 +
+  depth), colorCube (fmt540) and displayPresent: the home passes' pipelines are not in run1, so metal2vulkan's
+  vcomp/all results cannot be matched to them; they need a home-screen recording.
+- `pvrexec::plan_ios` / `ios_buildable`: c0 BGRA8 or RGBA8, alone or with the c1/c2 layout; anything else refused with the
+  reason. smelt-cmd `passes::ios_pass_atts`: the same shapes; c0 alone writes only the blocks pm2 (one BGRA8 c0,
+  ran on the phone) confirms word for word (tile mask, EOT descriptor, clear values, bg DMA 1, second DMA word, 0xed word,
+  PR program except its SPM words); RGBA8 = BGRA8 pass words (one tile word, store 0x0080 [meas]); c0 LOAD alone refused
+  (build_load shape). Tests: smelt-cmd tests/ios_pass_one.rs; platform tests/ios_rings.rs variants of the run1 pass.
+- Still blocking these passes live: hybrid.rs `record_bridge` pre-filters c0 != 80 and != 3 attachments (owned by the
+  bridge/hybrid agent; relax to 70/80 and 1 or 3); c0 LOAD in the iOS pass is being measured.

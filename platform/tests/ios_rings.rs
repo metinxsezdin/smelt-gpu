@@ -265,6 +265,12 @@ fn decode(name: &str) -> Option<(smelt_platform::cmd::CommandList, IosTable)> {
         println!("SKIP: no private fixture {} (made from ~/idroid-m0/run1, never in git)", path.display());
         return None;
     };
+    let table = std::fs::read_to_string(dir().join("ios-table.txt")).expect("ios-table.txt");
+    Some(decode_text(&text, &table))
+}
+
+/// [`decode`] of a fixture text and an iOS table text.
+fn decode_text(text: &str, table: &str) -> (smelt_platform::cmd::CommandList, IosTable) {
     let exec = Arc::new(RecordingExecutor::default());
     let config = GraphicsConfig { callbacks: GraphicsCallbacks::default(), window: None, memory_map: None, guest_arch: GuestArch::Arm64, doorbell_pages: false, ..GraphicsConfig::default() };
     let device = GraphicsDevice::with_platform(Arc::new(PvrPlatform::new(exec.clone())), config).expect("core's device on PvrPlatform");
@@ -392,7 +398,6 @@ fn decode(name: &str) -> Option<(smelt_platform::cmd::CommandList, IosTable)> {
     let done = RgfxCbComplete::read_from_bytes(&done).expect("CB_COMPLETE record");
     assert_eq!((done.header.r#type, done.cb_obj_id), (RGFX_EVT_CB_COMPLETE, 100));
     assert_ne!(done.status, RGFX_CB_OK, "the recording executor runs nothing: never a fake success");
-    let table = std::fs::read_to_string(dir().join("ios-table.txt")).expect("ios-table.txt");
     let t: Vec<&str> = table.split_whitespace().collect();
     let lib = smelt_platform::translate::library_hash(&std::fs::read(text.lines().next().unwrap().split_whitespace().nth(1).unwrap()).unwrap());
     let colors = t[4].split(',').map(|c| { let (a, b) = c.split_once(':').unwrap(); (n(a), n(b)) }).collect();
@@ -406,7 +411,70 @@ fn decode(name: &str) -> Option<(smelt_platform::cmd::CommandList, IosTable)> {
     let list = lists[0].clone();
     drop(lists);
     drop(device);
-    Some((list, table))
+    (list, table)
+}
+
+/// The home-screen shapes of the first refusal table (PHONE-RUNS count1: 1 colour attachment 1223 passes, c0 format
+/// 70 = RGBA8Unorm 958 passes), made from the run1 fixture pass by editing its attachments: run1 itself records no
+/// RGBA8 or c0-alone pipeline of the render server (census.txt), so these are derived, not recorded passes.
+/// `alone`: c0 only (pass, pipeline colours, table); `rgba8`: c0 texture / pipeline / table format 80 -> 70.
+fn variant(alone: bool, rgba8: bool, table_too: bool) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(dir().join("ios-accept.ops")).ok()?;
+    let table = std::fs::read_to_string(dir().join("ios-table.txt")).ok()?;
+    let c0 = text.lines().find(|l| l.starts_with("pass ")).and_then(|l| l.split_whitespace().nth(3))
+        .and_then(|a| a.split(':').nth(1)).expect("c0 of the pass").to_string();
+    let fmt = if rgba8 { "70" } else { "80" };
+    let lines: Vec<String> = text.lines().map(|l| {
+        let mut f: Vec<String> = l.split_whitespace().map(String::from).collect();
+        match f[0].as_str() {
+            "pass" if alone => f.truncate(4),
+            "texture" if f[1] == c0 => f[2] = fmt.into(),
+            "pipeline" => {
+                let cs: Vec<&str> = f[7].split(',').filter(|c| !alone || c.starts_with("0:")).collect();
+                f[7] = cs.join(",").replacen("0:80:", &format!("0:{fmt}:"), 1);
+            }
+            _ => {}
+        }
+        f.join(" ")
+    }).collect();
+    let mut t: Vec<String> = table.split_whitespace().map(String::from).collect();
+    if table_too {
+        let cs: Vec<&str> = t[4].split(',').filter(|c| !alone || c.starts_with("0:")).collect();
+        t[4] = cs.join(",").replacen("0:80", &format!("0:{fmt}"), 1);
+    }
+    Some((lines.join("\n"), t.join(" ")))
+}
+
+#[test]
+fn ios_home_shapes_c0_alone_and_rgba8_are_planned() {
+    let base = match play_job("ios-accept.ops") { Some(Ok(j)) => j, _ => return println!("SKIP: no fixture") };
+    for (alone, rgba8) in [(true, false), (false, true), (true, true)] {
+        let (text, table) = variant(alone, rgba8, true).unwrap();
+        let (list, table) = decode_text(&text, &table);
+        let j = plan_ios(&list, &table).unwrap_or_else(|e| panic!("alone={alone} rgba8={rgba8}: {e:?}"));
+        assert_eq!(j.target.format, if rgba8 { 70 } else { 80 });
+        assert_eq!(j.more.len(), if alone { 0 } else { 2 });
+        assert_eq!(j.draws.len(), base.draws.len());
+        // The draws plan as in the recorded pass; only the attachments differ.
+        let body = |j: &smelt_platform::pvrexec::IosJob| j.lines().into_iter().filter(|l| l.starts_with("draw ")).collect::<Vec<_>>();
+        assert_eq!(body(&j), body(&base));
+        // c0 load (the recorded pass loads) stays refused before building, with its reason.
+        let why = format!("{:?}", smelt_platform::pvrexec::ios_buildable(&j).unwrap_err());
+        assert!(why.contains("c0 load"), "{why}");
+    }
+}
+
+#[test]
+fn ios_home_shapes_with_the_3_target_table_are_refused_with_reasons() {
+    let Some((text, table)) = variant(true, true, false) else { return println!("SKIP: no fixture") };
+    let (list, table) = decode_text(&text, &table);
+    let e = format!("{:?}", plan_ios(&list, &table).unwrap_err());
+    assert!(e.contains("is not in the iOS table"), "{e}");
+    // c0 alone with another format: refused by format.
+    let (text, table) = variant(true, false, true).unwrap();
+    let (list, table) = decode_text(&text.replace(" 80 780 1740 5", " 115 780 1740 5"), &table);
+    let e = format!("{:?}", plan_ios(&list, &table).unwrap_err());
+    assert!(e.contains("TargetFormat(115)") || e.contains("not in the iOS table"), "{e}");
 }
 
 /// The prediction, checked against its frozen hash: (accept lines, refuse lines).
@@ -535,6 +603,12 @@ fn record(name: &str) -> Option<(PassRecord, [u8; 32])> {
                 "viewport" => RecCmd::Viewport(std::array::from_fn(|k| f[2 + k].parse::<f64>().unwrap().to_bits())),
                 "scissor" => RecCmd::Scissor([n(f[2]), n(f[3]), n(f[4]), n(f[5])]),
                 "drawidx" => RecCmd::DrawIndexed { primitive: n(f[2]), count: n(f[3]), index_type: n(f[4]), buffer: id(f[5]), offset: n(f[6]) },
+                "vbo" => RecCmd::VertexBufferOffset { offset: n(f[2]), index: n(f[3]) },
+                "fbo" => RecCmd::FragmentBufferOffset { offset: n(f[2]), index: n(f[3]) },
+                "draw" => RecCmd::Draw { primitive: n(f[2]), start: n(f[3]), count: n(f[4]) },
+                "drawi" => RecCmd::DrawInstanced { primitive: n(f[2]), start: n(f[3]), count: n(f[4]), instances: n(f[5]) },
+                "drawidxi" => RecCmd::DrawIndexedInstanced { primitive: n(f[2]), count: n(f[3]), index_type: n(f[4]), buffer: id(f[5]), offset: n(f[6]), instances: n(f[7]) },
+                "ds" => RecCmd::DepthStencil { disabled: f[2] == "off" },
                 other => panic!("op {other}"),
             }),
             other => panic!("fixture line {other}"),
@@ -576,4 +650,107 @@ fn renamed(text: &str) -> String {
 fn the_bridged_record_plans_as_the_decoded_list() {
     bridged_equals_decoded("ios-accept.ops");
     bridged_equals_decoded("ios-refuse.ops");
+}
+
+/// count2's forms of the same pass: each rebind of the buffer already at an index as the
+/// offset-only setter, each indexed draw as its instanceCount:1 form, and the disabled
+/// depth-stencil state first. The bridge gives the very same list.
+#[test]
+fn count2_forms_bridge_as_the_run1_record() {
+    for name in ["ios-accept.ops", "ios-refuse.ops"] {
+        let Some((rec, _)) = record(name) else {
+            println!("SKIP: no private fixture {name}");
+            continue;
+        };
+        let mut alt = PassRecord { cmds: vec![RecCmd::DepthStencil { disabled: true }], ..rec.clone() };
+        let (mut vb, mut fb) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        let mut offsets = 0;
+        for c in &rec.cmds {
+            alt.cmds.push(match c.clone() {
+                RecCmd::VertexBuffer { buffer, offset, index } if vb.insert(index, buffer) == Some(buffer) => {
+                    offsets += 1;
+                    RecCmd::VertexBufferOffset { offset, index }
+                }
+                RecCmd::FragmentBuffer { buffer, offset, index } if fb.insert(index, buffer) == Some(buffer) => {
+                    offsets += 1;
+                    RecCmd::FragmentBufferOffset { offset, index }
+                }
+                RecCmd::DrawIndexed { primitive, count, index_type, buffer, offset } => {
+                    RecCmd::DrawIndexedInstanced { primitive, count, index_type, buffer, offset, instances: 1 }
+                }
+                other => other,
+            });
+        }
+        println!("{name}: {offsets} offset-only setters");
+        let a = smelt_platform::bridge::command_list(&rec).unwrap();
+        let b = smelt_platform::bridge::command_list(&alt).unwrap();
+        assert_eq!(format!("{:?}", a.cmds), format!("{:?}", b.cmds), "{name}");
+        assert_eq!(smelt_platform::bridge::draws(&rec), smelt_platform::bridge::draws(&alt));
+    }
+}
+
+/// The count2 commands on a record made here (no fixture): what each bridges to, and each refusal's class.
+#[test]
+fn bridge_count2_commands() {
+    use smelt_platform::bridge::command_list;
+    use smelt_platform::cmd::Cmd;
+    use reims_vgpu_vulkan::core::platform::ObjId;
+    let base = || {
+        let mut rec = PassRecord::default();
+        rec.colors.push(RecAttachment { index: 0, texture: 7, load: 2, store: 1, clear: [0f64; 4].map(f64::to_bits) });
+        rec.textures.insert(7, RecTexture { texture_type: 2, pixel_format: 80, width: 4, height: 4, depth: 1,
+            mipmap_level_count: 1, sample_count: 1, array_length: 1, usage: 4 });
+        rec.buffers.insert(9, RecBuffer::new(64, || Some(vec![0u8; 64])));
+        rec.buffers.insert(10, RecBuffer::new(64, || Some(vec![0u8; 64])));
+        rec
+    };
+    let with = |cmds: Vec<RecCmd>| PassRecord { cmds, ..base() };
+    let body = |r: &PassRecord| {
+        let l = command_list(r).unwrap();
+        l.cmds[1..l.cmds.len() - 1].to_vec()
+    };
+    let class = |r: &PassRecord| command_list(r).unwrap_err().class;
+
+    let r = with(vec![
+        RecCmd::VertexBuffer { buffer: 9, offset: 0, index: 1 },
+        RecCmd::FragmentBuffer { buffer: 10, offset: 4, index: 0 },
+        RecCmd::VertexBufferOffset { offset: 32, index: 1 },
+        RecCmd::FragmentBufferOffset { offset: 16, index: 0 },
+        RecCmd::DepthStencil { disabled: true },
+        RecCmd::DrawInstanced { primitive: 3, start: 0, count: 6, instances: 1 },
+        RecCmd::DrawIndexedInstanced { primitive: 3, count: 3, index_type: 0, buffer: 9, offset: 0, instances: 1 },
+    ]);
+    assert_eq!(body(&r), vec![
+        Cmd::SetVertexBuffer { buffer: ObjId(9), offset: 0, index: 1 },
+        Cmd::SetFragmentBuffer { buffer: ObjId(10), offset: 4, index: 0 },
+        Cmd::SetVertexBuffer { buffer: ObjId(9), offset: 32, index: 1 },
+        Cmd::SetFragmentBuffer { buffer: ObjId(10), offset: 16, index: 0 },
+        Cmd::Draw { primitive: 3, start: 0, count: 6 },
+        Cmd::DrawIndexed { primitive: 3, count: 3, index_type: 0, buffer: ObjId(9), offset: 0 },
+    ]);
+    assert_eq!(smelt_platform::bridge::draws(&r), 2);
+    // The same as the plain forms.
+    let plain = with(vec![
+        RecCmd::VertexBuffer { buffer: 9, offset: 0, index: 1 },
+        RecCmd::FragmentBuffer { buffer: 10, offset: 4, index: 0 },
+        RecCmd::VertexBuffer { buffer: 9, offset: 32, index: 1 },
+        RecCmd::FragmentBuffer { buffer: 10, offset: 16, index: 0 },
+        RecCmd::Draw { primitive: 3, start: 0, count: 6 },
+        RecCmd::DrawIndexed { primitive: 3, count: 3, index_type: 0, buffer: 9, offset: 0 },
+    ]);
+    assert_eq!(body(&r), body(&plain));
+
+    // An offset at an index with nothing bound (another stage's binding does not count).
+    assert_eq!(class(&with(vec![RecCmd::VertexBufferOffset { offset: 0, index: 0 }])), "bridge-buffer-offset");
+    assert_eq!(class(&with(vec![
+        RecCmd::VertexBuffer { buffer: 9, offset: 0, index: 0 },
+        RecCmd::FragmentBufferOffset { offset: 0, index: 0 },
+    ])), "bridge-buffer-offset");
+    assert_eq!(class(&with(vec![RecCmd::DepthStencil { disabled: false }])), "bridge-depth-stencil");
+    assert_eq!(class(&with(vec![RecCmd::DrawInstanced { primitive: 3, start: 0, count: 3, instances: 2 }])), "bridge-instances");
+    assert_eq!(class(&with(vec![
+        RecCmd::DrawIndexedInstanced { primitive: 3, count: 3, index_type: 0, buffer: 9, offset: 0, instances: 0 },
+    ])), "bridge-instances");
+    // Not triangles: as the plain draw, refused by value.
+    assert_eq!(class(&with(vec![RecCmd::DrawInstanced { primitive: 4, start: 0, count: 3, instances: 1 }])), "bridge-command:value");
 }

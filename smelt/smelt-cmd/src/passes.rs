@@ -1123,33 +1123,60 @@ pub struct IosLoad {
 /// not a block here: its +0x4c/+0x50 bit 6 follows `bit6_4c` (off for this layout: c1/c2 memoryless).
 pub fn ios_pass_load(width: u32, height: u32, linear: bool, spm: Option<u64>, clear_bgra8: u32, draws: &[IosDraw],
     pl: &IosPlaces, inp: &IosInputs, load: Option<&IosLoad>) -> Result<Vec<IosBlock>, Error> {
+    let mut a = ios_attachments(clear_bgra8);
+    if load.is_some() {
+        a[0].load = LoadOp::Load;
+    }
+    ios_pass_atts(width, height, linear, spm, &a, draws, pl, inp, load)
+}
+
+/// The iOS pass shapes: `atts` is the 3-target layout ([`ios_attachments`], c0 BGRA8 / RGBA8) or c0 alone (RGBA8 or
+/// BGRA8, CLEAR, stored). c0 alone writes only the words measured equal on pm2 (one BGRA8 c0, 32x32, ran on the phone,
+/// PHONE-RUNS 2026-12-18 00:07): tile mask, end-of-tile descriptor, clear values, bg DMA 1, second DMA word, 0xed
+/// word, partial-render program (its SPM words are the job's); bg DMA 2 / USC word and the prbg code are left to the
+/// job (no second DMA with one attachment). RGBA8 and BGRA8 give the same pass words (one tile word, store code
+/// 0x0080 [meas]); the target's own format bits (3D +0xf8, FBC) stay the job's. c0 LOAD alone is `build_load`'s
+/// shape (reload program at run time), refused here.
+#[allow(clippy::too_many_arguments)]
+pub fn ios_pass_atts(width: u32, height: u32, linear: bool, spm: Option<u64>, a: &[Attachment], draws: &[IosDraw],
+    pl: &IosPlaces, inp: &IosInputs, load: Option<&IosLoad>) -> Result<Vec<IosBlock>, Error> {
+    let c0_ok = matches!(a.first().map(|c| c.format), Some(AttFormat::Bgra8 | AttFormat::Rgba8)) && a[0].store && !a[0].memoryless;
+    let three = a.len() == 3 && a[1..] == ios_attachments(0)[1..];
+    if !c0_ok || !(three || a.len() == 1) {
+        return Err(refuse("iOS pass: c0 RGBA8/BGRA8 stored, alone or with the c1 RGBA16F / c2 R32F memoryless layout"));
+    }
+    if (load.is_some()) != (a[0].load == LoadOp::Load) {
+        return Err(refuse("iOS pass: c0 LOAD needs the reload inputs (and only with them)"));
+    }
     // Only the partial-render program changes with the size (pr_program / spm_words); the other words we build were
     // the same at 32, 64, 128, 100x36 (cap19, cap21 pass chains, 0 wrong). Sizes whose SPM words need unmeasured
     // bits are refused there.
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return Err(Error::Size { width, height });
     }
-    let mut a = ios_attachments(clear_bgra8);
-    if load.is_some() {
-        a[0].load = LoadOp::Load;
+    if a.len() == 1 {
+        if a[0].load != LoadOp::Clear {
+            return Err(refuse("iOS pass with c0 alone: only CLEAR is measured here (LOAD alone: passes::build_load)"));
+        }
+        return ios_pass_one(width, height, linear, spm, a, draws, pl);
     }
-    let cs = clear_setup(&a)?;
+    let cs = clear_setup(a)?;
     let (n, d2) = (cs.clear_words.unwrap_or(0), cs.dma2_dest.unwrap_or(0));
-    let spm = spm.unwrap_or_else(|| pass_spm(&a, width, height, linear));
+    let spm = spm.unwrap_or_else(|| pass_spm(a, width, height, linear));
     let heap = pl.pds_heap;
-    let code = prbg_code(&a)?.ok_or_else(|| refuse("iOS pass without a second DMA"))?;
+    let code = prbg_code(a)?.ok_or_else(|| refuse("iOS pass without a second DMA"))?;
     use IosOrigin::*;
     let b = |va, words: Vec<u32>, origin, name| IosBlock { va, words, origin, name };
     let mut v = vec![
-        b(heap + crate::fixed::P_BG_DESC as u64 + 4, vec![tile_mask_word(&a)?], Ours, "bg USC start: tile mask"),
-        b(heap + crate::fixed::P_EOT_DESC as u64 + 4, vec![eot_desc_word(&a)?], Ours, "prbg USC start descriptor"),
+        b(heap + crate::fixed::P_BG_DESC as u64 + 4, vec![tile_mask_word(a)?], Ours, "bg USC start: tile mask"),
+        b(heap + crate::fixed::P_EOT_DESC as u64 + 4, vec![eot_desc_word(a)?], Ours, "prbg USC start descriptor"),
         b(heap + crate::fixed::P_EOT_CODE as u64, code.to_vec(), Ours, "prbg DMA + USC start code"),
         b(pl.clear_values, cs.clear_values.words.clone(), Ours, "clear values"),
         b(pl.bg_data + 8, vec![0x9000_0000 | n], Ours, "bg DMA 1: clear words"),
         b(pl.bg_data + 0x18, vec![0x9000_0001 | d2 << 12, 0, pl.usc_word], Ours, "bg DMA 2 + USC word"),
-        b(pl.second_word, vec![second_dma_word(pl.second_word_base, &a)], Ours, "second DMA word"),
-        b(pl.pr_usc, pr_program(&a, width, height, spm)?.words, Ours, "partial-render store program"),
-        b(pl.ed, vec![ed_word2(pl.ed_base, &a)], Ours, "0xed entry word 2"),
+        b(pl.second_word, vec![second_dma_word(pl.second_word_base, a)], Ours, "second DMA word"),
+        b(pl.pr_usc, pr_program(a, width, height, spm)?.words, Ours, "partial-render store program"),
+        b(pl.ed, vec![ed_word2(pl.ed_base, a)], Ours, "0xed entry word 2"),
         b(pl.clear_prog, inp.clear_prog.to_vec(), Input, "clear program"),
         b(pl.bg2_prog, inp.bg2_prog.to_vec(), Input, "second-background program"),
         b(pl.dout_u_prog, inp.dout_u_prog.to_vec(), Input, "DOUT U program"),
@@ -1167,6 +1194,32 @@ pub fn ios_pass_load(width: u32, height: u32, linear: bool, spm: Option<u64>, cl
         st.extend_from_slice(&crate::fixed::TARGET_STATE_20);
         v.push(b(l.target_state_va + 0x40, st, Ours, "second target image state"));
         v.push(b(crate::fixed::U_BG, l.reload.to_vec(), Input, "reload program"));
+    }
+    Ok(v)
+}
+
+/// [`ios_pass_atts`] with c0 alone (CLEAR, stored, RGBA8 / BGRA8): the blocks pm2 confirms (see there).
+#[allow(clippy::too_many_arguments)]
+fn ios_pass_one(width: u32, height: u32, linear: bool, spm: Option<u64>, a: &[Attachment], draws: &[IosDraw], pl: &IosPlaces)
+    -> Result<Vec<IosBlock>, Error> {
+    let cs = clear_setup(a)?;
+    let n = cs.clear_words.unwrap_or(0);
+    let spm = spm.unwrap_or_else(|| pass_spm(a, width, height, linear));
+    let b = |va, words: Vec<u32>, name| IosBlock { va, words, origin: IosOrigin::Ours, name };
+    let mut v = vec![
+        b(pl.pds_heap + crate::fixed::P_BG_DESC as u64 + 4, vec![tile_mask_word(a)?], "bg USC start: tile mask"),
+        b(pl.pds_heap + crate::fixed::P_EOT_DESC as u64 + 4, vec![eot_desc_word(a)?], "prbg USC start descriptor"),
+        b(pl.clear_values, cs.clear_values.words.clone(), "clear values"),
+        b(pl.bg_data + 8, vec![0x9000_0000 | n], "bg DMA 1: clear words"),
+        b(pl.second_word, vec![second_dma_word(pl.second_word_base, a)], "second DMA word"),
+        b(pl.pr_usc, pr_program(a, width, height, spm)?.words, "partial-render store program"),
+        b(pl.ed, vec![ed_word2(pl.ed_base, a)], "0xed entry word 2"),
+    ];
+    for d in draws {
+        v.push(b(d.ispa_va, vec![d.ispa | (d.blend as u32) << 25], "draw ISPA (bit 25 blend)"));
+        for (va, w) in &d.programs {
+            v.push(IosBlock { va: *va, words: w.clone(), origin: IosOrigin::Compiler, name: "draw program words" });
+        }
     }
     Ok(v)
 }

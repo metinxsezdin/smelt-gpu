@@ -973,8 +973,8 @@ impl IosJob {
     }
 }
 
-/// The iOS render-server pass shape (step c of the integration plan): one render pass with c0 BGRA8 (load or
-/// clear, stored) and the c1 RGBA16Float / c2 R32Float companions, indexed triangle draws whose pipelines are all
+/// The iOS render-server pass shape (step c of the integration plan): one render pass with c0 BGRA8 or RGBA8 (load
+/// or clear, stored), alone or with the c1 RGBA16Float / c2 R32Float companions, indexed triangle draws whose pipelines are all
 /// in `table` with premultiplied-over blending on c0, a vertex descriptor, fragment buffers / textures / samplers.
 /// Anything else is refused with the reason (the pass then stays on Vulkan). Plans only: nothing is built or run;
 /// the programs and the pass blocks are TODO hooks for steps (a) and (b).
@@ -991,15 +991,17 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
     }
     let p: &PassDesc = &f.passes[0];
     let (w, h) = (p.target.width, p.target.height);
-    if p.target.pixel_format != BGRA8 {
+    // c0 BGRA8 or RGBA8 (MTLPixelFormat 80 / 70): the same pass words (smelt-cmd passes::ios_pass_atts).
+    if !matches!(p.target.pixel_format, BGRA8 | RGBA8) {
         return Err(ExecError::TargetFormat(p.target.pixel_format));
     }
     if !matches!(p.load, 1 | 2) || p.store != 1 {
         return Err(ExecError::LoadAction(p.load));
     }
     let tex_desc = |id: &reims_vgpu_vulkan::core::platform::ObjId| list.refs.textures.get(id).map(|t| t.0.d.lock().desc);
+    // c0 alone, or the iOS 3-target layout.
     let mut more = Vec::new();
-    for (k, &(index, format)) in IOS_MORE.iter().enumerate() {
+    for (k, &(index, format)) in IOS_MORE.iter().enumerate().take(if p.more.is_empty() { 0 } else { IOS_MORE.len() }) {
         let m = p.more.get(k).filter(|m| m.0 == index)
             .ok_or_else(|| ExecError::Target(format!("colour attachment {index} missing (the iOS 3-target layout)")))?;
         let d = m.1.as_ref().and_then(tex_desc).ok_or_else(|| ExecError::Target(format!("c{index} texture not kept")))?;
@@ -1009,8 +1011,8 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         }
         more.push(IosAttachment { index, format, width: w, height: h, load: m.2, store: m.3 });
     }
-    if p.more.len() != IOS_MORE.len() {
-        return Err(ExecError::Target(format!("{} colour attachments (the iOS layout has 3)", p.more.len() + 1)));
+    if !p.more.is_empty() && p.more.len() != IOS_MORE.len() {
+        return Err(ExecError::Target(format!("{} colour attachments (the iOS layouts: c0 alone or 3)", p.more.len() + 1)));
     }
     if p.draws.is_empty() {
         return Err(ExecError::DrawCount(0));
@@ -1095,13 +1097,17 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
     } else {
         format!("TODO(b) passes::ios_pass: 32x32 clear only; this pass is {w}x{h}, c0 {}", if p.load == 2 { "clear" } else { "load" })
     };
-    let target = IosAttachment { index: 0, format: BGRA8, width: w, height: h, load: p.load, store: p.store };
+    let target = IosAttachment { index: 0, format: p.target.pixel_format, width: w, height: h, load: p.load, store: p.store };
     Ok(IosJob { target, more, draws, build, clear_abgr: p.clear_abgr })
 }
 
 /// What the iOS pass builder (smelt-cmd `passes::ios_pass`) cannot take yet, as a refusal with the reason: the
 /// pass stays on Vulkan. c0 load and A8 textures are being measured separately (2026-12-18); until then refused.
 pub fn ios_buildable(job: &IosJob) -> Result<(), ExecError> {
+    if !matches!(job.target.format, BGRA8 | RGBA8) || !(job.more.is_empty() || job.more.len() == IOS_MORE.len()) {
+        return Err(ExecError::Target(format!("c0 format {} with {} more attachments (passes::ios_pass_atts: c0 RGBA8/BGRA8, alone or 3)",
+            job.target.format, job.more.len())));
+    }
     if job.target.load != 2 {
         return Err(ExecError::Target(format!("c0 load action {} (only clear is measured for the iOS pass; c0 load is being measured)", job.target.load)));
     }
