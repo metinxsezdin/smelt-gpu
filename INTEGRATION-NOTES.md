@@ -585,3 +585,28 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   drawable is linear RGBA8 in `idroid-surfaces` (tiled/compressed are refused by GuestMem); (3) cache clean/
   invalidate between our write and the display scan-out; (4) real fence latency vs 50 ms and that a late-fence
   fallback shows the guest copy without tearing; (5) a hang under replace falls back with the UI alive.
+
+## 2026-12-18 — why COUNT run 1's hook was silent; iDroid v0.10
+- Cause: gpu-host links libreims_vgpu.so as DT_NEEDED, so our `.init_array` initializer runs before
+  gpu-host's `main` parses `--env NAME=VALUE` and `setenv`s it. `offload::install` read no `SMELT_HYBRID`,
+  installed Off (first install wins), and nothing else ran: no summaries, perf lines or dump. The `log`
+  logger is also not up at load, so even an On install's `warn!` line would be dropped. Symbol export,
+  `.init_array` (present, 8 bytes), stripping and the `smelt-hybrid` feature were all fine.
+- Fix (hybrid-lib/src/lib.rs): the initializer takes the loader's `argc, argv, envp`, applies gpu-host's
+  `--env SMELT_*` pairs itself, then installs, and prints one unconditional stderr line
+  `smelt-hybrid: mode=… (lib loaded, N SMELT_ value(s) from --env)`. Rebuilt (NDK 29, nightly-2026-11-03,
+  stripped): sha256 3a13d72f…24d4 in count1/SHA256SUMS. A cleaner later fix is gpu-host-side (apply `--env`
+  and re-exec, or dlopen the library after parsing).
+- count1 scripts: LIBDIR = `pm path`'s dir + /lib/arm64 with a 30 s wait; they never touch PHONE-STOP.
+- iDroid v0.10 (smelt-hybrid-v010, local only, worktree ../iDroid-v010wt): #2648 local apply dropped
+  (upstream), proc.cpp and series conflicts mechanical; the 3 offload patches apply on v0.10's reims-vgpu
+  series (one Cargo.toml feature-list conflict), re-exported. Not built yet.
+- v0.10 meaning for Smelt: f3c5dd0 defers secondary render passes to the first draw (no pre-draw restarts) —
+  the hook sees fewer, fuller passes, so pass counts drop vs v0.9 baselines; c614361/#1835 lets a pass's
+  vertex work overlap the previous pass's fragments (barriers now track texture-only writes) — any pass we
+  take must keep those dependencies, and our wait-on-previous sync is stricter than upstream now;
+  d70510f merges fills/shares barriers (fewer passes/commands); #2608 exposes Vulkan call wall time and
+  coherence ranges (use it for the baseline instead of our perf counters where it overlaps); #2747
+  `--trace-pipelines` maps pipeline IDs to shader names (refusal tables by shader); 3823e89 quiets default
+  verbose logs (our warn lines still pass); ce8e7bf/78a8b1d change completion wake-ups and hidden-display
+  pacing. Rebaseline perf on v0.10 before comparing.
