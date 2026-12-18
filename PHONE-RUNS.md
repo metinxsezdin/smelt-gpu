@@ -316,3 +316,6 @@ The two refusals of 149083a: optimal BGRA8 texture (pattern=idx) at 8/16/32 into
 option: host-visible type, so texel pages are dumped; capmix2 c_tex_* used type 0 = NOREAD; vcomp2's NOREAD 0x8000023000/24000
 are driver heaps, flags 0x303) + a device-local control; 10-bit c0 store in 1-, 2- and 3-target (64x48) passes. 14 va jobs,
 pvr/sh/gencapmix3.py, pred sha 07906819..., $PVRSP/capmix3 (README.txt has the one-line run), `runcap.py --list` 0 problems.
+
+## capmix3 (2026-12-18 03:28)
+14/14 exit 0: optimal textures 16 in 8/16/32, 8 and 32 in 16, 8in8, 32in32 (texhv=1, pattern=idx) + device-local control; 10-bit c0 store A2R10/A2B10 in 1-, 2-target passes and 3-target 64x48. iOS off, no reboot, PHONE-STOP kept. Outputs $PVRSP/capmix3/out.
