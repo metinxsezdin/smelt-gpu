@@ -21,6 +21,8 @@ takes about 1.5 s; building the caches from the dumps the first time takes a few
    - the fit holds on every record,
    - no bit is also claimed by another variable,
    - for a table, at least 3 records repeat a value.
+   1-bit rule (user decision 2026-12-18): a 1-bit field counts as decoded when both values were captured, changing the
+   setting flips exactly that bit and no other, and this holds on every record. Applies to 1-bit fields only.
    Anything else is `partial` or unknown.
    In the ALU pools only, a leave-one-out pass runs: if dropping one record decodes 2 or more extra fields, that record
    is named in the output (`left out`). It is never dropped silently.
@@ -69,15 +71,14 @@ Dumps good: all 20 exit=1 only from the picture check (want untextured 0xff0000f
 | aniso | log2 at 37-39 (1,2,4,8,16) | 5 | decoded |
 | maxLod | maxLod x2 at 32-36 (0,1,2,4 seen; bit 32 always 0) | 4 | decoded, only seen values allowed |
 | lodBias | bits 7-12 = 31 + 2 x bias (-2.5,-1,0,0.5,1,2); w0 = 0xfff + bias x 256 | 6 | decoded |
-| mag / min / mip / unnorm | 40 / 42 / 44 / 56, each flips exactly its bit | 2 | partial (no 1-bit rule in these notes) |
+| mag / min / mip / unnorm | 40 / 42 / 44 / 56, each flips exactly its bit | 2 | decoded (1-bit rule) |
 smelt-cmd `texstate::sampler` reproduces all 20 words (SMELT_TEXFIX with capsamp1/out, 90 samplers equal); unseen
-maxLod / aniso / bias, W != U and address > 3 are refused by name. Filters stay on the hand fit (partial).
+maxLod / aniso / bias, W != U and address > 3 are refused by name. Filters, mip and unnorm are decoded under the 1-bit rule (capsamp1).
 Home screen: nearest + clampToEdge (addr 2) and clampToZero (addr 3 + border tb) are covered.
 
 ## Still unknown or ambiguous
 - Float sources (fmul/fadd hi/lo are partial), fma, imad, iaddk, imul, ineg, fneg, the 12-byte conversions: too few
   records per form, or no one-variable pairs.
-- Sampler mag/min/mip/unnorm: 1 bit, 2 values (partial).
 
 ## Next capture (written, not run)
 `nextjobs.py` writes `$PVRSP/solver/jobs.txt`: 10 cap6-syntax texture jobs. Each changes one variable from the cap6
