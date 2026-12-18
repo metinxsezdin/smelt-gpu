@@ -212,6 +212,80 @@ pub unsafe fn present<W: Wrapper, D: Display>(route: &Mutex<PresentRoute<RouteFe
     r
 }
 
+/// Where a drawn surface lives as a guest [`Drawable`] (its `idroid-surfaces` range), given its
+/// texture id and record; `None` = not proven yet. Never guessed: the default locates nothing.
+pub type Locator = Box<dyn Fn(u64, &reims_vgpu_vulkan::offload::RecTexture) -> Option<Drawable> + Send>;
+
+/// A pass's fence once its runner returned pixels: the run is synchronous (`Ios::run` waits its kick's
+/// smelt-kmd fence through `Sync::finish` before reading the target back), so it has signalled.
+pub struct Finished;
+impl GpuFence for Finished {
+    fn wait(&self, _: Duration) -> crate::sync::FenceWait {
+        crate::sync::FenceWait::Signalled
+    }
+}
+
+/// The real `target`: colour attachment 0 of a pass we drew, when it is RGBA8 (70/71; BGRA and every other
+/// format refused: `Display` takes linear RGBA8 only) and `locate` proves where its image lives.
+pub fn drawn_target(locate: Locator) -> DrawnTarget {
+    Box::new(move |pass: &PassView| {
+        let rec = pass.record.as_deref()?;
+        let tex = rec.colors.iter().find(|c| c.index == 0)?.texture;
+        let t = rec.textures.get(&tex)?;
+        if !matches!(t.pixel_format, 70 | 71) || u64::from(pass.width) != t.width || u64::from(pass.height) != t.height {
+            return None;
+        }
+        let d = locate(tex, t)?;
+        Some((d, Box::new(Finished) as RouteFence))
+    })
+}
+
+/// Direct present is on: `SMELT_HYBRID=replace` and the kill switch `SMELT_HYBRID_DIRECT` is not `0`.
+pub fn direct_on(mode: offload::Mode, kill: Option<&str>) -> bool {
+    mode == offload::Mode::Replace && kill.map(str::trim) != Some("0")
+}
+
+/// What the present hook does for a surface (guest memory and display bound inside).
+pub type Presenter = Box<dyn FnMut(u64) -> Route + Send>;
+static PRESENTER: std::sync::OnceLock<Mutex<Presenter>> = std::sync::OnceLock::new();
+
+/// The present hook's decision: true only for [`Route::Direct`]; a panic, a poisoned lock or any
+/// refusal is false, and reims-vgpu's own Vulkan present runs unchanged.
+pub fn decide(p: &Mutex<Presenter>, surface: u64) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut f = p.lock().ok()?;
+        Some(f(surface) == Route::Direct)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
+fn present_hook(surface: u64) -> bool {
+    PRESENTER.get().is_some_and(|p| decide(p, surface))
+}
+
+/// The presenter of the phone today: no guest memory or display of a drawable is bound in the process
+/// yet (INTEGRATION-NOTES 2026-12-18), so every present is Vulkan's and the route's state is dropped.
+fn unbound_presenter(route: Arc<Mutex<PresentRoute<RouteFence>>>) -> Presenter {
+    Box::new(move |surface| {
+        route.lock().unwrap_or_else(|p| p.into_inner()).vulkan_drew(surface);
+        Route::Vulkan("no guest memory/display bound".into())
+    })
+}
+
+/// A presenter over guest memory and a display: [`present`] with nothing of its own on fallback
+/// (reims-vgpu's Vulkan present follows every non-Direct answer).
+pub fn bound_presenter<W: Wrapper + Send + 'static, D: Display + Send + 'static>(route: Arc<Mutex<PresentRoute<RouteFence>>>, mut mem: GuestMem<W>, mut disp: D) -> Presenter
+where
+    GuestMem<W>: Send,
+{
+    Box::new(move |surface| {
+        // SAFETY: `mem`'s memfd mapping lives as long as the presenter (owned here).
+        unsafe { present(&route, surface, &mut mem, &mut disp, || {}) }
+    })
+}
+
 impl SmeltOffload {
     /// The iOS render-server path (module doc). `limits`: the hang limits of `Sync`.
     pub fn ios(bridge: Bridge, table: IosTable, compiler: Box<dyn VendorCompiler>, gpu: Box<dyn IosGpu>, limits: Limits) -> SmeltOffload {
@@ -515,7 +589,16 @@ impl IosGpu for NoGpuSide {
 /// bridge and the iOS path, with an empty iOS table, the vendor compiler that refuses and no GPU side,
 /// so it declines every pass and counts why ([`Refusals`]).
 pub fn install() {
-    offload::install(Box::new(SmeltOffload::ios(record_bridge(), IosTable::default(), Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), Box::new(NoGpuSide), Limits::default())));
+    let mut exec = SmeltOffload::ios(record_bridge(), IosTable::default(), Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), Box::new(NoGpuSide), Limits::default());
+    let mode = offload::Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref());
+    // Routing only for replace with the kill switch off: shadow keeps `routing: None` (today's bytes).
+    if direct_on(mode, std::env::var("SMELT_HYBRID_DIRECT").ok().as_deref()) {
+        let routing = Routing::new(mode, drawn_target(Box::new(|_, _| None)));
+        let _ = PRESENTER.set(Mutex::new(unbound_presenter(Arc::clone(&routing.route))));
+        offload::set_present_route(present_hook);
+        exec.routing = Some(routing);
+    }
+    offload::install(Box::new(exec));
 }
 
 #[cfg(test)]
@@ -691,6 +774,48 @@ mod tests {
         assert_eq!(crate::bridge::command_list(&rec).unwrap().cmds.len(), 2);
         rec.cmds.push(RecCmd::Other("setDepthBias:slopeScale:clamp:"));
         assert_eq!(crate::bridge::command_list(&rec).unwrap_err().class, "bridge-command:setDepthBias:slopeScale:clamp:");
+    }
+
+    #[test]
+    fn direct_only_for_replace_without_the_kill_switch() {
+        assert!(direct_on(Mode::Replace, None));
+        assert!(direct_on(Mode::Replace, Some("1")));
+        assert!(!direct_on(Mode::Replace, Some("0")));
+        assert!(!direct_on(Mode::Replace, Some(" 0 ")));
+        assert!(!direct_on(Mode::Shadow, None));
+        assert!(!direct_on(Mode::Off, None));
+    }
+
+    #[test]
+    fn the_hook_is_false_on_anything_but_direct() {
+        let p = |r: Route| Mutex::new(Box::new(move |_| r.clone()) as Presenter);
+        assert!(decide(&p(Route::Direct), 1));
+        assert!(!decide(&p(Route::Vulkan("x".into())), 1));
+        let panics = Mutex::new(Box::new(|_| -> Route { panic!("boom") }) as Presenter);
+        assert!(!decide(&panics, 1));
+        assert!(!decide(&panics, 1)); // poisoned lock: still false, no panic
+        let r = Arc::new(Mutex::new(PresentRoute::<RouteFence>::new(true)));
+        r.lock().unwrap().drew(5, Drawable { id: 7, offset: 0, w: 1, h: 1, pitch: 4 }, Box::new(Finished));
+        assert!(!decide(&Mutex::new(unbound_presenter(Arc::clone(&r))), 5));
+        assert_eq!(r.lock().unwrap().direct, 0);
+    }
+
+    #[test]
+    fn drawn_target_refuses_unproven_and_non_rgba8() {
+        use reims_vgpu_vulkan::offload::{RecAttachment, RecTexture};
+        const D: Drawable = Drawable { id: 7, offset: 0x1000, w: 64, h: 32, pitch: 256 };
+        let pass = |fmt: u64| {
+            let mut rec = reims_vgpu_vulkan::offload::PassRecord::default();
+            rec.colors.push(RecAttachment { index: 0, texture: 5, load: 2, store: 1, clear: [0; 4] });
+            rec.textures.insert(5, RecTexture { texture_type: 2, pixel_format: fmt, width: 64, height: 32, depth: 1, mipmap_level_count: 1, sample_count: 1, array_length: 1, usage: 4 });
+            PassView { record: Some(Arc::new(rec)), seq: 1, width: 64, height: 32, format: fmt, bytes_per_pixel: 4 }
+        };
+        assert!(drawn_target(Box::new(|_, _| None))(&pass(70)).is_none());
+        let mut t = drawn_target(Box::new(|id, _| (id == 5).then_some(D)));
+        assert!(t(&pass(80)).is_none());
+        let (d, f) = t(&pass(70)).unwrap();
+        assert_eq!(d, D);
+        assert_eq!(f.wait(Duration::ZERO), crate::sync::FenceWait::Signalled);
     }
 
     #[test]

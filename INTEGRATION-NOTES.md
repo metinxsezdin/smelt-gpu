@@ -719,3 +719,20 @@ e.g. vcomp/all rows with luma_boost-like push 44..92) to see if the 0xe000245680
   offset >= 0x150 (0x150 edr, 0x1a0 vblur, 0x250 glass).
 - Refused: pblit (vpe=56): state block +0x130 but shared DOUT D ends at +0x124 (one dump; not explained).
 - glass's second fragment USC page 0xe00025d000 is not mapped in pm4: find() takes it, place() would refuse it.
+
+## 2026-12-18 Replace mode wired end to end (hybrid.rs `drawn_target`/`install`; reims patch offload-a-present-route-…)
+- `hybrid::install` builds `Routing` only when `SMELT_HYBRID=replace` and `SMELT_HYBRID_DIRECT` is not `0`
+  (`direct_on`); shadow keeps `routing: None` and sets no present route (byte-identical; test unchanged).
+- `drawn_target(locate)`: colour attachment 0 of a pass we drew, RGBA8 (70/71) only and matching the pass size,
+  where `locate` proves its `idroid-surfaces` range; the default locator proves nothing (no guessed layout).
+  Fence: `Finished` — the iOS run already waited its smelt-kmd sync_file fence via `Sync::finish` before pixels
+  came back, so any present after it waits on our job by construction.
+- reims patch: `offload::set_present_route(fn(u64)->bool)`; `RtSwapchain::present` asks it with the image's
+  `texture.id().0` (= the record's texture id) and then does its `vkQueuePresentKHR` regardless: skipping it
+  would leave the image acquired with a signalled semaphore and stall acquire. Hook unset/off/panic -> false.
+  `DIRECT_PRESENTS` counts true answers.
+- Platform side: `decide` (catch_unwind, poisoned lock -> false). Today's presenter is `unbound_presenter`
+  (no GuestMem/Display in gpu-host yet): always Vulkan, drops route state. `bound_presenter` is ready for both.
+- Phone run (replace): mode line + no crash; frames identical to SMELT_HYBRID_DIRECT=0; no acquire stall;
+  then, once a locator/Display exist: surface ids match record vs swapchain, format 70 vs 80, fence-wait latency.
+- v0.10 cherry-pick (smelt-hybrid-v010) is untested against v0.10's swapchain.rs context.
