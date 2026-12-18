@@ -22,6 +22,7 @@ pub mod size;
 pub mod snap;
 pub mod texjob;
 pub mod texstate;
+pub mod upload;
 
 pub use build::{build, Built};
 pub use desc::{Desc, Draw, Format, Layout, Programs, Target, Tiling};

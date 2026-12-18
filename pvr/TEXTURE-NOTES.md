@@ -742,3 +742,21 @@ TA fences are ~1 ms now (14 us in o1/o2): within the limits, cause not known [op
 ## 2026-12-18 optimal textures are FBC-compressed (capmix3, offline)
 See DRAWS-NOTES "capmix3 decode": descriptors decoded (`texstate::optimal_fbc_image`), texel memory compressed
 (header byte per 8x8 block, then blocks), compression not decoded; upload refused.
+
+## 2026-12-18 capfbc decode (offline; staging -> optimal copy, uncompressed optimal)
+- **Upload = the readback copy reversed** [meas, 6 va.pre + 5 logs]: 137.4 command identical to `build::tdm` (zero page,
+  0x20 0x20, stream+0x80, `080c0001 00010010 00010000`). Stream +0 `04000000 | source state index` (0x1100), DMA'd by PDS
+  data 0xda0001f080 (`<stream base> 90000001`); programs +0xb4/+0xb8/+0xc0 = 0x1f000/0x1f100/0x1f080 (vendor, caller input;
+  USC at program+0 `5ce8` BGRA8, `5f7f` RGBA16F). Stream +0x84 = log2 << 29 | log2 << 24 | 0x6d2100 | bit 15 (BGRA8) | bit 3
+  (FBC dest): 3/4/5 for 8/16/32, square only (which field is W open). +0x8c/+0xac H-1, +0x90/+0x98/+0xb0 W-1 (as readback),
+  +0x9c/+0xa0: FBC dest `10000000` / `0016a000` (RGBA16F `0011a000`) with the VA in FBCDC entry 1 (= optimal_fbc_image's
+  table entry; RGBA16F word 1 `8a041c00`); plain dest VA lo / `00168000 | VA hi`.
+- Source = linear image state at 0xf040000000 + 16*index, the copy-source form (`000c0b64` BGRA8, `00118364` RGBA16F,
+  (W-1)<<27, (H-1)<<10, staging VA, 0x40000000 | (W-1)<<14 | VA hi (pitch = W texels), +0x10 0x100/0x200, sampler
+  `fff 24000`). `smelt_cmd::upload::{upload, tdm_command}`; test tests/upload.rs `capfbc_upload_words` (6 captures, all
+  words). Format words per format are constants (2 formats). GPU compresses itself: no CPU FBC encoder needed.
+- **u_nocomp (image compression control DISABLED) and u_mutable (MUTABLE_FORMAT)**: plain twiddled texels, no FBC (image
+  +0x1c 0, +8 = VA 0x8000370000, no FBCDC entry). Order = Morton, x in bit 0, y in bit 1: all 256 texels of 16x16 idx
+  (`upload::twiddle_index`, test `capfbc_plain_twiddle`). The vendor still fills it with the same transfer (bit 3 off).
+  So an uncompressed optimal texture can be CPU-written twiddled (16x16 measured) or GPU-copied.
+- **u_storage refused by the driver**: BGRA8 optimal lacks STORAGE_IMAGE (features 0xdd81, needed 0x2) - no capture.

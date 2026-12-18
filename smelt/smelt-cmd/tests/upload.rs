@@ -1,0 +1,72 @@
+//! capfbc (2026-12-18): the vendor's staging -> optimal texture copy, word for word (va.pre = dump at the transfer
+//! kick; l_*.log = the 137.4 command). Reads $PVRSP/capfbc/out at run time, skips if absent.
+use smelt_cmd::upload::*;
+
+fn load(p: &str) -> Option<Vec<(u64, Vec<u8>)>> {
+    let d = std::fs::read(p).ok()?;
+    let (mut o, mut v) = (0, Vec::new());
+    let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+    while o + 24 <= d.len() {
+        let (va, n) = (q(o), q(o + 8) as usize);
+        v.push((va, d[o + 24..o + 24 + n].to_vec()));
+        o += 24 + n;
+    }
+    Some(v)
+}
+fn rd(m: &[(u64, Vec<u8>)], a: u64, n: usize) -> Vec<u32> {
+    let (va, x) = m.iter().find(|(va, x)| *va <= a && a + 4 * n as u64 <= va + x.len() as u64).expect("mapped");
+    let o = (a - va) as usize;
+    (0..n).map(|i| u32::from_le_bytes(x[o + 4 * i..o + 4 * i + 4].try_into().unwrap())).collect()
+}
+
+#[test]
+fn capfbc_upload_words() {
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    for (n, w, f, fbc) in [("bgra8_8", 8, UpFormat::Bgra8, true), ("bgra8_16", 16, UpFormat::Bgra8, true),
+                           ("bgra8_32", 32, UpFormat::Bgra8, true), ("rgba16f_16", 16, UpFormat::Rgba16f, true),
+                           ("u_nocomp", 16, UpFormat::Bgra8, false), ("u_mutable", 16, UpFormat::Bgra8, false)] {
+        let Some(m) = load(&format!("{sp}/capfbc/out/v_{n}.va.pre")) else { continue };
+        seen += 1;
+        let d = rd(&m, 0xda_0001_f080, 3); // PDS data: DMA of the stream base
+        assert_eq!(d[2], 0x9000_0001, "{n}");
+        let base = (d[1] as u64) << 32 | d[0] as u64;
+        let s = rd(&m, base, 1)[0];
+        let st = rd(&m, base + 0x80, 19);
+        let src_index = s & 0xffff;
+        let src = rd(&m, 0xf0_4000_0000 + 16 * src_index as u64, 10);
+        let src_va = (src[3] as u64 & 0xff) << 32 | src[2] as u64;
+        let img = rd(&m, 0xf0_0001_0020, 8); // the sampled view of the same image
+        let dest = if fbc { Dest::Fbc(((rd(&m, 0xec_0000_0010, 1)[0] & !1) as u64) << 8) }
+                   else { Dest::Plain((img[3] as u64 & 0xff) << 32 | img[2] as u64) };
+        let u = upload(w, w, f, src_va, src_index, dest, (st[13], st[14], st[16])).unwrap();
+        assert_eq!(s, u.stream0, "{n} stream +0");
+        assert_eq!(st, u.stream.to_vec(), "{n} stream +0x80");
+        assert_eq!(src, u.src_state.to_vec(), "{n} source state");
+        assert_eq!(u.fbc_entry.map(|e| e.to_vec()), fbc.then(|| rd(&m, 0xec_0000_0010, 4)), "{n} FBC entry 1");
+        // command from the log run of the same job (u_mutable has none)
+        if let Ok(log) = std::fs::read_to_string(format!("{sp}/capfbc/out/l_{n}.log")) {
+            let hex = log.lines().find(|l| l.starts_with("PTR 137.4 +40")).unwrap().split(' ').nth(4).unwrap();
+            let c: Vec<u32> = (0..14).map(|i| u32::from_str_radix(&hex[8 * i..8 * i + 8], 16).unwrap().swap_bytes()).collect();
+            let sv = (c[7] as u64) << 32 | c[6] as u64;
+            assert_eq!(c, tdm_command(0x80_0002_2000, sv - 0x80).to_vec(), "{n} command");
+        }
+    }
+    if seen == 0 { eprintln!("skipped: no capfbc captures under {sp}"); }
+}
+
+/// u_nocomp / u_mutable: the texture memory after the copy holds plain twiddled texels (no FBC), Z order.
+#[test]
+fn capfbc_plain_twiddle() {
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    for n in ["u_nocomp", "u_mutable"] {
+        let Some(m) = load(&format!("{sp}/capfbc/out/v_{n}.va.ta3d")) else { continue };
+        let img = rd(&m, 0xf0_0001_0020, 8);
+        assert_eq!(img[7] & 0x2_0000, 0, "{n}: no FBC bit");
+        let va = (img[3] as u64 & 0xff) << 32 | img[2] as u64;
+        let t = rd(&m, va, 256);
+        for y in 0..16 { for x in 0..16 {
+            assert_eq!(t[twiddle_index(x, y, 16, 16).unwrap() as usize], 0xff00_0000 | x << 16 | y << 8 | (y * 16 + x) & 255, "{n} ({x},{y})");
+        } }
+    }
+}
