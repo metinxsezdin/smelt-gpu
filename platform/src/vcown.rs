@@ -22,14 +22,19 @@
 //! - buffers: a base buffer that overlaps a vendor buffer is dropped; a vendor buffer over the base's partial-render
 //!   SPM is cut before it, and image-state arrays are cut to 0x20000 (both only if the bytes cut are zero).
 //!
-//! **Seen in one dump only** (vcomp has no command log), so [`find`] refuses any other dump (`VCOMP_BUFS` must match
-//! its buffer list exactly): which vendor buffers the draw needs (`VCOMP_TAKE`), the vendor background DOUT D sources
-//! (PDS data +0xb0/+0xc0), the vendor TA record (0x8000020d80), the 0xda0001f080 buffer word. A second vendor capture
-//! with a shifted allocation is what generalises them.
+//! **Layout rules, five dumps** (vcomp m2v_fixed + vcomp2 tex0/pad1/pad2/pad5, 2026-12-18; only 0x80 allocations move):
+//! non-0x80 buffer VAs fixed (`VCOMP_FIXED`, else refused); state block = draw-state buffer +0x150, TA record at the
+//! fixed 0x8000020d80 with targets at that buffer +0x1e0/+0x1f0, background slots (PDS data +0xb0/+0xc0) at +0x200/
+//! +0x210, 0xda0001f080 = the 0x20000 vertex-output buffer's VA (all checked, else refused); USC programs and every
+//! non-VDM-stream draw word identical in all five (the only USC words that move, 0xe000249488..90, lie outside the
+//! draw ranges and are not placed). Taken 0x80 buffers: those the draw ranges reach, the state and output buffers,
+//! the texture page (image state +8; dumped by vcomp2, not by vcomp), and one buffer no dump word names (vcomp
+//! 0x800037a000, chosen by allocation order: the one rule from order, not from a pointer). A layout whose vendor
+//! buffer starts inside the base's SPM is refused (vcomp2 pad1).
 //!
 //! Not ported: gfxreach's pass roots and mkvcown's pass-word check (the vcown v2 words they guarded are compared in the
-//! test), and the 2x2 texture vcomp's dump lacks (0x8000385000: the test synthesises it as mkvcown did; the driver
-//! path has no such page and refuses nothing for it, so a real run must read it from vendor memory too).
+//! test), and the 2x2 texture vcomp's dump lacks (0x8000385000: the v2 test synthesises it as mkvcown did; vcomp2 dumps
+//! carry it and find() takes it).
 //! Differences from v2 that leave every v2 word equal: base buffers that overlap nothing are kept (v2 dropped some
 //! for rawtex's 40-record limit), the three 0x10000 descriptor arrays stay separate records.
 //! Vendor bytes: read at run time only, never in git.
@@ -60,24 +65,33 @@ pub const PM4_SPM: (u64, u64) = (0x80_003b_8000, 0x4000);
 /// Image-state arrays above this are cut (rawtex takes <= 0x100000; gfxreach reaches +0..+0x28 of each).
 const IMG_CUT: usize = 0x20000;
 
-/// vcomp m2v_fixed's buffer list (the one vendor dump measured): any other dump is refused.
-pub const VCOMP_BUFS: &[u64] = &[
-    0xda_0000_0000, 0x80_0000_0000, 0xe0_0000_0000, 0xf0_0000_0000, 0x80_0002_0000, 0x80_0002_1000, 0xe0_0021_0000,
-    0x80_0002_2000, 0xda_0001_0000, 0x80_0012_0000, 0xfa_0000_2000, 0xe0_0023_a000, 0xda_0001_9000, 0xe0_0023_b000,
-    0xda_0001_a000, 0xed_0000_0000, 0xe0_0024_6000, 0xda_0001_e000, 0x80_0036_3000, 0x80_0036_b000, 0xeb_0000_1000,
-    0xec_0000_0000, 0xf0_4001_0000, 0x80_0038_6000, 0xf0_4001_1000, 0xf0_4021_1000, 0xf0_4041_1000, 0xf0_4042_1000,
-    0xf0_4043_1000, 0xf0_4044_1000, 0xf0_4064_1000, 0xf0_4084_1000, 0x80_0038_a000, 0xda_0001_f000, 0xeb_0000_2000,
-    0xda_0002_0000, 0x80_003a_a000, 0xe0_0024_a000, 0xf0_4086_1000, 0xf0_4000_f000, 0xf0_0001_0000, 0x80_0037_a000,
-    0x80_0037_b000, 0x80_0037_c000, 0x80_0038_0000, 0x80_0038_1000, 0x80_0038_2000, 0x80_0038_3000, 0x80_0038_4000,
+/// vcomp m2v_fixed's buffers outside the 0x80 heap: the same VAs in all five vcomp/vcomp2 dumps (vcomp2 shifted
+/// only the 0x80 allocations). A dump with other ones is refused.
+pub const VCOMP_FIXED: &[u64] = &[
+    0xda_0000_0000, 0xe0_0000_0000, 0xf0_0000_0000, 0xe0_0021_0000, 0xda_0001_0000, 0xfa_0000_2000, 0xe0_0023_a000,
+    0xda_0001_9000, 0xe0_0023_b000, 0xda_0001_a000, 0xed_0000_0000, 0xe0_0024_6000, 0xda_0001_e000, 0xeb_0000_1000,
+    0xec_0000_0000, 0xf0_4001_0000, 0xf0_4001_1000, 0xf0_4021_1000, 0xf0_4041_1000, 0xf0_4042_1000, 0xf0_4043_1000,
+    0xf0_4044_1000, 0xf0_4064_1000, 0xf0_4084_1000, 0xda_0001_f000, 0xeb_0000_2000, 0xda_0002_0000, 0xe0_0024_a000,
+    0xf0_4086_1000, 0xf0_4000_f000, 0xf0_0001_0000,
 ];
-/// Unreached vendor buffers no dump word points to (mkvcown `skip`).
-const VCOMP_SKIP: &[u64] = &[0x80_0037_b000, 0x80_0038_0000, 0x80_0038_2000, 0x80_0038_3000, 0x80_0038_4000, 0xf0_4084_1000, 0xf0_4086_1000];
-/// The vendor TA +0x18 state record (vcomp; inferred position, vcomp has no command log).
+/// 0x80 buffers allocated before the app's (same VAs in all five dumps; never taken).
+const VCOMP_FIXED80: &[u64] = &[0x80_0000_0000, 0x80_0002_0000, 0x80_0002_1000, 0x80_0002_2000, 0x80_0012_0000, 0x80_0036_3000, 0x80_0036_b000];
+/// Fixed-VA buffers the draw needs (image/texture state; the rest are unreached or reached only through their words).
+const VCOMP_TAKE_FIXED: &[u64] = &[0xf0_4001_1000, 0xf0_4021_1000, 0xf0_4041_1000, 0xf0_4042_1000, 0xf0_4043_1000,
+    0xf0_4044_1000, 0xf0_4064_1000, 0xf0_4000_f000, 0xf0_0001_0000];
+/// The vendor TA +0x18 state record: at this VA in all five dumps (inferred position, vcomp has no command log);
+/// its w0 << 3 and w2|w3.lo point into the draw-state buffer (+0x1e0/+0x1f0 in all five).
 const VCOMP_TA_RECORD: u64 = 0x80_0002_0d80;
-/// Vendor background DOUT D source pairs in its PDS data page (vcomp, measured; pm4's are at its 3D +0x1c8/+0x1e0 data).
+/// Vendor background DOUT D source pairs in its PDS data page: here in all five dumps, pointing at the draw-state
+/// buffer +0x200/+0x210 in all five (pm4's are at its 3D +0x1c8/+0x1e0 data).
 const VCOMP_BG_DATA: [u64; 2] = [PDS_PAGE + 0xb0, PDS_PAGE + 0xc0];
-/// The buffer word that names the vertex-output buffer (pm4 0x8000377000, vcomp 0x800038a000; same size and flags).
+/// The buffer word that names the vertex-output buffer: here in all five, = that 0x20000 buffer's VA low word
+/// (pm4 0x8000377000; vcomp 0x800038a000, pad1 0x800039b000, pad2 0x8000395000, pad5 0x800075e000).
 const VCOMP_OUT_WORD: u64 = 0xda_0001_f080;
+/// The 2x2 texture's image state: +8 / +0xc low byte = the texture page VA in all five dumps (vcomp2 dumped the page).
+const VCOMP_TEX_STATE: u64 = 0xf0_4001_1000;
+/// vcomp USC words outside the draw ranges that differ between layouts (an absolute VA in code; not placed).
+pub const VCOMP_USC_LAYOUT_WORDS: (u64, u64) = (0xe0_0024_9488, 0xe0_0024_9490);
 
 /// A reached range and who reached it (gfxreach's `why`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,10 +341,10 @@ fn rd(s: &Snapshot, a: u64, n: usize) -> Result<Vec<u32>, String> {
 
 /// The vendor side: the draw of the vendor job in `v` (its GPU memory after the job ran).
 pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
-    let vas: Vec<u64> = v.bufs.iter().map(|b| b.va).collect();
-    if vas != VCOMP_BUFS {
-        return Err(format!("vendor memory: {} buffers, not vcomp m2v_fixed's layout; which buffers the draw needs, the \
-            vendor background sources and TA record are measured in that one dump only", vas.len()));
+    let fixed: Vec<u64> = v.bufs.iter().map(|b| b.va).filter(|&a| a >> 32 != 0x80).collect();
+    if fixed != VCOMP_FIXED || !VCOMP_FIXED80.iter().all(|a| v.bufs.iter().any(|b| b.va == *a)) {
+        return Err(format!("vendor memory: {} buffers, not vcomp m2v_fixed's fixed-VA layout (the five vcomp/vcomp2 \
+            dumps); which buffers the draw needs is measured in that layout only", v.bufs.len()));
     }
     let ranges = draw_ranges(v)?;
     let mut draw = Vec::new();
@@ -353,20 +367,48 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     };
     let bg = |a: u64| -> Result<u64, String> { let x = rd(v, a, 2)?; Ok((x[0] as u64 | (x[1] as u64) << 32) & MASK40) };
     let rec: [u32; 4] = rd(v, VCOMP_TA_RECORD, 4)?.try_into().unwrap();
-    let targets = [rd(v, GEN + ((rec[0] as u64) << 3), 8)?, rd(v, (rec[2] as u64 | ((rec[3] & 0xff) as u64) << 32) & MASK40, 4)?];
-    let take = |va: u64| (0x80_0037_8000..0x80_0040_0000).contains(&va) || (0xf0_4021_1000..0xf0_4090_0000).contains(&va)
-        || [0xf0_4001_1000, 0xf0_0001_0000, 0xf0_4000_f000].contains(&va);
+    
+    let state_block = GEN + ((rd(v, STREAM + 4 * 18, 1)?[0] as u64) << 2);
+    let bg_src = [bg(VCOMP_BG_DATA[0])?, bg(VCOMP_BG_DATA[1])?];
+    let out_word = rd(v, VCOMP_OUT_WORD, 1)?[0];
+    let tex = rd(v, VCOMP_TEX_STATE + 8, 2)?;
+    let tex = (tex[0] as u64 | ((tex[1] & 0xff) as u64) << 32) & MASK40;
+    let ta_t = [GEN + ((rec[0] as u64) << 3), (rec[2] as u64 | ((rec[3] & 0xff) as u64) << 32) & MASK40];
+    // The layout rules all five dumps show; a dump that breaks one is refused.
+    let buf_of = |a: u64| v.bufs.iter().find(|b| b.va >> 32 == 0x80 && !VCOMP_FIXED80.contains(&b.va)
+        && b.va <= a && a < b.va + 4 * b.words.len() as u64).map(|b| b.va);
+    let sb = buf_of(state_block).ok_or("vendor: state block not in an app 0x80 buffer")?;
+    let rel = [state_block - sb, ta_t[0].wrapping_sub(sb), ta_t[1].wrapping_sub(sb), bg_src[0].wrapping_sub(sb), bg_src[1].wrapping_sub(sb)];
+    if rel != [0x150, 0x1e0, 0x1f0, 0x200, 0x210] {
+        return Err(format!("vendor: state block / TA record targets / background slots at {rel:#x?} from {sb:#x}, not \
+            +0x150/+0x1e0/+0x1f0/+0x200/+0x210 as in all five vcomp dumps"));
+    }
+    let out = GEN | out_word as u64;
+    if v.bufs.iter().find(|b| b.va == out).map(|b| b.words.len()) != Some(0x8000) {
+        return Err(format!("vendor: {VCOMP_OUT_WORD:#x} = {out_word:#x} does not name a 0x20000 vertex-output buffer"));
+    }
+    // Taken: every app 0x80 buffer a draw range lies in, the state and vertex-output buffers, the texture page (if
+    // dumped: vcomp's was not, vcomp2's were), and the fixed-VA image/texture state.
+    let mut take: Vec<u64> = ranges.iter().filter_map(|r| buf_of(r.start)).chain([sb, out]).collect();
+    take.extend(buf_of(tex).filter(|&t| t == tex));
+    // vcomp's 0x800037a000 (vcown v2 carried it): no dump word names it in any of the five dumps, so it goes by
+    // allocation order, the same in all five: the lowest app 0x80 buffer of 0x1000 bytes with a non-zero word
+    // (vcomp 0x800037a000, pad1 0x800038b000, pad2 0x8000385000, pad5 0x800074e000; pads are zero). Whether the GPU
+    // reads it is not known.
+    take.extend(v.bufs.iter().find(|b| buf_of(b.va) == Some(b.va) && b.words.len() == 0x400 && b.words.iter().any(|&x| x != 0)
+        && b.va != tex).map(|b| b.va));
+    let bufs: Vec<Buf> = v.bufs.iter().filter(|b| take.contains(&b.va) || VCOMP_TAKE_FIXED.contains(&b.va)).cloned().collect();
     Ok(VendorFound {
         draw,
         shared: (shared_at - PDS_PAGE, ((shared.end - shared.start) / 4) as usize),
         pds_page,
         vdm,
-        state_block: GEN + ((rd(v, STREAM + 4 * 18, 1)?[0] as u64) << 2),
-        bg_src: [bg(VCOMP_BG_DATA[0])?, bg(VCOMP_BG_DATA[1])?],
+        state_block,
+        bg_src,
         ta_record: rec,
-        ta_targets: targets,
-        out_word: rd(v, VCOMP_OUT_WORD, 1)?[0],
-        bufs: v.bufs.iter().filter(|b| take(b.va) && !VCOMP_SKIP.contains(&b.va)).cloned().collect(),
+        ta_targets: [rd(v, ta_t[0], 8)?, rd(v, ta_t[1], 4)?],
+        out_word,
+        bufs,
         vertex: pick("VDM w20-26 vertex")?,
         fragment: pick("0xed entry word 0 (per-pixel)")?,
     })
@@ -464,6 +506,9 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
         let len = |b: &Buf| 4 * b.words.len() as u64;
         let mut cut = None;
         if b.va < PM4_SPM.0 + PM4_SPM.1 && PM4_SPM.0 < b.va + len(&b) {
+            if b.va >= PM4_SPM.0 {
+                return Err(format!("place: vendor buffer {:#x} starts inside the base's SPM {:#x}+{:#x}", b.va, PM4_SPM.0, PM4_SPM.1));
+            }
             cut = Some(((PM4_SPM.0 - b.va) & !0xfff) as usize);
         } else if b.va >= IMGSTATE && 4 * b.words.len() > IMG_CUT {
             cut = Some(IMG_CUT);
@@ -556,5 +601,33 @@ mod tests {
             (0xf040641000, 0xf040641028),
         ];
         assert_eq!(r, want);
+    }
+
+    /// vcomp2 (PHONE-RUNS 2026-12-18 03:23, 4/4 PASS): m2v_fixed at four allocation layouts. find() takes each, and
+    /// every layout-dependent fact sits at the same offset in the buffer that moved; the USC programs and the non-stream
+    /// draw words are identical to vcomp's; only the texture page is new (dumped in all four).
+    #[test]
+    fn vcomp2_layouts_give_the_same_draw() {
+        let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
+        let f0 = find(&Snapshot::load_va(&p.join("vcomp/out/m2v_fixed.va.ta3d")).unwrap()).unwrap();
+        let rel = |f: &VendorFound| {
+            let sb = f.state_block - 0x150;
+            [f.ta_targets[0].len() as u64, f.bg_src[0] - sb, f.bg_src[1] - sb, f.bufs.len() as u64]
+        };
+        for j in ["tex0", "pad1", "pad2", "pad5"] {
+            let d = p.join(format!("vcomp2/out/m2v_{j}.va.ta3d"));
+            if !d.exists() { println!("SKIP: no {}", d.display()); continue }
+            let f = find(&Snapshot::load_va(&d).unwrap()).unwrap();
+            assert_eq!((&f.vertex, &f.fragment), (&f0.vertex, &f0.fragment), "{j}: USC programs differ");
+            let nostream = |f: &VendorFound| f.draw.iter().filter(|(r, _)| r.start >> 32 != 0xeb).cloned().collect::<Vec<_>>();
+            assert_eq!(nostream(&f), nostream(&f0), "{j}: draw words outside the VDM stream differ");
+            assert_eq!(f.ta_record[1], f0.ta_record[1]);
+            assert_eq!(f.ta_targets, f0.ta_targets);
+            let mut r = rel(&f0);
+            r[3] += 1; // the texture page
+            assert_eq!(rel(&f), r, "{j}");
+            let tex = f.bufs.iter().find(|b| b.words.len() == 0x400 && b.words[..4] == [0xff20_60a0; 4] && b.words[4..].iter().all(|&x| x == 0));
+            assert!(tex.is_some(), "{j}: texture page not taken");
+        }
     }
 }

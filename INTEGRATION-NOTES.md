@@ -556,3 +556,16 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
 - Library sha256 27324325b7d683a72067e30621c45424f326676e41e8b10c6c10da51dd533212 (stripped);
   scripts and README in the scratchpad `hybrid/count1/`. Deploy is an APK re-sign (nativeLibraryDir
   is read-only), env via `files/gpu-host.args --env`; scripts kill nothing, require iOS shut down.
+
+## 2026-12-18 vcown: layout rules from vcomp2 (five dumps)
+- vcomp + vcomp2 tex0/pad1/pad2/pad5: only 0x80 allocations move. Lifted (checked at run time, else refused):
+  buffer list (non-0x80 VAs fixed), state block = draw-state buffer +0x150, TA record at fixed 0x8000020d80 with
+  targets +0x1e0/+0x1f0, background slots (PDS data +0xb0/+0xc0) at +0x200/+0x210, 0xda0001f080 = the 0x20000
+  vertex-output buffer VA. USC programs and all non-VDM draw words identical across layouts; the only USC words that
+  move (0xe000249488..90, an absolute VA) are outside the draw ranges, not placed.
+- Texture page: dumped in all four vcomp2 jobs (record at image state +8, 4 texels 0xff2060a0); the NOREAD lines
+  0x8000023000/0x8000024000 that remain are other buffers, not the texture. vcomp's own dump still lacks it.
+- Still not from a pointer: vcomp 0x800037a000 (v2 carried it; no word in any dump names it) is taken by allocation
+  order (first non-zero 0x1000 app buffer); whether the GPU reads it is unknown.
+- pad1 is refused: its draw-state buffer 0x80003bb000 starts inside pm4's SPM 0x80003b8000+0x4000. tex0/pad2/pad5
+  place through the driver path (tests read $PVRSP, skip if absent); vcown v2 447488 words still equal.

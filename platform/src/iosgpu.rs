@@ -467,4 +467,55 @@ mod tests {
         g.layout(&j, &progs).unwrap();
         assert!(matches!(g.kick(&j, &blocks), Err(Step::Refuse(w)) if w.contains("not placed")));
     }
+
+    /// vcomp2 (PHONE-RUNS 2026-12-18 03:23): each shifted-layout dump through the same driver path as vcown v2. The
+    /// kick takes it; the vendor buffers are in the kicked memory at their own (moved) VAs with the vendor's words,
+    /// except the background slots, which carry the base's words (place step 5); the ISPA slot is the moved one.
+    #[test]
+    fn vcomp2_layouts_place_through_the_vendor_draw_path() {
+        use crate::hybrid::{DumpCompiler, ProgKey, VendorCompiler};
+        use smelt_cmd::passes::{ios_pass, IosDraw};
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let sp = std::path::PathBuf::from(sp);
+        let pm4 = sp.join("ios3pm/pm4");
+        for job in ["tex0", "pad1", "pad2", "pad5"] {
+            let dump = sp.join(format!("vcomp2/out/m2v_{job}.va.ta3d"));
+            if !pm4.join("tri.cmd").exists() || !dump.exists() { println!("SKIP: no pm4 / {}", dump.display()); continue }
+            let j = job1();
+            let key = ProgKey { vertex: j.draws[0].vertex.clone(), fragment: j.draws[0].fragment.clone(), colors: vec![(0, 80)] };
+            let mut c = DumpCompiler::load(&dump, key.clone(), true).unwrap();
+            let f = c.found.clone();
+            let progs = vec![c.programs(&key).unwrap()];
+            let got = Arc::new(Mutex::new(None));
+            let mut g = IosExec::new(IosBase::load_pm4(&pm4).unwrap(), Fake { fence: FenceWait::Signalled, got: got.clone(), poisoned: Default::default() });
+            let l = match g.layout(&j, &progs) {
+                Err(Step::Refuse(w)) if w.contains("inside the base's SPM") => { println!("vcomp2 {job}: refused, {w}"); continue }
+                l => l.unwrap(),
+            };
+            assert_eq!(l.ispa[0].0, f.state_block + 8, "{job}");
+            let d = IosDraw { ispa_va: l.ispa[0].0, ispa: l.ispa[0].1, blend: true, programs: vec![] };
+            let blocks = ios_pass(32, 32, true, Some(crate::vcown::PM4_SPM.0), 0xff40_0000, &[d], &l.places, &l.inputs).unwrap();
+            g.kick(&j, &blocks).map_err(|e| format!("{job}: {e:?}")).unwrap();
+            let snap = got.lock().unwrap().take().unwrap();
+            let bg = f.bg_src[0]..f.bg_src[1] + 4;
+            let mut n = 0;
+            for b in &f.bufs {
+                for (k, &x) in b.words.iter().enumerate() {
+                    let a = b.va + 4 * k as u64;
+                    if b.va >> 32 == 0xf0 && b.va >= 0xf0_4000_0000 && 4 * k >= 0x20000 {
+                        break; // image-state array cut at 0x20000 (place checks the rest is zero)
+                    }
+                    if b.va < crate::vcown::PM4_SPM.0 && a >= crate::vcown::PM4_SPM.0 {
+                        break; // cut before the base's SPM (place checks the rest is zero)
+                    }
+                    let (i, at) = snap.find(a, 1).unwrap_or_else(|| panic!("{job}: {a:#x} unmapped"));
+                    if !bg.contains(&a) {
+                        assert_eq!(snap.bufs[i].words[at], x, "{job}: {a:#x}");
+                        n += 1;
+                    }
+                }
+            }
+            println!("vcomp2 {job}: {} vendor buffers, {n} words placed equal", f.bufs.len());
+        }
+    }
 }
