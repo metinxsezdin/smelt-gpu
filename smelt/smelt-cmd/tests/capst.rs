@@ -238,3 +238,37 @@ fn capst_c0_load_built() {
     assert!(build_load(&Desc::new(Target { width: 32, height: 32, tiling: Tiling::Optimal, format: Format::Rgba8 }), &[0; 0xf8 / 4], 0, &[0; 5]).is_err());
     if seen == 0 { eprintln!("skipped: no capst c_ld captures under {sp}"); }
 }
+
+/// ios_pass_load (force) load blocks equal build_load's words for capst c_ld_*; without force it is refused.
+#[test]
+fn ios_pass_load_matches_build_load() {
+    use smelt_cmd::{build::target_state, Desc, Format, Target, Tiling};
+    use smelt_cmd::passes::*;
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let Some(ld) = load(&format!("{sp}/capst/out.run1/c_ld_32x32.va.ta3d")) else { return eprintln!("skipped: no c_ld capture") };
+    let d = Desc::new(Target { width: 32, height: 32, tiling: Tiling::Optimal, format: Format::Rgba8 });
+    let reload: [u32; RELOAD_PROG_WORDS] = rd(&ld, smelt_cmd::fixed::U_BG, RELOAD_PROG_WORDS).try_into().unwrap();
+    let bl = build_load(&d, &[0; 0xf8 / 4], 0, &reload).unwrap();
+    let ts = target_state(&d);
+    let mut pl = IosPlaces::rawtex_pm4();
+    pl.clear_values = d.layout.consts + 0x1d0;
+    pl.second_word = d.layout.consts + 0x1d0;
+    let inp = IosInputs { clear_prog: [0; 12], bg2_prog: [0; 18], dout_u_prog: [0; 7] };
+    let l = IosLoad { reload, target_state_va: d.layout.target_state, state: ts.words[..8].try_into().unwrap() };
+    let e = ios_pass_load(32, 32, true, Some(0x80_003b_8000), 0, &[], &pl, &inp, Some(&l), false).unwrap_err();
+    assert!(e.to_string().contains("bit 6"), "{e}");
+    let out = ios_pass_load(32, 32, true, Some(0x80_003b_8000), 0, &[], &pl, &inp, Some(&l), true).unwrap();
+    let find = |va: u64| bl.mem.iter().find(|p| p.va == va).unwrap_or_else(|| panic!("{va:#x}")).block.words.clone();
+    let k = find(d.layout.consts);
+    let blk = |n: &str| out.iter().find(|b| b.name == n).unwrap();
+    assert_eq!(blk("load marker word").words[0], k[0x1c0 / 4]);
+    assert_eq!(blk("second target image state").words, find(d.layout.target_state + 0x40));
+    assert_eq!(blk("reload program").words, find(smelt_cmd::fixed::U_BG));
+    assert_eq!(blk("reload program").va, smelt_cmd::fixed::U_BG);
+    // the capture itself
+    assert_eq!(rd(&ld, d.layout.target_state + 0x40, 10), blk("second target image state").words);
+    assert_eq!(rd(&ld, d.layout.consts + 0x1d0, 1)[0] & 4, 4);
+    assert_eq!(k[0x1d0 / 4] & 4, 4);
+    let m = smelt_cmd::mtlstate::load_op_from_metal;
+    assert!(m(1) == Ok(LoadOp::Load) && m(2) == Ok(LoadOp::Clear) && m(0).is_err());
+}

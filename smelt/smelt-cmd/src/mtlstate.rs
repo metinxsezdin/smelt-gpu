@@ -202,3 +202,13 @@ pub fn blend_for_target10(b: &MtlBlend, slot: usize) -> Result<AttBlend, String>
     if (b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.op_rgb, b.op_a) == (1, 5, 1, 5, 0, 0) { return Ok(AttBlend::Programmed); }
     Err(format!("10-bit target blend {}/{} {}/{}: not captured", b.src_rgb, b.dst_rgb, b.src_a, b.dst_a))
 }
+
+/// MTLLoadAction (0 DontCare, 1 Load, 2 Clear) -> pass load op. DontCare is not measured: refused.
+pub fn load_op_from_metal(action: u32) -> Result<crate::passes::LoadOp, String> {
+    match action {
+        1 => Ok(crate::passes::LoadOp::Load),
+        2 => Ok(crate::passes::LoadOp::Clear),
+        0 => Err("MTLLoadActionDontCare: not measured".into()),
+        n => Err(format!("MTLLoadAction {n}: unknown")),
+    }
+}

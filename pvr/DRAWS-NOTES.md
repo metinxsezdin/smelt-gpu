@@ -313,3 +313,6 @@ different word, captures decide.
   not in the va dump). `build_with_pass` still refuses single LOAD and points there. Test capst_c0_load_built: reload read
   from each capture (asserted identical), 203 built words per size, diffs vs c_ld == diffs of the clear build vs c_clr
   (9 job-own words), all 3 sizes. Not run on the phone.
+
+## 2026-12-18 (c0 LOAD wired into ios_pass, offline)
+`passes::ios_pass_load(.., Option<&IosLoad>, force)` (ios_pass = None): emits the load marker, second DMA word | 4, target state copy at +0x40 and the reload program (Input) as blocks, equal to build_load's words (test `ios_pass_load_matches_build_load`). Refused unless `force` (tests only): 3D +0x4c/+0x50 bit 6 for a single-attachment load is not measured yet. `mtlstate::load_op_from_metal`: Load/Clear mapped, DontCare refused (not measured). The marker address (clear values - 0x10) and the |4 on the iOS second word follow the single-attachment layout; no iOS-pass load capture exists.

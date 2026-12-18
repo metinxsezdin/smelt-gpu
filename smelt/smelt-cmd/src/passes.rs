@@ -1058,6 +1058,24 @@ pub fn ios_attachments(clear_bgra8: u32) -> [Attachment; 3] {
 /// Input or Compiler in the result is ours; the vertex buffer, constants and texture state stay the job's own.
 pub fn ios_pass(width: u32, height: u32, linear: bool, spm: Option<u64>, clear_bgra8: u32, draws: &[IosDraw],
     pl: &IosPlaces, inp: &IosInputs) -> Result<Vec<IosBlock>, Error> {
+    ios_pass_load(width, height, linear, spm, clear_bgra8, draws, pl, inp, None, false)
+}
+
+/// c0 LOAD in the iOS pass: the words `build_load` writes (capst c_ld_*), as blocks. The reload program is vendor code
+/// taken at run time; `state` = the colour target's image state words +0..+0x20 (copied to `target_state_va + 0x40`).
+#[derive(Clone, Debug)]
+pub struct IosLoad {
+    pub reload: [u32; RELOAD_PROG_WORDS],
+    pub target_state_va: u64,
+    pub state: [u32; 8],
+}
+
+/// [`ios_pass`] with an optional c0 LOAD. Refused (naming the unmeasured bit) unless `force`, which only tests set.
+pub fn ios_pass_load(width: u32, height: u32, linear: bool, spm: Option<u64>, clear_bgra8: u32, draws: &[IosDraw],
+    pl: &IosPlaces, inp: &IosInputs, load: Option<&IosLoad>, force: bool) -> Result<Vec<IosBlock>, Error> {
+    if load.is_some() && !force {
+        return Err(refuse("c0 LOAD in the iOS pass: 3D +0x4c/+0x50 bit 6 for a single-attachment load is not measured (log-mode capture pending)"));
+    }
     // Only the partial-render program changes with the size (pr_program / spm_words); the other words we build were
     // the same at 32, 64, 128, 100x36 (cap19, cap21 pass chains, 0 wrong). Sizes whose SPM words need unmeasured
     // bits are refused there.
@@ -1091,6 +1109,16 @@ pub fn ios_pass(width: u32, height: u32, linear: bool, spm: Option<u64>, clear_b
         for (va, w) in &d.programs {
             v.push(b(*va, w.clone(), Compiler, "draw program words"));
         }
+    }
+    if let Some(l) = load {
+        // The same words as build_load: marker in the clear value's place (constants + 0x1c0 = clear values - 0x10),
+        // emit word | 4, target state copied to + 0x40 (+0x20/+0x24 fixed), the reload program at U_BG [meas capst c_ld].
+        v.push(b(pl.clear_values - 0x10, vec![0x0400_1100], Ours, "load marker word"));
+        v.push(b(pl.second_word, vec![second_dma_word(pl.second_word_base, &a) | 4], Ours, "second DMA word | 4 (LOAD)"));
+        let mut st = l.state.to_vec();
+        st.extend_from_slice(&crate::fixed::TARGET_STATE_20);
+        v.push(b(l.target_state_va + 0x40, st, Ours, "second target image state"));
+        v.push(b(crate::fixed::U_BG, l.reload.to_vec(), Input, "reload program"));
     }
     Ok(v)
 }
