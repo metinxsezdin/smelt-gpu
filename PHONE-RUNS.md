@@ -323,5 +323,5 @@ pvr/sh/gencapmix3.py, pred sha 07906819..., $PVRSP/capmix3 (README.txt has the o
 ## capfbc (2026-12-18, prepared, not run)
 The vendor's staging -> FBC copy of optimal textures (d44ec11), so our driver can submit the same transfer: log + va for BGRA8
 8/16/32 and RGBA16F 16 (pattern=idx, texhv=1), plus uncompressed-optimal candidates (new captri19 options texstorage,
-texmutable, texnocomp = VK_EXT_image_compression_control DISABLED, SKIP if not exposed). 13 jobs (6 log, 7 va),
-pvr/sh/gencapfbc.py, pred sha b76745af..., $PVRSP/capfbc (README.txt has the one-line run), `runcap.py --list` 0 problems.
+texmutable, texnocomp = VK_EXT_image_compression_control DISABLED, SKIP if not exposed). + 10-bit c0 clear words (a2r10/a2b10, 4 fclr quads each: 0.6, >1, <0, alpha 0.33/0.5/0.67/1; a463cb1). 21 jobs (6 log, 15 va),
+pvr/sh/gencapfbc.py, pred sha a1bdd374..., $PVRSP/capfbc (README.txt has the one-line run), `runcap.py --list` 0 problems.

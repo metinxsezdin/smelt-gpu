@@ -10,6 +10,9 @@ push/captri = pvr/captri19.c (texhv=1 pattern=idx textiling=optimal; new texstor
   u_*  uncompressed-optimal candidates on BGRA8 16x16: STORAGE usage, MUTABLE_FORMAT, VK_EXT_image_compression_control
        DISABLED (SKIP before vkCreateDevice if not exposed). Question: do the texel pages then hold plain (twiddled) idx
        words instead of FBC headers below VA+0x100?
+  c_*  (added on request, a463cb1) 10-bit c0 clear words, A2R10G10B10 / A2B10G10R10, clear only plus one draw (fcol 0.25,0.75,0.3,0.3), va:
+       4 fclr quads per format, each channel >=3 values incl. 0.6 (toward zero vs nearest), >1 / <0 (clamp), alpha
+       0.33/0.5/0.67/1. Prediction gives only the nearest+clamp reference word; the vendor's rounding is the open question.
 usage: gencapfbc.py OUT   (OUT must not exist; compiles SPIR-V with the NDK glslc and captri with NDK clang)
 """
 import os, sys
@@ -17,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import gencap10 as G
 import gencapst as S
 import gencapmix as M
+import gencapfmt as F
 
 RN = 16  # target size; pixel (8,8) samples texel floor(8.5*tn/16)
 
@@ -38,6 +42,19 @@ for v, opt in (('storage', 'texstorage=1'), ('mutable', 'texmutable=1'), ('nocom
     J.append(('v_u_%s' % v, 'va', a, S.TEXF(RN, RN), p))
     if v != 'mutable': J.append(('l_u_%s' % v, 'log', a, S.TEXF(RN, RN), p))
 
+def ref(f, c):
+    try: return F.pack(f, [min(max(v, 0.0), 1.0) for v in c])
+    except (Exception, SystemExit): return None  # a channel on a rounding midpoint: no reference, expclr=0 (sure mismatch)
+
+
+CQ = ((0.6, 0.3, 0.1, 0.33), (1.5, -0.5, 0.9, 0.5), (0.25, 0.75, 0.6, 0.67), (-0.1, 2.0, 0.4, 1.0))
+D1 = (0.25, 0.75, 0.3, 0.3)  # capmix2's draw colour, packed value already confirmed there
+for f in ('a2r10', 'a2b10'):
+    for i, c in enumerate(CQ):
+        r = ref(f, c)
+        J.append(('c_%s_%d' % (f, i), 'va', 'fmt0=%s fmtchk=1 size=16 tol=1 pos=1 fclr=%s fcol=%s expect=0x%08x expclr=0x%08x' % (f, F.q(c), F.q(D1), F.pack(f, D1), r or 0), F.FV,
+                  'draw 0x%08x; clear vs %s: PASS if the vendor rounds nearest+clamps, else FAIL with ? pixels (does not stop); '
+                  'clear word read from the va dump (or RESULT SKIP)' % (F.pack(f, D1), 'nearest+clamp 0x%08x' % r if r else 'expclr=0 (midpoint, no reference, FAIL expected)')))
 
 def main():
     if len(sys.argv) != 2: print(__doc__); return 1
