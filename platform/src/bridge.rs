@@ -20,13 +20,17 @@ use crate::objects::{
 /// Why a recorded pass has no command list: a stable class (the refusal counter's key) and a detail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
-    pub class: &'static str,
+    pub class: String,
     pub detail: String,
 }
 
-fn no(class: &'static str, detail: impl Into<String>) -> Refusal {
-    Refusal { class, detail: detail.into() }
+fn no(class: &str, detail: impl Into<String>) -> Refusal {
+    Refusal { class: class.to_owned(), detail: detail.into() }
 }
+
+/// The queue's fence pair: ordering between this queue's passes, which the hook offers in commit
+/// order (as the decoded fixture leaves them out, tests/ios_rings.rs); skipped, not refused.
+const FENCES: [&str; 2] = ["updateFence:afterStages:", "waitForFence:beforeStages:"];
 
 /// The draws a record holds (the counter's second count).
 pub fn draws(rec: &PassRecord) -> u64 {
@@ -55,6 +59,11 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
         ObjId(id)
     };
     for c in &rec.cmds {
+        if let RecCmd::Other(sel) = c
+            && FENCES.contains(sel)
+        {
+            continue;
+        }
         cmds.push(match c {
             RecCmd::Pipeline(Some(id)) => Cmd::SetRenderPipeline(ObjId(*id)),
             RecCmd::Pipeline(None) => return Err(no("bridge-pipeline", "nil, or made before the hook was on")),
@@ -70,8 +79,8 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
             RecCmd::DrawIndexed { primitive: 3, count, index_type, buffer: b, offset } if *index_type <= 1 => {
                 Cmd::DrawIndexed { primitive: 3, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
             }
-            RecCmd::Other(sel) => return Err(no("bridge-command", *sel)),
-            other => return Err(no("bridge-command", format!("{other:?}"))),
+            RecCmd::Other(sel) => return Err(no(&format!("bridge-command:{sel}"), *sel)),
+            other => return Err(no("bridge-command:value", format!("{other:?}"))),
         });
     }
     cmds.push(Cmd::EndEncoding);

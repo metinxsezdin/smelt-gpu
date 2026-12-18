@@ -504,7 +504,7 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
 
 ## 2026-12-18: gap (a) bridged: the hook's recorded pass as the CommandList; refusal counter (offline)
 
-- **reims** (patch `offload-the-render-encoder-records-the-offered-pass-.patch`, iDroid smelt-hybrid e16d59b): the
+- **reims** (patch `offload-the-render-encoder-records-the-offered-pass-.patch`, iDroid smelt-hybrid ba1a6fc): the
   offer used to go to the executor at `renderCommandEncoderWithDescriptor:`, before any draw. Now `offer_recorded`
   takes the pass there, the encoder records each command core sends (`rt_platform/offload_rec.rs`) and
   `endEncoding` hands `PassView::record` (`offload::PassRecord`: attachments, pipeline facts with the library's
@@ -524,3 +524,10 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   with an empty IosTable, `VulkanCompiler` (refuses) and no GPU side: declines all, counts why.
 - **progcache not used**: `ProgramKey` needs vertex step function/rate per layout, which neither the record nor
   `RenderPipelineData` carries; `ProgKey` stays until they do.
+- Follow-up: the queue's fence pair (`waitForFence:`/`updateFence:`) is skipped by the bridge (passes come in commit
+  order); other unrecorded commands are classed `bridge-command:<selector>`, shader refusals `Shader <vertex>+<fragment>`;
+  the summary (log warn level) starts with `unseen` (hook passes the executor never got: busy or never ended). Tested
+  in hybrid.rs: record reaches the executor only at `endEncoding`, a never-ended pass is `Skipped`.
+  **Unverified**: `RecBuffer` reads rt's buffer right after `endEncoding`; guest writes until commit, or guest pages
+  reims syncs into rt buffers at commit (copied.rs merge), would be missed. Harmless while the table is empty; check
+  before index ranges/pixels matter.

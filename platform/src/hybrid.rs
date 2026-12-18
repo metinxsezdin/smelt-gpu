@@ -41,12 +41,13 @@ pub type Bridge = Box<dyn FnMut(&PassView) -> Result<CommandList, crate::bridge:
 pub fn record_bridge() -> Bridge {
     use crate::bridge::Refusal;
     Box::new(|pass: &PassView| {
-        let rec = pass.record.as_ref().ok_or(Refusal { class: "bridge-no-record", detail: "offered without a record".into() })?;
+        let no = |class: &str, detail: String| Refusal { class: class.into(), detail };
+        let rec = pass.record.as_ref().ok_or_else(|| no("bridge-no-record", "offered without a record".into()))?;
         if pass.format != 80 {
-            return Err(Refusal { class: "shape-c0-format", detail: format!("c0 format {}", pass.format) });
+            return Err(no("shape-c0-format", format!("c0 format {}", pass.format)));
         }
         if rec.colors.len() != 3 {
-            return Err(Refusal { class: "shape-attachments", detail: format!("{} colour attachments", rec.colors.len()) });
+            return Err(no("shape-attachments", format!("{} colour attachments", rec.colors.len())));
         }
         crate::bridge::command_list(rec)
     })
@@ -63,6 +64,10 @@ pub struct Tally {
 /// The refusal counter of a shadow run: what to measure next.
 pub struct Refusals {
     pub table: BTreeMap<String, Tally>,
+    /// Passes that reached the executor, and the highest pass number seen: the hook's passes it never
+    /// saw (skipped while it was busy, or never ended) are `max_seq - seen`.
+    pub seen: u64,
+    pub max_seq: u64,
     every: Duration,
     last: Instant,
     dump: Option<PathBuf>,
@@ -76,7 +81,7 @@ impl Refusals {
     }
 
     pub fn new(every: Duration, dump: Option<PathBuf>) -> Refusals {
-        Refusals { table: BTreeMap::new(), every, last: Instant::now(), dump }
+        Refusals { table: BTreeMap::new(), seen: 0, max_seq: 0, every, last: Instant::now(), dump }
     }
 
     /// Counts one pass of `draws` draws under `class` ("accepted" for a pass that ran).
@@ -89,7 +94,7 @@ impl Refusals {
         }
         if self.last.elapsed() >= self.every {
             self.last = Instant::now();
-            log::info!("smelt-hybrid: refusals: {}", self.summary());
+            log::warn!("smelt-hybrid: refusals: {}", self.summary());
         }
         if let Some(p) = &self.dump
             && p.exists()
@@ -101,16 +106,24 @@ impl Refusals {
         }
     }
 
-    /// One line: class passes/draws, most passes first.
+    /// A pass the executor was handed (pass number `seq`).
+    pub fn saw(&mut self, seq: u64) {
+        self.seen += 1;
+        self.max_seq = self.max_seq.max(seq);
+    }
+
+    /// One line: unseen passes, then class passes/draws, most passes first.
     pub fn summary(&self) -> String {
         let mut v: Vec<_> = self.table.iter().collect();
         v.sort_by(|a, b| b.1.passes.cmp(&a.1.passes).then(a.0.cmp(b.0)));
-        v.iter().map(|(k, t)| format!("{k} {}/{}", t.passes, t.draws)).collect::<Vec<_>>().join(", ")
+        let head = format!("unseen {}", self.max_seq.saturating_sub(self.seen));
+        std::iter::once(head).chain(v.iter().map(|(k, t)| format!("{k} {}/{}", t.passes, t.draws))).collect::<Vec<_>>().join(", ")
     }
 
-    /// The table: one class a line (passes, draws, first detail).
+    /// The table: one class a line (passes, draws, first detail), after the unseen passes.
     pub fn render(&self) -> String {
-        self.table.iter().map(|(k, t)| format!("{k}\t{}\t{}\t{}\n", t.passes, t.draws, t.example)).collect()
+        let head = format!("unseen\t{}\t-\t{} seen, highest pass {}\n", self.max_seq.saturating_sub(self.seen), self.seen, self.max_seq);
+        head + &self.table.iter().map(|(k, t)| format!("{k}\t{}\t{}\t{}\n", t.passes, t.draws, t.example)).collect::<String>()
     }
 }
 
@@ -160,7 +173,7 @@ impl SmeltOffload {
     /// One that declines every pass.
     pub fn declining() -> SmeltOffload {
         SmeltOffload {
-            bridge: Box::new(|_| Err(crate::bridge::Refusal { class: "declining", detail: String::new() })),
+            bridge: Box::new(|_| Err(crate::bridge::Refusal { class: "declining".into(), detail: String::new() })),
             run: Box::new(|_| Ok(None)),
             refusals: Arc::new(Mutex::new(Refusals::new(Duration::from_secs(30), None))),
         }
@@ -169,11 +182,12 @@ impl SmeltOffload {
 
 impl OffloadExecutor for SmeltOffload {
     fn try_pass(&mut self, pass: &PassView) -> Result<Option<Pixels>, String> {
+        self.refusals.lock().unwrap_or_else(|p| p.into_inner()).saw(pass.seq);
         match (self.bridge)(pass) {
             Ok(list) => (self.run)(&list),
             Err(r) => {
                 let draws = pass.record.as_deref().map_or(0, crate::bridge::draws);
-                self.refusals.lock().unwrap_or_else(|p| p.into_inner()).count(r.class, draws, &r.detail);
+                self.refusals.lock().unwrap_or_else(|p| p.into_inner()).count(&r.class, draws, &r.detail);
                 Ok(None)
             }
         }
@@ -189,8 +203,17 @@ pub enum Step {
     Fault(String),
 }
 
+/// A plan refusal under its class: `ExecError::name()`, and for a shader the pipeline's functions
+/// (bounded by the guest's pipelines; ranks which block the most passes).
 fn refuse(e: ExecError) -> Step {
-    Step::Refuse(format!("{}: {e:?}", e.name()))
+    match &e {
+        ExecError::Shader { vertex, fragment, .. } => Step::Refuse(format!(
+            "Shader {}+{}: {e:?}",
+            vertex.function,
+            fragment.as_ref().map_or("-", |f| f.function.as_str())
+        )),
+        _ => Step::Refuse(format!("{}: {e:?}", e.name())),
+    }
 }
 
 /// The key of a vendor compile. A narrow adapter: platform/src/progcache.rs's key replaces it once that lands.
@@ -402,7 +425,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(0));
         let c = Arc::clone(&calls);
         let mut exec = SmeltOffload::declining();
-        exec.bridge = Box::new(move |_| { *c.lock().unwrap() += 1; Err(crate::bridge::Refusal { class: "x", detail: String::new() }) });
+        exec.bridge = Box::new(move |_| { *c.lock().unwrap() += 1; Err(crate::bridge::Refusal { class: "x".into(), detail: String::new() }) });
         assert!(hook(Mode::Off, exec).is_none());
         assert_eq!(*calls.lock().unwrap(), 0);
     }
@@ -479,7 +502,7 @@ mod tests {
         r.count("Shader", 4, "draw 3: b");
         r.count("LoadAction", 16, "c0 load");
         assert_eq!(r.table["Shader"], Tally { passes: 2, draws: 16, example: "draw 0: a".into() });
-        assert_eq!(r.summary(), "Shader 2/16, LoadAction 1/16");
+        assert_eq!(r.summary(), "unseen 0, Shader 2/16, LoadAction 1/16");
         assert!(!dir.join("dump.out").exists());
         std::fs::write(&trigger, b"").unwrap();
         r.count("LoadAction", 2, "");
@@ -492,5 +515,45 @@ mod tests {
     fn a_step_refusal_is_classed_by_its_step() {
         assert_eq!(class_of("vendor-compile: v + f: not measured"), "vendor-compile");
         assert_eq!(tag("layout", Step::Refuse("x: y".into())), Step::Refuse("layout: x: y".into()));
+    }
+
+    /// The reims side of gap (a): the record reaches the executor at `endEncoding` only; a pass
+    /// never ended is skipped, and the counter sees it as unseen.
+    #[test]
+    fn a_recorded_pass_reaches_the_executor_at_its_end() {
+        use reims_vgpu_vulkan::offload::{RecAttachment, RecCmd};
+        let got: Arc<Mutex<Vec<(u64, Option<usize>)>>> = Arc::default();
+        let g = Arc::clone(&got);
+        let mut exec = SmeltOffload::declining();
+        exec.bridge = Box::new(move |p| {
+            g.lock().unwrap().push((p.seq, p.record.as_ref().map(|r| r.cmds.len())));
+            Err(crate::bridge::Refusal { class: "x".into(), detail: String::new() })
+        });
+        let refusals = Arc::clone(&exec.refusals);
+        let h = hook(Mode::Shadow, exec).unwrap();
+        let (never, _rec1) = h.offer_recorded(1, 1, 80, 4).unwrap();
+        let (t, rec) = h.offer_recorded(1, 1, 80, 4).unwrap();
+        rec.note(|r| {
+            r.colors.push(RecAttachment { index: 0, texture: 1, load: 2, store: 1, clear: [0; 4] });
+            r.cmds.push(RecCmd::Scissor([0, 0, 1, 1]));
+        });
+        assert!(got.lock().unwrap().is_empty(), "nothing before endEncoding");
+        rec.end();
+        assert_eq!(h.finish(t, &mut Vk), Outcome::Declined);
+        assert_eq!(h.finish(never, &mut Vk), Outcome::Skipped);
+        assert_eq!(*got.lock().unwrap(), [(2, Some(1))]);
+        assert_eq!(refusals.lock().unwrap().summary(), "unseen 1, x 1/0");
+    }
+
+    #[test]
+    fn the_fence_pair_is_skipped_and_other_commands_refused_by_selector() {
+        use reims_vgpu_vulkan::offload::{PassRecord, RecAttachment, RecCmd};
+        let mut rec = PassRecord::default();
+        rec.colors.push(RecAttachment { index: 0, texture: 1, load: 2, store: 1, clear: [0; 4] });
+        rec.cmds.push(RecCmd::Other("waitForFence:beforeStages:"));
+        rec.cmds.push(RecCmd::Other("updateFence:afterStages:"));
+        assert_eq!(crate::bridge::command_list(&rec).unwrap().cmds.len(), 2);
+        rec.cmds.push(RecCmd::Other("setDepthBias:slopeScale:clamp:"));
+        assert_eq!(crate::bridge::command_list(&rec).unwrap_err().class, "bridge-command:setDepthBias:slopeScale:clamp:");
     }
 }
