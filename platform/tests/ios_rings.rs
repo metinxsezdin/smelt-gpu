@@ -405,7 +405,7 @@ fn decode_text(text: &str, table: &str) -> (smelt_platform::cmd::CommandList, Io
         vertex: FnRef { library_hash: lib, function: t[0].into(), constants: consts(t[1]) },
         fragment: FnRef { library_hash: lib, function: t[2].into(), constants: consts(t[3]) },
         colors,
-    }]);
+    }], false);
     let lists = exec.lists.lock();
     assert_eq!(lists.len(), 1, "one committed command buffer");
     let list = lists[0].clone();

@@ -328,11 +328,20 @@ pub struct Replay {
 pub const MAX_DRAWS_PER_PASS: usize = 64;
 pub const MAX_TRIANGLES_PER_PASS: u64 = 1000;
 pub const MAX_TARGET: (u64, u64) = (1080, 2410);
+/// The iOS path's draw limit: `passes::ios_pass` writes the partial-render store program (ATTACH-NOTES 17), so the
+/// 64 judgment above (no such program) does not apply; 300 = the largest measured vendor pass without a partial
+/// render (cap17, 300 small draws). The triangle limit stays.
+pub const MAX_IOS_DRAWS_PER_PASS: usize = 300;
 
 /// The ATTACH-NOTES 16 limit. `fullscreen` = draws in the pass that cover the whole target.
 pub fn pass_limit(draws: usize, triangles: u64, width: u64, height: u64, fullscreen: usize) -> Result<(), ExecError> {
-    let why = if draws > MAX_DRAWS_PER_PASS {
-        format!("{draws} draws in one pass (at most {MAX_DRAWS_PER_PASS})")
+    pass_limit_n(MAX_DRAWS_PER_PASS, draws, triangles, width, height, fullscreen)
+}
+
+/// [`pass_limit`] with `max_draws` draws allowed.
+pub fn pass_limit_n(max_draws: usize, draws: usize, triangles: u64, width: u64, height: u64, fullscreen: usize) -> Result<(), ExecError> {
+    let why = if draws > max_draws {
+        format!("{draws} draws in one pass (at most {max_draws})")
     } else if triangles > MAX_TRIANGLES_PER_PASS {
         format!("{triangles} triangles in one pass (at most {MAX_TRIANGLES_PER_PASS})")
     } else if fullscreen > 1 {
@@ -862,6 +871,8 @@ mod pass_limit_tests {
     fn attach_notes_16_limit_refuses_by_name() {
         assert!(pass_limit(1, 1, 1080, 2410, 1).is_ok());
         assert!(pass_limit(64, 1000, 780, 1740, 1).is_ok());
+        assert!(pass_limit_n(MAX_IOS_DRAWS_PER_PASS, 300, 1000, 780, 1740, 0).is_ok());
+        assert!(pass_limit_n(MAX_IOS_DRAWS_PER_PASS, 301, 1, 780, 1740, 0).is_err());
         for (d, t, w, h, f) in [(65, 1, 32, 32, 0), (1, 1001, 32, 32, 0), (2, 2, 32, 32, 2), (1, 1, 1081, 32, 0), (1, 1, 32, 2411, 0)] {
             assert!(matches!(pass_limit(d, t, w, h, f), Err(ExecError::PassLimit(_))), "{d} {t} {w}x{h} {f}");
         }
@@ -879,8 +890,16 @@ pub struct IosPipeline {
     pub colors: Vec<(u64, u64)>,
 }
 
+/// The pipelines plan_ios takes; `open`: any pipeline with a fragment function (the vendor compiler decides).
 #[derive(Debug, Clone, Default)]
-pub struct IosTable(pub Vec<IosPipeline>);
+pub struct IosTable(pub Vec<IosPipeline>, pub bool);
+
+impl IosTable {
+    /// Admits every pipeline with a fragment function: shaders go through the vendor compiler (HANDOVER 1a).
+    pub fn open() -> IosTable {
+        IosTable(Vec::new(), true)
+    }
+}
 
 /// Premultiplied over on c0: (one, oneMinusSourceAlpha, add) for RGB and alpha, all channels (census.py PREMUL).
 const PREMUL_OVER: crate::objects::Blend = [1, 5, 0, 1, 5, 0, 15];
@@ -1018,7 +1037,7 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         return Err(ExecError::DrawCount(0));
     }
     let tris: u64 = p.draws.iter().map(|d| d.count / 3).sum();
-    pass_limit(p.draws.len(), tris, w, h, 0)?;
+    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, p.draws.len(), tris, w, h, 0)?;
     let buf_len = |id| list.refs.buffers.get(id).map(|b| b.0.d.lock().bytes.len() as u64).unwrap_or(0);
     let mut draws = Vec::new();
     for (i, d) in p.draws.iter().enumerate() {
@@ -1028,7 +1047,7 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         let blend = pd.blends.iter().find(|b| b.0 == 0).map(|b| b.1);
         let names = format!("{} + {}", d.vertex_fn.function, frag.as_ref().map_or("(none)", |f| f.function.as_str()));
         let refuse = |why: String| ExecError::Shader { vertex: Box::new(d.vertex_fn.clone()), fragment: frag.clone().map(Box::new), why: format!("draw {i}: {why}") };
-        let known = frag.as_ref().is_some_and(|f| table.0.iter().any(|k| k.vertex == d.vertex_fn && &k.fragment == f && k.colors == pd.colors));
+        let known = frag.as_ref().is_some_and(|f| table.1 || table.0.iter().any(|k| k.vertex == d.vertex_fn && &k.fragment == f && k.colors == pd.colors));
         if !known {
             return Err(refuse(format!("pipeline {names} (c0 blend {}) is not in the iOS table", if blend.is_some() { "on" } else { "off" })));
         }

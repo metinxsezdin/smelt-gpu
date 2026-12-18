@@ -74,7 +74,7 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
         }
         cmds.push(match c {
             RecCmd::Pipeline(Some(id)) => Cmd::SetRenderPipeline(ObjId(*id)),
-            RecCmd::Pipeline(None) => return Err(no("bridge-pipeline", "nil, or made before the hook was on")),
+            RecCmd::Pipeline(None) => return Err(no("bridge-pipeline", "nil, or no recorded descriptor (a display value pipeline, or made with the hook off)")),
             RecCmd::VertexBuffer { buffer: b, offset, index } => {
                 vb.insert(*index, *b);
                 Cmd::SetVertexBuffer { buffer: buffer(*b), offset: *offset, index: *index }

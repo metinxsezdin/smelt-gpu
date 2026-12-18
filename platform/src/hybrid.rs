@@ -96,7 +96,7 @@ impl Refusals {
         t.passes += 1;
         t.draws += draws;
         if t.example.is_empty() {
-            t.example = detail.chars().take(300).collect();
+            t.example = short(detail);
         }
         if self.last.elapsed() >= self.every {
             self.last = Instant::now();
@@ -152,6 +152,43 @@ pub struct SmeltOffload {
     pub routing: Option<Routing>,
     /// Replace mode's target owner (shared with the runner; `owner: None` in shadow = today's behaviour).
     pub gate: Arc<Mutex<Gate>>,
+    /// The time cap on our work per frame window: past it, passes are declined unseen by the bridge.
+    pub budget: Budget,
+}
+
+/// Our time per window (a 60 Hz frame, 16.7 ms): at most `cap_ns` of bridge + run in a window; passes past it
+/// are declined as "budget" without being bridged or planned (shadow1: 12 ms a pass held present up to 4.3 s).
+pub struct Budget {
+    window: Instant,
+    spent_ns: u64,
+    pub cap_ns: u64,
+}
+
+impl Budget {
+    const WINDOW: Duration = Duration::from_micros(16_667);
+
+    /// `SMELT_HYBRID_BUDGET_US` (default 2000 us a frame; 0 = no cap).
+    pub fn from_env() -> Budget {
+        let us: u64 = std::env::var("SMELT_HYBRID_BUDGET_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2000);
+        Budget::new(us * 1000)
+    }
+
+    pub fn new(cap_ns: u64) -> Budget {
+        Budget { window: Instant::now(), spent_ns: 0, cap_ns }
+    }
+
+    /// Whether this window's cap is used up (a new window starts after 16.7 ms).
+    pub fn over(&mut self) -> bool {
+        if self.window.elapsed() >= Budget::WINDOW {
+            self.window = Instant::now();
+            self.spent_ns = 0;
+        }
+        self.cap_ns != 0 && self.spent_ns >= self.cap_ns
+    }
+
+    pub fn spend(&mut self, ns: u64) {
+        self.spent_ns = self.spent_ns.saturating_add(ns);
+    }
 }
 
 /// The runner's view of the target owner: the owner (replace only) and the pass being run's info.
@@ -367,7 +404,7 @@ impl SmeltOffload {
                 }
             }
         });
-        SmeltOffload { bridge, run, refusals, routing: None, gate }
+        SmeltOffload { bridge, run, refusals, routing: None, gate, budget: Budget::from_env() }
     }
 
     /// One that declines every pass.
@@ -378,6 +415,7 @@ impl SmeltOffload {
             refusals: Arc::new(Mutex::new(Refusals::new(Duration::from_secs(30), None))),
             routing: None,
             gate: Arc::new(Mutex::new(Gate::default())),
+            budget: Budget::new(0),
         }
     }
 }
@@ -397,14 +435,23 @@ impl OffloadExecutor for SmeltOffload {
             self.gate.lock().unwrap_or_else(|p| p.into_inner()).info = Some(PassInfo::from_record(rec, false));
         }
         let t = Instant::now();
-        let bridged = (self.bridge)(pass);
         let ns = |t: Instant| u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.refusals.lock().unwrap_or_else(|p| p.into_inner()).bridge_ns += ns(t);
+        let bridged = if self.budget.over() {
+            Err(crate::bridge::Refusal { class: "budget".into(), detail: format!("over {} us of our work in this frame", self.budget.cap_ns / 1000) })
+        } else {
+            let b = (self.bridge)(pass);
+            let spent = ns(t);
+            self.budget.spend(spent);
+            self.refusals.lock().unwrap_or_else(|p| p.into_inner()).bridge_ns += spent;
+            b
+        };
         match bridged {
             Ok(list) => {
                 let t = Instant::now();
                 let ran = (self.run)(&list);
-                self.refusals.lock().unwrap_or_else(|p| p.into_inner()).run_ns += ns(t);
+                let spent = ns(t);
+                self.budget.spend(spent);
+                self.refusals.lock().unwrap_or_else(|p| p.into_inner()).run_ns += spent;
                 if let Some(r) = self.routing.as_mut() {
                     r.after(pass, &ran);
                 }
@@ -440,16 +487,26 @@ pub enum Step {
 }
 
 /// A plan refusal under its class: `ExecError::name()`, and for a shader the pipeline's functions
-/// (bounded by the guest's pipelines; ranks which block the most passes).
+/// (bounded by the guest's pipelines; ranks which block the most passes). The cause comes right after
+/// the class, short ([`CAUSE_MAX`] characters): the error's own text, not its Debug dump.
 fn refuse(e: ExecError) -> Step {
-    match &e {
-        ExecError::Shader { vertex, fragment, .. } => Step::Refuse(format!(
-            "Shader {}+{}: {e:?}",
-            vertex.function,
-            fragment.as_ref().map_or("-", |f| f.function.as_str())
-        )),
-        _ => Step::Refuse(format!("{}: {e:?}", e.name())),
-    }
+    let cause = match &e {
+        ExecError::Shader { why, .. } => why.clone(),
+        ExecError::PassLimit(s) | ExecError::Target(s) | ExecError::MissingData(s) | ExecError::Geometry(s) | ExecError::Region(s) => s.clone(),
+        _ => format!("{e:?}"),
+    };
+    let class = match &e {
+        ExecError::Shader { vertex, fragment, .. } => format!("Shader {}+{}", vertex.function, fragment.as_ref().map_or("-", |f| f.function.as_str())),
+        _ => e.name().to_owned(),
+    };
+    Step::Refuse(format!("{class}: {}", short(&cause)))
+}
+
+/// The longest refusal cause kept (characters).
+pub const CAUSE_MAX: usize = 160;
+
+fn short(s: &str) -> String {
+    if s.chars().count() <= CAUSE_MAX { s.to_owned() } else { s.chars().take(CAUSE_MAX - 3).collect::<String>() + "..." }
 }
 
 /// The key of a vendor compile. A narrow adapter: platform/src/progcache.rs's key replaces it once that lands.
@@ -598,6 +655,11 @@ struct Planned {
 impl Ios {
     /// plan_ios + vendor programs (find) + layout (place) + the pass blocks; nothing is kicked.
     fn plan(&mut self, list: &CommandList) -> Result<Planned, Step> {
+        // Cheap first: the draw limit before translate (which copies each bound buffer per draw).
+        let draws = list.cmds.iter().filter(|c| matches!(c, crate::cmd::Cmd::Draw { .. } | crate::cmd::Cmd::DrawIndexed { .. })).count();
+        if draws > pvrexec::MAX_IOS_DRAWS_PER_PASS {
+            return Err(refuse(ExecError::PassLimit(format!("{draws} draws in one pass (at most {})", pvrexec::MAX_IOS_DRAWS_PER_PASS))));
+        }
         let job = pvrexec::plan_ios(list, &self.table).map_err(refuse)?;
         pvrexec::ios_buildable(&job).map_err(refuse)?;
         // ios_pass takes the BGRA8 clear word; its byte order against `clear_abgr` is not pinned, so only the
@@ -675,10 +737,12 @@ impl IosGpu for NoGpuSide {
 }
 
 /// Installs Smelt as the process's offload executor (off unless `SMELT_HYBRID` says on): the record
-/// bridge and the iOS path, with an empty iOS table, the vendor compiler that refuses and no GPU side,
-/// so it declines every pass and counts why ([`Refusals`]).
+/// bridge and the iOS path, with an open iOS table (`SMELT_HYBRID_TABLE=closed`: empty, every shader refused
+/// before the vendor compiler, as before shadow1), the vendor grab compiler and no GPU side, so it declines
+/// every pass and counts why ([`Refusals`]).
 pub fn install() {
-    let mut exec = SmeltOffload::ios(record_bridge(), IosTable::default(), Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), Box::new(NoGpuSide), Limits::default());
+    let table = if std::env::var("SMELT_HYBRID_TABLE").ok().as_deref() == Some("closed") { IosTable::default() } else { IosTable::open() };
+    let mut exec = SmeltOffload::ios(record_bridge(), table, Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), Box::new(NoGpuSide), Limits::default());
     let mode = offload::Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref());
     if mode != offload::Mode::Off {
         offload::set_present_seen(crate::surface_log::present);
@@ -723,6 +787,17 @@ mod tests {
 
     fn hook(mode: Mode, exec: SmeltOffload) -> Option<Arc<Offload>> {
         Offload::new(mode, Box::new(exec), Duration::from_millis(300))
+    }
+
+    #[test]
+    fn budget_declines_past_its_cap_and_refusals_are_short() {
+        let mut b = Budget::new(1000);
+        assert!(!b.over());
+        b.spend(1000);
+        assert!(b.over());
+        assert!(!Budget::new(0).over());
+        let Step::Refuse(r) = refuse(ExecError::PassLimit("x".repeat(500))) else { panic!() };
+        assert!(r.starts_with("PassLimit: xxx") && r.chars().count() <= CAUSE_MAX + 11, "{r}");
     }
 
     #[test]

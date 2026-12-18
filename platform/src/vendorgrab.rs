@@ -143,11 +143,16 @@ pub struct GrabCompiler {
     pub draw: Option<Box<dyn VendorDraw>>,
     cache: Vec<(ProgKey, Result<Arc<VendorFound>, String>)>,
     pub draws_run: u64,
+    /// Retries per key so far: after [`MAX_RETRIES`] the retry refusal is kept like any other.
+    retries: Vec<(ProgKey, u32)>,
 }
+
+/// Scratch draws per key that may end in a retry refusal before it is cached (each is a vendor draw).
+pub const MAX_RETRIES: u32 = 3;
 
 impl GrabCompiler {
     pub fn new(draw: Option<Box<dyn VendorDraw>>) -> GrabCompiler {
-        GrabCompiler { draw, cache: Vec::new(), draws_run: 0 }
+        GrabCompiler { draw, cache: Vec::new(), draws_run: 0, retries: Vec::new() }
     }
 }
 
@@ -163,7 +168,14 @@ impl VendorCompiler for GrabCompiler {
                 self.draws_run += 1;
                 let r = d.run(key).and_then(|s| vcown::find(&s)).map(Arc::new);
                 // A run that may go otherwise next time (no interposer yet, two kicks in the window) is not kept.
-                if !matches!(&r, Err(e) if e.starts_with(RETRY)) {
+                let retry = matches!(&r, Err(e) if e.starts_with(RETRY));
+                let tries = if retry {
+                    match self.retries.iter_mut().find(|(k, _)| k == key) {
+                        Some((_, n)) => { *n += 1; *n }
+                        None => { self.retries.push((key.clone(), 1)); 1 }
+                    }
+                } else { 0 };
+                if !retry || tries >= MAX_RETRIES {
                     self.cache.push((key.clone(), r.clone()));
                 }
                 r

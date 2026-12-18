@@ -780,3 +780,32 @@ Wiring in hybrid.rs (replace mode only; shadow keeps today's behaviour):
   textures seen, and per vendor fd the newest 6.16 maps / 6.8 allocs >= w*h*4 bytes (candidates by size only,
   never linked to the image). Lib rebuilt (count1 + shadow1, sha256 89809e68..., previous in
   count1/backup/libreims_vgpu.so.count4-7d42f76e).
+
+## 2026-12-18: shadow1 (first iOS-on shadow run) findings and fixes
+- Shader refusals (fixed_vert_lph_spc+fixed_frag_lph_cph 162 passes, sdf_filter+glass_background_sdf 13, variable_blur+glass_background 1):
+  cause from code, not logs (the reason was cut at 300 chars inside the Debug dump): `install()` passed an empty `IosTable`, so
+  `plan_ios` refused every pipeline "is not in the iOS table" before the vendor compiler; no scratch draw could ever run.
+  Fix: `IosTable::open()` (any pipeline with a fragment function; the vendor grab compiler decides), default in `install()`,
+  `SMELT_HYBRID_TABLE=closed` restores the old empty table. Refusal text is now "class: cause", cause first, max 160 chars.
+- bridge-pipeline 370/370: the hook installs from `.init_array` before gpu-host's main, so "made before the hook" was not the cause.
+  Code gap: `render_pipeline::of_value` (the display's/cursor's value pipelines) never set offload facts. Fixed in reims-vgpu patch
+  `offload-the-display-s-value-pipelines-record-their.patch` (iDroid aa9f332): colour 0 only, blending off, no vertex descriptor.
+  These passes will now refuse later (blend off is not premultiplied over) with a named cause. Not proven on the phone that the 370
+  were all value pipelines; the reason text now says "nil, or no recorded descriptor".
+- Perf (exec 12 ms/pass, 58 % of a core, present gap max 4.3 s): `translate::translate` snapshots each bound buffer and clones the
+  buffer list per draw (O(draws x buffer bytes)), on every pass. Fixes: draw limit checked before translate; per-frame cap
+  `Budget` (SMELT_HYBRID_BUDGET_US, default 2000 us per 16.7 ms window; 0 = off) declines further passes as "budget" without
+  bridging; vendorgrab retry refusals cached after 3 tries (each retry was a vendor scratch draw). Not yet measured on the phone.
+- PassLimit: 64 draws was our judgment (ATTACH-NOTES 16, no partial-render program). `ios_pass` writes that program (ATTACH-NOTES
+  17), so the iOS path now allows `MAX_IOS_DRAWS_PER_PASS` = 300 (cap17: 300 draws, measured, no partial render); 1000 triangles kept;
+  own-code paths keep 64.
+- Surface: 10 window images, vkformat 37 (RGBA8), 780x1740, 5428800 bytes each; each had one c0 pass of MTL format 70 (or none).
+  Other c0 targets seen: two textures of format 80. Candidate maps by size only (fd 9: 6.16 maps of len 0x53a000, pmr 0xb7..0xbb);
+  fd 33 none. Nothing links a map to an image; which map holds the image is unmeasured.
+- Single-element replace target: not rankable from shadow1. All passes stopped at the table gate (or earlier), so no pass reached
+  find/place, and the logs hold no per-chain data (only class totals). Needed from the next shadow run: per-chain verdicts
+  (target_owner chain id + first refusal per pass). Best candidate by shape: an offscreen fmt-80 target (not a window image) drawn by
+  fixed_vert_lph_spc+fixed_frag_lph_cph, 1 attachment, no depth-stencil; it reaches the screen only through the vendor composite
+  pass (fmt 70 into the window image), so Direct present is not needed. Missing for it: an accepted plan (now possible with the
+  open table), a GPU side (`NoGpuSide` refuses at layout), and sync: our submit is synchronous (fence waited) before the hook
+  returns, so the later vendor pass reads finished pixels if the hook blocks the vendor submit until then (to check).
