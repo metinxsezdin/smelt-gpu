@@ -328,3 +328,6 @@ pvr/sh/gencapfbc.py, pred sha a1bdd374..., $PVRSP/capfbc (README.txt has the one
 
 ## capfbc (2026-12-18 03:45)
 21 runs: transfer/FBC log+va BGRA8 8/16/32 + RGBA16F 16 exit 0; u_storage x2 exit 1 (texture format/tiling lacks STORAGE feature 0x2: refused by the driver, a result); u_mutable, u_nocomp x2 exit 0 (check texel memory: plain or FBC); 10-bit clears 6 PASS, quad 1 (alpha 0.5, no reference) FAIL by design x2. iOS off, no reboot, PHONE-STOP kept. Outputs $PVRSP/capfbc/out.
+
+## count2 (2026-12-18 03:52-03:58, iOS ON, user-approved)
+Hybrid hook in shadow COUNT mode on v0.9 iDroid, lib sha 3a13d72f. Loaded (smelt-hybrid: mode=shadow), UI normal, no crash. 5077 passes seen, all declined. Refusals (passes, draws): setVertexBufferOffset 1312/40502; 1-colour-attachment shape 1223/2153; c0 format 70 958/991; setFragmentBufferOffset 432/12803; non-indexed drawPrimitives 324/5069; setDepthStencilState 173; drawIndexed instanceCount form 164; home pair shader 10/10 (vendor compiler side not installed); passes never offered to the executor 480. Perf counter lines did not reach gpu-host.log (log level). Dump: $PVRSP/hybrid/count1/out/<latest>/refusals.tsv.
