@@ -43,8 +43,8 @@ fn capst_images() {
         match sampled_image(size, size, va, f, &swz, pitch) {
             Ok(w) => assert_eq!(got, w.to_vec(), "{n}"),
             Err(e) => {
-                // optimal >= 8x8: still refused; the entry has no VA (+8 = 0x10000000), +0xc 2 values
-                assert!(pitch.is_none() && e.contains("no VA"), "{n}: {e}");
+                // optimal >= 8x8: still refused; VA in 0xec table entry 1 (+8 = 0x10000000), +0xc 2 values
+                assert!(pitch.is_none() && e.contains("0xec table"), "{n}: {e}");
                 assert_eq!(got[2], 0x1000_0000, "{n} +8");
                 assert!([0x4000_2000, 0x4000_a000].contains(&got[3]), "{n} +0xc");
                 // +0 and +4 follow the plain rule all the same
@@ -72,7 +72,7 @@ fn capst_first_draw_blend() {
         ("e_r32f_m1add2", 0x80_0037_5000, R32f, b(true, 1, 1, 1, 1, 8), Some(true)),
         ("f_bgra8_b4", 0x80_0037_5000, Bgra8, b(true, 2, 3, 1, 0, 15), Some(true)),
         ("f_bgra8_b5", 0x80_0037_5000, Bgra8, b(true, 8, 0, 1, 0, 15), Some(true)),
-        ("f_bgra8_b7", 0x80_0037_5000, Bgra8, b(true, 0, 5, 0, 5, 15), None), // erase: refused (DMA form)
+        ("f_bgra8_b7", 0x80_0037_5000, Bgra8, b(true, 0, 5, 0, 5, 15), Some(true)), // erase: alpha-only DMA
         ("g_f16_pm50", 0x80_0037_8000, Rgba16f, b(true, 1, 5, 1, 5, 15), Some(true)),
         ("g_f16_pm25", 0x80_0037_8000, Rgba16f, b(true, 1, 5, 1, 5, 15), Some(true)),
     ];
@@ -88,7 +88,7 @@ fn capst_first_draw_blend() {
             Some(bit) => {
                 let on = match r.unwrap_or_else(|e| panic!("{n}: {e}")) {
                     AttBlend::Plain(Blend::Off) => false,
-                    AttBlend::Plain(Blend::PremulOver) | AttBlend::Programmed => true,
+                    AttBlend::Plain(Blend::PremulOver) | AttBlend::Programmed | AttBlend::ProgrammedAlphaOnly => true,
                     x => panic!("{n}: {x:?}"),
                 };
                 assert_eq!((on, ispa >> 25 & 1 == 1), (bit, bit), "{n}");
@@ -366,4 +366,34 @@ fn capmix2_c1_c2_blend() {
         seen += 1;
     }
     if seen == 0 { eprintln!("skipped: no capmix2 a_* captures"); }
+}
+
+/// Erase (Zero, 1-SA, BGRA8 c0): capst f_bgra8_b7 and capmix2 b_erase_40/80/c0 (alpha 0x80, 0x40, 0x80, 0xc0). Our
+/// layout with `erase_prog` and the capture's colour words gives the capture's fragment PDS block (8 words at
+/// 0xda0001f020), colour words and ISPA | bit 25 word for word; RGBA8 erase stays refused (not captured).
+#[test]
+fn capmix2_erase_built() {
+    use smelt_cmd::draws::*;
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mb = MtlBlend { enabled: true, src_rgb: 0, dst_rgb: 5, src_a: 0, dst_a: 5, op_rgb: 0, op_a: 0, write_mask: 15 };
+    assert_eq!(blend_for_attachment(&mb, AttFormat::Bgra8, 0), Ok(AttBlend::ProgrammedAlphaOnly));
+    assert!(blend_for_attachment(&mb, AttFormat::Rgba8, 0).is_err());
+    let mut seen = 0;
+    for p in ["capst/out.run1/f_bgra8_b7", "capmix2/out/b_erase_40", "capmix2/out/b_erase_80", "capmix2/out/b_erase_c0"] {
+        let Some(m) = load(&format!("{sp}/{p}.va.ta3d")) else { continue };
+        let c = rd(&m, 0x80_0037_5020, 4);
+        let d = DrawIn { push: [0; 7], colour: c.clone().try_into().unwrap(), count: 3, first: 0, index: None, scissor: None, viewport: None, vertex_offset: 0 };
+        let pr = Programs::vendor32();
+        let pipe = Pipe { blend: true, ..Pipe::of(&pr) };
+        let o = layout_prog(&[d], &[DrawExt { pipe: 0, bindings: vec![], new_push: true }], &[pipe], &pr, &[Some(erase_prog())]);
+        let fs = PDS + o.state0.1 as u64;
+        let (a, w) = o.objects.iter().find(|(a, w)| *a <= fs && fs + 32 <= a + 4 * w.len() as u64).expect("frag block");
+        let i = ((fs - a) / 4) as usize;
+        assert_eq!(fs, 0xda_0001_f020, "{p}");
+        assert_eq!(w[i..i + 8].to_vec(), rd(&m, fs, 8), "{p}");
+        assert!(o.objects.iter().any(|x| x.0 == 0x80_0037_5020 && x.1 == c), "{p}");
+        assert!(o.objects.iter().any(|x| x.0 == o.state0.0 + 8 && x.1 == rd(&m, 0x80_0037_5118, 1)), "{p}");
+        seen += 1;
+    }
+    if seen == 0 { eprintln!("skipped: no erase captures"); }
 }

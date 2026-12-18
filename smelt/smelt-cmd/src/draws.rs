@@ -339,6 +339,13 @@ pub struct DrawProg {
     pub vs_outputs: u32,
 }
 
+/// Erase blend (Zero, 1-SA) on BGRA8 (`mtlstate::AttBlend::ProgrammedAlphaOnly`): the compiled program reads the
+/// colour's alpha only, one word from push + 0x2c (colour + 0xc) to ao 1, then DOUTU; literals and shared block as
+/// the default draw [meas capst f_bgra8_b7, capmix2 b_erase_40/80/c0: `0037502c 00000080 90002001 0 000925a0 0`].
+pub fn erase_prog() -> DrawProg {
+    DrawProg { lits: vec![], frag: vec![Dma { src: Src::Push(0x2c), dst: 1, words: 1 }], frag_doutu: true, shared: None, vs_outputs: 4 }
+}
+
 /// A textured fragment job from its parameters alone: N literal words, M uniform words read from a buffer at
 /// byte offsets, one texture + sampler descriptor (7 words: image state + sampler), our USC program, and the
 /// pipeline's shared-program literals. Shared-register placement: the descriptor register comes from the USC

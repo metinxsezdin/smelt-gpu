@@ -63,7 +63,7 @@ pub fn sampled_image(w: u32, h: u32, va: u64, f: Format, swz: &str, pitch: Optio
     let w0 = ((w - 1) & 31) << 27 | code << 15 | swizzle(f, swz)? << 3 | if pitch.is_some() { 4 } else { 1 };
     let w1 = (w - 1) >> 5 | (h - 1) << 10;
     let stride = match pitch {
-        None if f != Format::Astc4x4 && w >= 8 && h >= 8 => return Err("optimal image of 8x8 or more: entry holds no VA (+8 0x10000000), +0xc 2 values; form not decoded".into()),
+        None if f != Format::Astc4x4 && w >= 8 && h >= 8 => return Err("optimal image of 8x8 or more: VA in 0xec table entry 1 (+8 0x10000000, entry word 0 = VA >> 8 | 1), but table word 1 bit 31 / +0xc bit 15 are confounded with target size and the texel layout was never dumped (capmix2 c_tex_*, capst b_*)".into()),
         None => 0,
         Some(p) => {
             let bpp = f.bpp().ok_or("linear compressed image not captured")?;

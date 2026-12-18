@@ -328,3 +328,22 @@ different word, captures decide.
   10-bit refusal at the 3D word is lifted (32x32 optimal FBC only, as before). Tests capst.rs capmix2_*.
 - c1 RGBA16F premul over / c2 R32F One/One mask R in the 3-target pass (a_c1_pm0-2, a_c2_add0-2, 6/6 PASS): draw ISPA
   bit 25 in all six, blend in the compiled program -> `blend_for_attachment` gives Programmed on c1/c2 for exactly these.
+
+## 2026-12-18 (erase built; optimal textures and 10-bit 3-target store still refused, offline)
+- **Erase (Zero, 1-SA) on BGRA8 c0**: f_bgra8_b7 + capmix2 b_erase_40/80/c0 differ from f_bgra8_b5 only in the fragment
+  PDS block (`0037502c 00000080 90002001 0 000925a0 0`: 1 word from colour + 0xc = push + 0x2c to ao 1, then DOUTU hi 0)
+  and USC code; the alpha word is the Metal alpha as float (0x40/0x80/0xc0 -> 3e808081/3f008081/3f40c0c1); ISPA bit 25
+  as other blends. `draws::erase_prog()` (DrawProg for layout_prog), `AttBlend::ProgrammedAlphaOnly`. RGBA8 erase still
+  refused (not captured). Test capst.rs `capmix2_erase_built`: frag block, colour and ISPA word for word, 4 captures.
+- **Optimal textures >= 8x8**: entry +8 `10000000` = 0xec table entry 1 (targets 0 / 2); entry word 0 = VA >> 8 | 1
+  (0x8000370000 / 371000 / 374000 in c_tex_16/32/64, b_*). Still refused: table word 1 bit 31 and entry +0xc bit 15
+  flip together (off at 8x8, on >= 16x16, BGRA8 and RGBA16F) but the target size equals the texture size in every
+  capture (the target's own table word flips too), and texel memory at the table VA is not in any dump, so the twiddle
+  order / possible compression is unseen. Settles it: one optimal 16x16 pattern texture drawn into a 32x32 and an 8x8
+  target, with the texture VA range dumped.
+- **10-bit c0 store in the 3-target pass** (s_a2r10_3t, s_a2b10_3t): both identical in the EOT program; c0 store group
+  B `2480019c` (8-bit `0080019c`), D `0000019c` (8-bit `0000419c`: no one-word bit, 8-byte tile pixel as the SPM note),
+  and the EOT program gains words before the groups (`0000025c 83800000` at 0xe000249500) and moves c2's group; the
+  fragment programs and clear DMA counts change too. One store-code value from 2 equal captures, layout with a 2-word
+  c0 seen once: passes::AttFormat stays without 10-bit. Settles it: 10-bit c0 store in a 1-target and a 2-target pass
+  (offsets 0/2) plus this 3-target one at a second size.

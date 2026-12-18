@@ -107,6 +107,10 @@ pub enum AttBlend {
     /// ISPA bit 25 set; fragment PDS words as the compiled program asks (8-bit targets: the colour DMA to ao 2 and
     /// DOUTU hi 0, as `Blend::PremulOver`; R32F: unchanged from the unblended form, 90000001 in all four e_* runs).
     Programmed,
+    /// Erase (Zero, 1-SA) on c0 BGRA8: ISPA bit 25 and the compiled program's alpha-only colour DMA, one word from
+    /// colour + 0xc to ao 1 (`draws::erase_prog`) [meas capst f_bgra8_b7, capmix2 b_erase_40/80/c0: 4/4 identical
+    /// DMA and DOUTU words, alpha word = the Metal alpha as float].
+    ProgrammedAlphaOnly,
 }
 
 /// Metal blend factors (MTLBlendFactor): Zero 0, One 1, SourceColor 2, OneMinusSourceColor 3, SourceAlpha 4,
@@ -122,8 +126,8 @@ const CAPTURED_8BIT: [(u32, u32, u32, u32); 4] = [
 /// `blend_from_metal` accepts; on c0 of a one-target pass: the four captured factor tuples above on RGBA8/BGRA8 (add,
 /// mask 15), premultiplied over on RGBA16F (g_f16_pm50/pm25), R32F with write mask R (Metal 8) without blending or
 /// with additive One/One rgb (e_r32f_m1, m1add, m1add2, capfmt r32f_add with mask 15; R32F has no alpha, so with mask R the alpha factors write
-/// nothing). Refused with the reason: other factor tuples (not captured), erase (Zero, 1-SA): the compiled program
-/// reads only colour alpha (1-word DMA from colour + 0xc to ao 1, f_bgra8_b7), a DMA form draws.rs does not build;
+/// nothing). Refused with the reason: other factor tuples (not captured), erase (Zero, 1-SA) on RGBA8 (BGRA8
+/// erase = `ProgrammedAlphaOnly`, capst f_bgra8_b7 + capmix2 b_erase_*);
 /// any of these on c1/c2, except c1 RGBA16F premul over and c2 R32F One/One mask R (capmix2 a_c1_*, a_c2_*).
 pub fn blend_for_attachment(b: &MtlBlend, fmt: crate::passes::AttFormat, slot: usize) -> Result<AttBlend, String> {
     use crate::passes::AttFormat::*;
@@ -144,7 +148,8 @@ pub fn blend_for_attachment(b: &MtlBlend, fmt: crate::passes::AttFormat, slot: u
     match fmt {
         Rgba8 | Bgra8 if b.enabled && b.write_mask == 15 && (b.op_rgb, b.op_a) == (0, 0) => {
             if factors == (0, 5, 0, 5) {
-                return Err(format!("{what}: erase: the compiled program reads colour alpha only (1-word DMA to ao 1, f_bgra8_b7), form not built by draws.rs"));
+                if fmt == Bgra8 { return Ok(AttBlend::ProgrammedAlphaOnly); }
+                return Err(format!("{what}: erase captured on BGRA8 only (f_bgra8_b7, b_erase_*); RGBA8 needs a capture"));
             }
             if CAPTURED_8BIT.contains(&factors) { return Ok(AttBlend::Programmed); }
         }
