@@ -809,3 +809,9 @@ Wiring in hybrid.rs (replace mode only; shadow keeps today's behaviour):
   pass (fmt 70 into the window image), so Direct present is not needed. Missing for it: an accepted plan (now possible with the
   open table), a GPU side (`NoGpuSide` refuses at layout), and sync: our submit is synchronous (fence waited) before the hook
   returns, so the later vendor pass reads finished pixels if the hook blocks the vendor submit until then (to check).
+- Added after shadow1: `chain_log.rs`, stderr lines "smelt-chain: frame= chain= pass= c0=tex:fmt atts= samples= pipes=[v+f] -> accepted|class".
+  The chain rule is target_owner's (shared target/load/sample within a frame); the chain id is the chain's first pass index in that frame.
+  Frames start at each present. Limits: SMELT_HYBRID_CHAIN_MAX 64 lines/frame, SMELT_HYBRID_CHAIN_FRAMES 300.
+  How far shadow goes now: bridge -> plan_ios -> vendor grab (scratch Vulkan draw + vcown::find). Then `NoGpuSide` refuses as class
+  "shadow-planned" (plan + find OK). place/kick are our own GPU submits and need the user's yes; shadow never makes them. So
+  "accepted" stays 0 in shadow by design, and "shadow-planned" counts the passes that passed plan and find. Lib aa303696.

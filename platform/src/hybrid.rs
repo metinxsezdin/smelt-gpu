@@ -74,6 +74,8 @@ pub struct Refusals {
     /// Time in the bridge and in the run (plan, compile, GPU side) on the executor's thread.
     pub bridge_ns: u64,
     pub run_ns: u64,
+    /// The class of the last pass counted (its first refusal, or "accepted"): the chain line's verdict.
+    pub verdict: String,
     every: Duration,
     last: Instant,
     dump: Option<PathBuf>,
@@ -87,11 +89,12 @@ impl Refusals {
     }
 
     pub fn new(every: Duration, dump: Option<PathBuf>) -> Refusals {
-        Refusals { table: BTreeMap::new(), seen: 0, max_seq: 0, bridge_ns: 0, run_ns: 0, every, last: Instant::now(), dump }
+        Refusals { table: BTreeMap::new(), seen: 0, max_seq: 0, bridge_ns: 0, run_ns: 0, verdict: String::new(), every, last: Instant::now(), dump }
     }
 
     /// Counts one pass of `draws` draws under `class` ("accepted" for a pass that ran).
     pub fn count(&mut self, class: &str, draws: u64, detail: &str) {
+        self.verdict = class.to_owned();
         let t = self.table.entry(class.to_owned()).or_default();
         t.passes += 1;
         t.draws += draws;
@@ -422,6 +425,24 @@ impl SmeltOffload {
 
 impl OffloadExecutor for SmeltOffload {
     fn try_pass(&mut self, pass: &PassView) -> Result<Option<Pixels>, String> {
+        self.refusals.lock().unwrap_or_else(|p| p.into_inner()).verdict.clear();
+        let r = self.try_pass_counted(pass);
+        if let Some(rec) = pass.record.as_deref() {
+            let last = self.refusals.lock().unwrap_or_else(|p| p.into_inner()).verdict.clone();
+            let verdict = match (&r, last.as_str()) {
+                (Err(_), _) => Some("fault"),
+                (_, "accepted") => None,
+                (_, "") => Some("uncounted"),
+                (_, c) => Some(c),
+            };
+            crate::chain_log::pass(rec, verdict);
+        }
+        r
+    }
+}
+
+impl SmeltOffload {
+    fn try_pass_counted(&mut self, pass: &PassView) -> Result<Option<Pixels>, String> {
         self.refusals.lock().unwrap_or_else(|p| p.into_inner()).saw(pass.seq);
         if let Some(rec) = pass.record.as_deref() {
             crate::surface_log::pass(rec);
@@ -675,7 +696,7 @@ impl Ios {
             let key = ProgKey { vertex: d.vertex.clone(), fragment: d.fragment.clone(), colors: colors.clone() };
             progs.push(self.compiler.programs(&key).map_err(|e| tag("vendor-compile", e))?);
         }
-        let lay = self.gpu.layout(&job, &progs).map_err(|e| tag("layout", e))?;
+        let lay = self.gpu.layout(&job, &progs).map_err(|e| match e { Step::Refuse(w) if w.starts_with("shadow-planned") => Step::Refuse(w), e => tag("layout", e) })?;
         if lay.ispa.len() != job.draws.len() {
             return Err(Step::Fault(format!("layout: {} ISPA words for {} draws", lay.ispa.len(), job.draws.len())));
         }
@@ -725,7 +746,8 @@ struct NoGpuSide;
 
 impl IosGpu for NoGpuSide {
     fn layout(&mut self, _: &IosJob, _: &[VendorPrograms]) -> Result<IosLayout, Step> {
-        Err(Step::Refuse("no GPU side installed in this process".into()))
+        // Shadow: plan_ios + the vendor grab (find) passed; place/kick need our own GPU submit (user's yes each time).
+        Err(Step::Refuse("shadow-planned: plan + find OK; no GPU side (place/kick are own submits)".into()))
     }
     fn kick(&mut self, _: &IosJob, _: &[IosBlock]) -> Result<Kicked, Step> {
         Err(Step::Refuse("no GPU side installed".into()))
@@ -745,7 +767,7 @@ pub fn install() {
     let mut exec = SmeltOffload::ios(record_bridge(), table, Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), Box::new(NoGpuSide), Limits::default());
     let mode = offload::Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref());
     if mode != offload::Mode::Off {
-        offload::set_present_seen(crate::surface_log::present);
+        offload::set_present_seen(crate::chain_log::present);
     }
     // Replace: the target owner (N from SMELT_HYBRID_OWNER_N, default 3) and the present hook for its frame end.
     if mode == offload::Mode::Replace {
