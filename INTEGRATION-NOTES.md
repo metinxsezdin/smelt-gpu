@@ -707,3 +707,15 @@ e.g. vcomp/all rows with luma_boost-like push 44..92) to see if the 0xe000245680
   mem, disp, vulkan)` returns early on `Route::Direct`, else calls `vulkan()`.
 - Still open: a real `target` (drawable + fence from the GPU side) and the call of `hybrid::present` from reims' present hook.
   Tests need the nightly toolchain (stable fails in reims-vgpu-vulkan os/macos.rs).
+
+## 2026-12-18 vcown find() over twelve m2v dumps (+ caphome2): 11/12 accepted
+- USC_LOW: luma, pblit and vblur put a fragment USC program at 0xe000245680, inside the fixed 0xb000 buffer
+  0xe00023b000 (just below the 0xe000246000 heap); copied like the heaps (three dumps). luma is now accepted; its draw
+  words are all mapped in pm4.
+- USC chain: from 0xe00024a000 the USC allocations are contiguous and end in the 0x11000 tail; tail at +0, +0x1000
+  (edr), +0x2000, +0x3000, +0xb000 (vblur), +0x14000 (glass, chain 0x9000/0x1000/0x9000/0x1000). Unreached tail not taken.
+- Larger push blocks (glass/vblur fpe=124): shared PDS data ends 0x10 later, background DOUT D slots move with it: the
+  slots are at shared-data end +0x10/+0x20 in all eleven accepted dumps. State block = shared DOUT D end, now any
+  offset >= 0x150 (0x150 edr, 0x1a0 vblur, 0x250 glass).
+- Refused: pblit (vpe=56): state block +0x130 but shared DOUT D ends at +0x124 (one dump; not explained).
+- glass's second fragment USC page 0xe00025d000 is not mapped in pm4: find() takes it, place() would refuse it.

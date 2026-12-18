@@ -57,6 +57,12 @@ const MASK40: u64 = 0xff_ffff_ffff;
 
 /// Heaps whose draw ranges take the vendor's words (same layout in both dumps).
 const HEAPS: [u64; 4] = [0xe0_0024_6000, 0xda_0001_a000, 0xed_0000_0000, 0xeb_0000_2000];
+/// The fixed 0xb000 USC buffer just below the first heap: caphome1 luma, caphome2 pblit and vblur (three of twelve
+/// m2v dumps) put a fragment USC program at 0xe000245680 in it; copied like the heaps.
+const USC_LOW: (u64, u64) = (0xe0_0023_b000, 0xb000);
+fn copied(a: u64) -> bool {
+    HEAPS.iter().any(|&h| h <= a && a < h + 0x20000) || (USC_LOW.0..USC_LOW.0 + USC_LOW.1).contains(&a)
+}
 const PDS_PAGE: u64 = 0xda_0002_0000;
 /// Where the vendor's shared PDS data goes in the base's PDS data page (checked zero in the base).
 const SHARED_TO: u64 = 0x100;
@@ -82,9 +88,10 @@ const VCOMP_TAKE_FIXED: &[u64] = &[0xf0_4001_1000, 0xf0_4021_1000, 0xf0_4041_100
 /// The vendor TA +0x18 state record: at this VA in all five dumps (inferred position, vcomp has no command log);
 /// its w0 << 3 and w2|w3.lo point into the draw-state buffer (+0x1e0/+0x1f0 in all five).
 const VCOMP_TA_RECORD: u64 = 0x80_0002_0d80;
-/// Vendor background DOUT D source pairs in its PDS data page: here in all five dumps, pointing at the draw-state
+/// Vendor background DOUT D source pairs in its PDS data page, after the shared PDS data's end: here in all eleven
+/// accepted dumps, pointing at the draw-state
 /// buffer +0x200/+0x210 in all five (pm4's are at its 3D +0x1c8/+0x1e0 data).
-const VCOMP_BG_DATA: [u64; 2] = [PDS_PAGE + 0xb0, PDS_PAGE + 0xc0];
+const VCOMP_BG_DATA: [u64; 2] = [0x10, 0x20];
 /// The buffer word that names the vertex-output buffer: here in all five, = that 0x20000 buffer's VA low word
 /// (pm4 0x8000377000; vcomp 0x800038a000, pad1 0x800039b000, pad2 0x8000395000, pad5 0x800075e000).
 const VCOMP_OUT_WORD: u64 = 0xda_0001_f080;
@@ -342,23 +349,34 @@ fn rd(s: &Snapshot, a: u64, n: usize) -> Result<Vec<u32>, String> {
 /// The vendor side: the draw of the vendor job in `v` (its GPU memory after the job ran).
 pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     let ranges = draw_ranges(v)?;
-    // Fixed-VA buffers: vcomp's set. The 0x11000 USC heap tail buffer sits at 0xe00024a000 + k, k = 0 (vcomp, vcomp2,
-    // caphome1 luma), 0x2000 (afford), 0x3000 (blurds): three values; for k != 0 the per-pixel USC program got its own
-    // k-byte buffer at 0xe00024a000 first. The moved tail is reached by no draw range and is not taken.
+    // Fixed-VA buffers: vcomp's set, plus a USC chain. From 0xe00024a000 the USC allocations are contiguous and end
+    // in the 0x11000 tail buffer: tail at +0 (vcomp, vcomp2, luma, pblit), +0x1000 (edr), +0x2000 (afford), +0x3000
+    // (blurds), +0xb000 (vblur), and glass's 0x9000/0x1000/0x9000/0x1000 chain with the tail at +0x14000 (twelve
+    // dumps). The buffers after 0xe00024a000 may hold reached USC programs (glass); those lie in the heap window and are
+    // copied. The tail is reached by no draw range and is not taken.
     let len = |a: u64| v.bufs.iter().find(|b| b.va == a).map(|b| 4 * b.words.len() as u64);
-    let tail = [0x2000u64, 0x3000].into_iter().find(|&k| len(0xe0_0024_a000) == Some(k) && len(0xe0_0024_a000 + k) == Some(0x11000))
-        .map(|k| 0xe0_0024_a000 + k).filter(|&t| !ranges.iter().any(|r| r.start < t + 0x11000 && t < r.end));
-    let mut fixed: Vec<u64> = v.bufs.iter().map(|b| b.va).filter(|&a| a >> 32 != 0x80 && Some(a) != tail).collect();
+    let mut chain = Vec::new();
+    let mut at = 0xe0_0024_a000u64 + len(0xe0_0024_a000).unwrap_or(0);
+    while len(0xe0_0024_a000) != Some(0x11000) {
+        let Some(n) = len(at) else { chain.clear(); break };
+        chain.push(at);
+        if n == 0x11000 { break }
+        at += n;
+    }
+    if chain.last().is_some_and(|&t| ranges.iter().any(|r| r.start < t + 0x11000 && t < r.end)) {
+        chain.clear();
+    }
+    let mut fixed: Vec<u64> = v.bufs.iter().map(|b| b.va).filter(|&a| a >> 32 != 0x80 && !chain.contains(&a)).collect();
     fixed.sort();
     let mut want = VCOMP_FIXED.to_vec();
     want.sort();
     if fixed != want || !VCOMP_FIXED80.iter().all(|a| v.bufs.iter().any(|b| b.va == *a)) {
-        return Err(format!("vendor memory: {} buffers, not the fixed-VA layout of the eight m2v dumps (vcomp, vcomp2, \
-            caphome1; the USC heap tail may move)", v.bufs.len()));
+        return Err(format!("vendor memory: {} buffers, not the fixed-VA layout of the twelve m2v dumps (vcomp, vcomp2, \
+            caphome1, caphome2; the USC chain from 0xe00024a000 may grow)", v.bufs.len()));
     }
     let mut draw = Vec::new();
     for r in &ranges {
-        if !HEAPS.iter().any(|&h| h <= r.start && r.start < h + 0x20000) || (PDS_PAGE..PDS_PAGE + 0x20000).contains(&r.start) {
+        if !copied(r.start) || (PDS_PAGE..PDS_PAGE + 0x20000).contains(&r.start) {
             continue;
         }
         let a = r.start & !3;
@@ -378,7 +396,9 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     let rec: [u32; 4] = rd(v, VCOMP_TA_RECORD, 4)?.try_into().unwrap();
     
     let state_block = GEN + ((rd(v, STREAM + 4 * 18, 1)?[0] as u64) << 2);
-    let bg_src = [bg(VCOMP_BG_DATA[0])?, bg(VCOMP_BG_DATA[1])?];
+    // Background slots: the two DOUT D source pairs 0x10 and 0x20 bytes after the shared PDS data's end (0xb0/0xc0 in
+    // vcomp, vcomp2, caphome1, edr; 0xc0/0xd0 in glass and vblur, whose 124-byte push block grows the shared data).
+    let bg_src = [bg(shared.end + VCOMP_BG_DATA[0])?, bg(shared.end + VCOMP_BG_DATA[1])?];
     let out_word = rd(v, VCOMP_OUT_WORD, 1)?[0];
     let tex = rd(v, VCOMP_TEX_STATE + 8, 2)?;
     let tex = (tex[0] as u64 | ((tex[1] & 0xff) as u64) << 32) & MASK40;
@@ -387,20 +407,20 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     let buf_of = |a: u64| v.bufs.iter().find(|b| b.va >> 32 == 0x80 && !VCOMP_FIXED80.contains(&b.va)
         && b.va <= a && a < b.va + 4 * b.words.len() as u64).map(|b| b.va);
     let sb = buf_of(state_block).ok_or("vendor: state block not in an app 0x80 buffer")?;
-    // State block offset in its buffer: 0x150 (vcomp/vcomp2), 0x160 (afford), 0x170 (blurds, luma); in all eight it
+    // State block offset in its buffer: 0x150 (vcomp/vcomp2, edr), 0x160 (afford), 0x170 (blurds, luma), 0x1a0 (vblur),
+    // 0x250 (glass); in all eleven accepted it
     // starts where the shared PDS program's DOUT D source ends (the fragment PDS data before it grows with the
     // shader), and the TA record targets / background slots follow it at +0x90/+0xa0/+0xb0/+0xc0.
     let rel = [ta_t[0].wrapping_sub(state_block), ta_t[1].wrapping_sub(state_block), bg_src[0].wrapping_sub(state_block),
         bg_src[1].wrapping_sub(state_block)];
     let dd_end = ranges.iter().filter(|r| r.why == "VDM w0-6 shared DOUT D").map(|r| r.end).max();
-    if ![0x150, 0x160, 0x170].contains(&(state_block - sb)) || dd_end != Some(state_block) || rel != [0x90, 0xa0, 0xb0, 0xc0] {
+    if state_block - sb < 0x150 || dd_end != Some(state_block) || rel != [0x90, 0xa0, 0xb0, 0xc0] {
         return Err(format!("vendor: state block {state_block:#x} (+{:#x} in {sb:#x}, shared DOUT D end {dd_end:x?}), TA \
-            targets / background slots at state {rel:#x?}; the eight m2v dumps have +0x150/+0x160/+0x170 = DOUT D end, \
-            +0x90/+0xa0/+0xb0/+0xc0", state_block - sb));
+            targets / background slots at state {rel:#x?}; the eleven accepted m2v dumps have >= +0x150 = DOUT D \
+            end, +0x90/+0xa0/+0xb0/+0xc0", state_block - sb));
     }
-    // Every reached range must be copied (heaps) or come in a taken buffer; caphome1 luma's fragment PDS program at
-    // 0xe000245680 (below the USC heap window) with data at 0xf04000fff0 is refused here (one dump: not explained).
-    if let Some(r) = ranges.iter().find(|r| !(HEAPS.iter().any(|&h| h <= r.start && r.start < h + 0x20000)
+    // Every reached range must be copied (heaps, USC_LOW) or come in a taken buffer.
+    if let Some(r) = ranges.iter().find(|r| !(copied(r.start)
         || buf_of(r.start).is_some() || buf_at(v, r.start).is_some_and(|b| VCOMP_TAKE_FIXED.contains(&b.va)))) {
         return Err(format!("vendor: draw range {:#x}..{:#x} ({}) outside the measured heaps and taken buffers", r.start, r.end, r.why));
     }
@@ -699,24 +719,26 @@ mod tests {
         let mut w: Vec<_> = why.into_iter().collect();
         w.sort_by(|a, b| b.1.cmp(&a.1));
         for (k, n) in &w { println!("CENSUS refused {n:4} {k}") }
-        assert!(ok.iter().filter(|o| o.contains("m2v_")).count() >= 7);
+        assert!(ok.iter().filter(|o| o.contains("m2v_")).count() >= 11);
     }
 
 
-    /// caphome1 (PHONE-RUNS 2026-12-18 04:21): blurds and afford are found (state block +0x170/+0x160, an extra
-    /// unreached USC page), luma is refused by name (fragment PDS program below the USC heap window).
+    /// caphome1 (PHONE-RUNS 2026-12-18 04:21) and caphome2 (04:39): found, with the state block offset; pblit refused
+    /// (state block +0x130, shared DOUT D ends at +0x124: one dump). glass's second fragment USC page 0xe00025d000 is
+    /// not mapped in pm4, so place() would refuse it.
     #[test]
-    fn caphome1_found_or_refused_by_name() {
+    fn caphome_found_or_refused_by_name() {
         let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
-        for (j, sbo) in [("m2v_h_blurds", Some(0x170)), ("m2v_h_afford", Some(0x160)), ("m2v_h_luma", None)] {
-            let d = p.join(format!("caphome1/out/{j}.va.ta3d"));
+        for (j, sbo) in [("caphome1/out/m2v_h_blurds", Some(0x170)), ("caphome1/out/m2v_h_afford", Some(0x160)),
+            ("caphome1/out/m2v_h_luma", Some(0x170)), ("caphome2/out/m2v_h_edr", Some(0x150)), ("caphome2/out/m2v_h_glass", Some(0x250)),
+            ("caphome2/out/m2v_h_vblur", Some(0x1a0)), ("caphome2/out/m2v_h_pblit", None)] {
+            let d = p.join(format!("{j}.va.ta3d"));
             if !d.exists() { println!("SKIP: no {}", d.display()); continue }
             match (find(&Snapshot::load_va(&d).unwrap()), sbo) {
                 (Ok(f), Some(o)) => assert_eq!(f.state_block & 0xfff, o, "{j}"),
-                (Err(e), None) => assert!(e.contains("outside the measured heaps"), "{j}: {e}"),
+                (Err(e), None) => assert!(e.contains("state block"), "{j}: {e}"),
                 (r, _) => panic!("{j}: {:?}", r.map(|f| f.state_block)),
             }
         }
     }
-
 }
