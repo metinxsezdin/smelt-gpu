@@ -111,7 +111,7 @@ fn captw_twiddle_all_shapes() {
 fn h16(k: u32) -> u32 {
     if k == 0 { return 0; }
     let f = (k as f32 / 255.0).to_bits();
-    let (e, m) = ((f >> 23) - 127 + 15, f & 0x7f_ffff);
+    let (e, m) = ((f >> 23) + 15 - 127, f & 0x7f_ffff);
     let mut r = e << 10 | m >> 13;
     let rem = m & 0x1fff;
     if rem > 0x1000 || (rem == 0x1000 && r & 1 == 1) { r += 1; }
