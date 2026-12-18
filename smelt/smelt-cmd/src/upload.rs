@@ -56,17 +56,20 @@ pub fn tdm_command(zero_page: u64, stream_va: u64) -> [u32; 14] {
 /// Build the upload words. `src_va` = staging buffer (tightly packed rows), `src_index` = its image-state index
 /// (heap 0xf040000000), `pds` = (+0xb4, +0xb8, +0xc0) PDS offsets from the caller.
 pub fn upload(w: u32, h: u32, f: UpFormat, src_va: u64, src_index: u32, dest: Dest, pds: (u32, u32, u32)) -> Result<Upload, String> {
-    // square only: the two log2 fields of stream +0x84 (bits 24-28, 29-31) took 3,3 / 4,4 / 5,5, so which is W is open
+    // FBC: square only (capfbc). FBCDC entry 1 word 1 bit 31 was clear at 8, set at 16/32: W, H or area is open, and no
+    // non-square FBC copy is captured (batch capfbc2 prepared). Plain: BGRA8 power-of-two sides 8..=64, any aspect
+    // [captw 8x8 16x8 8x16 32x16 64x16 32x32 64x64 + capfbc 16x16], RGBA16F 16x16 [captw].
+    let p2 = |n: u32| n.is_power_of_two() && (8..=64).contains(&n);
     let ok = match (f, dest) {
-        (UpFormat::Bgra8, Dest::Fbc(_)) => [8, 16, 32].contains(&w),
-        (UpFormat::Rgba16f, Dest::Fbc(_)) | (UpFormat::Bgra8, Dest::Plain(_)) => w == 16,
-        _ => false,
+        (UpFormat::Bgra8, Dest::Fbc(_)) => w == h && [8, 16, 32].contains(&w),
+        (UpFormat::Rgba16f, _) => w == 16 && h == 16,
+        (UpFormat::Bgra8, Dest::Plain(_)) => p2(w) && p2(h),
     };
-    if w != h || !ok { return Err(format!("upload {f:?} {w}x{h} {dest:?}: captured BGRA8 8/16/32 FBC, RGBA16F 16 FBC, BGRA8 16 plain (square) only")); }
+    if !ok { return Err(format!("upload {f:?} {w}x{h} {dest:?}: captured BGRA8 8/16/32 square and RGBA16F 16x16 FBC, BGRA8 8..=64 power-of-two (any aspect) and RGBA16F 16x16 plain only; non-square FBC unmeasured (capfbc2)")); }
     if src_va >> 40 != 0 || src_va & 0xf != 0 { return Err(format!("staging va {src_va:#x}")); }
     if src_index > 0xffff { return Err(format!("source state index {src_index:#x}")); }
     let (s0, s10, b15, a0, t1) = f.spec();
-    let l = 31 - w.leading_zeros();
+    let (lw, lh) = (w.trailing_zeros(), h.trailing_zeros());
     let (fbc, dlo, dhi, entry) = match dest {
         Dest::Fbc(va) => {
             if va & 0xff != 0 || va >> 40 != 0 { return Err(format!("FBC destination va {va:#x}")); }
@@ -78,7 +81,8 @@ pub fn upload(w: u32, h: u32, f: UpFormat, src_va: u64, src_index: u32, dest: De
         }
     };
     let (wm, hm) = (w - 1, h - 1);
-    let stream = [0x2000_0005, l << 29 | l << 24 | 0x006d_2100 | b15 | fbc, 0, wm, hm, 0, wm, dlo, dhi, 2, 0x5400_0000,
+    // +0x84 bits 24-28 log2 W, 29-31 log2 H; +0x8c H-1, +0x90 W-1 [meas captw 16x8 8x16 32x16 64x16]
+    let stream = [0x2000_0005, lh << 29 | lw << 24 | 0x006d_2100 | b15 | fbc, 0, hm, wm, 0, wm, dlo, dhi, 2, 0x5400_0000,
                   wm, hm, pds.0, pds.1, 0, pds.2, 0x0800_0001, 8];
     let src_state = [wm << 27 | s0, wm >> 5 | hm << 10, src_va as u32, 0x4000_0000 | wm << 14 | (src_va >> 32) as u32,
                      s10, 0, 0, 0, 0xfff, 0x0002_4000];

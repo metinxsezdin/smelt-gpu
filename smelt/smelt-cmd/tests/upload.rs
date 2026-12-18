@@ -55,6 +55,30 @@ fn capfbc_upload_words() {
     if seen == 0 { eprintln!("skipped: no capfbc captures under {sp}"); }
 }
 
+/// captw: the plain-destination copy at every captured shape, all stream and source-state words (non-square sizes).
+#[test]
+fn captw_upload_words() {
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    for (n, w, h, f) in [("bgra8_8x8", 8, 8, UpFormat::Bgra8), ("bgra8_16x8", 16, 8, UpFormat::Bgra8), ("bgra8_8x16", 8, 16, UpFormat::Bgra8),
+                         ("bgra8_32x16", 32, 16, UpFormat::Bgra8), ("bgra8_64x16", 64, 16, UpFormat::Bgra8), ("bgra8_32x32", 32, 32, UpFormat::Bgra8),
+                         ("bgra8_64x64", 64, 64, UpFormat::Bgra8), ("rgba16f_16x16", 16, 16, UpFormat::Rgba16f)] {
+        let Some(m) = load(&format!("{sp}/captw/out/v_{n}.va.pre")) else { continue };
+        seen += 1;
+        let d = rd(&m, 0xda_0001_f080, 2);
+        let base = (d[1] as u64) << 32 | d[0] as u64;
+        let s = rd(&m, base, 1)[0];
+        let st = rd(&m, base + 0x80, 19);
+        let src = rd(&m, 0xf0_4000_0000 + 16 * (s & 0xffff) as u64, 10);
+        let img = rd(&m, 0xf0_0001_0020, 8);
+        let dest = Dest::Plain((img[3] as u64 & 0xff) << 32 | img[2] as u64);
+        let u = upload(w, h, f, (src[3] as u64 & 0xff) << 32 | src[2] as u64, s & 0xffff, dest, (st[13], st[14], st[16])).unwrap();
+        assert_eq!((s, st, src), (u.stream0, u.stream.to_vec(), u.src_state.to_vec()), "{n}");
+    }
+    if seen == 0 { eprintln!("skipped: no captw captures under {sp}"); }
+    assert!(upload(16, 8, UpFormat::Bgra8, 0x1000, 1, Dest::Fbc(0x8000_0000), (0, 0, 0)).is_err(), "non-square FBC refused");
+}
+
 /// u_nocomp / u_mutable: the texture memory after the copy holds plain twiddled texels (no FBC), Z order.
 #[test]
 fn capfbc_plain_twiddle() {

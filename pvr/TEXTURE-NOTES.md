@@ -769,3 +769,12 @@ See DRAWS-NOTES "capmix3 decode": descriptors decoded (`texstate::optimal_fbc_im
   (x for wide, y for tall) sit above, in order: 64x16 x bit 4,5 -> index bits 8,9; 8x16 y bit 3 -> bit 6. i.e. rows of Z-blocks of
   min x min texels, laid along the long side. `upload::twiddle_index` covers power-of-two sides 8..=64 (smaller/bigger unmeasured: refused).
   Test `captw_twiddle_all_shapes` (reads $PVRSP, skips if absent).
+
+## 2026-12-18 upload: non-square sizes (offline, captw va.pre transfer streams)
+- captw's plain-destination copies (8 shapes) give the size fields [meas 16x8 8x16 32x16 64x16 + squares 8/16/32/64]:
+  stream +0x84 bits 24-28 = log2 W (3,4,5,6), bits 29-31 = log2 H (3,4,5,6); +0x8c = H-1, +0x90/+0x98/+0xac = W-1, +0xb0 = H-1
+  (the capfbc note's "+0x8c/+0xac H-1" was a square-only reading). Source state as before ((W-1) split over words 0/1, pitch = W).
+- `upload::upload` now accepts plain BGRA8 power-of-two sides 8..=64 any aspect and plain RGBA16F 16x16; test `captw_upload_words`
+  (all words, 8 captures). FBC stays square (BGRA8 8/16/32, RGBA16F 16): FBCDC entry 1 word 1 bit 31 (clear 8, set 16/32 -
+  W, H or area?) has no non-square value -> named refusal. Batch $PVRSP/capfbc2 prepared, NOT run (8 va jobs, BGRA8 16x8 8x16
+  32x16 16x32 64x16 16x64 64x64, RGBA16F 32x16; generator pvr/tools/gencapfbc2.py; runcap --list 0 problems).
