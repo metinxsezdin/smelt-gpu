@@ -28,8 +28,8 @@
 //! +0x210, 0xda0001f080 = the 0x20000 vertex-output buffer's VA (all checked, else refused); USC programs and every
 //! non-VDM-stream draw word identical in all five (the only USC words that move, 0xe000249488..90, lie outside the
 //! draw ranges and are not placed). Taken 0x80 buffers: those the draw ranges reach, the state and output buffers,
-//! the texture page (image state +8; dumped by vcomp2, not by vcomp), and one buffer no dump word names (vcomp
-//! 0x800037a000, chosen by allocation order: the one rule from order, not from a pointer). A layout whose vendor
+//! the texture page (image state +8; dumped by vcomp2, not by vcomp), and the device-address buffer (vcomp
+//! 0x800037a000): the pushed pointer at state buffer +0, plus 0x80000000. A layout whose vendor
 //! buffer starts inside the base's SPM is refused (vcomp2 pad1).
 //!
 //! Not ported: gfxreach's pass roots and mkvcown's pass-word check (the vcown v2 words they guarded are compared in the
@@ -391,12 +391,15 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     // dumped: vcomp's was not, vcomp2's were), and the fixed-VA image/texture state.
     let mut take: Vec<u64> = ranges.iter().filter_map(|r| buf_of(r.start)).chain([sb, out]).collect();
     take.extend(buf_of(tex).filter(|&t| t == tex));
-    // vcomp's 0x800037a000 (vcown v2 carried it): no dump word names it in any of the five dumps, so it goes by
-    // allocation order, the same in all five: the lowest app 0x80 buffer of 0x1000 bytes with a non-zero word
-    // (vcomp 0x800037a000, pad1 0x800038b000, pad2 0x8000385000, pad5 0x800074e000; pads are zero). Whether the GPU
-    // reads it is not known.
-    take.extend(v.bufs.iter().find(|b| buf_of(b.va) == Some(b.va) && b.words.len() == 0x400 && b.words.iter().any(|&x| x != 0)
-        && b.va != tex).map(|b| b.va));
+    // The device-address buffer (vcomp 0x800037a000): the state buffer (state block - 0x150) starts with the pushed
+    // constants (the shared PDS program's DMA source), and its first u64 is the pushed matrix pointer, which captrim2v pushes as the buffer device address minus 0x80000000
+    // (the shader reads ptr + 0x80000000). All five dumps: sb+0 = BDA - 0x80000000, sb+8 = +0x100 (2026-12-18).
+    let pc = rd(v, sb, 2)?;
+    let data = ((pc[1] as u64) << 32 | pc[0] as u64).wrapping_add(0x8000_0000);
+    if buf_of(data) != Some(data) || v.bufs.iter().find(|b| b.va == data).map(|b| b.words.len()) != Some(0x400) {
+        return Err(format!("vendor: pushed pointer {sb:#x}+0 = {:#x} + 0x80000000 does not name a 0x1000 app buffer", data - 0x8000_0000));
+    }
+    take.push(data);
     let bufs: Vec<Buf> = v.bufs.iter().filter(|b| take.contains(&b.va) || VCOMP_TAKE_FIXED.contains(&b.va)).cloned().collect();
     Ok(VendorFound {
         draw,
@@ -628,6 +631,22 @@ mod tests {
             assert_eq!(rel(&f), r, "{j}");
             let tex = f.bufs.iter().find(|b| b.words.len() == 0x400 && b.words[..4] == [0xff20_60a0; 4] && b.words[4..].iter().all(|&x| x == 0));
             assert!(tex.is_some(), "{j}: texture page not taken");
+        }
+    }
+
+    /// The device-address buffer comes from the pushed pointer (state buffer +0, plus 0x80000000), and it is the
+    /// buffer captri printed as BDA in each run's .out.
+    #[test]
+    fn data_buffer_is_the_pushed_bda() {
+        let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
+        for j in ["vcomp/out/m2v_fixed", "vcomp2/out/m2v_tex0", "vcomp2/out/m2v_pad1", "vcomp2/out/m2v_pad2", "vcomp2/out/m2v_pad5"] {
+            let d = p.join(format!("{j}.va.ta3d"));
+            if !d.exists() { println!("SKIP: no {}", d.display()); continue }
+            let out = std::fs::read_to_string(p.join(format!("{j}.out"))).unwrap();
+            let bda = out.lines().find_map(|l| l.strip_prefix("BDA 0x")).map(|h| u64::from_str_radix(h.trim(), 16).unwrap()).unwrap();
+            let f = find(&Snapshot::load_va(&d).unwrap()).unwrap();
+            let b = f.bufs.iter().find(|b| b.va == bda).unwrap_or_else(|| panic!("{j}: BDA {bda:#x} not taken"));
+            assert_eq!(b.words.len(), 0x400, "{j}");
         }
     }
 }

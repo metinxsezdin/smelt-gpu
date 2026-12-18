@@ -567,6 +567,10 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   0x8000023000/0x8000024000 that remain are other buffers, not the texture. vcomp's own dump still lacks it.
 - Still not from a pointer: vcomp 0x800037a000 (v2 carried it; no word in any dump names it) is taken by allocation
   order (first non-zero 0x1000 app buffer); whether the GPU reads it is unknown.
+- 2026-12-18 (offline): vcomp 0x800037a000 is the device-address buffer captri pushes (BDA line in each .out; matrix/texcoord/A/B
+  at +0/+0x100/+0x200/+0x300). The state buffer (state block - 0x150, DMA source of the shared PDS program) starts with
+  the push constants: +0 = BDA - 0x80000000 (shader reads ptr + 0x80000000), in all five dumps. vcown now takes it from
+  that pointer (refused otherwise); the allocation-order rule is gone. Test data_buffer_is_the_pushed_bda.
 - pad1 is refused: its draw-state buffer 0x80003bb000 starts inside pm4's SPM 0x80003b8000+0x4000. tex0/pad2/pad5
   place through the driver path (tests read $PVRSP, skip if absent); vcown v2 447488 words still equal.
 
