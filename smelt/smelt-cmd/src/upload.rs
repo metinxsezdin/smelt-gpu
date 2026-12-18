@@ -4,7 +4,7 @@
 //!
 //! The job is the readback copy of `build::tdm` / `build::tdm_stream` with a linear SOURCE image state (the staging
 //! buffer) and a twiddled DESTINATION. Captured: BGRA8 8x8 / 16x16 / 32x32 and RGBA16F 16x16 into an FBC destination,
-//! BGRA8 16x16 into a plain (uncompressed) destination; source row pitch = width (tightly packed). Everything else is
+//! BGRA8 16x16 into a plain (uncompressed) destination; non-square in captw (plain) and capfbc2 (FBC); source row pitch = width (tightly packed). Everything else is
 //! refused. The PDS/USC transfer programs stay caller input (vendor code: data +0x80 = stream base, program at +0xb4).
 
 /// Formats with a captured upload.
@@ -56,16 +56,18 @@ pub fn tdm_command(zero_page: u64, stream_va: u64) -> [u32; 14] {
 /// Build the upload words. `src_va` = staging buffer (tightly packed rows), `src_index` = its image-state index
 /// (heap 0xf040000000), `pds` = (+0xb4, +0xb8, +0xc0) PDS offsets from the caller.
 pub fn upload(w: u32, h: u32, f: UpFormat, src_va: u64, src_index: u32, dest: Dest, pds: (u32, u32, u32)) -> Result<Upload, String> {
-    // FBC: square only (capfbc). FBCDC entry 1 word 1 bit 31 was clear at 8, set at 16/32: W, H or area is open, and no
-    // non-square FBC copy is captured (batch capfbc2 prepared). Plain: BGRA8 power-of-two sides 8..=64, any aspect
-    // [captw 8x8 16x8 8x16 32x16 64x16 32x32 64x64 + capfbc 16x16], RGBA16F 16x16 [captw].
+    // BGRA8 power-of-two sides 8..=64, any aspect, plain [captw 8x8 16x8 8x16 32x16 64x16 32x32 64x64 + capfbc 16x16]
+    // and FBC [capfbc 8/16/32 square, capfbc2 16x8 8x16 32x16 16x32 64x16 16x64 64x64]; RGBA16F 16x16 (plain, FBC) and
+    // 32x16 (FBC) only. FBCDC entry 1 word 1 bit 31: clear 8x8 16x8 8x16, set 16x16 and up - not W, not H alone;
+    // min(W,H) > 8 and W*H > 128 both fit all 10 shapes, so shapes where they differ (one side 8, other >= 32) are refused.
     let p2 = |n: u32| n.is_power_of_two() && (8..=64).contains(&n);
     let ok = match (f, dest) {
-        (UpFormat::Bgra8, Dest::Fbc(_)) => w == h && [8, 16, 32].contains(&w),
-        (UpFormat::Rgba16f, _) => w == 16 && h == 16,
+        (UpFormat::Bgra8, Dest::Fbc(_)) => p2(w) && p2(h) && !(w.min(h) == 8 && w.max(h) >= 32),
+        (UpFormat::Rgba16f, Dest::Fbc(_)) => (w, h) == (16, 16) || (w, h) == (32, 16),
+        (UpFormat::Rgba16f, Dest::Plain(_)) => (w, h) == (16, 16),
         (UpFormat::Bgra8, Dest::Plain(_)) => p2(w) && p2(h),
     };
-    if !ok { return Err(format!("upload {f:?} {w}x{h} {dest:?}: captured BGRA8 8/16/32 square and RGBA16F 16x16 FBC, BGRA8 8..=64 power-of-two (any aspect) and RGBA16F 16x16 plain only; non-square FBC unmeasured (capfbc2)")); }
+    if !ok { return Err(format!("upload {f:?} {w}x{h} {dest:?}: captured BGRA8 power-of-two 8..=64 (FBC: not one side 8 with the other >= 32, FBCDC entry 1 bit 31 min-side vs area undecided), RGBA16F 16x16 and 32x16 FBC, 16x16 plain only")); }
     if src_va >> 40 != 0 || src_va & 0xf != 0 { return Err(format!("staging va {src_va:#x}")); }
     if src_index > 0xffff { return Err(format!("source state index {src_index:#x}")); }
     let (s0, s10, b15, a0, t1) = f.spec();
@@ -73,7 +75,7 @@ pub fn upload(w: u32, h: u32, f: UpFormat, src_va: u64, src_index: u32, dest: De
     let (fbc, dlo, dhi, entry) = match dest {
         Dest::Fbc(va) => {
             if va & 0xff != 0 || va >> 40 != 0 { return Err(format!("FBC destination va {va:#x}")); }
-            (8, 0x1000_0000, a0 | 0x2000, Some([(va >> 8) as u32 | 1, t1 | ((w > 8) as u32) << 31, 0, 0]))
+            (8, 0x1000_0000, a0 | 0x2000, Some([(va >> 8) as u32 | 1, t1 | ((w.min(h) > 8) as u32) << 31, 0, 0]))
         }
         Dest::Plain(va) => {
             if va & 0xfff != 0 || va >> 40 != 0 { return Err(format!("destination va {va:#x}")); }
@@ -111,7 +113,7 @@ mod tests {
         assert_eq!(u.stream[1], 0x846d_a108);
         assert_eq!(u.src_state[..4], [0x780c_0b64, 0x3c00, 0x0037_1000, 0x4003_c080]);
         assert_eq!(u.fbc_entry, Some([0x8000_3701, 0x8a00_0c00, 0, 0]));
-        assert!(upload(16, 8, UpFormat::Bgra8, 0, 0, Dest::Fbc(0), (0, 0, 0)).is_err());
+        assert!(upload(32, 8, UpFormat::Bgra8, 0, 0, Dest::Fbc(0), (0, 0, 0)).is_err());
         assert_eq!(twiddle_index(1, 0, 16, 16), Ok(1));
         assert_eq!(twiddle_index(0, 1, 16, 16), Ok(2));
         assert_eq!(twiddle_index(4, 0, 16, 16), Ok(16));

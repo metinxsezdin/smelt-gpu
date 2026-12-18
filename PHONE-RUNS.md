@@ -344,3 +344,7 @@ white: scene data is the fixed pipeline's), dumps are the data. No hang, no rebo
 ## capcw6 (2026-12-18 04:40)
 8/8 PASS 8192 (capcompg kernel, gs 1/8/16/32/256/512/1024 x7 + gs32 x1; pvr/tools/gencw6.py). iOS off. No hang, no
 reboot; PHONE-STOP restored. Outputs $PVRSP/capcw6/out. Kernel word 6 decoded (COMPUTE-NOTES).
+
+## capfbc2 (2026-12-18 04:41)
+8/8 PASS (FBC upload of non-square textures: BGRA8 16x8 8x16 32x16 16x32 64x16 16x64 64x64, RGBA16F 32x16; pvr/tools/gencapfbc2.py).
+iOS off. No hang, no reboot; PHONE-STOP restored. Outputs $PVRSP/capfbc2/out. Decoded in TEXTURE-NOTES "capfbc2".

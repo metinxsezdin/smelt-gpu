@@ -76,7 +76,33 @@ fn captw_upload_words() {
         assert_eq!((s, st, src), (u.stream0, u.stream.to_vec(), u.src_state.to_vec()), "{n}");
     }
     if seen == 0 { eprintln!("skipped: no captw captures under {sp}"); }
-    assert!(upload(16, 8, UpFormat::Bgra8, 0x1000, 1, Dest::Fbc(0x8000_0000), (0, 0, 0)).is_err(), "non-square FBC refused");
+}
+
+/// capfbc2: the FBC-destination copy of non-square (and 64x64) textures, every stream, source-state and FBCDC entry 1 word.
+#[test]
+fn capfbc2_upload_words() {
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    for (w, h, f) in [(16, 8, UpFormat::Bgra8), (8, 16, UpFormat::Bgra8), (32, 16, UpFormat::Bgra8), (16, 32, UpFormat::Bgra8),
+                      (64, 16, UpFormat::Bgra8), (16, 64, UpFormat::Bgra8), (64, 64, UpFormat::Bgra8), (32, 16, UpFormat::Rgba16f)] {
+        let n = format!("{}_{w}x{h}", if f == UpFormat::Bgra8 { "bgra8" } else { "rgba16f" });
+        let Some(m) = load(&format!("{sp}/capfbc2/out/v_{n}.va.pre")) else { continue };
+        seen += 1;
+        let d = rd(&m, 0xda_0001_f080, 3);
+        assert_eq!(d[2], 0x9000_0001, "{n}");
+        let base = (d[1] as u64) << 32 | d[0] as u64;
+        let s = rd(&m, base, 1)[0];
+        let st = rd(&m, base + 0x80, 19);
+        let src = rd(&m, 0xf0_4000_0000 + 16 * (s & 0xffff) as u64, 10);
+        let e = rd(&m, 0xec_0000_0010, 4);
+        let dest = Dest::Fbc(((e[0] & !1) as u64) << 8);
+        let u = upload(w, h, f, (src[3] as u64 & 0xff) << 32 | src[2] as u64, s & 0xffff, dest, (st[13], st[14], st[16])).unwrap();
+        assert_eq!((s, st, src, Some(e)), (u.stream0, u.stream.to_vec(), u.src_state.to_vec(), u.fbc_entry.map(|x| x.to_vec())), "{n}");
+    }
+    if seen == 0 { eprintln!("skipped: no capfbc2 captures under {sp}"); }
+    // min side vs area undecided for FBCDC entry 1 bit 31: refused where they differ
+    assert!(upload(32, 8, UpFormat::Bgra8, 0x1000, 1, Dest::Fbc(0x8000_0000), (0, 0, 0)).is_err());
+    assert!(upload(8, 64, UpFormat::Bgra8, 0x1000, 1, Dest::Fbc(0x8000_0000), (0, 0, 0)).is_err());
 }
 
 /// u_nocomp / u_mutable: the texture memory after the copy holds plain twiddled texels (no FBC), Z order.

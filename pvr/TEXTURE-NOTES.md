@@ -778,3 +778,12 @@ See DRAWS-NOTES "capmix3 decode": descriptors decoded (`texstate::optimal_fbc_im
   (all words, 8 captures). FBC stays square (BGRA8 8/16/32, RGBA16F 16): FBCDC entry 1 word 1 bit 31 (clear 8, set 16/32 -
   W, H or area?) has no non-square value -> named refusal. Batch $PVRSP/capfbc2 prepared, NOT run (8 va jobs, BGRA8 16x8 8x16
   32x16 16x32 64x16 16x64 64x64, RGBA16F 32x16; generator pvr/tools/gencapfbc2.py; runcap --list 0 problems).
+
+## 2026-12-18 capfbc2: FBC upload non-square (offline, 8 va.pre, all PASS)
+- FBC-destination copies BGRA8 16x8 8x16 32x16 16x32 64x16 16x64 64x64, RGBA16F 32x16: stream and source state are the
+  captw plain words with bit 3 + the FBC dest words (`10000000` / `0016a000`, RGBA16F `0011a000`); no other word changes.
+- FBCDC entry 1 word 1 bit 31 [10 shapes, capfbc + capfbc2]: clear 8x8 16x8 8x16, set 16x16 32x16 16x32 64x16 16x64 32x32
+  64x64 (RGBA16F 16x16, 32x16 set). Not W (16x8 clear), not H (8x16 clear). min(W,H) > 8 and W*H > 128 both fit every
+  capture (they differ only at one side 8, other >= 32, e.g. 32x8: not captured) -> code uses min > 8 and REFUSES those shapes.
+- `upload::upload` FBC: BGRA8 power-of-two 8..=64 minus {one side 8, other >= 32}; RGBA16F 16x16, 32x16. Test
+  tests/upload.rs `capfbc2_upload_words` (all words incl. FBCDC entry 1, 8 captures).
