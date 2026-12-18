@@ -12,6 +12,8 @@ publish = false
 [dependencies]
 reims-vgpu-vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-vulkan" }
 parking_lot = "0.12"
+# The hybrid hook's refusal summaries (src/hybrid.rs), through the host's logger.
+log = "0.4"
 # A library's name for the executor: SHA-256 of its bytes (cmd.rs `library_hash`).
 sha2 = { version = "0.11", default-features = false }
 # The executor (src/pvrexec.rs): commands from smelt-cmd, submission through smelt-kmd.

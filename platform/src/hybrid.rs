@@ -9,13 +9,19 @@
 //! way declines (not ours, Vulkan draws it); a fault or a hang is an `Err`, which turns the hook off for
 //! the session (a hang first runs the executor's poison-and-keep cleanup through `Sync`'s `on_hang`).
 //!
-//! **Not wired yet: the pass's commands.** The hook's `PassView` holds the target alone; a `CommandList`
-//! of the pass needs a bridge from rt's recorded pass ([`Bridge`]); [`install`] has none, so every pass
-//! is declined and the hook is harmless on.
+//! **The pass's commands**: reims' render encoder records the offered pass up to `endEncoding`
+//! (`PassView::record`); [`record_bridge`] makes it the `CommandList` (crate::bridge). [`install`] runs
+//! the iOS path with the vendor compiler still refusing (extraction not measured) and no GPU side, so
+//! every pass is declined; [`Refusals`] counts why (log summary every `SMELT_HYBRID_SUMMARY_S`
+//! seconds, 30 by default; a dump on demand: with `SMELT_HYBRID_DUMP=<path>`, creating `<path>` makes
+//! the next pass write the table to `<path>.out` and remove `<path>`; also logged when the hook faults).
 
 use reims_vgpu_vulkan::offload::{self, OffloadExecutor, PassView, Pixels};
 
-use std::time::Instant;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use smelt_cmd::passes::{self, IosBlock, IosDraw, IosInputs, IosPlaces};
 
@@ -26,8 +32,92 @@ use crate::sync::{GpuFence, Limits, ResourceId, Sync};
 
 /// What runs a pass's commands: `Ok(None)` declines.
 pub type Runner = Box<dyn FnMut(&CommandList) -> Result<Option<Pixels>, String> + Send>;
-/// A pass's commands as Smelt's `CommandList`, where the bridge has them.
-pub type Bridge = Box<dyn FnMut(&PassView) -> Option<CommandList> + Send>;
+/// A pass's commands as Smelt's `CommandList`, or why there are none (a class of [`Refusals`]).
+pub type Bridge = Box<dyn FnMut(&PassView) -> Result<CommandList, crate::bridge::Refusal> + Send>;
+
+/// The bridge from the encoder's record (crate::bridge), after the cheap checks of the iOS layout
+/// (c0 BGRA8 and 3 colour attachments, as `plan_ios` wants), so no buffer is read for a pass the
+/// plan refuses anyway.
+pub fn record_bridge() -> Bridge {
+    use crate::bridge::Refusal;
+    Box::new(|pass: &PassView| {
+        let rec = pass.record.as_ref().ok_or(Refusal { class: "bridge-no-record", detail: "offered without a record".into() })?;
+        if pass.format != 80 {
+            return Err(Refusal { class: "shape-c0-format", detail: format!("c0 format {}", pass.format) });
+        }
+        if rec.colors.len() != 3 {
+            return Err(Refusal { class: "shape-attachments", detail: format!("{} colour attachments", rec.colors.len()) });
+        }
+        crate::bridge::command_list(rec)
+    })
+}
+
+/// Per refusal class: passes, their draws, and the first detail seen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub passes: u64,
+    pub draws: u64,
+    pub example: String,
+}
+
+/// The refusal counter of a shadow run: what to measure next.
+pub struct Refusals {
+    pub table: BTreeMap<String, Tally>,
+    every: Duration,
+    last: Instant,
+    dump: Option<PathBuf>,
+}
+
+impl Refusals {
+    /// From `SMELT_HYBRID_SUMMARY_S` and `SMELT_HYBRID_DUMP` (module doc).
+    pub fn from_env() -> Refusals {
+        let s = std::env::var("SMELT_HYBRID_SUMMARY_S").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        Refusals::new(Duration::from_secs(s), std::env::var_os("SMELT_HYBRID_DUMP").map(PathBuf::from))
+    }
+
+    pub fn new(every: Duration, dump: Option<PathBuf>) -> Refusals {
+        Refusals { table: BTreeMap::new(), every, last: Instant::now(), dump }
+    }
+
+    /// Counts one pass of `draws` draws under `class` ("accepted" for a pass that ran).
+    pub fn count(&mut self, class: &str, draws: u64, detail: &str) {
+        let t = self.table.entry(class.to_owned()).or_default();
+        t.passes += 1;
+        t.draws += draws;
+        if t.example.is_empty() {
+            t.example = detail.chars().take(300).collect();
+        }
+        if self.last.elapsed() >= self.every {
+            self.last = Instant::now();
+            log::info!("smelt-hybrid: refusals: {}", self.summary());
+        }
+        if let Some(p) = &self.dump
+            && p.exists()
+        {
+            let mut out = p.clone().into_os_string();
+            out.push(".out");
+            let _ = std::fs::write(&out, self.render());
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// One line: class passes/draws, most passes first.
+    pub fn summary(&self) -> String {
+        let mut v: Vec<_> = self.table.iter().collect();
+        v.sort_by(|a, b| b.1.passes.cmp(&a.1.passes).then(a.0.cmp(b.0)));
+        v.iter().map(|(k, t)| format!("{k} {}/{}", t.passes, t.draws)).collect::<Vec<_>>().join(", ")
+    }
+
+    /// The table: one class a line (passes, draws, first detail).
+    pub fn render(&self) -> String {
+        self.table.iter().map(|(k, t)| format!("{k}\t{}\t{}\t{}\n", t.passes, t.draws, t.example)).collect()
+    }
+}
+
+/// The class of a refusal text: its prefix up to the first ':' (each step prefixes a fixed name).
+fn class_of(why: &str) -> &str {
+    why.split(':').next().unwrap_or(why).trim()
+}
 
 /// Smelt's executor of the offload hook.
 pub struct SmeltOffload {
@@ -35,34 +125,57 @@ pub struct SmeltOffload {
     pub bridge: Bridge,
     /// Their run.
     pub run: Runner,
+    /// Why passes were declined.
+    pub refusals: Arc<Mutex<Refusals>>,
 }
 
 impl SmeltOffload {
     /// The iOS render-server path (module doc). `limits`: the hang limits of `Sync`.
     pub fn ios(bridge: Bridge, table: IosTable, compiler: Box<dyn VendorCompiler>, gpu: Box<dyn IosGpu>, limits: Limits) -> SmeltOffload {
-        let mut ios = Ios { table, compiler, gpu, limits, last_refusal: None };
-        let run: Runner = Box::new(move |list| match ios.run(list) {
-            Ok(px) => Ok(Some(px)),
-            Err(Step::Refuse(why)) => {
-                ios.last_refusal = Some(why);
-                Ok(None)
+        let refusals = Arc::new(Mutex::new(Refusals::from_env()));
+        let counted = Arc::clone(&refusals);
+        let mut ios = Ios { table, compiler, gpu, limits };
+        let run: Runner = Box::new(move |list| {
+            let draws = list.cmds.iter().filter(|c| matches!(c, crate::cmd::Cmd::Draw { .. } | crate::cmd::Cmd::DrawIndexed { .. })).count() as u64;
+            let mut r = counted.lock().unwrap_or_else(|p| p.into_inner());
+            match ios.run(list) {
+                Ok(px) => {
+                    r.count("accepted", draws, "");
+                    Ok(Some(px))
+                }
+                Err(Step::Refuse(why)) => {
+                    r.count(class_of(&why), draws, &why);
+                    Ok(None)
+                }
+                Err(Step::Fault(e)) => {
+                    r.count("fault", draws, &e);
+                    log::warn!("smelt-hybrid: refusals at the fault:\n{}", r.render());
+                    Err(e)
+                }
             }
-            Err(Step::Fault(e)) => Err(e),
         });
-        SmeltOffload { bridge, run }
+        SmeltOffload { bridge, run, refusals }
     }
 
-    /// One that declines every pass (no bridge yet).
+    /// One that declines every pass.
     pub fn declining() -> SmeltOffload {
-        SmeltOffload { bridge: Box::new(|_| None), run: Box::new(|_| Ok(None)) }
+        SmeltOffload {
+            bridge: Box::new(|_| Err(crate::bridge::Refusal { class: "declining", detail: String::new() })),
+            run: Box::new(|_| Ok(None)),
+            refusals: Arc::new(Mutex::new(Refusals::new(Duration::from_secs(30), None))),
+        }
     }
 }
 
 impl OffloadExecutor for SmeltOffload {
     fn try_pass(&mut self, pass: &PassView) -> Result<Option<Pixels>, String> {
         match (self.bridge)(pass) {
-            Some(list) => (self.run)(&list),
-            None => Ok(None),
+            Ok(list) => (self.run)(&list),
+            Err(r) => {
+                let draws = pass.record.as_deref().map_or(0, crate::bridge::draws);
+                self.refusals.lock().unwrap_or_else(|p| p.into_inner()).count(r.class, draws, &r.detail);
+                Ok(None)
+            }
         }
     }
 }
@@ -175,7 +288,6 @@ struct Ios {
     compiler: Box<dyn VendorCompiler>,
     gpu: Box<dyn IosGpu>,
     limits: Limits,
-    last_refusal: Option<String>,
 }
 
 /// The one resource a lone pass writes (c0); the hook offers committed passes in order, so it has no
@@ -190,16 +302,16 @@ impl Ios {
         // order-free all-zero clear goes on.
         let clear = match job.clear_abgr {
             Some(0) => 0,
-            c => return Err(Step::Refuse(format!("c0 clear word {c:?}: only 0 (transparent black) until the BGRA8 word order is pinned"))),
+            c => return Err(Step::Refuse(format!("clear-word: c0 clear word {c:?}, only 0 (transparent black) until the BGRA8 word order is pinned"))),
         };
         let mut colors = vec![(0, job.target.format)];
         colors.extend(job.more.iter().map(|a| (a.index, a.format)));
         let mut progs = Vec::new();
         for d in &job.draws {
             let key = ProgKey { vertex: d.vertex.clone(), fragment: d.fragment.clone(), colors: colors.clone() };
-            progs.push(self.compiler.programs(&key)?);
+            progs.push(self.compiler.programs(&key).map_err(|e| tag("vendor-compile", e))?);
         }
-        let lay = self.gpu.layout(&job)?;
+        let lay = self.gpu.layout(&job).map_err(|e| tag("layout", e))?;
         if lay.ispa.len() != job.draws.len() {
             return Err(Step::Fault(format!("layout: {} ISPA words for {} draws", lay.ispa.len(), job.draws.len())));
         }
@@ -217,7 +329,7 @@ impl Ios {
         let k = {
             let mut sync = Sync::new(self.limits, Box::new(|_, _| false), Box::new(|| hung.set(true)));
             sync.before(&[], &[C0]).map_err(|e| Step::Fault(format!("sync: {e:?}")))?;
-            let k = gpu.kick(&job, &blocks)?;
+            let k = gpu.kick(&job, &blocks).map_err(|e| tag("kick", e))?;
             let j = sync.submitted(k.fence, k.kick_start, k.kicked, &[], &[C0]);
             sync.finish(j)
         };
@@ -225,13 +337,39 @@ impl Ios {
             gpu.poison_keep();
         }
         k.map_err(|e| Step::Fault(format!("sync: {e:?}")))?;
-        gpu.pixels(&job)
+        gpu.pixels(&job).map_err(|e| tag("pixels", e))
     }
 }
 
-/// Installs Smelt as the process's offload executor (off unless `SMELT_HYBRID` says on).
+/// A step's refusal under the class `step` (the counter's key); a fault as it is.
+fn tag(step: &str, e: Step) -> Step {
+    match e {
+        Step::Refuse(why) => Step::Refuse(format!("{step}: {why}")),
+        f => f,
+    }
+}
+
+/// The GPU side [`install`] has until one is wired for the process: refuses at `layout`.
+struct NoGpuSide;
+
+impl IosGpu for NoGpuSide {
+    fn layout(&mut self, _: &IosJob) -> Result<IosLayout, Step> {
+        Err(Step::Refuse("no GPU side installed in this process".into()))
+    }
+    fn kick(&mut self, _: &IosJob, _: &[IosBlock]) -> Result<Kicked, Step> {
+        Err(Step::Refuse("no GPU side installed".into()))
+    }
+    fn pixels(&mut self, _: &IosJob) -> Result<Pixels, Step> {
+        Err(Step::Fault("no GPU side: no job ran".into()))
+    }
+    fn poison_keep(&self) {}
+}
+
+/// Installs Smelt as the process's offload executor (off unless `SMELT_HYBRID` says on): the record
+/// bridge and the iOS path, with an empty iOS table, the vendor compiler that refuses and no GPU side,
+/// so it declines every pass and counts why ([`Refusals`]).
 pub fn install() {
-    offload::install(Box::new(SmeltOffload::declining()));
+    offload::install(Box::new(SmeltOffload::ios(record_bridge(), IosTable::default(), Box::new(VulkanCompiler), Box::new(NoGpuSide), Limits::default())));
 }
 
 #[cfg(test)]
@@ -263,7 +401,8 @@ mod tests {
     fn off_never_calls_the_bridge() {
         let calls = Arc::new(Mutex::new(0));
         let c = Arc::clone(&calls);
-        let exec = SmeltOffload { bridge: Box::new(move |_| { *c.lock().unwrap() += 1; None }), run: Box::new(|_| Ok(None)) };
+        let mut exec = SmeltOffload::declining();
+        exec.bridge = Box::new(move |_| { *c.lock().unwrap() += 1; Err(crate::bridge::Refusal { class: "x", detail: String::new() }) });
         assert!(hook(Mode::Off, exec).is_none());
         assert_eq!(*calls.lock().unwrap(), 0);
     }
@@ -284,16 +423,22 @@ mod tests {
     fn shadow_calls_the_bridge_and_a_plan_refusal_declines() {
         let calls = Arc::new(Mutex::new(0));
         let c = Arc::clone(&calls);
-        let h = hook(Mode::Shadow, ios(Box::new(move |_| { *c.lock().unwrap() += 1; Some(list()) }))).unwrap();
+        let exec = ios(Box::new(move |_| { *c.lock().unwrap() += 1; Ok(list()) }));
+        let refusals = Arc::clone(&exec.refusals);
+        let h = hook(Mode::Shadow, exec).unwrap();
         let t = h.offer(1, 1, 80, 4).unwrap();
         assert_eq!(h.finish(t, &mut Vk), Outcome::Declined);
         assert_eq!(*calls.lock().unwrap(), 1);
         assert!(h.is_on());
+        let r = refusals.lock().unwrap();
+        assert_eq!(r.table.keys().collect::<Vec<_>>(), ["NotOneRenderPass"], "{}", r.render());
     }
 
     #[test]
     fn a_runner_fault_turns_it_off() {
-        let exec = SmeltOffload { bridge: Box::new(|_| Some(list())), run: Box::new(|_| Err("hang".into())) };
+        let mut exec = SmeltOffload::declining();
+        exec.bridge = Box::new(|_| Ok(list()));
+        exec.run = Box::new(|_| Err("hang".into()));
         let h = hook(Mode::Shadow, exec).unwrap();
         let t = h.offer(1, 1, 80, 4).unwrap();
         assert_eq!(h.finish(t, &mut Vk), Outcome::Disabled);
@@ -312,5 +457,40 @@ mod tests {
         let h = hook(Mode::Shadow, SmeltOffload::declining()).unwrap();
         let t = h.offer(1, 1, 80, 4).unwrap();
         assert_eq!(h.finish(t, &mut Vk), Outcome::Declined);
+    }
+
+    #[test]
+    fn the_record_bridge_counts_a_pass_without_a_record() {
+        let exec = SmeltOffload::ios(record_bridge(), IosTable::default(), Box::new(VulkanCompiler), Box::new(NoGpu), Limits::default());
+        let refusals = Arc::clone(&exec.refusals);
+        let h = hook(Mode::Shadow, exec).unwrap();
+        let t = h.offer(1, 1, 80, 4).unwrap();
+        assert_eq!(h.finish(t, &mut Vk), Outcome::Declined);
+        assert_eq!(refusals.lock().unwrap().table["bridge-no-record"].passes, 1);
+    }
+
+    #[test]
+    fn refusals_count_by_class_and_dump_on_demand() {
+        let dir = std::env::temp_dir().join(format!("smelt-refusals-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trigger = dir.join("dump");
+        let mut r = Refusals::new(Duration::from_secs(3600), Some(trigger.clone()));
+        r.count("Shader", 12, "draw 0: a");
+        r.count("Shader", 4, "draw 3: b");
+        r.count("LoadAction", 16, "c0 load");
+        assert_eq!(r.table["Shader"], Tally { passes: 2, draws: 16, example: "draw 0: a".into() });
+        assert_eq!(r.summary(), "Shader 2/16, LoadAction 1/16");
+        assert!(!dir.join("dump.out").exists());
+        std::fs::write(&trigger, b"").unwrap();
+        r.count("LoadAction", 2, "");
+        let out = std::fs::read_to_string(dir.join("dump.out")).unwrap();
+        assert!(out.contains("LoadAction\t2\t18\tc0 load") && !trigger.exists(), "{out}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_step_refusal_is_classed_by_its_step() {
+        assert_eq!(class_of("vendor-compile: v + f: not measured"), "vendor-compile");
+        assert_eq!(tag("layout", Step::Refuse("x: y".into())), Step::Refuse("layout: x: y".into()));
     }
 }

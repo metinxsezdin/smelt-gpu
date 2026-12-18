@@ -1,0 +1,137 @@
+//! Gap (a) of the hybrid hook: the pass reims-vgpu-vulkan's render encoder recorded for the offload
+//! hook (`offload::PassRecord`, plain data) as the `CommandList` `pvrexec::plan_ios` takes, the same
+//! list core's decoder builds on `PvrPlatform` for the same pass (tests/ios_rings.rs compares them).
+//!
+//! It accepts only what `m4.rs` records (and refuses what M4 refuses): any other command, a
+//! pipeline state made before the hook was on, a function of a library whose bytes were not hashed,
+//! an unreadable buffer, is a [`Refusal`] naming its class, never a default.
+
+use std::sync::Arc;
+
+use reims_vgpu_vulkan::core::platform::ObjId;
+use reims_vgpu_vulkan::core::platform::values::TextureDesc;
+use reims_vgpu_vulkan::offload::{PassRecord, RecCmd, RecFn, RecPipeline};
+
+use crate::cmd::{Cmd, CommandList, Refs};
+use crate::objects::{
+    BufferData, Bytes, FnRef, PvrBuffer, PvrRenderPipeline, PvrTexture, RenderPipelineData, TextureData, VertexLayout,
+};
+
+/// Why a recorded pass has no command list: a stable class (the refusal counter's key) and a detail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub class: &'static str,
+    pub detail: String,
+}
+
+fn no(class: &'static str, detail: impl Into<String>) -> Refusal {
+    Refusal { class, detail: detail.into() }
+}
+
+/// The draws a record holds (the counter's second count).
+pub fn draws(rec: &PassRecord) -> u64 {
+    rec.cmds.iter().filter(|c| matches!(c, RecCmd::Draw { .. } | RecCmd::DrawIndexed { .. })).count() as u64
+}
+
+/// `rec` as one render pass's command list. Buffer bytes are read last, after everything else
+/// was accepted (they are the costly part).
+pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
+    let mut colors = rec.colors.clone();
+    colors.sort_by_key(|c| c.index);
+    let c0 = colors.first().filter(|c| c.index == 0).ok_or_else(|| no("bridge-attachment", "no colour attachment 0"))?;
+    let mut refs = Refs::default();
+    let mut cmds = vec![Cmd::BeginRender {
+        color0: Some(ObjId(c0.texture)),
+        load: c0.load,
+        store: c0.store,
+        clear: c0.clear.map(f64::from_bits),
+    }];
+    for c in &colors[1..] {
+        cmds.push(Cmd::ColorAttachment { index: c.index, texture: Some(ObjId(c.texture)), load: c.load, store: c.store });
+    }
+    let mut buffers = Vec::new();
+    let mut buffer = |id: u64| {
+        buffers.push(id);
+        ObjId(id)
+    };
+    for c in &rec.cmds {
+        cmds.push(match c {
+            RecCmd::Pipeline(Some(id)) => Cmd::SetRenderPipeline(ObjId(*id)),
+            RecCmd::Pipeline(None) => return Err(no("bridge-pipeline", "nil, or made before the hook was on")),
+            RecCmd::VertexBuffer { buffer: b, offset, index } => Cmd::SetVertexBuffer { buffer: buffer(*b), offset: *offset, index: *index },
+            RecCmd::FragmentBuffer { buffer: b, offset, index } => Cmd::SetFragmentBuffer { buffer: buffer(*b), offset: *offset, index: *index },
+            RecCmd::FragmentTexture { texture, index } => Cmd::SetFragmentTexture { texture: texture.map(ObjId), index: *index },
+            RecCmd::FragmentSampler { filters, index } => Cmd::SetFragmentSampler { filters: *filters, index: *index },
+            RecCmd::Viewport(v) => Cmd::SetViewport(v.map(f64::from_bits)),
+            RecCmd::Scissor(r) => Cmd::SetScissor(*r),
+            RecCmd::CullMode(m) if *m <= 2 => Cmd::SetCullMode(*m),
+            RecCmd::FrontFacing(w) if *w <= 1 => Cmd::SetFrontFacing(*w),
+            RecCmd::Draw { primitive: 3, start, count } => Cmd::Draw { primitive: 3, start: *start, count: *count },
+            RecCmd::DrawIndexed { primitive: 3, count, index_type, buffer: b, offset } if *index_type <= 1 => {
+                Cmd::DrawIndexed { primitive: 3, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
+            }
+            RecCmd::Other(sel) => return Err(no("bridge-command", *sel)),
+            other => return Err(no("bridge-command", format!("{other:?}"))),
+        });
+    }
+    cmds.push(Cmd::EndEncoding);
+    for (id, p) in &rec.pipelines {
+        refs.render_pipelines.insert(ObjId(*id), pipeline(p)?);
+    }
+    for c in &rec.cmds {
+        if let RecCmd::Pipeline(Some(id)) = c
+            && !rec.pipelines.contains_key(id)
+        {
+            return Err(no("bridge-pipeline", format!("{id:#x} not recorded")));
+        }
+    }
+    for (id, t) in &rec.textures {
+        let desc = TextureDesc {
+            texture_type: t.texture_type,
+            pixel_format: t.pixel_format,
+            width: t.width,
+            height: t.height,
+            depth: t.depth,
+            mipmap_level_count: t.mipmap_level_count,
+            sample_count: t.sample_count,
+            array_length: t.array_length,
+            usage: t.usage,
+            ..TextureDesc::default()
+        };
+        // No pixels: the plan reads none (as the decoder's list, whose textures are never uploaded here).
+        refs.textures.insert(ObjId(*id), PvrTexture::make(TextureData { desc, bytes: Box::default() }));
+    }
+    for id in buffers {
+        if refs.buffers.contains_key(&ObjId(id)) {
+            continue;
+        }
+        let b = rec.buffers.get(&id).ok_or_else(|| no("bridge-buffer", format!("{id:#x} not recorded")))?;
+        let bytes = b.bytes().ok_or_else(|| no("bridge-buffer", format!("{id:#x}: not readable on the CPU")))?;
+        refs.buffers.insert(ObjId(id), PvrBuffer::make(BufferData { bytes: Bytes::Own(bytes.into_boxed_slice()), options: 0 }));
+    }
+    Ok(CommandList { command_buffer: ObjId::default(), cmds, refs })
+}
+
+fn fn_ref(f: &Arc<RecFn>) -> Result<FnRef, Refusal> {
+    let library_hash = f.library_hash.ok_or_else(|| no("bridge-library", format!("{}: library made before the hook was on", f.name)))?;
+    Ok(FnRef { library_hash, function: f.name.clone(), constants: f.constants.clone() })
+}
+
+/// As `m4::render_pipeline` keeps a pipeline (and refuses what it refuses).
+fn pipeline(p: &RecPipeline) -> Result<PvrRenderPipeline, Refusal> {
+    if p.raster_sample_count > 1 || p.depth_pixel_format != 0 || p.stencil_pixel_format != 0 {
+        return Err(no("bridge-pipeline", "multisample, depth or stencil"));
+    }
+    if let Some((_, f)) = p.colors.iter().find(|(_, f)| crate::caps::kept_bpp(*f).is_none()) {
+        return Err(no("bridge-pipeline", format!("colour format {f}")));
+    }
+    Ok(PvrRenderPipeline::make(RenderPipelineData {
+        vertex: fn_ref(&p.vertex)?,
+        fragment: p.fragment.as_ref().map(fn_ref).transpose()?,
+        // The AIR is not kept by the hook; plan_ios does not read it (only the M4 executor's own compile does).
+        fragment_air: None,
+        colors: p.colors.clone(),
+        blends: p.blends.clone(),
+        layout: p.vertex_layout.as_ref().map(|(l, a)| VertexLayout { layouts: l.clone(), attributes: a.clone() }),
+    }))
+}

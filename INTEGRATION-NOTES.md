@@ -501,3 +501,26 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   fake kicker: signalled -> pixels, timed out / failed -> poison once, hung -> layout faults, outside/overlap refused.
 - Note: `cargo test` without `--features hybrid` fails right now in reims-vgpu-vulkan (`crate::offload` used in
   rt_platform/library.rs outside the feature): the bridge agent's in-progress edit, not this change.
+
+## 2026-12-18: gap (a) bridged: the hook's recorded pass as the CommandList; refusal counter (offline)
+
+- **reims** (patch `offload-the-render-encoder-records-the-offered-pass-.patch`, iDroid smelt-hybrid e16d59b): the
+  offer used to go to the executor at `renderCommandEncoderWithDescriptor:`, before any draw. Now `offer_recorded`
+  takes the pass there, the encoder records each command core sends (`rt_platform/offload_rec.rs`) and
+  `endEncoding` hands `PassView::record` (`offload::PassRecord`: attachments, pipeline facts with the library's
+  SHA-256 hashed at `newLibraryWithData:`, function names + constants, vertex layout, colours/blends; buffers read on
+  demand; texture descriptors) to the executor (busy or never ended: `Skipped`). Draw batches go one at a time while
+  recording. `offload` is always built now (the platform wires it only with `smelt-hybrid`).
+- **platform/src/bridge.rs**: `PassRecord` -> `CommandList`, accepting only what m4.rs records; anything else is a
+  named refusal (bridge-command/-pipeline/-library/-buffer/-attachment), never a default. Buffers are read last.
+- **Test** (tests/ios_rings.rs `the_bridged_record_plans_as_the_decoded_list`): the run1 fixture fed as a
+  `PassRecord` gives the same commands and the same `plan_ios` result (accept and refuse) as core's decoder on
+  `PvrPlatform`, up to object-id renaming. **Unverified link**: the record is built by the test, not by rt's encoder
+  (reims' own tests need the Metal toolchain, missing here); the first shadow run checks it.
+- **Refusal counter** (hybrid.rs `Refusals`): per class (bridge/shape classes, `ExecError::name()`, clear-word,
+  vendor-compile, layout, kick, pixels, fault, accepted) passes and draws, first detail kept; log summary every
+  `SMELT_HYBRID_SUMMARY_S` (30) s; `SMELT_HYBRID_DUMP=<path>`: create `<path>` and the next pass writes
+  `<path>.out` (removes `<path>`); the table is logged at a fault. `install()` now runs record bridge -> iOS path
+  with an empty IosTable, `VulkanCompiler` (refuses) and no GPU side: declines all, counts why.
+- **progcache not used**: `ProgramKey` needs vertex step function/rate per layout, which neither the record nor
+  `RenderPipelineData` carries; `ProgKey` stays until they do.

@@ -20,6 +20,7 @@ use reims_vgpu_graphics::wire::*;
 use smelt_platform::pvrexec::{IosPipeline, IosTable, plan_ios};
 use smelt_platform::{PvrPlatform, RecordingExecutor};
 use smelt_platform::objects::FnRef;
+use reims_vgpu_vulkan::offload::{PassRecord, RecAttachment, RecBuffer, RecCmd, RecFn, RecPipeline, RecTexture};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -247,6 +248,18 @@ fn play(name: &str) -> Option<Result<Vec<String>, String>> {
 }
 
 fn play_job(name: &str) -> Option<Result<smelt_platform::pvrexec::IosJob, smelt_platform::pvrexec::ExecError>> {
+    let (list, table) = decode(name)?;
+    let planned = plan_ios(&list, &table);
+    if let Ok(j) = &planned {
+        // c0 load (and A8) are refused before building until measured (hybrid's path declines the pass).
+        let why = format!("{:?}", smelt_platform::pvrexec::ios_buildable(j).unwrap_err());
+        assert!(why.contains("c0 load"), "{why}");
+    }
+    Some(planned)
+}
+
+/// Plays `name` to core's decoder on `PvrPlatform`: the committed list and the fixture's iOS table.
+fn decode(name: &str) -> Option<(smelt_platform::cmd::CommandList, IosTable)> {
     let path = dir().join(name);
     let Ok(text) = std::fs::read_to_string(&path) else {
         println!("SKIP: no private fixture {} (made from ~/idroid-m0/run1, never in git)", path.display());
@@ -390,14 +403,10 @@ fn play_job(name: &str) -> Option<Result<smelt_platform::pvrexec::IosJob, smelt_
     }]);
     let lists = exec.lists.lock();
     assert_eq!(lists.len(), 1, "one committed command buffer");
+    let list = lists[0].clone();
+    drop(lists);
     drop(device);
-    let planned = plan_ios(&lists[0], &table);
-    if let Ok(j) = &planned {
-        // c0 load (and A8) are refused before building until measured (hybrid's path declines the pass).
-        let why = format!("{:?}", smelt_platform::pvrexec::ios_buildable(j).unwrap_err());
-        assert!(why.contains("c0 load"), "{why}");
-    }
-    Some(planned)
+    Some((list, table))
 }
 
 /// The prediction, checked against its frozen hash: (accept lines, refuse lines).
@@ -462,4 +471,109 @@ fn ios_draw13_job_words_against_ios_pass_and_pm4() {
         }
         Err(e) => println!("draw 13 at {w}x{h}: assembly refused: {e}"),
     }
+}
+
+/// The same fixture as the hook's encoder would record it (`offload::PassRecord`), built from the ops
+/// directly: the stand-in for reims' render encoder, which does not run offline (no Metal toolchain here).
+fn record(name: &str) -> Option<(PassRecord, [u8; 32])> {
+    let text = std::fs::read_to_string(dir().join(name)).ok()?;
+    let id = |k: &str| obj(0x1000 + n(k));
+    let mut rec = PassRecord::default();
+    let mut lib = None;
+    let mut samplers = std::collections::HashMap::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        match f[0] {
+            "library" => lib = Some(smelt_platform::translate::library_hash(&std::fs::read(f[1]).unwrap())),
+            "buffer" => {
+                let path = PathBuf::from(f[2]);
+                rec.buffers.insert(id(f[1]), RecBuffer::new(n(f[3]), move || std::fs::read(&path).ok()));
+            }
+            "texture" => {
+                rec.textures.insert(id(f[1]), RecTexture { texture_type: 2, pixel_format: n(f[2]), width: n(f[3]), height: n(f[4]),
+                    depth: 1, mipmap_level_count: 1, sample_count: 1, array_length: 1, usage: n(f[5]) });
+            }
+            "sampler" => {
+                samplers.insert(f[1].to_owned(), [n(f[2]), n(f[3]), n(f[4])]);
+            }
+            "pipeline" => {
+                let fnr = |name: &str, c: &str| Arc::new(RecFn { library_hash: lib, name: name.into(), constants: consts(c) });
+                let (lay, att) = f[6].split_once(';').unwrap();
+                let num = |s: &str| s.split(':').map(n).collect::<Vec<u64>>();
+                let (mut colors, mut blends) = (Vec::new(), Vec::new());
+                for c in f[7].split(',') {
+                    let x = num(c);
+                    if x[2] != 0 {
+                        blends.push((x[0], [x[3], x[4], x[5], x[6], x[7], x[8], x[9]]));
+                    }
+                    colors.push((x[0], x[1]));
+                }
+                rec.pipelines.insert(id(f[1]), Arc::new(RecPipeline {
+                    vertex: fnr(f[2], f[3]),
+                    fragment: Some(fnr(f[4], f[5])),
+                    colors,
+                    blends,
+                    vertex_layout: Some((lay.split(',').map(|l| { let x = num(l); (x[0], x[1]) }).collect(),
+                        att.split(',').map(|a| { let x = num(a); (x[0], x[1], x[2], x[3]) }).collect())),
+                    raster_sample_count: 1,
+                    depth_pixel_format: 0,
+                    stencil_pixel_format: 0,
+                }));
+            }
+            "pass" => {
+                for a in &f[3..] {
+                    let x: Vec<&str> = a.split(':').collect();
+                    rec.colors.push(RecAttachment { index: n(x[0]), texture: id(x[1]), load: n(x[2]), store: n(x[3]), clear: [0f64; 4].map(f64::to_bits) });
+                }
+            }
+            "op" => rec.cmds.push(match f[1] {
+                "pipeline" => RecCmd::Pipeline(Some(id(f[2]))),
+                "vb" => RecCmd::VertexBuffer { buffer: id(f[2]), offset: n(f[3]), index: n(f[4]) },
+                "fb" => RecCmd::FragmentBuffer { buffer: id(f[2]), offset: n(f[3]), index: n(f[4]) },
+                "tex" => RecCmd::FragmentTexture { texture: Some(id(f[2])), index: n(f[3]) },
+                "smp" => RecCmd::FragmentSampler { filters: Some(samplers[f[2]]), index: n(f[3]) },
+                "viewport" => RecCmd::Viewport(std::array::from_fn(|k| f[2 + k].parse::<f64>().unwrap().to_bits())),
+                "scissor" => RecCmd::Scissor([n(f[2]), n(f[3]), n(f[4]), n(f[5])]),
+                "drawidx" => RecCmd::DrawIndexed { primitive: n(f[2]), count: n(f[3]), index_type: n(f[4]), buffer: id(f[5]), offset: n(f[6]) },
+                other => panic!("op {other}"),
+            }),
+            other => panic!("fixture line {other}"),
+        }
+    }
+    Some((rec, lib.expect("a library line")))
+}
+
+/// Gap (a): the hook's record, through the bridge, plans exactly as core's decoder's list does.
+fn bridged_equals_decoded(name: &str) {
+    let Some((list, table)) = decode(name) else { return };
+    let (rec, lib) = record(name).unwrap();
+    let _ = lib;
+    let bridged = smelt_platform::bridge::command_list(&rec).unwrap_or_else(|r| panic!("bridge refused: {r:?}"));
+    // Object ids are each platform's own (PvrPlatform's nodes, the encoder's core ids): equal up to renaming.
+    assert_eq!(renamed(&format!("{:?}", bridged.cmds)), renamed(&format!("{:?}", list.cmds)), "the same commands");
+    let (b, d) = (plan_ios(&bridged, &table), plan_ios(&list, &table));
+    assert_eq!(b.is_ok(), d.is_ok());
+    assert_eq!(renamed(&format!("{b:?}")), renamed(&format!("{d:?}")));
+}
+
+/// `text` with each `ObjId(n)` named by its order of first appearance.
+fn renamed(text: &str) -> String {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("ObjId(") {
+        let (head, tail) = rest.split_at(i + 6);
+        let end = tail.find(')').unwrap();
+        let k = seen.iter().position(|s| s == &tail[..end]).unwrap_or_else(|| { seen.push(tail[..end].to_owned()); seen.len() - 1 });
+        out.push_str(head);
+        out.push_str(&format!("#{k}"));
+        rest = &tail[end..];
+    }
+    out + rest
+}
+
+#[test]
+fn the_bridged_record_plans_as_the_decoded_list() {
+    bridged_equals_decoded("ios-accept.ops");
+    bridged_equals_decoded("ios-refuse.ops");
 }
