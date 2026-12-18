@@ -36,6 +36,10 @@
 //            RESULT SKIP and exit 0 (clean, before vkCreateDevice)
 //   texfmt   also rg8 (capst): R8G8_UNORM, 2 bytes per texel (R, G), read back R,G,0,1
 //   wmask    colour write mask (default 0xf), on every attachment
+//   attbl    b0,b1,b2 (capmix): blend mode (0-7 as blend=) per colour attachment, on the blend pipeline (the last one;
+//            with draws=2 draw 1 stays opaque); the check then models attbl[readatt]. Needs natt>=2, no blend=
+//   attwm    m0,m1,m2 (capmix): colour write mask per attachment (every pipeline); the check models attwm[readatt]
+//   half     also readatt=k (capmix) when attachment k is rgba16f (natt>1, draws=1): k's clear is the usual 0,0,0x40/255,1
 //   natt     colour attachments 1-3 (location k); attfmts formats of attachments 1.. (comma list of rgba8 bgra8 rgba16f r32f,
 //            default rgba8); transient 1: attachments 1.. are TRANSIENT, lazily allocated if such memory exists (printed),
 //            storeOp DONT_CARE (memoryless in Metal terms)
@@ -129,6 +133,7 @@ static int NEWOPT = 0;
 static uint32_t MINF = 9, MAGF = 9, ADDRU = 9, ADDRV = 9, BORDER = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, UNNORM = 0, MIPMODE = 0, ANISO = 1;
 static float LODBIAS = 0, MAXLOD = 0; static char SWZ[5] = "";
 static uint32_t TEX2 = 0, T2W = 2, T2H = 2, T2COL = 0xff20c040u, UPROW = 0, WMASK = 0xf, NATT = 1, AFMT[4] = {0, 0, 0, 0}, TRANSIENT = 0;
+static int ATTBL[3] = {-1, -1, -1}, HAVE_ATTBL = 0; static uint32_t ATTWM[3] = {16, 16, 16};
 static uint32_t READATT = 0, INATT = 0, INATTK = 0, EXPECT1 = 0, HAVE_EXPECT1 = 0;
 static uint32_t HALF = 0, HAVE_FCOL = 0, HAVE_FCOL2 = 0, HAVE_FCLR = 0;
 static float FCOL[4], FCOL2[4], FCLR[4], FPRE[4]; static uint32_t HAVE_FPRE = 0;
@@ -291,6 +296,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "attfmts")) { char *t = e; for (uint32_t k = 1; k < 4 && t && *t; k++) { const char *nm[4] = {"rgba8", "bgra8", "rgba16f", "r32f"}; size_t l = strcspn(t, ",");
         uint32_t f = 9; for (uint32_t j = 0; j < 4; j++) if (strlen(nm[j]) == l && !strncmp(t, nm[j], l)) f = j; if (f == 9) { printf("bad attfmts\n"); return 2; } AFMT[k] = f; t = t[l] ? t + l + 1 : 0; } }
     else if (!strcmp(o, "fmt0")) { if (!strcmp(e, "rgba16f")) FMT0 = 2; else if (!strcmp(e, "r32f")) FMT0 = 3; else if (!strcmp(e, "a2r10")) FMT0 = 4; else if (!strcmp(e, "a2b10")) FMT0 = 5; else { printf("bad fmt0\n"); return 2; } }
+    else if (!strcmp(o, "attbl") || !strcmp(o, "attwm")) { char *t = e; int bl = o[3] == 'b'; for (int k = 0; k < 3; k++) { char *q; long x = strtol(t, &q, 0);
+        if (q == t || x < 0 || x > (bl ? 7 : 15)) { printf("bad %s\n", o); return 2; } if (bl) ATTBL[k] = (int)x; else ATTWM[k] = (uint32_t)x; if (*q != ',') break; t = q + 1; }
+      if (bl) HAVE_ATTBL = 1; }
     else if (!strcmp(o, "inattk2")) INATTK2 = v; else if (!strcmp(o, "nocheck")) NOCHECK = v;
     else if (!strcmp(o, "half")) HALF = v;
     else if (!strcmp(o, "expclr")) EXPCLR = v, HAVE_EXPCLR = 1; else if (!strcmp(o, "fmtq")) FMTQ = v; else if (!strcmp(o, "fmtchk")) FMTCHK = v;
@@ -305,7 +313,8 @@ int main(int argc, char **argv) {
     NEWOPT |= nw;
   }
   if (POS > 3 || W < 1 || W > 4096 || H < 1 || H > 4096 || TRIS < 1 || TRIS > 1000 || STORAGE > 1 || MUTABLE > 1 || HOST > 1) { printf("bad option value\n"); return 2; }
-  if (HALF && (FMT0 != 2 || NATT != 1 || READATT || NOCHECK || DRAWS > 2 || VRATE || CHECKTEX)) { printf("half=1 needs fmt0=rgba16f natt=1, no nocheck/tex/vrate, at most 2 draws\n"); return 2; }
+  if ((HALF && (READATT ? NATT < 2 || AFMT[READATT] != 2 || DRAWS != 1 : FMT0 != 2 || NATT != 1)) || (HALF && ( NOCHECK || DRAWS > 2 || VRATE || CHECKTEX))) { printf("half=1 needs fmt0=rgba16f natt=1, no nocheck/tex/vrate, at most 2 draws\n"); return 2; }
+  if (HAVE_ATTBL && (NATT < 2 || BLEND || PIPES > 1)) { printf("attbl needs natt>=2, no blend=/pipes=\n"); return 2; }
   if (HAVE_FPRE && (!HALF || !(LDM & 1) || NATT != 1 || CLEARONLY || DEPTH)) { printf("fpre needs half=1 ldmask=1 natt=1, no clear=1\n"); return 2; }
   if (HOST && !LINEAR) { printf("host=1 needs tiling=linear\n"); return 2; }
   if (!HAVE_SC) { SCW = W; SCH = H; } else { if (!SCW) SCW = W - SCX; if (!SCH) SCH = H - SCY; }
@@ -582,7 +591,7 @@ int main(int argc, char **argv) {
     .pColorBlendState = &cbs, .pDynamicState = DYNSC ? &dys : 0, .layout = pl, .renderPass = rp};
   // pi[0]: first draw (opaque when draws=2), pi[1]: the last draw (blend= applies). One pipeline unless draws=2 and blend.
   // pipes=N (2-3): pipeline k uses tri.frag.spv / tri_p1.frag.spv / tri_p2.frag.spv; draw d uses pipeline d % N.
-  VkPipeline pi[3]; const int npipe = PIPES > 1 ? (int)PIPES : DRAWS == 2 && BLEND ? 2 : 1;
+  VkPipeline pi[3]; const int npipe = PIPES > 1 ? (int)PIPES : DRAWS == 2 && (BLEND || HAVE_ATTBL) ? 2 : 1;
   VkShaderModule fmk[3] = {fm, fm, fm};
   for (uint32_t k = 1; k < PIPES; k++) {
     uint32_t *fk; size_t fkl; char nm[32]; snprintf(nm, sizeof nm, "tri_p%u.frag.spv", k);
@@ -607,9 +616,18 @@ int main(int argc, char **argv) {
     if (bl == 6) cba = (VkPipelineColorBlendAttachmentState){VK_TRUE, VK_BLEND_FACTOR_CONSTANT_COLOR, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR, VK_BLEND_OP_ADD,
       VK_BLEND_FACTOR_CONSTANT_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA, VK_BLEND_OP_ADD, 0xf};
     cba.colorWriteMask = WMASK; for (uint32_t j = 0; j < NATT; j++) cbav[j] = cba;
+    if (HAVE_ATTBL || ATTWM[0] != 16) for (uint32_t j = 0; j < NATT; j++) { // capmix: per-attachment blend / mask
+      VkPipelineColorBlendAttachmentState c = {.colorWriteMask = 0xf}; int b = k == npipe - 1 && ATTBL[j] > 0 ? ATTBL[j] : 0;
+      static const VkBlendFactor SF[8] = {0, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, 0, 0, 0, VK_BLEND_FACTOR_ZERO};
+      static const VkBlendFactor DF[8] = {0, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, 0, 0, 0, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA};
+      if (b && b != 1 && b != 2 && b != 3 && b != 7) { printf("attbl: only 1 2 3 7\n"); return 2; }
+      if (b) c = (VkPipelineColorBlendAttachmentState){VK_TRUE, SF[b], DF[b], VK_BLEND_OP_ADD, b == 1 ? VK_BLEND_FACTOR_ONE : SF[b], DF[b], VK_BLEND_OP_ADD, 0xf};
+      c.colorWriteMask = ATTWM[j] != 16 ? ATTWM[j] : WMASK; cbav[j] = c; }
     st[1].module = fmk[k]; CK(vkCreateGraphicsPipelines(d, 0, 1, &gpc, 0, &pi[k]));
   }
   if (npipe == 1) pi[1] = pi[0];
+  if (HAVE_ATTBL) BLEND = ATTBL[READATT] > 0 ? (uint32_t)ATTBL[READATT] : 0; // the check models the read attachment
+  if (ATTWM[READATT] != 16) WMASK = ATTWM[READATT];
 
   // Host-visible buffers: vertex positions (vb=1) and the readback.
   VkBuffer buf[2]; VkDeviceMemory bmem[2]; void *bp[2];
@@ -754,7 +772,7 @@ int main(int argc, char **argv) {
 
   if (HALF) { // RGBA16F colour 0: four halves per pixel, layered expectation in float, one rounding per draw result
     const uint16_t *hp = bp[1]; uint32_t ok = 0, bad = 0, skip = 0, inside = 0, worst = 0;
-    float cl[4]; for (int i = 0; i < 4; i++) cl[i] = HAVE_FPRE ? FPRE[i] : cv[0].color.float32[i]; // loaded contents or clear
+    float cl[4]; for (int i = 0; i < 4; i++) cl[i] = HAVE_FPRE ? FPRE[i] : cv[READATT].color.float32[i]; // loaded contents or clear
     for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
       float e[4]; for (int i = 0; i < 4; i++) e[i] = h2f(f2h(cl[i])); int edge = 0, cov = 0;
       int insc = x >= SCX && x < SCX + SCW && y >= SCY && y < SCY + SCH;

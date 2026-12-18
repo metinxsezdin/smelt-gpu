@@ -274,3 +274,10 @@ vcomp shared PDS data +0x70 -> +0x100 (VDM w4), pm4 background DOUT D sources ->
 synthesised (2x2, all ff2060a0, not in the dump); descriptor arrays trimmed to fit rawtex (40 records, <= 1 MiB).
 ptrcheck (SPM 0x80003b8000:0x4000), pageclass, host --dry (CLEANUP 0 errors) ok. Prediction pred.map (white 8..23 on
 ff400000) sha256 8218b355... Folder $PVRSP/vcown/v1 (README.txt: relocations, risks, run line `sh $PVRSP/vcown/v1/vcown.sh`).
+
+## capmix2 + capmix2c (2026-12-18, prepared, not run)
+32 vendor captures in two folders ($PVRSP/capmix was taken). capmix2 (27, captri19 + attbl=/attwm=/half readatt=k): 3-target
+blend c1 RGBA16F premul x3, c2 R32F One/One mask R x3; erase BGRA8 at 3 alphas; optimal BGRA8 texture 16/32/64 (0xec pages in
+.va.ta3d); 10-bit c0 in the 3-target pass x2; log mode c0 a2r10/a2b10/bgra8/rgba8 and single-attachment LOAD/CLEAR 32x32/64x48;
+c0 LOAD in the home 3-target layout (c2 not stored) va+log. capmix2c (5, new pvr/capcompg.c): group size 16/64/128, groups 3/7/64.
+Generator pvr/sh/gencapmix.py; README.txt in each folder has the one-line run; pred sha256 622d23b3... / b973c2d0...
