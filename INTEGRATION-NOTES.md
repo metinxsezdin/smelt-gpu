@@ -815,3 +815,30 @@ Wiring in hybrid.rs (replace mode only; shadow keeps today's behaviour):
   How far shadow goes now: bridge -> plan_ios -> vendor grab (scratch Vulkan draw + vcown::find). Then `NoGpuSide` refuses as class
   "shadow-planned" (plan + find OK). place/kick are our own GPU submits and need the user's yes; shadow never makes them. So
   "accepted" stays 0 in shadow by design, and "shadow-planned" counts the passes that passed plan and find. Lib aa303696.
+
+## 2026-12-18: shadow2 (second iOS-on shadow run, lib aa303696) findings and fixes
+- Perf: exec ~10-13 ms a pass was the declined passes' full path: bridge reads every bound buffer, then `plan_ios` runs
+  `translate` (copies each bound buffer per draw) and only then refuses the pipeline (c0 blend / vertex layout) or the
+  per-draw viewport/scissor. Offline bench (test `a_refused_pipeline_is_declined_before_any_buffer_is_read`, Mac
+  release, 23 draws over a 4 MB vertex buffer): old path 12.3 ms, new `hybrid::Precheck` 0.2 us (cached pipeline).
+  `Precheck` runs in the record bridge before any buffer is read: MSAA ("samples"), c0 load/store (LoadAction, Target:
+  load != clear), and per draw its pipeline's own verdict (no fragment, c0 blend not premultiplied over, not one vertex
+  layout; cached by pipeline id + descriptor) and viewport/scissor, under the plan's own classes ("Shader v+f").
+  The budget was checked before the work already, but one pass's 10+ ms cannot be cut by it.
+- "samples=N" in smelt-chain lines is the number of SAMPLED textures (PassInfo.samples), not MSAA. The atts=3 samples=2
+  passes are the iOS 3-target layout sampling 2 textures. The new "samples" class is real MSAA (colour texture
+  sample_count > 1 or pipeline raster_sample_count > 1); none is known in shadow2.
+- Shader refusal cause was missing because the summary prints classes only and the table dump never came back.
+  Now each class's first cause is printed once ("smelt-hybrid: refusal <class>: <cause>"). refusals.tsv was empty:
+  SMELT_HYBRID_DUMP=smelt-dump is relative to gpu-host's working directory, while collect.sh touched/read
+  files/gpu/smelt-dump; gpu-host now logs the absolute trigger path at start and writes `<path>.out` at every summary.
+  Fix collect.sh/install.sh to that logged path after the next run (not guessed here).
+- Single-pass chain candidates (477 of 566 chains in 794 lines; none reached the vendor grab, so none is find-accepted):
+  1. displayPresentVertex+displayPresentFragment, fmt70, 1 att, 1 sampled texture: 289 chains (247 bridge-command:value,
+     42 budget). Missing: the value command the bridge refuses (cause printed next run), then plan/find.
+  2. downsample_blur_vert_lph+variable_blur_clamp_downsample_frag_lph, fmt80, 2 atts: 38 (27 budget, 11 shape-attachments).
+     Missing: a 2-attachment layout (only c0 alone or 3 are taken).
+  3. fixed_vert_lph_spc+fixed_frag_lph_cph, fmt80, 2 atts: 34 (23 budget, 11 shape-attachments); same pipeline in 3-att
+     passes is refused as Shader (cause printed next run). Missing: 2-att layout and that Shader cause.
+  Only #1 meets "1 att"; it is the next target.
+- Lib rebuilt (sha256 ab5f68a3..., previous in shadow1/backup-lib/libreims_vgpu.so.shadow2-aa303696).

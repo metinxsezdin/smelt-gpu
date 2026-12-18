@@ -902,7 +902,7 @@ impl IosTable {
 }
 
 /// Premultiplied over on c0: (one, oneMinusSourceAlpha, add) for RGB and alpha, all channels (census.py PREMUL).
-const PREMUL_OVER: crate::objects::Blend = [1, 5, 0, 1, 5, 0, 15];
+pub(crate) const PREMUL_OVER: crate::objects::Blend = [1, 5, 0, 1, 5, 0, 15];
 /// The iOS 3-target layout around c0 (IOS-SHADER-NEEDS 2026-12-18; smelt-cmd `passes::ios_attachments`):
 /// c1 RGBA16Float, c2 R32Float, neither loaded nor stored.
 const IOS_MORE: [(u64, u64); 2] = [(1, 115), (2, 55)];

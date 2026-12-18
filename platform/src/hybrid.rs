@@ -43,7 +43,8 @@ pub type Bridge = Box<dyn FnMut(&PassView) -> Result<CommandList, crate::bridge:
 /// plan refuses anyway.
 pub fn record_bridge() -> Bridge {
     use crate::bridge::Refusal;
-    Box::new(|pass: &PassView| {
+    let mut early = Precheck::default();
+    Box::new(move |pass: &PassView| {
         let no = |class: &str, detail: String| Refusal { class: class.into(), detail };
         let rec = pass.record.as_ref().ok_or_else(|| no("bridge-no-record", "offered without a record".into()))?;
         if !matches!(pass.format, 70 | 80) {
@@ -52,8 +53,90 @@ pub fn record_bridge() -> Bridge {
         if !matches!(rec.colors.len(), 1 | 3) {
             return Err(no("shape-attachments", format!("{} colour attachments", rec.colors.len())));
         }
+        early.check(rec)?;
         crate::bridge::command_list(rec)
     })
+}
+
+/// The plan's refusals that the record alone decides, before any buffer is read or translated (shadow2: the
+/// translate of a pass whose pipeline the plan refuses cost ~10 ms a pass). Same classes as `plan_ios` /
+/// `ios_buildable`, plus "samples" (MSAA). A pipeline's own verdict (fragment, c0 blend, vertex layout) is
+/// cached by its id, so a refused pipeline is declined in microseconds the next time.
+#[derive(Default)]
+pub struct Precheck {
+    pipes: std::collections::HashMap<u64, (Arc<reims_vgpu_vulkan::offload::RecPipeline>, Option<String>)>,
+}
+
+impl Precheck {
+    /// The class and detail of the first refusal the record decides, or `Ok` (the full path decides).
+    pub fn check(&mut self, rec: &reims_vgpu_vulkan::offload::PassRecord) -> Result<(), crate::bridge::Refusal> {
+        use reims_vgpu_vulkan::offload::RecCmd;
+        let no = |class: String, detail: String| crate::bridge::Refusal { class, detail };
+        // MSAA: a multisampled colour target or pipeline (no MSAA resolve in the iOS pass yet).
+        if let Some(t) = rec.colors.iter().filter_map(|c| rec.textures.get(&c.texture)).find(|t| t.sample_count > 1) {
+            return Err(no("samples".into(), format!("colour target of {} samples (MSAA not supported)", t.sample_count)));
+        }
+        if let Some(p) = rec.pipelines.values().find(|p| p.raster_sample_count > 1) {
+            return Err(no("samples".into(), format!("pipeline of {} raster samples (MSAA not supported)", p.raster_sample_count)));
+        }
+        let Some(c0) = rec.colors.iter().find(|c| c.index == 0) else { return Ok(()) };
+        if !matches!(c0.load, 1 | 2) || c0.store != 1 {
+            return Err(no("LoadAction".into(), format!("c0 load {} store {}", c0.load, c0.store)));
+        }
+        if c0.load != 2 {
+            return Err(no("Target".into(), format!("c0 load action {} (only clear is measured for the iOS pass)", c0.load)));
+        }
+        let (w, h) = rec.textures.get(&c0.texture).map_or((0, 0), |t| (t.width, t.height));
+        let full = [0.0, 0.0, w as f64, h as f64, 0.0, 1.0];
+        let (mut pipe, mut viewport, mut scissor) = (None, None, None);
+        for (i, c) in rec.cmds.iter().filter(|c| !matches!(c, RecCmd::Other(_))).enumerate() {
+            match c {
+                RecCmd::Pipeline(p) => pipe = *p,
+                RecCmd::Viewport(v) => viewport = Some(v.map(f64::from_bits)),
+                RecCmd::Scissor(r) => scissor = Some(*r),
+                RecCmd::Draw { .. } | RecCmd::DrawIndexed { .. } | RecCmd::DrawInstanced { .. } | RecCmd::DrawIndexedInstanced { .. } => {
+                    let Some(p) = pipe.and_then(|id| rec.pipelines.get(&id).map(|p| (id, p))) else { continue };
+                    let names = format!("{}+{}", p.1.vertex.name, p.1.fragment.as_ref().map_or("-", |f| f.name.as_str()));
+                    let shader = |why: String| no(format!("Shader {names}"), format!("command {i}: {why}"));
+                    if let Some(why) = self.pipeline(p.0, p.1) {
+                        return Err(shader(why));
+                    }
+                    let v = viewport.unwrap_or(full);
+                    if v != full {
+                        return Err(shader(format!("viewport {v:?} (not the whole {w}x{h} target)")));
+                    }
+                    let r = scissor.unwrap_or([0, 0, w, h]);
+                    if r[2] == 0 || r[3] == 0 || r[0] + r[2] > w || r[1] + r[3] > h {
+                        return Err(shader(format!("scissor {r:?} outside the {w}x{h} target")));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// A pipeline's own refusal (cached by id while the same descriptor is recorded under it).
+    fn pipeline(&mut self, id: u64, p: &Arc<reims_vgpu_vulkan::offload::RecPipeline>) -> Option<String> {
+        if let Some((q, v)) = self.pipes.get(&id)
+            && (Arc::ptr_eq(q, p) || **q == **p)
+        {
+            return v.clone();
+        }
+        let names = format!("{} + {}", p.vertex.name, p.fragment.as_ref().map_or("(none)", |f| f.name.as_str()));
+        let blend = p.blends.iter().find(|b| b.0 == 0).map(|b| b.1);
+        let v = if p.fragment.is_none() {
+            Some(format!("pipeline {names}: no fragment function (not in the iOS table)"))
+        } else if blend != Some(pvrexec::PREMUL_OVER) {
+            Some(format!("pipeline {names}: c0 blend {blend:?} is not premultiplied over"))
+        } else if !p.vertex_layout.as_ref().is_some_and(|l| l.0.len() == 1 && l.0[0].1 > 0) {
+            Some(format!("pipeline {names}: not one vertex buffer layout ({:?})", p.vertex_layout.as_ref().map(|l| &l.0)))
+        } else {
+            None
+        };
+        self.pipes.insert(id, (Arc::clone(p), v.clone()));
+        v
+    }
 }
 
 /// Per refusal class: passes, their draws, and the first detail seen.
@@ -85,7 +168,12 @@ impl Refusals {
     /// From `SMELT_HYBRID_SUMMARY_S` and `SMELT_HYBRID_DUMP` (module doc).
     pub fn from_env() -> Refusals {
         let s = std::env::var("SMELT_HYBRID_SUMMARY_S").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
-        Refusals::new(Duration::from_secs(s), std::env::var_os("SMELT_HYBRID_DUMP").map(PathBuf::from))
+        // A relative path is the process's working directory's: logged absolute, as the collector must read it there.
+        let dump = std::env::var_os("SMELT_HYBRID_DUMP").map(PathBuf::from).map(|p| std::env::current_dir().map_or(p.clone(), |d| d.join(&p)));
+        if let Some(p) = &dump {
+            eprintln!("smelt-hybrid: refusal dump trigger {} (table at {}.out)", p.display(), p.display());
+        }
+        Refusals::new(Duration::from_secs(s), dump)
     }
 
     pub fn new(every: Duration, dump: Option<PathBuf>) -> Refusals {
@@ -100,14 +188,20 @@ impl Refusals {
         t.draws += draws;
         if t.example.is_empty() {
             t.example = short(detail);
+            // The cause of each class once (shadow2: the summary named "Shader ..." 310 times with no cause).
+            if class != "accepted" {
+                eprintln!("smelt-hybrid: refusal {class}: {}", t.example);
+            }
         }
-        if self.last.elapsed() >= self.every {
+        let summary = self.last.elapsed() >= self.every;
+        if summary {
             self.last = Instant::now();
             // stderr, as the load line (count2: log lines missed gpu-host.log); every SMELT_HYBRID_SUMMARY_S.
             eprintln!("smelt-hybrid: refusals: {}", self.summary());
         }
+        // The table is also written at every summary (shadow2: refusals.tsv came back empty), and on demand.
         if let Some(p) = &self.dump
-            && p.exists()
+            && (summary || p.exists())
         {
             let mut out = p.clone().into_os_string();
             out.push(".out");
@@ -958,6 +1052,56 @@ mod tests {
         assert_eq!(*got.lock().unwrap(), [(2, Some(1))]);
         let s = refusals.lock().unwrap().summary();
         assert!(s.starts_with("unseen 1, bridge ") && s.ends_with(", x 1/0"), "{s}");
+    }
+
+    /// A pass the shadow runs saw: c0 BGRA8, 23 indexed draws of one pipeline over a 4 MB vertex buffer.
+    fn heavy(blend: [u64; 7], samples: u64) -> reims_vgpu_vulkan::offload::PassRecord {
+        use reims_vgpu_vulkan::offload::{PassRecord, RecAttachment, RecBuffer, RecCmd, RecFn, RecPipeline, RecTexture};
+        let mut rec = PassRecord::default();
+        rec.colors.push(RecAttachment { index: 0, texture: 1, load: 2, store: 1, clear: [0; 4] });
+        let tex = RecTexture { texture_type: 2, pixel_format: 80, width: 1080, height: 2400, depth: 1, mipmap_level_count: 1, sample_count: samples, array_length: 1, usage: 4 };
+        rec.textures.insert(1, tex);
+        let f = |n: &str| Arc::new(RecFn { library_hash: Some([7; 32]), name: n.into(), constants: vec![] });
+        rec.pipelines.insert(9, Arc::new(RecPipeline {
+            vertex: f("v"), fragment: Some(f("f")), colors: vec![(0, 80)], blends: vec![(0, blend)],
+            vertex_layout: Some((vec![(0, 16)], vec![(0, 30, 0, 0)])), raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0,
+        }));
+        let vb = vec![0u8; 4 << 20];
+        rec.buffers.insert(5, RecBuffer::new(vb.len() as u64, move || Some(vb.clone())));
+        let ib: Vec<u8> = (0..30u16).flat_map(|i| (i % 3).to_le_bytes()).collect();
+        rec.buffers.insert(6, RecBuffer::new(ib.len() as u64, move || Some(ib.clone())));
+        rec.cmds.push(RecCmd::Pipeline(Some(9)));
+        for _ in 0..23 {
+            rec.cmds.push(RecCmd::VertexBuffer { buffer: 5, offset: 0, index: 0 });
+            rec.cmds.push(RecCmd::DrawIndexed { primitive: 3, count: 30, index_type: 0, buffer: 6, offset: 0 });
+        }
+        rec
+    }
+
+    #[test]
+    fn a_refused_pipeline_is_declined_before_any_buffer_is_read() {
+        let off = [1, 1, 0, 1, 1, 0, 15];
+        let rec = heavy(off, 1);
+        // The old path: bridge reads every buffer, plan_ios translates and refuses the blend.
+        let t = Instant::now();
+        let list = crate::bridge::command_list(&rec).unwrap();
+        let e = pvrexec::plan_ios(&list, &IosTable::open()).unwrap_err();
+        let old = t.elapsed();
+        assert!(matches!(e, ExecError::Shader { .. }), "{e:?}");
+        let mut pre = Precheck::default();
+        let r = pre.check(&rec).unwrap_err();
+        assert_eq!(r.class, "Shader v+f");
+        assert!(r.detail.contains("not premultiplied over"), "{}", r.detail);
+        let t = Instant::now();
+        for _ in 0..1000 {
+            assert!(pre.check(&rec).is_err());
+        }
+        let new = t.elapsed() / 1000;
+        eprintln!("bench: declined pass old {old:?}, precheck (cached) {new:?}");
+        assert!(new < Duration::from_micros(200), "{new:?}");
+        // Premultiplied over goes on to the full path; MSAA is its own class.
+        assert!(pre.check(&heavy([1, 5, 0, 1, 5, 0, 15], 1)).is_ok());
+        assert_eq!(Precheck::default().check(&heavy([1, 5, 0, 1, 5, 0, 15], 4)).unwrap_err().class, "samples");
     }
 
     #[test]

@@ -359,3 +359,4 @@ iOS off. No hang, no reboot; PHONE-STOP restored. Outputs $PVRSP/capfbc2/out. De
 20/20 ran (sp_base + one sampler setting each; pvr/tools/gencapsamp.py). iOS off. Picture check FAIL expected: the default
 check wants the untextured colour 0xff0000ff, got the texture 0xff4e5030 (same 112 words in all 20). No hang, no reboot;
 PHONE-STOP restored. Outputs $PVRSP/capsamp1/out. Decoded in SOLVER-NOTES "capsamp1".
+- shadow2 2026-12-18 05:17-05:21: iOS on, shadow mode (lib aa303696, fb8d05d), 0 shadow-planned, UI slow per user (exec ~10-13 ms/pass, present gaps 1-2 s), no gpu-host crash; rolled back, sha 5eb6f4ad OK. Findings/fixes: INTEGRATION-NOTES "shadow2".
