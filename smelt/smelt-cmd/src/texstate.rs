@@ -63,7 +63,7 @@ pub fn sampled_image(w: u32, h: u32, va: u64, f: Format, swz: &str, pitch: Optio
     let w0 = ((w - 1) & 31) << 27 | code << 15 | swizzle(f, swz)? << 3 | if pitch.is_some() { 4 } else { 1 };
     let w1 = (w - 1) >> 5 | (h - 1) << 10;
     let stride = match pitch {
-        None if f != Format::Astc4x4 && w >= 8 && h >= 8 => return Err("optimal image of 8x8 or more: VA in 0xec table entry 1 (+8 0x10000000, entry word 0 = VA >> 8 | 1), but table word 1 bit 31 / +0xc bit 15 are confounded with target size and the texel layout was never dumped (capmix2 c_tex_*, capst b_*)".into()),
+        None if f != Format::Astc4x4 && w >= 8 && h >= 8 => return Err("optimal image of 8x8 or more: the vendor stores it FBC-compressed (0xec table entry 1, header bytes + compressed 8x8 blocks, capmix3 t_*); descriptors in optimal_fbc_image, but the compression is not decoded so texels cannot be uploaded".into()),
         None => 0,
         Some(p) => {
             let bpp = f.bpp().ok_or("linear compressed image not captured")?;
@@ -72,6 +72,23 @@ pub fn sampled_image(w: u32, h: u32, va: u64, f: Format, swz: &str, pitch: Optio
         }
     };
     Ok([w0, w1, va as u32, 0x4000_0000 | stride | (va >> 32) as u32 & 0xff, w4, 0, 0, w7])
+}
+
+/// Descriptors of an optimal (FBC-compressed) image as the vendor builds them: the 8-word image entry and the
+/// 4-word FBCDC state-table entry 1 (heap 0xec00000000, 16 bytes per entry; entry +8 = 0x10000000 names entry 1, the
+/// only texture slot captured; the target takes entry 0). Table word 0 = VA >> 8 | 1, word 1 0x0a000c00 | bit 31; entry +0xc 0x40002000 | bit 15.
+/// Bit 31 / bit 15 = the texture is larger than 8x8, independent of the target size [meas capmix3 t_8in8, t_8in16,
+/// t_16in8/16/32, t_32in16/32, t_16in32_dl: textures 8/16/32 into targets 8/16/32; device-local vs host-visible
+/// memory gives the same words; +0x1c 0x20000 in all 8, linear BGRA8 has 0]. BGRA8 square 8/16/32 only (measured). The texel memory must hold the vendor's
+/// compressed form (a header byte per 8x8 block below VA + 0x100, then the compressed blocks), which is NOT decoded:
+/// no upload exists for it (TEXTURE-NOTES 2026-12-18).
+pub fn optimal_fbc_image(w: u32, h: u32, va: u64, f: Format, swz: &str) -> Result<([u32; 8], [u32; 4]), String> {
+    if f != Format::Bgra8 || w != h || ![8, 16, 32].contains(&w) { return Err(format!("optimal {f:?} {w}x{h}: captured BGRA8 8/16/32 square only")); }
+    if va & 0xff != 0 || va >> 40 != 0 { return Err(format!("image va {va:#x}")); }
+    let l = sampled_image(w, h, 0, f, swz, Some(w * 4))?;
+    let big = (w > 8) as u32;
+    Ok(([l[0] & !7 | 1, l[1], 0x1000_0000, 0x4000_2000 | big << 15, l[4], 0, 0, 0x0002_0000],
+        [(va >> 8) as u32 | 1, 0x0a00_0c00 | big << 31, 0, 0]))
 }
 
 /// Sampler description, Vulkan codes (filter 0 nearest 1 linear; address 0 repeat 1 mirror 2 clamp edge 3 border).

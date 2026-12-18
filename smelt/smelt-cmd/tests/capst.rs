@@ -397,3 +397,50 @@ fn capmix2_erase_built() {
     }
     if seen == 0 { eprintln!("skipped: no erase captures"); }
 }
+
+/// capmix3 (2026-12-18): optimal BGRA8 textures 8/16/32 into targets 8/16/32 — image entry and FBCDC table entry 1
+/// word for word; the texel page is compressed (header bytes then blocks), not the linear pattern.
+#[test]
+fn capmix3_optimal_textures() {
+    use smelt_cmd::texstate::{optimal_fbc_image, Format};
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    for (n, tw) in [("t_8in8", 8), ("t_8in16", 8), ("t_16in8", 16), ("t_16in16", 16), ("t_16in32", 16), ("t_16in32_dl", 16),
+                    ("t_32in16", 32), ("t_32in32", 32)] {
+        let Some(m) = load(&format!("{sp}/capmix3/out/{n}.va.ta3d")) else { continue };
+        seen += 1;
+        let tab = rd(&m, 0xec_0000_0010, 4);
+        let va = ((tab[0] & !1) as u64) << 8;
+        let (e, t) = optimal_fbc_image(tw, tw, va, Format::Bgra8, "rgba").unwrap();
+        assert_eq!(image_entry(&m), e.to_vec(), "{n} image entry");
+        assert_eq!(tab, t.to_vec(), "{n} table entry 1");
+        // target entry 0 bit 31 follows the target size, not the texture
+        let rn: u32 = n.trim_end_matches("_dl").rsplit("in").next().unwrap().parse().unwrap();
+        assert_eq!(rd(&m, 0xec_0000_0004, 1)[0] >> 31, (rn > 8) as u32, "{n} target bit");
+        if n.ends_with("_dl") { continue } // device-local texels not dumped
+        let p = rd(&m, va + 0x100, 1)[0]; // first compressed block, never texel (0,0) = 0xff000000
+        assert_ne!(p, 0xff00_0000, "{n}: texels stored plain");
+    }
+    if seen == 0 { eprintln!("skipped: no capmix3 captures under {sp}"); }
+}
+
+/// capmix3 s1/s2/s3 + capmix2 s_a2*_3t: end-of-tile program with a 10-bit c0, word for word.
+#[test]
+fn capmix3_ten_bit_store() {
+    use smelt_cmd::passes::*;
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    for (p, f) in [("capmix3/out/s1_a2r10", 0), ("capmix3/out/s1_a2b10", 1), ("capmix3/out/s2_a2r10", 0), ("capmix3/out/s2_a2b10", 1),
+                   ("capmix3/out/s3_a2r10_64x48", 0), ("capmix3/out/s3_a2b10_64x48", 1), ("capmix2/out/s_a2r10_3t", 0), ("capmix2/out/s_a2b10_3t", 1)] {
+        let Some(m) = load(&format!("{sp}/{p}.va.ta3d")) else { continue };
+        seen += 1;
+        let a = |format| Attachment { format, load: LoadOp::Clear, store: true, memoryless: false, clear: [0, 0] };
+        let n = p.as_bytes()[p.rfind('/').unwrap() + 2]; // '1' '2' '3' or '_' (3 targets)
+        let mut atts = vec![a([AttFormat::A2r10g10b10, AttFormat::A2b10g10r10][f])];
+        if n != b'1' { atts.push(a(AttFormat::Rgba16f)); }
+        if n == b'3' || n == b'_' { atts.push(a(AttFormat::R32f)); }
+        let b = eot_program(&atts, None).unwrap();
+        assert_eq!(rd(&m, 0xe0_0024_a000, b.words.len()), b.words, "{p}");
+    }
+    if seen == 0 { eprintln!("skipped: no 10-bit store captures under {sp}"); }
+}

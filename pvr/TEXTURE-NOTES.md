@@ -738,3 +738,7 @@ TA fences are ~1 ms now (14 us in o1/o2): within the limits, cause not known [op
   (expected word per pixel) and a 0x1000-byte target when a buffer follows it. ptrcheck ok; dry loads clean.
 - Bilinear (t3, prepared only): pixel centres fall on 1/8-texel steps, so exact weights; tolerance 1 = rounding of the
   result only (the hardware's filter precision is not measured).
+
+## 2026-12-18 optimal textures are FBC-compressed (capmix3, offline)
+See DRAWS-NOTES "capmix3 decode": descriptors decoded (`texstate::optimal_fbc_image`), texel memory compressed
+(header byte per 8x8 block, then blocks), compression not decoded; upload refused.

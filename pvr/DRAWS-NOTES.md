@@ -347,3 +347,19 @@ different word, captures decide.
   fragment programs and clear DMA counts change too. One store-code value from 2 equal captures, layout with a 2-word
   c0 seen once: passes::AttFormat stays without 10-bit. Settles it: 10-bit c0 store in a 1-target and a 2-target pass
   (offsets 0/2) plus this 3-target one at a second size.
+
+## capmix3 decode (2026-12-18, offline; 14/14 runs)
+- **Optimal textures (6)**: separated. FBCDC table (0xec00000000, 16 bytes/entry) entry 1 word 1 bit 31 and image
+  entry +0xc bit 15 = texture larger than 8x8 (8: off; 16, 32: on), whatever the target (t_16in8 on, t_8in16 off);
+  the target's entry 0 bit 31 follows the target size. Image +0x1c = 0x20000 (linear: 0). t_16in32_dl (device-local)
+  = same words as host-visible. `texstate::optimal_fbc_image` (BGRA8 square 8/16/32), test capst.rs
+  `capmix3_optimal_textures` (8 captures word for word). **The texels are compressed**: the page holds one header byte
+  per 8x8 block just below VA+0x100 (8x8 `92`, 16x16 4x`4a`, 32x32 16x`4b`), then ~0x2c-byte blocks (32x32: 4 blocks per
+  0x400); the linear pattern sits only in the vendor's staging page, so the vendor compresses with a GPU copy. No twiddle
+  order is visible; the compression is not decoded, so no upload: `sampled_image` keeps refusing optimal >= 8x8 with
+  that reason. Next: our own transfer into an FBC destination (let the GPU compress), or an uncompressed optimal mode.
+- **10-bit c0 store (3b)**: decoded. c0 group B 0x2480 (format code), C 0x80004420, D without the one-word bit: 2 tile
+  words; the `0000025c 83800000` words are the plain store-list wrapper (>1 stored attachment), c1/c2 offsets follow
+  from 2 words. passes::AttFormat::A2r10g10b10/A2b10g10r10 (c0 only, else refused); `eot_program` equals the captured
+  program word for word in 8 captures (1/2/3 targets, 32x32 + 64x48, both formats: capst.rs `capmix3_ten_bit_store`).
+  Clear words stay Input (2 per pixel); 10-bit clear packing and blends beyond plain are not decoded.

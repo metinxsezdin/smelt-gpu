@@ -21,19 +21,26 @@ pub enum AttFormat {
     Bgra8,
     Rgba16f,
     R32f,
+    /// A2R10G10B10 / A2B10G10R10 as c0 only: 2 tile words (8-byte SPM pixel), store code 0x2480 [meas capmix2
+    /// s_a2*_3t, capmix3 s1/s2/s3_*: the same c0 store group in 1-, 2- and 3-target passes at 32x32 and 64x48].
+    A2r10g10b10,
+    A2b10g10r10,
 }
 
 impl AttFormat {
     /// 32-bit words per pixel in the tile [meas: clear DMA counts].
     pub fn words(self) -> u32 {
-        if self == AttFormat::Rgba16f { 2 } else { 1 }
+        if matches!(self, AttFormat::Rgba16f | AttFormat::A2r10g10b10 | AttFormat::A2b10g10r10) { 2 } else { 1 }
     }
+    /// A2R10G10B10 or A2B10G10R10.
+    pub fn ten_bit(self) -> bool { matches!(self, AttFormat::A2r10g10b10 | AttFormat::A2b10g10r10) }
     /// Format code in the store group's word B (high half at offset 0) [fit cap10/cap14].
     fn store_code(self) -> u32 {
         match self {
             AttFormat::Rgba8 | AttFormat::Bgra8 => 0x0080,
             AttFormat::Rgba16f => 0x0400,
             AttFormat::R32f => 0x6420,
+            AttFormat::A2r10g10b10 | AttFormat::A2b10g10r10 => 0x2480,
         }
     }
 }
@@ -161,6 +168,9 @@ pub fn eot_program_t(atts: &[Attachment], wide: Option<&[u32]>, linear: bool) ->
         }
     }
     let st: Vec<usize> = (0..atts.len()).filter(|&i| atts[i].stored()).collect();
+    if atts.iter().skip(1).any(|a| a.format.ten_bit()) {
+        return Err(refuse("10-bit attachment other than c0 (captured as c0 only: capmix2 s_a2*_3t, capmix3 s*)"));
+    }
     if st.is_empty() {
         return Err(refuse("no stored attachment (end-of-tile without stores not measured)"));
     }
