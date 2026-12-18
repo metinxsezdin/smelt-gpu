@@ -215,9 +215,13 @@ pub fn d3(d: &Desc) -> Block {
         q |= 1 << 3;
     }
     // RGBA16F: no command capture (w03_h1 is a memory dump); kept as RGBA8 [guess].
-    // 10-bit targets: no command capture either (capfmt has va dumps only); the bit follows the channel order as
-    // RGBA8 / BGRA8 do everywhere it was measured (A2R10G10B10 as BGRA8) [guess].
-    q |= if matches!(t.format, Format::Bgra8 | Format::A2r10g10b10) { 1 << 11 } else { 1 << 17 };
+    // 10-bit targets: no command capture (capfmt has va dumps only), so no format bit is set; Desc::check refuses
+    // the build unless `force` (comparisons only) until a log-mode capture measures it.
+    match t.format {
+        Format::Bgra8 => q |= 1 << 11,
+        Format::A2b10g10r10 | Format::A2r10g10b10 => {}
+        _ => q |= 1 << 17,
+    }
     b.set(0xf8, q as u32, Partial, "clog2 W, clog2 H, twiddled, format, FBC bits over UNKNOWN_3D_0F8_LOW");
     b.set(0xfc, (q >> 32) as u32, Measured, "bit 0: clog2(H) bit 3");
     b.set(0x100, h16 - 1, Measured, "H16-1");

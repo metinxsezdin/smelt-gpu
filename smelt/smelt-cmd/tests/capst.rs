@@ -150,7 +150,9 @@ fn capfmt_targets_built() {
     use smelt_cmd::{build, Desc, Format, Target, Tiling};
     let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
     let diffs = |m: &[(u64, Vec<u8>)], f: Format| -> Vec<String> {
-        let d = Desc::new(Target { width: 32, height: 32, tiling: Tiling::Optimal, format: f });
+        let mut d = Desc::new(Target { width: 32, height: 32, tiling: Tiling::Optimal, format: f });
+        assert_eq!(build(&d, &[0; 0xf8 / 4], 0).is_err(), f != Format::Rgba8, "10-bit refused at the 3D word");
+        d.force = true;
         let b = build(&d, &[0; 0xf8 / 4], 0).expect("build");
         let mapped = |a: u64, n: usize| m.iter().any(|(va, x)| *va <= a && a + 4 * n as u64 <= va + x.len() as u64);
         let mut v = Vec::new();
@@ -188,4 +190,51 @@ fn capfmt_targets_built() {
         assert!(Desc::new(t).check().is_err(), "{t:?}");
     }
     if seen == 0 { eprintln!("skipped: no capfmt captures under {sp}"); }
+}
+
+/// Single-attachment c0 LOAD (passes::build_load) against capst c_ld_* at 32x32, 64x48, 780x1740 word for word: the
+/// reload program is read from each capture (vendor code, the same bytes in all three), every other built word must
+/// differ from the load dump exactly where the clear build differs from the clear dump (the job's own words).
+#[test]
+fn capst_c0_load_built() {
+    use smelt_cmd::{build, Desc, Format, Target, Tiling};
+    use smelt_cmd::passes::{build_load, RELOAD_PROG_WORDS};
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let diffs = |m: &[(u64, Vec<u8>)], b: &smelt_cmd::Built| -> (Vec<String>, usize) {
+        let mapped = |a: u64, n: usize| m.iter().any(|(va, x)| *va <= a && a + 4 * n as u64 <= va + x.len() as u64);
+        let (mut v, mut words) = (Vec::new(), 0);
+        for p in &b.mem {
+            let n = p.block.words.len();
+            if !mapped(p.va, n) { continue; }
+            words += n;
+            for (i, (g, w)) in rd(m, p.va, n).iter().zip(&p.block.words).enumerate() {
+                if g != w { v.push(format!("{} {:#x} +{:#x}", p.block.name, p.va, 4 * i)); }
+            }
+        }
+        (v, words)
+    };
+    let mut prog: Option<Vec<u32>> = None;
+    let mut seen = 0;
+    for (w, h) in [(32, 32), (64, 48), (780, 1740)] {
+        let (Some(ld), Some(cl)) = (load(&format!("{sp}/capst/out.run1/c_ld_{w}x{h}.va.ta3d")), load(&format!("{sp}/capst/out.run1/c_clr_{w}x{h}.va.ta3d"))) else { continue };
+        seen += 1;
+        let p = rd(&ld, smelt_cmd::fixed::U_BG, RELOAD_PROG_WORDS);
+        if let Some(q) = &prog { assert_eq!(&p, q, "{w}x{h}: reload program not the same bytes"); }
+        prog = Some(p.clone());
+        let mut d = Desc::new(Target { width: w, height: h, tiling: Tiling::Optimal, format: Format::Rgba8 });
+        d.clear = rd(&cl, d.layout.consts + 0x1c0, 1)[0];
+        let geom = [0; 0xf8 / 4];
+        let bl = build_load(&d, &geom, 0, &p).expect("build_load");
+        let bc = build(&d, &geom, 0).expect("build");
+        let ((dl, nl), (dc, _)) = (diffs(&ld, &bl), diffs(&cl, &bc));
+        assert!(nl >= 100, "{w}x{h}: {nl} words checked");
+        eprintln!("{w}x{h}: {nl} words, {} job-own diffs", dl.len());
+        assert_eq!(dl, dc, "{w}x{h}: load build differs from c_ld elsewhere than the clear build from c_clr");
+        // the load words themselves
+        assert_eq!(rd(&ld, d.layout.consts + 0x1c0, 1)[0], 0x0400_1100);
+        assert_eq!(rd(&ld, d.layout.target_state + 0x40, 10), rd(&ld, d.layout.target_state, 10), "{w}x{h}");
+        assert!(dl.iter().all(|s| !s.starts_with("second target") && !s.starts_with("reload")), "{w}x{h}: {dl:?}");
+    }
+    assert!(build_load(&Desc::new(Target { width: 32, height: 32, tiling: Tiling::Optimal, format: Format::Rgba8 }), &[0; 0xf8 / 4], 0, &[0; 5]).is_err());
+    if seen == 0 { eprintln!("skipped: no capst c_ld captures under {sp}"); }
 }

@@ -459,6 +459,9 @@ impl Desc {
         if self.target.format.target10().is_some() && ((w, h) != (32, 32) || !self.target.fbc()) {
             return Err(Error::Unmeasured(format!("10-bit target {w}x{h} {:?}: captured at 32x32 optimal only (capfmt)", self.target.tiling)));
         }
+        if self.target.format.target10().is_some() && !self.force {
+            return Err(Error::Unmeasured("10-bit target: 3D command +0xf8 format bit not captured (capfmt has va dumps only; needs a log-mode capture)".into()));
+        }
         if !self.force {
             let (tx, ty) = self.target.tiles();
             let captured = !self.target.linear() && crate::size::OPTIMAL_CAPTURED.contains(&(w, h));

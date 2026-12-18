@@ -295,9 +295,8 @@ the capfmt dumps: the **SPM buffer takes 8-byte pixels** for the 10-bit targets 
 as RGBA16F 32x32; constants at 0x8000376000, one page after RGBA8) -> `Target::spm_bytes_per_pixel`. Test
 smelt-cmd tests/capst.rs `capfmt_targets_built`: every built buffer block and USC bit patch against the 8 dumps;
 format, SPM and PDS-address words all right; the rest differ only by the captri job's own inputs (constants, VDM,
-state record, TDM stream, bg/eot PDS data) and identically for both formats. 3D +0xf8 format bit (no command
-capture): A2R10G10B10 as BGRA8 (bit 11), A2B10G10R10 as RGBA8 (bit 17), labelled Guess; check with a log-mode
-capture before a run. Blend: `blend_for_target10` (premul over = Programmed). passes::AttFormat has no 10-bit
+state record, TDM stream, bg/eot PDS data) and identically for both formats. 3D +0xf8 format bit: not captured (va dumps only), so `check`
+refuses a 10-bit build (force = comparisons only) until a log-mode capture measures it; no bit is set. Blend: `blend_for_target10` (premul over = Programmed). passes::AttFormat has no 10-bit
 variant yet (store code unmeasured), so ios_pass c0 stays BGRA8. Mesa pbestate.xml PACKMODE (A2R10B10G10 0xc,
 R10B10G10A2 0xd, U8U8U8U8 0) does not match the measured field (0xec bits 9-12: 6 RGBA8, 7 10-bit, 9 R32F): a
 different word, captures decide.
