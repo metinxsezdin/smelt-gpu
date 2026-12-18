@@ -129,6 +129,17 @@ def main(pm4, vta, out):
     for i, w in enumerate(clr): put(0x80003aa200 + 4 * i, w, 'pm4 clear words (were 0x80003971d0)')
     put(0x80003aa210, dma2, 'pm4 second DMA word (was 0x80003971e0)')
     put(0xda0001f080, rdv(vd, 0xda0001f080), 'vcomp 0x800038a000 (pm4 0x8000377000 role)')
+    # v2 (after the vcown 02:57 run: TA 61 ms, nothing drawn): TA +0x18 (tri.cmd +0x188) state record at 0x8000020e00
+    # points (w0 << 3, w2|w3.lo) into pm4's dropped 0x8000397000 (0x80003971b0 / c0); in vcown that VA lies inside
+    # vcomp's 0x800038a000 record and is zero. vcomp's own record (0x8000020d80) points at 0x80003aa1e0 / 1f0, whose
+    # bytes equal pm4's 0x80003971b0.. (checked here). Repoint pm4's record there.
+    rec = struct.unpack_from('<Q', open(os.path.join(pm4, 'tri.cmd'), 'rb').read(), 0x188)[0] & 0xffffffffff
+    assert rec == 0x8000020e00, hex(rec)
+    vr = [rdv(vd, 0x8000020d80 + 4 * i) for i in range(4)]; pr = [rd(B, rec + 4 * i) for i in range(4)]
+    assert vr[1] == pr[1] and vr[3] == pr[3] and pr[0] << 3 == 0x3971b0 and vr[0] << 3 == 0x3aa1e0, (vr, pr)
+    assert bytes(find(B, 0x80003aa1e0, 0x20)[0][0x1e0:0x200]) == bytes(find(load(os.path.join(pm4, 'tri_va.bin')), 0x80003971b0, 0x20)[0][0x1b0:0x1d0])
+    put(rec, vr[0], 'TA +0x18 state record w0 -> 0x80003aa1e0 (was pm4 0x80003971b0, dropped buffer)')
+    put(rec + 8, vr[2], 'TA +0x18 state record w2 -> 0x80003aa1f0 (was pm4 0x80003971c0)')
     B.sort(key=lambda r: r[0])
     for (a, x, _), (b, _, _) in zip(B, B[1:]):
         assert a + len(x) <= b, 'overlap %x %x' % (a, b)
@@ -139,6 +150,26 @@ def main(pm4, vta, out):
         for va, x, fl in B: f.write(struct.pack('<QQQ', va, len(x), fl)); f.write(x)
     open(os.path.join(out, 'words.txt'), 'w').write('\n'.join(log) + '\n')
     print('%d records, %d log lines' % (len(B), len(log)))
+    # pass check (missed in v1): every range gfxreach reaches in OUT from a non-draw root must hold pm4's bytes,
+    # unless the word was put() on purpose. pm4 ranges inside dropped buffers then fail here.
+    P = load(os.path.join(pm4, 'tri_va.bin')); moved = {int(l.split()[0], 16) for l in log if re.match(r'^[0-9a-f]+ [0-9a-f]{8} ->', l)}
+    moved |= set(range(0x80003aa1e0, 0x80003aa200, 4))  # repointed record target: equal to pm4's 0x80003971b0.. (asserted)
+    g = subprocess.run([sys.executable, os.path.join(HERE, 'gfxreach.py'), os.path.join(out, 'tri.cmd'), os.path.join(out, 'tri_va.bin'), '--all'],
+                       capture_output=True, text=True, check=True).stdout.split('== readback')[0]
+    bad = 0; cur = None
+    for l in g.splitlines():
+        m = re.match(r'^\d+\s+0x([0-9a-f]+)\s', l)
+        if m: cur = int(m.group(1), 16); continue
+        m = re.match(r'^\s+\+0x([0-9a-f]+)\.\.\+0x([0-9a-f]+)\s+(\S+(?: \S+)?)\s{2,}(.*)$', l)
+        if not m or cur is None or DRAW.match(m.group(4)): continue
+        for a in range(cur + int(m.group(1), 16), cur + int(m.group(2), 16), 4):
+            if a in moved or not 0x8000000000 <= a < 0x8000400000: continue
+            try: pw = rd(P, a)
+            except SystemExit: pw = None
+            if pw is not None and rd(B, a) != pw:
+                bad += 1; print('PASS-CHECK %x out %08x pm4 %08x (%s)' % (a, rd(B, a), pw, m.group(4)))
+    print('pass check: %d words differ from pm4' % bad)
+    if bad: sys.exit(1)
 
 
 def rdv(vd, a):

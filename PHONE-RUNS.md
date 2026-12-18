@@ -281,3 +281,18 @@ blend c1 RGBA16F premul x3, c2 R32F One/One mask R x3; erase BGRA8 at 3 alphas; 
 .va.ta3d); 10-bit c0 in the 3-target pass x2; log mode c0 a2r10/a2b10/bgra8/rgba8 and single-attachment LOAD/CLEAR 32x32/64x48;
 c0 LOAD in the home 3-target layout (c2 not stored) va+log. capmix2c (5, new pvr/capcompg.c): group size 16/64/128, groups 3/7/64.
 Generator pvr/sh/gencapmix.py; README.txt in each folder has the one-line run; pred sha256 622d23b3... / b973c2d0...
+
+## vcown (2026-12-18 02:57) + v2 (prepared, not run)
+v1 ran once: no reboot, iOS off, clean-up 0 errors, but TA fence 61 ms (3D 20 us) -> stop rule, PHONE-STOP set. Target
+untouched (sentinel, HASH 63032dc5): not even the ff400000 clear, i.e. the TA hung until recovery (like u14 57.7 ms,
+s0_80 67 ms, bisect_2 59 ms). No fault address, but DEVMEMGETFAULTADDRESS returns err 271 in every run (also pm4), so a
+fault cannot be ruled out by the log.
+Cause (offline, [meas] structure / [inf] that it is the hang): TA +0x18 state record (tri.cmd +0x188 -> 0x8000020e00,
+kept from pm4) points w0<<3 / w2|w3 at 0x80003971b0 / c0 in pm4's 0x8000397000 buffer, which mkvcown dropped. In v1 that
+VA lies inside vcomp's 0x800038a000 record and reads zero (pm4: 00000400 00000011 ... 00000001). ptrcheck passed (VA
+mapped); mkvcown treated the record as a pass word. vcomp's own record (0x8000020d80) points at 0x80003aa1e0 / 1f0 with
+the same 0x20 bytes.
+v2 = v1 + 2 words (record -> 0x80003aa1e0 / 1f0), built by mkvcown.py (now also refuses any pass-reached 0x80xxxxxxxx
+word that differs from pm4: 0 in v2). ptrcheck, pageclass, host dry run identical to v1; prediction unchanged (pred.map
+8218b355...). Folder $PVRSP/vcown/v2 (README.txt, run line `sh $PVRSP/vcown/v2/vcown.sh`). If v2 still hangs: one more
+captrim2v m2v_fixed capture with a shifted allocation names the remaining layout-dependent words.
