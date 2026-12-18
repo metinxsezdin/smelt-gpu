@@ -325,3 +325,6 @@ The vendor's staging -> FBC copy of optimal textures (d44ec11), so our driver ca
 8/16/32 and RGBA16F 16 (pattern=idx, texhv=1), plus uncompressed-optimal candidates (new captri19 options texstorage,
 texmutable, texnocomp = VK_EXT_image_compression_control DISABLED, SKIP if not exposed). + 10-bit c0 clear words (a2r10/a2b10, 4 fclr quads each: 0.6, >1, <0, alpha 0.33/0.5/0.67/1; a463cb1). 21 jobs (6 log, 15 va),
 pvr/sh/gencapfbc.py, pred sha a1bdd374..., $PVRSP/capfbc (README.txt has the one-line run), `runcap.py --list` 0 problems.
+
+## capfbc (2026-12-18 03:45)
+21 runs: transfer/FBC log+va BGRA8 8/16/32 + RGBA16F 16 exit 0; u_storage x2 exit 1 (texture format/tiling lacks STORAGE feature 0x2: refused by the driver, a result); u_mutable, u_nocomp x2 exit 0 (check texel memory: plain or FBC); 10-bit clears 6 PASS, quad 1 (alpha 0.5, no reference) FAIL by design x2. iOS off, no reboot, PHONE-STOP kept. Outputs $PVRSP/capfbc/out.
