@@ -70,3 +70,50 @@ fn capfbc_plain_twiddle() {
         } }
     }
 }
+
+/// captw (2026-12-18): every texel of 8 uncompressed optimal textures (BGRA8 8x8 16x8 8x16 32x16 64x16 32x32 64x64,
+/// RGBA16F 16x16) at the image-state VA, plus capfbc u_nocomp 16x16, reproduced by `twiddle_index`.
+#[test]
+fn captw_twiddle_all_shapes() {
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    let mut cases: Vec<(String, u32, u32, bool)> = ["8x8", "16x8", "8x16", "32x16", "64x16", "32x32", "64x64"].iter().map(|s| {
+        let (w, h) = s.split_once('x').unwrap();
+        (format!("{sp}/captw/out/v_bgra8_{s}.va.ta3d"), w.parse().unwrap(), h.parse().unwrap(), false)
+    }).collect();
+    cases.push((format!("{sp}/captw/out/v_rgba16f_16x16.va.ta3d"), 16, 16, true));
+    cases.push((format!("{sp}/capfbc/out/v_u_nocomp.va.ta3d"), 16, 16, false));
+    for (p, w, h, f16) in cases {
+        let Some(m) = load(&p) else { continue };
+        seen += 1;
+        let img = rd(&m, 0xf0_0001_0020, 8);
+        assert_eq!(img[7] & 0x2_0000, 0, "{p}: no FBC bit");
+        assert_eq!((img[0] >> 27 | (img[1] & 0x3ff) << 5, img[1] >> 10 & 0x3fff), (w - 1, h - 1), "{p}: descriptor size");
+        let va = (img[3] as u64 & 0xff) << 32 | img[2] as u64;
+        let wpt = if f16 { 2 } else { 1 };
+        let t = rd(&m, va, (w * h) as usize * wpt);
+        for y in 0..h { for x in 0..w {
+            let i = twiddle_index(x, y, w, h).unwrap() as usize * wpt;
+            let v = (y * w + x) & 255;
+            if f16 { // R=x/255 G=y/255 B=idx/255 A=1 as halves (x, y < 64 here)
+                let want = [h16(x), h16(y), h16(v), 0x3c00];
+                let got = [t[i] & 0xffff, t[i] >> 16, t[i + 1] & 0xffff, t[i + 1] >> 16];
+                assert_eq!(got.to_vec(), want.to_vec(), "{p} ({x},{y})");
+            } else {
+                assert_eq!(t[i], 0xff00_0000 | x << 16 | y << 8 | v, "{p} ({x},{y})");
+            }
+        } }
+    }
+    if seen == 0 { eprintln!("skipped: no captw captures under {sp}"); }
+}
+
+/// k/255 as an IEEE half (k < 256, normal range, round to nearest even).
+fn h16(k: u32) -> u32 {
+    if k == 0 { return 0; }
+    let f = (k as f32 / 255.0).to_bits();
+    let (e, m) = ((f >> 23) - 127 + 15, f & 0x7f_ffff);
+    let mut r = e << 10 | m >> 13;
+    let rem = m & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && r & 1 == 1) { r += 1; }
+    r
+}

@@ -85,12 +85,17 @@ pub fn upload(w: u32, h: u32, f: UpFormat, src_va: u64, src_index: u32, dest: De
     Ok(Upload { stream0: 0x0400_0000 | src_index, stream, src_state, fbc_entry: entry })
 }
 
-/// Texel order of a plain (uncompressed) optimal image: Morton / Z order with x in bit 0, y in bit 1
-/// [meas capfbc v_u_nocomp + v_u_mutable: all 256 texels of 16x16 BGRA8 pattern=idx]. Square 16x16 only.
+/// Texel order of a plain (uncompressed) optimal image: Morton / Z order with x in bit 0, y in bit 1, interleaved for
+/// the low min(log2 w, log2 h) bits; the extra bits of the longer side follow above, in order (no padding: w*h texels)
+/// [meas capfbc u_nocomp 16x16, captw 8x8 16x8 8x16 32x16 64x16 32x32 64x64, RGBA16F 16x16]. Power-of-two sides 8..=64.
 pub fn twiddle_index(x: u32, y: u32, w: u32, h: u32) -> Result<u32, String> {
-    if w != 16 || h != 16 { return Err(format!("twiddle order of {w}x{h}: only 16x16 captured")); }
+    let ok = |n: u32| n.is_power_of_two() && (8..=64).contains(&n);
+    if !ok(w) || !ok(h) { return Err(format!("twiddle order of {w}x{h}: only power-of-two sides 8..=64 captured")); }
     if x >= w || y >= h { return Err(format!("texel ({x},{y}) outside {w}x{h}")); }
-    Ok((0..4).fold(0, |i, k| i | (x >> k & 1) << (2 * k) | (y >> k & 1) << (2 * k + 1)))
+    let (lw, lh) = (w.trailing_zeros(), h.trailing_zeros());
+    let m = lw.min(lh);
+    let low = (0..m).fold(0, |i, k| i | (x >> k & 1) << (2 * k) | (y >> k & 1) << (2 * k + 1));
+    Ok(low | if lw > lh { x >> m << (2 * m) } else { y >> m << (2 * m) })
 }
 
 #[cfg(test)]
@@ -106,5 +111,7 @@ mod tests {
         assert_eq!(twiddle_index(1, 0, 16, 16), Ok(1));
         assert_eq!(twiddle_index(0, 1, 16, 16), Ok(2));
         assert_eq!(twiddle_index(4, 0, 16, 16), Ok(16));
+        assert_eq!(twiddle_index(32, 0, 64, 16), Ok(512));
+        assert_eq!(twiddle_index(0, 8, 8, 16), Ok(64));
     }
 }

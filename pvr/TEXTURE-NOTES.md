@@ -760,3 +760,12 @@ See DRAWS-NOTES "capmix3 decode": descriptors decoded (`texstate::optimal_fbc_im
   (`upload::twiddle_index`, test `capfbc_plain_twiddle`). The vendor still fills it with the same transfer (bit 3 off).
   So an uncompressed optimal texture can be CPU-written twiddled (16x16 measured) or GPU-copied.
 - **u_storage refused by the driver**: BGRA8 optimal lacks STORAGE_IMAGE (features 0xdd81, needed 0x2) - no capture.
+
+## 2026-12-18 captw: twiddle order, all shapes (offline)
+- Uncompressed optimal textures (image +0x1c bit 17 clear), texel memory = exactly w*h texels, no padding or stride, at the image-state VA. Descriptor
+  size fields as the copy-source form: W-1 = word0>>27 | (word1&0x3ff)<<5, H-1 = word1>>10 (all 8 captures; no size-field difference).
+- Order [meas, every texel of BGRA8 8x8 16x8 8x16 32x16 64x16 32x32 64x64, RGBA16F 16x16 (8 bytes/texel, same order), + capfbc 16x16]:
+  Morton with x in bit 0, y in bit 1 for the low m = min(log2 w, log2 h) bit pairs; the remaining high bits of the longer side
+  (x for wide, y for tall) sit above, in order: 64x16 x bit 4,5 -> index bits 8,9; 8x16 y bit 3 -> bit 6. i.e. rows of Z-blocks of
+  min x min texels, laid along the long side. `upload::twiddle_index` covers power-of-two sides 8..=64 (smaller/bigger unmeasured: refused).
+  Test `captw_twiddle_all_shapes` (reads $PVRSP, skips if absent).
