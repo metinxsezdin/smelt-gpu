@@ -649,4 +649,35 @@ mod tests {
             assert_eq!(b.words.len(), 0x400, "{j}");
         }
     }
+
+    /// Census (prints, asserts only that the five m2v dumps pass): find() over every vadump `.va.ta3d` in $PVRSP.
+    /// Refusals bucketed by message up to the first number. Only vcomp/vcomp2 are home shaders on the vendor path
+    /// (one pipeline, fixed_vert_lph_spc + fixed_frag_lph_cph); the rest are vendor-compiled test shaders (capmix*,
+    /// capfmt, cap*), useful only to see which layout rule they break.
+    #[test]
+    fn census_over_scratchpad_dumps() {
+        let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
+        fn walk(d: &std::path::Path, o: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let q = e.path();
+                if q.is_dir() && !q.is_symlink() { walk(&q, o) } else if q.to_string_lossy().ends_with(".va.ta3d") { o.push(q) }
+            }
+        }
+        let mut all = Vec::new();
+        walk(&p, &mut all);
+        all.sort();
+        let (mut ok, mut why) = (Vec::new(), std::collections::BTreeMap::<String, usize>::new());
+        for d in &all {
+            let Ok(v) = Snapshot::load_va(d) else { *why.entry("unreadable dump".into()).or_default() += 1; continue };
+            match find(&v) {
+                Ok(_) => ok.push(d.strip_prefix(&p).unwrap().display().to_string()),
+                Err(e) => *why.entry(e.split(|c: char| c.is_ascii_digit()).next().unwrap().trim().to_string()).or_default() += 1,
+            }
+        }
+        println!("CENSUS {} dumps, {} accepted: {ok:?}", all.len(), ok.len());
+        let mut w: Vec<_> = why.into_iter().collect();
+        w.sort_by(|a, b| b.1.cmp(&a.1));
+        for (k, n) in &w { println!("CENSUS refused {n:4} {k}") }
+        assert!(ok.iter().filter(|o| o.contains("m2v_")).count() >= 5);
+    }
 }

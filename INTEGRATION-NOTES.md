@@ -657,3 +657,13 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   in-process, not LD_PRELOAD of the whole iDroid), a PmrMem doing mmap(vendor fd, pmr<<12, PROT_READ), and the
   VendorDraw runner (scratch target). Only m2v_fixed's layout passes find; data_is_the_jobs=false, so guest data
   placement is still refused at the kick. Cost: one extra vendor draw + ~MBs of PMR reads per new pipeline.
+
+## 2026-12-18: vcown find() over every scratchpad dump (offline)
+Test `vcown::tests::census_over_scratchpad_dumps` runs find() over all 1297 `.va.ta3d` in $PVRSP: 5 accepted (vcomp m2v_fixed,
+vcomp2 tex0/pad1/pad2/pad5), 1292 refused, all at the first gate ("vendor memory: not vcomp m2v_fixed's fixed-VA layout").
+Only those five are home shaders on the vendor path, and they are one pipeline (fixed_vert_lph_spc + fixed_frag_lph_cph);
+vcomp/all holds SPIR-V for 216 pipelines but no GPU dumps. capmix*/capfmt/cap* are vendor-compiled test shaders from other
+drivers' layouts, not home shaders. So no field has >=3 dumps with varied values from other home pipelines: find() is not
+generalized (no guessed rules). Missing capture: vcomp-style m2v jobs (captrim2v, va att=3) for >=3 further home pipelines
+from vcomp/all, chosen to vary one thing each: a textured pipeline (sampler/texture state), one with a larger push/BDA
+block, one with a second colour attachment or different varyings count (e.g. by bind count p001, p002, p003).
