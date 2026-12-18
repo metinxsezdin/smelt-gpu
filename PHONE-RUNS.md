@@ -377,3 +377,14 @@ Fixes after (lib 01fe923d): c0 Load accepted by plan_ios/precheck/ios_buildable 
 3-target; ios_pass then refuses by name until the GPU side gives IosLoad); c0 DontCare refused by name (no capture);
 c0 blend off accepted (capst c_clr_*, capmix2 l_fmt_bgra8, a_c1_pm*); 2 attachments planned with c1 115/55/70/80 (cap10)
 and refused in ios_buildable by name (ios_pass_atts has no 2-target words yet). No capblend1 batch needed.
+
+## capdc1 (2026-12-18 12:54-13:00)
+9 captri19 va jobs (pvr/sh/gencapdc.py, 963149c): d_dc_{rgba8,bgra8}_{32x32,64x48,780x1740} c0 loadOp DONT_CARE stored,
+t_2att_* c0 BGRA8 clear + c1 RGBA16F. iOS off. 9/9 PASS, no hang, no reboot; PHONE-STOP restored. A ~5 min pause
+between job 3 and 4, no error. Outputs $PVRSP/capdc1/out.
+Decode (smelt-cmd tests/capdc1.rs): DONT_CARE alone drops the clear program, its PDS slot and the clear DMA (205 words
+differ from capst c_clr_* at every size, all relocation); prbg descriptor word 0; tile mask and pr program = c_clr's.
+2 attachments = the existing multi-attachment rules (c1 memoryless clear); 0xed word stays the job's (10000101).
+Wired: ios_pass_atts (c0 DONT_CARE alone, ios_two_attachments), plan_ios / Precheck / ios_buildable (c0 DontCare alone
+stored; c0 clear + c1 115 not stored); DontCare with more attachments, c0 load + c1, stored c1 refused by name.
+Lib 05e9ccf2 (old 01fe923d in shadow1/backup-lib/libreims_vgpu.so.dc-01fe923d).

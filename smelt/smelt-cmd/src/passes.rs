@@ -671,7 +671,8 @@ fn spm_words(size: u64, spm: u64) -> Result<[u32; 4], Error> {
 /// two groups (first 4 words, then the rest at spm + size, word 4 = 0x0c00), wrapped [fit: cap10 n10, cap14 e*, cap19 D].
 /// `spm`: the SPM buffer address (the caller's layout; [`pass_spm`] is the rule for a pass without other images).
 pub fn pr_program(atts: &[Attachment], w: u32, h: u32, spm: u64) -> Result<Block, Error> {
-    if atts.len() == 1 && atts[0].load == LoadOp::DontCare {
+    // Stored DONT_CARE alone: the same words as CLEAR [meas capdc1 d_dc_* 6/6 = capst c_clr_* at 32x32/64x48/780x1740].
+    if atts.len() == 1 && atts[0].load == LoadOp::DontCare && !(atts[0].store && !atts[0].memoryless) {
         return Err(refuse("single DONT_CARE attachment: another program sits there (cap6/cap10 l02_dc0, not decoded)"));
     }
     let lay = tile_layout(atts)?;
@@ -1094,6 +1095,13 @@ pub struct IosDraw {
 }
 
 /// The iOS 3-target attachments: c0 BGRA8 clear+store, c1 RGBA16F and c2 R32F memoryless clear (to 0).
+/// The iOS 2-attachment layout (variable_blur_clamp_downsample): c0 BGRA8 clear+store, c1 RGBA16F memoryless clear
+/// [meas capdc1 t_2att_* 32x32/64x48/780x1740].
+pub fn ios_two_attachments(clear_bgra8: u32) -> [Attachment; 2] {
+    let a = ios_attachments(clear_bgra8);
+    [a[0], a[1]]
+}
+
 pub fn ios_attachments(clear_bgra8: u32) -> [Attachment; 3] {
     let m = |format| Attachment { format, load: LoadOp::Clear, store: false, memoryless: true, clear: [0; 2] };
     [Attachment { format: AttFormat::Bgra8, load: LoadOp::Clear, store: true, memoryless: false, clear: [clear_bgra8, 0] },
@@ -1142,8 +1150,16 @@ pub fn ios_pass_atts(width: u32, height: u32, linear: bool, spm: Option<u64>, a:
     pl: &IosPlaces, inp: &IosInputs, load: Option<&IosLoad>) -> Result<Vec<IosBlock>, Error> {
     let c0_ok = matches!(a.first().map(|c| c.format), Some(AttFormat::Bgra8 | AttFormat::Rgba8)) && a[0].store && !a[0].memoryless;
     let three = a.len() == 3 && a[1..] == ios_attachments(0)[1..];
-    if !c0_ok || !(three || a.len() == 1) {
-        return Err(refuse("iOS pass: c0 RGBA8/BGRA8 stored, alone or with the c1 RGBA16F / c2 R32F memoryless layout"));
+    let c1 = ios_two_attachments(0)[1];
+    let two = a.len() == 2 && (a[1].format, a[1].load, a[1].store, a[1].memoryless) == (c1.format, c1.load, c1.store, c1.memoryless);
+    if !c0_ok || !(three || two || a.len() == 1) {
+        return Err(refuse("iOS pass: c0 RGBA8/BGRA8 stored, alone, with c1 RGBA16F memoryless, or with the c1 RGBA16F / c2 R32F memoryless layout"));
+    }
+    if a.len() > 1 && a[0].load == LoadOp::DontCare {
+        return Err(refuse("iOS pass: c0 DONT_CARE with more attachments (capdc1 measured c0 DONT_CARE alone only)"));
+    }
+    if two && a[0].load != LoadOp::Clear {
+        return Err(refuse("iOS pass with 2 attachments: only c0 CLEAR is measured (capdc1 t_2att)"));
     }
     if (load.is_some()) != (a[0].load == LoadOp::Load) {
         return Err(refuse("iOS pass: c0 LOAD needs the reload inputs (and only with them)"));
@@ -1155,8 +1171,8 @@ pub fn ios_pass_atts(width: u32, height: u32, linear: bool, spm: Option<u64>, a:
         return Err(Error::Size { width, height });
     }
     if a.len() == 1 {
-        if a[0].load != LoadOp::Clear {
-            return Err(refuse("iOS pass with c0 alone: only CLEAR is measured here (LOAD alone: passes::build_load)"));
+        if a[0].load == LoadOp::Load {
+            return Err(refuse("iOS pass with c0 alone: LOAD is build_load's shape (passes::build_load)"));
         }
         return ios_pass_one(width, height, linear, spm, a, draws, pl);
     }
@@ -1176,11 +1192,15 @@ pub fn ios_pass_atts(width: u32, height: u32, linear: bool, spm: Option<u64>, a:
         b(pl.bg_data + 0x18, vec![0x9000_0001 | d2 << 12, 0, pl.usc_word], Ours, "bg DMA 2 + USC word"),
         b(pl.second_word, vec![second_dma_word(pl.second_word_base, a)], Ours, "second DMA word"),
         b(pl.pr_usc, pr_program(a, width, height, spm)?.words, Ours, "partial-render store program"),
-        b(pl.ed, vec![ed_word2(pl.ed_base, a)], Ours, "0xed entry word 2"),
         b(pl.clear_prog, inp.clear_prog.to_vec(), Input, "clear program"),
         b(pl.bg2_prog, inp.bg2_prog.to_vec(), Input, "second-background program"),
         b(pl.dout_u_prog, inp.dout_u_prog.to_vec(), Input, "DOUT U program"),
     ];
+    // 0xed word 2: bit 27 with the 3-target layout; with 2 attachments the job's word stays (capdc1 t_2att: 10000101,
+    // no bit 27; the bit is not natt alone, see ed_word2).
+    if three {
+        v.push(b(pl.ed, vec![ed_word2(pl.ed_base, a)], Ours, "0xed entry word 2"));
+    }
     for d in draws {
         v.push(b(d.ispa_va, vec![d.ispa | (d.blend as u32) << 25], Ours, "draw ISPA (bit 25 blend)"));
         for (va, w) in &d.programs {
@@ -1202,6 +1222,26 @@ pub fn ios_pass_atts(width: u32, height: u32, linear: bool, spm: Option<u64>, a:
 #[allow(clippy::too_many_arguments)]
 fn ios_pass_one(width: u32, height: u32, linear: bool, spm: Option<u64>, a: &[Attachment], draws: &[IosDraw], pl: &IosPlaces)
     -> Result<Vec<IosBlock>, Error> {
+    if a[0].load == LoadOp::DontCare {
+        // [meas capdc1 d_dc_{rgba8,bgra8}_* 6/6]: the vendor leaves out the clear program, its PDS slot and the clear
+        // DMA (the layout moves up one slot: relocation only). Ours: the tile mask (as CLEAR, 00010002), the prbg
+        // descriptor word 0 (no live attachment; also cap10 l02), the partial-render program (= c_clr's), 0xed word.
+        let spm = spm.unwrap_or_else(|| pass_spm(a, width, height, linear));
+        let b = |va, words: Vec<u32>, name| IosBlock { va, words, origin: IosOrigin::Ours, name };
+        let mut v = vec![
+            b(pl.pds_heap + crate::fixed::P_BG_DESC as u64 + 4, vec![tile_mask_word(a)?], "bg USC start: tile mask"),
+            b(pl.pds_heap + crate::fixed::P_EOT_DESC as u64 + 4, vec![0], "prbg USC start descriptor (none)"),
+            b(pl.pr_usc, pr_program(a, width, height, spm)?.words, "partial-render store program"),
+            b(pl.ed, vec![ed_word2(pl.ed_base, a)], "0xed entry word 2"),
+        ];
+        for d in draws {
+            v.push(b(d.ispa_va, vec![d.ispa | (d.blend as u32) << 25], "draw ISPA (bit 25 blend)"));
+            for (va, w) in &d.programs {
+                v.push(IosBlock { va: *va, words: w.clone(), origin: IosOrigin::Compiler, name: "draw program words" });
+            }
+        }
+        return Ok(v);
+    }
     let cs = clear_setup(a)?;
     let n = cs.clear_words.unwrap_or(0);
     let spm = spm.unwrap_or_else(|| pass_spm(a, width, height, linear));

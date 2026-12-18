@@ -1017,8 +1017,9 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         return Err(ExecError::TargetFormat(p.target.pixel_format));
     }
     // c0 Load (capst c_ld_* 32x32/64x48/780x1740 alone, capmix2 h_ld3_* 32x32/64x48/128x96 in the 3-target layout)
-    // or Clear. DontCare (0) has no capture of c0: refused.
-    if !matches!(p.load, 1 | 2) || p.store != 1 {
+    // or Clear, stored. DontCare (0): c0 alone only (capdc1 d_dc_{rgba8,bgra8}_* 32x32/64x48/780x1740); with more
+    // attachments it has no capture: refused.
+    if !(matches!(p.load, 1 | 2) || (p.load == 0 && p.more.is_empty())) || p.store != 1 {
         return Err(ExecError::LoadAction(p.load));
     }
     let tex_desc = |id: &reims_vgpu_vulkan::core::platform::ObjId| list.refs.textures.get(id).map(|t| t.0.d.lock().desc);
@@ -1139,17 +1140,23 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
 /// What the iOS pass builder (smelt-cmd `passes::ios_pass`) cannot take yet, as a refusal with the reason: the
 /// pass stays on Vulkan. c0 load and A8 textures are being measured separately (2026-12-18); until then refused.
 pub fn ios_buildable(job: &IosJob) -> Result<(), ExecError> {
-    if job.more.len() == 1 {
-        return Err(ExecError::Target(format!("2 colour attachments (c1 format {}): passes::ios_pass_atts builds c0 alone or 3 (cap10 has 2-target captures, words not wired)",
-            job.more[0].format)));
+    // 2 attachments: c0 BGRA8/RGBA8 CLEAR stored + c1 RGBA16F not stored (built memoryless CLEAR; a DontCare c1 load is
+    // served by the clear) [meas capdc1 t_2att_* 32x32/64x48/780x1740, passes::ios_two_attachments]. Others refused.
+    if let [c1] = job.more.as_slice() {
+        if c1.format != 115 || c1.store != 0 || !matches!(c1.load, 0 | 2) || job.target.load != 2 {
+            return Err(ExecError::Target(format!("2 colour attachments: c0 load {} + c1 format {} load {} store {} (measured: c0 clear + c1 115 not stored, capdc1)",
+                job.target.load, c1.format, c1.load, c1.store)));
+        }
     }
-    if !matches!(job.target.format, BGRA8 | RGBA8) || !(job.more.is_empty() || job.more.len() == IOS_MORE.len()) {
-        return Err(ExecError::Target(format!("c0 format {} with {} more attachments (passes::ios_pass_atts: c0 RGBA8/BGRA8, alone or 3)",
+    if !matches!(job.target.format, BGRA8 | RGBA8) || !(job.more.len() <= 1 || job.more.len() == IOS_MORE.len()) {
+        return Err(ExecError::Target(format!("c0 format {} with {} more attachments (passes::ios_pass_atts: c0 RGBA8/BGRA8, alone, 2 or 3)",
             job.target.format, job.more.len())));
     }
     // c0 Load: passes::ios_pass_load (3-target, capmix2 h_ld3_*) / build_load (alone, capst c_ld_*, bit 6 capmix2 l_ld_*).
-    if !matches!(job.target.load, 1 | 2) {
-        return Err(ExecError::Target(format!("c0 load action {} (only clear and load are measured for the iOS pass)", job.target.load)));
+    // c0 DontCare: alone only (passes::ios_pass_atts, capdc1 d_dc_*).
+    if !(matches!(job.target.load, 1 | 2) || (job.target.load == 0 && job.more.is_empty() && job.target.store == 1)) {
+        return Err(ExecError::Target(format!("c0 load action {} with {} more attachments (measured: clear, load; DontCare alone stored)",
+            job.target.load, job.more.len())));
     }
     for (i, d) in job.draws.iter().enumerate() {
         if let Some(t) = d.fragment_textures.iter().find(|t| t.1 == 1) {

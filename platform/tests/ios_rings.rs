@@ -466,6 +466,58 @@ fn ios_home_shapes_c0_alone_and_rgba8_are_planned() {
     }
 }
 
+/// capdc1 (2026-12-18): c0 DontCare alone (RGBA8 / BGRA8) and c0 clear + c1 RGBA16F not stored are planned and
+/// buildable; c0 DontCare with c1, c0 load with c1 and a stored c1 are refused by name. Derived from the run1
+/// fixture pass by editing its attachments (as `variant`).
+#[test]
+fn ios_capdc1_shapes() {
+    let Some(_) = variant(true, false, true) else { return println!("SKIP: no fixture") };
+    let c0 = |t: &str| t.lines().find(|l| l.starts_with("pass ")).unwrap().split_whitespace().nth(3).unwrap().to_string();
+    let plan = |text: &str, table: &str| { let (l, t) = decode_text(text, table); plan_ios(&l, &t) };
+    for rgba8 in [false, true] {
+        let (text, table) = variant(true, rgba8, true).unwrap();
+        let a = c0(&text);
+        let mut f: Vec<&str> = a.split(':').collect();
+        f[2] = "0";
+        let j = plan(&text.replace(&a, &f.join(":")), &table).unwrap_or_else(|e| panic!("dc rgba8={rgba8}: {e:?}"));
+        assert_eq!((j.target.load, j.more.len()), (0, 0));
+        // the fixture's draws sample an A8 texture (refused on its own): only the attachments are judged here
+        if let Err(e) = smelt_platform::pvrexec::ios_buildable(&j) {
+            assert!(format!("{e:?}").contains("A8Unorm"), "dc rgba8={rgba8}: {e:?}");
+        }
+    }
+    // two attachments: the fixture's c0 + c1 (584, RGBA16F 115, load 0 store 0)
+    let (text, table) = variant(false, false, true).unwrap();
+    let two = |text: &str, c0l: &str, c1: &str| {
+        let t: String = text.lines().map(|l| if l.starts_with("pass ") {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let mut a: Vec<&str> = f[3].split(':').collect();
+            a[2] = c0l;
+            format!("{} {} {} {} {}", f[0], f[1], f[2], a.join(":"), c1)
+        } else if l.starts_with("pipeline ") {
+            let mut f: Vec<String> = l.split_whitespace().map(String::from).collect();
+            f[7] = f[7].split(',').filter(|c| !c.starts_with("2:")).collect::<Vec<_>>().join(",");
+            f.join(" ")
+        } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+        let mut tb: Vec<String> = table.split_whitespace().map(String::from).collect();
+        tb[4] = tb[4].split(',').filter(|c| !c.starts_with("2:")).collect::<Vec<_>>().join(",");
+        plan(&t, &tb.join(" "))
+    };
+    let j = two(&text, "2", "1:584:0:0").unwrap_or_else(|e| panic!("2att: {e:?}"));
+    assert_eq!(j.more.len(), 1);
+    if let Err(e) = smelt_platform::pvrexec::ios_buildable(&j) {
+        assert!(format!("{e:?}").contains("A8Unorm"), "2att: {e:?}");
+    }
+    // refused by name
+    let e = format!("{:?}", two(&text, "0", "1:584:0:0").unwrap_err());
+    assert!(e.contains("LoadAction(0)"), "{e}");
+    for (c0l, c1) in [("1", "1:584:0:0"), ("2", "1:584:0:1")] {
+        let j = two(&text, c0l, c1).unwrap();
+        let e = format!("{:?}", smelt_platform::pvrexec::ios_buildable(&j).unwrap_err());
+        assert!(e.contains("2 colour attachments"), "{c0l} {c1}: {e}");
+    }
+}
+
 #[test]
 fn ios_home_shapes_with_the_3_target_table_are_refused_with_reasons() {
     let Some((text, table)) = variant(true, true, false) else { return println!("SKIP: no fixture") };

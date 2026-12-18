@@ -80,11 +80,12 @@ impl Precheck {
             return Err(no("samples".into(), format!("pipeline of {} raster samples (MSAA not supported)", p.raster_sample_count)));
         }
         let Some(c0) = rec.colors.iter().find(|c| c.index == 0) else { return Ok(()) };
-        // c0 Load (capst c_ld_*, capmix2 h_ld3_*) or Clear, stored. DontCare: no capture of c0 DontCare.
-        if c0.load == 0 {
-            return Err(no("LoadAction".into(), format!("c0 load 0 (DontCare, not captured) store {}", c0.store)));
+        // c0 Load (capst c_ld_*, capmix2 h_ld3_*) or Clear, stored. DontCare stored: c0 alone only (capdc1 d_dc_*).
+        if c0.load == 0 && (rec.colors.len() > 1 || c0.store != 1) {
+            return Err(no("LoadAction".into(), format!("c0 load 0 (DontCare: captured alone and stored only) store {}, {} colour attachments",
+                c0.store, rec.colors.len())));
         }
-        if !matches!(c0.load, 1 | 2) || c0.store != 1 {
+        if !matches!(c0.load, 0..=2) || c0.store != 1 {
             return Err(no("LoadAction".into(), format!("c0 load {} store {}", c0.load, c0.store)));
         }
         let (w, h) = rec.textures.get(&c0.texture).map_or((0, 0), |t| (t.width, t.height));
