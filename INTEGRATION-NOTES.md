@@ -642,3 +642,18 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   refusal summary and the perf line print with eprintln (count2 lost the log::warn lines), still every *_S seconds.
 - Tests: ios_rings `bridge_count2_commands`, `count2_forms_bridge_as_the_run1_record` (run1 fixture re-expressed in the new forms).
 - count1 library now fc415ec6 (previous kept as backup/libreims_vgpu.so.count2-3a13d72f).
+
+## 2026-12-18: vendorgrab — vendor programs from inside gpu-host (platform/src/vendorgrab.rs, offline)
+- Option (a) taken: one vendor scratch draw per new pipeline (captrim2v-style), its GPU memory read as pvr/vadump2.c
+  does — follow the vendor's own bridge ioctls (0xc0206440: 6.8/6.16/6.31/6.33, vadump2 offsets verbatim) and at
+  130.10 read the CPU-readable PMRs (flag 0x10 checked first) -> Snapshot -> vcown::find, cached per ProgKey
+  (refusals cached too). (b) rejected: vendor heaps live in the vendor's device context, and find needs the job's
+  whole reach, not just the heaps. progcache.rs not used (its key/handle shape differs; a Vec cache suffices).
+- Offline: the five vcomp/vcomp2 dumps replayed as ioctl events + PMR reads give byte-identical snapshots and the
+  same VendorFound as DumpCompiler; vcown v2 still 447488 words equal.
+- Wiring (hybrid.rs owner): `Box::new(crate::vendorgrab::GrabCompiler::new(None))` in place of `VulkanCompiler`
+  (refuses identically until a VendorDraw exists).
+- Needs the phone: an ioctl interposer inside gpu-host calling IoctlLog::on_call (vendor lib's ioctl -> our hook;
+  in-process, not LD_PRELOAD of the whole iDroid), a PmrMem doing mmap(vendor fd, pmr<<12, PROT_READ), and the
+  VendorDraw runner (scratch target). Only m2v_fixed's layout passes find; data_is_the_jobs=false, so guest data
+  placement is still refused at the kick. Cost: one extra vendor draw + ~MBs of PMR reads per new pipeline.

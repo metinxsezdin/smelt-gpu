@@ -27,6 +27,8 @@ pub mod pvrpresent;
 pub mod guestmem;
 pub mod iosgpu;
 pub mod vcown;
+#[cfg(feature = "hybrid")]
+pub mod vendorgrab;
 pub mod present_host;
 #[cfg(feature = "hybrid")]
 pub mod present_route;
