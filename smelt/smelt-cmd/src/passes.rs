@@ -421,6 +421,44 @@ fn dma(b: &mut Block, off: usize, src: u64, word: u32, k: Kind) {
     b.set(off + 8, word, k, "DMA control");
 }
 
+/// Words of the vendor's reload background program (USC at `fixed::U_BG`, 10 words in place of the 5-word clear
+/// program). The same bytes in capst c_ld_32x32, c_ld_64x48 and c_ld_780x1740: a fixed program that samples the target
+/// through the image + sampler entry at target state + 0x40 and writes the tile. Vendor code: the caller takes it at
+/// run time (like the VendorCompiler programs), never from git.
+pub const RELOAD_PROG_WORDS: usize = 10;
+
+/// One single-word attachment (RGBA8 / BGRA8 c0) with LOAD: `crate::build` plus the words that differ from the clear
+/// build in capst c_ld_* vs c_clr_* (32x32, 64x48, 780x1740; the same 18 words at every size, DRAWS-NOTES 2026-12-18):
+/// constants + 0x1c0 = load marker 0x04001100 (the clear value's place), + 0x1d0 = emit word | 4, target state +0x00..
+/// +0x28 copied to + 0x40 (the sampled image + sampler entry), the reload program at U_BG (`reload`, Input), and 3D
+/// +0x4c/+0x50 bit 6 off (the multi-attachment load rule; 3D words are not in the va dump, so not checked on c_ld).
+pub fn build_load(d: &crate::Desc, geom: &[u32], sync: u32, reload: &[u32]) -> Result<crate::Built, Error> {
+    if reload.len() != RELOAD_PROG_WORDS {
+        return Err(refuse(&format!("reload program: {} words, the captured one has {RELOAD_PROG_WORDS}", reload.len())));
+    }
+    let mut b = crate::build(d, geom, sync)?;
+    let k = b.mem.iter_mut().find(|p| p.va == d.layout.consts).ok_or_else(|| refuse("no constants block"))?;
+    k.block.set(0x1c0, 0x0400_1100, Measured, "load marker word (in place of the clear value) [meas capst c_ld 3 sizes]");
+    k.block.set(0x1d0, 0x0400_1104, Measured, "emit word | 4 with a LOAD [meas capst c_ld 3 sizes]");
+    for off in [0x4c, 0x50] {
+        let v = b.d3.get(off) & !0x40;
+        b.d3.set(off, v, Fit, "bit 6 off when an attachment loads (multi-attachment rule)");
+    }
+    let t0 = crate::build::target_state(d);
+    let mut st2 = Block::new("second target image state", 0x28);
+    st2.words[..8].copy_from_slice(&t0.words);
+    st2.src[..8].clone_from_slice(&t0.src);
+    st2.set(0x20, crate::fixed::TARGET_STATE_20[0], crate::Kind::Unknown, "target state +0x20");
+    st2.set(0x24, crate::fixed::TARGET_STATE_20[1], crate::Kind::Unknown, "target state +0x24");
+    b.mem.push(Placed { va: d.layout.target_state + 0x40, block: st2 });
+    let mut p = Block::new("reload background USC program (vendor, run time)", 4 * RELOAD_PROG_WORDS);
+    for (i, w) in reload.iter().enumerate() {
+        p.set(4 * i, *w, Input, "vendor reload program word");
+    }
+    b.mem.push(Placed { va: crate::fixed::U_BG, block: p });
+    Ok(b)
+}
+
 /// The full call chain: the single-target build (`crate::build`) with the pass on top: tile layout, end-of-tile
 /// program, clear values, the three PDS data blocks and the 3D words. One single-word attachment = `build` as is.
 /// The clear values sit at constants + 0x1d0 (where the single target's emit word is) [fit cap19].
@@ -433,7 +471,7 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
             // 04001100 marker, second DMA word | 4, target image entry copied to target state + 0x40, and the
             // background USC program at U_BG: 10 words of vendor code instead of the 5-word clear program, which
             // fixed::NEEDED does not cover). crate::build has no LOAD form: it would clear.
-            return Err(refuse("single-attachment LOAD pass: the 10-word reload background program is vendor code not in fixed::NEEDED (capst c_ld_*)"));
+            return Err(refuse("single-attachment LOAD pass: use passes::build_load with the reload program taken at run time (capst c_ld_*)"));
         }
         return crate::build(d, geom, sync);
     }

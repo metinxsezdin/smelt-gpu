@@ -300,3 +300,16 @@ refuses a 10-bit build (force = comparisons only) until a log-mode capture measu
 variant yet (store code unmeasured), so ios_pass c0 stays BGRA8. Mesa pbestate.xml PACKMODE (A2R10B10G10 0xc,
 R10B10G10A2 0xd, U8U8U8U8 0) does not match the measured field (0xec bits 9-12: 6 RGBA8, 7 10-bit, 9 R32F): a
 different word, captures decide.
+
+## 2026-12-18 (c0 LOAD built, offline; capst `out.run1` c_ld_* vs c_clr_*, 32x32 / 64x48 / 780x1740)
+- The 18 differing words, per size: consts+0x1c0 `04001100` (clear value's place), +0x1d0 `04001104`; target state
+  +0x40..+0x64 = an exact copy of target state +0x00..+0x24 at every size (+0/+4 follow the size as the target entry:
+  `f8060299 00007c00` / `f8060299 0000bc01` / `58060299 001b2c18`; +0xc `40002000`, +0x1c 0x20000; +8 VA 0, as the target
+  entry); sampler words +0x20/+0x24 `00000fff 01024000` fixed (bit 24 set = Mesa non_normalized_coords, as expected).
+  No PDS data word differs from the clear job: the reload reads through the same bg/eot PDS data.
+- U_BG reload USC program: 10 words, **the same bytes in all 3** (no size/address in it). Role: samples the target via the
+  +0x40 image/sampler entry and writes the tile (dis.py does not decode its ops). Vendor code: taken at run time only.
+- `passes::build_load(d, geom, sync, reload)` = build + those words (+ 3D +0x4c/+0x50 bit 6 off, multi-attachment rule,
+  not in the va dump). `build_with_pass` still refuses single LOAD and points there. Test capst_c0_load_built: reload read
+  from each capture (asserted identical), 203 built words per size, diffs vs c_ld == diffs of the clear build vs c_clr
+  (9 job-own words), all 3 sizes. Not run on the phone.
