@@ -96,15 +96,24 @@ pub fn optimal_fbc_image(w: u32, h: u32, va: u64, f: Format, swz: &str) -> Resul
 pub struct Sampler { pub mag: u32, pub min: u32, pub mip: u32, pub u: u32, pub v: u32, pub w: u32,
                      pub bias: f32, pub maxlod: f32, pub aniso: u32, pub unnorm: u32, pub border: u32 }
 
-/// Sampler entry (4 words).
+/// Sampler entry (4 words). Field status (pvr/SOLVER-NOTES.md, 122 records incl. capsamp1):
+/// decoded (>= 3 values, every record): U/V address 3-bit code {0,1,2,4} at w1 13/16 (W = U at 19), aniso log2 at
+/// w1 5-7 (1..16), maxLod x2 at w1 0-4 (0, 1, 2, 4 seen), lodBias: w0 = 0xfff + bias x 256 (-2.5..2 in 0.5 steps seen),
+/// border / 2 in w2. Partial (1 bit, 2 values; the notes have no 1-bit rule): mag w1 8, min w1 10, mip w1 12, unnorm
+/// w1 24; kept from the hand fit (held-out captures), each flips exactly its bit in capsamp1. Anything never seen is
+/// refused by name.
 pub fn sampler(s: &Sampler) -> Result<[u32; 4], String> {
-    let a = |m: u32| match m { 0 => Ok(0), 1 => Ok(1), 2 => Ok(2), 3 => Ok(4), _ => Err(format!("address mode {m}")) };
+    let a = |m: u32| match m { 0 => Ok(0), 1 => Ok(1), 2 => Ok(2), 3 => Ok(4), _ => Err(format!("address mode {m} not captured")) };
     if s.mag > 1 || s.min > 1 || s.mip > 1 || s.unnorm > 1 { return Err("sampler field out of range".into()); }
-    let lod = (s.maxlod * 2.0).round() as u32;
-    if lod > 31 { return Err("maxlod".into()); }
-    let an = if s.aniso > 1 { (31 - s.aniso.leading_zeros()) << 5 } else { 0 };
+    if s.w != s.u { return Err(format!("address mode W {} != U {}: W is only captured equal to U", s.w, s.u)); }
+    let lod = match s.maxlod { x if x == 0.0 => 0, x if x == 1.0 => 2, x if x == 2.0 => 4, x if x == 4.0 => 8,
+                               x => return Err(format!("maxlod {x} not captured (0, 1, 2, 4 only)")) };
+    let an = match s.aniso { 0 | 1 => 0, 2 => 1, 4 => 2, 8 => 3, 16 => 4,
+                             x => return Err(format!("aniso {x} not captured (1, 2, 4, 8, 16 only)")) } << 5;
+    let b2 = s.bias * 2.0;
+    if b2 != b2.round() || !(-5.0..=4.0).contains(&b2) { return Err(format!("lodbias {} not captured (-2.5..2 in 0.5 steps)", s.bias)); }
     let w1 = lod | an | s.mag << 8 | s.min << 10 | s.mip << 12 | a(s.u)? << 13 | a(s.v)? << 16 | a(s.w)? << 19 | s.unnorm << 24;
-    Ok([(0xfffi32 + (s.bias * 256.0).round() as i32) as u32, w1, s.border >> 1, 0])
+    Ok([(0xfffi32 + b2 as i32 * 128) as u32, w1, s.border >> 1, 0])
 }
 
 /// Entry addresses: entry = heap base 0xf000000000 + 16 * index. Images ascend from 0x1002 (0x1000/0x1001 are the

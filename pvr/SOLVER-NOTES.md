@@ -33,8 +33,9 @@ Inputs:
     12-byte form (ISA-ALU-NOTES).
 - `tex.py`: image entry (8 words) and sampler entry (4 words) through the descriptor pair at 0x8000020c00, using
   texstate.py loaders. The variables are the numeric CONFIG keys. The records are 102 captures from cap6, cap9,
-  capst, captw, capmix3, capfbc and k03base.
-  - Variables missing from some batches are skipped (lodbias).
+  capst, captw, capmix3, capfbc, k03base and capsamp1 (122 records).
+  - lodbias is a float knob: one signed key `lodbias*256` for every record (ints too).
+  - Variables missing from some batches are skipped.
 
 ## Cross-check against hand-decoded fields: 6 of 10 reproduced at the same positions
 | set | field | hand | solver |
@@ -59,10 +60,24 @@ Inputs:
 | image | texfmt code | 16-21 table (5 values) | fit; agrees with texstate SFMT codes at 16 |
 These are not tested on held-out captures. A field counts only once a new batch predicts it.
 
+## capsamp1 (2026-12-18, 20 records added; 0 noise, 0 unknown sampler bits)
+Dumps good: all 20 exit=1 only from the picture check (want untextured 0xff0000ff, got texture 0xff4e5030, 112 words).
+| field | bits (sampler 128-bit) | values | status |
+|---|---|---|---|
+| U address | 45-46 table {0,1,2,0} + 47 set only for 3 (pair) = 3-bit code {0:0,1:1,2:2,3:4}; W copy at 51-53 | 4 | decoded (U/V now separated) |
+| V address | 48-49 + 50, same code | 4 | decoded |
+| aniso | log2 at 37-39 (1,2,4,8,16) | 5 | decoded |
+| maxLod | maxLod x2 at 32-36 (0,1,2,4 seen; bit 32 always 0) | 4 | decoded, only seen values allowed |
+| lodBias | bits 7-12 = 31 + 2 x bias (-2.5,-1,0,0.5,1,2); w0 = 0xfff + bias x 256 | 6 | decoded |
+| mag / min / mip / unnorm | 40 / 42 / 44 / 56, each flips exactly its bit | 2 | partial (no 1-bit rule in these notes) |
+smelt-cmd `texstate::sampler` reproduces all 20 words (SMELT_TEXFIX with capsamp1/out, 90 samplers equal); unseen
+maxLod / aniso / bias, W != U and address > 3 are refused by name. Filters stay on the hand fit (partial).
+Home screen: nearest + clampToEdge (addr 2) and clampToZero (addr 3 + border tb) are covered.
+
 ## Still unknown or ambiguous
 - Float sources (fmul/fadd hi/lo are partial), fma, imad, iaddk, imul, ineg, fneg, the 12-byte conversions: too few
   records per form, or no one-variable pairs.
-- Sampler aniso, maxLod, magf, lodbias: 1-2 values only.
+- Sampler mag/min/mip/unnorm: 1 bit, 2 values (partial).
 
 ## Next capture (written, not run)
 `nextjobs.py` writes `$PVRSP/solver/jobs.txt`: 10 cap6-syntax texture jobs. Each changes one variable from the cap6

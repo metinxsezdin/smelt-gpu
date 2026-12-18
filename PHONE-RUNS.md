@@ -354,3 +354,8 @@ reboot; PHONE-STOP restored. Outputs $PVRSP/capcw6/out. Kernel word 6 decoded (C
 8/8 PASS (FBC upload of non-square textures: BGRA8 16x8 8x16 32x16 16x32 64x16 16x64 64x64, RGBA16F 32x16; pvr/tools/gencapfbc2.py).
 iOS off. No hang, no reboot; PHONE-STOP restored. Outputs $PVRSP/capfbc2/out. Decoded in TEXTURE-NOTES "capfbc2".
 - shadow1 2026-12-18 05:00-05:03: iOS on, shadow mode (lib 89809e68, b75d7a6), 0 passes accepted, no gpu-host crash, interposer 6 slots; rolled back, sha 5eb6f4ad OK. Findings/fixes: INTEGRATION-NOTES "shadow1".
+
+## capsamp1 (2026-12-18 05:14-05:16)
+20/20 ran (sp_base + one sampler setting each; pvr/tools/gencapsamp.py). iOS off. Picture check FAIL expected: the default
+check wants the untextured colour 0xff0000ff, got the texture 0xff4e5030 (same 112 words in all 20). No hang, no reboot;
+PHONE-STOP restored. Outputs $PVRSP/capsamp1/out. Decoded in SOLVER-NOTES "capsamp1".

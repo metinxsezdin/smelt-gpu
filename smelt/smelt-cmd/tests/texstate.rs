@@ -8,7 +8,7 @@ fn hex(s: &str) -> u32 { u32::from_str_radix(s, 16).unwrap() }
 #[test]
 fn captured_entries_word_for_word() {
     let Ok(p) = std::env::var("SMELT_TEXFIX") else { eprintln!("SMELT_TEXFIX not set, skipped"); return };
-    let (mut ni, mut ns) = (0, 0);
+    let (mut ni, mut ns, mut nsp) = (0, 0, 0);
     for l in std::fs::read_to_string(p).unwrap().lines() {
         let (l, name) = l.split_once("  # ").unwrap();
         let (a, w) = l.split_once(" : ").unwrap();
@@ -25,10 +25,12 @@ fn captured_entries_word_for_word() {
             let s = Sampler { mag: f(1), min: f(2), mip: f(3), u: f(4), v: f(5), w: f(4), bias: a[6].parse().unwrap(),
                               maxlod: a[7].parse().unwrap(), aniso: f(8), unnorm: f(9), border: f(10) };
             assert_eq!(sampler(&s).unwrap().to_vec(), want, "sampler {name}"); ns += 1;
+            if name.starts_with("sp_") { nsp += 1; }
         }
     }
-    eprintln!("{ni} images, {ns} samplers equal");
+    eprintln!("{ni} images, {ns} samplers equal ({nsp} capsamp1)");
     assert!(ni > 50 && ns > 50);
+    assert!(nsp == 0 || nsp == 20, "capsamp1 has 20 sampler jobs, fixture has {nsp}");
 }
 
 #[test]
@@ -50,4 +52,17 @@ fn guest_images() {
     assert!(guest_linear_image(0x80_0037_1000, 0x1000, 0, 64, 64, Format::Rgba8, "rgba", 256, 1).is_err()); // too big
     assert!(guest_linear_image(0x80_0037_1000, 0x1000, 0, 4, 4, Format::Rgba8, "rgba", 16, 3).is_err()); // mips
     assert!(guest_linear_image(0x80_0037_1000, 0x1000, 0, 4, 4, Format::Astc4x4, "rgba", 16, 1).is_err());
+}
+
+#[test]
+fn sampler_refusals_named() {
+    let b = Sampler { aniso: 1, border: 4, ..Default::default() };
+    for (s, what) in [(Sampler { aniso: 3, ..b }, "aniso 3"), (Sampler { maxlod: 3.0, ..b }, "maxlod 3"),
+                      (Sampler { maxlod: 0.5, ..b }, "maxlod 0.5"), (Sampler { bias: 0.25, ..b }, "lodbias 0.25"),
+                      (Sampler { bias: 3.0, ..b }, "lodbias 3"), (Sampler { u: 2, w: 0, ..b }, "address mode W"),
+                      (Sampler { v: 4, ..b }, "address mode 4")] {
+        let e = sampler(&s).unwrap_err();
+        assert!(e.starts_with(what), "{what}: {e}");
+    }
+    assert!(sampler(&Sampler { u: 3, v: 3, w: 3, ..b }).is_ok());
 }

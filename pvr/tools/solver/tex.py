@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import texstate as TS
 
 PVRSP = os.environ.get('PVRSP', '/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17')
-BATCHES = ['cap6/out', 'capst/out', 'captw/out', 'cap9/out', 'capfbc/out', 'capmix3/out', 'k03base/out']
+BATCHES = ['cap6/out', 'capst/out', 'captw/out', 'cap9/out', 'capfbc/out', 'capmix3/out', 'k03base/out', 'capsamp1/out']
 
 def num(s):
     try: return int(s, 0)
@@ -23,6 +23,8 @@ def cfgvars(cfg, out):
             f = x['']
             for m in (1, 2, 256):
                 if float(int(f * m)) == f * m: V[f'{k}*{m}'] = int(f * m) & 0xffffffff
+    for k in ('lodbias',):                               # float knobs: one key for every record (ints too), signed
+        if k in cfg and float(cfg[k]) * 256 == int(float(cfg[k]) * 256): V[k + '*256'] = int(float(cfg[k]) * 256)
     if 'swz' in cfg: V['swz'] = sum(('rgba01'.index(c) if c in 'rgba01' else 7) << 3 * (3 - i) for i, c in enumerate(cfg['swz'][:4]))
     p = TS.texlayout(out)
     if p: V['rowPitch'] = p
