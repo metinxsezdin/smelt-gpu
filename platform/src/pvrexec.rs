@@ -233,6 +233,8 @@ pub use draw::job::Timing;
 /// Metal's pixel formats the executor renders to.
 const BGRA8: u64 = 80;
 const RGBA8: u64 = 70;
+/// BGRA8Unorm_sRGB: c0 alone, clear, stored, single sample [meas capfmt81 srgb_* 4/4, passes::AttFormat::Bgra8Srgb].
+pub const BGRA8_SRGB: u64 = 81;
 const LOAD_CLEAR: u64 = 2;
 const TRIANGLE: u64 = 3;
 
@@ -1013,8 +1015,13 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
     let p: &PassDesc = &f.passes[0];
     let (w, h) = (p.target.width, p.target.height);
     // c0 BGRA8 or RGBA8 (MTLPixelFormat 80 / 70): the same pass words (smelt-cmd passes::ios_pass_atts).
-    if !matches!(p.target.pixel_format, BGRA8 | RGBA8) {
+    // c0 BGRA8_sRGB (81): alone, clear, stored (capfmt81); more attachments, load, DontCare refused (ios_buildable names it).
+    if !matches!(p.target.pixel_format, BGRA8 | RGBA8 | BGRA8_SRGB) {
         return Err(ExecError::TargetFormat(p.target.pixel_format));
+    }
+    if p.target.pixel_format == BGRA8_SRGB && (!p.more.is_empty() || p.load != LOAD_CLEAR || p.store != 1) {
+        return Err(ExecError::Target(format!("c0 format 81 (BGRA8_sRGB) with {} more attachments, load {} store {} (measured: alone, clear, stored; capfmt81)",
+            p.more.len(), p.load, p.store)));
     }
     // c0 Load (capst c_ld_* 32x32/64x48/780x1740 alone, capmix2 h_ld3_* 32x32/64x48/128x96 in the 3-target layout)
     // or Clear, stored. DontCare (0): c0 alone only (capdc1 d_dc_{rgba8,bgra8}_* 32x32/64x48/780x1740); with more
@@ -1148,7 +1155,13 @@ pub fn ios_buildable(job: &IosJob) -> Result<(), ExecError> {
                 job.target.load, c1.format, c1.load, c1.store)));
         }
     }
-    if !matches!(job.target.format, BGRA8 | RGBA8) || !(job.more.len() <= 1 || job.more.len() == IOS_MORE.len()) {
+    // c0 BGRA8_sRGB: alone, clear, stored [meas capfmt81]; passes::ios_pass_atts with AttFormat::Bgra8Srgb.
+    if job.target.format == BGRA8_SRGB {
+        if !job.more.is_empty() || job.target.load != LOAD_CLEAR || job.target.store != 1 {
+            return Err(ExecError::Target(format!("c0 format 81 (BGRA8_sRGB) with {} more attachments, load {} store {} (measured: alone, clear, stored; capfmt81)",
+                job.more.len(), job.target.load, job.target.store)));
+        }
+    } else if !matches!(job.target.format, BGRA8 | RGBA8) || !(job.more.len() <= 1 || job.more.len() == IOS_MORE.len()) {
         return Err(ExecError::Target(format!("c0 format {} with {} more attachments (passes::ios_pass_atts: c0 RGBA8/BGRA8, alone, 2 or 3)",
             job.target.format, job.more.len())));
     }

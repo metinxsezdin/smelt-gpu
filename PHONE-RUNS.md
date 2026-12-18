@@ -388,3 +388,17 @@ differ from capst c_clr_* at every size, all relocation); prbg descriptor word 0
 Wired: ios_pass_atts (c0 DONT_CARE alone, ios_two_attachments), plan_ios / Precheck / ios_buildable (c0 DontCare alone
 stored; c0 clear + c1 115 not stored); DontCare with more attachments, c0 load + c1, stored c1 refused by name.
 Lib 05e9ccf2 (old 01fe923d in shadow1/backup-lib/libreims_vgpu.so.dc-01fe923d).
+
+## capfmt81 (2026-12-18 13:14)
+4 captri19 va jobs (pvr/tools/gencapfmt81.py, 3eac21b): srgb_o1 / srgb_o2 (clear + 2 opaque draws), srgb_pmclr /
+srgb_pmdraw (premultiplied over), c0 BGRA8Unorm_sRGB = MTLPixelFormat 81, 32x32 optimal. iOS off. 4/4 PASS, no hang,
+no reboot; PHONE-STOP restored. Outputs $PVRSP/capfmt81/out.
+Decode (smelt-cmd tests/capfmt81.rs): against capfmt a2r10_* (same shape) only 4 format words differ (5 with the
+inputs): store code 0x0080, FBC word 8a000c00, image state +0 f8062219 (all = BGRA8, capdc1) and image state +0x10
+0x110 (BGRA8 0x100: bit 4 = sRGB, the 1-bit rule). Like the 10-bit c0: 2 tile words (mask 00030002), clear DMA 2,
+clear values = linear halves rounded toward zero (0.1 0.6 0.9 1 -> 38cc2e66 3c003b33; no sRGB encode in the clear);
+the blended draw's fragment PDS/blend code is the compiled program's (8-bit form 90004004).
+Wired: AttFormat::Bgra8Srgb, srgb_clear_words (0..1 only), ios_pass_atts (c0 sRGB alone, clear, stored, optimal 32x32,
+image state +0x10 needs IosPlaces::target_state: None for the linear pm4 base -> refused by name), plan_ios / Precheck /
+ios_buildable / record_bridge accept 81 alone clear stored single sample; MSAA+resolve, load, DontCare, more
+attachments refused by name. .so not rebuilt.

@@ -25,19 +25,24 @@ pub enum AttFormat {
     /// s_a2*_3t, capmix3 s1/s2/s3_*: the same c0 store group in 1-, 2- and 3-target passes at 32x32 and 64x48].
     A2r10g10b10,
     A2b10g10r10,
+    /// BGRA8Unorm_sRGB (MTLPixelFormat 81) as c0 alone, CLEAR, stored, optimal: 2 tile words (tile mask 00030002, clear
+    /// DMA 2, clear words as the 10-bit rule), store code 0x0080 (as BGRA8), image state +0 / FBC word as BGRA8, image
+    /// state +0x10 = 0x110 (BGRA8 0x100 | bit 4) [meas capfmt81 srgb_o1/o2/pmclr/pmdraw 4/4 vs capfmt a2r10_* (same
+    /// shape: 4 differing format words) and capdc1 BGRA8 (+0, FBC, +0x10 0x100)].
+    Bgra8Srgb,
 }
 
 impl AttFormat {
     /// 32-bit words per pixel in the tile [meas: clear DMA counts].
     pub fn words(self) -> u32 {
-        if matches!(self, AttFormat::Rgba16f | AttFormat::A2r10g10b10 | AttFormat::A2b10g10r10) { 2 } else { 1 }
+        if matches!(self, AttFormat::Rgba16f | AttFormat::A2r10g10b10 | AttFormat::A2b10g10r10 | AttFormat::Bgra8Srgb) { 2 } else { 1 }
     }
     /// A2R10G10B10 or A2B10G10R10.
     pub fn ten_bit(self) -> bool { matches!(self, AttFormat::A2r10g10b10 | AttFormat::A2b10g10r10) }
     /// Format code in the store group's word B (high half at offset 0) [fit cap10/cap14].
     fn store_code(self) -> u32 {
         match self {
-            AttFormat::Rgba8 | AttFormat::Bgra8 => 0x0080,
+            AttFormat::Rgba8 | AttFormat::Bgra8 | AttFormat::Bgra8Srgb => 0x0080,
             AttFormat::Rgba16f => 0x0400,
             AttFormat::R32f => 0x6420,
             AttFormat::A2r10g10b10 | AttFormat::A2b10g10r10 => 0x2480,
@@ -983,6 +988,19 @@ pub fn half_clear_words(c: [f32; 4]) -> [u32; 2] {
 /// -0.1 kept), no 10-/2-bit quantising (alpha 0.33 -> 0x3547), no swizzle (both formats give the same words)
 /// [meas capfbc c_a2r10_0..3 / c_a2b10_0..3 + capfmt/capmix2/capmix3; discriminating: 0.6 0.3 0.33 in R, G, A].
 /// Refused: NaN/inf, |x| >= 65504 and nonzero |x| < 2^-14 (overflow and subnormal behaviour not captured).
+/// BGRA8Unorm_sRGB c0 clear value words: the 10-bit packing (linear floats as halves rounded toward zero, NOT the sRGB
+/// encode) [meas capfmt81: 0.1 0.6 0.9 1 -> 38cc2e66 3c003b33 (0.6 -> 0x38cc: toward zero), 0 0 0 0 -> 0 0]. Only
+/// components in 0..=1 (no capture outside); others refused by name.
+pub fn srgb_clear_words(c: [f32; 4]) -> Result<[u32; 2], Error> {
+    if let Some(f) = c.iter().find(|f| !(0.0..=1.0).contains(*f)) {
+        return Err(Error::Unmeasured(format!("sRGB clear component {f}: outside 0..1 not captured (capfmt81)")));
+    }
+    ten_bit_clear_words(c)
+}
+
+/// The image state word +0x10 of an sRGB c0 [meas capfmt81 4/4: 0x110; BGRA8 0x100 capdc1/build.rs s07 s12].
+pub const SRGB_IMAGE_STATE_10: u32 = 0x110;
+
 pub fn ten_bit_clear_words(c: [f32; 4]) -> Result<[u32; 2], Error> {
     let mut h = [0u32; 4];
     for (i, &f) in c.iter().enumerate() {
@@ -1072,6 +1090,8 @@ pub struct IosPlaces {
     /// 0xed entry word 2 and its value without the pass bits.
     pub ed: u64,
     pub ed_base: u32,
+    /// The colour target's image state (0xf040011000 in the captri19 va layout); None where not known (pm4 base).
+    pub target_state: Option<u64>,
 }
 
 impl IosPlaces {
@@ -1079,7 +1099,8 @@ impl IosPlaces {
     pub fn rawtex_pm4() -> IosPlaces {
         IosPlaces { pds_heap: 0xda_0000_0000, clear_values: 0x80_0039_71d0, second_word: 0x80_0039_71e0, second_word_base: 0x0400_3100,
             bg_data: 0xda_0002_0088 - 8, usc_word: 0x0009_24e0, clear_prog: 0xe0_0024_9280, bg2_prog: 0xe0_0024_9300,
-            dout_u_prog: 0xe0_0024_9380, pr_usc: 0xe0_0024_9400, ed: 0xed_0000_0d18, ed_base: 0x1040_0601 }
+            dout_u_prog: 0xe0_0024_9380, pr_usc: 0xe0_0024_9400, ed: 0xed_0000_0d18, ed_base: 0x1040_0601,
+            target_state: None }
     }
 }
 
@@ -1148,6 +1169,21 @@ pub fn ios_pass_load(width: u32, height: u32, linear: bool, spm: Option<u64>, cl
 #[allow(clippy::too_many_arguments)]
 pub fn ios_pass_atts(width: u32, height: u32, linear: bool, spm: Option<u64>, a: &[Attachment], draws: &[IosDraw],
     pl: &IosPlaces, inp: &IosInputs, load: Option<&IosLoad>) -> Result<Vec<IosBlock>, Error> {
+    if a.first().map(|c| c.format) == Some(AttFormat::Bgra8Srgb) {
+        // [meas capfmt81]: c0 alone, CLEAR, stored, optimal 32x32 only; the image state +0x10 bit 4 is ours.
+        if a.len() != 1 || a[0].load != LoadOp::Clear || !a[0].store || a[0].memoryless || load.is_some() {
+            return Err(refuse("iOS pass c0 BGRA8_sRGB: only alone, CLEAR, stored is measured (capfmt81); MSAA/resolve, LOAD, DONT_CARE, more attachments not"));
+        }
+        if linear || (width, height) != (32, 32) {
+            return Err(refuse("iOS pass c0 BGRA8_sRGB: only optimal 32x32 captured (capfmt81)"));
+        }
+        let Some(ts) = pl.target_state else {
+            return Err(refuse("iOS pass c0 BGRA8_sRGB: the target image state place is unknown (needed for +0x10 = 0x110)"));
+        };
+        let mut v = ios_pass_one(width, height, linear, spm, a, draws, pl)?;
+        v.push(IosBlock { va: ts + 0x10, words: vec![SRGB_IMAGE_STATE_10], origin: IosOrigin::Ours, name: "image state +0x10 (sRGB bit 4)" });
+        return Ok(v);
+    }
     let c0_ok = matches!(a.first().map(|c| c.format), Some(AttFormat::Bgra8 | AttFormat::Rgba8)) && a[0].store && !a[0].memoryless;
     let three = a.len() == 3 && a[1..] == ios_attachments(0)[1..];
     let c1 = ios_two_attachments(0)[1];

@@ -844,3 +844,18 @@ fn target_owner_on_run1_and_count2_passes() {
     let r = o.route(&refd);
     assert_eq!(r, if shared { Route::VendorAfterFlush } else { Route::Vendor });
 }
+
+/// capfmt81 (2026-12-18): c0 BGRA8_sRGB (81) alone, clear, stored is buildable; with more attachments, load or
+/// DontCare it is refused by name (MSAA + resolve: Precheck "samples").
+#[test]
+fn ios_capfmt81_c0_srgb_alone() {
+    use smelt_platform::pvrexec::{ios_buildable, IosAttachment, IosJob, BGRA8_SRGB};
+    let job = |load, more: Vec<IosAttachment>| IosJob {
+        target: IosAttachment { index: 0, format: BGRA8_SRGB, width: 32, height: 32, load, store: 1 },
+        more, draws: vec![], build: String::new(), clear_abgr: Some(0) };
+    assert!(ios_buildable(&job(2, vec![])).is_ok());
+    for (load, more) in [(1, vec![]), (0, vec![]), (2, vec![IosAttachment { index: 1, format: 115, width: 32, height: 32, load: 2, store: 0 }])] {
+        let e = format!("{:?}", ios_buildable(&job(load, more)).unwrap_err());
+        assert!(e.contains("format 81"), "{e}");
+    }
+}

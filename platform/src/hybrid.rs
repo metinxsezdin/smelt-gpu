@@ -47,7 +47,7 @@ pub fn record_bridge() -> Bridge {
     Box::new(move |pass: &PassView| {
         let no = |class: &str, detail: String| Refusal { class: class.into(), detail };
         let rec = pass.record.as_ref().ok_or_else(|| no("bridge-no-record", "offered without a record".into()))?;
-        if !matches!(pass.format, 70 | 80) {
+        if !matches!(pass.format, 70 | 80 | 81) {
             return Err(no("shape-c0-format", format!("c0 format {}", pass.format)));
         }
         if !matches!(rec.colors.len(), 1..=3) {
@@ -87,6 +87,12 @@ impl Precheck {
         }
         if !matches!(c0.load, 0..=2) || c0.store != 1 {
             return Err(no("LoadAction".into(), format!("c0 load {} store {}", c0.load, c0.store)));
+        }
+        // c0 BGRA8_sRGB (81): alone, clear, stored, single sample (capfmt81); MSAA + resolve refused above.
+        let f0 = rec.textures.get(&c0.texture).map_or(0, |t| t.pixel_format);
+        if f0 == 81 && (rec.colors.len() > 1 || c0.load != 2) {
+            return Err(no("shape-c0-format".into(), format!("c0 format 81 (BGRA8_sRGB) load {} with {} colour attachments (measured: alone, clear; capfmt81)",
+                c0.load, rec.colors.len())));
         }
         let (w, h) = rec.textures.get(&c0.texture).map_or((0, 0), |t| (t.width, t.height));
         let full = [0.0, 0.0, w as f64, h as f64, 0.0, 1.0];
@@ -809,8 +815,14 @@ impl Ios {
             // passes::ios_pass_load / build_load need the reload program and c0's image state from the GPU side.
             return Err(Step::Refuse("ios_pass: c0 load needs IosLoad (reload program, target state) from the layout; not wired".into()));
         }
-        let blocks = passes::ios_pass(w, h, lay.linear, None, clear, &draws, &lay.places, &lay.inputs)
-            .map_err(|e| Step::Refuse(format!("ios_pass: {e}")))?;
+        let blocks = if job.target.format == pvrexec::BGRA8_SRGB {
+            // c0 sRGB alone (capfmt81): clear words by passes::srgb_clear_words; only the zero clear reaches here.
+            let a = [passes::Attachment { format: passes::AttFormat::Bgra8Srgb, load: passes::LoadOp::Clear, store: true, memoryless: false,
+                clear: passes::srgb_clear_words([0.0; 4]).map_err(|e| Step::Refuse(format!("ios_pass: {e}")))? }];
+            passes::ios_pass_atts(w, h, lay.linear, None, &a, &draws, &lay.places, &lay.inputs, None)
+        } else {
+            passes::ios_pass(w, h, lay.linear, None, clear, &draws, &lay.places, &lay.inputs)
+        }.map_err(|e| Step::Refuse(format!("ios_pass: {e}")))?;
         Ok(Planned { job, blocks })
     }
 
