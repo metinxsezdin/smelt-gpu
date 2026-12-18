@@ -29,6 +29,8 @@ pub mod iosgpu;
 pub mod vcown;
 #[cfg(feature = "hybrid")]
 pub mod vendorgrab;
+#[cfg(feature = "hybrid")]
+pub mod vgrab_phone;
 pub mod present_host;
 #[cfg(feature = "hybrid")]
 pub mod present_route;

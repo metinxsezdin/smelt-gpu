@@ -443,7 +443,7 @@ impl IosGpu for NoGpuSide {
 /// bridge and the iOS path, with an empty iOS table, the vendor compiler that refuses and no GPU side,
 /// so it declines every pass and counts why ([`Refusals`]).
 pub fn install() {
-    offload::install(Box::new(SmeltOffload::ios(record_bridge(), IosTable::default(), Box::new(VulkanCompiler), Box::new(NoGpuSide), Limits::default())));
+    offload::install(Box::new(SmeltOffload::ios(record_bridge(), IosTable::default(), Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), Box::new(NoGpuSide), Limits::default())));
 }
 
 #[cfg(test)]

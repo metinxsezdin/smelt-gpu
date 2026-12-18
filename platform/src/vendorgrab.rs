@@ -54,8 +54,9 @@ pub struct IoctlLog {
 /// CPU-readable vendor PMR pages. Phone: mmap of the vendor's PVR fd at `pmr << 12`, `PROT_READ`, only after the
 /// 6.8 flags showed bit 0x10 (vadump2: a GPU-only PMR could SIGBUS).
 pub trait PmrMem {
-    /// `len` bytes at byte `off` of PMR `pmr` (whose allocation is `alloc_len` bytes).
-    fn read(&self, pmr: u64, alloc_len: u64, off: u64, len: u64) -> Option<Vec<u32>>;
+    /// `len` bytes at byte `off` of PMR `pmr` (allocation flags `fl`, `alloc_len` bytes). An impl must refuse
+    /// (`None`, nothing mapped) where `fl` lacks 0x10.
+    fn read(&self, pmr: u64, fl: u64, alloc_len: u64, off: u64, len: u64) -> Option<Vec<u32>>;
 }
 
 impl IoctlLog {
@@ -96,7 +97,7 @@ impl IoctlLog {
             if m.fl & 0x10 == 0 {
                 skipped.push(format!("NOREAD va {:#x} len {:#x} flags {:#x}", m.va, m.len, m.fl));
             } else {
-                put(&mut s, &mut skipped, m.va, m.fl, mem.read(m.pmr, m.len, 0, m.len));
+                put(&mut s, &mut skipped, m.va, m.fl, mem.read(m.pmr, m.fl, m.len, 0, m.len));
             }
         }
         for p in &self.p {
@@ -114,7 +115,7 @@ impl IoctlLog {
                 skipped.push(format!("NOREAD va {va:#x} len {len:#x} flags {:#x} (6.33)", a.fl));
                 continue;
             }
-            put(&mut s, &mut skipped, va, a.fl | 1 << 63, mem.read(p.pmr, a.len, off, len));
+            put(&mut s, &mut skipped, va, a.fl | 1 << 63, mem.read(p.pmr, a.fl, a.len, off, len));
         }
         self.skipped = skipped;
         s
@@ -152,7 +153,10 @@ impl VendorCompiler for GrabCompiler {
                 };
                 self.draws_run += 1;
                 let r = d.run(key).and_then(|s| vcown::find(&s)).map(Arc::new);
-                self.cache.push((key.clone(), r.clone()));
+                // A run that may go otherwise next time (no interposer yet, two kicks in the window) is not kept.
+                if !matches!(&r, Err(e) if e.starts_with(RETRY)) {
+                    self.cache.push((key.clone(), r.clone()));
+                }
                 r
             }
         };
@@ -167,6 +171,47 @@ impl VendorCompiler for GrabCompiler {
     }
 }
 
+/// Refusals of [`VendorDraw::run`] starting with this are not cached.
+pub const RETRY: &str = "retry: ";
+
+/// The phone's draw runner (off unless `SMELT_HYBRID` is set): the interposer is installed just before gpu-host's
+/// Vulkan device is made (`offload::before_device`), the draw is gpu-host's own `offload::scratch_draw`.
+pub fn phone_draw() -> Option<Box<dyn VendorDraw>> {
+    use reims_vgpu_vulkan::offload::{self, Mode};
+    if Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref()) == Mode::Off {
+        return None;
+    }
+    offload::set_before_device(crate::vgrab_phone::install_interposer);
+    Some(Box::new(PhoneDraw))
+}
+
+struct PhoneDraw;
+
+fn same_fn(k: &crate::objects::FnRef, r: &reims_vgpu_vulkan::offload::RecFn) -> bool {
+    r.library_hash == Some(k.library_hash) && r.name == k.function && r.constants == k.constants
+}
+
+impl VendorDraw for PhoneDraw {
+    fn run(&mut self, key: &ProgKey) -> Result<Snapshot, String> {
+        use crate::vgrab_phone as ph;
+        if ph::patched() == 0 {
+            return Err(format!("{RETRY}no vendor ioctl slot patched"));
+        }
+        let which = |p: &reims_vgpu_vulkan::offload::RecPipeline| {
+            same_fn(&key.vertex, &p.vertex) && p.fragment.as_deref().is_some_and(|f| same_fn(&key.fragment, f)) && p.colors == key.colors
+        };
+        ph::arm();
+        let r = reims_vgpu_vulkan::offload::scratch_draw(&which);
+        let mut snaps = ph::disarm();
+        match r {
+            None => Err(format!("{RETRY}no live pipeline of these functions and colours")),
+            Some(Err(e)) => Err(e),
+            Some(Ok(())) if snaps.len() == 1 => Ok(snaps.pop().unwrap()),
+            Some(Ok(())) => Err(format!("{RETRY}{} 3D kicks in the scratch draw's window", snaps.len())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,7 +221,7 @@ mod tests {
     /// A recorded dump as the PMR source: buffer i is PMR i.
     struct DumpMem(Snapshot);
     impl PmrMem for DumpMem {
-        fn read(&self, pmr: u64, _: u64, off: u64, len: u64) -> Option<Vec<u32>> {
+        fn read(&self, pmr: u64, _: u64, _: u64, off: u64, len: u64) -> Option<Vec<u32>> {
             let b = self.0.bufs.get(pmr as usize)?;
             b.words.get((off / 4) as usize..((off + len) / 4) as usize).map(|w| w.to_vec())
         }

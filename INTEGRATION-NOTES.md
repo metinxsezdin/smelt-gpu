@@ -667,3 +667,19 @@ drivers' layouts, not home shaders. So no field has >=3 dumps with varied values
 generalized (no guessed rules). Missing capture: vcomp-style m2v jobs (captrim2v, va att=3) for >=3 further home pipelines
 from vcomp/all, chosen to vary one thing each: a textured pipeline (sampler/texture state), one with a larger push/BDA
 block, one with a second colour attachment or different varyings count (e.g. by bind count p001, p002, p003).
+
+## 2026-12-18: vendorgrab phone side (platform/src/vgrab_phone.rs, PhoneDraw in vendorgrab.rs; offline-built)
+- Interposer: GOT slots (JUMP_SLOT/GLOB_DAT) for `ioctl` in loaded objects under `/vendor/` (or `SMELT_GRAB_LIBS`
+  substrings) -> `hook`, which calls libc's `ioctl` (dlsym) with the same args, same return; errno restored after
+  logging; bridge calls go to an `IoctlLog` per fd. Installed from `offload::before_device` (iDroid patch
+  offload-scratch-draw-…: called just before `rt::Device::new`, only while the hook is on = SMELT_HYBRID set).
+  Packed (DT_ANDROID_RELA) GLOB_DAT slots are not patched; JUMP_SLOTs are.
+- PmrMem: `FdPmrMem` maps `pmr << 12` PROT_READ only when the 6.8/6.16 flags hold 0x10, munmaps after.
+- VendorDraw: iDroid registers per made pipeline a scratch draw (16x16 colour targets, clear/store, 3 vertices,
+  wait); `PhoneDraw` matches ProgKey (fn hash/name/constants + colours), arms, draws, takes the one 130.10
+  snapshot. 0 or >1 kicks in the window, no slots patched or no live pipeline -> `retry:` refusal, not cached.
+- hybrid.rs install: `GrabCompiler::new(phone_draw())` (phone_draw is None unless SMELT_HYBRID set).
+- Tests: pass-through (result, errno, args, no callback re-entry) and PmrMem flag refusal (no mmap). count1 .so
+  now 27900a21 (previous backup/libreims_vgpu.so.count3-fc415ec6).
+- Phone must check: stderr "vendorgrab: N ioctl slot(s) in <lib>" (N>0, which libs); no hang/timeout from the draw on
+  the offload thread; snapshot cost (all readable PMRs ever mapped, 6.34 unmaps not followed: stale entries).
