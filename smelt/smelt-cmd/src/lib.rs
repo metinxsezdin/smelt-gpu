@@ -13,6 +13,7 @@ pub mod compute;
 pub mod desc;
 pub mod draws;
 pub mod fixed;
+pub mod msaa;
 pub mod mtlstate;
 pub mod passes;
 pub mod pairjob;

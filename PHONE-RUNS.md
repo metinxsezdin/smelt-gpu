@@ -360,3 +360,9 @@ iOS off. No hang, no reboot; PHONE-STOP restored. Outputs $PVRSP/capfbc2/out. De
 check wants the untextured colour 0xff0000ff, got the texture 0xff4e5030 (same 112 words in all 20). No hang, no reboot;
 PHONE-STOP restored. Outputs $PVRSP/capsamp1/out. Decoded in SOLVER-NOTES "capsamp1".
 - shadow2 2026-12-18 05:17-05:21: iOS on, shadow mode (lib aa303696, fb8d05d), 0 shadow-planned, UI slow per user (exec ~10-13 ms/pass, present gaps 1-2 s), no gpu-host crash; rolled back, sha 5eb6f4ad OK. Findings/fixes: INTEGRATION-NOTES "shadow2".
+
+## capmsaa1 (2026-12-18 05:28-05:32)
+14 captrim2v m2v jobs (samples 1/2/4/8, resolve, c0 storeOp dontcare, att 1/3; pvr/tools/gencapmsaa.py). iOS off. First
+pass stalled on an adb pull over Wi-Fi at job 5 (m2v_a1_s2_r), rerun with --from from there. Resolved jobs PASS,
+unresolved FAIL by design (NOREADBACK). No hang, no reboot; PHONE-STOP restored. Outputs $PVRSP/capmsaa1/out.
+Decoded in pvr/MSAA-NOTES.md.
