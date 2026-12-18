@@ -56,3 +56,13 @@ Command side, what exists vs missing for compute:
   kernel property sets bit 0 / gates the field is unknown. smelt-cmd: Shape::own_kernel(gs); SHAPE_SUB/SHAPE_PUSH kept
   as copied. K0 bit 20 (0x101085) set at gs 128/256/512/1024, clear at 1..64: not used yet (group size != 32 still
   refused). Shared word 6 0x02000001 in all 8. Test compute::tests::capcw6_kernel_word6.
+
+## K0 bit 20 decoded, group sizes accepted (2026-12-18, offline)
+- capcw6 (8) + capmix2c (5): the whole stream (5 blocks, 40 words) differs between captures only in kernel word 3
+  (groups x - 1), word 6 (0x1001 | (gs mod 64) << 26), word 7 ((gs - 1) << 20) and kernel K0 bit 20. Bit 20 (0x101085 vs
+  0x1085) clear at gs 1/8/16/32/64, set at 128/256/512/1024; only that bit flips (1-bit rule). Threshold bounded only
+  to 65..=128: smelt-cmd sets it at gs >= 128 and refuses 65..=127 by name ("unmeasured gap").
+- smelt-cmd compute.rs accepts group size x 1..=64 and 128..=1024 (y/z = 1); gs != 32 needs the own-kernel class shape
+  (Shape::own_kernel), else refused. SHAPE_SUB/SHAPE_PUSH kept as copied. Test capcw6_kernel_word6 rebuilds all 13
+  streams plus shared-data code/data word for word (constants DMA is 4 words in the gs 512 build, 3 elsewhere: a
+  compiler output, passed as input).

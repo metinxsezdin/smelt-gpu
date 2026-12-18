@@ -14,9 +14,10 @@
 //!   in program order) [meas: 3 layouts of 6, 9 and 6 words reproduce].
 //! - K0 PDS data size = ceil(data words / 4) [meas: 1, 2, 3].
 //! - group count x - 1 in word 3 [meas: 0, 1, 2, 6, 63 in dumps (capmix2c d_gs64_x3/x7/x64, 2026-12-18); 4 by g5].
-//! - group size x - 1 << 20 in kernel word 7 [meas: 15, 31, 63, 127 (capmix2c d_gs16/64/128)]; other sizes stay
-//!   refused because kernel word 6 and K0 also move with them (one kernel: w6 0x40001001 at 16, 0x1001 at 64 and 128;
-//!   K0 0x1085 at 16/64, 0x101085 at 128): top 7 bits 32, 0, 0 are not max_instances by any rule we can state.
+//! - group size x - 1 << 20 in kernel word 7 [meas: 0, 7, 15, 31, 63, 127, 255, 511, 1023 (capcw6, capmix2c)].
+//! - kernel K0 bit 20 = group size x >= 128 [meas: clear at 1/8/16/32/64, set at 128/256/512/1024; only that bit
+//!   moves]. Threshold bounded to 65..=128 only, so 65..=127 is refused by name. Kernel word 6 for gs != 32 only for
+//!   the own-kernel class ([`Shape::own_kernel`]). Group size y/z != 1 refused.
 //! - word 6 of shared-data and kernel blocks: 2 values each (0x02000001/0x02000004, 0x1000/0x80001001), meaning
 //!   unknown: the caller passes the value of the capture shape it reproduces ([`Shape`]).
 
@@ -113,6 +114,11 @@ pub struct Kick {
 
 /// Largest group count x with evidence (capmix2c d_gs64_x64: word 3 = 63; field width above 6 bits unknown).
 pub const MAX_GROUPS_X: u32 = 64;
+/// Kernel K0 bit 20: clear at group size x 1/8/16/32/64, set at 128/256/512/1024 (capcw6, capmix2c; nothing else in
+/// the block moves with it). Threshold only bounded to 65..=128: the gap 65..=127 is refused.
+const K0_GS_BIT: u32 = 1 << 20;
+const K0_GS_GAP_LO: u32 = 65;
+const K0_GS_GAP_HI: u32 = 127;
 const KERNEL_K0_REST: u32 = 0x1081; // usc_target 1, temps 1, unified 1: one value only [unknown as fields]
 const WB_K0: u32 = 0x4; // data size 2, the block-2 program shape [meas once]
 const T3_K0: [u32; 2] = [0xc800_0002, 0xd800_0002];
@@ -146,9 +152,20 @@ pub fn check(k: &Kick) -> Result<(), String> {
                 }
             }
         }
-        if d.group_size != [32, 1, 1] {
-            return Err(format!("group size {:?}: word 7 measured at 16/32/64/128, kernel word 6 is decoded for the \
-                own kernel only (Shape::own_kernel) and K0 bit 20 (set at >= 128) is not; only 32x1x1 built", d.group_size));
+        let [gs, gy, gz] = d.group_size;
+        if gy != 1 || gz != 1 {
+            return Err(format!("group size {:?}: y/z other than 1 never captured", d.group_size));
+        }
+        if (K0_GS_GAP_LO..=K0_GS_GAP_HI).contains(&gs) {
+            return Err(format!("group size x {gs}: in the unmeasured gap {K0_GS_GAP_LO}..={K0_GS_GAP_HI} where kernel K0 \
+                bit 20 flips (clear at 64, set at 128; threshold not bounded further)"));
+        }
+        if gs == 0 || gs > 1024 {
+            return Err(format!("group size x {gs}: measured 1..=1024 only"));
+        }
+        if gs != 32 && Shape::own_kernel(gs).map(|s| s.kernel_w6) != Ok(k.shape.kernel_w6) {
+            return Err(format!("group size x {gs}: kernel word 6 is decoded only for the own-kernel class \
+                (Shape::own_kernel), the shape's {:#x} does not match", k.shape.kernel_w6));
         }
         if d.local_bytes != 0 {
             return Err(format!("threadgroup memory {} bytes: never captured, no stream field known", d.local_bytes));
@@ -203,7 +220,8 @@ pub fn stream(k: &Kick) -> Result<Block, String> {
             ["SD_K0_DATA_SIZE", "SD_K1_DATA", "SD_K2_CODE", "", "", "", "UNKNOWN_SD_W6", ""],
             [Measured, Partial, Input, Measured, Measured, Measured, Unknown, Measured]);
         let Groups::Direct([x, _, _]) = d.groups else { unreachable!() };
-        block(&mut b, [KERNEL_K0_REST | 2 << 1, pds_off(d.kernel_data)? | K1_LOW[1], pds_off(d.kernel_code)?, x - 1, 0, 0,
+        let k0_gs = if d.group_size[0] >= 128 { K0_GS_BIT } else { 0 };
+        block(&mut b, [KERNEL_K0_REST | 2 << 1 | k0_gs, pds_off(d.kernel_data)? | K1_LOW[1], pds_off(d.kernel_code)?, x - 1, 0, 0,
             k.shape.kernel_w6, (d.group_size[0] - 1) << 20],
             ["UNKNOWN_KERNEL_K0", "KERNEL_K1_DATA", "KERNEL_K2_CODE", "GROUPS_X_MINUS_1", "", "", "UNKNOWN_KERNEL_W6",
              "GROUP_SIZE_X_MINUS_1"],
@@ -312,19 +330,24 @@ mod tests {
         let runs = [("capcw6/out/w_gs1_x7", 1, 7), ("capcw6/out/w_gs8_x7", 8, 7), ("capcw6/out/w_gs16_x7", 16, 7),
             ("capcw6/out/w_gs32_x7", 32, 7), ("capcw6/out/w_gs32_x1", 32, 1), ("capcw6/out/w_gs256_x7", 256, 7),
             ("capcw6/out/w_gs512_x7", 512, 7), ("capcw6/out/w_gs1024_x7", 1024, 7), ("capmix2c/out/d_gs16_x7", 16, 7),
-            ("capmix2c/out/d_gs64_x7", 64, 7), ("capmix2c/out/d_gs128_x7", 128, 7)];
+            ("capmix2c/out/d_gs64_x7", 64, 7), ("capmix2c/out/d_gs128_x7", 128, 7), ("capmix2c/out/d_gs64_x3", 64, 3),
+            ("capmix2c/out/d_gs64_x64", 64, 64)];
         for (n, gs, x) in runs {
             let Some(s) = cap(&format!("{n}.va")) else { continue };
             let k = rd(&s, 0x80_0037_8020, 8);
             let sh = Shape::own_kernel(gs).unwrap();
             assert_eq!((k[3], k[6], k[7]), (x - 1, sh.kernel_w6, (gs - 1) << 20), "{n}");
             assert_eq!(rd(&s, 0x80_0037_8000, 8)[6], sh.shared_w6, "{n} shared word 6");
-            if gs == 32 {
-                let mut d = disp(P + 0x1f000, vec![Dma { src: 0x80_0000_0000, ao: 0, words: 3 }], None, x);
-                (d.kernel_data, d.kernel_code) = (P + k[1] as u64, P + k[2] as u64);
-                let kk = Kick { shape: sh, barrier: false, tail: TAIL, dispatches: vec![d] };
-                assert_eq!(stream(&kk).unwrap().words[8..16], k[..], "{n} kernel block");
-            }
+            // Constants DMA size is a compiler output (Input): 4 words in the gs 512 build, 3 in the others.
+            let dmas = vec![Dma { src: 0x80_0039_8000, ao: 6, words: if gs == 512 { 4 } else { 3 } }, Dma { src: 0x80_0002_0c00, ao: 0, words: 3 }];
+            let mut d = disp(P + 0x1f000, dmas, None, x);
+            let (code, data) = shared_program(&d.shared);
+            assert_eq!((code.clone(), data.clone()), (rd(&s, P + 0x1d680, code.len()), rd(&s, P + 0x1f000, data.len())), "{n} shared");
+            (d.kernel_data, d.kernel_code, d.group_size) = (P + k[1] as u64, P + k[2] as u64, [gs, 1, 1]);
+            let kk = Kick { shape: sh, barrier: false, tail: TAIL, dispatches: vec![d] };
+            let b = stream(&kk).unwrap();
+            assert_eq!(b.words[..], rd(&s, 0x80_0037_8000, 48)[..40], "{n} whole stream");
+            assert_eq!(rd(&s, 0x80_0037_8000 + 160, 8), vec![0; 8], "{n} stream end");
             seen += 1;
         }
         if seen == 0 { eprintln!("skipped: no capcw6/capmix2c captures"); }
@@ -348,6 +371,19 @@ mod tests {
         assert!(check(&k).unwrap_err().contains("threadgroup"));
         let mut k = base();
         k.dispatches[0].group_size = [64, 1, 1];
+        assert!(check(&k).unwrap_err().contains("word 6"), "SHAPE_SUB kernel at gs 64");
+        for gs in [65, 100, 127] {
+            k.shape = Shape { shared_w6: SHAPE_SUB.shared_w6, kernel_w6: 0x1001 | (gs & 63) << 26 };
+            k.dispatches[0].group_size = [gs, 1, 1];
+            assert!(check(&k).unwrap_err().contains("gap"), "gs {gs}");
+        }
+        for gs in [1, 64, 128, 1024] {
+            k.shape = Shape::own_kernel(gs).unwrap();
+            k.dispatches[0].group_size = [gs, 1, 1];
+            assert!(check(&k).is_ok(), "gs {gs}");
+            assert_eq!(stream(&k).unwrap().words[8] & K0_GS_BIT != 0, gs >= 128);
+        }
+        k.dispatches[0].group_size = [32, 2, 1];
         assert!(check(&k).is_err());
         let mut k = base();
         k.dispatches[0].groups = Groups::Direct([1, 2, 1]);
