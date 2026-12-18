@@ -13,6 +13,10 @@
 //   att    colour attachments: 3 = c0 B8G8R8A8_UNORM + c1 R16G16B16A16_SFLOAT + c2 R32_SFLOAT (write mask 0, as iOS), 1 = c0
 //   pbin   1: after the picture, a second pipeline with VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR and its
 //          VK_KHR_pipeline_binary data written to pbout (only if the device has the extension; never fails the run)
+//   samples=S  1/2/4/8 (default 1): every colour attachment and the pipeline at S samples (MSAA)
+//   resolve=1  (samples>1) c0 resolved in the subpass into a 1-sample B8G8R8A8 target, which is then read back;
+//          samples>1 without resolve: no readback (NOREADBACK, RESULT FAIL), the dumps are the measurement
+//   st0=0  storeOp DONT_CARE for c0 (default 1 = STORE); with resolve the resolve target is always STORE
 //   small  1: descriptor arrays of 16 instead of metal2vulkan's 65536/4000 (only if the large layout is refused)
 // Interface (metal2vulkan runtime-floor layout): set 0 empty; set 1 (UPDATE_AFTER_BIND_POOL) b0 sampled image[65536],
 // b1 storage image[65536], b2-b4 sampler[4000], b5 uniform texel buffer[65536], b6 storage texel buffer[65536]
@@ -55,7 +59,7 @@ typedef VkResult (*PFN_CreatePB)(VkDevice, const PBCreateInfo *, const VkAllocat
 typedef VkResult (*PFN_GetPBData)(VkDevice, const PBDataInfo *, PBKey *, size_t *, void *);
 
 static const char *DIR = ".", *PBOUT = "o/vcomp.pbin";
-static uint32_t ATT = 3, PBIN = 0, SMALL = 0, PAD = 0, PADSZ = 0x10000, TEXHV = 0, VPE = 44, FPB = 44, FPE = 108;
+static uint32_t ATT = 3, PBIN = 0, SMALL = 0, PAD = 0, PADSZ = 0x10000, TEXHV = 0, VPE = 44, FPB = 44, FPE = 108, SAMPLES = 1, RESOLVE = 0, ST0 = 1;
 
 static int load(const char *name, uint32_t **code, size_t *len) {
   char p[512]; snprintf(p, sizeof p, "%s/%s", DIR, name); FILE *f = fopen(p, "rb"); if (!f) { printf("FAIL cannot open %s\n", p); return 1; }
@@ -76,9 +80,9 @@ static int mkbuf(VkPhysicalDevice pd, VkDevice d, VkDeviceSize size, VkBufferUsa
   CK(vkAllocateMemory(d, &ma, 0, m)); CK(vkBindBufferMemory(d, *b, *m, 0)); CK(vkMapMemory(d, *m, 0, VK_WHOLE_SIZE, 0, p));
   memset(*p, 0, size); return 0;
 }
-static int mkimg(VkPhysicalDevice pd, VkDevice d, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags use, VkImage *img, VkImageView *view, int hv) {
+static int mkimg(VkPhysicalDevice pd, VkDevice d, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags use, VkImage *img, VkImageView *view, int hv, uint32_t ns) {
   VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = {w, h, 1}, .mipLevels = 1,
-    .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = use, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    .arrayLayers = 1, .samples = (VkSampleCountFlagBits)ns, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = use, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
   CK(vkCreateImage(d, &ii, 0, img)); VkMemoryRequirements mr; vkGetImageMemoryRequirements(d, *img, &mr);
   int mt = hv ? memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) : -1;
   if (hv && mt < 0) mt = memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
@@ -104,18 +108,23 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "pbout")) PBOUT = e; else if (!strcmp(o, "small")) SMALL = v;
     else if (!strcmp(o, "pad")) PAD = v; else if (!strcmp(o, "padsz")) PADSZ = v; else if (!strcmp(o, "texhv")) TEXHV = v;
     else if (!strcmp(o, "vpe")) VPE = v; else if (!strcmp(o, "fpb")) FPB = v; else if (!strcmp(o, "fpe")) FPE = v;
+    else if (!strcmp(o, "samples")) SAMPLES = v; else if (!strcmp(o, "resolve")) RESOLVE = v; else if (!strcmp(o, "st0")) ST0 = v;
     else { printf("unknown option %s\n", o); return 2; }
   }
   if ((ATT != 1 && ATT != 3) || PAD > 16 || PADSZ < 4096 || PADSZ > (16u << 20) || TEXHV > 1
-      || !VPE || VPE > 256 || FPB >= FPE || FPE > 256 || (VPE | FPB | FPE) & 3) { printf("bad option value\n"); return 2; }
+      || !VPE || VPE > 256 || FPB >= FPE || FPE > 256 || (VPE | FPB | FPE) & 3
+      || (SAMPLES != 1 && SAMPLES != 2 && SAMPLES != 4 && SAMPLES != 8) || RESOLVE > (SAMPLES > 1) || ST0 > 1) { printf("bad option value\n"); return 2; }
   printf("CONFIGM2V att=%u pbin=%u small=%u pad=%u padsz=0x%x texhv=%u dir=%s\n", ATT, PBIN, SMALL, PAD, PADSZ, TEXHV, DIR);
   if (VPE != 44 || FPB != 44 || FPE != 108) printf("CONFIGPUSH vertex 0..%u fragment %u..%u\n", VPE, FPB, FPE);
+  if (SAMPLES != 1 || ST0 != 1) printf("CONFIGMSAA samples=%u resolve=%u st0=%u\n", SAMPLES, RESOLVE, ST0);
 
   VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2};
   VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
   VkInstance in; CK(vkCreateInstance(&ic, 0, &in)); uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(in, &n, &pd);
   VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(pd, &pp);
   printf("DEVICE %s api %u.%u.%u driver 0x%x\n", pp.deviceName, VK_VERSION_MAJOR(pp.apiVersion), VK_VERSION_MINOR(pp.apiVersion), VK_VERSION_PATCH(pp.apiVersion), pp.driverVersion);
+  if (SAMPLES != 1) { VkSampleCountFlags sc = pp.limits.framebufferColorSampleCounts; printf("MSAA colour sample counts 0x%x\n", sc);
+    if (!(sc & SAMPLES)) { printf("FAIL samples=%u not supported\n", SAMPLES); return 7; } }
   if (pp.apiVersion < VK_API_VERSION_1_2) { printf("FAIL device below Vulkan 1.2\n"); return 7; }
 
   // what the device has: Vulkan 1.2 features (device address, descriptor indexing), limits, pipeline binary
@@ -157,19 +166,23 @@ int main(int argc, char **argv) {
 
   // targets
   VkFormat fmt[3] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT};
-  VkImage img[3]; VkImageView view[3];
+  VkImage img[4]; VkImageView view[4]; VkSampleCountFlagBits ns = (VkSampleCountFlagBits)SAMPLES;
   for (uint32_t k = 0; k < ATT; k++)
-    if (mkimg(pd, d, fmt[k], W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (k ? 0 : VK_IMAGE_USAGE_TRANSFER_SRC_BIT), &img[k], &view[k], 0)) return 1;
-  VkAttachmentDescription at[3]; VkAttachmentReference cref[3];
+    if (mkimg(pd, d, fmt[k], W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (k || SAMPLES > 1 ? 0 : VK_IMAGE_USAGE_TRANSFER_SRC_BIT), &img[k], &view[k], 0, SAMPLES)) return 1;
+  if (RESOLVE && mkimg(pd, d, fmt[0], W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &img[ATT], &view[ATT], 0, 1)) return 1;
+  VkAttachmentDescription at[4]; VkAttachmentReference cref[3], rref[3];
   for (uint32_t k = 0; k < ATT; k++) {
-    at[k] = (VkAttachmentDescription){0, fmt[k], VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, k ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
-      VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, k ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
-    cref[k] = (VkAttachmentReference){k, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    at[k] = (VkAttachmentDescription){0, fmt[k], ns, VK_ATTACHMENT_LOAD_OP_CLEAR, k || !ST0 ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
+      VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, k || SAMPLES > 1 ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+    cref[k] = (VkAttachmentReference){k, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}; rref[k] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED};
   }
-  VkSubpassDescription sp = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = ATT, .pColorAttachments = cref};
-  VkRenderPassCreateInfo rpc = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = ATT, .pAttachments = at, .subpassCount = 1, .pSubpasses = &sp};
+  if (RESOLVE) { at[ATT] = (VkAttachmentDescription){0, fmt[0], VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE,
+      VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+    rref[0] = (VkAttachmentReference){ATT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}; }
+  VkSubpassDescription sp = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = ATT, .pColorAttachments = cref, .pResolveAttachments = RESOLVE ? rref : 0};
+  VkRenderPassCreateInfo rpc = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = ATT + RESOLVE, .pAttachments = at, .subpassCount = 1, .pSubpasses = &sp};
   VkRenderPass rp; CK(vkCreateRenderPass(d, &rpc, 0, &rp));
-  VkFramebufferCreateInfo fbc = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = ATT, .pAttachments = view, .width = W, .height = H, .layers = 1};
+  VkFramebufferCreateInfo fbc = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = ATT + RESOLVE, .pAttachments = view, .width = W, .height = H, .layers = 1};
   VkFramebuffer fb; CK(vkCreateFramebuffer(d, &fbc, 0, &fb));
 
   // metal2vulkan's pipeline layout
@@ -205,7 +218,7 @@ int main(int argc, char **argv) {
   VkViewport vp = {0, 0, W, H, 0, 1}; VkRect2D sc = {{0, 0}, {W, H}};
   VkPipelineViewportStateCreateInfo vps = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc};
   VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1};
-  VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+  VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = ns};
   VkPipelineColorBlendAttachmentState cba[3] = {{VK_TRUE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
     VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, 0xf}, {.colorWriteMask = 0}, {.colorWriteMask = 0}};
   VkPipelineColorBlendStateCreateInfo cbs = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = ATT, .pAttachments = cba};
@@ -228,7 +241,7 @@ int main(int argc, char **argv) {
   uint32_t *px = rp_; for (uint32_t i = 0; i < W * H; i++) px[i] = 0xdeadbeef;
   if (mkbuf(pd, d, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &ub, &um, &up)) return 1; for (int i = 0; i < 4; i++) ((uint32_t *)up)[i] = 0xff2060a0u;
   (void)tb; (void)tm; (void)tp;
-  VkImage tex; VkImageView tview; if (mkimg(pd, d, VK_FORMAT_R8G8B8A8_UNORM, 2, 2, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &tex, &tview, (int)TEXHV)) return 1;
+  VkImage tex; VkImageView tview; if (mkimg(pd, d, VK_FORMAT_R8G8B8A8_UNORM, 2, 2, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &tex, &tview, (int)TEXHV, 1)) return 1;
   VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
     .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
   VkSampler smp0; CK(vkCreateSampler(d, &sci, 0, &smp0));
@@ -277,9 +290,10 @@ int main(int argc, char **argv) {
   vkCmdEndRenderPass(cb[0]); CK(vkEndCommandBuffer(cb[0])); si.pCommandBuffers = &cb[0];
   printf("SUBMIT render\n"); fflush(stdout);
   CK(vkQueueSubmit(q, 1, &si, fe)); CK(vkWaitForFences(d, 1, &fe, VK_TRUE, 2000000000ull)); CK(vkResetFences(d, 1, &fe));
+  if (SAMPLES > 1 && !RESOLVE) { printf("NOREADBACK samples=%u without resolve\nRESULT FAIL ok=0 bad=0\n", SAMPLES); fflush(stdout); return 1; }
   vkBeginCommandBuffer(cb[1], &bg);
   VkBufferImageCopy bic = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}};
-  vkCmdCopyImageToBuffer(cb[1], img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bic);
+  vkCmdCopyImageToBuffer(cb[1], img[RESOLVE ? ATT : 0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bic);
   VkBufferMemoryBarrier bb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = rb, .size = VK_WHOLE_SIZE};
   vkCmdPipelineBarrier(cb[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, 0, 1, &bb, 0, 0);
