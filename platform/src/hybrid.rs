@@ -236,6 +236,12 @@ pub struct Program {
 pub struct VendorPrograms {
     pub vertex: Program,
     pub fragment: Program,
+    /// The vendor job's draw found in its GPU memory (`vcown::find`): placed whole by the GPU side
+    /// (`vcown::place`), its programs at their own VAs. None: `vertex`/`fragment` are written as they are.
+    pub placed: Option<Arc<crate::vcown::VendorFound>>,
+    /// The job's own data (vertex/index buffers, textures) is the vendor job's: true only when the caller states
+    /// that the pass is the very draw the vendor job captured (vcown v2: vcomp m2v_fixed's own buffers).
+    pub data_is_the_jobs: bool,
 }
 
 /// Step (a): the Vulkan side (hybrid) compiles the pipeline's metal2vulkan SPIR-V through the vendor Vulkan
@@ -245,15 +251,44 @@ pub trait VendorCompiler: Send {
     fn programs(&mut self, key: &ProgKey) -> Result<VendorPrograms, Step>;
 }
 
-/// Today's Vulkan side: it can compile, but taking the compiled words out of the vendor pipeline is not
-/// measured (INTEGRATION-NOTES 2026-12-18 "hook wired"): which VA ranges of a captrim2v-style job hold the
-/// vertex/fragment USC code and their PDS programs, and whether those words run unchanged at our addresses.
-/// Until then every pass is refused here.
+/// Today's Vulkan side: it can compile, and finding the compiled programs in a vendor job's GPU memory is
+/// `vcown::find` (vcown v2 PASS 2026-12-18 03:08). Reading that memory from inside gpu-host after the vendor
+/// pipeline's job ran is not built (needs a phone run), so every pass is still refused here.
 pub struct VulkanCompiler;
 
 impl VendorCompiler for VulkanCompiler {
     fn programs(&mut self, key: &ProgKey) -> Result<VendorPrograms, Step> {
-        Err(Step::Refuse(format!("{} + {}: extracting the vendor-compiled programs is not measured", key.vertex.function, key.fragment.function)))
+        Err(Step::Refuse(format!("{} + {}: reading the vendor job's GPU memory from gpu-host is not built", key.vertex.function, key.fragment.function)))
+    }
+}
+
+/// The vendor side from a dump of the vendor job's GPU memory (vadump format, e.g. vcomp `m2v_fixed.va.ta3d`):
+/// `vcown::find` on it, for the one key the dump is the compile of; any other key is refused.
+pub struct DumpCompiler {
+    pub key: ProgKey,
+    pub found: Arc<crate::vcown::VendorFound>,
+    pub data_is_the_jobs: bool,
+}
+
+impl DumpCompiler {
+    pub fn load(dump: &std::path::Path, key: ProgKey, data_is_the_jobs: bool) -> Result<DumpCompiler, String> {
+        let v = smelt_cmd::snap::Snapshot::load_va(dump)?;
+        Ok(DumpCompiler { key, found: Arc::new(crate::vcown::find(&v)?), data_is_the_jobs })
+    }
+}
+
+impl VendorCompiler for DumpCompiler {
+    fn programs(&mut self, key: &ProgKey) -> Result<VendorPrograms, Step> {
+        if *key != self.key {
+            return Err(Step::Refuse(format!("{} + {}: not the pipeline the vendor dump compiled", key.vertex.function, key.fragment.function)));
+        }
+        let f = &self.found;
+        Ok(VendorPrograms {
+            vertex: Program { va: f.vertex.0, words: f.vertex.1.clone() },
+            fragment: Program { va: f.fragment.0, words: f.fragment.1.clone() },
+            placed: Some(Arc::clone(f)),
+            data_is_the_jobs: self.data_is_the_jobs,
+        })
     }
 }
 
@@ -276,8 +311,9 @@ pub struct IosLayout {
 
 /// The GPU side of the iOS path.
 pub trait IosGpu: Send {
-    /// The job's layout, or a refusal.
-    fn layout(&mut self, job: &IosJob) -> Result<IosLayout, Step>;
+    /// The job's layout with its draws' programs (a placed vendor draw moves the ISPA slot and pass places),
+    /// or a refusal.
+    fn layout(&mut self, job: &IosJob, progs: &[VendorPrograms]) -> Result<IosLayout, Step>;
     /// Writes the blocks and the job's own data, kicks it.
     fn kick(&mut self, job: &IosJob, blocks: &[IosBlock]) -> Result<Kicked, Step>;
     /// c0 after the fence.
@@ -289,7 +325,7 @@ pub trait IosGpu: Send {
 /// [`PvrExecutor`] as the GPU side. Its own runs are rawtri-input jobs; assembling `IosBlock`s into a job
 /// (snapshot) of its own is not built, so it refuses at `layout` (no GPU touched).
 impl IosGpu for PvrExecutor {
-    fn layout(&mut self, _job: &IosJob) -> Result<IosLayout, Step> {
+    fn layout(&mut self, _job: &IosJob, _: &[VendorPrograms]) -> Result<IosLayout, Step> {
         if self.hung() {
             return Err(Step::Fault("executor hung earlier".into()));
         }
@@ -334,7 +370,7 @@ impl Ios {
             let key = ProgKey { vertex: d.vertex.clone(), fragment: d.fragment.clone(), colors: colors.clone() };
             progs.push(self.compiler.programs(&key).map_err(|e| tag("vendor-compile", e))?);
         }
-        let lay = self.gpu.layout(&job).map_err(|e| tag("layout", e))?;
+        let lay = self.gpu.layout(&job, &progs).map_err(|e| tag("layout", e))?;
         if lay.ispa.len() != job.draws.len() {
             return Err(Step::Fault(format!("layout: {} ISPA words for {} draws", lay.ispa.len(), job.draws.len())));
         }
@@ -342,7 +378,8 @@ impl Ios {
             ispa_va,
             ispa,
             blend: true, // plan_ios accepts premultiplied over only
-            programs: vec![(p.vertex.va, p.vertex.words.clone()), (p.fragment.va, p.fragment.words.clone())],
+            // a placed vendor draw is written by the GPU side whole
+            programs: if p.placed.is_some() { vec![] } else { vec![(p.vertex.va, p.vertex.words.clone()), (p.fragment.va, p.fragment.words.clone())] },
         }).collect();
         let (w, h) = (job.target.width as u32, job.target.height as u32);
         let blocks = passes::ios_pass(w, h, lay.linear, None, clear, &draws, &lay.places, &lay.inputs)
@@ -376,7 +413,7 @@ fn tag(step: &str, e: Step) -> Step {
 struct NoGpuSide;
 
 impl IosGpu for NoGpuSide {
-    fn layout(&mut self, _: &IosJob) -> Result<IosLayout, Step> {
+    fn layout(&mut self, _: &IosJob, _: &[VendorPrograms]) -> Result<IosLayout, Step> {
         Err(Step::Refuse("no GPU side installed in this process".into()))
     }
     fn kick(&mut self, _: &IosJob, _: &[IosBlock]) -> Result<Kicked, Step> {
@@ -436,7 +473,7 @@ mod tests {
 
     struct NoGpu;
     impl IosGpu for NoGpu {
-        fn layout(&mut self, _: &IosJob) -> Result<IosLayout, Step> { Err(Step::Fault("unreachable".into())) }
+        fn layout(&mut self, _: &IosJob, _: &[VendorPrograms]) -> Result<IosLayout, Step> { Err(Step::Fault("unreachable".into())) }
         fn kick(&mut self, _: &IosJob, _: &[IosBlock]) -> Result<Kicked, Step> { Err(Step::Fault("unreachable".into())) }
         fn pixels(&mut self, _: &IosJob) -> Result<Pixels, Step> { Err(Step::Fault("unreachable".into())) }
         fn poison_keep(&self) {}

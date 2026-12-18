@@ -15,6 +15,8 @@
 //! fragment buffers and the textures stay the base's (where the vendor program's PDS DMAs read them is not
 //! measured), so a kick is refused unless the caller states that the job is the base's own draw
 //! ([`IosBase::base_data_is_the_jobs`], e.g. replaying pm4).
+//! A vendor draw (`VendorPrograms::placed`, vcown v2) is placed over the base in `layout` by `vcown::place`; its kick
+//! is allowed only when the job's data is the vendor job's own (`data_is_the_jobs`), else refused the same way.
 //!
 //! The kick goes through a [`Kicker`]: [`ReplayKicker`] is `PvrExecutor::run_replay` (smelt-kmd: imports, the
 //! target wrapped from host memory, fences, hang = poison and keep), synchronous, so its fence is already decided
@@ -100,6 +102,14 @@ impl IosBase {
     /// The base with `blocks` written in: every block must lie inside a buffer of the base and Compiler blocks may
     /// not overlap any other block. Returns (snapshot, words written, words changed).
     pub fn assemble(&self, blocks: &[IosBlock]) -> Result<(Snapshot, usize, usize), String> {
+        assemble_on(&self.snap, blocks)
+    }
+
+}
+
+/// `blocks` written into a copy of `snap` (see [`IosBase::assemble`]).
+pub fn assemble_on(snap: &Snapshot, blocks: &[IosBlock]) -> Result<(Snapshot, usize, usize), String> {
+    {
         let span = |b: &IosBlock| (b.va, b.va + 4 * b.words.len() as u64);
         for (i, a) in blocks.iter().enumerate() {
             for b in &blocks[i + 1..] {
@@ -109,7 +119,7 @@ impl IosBase {
                 }
             }
         }
-        let mut s = self.snap.clone();
+        let mut s = snap.clone();
         let (mut n, mut changed) = (0, 0);
         for b in blocks {
             let (i, at) = s.find(b.va, b.words.len())
@@ -123,7 +133,9 @@ impl IosBase {
         }
         Ok((s, n, changed))
     }
+}
 
+impl IosBase {
     /// Why a kick of `job` is refused, if it is.
     pub fn data_refusal(&self, job: &IosJob) -> Option<String> {
         if self.base_data_is_the_jobs {
@@ -141,7 +153,7 @@ pub use gpu::*;
 #[cfg(feature = "hybrid")]
 mod gpu {
     use super::*;
-    use crate::hybrid::{IosGpu, IosLayout, Kicked, Step};
+    use crate::hybrid::{IosGpu, IosLayout, Kicked, Step, VendorPrograms};
     use crate::pvrexec::{ExecError, PvrExecutor, Replay};
     use crate::sync::{FenceWait, GpuFence};
     use reims_vgpu_vulkan::offload::Pixels;
@@ -212,28 +224,54 @@ mod gpu {
         pub base: IosBase,
         pub kicker: K,
         ran: bool,
+        /// The base with the vendor draw placed (from `layout`), and whether the job's data is the vendor job's.
+        placed: Option<(crate::vcown::Placed, bool)>,
     }
 
     impl<K: Kicker> IosExec<K> {
         pub fn new(base: IosBase, kicker: K) -> Self {
-            IosExec { base, kicker, ran: false }
+            IosExec { base, kicker, ran: false, placed: None }
         }
     }
 
     impl<K: Kicker> IosGpu for IosExec<K> {
-        fn layout(&mut self, job: &IosJob) -> Result<IosLayout, Step> {
+        fn layout(&mut self, job: &IosJob, progs: &[VendorPrograms]) -> Result<IosLayout, Step> {
             if self.kicker.hung() {
                 return Err(Step::Fault("GPU side hung earlier".into()));
             }
-            let l = self.base.layout(job).map_err(Step::Refuse)?;
+            self.placed = None;
+            let mut l = self.base.layout(job).map_err(Step::Refuse)?;
+            let found: Vec<_> = progs.iter().filter_map(|p| p.placed.as_ref().map(|f| (f, p.data_is_the_jobs))).collect();
+            if found.is_empty() {
+                return Ok(IosLayout { places: l.places, inputs: l.inputs, ispa: l.ispa, linear: l.linear });
+            }
+            if found.len() != 1 || progs.len() != 1 || l.ispa.len() != 1 {
+                return Err(Step::Refuse(format!("vendor draw: {} draws with {} placed vendor draws; vcown v2 placed one", progs.len(), found.len())));
+            }
+            let (f, own) = found[0];
+            let p = crate::vcown::place(&self.base.snap, l.ispa[0].0, l.places.bg_data, f).map_err(Step::Refuse)?;
+            // the pass's background words follow the moved DOUT D sources; the ISPA slot is the vendor state block's
+            l.places.clear_values = p.clear_values;
+            l.places.second_word = p.second_word;
+            let w = p.snap.find(p.ispa_va, 1).map(|(i, at)| p.snap.bufs[i].words[at]).ok_or_else(|| Step::Refuse("vendor ISPA slot not mapped".into()))?;
+            l.ispa = vec![(p.ispa_va, w & !(1 << 25))];
+            self.placed = Some((p, own));
             Ok(IosLayout { places: l.places, inputs: l.inputs, ispa: l.ispa, linear: l.linear })
         }
         fn kick(&mut self, job: &IosJob, blocks: &[IosBlock]) -> Result<Kicked, Step> {
             self.ran = false;
-            if let Some(why) = self.base.data_refusal(job) {
-                return Err(Step::Refuse(why));
-            }
-            let (snap, _, _) = self.base.assemble(blocks).map_err(Step::Refuse)?;
+            let snap = match &self.placed {
+                // vcown v2 proved the vendor job's own draw data only; a guest's buffers/textures are not placed
+                Some((_, false)) => return Err(Step::Refuse("vendor draw placed, but the job's data (vertex/index buffers, \
+                    textures) is not placed: v2 drew the vendor job's own data; writing the guest's there is not measured".into())),
+                Some((p, true)) => assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0,
+                None => {
+                    if let Some(why) = self.base.data_refusal(job) {
+                        return Err(Step::Refuse(why));
+                    }
+                    self.base.assemble(blocks).map_err(Step::Refuse)?.0
+                }
+            };
             let k = self.kicker.kick(&snap)?;
             self.ran = true;
             Ok(k)
@@ -341,7 +379,7 @@ mod tests {
     fn after_a_hang_layout_faults() {
         let poisoned = Arc::new(Mutex::new(1));
         let mut g = IosExec::new(base(), Fake { fence: FenceWait::Signalled, got: Default::default(), poisoned });
-        assert!(matches!(g.layout(&job()), Err(Step::Fault(_))));
+        assert!(matches!(g.layout(&job(), &[]), Err(Step::Fault(_))));
     }
 
     #[test]
@@ -360,5 +398,73 @@ mod tests {
         b.base_data_is_the_jobs = false;
         let mut g = IosExec::new(b, Fake { fence: FenceWait::Signalled, got: Default::default(), poisoned: Default::default() });
         assert!(matches!(g.kick(&job(), &[]), Err(Step::Refuse(w)) if w.contains("not placed")));
+    }
+
+    fn job1() -> IosJob {
+        use crate::objects::{FnRef, VertexLayout};
+        use crate::translate::IndexDesc;
+        let f = FnRef { library_hash: [0; 32], function: "m2v_fixed".into(), constants: Vec::new() };
+        let index = IndexDesc { index_type: 0, buffer: reims_vgpu_vulkan::core::platform::ObjId(0), offset: 0, values: vec![] };
+        let d = crate::pvrexec::IosDrawPlan { vertex: f.clone(), fragment: f, primitive: 3, index, vertices: (0, 0),
+            layout: VertexLayout { layouts: vec![], attributes: vec![] }, vertex_buffers: vec![], fragment_buffers: vec![],
+            fragment_textures: vec![], fragment_samplers: vec![], viewport: [0.0; 6], scissor: [0; 4],
+            vertex_program: String::new(), fragment_program: String::new() };
+        IosJob { draws: vec![d], ..job() }
+    }
+
+    /// vcown v2 (PHONE-RUNS 2026-12-18 03:08, PASS) through the driver path: DumpCompiler finds the vendor draw in
+    /// vcomp's dump, IosExec places it over pm4 in `layout`, ios_pass builds pm4's pass words at the moved places, the
+    /// fake kicker gets the snapshot; every word of vcown/v2/tri_va.bin must be in it, equal. Inputs from $PVRSP at
+    /// run time (skipped if absent).
+    #[test]
+    fn vcown_v2_job_words_through_the_vendor_draw_path() {
+        use crate::hybrid::{DumpCompiler, ProgKey, VendorCompiler};
+        use smelt_cmd::passes::{ios_pass, IosDraw};
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let sp = std::path::PathBuf::from(sp);
+        let (pm4, dump, v2) = (sp.join("ios3pm/pm4"), sp.join("vcomp/out/m2v_fixed.va.ta3d"), sp.join("vcown/v2"));
+        if !pm4.join("tri.cmd").exists() || !dump.exists() || !v2.join("tri_va.bin").exists() {
+            return println!("SKIP: no pm4 / vcomp / vcown v2 in $PVRSP");
+        }
+        let j = job1();
+        let key = ProgKey { vertex: j.draws[0].vertex.clone(), fragment: j.draws[0].fragment.clone(), colors: vec![(0, 80)] };
+        let mut c = DumpCompiler::load(&dump, key.clone(), true).unwrap();
+        // The 2x2 texture is not in vcomp's dump; mkvcown synthesised its page (all texels 0xff2060a0), so does the test.
+        Arc::get_mut(&mut c.found).unwrap().bufs.push(Buf { va: 0x80_0038_5000, flags: 0xa900_0000_0000_0033, words: vec![0xff20_60a0; 0x400] });
+        let mut other = key.clone();
+        other.colors = vec![(0, 81)];
+        assert!(matches!(c.programs(&other), Err(Step::Refuse(_))));
+        let progs = vec![c.programs(&key).unwrap()];
+        assert_eq!(progs[0].vertex.va >> 32, 0xe0);
+
+        let got = Arc::new(Mutex::new(None));
+        let base = IosBase::load_pm4(&pm4).unwrap();
+        let mut g = IosExec::new(base, Fake { fence: FenceWait::Signalled, got: got.clone(), poisoned: Default::default() });
+        let l = g.layout(&j, &progs).unwrap();
+        let d = IosDraw { ispa_va: l.ispa[0].0, ispa: l.ispa[0].1, blend: true, programs: vec![] };
+        let blocks = ios_pass(32, 32, true, Some(crate::vcown::PM4_SPM.0), 0xff40_0000, &[d], &l.places, &l.inputs).unwrap();
+        g.kick(&j, &blocks).map_err(|e| format!("{e:?}")).unwrap();
+        let snap = got.lock().unwrap().take().unwrap();
+        let want = Snapshot::load_tri(&v2).unwrap();
+        let (mut same, mut diff, mut missing) = (0, Vec::new(), Vec::new());
+        for b in &want.bufs {
+            for (k, &x) in b.words.iter().enumerate() {
+                let a = b.va + 4 * k as u64;
+                match snap.find(a, 1) {
+                    Some((i, at)) if snap.bufs[i].words[at] == x => same += 1,
+                    Some((i, at)) => diff.push((a, snap.bufs[i].words[at], x)),
+                    None => missing.push(a),
+                }
+            }
+        }
+        println!("vcown v2: {same} words equal, {} differ, {} unmapped", diff.len(), missing.len());
+        assert!(diff.is_empty(), "first differing (va, ours, v2): {:x?}", &diff[..diff.len().min(8)]);
+        assert!(missing.is_empty(), "first unmapped: {:x?}", &missing[..missing.len().min(8)]);
+
+        // the same vendor draw for a guest job whose data is not the vendor job's: refused at the kick
+        let mut c2 = DumpCompiler { key: key.clone(), found: c.found.clone(), data_is_the_jobs: false };
+        let progs = vec![c2.programs(&key).unwrap()];
+        g.layout(&j, &progs).unwrap();
+        assert!(matches!(g.kick(&j, &blocks), Err(Step::Refuse(w)) if w.contains("not placed")));
     }
 }

@@ -531,3 +531,18 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   **Unverified**: `RecBuffer` reads rt's buffer right after `endEncoding`; guest writes until commit, or guest pages
   reims syncs into rt buffers at commit (copied.rs merge), would be missed. Harmless while the table is empty; check
   before index ranges/pixels matter.
+
+## 2026-12-18 vcown v2 in the driver (offline)
+- platform/src/vcown.rs: `find` (vendor side: the VDM-stream draw roots of gfxreach.py ported, 28 ranges equal to
+  gfxreach on vcomp m2v_fixed) and `place` (pm4 base + vendor draw at its own VAs, PDS shared data moved, background
+  DOUT D sources moved, TA +0x18 record repointed, overlapping base buffers dropped, SPM / image-state cuts checked zero).
+  hybrid.rs: `VendorPrograms.placed/data_is_the_jobs`, `DumpCompiler` (vendor dump -> find, one key only);
+  `IosGpu::layout` takes the programs. iosgpu.rs `IosExec`: places in `layout` (ISPA = vendor state block + 8, pass
+  places follow the moved sources), kick lifted only when the job's data is the vendor job's own.
+- Test (iosgpu `vcown_v2_job_words_through_the_vendor_draw_path`, $PVRSP inputs): 447488 v2 words equal, 0 differ,
+  0 unmapped, via DumpCompiler -> IosExec::layout -> ios_pass -> fake kicker.
+- Still refused / one dump only: any vendor dump whose buffer list is not vcomp's (`VCOMP_BUFS`): which buffers to
+  bring, vendor background slots (+0xb0/+0xc0), vendor TA record 0x8000020d80, 0xda0001f080. Guest data not placed.
+- **Needs a phone run**: reading the vendor job's GPU memory from inside gpu-host after Vulkan's job (VulkanCompiler
+  still refuses); the 2x2 texture page missing from the dump (test synthesises it as mkvcown did); a second vendor
+  capture with shifted allocation to generalise the one-dump rules; a kick of this snapshot through ReplayKicker.
