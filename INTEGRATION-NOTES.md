@@ -697,3 +697,13 @@ not explained). place() not yet run on blurds/afford (its programs at 0xe00024a0
 Census 1300 dumps, 7 accepted. vcown v2 447488 words still equal.
 Next capture (minimal): two more pipelines with luma's fragment shape (std_vert1_lph + a fragment using ImageFetch,
 e.g. vcomp/all rows with luma_boost-like push 44..92) to see if the 0xe000245680/0xf04000fff0 placement is a rule.
+
+## 2026-12-18 present_route wired into hybrid.rs (feature `hybrid`)
+- `SmeltOffload.routing: Option<Routing>` (`None` in `install()`, so today's behaviour is unchanged). `Routing::new(mode, target)`
+  is inert unless mode is `Replace`: shadow never calls `target`, never records, and `hybrid::present` always answers
+  `Route::Vulkan("off")` and runs the Vulkan present (test `shadow_mode_never_presents_directly_and_replace_does`).
+- Replace: a pass we drew -> `target(pass)` gives `(Drawable, fence)` -> `route.drew(surface)`; declined/faulted pass (or
+  no drawable) -> `route.vulkan_drew(surface)`. Surface = colour attachment 0's texture id. `hybrid::present(route, surface,
+  mem, disp, vulkan)` returns early on `Route::Direct`, else calls `vulkan()`.
+- Still open: a real `target` (drawable + fence from the GPU side) and the call of `hybrid::present` from reims' present hook.
+  Tests need the nightly toolchain (stable fails in reims-vgpu-vulkan os/macos.rs).

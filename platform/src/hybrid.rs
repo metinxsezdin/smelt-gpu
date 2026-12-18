@@ -29,6 +29,8 @@ use crate::cmd::CommandList;
 use crate::objects::FnRef;
 use crate::pvrexec::{self, ExecError, IosJob, IosTable, PvrExecutor};
 use crate::sync::{GpuFence, Limits, ResourceId, Sync};
+use crate::guestmem::{GuestMem, Wrapper};
+use crate::present_route::{Display, Drawable, PresentRoute, Route};
 
 /// What runs a pass's commands: `Ok(None)` declines.
 pub type Runner = Box<dyn FnMut(&CommandList) -> Result<Option<Pixels>, String> + Send>;
@@ -145,6 +147,69 @@ pub struct SmeltOffload {
     pub run: Runner,
     /// Why passes were declined.
     pub refusals: Arc<Mutex<Refusals>>,
+    /// Direct present (replace mode only; `None` = today's behaviour).
+    pub routing: Option<Routing>,
+}
+
+// ---------------------------------------------------------------- present routing (present_route.rs)
+
+/// A fence of our executor's pass, for [`PresentRoute`].
+pub type RouteFence = Box<dyn GpuFence + Send>;
+impl GpuFence for RouteFence {
+    fn wait(&self, timeout: Duration) -> crate::sync::FenceWait {
+        (**self).wait(timeout)
+    }
+}
+/// For a pass we drew: the drawable it wrote and the fence of its completion (`None`: not a drawable).
+pub type DrawnTarget = Box<dyn FnMut(&PassView) -> Option<(Drawable, RouteFence)> + Send>;
+
+/// The wiring of [`PresentRoute`] into the hook: inert unless the hook's mode is `Replace`, so shadow mode
+/// never calls `target` and never presents directly.
+pub struct Routing {
+    enabled: bool,
+    pub route: Arc<Mutex<PresentRoute<RouteFence>>>,
+    target: DrawnTarget,
+}
+
+impl Routing {
+    pub fn new(mode: offload::Mode, target: DrawnTarget) -> Routing {
+        let enabled = mode == offload::Mode::Replace;
+        Routing { enabled, route: Arc::new(Mutex::new(PresentRoute::new(enabled))), target }
+    }
+
+    /// The pass's surface: its colour attachment 0's texture.
+    fn surface(pass: &PassView) -> Option<u64> {
+        pass.record.as_deref()?.colors.iter().find(|c| c.index == 0).map(|c| c.texture)
+    }
+
+    fn after(&mut self, pass: &PassView, ran: &Result<Option<Pixels>, String>) {
+        if !self.enabled {
+            return;
+        }
+        let Some(surface) = Self::surface(pass) else { return };
+        let mut route = self.route.lock().unwrap_or_else(|p| p.into_inner());
+        match ran {
+            Ok(Some(_)) => match (self.target)(pass) {
+                Some((d, fence)) => route.drew(surface, d, fence),
+                None => route.vulkan_drew(surface),
+            },
+            _ => route.vulkan_drew(surface), // declined or faulted: the vendor/Vulkan path draws it
+        }
+    }
+}
+
+/// The present hook: shows `surface` directly when our pass drew it, else runs `vulkan` (today's present).
+///
+/// # Safety
+/// As [`PresentRoute::present`].
+pub unsafe fn present<W: Wrapper, D: Display>(route: &Mutex<PresentRoute<RouteFence>>, surface: u64, mem: &mut GuestMem<W>, disp: &mut D, vulkan: impl FnOnce()) -> Route {
+    // SAFETY: the caller's contract.
+    let r = unsafe { route.lock().unwrap_or_else(|p| p.into_inner()).present(surface, mem, disp) };
+    if r == Route::Direct {
+        return r;
+    }
+    vulkan();
+    r
 }
 
 impl SmeltOffload {
@@ -172,7 +237,7 @@ impl SmeltOffload {
                 }
             }
         });
-        SmeltOffload { bridge, run, refusals }
+        SmeltOffload { bridge, run, refusals, routing: None }
     }
 
     /// One that declines every pass.
@@ -181,6 +246,7 @@ impl SmeltOffload {
             bridge: Box::new(|_| Err(crate::bridge::Refusal { class: "declining".into(), detail: String::new() })),
             run: Box::new(|_| Ok(None)),
             refusals: Arc::new(Mutex::new(Refusals::new(Duration::from_secs(30), None))),
+            routing: None,
         }
     }
 }
@@ -197,11 +263,17 @@ impl OffloadExecutor for SmeltOffload {
                 let t = Instant::now();
                 let ran = (self.run)(&list);
                 self.refusals.lock().unwrap_or_else(|p| p.into_inner()).run_ns += ns(t);
+                if let Some(r) = self.routing.as_mut() {
+                    r.after(pass, &ran);
+                }
                 ran
             }
             Err(r) => {
                 let draws = pass.record.as_deref().map_or(0, crate::bridge::draws);
                 self.refusals.lock().unwrap_or_else(|p| p.into_inner()).count(&r.class, draws, &r.detail);
+                if let Some(r) = self.routing.as_mut() {
+                    r.after(pass, &Ok(None));
+                }
                 Ok(None)
             }
         }
@@ -619,5 +691,55 @@ mod tests {
         assert_eq!(crate::bridge::command_list(&rec).unwrap().cmds.len(), 2);
         rec.cmds.push(RecCmd::Other("setDepthBias:slopeScale:clamp:"));
         assert_eq!(crate::bridge::command_list(&rec).unwrap_err().class, "bridge-command:setDepthBias:slopeScale:clamp:");
+    }
+
+    #[test]
+    fn shadow_mode_never_presents_directly_and_replace_does() {
+        use crate::present_route::{Display, Drawable, Route};
+        use reims_vgpu_vulkan::offload::RecAttachment;
+        struct W;
+        impl crate::guestmem::Wrapper for W {
+            type Handle = ();
+            unsafe fn wrap(&mut self, _: u64, _: u64, _: u64) -> Result<(), String> { Ok(()) }
+        }
+        struct Ready;
+        impl GpuFence for Ready {
+            fn wait(&self, _: Duration) -> crate::sync::FenceWait { crate::sync::FenceWait::Signalled }
+        }
+        #[derive(Default)]
+        struct Disp(u32);
+        impl Display for Disp {
+            fn show(&mut self, _: u64, _: u64, _: u32, _: u32, _: u64) -> Result<(), String> { self.0 += 1; Ok(()) }
+        }
+        const D: Drawable = Drawable { id: 7, offset: 0x1000, w: 64, h: 32, pitch: 256 };
+        for mode in [Mode::Shadow, Mode::Replace] {
+            let asked = Arc::new(Mutex::new(0u32));
+            let a = Arc::clone(&asked);
+            let mut exec = SmeltOffload::declining();
+            exec.bridge = Box::new(|_| Ok(list()));
+            exec.run = Box::new(|_| Ok(Some(Pixels { width: 1, height: 1, bytes_per_row: 4, data: vec![0; 4] })));
+            let routing = Routing::new(mode, Box::new(move |_| { *a.lock().unwrap() += 1; Some((D, Box::new(Ready) as RouteFence)) }));
+            let route = Arc::clone(&routing.route);
+            exec.routing = Some(routing);
+            let mut rec = reims_vgpu_vulkan::offload::PassRecord::default();
+            rec.colors.push(RecAttachment { index: 0, texture: 5, load: 2, store: 1, clear: [0; 4] });
+            let pass = PassView { record: Some(Arc::new(rec)), seq: 1, width: 64, height: 32, format: 70, bytes_per_pixel: 4 };
+            assert!(exec.try_pass(&pass).unwrap().is_some());
+            let mut m = GuestMem::new(W, 0x10_0000_0000, 0x100_0000, (0x8000_0000, 0x9000_0000)).unwrap();
+            let (mut d, mut vk) = (Disp::default(), 0);
+            let r = unsafe { present(&route, 5, &mut m, &mut d, || vk += 1) };
+            if mode == Mode::Shadow {
+                assert_eq!(r, Route::Vulkan("off".into()));
+                assert_eq!((*asked.lock().unwrap(), d.0, vk), (0, 0, 1));
+            } else {
+                assert_eq!(r, Route::Direct);
+                assert_eq!((*asked.lock().unwrap(), d.0, vk), (1, 1, 0));
+                // a declined pass on the same surface: Vulkan's image is the one to present
+                exec.run = Box::new(|_| Ok(None));
+                exec.try_pass(&pass).unwrap();
+                assert!(matches!(unsafe { present(&route, 5, &mut m, &mut d, || vk += 1) }, Route::Vulkan(_)));
+                assert_eq!(vk, 1);
+            }
+        }
     }
 }
