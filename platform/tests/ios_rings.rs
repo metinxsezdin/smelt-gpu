@@ -754,3 +754,39 @@ fn bridge_count2_commands() {
     // Not triangles: as the plain draw, refused by value.
     assert_eq!(class(&with(vec![RecCmd::DrawInstanced { primitive: 4, start: 0, count: 3, instances: 1 }])), "bridge-command:value");
 }
+
+/// Target ownership (src/target_owner.rs) on the run1 record and its count2 forms: the accepted and the
+/// refused pass into the same target make one chain, so a frame with both goes vendor as a whole.
+#[test]
+fn target_owner_on_run1_and_count2_passes() {
+    use smelt_platform::target_owner::{FrameOwner, LearnedOwner, PassInfo, Route};
+    let mut infos = Vec::new();
+    for name in ["ios-accept.ops", "ios-refuse.ops"] {
+        let (Some((rec, _)), Some((list, table))) = (record(name), decode(name)) else {
+            println!("SKIP: no private fixture {name}");
+            return;
+        };
+        let ok = plan_ios(&list, &table).is_ok();
+        // count2's form of the same pass bridges to the same list, so it owns the same way.
+        let b = smelt_platform::bridge::command_list(&rec).map(|l| plan_ios(&l, &table).is_ok()).unwrap_or(false);
+        assert_eq!(ok, b, "{name}");
+        infos.push(PassInfo::from_record(&rec, ok));
+    }
+    let (acc, refd) = (infos[0].clone(), infos[1].clone());
+    assert!(acc.accepted && !refd.accepted);
+    let mut f = FrameOwner::default();
+    f.push(acc.clone());
+    assert_eq!(f.present(), [Route::Smelt]);
+    f.push(acc.clone());
+    f.push(refd.clone());
+    let shared = acc.targets.iter().any(|t| refd.targets.contains(t));
+    assert_eq!(f.present(), if shared { vec![Route::Vendor; 2] } else { vec![Route::Smelt, Route::Vendor] });
+    let mut o = LearnedOwner::new(2);
+    for _ in 0..2 {
+        assert_eq!(o.route(&acc), Route::Vendor);
+        o.present();
+    }
+    assert_eq!(o.route(&acc), Route::Smelt);
+    let r = o.route(&refd);
+    assert_eq!(r, if shared { Route::VendorAfterFlush } else { Route::Vendor });
+}

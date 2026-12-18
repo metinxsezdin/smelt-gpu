@@ -736,3 +736,30 @@ e.g. vcomp/all rows with luma_boost-like push 44..92) to see if the 0xe000245680
 - Phone run (replace): mode line + no crash; frames identical to SMELT_HYBRID_DIRECT=0; no acquire stall;
   then, once a locator/Display exist: surface ids match record vs swapchain, format 70 vs 80, fence-wait latency.
 - v0.10 cherry-pick (smelt-hybrid-v010) is untested against v0.10's swapchain.rs context.
+
+## Replace-mode target ownership (2026-12-18) [code]
+
+`platform/src/target_owner.rs` (not yet wired; hybrid.rs untouched). Within a frame, passes are chained by shared
+colour target, by loading a target, or by sampling a texture written earlier in the frame; a chain is Smelt only if
+every pass in it is accepted. The hook answers each pass at `endEncoding` (offload.rs PassRecording worker), so a
+whole frame cannot be held: `FrameOwner` (buffered, decide at present; cost = one frame of latency) is for study and
+tests only, and the hook uses `LearnedOwner::new(N)`: a target is Smelt only after N previous all-accepted frames of
+its chain; a decline mid-frame makes its chain vendor until present (`Route::VendorAfterFlush` once = wait for the
+chain's submitted Smelt work, then vendor only; never vendor -> Smelt within a frame). Tests: 6 unit, plus
+`target_owner_on_run1_and_count2_passes` in tests/ios_rings.rs (fixtures: accepted + refused pass share a target ->
+the frame goes vendor as a whole). Note: builds here need `cargo +nightly-2026-11-03` (stable 1.100 fails in
+reims-vgpu-vulkan os/macos.rs:73).
+
+Wiring in hybrid.rs (replace mode only; shadow keeps today's behaviour):
+1. `SmeltOffload` gets `owner: Option<Mutex<target_owner::LearnedOwner>>` (Some only for `Mode::Replace`, N from
+   `SMELT_HYBRID_OWNER_N`, default 3).
+2. In `try_pass`, `Ok(list)` arm, before `(self.run)(&list)`: the pre-submit verdict must exist without submitting,
+   so split `Ios::run` into `plan(&list) -> Result<Planned, Step>` (plan_ios + find + place, plus the
+   verified-in-shadow check) and `submit(Planned)`. Then
+   `let info = PassInfo::from_record(pass.record.as_deref().unwrap(), planned.is_ok());`
+   `match owner.route(&info) { Route::Smelt => submit, Route::Vendor => return Ok(None),
+   Route::VendorAfterFlush => { wait Smelt's last fence (Sync limits; Fault on timeout); return Ok(None) } }`.
+3. `Err(r)` (bridge refusal) arm: `owner.route(&PassInfo::from_record(rec, false))`; on `VendorAfterFlush` wait as in 2.
+4. A refusal from `submit` after `Route::Smelt` (late): call `owner.route(&PassInfo { accepted: false, ..info })`
+   (it then answers `VendorAfterFlush`: flush, return Ok(None)).
+5. `present_hook(surface)`: first line `owner.present()` (end of frame), whatever the route.
