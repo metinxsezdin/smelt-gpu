@@ -1,4 +1,4 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-18, 03:15)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-18, 05:10)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
@@ -21,28 +21,36 @@ shader format (AIR) to GPU code for a limited set of shapes.
 
 These are counts on a recording, not pictures. Definitions, command and ranked blockers: end of `IOS-SHADER-NEEDS.md`.
 
-## 1a. State 2026-12-18, 03:15 (new path; read this before sections 4 to 6)
+## 1a. State 2026-12-18, 05:10 (new path; read this before sections 4 to 6)
 
 Decision: shaders = iOS AIR -> metal2vulkan SPIR-V -> vendor compiler on the phone; commands, memory, submit, sync, present = ours. Own compiler paused.
 
-**Proven:** `vcomp` PASS (SPIR-V compiled by the vendor driver draws right). 90.4 % of home-screen binds (216 of 268 pipelines) convert; the other 52 are
-blocked on the A2R10G10B10 target or R32F blend, both measured on the phone (`capfmt` 10/10). The 10-bit target is built but refused at the 3D `+0xf8` bit
-until a log-mode capture. Compute: vendor-compiled kernel PASS (`vcompc`); 34 of 37 recorded kernels convert; `smelt-cmd` `compute.rs` reproduces 7 streams
-but copies word 6 and the kernel's first word (to be measured; not used for the milestone).
+**Proven on the phone:** `vcomp` PASS, `vcown` v2 PASS (our job with vendor programs: TA 1 ms, 447488 words equal), `capst` 28/28, `capfmt` 10/10,
+`capmix2` 27/27 + 2c 5/5, `capmix3` 14/14, `captw` 8/8, `capfbc`, `vcomp2` 4/4, and today `caphome1` 3/3, `caphome2` 4/4, `capcw6` 8/8 PASS, `capfbc2`
+8/8 PASS. 90.4 % of home binds convert. iOS-on runs: `count1` (hook silent, fixed a7e4682), `count2` (5077 passes, all declined; refusal list drove the
+bridge work). Details: `PHONE-RUNS.md`.
 
-**Phone runs today:** vcomp PASS, `capst` 28/28, vcompc PASS, `capfmt` 10/10, **`vcown` FAIL** (our submit with vendor programs: TA 61 ms, nothing drawn,
-guard stopped, `PHONE-STOP` set; analysis running). Details: `PHONE-RUNS.md`.
+**Built offline (all on main):**
+- Bridge (08ff35d): buffer offsets, drawPrimitives, disabled depth-stencil, drawIndexed instanceCount 1; summary/perf lines on stderr; c0 70/80, 1 or 3 atts.
+- Vendor program grab inside gpu-host: `vendorgrab.rs` (2a9d224) + phone pieces `vgrab_phone.rs` (739104e): GOT ioctl interposer on `/vendor/` libs,
+  PMR read only with flag 0x10, one 16x16 scratch vendor draw per new pipeline, cached by ProgKey. Never run on the phone yet.
+- `vcown::find` accepts 11 of 12 home m2v dumps (dcb8f13); refuses pblit (one dump); glass is found but `place` lacks its second program page.
+- Compute word 6 = 0x1001 | (gs mod 64) << 26 (a775bb0); group sizes other than 32 still refused (K0 bit 20). FBC/plain uploads non-square (71ce0bb,
+  23136ae; W/H words were swapped before); 32x8-type FBC shapes refused (two rules fit).
+- Replace mode: `present_route` wired (b61927e), `Routing` only with SMELT_HYBRID=replace, kill switch SMELT_HYBRID_DIRECT=0 (ab0b253), reims present patch
+  always still calls vkQueuePresentKHR. The surface locator places nothing yet (layout unmeasured), so Direct cannot happen. `target_owner.rs` (1b5ce22):
+  a chain of passes goes Smelt only if all are accepted; phone form LearnedOwner(N). On run1/count2 the mixed frames go all vendor.
+- Field solver `pvr/tools/solver/` (f02a06f): 1.5 s, reproduces 6 of 10 hand fields; next captures listed in $PVRSP/solver (sampler jobs useful now, ALU later).
 
-**Built offline:** `sync.rs`, `progcache.rs`, `iosgpu.rs` (IosExec on pm4 base), hybrid hook in the iDroid branch `smelt-hybrid` (off by default, not pushed; the
-Android .so builds, NDK at `~/Android/sdk/ndk/29.0.14206865`), `plan_ios`, `mtlstate.rs`, c0 load `build_load` (bit 6 unmeasured), `draw_tri` fixed
-(the known failure in section 3 is gone). Bridge recorded pass -> CommandList is in (`ffd8fd5`), refusal counter included.
+**In progress:** wiring target_owner (split `Ios::run` into plan/submit), "smelt-surface:" logging for the surface layout, final .so rebuild into
+`$PVRSP/hybrid/count1` and `$PVRSP/hybrid/shadow1` (scripts ready, not run; coordinator reads them first).
 
-**First milestone, what blocks it:** (1) rt -> CommandList bridge: in progress; (2) `vcown`: vendor programs in our job; (3) c0 load bit 6 and the 10-bit bit
-(a `capmix` pack is being prepared); then (4) a shadow run with iOS on, which needs the user's explicit yes. A plan accepts a pass only if all its draws
-are supported; home-screen passes mix draws, so the refusal counter guides which coverage to add first.
+**Next, in order:** (1) iOS-on shadow run (needs explicit yes): check "vendorgrab: N slot(s)" N>0, no 500 ms timeouts, one kick per scratch draw, refusal
+summary, smelt-surface lines, shadow pixel matches; (2) build the surface locator from those lines (BGRA 80 vs RGBA 70); (3) cut refusals in mixed chains;
+(4) replace run (separate yes).
 
-**Other facts:** Mesa main has Volcanic texstate/pbestate/cdm/pds/ipf/lls XML (a hint only; captures decide); no Volcanic vdm/ppp/cr. Pipeline binary: the
-device reports feature 0, not usable. Perf counters: planned after the bridge. Long-run test tool: the user said not needed.
+**Other facts:** Mesa Volcanic XML is a hint only. Pipeline binary unusable (feature 0). Long-run test tool not needed. iDroid branches smelt-hybrid and
+smelt-hybrid-v010 are local only (user: don't push, no fork). Phone stays on v0.9.
 
 ## 2. Rules from the user (keep them)
 
