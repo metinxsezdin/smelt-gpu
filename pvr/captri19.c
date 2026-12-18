@@ -28,6 +28,7 @@
 //            5 DST_ALPHA/ZERO (a ONE/ZERO), 6 CONSTANT_COLOR/ONE_MINUS_CONSTANT_COLOR, constants (0.25,0.5,0.75,1) (a: CONSTANT_ALPHA)
 //            7 erase (capst): ZERO, ONE_MINUS_SRC_ALPHA (rgb and a); half=1 models blend 1, 2, 3 and 7
 //   fmt0     also a2r10 (A2R10G10B10_UNORM_PACK32) and a2b10 (A2B10G10R10_UNORM_PACK32) (capfmt): needs expect= and expclr=
+//            bgra8srgb (B8G8R8A8_SRGB, capfmt81, MTLPixelFormat 81): same rules, memory words B,G,R,A bytes, tol per byte
 //            (and expect1= with draws=2) as memory words; tol= then counts per field (10,10,10,2 bits), no byte swap
 //   expclr   memory word expected where only the clear is (capfmt; any fmt0)
 //   fmtq     1 (capfmt): print FORMATQ (optimal/linear features, COLOR_ATTACHMENT and _BLEND bits) of A2R10G10B10, A2B10G10R10
@@ -159,7 +160,7 @@ static float h2f(uint16_t h) { uint32_t e = h >> 10 & 31, m = h & 1023; float v 
   return h >> 15 ? -v : v; }
 static uint32_t EXPCLR = 0, HAVE_EXPCLR = 0, FMTQ = 0, FMTCHK = 0;
 static uint32_t FMT0 = 9, TRM = 0, LDM = 0, DCM = 0, STM = 0, INATTK2 = 9, NOCHECK = 0;
-static VkFormat afmt(uint32_t k) { return k == 4 ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : k == 5 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : k == 1 ? VK_FORMAT_B8G8R8A8_UNORM : k == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : k == 3 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM; }
+static VkFormat afmt(uint32_t k) { return k == 6 ? VK_FORMAT_B8G8R8A8_SRGB : k == 4 ? VK_FORMAT_A2R10G10B10_UNORM_PACK32 : k == 5 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : k == 1 ? VK_FORMAT_B8G8R8A8_UNORM : k == 2 ? VK_FORMAT_R16G16B16A16_SFLOAT : k == 3 ? VK_FORMAT_R32_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM; }
 static uint16_t half(float f) { // f in [0, 1]; values below 2^-14 (never used: texels are 0 or >= 1/255... 0 only) flush to 0
   if (f < 6.2e-5f) return 0; uint32_t b; memcpy(&b, &f, 4); uint32_t e = (b >> 23 & 255) - 127 + 15, m = b & 0x7fffff;
   uint32_t h = e << 10 | m >> 13; if (m >> 12 & 1) h++; return (uint16_t)h; } // round half up on the dropped bits
@@ -304,7 +305,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "uprow")) UPROW = v; else if (!strcmp(o, "wmask")) WMASK = v; else if (!strcmp(o, "natt")) NATT = v;
     else if (!strcmp(o, "attfmts")) { char *t = e; for (uint32_t k = 1; k < 4 && t && *t; k++) { const char *nm[4] = {"rgba8", "bgra8", "rgba16f", "r32f"}; size_t l = strcspn(t, ",");
         uint32_t f = 9; for (uint32_t j = 0; j < 4; j++) if (strlen(nm[j]) == l && !strncmp(t, nm[j], l)) f = j; if (f == 9) { printf("bad attfmts\n"); return 2; } AFMT[k] = f; t = t[l] ? t + l + 1 : 0; } }
-    else if (!strcmp(o, "fmt0")) { if (!strcmp(e, "rgba16f")) FMT0 = 2; else if (!strcmp(e, "r32f")) FMT0 = 3; else if (!strcmp(e, "a2r10")) FMT0 = 4; else if (!strcmp(e, "a2b10")) FMT0 = 5; else { printf("bad fmt0\n"); return 2; } }
+    else if (!strcmp(o, "fmt0")) { if (!strcmp(e, "rgba16f")) FMT0 = 2; else if (!strcmp(e, "r32f")) FMT0 = 3; else if (!strcmp(e, "a2r10")) FMT0 = 4; else if (!strcmp(e, "a2b10")) FMT0 = 5; else if (!strcmp(e, "bgra8srgb")) FMT0 = 6; else { printf("bad fmt0\n"); return 2; } }
     else if (!strcmp(o, "attbl") || !strcmp(o, "attwm")) { char *t = e; int bl = o[3] == 'b'; for (int k = 0; k < 3; k++) { char *q; long x = strtol(t, &q, 0);
         if (q == t || x < 0 || x > (bl ? 7 : 15)) { printf("bad %s\n", o); return 2; } if (bl) ATTBL[k] = (int)x; else ATTWM[k] = (uint32_t)x; if (*q != ',') break; t = q + 1; }
       if (bl) HAVE_ATTBL = 1; }
@@ -860,7 +861,7 @@ int main(int argc, char **argv) {
       if (edge) { skip++; continue; }
       inside += cov;
       if (cov) { int k = 0; while (k < 8 && hn[k] && hw[k] != w) k++; if (k < 8) { hw[k] = w; hn[k]++; } }
-      uint32_t md = AFMT[READATT] >= 4 ? maxdiff10(w, want) : maxdiff(w, want); if (md > worst) worst = md;
+      uint32_t md = AFMT[READATT] == 4 || AFMT[READATT] == 5 ? maxdiff10(w, want) : maxdiff(w, want); if (md > worst) worst = md;
       if (md <= TOL) ok++; else if (bad++ < 8) printf("BAD x=%u y=%u got 0x%08x want 0x%08x\n", x, y, w, want);
     }
     row[rl] = 0; if (W <= 64 && H <= 64) printf("ROW %3u %s\n", y, row);

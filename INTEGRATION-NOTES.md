@@ -842,3 +842,20 @@ Wiring in hybrid.rs (replace mode only; shadow keeps today's behaviour):
      passes is refused as Shader (cause printed next run). Missing: 2-att layout and that Shader cause.
   Only #1 meets "1 att"; it is the next target.
 - Lib rebuilt (sha256 ab5f68a3..., previous in shadow1/backup-lib/libreims_vgpu.so.shadow2-aa303696).
+
+## 2026-12-18: shadow run 3 refusals primitive_image and c0 format 81 (offline)
+(a) primitive_image_vertex + primitive_image_fragment (lib 88b0364afbfa, RenderBox RB::Shader): the vertex function is
+attribute-less vertex pulling. Its metallib metadata (run1 blobs/88b0364a...) has only air.vertex_id (ushort vid) plus
+air.buffer args RB::Shader::PrimitiveGlobals (view_matrix, edges, corner_radii, inner_insets, unit_w, depth, stroke_radius,
+distance_param, alpha) and RB::Shader::Globals/ImageGlobals; outputs position, primitive_position, image_coord (+image_w under
+function constant image_needs_w). No MTLVertexDescriptor, so vertex_layout = None is the truth, not a recording gap.
+Gap (not implemented): (1) these shaders are not in vcomp/all (no m2v SPIR-V; 0 rows of 268), so plan_ios has nothing to grab;
+(2) pvrexec.rs:1075 and hybrid.rs:134 require one index-fetched vertex buffer layout. An attribute-less path needs the globals
+bound as uniform/storage + VertexIndex in the m2v SPIR-V and a pvrexec branch with no vertex fetch: no measured capture covers
+either. Wiring when it exists: hybrid.rs pipeline() accept `p.vertex_layout.is_none()` only when the m2v row for the pair is
+marked attribute-less; pvrexec.rs skip the `layout`/vbs block for that case. Next step: add the 88b0364a functions to vcomp/all.
+(b) c0 format 81 = MTLPixelFormat BGRA8Unorm_sRGB (smelt/tools/m0_census.py; run1 census c0 BGRA8Unorm_sRGB/memoryless/
+clear/resolve/x2). Never measured (capfmt is a2r10/a2b10/r32f). Prepared, NOT run: $PVRSP/capfmt81 (4 jobs, README one-line run,
+runcap --list 0 problems), generator pvr/tools/gencapfmt81.py, captri19 fmt0=bgra8srgb (B8G8R8A8_SRGB, tol per byte).
+After a PASS: passes::ios_pass_atts / hybrid.rs:51 may admit 81 with the Vulkan target B8G8R8A8_SRGB (single-sample only;
+the 2x MSAA+resolve variant stays refused until measured).
