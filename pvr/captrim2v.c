@@ -5,6 +5,8 @@
 //
 //   captri dir=D [att=3|1] [pbin=0|1] [pbout=o/vcomp.pbin] [small=0|1]
 //   pad=N padsz=S  N (<=16) extra host-visible buffers of S*(i+1) bytes made right after the device (shift the VA layout)
+//   vpe=E fpb=B fpe=F  push ranges vertex 0..E, fragment B..F (defaults 44, 44, 108 = the fixed pipeline's; F<=256,
+//          multiples of 4): set from the shader's declared push block (gencaphome2.py reads it from the SPIR-V)
 //   texhv=1  2x2 texture in host-visible memory, mapped, so vadump_gfx can read its page (default 0: device-local)
 //   dir    folder with tri.vert.spv / tri.frag.spv (the names runcap.py checks): metal2vulkan's vertex and fragment
 //          module of the pipeline fixed_vert_lph_spc + fixed_frag_lph_cph (the interface below is that pipeline's)
@@ -53,7 +55,7 @@ typedef VkResult (*PFN_CreatePB)(VkDevice, const PBCreateInfo *, const VkAllocat
 typedef VkResult (*PFN_GetPBData)(VkDevice, const PBDataInfo *, PBKey *, size_t *, void *);
 
 static const char *DIR = ".", *PBOUT = "o/vcomp.pbin";
-static uint32_t ATT = 3, PBIN = 0, SMALL = 0, PAD = 0, PADSZ = 0x10000, TEXHV = 0;
+static uint32_t ATT = 3, PBIN = 0, SMALL = 0, PAD = 0, PADSZ = 0x10000, TEXHV = 0, VPE = 44, FPB = 44, FPE = 108;
 
 static int load(const char *name, uint32_t **code, size_t *len) {
   char p[512]; snprintf(p, sizeof p, "%s/%s", DIR, name); FILE *f = fopen(p, "rb"); if (!f) { printf("FAIL cannot open %s\n", p); return 1; }
@@ -101,10 +103,13 @@ int main(int argc, char **argv) {
     if (!strcmp(o, "dir")) DIR = e; else if (!strcmp(o, "att")) ATT = v; else if (!strcmp(o, "pbin")) PBIN = v;
     else if (!strcmp(o, "pbout")) PBOUT = e; else if (!strcmp(o, "small")) SMALL = v;
     else if (!strcmp(o, "pad")) PAD = v; else if (!strcmp(o, "padsz")) PADSZ = v; else if (!strcmp(o, "texhv")) TEXHV = v;
+    else if (!strcmp(o, "vpe")) VPE = v; else if (!strcmp(o, "fpb")) FPB = v; else if (!strcmp(o, "fpe")) FPE = v;
     else { printf("unknown option %s\n", o); return 2; }
   }
-  if ((ATT != 1 && ATT != 3) || PAD > 16 || PADSZ < 4096 || PADSZ > (16u << 20) || TEXHV > 1) { printf("bad option value\n"); return 2; }
+  if ((ATT != 1 && ATT != 3) || PAD > 16 || PADSZ < 4096 || PADSZ > (16u << 20) || TEXHV > 1
+      || !VPE || VPE > 256 || FPB >= FPE || FPE > 256 || (VPE | FPB | FPE) & 3) { printf("bad option value\n"); return 2; }
   printf("CONFIGM2V att=%u pbin=%u small=%u pad=%u padsz=0x%x texhv=%u dir=%s\n", ATT, PBIN, SMALL, PAD, PADSZ, TEXHV, DIR);
+  if (VPE != 44 || FPB != 44 || FPE != 108) printf("CONFIGPUSH vertex 0..%u fragment %u..%u\n", VPE, FPB, FPE);
 
   VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2};
   VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
@@ -182,7 +187,7 @@ int main(int argc, char **argv) {
     .bindingCount = 8, .pBindings = lb};
   VkDescriptorSetLayoutCreateInfo lc0 = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
   VkDescriptorSetLayout sl[2]; CK(vkCreateDescriptorSetLayout(d, &lc0, 0, &sl[0])); CK(vkCreateDescriptorSetLayout(d, &lc1, 0, &sl[1]));
-  VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, 44}, {VK_SHADER_STAGE_FRAGMENT_BIT, 44, 64}};
+  VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, VPE}, {VK_SHADER_STAGE_FRAGMENT_BIT, FPB, FPE - FPB}};
   VkPipelineLayoutCreateInfo plc = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = sl, .pushConstantRangeCount = 2, .pPushConstantRanges = pcr};
   VkPipelineLayout pl; CK(vkCreatePipelineLayout(d, &plc, 0, &pl));
 
@@ -260,13 +265,13 @@ int main(int argc, char **argv) {
   // render
   VkClearValue cv[3]; memset(cv, 0, sizeof cv); cv[0].color.float32[2] = 0x40 / 255.0f; cv[0].color.float32[3] = 1;
   VkRenderPassBeginInfo rbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = {{0, 0}, {W, H}}, .clearValueCount = ATT, .pClearValues = cv};
-  uint8_t pc[108]; memset(pc, 0, sizeof pc);
+  uint8_t pc[256]; memset(pc, 0, sizeof pc);
   uint64_t p0 = base - BIAS, p1 = base + 256 - BIAS, pa = base + 512 - BIAS, pb = base + 768 - BIAS;
   memcpy(pc + 0, &p0, 8); memcpy(pc + 8, &p1, 8); memcpy(pc + 48, &pa, 8); memcpy(pc + 56, &pb, 8); // ids, flags, null-flags 0
   vkBeginCommandBuffer(cb[0], &bg); vkCmdBeginRenderPass(cb[0], &rbi, VK_SUBPASS_CONTENTS_INLINE);
   vkCmdBindPipeline(cb[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pi);
   vkCmdBindDescriptorSets(cb[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 2, ds, 0, 0);
-  vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_VERTEX_BIT, 0, 44, pc); vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_FRAGMENT_BIT, 44, 64, pc + 44);
+  vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_VERTEX_BIT, 0, VPE, pc); vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_FRAGMENT_BIT, FPB, FPE - FPB, pc + FPB);
   VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb[0], 0, 1, &vb, &off);
   vkCmdDraw(cb[0], 6, 1, 0, 0);
   vkCmdEndRenderPass(cb[0]); CK(vkEndCommandBuffer(cb[0])); si.pCommandBuffers = &cb[0];
