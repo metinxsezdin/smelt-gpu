@@ -1,4 +1,4 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-17, evening)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-18, 03:15)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
@@ -20,6 +20,29 @@ shader format (AIR) to GPU code for a limited set of shapes.
 | drawable from end to end by our rules | 300 = 0.2 % |
 
 These are counts on a recording, not pictures. Definitions, command and ranked blockers: end of `IOS-SHADER-NEEDS.md`.
+
+## 1a. State 2026-12-18, 03:15 (new path; read this before sections 4 to 6)
+
+Decision: shaders = iOS AIR -> metal2vulkan SPIR-V -> vendor compiler on the phone; commands, memory, submit, sync, present = ours. Own compiler paused.
+
+**Proven:** `vcomp` PASS (SPIR-V compiled by the vendor driver draws right). 90.4 % of home-screen binds (216 of 268 pipelines) convert; the other 52 are
+blocked on the A2R10G10B10 target or R32F blend, both measured on the phone (`capfmt` 10/10). The 10-bit target is built but refused at the 3D `+0xf8` bit
+until a log-mode capture. Compute: vendor-compiled kernel PASS (`vcompc`); 34 of 37 recorded kernels convert; `smelt-cmd` `compute.rs` reproduces 7 streams
+but copies word 6 and the kernel's first word (to be measured; not used for the milestone).
+
+**Phone runs today:** vcomp PASS, `capst` 28/28, vcompc PASS, `capfmt` 10/10, **`vcown` FAIL** (our submit with vendor programs: TA 61 ms, nothing drawn,
+guard stopped, `PHONE-STOP` set; analysis running). Details: `PHONE-RUNS.md`.
+
+**Built offline:** `sync.rs`, `progcache.rs`, `iosgpu.rs` (IosExec on pm4 base), hybrid hook in the iDroid branch `smelt-hybrid` (off by default, not pushed; the
+Android .so builds, NDK at `~/Android/sdk/ndk/29.0.14206865`), `plan_ios`, `mtlstate.rs`, c0 load `build_load` (bit 6 unmeasured), `draw_tri` fixed
+(the known failure in section 3 is gone). Bridge recorded pass -> CommandList is in (`ffd8fd5`), refusal counter included.
+
+**First milestone, what blocks it:** (1) rt -> CommandList bridge: in progress; (2) `vcown`: vendor programs in our job; (3) c0 load bit 6 and the 10-bit bit
+(a `capmix` pack is being prepared); then (4) a shadow run with iOS on, which needs the user's explicit yes. A plan accepts a pass only if all its draws
+are supported; home-screen passes mix draws, so the refusal counter guides which coverage to add first.
+
+**Other facts:** Mesa main has Volcanic texstate/pbestate/cdm/pds/ipf/lls XML (a hint only; captures decide); no Volcanic vdm/ppp/cr. Pipeline binary: the
+device reports feature 0, not usable. Perf counters: planned after the bridge. Long-run test tool: the user said not needed.
 
 ## 2. Rules from the user (keep them)
 
