@@ -859,3 +859,13 @@ clear/resolve/x2). Never measured (capfmt is a2r10/a2b10/r32f). Prepared, NOT ru
 runcap --list 0 problems), generator pvr/tools/gencapfmt81.py, captri19 fmt0=bgra8srgb (B8G8R8A8_SRGB, tol per byte).
 After a PASS: passes::ios_pass_atts / hybrid.rs:51 may admit 81 with the Vulkan target B8G8R8A8_SRGB (single-sample only;
 the 2x MSAA+resolve variant stays refused until measured).
+
+## 2026-12-18 vcown place() on every accepted m2v dump; caphome3 prepared (offline)
+- `VendorFound::pages`: every 0x1000 page the copied draw ranges span, with the dump's words; place() maps those the
+  pm4 base lacks (refuses a page the base maps only in part). Only glass needs one (0xe00025d000, its second fragment
+  program). Test `place_over_pm4_for_every_accepted_dump`: vcomp, vcomp2 tex0/pad2/pad5, caphome1 blurds/afford/luma,
+  caphome2 edr/glass/vblur all place over pm4 (10), every non-stream draw word equal in the placed snapshot; pad1
+  refused (SPM, as before). vcown v2 test still equal.
+- pblit (state block +0x130 vs shared DOUT D end +0x124): vcomp/all has only rows 4, 6, 54, 71 with a vertex push
+  block > 44 (all 56, all path_blit_vert_lph; 71 = 54's pair). caphome3 (pvr/tools/gencaphome3.py, NOT run):
+  m2v_h_pclear (row 4) and m2v_h_aclear (row 54), vpe=56 fpb=56 fpe=60; runcap --list 0 problems; run line in its README.

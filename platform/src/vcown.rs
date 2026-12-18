@@ -337,6 +337,8 @@ pub struct VendorFound {
     pub out_word: u32,
     /// Vendor buffers the draw needs, as they are in vendor memory.
     pub bufs: Vec<Buf>,
+    /// Every 0x1000 page the copied draw ranges span, with the dump's words (place maps those the base lacks).
+    pub pages: Vec<Buf>,
     /// The vertex and per-pixel USC programs (va, words).
     pub vertex: (u64, Vec<u32>),
     pub fragment: (u64, Vec<u32>),
@@ -381,6 +383,16 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         }
         let a = r.start & !3;
         draw.push((r.clone(), rd(v, a, ((r.end - a) / 4) as usize)?));
+    }
+    let mut pages: Vec<Buf> = Vec::new();
+    for (r, _) in &draw {
+        let mut pg = r.start & !0xfff;
+        while pg < r.end {
+            if !pages.iter().any(|b| b.va == pg) {
+                pages.push(Buf { va: pg, flags: buf_at(v, pg).map_or(0, |b| b.flags), words: rd(v, pg, 0x400)? });
+            }
+            pg += 0x1000;
+        }
     }
     let vdm = rd(v, STREAM, 34)?;
     let shared_at = PDS + vdm[4] as u64;
@@ -453,6 +465,7 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         ta_targets: [rd(v, ta_t[0], 8)?, rd(v, ta_t[1], 4)?],
         out_word,
         bufs,
+        pages,
         vertex: pick("VDM w20-26 vertex")?,
         fragment: pick("0xed entry word 0 (per-pixel)")?,
     })
@@ -513,6 +526,20 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     if pt != f.ta_targets {
         return Err("place: the TA record targets of base and vendor hold different words".into());
     }
+    // 0. pages the draw ranges span that the base does not map (glass's second fragment program page 0xe00025d000):
+    // mapped with the dump's words. A page the base maps only in part is refused.
+    for pg in &f.pages {
+        let over = s.bufs.iter().any(|o| o.va < pg.va + 0x1000 && pg.va < o.va + 4 * o.words.len() as u64);
+        if s.find(pg.va, 0x400).is_some() {
+            continue;
+        }
+        if over {
+            return Err(format!("place: draw page {:#x} is mapped only in part by the base", pg.va));
+        }
+        log.push(format!("{:x} page from the vendor (draw range outside the base's buffers)", pg.va));
+        s.bufs.push(pg.clone());
+    }
+    s.bufs.sort_by_key(|b| b.va);
     {
         let mut p = Put { s: &mut s, log: &mut log };
         // 1. draw ranges
@@ -724,8 +751,8 @@ mod tests {
 
 
     /// caphome1 (PHONE-RUNS 2026-12-18 04:21) and caphome2 (04:39): found, with the state block offset; pblit refused
-    /// (state block +0x130, shared DOUT D ends at +0x124: one dump). glass's second fragment USC page 0xe00025d000 is
-    /// not mapped in pm4, so place() would refuse it.
+    /// (state block +0x130, shared DOUT D ends at +0x124: one dump; caphome3 prepared). glass's second fragment USC page
+    /// 0xe00025d000 is not mapped in pm4: place() maps it from the dump (`VendorFound::pages`).
     #[test]
     fn caphome_found_or_refused_by_name() {
         let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
@@ -740,5 +767,37 @@ mod tests {
                 (r, _) => panic!("{j}: {:?}", r.map(|f| f.state_block)),
             }
         }
+    }
+
+    /// place() over pm4 for every accepted m2v dump (vcomp, vcomp2, caphome1, caphome2): each places, and every
+    /// draw word ends up in the placed snapshot as the vendor wrote it.
+    #[test]
+    fn place_over_pm4_for_every_accepted_dump() {
+        let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
+        let pm4 = p.join("ios3pm/pm4");
+        if !pm4.join("tri.cmd").exists() { return println!("SKIP: no pm4") }
+        let base = crate::iosgpu::IosBase::load_pm4(&pm4).unwrap();
+        let mut n = 0;
+        for j in ["vcomp/out/m2v_fixed", "vcomp2/out/m2v_tex0", "vcomp2/out/m2v_pad2", "vcomp2/out/m2v_pad5",
+            "caphome1/out/m2v_h_blurds", "caphome1/out/m2v_h_afford", "caphome1/out/m2v_h_luma", "caphome2/out/m2v_h_edr",
+            "caphome2/out/m2v_h_glass", "caphome2/out/m2v_h_vblur", "vcomp2/out/m2v_pad1"] {
+            let d = p.join(format!("{j}.va.ta3d"));
+            if !d.exists() { println!("SKIP: no {}", d.display()); continue }
+            let f = find(&Snapshot::load_va(&d).unwrap()).unwrap_or_else(|e| panic!("{j}: {e}"));
+            match place(&base.snap, base.ispa_slots[0], base.places.bg_data, &f) {
+                Ok(pl) => {
+                    for (r, words) in f.draw.iter().filter(|(r, _)| r.start >> 32 != 0xeb) { // stream w4 is moved
+                        assert_eq!(rd(&pl.snap, r.start & !3, words.len()).as_ref(), Ok(words), "{j}: {}", r.why);
+                    }
+                    let pages = pl.log.iter().filter(|l| l.contains("page from the vendor")).count();
+                    println!("PLACE {j}: ok, {} words logged, {pages} page(s) mapped", pl.log.len());
+                    n += 1;
+                }
+                // pad1: its vendor buffer starts inside pm4's SPM (module doc), the one known refusal.
+                Err(e) if j.ends_with("pad1") => assert!(e.contains("SPM"), "{j}: {e}"),
+                Err(e) => panic!("{j}: {e}"),
+            }
+        }
+        println!("PLACE {n} placed");
     }
 }
