@@ -299,3 +299,6 @@ captrim2v m2v_fixed capture with a shifted allocation names the remaining layout
 
 ## capmix2 + capmix2c (2026-12-18 03:05-03:06)
 32/32 exit 0, all PASS: c1 RGBA16F premul x3, c2 R32F additive x3, erase x3, optimal BGRA8 16/32/64, 10-bit c0 in 3-target pass (a2r10/a2b10), log-mode c0 a2r10/a2b10/bgra8/rgba8, single-attachment load vs clear 32x32/64x48 (log), home-layout c0 load 32x32/64x48 (va+log) and 128x96 (va); compute group size 16/64/128 x7 and x3/x64 at 64. iOS off, no reboot; PHONE-STOP (from vcown 02:57) kept. Outputs $PVRSP/capmix2/out, capmix2c/out.
+
+## vcown v2 (2026-12-18 03:08)
+OUR submit (rawtex, pm4 commands) drawing with VENDOR-COMPILED vertex+fragment programs (vcomp m2v_fixed) at their VAs, with the TA state record fixed (bf7fb94): PASS 1024/1024 against the frozen prediction, TA fence 1.0 ms, total 5.0 ms, no reboot, iOS off. PHONE-STOP re-armed. First proof that vendor-compiled programs run in our own job.
