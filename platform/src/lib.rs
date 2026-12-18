@@ -28,6 +28,8 @@ pub mod guestmem;
 pub mod iosgpu;
 pub mod vcown;
 pub mod present_host;
+#[cfg(feature = "hybrid")]
+pub mod present_route;
 pub mod sync;
 pub mod translate;
 

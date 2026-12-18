@@ -569,3 +569,19 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   order (first non-zero 0x1000 app buffer); whether the GPU reads it is unknown.
 - pad1 is refused: its draw-state buffer 0x80003bb000 starts inside pm4's SPM 0x80003b8000+0x4000. tex0/pad2/pad5
   place through the driver path (tests read $PVRSP, skip if absent); vcown v2 447488 words still equal.
+
+## 2026-12-18 Direct present in replace mode (platform/src/present_route.rs, feature `hybrid`)
+
+- `PresentRoute`: off unless `SMELT_HYBRID=replace`. A drawable our executor drew (recorded with its fence) is
+  imported through `GuestMem` (no memfd->Vulkan copy), our fence waited at most 50 ms (`PRESENT_DEADLINE`), then
+  `Display::show`. Every refusal (not drawn by us, import refused, fence late, display error) answers
+  `Route::Vulkan(reason)` and the caller does today's AHB+fence present. Late fence: drawable busy until it
+  signals. Failed fence: poisoned, Vulkan for the rest of the session. Offline tests: fake display, fences late/never/failed.
+- Wiring left (hybrid.rs is another agent's): after a replaced pass whose colour target is a drawable,
+  `route.drew(surface, Drawable{..}, fence)`; on a Vulkan pass writing it, `route.vulkan_drew(surface)`; in the
+  present hook, `if route.present(surface, &mut guestmem, &mut display) == Route::Direct { return }` before the Vulkan present.
+- Needs a phone run (not provable offline): (1) a `Display` impl over idroid-display that shows a GPU-written
+  memfd range without the AHB copy (gpu-host side; does display accept a non-AHB buffer at all?); (2) that the
+  drawable is linear RGBA8 in `idroid-surfaces` (tiled/compressed are refused by GuestMem); (3) cache clean/
+  invalidate between our write and the display scan-out; (4) real fence latency vs 50 ms and that a late-fence
+  fallback shows the guest copy without tearing; (5) a hang under replace falls back with the UI alive.
