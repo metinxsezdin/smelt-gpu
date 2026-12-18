@@ -68,3 +68,22 @@ These are not tested on held-out captures. A field counts only once a new batch 
 `nextjobs.py` writes `$PVRSP/solver/jobs.txt`: 10 cap6-syntax texture jobs. Each changes one variable from the cap6
 base: addru 2/3, addrv 1/3, aniso 2/8, maxlod 1/2, lodbias -1/0.5. It also writes `$PVRSP/solver/alu_rows.json`: 24
 alu_gen-shaped rows that move one operand at a time (fmul/fadd dst and sources, fma c, f2u dst).
+
+## Which sampler settings iOS uses (counts only; sources: idroid-m0 run1 census.txt / census_ui.txt)
+newSamplerStateWithDescriptor: 13 created in run1 (census_ui home slice: 1), but 29541 setFragmentSamplerStates calls
+in the home slice. shadow1 20261218-050127 logs and platform tests/ios_rings.rs fixtures carry no descriptor values;
+no count2 data found. Shader-embedded (constexpr) samplers are not in these counts.
+| setting | values seen (count of states, run1) | home slice | decoded? |
+|---|---|---|---|
+| min/magFilter (always equal) | 0 nearest: 7, 1 linear: 4, 2 (not a public Metal value, unknown): 2 | 0 | min partial (1 bit), mag not |
+| mipFilter | 0 (notMipmapped): 13 | 0 | partial (1 bit); only the base value used |
+| s/tAddressMode (always equal) | 0 clampToEdge: 11, 4 clampToZero: 2 | 4 | partial (U/V not separated) |
+| maxAnisotropy | 1: 13 | 1 | not decoded; not used |
+| compareFunction | 0: 13 | 0 | not in capsamp1 (unused) |
+| normalizedCoordinates | True: 13 | True | unnorm not decoded |
+| lod clamps / lodBias | not recorded by the census | - | maxlod/lodbias not decoded |
+Textures (top-40 rows, run1): RGBA16Float 3333, R16Float 1478, BGRA8Unorm 1169, R32Float 495, R8Unorm 359,
+RG16Float 225, RG8Unorm 180, R8Uint 135, RGBA8Unorm 90; storage shared 3772 / private 1952 / memoryless 1740.
+So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp-to-edge = addr 2) and clampToZero
+(nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
+`pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
