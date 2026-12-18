@@ -68,6 +68,9 @@ pub struct Refusals {
     /// saw (skipped while it was busy, or never ended) are `max_seq - seen`.
     pub seen: u64,
     pub max_seq: u64,
+    /// Time in the bridge and in the run (plan, compile, GPU side) on the executor's thread.
+    pub bridge_ns: u64,
+    pub run_ns: u64,
     every: Duration,
     last: Instant,
     dump: Option<PathBuf>,
@@ -81,7 +84,7 @@ impl Refusals {
     }
 
     pub fn new(every: Duration, dump: Option<PathBuf>) -> Refusals {
-        Refusals { table: BTreeMap::new(), seen: 0, max_seq: 0, every, last: Instant::now(), dump }
+        Refusals { table: BTreeMap::new(), seen: 0, max_seq: 0, bridge_ns: 0, run_ns: 0, every, last: Instant::now(), dump }
     }
 
     /// Counts one pass of `draws` draws under `class` ("accepted" for a pass that ran).
@@ -116,7 +119,8 @@ impl Refusals {
     pub fn summary(&self) -> String {
         let mut v: Vec<_> = self.table.iter().collect();
         v.sort_by(|a, b| b.1.passes.cmp(&a.1.passes).then(a.0.cmp(b.0)));
-        let head = format!("unseen {}", self.max_seq.saturating_sub(self.seen));
+        let per = |ns: u64| if self.seen == 0 { 0 } else { ns / self.seen / 1000 };
+        let head = format!("unseen {}, bridge {} us/pass, run {} us/pass", self.max_seq.saturating_sub(self.seen), per(self.bridge_ns), per(self.run_ns));
         std::iter::once(head).chain(v.iter().map(|(k, t)| format!("{k} {}/{}", t.passes, t.draws))).collect::<Vec<_>>().join(", ")
     }
 
@@ -183,8 +187,17 @@ impl SmeltOffload {
 impl OffloadExecutor for SmeltOffload {
     fn try_pass(&mut self, pass: &PassView) -> Result<Option<Pixels>, String> {
         self.refusals.lock().unwrap_or_else(|p| p.into_inner()).saw(pass.seq);
-        match (self.bridge)(pass) {
-            Ok(list) => (self.run)(&list),
+        let t = Instant::now();
+        let bridged = (self.bridge)(pass);
+        let ns = |t: Instant| u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.refusals.lock().unwrap_or_else(|p| p.into_inner()).bridge_ns += ns(t);
+        match bridged {
+            Ok(list) => {
+                let t = Instant::now();
+                let ran = (self.run)(&list);
+                self.refusals.lock().unwrap_or_else(|p| p.into_inner()).run_ns += ns(t);
+                ran
+            }
             Err(r) => {
                 let draws = pass.record.as_deref().map_or(0, crate::bridge::draws);
                 self.refusals.lock().unwrap_or_else(|p| p.into_inner()).count(&r.class, draws, &r.detail);
@@ -539,13 +552,25 @@ mod tests {
         r.count("Shader", 4, "draw 3: b");
         r.count("LoadAction", 16, "c0 load");
         assert_eq!(r.table["Shader"], Tally { passes: 2, draws: 16, example: "draw 0: a".into() });
-        assert_eq!(r.summary(), "unseen 0, Shader 2/16, LoadAction 1/16");
+        assert_eq!(r.summary(), "unseen 0, bridge 0 us/pass, run 0 us/pass, Shader 2/16, LoadAction 1/16");
         assert!(!dir.join("dump.out").exists());
         std::fs::write(&trigger, b"").unwrap();
         r.count("LoadAction", 2, "");
         let out = std::fs::read_to_string(dir.join("dump.out")).unwrap();
         assert!(out.contains("LoadAction\t2\t18\tc0 load") && !trigger.exists(), "{out}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_perf_window_reports_rates_and_zeroes() {
+        use reims_vgpu_vulkan::offload::perf;
+        use std::sync::atomic::Ordering::Relaxed;
+        perf::COMMITS.store(20, Relaxed);
+        perf::COMMIT_NS.store(2_000_000, Relaxed);
+        perf::COPY_BYTES.store(4_000_000, Relaxed);
+        let line = perf::window(2_000_000_000);
+        assert!(line.contains("commits 10.0/s cpu 100.0 us avg; copy-in 2.00 MB/s"), "{line}");
+        assert_eq!(perf::COMMITS.load(Relaxed), 0);
     }
 
     #[test]
@@ -579,7 +604,8 @@ mod tests {
         assert_eq!(h.finish(t, &mut Vk), Outcome::Declined);
         assert_eq!(h.finish(never, &mut Vk), Outcome::Skipped);
         assert_eq!(*got.lock().unwrap(), [(2, Some(1))]);
-        assert_eq!(refusals.lock().unwrap().summary(), "unseen 1, x 1/0");
+        let s = refusals.lock().unwrap().summary();
+        assert!(s.starts_with("unseen 1, bridge ") && s.ends_with(", x 1/0"), "{s}");
     }
 
     #[test]

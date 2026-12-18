@@ -546,3 +546,13 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
 - **Needs a phone run**: reading the vendor job's GPU memory from inside gpu-host after Vulkan's job (VulkanCompiler
   still refuses); the 2x2 texture page missing from the dump (test synthesises it as mkvcown did); a second vendor
   capture with shifted allocation to generalise the one-dump rules; a kick of this snapshot through ReplayKicker.
+
+## 2026-12-18: COUNT run 1 prepared (hybrid hook, shadow, iOS on; not run)
+- Counters: reims patch 3 (iDroid smelt-hybrid, `offload::perf`): commits/s and CPU us per commit,
+  copy-in of guest memfd pages to Vulkan copies (MB/s, us/commit), presents/s and interval
+  avg/max, hook record ns (encoder thread) and executor ns (bridge + plan); only while the hook is
+  on; a log line every `SMELT_HYBRID_PERF_S` s (10). hybrid.rs: bridge/run us per pass in the
+  refusal summary.
+- Library sha256 27324325b7d683a72067e30621c45424f326676e41e8b10c6c10da51dd533212 (stripped);
+  scripts and README in the scratchpad `hybrid/count1/`. Deploy is an APK re-sign (nativeLibraryDir
+  is read-only), env via `files/gpu-host.args --env`; scripts kill nothing, require iOS shut down.
