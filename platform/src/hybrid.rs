@@ -36,17 +36,17 @@ pub type Runner = Box<dyn FnMut(&CommandList) -> Result<Option<Pixels>, String> 
 pub type Bridge = Box<dyn FnMut(&PassView) -> Result<CommandList, crate::bridge::Refusal> + Send>;
 
 /// The bridge from the encoder's record (crate::bridge), after the cheap checks of the iOS layout
-/// (c0 BGRA8 and 3 colour attachments, as `plan_ios` wants), so no buffer is read for a pass the
+/// (c0 BGRA8 or RGBA8, alone or with the 3-target layout, as `plan_ios` takes since 738d03e; it gives the finer reasons), so no buffer is read for a pass the
 /// plan refuses anyway.
 pub fn record_bridge() -> Bridge {
     use crate::bridge::Refusal;
     Box::new(|pass: &PassView| {
         let no = |class: &str, detail: String| Refusal { class: class.into(), detail };
         let rec = pass.record.as_ref().ok_or_else(|| no("bridge-no-record", "offered without a record".into()))?;
-        if pass.format != 80 {
+        if !matches!(pass.format, 70 | 80) {
             return Err(no("shape-c0-format", format!("c0 format {}", pass.format)));
         }
-        if rec.colors.len() != 3 {
+        if !matches!(rec.colors.len(), 1 | 3) {
             return Err(no("shape-attachments", format!("{} colour attachments", rec.colors.len())));
         }
         crate::bridge::command_list(rec)
@@ -97,7 +97,8 @@ impl Refusals {
         }
         if self.last.elapsed() >= self.every {
             self.last = Instant::now();
-            log::warn!("smelt-hybrid: refusals: {}", self.summary());
+            // stderr, as the load line (count2: log lines missed gpu-host.log); every SMELT_HYBRID_SUMMARY_S.
+            eprintln!("smelt-hybrid: refusals: {}", self.summary());
         }
         if let Some(p) = &self.dump
             && p.exists()
@@ -166,7 +167,7 @@ impl SmeltOffload {
                 }
                 Err(Step::Fault(e)) => {
                     r.count("fault", draws, &e);
-                    log::warn!("smelt-hybrid: refusals at the fault:\n{}", r.render());
+                    eprintln!("smelt-hybrid: refusals at the fault:\n{}", r.render());
                     Err(e)
                 }
             }

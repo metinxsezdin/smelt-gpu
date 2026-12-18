@@ -629,3 +629,16 @@ hybrid.rs/pvrexec.rs, and the limits are not yet checked against real kicks on t
   (build_load shape). Tests: smelt-cmd tests/ios_pass_one.rs; platform tests/ios_rings.rs variants of the run1 pass.
 - Still blocking these passes live: hybrid.rs `record_bridge` pre-filters c0 != 80 and != 3 attachments (owned by the
   bridge/hybrid agent; relax to 70/80 and 1 or 3); c0 LOAD in the iOS pass is being measured.
+
+## 2026-12-18: count2's blockers through the bridge, stderr summary/perf (offline)
+- Record (iDroid smelt-hybrid patch `offload-record-offset-only-buffer-setters-instanced-`, also on smelt-hybrid-v010):
+  `RecCmd::{VertexBufferOffset, FragmentBufferOffset, DrawInstanced, DrawIndexedInstanced, DepthStencil{disabled}}`;
+  `disabled` = nil or Metal's default descriptor (depth Always, no write, default stencil).
+- bridge.rs: offset-only setters rebind the buffer this pass last bound at that index as `SetVertexBuffer`/`SetFragmentBuffer`
+  (none bound: `bridge-buffer-offset`); disabled depth-stencil skipped, else `bridge-depth-stencil`; instanced draws with 1
+  instance become `Draw`/`DrawIndexed` (smelt's Cmd has no instance count), others `bridge-instances`. m4.rs takes the same
+  forms on the decoder path (nil depth-stencil only: PvrPlatform makes no state).
+- hybrid.rs: record_bridge shape check now c0 70|80 with 1 or 3 attachments (plan_ios 738d03e gives the finer reasons);
+  refusal summary and the perf line print with eprintln (count2 lost the log::warn lines), still every *_S seconds.
+- Tests: ios_rings `bridge_count2_commands`, `count2_forms_bridge_as_the_run1_record` (run1 fixture re-expressed in the new forms).
+- count1 library now fc415ec6 (previous kept as backup/libreims_vgpu.so.count2-3a13d72f).

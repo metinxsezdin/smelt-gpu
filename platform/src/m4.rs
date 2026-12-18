@@ -241,6 +241,21 @@ pub fn open_encoder(cb: &PvrCmdBuf, enc: ObjId, begin: Cmd, sel: &'static str) -
     Ok(())
 }
 
+/// The buffer this render pass last bound at vertex (`vertex`) or fragment `index`: what an
+/// offset-only setter rebinds at its new offset. `None` where none was bound since `BeginRender`.
+fn bound_in_pass(cb: &PvrCmdBuf, index: u64, vertex: bool) -> Option<ObjId> {
+    let d = cb.0.d.lock();
+    for c in d.cmds.iter().rev() {
+        match *c {
+            Cmd::BeginRender { .. } => return None,
+            Cmd::SetVertexBuffer { buffer, index: i, .. } if vertex && i == index => return Some(buffer),
+            Cmd::SetFragmentBuffer { buffer, index: i, .. } if !vertex && i == index => return Some(buffer),
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn render(cb: &PvrCmdBuf, enc: ObjId, cmd: RenderCmd<'_, P>) -> Encoded {
     let sel = cmd.selector();
     if !live(cb, enc, sel) {
@@ -284,6 +299,25 @@ pub fn render(cb: &PvrCmdBuf, enc: ObjId, cmd: RenderCmd<'_, P>) -> Encoded {
             cb.refs(|r| r.buffer(index_buffer));
             Cmd::DrawIndexed { primitive: primitive_type, count: index_count, index_type, buffer: index_buffer.id(), offset: index_buffer_offset }
         }
+        RenderCmd::DrawPrimitivesInstances { primitive_type, vertex_start, vertex_count, instance_count: 1 } if primitive_type == 3 => {
+            Cmd::Draw { primitive: primitive_type, start: vertex_start, count: vertex_count }
+        }
+        RenderCmd::DrawIndexedPrimitivesInstances { primitive_type, index_count, index_type, index_buffer, index_buffer_offset, instance_count: 1 }
+            if primitive_type == 3 && index_type <= 1 =>
+        {
+            cb.refs(|r| r.buffer(index_buffer));
+            Cmd::DrawIndexed { primitive: primitive_type, count: index_count, index_type, buffer: index_buffer.id(), offset: index_buffer_offset }
+        }
+        // This platform makes no depth-stencil state (new_depth_stencil_state refuses): only nil, which tests nothing.
+        RenderCmd::SetDepthStencilState { depth_stencil_state: None } => return Encoded::RECORDED,
+        RenderCmd::SetVertexBufferOffset { offset, index } => match bound_in_pass(cb, index, true) {
+            Some(buffer) => Cmd::SetVertexBuffer { buffer, offset, index },
+            None => return refused(cb, sel),
+        },
+        RenderCmd::SetFragmentBufferOffset { offset, index } => match bound_in_pass(cb, index, false) {
+            Some(buffer) => Cmd::SetFragmentBuffer { buffer, offset, index },
+            None => return refused(cb, sel),
+        },
         RenderCmd::EndEncoding => return end(cb),
         _ => return refused(cb, sel), // not in M4: recorded nothing
     };

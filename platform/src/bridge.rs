@@ -34,7 +34,12 @@ const FENCES: [&str; 2] = ["updateFence:afterStages:", "waitForFence:beforeStage
 
 /// The draws a record holds (the counter's second count).
 pub fn draws(rec: &PassRecord) -> u64 {
-    rec.cmds.iter().filter(|c| matches!(c, RecCmd::Draw { .. } | RecCmd::DrawIndexed { .. })).count() as u64
+    rec.cmds
+        .iter()
+        .filter(|c| {
+            matches!(c, RecCmd::Draw { .. } | RecCmd::DrawIndexed { .. } | RecCmd::DrawInstanced { .. } | RecCmd::DrawIndexedInstanced { .. })
+        })
+        .count() as u64
 }
 
 /// `rec` as one render pass's command list. Buffer bytes are read last, after everything else
@@ -58,6 +63,9 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
         buffers.push(id);
         ObjId(id)
     };
+    // The buffer bound at each (vertex, fragment) index in this pass: an offset-only command
+    // rebinds it at the new offset (Metal's meaning), as the full setter the command list has.
+    let (mut vb, mut fb) = (std::collections::HashMap::new(), std::collections::HashMap::new());
     for c in &rec.cmds {
         if let RecCmd::Other(sel) = c
             && FENCES.contains(sel)
@@ -67,8 +75,34 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
         cmds.push(match c {
             RecCmd::Pipeline(Some(id)) => Cmd::SetRenderPipeline(ObjId(*id)),
             RecCmd::Pipeline(None) => return Err(no("bridge-pipeline", "nil, or made before the hook was on")),
-            RecCmd::VertexBuffer { buffer: b, offset, index } => Cmd::SetVertexBuffer { buffer: buffer(*b), offset: *offset, index: *index },
-            RecCmd::FragmentBuffer { buffer: b, offset, index } => Cmd::SetFragmentBuffer { buffer: buffer(*b), offset: *offset, index: *index },
+            RecCmd::VertexBuffer { buffer: b, offset, index } => {
+                vb.insert(*index, *b);
+                Cmd::SetVertexBuffer { buffer: buffer(*b), offset: *offset, index: *index }
+            }
+            RecCmd::FragmentBuffer { buffer: b, offset, index } => {
+                fb.insert(*index, *b);
+                Cmd::SetFragmentBuffer { buffer: buffer(*b), offset: *offset, index: *index }
+            }
+            RecCmd::VertexBufferOffset { offset, index } => match vb.get(index) {
+                Some(b) => Cmd::SetVertexBuffer { buffer: ObjId(*b), offset: *offset, index: *index },
+                None => return Err(no("bridge-buffer-offset", format!("vertex index {index}: no buffer bound in this pass"))),
+            },
+            RecCmd::FragmentBufferOffset { offset, index } => match fb.get(index) {
+                Some(b) => Cmd::SetFragmentBuffer { buffer: ObjId(*b), offset: *offset, index: *index },
+                None => return Err(no("bridge-buffer-offset", format!("fragment index {index}: no buffer bound in this pass"))),
+            },
+            // No depth attachment is accepted (pipeline: depth format 0), so only the state that tests nothing.
+            RecCmd::DepthStencil { disabled: true } => continue,
+            RecCmd::DepthStencil { disabled: false } => {
+                return Err(no("bridge-depth-stencil", "a depth or stencil test (only the disabled default state is taken)"));
+            }
+            RecCmd::DrawInstanced { instances, .. } | RecCmd::DrawIndexedInstanced { instances, .. } if *instances != 1 => {
+                return Err(no("bridge-instances", format!("{instances} instances: the command list draws one (no instance count in Cmd::Draw/DrawIndexed)")));
+            }
+            RecCmd::DrawInstanced { primitive: 3, start, count, .. } => Cmd::Draw { primitive: 3, start: *start, count: *count },
+            RecCmd::DrawIndexedInstanced { primitive: 3, count, index_type, buffer: b, offset, .. } if *index_type <= 1 => {
+                Cmd::DrawIndexed { primitive: 3, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
+            }
             RecCmd::FragmentTexture { texture, index } => Cmd::SetFragmentTexture { texture: texture.map(ObjId), index: *index },
             RecCmd::FragmentSampler { filters, index } => Cmd::SetFragmentSampler { filters: *filters, index: *index },
             RecCmd::Viewport(v) => Cmd::SetViewport(v.map(f64::from_bits)),
