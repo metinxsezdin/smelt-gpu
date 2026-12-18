@@ -50,7 +50,7 @@ pub fn record_bridge() -> Bridge {
         if !matches!(pass.format, 70 | 80) {
             return Err(no("shape-c0-format", format!("c0 format {}", pass.format)));
         }
-        if !matches!(rec.colors.len(), 1 | 3) {
+        if !matches!(rec.colors.len(), 1..=3) {
             return Err(no("shape-attachments", format!("{} colour attachments", rec.colors.len())));
         }
         early.check(rec)?;
@@ -80,11 +80,12 @@ impl Precheck {
             return Err(no("samples".into(), format!("pipeline of {} raster samples (MSAA not supported)", p.raster_sample_count)));
         }
         let Some(c0) = rec.colors.iter().find(|c| c.index == 0) else { return Ok(()) };
+        // c0 Load (capst c_ld_*, capmix2 h_ld3_*) or Clear, stored. DontCare: no capture of c0 DontCare.
+        if c0.load == 0 {
+            return Err(no("LoadAction".into(), format!("c0 load 0 (DontCare, not captured) store {}", c0.store)));
+        }
         if !matches!(c0.load, 1 | 2) || c0.store != 1 {
             return Err(no("LoadAction".into(), format!("c0 load {} store {}", c0.load, c0.store)));
-        }
-        if c0.load != 2 {
-            return Err(no("Target".into(), format!("c0 load action {} (only clear is measured for the iOS pass)", c0.load)));
         }
         let (w, h) = rec.textures.get(&c0.texture).map_or((0, 0), |t| (t.width, t.height));
         let full = [0.0, 0.0, w as f64, h as f64, 0.0, 1.0];
@@ -127,8 +128,8 @@ impl Precheck {
         let blend = p.blends.iter().find(|b| b.0 == 0).map(|b| b.1);
         let v = if p.fragment.is_none() {
             Some(format!("pipeline {names}: no fragment function (not in the iOS table)"))
-        } else if blend != Some(pvrexec::PREMUL_OVER) {
-            Some(format!("pipeline {names}: c0 blend {blend:?} is not premultiplied over"))
+        } else if blend.is_some() && blend != Some(pvrexec::PREMUL_OVER) {
+            Some(format!("pipeline {names}: c0 blend {blend:?} is neither off nor premultiplied over"))
         } else if !p.vertex_layout.as_ref().is_some_and(|l| l.0.len() == 1 && l.0[0].1 > 0) {
             Some(format!("pipeline {names}: not one vertex buffer layout ({:?})", p.vertex_layout.as_ref().map(|l| &l.0)))
         } else {
@@ -780,6 +781,7 @@ impl Ios {
         // ios_pass takes the BGRA8 clear word; its byte order against `clear_abgr` is not pinned, so only the
         // order-free all-zero clear goes on.
         let clear = match job.clear_abgr {
+            _ if job.target.load != 2 => 0,
             Some(0) => 0,
             c => return Err(Step::Refuse(format!("clear-word: c0 clear word {c:?}, only 0 (transparent black) until the BGRA8 word order is pinned"))),
         };
@@ -794,14 +796,18 @@ impl Ios {
         if lay.ispa.len() != job.draws.len() {
             return Err(Step::Fault(format!("layout: {} ISPA words for {} draws", lay.ispa.len(), job.draws.len())));
         }
-        let draws: Vec<IosDraw> = lay.ispa.iter().zip(&progs).map(|(&(ispa_va, ispa), p)| IosDraw {
+        let draws: Vec<IosDraw> = lay.ispa.iter().zip(&progs).zip(&job.draws).map(|((&(ispa_va, ispa), p), d)| IosDraw {
             ispa_va,
             ispa,
-            blend: true, // plan_ios accepts premultiplied over only
+            blend: d.blend, // plan_ios: premultiplied over or off
             // a placed vendor draw is written by the GPU side whole
             programs: if p.placed.is_some() { vec![] } else { vec![(p.vertex.va, p.vertex.words.clone()), (p.fragment.va, p.fragment.words.clone())] },
         }).collect();
         let (w, h) = (job.target.width as u32, job.target.height as u32);
+        if job.target.load != 2 {
+            // passes::ios_pass_load / build_load need the reload program and c0's image state from the GPU side.
+            return Err(Step::Refuse("ios_pass: c0 load needs IosLoad (reload program, target state) from the layout; not wired".into()));
+        }
         let blocks = passes::ios_pass(w, h, lay.linear, None, clear, &draws, &lay.places, &lay.inputs)
             .map_err(|e| Step::Refuse(format!("ios_pass: {e}")))?;
         Ok(Planned { job, blocks })
@@ -1091,7 +1097,7 @@ mod tests {
         let mut pre = Precheck::default();
         let r = pre.check(&rec).unwrap_err();
         assert_eq!(r.class, "Shader v+f");
-        assert!(r.detail.contains("not premultiplied over"), "{}", r.detail);
+        assert!(r.detail.contains("neither off nor premultiplied over"), "{}", r.detail);
         let t = Instant::now();
         for _ in 0..1000 {
             assert!(pre.check(&rec).is_err());

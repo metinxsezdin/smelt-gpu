@@ -922,6 +922,8 @@ pub struct IosAttachment {
 pub struct IosDrawPlan {
     pub vertex: FnRef,
     pub fragment: FnRef,
+    /// c0 premultiplied over (true) or blending off (false): the two c0 blends `plan_ios` takes.
+    pub blend: bool,
     pub primitive: u64,
     pub index: translate::IndexDesc,
     /// Lowest and highest vertex the indices name.
@@ -1014,13 +1016,25 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
     if !matches!(p.target.pixel_format, BGRA8 | RGBA8) {
         return Err(ExecError::TargetFormat(p.target.pixel_format));
     }
+    // c0 Load (capst c_ld_* 32x32/64x48/780x1740 alone, capmix2 h_ld3_* 32x32/64x48/128x96 in the 3-target layout)
+    // or Clear. DontCare (0) has no capture of c0: refused.
     if !matches!(p.load, 1 | 2) || p.store != 1 {
         return Err(ExecError::LoadAction(p.load));
     }
     let tex_desc = |id: &reims_vgpu_vulkan::core::platform::ObjId| list.refs.textures.get(id).map(|t| t.0.d.lock().desc);
-    // c0 alone, or the iOS 3-target layout.
+    // c0 alone, c0 + one more (cap10 n01/n02/n03/n09: c1 RGBA16F / R32F / RGBA8 / BGRA8 at c0's size), or the iOS
+    // 3-target layout.
     let mut more = Vec::new();
-    for (k, &(index, format)) in IOS_MORE.iter().enumerate().take(if p.more.is_empty() { 0 } else { IOS_MORE.len() }) {
+    if p.more.len() == 1 {
+        let m = &p.more[0];
+        let d = m.1.as_ref().and_then(tex_desc).ok_or_else(|| ExecError::Target("c1 texture not kept".into()))?;
+        if m.0 != 1 || !matches!(d.pixel_format, 115 | 55 | RGBA8 | BGRA8) || (d.width, d.height) != (w, h) {
+            return Err(ExecError::Target(format!("2 colour attachments: c{} format {} {}x{} (captured: c1 115/55/70/80 at {w}x{h}, cap10)",
+                m.0, d.pixel_format, d.width, d.height)));
+        }
+        more.push(IosAttachment { index: 1, format: d.pixel_format, width: w, height: h, load: m.2, store: m.3 });
+    }
+    for (k, &(index, format)) in IOS_MORE.iter().enumerate().take(if p.more.len() < 2 { 0 } else { IOS_MORE.len() }) {
         let m = p.more.get(k).filter(|m| m.0 == index)
             .ok_or_else(|| ExecError::Target(format!("colour attachment {index} missing (the iOS 3-target layout)")))?;
         let d = m.1.as_ref().and_then(tex_desc).ok_or_else(|| ExecError::Target(format!("c{index} texture not kept")))?;
@@ -1030,8 +1044,8 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         }
         more.push(IosAttachment { index, format, width: w, height: h, load: m.2, store: m.3 });
     }
-    if !p.more.is_empty() && p.more.len() != IOS_MORE.len() {
-        return Err(ExecError::Target(format!("{} colour attachments (the iOS layouts: c0 alone or 3)", p.more.len() + 1)));
+    if p.more.len() > 1 && p.more.len() != IOS_MORE.len() {
+        return Err(ExecError::Target(format!("{} colour attachments (captured: 1, 2, or the iOS 3-target layout)", p.more.len() + 1)));
     }
     if p.draws.is_empty() {
         return Err(ExecError::DrawCount(0));
@@ -1051,8 +1065,9 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         if !known {
             return Err(refuse(format!("pipeline {names} (c0 blend {}) is not in the iOS table", if blend.is_some() { "on" } else { "off" })));
         }
-        if blend != Some(PREMUL_OVER) {
-            return Err(refuse(format!("pipeline {names}: c0 blend {blend:?} is not premultiplied over")));
+        // Off (None; capst c_clr_* RGBA8 alone, capmix2 l_fmt_bgra8, a_c1_pm* BGRA8 3-target) or premultiplied over.
+        if blend.is_some() && blend != Some(PREMUL_OVER) {
+            return Err(refuse(format!("pipeline {names}: c0 blend {blend:?} is neither off nor premultiplied over")));
         }
         let index = d.index.clone().filter(|_| d.primitive == TRIANGLE && d.count > 0 && d.count % 3 == 0)
             .ok_or(ExecError::Primitive { primitive: d.primitive, count: d.count })?;
@@ -1098,6 +1113,7 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
             fragment_program: format!("TODO(a) {}: compile the specialised function", frag.as_ref().map_or("", |f| f.function.as_str())),
             vertex: d.vertex_fn.clone(),
             fragment: frag.unwrap_or_else(|| d.vertex_fn.clone()),
+            blend: blend.is_some(),
             primitive: d.primitive,
             vertices: (lo, hi),
             index,
@@ -1123,12 +1139,17 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
 /// What the iOS pass builder (smelt-cmd `passes::ios_pass`) cannot take yet, as a refusal with the reason: the
 /// pass stays on Vulkan. c0 load and A8 textures are being measured separately (2026-12-18); until then refused.
 pub fn ios_buildable(job: &IosJob) -> Result<(), ExecError> {
+    if job.more.len() == 1 {
+        return Err(ExecError::Target(format!("2 colour attachments (c1 format {}): passes::ios_pass_atts builds c0 alone or 3 (cap10 has 2-target captures, words not wired)",
+            job.more[0].format)));
+    }
     if !matches!(job.target.format, BGRA8 | RGBA8) || !(job.more.is_empty() || job.more.len() == IOS_MORE.len()) {
         return Err(ExecError::Target(format!("c0 format {} with {} more attachments (passes::ios_pass_atts: c0 RGBA8/BGRA8, alone or 3)",
             job.target.format, job.more.len())));
     }
-    if job.target.load != 2 {
-        return Err(ExecError::Target(format!("c0 load action {} (only clear is measured for the iOS pass; c0 load is being measured)", job.target.load)));
+    // c0 Load: passes::ios_pass_load (3-target, capmix2 h_ld3_*) / build_load (alone, capst c_ld_*, bit 6 capmix2 l_ld_*).
+    if !matches!(job.target.load, 1 | 2) {
+        return Err(ExecError::Target(format!("c0 load action {} (only clear and load are measured for the iOS pass)", job.target.load)));
     }
     for (i, d) in job.draws.iter().enumerate() {
         if let Some(t) = d.fragment_textures.iter().find(|t| t.1 == 1) {

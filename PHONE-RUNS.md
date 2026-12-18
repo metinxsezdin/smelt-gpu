@@ -366,3 +366,14 @@ PHONE-STOP restored. Outputs $PVRSP/capsamp1/out. Decoded in SOLVER-NOTES "capsa
 pass stalled on an adb pull over Wi-Fi at job 5 (m2v_a1_s2_r), rerun with --from from there. Resolved jobs PASS,
 unresolved FAIL by design (NOREADBACK). No hang, no reboot; PHONE-STOP restored. Outputs $PVRSP/capmsaa1/out.
 Decoded in pvr/MSAA-NOTES.md.
+
+## shadow3 (2026-12-18 12:39-12:43)
+iOS on, shadow mode (lib ab5f68a3, c0cb5fb). Perf fine: ~0.1 ms/pass, 0.45-2.5% core. 0 passes reached shadow-planned.
+Top refusals: Target "c0 load action 1 (only clear is measured for the iOS pass)" 2347, LoadAction "c0 load 0 store 1"
+1029 (the displayPresent single-element chain, 296, blocked by LoadAction), shape-attachments "2 colour attachments" 1095,
+Shader fixed_vert+fixed_frag "c0 blend None is not premultiplied over", samples 4 (MSAA) once. Rolled back, sha
+5eb6f4ad OK. Logs $PVRSP/hybrid/shadow1/out/20261218-124140.
+Fixes after (lib 01fe923d): c0 Load accepted by plan_ios/precheck/ios_buildable (capst c_ld_* alone, capmix2 h_ld3_*
+3-target; ios_pass then refuses by name until the GPU side gives IosLoad); c0 DontCare refused by name (no capture);
+c0 blend off accepted (capst c_clr_*, capmix2 l_fmt_bgra8, a_c1_pm*); 2 attachments planned with c1 115/55/70/80 (cap10)
+and refused in ios_buildable by name (ios_pass_atts has no 2-target words yet). No capblend1 batch needed.

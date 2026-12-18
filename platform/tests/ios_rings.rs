@@ -251,9 +251,10 @@ fn play_job(name: &str) -> Option<Result<smelt_platform::pvrexec::IosJob, smelt_
     let (list, table) = decode(name)?;
     let planned = plan_ios(&list, &table);
     if let Ok(j) = &planned {
-        // c0 load (and A8) are refused before building until measured (hybrid's path declines the pass).
-        let why = format!("{:?}", smelt_platform::pvrexec::ios_buildable(j).unwrap_err());
-        assert!(why.contains("c0 load"), "{why}");
+        // c0 load is measured (capst c_ld_*, capmix2 h_ld3_*): any refusal before building is another reason (A8).
+        if let Err(e) = smelt_platform::pvrexec::ios_buildable(j) {
+            assert!(!format!("{e:?}").contains("c0 load"), "{e:?}");
+        }
     }
     Some(planned)
 }
@@ -458,9 +459,10 @@ fn ios_home_shapes_c0_alone_and_rgba8_are_planned() {
         // The draws plan as in the recorded pass; only the attachments differ.
         let body = |j: &smelt_platform::pvrexec::IosJob| j.lines().into_iter().filter(|l| l.starts_with("draw ")).collect::<Vec<_>>();
         assert_eq!(body(&j), body(&base));
-        // c0 load (the recorded pass loads) stays refused before building, with its reason.
-        let why = format!("{:?}", smelt_platform::pvrexec::ios_buildable(&j).unwrap_err());
-        assert!(why.contains("c0 load"), "{why}");
+        // c0 load (the recorded pass loads) is measured now: not a reason to refuse before building.
+        if let Err(e) = smelt_platform::pvrexec::ios_buildable(&j) {
+            assert!(!format!("{e:?}").contains("c0 load"), "{e:?}");
+        }
     }
 }
 

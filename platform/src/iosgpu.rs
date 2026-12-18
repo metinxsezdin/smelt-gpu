@@ -405,7 +405,7 @@ mod tests {
         use crate::translate::IndexDesc;
         let f = FnRef { library_hash: [0; 32], function: "m2v_fixed".into(), constants: Vec::new() };
         let index = IndexDesc { index_type: 0, buffer: reims_vgpu_vulkan::core::platform::ObjId(0), offset: 0, values: vec![] };
-        let d = crate::pvrexec::IosDrawPlan { vertex: f.clone(), fragment: f, primitive: 3, index, vertices: (0, 0),
+        let d = crate::pvrexec::IosDrawPlan { vertex: f.clone(), fragment: f, blend: true, primitive: 3, index, vertices: (0, 0),
             layout: VertexLayout { layouts: vec![], attributes: vec![] }, vertex_buffers: vec![], fragment_buffers: vec![],
             fragment_textures: vec![], fragment_samplers: vec![], viewport: [0.0; 6], scissor: [0; 4],
             vertex_program: String::new(), fragment_program: String::new() };
