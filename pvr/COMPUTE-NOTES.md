@@ -46,3 +46,6 @@ Command side, what exists vs missing for compute:
 - Kernel word 6: 0x40001001 at gs 16, 0x1001 at 64 and 128 (same kernel); K0 0x1085, 0x101085 at 128. With the old
   0x1000 (pvrcompute gs 32) and 0x80001001 (m2v gs 32) no rule explains the top bits (32, 0, 0, 0, 64): still copied
   per shape (SHAPE_SUB/SHAPE_PUSH), group sizes other than 32 refused. Shared-data word 6 0x02000001 in all five.
+- Word 6 (2026-12-18, offline): kernel values 0x1000/0x80001001/0x40001001/0x1001 come from two kernels and three
+  group sizes; no field is explained by all captures, so not decoded (SHAPE_SUB/SHAPE_PUSH kept). Batch prepared, not
+  run: $PVRSP/capcw6 (pvr/tools/gencw6.py, 8 jobs): capmix2c kernel at gs 1/8/16/32/256/512/1024 x7 + gs32 x1.
