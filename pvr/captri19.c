@@ -80,6 +80,10 @@
 //   textiling optimal (default) | linear texhost 1: host-visible linear image written directly (needs textiling=linear)
 //   texhv    1: optimal texture (texture 1) in a host-visible memory type (DEVICE_LOCAL|HOST_VISIBLE first), mapped, so
 //            vadump_gfx can read its texel pages (default 0: device-local, NOREAD in the dump); still filled by a staging copy
+//   texstorage 1: texture 1 also gets VK_IMAGE_USAGE_STORAGE_BIT (needs the STORAGE_IMAGE format feature)
+//   texmutable 1: texture 1 created with VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT
+//   texnocomp  1: texture 1 chained VkImageCompressionControlEXT DISABLED (VK_EXT_image_compression_control); RESULT SKIP
+//              before vkCreateDevice when the driver does not expose the extension or its feature
 //   texmap   1 (default): map the image memory when its type is host-visible, so vadump/fulllog see it; 0: do not
 //   filter   nearest (default) | linear (mag and min; mipmap mode nearest, one level)
 //   addr     0 repeat (default), 1 mirrored repeat, 2 clamp to edge, 3 clamp to border (border opaque white)
@@ -128,7 +132,7 @@
 static uint32_t COLOUR = 0xff0000ffu, POS = 0, W = 32, H = 32, TRIS = 1, VB = 0, DEPTH = 0, CLEARONLY = 0;
 static uint32_t LINEAR = 0, BGRA = 0, STORAGE = 0, MUTABLE = 0, HOST = 0;
 // batch 4
-static uint32_t TEX = 0, TW = 1, TH = 1, TFMT = 0, TLIN = 0, THOST = 0, TMAP = 1, TFILT = 0, TADDR = 0, TPAT = 0, TCOL = 0xc3965a21u, TEXHV = 0;
+static uint32_t TEX = 0, TW = 1, TH = 1, TFMT = 0, TLIN = 0, THOST = 0, TMAP = 1, TFILT = 0, TADDR = 0, TPAT = 0, TCOL = 0xc3965a21u, TEXHV = 0, TSTOR = 0, TMUT = 0, TNOCOMP = 0;
 static uint32_t EXPECT = 0, HAVE_EXPECT = 0, CHECKTEX = 0, TOL = 0, BLEND = 0, SCX = 0, SCY = 0, SCW = 0, SCH = 0, HAVE_SC = 0, DYNSC = 0;
 static uint32_t PIPES = 1, DRAWS = 1, POS2 = 3, COLOUR2 = 0xff00ff00u, INDEX = 0, VCOMP = 2, VSTRIDE = 0, VOFF = 0, VLOC = 0, VATTR2 = 0, VRATE = 0, PC3 = 0;
 static int NEWOPT = 0;
@@ -276,6 +280,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "texfmt")) { if (!strcmp(e, "rgba8")) TFMT = 0; else if (!strcmp(e, "bgra8")) TFMT = 1; else if (!strcmp(e, "r8")) TFMT = 2; else if (!strcmp(e, "rgba16f")) TFMT = 3; else if (!strcmp(e, "astc")) TFMT = 4; else if (!strcmp(e, "a8")) TFMT = 5; else if (!strcmp(e, "rg8")) TFMT = 9; else { printf("bad texfmt\n"); return 2; } }
     else if (!strcmp(o, "textiling")) { if (!strcmp(e, "linear")) TLIN = 1; else if (!strcmp(e, "optimal")) TLIN = 0; else { printf("bad textiling\n"); return 2; } }
     else if (!strcmp(o, "texhost")) THOST = v; else if (!strcmp(o, "texmap")) TMAP = v; else if (!strcmp(o, "texhv")) TEXHV = v;
+    else if (!strcmp(o, "texstorage")) TSTOR = v; else if (!strcmp(o, "texmutable")) TMUT = v; else if (!strcmp(o, "texnocomp")) TNOCOMP = v;
     else if (!strcmp(o, "filter")) { if (!strcmp(e, "nearest")) TFILT = 0; else if (!strcmp(e, "linear")) TFILT = 1; else { printf("bad filter\n"); return 2; } }
     else if (!strcmp(o, "addr")) TADDR = v;
     else if (!strcmp(o, "pattern")) { if (!strcmp(e, "solid")) TPAT = 0; else if (!strcmp(e, "grad")) TPAT = 1; else if (!strcmp(e, "idx")) TPAT = 2; else { printf("bad pattern\n"); return 2; } }
@@ -340,6 +345,7 @@ int main(int argc, char **argv) {
   if (BLEND > 7 || (READATT && CHECKTEX)) { printf("bad option value\n"); return 2; }
   if (THOST && !TLIN) { printf("texhost=1 needs textiling=linear\n"); return 2; }
   if (TEXHV > 1 || (TEXHV && (!TEX || TLIN || THOST || !TMAP))) { printf("texhv=1 needs tex=1 textiling=optimal texhost=0 texmap=1\n"); return 2; }
+  if (TSTOR > 1 || TMUT > 1 || TNOCOMP > 1 || ((TSTOR || TMUT || TNOCOMP) && (!TEX || TLIN || THOST))) { printf("texstorage/texmutable/texnocomp need tex=1 textiling=optimal texhost=0\n"); return 2; }
   if ((VCOMP != 2 || VOFF || VLOC || VATTR2 || VRATE || VSTRIDE != 8) && !VB) { printf("vertex layout options need vb=1\n"); return 2; }
   if (VATTR2 == 1 && VSTRIDE < VOFF + 16) { printf("vattr2=1 needs vstride >= voff+16\n"); return 2; }
   if (VRATE && (TRIS != 1 || DRAWS != 1 || INDEX)) { printf("vrate=1 needs tris=1 draws=1 index=0\n"); return 2; }
@@ -387,6 +393,16 @@ int main(int argc, char **argv) {
     if (TFMT == 4 && !have.textureCompressionASTC_LDR) { printf("FAIL no textureCompressionASTC_LDR\n"); return 1; }
     if (ANISO > 1 && !have.samplerAnisotropy) { printf("FAIL no samplerAnisotropy\n"); return 1; }
     feat.textureCompressionASTC_LDR = TFMT == 4; feat.samplerAnisotropy = ANISO > 1; dc.pEnabledFeatures = &feat;
+  }
+  VkPhysicalDeviceImageCompressionControlFeaturesEXT icf = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT, .pNext = 0};
+  const char *icext = VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME;
+  if (TNOCOMP) {
+    uint32_t ne = 0; vkEnumerateDeviceExtensionProperties(pd, 0, &ne, 0); VkExtensionProperties ep[512]; if (ne > 512) ne = 512;
+    vkEnumerateDeviceExtensionProperties(pd, 0, &ne, ep); int has = 0; for (uint32_t i = 0; i < ne; i++) if (!strcmp(ep[i].extensionName, icext)) has = 1;
+    printf("IMGCOMPEXT %u\n", has); if (!has) { printf("RESULT SKIP no %s\n", icext); return 0; }
+    VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &icf}; vkGetPhysicalDeviceFeatures2(pd, &f2);
+    printf("IMGCOMPFEAT %u\n", icf.imageCompressionControl); if (!icf.imageCompressionControl) { printf("RESULT SKIP imageCompressionControl feature 0\n"); return 0; }
+    dc.pNext = &icf; dc.enabledExtensionCount = 1; dc.ppEnabledExtensionNames = &icext;
   }
   VkDevice d; CK(vkCreateDevice(pd, &dc, 0, &d)); VkQueue q; vkGetDeviceQueue(d, 0, 0, &q);
 
@@ -454,13 +470,17 @@ int main(int argc, char **argv) {
     const VkFormat f = k ? VK_FORMAT_R8G8B8A8_UNORM : tf; const uint32_t bpp = k ? 4 : tbpp, lin = k ? 0 : TLIN, host = k ? 0 : THOST, w = tupw[k], h = tuph[k];
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(pd, f, &fp);
     VkFormatFeatureFlags have = lin ? fp.linearTilingFeatures : fp.optimalTilingFeatures;
-    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | (!k && (MINF || MAGF) ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0);
+    VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | (!k && (MINF || MAGF) ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) | (!k && TSTOR ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT : 0);
     printf("TEXFORMAT %d features 0x%x (needed 0x%x)\n", f, have, need);
     if ((have & need) != need) { printf("FAIL texture format/tiling lacks features 0x%x\n", need & ~have); return 1; }
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = {w, h, 1}, .mipLevels = 1,
       .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = lin ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (host ? 0 : VK_IMAGE_USAGE_TRANSFER_DST_BIT),
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (host ? 0 : VK_IMAGE_USAGE_TRANSFER_DST_BIT) | (!k && TSTOR ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
+      .flags = !k && TMUT ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
       .initialLayout = host ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED};
+    VkImageCompressionControlEXT icc = {VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT, .flags = VK_IMAGE_COMPRESSION_DISABLED_EXT};
+    if (!k && TNOCOMP) ii.pNext = &icc;
+    if (!k && (TSTOR || TMUT || TNOCOMP)) printf("TEXVARIANT storage=%u mutable=%u nocomp=%u\n", TSTOR, TMUT, TNOCOMP);
     CK(vkCreateImage(d, &ii, 0, &timg[k])); VkMemoryRequirements mr; vkGetImageMemoryRequirements(d, timg[k], &mr);
     int mt = host ? memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                   : memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);

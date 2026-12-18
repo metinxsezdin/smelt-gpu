@@ -319,3 +319,9 @@ pvr/sh/gencapmix3.py, pred sha 07906819..., $PVRSP/capmix3 (README.txt has the o
 
 ## capmix3 (2026-12-18 03:28)
 14/14 exit 0: optimal textures 16 in 8/16/32, 8 and 32 in 16, 8in8, 32in32 (texhv=1, pattern=idx) + device-local control; 10-bit c0 store A2R10/A2B10 in 1-, 2-target passes and 3-target 64x48. iOS off, no reboot, PHONE-STOP kept. Outputs $PVRSP/capmix3/out.
+
+## capfbc (2026-12-18, prepared, not run)
+The vendor's staging -> FBC copy of optimal textures (d44ec11), so our driver can submit the same transfer: log + va for BGRA8
+8/16/32 and RGBA16F 16 (pattern=idx, texhv=1), plus uncompressed-optimal candidates (new captri19 options texstorage,
+texmutable, texnocomp = VK_EXT_image_compression_control DISABLED, SKIP if not exposed). 13 jobs (6 log, 7 va),
+pvr/sh/gencapfbc.py, pred sha b76745af..., $PVRSP/capfbc (README.txt has the one-line run), `runcap.py --list` 0 problems.
