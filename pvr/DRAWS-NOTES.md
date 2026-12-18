@@ -326,3 +326,5 @@ different word, captures decide.
   now c0 is a LOAD attachment and clear_setup/second_dma_word give both. `force` dropped (iOS layout: bit 6 off).
 - 3D +0xf8 for 10-bit (l_fmt_*, log): A2R10G10B10 = BGRA8 word (bit 11), A2B10G10R10 = RGBA8 word (bit 17); the
   10-bit refusal at the 3D word is lifted (32x32 optimal FBC only, as before). Tests capst.rs capmix2_*.
+- c1 RGBA16F premul over / c2 R32F One/One mask R in the 3-target pass (a_c1_pm0-2, a_c2_add0-2, 6/6 PASS): draw ISPA
+  bit 25 in all six, blend in the compiled program -> `blend_for_attachment` gives Programmed on c1/c2 for exactly these.

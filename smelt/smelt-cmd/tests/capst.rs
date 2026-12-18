@@ -95,7 +95,7 @@ fn capst_first_draw_blend() {
             }
         }
         // the same tuples on c1/c2 stay refused (captured on c0 only)
-        if want == Some(true) && fmt != Rgba8 && fmt != Bgra8 { assert!(blend_for_attachment(&mb, fmt, 2).is_err(), "{n} c2"); }
+        if want == Some(true) && fmt == Rgba16f { assert!(blend_for_attachment(&mb, fmt, 2).is_err(), "{n} c2"); }
     }
     if seen == 0 { eprintln!("skipped: no capst captures under {sp}"); }
 }
@@ -347,4 +347,23 @@ fn capmix2_3d_bit6() {
         seen += 1;
     }
     if seen == 0 { eprintln!("skipped: no capmix2 l_ld/l_clr logs"); }
+}
+
+/// capmix2 a_c1_* (c1 RGBA16F premul over) and a_c2_* (c2 R32F One/One mask R) in the 3-target pass, 3 runs each,
+/// PASS on the phone: accepted as Programmed, and the draw ISPA (consts + 0x118) has bit 25 in all six.
+#[test]
+fn capmix2_c1_c2_blend() {
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let b = |e: bool, s, d, sa, da, mask| MtlBlend { enabled: e, src_rgb: s, dst_rgb: d, src_a: sa, dst_a: da, op_rgb: 0, op_a: 0, write_mask: mask };
+    assert_eq!(blend_for_attachment(&b(true, 1, 5, 1, 5, 15), AttFormat::Rgba16f, 1), Ok(AttBlend::Programmed));
+    assert_eq!(blend_for_attachment(&b(true, 1, 1, 1, 1, 8), AttFormat::R32f, 2), Ok(AttBlend::Programmed));
+    assert!(blend_for_attachment(&b(true, 1, 5, 1, 5, 15), AttFormat::Rgba16f, 2).is_err());
+    let mut seen = 0;
+    for (n, consts) in [("a_c1_pm0", 0x80_0037_e000u64), ("a_c1_pm1", 0x80_0037_e000), ("a_c1_pm2", 0x80_0037_e000),
+        ("a_c2_add0", 0x80_0037_d000), ("a_c2_add1", 0x80_0037_d000), ("a_c2_add2", 0x80_0037_d000)] {
+        let Some(m) = load(&format!("{sp}/capmix2/out/{n}.va.ta3d")) else { continue };
+        assert_eq!(rd(&m, consts + 0x118, 1)[0], smelt_cmd::draws::ISPA | 1 << 25, "{n}");
+        seen += 1;
+    }
+    if seen == 0 { eprintln!("skipped: no capmix2 a_* captures"); }
 }

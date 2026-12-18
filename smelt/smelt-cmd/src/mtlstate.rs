@@ -124,8 +124,7 @@ const CAPTURED_8BIT: [(u32, u32, u32, u32); 4] = [
 /// with additive One/One rgb (e_r32f_m1, m1add, m1add2, capfmt r32f_add with mask 15; R32F has no alpha, so with mask R the alpha factors write
 /// nothing). Refused with the reason: other factor tuples (not captured), erase (Zero, 1-SA): the compiled program
 /// reads only colour alpha (1-word DMA from colour + 0xc to ao 1, f_bgra8_b7), a DMA form draws.rs does not build;
-/// any of these on c1/c2 (captured on c0 of a one-target pass only; the home screen has R32F on c2 and RGBA16F
-/// premul on c1 of a 3-target pass).
+/// any of these on c1/c2, except c1 RGBA16F premul over and c2 R32F One/One mask R (capmix2 a_c1_*, a_c2_*).
 pub fn blend_for_attachment(b: &MtlBlend, fmt: crate::passes::AttFormat, slot: usize) -> Result<AttBlend, String> {
     use crate::passes::AttFormat::*;
     let eight = matches!(fmt, Rgba8 | Bgra8);
@@ -133,8 +132,14 @@ pub fn blend_for_attachment(b: &MtlBlend, fmt: crate::passes::AttFormat, slot: u
     let factors = (b.src_rgb, b.dst_rgb, b.src_a, b.dst_a);
     let what = format!("c{slot} {fmt:?} blend {} factors {}/{} {}/{} ops {}/{} mask {:#x}", b.enabled as u32,
                        b.src_rgb, b.dst_rgb, b.src_a, b.dst_a, b.op_rgb, b.op_a, b.write_mask);
-    if slot != 0 {
-        return Err(format!("{what}: blending/partial masks captured on c0 of a one-target pass only (capst)"));
+    // c1 RGBA16F premul over and c2 R32F One/One mask R in the 3-target pass [meas capmix2 a_c1_pm0-2, a_c2_add0-2,
+    // 2026-12-18: 6/6 PASS on the phone, draw ISPA bit 25 set in all six]; anything else on c1/c2 stays refused.
+    let home = (slot == 1 && fmt == Rgba16f) || (slot == 2 && fmt == R32f);
+    if slot != 0 && !home {
+        return Err(format!("{what}: blending/partial masks captured on c0 of a one-target pass and c1 RGBA16F / c2 R32F of the 3-target pass only (capst, capmix2)"));
+    }
+    if slot != 0 && fmt == R32f && !(b.enabled && b.write_mask == 8 && (b.src_rgb, b.dst_rgb, b.op_rgb) == (1, 1, 0)) {
+        return Err(format!("{what}: c2 R32F captured with One/One mask R only (capmix2 a_c2_*)"));
     }
     match fmt {
         Rgba8 | Bgra8 if b.enabled && b.write_mask == 15 && (b.op_rgb, b.op_a) == (0, 0) => {
