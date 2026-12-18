@@ -7,7 +7,7 @@ import os, shutil, sys, hashlib
 sp = sys.argv[1]; cap = os.path.join(sp, 'caphome1'); allout = os.path.join(sp, 'vcomp/all/out')
 # (name, row in vcomp/all, why)
 JOBS = [
- ('h_blurds', 9, 'variable_blur_vert_lph + variable_blur_downsample_frag_lph: texture/sampler heavy (explicit-LOD samples, 2 attachments)'),
+ ('h_blurds', 9, 'downsample_blur_vert_lph + variable_blur_downsample_frag_lph: texture/sampler heavy (explicit-LOD samples, 2 attachments)'),
  ('h_luma', 15, 'std_vert1_lph + luma_boost_lph: smaller fragment push block (44..92), ImageFetch + sample, 3 attachments, no blend'),
  ('h_afford', 92, 'std_vert1_lph + home_affordance_base_lph: second fragment varying and 2 colour outputs, 3 BDA blocks (push to 100)'),
 ]
