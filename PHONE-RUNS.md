@@ -310,3 +310,9 @@ Purpose: separate layout-dependent words in vcown v2 (buffer list, background sl
 
 ## vcomp2 (2026-12-18 03:23)
 4/4 exit 0 PASS: m2v_fixed at shifted allocation layouts (tex0, pad1 64K, pad2 12K+24K, pad5 5 buffers) with texhv=1. NOREAD lines at 0x8000023000/0x8000024000 still present (check whether the texture page was dumped). iOS off, no reboot, PHONE-STOP kept. Outputs $PVRSP/vcomp2/out.
+
+## capmix3 (2026-12-18, prepared, not run)
+The two refusals of 149083a: optimal BGRA8 texture (pattern=idx) at 8/16/32 into 8/16/32 targets with texhv=1 (new captri19
+option: host-visible type, so texel pages are dumped; capmix2 c_tex_* used type 0 = NOREAD; vcomp2's NOREAD 0x8000023000/24000
+are driver heaps, flags 0x303) + a device-local control; 10-bit c0 store in 1-, 2- and 3-target (64x48) passes. 14 va jobs,
+pvr/sh/gencapmix3.py, pred sha 07906819..., $PVRSP/capmix3 (README.txt has the one-line run), `runcap.py --list` 0 problems.

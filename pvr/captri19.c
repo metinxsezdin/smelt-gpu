@@ -78,11 +78,14 @@
 //            render submit (staging buffer + vkCmdCopyBufferToImage, or written through a map with texhost=1).
 //   texw/texh  size (default 1x1)        texfmt   rgba8 (default) | bgra8 | r8
 //   textiling optimal (default) | linear texhost 1: host-visible linear image written directly (needs textiling=linear)
+//   texhv    1: optimal texture (texture 1) in a host-visible memory type (DEVICE_LOCAL|HOST_VISIBLE first), mapped, so
+//            vadump_gfx can read its texel pages (default 0: device-local, NOREAD in the dump); still filled by a staging copy
 //   texmap   1 (default): map the image memory when its type is host-visible, so vadump/fulllog see it; 0: do not
 //   filter   nearest (default) | linear (mag and min; mipmap mode nearest, one level)
 //   addr     0 repeat (default), 1 mirrored repeat, 2 clamp to edge, 3 clamp to border (border opaque white)
 //   pattern  solid (default: every texel = texcol, R,G,B,A bytes like colour) | grad: texel (x, y) =
 //            R (16 + 32x) & 255, G (16 + 32y) & 255, B (8x + 3y + 64) & 255, A 255 (r8 stores only R)
+//            | idx: texel (x, y) = R x & 255, G y & 255, B (y * texw + x) & 255, A 0xff (linear index readable in memory)
 //   texcol   solid texel, default 0xc3965a21
 //   Checking:
 //   expect   the word covered pixels must hold (default: `colour`, or the blend of it computed here). For draws=2 only
@@ -125,7 +128,7 @@
 static uint32_t COLOUR = 0xff0000ffu, POS = 0, W = 32, H = 32, TRIS = 1, VB = 0, DEPTH = 0, CLEARONLY = 0;
 static uint32_t LINEAR = 0, BGRA = 0, STORAGE = 0, MUTABLE = 0, HOST = 0;
 // batch 4
-static uint32_t TEX = 0, TW = 1, TH = 1, TFMT = 0, TLIN = 0, THOST = 0, TMAP = 1, TFILT = 0, TADDR = 0, TPAT = 0, TCOL = 0xc3965a21u;
+static uint32_t TEX = 0, TW = 1, TH = 1, TFMT = 0, TLIN = 0, THOST = 0, TMAP = 1, TFILT = 0, TADDR = 0, TPAT = 0, TCOL = 0xc3965a21u, TEXHV = 0;
 static uint32_t EXPECT = 0, HAVE_EXPECT = 0, CHECKTEX = 0, TOL = 0, BLEND = 0, SCX = 0, SCY = 0, SCW = 0, SCH = 0, HAVE_SC = 0, DYNSC = 0;
 static uint32_t PIPES = 1, DRAWS = 1, POS2 = 3, COLOUR2 = 0xff00ff00u, INDEX = 0, VCOMP = 2, VSTRIDE = 0, VOFF = 0, VLOC = 0, VATTR2 = 0, VRATE = 0, PC3 = 0;
 static int NEWOPT = 0;
@@ -193,6 +196,7 @@ static int covered(float px, float py) { return coveredp(POS, px, py); }
 // Texel of the known pattern as R,G,B,A bytes (word 0xAABBGGRR), before format conversion.
 static uint32_t texel(uint32_t x, uint32_t y) {
   if (!TPAT) return TCOL;
+  if (TPAT == 2) return (x & 255) | (y & 255) << 8 | ((y * TW + x) & 255) << 16 | 0xffu << 24;
   return ((16 + 32 * x) & 255) | ((16 + 32 * y) & 255) << 8 | ((8 * x + 3 * y + 64) & 255) << 16 | 0xffu << 24;
 }
 // What the shader reads back for a texel (r8: R,0,0,1).
@@ -271,10 +275,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "tex")) TEX = v; else if (!strcmp(o, "texw")) TW = v; else if (!strcmp(o, "texh")) TH = v;
     else if (!strcmp(o, "texfmt")) { if (!strcmp(e, "rgba8")) TFMT = 0; else if (!strcmp(e, "bgra8")) TFMT = 1; else if (!strcmp(e, "r8")) TFMT = 2; else if (!strcmp(e, "rgba16f")) TFMT = 3; else if (!strcmp(e, "astc")) TFMT = 4; else if (!strcmp(e, "a8")) TFMT = 5; else if (!strcmp(e, "rg8")) TFMT = 9; else { printf("bad texfmt\n"); return 2; } }
     else if (!strcmp(o, "textiling")) { if (!strcmp(e, "linear")) TLIN = 1; else if (!strcmp(e, "optimal")) TLIN = 0; else { printf("bad textiling\n"); return 2; } }
-    else if (!strcmp(o, "texhost")) THOST = v; else if (!strcmp(o, "texmap")) TMAP = v;
+    else if (!strcmp(o, "texhost")) THOST = v; else if (!strcmp(o, "texmap")) TMAP = v; else if (!strcmp(o, "texhv")) TEXHV = v;
     else if (!strcmp(o, "filter")) { if (!strcmp(e, "nearest")) TFILT = 0; else if (!strcmp(e, "linear")) TFILT = 1; else { printf("bad filter\n"); return 2; } }
     else if (!strcmp(o, "addr")) TADDR = v;
-    else if (!strcmp(o, "pattern")) { if (!strcmp(e, "solid")) TPAT = 0; else if (!strcmp(e, "grad")) TPAT = 1; else { printf("bad pattern\n"); return 2; } }
+    else if (!strcmp(o, "pattern")) { if (!strcmp(e, "solid")) TPAT = 0; else if (!strcmp(e, "grad")) TPAT = 1; else if (!strcmp(e, "idx")) TPAT = 2; else { printf("bad pattern\n"); return 2; } }
     else if (!strcmp(o, "texcol")) TCOL = v; else if (!strcmp(o, "expect")) EXPECT = v, HAVE_EXPECT = 1;
     else if (!strcmp(o, "check")) { if (!strcmp(e, "tex")) CHECKTEX = 1; else { printf("bad check\n"); return 2; } }
     else if (!strcmp(o, "tol")) TOL = v; else if (!strcmp(o, "blend")) BLEND = v;
@@ -335,6 +339,7 @@ int main(int argc, char **argv) {
   if (UNNORM && (MINF != MAGF || MIPMODE || ADDRU < 2 || ADDRV < 2 || ANISO > 1 || MAXLOD != 0)) { printf("unnorm=1 needs minf=magf, mipmode nearest, clamp modes, aniso 1, maxlod 0\n"); return 2; }
   if (BLEND > 7 || (READATT && CHECKTEX)) { printf("bad option value\n"); return 2; }
   if (THOST && !TLIN) { printf("texhost=1 needs textiling=linear\n"); return 2; }
+  if (TEXHV > 1 || (TEXHV && (!TEX || TLIN || THOST || !TMAP))) { printf("texhv=1 needs tex=1 textiling=optimal texhost=0 texmap=1\n"); return 2; }
   if ((VCOMP != 2 || VOFF || VLOC || VATTR2 || VRATE || VSTRIDE != 8) && !VB) { printf("vertex layout options need vb=1\n"); return 2; }
   if (VATTR2 == 1 && VSTRIDE < VOFF + 16) { printf("vattr2=1 needs vstride >= voff+16\n"); return 2; }
   if (VRATE && (TRIS != 1 || DRAWS != 1 || INDEX)) { printf("vrate=1 needs tris=1 draws=1 index=0\n"); return 2; }
@@ -459,6 +464,11 @@ int main(int argc, char **argv) {
     CK(vkCreateImage(d, &ii, 0, &timg[k])); VkMemoryRequirements mr; vkGetImageMemoryRequirements(d, timg[k], &mr);
     int mt = host ? memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                   : memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!k && TEXHV) {
+      mt = memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+      if (mt < 0) mt = memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+      if (mt < 0) { printf("FAIL texhv: no host-visible memory type for the texture (bits 0x%x)\n", mr.memoryTypeBits); return 1; }
+    }
     if (mt < 0 && host) { printf("FAIL no host-visible memory type for the texture (bits 0x%x)\n", mr.memoryTypeBits); return 1; }
     if (mt < 0) mt = memtype(pd, mr.memoryTypeBits, 0);
     VkMemoryPropertyFlags mf = memflags(pd, mt);
