@@ -137,8 +137,9 @@ impl Precheck {
             Some(format!("pipeline {names}: no fragment function (not in the iOS table)"))
         } else if blend.is_some() && blend != Some(pvrexec::PREMUL_OVER) {
             Some(format!("pipeline {names}: c0 blend {blend:?} is neither off nor premultiplied over"))
-        } else if !p.vertex_layout.as_ref().is_some_and(|l| l.0.len() == 1 && l.0[0].1 > 0) {
-            Some(format!("pipeline {names}: not one vertex buffer layout ({:?})", p.vertex_layout.as_ref().map(|l| &l.0)))
+        } else if !p.vertex_layout.as_ref().is_none_or(|l| (l.0.len() == 1 && l.0[0].1 > 0) || (l.0.is_empty() && l.1.is_empty())) {
+            // None / empty = attribute-less vertex pulling (primitive_image; vcown::find accepts capimg1, 2026-12-18).
+            Some(format!("pipeline {names}: not one vertex buffer layout nor attribute-less ({:?})", p.vertex_layout.as_ref().map(|l| &l.0)))
         } else {
             None
         };

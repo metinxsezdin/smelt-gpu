@@ -1079,9 +1079,17 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         }
         let index = d.index.clone().filter(|_| d.primitive == TRIANGLE && d.count > 0 && d.count % 3 == 0)
             .ok_or(ExecError::Primitive { primitive: d.primitive, count: d.count })?;
-        let layout = pd.layout.clone().filter(|l| l.layouts.len() == 1 && l.layouts[0].1 > 0)
-            .ok_or_else(|| refuse("not one vertex buffer layout".into()))?;
-        let (lb, stride) = layout.layouts[0];
+        // Attribute-less vertex pulling (primitive_image: no MTLVertexDescriptor, vcown::find accepts its dumps,
+        // capimg1 2026-12-18): no layout, nothing fetched; bound buffers are recorded with 0 bytes needed.
+        let layout = match pd.layout.clone() {
+            None => crate::objects::VertexLayout { layouts: vec![], attributes: vec![] },
+            Some(l) => l,
+        };
+        let attrless = layout.layouts.is_empty() && layout.attributes.is_empty();
+        if !attrless && !(layout.layouts.len() == 1 && layout.layouts[0].1 > 0) {
+            return Err(refuse("not one vertex buffer layout (nor attribute-less)".into()));
+        }
+        let (lb, stride) = layout.layouts.first().copied().unwrap_or((u64::MAX, 0));
         let lo = *index.values.iter().min().unwrap_or(&0);
         let hi = *index.values.iter().max().unwrap_or(&0);
         let need = (u64::from(hi) + 1) * stride;
@@ -1093,7 +1101,7 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
             }
             vbs.push((*k, buf_len(id) - bytes.len() as u64, n));
         }
-        if !vbs.iter().any(|b| b.0 == lb) {
+        if !attrless && !vbs.iter().any(|b| b.0 == lb) {
             return Err(ExecError::MissingData(format!("draw {i}: vertex buffer {lb} (the layout's) not bound")));
         }
         vbs.sort();

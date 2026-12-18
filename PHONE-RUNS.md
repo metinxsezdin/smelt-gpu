@@ -402,3 +402,18 @@ Wired: AttFormat::Bgra8Srgb, srgb_clear_words (0..1 only), ios_pass_atts (c0 sRG
 image state +0x10 needs IosPlaces::target_state: None for the linear pm4 base -> refused by name), plan_ios / Precheck /
 ios_buildable / record_bridge accept 81 alone clear stored single sample; MSAA+resolve, load, DontCare, more
 attachments refused by name. .so not rebuilt.
+
+## caphome3 (2026-12-18 13:21, rerun 17:56)
+2 m2v jobs m2v_h_pclear / m2v_h_aclear (path_blit_vert_lph, 56-byte vertex push block like pblit). First try 13:21 stalled
+on adb pull over Wi-Fi and the phone went offline; rerun 17:56 2/2 ran, picture FAIL expected (the dumps are the data).
+iOS off, no reboot, PHONE-STOP restored. Outputs $PVRSP/caphome3/out.
+
+## capimg1 (2026-12-18 17:56)
+2 m2v jobs m2v_i_frag / m2v_i_depth (RenderBox primitive_image vertex/fragment: attribute-less vertex, BDA loads, set 1
+image/sampler/SSBO arrays; function constant _shader_state zeros; ed4bcc6). 2/2 ran, picture FAIL expected. iOS off, no
+reboot, PHONE-STOP restored. Outputs $PVRSP/capimg1/out.
+Decode (vcown find, offline): state block = shared DOUT D end rounded up to 0x10 in all 16 m2v dumps (unaligned ends
+pblit +0x124 -> +0x130, pclear/aclear +0x114 -> +0x120, primitive_image +0x1ac -> +0x1b0: three values); the +0x150 floor
+is dropped. 16/16 m2v accepted, 15 placed over pm4 (pad1 SPM refusal). primitive_image fits the layout (no vertex buffers,
+set 1 arrays in taken app buffers). hybrid.rs pipeline() and pvrexec.rs plan_ios now accept attribute-less pipelines
+(vertex_layout None/empty); the pair still needs an iOS table row to plan.

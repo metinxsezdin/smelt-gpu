@@ -420,16 +420,16 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         && b.va <= a && a < b.va + 4 * b.words.len() as u64).map(|b| b.va);
     let sb = buf_of(state_block).ok_or("vendor: state block not in an app 0x80 buffer")?;
     // State block offset in its buffer: 0x150 (vcomp/vcomp2, edr), 0x160 (afford), 0x170 (blurds, luma), 0x1a0 (vblur),
-    // 0x250 (glass); in all eleven accepted it
-    // starts where the shared PDS program's DOUT D source ends (the fragment PDS data before it grows with the
-    // shader), and the TA record targets / background slots follow it at +0x90/+0xa0/+0xb0/+0xc0.
+    // 0x250 (glass), 0x130 (pblit), 0x120 (pclear, aclear), 0x1b0 (primitive_image frag/depth). In all sixteen m2v
+    // dumps it starts at the shared PDS program's DOUT D source end rounded up to 0x10 (the eleven earlier ones end
+    // aligned; pblit +0x124, pclear/aclear +0x114, primitive_image +0x1ac: three unaligned values, 2026-12-18), and the TA record targets / background slots follow it at +0x90/+0xa0/+0xb0/+0xc0.
     let rel = [ta_t[0].wrapping_sub(state_block), ta_t[1].wrapping_sub(state_block), bg_src[0].wrapping_sub(state_block),
         bg_src[1].wrapping_sub(state_block)];
     let dd_end = ranges.iter().filter(|r| r.why == "VDM w0-6 shared DOUT D").map(|r| r.end).max();
-    if state_block - sb < 0x150 || dd_end != Some(state_block) || rel != [0x90, 0xa0, 0xb0, 0xc0] {
+    if state_block <= sb || dd_end.map(|e| (e + 0xf) & !0xf) != Some(state_block) || rel != [0x90, 0xa0, 0xb0, 0xc0] {
         return Err(format!("vendor: state block {state_block:#x} (+{:#x} in {sb:#x}, shared DOUT D end {dd_end:x?}), TA \
-            targets / background slots at state {rel:#x?}; the eleven accepted m2v dumps have >= +0x150 = DOUT D \
-            end, +0x90/+0xa0/+0xb0/+0xc0", state_block - sb));
+            targets / background slots at state {rel:#x?}; the sixteen m2v dumps have state = DOUT D end \
+            rounded up to 0x10, +0x90/+0xa0/+0xb0/+0xc0", state_block - sb));
     }
     // Every reached range must be copied (heaps, USC_LOW) or come in a taken buffer.
     if let Some(r) = ranges.iter().find(|r| !(copied(r.start)
@@ -746,19 +746,22 @@ mod tests {
         let mut w: Vec<_> = why.into_iter().collect();
         w.sort_by(|a, b| b.1.cmp(&a.1));
         for (k, n) in &w { println!("CENSUS refused {n:4} {k}") }
-        assert!(ok.iter().filter(|o| o.contains("m2v_")).count() >= 11);
+        assert!(ok.iter().filter(|o| o.contains("m2v_")).count() >= 16);
     }
 
 
-    /// caphome1 (PHONE-RUNS 2026-12-18 04:21) and caphome2 (04:39): found, with the state block offset; pblit refused
-    /// (state block +0x130, shared DOUT D ends at +0x124: one dump; caphome3 prepared). glass's second fragment USC page
+    /// caphome1 (PHONE-RUNS 2026-12-18 04:21) and caphome2 (04:39): found, with the state block offset; pblit (+0x130,
+    /// DOUT D end +0x124) accepted once caphome3 (pclear/aclear +0x120 / +0x114) and capimg1 (primitive_image, attribute-less
+    /// vertex, set 1 arrays: +0x1b0 / +0x1ac) gave the round-up-to-0x10 rule three values (2026-12-18). glass's second fragment USC page
     /// 0xe00025d000 is not mapped in pm4: place() maps it from the dump (`VendorFound::pages`).
     #[test]
     fn caphome_found_or_refused_by_name() {
         let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
         for (j, sbo) in [("caphome1/out/m2v_h_blurds", Some(0x170)), ("caphome1/out/m2v_h_afford", Some(0x160)),
             ("caphome1/out/m2v_h_luma", Some(0x170)), ("caphome2/out/m2v_h_edr", Some(0x150)), ("caphome2/out/m2v_h_glass", Some(0x250)),
-            ("caphome2/out/m2v_h_vblur", Some(0x1a0)), ("caphome2/out/m2v_h_pblit", None)] {
+            ("caphome2/out/m2v_h_vblur", Some(0x1a0)), ("caphome2/out/m2v_h_pblit", Some(0x130)),
+            ("caphome3/out/m2v_h_pclear", Some(0x120)), ("caphome3/out/m2v_h_aclear", Some(0x120)),
+            ("capimg1/out/m2v_i_frag", Some(0x1b0)), ("capimg1/out/m2v_i_depth", Some(0x1b0))] {
             let d = p.join(format!("{j}.va.ta3d"));
             if !d.exists() { println!("SKIP: no {}", d.display()); continue }
             match (find(&Snapshot::load_va(&d).unwrap()), sbo) {
@@ -780,7 +783,8 @@ mod tests {
         let mut n = 0;
         for j in ["vcomp/out/m2v_fixed", "vcomp2/out/m2v_tex0", "vcomp2/out/m2v_pad2", "vcomp2/out/m2v_pad5",
             "caphome1/out/m2v_h_blurds", "caphome1/out/m2v_h_afford", "caphome1/out/m2v_h_luma", "caphome2/out/m2v_h_edr",
-            "caphome2/out/m2v_h_glass", "caphome2/out/m2v_h_vblur", "vcomp2/out/m2v_pad1"] {
+            "caphome2/out/m2v_h_glass", "caphome2/out/m2v_h_vblur", "caphome2/out/m2v_h_pblit", "caphome3/out/m2v_h_pclear",
+            "caphome3/out/m2v_h_aclear", "capimg1/out/m2v_i_frag", "capimg1/out/m2v_i_depth", "vcomp2/out/m2v_pad1"] {
             let d = p.join(format!("{j}.va.ta3d"));
             if !d.exists() { println!("SKIP: no {}", d.display()); continue }
             let f = find(&Snapshot::load_va(&d).unwrap()).unwrap_or_else(|e| panic!("{j}: {e}"));
