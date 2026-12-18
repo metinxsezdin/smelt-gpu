@@ -151,7 +151,7 @@ fn capfmt_targets_built() {
     let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
     let diffs = |m: &[(u64, Vec<u8>)], f: Format| -> Vec<String> {
         let mut d = Desc::new(Target { width: 32, height: 32, tiling: Tiling::Optimal, format: f });
-        assert_eq!(build(&d, &[0; 0xf8 / 4], 0).is_err(), f != Format::Rgba8, "10-bit refused at the 3D word");
+        assert!(build(&d, &[0; 0xf8 / 4], 0).is_ok(), "10-bit built (3D +0xf8 measured, capmix2 l_fmt_*)");
         d.force = true;
         let b = build(&d, &[0; 0xf8 / 4], 0).expect("build");
         let mapped = |a: u64, n: usize| m.iter().any(|(va, x)| *va <= a && a + 4 * n as u64 <= va + x.len() as u64);
@@ -239,7 +239,7 @@ fn capst_c0_load_built() {
     if seen == 0 { eprintln!("skipped: no capst c_ld captures under {sp}"); }
 }
 
-/// ios_pass_load (force) load blocks equal build_load's words for capst c_ld_*; without force it is refused.
+/// ios_pass_load load blocks equal build_load's words for capst c_ld_*.
 #[test]
 fn ios_pass_load_matches_build_load() {
     use smelt_cmd::{build::target_state, Desc, Format, Target, Tiling};
@@ -255,13 +255,12 @@ fn ios_pass_load_matches_build_load() {
     pl.second_word = d.layout.consts + 0x1d0;
     let inp = IosInputs { clear_prog: [0; 12], bg2_prog: [0; 18], dout_u_prog: [0; 7] };
     let l = IosLoad { reload, target_state_va: d.layout.target_state, state: ts.words[..8].try_into().unwrap() };
-    let e = ios_pass_load(32, 32, true, Some(0x80_003b_8000), 0, &[], &pl, &inp, Some(&l), false).unwrap_err();
-    assert!(e.to_string().contains("bit 6"), "{e}");
-    let out = ios_pass_load(32, 32, true, Some(0x80_003b_8000), 0, &[], &pl, &inp, Some(&l), true).unwrap();
+    let out = ios_pass_load(32, 32, true, Some(0x80_003b_8000), 0, &[], &pl, &inp, Some(&l)).unwrap();
     let find = |va: u64| bl.mem.iter().find(|p| p.va == va).unwrap_or_else(|| panic!("{va:#x}")).block.words.clone();
     let k = find(d.layout.consts);
     let blk = |n: &str| out.iter().find(|b| b.name == n).unwrap();
-    assert_eq!(blk("load marker word").words[0], k[0x1c0 / 4]);
+    assert_eq!(blk("clear values").words[0], k[0x1c0 / 4]);
+    assert_eq!(blk("second DMA word").words[0] & 4, 4);
     assert_eq!(blk("second target image state").words, find(d.layout.target_state + 0x40));
     assert_eq!(blk("reload program").words, find(smelt_cmd::fixed::U_BG));
     assert_eq!(blk("reload program").va, smelt_cmd::fixed::U_BG);
@@ -271,4 +270,81 @@ fn ios_pass_load_matches_build_load() {
     assert_eq!(k[0x1d0 / 4] & 4, 4);
     let m = smelt_cmd::mtlstate::load_op_from_metal;
     assert!(m(1) == Ok(LoadOp::Load) && m(2) == Ok(LoadOp::Clear) && m(0).is_err());
+}
+
+/// capmix2 h_ld3_* (c0 LOAD in a 3-target pass, 3 sizes, va): the clear values start with the 04001100 marker in c0's
+/// place, the word 0x10 after them is the emit word | 4, as ios_pass_load builds them.
+#[test]
+fn ios_pass_load_marker_h_ld3() {
+    use smelt_cmd::passes::*;
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    for (n, k) in [("32x32", 0x80_0037_d000u64), ("64x48", 0x80_0039_7000), ("128x96", 0x80_0040_0000)] {
+        let Some(m) = load(&format!("{sp}/capmix2/out/h_ld3_{n}_va.va.ta3d")) else { continue };
+        let mut pl = IosPlaces::rawtex_pm4();
+        pl.clear_values = k + 0x1c0;
+        pl.second_word = k + 0x1d0;
+        pl.second_word_base = 0x0400_1100;
+        let inp = IosInputs { clear_prog: [0; 12], bg2_prog: [0; 18], dout_u_prog: [0; 7] };
+        let l = IosLoad { reload: [0; RELOAD_PROG_WORDS], target_state_va: 0, state: [0; 8] };
+        let out = ios_pass_load(32, 32, false, None, 0, &[], &pl, &inp, Some(&l)).unwrap();
+        let blk = |s: &str| out.iter().find(|b| b.name == s).unwrap().clone();
+        let cv = blk("clear values");
+        assert_eq!(cv.va, k + 0x1c0);
+        let cap = rd(&m, k + 0x1c0, 4);
+        assert_eq!((cv.words.len(), cv.words[0], cv.words[1], cv.words[3]), (4, cap[0], cap[1], cap[3]), "{n}");
+        assert_eq!(blk("second DMA word").words, rd(&m, k + 0x1d0, 1), "{n}");
+        seen += 1;
+    }
+    if seen == 0 { eprintln!("skipped: no capmix2 h_ld3 captures"); }
+}
+
+/// 3D command word (log mode: "CMD 130.10 3D size=N HEX").
+fn log3d(p: &str) -> Option<Vec<u32>> {
+    let t = std::fs::read_to_string(p).ok()?;
+    let l = t.lines().find(|l| l.starts_with("CMD 130.10 3D "))?;
+    let h = l.split_whitespace().nth(4)?;
+    Some((0..h.len() / 8).map(|i| u32::from_le_bytes(u32::from_str_radix(&h[8 * i..8 * i + 8], 16).unwrap().to_be_bytes())).collect())
+}
+
+/// capmix2 l_fmt_* (log, 32x32 optimal FBC c0): our 3D +0xf8/+0xfc equal the capture for BGRA8, RGBA8 and both
+/// 10-bit formats (A2R10G10B10 = the BGRA8 bit 11, A2B10G10R10 = the RGBA8 bit 17).
+#[test]
+fn capmix2_3d_format_bit() {
+    use smelt_cmd::{build, Desc, Format, Target, Tiling};
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    for (n, f) in [("bgra8", Format::Bgra8), ("rgba8", Format::Rgba8), ("a2r10", Format::A2r10g10b10), ("a2b10", Format::A2b10g10r10)] {
+        let Some(c) = log3d(&format!("{sp}/capmix2/out/l_fmt_{n}.log")) else { continue };
+        let d = Desc::new(Target { width: 32, height: 32, tiling: Tiling::Optimal, format: f });
+        let b = build(&d, &[0; 0xf8 / 4], 0).expect("build");
+        assert_eq!((b.d3.get(0xf8), b.d3.get(0xfc)), (c[0xf8 / 4], c[0xfc / 4]), "{n}");
+        seen += 1;
+    }
+    if seen == 0 { eprintln!("skipped: no capmix2 l_fmt logs"); }
+}
+
+/// capmix2 l_ld_* / l_clr_* (log, one c0 attachment, 32x32 and 64x48): +0x4c/+0x50 = 0x47500 with LOAD (build_load),
+/// 0x47540 with CLEAR (build); h_ld3_* (c0 LOAD, c1/c2 CLEAR in memory) keep bit 6 (passes::bit6_4c).
+#[test]
+fn capmix2_3d_bit6() {
+    use smelt_cmd::passes::*;
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    for (n, ld) in [("l_ld_32x32", true), ("l_ld_64x48", true), ("l_clr_32x32", false), ("l_clr_64x48", false)] {
+        let Some(c) = log3d(&format!("{sp}/capmix2/out/{n}.log")) else { continue };
+        let d = smelt_cmd::Desc::new(smelt_cmd::Target { width: 32, height: 32, tiling: smelt_cmd::Tiling::Optimal, format: smelt_cmd::Format::Rgba8 });
+        let b = if ld { build_load(&d, &[0; 0xf8 / 4], 0, &[0; RELOAD_PROG_WORDS]).unwrap() } else { smelt_cmd::build(&d, &[0; 0xf8 / 4], 0).unwrap() };
+        assert_eq!((b.d3.get(0x4c), b.d3.get(0x50)), (c[0x4c / 4], c[0x50 / 4]), "{n}");
+        seen += 1;
+    }
+    for n in ["h_ld3_32x32_log", "h_ld3_64x48_log"] {
+        let Some(c) = log3d(&format!("{sp}/capmix2/out/{n}.log")) else { continue };
+        let m = |format, load, memoryless| Attachment { format, load, store: true, memoryless, clear: [0; 2] };
+        let a = [m(AttFormat::Bgra8, LoadOp::Load, false), m(AttFormat::Rgba16f, LoadOp::Clear, false), m(AttFormat::R32f, LoadOp::Clear, false)];
+        assert_eq!(bit6_4c(&a), c[0x4c / 4] & 0x40 != 0, "{n}");
+        assert!(!bit6_4c(&ios_attachments(0).map(|mut x| { if x.format == AttFormat::Bgra8 { x.load = LoadOp::Load } x })));
+        seen += 1;
+    }
+    if seen == 0 { eprintln!("skipped: no capmix2 l_ld/l_clr logs"); }
 }

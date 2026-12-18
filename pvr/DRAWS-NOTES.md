@@ -316,3 +316,13 @@ different word, captures decide.
 
 ## 2026-12-18 (c0 LOAD wired into ios_pass, offline)
 `passes::ios_pass_load(.., Option<&IosLoad>, force)` (ios_pass = None): emits the load marker, second DMA word | 4, target state copy at +0x40 and the reload program (Input) as blocks, equal to build_load's words (test `ios_pass_load_matches_build_load`). Refused unless `force` (tests only): 3D +0x4c/+0x50 bit 6 for a single-attachment load is not measured yet. `mtlstate::load_op_from_metal`: Load/Clear mapped, DontCare refused (not measured). The marker address (clear values - 0x10) and the |4 on the iOS second word follow the single-attachment layout; no iOS-pass load capture exists.
+
+## capmix2 decode (2026-12-18, offline)
+- 3D +0x4c/+0x50 bit 6 = some attachment CLEARs and is not memoryless (`passes::bit6_4c`): 128 log runs (cap19 ..
+  capmix2), 0 misses. l_ld_32x32/64x48 0x47500, l_clr_* 0x47540, h_ld3_* (c0 LOAD, c1/c2 CLEAR in memory) 0x47540,
+  cap19 B/C (c0 LOAD, others memoryless) 0x47500. The old "off with any LOAD" missed h_ld3. build_load: Measured.
+- iOS 3-target c0 LOAD (h_ld3_* va, 32x32/64x48/128x96): clear values = 04001100 0 3c003404 0 (marker in c0's place,
+  then c1/c2), next word 04001104. The old ios_pass_load put the marker at clear values - 0x10 (wrong for 3 targets);
+  now c0 is a LOAD attachment and clear_setup/second_dma_word give both. `force` dropped (iOS layout: bit 6 off).
+- 3D +0xf8 for 10-bit (l_fmt_*, log): A2R10G10B10 = BGRA8 word (bit 11), A2B10G10R10 = RGBA8 word (bit 17); the
+  10-bit refusal at the 3D word is lifted (32x32 optimal FBC only, as before). Tests capst.rs capmix2_*.

@@ -389,10 +389,10 @@ fn d3_pass_words(d3: &mut Block, atts: &[Attachment], lay: &TileLayout) {
         // scoring), 0x10000001 with 3 to 5 [fit cap19/cap21]
         d3.set(0x1f0, if lay.words <= 2 { 0x0800_0001 } else { 0x1000_0001 }, Fit, "tile above one word");
     }
-    // +0x4c/+0x50 (UNKNOWN_3D_04C/050 = 0x47540): bit 6 off when an attachment loads; bits 16-19 = 3 above 4 tile
-    // words [fit: one shape (D) only].
+    // +0x4c/+0x50 (UNKNOWN_3D_04C/050 = 0x47540): bit 6 = `bit6_4c` (a CLEAR attachment in memory); bits 16-19 =
+    // 3 above 4 tile words [fit: one shape (D) only].
     let mut v = 0x0004_7540u32;
-    if atts.iter().any(|a| a.load == LoadOp::Load) {
+    if !bit6_4c(atts) {
         v &= !0x40;
     }
     if lay.words > 4 {
@@ -431,7 +431,7 @@ pub const RELOAD_PROG_WORDS: usize = 10;
 /// build in capst c_ld_* vs c_clr_* (32x32, 64x48, 780x1740; the same 18 words at every size, DRAWS-NOTES 2026-12-18):
 /// constants + 0x1c0 = load marker 0x04001100 (the clear value's place), + 0x1d0 = emit word | 4, target state +0x00..
 /// +0x28 copied to + 0x40 (the sampled image + sampler entry), the reload program at U_BG (`reload`, Input), and 3D
-/// +0x4c/+0x50 bit 6 off (the multi-attachment load rule; 3D words are not in the va dump, so not checked on c_ld).
+/// +0x4c/+0x50 bit 6 off (`bit6_4c`; measured in log mode on capmix2 l_ld_32x32/64x48, 2026-12-18).
 pub fn build_load(d: &crate::Desc, geom: &[u32], sync: u32, reload: &[u32]) -> Result<crate::Built, Error> {
     if reload.len() != RELOAD_PROG_WORDS {
         return Err(refuse(&format!("reload program: {} words, the captured one has {RELOAD_PROG_WORDS}", reload.len())));
@@ -442,7 +442,7 @@ pub fn build_load(d: &crate::Desc, geom: &[u32], sync: u32, reload: &[u32]) -> R
     k.block.set(0x1d0, 0x0400_1104, Measured, "emit word | 4 with a LOAD [meas capst c_ld 3 sizes]");
     for off in [0x4c, 0x50] {
         let v = b.d3.get(off) & !0x40;
-        b.d3.set(off, v, Fit, "bit 6 off when an attachment loads (multi-attachment rule)");
+        b.d3.set(off, v, Measured, "bit 6 off: no CLEAR attachment (bit6_4c) [meas capmix2 l_ld_* vs l_clr_*]");
     }
     let t0 = crate::build::target_state(d);
     let mut st2 = Block::new("second target image state", 0x28);
@@ -894,6 +894,13 @@ pub fn ed_word2(base: u32, atts: &[Attachment]) -> u32 {
     base | if atts.len() > 1 { 1 << 27 } else { 0 }
 }
 
+/// 3D +0x4c/+0x50 bit 6: set iff some attachment CLEARs and is not memoryless (transient). [meas 2026-12-18: 128
+/// log runs of cap19/cap21/.../capmix2, 0 misses: l_ld_* (one LOAD) 0, l_clr_* 1, cap19 B/C (c0 LOAD, the others
+/// memoryless CLEAR) 0, capmix2 h_ld3_* (c0 LOAD, c1/c2 CLEAR in memory) 1; the old "off with any LOAD" missed h_ld3.]
+pub fn bit6_4c(atts: &[Attachment]) -> bool {
+    atts.iter().any(|a| a.load == LoadOp::Clear && !a.memoryless)
+}
+
 /// The second DMA's one word (the emit word): bit 2 set when an attachment loads, else unchanged
 /// [meas cap6/10/14 8 load runs, cap19/cap21: B/C load 04001104, A/B_clear/D 04001100].
 pub fn second_dma_word(emit: u32, atts: &[Attachment]) -> u32 {
@@ -1058,7 +1065,7 @@ pub fn ios_attachments(clear_bgra8: u32) -> [Attachment; 3] {
 /// Input or Compiler in the result is ours; the vertex buffer, constants and texture state stay the job's own.
 pub fn ios_pass(width: u32, height: u32, linear: bool, spm: Option<u64>, clear_bgra8: u32, draws: &[IosDraw],
     pl: &IosPlaces, inp: &IosInputs) -> Result<Vec<IosBlock>, Error> {
-    ios_pass_load(width, height, linear, spm, clear_bgra8, draws, pl, inp, None, false)
+    ios_pass_load(width, height, linear, spm, clear_bgra8, draws, pl, inp, None)
 }
 
 /// c0 LOAD in the iOS pass: the words `build_load` writes (capst c_ld_*), as blocks. The reload program is vendor code
@@ -1070,19 +1077,22 @@ pub struct IosLoad {
     pub state: [u32; 8],
 }
 
-/// [`ios_pass`] with an optional c0 LOAD. Refused (naming the unmeasured bit) unless `force`, which only tests set.
+/// [`ios_pass`] with an optional c0 LOAD: c0 becomes a LOAD attachment, so the clear values start with the 04001100
+/// marker in c0's place (then c1/c2's clear words) and the second DMA word gets | 4 [meas capmix2 h_ld3_* 32x32,
+/// 64x48, 128x96: clear values 04001100 0 3c003404 0, next word 04001104; = clear_setup, cap19 B]. The 3D command is
+/// not a block here: its +0x4c/+0x50 bit 6 follows `bit6_4c` (off for this layout: c1/c2 memoryless).
 pub fn ios_pass_load(width: u32, height: u32, linear: bool, spm: Option<u64>, clear_bgra8: u32, draws: &[IosDraw],
-    pl: &IosPlaces, inp: &IosInputs, load: Option<&IosLoad>, force: bool) -> Result<Vec<IosBlock>, Error> {
-    if load.is_some() && !force {
-        return Err(refuse("c0 LOAD in the iOS pass: 3D +0x4c/+0x50 bit 6 for a single-attachment load is not measured (log-mode capture pending)"));
-    }
+    pl: &IosPlaces, inp: &IosInputs, load: Option<&IosLoad>) -> Result<Vec<IosBlock>, Error> {
     // Only the partial-render program changes with the size (pr_program / spm_words); the other words we build were
     // the same at 32, 64, 128, 100x36 (cap19, cap21 pass chains, 0 wrong). Sizes whose SPM words need unmeasured
     // bits are refused there.
     if width == 0 || height == 0 || width > 4096 || height > 4096 {
         return Err(Error::Size { width, height });
     }
-    let a = ios_attachments(clear_bgra8);
+    let mut a = ios_attachments(clear_bgra8);
+    if load.is_some() {
+        a[0].load = LoadOp::Load;
+    }
     let cs = clear_setup(&a)?;
     let (n, d2) = (cs.clear_words.unwrap_or(0), cs.dma2_dest.unwrap_or(0));
     let spm = spm.unwrap_or_else(|| pass_spm(&a, width, height, linear));
@@ -1111,10 +1121,8 @@ pub fn ios_pass_load(width: u32, height: u32, linear: bool, spm: Option<u64>, cl
         }
     }
     if let Some(l) = load {
-        // The same words as build_load: marker in the clear value's place (constants + 0x1c0 = clear values - 0x10),
-        // emit word | 4, target state copied to + 0x40 (+0x20/+0x24 fixed), the reload program at U_BG [meas capst c_ld].
-        v.push(b(pl.clear_values - 0x10, vec![0x0400_1100], Ours, "load marker word"));
-        v.push(b(pl.second_word, vec![second_dma_word(pl.second_word_base, &a) | 4], Ours, "second DMA word | 4 (LOAD)"));
+        // Marker and | 4 come from clear_setup / second_dma_word above; as build_load: target state copied to + 0x40
+        // (+0x20/+0x24 fixed), the reload program at U_BG [meas capst c_ld].
         let mut st = l.state.to_vec();
         st.extend_from_slice(&crate::fixed::TARGET_STATE_20);
         v.push(b(l.target_state_va + 0x40, st, Ours, "second target image state"));
