@@ -363,3 +363,11 @@ different word, captures decide.
   from 2 words. passes::AttFormat::A2r10g10b10/A2b10g10r10 (c0 only, else refused); `eot_program` equals the captured
   program word for word in 8 captures (1/2/3 targets, 32x32 + 64x48, both formats: capst.rs `capmix3_ten_bit_store`).
   Clear words stay Input (2 per pixel); 10-bit clear packing and blends beyond plain are not decoded.
+
+## 2026-12-18 (10-bit clear words: pinned, not decoded)
+In 16 captures (capfmt a2*_o1/o2/pmclr/pmdraw, capmix2 s_a2*_3t, capmix3 s1/s2/s3) the end-of-tile clear DMA reads for
+fclr 0.1,0.6,0.9,1 the words `38cc2e66 3c003b33` and for 0,0,0,0 `0 0`, identical for A2R10G10B10 and A2B10G10R10 (no
+swizzle): the RGBA16F packing R|G<<16, B|A<<16. Not explained: only two colours exist; 0.6 gives 0x38cc (rounded toward
+zero) while `half_clear_words` (nearest) gives 0x38cd, and 0.1/0.9/1/0 do not discriminate. No 10-bit quantising seen.
+Clear words stay caller input. Needs a capture with >= 3 clear colours per field (incl. 0.6-like values, > 1, alpha
+fractions). Test `capfmt_ten_bit_clear_words` (capst.rs) pins the captured words.

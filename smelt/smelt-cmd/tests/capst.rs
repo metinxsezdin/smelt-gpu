@@ -444,3 +444,38 @@ fn capmix3_ten_bit_store() {
     }
     if seen == 0 { eprintln!("skipped: no 10-bit store captures under {sp}"); }
 }
+
+/// 10-bit clear words (2026-12-18): in every capfmt / capmix2 / capmix3 10-bit capture the first end-of-tile DMA (PDS
+/// +0x10 VA, +0x18 `9000000n`) reads two words that are the RGBA16F packing R|G<<16, B|A<<16 of the float clear colour,
+/// identical for A2R10G10B10 and A2B10G10R10 (no swizzle). Only two colours exist in the captures (0.1,0.6,0.9,1 and
+/// 0,0,0,0), and 0.6 -> 0x38cc is the half rounded toward zero, which `half_clear_words` (nearest, 0x38cd) does not
+/// give: rounding / any 10-bit quantising is NOT settled, so clears stay caller input. This pins what was captured.
+#[test]
+fn capfmt_ten_bit_clear_words() {
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let mut seen = 0;
+    for (d, jobs) in [("capfmt", "capfmt"), ("capmix2", "capmix2"), ("capmix3", "capmix3")] {
+        let Ok(txt) = std::fs::read_to_string(format!("{sp}/{jobs}/jobs.txt")) else { continue };
+        for l in txt.lines().filter(|l| l.contains("fmt0=a2") && l.contains("fclr=")) {
+            let name = l.split(' ').next().unwrap();
+            let Some(m) = load(&format!("{sp}/{d}/out/{name}.va.ta3d")) else { continue };
+            let fclr = l.split("fclr=").nth(1).unwrap().split(' ').next().unwrap();
+            let want = match fclr { "0.1,0.6,0.9,1" => [0x38cc_2e66, 0x3c00_3b33], "0,0,0,0" => [0, 0], f => panic!("new clear {f}") };
+            let mut found = Vec::new();
+            for (va, x) in &m {
+                for i in 2..x.len() / 4 - 1 {
+                    let w = |k: usize| u32::from_le_bytes(x[4 * k..4 * k + 4].try_into().unwrap());
+                    let (v, n) = (w(i), w(i) & 0xfff);
+                    if v & 0xffff_f000 == 0x9000_0000 && matches!(n, 2 | 4 | 5) && w(i - 1) == 0x80 && w(i + 1) == 0 && *va >> 32 == 0xda {
+                        found.push(rd(&m, 0x80_0000_0000 + w(i - 2) as u64, 2));
+                    }
+                }
+            }
+            assert_eq!(found.len(), 1, "{name}: clear DMA");
+            assert_eq!(found[0], want, "{name}");
+            seen += 1;
+        }
+    }
+    if seen == 0 { eprintln!("skipped: no 10-bit captures under {sp}"); }
+    else { eprintln!("{seen} 10-bit clear words checked"); }
+}
