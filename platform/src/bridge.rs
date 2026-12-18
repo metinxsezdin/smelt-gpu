@@ -100,8 +100,8 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
                 return Err(no("bridge-instances", format!("{instances} instances: the command list draws one (no instance count in Cmd::Draw/DrawIndexed)")));
             }
             RecCmd::DrawInstanced { primitive: p @ (3 | 4), start, count, .. } => Cmd::Draw { primitive: *p, start: *start, count: *count },
-            RecCmd::DrawIndexedInstanced { primitive: 3, count, index_type, buffer: b, offset, .. } if *index_type <= 1 => {
-                Cmd::DrawIndexed { primitive: 3, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
+            RecCmd::DrawIndexedInstanced { primitive: p @ (3 | 4), count, index_type, buffer: b, offset, .. } if *index_type <= 1 => {
+                Cmd::DrawIndexed { primitive: *p, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
             }
             RecCmd::FragmentTexture { texture, index } => Cmd::SetFragmentTexture { texture: texture.map(ObjId), index: *index },
             RecCmd::FragmentSampler { filters, index } => Cmd::SetFragmentSampler { filters: *filters, index: *index },
@@ -109,10 +109,11 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
             RecCmd::Scissor(r) => Cmd::SetScissor(*r),
             RecCmd::CullMode(m) if *m <= 2 => Cmd::SetCullMode(*m),
             RecCmd::FrontFacing(w) if *w <= 1 => Cmd::SetFrontFacing(*w),
-            // 4: triangle strip, which translate draws as an indexed triangle list (strip_as_list).
+            // 4: triangle strip, which translate draws as an indexed triangle list (strip_as_list,
+            // indexed_strip_as_list).
             RecCmd::Draw { primitive: p @ (3 | 4), start, count } => Cmd::Draw { primitive: *p, start: *start, count: *count },
-            RecCmd::DrawIndexed { primitive: 3, count, index_type, buffer: b, offset } if *index_type <= 1 => {
-                Cmd::DrawIndexed { primitive: 3, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
+            RecCmd::DrawIndexed { primitive: p @ (3 | 4), count, index_type, buffer: b, offset } if *index_type <= 1 => {
+                Cmd::DrawIndexed { primitive: *p, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
             }
             RecCmd::Other(sel) => return Err(no(&format!("bridge-command:{sel}"), *sel)),
             other => return Err(no("bridge-command:value", format!("{other:?}"))),

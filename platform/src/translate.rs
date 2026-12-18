@@ -36,6 +36,22 @@ pub fn strip_as_list(start: u64, count: u64) -> Option<IndexDesc> {
     Some(IndexDesc { index_type: 1, buffer: ObjId(0), offset: 0, values })
 }
 
+/// The indices of an indexed triangle strip as the index list of its triangles (u32), each in the
+/// strip's winding as [`strip_as_list`]. Metal's indexed strips always restart at the type's all-ones
+/// index (`index_type` 0: 0xFFFF, 1: 0xFFFFFFFF): each run between restarts is a strip of its own,
+/// its winding counted from its own first triangle, and a run of fewer than 3 indices draws nothing.
+/// `None` where no triangle is left.
+pub fn indexed_strip_as_list(values: &[u32], index_type: u64) -> Option<Vec<u32>> {
+    let restart = if index_type == 0 { 0xFFFF } else { u32::MAX };
+    let mut out = Vec::new();
+    for run in values.split(|v| *v == restart) {
+        for (k, w) in run.windows(3).enumerate() {
+            out.extend_from_slice(&if k % 2 == 0 { [w[0], w[1], w[2]] } else { [w[1], w[0], w[2]] });
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 /// The colour target of a pass.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TargetDesc {
@@ -323,16 +339,32 @@ pub fn translate(list: &CommandList) -> Report {
                     }
                     (primitive, start, count) = (TRIANGLE, 0, index.as_ref().map_or(0, |i| i.values.len() as u64));
                 }
-                if let Cmd::DrawIndexed { count, index_type, buffer, offset, .. } = c {
+                if let Cmd::DrawIndexed { count: n, index_type, buffer, offset, .. } = c {
                     let w = if *index_type == 0 { 2 } else { 4 };
                     let values = bound(list, *buffer, *offset).and_then(|(b, _)| {
-                        let b = b.get(..usize::try_from(*count).ok()?.checked_mul(w)?)?.to_vec();
+                        let b = b.get(..usize::try_from(*n).ok()?.checked_mul(w)?)?.to_vec();
                         Some(b.chunks(w).map(|c| if w == 2 { u32::from(u16::from_le_bytes([c[0], c[1]])) } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) }).collect::<Vec<u32>>())
                     });
+                    // An indexed triangle strip: the same triangles as an index list, as a plain strip (restarts split it).
+                    let values = match values {
+                        Some(v) if primitive == STRIP => match indexed_strip_as_list(&v, *index_type) {
+                            Some(list) => {
+                                (primitive, count) = (TRIANGLE, list.len() as u64);
+                                index = Some(IndexDesc { index_type: 1, buffer: ObjId(0), offset: 0, values: list });
+                                None
+                            }
+                            None => {
+                                bad.push(Missing::Malformed(format!("indexed triangle strip of {} indices: no triangle", v.len())));
+                                continue;
+                            }
+                        },
+                        v => v,
+                    };
                     match values {
+                        _ if index.is_some() => {}
                         Some(values) => index = Some(IndexDesc { index_type: *index_type, buffer: *buffer, offset: *offset, values }),
                         None => {
-                            bad.push(Missing::Malformed(format!("index buffer {buffer:?}: {count} indices not kept")));
+                            bad.push(Missing::Malformed(format!("index buffer {buffer:?}: {n} indices not kept")));
                             continue;
                         }
                     }
@@ -510,5 +542,14 @@ mod strip_tests {
         assert_eq!(strip_as_list(0, 4).unwrap().values, vec![0, 1, 2, 2, 1, 3]);
         assert_eq!(strip_as_list(2, 5).unwrap().values, vec![2, 3, 4, 4, 3, 5, 4, 5, 6]);
         assert!(strip_as_list(0, 2).is_none());
+    }
+
+    #[test]
+    fn indexed_strips_are_lists_split_at_restarts() {
+        use super::indexed_strip_as_list as l;
+        assert_eq!(l(&[5, 6, 7, 8], 1).unwrap(), vec![5, 6, 7, 7, 6, 8]);
+        assert_eq!(l(&[0, 1, 2, 0xFFFF, 3, 4, 5, 6], 0).unwrap(), vec![0, 1, 2, 3, 4, 5, 5, 4, 6]);
+        assert_eq!(l(&[0, 1, 2, 0xFFFF], 0).unwrap(), vec![0, 1, 2]);
+        assert!(l(&[0, 1, u32::MAX, 2], 1).is_none());
     }
 }

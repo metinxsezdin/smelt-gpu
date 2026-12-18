@@ -430,3 +430,15 @@ iDroid patch offload-the-scratch-draw-s-colour-targets-take-a-pla); a vendor-com
 triangle strips (not captured, pvr/DRAWS-NOTES.md has none) pass the bridge and translate draws them as the indexed
 triangle list of the same triangles (pure index math, translate::strip_as_list). The scratch draw binds no dummy
 textures/samplers/buffers yet: a pipeline whose draw rt refuses without them is refused once and kept.
+
+## shadow5 (2026-12-18 18:38-18:40)
+iOS on, SMELT_HYBRID=shadow, lib 2d4b1653 (ac1ab4b). No crash; rolled back to 5eb6f4ad OK. Logs $PVRSP/hybrid/shadow1/out/20261218-183934.
+Perf OK: 1-10% of a core. Vendor scratch draws all refused: `scratch draw: no buffer is bound at index 1` (10234 passes;
+rt refuses a vertex descriptor's buffer left unbound). Also `bridge-library: displayPresentVertex: library made before the
+hook was on` (203; gpu-host's own shader library was never hashed) and `DrawIndexedInstanced { primitive: 4 }` (indexed strips).
+Fixes after it (lib b7aa19d8): the scratch draw binds a zero-filled 1 MiB buffer at vertex/fragment buffer indices 0-30, a
+default sampler at 0-15 and a 16x16 RGBA8 texture at each texture slot the state reaches (iDroid patch
+offload-record-from-creation-gpu-host-s-own-shaders-); libraries, functions and pipelines are recorded from creation where
+SMELT_HYBRID is not off (before the hook installs), and gpu-host's own shader library is hashed; indexed triangle strips go
+through the bridge and translate draws them as an index list (translate::indexed_strip_as_list; Metal's always-on primitive
+restart at the all-ones index splits the strip, pure index math).
