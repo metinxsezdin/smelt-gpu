@@ -307,3 +307,6 @@ OUR submit (rawtex, pm4 commands) drawing with VENDOR-COMPILED vertex+fragment p
 vcomp's m2v_fixed at 4 allocation layouts (captrim2v new options pad=N padsz=S, texhv=1 so the 2x2 texture page is dumped),
 same frozen prediction (932d8fdd...). Folder $PVRSP/vcomp2 (README.txt has the one-line run), `runcap.py --list` 4 jobs 0 problems.
 Purpose: separate layout-dependent words in vcown v2 (buffer list, background slots, TA record, 0xda0001f080, USC absolute VAs).
+
+## vcomp2 (2026-12-18 03:23)
+4/4 exit 0 PASS: m2v_fixed at shifted allocation layouts (tex0, pad1 64K, pad2 12K+24K, pad5 5 buffers) with texhv=1. NOREAD lines at 0x8000023000/0x8000024000 still present (check whether the texture page was dumped). iOS off, no reboot, PHONE-STOP kept. Outputs $PVRSP/vcomp2/out.
