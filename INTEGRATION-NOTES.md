@@ -763,3 +763,20 @@ Wiring in hybrid.rs (replace mode only; shadow keeps today's behaviour):
 4. A refusal from `submit` after `Route::Smelt` (late): call `owner.route(&PassInfo { accepted: false, ..info })`
    (it then answers `VendorAfterFlush`: flush, return Ok(None)).
 5. `present_hook(surface)`: first line `owner.present()` (end of frame), whatever the route.
+
+## 2026-12-18: target owner wired; smelt-surface measurement (lib 89809e68)
+
+- hybrid.rs: `Ios::run` split into `plan` (plan_ios + vendor programs + layout + ios_pass blocks; nothing kicked)
+  and `submit` (kick + Sync::finish + pixels). `SmeltOffload.gate` holds `LearnedOwner` only in replace mode
+  (`SMELT_HYBRID_OWNER_N`, default 3); the runner routes on the plan verdict: Vendor/VendorAfterFlush -> declined
+  (class `owner-vendor` if the plan was accepted). No flush wait is needed: our submits are synchronous. A late
+  `submit` refusal re-routes the pass as not accepted (declined). Bridge refusals route as not accepted. In replace,
+  `present_hook` is set (even with SMELT_HYBRID_DIRECT=0) and calls `owner.present()` first. Shadow: no owner,
+  no present route (existing shadow tests unchanged). No verified-in-shadow check exists yet to include in `plan`.
+- Measurement for the replace locator (`surface_log.rs`, on whenever SMELT_HYBRID is on): new reims-vgpu patch
+  `offload-a-present-observer-...` (`offload::present_seen(texture, VkFormat raw, w, h)` before `present_route`;
+  iDroid 92ab538, cherry-picked to v010wt 0946b50, untested on v0.10's swapchain.rs). Once per distinct image (max
+  16): `smelt-surface: image tex=.. vkformat=.. extent=WxH rgba8_bytes=.. c0_passes[tex=..]=fmtFxN`, other c0
+  textures seen, and per vendor fd the newest 6.16 maps / 6.8 allocs >= w*h*4 bytes (candidates by size only,
+  never linked to the image). Lib rebuilt (count1 + shadow1, sha256 89809e68..., previous in
+  count1/backup/libreims_vgpu.so.count4-7d42f76e).

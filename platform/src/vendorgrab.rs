@@ -60,6 +60,15 @@ pub trait PmrMem {
 }
 
 impl IoctlLog {
+    /// Measurement only (smelt-surface lines): 6.16 maps `(va, flags, len, pmr)` and 6.8 allocations
+    /// `(pmr, flags, len)` of at least `min` bytes, newest first, at most `n` of each. Nothing links them to a
+    /// swapchain image; they are candidates by size only.
+    pub fn at_least(&self, min: u64, n: usize) -> (Vec<(u64, u64, u64, u64)>, Vec<(u64, u64, u64)>) {
+        let m = self.m.iter().rev().filter(|x| x.len >= min).take(n).map(|x| (x.va, x.fl, x.len, x.pmr)).collect();
+        let a = self.a.iter().rev().filter(|x| x.len >= min).take(n).map(|x| (x.pmr, x.fl, x.len)).collect();
+        (m, a)
+    }
+
     /// After a bridge call `(g, f)` returned 0, with its in/out buffers (vadump2's post-syscall branch).
     pub fn on_call(&mut self, g: u32, f: u32, i: &[u8], o: &[u8]) {
         match (g, f) {

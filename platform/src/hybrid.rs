@@ -31,6 +31,7 @@ use crate::pvrexec::{self, ExecError, IosJob, IosTable, PvrExecutor};
 use crate::sync::{GpuFence, Limits, ResourceId, Sync};
 use crate::guestmem::{GuestMem, Wrapper};
 use crate::present_route::{Display, Drawable, PresentRoute, Route};
+use crate::target_owner::{LearnedOwner, PassInfo, Route as OwnerRoute};
 
 /// What runs a pass's commands: `Ok(None)` declines.
 pub type Runner = Box<dyn FnMut(&CommandList) -> Result<Option<Pixels>, String> + Send>;
@@ -149,7 +150,18 @@ pub struct SmeltOffload {
     pub refusals: Arc<Mutex<Refusals>>,
     /// Direct present (replace mode only; `None` = today's behaviour).
     pub routing: Option<Routing>,
+    /// Replace mode's target owner (shared with the runner; `owner: None` in shadow = today's behaviour).
+    pub gate: Arc<Mutex<Gate>>,
 }
+
+/// The runner's view of the target owner: the owner (replace only) and the pass being run's info.
+#[derive(Default)]
+pub struct Gate {
+    pub owner: Option<LearnedOwner>,
+    info: Option<PassInfo>,
+}
+
+static OWNER_GATE: std::sync::OnceLock<Arc<Mutex<Gate>>> = std::sync::OnceLock::new();
 
 // ---------------------------------------------------------------- present routing (present_route.rs)
 
@@ -262,6 +274,12 @@ pub fn decide(p: &Mutex<Presenter>, surface: u64) -> bool {
 }
 
 fn present_hook(surface: u64) -> bool {
+    if let Some(g) = OWNER_GATE.get()
+        && let Ok(mut g) = g.lock()
+        && let Some(o) = g.owner.as_mut()
+    {
+        o.present(); // end of frame, whatever the route
+    }
     PRESENTER.get().is_some_and(|p| decide(p, surface))
 }
 
@@ -291,11 +309,49 @@ impl SmeltOffload {
     pub fn ios(bridge: Bridge, table: IosTable, compiler: Box<dyn VendorCompiler>, gpu: Box<dyn IosGpu>, limits: Limits) -> SmeltOffload {
         let refusals = Arc::new(Mutex::new(Refusals::from_env()));
         let counted = Arc::clone(&refusals);
+        let gate = Arc::new(Mutex::new(Gate::default()));
+        let gated = Arc::clone(&gate);
         let mut ios = Ios { table, compiler, gpu, limits };
         let run: Runner = Box::new(move |list| {
             let draws = list.cmds.iter().filter(|c| matches!(c, crate::cmd::Cmd::Draw { .. } | crate::cmd::Cmd::DrawIndexed { .. })).count() as u64;
             let mut r = counted.lock().unwrap_or_else(|p| p.into_inner());
-            match ios.run(list) {
+            let planned = ios.plan(list);
+            // Replace mode: the owner routes the pass on its pre-submit verdict (shadow: no owner, as before).
+            let routed = {
+                let mut g = gated.lock().unwrap_or_else(|p| p.into_inner());
+                let info = g.info.take();
+                match (g.owner.as_mut(), info) {
+                    (Some(o), Some(mut i)) => {
+                        i.accepted = planned.is_ok();
+                        Some((o.route(&i), i))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((route, _)) = &routed
+                && *route != OwnerRoute::Smelt
+            {
+                // Vendor, or VendorAfterFlush: our submits are synchronous (`Ios::submit` waits its fence),
+                // so the chain's Smelt work has already finished; nothing to flush.
+                match planned {
+                    Ok(_) => r.count("owner-vendor", draws, "chain not all-accepted for N frames"),
+                    Err(Step::Refuse(why)) => r.count(class_of(&why), draws, &why),
+                    Err(Step::Fault(e)) => {
+                        r.count("fault", draws, &e);
+                        return Err(e);
+                    }
+                }
+                return Ok(None);
+            }
+            let ran = planned.and_then(|p| ios.submit(p));
+            if let (Some((_, info)), Err(Step::Refuse(_))) = (&routed, &ran) {
+                // A late refusal after Route::Smelt: the owner moves the chain to the vendor (declined).
+                let mut g = gated.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(o) = g.owner.as_mut() {
+                    let _ = o.route(&PassInfo { accepted: false, ..info.clone() });
+                }
+            }
+            match ran {
                 Ok(px) => {
                     r.count("accepted", draws, "");
                     Ok(Some(px))
@@ -311,7 +367,7 @@ impl SmeltOffload {
                 }
             }
         });
-        SmeltOffload { bridge, run, refusals, routing: None }
+        SmeltOffload { bridge, run, refusals, routing: None, gate }
     }
 
     /// One that declines every pass.
@@ -321,6 +377,7 @@ impl SmeltOffload {
             run: Box::new(|_| Ok(None)),
             refusals: Arc::new(Mutex::new(Refusals::new(Duration::from_secs(30), None))),
             routing: None,
+            gate: Arc::new(Mutex::new(Gate::default())),
         }
     }
 }
@@ -328,6 +385,17 @@ impl SmeltOffload {
 impl OffloadExecutor for SmeltOffload {
     fn try_pass(&mut self, pass: &PassView) -> Result<Option<Pixels>, String> {
         self.refusals.lock().unwrap_or_else(|p| p.into_inner()).saw(pass.seq);
+        if let Some(rec) = pass.record.as_deref() {
+            crate::surface_log::pass(rec);
+        }
+        let owned = {
+            let mut g = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+            g.info = None;
+            g.owner.is_some()
+        };
+        if owned && let Some(rec) = pass.record.as_deref() {
+            self.gate.lock().unwrap_or_else(|p| p.into_inner()).info = Some(PassInfo::from_record(rec, false));
+        }
         let t = Instant::now();
         let bridged = (self.bridge)(pass);
         let ns = |t: Instant| u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -345,6 +413,14 @@ impl OffloadExecutor for SmeltOffload {
             Err(r) => {
                 let draws = pass.record.as_deref().map_or(0, crate::bridge::draws);
                 self.refusals.lock().unwrap_or_else(|p| p.into_inner()).count(&r.class, draws, &r.detail);
+                if let Some(rec) = pass.record.as_deref() {
+                    let mut g = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+                    g.info = None;
+                    if let Some(o) = g.owner.as_mut() {
+                        // Vendor or VendorAfterFlush; our submits are synchronous, so no flush is pending.
+                        let _ = o.route(&PassInfo::from_record(rec, false));
+                    }
+                }
                 if let Some(r) = self.routing.as_mut() {
                     r.after(pass, &Ok(None));
                 }
@@ -513,8 +589,15 @@ struct Ios {
 /// Vulkan dependency of its own to wait for here.
 const C0: ResourceId = ResourceId(0);
 
+/// A pass planned, placed and laid out, not yet submitted (the pre-submit verdict of [`Ios::plan`]).
+struct Planned {
+    job: IosJob,
+    blocks: Vec<IosBlock>,
+}
+
 impl Ios {
-    fn run(&mut self, list: &CommandList) -> Result<Pixels, Step> {
+    /// plan_ios + vendor programs (find) + layout (place) + the pass blocks; nothing is kicked.
+    fn plan(&mut self, list: &CommandList) -> Result<Planned, Step> {
         let job = pvrexec::plan_ios(list, &self.table).map_err(refuse)?;
         pvrexec::ios_buildable(&job).map_err(refuse)?;
         // ios_pass takes the BGRA8 clear word; its byte order against `clear_abgr` is not pinned, so only the
@@ -544,6 +627,12 @@ impl Ios {
         let (w, h) = (job.target.width as u32, job.target.height as u32);
         let blocks = passes::ios_pass(w, h, lay.linear, None, clear, &draws, &lay.places, &lay.inputs)
             .map_err(|e| Step::Refuse(format!("ios_pass: {e}")))?;
+        Ok(Planned { job, blocks })
+    }
+
+    /// Kicks a planned pass and waits for it (synchronous: nothing of ours is outstanding after it returns).
+    fn submit(&mut self, p: Planned) -> Result<Pixels, Step> {
+        let Planned { job, blocks } = p;
         let gpu = &mut self.gpu;
         let hung = std::cell::Cell::new(false);
         let k = {
@@ -591,6 +680,16 @@ impl IosGpu for NoGpuSide {
 pub fn install() {
     let mut exec = SmeltOffload::ios(record_bridge(), IosTable::default(), Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), Box::new(NoGpuSide), Limits::default());
     let mode = offload::Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref());
+    if mode != offload::Mode::Off {
+        offload::set_present_seen(crate::surface_log::present);
+    }
+    // Replace: the target owner (N from SMELT_HYBRID_OWNER_N, default 3) and the present hook for its frame end.
+    if mode == offload::Mode::Replace {
+        let n = std::env::var("SMELT_HYBRID_OWNER_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3);
+        exec.gate.lock().unwrap_or_else(|p| p.into_inner()).owner = Some(LearnedOwner::new(n));
+        let _ = OWNER_GATE.set(Arc::clone(&exec.gate));
+        offload::set_present_route(present_hook);
+    }
     // Routing only for replace with the kill switch off: shadow keeps `routing: None` (today's bytes).
     if direct_on(mode, std::env::var("SMELT_HYBRID_DIRECT").ok().as_deref()) {
         let routing = Routing::new(mode, drawn_target(Box::new(|_, _| None)));

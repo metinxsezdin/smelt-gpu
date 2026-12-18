@@ -142,6 +142,16 @@ pub fn disarm() -> Vec<Snapshot> {
     STATE.lock().ok().and_then(|mut s| s.as_mut()?.armed.take()).unwrap_or_default()
 }
 
+/// Per vendor fd, [`IoctlLog::at_least`] (smelt-surface measurement); empty without the interposer.
+pub fn mappings_at_least(min: u64, n: usize) -> Vec<(c_int, Vec<(u64, u64, u64, u64)>, Vec<(u64, u64, u64)>)> {
+    let Ok(s) = STATE.lock() else { return Vec::new() };
+    let Some(st) = s.as_ref() else { return Vec::new() };
+    st.logs.iter().map(|(fd, l)| {
+        let (m, a) = l.at_least(min, n);
+        (*fd, m, a)
+    }).collect()
+}
+
 /// Slots patched so far.
 pub fn patched() -> usize {
     PATCHED.load(Ordering::Relaxed)

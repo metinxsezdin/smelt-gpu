@@ -34,6 +34,8 @@ pub mod vgrab_phone;
 pub mod present_host;
 #[cfg(feature = "hybrid")]
 pub mod present_route;
+#[cfg(feature = "hybrid")]
+pub mod surface_log;
 pub mod sync;
 pub mod target_owner;
 pub mod translate;
