@@ -454,13 +454,14 @@ fn capmix3_ten_bit_store() {
 fn capfmt_ten_bit_clear_words() {
     let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
     let mut seen = 0;
-    for (d, jobs) in [("capfmt", "capfmt"), ("capmix2", "capmix2"), ("capmix3", "capmix3")] {
+    for (d, jobs) in [("capfmt", "capfmt"), ("capmix2", "capmix2"), ("capmix3", "capmix3"), ("capfbc", "capfbc")] {
         let Ok(txt) = std::fs::read_to_string(format!("{sp}/{jobs}/jobs.txt")) else { continue };
         for l in txt.lines().filter(|l| l.contains("fmt0=a2") && l.contains("fclr=")) {
             let name = l.split(' ').next().unwrap();
             let Some(m) = load(&format!("{sp}/{d}/out/{name}.va.ta3d")) else { continue };
             let fclr = l.split("fclr=").nth(1).unwrap().split(' ').next().unwrap();
-            let want = match fclr { "0.1,0.6,0.9,1" => [0x38cc_2e66, 0x3c00_3b33], "0,0,0,0" => [0, 0], f => panic!("new clear {f}") };
+            let c: Vec<f32> = fclr.split(',').map(|v| v.parse().unwrap()).collect();
+            let want = smelt_cmd::passes::ten_bit_clear_words([c[0], c[1], c[2], c[3]]).unwrap();
             let mut found = Vec::new();
             for (va, x) in &m {
                 for i in 2..x.len() / 4 - 1 {

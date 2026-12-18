@@ -371,3 +371,12 @@ swizzle): the RGBA16F packing R|G<<16, B|A<<16. Not explained: only two colours 
 zero) while `half_clear_words` (nearest) gives 0x38cd, and 0.1/0.9/1/0 do not discriminate. No 10-bit quantising seen.
 Clear words stay caller input. Needs a capture with >= 3 clear colours per field (incl. 0.6-like values, > 1, alpha
 fractions). Test `capfmt_ten_bit_clear_words` (capst.rs) pins the captured words.
+
+## 2026-12-18 (10-bit clear words decoded, capfbc c_a2r10_0..3 / c_a2b10_0..3)
+Clear DMA words for the four new colours: (0.6,0.3,0.1,0.33) `34cc38cc 35472e66`, (1.5,-0.5,0.9,0.5) `b8003e00 38003b33`,
+(0.25,0.75,0.6,0.67) `3a003400 395c38cc`, (-0.1,2,0.4,1) `4000ae66 3c003666`; equal for a2r10 and a2b10 (no swizzle).
+Rule: RGBA16F packing, each float rounded **toward zero** (0.6, 0.3, 0.33 in R/G/A all 1 below nearest; RGBA16F clears
+round to nearest, cap27 0.333 -> 0x3554), **no clamp** in the clear words (1.5, -0.5, 2.0, -0.1 kept; clamping happens
+at the store, the _1 jobs' expclr 0 was a wrong prediction - FAIL pictures, not hangs), alpha a plain half (no 2-bit step).
+`passes::ten_bit_clear_words` (refuses NaN/inf, |x| >= 65504, subnormals: not captured); capst.rs
+`capfmt_ten_bit_clear_words` now computes the expected words for all 24 10-bit captures (capfmt/capmix2/capmix3/capfbc).

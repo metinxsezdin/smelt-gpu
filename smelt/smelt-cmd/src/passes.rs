@@ -977,6 +977,25 @@ pub fn half_clear_words(c: [f32; 4]) -> [u32; 2] {
     [h(c[0]) | h(c[1]) << 16, h(c[2]) | h(c[3]) << 16]
 }
 
+/// 10-bit (A2R10G10B10 / A2B10G10R10) c0 clear value words: the RGBA16F packing R | G << 16, B | A << 16 of the float
+/// clear colour, but each float rounded TOWARD ZERO to a half (RGBA16F rounds to nearest), no clamp (1.5, -0.5, 2.0,
+/// -0.1 kept), no 10-/2-bit quantising (alpha 0.33 -> 0x3547), no swizzle (both formats give the same words)
+/// [meas capfbc c_a2r10_0..3 / c_a2b10_0..3 + capfmt/capmix2/capmix3; discriminating: 0.6 0.3 0.33 in R, G, A].
+/// Refused: NaN/inf, |x| >= 65504 and nonzero |x| < 2^-14 (overflow and subnormal behaviour not captured).
+pub fn ten_bit_clear_words(c: [f32; 4]) -> Result<[u32; 2], Error> {
+    let mut h = [0u32; 4];
+    for (i, &f) in c.iter().enumerate() {
+        let a = f.abs();
+        if !f.is_finite() || a >= 65504.0 || (a != 0.0 && a < 1.0 / 16384.0) {
+            return Err(Error::Unmeasured(format!("10-bit clear component {f}: overflow/subnormal/NaN not captured")));
+        }
+        let x = f.to_bits();
+        let (s, e, m) = (x >> 16 & 0x8000, (x >> 23 & 0xff) as i32, x & 0x7f_ffff);
+        h[i] = if a == 0.0 { s } else { s | ((e - 127 + 15) as u32) << 10 | m >> 13 };
+    }
+    Ok([h[0] | h[1] << 16, h[2] | h[3] << 16])
+}
+
 #[cfg(test)]
 mod half_tests {
     #[test]
@@ -984,6 +1003,17 @@ mod half_tests {
         assert_eq!(super::half_clear_words([0.1, 0.5, 2.5, -1.0]), [0x3800_2e66, 0xbc00_4100]); // cap27 h1
         assert_eq!(super::half_clear_words([0.0, 0.0, 0x40 as f32 / 255.0, 1.0]), [0, 0x3c00_3404]); // w03_h1
         assert_eq!(super::half_clear_words([65520.0, 1.5, -0.25, 0.333]), [0x3e00_7c00, 0x3554_b400]);
+    }
+    #[test]
+    fn ten_bit_clear_words_measured() {
+        let t = |c| super::ten_bit_clear_words(c).unwrap();
+        assert_eq!(t([0.6, 0.3, 0.1, 0.33]), [0x34cc_38cc, 0x3547_2e66]); // capfbc c_a2*_0
+        assert_eq!(t([1.5, -0.5, 0.9, 0.5]), [0xb800_3e00, 0x3800_3b33]); // c_a2*_1
+        assert_eq!(t([0.25, 0.75, 0.6, 0.67]), [0x3a00_3400, 0x395c_38cc]); // c_a2*_2
+        assert_eq!(t([-0.1, 2.0, 0.4, 1.0]), [0x4000_ae66, 0x3c00_3666]); // c_a2*_3
+        assert_eq!(t([0.1, 0.6, 0.9, 1.0]), [0x38cc_2e66, 0x3c00_3b33]); // capfmt
+        assert!(super::ten_bit_clear_words([f32::NAN, 0.0, 0.0, 0.0]).is_err());
+        assert!(super::ten_bit_clear_words([1e-6, 0.0, 0.0, 0.0]).is_err());
     }
 }
 
