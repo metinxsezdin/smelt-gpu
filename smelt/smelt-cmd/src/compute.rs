@@ -60,6 +60,19 @@ pub const SHAPE_SUB: Shape = Shape { shared_w6: 0x0200_0001, kernel_w6: 0x0000_1
 /// m2v_chol shape (push block DMAs + USC task in the shared-data program).
 pub const SHAPE_PUSH: Shape = Shape { shared_w6: 0x0200_0004, kernel_w6: 0x8000_1001 };
 
+impl Shape {
+    /// Kernel word 6 for kernels of the capmix2c class (own kernel built by smelt-compute; m2v_chol's kernel too):
+    /// low bits 0x1001, bits 26..31 = group size x mod 64. Measured at gs 1/8/16/32/64/128/256/512/1024 (capcw6,
+    /// capmix2c, m2v_chol). The pvrcompute sub_3_4 kernel has 0x1000 at gs 32 (bit 0 and bits 26..31 clear): that
+    /// part is kernel-dependent and not decoded, so this is refused for any kernel but the 0x1001 class.
+    pub fn own_kernel(group_size_x: u32) -> Result<Shape, String> {
+        if group_size_x == 0 || group_size_x > 1024 {
+            return Err(format!("group size x {group_size_x}: measured 1..=1024 only"));
+        }
+        Ok(Shape { shared_w6: SHAPE_SUB.shared_w6, kernel_w6: 0x1001 | (group_size_x & 63) << 26 })
+    }
+}
+
 /// Group counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Groups {
@@ -134,8 +147,8 @@ pub fn check(k: &Kick) -> Result<(), String> {
             }
         }
         if d.group_size != [32, 1, 1] {
-            return Err(format!("group size {:?}: word 7 measured at 16/32/64/128, but kernel word 6 and K0 change with it \
-                (capmix2c: 0x40001001 / 0x1001 / 0x1001, K0 bit 20 at 128) and are not decoded; only 32x1x1 built", d.group_size));
+            return Err(format!("group size {:?}: word 7 measured at 16/32/64/128, kernel word 6 is decoded for the \
+                own kernel only (Shape::own_kernel) and K0 bit 20 (set at >= 128) is not; only 32x1x1 built", d.group_size));
         }
         if d.local_bytes != 0 {
             return Err(format!("threadgroup memory {} bytes: never captured, no stream field known", d.local_bytes));
@@ -290,6 +303,34 @@ mod tests {
         let k = Kick { shape: SHAPE_SUB, barrier: false, tail: TAIL,
             dispatches: vec![disp(P + 0x1f000, vec![Dma { src: 0x80_0000_0000, ao: 0, words: 3 }], None, 64)] };
         assert_eq!(stream(&k).unwrap().words[8 + 3], 63);
+    }
+
+    /// capcw6 + capmix2c (same kernel) and m2v_chol: kernel word 6 = 0x1001 | (gs mod 64) << 26; full kernel block at gs 32.
+    #[test]
+    fn capcw6_kernel_word6() {
+        let mut seen = 0;
+        let runs = [("capcw6/out/w_gs1_x7", 1, 7), ("capcw6/out/w_gs8_x7", 8, 7), ("capcw6/out/w_gs16_x7", 16, 7),
+            ("capcw6/out/w_gs32_x7", 32, 7), ("capcw6/out/w_gs32_x1", 32, 1), ("capcw6/out/w_gs256_x7", 256, 7),
+            ("capcw6/out/w_gs512_x7", 512, 7), ("capcw6/out/w_gs1024_x7", 1024, 7), ("capmix2c/out/d_gs16_x7", 16, 7),
+            ("capmix2c/out/d_gs64_x7", 64, 7), ("capmix2c/out/d_gs128_x7", 128, 7)];
+        for (n, gs, x) in runs {
+            let Some(s) = cap(&format!("{n}.va")) else { continue };
+            let k = rd(&s, 0x80_0037_8020, 8);
+            let sh = Shape::own_kernel(gs).unwrap();
+            assert_eq!((k[3], k[6], k[7]), (x - 1, sh.kernel_w6, (gs - 1) << 20), "{n}");
+            assert_eq!(rd(&s, 0x80_0037_8000, 8)[6], sh.shared_w6, "{n} shared word 6");
+            if gs == 32 {
+                let mut d = disp(P + 0x1f000, vec![Dma { src: 0x80_0000_0000, ao: 0, words: 3 }], None, x);
+                (d.kernel_data, d.kernel_code) = (P + k[1] as u64, P + k[2] as u64);
+                let kk = Kick { shape: sh, barrier: false, tail: TAIL, dispatches: vec![d] };
+                assert_eq!(stream(&kk).unwrap().words[8..16], k[..], "{n} kernel block");
+            }
+            seen += 1;
+        }
+        if seen == 0 { eprintln!("skipped: no capcw6/capmix2c captures"); }
+        assert_eq!(Shape::own_kernel(32).unwrap().kernel_w6, SHAPE_PUSH.kernel_w6, "m2v_chol kernel at gs 32");
+        assert_ne!(Shape::own_kernel(32).unwrap().kernel_w6, SHAPE_SUB.kernel_w6, "pvrcompute kernel: not this class");
+        assert!(Shape::own_kernel(0).is_err() && Shape::own_kernel(2048).is_err());
     }
 
     #[test]

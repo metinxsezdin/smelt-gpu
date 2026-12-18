@@ -340,3 +340,7 @@ Hybrid hook in shadow COUNT mode on v0.9 iDroid, lib sha 3a13d72f. Loaded (smelt
 ## caphome1 (2026-12-18 04:21)
 3/3 ran (m2v_h_blurds, m2v_h_luma, m2v_h_afford; captrim2v m2v, va att=3). iOS off. Picture FAIL expected (0xff000040 vs
 white: scene data is the fixed pipeline's), dumps are the data. No hang, no reboot; PHONE-STOP restored. Outputs $PVRSP/caphome1/out.
+
+## capcw6 (2026-12-18 04:40)
+8/8 PASS 8192 (capcompg kernel, gs 1/8/16/32/256/512/1024 x7 + gs32 x1; pvr/tools/gencw6.py). iOS off. No hang, no
+reboot; PHONE-STOP restored. Outputs $PVRSP/capcw6/out. Kernel word 6 decoded (COMPUTE-NOTES).

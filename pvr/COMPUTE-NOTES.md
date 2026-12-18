@@ -49,3 +49,10 @@ Command side, what exists vs missing for compute:
 - Word 6 (2026-12-18, offline): kernel values 0x1000/0x80001001/0x40001001/0x1001 come from two kernels and three
   group sizes; no field is explained by all captures, so not decoded (SHAPE_SUB/SHAPE_PUSH kept). Batch prepared, not
   run: $PVRSP/capcw6 (pvr/tools/gencw6.py, 8 jobs): capmix2c kernel at gs 1/8/16/32/256/512/1024 x7 + gs32 x1.
+- capcw6 (2026-12-18 04:40, 8/8 PASS): kernel word 6 = 0x04001001/0x20001001/0x40001001/0x80001001 (x7 and x1)/
+  0x1001/0x1001/0x1001 at gs 1/8/16/32/256/512/1024. Decoded for this kernel class: word 6 = 0x1001 | (gs mod 64) << 26
+  (bits 26..31; 9 group sizes, also m2v_chol's 0x80001001 at 32, capmix2c 16/64/128). Group count x does not move it.
+  Kernel-dependent, refused: the pvrcompute sub_3_4 kernel has 0x1000 at gs 32 (bit 0 and bits 26..31 clear) - which
+  kernel property sets bit 0 / gates the field is unknown. smelt-cmd: Shape::own_kernel(gs); SHAPE_SUB/SHAPE_PUSH kept
+  as copied. K0 bit 20 (0x101085) set at gs 128/256/512/1024, clear at 1..64: not used yet (group size != 32 still
+  refused). Shared word 6 0x02000001 in all 8. Test compute::tests::capcw6_kernel_word6.
