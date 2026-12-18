@@ -1,4 +1,4 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-18, 05:10)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-18, 05:35)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
@@ -21,7 +21,7 @@ shader format (AIR) to GPU code for a limited set of shapes.
 
 These are counts on a recording, not pictures. Definitions, command and ranked blockers: end of `IOS-SHADER-NEEDS.md`.
 
-## 1a. State 2026-12-18, 05:10 (new path; read this before sections 4 to 6)
+## 1a. State 2026-12-18, 05:35 (new path; read this before sections 4 to 6)
 
 Decision: shaders = iOS AIR -> metal2vulkan SPIR-V -> vendor compiler on the phone; commands, memory, submit, sync, present = ours. Own compiler paused.
 
@@ -42,12 +42,19 @@ bridge work). Details: `PHONE-RUNS.md`.
   a chain of passes goes Smelt only if all are accepted; phone form LearnedOwner(N). On run1/count2 the mixed frames go all vendor.
 - Field solver `pvr/tools/solver/` (f02a06f): 1.5 s, reproduces 6 of 10 hand fields; next captures listed in $PVRSP/solver (sampler jobs useful now, ALU later).
 
-**In progress:** wiring target_owner (split `Ios::run` into plan/submit), "smelt-surface:" logging for the surface layout, final .so rebuild into
-`$PVRSP/hybrid/count1` and `$PVRSP/hybrid/shadow1` (scripts ready, not run; coordinator reads them first).
+**iOS-on shadow runs (2026-12-18):** `shadow1` 05:00 and `shadow2` 05:17, both rolled back to 5eb6f4ad, no gpu-host crash. Interposer patched 6
+ioctl slots incl. `libsrv_um.so`. Window images: 10 x RGBA8 (vkformat 37) 780x1740; map candidates by size only (which one is the image: unmeasured).
+shadow1: every pass refused at an empty iOS table (fixed 624a7e6: table open by default). shadow2: 0 passes reached plan+find ("shadow-planned");
+`Shader fixed_vert+fixed_frag` still refused with no cause printed; those passes are atts=3, samples=2 (MSAA, unsupported); UI slow (exec ~10 ms/pass,
+25-60 % of a core, present gaps 1-2 s). 794 `smelt-chain:` lines logged for ranking a single-element target.
+Also today: capsamp1 20/20 -> sampler address modes, aniso, maxLod, lodBias decoded (94a2a32); 1-bit rule added (user decision, SOLVER-NOTES 697eb87).
 
-**Next, in order:** (1) iOS-on shadow run (needs explicit yes): check "vendorgrab: N slot(s)" N>0, no 500 ms timeouts, one kick per scratch draw, refusal
-summary, smelt-surface lines, shadow pixel matches; (2) build the surface locator from those lines (BGRA 80 vs RGBA 70); (3) cut refusals in mixed chains;
-(4) replace run (separate yes).
+**In progress:** shadow perf (cheap early checks, cached refusals, budget before copies; target <200 us per declined pass), shader refusal cause, MSAA
+refusal class, top-3 single-element chains; MSAA capture batch `capmsaa1` (prepared, not run).
+
+**Next, in order:** (1) shadow run 3 (needs yes): UI speed normal, refusal cause, shadow-planned count, chain ranking; (2) close the chosen chain's gaps
+(likely an offscreen fmt80 target that the vendor composite reads, so no Direct present needed); (3) our submit in shadow (separate yes); (4) replace
+run of that one chain (separate yes); (5) MSAA support from capmsaa1.
 
 **Other facts:** Mesa Volcanic XML is a hint only. Pipeline binary unusable (feature 0). Long-run test tool not needed. iDroid branches smelt-hybrid and
 smelt-hybrid-v010 are local only (user: don't push, no fork). Phone stays on v0.9.
