@@ -13,7 +13,10 @@
 //! - shared-data packing (64-bit operand to the first free even pair, then 32-bit words first-fit, per instruction
 //!   in program order) [meas: 3 layouts of 6, 9 and 6 words reproduce].
 //! - K0 PDS data size = ceil(data words / 4) [meas: 1, 2, 3].
-//! - group count x - 1 in word 3 [meas: 0 and 1 in dumps; 4 by the g5 run result, no dump].
+//! - group count x - 1 in word 3 [meas: 0, 1, 2, 6, 63 in dumps (capmix2c d_gs64_x3/x7/x64, 2026-12-18); 4 by g5].
+//! - group size x - 1 << 20 in kernel word 7 [meas: 15, 31, 63, 127 (capmix2c d_gs16/64/128)]; other sizes stay
+//!   refused because kernel word 6 and K0 also move with them (one kernel: w6 0x40001001 at 16, 0x1001 at 64 and 128;
+//!   K0 0x1085 at 16/64, 0x101085 at 128): top 7 bits 32, 0, 0 are not max_instances by any rule we can state.
 //! - word 6 of shared-data and kernel blocks: 2 values each (0x02000001/0x02000004, 0x1000/0x80001001), meaning
 //!   unknown: the caller passes the value of the capture shape it reproduces ([`Shape`]).
 
@@ -95,8 +98,8 @@ pub struct Kick {
     pub tail: Tail,
 }
 
-/// Largest group count x with evidence (g5 run: 5 groups).
-pub const MAX_GROUPS_X: u32 = 5;
+/// Largest group count x with evidence (capmix2c d_gs64_x64: word 3 = 63; field width above 6 bits unknown).
+pub const MAX_GROUPS_X: u32 = 64;
 const KERNEL_K0_REST: u32 = 0x1081; // usc_target 1, temps 1, unified 1: one value only [unknown as fields]
 const WB_K0: u32 = 0x4; // data size 2, the block-2 program shape [meas once]
 const T3_K0: [u32; 2] = [0xc800_0002, 0xd800_0002];
@@ -131,7 +134,8 @@ pub fn check(k: &Kick) -> Result<(), String> {
             }
         }
         if d.group_size != [32, 1, 1] {
-            return Err(format!("group size {:?}: only 32x1x1 captured", d.group_size));
+            return Err(format!("group size {:?}: word 7 measured at 16/32/64/128, but kernel word 6 and K0 change with it \
+                (capmix2c: 0x40001001 / 0x1001 / 0x1001, K0 bit 20 at 128) and are not decoded; only 32x1x1 built", d.group_size));
         }
         if d.local_bytes != 0 {
             return Err(format!("threadgroup memory {} bytes: never captured, no stream field known", d.local_bytes));
@@ -269,6 +273,23 @@ mod tests {
         let k = Kick { shape: SHAPE_PUSH, dispatches: vec![d(P + 0x1f000, 0x80_0039_1000), d(P + 0x1f030, 0x80_0039_1160)],
             barrier: false, tail: TAIL };
         compare(&s, &k);
+    }
+
+    /// capmix2c (own kernel, va): kernel block at 0x8000378020, word 3 = groups x - 1, word 7 = group size x - 1 << 20.
+    #[test]
+    fn capmix2c_group_fields() {
+        let mut seen = 0;
+        for (n, gs, x) in [("d_gs16_x7", 16, 7), ("d_gs64_x7", 64, 7), ("d_gs128_x7", 128, 7), ("d_gs64_x3", 64, 3), ("d_gs64_x64", 64, 64)] {
+            let Some(s) = cap(&format!("capmix2c/out/{n}.va")) else { continue };
+            let k = rd(&s, 0x80_0037_8020, 8);
+            assert_eq!((k[3], k[7]), (x - 1, (gs - 1) << 20), "{n}");
+            assert_eq!(rd(&s, 0x80_0037_8000, 8)[6], SHAPE_SUB.shared_w6, "{n} shared word 6");
+            seen += 1;
+        }
+        if seen == 0 { eprintln!("skipped: no capmix2c captures"); }
+        let k = Kick { shape: SHAPE_SUB, barrier: false, tail: TAIL,
+            dispatches: vec![disp(P + 0x1f000, vec![Dma { src: 0x80_0000_0000, ao: 0, words: 3 }], None, 64)] };
+        assert_eq!(stream(&k).unwrap().words[8 + 3], 63);
     }
 
     #[test]

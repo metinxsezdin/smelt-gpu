@@ -40,3 +40,9 @@ Command side, what exists vs missing for compute:
   kernel K0 are copied per capture shape (SHAPE_SUB, SHAPE_PUSH), meaning unknown.
 - One vendor batch to lift them (not prepared): x 3/7/64, y 2/3/5, z 2/4; group size 16/64/128 + non-1 y/z; local
   memory 512/2048/8192 B; push 4/16/128 B; 3-4 dispatches with/without compute barrier; indirect dispatch.
+
+## capmix2c (2026-12-18, offline decode; 5/5 PASS on the phone)
+- Kernel block (0x8000378020): word 3 = groups x - 1 (2, 6, 63) -> MAX_GROUPS_X 64; word 7 = (gs - 1) << 20 (15, 63, 127).
+- Kernel word 6: 0x40001001 at gs 16, 0x1001 at 64 and 128 (same kernel); K0 0x1085, 0x101085 at 128. With the old
+  0x1000 (pvrcompute gs 32) and 0x80001001 (m2v gs 32) no rule explains the top bits (32, 0, 0, 0, 64): still copied
+  per shape (SHAPE_SUB/SHAPE_PUSH), group sizes other than 32 refused. Shared-data word 6 0x02000001 in all five.
