@@ -302,3 +302,8 @@ captrim2v m2v_fixed capture with a shifted allocation names the remaining layout
 
 ## vcown v2 (2026-12-18 03:08)
 OUR submit (rawtex, pm4 commands) drawing with VENDOR-COMPILED vertex+fragment programs (vcomp m2v_fixed) at their VAs, with the TA state record fixed (bf7fb94): PASS 1024/1024 against the frozen prediction, TA fence 1.0 ms, total 5.0 ms, no reboot, iOS off. PHONE-STOP re-armed. First proof that vendor-compiled programs run in our own job.
+
+## vcomp2 (2026-12-18, prepared, not run)
+vcomp's m2v_fixed at 4 allocation layouts (captrim2v new options pad=N padsz=S, texhv=1 so the 2x2 texture page is dumped),
+same frozen prediction (932d8fdd...). Folder $PVRSP/vcomp2 (README.txt has the one-line run), `runcap.py --list` 4 jobs 0 problems.
+Purpose: separate layout-dependent words in vcown v2 (buffer list, background slots, TA record, 0xda0001f080, USC absolute VAs).

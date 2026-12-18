@@ -4,6 +4,8 @@
 // captrim2v.c -o captri -lvulkan -lm. The SPIR-V (iOS shaders) is never in git; it sits in the capture's push/ folder.
 //
 //   captri dir=D [att=3|1] [pbin=0|1] [pbout=o/vcomp.pbin] [small=0|1]
+//   pad=N padsz=S  N (<=16) extra host-visible buffers of S*(i+1) bytes made right after the device (shift the VA layout)
+//   texhv=1  2x2 texture in host-visible memory, mapped, so vadump_gfx can read its page (default 0: device-local)
 //   dir    folder with tri.vert.spv / tri.frag.spv (the names runcap.py checks): metal2vulkan's vertex and fragment
 //          module of the pipeline fixed_vert_lph_spc + fixed_frag_lph_cph (the interface below is that pipeline's)
 //   att    colour attachments: 3 = c0 B8G8R8A8_UNORM + c1 R16G16B16A16_SFLOAT + c2 R32_SFLOAT (write mask 0, as iOS), 1 = c0
@@ -51,7 +53,7 @@ typedef VkResult (*PFN_CreatePB)(VkDevice, const PBCreateInfo *, const VkAllocat
 typedef VkResult (*PFN_GetPBData)(VkDevice, const PBDataInfo *, PBKey *, size_t *, void *);
 
 static const char *DIR = ".", *PBOUT = "o/vcomp.pbin";
-static uint32_t ATT = 3, PBIN = 0, SMALL = 0;
+static uint32_t ATT = 3, PBIN = 0, SMALL = 0, PAD = 0, PADSZ = 0x10000, TEXHV = 0;
 
 static int load(const char *name, uint32_t **code, size_t *len) {
   char p[512]; snprintf(p, sizeof p, "%s/%s", DIR, name); FILE *f = fopen(p, "rb"); if (!f) { printf("FAIL cannot open %s\n", p); return 1; }
@@ -72,12 +74,17 @@ static int mkbuf(VkPhysicalDevice pd, VkDevice d, VkDeviceSize size, VkBufferUsa
   CK(vkAllocateMemory(d, &ma, 0, m)); CK(vkBindBufferMemory(d, *b, *m, 0)); CK(vkMapMemory(d, *m, 0, VK_WHOLE_SIZE, 0, p));
   memset(*p, 0, size); return 0;
 }
-static int mkimg(VkPhysicalDevice pd, VkDevice d, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags use, VkImage *img, VkImageView *view) {
+static int mkimg(VkPhysicalDevice pd, VkDevice d, VkFormat f, uint32_t w, uint32_t h, VkImageUsageFlags use, VkImage *img, VkImageView *view, int hv) {
   VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f, .extent = {w, h, 1}, .mipLevels = 1,
     .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = use, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
   CK(vkCreateImage(d, &ii, 0, img)); VkMemoryRequirements mr; vkGetImageMemoryRequirements(d, *img, &mr);
-  VkMemoryAllocateInfo ma = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+  int mt = hv ? memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) : -1;
+  if (hv && mt < 0) mt = memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+  if (hv && mt < 0) { printf("FAIL texhv: no host-visible memory type for the image (bits 0x%x)\n", mr.memoryTypeBits); return 1; }
+  if (mt < 0) mt = memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  VkMemoryAllocateInfo ma = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt};
   VkDeviceMemory m; CK(vkAllocateMemory(d, &ma, 0, &m)); CK(vkBindImageMemory(d, *img, m, 0));
+  if (hv) { void *p; CK(vkMapMemory(d, m, 0, VK_WHOLE_SIZE, 0, &p)); printf("TEXMAP type %d size 0x%llx memtypes 0x%x\n", mt, (unsigned long long)mr.size, mr.memoryTypeBits); }
   VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = *img, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
     .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
   CK(vkCreateImageView(d, &vi, 0, view)); return 0;
@@ -93,10 +100,11 @@ int main(int argc, char **argv) {
     char *e = strchr(argv[i], '='); if (!e) { printf("usage: see captrim2v.c\n"); return 2; } *e++ = 0; const char *o = argv[i]; uint32_t v = strtoul(e, 0, 0);
     if (!strcmp(o, "dir")) DIR = e; else if (!strcmp(o, "att")) ATT = v; else if (!strcmp(o, "pbin")) PBIN = v;
     else if (!strcmp(o, "pbout")) PBOUT = e; else if (!strcmp(o, "small")) SMALL = v;
+    else if (!strcmp(o, "pad")) PAD = v; else if (!strcmp(o, "padsz")) PADSZ = v; else if (!strcmp(o, "texhv")) TEXHV = v;
     else { printf("unknown option %s\n", o); return 2; }
   }
-  if (ATT != 1 && ATT != 3) { printf("bad option value\n"); return 2; }
-  printf("CONFIGM2V att=%u pbin=%u small=%u dir=%s\n", ATT, PBIN, SMALL, DIR);
+  if ((ATT != 1 && ATT != 3) || PAD > 16 || PADSZ < 4096 || PADSZ > (16u << 20) || TEXHV > 1) { printf("bad option value\n"); return 2; }
+  printf("CONFIGM2V att=%u pbin=%u small=%u pad=%u padsz=0x%x texhv=%u dir=%s\n", ATT, PBIN, SMALL, PAD, PADSZ, TEXHV, DIR);
 
   VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2};
   VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
@@ -139,11 +147,14 @@ int main(int argc, char **argv) {
     .enabledExtensionCount = use_pb ? 2 : 0, .ppEnabledExtensionNames = exts};
   VkDevice d; CK(vkCreateDevice(pd, &dc, 0, &d)); VkQueue q; vkGetDeviceQueue(d, 0, 0, &q);
 
+  // pad: PAD extra host-visible buffers of PADSZ*(i+1) bytes, kept alive, before every other resource (shifts the VA layout)
+  for (uint32_t i = 0; i < PAD; i++) { VkBuffer pb; VkDeviceMemory pm; void *pp; if (mkbuf(pd, d, (VkDeviceSize)PADSZ * (i + 1), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &pb, &pm, &pp)) return 1; }
+
   // targets
   VkFormat fmt[3] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT};
   VkImage img[3]; VkImageView view[3];
   for (uint32_t k = 0; k < ATT; k++)
-    if (mkimg(pd, d, fmt[k], W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (k ? 0 : VK_IMAGE_USAGE_TRANSFER_SRC_BIT), &img[k], &view[k])) return 1;
+    if (mkimg(pd, d, fmt[k], W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (k ? 0 : VK_IMAGE_USAGE_TRANSFER_SRC_BIT), &img[k], &view[k], 0)) return 1;
   VkAttachmentDescription at[3]; VkAttachmentReference cref[3];
   for (uint32_t k = 0; k < ATT; k++) {
     at[k] = (VkAttachmentDescription){0, fmt[k], VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, k ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
@@ -212,7 +223,7 @@ int main(int argc, char **argv) {
   uint32_t *px = rp_; for (uint32_t i = 0; i < W * H; i++) px[i] = 0xdeadbeef;
   if (mkbuf(pd, d, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &ub, &um, &up)) return 1; for (int i = 0; i < 4; i++) ((uint32_t *)up)[i] = 0xff2060a0u;
   (void)tb; (void)tm; (void)tp;
-  VkImage tex; VkImageView tview; if (mkimg(pd, d, VK_FORMAT_R8G8B8A8_UNORM, 2, 2, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &tex, &tview)) return 1;
+  VkImage tex; VkImageView tview; if (mkimg(pd, d, VK_FORMAT_R8G8B8A8_UNORM, 2, 2, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, &tex, &tview, (int)TEXHV)) return 1;
   VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_NEAREST, .minFilter = VK_FILTER_NEAREST,
     .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
   VkSampler smp0; CK(vkCreateSampler(d, &sci, 0, &smp0));
