@@ -99,7 +99,7 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
             RecCmd::DrawInstanced { instances, .. } | RecCmd::DrawIndexedInstanced { instances, .. } if *instances != 1 => {
                 return Err(no("bridge-instances", format!("{instances} instances: the command list draws one (no instance count in Cmd::Draw/DrawIndexed)")));
             }
-            RecCmd::DrawInstanced { primitive: 3, start, count, .. } => Cmd::Draw { primitive: 3, start: *start, count: *count },
+            RecCmd::DrawInstanced { primitive: p @ (3 | 4), start, count, .. } => Cmd::Draw { primitive: *p, start: *start, count: *count },
             RecCmd::DrawIndexedInstanced { primitive: 3, count, index_type, buffer: b, offset, .. } if *index_type <= 1 => {
                 Cmd::DrawIndexed { primitive: 3, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
             }
@@ -109,7 +109,8 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
             RecCmd::Scissor(r) => Cmd::SetScissor(*r),
             RecCmd::CullMode(m) if *m <= 2 => Cmd::SetCullMode(*m),
             RecCmd::FrontFacing(w) if *w <= 1 => Cmd::SetFrontFacing(*w),
-            RecCmd::Draw { primitive: 3, start, count } => Cmd::Draw { primitive: 3, start: *start, count: *count },
+            // 4: triangle strip, which translate draws as an indexed triangle list (strip_as_list).
+            RecCmd::Draw { primitive: p @ (3 | 4), start, count } => Cmd::Draw { primitive: *p, start: *start, count: *count },
             RecCmd::DrawIndexed { primitive: 3, count, index_type, buffer: b, offset } if *index_type <= 1 => {
                 Cmd::DrawIndexed { primitive: 3, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
             }

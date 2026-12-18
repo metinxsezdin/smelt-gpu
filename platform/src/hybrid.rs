@@ -454,7 +454,7 @@ impl SmeltOffload {
         let counted = Arc::clone(&refusals);
         let gate = Arc::new(Mutex::new(Gate::default()));
         let gated = Arc::clone(&gate);
-        let mut ios = Ios { table, compiler, gpu, limits };
+        let mut ios = Ios { table, compiler, gpu, limits, refused: Vec::new() };
         let run: Runner = Box::new(move |list| {
             let draws = list.cmds.iter().filter(|c| matches!(c, crate::cmd::Cmd::Draw { .. } | crate::cmd::Cmd::DrawIndexed { .. })).count() as u64;
             let mut r = counted.lock().unwrap_or_else(|p| p.into_inner());
@@ -764,6 +764,9 @@ struct Ios {
     compiler: Box<dyn VendorCompiler>,
     gpu: Box<dyn IosGpu>,
     limits: Limits,
+    /// Pipelines (vertex, fragment) whose vendor compile was refused for good, with the refusal: a pass
+    /// drawing with one is refused before translate (which copies every bound buffer) and the compile.
+    refused: Vec<(FnRef, FnRef, String)>,
 }
 
 /// The one resource a lone pass writes (c0); the hook offers committed passes in order, so it has no
@@ -784,6 +787,16 @@ impl Ios {
         if draws > pvrexec::MAX_IOS_DRAWS_PER_PASS {
             return Err(refuse(ExecError::PassLimit(format!("{draws} draws in one pass (at most {})", pvrexec::MAX_IOS_DRAWS_PER_PASS))));
         }
+        // Cheap too: a pipeline whose vendor compile was refused for good refuses the pass before translate.
+        for c in &list.cmds {
+            let crate::cmd::Cmd::SetRenderPipeline(id) = c else { continue };
+            let Some(pl) = list.refs.render_pipelines.get(id) else { continue };
+            let pd = pl.0.d.lock();
+            let Some(f) = pd.fragment.as_ref() else { continue };
+            if let Some((_, _, why)) = self.refused.iter().find(|(v, ff, _)| *v == pd.vertex && ff == f) {
+                return Err(Step::Refuse(why.clone()));
+            }
+        }
         let job = pvrexec::plan_ios(list, &self.table).map_err(refuse)?;
         pvrexec::ios_buildable(&job).map_err(refuse)?;
         // ios_pass takes the BGRA8 clear word; its byte order against `clear_abgr` is not pinned, so only the
@@ -798,7 +811,20 @@ impl Ios {
         let mut progs = Vec::new();
         for d in &job.draws {
             let key = ProgKey { vertex: d.vertex.clone(), fragment: d.fragment.clone(), colors: colors.clone() };
-            progs.push(self.compiler.programs(&key).map_err(|e| tag("vendor-compile", e))?);
+            match self.compiler.programs(&key) {
+                Ok(p) => progs.push(p),
+                Err(e) => {
+                    let e = tag("vendor-compile", e);
+                    // Kept unless it may go otherwise next time (vendorgrab::RETRY).
+                    if let Step::Refuse(why) = &e
+                        && !why.contains(crate::vendorgrab::RETRY)
+                        && !self.refused.iter().any(|(v, f, _)| *v == key.vertex && *f == key.fragment)
+                    {
+                        self.refused.push((key.vertex.clone(), key.fragment.clone(), why.clone()));
+                    }
+                    return Err(e);
+                }
+            }
         }
         let lay = self.gpu.layout(&job, &progs).map_err(|e| match e { Step::Refuse(w) if w.starts_with("shadow-planned") => Step::Refuse(w), e => tag("layout", e) })?;
         if lay.ispa.len() != job.draws.len() {

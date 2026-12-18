@@ -1077,8 +1077,15 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         if blend.is_some() && blend != Some(PREMUL_OVER) {
             return Err(refuse(format!("pipeline {names}: c0 blend {blend:?} is neither off nor premultiplied over")));
         }
-        let index = d.index.clone().filter(|_| d.primitive == TRIANGLE && d.count > 0 && d.count % 3 == 0)
-            .ok_or(ExecError::Primitive { primitive: d.primitive, count: d.count })?;
+        if d.primitive != TRIANGLE || d.count == 0 || d.count % 3 != 0 {
+            return Err(ExecError::Primitive { primitive: d.primitive, count: d.count });
+        }
+        // A plain (non-indexed) triangle list is its sequential index list: pure index math, no buffer.
+        let index = match d.index.clone() {
+            Some(i) => i,
+            None => translate::IndexDesc { index_type: 1, buffer: reims_vgpu_vulkan::core::platform::ObjId(0), offset: 0,
+                values: (d.start..d.start + d.count).map(|v| u32::try_from(v).map_err(|_| ExecError::Primitive { primitive: d.primitive, count: d.count })).collect::<Result<_, _>>()? },
+        };
         // Attribute-less vertex pulling (primitive_image: no MTLVertexDescriptor, vcown::find accepts its dumps,
         // capimg1 2026-12-18): no layout, nothing fetched; bound buffers are recorded with 0 bytes needed.
         let layout = match pd.layout.clone() {

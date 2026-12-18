@@ -805,8 +805,9 @@ fn bridge_count2_commands() {
     assert_eq!(class(&with(vec![
         RecCmd::DrawIndexedInstanced { primitive: 3, count: 3, index_type: 0, buffer: 9, offset: 0, instances: 0 },
     ])), "bridge-instances");
-    // Not triangles: as the plain draw, refused by value.
-    assert_eq!(class(&with(vec![RecCmd::DrawInstanced { primitive: 4, start: 0, count: 3, instances: 1 }])), "bridge-command:value");
+    // A triangle strip passes (translate draws it as an indexed list); not triangles: refused by value.
+    assert!(command_list(&with(vec![RecCmd::DrawInstanced { primitive: 4, start: 0, count: 3, instances: 1 }])).is_ok());
+    assert_eq!(class(&with(vec![RecCmd::DrawInstanced { primitive: 1, start: 0, count: 3, instances: 1 }])), "bridge-command:value");
 }
 
 /// Target ownership (src/target_owner.rs) on the run1 record and its count2 forms: the accepted and the

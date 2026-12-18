@@ -19,6 +19,22 @@ const BGRA8: u64 = 80;
 const RGBA8: u64 = 70;
 const LOAD_CLEAR: u64 = 2;
 const TRIANGLE: u64 = 3;
+/// `MTLPrimitiveTypeTriangleStrip`.
+pub const STRIP: u64 = 4;
+
+/// The vertices `start..start + count` of a triangle strip as the index list of its triangles, each
+/// in the strip's winding (Metal's: triangle k of an odd k takes its first two vertices swapped);
+/// `None` for fewer than 3 vertices or indices past u32. No index buffer holds them (buffer 0, u32).
+pub fn strip_as_list(start: u64, count: u64) -> Option<IndexDesc> {
+    if count < 3 || start.checked_add(count)? > u64::from(u32::MAX) {
+        return None;
+    }
+    let s = start as u32;
+    let values = (0..(count - 2) as u32)
+        .flat_map(|k| if k % 2 == 0 { [s + k, s + k + 1, s + k + 2] } else { [s + k + 1, s + k, s + k + 2] })
+        .collect();
+    Some(IndexDesc { index_type: 1, buffer: ObjId(0), offset: 0, values })
+}
 
 /// The colour target of a pass.
 #[derive(Debug, Clone, PartialEq)]
@@ -291,12 +307,22 @@ pub fn translate(list: &CommandList) -> Report {
                 }
             }
             Cmd::Draw { .. } | Cmd::DrawIndexed { .. } => {
-                let (primitive, start, count) = match c {
-                    Cmd::Draw { primitive, start, count } => (primitive, *start, count),
-                    Cmd::DrawIndexed { primitive, count, .. } => (primitive, 0, count),
+                let (mut primitive, mut start, mut count) = match c {
+                    Cmd::Draw { primitive, start, count } => (*primitive, *start, *count),
+                    Cmd::DrawIndexed { primitive, count, .. } => (*primitive, 0, *count),
                     _ => unreachable!(),
                 };
                 let mut index = None;
+                // A triangle strip (no captured draw path takes one, pvr/DRAWS-NOTES.md) is drawn as the
+                // indexed triangle list of the same triangles: pure index math, no encoding of its own.
+                if let Cmd::Draw { primitive: STRIP, .. } = c {
+                    index = strip_as_list(start, count);
+                    if index.is_none() {
+                        bad.push(Missing::Malformed(format!("triangle strip of {count} vertices")));
+                        continue;
+                    }
+                    (primitive, start, count) = (TRIANGLE, 0, index.as_ref().map_or(0, |i| i.values.len() as u64));
+                }
                 if let Cmd::DrawIndexed { count, index_type, buffer, offset, .. } = c {
                     let w = if *index_type == 0 { 2 } else { 4 };
                     let values = bound(list, *buffer, *offset).and_then(|(b, _)| {
@@ -326,9 +352,9 @@ pub fn translate(list: &CommandList) -> Report {
                     bad.push(Missing::RenderState(format!("cull mode {cull}")));
                 }
                 pass.draws.push(DrawDesc {
-                    primitive: *primitive,
+                    primitive,
                     start,
-                    count: *count,
+                    count,
                     vertex_fn: v,
                     fragment_fn: f,
                     vertex_buffers: vbs.clone(),
@@ -473,4 +499,16 @@ pub fn check(frame: &FrameDesc) -> Vec<Missing> {
         m.push(Missing::KmdSubmission);
     }
     m
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::strip_as_list;
+
+    #[test]
+    fn strip_becomes_a_list_in_its_winding() {
+        assert_eq!(strip_as_list(0, 4).unwrap().values, vec![0, 1, 2, 2, 1, 3]);
+        assert_eq!(strip_as_list(2, 5).unwrap().values, vec![2, 3, 4, 4, 3, 5, 4, 5, 6]);
+        assert!(strip_as_list(0, 2).is_none());
+    }
 }

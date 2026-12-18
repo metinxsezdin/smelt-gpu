@@ -417,3 +417,16 @@ pblit +0x124 -> +0x130, pclear/aclear +0x114 -> +0x120, primitive_image +0x1ac -
 is dropped. 16/16 m2v accepted, 15 placed over pm4 (pad1 SPM refusal). primitive_image fits the layout (no vertex buffers,
 set 1 arrays in taken app buffers). hybrid.rs pipeline() and pvrexec.rs plan_ios now accept attribute-less pipelines
 (vertex_layout None/empty); the pair still needs an iOS table row to plan.
+
+## shadow4 (2026-12-18 18:05-18:17)
+iOS on, SMELT_HYBRID=shadow, lib d2a8178f (9dac315). No crash; rolled back to 5eb6f4ad OK. Logs $PVRSP/hybrid/shadow1/out/20261218-181615.
+First passes reached the vendor scratch draw: 773 passes (200 chains), all refused `scratch texture` (rt: a colour render
+target takes an index, none was given). Perf 40-72% of a core (run 7.7 ms/pass) as passes now reach translate + compile.
+Other refusals: budget 3531, Target 1795, Primitive {3, 6} 1033 (plan_ios took only indexed lists), bridge-command:value
+748 (`Draw { primitive: 4 }` triangle strips), bridge-depth-stencil 348, MissingData 283, Shader blend 198.
+Fixes after it (lib 2d4b1653): the scratch draw's colour targets are made through the platform (an index of its own;
+iDroid patch offload-the-scratch-draw-s-colour-targets-take-a-pla); a vendor-compile refusal (non-retry) is kept per
+(vertex, fragment) and refuses later passes before translate; plain triangle lists get their sequential index list;
+triangle strips (not captured, pvr/DRAWS-NOTES.md has none) pass the bridge and translate draws them as the indexed
+triangle list of the same triangles (pure index math, translate::strip_as_list). The scratch draw binds no dummy
+textures/samplers/buffers yet: a pipeline whose draw rt refuses without them is refused once and kept.
