@@ -138,3 +138,54 @@ fn capfmt_targets() {
     assert!(blend_for_target10(&MtlBlend { src_rgb: 4, ..pm }, 0).is_err());
     if seen == 0 { eprintln!("skipped: no capfmt captures under {sp}"); }
 }
+
+/// The 10-bit targets built by build.rs (desc::Format::A2b10g10r10 / A2r10g10b10), every built buffer block and USC
+/// bit patch against the capfmt va dumps word for word (the commands are not in a va dump). The format words (target
+/// state, FBC entry, SPM state, and the layout behind the PDS addresses: 8-byte SPM pixels) must be right. The
+/// words that still differ are the captri job's own (two draws, float colours, its clear program: constants, VDM,
+/// state record, TDM stream, bg/eot PDS data); they must differ identically for A2B10G10R10 and A2R10G10B10, so no
+/// format-dependent word is left.
+#[test]
+fn capfmt_targets_built() {
+    use smelt_cmd::{build, Desc, Format, Target, Tiling};
+    let Ok(sp) = std::env::var("PVRSP") else { return eprintln!("skipped: PVRSP unset") };
+    let diffs = |m: &[(u64, Vec<u8>)], f: Format| -> Vec<String> {
+        let d = Desc::new(Target { width: 32, height: 32, tiling: Tiling::Optimal, format: f });
+        let b = build(&d, &[0; 0xf8 / 4], 0).expect("build");
+        let mapped = |a: u64, n: usize| m.iter().any(|(va, x)| *va <= a && a + 4 * n as u64 <= va + x.len() as u64);
+        let mut v = Vec::new();
+        let mut checked = 0;
+        for p in &b.mem {
+            let n = p.block.words.len();
+            if !mapped(p.va, n) { continue; } // copy source state, TDM PDS data: not in the dump
+            checked += 1;
+            for (i, (g, w)) in rd(m, p.va, n).iter().zip(&p.block.words).enumerate() {
+                if g != w { v.push(format!("{} {:#x} +{:#x}: {:08x} built {:08x}", p.block.name, p.va, 4 * i, g, w)); }
+            }
+        }
+        for bp in b.bits.iter().filter(|bp| mapped(bp.va, 1)) {
+            let g = rd(m, bp.va, 1)[0];
+            if g & bp.mask != bp.value & bp.mask { v.push(format!("USC bits {:#x}: {g:08x} built {:08x}/{:08x}", bp.va, bp.value, bp.mask)); }
+        }
+        assert!(checked >= 8, "{checked} blocks in the dump");
+        v
+    };
+    let mut seen = 0;
+    for k in ["o1", "o2", "pmclr", "pmdraw"] {
+        let (Some(b), Some(r)) = (load(&format!("{sp}/capfmt/out/a2b10_{k}.va.ta3d")), load(&format!("{sp}/capfmt/out/a2r10_{k}.va.ta3d"))) else { continue };
+        seen += 1;
+        let (db, dr) = (diffs(&b, Format::A2b10g10r10), diffs(&r, Format::A2r10g10b10));
+        for w in &db { println!("{k}: {w}"); }
+        let own = ["constants ", "VDM control stream", "state record", "TDM stream", "background PDS data", "end-of-tile PDS data"];
+        let bad: Vec<_> = db.iter().chain(&dr).filter(|w| !own.iter().any(|o| w.starts_with(o))).collect();
+        assert!(bad.is_empty(), "{k}: {bad:?}");
+        assert_eq!(db, dr, "{k}: A2B10G10R10 and A2R10G10B10 differ in other words than the format ones");
+        // the RGBA8 build misses the format words on the same dump
+        assert!(diffs(&b, Format::Rgba8).iter().any(|w| w.starts_with("colour target image state")), "{k}");
+    }
+    for t in [Target { width: 64, height: 64, tiling: Tiling::Optimal, format: Format::A2r10g10b10 },
+              Target { width: 32, height: 32, tiling: Tiling::Linear, format: Format::A2b10g10r10 }] {
+        assert!(Desc::new(t).check().is_err(), "{t:?}");
+    }
+    if seen == 0 { eprintln!("skipped: no capfmt captures under {sp}"); }
+}

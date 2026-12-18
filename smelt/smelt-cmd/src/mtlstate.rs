@@ -177,7 +177,7 @@ pub fn texture_from_metal(pixel_format: u32, swizzle: &str) -> Result<(crate::te
 ///   or swapped as BGRA8 (A2R10G10B10), +0x10 0x100 for the swapped one as for BGRA8;
 /// - 0xec00000004 word 0x8a040e00 / 0x8a000e00 (RGBA8 0x8a040c00, BGRA8 0x8a000c00, R32F 0x8a001200: bits 9-12 take
 ///   0xc00/0xe00/0x1200, bit 18 = R first).
-/// The single-target builder (build.rs) has no 10-bit target yet: these words are for it; a pass is not built here.
+/// build.rs builds them as desc::Format::A2b10g10r10 / A2r10g10b10 (32x32 optimal; tests/capst.rs capfmt_targets_built).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tgt10 { pub image_state0_low: u32, pub image_state_10: u32, pub ec_word: u32 }
 

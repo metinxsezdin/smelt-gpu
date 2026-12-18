@@ -287,3 +287,17 @@ Accepted (`blend_for_attachment`, c0 of a one-target pass): (SA,1-SA,One,1-SA), 
 (DstAlpha,Zero,One,Zero), premul on RGBA8/BGRA8/RGBA16F, R32F mask R or 15 without blend or One/One add.
 Refused: any of these on c1/c2 (home screen: R32F add on c2, RGBA16F premul on c1 of a 3-target pass; captured on c0
 only), erase (DMA form not built by draws.rs), uncaptured tuples. Tests: smelt-cmd tests/capst.rs (skips without PVRSP).
+
+## 2026-12-18 (10-bit targets built, offline)
+build.rs now builds A2B10G10R10 / A2R10G10B10 (`desc::Format::A2b10g10r10` / `A2r10g10b10`, 32x32 optimal only,
+`check` refuses the rest): target state +0 / +0x10 and FBC entry +4 from `target10_from_metal`. New measurement in
+the capfmt dumps: the **SPM buffer takes 8-byte pixels** for the 10-bit targets (SPM state `f8118361`, +0x10 0x200,
+as RGBA16F 32x32; constants at 0x8000376000, one page after RGBA8) -> `Target::spm_bytes_per_pixel`. Test
+smelt-cmd tests/capst.rs `capfmt_targets_built`: every built buffer block and USC bit patch against the 8 dumps;
+format, SPM and PDS-address words all right; the rest differ only by the captri job's own inputs (constants, VDM,
+state record, TDM stream, bg/eot PDS data) and identically for both formats. 3D +0xf8 format bit (no command
+capture): A2R10G10B10 as BGRA8 (bit 11), A2B10G10R10 as RGBA8 (bit 17), labelled Guess; check with a log-mode
+capture before a run. Blend: `blend_for_target10` (premul over = Programmed). passes::AttFormat has no 10-bit
+variant yet (store code unmeasured), so ios_pass c0 stays BGRA8. Mesa pbestate.xml PACKMODE (A2R10B10G10 0xc,
+R10B10G10A2 0xd, U8U8U8U8 0) does not match the measured field (0xec bits 9-12: 6 RGBA8, 7 10-bit, 9 R32F): a
+different word, captures decide.

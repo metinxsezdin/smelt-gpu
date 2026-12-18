@@ -215,7 +215,9 @@ pub fn d3(d: &Desc) -> Block {
         q |= 1 << 3;
     }
     // RGBA16F: no command capture (w03_h1 is a memory dump); kept as RGBA8 [guess].
-    q |= if t.format == Format::Bgra8 { 1 << 11 } else { 1 << 17 };
+    // 10-bit targets: no command capture either (capfmt has va dumps only); the bit follows the channel order as
+    // RGBA8 / BGRA8 do everywhere it was measured (A2R10G10B10 as BGRA8) [guess].
+    q |= if matches!(t.format, Format::Bgra8 | Format::A2r10g10b10) { 1 << 11 } else { 1 << 17 };
     b.set(0xf8, q as u32, Partial, "clog2 W, clog2 H, twiddled, format, FBC bits over UNKNOWN_3D_0F8_LOW");
     b.set(0xfc, (q >> 32) as u32, Measured, "bit 0: clog2(H) bit 3");
     b.set(0x100, h16 - 1, Measured, "H16-1");
@@ -336,6 +338,12 @@ pub fn target_state(d: &Desc) -> Block {
     if bgra {
         b.set(0x10, 0x100, Measured, "BGRA8 (0x100)");
     }
+    if let Some(f) = d.target.format.target10() {
+        b.set(0, w0 & !0x07ff_ffff | f.image_state0_low, Measured, "10-bit: format field 0x07, selects as RGBA8/BGRA8 [meas capfmt]");
+        if f.image_state_10 != 0 {
+            b.set(0x10, f.image_state_10, Measured, "A2R10G10B10 (0x100, as BGRA8) [meas capfmt]");
+        }
+    }
     if let Some(f) = d.target.rgba16f() {
         b.set(0, f.image_state0, Measured, "RGBA16F: (W-1) & 31 << 27 | 0x0e0299 (0x0e029c linear) [meas w03_h1, cap28 4 sizes]");
     }
@@ -369,6 +377,11 @@ fn spm_state(d: &Desc) -> Block {
         Some(f) => {
             b.set(0x10, f.spm_state_10, Measured, "RGBA16F: 0x100 per 4 bytes of pixel [meas w03_h1]");
             b.set(0, 0xf811_8361, Measured, "RGBA16F 32x32: whole word [fit w03_h1 only]");
+        }
+        None if d.target.format.target10().is_some() => {
+            // the same two words as RGBA16F 32x32 (8-byte SPM pixels) [meas capfmt, all 8 jobs]
+            b.set(0x10, 0x200, Measured, "10-bit: 0x200 (8-byte SPM pixels) [meas capfmt]");
+            b.set(0, 0xf811_8361, Measured, "10-bit 32x32: whole word [meas capfmt]");
         }
         None => b.unknown(UNKNOWN_TEX_SPMA_010),
     }
@@ -516,7 +529,9 @@ pub fn fbc_entry(d: &Desc) -> Block {
         b.set(0x00, ((d.layout.image >> 8) as u32) + crate::size::fbc_units(d.width(), d.height()), if measured { Measured } else { Guess },
             "(image VA >> 8) + padded size in 64 KiB units (min 1)");
     }
-    if let Some(f) = d.target.rgba16f().and_then(|f| f.fbc_format) {
+    if let Some(f) = d.target.format.target10() {
+        b.set(0x04, f.ec_word, Measured, "10-bit format word (bits 9-12 0xe00, bit 18 R first) [meas capfmt]");
+    } else if let Some(f) = d.target.rgba16f().and_then(|f| f.fbc_format) {
         b.set(0x04, f, Measured, "RGBA16F format word [meas w03_h1]");
     } else {
         let rgba = if d.target.format == Format::Rgba8 { 1 << 18 } else { 0 };

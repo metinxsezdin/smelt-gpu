@@ -42,6 +42,21 @@ pub enum Format {
     /// R16G16B16A16 float, 8 bytes a pixel: 32x32 optimal only (passes::rgba16f_target, cap14 w03_h1); `check`
     /// refuses every other size and tiling, and running it (half clear value, 8-byte readback copy) until batch 27.
     Rgba16f,
+    /// A2B10G10R10 (Metal RGB10A2Unorm 90) and A2R10G10B10 (Metal BGR10A2Unorm 94), 4 bytes a pixel: 32x32 optimal
+    /// only (capfmt 2026-12-18; words from `mtlstate::target10_from_metal`). `check` refuses other sizes and tilings.
+    A2b10g10r10,
+    A2r10g10b10,
+}
+
+impl Format {
+    /// The 10-bit formats' measured words (capfmt), None for the others.
+    pub fn target10(self) -> Option<crate::mtlstate::Tgt10> {
+        match self {
+            Format::A2b10g10r10 => crate::mtlstate::target10_from_metal(90).ok(),
+            Format::A2r10g10b10 => crate::mtlstate::target10_from_metal(94).ok(),
+            _ => None,
+        }
+    }
 }
 
 /// The colour target: size, tiling, format (TARGET-NOTES.md section 6).
@@ -92,6 +107,11 @@ impl Target {
     pub fn bytes_per_pixel(&self) -> u64 {
         if self.format == Format::Rgba16f { 8 } else { 4 }
     }
+    /// Bytes per pixel of the on-chip (SPM) buffer: 8 for RGBA16F and for the 10-bit targets (capfmt: SPM state
+    /// +0x10 0x200 and the constants one page later than RGBA8, 0x8000376000), else 4.
+    pub fn spm_bytes_per_pixel(&self) -> u64 {
+        if self.format == Format::Rgba16f || self.format.target10().is_some() { 8 } else { 4 }
+    }
     /// RGBA16F's measured words (passes::rgba16f_target); None for the 8-bit formats or a size not captured.
     pub fn rgba16f(&self) -> Option<crate::passes::Rgba16fTarget> {
         (self.format == Format::Rgba16f).then(|| crate::passes::rgba16f_target(self.width, self.height, self.linear()).ok()).flatten()
@@ -103,6 +123,9 @@ impl Target {
             Format::Bgra8 => (abgr & 0xff00_ff00) | (abgr & 0xff) << 16 | (abgr >> 16 & 0xff),
             // Not a 32-bit pixel; no RGBA16F picture is read by this crate (refused in `check`).
             Format::Rgba16f => abgr,
+            // Not an 8-bit-per-channel pixel: no 10-bit picture is read by this crate (the expected words are the
+            // capture job's own, capfmt jobs.txt).
+            Format::A2b10g10r10 | Format::A2r10g10b10 => abgr,
         }
     }
 }
@@ -177,7 +200,7 @@ impl Layout {
         let image = 0x80_0036_f000;
         let spm = image + image_size;
         // The SPM buffer keeps the padded size with a height of at least 32 [fit capsz 280x12, 74x6, 76x8].
-        let vertex = spm + page(wp as u64 * (hp as u64).max(32) * t.bytes_per_pixel()); // the SPM buffer keeps the padded size, even for linear (s13)
+        let vertex = spm + page(wp as u64 * (hp as u64).max(32) * t.spm_bytes_per_pixel()); // the SPM buffer keeps the padded size, even for linear (s13)
         let readback = vertex + 0x1000;
         let readback_size = page(w * h * 4 + 1);
         let consts = readback + readback_size;
@@ -382,7 +405,7 @@ impl Desc {
     pub fn usc_words_rule(&self) -> [u32; 4] {
         let (wp, hp) = self.target.pow2();
         // The SPM address of this layout: the same as the SPM state (build.rs spm_state) and the allocated buffer.
-        crate::size::usc_spm_words(page(wp as u64 * hp as u64 * self.target.bytes_per_pixel()), self.layout.spm)
+        crate::size::usc_spm_words(page(wp as u64 * hp as u64 * self.target.spm_bytes_per_pixel()), self.layout.spm)
     }
 
     /// FBC entry 0 low nibble: 1 up to 128x128, 4 at 256x256 [meas s06 only], and whether it was measured.
@@ -432,6 +455,9 @@ impl Desc {
                 return Err(Error::Unmeasured("RGBA16F run: the TDM readback command for 8-byte pixels is not captured \
                     (stream +0x84 002d2100 is, cap27; command: batch cap30, log mode)".into()));
             }
+        }
+        if self.target.format.target10().is_some() && ((w, h) != (32, 32) || !self.target.fbc()) {
+            return Err(Error::Unmeasured(format!("10-bit target {w}x{h} {:?}: captured at 32x32 optimal only (capfmt)", self.target.tiling)));
         }
         if !self.force {
             let (tx, ty) = self.target.tiles();
