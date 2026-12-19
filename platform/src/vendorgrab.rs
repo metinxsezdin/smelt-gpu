@@ -94,6 +94,34 @@ impl IoctlLog {
 
     /// The GPU memory as vadump2's `dump` writes it (same records, same flags, same order).
     pub fn snapshot(&mut self, mem: &dyn PmrMem) -> Snapshot {
+        self.snapshot_within(mem, u64::MAX)
+    }
+
+    /// As [`IoctlLog::snapshot`], reading at most `budget` bytes: the newest records first (the scratch draw's own
+    /// are the last made), the older ones past it skipped as `BUDGET`; the order of the records kept is the same.
+    /// Counts of recorded `(mapped, alloc, resv, pages)` entries.
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        (self.m.len(), self.a.len(), self.r.len(), self.p.len())
+    }
+
+    pub fn snapshot_within(&mut self, mem: &dyn PmrMem, budget: u64) -> Snapshot {
+        let lens: Vec<u64> = self.m.iter().map(|m| m.len).chain(self.p.iter().map(|p| p.cnt as u64 * 4096)).collect();
+        // Keep small mappings (VDM stream, PDS, USC, state blocks) before huge textures/render targets.
+        let mut left = budget;
+        let mut keep = vec![false; lens.len()];
+        for (k, &l) in lens.iter().enumerate() {
+            if l <= 0x4_0000 && l <= left {
+                left -= l;
+                keep[k] = true;
+            }
+        }
+        for (k, &l) in lens.iter().enumerate().rev() {
+            if !keep[k] && l <= left {
+                left -= l;
+                keep[k] = true;
+            }
+        }
+        let (km, kp) = keep.split_at(self.m.len());
         let mut s = Snapshot::default();
         let mut skipped = Vec::new();
         fn put(s: &mut Snapshot, skipped: &mut Vec<String>, va: u64, fl: u64, words: Option<Vec<u32>>) {
@@ -102,14 +130,22 @@ impl IoctlLog {
                 None => skipped.push(format!("NOMAP va {va:#x}")),
             }
         }
-        for m in &self.m {
+        for (m, &k) in self.m.iter().zip(km) {
+            if !k {
+                skipped.push(format!("BUDGET va {:#x} len {:#x}", m.va, m.len));
+                continue;
+            }
             if m.fl & 0x10 == 0 {
                 skipped.push(format!("NOREAD va {:#x} len {:#x} flags {:#x}", m.va, m.len, m.fl));
             } else {
                 put(&mut s, &mut skipped, m.va, m.fl, mem.read(m.pmr, m.fl, m.len, 0, m.len));
             }
         }
-        for p in &self.p {
+        for (p, &k) in self.p.iter().zip(kp) {
+            if !k {
+                skipped.push(format!("BUDGET pmr {:#x}", p.pmr));
+                continue;
+            }
             let Some(r) = self.r.iter().rev().find(|r| r.h == p.resv) else {
                 skipped.push(format!("NORESV pmr {:#x} resv {:#x}", p.pmr, p.resv));
                 continue;
@@ -139,49 +175,139 @@ pub trait VendorDraw: Send {
 
 /// `VendorCompiler` over the scratch draw: one vendor draw per new key, `vcown::find` on its memory, cached
 /// (refusals too, so a pipeline outside vcown's measured layout costs one draw, not one per pass).
+///
+/// The draw runs on a thread of its own ("smelt-grab"), never on the executor's (shadow6, 2026-12-18: the draw and
+/// its snapshot took the executor past the hook's 500 ms answer timeout and the hook turned itself off for the
+/// session, silently). A pass that starts a draw waits at most [`GrabCompiler::wait`] for it, then refuses with a
+/// retry; one draw is in flight at a time, and while it is every new key refuses with a retry ("busy") that is not
+/// counted as a try. A draw in flight for over [`STALL`] is named in the refusal ("stalled").
 pub struct GrabCompiler {
-    pub draw: Option<Box<dyn VendorDraw>>,
+    worker: Option<Worker>,
     cache: Vec<(ProgKey, Result<Arc<VendorFound>, String>)>,
     pub draws_run: u64,
-    /// Retries per key so far: after [`MAX_RETRIES`] the retry refusal is kept like any other.
+    /// Retries per key so far: after [`MAX_RETRIES`] the retry refusal is kept, as a final one.
     retries: Vec<(ProgKey, u32)>,
+    /// How long the pass that starts a draw waits for it.
+    pub wait: std::time::Duration,
+    in_flight: Option<(ProgKey, std::time::Instant)>,
+}
+
+struct Worker {
+    to: std::sync::mpsc::Sender<ProgKey>,
+    from: std::sync::mpsc::Receiver<(ProgKey, Result<Snapshot, String>)>,
 }
 
 /// Scratch draws per key that may end in a retry refusal before it is cached (each is a vendor draw).
 pub const MAX_RETRIES: u32 = 3;
+/// A draw in flight this long is reported stalled in the refusals (and by the hybrid watchdog's stage).
+pub const STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl GrabCompiler {
     pub fn new(draw: Option<Box<dyn VendorDraw>>) -> GrabCompiler {
-        GrabCompiler { draw, cache: Vec::new(), draws_run: 0, retries: Vec::new() }
+        let worker = draw.and_then(|mut d| {
+            let (to, rx) = std::sync::mpsc::channel::<ProgKey>();
+            let (tx, from) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("smelt-grab".into())
+                .spawn(move || {
+                    while let Ok(k) = rx.recv() {
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.run(&k)))
+                            .unwrap_or_else(|_| Err("scratch draw panicked".into()));
+                        if tx.send((k, r)).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .ok()?;
+            Some(Worker { to, from })
+        });
+        GrabCompiler { worker, cache: Vec::new(), draws_run: 0, retries: Vec::new(), wait: std::time::Duration::from_millis(100), in_flight: None }
+    }
+
+    /// Takes a finished draw's result into the cache (or the retry count).
+    fn take(&mut self, key: ProgKey, r: Result<Snapshot, String>) {
+        self.in_flight = None;
+        let r = r.and_then(|s| vcown::find(&s)).map(Arc::new);
+        if let Err(ref e) = r {
+            static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                eprintln!("smelt-hybrid: vendorgrab-result: {} + {}: {e}", key.vertex.function, key.fragment.function);
+            }
+        }
+        // A run that may go otherwise next time (no interposer yet, two kicks in the window) is kept only after
+        // MAX_RETRIES, then without the retry mark so the executor keeps it as a final refusal too.
+        let r = match r {
+            Err(e) if e.starts_with(RETRY) => {
+                let n = match self.retries.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, n)) => { *n += 1; *n }
+                    None => { self.retries.push((key.clone(), 1)); 1 }
+                };
+                eprintln!("smelt-hybrid: vendorgrab: {} + {}: try {n}/{MAX_RETRIES}: {e}", key.vertex.function, key.fragment.function);
+                if n < MAX_RETRIES {
+                    return;
+                }
+                Err(format!("refused after {MAX_RETRIES} tries: {}", &e[RETRY.len()..]))
+            }
+            r => r,
+        };
+        self.cache.push((key, r));
+    }
+
+    /// Polls the draw in flight (waiting at most `wait`).
+    fn poll(&mut self, wait: std::time::Duration) {
+        let Some(w) = &self.worker else { return };
+        if self.in_flight.is_none() {
+            return;
+        }
+        let got = if wait.is_zero() { w.from.try_recv().ok() } else { w.from.recv_timeout(wait).ok() };
+        if let Some((k, r)) = got {
+            self.take(k, r);
+        }
+    }
+
+    fn cached(&self, key: &ProgKey) -> Option<Result<Arc<VendorFound>, String>> {
+        self.cache.iter().find(|(k, _)| k == key).map(|(_, r)| r.clone())
+    }
+
+    /// The result for `key`, starting its draw where none is in flight; `Err(retry)` while it is not known.
+    fn lookup(&mut self, key: &ProgKey) -> Result<Arc<VendorFound>, String> {
+        if let Some(r) = self.cached(key) {
+            return r;
+        }
+        if self.worker.is_none() {
+            return Err("no vendor scratch draw in gpu-host yet".into());
+        }
+        self.poll(std::time::Duration::ZERO);
+        if let Some(r) = self.cached(key) {
+            return r;
+        }
+        if let Some((k, t)) = &self.in_flight {
+            let ms = t.elapsed().as_millis();
+            let what = if t.elapsed() >= STALL { "stalled" } else { "busy" };
+            return Err(format!("{RETRY}scratch draw {what}: {} + {} in flight {ms} ms", k.vertex.function, k.fragment.function));
+        }
+        let w = self.worker.as_ref().unwrap();
+        if w.to.send(key.clone()).is_err() {
+            self.worker = None;
+            return Err("the scratch draw's thread ended".into());
+        }
+        self.draws_run += 1;
+        self.in_flight = Some((key.clone(), std::time::Instant::now()));
+        self.poll(self.wait);
+        match self.cached(key) {
+            Some(r) => r,
+            None if self.in_flight.is_some() => Err(format!("{RETRY}scratch draw started, not done in {} ms", self.wait.as_millis())),
+            None => {
+                let n = self.retries.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n);
+                Err(format!("{RETRY}scratch draw try {n}/{MAX_RETRIES} not usable"))
+            }
+        }
     }
 }
 
 impl VendorCompiler for GrabCompiler {
     fn programs(&mut self, key: &ProgKey) -> Result<VendorPrograms, Step> {
-        let name = || format!("{} + {}", key.vertex.function, key.fragment.function);
-        let hit = match self.cache.iter().find(|(k, _)| k == key) {
-            Some((_, r)) => r.clone(),
-            None => {
-                let Some(d) = self.draw.as_mut() else {
-                    return Err(Step::Refuse(format!("{}: no vendor scratch draw in gpu-host yet", name())));
-                };
-                self.draws_run += 1;
-                let r = d.run(key).and_then(|s| vcown::find(&s)).map(Arc::new);
-                // A run that may go otherwise next time (no interposer yet, two kicks in the window) is not kept.
-                let retry = matches!(&r, Err(e) if e.starts_with(RETRY));
-                let tries = if retry {
-                    match self.retries.iter_mut().find(|(k, _)| k == key) {
-                        Some((_, n)) => { *n += 1; *n }
-                        None => { self.retries.push((key.clone(), 1)); 1 }
-                    }
-                } else { 0 };
-                if !retry || tries >= MAX_RETRIES {
-                    self.cache.push((key.clone(), r.clone()));
-                }
-                r
-            }
-        };
-        let f = hit.map_err(|e| Step::Refuse(format!("{}: {e}", name())))?;
+        let f = self.lookup(key).map_err(|e| Step::Refuse(format!("{} + {}: {e}", key.vertex.function, key.fragment.function)))?;
         Ok(VendorPrograms {
             vertex: Program { va: f.vertex.0, words: f.vertex.1.clone() },
             fragment: Program { va: f.fragment.0, words: f.fragment.1.clone() },
@@ -223,12 +349,12 @@ impl VendorDraw for PhoneDraw {
         };
         ph::arm();
         let r = reims_vgpu_vulkan::offload::scratch_draw(&which);
-        let mut snaps = ph::disarm();
+        let (mut snaps, others) = ph::disarm();
         match r {
             None => Err(format!("{RETRY}no live pipeline of these functions and colours")),
             Some(Err(e)) => Err(e),
-            Some(Ok(())) if snaps.len() == 1 => Ok(snaps.pop().unwrap()),
-            Some(Ok(())) => Err(format!("{RETRY}{} 3D kicks in the scratch draw's window", snaps.len())),
+            Some(Ok(())) if !snaps.is_empty() => Ok(snaps.pop().unwrap()),
+            Some(Ok(())) => Err(format!("{RETRY}0 3D kicks ({others} ignored)")),
         }
     }
 }
@@ -296,11 +422,82 @@ mod tests {
                 v.bufs.iter().map(|b| (b.va, b.flags, &b.words)).collect::<Vec<_>>(), "{j}");
             let want = DumpCompiler::load(&d, key(), false).unwrap();
             let mut g = GrabCompiler::new(Some(Box::new(Replay(v))));
+            g.wait = std::time::Duration::from_secs(30);
             let p = g.programs(&key()).unwrap();
             assert_eq!(p.placed.as_deref(), Some(&*want.found), "{j}");
             g.programs(&key()).unwrap();
             assert_eq!(g.draws_run, 1, "{j}: cached");
         }
+    }
+
+    /// Blocks until told, then answers `r`; counts its runs.
+    struct Gated(std::sync::mpsc::Receiver<()>, Result<Snapshot, String>, Arc<std::sync::atomic::AtomicU32>);
+    impl VendorDraw for Gated {
+        fn run(&mut self, _: &ProgKey) -> Result<Snapshot, String> {
+            self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = self.0.recv();
+            self.1.clone()
+        }
+    }
+
+    fn refusal(r: Result<VendorPrograms, Step>) -> String {
+        match r { Err(Step::Refuse(w)) => w, Err(e) => panic!("{e:?}"), Ok(_) => panic!("accepted") }
+    }
+
+    #[test]
+    fn a_blocked_scratch_draw_never_blocks_the_executor() {
+        let (go, rx) = std::sync::mpsc::channel();
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut g = GrabCompiler::new(Some(Box::new(Gated(rx, Err("scratch: refused".into()), runs.clone()))));
+        g.wait = std::time::Duration::from_millis(20);
+        let t = std::time::Instant::now();
+        let w = refusal(g.programs(&key()));
+        assert!(w.contains(RETRY) && w.contains("not done"), "{w}");
+        let mut other = key();
+        other.colors = vec![(0, 70)];
+        let w = refusal(g.programs(&other));
+        assert!(w.contains("busy") && w.contains("in flight"), "{w}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "the executor waited {:?}", t.elapsed());
+        assert_eq!(g.draws_run, 1, "one draw in flight at a time");
+        go.send(()).unwrap();
+        // The finished draw's (final) refusal is picked up and cached: no second draw for it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let w = loop {
+            let w = refusal(g.programs(&key()));
+            if !w.contains(RETRY) || std::time::Instant::now() > deadline { break w }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(w.ends_with("scratch: refused"), "{w}");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retries_are_bounded_then_final() {
+        let (go, rx) = std::sync::mpsc::channel();
+        for _ in 0..10 { go.send(()).unwrap() }
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut g = GrabCompiler::new(Some(Box::new(Gated(rx, Err(format!("{RETRY}2 3D kicks")), runs.clone()))));
+        g.wait = std::time::Duration::from_secs(10);
+        for n in 1..MAX_RETRIES {
+            let w = refusal(g.programs(&key()));
+            assert!(w.contains(RETRY) && w.contains(&format!("try {n}/{MAX_RETRIES}")), "{w}");
+        }
+        let w = refusal(g.programs(&key()));
+        assert!(!w.contains(RETRY) && w.contains(&format!("refused after {MAX_RETRIES} tries: 2 3D kicks")), "{w}");
+        assert_eq!(refusal(g.programs(&key())), w, "kept");
+        assert_eq!((g.draws_run, runs.load(std::sync::atomic::Ordering::SeqCst)), (MAX_RETRIES as u64, MAX_RETRIES));
+    }
+
+    #[test]
+    fn snapshot_budget_keeps_the_newest() {
+        let le = |xs: &[u64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut v = Snapshot::default();
+        for k in 0..3u64 { v.bufs.push(Buf { va: 0x10000 * (k + 1), flags: 0x10, words: vec![k as u32; 0x400] }) }
+        let mut log = IoctlLog::default();
+        for (i, b) in v.bufs.iter().enumerate() { log.on_call(6, 16, &le(&[b.va, b.flags, 0x1000, 0, i as u64]), &[]) }
+        let s = log.snapshot_within(&DumpMem(v), 0x2000);
+        assert_eq!(s.bufs.iter().map(|b| b.va).collect::<Vec<_>>(), vec![0x20000, 0x30000]);
+        assert!(log.skipped[0].starts_with("BUDGET va 0x10000"));
     }
 
     #[test]

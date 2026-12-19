@@ -46,9 +46,14 @@ const MAP_SHARED: c_int = 1;
 #[derive(Default)]
 struct State {
     logs: HashMap<c_int, IoctlLog>,
-    /// `Some` while a scratch draw runs: the snapshots of the 3D kicks seen.
-    armed: Option<Vec<Snapshot>>,
+    /// `Some` while a scratch draw runs: the arming thread (the scratch draw's) and the snapshots of its 3D kicks.
+    armed: Option<(std::thread::ThreadId, Vec<Snapshot>)>,
+    /// 3D kicks from other threads (iOS's own work) while armed: not snapshot, only counted.
+    others: u32,
 }
+/// Bytes of vendor memory one kick's snapshot reads at most (newest mappings first): the log keeps every mapping
+/// the process ever made, and the read runs inside the vendor's submit (shadow6).
+pub const SNAPSHOT_BUDGET: u64 = 64 << 20;
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// libc's `ioctl`, as the slots held it before the patch.
 static ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -102,16 +107,55 @@ pub fn pass_through(
 }
 
 fn before(fd: c_int, g: u32, f: u32) {
-    if (g, f) != KICK_3D {
-        return;
+    if (g, f) == KICK_3D {
+        on_kick(fd, &FdPmrMem::new(fd));
     }
-    let Ok(mut s) = STATE.lock() else { return };
-    let Some(st) = s.as_mut() else { return };
-    if st.armed.is_none() {
-        return;
+}
+
+/// A 3D kick on `fd` from the calling thread: snapshot only where it is the armed (scratch draw's) thread, read
+/// off the lock (other threads' bridge calls never wait for the read).
+fn on_kick(fd: c_int, mem: &dyn PmrMem) {
+    let me = std::thread::current().id();
+    let mut log = {
+        let Ok(mut s) = STATE.lock() else { return };
+        let Some(st) = s.as_mut() else { return };
+        match &st.armed {
+            Some((t, a)) => {
+                static KICK_DIAG: AtomicU64 = AtomicU64::new(0);
+                if KICK_DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
+                    eprintln!("smelt-hybrid: vendorgrab-diag: kick on thread {me:?} (armed={t:?}) fd={fd} snaps={}", a.len());
+                }
+                if a.len() >= 2 {
+                    st.others += 1;
+                    return;
+                }
+            }
+            None => return,
+        }
+        let Some(l) = st.logs.get(&fd) else { return };
+        l.clone()
+    };
+    let snap = log.snapshot_within(mem, SNAPSHOT_BUDGET);
+    {
+        static SNAP_DIAG: AtomicU64 = AtomicU64::new(0);
+        if SNAP_DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
+            let (nm, na, nr, np) = log.counts();
+            eprintln!(
+                "smelt-hybrid: vendorgrab-snap: bufs={} m={} a={} r={} p={} skipped={} first={:?}",
+                snap.bufs.len(),
+                nm,
+                na,
+                nr,
+                np,
+                log.skipped.len(),
+                &log.skipped[..log.skipped.len().min(4)]
+            );
+        }
     }
-    let snap = st.logs.get_mut(&fd).map(|l| l.snapshot(&FdPmrMem::new(fd)));
-    if let (Some(a), Some(snap)) = (st.armed.as_mut(), snap) {
+    if let Ok(mut s) = STATE.lock()
+        && let Some((_, a)) = s.as_mut().and_then(|st| st.armed.as_mut())
+        && a.len() < 2
+    {
         a.push(snap);
     }
 }
@@ -132,14 +176,20 @@ pub unsafe extern "C" fn hook(fd: c_int, req: c_int, arg: *mut c_void) -> c_int 
 }
 
 /// Snapshots at each 3D kick from now until [`disarm`].
+/// Only the calling thread's kicks count (the scratch draw commits on its own thread, under rt's work lock).
 pub fn arm() {
     if let Ok(mut s) = STATE.lock() {
-        s.get_or_insert_with(State::default).armed = Some(Vec::new());
+        let st = s.get_or_insert_with(State::default);
+        st.armed = Some((std::thread::current().id(), Vec::new()));
+        st.others = 0;
     }
 }
 
-pub fn disarm() -> Vec<Snapshot> {
-    STATE.lock().ok().and_then(|mut s| s.as_mut()?.armed.take()).unwrap_or_default()
+/// The armed thread's kick snapshots, and the other threads' kicks counted meanwhile.
+pub fn disarm() -> (Vec<Snapshot>, u32) {
+    let Ok(mut s) = STATE.lock() else { return (Vec::new(), 0) };
+    let Some(st) = s.as_mut() else { return (Vec::new(), 0) };
+    (st.armed.take().map(|(_, v)| v).unwrap_or_default(), std::mem::take(&mut st.others))
 }
 
 /// Per vendor fd, [`IoctlLog::at_least`] (smelt-surface measurement); empty without the interposer.
@@ -330,6 +380,28 @@ mod tests {
         assert_eq!(seen, vec![(7, BRIDGE_REQ as c_int, p as usize), (3, BRIDGE_REQ as c_int, p as usize), (3, 0x5401, 0)]);
         let c = calls.into_inner();
         assert_eq!(c, vec![("b", 7, 6, 16, vec![]), ("b", 3, 6, 16, vec![]), ("a", 3, 6, 16, inb.to_vec())]);
+    }
+
+    struct Ones;
+    impl PmrMem for Ones {
+        fn read(&self, _: u64, _: u64, _: u64, _: u64, len: u64) -> Option<Vec<u32>> { Some(vec![1; (len / 4) as usize]) }
+    }
+
+    #[test]
+    fn only_the_armed_threads_kicks_are_snapshot() {
+        let le = |xs: &[u64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        after(41, 6, 16, &le(&[0x1000, 0x10, 0x1000, 0, 1]), &[]);
+        arm();
+        // iOS's kick on another thread, same fd: counted, not snapshot.
+        std::thread::spawn(|| on_kick(41, &Ones)).join().unwrap();
+        on_kick(41, &Ones);
+        let (snaps, others) = disarm();
+        assert_eq!((snaps.len(), others), (1, 1));
+        assert_eq!(snaps[0].bufs[0].words.len(), 0x400);
+        // Disarmed: nothing.
+        on_kick(41, &Ones);
+        let (s, o) = disarm();
+        assert!(s.is_empty() && o == 0);
     }
 
     #[test]

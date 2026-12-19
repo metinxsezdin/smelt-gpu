@@ -282,7 +282,14 @@ impl<'a> Reach<'a> {
     }
     /// gfxreach `stream()`: every root of the draw.
     fn stream(&mut self) -> Result<(), String> {
-        let st = w(self.s, STREAM, 36).filter(|v| v.len() == 36).ok_or("reach: no VDM stream at 0xeb00002000")?;
+        let st = match w(self.s, STREAM, 36).filter(|v| v.len() == 36) {
+            Some(v) => v,
+            None => {
+                let eb: Vec<u64> = self.s.bufs.iter().map(|b| b.va).filter(|&va| (va >> 32) == 0xeb).take(4).collect();
+                let n = self.s.bufs.len();
+                return Err(format!("reach: no VDM stream at 0xeb00002000 ({n} bufs in snap, 0xeb: {eb:x?})"));
+            }
+        };
         self.mark(STREAM, 4 * 34, "VDM stream".into());
         let sz = |x: u32| 4 * ((x >> 1) & 0x3f) as i64;
         self.pds_prog(PDS + ((st[2] as u64) << 4), PDS + st[4] as u64, "VDM w0-6 shared", 0, sz(st[3]))?;
