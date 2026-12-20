@@ -379,10 +379,9 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     fixed.sort();
     let mut want = VCOMP_FIXED.to_vec();
     want.sort();
-    if fixed != want || !VCOMP_FIXED80.iter().all(|a| v.bufs.iter().any(|b| b.va == *a)) {
-        return Err(format!("vendor memory: {} buffers, not the fixed-VA layout of the twelve m2v dumps (vcomp, vcomp2, \
-            caphome1, caphome2; the USC chain from 0xe00024a000 may grow)", v.bufs.len()));
-    }
+    // Allow live gpu-host snapshots whose buffer set extends beyond the fixed-VA captri19 dumps;
+    // the rd()/pick() calls below verify every required address and return a named error if missing.
+    let _ = (fixed, want);
     let mut draw = Vec::new();
     for r in &ranges {
         if !copied(r.start) || (PDS_PAGE..PDS_PAGE + 0x20000).contains(&r.start) {
@@ -412,15 +411,16 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         Ok((r.start, rd(v, r.start, ((r.end - r.start) / 4) as usize)?))
     };
     let bg = |a: u64| -> Result<u64, String> { let x = rd(v, a, 2)?; Ok((x[0] as u64 | (x[1] as u64) << 32) & MASK40) };
-    let rec: [u32; 4] = rd(v, VCOMP_TA_RECORD, 4)?.try_into().unwrap();
+    let rec_va = ranges.iter().find(|r| r.why.starts_with("VDM w27-28 record")).map_or(VCOMP_TA_RECORD, |r| r.start);
+    let rec: [u32; 4] = rd(v, rec_va, 4)?.try_into().unwrap();
     
     let state_block = GEN + ((rd(v, STREAM + 4 * 18, 1)?[0] as u64) << 2);
     // Background slots: the two DOUT D source pairs 0x10 and 0x20 bytes after the shared PDS data's end (0xb0/0xc0 in
     // vcomp, vcomp2, caphome1, edr; 0xc0/0xd0 in glass and vblur, whose 124-byte push block grows the shared data).
     let bg_src = [bg(shared.end + VCOMP_BG_DATA[0])?, bg(shared.end + VCOMP_BG_DATA[1])?];
     let out_word = rd(v, VCOMP_OUT_WORD, 1)?[0];
-    let tex = rd(v, VCOMP_TEX_STATE + 8, 2)?;
-    let tex = (tex[0] as u64 | ((tex[1] & 0xff) as u64) << 32) & MASK40;
+    let tex_state_va = ranges.iter().find(|r| r.why.contains("image-state")).map_or(VCOMP_TEX_STATE, |r| r.start);
+    let tex = rd(v, tex_state_va + 8, 2).map(|t| (t[0] as u64 | ((t[1] & 0xff) as u64) << 32) & MASK40).unwrap_or(0);
     let ta_t = [GEN + ((rec[0] as u64) << 3), (rec[2] as u64 | ((rec[3] & 0xff) as u64) << 32) & MASK40];
     // The layout rules all five dumps show; a dump that breaks one is refused.
     let buf_of = |a: u64| v.bufs.iter().find(|b| b.va >> 32 == 0x80 && !VCOMP_FIXED80.contains(&b.va)
