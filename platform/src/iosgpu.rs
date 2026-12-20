@@ -219,6 +219,21 @@ mod gpu {
         }
     }
 
+    /// Dry-run kicker: lets `IosExec::layout` run (`vcown::place`) without ever touching the GPU.
+    pub struct NoKick;
+    impl Kicker for NoKick {
+        fn kick(&mut self, _: &Snapshot) -> Result<Kicked, Step> {
+            Err(Step::Refuse("shadow-planned: layout OK; no GPU kick (dry-run)".into()))
+        }
+        fn picture(&mut self, _: u32, _: u32) -> Result<Pixels, Step> {
+            Err(Step::Fault("no GPU kick ran".into()))
+        }
+        fn poison_keep(&self) {}
+        fn hung(&self) -> bool {
+            false
+        }
+    }
+
     /// The GPU side of hybrid's iOS path: a base and a kicker.
     pub struct IosExec<K: Kicker> {
         pub base: IosBase,

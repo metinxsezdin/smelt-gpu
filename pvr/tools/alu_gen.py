@@ -141,5 +141,30 @@ def main(out):
           f"opcode check {'used' if dis_ else 'NOT FOUND'}; failures: {bad}")
     return bad
 
+def load_rows(path):
+    """Replace S with `base` + single-variable rows from a solver JSON file (e.g. $PVRSP/solver/alu_rows.json)."""
+    global S, FAM
+    spec_map = {
+        "fmul": lambda srcs: (U(f"{F(srcs[0])}*{F(srcs[1])}"), ["OpFMul"]),
+        "fadd": lambda srcs: (U(f"{F(srcs[0])}+{F(srcs[1])}"), ["OpFAdd"]),
+        "fma": lambda srcs: (U(f"fma({F(srcs[0])},{F(srcs[1])},{F(srcs[2])})"), ["Fma"]),
+        "f2u": lambda srcs: (f"uint({F(srcs[0])})", ["OpConvertFToU"]),
+    }
+    rows = json.load(open(path))
+    S = []; FAM = {}
+    add("base", "base", None, [], None, [])
+    for r in rows:
+        fam = r["fam"]; expr, need = spec_map[fam](r["srcs"])
+        n = 16 if (r["m"] >= 8 or any(x >= 8 for x in r["srcs"])) else 8
+        add(r["name"], fam, r["m"], r["srcs"], expr, need, parent=fam, n=n)
+    for s in S:
+        s["holdout"] = False
+        FAM.setdefault(s["fam"], []).append(s)
+
 if __name__ == "__main__":
-    sys.exit(1 if main(sys.argv[1] if sys.argv[1:] else "alu_spv") else 0)
+    args = sys.argv[1:]
+    if len(args) >= 3 and args[0] == "--rows":
+        load_rows(args[1]); out = args[2]
+    else:
+        out = args[0] if args else "alu_spv"
+    sys.exit(1 if main(out) else 0)

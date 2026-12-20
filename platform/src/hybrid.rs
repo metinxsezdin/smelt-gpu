@@ -526,10 +526,67 @@ impl SmeltOffload {
     }
 }
 
+/// The executor's stage for the watchdog (shadow6: the hook went silent mid-pass with no line saying where).
+pub mod watch {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub const STAGES: [&str; 5] = ["idle", "pass", "bridge", "run", "vendor-compile"];
+    static STAGE: AtomicUsize = AtomicUsize::new(0);
+    static SINCE_NS: AtomicU64 = AtomicU64::new(0);
+    static OFF_SAID: AtomicBool = AtomicBool::new(false);
+
+    fn now_ns() -> u64 {
+        static E: OnceLock<Instant> = OnceLock::new();
+        u64::try_from(E.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    /// The executor is now in `STAGES[k]`.
+    pub fn set(k: usize) {
+        SINCE_NS.store(now_ns(), Relaxed);
+        STAGE.store(k, Relaxed);
+    }
+
+    /// The stalled line, where the executor has been in one stage other than idle for `stall_s` seconds or more.
+    pub fn stalled(stall_s: u64) -> Option<String> {
+        let k = STAGE.load(Relaxed);
+        let s = now_ns().saturating_sub(SINCE_NS.load(Relaxed)) / 1_000_000_000;
+        (k != 0 && s >= stall_s).then(|| format!("smelt-hybrid: hook stalled {s} s in {}", STAGES[k]))
+    }
+
+    /// One line the first time the hook is seen off for the session (its own warning goes to the log level only).
+    pub fn off_once(on: bool) -> Option<&'static str> {
+        (!on && !OFF_SAID.swap(true, Relaxed)).then_some("smelt-hybrid: hook off for the session (an answer past SMELT_HYBRID_TIMEOUT_MS, or the executor failed); no more passes")
+    }
+}
+
+/// Every `every`: the stalled line, the hook-off line, and the refusal summary where the executor has not printed
+/// one for two periods (never blocks on the executor: `try_lock`).
+fn watchdog(refusals: Arc<Mutex<Refusals>>, every: Duration) {
+    let _ = std::thread::Builder::new().name("smelt-watch".into()).spawn(move || loop {
+        std::thread::sleep(every);
+        if let Some(l) = watch::stalled(5) {
+            eprintln!("{l}");
+        }
+        if let Some(l) = watch::off_once(offload::active().is_some()) {
+            eprintln!("{l}");
+        }
+        if let Ok(mut r) = refusals.try_lock()
+            && r.last.elapsed() >= every * 2
+        {
+            r.last = Instant::now();
+            eprintln!("smelt-hybrid: refusals (watchdog): {}", r.summary());
+        }
+    });
+}
+
 impl OffloadExecutor for SmeltOffload {
     fn try_pass(&mut self, pass: &PassView) -> Result<Option<Pixels>, String> {
+        watch::set(1);
         self.refusals.lock().unwrap_or_else(|p| p.into_inner()).verdict.clear();
         let r = self.try_pass_counted(pass);
+        watch::set(0);
         if let Some(rec) = pass.record.as_deref() {
             let last = self.refusals.lock().unwrap_or_else(|p| p.into_inner()).verdict.clone();
             let verdict = match (&r, last.as_str()) {
@@ -563,6 +620,7 @@ impl SmeltOffload {
         let bridged = if self.budget.over() {
             Err(crate::bridge::Refusal { class: "budget".into(), detail: format!("over {} us of our work in this frame", self.budget.cap_ns / 1000) })
         } else {
+            watch::set(2);
             let b = (self.bridge)(pass);
             let spent = ns(t);
             self.budget.spend(spent);
@@ -572,6 +630,7 @@ impl SmeltOffload {
         match bridged {
             Ok(list) => {
                 let t = Instant::now();
+                watch::set(3);
                 let ran = (self.run)(&list);
                 let spent = ns(t);
                 self.budget.spend(spent);
@@ -811,7 +870,10 @@ impl Ios {
         let mut progs = Vec::new();
         for d in &job.draws {
             let key = ProgKey { vertex: d.vertex.clone(), fragment: d.fragment.clone(), colors: colors.clone() };
-            match self.compiler.programs(&key) {
+            watch::set(4);
+            let got = self.compiler.programs(&key);
+            watch::set(3);
+            match got {
                 Ok(p) => progs.push(p),
                 Err(e) => {
                     let e = tag("vendor-compile", e);
@@ -904,7 +966,17 @@ impl IosGpu for NoGpuSide {
 /// every pass and counts why ([`Refusals`]).
 pub fn install() {
     let table = if std::env::var("SMELT_HYBRID_TABLE").ok().as_deref() == Some("closed") { IosTable::default() } else { IosTable::open() };
-    let mut exec = SmeltOffload::ios(record_bridge(), table, Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), Box::new(NoGpuSide), Limits::default());
+    let gpu: Box<dyn IosGpu> = match std::env::var("SMELT_HYBRID_BASE").ok().filter(|s| !s.is_empty()) {
+        Some(dir) => match crate::iosgpu::IosBase::load_pm4(std::path::Path::new(&dir)) {
+            Ok(base) => Box::new(crate::iosgpu::IosExec::new(base, crate::iosgpu::NoKick)),
+            Err(e) => {
+                eprintln!("smelt-hybrid: SMELT_HYBRID_BASE={dir} failed ({e}); using NoGpuSide");
+                Box::new(NoGpuSide)
+            }
+        },
+        None => Box::new(NoGpuSide),
+    };
+    let mut exec = SmeltOffload::ios(record_bridge(), table, Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), gpu, Limits::default());
     let mode = offload::Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref());
     if mode != offload::Mode::Off {
         offload::set_present_seen(crate::chain_log::present);
@@ -922,6 +994,10 @@ pub fn install() {
         let _ = PRESENTER.set(Mutex::new(unbound_presenter(Arc::clone(&routing.route))));
         offload::set_present_route(present_hook);
         exec.routing = Some(routing);
+    }
+    if mode != offload::Mode::Off {
+        let every = exec.refusals.lock().unwrap_or_else(|p| p.into_inner()).every;
+        watchdog(Arc::clone(&exec.refusals), every.max(Duration::from_secs(1)));
     }
     offload::install(Box::new(exec));
 }
@@ -1051,6 +1127,16 @@ mod tests {
         let out = std::fs::read_to_string(dir.join("dump.out")).unwrap();
         assert!(out.contains("LoadAction\t2\t18\tc0 load") && !trigger.exists(), "{out}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_watchdog_names_a_stalled_stage() {
+        super::watch::set(4);
+        assert_eq!(super::watch::stalled(0).as_deref(), Some("smelt-hybrid: hook stalled 0 s in vendor-compile"));
+        assert_eq!(super::watch::stalled(3600), None);
+        super::watch::set(0);
+        assert_eq!(super::watch::stalled(0), None, "idle is never stalled");
+        assert!(super::watch::off_once(false).is_some() && super::watch::off_once(false).is_none());
     }
 
     #[test]
