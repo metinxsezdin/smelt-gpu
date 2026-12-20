@@ -198,7 +198,7 @@ struct Worker {
 }
 
 /// Scratch draws per key that may end in a retry refusal before it is cached (each is a vendor draw).
-pub const MAX_RETRIES: u32 = 3;
+pub const MAX_RETRIES: u32 = 1;
 /// A draw in flight this long is reported stalled in the refusals (and by the hybrid watchdog's stage).
 pub const STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -353,7 +353,7 @@ impl VendorDraw for PhoneDraw {
         match r {
             None => Err(format!("{RETRY}no live pipeline of these functions and colours")),
             Some(Err(e)) => Err(e),
-            Some(Ok(())) if !snaps.is_empty() => Ok(snaps.pop().unwrap()),
+            Some(Ok(())) if !snaps.is_empty() => Ok(snaps.remove(0)),
             Some(Ok(())) => Err(format!("{RETRY}0 3D kicks ({others} ignored)")),
         }
     }

@@ -234,6 +234,34 @@ mod gpu {
         }
     }
 
+    /// Wraps a `Kicker` so at most one GPU submit can happen in a session.
+    pub struct OneShotKicker<K: Kicker> {
+        inner: K,
+        used: std::sync::atomic::AtomicBool,
+    }
+    impl<K: Kicker> OneShotKicker<K> {
+        pub fn new(inner: K) -> Self {
+            OneShotKicker { inner, used: std::sync::atomic::AtomicBool::new(false) }
+        }
+    }
+    impl<K: Kicker> Kicker for OneShotKicker<K> {
+        fn kick(&mut self, snap: &Snapshot) -> Result<Kicked, Step> {
+            if self.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return Err(Step::Refuse("single-shot submit already ran".into()));
+            }
+            self.inner.kick(snap)
+        }
+        fn picture(&mut self, w: u32, h: u32) -> Result<Pixels, Step> {
+            self.inner.picture(w, h)
+        }
+        fn poison_keep(&self) {
+            self.inner.poison_keep();
+        }
+        fn hung(&self) -> bool {
+            self.inner.hung()
+        }
+    }
+
     /// The GPU side of hybrid's iOS path: a base and a kicker.
     pub struct IosExec<K: Kicker> {
         pub base: IosBase,
