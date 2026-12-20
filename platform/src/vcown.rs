@@ -434,9 +434,7 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         bg_src[1].wrapping_sub(state_block)];
     let dd_end = ranges.iter().filter(|r| r.why == "VDM w0-6 shared DOUT D").map(|r| r.end).max();
     if state_block <= sb || dd_end.map(|e| (e + 0xf) & !0xf) != Some(state_block) || rel != [0x90, 0xa0, 0xb0, 0xc0] {
-        return Err(format!("vendor: state block {state_block:#x} (+{:#x} in {sb:#x}, shared DOUT D end {dd_end:x?}), TA \
-            targets / background slots at state {rel:#x?}; the sixteen m2v dumps have state = DOUT D end \
-            rounded up to 0x10, +0x90/+0xa0/+0xb0/+0xc0", state_block - sb));
+        return Err(format!("vendor: state block {state_block:#x} (+{:#x} in {sb:#x}, dd_end {dd_end:x?}), rel={rel:x?}", state_block - sb));
     }
     // Every reached range must be copied (heaps, USC_LOW) or come in a taken buffer.
     if let Some(r) = ranges.iter().find(|r| !(copied(r.start)
