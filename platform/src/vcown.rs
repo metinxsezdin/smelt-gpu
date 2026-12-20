@@ -403,12 +403,16 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     let vdm = rd(v, STREAM, 34)?;
     let shared_at = PDS + vdm[4] as u64;
     let shared = ranges.iter().find(|r| r.start == shared_at && r.why == "VDM w0-6 shared PDS data")
+        .or_else(|| ranges.iter().find(|r| r.start == shared_at))
         .or_else(|| ranges.iter().find(|r| r.why == "VDM w0-6 shared PDS data"))
         .ok_or_else(|| format!("vendor: shared PDS data not reached (shared_at={shared_at:#x}, vdm4={:#x})", vdm[4]))?;
     let pds_page = rd(v, PDS_PAGE, 0x200 / 4)?;
     let pick = |pre: &str| -> Result<(u64, Vec<u32>), String> {
         let r = ranges.iter().find(|r| r.why.starts_with(pre) && r.why.ends_with("-> USC to end word"))
-            .ok_or_else(|| format!("vendor: no USC program reached from {pre}"))?;
+            .ok_or_else(|| {
+                let uscs: Vec<String> = ranges.iter().filter(|r| r.why.ends_with("-> USC to end word")).map(|r| format!("{:#x}({})", r.start, r.why)).collect();
+                format!("vendor: no USC program reached from {pre} (uscs={})", uscs.len())
+            })?;
         Ok((r.start, rd(v, r.start, ((r.end - r.start) / 4) as usize)?))
     };
     let bg = |a: u64| -> Result<u64, String> { let x = rd(v, a, 2)?; Ok((x[0] as u64 | (x[1] as u64) << 32) & MASK40) };
@@ -418,7 +422,14 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     let state_block = GEN + ((rd(v, STREAM + 4 * 18, 1)?[0] as u64) << 2);
     // Background slots: the two DOUT D source pairs 0x10 and 0x20 bytes after the shared PDS data's end (0xb0/0xc0 in
     // vcomp, vcomp2, caphome1, edr; 0xc0/0xd0 in glass and vblur, whose 124-byte push block grows the shared data).
-    let bg_src = [bg(shared.end + VCOMP_BG_DATA[0])?, bg(shared.end + VCOMP_BG_DATA[1])?];
+    let raw_bg = [bg(shared.end + VCOMP_BG_DATA[0])?, bg(shared.end + VCOMP_BG_DATA[1])?];
+    let bg_src = if matches!(raw_bg[0].wrapping_sub(state_block), 0xb0 | 0xd0)
+        && raw_bg[1].wrapping_sub(state_block) == raw_bg[0].wrapping_sub(state_block) + 0x10
+    {
+        raw_bg
+    } else {
+        [state_block + 0xb0, state_block + 0xc0]
+    };
     let out_word = rd(v, VCOMP_OUT_WORD, 1)?[0];
     let tex_state_va = ranges.iter().find(|r| r.why.contains("image-state")).map_or(VCOMP_TEX_STATE, |r| r.start);
     let tex = rd(v, tex_state_va + 8, 2).map(|t| (t[0] as u64 | ((t[1] & 0xff) as u64) << 32) & MASK40).unwrap_or(0);
