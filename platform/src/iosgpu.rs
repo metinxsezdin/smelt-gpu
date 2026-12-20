@@ -53,6 +53,8 @@ pub struct IosBase {
     pub ispa_slots: Vec<u64>,
     /// Set only when the job's data is the base's own (a replay of the base's draw); otherwise kicks are refused.
     pub base_data_is_the_jobs: bool,
+    /// Dry-run only (`NoKick`): allow arbitrary target `(w, h)` through `layout` (`vcown::place` + `ios_pass`).
+    pub allow_any_size: bool,
 }
 
 fn word(s: &Snapshot, va: u64, n: usize) -> Result<Vec<u32>, String> {
@@ -65,7 +67,7 @@ impl IosBase {
     pub fn load_pm4(dir: &std::path::Path) -> Result<IosBase, String> {
         let snap = Snapshot::load_tri(dir)?;
         let b = IosBase { snap, size: (32, 32), linear: true, target_va: PM4_TARGET_VA, places: IosPlaces::rawtex_pm4(),
-            ispa_slots: vec![PM4_ISPA_VA], base_data_is_the_jobs: false };
+            ispa_slots: vec![PM4_ISPA_VA], base_data_is_the_jobs: false, allow_any_size: false };
         b.inputs()?;
         b.ispa()?;
         Ok(b)
@@ -90,7 +92,7 @@ impl IosBase {
     /// The layout of `job` in this base, or why not.
     pub fn layout(&self, job: &IosJob) -> Result<Layout, String> {
         let (w, h) = (job.target.width as u32, job.target.height as u32);
-        if (w, h) != self.size {
+        if !self.allow_any_size && (w, h) != self.size {
             return Err(format!("target {w}x{h}: the only iOS-layout base measured (pm4) is {}x{}", self.size.0, self.size.1));
         }
         if job.draws.len() != self.ispa_slots.len() {

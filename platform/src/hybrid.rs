@@ -968,7 +968,10 @@ pub fn install() {
     let table = if std::env::var("SMELT_HYBRID_TABLE").ok().as_deref() == Some("closed") { IosTable::default() } else { IosTable::open() };
     let gpu: Box<dyn IosGpu> = match std::env::var("SMELT_HYBRID_BASE").ok().filter(|s| !s.is_empty()) {
         Some(dir) => match crate::iosgpu::IosBase::load_pm4(std::path::Path::new(&dir)) {
-            Ok(base) => Box::new(crate::iosgpu::IosExec::new(base, crate::iosgpu::NoKick)),
+            Ok(mut base) => {
+                base.allow_any_size = true;
+                Box::new(crate::iosgpu::IosExec::new(base, crate::iosgpu::NoKick))
+            }
             Err(e) => {
                 eprintln!("smelt-hybrid: SMELT_HYBRID_BASE={dir} failed ({e}); using NoGpuSide");
                 Box::new(NoGpuSide)
