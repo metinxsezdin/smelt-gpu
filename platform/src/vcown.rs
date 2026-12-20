@@ -61,7 +61,7 @@ const HEAPS: [u64; 4] = [0xe0_0024_6000, 0xda_0001_a000, 0xed_0000_0000, 0xeb_00
 /// m2v dumps) put a fragment USC program at 0xe000245680 in it; copied like the heaps.
 const USC_LOW: (u64, u64) = (0xe0_0023_b000, 0xb000);
 fn copied(a: u64) -> bool {
-    HEAPS.iter().any(|&h| h <= a && a < h + 0x20000) || (USC_LOW.0..USC_LOW.0 + USC_LOW.1).contains(&a)
+    HEAPS.iter().any(|&h| h <= a && a < h + 0x20_0000) || (USC_LOW.0..USC_LOW.0 + USC_LOW.1).contains(&a)
 }
 const PDS_PAGE: u64 = 0xda_0002_0000;
 /// Where the vendor's shared PDS data goes in the base's PDS data page (checked zero in the base).
