@@ -1,6 +1,32 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-18, 05:35)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-20, 05:08)
 
 Read this first. It assumes no knowledge of earlier conversations.
+
+## 1a. Latest State (2026-12-20, 05:08 — `main` at `5fa8207`)
+
+**Phone & ADB:**
+- Pixel 10 Pro on **USB `56111FDCH00BS1`** (Wi-Fi ADB `172.19.5.82:5555` unreliable/offline; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL=56111FDCH00BS1`).
+- **IMPORTANT — current phone state:** `shadow34` (`c16f69de…`, `SMELT_HYBRID=shadow`, `SMELT_HYBRID_BASE=/data/local/tmp/smelt-pm4`) is currently installed & running on the phone. Run `adb shell am force-stop dev.idroid.panel && sleep 2 && ANDROID_SERIAL=56111FDCH00BS1 sh $PVRSP/hybrid/shadow1/rollback.sh` whenever you want to return to stock `5eb6f4ad…`.
+- Staged base on phone: `/data/local/tmp/smelt-pm4/{tri.cmd, tri_va.bin}` (~1.26 MiB, `0666`).
+
+**Major breakthroughs completed (`main` `5fa8207`):**
+1. **First live iOS `shadow-planned` + `vcown::place()` reached (`shadow27..shadow34`, 0 crashes):**
+   - `A8Unorm` sampling enabled (`0b067e1`): `Target` refusals dropped to **0** across `shadow28..shadow34`.
+   - `IosExec<NoKick>` dry-run + `SMELT_HYBRID_BASE` (`d4a95c8`), `OneShotKicker<K>` + `MAX_RETRIES=1` (`749343a`), `vcown` live fallbacks (`18ab2b6`), `allow_any_size` for dry-run (`f4763ff`), `vcown::place` `vr[0] != 0` guard (`5fa8207`).
+   - **`vendor-compile` collapsed:** `227/277` (`shadow29`) → **`9/25` (`shadow34`)**.
+   - **`100 / 101` live iOS `780x1740` passes** now pass `bridge` → `plan_ios` → `vendorgrab::find` → `IosBase::layout` → **`vcown::place()` steps 0 & 1**!
+   - **Exact next 1-line blocker (`shadow34`):** `place: base pass data ends at +0xa4, vendor shared data at +0x3050` (`platform/src/vcown.rs:564`). Live iOS shared PDS data is already at `+0x3050` (outside `PDS_PAGE..PDS_PAGE+0x200`, no overlap with base pass data). Skipping the `SHARED_TO` move when `sh >= 0x200` will let all ~100 passes clear `vcown::place()` + `passes::ios_pass()` to `NoKick::kick()`.
+2. **Offline captures & field solver:**
+   - `capsvtex` (10 single-var sampler jobs, 18 s): `tex.py` now 138 records, 1503 one-var pairs, **0 noise / 0 unknown**.
+   - `alu_capture` (150 ALU shaders) + `alusv` (25 single-var ALU shaders, 13 s, `$PVRSP/alu/out_sv`), merged in `pvr/tools/solver/alu.py` (`f8cd8f5`): `fmul/32b` **0 unknown bits**, `fmulk/32b` `dst` decoded, `int/64b` `hi/lo/dst` decoded.
+   - `capds1` (4 depth/stencil jobs, 4/4 PASS, `$PVRSP/capds1/out`): exact 20-word diff identified.
+
+**Immediate next steps (in order):**
+1. **`platform/src/vcown.rs:564`:** Handle `sh >= 0x200` (no overlap with `PDS_PAGE + pass_end`) → build & run `shadow35` to verify `vcown::place()` + `passes::ios_pass()` end-to-end on ~100 live iOS passes (`NoKick`, zero GPU submits).
+2. **First controlled live GPU submit (needs explicit user yes):** Wire `OneShotKicker<ReplayKicker>` behind an opt-in env var in `hybrid::install` (`SMELT_HYBRID=shadow`, `Limits::default()` 5 ms / 20 ms fence guardrails) on a single matching pass.
+3. **Expand pass coverage:** `bridge-depth-stencil` (`23/89`, needs `RecCmd::DepthStencil` descriptor fields in hook).
+
+---
 
 **2026-12-17, 23:40: the work is back with Claude (Gemini stopped by the user). Gemini: do not resume unless the user asks.** Older steps and results: `HISTORY.md`.
 
