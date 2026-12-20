@@ -540,12 +540,14 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     let rec = (ta(0x18)? as u64 | (ta(0x1c)? as u64) << 32) & MASK40;
     let pr = rd(base, rec, 4)?;
     let vr = f.ta_record;
-    if vr[1] != pr[1] || vr[3] != pr[3] {
-        return Err(format!("place: TA record {rec:#x} {pr:08x?} and the vendor's {vr:08x?} differ outside w0/w2"));
-    }
-    let pt = [rd(base, GEN + ((pr[0] as u64) << 3), 8)?, rd(base, (pr[2] as u64 | ((pr[3] & 0xff) as u64) << 32) & MASK40, 4)?];
-    if pt != f.ta_targets {
-        return Err("place: the TA record targets of base and vendor hold different words".into());
+    if vr[0] != 0 {
+        if vr[1] != pr[1] || vr[3] != pr[3] {
+            return Err(format!("place: TA record {rec:#x} {pr:08x?} and the vendor's {vr:08x?} differ outside w0/w2"));
+        }
+        let pt = [rd(base, GEN + ((pr[0] as u64) << 3), 8)?, rd(base, (pr[2] as u64 | ((pr[3] & 0xff) as u64) << 32) & MASK40, 4)?];
+        if pt != f.ta_targets {
+            return Err("place: the TA record targets of base and vendor hold different words".into());
+        }
     }
     // 0. pages the draw ranges span that the base does not map (glass's second fragment program page 0xe00025d000):
     // mapped with the dump's words. A page the base maps only in part is refused.
