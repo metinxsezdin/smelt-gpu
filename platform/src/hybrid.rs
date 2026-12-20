@@ -783,6 +783,8 @@ pub struct IosLayout {
     pub ispa: Vec<(u64, u32)>,
     /// The target is linear.
     pub linear: bool,
+    /// Optional c0 reload info (reload USC program + target image state) for LoadOp::Load passes.
+    pub load: Option<passes::IosLoad>,
 }
 
 /// The GPU side of the iOS path.
@@ -900,17 +902,49 @@ impl Ios {
             programs: if p.placed.is_some() { vec![] } else { vec![(p.vertex.va, p.vertex.words.clone()), (p.fragment.va, p.fragment.words.clone())] },
         }).collect();
         let (w, h) = (job.target.width as u32, job.target.height as u32);
-        if job.target.load != 2 {
-            // passes::ios_pass_load / build_load need the reload program and c0's image state from the GPU side.
+        let load_op = |l: u64| match l {
+            0 => Ok(passes::LoadOp::DontCare),
+            1 => Ok(passes::LoadOp::Load),
+            2 => Ok(passes::LoadOp::Clear),
+            _ => Err(Step::Refuse(format!("ios_pass: unsupported loadAction {l}"))),
+        };
+        let c0_load = load_op(job.target.load)?;
+        if c0_load == passes::LoadOp::Load && lay.load.is_none() {
             return Err(Step::Refuse("ios_pass: c0 load needs IosLoad (reload program, target state) from the layout; not wired".into()));
         }
-        let blocks = if job.target.format == pvrexec::BGRA8_SRGB {
-            // c0 sRGB alone (capfmt81): clear words by passes::srgb_clear_words; only the zero clear reaches here.
-            let a = [passes::Attachment { format: passes::AttFormat::Bgra8Srgb, load: passes::LoadOp::Clear, store: true, memoryless: false,
-                clear: passes::srgb_clear_words([0.0; 4]).map_err(|e| Step::Refuse(format!("ios_pass: {e}")))? }];
-            passes::ios_pass_atts(w, h, lay.linear, None, &a, &draws, &lay.places, &lay.inputs, None)
-        } else {
+        let blocks = if c0_load == passes::LoadOp::Clear && job.more.is_empty() && job.target.format != pvrexec::BGRA8_SRGB {
             passes::ios_pass(w, h, lay.linear, None, clear, &draws, &lay.places, &lay.inputs)
+        } else {
+            let att_fmt = |f: u64| match f {
+                70 | 80 => Ok(passes::AttFormat::Bgra8),
+                pvrexec::BGRA8_SRGB => Ok(passes::AttFormat::Bgra8Srgb),
+                115 => Ok(passes::AttFormat::Rgba16f),
+                55 => Ok(passes::AttFormat::R32f),
+                _ => Err(Step::Refuse(format!("ios_pass: unsupported attachment format {f}"))),
+            };
+            let mut atts = Vec::with_capacity(1 + job.more.len());
+            let c0_clear = if job.target.format == pvrexec::BGRA8_SRGB {
+                passes::srgb_clear_words([0.0; 4]).map_err(|e| Step::Refuse(format!("ios_pass: {e}")))?
+            } else {
+                [clear, 0]
+            };
+            atts.push(passes::Attachment {
+                format: att_fmt(job.target.format)?,
+                load: c0_load,
+                store: job.target.store != 0,
+                memoryless: false,
+                clear: c0_clear,
+            });
+            for m in &job.more {
+                atts.push(passes::Attachment {
+                    format: att_fmt(m.format)?,
+                    load: load_op(m.load)?,
+                    store: m.store != 0,
+                    memoryless: m.store == 0,
+                    clear: [0; 2],
+                });
+            }
+            passes::ios_pass_atts(w, h, lay.linear, None, &atts, &draws, &lay.places, &lay.inputs, lay.load.as_ref())
         }.map_err(|e| Step::Refuse(format!("ios_pass: {e}")))?;
         Ok(Planned { job, blocks })
     }
@@ -966,11 +1000,28 @@ impl IosGpu for NoGpuSide {
 /// every pass and counts why ([`Refusals`]).
 pub fn install() {
     let table = if std::env::var("SMELT_HYBRID_TABLE").ok().as_deref() == Some("closed") { IosTable::default() } else { IosTable::open() };
+    let mode = offload::Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref());
+    let kick_on = mode == offload::Mode::Shadow && std::env::var("SMELT_HYBRID_KICK").ok().as_deref() == Some("1");
     let gpu: Box<dyn IosGpu> = match std::env::var("SMELT_HYBRID_BASE").ok().filter(|s| !s.is_empty()) {
         Some(dir) => match crate::iosgpu::IosBase::load_pm4(std::path::Path::new(&dir)) {
             Ok(mut base) => {
-                base.allow_any_size = true;
-                Box::new(crate::iosgpu::IosExec::new(base, crate::iosgpu::NoKick))
+                if kick_on {
+                    match crate::iosgpu::ReplayKicker::for_pm4(std::path::Path::new(&dir), &base) {
+                        Ok(rk) => {
+                            let mut exec = crate::iosgpu::IosExec::new(base, crate::iosgpu::OneShotKicker::new(rk));
+                            exec.allow_vendor_data = true;
+                            Box::new(exec)
+                        }
+                        Err(e) => {
+                            eprintln!("smelt-hybrid: SMELT_HYBRID_KICK=1 init failed ({e}); falling back to NoKick");
+                            base.allow_any_size = true;
+                            Box::new(crate::iosgpu::IosExec::new(base, crate::iosgpu::NoKick))
+                        }
+                    }
+                } else {
+                    base.allow_any_size = true;
+                    Box::new(crate::iosgpu::IosExec::new(base, crate::iosgpu::NoKick))
+                }
             }
             Err(e) => {
                 eprintln!("smelt-hybrid: SMELT_HYBRID_BASE={dir} failed ({e}); using NoGpuSide");
@@ -980,7 +1031,6 @@ pub fn install() {
         None => Box::new(NoGpuSide),
     };
     let mut exec = SmeltOffload::ios(record_bridge(), table, Box::new(crate::vendorgrab::GrabCompiler::new(crate::vendorgrab::phone_draw())), gpu, Limits::default());
-    let mode = offload::Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref());
     if mode != offload::Mode::Off {
         offload::set_present_seen(crate::chain_log::present);
     }

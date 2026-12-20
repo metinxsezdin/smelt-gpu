@@ -22,7 +22,7 @@
 //! target wrapped from host memory, fences, hang = poison and keep), synchronous, so its fence is already decided
 //! when `Sync` waits; tests use fakes.
 
-use smelt_cmd::passes::{IosBlock, IosInputs, IosPlaces};
+use smelt_cmd::passes::{IosBlock, IosInputs, IosLoad, IosPlaces, RELOAD_PROG_WORDS};
 use smelt_cmd::snap::Snapshot;
 
 use crate::pvrexec::IosJob;
@@ -32,13 +32,14 @@ pub const PM4_ISPA_VA: u64 = 0x80_0039_7128;
 /// pm4's target (pm4.sh `--guest 0x8000370000`, dry.txt "prepared buffer at 0x8000370000"), BGRA8 32x32 linear.
 pub const PM4_TARGET_VA: u64 = 0x80_0037_0000;
 
-/// What the GPU side needs from a job: places, inputs, one ISPA slot per draw, linear target.
+/// What the GPU side needs from a job: places, inputs, one ISPA slot per draw, linear target, optional reload info.
 #[derive(Clone, Debug)]
 pub struct Layout {
     pub places: IosPlaces,
     pub inputs: IosInputs,
     pub ispa: Vec<(u64, u32)>,
     pub linear: bool,
+    pub load: Option<IosLoad>,
 }
 
 /// A base job: the snapshot our blocks are written over, its size and draw slots.
@@ -55,6 +56,8 @@ pub struct IosBase {
     pub base_data_is_the_jobs: bool,
     /// Dry-run only (`NoKick`): allow arbitrary target `(w, h)` through `layout` (`vcown::place` + `ios_pass`).
     pub allow_any_size: bool,
+    /// Optional vendor reload USC program (for c0 LoadOp::Load passes when `places.target_state` is also set).
+    pub reload_prog: Option<[u32; RELOAD_PROG_WORDS]>,
 }
 
 fn word(s: &Snapshot, va: u64, n: usize) -> Result<Vec<u32>, String> {
@@ -67,7 +70,7 @@ impl IosBase {
     pub fn load_pm4(dir: &std::path::Path) -> Result<IosBase, String> {
         let snap = Snapshot::load_tri(dir)?;
         let b = IosBase { snap, size: (32, 32), linear: true, target_va: PM4_TARGET_VA, places: IosPlaces::rawtex_pm4(),
-            ispa_slots: vec![PM4_ISPA_VA], base_data_is_the_jobs: false, allow_any_size: false };
+            ispa_slots: vec![PM4_ISPA_VA], base_data_is_the_jobs: false, allow_any_size: false, reload_prog: None };
         b.inputs()?;
         b.ispa()?;
         Ok(b)
@@ -98,7 +101,14 @@ impl IosBase {
         if job.draws.len() != self.ispa_slots.len() {
             return Err(format!("{} draws: the base has {} draw-state slot(s)", job.draws.len(), self.ispa_slots.len()));
         }
-        Ok(Layout { places: self.places, inputs: self.inputs()?, ispa: self.ispa()?, linear: self.linear })
+        let load = match (self.reload_prog, self.places.target_state) {
+            (Some(reload), Some(target_state_va)) => {
+                let state: [u32; 8] = word(&self.snap, target_state_va, 8)?.try_into().unwrap();
+                Some(IosLoad { reload, target_state_va, state })
+            }
+            _ => None,
+        };
+        Ok(Layout { places: self.places, inputs: self.inputs()?, ispa: self.ispa()?, linear: self.linear, load })
     }
 
     /// The base with `blocks` written in: every block must lie inside a buffer of the base and Compiler blocks may
@@ -194,6 +204,43 @@ mod gpu {
             }
             Ok(ReplayKicker { exec, desc, replay })
         }
+
+        /// Builds a `ReplayKicker` for pm4's proven 32x32 linear BGRA8 target (`SMELT_HYBRID_KICK=1` in Shadow mode).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        pub fn for_pm4(dir: &std::path::Path, base: &IosBase) -> Result<ReplayKicker, String> {
+            use smelt_cmd::desc::{Format, Target, Tiling};
+            unsafe extern "C" {
+                fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+                fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+            }
+            const PROT_RW: i32 = 1 | 2;
+            const MAP_SHARED_ANON: i32 = 0x01 | 0x20;
+            let mut desc = Desc::new(Target { width: base.size.0, height: base.size.1, tiling: Tiling::Linear, format: Format::Bgra8 });
+            desc.layout.image = base.target_va;
+            let len = (desc.layout.image_size as usize).max(4096);
+            let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_RW, MAP_SHARED_ANON, -1, 0) };
+            if ptr == !0usize as *mut std::ffi::c_void {
+                return Err(format!("mmap({len}) failed: {}", std::io::Error::last_os_error()));
+            }
+            let addr = ptr as usize;
+            let region = unsafe {
+                crate::pvrexec::HostRegion::new(ptr as *mut u8, len, Some(Box::new(move || {
+                    let _ = munmap(addr as *mut std::ffi::c_void, len);
+                })))
+            };
+            let transport = Box::new(|| {
+                smelt_kmd::transport::Ioctl::open()
+                    .map(|t| Box::new(t) as Box<dyn smelt_kmd::Transport>)
+                    .map_err(|e| format!("Ioctl::open: {e:?}"))
+            });
+            let exec = Arc::new(PvrExecutor::new(transport, dir.to_path_buf(), crate::pvrexec::KnownShaders::default(), region));
+            ReplayKicker::new(exec, desc, Replay::default(), base)
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        pub fn for_pm4(_dir: &std::path::Path, _base: &IosBase) -> Result<ReplayKicker, String> {
+            Err("ReplayKicker::for_pm4 requires Linux/Android".into())
+        }
     }
 
     impl Kicker for ReplayKicker {
@@ -271,11 +318,13 @@ mod gpu {
         ran: bool,
         /// The base with the vendor draw placed (from `layout`), and whether the job's data is the vendor job's.
         placed: Option<(crate::vcown::Placed, bool)>,
+        /// Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
+        pub allow_vendor_data: bool,
     }
 
     impl<K: Kicker> IosExec<K> {
         pub fn new(base: IosBase, kicker: K) -> Self {
-            IosExec { base, kicker, ran: false, placed: None }
+            IosExec { base, kicker, ran: false, placed: None, allow_vendor_data: false }
         }
     }
 
@@ -288,7 +337,7 @@ mod gpu {
             let mut l = self.base.layout(job).map_err(Step::Refuse)?;
             let found: Vec<_> = progs.iter().filter_map(|p| p.placed.as_ref().map(|f| (f, p.data_is_the_jobs))).collect();
             if found.is_empty() {
-                return Ok(IosLayout { places: l.places, inputs: l.inputs, ispa: l.ispa, linear: l.linear });
+                return Ok(IosLayout { places: l.places, inputs: l.inputs, ispa: l.ispa, linear: l.linear, load: l.load });
             }
             if found.len() != 1 || progs.len() != 1 || l.ispa.len() != 1 {
                 return Err(Step::Refuse(format!("vendor draw: {} draws with {} placed vendor draws; vcown v2 placed one", progs.len(), found.len())));
@@ -301,11 +350,13 @@ mod gpu {
             let w = p.snap.find(p.ispa_va, 1).map(|(i, at)| p.snap.bufs[i].words[at]).ok_or_else(|| Step::Refuse("vendor ISPA slot not mapped".into()))?;
             l.ispa = vec![(p.ispa_va, w & !(1 << 25))];
             self.placed = Some((p, own));
-            Ok(IosLayout { places: l.places, inputs: l.inputs, ispa: l.ispa, linear: l.linear })
+            Ok(IosLayout { places: l.places, inputs: l.inputs, ispa: l.ispa, linear: l.linear, load: l.load })
         }
         fn kick(&mut self, job: &IosJob, blocks: &[IosBlock]) -> Result<Kicked, Step> {
             self.ran = false;
             let snap = match &self.placed {
+                // Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
+                Some((p, false)) if self.allow_vendor_data => assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0,
                 // vcown v2 proved the vendor job's own draw data only; a guest's buffers/textures are not placed
                 Some((_, false)) => return Err(Step::Refuse("vendor draw placed, but the job's data (vertex/index buffers, \
                     textures) is not placed: v2 drew the vendor job's own data; writing the guest's there is not measured".into())),
