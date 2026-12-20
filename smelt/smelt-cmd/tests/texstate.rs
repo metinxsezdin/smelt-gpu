@@ -66,3 +66,29 @@ fn sampler_refusals_named() {
     }
     assert!(sampler(&Sampler { u: 3, v: 3, w: 3, ..b }).is_ok());
 }
+
+#[test]
+fn a8_captured_words_and_refusals() {
+    assert_eq!(Format::by_name("a8").unwrap(), Format::A8);
+    // cap6 f03_a8 (4x4 optimal) and capst a_a8_lin (16x16 linear, pitch 16): exact captured words.
+    assert_eq!(sampled_image(4, 4, 0x80_0037_1000, Format::A8, "rgba", None).unwrap(),
+               [0x1800_5b41, 0x0000_0c00, 0x0037_1000, 0x4000_0080, 0x0000_0100, 0, 0, 0]);
+    assert_eq!(sampled_image(16, 16, 0x80_0037_0000, Format::A8, "rgba", Some(16)).unwrap(),
+               [0x7800_5b44, 0x0000_3c00, 0x0037_0000, 0x4003_c080, 0x0000_0100, 0, 0, 0]);
+    assert_eq!(sampled_image(16, 16, 0x80_0037_0000, Format::A8, "rgba", Some(16)).unwrap(),
+               sampled_image(16, 16, 0x80_0037_0000, Format::R8, "000r", Some(16)).unwrap());
+    // capa8 sizes (16x16, 64x32, 333x179): linear w0 (layout 4 vs opt 1), w1, w4-w6 match all 6 capa8 captures.
+    for (w, h, w0_opt, w1) in [(16, 16, 0x7800_5b41, 0x0000_3c00), (64, 32, 0xf800_5b41, 0x0000_7c01),
+                               (333, 179, 0x6000_5b41, 0x0002_c80a)] {
+        let lin = sampled_image(w, h, 0x80_0037_0000, Format::A8, "rgba", Some(w)).unwrap();
+        assert_eq!((lin[0] & !7 | 1, lin[1], lin[4], lin[5], lin[6]), (w0_opt, w1, 0x100, 0, 0));
+        // Optimal >= 8x8 is FBC-compressed (ec1[0] low bits 1 vs 2 unmeasured) -> refused by name.
+        assert!(sampled_image(w, h, 0x80_0037_0000, Format::A8, "rgba", None).is_err());
+        assert!(optimal_fbc_image(w, h, 0x80_0037_0000, Format::A8, "rgba").unwrap_err().contains("A8"));
+    }
+    // capa8 samplers: nearest (0) and linear (mag=1, min=1 -> 0x500).
+    let near = Sampler { aniso: 1, border: 4, ..Default::default() };
+    let lin = Sampler { mag: 1, min: 1, ..near };
+    assert_eq!(sampler(&near).unwrap(), [0xfff, 0x000, 2, 0]);
+    assert_eq!(sampler(&lin).unwrap(), [0xfff, 0x500, 2, 0]);
+}

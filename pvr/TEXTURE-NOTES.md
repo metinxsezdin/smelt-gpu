@@ -787,3 +787,14 @@ See DRAWS-NOTES "capmix3 decode": descriptors decoded (`texstate::optimal_fbc_im
   capture (they differ only at one side 8, other >= 32, e.g. 32x8: not captured) -> code uses min > 8 and REFUSES those shapes.
 - `upload::upload` FBC: BGRA8 power-of-two 8..=64 minus {one side 8, other >= 32}; RGBA16F 16x16, 32x16. Test
   tests/upload.rs `capfbc2_upload_words` (all words incl. FBCDC entry 1, 8 captures).
+
+## 2026-12-18 capa8: A8Unorm sampling (offline, 6 va, 3 PASS + 3 NOCHECK)
+- 6 optimal A8 (`VK_FORMAT_R8_UNORM` + swizzle `000r`) captures at 16x16, 64x32, 333x179 x {nearest, linear} (`gencapa8.py`).
+- Compared with `cap6` (`f02_r8`, `f03_a8`), `capst` (`a_a8_lin`, `a_a8_opt`), and `captw`: A8 uses the same hardware format
+  code (`0x00`) and word 4 (`0x100`) as R8; only the swizzle field at +0 bits 3-14 changes from `[R,0,0,1]` (`0x0b60`) to
+  `[0,0,0,R]` (`0x5b40`). All 6 image entries match `texstate.py check6` (36/36 built words) and samplers match 24/24
+  (nearest `0x0`, linear `0x500`).
+- Optimal >= 8x8 A8 is FBC-compressed (`+8=0x10000000`, `+0xc=0x40002000`, `+0x1c=0x20000`; FBCDC entry 1 word 1 `0x0a000000`
+  in all 7 A8 optimal runs, word 0 low bits `1` at 16x16/64x32 and `2` at 333x179 — 2 values only, not decoded).
+- `smelt_cmd::texstate::Format::A8` added (`code=0x00`, channel map `[5,5,5,0]`, `w4=0x100`, `bpp=1`); optimal >= 8x8 A8
+  remains refused by name (`tests/texstate.rs` `a8_captured_words_and_refusals`).

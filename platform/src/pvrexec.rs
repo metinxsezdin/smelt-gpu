@@ -1186,10 +1186,5 @@ pub fn ios_buildable(job: &IosJob) -> Result<(), ExecError> {
         return Err(ExecError::Target(format!("c0 load action {} with {} more attachments (measured: clear, load; DontCare alone stored)",
             job.target.load, job.more.len())));
     }
-    for (i, d) in job.draws.iter().enumerate() {
-        if let Some(t) = d.fragment_textures.iter().find(|t| t.1 == 1) {
-            return Err(ExecError::Target(format!("draw {i}: fragment texture {} is A8Unorm {}x{} (A8 sampling is being measured)", t.0, t.2, t.3)));
-        }
-    }
     Ok(())
 }

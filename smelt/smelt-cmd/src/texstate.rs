@@ -4,13 +4,13 @@
 
 /// Image formats with a captured hardware code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format { Rgba8, Bgra8, R8, Rg8, Rgba16f, R32f, Astc4x4 }
+pub enum Format { Rgba8, Bgra8, R8, A8, Rg8, Rgba16f, R32f, Astc4x4 }
 
 impl Format {
     /// Look a format up by name; uncaptured names are refused with the name in the error.
     pub fn by_name(n: &str) -> Result<Format, String> {
         Ok(match n {
-            "rgba8" => Format::Rgba8, "bgra8" => Format::Bgra8, "r8" => Format::R8, "rg8" => Format::Rg8,
+            "rgba8" => Format::Rgba8, "bgra8" => Format::Bgra8, "r8" => Format::R8, "a8" => Format::A8, "rg8" => Format::Rg8,
             "rgba16f" => Format::Rgba16f, "r32f" => Format::R32f, "astc" | "astc4x4" => Format::Astc4x4,
             _ => return Err(format!("texture format {n} not captured")),
         })
@@ -21,6 +21,9 @@ impl Format {
             Format::Rgba8 => (0x0c, [0, 1, 2, 3], 0, 0),
             Format::Bgra8 => (0x0c, [2, 1, 0, 3], 0x100, 0),
             Format::R8 => (0x00, [0, 5, 5, 4], 0x100, 0),
+            // cap6 f03_a8 (4x4 opt), capst a_a8_lin/opt (16x16), capa8 (16x16, 64x32, 333x179 opt x near/lin):
+            // hardware format code 0x00 and word 4 0x100 as R8, channel map [0, 0, 0, R] (swizzle 0x5b40 -> bits 3-14).
+            Format::A8 => (0x00, [5, 5, 5, 0], 0x100, 0),
             // capst a_rg8_lin / a_rg8_opt (2026-12-18): format field (bits 15+) 7: bit 15 set, so the field starts at bit 15, not 16 (earlier codes all even); R,G,0,1, +0x10 = 0x200 (both entries agree)
             Format::Rg8 => (0x07, [0, 1, 5, 4], 0x200, 0),
             Format::Rgba16f => (0x1c, [0, 1, 2, 3], 0, 0),
@@ -30,7 +33,7 @@ impl Format {
     }
     /// Bytes per texel of the uncompressed formats.
     pub fn bpp(self) -> Option<u32> {
-        match self { Format::Rgba8 | Format::Bgra8 | Format::R32f => Some(4), Format::R8 => Some(1), Format::Rg8 => Some(2),
+        match self { Format::Rgba8 | Format::Bgra8 | Format::R32f => Some(4), Format::R8 | Format::A8 => Some(1), Format::Rg8 => Some(2),
                      Format::Rgba16f => Some(8), Format::Astc4x4 => None }
     }
 }
