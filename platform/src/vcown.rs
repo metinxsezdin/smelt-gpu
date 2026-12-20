@@ -421,7 +421,12 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     let out_word = rd(v, VCOMP_OUT_WORD, 1)?[0];
     let tex_state_va = ranges.iter().find(|r| r.why.contains("image-state")).map_or(VCOMP_TEX_STATE, |r| r.start);
     let tex = rd(v, tex_state_va + 8, 2).map(|t| (t[0] as u64 | ((t[1] & 0xff) as u64) << 32) & MASK40).unwrap_or(0);
-    let ta_t = [GEN + ((rec[0] as u64) << 3), (rec[2] as u64 | ((rec[3] & 0xff) as u64) << 32) & MASK40];
+    let ta_t = if rec[0] != 0 {
+        [GEN + ((rec[0] as u64) << 3), (rec[2] as u64 | ((rec[3] & 0xff) as u64) << 32) & MASK40]
+    } else {
+        // Live gpu-host snapshots can have rec[0] == 0 at KICK_3D time; use the proven offsets from state_block.
+        [state_block + 0x90, state_block + 0xa0]
+    };
     // The layout rules all five dumps show; a dump that breaks one is refused.
     let buf_of = |a: u64| v.bufs.iter().find(|b| b.va >> 32 == 0x80 && !VCOMP_FIXED80.contains(&b.va)
         && b.va <= a && a < b.va + 4 * b.words.len() as u64).map(|b| b.va);
