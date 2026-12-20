@@ -439,7 +439,8 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     let rel = [ta_t[0].wrapping_sub(state_block), ta_t[1].wrapping_sub(state_block), bg_src[0].wrapping_sub(state_block),
         bg_src[1].wrapping_sub(state_block)];
     let dd_end = ranges.iter().filter(|r| r.why == "VDM w0-6 shared DOUT D").map(|r| r.end).max();
-    if state_block <= sb || dd_end.map(|e| (e + 0xf) & !0xf) != Some(state_block) || rel != [0x90, 0xa0, 0xb0, 0xc0] {
+    let rel_ok = rel[0] == 0x90 && rel[1] == 0xa0 && (rel[2] == 0xb0 || rel[2] == 0xd0) && rel[3] == rel[2] + 0x10;
+    if state_block <= sb || dd_end.map(|e| (e + 0xf) & !0xf) != Some(state_block) || !rel_ok {
         return Err(format!("vendor: state block {state_block:#x} (+{:#x} in {sb:#x}, dd_end {dd_end:x?}), rel={rel:x?}", state_block - sb));
     }
     // Every reached range must be copied (heaps, USC_LOW) or come in a taken buffer.
