@@ -125,7 +125,17 @@ mod draw {
                 if size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30 {
                     return Err(input(format!("tri_va.bin record {k}")).into());
                 }
-                let g = bufs.add(mem.alloc(Place::At(b.va), size, b.flags, SUB)?);
+                let g = match mem.alloc(Place::At(b.va), size, b.flags, SUB) {
+                    Ok(m) => bufs.add(m),
+                    Err(e) if b.flags != 0x8000_0033 => {
+                        eprintln!("smelt-hybrid: alloc buf[{k}] va={:#x} size={:#x} flags={:#x} failed ({e}); retrying with 0x80000033", b.va, size, b.flags);
+                        bufs.add(mem.alloc(Place::At(b.va), size, 0x8000_0033, SUB)?)
+                    }
+                    Err(e) => {
+                        eprintln!("smelt-hybrid: alloc buf[{k}] va={:#x} size={:#x} flags={:#x} failed ({e})", b.va, size, b.flags);
+                        return Err(e.into());
+                    }
+                };
                 let last = b.words[b.words.len() - 1];
                 if !g.write_bytes(0, &bytes(&b.words)) || g.read(b.words.len() - 1) != Some(last) {
                     return Err(input(format!("readback of prepared buffer {k}")).into());
@@ -691,7 +701,12 @@ impl PvrExecutor {
         let imports: Vec<(u64, *mut u8, u64)> = textures.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
         let t = (self.transport)().map_err(ExecError::Kmd)?;
         let dev = Device::connect(t).map_err(|e| ExecError::Kmd(e.to_string()))?;
-        let extra = draw::job::Extra { hidden: Some(&r.hidden), ta: Some(&r.ta), tex_state: &r.tex_state, imports: &imports };
+        let extra = draw::job::Extra {
+            hidden: (!r.hidden.is_empty()).then_some(r.hidden.as_slice()),
+            ta: (!r.ta.is_empty()).then_some(r.ta.as_slice()),
+            tex_state: &r.tex_state,
+            imports: &imports,
+        };
         // SAFETY: the regions' contract (HostRegion::new); on a hang or poison they are kept for good below.
         let res = unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &extra, &mut |_| {}) };
         let keep = |st: &mut State| {
