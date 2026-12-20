@@ -572,26 +572,32 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
             }
         }
         // 2. PDS data page: vertex/fragment data below the shared data, shared data moved to SHARED_TO.
+        // When `sh >= 0x200` (live iOS), shared PDS data is already outside the base pass data window
+        // (`PDS_PAGE..PDS_PAGE+0x200`), so no move or VDM w4 rewrite is needed.
         let (sh, n) = f.shared;
-        let pass_end = bg_data.checked_sub(PDS_PAGE).filter(|&o| o < 0x200).ok_or("place: background data not in the PDS data page")? + 0x24;
-        if pass_end > SHARED_TO || sh > pass_end.min(SHARED_TO) {
-            return Err(format!("place: base pass data ends at +{pass_end:#x}, vendor shared data at +{sh:#x}"));
+        if sh < 0x200 {
+            let pass_end = bg_data.checked_sub(PDS_PAGE).filter(|&o| o < 0x200).ok_or("place: background data not in the PDS data page")? + 0x24;
+            if pass_end > SHARED_TO || sh > pass_end.min(SHARED_TO) {
+                return Err(format!("place: base pass data ends at +{pass_end:#x}, vendor shared data at +{sh:#x}"));
+            }
+            let free = rd(p.s, PDS_PAGE + pass_end, ((0x200 - pass_end) / 4) as usize)?;
+            if free.iter().any(|&x| x != 0) || SHARED_TO + 4 * n as u64 > 0x200 {
+                return Err("place: the base PDS data page is not free after its pass data".into());
+            }
+            for o in (0..sh).step_by(4) {
+                p.put(PDS_PAGE + o, f.pds_page[(o / 4) as usize], "vendor vertex/fragment PDS data")?;
+            }
+            for k in 0..n {
+                p.put(PDS_PAGE + SHARED_TO + 4 * k as u64, f.pds_page[(sh / 4) as usize + k], "vendor shared PDS data moved")?;
+            }
         }
-        let free = rd(p.s, PDS_PAGE + pass_end, ((0x200 - pass_end) / 4) as usize)?;
-        if free.iter().any(|&x| x != 0) || SHARED_TO + 4 * n as u64 > 0x200 {
-            return Err("place: the base PDS data page is not free after its pass data".into());
-        }
-        for o in (0..sh).step_by(4) {
-            p.put(PDS_PAGE + o, f.pds_page[(o / 4) as usize], "vendor vertex/fragment PDS data")?;
-        }
-        for k in 0..n {
-            p.put(PDS_PAGE + SHARED_TO + 4 * k as u64, f.pds_page[(sh / 4) as usize + k], "vendor shared PDS data moved")?;
-        }
-        // 3. VDM stream, w4 = the moved shared data.
+        // 3. VDM stream, w4 = the moved shared data (only when moved).
         for (k, &x) in f.vdm.iter().enumerate() {
             p.put(STREAM + 4 * k as u64, x, "vendor VDM stream")?;
         }
-        p.put(STREAM + 16, ((PDS_PAGE - PDS) + SHARED_TO) as u32, "VDM w4 shared PDS data offset (moved)")?;
+        if sh < 0x200 {
+            p.put(STREAM + 16, ((PDS_PAGE - PDS) + SHARED_TO) as u32, "VDM w4 shared PDS data offset (moved)")?;
+        }
     }
     // 4. buffers: base buffers under a vendor buffer dropped; vendor buffers cut at the SPM / image-state size.
     let mut add = Vec::new();
