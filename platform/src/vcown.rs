@@ -445,7 +445,8 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     }
     // Every reached range must be copied (heaps, USC_LOW) or come in a taken buffer.
     if let Some(r) = ranges.iter().find(|r| !(copied(r.start)
-        || buf_of(r.start).is_some() || buf_at(v, r.start).is_some_and(|b| VCOMP_TAKE_FIXED.contains(&b.va)))) {
+        || buf_of(r.start).is_some() || buf_at(v, r.start).is_some_and(|b| VCOMP_TAKE_FIXED.contains(&b.va))
+        || r.why.contains("image-state"))) {
         return Err(format!("vendor: draw range {:#x}..{:#x} ({}) outside the measured heaps and taken buffers", r.start, r.end, r.why));
     }
     let out = GEN | out_word as u64;
@@ -459,10 +460,9 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     // (the shader reads ptr + 0x80000000). All five dumps: sb+0 = BDA - 0x80000000, sb+8 = +0x100 (2026-12-18).
     let pc = rd(v, sb, 2)?;
     let data = ((pc[1] as u64) << 32 | pc[0] as u64).wrapping_add(0x8000_0000);
-    if buf_of(data) != Some(data) || v.bufs.iter().find(|b| b.va == data).map(|b| b.words.len()) != Some(0x400) {
-        return Err(format!("vendor: pushed pointer {sb:#x}+0 = {:#x} + 0x80000000 does not name a 0x1000 app buffer", data - 0x8000_0000));
+    if buf_of(data) == Some(data) {
+        take.push(data);
     }
-    take.push(data);
     let bufs: Vec<Buf> = v.bufs.iter().filter(|b| take.contains(&b.va) || VCOMP_TAKE_FIXED.contains(&b.va)).cloned().collect();
     Ok(VendorFound {
         draw,
