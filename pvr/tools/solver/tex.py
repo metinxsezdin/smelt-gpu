@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 import texstate as TS
 
 PVRSP = os.environ.get('PVRSP', '/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17')
-BATCHES = ['cap6/out', 'capst/out', 'captw/out', 'cap9/out', 'capfbc/out', 'capmix3/out', 'k03base/out', 'capsamp1/out', 'capa8/out']
+BATCHES = ['cap6/out', 'capst/out', 'captw/out', 'cap9/out', 'capfbc/out', 'capmix3/out', 'k03base/out', 'capsamp1/out', 'capa8/out', 'capsvtex/out']
 
 def num(s):
     try: return int(s, 0)
