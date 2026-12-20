@@ -403,7 +403,8 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     let vdm = rd(v, STREAM, 34)?;
     let shared_at = PDS + vdm[4] as u64;
     let shared = ranges.iter().find(|r| r.start == shared_at && r.why == "VDM w0-6 shared PDS data")
-        .ok_or("vendor: shared PDS data not reached")?;
+        .or_else(|| ranges.iter().find(|r| r.why == "VDM w0-6 shared PDS data"))
+        .ok_or_else(|| format!("vendor: shared PDS data not reached (shared_at={shared_at:#x}, vdm4={:#x})", vdm[4]))?;
     let pds_page = rd(v, PDS_PAGE, 0x200 / 4)?;
     let pick = |pre: &str| -> Result<(u64, Vec<u32>), String> {
         let r = ranges.iter().find(|r| r.why.starts_with(pre) && r.why.ends_with("-> USC to end word"))
