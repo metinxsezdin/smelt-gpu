@@ -448,12 +448,10 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         return Err(format!("vendor: draw range {:#x}..{:#x} ({}) outside the measured heaps and taken buffers", r.start, r.end, r.why));
     }
     let out = GEN | out_word as u64;
-    if v.bufs.iter().find(|b| b.va == out).map(|b| b.words.len()) != Some(0x8000) {
-        return Err(format!("vendor: {VCOMP_OUT_WORD:#x} = {out_word:#x} does not name a 0x20000 vertex-output buffer"));
-    }
-    // Taken: every app 0x80 buffer a draw range lies in, the state and vertex-output buffers, the texture page (if
+    let has_out = v.bufs.iter().any(|b| b.va == out);
+    // Taken: every app 0x80 buffer a draw range lies in, the state and vertex-output buffers (when present), the texture page (if
     // dumped: vcomp's was not, vcomp2's were), and the fixed-VA image/texture state.
-    let mut take: Vec<u64> = ranges.iter().filter_map(|r| buf_of(r.start)).chain([sb, out]).collect();
+    let mut take: Vec<u64> = ranges.iter().filter_map(|r| buf_of(r.start)).chain(std::iter::once(sb)).chain(has_out.then_some(out)).collect();
     take.extend(buf_of(tex).filter(|&t| t == tex));
     // The device-address buffer (vcomp 0x800037a000): the state buffer (state block - 0x150) starts with the pushed
     // constants (the shared PDS program's DMA source), and its first u64 is the pushed matrix pointer, which captrim2v pushes as the buffer device address minus 0x80000000
