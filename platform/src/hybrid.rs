@@ -1006,6 +1006,10 @@ pub fn install() {
         Some(dir) => match crate::iosgpu::IosBase::load_pm4(std::path::Path::new(&dir)) {
             Ok(mut base) => {
                 if kick_on {
+                    let (kw, kh) = std::env::var("SMELT_HYBRID_KICK_SIZE").ok()
+                        .and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+                        .unwrap_or((780, 1740));
+                    base.size = (kw, kh);
                     match crate::iosgpu::ReplayKicker::for_pm4(std::path::Path::new(&dir), &base) {
                         Ok(rk) => {
                             let mut exec = crate::iosgpu::IosExec::new(base, crate::iosgpu::OneShotKicker::new(rk));

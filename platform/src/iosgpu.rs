@@ -66,11 +66,25 @@ fn word(s: &Snapshot, va: u64, n: usize) -> Result<Vec<u32>, String> {
 }
 
 impl IosBase {
-    /// The pm4 rawtex input in `dir` (tri.cmd + tri_va.bin).
+    /// The pm4 rawtex input in `dir` (tri.cmd + tri_va.bin), plus optional `reload.bin` (40 bytes = 10 u32s).
     pub fn load_pm4(dir: &std::path::Path) -> Result<IosBase, String> {
         let snap = Snapshot::load_tri(dir)?;
-        let b = IosBase { snap, size: (32, 32), linear: true, target_va: PM4_TARGET_VA, places: IosPlaces::rawtex_pm4(),
-            ispa_slots: vec![PM4_ISPA_VA], base_data_is_the_jobs: false, allow_any_size: false, reload_prog: None };
+        let mut places = IosPlaces::rawtex_pm4();
+        let mut reload_prog = None;
+        if let Ok(bytes) = std::fs::read(dir.join("reload.bin")) {
+            if bytes.len() == 4 * RELOAD_PROG_WORDS {
+                let mut w = [0u32; RELOAD_PROG_WORDS];
+                for (i, ch) in bytes.chunks_exact(4).enumerate() {
+                    w[i] = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                }
+                if snap.find(0xf0_4001_1000, 8).is_some() {
+                    places.target_state = Some(0xf0_4001_1000);
+                    reload_prog = Some(w);
+                }
+            }
+        }
+        let b = IosBase { snap, size: (32, 32), linear: true, target_va: PM4_TARGET_VA, places,
+            ispa_slots: vec![PM4_ISPA_VA], base_data_is_the_jobs: false, allow_any_size: false, reload_prog };
         b.inputs()?;
         b.ispa()?;
         Ok(b)
