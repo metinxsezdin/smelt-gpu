@@ -442,3 +442,27 @@ offload-record-from-creation-gpu-host-s-own-shaders-); libraries, functions and 
 SMELT_HYBRID is not off (before the hook installs), and gpu-host's own shader library is hashed; indexed triangle strips go
 through the bridge and translate draws them as an index list (translate::indexed_strip_as_list; Metal's always-on primitive
 restart at the all-ones index splits the strip, pure index math).
+
+## capa8 (2026-12-18 18:51)
+capa8 2026-12-18 18:51, iOS kapalı, 3 PASS + 3 NOCHECK, takılma yok, PHONE-STOP yerinde. Outputs $PVRSP/capa8/out.
+
+## capds1 (2026-12-19 15:10)
+iOS off, USB `56111FDCH00BS1`. 4/4 PASS (`ds_32_nodep`, `ds_32_dep`, `ds_64_nodep`, `ds_64_dep`). Outputs `$PVRSP/capds1/out`.
+Diff vs `depth=0`: 20 words in `.va.ta3d` at both 32x32 and 64x64 (depth descriptor `+0x068220..+0x068224`, `+0x0aa398` xor `0x002c0000`, `+0x0595a4` xor `0x60`, 16 address/size shifts).
+
+## shadow6..shadow28 (2026-12-19 / 2026-12-20)
+All runs on USB `56111FDCH00BS1`, SMELT_HYBRID=shadow, no crashes (`crash lines: 0`), rolled back to `5eb6f4ad`.
+- `shadow6`–`shadow8`: isolated `retry: 2 3D kicks` to `ThreadId(7)` (`fd=10`) vs armed `ThreadId(2)`.
+- `shadow9`–`shadow10`: captured snapshots from any thread in the armed window (max 2, 64 MiB budget, off-lock).
+- `shadow11`–`shadow15`: found `snapshot_within()` spent 64 MiB budget on newest huge buffers, skipping small GPU command/program buffers (`0xda/0x80/0xe0/0xeb/0xf0`).
+- `shadow16` (`bdbe407`): small-first `snapshot_within()` jumped snapshot from 0–4 to **87–646 buffers**; passed `stream()` on all 8 live pipelines.
+- `shadow17`–`shadow26` (`0e9a827`, `9740291`, `bc48a2d`, `6dbd49c`, `1519d36`, `008706a`, `08ee5f7`): relaxed fixed-VA check, dynamic `tex_state`/`rec_va`, `ta_t` fallback (`state_block + 0x90/+0xa0` when `rec[0]==0`), expanded `HEAPS` to `0x20_0000`, accepted both `[90,a0,b0,c0]` and `[90,a0,d0,e0]` layouts.
+- **`shadow27` (`6f1b3b7`, `$PVRSP/hybrid/shadow1/out/20261220-041154`): FIRST LIVE `shadow-planned 2/8`** (`Ok(VendorFound)` -> `plan_ios`).
+- **`shadow28` (`0b067e1`, `$PVRSP/hybrid/shadow1/out/20261220-041713`): A8Unorm sampling enabled; `Target 75/1542` dropped to 0.**
+
+## capsvtex & alu_capture (2026-12-20)
+- `capsvtex` (`187bf57`): iOS off, 10 single-variable sampler jobs; solver `tex.py` now 138 records, 1503 one-var pairs, 0 noise / 0 unknown on `tex/sampler`.
+- `alu_capture.sh`: iOS off, 150 ALU shaders pulled (34.4 MB) to `$PVRSP/alu/out`; held-out 17/39 op groups exact.
+
+## capds1 (2026-12-19 15:10)
+capds1 2026-12-19 15:10, iOS kapalı (USB 56111FDCH00BS1), 4/4 PASS (ds_32_nodep, ds_32_dep, ds_64_nodep, ds_64_dep), takılma yok, phone folder temizlendi, PHONE-STOP yerinde. Outputs $PVRSP/capds1/out.
