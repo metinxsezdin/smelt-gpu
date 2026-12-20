@@ -9,10 +9,18 @@ PVRSP = os.environ.get('PVRSP', '/Users/ecemnurerdem/idroid-build/pvr-scratchpad
 
 def records(cache=os.path.join(PVRSP, 'solver', 'alu.json')):
     if os.path.exists(cache): return json.load(open(cache))
-    S = json.load(open(os.path.join(PVRSP, 'alu/spv/spec.json'))); P = {}
-    for f in sorted(glob.glob(os.path.join(PVRSP, 'alu/out/*.bin'))):
-        c, w = L.program(f)
-        if c: P[os.path.basename(f)[:-4]] = (c, w)
+    S, P = [], {}
+    for sp, od in (('alu/spv/spec.json', 'alu/out'), ('alu/spv_sv/spec.json', 'alu/out_sv')):
+        sp_path = os.path.join(PVRSP, sp)
+        if not os.path.exists(sp_path): continue
+        for entry in json.load(open(sp_path)):
+            if od != 'alu/out' and entry.get('name') == 'base': continue
+            S.append(entry)
+        for f in sorted(glob.glob(os.path.join(PVRSP, od, '*.bin'))):
+            nm = os.path.basename(f)[:-4]
+            if od != 'alu/out' and nm == 'base': continue
+            c, w = L.program(f)
+            if c: P[nm] = (c, w)
     base = {(len(x), x[0] & 0xff) for x in L.groups(P['base'][0])}
     R = []
     for h in range(4):

@@ -466,3 +466,5 @@ All runs on USB `56111FDCH00BS1`, SMELT_HYBRID=shadow, no crashes (`crash lines:
 
 ## capds1 (2026-12-19 15:10)
 capds1 2026-12-19 15:10, iOS kapalı (USB 56111FDCH00BS1), 4/4 PASS (ds_32_nodep, ds_32_dep, ds_64_nodep, ds_64_dep), takılma yok, phone folder temizlendi, PHONE-STOP yerinde. Outputs $PVRSP/capds1/out.
+alusv 2026-12-20 04:27, iOS kapalı (USB 56111FDCH00BS1), 25/25 RESULT (0 FAIL, 13 s, base + 24 single-var ALU shaders), takılma yok, phone folder temizlendi, PHONE-STOP yerinde. Outputs $PVRSP/alu/out_sv.
+shadow29 2026-12-20 04:40, iOS açık (USB 56111FDCH00BS1, sha 505220ce…), shadow-planned 1/1, Target 0, crash lines 0, refusals: vendor-compile 227/277, bridge-depth-stencil 33/129, budget 17/129, bridge-pipeline 11/11, samples 7/34, LoadAction 1/12, MissingData 1/7; perf 3.95% çekirdek. Outputs $PVRSP/hybrid/shadow1/out/20261220-044000.
