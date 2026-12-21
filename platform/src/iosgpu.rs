@@ -242,14 +242,15 @@ mod gpu {
                 fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
             }
             const PROT_RW: i32 = 1 | 2;
-            const MAP_SHARED_ANON: i32 = 0x01 | 0x20;
+            const MAP_PRIVATE_ANON: i32 = 0x02 | 0x20;
             let mut desc = Desc::new(Target { width: base.size.0, height: base.size.1, tiling: Tiling::Linear, format: Format::Bgra8 });
             desc.layout.image = Self::target_va_for(base);
             let len = (desc.layout.image_size as usize).max(4096);
-            let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_RW, MAP_SHARED_ANON, -1, 0) };
+            let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_RW, MAP_PRIVATE_ANON, -1, 0) };
             if ptr == !0usize as *mut std::ffi::c_void {
                 return Err(format!("mmap({len}) failed: {}", std::io::Error::last_os_error()));
             }
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, len) };
             let addr = ptr as usize;
             let region = unsafe {
                 crate::pvrexec::HostRegion::new(ptr as *mut u8, len, Some(Box::new(move || {
