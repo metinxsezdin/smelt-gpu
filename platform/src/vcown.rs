@@ -523,6 +523,8 @@ pub struct Placed {
     pub snap: Snapshot,
     /// The draw's ISPA slot (vendor state block + 8).
     pub ispa_va: u64,
+    /// ISPA slots for all placed draws (draw 0 matches `ispa_va`).
+    pub ispa_vas: Vec<u64>,
     /// ios_pass places: the background DOUT D sources now point at the vendor's slots.
     pub clear_values: u64,
     pub second_word: u64,
@@ -530,6 +532,8 @@ pub struct Placed {
     pub log: Vec<String>,
     /// Vendor texture image-state VA (if reached).
     pub tex_state_va: Option<u64>,
+    /// Texture image-state VAs for all placed draws (draw 0 matches `tex_state_va`).
+    pub tex_state_vas: Vec<Option<u64>>,
 }
 
 struct Put<'a> {
@@ -687,7 +691,125 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     // 6. TA record w0/w2 = the vendor's (targets checked equal above).
     p.put(rec, vr[0], "TA +0x18 state record w0 (vendor's)")?;
     p.put(rec + 8, vr[2], "TA +0x18 state record w2 (vendor's)")?;
-    Ok(Placed { snap: s, ispa_va: f.state_block + 8, clear_values: srcs[0], second_word: srcs[1], log, tex_state_va: f.tex_state_va })
+    Ok(Placed {
+        snap: s,
+        ispa_va: f.state_block + 8,
+        ispa_vas: vec![f.state_block + 8],
+        clear_values: srcs[0],
+        second_word: srcs[1],
+        log,
+        tex_state_va: f.tex_state_va,
+        tex_state_vas: vec![f.tex_state_va],
+    })
+}
+
+/// Place one or more vendor draws into `base`, chaining their VDM streams at `STREAM`.
+pub fn place_many(base: &Snapshot, base_ispa: u64, bg_data: u64, fs: &[&VendorFound]) -> Result<Placed, String> {
+    if fs.is_empty() {
+        return Err("place_many: empty draw list".into());
+    }
+    if fs.len() == 1 {
+        return place(base, base_ispa, bg_data, fs[0]);
+    }
+    let mut placed = place(base, base_ispa, bg_data, fs[0])?;
+    let mut written: Vec<(u64, u64)> = fs[0]
+        .draw
+        .iter()
+        .filter(|(r, _)| r.start != STREAM)
+        .map(|(r, words)| {
+            let a = r.start & !3;
+            (a, a + 4 * words.len() as u64)
+        })
+        .collect();
+
+    // Ensure STREAM buffer is large enough for 32 words per draw + 2 terminator words (aligned to 0x1000).
+    {
+        let sb = placed
+            .snap
+            .bufs
+            .iter_mut()
+            .find(|b| b.va <= STREAM && STREAM < b.va + 4 * b.words.len() as u64)
+            .ok_or("place_many: STREAM buffer not mapped")?;
+        let off_words = ((STREAM - sb.va) / 4) as usize;
+        let need_words = off_words + 32 * fs.len() + 2;
+        if sb.words.len() < need_words {
+            let new_len = (need_words + 0x3ff) & !0x3ff;
+            sb.words.resize(new_len, 0);
+        }
+    }
+
+    for (k, &f) in fs.iter().enumerate().skip(1) {
+        // 1. Add any missing pages from fs[k] that snap doesn't map yet.
+        let mut added_page = false;
+        for pg in &f.pages {
+            if placed.snap.find(pg.va, 0x400).is_some() {
+                continue;
+            }
+            let over = placed
+                .snap
+                .bufs
+                .iter()
+                .any(|o| o.va < pg.va + 0x1000 && pg.va < o.va + 4 * o.words.len() as u64);
+            if over {
+                return Err(format!("place_many: draw {k} page {:#x} is mapped only in part", pg.va));
+            }
+            placed.log.push(format!("{:x} page from vendor draw {k}", pg.va));
+            placed.snap.bufs.push(pg.clone());
+            added_page = true;
+        }
+        if added_page {
+            placed.snap.bufs.sort_by_key(|b| b.va);
+        }
+
+        // 2. Write fs[k].draw ranges (skip identical; refuse if overlapping an earlier draw with different words).
+        for (r, words) in &f.draw {
+            if r.start == STREAM {
+                continue;
+            }
+            let a = r.start & !3;
+            let end = a + 4 * words.len() as u64;
+            let cur = rd(&placed.snap, a, words.len())?;
+            if cur == *words {
+                continue;
+            }
+            if written.iter().any(|&(ws, we)| a < we && ws < end) {
+                return Err(format!(
+                    "place_many: draw {k} range {a:#x}..{end:#x} ({}) overlaps an earlier draw with different words",
+                    r.why
+                ));
+            }
+            let mut p = Put { s: &mut placed.snap, log: &mut placed.log };
+            for (j, &x) in words.iter().enumerate() {
+                p.put(a + 4 * j as u64, x, &format!("vendor draw {k}: {}", r.why))?;
+            }
+            written.push((a, end));
+        }
+
+        // 3. Chain fs[k].vdm[0..32] at STREAM + 4 * 32 * k.
+        if f.vdm.len() < 34 {
+            return Err(format!("place_many: draw {k} VDM stream too short ({} words)", f.vdm.len()));
+        }
+        {
+            let mut p = Put { s: &mut placed.snap, log: &mut placed.log };
+            for (j, &x) in f.vdm[0..32].iter().enumerate() {
+                p.put(STREAM + 4 * (32 * k + j) as u64, x, &format!("vendor draw {k} VDM stream"))?;
+            }
+        }
+
+        placed.ispa_vas.push(f.state_block + 8);
+        placed.tex_state_vas.push(f.tex_state_va);
+    }
+
+    // 4. Write final terminator from fs[fs.len()-1].vdm[32..34] at STREAM + 4 * 32 * fs.len().
+    let last = fs[fs.len() - 1];
+    {
+        let mut p = Put { s: &mut placed.snap, log: &mut placed.log };
+        for (j, &x) in last.vdm[32..34].iter().enumerate() {
+            p.put(STREAM + 4 * (32 * fs.len() + j) as u64, x, "vendor VDM stream terminator")?;
+        }
+    }
+
+    Ok(placed)
 }
 
 fn rd_found(f: &VendorFound, a: u64) -> Result<u32, String> {
