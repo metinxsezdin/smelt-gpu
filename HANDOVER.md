@@ -1,8 +1,8 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `ba64c82`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `f074918`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-22 — `main` at `ba64c82`)
+## 1a. Latest State (2026-12-22 — `main` at `f074918`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
@@ -20,7 +20,15 @@ Read this first. It assumes no knowledge of earlier conversations.
   - `iosgpu.rs`: wired multi-draw `guest_tex::bind_draw_textures` into `IosExec::kick` (verified 6 bindings in `shadow81`).
   - `vendorgrab.rs`: bumped `MAX_RETRIES` 1 -> 2 and added `RETRY` prefix for `"reach: state block not mapped"`.
   - `bridge.rs`/`caps.rs`: noted `81` (`BGRA8Unorm_sRGB`) mismatch between `hybrid.rs` and `caps::kept_bpp`.
-  - **`shadow81` result:** `kick_us=713 ta_us=2413 d3_us=2416` (`accepted 1/1`, 0 hangs/crashes), `nonzero_bytes=0`; bisecting `3D` vs `target_state` patch next.
+  - **`shadow81` result:** `kick_us=713 ta_us=2413 d3_us=2416` (`accepted 1/1`, 0 hangs/crashes), `nonzero_bytes=0`.
+- **`shadow82`–`shadow83` (`f074918`):**
+  - `caps.rs`: added `81 => Some(4)` (`BGRA8Unorm_sRGB`) in `kept_bpp` and `pixel_format_info`; `bridge-pipeline:format` dropped `10/10 -> 7/7`.
+  - `iosgpu.rs`: added `SMELT_KICK_SKIP_D3_PATCH=1` and `SMELT_KICK_SKIP_TS_PATCH=1` bisect switches.
+  - Bisect table on `780x1740` `displayPresent`:
+    - `shadow81` (`skip_d3=false, skip_ts=false`): `d3 = 3 us`, `nonzero_bytes=0`
+    - `shadow82` (`skip_d3=true,  skip_ts=false`): `d3 = 617 us`, `nonzero_bytes=0`
+    - `shadow83` (`skip_d3=true,  skip_ts=true`):  `d3 = 640 us`, `nonzero_bytes=0`
+    - Confirms `build::d3` patch caused the 3 us early exit; with `skip_d3=true`, 3D genuinely runs ~620–640 us.
 
 **Progress `shadow66`–`shadow71` (`0cdc316`):**
 - **`shadow66` (`a8c77be`):** Moved `RELOCATED_TARGET_VA` from `0x80_0200_0000` (bit 25 = 1) to `0x80_0080_0000` (bit 25 = 0, proven `usc_addr_words` range); kept `base_hi >= 0x80_0300_0000`. Also cleaned `guest_tex.rs` `unused_unsafe` and added `stb` VA to `vcown.rs` error. Clean run (`ta_us=1980 d3_us=3731`), still `nonzero_bytes=0`.
