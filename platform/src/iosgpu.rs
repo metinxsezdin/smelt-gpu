@@ -304,8 +304,12 @@ mod gpu {
                 if desc.layout.image != PM4_TARGET_VA {
                     if let Some((i, at)) = s.find(smelt_cmd::fixed::U_EOR, 2) {
                         let [e0, e1] = smelt_cmd::size::usc_addr_words(desc.layout.image);
+                        eprintln!("smelt-hybrid: kick-eor patched U_EOR {:#x} {:08x} {:08x} -> {:08x} {:08x}",
+                            smelt_cmd::fixed::U_EOR, s.bufs[i].words[at], s.bufs[i].words[at + 1], e0, e1);
                         s.bufs[i].words[at] = e0;
                         s.bufs[i].words[at + 1] = e1;
+                    } else {
+                        eprintln!("smelt-hybrid: kick-eor U_EOR {:#x} NOT FOUND in snap", smelt_cmd::fixed::U_EOR);
                     }
                 }
                 if let Some((i, at)) = s.find(0xeb_0000_2000, 14) {
@@ -401,6 +405,9 @@ mod gpu {
         fn picture(&mut self, w: u32, h: u32) -> Result<Pixels, Step> {
             let row = 4 * w as usize;
             let data = self.exec.target_bytes(row * h as usize).map_err(|e| Step::Fault(format!("{e:?}")))?;
+            let nz = data.iter().filter(|&&b| b != 0).count();
+            let first_nz = data.iter().position(|&b| b != 0).map(|i| (i, data[i]));
+            eprintln!("smelt-hybrid: replay-kick: picture {w}x{h} len={} nonzero_bytes={nz} first_nz={first_nz:?}", data.len());
             Ok(Pixels { width: w, height: h, bytes_per_row: row, data })
         }
         fn poison_keep(&self) {
