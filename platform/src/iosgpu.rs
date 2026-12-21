@@ -336,22 +336,22 @@ mod gpu {
                         w[2] = (cb + 0x1c0) as u32;
                         eprintln!("smelt-hybrid: kick-sr patched -> cb={cb:#x} sr0={:#x} sr2={:#x}", w[0], w[2]);
                     }
-                    if let Some((i, at)) = s.find(cb, 0x1b0 / 4).filter(|_| use_consts) {
+                    if let Some((i, at)) = s.find(cb + 0x120, 0x90 / 4).filter(|_| use_consts) {
                         let (tx, ty) = desc.target.tiles();
-                        let w = &mut s.bufs[i].words[at..at + 0x1b0 / 4];
+                        let w = &mut s.bufs[i].words[at..at + 0x90 / 4];
                         eprintln!("smelt-hybrid: kick-consts patched cb={cb:#x} old=({:#x}, {:#x}, {:#x}) -> tx={tx} ty={ty}",
-                            w[0x138 / 4], w[0x13c / 4], w[0x1a4 / 4]);
-                        w[0x138 / 4] = 0x8000_0000 | (tx - 1);
-                        w[0x13c / 4] = ty - 1;
+                            w[0x18 / 4], w[0x1c / 4], w[0x84 / 4]);
+                        w[0x18 / 4] = 0x8000_0000 | (tx - 1);
+                        w[0x1c / 4] = ty - 1;
                         let hw = (desc.target.width as f32 / 2.0).to_bits();
                         let hh = (desc.target.height as f32 / 2.0).to_bits();
-                        w[0x140 / 4] = hw;
-                        w[0x144 / 4] = hw;
-                        w[0x148 / 4] = hh;
-                        w[0x14c / 4] = hh;
-                        w[0x1a4 / 4] = (ty - 1) | ((tx - 1) << 18);
+                        w[0x20 / 4] = hw;
+                        w[0x24 / 4] = hw;
+                        w[0x28 / 4] = hh;
+                        w[0x2c / 4] = hh;
+                        w[0x84 / 4] = (ty - 1) | ((tx - 1) << 18);
                     } else if use_consts {
-                        eprintln!("smelt-hybrid: kick-consts NOT FOUND cb={cb:#x}");
+                        eprintln!("smelt-hybrid: kick-consts NOT FOUND cb={cb:#x} (+0x120={:#x})", cb + 0x120);
                     }
                 }
                 if let Some(d3) = s.parts.get_mut("3D") {
