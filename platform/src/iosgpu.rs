@@ -588,67 +588,21 @@ mod gpu {
         }
         fn kick(&mut self, job: &IosJob, blocks: &[IosBlock]) -> Result<Kicked, Step> {
             self.ran = false;
-            let (mut snap, tex_state_va) = match &self.placed {
+            let (mut snap, tex_state_vas) = match &self.placed {
                 // Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
-                Some((p, false)) if self.allow_vendor_data => (assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0, p.tex_state_va),
+                Some((p, false)) if self.allow_vendor_data => (assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0, p.tex_state_vas.as_slice()),
                 // vcown v2 proved the vendor job's own draw data only; a guest's buffers/textures are not placed
                 Some((_, false)) => return Err(Step::Refuse("vendor draw placed, but the job's data (vertex/index buffers, \
                     textures) is not placed: v2 drew the vendor job's own data; writing the guest's there is not measured".into())),
-                Some((p, true)) => (assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0, p.tex_state_va),
+                Some((p, true)) => (assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0, p.tex_state_vas.as_slice()),
                 None => {
                     if let Some(why) = self.base.data_refusal(job) {
                         return Err(Step::Refuse(why));
                     }
-                    (self.base.assemble(blocks).map_err(Step::Refuse)?.0, None)
+                    (self.base.assemble(blocks).map_err(Step::Refuse)?.0, &[][..])
                 }
             };
-            let mut textures: Vec<(u64, Arc<crate::pvrexec::HostRegion>)> = Vec::new();
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            if let Some(d0) = job.draws.first() {
-                if let (Some(ts_va), Some(bytes), Some(&(_, _, tw, th))) = (
-                    tex_state_va,
-                    d0.fragment_tex0_bytes.as_deref(),
-                    d0.fragment_textures.iter().find(|t| t.0 == 0),
-                ) {
-                    if !bytes.is_empty() && tw > 0 && th > 0 {
-                        if let Some((bi, at)) = snap.find(ts_va, 4) {
-                            unsafe extern "C" {
-                                fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
-                                fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
-                            }
-                            let len = bytes.len().next_multiple_of(4096);
-                            let ptr = unsafe { mmap(std::ptr::null_mut(), len, 1 | 2, 0x01 | 0x20, -1, 0) };
-                            if ptr != !0usize as *mut std::ffi::c_void {
-                                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
-                                let addr = ptr as usize;
-                                let region = Arc::new(unsafe {
-                                    crate::pvrexec::HostRegion::new(ptr as *mut u8, len, Some(Box::new(move || {
-                                        let _ = munmap(addr as *mut std::ffi::c_void, len);
-                                    })))
-                                });
-                                let w = &mut snap.bufs[bi].words[at..at + 4];
-                                let wm1 = (tw - 1) as u32;
-                                let hm1 = (th - 1) as u32;
-                                w[0] = (w[0] & !(0x1f << 27)) | ((wm1 & 0x1f) << 27);
-                                w[1] = (w[1] & !0x00ff_ffff) | ((wm1 >> 5) & 0x3ff) | ((hm1 & 0x3fff) << 10);
-                                w[2] = GUEST_TEX_VA as u32;
-                                w[3] = (w[3] & !0xff) | (((GUEST_TEX_VA >> 32) & 0xff) as u32);
-                                eprintln!("smelt-hybrid: guest-tex0 bound va={GUEST_TEX_VA:#x} {tw}x{th} ({} bytes) ts_va={ts_va:#x}", bytes.len());
-                                textures.push((GUEST_TEX_VA, region));
-                            }
-                        } else {
-                            eprintln!("smelt-hybrid: guest-tex0 skip: ts_va={ts_va:#x} not in snap");
-                        }
-                    }
-                } else {
-                    eprintln!(
-                        "smelt-hybrid: guest-tex0 skip: ts_va={tex_state_va:x?} bytes={} texs={:?}",
-                        d0.fragment_tex0_bytes.as_ref().map_or(0, Vec::len),
-                        d0.fragment_textures,
-                    );
-                }
-            }
-            let _ = tex_state_va;
+            let textures = crate::guest_tex::bind_draw_textures(&mut snap, &job.draws, tex_state_vas);
             let k = self.kicker.kick(&snap, &textures)?;
             self.ran = true;
             Ok(k)

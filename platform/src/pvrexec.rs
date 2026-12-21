@@ -148,6 +148,9 @@ mod draw {
                 }
                 let flags = if b.flags >> 32 != 0 { 0x333 } else { b.flags };
                 let g = bufs.add(mem.alloc(Place::At(b.va), size, flags, SUB)?);
+                if b.va >> 32 == 0xf0 {
+                    eprintln!("smelt-hybrid: snap.buf[{k}] f0-alloc va={:#x} size={:#x} flags={:#x}", b.va, size, b.flags);
+                }
                 let last = b.words[b.words.len() - 1];
                 if !g.write_bytes(0, &bytes(&b.words)) || g.read(b.words.len() - 1) != Some(last) {
                     return Err(input(format!("readback of prepared buffer {k}")).into());
@@ -184,6 +187,9 @@ mod draw {
             let tex_state = extra.tex_state;
             let heap = if tex_state.is_empty() && ts_bufs.is_empty() { None } else { Some(smelt_kmd::TextureStateHeap::new(&mem)?) };
             if let Some(h) = &heap {
+                let ts_vas: Vec<u64> = ts_bufs.iter().map(|(va, _)| *va).collect();
+                let extra_vas: Vec<u64> = tex_state.iter().map(|(va, _)| *va).collect();
+                eprintln!("smelt-hybrid: ts_bufs={} ({:?}) extra_tex_state={} ({:?})", ts_vas.len(), ts_vas.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>(), extra_vas.len(), extra_vas.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>());
                 for (va, words) in ts_bufs {
                     h.write(va, words)?;
                 }

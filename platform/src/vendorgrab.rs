@@ -198,7 +198,7 @@ struct Worker {
 }
 
 /// Scratch draws per key that may end in a retry refusal before it is cached (each is a vendor draw).
-pub const MAX_RETRIES: u32 = 1;
+pub const MAX_RETRIES: u32 = 2;
 /// A draw in flight this long is reported stalled in the refusals (and by the hybrid watchdog's stage).
 pub const STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -227,7 +227,13 @@ impl GrabCompiler {
     /// Takes a finished draw's result into the cache (or the retry count).
     fn take(&mut self, key: ProgKey, r: Result<Snapshot, String>) {
         self.in_flight = None;
-        let r = r.and_then(|s| vcown::find(&s)).map(Arc::new);
+        let r = r.and_then(|s| vcown::find(&s)).map(Arc::new).map_err(|e| {
+            if e.contains("reach: state block not mapped") && !e.starts_with(RETRY) {
+                format!("{RETRY}{e}")
+            } else {
+                e
+            }
+        });
         if let Err(ref e) = r {
             static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
