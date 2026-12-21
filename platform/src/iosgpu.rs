@@ -274,12 +274,27 @@ mod gpu {
         fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             let kick_start = Instant::now();
             let patched;
-            let snap_ref = if self.desc.layout.image != PM4_TARGET_VA {
+            let needs_patch = self.desc.layout.image != PM4_TARGET_VA
+                || self.desc.target.width != 32
+                || self.desc.target.height != 32;
+            let snap_ref = if needs_patch {
                 let mut s = snap.clone();
-                if let Some((i, at)) = s.find(smelt_cmd::fixed::U_EOR, 2) {
-                    let [e0, e1] = smelt_cmd::size::usc_addr_words(self.desc.layout.image);
-                    s.bufs[i].words[at] = e0;
-                    s.bufs[i].words[at + 1] = e1;
+                if self.desc.layout.image != PM4_TARGET_VA {
+                    if let Some((i, at)) = s.find(smelt_cmd::fixed::U_EOR, 2) {
+                        let [e0, e1] = smelt_cmd::size::usc_addr_words(self.desc.layout.image);
+                        s.bufs[i].words[at] = e0;
+                        s.bufs[i].words[at + 1] = e1;
+                    }
+                }
+                if let Some(d3) = s.parts.get_mut("3D") {
+                    let built = smelt_cmd::build::d3(&self.desc);
+                    let bw = &built.words;
+                    for off in [0x68, 0x6c, 0x74, 0x78, 0x7c, 0x80, 0x84, 0x88, 0x90, 0x94, 0xf8, 0xfc, 0x100, 0x104, 0x10c] {
+                        let idx = off / 4;
+                        if idx < d3.len() && idx < bw.len() {
+                            d3[idx] = bw[idx];
+                        }
+                    }
                 }
                 patched = s;
                 &patched
