@@ -476,6 +476,38 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         take.push(data);
     }
     let bufs: Vec<Buf> = v.bufs.iter().filter(|b| take.contains(&b.va) || VCOMP_TAKE_FIXED.contains(&b.va)).cloned().collect();
+    let tex_state_va = ranges.iter().find(|r| r.why.contains("image-state") || r.why.contains("image entry")).map(|r| r.start)
+        .or_else(|| {
+            // Fallback for live displayPresent snapshots where the texture descriptor is in
+            // TEXSTATE (0xf0_0001_0000..) or IMGSTATE (0xf0_4001_0000..) rather than inline in DOUT D.
+            for b in &v.bufs {
+                let in_tex = b.va >= TEXSTATE + 0x1_0000 && b.va < IMGSTATE;
+                let in_img = b.va >= IMGSTATE + 0x1_0000 && b.va < 0xf1_0000_0000;
+                if !(in_tex || in_img) {
+                    continue;
+                }
+                for (idx, chunk) in b.words.chunks_exact(4).enumerate() {
+                    let [w0, w1, w2, w3] = [chunk[0], chunk[1], chunk[2], chunk[3]];
+                    let tw = ((w0 >> 27) | ((w1 & 0x3ff) << 5)) + 1;
+                    let th = ((w1 >> 10) & 0x3fff) + 1;
+                    let tex = w2 as u64 | ((w3 & 0xff) as u64) << 32;
+                    if tw == 16 && th == 16 && (tex >> 32) == 0x80 && tex > GEN {
+                        return Some(b.va + (idx as u64) * 16);
+                    }
+                }
+            }
+            let whys: Vec<&str> = ranges.iter().map(|r| r.why.as_str()).collect();
+            eprintln!("smelt-hybrid: vcown::find no tex_state_va; ranges({}): {:?}", whys.len(), &whys[..whys.len().min(12)]);
+            None
+        });
+    if let Some(ts_va) = tex_state_va {
+        let pg = ts_va & !0xfff;
+        if !pages.iter().any(|b| b.va == pg) && !bufs.iter().any(|b| b.va <= pg && pg < b.va + 4 * b.words.len() as u64) {
+            if let Ok(words) = rd(v, pg, 0x400) {
+                pages.push(Buf { va: pg, flags: buf_at(v, pg).map_or(0x8000_0033, |b| b.flags), words });
+            }
+        }
+    }
     Ok(VendorFound {
         draw,
         shared: (shared_at - PDS_PAGE, ((shared.end - shared.start) / 4) as usize),
@@ -490,30 +522,7 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         pages,
         vertex: pick("VDM w20-26 vertex")?,
         fragment: pick("0xed entry word 0 (per-pixel)")?,
-        tex_state_va: ranges.iter().find(|r| r.why.contains("image-state") || r.why.contains("image entry")).map(|r| r.start)
-            .or_else(|| {
-                // Fallback for live displayPresent snapshots where the texture descriptor is in
-                // TEXSTATE (0xf0_0001_0000..) or IMGSTATE (0xf0_4001_0000..) rather than inline in DOUT D.
-                for b in &v.bufs {
-                    let in_tex = b.va >= TEXSTATE + 0x1_0000 && b.va < IMGSTATE;
-                    let in_img = b.va >= IMGSTATE + 0x1_0000 && b.va < 0xf1_0000_0000;
-                    if !(in_tex || in_img) {
-                        continue;
-                    }
-                    for (idx, chunk) in b.words.chunks_exact(4).enumerate() {
-                        let [w0, w1, w2, w3] = [chunk[0], chunk[1], chunk[2], chunk[3]];
-                        let tw = ((w0 >> 27) | ((w1 & 0x3ff) << 5)) + 1;
-                        let th = ((w1 >> 10) & 0x3fff) + 1;
-                        let tex = w2 as u64 | ((w3 & 0xff) as u64) << 32;
-                        if tw == 16 && th == 16 && (tex >> 32) == 0x80 && tex > GEN {
-                            return Some(b.va + (idx as u64) * 16);
-                        }
-                    }
-                }
-                let whys: Vec<&str> = ranges.iter().map(|r| r.why.as_str()).collect();
-                eprintln!("smelt-hybrid: vcown::find no tex_state_va; ranges({}): {:?}", whys.len(), &whys[..whys.len().min(12)]);
-                None
-            }),
+        tex_state_va,
     })
 }
 
