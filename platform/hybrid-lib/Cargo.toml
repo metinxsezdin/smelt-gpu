@@ -36,3 +36,11 @@ lto = "thin"
 
 [profile.dev]
 panic = "unwind"
+
+# Fast iteration profile for shadow runs: no LTO, no debuginfo, incremental.
+[profile.dev-fast]
+inherits = "release"
+lto = false
+debug = false
+opt-level = 1
+incremental = true
