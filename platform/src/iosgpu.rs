@@ -339,6 +339,8 @@ mod gpu {
                     if let Some((i, at)) = s.find(cb, 0x1b0 / 4).filter(|_| use_consts) {
                         let (tx, ty) = desc.target.tiles();
                         let w = &mut s.bufs[i].words[at..at + 0x1b0 / 4];
+                        eprintln!("smelt-hybrid: kick-consts patched cb={cb:#x} old=({:#x}, {:#x}, {:#x}) -> tx={tx} ty={ty}",
+                            w[0x138 / 4], w[0x13c / 4], w[0x1a4 / 4]);
                         w[0x138 / 4] = 0x8000_0000 | (tx - 1);
                         w[0x13c / 4] = ty - 1;
                         let hw = (desc.target.width as f32 / 2.0).to_bits();
@@ -348,6 +350,8 @@ mod gpu {
                         w[0x148 / 4] = hh;
                         w[0x14c / 4] = hh;
                         w[0x1a4 / 4] = (ty - 1) | ((tx - 1) << 18);
+                    } else if use_consts {
+                        eprintln!("smelt-hybrid: kick-consts NOT FOUND cb={cb:#x}");
                     }
                 }
                 if let Some(d3) = s.parts.get_mut("3D") {
