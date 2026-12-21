@@ -636,6 +636,8 @@ mod gpu {
                 }
             };
             let textures = crate::guest_tex::bind_draw_textures(&mut snap, &job.draws, tex_state_vas);
+            let blocks_info: Vec<String> = blocks.iter().map(|b| format!("{:#x}({}w:{})", b.va, b.words.len(), b.name)).collect();
+            eprintln!("smelt-hybrid: ios-exec: blocks={} {:?}", blocks.len(), blocks_info);
             let k = self.kicker.kick(&snap, &textures)?;
             self.ran = true;
             Ok(k)
