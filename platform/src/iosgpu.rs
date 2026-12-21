@@ -275,6 +275,16 @@ mod gpu {
             let kick_start = Instant::now();
             let patched;
             let mut desc = self.desc.clone();
+            // pm4's per-render state record is at 0x80_0002_0e00 (TA +0x18/+0x1c), whereas Desc::new defaults to
+            // 0x80_0002_0d80 (all zeros in pm4). Copy the base TA's state_record VA so build::ta points at it.
+            if let Some(ta) = snap.parts.get("TA") {
+                if ta.len() > 7 {
+                    let sr = ta[6] as u64 | ((ta[7] & 0xff) as u64) << 32;
+                    if sr != 0 {
+                        desc.layout.state_record = sr;
+                    }
+                }
+            }
             let needs_patch = desc.layout.image != PM4_TARGET_VA
                 || desc.target.width != 32
                 || desc.target.height != 32;
@@ -309,6 +319,21 @@ mod gpu {
                         w[12] = ww;
                         w[13] = hh;
                     }
+                }
+                // Patch pm4's consts buffer (0x80_0039_7000) tile counts (+0x138/+0x13c, +0x1a4) and viewport (+0x140..+0x14c)
+                // from 32x32 (1x1 tiles) to desc.target's dimensions.
+                if let Some((i, at)) = s.find(0x80_0039_7000, 0x1b0 / 4) {
+                    let (tx, ty) = desc.target.tiles();
+                    let w = &mut s.bufs[i].words[at..at + 0x1b0 / 4];
+                    w[0x138 / 4] = 0x8000_0000 | (tx - 1);
+                    w[0x13c / 4] = ty - 1;
+                    let hw = (desc.target.width as f32 / 2.0).to_bits();
+                    let hh = (desc.target.height as f32 / 2.0).to_bits();
+                    w[0x140 / 4] = hw;
+                    w[0x144 / 4] = hw;
+                    w[0x148 / 4] = hh;
+                    w[0x14c / 4] = hh;
+                    w[0x1a4 / 4] = (ty - 1) | ((tx - 1) << 18);
                 }
                 if let Some(d3) = s.parts.get_mut("3D") {
                     let built = smelt_cmd::build::d3(&desc);

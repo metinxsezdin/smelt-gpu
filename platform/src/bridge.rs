@@ -66,6 +66,9 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
     // The buffer bound at each (vertex, fragment) index in this pass: an offset-only command
     // rebinds it at the new offset (Metal's meaning), as the full setter the command list has.
     let (mut vb, mut fb) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+    // Track whether any draw in this pass executes with a non-default (active) depth/stencil state.
+    let mut ds_enabled = false;
+    let mut any_draw_with_ds = false;
     for c in &rec.cmds {
         if let RecCmd::Other(sel) = c
             && FENCES.contains(sel)
@@ -91,26 +94,25 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
                 Some(b) => Cmd::SetFragmentBuffer { buffer: ObjId(*b), offset: *offset, index: *index },
                 None => return Err(no("bridge-buffer-offset", format!("fragment index {index}: no buffer bound in this pass"))),
             },
-            // No depth/stencil attachment is accepted (pipeline() rejects depth_pixel_format != 0
-            // or stencil_pixel_format != 0), so in Metal any setDepthStencilState: on an accepted
-            // pass is a no-op; passes with an actual depth/stencil pipeline are still refused below.
+            // Track depth/stencil state across the pass:
+            // - If all pipelines have depth_pixel_format == 0 && stencil_pixel_format == 0,
+            //   Metal has no depth/stencil attachment so setDepthStencilState: is a no-op.
+            // - If a pipeline has depth_pixel_format != 0 || stencil_pixel_format != 0,
+            //   pipeline() below accepts it ONLY when no draw executes with ds_enabled == true
+            //   (i.e. depth/stencil test and write are disabled on every draw in the pass).
             RecCmd::DepthStencil { disabled } => {
-                if !disabled {
-                    static LOGGED_DS: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if !LOGGED_DS.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        eprintln!(
-                            "smelt-hybrid: bridge accepting non-default DepthStencil as no-op (pipeline enforces depth/stencil format 0)"
-                        );
-                    }
-                }
+                ds_enabled = !*disabled;
                 continue;
             }
             RecCmd::DrawInstanced { instances, .. } | RecCmd::DrawIndexedInstanced { instances, .. } if *instances != 1 => {
                 return Err(no("bridge-instances", format!("{instances} instances: the command list draws one (no instance count in Cmd::Draw/DrawIndexed)")));
             }
-            RecCmd::DrawInstanced { primitive: p @ (3 | 4), start, count, .. } => Cmd::Draw { primitive: *p, start: *start, count: *count },
+            RecCmd::DrawInstanced { primitive: p @ (3 | 4), start, count, .. } => {
+                any_draw_with_ds |= ds_enabled;
+                Cmd::Draw { primitive: *p, start: *start, count: *count }
+            }
             RecCmd::DrawIndexedInstanced { primitive: p @ (3 | 4), count, index_type, buffer: b, offset, .. } if *index_type <= 1 => {
+                any_draw_with_ds |= ds_enabled;
                 Cmd::DrawIndexed { primitive: *p, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
             }
             RecCmd::FragmentTexture { texture, index } => Cmd::SetFragmentTexture { texture: texture.map(ObjId), index: *index },
@@ -121,8 +123,12 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
             RecCmd::FrontFacing(w) if *w <= 1 => Cmd::SetFrontFacing(*w),
             // 4: triangle strip, which translate draws as an indexed triangle list (strip_as_list,
             // indexed_strip_as_list).
-            RecCmd::Draw { primitive: p @ (3 | 4), start, count } => Cmd::Draw { primitive: *p, start: *start, count: *count },
+            RecCmd::Draw { primitive: p @ (3 | 4), start, count } => {
+                any_draw_with_ds |= ds_enabled;
+                Cmd::Draw { primitive: *p, start: *start, count: *count }
+            }
             RecCmd::DrawIndexed { primitive: p @ (3 | 4), count, index_type, buffer: b, offset } if *index_type <= 1 => {
+                any_draw_with_ds |= ds_enabled;
                 Cmd::DrawIndexed { primitive: *p, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
             }
             RecCmd::Other(sel) => return Err(no(&format!("bridge-command:{sel}"), *sel)),
@@ -131,7 +137,7 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
     }
     cmds.push(Cmd::EndEncoding);
     for (id, p) in &rec.pipelines {
-        refs.render_pipelines.insert(ObjId(*id), pipeline(p)?);
+        refs.render_pipelines.insert(ObjId(*id), pipeline(p, any_draw_with_ds)?);
     }
     for c in &rec.cmds {
         if let RecCmd::Pipeline(Some(id)) = c
@@ -199,15 +205,25 @@ fn fn_ref(f: &Arc<RecFn>) -> Result<FnRef, Refusal> {
 }
 
 /// As `m4::render_pipeline` keeps a pipeline (and refuses what it refuses).
-fn pipeline(p: &RecPipeline) -> Result<PvrRenderPipeline, Refusal> {
+fn pipeline(p: &RecPipeline, any_draw_with_ds: bool) -> Result<PvrRenderPipeline, Refusal> {
     if p.raster_sample_count > 1 {
         return Err(no("bridge-pipeline:multisample", format!("raster_sample_count={}", p.raster_sample_count)));
     }
     if p.depth_pixel_format != 0 || p.stencil_pixel_format != 0 {
-        return Err(no(
-            "bridge-pipeline:depth-stencil",
-            format!("depth={} stencil={}", p.depth_pixel_format, p.stencil_pixel_format),
-        ));
+        if any_draw_with_ds {
+            return Err(no(
+                "bridge-pipeline:depth-stencil",
+                format!("depth={} stencil={}", p.depth_pixel_format, p.stencil_pixel_format),
+            ));
+        }
+        static LOGGED_DS_RELAX: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_DS_RELAX.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "smelt-hybrid: bridge accepting depth={} stencil={} pipeline (no draw has depth/stencil enabled)",
+                p.depth_pixel_format, p.stencil_pixel_format
+            );
+        }
     }
     if let Some((_, f)) = p.colors.iter().find(|(_, f)| crate::caps::kept_bpp(*f).is_none()) {
         return Err(no("bridge-pipeline:format", format!("colour format {f}")));
