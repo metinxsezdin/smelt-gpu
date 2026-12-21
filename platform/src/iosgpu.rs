@@ -115,8 +115,8 @@ impl IosBase {
         if !self.allow_any_size && (w, h) != self.size {
             return Err(format!("target {w}x{h}: the only iOS-layout base measured (pm4) is {}x{}", self.size.0, self.size.1));
         }
-        if job.draws.len() != self.ispa_slots.len() {
-            return Err(format!("{} draws: the base has {} draw-state slot(s)", job.draws.len(), self.ispa_slots.len()));
+        if job.draws.is_empty() {
+            return Err("0 draws in job".into());
         }
         let load = match (self.reload_prog, self.places.target_state) {
             (Some(reload), Some(target_state_va)) => {
@@ -389,20 +389,28 @@ mod gpu {
             }
             self.placed = None;
             let mut l = self.base.layout(job).map_err(Step::Refuse)?;
-            let found: Vec<_> = progs.iter().filter_map(|p| p.placed.as_ref().map(|f| (f, p.data_is_the_jobs))).collect();
+            let found: Vec<_> = progs.iter().filter_map(|p| p.placed.as_ref().map(|f| (f.as_ref(), p.data_is_the_jobs))).collect();
             if found.is_empty() {
+                if job.draws.len() != l.ispa.len() {
+                    return Err(Step::Refuse(format!("{} draws: the base has {} draw-state slot(s)", job.draws.len(), l.ispa.len())));
+                }
                 return Ok(IosLayout { places: l.places, inputs: l.inputs, ispa: l.ispa, linear: l.linear, load: l.load });
             }
-            if found.len() != 1 || progs.len() != 1 || l.ispa.len() != 1 {
-                return Err(Step::Refuse(format!("vendor draw: {} draws with {} placed vendor draws; vcown v2 placed one", progs.len(), found.len())));
+            if found.len() != progs.len() || l.ispa.is_empty() {
+                return Err(Step::Refuse(format!("vendor draw: {} draws with {} placed vendor draws", progs.len(), found.len())));
             }
-            let (f, own) = found[0];
-            let p = crate::vcown::place(&self.base.snap, l.ispa[0].0, l.places.bg_data, f).map_err(Step::Refuse)?;
-            // the pass's background words follow the moved DOUT D sources; the ISPA slot is the vendor state block's
+            let own = found.iter().all(|&(_, o)| o);
+            let fs: Vec<&crate::vcown::VendorFound> = found.iter().map(|&(f, _)| f).collect();
+            let p = crate::vcown::place_many(&self.base.snap, l.ispa[0].0, l.places.bg_data, &fs).map_err(Step::Refuse)?;
+            // the pass's background words follow the moved DOUT D sources; the ISPA slots are the vendor state blocks'
             l.places.clear_values = p.clear_values;
             l.places.second_word = p.second_word;
-            let w = p.snap.find(p.ispa_va, 1).map(|(i, at)| p.snap.bufs[i].words[at]).ok_or_else(|| Step::Refuse("vendor ISPA slot not mapped".into()))?;
-            l.ispa = vec![(p.ispa_va, w & !(1 << 25))];
+            let mut ispas = Vec::with_capacity(p.ispa_vas.len());
+            for &va in &p.ispa_vas {
+                let w = p.snap.find(va, 1).map(|(i, at)| p.snap.bufs[i].words[at]).ok_or_else(|| Step::Refuse("vendor ISPA slot not mapped".into()))?;
+                ispas.push((va, w & !(1 << 25)));
+            }
+            l.ispa = ispas;
             self.placed = Some((p, own));
             Ok(IosLayout { places: l.places, inputs: l.inputs, ispa: l.ispa, linear: l.linear, load: l.load })
         }

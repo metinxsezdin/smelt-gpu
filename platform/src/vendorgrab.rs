@@ -221,7 +221,7 @@ impl GrabCompiler {
                 .ok()?;
             Some(Worker { to, from })
         });
-        GrabCompiler { worker, cache: Vec::new(), draws_run: 0, retries: Vec::new(), wait: std::time::Duration::from_millis(100), in_flight: None }
+        GrabCompiler { worker, cache: Vec::new(), draws_run: 0, retries: Vec::new(), wait: std::time::Duration::from_millis(250), in_flight: None }
     }
 
     /// Takes a finished draw's result into the cache (or the retry count).
