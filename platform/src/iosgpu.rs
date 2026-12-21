@@ -311,13 +311,23 @@ mod gpu {
                     } else {
                         eprintln!("smelt-hybrid: kick-eor U_EOR {:#x} NOT FOUND in snap", smelt_cmd::fixed::U_EOR);
                     }
-                    if let Some((i, at)) = s.find(0xf0_4002_0000, 8) {
-                        let ts = smelt_cmd::build::target_state(&desc);
-                        eprintln!("smelt-hybrid: kick-target-state patched 0xf040020000 old={:08x?} -> new={:08x?}",
-                            &s.bufs[i].words[at..at + 4], &ts.words[..4]);
-                        s.bufs[i].words[at..at + 8].copy_from_slice(&ts.words[..8]);
-                    } else {
-                        eprintln!("smelt-hybrid: kick-target-state 0xf040020000 NOT FOUND in snap");
+                    let ts = smelt_cmd::build::target_state(&desc);
+                    let pat = [0xf806_221cu32, 0x0000_7c00, 0x0036_f000, 0x4007_c080];
+                    let mut patched_ts = 0usize;
+                    for b in &mut s.bufs {
+                        for idx in 0..b.words.len().saturating_sub(3) {
+                            if b.words[idx..idx + 4] == pat {
+                                let va = b.va + (idx as u64) * 4;
+                                eprintln!("smelt-hybrid: kick-target-state patched va={va:#x} old={:08x?} -> new={:08x?}",
+                                    &b.words[idx..idx + 4], &ts.words[..4]);
+                                let n = (b.words.len() - idx).min(ts.words.len()).min(8);
+                                b.words[idx..idx + n].copy_from_slice(&ts.words[..n]);
+                                patched_ts += 1;
+                            }
+                        }
+                    }
+                    if patched_ts == 0 {
+                        eprintln!("smelt-hybrid: kick-target-state pattern NOT FOUND in snap.bufs");
                     }
                 }
                 if let Some((i, at)) = s.find(0xeb_0000_2000, 14) {
