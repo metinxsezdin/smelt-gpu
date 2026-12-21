@@ -285,7 +285,11 @@ mod gpu {
                     tiling: smelt_cmd::desc::Tiling::Linear,
                     format: smelt_cmd::desc::Format::Bgra8,
                 });
-                let r32 = self.exec.run_replay(&d32, &pm4_snap, &self.replay, &[]);
+                let replay32 = Replay {
+                    ta: pm4_snap.parts.get("TA").cloned().unwrap_or_default(),
+                    ..Replay::default()
+                };
+                let r32 = self.exec.run_replay(&d32, &pm4_snap, &replay32, &[]);
                 let px32 = self.exec.target_bytes(32 * 32 * 4).unwrap_or_default();
                 let nz32 = px32.iter().filter(|&&b| b != 0).count();
                 eprintln!("smelt-hybrid: pm4-32x32: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", &px32[..px32.len().min(8)]);
