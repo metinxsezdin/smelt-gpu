@@ -277,7 +277,12 @@ mod gpu {
             let mut desc = self.desc.clone();
             // pm4's per-render state record is at 0x80_0002_0e00 (TA +0x18/+0x1c), whereas Desc::new defaults to
             // 0x80_0002_0d80 (all zeros in pm4). Copy the base TA's state_record VA so build::ta points at it.
-            if let Some(ta) = snap.parts.get("TA") {
+            // Bisect switches for the ~60 ms TA (shadow58/59): SMELT_KICK_SR=0 keeps Desc's 0x80_0002_0d80 record,
+            // SMELT_KICK_CONSTS=0 skips the consts tile/viewport patch.
+            let env_off = |k: &str| std::env::var(k).map(|v| v == "0").unwrap_or(false);
+            let (use_sr, use_consts) = (!env_off("SMELT_KICK_SR"), !env_off("SMELT_KICK_CONSTS"));
+            eprintln!("smelt-hybrid: replay-kick: state_record_copy={use_sr} consts_patch={use_consts}");
+            if let Some(ta) = snap.parts.get("TA").filter(|_| use_sr) {
                 if ta.len() > 7 {
                     let sr = ta[6] as u64 | ((ta[7] & 0xff) as u64) << 32;
                     if sr != 0 {
@@ -289,17 +294,11 @@ mod gpu {
                 || desc.target.width != 32
                 || desc.target.height != 32;
             let snap_ref = if needs_patch {
-                // Relocate hidden(d) buffers (vertex, readback, ta_buf, extra) above RELOCATED_TARGET_VA + image_size
-                // so they never overlap vendor draw-state buffers (e.g. 0x80_0137_8000) in snap.bufs.
+                // Relocate hidden(d) vertex and readback above RELOCATED_TARGET_VA + image_size so they never
+                // overlap vendor draw-state buffers (e.g. 0x80_0137_8000) in snap.bufs; keep ta_buf/ta_ctrl/extra.
                 let base_hi = (desc.layout.image + desc.layout.image_size + 0x00ff_ffff) & !0x00ff_ffff;
                 desc.layout.vertex = base_hi;
                 desc.layout.readback = base_hi + 0x1000;
-                let after_rb = (desc.layout.readback + desc.layout.readback_size + 0xffff) & !0xffff;
-                desc.layout.ta_buf = after_rb;
-                if desc.layout.ta_buf_size != 0 {
-                    desc.layout.ta_ctrl = desc.layout.ta_buf;
-                }
-                desc.layout.extra = (desc.layout.ta_buf + desc.layout.ta_buf_size + 0xffff) & !0xffff;
 
                 let mut s = snap.clone();
                 if desc.layout.image != PM4_TARGET_VA {
@@ -322,7 +321,7 @@ mod gpu {
                 }
                 // Patch pm4's consts buffer (0x80_0039_7000) tile counts (+0x138/+0x13c, +0x1a4) and viewport (+0x140..+0x14c)
                 // from 32x32 (1x1 tiles) to desc.target's dimensions.
-                if let Some((i, at)) = s.find(0x80_0039_7000, 0x1b0 / 4) {
+                if let Some((i, at)) = s.find(0x80_0039_7000, 0x1b0 / 4).filter(|_| use_consts) {
                     let (tx, ty) = desc.target.tiles();
                     let w = &mut s.bufs[i].words[at..at + 0x1b0 / 4];
                     w[0x138 / 4] = 0x8000_0000 | (tx - 1);
