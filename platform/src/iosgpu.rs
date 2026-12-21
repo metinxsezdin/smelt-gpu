@@ -32,8 +32,8 @@ pub const PM4_ISPA_VA: u64 = 0x80_0039_7128;
 /// pm4's target (pm4.sh `--guest 0x8000370000`, dry.txt "prepared buffer at 0x8000370000"), BGRA8 32x32 linear.
 pub const PM4_TARGET_VA: u64 = 0x80_0037_0000;
 /// Non-overlapping target VA when `base.size != (32, 32)` (above pm4's `0x8000370000..0x80003b7000` buffers and
-/// within `smelt_cmd::size::usc_addr_words`'s 26-bit scatter range; PBE linear target address is patched at `U_EOR`).
-pub const RELOCATED_TARGET_VA: u64 = 0x80_0200_0000;
+/// within `smelt_cmd::size::usc_addr_words`'s proven bit 12..24 range, bit 25 = 0; PBE linear target address is patched at `U_EOR`).
+pub const RELOCATED_TARGET_VA: u64 = 0x80_0080_0000;
 
 /// What the GPU side needs from a job: places, inputs, one ISPA slot per draw, linear target, optional reload info.
 #[derive(Clone, Debug)]
@@ -296,7 +296,7 @@ mod gpu {
             let snap_ref = if needs_patch {
                 // Relocate hidden(d) vertex and readback above RELOCATED_TARGET_VA + image_size so they never
                 // overlap vendor draw-state buffers (e.g. 0x80_0137_8000) in snap.bufs; keep ta_buf/ta_ctrl/extra.
-                let base_hi = (desc.layout.image + desc.layout.image_size + 0x00ff_ffff) & !0x00ff_ffff;
+                let base_hi = ((desc.layout.image + desc.layout.image_size + 0x00ff_ffff) & !0x00ff_ffff).max(0x80_0300_0000);
                 desc.layout.vertex = base_hi;
                 desc.layout.readback = base_hi + 0x1000;
 

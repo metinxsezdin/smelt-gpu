@@ -1,15 +1,24 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-21, `main` at `42caf8a`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-21, `main` at `12bdfb5`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-21 — `main` at `42caf8a`)
+## 1a. Latest State (2026-12-21 — `main` at `12bdfb5`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
 - Staged base on phone: `/data/local/tmp/smelt-pm4/{tri.cmd, tri_va.bin, reload.bin}` (~1.26 MiB, `0666`).
 - **Fast builds:** `[profile.dev-fast]` in `platform/hybrid-lib/Cargo.toml` (`c40a6df`) cuts incremental Android builds from ~90 s to **3.1–4.2 s**.
 
-**Progress `shadow54`–`shadow58` (`main` `42caf8a`):**
+**Progress `shadow59`–`shadow65` (`main` `12bdfb5`):**
+- **`shadow59` (`5e32d2f`):** Added `sm0` logging on `Hang` with `picture_read=true`; wired `guest_tex` module in `lib.rs`.
+- **`shadow60` (`f6c4373`):** Verified `ta_buf`/`ta_ctrl` relocation was not the cause of the 60 ms TA HWR (`ta_us=58960`).
+- **`shadow61` (`a716c70`):** Logged `kick-vdm` and `kick-consts+120`, proving `displayPresent`'s draw constants live at `VDM+0x48 << 2` (e.g. `0x80_01d1_e000`), not `pm4`'s `0x80_0039_7000`.
+- **`shadow62` (`2281198`):** Derived `active_consts_base` from `VDM+0x48` and patched `state_record` (`sr0`/`sr2`) dynamically — **eliminated the 60 ms TA HWR** (`ta_us` dropped 60.8 ms → 1.86 ms, `d3_us=2095`, 0 hangs/faults/crashes).
+- **`shadow63` (`9d305f5`):** Confirmed `U_EOR` (`0xe0_0024_a000`) is patched `2520019c 80000478 -> 0800019c 80000400` (`0x80_0200_0000`).
+- **`shadow64` (`38e35b7`):** Found `cb` ends in `...ff0` so `s.find(cb, 0x1b0/4)` missed the page boundary; logged `nonzero_bytes=0`.
+- **`shadow65` (`12bdfb5`):** Switched lookup to `cb+0x120` (confirmed `kick-consts patched old=(0x80000018, 0x36, 0x0) -> tx=25 ty=55`); still `nonzero_bytes=0` in `0x80_0200_0000` (`ta_us=2522 d3_us=2730`).
+
+**Progress `shadow54`–`shadow58` (`42caf8a`):**
 - **`shadow54` (`1935340`):** First live `780x1740` pixel comparison (`guest-tex0 bound va=0x8004000000 5428800 bytes`, `replay-kick: ok d3_us=1991`, `shadow-compare: bad=1357200 sm0=[00..00]`, 0 crashes).
 - **`shadow55` (`59f6d0d`):** Patched `snap.parts["3D"]` size/`ta_ctrl`/PBE words for non-32×32 targets; `sm0` still all zeros.
 - **`shadow56` (`b736ebf`):** Found & fixed `hidden(d)` `readback` buffer overlapping `snap.buf[14]` (`0x80_0137_8000` vendor draw-state buffer), patched VDM viewport/scissor, and split `bridge-pipeline` refusals into `multisample`/`depth-stencil`/`format` (proving 100% of `bridge-pipeline` refusals are `depth-stencil`).
@@ -30,7 +39,7 @@ Read this first. It assumes no knowledge of earlier conversations.
    - `capds1` (4 depth/stencil jobs, 4/4 PASS, `$PVRSP/capds1/out`): exact 20-word diff identified.
 
 **Immediate next steps (in order):**
-1. **Investigate `shadow58` 59.8 ms TA+3D duration & verify `shadow-compare` (`bad=0` pixel-diff) on `displayPresent`** (stopped at 5 ms/20 ms hang limit; diagnose before next GPU run).
+1. **`shadow66` — test bit-25=0 target VA:** `RELOCATED_TARGET_VA = 0x80_0200_0000` has bit 25 set (unproven in `smelt_cmd::size::usc_addr_words`); move it to a bit-25=0 VA (`0x80_0080_0000` or similar) to check if `0x80_0200_0000` stops returning `nonzero_bytes=0`, then verify `shadow-compare` (`bad=0` pixel-diff) on `displayPresent`.
 2. **First real `Replace` pass:** Once `bad=0` is verified on `displayPresent`, enable `SMELT_HYBRID=replace` for that pass.
 3. **Generalize guest data binding & multi-draw:** Per-draw guest buffers/textures + `bridge-pipeline` / MSAA for Home & Control Center.
 

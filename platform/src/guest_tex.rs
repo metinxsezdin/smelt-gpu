@@ -72,7 +72,7 @@ pub fn bind_draw_textures(
                     ptr as *mut u8,
                     len,
                     Some(Box::new(move || {
-                        let _ = unsafe { munmap(addr as *mut std::ffi::c_void, len) };
+                        let _ = munmap(addr as *mut std::ffi::c_void, len);
                     })),
                 )
             });

@@ -295,7 +295,7 @@ impl<'a> Reach<'a> {
         self.pds_prog(PDS + ((st[2] as u64) << 4), PDS + st[4] as u64, "VDM w0-6 shared", 0, sz(st[3]))?;
         let stb = GEN + ((st[18] as u64) << 2);
         self.mark(stb, 0x60, "VDM w17-19 state block".into());
-        let sb = w(self.s, stb, 6).filter(|v| v.len() == 6).ok_or("reach: state block not mapped")?;
+        let sb = w(self.s, stb, 6).filter(|v| v.len() == 6).ok_or_else(|| format!("reach: state block not mapped (stb={stb:#x})"))?;
         let ind = IND + (sb[5] & 0xfff) as u64 * 16;
         let e = w(self.s, ind, 4).filter(|v| v.len() == 4).ok_or("reach: 0xed entry not mapped")?;
         self.mark(ind, 16, "state block +0x14 -> PDS indirect entry".into());
