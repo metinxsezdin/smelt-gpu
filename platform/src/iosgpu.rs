@@ -31,6 +31,9 @@ use crate::pvrexec::IosJob;
 pub const PM4_ISPA_VA: u64 = 0x80_0039_7128;
 /// pm4's target (pm4.sh `--guest 0x8000370000`, dry.txt "prepared buffer at 0x8000370000"), BGRA8 32x32 linear.
 pub const PM4_TARGET_VA: u64 = 0x80_0037_0000;
+/// Non-overlapping target VA when `base.size != (32, 32)` (above pm4's `0x8000370000..0x80003b7000` buffers and
+/// within `smelt_cmd::size::usc_addr_words`'s 26-bit scatter range; PBE linear target address is patched at `U_EOR`).
+pub const RELOCATED_TARGET_VA: u64 = 0x80_0200_0000;
 
 /// What the GPU side needs from a job: places, inputs, one ISPA slot per draw, linear target, optional reload info.
 #[derive(Clone, Debug)]
@@ -212,14 +215,21 @@ mod gpu {
     }
 
     impl ReplayKicker {
+        pub fn target_va_for(base: &IosBase) -> u64 {
+            if base.size == (32, 32) { base.target_va } else { RELOCATED_TARGET_VA }
+        }
+
         pub fn new(exec: Arc<PvrExecutor>, desc: Desc, replay: Replay, base: &IosBase) -> Result<ReplayKicker, String> {
-            if desc.layout.image != base.target_va || !desc.target.linear() {
-                return Err(format!("Desc target {:#x} (linear {}): the base's is {:#x} linear", desc.layout.image, desc.target.linear(), base.target_va));
+            let expected_va = Self::target_va_for(base);
+            if desc.layout.image != expected_va || !desc.target.linear() {
+                return Err(format!("Desc target {:#x} (linear {}): expected {:#x} linear", desc.layout.image, desc.target.linear(), expected_va));
             }
             Ok(ReplayKicker { exec, desc, replay })
         }
 
-        /// Builds a `ReplayKicker` for pm4's proven 32x32 linear BGRA8 target (`SMELT_HYBRID_KICK=1` in Shadow mode).
+        /// Builds a `ReplayKicker` for pm4's linear BGRA8 target (`SMELT_HYBRID_KICK=1` in Shadow mode).
+        /// Relocates `desc.layout.image` to `RELOCATED_TARGET_VA` when `base.size != (32, 32)` so larger targets
+        /// do not overlap pm4's `snap.buf[7..13]` (`0x8000370000..0x80003b7000`).
         #[cfg(any(target_os = "linux", target_os = "android"))]
         pub fn for_pm4(dir: &std::path::Path, base: &IosBase) -> Result<ReplayKicker, String> {
             use smelt_cmd::desc::{Format, Target, Tiling};
@@ -230,7 +240,7 @@ mod gpu {
             const PROT_RW: i32 = 1 | 2;
             const MAP_SHARED_ANON: i32 = 0x01 | 0x20;
             let mut desc = Desc::new(Target { width: base.size.0, height: base.size.1, tiling: Tiling::Linear, format: Format::Bgra8 });
-            desc.layout.image = base.target_va;
+            desc.layout.image = Self::target_va_for(base);
             let len = (desc.layout.image_size as usize).max(4096);
             let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_RW, MAP_SHARED_ANON, -1, 0) };
             if ptr == !0usize as *mut std::ffi::c_void {
@@ -260,7 +270,20 @@ mod gpu {
     impl Kicker for ReplayKicker {
         fn kick(&mut self, snap: &Snapshot) -> Result<Kicked, Step> {
             let kick_start = Instant::now();
-            let r = self.exec.run_replay(&self.desc, snap, &self.replay, &[]);
+            let patched;
+            let snap_ref = if self.desc.layout.image != PM4_TARGET_VA {
+                let mut s = snap.clone();
+                if let Some((i, at)) = s.find(smelt_cmd::fixed::U_EOR, 2) {
+                    let [e0, e1] = smelt_cmd::size::usc_addr_words(self.desc.layout.image);
+                    s.bufs[i].words[at] = e0;
+                    s.bufs[i].words[at + 1] = e1;
+                }
+                patched = s;
+                &patched
+            } else {
+                snap
+            };
+            let r = self.exec.run_replay(&self.desc, snap_ref, &self.replay, &[]);
             let kicked = Instant::now();
             let fence = match r {
                 Ok(_) => FenceWait::Signalled,
