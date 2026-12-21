@@ -279,13 +279,31 @@ mod gpu {
     impl Kicker for ReplayKicker {
         fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             let kick_start = Instant::now();
-            if let Some(pm4_snap) = self.raw_pm4.take() {
-                let d32 = smelt_cmd::desc::Desc::new(smelt_cmd::desc::Target {
+            if let Some(mut pm4_snap) = self.raw_pm4.take() {
+                let mut d32 = smelt_cmd::desc::Desc::new(smelt_cmd::desc::Target {
                     width: 32,
                     height: 32,
                     tiling: smelt_cmd::desc::Tiling::Linear,
                     format: smelt_cmd::desc::Format::Bgra8,
                 });
+                if std::env::var("SMELT_KICK_PM4_32_RELOC").map(|v| v == "1").unwrap_or(false) {
+                    d32.layout.image = RELOCATED_TARGET_VA;
+                    if let Some((i, at)) = pm4_snap.find(smelt_cmd::fixed::U_EOR, 2) {
+                        let [e0, e1] = smelt_cmd::size::usc_addr_words(d32.layout.image);
+                        pm4_snap.bufs[i].words[at] = e0;
+                        pm4_snap.bufs[i].words[at + 1] = e1;
+                    }
+                    let ts = smelt_cmd::build::target_state(&d32);
+                    let pat = [0xf806_221cu32, 0x0000_7c00, 0x0036_f000, 0x4007_c080];
+                    for b in &mut pm4_snap.bufs {
+                        for idx in 0..b.words.len().saturating_sub(3) {
+                            if b.words[idx..idx + 4] == pat {
+                                let n = (b.words.len() - idx).min(ts.words.len()).min(8);
+                                b.words[idx..idx + n].copy_from_slice(&ts.words[..n]);
+                            }
+                        }
+                    }
+                }
                 let replay32 = Replay {
                     ta: pm4_snap.parts.get("TA").cloned().unwrap_or_default(),
                     ..Replay::default()
