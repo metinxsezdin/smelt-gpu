@@ -944,7 +944,8 @@ impl Ios {
                     clear: [0; 2],
                 });
             }
-            passes::ios_pass_atts(w, h, lay.linear, None, &atts, &draws, &lay.places, &lay.inputs, lay.load.as_ref())
+            let ios_load = if c0_load == passes::LoadOp::Load { lay.load.as_ref() } else { None };
+            passes::ios_pass_atts(w, h, lay.linear, None, &atts, &draws, &lay.places, &lay.inputs, ios_load)
         }.map_err(|e| Step::Refuse(format!("ios_pass: {e}")))?;
         Ok(Planned { job, blocks })
     }
