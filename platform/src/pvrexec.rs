@@ -122,6 +122,9 @@ mod draw {
             bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
             for (k, b) in snap.bufs.iter().enumerate() {
                 let size = 4 * b.words.len() as u64;
+                if b.va < d.layout.image + d.layout.image_size && d.layout.image < b.va + size {
+                    continue;
+                }
                 if size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30 {
                     return Err(input(format!("tri_va.bin record {k}")).into());
                 }
