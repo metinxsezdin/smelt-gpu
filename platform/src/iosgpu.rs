@@ -330,6 +330,14 @@ mod gpu {
                         eprintln!("smelt-hybrid: kick-target-state pattern NOT FOUND in snap.bufs");
                     }
                 }
+                if let Some((i, at)) = s.find(0x80_0039_71d0, 4) {
+                    let old = s.bufs[i].words[at..at + 4].to_vec();
+                    let green = std::env::var("SMELT_KICK_GREEN").map(|v| v == "1").unwrap_or(false);
+                    if green {
+                        s.bufs[i].words[at] = 0xff00_ff00;
+                    }
+                    eprintln!("smelt-hybrid: kick-clear 0x80003971d0 old={old:08x?} green={green}");
+                }
                 if let Some((i, at)) = s.find(0xeb_0000_2000, 14) {
                     let w = &mut s.bufs[i].words[at..at + 14];
                     if w[7] == 0x0900_0000 && w[11] == 0x0900_0000 {
