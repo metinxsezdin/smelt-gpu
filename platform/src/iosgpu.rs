@@ -290,10 +290,22 @@ mod gpu {
                     ta: pm4_snap.parts.get("TA").cloned().unwrap_or_default(),
                     ..Replay::default()
                 };
-                let r32 = self.exec.run_replay(&d32, &pm4_snap, &replay32, &[]);
-                let px32 = self.exec.target_bytes(32 * 32 * 4).unwrap_or_default();
-                let nz32 = px32.iter().filter(|&&b| b != 0).count();
-                eprintln!("smelt-hybrid: pm4-32x32: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", &px32[..px32.len().min(8)]);
+                unsafe extern "C" {
+                    fn fork() -> i32;
+                    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+                    fn _exit(status: i32) -> !;
+                }
+                let pid = unsafe { fork() };
+                if pid == 0 {
+                    let r32 = self.exec.run_replay(&d32, &pm4_snap, &replay32, &[]);
+                    let px32 = self.exec.target_bytes(32 * 32 * 4).unwrap_or_default();
+                    let nz32 = px32.iter().filter(|&&b| b != 0).count();
+                    eprintln!("smelt-hybrid: pm4-32x32-fork: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", &px32[..px32.len().min(8)]);
+                    unsafe { _exit(0) };
+                } else if pid > 0 {
+                    let mut st = 0i32;
+                    unsafe { waitpid(pid, &mut st, 0) };
+                }
                 return Err(Step::Refuse("pm4-32x32 baseline done".into()));
             }
             let patched;
