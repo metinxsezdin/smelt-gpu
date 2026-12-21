@@ -91,10 +91,20 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
                 Some(b) => Cmd::SetFragmentBuffer { buffer: ObjId(*b), offset: *offset, index: *index },
                 None => return Err(no("bridge-buffer-offset", format!("fragment index {index}: no buffer bound in this pass"))),
             },
-            // No depth attachment is accepted (pipeline: depth format 0), so only the state that tests nothing.
-            RecCmd::DepthStencil { disabled: true } => continue,
-            RecCmd::DepthStencil { disabled: false } => {
-                return Err(no("bridge-depth-stencil", "a depth or stencil test (only the disabled default state is taken)"));
+            // No depth/stencil attachment is accepted (pipeline() rejects depth_pixel_format != 0
+            // or stencil_pixel_format != 0), so in Metal any setDepthStencilState: on an accepted
+            // pass is a no-op; passes with an actual depth/stencil pipeline are still refused below.
+            RecCmd::DepthStencil { disabled } => {
+                if !disabled {
+                    static LOGGED_DS: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !LOGGED_DS.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        eprintln!(
+                            "smelt-hybrid: bridge accepting non-default DepthStencil as no-op (pipeline enforces depth/stencil format 0)"
+                        );
+                    }
+                }
+                continue;
             }
             RecCmd::DrawInstanced { instances, .. } | RecCmd::DrawIndexedInstanced { instances, .. } if *instances != 1 => {
                 return Err(no("bridge-instances", format!("{instances} instances: the command list draws one (no instance count in Cmd::Draw/DrawIndexed)")));
