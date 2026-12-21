@@ -215,6 +215,7 @@ mod gpu {
         pub exec: Arc<PvrExecutor>,
         pub desc: Desc,
         pub replay: Replay,
+        pub raw_pm4: Option<Snapshot>,
     }
 
     impl ReplayKicker {
@@ -227,7 +228,7 @@ mod gpu {
             if desc.layout.image != expected_va || !desc.target.linear() {
                 return Err(format!("Desc target {:#x} (linear {}): expected {:#x} linear", desc.layout.image, desc.target.linear(), expected_va));
             }
-            Ok(ReplayKicker { exec, desc, replay })
+            Ok(ReplayKicker { exec, desc, replay, raw_pm4: None })
         }
 
         /// Builds a `ReplayKicker` for pm4's linear BGRA8 target (`SMELT_HYBRID_KICK=1` in Shadow mode).
@@ -261,7 +262,11 @@ mod gpu {
                     .map_err(|e| format!("Ioctl::open: {e:?}"))
             });
             let exec = Arc::new(PvrExecutor::new(transport, dir.to_path_buf(), crate::pvrexec::KnownShaders::default(), region));
-            ReplayKicker::new(exec, desc, Replay::default(), base)
+            let mut kicker = ReplayKicker::new(exec, desc, Replay::default(), base)?;
+            if std::env::var("SMELT_KICK_PM4_32").map(|v| v == "1").unwrap_or(false) {
+                kicker.raw_pm4 = Some(base.snap.clone());
+            }
+            Ok(kicker)
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -273,6 +278,19 @@ mod gpu {
     impl Kicker for ReplayKicker {
         fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             let kick_start = Instant::now();
+            if let Some(pm4_snap) = self.raw_pm4.take() {
+                let d32 = smelt_cmd::desc::Desc::new(smelt_cmd::desc::Target {
+                    width: 32,
+                    height: 32,
+                    tiling: smelt_cmd::desc::Tiling::Linear,
+                    format: smelt_cmd::desc::Format::Bgra8,
+                });
+                let r32 = self.exec.run_replay(&d32, &pm4_snap, &self.replay, &[]);
+                let px32 = self.exec.target_bytes(32 * 32 * 4).unwrap_or_default();
+                let nz32 = px32.iter().filter(|&&b| b != 0).count();
+                eprintln!("smelt-hybrid: pm4-32x32: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", &px32[..px32.len().min(8)]);
+                return Err(Step::Refuse("pm4-32x32 baseline done".into()));
+            }
             let patched;
             let mut desc = self.desc.clone();
             // pm4's per-render state record is at 0x80_0002_0e00 (TA +0x18/+0x1c), whereas Desc::new defaults to
