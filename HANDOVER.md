@@ -1,28 +1,37 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-21, 03:18)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-21, 04:15)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-21, 03:18 — `main` at `12f5a6d`)
+## 1a. Latest State (2026-12-21, 04:15 — `main` at `c4c316c`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
-- **IMPORTANT — current phone state:** `shadow41` (`c455505f…`, `SMELT_HYBRID=shadow`, `SMELT_HYBRID_BASE=/data/local/tmp/smelt-pm4`, `SMELT_HYBRID_KICK` removed) is installed; iDroid is stopped (`am force-stop dev.idroid.panel`). Run `rollback.sh` whenever you want to return to stock `5eb6f4ad…`.
-- Staged base on phone: `/data/local/tmp/smelt-pm4/{tri.cmd, tri_va.bin}` (~1.26 MiB, `0666`).
+- **IMPORTANT — current phone state:** `shadow53` (`11fd9d13…`, `SMELT_HYBRID=shadow`, `SMELT_HYBRID_BASE=/data/local/tmp/smelt-pm4`, `SMELT_HYBRID_KICK` removed) is installed; iDroid is stopped (`am force-stop dev.idroid.panel`). Run `rollback.sh` whenever you want to return to stock `5eb6f4ad…`.
+- Staged base on phone: `/data/local/tmp/smelt-pm4/{tri.cmd, tri_va.bin, reload.bin}` (~1.26 MiB, `0666`).
+- **Fast builds:** `[profile.dev-fast]` in `platform/hybrid-lib/Cargo.toml` (`c40a6df`) cuts incremental Android builds from ~90 s to **3.1–4.2 s**.
 
-**Major breakthroughs completed (`main` `12f5a6d`):**
-1. **FIRST-EVER LIVE iOS GPU SUBMIT THROUGH SMELT (`shadow41`, `accepted 1/1`, 0 crashes / 0 faults / 0 hangs):**
-   - `vcown::place` `sh >= 0x200` skip (`391053d`): `shadow35` cleared `vcown::place()` 100% and reached `NoKick::kick()` for the first time.
-   - `IosLoad` plumbing + opt-in `SMELT_HYBRID_KICK=1` `OneShotKicker<ReplayKicker>` (`5d03eb7`, `a1b24d0`), `Replay::default()` `Extra` fallback + `hidden`/`spill` overlap skip + high-bit PMR flag sanitization (`b7c6997`, `aee2f25`, `7261b33`, `12f5a6d`).
-   - **`shadow41` (`SMELT_HYBRID_KICK=1`, `780x1740`):** `frame=4 chain=0 pass=0 c0=…:fmt70 atts=1 samples=1 pipes=[displayPresentVertex+displayPresentFragment] -> accepted` (`accepted 1/1`, `kick 179/179` cleanly gated by `OneShotKicker`, `Limits::default()` 5 ms / 20 ms fence passed, `pixels()` read back, 0 crashes).
+**Major breakthroughs completed (`main` `c4c316c`):**
+1. **LIVE 5.4 MB iOS `StorageMode::Private` GUEST TEXTURE BOUND & RENDERED ON POWERVR GPU WITHOUT VULKAN (`shadow53`, `accepted 1/1`, `1.87 ms`, 0 crashes / 0 faults / 0 hangs):**
+   - `RELOCATED_TARGET_VA = 0x80_0200_0000` + `U_EOR` patching (`88ae805`): `snap.buf[7..13]` no longer skipped.
+   - `ReplayKicker` `kick_start` derived from actual GPU `d3_us` (`6265c2a`): eliminated false `Sync` timeout from setup time.
+   - `metal2vulkan-runtime`: added `Texture::get_bytes_any` (permits `StorageMode::Private` readback, still refuses `Memoryless`) + lazy `RecTexture::bytes` in `offload.rs`/`offload_rec.rs`.
+   - `vcown::find`: `TEXSTATE`/`IMGSTATE` 16×16 scratch texture scanner (`70def6e`) + `tex_state_va` page inclusion (`c4c316c`) → **`ts_va=0xf04086f4a0`**.
+   - `vcown::place_many` multi-draw VDM stream chaining (`52b85a9`, `dd17585`): **`layout` refusals dropped to 0**.
+   - `bridge.rs`: no-op `DepthStencil` accepted (`70def6e`): **`bridge-depth-stencil` dropped from 39/155 → 0**.
+   - **`shadow53` (`SMELT_HYBRID_KICK=1`, `780x1740`):**
+     - `guest-tex0 bound va=0x8004000000 780x1740 (5428800 bytes) ts_va=0xf04086f4a0`
+     - `replay-kick: ok kick_us=602 ta_us=1864 d3_us=1870 target_va=0x8002000000 size=780x1740`
+     - `frame=3 chain=0 pass=0 c0=…:fmt70 atts=1 samples=1 pipes=[displayPresentVertex+displayPresentFragment] -> accepted`
+     - **`accepted 1/1`**, `kick 106/106`, `layout: 0`, `bridge-depth-stencil: 0`, **0 crashes / 0 faults / 0 hangs**.
 2. **Offline captures & field solver:**
    - `capsvtex` (10 single-var sampler jobs, 18 s): `tex.py` now 138 records, 1503 one-var pairs, **0 noise / 0 unknown**.
    - `alu_capture` (150 ALU shaders) + `alusv` (25 single-var ALU shaders, 13 s, `$PVRSP/alu/out_sv`), merged in `pvr/tools/solver/alu.py` (`f8cd8f5`): `fmul/32b` **0 unknown bits**, `fmulk/32b` `dst` decoded, `int/64b` `hi/lo/dst` decoded.
    - `capds1` (4 depth/stencil jobs, 4/4 PASS, `$PVRSP/capds1/out`): exact 20-word diff identified.
 
 **Immediate next steps (in order):**
-1. **Bind guest data (texture + vertex/uniform) for `displayPresentVertex+displayPresentFragment`:** Replace the vendor scratch draw's texture/data with the guest's actual texture & buffers via `extra.imports` + PDS descriptor, then verify **pixel-diff = 0** vs Vulkan in `Shadow` mode.
-2. **First real `Replace` pass:** Once pixel-diff = 0 is verified on `displayPresent`, enable `SMELT_HYBRID=replace` for that pass.
-3. **Expand pass coverage:** `bridge-depth-stencil` (`33/117`), `reload.bin` (`IosLoad`) for `c0 load` passes.
+1. **Verify `shadow-compare` (`bad=0` pixel-diff) on `displayPresent`:** `shadow54` (with `OffloadTarget::read` using `get_bytes_any` + `shadow-compare` log).
+2. **First real `Replace` pass:** Once `bad=0` is verified on `displayPresent`, enable `SMELT_HYBRID=replace` for that pass.
+3. **Generalize guest data binding & multi-draw:** Per-draw guest buffers/textures + `bridge-pipeline` / MSAA for Home & Control Center.
 
 ---
 
