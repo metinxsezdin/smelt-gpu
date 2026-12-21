@@ -311,6 +311,14 @@ mod gpu {
                     } else {
                         eprintln!("smelt-hybrid: kick-eor U_EOR {:#x} NOT FOUND in snap", smelt_cmd::fixed::U_EOR);
                     }
+                    if let Some((i, at)) = s.find(0xf0_4002_0000, 8) {
+                        let ts = smelt_cmd::build::target_state(&desc);
+                        eprintln!("smelt-hybrid: kick-target-state patched 0xf040020000 old={:08x?} -> new={:08x?}",
+                            &s.bufs[i].words[at..at + 4], &ts.words[..4]);
+                        s.bufs[i].words[at..at + 8].copy_from_slice(&ts.words[..8]);
+                    } else {
+                        eprintln!("smelt-hybrid: kick-target-state 0xf040020000 NOT FOUND in snap");
+                    }
                 }
                 if let Some((i, at)) = s.find(0xeb_0000_2000, 14) {
                     let w = &mut s.bufs[i].words[at..at + 14];
