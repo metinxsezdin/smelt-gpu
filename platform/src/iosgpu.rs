@@ -621,13 +621,20 @@ mod gpu {
         }
         fn kick(&mut self, job: &IosJob, blocks: &[IosBlock]) -> Result<Kicked, Step> {
             self.ran = false;
+            let skip_blocks = std::env::var("SMELT_KICK_SKIP_BLOCKS").map(|v| v == "1").unwrap_or(false);
             let (mut snap, tex_state_vas) = match &self.placed {
                 // Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
-                Some((p, false)) if self.allow_vendor_data => (assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0, p.tex_state_vas.as_slice()),
+                Some((p, false)) if self.allow_vendor_data => {
+                    let s = if skip_blocks { p.snap.clone() } else { assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0 };
+                    (s, p.tex_state_vas.as_slice())
+                }
                 // vcown v2 proved the vendor job's own draw data only; a guest's buffers/textures are not placed
                 Some((_, false)) => return Err(Step::Refuse("vendor draw placed, but the job's data (vertex/index buffers, \
                     textures) is not placed: v2 drew the vendor job's own data; writing the guest's there is not measured".into())),
-                Some((p, true)) => (assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0, p.tex_state_vas.as_slice()),
+                Some((p, true)) => {
+                    let s = if skip_blocks { p.snap.clone() } else { assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0 };
+                    (s, p.tex_state_vas.as_slice())
+                }
                 None => {
                     if let Some(why) = self.base.data_refusal(job) {
                         return Err(Step::Refuse(why));
@@ -637,7 +644,7 @@ mod gpu {
             };
             let textures = crate::guest_tex::bind_draw_textures(&mut snap, &job.draws, tex_state_vas);
             let blocks_info: Vec<String> = blocks.iter().map(|b| format!("{:#x}({}w:{})", b.va, b.words.len(), b.name)).collect();
-            eprintln!("smelt-hybrid: ios-exec: blocks={} {:?}", blocks.len(), blocks_info);
+            eprintln!("smelt-hybrid: ios-exec: skip_blocks={skip_blocks} blocks={} {:?}", blocks.len(), blocks_info);
             let k = self.kicker.kick(&snap, &textures)?;
             self.ran = true;
             Ok(k)

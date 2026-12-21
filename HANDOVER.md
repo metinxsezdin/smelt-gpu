@@ -1,8 +1,8 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `85414e3`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `5b844e1`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-22 — `main` at `85414e3`)
+## 1a. Latest State (2026-12-22 — `main` at `5b844e1`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
@@ -37,6 +37,13 @@ Read this first. It assumes no knowledge of earlier conversations.
 - **`shadow86` (`85414e3`, `SMELT_KICK_PM4_780=1`):** **100% proved `780x1740` target writes real pixels inside `gpu-host`!**
   `pm4-780x1740-fork: res=Ok(Timing { kick_us: 792, ta_us: 1309, d3_us: 1311 }) nonzero_bytes=2304 first8=[40, 00, 00, ff, 40, 00, 00, ff]` (**1.31 ms**, 0 hangs/faults/crashes).
   Only remaining layer: `vcown::place_many` + `assemble_on` placing `displayPresent` on top of `pm4`.
+- **`shadow87` (`5b844e1`):** Logged the exact 5 `assemble_on` blocks applied on top of `pm4`:
+  1. `0xda0001d684(1w:bg USC start: tile mask)`
+  2. `0xda0001d784(1w:prbg USC start descriptor (none))`
+  3. `0xe000249400(16w:partial-render store program)`
+  4. `0xed00000d18(1w:0xed entry word 2)`
+  5. `0x8001d85118(1w:draw ISPA (bit 25 blend))`
+  - Next: bisect `assemble_on` blocks vs `vcown::place_many` via `SMELT_KICK_SKIP_BLOCKS=1`.
 
 **Progress `shadow66`–`shadow71` (`0cdc316`):**
 - **`shadow66` (`a8c77be`):** Moved `RELOCATED_TARGET_VA` from `0x80_0200_0000` (bit 25 = 1) to `0x80_0080_0000` (bit 25 = 0, proven `usc_addr_words` range); kept `base_hi >= 0x80_0300_0000`. Also cleaned `guest_tex.rs` `unused_unsafe` and added `stb` VA to `vcown.rs` error. Clean run (`ta_us=1980 d3_us=3731`), still `nonzero_bytes=0`.
