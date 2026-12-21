@@ -280,14 +280,22 @@ mod gpu {
         fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             let kick_start = Instant::now();
             if let Some(mut pm4_snap) = self.raw_pm4.take() {
+                let is_780 = std::env::var("SMELT_KICK_PM4_780").map(|v| v == "1").unwrap_or(false);
+                let (w, h) = if is_780 { (780u32, 1740u32) } else { (32u32, 32u32) };
                 let mut d32 = smelt_cmd::desc::Desc::new(smelt_cmd::desc::Target {
-                    width: 32,
-                    height: 32,
+                    width: w,
+                    height: h,
                     tiling: smelt_cmd::desc::Tiling::Linear,
                     format: smelt_cmd::desc::Format::Bgra8,
                 });
-                if std::env::var("SMELT_KICK_PM4_32_RELOC").map(|v| v == "1").unwrap_or(false) {
+                let do_reloc = is_780 || std::env::var("SMELT_KICK_PM4_32_RELOC").map(|v| v == "1").unwrap_or(false);
+                if do_reloc {
                     d32.layout.image = RELOCATED_TARGET_VA;
+                    if is_780 {
+                        let base_hi = ((d32.layout.image + d32.layout.image_size + 0x00ff_ffff) & !0x00ff_ffff).max(0x80_0300_0000);
+                        d32.layout.vertex = base_hi;
+                        d32.layout.readback = base_hi + 0x1000;
+                    }
                     if let Some((i, at)) = pm4_snap.find(smelt_cmd::fixed::U_EOR, 2) {
                         let [e0, e1] = smelt_cmd::size::usc_addr_words(d32.layout.image);
                         pm4_snap.bufs[i].words[at] = e0;
@@ -316,9 +324,10 @@ mod gpu {
                 let pid = unsafe { fork() };
                 if pid == 0 {
                     let r32 = self.exec.run_replay(&d32, &pm4_snap, &replay32, &[]);
-                    let px32 = self.exec.target_bytes(32 * 32 * 4).unwrap_or_default();
+                    let nbytes = (w as usize) * (h as usize) * 4;
+                    let px32 = self.exec.target_bytes(nbytes).unwrap_or_default();
                     let nz32 = px32.iter().filter(|&&b| b != 0).count();
-                    eprintln!("smelt-hybrid: pm4-32x32-fork: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", &px32[..px32.len().min(8)]);
+                    eprintln!("smelt-hybrid: pm4-{}x{}-fork: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", w, h, &px32[..px32.len().min(8)]);
                     unsafe { _exit(0) };
                 } else if pid > 0 {
                     let mut st = 0i32;
