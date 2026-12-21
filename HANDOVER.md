@@ -1,8 +1,8 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `c91a1b0`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `85414e3`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-22 — `main` at `c91a1b0`)
+## 1a. Latest State (2026-12-22 — `main` at `85414e3`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
@@ -34,6 +34,9 @@ Read this first. It assumes no knowledge of earlier conversations.
   - **`shadow85` (`SMELT_KICK_PM4_32=1 SMELT_KICK_PM4_32_RELOC=1`):** **100% proved `U_EOR` + `target_state` relocation to `0x80_0080_0000` works on hardware!**
     `pm4-32x32-fork: res=Ok(Timing { kick_us: 1310, ta_us: 1831, d3_us: 1836 }) nonzero_bytes=2048 first8=[40, 00, 00, ff, 40, 00, 00, ff]` (**1.84 ms**, 0 hangs/faults/crashes).
   - Remaining gap is purely `780x1740` / `displayPresent` draw layer (relocation, `TextureStateHeap`, `U_EOR`, `target_state`, and `gpu-host` memory path are all verified).
+- **`shadow86` (`85414e3`, `SMELT_KICK_PM4_780=1`):** **100% proved `780x1740` target writes real pixels inside `gpu-host`!**
+  `pm4-780x1740-fork: res=Ok(Timing { kick_us: 792, ta_us: 1309, d3_us: 1311 }) nonzero_bytes=2304 first8=[40, 00, 00, ff, 40, 00, 00, ff]` (**1.31 ms**, 0 hangs/faults/crashes).
+  Only remaining layer: `vcown::place_many` + `assemble_on` placing `displayPresent` on top of `pm4`.
 
 **Progress `shadow66`–`shadow71` (`0cdc316`):**
 - **`shadow66` (`a8c77be`):** Moved `RELOCATED_TARGET_VA` from `0x80_0200_0000` (bit 25 = 1) to `0x80_0080_0000` (bit 25 = 0, proven `usc_addr_words` range); kept `base_hi >= 0x80_0300_0000`. Also cleaned `guest_tex.rs` `unused_unsafe` and added `stb` VA to `vcown.rs` error. Clean run (`ta_us=1980 d3_us=3731`), still `nonzero_bytes=0`.
