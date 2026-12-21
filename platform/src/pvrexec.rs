@@ -109,7 +109,13 @@ mod draw {
             let hidden_list = extra.hidden.unwrap_or(&own_hidden);
             let use_tdm = std::env::var("SMELT_KICK_TDM").map(|v| v == "1").unwrap_or(false);
             let import_va = if use_tdm { d.layout.readback } else { d.layout.image };
+            const TS_BASE: u64 = 0xf0_0001_0000;
+            const TS_SIZE: u64 = 0x4000_0000;
+            let has_ts_in_snap = snap.bufs.iter().any(|b| (b.flags >> 63) != 0 && b.va >= TS_BASE && b.va < TS_BASE + TS_SIZE);
             for &(va, size, flags, name) in hidden_list {
+                if has_ts_in_snap && va >= TS_BASE && va < TS_BASE + TS_SIZE {
+                    continue;
+                }
                 if va == import_va {
                     // SAFETY: the caller's contract for `target`.
                     unsafe { imports.import_at(va, target, size) }?;
@@ -123,11 +129,13 @@ mod draw {
             }
             let pages: Vec<u32> = (1..=0x17f).collect();
             bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
-            const TS_BASE: u64 = 0xf0_0001_0000;
-            const TS_SIZE: u64 = 0x4000_0000;
             let mut ts_bufs: Vec<(u64, &[u32])> = Vec::new();
             for (k, b) in snap.bufs.iter().enumerate() {
                 let size = 4 * b.words.len() as u64;
+                if (b.flags >> 63) != 0 && b.va >= TS_BASE && b.va < TS_BASE + TS_SIZE {
+                    ts_bufs.push((b.va, &b.words));
+                    continue;
+                }
                 let overlaps_hidden = hidden_list.iter().any(|&(va, sz, _, _)| b.va < va + sz && va < b.va + size);
                 let overlaps_spill = b.va < VA_SPILL + 0x24_0000 && VA_SPILL < b.va + size;
                 let overlaps_imports = extra.imports.iter().any(|&(va, _, sz)| b.va < va + sz && va < b.va + size);
@@ -137,10 +145,6 @@ mod draw {
                 }
                 if size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30 {
                     return Err(input(format!("tri_va.bin record {k}")).into());
-                }
-                if (b.flags >> 63) != 0 && b.va >= TS_BASE && b.va < TS_BASE + TS_SIZE {
-                    ts_bufs.push((b.va, &b.words));
-                    continue;
                 }
                 let flags = if b.flags >> 32 != 0 { 0x333 } else { b.flags };
                 let g = bufs.add(mem.alloc(Place::At(b.va), size, flags, SUB)?);
