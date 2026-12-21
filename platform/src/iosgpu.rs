@@ -349,6 +349,12 @@ mod gpu {
             } else {
                 snap
             };
+            if let Some((bi, at)) = snap_ref.find(0xeb_0000_2000, 34) {
+                eprintln!("smelt-hybrid: kick-vdm: {:08x?}", &snap_ref.bufs[bi].words[at..at + 34]);
+            }
+            if let Some((bi, at)) = snap_ref.find(0x80_0039_7000, 0x1b0 / 4) {
+                eprintln!("smelt-hybrid: kick-consts+120: {:08x?}", &snap_ref.bufs[bi].words[at + 0x120 / 4..at + 0x1b0 / 4]);
+            }
             let r = self.exec.run_replay(&desc, snap_ref, &self.replay, textures);
             let kicked = Instant::now();
             let target_va = self.desc.layout.image;
