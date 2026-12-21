@@ -1,15 +1,22 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `0cdc316`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `f090f21`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-22 — `main` at `0cdc316`)
+## 1a. Latest State (2026-12-22 — `main` at `f090f21`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
 - Staged base on phone: `/data/local/tmp/smelt-pm4/{tri.cmd, tri_va.bin, reload.bin}` (~1.26 MiB, `0666`).
 - **Fast builds:** `[profile.dev-fast]` in `platform/hybrid-lib/Cargo.toml` (`c40a6df`) cuts incremental Android builds from ~90 s to **3.1–4.2 s**.
 
-**Progress `shadow66`–`shadow71` (`main` `0cdc316`):**
+**BREAKTHROUGH `shadow79` (`f090f21`) — FIRST LIVE GPU PIXELS WRITTEN BY SMELT INSIDE `gpu-host`:**
+- **`shadow72`–`shadow78`:** Isolated `pm4-32x32` inside `gpu-host` (`SMELT_KICK_PM4_32=1`); ruled out `780x1740`, `U_EOR`, `target_state`, `TA`, `MAP_SHARED`/`MAP_PRIVATE`, in-process Vulkan (`fork()`), and `TDM`. Confirmed `pm4.sh` (`rawtex`) passes `1024/1024 ALLOK` on the same phone and SHA-256 matches.
+- **Root cause found in `pvr/rawtex.c:320`:** Bit-63 texture-state pages (`0xf0_0001_0000`, `0xf0_4000_f000`) MUST be mapped via `TextureStateHeap` (`6.33`), not `mem.alloc`. `pvrexec.rs` was skipping `0xf0_0001_0000` in `overlaps_hidden` before `TextureStateHeap` could write it!
+- **`shadow79` (`f090f21`):** Classified bit-63 texture-state pages before `overlaps_hidden` and skipped `hidden_list` alloc for them. **RESULT:**
+  `pm4-32x32-fork: res=Ok(Timing { kick_us: 1029, ta_us: 2153, d3_us: 2159 }) nonzero_bytes=2048 first8=[40, 00, 00, ff, 40, 00, 00, ff]` — exact `CLEAR_WORD = 0xff400000` written directly by PowerVR GPU into Smelt's `HostRegion` inside `gpu-host` (**2.16 ms**, 0 hangs/faults/crashes)!
+- **`shadow80` (`780x1740` `displayPresent`):** `kick_us=630 ta_us=1521 d3_us=1607`, 0 hangs/crashes, still `nonzero_bytes=0`. Next: diff `780x1740` `displayPresent` (`0xf0_4003_1000` / `0x80_0080_0000`) against the now-working `pm4-32x32` path.
+
+**Progress `shadow66`–`shadow71` (`0cdc316`):**
 - **`shadow66` (`a8c77be`):** Moved `RELOCATED_TARGET_VA` from `0x80_0200_0000` (bit 25 = 1) to `0x80_0080_0000` (bit 25 = 0, proven `usc_addr_words` range); kept `base_hi >= 0x80_0300_0000`. Also cleaned `guest_tex.rs` `unused_unsafe` and added `stb` VA to `vcown.rs` error. Clean run (`ta_us=1980 d3_us=3731`), still `nonzero_bytes=0`.
 - **`shadow67` (`26a99ea`):** Confirmed `0xf0_4002_0000` is all zeros in `snap` (not `pm4`'s real `target_state`).
 - **`shadow68` (`ff052dc`):** Scanned `snap.bufs` for `[f806221c, 00007c00, 0036f000, 4007c080]`, found real `pm4` `target_state` at **`va=0xf0_4003_1000`**, patched it with `build::target_state(&desc)`. Clean run (`kick_us=24 ta_us=1013 d3_us=1093`, 0 hangs/crashes), still `nonzero_bytes=0`.
