@@ -155,7 +155,12 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
             usage: t.usage,
             ..TextureDesc::default()
         };
-        let bytes = if present_tex_id == Some(*id) && t.width > 0 && t.height > 0 {
+        static READ_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let bytes = if present_tex_id == Some(*id)
+            && t.width > 0
+            && t.height > 0
+            && !READ_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
             let bpp = crate::caps::bpp(t.pixel_format).unwrap_or(4) as usize;
             let b = t.bytes(t.width as usize * bpp);
             if b.is_none() {
