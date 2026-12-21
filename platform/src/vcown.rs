@@ -349,6 +349,7 @@ pub struct VendorFound {
     /// The vertex and per-pixel USC programs (va, words).
     pub vertex: (u64, Vec<u32>),
     pub fragment: (u64, Vec<u32>),
+    pub tex_state_va: Option<u64>,
 }
 
 fn rd(s: &Snapshot, a: u64, n: usize) -> Result<Vec<u32>, String> {
@@ -489,6 +490,7 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         pages,
         vertex: pick("VDM w20-26 vertex")?,
         fragment: pick("0xed entry word 0 (per-pixel)")?,
+        tex_state_va: ranges.iter().find(|r| r.why.contains("image-state")).map(|r| r.start),
     })
 }
 
@@ -503,6 +505,8 @@ pub struct Placed {
     pub second_word: u64,
     /// Every word written, with its reason (mkvcown words.txt).
     pub log: Vec<String>,
+    /// Vendor texture image-state VA (if reached).
+    pub tex_state_va: Option<u64>,
 }
 
 struct Put<'a> {
@@ -660,7 +664,7 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     // 6. TA record w0/w2 = the vendor's (targets checked equal above).
     p.put(rec, vr[0], "TA +0x18 state record w0 (vendor's)")?;
     p.put(rec + 8, vr[2], "TA +0x18 state record w2 (vendor's)")?;
-    Ok(Placed { snap: s, ispa_va: f.state_block + 8, clear_values: srcs[0], second_word: srcs[1], log })
+    Ok(Placed { snap: s, ispa_va: f.state_block + 8, clear_values: srcs[0], second_word: srcs[1], log, tex_state_va: f.tex_state_va })
 }
 
 fn rd_found(f: &VendorFound, a: u64) -> Result<u32, String> {

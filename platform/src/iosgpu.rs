@@ -190,9 +190,12 @@ mod gpu {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    /// Guest texture import VA (well above `RELOCATED_TARGET_VA` 0x80_0200_0000 + 5.4 MB).
+    pub const GUEST_TEX_VA: u64 = 0x80_0400_0000;
+
     /// Submits an assembled snapshot. `picture` gives c0 (BGRA8 rows) after the fence.
     pub trait Kicker: Send {
-        fn kick(&mut self, snap: &Snapshot) -> Result<Kicked, Step>;
+        fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step>;
         fn picture(&mut self, w: u32, h: u32) -> Result<Pixels, Step>;
         fn poison_keep(&self);
         fn hung(&self) -> bool;
@@ -268,7 +271,7 @@ mod gpu {
     }
 
     impl Kicker for ReplayKicker {
-        fn kick(&mut self, snap: &Snapshot) -> Result<Kicked, Step> {
+        fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             let kick_start = Instant::now();
             let patched;
             let snap_ref = if self.desc.layout.image != PM4_TARGET_VA {
@@ -283,11 +286,25 @@ mod gpu {
             } else {
                 snap
             };
-            let r = self.exec.run_replay(&self.desc, snap_ref, &self.replay, &[]);
+            let r = self.exec.run_replay(&self.desc, snap_ref, &self.replay, textures);
             let kicked = Instant::now();
+            let target_va = self.desc.layout.image;
+            let size = (self.desc.target.width, self.desc.target.height);
             let fence = match r {
-                Ok(_) => FenceWait::Signalled,
-                Err(ExecError::Hang { timed_out, .. }) => if timed_out { FenceWait::TimedOut } else { FenceWait::Failed },
+                Ok(t) => {
+                    eprintln!(
+                        "smelt-hybrid: replay-kick: ok kick_us={} ta_us={} d3_us={} target_va={:#x} size={}x{}",
+                        t.kick_us, t.ta_us, t.d3_us, target_va, size.0, size.1,
+                    );
+                    FenceWait::Signalled
+                }
+                Err(ExecError::Hang { what, after_us, timed_out, timing, picture_read }) => {
+                    eprintln!(
+                        "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} picture_read={picture_read} target_va={:#x} size={}x{}",
+                        timing.kick_us, timing.ta_us, timing.d3_us, target_va, size.0, size.1,
+                    );
+                    if timed_out { FenceWait::TimedOut } else { FenceWait::Failed }
+                }
                 Err(e) => return Err(Step::Fault(format!("kick: {e:?}"))),
             };
             Ok(Kicked { fence: Box::new(Decided(fence)), kick_start, kicked })
@@ -308,7 +325,7 @@ mod gpu {
     /// Dry-run kicker: lets `IosExec::layout` run (`vcown::place`) without ever touching the GPU.
     pub struct NoKick;
     impl Kicker for NoKick {
-        fn kick(&mut self, _: &Snapshot) -> Result<Kicked, Step> {
+        fn kick(&mut self, _: &Snapshot, _: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             Err(Step::Refuse("shadow-planned: layout OK; no GPU kick (dry-run)".into()))
         }
         fn picture(&mut self, _: u32, _: u32) -> Result<Pixels, Step> {
@@ -331,11 +348,11 @@ mod gpu {
         }
     }
     impl<K: Kicker> Kicker for OneShotKicker<K> {
-        fn kick(&mut self, snap: &Snapshot) -> Result<Kicked, Step> {
+        fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             if self.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 return Err(Step::Refuse("single-shot submit already ran".into()));
             }
-            self.inner.kick(snap)
+            self.inner.kick(snap, textures)
         }
         fn picture(&mut self, w: u32, h: u32) -> Result<Pixels, Step> {
             self.inner.picture(w, h)
@@ -391,21 +408,59 @@ mod gpu {
         }
         fn kick(&mut self, job: &IosJob, blocks: &[IosBlock]) -> Result<Kicked, Step> {
             self.ran = false;
-            let snap = match &self.placed {
+            let (mut snap, tex_state_va) = match &self.placed {
                 // Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
-                Some((p, false)) if self.allow_vendor_data => assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0,
+                Some((p, false)) if self.allow_vendor_data => (assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0, p.tex_state_va),
                 // vcown v2 proved the vendor job's own draw data only; a guest's buffers/textures are not placed
                 Some((_, false)) => return Err(Step::Refuse("vendor draw placed, but the job's data (vertex/index buffers, \
                     textures) is not placed: v2 drew the vendor job's own data; writing the guest's there is not measured".into())),
-                Some((p, true)) => assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0,
+                Some((p, true)) => (assemble_on(&p.snap, blocks).map_err(Step::Refuse)?.0, p.tex_state_va),
                 None => {
                     if let Some(why) = self.base.data_refusal(job) {
                         return Err(Step::Refuse(why));
                     }
-                    self.base.assemble(blocks).map_err(Step::Refuse)?.0
+                    (self.base.assemble(blocks).map_err(Step::Refuse)?.0, None)
                 }
             };
-            let k = self.kicker.kick(&snap)?;
+            let mut textures: Vec<(u64, Arc<crate::pvrexec::HostRegion>)> = Vec::new();
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let (Some(ts_va), Some(d0)) = (tex_state_va, job.draws.first()) {
+                if let (Some(bytes), Some(&(_, _, tw, th))) = (
+                    d0.fragment_tex0_bytes.as_deref(),
+                    d0.fragment_textures.iter().find(|t| t.0 == 0),
+                ) {
+                    if !bytes.is_empty() && tw > 0 && th > 0 {
+                        if let Some((bi, at)) = snap.find(ts_va, 4) {
+                            unsafe extern "C" {
+                                fn mmap(addr: *mut std::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut std::ffi::c_void;
+                                fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+                            }
+                            let len = bytes.len().next_multiple_of(4096);
+                            let ptr = unsafe { mmap(std::ptr::null_mut(), len, 1 | 2, 0x01 | 0x20, -1, 0) };
+                            if ptr != !0usize as *mut std::ffi::c_void {
+                                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
+                                let addr = ptr as usize;
+                                let region = Arc::new(unsafe {
+                                    crate::pvrexec::HostRegion::new(ptr as *mut u8, len, Some(Box::new(move || {
+                                        let _ = munmap(addr as *mut std::ffi::c_void, len);
+                                    })))
+                                });
+                                let w = &mut snap.bufs[bi].words[at..at + 4];
+                                let wm1 = (tw - 1) as u32;
+                                let hm1 = (th - 1) as u32;
+                                w[0] = (w[0] & !(0x1f << 27)) | ((wm1 & 0x1f) << 27);
+                                w[1] = (w[1] & !0x00ff_ffff) | ((wm1 >> 5) & 0x3ff) | ((hm1 & 0x3fff) << 10);
+                                w[2] = GUEST_TEX_VA as u32;
+                                w[3] = (w[3] & !0xff) | (((GUEST_TEX_VA >> 32) & 0xff) as u32);
+                                eprintln!("smelt-hybrid: guest-tex0 bound va={GUEST_TEX_VA:#x} {tw}x{th} ({} bytes) ts_va={ts_va:#x}", bytes.len());
+                                textures.push((GUEST_TEX_VA, region));
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tex_state_va;
+            let k = self.kicker.kick(&snap, &textures)?;
             self.ran = true;
             Ok(k)
         }

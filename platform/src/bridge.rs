@@ -130,6 +130,18 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
             return Err(no("bridge-pipeline", format!("{id:#x} not recorded")));
         }
     }
+    let is_display_present = rec.pipelines.values().any(|p| {
+        p.vertex.name == "displayPresentVertex"
+            && p.fragment.as_ref().is_some_and(|f| f.name == "displayPresentFragment")
+    });
+    let present_tex_id = if is_display_present {
+        rec.cmds.iter().find_map(|c| match c {
+            RecCmd::FragmentTexture { index: 0, texture: Some(id) } => Some(*id),
+            _ => None,
+        })
+    } else {
+        None
+    };
     for (id, t) in &rec.textures {
         let desc = TextureDesc {
             texture_type: t.texture_type,
@@ -143,8 +155,13 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
             usage: t.usage,
             ..TextureDesc::default()
         };
-        // No pixels: the plan reads none (as the decoder's list, whose textures are never uploaded here).
-        refs.textures.insert(ObjId(*id), PvrTexture::make(TextureData { desc, bytes: Box::default() }));
+        let bytes = if present_tex_id == Some(*id) && t.width > 0 && t.height > 0 {
+            let bpp = crate::caps::bpp(t.pixel_format).unwrap_or(4) as usize;
+            t.bytes(t.width as usize * bpp).map(Vec::into_boxed_slice).unwrap_or_default()
+        } else {
+            Box::default()
+        };
+        refs.textures.insert(ObjId(*id), PvrTexture::make(TextureData { desc, bytes }));
     }
     for id in buffers {
         if refs.buffers.contains_key(&ObjId(id)) {

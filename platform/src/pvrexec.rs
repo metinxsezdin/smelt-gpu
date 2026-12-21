@@ -125,8 +125,9 @@ mod draw {
                 let size = 4 * b.words.len() as u64;
                 let overlaps_hidden = hidden_list.iter().any(|&(va, sz, _, _)| b.va < va + sz && va < b.va + size);
                 let overlaps_spill = b.va < VA_SPILL + 0x24_0000 && VA_SPILL < b.va + size;
-                if overlaps_hidden || overlaps_spill {
-                    eprintln!("smelt-hybrid: skip snap.buf[{k}] va={:#x} size={:#x} (overlaps hidden/spill)", b.va, size);
+                let overlaps_imports = extra.imports.iter().any(|&(va, _, sz)| b.va < va + sz && va < b.va + size);
+                if overlaps_hidden || overlaps_spill || overlaps_imports {
+                    eprintln!("smelt-hybrid: skip snap.buf[{k}] va={:#x} size={:#x} (overlaps hidden/spill/imports)", b.va, size);
                     continue;
                 }
                 if size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30 {
@@ -949,6 +950,8 @@ pub struct IosDrawPlan {
     pub fragment_buffers: Vec<(u64, u64)>,
     /// (index, format, width, height).
     pub fragment_textures: Vec<(u64, u64, u64, u64)>,
+    /// Optional CPU bytes for slot-0 fragment texture (populated only when requested, e.g. displayPresent).
+    pub fragment_tex0_bytes: Option<Vec<u8>>,
     pub fragment_samplers: Vec<(u64, [u64; 3])>,
     pub viewport: [f64; 6],
     pub scissor: [u64; 4],
@@ -1128,9 +1131,18 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
         let mut fbs: Vec<(u64, u64)> = d.fragment_buffers.iter().map(|(k, b, id, _)| (*k, buf_len(id) - b.len() as u64)).collect();
         fbs.sort();
         let mut texs = Vec::new();
+        let mut tex0_bytes = None;
         for (k, t) in &d.fragment_textures {
             let td = tex_desc(t).ok_or_else(|| ExecError::Translate(Missing::Malformed(format!("fragment texture {k} not kept"))))?;
             texs.push((*k, td.pixel_format, td.width, td.height));
+            if *k == 0 {
+                if let Some(tex_obj) = list.refs.textures.get(t) {
+                    let b = &tex_obj.0.d.lock().bytes;
+                    if !b.is_empty() {
+                        tex0_bytes = Some(b.to_vec());
+                    }
+                }
+            }
         }
         texs.sort();
         let mut smps = d.fragment_samplers.clone();
@@ -1157,6 +1169,7 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
             vertex_buffers: vbs,
             fragment_buffers: fbs,
             fragment_textures: texs,
+            fragment_tex0_bytes: tex0_bytes,
             fragment_samplers: smps,
             viewport,
             scissor,
