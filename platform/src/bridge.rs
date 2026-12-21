@@ -157,7 +157,11 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
         };
         let bytes = if present_tex_id == Some(*id) && t.width > 0 && t.height > 0 {
             let bpp = crate::caps::bpp(t.pixel_format).unwrap_or(4) as usize;
-            t.bytes(t.width as usize * bpp).map(Vec::into_boxed_slice).unwrap_or_default()
+            let b = t.bytes(t.width as usize * bpp);
+            if b.is_none() {
+                eprintln!("smelt-hybrid: bridge present_tex id={id:#x} {}x{} fmt={} bytes() returned None", t.width, t.height, t.pixel_format);
+            }
+            b.map(Vec::into_boxed_slice).unwrap_or_default()
         } else {
             Box::default()
         };

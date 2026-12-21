@@ -490,7 +490,7 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         pages,
         vertex: pick("VDM w20-26 vertex")?,
         fragment: pick("0xed entry word 0 (per-pixel)")?,
-        tex_state_va: ranges.iter().find(|r| r.why.contains("image-state")).map(|r| r.start),
+        tex_state_va: ranges.iter().find(|r| r.why.contains("image-state") || r.why.contains("image entry")).map(|r| r.start),
     })
 }
 
