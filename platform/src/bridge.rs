@@ -200,11 +200,17 @@ fn fn_ref(f: &Arc<RecFn>) -> Result<FnRef, Refusal> {
 
 /// As `m4::render_pipeline` keeps a pipeline (and refuses what it refuses).
 fn pipeline(p: &RecPipeline) -> Result<PvrRenderPipeline, Refusal> {
-    if p.raster_sample_count > 1 || p.depth_pixel_format != 0 || p.stencil_pixel_format != 0 {
-        return Err(no("bridge-pipeline", "multisample, depth or stencil"));
+    if p.raster_sample_count > 1 {
+        return Err(no("bridge-pipeline:multisample", format!("raster_sample_count={}", p.raster_sample_count)));
+    }
+    if p.depth_pixel_format != 0 || p.stencil_pixel_format != 0 {
+        return Err(no(
+            "bridge-pipeline:depth-stencil",
+            format!("depth={} stencil={}", p.depth_pixel_format, p.stencil_pixel_format),
+        ));
     }
     if let Some((_, f)) = p.colors.iter().find(|(_, f)| crate::caps::kept_bpp(*f).is_none()) {
-        return Err(no("bridge-pipeline", format!("colour format {f}")));
+        return Err(no("bridge-pipeline:format", format!("colour format {f}")));
     }
     Ok(PvrRenderPipeline::make(RenderPipelineData {
         vertex: fn_ref(&p.vertex)?,

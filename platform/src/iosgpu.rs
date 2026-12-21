@@ -274,20 +274,44 @@ mod gpu {
         fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             let kick_start = Instant::now();
             let patched;
-            let needs_patch = self.desc.layout.image != PM4_TARGET_VA
-                || self.desc.target.width != 32
-                || self.desc.target.height != 32;
+            let mut desc = self.desc.clone();
+            let needs_patch = desc.layout.image != PM4_TARGET_VA
+                || desc.target.width != 32
+                || desc.target.height != 32;
             let snap_ref = if needs_patch {
+                // Relocate hidden(d) buffers (vertex, readback, ta_buf, extra) above RELOCATED_TARGET_VA + image_size
+                // so they never overlap vendor draw-state buffers (e.g. 0x80_0137_8000) in snap.bufs.
+                let base_hi = (desc.layout.image + desc.layout.image_size + 0x00ff_ffff) & !0x00ff_ffff;
+                desc.layout.vertex = base_hi;
+                desc.layout.readback = base_hi + 0x1000;
+                let after_rb = (desc.layout.readback + desc.layout.readback_size + 0xffff) & !0xffff;
+                desc.layout.ta_buf = after_rb;
+                if desc.layout.ta_buf_size != 0 {
+                    desc.layout.ta_ctrl = desc.layout.ta_buf;
+                }
+                desc.layout.extra = (desc.layout.ta_buf + desc.layout.ta_buf_size + 0xffff) & !0xffff;
+
                 let mut s = snap.clone();
-                if self.desc.layout.image != PM4_TARGET_VA {
+                if desc.layout.image != PM4_TARGET_VA {
                     if let Some((i, at)) = s.find(smelt_cmd::fixed::U_EOR, 2) {
-                        let [e0, e1] = smelt_cmd::size::usc_addr_words(self.desc.layout.image);
+                        let [e0, e1] = smelt_cmd::size::usc_addr_words(desc.layout.image);
                         s.bufs[i].words[at] = e0;
                         s.bufs[i].words[at + 1] = e1;
                     }
                 }
+                if let Some((i, at)) = s.find(0xeb_0000_2000, 14) {
+                    let w = &mut s.bufs[i].words[at..at + 14];
+                    if w[7] == 0x0900_0000 && w[11] == 0x0900_0000 {
+                        let ww = desc.target.width << 16;
+                        let hh = desc.target.height << 16;
+                        w[8] = ww;
+                        w[9] = hh;
+                        w[12] = ww;
+                        w[13] = hh;
+                    }
+                }
                 if let Some(d3) = s.parts.get_mut("3D") {
-                    let built = smelt_cmd::build::d3(&self.desc);
+                    let built = smelt_cmd::build::d3(&desc);
                     let bw = &built.words;
                     for off in [0x68, 0x6c, 0x74, 0x78, 0x7c, 0x80, 0x84, 0x88, 0x90, 0x94, 0xf8, 0xfc, 0x100, 0x104, 0x10c] {
                         let idx = off / 4;
@@ -301,7 +325,7 @@ mod gpu {
             } else {
                 snap
             };
-            let r = self.exec.run_replay(&self.desc, snap_ref, &self.replay, textures);
+            let r = self.exec.run_replay(&desc, snap_ref, &self.replay, textures);
             let kicked = Instant::now();
             let target_va = self.desc.layout.image;
             let size = (self.desc.target.width, self.desc.target.height);
