@@ -1,15 +1,23 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-21, `main` at `12bdfb5`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `0cdc316`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-21 — `main` at `12bdfb5`)
+## 1a. Latest State (2026-12-22 — `main` at `0cdc316`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
 - Staged base on phone: `/data/local/tmp/smelt-pm4/{tri.cmd, tri_va.bin, reload.bin}` (~1.26 MiB, `0666`).
 - **Fast builds:** `[profile.dev-fast]` in `platform/hybrid-lib/Cargo.toml` (`c40a6df`) cuts incremental Android builds from ~90 s to **3.1–4.2 s**.
 
-**Progress `shadow59`–`shadow65` (`main` `12bdfb5`):**
+**Progress `shadow66`–`shadow71` (`main` `0cdc316`):**
+- **`shadow66` (`a8c77be`):** Moved `RELOCATED_TARGET_VA` from `0x80_0200_0000` (bit 25 = 1) to `0x80_0080_0000` (bit 25 = 0, proven `usc_addr_words` range); kept `base_hi >= 0x80_0300_0000`. Also cleaned `guest_tex.rs` `unused_unsafe` and added `stb` VA to `vcown.rs` error. Clean run (`ta_us=1980 d3_us=3731`), still `nonzero_bytes=0`.
+- **`shadow67` (`26a99ea`):** Confirmed `0xf0_4002_0000` is all zeros in `snap` (not `pm4`'s real `target_state`).
+- **`shadow68` (`ff052dc`):** Scanned `snap.bufs` for `[f806221c, 00007c00, 0036f000, 4007c080]`, found real `pm4` `target_state` at **`va=0xf0_4003_1000`**, patched it with `build::target_state(&desc)`. Clean run (`kick_us=24 ta_us=1013 d3_us=1093`, 0 hangs/crashes), still `nonzero_bytes=0`.
+- **`shadow69` (`cb667ed`):** Logged `kick-d3` confirming all `3D` fields (`rd=0x20070 bg=(0x1d680,0x1d700,0x20080) eot=(0x1d780,0x1d800,0x20090) f8=0x182900 h16=0x6cb w16=0x30b row=0x30b`).
+- **`shadow70` (`0cdc316`):** Forced `0xff00_ff00` (opaque bright green) into `0x80_0039_71d0` (`clear_values`) via `SMELT_KICK_GREEN=1`; `ta_us=1367 d3_us=1467`, **still `nonzero_bytes=0`** — proving `3D` is not writing even the background clear to `0x80_0080_0000`. Confirmed `PvrExecutor::target_bytes` and `imports.import_at` readback path is clean.
+- **`shadow71`:** `SMELT_HYBRID_KICK_SIZE=32x32` refused all `780x1740` `displayPresent` passes at `layout` (`89/89`), as expected; needs a standalone `32x32` kick path to test `pm4` baseline inside `gpu-host`.
+
+**Progress `shadow59`–`shadow65` (`12bdfb5`):**
 - **`shadow59` (`5e32d2f`):** Added `sm0` logging on `Hang` with `picture_read=true`; wired `guest_tex` module in `lib.rs`.
 - **`shadow60` (`f6c4373`):** Verified `ta_buf`/`ta_ctrl` relocation was not the cause of the 60 ms TA HWR (`ta_us=58960`).
 - **`shadow61` (`a716c70`):** Logged `kick-vdm` and `kick-consts+120`, proving `displayPresent`'s draw constants live at `VDM+0x48 << 2` (e.g. `0x80_01d1_e000`), not `pm4`'s `0x80_0039_7000`.
