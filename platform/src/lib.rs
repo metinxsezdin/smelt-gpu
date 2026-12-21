@@ -25,6 +25,7 @@ pub mod pvrexec;
 pub mod pvrtex;
 pub mod pvrpresent;
 pub mod guestmem;
+pub mod guest_tex;
 pub mod iosgpu;
 pub mod vcown;
 #[cfg(feature = "hybrid")]

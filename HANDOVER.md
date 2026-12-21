@@ -1,16 +1,22 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-21, 04:15)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-21, `main` at `42caf8a`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-21, 04:15 — `main` at `c4c316c`)
+## 1a. Latest State (2026-12-21 — `main` at `42caf8a`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
-- **IMPORTANT — current phone state:** `shadow53` (`11fd9d13…`, `SMELT_HYBRID=shadow`, `SMELT_HYBRID_BASE=/data/local/tmp/smelt-pm4`, `SMELT_HYBRID_KICK` removed) is installed; iDroid is stopped (`am force-stop dev.idroid.panel`). Run `rollback.sh` whenever you want to return to stock `5eb6f4ad…`.
 - Staged base on phone: `/data/local/tmp/smelt-pm4/{tri.cmd, tri_va.bin, reload.bin}` (~1.26 MiB, `0666`).
 - **Fast builds:** `[profile.dev-fast]` in `platform/hybrid-lib/Cargo.toml` (`c40a6df`) cuts incremental Android builds from ~90 s to **3.1–4.2 s**.
 
-**Major breakthroughs completed (`main` `c4c316c`):**
+**Progress `shadow54`–`shadow58` (`main` `42caf8a`):**
+- **`shadow54` (`1935340`):** First live `780x1740` pixel comparison (`guest-tex0 bound va=0x8004000000 5428800 bytes`, `replay-kick: ok d3_us=1991`, `shadow-compare: bad=1357200 sm0=[00..00]`, 0 crashes).
+- **`shadow55` (`59f6d0d`):** Patched `snap.parts["3D"]` size/`ta_ctrl`/PBE words for non-32×32 targets; `sm0` still all zeros.
+- **`shadow56` (`b736ebf`):** Found & fixed `hidden(d)` `readback` buffer overlapping `snap.buf[14]` (`0x80_0137_8000` vendor draw-state buffer), patched VDM viewport/scissor, and split `bridge-pipeline` refusals into `multisample`/`depth-stencil`/`format` (proving 100% of `bridge-pipeline` refusals are `depth-stencil`).
+- **`shadow57` (`203a597`):** Raised `vendorgrab` scratch-draw wait from 250 ms to 1000 ms; with `SMELT_HYBRID_TIMEOUT_MS=2000`, `snap.buf[14]` is no longer skipped, `replay-kick: ok d3_us=2258`, `sm0` still zeros.
+- **`shadow58` (`42caf8a`):** Found & fixed `TA state_record` pointing at all-zero `0x80_0002_0d80` instead of `pm4`'s `0x80_0002_0e00`, plus `consts` (`0x80_0039_7000`) `32x32` tile counts/viewport; relaxed `bridge-pipeline:depth-stencil` when no draw has DS enabled; added `guest_tex.rs` multi-draw texture binding helper. First real `780x1740` TA+3D execution ran (`ta_us=59790 d3_us=59795 timed_out=false picture_read=true`, 0 crashes), stopped at 5 ms/20 ms hang limit for investigation.
+
+**Earlier breakthroughs (`c4c316c`):**
 1. **LIVE 5.4 MB iOS `StorageMode::Private` GUEST TEXTURE BOUND & RENDERED ON POWERVR GPU WITHOUT VULKAN (`shadow53`, `accepted 1/1`, `1.87 ms`, 0 crashes / 0 faults / 0 hangs):**
    - `RELOCATED_TARGET_VA = 0x80_0200_0000` + `U_EOR` patching (`88ae805`): `snap.buf[7..13]` no longer skipped.
    - `ReplayKicker` `kick_start` derived from actual GPU `d3_us` (`6265c2a`): eliminated false `Sync` timeout from setup time.
@@ -18,18 +24,13 @@ Read this first. It assumes no knowledge of earlier conversations.
    - `vcown::find`: `TEXSTATE`/`IMGSTATE` 16×16 scratch texture scanner (`70def6e`) + `tex_state_va` page inclusion (`c4c316c`) → **`ts_va=0xf04086f4a0`**.
    - `vcown::place_many` multi-draw VDM stream chaining (`52b85a9`, `dd17585`): **`layout` refusals dropped to 0**.
    - `bridge.rs`: no-op `DepthStencil` accepted (`70def6e`): **`bridge-depth-stencil` dropped from 39/155 → 0**.
-   - **`shadow53` (`SMELT_HYBRID_KICK=1`, `780x1740`):**
-     - `guest-tex0 bound va=0x8004000000 780x1740 (5428800 bytes) ts_va=0xf04086f4a0`
-     - `replay-kick: ok kick_us=602 ta_us=1864 d3_us=1870 target_va=0x8002000000 size=780x1740`
-     - `frame=3 chain=0 pass=0 c0=…:fmt70 atts=1 samples=1 pipes=[displayPresentVertex+displayPresentFragment] -> accepted`
-     - **`accepted 1/1`**, `kick 106/106`, `layout: 0`, `bridge-depth-stencil: 0`, **0 crashes / 0 faults / 0 hangs**.
 2. **Offline captures & field solver:**
    - `capsvtex` (10 single-var sampler jobs, 18 s): `tex.py` now 138 records, 1503 one-var pairs, **0 noise / 0 unknown**.
    - `alu_capture` (150 ALU shaders) + `alusv` (25 single-var ALU shaders, 13 s, `$PVRSP/alu/out_sv`), merged in `pvr/tools/solver/alu.py` (`f8cd8f5`): `fmul/32b` **0 unknown bits**, `fmulk/32b` `dst` decoded, `int/64b` `hi/lo/dst` decoded.
    - `capds1` (4 depth/stencil jobs, 4/4 PASS, `$PVRSP/capds1/out`): exact 20-word diff identified.
 
 **Immediate next steps (in order):**
-1. **Verify `shadow-compare` (`bad=0` pixel-diff) on `displayPresent`:** `shadow54` (with `OffloadTarget::read` using `get_bytes_any` + `shadow-compare` log).
+1. **Investigate `shadow58` 59.8 ms TA+3D duration & verify `shadow-compare` (`bad=0` pixel-diff) on `displayPresent`** (stopped at 5 ms/20 ms hang limit; diagnose before next GPU run).
 2. **First real `Replace` pass:** Once `bad=0` is verified on `displayPresent`, enable `SMELT_HYBRID=replace` for that pass.
 3. **Generalize guest data binding & multi-draw:** Per-draw guest buffers/textures + `bridge-pipeline` / MSAA for Home & Control Center.
 

@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use smelt_cmd::snap::Snapshot;
 
-use crate::pvrexec::{HostRegion, IosDraw};
+use crate::pvrexec::{HostRegion, IosDrawPlan};
 
 /// Base GPU VA for guest slot-0 texture mappings (above pm4 and relocated target ranges).
 pub const GUEST_TEX_BASE_VA: u64 = 0x80_0400_0000;
 
 /// Alignment step between consecutive guest texture GPU VAs (64 KiB).
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const GUEST_TEX_VA_ALIGN: u64 = 0x10000;
 
 /// Bind per-draw guest slot-0 textures into `snap`, returning `(gpu_va, host_region)` pairs
@@ -23,7 +24,7 @@ const GUEST_TEX_VA_ALIGN: u64 = 0x10000;
 /// On non-Linux/Android platforms, returns an empty `Vec` without modifying `snap`.
 pub fn bind_draw_textures(
     snap: &mut Snapshot,
-    draws: &[IosDraw],
+    draws: &[IosDrawPlan],
     tex_state_vas: &[Option<u64>],
 ) -> Vec<(u64, Arc<HostRegion>)> {
     let mut textures: Vec<(u64, Arc<HostRegion>)> = Vec::new();
@@ -71,7 +72,7 @@ pub fn bind_draw_textures(
                     ptr as *mut u8,
                     len,
                     Some(Box::new(move || {
-                        let _ = munmap(addr as *mut std::ffi::c_void, len);
+                        let _ = unsafe { munmap(addr as *mut std::ffi::c_void, len) };
                     })),
                 )
             });

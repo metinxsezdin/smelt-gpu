@@ -363,10 +363,18 @@ mod gpu {
                     (FenceWait::Signalled, kicked.checked_sub(Duration::from_micros(t.d3_us)).unwrap_or(kick_start))
                 }
                 Err(ExecError::Hang { what, after_us, timed_out, timing, picture_read }) => {
-                    eprintln!(
-                        "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} picture_read={picture_read} target_va={:#x} size={}x{}",
-                        timing.kick_us, timing.ta_us, timing.d3_us, target_va, size.0, size.1,
-                    );
+                    if picture_read {
+                        let sm0 = self.exec.target_bytes(8).unwrap_or_default();
+                        eprintln!(
+                            "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} picture_read={picture_read} sm0={sm0:02x?} target_va={:#x} size={}x{}",
+                            timing.kick_us, timing.ta_us, timing.d3_us, target_va, size.0, size.1,
+                        );
+                    } else {
+                        eprintln!(
+                            "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} picture_read={picture_read} target_va={:#x} size={}x{}",
+                            timing.kick_us, timing.ta_us, timing.d3_us, target_va, size.0, size.1,
+                        );
+                    }
                     (if timed_out { FenceWait::TimedOut } else { FenceWait::Failed }, kick_start)
                 }
                 Err(e) => return Err(Step::Fault(format!("kick: {e:?}"))),
