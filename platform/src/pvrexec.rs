@@ -106,7 +106,8 @@ mod draw {
             let mut imports = Imports::new(&mem, GUEST_WINDOW, WRAP_FLAGS);
             let bufs = BufferSet::new();
             let own_hidden = hidden(d);
-            for &(va, size, flags, name) in extra.hidden.unwrap_or(&own_hidden) {
+            let hidden_list = extra.hidden.unwrap_or(&own_hidden);
+            for &(va, size, flags, name) in hidden_list {
                 if va == d.layout.image {
                     // SAFETY: the caller's contract for `target`.
                     unsafe { imports.import_at(va, target, size) }?;
@@ -122,7 +123,10 @@ mod draw {
             bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
             for (k, b) in snap.bufs.iter().enumerate() {
                 let size = 4 * b.words.len() as u64;
-                if b.va < d.layout.image + d.layout.image_size && d.layout.image < b.va + size {
+                let overlaps_hidden = hidden_list.iter().any(|&(va, sz, _, _)| b.va < va + sz && va < b.va + size);
+                let overlaps_spill = b.va < VA_SPILL + 0x24_0000 && VA_SPILL < b.va + size;
+                if overlaps_hidden || overlaps_spill {
+                    eprintln!("smelt-hybrid: skip snap.buf[{k}] va={:#x} size={:#x} (overlaps hidden/spill)", b.va, size);
                     continue;
                 }
                 if size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30 {
