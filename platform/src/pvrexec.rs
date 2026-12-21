@@ -107,8 +107,10 @@ mod draw {
             let bufs = BufferSet::new();
             let own_hidden = hidden(d);
             let hidden_list = extra.hidden.unwrap_or(&own_hidden);
+            let use_tdm = std::env::var("SMELT_KICK_TDM").map(|v| v == "1").unwrap_or(false);
+            let import_va = if use_tdm { d.layout.readback } else { d.layout.image };
             for &(va, size, flags, name) in hidden_list {
-                if va == d.layout.image {
+                if va == import_va {
                     // SAFETY: the caller's contract for `target`.
                     unsafe { imports.import_at(va, target, size) }?;
                 } else {
@@ -213,6 +215,14 @@ mod draw {
                     }
                     dev.poison(Error::FenceTimeout("render signalled after the hang limit"));
                     return Err(hang("3D", d3_us, false, t, read_ok));
+                }
+                if use_tdm {
+                    if let Some(tdm_words) = snap.parts.get("TDM") {
+                        let tctx = smelt_kmd::TransferContext::new(&mem, 1, 4, 0xffff_ffff, 0x10)?;
+                        let tlt = Timeline::new(dev, "rawtri-TDM")?;
+                        let ftdm = tctx.submit(&bytes(tdm_words), &tlt, 1, 0, "TDM")?;
+                        ftdm.wait(wait_ms).map_err(|_| hang("TDM", us(Instant::now()), true, t, false))?;
+                    }
                 }
                 t
             };
