@@ -315,8 +315,10 @@ mod gpu {
             // Bisect switches for the ~60 ms TA (shadow58/59): SMELT_KICK_SR=0 keeps Desc's 0x80_0002_0d80 record,
             // SMELT_KICK_CONSTS=0 skips the consts tile/viewport patch.
             let env_off = |k: &str| std::env::var(k).map(|v| v == "0").unwrap_or(false);
+            let env_on = |k: &str| std::env::var(k).map(|v| v == "1").unwrap_or(false);
             let (use_sr, use_consts) = (!env_off("SMELT_KICK_SR"), !env_off("SMELT_KICK_CONSTS"));
-            eprintln!("smelt-hybrid: replay-kick: state_record_copy={use_sr} consts_patch={use_consts}");
+            let (skip_d3, skip_ts) = (env_on("SMELT_KICK_SKIP_D3_PATCH"), env_on("SMELT_KICK_SKIP_TS_PATCH"));
+            eprintln!("smelt-hybrid: replay-kick: state_record_copy={use_sr} consts_patch={use_consts} skip_d3={skip_d3} skip_ts={skip_ts}");
             if let Some(ta) = snap.parts.get("TA").filter(|_| use_sr) {
                 if ta.len() > 7 {
                     let sr = ta[6] as u64 | ((ta[7] & 0xff) as u64) << 32;
@@ -346,23 +348,25 @@ mod gpu {
                     } else {
                         eprintln!("smelt-hybrid: kick-eor U_EOR {:#x} NOT FOUND in snap", smelt_cmd::fixed::U_EOR);
                     }
-                    let ts = smelt_cmd::build::target_state(&desc);
-                    let pat = [0xf806_221cu32, 0x0000_7c00, 0x0036_f000, 0x4007_c080];
-                    let mut patched_ts = 0usize;
-                    for b in &mut s.bufs {
-                        for idx in 0..b.words.len().saturating_sub(3) {
-                            if b.words[idx..idx + 4] == pat {
-                                let va = b.va + (idx as u64) * 4;
-                                eprintln!("smelt-hybrid: kick-target-state patched va={va:#x} old={:08x?} -> new={:08x?}",
-                                    &b.words[idx..idx + 4], &ts.words[..4]);
-                                let n = (b.words.len() - idx).min(ts.words.len()).min(8);
-                                b.words[idx..idx + n].copy_from_slice(&ts.words[..n]);
-                                patched_ts += 1;
+                    if !skip_ts {
+                        let ts = smelt_cmd::build::target_state(&desc);
+                        let pat = [0xf806_221cu32, 0x0000_7c00, 0x0036_f000, 0x4007_c080];
+                        let mut patched_ts = 0usize;
+                        for b in &mut s.bufs {
+                            for idx in 0..b.words.len().saturating_sub(3) {
+                                if b.words[idx..idx + 4] == pat {
+                                    let va = b.va + (idx as u64) * 4;
+                                    eprintln!("smelt-hybrid: kick-target-state patched va={va:#x} old={:08x?} -> new={:08x?}",
+                                        &b.words[idx..idx + 4], &ts.words[..4]);
+                                    let n = (b.words.len() - idx).min(ts.words.len()).min(8);
+                                    b.words[idx..idx + n].copy_from_slice(&ts.words[..n]);
+                                    patched_ts += 1;
+                                }
                             }
                         }
-                    }
-                    if patched_ts == 0 {
-                        eprintln!("smelt-hybrid: kick-target-state pattern NOT FOUND in snap.bufs");
+                        if patched_ts == 0 {
+                            eprintln!("smelt-hybrid: kick-target-state pattern NOT FOUND in snap.bufs");
+                        }
                     }
                 }
                 if let Some((i, at)) = s.find(0x80_0039_71d0, 4) {
@@ -415,13 +419,15 @@ mod gpu {
                         eprintln!("smelt-hybrid: kick-consts NOT FOUND cb={cb:#x} (+0x120={:#x})", cb + 0x120);
                     }
                 }
-                if let Some(d3) = s.parts.get_mut("3D") {
-                    let built = smelt_cmd::build::d3(&desc);
-                    let bw = &built.words;
-                    for off in [0x68, 0x6c, 0x74, 0x78, 0x7c, 0x80, 0x84, 0x88, 0x90, 0x94, 0xf8, 0xfc, 0x100, 0x104, 0x10c] {
-                        let idx = off / 4;
-                        if idx < d3.len() && idx < bw.len() {
-                            d3[idx] = bw[idx];
+                if !skip_d3 {
+                    if let Some(d3) = s.parts.get_mut("3D") {
+                        let built = smelt_cmd::build::d3(&desc);
+                        let bw = &built.words;
+                        for off in [0x68, 0x6c, 0x74, 0x78, 0x7c, 0x80, 0x84, 0x88, 0x90, 0x94, 0xf8, 0xfc, 0x100, 0x104, 0x10c] {
+                            let idx = off / 4;
+                            if idx < d3.len() && idx < bw.len() {
+                                d3[idx] = bw[idx];
+                            }
                         }
                     }
                 }

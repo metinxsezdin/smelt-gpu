@@ -72,11 +72,12 @@ pub fn bpp(format: u64) -> Option<u64> {
     matches!(format, BGRA8 | RGBA8).then_some(4)
 }
 
-/// Formats kept as objects (textures, pipeline colours) beyond `bpp`'s: the iOS 3-target companions
+/// Formats kept as objects (textures, pipeline colours) beyond `bpp`'s: BGRA8Unorm_sRGB (81), the iOS 3-target companions
 /// RGBA16Float (115) and R32Float (55), and A8Unorm (1) masks. Kept only, for the executor to plan or refuse;
 /// `pixel_format_info` describes them too (core refuses a pipeline whose colour format it cannot describe).
 pub fn kept_bpp(format: u64) -> Option<u64> {
     bpp(format).or(match format {
+        81 => Some(4),
         115 => Some(8),
         55 => Some(4),
         1 => Some(1),
@@ -89,6 +90,7 @@ pub fn pixel_format_info(format: u64) -> PixelFormatInfo {
         Some(b) => PixelFormatInfo {
             name: Some(match format {
                 BGRA8 => "BGRA8Unorm",
+                81 => "BGRA8Unorm_sRGB",
                 115 => "RGBA16Float",
                 55 => "R32Float",
                 1 => "A8Unorm",

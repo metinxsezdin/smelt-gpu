@@ -1,8 +1,8 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `f090f21`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `ba64c82`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-22 — `main` at `f090f21`)
+## 1a. Latest State (2026-12-22 — `main` at `ba64c82`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
@@ -14,7 +14,13 @@ Read this first. It assumes no knowledge of earlier conversations.
 - **Root cause found in `pvr/rawtex.c:320`:** Bit-63 texture-state pages (`0xf0_0001_0000`, `0xf0_4000_f000`) MUST be mapped via `TextureStateHeap` (`6.33`), not `mem.alloc`. `pvrexec.rs` was skipping `0xf0_0001_0000` in `overlaps_hidden` before `TextureStateHeap` could write it!
 - **`shadow79` (`f090f21`):** Classified bit-63 texture-state pages before `overlaps_hidden` and skipped `hidden_list` alloc for them. **RESULT:**
   `pm4-32x32-fork: res=Ok(Timing { kick_us: 1029, ta_us: 2153, d3_us: 2159 }) nonzero_bytes=2048 first8=[40, 00, 00, ff, 40, 00, 00, ff]` — exact `CLEAR_WORD = 0xff400000` written directly by PowerVR GPU into Smelt's `HostRegion` inside `gpu-host` (**2.16 ms**, 0 hangs/faults/crashes)!
-- **`shadow80` (`780x1740` `displayPresent`):** `kick_us=630 ta_us=1521 d3_us=1607`, 0 hangs/crashes, still `nonzero_bytes=0`. Next: diff `780x1740` `displayPresent` (`0xf0_4003_1000` / `0x80_0080_0000`) against the now-working `pm4-32x32` path.
+- **`shadow80` (`780x1740` `displayPresent`):** `kick_us=630 ta_us=1521 d3_us=1607`, 0 hangs/crashes, still `nonzero_bytes=0`.
+- **`shadow80`–`shadow81` (`ba64c82`):**
+  - `pvrexec.rs`: logged `ts_bufs=2 (["0xf000010000", "0xf04000f000"])` and `f0-alloc` (`0xf0_4003_1000`, `0xf0_4086_f000` with `0x333`).
+  - `iosgpu.rs`: wired multi-draw `guest_tex::bind_draw_textures` into `IosExec::kick` (verified 6 bindings in `shadow81`).
+  - `vendorgrab.rs`: bumped `MAX_RETRIES` 1 -> 2 and added `RETRY` prefix for `"reach: state block not mapped"`.
+  - `bridge.rs`/`caps.rs`: noted `81` (`BGRA8Unorm_sRGB`) mismatch between `hybrid.rs` and `caps::kept_bpp`.
+  - **`shadow81` result:** `kick_us=713 ta_us=2413 d3_us=2416` (`accepted 1/1`, 0 hangs/crashes), `nonzero_bytes=0`; bisecting `3D` vs `target_state` patch next.
 
 **Progress `shadow66`–`shadow71` (`0cdc316`):**
 - **`shadow66` (`a8c77be`):** Moved `RELOCATED_TARGET_VA` from `0x80_0200_0000` (bit 25 = 1) to `0x80_0080_0000` (bit 25 = 0, proven `usc_addr_words` range); kept `base_hi >= 0x80_0300_0000`. Also cleaned `guest_tex.rs` `unused_unsafe` and added `stb` VA to `vcown.rs` error. Clean run (`ta_us=1980 d3_us=3731`), still `nonzero_bytes=0`.
