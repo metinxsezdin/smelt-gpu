@@ -424,8 +424,9 @@ mod gpu {
             };
             let mut textures: Vec<(u64, Arc<crate::pvrexec::HostRegion>)> = Vec::new();
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            if let (Some(ts_va), Some(d0)) = (tex_state_va, job.draws.first()) {
-                if let (Some(bytes), Some(&(_, _, tw, th))) = (
+            if let Some(d0) = job.draws.first() {
+                if let (Some(ts_va), Some(bytes), Some(&(_, _, tw, th))) = (
+                    tex_state_va,
                     d0.fragment_tex0_bytes.as_deref(),
                     d0.fragment_textures.iter().find(|t| t.0 == 0),
                 ) {
@@ -455,8 +456,16 @@ mod gpu {
                                 eprintln!("smelt-hybrid: guest-tex0 bound va={GUEST_TEX_VA:#x} {tw}x{th} ({} bytes) ts_va={ts_va:#x}", bytes.len());
                                 textures.push((GUEST_TEX_VA, region));
                             }
+                        } else {
+                            eprintln!("smelt-hybrid: guest-tex0 skip: ts_va={ts_va:#x} not in snap");
                         }
                     }
+                } else {
+                    eprintln!(
+                        "smelt-hybrid: guest-tex0 skip: ts_va={tex_state_va:x?} bytes={} texs={:?}",
+                        d0.fragment_tex0_bytes.as_ref().map_or(0, Vec::len),
+                        d0.fragment_textures,
+                    );
                 }
             }
             let _ = tex_state_va;
