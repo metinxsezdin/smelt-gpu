@@ -132,17 +132,8 @@ mod draw {
                 if size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30 {
                     return Err(input(format!("tri_va.bin record {k}")).into());
                 }
-                let g = match mem.alloc(Place::At(b.va), size, b.flags, SUB) {
-                    Ok(m) => bufs.add(m),
-                    Err(e) if b.flags != 0x8000_0033 => {
-                        eprintln!("smelt-hybrid: alloc buf[{k}] va={:#x} size={:#x} flags={:#x} failed ({e}); retrying with 0x80000033", b.va, size, b.flags);
-                        bufs.add(mem.alloc(Place::At(b.va), size, 0x8000_0033, SUB)?)
-                    }
-                    Err(e) => {
-                        eprintln!("smelt-hybrid: alloc buf[{k}] va={:#x} size={:#x} flags={:#x} failed ({e})", b.va, size, b.flags);
-                        return Err(e.into());
-                    }
-                };
+                let flags = if b.flags >> 32 != 0 { 0x8000_0033 } else { b.flags };
+                let g = bufs.add(mem.alloc(Place::At(b.va), size, flags, SUB)?);
                 let last = b.words[b.words.len() - 1];
                 if !g.write_bytes(0, &bytes(&b.words)) || g.read(b.words.len() - 1) != Some(last) {
                     return Err(input(format!("readback of prepared buffer {k}")).into());
