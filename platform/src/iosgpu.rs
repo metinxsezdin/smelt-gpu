@@ -393,6 +393,17 @@ mod gpu {
             if let Some((bi, at)) = snap_ref.find(0x80_0039_7000, 0x1b0 / 4) {
                 eprintln!("smelt-hybrid: kick-consts+120: {:08x?}", &snap_ref.bufs[bi].words[at + 0x120 / 4..at + 0x1b0 / 4]);
             }
+            if let Some(d3) = snap_ref.parts.get("3D") {
+                if d3.len() > 0x1e8 / 4 {
+                    eprintln!(
+                        "smelt-hybrid: kick-d3: rd={:#x} bg=({:#x},{:#x},{:#x}) eot=({:#x},{:#x},{:#x}) f8={:#x} h16={:#x} w16={:#x} row={:#x}",
+                        d3[0x54 / 4],
+                        d3[0x1c8 / 4], d3[0x1cc / 4], d3[0x1d0 / 4],
+                        d3[0x1e0 / 4], d3[0x1e4 / 4], d3[0x1e8 / 4],
+                        d3[0xf8 / 4], d3[0x100 / 4], d3[0x104 / 4], d3[0x10c / 4],
+                    );
+                }
+            }
             let r = self.exec.run_replay(&desc, snap_ref, &self.replay, textures);
             let kicked = Instant::now();
             let target_va = self.desc.layout.image;
