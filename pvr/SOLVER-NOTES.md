@@ -104,7 +104,69 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
-## Learn loop (2026-12-22, offline; batch learn1 written, NOT run)
+## Learn loop, round 1 (2026-12-22): learn1 run, solver corrected, learn2 written (not run)
+
+### Blind score of learn1 (frozen `pred.txt`, as first scored; not changed afterwards)
+| predictions | right | wrong | not scorable |
+|---|---|---|---|
+| "model" (said to be decoded) | **72 of 90** | **18** | 0 |
+| hypothesis | 54 of 92 | 28 | 10 |
+Refused 101, shaders without a prediction 100. **So round 0 (next section) called too much "decoded"; its "0 wrong" was not a blind score.**
+Where the 46 misses come from (found afterwards):
+- 20 group order: I had labelled the two half-result groups low, high; the vendor also emits high, low.
+- 14 slot order: for f16 operands the vendor does not always put the higher register in slot A.
+- 12 shared operands: in shaders with 8 fma the vendor keeps an operand of a neighbouring group in an internal register (bits 34, 38, 54, 67, 73, 76).
+With those labels read back from the groups and the shared-operand shaders set apart, the rules known before learn1 give 174 of 174 predicted groups
+(after the fact, not blind). So no field position turned out wrong; what was wrong is that the claims had no domain.
+
+### What changed in the solver (`fit.basis`)
+A model prediction needs a domain that was captured, otherwise it is a hypothesis and counts as such:
+1. the program shape (operation, kind and type of every operand and result, modifiers, of all op groups) seen in at least 2 captures;
+2. every constant seen at least twice in that slot; register weights never seen set are refused;
+3. enough captures in the pool (chance fit of any rule below 1 %) and a neighbourhood (loads, stores) that was seen;
+4. two operations that give the same group up to registers and unexplained bits: neither is predicted.
+Vendor choices (group order, slot order of commutative sources) are read back, not claimed. Programs with shared operands or more than 16 registers are pools
+of their own. `learn.py backtest` predicts every capture set from the earlier ones and fails on any wrong model prediction:
+flt 6/6, flt2 24/24 and 9/9, alu_sv 20/20, learn1 12/12, vertex blind 4/4, **0 wrong**. For learn1's own predictions, written again from the captures
+before it: 12 model, all right. The four rules were made after seeing learn1, so learn2 (105 model predictions) is the real test.
+
+### Decoded now (compute, 389 float groups, 58 forms with 2 or more captures; 0 wrong in 887 held-out model predictions)
+| | Status |
+|---|---|
+| registers 0-15 | dst 4, 16, 24, 33; A 6, 12, 20, 19; B 22, 32, 38, 40; **C 14, 21, 25, 27** |
+| registers 16-23 | open: 5 groups; they fit A 29, B 50, C 37; dst weight 16 is bit 42 or 55 |
+| f16 operand | per slot (f32 flag, high flag) = A (9, 81), B (10, 80), C (26, 79): f32 (1,0), low half (0,0), high half (0,1), both halves (1,1) |
+| f16 result | (bit 3, bit 72): f32 (1,0), low (0,0), high (0,1), both (1,1). add and mul do both halves in one group, fma / min / max in two |
+| modifiers | negate A 47, C 52; abs A 60, C 70; saturate 75. abs B 77 and floor 57 have no one-difference pair yet; ceil = -floor(-x) |
+| constants | 23 table values with the same code in slots A and C (`learn.py report`); 0.375, 0.9, 32 and 1234.5 are not in the table (loaded into a register) |
+| compare + select | all six conditions, registers 0-15, constants 0, 0.5, 1, 2 in the compare, 0.5 in either select arm; f16 compare low < high |
+| temporary | result in the internal register: bits 5, 8, 18; read in A with bit 30, in C with bit 36 (chains, dot2, dot3; ceil) |
+| u2f, i2f, f2u, f2i | dst 9, 10, 23; source 18, 22, 21 (registers 0-7, 7-9 captures each) |
+| u8 / u16 -> f32 | byte 0 and low u16: 2 captures each. **Byte 1, byte 2 and unorm8 give the same group up to one unexplained bit (54): open** |
+| rcp, rsqrt | 5 captures each, fields fit (dst 7, 8, 16; source 9, 13, 19) but too few: open. sqrt = 2 groups, divide = rcp + mul: open |
+| integer compare / select, and, or, shift | open |
+| 16-bit buffer loads (compute) | open: the element offset is not in the load group |
+| half uniform (fragment) | high half: a plain move with C = 4 + word index and the f16 high flags, 4 of 4 by eye; same operand code as compute |
+| fwidth, dFdx, dFdy (fragment) | read by eye only: fwidth = abs(dFdy) + abs(dFdx), one derivative group each; no field solved |
+| real jumps | open: bits 13 and up fit a word distance in some programs and not in others |
+
+**Correction to ISA-FRAG-NOTES 3.3 and `intr.py`:** "8 x bit 37" (C) and "8 x bit 50" (B) are weight **16**; weight 8 is bit 27 (C) and 40 (B). In the constant
+table the two readings give the same words, so nothing emitted was wrong.
+
+### Compiler check (no change needed)
+- `backend.rs:371` (KTAB) and `backend/catalogue.rs:157`: all 11 constant / slot pairs equal the codes learned here. Registers: `freg` (`backend.rs:400`) and `SH17` refuse
+  anything above sh7, so the wrong weight names above never reach a register field.
+- `vertex.rs:166` (FMA_C) and `isel.rs:1503-1505` use the right weights. Temporaries, f16 halves and saturate are only emitted in captured forms.
+- Nothing emits shared operands, f16 arithmetic or registers whose weight is contradicted.
+
+### learn2 (written, NOT run)
+199 compute + 35 texture compute shaders (compile only), 4 vertex shaders as a test of compile-only graphics (`captri_stop.c`, `vastop.c`, compared with
+cap13), 14 vendor draws (vertex forms seen once, min/max). Covers: two new rows per known shape as a test of the model, f16 with constants / saturate / subtract, registers 16-23, byte and half selects on
+common rows, sqrt / rsqrt / rcp / divide, integer compare and logic, one texture sample with one change at a time (destination, coordinates, level, offset, binding,
+channels). Texture sampling with bias and its consumers needs fragment shaders: next, if the compile-only graphics test works.
+Predictions: 105 model, 54 hypothesis, 11 refused.
+
+## Learn loop, round 0 (2026-12-22, offline, before learn1; scores and "decoded" claims here are superseded above)
 
 `pvr/tools/learn/learn.py next | take DIR | report [-v] | selftest | defaults`. The phone's vendor compiler is the teacher: `next` writes a
 batch from what the solver cannot decide yet (never a shader already captured; it names families that need a new template), the coordinator runs it with runcap.py, `take` scores the words frozen in `pred.txt` and adds the
