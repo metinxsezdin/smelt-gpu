@@ -3,6 +3,19 @@
 //! # The steps' times
 //! [`begin`], [`lap`] and [`line`] time one job on its thread. A lap outside a job costs nothing and says nothing, so the paths this shares with the
 //! screen (`pvrexec`) have theirs without a switch.
+//!
+//! # The session (`SMELT_UI_SESSION=1`)
+//! Finished and checked jobs go through [`Session`] instead of a connection each (`ReplayKicker::kick_finished`). It has up to `SMELT_UI_SLOTS` slots. A slot
+//! is an address space with all a job needs, at the addresses of every job so far: connection, contexts, free lists, GPU-only buffers, a target, and the
+//! memory of the jobs, which only grows. A job's words are compared with a copy of what the slot holds, and what differs is written.
+//!
+//! - A slot's memory changes only when its job is done and its picture let go.
+//! - Two jobs can fly at once only in two slots, so in two address spaces: nothing of one is mapped in the other. Nobody asks for that yet, and it has not
+//!   run on the phone. A job that reads another's target waits for it on the CPU.
+//! - No slot runs a program where it had another one: such a job gets another slot. New words of data at an old address are what every job after the first
+//!   brings; that the GPU sees them is known of the screen's session for an image entry, of the rest only by the first run.
+//! - Pages the GPU writes are found by reading back, and written whole before each kick.
+//! - Any error after the first call for a job ends the session and the executor, and nothing of either is freed.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -678,6 +691,9 @@ mod tests {
         closed: usize,
         /// Calls to the kernel, and the one that fails.
         calls: usize,
+        kinds: Vec<(u32, u32)>,
+        /// Tail pointer arrays of the data sets made.
+        tails: Vec<u64>,
         fail: Option<usize>,
         /// Fences never signal.
         dead: bool,
@@ -748,6 +764,7 @@ mod tests {
             {
                 let mut w = self.world.lock().unwrap();
                 w.calls += 1;
+                w.kinds.push((call.group, call.func));
                 if w.fail == Some(w.calls) {
                     return Err(22);
                 }
@@ -774,6 +791,8 @@ mod tests {
                 (6, 17) => if let Some(va) = self.reserved.borrow_mut().remove(&i(offset_of!(abi::InHandle, h))) {
                     self.at.borrow_mut().remove(&va);
                 },
+                // SAFETY: the caller's one address, alive during the call.
+                (130, 11) => self.world.lock().unwrap().tails.push(unsafe { *(i(offset_of!(abi::InHwrt, tail_ptrs)) as *const u64) }),
                 (130, 10) => {
                     let cmd = |p, n| copy((i(p) as usize, i32(n) as usize));
                     let mut w = self.world.lock().unwrap();
@@ -993,7 +1012,7 @@ mod tests {
         assert_eq!([b, c, d].map(|t| s.picture(t, 1).unwrap()[0]), [2, 3, 4]);
     }
 
-    /// The kernel says no at any one call, or a fence never comes: an error, nothing more reaches the kernel, and no memory of a running job is freed.
+    /// The kernel says no at a call (the first and the last of each kind, and every 40th), or a fence never comes: an error, nothing more reaches the kernel, and no memory of a running job is freed.
     #[test]
     fn a_failure_anywhere_is_the_end() {
         let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
@@ -1027,17 +1046,50 @@ mod tests {
             w.lock().unwrap().fail = None;
             drop(s);
             w.lock().unwrap().clear();
-            (e, calls, kicks)
+            // Those of the drop just now are not the session's.
+            let kinds = w.lock().unwrap().kinds[..calls].to_vec();
+            (e, calls, kicks, kinds)
         };
-        let (e, calls, kicks) = run(None, None);
+        let (e, calls, kicks, kinds) = run(None, None);
         assert_eq!((e, kicks), (None, 4));
-        for n in 1..=calls {
-            let (e, made, _) = run(Some(n), None);
+        // Not all of them: a slot whose making fails stays for good, 9 MB each, as it must.
+        let end = |k: &(u32, u32)| [kinds.iter().position(|x| x == k), kinds.iter().rposition(|x| x == k)];
+        let some: BTreeSet<usize> = kinds.iter().flat_map(end).flatten().chain((0..calls).step_by(40)).map(|i| i + 1).collect();
+        for &n in &some {
+            let (e, made, ..) = run(Some(n), None);
             assert!(matches!(e, Some(ExecError::Kmd(_))), "call {n}: {e:?}");
             assert_eq!(made, n);
         }
-        assert!(matches!(run(None, Some(2)), (Some(ExecError::Hang { timed_out: true, .. }), _, 2)));
-        println!("SESSION a failure at each of {calls} calls ended it");
+        assert!(matches!(run(None, Some(2)), (Some(ExecError::Hang { timed_out: true, .. }), _, 2, _)));
+        println!("SESSION a failure at each of {} of {calls} calls ended it", some.len());
+    }
+
+    /// `SMELT_UI_TAILS=1` moves the tail pointer array of the set that is kicked, and nothing else: to the buffer the vendor gives it at this size (capsz
+    /// `l780x1740`: 0x80015f0000, 0x10000 bytes), zero at every kick though the GPU writes it.
+    #[test]
+    fn the_tail_pointers_have_a_buffer_of_their_own() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        const OWN: u64 = 0x80_015f_0000;
+        let (d, snap) = &jobs[0];
+        assert_eq!((d.layout.extra, d.layout.extra_size), (OWN, 0x1_0000));
+        let mut kicks = Vec::new();
+        for (tails, at) in [(false, 0x80_0002_0e00), (true, OWN)] {
+            let (w, open) = world();
+            // Where the GPU would write: the fake one writes 0xe00 on in a page.
+            w.lock().unwrap().writes = vec![at & !0xfff];
+            let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails });
+            for _ in 0..3 {
+                let t = s.submit(&open, &Job { desc: d, snap, fill: 0x5a, before: None, after: &[] }).unwrap();
+                s.wait(t).unwrap();
+                s.release(t);
+            }
+            assert_eq!(s.slots[0].dirty.iter().copied().collect::<Vec<_>>(), if tails { vec![] } else { vec![0x80_0002_0000] });
+            let mut w = w.lock().unwrap();
+            assert_eq!(w.tails, [0x80_0002_0400, 0x80_0002_0b00, at]);
+            assert!(w.kicks.iter().all(|k| k.memory == w.kicks[0].memory && k.memory[&OWN].iter().all(|&b| b == 0)));
+            kicks.push(w.kicks.remove(0));
+        }
+        assert!(kicks[0].memory == kicks[1].memory && kicks[0].ta == kicks[1].ta && kicks[0].d3 == kicks[1].d3);
     }
 
     /// What `submit` refuses before any call, and the windows it takes from `uipass`.
