@@ -46,8 +46,8 @@ impl Rec {
     }
 }
 
-/// The bridge calls that place vendor memory at GPU VAs (vadump2's M/A/R/P tables), less what was unmapped (6.17) or freed (6.7) since. The
-/// unmap of pages (6.34) was never captured and is not followed: an address belongs to the newest call that covers it.
+/// The bridge calls that place vendor memory at GPU VAs (vadump2's M/A/R/P tables), less what was unmapped (6.17, 6.34) or freed (6.7)
+/// since. An address belongs to the newest call that covers it.
 #[derive(Clone, Debug, Default)]
 pub struct IoctlLog {
     /// By address; no two overlap.
@@ -98,17 +98,21 @@ impl IoctlLog {
         v
     }
 
-    fn put(&mut self, new: Rec) {
-        // What it covers of older ones is gone.
-        while let Some(old) = self.recs.range(..new.end()).next_back().map(|(_, r)| *r).filter(|r| r.end() > new.va) {
+    /// Nothing is mapped from `lo` to `hi` any more.
+    fn clear(&mut self, lo: u64, hi: u64) {
+        while let Some(old) = self.recs.range(..hi).next_back().map(|(_, r)| *r).filter(|r| r.end() > lo) {
             self.recs.remove(&old.va);
-            for part in [(old.va < new.va).then(|| old.part(old.va, new.va)), (new.end() < old.end()).then(|| old.part(new.end(), old.end()))].into_iter().flatten() {
+            for part in [(old.va < lo).then(|| old.part(old.va, lo)), (hi < old.end()).then(|| old.part(hi, old.end()))].into_iter().flatten() {
                 if part.va != old.va {
                     self.of_pmr.entry(part.pmr).or_default().push(part.va);
                 }
                 self.recs.insert(part.va, part);
             }
         }
+    }
+
+    fn put(&mut self, new: Rec) {
+        self.clear(new.va, new.end());
         self.calls += 1;
         self.of_pmr.entry(new.pmr).or_default().push(new.va);
         if new.res != 0 {
@@ -130,7 +134,8 @@ impl IoctlLog {
                 self.free(pmr);
                 self.a.insert(pmr, (u64_at(i, 0).unwrap(), u64_at(i, 8).unwrap()));
             }
-            // Unmap and free as pvr/rawfill.c makes them and the driver's teardown does: a handle in, an error out.
+            // Unmap and free: a handle in, an error out. In 207 captures 6.17 names what a 6.16 gave (308 of 308 calls), and 6.7 a PMR that is mapped
+            // no more.
             (6, 17) if u32_at(o, 0) == Some(0) => {
                 if let Some(h) = u64_at(i, 0)
                     && let Some(va) = self.of_res.remove(&h)
@@ -142,6 +147,19 @@ impl IoctlLog {
             (6, 7) if u32_at(o, 0) == Some(0) => {
                 if let Some(h) = u64_at(i, 0) {
                     self.free(h);
+                }
+            }
+            // Unmap pages: reservation, how many, the first one's index (18 calls in 6 captures, three pairs; each covers what 6.33 mapped).
+            (6, 34) if i.len() >= 16 && u32_at(o, 0) == Some(0) => {
+                if let Some(base) = u64_at(i, 0).and_then(|h| self.r.get(&h).copied()) {
+                    let [len, at] = [8, 12].map(|x| u32_at(i, x).unwrap() as u64 * 4096);
+                    self.clear(base + at, base + at + len);
+                }
+            }
+            // Give a reservation back.
+            (6, 32) if u32_at(o, 0) == Some(0) => {
+                if let Some(h) = u64_at(i, 0) {
+                    self.r.remove(&h);
                 }
             }
             (6, 31) if i.len() >= 16 && o.len() >= 8 => {
@@ -734,6 +752,11 @@ mod tests {
         }
         assert_eq!(log.read(&Numbered, 0x200_0000, 4), None);
         assert_eq!(log.read(&Numbered, 0x200_8000, 4).map(|b| b.words.len()), Some(0x400));
+        // Pages unmapped, as the driver did in pvrsubmit/cap_o: one page at index 8.
+        let mut u = le(&[9]);
+        for x in [1u32, 8] { u.extend(x.to_le_bytes()) }
+        log.on_call(6, 34, &u, &[0; 4]);
+        assert_eq!(log.read(&Numbered, 0x200_8000, 4), None);
     }
 
     /// Of a long record only pages are read; a program that runs on into the next page is read on, not taken as shorter.
