@@ -58,6 +58,8 @@ pub struct Plan {
     pub width: u32,
     pub height: u32,
     pub load: bool,
+    /// Colour 0's load action is dontCare.
+    pub undefined: bool,
     pub pipelines: Vec<Arc<RecPipeline>>,
     pub draws: Vec<uipass::Draw>,
     pub buffers: Vec<u64>,
@@ -145,7 +147,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         return no("ui-clear-colour", format!("{:?}", colors.iter().map(|c| c.clear.map(f64::from_bits)).collect::<Vec<_>>()));
     }
 
-    let mut out = Plan { width, height, load: c0.load == LOAD, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], samplers: vec![], shape: String::new() };
+    let mut out = Plan { width, height, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], samplers: vec![], shape: String::new() };
     let mut pushes: Vec<Push> = Vec::new();
     let mut pipe: Option<usize> = None;
     let mut buffers: HashMap<(Stage, u64), (u64, u64)> = HashMap::new();
@@ -696,7 +698,11 @@ impl Worker {
                 Ok(f) => {
                     let Some(push) = &p.push else { return no("ui-push", name) };
                     let made = self.pipes.add(&f, crate::bridge::push(push)).map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
-                    say!("compiled {name} {:?} (try {})", p.colors, t + 1);
+                    if made.colour0.is_none() && t + 1 < crate::vendorgrab::MAX_RETRIES {
+                        last = "its pass's end-of-tile program is not in the dump".into();
+                        continue;
+                    }
+                    say!("compiled {name} {:?} (try {}), colour 0 at tile word {:?}", p.colors, t + 1, made.colour0);
                     self.made.push(made);
                     return Ok(self.made.len() - 1);
                 }
@@ -730,7 +736,7 @@ impl Worker {
             textures.push(Texture { format: r.pixel_format as u32, swizzle, width: r.width as u32, height: r.height as u32, word, bytes: Arc::new(bytes) });
         }
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
-        let pass = uipass::Ui { width: p.width, height: p.height, format: BGRA8, load: p.load, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
+        let pass = uipass::Ui { width: p.width, height: p.height, format: BGRA8, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: t.buffers.clone(), textures, samplers };
         let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
         let (desc, finished) = match self.kicker.finish(&job.snap, p.load) {
@@ -794,6 +800,8 @@ impl Worker {
             let at = d.first.map_or(0, |(x, y)| (y as usize * p.width as usize + x as usize) * 4);
             say!("submit {n}: DIFFERENT, {} of {} pixels ({} by one), at most by {}, first {:?} vulkan {:02x?} smelt {:02x?}, within {:?}; {moved} of {} buffers written since",
                 d.pixels, theirs.len() / 4, d.by_one, d.most, d.first, &theirs[at..at + 4], &ours[at..at + 4], d.rect, p.buffers.len());
+            let of = |x: u32| ours.as_chunks::<4>().0.iter().filter(|p| u32::from_le_bytes(**p) == x).count();
+            say!("submit {n}: smelt's pixels: {} never written, {} cleared and not drawn, {} zero", of(crate::iosgpu::UNWRITTEN_PIXEL), of(uipass::UNDRAWN), of(0));
         }
         let pictures: Vec<(&str, &[u8])> = [("vulkan.bgra", &theirs[..]), ("smelt.bgra", &ours[..])].into_iter().chain(before.as_deref().map(|b| ("before.bgra", b))).collect();
         if n == 1 {

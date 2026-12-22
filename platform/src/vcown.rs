@@ -428,6 +428,20 @@ pub struct VendorFound {
     pub tex_state_va: Option<u64>,
     /// [`find_programs`] only: the process's three sampler arrays, from element 0 ([`SAMPLER_ARRAYS`]).
     pub samplers: Vec<Buf>,
+    /// [`find_programs`] only: the tile word its own pass keeps colour 0 in ([`colour0`]); None where the dump lacks that program.
+    pub colour0: Option<u32>,
+}
+
+/// The tile word a pass keeps an 8-bit colour 0 in, read out of its end-of-tile program: the first store group's word B (`passes::eot_program_t`:
+/// format code 0x0080 with the word's bits 0, 1 and 2 at 22, 20 and 27). The pixel programs compiled for the pass write there.
+///
+/// It follows the attachments: alone word 0; with RGBA16F behind it (and R32F) word 2, RGBA16F at 0 and 1, R32F at 3. All 25 scratch
+/// passes of the grabs say so (5 and 20), and the last write of each pixel program goes there. (captri's passes of the same formats keep colour 0 at 0.)
+pub fn colour0(w: &[u32]) -> Option<u32> {
+    let g = w.strip_prefix(&[0x0000_025c, 0x8380_0000]).unwrap_or(w).get(..6)?;
+    let b = g[2] >> 16;
+    let ok = g[0] & 0xffff == 0x019c && g[2] & 0xffff == 0x019c && b & !0x0850 == 0x0080 && g[5] == 0x8001_0400;
+    ok.then_some(b >> 6 & 1 | (b >> 4 & 1) << 1 | (b >> 11 & 1) << 2)
 }
 
 /// metal2vulkan's sampler arrays in GPU memory: plain, comparison, integer; 0x10 bytes an element ([`scratch_texture`]).
@@ -534,6 +548,9 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
 pub fn find_programs(v: &Snapshot) -> Result<VendorFound, String> {
     let mut f = find_draw(v, false)?;
     f.samplers = SAMPLER_ARRAYS.iter().filter_map(|&va| Some(Buf { va, flags: buf_at(v, va)?.flags, words: rd(v, va, 4 * SAMPLER_ELEMENTS).ok()? })).collect();
+    // 3D +0x54: the end-of-tile PDS data, whose first word starts the program.
+    f.colour0 = v.parts.get("3D").and_then(|d| d.get(0x54 / 4)).and_then(|&d| rd(v, PDS + d as u64, 1).ok())
+        .and_then(|d| rd(v, USC + ((d[0] as u64) << 2), 8).ok()).and_then(|w| colour0(&w));
     Ok(f)
 }
 
@@ -759,6 +776,7 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
         fragment: pick("0xed entry word 0 (per-pixel)")?,
         tex_state_va,
         samplers: Vec::new(),
+        colour0: None,
     })
 }
 
