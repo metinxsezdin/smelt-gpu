@@ -14,6 +14,20 @@
 //   nocheck  1: no copy back and no picture check (passes where no attachment is a stored 4-byte format)
 // captri2 = captri.c (batch 4, unchanged when no batch-6 option is given) plus batch-6 options (sh/gencap6.py,
 // TEXTURE-NOTES 11). Batch-6 options:
+// Batch capshare options (sh/gencapshare.py, EXTERNAL-MEMORY.md); without them the Vulkan calls are the old ones:
+//   ahb      1: colour attachment 0 lies in an AHardwareBuffer with CPU use, i.e. in rows (tiling= stays optimal, as Vulkan asks for
+//            an imported buffer). All its bytes are 0x5a before the pass. After the copy the buffer is read through a CPU lock and
+//            must equal the copied picture; PADDING tells whether the GPU wrote behind the rows' last pixel
+//   texahb   1: texture 1 lies in an AHardwareBuffer, written through a CPU lock, 0x5a behind the last texel of each row
+//            sRGB in an AHardwareBuffer is a BGRA8 image with a mutable format and an sRGB view
+//   wantpad  1: every AHardwareBuffer's rows must be longer than its width, 0: exactly as long. Otherwise RESULT FAIL
+//   preload  1: colour attachment 0 (ldmask bit 0; ahb=1, or tiling=linear host=1) is filled by the CPU before the pass with pattern
+//            code; pixels the draw does not cover must still hold it
+//   texfmt   also r32f (texel (x, y) = y * texw + x; the shader returns the number's bytes 0-2, and 255), bgra8srgb
+//   pattern  also code: R = x & 255, G = y & 255, B = x >> 8 | (y >> 8) << 4, A 255 (names its texel) and hash: neighbours
+//            differ strongly in all four bytes
+//   check    samp: every pixel against texture 1 sampled at gl_FragCoord.xy / (W, H), computed here for filter=nearest and =linear
+//            (one level, clamp to edge), sRGB decoded before filtering; RGBA8 target covered by one draw
 //   texfmt   also rgba16f (R16G16B16A16_SFLOAT, texel c/255 as half), astc (ASTC_4x4_UNORM_BLOCK, one void-extent block
 //            per 4x4 texels holding texel(bx, by) of the pattern; enables textureCompressionASTC_LDR), a8 (R8_UNORM with
 //            view swizzle 0,0,0,R: what an A8 texture is on Vulkan 1.1)
@@ -121,6 +135,9 @@
 // whose centre is at least 0.5 px inside a triangle must be `colour`, one at least 0.5 px outside every
 // triangle must be the clear colour 0xff400000 (B = 0x40, A = 0xff); pixels on edges are not checked.
 // Prints a character map for size <= 64 ('#' colour, '.' clear, '?' other) and a RESULT line.
+// Build: aarch64-linux-android33-clang -O2 -s -Wall -Wextra -Werror captri19.c -o captri -lvulkan -lnativewindow -lm
+#define VK_USE_PLATFORM_ANDROID_KHR
+#include <android/hardware_buffer.h>
 #include <vulkan/vulkan.h>
 #include <math.h>
 #include <stdint.h>
@@ -166,6 +183,11 @@ static uint16_t half(float f) { // f in [0, 1]; values below 2^-14 (never used: 
   uint32_t h = e << 10 | m >> 13; if (m >> 12 & 1) h++; return (uint16_t)h; } // round half up on the dropped bits
 static uint32_t swaprb(uint32_t w) { return (w & 0xff00ff00u) | (w >> 16 & 0xff) | (w & 0xff) << 16; }
 static const char *DIR = ".";
+// batch capshare
+static uint32_t AHBT = 0, TAHB = 0, WANTPAD = 9, PRELOAD = 0; static int WRONGPAD = 0;
+typedef struct { AHardwareBuffer *b; uint32_t stride, bpp; } Ahb; // stride in pixels
+#define AHB_CPU (AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN)
+static int is_srgb(VkFormat f) { return f == VK_FORMAT_B8G8R8A8_SRGB; }
 static const float BASE[4][6] = {
   {-0.5f, 0.5f, 0.5f, 0.5f, 0.0f, -0.5f},   // centred (Vulkan NDC: y = -1 is the top row)
   {-1.0f, -1.0f, 0.0f, -1.0f, -1.0f, 0.0f}, // top-left quadrant
@@ -199,8 +221,11 @@ static int coveredp(uint32_t pos, float px, float py) {
 static int covered(float px, float py) { return coveredp(POS, px, py); }
 
 // Texel of the known pattern as R,G,B,A bytes (word 0xAABBGGRR), before format conversion.
+static uint32_t codeword(uint32_t x, uint32_t y) { return (x & 255) | (y & 255) << 8 | ((x >> 8 & 15) | (y >> 8 & 15) << 4) << 16 | 0xffu << 24; }
 static uint32_t texel(uint32_t x, uint32_t y) {
   if (!TPAT) return TCOL;
+  if (TPAT == 3) return codeword(x, y);
+  if (TPAT == 4) { uint32_t t = (x + 1) * 73856093u ^ (y + 1) * 19349663u; t ^= t >> 13; t *= 0x5bd1e995u; return t ^ t >> 15; }
   if (TPAT == 2) return (x & 255) | (y & 255) << 8 | ((y * TW + x) & 255) << 16 | 0xffu << 24;
   return ((16 + 32 * x) & 255) | ((16 + 32 * y) & 255) << 8 | ((8 * x + 3 * y + 64) & 255) << 16 | 0xffu << 24;
 }
@@ -215,6 +240,31 @@ static uint32_t texel_read(uint32_t x, uint32_t y) {
   else if (TFMT == 9) t = (t & 0xffff) | 0xff000000u;       // RG8 reads R,G,0,1
   return swzapply(t); }
 
+// check=samp: channel c of texel (x, y) as the sampler returns it, then the pixel the RGBA8 target must hold.
+static float chan(uint32_t x, uint32_t y, int c) {
+  uint32_t v = texel(x, y) >> 8 * c & 255; float f = (float)v / 255.0f;
+  if (TFMT == 3) return h2f(half(f));
+  if (TFMT == 11 && c < 3) return f <= 0.04045f ? f / 12.92f : powf((f + 0.055f) / 1.055f, 2.4f);
+  return f;
+}
+static uint32_t sampled(uint32_t px, uint32_t py) {
+  if (TFMT == 10) { uint32_t n = (uint32_t)((uint64_t)(2 * py + 1) * TH / (2 * H)) * TW + (uint32_t)((uint64_t)(2 * px + 1) * TW / (2 * W)); return n | 0xff000000u; }
+  uint32_t o = 0;
+  if (!MAGF) { // nearest: whole numbers only
+    uint32_t x = (uint32_t)((uint64_t)(2 * px + 1) * TW / (2 * W)), y = (uint32_t)((uint64_t)(2 * py + 1) * TH / (2 * H));
+    for (int c = 0; c < 4; c++) o |= (uint32_t)(chan(x, y, c) * 255.0f + 0.5f) << 8 * c;
+    return o;
+  }
+  float u = (float)(2 * px + 1) * (float)TW / (float)(2 * W) - 0.5f, v = (float)(2 * py + 1) * (float)TH / (float)(2 * H) - 0.5f;
+  float fx = floorf(u), fy = floorf(v), a = u - fx, b = v - fy;
+#define CLAMPI(t, n) (uint32_t)((t) < 0 ? 0 : (t) > (float)(n) - 1 ? (float)(n) - 1 : (t))
+  uint32_t x0 = CLAMPI(fx, TW), x1 = CLAMPI(fx + 1, TW), y0 = CLAMPI(fy, TH), y1 = CLAMPI(fy + 1, TH);
+  for (int c = 0; c < 4; c++) {
+    float r = (chan(x0, y0, c) * (1 - a) + chan(x1, y0, c) * a) * (1 - b) + (chan(x0, y1, c) * (1 - a) + chan(x1, y1, c) * a) * b;
+    o |= (uint32_t)(r * 255.0f + 0.5f) << 8 * c;
+  }
+  return o;
+}
 static uint32_t blendw(uint32_t s, uint32_t d) {
   uint32_t o = 0; float sa = (float)(s >> 24) / 255.0f;
   for (int i = 0; i < 4; i++) {
@@ -266,6 +316,49 @@ static int mkbuf(VkPhysicalDevice pd, VkDevice d, VkDeviceSize size, VkBufferUsa
   return 0;
 }
 
+static int ahb_lock(Ahb *a, int write, unsigned char **p) {
+  void *v = 0; int32_t px = -1, row = -1; int e = AHardwareBuffer_lockAndGetInfo(a->b, write ? AHB_CPU : AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, 0, &v, &px, &row);
+  if (e || !v) { printf("FAIL AHardwareBuffer lock %d\n", e); return 1; }
+  if (row != (int32_t)(a->stride * a->bpp)) { printf("FAIL AHardwareBuffer rows: lock says %d bytes, stride says %u\n", row, a->stride * a->bpp); return 1; }
+  *p = v; return 0;
+}
+static int ahb_unlock(Ahb *a) { int e = AHardwareBuffer_unlock(a->b, 0); if (e) printf("FAIL AHardwareBuffer unlock %d\n", e); return e != 0; }
+// A buffer in rows (CPU use), every byte 0x5a.
+static int ahb_new(Ahb *a, const char *who, uint32_t w, uint32_t h, VkFormat f) {
+  a->bpp = f == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4; // 5: HAL_PIXEL_FORMAT_BGRA_8888, not named in the NDK (memq1: allocates)
+  AHardwareBuffer_Desc c = {.width = w, .height = h, .layers = 1, .usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHB_CPU,
+    .format = a->bpp == 8 ? AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT : f == VK_FORMAT_R8G8B8A8_UNORM ? AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM : 5};
+  int e = AHardwareBuffer_allocate(&c, &a->b); if (e || !a->b) { printf("FAIL AHardwareBuffer_allocate %d\n", e); return 1; }
+  AHardwareBuffer_describe(a->b, &c); a->stride = c.stride;
+  printf("AHB %s width %u height %u format 0x%x usage 0x%llx stride %u bytes %u padded %u\n", who, w, h, c.format, (unsigned long long)c.usage, c.stride, c.stride * a->bpp, c.stride > w);
+  if (WANTPAD != 9 && (c.stride > w) != (WANTPAD != 0)) { WRONGPAD = 1; printf("BAD %s stride %u for width %u: wantpad=%u\n", who, c.stride, w, WANTPAD); }
+  unsigned char *p; if (ahb_lock(a, 1, &p)) return 1; memset(p, 0x5a, (size_t)c.stride * a->bpp * h); return ahb_unlock(a);
+}
+// The Vulkan image over it (as memq.c does it). sRGB: a BGRA8 image with a mutable format; the caller makes the sRGB view.
+static int ahb_image(VkPhysicalDevice pd, VkDevice d, Ahb *a, const char *who, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags use, VkImage *img, VkDeviceMemory *mem) {
+  PFN_vkGetAndroidHardwareBufferPropertiesANDROID get = (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)vkGetDeviceProcAddr(d, "vkGetAndroidHardwareBufferPropertiesANDROID");
+  if (!get) { printf("FAIL no vkGetAndroidHardwareBufferPropertiesANDROID\n"); return 1; }
+  const int srgb = is_srgb(f); const VkFormat base = srgb ? VK_FORMAT_B8G8R8A8_UNORM : f;
+  VkAndroidHardwareBufferFormatPropertiesANDROID fp = {.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID};
+  VkAndroidHardwareBufferPropertiesANDROID p = {.sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID, .pNext = &fp}; CK(get(d, a->b, &p));
+  printf("AHBVK %s format %d features 0x%x size 0x%llx memtypes 0x%x\n", who, fp.format, fp.formatFeatures, (unsigned long long)p.allocationSize, p.memoryTypeBits);
+  if (fp.format != base) { printf("FAIL AHardwareBuffer has Vulkan format %d, wanted %d\n", fp.format, base); return 1; }
+  VkFormatFeatureFlags need = (use & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT : 0) |
+    (use & VK_IMAGE_USAGE_SAMPLED_BIT ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | (MINF || MAGF ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) : 0);
+  if ((fp.formatFeatures & need) != need) { printf("FAIL AHardwareBuffer format lacks features 0x%x\n", need & ~fp.formatFeatures); return 1; }
+  const VkFormat views[2] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
+  VkImageFormatListCreateInfo fl = {VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2, .pViewFormats = views};
+  VkExternalMemoryImageCreateInfo ex = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .pNext = srgb ? &fl : 0, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
+  VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &ex, .flags = srgb ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0, .imageType = VK_IMAGE_TYPE_2D, .format = base,
+    .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = use, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+  CK(vkCreateImage(d, &ii, 0, img));
+  int mt = memtype(pd, p.memoryTypeBits, 0); if (mt < 0) { printf("FAIL no memory type for the AHardwareBuffer\n"); return 1; }
+  VkMemoryDedicatedAllocateInfo de = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .image = *img};
+  VkImportAndroidHardwareBufferInfoANDROID im = {VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID, .pNext = &de, .buffer = a->b};
+  VkMemoryAllocateInfo ma = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &im, .allocationSize = p.allocationSize, .memoryTypeIndex = (uint32_t)mt};
+  CK(vkAllocateMemory(d, &ma, 0, mem)); CK(vkBindImageMemory(d, *img, *mem, 0)); return 0;
+}
+
 int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     char *e = strchr(argv[i], '='); if (!e) { printf("usage: see the comment at the top of captri.c\n"); return 2; }
@@ -278,15 +371,15 @@ int main(int argc, char **argv) {
     else if (!strcmp(o, "tris")) TRIS = v, nw = 0; else if (!strcmp(o, "vb")) VB = v, nw = 0; else if (!strcmp(o, "depth")) DEPTH = v, nw = 0;
     else if (!strcmp(o, "clear")) CLEARONLY = v, nw = 0; else if (!strcmp(o, "dir")) DIR = e, nw = 0;
     else if (!strcmp(o, "tex")) TEX = v; else if (!strcmp(o, "texw")) TW = v; else if (!strcmp(o, "texh")) TH = v;
-    else if (!strcmp(o, "texfmt")) { if (!strcmp(e, "rgba8")) TFMT = 0; else if (!strcmp(e, "bgra8")) TFMT = 1; else if (!strcmp(e, "r8")) TFMT = 2; else if (!strcmp(e, "rgba16f")) TFMT = 3; else if (!strcmp(e, "astc")) TFMT = 4; else if (!strcmp(e, "a8")) TFMT = 5; else if (!strcmp(e, "rg8")) TFMT = 9; else { printf("bad texfmt\n"); return 2; } }
+    else if (!strcmp(o, "texfmt")) { if (!strcmp(e, "rgba8")) TFMT = 0; else if (!strcmp(e, "bgra8")) TFMT = 1; else if (!strcmp(e, "r8")) TFMT = 2; else if (!strcmp(e, "rgba16f")) TFMT = 3; else if (!strcmp(e, "astc")) TFMT = 4; else if (!strcmp(e, "a8")) TFMT = 5; else if (!strcmp(e, "rg8")) TFMT = 9; else if (!strcmp(e, "r32f")) TFMT = 10; else if (!strcmp(e, "bgra8srgb")) TFMT = 11; else { printf("bad texfmt\n"); return 2; } }
     else if (!strcmp(o, "textiling")) { if (!strcmp(e, "linear")) TLIN = 1; else if (!strcmp(e, "optimal")) TLIN = 0; else { printf("bad textiling\n"); return 2; } }
     else if (!strcmp(o, "texhost")) THOST = v; else if (!strcmp(o, "texmap")) TMAP = v; else if (!strcmp(o, "texhv")) TEXHV = v;
     else if (!strcmp(o, "texstorage")) TSTOR = v; else if (!strcmp(o, "texmutable")) TMUT = v; else if (!strcmp(o, "texnocomp")) TNOCOMP = v;
     else if (!strcmp(o, "filter")) { if (!strcmp(e, "nearest")) TFILT = 0; else if (!strcmp(e, "linear")) TFILT = 1; else { printf("bad filter\n"); return 2; } }
     else if (!strcmp(o, "addr")) TADDR = v;
-    else if (!strcmp(o, "pattern")) { if (!strcmp(e, "solid")) TPAT = 0; else if (!strcmp(e, "grad")) TPAT = 1; else if (!strcmp(e, "idx")) TPAT = 2; else { printf("bad pattern\n"); return 2; } }
+    else if (!strcmp(o, "pattern")) { if (!strcmp(e, "solid")) TPAT = 0; else if (!strcmp(e, "grad")) TPAT = 1; else if (!strcmp(e, "idx")) TPAT = 2; else if (!strcmp(e, "code")) TPAT = 3; else if (!strcmp(e, "hash")) TPAT = 4; else { printf("bad pattern\n"); return 2; } }
     else if (!strcmp(o, "texcol")) TCOL = v; else if (!strcmp(o, "expect")) EXPECT = v, HAVE_EXPECT = 1;
-    else if (!strcmp(o, "check")) { if (!strcmp(e, "tex")) CHECKTEX = 1; else { printf("bad check\n"); return 2; } }
+    else if (!strcmp(o, "check")) { if (!strcmp(e, "tex")) CHECKTEX = 1; else if (!strcmp(e, "samp")) CHECKTEX = 2; else { printf("bad check\n"); return 2; } }
     else if (!strcmp(o, "tol")) TOL = v; else if (!strcmp(o, "blend")) BLEND = v;
     else if (!strcmp(o, "scx")) SCX = v, HAVE_SC = 1; else if (!strcmp(o, "scy")) SCY = v, HAVE_SC = 1;
     else if (!strcmp(o, "scw")) SCW = v, HAVE_SC = 1; else if (!strcmp(o, "sch")) SCH = v, HAVE_SC = 1; else if (!strcmp(o, "dynsc")) DYNSC = v;
@@ -311,6 +404,7 @@ int main(int argc, char **argv) {
       if (bl) HAVE_ATTBL = 1; }
     else if (!strcmp(o, "inattk2")) INATTK2 = v; else if (!strcmp(o, "nocheck")) NOCHECK = v;
     else if (!strcmp(o, "half")) HALF = v;
+    else if (!strcmp(o, "ahb")) AHBT = v, nw = 0; else if (!strcmp(o, "wantpad")) WANTPAD = v, nw = 0; else if (!strcmp(o, "texahb")) TAHB = v; else if (!strcmp(o, "preload")) PRELOAD = v;
     else if (!strcmp(o, "expclr")) EXPCLR = v, HAVE_EXPCLR = 1; else if (!strcmp(o, "fmtq")) FMTQ = v; else if (!strcmp(o, "fmtchk")) FMTCHK = v;
     else if (!strcmp(o, "fcol")) { if (!fquad(e, FCOL)) { printf("bad fcol\n"); return 2; } HAVE_FCOL = 1; }
     else if (!strcmp(o, "fcol2")) { if (!fquad(e, FCOL2)) { printf("bad fcol2\n"); return 2; } HAVE_FCOL2 = 1; }
@@ -329,7 +423,7 @@ int main(int argc, char **argv) {
   if (HOST && !LINEAR) { printf("host=1 needs tiling=linear\n"); return 2; }
   if (!HAVE_SC) { SCW = W; SCH = H; } else { if (!SCW) SCW = W - SCX; if (!SCH) SCH = H - SCY; }
   if (!VSTRIDE) VSTRIDE = VATTR2 == 1 ? (VOFF + 16 > 4 * VCOMP ? VOFF + 16 : 4 * VCOMP) : VOFF + 4 * VCOMP;
-  if (TEX > 1 || TW < 1 || TW > 4096 || TH < 1 || TH > 4096 || THOST > 1 || TMAP > 1 || TADDR > 3 || CHECKTEX > TEX || DYNSC > 1 ||
+  if (TEX > 1 || TW < 1 || TW > 4096 || TH < 1 || TH > 4096 || THOST > 1 || TMAP > 1 || TADDR > 3 || (CHECKTEX && !TEX) || DYNSC > 1 ||
       SCX + SCW > W || SCY + SCH > H || DRAWS < 1 || DRAWS > 64 || (DRAWS > 2 && !NOCHECK) || PIPES < 1 || PIPES > 3 || (PIPES > 1 && (BLEND || DRAWS < PIPES)) || POS2 > 3 || (INDEX && INDEX != 16 && INDEX != 32) || VCOMP < 2 || VCOMP > 4 ||
       VSTRIDE < VOFF + 4 * VCOMP || VSTRIDE > 256 || VLOC > 14 || VATTR2 > 2 || VRATE > 1 || PC3 > 1) { printf("bad option value\n"); return 2; }
   if (MINF == 9) MINF = TFILT; if (MAGF == 9) MAGF = TFILT; if (ADDRU == 9) ADDRU = TADDR; if (ADDRV == 9) ADDRV = TADDR;
@@ -343,6 +437,12 @@ int main(int argc, char **argv) {
   if (FMT0 != 9) AFMT[0] = FMT0;
   if (!NOCHECK && !HALF && AFMT[READATT] == 2) { printf("bad option value (batch 10: readatt format)\n"); return 2; }
   if (UNNORM && (MINF != MAGF || MIPMODE || ADDRU < 2 || ADDRV < 2 || ANISO > 1 || MAXLOD != 0)) { printf("unnorm=1 needs minf=magf, mipmode nearest, clamp modes, aniso 1, maxlod 0\n"); return 2; }
+  if (AHBT > 1 || TAHB > 1 || PRELOAD > 1 || (WANTPAD != 9 && (WANTPAD > 1 || !(AHBT || TAHB))) || (AHBT && (LINEAR || HOST || STORAGE || MUTABLE || DEPTH || INATT || READATT || (FMT0 != 9 && FMT0 != 2 && FMT0 != 6))) ||
+      (TAHB && (!TEX || TLIN || THOST || TEXHV || TSTOR || TMUT || UPROW || (TFMT > 1 && TFMT != 3 && TFMT != 11))) || ((AHBT || TAHB) && TNOCOMP) ||
+      (PRELOAD && (!(LDM & 1) || !(AHBT || HOST) || FMT0 != 9 || HALF || TEX || CLEARONLY || HAVE_FPRE))) { printf("bad ahb/texahb/wantpad/preload combination\n"); return 2; }
+  if (CHECKTEX == 2 && (BGRA || FMT0 != 9 || READATT || DRAWS != 1 || BLEND || HAVE_EXPECT || SWZ[0] || ADDRU != 2 || ADDRV != 2 || MINF != MAGF || (TFMT != 0 && TFMT != 1 && TFMT != 3 && TFMT != 10 && TFMT != 11))) {
+    printf("check=samp needs an rgba8 target, one draw, addr=2, minf=magf, texfmt rgba8/bgra8/rgba16f/r32f/bgra8srgb\n"); return 2; }
+  if ((TFMT == 10 || TFMT == 11) && CHECKTEX != 2) { printf("texfmt=r32f/bgra8srgb needs check=samp\n"); return 2; }
   if (BLEND > 7 || (READATT && CHECKTEX)) { printf("bad option value\n"); return 2; }
   if (THOST && !TLIN) { printf("texhost=1 needs textiling=linear\n"); return 2; }
   if (TEXHV > 1 || (TEXHV && (!TEX || TLIN || THOST || !TMAP))) { printf("texhv=1 needs tex=1 textiling=optimal texhost=0 texmap=1\n"); return 2; }
@@ -358,6 +458,7 @@ int main(int argc, char **argv) {
   else printf("CONFIG colour=0x%08x pos=%u width=%u height=%u tris=%u vb=%u depth=%u clear=%u", COLOUR, POS, W, H, TRIS, VB, DEPTH, CLEARONLY);
   if (LINEAR || BGRA || STORAGE || MUTABLE || HOST) printf(" tiling=%s format=%s storage=%u mutable=%u host=%u", LINEAR ? "linear" : "optimal", BGRA ? "bgra8" : "rgba8", STORAGE, MUTABLE, HOST);
   printf("\n");
+  if (AHBT || TAHB || PRELOAD) printf("CONFIGSHARE ahb=%u texahb=%u wantpad=%u preload=%u\n", AHBT, TAHB, WANTPAD, PRELOAD);
   if (NEWOPT) {
     printf("CONFIG4 tex=%u texw=%u texh=%u texfmt=%u textiling=%u texhost=%u texmap=%u filter=%u addr=%u pattern=%u texcol=0x%08x", TEX, TW, TH, TFMT, TLIN, THOST, TMAP, TFILT, TADDR, TPAT, TCOL);
     printf(" expect=%s0x%08x check=%u tol=%u blend=%u scissor=%u,%u,%u,%u dynsc=%u draws=%u pos2=%u colour2=0x%08x index=%u", HAVE_EXPECT ? "" : "(none)", EXPECT, CHECKTEX, TOL, BLEND, SCX, SCY, SCW, SCH, DYNSC, DRAWS, POS2, COLOUR2, INDEX);
@@ -405,6 +506,13 @@ int main(int argc, char **argv) {
     printf("IMGCOMPFEAT %u\n", icf.imageCompressionControl); if (!icf.imageCompressionControl) { printf("RESULT SKIP imageCompressionControl feature 0\n"); return 0; }
     dc.pNext = &icf; dc.enabledExtensionCount = 1; dc.ppEnabledExtensionNames = &icext;
   }
+  if (AHBT || TAHB) {
+    static const char *want[2] = {VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME};
+    uint32_t ne = 0; vkEnumerateDeviceExtensionProperties(pd, 0, &ne, 0); VkExtensionProperties ep[512]; if (ne > 512) ne = 512;
+    vkEnumerateDeviceExtensionProperties(pd, 0, &ne, ep); int has = 0; for (uint32_t i = 0; i < ne; i++) for (int k = 0; k < 2; k++) if (!strcmp(ep[i].extensionName, want[k])) has |= 1 << k;
+    if (has != 3) { printf("RESULT SKIP no AHardwareBuffer extension (0x%x)\n", has); return 0; }
+    dc.enabledExtensionCount = 2; dc.ppEnabledExtensionNames = want;
+  }
   VkDevice d; CK(vkCreateDevice(pd, &dc, 0, &d)); VkQueue q; vkGetDeviceQueue(d, 0, 0, &q);
 
   // Colour target (and depth): device-local images.
@@ -428,9 +536,14 @@ int main(int argc, char **argv) {
     if (df == VK_FORMAT_UNDEFINED) { printf("FAIL no depth format\n"); return 1; }
     printf("DEPTH format %d\n", df);
   }
-  VkImage img[4]; VkImageView view[4]; VkDeviceMemory imem[4]; VkDeviceSize lin_offset = 0, lin_pitch = 0;
+  VkImage img[4]; VkImageView view[4]; VkDeviceMemory imem[4]; VkDeviceSize lin_offset = 0, lin_pitch = 0; Ahb tgt = {0, 0, 0}; unsigned char *lin_map = 0;
   for (uint32_t i = 0; i < NATT + DEPTH; i++) {
     const int isd = i == NATT; const VkFormat fi = isd ? df : i ? afmt(AFMT[i]) : cf; // i: 0 main colour, 1..NATT-1 extra colour, NATT depth
+    if (!i && AHBT) {
+      if (ahb_new(&tgt, "target", W, H, cf) || ahb_image(pd, d, &tgt, "target", W, H, cf, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, &img[0], &imem[0])) return 1;
+      VkImageViewCreateInfo v0 = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img[0], .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = cf, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+      CK(vkCreateImageView(d, &v0, 0, &view[0])); continue;
+    }
     VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = !i && MUTABLE ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0,
       .imageType = VK_IMAGE_TYPE_2D, .format = fi,
       .extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -439,7 +552,7 @@ int main(int argc, char **argv) {
                  : TRM >> i & 1 ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | (INATT && (i == INATTK || i == INATTK2) ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0))
                  : (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | (STORAGE ? VK_IMAGE_USAGE_STORAGE_BIT : 0) |
                     (INATT && (i == INATTK || i == INATTK2) ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0)),
-      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+      .initialLayout = !i && PRELOAD ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED};
     CK(vkCreateImage(d, &ii, 0, &img[i])); VkMemoryRequirements mr; vkGetImageMemoryRequirements(d, img[i], &mr);
     VkMemoryPropertyFlags want = !i && HOST ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     int mt = !isd && (TRM >> i & 1) ? memtype(pd, mr.memoryTypeBits, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) : -1;
@@ -459,16 +572,32 @@ int main(int argc, char **argv) {
       .subresourceRange = {isd ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     CK(vkCreateImageView(d, &vi, 0, &view[i]));
   }
+  if (PRELOAD) { // the known contents colour 0 is loaded from: pattern code, in the target's byte order
+    unsigned char *p; VkDeviceSize row = AHBT ? (VkDeviceSize)tgt.stride * 4 : lin_pitch;
+    if (AHBT) { if (ahb_lock(&tgt, 1, &p)) return 1; } else { void *v; CK(vkMapMemory(d, imem[0], 0, VK_WHOLE_SIZE, 0, &v)); lin_map = v; p = lin_map + lin_offset; }
+    for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) { uint32_t t = codeword(x, y); if (BGRA) t = swaprb(t); memcpy(p + y * row + 4 * x, &t, 4); }
+    if (AHBT && ahb_unlock(&tgt)) return 1;
+  }
 
   // tex=1: the sampled image(s), sampler(s) and descriptor set. Filled later by their own submit. inatt=1 adds binding 2.
   VkFormat tf = TFMT == 5 || TFMT == 2 ? VK_FORMAT_R8_UNORM : TFMT == 1 ? VK_FORMAT_B8G8R8A8_UNORM : TFMT == 3 ? VK_FORMAT_R16G16B16A16_SFLOAT
-              : TFMT == 4 ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : TFMT == 9 ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+              : TFMT == 10 ? VK_FORMAT_R32_SFLOAT : TFMT == 11 ? VK_FORMAT_B8G8R8A8_SRGB : TFMT == 4 ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : TFMT == 9 ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
   uint32_t tbpp = TFMT == 2 || TFMT == 5 ? 1 : TFMT == 3 ? 8 : TFMT == 9 ? 2 : 4;
   VkImage timg[2] = {0, 0}; VkDeviceMemory tmem[2] = {0, 0}; VkImageView tview[2] = {0, 0}; VkSampler tsamp[2] = {0, 0}; VkDescriptorSetLayout dsl = 0; VkDescriptorSet dset = 0;
   VkBuffer tstage[2] = {0, 0}; VkDeviceMemory tsmem[2]; void *tsp = 0; uint32_t tupw[2] = {TW, T2W}, tuph[2] = {TH, T2H}, tuprow = 0;
   for (uint32_t k = 0; k < (TEX ? 1 + (TEX2 ? 1 : 0) : 0); k++) {
     // k = 1: the second texture, always RGBA8 optimal, solid texcol2, filled through a staging buffer
     const VkFormat f = k ? VK_FORMAT_R8G8B8A8_UNORM : tf; const uint32_t bpp = k ? 4 : tbpp, lin = k ? 0 : TLIN, host = k ? 0 : THOST, w = tupw[k], h = tuph[k];
+    if (!k && TAHB) {
+      Ahb a; unsigned char *p; if (ahb_new(&a, "texture", w, h, f) || ahb_lock(&a, 1, &p)) return 1;
+      for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) {
+        uint32_t t = texel(x, y); unsigned char *o = p + ((size_t)y * a.stride + x) * bpp;
+        if (TFMT == 3) for (int c = 0; c < 4; c++) { uint16_t v = half((float)(t >> 8 * c & 255) / 255.0f); memcpy(o + 2 * c, &v, 2); }
+        else { if (TFMT) t = swaprb(t); memcpy(o, &t, 4); }
+      }
+      if (ahb_unlock(&a) || ahb_image(pd, d, &a, "texture", w, h, f, VK_IMAGE_USAGE_SAMPLED_BIT, &timg[0], &tmem[0])) return 1;
+      goto view;
+    }
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(pd, f, &fp);
     VkFormatFeatureFlags have = lin ? fp.linearTilingFeatures : fp.optimalTilingFeatures;
     VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | (!k && (MINF || MAGF) ? VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT : 0) | (!k && TSTOR ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT : 0);
@@ -520,9 +649,10 @@ int main(int argc, char **argv) {
       if (!k && (TFMT == 2 || TFMT == 5)) p[0] = t & 255;
       else if (!k && TFMT == 9) { p[0] = t & 255; p[1] = t >> 8 & 255; }
       else if (!k && TFMT == 3) { for (int c = 0; c < 4; c++) { uint16_t v = half((float)(t >> 8 * c & 255) / 255.0f); memcpy(p + 2 * c, &v, 2); } }
-      else { if (!k && TFMT == 1) t = swaprb(t); memcpy(p, &t, 4); }
+      else if (!k && TFMT == 10) { float v = (float)(y * w + x); memcpy(p, &v, 4); }
+      else { if (!k && (TFMT == 1 || TFMT == 11)) t = swaprb(t); memcpy(p, &t, 4); }
     }
-    VkComponentSwizzle cs[4] = {0, 0, 0, 0};
+    view:; VkComponentSwizzle cs[4] = {0, 0, 0, 0};
     if (!k && SWZ[0]) for (int c = 0; c < 4; c++) cs[c] = SWZ[c] == '0' ? VK_COMPONENT_SWIZZLE_ZERO : SWZ[c] == '1' ? VK_COMPONENT_SWIZZLE_ONE
       : SWZ[c] == 'r' ? VK_COMPONENT_SWIZZLE_R : SWZ[c] == 'g' ? VK_COMPONENT_SWIZZLE_G : SWZ[c] == 'b' ? VK_COMPONENT_SWIZZLE_B : VK_COMPONENT_SWIZZLE_A;
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = timg[k], .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f,
@@ -581,6 +711,7 @@ int main(int argc, char **argv) {
     VkRenderPassCreateInfo r0 = rpc; r0.pAttachments = &a0; r0.attachmentCount = 1; r0.dependencyCount = 0; CK(vkCreateRenderPass(d, &r0, 0, &rp0));
     at[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   }
+  if (PRELOAD) at[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   CK(vkCreateRenderPass(d, &rpc, 0, &rp));
   VkFramebufferCreateInfo fbc = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = rp, .attachmentCount = NATT + DEPTH, .pAttachments = view,
     .width = W, .height = H, .layers = 1};
@@ -709,6 +840,9 @@ int main(int argc, char **argv) {
       .oldLayout = THOST ? VK_IMAGE_LAYOUT_PREINITIALIZED : VK_IMAGE_LAYOUT_UNDEFINED,
       .newLayout = THOST ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = timg[k], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!k && TAHB) { tb.srcAccessMask = 0; tb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT; tb.oldLayout = VK_IMAGE_LAYOUT_GENERAL; tb.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      tb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT; tb.dstQueueFamilyIndex = 0;
+      vkCmdPipelineBarrier(ub, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, 0, 0, 0, 1, &tb); continue; }
     if (k) { tb.srcAccessMask = 0; tb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; tb.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; tb.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; }
     if (k) vkCmdPipelineBarrier(ub, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, 0, 0, 0, 1, &tb);
     else vkCmdPipelineBarrier(ub, THOST ? VK_PIPELINE_STAGE_HOST_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -727,6 +861,18 @@ int main(int argc, char **argv) {
     si.pCommandBuffers = &cb[0];
   }
 
+  if (PRELOAD) { // a barrier alone: the CPU's contents become colour 0's
+    VkCommandBuffer pb; VkCommandBufferAllocateInfo pai = cai; pai.commandBufferCount = 1; CK(vkAllocateCommandBuffers(d, &pai, &pb));
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = AHBT ? 0 : VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      .oldLayout = AHBT ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PREINITIALIZED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .srcQueueFamilyIndex = AHBT ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = AHBT ? 0 : VK_QUEUE_FAMILY_IGNORED, .image = img[0], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkBeginCommandBuffer(pb, &bg);
+    vkCmdPipelineBarrier(pb, AHBT ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, 0, 0, 0, 1, &b); CK(vkEndCommandBuffer(pb));
+    if (!fe) CK(vkCreateFence(d, &fci, 0, &fe));
+    si.pCommandBuffers = &pb; printf("SUBMIT preload barrier\n"); fflush(stdout);
+    CK(vkQueueSubmit(q, 1, &si, fe)); CK(vkWaitForFences(d, 1, &fe, VK_TRUE, 2000000000ull)); CK(vkResetFences(d, 1, &fe));
+    si.pCommandBuffers = &cb[0];
+  }
   if (HAVE_FPRE) {
     VkCommandBuffer pb; VkCommandBufferAllocateInfo pai = cai; pai.commandBufferCount = 1; CK(vkAllocateCommandBuffers(d, &pai, &pb));
     VkClearValue pv; for (int i = 0; i < 4; i++) pv.color.float32[i] = FPRE[i];
@@ -787,13 +933,17 @@ int main(int argc, char **argv) {
   VkBufferMemoryBarrier bb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
     .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .buffer = buf[1], .size = VK_WHOLE_SIZE};
   vkCmdPipelineBarrier(cb[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, 0, 1, &bb, 0, 0);
+  if (AHBT) { // give the buffer back for the CPU's lock
+    VkImageMemoryBarrier rb = ib; rb.srcAccessMask = 0; rb.dstAccessMask = 0; rb.newLayout = VK_IMAGE_LAYOUT_GENERAL; rb.srcQueueFamilyIndex = 0; rb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+    vkCmdPipelineBarrier(cb[1], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, 0, 0, 0, 1, &rb);
+  }
   CK(vkEndCommandBuffer(cb[1])); si.pCommandBuffers = &cb[1];
   printf("SUBMIT copy\n"); fflush(stdout);
   CK(vkQueueSubmit(q, 1, &si, fe)); CK(vkWaitForFences(d, 1, &fe, VK_TRUE, 2000000000ull));
 
   // host=1: the image memory read directly (linear layout from vkGetImageSubresourceLayout) must equal the copy.
   if (HOST && !HALF) {
-    void *ip; CK(vkMapMemory(d, imem[0], 0, VK_WHOLE_SIZE, 0, &ip)); uint32_t diff = 0;
+    void *ip = lin_map; if (!ip) CK(vkMapMemory(d, imem[0], 0, VK_WHOLE_SIZE, 0, &ip)); uint32_t diff = 0;
     for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
       uint32_t w = *(uint32_t *)((char *)ip + lin_offset + y * lin_pitch + 4 * x);
       if (w != px[y * W + x] && diff++ < 4) printf("DIRECT x=%u y=%u image 0x%08x copy 0x%08x\n", x, y, w, px[y * W + x]);
@@ -801,6 +951,15 @@ int main(int argc, char **argv) {
     printf("DIRECT image memory vs copy: %u of %u pixels differ\n", diff, W * H);
   }
 
+  if (AHBT) { // ahb=1: the shared rows themselves must hold the copied picture
+    unsigned char *p; if (ahb_lock(&tgt, 0, &p)) return 1; uint32_t diff = 0, pad = 0; const uint32_t n = tgt.bpp;
+    for (uint32_t y = 0; y < H; y++) { const unsigned char *r = p + (size_t)y * tgt.stride * n;
+      for (uint32_t x = 0; x < W; x++) diff += memcmp(r + x * n, (char *)bp[1] + ((size_t)y * W + x) * n, n) != 0;
+      for (uint32_t k = W * n; k < tgt.stride * n; k++) pad += r[k] != 0x5a; }
+    if (ahb_unlock(&tgt)) return 1;
+    printf("DIRECT AHardwareBuffer vs copy: %u of %u pixels differ\nPADDING %u of %u bytes changed\n", diff, W * H, pad, (tgt.stride - W) * n * H);
+    if (diff) { WRONGPAD = 1; printf("BAD AHardwareBuffer differs from the copy in %u pixels\n", diff); }
+  }
   if (HALF) { // RGBA16F colour 0: four halves per pixel, layered expectation in float, one rounding per draw result
     const uint16_t *hp = bp[1]; uint32_t ok = 0, bad = 0, skip = 0, inside = 0, worst = 0;
     float cl[4]; for (int i = 0; i < 4; i++) cl[i] = HAVE_FPRE ? FPRE[i] : cv[READATT].color.float32[i]; // loaded contents or clear
@@ -827,8 +986,8 @@ int main(int argc, char **argv) {
       if (md <= TOL) ok++; else if (bad++ < 8) printf("BAD x=%u y=%u got %04x %04x %04x %04x want %04x %04x %04x %04x\n", x, y, g[0], g[1], g[2], g[3], f2h(e[0]), f2h(e[1]), f2h(e[2]), f2h(e[3]));
     }
     printf("PIXEL0 %04x %04x %04x %04x  CENTRE %04x %04x %04x %04x\n", hp[0], hp[1], hp[2], hp[3], hp[4 * (H / 2 * W + W / 2)], hp[4 * (H / 2 * W + W / 2) + 1], hp[4 * (H / 2 * W + W / 2) + 2], hp[4 * (H / 2 * W + W / 2) + 3]);
-    printf("MAXDIFF %u half ulps (tol %u)\nRESULT %s ok=%u bad=%u edge=%u covered=%u\n", worst, TOL, bad ? "FAIL" : "PASS", ok, bad, skip, inside);
-    return bad ? 1 : 0;
+    printf("MAXDIFF %u half ulps (tol %u)\nRESULT %s ok=%u bad=%u edge=%u covered=%u\n", worst, TOL, bad || WRONGPAD ? "FAIL" : "PASS", ok, bad, skip, inside);
+    return bad || WRONGPAD ? 1 : 0;
   }
   // Check.
   uint32_t ok = 0, bad = 0, skip = 0, inside = 0, worst = 0;
@@ -846,14 +1005,15 @@ int main(int argc, char **argv) {
         continue;
       }
       // batch 4: layered expectation (clear, then each draw in order), scissor, texture, blend, expect=
-      int edge = 0, cov = 0; uint32_t e = HAVE_EXPCLR ? EXPCLR : AFMT[READATT] == 3 ? 0 : CLEAR_WORD; // R,G,B,A word before the target's format swap
+      int edge = 0, cov = 0; uint32_t e = PRELOAD ? codeword(x, y) : HAVE_EXPCLR ? EXPCLR : AFMT[READATT] == 3 ? 0 : CLEAR_WORD; // R,G,B,A word before the target's format swap
       int insc = x >= SCX && x < SCX + SCW && y >= SCY && y < SCY + SCH;
       for (uint32_t dr = 0; dr < DRAWS && insc && !VRATE; dr++) {
         int c = coveredp(dr ? POS2 : POS, x + 0.5f, y + 0.5f);
         if (c < 0) edge = 1;
         if (c != 1) continue;
         cov = 1; uint32_t s = dr ? COLOUR2 : COLOUR;
-        if (CHECKTEX) s = texel_read((uint32_t)((x + 0.5f) * TW / W), (uint32_t)((y + 0.5f) * TH / H));
+        if (CHECKTEX == 2) s = sampled(x, y);
+        else if (CHECKTEX) s = texel_read((uint32_t)((x + 0.5f) * TW / W), (uint32_t)((y + 0.5f) * TH / H));
         if (dr == DRAWS - 1) e = HAVE_EXPECT ? EXPECT : BLEND ? blendw(s, e) : s; else e = HAVE_EXPECT1 ? EXPECT1 : s;
       }
       want = (READATT ? AFMT[READATT] == 1 : BGRA) ? swaprb(e) : e;
@@ -870,6 +1030,6 @@ int main(int argc, char **argv) {
     printf("WORDS"); for (int k = 0; k < 8 && hn[k]; k++) printf(" 0x%08x:%u", hw[k], hn[k]);
     printf("\nMAXDIFF %u (tol %u)\n", worst, TOL);
   }
-  printf("RESULT %s ok=%u bad=%u edge=%u covered=%u\n", bad ? "FAIL" : "PASS", ok, bad, skip, inside);
-  return bad ? 1 : 0;
+  printf("RESULT %s ok=%u bad=%u edge=%u covered=%u\n", bad || WRONGPAD ? "FAIL" : "PASS", ok, bad, skip, inside);
+  return bad || WRONGPAD ? 1 : 0;
 }

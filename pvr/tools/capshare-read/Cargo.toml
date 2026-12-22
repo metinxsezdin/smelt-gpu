@@ -1,0 +1,11 @@
+[package]
+name = "capshare-read"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Compares captures of pictures in rows (pvr/sh/gencapshare.py) with the words smelt-cmd builds"
+
+[dependencies]
+smelt-cmd = { path = "../../../smelt/smelt-cmd" }
+
+[workspace]
