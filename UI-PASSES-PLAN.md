@@ -35,7 +35,7 @@ Code: `smelt/smelt-cmd/src/multi.rs` (`build`, and `read` = a recorded stream as
 
 **Score** (`cargo test --test multi_grabs -- --nocapture` in `smelt/smelt-cmd`): 828 iOS streams, 3560 draws, up to 90 draws and 20 pipelines a pass; 826 streams equal in every
 word, 39 words of 601,120 different, all in the first draw of two passes. The 855 vendor captures of other jobs: 855 equal. A scratch compile gives the same pipeline
-as iOS's own passes hold for the same programs: 26 of 26 (13 compiles; `find` refuses the other 11 grabs).
+as iOS's own passes hold for the same programs: 26 of 26 (13 compiles; `find` refuses the other 12 grabs).
 
 **The study's claims:**
 - Confirmed: the data holds the stride, {address, size to the end of the buffer} and one more address per attribute offset; the Metal offset is in the address
