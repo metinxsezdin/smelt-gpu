@@ -330,7 +330,7 @@ mod idroid {
     pub fn install_probe() {
         let Some(probe) = probe() else { return };
         let n = |k: &str, usual| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(usual);
-        let (most, from) = (n("SMELT_UI_TURN_MAX", 20), n("SMELT_UI_TURN_FROM", 0));
+        let (most, first) = (n("SMELT_UI_TURN_MAX", 20), n("SMELT_UI_TURN_FROM", 0));
         let (to, from): (_, Receiver<Arc<PassRecord>>) = channel();
         let run = move || from.into_iter().for_each(|rec| one(probe, rec));
         if let Err(e) = std::thread::Builder::new().name("smelt-turns".into()).spawn(run) {
@@ -341,8 +341,8 @@ mod idroid {
             return say!("probe off: installed twice");
         }
         LEFT.store(most, Ordering::Relaxed);
-        SKIP.store(from, Ordering::Relaxed);
-        say!("probe: {probe:?}, {most} turns at most after {from} passes, no job of ours");
+        SKIP.store(first, Ordering::Relaxed);
+        say!("probe: {probe:?}, {most} turns at most after {first} passes, no job of ours");
         offload::set_turns(asked);
         offload::install(Box::new(Exec(to)));
     }
