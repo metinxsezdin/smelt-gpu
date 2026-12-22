@@ -6,4 +6,4 @@ rsync -a --delete "$R/compiler/" "$W/cp/compiler/"; for d in pvr smelt platform;
 . /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/env.sh
 export PATH=$HOME/.rustup/toolchains/nightly-2026-11-03-aarch64-apple-darwin/bin:$PATH PYTHONDONTWRITEBYTECODE=1
 export SMELT_CAP2=$PVRSP/cap2 SMELT_VERTCAP=$PVRSP CARGO_TARGET_DIR=$T
-cargo test --offline --no-fail-fast --manifest-path "$W/cp/compiler/Cargo.toml" 2>&1
+cargo test --offline -j 4 --no-fail-fast --manifest-path "$W/cp/compiler/Cargo.toml" 2>&1
