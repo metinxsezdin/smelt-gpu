@@ -1600,7 +1600,7 @@ pub(crate) mod tests {
         let mut pipes = Pipes::default();
         pipes.own = Some(own);
         let settings = Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, half: false };
-        let (mut exec, ui) = start_with(kicker, base, found, settings, pipes, Some(Reload(BTreeMap::from([(2, vec![2; 18])]))));
+        let (mut exec, ui) = start_with(kicker, base, found, settings, pipes, Some(Reload(BTreeMap::from([((80, 2), vec![2; 18])]))));
         ui.state().equal_clears = [1, 0];
         let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let corner = |x: f32, y: f32| [x, y, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
