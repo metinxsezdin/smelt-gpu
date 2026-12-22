@@ -100,14 +100,14 @@ After Broken iOS's picture may be half drawn until iOS draws it again.
 
 ## The turn (iDroid's half, written 2026-12-22, not on the phone)
 Two patches against the working copies in `$PVRSP/hybrid/turn/` (`metal2vulkan-turn.diff`, `reims-vgpu-turn.diff`; not in iDroid's tree yet), Smelt's side in `platform/src/turn.rs`. Off unless
-`SMELT_SHARED_TURN=1` in shadow mode with `SMELT_SHARED_IMAGES=1`; off, no event is made and nothing is split.
+`SMELT_SHARED_TURN=1` in shadow mode with `SMELT_SHARED_IMAGES=1`; off, no event is made and nothing is split. (rt has no cargo feature for it: its part does nothing until `encode_turn` is called.)
 
 **What was wrong or missing in the four points first asked for here** [src]:
 | Asked for | Found |
 |---|---|
 | 1. Every submission hands shared images over (`Aliases`) | Not needed for each. An image only Vulkan uses never has to leave its queue family; as an exported plane it would also lose its zeroing, its copies' layout and its views of other formats (`Image::surface`). Only a turn hands over: release to FOREIGN in the general layout before it, acquire after it |
 | 2. One event, 2n - 1 and 2n | **Wrong.** A host value reaches every wait at or below it and swallows every signal at or below it (`event.rs`, `submit.rs` `stage`, `ready`): the next turn's signal ends this turn's hold, and a hold ended early looks like "Vulkan is there" to Smelt. Two events for each turn, one the GPU's, one the host's |
-| 2. The queue waits | Not enough. rt lets other queues past an event wait. iDroid keeps the order of what a process's queues share by commit order alone (`RGFX_FEATURE_COMMIT_ORDER`), so a later command buffer would read the target before it is drawn. A turn holds everything committed after it, on every queue |
+| 2. The queue waits | Not enough. rt lets other queues past an event wait. iDroid keeps the order of what a process's queues share by commit order alone (`RGFX_FEATURE_COMMIT_ORDER`), so a later command buffer would read the target before it is drawn. While a turn is on, rt sends no command buffer of any queue |
 | 3. 300 ms | Right, and it must not be kept by rt's completion thread, which may itself wait for Smelt (`Offload::finish`). It says when iOS goes on, not that Smelt stopped: a job still running then writes beside Vulkan. So Smelt gets no turn with less than a third left, and after one limit reached there are no more turns |
 | 4. No copies of such a pass | Not enough. Smelt waits up to 2 s for the copies of *another* pass, whose command buffer may be this one. No turn while any copy is awaited, nor while a scratch draw runs (Smelt's compiles wait for one) |
 | - | **Missing: a way back when Vulkan's draw was left out.** `set_self_drawn` is asked at each draw, the turn is given at the pass's end, and refused later still. Then the pass is in nobody's picture, and iOS may keep that picture for long. The log says `HOLE`. See below |
@@ -143,4 +143,4 @@ draws are known.
    `over: Smelt(Untouched)`; no `STOP`. iOS must look right and stay smooth.
 5. **The limit:** the same with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=1`. One pause of 0.3 s; `over: Limit(true)`, then `STOP: no more turns`; iOS goes on.
 6. **Beside, in a turn:** `SMELT_UI=1 SMELT_UI_TURN=beside SMELT_UI_MAX=6` (needs the lines for `uilive.rs`). `turn: EQUAL` for a shape that came out equal by copies. Our target, their sources; nothing of iOS's is written.
-7. **Into iOS's own image:** `SMELT_UI_TURN=into`, only after 4 to 6 and with **the user's yes for that run**. CLEAR passes over Vulkan's own picture, so a turn refused before our submit leaves Vulkan's; one that breaks off after it may leave a mixture until iOS draws again.
+7. **Into iOS's own image:** `SMELT_UI_TURN=into`, only after 4 to 6 and with **the user's yes for that run**. A shape is drawn there only once it came out equal in a turn of the same process. CLEAR passes over Vulkan's own picture, so a turn refused before our submit leaves Vulkan's; one that breaks off after it may leave a mixture until iOS draws again.
