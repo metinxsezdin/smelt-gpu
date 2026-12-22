@@ -978,6 +978,15 @@ enum Planned {
     Again { draw: IosDrawPlan },
 }
 
+/// `draw` without what belongs to its one frame. Every field is named, so that a new one is looked at here: a frame's own memory
+/// kept for the next would show an old picture.
+fn without_frame(draw: IosDrawPlan) -> IosDrawPlan {
+    let IosDrawPlan { vertex, fragment, blend, primitive, index, vertices, layout, vertex_buffers, fragment_buffers, fragment_textures,
+        fragment_tex0_bytes: _, vertex_data: _, fragment_samplers, viewport, scissor, vertex_program, fragment_program } = draw;
+    IosDrawPlan { vertex, fragment, blend, primitive, index, vertices, layout, vertex_buffers, fragment_buffers, fragment_textures,
+        fragment_tex0_bytes: None, vertex_data: Vec::new(), fragment_samplers, viewport, scissor, vertex_program, fragment_program }
+}
+
 /// `draw` with the bytes of `texture` taken out of `list` (`plan_ios` copies them), as `guest_tex::bind_draw_textures` wants them.
 fn with_texture(mut draw: IosDrawPlan, list: &CommandList, texture: ObjId) -> IosDrawPlan {
     draw.fragment_tex0_bytes = list.refs.textures.get(&texture).map(|t| std::mem::take(&mut t.0.d.lock().bytes).into_vec()).filter(|b| !b.is_empty());
@@ -1118,8 +1127,10 @@ impl Ios {
             let mut sync = Sync::new(self.limits, Box::new(|_, _| false), Box::new(|| hung.set(true)));
             sync.before(&[], &[C0]).map_err(|e| Step::Fault(format!("sync: {e:?}")))?;
             let k = gpu.kick(&job, &blocks);
-            if let (Some((key, found)), Some(ready), Some(d)) = (key, gpu.ready(), job.draws.pop()) {
-                self.kept = Some(Kept { key, found, ready, draw: IosDrawPlan { fragment_tex0_bytes: None, vertex_data: Vec::new(), ..d } });
+            if let (Some((key, found)), Some(ready)) = (key, gpu.ready())
+                && let Some(d) = job.draws.pop()
+            {
+                self.kept = Some(Kept { key, found, ready, draw: without_frame(d) });
             }
             let k = k.map_err(|e| tag("kick", e))?;
             let j = sync.submitted(k.fence, k.kick_start, k.kicked, &[], &[C0]);
