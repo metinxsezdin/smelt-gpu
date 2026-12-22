@@ -539,7 +539,10 @@ pub(crate) mod tests {
     fn case(w: u32, h: u32, row: u32) -> Option<Case> {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { println!("SKIP: no pm4 or grabs"); return None };
         let mut pipes = Pipes::default();
-        let pipe = pipes.add(&found, crate::bridge::push(p.push.as_ref().unwrap())).unwrap();
+        let mut pipe = pipes.add(&found, crate::bridge::push(p.push.as_ref().unwrap())).unwrap();
+        // The captures these tests compare with (captri's) keep colour 0 at tile word 0, and the reload program writes it there.
+        // iOS's own programs write word 2: `uipass`'s `the_pixel_programs_write_the_word_their_pass_stores`.
+        pipe.colour0 = Some(0);
         let mut rec = record(&p, w as u64, h as u64, vec![0x5a; (w * h * 4) as usize]);
         rec.textures.get_mut(&1).unwrap().shared = Some(picture(100, TARGET_FD, 44, w, h, row, 4));
         rec.textures.get_mut(&3).unwrap().shared = Some(picture(101, SOURCE_FD, 97, 40, 20, 48, 8));

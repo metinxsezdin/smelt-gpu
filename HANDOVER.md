@@ -460,9 +460,10 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 - `learn4` (branch `learn-next`, not merged): 3f09654 is confirmed blind without blending (9 of 9), and **blending changes the program itself** (1 of 13 right). The census share (18.2 %) may count
   blended pipelines as drawable; it is being recounted. The branch also fixes a wrong start word for no_perspective coordinates (nothing on main draws with it).
 - **The hang of shadow125 did not come back** in four screen runs (shadow126-129) with library 0fcfb8b1.
-- **The frame without a copy (`SMELT_LATE_DMABUF=1`) shows BLACK**: 8 of 8 screenshots in shadow128; with the CPU copy (`=0`, shadow129) 4 of 4 are right, 1.1 ms a frame. The library's own default is
-  still on: set `SMELT_LATE_DMABUF=0` in every run (`tools/screen.sh` does). Cause unknown: Vulkan's writes not in memory when we read, or our job sampling elsewhere.
-  A run with `MARK=1 DMABUF=1` tells them apart (the CPU writes a green square into the exported buffer). A count of frames says nothing about the picture: always look at the screenshots.
+- **The frame without a copy works since `shadow131`:** Vulkan's buffer must be mapped GPU cached (0x303), as the vendor's driver maps all 32 it imports in the captures. With 0x3 every screenshot was
+  black (`shadow127`, `shadow128`; libraries before 38c16f95). In `shadow131` 3 of 3 screenshots show iOS and our green mark; the copy fell from 1.1 to 0.2 ms, our draw to 1.4 ms a frame.
+  That run had `ALONE=0`; one with `ALONE=1` is still to be done, so `tools/screen.sh` keeps `DMABUF=0` as its default until then. A count of frames says nothing about the picture: always look at
+  the screenshots. The phone must be unlocked (`shadow130` ran behind the lock screen); the scripts check it now.
 - **First UI pass on the phone (`ui1`, shadow mode, 126x126, one draw): no hang, but Smelt's picture is empty** (Vulkan: 1,580 colours). Job and pictures in `$PVRSP/hybrid/shadow1/out/ui1`.
   Runs with `tools/ui.sh NAME SECONDS MAX` (installs `$PVRSP/hybrid/uirun`).
 
