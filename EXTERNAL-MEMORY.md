@@ -1,5 +1,11 @@
 # Can Vulkan and Smelt use the same picture? (2026-12-22)
 
+**Answer of the run (memq1, 2026-12-22 06:01, as `shell`): row 3 holds, for BGRA8, RGBA8 and RGBA16F at 780x1740.** An AHardwareBuffer allocated with CPU use comes in rows
+(800 pixels for the 8-bit formats, 784 for RGBA16F), is a dma-buf, and the vendor's Vulkan bound images on it for every set of uses asked, storage and input attachment
+included; `runtime_lacks=nothing` (filtered sampling is there). R32F has no such format, but plain LINEAR R32F lacks nothing. LINEAR images of the other formats lack only
+`filter_linear` (row 2). Buffers export through `opaque_fd`, and that fd is a dma-buf. There is no vendor modifier and no host-pointer import. Allocated and bound only: nothing was drawn.
+Vulkan's timeline semaphores do not export; binary ones give and take a sync_fd.
+
 Question of UI-PASSES-PLAN step 7. `pvr/memq.c` asks the vendor's Vulkan; this file says which way follows from each answer.
 **The tool is compiled and was tried against a pretend driver on the Mac. It has not run on the phone.**
 

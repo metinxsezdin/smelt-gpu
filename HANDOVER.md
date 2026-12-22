@@ -441,9 +441,13 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   5 ms for a busy executor: before, such frames were dropped, the likely cause of the 7 missed ones. None was missed in 1453 frames.
 - **The job is kept between frames** (`Ios::kept`, `ReplayKicker::kick_screen`): only the image entry changes. `SMELT_SCREEN_REUSE=0` turns it off.
 - gpu-host's `copy` is 3.6 ms (was 24; Vulkan alone 1.6). It now ends before our draw. The reader's part comes after it, mean: Vulkan's fence 2.3 ms, our copy 1.1, our draw 2.3.
-- Left to win here: the CPU copy (dma-buf instead of the Shared buffer) and the linear screen buffer's cost (`tools/linear_ab.sh`, `SMELT_LINEAR=1`, not run).
+- Left to win here: the CPU copy (dma-buf instead of the Shared buffer).
 
-Next: (1) the external-memory query (helper, branch `extmem`); (2) the generic push binder (`pushbind`) and the compiler's learning loop (`learn`);
+- **Compared with Vulkan alone** (Smelt off, `lin1`, the same morning, same phone state, swipes from the phone's own loop and not from adb, so not exact): median of the busy
+  seconds 60 with Smelt, 62-65 with Vulkan alone. The linear screen buffer costs nothing measurable.
+- **Both drivers can hold one picture** (`memq1`, `EXTERNAL-MEMORY.md` row 3): AHardwareBuffers in rows, for BGRA8, RGBA8 and RGBA16F, with every use iOS needs.
+
+Next: (1) route 3 of `EXTERNAL-MEMORY.md`: iOS's textures on AHardwareBuffers, and first the frame's copy into an exported buffer (no CPU copy); (2) the generic push binder (`pushbind`) and the compiler's learning loop (`learn`);
 (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run. Only when
 Smelt draws those does Vulkan's work go away; until then this cannot be faster than Vulkan. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `screen.sh NAME SECONDS
 MARK` (`SWIPE=0` leaves the phone to the person, `ALONE=0` keeps Vulkan's draw), `sstat.py NAME`, `go.sh` (shadow), `motion.sh` (shadow while swiping),
