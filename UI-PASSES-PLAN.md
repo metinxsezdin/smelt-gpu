@@ -152,7 +152,7 @@ result: these passes use `path_*` pipelines, whose compile has not been seen; lo
 **Captures that would decide it** (extends "Partial render" above): 780x1740, one pipeline, 1k, 8k, 64k triangles in a log capture. Look at `hZSBuffer` and 130.3 of each kick, 0xf040010020, and the first
 size at which any of them changes.
 
-## The display's RGBA8 pass: what a run must show
-`compiled displayPresentVertex+displayPresentFragment [(0, 70)] ..., colour 0 at tile word Some(0)`, then `submit N: ... 780x1740 displayPresentVertex+displayPresentFragment dontcare atts=1` and EQUAL with many
-colours. Red and blue exchanged would mean the target's format, `UNDRAWN` pixels a wrong tile word. A refusal `ui-copy` would mean the hook cannot copy the window's image. It needs no switch and can run
-with the ui-compile fix; it takes at most `SMELT_UI_EACH` submits, so set `SMELT_UI_MAX=12` for both.
+## The display's RGBA8 pass: ran, but on a grey picture
+ui5 (EACH=2): `displayPresentVertex+displayPresentFragment dontcare atts=1`, 780x1740, 2 of 2 EQUAL, 225 colours, tile word 0. Both frames are the boot logo, and every colour of it is grey, so red and blue
+exchanged would not show. What is left: one EQUAL of the same line with colours that are not grey (`equal-N/vulkan.bgra`: some pixel whose first and third byte differ). The logo uses
+up the two submits of the shape: `SMELT_UI_FROM=3500` waits for that many passes (in ui5 the first coloured full picture was pass 3413). The log says `(all grey ...)` where it is. The same words drew colour right in shadow110 through the other path.

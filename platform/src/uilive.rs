@@ -13,6 +13,7 @@
 //!   (colour 0 with others behind it: all of iOS's), `reload3.bin` for colour 0 alone.
 //! - `SMELT_UI_TRIANGLES` (1000): the most triangles of a pass, at most 4000. `1500-2000`: besides, once a clearing pass came out equal, only
 //!   passes with more than 1500 are drawn, so a short run reaches them (UI-PASSES-PLAN, "Over 1000 triangles").
+//! - `SMELT_UI_FROM` (0): no pass is drawn before this many were seen. The first ones are the boot logo's, all grey.
 //! - `SMELT_UI_SHARED=1`: a pass that came out equal once more with iOS's own textures in place (`uishared`).
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, up to three `bad-N` and four `equal-N` with both pictures.
 //!
@@ -330,6 +331,8 @@ pub struct Settings {
     pub dump: Option<PathBuf>,
     /// The fewest (not included) and the most triangles of a pass.
     pub triangles: (u64, u64),
+    /// Passes seen before the first is drawn.
+    pub from: u64,
 }
 
 /// "2000" or "1500-2000"; anything else is the usual limit.
@@ -348,7 +351,8 @@ impl Settings {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         let n = |k: &str, d: u32| var(k).and_then(|v| v.parse().ok()).unwrap_or(d);
         Settings { most: n("SMELT_UI_MAX", 40), each: n("SMELT_UI_EACH", 3), load: var("SMELT_UI_LOAD").as_deref() == Some("1"), dump: var("SMELT_UI_DUMP").map(PathBuf::from),
-            triangles: triangle_range(var("SMELT_UI_TRIANGLES").as_deref()) }
+            triangles: triangle_range(var("SMELT_UI_TRIANGLES").as_deref()),
+            from: var("SMELT_UI_FROM").and_then(|v| v.parse().ok()).unwrap_or(0) }
     }
 }
 
@@ -469,6 +473,10 @@ impl Ui {
         let (n, (from, most)) = (uipass::triangles(&p.draws), self.settings.triangles);
         if n > most {
             s.refuse(No("ui-limit".into(), format!("{n} triangles in one pass (at most {most})")));
+            return false;
+        }
+        if s.counts.seen < self.settings.from {
+            s.counts.waiting += 1;
             return false;
         }
         // Some clearing pass has to come out equal before those that load are drawn; then only what the run is for.
@@ -630,6 +638,11 @@ struct Worker {
     words: Words,
     bad_dumps: u32,
     good_dumps: u32,
+}
+
+/// Whether every pixel's first three bytes are the same.
+pub fn grey(picture: &[u8]) -> bool {
+    picture.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2])
 }
 
 /// How many colours a picture has, and how many pixels that are not zero.
@@ -858,7 +871,7 @@ impl Worker {
             }
         }
         if d.pixels == 0 {
-            say!("submit {n}: EQUAL, {} pixels: {colours} colours, {filled} pixels not zero{}", theirs.len() / 4, if colours < 2 { " (says nothing)" } else { "" });
+            say!("submit {n}: EQUAL, {} pixels: {colours} colours, {filled} pixels not zero{}", theirs.len() / 4, if colours < 2 { " (says nothing)" } else if grey(&theirs) { " (all grey: red and blue may be exchanged)" } else { "" });
         } else {
             let at = d.first.map_or(0, |(x, y)| (y as usize * p.width as usize + x as usize) * 4);
             say!("submit {n}: DIFFERENT, {} of {} pixels ({} by one), at most by {}, first {:?} vulkan {:02x?} smelt {:02x?}, within {:?}; {moved} of {} buffers written since",
@@ -1126,7 +1139,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
         let dump = std::env::temp_dir().join(format!("smelt-ui-{}", std::process::id()));
-        let settings = Settings { most: 3, each: 2, load: true, dump: Some(dump.clone()), triangles: (0, 1000) };
+        let settings = Settings { most: 3, each: 2, load: true, dump: Some(dump.clone()), triangles: (0, 1000), from: 0 };
         let (mut exec, ui) = start(kicker, base, found, settings);
         let mut seq = 0;
         assert!(!ui.before(780, 1740, 80), "no equal picture yet");
@@ -1168,7 +1181,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         let dump = std::env::temp_dir().join(format!("smelt-ui-late-{}", std::process::id()));
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000) });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000), from: 0 });
         let mut r = record(&p, 64, 48, vec![]);
         let to_come = Late::default();
         r.after = Some(to_come.clone());
@@ -1201,6 +1214,7 @@ pub(crate) mod tests {
     fn a_pictures_content_is_counted() {
         assert_eq!(content(&[[0; 4]; 6].concat()), (1, 0));
         assert_eq!(content(&[[0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 9]].concat()), (3, 3));
+        assert!(grey(&[[7, 7, 7, 1], [0; 4]].concat()) && !grey(&[[7, 7, 7, 1], [7, 7, 8, 1]].concat()));
     }
 
     #[test]
@@ -1217,7 +1231,7 @@ pub(crate) mod tests {
     fn a_run_can_be_for_large_passes() {
         let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
         let (to, _from) = std::sync::mpsc::channel();
-        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (100, 200) }, sampled, to);
+        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (100, 200), from: 0 }, sampled, to);
         let mut s = ui.state();
         s.compiles.push((Arc::clone(&p), Compile::Done(0)));
         let small = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
@@ -1228,6 +1242,16 @@ pub(crate) mod tests {
         (s.turn, s.equal_clears) = (Turn::Idle, 1);
         assert!(!ui.turn(&mut s, 3, &small, false) && s.counts.enough == 1);
         assert!(ui.turn(&mut s, 4, &of(60), false));
+        drop(s);
+        // Nor any before as many passes as asked for were seen.
+        let (to, _from) = std::sync::mpsc::channel();
+        let ui = Ui::new(Settings { from: 50, ..ui.settings.clone() }, sampled, to);
+        let mut s = ui.state();
+        s.compiles.push((Arc::clone(&p), Compile::Done(0)));
+        s.counts.seen = 49;
+        assert!(!ui.turn(&mut s, 5, &small, false));
+        s.counts.seen = 50;
+        assert!(ui.turn(&mut s, 6, &small, false));
     }
 
     /// A device that fails ends it: no second submit, and the hook hears of it.
@@ -1236,7 +1260,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         kicker.exec = Arc::new(crate::pvrexec::PvrExecutor::new(Box::new(|| Err("gone".into())), dir, Default::default(), region()));
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000) });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0 });
         let mut seq = 0;
         let r = record(&p, 64, 48, vec![0x5a; 64 * 48 * 4]);
         assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
