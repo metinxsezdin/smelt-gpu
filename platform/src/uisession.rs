@@ -15,12 +15,14 @@ struct Laps {
     last: Instant,
     /// In the order first seen; a step that comes again adds to its first.
     steps: Vec<(&'static str, Duration)>,
+    /// What else the line says.
+    said: Vec<(&'static str, u64)>,
 }
 
 /// A job starts on this thread; what an earlier one left unsaid is dropped.
 pub fn begin() {
     let now = Instant::now();
-    LAPS.set(Some(Laps { start: now, last: now, steps: Vec::with_capacity(32) }));
+    LAPS.set(Some(Laps { start: now, last: now, steps: Vec::with_capacity(32), said: Vec::new() }));
 }
 
 /// The step `name` ends here: it took the time since the one before it.
@@ -37,6 +39,11 @@ pub fn lap(name: &'static str) {
     });
 }
 
+/// A number for the job's line.
+pub fn say(name: &'static str, n: u64) {
+    LAPS.with_borrow_mut(|l| if let Some(l) = l { l.said.push((name, n)) });
+}
+
 /// The job's steps in microseconds, and its end. None: no job began on this thread.
 pub fn steps() -> Option<(Vec<(&'static str, u64)>, u64)> {
     let l = LAPS.take()?;
@@ -45,10 +52,11 @@ pub fn steps() -> Option<(Vec<(&'static str, u64)>, u64)> {
 
 /// [`steps`] as one line for the log.
 pub fn line() -> Option<String> {
+    let said: String = LAPS.with_borrow(|l| l.iter().flat_map(|l| &l.said).map(|(n, x)| format!(" {n}={x}")).collect());
     let (s, all) = steps()?;
     let (n, us) = (PLANS.0.load(Relaxed), PLANS.1.load(Relaxed));
     let s: Vec<String> = s.iter().map(|(n, us)| format!("{n}={us}")).collect();
-    Some(format!("steps us: {} all={all}; plan={}ns mean of {n}", s.join(" "), us.checked_div(n).unwrap_or(0)))
+    Some(format!("steps us: {} all={all};{said} plan={}ns mean of {n}", s.join(" "), us.checked_div(n).unwrap_or(0)))
 }
 
 /// Passes planned, and the nanoseconds that took. On iOS's own thread, so not a step of a job.
@@ -356,8 +364,8 @@ impl Slot {
                 return Err(kmd(e));
             }
         };
-        // Vendor captures, 60 sizes: the array of the data set a kick uses lies behind the state record in small passes, in a buffer of its own from
-        // 8 x 4 tiles on (0x10000 bytes at 780x1740). `Layout::extra` is that buffer.
+        // Vendor captures, 60 sizes: the array of the data set a kick uses lies behind the state record in small passes, else in a buffer of its own
+        // (0x10000 bytes at 780x1740, right behind the TA's). `Layout::extra` is that buffer.
         let extra = (own_tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
         let mut s = Slot { ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, tails,
@@ -437,6 +445,7 @@ impl Slot {
     fn write(&mut self, snap: &Snapshot) -> Result<(), ExecError> {
         debug_assert!(matches!(self.state, State::Free));
         self.hold(snap)?;
+        let mut wrote = 0;
         for b in &snap.bufs {
             let parts: Vec<_> = self.parts(b.va, 4 * b.words.len() as u64).collect();
             for (a, at, va, n) in parts {
@@ -449,16 +458,20 @@ impl Slot {
                     h.words[at..at + n].copy_from_slice(new);
                     let heap = self.ground.heap.as_ref().ok_or_else(|| ExecError::Kmd("ui session: no texture-state heap".into()))?;
                     heap.write(a, &h.words).map_err(kmd)?;
+                    wrote += h.words.len();
                     continue;
                 };
                 for (k, (old, new)) in h.words[at..at + n].chunks_mut(64).zip(new.chunks(64)).enumerate() {
                     if old != new {
                         g.write_words(at + 64 * k, new);
                         old.copy_from_slice(new);
+                        wrote += new.len();
                     }
                 }
             }
         }
+        say("wrote-bytes", 4 * wrote as u64);
+        say("dirty-pages", self.dirty.len() as u64);
         for &p in &self.dirty {
             if let Some((a, h)) = self.held.range(..=p).next_back()
                 && let Some(g) = h.buf
@@ -575,6 +588,9 @@ fn pages(len: usize) -> Result<HostRegion, ExecError> {
     if p as isize == -1 || p.is_null() {
         return Err(ExecError::Region(format!("mmap({len:#x}): {}", std::io::Error::last_os_error())));
     }
+    // Every page is there before the kernel pins them, as in every wrap so far.
+    // SAFETY: the mapping just made.
+    unsafe { std::ptr::write_bytes(p as *mut u8, 0, len) };
     let addr = p as usize;
     // SAFETY: the mapping just made, unmapped when the region is dropped.
     Ok(unsafe { HostRegion::new(p as *mut u8, len, Some(Box::new(move || { munmap(addr as *mut std::ffi::c_void, len); }))) })
@@ -624,11 +640,29 @@ mod tests {
             kicks.lock().unwrap().clear();
             bytes.push(4 * finished.bufs.iter().map(|b| b.words.len()).sum::<usize>());
         }
+        let mut kept: Vec<(&'static str, Vec<u64>)> = Vec::new();
+        {
+            let (k, w) = self::kicker(&dir, &base);
+            for (_, ui) in &passes {
+                let (d, s) = k.finish(&crate::uipass::build(&base, &pipes, ui, None).unwrap().snap, false).map_err(|e| format!("{e:?}")).unwrap();
+                begin();
+                k.exec.run_ui(&d, &s, 0x5a, None).unwrap();
+                LAPS.with_borrow_mut(|l| { let l = l.as_mut().unwrap(); let n = l.said[0].1; l.steps.push(("(kB written)", Duration::from_micros(n >> 10))) });
+                for (n, us) in steps().unwrap().0 { match kept.iter_mut().find(|x| x.0 == n) { Some(x) => x.1.push(us), None => kept.push((n, vec![us])) } }
+                w.lock().unwrap().kicks.clear();
+            }
+            drop(k);
+            w.lock().unwrap().clear();
+        }
         bytes.sort();
         println!("STEPS {} passes; {:#x} bytes a job at the median, {:#x} at most", passes.len(), bytes[bytes.len() / 2], bytes[bytes.len() - 1]);
         for (n, v) in &mut all {
             v.sort();
             println!("STEPS {n:12} median {:6} us, most {:6}", v[v.len() / 2], v[v.len() - 1]);
+        }
+        for (n, v) in &mut kept {
+            v.sort();
+            println!("STEPS in the session: {n:12} median {:6} us, most {:6} ({} jobs)", v[v.len() / 2], v[v.len() - 1], v.len());
         }
     }
 
@@ -750,7 +784,7 @@ mod tests {
                         d3: cmd(offset_of!(abi::InRender, cmd_3d), offset_of!(abi::InRender, size_3d)) });
                     w.log.push(("kick", n));
                     let fd = 1000 + 2 * n as i32;
-                    (w.fences.insert(fd, n), w.fences.insert(fd + 1, n));
+                    w.fences.extend([(fd, n), (fd + 1, n)]);
                     output[offset_of!(abi::OutRender, fence_ta)..][..4].copy_from_slice(&fd.to_le_bytes());
                     output[offset_of!(abi::OutRender, fence_3d)..][..4].copy_from_slice(&(fd + 1).to_le_bytes());
                 }
@@ -932,7 +966,7 @@ mod tests {
         let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
         let (w, open) = world();
         let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 3, tails: true });
-        let mut go = |s: &mut Session, i: usize, fill: u8, after: &[u64]| s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill, before: None, after });
+        let go = |s: &mut Session, i: usize, fill: u8, after: &[u64]| s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill, before: None, after });
         let (a, b, c) = (go(&mut s, 0, 1, &[]).unwrap(), go(&mut s, 0, 2, &[]).unwrap(), go(&mut s, 1, 3, &[]).unwrap());
         assert_eq!(w.lock().unwrap().log, [("kick", 0), ("kick", 1), ("kick", 2)]);
         // No slot is free: refused, nothing happened, and the session goes on.
