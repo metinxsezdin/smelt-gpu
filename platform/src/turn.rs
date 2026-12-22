@@ -266,6 +266,12 @@ mod idroid {
     }
 
     static LEFT: AtomicU32 = AtomicU32::new(0);
+    /// Passes to let go by first.
+    static SKIP: AtomicU32 = AtomicU32::new(0);
+
+    fn take_one(n: &AtomicU32) -> bool {
+        n.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+    }
 
     /// With `SMELT_SHARED_TURN=instead`, turns before the passes: Vulkan's then go behind them, as after any answer but "drawn".
     fn asked(_: u64, rec: &PassRecord, aside: bool) -> Asked {
@@ -273,7 +279,7 @@ mod idroid {
         let instead = *INSTEAD.get_or_init(|| std::env::var("SMELT_SHARED_TURN").is_ok_and(|v| v.trim() == "instead"));
         let t = rec.colors.iter().find(|c| c.index == 0).and_then(|c| rec.textures.get(&c.texture));
         let ours = t.is_some_and(|t| matches!(Picture::of(t), Ok(Some(_)))) && aside >= instead
-            && LEFT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok();
+            && !take_one(&SKIP) && take_one(&LEFT);
         ours.then_some(if instead { TurnKind::Instead } else { TurnKind::After })
     }
 
@@ -319,10 +325,12 @@ mod idroid {
         say!("pass {}: {:?}, Vulkan came after {came:?}, looked for {:?}, in time: {ended}; {what}", turn.seq(), turn.kind(), looked.elapsed());
     }
 
-    /// Installs it in place of every other executor. `SMELT_UI_TURN_MAX` (20): turns in this run.
+    /// Installs it in place of every other executor. `SMELT_UI_TURN_MAX` (20): turns in this run, `SMELT_UI_TURN_FROM` (0): passes that could have one
+    /// let go by before the first (the boot's are blank).
     pub fn install_probe() {
         let Some(probe) = probe() else { return };
-        let most = std::env::var("SMELT_UI_TURN_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20);
+        let n = |k: &str, usual| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(usual);
+        let (most, from) = (n("SMELT_UI_TURN_MAX", 20), n("SMELT_UI_TURN_FROM", 0));
         let (to, from): (_, Receiver<Arc<PassRecord>>) = channel();
         let run = move || from.into_iter().for_each(|rec| one(probe, rec));
         if let Err(e) = std::thread::Builder::new().name("smelt-turns".into()).spawn(run) {
@@ -333,7 +341,8 @@ mod idroid {
             return say!("probe off: installed twice");
         }
         LEFT.store(most, Ordering::Relaxed);
-        say!("probe: {probe:?}, {most} turns at most, no job of ours");
+        SKIP.store(from, Ordering::Relaxed);
+        say!("probe: {probe:?}, {most} turns at most after {from} passes, no job of ours");
         offload::set_turns(asked);
         offload::install(Box::new(Exec(to)));
     }
