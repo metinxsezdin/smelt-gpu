@@ -1736,6 +1736,22 @@ pub(crate) mod tests {
         va: std::cell::RefCell<BTreeMap<u64, u64>>,
         maps: std::cell::RefCell<BTreeMap<u64, (usize, usize)>>,
         kicks: Arc<Mutex<Vec<(Memory, Vec<u8>, Vec<u8>)>>>,
+        gpu: std::cell::RefCell<Gpu>,
+    }
+    /// What the kernel was told of the GPU's side.
+    #[derive(Default)]
+    struct Gpu {
+        /// Memory by its handle: what it is, and where the CPU has it.
+        memory: BTreeMap<u64, (String, Option<usize>)>,
+        /// Reservations: handle -> address.
+        reserved: BTreeMap<u64, u64>,
+        mapped: Mapped,
+    }
+    /// Address -> bytes, mapping flags, what is there.
+    type Mapped = BTreeMap<u64, (u64, u64, String)>;
+    thread_local! {
+        /// The GPU's mappings at each kick of this thread, in order.
+        static MAPPED: std::cell::RefCell<Vec<Mapped>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     const GPU_WRITES: [u64; 3] = [0x80_0002_0000, 0x80_0002_1000, 0x80_0002_2000];
     const SCRIBBLE: u8 = 0xa7;
@@ -1764,10 +1780,12 @@ pub(crate) mod tests {
                     for va in GPU_WRITES {
                         std::ptr::write_bytes((maps[&va].0 + 0x40) as *mut u8, SCRIBBLE, 8);
                     }
+                    MAPPED.with_borrow_mut(|m| m.push(self.gpu.borrow().mapped.clone()));
                     COPIED.set(t.elapsed().as_micros());
                 }
             }
             let r = self.inner.bridge(call, input, output);
+            self.gpu_side(call, input, output);
             if (call.group, call.func) == (11, 0) {
                 // The screen's dma-buf: the test's descriptor is its row length.
                 output[8..16].copy_from_slice(&(4 * 1740 * u32_at(offset_of!(smelt_kmd::abi::InImportDmaBuf, fd)) as u64).next_multiple_of(4096).to_le_bytes());
@@ -1776,6 +1794,9 @@ pub(crate) mod tests {
         }
         fn map(&self, pmr: u64, size: usize) -> Result<*mut u8, i32> {
             let p = self.inner.map(pmr, size)?;
+            if let Some(m) = self.gpu.borrow_mut().memory.get_mut(&pmr) {
+                m.1 = Some(p as usize);
+            }
             if let Some(va) = self.va.borrow().get(&pmr) {
                 self.maps.borrow_mut().insert(*va, (p as usize, size));
             }
@@ -1795,6 +1816,106 @@ pub(crate) mod tests {
         fn close(&self, fd: i32) {
             self.inner.close(fd)
         }
+    }
+
+    impl Memories {
+        fn gpu_side(&self, call: &smelt_kmd::abi::Call, input: &[u8], output: &[u8]) {
+            use smelt_kmd::abi::{InAlloc, InHandle, InImportDmaBuf, InMap, InMapPages, InReserveRange, InWrapExtMem, OutAlloc, OutHandle, OutImportDmaBuf};
+            use std::mem::offset_of;
+            let i = |at: usize| u64::from_le_bytes(input[at..at + 8].try_into().unwrap());
+            let i32 = |at: usize| u32::from_le_bytes(input[at..at + 4].try_into().unwrap());
+            let o = |at: usize| u64::from_le_bytes(output[at..at + 8].try_into().unwrap());
+            let mut g = self.gpu.borrow_mut();
+            match (call.group, call.func) {
+                (6, 8) => { g.memory.insert(o(offset_of!(OutAlloc, pmr)), (format!("ours {:#x}", i(offset_of!(InAlloc, flags))), None)); }
+                (11, 0) => { g.memory.insert(o(offset_of!(OutImportDmaBuf, pmr)), (format!("dma-buf {}", i32(offset_of!(InImportDmaBuf, fd))), None)); }
+                (22, 0) => { g.memory.insert(o(offset_of!(OutHandle, h)), (format!("wrap {:#x}", i(offset_of!(InWrapExtMem, flags))), None)); }
+                (6, 16) => {
+                    let (va, what) = (i(offset_of!(InMap, addr)), g.memory[&i(offset_of!(InMap, pmr))].0.clone());
+                    g.reserved.insert(o(offset_of!(OutHandle, h)), va);
+                    let end = va + i(offset_of!(InMap, len));
+                    assert!(!g.mapped.iter().any(|(a, m)| *a < end && va < a + m.0), "{va:#x} is mapped twice");
+                    g.mapped.insert(va, (end - va, i(offset_of!(InMap, flags)), what));
+                }
+                (6, 31) => { g.reserved.insert(o(offset_of!(OutHandle, h)), i(offset_of!(InReserveRange, base))); }
+                (6, 33) => {
+                    let va = g.reserved[&i(offset_of!(InMapPages, res))] + 0x1000 * i32(offset_of!(InMapPages, index)) as u64;
+                    let (n, (what, cpu)) = (0x1000 * i32(offset_of!(InMapPages, count)) as u64, g.memory[&i(offset_of!(InMapPages, pmr))].clone());
+                    if let Some(p) = cpu {
+                        self.maps.borrow_mut().insert(va, (p, n as usize));
+                    }
+                    g.mapped.insert(va, (n, i(offset_of!(InMapPages, flags)), what));
+                }
+                (6, 17) => if let Some(va) = g.reserved.remove(&i(offset_of!(InHandle, h))) {
+                    g.mapped.remove(&va);
+                },
+                _ => {}
+            }
+        }
+    }
+
+    /// The pictures where Vulkan copied them (`guest_tex::late_dmabufs`) against our own copies of them, through a kept session and job: at
+    /// every kick the GPU has the same words in every buffer and in the texture-state heap, the same commands and the same mappings, but for
+    /// the picture's memory and the word of its image entry that names it. So whatever was black on the phone in shadow128 is not in what the
+    /// job says; what does differ is the memory and how it is mapped (`pvrexec::picture_flags`; our copy with 0x1833).
+    #[test]
+    fn a_dma_buf_frame_differs_from_a_copied_one_in_its_address_alone() {
+        use reims_vgpu_vulkan::offload::{Late, LateBytes, LateDmaBuf};
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let (pm4, grab) = (PathBuf::from(&sp).join("ios3pm/pm4"), PathBuf::from(&sp).join("hybrid/shadow1/kick/shadow103/smelt-grab/1-displayPresentVertex-displayPresentFragment-0"));
+        if !pm4.join("tri.cmd").exists() || !grab.join("tri_va.bin").exists() { return println!("SKIP: no pm4 or shadow103") }
+        let found = Arc::new(crate::vcown::find(&Snapshot::load_tri(&grab).unwrap()).unwrap());
+        let mut keeps = Side::new(&pm4, &found);
+        let ((mut copied, a), (mut placed, b)) = (kicker(&pm4), kicker(&pm4));
+        let (row, rows) = (4 * 780usize, 1740usize);
+        let bytes = Arc::new(vec![0u8; row * rows]);
+        let mut kept = 0;
+        // More buffers than addresses for them (8), as a new size brings, then the first again.
+        for (i, id) in [1u64, 2, 3, 4, 5, 6, 1, 2, 7, 8, 9, 10, 3, 1].into_iter().enumerate() {
+            REGION.set(i as u64 % 4);
+            let k = i as u64 + 1;
+            let job = keeps.frame(&Pass { ids: 1000 * k, offset: 16 * k, junk: k as u8, ..pass() }.list());
+            let entry = job.changes[0].0;
+            let late = Late::default();
+            // The fake kernel takes a descriptor for the row length: 781 is a memory of 0x530000 bytes, as on the phone.
+            let d = LateDmaBuf { id: 1000 + id, fd: 781, offset: 0, size: 0x53_0000 };
+            late.recorded(LateBytes::new(bytes.as_ptr() as usize, bytes.len(), row, bytes.clone()).with_dmabuf(Some(d)));
+            late.ready();
+            let fill = crate::pvrexec::LateFill { late, row, rows, entry, format: smelt_cmd::texstate::Format::Bgra8 };
+            // SAFETY: never mapped by the CPU: the picture's own memory is taken instead.
+            let ring = unsafe { crate::pvrexec::HostRegion::new(std::ptr::null_mut(), 0, None) }.with_late(Some(fill));
+            let (textures, changes) = crate::guest_tex::in_dmabufs(&[(job.textures[0].0, Arc::new(ring))], &job.changes).unwrap().unwrap();
+            let own = crate::screen::Job { snap: job.snap.clone(), changes, textures, format: job.format };
+            let go = |k: &mut crate::iosgpu::ReplayKicker, j: &crate::screen::Job| {
+                use crate::iosgpu::Kicker;
+                k.set_format(j.format).unwrap();
+                k.set_screen(800, (780, 1740), 800).unwrap();
+                assert_eq!(k.kick_screen(j).unwrap().fence.wait(Duration::ZERO), crate::sync::FenceWait::Signalled);
+                MAPPED.with_borrow_mut(|m| m.pop().unwrap())
+            };
+            let (x, y) = (go(&mut copied, &job), go(&mut placed, &own));
+            kept += (placed.reused > 0) as u32;
+            let (a, b) = (a.lock().unwrap(), b.lock().unwrap());
+            let ((ma, ta, d3), (mb, tb, d4)) = (a.last().unwrap(), b.last().unwrap());
+            assert_eq!((a.len(), ta == tb, d3 == d4), (b.len(), true, true), "frame {i}: commands");
+            assert_eq!(ma.keys().collect::<Vec<_>>(), mb.keys().collect::<Vec<_>>());
+            assert!(ma.contains_key(&0xf0_0001_0000) && ma.contains_key(&0xf0_4000_f000), "the texture-state heap is among them");
+            let differ: Vec<u64> = ma.iter().flat_map(|(va, w)| w.iter().zip(&mb[va]).enumerate().filter(|(_, (p, q))| p != q).map(move |(k, _)| (va + k as u64) & !3)).collect();
+            assert!(!differ.is_empty() && differ.iter().all(|&at| at == entry + 8), "frame {i}: {differ:x?}, entry {entry:#x}");
+            // The entry names the picture's mapping, which holds all its rows.
+            let e: Vec<u32> = mb.range(..=entry).next_back().map(|(va, w)| w[(entry - va) as usize..][..32].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()).unwrap();
+            let at = e[2] as u64 | ((e[3] & 0xff) as u64) << 32;
+            assert_eq!((at, y[&at].clone()), (own.textures[0].0, (0x53_0000, crate::pvrexec::picture_flags(), "dma-buf 781".to_string())), "frame {i}");
+            assert!((e[3] >> 14 & 0xffff) as usize + 1 == 780 && y[&at].0 >= (row * rows) as u64);
+            // The other mappings: the same, but for the pictures of other frames, which stay mapped.
+            let rest = |m: &Mapped| m.iter().filter(|(va, _)| !crate::guest_tex::PLACES.contains(va)).map(|(a, b)| (*a, b.clone())).collect::<Vec<_>>();
+            assert_eq!(rest(&x), rest(&y), "frame {i}");
+            assert!(rest(&y).len() > 40 && rest(&y).iter().any(|m| m.1.2 == "dma-buf 800"));
+            if i == 0 {
+                println!("DMABUF the copy is mapped as {:x?}, the picture as {:x?}; {} other mappings, {} buffers equal", x[&job.textures[0].0], y[&at], rest(&y).len(), ma.len());
+            }
+        }
+        assert_eq!(kept, 13, "every frame after the first is the job before it");
     }
 
     struct One(Arc<crate::vcown::VendorFound>);
@@ -1894,7 +2015,7 @@ pub(crate) mod tests {
         let kicks = Kicks::default();
         let k = kicks.clone();
         let mut exec = PvrExecutor::new(Box::new(move || Ok(Box::new(Memories { inner: smelt_kmd::transport::Recorder::new(false), va: Default::default(),
-            maps: Default::default(), kicks: k.clone() }) as Box<dyn smelt_kmd::Transport>)), pm4.into(), Default::default(), region);
+            maps: Default::default(), kicks: k.clone(), gpu: Default::default() }) as Box<dyn smelt_kmd::Transport>)), pm4.into(), Default::default(), region);
         (exec.hang_us, exec.total_us, exec.max_sessions) = (u64::MAX, u64::MAX, 4);
         let mut desc = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Bgra8 });
         desc.layout.image = crate::iosgpu::ReplayKicker::target_va_for(&base);

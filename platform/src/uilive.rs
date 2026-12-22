@@ -10,6 +10,7 @@
 //! - `SMELT_UI=1`: on. Anything else: this file does nothing.
 //! - `SMELT_UI_MAX` (40): submits in this run; then quiet. `SMELT_UI_EACH` (3): submits of one shape (its functions, load, attachments).
 //! - `SMELT_UI_LOAD=1`: also passes that load colour 0, once a pass that clears it came out equal; needs `reload3.bin` beside pm4's files.
+//! - `SMELT_UI_SHARED=1`: a pass that came out equal once more with iOS's own textures in place (`uishared`).
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, and up to three `bad-N` with both pictures.
 //!
 //! A hang, a fault, or a poisoned device ends it for the process: no further submit, and the hook turns itself off.
@@ -44,7 +45,7 @@ fn no<T>(class: &str, detail: impl Into<String>) -> Result<T, No> {
 }
 
 /// "refused: class: detail" of `uipass` and below.
-fn no_of(e: &str) -> No {
+pub(crate) fn no_of(e: &str) -> No {
     let e = e.strip_prefix("refused: ").unwrap_or(e);
     match e.split_once(": ") {
         Some((c, d)) if !c.contains(' ') => No(c.into(), d.into()),
@@ -803,7 +804,44 @@ impl Worker {
             self.bad_dumps += 1;
             self.dump(&format!("bad-{}", self.bad_dumps), t, Some(&finished), &pictures);
         }
+        if d.pixels == 0 && crate::uishared::wanted() {
+            self.shared(t, &pass, &theirs, before.as_deref());
+        }
         Ok(())
+    }
+
+    /// The pass that just came out equal, again with iOS's own pictures in place (`uishared::beside`).
+    fn shared(&mut self, t: &Taken, pass: &uipass::Ui, theirs: &[u8], before: Option<&[u8]>) {
+        use crate::uishared::{beside, look, End, Maker, Sources};
+        let (ui, mut n) = (Arc::clone(&self.ui), 0);
+        let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
+        let end = beside(&m, &t.record, &t.plan, pass, theirs, before, &look, &mut |job, pics| {
+            self.dump("shared", t, Some(&job.snap), &[]);
+            let mut s = ui.state();
+            if s.over.is_some() || s.counts.submitted >= ui.settings.most {
+                return no("shared-over", "no submit left");
+            }
+            s.counts.submitted += 1;
+            n = s.counts.submitted;
+            say!("submit {n}: shared: pass {} with {} of {} textures in place {:?}, target {:?}; {} addresses checked", t.seq, pics.textures.len(),
+                pass.textures.len(), pics.textures.values().map(|p| (p.id, p.width, p.height, p.row)).collect::<Vec<_>>(), pics.target, job.checked.addresses);
+            Ok(())
+        });
+        let mut s = ui.state();
+        match end {
+            End::NotDrawn(why) => {
+                say!("pass {} not drawn from shared memory: {}: {}", t.seq, why.0, why.1);
+                s.refuse(why);
+            }
+            End::Compared(d, _) if d.pixels == 0 => say!("submit {n}: shared: EQUAL, {} pixels", theirs.len() / 4),
+            End::Compared(d, moved) => say!("submit {n}: shared: DIFFERENT, {d:?}; {}", match moved {
+                Sources::Same => "the textures are as they were",
+                Sources::Moved => "a texture's memory holds something else now, so this says nothing",
+                Sources::Unknown => "the CPU cannot read the textures: perhaps written since",
+            }),
+            End::Drawn => {}
+            End::Over(why) => s.end(format!("submit {n} (pass {}, shared): {why}", t.seq), true),
+        }
     }
 
     /// Writes a pass to `SMELT_UI_DUMP`/`name`, over what is there. On disk when this returns: a hang may take the phone down.
@@ -891,7 +929,7 @@ pub fn install() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::manydraws::Programs;
     use crate::pushbind::Binding;
@@ -934,7 +972,7 @@ mod tests {
         element: 7, word: 0x55 };
 
     /// The fixed pair as iOS uses it, twice, into `w` x `h` with a half float attachment behind: everything its description names is bound.
-    fn record(p: &Arc<RecPipeline>, w: u64, h: u64, after: Vec<u8>) -> PassRecord {
+    pub(crate) fn record(p: &Arc<RecPipeline>, w: u64, h: u64, after: Vec<u8>) -> PassRecord {
         let mut r = PassRecord::default();
         let a = |index, texture, load, store| RecAttachment { index, texture, load, store, clear: [0; 4] };
         r.colors = vec![a(0, 1, 2, 1), a(1, 2, 0, 0)];
@@ -959,12 +997,12 @@ mod tests {
         r
     }
 
-    fn sampled(t: &RecTexture) -> Option<(u32, [u32; 4])> {
+    pub(crate) fn sampled(t: &RecTexture) -> Option<(u32, [u32; 4])> {
         Some(((t.pixel_format as u32) << 16 | 1, [2, 3, 4, 5]))
     }
 
     /// A pipeline of the fixed pair, and what a scratch draw of it gave on the phone.
-    fn fixed() -> Option<(Arc<RecPipeline>, VendorFound)> {
+    pub(crate) fn fixed() -> Option<(Arc<RecPipeline>, VendorFound)> {
         let f = grabs().into_iter().filter(|(n, _)| n.contains("fixed_vert_lph_spc")).find_map(|(_, s)| {
             let f = crate::vcown::find_programs(&s).ok()?;
             let mut push = crate::pushbind::grabs::describe(&Programs::new(uipass::ARENA).add(&f).ok()?)?;

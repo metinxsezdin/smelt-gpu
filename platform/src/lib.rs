@@ -31,6 +31,8 @@ pub mod pushbind;
 pub mod uipass;
 #[cfg(feature = "ui")]
 pub mod uilive;
+#[cfg(feature = "ui")]
+pub mod uishared;
 pub mod iosgpu;
 pub mod manydraws;
 pub mod vcown;

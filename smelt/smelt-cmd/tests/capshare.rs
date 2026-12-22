@@ -1,4 +1,4 @@
-//! Pictures in rows (capture package capshare1, 2026-12-22, 44 of 44 pictures right): targets with rows of their own length, linear
+//! Pictures in rows (capture packages capshare1 and capshare2, 2026-12-22, 44 of 44 and 12 of 12 pictures right): targets with rows of their own length, linear
 //! RGBA16F and BGRA8 sRGB targets, and sampled pictures in rows. Every address is the layout's, none is taken from a capture.
 //! Needs $SMELT_CMD_DATA with sz32/ and capshare1/out (vendor data, never in the repository); skipped otherwise.
 
@@ -38,20 +38,24 @@ fn wrong(truth: &Snapshot, built: &smelt_cmd::Built) -> Vec<String> {
     out
 }
 
-/// BGRA8, rows as long as the width and longer: every word of the commands and buffers, from the 32x32 input.
+/// BGRA8 and RGBA8, rows as long as the width and longer: every word of the commands and buffers, from the 32x32 input.
 #[test]
-fn bgra8_targets_in_rows() {
+fn eight_bit_targets_in_rows() {
     let Some(sp) = data() else { return };
     let base = Snapshot::load_tri(&sp.join("sz32")).expect("sz32");
-    for (run, w, h, row) in [("t_bgra8_64x64", 64, 64, 64), ("at_bgra8_64x64", 64, 64, 64), ("t_bgra8_780x1740", 780, 1740, 780),
-        ("at_bgra8_100x36", 100, 36, 128), ("at_bgra8_300x300", 300, 300, 320), ("at_bgra8_780x1740", 780, 1740, 800)] {
-        let mut d = Desc::with_rows(target(w, h, Format::Bgra8), row);
+    use Format::{Bgra8, Rgba8};
+    let (one, two) = ("capshare1/out", "capshare2/out");
+    for (dir, run, w, h, row, f) in [(one, "t_bgra8_64x64", 64, 64, 64, Bgra8), (one, "at_bgra8_64x64", 64, 64, 64, Bgra8), (one, "t_bgra8_780x1740", 780, 1740, 780, Bgra8),
+        (one, "at_bgra8_100x36", 100, 36, 128, Bgra8), (one, "at_bgra8_300x300", 300, 300, 320, Bgra8), (one, "at_bgra8_780x1740", 780, 1740, 800, Bgra8),
+        (two, "t_bgra8_100x36", 100, 36, 100, Bgra8), (two, "at_rgba8_100x36", 100, 36, 128, Rgba8), (two, "at_rgba8_200x120", 200, 120, 224, Rgba8),
+        (two, "at_rgba8_300x300", 300, 300, 320, Rgba8)] {
+        let mut d = Desc::with_rows(target(w, h, f), row);
         d.draws[0].colour = 0xc396_5a21;
         d.check().unwrap_or_else(|e| panic!("{run}: {e}"));
         let mut s = base.clone();
         s.relocate(&Layout::vendor(&Target::new(32, 32)), &d.layout);
         s.apply(&build(&d, &base.parts["ctxG"], 0).unwrap()).unwrap();
-        let t = Snapshot::load_capture(&sp.join("capshare1/out"), run).unwrap();
+        let t = Snapshot::load_capture(&sp.join(dir), run).unwrap();
         let mut n = 0;
         for b in &s.bufs {
             if let Some(k) = t.bufs.iter().find(|k| k.va == b.va && k.words.len() == b.words.len()) {
@@ -75,15 +79,17 @@ fn rgba16f_and_srgb_targets_in_rows() {
     let Some(sp) = data() else { return };
     let half = half_clear_words([0.1, 0.5, 2.5, -1.0]);
     let srgb = srgb_clear_words([0.1, 0.6, 0.9, 1.0]).unwrap();
-    for (run, w, h, f) in [("cap30/out/t2_lin", 32, 32, Format::Rgba16f), ("capshare1/out/t_rgba16f_104x32", 104, 32, Format::Rgba16f),
-        ("capshare1/out/t_rgba16f_780x1740", 780, 1740, Format::Rgba16f), ("capshare1/out/t_srgb_64x64", 64, 64, Format::Bgra8Srgb),
-        ("capshare1/out/t_srgb_512x224", 512, 224, Format::Bgra8Srgb), ("capshare1/out/t_srgb_780x1740", 780, 1740, Format::Bgra8Srgb)] {
+    for (run, w, h, row, f) in [("cap30/out/t2_lin", 32, 32, 32, Format::Rgba16f), ("capshare1/out/t_rgba16f_104x32", 104, 32, 104, Format::Rgba16f),
+        ("capshare1/out/t_rgba16f_780x1740", 780, 1740, 780, Format::Rgba16f), ("capshare1/out/t_srgb_64x64", 64, 64, 64, Format::Bgra8Srgb),
+        ("capshare1/out/t_srgb_512x224", 512, 224, 512, Format::Bgra8Srgb), ("capshare1/out/t_srgb_780x1740", 780, 1740, 780, Format::Bgra8Srgb),
+        ("capshare2/out/at_rgba16f_100x36", 100, 36, 112, Format::Rgba16f), ("capshare2/out/at_rgba16f_300x300", 300, 300, 304, Format::Rgba16f),
+        ("capshare1/out/at_rgba16f_780x1740", 780, 1740, 784, Format::Rgba16f)] {
         let p = sp.join(run);
         if !p.with_extension("log").is_file() {
             continue;
         }
         let truth = Snapshot::load_capture(p.parent().unwrap(), p.file_name().unwrap().to_str().unwrap()).unwrap();
-        let d = Desc::new(target(w, h, f));
+        let d = Desc::with_rows(target(w, h, f), row);
         let (format, clear) = if f == Format::Rgba16f { (AttFormat::Rgba16f, half) } else { (AttFormat::Bgra8Srgb, srgb) };
         let a = Attachment { format, load: LoadOp::Clear, store: true, memoryless: false, clear };
         let pr = d.programs.usc_tile_words;
@@ -132,8 +138,9 @@ fn sources_in_rows() {
 #[test]
 fn not_captured_stays_refused() {
     let e = |d: Desc| d.check().unwrap_err().to_string();
-    assert!(e(Desc::with_rows(target(780, 1740, Format::Rgba8), 800)).contains("rows longer than its width"));
-    assert!(e(Desc::with_rows(target(780, 1740, Format::Rgba16f), 784)).contains("rows longer than its width"));
+    assert!(e(Desc::with_rows(target(780, 1740, Format::Bgra8Srgb), 800)).contains("rows longer than its width"));
+    assert!(e(Desc::with_rows(target(300, 300, Format::Rgba16f), 300)).contains("RGBA16F"), "captured in rows of 304 only");
+    assert!(e(Desc::with_rows(target(200, 120, Format::Rgba16f), 208)).contains("RGBA16F"));
     assert!(e(Desc::with_rows(target(780, 1740, Format::Bgra8), 779)).contains("rows of 779"));
     assert!(e(Desc::new(target(100, 36, Format::Rgba16f))).contains("RGBA16F"));
     assert!(e(Desc::new(target(100, 36, Format::Bgra8Srgb))).contains("sRGB"));
@@ -149,7 +156,11 @@ fn not_captured_stays_refused() {
     let big = target(780, 1740, Format::Bgra8);
     assert!(pass_ok(&Desc::new(big), &ios).is_ok());
     assert!(pass_ok(&Desc::new(big), &ios[..2]).is_err(), "2 attachments: this size is only captured with 3");
-    assert!(pass_ok(&Desc::with_rows(big, 800), &ios).is_err(), "3 attachments with longer rows: one size only");
+    assert!(pass_ok(&Desc::with_rows(big, 800), &ios).is_ok());
+    let small = target(300, 300, Format::Bgra8);
+    assert!(pass_ok(&Desc::with_rows(small, 320), &ios).is_ok() && pass_ok(&Desc::new(small), &ios).is_err(), "captured in rows of 320 only");
+    assert!(pass_ok(&Desc::with_rows(target(100, 36, Format::Bgra8), 128), &ios[..2]).is_err(), "2 attachments: no capture in longer rows");
+    assert!(pass_ok(&Desc::with_rows(target(200, 120, Format::Bgra8), 224), &ios).is_err(), "this size is only captured alone");
     let load = Attachment { load: LoadOp::Load, ..ios[0] };
     assert!(pass_ok(&Desc::with_rows(big, 800), &[load]).is_err());
 }

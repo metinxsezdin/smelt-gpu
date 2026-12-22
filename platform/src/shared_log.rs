@@ -45,10 +45,11 @@ fn binds_textures(sel: &str) -> bool {
 fn no_words(p: &SharedPicture, format: u64) -> Option<String> {
     let bpp = match format {
         70 | 80 => 4,
+        115 => 8,
         f => return Some(format!("a linear source of MTLPixelFormat {f} was never captured")),
     };
-    (p.bytes_per_row != bpp * p.width as u64)
-        .then(|| "a source with rows longer than its width was never captured".into())
+    // Rows of any length are captured for these three (capshare1).
+    (p.bytes_per_row % bpp != 0 || p.bytes_per_row < bpp * p.width as u64).then(|| format!("rows of {} bytes for {} texels", p.bytes_per_row, p.width))
 }
 
 fn count<K: Ord>(m: &mut BTreeMap<K, u64>, k: K) {
@@ -169,9 +170,11 @@ mod tests {
         assert_eq!((l.passes, l.target, l.whole, l.unknown), (6, 4, 2, 1));
         assert_eq!((l.seen.len(), l.bytes), (2, 6 << 20));
         assert_eq!(l.sources[&(70, 780, 1740, 3120)], 3);
-        // Rows longer than the width are refused by name, as a source alone; so is a format never captured in rows.
-        assert_eq!(l.no_words.iter().next().unwrap(), (&"a source with rows longer than its width was never captured".to_string(), &1));
-        assert!(no_words(&texture(Some((3, 6240)), 115).shared.unwrap(), 115).unwrap().contains("MTLPixelFormat 115"));
+        // Longer rows have words, for RGBA16F too; rows too short and a format never captured in rows are named.
+        assert!(l.no_words.is_empty());
+        let of = |row, format| no_words(&texture(Some((3, row)), format).shared.unwrap(), format);
+        assert_eq!((of(3200, 80), of(6272, 115)), (None, None));
+        assert!(of(3116, 80).unwrap().contains("rows of 3116") && of(3200, 55).unwrap().contains("MTLPixelFormat 55"));
         let lines = l.lines();
         assert!(lines[0].contains("passes 6: colour 0 shared 4 (66%), and every sampled texture 2 (33%)"), "{}", lines[0]);
         assert!(lines[0].ends_with("would import 2 buffers, 6 MiB") && lines[2].contains("source fmt80 780x1740 x1"), "{lines:?}");
