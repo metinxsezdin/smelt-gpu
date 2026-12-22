@@ -207,9 +207,25 @@ struct World {
     maker: HashMap<u64, String>,
     /// The commands that wrote a root so far, and the last one's kind.
     writes: HashMap<u64, (u64, &'static str)>,
+    /// Buffers in blocks, and textures over buffers: the block (or the buffer itself) and the bytes.
+    placed: HashMap<u64, (u64, u64)>,
+    over: HashMap<u64, (u64, u64, u64)>,
+    /// A block's 4 KiB pages as the CPU last left them, each by a number of its content.
+    pages: HashMap<u64, BTreeMap<u64, u64>>,
 }
 
 impl World {
+    /// What tells one content of `t`'s texels from another: for a texture over a buffer the pages under it, for any other its writes.
+    fn content(&self, t: u64) -> (u64, &'static str) {
+        use std::hash::{Hash, Hasher};
+        let root = self.root.get(&t).copied().unwrap_or(t);
+        let Some(&(block, start, end)) = self.over.get(&root) else { return self.writes.get(&root).copied().unwrap_or((0, "never written")) };
+        let mut h = std::hash::DefaultHasher::new();
+        if let Some(p) = self.pages.get(&block) { p.range(start & !0xfff..end).for_each(|x| x.hash(&mut h)) }
+        self.writes.get(&root).hash(&mut h);
+        (h.finish(), "the CPU")
+    }
+
     fn wrote(&mut self, t: u64, how: &'static str) {
         let root = self.root.get(&t).copied().unwrap_or(t);
         let w = self.writes.entry(root).or_default();
@@ -241,6 +257,8 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
     let mut w = World::default();
     let (mut names, mut frame, mut out) = (Vec::new(), 0, Vec::new());
     let mut open: HashMap<u64, Pass> = HashMap::new();
+    // The blocks written since the last commit, and the first pass encoded since.
+    let (mut late, mut since): (Vec<u64>, usize) = (vec![], 0);
     let (mut libs, mut made): (_, HashMap<String, Option<(PushFields, bool)>>) = (HashMap::new(), HashMap::new());
     for f in files {
         let data = std::fs::read(&f).unwrap();
@@ -252,18 +270,33 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
             let mut p = Reader { d: r.take(n), p: 0 };
             match kind { 1 => { names.push(String::from_utf8_lossy(p.d).into_owned()); continue } 3 => {} _ => continue }
             let sel = names[p.len() - 1].clone();
-            if sel == "m2v.write" { continue }
             let (on, made_id) = (p.varint() as u64, p.varint() as u64);
             let n = p.len();
+            if sel == "m2v.write" {
+                // Pairs of a page's offset and its content's hash. They come at the commit, after the passes that read them.
+                for _ in 0..n / 2 {
+                    let (V::Int(at), V::Blob(what)) = (p.value(&names), p.value(&names)) else { break };
+                    w.pages.entry(on).or_default().insert(at as u64, u64::from_str_radix(&what[..16], 16).unwrap());
+                }
+                late.push(on);
+                continue
+            }
             let a: Vec<V> = (0..n).map(|_| p.value(&names)).collect();
             if let Some(e) = open.get_mut(&on) {
                 if sel == "endEncoding" {
                     let mut e = open.remove(&on).unwrap();
-                    e.writes = e.rec.textures.keys().map(|t| (*t, w.root.get(t).and_then(|r| w.writes.get(r)).copied().unwrap_or_default())).collect();
+                    e.writes = e.rec.textures.keys().map(|t| (*t, w.content(*t))).collect();
                     for c in &e.rec.colors { w.wrote(c.texture & 0xffff_ffff, "a pass") }
                     out.push(e);
                 } else { command(&mut e.rec, &w, &sel, &a) }
                 continue;
+            }
+            if sel == "commit" {
+                for e in out[since..].iter_mut() {
+                    let fresh = e.writes.keys().filter(|t| w.root.get(t).and_then(|r| w.over.get(r)).is_some_and(|o| late.contains(&o.0))).copied().collect::<Vec<_>>();
+                    fresh.into_iter().for_each(|t| { e.writes.insert(t, w.content(t)); });
+                }
+                (late, since) = (vec![], out.len());
             }
             match sel.as_str() {
                 "m2v.present" => frame += 1,
@@ -318,6 +351,11 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                         w.textures.insert(made_id, texture(d));
                         w.root.insert(made_id, made_id);
                         w.maker.insert(made_id, s.to_string());
+                        if s.contains("offset:bytesPerRow:") {
+                            let (block, at) = w.placed.get(&on).copied().unwrap_or((on, 0));
+                            let start = at + a[1].int().unwrap();
+                            w.over.insert(made_id, (block, start, start + a[2].int().unwrap() * w.textures[&made_id].height));
+                        }
                         if s.contains("iosurface:") { w.surfaces.insert(made_id); }
                     }
                 }
@@ -337,7 +375,10 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                 },
                 "newBufferWithLength:options:" => { w.buffers.insert(made_id, a[0].int().unwrap()); }
                 "newBufferWithDescriptor:" => { w.buffers.insert(made_id, a[0].n("length", 0)); }
-                "m2v.newBufferInBlock:offset:length:options:" => { w.buffers.insert(made_id, a[2].int().unwrap()); }
+                "m2v.newBufferInBlock:offset:length:options:" => {
+                    w.buffers.insert(made_id, a[2].int().unwrap());
+                    w.placed.insert(made_id, (a[0].obj().unwrap(), a[1].int().unwrap()));
+                }
                 "newSamplerStateWithDescriptor:" => {
                     let d = &a[0];
                     let s = RecSampler { address: [d.n("sAddressMode", 0), d.n("tAddressMode", 0), d.n("rAddressMode", 0)], border_color: d.n("borderColor", 0), normalized: d.n("normalizedCoordinates", 1) != 0,
@@ -591,68 +632,68 @@ fn shared(w: &World, all: &[Pass], used: &[&Pass], sampled: smelt_platform::uili
     }
 }
 
-/// `--sources`: what stands between a pass with a shared target and a turn, if a source that is not shared is copied into rows of shared memory
-/// ahead of it, once, and again only after a write of the texture it views.
+/// `--sources`: what stands between a pass with a shared target and a turn, if a source that is not shared is copied into shared memory ahead of
+/// it, and again only once its texels changed.
 fn copied(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
     let root = |id: u64| w.root.get(&id).copied().unwrap_or(id);
-    let rows = |t: &RecTexture| t.mipmap_level_count == 1 && t.texture_type == 2 && t.sample_count <= 1 && t.array_length <= 1;
-    let shared = |id: u64, t: &RecTexture| (t.usage & 4 != 0 || w.surfaces.contains(&id)) && rows(t) && [70, 80, 115].contains(&t.pixel_format);
+    let maker = |id: u64| w.maker.get(&root(id)).map_or("?", |m| m.as_str());
+    let shared = |id: u64, t: &RecTexture| (t.usage & 4 != 0 || w.surfaces.contains(&id)) && t.mipmap_level_count == 1 && t.texture_type == 2 && t.sample_count <= 1 && t.array_length <= 1
+        && [70, 80, 115].contains(&t.pixel_format) && maker(id) != "newTextureWithDescriptor:offset:";
+    let kind = |id: u64| match maker(id) { m if m.contains("bytesPerRow") => "over a buffer", "newTextureWithDescriptor:offset:" => "in a heap", _ => "of its own" };
     let known = |q: &smelt_platform::uilive::Plan| smelt_platform::uishared::TARGET_SIZES.contains(&(q.width, q.height));
-    let (mut taken, mut target, mut whole, mut sized) = (0, 0, [0; 3], [0; 3]);
-    let mut kept: HashMap<(u64, u64, u64), (u64, u64)> = HashMap::new();
-    let (mut kinds, mut stops, mut again): (BTreeMap<String, (usize, u64)>, BTreeMap<String, usize>, BTreeMap<&str, (usize, u64)>) = Default::default();
-    let (mut bindings, mut frames, mut most_live) = (0, BTreeMap::<u64, (u64, u64)>::new(), 0);
+    let (mut taken, mut target) = (0, BTreeMap::<String, usize>::new());
+    let (mut pieces, mut shapes): (BTreeMap<BTreeSet<String>, [usize; 2]>, BTreeMap<(String, bool), BTreeMap<String, usize>>) = Default::default();
+    type Key = (u64, u64, u64, u64);
+    let mut copies: Vec<(u64, Key, u64, u64, &str)> = vec![];
     for p in used.iter().filter(|p| p.hidden.is_none()) {
         let Ok(q) = plan(&p.rec, sampled) else { continue };
         taken += 1;
         let c0 = p.rec.colors.iter().find(|c| c.index == 0).unwrap().texture;
-        if !shared(c0, &p.rec.textures[&c0]) { continue }
-        target += 1;
-        // Shared as today; with copies of level 0; with copies of levels too.
-        let (mut now, mut level0) = (true, true);
+        let t0 = &p.rec.textures[&c0];
+        if !shared(c0, t0) { *target.entry(format!("{} levels {}", kind(c0), t0.mipmap_level_count)).or_default() += 1; continue }
+        let mut needs = BTreeSet::new();
         for (&(id, ..), &levels) in q.textures.iter().zip(&q.levels) {
             let t = &p.rec.textures[&id];
             if shared(id, t) { continue }
-            now = false;
-            bindings += 1;
             let bytes = (0..levels).map(|l| (t.width >> l).max(1) * (t.height >> l).max(1)).sum::<u64>() * smelt_platform::uipass::texel_bytes(t.pixel_format as u32).unwrap_or(4) as u64;
-            let maker = w.maker.get(&root(id)).map_or("?", |m| m.as_str());
-            let k = kinds.entry(format!("{maker} format {} {}", t.pixel_format, if levels > 1 { "levels read" } else if t.mipmap_level_count > 1 { "level 0 of several" } else { "one level" })).or_default();
-            *k = (k.0 + 1, k.1 + bytes);
-            if levels > 1 {
-                level0 = false;
-                *stops.entry(format!("levels read: format {} {}x{} {levels}", t.pixel_format, t.width, t.height)).or_default() += 1;
-            }
-            let (n, how) = p.writes.get(&id).copied().unwrap_or_default();
-            let over = maker.contains("bytesPerRow");
-            // Texels of a buffer change with no call that names the texture.
-            if over || kept.get(&(root(id), t.width << 32 | t.height, t.pixel_format)).is_none_or(|k| k.0 != n) {
-                kept.insert((root(id), t.width << 32 | t.height, t.pixel_format), (n, bytes.next_multiple_of(0x1000)));
-                let a = again.entry(if over { "over a buffer" } else if n == 0 { "never written" } else { how }).or_default();
-                *a = (a.0 + 1, a.1 + bytes);
-                let f = frames.entry(p.frame).or_default();
-                *f = (f.0 + 1, f.1 + bytes);
-                most_live = most_live.max(kept.values().map(|k| k.1).sum::<u64>());
-            }
+            needs.insert(format!("{}{}", kind(id), if levels > 1 { ", levels read" } else { "" }));
+            if known(&q) { copies.push((p.frame, (root(id), t.width << 32 | t.height, t.pixel_format, levels as u64), p.writes[&id].0, bytes, p.writes[&id].1)) }
         }
-        for (i, ok) in [now, level0, true].into_iter().enumerate() {
-            whole[i] += ok as usize;
-            sized[i] += (ok && known(&q)) as usize;
-        }
+        let e = pieces.entry(needs.clone()).or_default();
+        *e = [e[0] + 1, e[1] + known(&q) as usize];
+        *shapes.entry((q.shape.clone(), known(&q))).or_default().entry(format!("{needs:?}")).or_default() += 1;
     }
-    println!("{taken} passes taken, {target} with a shared target");
-    for (i, what) in ["every source shared as today", "sources of one level read copied", "levels too"].iter().enumerate() { println!("{:6} {:6} at a known size: {what}", whole[i], sized[i]) }
-    println!("-- unshared sources bound: {bindings}");
-    let mut v: Vec<_> = kinds.into_iter().collect();
-    v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
-    for (k, (n, b)) in v { println!("{n:6} {:8} KiB {k}", b >> 10) }
-    let mut v: Vec<_> = stops.into_iter().collect();
-    v.sort_by_key(|x| std::cmp::Reverse(x.1));
-    println!("-- levels: {:?}", &v[..v.len().min(20)]);
-    println!("-- copies made, by the write before: {again:?}; {} copies held at the end, {} KiB held at most with nothing let go", kept.len(), most_live >> 10);
-    let mut f: Vec<_> = frames.values().map(|x| x.1).collect();
-    f.sort_unstable();
-    println!("-- frames that copy: {}, KiB a frame: median {}, 90th {}, most {}", f.len(), f[f.len() / 2] >> 10, f[f.len() * 9 / 10] >> 10, f[f.len() - 1] >> 10);
+    println!("{taken} passes taken; {} with a shared target, not shared: {target:?}", taken - target.values().sum::<usize>());
+    println!("-- what else must be copied (passes, of them at a known size):");
+    let mut v: Vec<_> = pieces.iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1[1]));
+    for (k, n) in v { println!("{:6} {:6} {k:?}", n[0], n[1]) }
+    println!("-- shapes at a known size:");
+    let mut v: Vec<_> = shapes.iter().filter(|x| x.0.1).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1.values().sum::<usize>()));
+    for (k, n) in v { println!("{:6} {} {n:?}", n.values().sum::<usize>(), k.0) }
+    // The passes at a known size, each source kept till its texels change or the least recently used has to go.
+    for most in [16u64, 32, 64, 128, 1 << 20] {
+        let mut kept: HashMap<Key, (u64, u64, u64)> = HashMap::new();
+        let (mut held, mut top, mut again, mut frames): (u64, u64, BTreeMap<&str, (usize, u64)>, BTreeMap<u64, u64>) = Default::default();
+        for (now, &(frame, key, content, bytes, how)) in copies.iter().enumerate() {
+            let now = now as u64;
+            if let Some(k) = kept.get_mut(&key) && k.0 == content { k.2 = now; continue }
+            let why = if let Some(k) = kept.remove(&key) { held -= k.1; how } else { "first, or let go" };
+            let room = bytes.next_multiple_of(0x1000);
+            while held + room > most << 20 && let Some((&old, _)) = kept.iter().min_by_key(|x| x.1.2) { held -= kept.remove(&old).unwrap().1 }
+            kept.insert(key, (content, room, now));
+            held += room;
+            top = top.max(held);
+            let a = again.entry(why).or_default();
+            *a = (a.0 + 1, a.1 + bytes);
+            *frames.entry(frame).or_default() += bytes;
+        }
+        let mut f: Vec<_> = frames.into_values().collect();
+        f.sort_unstable();
+        println!("-- at most {most} MiB: {} binds, {} copies {again:?}, {} KiB held at most; frames that copy {}, KiB in one: median {}, 90th {}, most {}", copies.len(), again.values().map(|x| x.0).sum::<usize>(), top >> 10,
+            f.len(), f[f.len() / 2] >> 10, f[f.len() * 9 / 10] >> 10, f[f.len() - 1] >> 10);
+    }
 }
 
 fn main() {
