@@ -1,14 +1,20 @@
-//! Our compiler's fragment program in place of the vendor's, in iOS's own UI passes (`SMELT_UI_OWN=1`; shadow mode only, because `uilive`
+//! Our compiler's fragment program in place of the vendor's, in iOS's own UI passes (`SMELT_UI_OWN`; shadow mode only, because `uilive`
 //! is). The vendor's vertex program, its varyings and every other word of the pass stay, so the picture against Vulkan's judges our program.
 //!
-//! - `SMELT_UI_OWN=1`: on. Anything else: this file does nothing.
+//! - `SMELT_UI_OWN=1` to `4`: on, see below. Anything else: this file does nothing.
 //! - `SMELT_UI_AIR=dir`: iOS's metallibs, each a file named by the SHA-256 of its bytes (64 hex digits). They are iOS's: on the phone and in
 //!   `$PVRSP`, never in git. A library that is not there, or whose bytes are not its name's, is a refusal by name.
 //!
-//! **What is taken (step 1).** A pipeline whose program from our compiler, moved to the tile word its pass keeps colour 0 in, is the vendor's
-//! own word for word, with the same temporaries, iterators and entry sizes, and which takes no data (no DMA, no per-draw program). So the rule
-//! "tile word 2 is bit 18" is not relied on: the vendor's compile of that very pipeline says it. learn7 is to show the rule for the other
-//! write words; until then a program that differs is refused. Every refusal leaves the vendor's program in place, and a line in the log.
+//! **What is taken**, by `SMELT_UI_OWN`; each number adds to those before it, everything else keeps the vendor's program and gives a line in the log:
+//! - `1`: a pipeline without data whose program from our compiler is the vendor's own word for word, with the same temporaries, iterators and entry
+//!   (the moved colour; own1: three equal pictures).
+//! - `2`: one texture sample moved to the output or times a uniform, not blended. `3`: also with a clamped coordinate. `4`: also blended, and times the colour.
+//!
+//! From 2 on the vendor's program is another one (it finds its texture through metal2vulkan's arrays, with a per-draw program and four DMAs), so nothing
+//! offline can say "equal": the picture against Vulkan's does. Ours is given its data by two DMAs, as learn3 to learn7 captured the program: a block of
+//! constants and the pair {image, sampler}, each named by its entry's address (less 0xf0'0000'0000) >> 4. Both lie in the draw's push block **behind** the
+//! bytes metal2vulkan describes, so every described field stays true and stays checked. What the vendor's program reads of the texture's and the
+//! sampler's words and ours does not is refused where it could matter ([`FORMATS`], [`SAMPLER_WORDS`]).
 //!
 //! **What a run can show.** The boot logo's pass draws the picture that is there already, so an untouched target would come out nearly equal.
 //! Where the first draw is ours, not blended and over the whole target, what was in colour 0 cannot matter: it is filled with [`MARK`]
@@ -23,13 +29,15 @@ use std::sync::Arc;
 
 use reims_vgpu_vulkan::offload::RecPipeline;
 use smelt_cmd::draws::Rect;
-use smelt_cmd::multi::{self, Topology};
-use smelt_shaderc::isel::{Blend, ColourState};
+use smelt_cmd::draws::BoundBuf;
+use smelt_cmd::multi::{self, Dma, Src, Topology};
+use smelt_shaderc::isel::{Blend, BlockWord, ColourState, CLAMP_BLOCK_REG, FIN_BLOCK_REG};
 use smelt_shaderc::{lower, passes, varying};
 
 use crate::manydraws::Programs;
-use crate::pushbind::Stage;
-use crate::uipass::{Pipe, Pipes, Ui};
+use crate::pushbind::{Kind, Push, Stage, WINDOW};
+use crate::uipass::{Draw, Pipe, Pipes, Ui, IMAGES, IMAGE_FIRST};
+use crate::vcown::SAMPLER_ARRAYS;
 
 macro_rules! say {
     ($($a:tt)*) => { eprintln!("smelt-hybrid: ui: own: {}", format_args!($($a)*)) };
@@ -44,13 +52,27 @@ const END: u32 = 0x8000_031c;
 const START: [u32; 10] = [0, 0, 0, 0, 0, 0, 0xf400_1002, 0, 0, 0];
 /// The write word's bits for the tile word (`passes::tile_write`): 18 and 19 hold its bits 1 and 0. Its bit 2, bit 17, is also set by every write
 /// of two registers, ours among them; tile words of 4 and more are not taken here.
+#[cfg(test)]
 const TILE: u32 = 3 << 18;
+/// PDS code of a fragment side with two DMAs and no per-draw program (learn3 to learn7: every program with two).
+const TWO_DMAS: [u32; 4] = [0xf000_1000, 0xf400_1810, 0, 0];
+/// The heap a descriptor pair's words are an address in, >> 4.
+const HEAP: u64 = 0xf0_0000_0000;
+/// Texture formats our programs may sample: BGRA8Unorm and A8Unorm. The vendor's program tests the word for the XR formats, whose texels it maps.
+const FORMATS: [u32; 2] = [80, 1];
+/// Sampler words our programs may sample with: normalized coordinates, clamped to the edge, isotropic, no comparison or reduction, all levels; nearest (0) or
+/// linear (6). metal2vulkan's program reads the word for samplers in pixels alone; the rest of the state is the entry's.
+const SAMPLER_WORDS: [u32; 2] = [0, 6];
+/// A compile that would fit no worker's stack must not take the process with it.
+const STACK: usize = 64 << 20;
 
 /// What colour 0 holds before a pass whose first draw must cover all of it (BGRA8, no colour of iOS's boot).
 pub const MARK: u32 = 0xff35_c2e7;
 
 /// The libraries, and what came of each pipeline's function.
 pub struct Own {
+    /// `SMELT_UI_OWN`.
+    level: u32,
     dir: PathBuf,
     libraries: BTreeMap<[u8; 32], Result<Arc<Vec<u8>>, String>>,
 }
@@ -63,12 +85,88 @@ pub struct Placed {
     pub start: (u64, Vec<u32>),
     pub iterators: (u64, Vec<u32>),
     pub program: (u64, Vec<u32>),
-    /// Where the vendor's four are: nothing of the pipeline may name them.
-    pub vendors: [u64; 4],
+    /// What the program is given, and the PDS code that gives it.
+    pub data: Option<(Data, (u64, Vec<u32>))>,
+    /// Where the vendor's blocks are: nothing of the pipeline's fragment side may name them.
+    pub vendors: Vec<u64>,
     /// The colour is written over what was there: no blending, all channels.
     pub opaque: bool,
     /// The vertex shader's position: Metal buffer index, byte offset, stride (four floats), where the pipeline says so.
     position: Option<(u32, u64, u64)>,
+}
+
+/// What a sampling program of ours reads from shared registers: a block of constants, and the image and sampler it samples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Data {
+    /// Where its words start in the push block, behind the described ones.
+    at: usize,
+    block: Vec<BlockWord>,
+    /// The register of the block's first word. The pair and zeros fill those before it, as the vendor's descriptor DMA does.
+    reg: u32,
+    /// Metal's fragment slots.
+    texture: u32,
+    sampler: u32,
+}
+
+impl Data {
+    /// The two DMAs, in the captured order: the block, then the pair.
+    fn dmas(&self) -> Vec<Dma> {
+        let n = self.block.len();
+        vec![Dma { src: Src::Push(4 * self.at as u32), reg: self.reg, words: n as u32 }, Dma { src: Src::Push(4 * (self.at + n) as u32), reg: 0, words: self.reg }]
+    }
+
+    fn end(&self) -> usize {
+        self.at + self.block.len() + self.reg as usize
+    }
+
+    /// The words for draw `d`: the constants out of its buffers, then the pair.
+    fn words(&self, d: &Draw, ui: &Ui) -> Result<Vec<u32>, String> {
+        let bound = |b: u32| {
+            let b = d.buffers.get(&(Stage::Fragment, b))?;
+            // Our copy, taken when the commit had completed: what the vendor's program reads too.
+            Some(BoundBuf { bytes: ui.buffers.get(b.buffer)?.get(b.offset as usize..)?, gpu_writable: false })
+        };
+        let mut w = smelt_cmd::draws::commit_const_block(&crate::pvrtex::const_block(&self.block), &bound).map_err(|e| format!("refused: own-block: {}", e.trim_start_matches("refused: ")))?;
+        let t = *d.textures.get(&(Stage::Fragment, self.texture)).ok_or("refused: own-texture: none bound")?;
+        let s = *d.samplers.get(&(Stage::Fragment, self.sampler)).ok_or("refused: own-sampler: none bound")?;
+        let (tex, smp) = (ui.textures.get(t).ok_or("refused: own-texture: none")?, ui.samplers.get(s).ok_or("refused: own-sampler: none")?);
+        if !FORMATS.contains(&tex.format) || tex.word >> 16 != tex.format {
+            return Err(format!("refused: own-texture: format {} (word {:#x})", tex.format, tex.word));
+        }
+        if !SAMPLER_WORDS.contains(&smp.word) {
+            return Err(format!("refused: own-sampler: word {:#x}", smp.word));
+        }
+        w.extend([image_entry(t), sampler_entry(s)].map(|a| ((a - HEAP) >> 4) as u32));
+        w.resize(self.end() - self.at, 0);
+        Ok(w)
+    }
+}
+
+/// Where `uipass::build` puts the pass's image and sampler of these numbers.
+fn image_entry(t: usize) -> u64 {
+    IMAGES + 0x20 * (t + IMAGE_FIRST) as u64
+}
+fn sampler_entry(s: usize) -> u64 {
+    SAMPLER_ARRAYS[0] + 0x10 * (s as u64 + 1)
+}
+
+/// The per-pixel program of a pipeline from our compiler.
+struct Program {
+    pixel: varying::PixelProgram,
+    /// The Metal slots of its texture and sampler.
+    slots: Option<(u32, u32)>,
+}
+
+impl Program {
+    /// The least `SMELT_UI_OWN` that takes it.
+    fn level(&self, blended: bool) -> u32 {
+        match self.slots {
+            None => 1,
+            Some(_) if blended || self.pixel.state.issues.iter().any(|i| i.comps == 4) => 4,
+            Some(_) if self.pixel.block_reg == CLAMP_BLOCK_REG => 3,
+            Some(_) => 2,
+        }
+    }
 }
 
 fn hex(h: &[u8; 32]) -> String {
@@ -81,7 +179,7 @@ pub fn from_env() -> Option<Own> {
     match own {
         Ok(None) => None,
         Ok(Some(o)) => {
-            say!("on: libraries from {}", o.dir.display());
+            say!("on: level {}, libraries from {}", o.level, o.dir.display());
             Some(o)
         }
         Err(e) => {
@@ -92,11 +190,13 @@ pub fn from_env() -> Option<Own> {
 }
 
 fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, String> {
-    match (own, air) {
-        (None | Some("" | "0"), _) => Ok(None),
-        (Some("1"), Some(d)) if !d.is_empty() => Ok(Some(Own { dir: d.into(), libraries: BTreeMap::new() })),
-        (Some("1"), _) => Err("SMELT_UI_AIR is not set".into()),
-        (Some(x), _) => Err(format!("SMELT_UI_OWN={x} is not known (1: programs that equal the vendor's)")),
+    let level = match own {
+        None | Some("" | "0") => return Ok(None),
+        Some(x) => x.parse().ok().filter(|l| (1..=4).contains(l)).ok_or_else(|| format!("SMELT_UI_OWN={x} is not known (1 to 4)"))?,
+    };
+    match air {
+        Some(d) if !d.is_empty() => Ok(Some(Own { level, dir: d.into(), libraries: BTreeMap::new() })),
+        _ => Err("SMELT_UI_AIR is not set".into()),
     }
 }
 
@@ -112,8 +212,9 @@ impl Own {
         }).clone()
     }
 
-    /// The per-pixel program of `p`'s fragment function for `p`'s own colour state.
-    fn compile(&mut self, p: &RecPipeline) -> Result<varying::PixelProgram, String> {
+    /// The per-pixel program of `p`'s fragment function for `p`'s own colour state, with colour 0 at `tile_word`.
+    fn compile(&mut self, p: &RecPipeline, tile_word: Option<u32>) -> Result<Program, String> {
+        let tile_word = tile_word.and_then(|t| u8::try_from(t).ok()).ok_or("own-tile: the compile does not show where colour 0 lies")?;
         let f = p.fragment.as_ref().ok_or("own-function: none")?;
         let b = self.library(&f.library_hash.ok_or("own-library: made before the hook was on")?)?;
         let format = match p.colors.first() {
@@ -127,29 +228,18 @@ impl Own {
             None => None,
         };
         let write_mask = n(p.write_masks.iter().find(|m| m.0 == 0).ok_or("own-colour: no write mask")?.1)?;
-        // A fault of the compiler must not end the thread that owns the GPU's work.
-        std::panic::catch_unwind(|| {
+        // A fault of the compiler must not end the thread that owns the GPU's work, nor a deep shader overrun its stack: one of its own.
+        let job = || -> Result<Program, smelt_shaderc::Error> {
             let e = lower::specialize_with(&b, &f.name, &f.constants)?;
-            varying::select_pixel_for(&passes::optimise(&lower::lower(&e)?)?, &ColourState { format, blend, write_mask })
-        }).map_err(|_| "own-compile: the compiler failed".to_string())?.map_err(|e| {
+            let g = passes::optimise(&lower::lower(&e)?)?;
+            Ok(Program { pixel: varying::select_pixel_for(&g, &ColourState { format, blend, write_mask, tile_word })?, slots: lower::sample_slots(&e, &g)? })
+        };
+        std::thread::scope(|s| std::thread::Builder::new().name("smelt-own".into()).stack_size(STACK).spawn_scoped(s, job).map(|t| t.join()))
+            .map_err(|e| format!("own-compile: no thread: {e}"))?.map_err(|_| "own-compile: the compiler failed".to_string())?.map_err(|e| {
             // Without the piece of iOS's shader some refusals quote.
             format!("own-compile: {}", e.to_string().split('`').next().unwrap_or_default().trim_end_matches([':', ' ']))
         })
     }
-}
-
-/// `w` with its one write to tile word 0 moved to `to`.
-fn at_tile_word(mut w: Vec<u32>, to: u32) -> Result<Vec<u32>, String> {
-    let n = w.len();
-    if n < 3 || w[n - 1] != END || w[n - 2] & 0xf != 0xa || w[n - 2] & TILE != 0 {
-        return Err("own-tile: the program does not end with one write to tile word 0".into());
-    }
-    match to {
-        0 => {}
-        2 => w[n - 2] |= 1 << 18,
-        t => return Err(format!("own-tile: colour 0 at tile word {t}")),
-    }
-    Ok(w)
 }
 
 fn tile_word(program: &[u32]) -> Option<u32> {
@@ -166,11 +256,13 @@ fn block(p: &Programs, a: u64) -> Option<&[u32]> {
 pub fn replace(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) {
     let Some(mut own) = pipes.own.take() else { return };
     let name = p.fragment.as_ref().map_or("-", |f| f.name.as_str());
-    // The vendor's side first: only a program without data reaches our compiler here, so none of iOS's large ones.
-    match dataless(&pipes.programs, made).and_then(|()| own.compile(p)).and_then(|o| put(&mut pipes.programs, made, p, &o)) {
+    let (level, began) = (own.level, std::time::Instant::now());
+    // Without data asked for, only a program without data reaches our compiler.
+    let made_one = if level < 2 { dataless(&pipes.programs, made) } else { Ok(()) }.and_then(|()| own.compile(p, made.colour0)).and_then(|o| put(&mut pipes.programs, made, p, &o, level));
+    match made_one {
         Ok(o) => {
-            say!("{name}: OUR program, {} words at {:#x}, entry {:#x}, tile word {:?}{}", o.program.1.len(), o.program.0, (o.entry.0 - IND) / 16, tile_word(&o.program.1),
-                if o.opaque { "" } else { ", blended" });
+            say!("{name}: OUR program, {} words at {:#x}, entry {:#x}, tile word {:?}{}{}, in {} ms", o.program.1.len(), o.program.0, (o.entry.0 - IND) / 16, tile_word(&o.program.1),
+                if o.opaque { "" } else { ", blended" }, o.data.as_ref().map_or(String::new(), |d| format!(", texture {} and {} constants", d.0.texture, d.0.block.len())), began.elapsed().as_millis());
             made.own = Some(Arc::new(o));
         }
         Err(e) => say!("{name}: the vendor's program stays: {e}"),
@@ -193,9 +285,54 @@ pub fn ours(pipes: &Pipes, made: &[Pipe]) -> Option<BTreeSet<usize>> {
     pipes.own.as_ref().map(|_| made.iter().enumerate().filter(|(_, p)| p.own.is_some()).map(|(i, _)| i).collect())
 }
 
-fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &varying::PixelProgram) -> Result<Placed, String> {
-    dataless(programs, made)?;
-    let pl = &mut made.compiled.pipeline;
+/// Our iterators with the offsets the vendor's vertex program put the varyings at: the vendor's own block, if ours is that but for the offsets.
+fn iterators(issues: &[varying::Issue], theirs: &[u32]) -> Option<Vec<u32>> {
+    let mut found = Vec::new();
+    for (k, i) in issues.iter().enumerate() {
+        let want = theirs.get(2 * k..2 * k + 2)?;
+        found.push((0..=0x3f).map(|offset| varying::Issue { offset, ..*i }).find(|i| i.words().is_ok_and(|w| w == want))?);
+    }
+    let w = varying::douti_block(&found).ok()?;
+    (theirs.get(..w.len()) == Some(&w[..])).then_some(w)
+}
+
+/// Word 2 of the 0xed entry (`varying::indirect_entry`, whose bit 8 is bit 9 in every program that samples with a bias), data or none.
+fn sizes(issues: &[varying::Issue], data: bool) -> u32 {
+    let w = varying::indirect_entry(0, None, 0, None, issues)[2];
+    // Two DMAs: eight words of PDS data.
+    if data { w & !(1 << 8) | 1 << 9 | 1 | 2 << 27 } else { w }
+}
+
+/// The data `o` is given, if `push` leaves room for it and describes its slots.
+fn data(push: &Push, o: &Program) -> Result<Option<Data>, String> {
+    let Some((texture, sampler)) = o.slots else {
+        return if o.pixel.block.is_empty() && o.pixel.uniform.is_none() { Ok(None) } else { Err("own-data: constants without a texture: not built".into()) };
+    };
+    // The program reads its block's registers and the pair's two, none else: known for these blocks (first register, words).
+    if o.pixel.uniform.is_some() || ![(FIN_BLOCK_REG, 2), (CLAMP_BLOCK_REG, 5), (CLAMP_BLOCK_REG, 6)].contains(&(o.pixel.block_reg, o.pixel.block.len())) {
+        return Err(format!("own-data: a block of {} constants at register {}", o.pixel.block.len(), o.pixel.block_reg));
+    }
+    let has = |k: Kind| push.fields.iter().filter(|f| f.stage == Stage::Fragment && f.kind == k).count() == 1;
+    if !has(Kind::Texture { slot: texture }) || !has(Kind::Sampler { slot: sampler }) {
+        return Err(format!("own-slots: texture {texture} and sampler {sampler} are not in the push block"));
+    }
+    let d = Data { at: (push.len as usize).next_multiple_of(16) / 4, block: o.pixel.block.clone(), reg: o.pixel.block_reg, texture, sampler };
+    if d.end() > WINDOW as usize / 4 {
+        return Err(format!("own-data: no room behind the push block's {} bytes", push.len));
+    }
+    Ok(Some(d))
+}
+
+fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, level: u32) -> Result<Placed, String> {
+    let opaque = p.blends.iter().all(|b| b.0 != 0);
+    if o.level(!opaque) > level {
+        return Err(format!("own-level: SMELT_UI_OWN={} takes it", o.level(!opaque)));
+    }
+    let data = data(&made.push, o)?;
+    if data.is_none() {
+        dataless(programs, made)?;
+    }
+    let pl = &made.compiled.pipeline;
     // The vendor's, from where it was placed.
     let gone = |what: &str| format!("own-vendor: its {what} is not placed");
     let at = IND + 16 * (pl.state.ed & 0xfff) as u64;
@@ -203,25 +340,23 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &varying::P
     let start = PDS + (((e[0] & !(1 << 31)) as u64) << 4);
     let s: [u32; 2] = block(programs, start).and_then(|w| w.get(..2)).ok_or_else(|| gone("start"))?.try_into().unwrap();
     let (usc, iter) = (USC + ((s[0] as u64) << 2), PDS + e[3] as u64);
+    let code = PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80;
     let theirs = block(programs, usc).ok_or_else(|| gone("program"))?;
-    if !o.block.is_empty() || o.uniform.is_some() {
-        return Err("own-data: our program is given data: not built yet".into());
+    let program = o.pixel.words.clone();
+    let sizes = sizes(&o.pixel.state.issues, data.is_some());
+    if data.is_none() {
+        if program != theirs {
+            let n = if program.len() == theirs.len() { format!(", {} words of them others", program.iter().zip(theirs).filter(|(a, b)| a != b).count()) } else { String::new() };
+            return Err(format!("own-differs: our program has {} words, the vendor's {}{n}", program.len(), theirs.len()));
+        }
+        if [s[1], e[2]] != [o.pixel.doutu_hi, sizes] {
+            return Err(format!("own-sizes: temporaries {} and entry word {sizes:08x}, the vendor's {} and {:08x}", o.pixel.doutu_hi, s[1], e[2]));
+        }
+    } else if e[1] == 0 {
+        return Err("own-vendor: a sampling program without data".into());
     }
-    let c0 = made.colour0.ok_or("own-tile: the compile does not show where colour 0 lies")?;
-    let program = at_tile_word(o.words.clone(), c0)?;
-    if program != theirs {
-        let n = if program.len() == theirs.len() { format!(", {} words of them others", program.iter().zip(theirs).filter(|(a, b)| a != b).count()) } else { String::new() };
-        return Err(format!("own-differs: our program has {} words, the vendor's {}{n}: learn7 first", program.len(), theirs.len()));
-    }
-    let mut iterators = varying::douti_block(&o.state.issues).map_err(|e| format!("own-iterators: {e}"))?;
-    if e[3] == 0 || block(programs, iter).and_then(|w| w.get(..iterators.len())) != Some(&iterators[..]) {
-        return Err("own-iterators: the vertex program's varyings lie elsewhere".into());
-    }
-    // Bit 8 is right here: no sample with a bias (the note at `indirect_entry`).
-    let sizes = varying::indirect_entry(0, None, 0, None, &o.state.issues)[2];
-    if [s[1], e[2]] != [o.doutu_hi, sizes] {
-        return Err(format!("own-sizes: temporaries {} and entry word {sizes:08x}, the vendor's {} and {:08x}", o.doutu_hi, s[1], e[2]));
-    }
+    let mut iterators = (e[3] != 0).then(|| block(programs, iter)).flatten().and_then(|w| iterators(&o.pixel.state.issues, w))
+        .ok_or("own-iterators: the vendor iterates other varyings")?;
     let position = p.vertex_layout.as_ref().and_then(|(layouts, attributes)| {
         let a = attributes.iter().find(|a| a.0 == 0 && a.1 == 31)?; // MTLVertexFormatFloat4
         Some((a.3 as u32, a.2, layouts.iter().find(|l| l.0 == a.3)?.1))
@@ -232,15 +367,44 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &varying::P
     let mut all = || -> Result<Placed, String> {
         let u = programs.place(usc, program.clone())?;
         let i = programs.place(iter, iterators.clone())?;
-        let st: Vec<u32> = [((u - USC) >> 2) as u32, o.doutu_hi].into_iter().chain(START).collect();
+        let st: Vec<u32> = [((u - USC) >> 2) as u32, o.pixel.doutu_hi].into_iter().chain(START).collect();
         let d = programs.place(start, st.clone())?;
-        let en = vec![((d - PDS) >> 4) as u32, 0, sizes, (i - PDS) as u32];
-        Ok(Placed { entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()),
-            vendors: [at, start, iter, usc], opaque: p.blends.iter().all(|b| b.0 != 0), position })
+        let mut en = vec![((d - PDS) >> 4) as u32, 0, sizes, (i - PDS) as u32];
+        let data = match data.clone() {
+            None => None,
+            Some(x) => {
+                let c = programs.place(code, TWO_DMAS.to_vec())?;
+                (en[0], en[1]) = (en[0] | ((c >> 7 & 1) as u32) << 31, ((c - PDS) >> 8) as u32);
+                Some((x, (c, TWO_DMAS.to_vec())))
+            }
+        };
+        let mut vendors = vec![at, start, iter, usc];
+        vendors.extend((e[1] != 0).then_some(code));
+        Ok(Placed { entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, position })
     };
     let r = all().inspect_err(|_| *programs = saved)?;
+    let pl = &mut made.compiled.pipeline;
     pl.state.ed = pl.state.ed & !0xfff | ((r.entry.0 - IND) / 16) as u32;
+    if let Some((d, _)) = &r.data {
+        (pl.frag_dma, pl.frag_usc) = (d.dmas(), None);
+        // The literals of the vendor's fragment side go with it.
+        let kept: Vec<usize> = (0..pl.lits.len()).filter(|i| pl.shared_dma.iter().any(|d| d.src == Src::Lit(*i))).collect();
+        for d in &mut pl.shared_dma {
+            if let Src::Lit(i) = &mut d.src { *i = kept.iter().position(|k| k == i).unwrap() }
+        }
+        pl.lits = kept.iter().map(|&i| pl.lits[i].clone()).collect();
+    }
     Ok(r)
+}
+
+/// Puts the data of our program, if the draw's pipeline has one, into its finished push block.
+pub fn fill(p: &Pipe, d: &Draw, ui: &Ui, push: &mut [u32]) -> Result<(), String> {
+    let Some((data, _)) = p.own.as_ref().and_then(|o| o.data.as_ref()) else { return Ok(()) };
+    if (p.push.len as usize) > 4 * data.at || push.get(data.at..).is_none_or(|w| w.iter().any(|&x| x != 0)) {
+        return Err("refused: own-data: the push block is not free there".into());
+    }
+    push[data.at..data.end()].copy_from_slice(&data.words(d, ui)?);
+    Ok(())
 }
 
 /// How many of the pass's draws use a program of ours.
@@ -267,11 +431,12 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
             continue;
         };
         if entry != o.entry.0 { return no("the draw starts another") }
-        if !p.frag_dma.is_empty() || p.frag_usc.is_some() { return no("the vendor's data or per-draw program is still there") }
+        if p.frag_dma != o.data.as_ref().map_or(vec![], |d| d.0.dmas()) || p.frag_usc.is_some() { return no("the vendor's data or per-draw program is still there") }
         let words = |(a, w): &(u64, Vec<u32>)| rd(*a, w.len()).filter(|x| x == w);
         let Some(e) = words(&o.entry) else { return no("its entry is not as placed") };
-        let at = [entry, PDS + ((e[0] as u64) << 4), PDS + e[3] as u64];
-        if e[0] >> 31 != 0 || e[1] != 0 || at[1] != o.start.0 || at[2] != o.iterators.0 { return no("its entry names another block") }
+        let code = (e[1] != 0).then(|| PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80);
+        let at = [entry, PDS + (((e[0] & !(1 << 31)) as u64) << 4), PDS + e[3] as u64];
+        if code != o.data.as_ref().map(|d| d.1.0) || code.is_none() && e[0] >> 31 != 0 || at[1] != o.start.0 || at[2] != o.iterators.0 { return no("its entry names another block") }
         let (Some(s), Some(i)) = (words(&o.start), words(&o.iterators)) else { return no("its start or iterators are not as placed") };
         let usc = USC + ((s[0] as u64) << 2);
         if usc != o.program.0 || s[2..] != START { return no("its start names another program") }
@@ -282,7 +447,45 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         // The iterators the entry counts are those that are there.
         let issues = i.iter().step_by(2).zip(i.iter().skip(1).step_by(2)).position(|(_, hi)| hi >> 31 == 1).map(|n| n + 1);
         if issues.map(|n| (2 * n as u32).div_ceil(4)) != Some(e[2] >> 22 & 0x1f) { return no("its iterators are not as many as its entry says") }
-        if [at[0], at[1], at[2], usc].iter().any(|a| o.vendors.contains(a)) { return no("a part of the vendor's is still named") }
+        if [at[0], at[1], at[2], usc].iter().chain(&code).any(|a| o.vendors.contains(a)) { return no("a part of the vendor's is still named") }
+        // Two DMAs are eight words of data, and the level of a sample comes from derivatives.
+        if (e[2] & 1, e[2] >> 27, e[2] >> 8 & 3) != if o.data.is_some() { (1, 2, 2) } else { (0, 0, 1) } { return no("its entry counts other data") }
+        let Some((data, code)) = &o.data else { continue };
+        if words(code).is_none_or(|w| w != TWO_DMAS) { return no("its DMA code is not as placed") }
+        // The data, out of the push block as the GPU's DMAs will read it: behind what is described, the constants the draw's buffers hold, and a pair that
+        // names the very entries of the draw's texture and sampler, which `uipass::check` follows by the push block's own fields.
+        let push = d.push.as_deref().unwrap_or_default();
+        let len = ui.pipes[u.pipe].push.len as usize;
+        if 4 * data.at < len || data.end() > push.len() || push[len.div_ceil(4)..data.at].iter().chain(&push[data.end()..]).any(|&x| x != 0) { return no("its data lie outside the push block's free part") }
+        let now = &push[data.at..data.end()];
+        match data.words(u, ui) {
+            Ok(w) if w == now => {}
+            Ok(_) => return no("its data are not the draw's"),
+            Err(e) => return no(&e),
+        }
+        let pair = &now[data.block.len()..];
+        let (t, s) = (u.textures[&(Stage::Fragment, data.texture)], u.samplers[&(Stage::Fragment, data.sampler)]);
+        for (word, n, want) in [(pair[0], 8, image_entry(t)), (pair[1], 4, sampler_entry(s))] {
+            let a = HEAP + ((word as u64) << 4);
+            if a != want || rd(a, n).is_none_or(|w| w.iter().all(|&x| x == 0)) { return no("its pair names another image or sampler") }
+        }
+        // The same once more by the other road, the one the vendor's program would take: the push block's described fields, out of memory.
+        let fields = &ui.pipes[u.pipe].push.fields;
+        let field = |k: &dyn Fn(Kind) -> bool| fields.iter().find(|f| f.stage == Stage::Fragment && k(f.kind)).map(|f| f.offset as usize / 4);
+        let (Some(ti), Some(si)) = (field(&|k| k == Kind::Texture { slot: data.texture }), field(&|k| k == Kind::Sampler { slot: data.sampler })) else { return no("its texture or sampler is not described") };
+        if [pair[0], pair[1]] != [((IMAGES + 0x20 * push[ti] as u64 - HEAP) >> 4) as u32, ((SAMPLER_ARRAYS[0] + 0x10 * push[si] as u64 - HEAP) >> 4) as u32] { return no("its pair is not what the push block's handles name") }
+        for (x, b) in now.iter().zip(&data.block) {
+            let (binding, byte, half) = match *b {
+                BlockWord::F32 { binding, byte } => (binding, byte, false),
+                BlockWord::HalfToF32 { binding, byte } => (binding, byte, true),
+                BlockWord::Bits(_) => continue,
+            };
+            let Some(i) = field(&|k| matches!(k, Kind::Buffer { slot, .. } if slot == binding)) else { return no("a constant's buffer is not described") };
+            let a = (push[i] as u64 | (push[i + 1] as u64) << 32).wrapping_add(1 << 31) + byte as u64;
+            let there = rd(a & !3, 1).map(|w| if half { smelt_cmd::draws::half_to_f32((w[0] >> (8 * (a & 2))) as u16) } else { w[0] });
+            if there != Some(*x) { return no("a constant is not what its buffer holds") }
+        }
+        if pair[2..].iter().any(|&x| x != 0) || pair.len() != data.reg as usize { return no("its pair is not as long as the registers before its constants") }
     }
     Ok(())
 }
@@ -340,23 +543,8 @@ pub(crate) mod tests {
 
     const STREAM: u64 = 0xeb_0000_2000;
 
-    /// The bytes and the push blocks of ui5's boot logo pass (its fourth dump, `pass.txt`): pipeline 0 moves the colour, 1 blends a texture over it,
-    /// 2 reads the result in place.
-    fn pushes() -> [Push; 3] {
-        let f = |stage, offset, kind| Field { stage, offset, kind };
-        let v = |slot, offset| f(Stage::Vertex, offset, Kind::Buffer { slot, mask: 15 });
-        let push = |len, ranges, fields| Push { len, ranges, fields, blocks: [None, None], bindings: vec![Binding { binding: 0, slot: 1, stride: Some(48) }] };
-        [
-            push(8, [Some((0, 8)), None], vec![v(2, 0)]),
-            push(100, [Some((0, 44)), Some((44, 100))], vec![v(2, 0), v(3, 8), f(Stage::Fragment, 48, Kind::Buffer { slot: 2, mask: 3 }), f(Stage::Fragment, 56, Kind::Texture { slot: 3 }),
-                f(Stage::Fragment, 64, Kind::Sampler { slot: 0 })]),
-            push(96, [Some((0, 44)), Some((44, 96))], vec![v(2, 0), v(3, 8), f(Stage::Fragment, 44, Kind::FetchedColor { color: 0 }), f(Stage::Fragment, 48, Kind::Buffer { slot: 1, mask: 1 }),
-                f(Stage::Fragment, 56, Kind::Texture { slot: 3 }), f(Stage::Fragment, 64, Kind::ConstexprSampler)]),
-        ]
-    }
-
     /// The pipelines of a `pass.txt`, as far as this module reads them.
-    fn pipelines(text: &str) -> Vec<RecPipeline> {
+    fn pipelines(text: &str) -> Vec<(RecPipeline, Push)> {
         let between = |s: &str, a: &str, b: &str| -> String { let s = &s[s.find(a).unwrap() + a.len()..]; s[..s.find(b).unwrap()].to_string() };
         let numbers = |s: &str| -> Vec<u64> { s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect() };
         let text = &text[text.find("pipelines ").unwrap()..text.find("\ntextures ").unwrap()];
@@ -366,59 +554,97 @@ pub(crate) mod tests {
             let constants = between(f, "constants: [", "] })").split("), (").filter(|c| !c.is_empty()).map(|c| { let n = numbers(c); (n[0] as u32, n[1] as u32, n[2..].iter().map(|&x| x as u8).collect()) }).collect();
             let pairs = |s: &str| numbers(s).chunks(2).map(|x| (x[0], x[1])).collect::<Vec<_>>();
             let blends = numbers(&between(p, "blends: [", "], vertex_layout"));
-            RecPipeline { fragment: Some(Arc::new(RecFn { library_hash: hash.try_into().ok(), name: between(f, "name: \"", "\""), constants })), colors: pairs(&between(p, "colors: [", "], blends")),
+            let kind = |f: &str| {
+                let v = f[f.find("value: ").unwrap() + 7..].to_string();
+                let n = numbers(&v);
+                match v.split([' ', ',', '}']).next().unwrap() {
+                    "Buffer" => Kind::Buffer { slot: n[0] as u32, mask: n[1] },
+                    "Bounds" => Kind::Bounds { slot: n[0] as u32 },
+                    "Texture" => Kind::Texture { slot: n[0] as u32 },
+                    "Sampler" => Kind::Sampler { slot: n[0] as u32 },
+                    "ZeroAddress" => Kind::ZeroAddress,
+                    "ConstexprSampler" => Kind::ConstexprSampler,
+                    "FetchedColor" => Kind::FetchedColor { color: n[0] as u32 },
+                    k => panic!("push field {k}"),
+                }
+            };
+            let q = &p[p.find("push: Some(").unwrap()..];
+            let ranges = between(q, "ranges: [", "], fields");
+            let mut ranges = ranges.replace("None", "None;").replace("))", ");").split(';').filter(|x| x.contains("None") || x.contains("Some")).map(|x| { let n = numbers(x); (n.len() == 2).then(|| (n[0] as u32, n[1] as u32)) }).collect::<Vec<_>>().into_iter();
+            let push = Push { len: numbers(&between(q, "len: ", ","))[0] as u32, ranges: [ranges.next().unwrap(), ranges.next().unwrap()],
+                fields: q[..q.find("], blocks:").unwrap()].split("PushFieldAt { ").skip(1).map(|f| { let n = numbers(f); Field { stage: if n[0] == 0 { Stage::Vertex } else { Stage::Fragment }, offset: n[1] as u32, kind: kind(f) } }).collect(),
+                blocks: [None, None], bindings: numbers(&between(q, "bindings: [", "] }")).chunks(3).map(|b| Binding { binding: b[0] as u32, slot: b[1] as u32, stride: Some(b[2] as u32) }).collect() };
+            (RecPipeline { fragment: Some(Arc::new(RecFn { library_hash: hash.try_into().ok(), name: between(f, "name: \"", "\""), constants })), colors: pairs(&between(p, "colors: [", "], blends")),
                 blends: blends.chunks(8).map(|b| (b[0], b[1..].try_into().unwrap())).collect(), write_masks: pairs(&between(p, "write_masks: [", "], steps")),
-                vertex_layout: Some((vec![(1, 48)], vec![(0, 31, 0, 1)])), ..Default::default() }
+                vertex_layout: Some((vec![(1, 48)], vec![(0, 31, 0, 1)])), ..Default::default() }, push)
         }).collect()
     }
 
-    struct Pass { base: crate::iosgpu::IosBase, dir: PathBuf, s: Snapshot, recs: Vec<RecPipeline> }
+    struct Pass { base: crate::iosgpu::IosBase, dir: PathBuf, s: Snapshot, recs: Vec<RecPipeline>, pushes: Vec<Push>, draws: Vec<usize> }
 
-    fn recorded() -> Option<Pass> {
+    /// A dumped pass of a run on the phone, such as `ui5/smelt-ui/equal-3`, the boot logo's: pipeline 0 moves the colour, 1 blends a texture over it, 2
+    /// reads the result in place.
+    fn dumped(name: &str) -> Option<Pass> {
         let (dir, base) = base()?;
-        let d = PathBuf::from(std::env::var("PVRSP").ok()?).join("hybrid/shadow1/out/ui5/smelt-ui/equal-3");
-        Some(Pass { base, dir, s: Snapshot::load_tri(&d).ok()?, recs: pipelines(&std::fs::read_to_string(d.join("pass.txt")).ok()?) })
+        let d = PathBuf::from(std::env::var("PVRSP").ok()?).join("hybrid/shadow1/out").join(name);
+        let text = std::fs::read_to_string(d.join("pass.txt")).ok()?;
+        let (recs, pushes) = pipelines(&text).into_iter().unzip();
+        let draws = text.lines().filter_map(|l| l.strip_prefix("        pipe: ")?.strip_suffix(',')?.parse().ok()).collect();
+        Some(Pass { base, dir, s: Snapshot::load_tri(&d).ok()?, recs, pushes, draws })
+    }
+    fn recorded() -> Option<Pass> {
+        dumped("ui5/smelt-ui/equal-3")
     }
 
-    fn library() -> Option<Own> {
+    fn library(level: &str) -> Option<Own> {
         let d = std::env::var("PVRSP").ok()? + "/hybrid/own/air";
-        std::path::Path::new(&d).is_dir().then(|| read(Some("1"), Some(&d)).unwrap().unwrap())
+        std::path::Path::new(&d).is_dir().then(|| read(Some(level), Some(&d)).unwrap().unwrap())
     }
 
-    /// The pass again from the recorded one, with our program where it fits (`own`) or as it was.
-    fn again(p: &Pass, own: Option<Own>) -> (Pipes, Ui) {
+    /// The pass again from the recorded one, with our programs where they fit (`own`) or as it was. The pipelines are placed in `order`.
+    fn again(p: &Pass, own: Option<Own>, order: &[usize]) -> (Pipes, Ui) {
         let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
-        assert_eq!(r.pipes.len(), 3);
         let mut pipes = Pipes::default();
         pipes.own = own;
-        // The moved colour last, so that its extra blocks move none of the others'.
-        let kept: Vec<Kept> = [1, 2, 0].into_iter().map(|i| {
-            let block = r.draws.iter().find(|d| d.pipe == i).unwrap().push.clone().unwrap();
-            let mut f = vcown::find_programs(&as_compile(&p.s, &r.pipes[i], &block)).unwrap();
-            f.colour0 = Some(2);
-            // Our job maps only the arrays' pages it needs: the rest is zero here.
-            f.samplers = vcown::SAMPLER_ARRAYS.map(|va| Buf { va, flags: 0, words: (0..0x4000).step_by(0x400).flat_map(|i| rd(&p.s, va + 4 * i, 0x400).unwrap_or(vec![0; 0x400])).collect() }).to_vec();
-            let mut pipe = pipes.add(&f, pushes()[i].clone()).unwrap();
-            let vendors = Kept { pipe: pipe.clone(), usc: usc(&|a, k| rd(&p.s, a, k), &r.pipes[i]).unwrap() };
-            replace(&mut pipes, &mut pipe, &p.recs[i]);
+        pipes.programs.skip();
+        // The stream has its pipelines in order of first use, `pass.txt` in the record's: the draws say which is which.
+        assert_eq!((r.pipes.len(), order.len(), r.draws.len()), (p.recs.len(), p.recs.len(), p.draws.len()));
+        let mut kept: Vec<Option<(Kept, Pipe)>> = order.iter().map(|_| None).collect();
+        for &i in order {
+            let d = &r.draws[p.draws.iter().position(|&q| q == i).unwrap()];
+            let theirs = &r.pipes[d.pipe];
+            let compile = |block: &[u32]| {
+                let mut f = vcown::find_programs(&as_compile(&p.s, theirs, block)).unwrap();
+                f.colour0 = Some(if p.recs[i].colors.len() > 1 { 2 } else { 0 });
+                // Our job maps only the arrays' pages it needs: the rest is zero here.
+                f.samplers = vcown::SAMPLER_ARRAYS.map(|va| Buf { va, flags: 0, words: (0..0x4000).step_by(0x400).flat_map(|i| rd(&p.s, va + 4 * i, 0x400).unwrap_or(vec![0; 0x400])).collect() }).to_vec();
+                f
+            };
+            // A program that leaves out its first field is known by the scratch draw's block alone.
+            let mut pipe = pipes.add(&compile(d.push.as_ref().unwrap()), p.pushes[i].clone())
+                .or_else(|_| pipes.add(&compile(&crate::pushbind::grabs::scratch_words(&p.pushes[i])), p.pushes[i].clone())).unwrap();
             // `translate` knows a pipeline by the vendor's programs; ours goes in after it.
-            Kept { pipe, ..vendors }
-        }).collect();
-        let swapped: Vec<_> = kept.iter().map(|k| Kept { pipe: { let mut q = k.pipe.clone(); q.own = None; q }, usc: k.usc.clone() }).collect();
-        let (mut ui, taken) = translate(&Recording { s: &p.s, index: Default::default() }, &r, &swapped).unwrap();
-        assert_eq!(taken, [0, 1, 2]);
-        for (q, i) in ui.pipes.iter_mut().zip([2, 0, 1]) { *q = kept[i].pipe.clone() }
+            let vendors = Kept { pipe: pipe.clone(), usc: usc(&|a, k| rd(&p.s, a, k), theirs).unwrap() };
+            replace(&mut pipes, &mut pipe, &p.recs[i]);
+            kept[i] = Some((vendors, pipe));
+        }
+        let (vendors, made): (Vec<_>, Vec<_>) = kept.into_iter().flatten().unzip();
+        let (mut ui, taken) = translate(&Recording { s: &p.s, index: Default::default() }, &r, &vendors).unwrap();
+        assert_eq!(taken.len(), r.draws.len());
+        // `translate` takes the first of equal pipelines; the record's own numbers are what they are here.
+        ui.pipes = made;
+        for (d, &q) in ui.draws.iter_mut().zip(&p.draws) { d.pipe = q }
         ui.load = true;
         (pipes, ui)
     }
 
     /// The moved colour's pipeline with its push block, a scratch compile of it, and the libraries: what `uilive`'s test drives the live path with.
     pub(crate) fn moved() -> Option<(RecPipeline, Push, vcown::VendorFound, Own)> {
-        let (p, own) = (recorded()?, library()?);
+        let (p, own) = (recorded()?, library("1")?);
         let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
         let mut f = vcown::find_programs(&as_compile(&p.s, &r.pipes[0], &r.draws[0].push.clone().unwrap())).unwrap();
         f.colour0 = Some(2);
-        Some((p.recs[0].clone(), pushes()[0].clone(), f, own))
+        Some((p.recs[0].clone(), p.pushes[0].clone(), f, own))
     }
 
     /// The first program of ours in one of iOS's passes, offline: ui5's boot logo pass, built once with the vendor's three programs and once with
@@ -426,7 +652,7 @@ pub(crate) mod tests {
     /// blocks hold the vendor's words but for the addresses in them. And each changed word of ours is refused.
     #[test]
     fn the_moved_colour_is_ours_and_nothing_else_changes() {
-        let (Some(p), Some(own)) = (recorded(), library()) else { return println!("SKIP: no ui5 dump or no library folder") };
+        let (Some(p), Some(own)) = (recorded(), library("1")) else { return println!("SKIP: no ui5 dump or no library folder") };
         let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
         let reload = Reload(BTreeMap::from([(2, vec![2; 18])]));
         let job = |pipes: &Pipes, ui: &Ui| {
@@ -434,9 +660,9 @@ pub(crate) mod tests {
             let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
             (job, desc, s)
         };
-        let (vp, vu) = again(&p, None);
+        let (vp, vu) = again(&p, None, &[1, 2, 0]);
         let (_, _, theirs) = job(&vp, &vu);
-        let (op, ou) = again(&p, Some(own));
+        let (op, ou) = again(&p, Some(own), &[1, 2, 0]);
         let (ojob, desc, ours) = job(&op, &ou);
         assert_eq!((draws(&vu), draws(&ou), ou.draws.len()), (0, 1, 3));
         let o = ou.pipes[0].own.clone().expect("the moved colour is ours");
@@ -502,6 +728,7 @@ pub(crate) mod tests {
         refused("the vendor's program", &|q| q.start.1[0] = ((q.vendors[3] - USC) >> 2) as u32);
         refused("the vendor's iterators", &|q| q.entry.1[3] = (q.vendors[2] - PDS) as u32);
         refused("a DMA program", &|q| q.entry.1[1] = 0x1007);
+        refused("data it does not have", &|q| q.entry.1[2] |= 2 << 27);
         refused("one iterator more", &|q| q.iterators.1[1] = 0);
         refused("other start code", &|q| q.start.1[8] = 0);
         // A vendor's draw may not start ours, nor may the vendor's data stay.
@@ -530,29 +757,26 @@ pub(crate) mod tests {
     #[test]
     fn what_we_do_not_take_is_named_and_leaves_the_vendors() {
         assert!(read(None, Some("x")).unwrap().is_none() && read(Some("0"), None).unwrap().is_none());
-        assert!(read(Some("1"), None).is_err_and(|e| e.contains("SMELT_UI_AIR")) && read(Some("2"), Some("x")).is_err_and(|e| e.contains("not known")));
-        let w = |x: u32| vec![1, x, END];
-        assert_eq!(at_tile_word(w(0x8012_686a), 2).unwrap()[1], 0x8016_686a);
-        assert_eq!(at_tile_word(w(0x8012_686a), 0).unwrap()[1], 0x8012_686a);
-        assert!(at_tile_word(w(0x8012_686a), 3).is_err() && at_tile_word(w(0x8016_686a), 2).is_err() && at_tile_word(vec![1, 2, 3], 2).is_err());
-        let (Some(p), Some(mut own)) = (recorded(), library()) else { return println!("SKIP: no ui5 dump or no library folder") };
+        assert!(read(Some("1"), None).is_err_and(|e| e.contains("SMELT_UI_AIR")) && ["5", "x", "-1"].iter().all(|l| read(Some(l), Some("x")).is_err_and(|e| e.contains("not known"))));
+        let (Some(p), Some(mut own)) = (recorded(), library("1")) else { return println!("SKIP: no ui5 dump or no library folder") };
         let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
         let block = |i: usize| r.draws.iter().find(|d| d.pipe == i).unwrap().push.clone().unwrap();
         let with = |own: &mut Own, i: usize, c0: Option<u32>, rec: &RecPipeline| -> String {
             let mut f = vcown::find_programs(&as_compile(&p.s, &r.pipes[i], &block(i))).unwrap();
             f.colour0 = c0;
             let mut pipes = Pipes::default();
-            let mut made = pipes.add(&f, pushes()[i].clone()).unwrap();
+            let mut made = pipes.add(&f, p.pushes[i].clone()).unwrap();
             let (was, blocks) = (made.compiled.clone(), pipes.programs.blocks.clone());
-            let e = own.compile(rec).and_then(|o| put(&mut pipes.programs, &mut made, rec, &o)).unwrap_err();
+            let level = own.level;
+            let e = own.compile(rec, c0).and_then(|o| put(&mut pipes.programs, &mut made, rec, &o, level)).unwrap_err();
             assert!(made.compiled == was && pipes.programs.blocks == blocks);
             println!("OWN refused: {e}");
             e
         };
         let mut change = |i: usize, c0: Option<u32>, f: &dyn Fn(&mut RecPipeline)| { let mut q = p.recs[i].clone(); f(&mut q); with(&mut own, i, c0, &q) };
-        assert!(change(1, Some(2), &|_| {}).starts_with("own-data"), "a texture");
+        assert!(change(1, Some(2), &|_| {}).starts_with("own-level: SMELT_UI_OWN=4"), "a texture, blended");
         assert!(change(0, Some(0), &|_| {}).starts_with("own-differs"), "another tile word than the vendor's");
-        assert!(change(0, Some(3), &|_| {}).starts_with("own-tile"));
+        assert!(change(0, Some(3), &|_| {}).contains("tile word 3"));
         assert!(change(0, None, &|_| {}).starts_with("own-tile"));
         assert!(change(0, Some(2), &|q| q.blends = p.recs[1].blends.clone()).starts_with("own-differs"), "blended");
         assert!(change(0, Some(2), &|q| q.write_masks[0].1 = 7).starts_with("own-compile"));
@@ -569,5 +793,218 @@ pub(crate) mod tests {
         let mut other = read(Some("1"), d.to_str()).unwrap().unwrap();
         assert!(with(&mut other, 0, Some(2), &p.recs[0]).contains("the file's bytes are"));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The command side of a sampling program against learn's captures of the vendor's: the entry's word 2, the DMA code and the DMAs' data words.
+    #[test]
+    fn data_is_given_as_the_captures_give_it() {
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
+        let load = |n: &str| -> Option<Vec<(u64, Vec<u32>)>> {
+            let d = std::fs::read(format!("{sp}/{n}.va.ta3d")).ok()?;
+            let (mut o, mut v) = (0, Vec::new());
+            let q = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+            while o + 24 <= d.len() {
+                let n = q(o + 8) as usize;
+                v.push((q(o), d[o + 24..o + 24 + n].as_chunks::<4>().0.iter().map(|x| u32::from_le_bytes(*x)).collect()));
+                o += 24 + n;
+            }
+            Some(v)
+        };
+        let i = |dest, offset, comps, perspective, last| varying::Issue { dest, offset, comps, shade: varying::Shade::Gouraud, perspective, last };
+        let uv = vec![i(0, 2, 2, false, true)];
+        let persp = vec![i(0, 0, 1, false, false), i(1, 2, 2, true, true)];
+        let both = vec![i(0, 2, 4, false, false), i(4, 10, 2, false, true)];
+        let mut seen = 0;
+        for (n, issues, dmas) in [("f_t2_p0ra_same", &uv, 2), ("f_t3_bl_id", &uv, 2), ("f_t3_xs_bl_id", &persp, 2), ("f_t3_cl_id", &uv, 3), ("f_t3_bl0aaf", &uv, 3), ("f_t3_pc_ra_bl", &both, 3),
+            ("x_rrr", &persp, 2)] {
+            let Some(b) = load(&if n.starts_with("f_") { format!("learn7/out/{n}") } else { format!("intrdec/captex2/{n}") }) else { println!("SKIP {n}"); continue };
+            let rd = |a: u64, k: usize| b.iter().find(|(v, w)| *v <= a && a + 4 * k as u64 <= v + 4 * w.len() as u64).map(|(v, w)| w[((a - v) / 4) as usize..][..k].to_vec()).unwrap();
+            let e = rd(IND + 0xd10, 4);
+            assert_eq!(e[2] - ((dmas - 2) << 27), sizes(issues, true), "{n}: {:08x}", e[2]);
+            if dmas == 2 {
+                assert_eq!(rd(PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80, 4), TWO_DMAS, "{n}");
+                // Its DMAs: the bias (and, in x_rrr, h, as ours for s.rgba) to its register, then the set to register 0, up to that register.
+                let (reg, n_block, controls) = if n == "x_rrr" { (7, 2, [0x1000_e002, 0x9000_0007]) } else { (11, 1, [0x1001_6001, 0x9000_000b]) };
+                let d = Data { at: 0, block: vec![BlockWord::Bits(0); n_block], reg, texture: 0, sampler: 0 }.dmas();
+                // Slots: the first address and its control, the second control, the second address.
+                let at = (0..0x100).map(|i| 0xda_0002_0000 + 8 * i).find(|&a| rd(a, 4)[2..] == controls).expect(n);
+                let w = rd(at, 6);
+                let src = |i: usize| w[i] as u64 | (w[i + 1] as u64) << 32;
+                let ours: Vec<_> = d.iter().zip([src(0), src(4)]).map(|(d, src)| smelt_cmd::draws::FragDma { src, dst: d.reg, words: d.words }).collect();
+                let mut f = smelt_cmd::draws::frag_block(&ours, None);
+                f.truncate(6);
+                assert_eq!(f, w, "{n}");
+                // The set starts with the pair, each word an entry's address in the heap; two zeros follow.
+                let set = rd(src(4), 4);
+                assert_eq!(set[2..], [0, 0], "{n}");
+                println!("OWN {n}: the pair {:08x} {:08x} names {:#x} and {:#x}", set[0], set[1], HEAP + ((set[0] as u64) << 4), HEAP + ((set[1] as u64) << 4));
+            }
+            seen += 1;
+        }
+        assert!(seen == 0 || seen == 7);
+        // iOS's own programs are given the bases of the arrays in the same form: entry 0 of the images' and of the samplers'.
+        if let Some(p) = recorded() {
+            let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
+            let bases = [IMAGES, SAMPLER_ARRAYS[0]].map(|a| ((a - HEAP) >> 4) as u32);
+            let given = |q: &&multi::Pipeline| q.frag_dma.iter().any(|d| matches!(d.src, Src::Va(a) if rd(&p.s, a, d.words as usize).is_some_and(|w| bases.iter().all(|b| w.contains(b)))));
+            let n = r.pipes.iter().filter(given).count();
+            println!("OWN {n} of {} pipelines are given {bases:08x?}", r.pipes.len());
+            assert!(n > 0);
+        }
+    }
+
+    /// Each shape we take, in the passes of iOS's it was dumped in: the job with our programs passes the check, differs from the vendor's in our draws'
+    /// fragment sides and the free part of their push blocks alone, and no changed word of ours passes.
+    #[test]
+    fn sampling_programs_in_recorded_passes() {
+        // Pass, level, draws with a program of ours at that level.
+        let passes = [("ui1/smelt-ui/bad-1", "2", 1), ("ui3/smelt-ui/equal-2", "2", 0), ("ui3/smelt-ui/equal-2", "3", 1), ("ui5/smelt-ui/equal-3", "3", 1), ("ui5/smelt-ui/equal-3", "4", 2),
+            ("ui7/smelt-ui/equal-3", "4", 1), ("own1/smelt-ui/last", "4", 5), ("ui9/smelt-ui/last", "4", 19)];
+        for (name, level, want) in passes {
+            let (Some(p), Some(own)) = (dumped(name), library(level)) else { println!("SKIP: no {name} or no library folder"); continue };
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+            let reload = Reload(BTreeMap::from([(0, vec![2; 19]), (2, vec![2; 18])]));
+            let order: Vec<usize> = (0..p.recs.len()).collect();
+            let job = |pipes: &Pipes, ui: &Ui| {
+                let job = build(&p.base, pipes, ui, Some(&reload)).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+                (job, desc, s)
+            };
+            let (vp, vu) = again(&p, None, &order);
+            let (_, _, theirs) = job(&vp, &vu);
+            let (op, ou) = again(&p, Some(own), &order);
+            let (ojob, desc, ours) = job(&op, &ou);
+            assert_eq!(draws(&ou), want, "{name} at {level}");
+            let hidden = crate::pvrexec::reserved(&desc);
+            let run = |s: &Snapshot| pass_check(&p.base, s, &ojob, &ou, &op, &desc, &hidden).map(|_| ());
+            run(&ours).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // Draw by draw, as the two streams read back: the same but for our push words, the pipeline's state but for the entry.
+            let read = |s: &Snapshot| multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
+            let (a, b) = (read(&theirs), read(&ours));
+            assert_eq!(a.draws.len(), b.draws.len());
+            for (k, (x, y)) in a.draws.iter().zip(&b.draws).enumerate() {
+                let q = &ou.pipes[ou.draws[k].pipe];
+                let (mut u, mut v) = (x.clone(), y.clone());
+                (u.pipe, v.pipe) = (0, 0);
+                let (from, to) = q.own.as_ref().and_then(|o| o.data.as_ref()).map_or((64, 64), |d| (d.0.at, d.0.end()));
+                assert!(4 * from >= q.push.len as usize);
+                v.push.as_mut().unwrap()[from..to].fill(0);
+                assert_eq!(u, v, "{name}: draw {k}");
+                let state = |q: &multi::Pipeline| { let mut t = q.state.clone(); t.ed &= !0xfff; t };
+                assert_eq!(state(&a.pipes[x.pipe]), state(&b.pipes[y.pipe]), "{name}: draw {k}");
+            }
+            // What the draws would show: the constants, the texture's levels, and the corners' coordinates and colours.
+            let mut said = std::collections::BTreeSet::new();
+            for (k, d) in b.draws.iter().enumerate() {
+                let Some((data, _)) = ou.pipes[ou.draws[k].pipe].own.as_ref().and_then(|o| o.data.as_ref()) else { continue };
+                let q = d.push.as_ref().unwrap();
+                let of = |a: u64, n: usize| rd(&p.s, a, n).unwrap();
+                let (v, i) = (&a.draws[k].buffers[0], a.draws[k].index.unwrap());
+                let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
+                let (v, i) = (r.draws[k].buffers.first().unwrap_or(v), r.draws[k].index.unwrap_or(i));
+                let corners: std::collections::BTreeSet<Vec<u32>> = (0..d.count as u64).map(|j| of(i.va + 2 * j & !3, 1)[0] >> (8 * (i.va + 2 * j & 2)) & 0xffff).map(|x| of(v.va + 48 * x as u64 + 16, 6)).collect();
+                let t = &ou.textures[ou.draws[k].textures[&(Stage::Fragment, data.texture)]];
+                let word = rd(&p.s, IMAGES + 0x20 * r.draws[k].push.as_ref().unwrap()[ou.pipes[ou.draws[k].pipe].push.fields.iter().find(|f| matches!(f.kind, Kind::Texture { .. })).unwrap().offset as usize / 4] as u64, 8).unwrap();
+                let f = |x: u32| f32::from_bits(x);
+                let half = |x: u32| f(smelt_cmd::draws::half_to_f32(x as u16));
+                let uv = |n: usize| corners.iter().map(|c| f(c[n])).fold((f32::MAX, f32::MIN), |a, b| (a.0.min(b), a.1.max(b)));
+                let colours: std::collections::BTreeSet<String> = corners.iter().map(|c| format!("{:?}", [half(c[4]), half(c[4] >> 16), half(c[5]), half(c[5] >> 16)])).collect();
+                let line = format!("constants {:?}, {}x{} texture, levels - 1 = {}, u {:?} v {:?}, vertex colours {:?}, sampler {}", q[data.at..data.at + data.block.len()].iter().map(|&x| f(x)).collect::<Vec<_>>(), t.width, t.height, word[4] >> 10 & 15,
+                    uv(0), uv(1), colours.iter().take(3).collect::<Vec<_>>(), ou.samplers[ou.draws[k].samplers[&(Stage::Fragment, data.sampler)]].word);
+                if said.insert(line.clone()) && said.len() <= 6 { println!("SHOWS {name} draw {k}: {line}") }
+            }
+            // Every word of ours: the blocks, and all of the push block behind the described bytes, of the first and the last draw.
+            let mut places: BTreeMap<u64, u32> = BTreeMap::new();
+            for o in ou.pipes.iter().filter_map(|p| p.own.as_ref()) {
+                for (a, w) in [&o.entry, &o.start, &o.iterators, &o.program].into_iter().chain(o.data.as_ref().map(|d| &d.1)) { places.extend((0..w.len()).map(|i| (a + 4 * i as u64, w[i]))) }
+            }
+            let mine: Vec<usize> = (0..ou.draws.len()).filter(|&k| ou.pipes[ou.draws[k].pipe].own.as_ref().is_some_and(|o| o.data.is_some())).collect();
+            for &k in mine.first().into_iter().chain(mine.last()) {
+                let block = ojob.built.blocks.iter().find(|b| b.part == multi::Part::Push && b.draw == k).expect("a push block");
+                places.extend(block.words.iter().enumerate().skip((ou.pipes[ou.draws[k].pipe].push.len as usize).div_ceil(4)).filter_map(|(i, w)| w.map(|w| (block.va + 4 * i as u64, w.0))));
+            }
+            let mut t = ours.clone();
+            let bits: Vec<u32> = if ou.draws.len() > 20 { vec![0, 13, 26] } else { (0..32).collect() };
+            for (&va, &w) in &places {
+                let (k, i) = t.find(va, 1).unwrap();
+                assert_eq!(t.bufs[k].words[i], w);
+                for b in &bits {
+                    t.bufs[k].words[i] ^= 1 << b;
+                    assert!(run(&t).is_err(), "{name}: {va:#x} bit {b}");
+                    t.bufs[k].words[i] ^= 1 << b;
+                }
+            }
+            println!("OWN {name} at {level}: {want} of {} draws, {} words of ours, {} changed bits refused", ou.draws.len(), places.len(), places.len() * bits.len());
+
+            // What the draw must not be: each refused when the job is built.
+            let Some(&k) = mine.first() else { continue };
+            let refused = |what: &str, change: &dyn Fn(&mut Ui)| {
+                let mut u = ou.clone();
+                change(&mut u);
+                let e = build(&p.base, &op, &u, Some(&reload)).err().unwrap_or_else(|| panic!("{name}: {what}"));
+                println!("OWN {what}: {e}");
+            };
+            let data = &ou.pipes[ou.draws[k].pipe].own.as_ref().unwrap().data.as_ref().unwrap().0;
+            let (tex, smp) = (ou.draws[k].textures[&(Stage::Fragment, data.texture)], ou.draws[k].samplers[&(Stage::Fragment, data.sampler)]);
+            refused("a texture word of another format", &|u| u.textures[tex].word = 554 << 16);
+            refused("a sampler in pixels", &|u| u.samplers[smp].word |= 1);
+            refused("a sampler that repeats", &|u| u.samplers[smp].word |= 2 << 5);
+        }
+    }
+
+    /// How much of ui9's last pass, the home screen, our programs would draw: draws, and the pixels they touch and are the last to touch.
+    #[test]
+    fn the_home_screens_share() {
+        let (Some(p), Some(own)) = (dumped("ui9/smelt-ui/last"), library("4")) else { return println!("SKIP: no ui9 dump or no library folder") };
+        let order: Vec<usize> = (0..p.recs.len()).collect();
+        let (_, ui) = again(&p, Some(own), &order);
+        let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
+        let half = |a: u64| rd(&p.s, a & !3, 1).unwrap()[0] >> (8 * (a & 2)) & 0xffff;
+        let floats = |a: u64, n: usize| -> Vec<f32> { rd(&p.s, a, n).unwrap().iter().map(|&x| f32::from_bits(x)).collect() };
+        let (w, h) = (780usize, 1740usize);
+        let mut last = vec![usize::MAX; w * h];
+        let mut any = vec![false; w * h];
+        let mut per = BTreeMap::<usize, (usize, usize)>::new();
+        for (k, d) in r.draws.iter().enumerate() {
+            let q = d.push.as_ref().unwrap();
+            let m = floats((q[0] as u64 | (q[1] as u64) << 32) + (1 << 31), 16);
+            let one = |j: u64| -> i64 {
+                let v = match d.index {
+                    None => return d.first as i64 + j as i64,
+                    Some(i) if i.bits == 16 => half(i.va + 2 * (d.first as u64 + j)),
+                    Some(i) => rd(&p.s, i.va + 4 * (d.first as u64 + j), 1).unwrap()[0],
+                };
+                v as i64 + d.base_vertex as i64
+            };
+            let mut index: Vec<i64> = (0..d.count as u64).map(one).collect();
+            if d.topology == Topology::Strip { index = index.windows(3).flatten().copied().collect() }
+            let mut hit = vec![false; w * h];
+            for t in index.chunks_exact(3) {
+                let v: Vec<(f32, f32)> = t.iter().map(|&x| {
+                    let q = floats(d.buffers[0].va + d.buffers[0].stride as u64 * x as u64, 4);
+                    let c: Vec<f32> = (0..4).map(|r| (0..4).map(|k| m[4 * k + r] * q[k]).sum()).collect();
+                    ((c[0] / c[3] + 1.0) / 2.0 * w as f32, (1.0 - c[1] / c[3]) / 2.0 * h as f32)
+                }).collect();
+                let edge = |a: (f32, f32), b: (f32, f32), p: (f32, f32)| (b.0 - a.0) * (p.1 - a.1) - (b.1 - a.1) * (p.0 - a.0);
+                let area = edge(v[0], v[1], v[2]);
+                if area == 0.0 { continue }
+                let span = |c: [f32; 3], s: u32, n: u32| (c.iter().fold(f32::MAX, |a, b| a.min(*b)).max(s as f32) as usize, c.iter().fold(0f32, |a, b| a.max(*b)).min((s + n) as f32).ceil() as usize);
+                let (xs, ys) = (span([v[0].0, v[1].0, v[2].0], d.scissor.x, d.scissor.w), span([v[0].1, v[1].1, v[2].1], d.scissor.y, d.scissor.h));
+                for y in ys.0..ys.1.min(h) {
+                    for x in xs.0..xs.1.min(w) {
+                        let q = (x as f32 + 0.5, y as f32 + 0.5);
+                        if [edge(v[0], v[1], q), edge(v[1], v[2], q), edge(v[2], v[0], q)].iter().all(|x| x * area.signum() >= 0.0) { hit[y * w + x] = true }
+                    }
+                }
+            }
+            let ours = ui.pipes[ui.draws[k].pipe].own.is_some();
+            let t = per.entry(ui.draws[k].pipe).or_default();
+            (t.0, t.1) = (t.0 + 1, t.1 + hit.iter().filter(|x| **x).count());
+            for (i, _) in hit.iter().enumerate().filter(|x| *x.1) { last[i] = k; any[i] |= ours }
+        }
+        for (i, (n, px)) in &per { println!("OWN home pipeline {i}: {n} draws, {px} pixels{}", if ui.pipes[*i].own.is_some() { ", OURS" } else { "" }) }
+        let drawn: Vec<usize> = last.iter().copied().filter(|&k| k != usize::MAX).collect();
+        println!("OWN home: {} pixels drawn, {} touched by ours, {} last touched by ours", drawn.len(), any.iter().filter(|x| **x).count(), drawn.iter().filter(|&&k| ui.pipes[ui.draws[k].pipe].own.is_some()).count());
+        assert_eq!((draws(&ui), ui.draws.len()), (19, 81));
     }
 }

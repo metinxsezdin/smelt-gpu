@@ -363,7 +363,7 @@ pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Erro
              and the tile write of a computed result (ATTACH-NOTES 8.2) are not decoded"
         )));
     }
-    if let Some(r) = single_sample_program(f, &ColourState { format: "BGRA8Unorm", blend: None, write_mask: 0xf }) {
+    if let Some(r) = single_sample_program(f, &ColourState { format: "BGRA8Unorm", blend: None, write_mask: 0xf, tile_word: 0 }) {
         let b = r?.block;
         return Err(unsup(format!(
             "{} [single sample program built, constant block {b:?}: the PixelProgram has no constant-block field yet]",
@@ -484,6 +484,9 @@ pub struct ColourState<'a> {
     /// None: blending off
     pub blend: Option<Blend>,
     pub write_mask: u8,
+    /// Where the pass keeps this colour in the tile: 0 alone, 2 with RGBA16F behind it (the vendor's rule for dynamic rendering; the pass's
+    /// end-of-tile program says it).
+    pub tile_word: u8,
 }
 
 impl ColourState<'_> {
@@ -495,12 +498,40 @@ impl ColourState<'_> {
         if self.write_mask != 0xf {
             return Err(unsup(format!("colour state: write mask {:#x} not captured", self.write_mask)));
         }
+        if !matches!(self.tile_word, 0 | 2) {
+            return Err(unsup(format!("colour state: tile word {} not captured", self.tile_word)));
+        }
+        if self.tile_word != 0 && self.format != "BGRA8Unorm" {
+            return Err(unsup(format!("colour state: {} at tile word {} not captured", self.format, self.tile_word)));
+        }
         match self.blend {
             None => Ok(false),
             Some(Blend::PREMUL_OVER) => Ok(true),
             Some(b) => Err(unsup(format!("colour state: blending {b:?}: only premultiplied over is captured"))),
         }
     }
+}
+
+/// The write words whose program was captured with the colour at tile word 0 and at word 2 [learn7, blind: 26 programs with one and with two
+/// targets behind, 52 of 52 with every bit compared]: bit 18 of the write word is set at word 2 and nothing else changes, nor do the
+/// temporaries, the iterators or the 0xed entry's word 2 (52 of 52).
+pub const TILE_WORD_2: [u32; 12] = [
+    0x8012_686a, 0x8012_6c6a, 0x8013_686a, 0x8213_686a, 0x8052_60ea, 0x8053_60ea, 0xf4b2_286a, 0xf4b2_2c6a, 0xf4b3_286a, 0xf4b3_a86a, 0xf4f3_a0ea, 0xf6b3_286a,
+];
+
+/// `words`, a per-pixel program that writes tile word 0 once as its last act, for a colour at `tile_word`.
+pub fn at_tile_word(mut words: Vec<u32>, tile_word: u8) -> Result<Vec<u32>, Error> {
+    if tile_word == 0 {
+        return Ok(words);
+    }
+    let n = words.len();
+    let known = n > 2 && words[n - 1] == 0x8000_031c && TILE_WORD_2.contains(&words[n - 2]);
+    if tile_word != 2 || !known {
+        let w = words.iter().rev().nth(1).copied().unwrap_or(0);
+        return Err(unsup(format!("colour state: tile word {tile_word} with write word {w:08x} not captured")));
+    }
+    words[n - 2] |= 1 << 18;
+    Ok(words)
 }
 
 /// Refusal of a blended program that is not one of the captured shapes. The rule that would give it (output groups
@@ -1114,6 +1145,9 @@ pub fn sample_sum(f: &Func) -> Result<SampleSum, Error> {
 pub fn select_fragment_for(f: &Func, t: FragTarget, c: &ColourState) -> Result<Vec<MachineOp>, Error> {
     if c.check()? {
         return Err(no_blended_capture("a per-draw program"));
+    }
+    if c.tile_word != 0 {
+        return Err(unsup(format!("a per-draw program with the colour at tile word {} not captured", c.tile_word)));
     }
     select_fragment(f, t)
 }

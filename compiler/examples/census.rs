@@ -207,7 +207,8 @@ fn run(
         }
         _ => f,
     };
-    // CENSUS_C0 = "FORMAT;WRITEMASK;off" or "FORMAT;WRITEMASK;srcRgb,dstRgb,srcA,dstA,opRgb,opA": colour 0 of the pipeline
+    // CENSUS_C0 = "FORMAT;WRITEMASK;off" or "FORMAT;WRITEMASK;srcRgb,dstRgb,srcA,dstA,opRgb,opA", then ";TILEWORD" (0 when left out):
+    // colour 0 of the pipeline
     let c0s = std::env::var("CENSUS_C0").unwrap_or("BGRA8Unorm;15;off".into());
     let part: Vec<&str> = c0s.split(';').collect();
     let bf: Vec<u8> = part[2].split(',').filter_map(|x| x.parse().ok()).collect();
@@ -218,6 +219,7 @@ fn run(
             [src_rgb, dst_rgb, src_a, dst_a, op_rgb, op_a] => Some(isel::Blend { src_rgb, dst_rgb, src_a, dst_a, op_rgb, op_a }),
             _ => None,
         },
+        tile_word: part.get(3).map_or(0, |x| x.parse().expect("tile word")),
     };
     let res = match f.stage {
         Stage::Vertex => {

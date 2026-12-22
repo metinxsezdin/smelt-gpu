@@ -79,6 +79,14 @@ impl Programs {
         Ok(to)
     }
 
+    /// Starts further on in the arena, clear of a recorded job of ours that lies at its start and is read as a compile.
+    #[cfg(test)]
+    pub(crate) fn skip(&mut self) {
+        self.arena.pds.0 += 0x1_0000;
+        self.arena.usc.0 += 0x10_0000;
+        self.arena.entries.0 += 0x40;
+    }
+
     /// The next free 0xed entry, with these words.
     pub(crate) fn place_entry(&mut self, words: [u32; 4]) -> Result<u64, String> {
         let i = self.arena.entries.0;
