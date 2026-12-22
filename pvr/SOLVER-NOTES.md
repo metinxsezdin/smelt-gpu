@@ -129,9 +129,12 @@ learn4 is. Without this rule the drawable share is 18.4 %, with it 25.8 %.
 The compiler wrote the perspective start word for no_perspective coordinates too, next to an iterator state without W. iOS's coordinates are
 no_perspective: 24,130 of the 24,625 binds counted as drawable before round 2 were affected. No capture with a no_perspective sample existed until
 learn3. Bits 16 and 20 now follow the varying: 4 pairs of whole programs (b_none, b_k, ios_rgb, ios_a against learn3) differ in exactly these bits, and
-three no_perspective programs are reproduced word for word. Only tests call this path in platform/, so nothing wrong was ever submitted.
+three no_perspective programs are reproduced word for word. Both facts come from learn3, read after its run. No live draw path in platform/ calls
+the compiler for such a program yet, only tests; main has the defect until this branch is merged.
 
-New field (52 of 54 programs): the bias register of a biased sample = word 1 bits 10, 8, 11, 6 (weights 1, 2, 4, 8), weight 16 = bit 12 (one program).
+Candidate field, not decoded: the bias register of a biased sample = word 1 bits 10, 8, 11, 6 (weights 1, 2, 4, 8): 52 of 54 programs. One of the other
+two has register 16 and bit 12 set, for the last one the DMA list was not read. Used in tests and in learn4's predictions only; the compiler emits the
+one captured value.
 
 ### Drawable share (census run1, 135,490 binds, 302 pipeline states)
 18.2 % (start word wrong) -> 18.4 % (start word right, `s.aaaa` as h * s.a with h = 1.0: +337 binds) -> 25.8 % with 3f09654.
@@ -155,9 +158,11 @@ In 1,338 binds of the flag loads the flag has no effect: both arms are the same 
 ### learn4 (written, NOT run): compile only
 146 compute (mostly held-out rows) and 142 graphics shaders, 20 jobs, about 2:50 min. What each group decides:
 - `cb_*`: 3f09654 again, blind, at other offsets, smooth, blended (10 whole programs predicted).
-- `pc_*`, `cl_v`: may a program captured with one factor for all channels take one register per channel (10 predicted)? Then colour x sample x h and the
-  clamped s.rgba need no new encoding.
+- `pc_*`, `cl_v`: may a program captured with one factor for all channels take one register per channel (10 predicted)? Then colour x sample x h needs no
+  new encoding. The clamped s.rgba (1,381 binds) would need one factor only, 1.0, but its min / max groups in this form were captured once
+  (`f_s_cl_mul`): refused until `cl_id*` and `cl_16` agree.
 - `bl*`, `sw_*`: blended twins of the captured shapes; predicted: only the write word changes, as in capbl and capbl2 (13 predicted).
+- The `t*`, `n*` and `l*` shaders are own GLSL that follow the order of operations of iOS shapes, with own names and constants.
 - `cl_*`, `a1_*`, `pm_*`: clamped coordinates, alpha 1.0, premultiply by a flag. `t*`, `n*`, `l*`, `r*`, `k*`: the long tail, dither, luma, rounded shapes and path
   coverage, one step more per shader. `w_*`: start word against the number of components read. `w4_*`: vertex programs of the path shapes.
 A miss that differs only in the registers the vendor's DMA fills is counted as wrong and named.

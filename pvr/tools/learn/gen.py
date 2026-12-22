@@ -602,9 +602,9 @@ def frag4():
 
     # 6. the long ALU tail: colour 0 read in place, unpremultiply, colour matrix, clamp, times a sample, limit, over. One step more each time
     IP = 'layout(input_attachment_index = 0, set = 0, binding = 2) uniform subpassInput ip;\n'; IA = 'natt=3 attfmts=rgba16f,r32f trmask=6 inatt=1 inattk=0 '
-    M = U(F4(0, 'a'), F4(16, 'b'), F4(32, 'c'), F4(48, 'd'), F4(64, 'e'), F4(80, 'q')); E = '0.0001'
+    M = U(F4(0, 'a'), F4(16, 'b'), F4(32, 'c'), F4(48, 'd'), F4(64, 'e'), F4(80, 'q')); E = '0.001'
     st = ['  vec4 d = subpassLoad(ip);\n', '  vec3 n = d.rgb * u.q.x / max(d.a, %s);\n' % E, '  vec4 m = n.x * u.a + n.y * u.b + n.z * u.c + d.a * u.d + u.e;\n', '  float al = clamp(m.a, 0.0, 1.0); vec4 p = vec4(m.rgb * al, al);\n', S + '  p *= s.a;\n',
-          '  vec3 r = p.rgb / max(p.a, %s); float mx = max(max(r.x, r.y), r.z); vec3 r1 = mx > u.q.y ? r * (u.q.y / mx) : r;\n' % E, '  vec3 r2 = clamp(r, -0.75, u.q.y); p.rgb = (u.q.z > 0.0 ? r1 : r2) * p.a;\n', '  vec4 w = d * (1.0 - p.a) + p;\n']
+          '  vec3 r = p.rgb / max(p.a, %s); float mx = max(max(r.x, r.y), r.z); vec3 r1 = mx > u.q.y ? r * (u.q.y / mx) : r;\n' % E, '  vec3 r2 = clamp(r, -0.5, u.q.y); p.rgb = (u.q.z > 0.0 ? r1 : r2) * p.a;\n', '  vec4 w = d * (1.0 - p.a) + p;\n']
     ends = ['d', 'vec4(n, d.a)', 'm', 'p', 'p', 'vec4(r1, p.a)', 'p', 'w']
     for k in range(1, 8): add('t%d' % k, 'tail', ends[k], (TEXD if k > 3 else '') + IP + U2 + M, IA + (TARG + ' ' if k > 3 else '') + UARG, pre=''.join(st[:k + 1]))
     add('t8', 'tail', 'vec4(w.rgb * u.q.w, clamp(w.a, 0.0, 1.0))', TEXD + IP + U2 + M, IA + TU, pre=''.join(st)); add('t8c', 'tail', 'vec4(w.rgb * u.q.w, clamp(w.a, 0.0, 1.0))', TEXD + IP + U2 + M, IA + TU, pre=''.join(st).replace('p *= s.a', 'p *= s.a * col.a'))
@@ -619,7 +619,7 @@ def frag4():
     add('n4_bl', 'dither', 'c', TEX2D + U2 + Q, A2 + BL, pre=''.join(y)); add('n4c', 'dither', 'c * col', TEX2D + U2 + Q, A2, pre=''.join(y))
 
     # 8. luma of colour 0 through a lookup texture
-    L = '  vec4 d = subpassLoad(ip);\n  float l = dot(d.rgb, u.q.xyz);\n'; T = '  float g = texture(t, vec2(l * 0.984375 + 0.0078125, 0.5)).r;\n'
+    L = '  vec4 d = subpassLoad(ip);\n  float l = dot(d.rgb, u.q.xyz);\n'; T = '  float g = texture(t, vec2(l * 0.96875 + 0.015625, 0.5)).r;\n'
     for n, e, pre in (('l0', 'vec4(l)', L), ('l1', 'vec4(g)', L + T), ('l2', 'vec4(d.rgb + g * u.q.w, d.a)', L + T)): add(n, 'luma', e, (TEXD if 'texture' in pre else '') + IP + Q, IA + (TARG + ' ' if 'texture' in pre else '') + 'ubo=1 need16=1', pre=pre)
     for w in ('xyz', 'yzx', 'zxy'): add('l_' + w, 'luma', 'vec4(vec3(dot(col.%s, u.q.xyz)), col.a)' % w, Q, 'ubo=1 need16=1')
 
