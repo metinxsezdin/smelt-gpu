@@ -396,7 +396,8 @@ pipeline are predicted.
 data there. The rules came from the iOS grabs (both sets were looked at); the captri sets were scored afterwards and gave one more rule, the sample mask. Relocated: each pass is also built at another place; at equal
 offsets mod 2 KiB only address words change, each by its own shift; at others it reads back as the same pass.
 
-**The 39 different words, one cause:** two passes (shadow102/5 0xeb00003000, shadow104/2 0xeb00223000) start with a draw whose fragment PDS data offset is the block of an earlier pass of the same command buffer. The driver
+**The 39 different words, one cause:** two passes (shadow102/5 0xeb00003000, shadow104/2 0xeb00223000) start with a draw whose fragment PDS data offset is the last block of the pass just before it in the
+same buffer (0xda00023180, 0xda00255180). The driver
 writes no new block, so the shared block sits 0x30 lower. Ours writes the block; both name the same data.
 
 **Not scored:** 190 streams whose memory was reused (state header or PDS data is not one; for 100 of them another stream now owns the memory; 7 name a 0xed entry that is empty in the grab), 130 that hold only the driver's internal
@@ -413,5 +414,5 @@ Rules beyond sections 2, 8 and 9:
 - **Draw record word 1** = instances (9 values in iOS, up to 45).
 - **Term chunk word** = the chunk's stream heap offset / 8 (0x400 was 0xeb00002000's).
 - **Word after the first draw's viewport rectangle** = the sample mask, 1, 3, 0xf, 0xff (capmsaa1; one iOS pass has 3).
-- Vertex block word 1 0x04026e00 comes with 16 outputs and more (cap5, one iOS pass): the pipeline's.
+- Vertex block word 1 follows the outputs: 0x04027e00 up to 12, 0x04026e00 with 16, 0x04025e00 with 20 (cap5, one iOS pass). It is the pipeline's.
 - ISPA is the pipeline's within a pass, but one program pair has 0x020c0f00 in one pass and 0x022e0f00 in another: compile with the pass's attachments.
