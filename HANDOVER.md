@@ -465,7 +465,8 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 - **The hang of shadow125 did not come back** in four screen runs (shadow126-129) with library 0fcfb8b1.
 - **The frame without a copy works since `shadow131`:** Vulkan's buffer must be mapped GPU cached (0x303), as the vendor's driver maps all 32 it imports in the captures. With 0x3 every screenshot was
   black (`shadow127`, `shadow128`; libraries before 38c16f95). In `shadow131` 3 of 3 screenshots show iOS and our green mark; the copy fell from 1.1 to 0.2 ms, our draw to 1.4 ms a frame.
-  That run had `ALONE=0`; one with `ALONE=1` is still to be done, so `tools/screen.sh` keeps `DMABUF=0` as its default until then. A count of frames says nothing about the picture: always look at
+  `shadow132` did the same with Vulkan's draw left out (`ALONE=1`): 893 frames, 4 of 4 screenshots right. `tools/screen.sh` uses this path by default now. A count of frames says nothing about the
+  picture: always look at
   the screenshots. The phone must be unlocked (`shadow130` ran behind the lock screen); the scripts check it now.
 - **iOS's own UI passes come out equal to Vulkan's: `ui2`, 5 of 6 submits, every pixel** (shadow mode, 126x126, 200x440 with 2 draws, 224x112). `ui1` was empty because iOS's pixel programs keep
   colour 0 at tile word 2 (RGBA16F lies behind it) and our end-of-tile program stored word 0. Open: submit 1 of `ui2` was all zeros where the same shape was equal later; whether the equal pictures of
