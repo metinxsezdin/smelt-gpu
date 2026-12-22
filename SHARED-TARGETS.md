@@ -5,9 +5,10 @@ later draws into them, without a copy. Code: `platform/src/uishared.rs` (feature
 
 Tags: [phone] seen there, [cap] vendor captures, [src] read in source, [off] offline test, [inf] concluded, [?] not known.
 
-## Blocked: a picture sampled where another driver put it came out BLACK
-shadow127/128 [phone]: the frame sampled in Vulkan's exported buffer was black, fences signalled, no refusal. The same library with the CPU's copy (shadow129) was right. This design needs
-the same mechanism, so it is **not to be trusted until that is explained**. The two runs differ in two things: `SMELT_LATE_DMABUF=0` also makes Vulkan copy into another, ordinary buffer. So nothing shows
+## A picture sampled where another driver put it came out BLACK (solved: flags 0x303)
+**shadow131 and shadow132 [phone]: with 0x303 the frame in Vulkan's exported buffer is right, with and without Vulkan's draw; with 0x3 it was black. That fits (a) below; the other explanations are no longer needed.** What follows is how it stood before.
+
+shadow127/128 [phone]: the frame sampled in Vulkan's exported buffer was black, fences signalled, no refusal. The same library with the CPU's copy (shadow129) was right. The two runs differ in two things: `SMELT_LATE_DMABUF=0` also makes Vulkan copy into another, ordinary buffer. So nothing shows
 yet that its copy ever reached the exported memory.
 
 **Does our job sample elsewhere? Not by its words.** [off, `a_dma_buf_frame_differs_from_a_copied_one_in_its_address_alone`] 14 frames through the kept session and job, once with dma-bufs
@@ -77,9 +78,9 @@ DIFFERENT picture counts only if the textures are still the same.
 3. Smelt ends the turn; Vulkan takes the pictures back and goes on. Later readers wait here, not for a fence of ours.
 
 - The turn ends on every way out (a drop guard), with one of three words: Drawn, Untouched (nothing was submitted), Broken (hung, late, or refused at the import).
-- No turn: refused, `shared-fence`. iDroid gives none today, so no switch leads to `into`.
+- No turn: refused, `shared-fence`. `turn::into` gives it iDroid's.
 - While Vulkan is held, none of its copies ever gets ready. So every texture must be shared, or the pass is refused (waiting would be a deadlock).
-- If Vulkan drew the pass first, a LOAD pass would blend twice: refused. LOAD needs Vulkan's draws left out.
+- If Vulkan drew the pass first, a LOAD pass would blend twice: refused. LOAD needs a turn in Vulkan's stead.
 - Waiting is the CPU's on both sides. Fences between the drivers (binary semaphores give and take sync files [phone, memq1]) come later: they save time, not correctness.
 
 ## Lifetime
@@ -97,31 +98,91 @@ region keeps the record. Keeping imports between jobs, by memory number, is for 
 
 After Broken iOS's picture may be half drawn until iOS draws it again.
 
-## What iDroid must add (not edited here)
-1. **Hand the images over.** Give a shared image an `Aliases` as an exported surface's plane has (`texture.rs`: `Image::aliases`, `Backing::Shared`; `handed.rs`), with `VK_QUEUE_FAMILY_FOREIGN_EXT`. Then
-   every submission that uses it acquires it at its head and releases it at its end. The captures behind this design did so (captri's barrier to FOREIGN).
-2. **The turn.** In `offload.rs`: `set_turns(asked: fn(u64, &PassRecord) -> bool)`, asked in `PassRecording::end`, and `PassRecord::turn: Option<SharedTurn>`. In `rt_platform/render.rs`, where the ended encoder
-   calls `c.copy(r.after())`, for such a pass instead: `encode_signal_event(event, 2n - 1)`, then `encode_wait_for_event(event, 2n)` on the command buffer. Both exist in metal2vulkan and split it.
-   `SharedTurn`: `wait` = `wait_until_signaled_value(2n - 1, most)`; `done` = `set_signaled_value(2n)`; `vulkan_drew` = not `self_drawn`.
-3. **Nobody waits for ever.** If the executor does not take the pass (`try_send` fails), or 300 ms after 2n - 1, iDroid sets 2n itself. Who ends the turn must be decided once: a `wait` after that
-   answers an error, and Smelt submits nothing.
-4. **No copies for such a pass** (`set_pass_copies` must not record any).
-5. For the exported frame buffer, if (a) is the cause and 0x303 does not cure it: a release to FOREIGN instead of EXTERNAL.
+## The turn (iDroid's half, written 2026-12-22, not on the phone)
+Two patches against the working copies in `$PVRSP/hybrid/turn/` (`metal2vulkan-turn.diff`, `reims-vgpu-turn.diff`; not in iDroid's tree yet), Smelt's side in `platform/src/turn.rs`. Off unless
+`SMELT_SHARED_TURN=1` (after passes) or `=instead` (in Vulkan's stead, too) in shadow mode with `SMELT_SHARED_IMAGES=1`; off, no event is made and nothing is split. (rt has no cargo feature for it: its part does nothing until `encode_turn` is called.)
 
-With 2 in place, Smelt's side needs about 20 lines in `uilive.rs` (take the turn in `UiExec::try_pass`, call `into`, no waiting for copies) and a switch value of its own.
+**What was wrong or missing in the four points first asked for here** [src]:
+| Asked for | Found |
+|---|---|
+| 1. Every submission hands shared images over (`Aliases`) | Not needed for each. An image only Vulkan uses never has to leave its queue family; as an exported plane it would also lose its zeroing, its copies' layout and its views of other formats (`Image::surface`). Only a turn hands over: release to FOREIGN in the general layout before it, acquire after it |
+| 2. One event, 2n - 1 and 2n | **Wrong.** A host value reaches every wait at or below it and swallows every signal at or below it (`event.rs`, `submit.rs` `stage`, `ready`): the next turn's signal ends this turn's hold, and a hold ended early looks like "Vulkan is there" to Smelt. Two events for each turn, one the GPU's, one the host's |
+| 2. The queue waits | Not enough. rt lets other queues past an event wait. iDroid keeps the order of what a process's queues share by commit order alone (`RGFX_FEATURE_COMMIT_ORDER`), so a later command buffer would read the target before it is drawn. While a turn is on, rt sends no command buffer of any queue |
+| 3. 300 ms | Right, and it must not be kept by rt's completion thread, which may itself wait for Smelt (`Offload::finish`). It says when iOS goes on, not that Smelt stopped: a job still running then writes beside Vulkan. So Smelt gets no turn with less than a third left, and after one limit reached there are no more turns |
+| 4. No copies of such a pass | Not enough. Smelt waits up to 2 s for the copies of *another* pass, whose command buffer may be this one. No turn while any copy is awaited, nor while a scratch draw runs (Smelt's compiles wait for one) |
+| - | **Missing: a way back when Vulkan's draw was left out.** `set_self_drawn` is asked at each draw, the turn is given at the pass's end, and refused later still. Then the pass is in nobody's picture, and iOS may keep that picture for long (log: `HOLE`). Hence the fifth change, below |
+
+**What ends a turn**, once, under one lock: Smelt's word; Smelt letting go of the record; the limit; the command buffer's end or drop; a lost device; an executor that did not take the pass. rt holds the
+wait on the CPU (the submit thread), so the GPU never waits and no job times out for it.
+**One turn at a time**, but up to 4 in one command buffer: there the order is the commands' own. Two command buffers' turns could wait for each other through an event of the guest's.
+A present waits for the turn as everything does: at most the limit once, then never again in the process.
+
+### The fifth change: Smelt in Vulkan's stead (`SMELT_SHARED_TURN=instead`)
+The turn goes *before* the pass, and Vulkan's pass is dropped only if Smelt said Drawn in time. Vulkan always records the whole pass, so any other answer leaves its picture. In the command buffer:
+
+| Segment | Holds | Goes |
+|---|---|---|
+| hand-over | a copy of what the pass loads, the release, the signal | always |
+| taking back | waits for Smelt; the acquire | always |
+| restore | the copy back into the target | unless Smelt drew |
+| the pass | Vulkan's pass, alone | unless Smelt drew |
+| what follows | the rest | always |
+
+- rt opens the pass's segment as the pass begins (`set_aside`), with three empty ones ahead of it, and fills those only if the pass gets a turn (`encode_turn_before`, at its end). Without a turn they cost one split.
+- **One decision.** iDroid ends the turn under its lock; only that ending sets the word, before it lets the wait go. rt reads the word as it stages the pass, which it does only after that wait. A later "drawn" is told
+  that it is late, ends Smelt's submits, and changes nothing.
+- **Must run, so no turn:** a pass over several segments; another attachment kept (a store decided later counts as kept); a resolve; visibility results; layers; a render area of its own; a draw that may write memory, or an
+  indirect command buffer; copies between buffers and textures over them, or moves of heap textures, that later commands count on; a pass that failed to record; passes being timed; another encoder in between.
+- **Later encoders** need none of the pass's barriers: every segment ends in a barrier that orders all later commands, images are in their home layout between commands, and the acquire makes our writes visible.
+- **Timestamps** lie outside: the start in the segment before (one is begun for it), the end in what follows.
+- **LOAD** works here: we load what is in the target, and if we break off, Vulkan's pass gets that back first.
+- After `Broken` the turn stays until the limit, so that a job still running is over before Vulkan draws. A job that outlives the limit may still write over Vulkan's picture: nothing in Vulkan can prevent that.
+
+**In a turn the pass's buffers are read after Vulkan came**, not at the pass's end: the runtime's copies are up to date only after the commit (ui2). A turn after a pass that loads can be compared too: the copy made before the
+pass (`PassRecord::before`) is ready once the turn is taken.
+
+## What the first run and the recording say about sharing
+**shimg1 [phone]:** `SMELT_SHARED_IMAGES=1` works, screenshots right (the frame rate it was compared by is mostly without the hook, see below). No image of a new kind was made after iOS had started, and fewer than 200 in all. Its log has no `smelt-shared: passes` line: the hook turned itself off
+10 s in. With `SMELT_UI=0` and no turns the old executor (`SmeltOffload`) runs, which asks the vendor's compiler on the hook's own thread before it answers (479 ms a pass on average, against a limit of 500). The UI path and the turns'
+probe answer at once and compile elsewhere: no `hook off` in turn1, ui9, mips2, own1 or cache1.
+
+**turn1 [phone]:** Vulkan handed 20 passes over and took them back. The CPU saw every word of the 780x1740 target, held 5.8 ms on average, most of it our own look. Two turns ended `Failed`. The log has no reason; deduced: 18 passes reached the probe and none was "not taken", so two never
+came to it, which only "the executor is busy" explains (one pass waits at most). Then nothing is encoded and nothing waits. The log now names the reason of every turn that ends neither `Untouched` nor `Drawn`.
+
+**The recording** (`ui_census --shared`, feature `levels`; 17,035 passes; the hook offers those with a 4-byte colour 0, `plan` takes 11,746):
+| | Passes |
+|---|---|
+| Colour 0 shared | 4,741; the other **7,005 draw into a texture with levels** |
+| Every sampled texture shared | 2,575; of the others 5,708 lack nothing but textures with levels |
+| Both | **898 (8 %)**; 189 of them (2 %) at a target size we have words for |
+
+- **What refuses the most is in no refusal count:** iDroid asks for shared memory for colour targets and IOSurfaces alone. Images iOS uploads (icons, glyph masks: A8, R8, BGRA8, RGBA8, RGBA16F) are never asked for.
+- `memoryless` and `format` cost none of these passes: `plan` wants colour 0 stored, in formats that are shared. **`levels` does, the most of all:** iOS's blur chains, format 80 with 3 to 6 levels. Rows cannot hold levels, so they need another way of sharing.
+- **So not every source should have to be shared.** Copies recorded *before* the hand-over are ready when the turn begins, as the copy of a loaded target already is. With the unshared sources copied there, the target alone must be
+  shared: 4,741 passes instead of 898, and **3,737 instead of 189** at a target size we have words for (32 % of all we take, not 2 %). Not written: the next step.
+- **Time of a make:** the log's "us a make" is a running mean. Taken apart, single makes took 0.4 to 3.8 ms, and ten in a row 8.4 ms (line 300-310): half a frame at 60 Hz, all of it at 120 Hz. It *can* cost a frame when something opens. shimg1
+  opened no app, so whether it does was not seen. Hardware buffers kept for reuse by size and format would cure it.
 
 ## Not proven
-- Everything on the phone: `SMELT_SHARED_IMAGES=1` itself has never run there, nor sampling through a 0x303 mapping of ours (importq1 only mapped so, and not an AHardwareBuffer), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
+- On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
-- `ui1` came out empty by copies. `beside` starts only after a pass came out EQUAL by copies, so it cannot run before that is solved.
-- Whether the CPU may map a gralloc dma-buf to compare it (`look`). If not, the log says so and a DIFFERENT stays open.
+- The turn: what a hold costs without our look, and with a job of ours; that Vulkan goes on after the limit (run 3). rt's own test of the hold (`every_device_holds_all_later_commits_at_another_drivers_turn`) needs a Vulkan device
+  and was compiled, not run.
+- The fifth change on PowerVR; what a segment of its own costs for every pass into a shared target. rt's test of it (`every_device_draws_a_pass_unless_another_driver_drew_it`) was compiled, not run.
 - Scaled filtering is right in the vendor's pictures; our own job never did it on such a source.
 
 ## First runs, in this order
-1. **The black frame**: the runs of the first section. Without an answer nothing below makes sense.
-2. **Counting only, no submit of ours:** `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1`, without `SMELT_UI` and `SMELT_HYBRID_KICK`. The log must show `smelt-shared: ... extension enabled, buffer functions found`, images
-   made in rows, `smelt-shared: passes` with targets and sources, and no crash; iOS must look right. It tells which sizes are worth capturing.
-3. **First shared pass, after ui1 is solved and with iDroid's change 1** (without the hand-over a black picture would say nothing): the same with `SMELT_UI=1 SMELT_UI_SHARED=1 SMELT_UI_MAX=2`. Shadow mode: nothing of iOS's is written; two submits at most, the limits of the UI path unchanged (5 ms from
-   the kick's return, 20 ms in all). The log must show, in this order: `submit 1: EQUAL`; `submit 2: shared: ... N of M textures in place`, N at least 1; `submit 2: shared: EQUAL`. If DIFFERENT, its line says
-   whether a texture was written since. Look at the pictures in `SMELT_UI_DUMP`, too: a count says nothing. Stop at `STOP:`, any `hang`, a reboot or lost adb.
-4. **Into iOS's own image:** only after iDroid's changes 1 to 4, a `shared: EQUAL`, and **the user's yes for that run**. One CLEAR pass at 780x1740 over Vulkan's own picture, `SMELT_UI_MAX` so that one is written.
+1. **Shared images alone**: done, shimg1. (Before it the black frame: shadow131, shadow132.)
+2. **Turns without a job of ours**: done, turn1. `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI_TURN=end SMELT_UI_TURN_MAX=20 SMELT_UI_TURN_FROM=300` (library with feature `turn`; the first 300 passes that could have a
+   turn go by, for the boot's are blank). Nothing is submitted by us and nothing of iOS's is written. The log must show `turn: on, after passes, at most 300ms each`, `probe: End`, up to 20 times `pass N: After, Vulkan came after ...,
+   in time: true; ... the CPU sees X of Y words not zero`, X above 0 in some of them, and `over: Smelt(Untouched)`; no `STOP`, and in every turn run no `hook off`: after that no turn is given. iOS must look right and stay smooth.
+3. **The limit:** as 2 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=3` (3, for a turn may end `Failed` before it begins; the first that Smelt takes is the last). One pause of 0.3 s; `pass N: taken after ..., and kept for good`,
+   `over: Limit(true)`, then `turn: STOP: no more turns`, which is right here; others still open say `not taken: ...` or end `Failed("no more turns")`. The picture right, iOS goes on.
+4. **Beside, in a turn:** `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI=1 SMELT_UI_LOAD=1 SMELT_UI_TURN=beside SMELT_UI_MAX=40 SMELT_UI_EACH=4` (ui9 had 14 shapes, and each takes a submit by copies first). Each shape is compared by copies until it is equal, from then on in turns alone.
+   `submit N: turn: pass ... beside, K textures in place`, then `submit N: turn: EQUAL`. Our target, their sources; nothing of iOS's is written. Only passes with every source shared and a known size get here (2 % in the recording): the
+   summary's `shared-copy`, `shared-target-size` and `turn-load` say how many did not. **Without a line `submit N: turn:` the run says nothing**, neither good nor bad.
+5. **Turns before the passes, without a job:** as 2 with `SMELT_SHARED_TURN=instead`. `pass N: Instead, ...`, the sums say `0 passes left out`. Vulkan draws every pass behind its turn, so a wrong picture here is iDroid's half alone.
+   X may be 0: the CPU looks before the pass. Compare the frame rate with run 2: every pass into a shared target gets a segment of its own.
+6. **Into iOS's own image, over Vulkan's picture:** `SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`, only after 2 to 5 and with **the user's yes for that run**. CLEAR passes; a shape is drawn there only once it came out equal, at that size and not of one colour, in a turn of the same
+   process. A turn refused before our submit leaves Vulkan's picture; one that breaks off after it may leave a mixture until iOS draws again.
+7. **In Vulkan's stead:** `SMELT_SHARED_TURN=instead SMELT_UI_TURN=into`, with **a yes of its own**. `DRAWN into iOS's image, Instead`, and `N passes left out of Vulkan's work`. If it breaks off, Vulkan draws the pass.

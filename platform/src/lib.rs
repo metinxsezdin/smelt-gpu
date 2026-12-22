@@ -41,6 +41,8 @@ pub mod uilive;
 pub mod uiqueue;
 #[cfg(feature = "ui")]
 pub mod uishared;
+#[cfg(feature = "ui")]
+pub mod turn;
 pub mod iosgpu;
 pub mod manydraws;
 pub mod vcown;
