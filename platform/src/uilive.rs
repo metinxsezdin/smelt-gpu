@@ -1333,7 +1333,8 @@ pub fn install() {
         let dir = Path::new(&dir);
         let mut base = IosBase::load_pm4(dir)?;
         base.size = TARGET;
-        let kicker = ReplayKicker::for_pm4(dir, &base)?;
+        let mut kicker = ReplayKicker::for_pm4(dir, &base)?;
+        Arc::get_mut(&mut kicker.exec).ok_or("the executor has another owner")?.beside_vulkan();
         Ok((base, kicker, Reload::read(dir)))
     })();
     let (base, kicker, reload) = match made {
