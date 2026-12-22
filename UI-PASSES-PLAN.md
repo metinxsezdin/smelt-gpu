@@ -12,6 +12,12 @@ Rule: metal2vulkan `lower/push.rs` `tail_layout`. displayPresent [V]: +0, +8 buf
   static `VertexBufferStride`, `StencilBit`. `ArgumentTableAddress`: a 16-aligned block with the spilled fields (past 248 bytes in the vertex stage, 256 in the fragment [C]).
 - From the encoder or pass: `AlphaTestReference`, `ViewportCount`, `RenderTargetArrayLength`, `DepthRangeFold`, stride per bind. Everything else: a named refusal.
 
+**State 2026-12-22 06:10.** Step 1 done (both bugs were real, `5459756`). Step 3 written and tested offline (`platform/src/pushbind.rs`): the push blocks of all 16 recorded
+scratch draws come out word for word (296 words predicted, 41 kept from the scratch draw). Limit: those draws bind one buffer and one sampler to every slot, so
+swapped slots would not show. Step 2 is three diffs in `$PVRSP/hybrid/pushbind/`, not applied yet (they go in after the shared-pictures diffs). Not wired: `vcown::scratch_texture` must
+take several images and every sampler element; `RecPipeline.push` through `bridge::push()` to `IosDrawPlan`; then `pushbind::locate` + `write` in `IosExec::kick` in place of
+`bind_present_vertices`. "nil = 0" below is wrong for buffers: an unbound slot is refused.
+
 ## Steps
 1. Two bugs to fix: `ProgKey` (`hybrid.rs`) and `PhoneDraw` leave out blending, write masks and the vertex layout, so the cache can return a wrong program;
    `IosExec::layout` drops ISPA bit 25 and rebuilds it from c0's blend alone.
