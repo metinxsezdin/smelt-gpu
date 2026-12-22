@@ -383,7 +383,8 @@ impl Desc {
 
     /// As [`Desc::new`] for a linear target whose rows are `row` pixels long (an AHardwareBuffer's stride). What follows the row and not
     /// the width: 3D +0x10c, the stride in the image states that name the target, and the size of its memory; everything else, the
-    /// viewport and tile counts included, follows the width [meas capshare1 at_bgra8_*: rows of 128, 320, 800 for 100, 300, 780].
+    /// viewport and tile counts included, follows the width [meas capshare1 at_bgra8_*: rows of 128, 320, 800 for 100, 300, 780;
+    /// capshare2 at_rgba8_*, at_rgba16f_*, and ap3_* with iOS's 3 attachments].
     pub fn with_rows(target: Target, row: u32) -> Desc {
         Desc { layout: Layout::vendor_rows(&target, row), row: Some(row), ..Desc::new(target) }
     }
@@ -464,7 +465,8 @@ impl Desc {
         if self.target.format == Format::Rgba16f {
             let lin = self.target.linear();
             let rule = crate::passes::rgba16f_target(w, h, lin);
-            if let (Err(e), false) = (rule, lin && self.force) {
+            let rows = lin && self.row_pixels() > w && crate::passes::RGBA16F_SIZES_ROWS.contains(&(w, h));
+            if let (Err(e), false) = (rule, rows || lin && self.force) {
                 // kept wording: "not in passes::RGBA16F_SIZES" (tests/rgba16f_sizes.rs); the rule is now a size range
                 return Err(Error::Unmeasured(format!("RGBA16F {w}x{h} {:?}: not in passes::RGBA16F_SIZES rule ({e:?})", self.target.tiling)));
             }
@@ -487,8 +489,9 @@ impl Desc {
             if !self.target.linear() || r < w || r > 4096 {
                 return Err(Error::Unmeasured(format!("rows of {r} pixels for a {w}x{h} {:?} target", self.target.tiling)));
             }
-            if self.target.format != Format::Bgra8 && !self.force {
-                return Err(Error::Unmeasured(format!("{:?} target with rows longer than its width ({r} for {w}): only BGRA8 captured at 3 sizes (capshare1)", self.target.format)));
+            // 3 row lengths each: BGRA8 128, 320, 800 (capshare1), RGBA8 128, 224, 320 and RGBA16F 112, 304, 784 (capshare2).
+            if !matches!(self.target.format, Format::Bgra8 | Format::Rgba8 | Format::Rgba16f) && !self.force {
+                return Err(Error::Unmeasured(format!("{:?} target with rows longer than its width ({r} for {w}): no capture", self.target.format)));
             }
         }
         if self.target.format.target10().is_some() && ((w, h) != (32, 32) || !self.target.fbc()) {

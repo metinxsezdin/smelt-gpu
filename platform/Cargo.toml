@@ -29,6 +29,8 @@ default = ["api"]
 api = ["dep:reims-vgpu"]
 # Smelt as the Vulkan platform's offload executor (src/hybrid.rs; hybrid-lib/ builds gpu-host's library with it).
 hybrid = ["reims-vgpu-vulkan/smelt-hybrid"]
+# iOS's own UI passes on Smelt in shadow mode (src/uilive.rs, SMELT_UI=1). Needs the iDroid changes of $PVRSP/hybrid/ui in the tree above.
+ui = ["hybrid"]
 
 [dev-dependencies]
 # The test guest's wire messages (tests/guest_rings.rs).

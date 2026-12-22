@@ -190,16 +190,13 @@ impl<'a> Reach<'a> {
             self.mark(a, n, format!("{why} -> USC to end word"));
         }
     }
+    /// Bytes to a program's end word. Without one in its buffer: the first 2 KiB, as gfxreach takes it (`manydraws` refuses those).
     fn usc_len(&self, a: u64) -> u64 {
-        let ws = w(self.s, a, 512).unwrap_or_default();
-        let mut n = 0;
-        for (i, &x) in ws.iter().enumerate() {
-            n += 4;
-            if x == USC_END || (USC_LAST.contains(&x) && (i + 1 == ws.len() || ws[i + 1] == 0)) {
-                break;
-            }
-        }
-        n
+        // The longest program seen is a glass background's, over 2 KiB.
+        let ws = w(self.s, a, 0x4000).unwrap_or_default();
+        let end = |i: usize| ws[i] == USC_END || (USC_LAST.contains(&ws[i]) && (i + 1 == ws.len() || ws[i + 1] == 0));
+        let gap = ws.windows(8).position(|w| *w == [0; 8]).unwrap_or(ws.len());
+        4 * (0..gap).find(|&i| end(i)).map_or(ws.len().min(512), |i| i + 1) as u64
     }
     /// `ptr`: the word that holds the descriptor's address >> 4.
     fn usc_desc(&mut self, a: u64, ptr: u64, why: &str) {
@@ -429,7 +426,28 @@ pub struct VendorFound {
     pub vertex: (u64, Vec<u32>),
     pub fragment: (u64, Vec<u32>),
     pub tex_state_va: Option<u64>,
+    /// [`find_programs`] only: the process's three sampler arrays, from element 0 ([`SAMPLER_ARRAYS`]).
+    pub samplers: Vec<Buf>,
+    /// [`find_programs`] only: the tile word its own pass keeps colour 0 in ([`colour0`]); None where the dump lacks that program.
+    pub colour0: Option<u32>,
 }
+
+/// The tile word a pass keeps an 8-bit colour 0 in, read out of its end-of-tile program: the first store group's word B (`passes::eot_program_t`:
+/// format code 0x0080 with the word's bits 0, 1 and 2 at 22, 20 and 27). The pixel programs compiled for the pass write there.
+///
+/// It follows the attachments: alone word 0; with RGBA16F behind it (and R32F) word 2, RGBA16F at 0 and 1, R32F at 3. All 25 scratch
+/// passes of the grabs say so (5 and 20), and the last write of each pixel program goes there. (captri's passes of the same formats keep colour 0 at 0.)
+pub fn colour0(w: &[u32]) -> Option<u32> {
+    let g = w.strip_prefix(&[0x0000_025c, 0x8380_0000]).unwrap_or(w).get(..6)?;
+    let b = g[2] >> 16;
+    let ok = g[0] & 0xffff == 0x019c && g[2] & 0xffff == 0x019c && b & !0x0850 == 0x0080 && g[5] == 0x8001_0400;
+    ok.then_some(b >> 6 & 1 | (b >> 4 & 1) << 1 | (b >> 11 & 1) << 2)
+}
+
+/// metal2vulkan's sampler arrays in GPU memory: plain, comparison, integer; 0x10 bytes an element ([`scratch_texture`]).
+pub const SAMPLER_ARRAYS: [u64; 3] = [0xf0_4081_0000, 0xf0_4083_0000, 0xf0_4085_0000];
+/// The elements a handle or a shader's own sampler can name.
+pub const SAMPLER_ELEMENTS: usize = 4000;
 
 fn rd(s: &Snapshot, a: u64, n: usize) -> Result<Vec<u32>, String> {
     s.find(a, n).map(|(i, at)| s.bufs[i].words[at..at + n].to_vec()).ok_or_else(|| format!("{n} words at {a:#x} not mapped"))
@@ -522,6 +540,21 @@ fn scratch_texture(v: &Snapshot, f: &VendorFound) -> Result<Option<(u64, Vec<Buf
 
 /// The vendor side: the draw of the vendor job in `v` (its GPU memory after the job ran).
 pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
+    find_draw(v, true)
+}
+
+/// As [`find`] for `manydraws`, which takes the programs and nothing the scratch draw bound: its textures are not looked at (their
+/// number and whether the dump holds their elements do not matter), and the sampler arrays come along where the dump has them.
+pub fn find_programs(v: &Snapshot) -> Result<VendorFound, String> {
+    let mut f = find_draw(v, false)?;
+    f.samplers = SAMPLER_ARRAYS.iter().filter_map(|&va| Some(Buf { va, flags: buf_at(v, va)?.flags, words: rd(v, va, 4 * SAMPLER_ELEMENTS).ok()? })).collect();
+    // 3D +0x54: the end-of-tile PDS data, whose first word starts the program.
+    f.colour0 = v.parts.get("3D").and_then(|d| d.get(0x54 / 4)).and_then(|&d| rd(v, PDS + d as u64, 1).ok())
+        .and_then(|d| rd(v, USC + ((d[0] as u64) << 2), 8).ok()).and_then(|w| colour0(&w));
+    Ok(f)
+}
+
+fn find_draw(v: &Snapshot, textures: bool) -> Result<VendorFound, String> {
     let stream = stream_of(v)?;
     if stream == STREAM {
         return find_at_stream(v);
@@ -534,7 +567,7 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     let mut f = find_at_stream(&v)?;
     // `find_at_stream`'s texture address comes from a scan for the vcomp layout: not used here.
     f.tex_state_va = None;
-    if let Some((va, pages)) = scratch_texture(&v, &f)? {
+    if let Some((va, pages)) = if textures { scratch_texture(&v, &f)? } else { None } {
         f.tex_state_va = Some(va);
         for page in pages {
             if !f.pages.iter().any(|p| p.va == page.va) {
@@ -742,6 +775,8 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
         vertex: pick("VDM w20-26 vertex")?,
         fragment: pick("0xed entry word 0 (per-pixel)")?,
         tex_state_va,
+        samplers: Vec::new(),
+        colour0: None,
     })
 }
 
@@ -1352,7 +1387,13 @@ mod tests {
             match place(&base.snap, base.ispa_slots[0], base.places.bg_data, &f) {
                 Ok(pl) => {
                     for (r, words) in f.draw.iter().filter(|(r, _)| r.start >> 32 != 0xeb) { // stream w4 is moved
-                        assert_eq!(rd(&pl.snap, r.start & !3, words.len()).as_ref(), Ok(words), "{j}: {}", r.why);
+                        // Page by page: a long program lies in several pages of the vendor's.
+                        let (mut at, mut rest) = (r.start & !3, &words[..]);
+                        while !rest.is_empty() {
+                            let (part, more) = rest.split_at(rest.len().min(((0x1000 - at % 0x1000) / 4) as usize));
+                            assert_eq!(rd(&pl.snap, at, part.len()).as_deref(), Ok(part), "{j}: {}", r.why);
+                            (at, rest) = (at + 4 * part.len() as u64, more);
+                        }
                     }
                     let pages = pl.log.iter().filter(|l| l.contains("page from the vendor")).count();
                     println!("PLACE {j}: ok, {} words logged, {pages} page(s) mapped", pl.log.len());

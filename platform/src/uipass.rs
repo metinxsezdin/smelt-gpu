@@ -1,0 +1,1444 @@
+//! One of iOS's own UI passes as a job of ours: a plain description of the pass ([`Ui`]) to the finished memory of the job ([`build`]),
+//! and the check every job must pass before it is submitted ([`check`]).
+//!
+//! The job is pm4's (the only iOS-layout job that ran, `iosgpu::IosBase`) with the pass's own draws: `manydraws::Programs` gives the
+//! vendor's programs, `pushbind` each draw's push block, `smelt_cmd::multi` the stream, `passes::ios_pass_atts` the pass's words.
+//! Everything the pass reads is copied into memory of the job, so the job is one `Snapshot` and nothing else.
+//!
+//! - **Target.** Always the linear 780x1740 one that ran. A smaller pass draws into its corner: its viewport and scissor are its own.
+//! - **Attachments.** Always a pass of 4 tile words, as pm4's. Which of them is colour 0 the pipelines say ([`Pipe::colour0`]): the vendor keeps
+//!   it at word 2 where RGBA16F lies behind it, at 0 where it is alone. The end-of-tile program stores that word. (The first run, ui1, stored
+//!   word 0 of a pass whose programs wrote word 2: a picture of zeros.)
+//! - **Load.** The earlier contents go into the target before the submit, and the background program becomes the vendor's reload program of
+//!   that layout ([`Reload`]; capshare1 `p3_ld_780x1740`: every word as we build it).
+//!
+//! No iDroid type here: `uilive` translates the record.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use smelt_cmd::draws::Rect;
+use smelt_cmd::multi::{self, Index, Place, Src, Topology, Viewport};
+use smelt_cmd::passes::{self, IosLoad, LoadOp};
+use smelt_cmd::snap::{Buf, Snapshot};
+use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
+
+use crate::iosgpu::{assemble_on, IosBase};
+use crate::manydraws::{self, Arena, Compiled, Programs};
+use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS};
+use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
+use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
+
+/// The target every pass is drawn into.
+pub const TARGET: (u32, u32) = (780, 1740);
+/// `MTLPixelFormatBGRA8Unorm`: colour attachment 0 of every UI pass in the recording, and the only target the kicker's words are for.
+pub const BGRA8: u64 = 80;
+
+const GEN: u64 = 0x80_0000_0000;
+const PDS: u64 = 0xda_0000_0000;
+const USC: u64 = 0xe0_0000_0000;
+const IND: u64 = 0xed_0000_0000;
+const STREAM: u64 = 0xeb_0000_2000;
+const MASK40: u64 = 0xff_ffff_ffff;
+/// The images' array (metal2vulkan set 1, binding 0): 0x20 bytes an element. Ours are 2 to 127, in its first page: 0 and 1 are pm4's own
+/// entries, of its partial render.
+const IMAGES: u64 = 0xf0_4001_0000;
+const IMAGE_FIRST: usize = 2;
+const IMAGES_MOST: usize = 0x80 - IMAGE_FIRST;
+/// Ours in the sampler arrays are 1 to 255, in their first page; a shader's own samplers lie near element 4000.
+const SAMPLERS_MOST: usize = 0xff;
+
+/// Memory of the job, clear of pm4's buffers, the target, the GPU-only buffers (`check` holds that) and the imports' window.
+const CONSTS_VA: u64 = 0x80_1000_0000;
+const CONSTS_END: u64 = 0x80_1100_0000;
+const DATA_VA: u64 = 0x80_1100_0000;
+const DATA_END: u64 = 0x80_4000_0000;
+/// PDS data goes behind the base pass's own, in the same buffer.
+const PDS_DATA: (u64, u64) = (0xda_0002_1000, 0xda_0004_0000);
+/// Programs: PDS and USC code in buffers of their own, 0xed entries the base leaves zero, below 0x1a9: iOS's own passes name entries up to
+/// 0x1a8, and how wide the state word's index is was not measured.
+pub const ARENA: Arena = Arena { pds: (0xda_0010_0000, 0xda_0012_0000), usc: (0xe0_0040_0000, 0xe0_0060_0000), entries: (0x100, 0x1a9) };
+const FLAGS: u64 = 0x333;
+/// The most bytes in one buffer (`render` takes no larger one).
+const PART: u64 = 0x10_0000;
+/// The most bytes a pass may read.
+pub const DATA_MOST: u64 = 0x600_0000;
+
+/// A pipeline as a session keeps it.
+#[derive(Clone, Debug)]
+pub struct Pipe {
+    /// metal2vulkan's description of its push block.
+    pub push: Push,
+    pub compiled: Compiled,
+    /// The driver's constants its programs load (`manydraws::needs`): address, words.
+    needs: Vec<(u64, Vec<u32>)>,
+    /// The process's sampler arrays when it was compiled.
+    samplers: Vec<Buf>,
+    /// The tile word its pixel program has colour 0 in (`vcown::colour0`); None: not in the compile's dump.
+    pub colour0: Option<u32>,
+}
+
+/// Compiles kept for a session: their programs placed once.
+pub struct Pipes {
+    programs: Programs,
+}
+
+impl Default for Pipes {
+    fn default() -> Self {
+        Pipes { programs: Programs::new(ARENA) }
+    }
+}
+
+impl Pipes {
+    /// The pipeline of a scratch draw (`vcown::find_programs`) described by `push`.
+    pub fn add(&mut self, f: &VendorFound, push: Push) -> Result<Pipe, String> {
+        let compiled = self.programs.add(f)?;
+        // The description is of this very program: each stage loads the bytes it names.
+        let p = &compiled.pipeline;
+        let first = |d: &[multi::Dma]| d.iter().find_map(|d| match d.src { Src::Push(o) => Some((o as u64, d.words)), _ => None });
+        pushbind::locate(&push, first(&p.shared_dma), first(&p.frag_dma)).map_err(|e| e.to_string())?;
+        let needs = manydraws::needs(p).into_iter().map(|(a, bytes)| {
+            let b = f.bufs.iter().find(|b| b.va <= a && a + bytes as u64 <= b.va + 4 * b.words.len() as u64)
+                .ok_or_else(|| format!("refused: the driver's constants at {a:#x} are not in the compile"))?;
+            let at = ((a - b.va) / 4) as usize;
+            Ok((a, b.words[at..at + bytes as usize / 4].to_vec()))
+        }).collect::<Result<_, String>>()?;
+        if p.fetch.bindings.len() != push.bindings.len() {
+            return Err(format!("refused: the vertex program fetches {} buffers, the pipeline describes {}", p.fetch.bindings.len(), push.bindings.len()));
+        }
+        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0 })
+    }
+}
+
+/// A texture the pass samples: level 0, rows without gaps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Texture {
+    /// `MTLPixelFormat`.
+    pub format: u32,
+    /// Red, green, blue, alpha: `MTLTextureSwizzle` (0 zero, 1 one, 2 red .. 5 alpha).
+    pub swizzle: [u32; 4],
+    pub width: u32,
+    pub height: u32,
+    /// metal2vulkan's word of it.
+    pub word: u32,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// A sampler state: its entries as the process has them now in its three arrays ([`SAMPLER_ARRAYS`]), and metal2vulkan's word of it.
+/// Not the arrays of a compile: those are as old as the compile, and a sampler made since is not in them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sampler {
+    pub entries: [[u32; 4]; 3],
+    pub word: u32,
+}
+
+/// What an element of the arrays holds until a sampler is made there (all dumps).
+pub const NO_SAMPLER: [u32; 2] = [0xfe00_0fff, 0x0012_401f];
+
+/// A bound buffer: which one, and the bind offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bind {
+    pub buffer: usize,
+    pub offset: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Draw {
+    pub pipe: usize,
+    pub buffers: BTreeMap<(Stage, u32), Bind>,
+    pub textures: BTreeMap<(Stage, u32), usize>,
+    pub samplers: BTreeMap<(Stage, u32), usize>,
+    pub topology: Topology,
+    /// Buffer and byte offset of the first index, and its bits.
+    pub index: Option<(Bind, u32)>,
+    pub count: u32,
+    pub instances: u32,
+    /// First vertex (without indices).
+    pub first: u32,
+    pub base_vertex: i32,
+    pub scissor: Rect,
+    /// The viewport's size; its origin is 0, 0.
+    pub viewport: (u32, u32),
+}
+
+/// The programs a loading pass needs beside pm4's: vendor code, taken at run time from a file next to pm4's (never in git).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reload(pub [u32; 19]);
+
+impl Reload {
+    /// `reload3.bin`: 76 bytes.
+    pub fn read(dir: &std::path::Path) -> Option<Reload> {
+        let b = std::fs::read(dir.join("reload3.bin")).ok()?;
+        let w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        // One program, whole: its end word is the last.
+        (b.len() == 76 && w.iter().position(|&x| x == 0x8000_031c) == Some(18)).then(|| Reload(w.try_into().unwrap()))
+    }
+}
+
+/// A pass, everything it reads included.
+#[derive(Clone, Debug)]
+pub struct Ui {
+    pub width: u32,
+    pub height: u32,
+    /// Colour attachment 0: `MTLPixelFormat`.
+    pub format: u64,
+    /// It is loaded: the target holds its earlier contents before the submit.
+    pub load: bool,
+    /// Its earlier contents are nobody's (load action dontCare): the pass is cleared to [`UNDRAWN`], so what no draw touched shows.
+    pub undefined: bool,
+    pub pipes: Vec<Pipe>,
+    pub draws: Vec<Draw>,
+    pub buffers: Vec<Arc<Vec<u8>>>,
+    pub textures: Vec<Texture>,
+    pub samplers: Vec<Sampler>,
+}
+
+/// A job as built, before the target's words are patched in (`ReplayKicker::finish`).
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub snap: Snapshot,
+    /// What the stream must read back as.
+    pub pass: multi::Pass,
+    pub built: multi::Built,
+    /// The buffers that are not pm4's: (address, bytes).
+    pub ours: Vec<(u64, u64)>,
+    /// The pass's own words as they must stay: background data, its fixed programs, the clear values.
+    pub fixed: Vec<(u64, Vec<u32>)>,
+    /// The tile word of colour 0 in this pass.
+    pub colour0: u32,
+    /// Each of `Ui::buffers`' and `Ui::textures`' address.
+    pub buffers: Vec<u64>,
+    pub textures: Vec<u64>,
+}
+
+/// A picture that lies in memory of its own beside the job (`uishared`): its GPU address, its memory's bytes, texels a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub va: u64,
+    pub size: u64,
+    pub row: u32,
+}
+
+/// What of a pass is not the job's own memory (`uishared`). Nothing, by default.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outside {
+    /// The target is as large as the pass, and not the corner of [`TARGET`].
+    pub own_size: bool,
+    /// By index into [`Ui::textures`]; their `bytes` are not looked at.
+    pub textures: BTreeMap<usize, Span>,
+}
+
+impl Outside {
+    fn target(&self, ui: &Ui) -> (u32, u32) {
+        if self.own_size { (ui.width, ui.height) } else { TARGET }
+    }
+    /// The memories, each once: two textures may be one.
+    fn spans(&self) -> Vec<(u64, u64)> {
+        let mut v: Vec<_> = self.textures.values().map(|s| (s.va, s.size)).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
+/// Memory of ours: whole pages at the next free address, in buffers of at most [`PART`].
+struct Memory {
+    at: u64,
+    bufs: Vec<Buf>,
+}
+
+impl Memory {
+    /// `bytes`, then at least a page of zeros: a load the vendor's compiler widened past the end stays in the job.
+    fn put(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        let len = (bytes.len() as u64).next_multiple_of(0x1000) + 0x1000;
+        if self.at + len > DATA_END || self.at + len - DATA_VA > DATA_MOST {
+            return Err(format!("refused: ui-size: the pass reads more than {DATA_MOST:#x} bytes"));
+        }
+        let va = self.at;
+        for part in (0..len).step_by(PART as usize) {
+            let n = (len - part).min(PART) as usize;
+            let from = bytes.get(part as usize..).unwrap_or_default();
+            let mut words: Vec<u32> = from[..from.len().min(n)].chunks(4).map(|c| {
+                let mut w = [0; 4];
+                w[..c.len()].copy_from_slice(c);
+                u32::from_le_bytes(w)
+            }).collect();
+            words.resize(n / 4, 0);
+            self.bufs.push(Buf { va: va + part, flags: FLAGS, words });
+        }
+        self.at += len;
+        Ok(va)
+    }
+}
+
+fn swizzle(s: [u32; 4]) -> Result<String, String> {
+    s.iter().map(|&c| "01rgba".chars().nth(c as usize).ok_or_else(|| format!("refused: ui-texture: swizzle {s:?}"))).collect()
+}
+
+/// The image entry of `t` at `va`, rows without gaps, or of the picture `outside`.
+///
+/// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle).
+fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
+    if ![1, 10, 55, 70, 80, 115].contains(&t.format) {
+        return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
+    }
+    let (f, s) = mtlstate::texture_from_metal(t.format, &swizzle(t.swizzle)?).map_err(|e| format!("refused: ui-texture: {e}"))?;
+    let bpp = f.bpp().ok_or("refused: ui-texture-format: compressed")?;
+    if let Some(o) = outside {
+        return texstate::guest_linear_image(va, o.size, 0, t.width, t.height, f, &s, o.row * bpp, 1).map_err(|e| format!("refused: ui-texture: {e}"));
+    }
+    let row = t.width * bpp;
+    let need = row as u64 * t.height as u64;
+    if t.bytes.len() as u64 != need {
+        return Err(format!("refused: ui-texture: {} bytes of a {}x{} texture of format {}", t.bytes.len(), t.width, t.height, t.format));
+    }
+    texstate::guest_linear_image(va, need.next_multiple_of(0x1000), 0, t.width, t.height, f, &s, row, 1).map_err(|e| format!("refused: ui-texture: {e}"))
+}
+
+/// Writes `words` at `va` in `s`.
+fn put(s: &mut Snapshot, va: u64, words: &[u32], what: &str) -> Result<(), String> {
+    let (i, at) = s.find(va, words.len()).ok_or_else(|| format!("refused: ui-memory: {what}: {} words at {va:#x} not in the job", words.len()))?;
+    s.bufs[i].words[at..at + words.len()].copy_from_slice(words);
+    Ok(())
+}
+
+/// The highest vertex index a draw names, read from its index buffer (restart indices left out).
+fn last_vertex(d: &Draw, buffers: &[Arc<Vec<u8>>]) -> Result<u64, String> {
+    let Some((b, bits)) = d.index else { return Ok(d.first as u64 + d.count as u64 - 1) };
+    let n = bits as usize / 8;
+    let end = b.offset as usize + d.count as usize * n;
+    let ix = buffers[b.buffer].get(b.offset as usize..end)
+        .ok_or_else(|| format!("refused: ui-index: indices to byte {end} of a buffer of {}", buffers[b.buffer].len()))?;
+    let strip = d.topology == Topology::Strip;
+    let of = |c: &[u8]| c.iter().rev().fold(0u64, |x, &b| x << 8 | b as u64);
+    let most = ix.chunks_exact(n).map(of).filter(|&i| !(strip && i == (1u64 << bits) - 1)).max().unwrap_or(0);
+    u64::try_from(most as i64 + d.base_vertex as i64).map_err(|_| "refused: ui-index: a negative vertex".into())
+}
+
+/// `ui` as a job on `base` (pm4). Errors start with "refused: " and a class.
+pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) -> Result<Job, String> {
+    build_beside(base, pipes, ui, reload, &Outside::default())
+}
+
+/// [`build`] with some of the pass's pictures in memory of their own.
+pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Job, String> {
+    let target = outside.target(ui);
+    if ui.width == 0 || ui.height == 0 || ui.width > TARGET.0 || ui.height > TARGET.1 {
+        return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, TARGET.0, TARGET.1));
+    }
+    if ui.format != BGRA8 {
+        return Err(format!("refused: ui-target-format: MTLPixelFormat {}", ui.format));
+    }
+    if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
+        return Err(format!("refused: ui-size: {} textures, {} samplers", ui.textures.len(), ui.samplers.len()));
+    }
+    let mut mem = Memory { at: DATA_VA, bufs: Vec::new() };
+    let buffers = ui.buffers.iter().map(|b| mem.put(b)).collect::<Result<Vec<_>, _>>()?;
+    let mut images = Vec::new();
+    let mut textures = Vec::new();
+    for (i, t) in ui.textures.iter().enumerate() {
+        let out = outside.textures.get(&i);
+        let va = match out {
+            Some(o) => o.va,
+            None => {
+                // The entry first: a refused format costs no copy.
+                image(t, DATA_VA, None)?;
+                mem.put(&t.bytes)?
+            }
+        };
+        images.extend(image(t, va, out)?);
+        textures.push(va);
+    }
+
+    // Sampler elements: the pass's own from 1 on; a shader's own where the compile has it.
+    let mut elements: [BTreeMap<u32, [u32; 4]>; 3] = Default::default();
+    let entry = |p: &Pipe, array: usize, element: u32| -> Result<[u32; 4], String> {
+        let b = p.samplers.iter().find(|b| b.va == SAMPLER_ARRAYS[array]).ok_or("refused: ui-sampler: the compile has no sampler arrays")?;
+        let e: [u32; 4] = b.words.get(4 * element as usize..4 * element as usize + 4).and_then(|w| w.try_into().ok())
+            .ok_or_else(|| format!("refused: ui-sampler: element {element}"))?;
+        Ok(e)
+    };
+    let mut add = |array: usize, element: u32, e: [u32; 4]| match elements[array].insert(element, e) {
+        Some(old) if old != e => Err(format!("refused: ui-sampler: element {element} is two samplers ({old:08x?}, {e:08x?})")),
+        _ => Ok(()),
+    };
+
+    // The pipelines, each once: the stream names no pipeline, so two equal ones are one.
+    let mut unique: Vec<&multi::Pipeline> = Vec::new();
+    let which: Vec<usize> = ui.pipes.iter().map(|p| {
+        let p = &p.compiled.pipeline;
+        unique.iter().position(|q| *q == p).unwrap_or_else(|| {
+            unique.push(p);
+            unique.len() - 1
+        })
+    }).collect();
+
+    // The limits of the other iOS passes (no repeated full-screen count there either).
+    let triangles: u64 = ui.draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum();
+    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles, target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
+    if ui.draws.is_empty() {
+        return Err("refused: ui-empty: no draw".into());
+    }
+
+    let mut draws = Vec::new();
+    let mut zero_pages: Vec<u64> = Vec::new();
+    let mut used = vec![false; ui.pipes.len()];
+    for (k, d) in ui.draws.iter().enumerate() {
+        let no = |e: String| format!("{e} (draw {k})");
+        let p = ui.pipes.get(d.pipe).ok_or_else(|| no("refused: ui-pipeline: no such pipeline".into()))?;
+        let buffer = |b: Bind| -> Result<pushbind::Buffer, String> {
+            let length = ui.buffers.get(b.buffer).ok_or_else(|| no("refused: ui-buffer: no such buffer".into()))?.len() as u64;
+            Ok(pushbind::Buffer { address: buffers[b.buffer] + b.offset, offset: b.offset, length })
+        };
+        let mut bound = Bound::default();
+        for (&at, &b) in &d.buffers {
+            bound.buffers.insert(at, buffer(b)?);
+        }
+        for (&at, &t) in &d.textures {
+            let word = ui.textures.get(t).ok_or_else(|| no("refused: ui-texture: no such texture".into()))?.word;
+            bound.textures.insert(at, Handle { element: (t + IMAGE_FIRST) as u32, word });
+        }
+        for (&at, &s) in &d.samplers {
+            let s0 = ui.samplers.get(s).ok_or_else(|| no("refused: ui-sampler: no such sampler".into()))?;
+            bound.samplers.insert(at, Handle { element: s as u32 + 1, word: s0.word });
+        }
+        let block = pushbind::write(&p.push, &bound, &p.compiled.push).map_err(|e| no(format!("refused: {e}")))?;
+        for f in &p.push.fields {
+            let at = f.offset as usize / 4;
+            match f.kind {
+                Kind::Sampler { slot } => {
+                    let s = d.samplers[&(f.stage, slot)];
+                    if ui.samplers[s].entries[0][..2] == NO_SAMPLER {
+                        return Err(no("refused: ui-sampler: the process has no sampler at its element".into()));
+                    }
+                    for (a, e) in ui.samplers[s].entries.iter().enumerate() {
+                        add(a, s as u32 + 1, *e).map_err(no)?;
+                    }
+                }
+                Kind::ConstexprSampler => {
+                    for a in 0..3 {
+                        add(a, block.words[at], entry(p, a, block.words[at])?).map_err(no)?;
+                    }
+                }
+                Kind::ZeroAddress => zero_pages.push((block.words[at] as u64 | (block.words[at + 1] as u64) << 32) & !0xfff),
+                _ => {}
+            }
+        }
+        used[d.pipe] = true;
+        let last = last_vertex(d, &ui.buffers).map_err(no)?;
+        let mut order = p.push.bindings.clone();
+        order.sort_by_key(|b| b.binding);
+        let fetched = order.iter().map(|b| {
+            let stride = b.stride.ok_or_else(|| no("refused: ui-vertex: a stride set at each bind".into()))?;
+            let v = buffer(*d.buffers.get(&(Stage::Vertex, b.slot)).ok_or_else(|| no(format!("refused: ui-vertex: buffer {} not bound", b.slot)))?)?;
+            let size = v.length.checked_sub(v.offset).filter(|&s| s > 0 && s <= u32::MAX as u64)
+                .ok_or_else(|| no(format!("refused: ui-vertex: offset {} of {} bytes", v.offset, v.length)))?;
+            if (last + 1) * stride as u64 > size {
+                return Err(no(format!("refused: ui-vertex: vertex {last} of {stride} bytes past the buffer's {size}")));
+            }
+            Ok(vfetch::Buffer { stride, va: v.address, size: size as u32 })
+        }).collect::<Result<Vec<_>, String>>()?;
+        let index = d.index.map(|(b, bits)| buffer(b).map(|v| Index { va: v.address, bits })).transpose()?;
+        let mut push = block.words;
+        push.resize(pushbind::WINDOW as usize / 4, 0);
+        draws.push(multi::Draw { pipe: which[d.pipe], push: Some(push), buffers: fetched, topology: d.topology, index, count: d.count, instances: d.instances,
+            first: if d.index.is_some() { 0 } else { d.first }, base_vertex: d.base_vertex, scissor: d.scissor, viewport: Viewport::flipped(d.viewport.0, d.viewport.1) });
+    }
+    let pass = multi::Pass { pipes: unique.into_iter().cloned().collect(), draws, width: target.0, height: target.1, samples: 1, pass_words: vec![0; 5], prologue: None };
+    let built = multi::build(&pass, &Place { stream: STREAM, consts: CONSTS_VA, pds_data: PDS_DATA.0 })?;
+    if PDS_DATA.0 + built.pds_bytes > PDS_DATA.1 || CONSTS_VA + built.consts_bytes > CONSTS_END || built.stream_bytes > 0x2_0000 {
+        return Err(format!("refused: ui-size: {:#x} bytes of PDS data, {:#x} of constants, {:#x} of stream", built.pds_bytes, built.consts_bytes, built.stream_bytes));
+    }
+
+    // One end-of-tile program for the pass: all its pipelines must have colour 0 in the same word.
+    let mut colour0 = ui.pipes.iter().zip(&used).filter(|(_, u)| **u).filter_map(|(p, _)| p.colour0);
+    let c0 = colour0.next().ok_or("refused: ui-tile: no compile shows where colour 0 lies in the tile")?;
+    if let Some(other) = colour0.find(|&o| o != c0) {
+        return Err(format!("refused: ui-tile: colour 0 lies at tile word {c0} for one pipeline, at {other} for another"));
+    }
+
+    // The job's memory: pm4's, and ours beside it.
+    let mut snap = base.snap.clone();
+    let mut ours: BTreeMap<u64, Buf> = mem.bufs.into_iter().map(|b| (b.va, b)).collect();
+    let mut region = |va: u64, bytes: u64| for at in (0..bytes).step_by(PART as usize) {
+        ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: vec![0; ((bytes - at).min(PART) / 4) as usize] });
+    };
+    region(CONSTS_VA, built.consts_bytes.next_multiple_of(0x1000) + 0x1000);
+    region(ARENA.pds.0, ARENA.pds.1 - ARENA.pds.0);
+    region(ARENA.usc.0, ARENA.usc.1 - ARENA.usc.0);
+    for (array, e) in SAMPLER_ARRAYS.iter().zip(&elements) {
+        for &i in e.keys() {
+            region((array + 0x10 * i as u64) & !0xfff, 0x1000);
+        }
+    }
+    for &z in &zero_pages {
+        region(z, 0x1000);
+    }
+    let needs: Vec<&(u64, Vec<u32>)> = ui.pipes.iter().zip(&used).filter(|(_, u)| **u).flat_map(|(p, _)| &p.needs).collect();
+    for (va, w) in &needs {
+        if va >> 12 != (va + 4 * w.len() as u64 - 1) >> 12 {
+            return Err(format!("refused: ui-memory: the driver's constants at {va:#x} cross a page"));
+        }
+        region(va & !0xfff, 0x1000);
+    }
+    let spans: Vec<(u64, u64)> = ours.values().map(|b| (b.va, 4 * b.words.len() as u64)).collect();
+    snap.bufs.extend(ours.into_values());
+    snap.bufs.sort_by_key(|b| b.va);
+    let mut constants: BTreeMap<u64, u32> = BTreeMap::new();
+    for (i, x) in needs.iter().flat_map(|(va, w)| w.iter().enumerate().map(move |(i, &x)| (va + 4 * i as u64, x))) {
+        if constants.insert(i, x).is_some_and(|old| old != x) {
+            return Err(format!("refused: ui-memory: two compiles disagree on the driver's constant at {i:#x}"));
+        }
+        put(&mut snap, i, &[x], "driver constants")?;
+    }
+    put(&mut snap, IMAGES + 0x20 * IMAGE_FIRST as u64, &images, "image entries")?;
+    for (array, e) in SAMPLER_ARRAYS.iter().zip(&elements) {
+        for (&i, w) in e {
+            put(&mut snap, array + 0x10 * i as u64, w, "sampler entry")?;
+        }
+    }
+    for (va, w) in pipes.programs.blocks.iter().map(|(a, w)| (*a, w)) {
+        put(&mut snap, va, w, "program")?;
+    }
+    for (va, w) in manydraws::writes(&built) {
+        put(&mut snap, va, &w, "stream, constants or PDS data")?;
+    }
+    let fixed = pass_words(base, &mut snap, &built, ui, target, c0, reload)?;
+    Ok(Job { snap, pass, built, fixed, colour0: c0, ours: spans, buffers, textures })
+}
+
+/// Where a partial render would store its tiles; nothing is allocated there. [`TARGET`]'s place by the vendor's rule for every size: the
+/// rule's place for a smaller one lies under our target.
+pub(crate) fn spill_va() -> u64 {
+    passes::pass_spm(&passes::ios_attachments(0), TARGET.0, TARGET.1, true)
+}
+
+/// The pass's own words: the state record, the background's sources, clear or load, and the fixed programs (`vcown::place` step 5 for one
+/// draw; its step 6 must not run here, see `manydraws::state_record`).
+fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui, target: (u32, u32), c0: u32, reload: Option<&Reload>) -> Result<Vec<(u64, Vec<u32>)>, String> {
+    let part = |p: &str, off: usize| base.snap.parts.get(p).and_then(|v| v.get(off / 4)).copied().ok_or_else(|| format!("refused: ui-base: no {p} +{off:#x}"));
+    let rec = (part("TA", 0x18)? as u64 | (part("TA", 0x1c)? as u64) << 32) & MASK40;
+    let [w0, w2] = manydraws::state_record(built);
+    put(snap, rec, &[w0], "TA state record")?;
+    put(snap, rec + 8, &[w2], "TA state record")?;
+    let mut places = base.places;
+    places.clear_values = built.term + 4 * (built.count_word as u64 + 2);
+    places.second_word = places.clear_values + 0x10;
+    for (o, to) in [(0x1c8, places.clear_values), (0x1e0, places.second_word)] {
+        let d = PDS + part("3D", o + 8)? as u64;
+        put(snap, d, &[to as u32, (to >> 32) as u32], "background source")?;
+    }
+    put(snap, STORE, &[store(c0)], "end-of-tile program")?;
+    let mut atts = passes::ios_attachments(0);
+    let e = |e: smelt_cmd::Error| format!("refused: ui-pass: {e}");
+    let inputs = base.inputs()?;
+    let spill = Some(spill_va());
+    let mut blocks = if ui.load {
+        if c0 != 0 {
+            return Err(format!("refused: ui-load: the reload program puts the earlier picture at tile word 0, the pipelines have colour 0 at {c0}"));
+        }
+        // 3D +0x4c / +0x50 bit 6: some attachment is cleared in memory; here c0 is loaded and the others never reach memory.
+        for w in snap.parts.get_mut("3D").and_then(|w| w.get_mut(0x4c / 4..0x54 / 4)).ok_or("refused: ui-base: no 3D +0x4c")? {
+            *w &= !0x40;
+        }
+        let r = reload.ok_or("refused: ui-load: no reload3.bin beside pm4's files")?;
+        atts[0].load = LoadOp::Load;
+        // As the vendor's pass without a texture has it: the target's state at 0xf040011000, its copy at + 0x40, both named by
+        // 04001100 / 04001104. `ReplayKicker::finish` writes the words of the target; these places are pm4's own texture, unused here.
+        places.second_word_base = LOAD_SECOND;
+        let l = IosLoad { reload: Default::default(), target_state_va: LOAD_STATE, state: [0; 8] };
+        let mut b = passes::ios_pass_atts(target.0, target.1, true, spill, &atts, &[], &places, &inputs, Some(&l)).map_err(e)?;
+        // The reload program of three attachments is not that of one, and it lies where the clear program does.
+        b.retain(|b| !["clear program", "reload program", "second target image state"].contains(&b.name));
+        b.push(passes::IosBlock { va: smelt_cmd::fixed::U_BG, words: r.0.to_vec(), origin: passes::IosOrigin::Input, name: "reload program" });
+        b
+    } else {
+        passes::ios_pass_atts(target.0, target.1, true, spill, &atts, &[], &places, &inputs, None).map_err(e)?
+    };
+    if ui.undefined && !ui.load {
+        // Every tile word the same, so it does not matter which one colour 0 is.
+        blocks.iter_mut().filter(|b| b.name == "clear values").for_each(|b| b.words.fill(UNDRAWN));
+    }
+    *snap = assemble_on(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?.0;
+    // The end-of-tile program names the target, which `ReplayKicker::finish` writes; `check` reads that one itself.
+    Ok(blocks.into_iter().filter(|b| b.va != smelt_cmd::fixed::U_EOR).map(|b| (b.va, b.words)).collect())
+}
+
+/// The end-of-tile program's word B, which names the tile word it stores, and that word for tile word `c0` (`vcown::colour0` the other way).
+/// 0080019c and 0090019c: the vendor's own, of iOS's passes that store colour 0 alone.
+const STORE: u64 = smelt_cmd::fixed::U_EOR + 8;
+fn store(c0: u32) -> u32 {
+    0x0080_019c | (c0 & 1) << 22 | (c0 >> 1 & 1) << 20 | (c0 >> 2 & 1) << 27
+}
+
+/// What a pass with undefined contents is cleared to. Not the target's filling before a submit (0x5a5a5a5a): the two and zero tell what
+/// was never written, what no draw covered, and what a draw wrote as zero.
+pub const UNDRAWN: u32 = 0x5a00_ff5a;
+
+/// The loaded target's image state, and the word that names it.
+pub const LOAD_STATE: u64 = 0xf0_4001_1000;
+const LOAD_SECOND: u32 = 0x0400_1100;
+
+/// The target's image state for a pass that loads it, at [`LOAD_STATE`] and again at + 0x40 (`ts`: `build::target_state`'s words).
+pub fn load_state(snap: &mut Snapshot, ts: &[u32]) -> Result<(), String> {
+    let mut w = ts.get(..8).ok_or("refused: ui-load: target state")?.to_vec();
+    w.extend(smelt_cmd::fixed::TARGET_STATE_20);
+    put(snap, LOAD_STATE, &w, "target state")?;
+    put(snap, LOAD_STATE + 0x40, &w, "target state")
+}
+
+/// What [`check`] followed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Checked {
+    pub draws: usize,
+    /// Addresses followed to mapped memory.
+    pub addresses: usize,
+}
+
+/// The mapped bytes of a job as runs without gaps.
+struct Mapped(Vec<(u64, u64)>);
+
+impl Mapped {
+    fn of(bufs: impl Iterator<Item = (u64, u64)>) -> Result<Mapped, String> {
+        let mut v: Vec<_> = bufs.collect();
+        v.sort();
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for (a, n) in v {
+            match runs.last_mut() {
+                Some(r) if a < r.1 => return Err(format!("the buffer at {a:#x} lies over the one that ends at {:#x}", r.1)),
+                Some(r) if a == r.1 => r.1 = a + n,
+                _ => runs.push((a, a + n)),
+            }
+        }
+        Ok(Mapped(runs))
+    }
+    fn holds(&self, a: u64, n: u64) -> bool {
+        a.checked_add(n).is_some_and(|e| self.0.iter().any(|r| r.0 <= a && e <= r.1))
+    }
+}
+
+/// The last look at a finished job before its submit. First, nothing was written over what [`build`] laid out. Then, from the job's memory
+/// alone: every address that the TA record, the stream, the constants, the PDS data, the 0xed entries, the push blocks and the image
+/// entries name lies in a buffer the job really maps, whole, and the stream reads back as the draws and pipelines that were asked for.
+/// A wrong address can hang the GPU, so any doubt is an error.
+///
+/// `hidden`: the GPU-only buffers (`pvrexec::tri_hidden`), where `render` leaves out a buffer of the job that lies over one, without a word;
+/// `desc`: what the job is submitted with; the TA command is made from it (`build::ta`). Not looked at: addresses inside USC code (not decoded; the vendor's programs take theirs from the
+/// registers the DMAs fill), and pm4's own commands and programs, which are as they ran.
+pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, desc: &Desc, hidden: &[(u64, u64)]) -> Result<Checked, String> {
+    check_beside(base, s, job, ui, pipes, desc, hidden, &Outside::default())
+}
+
+/// [`check`] for a job of [`build_beside`]: its pictures lie clear of everything else of the job, and count as mapped.
+#[allow(clippy::too_many_arguments)]
+pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, desc: &Desc, hidden: &[(u64, u64)], outside: &Outside)
+    -> Result<Checked, String> {
+    let target = (desc.layout.image, desc.layout.image_size);
+    let no = |e: String| format!("refused: ui-check: {e}");
+    let len = |b: &Buf| 4 * b.words.len() as u64;
+    for &(a, n) in &job.ours {
+        if let Some(h) = hidden.iter().chain([&target]).find(|h| a < h.0 + h.1 && h.0 < a + n) {
+            return Err(no(format!("our buffer {a:#x}+{n:#x} lies over the GPU's {:#x}+{:#x}", h.0, h.1)));
+        }
+        let b = s.bufs.iter().find(|b| b.va == a).ok_or_else(|| no(format!("our buffer {a:#x} is gone")))?;
+        // As `render` takes them.
+        if len(b) != n || n % 0x1000 != 0 || n > PART || b.flags & 0x30 != 0x30 {
+            return Err(no(format!("buffer {a:#x}: {:#x} bytes, flags {:#x}", len(b), b.flags)));
+        }
+    }
+    // Nor any page of pm4's: `render` leaves such a one out (shadow125 hung so).
+    let spans = outside.spans();
+    if let Some(e) = crate::pvrexec::lost(desc, s, &spans) {
+        return Err(no(e));
+    }
+    if let Some((p, h)) = spans.iter().find_map(|p| Some((p, hidden.iter().chain([&target]).find(|h| p.0 < h.0 + h.1 && h.0 < p.0 + p.1)?))) {
+        return Err(no(format!("the picture {:#x}+{:#x} lies over the GPU's {:#x}+{:#x}", p.0, p.1, h.0, h.1)));
+    }
+    // The buffers `render` maps: those not over a GPU-only one.
+    let mut kept: Vec<&Buf> = s.bufs.iter().filter(|b| !hidden.iter().chain([&target]).any(|h| b.va < h.0 + h.1 && h.0 < b.va + len(b))).collect();
+    kept.sort_by_key(|b| b.va);
+    let map = Mapped::of(kept.iter().map(|b| (b.va, len(b)))).map_err(no)?;
+    // The pictures lie apart, from each other too.
+    Mapped::of(kept.iter().map(|b| (b.va, len(b))).chain(spans.iter().copied())).map_err(no)?;
+    let rd = |a: u64, n: usize| -> Option<Vec<u32>> {
+        if a % 4 != 0 || !map.holds(a, 4 * n as u64) {
+            return None;
+        }
+        let mut v = Vec::with_capacity(n);
+        while v.len() < n {
+            let at = a + 4 * v.len() as u64;
+            let b = kept[kept.partition_point(|b| b.va <= at).checked_sub(1)?];
+            let k = ((at - b.va) / 4) as usize;
+            v.extend_from_slice(&b.words[k..(k + n - v.len()).min(b.words.len())]);
+        }
+        Some(v)
+    };
+    let term_words = job.built.count_word as u64 + 2;
+    for (va, w) in manydraws::writes(&job.built) {
+        // The pass's own words, behind the term block's, come after it.
+        let n = if (job.built.term..CONSTS_END).contains(&va) { (job.built.term + 4 * term_words).saturating_sub(va) as usize / 4 } else { w.len() }.min(w.len());
+        if rd(va, n).as_deref() != Some(&w[..n]) {
+            return Err(no(format!("the words at {va:#x} are not as laid out")));
+        }
+    }
+    let mut out = Checked::default();
+    let mut follow = |a: u64, n: u64, what: &dyn Fn() -> String| -> Result<(), String> {
+        out.addresses += 1;
+        if map.holds(a, n) { Ok(()) } else { Err(no(format!("{}: {a:#x}+{n:#x} is not mapped", what()))) }
+    };
+    let part = |p: &str, off: usize| s.parts.get(p).and_then(|v| v.get(off / 4)).copied().ok_or_else(|| no(format!("no {p} +{off:#x}")));
+
+    // The pass's own words, and those of the target: its end-of-tile program and its image states.
+    for (va, w) in &job.fixed {
+        if rd(*va, w.len()).as_ref() != Some(w) {
+            return Err(no(format!("the pass's words at {va:#x} are not as laid out")));
+        }
+    }
+    if rd(smelt_cmd::fixed::U_EOR, 2).as_deref() != Some(&smelt_cmd::size::usc_addr_words(target.0)[..]) {
+        return Err(no("the end-of-tile program does not name the target".into()));
+    }
+    if rd(STORE, 1) != Some(vec![store(job.colour0)]) || ui.draws.iter().any(|d| ui.pipes[d.pipe].colour0.is_some_and(|c| c != job.colour0)) {
+        return Err(no("the end-of-tile program does not store the tile word the pipelines have colour 0 in".into()));
+    }
+    let state = &smelt_cmd::build::target_state(desc).words[..8];
+    // An image state is named by its address in the heap of texture states >> 4; bit 26 and bit 2 (a pass that loads) are flags.
+    let names_target = |word: u32, what: &str| -> Result<(), String> {
+        let a = 0xf0_4000_0000 + (((word & 0xff_ffff) as u64 & !4) << 4);
+        if word >> 24 != 4 || rd(a, 8).as_deref() != Some(state) {
+            return Err(no(format!("{what} {word:08x} does not name the target's state")));
+        }
+        Ok(())
+    };
+
+    // The TA command as it is submitted, and its record: the term block's first {stream / 8, length / 8} and the word before the count.
+    let ta = smelt_cmd::build::ta(desc, 0).words;
+    let rec = (ta[0x18 / 4] as u64 | (ta[0x1c / 4] as u64) << 32) & MASK40;
+    if [ta[0x18 / 4], ta[0x1c / 4] & 0xff] != [part("TA", 0x18)?, part("TA", 0x1c)? & 0xff] {
+        return Err(no(format!("the TA command names the record {rec:#x}, the job's is another")));
+    }
+    let r = rd(rec, 4).ok_or_else(|| no(format!("the TA record {rec:#x} is not mapped")))?;
+    let was = base.snap.find(rec, 4).map(|(i, k)| &base.snap.bufs[i].words[k..k + 4]).ok_or_else(|| no("pm4 has no TA record".into()))?;
+    if [r[1], r[3]] != [was[1], was[3]] {
+        return Err(no(format!("the TA record {r:08x?} is not pm4's {was:08x?} beside its two addresses")));
+    }
+    let (first, count) = (GEN + ((r[0] as u64) << 3), (r[2] as u64 | ((r[3] & 0xff) as u64) << 32) + 8);
+    let count = rd(count, 1).ok_or_else(|| no(format!("the stream's chunk count at {count:#x}")))?[0] as usize;
+    if count == 0 || count > 64 {
+        return Err(no(format!("{count} chunks of stream")));
+    }
+    let chunks = rd(first, 2 * count).ok_or_else(|| no(format!("the stream's chunks at {first:#x}")))?;
+    for (i, c) in chunks.chunks(2).enumerate() {
+        let (a, n) = (0xeb_0000_0000 + 8 * c[0] as u64, 8 * c[1] as u64);
+        if a != STREAM + 0x800 * i as u64 || n == 0 || n > 0x800 {
+            return Err(no(format!("stream chunk {i} is {a:#x}+{n:#x}")));
+        }
+        follow(a, n, &|| format!("stream chunk {i}"))?;
+    }
+    // The last chunk ends with the end word.
+    let end = STREAM + 0x800 * (count as u64 - 1) + 8 * chunks[2 * count - 1] as u64;
+    let tail = rd(end - 16, 4).unwrap_or_default();
+    if !tail.contains(&0x0100_c020) {
+        return Err(no(format!("the stream's last chunk, to {end:#x}, has no end word")));
+    }
+
+    // The stream, read back. `read` follows its pointers through `rd`, so an unmapped one ends here.
+    let back = multi::read(&|a, n| rd(a, n), STREAM).map_err(|e| no(format!("the stream does not read back: {e}")))?;
+    if back.pass.draws != job.pass.draws || back.at != (Place { stream: STREAM, consts: CONSTS_VA, pds_data: PDS_DATA.0 }) {
+        let k = back.pass.draws.iter().zip(&job.pass.draws).position(|(a, b)| a != b).unwrap_or(back.pass.draws.len().min(job.pass.draws.len()));
+        return Err(no(format!("the stream reads back as other draws, from draw {k} of {}", job.pass.draws.len())));
+    }
+
+    // The pipelines, but for the buffers in their vertex data, which `draws` holds.
+    let still = |p: &multi::Pipeline| {
+        let mut p = p.clone();
+        for (i, _) in p.fetch.written() {
+            p.vertex_data[i] = 0;
+        }
+        p
+    };
+    for (k, d) in job.pass.draws.iter().enumerate() {
+        if back.pass.pipes.get(back.pass.draws[k].pipe).map(still) != job.pass.pipes.get(d.pipe).map(still) {
+            return Err(no(format!("draw {k} reads back with another pipeline")));
+        }
+    }
+    // The bytes of indices the GPU may read ahead.
+    for b in job.built.blocks.iter().filter(|b| b.part == multi::Part::IndexRecord) {
+        let w = rd(b.va, 3).ok_or_else(|| no("an index record".into()))?;
+        follow(w[0] as u64 | (w[1] as u64) << 32, w[2] as u64, &|| format!("draw {}: index bytes", b.draw))?;
+    }
+    // The one pointer `read` does not follow: a draw's tail.
+    for b in job.built.blocks.iter().filter(|b| b.part == multi::Part::StreamDraw) {
+        let w = rd(b.va, 6).ok_or_else(|| no("a draw block".into()))?;
+        let a = GEN + ((w[2] as u64) << 3);
+        follow(a, 0x10, &|| format!("draw {}: tail", b.draw))?;
+        let t = rd(a, 4).unwrap();
+        if t[..2] != [0, 0x1000_0000] && t != [0, 0, 4, 0x2000_0000] {
+            return Err(no(format!("draw {}: the tail at {a:#x} is {t:08x?}", b.draw)));
+        }
+    }
+
+    // Every program named is one we placed, whole.
+    let block = |a: u64| pipes.programs.blocks.iter().find(|(b, _)| *b == a);
+    let mut program = |a: u64, what: &dyn Fn() -> String| -> Result<(), String> {
+        let (_, w) = block(a).ok_or_else(|| no(format!("{}: no program of ours starts at {a:#x}", what())))?;
+        if rd(a, w.len()).as_ref() != Some(w) {
+            return Err(no(format!("{}: the program at {a:#x} is not in the job as placed", what())));
+        }
+        Ok(())
+    };
+    for (i, p) in back.pass.pipes.iter().enumerate() {
+        let at = |x: &str| format!("pipeline {i}: {x}");
+        program(PDS + ((p.shared[0] as u64) << 4), &|| at("shared PDS code"))?;
+        program(PDS + (p.vertex[2] & 0xff_ffff) as u64 * 16, &|| at("vertex PDS code"))?;
+        for (u, what) in [(p.shared_usc, "shared USC"), (p.frag_usc, "fragment USC")] {
+            if let Some(u) = u {
+                program(USC + ((u[0] as u64) << 2), &|| at(what))?;
+            }
+        }
+        let n = p.vertex_data.len();
+        let u = *p.vertex_data.get(n.wrapping_sub(2)).ok_or_else(|| no(at("vertex PDS data")))?;
+        program(USC + ((u as u64) << 2), &|| at("vertex USC"))?;
+        let e = IND + 16 * (p.state.ed & 0xfff) as u64;
+        program(e, &|| at("0xed entry"))?;
+        let e = rd(e, 4).unwrap();
+        let d = PDS + (((e[0] & !(1 << 31)) as u64) << 4);
+        program(d, &|| at("per-pixel descriptor"))?;
+        program(USC + ((rd(d, 1).unwrap()[0] as u64) << 2), &|| at("per-pixel USC"))?;
+        if e[1] != 0 {
+            program(PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80, &|| at("fragment PDS code"))?;
+        }
+        if e[3] != 0 {
+            program(PDS + e[3] as u64, &|| at("varyings' PDS block"))?;
+        }
+        for d in p.shared_dma.iter().chain(&p.frag_dma) {
+            if let Src::Va(a) = d.src {
+                follow(a, 4 * d.words as u64, &|| at("driver constants"))?;
+            }
+        }
+    }
+
+    // What each draw reads.
+    for (k, (d, u)) in back.pass.draws.iter().zip(&ui.draws).enumerate() {
+        let at = |x: &str| format!("draw {k}: {x}");
+        out.draws += 1;
+        for b in &d.buffers {
+            follow(b.va, b.size as u64, &|| at("vertex buffer"))?;
+        }
+        let mut last = d.first as u64 + d.count as u64 - 1;
+        if let Some(i) = d.index {
+            let n = i.bits as u64 / 8;
+            follow(i.va + d.first as u64 * n, d.count as u64 * n, &|| at("index buffer"))?;
+            let from = i.va & !3;
+            let words = rd(from, ((i.va + d.count as u64 * n - from).div_ceil(4)) as usize).ok_or_else(|| no(at("index buffer")))?;
+            let of = |j: u64| -> u64 {
+                let b = i.va - from + j * n;
+                let w = words[(b / 4) as usize] as u64;
+                if n == 4 { w } else { w >> (8 * (b % 4)) & 0xffff }
+            };
+            last = (0..d.count as u64).map(of).filter(|&x| !(d.topology == Topology::Strip && x == (1u64 << i.bits) - 1)).max().unwrap_or(0);
+            last = u64::try_from(last as i64 + d.base_vertex as i64).map_err(|_| no(at("a negative vertex")))?;
+        }
+        if let Some(b) = d.buffers.iter().find(|b| (last + 1) * b.stride as u64 > b.size as u64) {
+            return Err(no(at(&format!("vertex {last} of {} bytes past {:#x} bytes", b.stride, b.size))));
+        }
+        let push = d.push.as_ref().ok_or_else(|| no(at("no push block")))?;
+        let p = &ui.pipes[u.pipe].push;
+        if push.len() * 4 < p.len as usize {
+            return Err(no(at("a short push block")));
+        }
+        for f in &p.fields {
+            let i = f.offset as usize / 4;
+            let pair = || push[i] as u64 | (push[i + 1] as u64) << 32;
+            let bound = |slot: u32| u.buffers.get(&(f.stage, slot)).map(|b| (b.offset, ui.buffers[b.buffer].len() as u64)).ok_or_else(|| no(at("a slot without a buffer")));
+            match f.kind {
+                Kind::Buffer { slot, .. } => {
+                    // The whole buffer, also before the bind offset: a shader may reach back.
+                    let (offset, length) = bound(slot)?;
+                    let a = pair().wrapping_add(1 << 31).wrapping_sub(offset);
+                    follow(a, length, &|| at(&format!("{:?} buffer {slot}", f.stage)))?;
+                }
+                Kind::Bounds { slot } => {
+                    let (offset, length) = bound(slot)?;
+                    if pair() != offset | length << 32 {
+                        return Err(no(at(&format!("{:?} buffer {slot}'s bounds are {:#x}", f.stage, pair()))));
+                    }
+                }
+                Kind::ZeroAddress => {
+                    follow(pair(), 16, &|| at("the zero range"))?;
+                    if rd(pair(), 4) != Some(vec![0; 4]) {
+                        return Err(no(at("the zero range is not zero")));
+                    }
+                }
+                Kind::Texture { slot } => {
+                    let e = IMAGES + 0x20 * push[i] as u64;
+                    follow(e, 0x20, &|| at(&format!("texture {slot}'s entry")))?;
+                    let e: [u32; 8] = rd(e, 8).unwrap().try_into().unwrap();
+                    let ti = u.textures[&(f.stage, slot)];
+                    let (t, o) = (&ui.textures[ti], outside.textures.get(&ti));
+                    let (w, h) = ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1);
+                    let (va, row) = (e[2] as u64 | ((e[3] & 0xff) as u64) << 32, (e[3] >> 14 & 0xffff) as u64 + 1);
+                    let bpp = match t.format { 1 | 10 => 1, 115 => 8, _ => 4 };
+                    if (w, h) != (t.width, t.height) || row < w as u64 {
+                        return Err(no(at(&format!("texture {slot}'s entry is {w}x{h}, rows of {row}, of a {}x{} one", t.width, t.height))));
+                    }
+                    match o {
+                        // `image` below holds its rows to its memory.
+                        Some(o) if o.va == va => {}
+                        Some(o) => return Err(no(at(&format!("texture {slot}'s texels are at {va:#x}, the picture at {:#x}", o.va)))),
+                        None => follow(va, row * h as u64 * bpp, &|| at(&format!("texture {slot}'s texels")))?,
+                    }
+                    if va % 0x1000 != 0 || image(t, va, o).as_ref() != Ok(&e) {
+                        return Err(no(at(&format!("texture {slot}'s entry {e:08x?} is not its own"))));
+                    }
+                }
+                Kind::Sampler { .. } | Kind::ConstexprSampler => {
+                    for a in SAMPLER_ARRAYS {
+                        let e = a + 0x10 * push[i] as u64;
+                        follow(e, 0x10, &|| at("sampler entry"))?;
+                        if rd(e, 4) == Some(vec![0; 4]) {
+                            return Err(no(at(&format!("the sampler entry {e:#x} is empty"))));
+                        }
+                    }
+                }
+                Kind::FetchedColor { .. } => if push[i] != pushbind::IN_PLACE {
+                    return Err(no(at("a colour not read in place")));
+                },
+                Kind::Other(n) => return Err(no(at(n))),
+            }
+        }
+    }
+
+    // The background's two sources, with the words after them, and the program it starts, which stays pm4's.
+    let d = PDS + part("3D", 0x1d0)? as u64;
+    let x = rd(d, 9).ok_or_else(|| no(format!("the background's PDS data {d:#x}")))?;
+    if part("3D", 0x1e8)? as u64 != d - PDS + 0x10 || [x[1], x[5]] != [0x80; 2] || x[8] != base.places.usc_word {
+        return Err(no(format!("the background's PDS data is {x:08x?}")));
+    }
+    for w in [&x[0..3], &x[4..7]] {
+        let words = (w[2] & 0xfff) as u64;
+        if w[2] >> 28 != 9 || words == 0 || words > 4 {
+            return Err(no(format!("the background's DMA {w:08x?}")));
+        }
+        follow(w[0] as u64 | (w[1] as u64) << 32, 4 * words, &|| "the background's words".into())?;
+    }
+    let at = |i: usize| rd(x[i] as u64 | (x[i + 1] as u64) << 32, 1).unwrap()[0];
+    names_target(at(4), "the second word")?;
+    if ui.load {
+        names_target(at(0), "the loaded target's word")?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::pushbind::Binding;
+    use crate::vcown;
+    use std::path::PathBuf;
+
+    /// Every recorded grab (shadow101 to shadow104), by name.
+    pub(crate) fn grabs() -> Vec<(String, Snapshot)> {
+        let Ok(p) = std::env::var("PVRSP") else { return vec![] };
+        let mut v: Vec<PathBuf> = Vec::new();
+        for s in ["shadow101", "shadow102", "shadow103", "shadow104"] {
+            let d = PathBuf::from(&p).join("hybrid/shadow1/kick").join(s).join("smelt-grab");
+            v.extend(std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("tri_va.bin").exists()));
+        }
+        v.sort();
+        v.iter().map(|d| (d.components().rev().step_by(2).take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" "),
+            Snapshot::load_tri(d).unwrap())).collect()
+    }
+
+    pub(crate) fn base() -> Option<(PathBuf, IosBase)> {
+        let d = PathBuf::from(std::env::var("PVRSP").ok()?).join("ios3pm/pm4");
+        let mut b = IosBase::load_pm4(&d).ok()?;
+        b.size = TARGET;
+        Some((d, b))
+    }
+
+    /// A target region, leaked.
+    pub(crate) fn region() -> crate::pvrexec::HostRegion {
+        let len = 0x52_e000usize;
+        let p = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(len, 0x4000).unwrap()) };
+        // SAFETY: leaked, so mapped for good, and used by nothing else.
+        unsafe { crate::pvrexec::HostRegion::new(p, len, None) }
+    }
+
+    /// Words of a recording: zeros past the end of a buffer.
+    fn rd(s: &Snapshot, a: u64, n: usize) -> Option<Vec<u32>> {
+        let b = s.bufs.iter().find(|b| b.va <= a && a < b.va + 4 * b.words.len() as u64)?;
+        let at = ((a - b.va) / 4) as usize;
+        let mut v = b.words[at..(at + n).min(b.words.len())].to_vec();
+        v.resize(n, 0);
+        (a % 4 == 0).then_some(v)
+    }
+
+    /// The vertex and the per-pixel USC program a pipeline names, in memory `r`.
+    fn usc(r: &dyn Fn(u64, usize) -> Option<Vec<u32>>, p: &multi::Pipeline) -> Option<[Vec<u32>; 2]> {
+        let one = |start: u32| {
+            let a = USC + ((start as u64) << 2);
+            let mut w = Vec::new();
+            loop {
+                let x = r(a + 4 * w.len() as u64, 1)?[0];
+                w.push(x);
+                if [0x8000_031c, 0x8000_071c, 0x8000_0b1c].contains(&x) { return Some(w) }
+                if w.len() > 0x4000 { return None }
+            }
+        };
+        let e = r(IND + 16 * (p.state.ed & 0xfff) as u64, 1)?[0] & !(1 << 31);
+        let d = r(PDS + ((e as u64) << 4), 1)?[0];
+        Some([one(p.vertex_data[p.vertex_data.len() - 2])?, one(d)?])
+    }
+
+    /// `p` without what depends on where its programs and buffers lie.
+    fn placeless(p: &multi::Pipeline) -> multi::Pipeline {
+        let mut p = p.clone();
+        (p.shared[0], p.vertex[2], p.state.ed) = (0, 0, p.state.ed & !0xfff);
+        for u in [&mut p.shared_usc, &mut p.frag_usc].into_iter().flatten() { u[0] = 0 }
+        let n = p.vertex_data.len();
+        p.vertex_data[n - 2] = 0;
+        for (i, _) in p.fetch.written() { p.vertex_data[i] = 0 }
+        p
+    }
+
+    struct Kept { pipe: Pipe, usc: [Vec<u32>; 2] }
+
+    /// The compiles of all grabs that have a description, in one session.
+    fn compiles(g: &[(String, Snapshot)]) -> (Pipes, Vec<Kept>) {
+        let (mut pipes, mut kept) = (Pipes::default(), Vec::new());
+        for (n, s) in g {
+            let mut f = vcown::find_programs(s).unwrap();
+            // On the phone such a compile is asked for again; here the pixel program says the same (test below).
+            f.colour0 = f.colour0.or_else(|| written(&f.fragment.1));
+            let Some(mut push) = pushbind::grabs::describe(&Programs::new(ARENA).add(&f).unwrap()) else {
+                println!("UI {n}: no description of this pair in the tables");
+                continue;
+            };
+            // fixed_vert_lph_spc and std_vert0_lph: one buffer, Metal index 1, 48 bytes a vertex.
+            if !n.contains("displayPresent") {
+                push.bindings = vec![Binding { binding: 0, slot: 1, stride: Some(48) }];
+            }
+            let pipe = pipes.add(&f, push).unwrap_or_else(|e| panic!("{n}: {e}"));
+            let u = usc(&|a, k| rd(s, a, k), &multi::read(&|a, k| if a == STREAM || a > STREAM && a < STREAM + 136 {
+                f.vdm.get(((a - STREAM) / 4) as usize..).and_then(|w| w.get(..k)).map(|w| w.to_vec()) } else { rd(s, a, k) }, STREAM).unwrap().pass.pipes[0]).unwrap();
+            kept.push(Kept { pipe, usc: u });
+        }
+        (pipes, kept)
+    }
+
+    /// The tile word of a pixel program's last write (`passes::tile_write`): bits 18 and 19 are the word's bits 1 and 0. Its bit 2, bit 17, is
+    /// also set by a write of two registers: such a word of 4 and more does not occur here.
+    fn written(program: &[u32]) -> Option<u32> {
+        let w = *program.get(program.len().checked_sub(2)?)?;
+        Some((w >> 18 & 1) << 1 | w >> 19 & 1)
+    }
+
+    /// Where the vendor keeps colour 0 in the tile, from two sides: the end-of-tile program of the scratch draw's pass, and the last write of the
+    /// pixel program. And the job of the first run on the phone (ui1), whose picture was all zeros: its program wrote word 2, its pass stored word 0.
+    #[test]
+    fn the_pixel_programs_write_the_word_their_pass_stores() {
+        let g = grabs();
+        if g.is_empty() { return println!("SKIP: no recorded grabs") }
+        let mut n = BTreeMap::new();
+        for (name, s) in &g {
+            let f = vcown::find_programs(s).unwrap();
+            let w = written(&f.fragment.1);
+            assert!(f.colour0.is_none_or(|c| Some(c) == w), "{name}: stored {:?}, written {w:?}", f.colour0);
+            assert_eq!(w, Some(if name.contains("displayPresent") { 0 } else { 2 }), "{name}");
+            *n.entry((f.colour0, w)).or_insert(0) += 1;
+        }
+        println!("UI colour 0: (stored, written) {n:?}");
+        assert!(n[&(Some(2), Some(2))] >= 3 && n[&(Some(0), Some(0))] >= 3);
+        let d = PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/shadow1/out/ui1/smelt-ui/first");
+        let Ok(s) = Snapshot::load_tri(&d) else { return println!("SKIP: no ui1") };
+        let p = multi::read(&|a, k| rd(&s, a, k), STREAM).unwrap().pass;
+        assert_eq!(written(&usc(&|a, k| rd(&s, a, k), &p.pipes[0]).unwrap()[1]), Some(2));
+        assert_eq!(vcown::colour0(&rd(&s, smelt_cmd::fixed::U_EOR, 10).unwrap()), Some(0));
+    }
+
+    /// A recording's memory. The dumps never hold iOS's own vertex, index and constant buffers (the CPU cannot read them), so there every
+    /// word is made from its address: a job that reads it from any other place than the recording does shows at once. Index buffers get
+    /// indices below the number of vertices.
+    struct Recording<'a> {
+        s: &'a Snapshot,
+        index: std::cell::RefCell<std::collections::HashMap<u64, u16>>,
+    }
+
+    impl Recording<'_> {
+        fn half(&self, a: u64) -> u16 {
+            if let Some(&x) = self.index.borrow().get(&a) { return x }
+            let w = rd(self.s, a & !3, 1).map_or_else(|| ((a & !3).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 24) as u32, |w| w[0]);
+            (w >> (8 * (a & 2))) as u16
+        }
+        /// Bytes `start..end`, both even.
+        fn bytes(&self, start: u64, end: u64) -> Vec<u8> {
+            (start..end).step_by(2).flat_map(|a| self.half(a).to_le_bytes()).collect()
+        }
+        /// Gives the indices at `i` where the dump has none: at most `vertices - 1` each.
+        fn indices(&self, i: Index, count: u64, vertices: u64) {
+            for k in 0..count * i.bits as u64 / 16 {
+                let a = i.va + 2 * k;
+                if rd(self.s, a & !3, 1).is_none() {
+                    let low = i.bits == 16 || k % 2 == 0;
+                    self.index.borrow_mut().entry(a).or_insert(if low { (a / 2 % vertices.clamp(1, 0xffff)) as u16 } else { 0 });
+                }
+            }
+        }
+    }
+
+    /// A recorded pass of iOS's as the plain description the live path makes of a record, and the draws of it that are in it: those of
+    /// pipelines with a recorded compile. What the recording cannot give: texels (the vendor's compressed layout), so each texture gets a
+    /// pattern of its size and format; the lengths of buffers without bounds; and most buffers' bytes ([`Recording`]).
+    fn translate(rec: &Recording, r: &multi::Pass, kept: &[Kept]) -> Result<(Ui, Vec<usize>), &'static str> {
+        let s = rec.s;
+        if r.prologue.is_some() || r.samples != 1 { return Err("the driver's own draw, or samples") }
+        let mut which = Vec::new();
+        for p in &r.pipes {
+            let u = usc(&|a, k| rd(s, a, k), p).ok_or("a program is not in the dump")?;
+            which.push(kept.iter().position(|k| k.usc == u && placeless(&k.pipe.compiled.pipeline) == placeless(p)));
+        }
+        let known: Vec<usize> = which.iter().flatten().copied().collect();
+        if known.is_empty() { return Err("no pipeline with a recorded compile") }
+        let mut ui = Ui { width: 0, height: 0, format: BGRA8, load: false, undefined: false, pipes: known.iter().map(|&k| kept[k].pipe.clone()).collect(), draws: vec![],
+            buffers: vec![], textures: vec![], samplers: vec![] };
+        // First, as the buffers of one draw may lie next to the indices of another.
+        let vertices = r.draws.iter().flat_map(|d| &d.buffers).map(|b| (b.size as u64).min(0x1000) / b.stride.max(1) as u64).min().unwrap_or(16);
+        for d in &r.draws {
+            if let Some(i) = d.index { rec.indices(i, d.count as u64, vertices) }
+        }
+        let mut push = Vec::new();
+        let mut taken = Vec::new();
+        for (k, d) in r.draws.iter().enumerate() {
+            push = d.push.clone().unwrap_or(push);
+            let Some(pipe) = which[d.pipe].map(|_| which[..d.pipe].iter().flatten().count()) else { continue };
+            taken.push(k);
+            let p = &ui.pipes[pipe].push.clone();
+            let (mut buffers, mut textures, mut samplers) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+            let add = |ui: &mut Ui, start: u64, a: u64, end: u64| -> Bind {
+                ui.buffers.push(Arc::new(rec.bytes(start, end)));
+                Bind { buffer: ui.buffers.len() - 1, offset: a - start }
+            };
+            let pair = |o: u32| push[o as usize / 4] as u64 | (push[o as usize / 4 + 1] as u64) << 32;
+            for f in &p.fields {
+                match f.kind {
+                    Kind::Buffer { slot, .. } => {
+                        let a = pair(f.offset) + (1 << 31);
+                        let bounds = p.fields.iter().find(|x| x.stage == f.stage && x.kind == Kind::Bounds { slot }).map(|x| pair(x.offset));
+                        // With bounds the buffer's own start and length are known; else a page or two around the address.
+                        let b = match bounds {
+                            Some(b) => {
+                                let start = a - (b & 0xffff_ffff);
+                                add(&mut ui, start, a, start + (b >> 32))
+                            }
+                            None => add(&mut ui, a & !0xfff, a, a + 0x200),
+                        };
+                        buffers.insert((f.stage, slot), b);
+                    }
+                    Kind::Texture { slot } => {
+                        let (element, word) = (push[f.offset as usize / 4], push[f.offset as usize / 4 + 1]);
+                        // Without its entry (a dump of limited size) the size is made up.
+                        let (w, h) = rd(s, IMAGES + 0x20 * element as u64, 8).map_or((64, 48), |e| ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1));
+                        let bpp = match word >> 16 { 1 | 10 => 1, 115 => 8, 55 | 70 | 80 => 4, _ => return Err("a texture format without a linear entry") };
+                        let n = (w * h * bpp) as usize;
+                        ui.textures.push(Texture { format: word >> 16, swizzle: [2, 3, 4, 5], width: w, height: h, word, bytes: Arc::new((0..n).map(|i| (i * 7 + ui.textures.len()) as u8).collect()) });
+                        textures.insert((f.stage, slot), ui.textures.len() - 1);
+                    }
+                    Kind::Sampler { slot } => {
+                        let element = push[f.offset as usize / 4] as u64;
+                        let e = SAMPLER_ARRAYS.map(|a| rd(s, a + 0x10 * element, 4).unwrap_or_default().try_into().unwrap_or_default());
+                        ui.samplers.push(Sampler { entries: e, word: push[f.offset as usize / 4 + 1] });
+                        samplers.insert((f.stage, slot), ui.samplers.len() - 1);
+                    }
+                    _ => {}
+                }
+            }
+            for (b, v) in p.bindings.iter().zip(&d.buffers) {
+                // The recorded size runs to the end of the vendor's allocation: a page is enough here, and `compare` knows.
+                let size = (v.size as u64).min(0x1000);
+                buffers.insert((Stage::Vertex, b.slot), add(&mut ui, v.va & !0xff, v.va, v.va + size));
+
+            }
+            let n = |i: Index| i.va + d.count as u64 * i.bits as u64 / 8;
+            let index = d.index.map(|i| (add(&mut ui, i.va & !0x3f, i.va, n(i)), i.bits));
+            let v = [d.viewport.rect[0] >> 16, d.viewport.rect[1] >> 17];
+            if d.viewport != Viewport::flipped(v[0], v[1]) { return Err("an upright viewport") }
+            (ui.width, ui.height) = (ui.width.max(v[0]).max(d.scissor.x + d.scissor.w), ui.height.max(v[1]).max(d.scissor.y + d.scissor.h));
+            ui.draws.push(Draw { pipe, buffers, textures, samplers, topology: d.topology, index, count: d.count, instances: d.instances, first: d.first,
+                base_vertex: d.base_vertex, scissor: d.scissor, viewport: (v[0], v[1]) });
+        }
+        Ok((ui, taken))
+    }
+
+    /// Compares the finished job `j` with the recorded pass, both read from memory: what every draw reads, byte for byte.
+    fn compare(rec: &Recording, r: &multi::Pass, taken: &[usize], j: &Snapshot, ui: &Ui, n: &mut Compared) {
+        let s = rec.s;
+        let ours = |a: u64, k: usize| rd(j, a, k);
+        let b = multi::read(&ours, STREAM).unwrap().pass;
+        assert_eq!(b.draws.len(), taken.len());
+        let mut same = |a: u64, b: u64, len: u64| {
+            let w = (0..len.div_ceil(4) + 1).step_by(0x400).flat_map(|k| rd(j, (b & !3) + 4 * k, 0x400).unwrap()).collect::<Vec<_>>();
+            for i in (0..len).step_by(2) {
+                let at = b % 4 + i;
+                assert_eq!(rec.half(a + i), (w[(at / 4) as usize] >> (8 * (at & 2))) as u16, "{a:#x} / {b:#x} + {i:#x}");
+            }
+            n.bytes += len;
+        };
+        // A draw without a push block of its own uses the one before.
+        let mut push = Vec::new();
+        let pushes: Vec<Vec<u32>> = r.draws.iter().map(|d| {
+            push = d.push.clone().unwrap_or(std::mem::take(&mut push));
+            push.clone()
+        }).collect();
+        for (k, (&t, y)) in taken.iter().zip(&b.draws).enumerate() {
+            let (x, push) = (&r.draws[t], &pushes[t]);
+            let (p, q) = (&r.pipes[x.pipe], &b.pipes[y.pipe]);
+            assert_eq!(placeless(p), placeless(q), "draw {k}: pipeline");
+            assert_eq!(usc(&|a, k| rd(s, a, k), p), usc(&ours, q), "draw {k}: programs");
+            assert_eq!((x.topology, x.count, x.instances, x.first, x.base_vertex, x.scissor, x.viewport), (y.topology, y.count, y.instances, y.first, y.base_vertex, y.scissor, y.viewport));
+            for (v, w) in x.buffers.iter().zip(&y.buffers) {
+                assert_eq!((v.stride, v.size.min(0x1000)), (w.stride, w.size), "draw {k}");
+                same(v.va, w.va, w.size as u64);
+            }
+            if let (Some(i), Some(l)) = (x.index, y.index) {
+                assert_eq!((i.bits, i.va % 4), (l.bits, l.va % 4));
+                same(i.va, l.va, x.count as u64 * i.bits as u64 / 8);
+            }
+            let ours = y.push.as_ref().unwrap();
+            let d = &ui.pipes[ui.draws[k].pipe].push;
+            let mut seen = [false; 64];
+            for f in &d.fields {
+                let i = f.offset as usize / 4;
+                let size = match f.kind { Kind::ConstexprSampler | Kind::FetchedColor { .. } => 1, _ => 2 };
+                seen[i..i + size].fill(true);
+                let pair = |w: &[u32]| w[i] as u64 | (w[i + 1] as u64) << 32;
+                n.fields += 1;
+                match f.kind {
+                    Kind::Buffer { slot, .. } => {
+                        let b = ui.draws[k].buffers[&(f.stage, slot)];
+                        let len = ui.buffers[b.buffer].len() as u64 - b.offset;
+                        same(pair(push) + (1 << 31), pair(ours) + (1 << 31), len);
+                    }
+                    Kind::Texture { .. } => {
+                        assert_eq!(push[i + 1], ours[i + 1]);
+                        let Some(e) = rd(s, IMAGES + 0x20 * push[i] as u64, 8) else { continue };
+                        let g = rd(j, IMAGES + 0x20 * ours[i] as u64, 8).unwrap();
+                        // Size, format and channel order; not the layout (bits 0-2, address, stride).
+                        assert_eq!((e[0] & !7, e[1], e[4] & 0x300), (g[0] & !7, g[1], g[4] & 0x300), "draw {k}: image {e:08x?} {g:08x?}");
+                        n.images += 1;
+                    }
+                    Kind::Sampler { .. } => {
+                        assert_eq!(push[i + 1], ours[i + 1]);
+                        for a in SAMPLER_ARRAYS {
+                            assert_eq!(rd(s, a + 0x10 * push[i] as u64, 4), rd(j, a + 0x10 * ours[i] as u64, 4), "draw {k}: sampler");
+                        }
+                        n.samplers += 1;
+                    }
+                    // Kept from another compile of the pipeline, whose own sampler lies at another element: the same sampler.
+                    Kind::ConstexprSampler => {
+                        for a in SAMPLER_ARRAYS {
+                            assert_eq!(rd(s, a + 0x10 * push[i] as u64, 4), rd(j, a + 0x10 * ours[i] as u64, 4), "draw {k}: the shader's sampler");
+                        }
+                        n.samplers += 1;
+                    }
+                    _ => assert_eq!(push[i..i + size], ours[i..i + size], "draw {k}: {:?}", f.kind),
+                }
+            }
+            // Past the block's length Vulkan leaves an earlier pipeline's bytes; no program loads them.
+            for i in (0..d.len as usize / 4).filter(|&i| !seen[i]) {
+                assert_eq!(push[i], ours[i], "draw {k}: push word {i}");
+            }
+            n.draws += 1;
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct Compared { passes: usize, whole: usize, draws: usize, bytes: u64, fields: usize, images: usize, samplers: usize, most: usize, addresses: usize }
+
+    /// Recorded passes of iOS's through the whole path (description, job, target words, check), each compared with its recording.
+    #[test]
+    fn recorded_passes_become_jobs_that_read_the_same() {
+        let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
+        if g.is_empty() { return println!("SKIP: no recorded grabs") }
+        let (pipes, kept) = compiles(&g);
+        let (mut kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
+        let mut n = Compared::default();
+        #[cfg(feature = "ui")]
+        let mut shared = (Compared::default(), 0, 0);
+        let mut not: BTreeMap<String, usize> = BTreeMap::new();
+        let mut done = std::collections::HashSet::new();
+        for (name, s) in &g {
+            for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
+                for o in (0..b.words.len()).step_by(512) {
+                    let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
+                    // Its own words tell a stream from its copies in other grabs.
+                    if !done.insert((name.split(' ').next_back().map(str::to_owned), b.va + 4 * o as u64, b.words[o..o + r.stream_words].to_vec())) { continue }
+                    let rec = Recording { s, index: Default::default() };
+                    let (ui, taken) = match translate(&rec, &r.pass, &kept) {
+                        Ok(x) => x,
+                        Err(e) => { *not.entry(e.into()).or_default() += 1; continue }
+                    };
+                    let job = match build(&base, &pipes, &ui, None) {
+                        Ok(j) => j,
+                        Err(e) => { *not.entry(e.split(" (draw").next().unwrap().chars().take(90).collect()).or_default() += 1; continue }
+                    };
+                    let (desc, finished) = kicker.finish(&job.snap, false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                    let hidden = crate::pvrexec::reserved(&desc);
+                    // What the fix of ui1 is: the pass stores the word every one of its pixel programs writes.
+                    let stored = vcown::colour0(&rd(&finished, smelt_cmd::fixed::U_EOR, 10).unwrap());
+                    let back = multi::read(&|a, k| rd(&finished, a, k), STREAM).unwrap().pass;
+                    for p in &back.pipes {
+                        assert_eq!(stored, written(&usc(&|a, k| rd(&finished, a, k), p).unwrap()[1]), "{name}");
+                    }
+                    let c = check(&base, &finished, &job, &ui, &pipes, &desc, &hidden).unwrap_or_else(|e| panic!("{name} {:#x}: {e}", b.va + 4 * o as u64));
+                    compare(&rec, &r.pass, &taken, &finished, &ui, &mut n);
+                    // Again with its textures, and the target where we can, in memory of their own.
+                    #[cfg(feature = "ui")]
+                    {
+                        let (s, pictures, target) = crate::uishared::tests::all_shared(&base, &pipes, &kicker, &ui);
+                        compare(&rec, &r.pass, &taken, &s, &ui, &mut shared.0);
+                        shared = (shared.0, shared.1 + pictures, shared.2 + target as usize);
+                    }
+                    n.passes += 1;
+                    n.whole += (taken.len() == r.pass.draws.len()) as usize;
+                    n.addresses += c.addresses;
+                    n.most = n.most.max(c.draws);
+                    // One in twenty to the end: the fake kernel gets every buffer, and holds the job's words at the kick.
+                    if n.passes % 20 == 1 {
+                        kicks.lock().unwrap().clear();
+                        kicker.kick_finished(&desc, &finished, None).map_err(|e| format!("{e:?}")).unwrap();
+                        let k = kicks.lock().unwrap();
+                        let mem = &k[0].0;
+                        for &(a, len) in &job.ours {
+                            let w: Vec<u8> = finished.bufs.iter().find(|b| b.va == a).unwrap().words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            if a >> 32 == 0xf0 && !mem.contains_key(&a) { panic!("{a:#x} not given to the kernel") }
+                            assert!(mem[&a][..] == w[..] && w.len() as u64 == len, "{name}: buffer {a:#x}");
+                        }
+                    }
+                }
+            }
+        }
+        println!("UI {n:?}");
+        #[cfg(feature = "ui")]
+        println!("UI in shared memory: {shared:?} (pictures, targets)");
+        for (e, k) in &not { println!("UI   not taken {k}: {e}") }
+        assert!(n.passes > 0);
+    }
+
+    /// A small recorded pass, finished: what the check is tried on.
+    fn small(load: bool) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
+        let (dir, base) = base()?;
+        let g = grabs();
+        let (pipes, kept) = compiles(&g);
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let reload = Reload([1; 19]);
+        for (_, s) in &g {
+            for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
+                for o in (0..b.words.len()).step_by(512) {
+                    let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
+                    let rec = Recording { s, index: Default::default() };
+                    let Ok((mut ui, _)) = translate(&rec, &r.pass, &kept) else { continue };
+                    if ui.draws.len() < 3 || ui.textures.len() < 2 || ui.pipes.len() < 2 { continue }
+                    ui.draws.truncate(3);
+                    ui.load = load;
+                    // The reload program and capshare1's pass keep colour 0 at tile word 0.
+                    if load { ui.pipes.iter_mut().for_each(|p| p.colour0 = Some(0)) }
+                    let job = build(&base, &pipes, &ui, Some(&reload)).unwrap();
+                    let (desc, s) = kicker.finish(&job.snap, load).map_err(|e| format!("{e:?}")).unwrap();
+                    return Some((base, pipes, ui, job, desc, s));
+                }
+            }
+        }
+        None
+    }
+
+    /// Every word of the job that names an address, moved off by a lot: the check must say no to each. What it lets through is listed, and
+    /// is no address.
+    #[test]
+    fn no_wrong_address_passes_the_check() {
+        let Some((base, pipes, ui, mut job, desc, s)) = small(false) else { return println!("SKIP: no recorded grabs") };
+        let hidden = crate::pvrexec::reserved(&desc);
+        let run = |s: &Snapshot, job: &Job| check(&base, s, job, &ui, &pipes, &desc, &hidden);
+        println!("UI {:?}", run(&s, &job).unwrap());
+        let mut let_through: BTreeMap<(String, usize), usize> = BTreeMap::new();
+        let mut tried = 0;
+        let mut t = s.clone();
+        // Addresses are kept as they are, >> 2, >> 3 or >> 4, in one word or two: both changes leave every buffer of ours.
+        let changes = |old: u32| [old ^ 0x0800_0000, old.wrapping_add(0x0140_0000)];
+        // As if `build` had laid the wrong word out: in its own list too, so only what the check reads out of the job can say no.
+        for (b, i) in job.built.blocks.iter().enumerate().flat_map(|(b, x)| (0..x.words.len()).map(move |i| (b, i))).collect::<Vec<_>>() {
+            let (va, part) = (job.built.blocks[b].va + 4 * i as u64, format!("{:?}", job.built.blocks[b].part));
+            let Some((old, o)) = job.built.blocks[b].words[i] else { continue };
+            let (tb, k) = t.find(va, 1).unwrap();
+            let was = t.bufs[tb].words[k];
+            for x in changes(old) {
+                (t.bufs[tb].words[k], job.built.blocks[b].words[i]) = (x, Some((x, o)));
+                if run(&t, &job).is_ok() { *let_through.entry((part.clone(), i)).or_default() += 1 }
+                tried += 1;
+            }
+            (t.bufs[tb].words[k], job.built.blocks[b].words[i]) = (was, Some((old, o)));
+            // And written over behind `build`'s back. (The pass's own words are not `build`'s.)
+            if !(part == "Term" && i >= job.built.count_word + 2) {
+                t.bufs[tb].words[k] ^= 1;
+                assert!(run(&t, &job).is_err(), "{part} word {i}");
+                t.bufs[tb].words[k] = was;
+            }
+        }
+        let mut one = |va: u64, what: String, i: usize| {
+            let (b, k) = t.find(va, 1).unwrap();
+            let old = t.bufs[b].words[k];
+            for x in changes(old) {
+                t.bufs[b].words[k] = x;
+                if run(&t, &job).is_ok() { *let_through.entry((what.clone(), i)).or_default() += 1 }
+                tried += 1;
+            }
+            t.bufs[b].words[k] = old;
+        };
+        for i in 0..8 * ui.textures.len() { one(IMAGES + 0x20 * IMAGE_FIRST as u64 + 4 * i as u64, "Image".into(), i % 8) }
+        for i in 0..4 { one(0x80_0002_0e00 + 4 * i as u64, "Record".into(), i) }
+        for i in 0..10 { one(0xda_0002_0080 + 4 * i as u64, "Background".into(), i) }
+        println!("UI {tried} changes tried; let through:");
+        for (k, n) in &let_through { println!("UI   {k:?} {n}") }
+        // Constants, sizes, tiles, clear values and the background's DMA controls: none names memory.
+        // Background: a gap, and past its nine words. State of a first draw: item 2 (stencil), 10 (tiles), 16, 19, 20, 22 and 23, constants of
+        // `multi::build`. Streams: zeros, and the marks of a list's last rectangle. Term: the target's tiles, a zero.
+        const NO_ADDRESS: [(&str, &[usize]); 6] = [("Background", &[3, 9]), ("State", &[3, 6, 7, 14, 17, 18, 20, 21, 22]), ("StreamHead", &[5]),
+            ("StreamState", &[4, 8]), ("StreamVertex", &[5]), ("Term", &[1, 2])];
+        assert!(let_through.keys().all(|(p, i)| NO_ADDRESS.iter().any(|(q, w)| p == q && w.contains(i))), "an address the check does not follow");
+    }
+
+    /// A pass that loads c0, against the vendor's own of the same shape, size and layout (capshare1 `p3_ld_780x1740`): the whole 3D command
+    /// but for where things lie, the background's words, and the target's image states.
+    #[test]
+    fn a_loading_pass_has_the_vendors_words() {
+        let out = PathBuf::from(std::env::var("PVRSP").unwrap_or_default()).join("capshare1/out");
+        let Ok(cap) = Snapshot::load_capture(&out, "p3_ld_780x1740") else { return println!("SKIP: no capshare1") };
+        let Some((base, pipes, ui, job, desc, s)) = small(true) else { return println!("SKIP: no recorded grabs") };
+        check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+        let (ours, theirs) = (&s.parts["3D"], &cap.parts["3D"]);
+        let differ: Vec<usize> = (0..ours.len()).filter(|&i| ours[i] != theirs[i]).map(|i| 4 * i).collect();
+        let bg = |s: &Snapshot| {
+            let d = s.parts["3D"][0x1d0 / 4] as u64 + PDS;
+            let x = rd(s, d, 7).unwrap();
+            let at = |i: usize| rd(s, x[i] as u64 | (x[i + 1] as u64) << 32, (x[i + 2] & 0xfff) as usize).unwrap();
+            (x[2], x[6], at(0), at(4))
+        };
+        let (a, b) = (bg(&s), bg(&cap));
+        // c1 and c2 are cleared to 0 here, to other values there.
+        assert_eq!((a.0, a.1, a.2[0], &a.3), (b.0, b.1, b.2[0], &b.3));
+        assert_eq!((a.2.len(), &a.2[1..]), (b.2.len(), &[0; 3][..]));
+        let state = |s: &Snapshot, a: u64| {
+            let mut w = rd(s, a, 10).unwrap();
+            w[2] = 0; // the target's address
+            w
+        };
+        let ts = state(&s, LOAD_STATE);
+        assert_eq!(ts, state(&s, LOAD_STATE + 0x40));
+        assert_eq!(rd(&s, LOAD_STATE, 3).unwrap()[2] as u64 | GEN, desc.layout.image);
+        assert_eq!(rd(&s, smelt_cmd::fixed::U_BG, 19).unwrap(), [1; 19]);
+        // Where the PDS data of render, background and end of tile lie, and the buffer at + 0x90; and the size words, which the vendor rounds
+        // up to 8 for several attachments: ours are the exact ones, the vendor's for one attachment. Every displayPresent frame ran so.
+        assert_eq!(differ, [0x54, 0x68, 0x6c, 0x74, 0x78, 0x7c, 0x80, 0x84, 0x88, 0x90, 0x1d0, 0x1e8]);
+        let one = Snapshot::load_capture(&out, "t_bgra8_780x1740").unwrap();
+        assert_eq!(ours[0x68 / 4..0x8c / 4], one.parts["3D"][0x68 / 4..0x8c / 4]);
+    }
+}

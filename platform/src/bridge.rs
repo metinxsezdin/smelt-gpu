@@ -30,7 +30,7 @@ fn no(class: &str, detail: impl Into<String>) -> Refusal {
 
 /// The queue's fence pair: ordering between this queue's passes, which the hook offers in commit
 /// order (as the decoded fixture leaves them out, tests/ios_rings.rs); skipped, not refused.
-const FENCES: [&str; 2] = ["updateFence:afterStages:", "waitForFence:beforeStages:"];
+pub(crate) const FENCES: [&str; 2] = ["updateFence:afterStages:", "waitForFence:beforeStages:"];
 
 /// The draws a record holds (the counter's second count).
 pub fn draws(rec: &PassRecord) -> u64 {
@@ -210,6 +210,32 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
     Ok(CommandList { command_buffer: ObjId::default(), cmds, refs })
 }
 
+/// A recorded pipeline's push block as [`crate::pushbind`] takes it.
+#[cfg(feature = "ui")]
+pub fn push(p: &reims_vgpu_vulkan::offload::PushFields) -> crate::pushbind::Push {
+    use crate::pushbind::{Binding, Field, Kind, Push, Stage};
+    use reims_vgpu_vulkan::offload::PushValue as V;
+    let kind = |v| match v {
+        V::Buffer { slot, mask } => Kind::Buffer { slot, mask },
+        V::Bounds { slot } => Kind::Bounds { slot },
+        V::Texture { slot } => Kind::Texture { slot },
+        V::Sampler { slot } => Kind::Sampler { slot },
+        V::ZeroAddress => Kind::ZeroAddress,
+        V::ConstexprSampler => Kind::ConstexprSampler,
+        V::FetchedColor { color } => Kind::FetchedColor { color },
+        V::Other(name) => Kind::Other(name),
+    };
+    Push {
+        len: p.len,
+        ranges: p.ranges,
+        // A field in a parameter block is left out: `blocks` refuses the pipeline.
+        fields: p.fields.iter().filter(|f| !f.in_block)
+            .map(|f| Field { stage: if f.stage == 0 { Stage::Vertex } else { Stage::Fragment }, offset: f.offset, kind: kind(f.value) }).collect(),
+        blocks: p.blocks.map(|b| b.map(|(len, _)| len)),
+        bindings: p.bindings.iter().map(|&(binding, slot, stride)| Binding { binding, slot, stride }).collect(),
+    }
+}
+
 fn fn_ref(f: &Arc<RecFn>) -> Result<FnRef, Refusal> {
     let library_hash = f.library_hash.ok_or_else(|| no("bridge-library", format!("{}: library made before the hook was on", f.name)))?;
     Ok(FnRef { library_hash, function: f.name.clone(), constants: f.constants.clone() })
@@ -305,6 +331,7 @@ mod tests {
             raster_sample_count: 1,
             depth_pixel_format: 0,
             stencil_pixel_format: 0,
+            #[cfg(feature = "ui")] write_masks: vec![], #[cfg(feature = "ui")] steps: vec![], #[cfg(feature = "ui")] push: None,
         }));
         for (id, len) in [(20, 64), (21, 32)] {
             rec.buffers.insert(id, RecBuffer::new(len, move || Some(vec![0; len as usize])));
@@ -314,7 +341,7 @@ mod tests {
             RecCmd::VertexBuffer { buffer: 20, offset: 0, index: 0 },
             RecCmd::VertexBuffer { buffer: 21, offset: 0, index: 1 },
             RecCmd::FragmentTexture { texture: Some(5), index: 0 },
-            RecCmd::FragmentSampler { filters: Some([1, 1, 0]), index: 0 },
+            RecCmd::FragmentSampler { filters: Some([1, 1, 0]), index: 0, #[cfg(feature = "ui")] sampler: None },
             RecCmd::Draw { primitive: 4, start: 0, count: 4 },
         ];
         let list = command_list(&rec).unwrap();
@@ -323,5 +350,22 @@ mod tests {
         let job = crate::pvrexec::plan_ios(&list, &crate::pvrexec::IosTable::open()).unwrap();
         let tex0 = job.draws[0].fragment_tex0_bytes.as_ref().unwrap();
         assert!(tex0.is_empty() && tex0.late == Some(late));
+    }
+
+    /// displayPresent's description, as rt gives it, becomes the binder's.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_recorded_push_block_is_the_binders() {
+        use crate::pushbind::{Field, Kind, Refusal, Stage, write};
+        use reims_vgpu_vulkan::offload::{PushFieldAt, PushFields, PushValue as V};
+        let f = |stage, offset, value| PushFieldAt { stage, offset, in_block: false, value };
+        let mut p = PushFields { len: 104, ranges: [Some((0, 64)), Some((64, 104))], blocks: [None; 2], bindings: vec![(0, 1, Some(48))],
+            fields: vec![f(0, 0, V::Buffer { slot: 0, mask: 15 }), f(1, 64, V::Texture { slot: 0 }), f(1, 72, V::ConstexprSampler)] };
+        let q = push(&p);
+        assert_eq!(q.fields[1], Field { stage: Stage::Fragment, offset: 64, kind: Kind::Texture { slot: 0 } });
+        assert_eq!((q.len, q.ranges, q.bindings[0].stride), (104, p.ranges, Some(48)));
+        p.blocks[1] = Some((32, 64));
+        p.fields.push(PushFieldAt { in_block: true, ..f(1, 0, V::Other("TextureLevels")) });
+        assert_eq!(write(&push(&p), &Default::default(), &[0; 64]).unwrap_err(), Refusal::ParameterBlock(Stage::Fragment));
     }
 }

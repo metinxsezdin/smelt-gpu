@@ -451,7 +451,7 @@ mod tests {
 
 /// The scratch draws recorded on the phone (shadow103 and shadow104), whose blocks [`write()`] must give word for word.
 #[cfg(test)]
-mod grabs {
+pub(crate) mod grabs {
     use super::tests::parse;
     use super::*;
     use smelt_cmd::snap::Snapshot;
@@ -609,6 +609,16 @@ mod grabs {
             Kind::FetchedColor { .. } => "colour",
             Kind::Other(n) => n,
         })).collect()
+    }
+
+    /// The first description of a recorded compile, from its programs' DMAs and its scratch draw's block; None for a pair not in the tables.
+    /// (Which slots hold what is open where two descriptions differ in slots alone.)
+    pub(crate) fn describe(c: &crate::manydraws::Compiled) -> Option<Push> {
+        use smelt_cmd::multi::{Dma, Src};
+        let first = |d: &[Dma]| d.iter().find_map(|d| match d.src { Src::Push(o) => Some((o as u64, d.words)), _ => None });
+        let (v, f) = (first(&c.pipeline.shared_dma), first(&c.pipeline.frag_dma));
+        DESCRIPTIONS.iter().chain(&MORE).map(|d| parse(d)).find(|p| locate(p, v, f).is_ok()
+            && write(p, &resources(p, None, &c.push), &c.push).is_ok_and(|b| b.words == c.push[..b.words.len()] && c.push[b.words.len()..].iter().all(|&x| x == 0)))
     }
 
     /// The offsets follow from the kinds: metal2vulkan's `lower/push.rs`, read and written down again. Each field at the next

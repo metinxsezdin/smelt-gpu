@@ -1,0 +1,1154 @@
+//! iOS's own UI passes on Smelt beside Vulkan (`SMELT_UI=1`, shadow mode only): Vulkan draws every pass as always; of some, Smelt draws
+//! the same into its own memory after Vulkan is done, and the two pictures are compared. Nothing of iOS's is written.
+//!
+//! Three threads. The guest's, at `endEncoding` ([`Ui::after`]): is this a pass we can draw, are its pipelines compiled, is it our turn?
+//! If so, its command buffer copies the textures and colour 0 right behind the pass. The hook's ([`UiExec::try_pass`]): takes the bytes of
+//! the pass's buffers at once and answers "not mine", so nothing ever waits for us. Ours, "smelt-ui": compiles pipelines, waits for the
+//! copies, builds (`uipass::build`), checks (`uipass::check`), submits, compares, writes the log and the dumps. One pass at a time.
+//!
+//! Switches (all read once, at the start):
+//! - `SMELT_UI=1`: on. Anything else: this file does nothing.
+//! - `SMELT_UI_MAX` (40): submits in this run; then quiet. `SMELT_UI_EACH` (3): submits of one shape (its functions, load, attachments).
+//! - `SMELT_UI_LOAD=1`: also passes that load colour 0, once a pass that clears it came out equal; needs `reload3.bin` beside pm4's files.
+//! - `SMELT_UI_SHARED=1`: a pass that came out equal once more with iOS's own textures in place (`uishared`).
+//! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, and up to three `bad-N` with both pictures.
+//!
+//! A hang, a fault, or a poisoned device ends it for the process: no further submit, and the hook turns itself off.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use reims_vgpu_vulkan::offload::{self, Late, OffloadExecutor, PassRecord, PassView, Pixels, RecCmd, RecPipeline, RecSampler, RecTexture};
+use smelt_cmd::draws::Rect;
+use smelt_cmd::mtlstate::{self, MtlSampler};
+use smelt_cmd::multi::Topology;
+use smelt_cmd::snap::Snapshot;
+use smelt_cmd::texstate;
+
+use crate::hybrid::Step;
+use crate::iosgpu::{IosBase, ReplayKicker};
+use crate::pushbind::{Kind, Push, Stage};
+use crate::sync::FenceWait;
+use crate::uipass::{self, Bind, Pipe, Pipes, Reload, Sampler, Texture, BGRA8, TARGET};
+use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
+use crate::vendorgrab::RETRY;
+
+/// Why a pass is not ours: a class for the count, and the first detail seen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct No(pub String, pub String);
+
+fn no<T>(class: &str, detail: impl Into<String>) -> Result<T, No> {
+    Err(No(class.into(), detail.into()))
+}
+
+/// "refused: class: detail" of `uipass` and below.
+pub(crate) fn no_of(e: &str) -> No {
+    let e = e.strip_prefix("refused: ").unwrap_or(e);
+    match e.split_once(": ") {
+        Some((c, d)) if !c.contains(' ') => No(c.into(), d.into()),
+        _ => No("build".into(), e.into()),
+    }
+}
+
+/// A recorded pass as `uipass::Ui` without any bytes: its objects by the record's numbers.
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub width: u32,
+    pub height: u32,
+    pub load: bool,
+    /// Colour 0's load action is dontCare.
+    pub undefined: bool,
+    pub pipelines: Vec<Arc<RecPipeline>>,
+    pub draws: Vec<uipass::Draw>,
+    pub buffers: Vec<u64>,
+    /// The texture, its word, its swizzle.
+    pub textures: Vec<(u64, u32, [u32; 4])>,
+    pub samplers: Vec<(RecSampler, [u64; 3])>,
+    /// What the run counts as the same pass again.
+    pub shape: String,
+}
+
+/// metal2vulkan's word and swizzle of a texture ([`RecTexture::sampled`]; a test has none).
+pub type Sampled = fn(&RecTexture) -> Option<(u32, [u32; 4])>;
+
+const LOAD: u64 = 1;
+const CLEAR: u64 = 2;
+
+fn pipeline(p: &RecPipeline, colors: &[(u64, u64)]) -> Result<Push, No> {
+    let name = || format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("-", |f| f.name.as_str()));
+    if p.fragment.is_none() {
+        return no("ui-pipeline", format!("{}: no fragment function", name()));
+    }
+    if p.depth_pixel_format != 0 || p.stencil_pixel_format != 0 {
+        return no("ui-depth", format!("{}: depth format {}, stencil format {}", name(), p.depth_pixel_format, p.stencil_pixel_format));
+    }
+    if p.raster_sample_count > 1 {
+        return no("ui-samples", format!("{}: {} samples", name(), p.raster_sample_count));
+    }
+    if p.colors != colors {
+        return no("ui-attachments", format!("{}: made for {:?}, the pass has {colors:?}", name(), p.colors));
+    }
+    if let Some(s) = p.steps.iter().find(|s| (s.1, s.2) != (1, 1)) {
+        return no("ui-vertex-step", format!("{}: buffer {} steps by function {}, rate {}", name(), s.0, s.1, s.2));
+    }
+    let Some(f) = &p.push else { return no("ui-push", format!("{}: no push block", name())) };
+    let push = crate::bridge::push(f);
+    if push.blocks.iter().any(Option::is_some) {
+        return no("ui-push", format!("{}: fields in a parameter block", name()));
+    }
+    if push.bindings.iter().any(|b| b.stride.is_none()) {
+        return no("ui-vertex", format!("{}: a stride set at each bind", name()));
+    }
+    for f in &push.fields {
+        match f.kind {
+            Kind::Other(n) => return no("ui-push", format!("{}: a field {n}", name())),
+            Kind::Texture { .. } | Kind::Sampler { .. } if f.stage == Stage::Vertex => return no("ui-vertex-texture", name()),
+            _ => {}
+        }
+    }
+    Ok(push)
+}
+
+fn whole(x: u64) -> Option<u32> {
+    let x = f64::from_bits(x);
+    (x.fract() == 0.0 && (0.0..=16384.0).contains(&x)).then_some(x as u32)
+}
+
+/// Whether we can draw `rec`, and as what. No bytes are read.
+pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
+    let mut colors = rec.colors.clone();
+    colors.sort_by_key(|c| c.index);
+    let formats: Vec<(u64, u64)> = colors.iter().map(|c| (c.index, rec.textures.get(&c.texture).map_or(0, |t| t.pixel_format))).collect();
+    let Some(c0) = colors.first().filter(|c| c.index == 0) else { return no("ui-attachments", "no colour 0") };
+    let Some(t0) = rec.textures.get(&c0.texture) else { return no("ui-attachments", "colour 0 is not recorded") };
+    if t0.pixel_format != BGRA8 {
+        return no(&format!("ui-target-format:{}", t0.pixel_format), format!("{}x{}", t0.width, t0.height));
+    }
+    // What the 3-target layout holds behind colour 0 (`passes::ios_attachments`), none of it ever stored.
+    if !matches!(formats[1..], [] | [(1, 115)] | [(1, 115), (2, 55)]) {
+        return no("ui-attachments", format!("{formats:?}"));
+    }
+    if t0.texture_type != 2 || t0.sample_count > 1 {
+        return no("ui-samples", format!("colour 0 of type {}, {} samples", t0.texture_type, t0.sample_count));
+    }
+    let (width, height) = (t0.width as u32, t0.height as u32);
+    if t0.width == 0 || t0.height == 0 || t0.width > TARGET.0 as u64 || t0.height > TARGET.1 as u64 {
+        return no("ui-size", format!("{}x{}", t0.width, t0.height));
+    }
+    if c0.store != 1 || colors[1..].iter().any(|c| c.store != 0) {
+        return no("ui-store", format!("store actions {:?}", colors.iter().map(|c| c.store).collect::<Vec<_>>()));
+    }
+    if colors[1..].iter().any(|c| c.load == LOAD) {
+        return no("ui-load", "colour 1 or 2 is loaded");
+    }
+    if colors.iter().any(|c| c.load == CLEAR && c.clear.iter().any(|&x| f64::from_bits(x) != 0.0)) {
+        return no("ui-clear-colour", format!("{:?}", colors.iter().map(|c| c.clear.map(f64::from_bits)).collect::<Vec<_>>()));
+    }
+
+    let mut out = Plan { width, height, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], samplers: vec![], shape: String::new() };
+    let mut pushes: Vec<Push> = Vec::new();
+    let mut pipe: Option<usize> = None;
+    let mut buffers: HashMap<(Stage, u64), (u64, u64)> = HashMap::new();
+    let mut textures: HashMap<u64, u64> = HashMap::new();
+    let mut samplers: HashMap<u64, (RecSampler, [u64; 3])> = HashMap::new();
+    let mut scissor = Rect { x: 0, y: 0, w: width, h: height };
+    let mut viewport = Ok((width, height));
+    let (mut cull, mut front) = (0, 0);
+    for c in &rec.cmds {
+        // (primitive, count, index buffer / type / offset, first vertex, instances)
+        let (primitive, count, index, first, instances) = match c {
+            RecCmd::Pipeline(None) => return no("ui-pipeline", "nil, or made before the hook was on"),
+            RecCmd::Pipeline(Some(id)) => {
+                let Some(p) = rec.pipelines.get(id) else { return no("ui-pipeline", "not recorded") };
+                pipe = Some(match out.pipelines.iter().position(|q| Arc::ptr_eq(p, q) || p == q) {
+                    Some(i) => i,
+                    None => {
+                        pushes.push(pipeline(p, &formats)?);
+                        out.pipelines.push(Arc::clone(p));
+                        pushes.len() - 1
+                    }
+                });
+                continue;
+            }
+            RecCmd::VertexBuffer { buffer, offset, index } => { buffers.insert((Stage::Vertex, *index), (*buffer, *offset)); continue }
+            RecCmd::FragmentBuffer { buffer, offset, index } => { buffers.insert((Stage::Fragment, *index), (*buffer, *offset)); continue }
+            RecCmd::VertexBufferOffset { offset, index } | RecCmd::FragmentBufferOffset { offset, index } => {
+                let stage = if matches!(c, RecCmd::VertexBufferOffset { .. }) { Stage::Vertex } else { Stage::Fragment };
+                let Some(b) = buffers.get_mut(&(stage, *index)) else { return no("ui-buffer", format!("an offset for {stage:?} buffer {index}, which is not bound")) };
+                b.1 = *offset;
+                continue;
+            }
+            RecCmd::FragmentTexture { texture, index } => {
+                match texture { Some(t) => textures.insert(*index, *t), None => textures.remove(index) };
+                continue;
+            }
+            RecCmd::FragmentSampler { filters, index, sampler } => {
+                match (filters, sampler) { (Some(f), Some(s)) => samplers.insert(*index, (*s, *f)), _ => samplers.remove(index) };
+                continue;
+            }
+            RecCmd::Viewport(v) => {
+                let [x, y, w, h, near, far] = v.map(f64::from_bits);
+                viewport = match (whole(v[2]), whole(v[3])) {
+                    (Some(w), Some(h)) if (x, y, near, far) == (0.0, 0.0, 0.0, 1.0) && w > 0 && h > 0 && w <= TARGET.0 && h <= TARGET.1 => Ok((w, h)),
+                    _ => Err(format!("{x} {y} {w} {h} depth {near} {far}")),
+                };
+                continue;
+            }
+            RecCmd::Scissor([x, y, w, h]) => {
+                let (x, y) = ((*x).min(width as u64), (*y).min(height as u64));
+                scissor = Rect { x: x as u32, y: y as u32, w: (*w).min(width as u64 - x) as u32, h: (*h).min(height as u64 - y) as u32 };
+                continue;
+            }
+            RecCmd::CullMode(m) => { cull = *m; continue }
+            RecCmd::FrontFacing(w) => { front = *w; continue }
+            // Without a depth or stencil attachment (`pipeline` holds that) it does nothing.
+            RecCmd::DepthStencil { .. } => continue,
+            RecCmd::Other(s) if crate::bridge::FENCES.contains(s) => continue,
+            RecCmd::Other(s) => return no(&format!("ui-command:{s}"), *s),
+            RecCmd::Draw { primitive, start, count } => (primitive, count, None, *start, 1),
+            RecCmd::DrawInstanced { primitive, start, count, instances } => (primitive, count, None, *start, *instances),
+            RecCmd::DrawIndexed { primitive, count, index_type, buffer, offset } => (primitive, count, Some((*buffer, *index_type, *offset)), 0, 1),
+            RecCmd::DrawIndexedInstanced { primitive, count, index_type, buffer, offset, instances } => (primitive, count, Some((*buffer, *index_type, *offset)), 0, *instances),
+        };
+        let topology = match primitive {
+            3 => Topology::Triangles,
+            4 => Topology::Strip,
+            p => return no("ui-primitive", format!("primitive {p}")),
+        };
+        if instances != 1 {
+            return no("ui-instances", format!("{instances} instances"));
+        }
+        if cull != 0 || front != 0 {
+            return no("ui-cull", format!("cull mode {cull}, front facing {front}"));
+        }
+        if *count < 3 || scissor.w == 0 || scissor.h == 0 {
+            continue; // draws nothing
+        }
+        let viewport = match &viewport { Ok(v) => *v, Err(v) => return no("ui-viewport", v.clone()) };
+        let (Ok(count), Ok(first)) = (u32::try_from(*count), u32::try_from(first)) else { return no("ui-size", format!("{count} vertices from {first}")) };
+        let Some(pi) = pipe else { return no("ui-pipeline", "a draw without one") };
+        let mut bind = |id: u64, offset: u64| -> Result<Bind, No> {
+            let Some(b) = rec.buffers.get(&id) else { return no("ui-buffer", "not recorded") };
+            if offset >= b.len {
+                return no("ui-buffer", format!("offset {offset} in {} bytes", b.len));
+            }
+            let buffer = out.buffers.iter().position(|&x| x == id).unwrap_or_else(|| { out.buffers.push(id); out.buffers.len() - 1 });
+            Ok(Bind { buffer, offset })
+        };
+        // Only what the pipeline reads: iOS leaves other things bound.
+        let mut d = uipass::Draw { pipe: pi, buffers: BTreeMap::new(), textures: BTreeMap::new(), samplers: BTreeMap::new(), topology, index: None, count, instances: 1, first,
+            base_vertex: 0, scissor, viewport };
+        let mut buffer = |stage: Stage, slot: u32| -> Result<(), No> {
+            let Some(&(id, offset)) = buffers.get(&(stage, slot as u64)) else { return no("ui-buffer", format!("{stage:?} buffer {slot} is not bound")) };
+            d.buffers.insert((stage, slot), bind(id, offset)?);
+            Ok(())
+        };
+        for b in &pushes[pi].bindings {
+            buffer(Stage::Vertex, b.slot)?;
+        }
+        let (mut mips, mut mipmapped) = (false, false);
+        for f in &pushes[pi].fields {
+            match f.kind {
+                Kind::Buffer { slot, .. } | Kind::Bounds { slot } => buffer(f.stage, slot)?,
+                Kind::Texture { slot } => {
+                    let Some(&id) = textures.get(&(slot as u64)) else { return no("ui-texture", format!("texture {slot} is not bound")) };
+                    let Some(t) = rec.textures.get(&id) else { return no("ui-texture", "not recorded") };
+                    if t.texture_type != 2 || t.sample_count > 1 || t.depth > 1 || t.array_length > 1 {
+                        return no("ui-texture-type", format!("type {}, {} samples, depth {}, {} slices", t.texture_type, t.sample_count, t.depth, t.array_length));
+                    }
+                    if ![1, 10, 55, 70, 80, 115].contains(&t.pixel_format) {
+                        return no(&format!("ui-texture-format:{}", t.pixel_format), format!("{}x{}", t.width, t.height));
+                    }
+                    if colors.iter().any(|c| c.texture == id) {
+                        return no("ui-texture", "the pass samples its own target");
+                    }
+                    mips |= t.mipmap_level_count > 1;
+                    let i = match out.textures.iter().position(|x| x.0 == id) {
+                        Some(i) => i,
+                        None => {
+                            let Some((word, swizzle)) = sampled(t) else { return no("ui-texture", "no word of it") };
+                            out.textures.push((id, word, swizzle));
+                            out.textures.len() - 1
+                        }
+                    };
+                    d.textures.insert((f.stage, slot), i);
+                }
+                Kind::Sampler { slot } => {
+                    let Some(s) = samplers.get(&(slot as u64)) else { return no("ui-sampler", format!("sampler {slot} is not bound, or without its state")) };
+                    mipmapped |= s.1[2] != 0;
+                    let i = out.samplers.iter().position(|x| x == s).unwrap_or_else(|| { out.samplers.push(*s); out.samplers.len() - 1 });
+                    d.samplers.insert((f.stage, slot), i);
+                }
+                Kind::ConstexprSampler => mipmapped = true, // its state is not recorded
+                _ => {}
+            }
+        }
+        if mips && mipmapped {
+            return no("ui-mipmaps", "a texture of several levels under a sampler that may read them");
+        }
+        if let Some((id, ty, offset)) = index {
+            let bits = match ty { 0 => 16, 1 => 32, t => return no("ui-index", format!("index type {t}")) };
+            d.index = Some((bind(id, offset)?, bits));
+        }
+        out.draws.push(d);
+    }
+    if out.draws.is_empty() {
+        return no("ui-empty", "no draw that draws");
+    }
+    let mut names: Vec<String> = out.pipelines.iter().map(|p| format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()))).collect();
+    names.sort();
+    names.dedup();
+    out.shape = format!("{} {} atts={}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
+    // The read comes at once, so its size is limited before it.
+    let texels = |t: &RecTexture| t.width * t.height * bytes_of(t.pixel_format);
+    let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().map(|t| texels(&rec.textures[&t.0])).sum::<u64>();
+    if bytes > uipass::DATA_MOST {
+        return no("ui-size", format!("the pass reads {bytes:#x} bytes"));
+    }
+    Ok(out)
+}
+
+/// Bytes a texel of the sampled formats.
+fn bytes_of(format: u64) -> u64 {
+    match format { 1 | 10 => 1, 115 => 8, _ => 4 }
+}
+
+/// The run's switches.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub most: u32,
+    pub each: u32,
+    pub load: bool,
+    pub dump: Option<PathBuf>,
+}
+
+impl Settings {
+    fn from_env() -> Settings {
+        let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        let n = |k: &str, d: u32| var(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        Settings { most: n("SMELT_UI_MAX", 40), each: n("SMELT_UI_EACH", 3), load: var("SMELT_UI_LOAD").as_deref() == Some("1"), dump: var("SMELT_UI_DUMP").map(PathBuf::from) }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Compile {
+    Asked,
+    /// The worker's pipeline of this number.
+    Done(usize),
+    Refused(No),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    Idle,
+    /// The pass of this number was told to copy; it has not reached `try_pass` yet.
+    Given(u64, Instant),
+    Taken,
+}
+
+/// A pass whose copies never came this far gives its turn back after this long (its hand-over was dropped).
+const GIVEN_FOR: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct Counts {
+    seen: u64,
+    submitted: u32,
+    equal: u32,
+    different: u32,
+    worst: (u64, u8),
+    waiting: u64,
+    enough: u64,
+    refused: BTreeMap<String, (u64, String)>,
+}
+
+struct State {
+    turn: Turn,
+    compiles: Vec<(Arc<RecPipeline>, Compile)>,
+    shapes: BTreeMap<String, u32>,
+    counts: Counts,
+    equal_clears: u32,
+    /// Why there is no submit any more; the first wins.
+    over: Option<String>,
+    /// It was a hang or a fault: the hook is to turn itself off.
+    fault: bool,
+    said: Option<(Instant, String)>,
+}
+
+enum Message {
+    Compile(Arc<RecPipeline>),
+    Pass(Box<Taken>),
+}
+
+/// A pass in our hands: what `plan` made of it, and its buffers' bytes as they were at its end.
+struct Taken {
+    seq: u64,
+    record: Arc<PassRecord>,
+    plan: Plan,
+    pipes: Vec<usize>,
+    buffers: Vec<Arc<Vec<u8>>>,
+}
+
+/// What the hook's threads share with ours.
+pub struct Ui {
+    settings: Settings,
+    sampled: Sampled,
+    state: Mutex<State>,
+    worker: Mutex<Sender<Message>>,
+}
+
+macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_args!($($t)*)) } }
+
+impl Ui {
+    fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
+        let counts = Counts { seen: 0, submitted: 0, equal: 0, different: 0, worst: (0, 0), waiting: 0, enough: 0, refused: BTreeMap::new() };
+        let state = State { turn: Turn::Idle, compiles: vec![], shapes: BTreeMap::new(), counts, equal_clears: 0, over: None, fault: false, said: None };
+        Ui { settings, sampled, state: Mutex::new(state), worker: Mutex::new(worker) }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn send(&self, m: Message) -> bool {
+        self.worker.lock().unwrap_or_else(|p| p.into_inner()).send(m).is_ok()
+    }
+
+    /// The end of a recorded pass, on the guest's thread: true makes its command buffer copy what we need.
+    pub fn after(&self, seq: u64, rec: &PassRecord) -> bool {
+        if self.state().over.is_some() {
+            return false;
+        }
+        let plan = plan(rec, self.sampled);
+        let mut s = self.state();
+        s.counts.seen += 1;
+        let ours = match plan {
+            Err(why) => {
+                s.refuse(why);
+                false
+            }
+            Ok(p) => self.turn(&mut s, seq, &p, rec.before.is_some()),
+        };
+        s.summary(false);
+        ours
+    }
+
+    fn turn(&self, s: &mut State, seq: u64, p: &Plan, before: bool) -> bool {
+        if s.over.is_some() {
+            return false;
+        }
+        if p.load && !self.settings.load {
+            s.refuse(No("ui-load".into(), "colour 0 is loaded, and SMELT_UI_LOAD is not 1".into()));
+            return false;
+        }
+        if s.shapes.get(&p.shape).is_some_and(|&n| n >= self.settings.each) {
+            s.counts.enough += 1;
+            return false;
+        }
+        let mut ready = true;
+        for q in &p.pipelines {
+            match s.compiles.iter().find(|(x, _)| Arc::ptr_eq(x, q) || x == q).map(|x| x.1.clone()) {
+                Some(Compile::Done(_)) => {}
+                Some(Compile::Asked) => ready = false,
+                Some(Compile::Refused(why)) => {
+                    s.refuse(why);
+                    return false;
+                }
+                None => {
+                    ready = false;
+                    s.compiles.push((Arc::clone(q), Compile::Asked));
+                    self.send(Message::Compile(Arc::clone(q)));
+                }
+            }
+        }
+        let free = match s.turn {
+            Turn::Idle => true,
+            Turn::Given(_, at) => at.elapsed() > GIVEN_FOR,
+            Turn::Taken => false,
+        };
+        // Without the earlier contents: no equal clearing pass yet, or it was not our turn as the pass began.
+        if !ready || !free || (p.load && !before) {
+            s.counts.waiting += 1;
+            return false;
+        }
+        s.turn = Turn::Given(seq, Instant::now());
+        true
+    }
+
+    /// A pass that loads its colour 0 begins: true copies that first.
+    pub fn before(&self, width: u64, height: u64, format: u64) -> bool {
+        let s = self.state();
+        self.settings.load && s.over.is_none() && s.equal_clears > 0 && s.turn == Turn::Idle
+            && format == BGRA8 && width <= TARGET.0 as u64 && height <= TARGET.1 as u64
+    }
+
+    fn take(&self, pass: &PassView) -> Result<(), No> {
+        let Some(record) = pass.record.clone() else { return Ok(()) };
+        let pipes = {
+            let mut s = self.state();
+            if !matches!(s.turn, Turn::Given(n, _) if n == pass.seq) {
+                return Ok(());
+            }
+            s.turn = Turn::Taken;
+            let plan = plan(&record, self.sampled)?;
+            let pipes = plan.pipelines.iter().map(|q| match s.compiles.iter().find(|(x, _)| Arc::ptr_eq(x, q) || x == q) {
+                Some((_, Compile::Done(i))) => Ok(*i),
+                _ => no("ui-pipeline", "not compiled"),
+            }).collect::<Result<Vec<_>, No>>()?;
+            (plan, pipes)
+        };
+        let (plan, pipes) = pipes;
+        // As they are now: once the GPU is done iOS may write the next frame's into them.
+        let buffers = plan.buffers.iter().map(|id| match rec_bytes(&record, *id) {
+            Some(b) => Ok(Arc::new(b)),
+            None => no("ui-buffer", "the CPU cannot read it"),
+        }).collect::<Result<Vec<_>, No>>()?;
+        if !self.send(Message::Pass(Box::new(Taken { seq: pass.seq, record, plan, pipes, buffers }))) {
+            return no("ui-worker", "its thread ended");
+        }
+        Ok(())
+    }
+}
+
+fn rec_bytes(rec: &PassRecord, id: u64) -> Option<Vec<u8>> {
+    let b = rec.buffers.get(&id)?;
+    b.bytes().filter(|x| x.len() as u64 == b.len)
+}
+
+impl State {
+    fn refuse(&mut self, No(class, detail): No) {
+        let e = self.counts.refused.entry(class).or_insert((0, detail));
+        e.0 += 1;
+    }
+
+    fn end(&mut self, why: String, fault: bool) {
+        self.fault |= fault;
+        if self.over.is_none() {
+            say!("{}no more submits in this process: {why}", if fault { "STOP: " } else { "" });
+            self.over = Some(why);
+            self.summary(true);
+        }
+    }
+
+    /// The summary line: when what it says of our own work changed, at most every 5 s, and at the end.
+    fn summary(&mut self, now: bool) {
+        let c = &self.counts;
+        let done = |f: fn(&Compile) -> bool| self.compiles.iter().filter(|(_, x)| f(x)).count();
+        let compiled = (done(|x| matches!(x, Compile::Done(_))), done(|x| matches!(x, Compile::Refused(_))), done(|x| *x == Compile::Asked));
+        let key = format!("{} {} {} {compiled:?} {} {}", c.submitted, c.equal, c.different, c.refused.len(), c.seen / 2000);
+        if !now && self.said.as_ref().is_some_and(|(at, k)| *k == key || at.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        let mut refused: Vec<_> = c.refused.iter().collect();
+        refused.sort_by_key(|(_, x)| std::cmp::Reverse(x.0));
+        say!("summary: seen {} submitted {} equal {} different {} (worst {} pixels, off by {}); waiting {} enough {}; pipelines {} compiled {} refused {} asked; refused {}",
+            c.seen, c.submitted, c.equal, c.different, c.worst.0, c.worst.1, c.waiting, c.enough, compiled.0, compiled.1, compiled.2,
+            refused.iter().map(|(k, (n, d))| format!("{k} {n} [{}]", d.chars().take(100).collect::<String>())).collect::<Vec<_>>().join(", "));
+        self.said = Some((Instant::now(), key));
+    }
+}
+
+/// The hook's executor: takes a pass whose turn it is and answers "not mine" for every one.
+struct UiExec(Arc<Ui>);
+
+impl OffloadExecutor for UiExec {
+    fn try_pass(&mut self, pass: &PassView) -> Result<Option<Pixels>, String> {
+        {
+            let s = self.0.state();
+            if s.fault {
+                return Err(format!("ui: {}", s.over.as_deref().unwrap_or("fault")));
+            }
+        }
+        if let Err(why) = self.0.take(pass) {
+            let mut s = self.0.state();
+            s.turn = Turn::Idle;
+            s.refuse(why);
+        }
+        Ok(None)
+    }
+}
+
+type Grab = Box<dyn FnMut(&Arc<RecPipeline>) -> Result<VendorFound, String> + Send>;
+type Words = fn(u64, usize) -> Option<Vec<u32>>;
+
+/// Our thread's own.
+struct Worker {
+    ui: Arc<Ui>,
+    base: IosBase,
+    kicker: ReplayKicker,
+    reload: Option<Reload>,
+    pipes: Pipes,
+    made: Vec<Pipe>,
+    grab: Grab,
+    /// The vendor driver's memory now ([`crate::vgrab_phone::read_words`]).
+    words: Words,
+    bad_dumps: u32,
+}
+
+/// Two pictures of `w` pixels a row, tight.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Difference {
+    pub pixels: u64,
+    /// Pixels off by one in some channel and no more.
+    pub by_one: u64,
+    pub most: u8,
+    pub first: Option<(u32, u32)>,
+    /// x0, y0, x1, y1 of all of them, the ends included.
+    pub rect: [u32; 4],
+}
+
+pub fn difference(a: &[u8], b: &[u8], w: u32) -> Difference {
+    let mut d = Difference { rect: [u32::MAX, u32::MAX, 0, 0], ..Default::default() };
+    for (i, (p, q)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
+        let off = p.iter().zip(q).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+        if off == 0 {
+            continue;
+        }
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        d.pixels += 1;
+        d.by_one += (off == 1) as u64;
+        d.most = d.most.max(off);
+        d.first.get_or_insert((x, y));
+        d.rect = [d.rect[0].min(x), d.rect[1].min(y), d.rect[2].max(x), d.rect[3].max(y)];
+    }
+    if d.pixels == 0 {
+        d.rect = [0; 4];
+    }
+    d
+}
+
+/// A copy's bytes, rows without gaps.
+fn wait(late: &Late, row: usize, rows: usize, until: Instant) -> Result<Vec<u8>, String> {
+    let b = late.wait(until.saturating_duration_since(Instant::now()))?;
+    if b.bytes_per_row < row || b.len < b.bytes_per_row * (rows - 1) + row {
+        return Err(format!("{} bytes, rows of {}, for {rows} rows of {row}", b.len, b.bytes_per_row));
+    }
+    // SAFETY: `len` bytes from `address`, valid and not written while `b` lives (`LateBytes`).
+    let all = unsafe { std::slice::from_raw_parts(b.address as *const u8, b.len) };
+    Ok((0..rows).flat_map(|y| &all[y * b.bytes_per_row..][..row]).copied().collect())
+}
+
+/// A sampler's entries in the process's three arrays, and word 1 checked against our own rule where that has the sampler's state.
+fn sampler(words: Words, s: &RecSampler, filters: [u64; 3]) -> Result<Sampler, No> {
+    let mut entries = [[0; 4]; 3];
+    for (e, a) in entries.iter_mut().zip(SAMPLER_ARRAYS) {
+        let w = words(a + 0x10 * s.element as u64, 4).and_then(|w| <[u32; 4]>::try_from(w).ok());
+        let Some(w) = w else { return no("ui-sampler", format!("element {} of the array {a:#x} cannot be read", s.element)) };
+        *e = w;
+    }
+    let m = MtlSampler { min_filter: filters[0] as u32, mag_filter: filters[1] as u32, mip_filter: filters[2] as u32, s: s.address[0] as u32, t: s.address[1] as u32, r: s.address[2] as u32,
+        max_anisotropy: s.max_anisotropy, normalized: s.normalized, compare: s.compare as u32, lod_average: s.lod_average, reduction: s.reduction as u32,
+        lod_min: f32::from_bits(s.lod[0]), lod_max: f32::from_bits(s.lod[1]), lod_bias: f32::from_bits(s.lod[2]), border: s.border_color as u32 };
+    if let Ok(ours) = mtlstate::sampler_from_metal(&m).and_then(|s| texstate::sampler(&s))
+        && ours[1] != entries[0][1]
+    {
+        return no("ui-sampler", format!("element {} holds {:08x?}, its state gives {ours:08x?}", s.element, entries[0]));
+    }
+    Ok(Sampler { entries, word: s.word })
+}
+
+/// The most of a job written to disk: larger ones are not.
+const DUMP_MOST: usize = 32 << 20;
+
+impl Worker {
+    fn run(mut self, from: Receiver<Message>) {
+        while let Ok(m) = from.recv() {
+            let ui = Arc::clone(&self.ui);
+            match m {
+                Message::Compile(p) => {
+                    if ui.state().over.is_some() {
+                        continue;
+                    }
+                    let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile(&p))).unwrap_or_else(|_| no("ui-compile", "panicked"));
+                    let mut s = ui.state();
+                    if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, &p)) {
+                        x.1 = match got { Ok(i) => Compile::Done(i), Err(e) => Compile::Refused(e) };
+                    }
+                }
+                Message::Pass(t) => {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pass(&t)));
+                    let mut s = ui.state();
+                    s.turn = Turn::Idle;
+                    match r {
+                        Ok(Ok(())) => {}
+                        Ok(Err(why)) => {
+                            say!("pass {} not drawn: {}: {}", t.seq, why.0, why.1);
+                            s.refuse(why);
+                        }
+                        Err(_) => s.end(format!("pass {}: a panic", t.seq), true),
+                    }
+                    if s.counts.submitted >= ui.settings.most {
+                        s.end(format!("SMELT_UI_MAX={} reached", ui.settings.most), false);
+                    }
+                    s.summary(false);
+                }
+            }
+        }
+    }
+
+    fn compile(&mut self, p: &Arc<RecPipeline>) -> Result<usize, No> {
+        let name = format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
+        let mut last = String::new();
+        for t in 0..crate::vendorgrab::MAX_RETRIES {
+            if t > 0 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            match (self.grab)(p) {
+                Ok(f) => {
+                    let Some(push) = &p.push else { return no("ui-push", name) };
+                    let made = self.pipes.add(&f, crate::bridge::push(push)).map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
+                    if made.colour0.is_none() && t + 1 < crate::vendorgrab::MAX_RETRIES {
+                        last = "its pass's end-of-tile program is not in the dump".into();
+                        continue;
+                    }
+                    say!("compiled {name} {:?} (try {}), colour 0 at tile word {:?}", p.colors, t + 1, made.colour0);
+                    self.made.push(made);
+                    return Ok(self.made.len() - 1);
+                }
+                Err(e) if e.starts_with(RETRY) || crate::vendorgrab::may_pass(&e) => last = e,
+                Err(e) => return no("ui-compile", format!("{name}: {e}")),
+            }
+        }
+        no("ui-compile", format!("{name}: {last}"))
+    }
+
+    /// Draws `t` and compares. Whatever goes wrong before the submit is a refusal; after it, the end of the run.
+    fn pass(&mut self, t: &Taken) -> Result<(), No> {
+        let p = &t.plan;
+        let ui = Arc::clone(&self.ui);
+        if let Some(why) = ui.state().over.clone() {
+            return no("ui-over", why);
+        }
+        let until = Instant::now() + Duration::from_secs(2);
+        let copy = |l: Option<&Late>, row: usize, rows: usize, what: &str| -> Result<Vec<u8>, No> {
+            let Some(l) = l else { return no("ui-copy", format!("{what}: none asked for")) };
+            wait(l, row, rows, until).map_err(|e| No("ui-copy".into(), format!("{what}: {e}")))
+        };
+        let row = 4 * p.width as usize;
+        // The pass's own picture first: once it is there the GPU is done with the pass.
+        let theirs = copy(t.record.after.as_ref(), row, p.height as usize, "colour 0 after the pass")?;
+        let before = if p.load { Some(copy(t.record.before.as_ref(), row, p.height as usize, "colour 0 before the pass")?) } else { None };
+        let mut textures = Vec::new();
+        for &(id, word, swizzle) in &p.textures {
+            let r = &t.record.textures[&id];
+            let bytes = copy(r.late.as_ref(), r.width as usize * bytes_of(r.pixel_format) as usize, r.height as usize, "a texture")?;
+            textures.push(Texture { format: r.pixel_format as u32, swizzle, width: r.width as u32, height: r.height as u32, word, bytes: Arc::new(bytes) });
+        }
+        let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
+        let pass = uipass::Ui { width: p.width, height: p.height, format: BGRA8, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
+            buffers: t.buffers.clone(), textures, samplers };
+        let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
+        let (desc, finished) = match self.kicker.finish(&job.snap, p.load) {
+            Ok(x) => x,
+            Err(Step::Refuse(e) | Step::Fault(e)) => return Err(no_of(&e)),
+        };
+        let checked = uipass::check(&self.base, &finished, &job, &pass, &self.pipes, &desc, &crate::pvrexec::reserved(&desc)).inspect_err(|_| {
+            self.dump("refused", t, Some(&finished), &[]);
+        }).map_err(|e| no_of(&e))?;
+        self.dump("last", t, Some(&finished), &[]);
+
+        let n = {
+            let mut s = ui.state();
+            if let Some(why) = s.over.clone() {
+                return no("ui-over", why);
+            }
+            *s.shapes.entry(p.shape.clone()).or_default() += 1;
+            s.counts.submitted += 1;
+            s.counts.submitted
+        };
+        say!("submit {n}: pass {} {}x{} {}; {} draws, {} addresses checked", t.seq, p.width, p.height, p.shape, checked.draws, checked.addresses);
+        let kicked = self.kicker.kick_finished(&desc, &finished, before.as_deref().map(|b| (b, row)));
+        let kicked = match kicked {
+            Ok(k) => k,
+            Err(Step::Refuse(e) | Step::Fault(e)) => {
+                ui.state().end(format!("submit {n} (pass {}, {}): {e}", t.seq, p.shape), true);
+                return Ok(());
+            }
+        };
+        let end = kicked.fence.wait(Duration::ZERO);
+        if end != FenceWait::Signalled {
+            ui.state().end(format!("submit {n} (pass {}, {}): the GPU's fence {end:?}", t.seq, p.shape), true);
+            return Ok(());
+        }
+        let stride = 4 * TARGET.0 as usize;
+        let ours = match self.kicker.picture(stride * p.height as usize) {
+            Ok(b) => b.chunks_exact(stride).flat_map(|r| &r[..row]).copied().collect::<Vec<u8>>(),
+            Err(e) => {
+                ui.state().end(format!("submit {n}: no picture: {e}"), true);
+                return Ok(());
+            }
+        };
+        let d = difference(&theirs, &ours, p.width);
+        let moved = if d.pixels == 0 { 0 } else {
+            // Buffers iOS wrote between the end of the pass and now: Vulkan may have read the later bytes.
+            p.buffers.iter().zip(&t.buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
+        };
+        {
+            let mut s = ui.state();
+            if d.pixels == 0 {
+                s.counts.equal += 1;
+                s.equal_clears += !p.load as u32;
+            } else {
+                s.counts.different += 1;
+                s.counts.worst = (s.counts.worst.0.max(d.pixels), s.counts.worst.1.max(d.most));
+            }
+        }
+        if d.pixels == 0 {
+            say!("submit {n}: EQUAL, {} pixels", theirs.len() / 4);
+        } else {
+            let at = d.first.map_or(0, |(x, y)| (y as usize * p.width as usize + x as usize) * 4);
+            say!("submit {n}: DIFFERENT, {} of {} pixels ({} by one), at most by {}, first {:?} vulkan {:02x?} smelt {:02x?}, within {:?}; {moved} of {} buffers written since",
+                d.pixels, theirs.len() / 4, d.by_one, d.most, d.first, &theirs[at..at + 4], &ours[at..at + 4], d.rect, p.buffers.len());
+            let of = |x: u32| ours.as_chunks::<4>().0.iter().filter(|p| u32::from_le_bytes(**p) == x).count();
+            say!("submit {n}: smelt's pixels: {} never written, {} cleared and not drawn, {} zero", of(crate::iosgpu::UNWRITTEN_PIXEL), of(uipass::UNDRAWN), of(0));
+        }
+        let pictures: Vec<(&str, &[u8])> = [("vulkan.bgra", &theirs[..]), ("smelt.bgra", &ours[..])].into_iter().chain(before.as_deref().map(|b| ("before.bgra", b))).collect();
+        if n == 1 {
+            self.dump("first", t, Some(&finished), &pictures);
+        }
+        if d.pixels > 0 && self.bad_dumps < 3 {
+            self.bad_dumps += 1;
+            self.dump(&format!("bad-{}", self.bad_dumps), t, Some(&finished), &pictures);
+        }
+        if d.pixels == 0 && crate::uishared::wanted() {
+            self.shared(t, &pass, &theirs, before.as_deref());
+        }
+        Ok(())
+    }
+
+    /// The pass that just came out equal, again with iOS's own pictures in place (`uishared::beside`).
+    fn shared(&mut self, t: &Taken, pass: &uipass::Ui, theirs: &[u8], before: Option<&[u8]>) {
+        use crate::uishared::{beside, look, End, Maker, Sources};
+        let (ui, mut n) = (Arc::clone(&self.ui), 0);
+        let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
+        let end = beside(&m, &t.record, &t.plan, pass, theirs, before, &look, &mut |job, pics| {
+            self.dump("shared", t, Some(&job.snap), &[]);
+            let mut s = ui.state();
+            if s.over.is_some() || s.counts.submitted >= ui.settings.most {
+                return no("shared-over", "no submit left");
+            }
+            s.counts.submitted += 1;
+            n = s.counts.submitted;
+            say!("submit {n}: shared: pass {} with {} of {} textures in place {:?}, target {:?}; {} addresses checked", t.seq, pics.textures.len(),
+                pass.textures.len(), pics.textures.values().map(|p| (p.id, p.width, p.height, p.row)).collect::<Vec<_>>(), pics.target, job.checked.addresses);
+            Ok(())
+        });
+        let mut s = ui.state();
+        match end {
+            End::NotDrawn(why) => {
+                say!("pass {} not drawn from shared memory: {}: {}", t.seq, why.0, why.1);
+                s.refuse(why);
+            }
+            End::Compared(d, _) if d.pixels == 0 => say!("submit {n}: shared: EQUAL, {} pixels", theirs.len() / 4),
+            End::Compared(d, moved) => say!("submit {n}: shared: DIFFERENT, {d:?}; {}", match moved {
+                Sources::Same => "the textures are as they were",
+                Sources::Moved => "a texture's memory holds something else now, so this says nothing",
+                Sources::Unknown => "the CPU cannot read the textures: perhaps written since",
+            }),
+            End::Drawn => {}
+            End::Over(why) => s.end(format!("submit {n} (pass {}, shared): {why}", t.seq), true),
+        }
+    }
+
+    /// Writes a pass to `SMELT_UI_DUMP`/`name`, over what is there. On disk when this returns: a hang may take the phone down.
+    fn dump(&self, name: &str, t: &Taken, job: Option<&Snapshot>, pictures: &[(&str, &[u8])]) {
+        let Some(dir) = &self.ui.settings.dump else { return };
+        let d = dir.join(name);
+        let write = || -> Result<(), String> {
+            let e = |e: std::io::Error| e.to_string();
+            std::fs::create_dir_all(&d).map_err(e)?;
+            for f in std::fs::read_dir(&d).map_err(e)?.flatten() {
+                std::fs::remove_file(f.path()).map_err(e)?;
+            }
+            let p = &t.plan;
+            let pipes: Vec<String> = p.pipelines.iter().map(|p| format!("{p:?}")).collect();
+            let text = format!("pass {} {}x{} {}\npipelines {}\ntextures {:?}\nsamplers {:x?}\ndraws {:#?}\n", t.seq, p.width, p.height, p.shape, pipes.join("\n  "),
+                p.textures.iter().map(|(id, w, s)| (&t.record.textures[id], w, s)).collect::<Vec<_>>(), p.samplers, p.draws);
+            std::fs::write(d.join("pass.txt"), text).map_err(e)?;
+            if let Some(j) = job.filter(|j| j.bufs.iter().map(|b| 4 * b.words.len()).sum::<usize>() <= DUMP_MOST) {
+                j.save_tri(&d)?;
+            }
+            for (n, b) in pictures {
+                std::fs::write(d.join(n), b).map_err(e)?;
+            }
+            for f in std::fs::read_dir(&d).map_err(e)?.flatten() {
+                std::fs::File::open(f.path()).and_then(|f| f.sync_all()).map_err(e)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = write() {
+            say!("dump {}: {e}", d.display());
+        }
+    }
+}
+
+static UI: OnceLock<Arc<Ui>> = OnceLock::new();
+
+/// Whether this run draws iOS's UI passes. The switch alone turns nothing on in replace mode.
+pub fn wanted(mode: offload::Mode) -> bool {
+    let on = std::env::var("SMELT_UI").is_ok_and(|v| v == "1");
+    if on && mode != offload::Mode::Shadow {
+        say!("SMELT_UI=1 without shadow mode: ignored");
+    }
+    on && mode == offload::Mode::Shadow
+}
+
+/// Installs it in place of every other executor of the hook. Whatever is missing leaves the hook off: Vulkan alone.
+pub fn install() {
+    let settings = Settings::from_env();
+    let made = (|| -> Result<(IosBase, ReplayKicker, Option<Reload>), String> {
+        let dir = std::env::var("SMELT_HYBRID_BASE").map_err(|_| "SMELT_HYBRID_BASE is not set")?;
+        let dir = Path::new(&dir);
+        let mut base = IosBase::load_pm4(dir)?;
+        base.size = TARGET;
+        let kicker = ReplayKicker::for_pm4(dir, &base)?;
+        Ok((base, kicker, Reload::read(dir)))
+    })();
+    let (base, kicker, reload) = match made {
+        Ok(x) => x,
+        Err(e) => return say!("off: {e}"),
+    };
+    let mut settings = settings;
+    if settings.load && reload.is_none() {
+        say!("SMELT_UI_LOAD=1 without a good reload3.bin beside pm4's files: passes that load are refused");
+        settings.load = false;
+    }
+    say!("on: {settings:?}");
+    offload::set_before_device(crate::vgrab_phone::install_interposer);
+    let (to, from) = std::sync::mpsc::channel();
+    let ui = Arc::new(Ui::new(settings, RecTexture::sampled, to));
+    let grab: Grab = Box::new(|p| {
+        let name = format!("{}-{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
+        let find = crate::vcown::find_programs;
+        // This very pipeline: two that differ in a write mask alone are compiled differently.
+        find(&crate::vendorgrab::grab(find, &name, &|q| std::ptr::eq(q, &**p) || q == &**p)?)
+    });
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes: Pipes::default(), made: vec![], grab, words: crate::vgrab_phone::read_words, bad_dumps: 0 };
+    if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
+        return say!("off: no thread ({e})");
+    }
+    if UI.set(Arc::clone(&ui)).is_err() {
+        return say!("off: installed twice");
+    }
+    offload::set_pass_copies(|n, r| UI.get().is_some_and(|u| u.after(n, r)), |w, h, f| UI.get().is_some_and(|u| u.before(w, h, f)));
+    offload::install(Box::new(UiExec(ui)));
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::manydraws::Programs;
+    use crate::pushbind::Binding;
+    use crate::uipass::tests::{base, grabs, region};
+    use offload::{LateBytes, PushFieldAt, PushFields, PushValue as V, RecAttachment, RecBuffer, RecFn};
+
+    /// The rt side of a description: `bridge::push` the other way.
+    fn fields(p: &Push) -> PushFields {
+        let value = |k| match k {
+            Kind::Buffer { slot, mask } => V::Buffer { slot, mask },
+            Kind::Bounds { slot } => V::Bounds { slot },
+            Kind::Texture { slot } => V::Texture { slot },
+            Kind::Sampler { slot } => V::Sampler { slot },
+            Kind::ZeroAddress => V::ZeroAddress,
+            Kind::ConstexprSampler => V::ConstexprSampler,
+            Kind::FetchedColor { color } => V::FetchedColor { color },
+            Kind::Other(n) => V::Other(n),
+        };
+        PushFields { len: p.len, ranges: p.ranges, blocks: [None; 2], bindings: p.bindings.iter().map(|b| (b.binding, b.slot, b.stride)).collect(),
+            fields: p.fields.iter().map(|f| PushFieldAt { stage: (f.stage == Stage::Fragment) as usize, offset: f.offset, in_block: false, value: value(f.kind) }).collect() }
+    }
+
+    fn late(bytes: Vec<u8>, row: usize) -> Late {
+        let keep = Arc::new(bytes);
+        let l = Late::default();
+        l.recorded(LateBytes::new(keep.as_ptr() as usize, keep.len(), row, keep.clone()));
+        l.ready();
+        l
+    }
+
+    fn texture(format: u64, width: u64, height: u64) -> RecTexture {
+        let mut t = RecTexture::default();
+        (t.texture_type, t.pixel_format, t.width, t.height) = (2, format, width, height);
+        (t.depth, t.mipmap_level_count, t.sample_count, t.array_length) = (1, 1, 1, 1);
+        t.late = Some(late((0..width * height * bytes_of(format)).map(|i| i as u8).collect(), (width * bytes_of(format)) as usize));
+        t
+    }
+
+    const SAMPLER: RecSampler = RecSampler { address: [0; 3], border_color: 0, normalized: true, lod: [0, 0x7f7f_ffff, 0], lod_average: false, max_anisotropy: 1, compare: 0, reduction: 0,
+        element: 7, word: 0x55 };
+
+    /// The fixed pair as iOS uses it, twice, into `w` x `h` with a half float attachment behind: everything its description names is bound.
+    pub(crate) fn record(p: &Arc<RecPipeline>, w: u64, h: u64, after: Vec<u8>) -> PassRecord {
+        let mut r = PassRecord::default();
+        let a = |index, texture, load, store| RecAttachment { index, texture, load, store, clear: [0; 4] };
+        r.colors = vec![a(0, 1, 2, 1), a(1, 2, 0, 0)];
+        r.textures.insert(1, texture(80, w, h));
+        r.textures.insert(2, texture(115, w, h));
+        r.textures.insert(3, texture(115, 40, 20));
+        r.pipelines.insert(9, Arc::clone(p));
+        r.buffers.insert(20, RecBuffer::new(0x3000, || Some(vec![1; 0x3000])));
+        r.buffers.insert(21, RecBuffer::new(12, || Some([0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect())));
+        r.after = Some(late(after, 4 * w as usize));
+        r.cmds = vec![RecCmd::Other("waitForFence:beforeStages:"), RecCmd::Pipeline(Some(9)), RecCmd::Viewport([0.0, 0.0, w as f64, h as f64, 0.0, 1.0].map(f64::to_bits))];
+        for index in 0..8 {
+            r.cmds.push(RecCmd::VertexBuffer { buffer: 20, offset: 0x1000, index });
+            r.cmds.push(RecCmd::FragmentBuffer { buffer: 20, offset: 0x800, index });
+            r.cmds.push(RecCmd::FragmentTexture { texture: Some(3), index });
+            r.cmds.push(RecCmd::FragmentSampler { filters: Some([1, 1, 0]), index, sampler: Some(SAMPLER) });
+        }
+        for x in [0, 8] {
+            r.cmds.push(RecCmd::Scissor([x, 0, 16, 16]));
+            r.cmds.push(RecCmd::DrawIndexed { primitive: 3, count: 6, index_type: 0, buffer: 21, offset: 0 });
+        }
+        r
+    }
+
+    pub(crate) fn sampled(t: &RecTexture) -> Option<(u32, [u32; 4])> {
+        Some(((t.pixel_format as u32) << 16 | 1, [2, 3, 4, 5]))
+    }
+
+    /// A pipeline of the fixed pair, and what a scratch draw of it gave on the phone.
+    pub(crate) fn fixed() -> Option<(Arc<RecPipeline>, VendorFound)> {
+        let f = grabs().into_iter().filter(|(n, _)| n.contains("fixed_vert_lph_spc")).find_map(|(_, s)| {
+            let f = crate::vcown::find_programs(&s).ok()?;
+            let mut push = crate::pushbind::grabs::describe(&Programs::new(uipass::ARENA).add(&f).ok()?)?;
+            // One with a texture, and one fetched buffer: the most of the path.
+            push.bindings = vec![Binding { binding: 0, slot: 1, stride: Some(48) }];
+            let textured = push.fields.iter().any(|x| matches!(x.kind, Kind::Texture { .. }));
+            (textured && Pipes::default().add(&f, push.clone()).is_ok()).then_some((push, f))
+        })?;
+        let name = |n: &str| Arc::new(RecFn { name: n.into(), ..Default::default() });
+        let p = RecPipeline { vertex: name("fixed_vert_lph_spc"), fragment: Some(name("fixed_frag_lph_cph")), colors: vec![(0, 80), (1, 115)], push: Some(fields(&f.0)),
+            steps: vec![(1, 1, 1)], raster_sample_count: 1, ..Default::default() };
+        Some((Arc::new(p), f.1))
+    }
+
+    fn start(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings) -> (UiExec, Arc<Ui>) {
+        let (to, from) = std::sync::mpsc::channel();
+        let ui = Arc::new(Ui::new(settings, sampled, to));
+        let w = Worker { ui: ui.clone(), base, kicker, reload: None, pipes: Pipes::default(), made: vec![], grab: Box::new(move |_| Ok(found.clone())),
+            words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()), bad_dumps: 0 };
+        std::thread::spawn(move || w.run(from));
+        (UiExec(ui.clone()), ui)
+    }
+
+    /// As the hook does it: the question at the pass's end, again until it is yes, then the pass; and waits for our thread.
+    fn offer(exec: &mut UiExec, seq: &mut u64, rec: &PassRecord) -> Result<Option<Pixels>, String> {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            *seq += 1;
+            if exec.0.after(*seq, rec) { break }
+            assert!(Instant::now() < until, "{:?}", exec.0.state().counts);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let c = &rec.textures[&1];
+        let r = exec.try_pass(&PassView { record: Some(Arc::new(rec.clone())), seq: *seq, width: c.width as u32, height: c.height as u32, format: 80, bytes_per_pixel: 4 });
+        while exec.0.state().turn != Turn::Idle {
+            assert!(Instant::now() < until, "our thread");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        r
+    }
+
+    /// Record to compare and dump, on a GPU that draws nothing: its picture is the fill (0x5a), so a Vulkan picture of that is equal.
+    #[test]
+    fn a_recorded_pass_is_built_checked_submitted_and_compared() {
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
+        let dump = std::env::temp_dir().join(format!("smelt-ui-{}", std::process::id()));
+        let settings = Settings { most: 3, each: 2, load: true, dump: Some(dump.clone()) };
+        let (mut exec, ui) = start(kicker, base, found, settings);
+        let mut seq = 0;
+        assert!(!ui.before(780, 1740, 80), "no equal picture yet");
+        assert_eq!(offer(&mut exec, &mut seq, &record(&p, 64, 48, vec![0x5a; 64 * 48 * 4])), Ok(None));
+        {
+            let s = ui.state();
+            assert_eq!((s.counts.submitted, s.counts.equal, s.counts.different), (1, 1, 0), "{:?}", s.counts);
+        }
+        assert!(ui.before(780, 1740, 80) && !ui.before(780, 1741, 80) && !ui.before(64, 64, 115));
+        // The same shape again, one pixel other.
+        let mut other = vec![0x5a; 64 * 48 * 4];
+        other[(64 * 2 + 5) * 4 + 1] = 0x5c;
+        assert_eq!(offer(&mut exec, &mut seq, &record(&p, 64, 48, other.clone())), Ok(None));
+        {
+            let s = ui.state();
+            assert_eq!((s.counts.submitted, s.counts.different, s.counts.worst), (2, 1, (1, 2)), "{:?}", s.counts);
+        }
+        assert_eq!(std::fs::read(dump.join("bad-1/vulkan.bgra")).unwrap(), other);
+        assert_eq!(std::fs::read(dump.join("bad-1/smelt.bgra")).unwrap(), vec![0x5a; other.len()]);
+        assert!(dump.join("first/tri_va.bin").exists() && dump.join("last/pass.txt").exists());
+        // Its share is used up; a larger one is another pass of the same shape, one attachment less another shape.
+        assert!(!ui.after(1000, &record(&p, 100, 48, vec![])));
+        assert_eq!(ui.state().counts.enough, 1);
+        // The dumped job reads back as the two draws, and is what the kernel got.
+        let s = Snapshot::load_tri(&dump.join("first")).unwrap();
+        let rd = |a: u64, n: usize| s.find(a, n).map(|(i, k)| s.bufs[i].words[k..k + n].to_vec());
+        let back = smelt_cmd::multi::read(&rd, 0xeb_0000_2000).unwrap().pass;
+        assert_eq!(back.draws.iter().map(|d| (d.count, d.scissor.x, d.index.unwrap().bits)).collect::<Vec<_>>(), [(6, 0, 16), (6, 8, 16)]);
+        assert_eq!(kicks.lock().unwrap().len(), 2);
+        std::fs::remove_dir_all(&dump).unwrap();
+    }
+
+    /// A device that fails ends it: no second submit, and the hook hears of it.
+    #[test]
+    fn a_fault_after_the_submit_is_the_last() {
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        kicker.exec = Arc::new(crate::pvrexec::PvrExecutor::new(Box::new(|| Err("gone".into())), dir, Default::default(), region()));
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None });
+        let mut seq = 0;
+        let r = record(&p, 64, 48, vec![0x5a; 64 * 48 * 4]);
+        assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
+        {
+            let s = ui.state();
+            assert_eq!((s.counts.submitted, s.fault), (1, true));
+        }
+        assert!(!ui.after(500, &r));
+        let v = PassView { record: Some(Arc::new(r)), seq: 501, width: 64, height: 48, format: 80, bytes_per_pixel: 4 };
+        assert!(exec.try_pass(&v).unwrap_err().contains("gone"));
+    }
+
+    /// Each thing a pass must not have, under its own name.
+    #[test]
+    fn what_is_not_ours_is_refused_by_name() {
+        let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
+        let good = record(&p, 64, 48, vec![]);
+        let q = plan(&good, sampled).unwrap();
+        assert_eq!((q.draws.len(), q.textures.len(), q.samplers.len() <= 1, q.buffers.len()), (2, 1, true, 2), "{q:?}");
+        assert_eq!(q.draws[1].scissor, Rect { x: 8, y: 0, w: 16, h: 16 });
+        let class = |change: &dyn Fn(&mut PassRecord)| {
+            let mut r = good.clone();
+            change(&mut r);
+            plan(&r, sampled).map_err(|n| n.0).err().unwrap_or_default()
+        };
+        let of = |f: &dyn Fn(&mut RecPipeline)| { let mut x = (*p).clone(); f(&mut x); Arc::new(x) };
+        let table: Vec<(&str, String)> = vec![
+            ("ui-target-format:115", class(&|r| r.textures.get_mut(&1).unwrap().pixel_format = 115)),
+            ("ui-attachments", class(&|r| r.textures.get_mut(&2).unwrap().pixel_format = 105)),
+            ("ui-attachments", class(&|r| r.colors.truncate(1))),
+            ("ui-size", class(&|r| r.textures.get_mut(&1).unwrap().width = 781)),
+            ("ui-store", class(&|r| r.colors[0].store = 0)),
+            ("ui-store", class(&|r| r.colors[1].store = 1)),
+            ("ui-load", class(&|r| r.colors[1].load = 1)),
+            ("ui-clear-colour", class(&|r| r.colors[0].clear[3] = 1f64.to_bits())),
+            ("ui-texture-format:30", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 30)),
+            ("ui-texture-type", class(&|r| r.textures.get_mut(&3).unwrap().texture_type = 3)),
+            ("ui-command:setBlendColor", class(&|r| r.cmds.insert(2, RecCmd::Other("setBlendColor")))),
+            ("ui-pipeline", class(&|r| r.cmds.insert(2, RecCmd::Pipeline(None)))),
+            ("ui-cull", class(&|r| r.cmds.insert(2, RecCmd::CullMode(2)))),
+            ("ui-viewport", class(&|r| r.cmds.insert(3, RecCmd::Viewport([1.0, 0.0, 64.0, 48.0, 0.0, 1.0].map(f64::to_bits))))),
+            ("ui-instances", class(&|r| r.cmds.push(RecCmd::DrawInstanced { primitive: 3, start: 0, count: 3, instances: 2 }))),
+            ("ui-primitive", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 1, start: 0, count: 3 }))),
+            ("ui-buffer", class(&|r| r.cmds.push(RecCmd::DrawIndexed { primitive: 3, count: 3, index_type: 0, buffer: 77, offset: 0 }))),
+            ("ui-empty", class(&|r| r.cmds.truncate(3))),
+            ("ui-size", class(&|r| { r.buffers.insert(20, RecBuffer::new(uipass::DATA_MOST, || None)); })),
+            ("ui-depth", class(&|r| { r.pipelines.insert(9, of(&|p| p.depth_pixel_format = 252)); })),
+            ("ui-vertex-step", class(&|r| { r.pipelines.insert(9, of(&|p| p.steps[0].1 = 2)); })),
+            ("ui-push", class(&|r| { r.pipelines.insert(9, of(&|p| p.push = None)); })),
+            ("ui-push", class(&|r| { r.pipelines.insert(9, of(&|p| p.push.as_mut().unwrap().blocks[1] = Some((64, 0)))); })),
+        ];
+        for (want, got) in &table { assert_eq!(want, got) }
+    }
+}

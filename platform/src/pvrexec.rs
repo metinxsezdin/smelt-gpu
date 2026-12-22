@@ -39,6 +39,9 @@ use std::path::PathBuf;
 mod draw {
     include!("../../smelt/smelt-cmd/examples/draw.rs");
 
+    /// `render`'s spill buffer.
+    pub(crate) const SPILL: (u64, u64) = (VA_SPILL, 0x24_0000);
+
     /// rawtri's GPU-only buffers for `d` (pvrpresent starts from these).
     pub(crate) fn hidden_of(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
         hidden(d)
@@ -90,10 +93,21 @@ mod draw {
             pub imports: &'a [(u64, *mut u8, u64)],
             /// The colour target is this dma-buf (11.0) instead of the host mapping `target`, which is then not touched.
             pub target_dmabuf: Option<i32>,
+            /// Pictures another driver made (11.0): va, descriptor, the whole memory's bytes.
+            pub dmabufs: &'a [(u64, i32, u64)],
         }
 
         /// GPU read and write, as the vendor maps its window images (6.16 flags 0x3, smelt-surface lines).
         const SCREEN_FLAGS: u64 = 0x3;
+
+        /// How a picture that Vulkan also uses is mapped: GPU read and write, GPU cache mode 3 (bits 8-9), as the vendor's driver maps every
+        /// AHardwareBuffer it imports (32 of 32 in capshare1 and capshare2) and every `VkDeviceMemory` it made (196 of 196). With 0x3, GPU
+        /// uncached, Vulkan's frame was black on the phone (shadow127, shadow128). That this cures it is not shown yet (SHARED-TARGETS.md);
+        /// `SMELT_PICTURE_FLAGS=3` gives the old mapping, to compare.
+        pub(crate) fn picture_flags() -> u64 {
+            static F: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *F.get_or_init(|| if std::env::var("SMELT_PICTURE_FLAGS").is_ok_and(|v| v == "3") { 0x3 } else { 0x303 })
+        }
 
         /// # Safety
         /// The target and every `extra.imports` range are live host mappings that stay mapped until this returns
@@ -124,7 +138,7 @@ mod draw {
                     continue;
                 }
                 if let (true, Some(fd)) = (va == import_va, extra.target_dmabuf) {
-                    bufs.add(mem.import_dmabuf(Place::At(va), fd, size, SCREEN_FLAGS, "Screen")?);
+                    bufs.add(mem.import_dmabuf(Place::At(va), fd, size, picture_flags(), "Picture")?);
                 } else if va == import_va {
                     // SAFETY: the caller's contract for `target`.
                     unsafe { imports.import_at(va, target, size) }?;
@@ -135,6 +149,9 @@ mod draw {
             for &(va, ptr, size) in extra.imports {
                 // SAFETY: the caller's contract for `extra.imports`.
                 unsafe { imports.import_at(va, ptr, size) }?;
+            }
+            for &(va, fd, size) in extra.dmabufs {
+                bufs.add(mem.import_dmabuf(Place::At(va), fd, size, picture_flags(), "Picture")?);
             }
             let pages: Vec<u32> = (1..=0x17f).collect();
             bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
@@ -220,6 +237,7 @@ mod draw {
                 };
                 let d3 = bytes(&snap.parts["3D"]);
                 let t0 = Instant::now();
+                let t0_ns = smelt_kmd::transport::monotonic_ns();
                 let (fta, f3d) = rctx.kick(&RenderKick {
                     hwrt: &sets[2], sync: &sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: 1,
@@ -233,10 +251,16 @@ mod draw {
                 let t = Timing { ta_us, ..t };
                 f3d.wait(wait_ms).map_err(|_| hang("3D", us(Instant::now()), true, t, false))?;
                 let d3_us = us(Instant::now());
-                let t = Timing { d3_us, ..t };
+                let mut t = Timing { d3_us, ..t };
+                // As a session: the limits are the GPU's, by the kernel's own times of the fences where it gives them (shadow113 was
+                // stopped by a busy CPU).
+                if let (Some(a), Some(b)) = (fta.signalled_at(), f3d.signalled_at()) {
+                    t = Timing { woke_us: d3_us, ta_us: a.saturating_sub(t0_ns) / 1000, d3_us: b.saturating_sub(t0_ns) / 1000, ..t };
+                }
+                let d3_us = t.d3_us;
                 // PHONE-RUNS "Changed rules": a fence later than hang_us after the kick call returned, or later than
                 // total_us counting the kick call, stops everything.
-                if d3_us - kick_us > hang_us || d3_us > total_us {
+                if d3_us.saturating_sub(kick_us) > hang_us || d3_us > total_us {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                     let read_ok = imports.invalidate_all().is_ok();
                     if read_ok {
@@ -446,10 +470,10 @@ mod draw {
                         drop(self.frames_in.swap_remove(i));
                     }
                     let began = Instant::now();
-                    let b = self.mem.import_dmabuf(Place::At(t.va), fd, t.len, SCREEN_FLAGS, "Frame")
+                    let b = self.mem.import_dmabuf(Place::At(t.va), fd, t.len, picture_flags(), "Frame")
                         .map_err(|e| format!("import of frame buffer {id} at {:#x}: {e}", t.va))?;
                     self.frames_in.push((t.va, id, t.len, b));
-                    crate::iosgpu::klog!("smelt-hybrid: session: frame buffer {id} imported at {:#x}, {} us, {} held", t.va, began.elapsed().as_micros(),
+                    crate::iosgpu::klog!("smelt-hybrid: session: frame buffer {id} imported at {:#x} with flags {:#x}, {} us, {} held", t.va, picture_flags(), began.elapsed().as_micros(),
                         self.frames_in.len());
                 }
                 Ok(())
@@ -748,11 +772,13 @@ mod draw {
 
 pub use draw::classify;
 pub use draw::job::Timing;
-
-/// `draw::job::lost` for a job with no texture.
 #[cfg(test)]
-pub(crate) fn lost(d: &Desc, snap: &Snapshot) -> Option<String> {
-    draw::job::lost(d, snap, &[])
+pub(crate) use draw::job::picture_flags;
+
+/// `draw::job::lost` for a job with these pictures (address, bytes) beside it.
+pub(crate) fn lost(d: &Desc, snap: &Snapshot, beside: &[(u64, u64)]) -> Option<String> {
+    let tex: Vec<_> = beside.iter().map(|&(va, len)| draw::job::Tex { va, ptr: std::ptr::null_mut(), len, dmabuf: None }).collect();
+    draw::job::lost(d, snap, &tex)
 }
 
 /// Metal's pixel formats the executor renders to.
@@ -872,6 +898,13 @@ impl Drop for HostRegion {
 }
 
 /// Why a list was not run, or how its run ended. Every refusal is decided before the first bridge call.
+/// The addresses `render` keeps for itself: the GPU-only buffers and the spill buffer, without the colour target and the window of the
+/// texture-state heap (its pages come from the job).
+pub(crate) fn reserved(d: &Desc) -> Vec<(u64, u64)> {
+    let ts = (0xf0_0001_0000, 0xf0_4001_0000);
+    let own = draw::hidden_of(d).into_iter().map(|h| (h.0, h.1)).filter(|h| h.0 != d.layout.image && !(ts.0..ts.1).contains(&h.0));
+    own.chain([(draw::SPILL.0, draw::SPILL.1)]).collect()
+}
 pub(crate) fn tri_hidden(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
     draw::hidden_of(d)
 }
@@ -1086,6 +1119,21 @@ impl PvrExecutor {
         unsafe { std::ptr::write_bytes(self.region.ptr, byte, self.region.len) };
         Ok(())
     }
+    /// Writes `rows` (`row` bytes each) into the target's first rows, which are `stride` bytes apart, before a submit.
+    pub fn write_target(&self, rows: &[u8], row: usize, stride: usize) -> Result<(), ExecError> {
+        let st = self.state.lock();
+        if st.hung {
+            return Err(ExecError::Hung);
+        }
+        if row == 0 || row > stride || rows.len() % row != 0 || rows.len() / row * stride > self.region.len {
+            return Err(ExecError::Region(format!("{} bytes in rows of {row} (apart: {stride})", rows.len())));
+        }
+        for (y, r) in rows.chunks_exact(row).enumerate() {
+            // SAFETY: the region holds `len` bytes (HostRegion::new contract), checked above; no job runs while the state is locked.
+            unsafe { std::ptr::copy_nonoverlapping(r.as_ptr(), self.region.ptr.add(y * stride), row) };
+        }
+        Ok(())
+    }
     pub fn target_bytes(&self, n: usize) -> Result<Vec<u8>, ExecError> {
         let st = self.state.lock();
         if st.hung {
@@ -1261,7 +1309,9 @@ impl PvrExecutor {
         self.run_replay_to(d, snap, r, textures, None)
     }
 
-    /// As `run_replay`, into the dma-buf `screen` where there is one (the executor's region is then not used).
+    /// As `run_replay`, into the dma-buf `screen` where there is one (the executor's region is then not used). Textures may be dma-bufs.
+    /// With any dma-buf in the job, a buffer of it without a place is a refusal before the first call ([`ExecError::Overlap`]), and any
+    /// error of the driver, a refused import first of all, ends the executor as a hang does (shadow125).
     pub fn run_replay_to(&self, d: &Desc, snap: &Snapshot, r: &Replay, textures: &[(u64, std::sync::Arc<HostRegion>)], screen: Option<i32>) -> Result<Timing, ExecError> {
         let mut st = self.state.lock();
         if st.hung {
@@ -1276,7 +1326,16 @@ impl PvrExecutor {
         if screen.is_none() && (self.region.len as u64) < d.layout.image_size {
             return Err(ExecError::Region(format!("{:#x} bytes needed", d.layout.image_size)));
         }
-        let imports: Vec<(u64, *mut u8, u64)> = textures.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
+        let (outside, own): (Vec<_>, Vec<_>) = textures.iter().partition(|t| t.1.dmabuf.is_some());
+        let imports: Vec<(u64, *mut u8, u64)> = own.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
+        let dmabufs: Vec<(u64, i32, u64)> = outside.iter().filter_map(|(va, h)| Some((*va, h.dmabuf?.fd, h.len as u64))).collect();
+        let shared = screen.is_some() || !dmabufs.is_empty();
+        if shared {
+            let tex: Vec<_> = textures.iter().map(|(va, h)| h.tex(*va)).collect();
+            if let Some(why) = draw::job::lost(d, snap, &tex) {
+                return Err(ExecError::Overlap(why));
+            }
+        }
         let t = (self.transport)().map_err(ExecError::Kmd)?;
         let dev = Device::connect(t).map_err(|e| ExecError::Kmd(e.to_string()))?;
         let extra = draw::job::Extra {
@@ -1285,6 +1344,7 @@ impl PvrExecutor {
             tex_state: &r.tex_state,
             imports: &imports,
             target_dmabuf: screen,
+            dmabufs: &dmabufs,
         };
         // SAFETY: the regions' contract (HostRegion::new); on a hang or poison they are kept for good below.
         let res = unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &extra, &mut |_| {}) };
@@ -1304,6 +1364,7 @@ impl PvrExecutor {
                 if dev.is_poisoned() {
                     keep(&mut st);
                 }
+                st.hung |= shared;
                 let _ = dev.close();
                 Err(ExecError::Kmd(e.to_string()))
             }

@@ -92,6 +92,11 @@ impl IoctlLog {
         }
     }
 
+    /// The newest mapping that holds the `len` bytes at `va`: its PMR, flags and length, and `va`'s offset in it.
+    pub fn place(&self, va: u64, len: u64) -> Option<(u64, u64, u64, u64)> {
+        self.m.iter().rev().find(|m| m.va <= va && va + len <= m.va + m.len).map(|m| (m.pmr, m.fl, m.len, va - m.va))
+    }
+
     /// Up to `max` bytes of the newest mapping that holds `va`, from `va`'s page on; or why not. For single addresses a
     /// draw names inside buffers too big for the snapshot's budget.
     pub fn read_at(&self, mem: &dyn PmrMem, va: u64, max: u64) -> Result<Buf, String> {
@@ -208,7 +213,17 @@ pub struct GrabCompiler {
     /// How long the pass that starts a draw waits for it.
     pub wait: std::time::Duration,
     in_flight: Option<(ProgKey, std::time::Instant)>,
+    /// What reads a draw's memory: [`vcown::find`], or [`vcown::find_programs`].
+    pub find: Find,
 }
+
+/// The same pipeline gives these on some boots and a good draw on others (displayPresent, 2026-12-21/22: the snapshot can be another
+/// kick's), so they are tried again.
+pub fn may_pass(e: &str) -> bool {
+    ["reach: state block not mapped", "vendor: state block", "vendor: no USC program reached"].iter().any(|p| e.starts_with(p))
+}
+
+pub type Find = fn(&Snapshot) -> Result<VendorFound, String>;
 
 struct Worker {
     to: std::sync::mpsc::Sender<ProgKey>,
@@ -239,17 +254,14 @@ impl GrabCompiler {
                 .ok()?;
             Some(Worker { to, from })
         });
-        GrabCompiler { worker, cache: Vec::new(), draws_run: 0, retries: Vec::new(), wait: std::time::Duration::from_millis(1000), in_flight: None }
+        GrabCompiler { worker, cache: Vec::new(), draws_run: 0, retries: Vec::new(), wait: std::time::Duration::from_millis(1000), in_flight: None, find: vcown::find }
     }
 
     /// Takes a finished draw's result into the cache (or the retry count).
     fn take(&mut self, key: ProgKey, r: Result<Snapshot, String>) {
         self.in_flight = None;
-        let r = r.and_then(|s| vcown::find(&s)).map(Arc::new).map_err(|e| {
-            // The same pipeline gives these on some boots and a good draw on others (displayPresent, 2026-12-21/22: the
-            // snapshot can be another kick's), so they are tried again.
-            let passing = ["reach: state block not mapped", "vendor: state block", "vendor: no USC program reached"];
-            if passing.iter().any(|p| e.starts_with(p)) {
+        let r = r.and_then(|s| (self.find)(&s)).map(Arc::new).map_err(|e| {
+            if may_pass(&e) {
                 format!("{RETRY}{e}")
             } else {
                 e
@@ -297,7 +309,7 @@ impl GrabCompiler {
     }
 
     /// The result for `key`, starting its draw where none is in flight; `Err(retry)` while it is not known.
-    fn lookup(&mut self, key: &ProgKey) -> Result<Arc<VendorFound>, String> {
+    pub fn lookup(&mut self, key: &ProgKey) -> Result<Arc<VendorFound>, String> {
         if let Some(r) = self.cached(key) {
             return r;
         }
@@ -351,15 +363,20 @@ pub const RETRY: &str = "retry: ";
 /// The phone's draw runner (off unless `SMELT_HYBRID` is set): the interposer is installed just before gpu-host's
 /// Vulkan device is made (`offload::before_device`), the draw is gpu-host's own `offload::scratch_draw`.
 pub fn phone_draw() -> Option<Box<dyn VendorDraw>> {
+    phone_draw_for(vcown::find)
+}
+
+/// [`phone_draw`] for a [`GrabCompiler`] that reads with `find`: of several kicks, the first it takes.
+pub fn phone_draw_for(find: Find) -> Option<Box<dyn VendorDraw>> {
     use reims_vgpu_vulkan::offload::{self, Mode};
     if Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref()) == Mode::Off {
         return None;
     }
     offload::set_before_device(crate::vgrab_phone::install_interposer);
-    Some(Box::new(PhoneDraw))
+    Some(Box::new(PhoneDraw(find)))
 }
 
-struct PhoneDraw;
+struct PhoneDraw(Find);
 
 fn same_fn(k: &crate::objects::FnRef, r: &reims_vgpu_vulkan::offload::RecFn) -> bool {
     r.library_hash == Some(k.library_hash) && r.name == k.function && r.constants == k.constants
@@ -373,13 +390,20 @@ fn same_pipeline(key: &ProgKey, p: &reims_vgpu_vulkan::offload::RecPipeline) -> 
 
 impl VendorDraw for PhoneDraw {
     fn run(&mut self, key: &ProgKey) -> Result<Snapshot, String> {
+        grab(self.0, &format!("{}-{}", key.vertex.function, key.fragment.function), &|p| same_pipeline(key, p))
+    }
+}
+
+/// A scratch draw, on this thread, of the first live pipeline `which` takes (`name` for its dump), and its memory: of several kicks, the
+/// first that `find` takes.
+pub fn grab(find: Find, name: &str, which: &dyn Fn(&reims_vgpu_vulkan::offload::RecPipeline) -> bool) -> Result<Snapshot, String> {
+    {
         use crate::vgrab_phone as ph;
         if ph::patched() == 0 {
             return Err(format!("{RETRY}no vendor ioctl slot patched"));
         }
-        let which = |p: &reims_vgpu_vulkan::offload::RecPipeline| same_pipeline(key, p);
         ph::arm();
-        let r = reims_vgpu_vulkan::offload::scratch_draw(&which);
+        let r = reims_vgpu_vulkan::offload::scratch_draw(which);
         let (mut snaps, others) = ph::disarm();
         match r {
             None => Err(format!("{RETRY}no live pipeline of these functions, colours, blends and vertex layout")),
@@ -392,14 +416,14 @@ impl VendorDraw for PhoneDraw {
                 if snaps.is_empty() {
                     return Err(format!("{RETRY}no 16x16 kick among the snapshots"));
                 }
-                let k = snaps.iter().position(|s| vcown::find(s).is_ok());
+                let k = snaps.iter().position(|s| find(s).is_ok());
                 eprintln!("smelt-hybrid: vendorgrab: {} snapshot(s), usable {k:?}", snaps.len());
                 // SMELT_GRAB_DUMP=dir: the first eight scratch draws' raw snapshots, one folder per kick, to study off the phone.
                 static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if let Some(dir) = std::env::var_os("SMELT_GRAB_DUMP").filter(|d| !d.is_empty()) {
                     let g = DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     for (n, s) in snaps.iter().enumerate().filter(|_| g < 8) {
-                        let d = std::path::Path::new(&dir).join(format!("{g}-{}-{}-{n}", key.vertex.function, key.fragment.function));
+                        let d = std::path::Path::new(&dir).join(format!("{g}-{name}-{n}"));
                         eprintln!("smelt-hybrid: grab-dump {d:?}: {:?}", s.save_tri(&d));
                     }
                 }
@@ -560,7 +584,8 @@ mod tests {
         use reims_vgpu_vulkan::offload::{RecFn, RecPipeline};
         let f = Arc::new(RecFn { library_hash: Some([0; 32]), name: "m2v_fixed".into(), constants: vec![] });
         let p = |blends: Vec<(u64, [u64; 7])>, vertex_layout| RecPipeline { vertex: f.clone(), fragment: Some(f.clone()), colors: vec![(0, 80)], blends,
-            vertex_layout, raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0 };
+            vertex_layout, raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0,
+            #[cfg(feature = "ui")] write_masks: vec![], #[cfg(feature = "ui")] steps: vec![], #[cfg(feature = "ui")] push: None };
         let premul = |mask| vec![(0, [1, 5, 0, 1, 5, 0, mask])];
         let (layouts, attributes) = (vec![(1, 48)], vec![(0, 31, 0, 1)]);
         assert!(same_pipeline(&key(), &p(vec![], None)));

@@ -311,7 +311,7 @@ mod tests {
         for d in &g {
             let n = d.file_name().unwrap().to_string_lossy().into_owned();
             let s = Snapshot::load_tri(d).unwrap();
-            let f = match vcown::find(&s) {
+            let f = match vcown::find_programs(&s) {
                 Ok(f) => f,
                 Err(e) => { println!("{n}: find: {e}"); continue }
             };
