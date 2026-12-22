@@ -559,7 +559,7 @@ pub(crate) mod tests {
                 let b = t.late.as_ref().unwrap().wait(Duration::ZERO).unwrap();
                 // SAFETY: `len` bytes that live as long as `b`.
                 let bytes = unsafe { std::slice::from_raw_parts(b.address as *const u8, b.len) }.to_vec();
-                Texture { format: t.pixel_format as u32, swizzle, width: t.width as u32, height: t.height as u32, word, bytes: Arc::new(bytes) }
+                Texture { format: t.pixel_format as u32, swizzle, width: t.width as u32, height: t.height as u32, word, levels: 1, bytes: Arc::new(bytes) }
             }).collect();
             let samplers = plan.samplers.iter().map(|s| Sampler { entries: [[0x8000_0fff, 0x0012_4500, 0, 0]; 3], word: s.0.word }).collect();
             let ui = Ui { width: plan.width, height: plan.height, format: BGRA8, load: plan.load, undefined: plan.undefined, pipes: vec![self.pipe.clone(); plan.pipelines.len()], draws: plan.draws.clone(),
