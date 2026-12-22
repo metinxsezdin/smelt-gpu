@@ -766,12 +766,13 @@ impl Worker {
             match (self.grab)(p) {
                 Ok(f) => {
                     let Some(push) = &p.push else { return no("ui-push", name) };
-                    let made = self.pipes.add(&f, crate::bridge::push(push)).map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
+                    let mut made = self.pipes.add(&f, crate::bridge::push(push)).map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
                     if made.colour0.is_none() && t + 1 < crate::vendorgrab::MAX_RETRIES {
                         last = "its pass's end-of-tile program is not in the dump".into();
                         continue;
                     }
                     say!("compiled {name} {:?} (try {}), colour 0 at tile word {:?}", p.colors, t + 1, made.colour0);
+                    crate::uiown::replace(&mut self.pipes, &mut made, p);
                     self.made.push(made);
                     return Ok(self.made.len() - 1);
                 }
@@ -808,6 +809,10 @@ impl Worker {
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
+        if crate::uiown::idle(&self.pipes, &pass, ui.state().equal_clears) {
+            return no("ui-own-none", "no program of ours in the pass");
+        }
+        let laid = crate::uiown::laid(&pass);
         let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
         if let Err(Step::Refuse(e) | Step::Fault(e)) = crate::iosgpu::Kicker::set_format(&mut self.kicker, p.format) {
             return Err(no_of(&e));
@@ -832,7 +837,7 @@ impl Worker {
         };
         say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners, {} addresses checked", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
             p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), checked.addresses);
-        let kicked = self.kicker.kick_finished(&desc, &finished, before.as_deref().map(|b| (b, row)));
+        let kicked = self.kicker.kick_finished(&desc, &finished, laid.as_deref().or(before.as_deref()).map(|b| (b, row)));
         let kicked = match kicked {
             Ok(k) => k,
             Err(Step::Refuse(e) | Step::Fault(e)) => {
@@ -853,6 +858,7 @@ impl Worker {
                 return Ok(());
             }
         };
+        crate::uiown::report(&self.pipes, n, &pass, laid.is_some(), &ours);
         let d = difference(&theirs, &ours, p.width);
         let (colours, filled) = content(&theirs);
         let moved = if d.pixels == 0 { 0 } else {
@@ -1006,6 +1012,7 @@ pub fn install() {
     });
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
+    pipes.own = crate::uiown::from_env();
     let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
@@ -1107,9 +1114,13 @@ pub(crate) mod tests {
     }
 
     fn start(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings) -> (UiExec, Arc<Ui>) {
+        start_with(kicker, base, found, settings, Pipes::default(), None)
+    }
+
+    fn start_with(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings, pipes: Pipes, reload: Option<Reload>) -> (UiExec, Arc<Ui>) {
         let (to, from) = std::sync::mpsc::channel();
         let ui = Arc::new(Ui::new(settings, sampled, to));
-        let w = Worker { ui: ui.clone(), base, kicker, reload: None, pipes: Pipes::default(), made: vec![], grab: Box::new(move |_| Ok(found.clone())),
+        let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], grab: Box::new(move |_| Ok(found.clone())),
             words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()), bad_dumps: 0, good_dumps: 0 };
         std::thread::spawn(move || w.run(from));
         (UiExec(ui.clone()), ui)
@@ -1208,6 +1219,47 @@ pub(crate) mod tests {
         assert!(dump.join("equal-1/vulkan.bgra").exists() && dump.join("equal-2/smelt.bgra").exists());
         assert_eq!(s.equal_clears, 0);
         std::fs::remove_dir_all(&dump).unwrap();
+    }
+
+    /// `SMELT_UI_OWN=1` through the live path, on a GPU that draws nothing: the pass gets our program, and because its first draw is ours and covers it,
+    /// the target holds the mark and not the earlier picture. So a program that writes nothing cannot come out equal.
+    #[test]
+    fn a_pass_of_ours_begins_with_the_mark() {
+        let (Some((dir, base)), Some((mut p, push, found, own))) = (base(), crate::uiown::tests::moved()) else { return println!("SKIP: no pm4, ui5 dump or libraries") };
+        (p.vertex, p.push, p.steps, p.raster_sample_count) = (Arc::new(RecFn { name: "fixed_vert_lph_spc".into(), ..Default::default() }), Some(fields(&push)), vec![(1, 1, 1)], 1);
+        let (p, w, h) = (Arc::new(p), 64u64, 48u64);
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let mut pipes = Pipes::default();
+        pipes.own = Some(own);
+        let settings = Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0 };
+        let (mut exec, ui) = start_with(kicker, base, found, settings, pipes, Some(Reload(BTreeMap::from([(2, vec![2; 18])]))));
+        ui.state().equal_clears = 1;
+        let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let corner = |x: f32, y: f32| [x, y, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut bytes = floats(&[corner(0.0, 0.0), corner(w as f32, 0.0), corner(0.0, h as f32), corner(w as f32, h as f32)].concat());
+        bytes.resize(0x100, 0);
+        bytes.extend(floats(&[2.0 / w as f32, 0.0, 0.0, 0.0, 0.0, -2.0 / h as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 1.0]));
+        let pass = |after: u32, wide: u64| {
+            let mut r = record(&p, w, h, after.to_le_bytes().repeat((w * h) as usize));
+            r.textures.insert(4, texture(55, w, h));
+            r.colors = [(0, 1, 1, 1), (1, 2, 0, 0), (2, 4, 0, 0)].map(|(index, texture, load, store)| RecAttachment { index, texture, load, store, clear: [0; 4] }).to_vec();
+            r.before = Some(late(vec![0x11; (4 * w * h) as usize], 4 * w as usize));
+            let bytes = bytes.clone();
+            r.buffers.insert(20, RecBuffer::new(bytes.len() as u64, move || Some(bytes.clone())));
+            r.cmds = vec![RecCmd::Pipeline(Some(9)), RecCmd::Viewport([0.0, 0.0, w as f64, h as f64, 0.0, 1.0].map(f64::to_bits)),
+                RecCmd::VertexBuffer { buffer: 20, offset: 0, index: 1 }, RecCmd::VertexBuffer { buffer: 20, offset: 0x100, index: 2 }, RecCmd::Scissor([0, 0, wide, h]),
+                RecCmd::DrawIndexed { primitive: 3, count: 6, index_type: 0, buffer: 21, offset: 0 }];
+            r
+        };
+        let mut seq = 0;
+        let counts = |ui: &Ui| { let s = ui.state(); (s.counts.submitted, s.counts.equal, s.counts.different, s.over.clone()) };
+        assert_eq!(offer(&mut exec, &mut seq, &pass(crate::uiown::MARK, w)), Ok(None));
+        assert_eq!(counts(&ui), (1, 1, 0, None), "the target held the mark: {:?}", ui.state().counts);
+        assert_eq!(offer(&mut exec, &mut seq, &pass(0x1111_1111, w)), Ok(None));
+        assert_eq!(counts(&ui), (2, 1, 1, None), "and not the earlier picture");
+        // A draw that leaves some of the pass alone: the earlier picture is needed, and is there.
+        assert_eq!(offer(&mut exec, &mut seq, &pass(0x1111_1111, w - 1)), Ok(None));
+        assert_eq!(counts(&ui), (3, 2, 1, None));
     }
 
     #[test]

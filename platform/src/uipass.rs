@@ -79,11 +79,15 @@ pub struct Pipe {
     samplers: Vec<Buf>,
     /// The tile word its pixel program has colour 0 in (`vcown::colour0`); None: not in the compile's dump.
     pub colour0: Option<u32>,
+    /// Our program, where it took the place of the vendor's (`uiown`).
+    pub own: Option<Arc<crate::uiown::Placed>>,
 }
 
 /// Compiles kept for a session: their programs placed once.
 pub struct Pipes {
-    programs: Programs,
+    pub(crate) programs: Programs,
+    /// `SMELT_UI_OWN=1`.
+    pub(crate) own: Option<crate::uiown::Own>,
     /// The most triangles of a pass, instances counted. [`MAX_TRIANGLES_PER_PASS`] unless a run asks for more, at most [`TRIANGLES_MOST`].
     pub triangles: u64,
 }
@@ -95,7 +99,7 @@ pub const TRIANGLES_MOST: u64 = 4000;
 
 impl Default for Pipes {
     fn default() -> Self {
-        Pipes { programs: Programs::new(ARENA), triangles: MAX_TRIANGLES_PER_PASS }
+        Pipes { programs: Programs::new(ARENA), own: None, triangles: MAX_TRIANGLES_PER_PASS }
     }
 }
 
@@ -123,7 +127,7 @@ impl Pipes {
         if p.fetch.bindings.len() != push.bindings.len() {
             return Err(format!("refused: the vertex program fetches {} buffers, the pipeline describes {}", p.fetch.bindings.len(), push.bindings.len()));
         }
-        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0 })
+        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0, own: None })
     }
 }
 
@@ -874,6 +878,8 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         }
     }
 
+    crate::uiown::check(&rd, &back.pass, ui, job.colour0).map_err(no)?;
+
     // What each draw reads.
     for (k, (d, u)) in back.pass.draws.iter().zip(&ui.draws).enumerate() {
         let at = |x: &str| format!("draw {k}: {x}");
@@ -1022,7 +1028,7 @@ pub(crate) mod tests {
     }
 
     /// Words of a recording: zeros past the end of a buffer.
-    fn rd(s: &Snapshot, a: u64, n: usize) -> Option<Vec<u32>> {
+    pub(crate) fn rd(s: &Snapshot, a: u64, n: usize) -> Option<Vec<u32>> {
         let b = s.bufs.iter().find(|b| b.va <= a && a < b.va + 4 * b.words.len() as u64)?;
         let at = ((a - b.va) / 4) as usize;
         let mut v = b.words[at..(at + n).min(b.words.len())].to_vec();
@@ -1031,7 +1037,7 @@ pub(crate) mod tests {
     }
 
     /// The vertex and the per-pixel USC program a pipeline names, in memory `r`.
-    fn usc(r: &dyn Fn(u64, usize) -> Option<Vec<u32>>, p: &multi::Pipeline) -> Option<[Vec<u32>; 2]> {
+    pub(crate) fn usc(r: &dyn Fn(u64, usize) -> Option<Vec<u32>>, p: &multi::Pipeline) -> Option<[Vec<u32>; 2]> {
         let one = |start: u32| {
             let a = USC + ((start as u64) << 2);
             let mut w = Vec::new();
@@ -1058,7 +1064,7 @@ pub(crate) mod tests {
         p
     }
 
-    struct Kept { pipe: Pipe, usc: [Vec<u32>; 2] }
+    pub(crate) struct Kept { pub(crate) pipe: Pipe, pub(crate) usc: [Vec<u32>; 2] }
 
     /// The compiles of all grabs that have a description, in one session.
     fn compiles(g: &[(String, Snapshot)]) -> (Pipes, Vec<Kept>) {
@@ -1114,7 +1120,7 @@ pub(crate) mod tests {
     }
 
     /// A pipeline of iOS's own passes in `s` as a scratch compile of it would be: `s` with one draw of it, and a kick that names that draw.
-    fn as_compile(s: &Snapshot, p: &multi::Pipeline, push: &[u32]) -> Snapshot {
+    pub(crate) fn as_compile(s: &Snapshot, p: &multi::Pipeline, push: &[u32]) -> Snapshot {
         const RECORD: u64 = 0x80_7100_0000;
         let small = Rect { x: 0, y: 0, w: 16, h: 16 };
         let draw = multi::Draw { pipe: 0, push: Some(push.to_vec()), buffers: vec![vfetch::Buffer { stride: 48, va: 0x80_0030_0000, size: 1 << 20 }; p.fetch.bindings.len()], topology: Topology::Triangles, index: None, count: 3, instances: 1, first: 0, base_vertex: 0,
@@ -1239,9 +1245,9 @@ pub(crate) mod tests {
     /// A recording's memory. The dumps never hold iOS's own vertex, index and constant buffers (the CPU cannot read them), so there every
     /// word is made from its address: a job that reads it from any other place than the recording does shows at once. Index buffers get
     /// indices below the number of vertices.
-    struct Recording<'a> {
-        s: &'a Snapshot,
-        index: std::cell::RefCell<std::collections::HashMap<u64, u16>>,
+    pub(crate) struct Recording<'a> {
+        pub(crate) s: &'a Snapshot,
+        pub(crate) index: std::cell::RefCell<std::collections::HashMap<u64, u16>>,
     }
 
     impl Recording<'_> {
@@ -1269,7 +1275,7 @@ pub(crate) mod tests {
     /// A recorded pass of iOS's as the plain description the live path makes of a record, and the draws of it that are in it: those of
     /// pipelines with a recorded compile. What the recording cannot give: texels (the vendor's compressed layout), so each texture gets a
     /// pattern of its size and format; the lengths of buffers without bounds; and most buffers' bytes ([`Recording`]).
-    fn translate(rec: &Recording, r: &multi::Pass, kept: &[Kept]) -> Result<(Ui, Vec<usize>), &'static str> {
+    pub(crate) fn translate(rec: &Recording, r: &multi::Pass, kept: &[Kept]) -> Result<(Ui, Vec<usize>), &'static str> {
         let s = rec.s;
         if r.prologue.is_some() || r.samples != 1 { return Err("the driver's own draw, or samples") }
         let mut which = Vec::new();
