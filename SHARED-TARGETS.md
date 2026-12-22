@@ -155,10 +155,10 @@ came to it, which only "the executor is busy" explains (one pass waits at most).
 alone. (Before 2026-12-23 this table counted them as shared.)
 | | Passes | At a size we have words for |
 |---|---|---|
-| Colour 0 shared | 3,752 | 3,744 |
+| Colour 0 shared | 3,752 | 3,734 |
 | Every source shared too | 164 | 149 |
-| With copies of the others, those with one level read | 2,630 | 2,602 |
-| With copies of every level read, too | **3,752** | **3,744** |
+| With copies of the others, those with one level read | 2,580 | 2,562 |
+| With copies of every level read, too | **3,752** | **3,734** |
 
 - What the sources that are not shared lie in: **a buffer iOS's CPU writes** (icons and glyph masks, rows of their own; nearly every pass), textures in a heap, textures of their own that no pass draws into. The first kind is written with no call that names
   the texture.
