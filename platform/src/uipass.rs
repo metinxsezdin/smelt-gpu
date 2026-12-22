@@ -6,7 +6,7 @@
 //! Everything the pass reads is copied into memory of the job, so the job is one `Snapshot` and nothing else.
 //!
 //! - **Target.** Always the linear 780x1740 one that ran. A smaller pass draws into its corner: its viewport and scissor are its own.
-//! - **Attachments.** Always a pass of 4 tile words, as pm4's. Which of them is colour 0 the pipelines say ([`Pipe::colour0`]): the vendor keeps
+//! - **Attachments.** Always a pass of 4 tile words, as pm4's (but for [`RGBA8`]'s). Which of them is colour 0 the pipelines say ([`Pipe::colour0`]): the vendor keeps
 //!   it at word 2 where RGBA16F lies behind it, at 0 where it is alone. The end-of-tile program stores that word. (The first run, ui1, stored
 //!   word 0 of a pass whose programs wrote word 2: a picture of zeros.)
 //! - **Load.** The earlier contents go into the target before the submit, and the background program becomes the vendor's reload program of
@@ -31,8 +31,11 @@ use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 
 /// The target every pass is drawn into.
 pub const TARGET: (u32, u32) = (780, 1740);
-/// `MTLPixelFormatBGRA8Unorm`: colour attachment 0 of every UI pass in the recording, and the only target the kicker's words are for.
+/// `MTLPixelFormatBGRA8Unorm`: colour attachment 0 of the UI passes.
 pub const BGRA8: u64 = 80;
+/// `MTLPixelFormatRGBA8Unorm`: the display's own pass, colour 0 alone with undefined contents, as it ran in shadow110: one tile word. The
+/// target's words follow from the format (`ReplayKicker`).
+pub const RGBA8: u64 = 70;
 
 const GEN: u64 = 0x80_0000_0000;
 const PDS: u64 = 0xda_0000_0000;
@@ -344,7 +347,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if ui.width == 0 || ui.height == 0 || ui.width > TARGET.0 || ui.height > TARGET.1 {
         return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, TARGET.0, TARGET.1));
     }
-    if ui.format != BGRA8 {
+    if ui.format != BGRA8 && (ui.format != RGBA8 || ui.load || !ui.undefined) {
         return Err(format!("refused: ui-target-format: MTLPixelFormat {}", ui.format));
     }
     if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
@@ -471,6 +474,9 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     // One end-of-tile program for the pass: all its pipelines must have colour 0 in the same word.
     let mut colour0 = ui.pipes.iter().zip(&used).filter(|(_, u)| **u).filter_map(|(p, _)| p.colour0);
     let c0 = colour0.next().ok_or("refused: ui-tile: no compile shows where colour 0 lies in the tile")?;
+    if ui.format == RGBA8 && c0 != 0 {
+        return Err("refused: ui-target-format: RGBA8 with other colours behind it".into());
+    }
     if let Some(other) = colour0.find(|&o| o != c0) {
         return Err(format!("refused: ui-tile: colour 0 lies at tile word {c0} for one pipeline, at {other} for another"));
     }
@@ -566,6 +572,13 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         // The reload program of three attachments is not that of one, and it lies where the clear program does.
         b.retain(|b| !["clear program", "reload program", "second target image state"].contains(&b.name));
         b.push(passes::IosBlock { va: smelt_cmd::fixed::U_BG, words: r.clone(), origin: passes::IosOrigin::Input, name: "reload program" });
+        b
+    } else if ui.format == RGBA8 {
+        // The vendor's words of colour 0 alone and dontCare; pm4's clear program still runs, as it did in shadow110.
+        atts[0].load = LoadOp::DontCare;
+        let mut b = passes::ios_pass_atts(target.0, target.1, true, spill, &atts[..1], &[], &places, &inputs, None).map_err(e)?;
+        b.extend([(places.clear_values, vec![0; 4], "clear values"), (places.second_word, vec![places.second_word_base], "second DMA word")]
+            .map(|(va, words, name)| passes::IosBlock { va, words, origin: passes::IosOrigin::Ours, name }));
         b
     } else {
         passes::ios_pass_atts(target.0, target.1, true, spill, &atts, &[], &places, &inputs, None).map_err(e)?
@@ -1456,6 +1469,48 @@ pub(crate) mod tests {
         }
         assert!(found.len() <= 1, "{found:08x?}");
         found.pop_first()
+    }
+
+    /// The display's pass into RGBA8, against the job that drew it right on the phone (shadow110): everything that names or describes the target.
+    #[test]
+    fn an_rgba8_target_has_the_words_that_ran() {
+        let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
+        let ran = PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/shadow1/kick/shadow110/smelt-kick/0");
+        let (Ok(ran), false) = (Snapshot::load_tri(&ran), g.is_empty()) else { return println!("SKIP: no shadow110 or grabs") };
+        let (pipes, kept) = compiles(&g);
+        let pipe = kept.iter().find(|k| k.pipe.colour0 == Some(0)).unwrap().pipe.clone();
+        let (mut buffers, mut textures) = (BTreeMap::new(), BTreeMap::new());
+        for f in &pipe.push.fields {
+            match f.kind {
+                Kind::Buffer { slot, .. } => { buffers.insert((f.stage, slot), Bind { buffer: 0, offset: 0 }); }
+                Kind::Texture { slot } => { textures.insert((f.stage, slot), 0); }
+                _ => {}
+            }
+        }
+        let draw = Draw { pipe: 0, buffers, textures, samplers: BTreeMap::new(), topology: Topology::Strip, index: None, count: 4, instances: 1, first: 0, base_vertex: 0,
+            scissor: Rect { x: 0, y: 0, w: 780, h: 1740 }, viewport: TARGET };
+        let texture = Texture { format: 80, swizzle: [2, 3, 4, 5], width: 780, height: 1740, word: 0x0050_0d24, bytes: Arc::new(vec![7; 780 * 1740 * 4]) };
+        let mut ui = Ui { width: 780, height: 1740, format: RGBA8, load: false, undefined: true, pipes: vec![pipe], draws: vec![draw], buffers: vec![Arc::new(vec![0; 0x1000])],
+            textures: vec![texture], samplers: vec![] };
+        let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        crate::iosgpu::Kicker::set_format(&mut kicker, RGBA8).unwrap();
+        let job = build(&base, &pipes, &ui, None).unwrap();
+        let (desc, s) = kicker.finish(&job.snap, false).map_err(|e| format!("{e:?}")).unwrap();
+        check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+        assert_eq!(s.parts["3D"], ran.parts["3D"]);
+        assert_eq!(desc.target.format, smelt_cmd::desc::Format::Rgba8);
+        // Beside the target's: the tile words of the clear and the reload program, and the clear program.
+        for (a, n) in [(smelt_cmd::fixed::U_EOR, 10), (0xf0_4003_1000, 10), (PDS + smelt_cmd::fixed::P_BG_DESC as u64, 2), (PDS + smelt_cmd::fixed::P_EOT_DESC as u64, 2),
+            (PDS + smelt_cmd::fixed::P_EOT_CODE as u64, 2), (smelt_cmd::fixed::U_BG, 12)] {
+            assert_eq!(rd(&s, a, n), rd(&ran, a, n), "{a:#x}");
+        }
+        // As BGRA8 it is another job, and neither a loaded one nor one with colours behind is taken.
+        crate::iosgpu::Kicker::set_format(&mut kicker, BGRA8).unwrap();
+        assert_ne!(rd(&kicker.finish(&job.snap, false).map_err(|e| format!("{e:?}")).unwrap().1, 0xf0_4003_1000, 10), rd(&ran, 0xf0_4003_1000, 10));
+        ui.load = true;
+        assert!(build(&base, &pipes, &ui, None).unwrap_err().contains("ui-target-format"));
+        (ui.load, ui.pipes[0].colour0) = (false, Some(2));
+        assert!(build(&base, &pipes, &ui, None).unwrap_err().contains("ui-target-format"));
     }
 
     /// The loading program of the layout iOS's pipelines are compiled for: it writes the word they have colour 0 in. And a job made with it: the
