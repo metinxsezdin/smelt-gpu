@@ -159,7 +159,7 @@ vertex programs), 1,901 + 741 (sample x colour x half: learn3 has the grid).
 ### learn3 (written, NOT run): compile only, nothing submitted
 147 compute and 211 graphics shaders in 18 jobs, about 3:52 min estimated from learn2. Tools: `captri_stop.c` now also builds from captri12x.c
 (textures: the upload submit is skipped, the program ends at the render submit), `vastop.c` leaves out runs of zero pages (checked
-on old dumps of learn1, learn2, c23vs and captex2: the readers give the same programs).
+on old dumps of learn1, learn2, c23vs, cap20 and capios: the readers give the same programs).
 - products: varying colour x one biased sample (rgba, aaaa, rrrr) x uniform (none, float, half), alpha same / multiplied / 1; the vec4 uniform form;
 - samplers and coordinates (13 forms), filter, 2 and 3 textures, fwidth and derivatives, maths, compare/select, 8/16-bit and half uniforms at
   several offsets, half vectors and matrices, colour 0 read in place, position input, extra targets;
