@@ -199,6 +199,9 @@ struct World {
     samplers: HashMap<u64, ([u64; 3], RecSampler)>,
     /// Depth states that test or write.
     depth: HashMap<u64, bool>,
+    /// The same in words, and how often what of depth and stencil was seen.
+    depth_words: HashMap<u64, String>,
+    notes: std::cell::RefCell<BTreeMap<String, usize>>,
     passes: HashMap<u64, Vec<(u64, V)>>,
 }
 
@@ -321,6 +324,9 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                 "newDepthStencilStateWithDescriptor:" => {
                     let d = &a[0];
                     let face = |f: &V| f.n("stencilCompareFunction", 7) == 7 && f.n("depthStencilPassOperation", 0) == 0 && f.n("depthFailureOperation", 0) == 0 && f.n("stencilFailureOperation", 0) == 0;
+                    let words = |f: &V| format!("compare {} pass {} depth-fail {} fail {} masks {:x} {:x}", f.n("stencilCompareFunction", 7), f.n("depthStencilPassOperation", 0), f.n("depthFailureOperation", 0),
+                        f.n("stencilFailureOperation", 0), f.n("readMask", 0xffff_ffff), f.n("writeMask", 0xffff_ffff));
+                    w.depth_words.insert(made_id, format!("depth compare {} write {}; front {}; back {}", d.n("depthCompareFunction", 7), d.n("depthWriteEnabled", 0), words(d.get("front")), words(d.get("back"))));
                     w.depth.insert(made_id, d.n("depthCompareFunction", 7) != 7 || d.n("depthWriteEnabled", 0) != 0 || !face(d.get("front")) || !face(d.get("back")));
                 }
                 "MTLRenderPassDescriptor.new" | "MTLRenderPassDescriptor.renderPassDescriptor" => { w.passes.insert(made_id, vec![]); }
@@ -329,10 +335,14 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     p.retain(|x| x.0 != i);
                     p.push((i, a[1].clone()));
                 },
-                "m2v.setDepthAttachment" | "m2v.setStencilAttachment" => if let Some(p) = w.passes.get_mut(&on) { p.push((99, V::Nil)) },
+                "m2v.setDepthAttachment" | "m2v.setStencilAttachment" => if let Some(p) = w.passes.get_mut(&on) { p.push((99, a[0].clone())) },
                 "renderCommandEncoderWithDescriptor:" => {
                     let mut rec = PassRecord::default();
                     let d = &w.passes[&a[0].obj().unwrap()];
+                    for c in d.iter().filter(|c| c.0 == 99) {
+                        let c = &c.1;
+                        *w.notes.borrow_mut().entry(format!("attachment: load {} store {} clear depth {} stencil {}", c.n("loadAction", 0), c.n("storeAction", 0), c.get("clearDepth").float(), c.n("clearStencil", 0))).or_default() += 1;
+                    }
                     let mut hidden = None;
                     for (i, c) in d.iter().filter(|c| c.0 != 99) {
                         let Some(t) = c.get("texture").obj() else { continue };
@@ -378,6 +388,10 @@ fn leak(s: &str) -> &'static str {
 fn command(rec: &mut PassRecord, w: &World, sel: &str, a: &[V]) {
     let n = |i: usize| a[i].int().unwrap();
     let mut buffer = |v: &V| { let id = v.obj()?; let len = *w.buffers.get(&id)?; rec.buffers.entry(id).or_insert_with(|| RecBuffer::new(len, || None)); Some(id) };
+    if sel.starts_with("setStencil") || sel == "setDepthStencilState:" {
+        let what = if sel == "setDepthStencilState:" { a[0].obj().and_then(|d| w.depth_words.get(&d)).cloned().unwrap_or("nil".into()) } else { format!("{:?}", a.iter().map(|x| x.int()).collect::<Vec<_>>()) };
+        *w.notes.borrow_mut().entry(format!("{sel} {what}")).or_default() += 1;
+    }
     let c = match sel {
         "release" | "retain" | "setLabel:" => return,
         "setRenderPipelineState:" => {
@@ -594,6 +608,27 @@ fn main() {
             e.0 += 1;
             e.1.insert((t.width, t.height));
         }
+        println!("== depth and stencil");
+        for (k, n) in w.notes.borrow().iter() { println!("{n:6} {k}") }
+        println!("== lines");
+        let mut lines: BTreeMap<String, usize> = BTreeMap::new();
+        for p in &used {
+            let mut pipe = String::new();
+            for c in &p.rec.cmds {
+                let (kind, primitive, count, instances) = match *c {
+                    RecCmd::Pipeline(id) => { pipe = id.map_or("nil".into(), |i| { let x = &p.rec.pipelines[&i]; format!("{}+{}", x.vertex.name, x.fragment.as_ref().map_or("-", |f| f.name.as_str())) }); continue }
+                    RecCmd::Draw { primitive, count, .. } => ("draw", primitive, count, 1),
+                    RecCmd::DrawIndexed { primitive, count, .. } => ("indexed", primitive, count, 1),
+                    RecCmd::DrawInstanced { primitive, count, instances, .. } => ("draw", primitive, count, instances),
+                    RecCmd::DrawIndexedInstanced { primitive, count, instances, .. } => ("indexed", primitive, count, instances),
+                    _ => continue,
+                };
+                if primitive != 3 && primitive != 4 {
+                    *lines.entry(format!("primitive {primitive} {kind} {count} corners, {instances} instances: {pipe}, colour 0 {}", p.rec.colors.first().and_then(|c| p.rec.textures.get(&c.texture)).map_or(0, |t| t.pixel_format))).or_default() += 1;
+                }
+            }
+        }
+        for (k, n) in &lines { println!("{n:6} {k}") }
         println!("== passes into RGBA16F: (index, format, load action, store action, clear colour)");
         for (k, (n, s)) in n { println!("{n:6} {k} | {} sizes, {:?} to {:?}", s.len(), s.iter().min_by_key(|s| s.0 * s.1).unwrap(), s.iter().max_by_key(|s| s.0 * s.1).unwrap()) }
     }
