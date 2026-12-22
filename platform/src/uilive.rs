@@ -11,6 +11,8 @@
 //! - `SMELT_UI_MAX` (40): submits in this run; then quiet. `SMELT_UI_EACH` (3): submits of one shape (its functions, load, attachments).
 //! - `SMELT_UI_LOAD=1`: also passes that load colour 0, once a pass that clears it came out equal; needs `reload2.bin` beside pm4's files
 //!   (colour 0 with others behind it: all of iOS's), `reload3.bin` for colour 0 alone.
+//! - `SMELT_UI_TRIANGLES` (1000): the most triangles of a pass, at most 4000. `1500-2000`: besides, once a clearing pass came out equal, only
+//!   passes with more than 1500 are drawn, so a short run reaches them (UI-PASSES-PLAN, "Over 1000 triangles").
 //! - `SMELT_UI_SHARED=1`: a pass that came out equal once more with iOS's own textures in place (`uishared`).
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, up to three `bad-N` and four `equal-N` with both pictures.
 //!
@@ -326,13 +328,27 @@ pub struct Settings {
     pub each: u32,
     pub load: bool,
     pub dump: Option<PathBuf>,
+    /// The fewest (not included) and the most triangles of a pass.
+    pub triangles: (u64, u64),
+}
+
+/// "2000" or "1500-2000"; anything else is the usual limit.
+fn triangle_range(v: Option<&str>) -> (u64, u64) {
+    let usual = (0, crate::pvrexec::MAX_TRIANGLES_PER_PASS);
+    let Some(v) = v else { return usual };
+    let (from, to) = v.split_once('-').unwrap_or(("0", v));
+    match (from.trim().parse(), to.trim().parse()) {
+        (Ok(a), Ok(b)) if a < b && b <= uipass::TRIANGLES_MOST => (a, b),
+        _ => usual,
+    }
 }
 
 impl Settings {
     fn from_env() -> Settings {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         let n = |k: &str, d: u32| var(k).and_then(|v| v.parse().ok()).unwrap_or(d);
-        Settings { most: n("SMELT_UI_MAX", 40), each: n("SMELT_UI_EACH", 3), load: var("SMELT_UI_LOAD").as_deref() == Some("1"), dump: var("SMELT_UI_DUMP").map(PathBuf::from) }
+        Settings { most: n("SMELT_UI_MAX", 40), each: n("SMELT_UI_EACH", 3), load: var("SMELT_UI_LOAD").as_deref() == Some("1"), dump: var("SMELT_UI_DUMP").map(PathBuf::from),
+            triangles: triangle_range(var("SMELT_UI_TRIANGLES").as_deref()) }
     }
 }
 
@@ -448,6 +464,16 @@ impl Ui {
         }
         if p.load && !self.settings.load {
             s.refuse(No("ui-load".into(), "colour 0 is loaded, and SMELT_UI_LOAD is not 1".into()));
+            return false;
+        }
+        let (n, (from, most)) = (uipass::triangles(&p.draws), self.settings.triangles);
+        if n > most {
+            s.refuse(No("ui-limit".into(), format!("{n} triangles in one pass (at most {most})")));
+            return false;
+        }
+        // Some clearing pass has to come out equal before those that load are drawn; then only what the run is for.
+        if from > 0 && n <= from && s.equal_clears > 0 {
+            s.counts.enough += 1;
             return false;
         }
         if s.shapes.get(&p.shape).is_some_and(|&n| n >= self.settings.each) {
@@ -791,7 +817,8 @@ impl Worker {
             s.counts.submitted += 1;
             s.counts.submitted
         };
-        say!("submit {n}: pass {} {}x{} {}; {} draws, {} addresses checked", t.seq, p.width, p.height, p.shape, checked.draws, checked.addresses);
+        say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners, {} addresses checked", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
+            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), checked.addresses);
         let kicked = self.kicker.kick_finished(&desc, &finished, before.as_deref().map(|b| (b, row)));
         let kicked = match kicked {
             Ok(k) => k,
@@ -964,7 +991,9 @@ pub fn install() {
         // This very pipeline: two that differ in a write mask alone are compiled differently.
         find(&crate::vendorgrab::grab(find, &name, &|q| std::ptr::eq(q, &**p) || q == &**p)?)
     });
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes: Pipes::default(), made: vec![], grab, words: crate::vgrab_phone::read_words, bad_dumps: 0, good_dumps: 0 };
+    let mut pipes = Pipes::default();
+    pipes.triangles = ui.settings.triangles.1;
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -1097,7 +1126,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
         let dump = std::env::temp_dir().join(format!("smelt-ui-{}", std::process::id()));
-        let settings = Settings { most: 3, each: 2, load: true, dump: Some(dump.clone()) };
+        let settings = Settings { most: 3, each: 2, load: true, dump: Some(dump.clone()), triangles: (0, 1000) };
         let (mut exec, ui) = start(kicker, base, found, settings);
         let mut seq = 0;
         assert!(!ui.before(780, 1740, 80), "no equal picture yet");
@@ -1139,7 +1168,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         let dump = std::env::temp_dir().join(format!("smelt-ui-late-{}", std::process::id()));
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()) });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000) });
         let mut r = record(&p, 64, 48, vec![]);
         let to_come = Late::default();
         r.after = Some(to_come.clone());
@@ -1174,13 +1203,40 @@ pub(crate) mod tests {
         assert_eq!(content(&[[0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 9]].concat()), (3, 3));
     }
 
+    #[test]
+    fn the_triangle_switch_is_read_strictly() {
+        let usual = (0, 1000);
+        for (v, want) in [(None, usual), (Some("2000"), (0, 2000)), (Some("1500-2000"), (1500, 2000)), (Some(" 1500 - 2000 "), (1500, 2000)), (Some("4000"), (0, 4000)),
+            (Some("4001"), usual), (Some("2000-1500"), usual), (Some("many"), usual), (Some(""), usual), (Some("-5"), usual)] {
+            assert_eq!(triangle_range(v), want, "{v:?}");
+        }
+    }
+
+    /// Passes over the limit are refused before they cost a turn, and a run for large passes draws only those once a clear came out equal.
+    #[test]
+    fn a_run_can_be_for_large_passes() {
+        let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
+        let (to, _from) = std::sync::mpsc::channel();
+        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (100, 200) }, sampled, to);
+        let mut s = ui.state();
+        s.compiles.push((Arc::clone(&p), Compile::Done(0)));
+        let small = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
+        let of = |n: u32| { let mut x = small.clone(); x.draws[0].instances = n; x };
+        assert_eq!(uipass::triangles(&small.draws), 4);
+        assert!(!ui.turn(&mut s, 1, &of(200), false) && s.counts.refused.contains_key("ui-limit"));
+        assert!(ui.turn(&mut s, 2, &small, false), "the first clear is any");
+        (s.turn, s.equal_clears) = (Turn::Idle, 1);
+        assert!(!ui.turn(&mut s, 3, &small, false) && s.counts.enough == 1);
+        assert!(ui.turn(&mut s, 4, &of(60), false));
+    }
+
     /// A device that fails ends it: no second submit, and the hook hears of it.
     #[test]
     fn a_fault_after_the_submit_is_the_last() {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         kicker.exec = Arc::new(crate::pvrexec::PvrExecutor::new(Box::new(|| Err("gone".into())), dir, Default::default(), region()));
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000) });
         let mut seq = 0;
         let r = record(&p, 64, 48, vec![0x5a; 64 * 48 * 4]);
         assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));

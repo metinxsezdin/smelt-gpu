@@ -25,7 +25,7 @@ use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
 
 use crate::iosgpu::{assemble_on, IosBase};
 use crate::manydraws::{self, Arena, Compiled, Programs};
-use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS};
+use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS, MAX_TRIANGLES_PER_PASS};
 use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 
@@ -84,11 +84,18 @@ pub struct Pipe {
 /// Compiles kept for a session: their programs placed once.
 pub struct Pipes {
     programs: Programs,
+    /// The most triangles of a pass, instances counted. [`MAX_TRIANGLES_PER_PASS`] unless a run asks for more, at most [`TRIANGLES_MOST`].
+    pub triangles: u64,
 }
+
+/// No switch goes above this: iOS's largest pass has 3,238. Nothing of ours holds a partial render (UI-PASSES-PLAN, "Over 1000 triangles"), so
+/// a pass must stay well inside the parameter memory: 2.3 MiB before it first grows, against 0.73 MiB for 4,000 triangles of separate corners
+/// with 16 words each (the most of a recorded pipeline), and what their lists take.
+pub const TRIANGLES_MOST: u64 = 4000;
 
 impl Default for Pipes {
     fn default() -> Self {
-        Pipes { programs: Programs::new(ARENA) }
+        Pipes { programs: Programs::new(ARENA), triangles: MAX_TRIANGLES_PER_PASS }
     }
 }
 
@@ -323,6 +330,11 @@ fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], Strin
     texstate::guest_linear_image(va, need.next_multiple_of(0x1000), 0, t.width, t.height, f, &s, row, 1).map_err(|e| format!("refused: ui-texture: {e}"))
 }
 
+/// The triangles of a pass, those of every instance.
+pub fn triangles(draws: &[Draw]) -> u64 {
+    draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum()
+}
+
 /// Writes `words` at `va` in `s`.
 fn put(s: &mut Snapshot, va: u64, words: &[u32], what: &str) -> Result<(), String> {
     let (i, at) = s.find(va, words.len()).ok_or_else(|| format!("refused: ui-memory: {what}: {} words at {va:#x} not in the job", words.len()))?;
@@ -402,8 +414,12 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     }).collect();
 
     // The limits of the other iOS passes (no repeated full-screen count there either).
-    let triangles: u64 = ui.draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum();
-    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles, target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
+    let triangles = triangles(&ui.draws);
+    let most = pipes.triangles.min(TRIANGLES_MOST);
+    if triangles > most {
+        return Err(format!("refused: ui-limit: {triangles} triangles in one pass (at most {most})"));
+    }
+    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
     if ui.draws.is_empty() {
         return Err("refused: ui-empty: no draw".into());
     }
@@ -1566,6 +1582,30 @@ pub(crate) mod tests {
         assert!(build(&base, &pipes, &ui, None).unwrap_err().contains("ui-target-format"));
         (ui.load, ui.pipes[0].colour0) = (false, Some(2));
         assert!(build(&base, &pipes, &ui, None).unwrap_err().contains("ui-target-format"));
+    }
+
+    /// The limit is 1000 unless a run asks for more, and what it asks for has an end.
+    #[test]
+    fn the_triangle_limit_moves_only_by_a_switch() {
+        let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+        let d = ui.draws[0].clone();
+        let one = triangles(&ui.draws[..1]);
+        let mut of = |pipes: &Pipes, n: u64| {
+            ui.draws = vec![d.clone(); 2];
+            ui.draws[1].instances = (n / one) as u32 - 1;
+            assert_eq!(triangles(&ui.draws), n / one * one);
+            build(&base, pipes, &ui, None).map(|_| ()).map_err(|e| e.split(" (").next().unwrap().to_owned())
+        };
+        let over = |r: Result<(), String>| r.is_err_and(|e| e.starts_with("refused: ui-limit"));
+        assert_eq!(pipes.triangles, 1000);
+        assert_eq!(of(&pipes, 990), Ok(()));
+        assert!(over(of(&pipes, 1100)));
+        pipes.triangles = 2000;
+        assert_eq!(of(&pipes, 1990), Ok(()));
+        assert!(over(of(&pipes, 2100)));
+        pipes.triangles = u64::MAX;
+        assert_eq!(of(&pipes, 3990), Ok(()));
+        assert!(over(of(&pipes, 4100)));
     }
 
     /// The loading program of the layout iOS's pipelines are compiled for: it writes the word they have colour 0 in. And a job made with it: the

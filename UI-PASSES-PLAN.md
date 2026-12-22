@@ -116,3 +116,43 @@ The captures for loading at tile word 2, mipmaps, RGBA8, the depth attachments a
   `path_blit_vert_lph`, `path_cubic_vert_1_lph` or `path_rect_vert_lph` has been recorded, which 24,655 of iOS's 25,217 instanced draws use.
 - *RGBA8, alone and dontCare* (the display's pass; live only, not in the table). Every word of the pass and the target equals shadow110's job, which drew right.
 - *Buffers after the commit* (ui2, submit 1, and `ui-vertex`). The record reads the runtime's copy of iOS's pages, which a commit brings up to date.
+
+## Over 1000 triangles: a partial render, and how far away it is (2026-12-22)
+When the parameter memory is full in the middle of a pass, the GPU stores its tiles to a spill buffer, frees the memory, and loads them again. No capture we have shows one.
+
+**What it needs, and what our job has** (vendor: capshare1 `p3_clr_64x64`, `p3_clr_780x1740`, `t_bgra8_780x1740`; ours: ui4's last job)
+| part | vendor | ours |
+|---|---|---|
+| store program (3D +0x1e4) | for the pass's size and spill address | yes, by the captured rule (`pr_program`); never run |
+| spill buffer | address range reserved (6.15), object made (130.1), 16 bytes a pixel of 1024x2048 at 780x1740 | address only, **no memory behind it** |
+| image state of the spill buffer (0xf040010020) | `58180299 001b2c18` + its address | **pm4's**: 32x32, one word a pixel, another address |
+| spill object in the kick (`hZSBuffer`), its filling (130.3) | 0, and never called, in every capture | 0, never called |
+| loading program (3D +0x1e0) | same words | same words |
+
+So a partial render of ours would store to unmapped memory: a fault or a hang. How the vendor hands the buffer over when it needs it is unknown. We stay away from it instead.
+
+**How much fits before one happens**
+- [cap] Our free lists have the vendor's sizes: 0x4a pages of the pass and 0x200 common ones at the start, 0x100 more at a time, at most 0x10000.
+- [src] The firmware asks the kernel to grow a list (`RGXFWIF_FWCCB_CMD_FREELIST_GROW`) and counts partial renders apart. [inf] It grows first, and a page is 4 KiB: 2.3 MiB at the start, 256 MiB at most.
+- [inf] iOS's largest pass (3,238 triangles, 6,654 corners, 139 draws) needs at most 0.41 MiB for its corners, at 16 words each (the most of a recorded pipeline), and its lists. That is
+  about a fifth of what is there before the first growth. The page size, the lists' share and the growth are not measured on this phone, so the limit goes up in steps.
+
+**Runs** (shadow, `SMELT_UI_LOAD=1`: 472 of iOS's 476 such passes load). `SMELT_UI_TRIANGLES=MIN-MAX` draws, after the first equal clear, only passes between the two. Default 1000, never above 4000.
+| step | switch | such passes in run1 | draws |
+|---|---|---|---|
+| 1 | `1000-2000` | 42 | 3,383 |
+| 2 | `2000-2500` | 120 | 12,570 |
+| 3 | `2500-3000` | 96 | 11,405 |
+| 4 | `3000-3300` | 218 | 29,814 |
+
+`SMELT_UI_MAX=4` each. A step is good when at least two submits over its lower bound say EQUAL with more than one colour, `d3_us - kick_us` stays under 5 ms, and `ta_us - kick_us` grows no faster than the
+triangles. Stop at DIFFERENT, a late or missing fence, or a jump of either time at the same kind of pass: that is what a growth or a partial render would look like from outside. No submit at all is no
+result: these passes use `path_*` pipelines, whose compile has not been seen; look for `not compiled path_...`.
+
+**Captures that would decide it** (extends "Partial render" above): 780x1740, one pipeline, 1k, 8k, 64k triangles in a log capture. Look at `hZSBuffer` and 130.3 of each kick, 0xf040010020, and the first
+size at which any of them changes.
+
+## The display's RGBA8 pass: what a run must show
+`compiled displayPresentVertex+displayPresentFragment [(0, 70)] ..., colour 0 at tile word Some(0)`, then `submit N: ... 780x1740 displayPresentVertex+displayPresentFragment dontcare atts=1` and EQUAL with many
+colours. Red and blue exchanged would mean the target's format, `UNDRAWN` pixels a wrong tile word. A refusal `ui-copy` would mean the hook cannot copy the window's image. It needs no switch and can run
+with the ui-compile fix; it takes at most `SMELT_UI_EACH` submits, so set `SMELT_UI_MAX=12` for both.
