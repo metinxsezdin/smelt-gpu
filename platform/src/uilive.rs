@@ -63,8 +63,11 @@ pub(crate) fn no_of(e: &str) -> No {
 /// A recorded pass as `uipass::Ui` without any bytes: its objects by the record's numbers.
 #[derive(Clone, Debug)]
 pub struct Plan {
+    /// The pass's size: that of the level it draws.
     pub width: u32,
     pub height: u32,
+    /// The mip level of colour 0's texture it draws.
+    pub level: u32,
     /// Colour 0's: `BGRA8` or `RGBA8`.
     pub format: u64,
     pub load: bool,
@@ -128,6 +131,14 @@ fn whole(x: u64) -> Option<u32> {
     (x.fract() == 0.0 && (0.0..=16384.0).contains(&x)).then_some(x as u32)
 }
 
+/// The mip level of colour 0 a pass draws. Only iDroid with `$PVRSP/hybrid/mips`'s second change offers others than 0 (feature `levels`).
+fn target_level(rec: &PassRecord) -> u32 {
+    #[cfg(feature = "levels")]
+    return rec.level;
+    #[cfg(not(feature = "levels"))]
+    { let _ = rec; 0 }
+}
+
 /// Whether we can draw `rec`, and as what. No bytes are read.
 pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let mut colors = rec.colors.clone();
@@ -146,10 +157,17 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     if t0.texture_type != 2 || t0.sample_count > 1 {
         return no("ui-samples", format!("colour 0 of type {}, {} samples", t0.texture_type, t0.sample_count));
     }
-    let (width, height) = (t0.width as u32, t0.height as u32);
-    if t0.width == 0 || t0.height == 0 || t0.width > TARGET.0 as u64 || t0.height > TARGET.1 as u64 {
-        return no("ui-size", format!("{}x{}", t0.width, t0.height));
+    let level = target_level(rec);
+    if level > 0 && (level as u64 >= t0.mipmap_level_count || c0.load == LOAD) {
+        return no("ui-target-level", format!("level {level} of {}, load action {}", t0.mipmap_level_count, c0.load));
     }
+    // A level is drawn as a target of its own, into rows of ours: nothing of the layout of iOS's image is needed.
+    let of = |side: u64| if level > 0 { (side >> level).max(1) } else { side };
+    let (width, height) = (of(t0.width), of(t0.height));
+    if width == 0 || height == 0 || width > TARGET.0 as u64 || height > TARGET.1 as u64 {
+        return no("ui-size", format!("{width}x{height}"));
+    }
+    let (width, height) = (width as u32, height as u32);
     if c0.store != 1 || colors[1..].iter().any(|c| c.store != 0) {
         return no("ui-store", format!("store actions {:?}", colors.iter().map(|c| c.store).collect::<Vec<_>>()));
     }
@@ -160,7 +178,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         return no("ui-clear-colour", format!("{:?}", colors.iter().map(|c| c.clear.map(f64::from_bits)).collect::<Vec<_>>()));
     }
 
-    let mut out = Plan { width, height, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
+    let mut out = Plan { width, height, level, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
     let mut pushes: Vec<Push> = Vec::new();
     let mut pipe: Option<usize> = None;
     let mut buffers: HashMap<(Stage, u64), (u64, u64)> = HashMap::new();
@@ -260,7 +278,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         for b in &pushes[pi].bindings {
             buffer(Stage::Vertex, b.slot)?;
         }
-        let (mut mips, mut mipmapped) = (vec![], false);
+        let (mut mips, mut mipmapped, mut own) = (vec![], false, false);
         for f in &pushes[pi].fields {
             match f.kind {
                 Kind::Buffer { slot, .. } | Kind::Bounds { slot } => buffer(f.stage, slot)?,
@@ -273,9 +291,11 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
                     if u32::try_from(t.pixel_format).ok().and_then(uipass::texel_bytes).is_none() {
                         return no(&format!("ui-texture-format:{}", t.pixel_format), format!("{}x{}", t.width, t.height));
                     }
-                    if colors.iter().any(|c| c.texture == id) {
+                    // Another level of the target's own texture may be read: iOS's blur draws each level from the one before.
+                    if colors.iter().any(|c| c.texture == id && (c.index != 0 || t.mipmap_level_count < 2)) {
                         return no("ui-texture", "the pass samples its own target");
                     }
+                    own |= id == c0.texture;
                     let i = match out.textures.iter().position(|x| x.0 == id) {
                         Some(i) => i,
                         None => {
@@ -297,6 +317,10 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
                 Kind::ConstexprSampler => mipmapped = true, // its state is not recorded
                 _ => {}
             }
+        }
+        // A sampler that stays at the first level reads what is drawn, where that is the first.
+        if own && !mipmapped && level == 0 {
+            return no("ui-texture", "the pass samples its own target's level");
         }
         // Which sampler goes with which texture the description does not say.
         for i in mips.into_iter().filter(|_| mipmapped) {
@@ -320,7 +344,8 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     names.sort();
     names.dedup();
     let levels = if out.levels.iter().any(|&l| l > 1) { " levels" } else { "" };
-    out.shape = format!("{} {} atts={}{levels}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
+    let drawn = if level > 0 { " into a level" } else { "" };
+    out.shape = format!("{} {} atts={}{levels}{drawn}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
     // The read comes at once, so its size is limited before it.
     let texels = |t: &RecTexture, levels: u32| if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
     let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().zip(&out.levels).map(|(t, l)| texels(&rec.textures[&t.0], *l)).sum::<u64>();
@@ -505,7 +530,7 @@ impl Ui {
             return false;
         }
         let levels = p.levels.iter().any(|&l| l > 1);
-        if levels && s.one_level {
+        if (levels || p.level > 0) && s.one_level {
             s.refuse(No("ui-mipmaps".into(), ONE_LEVEL.into()));
             return false;
         }
@@ -858,6 +883,14 @@ impl Worker {
         no(BUSY, format!("{name}: {last}"))
     }
 
+    /// [`wait_levels`], and what a copy of level 0 alone tells of the hook: no pass with levels is asked for again.
+    fn levels(&self, late: &Late, of: (u32, u32, u32, u32), until: Instant) -> Result<Vec<u8>, No> {
+        wait_levels(late, of, until).map_err(|e| {
+            self.ui.state().one_level |= e == ONE_LEVEL;
+            No(if e == ONE_LEVEL { "ui-mipmaps" } else { "ui-copy" }.into(), e)
+        })
+    }
+
     /// Draws `t` and compares. Whatever goes wrong before the submit is a refusal; after it, the end of the run.
     fn pass(&mut self, t: &Taken) -> Result<(), No> {
         let p = &t.plan;
@@ -873,18 +906,20 @@ impl Worker {
         };
         let row = 4 * p.width as usize;
         // The pass's own picture first: once it is there the GPU is done with the pass.
-        let theirs = copy(t.record.after.as_ref(), row, p.height as usize, "colour 0 after the pass")?;
+        let theirs = if p.level == 0 { copy(t.record.after.as_ref(), row, p.height as usize, "colour 0 after the pass")? } else {
+            let t0 = t.record.colors.iter().find(|c| c.index == 0).and_then(|c| t.record.textures.get(&c.texture)).ok_or_else(|| No("ui-copy".into(), "colour 0 is not recorded".into()))?;
+            let Some(l) = t.record.after.as_ref() else { return no("ui-copy", "colour 0 after the pass: none asked for") };
+            let (w, h) = (t0.width as u32, t0.height as u32);
+            let all = self.levels(l, (w, h, t0.mipmap_level_count as u32, 4), until)?;
+            uimips::level_rows(&all, w, h, p.level, 4).ok_or_else(|| No("ui-copy".into(), "no such level in the copy".into()))?.to_vec()
+        };
         let before = if p.load { Some(copy(t.record.before.as_ref(), row, p.height as usize, "colour 0 before the pass")?) } else { None };
         let mut textures = Vec::new();
         for (&(id, word, swizzle), &levels) in p.textures.iter().zip(&p.levels) {
             let r = &t.record.textures[&id];
             let bytes = if levels > 1 {
                 let Some(l) = r.late.as_ref() else { return no("ui-copy", "a texture: none asked for") };
-                wait_levels(l, (r.width as u32, r.height as u32, levels, bytes_of(r.pixel_format) as u32), until).map_err(|e| {
-                    // Never asked for again.
-                    ui.state().one_level |= e == ONE_LEVEL;
-                    No(if e == ONE_LEVEL { "ui-mipmaps" } else { "ui-copy" }.into(), e)
-                })?
+                self.levels(l, (r.width as u32, r.height as u32, levels, bytes_of(r.pixel_format) as u32), until)?
             } else { copy(r.late.as_ref(), r.width as usize * bytes_of(r.pixel_format) as usize, r.height as usize, "a texture")? };
             textures.push(Texture { format: r.pixel_format as u32, swizzle, width: r.width as u32, height: r.height as u32, word, levels, bytes: Arc::new(bytes) });
         }
@@ -1096,6 +1131,8 @@ pub fn install() {
     if UI.set(Arc::clone(&ui)).is_err() {
         return say!("off: installed twice");
     }
+    #[cfg(feature = "levels")]
+    offload::offer_levels();
     offload::set_pass_copies(|n, r| UI.get().is_some_and(|u| u.after(n, r)), |w, h, f| UI.get().is_some_and(|u| u.before(w, h, f)));
     offload::install(Box::new(UiExec(ui)));
 }
@@ -1432,6 +1469,71 @@ pub(crate) mod tests {
         assert_eq!((s.counts.submitted, s.one_level, s.counts.refused["ui-mipmaps"].clone()), (1, true, (2, ONE_LEVEL.to_string())));
     }
 
+    /// iOS's blur: level 2 of a chain drawn from the level before, the target's own texture. Compared is that level of the copy; the job is one of the level's size.
+    #[cfg(feature = "levels")]
+    #[test]
+    fn a_pass_that_draws_a_level() {
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false });
+        // 256x192 with 4 levels, drawn at level 2: 64x48. Everything but that level is another colour.
+        let mut r = record(&p, 64, 48, vec![]);
+        let copy = |drawn: u8| late((0..4).flat_map(|l| vec![if l == 2 { drawn } else { 0x11 }; (256 >> l) * (192 >> l) * 4]).collect(), 1024);
+        let t = r.textures.get_mut(&1).unwrap();
+        (*t, t.mipmap_level_count) = (texture(80, 256, 192), 4);
+        t.late = Some(copy(0x5a));
+        (r.after, r.level) = (t.late.clone(), 2);
+        for c in &mut r.cmds {
+            match c {
+                RecCmd::FragmentTexture { texture, .. } => *texture = Some(1),
+                RecCmd::FragmentSampler { filters, .. } => *filters = Some([1, 1, 2]),
+                _ => {}
+            }
+        }
+        let q = plan(&r, sampled).unwrap();
+        assert_eq!((q.width, q.height, q.level, q.levels.clone(), q.shape.ends_with(" levels into a level")), (64, 48, 2, vec![4], true));
+        let class = |change: &dyn Fn(&mut PassRecord)| { let mut r = r.clone(); change(&mut r); plan(&r, sampled).map_err(|n| n.0).err().unwrap_or_default() };
+        assert_eq!(class(&|r| r.level = 4), "ui-target-level");
+        assert_eq!(class(&|r| r.colors[0].load = 1), "ui-target-level");
+        assert_eq!(class(&|r| r.colors[1].texture = 1), "ui-attachments");
+        // Level 0 drawn from the later ones is as good; under a sampler of level 0 it reads itself.
+        let whole = |r: &mut PassRecord, mip: u64| {
+            r.level = 0;
+            r.cmds.iter_mut().for_each(|c| if let RecCmd::FragmentSampler { filters, .. } = c { *filters = Some([1, 1, mip]) });
+        };
+        assert_eq!((class(&|r| whole(r, 2)), class(&|r| whole(r, 0))), (String::new(), "ui-texture".into()));
+
+        let mut seq = 0;
+        assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
+        r.after = Some(copy(0x5b));
+        assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
+        {
+            let s = ui.state();
+            assert_eq!((s.counts.submitted, s.counts.equal, s.counts.different, s.counts.worst), (2, 1, 1, (64 * 48, 1)), "{:?}", s.counts);
+        }
+        // The smallest iOS draws (recorded: 4x15, 16x5): a corner of the same target, so only the viewport and scissor are small.
+        for (w, h, levels, level) in [(256u64, 80u64, 5u64, 4u32), (39, 120, 4, 3)] {
+            let (lw, lh) = (w >> level, h >> level);
+            let mut r = r.clone();
+            let rows: Vec<u8> = (0..levels as u32).flat_map(|l| vec![if l == level { 0x5a } else { 0x11 }; ((w >> l) * (h >> l) * 4) as usize]).collect();
+            let t = r.textures.get_mut(&1).unwrap();
+            (*t, t.mipmap_level_count) = (texture(80, w, h), levels);
+            t.late = Some(late(rows, 4 * w as usize));
+            (r.after, r.level) = (t.late.clone(), level);
+            r.textures.insert(2, texture(115, lw, lh));
+            for c in &mut r.cmds {
+                match c {
+                    RecCmd::Viewport(v) => *v = [0.0, 0.0, lw as f64, lh as f64, 0.0, 1.0].map(f64::to_bits),
+                    RecCmd::Scissor(s) => *s = [0, 0, lw, lh],
+                    _ => {}
+                }
+            }
+            let equal = ui.state().counts.equal;
+            assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
+            assert_eq!(ui.state().counts.equal, equal + 1, "{lw}x{lh}: {:?}", ui.state().counts.refused);
+        }
+    }
+
     /// A copy that is neither level 0 nor all levels is a copy's fault, not the hook's age.
     #[test]
     fn a_copy_of_levels_is_whole() {
@@ -1487,6 +1589,7 @@ pub(crate) mod tests {
             ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().height = 513 })),
             ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().mipmap_level_count = 5 })),
             ("", class(&|r| r.textures.get_mut(&3).unwrap().mipmap_level_count = 5)), // level 0 alone is read
+            ("ui-texture", class(&|r| r.cmds.iter_mut().for_each(|c| if let RecCmd::FragmentTexture { texture, .. } = c { *texture = Some(1) }))),
             ("ui-texture-type", class(&|r| r.textures.get_mut(&3).unwrap().texture_type = 3)),
             ("ui-command:setBlendColor", class(&|r| r.cmds.insert(2, RecCmd::Other("setBlendColor")))),
             ("ui-pipeline", class(&|r| r.cmds.insert(2, RecCmd::Pipeline(None)))),

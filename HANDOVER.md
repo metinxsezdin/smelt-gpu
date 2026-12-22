@@ -477,9 +477,11 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 
 ### Who works on what (2026-12-22 21:05)
 
-- Bottleneck of the UI path: getting the vendor's compiles on a live GPU (`ui8`: 73 pipelines still asked for at the end, 5,080 of 6,682 passes waiting). Branch `grab-cache`: keep them on disk.
+- **`ui9`, 24 of 24 EQUAL: iOS's whole home screen in one pass (81 draws, 250 triangles, 90,371 colours, glass effects, mipmapped textures).** Grabs work for good now, 43 of 43: a grab reads only the scratch
+  draw's own kick and what the draw reaches (before, 64 MiB went to the oldest mappings first, and grabs stopped working as the process aged). 52 frames a second meanwhile. Of 24,000 passes the hook
+  handed over, 2,383 were refused: format 542 1,978, (80,105,80) 240, 204 155. The hook still hands over only part of iOS's passes. Branch `grab-cache` goes on: compiles kept on disk.
 - Textures of several levels work (`mips1`, 2 of 2 EQUAL; layout measured by `capui1`, `pvr/UICAP-NOTES.md` 6-11): iDroid's hook copies all levels (patch in iDroid's `gpu/patches/reims-vgpu`, local).
-  Branch `ui-mips` goes on with passes that draw into a level. Shared Android buffers cannot hold levels.
+  Passes that draw into a level work too (`mips2`, 10 of 10; feature `levels`, second iDroid patch): by the census up to 66 % of iOS's passes are accepted. Shared Android buffers cannot hold levels.
 - iOS's textures in shared memory (`SMELT_SHARED_IMAGES=1`) look right and cost no frame rate (`shimg1`).
 - Branch `ui-turn`: iDroid's half of drawing into iOS's own image (diffs in `$PVRSP/hybrid/turn/`, never in iDroid's tree). Drawing there needs the user's yes.
 - Branch `own-gpu`: our own fragment programs in the UI path. They write colour 0 to tile word 0 and iOS's passes need word 2, so none may run before that bit is a proven compiler input.
