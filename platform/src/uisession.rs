@@ -204,6 +204,8 @@ pub struct Session {
     slots: Vec<Slot>,
     limits: Limits,
     pub settings: Settings,
+    /// What every job has beside its own buffers, always the same: it goes into a slot when that is made.
+    pub rest: Arc<Vec<Buf>>,
     tickets: u64,
     /// When the last finished job ended (the kernel's clock, ns).
     ended_ns: u64,
@@ -228,7 +230,7 @@ impl Session {
 
     pub fn with(limits: Limits, settings: Settings) -> Session {
         eprintln!("smelt-hybrid: ui session: on, {settings:?}");
-        Session { slots: Vec::new(), limits, settings, tickets: 0, ended_ns: 0, over: None, made: 0 }
+        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0 }
     }
 
     /// It met an error after its first call for a job, or a hang. Nothing of it may be freed.
@@ -257,6 +259,11 @@ impl Session {
             if n == 0 || n % PAGE != 0 || b.va % PAGE != 0 || !is_ts(b) && (n > CHUNK || b.flags & 0x30 != 0x30) {
                 return Err(ExecError::Overlap(format!("record {k}: {:#x}+{n:#x}, flags {:#x}", b.va, b.flags)));
             }
+        }
+        if let Some((a, b)) = j.snap.bufs.iter().find_map(|a| Some((a, self.rest.iter().find(|b| a.va < b.va + 4 * b.words.len() as u64 && b.va < a.va + 4 * a.words.len() as u64)?)))
+            && a != b
+        {
+            return Err(ExecError::Overlap(format!("the job's buffer {:#x} lies over the base's {:#x}", a.va, b.va)));
         }
         let Some([frag, geom, d3]) = ["ctxF", "ctxG", "3D"].map(|p| j.snap.parts.get(p)).into_iter().collect::<Option<Vec<_>>>().and_then(|v| <[_; 3]>::try_from(v).ok()) else {
             return Err(ExecError::VendorData("a job without contexts or 3D command".into()));
@@ -296,7 +303,7 @@ impl Session {
             Some(i) => i,
             None => {
                 let began = Instant::now();
-                let made = open().map_err(ExecError::Kmd).and_then(|t| Slot::new(t, &d, j.snap, frag, geom, self.settings, self.made + 1));
+                let made = open().map_err(ExecError::Kmd).and_then(|t| Slot::new(t, &d, j.snap, frag, geom, &self.rest, self.settings, self.made + 1));
                 match made {
                     Ok(s) => self.slots.push(s),
                     Err(e) => return self.end(e),
@@ -307,7 +314,7 @@ impl Session {
                 self.slots.len() - 1
             }
         };
-        if let Err(e) = self.slots[i].write(j.snap) {
+        if let Err(e) = self.slots[i].prepare(j.snap) {
             return self.end(e);
         }
         lap("write");
@@ -377,7 +384,7 @@ impl Session {
 }
 
 impl Slot {
-    fn new(t: Box<dyn Transport>, d: &Desc, snap: &Snapshot, frag: &[u32], geom: &[u32], settings: Settings, number: u32) -> Result<Slot, ExecError> {
+    fn new(t: Box<dyn Transport>, d: &Desc, snap: &Snapshot, frag: &[u32], geom: &[u32], rest: &[Buf], settings: Settings, number: u32) -> Result<Slot, ExecError> {
         let target = Arc::new(pages(d.layout.image_size as usize)?);
         // SAFETY: `target` is kept in the slot, which lives until its `close` or for good (`Session::end`); on an error it is leaked here.
         let ground = match unsafe { Ground::open(t, d, snap, target.ptr()) } {
@@ -394,11 +401,11 @@ impl Slot {
         let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, tails,
             dirty: if tails.is_none() { OLD_TAIL_PAGES.into() } else { BTreeSet::new() }, next: 0, jobs: 0, used: 0, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        let r = s.hold(snap).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
-            if snap.bufs.iter().any(is_ts) {
+        let r = s.hold(rest).and_then(|()| s.hold(&snap.bufs)).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
+            if rest.iter().chain(&snap.bufs).any(is_ts) {
                 s.ground.heap = Some(smelt_kmd::TextureStateHeap::new(s.ground.mem).map_err(kmd)?);
             }
-            Ok(())
+            s.write(rest).map(drop)
         });
         match r {
             Ok(()) => Ok(s),
@@ -431,8 +438,8 @@ impl Slot {
     }
 
     /// Maps what the job has and the slot does not. A new page is zero, as is its copy here.
-    fn hold(&mut self, snap: &Snapshot) -> Result<(), ExecError> {
-        for b in &snap.bufs {
+    fn hold(&mut self, bufs: &[Buf]) -> Result<(), ExecError> {
+        for b in bufs {
             let end = b.va + 4 * b.words.len() as u64;
             let mut at = b.va;
             while at < end {
@@ -464,12 +471,35 @@ impl Slot {
         Ok(())
     }
 
-    /// The job's words into the slot's memory: those that differ from what is there, and every page the GPU writes.
-    fn write(&mut self, snap: &Snapshot) -> Result<(), ExecError> {
+    /// The job's words into the slot's memory, every page the GPU writes, and no tail pointers.
+    fn prepare(&mut self, snap: &Snapshot) -> Result<(), ExecError> {
         debug_assert!(matches!(self.state, State::Free));
-        self.hold(snap)?;
+        self.hold(&snap.bufs)?;
+        let (wrote, programs) = self.write(&snap.bufs)?;
+        say("slot", self.number as u64);
+        say("job", self.jobs as u64 + 1);
+        say("wrote-bytes", 4 * wrote as u64);
+        say("of-programs", 4 * programs as u64);
+        say("dirty-pages", self.dirty.len() as u64);
+        for &p in &self.dirty {
+            if let Some((a, h)) = self.held.range(..=p).next_back()
+                && let Some(g) = h.buf
+            {
+                let at = ((p - a) / 4) as usize;
+                g.write_words(at, &h.words[at..at + (PAGE / 4) as usize]);
+            }
+        }
+        if let Some(t) = self.tails {
+            // Zero, as a fresh job has it.
+            t.write_words(0, &vec![0; (t.size() / 4) as usize]);
+        }
+        Ok(())
+    }
+
+    /// The words of `bufs`, all held, that differ from what is there: how many, and how many of them programs'.
+    fn write(&mut self, bufs: &[Buf]) -> Result<(usize, usize), ExecError> {
         let (mut wrote, mut programs) = (0, 0);
-        for b in &snap.bufs {
+        for b in bufs {
             let parts: Vec<_> = self.parts(b.va, 4 * b.words.len() as u64).collect();
             for (a, at, va, n) in parts {
                 let new = &b.words[((va - b.va) / 4) as usize..][..n];
@@ -494,24 +524,7 @@ impl Slot {
                 }
             }
         }
-        say("slot", self.number as u64);
-        say("job", self.jobs as u64 + 1);
-        say("wrote-bytes", 4 * wrote as u64);
-        say("of-programs", 4 * programs as u64);
-        say("dirty-pages", self.dirty.len() as u64);
-        for &p in &self.dirty {
-            if let Some((a, h)) = self.held.range(..=p).next_back()
-                && let Some(g) = h.buf
-            {
-                let at = ((p - a) / 4) as usize;
-                g.write_words(at, &h.words[at..at + (PAGE / 4) as usize]);
-            }
-        }
-        if let Some(t) = self.tails {
-            // Zero, as a fresh job has it.
-            t.write_words(0, &vec![0; (t.size() / 4) as usize]);
-        }
-        Ok(())
+        Ok((wrote, programs))
     }
 
     fn target(&mut self, fill: u8, before: Option<(&[u8], usize, usize)>) -> Result<(), ExecError> {
@@ -621,6 +634,134 @@ fn pages(len: usize) -> Result<HostRegion, ExecError> {
     let addr = p as usize;
     // SAFETY: the mapping just made, unmapped when the region is dropped.
     Ok(unsafe { HostRegion::new(p as *mut u8, len, Some(Box::new(move || { munmap(addr as *mut std::ffi::c_void, len); }))) })
+}
+
+// ---- Jobs without what never changes ----
+
+#[cfg(feature = "hybrid")]
+pub use maker::{make, whole, Made};
+
+/// `uipass::build`, `ReplayKicker::finish` and `uipass::check` for the session. The first two copy 3.4 MB for each job that are the same in all of them: pm4's own
+/// memory, and the program areas, mostly empty. Here a job is built on the part of pm4 that a job's words lie in; the rest goes into a slot when that is
+/// made (`Session::rest`), and counts as taken in the check. What `finish` writes is a function of the target, so it is taken once from `finish` itself.
+#[cfg(feature = "hybrid")]
+mod maker {
+    use super::*;
+    use crate::hybrid::Step;
+    use crate::iosgpu::{IosBase, ReplayKicker};
+    use crate::uipass::{self, Checked, Outside, Pipes, Reload, Ui};
+
+    /// The memory of pm4 that jobs write: the TA's state record; the pass's PDS code and data; its fixed USC programs; the stream; the 0xed entries; the texture states.
+    /// A job that writes elsewhere is refused by `build` (`ui-memory`).
+    const OURS: [std::ops::Range<u64>; 6] = [0x80_0002_0000..0x80_0002_3000, 0xda_0001_a000..0xda_0004_0000, 0xe0_0024_6000..0xe0_0025_b000, 0xeb_0000_2000..0xeb_0002_2000,
+        0xed_0000_0000..0xed_0000_6000, 0xf0_0000_0000..0xf1_0000_0000];
+
+    /// What `finish` changes for one target, loaded or not.
+    struct Known {
+        asked: Desc,
+        load: bool,
+        desc: Desc,
+        /// Address and word; word of the 3D command and word.
+        memory: Vec<(u64, u32)>,
+        d3: Vec<(usize, u32)>,
+    }
+
+    pub struct Maker {
+        slim: IosBase,
+        pub rest: Arc<Vec<Buf>>,
+        known: Vec<Known>,
+    }
+
+    /// A finished and checked job; its memory is in `job.snap`.
+    pub struct Made {
+        pub desc: Desc,
+        pub job: uipass::Job,
+        pub checked: Checked,
+    }
+
+    fn said(e: Step) -> String {
+        let (Step::Refuse(e) | Step::Fault(e)) = e;
+        e
+    }
+
+    impl Maker {
+        pub fn new(base: &IosBase) -> Maker {
+            let mut slim = base.clone();
+            let (ours, rest) = slim.snap.bufs.drain(..).partition(|b| OURS.iter().any(|r| r.contains(&b.va)));
+            slim.snap.bufs = ours;
+            Maker { slim, rest: Arc::new(rest), known: Vec::new() }
+        }
+
+        fn known(&mut self, base: &IosBase, kicker: &ReplayKicker, load: bool) -> Result<usize, String> {
+            if let Some(i) = self.known.iter().position(|k| k.load == load && k.asked == kicker.desc) {
+                return Ok(i);
+            }
+            let (desc, s) = kicker.finish(&base.snap, load).map_err(said)?;
+            let mut memory = Vec::new();
+            for (a, b) in base.snap.bufs.iter().zip(&s.bufs) {
+                if a.va != b.va || a.words.len() != b.words.len() {
+                    return Err("refused: ui-base: finish moves a buffer".into());
+                }
+                memory.extend(a.words.iter().zip(&b.words).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (_, y))| (a.va + 4 * i as u64, *y)));
+            }
+            if let Some((a, _)) = memory.iter().find(|(a, _)| self.rest.iter().any(|b| b.va <= *a && *a < b.va + 4 * b.words.len() as u64)) {
+                return Err(format!("refused: ui-base: finish writes at {a:#x}"));
+            }
+            let words = |s: &Snapshot| s.parts.get("3D").cloned().unwrap_or_default();
+            let d3 = words(&base.snap).iter().zip(words(&s)).enumerate().filter(|(_, (x, y))| *x != y).map(|(i, (_, y))| (i, y)).collect();
+            self.known.push(Known { asked: kicker.desc.clone(), load, desc, memory, d3 });
+            Ok(self.known.len() - 1)
+        }
+
+        /// The job of `ui` for `kicker`'s target. `base`: the one this was made of.
+        pub fn make(&mut self, base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) -> Result<Made, String> {
+            let i = self.known(base, kicker, ui.load)?;
+            let mut job = uipass::build_beside(&self.slim, pipes, ui, reload, &Outside { tight: true, ..Outside::default() })?;
+            lap("build");
+            let k = &self.known[i];
+            for &(va, w) in &k.memory {
+                let (b, at) = job.snap.find(va, 1).ok_or_else(|| format!("refused: ui-memory: {va:#x} is not in the job"))?;
+                job.snap.bufs[b].words[at] = w;
+            }
+            let d3 = job.snap.parts.get_mut("3D").ok_or("refused: ui-base: no 3D command")?;
+            for &(i, w) in &k.d3 {
+                *d3.get_mut(i).ok_or("refused: ui-base: a short 3D command")? = w;
+            }
+            let mut desc = k.desc.clone();
+            (desc.layout.vertex, desc.layout.readback) = (UNUSED_VA, UNUSED_VA + PAGE);
+            lap("finish");
+            // Nothing of the job may lie where the slot has something else: the GPU-only buffers, and what the job was built without.
+            let mut taken = crate::pvrexec::reserved(&desc);
+            taken.extend(self.rest.iter().map(|b| (b.va, 4 * b.words.len() as u64)));
+            let checked = uipass::check(&self.slim, &job.snap, &job, ui, pipes, &desc, &taken)?;
+            lap("check");
+            Ok(Made { desc, job, checked })
+        }
+    }
+
+    thread_local!(static MAKER: RefCell<Option<Maker>> = const { RefCell::new(None) });
+
+    /// [`Maker::make`] with this thread's, of the first `base` it is given; the executor learns what the jobs come without.
+    pub fn make(base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) -> Result<Made, String> {
+        MAKER.with_borrow_mut(|m| {
+            let m = m.get_or_insert_with(|| {
+                let m = Maker::new(base);
+                kicker.exec.ui_rest(m.rest.clone());
+                m
+            });
+            m.make(base, kicker, pipes, ui, reload)
+        })
+    }
+
+    /// A job as the GPU has it, for a file: with what it was built without.
+    pub fn whole(s: &Snapshot) -> Snapshot {
+        let mut s = s.clone();
+        MAKER.with_borrow(|m| if let Some(m) = m { s.bufs.extend(m.rest.iter().filter(|r| !s.bufs.iter().any(|b| b.va == r.va)).cloned().collect::<Vec<_>>()) });
+        s.bufs.sort_by_key(|b| b.va);
+        s
+    }
+    #[cfg(test)]
+    pub(super) use Maker as TestMaker;
 }
 
 #[cfg(test)]
@@ -957,6 +1098,62 @@ mod tests {
         assert_eq!((a.connections, b.connections), (passes.len(), words.len()));
         drop((a, b, fresh, kept));
         worlds.iter().for_each(|w| w.lock().unwrap().clear());
+    }
+
+    /// A job made without what never changes is the job `build` and `finish` make, word for word, but for the empty end of the program areas: every recorded pass, and
+    /// passes that load. Through a session it reaches the GPU as the whole job does.
+    #[test]
+    fn a_slim_job_is_the_whole_one() {
+        use crate::uipass::{build, check, Reload, ARENA};
+        let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
+        let (k, w) = kicker(&dir, &base);
+        let mut maker = maker::TestMaker::new(&base);
+        k.exec.ui_rest(maker.rest.clone());
+        let programs = |va: u64| (ARENA.pds.0..ARENA.pds.1).contains(&va) || (ARENA.usc.0..ARENA.usc.1).contains(&va);
+        let reload = Reload([(0, vec![1; 19]), (2, vec![2; 18])].into());
+        let (mut times, mut sizes) = (BTreeMap::<&str, Vec<u64>>::new(), Vec::new());
+        for (i, (name, ui)) in passes.iter().enumerate() {
+            for load in [false, true].into_iter().take(if i % 8 == 0 { 2 } else { 1 }) {
+                let ui = crate::uipass::Ui { load, ..ui.clone() };
+                let job = build(&base, &pipes, &ui, Some(&reload)).unwrap();
+                let (d, s) = k.finish(&job.snap, load).map_err(|e| format!("{e:?}")).unwrap();
+                let c = check(&base, &s, &job, &ui, &pipes, &d, &crate::pvrexec::reserved(&d)).unwrap();
+                begin();
+                let m = maker.make(&base, &k, &pipes, &ui, Some(&reload)).unwrap_or_else(|e| panic!("{name}: {e}"));
+                k.exec.run_ui(&m.desc, &m.job.snap, 0x5a, None).unwrap();
+                steps().unwrap().0.into_iter().for_each(|(n, us)| times.entry(n).or_default().push(us));
+                assert_eq!((c, &s.parts), (m.checked, &m.job.snap.parts), "{name}");
+                let mut all = m.job.snap.bufs.clone();
+                sizes.push(4 * all.iter().map(|b| b.words.len()).sum::<usize>());
+                all.extend(maker.rest.iter().cloned());
+                assert_eq!(all.len(), s.bufs.iter().filter(|b| !programs(b.va)).count() + all.iter().filter(|b| programs(b.va)).count());
+                let mut world = w.lock().unwrap();
+                for b in &s.bufs {
+                    let bytes: Vec<u8> = b.words.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    match all.iter().find(|a| a.va == b.va) {
+                        Some(a) if programs(b.va) => assert!(b.words[..a.words.len()] == a.words[..] && b.words[a.words.len()..].iter().all(|&x| x == 0), "{name}: {:#x}", b.va),
+                        Some(a) => assert!(a == b, "{name}: {:#x}", b.va),
+                        None => { assert!(programs(b.va) && b.words.iter().all(|&x| x == 0), "{name}: {:#x} is missing", b.va); continue }
+                    }
+                    let n = all.iter().find(|a| a.va == b.va).map_or(0, |a| 4 * a.words.len());
+                    assert!(at(&world.kicks[0].memory, b.va, n).unwrap() == bytes[..n], "{name}: {:#x} at the kick", b.va);
+                }
+                world.kicks.clear();
+            }
+        }
+        sizes.sort();
+        println!("SLIM {} jobs, {:#x} bytes at the median; {} connections", sizes.len(), sizes[sizes.len() / 2], w.lock().unwrap().connections);
+        for (n, v) in &mut times {
+            v.sort();
+            println!("SLIM {n:12} median {:6} us, most {:6}", v[v.len() / 2], v[v.len() - 1]);
+        }
+        // A job over a page it was built without is refused before any call.
+        let m = maker.make(&base, &k, &pipes, &passes[0].1, None).unwrap();
+        let (calls, mut j) = (w.lock().unwrap().calls, m.job.snap.clone());
+        j.bufs.push(Buf { va: maker.rest[0].va, flags: 0x333, words: vec![1; 0x400] });
+        assert!(matches!(k.exec.run_ui(&m.desc, &j, 0, None), Err(ExecError::Overlap(_))) && w.lock().unwrap().calls == calls);
+        drop(k);
+        w.lock().unwrap().clear();
     }
 
     /// Clearing and loading passes in turn: each kind has its slot, so no program is ever another one at its address. With one slot, that one is taken down and made again.

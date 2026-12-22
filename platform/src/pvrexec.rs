@@ -1564,6 +1564,12 @@ impl PvrExecutor {
         r
     }
 
+    /// The base's buffers that finished UI jobs come without from now on (`uisession::Maker`).
+    pub fn ui_rest(&self, rest: std::sync::Arc<Vec<smelt_cmd::snap::Buf>>) {
+        let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
+        self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::new(limits)).rest = rest;
+    }
+
     /// Waits for a job of [`ui_submit`](Self::ui_submit) and those before it. Its picture stays until [`ui_release`](Self::ui_release).
     pub fn ui_wait(&self, t: u64) -> Result<Timing, ExecError> {
         let mut st = self.state.lock();

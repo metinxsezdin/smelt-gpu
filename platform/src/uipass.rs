@@ -269,6 +269,8 @@ pub struct Outside {
     pub own_size: bool,
     /// By index into [`Ui::textures`]; their `bytes` are not looked at.
     pub textures: BTreeMap<usize, Span>,
+    /// The program areas only as far as programs lie in them, and a page more (`uisession`).
+    pub tight: bool,
 }
 
 impl Outside {
@@ -301,11 +303,14 @@ impl Memory {
         for part in (0..len).step_by(PART as usize) {
             let n = (len - part).min(PART) as usize;
             let from = bytes.get(part as usize..).unwrap_or_default();
-            let mut words: Vec<u32> = from[..from.len().min(n)].chunks(4).map(|c| {
+            let (whole, rest) = from[..from.len().min(n)].as_chunks::<4>();
+            let mut words = Vec::with_capacity(n / 4);
+            words.extend(whole.iter().map(|c| u32::from_le_bytes(*c)));
+            if !rest.is_empty() {
                 let mut w = [0; 4];
-                w[..c.len()].copy_from_slice(c);
-                u32::from_le_bytes(w)
-            }).collect();
+                w[..rest.len()].copy_from_slice(rest);
+                words.push(u32::from_le_bytes(w));
+            }
             words.resize(n / 4, 0);
             self.bufs.push(Buf { va: va + part, flags: FLAGS, words });
         }
@@ -529,8 +534,9 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: vec![0; ((bytes - at).min(PART) / 4) as usize] });
     };
     region(CONSTS_VA, built.consts_bytes.next_multiple_of(0x1000) + 0x1000);
-    region(ARENA.pds.0, ARENA.pds.1 - ARENA.pds.0);
-    region(ARENA.usc.0, ARENA.usc.1 - ARENA.usc.0);
+    let (pds, usc) = if outside.tight { pipes.programs.ends() } else { (ARENA.pds.1, ARENA.usc.1) };
+    region(ARENA.pds.0, pds - ARENA.pds.0);
+    region(ARENA.usc.0, usc - ARENA.usc.0);
     for (array, e) in SAMPLER_ARRAYS.iter().zip(&elements) {
         for &i in e.keys() {
             region((array + 0x10 * i as u64) & !0xfff, 0x1000);
@@ -1675,6 +1681,7 @@ pub(crate) mod tests {
         let mut cut = program.clone();
         cut.pop();
         assert_eq!((Reload::loads(&cut), Reload::loads(&[0; 19]), Reload::loads(&[])), (None, None, None));
+        drop(g); // `small` reads them again: 1.2 GB
         // The captured loader of the other layout.
         let out = PathBuf::from(std::env::var("PVRSP").unwrap()).join("capshare1/out");
         if let Ok(c) = Snapshot::load_capture(&out, "p3_ld_780x1740") {

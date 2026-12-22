@@ -206,7 +206,7 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
         Ok(p) => Some(p.target()?),
         Err(_) => None,
     };
-    let mut outside = Outside { own_size: desc.is_some(), textures: BTreeMap::new() };
+    let mut outside = Outside { own_size: desc.is_some(), textures: BTreeMap::new(), tight: false };
     let mut free = VaAllocator::new(GUEST_WINDOW.0, GUEST_WINDOW.1);
     let mut mapped: BTreeMap<u64, (u64, Picture)> = BTreeMap::new();
     for (&i, p) in &pics.textures {
@@ -784,7 +784,7 @@ pub(crate) mod tests {
         assert!(matches!(k.kick_beside(&p.desc, &p.snap, p.ta.clone(), &bad, None, None), Err(Step::Refuse(w)) if w.contains("lies under a texture")));
         assert_eq!((seen.lock().unwrap().opened, k.exec.hung()), (0, false));
         // The check says so too, and holds each entry to its picture.
-        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48 })].into() };
+        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48 })].into(), tight: false };
         let job = uipass::build_beside(&c.base, &c.pipes, &ui, None, &out).unwrap();
         let hidden = crate::pvrexec::reserved(&p.desc);
         let check = |s: &Snapshot, out: &Outside| uipass::check_beside(&c.base, s, &job, &ui, &c.pipes, &p.desc, &hidden, out).map(|_| ()).err().unwrap_or_default();
