@@ -235,12 +235,6 @@ static void features(const Ctx *c, VkFormat f, Feats *o) {
                     : (Mod){e1[i].drmFormatModifier, e1[i].drmFormatModifierPlaneCount, e1[i].drmFormatModifierTilingFeatures};
 }
 
-static const Mod *mod_linear(const Feats *f) {
-  for (uint32_t i = 0; i < f->mods; i++)
-    if (!f->mod[i].mod && f->mod[i].planes == 1) return &f->mod[i];
-  return NULL;
-}
-
 // metal2vulkan-runtime texture.rs kept_features: what a linear image must keep of its optimal image's features.
 static F2 kept(VkFormat f, VkImageUsageFlags u) {
   F2 k = F(TRANSFER_SRC_BIT) | F(TRANSFER_DST_BIT);
@@ -310,22 +304,28 @@ static bool buffers_export(const Ctx *c, const Handle *h, VkBufferUsageFlags u) 
 // The same decisions metal2vulkan-runtime takes, so that the answer is about iDroid and not only about the driver:
 //   way=surface  surface.rs Query::plane, held_usage, tiling_verdict: new_exported_surface, in place or the copy form
 //                (export.rs Exports::offers asks the runtime's buffers for the handle first: buffers_ok)
+//   way=modifier surface.rs modifier_image: the same call given SurfaceSpec::modifiers; a dedicated-only answer is no bar there
 //   way=over     texture.rs check_over, linear_keeps, laid_extent: a texture over imported pages, in place or a copy
-static void runtime_line(const Ctx *c, const Fmt *f, const Feats *ft, const char *way, const Handle *h, VkImageTiling t, const Use *u) {
-  bool surface = !strcmp(way, "surface"), drm = t == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-  const Mod *m = mod_linear(ft);
+static void runtime_line(const Ctx *c, const Fmt *f, const Feats *ft, const char *way, const Handle *h, VkImageTiling t, uint64_t mod, const Use *u) {
+  bool over = !strcmp(way, "over"), drm = t == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+  const Mod *m = NULL;
+  for (uint32_t i = 0; drm && i < ft->mods; i++)
+    if (ft->mod[i].mod == mod && (mod || ft->mod[i].planes == 1)) m = &ft->mod[i];
   F2 own = drm ? (m ? m->f : 0) : ft->linear;
-  printf("RUNTIME way=%s f=%s handle=%s tiling=%s use=%s", way, f->name, h->name, drm ? "drm_linear" : "linear", u->name);
+  printf("RUNTIME way=%s f=%s handle=%s tiling=", way, f->name, h->name);
+  if (drm && mod) printf("drm:0x%" PRIx64, mod);
+  else printf("%s", drm ? "drm_linear" : "linear");
+  printf(" use=%s", u->name);
   if (!has(c, h) || (drm && !m)) { printf(" in_place=0 why=%s\n", has(c, h) ? "no_linear_modifier" : "no_extension"); return; }
   F2 lacks = ft->optimal & kept(f->vk, u->usage) & ~own;
   if (u->usage & U(COLOR_ATTACHMENT)) lacks |= F(COLOR_ATTACHMENT_BIT) & ~own;
   Ans a;
-  VkResult r = ask(c, f, t, 0, h, u->usage, u->flags, &a);
-  bool dedicated_ok = !surface && drm;  // that image always has an import of its own
-  bool ext = !r && can(&a, surface ? X_EXPORT | X_IMPORT : X_IMPORT) && (dedicated_ok || !can(&a, X_DEDICATED)) &&
+  VkResult r = ask(c, f, t, mod, h, u->usage, u->flags, &a);
+  bool dedicated_ok = drm && strcmp(way, "surface");  // that image always has an allocation or an import of its own
+  bool ext = !r && can(&a, over ? X_IMPORT : X_EXPORT | X_IMPORT) && (dedicated_ok || !can(&a, X_DEDICATED)) &&
              a.p.maxExtent.width >= W && a.p.maxExtent.height >= H;
   bool foreign = h != &HANDLES[H_DMABUF] || c->ext[E_FOREIGN];
-  bool buffers = !surface || buffers_export(c, h, RUNTIME_BUFFER);
+  bool buffers = over || buffers_export(c, h, RUNTIME_BUFFER);
   bool unified = h != &HANDLES[H_HOST] || c->p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
   printf(" in_place=%d feature_lacks=%s query=%s export=%d import=%d dedicated_only=%d foreign_ok=%d unified_ok=%d buffers_ok=%d\n",
          !lacks && ext && foreign && unified && buffers, feat(lacks), res(r), can(&a, X_EXPORT), can(&a, X_IMPORT), can(&a, X_DEDICATED), foreign, unified, buffers);
@@ -357,11 +357,12 @@ static void case_images(int fi) {
   const VkImageTiling drm = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, lin = VK_IMAGE_TILING_LINEAR;
   for (size_t k = 0; k < COUNT(USES); k++) {
     if (strcmp(USES[k].name, "plain") && strcmp(USES[k].name, "plain+storage") && strcmp(USES[k].name, "color")) continue;
-    runtime_line(&c, f, &ft, "surface", &HANDLES[H_DMABUF], drm, &USES[k]);
-    runtime_line(&c, f, &ft, "surface", &HANDLES[H_OPAQUE], lin, &USES[k]);
-    runtime_line(&c, f, &ft, "over", &HANDLES[H_DMABUF], lin, &USES[k]);
-    runtime_line(&c, f, &ft, "over", &HANDLES[H_DMABUF], drm, &USES[k]);
-    runtime_line(&c, f, &ft, "over", &HANDLES[H_HOST], lin, &USES[k]);
+    runtime_line(&c, f, &ft, "surface", &HANDLES[H_DMABUF], drm, 0, &USES[k]);
+    runtime_line(&c, f, &ft, "surface", &HANDLES[H_OPAQUE], lin, 0, &USES[k]);
+    for (uint32_t i = 0; i < ft.mods; i++) runtime_line(&c, f, &ft, "modifier", &HANDLES[H_DMABUF], drm, ft.mod[i].mod, &USES[k]);
+    runtime_line(&c, f, &ft, "over", &HANDLES[H_DMABUF], lin, 0, &USES[k]);
+    runtime_line(&c, f, &ft, "over", &HANDLES[H_DMABUF], drm, 0, &USES[k]);
+    runtime_line(&c, f, &ft, "over", &HANDLES[H_HOST], lin, 0, &USES[k]);
   }
 }
 
@@ -434,7 +435,8 @@ static void case_caps(int unused) {
 
 // ---- allocation checks ---------------------------------------------------------------------------------------------
 
-// What an fd is: its link (a dma-buf says so), its size, and whether the kernel takes a dma-buf call on it.
+// What an fd is: its link ("/dmabuf:..." for a dma-buf), its size, and whether the kernel takes a dma-buf call on it. That call
+// can be refused by policy on a real dma-buf, so the link alone is enough.
 static uint64_t fd_line(const char *id, int fd) {
   char p[64], link[128];
   snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
@@ -446,7 +448,8 @@ static uint64_t fd_line(const char *id, int fd) {
   struct dma_buf_sync s = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
   int r = ioctl(fd, DMA_BUF_IOCTL_SYNC, &s), e = r ? errno : 0;
   if (!r) { s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ; ioctl(fd, DMA_BUF_IOCTL_SYNC, &s); }
-  printf("FD id=%s link=%s size=0x%" PRIx64 " is_dma_buf=%d errno=%d\n", id, link[0] ? link : "?", end < 0 ? 0 : (uint64_t)end, !r, e);
+  printf("FD id=%s link=%s size=0x%" PRIx64 " is_dma_buf=%d sync_call=%d errno=%d\n", id, link[0] ? link : "?", end < 0 ? 0 : (uint64_t)end,
+         !r || strstr(link, "dmabuf"), !r, e);
   return end < 0 ? 0 : (uint64_t)end;
 }
 
@@ -483,30 +486,44 @@ static bool usable(const Ctx *c, uint32_t bits, uint32_t i) {
   return bits >> i & 1 && !(c->m.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_PROTECTED_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT));
 }
 
-typedef struct { const char *id; int fmt; VkImageTiling tiling; int handle; const char *use; } ImgCase;
+typedef struct { const char *id; int fmt; VkImageTiling tiling; int handle; const char *use; bool vendor; } ImgCase;  // vendor: the driver picks among its modifiers other than 0
 #define DRM VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
 #define LIN VK_IMAGE_TILING_LINEAR
 #define OPT VK_IMAGE_TILING_OPTIMAL
 // Controls first (no handle). The optimal ones ask whether the vendor's own compressed images can be handed out as they are.
 static const ImgCase IMGS[] = {
-    {"lin_none_bgra8", 0, LIN, H_NONE, "plain"},      {"drm_dma_bgra8", 0, DRM, H_DMABUF, "plain"},       {"lin_dma_bgra8", 0, LIN, H_DMABUF, "plain"},
-    {"lin_opq_bgra8", 0, LIN, H_OPAQUE, "plain"},     {"drm_dma_rgba8", 1, DRM, H_DMABUF, "plain"},       {"lin_opq_rgba8", 1, LIN, H_OPAQUE, "plain"},
-    {"drm_dma_rgba16f", 3, DRM, H_DMABUF, "plain"},   {"lin_opq_rgba16f", 3, LIN, H_OPAQUE, "plain"},     {"drm_dma_r32f", 4, DRM, H_DMABUF, "plain"},
-    {"lin_opq_r32f", 4, LIN, H_OPAQUE, "plain"},      {"drm_dma_bgra8_all", 0, DRM, H_DMABUF, "all"},     {"lin_opq_bgra8_all", 0, LIN, H_OPAQUE, "all"},
-    {"opt_none_bgra8", 0, OPT, H_NONE, "plain"},      {"opt_dma_bgra8", 0, OPT, H_DMABUF, "plain"},       {"opt_opq_bgra8", 0, OPT, H_OPAQUE, "plain"},
+    {"lin_none_bgra8", 0, LIN, H_NONE, "plain", false},      {"drm_dma_bgra8", 0, DRM, H_DMABUF, "plain", false},       {"lin_dma_bgra8", 0, LIN, H_DMABUF, "plain", false},
+    {"lin_opq_bgra8", 0, LIN, H_OPAQUE, "plain", false},     {"drm_dma_rgba8", 1, DRM, H_DMABUF, "plain", false},       {"lin_opq_rgba8", 1, LIN, H_OPAQUE, "plain", false},
+    {"drm_dma_rgba16f", 3, DRM, H_DMABUF, "plain", false},   {"lin_opq_rgba16f", 3, LIN, H_OPAQUE, "plain", false},     {"drm_dma_r32f", 4, DRM, H_DMABUF, "plain", false},
+    {"lin_opq_r32f", 4, LIN, H_OPAQUE, "plain", false},      {"drm_dma_bgra8_all", 0, DRM, H_DMABUF, "all", false},     {"lin_opq_bgra8_all", 0, LIN, H_OPAQUE, "all", false},
+    {"drm_vendor_bgra8", 0, DRM, H_DMABUF, "plain", true},
+    {"opt_none_bgra8", 0, OPT, H_NONE, "plain", false},      {"opt_dma_bgra8", 0, OPT, H_DMABUF, "plain", false},       {"opt_opq_bgra8", 0, OPT, H_OPAQUE, "plain", false},
 };
+
+// The modifiers `k`'s image is made with: 0, or each of the vendor's own that the queries take for it.
+static uint32_t modifiers_of(const Ctx *c, const ImgCase *k, const Use *u, uint64_t out[64]) {
+  static Feats ft;
+  uint32_t n = 0;
+  Ans a;
+  out[0] = 0;  // DRM_FORMAT_MOD_LINEAR
+  if (!k->vendor) return 1;
+  features(c, FMTS[k->fmt].vk, &ft);
+  for (uint32_t i = 0; i < ft.mods; i++)
+    if (ft.mod[i].mod && !ask(c, &FMTS[k->fmt], DRM, ft.mod[i].mod, &HANDLES[k->handle], u->usage, u->flags, &a) && can(&a, X_EXPORT)) out[n++] = ft.mod[i].mod;
+  return n;
+}
 
 static VkResult make_image(const Ctx *c, const ImgCase *k, const Use *u, VkImage *img) {
   const Fmt *f = &FMTS[k->fmt];
-  static const uint64_t zero = 0;  // DRM_FORMAT_MOD_LINEAR
+  uint64_t mods[64];
   VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2, .pViewFormats = f->view};
   VkImageDrmFormatModifierListCreateInfoEXT dm = {.sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
-                                                  .drmFormatModifierCount = 1, .pDrmFormatModifiers = &zero};
+                                                  .pDrmFormatModifiers = mods};
   VkExternalMemoryImageCreateInfo x = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, .handleTypes = HANDLES[k->handle].bit};
   VkImageCreateInfo i = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = u->flags, .imageType = VK_IMAGE_TYPE_2D, .format = f->vk,
                          .extent = {W, H, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = 1, .tiling = k->tiling, .usage = u->usage};
   if (u->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) { list.pNext = i.pNext; i.pNext = &list; }
-  if (k->tiling == DRM) { dm.pNext = i.pNext; i.pNext = &dm; }
+  if (k->tiling == DRM) { dm.drmFormatModifierCount = modifiers_of(c, k, u, mods); dm.pNext = i.pNext; i.pNext = &dm; }
   if (k->handle) { x.pNext = i.pNext; i.pNext = &x; }
   return vkCreateImage(c->d, &i, NULL, img);
 }
@@ -580,7 +597,9 @@ static void case_alloc_image(int at) {
   if (!open_device(&c)) return;
   if (!has(&c, h) || (k->tiling == DRM && !c.ext[E_DRM])) { printf("ALLOC id=%s result=no_extension\n", k->id); return; }
   Ans a;  // Vulkan allows the create only where the query takes it; asked at the call, so a crash is not our mistake
-  VkResult r = ask(&c, &FMTS[k->fmt], k->tiling, 0, h, u->usage, u->flags, &a);
+  uint64_t mods[64];
+  if (!modifiers_of(&c, k, u, mods)) { printf("ALLOC id=%s result=no_vendor_modifier\n", k->id); return; }
+  VkResult r = ask(&c, &FMTS[k->fmt], k->tiling, mods[0], h, u->usage, u->flags, &a);
   if (r || (h->bit && !can(&a, X_EXPORT))) { printf("ALLOC id=%s result=%s call=query export=%d\n", k->id, res(r), can(&a, X_EXPORT)); return; }
   VkImage img;
   if ((r = make_image(&c, k, u, &img))) { printf("ALLOC id=%s result=%s call=vkCreateImage\n", k->id, res(r)); return; }
@@ -673,7 +692,7 @@ static void case_alloc_host(int fi) {
   Ans a;
   r = ask(&c, f, LIN, 0, h, PLAIN, 0, &a);
   if (r || !can(&a, X_IMPORT)) { printf("HOST f=%s step=query result=%s import=%d\n", f->name, res(r), can(&a, X_IMPORT)); return; }
-  ImgCase k = {"host", fi, LIN, H_HOST, "plain"};
+  ImgCase k = {"host", fi, LIN, H_HOST, "plain", false};
   for (uint32_t t = 0; t < c.m.memoryTypeCount; t++) {
     if (!usable(&c, hp.memoryTypeBits, t)) continue;
     VkImage img;
@@ -723,7 +742,7 @@ static void ahb_image(const Ctx *c, const char *id, const Fmt *f, AHardwareBuffe
   VkDeviceMemory m = VK_NULL_HANDLE;
   if (!r && !can(&a, X_IMPORT)) r = VK_ERROR_FEATURE_NOT_PRESENT;
   if (!r) {
-    ImgCase k = {id, (int)(f - FMTS), OPT, H_AHB, u->name};
+    ImgCase k = {id, (int)(f - FMTS), OPT, H_AHB, u->name, false};
     call = "vkCreateImage", r = make_image(c, &k, u, &img);
   }
   for (uint32_t t = 0; !r && !m && t < c->m.memoryTypeCount; t++) {
@@ -759,7 +778,7 @@ static void case_ahb(int at) {
     void *p = NULL;
     int32_t px = -1, row = -1;
     e = AHardwareBuffer_lockAndGetInfo(b, CPU_READ, -1, NULL, &p, &px, &row);
-    printf("AHB id=%s step=lock result=%d bytes_per_pixel=%d bytes_per_row=%d\n", k->id, e, px, row);
+    printf("AHB id=%s step=lock result=%d bytes_per_pixel=%d bytes_per_row=%d rows_match=%d\n", k->id, e, px, row, !e && row > 0 && (uint32_t)row == d.stride * bpp);
     if (!e) AHardwareBuffer_unlock(b, NULL);
   }
   GetNative native = (GetNative)dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");  // LL-NDK: as platform/hybrid-lib/src/reader.rs

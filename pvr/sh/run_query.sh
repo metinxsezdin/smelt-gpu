@@ -66,8 +66,10 @@ number "$u1" || die "STOP: the phone does not answer after the run" 3
   case $r in exit=2) die "wrong case name";; *) die "STOP: memq did not finish ($r)" 3;; esac
 }
 
+grep -qax END "$OUT/memq.txt" 2>/dev/null || die "memq ran, but its output did not arrive whole: choose another folder and run again"
+
 echo "== cases that did not end well (none is good)"; grep -a '^CASE' "$OUT/memq.txt" | grep -v 'end=exit:0'
-echo "== A. can iDroid's runtime hold a render target it samples in shared linear memory"; grep -a '^RUNTIME .*use=plain ' "$OUT/memq.txt"
+echo "== A. can iDroid's runtime hold a render target it samples in shared linear memory"; grep -a '^RUNTIME way=[sm].*use=plain ' "$OUT/memq.txt"
 echo "== B. exported images and buffers"; grep -aE '^(ALLOC .*(step=memory|result=)|FD|REIMPORT .*step=bind)' "$OUT/memq.txt" | cut -c1-200
 echo "== C. AHardwareBuffer"; grep -aE '^(AHBVK|AHBIMG .*use=(plain|buffer) )' "$OUT/memq.txt" | cut -c1-260
 echo "== all of it: $OUT/memq.txt (what each answer means: EXTERNAL-MEMORY.md)"

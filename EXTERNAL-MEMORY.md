@@ -21,8 +21,8 @@ Paths: `rt/` = iDroid `work/src/metal2vulkan/crates/metal2vulkan-runtime/src/`, 
 
 ## Running it
     export ANDROID_SERIAL=172.19.5.82:5555
-    sh pvr/sh/run_query.sh /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/memq1
-iOS off. The script takes the lock, checks iOS and uptime, runs at most 120 s, saves `memq.txt`, and removes `/data/local/tmp/smeltmemq`. `--dry` shows the
+    sh /Users/ecemnurerdem/smelt-wt-extmem/pvr/sh/run_query.sh /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/memq1
+(branch `extmem`; after a merge, `pvr/sh/run_query.sh` of the main checkout.) iOS off. The script takes the lock, checks iOS and uptime, runs at most 120 s, saves `memq.txt`, and removes `/data/local/tmp/smeltmemq`. `--dry` shows the
 phone commands. Exit 3 = STOP: do not repeat, tell the user. It fetches no queue and submits nothing, but it does make devices and allocations. Afterwards add
 the entry to `PHONE-RUNS.md`.
 
@@ -30,17 +30,22 @@ It runs as `shell`; gpu-host runs as an app. Answers to questions should be the 
 A case that ends in `signal:N` is the driver's crash (or the tool's) and answers nothing: that is not a "no".
 
 ## Reading the answer: take the first row that holds
-`RUNTIME` repeats the runtime's decision for a 780x1740 picture. `use=plain` = drawn, sampled, copied. Check BGRA8, RGBA8 and RGBA16F each; they may land in
-different rows. An `ALLOC` counts only with `result=ok call=all`, `FD ... is_dma_buf=1` and `REIMPORT ... step=bind result=ok`.
+`RUNTIME` repeats the runtime's decision for a 780x1740 picture; read the lines with `use=plain` (drawn, sampled, copied). `linear` below means a line with
+`tiling=drm_linear` or `tiling=linear` and `way=surface` or `way=modifier`; either handle will do. Check BGRA8, RGBA8 and RGBA16F each; they may land in
+different rows. "Allocates" means: `ALLOC ... result=ok call=all`, then `FD ... is_dma_buf=1`, then `REIMPORT ... step=bind result=ok`, for the same id.
 
 | | Lines in `memq.txt` | Route |
 |---|---|---|
-| **1** | `RUNTIME way=surface handle=dma_buf use=plain in_place=1`, and `ALLOC id=drm_dma_*` good | Exported linear images, runtime unchanged |
-| **2** | the same with `in_place=0`, `feature_lacks=filter_linear` only, `query=ok`, `export=1 import=1`; and `drm_dma_*` or `lin_dma_*` / `lin_opq_*` good | Linear images, plus a Vulkan copy wherever Vulkan samples with filtering |
-| **3** | `AHBIMG id=ahb_*_read` or `_rw`, `use=plain result=ok`, and its `FD` is a dma-buf | AHardwareBuffer |
-| **4** | `ALLOC id=opt_dma_bgra8` or `opt_opq_bgra8` good (fd is a dma-buf) | Only the vendor's own layout can be shared |
-| **5** | `ALLOC id=buf_dma_buf` (or `buf_opaque_fd`, or `AHBIMG id=ahb_blob_* use=buffer`) good | Buffer copies only |
+| **1** | a linear line has `in_place=1`, and its image allocates (`drm_dma_*` for dma_buf, `lin_opq_*` for opaque_fd) | Exported linear images, runtime unchanged. If only `way=modifier` says 1: with `SurfaceSpec::modifiers = &[0]` |
+| **1b** | a linear line has `in_place=0`, `feature_lacks=nothing`, `query=ok export=1 import=1`, and its image allocates | The driver can, a check of the runtime refuses. It is the one that is not 1: `foreign_ok` (`rt/surface.rs:1194`), `buffers_ok` (`Exports::offers`, `rt/export.rs:219`), or `dedicated_only=1` (`tiling_verdict`, `rt/surface.rs:891`). Then as route 1 |
+| **2** | as 1b, but `feature_lacks=filter_linear` | Linear images, plus a Vulkan copy wherever Vulkan samples with filtering |
+| **3** | for `ahb_*_read` or `_rw`: `AHBIMG use=plain result=ok`, `rows_match=1`, `FD` size at least `packed`, `is_dma_buf=1`, no `NOTE` line | AHardwareBuffer in rows |
+| **4** | `RUNTIME way=modifier tiling=drm:0x...` has `in_place=1` and `drm_vendor_bgra8` allocates; or `opt_dma_bgra8` / `opt_opq_bgra8` allocates | Only the vendor's own layout can be shared |
+| **5** | `buf_dma_buf` (or `buf_opaque_fd`) has `ALLOC result=ok` and `FD is_dma_buf=1`; or `AHBIMG id=ahb_blob_* use=buffer result=ok` | Buffer copies only |
 | **6** | none | No sharing through Vulkan |
+
+Control: `ahb_rgba8_read` is what worked inside gpu-host (shadow117). If it fails here, the `shell` user is the reason, and row 3 is still open.
+Expected [inf]: row 2 for RGBA8 through LINEAR (point 1), unless DRM modifier 0 lists filtering; then row 1.
 
 `opaque_fd` counts for Smelt only if its `FD` line says `is_dma_buf=1`: 11.0 takes dma-bufs. If only `import=1` holds, turn it round: Smelt allocates and
 exports (`export_dmabuf`, `smelt/smelt-kmd/src/mem.rs:422`, [meas] works) and Vulkan imports.
@@ -57,10 +62,10 @@ Only 2D, one level, one layer, one sample can move. Memoryless c1 (RGBA16F) and 
 
 | Route | iDroid | Smelt |
 |---|---|---|
-| **1** | Call `new_exported_surface` (`rt/surface.rs:1164`) with one plane at both hook points. Today only two-plane video caches do (`decode/surface_cache/exported.rs:1012`). The caller sets the guest's index (`PlaneSpec::index`; `rt_platform/surface.rs:209` passes none). Before Smelt's first use: `wait_until_ready` (`rt/surface.rs:2120`); after its writes: `external_writes_done` (`:2149`) | Import each texture once (`mem.rs:394`) and keep it by dma-buf. Target: as `set_screen` (`platform/src/iosgpu.rs:302`) for any texture. Source: `bind_draw_textures` (`platform/src/guest_tex.rs:35`) with the import's address, no copy. Formats and sizes: next section |
+| **1, 1b** | Call `new_exported_surface` (`rt/surface.rs:1164`) with one plane at both hook points. Today only two-plane video caches do (`decode/surface_cache/exported.rs:1012`). The caller sets the guest's index (`PlaneSpec::index`; `rt_platform/surface.rs:209` passes none). Before Smelt's first use: `wait_until_ready` (`rt/surface.rs:2120`); after its writes: `external_writes_done` (`:2149`) | Import each texture once (`mem.rs:394`) and keep it by dma-buf. Target: as `set_screen` (`platform/src/iosgpu.rs:302`) for any texture. Source: `bind_draw_textures` (`platform/src/guest_tex.rs:35`) with the import's address, no copy. Formats and sizes: next section |
 | **2** | As 1, and a deliberate exception in `held_usage` / `Query::plane` (`rt/surface.rs:851`, `:595`) that keeps SAMPLED without the filter bit. A filtering sampler on such a view is not allowed in Vulkan, so a Vulkan pass that filters must read an optimal copy, made after each write. This only pays when Smelt draws most of the readers | As 1. Smelt is not bound by the flag. Filtering on linear memory was right at 1:1 (shadow108, shadow110); **scaled filtering was never checked: test that first** |
 | **3** | New code: the runtime has no AHardwareBuffer import. Add a handle to `ExportHandle` (`rt/export.rs:25`) or an import beside `rt/import.rs:681`, and an image maker beside `make_image` (`rt/surface.rs:992`). `feature_lacks` appears here as `AHBVK runtime_lacks`; if it says `filter_linear`, route 2's rule applies too. No public format for BGRA8 or R32F; memq tries format 5 for BGRA8 | Import exists and ran (`platform/src/pvrexec.rs:127`). Rows are padded (800 for 780): draw as wide as the row, as `set_screen` does |
-| **4** | Export the ordinary image: `VkExternalMemoryImageCreateInfo` in `image_info` (`rt/texture.rs:5762`) and an allocation of its own instead of a place in a block (`make`, `:5890`). Keeps the compression | Target: decoded for BGRA8/RGBA8 at the listed sizes (below). Sampling: BGRA8 8, 16, 32 only, larger sizes [C]. The GPU packs and unpacks, so the block compression itself need not be decoded, but the CPU cannot look inside. An AHardwareBuffer without CPU use may have another layout (the screen's is 0x53a000 bytes) [C] |
+| **4** | With a vendor modifier: pass it in `SurfaceSpec::modifiers` (`rt/surface.rs:195`, `modifier_in_place` `:1826`; the code exists). Without: export the ordinary image, `VkExternalMemoryImageCreateInfo` in `image_info` (`rt/texture.rs:5762`) and an allocation of its own instead of a place in a block (`make`, `:5890`). Keeps the compression | Target: decoded for BGRA8/RGBA8 at the listed sizes (below). Sampling: BGRA8 8, 16, 32 only, larger sizes [C]. The GPU packs and unpacks, so the block compression itself need not be decoded, but the CPU cannot look inside. An AHardwareBuffer without CPU use may have another layout (the screen's is 0x53a000 bytes) [C] |
 | **5** | `new_exported_block` (`rt/export.rs:259`); no image is ever bound in it (`memory_cause`, `rt/texture.rs:3588`). Copy image to buffer before Smelt's pass and back after, in the frame's own command buffer (the `Late` copies in `offload.rs` do the first half) | Linear buffer in and out, words as in route 1. Two copies per picture that changes driver, so give Smelt whole chains of passes (`platform/src/target_owner.rs`), not single ones |
 | **6** | Smelt owns every texture of a chain, or CPU copies as today | Untested idea: call the kernel's own export (11.1) on the *vendor's* connection for memory it already made. Needs the user's yes and a design first |
 
@@ -89,6 +94,6 @@ for Vulkan's fence before Smelt draws; the other direction (Vulkan waits for Sme
 A source whose rows are longer than its width: the pitch field is decoded, but every capture had pitch = width [meas]. [C] before route 3 samples a padded buffer.
 
 ## Next step per row
-1 or 2: a vendor capture batch for the [C] cells above, then one offscreen BGRA8 texture through `new_exported_surface` in shadow mode.
+1, 1b or 2: a vendor capture batch for the [C] cells above, then one offscreen BGRA8 texture through `new_exported_surface` in shadow mode.
 2 also: Smelt's scaled filtering over a linear source against a known picture. 3: a capture with an AHardwareBuffer source. 4: optimal BGRA8 sources at
 780x1740. 5: measure the two copies at 780x1740 before writing anything else. 6: back to the user, the direction needs another plan.
