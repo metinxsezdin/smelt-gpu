@@ -160,7 +160,8 @@ smelt-hybrid-v010 are local only (user: don't push, no fork). Phone stays on v0.
 - **Own submits to the GPU in shadow mode have a standing yes** (the user, 2026-12-22; before that each one needed its own). A bad command can
   still reset the GPU or reboot the phone: stop on any sign of it and ask. Replace mode still needs a yes each time.
 - iOS must be off for every GPU run: `adb shell 'ps -A -o NAME | grep -c ^libikernel'` must print 0. Ask the user to shut it down.
-- Stop everything on a hang, a fence later than 5 ms after the submit call (or 20 ms in total), a fault, a reboot, lost adb. Do not rerun
+- Stop everything on a hang, a fault, a reboot, lost adb. A hang is: with iOS off a fence later than 5 ms after the submit call (or 20 ms in total); in
+  shadow and screen mode later than 50 ms, or none in 300 ms (the user, 2026-12-22 and 23; PHONE-RUNS "Changed rules"). Do not rerun
   without a cause and a new yes. `/Users/ecemnurerdem/idroid-build/PHONE-STOP` blocks all run scripts; it is in place now.
   Lock: `/Users/ecemnurerdem/idroid-build/phonelock.sh take NAME [min] | release NAME | status`.
 - Never kill processes by name or pattern (it once closed the user's apps). Only exact PIDs you started.

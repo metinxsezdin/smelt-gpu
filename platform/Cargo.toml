@@ -55,6 +55,10 @@ metal2vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2
 name = "ui_census"
 required-features = ["ui"]
 
+[[example]]
+name = "ui_replay"
+required-features = ["ui"]
+
 # The same working copy of metal2vulkan reims-vgpu itself patches in (its Cargo.toml).
 [patch."https://github.com/steelbrain/metal2vulkan"]
 metal2vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan" }
