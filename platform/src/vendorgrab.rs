@@ -31,25 +31,36 @@ fn u32_at(b: &[u8], o: usize) -> Option<u32> {
     b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()))
 }
 
-#[derive(Clone, Debug, Default)]
-struct Mapped { va: u64, fl: u64, len: u64, pmr: u64 }
+/// Memory of the vendor's at a GPU address: `len` bytes at `va`, from byte `off` of PMR `pmr` (flags `fl`, `size` bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Rec { va: u64, len: u64, pmr: u64, fl: u64, size: u64, off: u64, pages: bool }
+impl Rec {
+    fn end(&self) -> u64 {
+        self.va + self.len
+    }
+}
 #[derive(Clone, Debug, Default)]
 struct Alloc { pmr: u64, fl: u64, len: u64 }
 #[derive(Clone, Debug, Default)]
 struct Resv { h: u64, base: u64 }
-#[derive(Clone, Debug, Default)]
-struct Pages { pmr: u64, resv: u64, cnt: u32, poff: u32, vidx: u32 }
 
-/// The bridge calls that place vendor memory at GPU VAs (vadump2's M/A/R/P tables).
+/// The bridge calls that place vendor memory at GPU VAs (vadump2's M/A/R/P tables), in the order they were made. The driver's unmap calls
+/// are not followed (6.17 and 6.34; the second was never captured): an address belongs to the newest call that covers it, and a call all
+/// of whose addresses were given out again since is dropped.
 #[derive(Clone, Debug, Default)]
 pub struct IoctlLog {
-    m: Vec<Mapped>,
+    recs: Vec<Rec>,
     a: Vec<Alloc>,
     r: Vec<Resv>,
-    p: Vec<Pages>,
+    /// 6.33 calls whose reservation or allocation was not seen.
+    lost: Vec<String>,
     /// Lines vadump2 prints to stderr (NOREAD/NORESV/NOALLOC): what the snapshot lacks.
     pub skipped: Vec<String>,
 }
+
+/// Records up to this long are read whole: `vcown` looks at a buffer's ends. Of longer ones (textures, the descriptor arrays) only what is
+/// asked for.
+const WHOLE: u64 = 0x4_0000;
 
 /// CPU-readable vendor PMR pages. Phone: mmap of the vendor's PVR fd at `pmr << 12`, `PROT_READ`, only after the
 /// 6.8 flags showed bit 0x10 (vadump2: a GPU-only PMR could SIGBUS).
@@ -64,9 +75,14 @@ impl IoctlLog {
     /// `(pmr, flags, len)` of at least `min` bytes, newest first, at most `n` of each. Nothing links them to a
     /// swapchain image; they are candidates by size only.
     pub fn at_least(&self, min: u64, n: usize) -> (Vec<(u64, u64, u64, u64)>, Vec<(u64, u64, u64)>) {
-        let m = self.m.iter().rev().filter(|x| x.len >= min).take(n).map(|x| (x.va, x.fl, x.len, x.pmr)).collect();
+        let m = self.recs.iter().rev().filter(|x| !x.pages && x.len >= min).take(n).map(|x| (x.va, x.fl, x.len, x.pmr)).collect();
         let a = self.a.iter().rev().filter(|x| x.len >= min).take(n).map(|x| (x.pmr, x.fl, x.len)).collect();
         (m, a)
+    }
+
+    fn put(&mut self, new: Rec) {
+        self.recs.retain(|o| o.va < new.va || new.end() < o.end());
+        self.recs.push(new);
     }
 
     /// After a bridge call `(g, f)` returned 0, with its in/out buffers (vadump2's post-syscall branch).
@@ -74,121 +90,114 @@ impl IoctlLog {
         match (g, f) {
             (6, 16) => {
                 if let (Some(va), Some(fl), Some(len), Some(pmr)) = (u64_at(i, 0), u64_at(i, 8), u64_at(i, 16), u64_at(i, 32)) {
-                    self.m.push(Mapped { va, fl, len, pmr });
+                    self.put(Rec { va, len, pmr, fl, size: len, off: 0, pages: false });
                 }
             }
             (6, 8) if i.len() >= 16 && o.len() >= 16 => {
-                self.a.push(Alloc { fl: u64_at(i, 0).unwrap(), len: u64_at(i, 8).unwrap(), pmr: u64_at(o, 8).unwrap() })
+                // Of two with one handle the newest is meant (a handle is free again once its memory is).
+                let a = Alloc { fl: u64_at(i, 0).unwrap(), len: u64_at(i, 8).unwrap(), pmr: u64_at(o, 8).unwrap() };
+                self.a.retain(|x| x.pmr != a.pmr);
+                self.a.push(a);
             }
-            (6, 31) if i.len() >= 16 && o.len() >= 8 => self.r.push(Resv { base: u64_at(i, 0).unwrap(), h: u64_at(o, 0).unwrap() }),
-            (6, 33) if i.len() >= 36 => self.p.push(Pages {
-                pmr: u64_at(i, 8).unwrap(),
-                resv: u64_at(i, 16).unwrap(),
-                cnt: u32_at(i, 24).unwrap(),
-                poff: u32_at(i, 28).unwrap(),
-                vidx: u32_at(i, 32).unwrap(),
-            }),
+            (6, 31) if i.len() >= 16 && o.len() >= 8 => {
+                let r = Resv { base: u64_at(i, 0).unwrap(), h: u64_at(o, 0).unwrap() };
+                self.r.retain(|x| x.h != r.h);
+                self.r.push(r);
+            }
+            (6, 33) if i.len() >= 36 => {
+                let (pmr, resv) = (u64_at(i, 8).unwrap(), u64_at(i, 16).unwrap());
+                let [cnt, poff, vidx] = [24, 28, 32].map(|at| u32_at(i, at).unwrap() as u64 * 4096);
+                let Some(r) = self.r.iter().find(|r| r.h == resv) else {
+                    return self.lose(format!("NORESV pmr {pmr:#x} resv {resv:#x}"));
+                };
+                let va = r.base + vidx;
+                let Some(a) = self.a.iter().find(|a| a.pmr == pmr).filter(|a| poff + cnt <= a.len) else {
+                    return self.lose(format!("NOALLOC va {va:#x} pmr {pmr:#x}"));
+                };
+                let (fl, size) = (a.fl, a.len);
+                self.put(Rec { va, len: cnt, pmr, fl, size, off: poff, pages: true });
+            }
             _ => {}
         }
     }
 
-    /// The newest mapping that holds the `len` bytes at `va`: its PMR, flags and length, and `va`'s offset in it.
+    fn lose(&mut self, what: String) {
+        if self.lost.len() < 1000 {
+            self.lost.push(what);
+        }
+    }
+
+    fn newest(&self, va: u64) -> Option<usize> {
+        self.recs.iter().rposition(|r| r.va <= va && va < r.end())
+    }
+
+    /// The newest mapping of `va`, where it holds the `len` bytes there: its PMR, flags and length, and `va`'s offset in it.
     pub fn place(&self, va: u64, len: u64) -> Option<(u64, u64, u64, u64)> {
-        self.m.iter().rev().find(|m| m.va <= va && va + len <= m.va + m.len).map(|m| (m.pmr, m.fl, m.len, va - m.va))
+        let r = &self.recs[self.newest(va)?];
+        (va + len <= r.end()).then_some((r.pmr, r.fl, r.size, r.off + va - r.va))
     }
 
-    /// Up to `max` bytes of the newest mapping that holds `va`, from `va`'s page on; or why not. For single addresses a
-    /// draw names inside buffers too big for the snapshot's budget.
-    pub fn read_at(&self, mem: &dyn PmrMem, va: u64, max: u64) -> Result<Buf, String> {
-        let m = self.m.iter().rev().find(|m| m.va <= va && va < m.va + m.len).ok_or_else(|| format!("{va:#x} in no 6.16 mapping"))?;
-        let at = va & !0xfff;
-        let len = max.min(m.va + m.len - at);
-        let words = mem.read(m.pmr, m.fl, m.len, at - m.va, len)
-            .ok_or_else(|| format!("{va:#x}: mapping {:#x}+{:#x} flags {:#x} not readable", m.va, m.len, m.fl))?;
-        Ok(Buf { va: at, flags: m.fl, words })
+    fn buf(r: &Rec, lo: u64, hi: u64, mem: &dyn PmrMem) -> Option<Buf> {
+        if r.fl & 0x10 == 0 {
+            return None;
+        }
+        // The flag's top bit marks pages of a reservation (vadump2's records).
+        Some(Buf { va: lo, flags: r.fl | (r.pages as u64) << 63, words: mem.read(r.pmr, r.fl, r.size, r.off + lo - r.va, hi - lo)? })
     }
 
-    /// The GPU memory as vadump2's `dump` writes it (same records, same flags, same order).
-    pub fn snapshot(&mut self, mem: &dyn PmrMem) -> Snapshot {
-        self.snapshot_within(mem, u64::MAX)
-    }
-
-    /// As [`IoctlLog::snapshot`], reading at most `budget` bytes: the newest records first (the scratch draw's own
-    /// are the last made), the older ones past it skipped as `BUDGET`; the order of the records kept is the same.
-    /// Counts of recorded `(mapped, alloc, resv, pages)` entries.
-    pub fn counts(&self) -> (usize, usize, usize, usize) {
-        (self.m.len(), self.a.len(), self.r.len(), self.p.len())
-    }
-
-    pub fn snapshot_within(&mut self, mem: &dyn PmrMem, budget: u64) -> Snapshot {
-        let lens: Vec<u64> = self.m.iter().map(|m| m.len).chain(self.p.iter().map(|p| p.cnt as u64 * 4096)).collect();
-        // Keep small mappings (VDM stream, PDS, USC, state blocks) before huge textures/render targets.
-        let mut left = budget;
-        let mut keep = vec![false; lens.len()];
-        // First the texture-state heap: the 4 MiB descriptor arrays the draws index (0xf040010000, 0xf040410000).
-        for (k, m) in self.m.iter().enumerate() {
-            if !keep[k] && m.va >> 32 == 0xf0 && m.len <= left {
-                left -= m.len;
-                keep[k] = true;
-            }
-        }
-        for (k, &l) in lens.iter().enumerate() {
-            if !keep[k] && l <= 0x4_0000 && l <= left {
-                left -= l;
-                keep[k] = true;
-            }
-        }
-        for (k, &l) in lens.iter().enumerate().rev() {
-            if !keep[k] && l <= left {
-                left -= l;
-                keep[k] = true;
-            }
-        }
-        let (km, kp) = keep.split_at(self.m.len());
-        let mut s = Snapshot::default();
-        let mut skipped = Vec::new();
-        fn put(s: &mut Snapshot, skipped: &mut Vec<String>, va: u64, fl: u64, words: Option<Vec<u32>>) {
-            match words {
-                Some(words) => s.bufs.push(Buf { va, flags: fl, words }),
-                None => skipped.push(format!("NOMAP va {va:#x}")),
-            }
-        }
-        for (m, &k) in self.m.iter().zip(km) {
-            if !k {
-                skipped.push(format!("BUDGET va {:#x} len {:#x}", m.va, m.len));
-                continue;
-            }
-            if m.fl & 0x10 == 0 {
-                skipped.push(format!("NOREAD va {:#x} len {:#x} flags {:#x}", m.va, m.len, m.fl));
+    /// The buffer that holds `va`, as it is now: whole up to [`WHOLE`] bytes, of a longer one the pages of the `len` bytes there, and nothing
+    /// of it that was mapped anew since. None where there is nothing the CPU can read.
+    pub fn read(&self, mem: &dyn PmrMem, va: u64, len: u64) -> Option<Buf> {
+        let at = self.newest(va)?;
+        let r = &self.recs[at];
+        let (mut lo, mut hi) = if r.len <= WHOLE { (r.va, r.end()) } else { ((va & !0xfff).max(r.va), (va + len).next_multiple_of(0x1000).min(r.end())) };
+        for n in &self.recs[at + 1..] {
+            if n.end() <= va {
+                lo = lo.max(n.end());
             } else {
-                put(&mut s, &mut skipped, m.va, m.fl, mem.read(m.pmr, m.fl, m.len, 0, m.len));
+                hi = hi.min(n.va);
             }
         }
-        for (p, &k) in self.p.iter().zip(kp) {
-            if !k {
-                skipped.push(format!("BUDGET pmr {:#x}", p.pmr));
-                continue;
-            }
-            let Some(r) = self.r.iter().rev().find(|r| r.h == p.resv) else {
-                skipped.push(format!("NORESV pmr {:#x} resv {:#x}", p.pmr, p.resv));
-                continue;
-            };
-            let (va, off, len) = (r.base + p.vidx as u64 * 4096, p.poff as u64 * 4096, p.cnt as u64 * 4096);
-            let a = self.a.iter().rev().find(|a| a.pmr == p.pmr);
-            let Some(a) = a.filter(|a| off + len <= a.len) else {
-                skipped.push(format!("NOALLOC va {va:#x} pmr {:#x}", p.pmr));
-                continue;
-            };
-            if a.fl & 0x10 == 0 {
-                skipped.push(format!("NOREAD va {va:#x} len {len:#x} flags {:#x} (6.33)", a.fl));
-                continue;
-            }
-            put(&mut s, &mut skipped, va, a.fl | 1 << 63, mem.read(p.pmr, a.fl, a.len, off, len));
+        Self::buf(r, lo, hi, mem)
+    }
+
+    /// The memory of the kick with the commands `parts` that `find` asks for, and what `find` gives ([`vcown::find_reading`]).
+    pub fn read_for(&self, mem: &dyn PmrMem, parts: Parts, find: Find) -> (Snapshot, Result<VendorFound, String>) {
+        let mut s = Snapshot { parts, ..Default::default() };
+        let record = vcown::ta_record_va(&s).and_then(|va| Some((va, self.read(mem, va, 16)?)));
+        if let Some((va, b)) = record {
+            let word = b.words.get(((va - b.va) / 4) as usize).copied().unwrap_or(0);
+            // No command names the draw's stream: all streams are looked through, and that one is kept.
+            let all = self.recs.iter().filter(|r| r.va >> 32 == 0xeb).filter_map(|r| self.read(mem, r.va, r.len)).filter(|x| x.va >> 32 == 0xeb).collect();
+            s.bufs = vcown::streams(all, word);
+            s.bufs.push(b);
         }
-        self.skipped = skipped;
+        let r = vcown::find_reading(&mut s, find, &mut |va, len| self.read(mem, va, len));
+        (s, r)
+    }
+
+    /// The GPU memory as vadump2's `dump` writes it (same records, same flags, same order: the 6.16 ones, then the pages).
+    pub fn snapshot(&mut self, mem: &dyn PmrMem) -> Snapshot {
+        let mut s = Snapshot::default();
+        self.skipped = self.lost.clone();
+        for r in self.recs.iter().filter(|r| !r.pages).chain(self.recs.iter().filter(|r| r.pages)) {
+            match Self::buf(r, r.va, r.end(), mem) {
+                Some(b) => s.bufs.push(b),
+                None if r.fl & 0x10 == 0 => self.skipped.push(format!("NOREAD va {:#x} len {:#x} flags {:#x}", r.va, r.len, r.fl)),
+                None => self.skipped.push(format!("NOMAP va {:#x}", r.va)),
+            }
+        }
         s
     }
+
+    /// The records kept: how many, how many of them the CPU can read, and the bytes of all.
+    pub fn counts(&self) -> (usize, usize, u64) {
+        (self.recs.len(), self.recs.iter().filter(|r| r.fl & 0x10 != 0).count(), self.recs.iter().map(|r| r.len).sum())
+    }
 }
+
+/// A kick's commands, as [`Snapshot`] keeps them.
+pub type Parts = std::collections::HashMap<&'static str, Vec<u32>>;
 
 /// Runs the vendor pipeline built for `key` once into a scratch target and returns its GPU memory at the 3D kick
 /// (an `IoctlLog::snapshot` taken by the interposer). Phone-side; not built.
@@ -396,44 +405,64 @@ impl VendorDraw for PhoneDraw {
     }
 }
 
-/// A scratch draw, on this thread, of the first live pipeline `which` takes (`name` for its dump), and its memory: of several kicks, the
-/// first that `find` takes.
+/// `SMELT_GRAB_DUMP=dir`: the first eight grabs keep all of the driver's memory, one folder each, to study off the phone. Those hold the
+/// kick long.
+const DUMPS: u32 = 8;
+static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The least time from the end of one grab to the start of the next (`SMELT_GRAB_GAP_MS` sets it), and how many times as long as the
+/// driver's kick was held: iOS's frames wait for that.
+const GAP: std::time::Duration = std::time::Duration::from_millis(500);
+const REST: u32 = 20;
+static NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// How long until the next grab may start.
+pub fn until_next() -> std::time::Duration {
+    NEXT.lock().unwrap_or_else(|p| p.into_inner()).map_or(Default::default(), |t| t.saturating_duration_since(std::time::Instant::now()))
+}
+
+fn gap_after(held: std::time::Duration, least: std::time::Duration) -> std::time::Duration {
+    least.max(held * REST)
+}
+
+/// A scratch draw, on this thread, of the first live pipeline `which` takes (`name` for its dump and the log), and of its memory what `find`
+/// asks for. The scratch target is 16x16 (reims `render_pipeline::scratch_draw`), and only a kick of that size is read. Waits for its turn
+/// ([`GAP`]).
 pub fn grab(find: Find, name: &str, which: &dyn Fn(&reims_vgpu_vulkan::offload::RecPipeline) -> bool) -> Result<Snapshot, String> {
-    {
-        use crate::vgrab_phone as ph;
-        if ph::patched() == 0 {
-            return Err(format!("{RETRY}no vendor ioctl slot patched"));
-        }
-        ph::arm();
-        let r = reims_vgpu_vulkan::offload::scratch_draw(which);
-        let (mut snaps, others) = ph::disarm();
-        match r {
-            None => Err(format!("{RETRY}no live pipeline of these functions, colours, blends and vertex layout")),
-            Some(Err(e)) => Err(e),
-            Some(Ok(())) if !snaps.is_empty() => {
-                // The kicks in the window can be iOS's: of ours, the first snapshot `find` takes, else the first (its refusal is the answer).
-                // The scratch target is 16x16 (reims `render_pipeline::scratch_draw`): TA +0x84 = (W-1) | (H-1) << 16.
-                let ours = |s: &Snapshot| s.parts.get("TA").and_then(|t| t.get(0x84 / 4)) == Some(&0x000f_000f);
-                snaps.retain(ours);
-                if snaps.is_empty() {
-                    return Err(format!("{RETRY}no 16x16 kick among the snapshots"));
-                }
-                let k = snaps.iter().position(|s| find(s).is_ok());
-                eprintln!("smelt-hybrid: vendorgrab: {} snapshot(s), usable {k:?}", snaps.len());
-                // SMELT_GRAB_DUMP=dir: the first eight scratch draws' raw snapshots, one folder per kick, to study off the phone.
-                static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if let Some(dir) = std::env::var_os("SMELT_GRAB_DUMP").filter(|d| !d.is_empty()) {
-                    let g = DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    for (n, s) in snaps.iter().enumerate().filter(|_| g < 8) {
-                        let d = std::path::Path::new(&dir).join(format!("{g}-{name}-{n}"));
-                        eprintln!("smelt-hybrid: grab-dump {d:?}: {:?}", s.save_tri(&d));
-                    }
-                }
-                Ok(snaps.swap_remove(k.unwrap_or(0)))
-            }
-            Some(Ok(())) => Err(format!("{RETRY}0 3D kicks ({others} ignored)")),
-        }
+    use crate::vgrab_phone as ph;
+    use std::sync::atomic::Ordering::Relaxed;
+    if ph::patched() == 0 {
+        return Err(format!("{RETRY}no vendor ioctl slot patched"));
     }
+    std::thread::sleep(until_next());
+    let dump = std::env::var_os("SMELT_GRAB_DUMP").filter(|d| !d.is_empty() && DUMPED.load(Relaxed) < DUMPS);
+    let start = std::time::Instant::now();
+    ph::arm(find, dump.is_some());
+    let r = reims_vgpu_vulkan::offload::scratch_draw(which);
+    let a = ph::disarm();
+    let took = start.elapsed();
+    let held = a.ours.as_ref().map_or(Default::default(), |g| g.took);
+    let least = std::env::var("SMELT_GRAB_GAP_MS").ok().and_then(|v| v.parse().ok()).map_or(GAP, std::time::Duration::from_millis);
+    *NEXT.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now() + gap_after(held, least));
+    match r {
+        None => return Err(format!("{RETRY}no live pipeline of these functions, colours, blends and vertex layout")),
+        Some(Err(e)) => return Err(e),
+        Some(Ok(())) => {}
+    }
+    let Some(g) = a.ours else { return Err(format!("{RETRY}no 16x16 kick ({} others)", a.others)) };
+    let ms = |t: std::time::Duration| t.as_secs_f64() * 1e3;
+    let (n, readable, bytes) = a.records;
+    eprintln!("smelt-hybrid: vendorgrab: {name}: {}; held the kick {:.1} ms for {} KiB (of {n} records, {readable} readable, {} MiB), the draw took {:.1} ms, {} other kicks",
+        g.found.as_ref().map_or_else(|e| e.as_str(), |_| "usable"), ms(held), g.bytes >> 10, bytes >> 20, ms(took), a.others + a.more);
+    if let Some(dir) = dump {
+        let d = std::path::Path::new(&dir).join(format!("{}-{name}-0", DUMPED.fetch_add(1, Relaxed)));
+        eprintln!("smelt-hybrid: grab-dump {d:?}: {:?}", g.snap.save_tri(&d));
+    }
+    if a.more > 0 {
+        // A 16x16 pass of iOS's own: nothing says which of the two is the scratch draw's.
+        return Err(format!("{RETRY}{} 16x16 kicks in one scratch draw", a.more + 1));
+    }
+    Ok(g.snap)
 }
 
 #[cfg(test)]
@@ -565,17 +594,120 @@ mod tests {
         assert_eq!((g.draws_run, runs.load(std::sync::atomic::Ordering::SeqCst)), (MAX_RETRIES as u64, MAX_RETRIES));
     }
 
+    fn le(xs: &[u64]) -> Vec<u8> {
+        xs.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    /// Memory where PMR n reads as words n.
+    struct Numbered;
+    impl PmrMem for Numbered {
+        fn read(&self, pmr: u64, _: u64, size: u64, off: u64, len: u64) -> Option<Vec<u32>> {
+            (off + len <= size).then(|| vec![pmr as u32; (len / 4) as usize])
+        }
+    }
+
+    /// An address is the newest mapping's, whatever was there before; an older record gives only what no newer one covers.
     #[test]
-    fn snapshot_budget_keeps_small_buffers_then_the_newest() {
-        let le = |xs: &[u64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        let mut v = Snapshot::default();
-        for k in 0..3u64 { v.bufs.push(Buf { va: 0x10000 * (k + 1), flags: 0x10, words: vec![k as u32; 0x400] }) }
+    fn the_newest_mapping_wins() {
         let mut log = IoctlLog::default();
-        for (i, b) in v.bufs.iter().enumerate() { log.on_call(6, 16, &le(&[b.va, b.flags, 0x1000, 0, i as u64]), &[]) }
-        let s = log.snapshot_within(&DumpMem(v), 0x2000);
-        // Small buffers go first, in the order they were mapped (shadow16).
-        assert_eq!(s.bufs.iter().map(|b| b.va).collect::<Vec<_>>(), vec![0x10000, 0x20000]);
-        assert!(log.skipped[0].starts_with("BUDGET va 0x30000"));
+        let at = |log: &IoctlLog, va| log.read(&Numbered, va, 4).map(|b| (b.va, b.words[0], 4 * b.words.len()));
+        log.on_call(6, 16, &le(&[0x1_0000, 0x10, 0x4000, 0, 1]), &[]);
+        log.on_call(6, 16, &le(&[0x1_1000, 0x10, 0x1000, 0, 2]), &[]);
+        assert_eq!([0x1_0000, 0x1_1ffc, 0x1_2000, 0x1_4000].map(|a| at(&log, a)), [Some((0x1_0000, 1, 0x1000)), Some((0x1_1000, 2, 0x1000)), Some((0x1_2000, 1, 0x2000)), None]);
+        // The same place again: the old records are gone.
+        log.on_call(6, 16, &le(&[0x1_0000, 0x10, 0x4000, 0, 3]), &[]);
+        assert_eq!((log.recs.len(), at(&log, 0x1_1000)), (1, Some((0x1_0000, 3, 0x4000))));
+        // One the CPU cannot read hides what was there before.
+        log.on_call(6, 16, &le(&[0x1_0000, 0x1, 0x4000, 0, 4]), &[]);
+        assert_eq!(at(&log, 0x1_1000), None);
+        // Of a long one the pages asked for.
+        log.on_call(6, 16, &le(&[0x100_0000, 0x10, 0x40_0000, 0, 5]), &[]);
+        assert_eq!(log.read(&Numbered, 0x110_0ffc, 8).map(|b| (b.va, b.words.len())), Some((0x110_0000, 0x800)));
+        // A handle given out twice: pages mapped before keep the memory of theirs.
+        for (size, page) in [(0x2000, 0), (0x1000, 8)] {
+            log.on_call(6, 8, &le(&[0x10, size]), &le(&[0, 77]));
+            log.on_call(6, 31, &le(&[0x200_0000]), &[]);
+            log.on_call(6, 31, &le(&[0x200_0000, 0x10_0000]), &le(&[9]));
+            let mut p = le(&[0, 77, 9]);
+            for x in [size as u32 / 4096, 0, page] { p.extend(x.to_le_bytes()) }
+            log.on_call(6, 33, &p, &[]);
+        }
+        assert_eq!(log.read(&Numbered, 0x200_0000, 4).map(|b| b.words.len()), Some(0x800));
+        assert_eq!(log.read(&Numbered, 0x200_8000, 4).map(|b| b.words.len()), Some(0x400));
+    }
+
+    /// A recorded grab as memory; buffers from [`OLD`] on are old mappings of no use.
+    struct Aged<'a>(&'a Snapshot, std::cell::Cell<u64>);
+    const OLD: u64 = 1 << 20;
+    impl PmrMem for Aged<'_> {
+        fn read(&self, pmr: u64, _: u64, _: u64, off: u64, len: u64) -> Option<Vec<u32>> {
+            self.1.set(self.1.get() + len);
+            if pmr >= OLD {
+                return Some(vec![0; (len / 4) as usize]);
+            }
+            self.0.bufs[pmr as usize].words.get((off / 4) as usize..((off + len) / 4) as usize).map(|w| w.to_vec())
+        }
+    }
+
+    /// The scratch draws of four boots, each read as its kick asks: the same programs as from all of the driver's memory, from a small part of it,
+    /// and still with 512 MiB of older mappings before the draw's own (until ui8 those pushed the draw out of the 64 MiB a grab read, and
+    /// every grab after some point of a run was lost).
+    #[test]
+    fn a_grab_reads_what_the_draw_reaches() {
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let (mut n, mut same) = (0, 0);
+        for boot in ["shadow101", "shadow102", "shadow103", "shadow104"] {
+            let Ok(dirs) = std::fs::read_dir(PathBuf::from(&sp).join("hybrid/shadow1/kick").join(boot).join("smelt-grab")) else { continue };
+            for d in dirs.flatten().map(|e| e.path()).filter(|d| d.join("tri_va.bin").exists()) {
+                let v = Snapshot::load_tri(&d).unwrap();
+                let whole: u64 = v.bufs.iter().map(|b| 4 * b.words.len() as u64).sum();
+                let mut log = IoctlLog::default();
+                for k in 0..4096 {
+                    log.on_call(6, 16, &le(&[0x90_0000_0000 + k * 0x2_0000, 0x333, 0x2_0000, 0, OLD + k]), &[]);
+                }
+                let recent = replay(&v);
+                log.recs.extend(recent.recs);
+                let name = d.file_name().unwrap().to_string_lossy().into_owned();
+                for find in [vcown::find_programs as Find, vcown::find] {
+                    let mem = Aged(&v, Default::default());
+                    let start = std::time::Instant::now();
+                    let (s, got) = log.read_for(&mem, v.parts.clone(), find);
+                    let took = start.elapsed();
+                    let programs = find as usize == vcown::find_programs as Find as usize;
+                    match (find(&v), got) {
+                        (Ok(a), Ok(b)) => {
+                            let place = |f: &VendorFound| {
+                                let mut p = crate::manydraws::Programs::new(crate::uipass::ARENA);
+                                let c = p.add(f).map(|c| { let needs = crate::manydraws::needs(&c.pipeline); (c, needs) });
+                                (c, p.blocks)
+                            };
+                            assert_eq!(place(&a), place(&b), "{name}");
+                            assert_eq!((a.colour0, a.samplers.len()), (b.colour0, b.samplers.len()), "{name}");
+                            assert!(a.samplers.iter().zip(&b.samplers).all(|(a, b)| a.words == b.words), "{name}");
+                            assert_eq!((&a.draw, &a.links, &a.vdm, &a.pds_page, &a.pds_data, a.vertex, a.fragment), (&b.draw, &b.links, &b.vdm, &b.pds_page, &b.pds_data, b.vertex, b.fragment), "{name}");
+                            if !programs {
+                                assert_eq!((a.tex_state_va, &a.zeros, a.shared, a.bg_src, a.ta_record, &a.ta_targets, a.state_block), (b.tex_state_va, &b.zeros, b.shared, b.bg_src, b.ta_record, &b.ta_targets, b.state_block), "{name}");
+                            }
+                            // A second reading of what was kept gives the same.
+                            assert_eq!(find(&s).unwrap(), b, "{name}");
+                            same += 1;
+                        }
+                        (a, b) => assert_eq!(a.map(drop), b.map(drop), "{name}"),
+                    }
+                    println!("GRAB {boot} {name} programs {programs}: read {} KiB of {} KiB, {} buffers, {:.1} ms here", mem.1.get() >> 10, whole >> 10, s.bufs.len(), took.as_secs_f64() * 1e3);
+                    assert!(mem.1.get() < 12 << 20, "{name}: read {} KiB", mem.1.get() >> 10);
+                    n += 1;
+                }
+            }
+        }
+        println!("GRAB {n} readings, {same} usable, each as from the whole memory");
+    }
+
+    #[test]
+    fn a_grab_rests_after_it_held_the_kick() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(gap_after(ms(2), GAP), GAP);
+        assert_eq!(gap_after(ms(100), GAP), ms(2000));
     }
 
     /// The scratch draw is taken of a pipeline with the key's blending, write mask and vertex layout, not of the first one with
