@@ -13,6 +13,8 @@ What decides the jobs:
     nearest sample lies on a texel's edge and every filter weight is a multiple of 1/32.
   - Nearest reads "code" texels (each names its x and y), or "hash" where the target cannot hold the code exactly (tol 1);
     filtering reads "hash", whose neighbours differ strongly.
+  - Captures on disk count: 3 attachments with LOAD in plain rows are in cap21 at 32x32, 100x36 and 1080x2410, an RGBA16F target in rows
+    is in cap30 at 32x32; so only 780x1740 (and 104x32) are asked here. The reader takes those packages too.
 """
 import hashlib, os, shutil, subprocess, sys
 HERE = os.path.dirname(os.path.abspath(__file__)); PVR = os.path.dirname(HERE); sys.path.insert(0, os.path.join(PVR, 'tools'))
@@ -55,12 +57,12 @@ def srgb(s, ahb=None):
         'fmt0=bgra8srgb tol=1 pos=0 fclr=%s fcol=%s expclr=0x%08x expect=0x%08x %s %s' % (q(clr), q(col), srgb_word(clr), srgb_word(col), where(ahb), wh(s)))
 
 
-def three(load, ahb):
+def three(load, ahb, s=(780, 1740)):
     """iOS's pass: c0 BGRA8 in rows, c1 RGBA16F and c2 R32F memoryless and cleared; the draw writes c0 only."""
     keep = 'ldmask=1 preload=1' + ('' if ahb is not None else ' host=1') if load else 'ldmask=0'
     job('3 attachments, c0 %s%s' % ('LOAD' if load else 'CLEAR', ', AHardwareBuffer' if ahb is not None else ''),
-        '%s3_%s_780x1740' % ('ap' if ahb is not None else 'p', 'ld' if load else 'clr'),
-        'natt=3 attfmts=rgba16f,r32f trmask=6 attwm=15,0,0 format=bgra8 pos=0 colour=0x%08x %s %s %s' % (K, keep, where(ahb), wh((780, 1740))))
+        '%s3_%s_%s' % ('ap' if ahb is not None else 'p', 'ld' if load else 'clr', nm(s)),
+        'natt=3 attfmts=rgba16f,r32f trmask=6 attwm=15,0,0 format=bgra8 pos=0 colour=0x%08x %s %s %s' % (K, keep, where(ahb), wh(s)))
 
 
 def source(fmt, s, filt='nearest', ahb=None):
@@ -77,12 +79,12 @@ S, M, L, E, T = (100, 36), (300, 300), (780, 1740), (64, 64), (96, 48)
 target(E); target(E, 0); target(S, 1)
 source('bgra8', T); source('bgra8', T, ahb=0)
 source('bgra8', S, ahb=1); source('bgra8', S, 'linear', 1); source('rgba8', S, ahb=1)
-source('rgba16f', S); source('r32f', S); source('bgra8srgb', S)
-half((104, 32)); srgb(E); target(M, 1)
-source('bgra8', M, ahb=1); source('bgra8', M, 'linear', 1); source('rgba8', M, ahb=1); source('rgba16f', M); source('r32f', M); source('bgra8srgb', M)
-half((512, 224)); srgb((512, 224))
+source('rgba16f', S); source('rgba16f', S, ahb=1); source('r32f', S); source('bgra8srgb', S)
+half((104, 32)); srgb(E); three(False, None, E); three(False, None, S); target(M, 1)
+source('bgra8', M, ahb=1); source('rgba8', M, ahb=1); source('rgba16f', M); source('rgba16f', M, ahb=1); source('r32f', M); source('bgra8srgb', M)
+srgb((512, 224))
 target(L); target(L, 1); three(False, None); three(True, None); three(False, 1); three(True, 1)
-source('bgra8', L, ahb=1); source('bgra8', L, 'linear', 1); source('rgba8', L, ahb=1); source('rgba8', L, 'linear', 1)
+source('bgra8', L, ahb=1); source('bgra8', L, 'linear', 1); source('rgba8', L, ahb=1)
 half(L); half(L, 1); source('rgba16f', L); source('rgba16f', L, ahb=1); source('rgba16f', L, 'linear', 1)
 source('r32f', L); source('bgra8srgb', L); srgb(L); source('bgra8srgb', L, 'linear', 1)
 
@@ -96,13 +98,14 @@ New against earlier packages: %(a)d jobs allocate an AHardwareBuffer (gralloc), 
 memq1 did the same allocations and imports without a draw and without the logger; shadow117 drew into such a buffer. captri asks for 2 device
 extensions there. The logger reads every mapping whose name has "dmabuf", so also the CPU's view of these buffers, if it is mapped then.
 The logger's own calls and all plain jobs are as before. No submit of ours: all GPU work is the vendor driver's.
-Expected: about 1.5 to 2.5 s a job, 1 to 2 minutes in all; about 250 to 350 MB come over adb (19 jobs of 10 to 20 MB), USB is safer than Wi-Fi.
+Expected: about 1.5 to 2.5 s a job, 1 to 2 minutes in all; about 250 to 350 MB come over adb (18 jobs of 10 to 20 MB), USB is safer than Wi-Fi.
 Check without the phone:  python3 pvr/sh/runcap.py $PVRSP/capshare1 --list
 Run (one line; iOS off; it does not move PHONE-STOP):
   %(cmd)s
 runcap stops on a hang (30 s a job), signal, reboot, device lost and iOS on. A FAIL picture does not stop it: the words are the measurement.
 After a stop, "--from NAME" goes on after the job that stopped; do that only after the user's yes.
-Read the result:  sh pvr/tools/capshare-read/read.sh $PVRSP/capshare1
+Read the result:  sh pvr/tools/capshare-read/read.sh $PVRSP/capshare1 $PVRSP/cap21 $PVRSP/cap30
+(cap21 and cap30: earlier captures that give two cells their other sizes)
 '''
 CMD = ('S=/Users/ecemnurerdem/idroid-build/PHONE-STOP; H=/Users/ecemnurerdem/idroid-build/phonelock.sh; export ANDROID_SERIAL=172.19.5.82:5555; '
        'PVRSP=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17; \\\n  [ ! -e $S ] && (cd $PVRSP/capshare1 && shasum -a 256 -c pred.sha256) && $H take capshare1 30 && '

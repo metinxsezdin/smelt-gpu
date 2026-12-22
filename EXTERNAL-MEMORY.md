@@ -99,9 +99,9 @@ for Vulkan's fence before Smelt draws; the other direction (Vulkan waits for Sme
 
 A source whose rows are longer than its width: the pitch field is decoded, but every capture had pitch = width [meas]. [C] before route 3 samples a padded buffer.
 
-**Package capshare1 (prepared, not run)** captures these cells: `pvr/sh/gencapshare.py` (41 jobs; `--cells` lists the cell of each), captri19's capshare
-options, and the reader `pvr/tools/capshare-read/read.sh $PVRSP/capshare1`, which prints CONFIRMED, CONTRADICTED or OPEN per cell. Plain LINEAR images cannot
-have rows longer than their width, nor be filtered, so those jobs use AHardwareBuffers. Not in it: R32F as colour 0, more than 3 sizes per cell.
+**Package capshare1 (prepared, not run)** captures these cells: `pvr/sh/gencapshare.py` (42 jobs; `--cells` lists the cell of each), captri19's capshare
+options, and the reader `pvr/tools/capshare-read/read.sh` (command in the package's README), which prints CONFIRMED, CONTRADICTED or OPEN per cell. Plain LINEAR images cannot
+have rows longer than their width, nor be filtered, so those jobs use AHardwareBuffers. Not in it: R32F as colour 0.
 
 ## Next step per row
 1, 1b or 2: a vendor capture batch for the [C] cells above, then one offscreen BGRA8 texture through `new_exported_surface` in shadow mode.

@@ -1,7 +1,8 @@
 //! Compares captures of pictures in rows (pvr/sh/gencapshare.py, or any captri log-mode package) with what smelt-cmd builds today, and
 //! prints per cell of EXTERNAL-MEMORY.md: CONFIRMED, CONTRADICTED (which words), or OPEN (why).
 //!
-//!   capshare-read CAPDIR [NAME...]     CAPDIR holds jobs.txt and out/; without names every job on a picture in rows
+//!   capshare-read CAPDIR... [NAME...]  a CAPDIR holds jobs.txt and out/; without names every job on a picture in rows. Several packages
+//!                                      count together
 //!   -v                                 all wrong words, not the first 12 of a job
 //!   -q                                 the cells only
 //! Needs $PVRSP (sz32/, the 32x32 input smelt-cmd's own tests start from). CAPSHARE_FLIP=0xVA flips bit 0 of the word at VA in every
@@ -69,22 +70,32 @@ fn main() {
 fn run() -> Result<(), String> {
     let (flags, args): (Vec<String>, Vec<String>) = std::env::args().skip(1).partition(|a| a.starts_with('-'));
     let (all, quiet) = (flags.iter().any(|f| f == "-v"), flags.iter().any(|f| f == "-q"));
-    let dir = PathBuf::from(args.first().ok_or("usage: capshare-read CAPDIR [NAME...] [-v] [-q]")?);
+    let (dirs, names): (Vec<String>, Vec<String>) = args.into_iter().partition(|a| PathBuf::from(a).join("jobs.txt").is_file());
+    if dirs.is_empty() {
+        return Err("usage: capshare-read CAPDIR... [NAME...] [-v] [-q]   (no folder with a jobs.txt given)".into());
+    }
     let sp = std::env::var("PVRSP").map_err(|_| "PVRSP is not set (source env.sh)")?;
     let base = Snapshot::load_tri(&PathBuf::from(sp).join("sz32"))?;
-    let text = std::fs::read_to_string(dir.join("jobs.txt")).map_err(|e| format!("jobs.txt: {e}"))?;
     let flip = std::env::var("CAPSHARE_FLIP").ok().and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
-    let jobs: Vec<Job> = text.lines().filter_map(Job::parse).filter(|j| (j.rows_target() && !j.has("tex")) || j.rows_source())
-        .filter(|j| args.len() < 2 || args[1..].contains(&j.name)).collect();
+    let mut jobs: Vec<(PathBuf, Job)> = Vec::new();
+    for d in dirs.iter().map(PathBuf::from) {
+        let text = std::fs::read_to_string(d.join("jobs.txt")).map_err(|e| format!("{}: {e}", d.display()))?;
+        jobs.extend(text.lines().filter_map(Job::parse).filter(|j| (j.rows_target() && !j.has("tex")) || j.rows_source())
+            .filter(|j| names.is_empty() || names.contains(&j.name)).map(|j| {
+                // Earlier batches moved their blind runs from out/ to blind/.
+                let blind = d.join("blind");
+                (if blind.join(format!("{}.log", j.name)).is_file() { blind } else { d.join("out") }, j)
+            }));
+    }
     if jobs.is_empty() {
         return Err("no log-mode job on a picture in rows".into());
     }
 
     let mut cells: BTreeMap<String, Cell> = BTreeMap::new();
     let mut caps: Vec<Cap> = Vec::new();
-    for j in jobs {
+    for (out, j) in jobs {
         let name = j.name.clone();
-        let mut c = match Cap::load(&dir.join("out"), j.clone()) {
+        let mut c = match Cap::load(&out, j.clone()) {
             Ok(c) => c,
             Err(e) => {
                 println!("{name}: {e}");
