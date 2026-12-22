@@ -363,7 +363,8 @@ impl Drop for Held<'_> {
 }
 
 /// Draws `ui` into iOS's own image. `turn`: None is refused. `equal`: a pass of its shape came out equal in this process ([`beside`]). While the
-/// turn lasts no copy of iDroid's is ever ready (their command buffer is held for us), so every texture must be in shared memory.
+/// turn lasts no copy recorded behind it is ever ready (their command buffer is held for us), so every texture must be in shared memory, or have
+/// a copy that the turn brought.
 pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool, turn: Option<&dyn Turn>) -> End {
     let Some(turn) = turn else { return End::NotDrawn(No("shared-fence".into(), "nothing orders Vulkan's work and ours".into())) };
     let mut held = Held(turn, TurnEnd::Untouched);
@@ -375,7 +376,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
         if ui.load && turn.vulkan_drew() {
             return no("shared-load", "Vulkan drew the pass already: loading that would blend it twice");
         }
-        if let Some(i) = (0..plan.textures.len()).find(|i| !pics.textures.contains_key(i)) {
+        if let Some(i) = (0..plan.textures.len()).find(|i| !pics.textures.contains_key(i) && rec.textures[&plan.textures[*i].0].late.is_none()) {
             return no("shared-copy", format!("texture {i} is not in shared memory"));
         }
         let job = prepare(m, ui, &pics, rec)?;
@@ -834,9 +835,12 @@ pub(crate) mod tests {
         };
         assert_eq!(refused(&c, false, true, Ok(())), "shared-unproved");
         assert_eq!(refused(&c, true, true, Err("no hand-over".into())), "shared-fence");
-        let source = c.rec.textures.get_mut(&3).unwrap().shared.take();
-        assert_eq!(refused(&c, true, true, Ok(())), "shared-copy", "a copy would never be ready while Vulkan waits");
-        c.rec.textures.get_mut(&3).unwrap().shared = source;
+        let mut bare = (*rec).clone();
+        let source = bare.textures.get_mut(&3).unwrap();
+        (source.shared, source.late) = (None, None);
+        let t = turn(&seen, true, Ok(()));
+        assert_eq!(class(into(&c.maker(&k), &Arc::new(bare), &plan, &ui, true, Some(&t))), "shared-copy", "nothing brought a copy");
+        assert_eq!(*t.ends.borrow(), [TurnEnd::Untouched]);
         c.load();
         assert_eq!(refused(&c, true, true, Ok(())), "shared-load");
         assert_eq!(seen.lock().unwrap().kicks.len(), 1);

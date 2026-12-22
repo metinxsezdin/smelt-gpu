@@ -19,7 +19,8 @@
 //! - `SMELT_UI_SHARED=1`: a pass that came out equal once more with iOS's own textures in place (`uishared`).
 //! - `SMELT_UI_TURN=beside|into` (feature `turn`, with `SMELT_SHARED_TURN=1|instead`): a pass whose shape came out equal by copies gets a turn
 //!   with iOS's own pictures while Vulkan waits (`turn`): compared in memory of ours; `into`: once that was equal too, drawn into iOS's image,
-//!   over Vulkan's picture or, with `instead`, in Vulkan's stead. A shape that loads needs `SMELT_UI_LOAD=1` for its comparison.
+//!   over Vulkan's picture or, with `instead`, in Vulkan's stead. A shape that loads needs `SMELT_UI_LOAD=1` for its comparison. With
+//!   `SMELT_SHARED_SOURCES=1` a turn after a pass brings copies of the textures that are not in shared memory.
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, up to three `bad-N` and four `equal-N` with both pictures.
 //!
 //! A hang, a fault, or a poisoned device ends it for the process: no further submit, and the hook turns itself off.
@@ -649,7 +650,7 @@ impl Ui {
             true => (TurnKind::After, Use::Over),
             false => (TurnKind::After, Use::Compare),
         };
-        if let Err(why) = crate::turn::wanted(rec, &p, what) {
+        if let Err(why) = crate::turn::wanted(rec, &p, what, crate::turn::copies()) {
             s.refuse(why);
             return None;
         }
@@ -852,7 +853,7 @@ fn wait(late: &Late, row: usize, rows: usize, until: Instant) -> Result<Vec<u8>,
 const ONE_LEVEL: &str = "the hook copies level 0 only";
 
 /// [`wait`] for every level of a texture: the copy has them one behind the other, rows without gaps.
-fn wait_levels(late: &Late, (w, h, levels, bpp): (u32, u32, u32, u32), until: Instant) -> Result<Vec<u8>, String> {
+pub(crate) fn wait_levels(late: &Late, (w, h, levels, bpp): (u32, u32, u32, u32), until: Instant) -> Result<Vec<u8>, String> {
     let b = late.wait(until.saturating_duration_since(Instant::now()))?;
     let need = uimips::rows_bytes(w, h, levels, bpp) as usize;
     let first = (w * bpp) as usize;
