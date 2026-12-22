@@ -478,7 +478,9 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 ### Who works on what (2026-12-22 21:05)
 
 - Bottleneck of the UI path: getting the vendor's compiles on a live GPU (`ui8`: 73 pipelines still asked for at the end, 5,080 of 6,682 passes waiting). Branch `grab-cache`: keep them on disk.
-- Branch `ui-mips`: textures of several levels (layout measured by `capui1`, `pvr/UICAP-NOTES.md` 6-11), copied by the hook at first. Shared Android buffers cannot hold levels.
+- Textures of several levels work (`mips1`, 2 of 2 EQUAL; layout measured by `capui1`, `pvr/UICAP-NOTES.md` 6-11): iDroid's hook copies all levels (patch in iDroid's `gpu/patches/reims-vgpu`, local).
+  Branch `ui-mips` goes on with passes that draw into a level. Shared Android buffers cannot hold levels.
+- iOS's textures in shared memory (`SMELT_SHARED_IMAGES=1`) look right and cost no frame rate (`shimg1`).
 - Branch `ui-turn`: iDroid's half of drawing into iOS's own image (diffs in `$PVRSP/hybrid/turn/`, never in iDroid's tree). Drawing there needs the user's yes.
 - Branch `own-gpu`: our own fragment programs in the UI path. They write colour 0 to tile word 0 and iOS's passes need word 2, so none may run before that bit is a proven compiler input.
 - Phone runs: the phone must be unlocked; iDroid's "update available" window is put off by `tools/ui.sh`. **iDroid must not be updated**: that replaces our library, and Smelt is written against this version.
