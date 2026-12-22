@@ -117,6 +117,10 @@ const FRAMES_VA: u64 = GUEST_TEX_BASE_VA + RING_LEN as u64 * RING_STEP;
 #[cfg(feature = "hybrid")]
 const FRAMES_MOST: usize = 8;
 
+/// All the GPU addresses the frames' textures may take, the ring's and the dma-bufs'.
+#[cfg(feature = "hybrid")]
+pub const PLACES: std::ops::Range<u64> = GUEST_TEX_BASE_VA..FRAMES_VA + FRAMES_MOST as u64 * RING_STEP;
+
 /// The dma-bufs' GPU addresses by number (`offload::LateDmaBuf::id`), the least recently used first.
 #[cfg(feature = "hybrid")]
 struct Frames(Vec<(u64, u64)>);
@@ -160,8 +164,9 @@ pub fn late_dmabufs(textures: &[(u64, Arc<HostRegion>)], changes: &[(u64, Vec<u3
         };
         let from = fill.late.wait(LATE_WAIT)?;
         let Some(d) = from.dmabuf else { return Ok(None) };
-        let len = (fill.row * fill.rows).next_multiple_of(4096);
-        let entry = frame_fits(fill, &from, &d, len).and_then(|()| {
+        // The whole dma-buf: the kernel maps no part of one (`MemContext::import_dmabuf`).
+        let len = d.size as usize;
+        let entry = frame_fits(fill, &from, &d).and_then(|()| {
             let va = FRAMES.lock().unwrap_or_else(|p| p.into_inner()).place(d.id);
             let e = smelt_cmd::texstate::guest_linear_image(va, len as u64, 0, (fill.row / 4) as u32, fill.rows as u32, fill.format, "rgba", fill.row as u32, 1)?;
             Ok((va, e))
@@ -184,16 +189,19 @@ pub fn late_dmabufs(textures: &[(u64, Arc<HostRegion>)], changes: &[(u64, Vec<u3
     Ok(Some((to, changes)))
 }
 
-/// Whether Smelt has the words to sample `from`'s picture in `d`, mapping `len` bytes.
+/// Whether Smelt has the words to sample `from`'s picture in `d`, mapped whole.
 #[cfg(feature = "hybrid")]
-fn frame_fits(fill: &LateFill, from: &reims_vgpu_vulkan::offload::LateBytes, d: &reims_vgpu_vulkan::offload::LateDmaBuf, len: usize) -> Result<(), String> {
+fn frame_fits(fill: &LateFill, from: &reims_vgpu_vulkan::offload::LateBytes, d: &reims_vgpu_vulkan::offload::LateDmaBuf) -> Result<(), String> {
     if from.bytes_per_row != fill.row {
         return Err(format!("a source with rows of {} bytes for {} of picture was never captured", from.bytes_per_row, fill.row));
     }
     if d.offset != 0 {
         return Err(format!("a picture {:#x} bytes into its memory", d.offset));
     }
-    if fill.row * fill.rows > from.len || len as u64 > d.size.min(RING_STEP) {
+    if d.size > RING_STEP || d.size % 4096 != 0 {
+        return Err(format!("memory of {:#x} bytes: whole pages, at most {RING_STEP:#x}", d.size));
+    }
+    if fill.row * fill.rows > from.len || from.len as u64 > d.size {
         return Err(format!("{} rows of {} do not lie in {} bytes of {:#x}", fill.rows, fill.row, from.len, d.size));
     }
     Ok(())
@@ -348,6 +356,17 @@ const PRESENT_VERTICES_VA: u64 = 0x80_0f00_0000;
 /// The buffer length the scratch draw binds at every index.
 const SCRATCH_LEN: u32 = 0x10_0000;
 
+/// The part of a job's snapshot that holds the pushed addresses (each - 0x80000000) of buffers its draw no longer reads.
+pub const UNREAD: &str = "unread";
+
+/// Whether the page `va` is of such a buffer.
+pub fn unread(snap: &Snapshot, va: u64) -> bool {
+    snap.parts.get(UNREAD).is_some_and(|w| w.as_chunks::<2>().0.iter().any(|a| {
+        let at = (a[0] as u64 | (a[1] as u64) << 32) + 0x8000_0000;
+        (at & !0xfff..at + crate::vcown::PUSHED_BYTES).contains(&va)
+    }))
+}
+
 /// Gives a placed displayPresent draw the guest's vertices. The pushed block (at the shared PDS program's first DMA source) is
 /// {buffer 0 address, buffer 1 address} (each - 0x80000000), +0x1c buffer 0's length, +0x3c buffer 1's, as iOS's own present
 /// pass has it beside the scratch draw's (shadow103: lengths 0x40 and 0x20 for its 4-vertex strip). The draw's indices are
@@ -388,6 +407,13 @@ pub fn bind_present_vertices(snap: &mut Snapshot, draws: &[IosDrawPlan]) -> Resu
     words[0x200..0x200 + t.len()].copy_from_slice(&t);
     snap.bufs.push(smelt_cmd::snap::Buf { va: PRESENT_VERTICES_VA, flags: 0x333, words });
     snap.bufs.sort_by_key(|b| b.va);
+    // The scratch draw's own vertices, which nothing names any more: they may lie under the target (`draw::job::lost`), as the
+    // first's did in shadow120, 122 and 124.
+    let mut unread = Vec::new();
+    for at in [push, push + 8] {
+        unread.extend([rd(snap, at)?, rd(snap, at + 4)?]);
+    }
+    snap.parts.insert(UNREAD, unread);
     let addr = |a: u64| { let x = a - 0x8000_0000; [x as u32, (x >> 32) as u32] };
     let (a0, a1) = (addr(PRESENT_VERTICES_VA), addr(PRESENT_VERTICES_VA + 0x800));
     for (at, x) in [(push, a0[0]), (push + 4, a0[1]), (push + 8, a1[0]), (push + 12, a1[1]), (push + 0x1c, 4 * p.len() as u32),
@@ -530,9 +556,9 @@ mod tests {
             let (to, changed) = late_dmabufs(&textures, &changes).unwrap().unwrap();
             let (va, r) = &to[0];
             assert!(*va >= FRAMES_VA && (va - FRAMES_VA) % RING_STEP == 0);
-            assert_eq!((r.dmabuf(), r.len(), r.late()), (Some(d), 0x52_e000, None));
+            assert_eq!((r.dmabuf(), r.len(), r.late()), (Some(d), 0x53_0000, None));
             assert_eq!((to[1].0, to[1].1.ptr()), (2, textures[1].1.ptr()));
-            let e = smelt_cmd::texstate::guest_linear_image(*va, 0x52_e000, 0, 780, 1740, smelt_cmd::texstate::Format::Bgra8, "rgba", 3120, 1).unwrap();
+            let e = smelt_cmd::texstate::guest_linear_image(*va, 0x53_0000, 0, 780, 1740, smelt_cmd::texstate::Format::Bgra8, "rgba", 3120, 1).unwrap();
             assert_eq!(changed, [(9, vec![1]), (ENTRY, e.to_vec())]);
             // The ring's place is not touched.
             assert_eq!(read(&textures[0].1, 4), [0xee; 4]);
@@ -547,11 +573,13 @@ mod tests {
         // Named refusals of what was never captured.
         let from = |pitch| LateBytes::new(bytes.as_ptr() as usize, bytes.len(), pitch, Arc::clone(&bytes) as _);
         let fill = LateFill { late: Late::default(), row, rows, entry: ENTRY, format: smelt_cmd::texstate::Format::Bgra8 };
-        let why = |pitch, d: LateDmaBuf| frame_fits(&fill, &from(pitch), &d, 0x52_e000);
+        let why = |pitch, d: LateDmaBuf| frame_fits(&fill, &from(pitch), &d);
         assert_eq!(why(row, d), Ok(()));
         assert!(why(3200, d).unwrap_err().contains("rows of 3200 bytes for 3120 of picture was never captured"));
         assert!(why(row, LateDmaBuf { offset: 64, ..d }).unwrap_err().contains("0x40 bytes into"));
         assert!(why(row, LateDmaBuf { size: 0x52_d000, ..d }).unwrap_err().contains("do not lie in"));
+        assert!(why(row, LateDmaBuf { size: 0x52_e800, ..d }).unwrap_err().contains("whole pages"));
+        assert!(why(row, LateDmaBuf { size: RING_STEP + 0x1000, ..d }).unwrap_err().contains("at most"));
         // One of them ends it, and the copy takes that frame.
         let textures = ring(&of(row, Some(LateDmaBuf { offset: 64, ..d })));
         assert!(late_dmabufs(&textures, &[]).unwrap().is_none() && !on());
