@@ -2,7 +2,8 @@
 //! (`multi::build`) and compared word for word. Recordings: $PVRSP/hybrid/shadow1/kick/shadow101..104/smelt-grab (never in git);
 //! skipped without them. `cargo test --test multi_grabs -- --nocapture` prints the score.
 
-use smelt_cmd::multi::{self, Part, Place};
+use smelt_cmd::draws::Rect;
+use smelt_cmd::multi::{self, Part, Place, Viewport};
 use smelt_cmd::snap::Snapshot;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -69,6 +70,8 @@ struct Score {
     draws: usize,
     most: usize,
     pipes: usize,
+    /// Draws by viewport form, and whether their vertex program has the position alone.
+    viewports: BTreeMap<(&'static str, bool), usize>,
     /// Draws whose pipeline came from an earlier draw of the pass: their pipeline words are predicted, not copied.
     repeats: usize,
     /// (part) -> equal by origin (rule, pipeline, draw), different, unwritten by the rules
@@ -88,6 +91,7 @@ impl Score {
             sum.iter_mut().zip(n).for_each(|(a, b)| *a += b);
         }
         println!("  {:<14}{:>10}{:>10}{:>10}{:>8}{:>10}", "all", sum[0], sum[1], sum[2], sum[3], sum[4]);
+        println!("  viewports (form, position only): {:?}", self.viewports);
         for (f, v) in &self.values {
             println!("  {f}: {} values, {:?}", v.len(), v.iter().take(24).collect::<Vec<_>>());
         }
@@ -143,6 +147,19 @@ fn compare(sc: &mut Score, s: &Snapshot, name: &str, rec: &multi::Recorded) -> R
     sc.draws += rec.pass.draws.len();
     sc.most = sc.most.max(rec.pass.draws.len());
     sc.pipes = sc.pipes.max(rec.pass.pipes.len());
+    for d in &rec.pass.draws {
+        let r = d.viewport.rect.map(|x| [x & 0xffff, x >> 16]);
+        let v = |x: Viewport| x == d.viewport;
+        let form = if v(Viewport::flipped(r[0][1], r[1][1] / 2)) {
+            "flipped"
+        } else if v(Viewport::of(Rect { x: r[0][0], y: r[1][0], w: r[0][1] - r[0][0], h: r[1][1] - r[1][0] })) {
+            "upright"
+        } else {
+            "neither"
+        };
+        let st = rec.pass.pipes[d.pipe].state;
+        *sc.viewports.entry((form, st.outputs >> 24 == 4)).or_default() += 1;
+    }
     let mut bad = 0;
     for w in b.blocks.iter().filter(|x| matches!(x.part, Part::StreamVertex) && x.draw > 0) {
         sc.repeats += rec.pass.draws[..w.draw].iter().any(|d| d.pipe == rec.pass.draws[w.draw].pipe) as usize;

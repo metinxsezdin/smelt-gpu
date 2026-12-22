@@ -388,9 +388,9 @@ pipeline are predicted.
 
 | Set | Streams | Whole | Draws | Words by rule | Pipeline | Caller's | Different | Padding |
 |---|---|---|---|---|---|---|---|---|
-| shadow101, 102 | 338 | 337 | 1142 | 57,769 | 51,132 | 87,244 | 20 | 12,169 |
-| shadow103, 104 | 490 | 489 | 2418 | 116,478 | 105,712 | 182,746 | 19 | 24,569 |
-| cap*, vcomp* (captri) | 855 | 855 | 2154 | 91,560 | 33,855 | 157,850 | 0 | 24,581 |
+| shadow101, 102 | 338 | 337 | 1142 | 57,431 | 51,132 | 87,582 | 20 | 12,169 |
+| shadow103, 104 | 490 | 489 | 2418 | 115,988 | 105,712 | 183,236 | 19 | 24,569 |
+| cap*, vcomp* (captri) | 855 | 855 | 2154 | 90,705 | 33,855 | 158,705 | 0 | 24,581 |
 
 "Caller's" words prove little (they are read and written back; most are push blocks). "Rule" words are the test: addresses, sizes, headers, records, tiles, term. Padding = words the driver never writes; the memory holds old
 data there. The rules came from the iOS grabs (both sets were looked at); the captri sets were scored afterwards and gave one more rule, the sample mask. Relocated: each pass is also built at another place; at equal
@@ -399,6 +399,9 @@ offsets mod 2 KiB only address words change, each by its own shift; at others it
 **The 39 different words, one cause:** two passes (shadow102/5 0xeb00003000, shadow104/2 0xeb00223000) start with a draw whose fragment PDS data offset is the last block of the pass just before it in the
 same buffer (0xda00023180, 0xda00255180). The driver
 writes no new block, so the shared block sits 0x30 lower. Ours writes the block; both name the same data.
+
+**Not compared at all:** the pass's own words after the count word (clear, end of tile), the render / background / end-of-tile PDS data, and the TA and 3D commands. The TA record's
+words 0 and 2 are checked apart: 13 live kicks (`platform/src/manydraws.rs`). Term word 1 is read from the stream and counted as the caller's.
 
 **Not scored:** 190 streams whose memory was reused (state header or PDS data is not one; for 100 of them another stream now owns the memory; 7 name a 0xed entry that is empty in the grab), 130 that hold only the driver's internal
 full-target draw (vertex word 1 0x0402fe00), 13 starts that are no stream or the rest of an older one. captri: 41 without a shared program, 4 with an internal draw in the middle.
@@ -413,6 +416,8 @@ Rules beyond sections 2, 8 and 9:
 - **Topology**: {0x00200080, 0x06000000, .., 0x00fc0020} triangles, {0x0028.., 0x00f80020} strip, {0xffa80080, 0x060000ff, .., 0x00f80020} strip with 16-bit restart, {0x0008.., 0x01000020} lines. Bits 19-21 = 4, 5, 1 fit Rogue's primitive codes.
 - **Draw record word 1** = instances (9 values in iOS, up to 45).
 - **Term chunk word** = the chunk's stream heap offset / 8 (0x400 was 0xeb00002000's).
+- The same word is what HANDOVER section 10 read as "word 0 from bit 14 up counts the process's render targets" at state block + 0x90: it is the kick's own stream offset / 8 (0x14400 = 0xa2000 / 8),
+  and the word after it the stream's length / 8.
 - **Word after the first draw's viewport rectangle** = the sample mask, 1, 3, 0xf, 0xff (capmsaa1; one iOS pass has 3).
 - Vertex block word 1 follows the outputs: 0x04027e00 up to 12, 0x04026e00 with 16, 0x04025e00 with 20 (cap5, one iOS pass). It is the pipeline's.
 - ISPA is the pipeline's within a pass, but one program pair has 0x020c0f00 in one pass and 0x022e0f00 in another: compile with the pass's attachments.

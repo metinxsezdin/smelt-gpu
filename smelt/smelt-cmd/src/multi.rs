@@ -136,8 +136,9 @@ impl Viewport {
     pub fn of(r: Rect) -> Viewport {
         Viewport { item: viewport_item(r), rect: rect_words(r) }
     }
-    /// Upside down, as every pass of iOS's Vulkan driver draws: y scale negative, and the rectangle ends at
-    /// y + 2 h (all recorded iOS passes at y = 0; another y is refused by [`build`]'s caller having no form for it).
+    /// Upside down, as iOS's Metal passes come through Vulkan: y scale negative, and the rectangle ends at 2 h. `w`, `h`: the viewport's
+    /// size, which is not always the target's. Only an origin of 0, 0 was recorded: the caller refuses others. The recorded passes that are
+    /// not flipped ([`Viewport::of`]) are one helper family without varyings (`tests/multi_grabs.rs` counts both).
     pub fn flipped(w: u32, h: u32) -> Viewport {
         let mut item = viewport_item(Rect { x: 0, y: 0, w, h });
         item[3] ^= 1 << 31;
@@ -149,7 +150,7 @@ impl Viewport {
 pub struct Pass {
     pub pipes: Vec<Pipeline>,
     pub draws: Vec<Draw>,
-    /// The render target's size.
+    /// The size the term block names in 32-pixel tiles: the render target's, in every capture that tells it apart from the scissor.
     pub width: u32,
     pub height: u32,
     /// Samples per pixel: 1, 2, 4 or 8. The word after the first draw's viewport rectangle has one bit each.
@@ -524,6 +525,7 @@ pub fn build(p: &Pass, at: &Place) -> Result<Built, String> {
     let chunks = s.len() / 512 + 1;
     let count = (2 * chunks + 6 + 2 * (chunks % 2)).max(10);
     let mut w = rule(&[0x0200_0000, term_extent(p.width, p.height), 0]);
+    w[1] = Some((term_extent(p.width, p.height), Draw));
     w.push(None);
     for i in 0..chunks {
         let from = 512 * i;

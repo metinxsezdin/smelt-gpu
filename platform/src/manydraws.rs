@@ -44,6 +44,15 @@ pub struct Programs {
     pub blocks: Vec<(u64, Vec<u32>)>,
 }
 
+/// One compile, ready for `multi::build`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compiled {
+    pub pipeline: multi::Pipeline,
+    /// The scratch draw's push block (64 words): `pushbind::write` keeps some of its words (the zero range's address, the shader's own
+    /// samplers, a colour read in place). Empty if no program reads one.
+    pub push: Vec<u32>,
+}
+
 impl Programs {
     pub fn new(arena: Arena) -> Programs {
         Programs { arena, done: HashMap::new(), blocks: Vec::new() }
@@ -64,12 +73,12 @@ impl Programs {
 
     /// Places `f`'s programs (those not yet there) and gives its pipeline, naming them where they are now.
     /// On an error nothing is kept of `f`.
-    pub fn add(&mut self, f: &VendorFound) -> Result<multi::Pipeline, String> {
+    pub fn add(&mut self, f: &VendorFound) -> Result<Compiled, String> {
         let saved = self.clone();
         self.add_all(f).inspect_err(|_| *self = saved)
     }
 
-    fn add_all(&mut self, f: &VendorFound) -> Result<multi::Pipeline, String> {
+    fn add_all(&mut self, f: &VendorFound) -> Result<Compiled, String> {
         // The program blocks, as the words that name them say.
         let mut starts: Vec<(u64, u64)> = f.links.iter().filter(|l| l.end > l.start).map(|l| (l.start, l.end)).collect();
         starts.sort();
@@ -153,10 +162,11 @@ impl Programs {
         if r.at.consts != st & !0xfff {
             return Err(format!("refused: push block at {:#x}, the compile's constants start at {:#x}", r.at.consts, st & !0xfff));
         }
-        match r.pass.pipes.len() {
-            1 => Ok(r.pass.pipes.into_iter().next().unwrap()),
-            n => Err(format!("refused: {n} pipelines in one compile")),
+        let (mut pipes, mut draws) = (r.pass.pipes, r.pass.draws);
+        if pipes.len() != 1 || draws.len() != 1 {
+            return Err(format!("refused: {} draws in one compile", draws.len()));
         }
+        Ok(Compiled { pipeline: pipes.remove(0), push: draws.remove(0).push.unwrap_or_default() })
     }
 }
 
@@ -228,7 +238,11 @@ pub fn writes(b: &multi::Built) -> Vec<(u64, Vec<u32>)> {
     v
 }
 
-/// The TA +0x18 state record's words 0 and 2 for this pass (`draws::layout_prog_opt`): the first chunk pair and the count word less 2.
+/// The TA +0x18 state record's words 0 and 2 for this pass: the first chunk pair >> 3 and the count word less 2 (DRAWS-NOTES rules 4 and 14:
+/// cap17 and cap24 up to 300 draws in `smelt-cmd/tests/draws17.rs`, `draws24.rs`; the kicks of the live grabs in the test below).
+///
+/// The first chunk pair is the stream's own {offset / 8, length / 8}: `vcown::place` step 6, which writes the base's words over it, must
+/// not run on a pass of ours. A one-draw length there would cut the stream.
 pub fn state_record(b: &multi::Built) -> [u32; 2] {
     [((b.term + 0x10 - GEN) >> 3) as u32, (b.term + 4 * (b.count_word as u64 - 2)) as u32]
 }
@@ -302,13 +316,19 @@ mod tests {
                 Err(e) => { println!("{n}: find: {e}"); continue }
             };
             let mut pr = Programs::new(ARENA);
-            let p = match pr.add(&f) {
-                Ok(p) => p,
+            let c = match pr.add(&f) {
+                Ok(c) => c,
                 Err(e) => { println!("{n}: {e}"); continue }
             };
             read += 1;
+            // The kick's own TA record names this stream's term block.
+            let r = multi::read(&|a, k| if a >= STREAM && a < STREAM + 136 { f.vdm.get(((a - STREAM) / 4) as usize..).and_then(|w| w.get(..k)).map(|w| w.to_vec()) } else { rd(&s, a, k) }, STREAM).unwrap();
+            let b = multi::build(&r.pass, &r.at).unwrap();
+            assert_eq!([f.ta_record[0], f.ta_record[2]], state_record(&b), "{n}");
+            assert_eq!(c.push, r.pass.draws[0].push.clone().unwrap(), "{n}");
+            let p = c.pipeline.clone();
             let (blocks, end) = (pr.blocks.clone(), pr.arena);
-            assert_eq!(pr.add(&f).as_ref(), Ok(&p), "{n}: the same pipeline twice");
+            assert_eq!(pr.add(&f).as_ref(), Ok(&c), "{n}: the same pipeline twice");
             assert_eq!((&pr.blocks, pr.arena), (&blocks, end), "{n}: placed twice");
             let ours = |a: u64, k: usize| -> Option<Vec<u32>> {
                 let (b, w) = blocks.iter().find(|(b, w)| *b <= a && a < b + 4 * w.len() as u64)?;
@@ -363,7 +383,7 @@ mod tests {
         for d in grabs() {
             if let Ok(f) = vcown::find(&Snapshot::load_tri(&d).unwrap()) {
                 let mut one = Programs::new(ARENA);
-                let Ok(p) = one.add(&f) else { continue };
+                let Ok(Compiled { pipeline: p, .. }) = one.add(&f) else { continue };
                 if fs.iter().all(|(_, q): &(VendorFound, Pipeline)| q.vertex_data.len() != p.vertex_data.len()) {
                     fs.push((f, p));
                 }
@@ -373,7 +393,7 @@ mod tests {
             return println!("SKIP: no two recorded compiles");
         }
         let mut pr = Programs::new(ARENA);
-        let pipes: Vec<Pipeline> = fs.iter().map(|(f, _)| pr.add(f).unwrap()).collect();
+        let pipes: Vec<Pipeline> = fs.iter().map(|(f, _)| pr.add(f).unwrap().pipeline).collect();
         for (i, (a, w)) in pr.blocks.iter().enumerate() {
             assert!(pr.blocks[..i].iter().all(|(b, v)| a + 4 * w.len() as u64 <= *b || b + 4 * v.len() as u64 <= *a), "blocks overlap");
         }
@@ -409,7 +429,6 @@ mod tests {
         let reached = vcown::draw_ranges(&n).unwrap();
         let usc: Vec<_> = reached.iter().filter(|r| r.start >> 32 == 0xe0).collect();
         assert!(usc.len() >= 3 && usc.iter().all(|r| pr.blocks.iter().any(|(a, w)| *a == r.start && a + 4 * w.len() as u64 == r.end)), "{usc:x?}");
-        assert_eq!(state_record(&b), [((b.term + 0x10 - GEN) >> 3) as u32, b.term as u32 + 0x20]);
         for (change, why) in [(0, "no such pipeline"), (1, "nothing to draw"), (2, "empty scissor"), (3, "viewport and pipeline"), (4, "vertex buffers")] {
             let mut q = p.clone();
             let d = &mut q.draws[1];
