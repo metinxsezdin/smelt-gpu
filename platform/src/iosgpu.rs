@@ -539,6 +539,12 @@ mod gpu {
                     px => { other.get_or_insert((i, px)); }
                 }
             }
+            if let Some(dir) = std::env::var_os("SMELT_KICK_DUMP").filter(|d| !d.is_empty()) {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let d = std::path::Path::new(&dir).join(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string());
+                let _ = std::fs::create_dir_all(&d);
+                let _ = std::fs::write(d.join(format!("picture-{w}x{h}.raw")), &data);
+            }
             eprintln!("smelt-hybrid: replay-kick: picture {w}x{h} pixels={} unwritten={unwritten} zero={zero} first_other={other:02x?}", data.len() / 4);
             Ok(Pixels { width: w, height: h, bytes_per_row: row, data })
         }
@@ -688,6 +694,7 @@ mod gpu {
             };
             let textures = crate::guest_tex::bind_draw_textures(&mut snap, &job.draws, tex_state_vas);
             // A draw that samples must have the guest's texture: the scratch one's memory is not mapped in our job.
+            crate::guest_tex::bind_present_vertices(&mut snap, &job.draws).map_err(Step::Refuse)?;
             let need = job.draws.iter().zip(tex_state_vas).filter(|(d, _)| !d.fragment_textures.is_empty()).count();
             if textures.len() < need {
                 return Err(Step::Refuse(format!("{} of {need} sampling draws have the guest's texture bound", textures.len())));
@@ -933,7 +940,7 @@ mod tests {
         let d = crate::pvrexec::IosDrawPlan { vertex: f.clone(), fragment: f, blend: true, primitive: 3, index, vertices: (0, 0),
             layout: VertexLayout { layouts: vec![], attributes: vec![] }, vertex_buffers: vec![], fragment_buffers: vec![],
             fragment_textures: vec![], fragment_samplers: vec![], viewport: [0.0; 6], scissor: [0; 4],
-            vertex_program: String::new(), fragment_program: String::new(), fragment_tex0_bytes: None };
+            vertex_program: String::new(), fragment_program: String::new(), fragment_tex0_bytes: None, vertex_data: vec![] };
         IosJob { draws: vec![d], ..job() }
     }
 
@@ -1056,5 +1063,32 @@ mod tests {
         let b = Snapshot::load_tri(&d).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!((a.parts, a.bufs), (b.parts, b.bufs));
+    }
+
+    /// shadow103's displayPresent grab placed over pm4 with a guest strip's vertices: the pushed block names our copy, laid
+    /// out as the strip's triangles, and a block that is not the scratch draw's is refused.
+    #[test]
+    fn present_vertices_replace_the_scratch_draws() {
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let sp = std::path::PathBuf::from(sp);
+        let g = sp.join("hybrid/shadow1/kick/shadow103/smelt-grab/1-displayPresentVertex-displayPresentFragment-0");
+        if !g.join("tri_va.bin").exists() { return println!("SKIP: no shadow103") }
+        let base = IosBase::load_pm4(&sp.join("ios3pm/pm4")).unwrap();
+        let f = crate::vcown::find(&Snapshot::load_tri(&g).unwrap()).unwrap();
+        let mut s = crate::vcown::place(&base.snap, base.ispa_slots[0], base.places.bg_data, &f).unwrap().snap;
+        let mut d = job1().draws.remove(0);
+        d.vertex.function = crate::guest_tex::PRESENT_VERTEX.into();
+        d.index.values = vec![0, 1, 2, 2, 1, 3];
+        let b = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        d.vertex_data = vec![(0, b(&(0..16).map(|x| x as f32).collect::<Vec<_>>())), (1, b(&(0..8).map(|x| x as f32).collect::<Vec<_>>()))];
+        crate::guest_tex::bind_present_vertices(&mut s, std::slice::from_ref(&d)).unwrap();
+        let sb = f.state_block & !0xfff;
+        let w = |a: u64, n| word(&s, a, n).unwrap();
+        assert_eq!(w(sb, 4), [0x8f00_0000, 0x7f, 0x8f00_0800, 0x7f]);
+        assert_eq!((w(sb + 0x1c, 1)[0], w(sb + 0x3c, 1)[0], w(f.state_block + 0x60, 2)), (96, 48, vec![6, 1]));
+        let fl = |a, n| w(a, n).into_iter().map(f32::from_bits).collect::<Vec<_>>();
+        assert_eq!(fl(0x80_0f00_0000 + 16 * 5, 4), [12.0, 13.0, 14.0, 15.0]); // the last index, 3
+        assert_eq!(fl(0x80_0f00_0800 + 8 * 3, 2), [4.0, 5.0]); // the fourth, 2
+        assert!(crate::guest_tex::bind_present_vertices(&mut s, &[d]).unwrap_err().contains("not the scratch draw's"));
     }
 }

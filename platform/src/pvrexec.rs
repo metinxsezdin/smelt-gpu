@@ -992,6 +992,8 @@ pub struct IosDrawPlan {
     pub fragment_textures: Vec<(u64, u64, u64, u64)>,
     /// Optional CPU bytes for slot-0 fragment texture (populated only when requested, e.g. displayPresent).
     pub fragment_tex0_bytes: Option<Vec<u8>>,
+    /// The bound vertex buffers' bytes (slot, from the bound offset on), for displayPresent only (`guest_tex`).
+    pub vertex_data: Vec<(u64, Vec<u8>)>,
     pub fragment_samplers: Vec<(u64, [u64; 3])>,
     pub viewport: [f64; 6],
     pub scissor: [u64; 4],
@@ -1210,6 +1212,11 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
             fragment_buffers: fbs,
             fragment_textures: texs,
             fragment_tex0_bytes: tex0_bytes,
+            vertex_data: if d.vertex_fn.function == crate::guest_tex::PRESENT_VERTEX {
+                d.vertex_buffers.iter().map(|(k, b, _, _)| (*k, b.clone())).collect()
+            } else {
+                Vec::new()
+            },
             fragment_samplers: smps,
             viewport,
             scissor,

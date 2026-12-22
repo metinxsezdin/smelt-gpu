@@ -106,3 +106,63 @@ pub fn bind_draw_textures(
     }
     textures
 }
+
+/// reims-vgpu's present shader (gpu/shaders.metal): `positions[vid]` (float4, buffer 0) and `tex_coords[vid]` (float2,
+/// buffer 1).
+pub const PRESENT_VERTEX: &str = "displayPresentVertex";
+/// Where our copy of the present draw's vertices goes: above the guest textures, below nothing pm4 or the vendor maps.
+const PRESENT_VERTICES_VA: u64 = 0x80_0f00_0000;
+/// The buffer length the scratch draw binds at every index.
+const SCRATCH_LEN: u32 = 0x10_0000;
+
+/// Gives a placed displayPresent draw the guest's vertices. The pushed block (at the shared PDS program's first DMA source) is
+/// {buffer 0 address, buffer 1 address} (each - 0x80000000), +0x1c buffer 0's length, +0x3c buffer 1's, as iOS's own present
+/// pass has it beside the scratch draw's (shadow103: lengths 0x40 and 0x20 for its 4-vertex strip). The draw's indices are
+/// written out as a plain list, so the {count, instances} record becomes {indices, 1}. Other draws are left alone.
+pub fn bind_present_vertices(snap: &mut Snapshot, draws: &[IosDrawPlan]) -> Result<(), String> {
+    let [d] = draws else { return Ok(()) };
+    if d.vertex.function != PRESENT_VERTEX {
+        return Ok(());
+    }
+    let data = |slot: u64| d.vertex_data.iter().find(|v| v.0 == slot).map(|v| &v.1[..])
+        .ok_or_else(|| format!("present vertices: buffer {slot} not bound"));
+    let (pos, tex) = (data(0)?, data(1)?);
+    let gather = |b: &[u8], size: usize| -> Result<Vec<u32>, String> {
+        let mut o = Vec::new();
+        for &i in &d.index.values {
+            let e = b.get(i as usize * size..(i as usize + 1) * size).ok_or_else(|| format!("present vertices: vertex {i} past the buffer ({} bytes)", b.len()))?;
+            o.extend(e.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)));
+        }
+        Ok(o)
+    };
+    let (p, t) = (gather(pos, 16)?, gather(tex, 8)?);
+    if p.len() > 0x200 {
+        return Err(format!("present vertices: {} indices", d.index.values.len()));
+    }
+    let rd = |s: &Snapshot, a: u64| s.find(a, 1).map(|(i, at)| s.bufs[i].words[at]).ok_or_else(|| format!("present vertices: {a:#x} not in the job"));
+    const STREAM: u64 = 0xeb_0000_2000;
+    let shared = 0xda_0000_0000 + rd(snap, STREAM + 4 * 4)? as u64;
+    let push = rd(snap, shared)? as u64 | ((rd(snap, shared + 4)? & 0xff) as u64) << 32;
+    let count = 0x80_0000_0000 + ((rd(snap, STREAM + 4 * 30)? as u64) << 2);
+    if [rd(snap, push + 0x1c)?, rd(snap, push + 0x3c)?] != [SCRATCH_LEN; 2] || rd(snap, count + 4)? != 1 {
+        return Err("present vertices: the pushed block is not the scratch draw's".into());
+    }
+    if snap.bufs.iter().any(|b| b.va < PRESENT_VERTICES_VA + 0x1000 && PRESENT_VERTICES_VA < b.va + 4 * b.words.len() as u64) {
+        return Err(format!("present vertices: {PRESENT_VERTICES_VA:#x} is taken"));
+    }
+    let mut words = vec![0u32; 0x400];
+    words[..p.len()].copy_from_slice(&p);
+    words[0x200..0x200 + t.len()].copy_from_slice(&t);
+    snap.bufs.push(smelt_cmd::snap::Buf { va: PRESENT_VERTICES_VA, flags: 0x333, words });
+    snap.bufs.sort_by_key(|b| b.va);
+    let addr = |a: u64| { let x = a - 0x8000_0000; [x as u32, (x >> 32) as u32] };
+    let (a0, a1) = (addr(PRESENT_VERTICES_VA), addr(PRESENT_VERTICES_VA + 0x800));
+    for (at, x) in [(push, a0[0]), (push + 4, a0[1]), (push + 8, a1[0]), (push + 12, a1[1]), (push + 0x1c, 4 * p.len() as u32),
+        (push + 0x3c, 4 * t.len() as u32), (count, d.index.values.len() as u32)] {
+        let (i, k) = snap.find(at, 1).ok_or_else(|| format!("present vertices: {at:#x} not in the job"))?;
+        snap.bufs[i].words[k] = x;
+    }
+    let f = |w: &[u32]| w.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>();
+    eprintln!("smelt-hybrid: present vertices: indices {:?} positions {:?} tex {:?}", d.index.values, f(&p), f(&t));
+    Ok(())
+}

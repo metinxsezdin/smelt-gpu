@@ -1,4 +1,4 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `11b7aae`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22; newest: section 10, first frame with `bad=0`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
@@ -340,20 +340,28 @@ Learned from the live grabs (`$PVRSP/hybrid/shadow1/kick/shadow101..104/smelt-gr
 - 0xed word 0 bit 31 = bit 7 of the fragment PDS code address (word 1 is address >> 8).
 - State block +0x90 word 0 from bit 14 up counts the process's render targets: the pass's, so the base's words are written there.
 - y-flipped viewports: scale y negative at +0x2c, the second VDM rectangle ends at 2 H. iOS's tile word 0x600036 equals ours.
-- Image entry of a pushed handle {index, ....0d24}: 0xf040210000 + 0x20 * index. The sampler index follows.
+- Textures and samplers: metal2vulkan's `docs/RESOURCE-ID.md` describes the pushed {index, word} and the arrays. In GPU memory: sampled image i at
+  0xf040010000 + 0x20 i, sampler i at 0xf040810000 + 0x10 i (checked on 10 of 10 scratch draws). Read that document before decoding pushed data.
 
-**State:** `shadow105` was the first kick with the right draw (displayPresent, own programs, guest texture bound): no hang, but `unwritten` = all pixels.
-Compared off the phone with pm4, the pass is pm4's except the two descriptor words `ios_pass` writes (0x1d684, 0x1d784). The draw is pushed pointers to
-0x8000573000 and 0x8002386000, which were **not mapped** in our job (they lie in buffers past the grab's 64 MiB budget). Likely cause (not proven): the GPU
-drops the render on the unmapped read. The grab now reads 64 KiB at each pushed pointer (`IoctlLog::read_at`) and `find` maps them; unreadable ones become
-zeros, which is what the scratch draw binds. Not run on the phone yet.
+### FIRST MATCHING FRAME: `shadow108` (2026-12-22 04:21), `shadow-compare bad=0`
 
-Next: one boot with three submits, `SMELT_KICK_PLAN=full,skip,base` (`base` = pm4 alone, the control: if it leaves pixels unwritten too, the fault is in
-the target or the readback, not the draw). Script: `sh $PVRSP/hybrid/shadow1/tools/go.sh shadow106` with `PVRSP` and `ANDROID_SERIAL` exported; it takes the
-lock, installs, runs, pulls the jobs to `shadow1/kick/shadow106`, stops the app and restores the args. Charge the phone first (3 % at the last run).
-Then: the target is built as BGRA8 while c0 is fmt70 (RGBA8), so red and blue may be swapped; the pushed uniforms are
-still the scratch draw's zeros; draws with two image handles (`fixed_frag`, glass) are refused; multi-draw passes too. Unproven leads: a c0-alone CLEAR goes
-through `passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
+Smelt's own submit of iOS's `displayPresent` pass (780x1740) equals the Vulkan picture in all 1,357,200 pixels, 3 of 3 frames, no hang
+(d3 804-1188 us after the kick starts). The frame is the boot logo: 225 colours, all grey. What it took after the right draw was found:
+- `shadow105`: the pushed buffers (0x8000573000, 0x8002386000) were not mapped; the GPU drops the whole render on an unmapped read.
+- `shadow106`: mapped, and every pixel is written (the clear colour, because the scratch draw's vertices are zeros). pm4 alone as control also writes.
+- `shadow107`: the guest's vertices bound (`guest_tex::bind_present_vertices`), but the image and sampler elements were at the wrong addresses.
+- `shadow108`: right addresses, `bad=0`.
+
+**What it does not show yet:**
+- Red/blue order: every colour in the frame is grey. The target is built as BGRA8 while c0 is fmt70 (RGBA8). Needs a coloured frame.
+- Any other pass. `bind_present_vertices` knows displayPresent's two buffers only; other shaders need the general push layout
+  (`PipelineInterface::push` in metal2vulkan), and draws with two images, several draws, depth, MSAA and LOAD are still refused.
+- The shaders are still the vendor's compiles, taken from the scratch draw. Shadow mode only: the screen still shows Vulkan's picture.
+
+Next: (1) the same comparison on a coloured frame (home screen; the submits must wait until then, and `MAX_TEXTURE_READS` must last); (2) with `bad=0` there,
+`SMELT_HYBRID=replace` for this pass (needs the user's yes); (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run.
+Script: `sh $PVRSP/hybrid/shadow1/tools/go.sh <name>` (USB serial 56111FDCH00BS1 is faster than Wi-Fi). Unproven leads: a c0-alone CLEAR goes through
+`passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
 
 ### Direction (the user, 2026-12-22)
 

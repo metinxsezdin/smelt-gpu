@@ -480,14 +480,15 @@ pub fn pushed_pointers(v: &Snapshot) -> Result<Vec<u64>, String> {
     Ok(out)
 }
 
-/// The live scratch draw's sampled texture. The pushed words before the state block hold an image handle
-/// {index, ....0d24} and then the sampler's index; the image entry is 0xf040210000 + 0x20 * index (iOS's own displayPresent
-/// passes, shadow103: indices 0xffe0 and 0xffe1 give its two 780x1740 images). The entry's words are written by
-/// `guest_tex`. Returns its address and the pages to map: the entry's, and the sampler's in each of the three sampler
-/// arrays (which one the shader reads is not known; the scratch sampler's entry is the default one in all).
+/// The live scratch draw's sampled texture. metal2vulkan (docs/RESOURCE-ID.md) pushes a texture as {index, word} and a
+/// constexpr sampler as its index, into the arrays of set 1: binding 0 the sampled images, 2-4 the samplers (8000 each). In
+/// GPU memory element i is 0x20 bytes at 0xf040010000 + 0x20 i (the scratch textures' own 16x16 entries: 10 of 10, shadow103
+/// and 104) and 0x10 bytes at 0xf040810000 / 830000 / 850000 + 0x10 i. (0xf040210000, taken before, holds binding 0's last
+/// 65536 elements, which only attachment reads use.) The word is found as the ....0d24 after an index, and the entry must be a
+/// 16x16 image. `guest_tex` writes the guest's over it. Returns its address and the pages to map: the entry's and the sampler's.
 /// No handle: None. More than one: refused (one measured).
 fn scratch_texture(v: &Snapshot, f: &VendorFound) -> Result<Option<(u64, Vec<Buf>)>, String> {
-    const IMAGES: u64 = 0xf0_4021_0000;
+    const IMAGES: u64 = 0xf0_4001_0000;
     const SAMPLERS: [u64; 3] = [0xf0_4081_0000, 0xf0_4083_0000, 0xf0_4085_0000];
     let sb = f.state_block & !0xfff;
     let w = rd(v, sb, ((f.state_block - sb) / 4) as usize)?;
@@ -496,11 +497,16 @@ fn scratch_texture(v: &Snapshot, f: &VendorFound) -> Result<Option<(u64, Vec<Buf
         return if hits.is_empty() { Ok(None) } else { Err(format!("vendor: {} image handles in one draw (one measured)", hits.len())) };
     };
     let (img, smp) = (IMAGES + 0x20 * w[i] as u64, w[i + 2]);
-    if smp >= 0x1000 {
+    if smp >= 8000 {
         return Err(format!("vendor: sampler index {smp:#x} after the image handle"));
     }
+    let e = rd(v, img, 4)?;
+    let (tw, th) = ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1);
+    if (tw, th) != (16, 16) || e[3] & 0xff != 0x80 {
+        return Err(format!("vendor: image element {:#x} is {tw}x{th} {e:08x?}, not the 16x16 scratch texture", w[i]));
+    }
     let mut pages = Vec::new();
-    for va in std::iter::once(img).chain(SAMPLERS.iter().map(|a| a + 0x20 * smp as u64)) {
+    for va in std::iter::once(img).chain(SAMPLERS.iter().map(|a| a + 0x10 * smp as u64)) {
         let pg = va & !0xfff;
         pages.push(Buf { va: pg, flags: buf_at(v, pg).map_or(0x333, |b| b.flags), words: rd(v, pg, 0x400)? });
     }
@@ -1454,7 +1460,8 @@ mod tests {
             assert!(r.is_ok() || !n.contains("displayPresent"), "{n}");
             if n.contains("displayPresent") {
                 let (f, pl) = r.unwrap();
-                assert_eq!(f.tex_state_va, Some(0xf0_4021_0000 + 0x20 * 0xffde));
+                assert_eq!(f.tex_state_va, Some(0xf0_4001_0000 + 0x20 * 0xffde));
+                assert_eq!(rd(&pl.snap, 0xf0_4081_0000 + 0x10 * 0xf99, 2), Ok(vec![0x8000_0fff, 0x0012_4500]), "the shader's linear sampler");
                 let ptrs = pushed_pointers(&Snapshot::load_tri(&d).unwrap()).unwrap();
                 assert_eq!(ptrs, [0x80_0057_3000, 0x80_0238_6000]);
                 assert!(ptrs.iter().all(|&a| (a..a + PUSHED_BYTES).step_by(0x1000).all(|p| rd(&pl.snap, p, 0x400).is_ok())), "a pushed pointer is not mapped");
