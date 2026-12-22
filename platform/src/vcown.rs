@@ -456,6 +456,30 @@ fn stream_of(v: &Snapshot) -> Result<u64, String> {
     }
 }
 
+/// Bytes of each pushed pointer's buffer that are read and mapped (from its page on).
+pub const PUSHED_BYTES: u64 = 0x1_0000;
+
+/// The buffer addresses the kick's draw is pushed: the 64-bit words between the state buffer's start and the state block that
+/// are 0x7f'8....... (address - 0x80000000, `find_at_stream`'s device-address rule) or a 0x80 address.
+pub fn pushed_pointers(v: &Snapshot) -> Result<Vec<u64>, String> {
+    let Some(rec) = ta_record_va(v) else { return Ok(Vec::new()) };
+    let stb = GEN + ((rd(v, rec, 1)?[0] as u64) << 3) - 0x90;
+    let sb = stb & !0xfff;
+    let w = rd(v, sb, ((stb - sb) / 4) as usize)?;
+    let mut out = Vec::new();
+    for p in w.windows(2) {
+        let a = match p[1] {
+            0x7f if p[0] >> 31 == 1 => ((p[1] as u64) << 32 | p[0] as u64) + 0x8000_0000,
+            0x80 if p[0] != 0 => (p[1] as u64) << 32 | p[0] as u64,
+            _ => continue,
+        };
+        if !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
 /// The live scratch draw's sampled texture. The pushed words before the state block hold an image handle
 /// {index, ....0d24} and then the sampler's index; the image entry is 0xf040210000 + 0x20 * index (iOS's own displayPresent
 /// passes, shadow103: indices 0xffe0 and 0xffe1 give its two 780x1740 images). The entry's words are written by
@@ -502,6 +526,19 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         for page in pages {
             if !f.pages.iter().any(|p| p.va == page.va) {
                 f.pages.push(page);
+            }
+        }
+    }
+    // The buffers the pushed pointers name: an unmapped one makes the GPU drop the render (shadow105 wrote no pixel). What
+    // the grab could not read is mapped as zeros, which is what the scratch draw binds.
+    for a in pushed_pointers(&v)? {
+        for pg in ((a & !0xfff)..(a & !0xfff) + PUSHED_BYTES).step_by(0x1000) {
+            if f.pages.iter().any(|p| p.va == pg) || f.bufs.iter().any(|b| b.va <= pg && pg < b.va + 4 * b.words.len() as u64) {
+                continue;
+            }
+            match rd(&v, pg, 0x400) {
+                Ok(words) => f.pages.push(Buf { va: pg, flags: ZERO_FLAGS, words }),
+                Err(_) => f.pages.push(Buf { va: pg, flags: ZERO_FLAGS, words: vec![0; 0x400] }),
             }
         }
     }
@@ -1416,7 +1453,11 @@ mod tests {
             }
             assert!(r.is_ok() || !n.contains("displayPresent"), "{n}");
             if n.contains("displayPresent") {
-                assert_eq!(r.unwrap().0.tex_state_va, Some(0xf0_4021_0000 + 0x20 * 0xffde));
+                let (f, pl) = r.unwrap();
+                assert_eq!(f.tex_state_va, Some(0xf0_4021_0000 + 0x20 * 0xffde));
+                let ptrs = pushed_pointers(&Snapshot::load_tri(&d).unwrap()).unwrap();
+                assert_eq!(ptrs, [0x80_0057_3000, 0x80_0238_6000]);
+                assert!(ptrs.iter().all(|&a| (a..a + PUSHED_BYTES).step_by(0x1000).all(|p| rd(&pl.snap, p, 0x400).is_ok())), "a pushed pointer is not mapped");
             }
         }
     }

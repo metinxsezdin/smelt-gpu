@@ -340,6 +340,8 @@ mod gpu {
                 }
                 return Err(Step::Refuse("pm4-32x32 baseline done".into()));
             }
+            // Each submit starts from the pattern, so `picture` sees this one's pixels only.
+            self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
             let patched;
             let mut desc = self.desc.clone();
             // pm4's per-render state record is at 0x80_0002_0e00 (TA +0x18/+0x1c), whereas Desc::new defaults to
@@ -473,8 +475,9 @@ mod gpu {
             };
             // SMELT_KICK_DUMP=dir: the job as submitted, in pm4's file format, to compare off the phone.
             if let Some(dir) = std::env::var_os("SMELT_KICK_DUMP").filter(|d| !d.is_empty()) {
-                let r = snap_ref.save_tri(std::path::Path::new(&dir));
-                eprintln!("smelt-hybrid: kick-dump {dir:?}: {r:?}");
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let d = std::path::Path::new(&dir).join(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string());
+                eprintln!("smelt-hybrid: kick-dump {d:?}: {:?}", snap_ref.save_tri(&d));
             }
             if let Some((bi, at)) = snap_ref.find(0xeb_0000_2000, 34) {
                 eprintln!("smelt-hybrid: kick-vdm: {:08x?}", &snap_ref.bufs[bi].words[at..at + 34]);
@@ -562,21 +565,23 @@ mod gpu {
         }
     }
 
-    /// Wraps a `Kicker` so at most one GPU submit can happen in a session.
+    /// Wraps a `Kicker` so at most `shots` GPU submits (one, or `SMELT_KICK_PLAN`'s) can happen in a session.
     pub struct OneShotKicker<K: Kicker> {
         inner: K,
-        used: std::sync::atomic::AtomicBool,
+        used: usize,
+        shots: usize,
     }
     impl<K: Kicker> OneShotKicker<K> {
         pub fn new(inner: K) -> Self {
-            OneShotKicker { inner, used: std::sync::atomic::AtomicBool::new(false) }
+            OneShotKicker { inner, used: 0, shots: kick_plan().len() }
         }
     }
     impl<K: Kicker> Kicker for OneShotKicker<K> {
         fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
-            if self.used.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if self.used >= self.shots {
                 return Err(Step::Refuse("single-shot submit already ran".into()));
             }
+            self.used += 1;
             self.inner.kick(snap, textures)
         }
         fn picture(&mut self, w: u32, h: u32) -> Result<Pixels, Step> {
@@ -590,11 +595,21 @@ mod gpu {
         }
     }
 
+    /// The session's submits in order, `SMELT_KICK_PLAN` (at most 4): `full` (the placed job), `skip` (without `ios_pass`'s
+    /// blocks), `base` (pm4 alone, the control: it must write pixels). One `full` by default.
+    pub fn kick_plan() -> Vec<String> {
+        let p: Vec<String> = std::env::var("SMELT_KICK_PLAN").unwrap_or_default().split(',')
+            .filter(|s| ["full", "skip", "base"].contains(s)).take(4).map(String::from).collect();
+        if p.is_empty() { vec!["full".into()] } else { p }
+    }
+
     /// The GPU side of hybrid's iOS path: a base and a kicker.
     pub struct IosExec<K: Kicker> {
         pub base: IosBase,
         pub kicker: K,
         ran: bool,
+        /// Submits made so far (the index into [`kick_plan`]).
+        shot: usize,
         /// The base with the vendor draw placed (from `layout`), and whether the job's data is the vendor job's.
         placed: Option<(crate::vcown::Placed, bool)>,
         /// Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
@@ -603,7 +618,7 @@ mod gpu {
 
     impl<K: Kicker> IosExec<K> {
         pub fn new(base: IosBase, kicker: K) -> Self {
-            IosExec { base, kicker, ran: false, placed: None, allow_vendor_data: false }
+            IosExec { base, kicker, ran: false, shot: 0, placed: None, allow_vendor_data: false }
         }
     }
 
@@ -649,7 +664,8 @@ mod gpu {
         }
         fn kick(&mut self, job: &IosJob, blocks: &[IosBlock]) -> Result<Kicked, Step> {
             self.ran = false;
-            let skip_blocks = std::env::var("SMELT_KICK_SKIP_BLOCKS").map(|v| v == "1").unwrap_or(false);
+            let variant = kick_plan().get(self.shot).cloned().unwrap_or_default();
+            let skip_blocks = variant == "skip" || std::env::var("SMELT_KICK_SKIP_BLOCKS").map(|v| v == "1").unwrap_or(false);
             let (mut snap, tex_state_vas) = match &self.placed {
                 // Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
                 Some((p, false)) if self.allow_vendor_data => {
@@ -773,13 +789,15 @@ mod gpu {
                     eprintln!("smelt-hybrid: snap-diff-3D: {}", d3d.join(" "));
                 }
             }
-            let use_base = std::env::var("SMELT_KICK_USE_BASE_SNAP").map(|v| v == "1").unwrap_or(false);
+            let use_base = variant == "base" || std::env::var("SMELT_KICK_USE_BASE_SNAP").map(|v| v == "1").unwrap_or(false);
             let k = if use_base {
                 eprintln!("smelt-hybrid: ios-exec: USE_BASE_SNAP=1 (bypassing vcown::place_many)");
                 self.kicker.kick(&self.base.snap, &[])?
             } else {
                 self.kicker.kick(&snap, &textures)?
             };
+            eprintln!("smelt-hybrid: kick-plan: shot {} = {variant}", self.shot);
+            self.shot += 1;
             self.ran = true;
             Ok(k)
         }

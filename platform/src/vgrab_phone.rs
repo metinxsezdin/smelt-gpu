@@ -157,6 +157,18 @@ fn on_kick(fd: c_int, mem: &dyn PmrMem) {
     if let Some((ta, d3)) = cmds {
         snap.parts.insert("TA", ta);
         snap.parts.insert("3D", d3);
+        for va in crate::vcown::pushed_pointers(&snap).unwrap_or_default() {
+            if snap.find(va, 1).is_some() {
+                continue;
+            }
+            match log.read_at(mem, va, crate::vcown::PUSHED_BYTES) {
+                Ok(b) => {
+                    eprintln!("smelt-hybrid: vendorgrab: pushed {va:#x}: {:#x} bytes, {} words not zero", 4 * b.words.len(), b.words.iter().filter(|&&x| x != 0).count());
+                    snap.bufs.push(b);
+                }
+                Err(e) => eprintln!("smelt-hybrid: vendorgrab: pushed {e}"),
+            }
+        }
     }
     {
         static SNAP_DIAG: AtomicU64 = AtomicU64::new(0);
@@ -410,15 +422,18 @@ mod tests {
     }
 
     #[test]
-    fn only_the_armed_threads_kicks_are_snapshot() {
+    fn kicks_of_any_thread_are_snapshot_while_armed() {
         let le = |xs: &[u64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         after(41, 6, 16, &le(&[0x1000, 0x10, 0x1000, 0, 1]), &[]);
         arm();
-        // iOS's kick on another thread, same fd: counted, not snapshot.
+        // The vendor kicks from its submit thread, not the armed one (shadow9): every kick in the window is kept, up to
+        // MAX_SNAPS, and the rest counted.
         std::thread::spawn(|| on_kick(41, &Ones)).join().unwrap();
-        on_kick(41, &Ones);
+        for _ in 0..MAX_SNAPS {
+            on_kick(41, &Ones);
+        }
         let (snaps, others) = disarm();
-        assert_eq!((snaps.len(), others), (1, 1));
+        assert_eq!((snaps.len(), others), (MAX_SNAPS, 1));
         assert_eq!(snaps[0].bufs[0].words.len(), 0x400);
         // Disarmed: nothing.
         on_kick(41, &Ones);

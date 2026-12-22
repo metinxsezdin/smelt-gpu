@@ -542,6 +542,16 @@ impl PvrExecutor {
         }
     }
     /// The first `n` bytes of the target region (after a finished `run_replay`), or why not: hung or too short.
+    /// Fills the whole target with `byte` from the CPU, before a submit (which cleans it to memory).
+    pub fn fill_target(&self, byte: u8) -> Result<(), ExecError> {
+        let st = self.state.lock();
+        if st.hung {
+            return Err(ExecError::Hung);
+        }
+        // SAFETY: the region holds `len` bytes (HostRegion::new contract); no job runs while the state is locked.
+        unsafe { std::ptr::write_bytes(self.region.ptr, byte, self.region.len) };
+        Ok(())
+    }
     pub fn target_bytes(&self, n: usize) -> Result<Vec<u8>, ExecError> {
         let st = self.state.lock();
         if st.hung {

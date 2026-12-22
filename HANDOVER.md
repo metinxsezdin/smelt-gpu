@@ -326,8 +326,7 @@ them a test helper stalled three times on 2026-12-17. Keep debugging, new code a
   the log gives `unwritten` / `zero` / `first_other`, and `guest-tex0` gives how many source bytes are not zero. Earlier runs' zeros have
   the same ambiguity.
 - One phone run may need several scratch draws: `no USC program reached` and `state block` errors are retried (4 tries).
-- Two older tests fail (they did not compile before): `snapshot_budget_keeps_the_newest`, `only_the_armed_threads_kicks_are_snapshot`.
-  Not looked into.
+- The `platform` lib tests compile again and all pass (79). Two had old expectations (snapshots: any thread's kicks, small buffers first).
 
 ### Root cause of every empty shadow kick (`shadow98`-`shadow104`)
 
@@ -343,11 +342,16 @@ Learned from the live grabs (`$PVRSP/hybrid/shadow1/kick/shadow101..104/smelt-gr
 - y-flipped viewports: scale y negative at +0x2c, the second VDM rectangle ends at 2 H. iOS's tile word 0x600036 equals ours.
 - Image entry of a pushed handle {index, ....0d24}: 0xf040210000 + 0x20 * index. The sampler index follows.
 
-**State:** no kick has run with the right draw yet. `shadow103`/`104` stopped before the submit: first the texture slot was unknown, then the bridge had
-used up its 8 texture copies (now 64). The library with that fix is in `shadow1/`.
+**State:** `shadow105` was the first kick with the right draw (displayPresent, own programs, guest texture bound): no hang, but `unwritten` = all pixels.
+Compared off the phone with pm4, the pass is pm4's except the two descriptor words `ios_pass` writes (0x1d684, 0x1d784). The draw is pushed pointers to
+0x8000573000 and 0x8002386000, which were **not mapped** in our job (they lie in buffers past the grab's 64 MiB budget). Likely cause (not proven): the GPU
+drops the render on the unmapped read. The grab now reads 64 KiB at each pushed pointer (`IoctlLog::read_at`) and `find` maps them; unreadable ones become
+zeros, which is what the scratch draw binds. Not run on the phone yet.
 
-Next: one run with `SMELT_HYBRID_KICK=1 SMELT_KICK_DUMP=smelt-kick SMELT_GRAB_DUMP=smelt-grab SMELT_HYBRID_TIMEOUT_MS=2000`; read `unwritten` / `zero` /
-`first_other` and `shadow-compare bad=`. Then: the target is built as BGRA8 while c0 is fmt70 (RGBA8), so red and blue may be swapped; the pushed uniforms are
+Next: one boot with three submits, `SMELT_KICK_PLAN=full,skip,base` (`base` = pm4 alone, the control: if it leaves pixels unwritten too, the fault is in
+the target or the readback, not the draw). Script: `sh $PVRSP/hybrid/shadow1/tools/go.sh shadow106` with `PVRSP` and `ANDROID_SERIAL` exported; it takes the
+lock, installs, runs, pulls the jobs to `shadow1/kick/shadow106`, stops the app and restores the args. Charge the phone first (3 % at the last run).
+Then: the target is built as BGRA8 while c0 is fmt70 (RGBA8), so red and blue may be swapped; the pushed uniforms are
 still the scratch draw's zeros; draws with two image handles (`fixed_frag`, glass) are refused; multi-draw passes too. Unproven leads: a c0-alone CLEAR goes
 through `passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
 

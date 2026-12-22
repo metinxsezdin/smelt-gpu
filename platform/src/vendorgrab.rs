@@ -92,6 +92,17 @@ impl IoctlLog {
         }
     }
 
+    /// Up to `max` bytes of the newest mapping that holds `va`, from `va`'s page on; or why not. For single addresses a
+    /// draw names inside buffers too big for the snapshot's budget.
+    pub fn read_at(&self, mem: &dyn PmrMem, va: u64, max: u64) -> Result<Buf, String> {
+        let m = self.m.iter().rev().find(|m| m.va <= va && va < m.va + m.len).ok_or_else(|| format!("{va:#x} in no 6.16 mapping"))?;
+        let at = va & !0xfff;
+        let len = max.min(m.va + m.len - at);
+        let words = mem.read(m.pmr, m.fl, m.len, at - m.va, len)
+            .ok_or_else(|| format!("{va:#x}: mapping {:#x}+{:#x} flags {:#x} not readable", m.va, m.len, m.fl))?;
+        Ok(Buf { va: at, flags: m.fl, words })
+    }
+
     /// The GPU memory as vadump2's `dump` writes it (same records, same flags, same order).
     pub fn snapshot(&mut self, mem: &dyn PmrMem) -> Snapshot {
         self.snapshot_within(mem, u64::MAX)
@@ -525,15 +536,16 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_budget_keeps_the_newest() {
+    fn snapshot_budget_keeps_small_buffers_then_the_newest() {
         let le = |xs: &[u64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let mut v = Snapshot::default();
         for k in 0..3u64 { v.bufs.push(Buf { va: 0x10000 * (k + 1), flags: 0x10, words: vec![k as u32; 0x400] }) }
         let mut log = IoctlLog::default();
         for (i, b) in v.bufs.iter().enumerate() { log.on_call(6, 16, &le(&[b.va, b.flags, 0x1000, 0, i as u64]), &[]) }
         let s = log.snapshot_within(&DumpMem(v), 0x2000);
-        assert_eq!(s.bufs.iter().map(|b| b.va).collect::<Vec<_>>(), vec![0x20000, 0x30000]);
-        assert!(log.skipped[0].starts_with("BUDGET va 0x10000"));
+        // Small buffers go first, in the order they were mapped (shadow16).
+        assert_eq!(s.bufs.iter().map(|b| b.va).collect::<Vec<_>>(), vec![0x10000, 0x20000]);
+        assert!(log.skipped[0].starts_with("BUDGET va 0x30000"));
     }
 
     #[test]
