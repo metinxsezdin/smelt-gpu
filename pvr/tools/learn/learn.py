@@ -107,7 +107,8 @@ def next_(d=None):
     frag += [x for x in S if x['kind'] in 'vp']; S = [x for x in S if x['kind'] in 'ct']
     if n == 2: frag += gen.probes(json.load(open(P + '/cap13/spec.json')))
     if n == 3: frag += gen.frag3() + gen.vert3()                 # compile only, shown equal to drawn captures in round 2
-    if n >= 4: frag += gen.frag4() + gen.vert4()
+    if n == 4: frag += gen.frag4() + gen.vert4()
+    if n == 5: frag += gen.frag5()
     empty += sorted({x['fam'] for x in frag if x['name'] in had}); frag = [x for x in frag if x['name'] not in had]
     if empty: print('still open, but every shader of the template was captured; needs a new template in gen.py:', ', '.join(empty))
     shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/push/lists')
@@ -200,6 +201,21 @@ def mulreg(w):
     return sum((w >> b & 1) << i for i, b in enumerate(REGA)) if w & 0x80 and w & 0x3f in (0x05, 0x15) and not w & 0x4000 else None
 
 
+def saturated(G):
+    """CANDIDATE rule (read from 19 twins of learn4, not confirmed): the program of the same shader on a target with premultiplied over.
+    Every float group with an f16 result (an output half; temporaries are f32) gets the saturate bit, except a moved constant and a
+    copy of a saturated result; the write word changes as 80126c6a -> f4b22c6a. Known not to follow it: a sample or a varying moved to
+    the output (another shape), an alpha of constant 1.0 (blending is off), an output that was clamped before"""
+    out, sat = [], set(); field = lambda b, F: sum((b >> p & 1) << i for i, p in enumerate(F))
+    for x in G:
+        x = tuple(x); b = norm.norm(x) if norm.cls(x) == 'float' else None
+        if b is None or b >> 3 & 1: out.append(x); continue
+        if x[0] & 0x2083 == 3 and (x[0] & 15 == 7 or field(b, (14, 21, 25, 27)) in sat and not b >> 26 & 1): out.append(x); continue
+        if b >> 75 & 1: sat.add(field(b, (4, 16, 24)))
+        out.append(norm.denorm(b | 1 << 75, 'float'))
+    return [list(x) for x in out[:-2]] + [[out[-2][0] ^ 0x74a04000], list(out[-1])]
+
+
 def edited(p):
     """the program a fragment spec predicts: its learn3 capture with the named fields rewritten, nothing else -> words"""
     import intr
@@ -211,6 +227,7 @@ def edited(p):
         M = [x for x in g if mulreg(x[0]) is not None][-4:]
         if len(M) != 4: raise SystemExit('four multiplies expected in ' + p['base'])
         for x, a in zip(M, p['A']): x[0] = put(x[0], REGA, a)
+    if p.get('sat'): g = saturated(g)
     if p.get('blend'): g[-2][0] ^= 0x74a04000                      # as 80126c6a -> f4b22c6a and 8012686a -> f4b2286a (capbl, capbl2)
     return [w for x in g for w in x]
 

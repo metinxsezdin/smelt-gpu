@@ -104,7 +104,49 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
-## Learn loop, round 3 (2026-12-22): learn3 read, a start-word defect fixed, learn4 written (not run)
+## Learn loop, round 4 (2026-12-22): learn4 read, the program depends on blending, honest share 8.1 %, learn5 written (not run)
+
+### Honest drawable share: 10,955 of 135,490 binds = 8.1 % (run1, counted per colour state)
+The census had called blended pipelines drawable with our unblended program: it asked for the blended one only when colour 0 was the single live
+target, and iOS has three. It also merged pipelines whose factors or masks differ. Counted again:
+| rules | reported | of it unblended | of it blended | honest |
+|---|---|---|---|---|
+| before round 2 | 24,625 | 459 (67 of them with the wrong start word) | 24,166 | 395 = 0.3 % |
+| round 3 without 3f09654 | 24,962 | 459 | 24,503 | 462 = 0.3 % |
+| round 3 with 3f09654 | 35,005 | 9,525 | 25,480 | 9,528 = 7.0 % |
+| now (+ clamped s.rgba, 1,427) | | 10,952 | 3 | **10,955 = 8.1 %** |
+Colour 0 over all pipelines: not blended 55,139, premultiplied over 54,600, not written 23,776, two other blend states 98 binds. Write mask 15 wherever
+colour 0 is written. Every share given in the rounds below (18.2, 18.4, 25.6, 25.8 %) is superseded by this table.
+
+### Blind score of learn4
+Compute model 111 of 111; hypothesis 26 of 26 scorable. Whole fragment programs: colour x block 9 of 10, a register per channel 7 of 9, clamped 1 of 1,
+blended twins 1 of 13. All 15 misses have blending on. Without blending 17 of 17 were right.
+- **Proven now:** colour x block (3f09654) without blending; a register per channel in colour x sample without blending (not wired: both iOS pipelines
+  of that shape blend); a moved varying with premultiplied over (predicted, right; also capbl, capbl2).
+- `texture(clamp(uv, lo, hi), bias)` to the output, not blended: emitted equal to the whole programs cl_id, cl_16 and cl_id_sm.
+- The compiler takes format, blending and write mask (`varying::select_pixel_for`) and refuses everything else by name.
+
+### What blending adds (CANDIDATE, read from the 23 blended twins after the run)
+No tile read, no multiply, no add: the blend itself is in the write word (80126c6a -> f4b22c6a, the same bits in every form) and in the draw state (pm2).
+In the shader each float group that writes an output half also gets **bit 75, saturate** (decoded in compute). The programs get longer because the last word
+is then no default any more. This gives 18 of 18 twins of the same structure word for word (`learn.py saturated()`). The other five:
+- a sample moved to the output (`bl_id`, `cl_id_bl`): four saturating moves instead of the direct tail; `bl_aaaa`: another splat;
+- an alpha that was clamped before is not saturated again (`n4_bl`); an alpha of constant 1.0 turns the blending off (`a1_f_bl`).
+A moved varying is not saturated. pm1 / pm2 on the phone changed the write word only and passed, with colours inside 0..1, where saturating does nothing.
+
+### learn5 (written, NOT run): compile only
+145 compute and 104 graphics shaders, 16 jobs, about 2:20 min; 96 whole programs predicted. `captri_stop.c` has a new option c0only=1 (targets 1 and 2 not
+blended, write mask 0). Decided before the run: a rule goes into the compiler only for a group in which every prediction is right; a miss in the uniforms'
+registers counts as wrong and is looked at by hand.
+| group | programs | if right |
+|---|---|---|
+| `saturate` | 35 | premultiplied over for the shapes of the compiler: up to 36,349 binds = 26.8 %; with colour x sample x h another 2,642 |
+| `saturate.general` | 22 | the same rule on arithmetic it was not read from |
+| `three_targets`, `.blended` | 13, 12 | iOS's targets do not change the program (so far shown by the own runs pm3 and pm4 only) |
+| `moved_sample`, `rgba8`, `repeat` | 3, 6, 5 | the other shapes; RGBA8; alpha 1.0 and h * s.abg, s.r captured more than once |
+52 of the 57 `saturate` predictions differ from what the rule that failed in learn4 would give.
+
+## Learn loop, round 3 (2026-12-22): learn3 read, a start-word defect fixed, learn4 written (not run); its shares are superseded above
 
 ### Blind score of learn3 (frozen `pred.txt`)
 | claim | right | wrong | not scorable |
@@ -155,7 +197,7 @@ What blocks the rest. "alone" = binds gained if only this went away; an upper bo
 Together: the first two 44.8 %, the first three 49.3 %, with the path vertex and coverage shaders 67.7 %.
 In 1,338 binds of the flag loads the flag has no effect: both arms are the same value (x * 1.0 and x); left are h * s.rgb and alpha 1.0.
 
-### learn4 (written, NOT run): compile only
+### learn4 (as written before its run; score in round 4): compile only
 146 compute (mostly held-out rows) and 142 graphics shaders, 20 jobs, about 2:50 min. What each group decides:
 - `cb_*`: 3f09654 again, blind, at other offsets, smooth, blended (10 whole programs predicted).
 - `pc_*`, `cl_v`: may a program captured with one factor for all channels take one register per channel (10 predicted)? Then colour x sample x h needs no

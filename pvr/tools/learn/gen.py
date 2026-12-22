@@ -660,6 +660,45 @@ def vert4():
                  args='vb=1 vcomp=4 vm=1 a2=1 a3=1 ubo=2', vars={}, attrs={}, held=False, why='position', target=15) for n, e in J]
 
 
+# ------------------------------------------------------------------ round 5, compile only
+ATT3 = ' natt=3 attfmts=rgba16f,r32f trmask=6 c0only=1'
+
+
+def frag5():
+    """round 5: iOS's one common blend state (premultiplied over, all channels) on the shapes that are known unblended. Every program has
+    an unblended capture; `pred` is that program after learn.py saturated() (the candidate rule: output groups get the saturate bit, the write
+    word its blended twin). Also: iOS's three targets with colours 1 and 2 masked off, rgba8, and alpha 1.0 captured in more than one form"""
+    F3, F4 = {x['name']: x for x in frag3()}, {x['name']: x for x in frag4()}; out = []
+    def add(tag, src, kind, args='', smooth=False, **edit):
+        n = 3 if src in F3 else 4; s = (F3 if n == 3 else F4)[src]; fr, v = s['frag'], s['vert3']
+        if smooth: fr, v = SMOOTH(fr), SMOOTH(v)
+        out.append(dict(s, name='f_x' + tag + '_' + src[2:], fam='f5_' + kind.split('.')[0], frag=fr, vert3=v, args=s['args'] + args, attrs={}, held=False, old=None, why='position', target=16,
+                        pred=dict(edit, kind=kind, base='learn%d/out/%s' % (n, src), **(dict(smooth=1) if smooth else {})) if kind != 'open' else None))
+    BL = ' blend=3'
+    # 1. the programs the compiler emits, or would emit once this holds: moved colour, colour x block, h * sample, colour x sample x block
+    for x in ('cb_v0', 'cb_v64', 'cb_h8', 'cb_h24', 'cb_h40', 'cb_hxw', 'cb_h1', 'cb_f1', 'cb_vsw', 'pc_aa80', 'pc_ra80', 'pc_aa_1', 'pc_ra_1', 'pc_aa_h', 'pc_ra_h', 'pc_0ra', 'pc_0aa', 'cl_v'): add('b', 'f_' + x, 'saturate', BL, sat=1)
+    for x in ('p0raf_k', 'p0aaf_k', 'p1raf_k', 'p1aaf_k', 'p1f_k', 'p1h_k', 'u_h4s'): add('b', 'f_' + x, 'saturate', BL, sat=1)
+    for x in ('cb_v64', 'cb_h24', 'pc_aa32', 'pc_ra32'): add('bs', 'f_' + x, 'saturate', BL, smooth=True, sat=1)
+    for x in ('p0raf_same', 'p0aaf_same', 'p0rah_same', 'p0aah_same', 'p0rrh_same', 'p1_same'): add('bs', 'f_' + x, 'saturate', BL, smooth=True, sat=1)
+    # 2. the same rule on arithmetic it was not read from
+    for x in ('m_fma', 'm_dot4u', 'm_maxk', 'm_one_m', 'c_gtu', 'c_gt0', 'u_uint8_1', 'u_float16_2', 's_yx_mul', 's_lodu_mul', 's_so_mul', 's_uo_mul', 't_mul', 't_mixk'): add('b', 'f_' + x, 'saturate.general', BL, sat=1)
+    for x in ('w_x', 'w_uv', 'w_sxyz', 'w_sa', 'cl_hs', 'cl_hc', 'l_xyz', 'pm_uint'): add('b', 'f_' + x, 'saturate.general', BL, sat=1)
+    # 3. a sample moved to the output: another shape when blended (learn4 bl_id, bl_aaaa, cl_id_bl), here with perspective
+    for x in ('bl_id', 'bl_aaaa', 'cl_id_bl'): add('s', 'f_' + x, 'moved_sample', smooth=True)
+    for x in ('s_kbias_id', 's_nobias_id', 's_so_id'): add('b', 'f_' + x, 'open', BL)
+    # 4. three targets (BGRA8, RGBA16F, R32F, the last two not written): the program of the single target, blended and not
+    for x in ('cb_h24', 'cb_v64', 'pc_aa32', 'pc_ra32', 'cl_id', 'sw_f'): add('3', 'f_' + x, 'three_targets', ATT3)
+    for x in ('p1_same', 'p0raf_same', 'p0aaf_same', 'p0ra_same', 'p0aa_same', 'p0rah_same', 'p0aah_same'): add('3', 'f_' + x, 'three_targets', ATT3)
+    for x in ('cb_vbl', 'pc_aa_bl', 'pc_ra_bl', 'bl0raf', 'bl0aaf', 'bl0rah', 'bl0aah', 'bl_id', 'bl_aaaa', 'bl_col', 'cl_id_bl', 'sw_f_bl'): add('3', 'f_' + x, 'three_targets.blended', ATT3)
+    # 5. the other 8-bit format
+    for x in ('cb_vbl', 'bl0raf', 'bl0aaf', 'bl_id', 'cb_h24', 'cl_id'): out.append(dict((add('8', 'f_' + x, 'rgba8'), out.pop())[1])); out[-1]['args'] = out[-1]['args'].replace('format=bgra8', 'format=rgba8')
+    # 6. alpha 1.0 and the swizzled sample, each captured once so far: with perspective, and with three targets
+    for x in ('a1_f', 'cl_f1', 'sw_f'): add('s', 'f_' + x, 'repeat', smooth=True)
+    for x in ('a1_f', 'cl_f1'): add('3', 'f_' + x, 'repeat', ATT3); add('b', 'f_' + x, 'open', BL + ATT3)
+    for x in ('f_u_h4', 'f_p0raf_same', 'f_p1aaf_same'): out.insert(0, dict(F3[x], name='q5_' + x[2:], fam='probe', attrs={}, old='learn3/out/' + x, why='compile-only fragment test', target=0))
+    return out
+
+
 # ------------------------------------------------------------------ compile + check
 def compile_all(S, out, vert=None, jobs=6):
     """glslc + spirv-val + the opcode check of alu_gen.ops (the intended operation is there); -> list of failures"""

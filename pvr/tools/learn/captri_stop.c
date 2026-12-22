@@ -18,7 +18,14 @@ static VkResult learn_device8(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
   for (uint32_t i = 0; i < n; i++) ext[i] = ci->ppEnabledExtensionNames[i];
   ext[n++] = "VK_KHR_8bit_storage"; VkDeviceCreateInfo c = *ci; s.storagePushConstant8 = 0; s.pNext = (void *)ci->pNext; c.pNext = &s; c.enabledExtensionCount = n; c.ppEnabledExtensionNames = ext;
   return vkCreateDevice(pd, &c, a, d); }
+// c0only=1 (LEARN_C0): iOS's state of a pipeline with three targets: colour 0 as asked for, no blending and write mask 0 on the others
+static VkResult learn_pipes(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
+  if (!getenv("LEARN_C0") || n != 1 || !ci->pColorBlendState || ci->pColorBlendState->attachmentCount > 4) return vkCreateGraphicsPipelines(d, c, n, ci, a, p);
+  VkPipelineColorBlendAttachmentState t[4]; VkPipelineColorBlendStateCreateInfo b = *ci->pColorBlendState; VkGraphicsPipelineCreateInfo g = *ci;
+  for (uint32_t i = 0; i < b.attachmentCount; i++) { t[i] = b.pAttachments[i]; if (i) { t[i].blendEnable = VK_FALSE; t[i].colorWriteMask = 0; } }
+  b.pAttachments = t; g.pColorBlendState = &b; printf("C0ONLY %u targets\n", b.attachmentCount); return vkCreateGraphicsPipelines(d, c, 1, &g, a, p); }
 #define vkQueueSubmit(q, n, s, f) learn_submit((int)TEX)
 #define vkWaitForFences(d, n, f, w, t) ((void)(f), VK_SUCCESS)
 #define vkCreateDevice(pd, ci, a, d) learn_device8(pd, ci, a, d)
+#define vkCreateGraphicsPipelines(d, c, n, ci, a, p) learn_pipes(d, c, n, ci, a, p)
 #include SRC

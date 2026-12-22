@@ -476,7 +476,7 @@ impl Blend {
 }
 
 /// The state of colour target 0 that changes the per-pixel program. The vendor compiles another program for a blended
-/// target than for an unblended one (learn4: 21 of 22 twins differ in more than the write word), so a program is only
+/// target than for an unblended one (learn4: 22 of 23 twins differ in more than the write word), so a program is only
 /// valid for the state it was selected for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColourState<'a> {
