@@ -45,6 +45,7 @@ use crate::iosgpu::{IosBase, ReplayKicker};
 use crate::pushbind::{Kind, Push, Stage};
 use crate::sync::FenceWait;
 use crate::uimips;
+use crate::uisession::{self, lap};
 use crate::uiqueue;
 use crate::uipass::{self, Bind, Pipe, Pipes, Reload, Sampler, Texture, BGRA8, RGBA16F, RGBA8, TARGET, WIDE};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
@@ -544,7 +545,7 @@ impl Ui {
         if self.state().over.is_some() {
             return false;
         }
-        let plan = plan(rec, self.sampled);
+        let plan = uisession::planned(|| plan(rec, self.sampled));
         let mut s = self.state();
         s.counts.seen += 1;
         let ours = match plan {
@@ -1066,6 +1067,9 @@ impl Worker {
         if let Some(turn) = t.record.turn.clone() {
             return self.in_turn(t, &turn);
         }
+        // Where gpu-host has its frame threads, as our screen threads; to see what the core is worth.
+        if std::env::var("SMELT_UI_CPU").is_ok_and(|v| v == "1") { crate::cpu::place_this_thread("smelt-ui") }
+        uisession::begin();
         let buffers = t.buffers.clone()?;
         let until = Instant::now() + COPY_FOR;
         let copy = |l: Option<&Late>, row: usize, rows: usize, what: &str| -> Result<Vec<u8>, No> {
@@ -1093,6 +1097,7 @@ impl Worker {
             } else { copy(r.late.as_ref(), r.width as usize * bytes_of(r.pixel_format) as usize, r.height as usize, "a texture")? };
             textures.push(Texture { format: r.pixel_format as u32, swizzle, width: r.width as u32, height: r.height as u32, word, levels, bytes: Arc::new(bytes) });
         }
+        lap("copies");
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
@@ -1100,18 +1105,31 @@ impl Worker {
             return no("ui-own-none", "no program of ours in the pass");
         }
         let laid = crate::uiown::laid(&pass);
-        let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
+        lap("samplers");
+        uisession::mark();
         let size = uipass::target_for(p.width, p.height);
         let format = uipass::target_format(p.format).ok_or_else(|| No(format!("ui-target-format:{}", p.format), "no such target".into()))?;
         let mut kicker = self.kicker.on(size, format);
-        let (desc, finished) = match kicker.finish_as(size, &job.snap, p.load) {
-            Ok(x) => x,
-            Err(Step::Refuse(e) | Step::Fault(e)) => return Err(no_of(&e)),
+        let (desc, finished, checked) = if uisession::slim() {
+            let m = uisession::make(&self.base, &kicker, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
+            (m.desc, m.job.snap, m.checked)
+        } else {
+            let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
+            lap("build");
+            let (desc, finished) = match kicker.finish_as(size, &job.snap, p.load) {
+                Ok(x) => x,
+                Err(Step::Refuse(e) | Step::Fault(e)) => return Err(no_of(&e)),
+            };
+            lap("finish");
+            let checked = uipass::check(&self.base, &finished, &job, &pass, &self.pipes, &desc, &crate::pvrexec::reserved(&desc)).inspect_err(|_| {
+                self.dump("refused", t, Some(&finished), &[]);
+            }).map_err(|e| no_of(&e))?;
+            lap("check");
+            (desc, finished, checked)
         };
-        let checked = uipass::check(&self.base, &finished, &job, &pass, &self.pipes, &desc, &crate::pvrexec::reserved(&desc)).inspect_err(|_| {
-            self.dump("refused", t, Some(&finished), &[]);
-        }).map_err(|e| no_of(&e))?;
+        uisession::mark_end();
         self.dump("last", t, Some(&finished), &[]);
+        lap("dump");
 
         let n = {
             let mut s = ui.state();
@@ -1146,10 +1164,13 @@ impl Worker {
                 return Ok(());
             }
         };
+        lap("picture");
         crate::uiown::report(&self.pipes, n, &pass, laid.is_some(), &ours);
         let d = if half { difference_half(&theirs, &ours, p.width) } else { difference(&theirs, &ours, p.width) };
         let (colours, filled) = content(&theirs, pixel);
         let count = theirs.len() / pixel;
+        lap("compare");
+        if let Some(l) = uisession::line() { say!("submit {n}: {l}") }
         let moved = if d.pixels == 0 { 0 } else {
             // Buffers written between the end of the pass on the GPU and now.
             p.buffers.iter().zip(&buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
@@ -1194,6 +1215,17 @@ impl Worker {
         if d.pixels > 0 && self.bad_dumps < 3 {
             self.bad_dumps += 1;
             self.dump(&format!("bad-{}", self.bad_dumps), t, Some(&finished), &pictures);
+        }
+        if d.pixels == 0 && uisession::bursts() > 0 && ui.state().shapes.get(&p.shape) == Some(&1) {
+            let all = kicker.picture(stride * p.height as usize).map_err(|e| No("ui-burst".into(), e))?;
+            let rows = laid.as_deref().or(before.as_deref()).map(|b| (b, row, stride));
+            match uisession::burst(uisession::bursts(), &self.base, &kicker, &self.pipes, &pass, self.reload.as_ref(), crate::iosgpu::UNWRITTEN, rows, &all) {
+                Ok(l) => say!("submit {n}: {l}"),
+                Err(e) => {
+                    ui.state().end(format!("submit {n} (pass {}, {}), drawn again: {e}", t.seq, p.shape), true);
+                    return Ok(());
+                }
+            }
         }
         if d.pixels == 0 && crate::uishared::wanted() && size == TARGET && !half {
             if let Err(Step::Refuse(e) | Step::Fault(e)) = crate::iosgpu::Kicker::set_format(&mut self.kicker, p.format) {
@@ -1310,7 +1342,7 @@ impl Worker {
             let text = format!("pass {} {}x{} {}\npipelines {}\ntextures {:?}\nsamplers {:x?}\ndraws {:#?}\n", t.seq, p.width, p.height, p.shape, pipes.join("\n  "),
                 p.textures.iter().map(|(id, w, s)| (&t.record.textures[id], w, s)).collect::<Vec<_>>(), p.samplers, p.draws);
             std::fs::write(d.join("pass.txt"), text).map_err(e)?;
-            if let Some(j) = job.filter(|j| j.bufs.iter().map(|b| 4 * b.words.len()).sum::<usize>() <= DUMP_MOST) {
+            if let Some(j) = job.map(uisession::whole).filter(|j| j.bufs.iter().map(|b| 4 * b.words.len()).sum::<usize>() <= DUMP_MOST) {
                 j.save_tri(&d)?;
             }
             for (n, b) in pictures {
