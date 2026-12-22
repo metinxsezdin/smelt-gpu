@@ -31,7 +31,7 @@ from core import T as TRANSFORM  # noqa: E402  the value transforms of the first
 CODE = {'A': ((6, 12, 20, 19, 29, 28, 46), 9, 81), 'B': ((22, 32, 38, 40, 50, 58, 71), 10, 80), 'C': ((14, 21, 25, 27, 37, 39, 51), 26, 79)}
 
 
-MIN_SEEN = 2         # captures of a program shape / constant before it counts as covered
+MIN_SEEN = 3         # captures of a program shape / constant before it counts as covered (the repository's rule of three)
 
 
 def code(bits, x):
@@ -87,6 +87,7 @@ class Model:
         # chance that some rule of the vocabulary fits some live bit by accident; a register rule only counts the captures with that operand
         self.chance = lambda k: live * (len(self.sl) + len(self.val) + len(self.ctx)) * 0.5 ** k
         self.small = self.chance(n) > 0.01
+        self.formbits = {(r.get('form'), x, s) for r in R for x, v in r['num'].items() for s in range(3, v.bit_length()) if v >> s & 1}
         self.ctxseen = {(c, r['ctx'][c]) for r in R for c in r['ctx']}
         # two different operations whose groups differ in nothing but register fields, scheduling and unexplained bits: what
         # tells them apart is not in the group, so neither may be predicted or called decoded
@@ -168,11 +169,14 @@ class Model:
     def basis(self, r):
         """[] if r lies inside what the captures cover, else the reasons why a prediction would be put together from parts:
         a rule holds only in the domain it was seen in. Covered = at least MIN_SEEN captures of the same program shape
-        (the forms of all its op groups: operations, operand kinds and types, modifiers) and of every constant in its slot"""
+        (the forms of all its op groups: operations, operand kinds and types, modifiers) and of every constant in its slot,
+        and every register weight of 8 or more seen set in that slot of that form"""
         out = []
         if self.shapes[r.get('prog')] < MIN_SEEN: out.append('shape %s' % (r.get('prog'),))
         for x, k in r['src'].items():
             if k[:2] == 'K:' and self.kseen[(x, k)] < MIN_SEEN: out.append('%s=%s' % (x, k))
+        for x, v in r['num'].items():
+            out += ['%s bit %d not seen in this form' % (x, s) for s in range(3, v.bit_length()) if v >> s & 1 and (r.get('form'), x, s) not in self.formbits]
         if self.small: out.append('pool of %d captures only' % len(self.R))
         if any(r.get('form') in x for x in self.clash): out.append('same group as another operation')
         new = sorted(c for c, v in r['ctx'].items() if (c, v) not in self.ctxseen)

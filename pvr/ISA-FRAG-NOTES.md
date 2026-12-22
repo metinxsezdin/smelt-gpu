@@ -106,8 +106,8 @@ Caveat: the check bytes had been printed before the rules were written, so this 
 | Field | Bits | Meaning |
 |---|---|---|
 | A | word 0: 6, 12, 20 | first source (register: ao + channel) |
-| B | 22, 32, 38, plus 8 x bit 50 | multiplier source: register, or a constant index |
-| C | **14, 21, 25** (= the convert-form S field), plus 8 x bit 37 | addend / second add operand: register, constant index, or 0 with bit 36 = a temp (b22) |
+| B | 22, 32, 38, plus 8 x bit 50 (**wrong weight, 2026-12-22: 40 = 8, 50 = 16**, SOLVER-NOTES) | multiplier source: register, or a constant index |
+| C | **14, 21, 25** (= the convert-form S field), plus 8 x bit 37 (**wrong weight, 2026-12-22: 27 = 8, 37 = 16**) | addend / second add operand: register, constant index, or 0 with bit 36 = a temp (b22) |
 | op | 7 / 13 / 17+44+53 / 48 | **mul = A*B** (bit 7), **add = A+C** (bit 13), **fma = A*B+C** (neither), min = 13+17+44+53, **max = min + bit 48** |
 | negate | **47** = -A, **52** = -C | b03 G0-G2 `y-x` use 52, b03 G3 `x-w` uses 47; b04/b05 (-x) use 47; b20/b21 (-0.5) use 52 |
 | constant index | B or C slot value | **2.0->0, 1.0->1, 0.5->2, 0.25->6, 0.3->8, 0.125->9, 0.75->13**. The same index for the same value in both slots: 0.5 (B: f09, b14; C: b10, b18-b21), 0.3 (B b09, C b11), 0.75 (B b08, C b05), 0.25 (B b06, C b14) |

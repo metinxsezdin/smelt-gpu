@@ -35,7 +35,7 @@ def known(extra=()):
         r, s = records.compute(k); R += [x for x in r if (x['cls'] == 'int') == (k == 'int')]; skip['old compute, labels of the %s pool' % k] = s
     for b in state()['batches']:
         if b['taken']: r, p, s = records.learn(b['dir']); R += r; pos += p; skip[b['name']] = s
-    v, s = records.vertex(); skip['vertex'] = s
+    v, s = records.vertex(); skip['vertex'] = s; v += [r for r in R if r.get('pool') == 'vertex float']
     pools = {c: fit.dedupe([r for r in R if (r.get('pool') or r['cls']) == c]) for c in ('float', 'int', 'cvt', 'sfu', 'float, 24 registers', 'float, shared operands')}; pools['vertex float'] = fit.dedupe(v)
     return {k: x for k, x in pools.items() if x}, pos, skip
 
