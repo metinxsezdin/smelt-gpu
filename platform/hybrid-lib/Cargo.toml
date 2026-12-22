@@ -18,6 +18,7 @@ crate-type = ["cdylib"]
 vulkan = ["reims-vgpu-c/vulkan"]
 ui = ["smelt-platform/ui"]
 levels = ["ui", "smelt-platform/levels"]
+half = ["ui", "smelt-platform/half"]
 
 [dependencies]
 reims-vgpu-c = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-c", default-features = false }

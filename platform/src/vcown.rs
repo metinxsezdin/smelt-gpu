@@ -491,15 +491,16 @@ pub struct VendorFound {
     pub colour0: Option<u32>,
 }
 
-/// The tile word a pass keeps an 8-bit colour 0 in, read out of its end-of-tile program: the first store group's word B (`passes::eot_program_t`:
-/// format code 0x0080 with the word's bits 0, 1 and 2 at 22, 20 and 27). The pixel programs compiled for the pass write there.
+/// The tile word a pass keeps colour 0 in, read out of its end-of-tile program: the first store group's word B (`passes::eot_program_t`:
+/// format code 0x0080, or 0x0400 for RGBA16F, with the word's bits 0, 1 and 2 at 22, 20 and 27). The pixel programs compiled for the pass write there.
 ///
 /// It follows the attachments: alone word 0; with RGBA16F behind it (and R32F) word 2, RGBA16F at 0 and 1, R32F at 3. All 25 scratch
 /// passes of the grabs say so (5 and 20), and the last write of each pixel program goes there. (captri's passes of the same formats keep colour 0 at 0.)
+/// RGBA16F with RGBA16F behind it: word 0 (capui1 `h_*`, 5 passes made as the runtime makes them; no grab of one yet).
 pub fn colour0(w: &[u32]) -> Option<u32> {
     let g = w.strip_prefix(&[0x0000_025c, 0x8380_0000]).unwrap_or(w).get(..6)?;
     let b = g[2] >> 16;
-    let ok = g[0] & 0xffff == 0x019c && g[2] & 0xffff == 0x019c && b & !0x0850 == 0x0080 && g[5] == 0x8001_0400;
+    let ok = g[0] & 0xffff == 0x019c && g[2] & 0xffff == 0x019c && matches!(b & !0x0850, 0x0080 | 0x0400) && g[5] == 0x8001_0400;
     ok.then_some(b >> 6 & 1 | (b >> 4 & 1) << 1 | (b >> 11 & 1) << 2)
 }
 

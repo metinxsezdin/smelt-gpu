@@ -8,6 +8,7 @@
 //! `plan` stops at its first no. To see the others, the thing it names is taken out of the pass's record ([`lift`]) and `plan` asked
 //! again, until it says yes: that gives the whole set of reasons of a pass. "alone": the passes whose set is that reason only.
 //! With `--features levels` passes that draw into a mip level are asked of `plan` too, as iDroid with `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` offers them.
+//! With `--features half` those into RGBA16F too (`$PVRSP/hybrid/half/half-reims-vgpu.diff`).
 //! Not seen here: what only the phone's compile of a pipeline tells (`vcown::find_programs`, `Pipes::add`), and what needs the buffers' bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -352,7 +353,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                             clear: ["red", "green", "blue", "alpha"].map(|x| k.get(x).float().to_bits()) });
                     }
                     // rt_platform/command.rs `offer_pass`: colour 0 at level 0, slice 0, of a format `offload::bytes_per_pixel` knows.
-                    if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some()) {
+                    if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some() || cfg!(feature = "half") && t.pixel_format == 115) {
                         hidden = hidden.or(Some("a format"));
                     }
                     open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden });
@@ -578,6 +579,24 @@ fn main() {
         row.first = row.detail.first().map(|x| x.0.clone());
         row
     }).collect();
+    {
+        // The passes whose colour 0 is RGBA16F: what lies behind it, how it begins and ends, and with what it is drawn.
+        let mut n: BTreeMap<String, (usize, BTreeSet<(u64, u64)>)> = BTreeMap::new();
+        for p in &used {
+            let of = |c: &RecAttachment| p.rec.textures.get(&c.texture).map_or(0, |t| t.pixel_format);
+            let mut c = p.rec.colors.clone();
+            c.sort_by_key(|c| c.index);
+            let Some(c0) = c.first().filter(|c| c.index == 0 && of(c) == 115) else { continue };
+            let names = p.rec.pipelines.values().map(|x| format!("{}+{}", x.vertex.name, x.fragment.as_ref().map_or("-", |f| f.name.as_str()))).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(",");
+            let t = &p.rec.textures[&c0.texture];
+            let k = format!("{:?} depth {} {}", c.iter().map(|c| (c.index, of(c), c.load, c.store, c.clear.map(f64::from_bits))).collect::<Vec<_>>(), p.depth, names);
+            let e = n.entry(k).or_default();
+            e.0 += 1;
+            e.1.insert((t.width, t.height));
+        }
+        println!("== passes into RGBA16F: (index, format, load action, store action, clear colour)");
+        for (k, (n, s)) in n { println!("{n:6} {k} | {} sizes, {:?} to {:?}", s.len(), s.iter().min_by_key(|s| s.0 * s.1).unwrap(), s.iter().max_by_key(|s| s.0 * s.1).unwrap()) }
+    }
     #[cfg(feature = "levels")]
     {
         // The passes taken that draw into a level: how large the level is, and with what.
