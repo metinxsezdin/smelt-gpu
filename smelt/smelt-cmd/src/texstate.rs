@@ -4,13 +4,15 @@
 
 /// Image formats with a captured hardware code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format { Rgba8, Bgra8, R8, A8, Rg8, Rgba16f, R32f, Astc4x4 }
+pub enum Format { Rgba8, Bgra8, R8, A8, Rg8, Rgba16f, R32f, Astc4x4,
+    /// B8G8R8A8 with the sRGB curve, linear images only.
+    Bgra8Srgb }
 
 impl Format {
     /// Look a format up by name; uncaptured names are refused with the name in the error.
     pub fn by_name(n: &str) -> Result<Format, String> {
         Ok(match n {
-            "rgba8" => Format::Rgba8, "bgra8" => Format::Bgra8, "r8" => Format::R8, "a8" => Format::A8, "rg8" => Format::Rg8,
+            "rgba8" => Format::Rgba8, "bgra8" => Format::Bgra8, "bgra8srgb" => Format::Bgra8Srgb, "r8" => Format::R8, "a8" => Format::A8, "rg8" => Format::Rg8,
             "rgba16f" => Format::Rgba16f, "r32f" => Format::R32f, "astc" | "astc4x4" => Format::Astc4x4,
             _ => return Err(format!("texture format {n} not captured")),
         })
@@ -20,6 +22,9 @@ impl Format {
         match self {
             Format::Rgba8 => (0x0c, [0, 1, 2, 3], 0, 0),
             Format::Bgra8 => (0x0c, [2, 1, 0, 3], 0x100, 0),
+            // capshare1: BGRA8's entry with word 4 bit 4 set, as in the sRGB target's state; as_bgra8 and as_srgb 780x1740_lin differ in
+            // that bit alone of the entry (4 sRGB sources, 8 BGRA8 ones).
+            Format::Bgra8Srgb => (0x0c, [2, 1, 0, 3], 0x110, 0),
             Format::R8 => (0x00, [0, 5, 5, 4], 0x100, 0),
             // cap6 f03_a8 (4x4 opt), capst a_a8_lin/opt (16x16), capa8 (16x16, 64x32, 333x179 opt x near/lin):
             // hardware format code 0x00 and word 4 0x100 as R8, channel map [0, 0, 0, R] (swizzle 0x5b40 -> bits 3-14).
@@ -33,7 +38,7 @@ impl Format {
     }
     /// Bytes per texel of the uncompressed formats.
     pub fn bpp(self) -> Option<u32> {
-        match self { Format::Rgba8 | Format::Bgra8 | Format::R32f => Some(4), Format::R8 | Format::A8 => Some(1), Format::Rg8 => Some(2),
+        match self { Format::Rgba8 | Format::Bgra8 | Format::Bgra8Srgb | Format::R32f => Some(4), Format::R8 | Format::A8 => Some(1), Format::Rg8 => Some(2),
                      Format::Rgba16f => Some(8), Format::Astc4x4 => None }
     }
 }
@@ -55,7 +60,8 @@ pub fn swizzle(f: Format, swz: &str) -> Result<u32, String> {
 /// Largest linear row length in texels the 18-bit field at +0xc bits 14-31 holds.
 pub const MAX_ROW_TEXELS: u32 = 1 << 18;
 
-/// Image entry. `pitch` Some(bytes) = linear image with that row pitch; None = optimal (twiddled). The optimal form
+/// Image entry. `pitch` Some(bytes) = linear image with that row pitch, which may be longer than the width [meas capshare1: BGRA8 and
+/// RGBA8 100, 300, 780 wide in rows of 128, 320, 800; RGBA16F in rows of 112, 304, 784]; None = optimal (twiddled). The optimal form
 /// for uncompressed images of 8x8 and more is not decoded and refused: its +8/+0xc hold no VA (+8 = 0x10000000 in all
 /// 8 capst/cap6 texture entries whatever the allocation; +0xc 0x40002000 or 0x4000a000, 2 values; the 32x32 attachment
 /// entries have +8 = 0 / 0x20000000), so where the texels are is not known (DRAWS-NOTES 2026-12-18 capst).
@@ -67,6 +73,7 @@ pub fn sampled_image(w: u32, h: u32, va: u64, f: Format, swz: &str, pitch: Optio
     let w1 = (w - 1) >> 5 | (h - 1) << 10;
     let stride = match pitch {
         None if f != Format::Astc4x4 && w >= 8 && h >= 8 => return Err("optimal image of 8x8 or more: the vendor stores it FBC-compressed (0xec table entry 1, header bytes + compressed 8x8 blocks, capmix3 t_*); descriptors in optimal_fbc_image, but the compression is not decoded so texels cannot be uploaded".into()),
+        None if f == Format::Bgra8Srgb => return Err("optimal BGRA8 sRGB image: only linear ones captured (capshare1)".into()),
         None => 0,
         Some(p) => {
             let bpp = f.bpp().ok_or("linear compressed image not captured")?;

@@ -30,6 +30,14 @@ use zerocopy::{FromBytes, IntoBytes};
 /// SHA-256 of hybrid/ios-pass-prediction.txt, written before plan_ios (2026-12-18).
 const PREDICTION_SHA256: &str = "6678c72a6866ff54e82a50cde06e80e7bb8102511075877e16cf229cbb0c0bf8";
 
+/// A 2D texture of one level, layer and sample.
+fn texture(pixel_format: u64, width: u64, height: u64, usage: u64) -> RecTexture {
+    let mut t = RecTexture::default();
+    (t.texture_type, t.pixel_format, t.width, t.height, t.usage) = (2, pixel_format, width, height, usage);
+    (t.depth, t.mipmap_level_count, t.sample_count, t.array_length) = (1, 1, 1, 1);
+    t
+}
+
 const RING_DATA: u64 = RGFX_CONTROL_RING_DATA_SIZE as u64;
 const PATIENCE: u32 = 20_000; // polls, 1 ms apart
 const CTX: u32 = 1;
@@ -612,8 +620,7 @@ fn record(name: &str) -> Option<(PassRecord, [u8; 32])> {
                 rec.buffers.insert(id(f[1]), RecBuffer::new(n(f[3]), move || std::fs::read(&path).ok()));
             }
             "texture" => {
-                rec.textures.insert(id(f[1]), RecTexture { texture_type: 2, pixel_format: n(f[2]), width: n(f[3]), height: n(f[4]),
-                    depth: 1, mipmap_level_count: 1, sample_count: 1, array_length: 1, usage: n(f[5]) });
+                rec.textures.insert(id(f[1]), texture(n(f[2]), n(f[3]), n(f[4]), n(f[5])));
             }
             "sampler" => {
                 samplers.insert(f[1].to_owned(), [n(f[2]), n(f[3]), n(f[4])]);
@@ -752,8 +759,7 @@ fn bridge_count2_commands() {
     let base = || {
         let mut rec = PassRecord::default();
         rec.colors.push(RecAttachment { index: 0, texture: 7, load: 2, store: 1, clear: [0f64; 4].map(f64::to_bits) });
-        rec.textures.insert(7, RecTexture { texture_type: 2, pixel_format: 80, width: 4, height: 4, depth: 1,
-            mipmap_level_count: 1, sample_count: 1, array_length: 1, usage: 4 });
+        rec.textures.insert(7, texture(80, 4, 4, 4));
         rec.buffers.insert(9, RecBuffer::new(64, || Some(vec![0u8; 64])));
         rec.buffers.insert(10, RecBuffer::new(64, || Some(vec![0u8; 64])));
         rec
@@ -800,7 +806,8 @@ fn bridge_count2_commands() {
         RecCmd::VertexBuffer { buffer: 9, offset: 0, index: 0 },
         RecCmd::FragmentBufferOffset { offset: 0, index: 0 },
     ])), "bridge-buffer-offset");
-    assert_eq!(class(&with(vec![RecCmd::DepthStencil { disabled: false }])), "bridge-depth-stencil");
+    // Without a depth or stencil attachment the state does nothing (70def6e).
+    assert!(body(&with(vec![RecCmd::DepthStencil { disabled: false }])).is_empty());
     assert_eq!(class(&with(vec![RecCmd::DrawInstanced { primitive: 3, start: 0, count: 3, instances: 2 }])), "bridge-instances");
     assert_eq!(class(&with(vec![
         RecCmd::DrawIndexedInstanced { primitive: 3, count: 3, index_type: 0, buffer: 9, offset: 0, instances: 0 },

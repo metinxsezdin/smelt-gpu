@@ -82,14 +82,13 @@ fn dmabuf_import_export() {
         assert_eq!(u32::from_le_bytes(p.input[20..24].try_into().unwrap()), 14, "name with its NUL");
         assert_eq!(a.size(), 0x10_0000);
         assert_eq!(a.kernel_size(), 0x10_0000);
-        let small = mem.import_dmabuf(place, 7, 0x4000, RW, "part").unwrap();
-        assert_eq!((small.size(), small.kernel_size()), (0x4000, 0x10_0000), "maps part, reports the whole dma-buf");
-        drop(small);
-        // asking for more than the dma-buf holds: the PMR is unreferenced, no map, device fine
-        let n = log.borrow().len();
-        assert!(matches!(mem.import_dmabuf(place, 7, 0x20_0000, RW, "big"), Err(Error::Input(_))));
-        let v: Vec<(u32, u32)> = log.borrow()[n..].iter().map(|p| (p.group, p.func)).collect();
-        assert_eq!(v, [(11, 0), (6, 7)]);
+        // Any other size than the dma-buf's: the PMR is unreferenced, no map (the kernel refuses a part of one), device fine
+        for size in [0x4000, 0xf_f000, 0x20_0000] {
+            let n = log.borrow().len();
+            assert!(matches!(mem.import_dmabuf(place, 7, size, RW, "part"), Err(Error::Input(_))));
+            let v: Vec<(u32, u32)> = log.borrow()[n..].iter().map(|p| (p.group, p.func)).collect();
+            assert_eq!(v, [(11, 0), (6, 7)]);
+        }
         assert!(!dev.is_poisoned());
         assert!(matches!(mem.import_dmabuf(place, -1, 0x1000, RW, "x"), Err(Error::Input(_))));
         // the reverse way: our allocation exported for ikernel

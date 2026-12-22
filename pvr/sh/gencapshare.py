@@ -2,8 +2,9 @@
 """Capture batch capshare: pictures in rows as targets and as sources (EXTERNAL-MEMORY.md, the cells marked [C]).
 Vendor Vulkan through captri19 (its capshare options), fulllog "log" mode: commands and buffers of every job.
 
-usage: gencapshare.py OUTDIR          makes OUTDIR (must not exist, not inside git): push/, jobs.txt, pred.txt, README.txt
-       gencapshare.py --cells         prints which cell each job is for
+usage: gencapshare.py BATCH OUTDIR    makes OUTDIR (must not exist, not inside git): push/, jobs.txt, pred.txt, README.txt
+       gencapshare.py BATCH --cells   prints which cell each job is for
+BATCH 1: capshare1 (run 2026-12-22, 44 of 44 pictures right). BATCH 2: the sizes its reader still missed, all small.
 
 What decides the jobs:
   - Plain LINEAR images always have rows of exactly their width, and none of our formats may be filtered there (memq1). So every longer
@@ -37,10 +38,10 @@ def nm(s): return '%dx%d' % s
 def wh(s): return 'width=%d height=%d' % s
 
 
-def target(s, ahb=None):
+def target(s, ahb=None, fmt='bgra8'):
     """Colour 0 cleared, the centred triangle drawn. ahb: None = plain linear, 0/1 = AHardwareBuffer with that wantpad."""
-    job('BGRA8 target' + (', AHardwareBuffer' if ahb is not None else ''), ('at' if ahb is not None else 't') + '_bgra8_' + nm(s),
-        '%s format=bgra8 colour=0x%08x %s' % (where(ahb), K, wh(s)))
+    job(fmt.upper() + ' target' + (', AHardwareBuffer' if ahb is not None else ''), '%s_%s_%s' % ('at' if ahb is not None else 't', fmt, nm(s)),
+        '%s format=%s colour=0x%08x %s' % (where(ahb), fmt, K, wh(s)))
 
 
 def where(ahb): return 'tiling=linear' if ahb is None else 'ahb=1 wantpad=%d' % ahb
@@ -75,50 +76,70 @@ def source(fmt, s, filt='nearest', ahb=None):
 
 
 S, M, L, E, T = (100, 36), (300, 300), (780, 1740), (64, 64), (96, 48)
-# Small and plain first, the first AHardwareBuffer second, the large ones last: a stop loses as little as possible.
-target(E); target(E, 0); target(S, 1)
-source('bgra8', T); source('bgra8', T, ahb=0)
-source('bgra8', S, ahb=1); source('bgra8', S, 'linear', 1); source('rgba8', S, ahb=1); source('rgba8', S, 'linear', 1)
-source('rgba16f', S); source('rgba16f', S, ahb=1); source('r32f', S); source('bgra8srgb', S)
-half((104, 32)); srgb(E); three(False, None, E); three(False, 0, E); three(False, None, S); target(M, 1)
-source('bgra8', M, ahb=1); source('rgba8', M, ahb=1); source('rgba16f', M); source('rgba16f', M, ahb=1); source('r32f', M); source('bgra8srgb', M)
-srgb((512, 224))
-target(L); target(L, 1); three(False, None); three(True, None); three(False, 1); three(True, 1)
-source('bgra8', L, ahb=1); source('bgra8', L, 'linear', 1); source('rgba8', L, ahb=1)
-half(L); half(L, 1); source('rgba16f', L); source('rgba16f', L, ahb=1); source('rgba16f', L, 'linear', 1)
-source('r32f', L); source('bgra8srgb', L); srgb(L); source('bgra8srgb', L, 'linear', 1)
 
-README = '''capshare1 (prepared 2026-12-22 by pvr/sh/gencapshare.py, NOT run). %(n)d vendor Vulkan captures (log mode): pictures in rows as targets and
+
+def batch1():
+    # Small and plain first, the first AHardwareBuffer second, the large ones last: a stop loses as little as possible.
+    target(E); target(E, 0); target(S, 1)
+    source('bgra8', T); source('bgra8', T, ahb=0)
+    source('bgra8', S, ahb=1); source('bgra8', S, 'linear', 1); source('rgba8', S, ahb=1); source('rgba8', S, 'linear', 1)
+    source('rgba16f', S); source('rgba16f', S, ahb=1); source('r32f', S); source('bgra8srgb', S)
+    half((104, 32)); srgb(E); three(False, None, E); three(False, 0, E); three(False, None, S); target(M, 1)
+    source('bgra8', M, ahb=1); source('rgba8', M, ahb=1); source('rgba16f', M); source('rgba16f', M, ahb=1); source('r32f', M); source('bgra8srgb', M)
+    srgb((512, 224))
+    target(L); target(L, 1); three(False, None); three(True, None); three(False, 1); three(True, 1)
+    source('bgra8', L, ahb=1); source('bgra8', L, 'linear', 1); source('rgba8', L, ahb=1)
+    half(L); half(L, 1); source('rgba16f', L); source('rgba16f', L, ahb=1); source('rgba16f', L, 'linear', 1)
+    source('r32f', L); source('bgra8srgb', L); srgb(L); source('bgra8srgb', L, 'linear', 1)
+
+
+def batch2():
+    """What capshare1 left with fewer than 3 sizes, and RGBA8 targets in longer rows, which it did not have at all."""
+    target(S); source('bgra8', S); source('bgra8', M)
+    for s in (S, (200, 120), M): target(s, 1, 'rgba8')
+    for s in (S, M): half(s, 1); three(False, 1, s); three(True, 1, s)
+
+
+README = '''%(name)s (prepared 2026-12-22 by pvr/sh/gencapshare.py, NOT run). %(n)d vendor Vulkan captures (log mode): pictures in rows as targets and
 as sources, plain LINEAR memory and AHardwareBuffers. They are for the cells marked [C] in EXTERNAL-MEMORY.md; pred.txt names the cell of each job.
 push/captri = pvr/captri19.c with its capshare options, NDK android33-clang -O2 -s -Wall -Wextra -Werror -lvulkan -lnativewindow -lm,
 sha256 %(sha)s; .so files = pvr/fulllog_gfx.c, vadump_gfx.c as in %(so)s.
 Every job checks its own picture: RESULT PASS or FAIL. FAIL also when an AHardwareBuffer's rows are not as the job needs them, or when the
 buffer read by the CPU differs from the copy. RESULT SKIP: an extension is missing.
-New against earlier packages: %(a)d jobs allocate an AHardwareBuffer (gralloc), import it into Vulkan and use it on the GPU, under the call logger.
-memq1 did the same allocations and imports without a draw and without the logger; shadow117 drew into such a buffer. captri asks for 2 device
+%(a)d jobs allocate an AHardwareBuffer (gralloc), import it into Vulkan and use it on the GPU, under the call logger.
+%(before)s captri asks for 2 device
 extensions there. The logger reads every mapping whose name has "dmabuf", so also the CPU's view of these buffers, if it is mapped then.
 The logger's own calls and all plain jobs are as before. No submit of ours: all GPU work is the vendor driver's.
-Expected: about 1.5 to 2.5 s a job, 1 to 2 minutes in all; about 250 to 350 MB come over adb (18 jobs of 10 to 20 MB), USB is safer than Wi-Fi.
-Check without the phone:  python3 pvr/sh/runcap.py $PVRSP/capshare1 --list
+%(time)s
+Check without the phone:  python3 pvr/sh/runcap.py $PVRSP/%(name)s --list
 Run (one line; iOS off; it does not move PHONE-STOP):
   %(cmd)s
 runcap stops on a hang (30 s a job), signal, reboot, device lost and iOS on. A FAIL picture does not stop it: the words are the measurement.
 After a stop, "--from NAME" goes on after the job that stopped; do that only after the user's yes.
-Read the result:  sh %(repo)s/pvr/tools/capshare-read/read.sh $PVRSP/capshare1 $PVRSP/cap21 $PVRSP/cap30
-(cap21 and cap30: earlier captures that give two cells their other sizes)
+Read the result:  sh %(repo)s/pvr/tools/capshare-read/read.sh %(read)s
+(all of them: the earlier captures give the cells their other sizes)
 '''
-CMD = ('S=/Users/ecemnurerdem/idroid-build/PHONE-STOP; H=/Users/ecemnurerdem/idroid-build/phonelock.sh; export ANDROID_SERIAL=172.19.5.82:5555; '
-       'PVRSP=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17; \\\n  [ ! -e $S ] && (cd $PVRSP/capshare1 && shasum -a 256 -c pred.sha256) && $H take capshare1 30 && '
-       '{ [ "$(adb shell \'ps -A | grep -c libikernel\' </dev/null | tr -d \'\\r\')" = 0 ] && \\\n  (cd %s && python3 pvr/sh/runcap.py $PVRSP/capshare1 '
-       '--phone /data/local/tmp/smeltcapshare1 </dev/null); $H release capshare1; }')
+CMD = ('S=/Users/ecemnurerdem/idroid-build/PHONE-STOP; H=/Users/ecemnurerdem/idroid-build/phonelock.sh; export ANDROID_SERIAL=${ANDROID_SERIAL:-172.19.5.82:5555}; '
+       'PVRSP=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17; \\\n  [ ! -e $S ] && (cd $PVRSP/NAME && shasum -a 256 -c pred.sha256) && $H take NAME 30 && '
+       '{ [ "$(adb shell \'ps -A | grep -c libikernel\' </dev/null | tr -d \'\\r\')" = 0 ] && \\\n  (cd %s && python3 pvr/sh/runcap.py $PVRSP/NAME '
+       '--phone /data/local/tmp/smeltNAME </dev/null); $H release NAME; }')
+
+
+BATCH = {
+    '1': (batch1, 'memq1 did the same allocations and imports without a draw and without the logger; shadow117 drew into such a buffer.',
+          'Measured: 16 minutes over Wi-Fi (11 s a small job, 30 s and more a 780x1740 one).', ('cap21', 'cap30')),
+    '2': (batch2, 'capshare1 did the same with 23 jobs, no stop.', 'Expected: 2 to 3 minutes over Wi-Fi (small jobs took 11 s each in capshare1).', ('capshare1', 'cap21', 'cap30')),
+}
 
 
 def main():
+    if len(sys.argv) != 3 or sys.argv[1] not in BATCH: print(__doc__); return 2
+    make, before, time, others = BATCH[sys.argv.pop(1)]; make()
     if sys.argv[1:] == ['--cells']:
         for c, n, _, _ in J: print('%-26s %s' % (n, c))
         return 0
-    if len(sys.argv) != 2 or sys.argv[1].startswith('-'): print(__doc__); return 2
-    out = os.path.abspath(sys.argv[1]); so = 'capfmt81/push'
+    if sys.argv[1].startswith('-'): print(__doc__); return 2
+    out = os.path.abspath(sys.argv[1]); name = os.path.basename(out); so = 'capfmt81/push'
     if os.path.exists(out): print('refused: %s exists' % out); return 1
     if not subprocess.run(['git', '-C', os.path.dirname(out), 'rev-parse', '--git-dir'], capture_output=True).returncode: print('refused: inside a git repository'); return 1
     push = os.path.join(out, 'push'); os.makedirs(push)
@@ -130,7 +151,7 @@ def main():
             open(os.path.join(d, fn), 'w').write(src)
             subprocess.run([G.GLSLC, '--target-env=vulkan1.1', '-fshader-stage=' + st, os.path.join(d, fn), '-o', os.path.join(d, fn + '.spv')], check=True)
     with open(out + '/jobs.txt', 'w') as j, open(out + '/pred.txt', 'w') as p:
-        j.write('# capshare1: pictures in rows, plain and AHardwareBuffer (pvr/sh/gencapshare.py)\n')
+        j.write('# %s: pictures in rows, plain and AHardwareBuffer (pvr/sh/gencapshare.py)\n' % name)
         p.write('Every job: RESULT PASS. Words: as smelt-cmd of commit %s builds them; pvr/tools/capshare-read compares.\n'
                 'AHardwareBuffer rows (a guess from memq1): the next multiple of 128 bytes.\n' %
                 subprocess.run(['git', '-C', HERE, 'log', '-1', '--format=%h', '--', '../../smelt/smelt-cmd'], capture_output=True, text=True).stdout.strip())
@@ -139,7 +160,8 @@ def main():
     sha = lambda f: hashlib.sha256(open(f, 'rb').read()).hexdigest()
     open(out + '/pred.sha256', 'w').write('%s  pred.txt\n' % sha(out + '/pred.txt'))
     repo = '/Users/ecemnurerdem/pixel10-powervr-driver'  # runcap.py is the same on main; the package needs nothing else from the repository
-    open(out + '/README.txt', 'w').write(README % dict(n=len(J), a=sum('ahb=1' in x[2] for x in J), sha=sha(push + '/captri'), so=so, repo=os.path.dirname(PVR), cmd=CMD % repo))
+    open(out + '/README.txt', 'w').write(README % dict(n=len(J), a=sum('ahb=1' in x[2] for x in J), sha=sha(push + '/captri'), so=so, repo=os.path.dirname(PVR),
+        name=name, before=before, time=time, read=' '.join('$PVRSP/' + x for x in (name,) + others), cmd=(CMD % repo).replace('NAME', name)))
     print('%d jobs in %s' % (len(J), out)); return 0
 
 

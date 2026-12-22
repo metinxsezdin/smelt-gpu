@@ -332,6 +332,22 @@ mod draw {
             let ts = snap.bufs.iter().any(is_ts);
             hidden(d).into_iter().filter(|h| h.0 != d.layout.image && !(ts && h.0 >= TS.0 && h.0 < TS.0 + TS.1)).collect()
         }
+        /// A buffer of the job's that a session would not hold, or a texture's address would hide, and what lies there: its GPU
+        /// would read zeros or another's bytes at the address. shadow125 hung on one, the draw's state block. A page the draw no
+        /// longer reads may lie under the target, which keeps the address mapped (1321 frames of shadow124 were so).
+        pub fn lost(d: &Desc, snap: &Snapshot, textures: &[Tex]) -> Option<String> {
+            let mut over: Vec<(u64, u64, &str)> = gpu_only(d, snap).iter().map(|h| (h.0, h.1, h.3)).collect();
+            over.extend([(d.layout.image, d.layout.image_size, "the target"), (VA_SPILL, 0x24_0000, "the spill buffer")]);
+            over.extend(textures.iter().map(|t| (t.va, t.len, "a texture")));
+            snap.bufs.iter().filter(|b| !is_ts(b)).find_map(|b| {
+                let r = (b.va, 4 * b.words.len() as u64);
+                let o = over.iter().find(|o| overlap(r, (o.0, o.1)))?;
+                if o.0 == d.layout.image && r.0 >= o.0 && r.0 + r.1 <= o.0 + o.1 && crate::guest_tex::unread(snap, b.va) {
+                    return None;
+                }
+                Some(format!("the job's buffer {:#x} lies under {} ({:#x}+{:#x})", b.va, o.2, o.0, o.1))
+            })
+        }
         fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
             a.0 < b.0 + b.1 && b.0 < a.0 + a.1
         }
@@ -419,8 +435,7 @@ mod draw {
 
             /// Imports the dma-bufs of `textures` that the session does not hold at their addresses yet. To be called before
             /// `frame`, with nothing of the session's running (each frame waits its fences). An error: the kernel or the address
-            /// table refused; no frame's state changed, but a refusal of the kernel's ends the connection ([`Session::dead`]).
-            /// The CPU never writes this memory through a cache, so nothing is cleaned.
+            /// table refused, and nothing was submitted. The CPU never writes this memory through a cache, so nothing is cleaned.
             pub fn bring(&mut self, textures: &[Tex]) -> std::result::Result<(), String> {
                 for t in textures {
                     let Some((id, fd)) = t.dmabuf else { continue };
@@ -438,11 +453,6 @@ mod draw {
                         self.frames_in.len());
                 }
                 Ok(())
-            }
-
-            /// The connection takes no more calls (a call of it failed).
-            pub fn dead(&self) -> bool {
-                self.dev.is_poisoned()
             }
 
             /// Gives back the frames' dma-bufs: the session is not used again.
@@ -599,10 +609,28 @@ mod draw {
                     b(hid[0].0, 0x333), b(TS.0, 1 << 63 | 0x1833)] };
                 let got: Vec<u64> = wanted(&d, &snap, &gpu_only(&d, &snap)).iter().map(|b| b.va).collect();
                 assert_eq!(got, [0xda_0001_a000, TS.0]);
+                // Each it would not keep is named; one more, and the frame is refused.
+                let one = |b: &Buf| Snapshot { parts: Default::default(), bufs: vec![b.clone()] };
+                let why = |i: usize| lost(&d, &one(&snap.bufs[i]), &[Tex { va: 0xda_0001_a800, ptr: std::ptr::null_mut(), len: 0x1000, dmabuf: None }]);
+                assert!(why(0).unwrap().contains("a texture") && why(1).unwrap().contains("the target") && why(2).unwrap().contains("the spill"));
+                assert!(why(3).is_some() && why(4).is_none());
+                assert_eq!(lost(&d, &one(&snap.bufs[0]), &[]), None);
+                // The scratch draw's vertices, once replaced, may lie under the target; nothing else, and nowhere else.
+                let mut under = one(&b(d.layout.image + 0x7_3000, 0x333));
+                assert!(lost(&d, &under, &[]).is_some());
+                let pushed = |va: u64| vec![(va - 0x8000_0000) as u32, 0x7f];
+                under.parts.insert(crate::guest_tex::UNREAD, pushed(d.layout.image + 0x7_0000));
+                assert_eq!(lost(&d, &under, &[]), None);
+                under.parts.insert(crate::guest_tex::UNREAD, pushed(d.layout.image + 0x6_3000));
+                assert!(lost(&d, &under, &[]).is_some());
+                under.bufs[0].va = VA_SPILL;
+                under.parts.insert(crate::guest_tex::UNREAD, pushed(VA_SPILL));
+                assert!(lost(&d, &under, &[]).unwrap().contains("the spill"));
             }
 
-            /// The recorder, which counts what is imported and given back, and refuses descriptor 9.
-            struct Fds(smelt_kmd::transport::Recorder, std::sync::Arc<std::sync::Mutex<Vec<i32>>>);
+            /// The recorder, which notes the descriptors imported (each of 0x530000 bytes, the screen's of the target's) and the kicks,
+            /// and refuses descriptor 9.
+            struct Fds(smelt_kmd::transport::Recorder, std::sync::Arc<std::sync::Mutex<Vec<i32>>>, std::sync::Arc<std::sync::Mutex<Vec<()>>>);
             impl smelt_kmd::Transport for Fds {
                 fn drm_version(&self, v: &mut smelt_kmd::abi::DrmVersion) -> std::result::Result<(), i32> {
                     self.0.drm_version(v)
@@ -616,9 +644,13 @@ mod draw {
                             return Err(22);
                         }
                     }
+                    if (call.group, call.func) == (130, 10) {
+                        self.2.lock().unwrap().push(());
+                    }
                     self.0.bridge(call, input, output)?;
                     if (call.group, call.func) == (11, 0) {
-                        output[8..16].copy_from_slice(&0x100_0000u64.to_le_bytes());
+                        let size = if self.1.lock().unwrap().last() == Some(&3) { 0x52_e000u64 } else { 0x53_0000 };
+                        output[8..16].copy_from_slice(&size.to_le_bytes());
                     }
                     Ok(())
                 }
@@ -640,10 +672,10 @@ mod draw {
                 }
             }
 
-            /// A frame's dma-buf is imported once and kept; another at its address takes its place; one the kernel refuses is a
-            /// refusal by name after which the next frame gets a new session, and nothing counts as a hang.
+            /// A frame's dma-buf is imported once and kept; another at its address takes its place; after a refused
+            /// import nothing is submitted, no session made and no connection opened.
             #[test]
-            fn a_frames_dma_buf_is_imported_once_and_a_refusal_is_no_hang() {
+            fn a_frames_dma_buf_is_imported_once_and_nothing_follows_a_refusal() {
                 use crate::pvrexec::{ExecError, HostRegion, KnownShaders, PvrExecutor};
                 use reims_vgpu_vulkan::offload::LateDmaBuf;
                 use std::sync::{Arc, Mutex};
@@ -653,19 +685,23 @@ mod draw {
                     snap.parts.insert(part, vec![0; 0x200]);
                 }
                 let parts = Snapshot { parts: snap.parts.clone(), bufs: Vec::new() };
-                let fds = Arc::new(Mutex::new(Vec::new()));
-                let (f, opened) = (fds.clone(), Arc::new(Mutex::new(0)));
-                let o = opened.clone();
-                // SAFETY: never read, as the frames go into a dma-buf.
-                let region = unsafe { HostRegion::new(std::ptr::null_mut(), 0, None) };
-                let exec = PvrExecutor::new(Box::new(move || {
-                    *o.lock().unwrap() += 1;
-                    Ok(Box::new(Fds(smelt_kmd::transport::Recorder::new(false), f.clone())) as Box<dyn smelt_kmd::Transport>)
-                }), "".into(), KnownShaders::default(), region);
+                let kicks = Arc::new(Mutex::new(Vec::new()));
+                let executor = || {
+                    let (fds, opened) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(0)));
+                    let (f, o, k) = (fds.clone(), opened.clone(), kicks.clone());
+                    // SAFETY: never read, as the frames go into a dma-buf.
+                    let region = unsafe { HostRegion::new(std::ptr::null_mut(), 0, None) };
+                    let exec = PvrExecutor::new(Box::new(move || {
+                        *o.lock().unwrap() += 1;
+                        Ok(Box::new(Fds(smelt_kmd::transport::Recorder::new(false), f.clone(), k.clone())) as Box<dyn smelt_kmd::Transport>)
+                    }), "".into(), KnownShaders::default(), region);
+                    (exec, fds, opened)
+                };
+                let (exec, fds, opened) = executor();
                 const SCREEN: i32 = 3;
                 let kept = Arc::new(());
                 let tex = |id: u64, fd: i32, va: u64| {
-                    let r = HostRegion::of_dmabuf(LateDmaBuf { id, fd, offset: 0, size: 0x53_0000 }, 0x52_e000, kept.clone());
+                    let r = HostRegion::of_dmabuf(LateDmaBuf { id, fd, offset: 0, size: 0x53_0000 }, 0x53_0000, kept.clone());
                     vec![(va, Arc::new(r))]
                 };
                 let (a, b) = (0x80_0600_0000u64, 0x80_0680_0000u64);
@@ -681,18 +717,28 @@ mod draw {
                 exec.run_screen(&d, &snap, &tex(2, 5, b), SCREEN).unwrap();
                 assert_eq!(took(&fds), [5, SCREEN, 5, SCREEN, SCREEN]);
                 assert_eq!(*opened.lock().unwrap(), 1);
-                // Over another buffer of the session: refused by our own table, and the session goes on.
-                let e = exec.run_screen(&d, &snap, &tex(4, 5, d.layout.vertex), SCREEN).unwrap_err();
-                assert!(matches!(&e, ExecError::Import(why) if why.contains("frame buffer 4")), "{e:?}");
+                // Over another buffer of the session: refused by our own table before any call, and the session goes on.
+                let e = exec.run_screen(&d, &snap, &tex(4, 5, 0xda_0001_a000), SCREEN).unwrap_err();
+                assert!(matches!(&e, ExecError::Overlap(why) if why.contains("0xda0001a000 lies under a texture")), "{e:?}");
                 assert!(took(&fds).is_empty() && !exec.hung());
-                // The kernel's no ends the connection: nothing is kicked, and the next frame has a new session.
-                let e = exec.run_screen_with_changes(&d, &parts, &[], &tex(5, 9, a), SCREEN).unwrap_err();
-                assert!(matches!(&e, ExecError::Import(why) if why.contains("frame buffer 5")), "{e:?}");
-                assert_eq!(took(&fds), [9]);
-                assert!(!exec.hung());
-                assert_eq!(exec.run_screen_with_changes(&d, &parts, &[], &[], SCREEN), Ok(None));
-                exec.run_screen(&d, &snap, &tex(1, 5, a), SCREEN).unwrap();
-                assert_eq!((took(&fds), *opened.lock().unwrap()), (vec![5, SCREEN], 2));
+                // A size that is not the dma-buf's, and the kernel's own no: the end, by either way in, for every kind of frame.
+                for refused in [LateDmaBuf { id: 5, fd: 5, offset: 0, size: 0x52_e000 }, LateDmaBuf { id: 5, fd: 9, offset: 0, size: 0x53_0000 }] {
+                    let (exec, fds, opened) = executor();
+                    let sent = kicks.lock().unwrap().len();
+                    let bad = vec![(a, Arc::new(HostRegion::of_dmabuf(refused, refused.size as usize, ())))];
+                    let e = exec.run_screen(&d, &snap, &bad, SCREEN).unwrap_err();
+                    assert!(matches!(&e, ExecError::Import(why) if why.contains("frame buffer 5")), "{e:?}");
+                    assert!(exec.hung());
+                    for textures in [vec![], tex(1, 5, a)] {
+                        assert_eq!(exec.run_screen(&d, &snap, &textures, SCREEN), Err(ExecError::Hung));
+                        assert_eq!(exec.run_screen_with_changes(&d, &parts, &[], &textures, SCREEN), Err(ExecError::Hung));
+                    }
+                    assert_eq!((took(&fds), *opened.lock().unwrap(), kicks.lock().unwrap().len()), (vec![refused.fd], 1, sent));
+                }
+                // Nor is a second session made for another layout.
+                snap.bufs[0].va += 0x1000;
+                assert!(matches!(exec.run_screen(&d, &snap, &[], SCREEN), Err(ExecError::Region(_))));
+                assert_eq!(*opened.lock().unwrap(), 1);
                 // No region was kept for good.
                 assert_eq!(Arc::strong_count(&kept), 1);
             }
@@ -702,6 +748,12 @@ mod draw {
 
 pub use draw::classify;
 pub use draw::job::Timing;
+
+/// `draw::job::lost` for a job with no texture.
+#[cfg(test)]
+pub(crate) fn lost(d: &Desc, snap: &Snapshot) -> Option<String> {
+    draw::job::lost(d, snap, &[])
+}
 
 /// Metal's pixel formats the executor renders to.
 const BGRA8: u64 = 80;
@@ -893,8 +945,10 @@ pub enum ExecError {
     VendorData(String),
     /// smelt-kmd failed (bridge call, kernel).
     Kmd(String),
-    /// The kernel or the address table refused a frame's dma-buf: nothing was submitted, and a copy of the frame can be.
+    /// The kernel or the address table refused a frame's dma-buf: nothing was submitted, and nothing will be.
     Import(String),
+    /// A buffer of the job's has no place in the session (`draw::job::lost`): no call was made.
+    Overlap(String),
     /// A fence did not signal in time, or signalled after a limit. Nothing was freed. `timing` holds what was
     /// measured; `picture_read`: the fences did signal and the texture's CPU copy holds the picture.
     Hang { what: &'static str, after_us: u64, timed_out: bool, timing: Timing, picture_read: bool },
@@ -919,6 +973,7 @@ impl ExecError {
             ExecError::VendorData(_) => "VendorData",
             ExecError::Kmd(_) => "Kmd",
             ExecError::Import(_) => "Import",
+            ExecError::Overlap(_) => "Overlap",
             ExecError::Hang { .. } => "Hang",
             ExecError::Hung => "Hung",
             ExecError::PassLimit(_) => "PassLimit",
@@ -945,6 +1000,7 @@ impl ExecError {
             ExecError::Hung => 14,
             ExecError::PassLimit(_) => 15,
             ExecError::Import(_) => 16,
+            ExecError::Overlap(_) => 17,
         };
         NsErrorText { domain: "SmeltPvrExecutor".into(), code, description: format!("{}: {self:?}", self.name()) }
     }
@@ -984,6 +1040,9 @@ pub struct PvrExecutor {
     pub hang_us: u64,
     /// Hang limit from just before the kick call (µs); default 20000.
     pub total_us: u64,
+    /// The most screen sessions; default 1. Each holds its GPU memory until the process ends, and a second in one process has never
+    /// drawn a frame on the phone (shadow125's hung).
+    pub max_sessions: u32,
     state: Mutex<State>,
 }
 
@@ -999,6 +1058,7 @@ impl PvrExecutor {
             wait_ms: 1000,
             hang_us: 5000,
             total_us: 20000,
+            max_sessions: 1,
             state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new(), session: None, sessions: 0 }),
         }
     }
@@ -1270,20 +1330,14 @@ impl PvrExecutor {
         }
     }
 
-    /// The session's end of a frame's dma-bufs, before anything of the frame. A refusal is no hang: nothing runs, and a session
-    /// whose connection it ended is replaced at the next frame.
+    /// The session's end of a frame's dma-bufs, before anything of the frame. A refusal ends the executor as a hang does, whether
+    /// or not the connection lives: nothing is submitted after it, by this session or another.
     fn bring(st: &mut State, tex: &[draw::job::Tex]) -> Result<(), ExecError> {
         let Some(s) = st.session.as_mut() else { return Ok(()) };
         let r = s.bring(tex);
-        if r.is_err() && s.dead() {
-            // Its drops would send nothing, and the kernel frees it with the process, as after a hang.
-            std::mem::forget(st.session.take());
-        }
+        st.hung |= r.is_err();
         r.map_err(ExecError::Import)
     }
-
-    /// The most sessions of one process: each holds its GPU memory until the process ends.
-    const MAX_SESSIONS: u32 = 4;
 
     /// As `run_replay_to` into the dma-buf `screen`, in a session kept between frames (`draw::job::Session`): the contexts and
     /// buffers are made once. `textures` must be regions kept for good (`guest_tex`'s ring) or dma-bufs.
@@ -1297,8 +1351,12 @@ impl PvrExecutor {
             draw::job::JobError::Kmd(e) => ExecError::Kmd(e.to_string()),
             draw::job::JobError::Hang { what, after_us, timed_out, timing, picture_read } => ExecError::Hang { what, after_us, timed_out, timing, picture_read },
         };
+        let tex: Vec<_> = textures.iter().map(|(va, h)| h.tex(*va)).collect();
+        if let Some(why) = draw::job::lost(d, snap, &tex) {
+            return Err(ExecError::Overlap(why));
+        }
         if !st.session.as_ref().is_some_and(|s| s.fits(d, snap)) {
-            if st.sessions >= Self::MAX_SESSIONS {
+            if st.sessions >= self.max_sessions {
                 return Err(ExecError::Region(format!("{} sessions made: the layout keeps changing", st.sessions)));
             }
             let t = (self.transport)().map_err(ExecError::Kmd)?;
@@ -1308,11 +1366,17 @@ impl PvrExecutor {
                 old.let_go();
                 std::mem::forget(old);
             }
-            let new = draw::job::Session::new(dev, d, snap).map_err(kmd)?;
+            let new = match draw::job::Session::new(dev, d, snap) {
+                Ok(new) => new,
+                Err(e) => {
+                    // Its connection is dead, and no other follows a dead one.
+                    st.hung = true;
+                    return Err(kmd(e));
+                }
+            };
             eprintln!("smelt-hybrid: session {} made", st.sessions);
             st.session = Some(new);
         }
-        let tex: Vec<_> = textures.iter().map(|(va, h)| h.tex(*va)).collect();
         Self::bring(&mut st, &tex)?;
         let Some(s) = st.session.as_mut() else { return Err(ExecError::Hung) };
         // SAFETY: the regions are the ring's, which are never unmapped (this function's contract).
