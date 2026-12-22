@@ -218,9 +218,11 @@ pub struct GrabCompiler {
 }
 
 /// The same pipeline gives these on some boots and a good draw on others (displayPresent, 2026-12-21/22: the snapshot can be another
-/// kick's), so they are tried again.
+/// kick's), so they are tried again. So do draws while iOS works the GPU hard: memory of the draw missing from the snapshot, or no stream of it
+/// (ui7: 15 pipelines, each lost at its first try; the same pipelines were good in ui3 to ui5).
 pub fn may_pass(e: &str) -> bool {
-    ["reach: state block not mapped", "vendor: state block", "vendor: no USC program reached"].iter().any(|p| e.starts_with(p))
+    ["reach: state block not mapped", "reach: 0xed entry not mapped", "vendor: state block", "vendor: no USC program reached"].iter().any(|p| e.starts_with(p))
+        || e.starts_with("vendor: 0 streams name the kick's state block") || (e.contains(" words at 0x") && e.ends_with(" not mapped"))
 }
 
 pub type Find = fn(&Snapshot) -> Result<VendorFound, String>;

@@ -358,11 +358,20 @@ impl Settings {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Compile {
-    Asked,
+    /// Asked for, after this many rounds of tries that failed.
+    Asked(u32),
     /// The worker's pipeline of this number.
     Done(usize),
     Refused(No),
+    /// Every try of these many rounds gave a snapshot without the draw, the last then: asked for again after [`GRAB_AGAIN`].
+    Later(No, u32, Instant),
 }
+
+/// The class of a compile whose tries all failed for a reason that passes (`vendorgrab::may_pass`).
+const BUSY: &str = "ui-grab";
+/// How long such a pipeline rests, and how many rounds it gets.
+const GRAB_AGAIN: Duration = Duration::from_secs(3);
+const GRAB_ROUNDS: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turn {
@@ -492,14 +501,26 @@ impl Ui {
         for q in &p.pipelines {
             match s.compiles.iter().find(|(x, _)| Arc::ptr_eq(x, q) || x == q).map(|x| x.1.clone()) {
                 Some(Compile::Done(_)) => {}
-                Some(Compile::Asked) => ready = false,
+                Some(Compile::Asked(_)) => ready = false,
+                Some(Compile::Later(why, rounds, at)) => {
+                    if at.elapsed() < GRAB_AGAIN {
+                        s.refuse(why);
+                        return false;
+                    }
+                    ready = false;
+                    if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, q) || x == q) {
+                        x.1 = Compile::Asked(rounds);
+                        let q = Arc::clone(&x.0);
+                        self.send(Message::Compile(q));
+                    }
+                }
                 Some(Compile::Refused(why)) => {
                     s.refuse(why);
                     return false;
                 }
                 None => {
                     ready = false;
-                    s.compiles.push((Arc::clone(q), Compile::Asked));
+                    s.compiles.push((Arc::clone(q), Compile::Asked(0)));
                     self.send(Message::Compile(Arc::clone(q)));
                 }
             }
@@ -588,7 +609,7 @@ impl State {
     fn summary(&mut self, now: bool) {
         let c = &self.counts;
         let done = |f: fn(&Compile) -> bool| self.compiles.iter().filter(|(_, x)| f(x)).count();
-        let compiled = (done(|x| matches!(x, Compile::Done(_))), done(|x| matches!(x, Compile::Refused(_))), done(|x| *x == Compile::Asked));
+        let compiled = (done(|x| matches!(x, Compile::Done(_))), done(|x| matches!(x, Compile::Refused(_) | Compile::Later(..))), done(|x| matches!(x, Compile::Asked(_))));
         let key = format!("{} {} {} {compiled:?} {} {}", c.submitted, c.equal, c.different, c.refused.len(), c.seen / 2000);
         if !now && self.said.as_ref().is_some_and(|(at, k)| *k == key || at.elapsed() < Duration::from_secs(5)) {
             return;
@@ -732,7 +753,12 @@ impl Worker {
                     }
                     let mut s = ui.state();
                     if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, &p)) {
-                        x.1 = match got { Ok(i) => Compile::Done(i), Err(e) => Compile::Refused(e) };
+                        let rounds = match x.1 { Compile::Asked(n) => n + 1, _ => 1 };
+                        x.1 = match got {
+                            Ok(i) => Compile::Done(i),
+                            Err(e) if e.0 == BUSY && rounds < GRAB_ROUNDS => Compile::Later(e, rounds, Instant::now()),
+                            Err(e) => Compile::Refused(e),
+                        };
                     }
                 }
                 Message::Pass(t) => {
@@ -779,7 +805,7 @@ impl Worker {
                 Err(e) => return no("ui-compile", format!("{name}: {e}")),
             }
         }
-        no("ui-compile", format!("{name}: {last}"))
+        no(BUSY, format!("{name}: {last}"))
     }
 
     /// Draws `t` and compares. Whatever goes wrong before the submit is a refusal; after it, the end of the run.
@@ -1224,6 +1250,27 @@ pub(crate) mod tests {
             (Some("4001"), usual), (Some("2000-1500"), usual), (Some("many"), usual), (Some(""), usual), (Some("-5"), usual)] {
             assert_eq!(triangle_range(v), want, "{v:?}");
         }
+    }
+
+    /// A pipeline whose snapshots never held its draw rests, is asked for again, and is refused for good only after its last round.
+    #[test]
+    fn a_grab_lost_to_a_busy_gpu_is_tried_again_later() {
+        let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
+        for e in ["vendor: 0 streams name the kick's state block 0x8028734170", "1 words at 0x80032de400 not mapped", "128 words at 0xda00020000 not mapped",
+            "reach: state block not mapped (stb=0x8002e54160)"] {
+            assert!(crate::vendorgrab::may_pass(e), "{e}");
+        }
+        assert!(!crate::vendorgrab::may_pass("push-other-program: Fragment program loads Some((38, d))"));
+        let (to, from) = std::sync::mpsc::channel();
+        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0 }, sampled, to);
+        let mut s = ui.state();
+        let plan = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
+        let busy = No(BUSY.into(), "lost".into());
+        s.compiles.push((Arc::clone(&p), Compile::Later(busy.clone(), 2, Instant::now())));
+        assert!(!ui.turn(&mut s, 1, &plan, false) && s.counts.refused.contains_key(BUSY) && from.try_recv().is_err());
+        s.compiles[0].1 = Compile::Later(busy, 2, Instant::now().checked_sub(GRAB_AGAIN).unwrap());
+        assert!(!ui.turn(&mut s, 2, &plan, false));
+        assert!(matches!(from.try_recv(), Ok(Message::Compile(_))) && s.compiles[0].1 == Compile::Asked(2));
     }
 
     /// Passes over the limit are refused before they cost a turn, and a run for large passes draws only those once a clear came out equal.
