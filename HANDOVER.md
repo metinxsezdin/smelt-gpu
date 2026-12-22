@@ -453,6 +453,17 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   no place is refused (`draw::job::lost`), a refused import ends Smelt for the process, and there is one session a process. **Libraries built before 2026-12-22 07:00 have the fault.**
   The import itself (6.16, error 3) failed because a dma-buf must be mapped at its whole length. `pvr/sh/run_importq.sh` tries that alone, with no submit.
 
+### iOS's own UI passes, ready for a first run (2026-12-22 07:40, nothing run yet)
+
+`SMELT_UI=1` in shadow mode (`platform/src/uilive.rs`, `uipass.rs`, feature `ui`): Vulkan draws as always, Smelt draws the same pass into its own memory after it, and the pictures are
+compared. Any pipeline: push blocks from metal2vulkan's own description (`pushbind.rs`), up to 90 draws a pass (`smelt-cmd` `multi.rs`), real index and vertex buffers. Offline: 149 recorded
+passes with 1,249 draws read back like their recordings; pixels were never compared. Upper bound of what it takes: 37 % of iOS's CLEAR passes, and with `SMELT_UI_LOAD=1` about 12 % more
+passes. `uipass::check` follows every address of a finished job and refuses it before the submit (it does not see addresses inside USC code).
+- First run: `SMELT_HYBRID=shadow SMELT_UI=1 SMELT_UI_MAX=1`, library `$PVRSP/hybrid/shadow1/ui-lib` (`FEATURES=vulkan,ui sh tools/ab.sh DIR`). Log: `smelt-hybrid: ui:` ... `EQUAL` / `DIFFERENT`.
+- **Tests now need the feature `ui` too:** `cargo test --offline --features hybrid,ui` (iDroid's record has more fields since its last patch).
+- Waiting for the user's yes on the phone, in this order: `pvr/sh/run_importq.sh` (no submit), capshare2 (12 vendor draws), learn3 (compile only), the corrected screen run, the first UI pass.
+- Own compiler: `learn` (branch, not merged) has one rule that would lift the drawable share from 18.2 to 25.6 %; it is not at the decoding rule's level until learn3 confirms it.
+
 Next: (1) route 3 of `EXTERNAL-MEMORY.md`: iOS's textures on AHardwareBuffers, and first the frame's copy into an exported buffer (no CPU copy); (2) the generic push binder (`pushbind`) and the compiler's learning loop (`learn`);
 (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run. Only when
 Smelt draws those does Vulkan's work go away; until then this cannot be faster than Vulkan. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `screen.sh NAME SECONDS
