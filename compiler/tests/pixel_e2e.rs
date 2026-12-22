@@ -473,6 +473,48 @@ fn clamped_sample_matches_learn4() {
     }
 }
 
+/// One biased sample; output k = sample channel outs[k], times h in rgb if `half`, times a colour varying if `colour`
+fn sample_outputs(outs: [u8; 4], half: bool, colour: bool) -> Func {
+    use smelt_shaderc::ir::{BinOp, Input, Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "sample_outputs".into(), stage: Stage::Fragment, insts: vec![] };
+    let vary = |f: &mut Func, key: &str, comp| f.push(f32_, Op::Input { input: Input::Varying { key: key.into(), flat: false, persp: false }, comp });
+    let coord = [vary(&mut f, "a_uv", 0), vary(&mut f, "a_uv", 1)];
+    let o0 = f.push(i32_, Op::Const(vec![Some(0)]));
+    let bias = f.push(f32_, Op::LoadBuf { binding: 2, offset: o0 });
+    let o1 = f.push(i32_, Op::Const(vec![Some(148)]));
+    let h = f.push(f32_, Op::LoadHalf { binding: 1, offset: o1 });
+    let mut s = std::collections::BTreeMap::new();
+    for c in outs {
+        s.entry(c).or_insert_with(|| f.push(f32_, Op::Sample { texture: 0, sampler: 0, coord, lod: None, bias: Some(bias), offset: None, comp: c }));
+    }
+    for (k, c) in outs.into_iter().enumerate() {
+        let mut v = s[&c];
+        if colour {
+            let col = vary(&mut f, "b_col", k as u8);
+            v = f.push(f32_, Op::Bin(BinOp::FMul, col, v));
+        }
+        if half && k < 3 {
+            v = f.push(f32_, Op::Bin(BinOp::FMul, h, v));
+        }
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: k as u8, val: v });
+    }
+    passes::optimise(&f).unwrap()
+}
+
+/// `o = u` with u a uniform float4: a per-draw program
+fn uniform_colour() -> Func {
+    use smelt_shaderc::ir::{Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "uniform_colour".into(), stage: Stage::Fragment, insts: vec![] };
+    for k in 0..4u32 {
+        let offset = f.push(i32_, Op::Const(vec![Some(4 * k)]));
+        let val = f.push(f32_, Op::LoadBuf { binding: 0, offset });
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: k as u8, val });
+    }
+    f
+}
+
 /// A program is only given out for the colour state it is proven for. The vendor's blended programs of learn4 are not the
 /// ones our unblended words would make with another write word, which is what was emitted before.
 #[test]
@@ -495,6 +537,25 @@ fn colour_state_decides() {
         let Some(d) = capture(name) else { return };
         let end = |w: &[u32]| w.iter().position(|x| *x == 0x8000_031c).unwrap();
         assert_ne!(end(&pixel_words(&d, 40).0), end(&off), "{name}");
+    }
+    // the other computed shapes: h * s.a, h * s.r, s.aaaa, s.rgba, clamped s.rgba
+    for (outs, half) in [([3, 3, 3, 3], true), ([0, 0, 0, 0], true), ([3, 3, 3, 3], false), ([0, 1, 2, 3], false)] {
+        let f = sample_outputs(outs, half, false);
+        assert!(varying::select_pixel_for(&f, &OPAQUE).is_ok(), "{outs:?} {half}");
+        assert!(refusal(&f, &PREMUL).contains("computed colour"), "{outs:?} {half}");
+    }
+    assert!(refusal(&clamped_sample(false, false, 4), &PREMUL).contains("computed colour"));
+    // colour x sample x h and h * s.abg, s.r have no program here, blended or not
+    for f in [sample_outputs([3, 3, 3, 3], true, true), sample_outputs([0, 1, 2, 3], true, true), sample_outputs([3, 2, 1, 0], true, false)] {
+        assert!(varying::select_pixel_for(&f, &OPAQUE).is_err() && varying::select_pixel_for(&f, &PREMUL).is_err());
+    }
+    // the per-draw program
+    use smelt_shaderc::isel::{select_fragment, select_fragment_for, FragTarget};
+    let u = uniform_colour();
+    let t = || FragTarget::RAWTRI_GROWN;
+    assert_eq!(format!("{:?}", select_fragment_for(&u, t(), &OPAQUE).unwrap()), format!("{:?}", select_fragment(&u, t()).unwrap()));
+    for c in [PREMUL, ColourState { write_mask: 7, ..OPAQUE }, ColourState { format: "RGBA16Float", ..OPAQUE }] {
+        assert!(select_fragment_for(&u, t(), &c).is_err());
     }
     // everything else about the target
     let other = Blend { dst_rgb: 3, ..Blend::PREMUL_OVER };

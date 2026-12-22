@@ -1094,6 +1094,17 @@ pub fn sample_sum(f: &Func) -> Result<SampleSum, Error> {
 
 /// As [`select_fragment_prog`]; a program that needs literal words is refused here (callers that DMA them use
 /// `select_fragment_prog`).
+/// [`select_fragment`] for a colour target 0 in state `c`. The per-draw program has no blended capture of a program we emit:
+/// only an 8-bit target with blending off and all channels written is accepted.
+pub fn select_fragment_for(f: &Func, t: FragTarget, c: &ColourState) -> Result<Vec<MachineOp>, Error> {
+    if c.blend == Some(Blend::PREMUL_OVER) {
+        return Err(unsup("premultiplied over of a per-draw program: no blended capture of a program we emit"));
+    }
+    for_colour_state(&[], c)?;
+    select_fragment(f, t)
+}
+
+/// The per-draw program for blending off; [`select_fragment_for`] takes the state of the target.
 pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error> {
     let p = select_fragment_prog(f, t)?;
     if !p.literals.is_empty() {

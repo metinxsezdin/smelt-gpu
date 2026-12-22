@@ -319,14 +319,7 @@ fn run(
                     }
                 )
             }) {
-                match c0.blend {
-                    Some(_) => Err(smelt_shaderc::Error::Unsupported(
-                        "premultiplied over: no blended capture of the uniform-colour program"
-                            .into(),
-                    )),
-                    None => isel::select_fragment(&f, isel::FragTarget::RAWTRI_GROWN)
-                        .map(|_| String::new()),
-                }
+                isel::select_fragment_for(&f, isel::FragTarget::RAWTRI_GROWN, &c0).map(|_| String::new())
             } else {
                 varying::select_pixel_for(&f, &c0).map(|_| String::new())
             }

@@ -13,7 +13,11 @@ static VkResult learn_submit(int tex) {
 static VkResult learn_device8(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *d) {
   VkPhysicalDevice8BitStorageFeatures s = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
   VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s}; vkGetPhysicalDeviceFeatures2(pd, &q);
-  static const char *ext[16]; uint32_t n = ci->enabledExtensionCount;
+  static const char *ext[16]; uint32_t n = ci->enabledExtensionCount; VkDeviceCreateInfo ib = *ci; VkPhysicalDeviceFeatures fe = {0}, have;
+  if (getenv("LEARN_C0")) {     // targets with different blend state and write mask: needs independentBlend, or the state is not valid
+    vkGetPhysicalDeviceFeatures(pd, &have); if (!have.independentBlend) { printf("FAIL independentBlend missing -8\n"); fflush(stdout); _exit(7); }
+    for (const VkBaseInStructure *x = ci->pNext; x; x = x->pNext) if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) { printf("FAIL features2 in the chain -8\n"); fflush(stdout); _exit(7); }
+    if (ci->pEnabledFeatures) fe = *ci->pEnabledFeatures; fe.independentBlend = VK_TRUE; ib.pEnabledFeatures = &fe; ci = &ib; printf("INDEPENDENT BLEND on\n"); }
   if (!getenv("LEARN_8BIT") || !s.uniformAndStorageBuffer8BitAccess || n > 14) return vkCreateDevice(pd, ci, a, d);
   for (uint32_t i = 0; i < n; i++) ext[i] = ci->ppEnabledExtensionNames[i];
   ext[n++] = "VK_KHR_8bit_storage"; VkDeviceCreateInfo c = *ci; s.storagePushConstant8 = 0; s.pNext = (void *)ci->pNext; c.pNext = &s; c.enabledExtensionCount = n; c.ppEnabledExtensionNames = ext;

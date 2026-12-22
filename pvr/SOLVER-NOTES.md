@@ -124,7 +124,11 @@ blended twins 1 of 13. All 15 misses have blending on. Without blending 17 of 17
 - **Proven now:** colour x block (3f09654) without blending; a register per channel in colour x sample without blending (not wired: both iOS pipelines
   of that shape blend); a moved varying with premultiplied over (predicted, right; also capbl, capbl2).
 - `texture(clamp(uv, lo, hi), bias)` to the output, not blended: emitted equal to the whole programs cl_id, cl_16 and cl_id_sm.
-- The compiler takes format, blending and write mask (`varying::select_pixel_for`) and refuses everything else by name.
+  Its captures were read after the run; `x3_cl_id` in learn5 is its first blind test. Without this shape the share is 7.0 %.
+- The compiler takes format, blending and write mask (`varying::select_pixel_for`, `isel::select_fragment_for`) and refuses everything else by name.
+  Colour 0's load action is not an input: Vulkan's render pass compatibility ignores load and store actions, so a pipeline cannot depend on them.
+- All 7 drawable states have more targets than colour 0 (9,210 binds have three), one sample and write mask 0 on the others. That these targets leave the
+  program alone is shown by the own runs pm3 and pm4 only, for one shape.
 
 ### What blending adds (CANDIDATE, read from the 23 blended twins after the run)
 No tile read, no multiply, no add: the blend itself is in the write word (80126c6a -> f4b22c6a, the same bits in every form) and in the draw state (pm2).
@@ -132,11 +136,11 @@ In the shader each float group that writes an output half also gets **bit 75, sa
 is then no default any more. This gives 18 of 18 twins of the same structure word for word (`learn.py saturated()`). The other five:
 - a sample moved to the output (`bl_id`, `cl_id_bl`): four saturating moves instead of the direct tail; `bl_aaaa`: another splat;
 - an alpha that was clamped before is not saturated again (`n4_bl`); an alpha of constant 1.0 turns the blending off (`a1_f_bl`).
-A moved varying is not saturated. pm1 / pm2 on the phone changed the write word only and passed, with colours inside 0..1, where saturating does nothing.
+The temps word (DOUTU) is the same blended and unblended in 21 of the 23 twins; `bl_id` and `cl_id_bl` go from 2 to 4. A moved varying is not saturated. pm1 / pm2 on the phone changed the write word only and passed, with colours inside 0..1, where saturating does nothing.
 
 ### learn5 (written, NOT run): compile only
 145 compute and 104 graphics shaders, 16 jobs, about 2:20 min; 96 whole programs predicted. `captri_stop.c` has a new option c0only=1 (targets 1 and 2 not
-blended, write mask 0). Decided before the run: a rule goes into the compiler only for a group in which every prediction is right; a miss in the uniforms'
+blended, write mask 0, with the device feature independentBlend). Decided before the run: a rule goes into the compiler only for a group in which every prediction is right; a miss in the uniforms'
 registers counts as wrong and is looked at by hand.
 | group | programs | if right |
 |---|---|---|

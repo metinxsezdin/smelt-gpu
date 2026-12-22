@@ -151,7 +151,7 @@ def package(d, name, S, frag):
             J.append('%s plain list=lists/%s.txt dir=stub' % (f, f))
     open(d + '/jobs.txt', 'w').write('\n'.join(J) + '\n')
     sec = 0.4 * (k['c'] + k['t']) + 0.7 * (k['p'] + k['f']) + 4 * (k['v'] + k['g']) + 10                         # learn3: 147 compute 0.4 s, 159 graphics 0.65 s each, job starts included; 175 s in all
-    open(d + '/README.txt', 'w').write(README % dict(name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
+    open(d + '/README.txt', 'w').write(README % dict(c0=(lambda n: 'After the run, before the score:  grep -l "C0ONLY 3" out/*.out | wc -l  must print %d (shaders with targets 1 and 2 masked off; needs independentBlend).\n' % n if n else '')(sum('c0only=1' in s.get('args', '') for s in ALL)), name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
     print('estimated run time %d:%02d min' % divmod(round(sec), 60))
 
 
@@ -167,7 +167,7 @@ Run (coordinator only: iOS off, phone lock taken and PHONE-STOP moved aside as i
   (cd %(d)s && shasum -a 256 -c pred.sha256) && python3 pvr/sh/runcap.py %(d)s --phone /data/local/tmp/smelt%(name)s
 Time: about %(sec)s min, from learn3 (306 shaders in 2:55 min).
 Afterwards, offline:  python3 pvr/tools/learn/learn.py take %(d)s
-Predictions: pred.txt, frozen by pred.sha256 before any run. FRAG lines are whole programs, open bits of the write word ignored. A miss that differs
+%(c0)sPredictions: pred.txt, frozen by pred.sha256 before any run. FRAG lines are whole programs, open bits of the write word ignored. A miss that differs
   only in the registers the vendor's DMA fills is counted as wrong and named ("the uniforms' registers only").
 '''
 
