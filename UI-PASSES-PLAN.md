@@ -97,7 +97,7 @@ word. The earlier "37 % of the CLEAR passes" is too high: its script did not loo
 | `ui-mipmaps`: a shader's own sampler reads levels (blur, glass) | 7,902 (46.4 %) | 59,487 (37.3 %) | 1,397 / 25,652 | the hook copies level 0 only; images with several levels in rows: no capture |
 | hook: colour 0 is a mip level (the blur chain) | 5,684 (33.4 %) | 5,684 (3.6 %) | 0 | iDroid: `color0()` and `offload_colors` take level 0 only. Every one also has `ui-mipmaps` |
 | hook: colour 0 is RGBA16F, or 542, 550, 554 | 3,706 (21.8 %) | 8,355 (5.2 %) | 0 | iDroid: `offload::bytes_per_pixel`; and the target's words |
-| `ui-limit`: over 1000 triangles | 476 (2.8 %) | 57,172 (35.8 %) | 462 / 55,722 | our own limit, until a partial render has been seen (above). iOS has up to 3,230 and more |
+| `ui-limit`: over 1000 triangles | 476 (2.8 %) | 57,172 (35.8 %) | 462 / 55,722 | our own limit, until a partial render has been seen (above). iOS has up to 3,238 |
 | attachments (80, 105, 80) with depth and stencil | 545 (3.2 %) | 2,103 (1.3 %) | 0 | the depth buffer, RG32F, the tile layout |
 | `ui-texture-format:542` (two planes) | 516 (3.0 %) | 30,512 (19.1 %) | 101 / 5,829 | no copy of it in the hook, no entry of the second plane |
 | `ui-size` | 270 (1.6 %) | 700 (0.4 %) | 0 | a target above 780x1740; nearly all RGBA16F |
@@ -105,7 +105,7 @@ word. The earlier "37 % of the CLEAR passes" is too high: its script did not loo
 | `ui-primitive`: lines | 184 (1.1 %) | 2,319 (1.5 %) | 177 / 1,716 | one recorded form; ISPA and item 21 differ from triangles', and our compile draws triangles |
 | `ui-texture-format:204` (ASTC) | 161 (0.9 %) | 6,936 (4.3 %) | 64 / 169 | no copy in the hook, no entry in rows |
 
-The largest steps after today's: RGBA16F and `ui-mipmaps` with the hook's two limits (to 85.5 % of the passes, 38.0 % of the draws), then 542 (54.7 % of the draws), then the triangle limit (91.5 %).
+The largest steps after today's: RGBA16F and `ui-mipmaps` with the hook's two limits (to 86.3 % of the passes, 39.7 % of the draws), then the triangle limit (74.9 % of the draws), then 542 (91.5 %).
 The captures for loading at tile word 2, mipmaps, RGBA8, the depth attachments and 4 samples are `$PVRSP/capui1`'s. Not in it: RG8 in rows, lines, a partial render.
 
 **Lifted, and on what:**
@@ -113,6 +113,6 @@ The captures for loading at tile word 2, mipmaps, RGBA8, the depth attachments a
   Ran on the phone: ui2, 5 of 6 equal.
 - *Loading at word 2.* `reload2.bin`: iOS's own program, in 21 grabs of three boots, named by a descriptor with the captured second word; its fetch is the captured loader's. Offline only.
 - *Instances.* The draw record's second word equals the instance data a draw reads / 16 bytes for 2, 3, 4, 5, 6 and 11. Five recorded passes with instanced draws read back the same. Offline only; no compile of
-  `path_rect_vert_lph`, which most of iOS's instanced draws use, has been recorded.
+  `path_blit_vert_lph`, `path_cubic_vert_1_lph` or `path_rect_vert_lph` has been recorded, which 24,655 of iOS's 25,217 instanced draws use.
 - *RGBA8, alone and dontCare* (the display's pass; live only, not in the table). Every word of the pass and the target equals shadow110's job, which drew right.
 - *Buffers after the commit* (ui2, submit 1, and `ui-vertex`). The record reads the runtime's copy of iOS's pages, which a commit brings up to date.
