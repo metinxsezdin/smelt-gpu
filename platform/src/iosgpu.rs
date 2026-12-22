@@ -414,10 +414,12 @@ mod gpu {
                     if w[7] == 0x0900_0000 && w[11] == 0x0900_0000 {
                         let ww = desc.target.width << 16;
                         let hh = desc.target.height << 16;
+                        // The viewport rectangle of a y-flipped draw ends at 2 H (live: 16 -> 0x20, 1740 -> 0xd98; shadow101).
+                        let flipped = w[9] != 0 && w[13] == 2 * w[9];
                         w[8] = ww;
                         w[9] = hh;
                         w[12] = ww;
-                        w[13] = hh;
+                        w[13] = if flipped { 2 * hh } else { hh };
                     }
                 }
                 // Derive the active draw's consts base from VDM+0x48 (shifted << 2, minus 0x120).
@@ -445,7 +447,8 @@ mod gpu {
                         w[0x20 / 4] = hw;
                         w[0x24 / 4] = hw;
                         w[0x28 / 4] = hh;
-                        w[0x2c / 4] = hh;
+                        // The y scale keeps the draw's sign (live 780x1740: 44598000 c4598000).
+                        w[0x2c / 4] = hh | (w[0x2c / 4] & 0x8000_0000);
                         w[0x84 / 4] = (ty - 1) | ((tx - 1) << 18);
                     } else if use_consts {
                         eprintln!("smelt-hybrid: kick-consts NOT FOUND cb={cb:#x} (+0x120={:#x})", cb + 0x120);
@@ -668,6 +671,11 @@ mod gpu {
                 }
             };
             let textures = crate::guest_tex::bind_draw_textures(&mut snap, &job.draws, tex_state_vas);
+            // A draw that samples must have the guest's texture: the scratch one's memory is not mapped in our job.
+            let need = job.draws.iter().zip(tex_state_vas).filter(|(d, _)| !d.fragment_textures.is_empty()).count();
+            if textures.len() < need {
+                return Err(Step::Refuse(format!("{} of {need} sampling draws have the guest's texture bound", textures.len())));
+            }
             let blocks_info: Vec<String> = blocks.iter().map(|b| format!("{:#x}({}w:{})", b.va, b.words.len(), b.name)).collect();
             eprintln!("smelt-hybrid: ios-exec: skip_blocks={skip_blocks} blocks={} {:?}", blocks.len(), blocks_info);
             // Preserve pm4's BG (clear) and EOT (store) PDS/USC programs by copying them from self.base.snap

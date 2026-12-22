@@ -44,7 +44,7 @@ pub fn bind_draw_textures(
 
         let mut next_va = GUEST_TEX_BASE_VA;
         for (k, (draw, &ts_va_opt)) in draws.iter().zip(tex_state_vas.iter()).enumerate() {
-            let (Some(ts_va), Some(bytes), Some(&(_, _, tw, th))) = (
+            let (Some(ts_va), Some(bytes), Some(&(_, tf, tw, th))) = (
                 ts_va_opt,
                 draw.fragment_tex0_bytes.as_deref(),
                 draw.fragment_textures.iter().find(|t| t.0 == 0),
@@ -54,7 +54,7 @@ pub fn bind_draw_textures(
             if bytes.is_empty() || tw == 0 || th == 0 {
                 continue;
             }
-            let Some((bi, at)) = snap.find(ts_va, 4) else {
+            let Some((bi, at)) = snap.find(ts_va, 8).filter(|&(_, at)| at % 8 == 0) else {
                 eprintln!("smelt-hybrid: guest-tex0[{k}] skip: ts_va={ts_va:#x} not in snap");
                 continue;
             };
@@ -80,13 +80,18 @@ pub fn bind_draw_textures(
             let va = next_va;
             next_va = next_va.wrapping_add((len as u64).next_multiple_of(GUEST_TEX_VA_ALIGN));
 
-            let w = &mut snap.bufs[bi].words[at..at + 4];
-            let wm1 = (tw - 1) as u32;
-            let hm1 = (th - 1) as u32;
-            w[0] = (w[0] & !(0x1f << 27)) | ((wm1 & 0x1f) << 27);
-            w[1] = (w[1] & !0x00ff_ffff) | ((wm1 >> 5) & 0x3ff) | ((hm1 & 0x3fff) << 10);
-            w[2] = va as u32;
-            w[3] = (w[3] & !0xff) | (((va >> 32) & 0xff) as u32);
+            // The whole entry, built for guest memory (linear rows): the scratch texture's own may be tiled.
+            use smelt_cmd::texstate::{guest_linear_image, Format};
+            let f = match tf { 70 => Format::Rgba8, 80 => Format::Bgra8, _ => {
+                eprintln!("smelt-hybrid: guest-tex0[{k}] skip: MTLPixelFormat {tf} has no linear entry here");
+                continue;
+            } };
+            let e = match guest_linear_image(va, len as u64, 0, tw as u32, th as u32, f, "rgba", 4 * tw as u32, 1) {
+                Ok(e) => e,
+                Err(e) => { eprintln!("smelt-hybrid: guest-tex0[{k}] skip: {e}"); continue }
+            };
+            let old = std::mem::replace(snap.bufs[bi].words.as_chunks_mut::<8>().0.get_mut(at / 8).expect("8 words"), e);
+            eprintln!("smelt-hybrid: guest-tex0[{k}] entry {old:08x?} -> {e:08x?}");
             eprintln!(
                 "smelt-hybrid: guest-tex0[{k}] bound va={va:#x} {tw}x{th} ({} bytes, {} not zero) ts_va={ts_va:#x}",
                 bytes.len(),

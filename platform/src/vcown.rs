@@ -61,7 +61,7 @@ const HEAPS: [u64; 4] = [0xe0_0024_6000, 0xda_0001_a000, 0xed_0000_0000, 0xeb_00
 /// m2v dumps) put a fragment USC program at 0xe000245680 in it; copied like the heaps.
 const USC_LOW: (u64, u64) = (0xe0_0023_b000, 0xb000);
 fn copied(a: u64) -> bool {
-    HEAPS.iter().any(|&h| h <= a && a < h + 0x20_0000) || (USC_LOW.0..USC_LOW.0 + USC_LOW.1).contains(&a)
+    HEAPS.iter().any(|&h| h <= a && a < h + 0x100_0000) || (USC_LOW.0..USC_LOW.0 + USC_LOW.1).contains(&a)
 }
 const PDS_PAGE: u64 = 0xda_0002_0000;
 /// Where the vendor's shared PDS data goes in the base's PDS data page (checked zero in the base).
@@ -83,6 +83,10 @@ const SLOT: u64 = 0x80;
 fn hits(a: (u64, u64), b: (u64, u64)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
+/// Zeros mapped from each hole's page: more than three vertices of any vertex layout need.
+const ZERO_BYTES: u64 = 0x2000;
+/// The flags pm4's plain data buffers have.
+const ZERO_FLAGS: u64 = 0x333;
 /// Image-state arrays above this are cut (rawtex takes <= 0x100000; gfxreach reaches +0..+0x28 of each).
 const IMG_CUT: usize = 0x20000;
 
@@ -138,6 +142,8 @@ struct Reach<'a> {
     hits: Vec<Range>,
     seen: HashSet<(u8, u64, u64)>,
     links: Vec<Link>,
+    /// Data the draw reads that the snapshot does not hold (buffers the CPU cannot read).
+    holes: Vec<(u64, u64)>,
 }
 
 fn buf_at(s: &Snapshot, a: u64) -> Option<&Buf> {
@@ -162,6 +168,8 @@ impl<'a> Reach<'a> {
     fn mark(&mut self, a: u64, n: u64, why: String) {
         if buf_at(self.s, a).is_some() {
             self.hits.push(Range { start: a, end: a + n, why });
+        } else if a >> 32 == 0x80 && n > 0 {
+            self.holes.push((a, a + n));
         }
     }
     fn link(&mut self, start: u64, bytes: u64, ptr: u64, shift: u32, mask: u32) {
@@ -192,7 +200,7 @@ impl<'a> Reach<'a> {
         self.mark(a, 8, format!("{why} (USC descriptor)"));
         self.usc(USC + ((ws[0] as u64) << 2), a, why);
         let dout = w(self.s, a + 0x20, 1).and_then(|v| v.first().copied()) == Some(0xf400_1002);
-        self.link(a, if dout { 0x24 } else { 8 }, ptr, 4, !0);
+        self.link(a, if dout { 0x24 } else { 8 }, ptr, 4, !(1 << 31));
         if dout {
             self.mark(a + 0x20, 4, format!("{why} (dout.U at descriptor + 0x20)"));
         }
@@ -342,14 +350,16 @@ impl<'a> Reach<'a> {
         let e = w(self.s, ind, 4).filter(|v| v.len() == 4).ok_or("reach: 0xed entry not mapped")?;
         self.mark(ind, 16, "state block +0x14 -> PDS indirect entry".into());
         if e[1] != 0 || sb[4] != 0 {
-            let fr = PDS + ((e[1] as u64) << 8);
+            // Word 1 is the code's address >> 8; word 0 bit 31 is its bit 7. Both values seen: 0 in 864 recorded dumps (code
+            // at a 0x100 step), 1 in displayPresent's (shadow102: word 1 0x842, code at 0xda00084280).
+            let fr = PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80;
             self.link(fr, len(self, fr), ind + 4, 8, !0);
-            self.pds_prog(PDS + ((e[1] as u64) << 8), PDS + sb[4] as u64, "fragment (state +0x10 data, 0xed entry code)", 0, 0)?;
+            self.pds_prog(fr, PDS + sb[4] as u64, "fragment (state +0x10 data, 0xed entry code)", 0, 0)?;
         }
         if e[3] != 0 {
             self.douti_block(&e, ind + 12, "0xed entry word 3 (DOUTI block)");
         }
-        self.usc_desc(PDS + ((e[0] as u64) << 4), ind, "0xed entry word 0 (per-pixel)");
+        self.usc_desc(PDS + (((e[0] & !(1 << 31)) as u64) << 4), ind, "0xed entry word 0 (per-pixel)");
         self.pds_prog(vx, PDS + st[24] as u64, "VDM w20-26 vertex", 4, sz(st[23]) - 4)?;
         self.mark(GEN + ((st[28] as u64) << 3), 16, "VDM w27-28 record (>> 3)".into());
         self.mark(GEN + ((st[30] as u64) << 2), 16, "VDM w29-30 draw {count, instances}".into());
@@ -365,12 +375,17 @@ pub fn draw_ranges(s: &Snapshot) -> Result<Vec<Range>, String> {
 
 /// [`draw_ranges`] and the words that name the draw's program blocks.
 fn reach(s: &Snapshot) -> Result<(Vec<Range>, Vec<Link>), String> {
-    let mut r = Reach { s, hits: Vec::new(), seen: HashSet::new(), links: Vec::new() };
+    reach_all(s).map(|(r, l, _)| (r, l))
+}
+
+type Reached = (Vec<Range>, Vec<Link>, Vec<(u64, u64)>);
+fn reach_all(s: &Snapshot) -> Result<Reached, String> {
+    let mut r = Reach { s, hits: Vec::new(), seen: HashSet::new(), links: Vec::new(), holes: Vec::new() };
     r.stream()?;
-    let (mut h, links) = (r.hits, r.links);
+    let (mut h, links, holes) = (r.hits, r.links, r.holes);
     h.sort_by(|a, b| (a.start, a.end).cmp(&(b.start, b.end)));
     h.dedup_by(|a, b| a.start == b.start && a.end == b.end);
-    Ok((h, links))
+    Ok((h, links, holes))
 }
 
 /// What the vendor job gives our submit: found in its GPU memory, nothing guessed.
@@ -380,6 +395,9 @@ pub struct VendorFound {
     pub draw: Vec<(Range, Vec<u32>)>,
     /// The words that name the draw's program blocks (for [`relocate`]).
     pub links: Vec<Link>,
+    /// Live only: the pages where the draw reads buffers the snapshot lacks. The scratch draw binds one zero-filled buffer
+    /// at every index (reims `render_pipeline::scratch_draw`), so `place` maps zeros there ([`ZERO_BYTES`]).
+    pub zeros: Vec<u64>,
     /// The draw's PDS data when its shared data lies outside the first 0x200 bytes of the PDS data page (live iOS:
     /// vertex 0xda00022000, shared 0xda00022050), placed at its own VAs; empty in the vcomp layout (`pds_page`).
     pub pds_data: Vec<(Range, Vec<u32>)>,
@@ -410,9 +428,92 @@ fn rd(s: &Snapshot, a: u64, n: usize) -> Result<Vec<u32>, String> {
     s.find(a, n).map(|(i, at)| s.bufs[i].words[at..at + n].to_vec()).ok_or_else(|| format!("{n} words at {a:#x} not mapped"))
 }
 
+/// TA command +0x18: the state record's address.
+fn ta_record_va(v: &Snapshot) -> Option<u64> {
+    let ta = v.parts.get("TA").filter(|t| t.len() > 7)?;
+    Some((ta[6] as u64 | (ta[7] as u64) << 32) & MASK40)
+}
+
+/// Where the VDM stream of the kick in `v` starts. A dump without commands holds one job, at [`STREAM`]. A live process
+/// has many (0xeb00002000 is then iOS's first pass, shadow97-101), and no command word names the stream, so it is the
+/// one whose state block the kick's own TA record points into: record w0 << 3 = state block + 0x90 (all dumps).
+fn stream_of(v: &Snapshot) -> Result<u64, String> {
+    let Some(rec) = ta_record_va(v) else { return Ok(STREAM) };
+    let stb = GEN + ((rd(v, rec, 1)?[0] as u64) << 3) - 0x90;
+    let mut at = Vec::new();
+    for b in v.bufs.iter().filter(|b| b.va >> 32 == STREAM >> 32) {
+        for (i, w) in b.words.windows(34).enumerate() {
+            if w[..2] == [0x0800_0000, 0x0480_0000] && GEN + ((w[18] as u64) << 2) == stb {
+                at.push((b.va + 4 * i as u64, w[33]));
+            }
+        }
+    }
+    match at[..] {
+        // w33: the end word of a one-draw stream, in every dump.
+        [(a, 0x0100_c020)] => Ok(a),
+        [(a, x)] => Err(format!("vendor: the stream at {a:#x} does not end after one draw (w33 {x:#x})")),
+        _ => Err(format!("vendor: {} streams name the kick's state block {stb:#x}", at.len())),
+    }
+}
+
+/// The live scratch draw's sampled texture. The pushed words before the state block hold an image handle
+/// {index, ....0d24} and then the sampler's index; the image entry is 0xf040210000 + 0x20 * index (iOS's own displayPresent
+/// passes, shadow103: indices 0xffe0 and 0xffe1 give its two 780x1740 images). The entry's words are written by
+/// `guest_tex`. Returns its address and the pages to map: the entry's, and the sampler's in each of the three sampler
+/// arrays (which one the shader reads is not known; the scratch sampler's entry is the default one in all).
+/// No handle: None. More than one: refused (one measured).
+fn scratch_texture(v: &Snapshot, f: &VendorFound) -> Result<Option<(u64, Vec<Buf>)>, String> {
+    const IMAGES: u64 = 0xf0_4021_0000;
+    const SAMPLERS: [u64; 3] = [0xf0_4081_0000, 0xf0_4083_0000, 0xf0_4085_0000];
+    let sb = f.state_block & !0xfff;
+    let w = rd(v, sb, ((f.state_block - sb) / 4) as usize)?;
+    let hits: Vec<usize> = (0..w.len().saturating_sub(2)).filter(|&i| (1..0x1_0000).contains(&w[i]) && w[i + 1] & 0xffff == 0x0d24).collect();
+    let [i] = hits[..] else {
+        return if hits.is_empty() { Ok(None) } else { Err(format!("vendor: {} image handles in one draw (one measured)", hits.len())) };
+    };
+    let (img, smp) = (IMAGES + 0x20 * w[i] as u64, w[i + 2]);
+    if smp >= 0x1000 {
+        return Err(format!("vendor: sampler index {smp:#x} after the image handle"));
+    }
+    let mut pages = Vec::new();
+    for va in std::iter::once(img).chain(SAMPLERS.iter().map(|a| a + 0x20 * smp as u64)) {
+        let pg = va & !0xfff;
+        pages.push(Buf { va: pg, flags: buf_at(v, pg).map_or(0x333, |b| b.flags), words: rd(v, pg, 0x400)? });
+    }
+    Ok(Some((img, pages)))
+}
+
 /// The vendor side: the draw of the vendor job in `v` (its GPU memory after the job ran).
 pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
-    let (ranges, links) = reach(v)?;
+    let stream = stream_of(v)?;
+    if stream == STREAM {
+        return find_at_stream(v);
+    }
+    // The rest reads the stream at STREAM, where `place` also puts it.
+    let words = rd(v, stream, 34)?;
+    let mut v = v.clone();
+    let (i, at) = v.find(STREAM, 34).ok_or("vendor: no buffer at 0xeb00002000")?;
+    v.bufs[i].words[at..at + 34].copy_from_slice(&words);
+    let mut f = find_at_stream(&v)?;
+    // `find_at_stream`'s texture address comes from a scan for the vcomp layout: not used here.
+    f.tex_state_va = None;
+    if let Some((va, pages)) = scratch_texture(&v, &f)? {
+        f.tex_state_va = Some(va);
+        for page in pages {
+            if !f.pages.iter().any(|p| p.va == page.va) {
+                f.pages.push(page);
+            }
+        }
+    }
+    // 0xda0001f080 belongs to the process's first job, not to this one: `place` keeps the base's.
+    let first = GEN | f.out_word as u64;
+    f.out_word = 0;
+    f.bufs.retain(|b| b.va != first);
+    Ok(f)
+}
+
+fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
+    let (ranges, links, holes) = reach_all(v)?;
     // Fixed-VA buffers: vcomp's set, plus a USC chain. From 0xe00024a000 the USC allocations are contiguous and end
     // in the 0x11000 tail buffer: tail at +0 (vcomp, vcomp2, luma, pblit), +0x1000 (edr), +0x2000 (afford), +0x3000
     // (blurds), +0xb000 (vblur), and glass's 0x9000/0x1000/0x9000/0x1000 chain with the tail at +0x14000 (twelve
@@ -477,7 +578,8 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         Ok((r.start, rd(v, r.start, ((r.end - r.start) / 4) as usize)?))
     };
     let bg = |a: u64| -> Result<u64, String> { let x = rd(v, a, 2)?; Ok((x[0] as u64 | (x[1] as u64) << 32) & MASK40) };
-    let rec_va = ranges.iter().find(|r| r.why.starts_with("VDM w27-28 record")).map_or(VCOMP_TA_RECORD, |r| r.start);
+    let rec_va = ta_record_va(v)
+        .or_else(|| ranges.iter().find(|r| r.why.starts_with("VDM w27-28 record")).map(|r| r.start)).unwrap_or(VCOMP_TA_RECORD);
     let mut rec: [u32; 4] = rd(v, rec_va, 4)?.try_into().unwrap();
     let state_block = GEN + ((rd(v, STREAM + 4 * 18, 1)?[0] as u64) << 2);
     // Live, the VDM w27-28 place is the state block's own +0x90 (kick-vdm, shadow97/98), not a TA record: its words name
@@ -575,6 +677,7 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     Ok(VendorFound {
         draw,
         links,
+        zeros: if ta_record_va(v).is_some() { holes.iter().map(|h| h.0 & !0xfff).collect() } else { Vec::new() },
         pds_data,
         shared: (shared_at - PDS_PAGE, ((shared.end - shared.start) / 4) as usize),
         pds_page,
@@ -656,7 +759,8 @@ fn relocate(base: &Snapshot, f: &VendorFound) -> Result<(VendorFound, Vec<(u64, 
         let win = if a >> 32 == USC >> 32 { FREE_USC } else { FREE_PDS };
         // Whole slots; a USC program also keeps the slot after it free (instruction fetch past the end word).
         let span = (e - a).next_multiple_of(SLOT) + if a >> 32 == USC >> 32 { SLOT } else { 0 };
-        let to = (win.0.next_multiple_of(align)..win.1).step_by(align as usize)
+        // Address bits below `align` stay (0xed word 0 bit 31 holds the fragment code's bit 7).
+        let to = (win.0.next_multiple_of(align) + a % align..win.1).step_by(align as usize)
             .find(|&t| t + span <= win.1 && !taken.iter().any(|&x| hits(x, (t, t + span)))
                 && rd(base, t, (span / 4) as usize).is_ok_and(|w| w.iter().all(|&x| x == 0)))
             .ok_or_else(|| format!("place: no free slot of {span:#x} bytes for the draw block {a:#x}..{e:#x}"))?;
@@ -722,7 +826,8 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
         log.push(format!("{a:x}..{:x} moved to {to:x} (the pass's programs are there)", a + n));
     }
     let base_stb = GEN + ((rd(base, STREAM + 4 * 18, 1)?[0] as u64) << 2);
-    if base_stb + 8 != base_ispa || rd(base, base_stb + 8, 1)?[0] != rd_found(f, f.state_block + 8)? {
+    // Bit 25 is the draw's blend bit (`ios_pass`), the draw's own.
+    if base_stb + 8 != base_ispa || (rd(base, base_stb + 8, 1)?[0] ^ rd_found(f, f.state_block + 8)?) & !(1 << 25) != 0 {
         return Err(format!("place: ISPA slot {base_ispa:#x} is not the base state block {base_stb:#x} + 8 with the vendor's word"));
     }
     // TA +0x18 record: checked against the base before anything moves.
@@ -735,7 +840,10 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
             return Err(format!("place: TA record {rec:#x} {pr:08x?} and the vendor's {vr:08x?} differ outside w0/w2"));
         }
         let pt = [rd(base, GEN + ((pr[0] as u64) << 3), 8)?, rd(base, (pr[2] as u64 | ((pr[3] & 0xff) as u64) << 32) & MASK40, 4)?];
-        if pt != f.ta_targets {
+        // Target words are the pass's: word 0 from bit 14 up counts the process's render targets (live: 1, 2, 3, 5, 9, 25, 29,
+        // 32 as jobs go by; pm4 0), words 2-3 hold leftovers. The base's are written below; the rest must agree.
+        let same = |v: &[Vec<u32>; 2]| (v[0][0] & 0x3fff, v[0][1], v[0][4..8].to_vec(), v[1].clone());
+        if same(&pt) != same(&f.ta_targets) {
             return Err("place: the TA record targets of base and vendor hold different words".into());
         }
     }
@@ -836,6 +944,16 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
             return Err(format!("place: buffers {:#x} and {:#x} overlap", p[0].va, p[1].va));
         }
     }
+    // 4b. zero pages for the scratch draw's zero-filled buffer (not CPU-readable), so no fetch hits an unmapped address.
+    for &z in &f.zeros {
+        for va in (z..z + ZERO_BYTES).step_by(0x1000) {
+            if !s.bufs.iter().any(|b| b.va < va + 0x1000 && va < b.va + 4 * b.words.len() as u64) {
+                log.push(format!("{va:x} zero page (the scratch draw's buffer)"));
+                s.bufs.push(Buf { va, flags: ZERO_FLAGS, words: vec![0; 0x400] });
+            }
+        }
+    }
+    s.bufs.sort_by_key(|b| b.va);
     let mut p = Put { s: &mut s, log: &mut log };
     // The word names a buffer; without the vendor's (live: not CPU-readable, so not in `bufs`) the base's word and
     // buffer stay together.
@@ -860,7 +978,13 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
         p.put(d, f.bg_src[k] as u32, "base background DOUT D source moved")?;
         srcs[k] = f.bg_src[k];
     }
-    // 6. TA record w0/w2 = the vendor's (targets checked equal above).
+    // 6. The record's targets, in the draw's state block, take the base's words (the pass's own); w0/w2 name them.
+    let (o0, o1) = (GEN + ((pr[0] as u64) << 3), (pr[2] as u64 | ((pr[3] & 0xff) as u64) << 32) & MASK40);
+    for (to, from, n) in [(f.state_block + 0x90, o0, 4), (f.state_block + 0xa0, o1, 4)] {
+        for (k, x) in rd(base, from, n)?.into_iter().enumerate() {
+            p.put(to + 4 * k as u64, x, "TA record target (base's)")?;
+        }
+    }
     // A vendor record not written yet (w0 = 0, live and vcomp at its VDM w27-28 place) is made from the state block:
     // targets at +0x90 / +0xa0 (`find` checks that rule on every dump).
     let (w0, w2) = if vr[0] != 0 { (vr[0], vr[2]) } else { (((f.state_block + 0x90 - GEN) >> 3) as u32, (f.state_block + 0xa0) as u32) };
@@ -1238,5 +1362,62 @@ mod tests {
         }
         // Multi-draw passes that would need the same are refused, not drawn half.
         assert!(place_many(&base.snap, base.ispa_slots[0], base.places.bg_data, &[&f, &f]).unwrap_err().contains("one draw only"));
+    }
+
+    /// shadow101: a live grab. The scratch draw (16x16, 3 vertices) is found, not iOS's 780x1740 pass at 0xeb00002000,
+    /// and it is placed over pm4 whole.
+    #[test]
+    fn the_live_grab_gives_the_scratch_draw() {
+        let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
+        let d = p.join("hybrid/shadow1/kick/shadow101/smelt-grab/fixed_vert_lph_spc-0");
+        if !d.join("tri_va.bin").exists() { return println!("SKIP: no {}", d.display()) }
+        let v = Snapshot::load_tri(&d).unwrap();
+        assert_eq!(stream_of(&v), Ok(0xeb_0004_2000));
+        let f = find(&v).unwrap();
+        println!("LIVE stb {:#x} rec {:x?} bufs {:x?} data {:x?}", f.state_block, f.ta_record,
+            f.bufs.iter().map(|b| b.va).collect::<Vec<_>>(), f.pds_data.iter().map(|(r, _)| (r.start, r.end)).collect::<Vec<_>>());
+        for (r, _) in &f.draw { println!("LIVE {:x}..{:x} {}", r.start, r.end, r.why) }
+        assert_eq!(f.vdm[8..10], [0x10_0000; 2]);
+        assert_eq!(rd(&v, GEN + ((f.vdm[30] as u64) << 2), 2), Ok(vec![3, 1]));
+        assert_ne!(f.ta_record[0], 0, "the kick's own TA record");
+        let base = crate::iosgpu::IosBase::load_pm4(&p.join("ios3pm/pm4")).unwrap();
+        let pl = place(&base.snap, base.ispa_slots[0], base.places.bg_data, &f).unwrap();
+        for l in pl.log.iter().filter(|l| !l.contains("->") || l.contains("base ")) { println!("LIVE {l}") }
+        // The stream still runs shared, vertex and per-pixel programs, and its record points at its own state block.
+        let mut s = pl.snap.clone();
+        s.parts = base.snap.parts.clone();
+        assert_eq!(stream_of(&s), Ok(STREAM));
+        assert_eq!(draw_ranges(&pl.snap).unwrap().len(), f.draw.len() + f.pds_data.len()
+            + draw_ranges(&pl.snap).unwrap().iter().filter(|r| r.start >> 32 == 0x80 || r.start >> 32 == 0xf0).count());
+    }
+
+    /// shadow103's eight live grabs: which are found and placed over pm4, and why not. displayPresent must be, with the
+    /// slot of the texture it samples (pushed index 0xffde).
+    #[test]
+    fn live_grabs_found_and_placed() {
+        let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
+        let Ok(dir) = std::fs::read_dir(p.join("hybrid/shadow1/kick/shadow103/smelt-grab")) else { return println!("SKIP: no shadow103") };
+        let base = crate::iosgpu::IosBase::load_pm4(&p.join("ios3pm/pm4")).unwrap();
+        let mut d: Vec<_> = dir.flatten().map(|e| e.path()).collect();
+        d.sort();
+        for d in d {
+            let n = d.file_name().unwrap().to_string_lossy().into_owned();
+            let r = find(&Snapshot::load_tri(&d).unwrap())
+                .and_then(|f| place(&base.snap, base.ispa_slots[0], base.places.bg_data, &f).map(|pl| (f, pl)));
+            match &r {
+                Ok((f, pl)) => {
+                    println!("LIVE {n}: ok, {} ops, tex {:x?}, vertex {:x} fragment {:x}", pl.log.len(), f.tex_state_va, f.vertex.0, f.fragment.0);
+                    if n.contains("displayPresent") {
+                        for (r, _) in &f.draw { println!("LIVE   {:x}..{:x} {}", r.start, r.end, r.why) }
+                        for l in pl.log.iter().filter(|l| !l.contains("->")) { println!("LIVE   {l}") }
+                    }
+                }
+                Err(e) => println!("LIVE {n}: {e}"),
+            }
+            assert!(r.is_ok() || !n.contains("displayPresent"), "{n}");
+            if n.contains("displayPresent") {
+                assert_eq!(r.unwrap().0.tex_state_va, Some(0xf0_4021_0000 + 0x20 * 0xffde));
+            }
+        }
     }
 }

@@ -109,8 +109,15 @@ impl IoctlLog {
         // Keep small mappings (VDM stream, PDS, USC, state blocks) before huge textures/render targets.
         let mut left = budget;
         let mut keep = vec![false; lens.len()];
+        // First the texture-state heap: the 4 MiB descriptor arrays the draws index (0xf040010000, 0xf040410000).
+        for (k, m) in self.m.iter().enumerate() {
+            if !keep[k] && m.va >> 32 == 0xf0 && m.len <= left {
+                left -= m.len;
+                keep[k] = true;
+            }
+        }
         for (k, &l) in lens.iter().enumerate() {
-            if l <= 0x4_0000 && l <= left {
+            if !keep[k] && l <= 0x4_0000 && l <= left {
                 left -= l;
                 keep[k] = true;
             }
@@ -363,16 +370,23 @@ impl VendorDraw for PhoneDraw {
             None => Err(format!("{RETRY}no live pipeline of these functions and colours")),
             Some(Err(e)) => Err(e),
             Some(Ok(())) if !snaps.is_empty() => {
-                // The kicks in the window can be iOS's: the first snapshot `find` takes, else the first (its refusal is the answer).
+                // The kicks in the window can be iOS's: of ours, the first snapshot `find` takes, else the first (its refusal is the answer).
+                // The scratch target is 16x16 (reims `render_pipeline::scratch_draw`): TA +0x84 = (W-1) | (H-1) << 16.
+                let ours = |s: &Snapshot| s.parts.get("TA").and_then(|t| t.get(0x84 / 4)) == Some(&0x000f_000f);
+                snaps.retain(ours);
+                if snaps.is_empty() {
+                    return Err(format!("{RETRY}no 16x16 kick among the snapshots"));
+                }
                 let k = snaps.iter().position(|s| vcown::find(s).is_ok());
                 eprintln!("smelt-hybrid: vendorgrab: {} snapshot(s), usable {k:?}", snaps.len());
-                // SMELT_GRAB_DUMP=dir: the first scratch draw's raw snapshots, one folder per kick, to study off the phone.
-                static DUMPED: std::sync::Once = std::sync::Once::new();
+                // SMELT_GRAB_DUMP=dir: the first eight scratch draws' raw snapshots, one folder per kick, to study off the phone.
+                static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 if let Some(dir) = std::env::var_os("SMELT_GRAB_DUMP").filter(|d| !d.is_empty()) {
-                    DUMPED.call_once(|| for (n, s) in snaps.iter().enumerate() {
-                        let d = std::path::Path::new(&dir).join(format!("{}-{n}", key.vertex.function));
+                    let g = DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    for (n, s) in snaps.iter().enumerate().filter(|_| g < 8) {
+                        let d = std::path::Path::new(&dir).join(format!("{g}-{}-{}-{n}", key.vertex.function, key.fragment.function));
                         eprintln!("smelt-hybrid: grab-dump {d:?}: {:?}", s.save_tri(&d));
-                    });
+                    }
                 }
                 Ok(snaps.swap_remove(k.unwrap_or(0)))
             }
