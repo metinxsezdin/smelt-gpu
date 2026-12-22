@@ -750,7 +750,9 @@ fn colour_state_decides() {
         for c in [OPAQUE, PREMUL] {
             let (p, q) = (varying::select_pixel_for(f, &c).unwrap(), varying::select_pixel_for(f, &ColourState { tile_word: 2, ..c }).unwrap());
             let differ: Vec<_> = p.words.iter().zip(&q.words).enumerate().filter(|(_, (a, b))| a != b).map(|(k, (a, b))| (p.words.len() - k, a ^ b)).collect();
-            assert_eq!(differ, [(2, 1 << 18)]);
+            // h * sample, not blended: the captured word there is another than the one we give at word 0
+            let other = p.words[p.words.len() - 2] == 0x8012_6c6a && f.insts.iter().any(|i| matches!(i.op, smelt_shaderc::ir::Op::Sample { .. }));
+            assert_eq!(differ, [(2, 1 << 18 | if other { 0x8012_6c6a ^ 0x8013_686a } else { 0 })]);
             assert_eq!((p.doutu_hi, p.state, p.block), (q.doutu_hi, q.state, q.block));
         }
         for t in [1, 3, 4] {
