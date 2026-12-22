@@ -25,6 +25,7 @@ use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
 
 use crate::iosgpu::{assemble_on, IosBase};
 use crate::manydraws::{self, Arena, Compiled, Programs};
+use crate::uimips;
 use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS, MAX_TRIANGLES_PER_PASS};
 use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
@@ -131,7 +132,7 @@ impl Pipes {
     }
 }
 
-/// A texture the pass samples: level 0, rows without gaps.
+/// A texture the pass samples: rows without gaps, of level 0 alone or of every level, one behind the other.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Texture {
     /// `MTLPixelFormat`.
@@ -142,6 +143,9 @@ pub struct Texture {
     pub height: u32,
     /// metal2vulkan's word of it.
     pub word: u32,
+    /// The levels in `bytes`. More than 1: the job holds them in the vendor's layout (`uimips`), not in rows. A view that starts at a later level
+    /// is a texture of its own here, of that level's size: so Metal names it, and so the hook copies it.
+    pub levels: u32,
     pub bytes: Arc<Vec<u8>>,
 }
 
@@ -329,6 +333,10 @@ fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], Strin
     }
     let (f, s) = mtlstate::texture_from_metal(t.format, &swizzle(t.swizzle)?).map_err(|e| format!("refused: ui-texture: {e}"))?;
     let bpp = f.bpp().ok_or("refused: ui-texture-format: compressed")?;
+    if t.levels > 1 {
+        let why = if outside.is_some() { Some("levels in a picture of another driver's".into()) } else { uimips::refusal(t.format, t.width, t.height, t.levels) };
+        return match why { Some(why) => Err(format!("refused: ui-mipmaps: {why}")), None => uimips::entry(va, t.width, t.height, &s, t.levels, 0, t.levels) };
+    }
     if let Some(o) = outside {
         return texstate::guest_linear_image(va, o.size, 0, t.width, t.height, f, &s, o.row * bpp, 1).map_err(|e| format!("refused: ui-texture: {e}"));
     }
@@ -393,7 +401,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             None => {
                 // The entry first: a refused format costs no copy.
                 image(t, DATA_VA, None)?;
-                mem.put(&t.bytes)?
+                if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels)?)? } else { mem.put(&t.bytes)? }
             }
         };
         images.extend(image(t, va, out)?);
@@ -941,6 +949,8 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                     let (w, h) = ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1);
                     let (va, row) = (e[2] as u64 | ((e[3] & 0xff) as u64) << 32, (e[3] >> 14 & 0xffff) as u64 + 1);
                     let bpp = texel_bytes(t.format).ok_or_else(|| no(at(&format!("texture {slot} of format {}", t.format))))?;
+                    // With levels there are no rows, and bit 29 is not theirs; `image` below holds the entry's other words.
+                    let (row, size) = if t.levels > 1 { (w as u64, uimips::offsets(w, h, t.levels)[t.levels as usize]) } else { (row, row * h as u64 * bpp as u64) };
                     if (w, h) != (t.width, t.height) || row < w as u64 {
                         return Err(no(at(&format!("texture {slot}'s entry is {w}x{h}, rows of {row}, of a {}x{} one", t.width, t.height))));
                     }
@@ -948,7 +958,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                         // `image` below holds its rows to its memory.
                         Some(o) if o.va == va => {}
                         Some(o) => return Err(no(at(&format!("texture {slot}'s texels are at {va:#x}, the picture at {:#x}", o.va)))),
-                        None => follow(va, row * h as u64 * bpp as u64, &|| at(&format!("texture {slot}'s texels")))?,
+                        None => follow(va, size, &|| at(&format!("texture {slot}'s texels")))?,
                     }
                     if va % 0x1000 != 0 || image(t, va, o).as_ref() != Ok(&e) {
                         return Err(no(at(&format!("texture {slot}'s entry {e:08x?} is not its own"))));
@@ -1325,8 +1335,11 @@ pub(crate) mod tests {
                         // Without its entry (a dump of limited size) the size is made up.
                         let (w, h) = rd(s, IMAGES + 0x20 * element as u64, 8).map_or((64, 48), |e| ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1));
                         let Some(bpp) = texel_bytes(word >> 16) else { return Err("a texture format without a linear entry") };
-                        let n = (w * h * bpp) as usize;
-                        ui.textures.push(Texture { format: word >> 16, swizzle: [2, 3, 4, 5], width: w, height: h, word, bytes: Arc::new((0..n).map(|i| (i * 7 + ui.textures.len()) as u8).collect()) });
+                        // As many levels as the recorded entry has, where we can make them.
+                        let levels = rd(s, IMAGES + 0x20 * element as u64, 8).filter(|e| e[3] >> 29 & 1 == 1 && e[4] & 15 == 0).map_or(1, |e| (e[4] >> 10 & 15) + 1);
+                        let levels = if uimips::refusal(word >> 16, w, h, levels).is_none() { levels } else { 1 };
+                        let n = uimips::rows_bytes(w, h, levels, bpp) as usize;
+                        ui.textures.push(Texture { format: word >> 16, swizzle: [2, 3, 4, 5], width: w, height: h, word, levels, bytes: Arc::new((0..n).map(|i| (i * 7 + ui.textures.len()) as u8).collect()) });
                         textures.insert((f.stage, slot), ui.textures.len() - 1);
                     }
                     Kind::Sampler { slot } => {
@@ -1559,7 +1572,7 @@ pub(crate) mod tests {
     fn an_rg8_entry_is_the_captured_one() {
         for (w, h, want) in [(129, 129, [0x0003_8364, 0x0002_0004, 0, 0x4020_0000, 0x200, 0, 0, 0]), (23, 23, [0xb003_8364, 0x0000_5800, 0, 0x4005_8000, 0x200, 0, 0, 0]),
             (16, 16, [0x7803_8364, 0x0000_3c00, 0, 0x4003_c000, 0x200, 0, 0, 0u32])] {
-            let t = Texture { format: 30, swizzle: [2, 3, 4, 5], width: w, height: h, word: 0, bytes: Arc::new(vec![0; (2 * w * h) as usize]) };
+            let t = Texture { format: 30, swizzle: [2, 3, 4, 5], width: w, height: h, word: 0, levels: 1, bytes: Arc::new(vec![0; (2 * w * h) as usize]) };
             let mut e = image(&t, 0x80_0037_4000, None).unwrap();
             assert_eq!((e[2], e[3] & 0xff), (0x0037_4000, 0x80));
             (e[2], e[3]) = (0, e[3] & !0xff);
@@ -1586,7 +1599,7 @@ pub(crate) mod tests {
         }
         let draw = Draw { pipe: 0, buffers, textures, samplers: BTreeMap::new(), topology: Topology::Strip, index: None, count: 4, instances: 1, first: 0, base_vertex: 0,
             scissor: Rect { x: 0, y: 0, w: 780, h: 1740 }, viewport: TARGET };
-        let texture = Texture { format: 80, swizzle: [2, 3, 4, 5], width: 780, height: 1740, word: 0x0050_0d24, bytes: Arc::new(vec![7; 780 * 1740 * 4]) };
+        let texture = Texture { format: 80, swizzle: [2, 3, 4, 5], width: 780, height: 1740, word: 0x0050_0d24, levels: 1, bytes: Arc::new(vec![7; 780 * 1740 * 4]) };
         let mut ui = Ui { width: 780, height: 1740, format: RGBA8, load: false, undefined: true, pipes: vec![pipe], draws: vec![draw], buffers: vec![Arc::new(vec![0; 0x1000])],
             textures: vec![texture], samplers: vec![] };
         let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());

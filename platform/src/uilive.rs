@@ -14,6 +14,8 @@
 //! - `SMELT_UI_TRIANGLES` (1000): the most triangles of a pass, at most 4000. `1500-2000`: besides, once a clearing pass came out equal, only
 //!   passes with more than 1500 are drawn, so a short run reaches them (UI-PASSES-PLAN, "Over 1000 triangles").
 //! - `SMELT_UI_FROM` (0): no pass is drawn before this many were seen. The first ones are the boot logo's, all grey.
+//! - `SMELT_UI_MIPS=1`: once a clearing pass came out equal, only passes whose samplers read a texture's levels are drawn (`uimips`). They are drawn
+//!   without it too, among all others. Needs iDroid's hook to copy every level (`$PVRSP/hybrid/mips`); else the first is refused and no other asked for.
 //! - `SMELT_UI_SHARED=1`: a pass that came out equal once more with iOS's own textures in place (`uishared`).
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, up to three `bad-N` and four `equal-N` with both pictures.
 //!
@@ -36,6 +38,7 @@ use crate::hybrid::Step;
 use crate::iosgpu::{IosBase, ReplayKicker};
 use crate::pushbind::{Kind, Push, Stage};
 use crate::sync::FenceWait;
+use crate::uimips;
 use crate::uipass::{self, Bind, Pipe, Pipes, Reload, Sampler, Texture, BGRA8, RGBA8, TARGET};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 use crate::vendorgrab::RETRY;
@@ -72,6 +75,8 @@ pub struct Plan {
     pub buffers: Vec<u64>,
     /// The texture, its word, its swizzle.
     pub textures: Vec<(u64, u32, [u32; 4])>,
+    /// The levels of each that the pass's samplers may read: 1, or all it has.
+    pub levels: Vec<u32>,
     pub samplers: Vec<(RecSampler, [u64; 3])>,
     /// What the run counts as the same pass again.
     pub shape: String,
@@ -155,7 +160,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         return no("ui-clear-colour", format!("{:?}", colors.iter().map(|c| c.clear.map(f64::from_bits)).collect::<Vec<_>>()));
     }
 
-    let mut out = Plan { width, height, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], samplers: vec![], shape: String::new() };
+    let mut out = Plan { width, height, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
     let mut pushes: Vec<Push> = Vec::new();
     let mut pipe: Option<usize> = None;
     let mut buffers: HashMap<(Stage, u64), (u64, u64)> = HashMap::new();
@@ -255,7 +260,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         for b in &pushes[pi].bindings {
             buffer(Stage::Vertex, b.slot)?;
         }
-        let (mut mips, mut mipmapped) = (false, false);
+        let (mut mips, mut mipmapped) = (vec![], false);
         for f in &pushes[pi].fields {
             match f.kind {
                 Kind::Buffer { slot, .. } | Kind::Bounds { slot } => buffer(f.stage, slot)?,
@@ -271,16 +276,17 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
                     if colors.iter().any(|c| c.texture == id) {
                         return no("ui-texture", "the pass samples its own target");
                     }
-                    mips |= t.mipmap_level_count > 1;
                     let i = match out.textures.iter().position(|x| x.0 == id) {
                         Some(i) => i,
                         None => {
                             let Some((word, swizzle)) = sampled(t) else { return no("ui-texture", "no word of it") };
                             out.textures.push((id, word, swizzle));
+                            out.levels.push(1);
                             out.textures.len() - 1
                         }
                     };
                     d.textures.insert((f.stage, slot), i);
+                    if t.mipmap_level_count > 1 { mips.push(i) }
                 }
                 Kind::Sampler { slot } => {
                     let Some(s) = samplers.get(&(slot as u64)) else { return no("ui-sampler", format!("sampler {slot} is not bound, or without its state")) };
@@ -292,8 +298,14 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
                 _ => {}
             }
         }
-        if mips && mipmapped {
-            return no("ui-mipmaps", "a texture of several levels under a sampler that may read them");
+        // Which sampler goes with which texture the description does not say.
+        for i in mips.into_iter().filter(|_| mipmapped) {
+            let t = &rec.textures[&out.textures[i].0];
+            let n = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);
+            if let Some(why) = uimips::refusal(n(t.pixel_format), n(t.width), n(t.height), n(t.mipmap_level_count)) {
+                return no("ui-mipmaps", why);
+            }
+            out.levels[i] = t.mipmap_level_count as u32;
         }
         if let Some((id, ty, offset)) = index {
             let bits = match ty { 0 => 16, 1 => 32, t => return no("ui-index", format!("index type {t}")) };
@@ -307,10 +319,11 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let mut names: Vec<String> = out.pipelines.iter().map(|p| format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()))).collect();
     names.sort();
     names.dedup();
-    out.shape = format!("{} {} atts={}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
+    let levels = if out.levels.iter().any(|&l| l > 1) { " levels" } else { "" };
+    out.shape = format!("{} {} atts={}{levels}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
     // The read comes at once, so its size is limited before it.
-    let texels = |t: &RecTexture| t.width * t.height * bytes_of(t.pixel_format);
-    let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().map(|t| texels(&rec.textures[&t.0])).sum::<u64>();
+    let texels = |t: &RecTexture, levels: u32| if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
+    let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().zip(&out.levels).map(|(t, l)| texels(&rec.textures[&t.0], *l)).sum::<u64>();
     if bytes > uipass::DATA_MOST {
         return no("ui-size", format!("the pass reads {bytes:#x} bytes"));
     }
@@ -333,6 +346,8 @@ pub struct Settings {
     pub triangles: (u64, u64),
     /// Passes seen before the first is drawn.
     pub from: u64,
+    /// Only passes that read levels, after the first equal one.
+    pub mips: bool,
 }
 
 /// "2000" or "1500-2000"; anything else is the usual limit.
@@ -352,7 +367,7 @@ impl Settings {
         let n = |k: &str, d: u32| var(k).and_then(|v| v.parse().ok()).unwrap_or(d);
         Settings { most: n("SMELT_UI_MAX", 40), each: n("SMELT_UI_EACH", 3), load: var("SMELT_UI_LOAD").as_deref() == Some("1"), dump: var("SMELT_UI_DUMP").map(PathBuf::from),
             triangles: triangle_range(var("SMELT_UI_TRIANGLES").as_deref()),
-            from: var("SMELT_UI_FROM").and_then(|v| v.parse().ok()).unwrap_or(0) }
+            from: var("SMELT_UI_FROM").and_then(|v| v.parse().ok()).unwrap_or(0), mips: var("SMELT_UI_MIPS").as_deref() == Some("1") }
     }
 }
 
@@ -369,9 +384,12 @@ enum Compile {
 
 /// The class of a compile whose tries all failed for a reason that passes (`vendorgrab::may_pass`).
 const BUSY: &str = "ui-grab";
-/// How long such a pipeline rests, and how many rounds it gets.
+/// How long such a pipeline rests, and how many rounds it gets. One: in ui4, ui7 and ui8 grabs stopped working for good at some point (23 of 23, then
+/// 1 of 70), and each try cost iOS about 0.7 s, so ui8's six rounds took it from 45 to 14 frames a second.
 const GRAB_AGAIN: Duration = Duration::from_secs(3);
-const GRAB_ROUNDS: u32 = 6;
+const GRAB_ROUNDS: u32 = 1;
+/// This many pipelines lost in a row: no more grabs in this process.
+const GRAB_LOST: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turn {
@@ -412,6 +430,8 @@ struct State {
     over: Option<String>,
     /// It was a hang or a fault: the hook is to turn itself off.
     fault: bool,
+    /// A copy came with level 0 alone ([`ONE_LEVEL`]).
+    one_level: bool,
     said: Option<(Instant, String)>,
 }
 
@@ -442,7 +462,7 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
         let counts = Counts { seen: 0, submitted: 0, equal: 0, different: 0, worst: (0, 0), waiting: 0, enough: 0, refused: BTreeMap::new() };
-        let state = State { turn: Turn::Idle, compiles: vec![], shapes: BTreeMap::new(), counts, equal_clears: 0, ours: None, over: None, fault: false, said: None };
+        let state = State { turn: Turn::Idle, compiles: vec![], shapes: BTreeMap::new(), counts, equal_clears: 0, ours: None, over: None, fault: false, one_level: false, said: None };
         Ui { settings, sampled, state: Mutex::new(state), worker: Mutex::new(worker) }
     }
 
@@ -486,12 +506,17 @@ impl Ui {
             s.refuse(No("ui-limit".into(), format!("{n} triangles in one pass (at most {most})")));
             return false;
         }
+        let levels = p.levels.iter().any(|&l| l > 1);
+        if levels && s.one_level {
+            s.refuse(No("ui-mipmaps".into(), ONE_LEVEL.into()));
+            return false;
+        }
         if s.counts.seen < self.settings.from {
             s.counts.waiting += 1;
             return false;
         }
         // Some clearing pass has to come out equal before those that load are drawn; then only what the run is for.
-        if from > 0 && n <= from && s.equal_clears > 0 {
+        if s.equal_clears > 0 && (from > 0 && n <= from || self.settings.mips && !levels) {
             s.counts.enough += 1;
             return false;
         }
@@ -664,6 +689,8 @@ struct Worker {
     grab: Grab,
     /// The vendor driver's memory now ([`crate::vgrab_phone::read_words`]).
     words: Words,
+    /// Pipelines in a row whose every grab was lost.
+    lost: u32,
     bad_dumps: u32,
     good_dumps: u32,
 }
@@ -720,6 +747,24 @@ fn wait(late: &Late, row: usize, rows: usize, until: Instant) -> Result<Vec<u8>,
     // SAFETY: `len` bytes from `address`, valid and not written while `b` lives (`LateBytes`).
     let all = unsafe { std::slice::from_raw_parts(b.address as *const u8, b.len) };
     Ok((0..rows).flat_map(|y| &all[y * b.bytes_per_row..][..row]).copied().collect())
+}
+
+/// Why a copy lacks the levels a pass reads: iDroid's hook without `$PVRSP/hybrid/mips`'s change copies level 0 alone.
+const ONE_LEVEL: &str = "the hook copies level 0 only";
+
+/// [`wait`] for every level of a texture: the copy has them one behind the other, rows without gaps.
+fn wait_levels(late: &Late, (w, h, levels, bpp): (u32, u32, u32, u32), until: Instant) -> Result<Vec<u8>, String> {
+    let b = late.wait(until.saturating_duration_since(Instant::now()))?;
+    let need = uimips::rows_bytes(w, h, levels, bpp) as usize;
+    let first = (w * bpp) as usize;
+    if b.bytes_per_row == first && b.len == first * h as usize {
+        return Err(ONE_LEVEL.into());
+    }
+    if b.bytes_per_row != first || b.len != need {
+        return Err(format!("{} bytes, rows of {}, for {levels} levels of {w}x{h}: {need} bytes", b.len, b.bytes_per_row));
+    }
+    // SAFETY: as in `wait`.
+    Ok(unsafe { std::slice::from_raw_parts(b.address as *const u8, b.len) }.to_vec())
 }
 
 /// A sampler's entries in the process's three arrays, and word 1 checked against our own rule where that has the sampler's state.
@@ -792,6 +837,9 @@ impl Worker {
 
     fn compile(&mut self, p: &Arc<RecPipeline>) -> Result<usize, No> {
         let name = format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
+        if self.lost >= GRAB_LOST {
+            return no(BUSY, format!("{name}: no more grabs in this process, the last {GRAB_LOST} were lost"));
+        }
         let mut last = String::new();
         for t in 0..crate::vendorgrab::MAX_RETRIES {
             if t > 0 {
@@ -806,6 +854,7 @@ impl Worker {
                         continue;
                     }
                     say!("compiled {name} {:?} (try {}), colour 0 at tile word {:?}", p.colors, t + 1, made.colour0);
+                    self.lost = 0;
                     crate::uiown::replace(&mut self.pipes, &mut made, p);
                     self.made.push(made);
                     return Ok(self.made.len() - 1);
@@ -814,6 +863,7 @@ impl Worker {
                 Err(e) => return no("ui-compile", format!("{name}: {e}")),
             }
         }
+        self.lost += 1;
         no(BUSY, format!("{name}: {last}"))
     }
 
@@ -835,10 +885,17 @@ impl Worker {
         let theirs = copy(t.record.after.as_ref(), row, p.height as usize, "colour 0 after the pass")?;
         let before = if p.load { Some(copy(t.record.before.as_ref(), row, p.height as usize, "colour 0 before the pass")?) } else { None };
         let mut textures = Vec::new();
-        for &(id, word, swizzle) in &p.textures {
+        for (&(id, word, swizzle), &levels) in p.textures.iter().zip(&p.levels) {
             let r = &t.record.textures[&id];
-            let bytes = copy(r.late.as_ref(), r.width as usize * bytes_of(r.pixel_format) as usize, r.height as usize, "a texture")?;
-            textures.push(Texture { format: r.pixel_format as u32, swizzle, width: r.width as u32, height: r.height as u32, word, bytes: Arc::new(bytes) });
+            let bytes = if levels > 1 {
+                let Some(l) = r.late.as_ref() else { return no("ui-copy", "a texture: none asked for") };
+                wait_levels(l, (r.width as u32, r.height as u32, levels, bytes_of(r.pixel_format) as u32), until).map_err(|e| {
+                    // Never asked for again.
+                    ui.state().one_level |= e == ONE_LEVEL;
+                    No(if e == ONE_LEVEL { "ui-mipmaps" } else { "ui-copy" }.into(), e)
+                })?
+            } else { copy(r.late.as_ref(), r.width as usize * bytes_of(r.pixel_format) as usize, r.height as usize, "a texture")? };
+            textures.push(Texture { format: r.pixel_format as u32, swizzle, width: r.width as u32, height: r.height as u32, word, levels, bytes: Arc::new(bytes) });
         }
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
@@ -1047,7 +1104,7 @@ pub fn install() {
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, bad_dumps: 0, good_dumps: 0 };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, lost: 0, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -1155,7 +1212,7 @@ pub(crate) mod tests {
         let (to, from) = std::sync::mpsc::channel();
         let ui = Arc::new(Ui::new(settings, sampled, to));
         let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], grab: Box::new(move |_| Ok(found.clone())),
-            words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()), bad_dumps: 0, good_dumps: 0 };
+            words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()), lost: 0, bad_dumps: 0, good_dumps: 0 };
         std::thread::spawn(move || w.run(from));
         (UiExec(ui.clone()), ui)
     }
@@ -1184,7 +1241,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
         let dump = std::env::temp_dir().join(format!("smelt-ui-{}", std::process::id()));
-        let settings = Settings { most: 3, each: 2, load: true, dump: Some(dump.clone()), triangles: (0, 1000), from: 0 };
+        let settings = Settings { most: 3, each: 2, load: true, dump: Some(dump.clone()), triangles: (0, 1000), from: 0, mips: false };
         let (mut exec, ui) = start(kicker, base, found, settings);
         let mut seq = 0;
         assert!(!ui.before(780, 1740, 80), "no equal picture yet");
@@ -1226,7 +1283,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         let dump = std::env::temp_dir().join(format!("smelt-ui-late-{}", std::process::id()));
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000), from: 0 });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000), from: 0, mips: false });
         let mut r = record(&p, 64, 48, vec![]);
         let to_come = Late::default();
         r.after = Some(to_come.clone());
@@ -1265,7 +1322,7 @@ pub(crate) mod tests {
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         let mut pipes = Pipes::default();
         pipes.own = Some(own);
-        let settings = Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0 };
+        let settings = Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false };
         let (mut exec, ui) = start_with(kicker, base, found, settings, pipes, Some(Reload(BTreeMap::from([(2, vec![2; 18])]))));
         ui.state().equal_clears = 1;
         let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -1331,7 +1388,7 @@ pub(crate) mod tests {
         }
         assert!(!crate::vendorgrab::may_pass("push-other-program: Fragment program loads Some((38, d))"));
         let (to, from) = std::sync::mpsc::channel();
-        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0 }, sampled, to);
+        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false }, sampled, to);
         let mut s = ui.state();
         let plan = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
         let busy = No(BUSY.into(), "lost".into());
@@ -1347,7 +1404,7 @@ pub(crate) mod tests {
     fn a_run_can_be_for_large_passes() {
         let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
         let (to, _from) = std::sync::mpsc::channel();
-        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (100, 200), from: 0 }, sampled, to);
+        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (100, 200), from: 0, mips: false }, sampled, to);
         let mut s = ui.state();
         s.compiles.push((Arc::clone(&p), Compile::Done(0)));
         let small = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
@@ -1376,7 +1433,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         kicker.exec = Arc::new(crate::pvrexec::PvrExecutor::new(Box::new(|| Err("gone".into())), dir, Default::default(), region()));
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0 });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false });
         let mut seq = 0;
         let r = record(&p, 64, 48, vec![0x5a; 64 * 48 * 4]);
         assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
@@ -1387,6 +1444,71 @@ pub(crate) mod tests {
         assert!(!ui.after(500, &r));
         let v = PassView { record: Some(Arc::new(r)), seq: 501, width: 64, height: 48, format: 80, bytes_per_pixel: 4 };
         assert!(exec.try_pass(&v).unwrap_err().contains("gone"));
+    }
+
+    /// `r`'s texture 3 as a BGRA8 one of 64x48 with 4 levels, its copy of all of them or of the first alone, under a sampler that reads levels.
+    fn with_levels(r: &mut PassRecord, all: bool) -> Vec<u8> {
+        let n = uimips::rows_bytes(64, 48, if all { 4 } else { 1 }, 4) as u32;
+        let rows: Vec<u8> = (0..n / 4).flat_map(|i| (i * 0x0001_0203 + 0x55).to_le_bytes()).collect();
+        let t = r.textures.get_mut(&3).unwrap();
+        (*t, t.mipmap_level_count) = (texture(80, 64, 48), 4);
+        t.late = Some(late(rows.clone(), 256));
+        for c in &mut r.cmds {
+            if let RecCmd::FragmentSampler { filters, .. } = c { *filters = Some([1, 1, 2]) }
+        }
+        rows
+    }
+
+    /// A texture with levels goes into the job in the vendor's layout, its entry beside it, and the job passes the check. A copy of level 0 alone is no
+    /// picture of it: that pass is refused before a submit, and none like it is asked for again.
+    #[test]
+    fn a_pass_that_reads_levels() {
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let dump = std::env::temp_dir().join(format!("smelt-ui-levels-{}", std::process::id()));
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000), from: 0, mips: true });
+        let mut r = record(&p, 64, 48, vec![0x5a; 64 * 48 * 4]);
+        let rows = with_levels(&mut r, true);
+        let q = plan(&r, sampled).unwrap();
+        assert_eq!((q.levels.clone(), q.shape.ends_with(" levels")), (vec![4], true));
+        let mut seq = 0;
+        assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
+        {
+            let s = ui.state();
+            assert_eq!((s.counts.submitted, s.counts.equal), (1, 1), "{:?}", s.counts);
+        }
+        // The dumped job: one entry of ours, and at its address the placed texels.
+        let s = Snapshot::load_tri(&dump.join("first")).unwrap();
+        let rd = |a: u64, n: usize| s.find(a, n).map(|(i, k)| s.bufs[i].words[k..k + n].to_vec()).unwrap();
+        let e = rd(0xf0_4001_0040, 8);
+        let va = e[2] as u64 | ((e[3] & 0xff) as u64) << 32;
+        assert_eq!(e, uimips::entry(va, 64, 48, "rgba", 4, 0, 4).unwrap());
+        let want: Vec<u32> = uimips::place(&rows, 64, 48, 4).unwrap().as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        assert_eq!(rd(va, want.len()), want);
+        std::fs::remove_dir_all(&dump).unwrap();
+
+        // Once a clear came out equal, a run for levels takes no other pass.
+        ui.state().equal_clears = 1;
+        let plain = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
+        assert!(!ui.turn(&mut ui.state(), 900, &plain, false));
+        assert_eq!(ui.state().counts.enough, 1);
+
+        let mut r = record(&p, 64, 48, vec![0x5a; 64 * 48 * 4]);
+        with_levels(&mut r, false);
+        assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
+        assert!(!ui.after(901, &r));
+        let s = ui.state();
+        assert_eq!((s.counts.submitted, s.one_level, s.counts.refused["ui-mipmaps"].clone()), (1, true, (2, ONE_LEVEL.to_string())));
+    }
+
+    /// A copy that is neither level 0 nor all levels is a copy's fault, not the hook's age.
+    #[test]
+    fn a_copy_of_levels_is_whole() {
+        let until = Instant::now();
+        let of = |n: usize, row: usize| wait_levels(&late(vec![7; n], row), (64, 48, 4, 4), until);
+        assert_eq!(of(0x3000 + 0xc00 + 0x300 + 0xc0, 256).unwrap().len(), 0x3fc0);
+        assert_eq!(of(0x3000, 256).unwrap_err(), ONE_LEVEL);
+        assert!(of(0x3f00, 256).is_err_and(|e| e != ONE_LEVEL) && of(0x3fc0, 512).is_err_and(|e| e != ONE_LEVEL));
     }
 
     /// Each thing a pass must not have, under its own name.
@@ -1429,6 +1551,11 @@ pub(crate) mod tests {
             ("ui-load", class(&|r| r.colors[1].load = 1)),
             ("ui-clear-colour", class(&|r| r.colors[0].clear[3] = 1f64.to_bits())),
             ("ui-texture-format:542", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
+            ("", class(&|r| { with_levels(r, true); })),
+            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().pixel_format = 115 })),
+            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().height = 513 })),
+            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().mipmap_level_count = 5 })),
+            ("", class(&|r| r.textures.get_mut(&3).unwrap().mipmap_level_count = 5)), // level 0 alone is read
             ("ui-texture-type", class(&|r| r.textures.get_mut(&3).unwrap().texture_type = 3)),
             ("ui-command:setBlendColor", class(&|r| r.cmds.insert(2, RecCmd::Other("setBlendColor")))),
             ("ui-pipeline", class(&|r| r.cmds.insert(2, RecCmd::Pipeline(None)))),

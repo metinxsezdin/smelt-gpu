@@ -28,6 +28,8 @@ pub mod guestmem;
 pub mod guest_tex;
 pub mod pushbind;
 #[cfg(feature = "hybrid")]
+pub mod uimips;
+#[cfg(feature = "hybrid")]
 pub mod uipass;
 #[cfg(feature = "hybrid")]
 pub mod uiown;
