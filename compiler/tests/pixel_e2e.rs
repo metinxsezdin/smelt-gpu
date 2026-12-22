@@ -558,30 +558,36 @@ fn proven_shapes_match_every_capture() {
     use smelt_shaderc::isel::WRITE_OPEN_BITS;
     let (rgb, a, id, abgr, one) = (shape([0, 1, 2, 3], true), shape([3; 4], true), shape([0, 1, 2, 3], false), shape([3, 2, 1, 0], true), shape([0, 1, 2, ONE], true));
     let (persp, clamp, colour) = (|s| Shape { persp: true, ..s }, |s| Shape { clamp: true, ..s }, |s| Shape { colour: true, ..s });
+    let r = shape([0; 4], true);
     let l = Some((12, 11)); // bias, h where the learn programs have them; None: our registers are the captured ones
     let i = Some((11, 8));
     #[rustfmt::skip]
     let cases: &[(Shape, bool, Option<(u32, u32)>, &[&str])] = &[
         (rgb, false, l, &["learn3/out/f_p0raf_same", "learn5/out/f_x3_p0raf_same"]),
-        (rgb, true, l, &["learn4/out/f_bl0raf", "learn5/out/f_x3_bl0raf", "learn5/out/f_x8_bl0raf"]),
+        (rgb, true, l, &["learn4/out/f_bl0raf", "learn5/out/f_x3_bl0raf", "learn5/out/f_x8_bl0raf", "learn6/out/f_2_bl0raf"]),
         (a, false, l, &["learn3/out/f_p0aaf_same", "learn5/out/f_x3_p0aaf_same"]),
-        (a, true, l, &["learn4/out/f_bl0aaf", "learn5/out/f_x3_bl0aaf", "learn5/out/f_x8_bl0aaf"]),
-        (id, false, i, &["learn3/out/f_p0ra_same", "learn5/out/f_x3_p0ra_same"]),
+        (a, true, l, &["learn4/out/f_bl0aaf", "learn5/out/f_x3_bl0aaf", "learn5/out/f_x8_bl0aaf", "learn6/out/f_2_bl0aaf"]),
+        (r, false, l, &["learn6/out/f_yrrf"]),
+        (r, true, l, &["learn6/out/f_yrrf_bl"]),
+        (persp(r), false, l, &["learn6/out/f_yrrf_sm"]),
+        (persp(r), false, None, &["intrdec/captex2/x_rrr"]),
+        (persp(r), true, l, &["learn6/out/f_yrrf_sm_bl"]),
+        (id, false, i, &["learn3/out/f_p0ra_same", "learn5/out/f_x3_p0ra_same", "learn6/out/f_2_p0ra_same"]),
         (id, true, i, &["learn4/out/f_bl_id", "learn5/out/f_x3_bl_id", "learn5/out/f_x8_bl_id"]),
         (persp(id), true, i, &["learn5/out/f_xs_bl_id"]),
-        (clamp(id), false, None, &["learn4/out/f_cl_id", "learn4/out/f_cl_16", "learn5/out/f_x3_cl_id", "learn5/out/f_x8_cl_id"]),
+        (clamp(id), false, None, &["learn4/out/f_cl_id", "learn4/out/f_cl_16", "learn5/out/f_x3_cl_id", "learn5/out/f_x8_cl_id", "learn6/out/f_2_cl_id"]),
         (clamp(id), true, None, &["learn4/out/f_cl_id_bl", "learn5/out/f_x3_cl_id_bl"]),
         (persp(clamp(id)), true, None, &["learn5/out/f_xs_cl_id_bl"]),
         (abgr, false, l, &["learn4/out/f_sw_f", "learn5/out/f_x3_sw_f"]),
         (persp(abgr), false, l, &["learn5/out/f_xs_sw_f"]),
         (persp(abgr), false, None, &["intrdec/captex2/x_bgra"]),
-        (abgr, true, l, &["learn4/out/f_sw_f_bl", "learn5/out/f_x3_sw_f_bl"]),
-        (one, false, l, &["learn4/out/f_a1_f", "learn5/out/f_x3_a1_f"]),
+        (abgr, true, l, &["learn4/out/f_sw_f_bl", "learn5/out/f_x3_sw_f_bl", "learn6/out/f_2_sw_f_bl"]),
+        (one, false, l, &["learn4/out/f_a1_f", "learn5/out/f_x3_a1_f", "learn6/out/f_2_a1_f"]),
         (persp(one), false, l, &["learn5/out/f_xs_a1_f"]),
-        (clamp(one), false, None, &["learn4/out/f_cl_f1", "learn5/out/f_x3_cl_f1"]),
+        (clamp(one), false, None, &["learn4/out/f_cl_f1", "learn5/out/f_x3_cl_f1", "learn6/out/f_2_cl_f1"]),
         (persp(clamp(one)), false, None, &["learn5/out/f_xs_cl_f1"]),
         (colour(a), false, None, &["learn4/out/f_pc_aa32", "learn4/out/f_pc_aa80", "learn5/out/f_x3_pc_aa32"]),
-        (colour(a), true, None, &["learn4/out/f_pc_aa_bl", "learn5/out/f_x3_pc_aa_bl"]),
+        (colour(a), true, None, &["learn4/out/f_pc_aa_bl", "learn5/out/f_x3_pc_aa_bl", "learn6/out/f_2_pc_aa_bl"]),
         (persp(colour(a)), false, None, &["learn4/out/f_pc_aa_sm"]),
         (colour(rgb), false, None, &["learn4/out/f_pc_ra32", "learn4/out/f_pc_ra80", "learn5/out/f_x3_pc_ra32"]),
         (colour(rgb), true, None, &["learn4/out/f_pc_ra_bl", "learn5/out/f_x3_pc_ra_bl"]),
@@ -606,7 +612,7 @@ fn proven_shapes_match_every_capture() {
     }
     // colour x factors, blended: the register of the block is the only difference (sh3 there, sh0 here)
     let p = varying::select_pixel_for(&rgb_times_half(false, [0, 1, 2, 3], 148), &PREMUL).unwrap();
-    for name in ["learn4/out/f_cb_vbl", "learn5/out/f_x3_cb_vbl", "learn5/out/f_x8_cb_vbl"] {
+    for name in ["learn4/out/f_cb_vbl", "learn5/out/f_x3_cb_vbl", "learn5/out/f_x8_cb_vbl", "learn6/out/f_2_cb_vbl"] {
         let Some(d) = capture(name) else { return };
         let mut w = p.words.clone();
         for (k, i) in [1usize, 4, 7, 10].into_iter().enumerate() {
@@ -656,7 +662,7 @@ fn colour_state_decides() {
     // the one blended program: the moved varying, whole, predicted before its run
     let w = varying::select_pixel_for(&mv, &PREMUL).unwrap();
     let off = varying::select_pixel_for(&mv, &OPAQUE).unwrap();
-    for (name, w) in [("learn4/out/f_bl_col", &w), ("learn5/out/f_x3_bl_col", &w), ("learn3/out/f_p1_same", &off), ("learn5/out/f_x3_p1_same", &off)] {
+    for (name, w) in [("learn4/out/f_bl_col", &w), ("learn5/out/f_x3_bl_col", &w), ("learn3/out/f_p1_same", &off), ("learn5/out/f_x3_p1_same", &off), ("learn6/out/f_2_bl_col", &w), ("learn6/out/f_2_p1_same", &off)] {
         let Some(d) = capture(name) else { return };
         assert_eq!(pixel_words(&d, w.words.len()), (w.words.clone(), w.doutu_hi), "{name}");
     }
@@ -672,8 +678,6 @@ fn colour_state_decides() {
     let sm = |s| Shape { persp: true, ..s };
     let (rgb, a) = (shape([0, 1, 2, 3], true), shape([3; 4], true));
     for s in [
-        shape([0; 4], true),
-        shape([0; 4], false),
         shape([0, 1, 2, ONE], true),
         Shape { clamp: true, ..shape([0, 1, 2, ONE], true) },
         sm(rgb),

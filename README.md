@@ -17,10 +17,10 @@ It talks to the GPU's kernel driver itself. The goal is to draw all of iOS witho
 - The shaders in use are compiled by the phone's vendor compiler (iOS AIR -> metal2vulkan SPIR-V -> vendor compiler).
 
 **In progress**
-- UI passes: iOS's own ones run on the phone beside Vulkan, only compared: the last 31 of 31 equal Vulkan's picture in every pixel, full-screen ones included (`ui3` to `ui5`). Smelt accepts 26 % of
+- UI passes: iOS's own ones run on the phone beside Vulkan, only compared: the last 45 of 45 equal Vulkan's picture in every pixel, full-screen ones and mipmapped textures included (`ui3` to `mips1`). Smelt accepts 35 % of
   17,035 recorded passes so far; every other one is refused by name.
 - No copies for the rest of iOS's pictures: the same shared memory as for the frame.
-- Our own shader compiler (`compiler/`): it has programs for 30.0 % of the pipeline binds in a recording of iOS's UI, equal word for word to the vendor compiler's.
+- Our own shader compiler (`compiler/`): it has programs for 30.1 % of the pipeline binds in a recording of iOS's UI, equal word for word to the vendor compiler's.
   They have not run on the GPU yet. A learning loop (`pvr/tools/learn/`) finds new encodings by predicting the vendor's output before seeing it.
 
 ## Rules of the work
