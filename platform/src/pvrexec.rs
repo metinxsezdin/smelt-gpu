@@ -124,6 +124,7 @@ mod draw {
                     return Err(Error::HeapLayout { index: i, base: h.base }.into());
                 }
             }
+            crate::uisession::lap("heaps");
             let mut imports = Imports::new(&mem, GUEST_WINDOW, WRAP_FLAGS);
             let bufs = BufferSet::new();
             let own_hidden = hidden(d);
@@ -155,6 +156,7 @@ mod draw {
             }
             let pages: Vec<u32> = (1..=0x17f).collect();
             bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
+            crate::uisession::lap("gpu-only");
             let mut ts_bufs: Vec<(u64, &[u32])> = Vec::new();
             for (k, b) in snap.bufs.iter().enumerate() {
                 let size = 4 * b.words.len() as u64;
@@ -182,6 +184,7 @@ mod draw {
                     return Err(input(format!("readback of prepared buffer {k}")).into());
                 }
             }
+            crate::uisession::lap("buffers");
             if d.target.fbc() {
                 mem.invalidate_fbsc_table(1)?;
             }
@@ -208,6 +211,7 @@ mod draw {
                 sets.push(HwrtSet::new(&mem, ml, st, &TAIL_PTR[i..i + 1], fl_local, &fl_global)?);
             }
             let sync = sync.ok_or(Error::NoHandle("sync block"))?;
+            crate::uisession::lap("contexts");
             // Texture state (image and sampler entries, pvrtex::plan) in the heap; it cleans its own pages and lives
             // until this returns, after the fences.
             let tex_state = extra.tex_state;
@@ -223,8 +227,10 @@ mod draw {
                     h.write(*va, words)?;
                 }
             }
+            crate::uisession::lap("texstate");
             // The CPU wrote the target last (or never): write its lines back before the GPU uses the pages.
             imports.clean_all()?;
+            crate::uisession::lap("clean");
             let timing = {
                 let (tla, tl3) = (Timeline::new(dev, "rawtri-TA")?, Timeline::new(dev, "rawtri-3D")?);
                 let ta = match extra.ta {
@@ -244,6 +250,7 @@ mod draw {
                 })?;
                 let us = |t: Instant| t.duration_since(t0).as_micros() as u64;
                 let kick_us = us(Instant::now());
+                crate::uisession::lap("kick");
                 let hang = |what, after_us, timed_out, timing, picture_read| JobError::Hang { what, after_us, timed_out, timing, picture_read };
                 let t = Timing { kick_us, ..Timing::default() };
                 fta.wait(wait_ms).map_err(|_| hang("TA", us(Instant::now()), true, t, false))?;
@@ -279,9 +286,11 @@ mod draw {
                 }
                 t
             };
+            crate::uisession::lap("gpu");
             std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
             imports.invalidate_all()?;
             read(target);
+            crate::uisession::lap("invalidate");
             while let Some(s) = sets.pop() {
                 drop(s);
             }
@@ -294,6 +303,7 @@ mod draw {
             drop(bufs);
             drop(heap);
             drop(mem);
+            crate::uisession::lap("free");
             Ok(timing)
         }
 
@@ -1338,6 +1348,7 @@ impl PvrExecutor {
         }
         let t = (self.transport)().map_err(ExecError::Kmd)?;
         let dev = Device::connect(t).map_err(|e| ExecError::Kmd(e.to_string()))?;
+        crate::uisession::lap("connect");
         let extra = draw::job::Extra {
             hidden: (!r.hidden.is_empty()).then_some(r.hidden.as_slice()),
             ta: (!r.ta.is_empty()).then_some(r.ta.as_slice()),

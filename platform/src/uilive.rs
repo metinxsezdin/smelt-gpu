@@ -39,6 +39,7 @@ use crate::iosgpu::{IosBase, ReplayKicker};
 use crate::pushbind::{Kind, Push, Stage};
 use crate::sync::FenceWait;
 use crate::uimips;
+use crate::uisession::{self, lap};
 use crate::uipass::{self, Bind, Pipe, Pipes, Reload, Sampler, Texture, BGRA8, RGBA8, TARGET};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 use crate::vendorgrab::RETRY;
@@ -504,7 +505,7 @@ impl Ui {
         if self.state().over.is_some() {
             return false;
         }
-        let plan = plan(rec, self.sampled);
+        let plan = uisession::planned(|| plan(rec, self.sampled));
         let mut s = self.state();
         s.counts.seen += 1;
         let ours = match plan {
@@ -907,6 +908,7 @@ impl Worker {
         if let Some(why) = ui.state().over.clone() {
             return no("ui-over", why);
         }
+        uisession::begin();
         let buffers = t.buffers.clone()?;
         let until = Instant::now() + COPY_FOR;
         let copy = |l: Option<&Late>, row: usize, rows: usize, what: &str| -> Result<Vec<u8>, No> {
@@ -932,6 +934,7 @@ impl Worker {
             } else { copy(r.late.as_ref(), r.width as usize * bytes_of(r.pixel_format) as usize, r.height as usize, "a texture")? };
             textures.push(Texture { format: r.pixel_format as u32, swizzle, width: r.width as u32, height: r.height as u32, word, levels, bytes: Arc::new(bytes) });
         }
+        lap("copies");
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
@@ -939,7 +942,9 @@ impl Worker {
             return no("ui-own-none", "no program of ours in the pass");
         }
         let laid = crate::uiown::laid(&pass);
+        lap("samplers");
         let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
+        lap("build");
         if let Err(Step::Refuse(e) | Step::Fault(e)) = crate::iosgpu::Kicker::set_format(&mut self.kicker, p.format) {
             return Err(no_of(&e));
         }
@@ -947,10 +952,13 @@ impl Worker {
             Ok(x) => x,
             Err(Step::Refuse(e) | Step::Fault(e)) => return Err(no_of(&e)),
         };
+        lap("finish");
         let checked = uipass::check(&self.base, &finished, &job, &pass, &self.pipes, &desc, &crate::pvrexec::reserved(&desc)).inspect_err(|_| {
             self.dump("refused", t, Some(&finished), &[]);
         }).map_err(|e| no_of(&e))?;
+        lap("check");
         self.dump("last", t, Some(&finished), &[]);
+        lap("dump");
 
         let n = {
             let mut s = ui.state();
@@ -984,9 +992,12 @@ impl Worker {
                 return Ok(());
             }
         };
+        lap("picture");
         crate::uiown::report(&self.pipes, n, &pass, laid.is_some(), &ours);
         let d = difference(&theirs, &ours, p.width);
         let (colours, filled) = content(&theirs);
+        lap("compare");
+        if let Some(l) = uisession::line() { say!("submit {n}: {l}") }
         let moved = if d.pixels == 0 { 0 } else {
             // Buffers written between the end of the pass on the GPU and now.
             p.buffers.iter().zip(&buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()

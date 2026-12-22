@@ -423,7 +423,9 @@ mod gpu {
             if let Some((rows, row)) = before {
                 self.exec.write_target(rows, row, 4 * self.view.0 as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
             }
+            crate::uisession::lap("fill");
             let r = self.exec.run_replay(desc, job, &self.replay, &[]);
+            crate::uisession::lap("close");
             self.answer(r, start, Instant::now())
         }
 

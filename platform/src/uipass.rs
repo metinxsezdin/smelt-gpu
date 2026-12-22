@@ -1523,6 +1523,22 @@ pub(crate) mod tests {
         assert!(n.passes > 0);
     }
 
+    /// Every recorded pass that becomes a job, in the order recorded: (the grab, the pass).
+    pub(crate) fn recorded() -> Option<(PathBuf, IosBase, Pipes, Vec<(String, Ui)>)> {
+        let (g, (dir, base)) = (grabs(), base()?);
+        let (pipes, kept) = compiles(&g);
+        let (mut done, mut v) = (std::collections::HashSet::new(), Vec::new());
+        for (name, s) in &g {
+            for (b, o) in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400).flat_map(|b| (0..b.words.len()).step_by(512).map(move |o| (b, o))) {
+                let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
+                if !done.insert((name.split(' ').next_back().map(str::to_owned), b.va + 4 * o as u64, b.words[o..o + r.stream_words].to_vec())) { continue }
+                let Ok((ui, _)) = translate(&Recording { s, index: Default::default() }, &r.pass, &kept) else { continue };
+                if build(&base, &pipes, &ui, None).is_ok() { v.push((name.clone(), ui)) }
+            }
+        }
+        (!v.is_empty()).then_some((dir, base, pipes, v))
+    }
+
     /// A small recorded pass, finished: what the check is tried on. `load`: it loads colour 0, at this tile word.
     fn small(load: Option<u32>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
         let (dir, base) = base()?;
