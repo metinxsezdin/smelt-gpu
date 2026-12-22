@@ -21,6 +21,7 @@
 //! Constant words (never vary across the captures that have the form, meaning UNKNOWN) are named `*_TAIL`.
 
 use crate::ir::{BinOp, Func, Input, Op, Output, Scalar, Stage};
+use crate::isel::BlockWord;
 use crate::Error;
 
 /// Error text for a per-draw fragment program (isel::select_fragment) that reads a varying.
@@ -337,8 +338,12 @@ pub struct PixelProgram {
     pub state: State,
     pub uniform: Option<UniformDma>,
     /// Per-draw constant block the command side builds at commit (smelt-cmd draws::ConstBlock), in place of `uniform`;
-    /// empty for programs without one. Only the single-sample programs (isel::single_sample_program) use it.
+    /// empty for programs without one: the single-sample programs (isel::single_sample_program) and the multiply
+    /// form whose factors are not one plain run of float uniforms.
     pub block: Vec<crate::isel::BlockWord>,
+    /// Shared register the program reads block word 0 from: `isel::FIN_BLOCK_REG` for the single-sample programs, 0 for
+    /// the multiply form (where the vendor's one uniform DMA lands). Meaningless with an empty block.
+    pub block_reg: u32,
 }
 
 pub(crate) fn put(w: &mut [u32], bits: &[usize], v: u32, what: &str) -> Result<(), Error> {
@@ -361,8 +366,8 @@ pub(crate) fn put(w: &mut [u32], bits: &[usize], v: u32, what: &str) -> Result<(
 #[derive(Clone, Copy, PartialEq)]
 enum Chan {
     Move(u8),
-    /// varying component, uniform binding, byte offset
-    Mul(u8, u32, u32),
+    /// varying component, factor
+    Mul(u8, BlockWord),
 }
 
 /// The per-pixel program for an optimised scalar fragment function whose colour is one varying (moved), or one
@@ -392,6 +397,7 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
                     state: describe(f)?,
                     uniform: None,
                     block: p.block,
+                    block_reg: crate::isel::FIN_BLOCK_REG,
                 })
             }
             None => Err(unsup(SAMPLE_REFUSAL)),
@@ -439,22 +445,25 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         } => Some(*comp),
         _ => None,
     };
-    let uni = |v: u32| -> Result<Option<(u32, u32)>, Error> {
+    // a factor of the multiply form. A half uniform is widened to f32 by the command side when it builds the constant
+    // block (exact), so the program only sees a float register; no f16 register form is needed
+    let uni = |v: u32| -> Result<Option<BlockWord>, Error> {
         let i = &f.insts[v as usize];
-        if let Op::LoadHalf { .. } = &i.op {
-            return Err(unsup(
-                "16-bit (half) uniform: its register form is not measured yet (cap15 pending)",
-            ));
-        }
-        let Op::LoadBuf { binding, offset } = &i.op else {
-            return Ok(None);
+        let (binding, offset, size) = match &i.op {
+            Op::LoadBuf { binding, offset } => (*binding, *offset, 4),
+            Op::LoadHalf { binding, offset } => (*binding, *offset, 2),
+            _ => return Ok(None),
         };
         if i.ty.s != Scalar::F32 {
             return Err(unsup("uniform load that is not f32"));
         }
-        match &f.insts[*offset as usize].op {
+        match &f.insts[offset as usize].op {
             Op::Const(o) => match o[0] {
-                Some(o) if o % 4 == 0 => Ok(Some((*binding, o))),
+                Some(byte) if byte % size == 0 => Ok(Some(if size == 4 {
+                    BlockWord::F32 { binding, byte }
+                } else {
+                    BlockWord::HalfToF32 { binding, byte }
+                })),
                 _ => Err(unsup("uniform at an unaligned or undefined offset")),
             },
             _ => Err(unsup("uniform load at a computed offset")),
@@ -469,7 +478,7 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         }
         let c = match &f.insts[v as usize].op {
             Op::Bin(BinOp::FMul, x, y) => match (is_var(*x), is_var(*y), uni(*x)?, uni(*y)?) {
-                (Some(c), _, _, Some((b, o))) | (_, Some(c), Some((b, o)), _) => Chan::Mul(c, b, o),
+                (Some(c), _, _, Some(w)) | (_, Some(c), Some(w), _) => Chan::Mul(c, w),
                 (Some(_), _, _, _) | (_, Some(_), _, _) => {
                     let other = if is_var(*x).is_some() { *y } else { *x };
                     return Err(unsup(match f.insts[other as usize].op {
@@ -486,53 +495,45 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
     }
     let words;
     let doutu_hi;
-    let mut uniform = None;
+    let (mut uniform, mut block) = (None, vec![]);
     if ch.iter().all(|c| matches!(c, Chan::Move(_))) {
         // the component order is in the iterator issues (describe); the program is the same for any order
         words = [vec![MOVE_START | p], MOVE_TAIL.to_vec()].concat();
         doutu_hi = DOUTU_HI_MOVE;
-    } else if ch.iter().all(|c| matches!(c, Chan::Mul(..))) {
-        let m: Vec<(u8, u32, u32)> = ch
+    } else {
+        // Moves next to multiplies: a move is a multiply by 1.0 (exact in f32; the result is rounded once to f16 at the
+        // output in both forms, ISA-FRAG-NOTES 3.1), so every channel takes the captured multiply form.
+        let m: Vec<(u8, BlockWord)> = ch
             .iter()
-            .map(|c| {
-                if let Chan::Mul(a, b, o) = *c {
-                    (a, b, o)
-                } else {
-                    unreachable!()
-                }
+            .map(|c| match *c {
+                Chan::Move(a) => (a, BlockWord::Bits(1f32.to_bits())),
+                Chan::Mul(a, w) => (a, w),
             })
             .collect();
         if m.iter().enumerate().any(|(k, x)| x.0 as usize != k) {
             return Err(unsup("varying components in another order in the multiply form: never captured (B = channel in every capture)"));
         }
-        if m.iter().any(|x| x.1 != m[0].1) {
-            return Err(unsup("more than one uniform buffer (one PDS DMA is known)"));
-        }
-        // one component for all channels: a one-word DMA to sh0, A = 0 (k24, k27); the whole vec4: four words, A = k (b27)
-        let (dma, a): (UniformDma, Vec<u32>) = if m.iter().all(|x| x.2 == m[0].2) {
-            (
-                UniformDma {
-                    binding: m[0].1,
-                    offset: m[0].2,
-                    words: 1,
-                },
-                vec![0; 4],
-            )
-        } else if m
-            .iter()
-            .enumerate()
-            .all(|(k, x)| x.2 == m[0].2 + 4 * k as u32)
-        {
-            (
-                UniformDma {
-                    binding: m[0].1,
-                    offset: m[0].2,
-                    words: 4,
-                },
-                (0..4).collect(),
-            )
+        let run = |k: usize| match (m[0].1, m[k].1) {
+            (BlockWord::F32 { binding: b0, byte: o0 }, BlockWord::F32 { binding, byte }) if b0 == binding => {
+                Some((b0, o0, byte))
+            }
+            _ => None,
+        };
+        let at: Vec<_> = (0..4).map(run).collect();
+        // one float for all channels: a one-word DMA to sh0, A = 0 (k24, k27); a vec4 of floats in order: four words,
+        // A = k (b27). Anything else: the same four-word program over a constant block built at commit
+        let a: Vec<u32> = if at.iter().all(|x| matches!(x, Some((_, o0, o)) if o == o0)) {
+            let (binding, offset, _) = at[0].unwrap();
+            uniform = Some(UniformDma { binding, offset, words: 1 });
+            vec![0; 4]
         } else {
-            return Err(unsup("uniform components in another mix than one splat or the vec4 in order: never captured"));
+            if at.iter().enumerate().all(|(k, x)| matches!(x, Some((_, o0, o)) if *o == o0 + 4 * k as u32)) {
+                let (binding, offset, _) = at[0].unwrap();
+                uniform = Some(UniformDma { binding, offset, words: 4 });
+            } else {
+                block = m.iter().map(|x| x.1).collect();
+            }
+            (0..4).collect()
         };
         let mut w = vec![ALU_START | p];
         for k in 0..4 {
@@ -544,18 +545,14 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
         w.extend(ALU_TAIL);
         words = w;
         doutu_hi = DOUTU_HI_MUL;
-        uniform = Some(dma);
-    } else {
-        return Err(unsup(
-            "channels mixing moves and multiplies: never captured",
-        ));
     }
     Ok(PixelProgram {
         words,
         doutu_hi,
         state,
         uniform,
-        block: vec![],
+        block,
+        block_reg: 0,
     })
 }
 

@@ -794,6 +794,8 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
 pub enum BlockWord {
     F32 { binding: u32, byte: u32 },
     HalfToF32 { binding: u32, byte: u32 },
+    /// A constant of the shader (f32 bits).
+    Bits(u32),
 }
 
 /// The single-sample program in the fin layout plus its constant block: word 0 = the bias (f32), word 1 = h (half
@@ -1511,6 +1513,8 @@ pub const SAMPLE_START: u32 = 0xa011_804c;
 pub const MOVE_GROUP: [u32; 3] = [0x0482_8e03, 0x0040_0a08, 0x8000_0500];
 /// h's shared register in the fin layout (bias + h in one block) [meas fin_rgb; weight-register rule, blur C].
 pub const FIN_H_REG: u32 = 8;
+/// Shared register of word 0 of the constant block in that layout (the bias) [meas fin_rgb, fin_a].
+pub const FIN_BLOCK_REG: u32 = 7;
 
 /// The per-pixel program of the fin_rgb shape (out = h * s.rgb, s.a; f32 h in the bias's block, one PDS DMA): start,
 /// sample group (sample::encode), the 3 multiply groups (varying::MUL_GROUP forms, A = h, B = channel), the alpha

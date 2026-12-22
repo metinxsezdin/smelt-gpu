@@ -220,7 +220,6 @@ fn half_lowered_to_f32() {
 #[test]
 fn pixel_refusals() {
     for (src, want) in [
-        ("p_half_u", "16-bit (half) uniform"),
         ("p_mul_k", "varying times a constant"),
         ("v25", "flat varying"),
         ("v28", "2 varyings"),
@@ -231,6 +230,70 @@ fn pixel_refusals() {
                 eprintln!("{src}: refused: {s}");
             }
             other => panic!("{src}: expected a refusal naming `{want}`, got {other:?}"),
+        }
+    }
+}
+
+/// `o = (v.rgb * h, v.a)` with h a half uniform, built as IR: `sel[k]` = varying component read by channel k.
+fn rgb_times_half(persp: bool, sel: [u8; 4], byte: u32) -> Func {
+    use smelt_shaderc::ir::{BinOp, Input, Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "rgb_times_half".into(), stage: Stage::Fragment, insts: vec![] };
+    let v: Vec<_> = (0..4)
+        .map(|comp| f.push(f32_, Op::Input { input: Input::Varying { key: "v0".into(), flat: false, persp }, comp }))
+        .collect();
+    let off = f.push(i32_, Op::Const(vec![Some(byte)]));
+    let h = f.push(f32_, Op::LoadHalf { binding: 1, offset: off });
+    let mut out: Vec<_> = (0..3).map(|k| f.push(f32_, Op::Bin(BinOp::FMul, h, v[sel[k] as usize]))).collect();
+    out.push(v[sel[3] as usize]);
+    for (comp, &val) in out.iter().enumerate() {
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: comp as u8, val });
+    }
+    f
+}
+
+/// A half uniform and a moved channel both go through the constant block: the program is the captured `v * u` (b27) word
+/// for word, the block is h, h, h, 1.0, and the block's values give the shader's result.
+#[test]
+fn half_uniform_and_moved_alpha_use_the_block() {
+    use smelt_shaderc::isel::BlockWord;
+    let p = varying::select_pixel(&rgb_times_half(true, [0, 1, 2, 3], 148)).unwrap();
+    let vec4 = varying::select_pixel(&compile("p_mul_sm_v").unwrap()).unwrap();
+    assert_eq!((&p.words, p.doutu_hi, &p.state), (&vec4.words, vec4.doutu_hi, &vec4.state));
+    let h = BlockWord::HalfToF32 { binding: 1, byte: 148 };
+    assert_eq!(p.block, [h, h, h, BlockWord::Bits(0x3f80_0000)]);
+    assert_eq!((p.uniform, p.block_reg), (None, 0));
+    // no_perspective (the iOS case): only the two perspective bits of the start word change (rule I1)
+    let np = varying::select_pixel(&rgb_times_half(false, [0, 1, 2, 3], 148)).unwrap();
+    assert_eq!(np.words[0], p.words[0] & !(1 << 16 | 1 << 20));
+    assert_eq!(np.words[1..], p.words[1..]);
+    // one half on every channel (p_half_u)
+    let b = varying::select_pixel(&compile("p_half_u").unwrap()).unwrap().block;
+    assert_eq!(b, [BlockWord::HalfToF32 { binding: 0, byte: 0 }; 4]);
+    // a move is exact as x * 1.0
+    for x in [0f32, -0.0, 1.0, 0.1, 1.5e-39, f32::MAX, f32::INFINITY] {
+        assert_eq!((x * f32::from_bits(0x3f80_0000)).to_bits(), x.to_bits());
+    }
+    // the captured b27 program itself
+    let Ok(c2) = std::env::var("SMELT_CAP2") else {
+        eprintln!("SKIPPED the capture: set SMELT_CAP2");
+        return;
+    };
+    let dump = load_dump(&find(&Path::new(&c2).join("frag"), "b27").expect("b27"));
+    let pc = words(&dump, PP_DOUTU, 1)[0];
+    assert_eq!(words(&dump, 0xe0_0000_0000 + ((pc as u64) << 2), p.words.len()), p.words, "b27 per-pixel program");
+}
+
+#[test]
+fn half_uniform_refusals() {
+    for (f, want) in [
+        (rgb_times_half(true, [0, 1, 2, 0], 148), "in another order"),
+        (rgb_times_half(true, [2, 1, 0, 3], 148), "in another order"),
+        (rgb_times_half(true, [0, 1, 2, 3], 147), "unaligned"),
+    ] {
+        match varying::select_pixel(&f) {
+            Err(Error::Unsupported(s)) => assert!(s.contains(want), "{s}"),
+            other => panic!("expected `{want}`, got {other:?}"),
         }
     }
 }
