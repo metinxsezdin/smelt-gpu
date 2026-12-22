@@ -410,14 +410,21 @@ part in the reader fell from 17-18 ms to 5-8 ms (the job itself: median 3.6 ms).
   100 frames, by the kernel's clock; the exact value was not logged (it is now). Each job did finish. Of the first 100 frames of `shadow119` the slowest took
   2.6 ms. Likely cause, not proven: our job waits behind Vulkan's on the shared GPU. `PHONE-STOP` is written; the user decides about the limit.
 
-Ready, not run on the phone: `SMELT_ALONE=1` (default in `screen.sh`). After 30 good frames in a row Vulkan is no longer given the display pass's draw; a frame
+**Vulkan no longer draws the display's pass: `shadow120`, `SMELT_ALONE=1`** (default in `screen.sh`; more than 100 frames by Smelt alone, one missed for want of a job, no
+hang). After 30 good frames in a row Vulkan is no longer given the display pass's draw; a frame
 Smelt misses gives it back at once and is counted. It needs the second iDroid patch (local commit, `offload-Smelt-can-draw-a-pass-alone.patch`). Also new: the
 kicker has its own lock, and nothing is prepared once the screen mode is off (it slowed Vulkan before).
 
 Frames a second did not rise much yet (25-43 while swiping): the commit still waits for the executor, 7.7 ms median, of which the texture copy is 6.5 ms.
 Other suspects, not measured: the linear buffer without compression, sharing the GPU, and the phone at 17 % without power.
 
-Next: (1) after the user's answer about the limit, `screen.sh` with `SMELT_ALONE`; (2) import the frame's memory instead of copying it (this also settles the
+The user removed the 5 ms rule for the screen mode (PHONE-RUNS "Changed rules"): a late frame is logged, 50 ms or no fence in 300 ms is a hang. In `shadow120` the frame
+rate was the same (25-38) with Smelt and, after its time was over, with Vulkan alone, so something else holds it: the linear buffer, the missing charger, or iOS.
+
+In work by helper agents (2026-12-22 05:25), each in its own worktree: the frame without a copy, the job kept between frames, a linear/compressed measurement, and
+a plan for iOS's own passes.
+
+Next: (1) take the helpers' results in; (2) import the frame's memory instead of copying it (this also settles the
 partial-update question if the import is fenced); (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run. Only when
 Smelt draws those does Vulkan's work go away; until then this cannot be faster than Vulkan. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `screen.sh NAME SECONDS
 MARK` (`SWIPE=0` leaves the phone to the person, `ALONE=0` keeps Vulkan's draw), `sstat.py NAME`, `go.sh` (shadow), `motion.sh` (shadow while swiping),
