@@ -1309,7 +1309,7 @@ pub(crate) mod tests {
         }
         assert!(!crate::vendorgrab::may_pass("push-other-program: Fragment program loads Some((38, d))"));
         let (to, from) = std::sync::mpsc::channel();
-        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0 }, sampled, to);
+        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false }, sampled, to);
         let mut s = ui.state();
         let plan = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
         let busy = No(BUSY.into(), "lost".into());
