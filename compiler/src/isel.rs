@@ -894,7 +894,7 @@ pub fn single_sample_program(f: &Func, c: &ColourState) -> Option<Result<SingleP
         let abgr = s.outs[3] == SingleOut::Chan(0) && s.channels == 0xf;
         // what was only captured on BGRA8 (learn4, learn5) is given out for BGRA8 only
         let id = !one && !abgr && s.outs[0] == SingleOut::Chan(0) && s.channels == 0xf;
-        if c.format != "BGRA8Unorm" && (one || abgr || (s.blend && (s.clamp.is_some() || id && s.persp))) {
+        if c.format != "BGRA8Unorm" && (one || abgr || (s.blend && (s.clamp.is_some() || id && s.persp || s.channels == 0x1))) {
             return Err(unsup(format!("this sample program on a {} target: captured on BGRA8 only", c.format)));
         }
         if let Some(b) = s.clamp {
@@ -1727,9 +1727,6 @@ pub fn fin_rrr_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
     if s.form.lod != (crate::sample::Lod::Bias { slot: 13 }) {
         return Err(unsup("x_rrr program: bias slot other than 13 not captured"));
     }
-    if s.blend {
-        return Err(no_blended_capture("h*s.r x3, s.r"));
-    }
     let mut w = vec![sample_start(s.persp)];
     w.extend(R_ONLY_SAMPLE);
     let mut g = FIN_A_MUL.to_vec();
@@ -1743,8 +1740,9 @@ pub fn fin_rrr_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
     let mut g = MOVE_GROUP.to_vec();
     crate::varying::put(&mut g, &FC, R_ONLY_REG, "C (sample register)")?;
     crate::varying::put(&mut g, &FD, 1, "D (output half)")?;
-    w.extend(g);
-    w.extend([0x8001_01dc, write_word_allowed(0x8012_6c6a)?, 0x8000_031c]);
+    // blended: as fin_a, only the moved alpha changes [learn6 yrrf_bl, yrrf_sm_bl, predicted]
+    w.extend(if s.blend { saturate(&g) } else { g });
+    w.extend(alu_tail(s.blend)?);
     Ok(w)
 }
 

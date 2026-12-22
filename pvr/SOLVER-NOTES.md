@@ -104,6 +104,30 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 6 (2026-12-22): learn6 read, h * s.r blended; what our programs need to run in iOS's passes
+
+### learn6
+Compute 105 of 105. Alone and all right: two_targets 11 / 11, rrr 2 / 2 (refined.ios 9 / 9). The refined saturate rule missed its bar (refined.wide 22 / 24, every limit
+group with misses): **no general saturate rule**, blended programs stay explicit shapes.
+- Wired: h * s.r x3, s.r and s.rrrr with premultiplied over (BGRA8, both interpolations). Two targets are captured now for the shapes that were in the group.
+- refined.ios adds no shape: its programs are steps towards iOS's (n4 / n4c dither, pm_uint8 premultiply by a flag, r* rounded shapes), and no iOS pipeline reaches them
+  before 8-bit loads, the pixel position and a second texture are lowered.
+**Honest drawable share: 40,789 of 135,490 binds = 30.1 %** (28,811 blended; 26 states). Correction: of the 239 binds named in round 5, 150 are this
+shape; the other 89 are per-draw programs (a uniform colour, blended), which stay refused.
+
+### Our fragment program in iOS's own passes: what is known (offline, nothing run)
+- **AIR.** The hook's record names a function by library hash, name and constants; the bytes are not kept (`RtLibrary` holds the translator's library and the hash). The
+  recording's blobs are files named by the same SHA-256. Every pipeline of the 31 recorded UI jobs is from one library (`255d0ba5…`, 2.7 MB), which is there.
+- **Our compiler on those pipelines:** four variants of `fixed_frag_lph_cph` are accepted (s.rgba, clamped s.rgba, moved colour, blended s.rgba).
+- **Colour 0's tile word.** iOS's compiles keep colour 0 at tile word 2 when RGBA16F lies behind it; captri's, and so every program of ours, at word 0. In the write word
+  that is bit 18 and nothing else: iOS's moved-colour pipeline in ui5 is our program word for word, iterator block and temps word included, but for `8016686a` against
+  `8012686a`; five pairs of whole live programs differ in this bit (and open bits) only; word 3 sets bits 18 and 19. The compiler has no input for it yet.
+- **Varyings.** With the vendor's vertex program the offsets are the vendor's: read them from the pipeline's own iterator block. For colour and coordinate it has the colour at
+  2 and the coordinate at 10 (48 live dumps), as in our captures, not iOS's key order. That order (2,669 binds of the share) matters only with our own vertex program;
+  offsets that run against the register order occur in live programs, so the two fields are independent.
+- **Constants and texture.** The per-draw push block has 64 words and the vendor's fragment range of it is free once its program is replaced: the constant block and
+  the descriptor pair can live there (`multi::Src::Push`), so no new memory. A pair names image and sampler by address >> 4 (`uipass::check` reads the target's the same way).
+
 ## Learn loop, round 5 (2026-12-22): learn5 read, blended shapes in the compiler, honest share 30.0 %, learn6 written (not run)
 
 ### Blind score of learn5 (bar fixed before the run: a group counts only if all of it is right)
