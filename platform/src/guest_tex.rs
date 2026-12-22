@@ -55,14 +55,14 @@ pub fn bind_draw_textures(
                 continue;
             }
             let Some((bi, at)) = snap.find(ts_va, 8).filter(|&(_, at)| at % 8 == 0) else {
-                eprintln!("smelt-hybrid: guest-tex0[{k}] skip: ts_va={ts_va:#x} not in snap");
+                crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: ts_va={ts_va:#x} not in snap");
                 continue;
             };
             let len = bytes.len().next_multiple_of(4096);
             // PROT_READ | PROT_WRITE = 1 | 2, MAP_SHARED | MAP_ANONYMOUS = 0x01 | 0x20
             let ptr = unsafe { mmap(std::ptr::null_mut(), len, 1 | 2, 0x01 | 0x20, -1, 0) };
             if ptr == !0usize as *mut std::ffi::c_void {
-                eprintln!("smelt-hybrid: guest-tex0[{k}] skip: mmap({len}) failed");
+                crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: mmap({len}) failed");
                 continue;
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
@@ -83,16 +83,16 @@ pub fn bind_draw_textures(
             // The whole entry, built for guest memory (linear rows): the scratch texture's own may be tiled.
             use smelt_cmd::texstate::{guest_linear_image, Format};
             let f = match tf { 70 => Format::Rgba8, 80 => Format::Bgra8, _ => {
-                eprintln!("smelt-hybrid: guest-tex0[{k}] skip: MTLPixelFormat {tf} has no linear entry here");
+                crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: MTLPixelFormat {tf} has no linear entry here");
                 continue;
             } };
             let e = match guest_linear_image(va, len as u64, 0, tw as u32, th as u32, f, "rgba", 4 * tw as u32, 1) {
                 Ok(e) => e,
-                Err(e) => { eprintln!("smelt-hybrid: guest-tex0[{k}] skip: {e}"); continue }
+                Err(e) => { crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: {e}"); continue }
             };
             let old = std::mem::replace(snap.bufs[bi].words.as_chunks_mut::<8>().0.get_mut(at / 8).expect("8 words"), e);
-            eprintln!("smelt-hybrid: guest-tex0[{k}] entry {old:08x?} -> {e:08x?}");
-            eprintln!(
+            crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] entry {old:08x?} -> {e:08x?}");
+            crate::iosgpu::klog!(
                 "smelt-hybrid: guest-tex0[{k}] bound va={va:#x} {tw}x{th} ({} bytes, {} not zero) ts_va={ts_va:#x}",
                 bytes.len(),
                 bytes.iter().filter(|&&b| b != 0).count()
@@ -163,7 +163,7 @@ pub fn bind_present_vertices(snap: &mut Snapshot, draws: &[IosDrawPlan]) -> Resu
         snap.bufs[i].words[k] = x;
     }
     let f = |w: &[u32]| w.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>();
-    eprintln!("smelt-hybrid: present vertices: indices {:?} positions {:?} tex {:?}", d.index.values, f(&p), f(&t));
+    crate::iosgpu::klog!("smelt-hybrid: present vertices: indices {:?} positions {:?} tex {:?}", d.index.values, f(&p), f(&t));
     Ok(())
 }
 

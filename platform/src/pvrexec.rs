@@ -140,7 +140,7 @@ mod draw {
                 let overlaps_spill = b.va < VA_SPILL + 0x24_0000 && VA_SPILL < b.va + size;
                 let overlaps_imports = extra.imports.iter().any(|&(va, _, sz)| b.va < va + sz && va < b.va + size);
                 if overlaps_hidden || overlaps_spill || overlaps_imports {
-                    eprintln!("smelt-hybrid: skip snap.buf[{k}] va={:#x} size={:#x} (overlaps hidden/spill/imports)", b.va, size);
+                    crate::iosgpu::klog!("smelt-hybrid: skip snap.buf[{k}] va={:#x} size={:#x} (overlaps hidden/spill/imports)", b.va, size);
                     continue;
                 }
                 if size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30 {
@@ -149,7 +149,7 @@ mod draw {
                 let flags = if b.flags >> 32 != 0 { 0x333 } else { b.flags };
                 let g = bufs.add(mem.alloc(Place::At(b.va), size, flags, SUB)?);
                 if b.va >> 32 == 0xf0 {
-                    eprintln!("smelt-hybrid: snap.buf[{k}] f0-alloc va={:#x} size={:#x} flags={:#x}", b.va, size, b.flags);
+                    crate::iosgpu::klog!("smelt-hybrid: snap.buf[{k}] f0-alloc va={:#x} size={:#x} flags={:#x}", b.va, size, b.flags);
                 }
                 let last = b.words[b.words.len() - 1];
                 if !g.write_bytes(0, &bytes(&b.words)) || g.read(b.words.len() - 1) != Some(last) {
@@ -189,7 +189,7 @@ mod draw {
             if let Some(h) = &heap {
                 let ts_vas: Vec<u64> = ts_bufs.iter().map(|(va, _)| *va).collect();
                 let extra_vas: Vec<u64> = tex_state.iter().map(|(va, _)| *va).collect();
-                eprintln!("smelt-hybrid: ts_bufs={} ({:?}) extra_tex_state={} ({:?})", ts_vas.len(), ts_vas.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>(), extra_vas.len(), extra_vas.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>());
+                crate::iosgpu::klog!("smelt-hybrid: ts_bufs={} ({:?}) extra_tex_state={} ({:?})", ts_vas.len(), ts_vas.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>(), extra_vas.len(), extra_vas.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>());
                 for (va, words) in ts_bufs {
                     h.write(va, words)?;
                 }

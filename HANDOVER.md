@@ -1,4 +1,4 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22; newest: section 10, first frame with `bad=0`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22; newest: section 10, frames on the screen)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
@@ -357,19 +357,35 @@ exchanged: the target was always built as BGRA8, c0 is RGBA8 (70). The kicker no
 `SMELT_KICK_AFTER_S=25 SMELT_KICK_COLOUR=50` hold the submits back until a frame with at least 50 per mille of coloured pixels. A still home screen
 presents almost nothing, so one frame per run is what to expect.
 
-**What it does not show yet:**
-- Any other pass. `bind_present_vertices` knows displayPresent's two buffers only; other shaders need the general push layout
-  (`PipelineInterface::push` in metal2vulkan), and draws with two images, several draws, depth, MSAA and LOAD are still refused. iOS's own UI passes are
-  therefore still drawn by Vulkan; Smelt draws the last step, the finished frame to the screen's image.
-- The shaders are still the vendor's compiles, taken from the scratch draw. Shadow mode only: the screen still shows Vulkan's picture.
-- Speed. Each kick builds its contexts and buffers anew and copies the texture on the CPU; nothing was compared with Vulkan's time.
+### ON THE SCREEN: `shadow113`, `shadow114` (2026-12-22 04:47, 04:50), replace mode
 
-Next: (1) `SMELT_HYBRID=replace` for this pass (needs the user's yes). Code needed first: `hybrid::install` allows the kicker in Shadow only; the submit cap
-(`kick_plan`, at most 4) and `MAX_TEXTURE_READS` (64) must go for it, with a stop on the first hang or fault. (2) The general push layout, so
-`fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run.
-Script: `sh $PVRSP/hybrid/shadow1/tools/go.sh <name>` (USB serial 56111FDCH00BS1 is faster than Wi-Fi), then `tools/png.py <kick dir>` for pictures. Unproven
-leads: a c0-alone CLEAR goes through `passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one
-completion thread.
+Smelt's pictures of the display's pass reached the phone's screen, seen by the user and in screenshots (a green square, `SMELT_MARK=1`, marks our
+frames). `shadow114`: 382 frames in 45 s, no hang, no fault, then back to Vulkan by itself. 11-18 frames a second while swiping (Vulkan: up to 82).
+- **iDroid needed a patch** (local commit on `smelt-hybrid`, `offload-replace-mode-draws-over-a-window-s-image-befor.patch`; also applied in `work/src`):
+  the old replace wrote with the CPU after the present, into a Private image, which was refused silently. It would have counted "Replaced" and shown Vulkan.
+  Now `commit` waits for our pixels (100 ms at most) and copies them over Vulkan's drawing in the same command buffer. Vulkan still draws every pass, so any
+  refusal or fault leaves Vulkan's picture.
+- `work/src/reims-vgpu` and `work/src/metal2vulkan` held uncommitted changes before (Private readback, `RecTexture` reader); saved with the new one in
+  `$PVRSP/hybrid/idroid-backup-20261222/`. They are in no patch file yet, and the library needs them.
+- `shadow113` stopped after 22 frames on a false alarm: `Sync::finish` timed a decided fence again by wall clock. The GPU had taken 1.5 ms. The limits
+  (5 ms / 20 ms) are unchanged and are checked where the job runs.
+- Guards in replace: `SMELT_KICK_FOR_S` (60 s), the hook's own off switch, and a picture with an unwritten pixel is refused.
+
+**In motion (`shadow112`, shadow mode, 40 frames while swiping, all different): 23 with `bad=0`, 15 with 110-166 pixels off, 2 with 48,845 and 74,880.**
+The odd pixels lie in the page dots or in one band of 96 rows, so our copy of the frame is probably one of iOS's partial updates earlier or later than the
+one Vulkan sampled (not proven). It matters when the last frame before the screen goes still is the odd one.
+
+**Time per frame** (medians, 99 frames of `shadow114`): texture copy 7 ms, placing 2 ms, patching 2 ms, `run_replay` 16 ms (contexts, free lists and about 45
+buffers made and freed per frame), GPU 1.5 ms; layout to fence 27 ms. An optimised build changes little (`shadow113`).
+
+**What it does not show yet:** any other pass (iOS's UI is still Vulkan's; Smelt draws the last step), our own shaders (still vendor compiles), and speed.
+Displaying needs displayPresent's two buffers only (`bind_present_vertices`); other shaders need the general push layout (`PipelineInterface::push`).
+
+Next: (1) speed: keep the contexts, heaps and buffers between frames and rewrite only what changes; import the frame's memory instead of copying it (this
+also settles the partial-update question if the import is fenced); (2) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes)
+can run. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `go.sh` (shadow), `motion.sh` (shadow while swiping), `replace.sh` (marked), `free.sh NAME SECONDS` (no
+mark, the user holds the phone), `stat.py`, `png.py`, `ab.sh` / `abrel.sh` (builds). Each takes the lock and cleans up. Unproven leads: a c0-alone CLEAR goes
+through `passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
 
 ### Direction (the user, 2026-12-22)
 

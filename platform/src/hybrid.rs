@@ -44,6 +44,8 @@ pub type Bridge = Box<dyn FnMut(&PassView) -> Result<CommandList, crate::bridge:
 pub fn record_bridge() -> Bridge {
     use crate::bridge::Refusal;
     let mut early = Precheck::default();
+    // SMELT_ONLY_PRESENT=1: every other pass is declined unread, so the display's own pass keeps the executor's time.
+    let only_present = std::env::var("SMELT_ONLY_PRESENT").ok().as_deref() == Some("1");
     Box::new(move |pass: &PassView| {
         let no = |class: &str, detail: String| Refusal { class: class.into(), detail };
         let rec = pass.record.as_ref().ok_or_else(|| no("bridge-no-record", "offered without a record".into()))?;
@@ -52,6 +54,9 @@ pub fn record_bridge() -> Bridge {
         }
         if !matches!(rec.colors.len(), 1..=3) {
             return Err(no("shape-attachments", format!("{} colour attachments", rec.colors.len())));
+        }
+        if only_present && !rec.pipelines.values().any(|p| p.vertex.name == crate::guest_tex::PRESENT_VERTEX) {
+            return Err(no("not-present", "SMELT_ONLY_PRESENT".into()));
         }
         early.check(rec)?;
         crate::bridge::command_list(rec)
@@ -1002,7 +1007,7 @@ impl IosGpu for NoGpuSide {
 pub fn install() {
     let table = if std::env::var("SMELT_HYBRID_TABLE").ok().as_deref() == Some("closed") { IosTable::default() } else { IosTable::open() };
     let mode = offload::Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref());
-    let kick_on = mode == offload::Mode::Shadow && std::env::var("SMELT_HYBRID_KICK").ok().as_deref() == Some("1");
+    let kick_on = mode != offload::Mode::Off && std::env::var("SMELT_HYBRID_KICK").ok().as_deref() == Some("1");
     let gpu: Box<dyn IosGpu> = match std::env::var("SMELT_HYBRID_BASE").ok().filter(|s| !s.is_empty()) {
         Some(dir) => match crate::iosgpu::IosBase::load_pm4(std::path::Path::new(&dir)) {
             Ok(mut base) => {
@@ -1013,7 +1018,11 @@ pub fn install() {
                     base.size = (kw, kh);
                     match crate::iosgpu::ReplayKicker::for_pm4(std::path::Path::new(&dir), &base) {
                         Ok(rk) => {
-                            let mut exec = crate::iosgpu::IosExec::new(base, crate::iosgpu::OneShotKicker::new(rk));
+                            let mut exec = crate::iosgpu::IosExec::new(base, if mode == offload::Mode::Replace {
+                                crate::iosgpu::OneShotKicker::for_a_while(rk, crate::iosgpu::kick_for())
+                            } else {
+                                crate::iosgpu::OneShotKicker::new(rk)
+                            });
                             exec.allow_vendor_data = true;
                             Box::new(exec)
                         }
@@ -1040,7 +1049,9 @@ pub fn install() {
         offload::set_present_seen(crate::chain_log::present);
     }
     // Replace: the target owner (N from SMELT_HYBRID_OWNER_N, default 3) and the present hook for its frame end.
-    if mode == offload::Mode::Replace {
+    // Not with SMELT_ONLY_PRESENT: the display's pass samples a frame Vulkan drew and wrote back before it, and Vulkan draws
+    // the pass too, so the chain rule has nothing to guard and would keep the pass Vulkan's for good.
+    if mode == offload::Mode::Replace && std::env::var("SMELT_ONLY_PRESENT").ok().as_deref() != Some("1") {
         let n = std::env::var("SMELT_HYBRID_OWNER_N").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3);
         exec.gate.lock().unwrap_or_else(|p| p.into_inner()).owner = Some(LearnedOwner::new(n));
         let _ = OWNER_GATE.set(Arc::clone(&exec.gate));

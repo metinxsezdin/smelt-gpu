@@ -41,6 +41,11 @@ pub enum FenceWait {
 /// A GPU fence that can be waited with a timeout.
 pub trait GpuFence {
     fn wait(&self, timeout: Duration) -> FenceWait;
+    /// The outcome was decided, and its time checked against the limits, where the job ran: only the GPU's time counts
+    /// there. [`Sync::finish`] must not time it again (shadow113: 1.5 ms on the GPU, called hung because the CPU was busy).
+    fn decided(&self) -> bool {
+        false
+    }
 }
 
 /// smelt-kmd's fence. Note: its own `wait` poisons the device on a timeout, which is what a hang wants.
@@ -233,7 +238,7 @@ impl<'f> Sync<'f> {
         let deadline = (start + self.limits.total).min(kicked + self.limits.after_kick);
         let left = deadline.saturating_duration_since(Instant::now());
         let why = match fence.wait(left) {
-            FenceWait::Signalled if Instant::now() <= deadline => None,
+            FenceWait::Signalled if fence.decided() || Instant::now() <= deadline => None,
             FenceWait::Signalled => Some("signalled after the limit"),
             FenceWait::TimedOut => Some("not signalled within the limit"),
             FenceWait::Failed => Some("fence wait failed"),
@@ -421,5 +426,25 @@ mod tests {
         // Vulkan writes A (WAW on ours) and B (WAR on ours, WAW on vk 3).
         assert_eq!(s.before_vulkan(&[], &[A, B]), Ok(vec![3]));
         assert!(s.finish_all().is_ok());
+    }
+
+    /// A decided fence is not timed again; one that is not, is.
+    #[test]
+    fn a_decided_fence_is_not_hung_by_a_slow_cpu() {
+        struct F(bool);
+        impl GpuFence for F {
+            fn wait(&self, _: Duration) -> FenceWait {
+                FenceWait::Signalled
+            }
+            fn decided(&self) -> bool {
+                self.0
+            }
+        }
+        let long_ago = Instant::now() - Duration::from_secs(1);
+        for (decided, ok) in [(true, true), (false, false)] {
+            let mut s = Sync::new(Limits::default(), Box::new(|_, _| false), Box::new(|| {}));
+            let j = s.submitted(Box::new(F(decided)), long_ago, long_ago, &[], &[]);
+            assert_eq!(s.finish(j).is_ok(), ok);
+        }
     }
 }

@@ -173,16 +173,19 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
         };
         // Passes whose sampled texture is copied (5.4 MB each): enough to outlast the vendor grab of displayPresent, which
         // takes 8 or more passes (shadow104 ran out at 8 and never had a texture to bind).
-        const MAX_TEXTURE_READS: usize = 64;
+        // Replace mode reads each frame's.
+        let max_reads = if replacing() { usize::MAX } else { 64 };
         static READ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let bytes = if present_tex_id == Some(*id)
             && t.width > 0
             && t.height > 0
             && texture_read_due()
-            && READ_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MAX_TEXTURE_READS
+            && READ_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < max_reads
         {
             let bpp = crate::caps::bpp(t.pixel_format).unwrap_or(4) as usize;
+            let began = std::time::Instant::now();
             let b = t.bytes(t.width as usize * bpp);
+            crate::iosgpu::klog!("smelt-hybrid: bridge: sampled texture read in {} us", began.elapsed().as_micros());
             if b.is_none() {
                 eprintln!("smelt-hybrid: bridge present_tex id={id:#x} {}x{} fmt={} bytes() returned None", t.width, t.height, t.pixel_format);
             }
@@ -242,6 +245,11 @@ fn pipeline(p: &RecPipeline, any_draw_with_ds: bool) -> Result<PvrRenderPipeline
         layout: p.vertex_layout.as_ref().map(|(l, a)| VertexLayout { layouts: l.clone(), attributes: a.clone() }),
     }))
 }
+fn replacing() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var("SMELT_HYBRID").ok().as_deref().map(str::trim) == Some("replace"))
+}
+
 /// With `SMELT_KICK_AFTER_S=n` the sampled texture is copied only from n seconds after the first pass, and at most every 200 ms:
 /// a kick that waits for the home screen must not spend the copies on the boot logo. Always due without it.
 fn texture_read_due() -> bool {
@@ -253,7 +261,7 @@ fn texture_read_due() -> bool {
     let Ok(mut c) = CLOCK.lock() else { return false };
     let now = Instant::now();
     let (first, last) = c.get_or_insert((now, None));
-    if now - *first < Duration::from_secs(after) || last.is_some_and(|l| now - l < Duration::from_millis(200)) {
+    if now - *first < Duration::from_secs(after) || (!replacing() && last.is_some_and(|l| now - l < Duration::from_millis(200))) {
         return false;
     }
     *last = Some(now);

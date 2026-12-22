@@ -180,6 +180,14 @@ impl IosBase {
     }
 }
 
+/// Set once per-submit lines are too many (replace mode).
+pub static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `eprintln!` until [`QUIET`].
+macro_rules! klog {
+    ($($t:tt)*) => { if !$crate::iosgpu::QUIET.load(std::sync::atomic::Ordering::Relaxed) { eprintln!($($t)*) } };
+}
+pub(crate) use klog;
+
 #[cfg(feature = "hybrid")]
 pub use gpu::*;
 
@@ -212,6 +220,10 @@ mod gpu {
     /// A fence whose outcome is already known (a synchronous kick).
     pub struct Decided(pub FenceWait);
     impl GpuFence for Decided {
+        /// `run_replay` timed the GPU itself, under the same 5 ms / 20 ms limits.
+        fn decided(&self) -> bool {
+            true
+        }
         fn wait(&self, _: Duration) -> FenceWait {
             self.0
         }
@@ -345,7 +357,7 @@ mod gpu {
                     let nbytes = (w as usize) * (h as usize) * 4;
                     let px32 = self.exec.target_bytes(nbytes).unwrap_or_default();
                     let nz32 = px32.iter().filter(|&&b| b != 0).count();
-                    eprintln!("smelt-hybrid: pm4-{}x{}-fork: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", w, h, &px32[..px32.len().min(8)]);
+                    klog!("smelt-hybrid: pm4-{}x{}-fork: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", w, h, &px32[..px32.len().min(8)]);
                     unsafe { _exit(0) };
                 } else if pid > 0 {
                     let mut st = 0i32;
@@ -365,7 +377,7 @@ mod gpu {
             let env_on = |k: &str| std::env::var(k).map(|v| v == "1").unwrap_or(false);
             let (use_sr, use_consts) = (!env_off("SMELT_KICK_SR"), !env_off("SMELT_KICK_CONSTS"));
             let (skip_d3, skip_ts) = (env_on("SMELT_KICK_SKIP_D3_PATCH"), env_on("SMELT_KICK_SKIP_TS_PATCH"));
-            eprintln!("smelt-hybrid: replay-kick: state_record_copy={use_sr} consts_patch={use_consts} skip_d3={skip_d3} skip_ts={skip_ts}");
+            klog!("smelt-hybrid: replay-kick: state_record_copy={use_sr} consts_patch={use_consts} skip_d3={skip_d3} skip_ts={skip_ts}");
             if let Some(ta) = snap.parts.get("TA").filter(|_| use_sr) {
                 if ta.len() > 7 {
                     let sr = ta[6] as u64 | ((ta[7] & 0xff) as u64) << 32;
@@ -388,12 +400,12 @@ mod gpu {
                 if desc.layout.image != PM4_TARGET_VA {
                     if let Some((i, at)) = s.find(smelt_cmd::fixed::U_EOR, 2) {
                         let [e0, e1] = smelt_cmd::size::usc_addr_words(desc.layout.image);
-                        eprintln!("smelt-hybrid: kick-eor patched U_EOR {:#x} {:08x} {:08x} -> {:08x} {:08x}",
+                        klog!("smelt-hybrid: kick-eor patched U_EOR {:#x} {:08x} {:08x} -> {:08x} {:08x}",
                             smelt_cmd::fixed::U_EOR, s.bufs[i].words[at], s.bufs[i].words[at + 1], e0, e1);
                         s.bufs[i].words[at] = e0;
                         s.bufs[i].words[at + 1] = e1;
                     } else {
-                        eprintln!("smelt-hybrid: kick-eor U_EOR {:#x} NOT FOUND in snap", smelt_cmd::fixed::U_EOR);
+                        klog!("smelt-hybrid: kick-eor U_EOR {:#x} NOT FOUND in snap", smelt_cmd::fixed::U_EOR);
                     }
                     if !skip_ts {
                         let ts = smelt_cmd::build::target_state(&desc);
@@ -403,7 +415,7 @@ mod gpu {
                             for idx in 0..b.words.len().saturating_sub(3) {
                                 if b.words[idx..idx + 4] == pat {
                                     let va = b.va + (idx as u64) * 4;
-                                    eprintln!("smelt-hybrid: kick-target-state patched va={va:#x} old={:08x?} -> new={:08x?}",
+                                    klog!("smelt-hybrid: kick-target-state patched va={va:#x} old={:08x?} -> new={:08x?}",
                                         &b.words[idx..idx + 4], &ts.words[..4]);
                                     let n = (b.words.len() - idx).min(ts.words.len()).min(8);
                                     b.words[idx..idx + n].copy_from_slice(&ts.words[..n]);
@@ -412,7 +424,7 @@ mod gpu {
                             }
                         }
                         if patched_ts == 0 {
-                            eprintln!("smelt-hybrid: kick-target-state pattern NOT FOUND in snap.bufs");
+                            klog!("smelt-hybrid: kick-target-state pattern NOT FOUND in snap.bufs");
                         }
                     }
                 }
@@ -422,7 +434,7 @@ mod gpu {
                     if green {
                         s.bufs[i].words[at] = 0xff00_ff00;
                     }
-                    eprintln!("smelt-hybrid: kick-clear 0x80003971d0 old={old:08x?} green={green}");
+                    klog!("smelt-hybrid: kick-clear 0x80003971d0 old={old:08x?} green={green}");
                 }
                 if let Some((i, at)) = s.find(0xeb_0000_2000, 14) {
                     let w = &mut s.bufs[i].words[at..at + 14];
@@ -448,12 +460,12 @@ mod gpu {
                         let w = &mut s.bufs[i].words[at..at + 4];
                         w[0] = ((cb + 0x1b0) >> 3) as u32;
                         w[2] = (cb + 0x1c0) as u32;
-                        eprintln!("smelt-hybrid: kick-sr patched -> cb={cb:#x} sr0={:#x} sr2={:#x}", w[0], w[2]);
+                        klog!("smelt-hybrid: kick-sr patched -> cb={cb:#x} sr0={:#x} sr2={:#x}", w[0], w[2]);
                     }
                     if let Some((i, at)) = s.find(cb + 0x120, 0x90 / 4).filter(|_| use_consts) {
                         let (tx, ty) = desc.target.tiles();
                         let w = &mut s.bufs[i].words[at..at + 0x90 / 4];
-                        eprintln!("smelt-hybrid: kick-consts patched cb={cb:#x} old=({:#x}, {:#x}, {:#x}) -> tx={tx} ty={ty}",
+                        klog!("smelt-hybrid: kick-consts patched cb={cb:#x} old=({:#x}, {:#x}, {:#x}) -> tx={tx} ty={ty}",
                             w[0x18 / 4], w[0x1c / 4], w[0x84 / 4]);
                         w[0x18 / 4] = 0x8000_0000 | (tx - 1);
                         w[0x1c / 4] = ty - 1;
@@ -466,7 +478,7 @@ mod gpu {
                         w[0x2c / 4] = hh | (w[0x2c / 4] & 0x8000_0000);
                         w[0x84 / 4] = (ty - 1) | ((tx - 1) << 18);
                     } else if use_consts {
-                        eprintln!("smelt-hybrid: kick-consts NOT FOUND cb={cb:#x} (+0x120={:#x})", cb + 0x120);
+                        klog!("smelt-hybrid: kick-consts NOT FOUND cb={cb:#x} (+0x120={:#x})", cb + 0x120);
                     }
                 }
                 if !skip_d3 {
@@ -490,17 +502,17 @@ mod gpu {
             if let Some(dir) = std::env::var_os("SMELT_KICK_DUMP").filter(|d| !d.is_empty()) {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                 let d = std::path::Path::new(&dir).join(N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string());
-                eprintln!("smelt-hybrid: kick-dump {d:?}: {:?}", snap_ref.save_tri(&d));
+                klog!("smelt-hybrid: kick-dump {d:?}: {:?}", snap_ref.save_tri(&d));
             }
             if let Some((bi, at)) = snap_ref.find(0xeb_0000_2000, 34) {
-                eprintln!("smelt-hybrid: kick-vdm: {:08x?}", &snap_ref.bufs[bi].words[at..at + 34]);
+                klog!("smelt-hybrid: kick-vdm: {:08x?}", &snap_ref.bufs[bi].words[at..at + 34]);
             }
             if let Some((bi, at)) = snap_ref.find(0x80_0039_7000, 0x1b0 / 4) {
-                eprintln!("smelt-hybrid: kick-consts+120: {:08x?}", &snap_ref.bufs[bi].words[at + 0x120 / 4..at + 0x1b0 / 4]);
+                klog!("smelt-hybrid: kick-consts+120: {:08x?}", &snap_ref.bufs[bi].words[at + 0x120 / 4..at + 0x1b0 / 4]);
             }
             if let Some(d3) = snap_ref.parts.get("3D") {
                 if d3.len() > 0x1e8 / 4 {
-                    eprintln!(
+                    klog!(
                         "smelt-hybrid: kick-d3: rd={:#x} bg=({:#x},{:#x},{:#x}) eot=({:#x},{:#x},{:#x}) f8={:#x} h16={:#x} w16={:#x} row={:#x}",
                         d3[0x54 / 4],
                         d3[0x1c8 / 4], d3[0x1cc / 4], d3[0x1d0 / 4],
@@ -509,13 +521,15 @@ mod gpu {
                     );
                 }
             }
+            let before = Instant::now();
             let r = self.exec.run_replay(&desc, snap_ref, &self.replay, textures);
             let kicked = Instant::now();
+            klog!("smelt-hybrid: times: patch {} us, run_replay {} us", (before - kick_start).as_micros(), (kicked - before).as_micros());
             let target_va = self.desc.layout.image;
             let size = (self.desc.target.width, self.desc.target.height);
             let (fence, kick_start) = match r {
                 Ok(t) => {
-                    eprintln!(
+                    klog!(
                         "smelt-hybrid: replay-kick: ok kick_us={} ta_us={} d3_us={} target_va={:#x} size={}x{}",
                         t.kick_us, t.ta_us, t.d3_us, target_va, size.0, size.1,
                     );
@@ -524,12 +538,12 @@ mod gpu {
                 Err(ExecError::Hang { what, after_us, timed_out, timing, picture_read }) => {
                     if picture_read {
                         let sm0 = self.exec.target_bytes(8).unwrap_or_default();
-                        eprintln!(
+                        klog!(
                             "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} picture_read={picture_read} sm0={sm0:02x?} target_va={:#x} size={}x{}",
                             timing.kick_us, timing.ta_us, timing.d3_us, target_va, size.0, size.1,
                         );
                     } else {
-                        eprintln!(
+                        klog!(
                             "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} picture_read={picture_read} target_va={:#x} size={}x{}",
                             timing.kick_us, timing.ta_us, timing.d3_us, target_va, size.0, size.1,
                         );
@@ -558,7 +572,18 @@ mod gpu {
                 let _ = std::fs::create_dir_all(&d);
                 let _ = std::fs::write(d.join(format!("picture-{w}x{h}.raw")), &data);
             }
-            eprintln!("smelt-hybrid: replay-kick: picture {w}x{h} pixels={} unwritten={unwritten} zero={zero} first_other={other:02x?}", data.len() / 4);
+            if !super::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("smelt-hybrid: replay-kick: picture {w}x{h} pixels={} unwritten={unwritten} zero={zero} first_other={other:02x?} hash={:016x}", data.len() / 4, {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::hash::DefaultHasher::new();
+                    data.hash(&mut h);
+                    h.finish()
+                });
+            }
+            // A pixel the GPU never wrote must not reach the screen; shadow mode compares it all the same.
+            if unwritten > 0 && std::env::var("SMELT_HYBRID").ok().as_deref() == Some("replace") {
+                return Err(Step::Refuse(format!("{unwritten} pixels not written")));
+            }
             Ok(Pixels { width: w, height: h, bytes_per_row: row, data })
         }
         fn poison_keep(&self) {
@@ -589,10 +614,23 @@ mod gpu {
         inner: K,
         used: usize,
         shots: usize,
+        /// Replace mode: how long submits go on from the first one.
+        time: Option<Duration>,
+        first: Option<Instant>,
     }
+
+    /// Replace mode's time limit, `SMELT_KICK_FOR_S` (60 s): after it every pass is Vulkan's again.
+    pub fn kick_for() -> Duration {
+        Duration::from_secs(std::env::var("SMELT_KICK_FOR_S").ok().and_then(|v| v.parse().ok()).unwrap_or(60))
+    }
+
     impl<K: Kicker> OneShotKicker<K> {
         pub fn new(inner: K) -> Self {
-            OneShotKicker { inner, used: 0, shots: kick_plan().len() }
+            OneShotKicker { inner, used: 0, shots: kick_plan().len(), time: None, first: None }
+        }
+        /// Any number of submits for `time` from the first.
+        pub fn for_a_while(inner: K, time: Duration) -> Self {
+            OneShotKicker { inner, used: 0, shots: usize::MAX, time: Some(time), first: None }
         }
     }
     impl<K: Kicker> Kicker for OneShotKicker<K> {
@@ -600,7 +638,15 @@ mod gpu {
             if self.used >= self.shots {
                 return Err(Step::Refuse("single-shot submit already ran".into()));
             }
+            let first = *self.first.get_or_insert_with(Instant::now);
+            if self.time.is_some_and(|t| first.elapsed() > t) {
+                return Err(Step::Refuse("the time for replacing is over".into()));
+            }
             self.used += 1;
+            if self.used == QUIET_AFTER {
+                eprintln!("smelt-hybrid: {QUIET_AFTER} submits: no more lines per submit");
+                super::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.inner.kick(snap, textures)
         }
         fn set_format(&mut self, mtl: u64) -> Result<(), Step> {
@@ -617,11 +663,38 @@ mod gpu {
         }
     }
 
-    /// The session's submits in order, `SMELT_KICK_PLAN` (at most 4): `full` (the placed job), `skip` (without `ios_pass`'s
-    /// blocks), `base` (pm4 alone, the control: it must write pixels). One `full` by default.
+    /// The session's submits in order, `SMELT_KICK_PLAN` (at most [`MAX_SHOTS`]): `full` (the placed job), `skip` (without
+    /// `ios_pass`'s blocks), `base` (pm4 alone, the control: it must write pixels); `full:30` is 30 of them. One `full` by default.
     pub fn kick_plan() -> Vec<String> {
-        let p: Vec<String> = std::env::var("SMELT_KICK_PLAN").unwrap_or_default().split(',')
-            .filter(|s| ["full", "skip", "base"].contains(s)).take(4).map(String::from).collect();
+        parse_plan(&std::env::var("SMELT_KICK_PLAN").unwrap_or_default())
+    }
+
+    /// `SMELT_MARK=1`: a green square at the left edge of our picture, drawn on the CPU, so a person can see on the screen
+    /// that the frame is Smelt's (it is otherwise the same as Vulkan's).
+    fn mark(px: &mut Pixels) {
+        for y in 1440..1488usize.min(px.height as usize) {
+            for x in 10..58usize.min(px.width as usize) {
+                let at = y * px.bytes_per_row + 4 * x;
+                px.data[at..at + 4].copy_from_slice(&[0, 255, 0, 255]);
+            }
+        }
+    }
+
+    /// Submits after which the per-submit lines stop (above [`MAX_SHOTS`]: only replace mode gets there).
+    const QUIET_AFTER: usize = 100;
+
+    /// The most submits of one session in shadow mode.
+    pub const MAX_SHOTS: usize = 64;
+
+    pub(super) fn parse_plan(s: &str) -> Vec<String> {
+        let mut p: Vec<String> = Vec::new();
+        for item in s.split(',') {
+            let (what, n) = item.split_once(':').map_or((item, Some(1)), |(w, n)| (w, n.parse::<usize>().ok()));
+            if let (true, Some(n)) = (["full", "skip", "base"].contains(&what), n) {
+                p.extend(std::iter::repeat_n(what.to_string(), n.min(MAX_SHOTS)));
+            }
+        }
+        p.truncate(MAX_SHOTS);
         if p.is_empty() { vec!["full".into()] } else { p }
     }
 
@@ -632,6 +705,8 @@ mod gpu {
         ran: bool,
         /// Submits made so far (the index into [`kick_plan`]).
         shot: usize,
+        /// When this pass's `layout` began, for the time line.
+        began: Instant,
         /// The base with the vendor draw placed (from `layout`), and whether the job's data is the vendor job's.
         placed: Option<(crate::vcown::Placed, bool)>,
         /// Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
@@ -640,7 +715,7 @@ mod gpu {
 
     impl<K: Kicker> IosExec<K> {
         pub fn new(base: IosBase, kicker: K) -> Self {
-            IosExec { base, kicker, ran: false, shot: 0, placed: None, allow_vendor_data: false }
+            IosExec { base, kicker, ran: false, shot: 0, began: Instant::now(), placed: None, allow_vendor_data: false }
         }
     }
 
@@ -649,6 +724,7 @@ mod gpu {
             if self.kicker.hung() {
                 return Err(Step::Fault("GPU side hung earlier".into()));
             }
+            self.began = Instant::now();
             self.placed = None;
             let mut l = self.base.layout(job).map_err(Step::Refuse)?;
             let found: Vec<_> = progs.iter().filter_map(|p| p.placed.as_ref().map(|f| (f.as_ref(), p.data_is_the_jobs))).collect();
@@ -664,13 +740,13 @@ mod gpu {
             let own = found.iter().all(|&(_, o)| o);
             let fs: Vec<&crate::vcown::VendorFound> = found.iter().map(|&(f, _)| f).collect();
             let p = crate::vcown::place_many(&self.base.snap, l.ispa[0].0, l.places.bg_data, &fs).map_err(Step::Refuse)?;
-            eprintln!("smelt-hybrid: vcown-place: {} ops, first={:?}", p.log.len(), &p.log[..p.log.len().min(20)]);
+            klog!("smelt-hybrid: vcown-place: {} ops, first={:?}", p.log.len(), &p.log[..p.log.len().min(20)]);
             static RANGES: std::sync::Once = std::sync::Once::new();
             RANGES.call_once(|| for (k, f) in fs.iter().enumerate() {
                 let rs: Vec<_> = f.draw.iter().chain(&f.pds_data).map(|(r, _)| format!("{:x}..{:x} {}", r.start, r.end, r.why)).collect();
-                eprintln!("smelt-hybrid: vcown-ranges: draw {k}: {rs:?}");
+                klog!("smelt-hybrid: vcown-ranges: draw {k}: {rs:?}");
                 let ops: Vec<_> = p.log.iter().filter(|l| !l.contains("vendor draw") && !l.contains("vendor PDS data") && !l.contains("VDM stream")).collect();
-                eprintln!("smelt-hybrid: vcown-other-ops: {ops:?}");
+                klog!("smelt-hybrid: vcown-other-ops: {ops:?}");
             });
             // the pass's background words follow the moved DOUT D sources; the ISPA slots are the vendor state blocks'
             l.places.clear_values = p.clear_values;
@@ -681,12 +757,13 @@ mod gpu {
                 ispas.push((va, w & !(1 << 25)));
             }
             l.ispa = ispas;
+            klog!("smelt-hybrid: times: place {} us", self.began.elapsed().as_micros());
             self.placed = Some((p, own));
             Ok(IosLayout { places: l.places, inputs: l.inputs, ispa: l.ispa, linear: l.linear, load: l.load })
         }
         fn kick(&mut self, job: &IosJob, blocks: &[IosBlock]) -> Result<Kicked, Step> {
             self.ran = false;
-            let variant = kick_plan().get(self.shot).cloned().unwrap_or_default();
+            let variant = kick_plan().get(self.shot).cloned().unwrap_or_else(|| "full".into());
             let skip_blocks = variant == "skip" || std::env::var("SMELT_KICK_SKIP_BLOCKS").map(|v| v == "1").unwrap_or(false);
             let (mut snap, tex_state_vas) = match &self.placed {
                 // Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
@@ -716,7 +793,7 @@ mod gpu {
                 if c < min {
                     return Err(Step::Refuse(format!("waiting for a coloured frame ({min} per mille)")));
                 }
-                eprintln!("smelt-hybrid: coloured frame: {c} per mille");
+                klog!("smelt-hybrid: coloured frame: {c} per mille");
             }
             crate::guest_tex::bind_present_vertices(&mut snap, &job.draws).map_err(Step::Refuse)?;
             let need = job.draws.iter().zip(tex_state_vas).filter(|(d, _)| !d.fragment_textures.is_empty()).count();
@@ -724,7 +801,7 @@ mod gpu {
                 return Err(Step::Refuse(format!("{} of {need} sampling draws have the guest's texture bound", textures.len())));
             }
             let blocks_info: Vec<String> = blocks.iter().map(|b| format!("{:#x}({}w:{})", b.va, b.words.len(), b.name)).collect();
-            eprintln!("smelt-hybrid: ios-exec: skip_blocks={skip_blocks} blocks={} {:?}", blocks.len(), blocks_info);
+            klog!("smelt-hybrid: ios-exec: skip_blocks={skip_blocks} blocks={} {:?}", blocks.len(), blocks_info);
             // Preserve pm4's BG (clear) and EOT (store) PDS/USC programs by copying them from self.base.snap
             // to free offsets so vcown::place's draw programs at 0xda0001d680..d800 / 0xe000249280 don't clobber them.
             if self.placed.is_some() && std::env::var("SMELT_KICK_RELOC_BG").map(|v| v == "1").unwrap_or(false) {
@@ -753,12 +830,12 @@ mod gpu {
                     if let Some((i, at)) = snap.find(pds_base + NEW_P_BG_DESC as u64, 4) {
                         let old = snap.bufs[i].words[at..at + 4].to_vec();
                         snap.bufs[i].words[at] = ((NEW_U_BG & 0x0fff_ffff) >> 2) as u32;
-                        eprintln!("smelt-hybrid: pm4 BG_DESC old={old:08x?} new0={:#x}", snap.bufs[i].words[at]);
+                        klog!("smelt-hybrid: pm4 BG_DESC old={old:08x?} new0={:#x}", snap.bufs[i].words[at]);
                     }
                     if let Some((i, at)) = snap.find(pds_base + NEW_P_EOT_DESC as u64, 4) {
                         let old = snap.bufs[i].words[at..at + 4].to_vec();
                         snap.bufs[i].words[at] = ((NEW_U_PRBG & 0x0fff_ffff) >> 2) as u32;
-                        eprintln!("smelt-hybrid: pm4 EOT_DESC old={old:08x?} new0={:#x}", snap.bufs[i].words[at]);
+                        klog!("smelt-hybrid: pm4 EOT_DESC old={old:08x?} new0={:#x}", snap.bufs[i].words[at]);
                     }
                     if let Some(d3) = snap.parts.get_mut("3D") {
                         if d3.len() > 0x1e4 / 4 {
@@ -768,9 +845,9 @@ mod gpu {
                             d3[0x1e4 / 4] = NEW_P_EOT_CODE;
                         }
                     }
-                    eprintln!("smelt-hybrid: pm4 BG/EOT relocated (6/6) -> pds=0x1dc80..0x1de00 usc=0x249e80/0x249f00");
+                    klog!("smelt-hybrid: pm4 BG/EOT relocated (6/6) -> pds=0x1dc80..0x1de00 usc=0x249e80/0x249f00");
                 } else {
-                    eprintln!("smelt-hybrid: pm4 BG/EOT relocate incomplete ({copied}/6)");
+                    klog!("smelt-hybrid: pm4 BG/EOT relocate incomplete ({copied}/6)");
                 }
             }
             if let Ok(restore) = std::env::var("SMELT_KICK_RESTORE_BUFS") {
@@ -779,7 +856,7 @@ mod gpu {
                         let key: &'static str = if tok == "TA" { "TA" } else { "3D" };
                         if let Some(bw) = self.base.snap.parts.get(key) {
                             snap.parts.insert(key, bw.clone());
-                            eprintln!("smelt-hybrid: restore-part {key} ({}w)", bw.len());
+                            klog!("smelt-hybrid: restore-part {key} ({}w)", bw.len());
                         }
                     } else if let Ok(va_prefix) = u64::from_str_radix(tok.trim_start_matches("0x"), 16) {
                         let mut n = 0usize;
@@ -791,7 +868,7 @@ mod gpu {
                                 }
                             }
                         }
-                        eprintln!("smelt-hybrid: restore-buf {va_prefix:#x} ({n})");
+                        klog!("smelt-hybrid: restore-buf {va_prefix:#x} ({n})");
                     }
                 }
             }
@@ -809,7 +886,7 @@ mod gpu {
                 }
                 let ta_diff = snap.parts.get("TA") != self.base.snap.parts.get("TA");
                 let d3_diff = snap.parts.get("3D") != self.base.snap.parts.get("3D");
-                eprintln!("smelt-hybrid: snap-diff: ta_diff={ta_diff} d3_diff={d3_diff} bufs={}", diff_vas.join(", "));
+                klog!("smelt-hybrid: snap-diff: ta_diff={ta_diff} d3_diff={d3_diff} bufs={}", diff_vas.join(", "));
                 if let (Some(sw), Some(bw)) = (snap.parts.get("3D"), self.base.snap.parts.get("3D")) {
                     let mut d3d = Vec::new();
                     for (idx, (x, y)) in sw.iter().zip(bw.iter()).enumerate() {
@@ -817,18 +894,18 @@ mod gpu {
                             d3d.push(format!("+{:#x}:{y:#x}->{x:#x}", idx * 4));
                         }
                     }
-                    eprintln!("smelt-hybrid: snap-diff-3D: {}", d3d.join(" "));
+                    klog!("smelt-hybrid: snap-diff-3D: {}", d3d.join(" "));
                 }
             }
             let use_base = variant == "base" || std::env::var("SMELT_KICK_USE_BASE_SNAP").map(|v| v == "1").unwrap_or(false);
             self.kicker.set_format(job.target.format)?;
             let k = if use_base {
-                eprintln!("smelt-hybrid: ios-exec: USE_BASE_SNAP=1 (bypassing vcown::place_many)");
+                klog!("smelt-hybrid: ios-exec: USE_BASE_SNAP=1 (bypassing vcown::place_many)");
                 self.kicker.kick(&self.base.snap, &[])?
             } else {
                 self.kicker.kick(&snap, &textures)?
             };
-            eprintln!("smelt-hybrid: kick-plan: shot {} = {variant}", self.shot);
+            klog!("smelt-hybrid: kick-plan: shot {} = {variant}, {} us from layout to the fence", self.shot, self.began.elapsed().as_micros());
             self.shot += 1;
             self.ran = true;
             Ok(k)
@@ -837,7 +914,11 @@ mod gpu {
             if !self.ran {
                 return Err(Step::Fault("no iOS job ran".into()));
             }
-            self.kicker.picture(job.target.width as u32, job.target.height as u32)
+            let mut px = self.kicker.picture(job.target.width as u32, job.target.height as u32)?;
+            if std::env::var("SMELT_MARK").ok().as_deref() == Some("1") {
+                mark(&mut px);
+            }
+            Ok(px)
         }
         fn poison_keep(&self) {
             self.kicker.poison_keep();
@@ -1133,5 +1214,13 @@ mod tests {
         let (b, r) = (w(Format::Bgra8), w(Format::Rgba8));
         assert_eq!((b.0, b.1, b.2), (0x0018_2900, 0x5806_221c, 0x100)); // kick-d3 and kick-target-state, shadow108
         assert_eq!((r.0 ^ b.0, r.1 ^ b.1, r.2), (1 << 17 | 1 << 11, 1 << 13 | 1 << 7, 0));
+    }
+
+    #[test]
+    fn the_plan_counts_and_stops_at_the_cap() {
+        let p = |s| super::gpu::parse_plan(s);
+        assert_eq!(p("full:2,base"), ["full", "full", "base"]);
+        assert_eq!(p("full:9999").len(), super::gpu::MAX_SHOTS);
+        assert_eq!((p(""), p("nonsense:3"), p("full:x")), (vec!["full".to_string()], vec!["full".to_string()], vec!["full".to_string()]));
     }
 }

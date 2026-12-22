@@ -60,8 +60,14 @@ const HEAPS: [u64; 4] = [0xe0_0024_6000, 0xda_0001_a000, 0xed_0000_0000, 0xeb_00
 /// The fixed 0xb000 USC buffer just below the first heap: caphome1 luma, caphome2 pblit and vblur (three of twelve
 /// m2v dumps) put a fragment USC program at 0xe000245680 in it; copied like the heaps.
 const USC_LOW: (u64, u64) = (0xe0_0023_b000, 0xb000);
+/// The PDS page before the first PDS heap buffer: a process whose first pipeline is displayPresent has its programs from
+/// 0xda00019f80 on (shadow111). `place` takes a range there only where the base holds zeros or the same words.
+const PDS_LOW: (u64, u64) = (0xda_0001_9000, 0x1000);
+fn pds_low(a: u64) -> bool {
+    (PDS_LOW.0..PDS_LOW.0 + PDS_LOW.1).contains(&a)
+}
 fn copied(a: u64) -> bool {
-    HEAPS.iter().any(|&h| h <= a && a < h + 0x100_0000) || (USC_LOW.0..USC_LOW.0 + USC_LOW.1).contains(&a)
+    HEAPS.iter().any(|&h| h <= a && a < h + 0x100_0000) || (USC_LOW.0..USC_LOW.0 + USC_LOW.1).contains(&a) || pds_low(a)
 }
 const PDS_PAGE: u64 = 0xda_0002_0000;
 /// Where the vendor's shared PDS data goes in the base's PDS data page (checked zero in the base).
@@ -908,6 +914,9 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
         let mut p = Put { s: &mut s, log: &mut log };
         // 1. draw ranges (moved off the pass's programs above).
         for (r, words) in &f.draw {
+            if pds_low(r.start) && rd(base, r.start & !3, words.len())?.iter().zip(words).any(|(&b, &x)| b != 0 && b != x) {
+                return Err(format!("place: draw range {:#x}..{:#x} ({}) lies over other words of the base", r.start, r.end, r.why));
+            }
             for (k, &x) in words.iter().enumerate() {
                 p.put((r.start & !3) + 4 * k as u64, x, &format!("vendor draw: {}", r.why))?;
             }
