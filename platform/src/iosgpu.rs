@@ -747,6 +747,7 @@ mod gpu {
             let size = (self.desc.target.width, self.desc.target.height);
             let (fence, kick_start) = match r {
                 Ok(t) => {
+                    PvrExecutor::note_late(&t);
                     klog!(
                         "smelt-hybrid: replay-kick: ok kick_us={} ta_us={} d3_us={} woke_us={} target_va={:#x} size={}x{}",
                         t.kick_us, t.ta_us, t.d3_us, t.woke_us, target_va, size.0, size.1,

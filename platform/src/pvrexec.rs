@@ -1614,8 +1614,14 @@ impl PvrExecutor {
     /// Slower frames are counted in the log.
     const SCREEN_LATE_US: u64 = 5_000;
 
+    /// The screen's limits for the shadow runs too (the user, 2026-12-23): own2 was stopped by a job that ended 5.1 ms after the kick, while
+    /// Vulkan had the GPU as well. What is sent with iOS shut down (`ui_replay`, `phone_tri`) keeps 5 ms and 20 ms.
+    pub fn beside_vulkan(&mut self) {
+        (self.wait_ms, self.hang_us, self.total_us) = (Self::SCREEN_WAIT_MS, Self::SCREEN_HANG_US, u64::MAX);
+    }
+
     /// Counts a screen frame slower than [`Self::SCREEN_LATE_US`].
-    fn note_late(t: &Timing) {
+    pub(crate) fn note_late(t: &Timing) {
         static LATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if t.d3_us.saturating_sub(t.kick_us) > Self::SCREEN_LATE_US {
             let n = LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
