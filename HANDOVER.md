@@ -457,6 +457,8 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 
 - `importq1`: a dma-buf mapped at its whole length is accepted, a shorter one gives error 3 (shadow125's refusal). `capshare2`: 12/12. `learn3`: compute model 104/104 blind; **rule 3f09654 failed
   its blind test (`f_p1v_k`), so `learn` is not merged and the drawable share stays 18.2 %.**
+- `learn4` (branch `learn-next`, not merged): 3f09654 is confirmed blind without blending (9 of 9), and **blending changes the program itself** (1 of 13 right). The census share (18.2 %) may count
+  blended pipelines as drawable; it is being recounted. The branch also fixes a wrong start word for no_perspective coordinates (nothing on main draws with it).
 - **The hang of shadow125 did not come back** in four screen runs (shadow126-129) with library 0fcfb8b1.
 - **The frame without a copy (`SMELT_LATE_DMABUF=1`) shows BLACK**: 8 of 8 screenshots in shadow128; with the CPU copy (`=0`, shadow129) 4 of 4 are right, 1.1 ms a frame. The library's own default is
   still on: set `SMELT_LATE_DMABUF=0` in every run (`tools/screen.sh` does). Cause unknown: Vulkan's writes not in memory when we read, or our job sampling elsewhere.
