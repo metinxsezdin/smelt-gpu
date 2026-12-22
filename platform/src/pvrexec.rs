@@ -36,7 +36,7 @@ use smelt_kmd::{Device, Transport};
 use std::path::PathBuf;
 
 #[allow(dead_code, unused_imports, clippy::all)]
-mod draw {
+pub(crate) mod draw {
     include!("../../smelt/smelt-cmd/examples/draw.rs");
 
     /// `render`'s spill buffer.
@@ -307,6 +307,142 @@ mod draw {
             Ok(timing)
         }
 
+        /// `render`'s connection, address space and contexts by themselves, for a session of UI passes (`uisession`): made once, used by one job at a
+        /// time, taken down in `render`'s order. What it lends is `'static` only on paper: nothing of it may outlive [`Ground::close`], and
+        /// without that call it stays for good.
+        pub(crate) struct Ground {
+            pub mem: &'static MemContext<'static>,
+            pub bufs: &'static BufferSet<'static>,
+            pub imports: Imports<'static>,
+            pub heap: Option<smelt_kmd::TextureStateHeap<'static>>,
+            /// GPU-only buffers, the target and the spill buffer: where nothing of a job's may lie.
+            pub hidden: Vec<(u64, u64)>,
+            dev: &'static Device,
+            pm: &'static BufferSet<'static>,
+            lists: Option<(&'static FreeList<'static>, RenderContext<'static>, Vec<HwrtSet<'static>>, SyncBlock<'static>)>,
+        }
+
+        /// A kick of a [`Ground`] on its way: its fences, their timelines, and when it was given to the kernel.
+        pub(crate) struct Flight {
+            pub ta: smelt_kmd::Fence<'static>,
+            pub d3: smelt_kmd::Fence<'static>,
+            _timelines: (Timeline<'static>, Timeline<'static>),
+            pub began: Instant,
+            pub began_ns: u64,
+            pub kick_us: u64,
+        }
+
+        fn lend<T>(x: T) -> &'static T {
+            Box::leak(Box::new(x))
+        }
+
+        impl Ground {
+            /// The connection, the address space, the buffers only the GPU uses, and `target` at `d`'s image address.
+            ///
+            /// # Safety
+            /// `target` is a live mapping of `d.layout.image_size` bytes that stays until [`Ground::close`] returned; for good without that call.
+            pub(crate) unsafe fn open(t: Box<dyn Transport>, d: &Desc, snap: &Snapshot, target: *mut u8) -> Result<Ground> {
+                let dev = lend(Device::connect(t)?);
+                let mem = lend(MemContext::new(dev)?);
+                for i in 0..16u32 {
+                    let h = mem.open_heap(i)?;
+                    if h.base != smelt_kmd::abi::HEAP_BASES[i as usize] {
+                        return Err(Error::HeapLayout { index: i, base: h.base });
+                    }
+                }
+                let bufs = lend(BufferSet::new());
+                let only = gpu_only(d, snap);
+                for &(va, size, flags, name) in &only {
+                    bufs.add(mem.alloc(Place::At(va), size, flags, name)?);
+                }
+                let mut imports = Imports::new(mem, GUEST_WINDOW, WRAP_FLAGS);
+                // SAFETY: the caller's contract.
+                unsafe { imports.import_at(d.layout.image, target, d.layout.image_size) }?;
+                let pages: Vec<u32> = (1..=0x17f).collect();
+                bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
+                Ok(Ground { mem, bufs, imports, heap: None, hidden: places(d, snap), dev, pm: lend(BufferSet::new()), lists: None })
+            }
+
+            /// The contexts, free lists and data sets, after the job's buffers as in `render`. `tails`: the tail pointer array of the data set
+            /// that is used.
+            pub(crate) fn contexts(&mut self, frag: &[u8], geom: &[u8], tails: u64) -> Result<()> {
+                let (mem, pm) = (self.mem, self.pm);
+                let rctx = RenderContext::new(mem, &RenderContextDesc { priority: 1, flags: 0, frag_state: frag, geom_state: geom,
+                    max_3d_deadline_ms: 0xffff_ffff, max_ta_deadline_ms: 0xffff_ffff, ccb_size: 0 })?;
+                let pm_global = pm.add(mem.alloc(Place::At(0xfa_4000_0000), 0x41000, PM_FLAGS, PM)?);
+                let global = lend(FreeList::new(mem, pm_global, None, 0x100, 0xd, 0x200, 0x10000)?);
+                let sync = SyncBlock::new(self.dev)?;
+                let tails = [[TAIL_PTR[0]], [TAIL_PTR[1]], [tails]];
+                let mut sets = Vec::new();
+                for i in 0..3 {
+                    let list = pm.add(mem.alloc(Place::At(PM_FL[i]), 0x1000, PM_FLAGS, PM)?);
+                    let local = FreeList::new(mem, list, Some(global), 0, 0, 0x4a, 0x60)?;
+                    let ml = pm.add(mem.alloc(Place::At(PM_ML[i]), 0x2000, 0x400_0103, "MLIST")?);
+                    let st = pm.add(mem.alloc(Place::At(PM_ST[i]), 0x1000, 0x400_4103, "PMRenderStateBuffer")?);
+                    sets.push(HwrtSet::new(mem, ml, st, &tails[i], local, global)?);
+                }
+                self.lists = Some((global, rctx, sets, sync));
+                Ok(())
+            }
+
+            /// Where [`contexts`](Self::contexts) has the tail pointer array in every job that ran so far: over pm4's TA state record.
+            pub(crate) const OLD_TAILS: u64 = TAIL_PTR[2];
+
+            /// Gives the job in this memory to the kernel. Nothing of the job before it may still run.
+            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], job: u32) -> Result<Flight> {
+                let (_, rctx, sets, sync) = self.lists.as_ref().ok_or(Error::NoHandle("contexts"))?;
+                for k in 0..2 {
+                    sync.set(4 + k, 0)?;
+                }
+                let (tla, tl3) = (Timeline::new(self.dev, "smelt-TA")?, Timeline::new(self.dev, "smelt-3D")?);
+                let (ta, d3) = (smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).bytes(), bytes(d3));
+                let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
+                let (fta, f3d) = rctx.kick(&RenderKick {
+                    hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
+                    update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: job,
+                })?;
+                Ok(Flight { ta: fta, d3: f3d, _timelines: (tla, tl3), began, began_ns, kick_us: began.elapsed().as_micros() as u64 })
+            }
+
+            /// Nothing is freed any more: a fence came too late.
+            pub(crate) fn poison(&self) {
+                self.dev.poison(Error::FenceTimeout("render signalled after the hang limit"));
+            }
+
+            /// Takes everything down in `render`'s order and closes the connection.
+            ///
+            /// # Safety
+            /// Nothing of it runs on the GPU, and the caller has let go of every buffer it borrowed.
+            pub(crate) unsafe fn close(self) -> Result<()> {
+                // SAFETY: made by `lend`, given back once; every borrower is dropped before what it borrows.
+                unsafe fn back<T>(x: &'static T) {
+                    drop(unsafe { Box::from_raw(x as *const T as *mut T) });
+                }
+                let Ground { mem, bufs, imports, heap, dev, pm, lists, .. } = self;
+                unsafe {
+                    if let Some((global, rctx, mut sets, sync)) = lists {
+                        while let Some(s) = sets.pop() {
+                            drop(s);
+                        }
+                        back(global);
+                        drop(rctx);
+                        drop(sync);
+                    }
+                    back(pm);
+                    drop(imports);
+                    back(bufs);
+                    drop(heap);
+                    back(mem);
+                    Box::from_raw(dev as *const Device as *mut Device).close()
+                }
+            }
+        }
+
+        /// Where a job for `d` may have nothing of its own: the GPU-only buffers, the target, the spill buffer.
+        pub(crate) fn places(d: &Desc, snap: &Snapshot) -> Vec<(u64, u64)> {
+            gpu_only(d, snap).iter().map(|h| (h.0, h.1)).chain([(d.layout.image, d.layout.image_size), (VA_SPILL, 0x24_0000)]).collect()
+        }
+
         /// How many frames' buffers are read back to learn which ones the GPU writes.
         const LEARN: u32 = 3;
 
@@ -358,7 +494,7 @@ mod draw {
         unsafe impl Send for Session {}
 
         const TS: (u64, u64) = (0xf0_0001_0000, 0x4000_0000);
-        fn is_ts(b: &smelt_cmd::snap::Buf) -> bool {
+        pub(crate) fn is_ts(b: &smelt_cmd::snap::Buf) -> bool {
             b.flags >> 63 != 0 && b.va >= TS.0 && b.va < TS.0 + TS.1
         }
         /// `hidden(d)` without the target and, with texture-state pages in the snapshot, without that window (as `render`).
@@ -1069,6 +1205,9 @@ pub(crate) struct State {
     /// The screen's session ([`PvrExecutor::run_screen`]) and how many were made.
     session: Option<draw::job::Session>,
     sessions: u32,
+    /// The UI passes' session ([`PvrExecutor::run_ui`]) and the job whose picture `target_bytes` gives.
+    ui: Option<crate::uisession::Session>,
+    shown: Option<u64>,
 }
 
 /// Runs one simple render pass per command buffer on the GPU (module doc).
@@ -1102,7 +1241,7 @@ impl PvrExecutor {
             hang_us: 5000,
             total_us: 20000,
             max_sessions: 1,
-            state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new(), session: None, sessions: 0 }),
+            state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new(), session: None, sessions: 0, ui: None, shown: None }),
         }
     }
     /// True after a hang: nothing runs any more.
@@ -1148,6 +1287,9 @@ impl PvrExecutor {
         let st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
+        }
+        if let (Some(ui), Some(t)) = (&st.ui, st.shown) {
+            return ui.picture(t, n);
         }
         if n > self.region.len {
             return Err(ExecError::Region(format!("{n:#x} bytes asked, region holds {:#x}", self.region.len)));
@@ -1327,6 +1469,12 @@ impl PvrExecutor {
         if st.hung {
             return Err(ExecError::Hung);
         }
+        // The picture is the executor's own region again.
+        if let State { ui: Some(ui), shown, .. } = &mut *st
+            && let Some(t) = shown.take()
+        {
+            ui.release(t);
+        }
         let tris: u64 = d.draws.iter().map(|x| x.vertices as u64 / 3).sum();
         pass_limit(d.draws.len(), tris, d.width() as u64, d.height() as u64, 0)?;
         d.check().map_err(|e| ExecError::Target(e.to_string()))?;
@@ -1379,6 +1527,70 @@ impl PvrExecutor {
                 let _ = dev.close();
                 Err(ExecError::Kmd(e.to_string()))
             }
+        }
+    }
+
+    /// [`run_replay`](Self::run_replay) for a finished UI job in the session kept between jobs (`uisession`), and its target prepared there:
+    /// `fill` in every byte, then `before` ([`write_target`](Self::write_target)'s rows, their bytes and distance). Its limits are those of `run_replay`.
+    pub fn run_ui(&self, d: &Desc, snap: &Snapshot, fill: u8, before: Option<(&[u8], usize, usize)>) -> Result<Timing, ExecError> {
+        let t = self.ui_submit(d, snap, fill, before, &[])?;
+        let r = self.ui_wait(t)?;
+        self.state.lock().shown = Some(t);
+        Ok(r)
+    }
+
+    /// Gives a finished job to the kernel in the UI passes' session, behind the jobs already there; `after`: those whose pictures it reads or
+    /// that read its target. Its number, for [`ui_wait`](Self::ui_wait). Refused before the first call: [`ExecError::Overlap`] and
+    /// [`ExecError::Region`]; any other error ends the executor.
+    pub fn ui_submit(&self, d: &Desc, snap: &Snapshot, fill: u8, before: Option<(&[u8], usize, usize)>, after: &[u64]) -> Result<u64, ExecError> {
+        let mut st = self.state.lock();
+        if st.hung {
+            return Err(ExecError::Hung);
+        }
+        let tris: u64 = d.draws.iter().map(|x| x.vertices as u64 / 3).sum();
+        pass_limit(d.draws.len(), tris, d.width() as u64, d.height() as u64, 0)?;
+        d.check().map_err(|e| ExecError::Target(e.to_string()))?;
+        if !d.target.linear() {
+            return Err(ExecError::Target("the UI session reads a linear picture only".into()));
+        }
+        let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
+        let st = &mut *st;
+        let ui = st.ui.get_or_insert_with(|| crate::uisession::Session::new(limits));
+        if let Some(t) = st.shown.take() {
+            ui.release(t);
+        }
+        let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after });
+        Self::ui_ended(st);
+        r
+    }
+
+    /// Waits for a job of [`ui_submit`](Self::ui_submit) and those before it. Its picture stays until [`ui_release`](Self::ui_release).
+    pub fn ui_wait(&self, t: u64) -> Result<Timing, ExecError> {
+        let mut st = self.state.lock();
+        let Some(ui) = st.ui.as_mut() else { return Err(ExecError::Hung) };
+        let r = ui.wait(t);
+        Self::ui_ended(&mut st);
+        r
+    }
+
+    /// The first `n` bytes of a finished job's target.
+    pub fn ui_picture(&self, t: u64, n: usize) -> Result<Vec<u8>, ExecError> {
+        self.state.lock().ui.as_ref().ok_or(ExecError::Hung)?.picture(t, n)
+    }
+
+    /// The memory of a finished job may be used again.
+    pub fn ui_release(&self, t: u64) {
+        if let Some(ui) = self.state.lock().ui.as_mut() {
+            ui.release(t);
+        }
+    }
+
+    /// A session that ended takes the executor with it, and stays as it is for good: the GPU may still use any of it.
+    fn ui_ended(st: &mut State) {
+        if st.ui.as_ref().is_some_and(|u| u.ended()) {
+            st.hung = true;
+            st.shown = None;
+            std::mem::forget(st.ui.take());
         }
     }
 

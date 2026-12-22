@@ -237,6 +237,38 @@ impl Buffer<'_> {
         // SAFETY: in bounds of the live mapping.
         self.word(i).map(|p| unsafe { p.write_volatile(v) }).is_some()
     }
+    /// Writes `words` from word `at`, four at a time where they are aligned so; false, and nothing written, if they do not fit.
+    /// No barrier: the caller's next kick has one.
+    pub fn write_words(&self, at: usize, words: &[u32]) -> bool {
+        if self.cpu.is_null() || (at + words.len()) as u64 * 4 > self.size {
+            return false;
+        }
+        let head = (at.next_multiple_of(4) - at).min(words.len());
+        let (fours, tail) = words[head..].as_chunks::<4>();
+        // SAFETY: all in bounds of the live mapping, whose start is page aligned, so `at + head` is 16-byte aligned.
+        unsafe {
+            let p = (self.cpu as *mut u32).add(at);
+            words[..head].iter().enumerate().for_each(|(i, w)| p.add(i).write_volatile(*w));
+            let q = p.add(head) as *mut u128;
+            fours.iter().enumerate().for_each(|(i, w)| q.add(i).write_volatile(std::mem::transmute::<[u32; 4], u128>(*w)));
+            let q = p.add(head + 4 * fours.len());
+            tail.iter().enumerate().for_each(|(i, w)| q.add(i).write_volatile(*w));
+        }
+        true
+    }
+    /// Reads words from word `at` on into `out`, four at a time; `at` and the length are multiples of 4. False if they are not or do not fit.
+    pub fn read_words(&self, at: usize, out: &mut [u32]) -> bool {
+        if self.cpu.is_null() || !at.is_multiple_of(4) || !out.len().is_multiple_of(4) || (at + out.len()) as u64 * 4 > self.size {
+            return false;
+        }
+        // SAFETY: in bounds of the live mapping, whose start is page aligned.
+        let p = unsafe { (self.cpu as *const u32).add(at) } as *const u128;
+        for (i, w) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            // SAFETY: as above.
+            *w = unsafe { std::mem::transmute::<u128, [u32; 4]>(p.add(i).read_volatile()) };
+        }
+        true
+    }
     /// Copies little-endian words in from word `at`; false if they do not fit.
     pub fn write_bytes(&self, at: usize, bytes: &[u8]) -> bool {
         if bytes.len() % 4 != 0 || self.word(at + bytes.len() / 4 - 1).is_none() && !bytes.is_empty() {

@@ -55,7 +55,7 @@ const SAMPLERS_MOST: usize = 0xff;
 /// Memory of the job, clear of pm4's buffers, the target, the GPU-only buffers (`check` holds that) and the imports' window.
 const CONSTS_VA: u64 = 0x80_1000_0000;
 const CONSTS_END: u64 = 0x80_1100_0000;
-const DATA_VA: u64 = 0x80_1100_0000;
+pub(crate) const DATA_VA: u64 = 0x80_1100_0000;
 const DATA_END: u64 = 0x80_4000_0000;
 /// PDS data goes behind the base pass's own, in the same buffer.
 const PDS_DATA: (u64, u64) = (0xda_0002_1000, 0xda_0004_0000);
@@ -1540,7 +1540,7 @@ pub(crate) mod tests {
     }
 
     /// A small recorded pass, finished: what the check is tried on. `load`: it loads colour 0, at this tile word.
-    fn small(load: Option<u32>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
+    pub(crate) fn small(load: Option<u32>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
         let (dir, base) = base()?;
         let g = grabs();
         let (pipes, kept) = compiles(&g);

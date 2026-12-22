@@ -419,6 +419,10 @@ mod gpu {
         /// for a pass that loads them.
         pub fn kick_finished(&mut self, desc: &Desc, job: &Snapshot, before: Option<(&[u8], usize)>) -> Result<Kicked, Step> {
             let start = Instant::now();
+            if crate::uisession::on() {
+                let r = self.exec.run_ui(desc, job, UNWRITTEN, before.map(|(rows, row)| (rows, row, 4 * self.view.0 as usize)));
+                return self.answer(r, start, Instant::now());
+            }
             self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
             if let Some((rows, row)) = before {
                 self.exec.write_target(rows, row, 4 * self.view.0 as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
