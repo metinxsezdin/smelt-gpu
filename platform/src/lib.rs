@@ -35,7 +35,11 @@ pub mod uisession;
 #[cfg(feature = "hybrid")]
 pub mod uiown;
 #[cfg(feature = "ui")]
+pub mod uicache;
+#[cfg(feature = "ui")]
 pub mod uilive;
+#[cfg(feature = "ui")]
+pub mod uiqueue;
 #[cfg(feature = "ui")]
 pub mod uishared;
 pub mod iosgpu;

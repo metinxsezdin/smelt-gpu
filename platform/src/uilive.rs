@@ -40,6 +40,7 @@ use crate::pushbind::{Kind, Push, Stage};
 use crate::sync::FenceWait;
 use crate::uimips;
 use crate::uisession::{self, lap};
+use crate::uiqueue;
 use crate::uipass::{self, Bind, Pipe, Pipes, Reload, Sampler, Texture, BGRA8, RGBA8, TARGET};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 use crate::vendorgrab::RETRY;
@@ -447,6 +448,8 @@ struct Counts {
 struct State {
     turn: Turn,
     compiles: Vec<(Arc<RecPipeline>, Compile)>,
+    /// Those asked for, and what waits for them. A [`Message::Compile`] is a turn of whichever is next.
+    queue: uiqueue::Queue,
     shapes: BTreeMap<String, u32>,
     counts: Counts,
     equal_clears: u32,
@@ -488,7 +491,7 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
         let counts = Counts { seen: 0, submitted: 0, equal: 0, different: 0, worst: (0, 0), waiting: 0, enough: 0, refused: BTreeMap::new() };
-        let state = State { turn: Turn::Idle, compiles: vec![], shapes: BTreeMap::new(), counts, equal_clears: 0, ours: None, over: None, fault: false, one_level: false, said: None };
+        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: 0, ours: None, over: None, fault: false, one_level: false, said: None };
         Ui { settings, sampled, state: Mutex::new(state), worker: Mutex::new(worker) }
     }
 
@@ -564,6 +567,7 @@ impl Ui {
                     if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, q) || x == q) {
                         x.1 = Compile::Asked(rounds);
                         let q = Arc::clone(&x.0);
+                        s.queue.ask(&q);
                         self.send(Message::Compile(q));
                     }
                 }
@@ -574,6 +578,7 @@ impl Ui {
                 None => {
                     ready = false;
                     s.compiles.push((Arc::clone(q), Compile::Asked(0)));
+                    s.queue.ask(q);
                     self.send(Message::Compile(Arc::clone(q)));
                 }
             }
@@ -582,6 +587,9 @@ impl Ui {
         if ready && s.equal_clears > 0 && s.ours.as_ref().is_some_and(|o| !s.compiles.iter().any(|(x, c)| matches!(c, Compile::Done(i) if o.contains(i)) && p.pipelines.iter().any(|q| Arc::ptr_eq(x, q) || x == q))) {
             s.counts.enough += 1;
             return false;
+        }
+        if !ready {
+            s.queue.waits(&p.pipelines);
         }
         let free = match s.turn {
             Turn::Idle => true,
@@ -817,13 +825,17 @@ const DUMP_MOST: usize = 32 << 20;
 
 impl Worker {
     fn run(mut self, from: Receiver<Message>) {
-        while let Ok(m) = from.recv() {
+        let mut held = Default::default();
+        while let Some(m) = uiqueue::next(&from, &mut held, |m| matches!(m, Message::Pass(_))) {
             let ui = Arc::clone(&self.ui);
             match m {
                 Message::Compile(p) => {
                     if ui.state().over.is_some() {
                         continue;
                     }
+                    let unknown = ui.state().queue.unknown();
+                    let known = unknown.into_iter().map(|p| { let k = crate::uicache::has(&p); (p, k) }).collect();
+                    let p = { let mut s = ui.state(); s.queue.known(known); s.queue.next().unwrap_or(p) };
                     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile(&p))).unwrap_or_else(|_| no("ui-compile", "panicked"));
                     if let Err(No(class, why)) = &got {
                         // Each in full: the summary has the first of a class, cut short.
@@ -863,7 +875,7 @@ impl Worker {
 
     fn compile(&mut self, p: &Arc<RecPipeline>) -> Result<usize, No> {
         let name = format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
-        if self.lost >= GRAB_LOST {
+        if self.lost >= GRAB_LOST && crate::uicache::has(p) != Some(true) {
             return no(BUSY, format!("{name}: no more grabs in this process, the last {GRAB_LOST} were lost"));
         }
         let mut last = String::new();
@@ -969,8 +981,9 @@ impl Worker {
             s.counts.submitted += 1;
             s.counts.submitted
         };
-        say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners, {} addresses checked", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
-            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), checked.addresses);
+        say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners, {} addresses checked, {} of {} pipelines kept from an earlier run", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
+            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), checked.addresses,
+            p.pipelines.iter().filter(|p| crate::uicache::has(p) == Some(true)).count(), p.pipelines.len());
         let kicked = self.kicker.kick_finished(&desc, &finished, laid.as_deref().or(before.as_deref()).map(|b| (b, row)));
         let kicked = match kicked {
             Ok(k) => k,
@@ -1147,6 +1160,7 @@ pub fn install() {
         // This very pipeline: two that differ in a write mask alone are compiled differently.
         find(&crate::vendorgrab::grab(find, &name, &|q| std::ptr::eq(q, &**p) || q == &**p)?)
     });
+    let grab = crate::uicache::before(grab);
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();

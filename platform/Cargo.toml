@@ -34,6 +34,10 @@ ui = ["hybrid"]
 # UI passes that draw into a mip level (the blur chain). Needs the iDroid change `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` in the tree above.
 levels = ["ui"]
 
+[build-dependencies]
+# build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).
+sha2 = { version = "0.11", default-features = false }
+
 [dev-dependencies]
 # The test guest's wire messages (tests/guest_rings.rs).
 reims-vgpu = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu", default-features = false, features = ["testkit"] }
