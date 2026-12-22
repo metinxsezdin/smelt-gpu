@@ -832,7 +832,9 @@ impl Worker {
                     if ui.state().over.is_some() {
                         continue;
                     }
-                    let p = ui.state().queue.next(crate::uicache::has).unwrap_or(p);
+                    let unknown = ui.state().queue.unknown();
+                    let known = unknown.into_iter().map(|p| { let k = crate::uicache::has(&p); (p, k) }).collect();
+                    let p = { let mut s = ui.state(); s.queue.known(known); s.queue.next().unwrap_or(p) };
                     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile(&p))).unwrap_or_else(|_| no("ui-compile", "panicked"));
                     if let Err(No(class, why)) = &got {
                         // Each in full: the summary has the first of a class, cut short.
@@ -872,7 +874,7 @@ impl Worker {
 
     fn compile(&mut self, p: &Arc<RecPipeline>) -> Result<usize, No> {
         let name = format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
-        if self.lost >= GRAB_LOST {
+        if self.lost >= GRAB_LOST && crate::uicache::has(p) != Some(true) {
             return no(BUSY, format!("{name}: no more grabs in this process, the last {GRAB_LOST} were lost"));
         }
         let mut last = String::new();
@@ -971,8 +973,9 @@ impl Worker {
             s.counts.submitted += 1;
             s.counts.submitted
         };
-        say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners, {} addresses checked", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
-            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), checked.addresses);
+        say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners, {} addresses checked, {} of {} pipelines kept from an earlier run", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
+            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), checked.addresses,
+            p.pipelines.iter().filter(|p| crate::uicache::has(p) == Some(true)).count(), p.pipelines.len());
         let kicked = self.kicker.kick_finished(&desc, &finished, laid.as_deref().or(before.as_deref()).map(|b| (b, row)));
         let kicked = match kicked {
             Ok(k) => k,

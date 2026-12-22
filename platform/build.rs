@@ -1,6 +1,6 @@
 //! For the `ui` feature: a name for the translator this build holds (`SMELT_TRANSLATOR`), which `src/uicache.rs` puts into its key. It is the
 //! SHA-256 of everything that makes a pipeline's SPIR-V and Vulkan state: metal2vulkan, reims-vgpu's use of it, and the versions of what
-//! they are built with. metal2vulkan's own `SEMANTICS_VERSION` is among it, but does not move with iDroid's patches.
+//! they are built with; and of what reads a compile out of the driver's memory (`vcown`, `vendorgrab`) and keeps it. metal2vulkan's own `SEMANTICS_VERSION` is among it, but does not move with iDroid's patches.
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -30,7 +30,7 @@ fn main() {
     let m2v = reims.join("../../../metal2vulkan/crates");
     let mut all = Vec::new();
     for at in [m2v.join("metal2vulkan"), m2v.join("metal2vulkan-air"), m2v.join("metal2vulkan-runtime"), reims.join("src/rt_platform"), reims.join("Cargo.toml"),
-        here.join("hybrid-lib/Cargo.lock")] {
+        here.join("hybrid-lib/Cargo.lock"), here.join("src/vcown.rs"), here.join("src/vendorgrab.rs"), here.join("src/uicache.rs")] {
         println!("cargo:rerun-if-changed={}", at.display());
         let n = all.len();
         files(&at, &mut all);

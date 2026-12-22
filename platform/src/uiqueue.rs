@@ -12,6 +12,8 @@ struct Asked {
     /// Passes that waited for it: for it alone, and in all.
     alone: u64,
     all: u64,
+    /// Whether an earlier run left its compile; None: not looked at yet.
+    kept: Option<bool>,
 }
 
 #[derive(Default)]
@@ -20,7 +22,7 @@ pub struct Queue(Vec<Asked>);
 impl Queue {
     pub fn ask(&mut self, p: &Arc<RecPipeline>) {
         if !self.0.iter().any(|a| Arc::ptr_eq(&a.pipeline, p)) {
-            self.0.push(Asked { pipeline: Arc::clone(p), alone: 0, all: 0 });
+            self.0.push(Asked { pipeline: Arc::clone(p), alone: 0, all: 0, kept: None });
         }
     }
 
@@ -34,9 +36,22 @@ impl Queue {
         }
     }
 
+    /// Those of which it is not known whether an earlier run left them: to be looked at without holding what guards the queue.
+    pub fn unknown(&self) -> Vec<Arc<RecPipeline>> {
+        self.0.iter().filter(|a| a.kept.is_none()).map(|a| Arc::clone(&a.pipeline)).collect()
+    }
+
+    pub fn known(&mut self, kept: Vec<(Arc<RecPipeline>, Option<bool>)>) {
+        for (p, k) in kept {
+            if let Some(a) = self.0.iter_mut().find(|a| Arc::ptr_eq(&a.pipeline, &p)) {
+                a.kept = k;
+            }
+        }
+    }
+
     /// The next to compile, out of the queue. Of equals the first asked for.
-    pub fn next(&mut self, kept: impl Fn(&RecPipeline) -> bool) -> Option<Arc<RecPipeline>> {
-        let rank = |a: &Asked| (kept(&a.pipeline), a.alone, a.all);
+    pub fn next(&mut self) -> Option<Arc<RecPipeline>> {
+        let rank = |a: &Asked| (a.kept == Some(true), a.alone, a.all);
         let mut best = 0;
         for i in 1..self.0.len() {
             if rank(&self.0[i]) > rank(&self.0[best]) {
@@ -76,7 +91,10 @@ mod tests {
             q.waits(&[p(1), v[2].clone()]);
         }
         q.waits(&[v[3].clone(), p(77)]);
-        let order: Vec<_> = std::iter::from_fn(|| q.next(|p| p.raster_sample_count == 4)).map(|p| p.raster_sample_count).collect();
+        let u = q.unknown();
+        q.known(u.into_iter().map(|p| { let k = Some(p.raster_sample_count == 4); (p, k) }).collect());
+        assert!(q.unknown().is_empty());
+        let order: Vec<_> = std::iter::from_fn(|| q.next()).map(|p| p.raster_sample_count).collect();
         assert_eq!(order, [4, 3, 1, 2, 0]);
     }
 

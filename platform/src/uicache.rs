@@ -51,10 +51,11 @@ type Entries = [[u32; 4]; 3];
 /// The names of the files there are, and what they start from, once the cache is open.
 static KNOWN: Mutex<Option<(String, BTreeSet<String>)>> = Mutex::new(None);
 
-/// Whether a file of `p`'s name is there: it needs no scratch draw, if the file is good.
-pub fn has(p: &RecPipeline) -> bool {
+/// Whether an earlier run left a file for `p`: then it needs no scratch draw, if the file is good. None: the cache is off, or not open yet.
+/// Not for a thread of iOS's: it prints and hashes the whole pipeline.
+pub fn has(p: &RecPipeline) -> Option<bool> {
     let known = KNOWN.lock().unwrap_or_else(|p| p.into_inner());
-    known.as_ref().is_some_and(|(by, files)| key(p).is_some_and(|k| files.contains(&file_of(by, &k))))
+    known.as_ref().map(|(by, files)| key(p).is_some_and(|k| files.contains(&file_of(by, &k))))
 }
 
 /// `grab` with the compiles of earlier runs before it, where `SMELT_UI_CACHE` names a folder. `SMELT_UI_CACHE_CHECK=1`: every kept compile
@@ -89,7 +90,8 @@ fn with(mut grab: Grab, check: bool, open: impl Fn() -> Result<Cache, String> + 
                     Ok(new) => match differs(&kept, &new, &crate::bridge::push(p.push.as_ref().unwrap())) {
                         None => say!("check {name}: as compiled now"),
                         Some(why) => {
-                            say!("check {name}: DIFFERENT from what is compiled now: {why}");
+                            say!("check {name}: DIFFERENT from what is compiled now: {why}; its file goes, and none is written for it in this run");
+                            c.forget(p);
                             return Ok(new);
                         }
                     },
@@ -131,14 +133,19 @@ fn made_by() -> Result<String, String> {
     }
     let libs = vendor_libraries();
     let (ours, others): (Vec<_>, Vec<_>) = libs.iter().partition(|l| is_driver(l));
+    let others: Vec<_> = others.iter().filter(|l| !l.starts_with("/apex/")).collect();
     say!("the driver's libraries: {ours:?}; other vendor ones: {others:?}");
-    if !ours.iter().any(|l| l.contains("srv_um")) || ours.len() < 2 {
-        return Err(format!("the driver's libraries are not among the loaded ones: {libs:?}"));
+    let image = property("ro.vendor.build.fingerprint");
+    if !ours.iter().any(|l| l.contains("srv_um")) || image.is_empty() {
+        return Err(format!("nothing names the driver: image {image:?}, libraries {libs:?}"));
+    }
+    if !ours.iter().any(|l| l.contains("vulkan")) {
+        say!("no Vulkan driver among them: the vendor image's fingerprint alone stands for it");
     }
     for l in ours {
         s += &format!("{l} {}\n", hex(Sha256::digest(std::fs::read(l).map_err(|e| format!("{l}: {e}"))?)));
     }
-    s += &format!("{:?}\n", property("ro.vendor.build.fingerprint"));
+    s += &format!("{image:?}\n");
     Ok(s)
 }
 
@@ -161,7 +168,7 @@ fn vendor_libraries() -> Vec<String> {
         let (i, set) = unsafe { (&*i, &mut *(d as *mut BTreeSet<String>)) };
         if !i.name.is_null() {
             let n = unsafe { CStr::from_ptr(i.name) }.to_string_lossy().into_owned();
-            if n.starts_with("/vendor/") {
+            if ["/vendor/", "/apex/", "/odm/"].iter().any(|d| n.starts_with(d)) {
                 set.insert(n);
             }
         }
@@ -211,6 +218,8 @@ pub struct Cache {
     most: u64,
     /// The elements given to samplers so far.
     own: HashMap<Entries, u32>,
+    /// Files of pipelines that were compiled otherwise than what was kept: their key lacks something.
+    not: BTreeSet<String>,
 }
 
 impl Cache {
@@ -226,7 +235,7 @@ impl Cache {
                 files.insert(name, (m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len()));
             }
         }
-        let c = Cache { dir: dir.to_owned(), made_by, files, most: ALL_MOST, own: HashMap::new() };
+        let c = Cache { dir: dir.to_owned(), made_by, files, most: ALL_MOST, own: HashMap::new(), not: BTreeSet::new() };
         say!("{}: {} files, {} KiB; this driver and translator are {}", dir.display(), c.files.len(), c.bytes() >> 10, &hex(Sha256::digest(&c.made_by))[..12]);
         Ok(c)
     }
@@ -283,9 +292,19 @@ impl Cache {
         Ok(k)
     }
 
+    fn forget(&mut self, p: &RecPipeline) {
+        let Some(file) = key(p).map(|k| self.file(&k)) else { return };
+        let _ = std::fs::remove_file(self.dir.join(&file));
+        self.files.remove(&file);
+        self.not.insert(file);
+    }
+
     /// Keeps `p`'s compile `f`, where it is one that `uipass` takes; the length of its file.
     pub fn put(&mut self, p: &RecPipeline, f: &VendorFound) -> Result<u64, String> {
         let key = key(p).ok_or("its libraries' hashes or its push block are not known")?;
+        if self.not.contains(&self.file(&key)) {
+            return Err("it was compiled otherwise before".into());
+        }
         let push = crate::bridge::push(p.push.as_ref().unwrap());
         let kept = keep(f, &push)?;
         let mut w = Vec::new();
@@ -347,7 +366,12 @@ fn keep(f: &VendorFound, push: &Push) -> Result<Kept, String> {
     if f.colour0.is_none() {
         return Err("where colour 0 lies in the tile is not in it".into());
     }
-    let whole = Programs::new(ARENA).add(f)?;
+    let placed = |f: &VendorFound| -> Result<_, String> {
+        let mut pr = Programs::new(ARENA);
+        let c = pr.add(f)?;
+        Ok((c, pr.blocks))
+    };
+    let (whole, blocks) = placed(f)?;
     let needs = manydraws::needs(&whole.pipeline);
     let mut own = Vec::new();
     for d in push.fields.iter().filter(|d| d.kind == Kind::ConstexprSampler) {
@@ -378,8 +402,8 @@ fn keep(f: &VendorFound, push: &Push) -> Result<Kept, String> {
         samplers: Vec::new(),
         ..f.clone()
     };
-    let small = Programs::new(ARENA).add(&found)?;
-    if small != whole || constants(&found, &small) != constants(f, &whole) {
+    let (small, same) = placed(&found)?;
+    if small != whole || same != blocks || constants(&found, &small) != constants(f, &whole) {
         return Err("what would be kept makes another pipeline".into());
     }
     Pipes::default().add(f, push.clone())?;
@@ -710,8 +734,8 @@ mod tests {
         for (i, a) in all.iter().enumerate() {
             for b in all[..i].iter().filter(|b| b.0 != a.0 && (&b.2.vertex.1, &b.2.fragment.1, &b.3) == (&a.2.vertex.1, &a.2.fragment.1, &a.3)) {
                 let d = differs(&a.2, &b.2, &a.3);
-                assert!(d.is_none() || d.as_deref() == Some("the state"), "{} {} and {} {}: {d:?}", a.0, a.1, b.0, b.1);
-                pairs += d.is_none() as u32;
+                assert_eq!(d, None, "{} {} and {} {}", a.0, a.1, b.0, b.1);
+                pairs += 1;
                 kinds.insert(&a.2.fragment.1);
             }
         }
@@ -744,6 +768,9 @@ mod tests {
         assert_eq!(made.load(SeqCst), 2, "the check makes it");
         // The driver now compiles it otherwise (`b`): seen, and the new one is taken.
         assert_eq!(run(&b.2, true)(&p).unwrap(), b.2);
+        // What the check refused is not there for a run without it.
+        let n = made.load(SeqCst);
+        assert_eq!((run(&b.2, false)(&p).unwrap() == b.2, made.load(SeqCst)), (true, n + 1));
         // Without a folder that can be made the grabs go on as before.
         let n = made.load(SeqCst);
         let mut off = with(Box::new(|_| Err("a grab".into())), false, || Err("no folder".into()));

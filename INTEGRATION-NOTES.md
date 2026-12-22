@@ -893,10 +893,12 @@ the 2x MSAA+resolve variant stays refused until measured).
 
 ## 2026-12-22: the vendor's compiles of UI pipelines on disk (platform/src/uicache.rs), and what is compiled first (uiqueue.rs)
 - `SMELT_UI_CACHE=dir`: each pipeline's compile in a file of its own (at most 44 KiB for the 24 recorded ones; 64 MiB in all, the oldest go
-  first). Vendor code: phone and $PVRSP only. `SMELT_UI_CACHE_CHECK=1`: a kept compile that is used is also made anew and compared.
+  first). Vendor code: phone and $PVRSP only. `SMELT_UI_CACHE_CHECK=1`: a kept compile that is used is also made anew and compared;
+  one that differs goes.
 - The key, in full in the file: all of `RecPipeline`, a hash of the translator's sources (`platform/build.rs`: metal2vulkan, reims-vgpu's
-  `rt_platform`, `hybrid-lib/Cargo.lock`), the variables `M2V_*` and `REIMS_*`, the bytes of the loaded driver libraries, the vendor image's
-  fingerprint. So a rebuild of Smelt alone keeps the cache, a change in iDroid's translator or an update of the phone empties it.
+  `rt_platform`, `hybrid-lib/Cargo.lock`, and our `vcown.rs`, `vendorgrab.rs`, `uicache.rs`), the variables `M2V_*` and `REIMS_*`, the bytes of the loaded driver libraries, the vendor image's
+  fingerprint. So most rebuilds of Smelt keep the cache; a change in one of
+  those files, in iDroid's translator or an update of the phone starts it anew.
   `RecPipeline` lacks alpha to coverage and to one, rasterization off, input topology, amplification, linked functions, private state and
   tessellation: such pipelines are one to `uilive` today as well.
 - Boots: of the recorded compiles 21 pairs of two boots have the same programs, constants, samplers and tile word. Not the same: the element
