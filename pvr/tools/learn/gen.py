@@ -458,6 +458,7 @@ def frag3():
             for k in ('', 'f', 'h'):
                 for al in ('same', 'k', 'one'):
                     if not vv and not s or not k and al == 'k': continue
+                    if (s == 'rrrr' and (vv, k, al) not in ((0, 'h', 'same'), (1, 'h', 'same'))) or al == 'one' and k == 'f' or al == 'k' and k == 'h' and s: continue      # keeps the batch short
                     tr = (['col.rgb'] if vv else []) + (['s.' + {'rgba': 'rgb', 'aaaa': 'aaa', 'rrrr': 'rrr'}[s]] if s else []); ta = (['col.a'] if vv else []) + (['s.' + s[-1]] if s else [])
                     K = {'f': ['u.h'], 'h': ['float(u.h)'], '': []}[k]; at = dict(v=str(vv), s=s or '-', k=k or '-', alpha=al)
                     body = 'vec4(%s, %s)' % (' * '.join(tr + K), {'same': ' * '.join(ta), 'k': ' * '.join(ta + K), 'one': '1.0'}[al])
@@ -470,9 +471,9 @@ def frag3():
     add('p1v_k', 'prod', 'col * u.h', F1, UARG, attrs=dict(v='1', s='-', k='v', alpha='k')); add('p1v_same', 'prod', 'vec4(col.rgb * u.h.rgb, col.a)', F1, UARG, attrs=dict(v='1', s='-', k='v', alpha='same'))
     # sampler and coordinate forms, times a float uniform
     for n, e in (('nobias', 'texture(t, uv)'), ('kbias', 'texture(t, uv, 0.5)'), ('lod0', 'textureLod(t, uv, 0.0)'), ('lodu', 'textureLod(t, uv, u2.bias)'), ('off10', 'textureOffset(t, uv, ivec2(1, 0), u2.bias)'),
-                 ('off23', 'textureOffset(t, uv, ivec2(-2, 3), u2.bias)'), ('yx', 'texture(t, uv.yx, u2.bias)'), ('so', 'texture(t, uv * u.h.xy + u.h.zw, u2.bias)'), ('ku', 'texture(t, uv + vec2(0.25, 0.5), u2.bias)'),
+                 ('yx', 'texture(t, uv.yx, u2.bias)'), ('so', 'texture(t, uv * u.h.xy + u.h.zw, u2.bias)'), ('ku', 'texture(t, uv + vec2(0.25, 0.5), u2.bias)'),
                  ('uo', 'texture(t, uv + u.h.xy, u2.bias)'), ('ko', 'texture(t, uv * 0.5, u2.bias)'), ('cc', 'texture(t, col.xy, u2.bias)'), ('cl', 'texture(t, clamp(uv, u.h.xy, u.h.zw), u2.bias)')):
-        for m in ('id', 'mul'): add('s_%s_%s' % (n, m), 'samp', e + (' * u2.k' if m == 'mul' else ''), TEXD + U2 + F1, TARG + ' ' + UARG, attrs=dict(form=n, use=m))
+        for m in ('id', 'mul') if n in ('nobias', 'kbias', 'so', 'uo') else ('mul',): add('s_%s_%s' % (n, m), 'samp', e + (' * u2.k' if m == 'mul' else ''), TEXD + U2 + F1, TARG + ' ' + UARG, attrs=dict(form=n, use=m))
     for f in ('linear', 'nearest'): add('s_%s' % f, 'filter', S0, TEXD + U2, '%s %s filter=%s' % (TARG, UARG, f), attrs=dict(f=f))
     # two and three textures
     A2, A3 = TARG + ' tex2=1 ' + UARG, TARG + ' tex2=1 ntex=3 ' + UARG
@@ -483,19 +484,20 @@ def frag3():
     # derivatives
     for n, e in (('fwx', 'fwidth(uv.x)'), ('fwy', 'fwidth(uv.y)'), ('fw2', 'fwidth(uv).x + fwidth(uv).y'), ('fwc', 'fwidth(col.z)'), ('dx2', 'length(dFdx(uv))'), ('len', 'fwidth(length(uv))'),
                  ('aa', 'clamp(0.5 - uv.x / fwidth(uv.x), 0.0, 1.0)'), ('aal', 'clamp(0.5 - (length(uv) - 0.5) / fwidth(length(uv)), 0.0, 1.0)'), ('aau', 'clamp((u2.k - abs(uv.y)) / fwidth(uv.y), 0.0, 1.0)')):
-        add('d_' + n, 'deriv', 'col * (%s)' % e, U2, UARG, attrs=dict(form=n)); add('dm_' + n, 'derivm', 'col * float(float16_t(%s))' % e, U2, UARG, attrs=dict(form=n))
+        add('d_' + n, 'deriv', 'col * (%s)' % e, U2, UARG, attrs=dict(form=n))
+        if n in ('fwx', 'fw2', 'aa'): add('dm_' + n, 'derivm', 'col * float(float16_t(%s))' % e, U2, UARG, attrs=dict(form=n))
     # maths on the varying colour
-    for n, e in (('sqrt', 'sqrt(col)'), ('rsqrt', 'inversesqrt(col)'), ('rcp', '1.0 / col'), ('div', 'vec4(col.rgb / col.a, col.a)'), ('divm', 'vec4(col.rgb / max(col.a, 0.001), col.a)'), ('len2', 'vec4(length(uv))'), ('len3', 'vec4(length(col.xyz))'),
-                 ('nrm', 'vec4(normalize(col.xyz), 1.0)'), ('dot3u', 'vec4(vec3(dot(col.rgb, u.h.rgb)), col.a)'), ('dot4u', 'vec4(dot(col, u.h))'), ('maxk', 'max(col, 0.25)'), ('minu', 'min(col, u.h)'), ('clampu', 'clamp(col, 0.0, u2.k)'),
-                 ('one_m', '1.0 - col'), ('fma', 'col * u.h + 0.25'), ('floor', 'floor(col * 4.0) * 0.25'), ('fract', 'fract(col * 4.0)'), ('absd', 'abs(col - 0.5)')):
+    for n, e in (('sqrt', 'sqrt(col)'), ('rsqrt', 'inversesqrt(col)'), ('div', 'vec4(col.rgb / col.a, col.a)'), ('divm', 'vec4(col.rgb / max(col.a, 0.001), col.a)'), ('len2', 'vec4(length(uv))'), ('len3', 'vec4(length(col.xyz))'),
+                 ('nrm', 'vec4(normalize(col.xyz), 1.0)'), ('dot3u', 'vec4(vec3(dot(col.rgb, u.h.rgb)), col.a)'), ('dot4u', 'vec4(dot(col, u.h))'), ('maxk', 'max(col, 0.25)'), ('clampu', 'clamp(col, 0.0, u2.k)'),
+                 ('one_m', '1.0 - col'), ('fma', 'col * u.h + 0.25'), ('floor', 'floor(col * 4.0) * 0.25')):
         add('m_' + n, 'math', e, U2 + F1, UARG, attrs=dict(form=n))
-        if n in ('sqrt', 'rsqrt', 'rcp', 'div', 'dot3u', 'dot4u', 'len2', 'fma', 'one_m'): add('mm_' + n, 'mathm', e, U2 + F1, UARG, half=True, attrs=dict(form=n))
+        if n in ('sqrt', 'rsqrt', 'div', 'dot3u', 'fma'): add('mm_' + n, 'mathm', e, U2 + F1, UARG, half=True, attrs=dict(form=n))
     # compare and select
-    for n, e in (('gt0', 'col.a > 0.0 ? col : u.h'), ('gtu', 'col.a > u2.k ? col : u.h'), ('lt1', 'col.a < 1.0 ? col : vec4(0.0)'), ('ch', 'vec4(col.r > 0.5 ? 1.0 : 0.0, col.g > 0.5 ? 1.0 : 0.0, col.b, col.a)'), ('and', '(col.a > 0.0 && col.a < 1.0) ? col : u.h'),
+    for n, e in (('gt0', 'col.a > 0.0 ? col : u.h'), ('gtu', 'col.a > u2.k ? col : u.h'), ('ch', 'vec4(col.r > 0.5 ? 1.0 : 0.0, col.g > 0.5 ? 1.0 : 0.0, col.b, col.a)'), ('and', '(col.a > 0.0 && col.a < 1.0) ? col : u.h'),
                  ('uni', 'u2.k > 0.5 ? col : u.h'), ('step', 'col * step(0.5, uv.x)'), ('smooth', 'col * smoothstep(0.25, 0.75, uv.x)')):
         add('c_' + n, 'sel', e, U2 + F1, UARG, attrs=dict(form=n))
     # narrow and half uniforms at several offsets
-    for ty, off, e in [('uint8_t', o, 'float(uint(u.h)) / 255.0') for o in (0, 1, 2, 3, 6)] + [('uint16_t', o, 'float(uint(u.h)) / 65535.0') for o in (0, 2, 6)] + [('float16_t', o, 'float(u.h)') for o in (0, 2, 4, 6, 10)] + [('uint', 0, 'float(u.h)')]:
+    for ty, off, e in [('uint8_t', o, 'float(uint(u.h)) / 255.0') for o in (0, 1, 2, 3)] + [('uint16_t', o, 'float(uint(u.h)) / 65535.0') for o in (0, 2)] + [('float16_t', o, 'float(u.h)') for o in (0, 2, 4, 6)] + [('uint', 0, 'float(u.h)')]:
         add('u_%s_%d' % (ty.split('_')[0], off), 'narrow', 'col * (%s)' % e, G3.ubo([(off, ty, 'h')]), UARG, attrs=dict(ty=ty), v=dict(W=off >> 2, B=off & 3))
     for ty in ('uint', 'uint16_t', 'uint8_t'): add('u_flag_%s' % ty.split('_')[0], 'flag', '(uint(u.h) & 1u) != 0u ? col : col.bgra', G3.ubo([(4, ty, 'h')]), UARG, attrs=dict(ty=ty))
     add('u_h4', 'halfvec', 'col * vec4(u.h)', G3.ubo([(16, 'f16vec4', 'h')]), UARG); add('u_h4s', 'halfvec', 'col * vec4(u.h.wzyx)', G3.ubo([(16, 'f16vec4', 'h')]), UARG)
@@ -506,7 +508,7 @@ def frag3():
     for n, e in (('mulu', 'd * u2.k'), ('mulv', 'd * col'), ('addv', 'd + col'), ('over', 'col + d * (1.0 - col.a)'), ('unp', 'vec4(d.rgb / max(d.a, 0.001), d.a)'), ('dot', 'vec4(vec3(dot(d.rgb, u.h.rgb)), d.a)'), ('swz', 'd.bgra * u2.k')):
         add('i_' + n, 'inplace', e, IP + U2 + F1, IA + UARG, pre='  vec4 d = subpassLoad(ip);\n', attrs=dict(form=n))
     # position input, extra constant targets
-    for n, e in (('xy', 'col * fract(gl_FragCoord.x * 0.25)'), ('y', 'col * fract(gl_FragCoord.y * 0.25)'), ('two', 'col * fract((gl_FragCoord.x + gl_FragCoord.y) * 0.25)')): add('fc_' + n, 'coord', e, '', '', attrs=dict(form=n))
+    for n, e in (('xy', 'col * fract(gl_FragCoord.x * 0.25)'), ('two', 'col * fract((gl_FragCoord.x + gl_FragCoord.y) * 0.25)')): add('fc_' + n, 'coord', e, '', '', attrs=dict(form=n))
     O3 = 'layout(location = 0) out vec4 o;\nlayout(location = 1) out vec4 o1;\nlayout(location = 2) out float o2;\n'
     add('mrt_v', 'mrt', 'col', '', IA.replace(' inatt=1 inattk=0', ''), pre='  o1 = vec4(0.25);\n  o2 = 0.5;\n', outd=O3); add('mrt_vk', 'mrt', 'col * u2.k', U2, IA.replace('inatt=1 inattk=0', '') + UARG, pre='  o1 = col;\n  o2 = 0.0;\n', outd=O3)
     # controls: captures of round 1, drawn then, compile only now

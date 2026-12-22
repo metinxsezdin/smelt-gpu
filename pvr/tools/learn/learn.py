@@ -17,7 +17,7 @@ sys.path.insert(0, HERE)
 import gen, fit, norm, records  # noqa: E402  (gen first: see its note on dis)
 P = records.PVRSP
 STATE = os.path.join(P, 'learn', 'state.json')
-PER_JOB = {'c': 24, 't': 24, 'g': 5, 'v': 5, 'p': 20, 'f': 20}     # 30 s per runcap job; learn2: 0.35 s per shader, 4 s per draw
+PER_JOB = {'c': 24, 't': 24, 'g': 5, 'v': 5, 'p': 12, 'f': 12}     # 30 s per runcap job; learn2 file times: 0.4 s per compute shader, 1.3 s per compile-only graphics program (4 of them), 4 s per draw
 
 
 def state():
@@ -148,7 +148,7 @@ def package(d, name, S, frag):
                     else: o.write('%s %s %s tol=255 colour=%s dir=tex/%s\n' % (kind, s['name'], s['args'] if 'args' in s else 'vb=1 vcomp=4 vpush=1 a2=1', '0xc3965a21' if kind in 'gf' else '0xc3965a80', s['name']))
             J.append('%s plain list=lists/%s.txt dir=stub' % (f, f))
     open(d + '/jobs.txt', 'w').write('\n'.join(J) + '\n')
-    sec = 0.35 * (k['c'] + k['t']) + 0.6 * (k['p'] + k['f']) + 4 * (k['v'] + k['g']) + 3 * (len(J) - 1)          # learn2: 245 shaders + 14 draws + 16 jobs in 141 s; graphics dumps are larger
+    sec = 0.35 * (k['c'] + k['t']) + 1.3 * (k['p'] + k['f']) + 4 * (k['v'] + k['g']) + 2 * (len(J) - 1)          # learn2: 241 compute, 4 graphics, 14 draws: 141 s in all
     open(d + '/README.txt', 'w').write(README % dict(name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
     print('estimated run time %d:%02d min' % divmod(round(sec), 60))
 
@@ -163,7 +163,7 @@ Per job: "RESULT LIST ... ok=N bad=0". "NOTE name ..." = that shader did not com
 Run (coordinator only: iOS off, phone lock taken and PHONE-STOP moved aside as in AGENTS.md):
   export ANDROID_SERIAL=172.19.5.82:5555 PVRSP=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17
   (cd %(d)s && shasum -a 256 -c pred.sha256) && python3 pvr/sh/runcap.py %(d)s --phone /data/local/tmp/smelt%(name)s
-Time: about %(sec)s min, from the measured times of learn2.
+Time: about %(sec)s min. Compute from learn2 (240 shaders); 1.3 s per graphics program is from only 4 programs of learn2.
 Afterwards, offline:  python3 pvr/tools/learn/learn.py take %(d)s
 Predictions: pred.txt, frozen by pred.sha256 before any run.
 '''

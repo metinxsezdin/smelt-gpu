@@ -116,7 +116,8 @@ The domain rule of round 1 held. The 11 wrong hypotheses are two readings, corre
 - half x constant and half + constant (packed): the constant sits in slot B (mul) or C (add), the register pair in A; and an f16
   operation uses the half entry of the constant table: 0.5 = index 3 low half, 2 = index 6 low half, 0.25 = index 4 high half.
   Label `K:0.5h`, separate from the f32 entry. Three values seen, too few captures of each: not model.
-- the sign of a packed C operand sets two bits, 52 (as in f32) and 78 (the high lane). Only seen together: 78 is `partial`.
+- a packed subtract puts the subtrahend in slot A, and its sign sets two bits: 47 (as in f32) and 78 (the high lane). Only seen together,
+  3 captures: 78 is `partial`.
 Left as wrong labels, the new captures had made 20 float bits look unknown and register fields "partial" for every form: a wrong label
 poisons the whole pool. After the correction: 533 float groups, 0 unknown bits.
 
@@ -142,12 +143,17 @@ Held out at random (5 folds, 3 seeds): model 1079 right 0 wrong (float), 84/0 (i
 `o = vec4(v.rgb * h, v.a)` is the largest shape blocked by one thing only (9,066 + 977 binds). It needs no new encoding: the program is
 the captured `v * u` (b27: A = channel, B = channel), its four factors come from the constant block, where the command side widens the
 half exactly to f32 and supplies 1.0 for the moved channel. Equal to b27 word for word (test); the no_perspective start word a0001a0c is
-captured (k24, k27) with one uniform for all channels, so start word and groups together are a composition, not a capture.
+captured (k24, k27) with one uniform for all channels, so the emitted no_perspective program is a COMPOSITION, not a capture. Why it is
+kept: perspective against no_perspective changes exactly bits 16 and 20 of the start word and nothing else in every pair of captures with
+otherwise equal programs, in three families: move 2011188c / 2000188c, f32 multiply a0111a0c / a0001a0c, f16 multiply a0111a8c / a0001a8c
+(no counterexample); and the smooth start word is the same with one uniform (k26) and four (b27). `f_p1v_k` in learn3 is its blind test; it is
+listed there as a hypothesis. If it is wrong, the refusal must come back and the census falls to 18.2 %.
 `PixelProgram.block_reg` names the register the block lands in: 7 for the single-sample programs, 0 here.
 
 Census on run1: compiles 18.9 % -> 26.3 %, drawable 18.2 % -> 25.6 % of 135,490 binds (9 -> 11 of 302 states).
 "Drawable" is the census definition (functions compile; formats, blending, output count measured). Not included in it:
 - never run on the GPU as our program;
+- nothing in platform/ calls `select_pixel` for real draws yet;
 - the command side has no DMA yet for a block at sh0 (`fin_frag_job` refuses block_reg 0 by name; b27 and k24 are captured with it).
 
 Refused by name still: another component order in the multiply form, a computed or unaligned offset.
@@ -157,11 +163,11 @@ Next largest: 12,338 (sample, colour 0 read in place, colour matrix), 12,005 (I8
 vertex programs), 1,901 + 741 (sample x colour x half: learn3 has the grid).
 
 ### learn3 (written, NOT run): compile only, nothing submitted
-147 compute and 211 graphics shaders in 18 jobs, about 3:52 min estimated from learn2. Tools: `captri_stop.c` now also builds from captri12x.c
+147 compute and 159 graphics shaders in 21 jobs, about 5 min (the 1.3 s per graphics program is from only 4 programs of learn2). Tools: `captri_stop.c` now also builds from captri12x.c
 (textures: the upload submit is skipped, the program ends at the render submit), `vastop.c` leaves out runs of zero pages (checked
 on old dumps of learn1, learn2, c23vs, cap20 and capios: the readers give the same programs).
 - products: varying colour x one biased sample (rgba, aaaa, rrrr) x uniform (none, float, half), alpha same / multiplied / 1; the vec4 uniform form;
-- samplers and coordinates (13 forms), filter, 2 and 3 textures, fwidth and derivatives, maths, compare/select, 8/16-bit and half uniforms at
+- samplers and coordinates (12 forms), filter, 2 and 3 textures, fwidth and derivatives, maths, compare/select, 8/16-bit and half uniforms at
   several offsets, half vectors and matrices, colour 0 read in place, position input, extra targets;
 - 20 vertex programs (matrix next to one or two scaled coordinates and a colour); the fragment reads every output;
 - compute: the held-out rows, half constants (24 values), half subtract.
