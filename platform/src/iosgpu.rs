@@ -648,7 +648,7 @@ mod gpu {
             eprintln!("smelt-hybrid: ios-exec: skip_blocks={skip_blocks} blocks={} {:?}", blocks.len(), blocks_info);
             // Preserve pm4's BG (clear) and EOT (store) PDS/USC programs by copying them from self.base.snap
             // to free offsets so vcown::place's draw programs at 0xda0001d680..d800 / 0xe000249280 don't clobber them.
-            if self.placed.is_some() {
+            if self.placed.is_some() && std::env::var("SMELT_KICK_RELOC_BG").map(|v| v == "1").unwrap_or(false) {
                 let mut copied = 0usize;
                 let copy_block = |dst_snap: &mut Snapshot, src_snap: &Snapshot, src_va: u64, dst_va: u64, nwords: usize| -> bool {
                     let Some((si, sat)) = src_snap.find(src_va, nwords) else { return false };
@@ -664,18 +664,22 @@ mod gpu {
                 const NEW_U_BG: u64 = 0xe0_0024_9e80;
                 const NEW_U_PRBG: u64 = 0xe0_0024_9f00;
                 let pds_base = 0xda_0000_0000u64;
-                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d680, pds_base + NEW_P_BG_DESC as u64, 16) as usize;
-                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d700, pds_base + NEW_P_BG_CODE as u64, 16) as usize;
-                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d780, pds_base + NEW_P_EOT_DESC as u64, 16) as usize;
-                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d800, pds_base + NEW_P_EOT_CODE as u64, 16) as usize;
-                copied += copy_block(&mut snap, &self.base.snap, 0xe0_0024_9280, NEW_U_BG, 32) as usize;
-                copied += copy_block(&mut snap, &self.base.snap, 0xe0_0024_9300, NEW_U_PRBG, 32) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d680, pds_base + NEW_P_BG_DESC as u64, 32) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d700, pds_base + NEW_P_BG_CODE as u64, 32) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d780, pds_base + NEW_P_EOT_DESC as u64, 32) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d800, pds_base + NEW_P_EOT_CODE as u64, 32) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, 0xe0_0024_9280, NEW_U_BG, 64) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, 0xe0_0024_9300, NEW_U_PRBG, 64) as usize;
                 if copied == 6 {
-                    if let Some((i, at)) = snap.find(pds_base + NEW_P_BG_DESC as u64, 1) {
+                    if let Some((i, at)) = snap.find(pds_base + NEW_P_BG_DESC as u64, 4) {
+                        let old = snap.bufs[i].words[at..at + 4].to_vec();
                         snap.bufs[i].words[at] = ((NEW_U_BG & 0x0fff_ffff) >> 2) as u32;
+                        eprintln!("smelt-hybrid: pm4 BG_DESC old={old:08x?} new0={:#x}", snap.bufs[i].words[at]);
                     }
-                    if let Some((i, at)) = snap.find(pds_base + NEW_P_EOT_DESC as u64, 1) {
+                    if let Some((i, at)) = snap.find(pds_base + NEW_P_EOT_DESC as u64, 4) {
+                        let old = snap.bufs[i].words[at..at + 4].to_vec();
                         snap.bufs[i].words[at] = ((NEW_U_PRBG & 0x0fff_ffff) >> 2) as u32;
+                        eprintln!("smelt-hybrid: pm4 EOT_DESC old={old:08x?} new0={:#x}", snap.bufs[i].words[at]);
                     }
                     if let Some(d3) = snap.parts.get_mut("3D") {
                         if d3.len() > 0x1e4 / 4 {
@@ -690,7 +694,60 @@ mod gpu {
                     eprintln!("smelt-hybrid: pm4 BG/EOT relocate incomplete ({copied}/6)");
                 }
             }
-            let k = self.kicker.kick(&snap, &textures)?;
+            if let Ok(restore) = std::env::var("SMELT_KICK_RESTORE_BUFS") {
+                for tok in restore.split(',').filter(|s| !s.is_empty()) {
+                    if tok == "TA" || tok == "3D" {
+                        let key: &'static str = if tok == "TA" { "TA" } else { "3D" };
+                        if let Some(bw) = self.base.snap.parts.get(key) {
+                            snap.parts.insert(key, bw.clone());
+                            eprintln!("smelt-hybrid: restore-part {key} ({}w)", bw.len());
+                        }
+                    } else if let Ok(va_prefix) = u64::from_str_radix(tok.trim_start_matches("0x"), 16) {
+                        let mut n = 0usize;
+                        for b in &self.base.snap.bufs {
+                            if b.va == va_prefix {
+                                if let Some(d) = snap.bufs.iter_mut().find(|x| x.va == b.va) {
+                                    d.words = b.words.clone();
+                                    n += 1;
+                                }
+                            }
+                        }
+                        eprintln!("smelt-hybrid: restore-buf {va_prefix:#x} ({n})");
+                    }
+                }
+            }
+            if std::env::var("SMELT_KICK_SNAP_DIFF").map(|v| v == "1").unwrap_or(false) {
+                let mut diff_vas = Vec::new();
+                for b in &self.base.snap.bufs {
+                    if let Some(d) = snap.bufs.iter().find(|x| x.va == b.va) {
+                        if d.words != b.words {
+                            let dw = d.words.iter().zip(b.words.iter()).filter(|(x, y)| x != y).count();
+                            diff_vas.push(format!("{:#x}({dw}w/{}->{})", b.va, b.words.len(), d.words.len()));
+                        }
+                    } else {
+                        diff_vas.push(format!("{:#x}(MISSING)", b.va));
+                    }
+                }
+                let ta_diff = snap.parts.get("TA") != self.base.snap.parts.get("TA");
+                let d3_diff = snap.parts.get("3D") != self.base.snap.parts.get("3D");
+                eprintln!("smelt-hybrid: snap-diff: ta_diff={ta_diff} d3_diff={d3_diff} bufs={}", diff_vas.join(", "));
+                if let (Some(sw), Some(bw)) = (snap.parts.get("3D"), self.base.snap.parts.get("3D")) {
+                    let mut d3d = Vec::new();
+                    for (idx, (x, y)) in sw.iter().zip(bw.iter()).enumerate() {
+                        if x != y {
+                            d3d.push(format!("+{:#x}:{y:#x}->{x:#x}", idx * 4));
+                        }
+                    }
+                    eprintln!("smelt-hybrid: snap-diff-3D: {}", d3d.join(" "));
+                }
+            }
+            let use_base = std::env::var("SMELT_KICK_USE_BASE_SNAP").map(|v| v == "1").unwrap_or(false);
+            let k = if use_base {
+                eprintln!("smelt-hybrid: ios-exec: USE_BASE_SNAP=1 (bypassing vcown::place_many)");
+                self.kicker.kick(&self.base.snap, &[])?
+            } else {
+                self.kicker.kick(&snap, &textures)?
+            };
             self.ran = true;
             Ok(k)
         }
