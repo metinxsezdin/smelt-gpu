@@ -20,17 +20,17 @@ use smelt_cmd::draws::Rect;
 use smelt_cmd::multi::{self, Index, Place, Src, Topology, Viewport};
 use smelt_cmd::passes::{self, IosLoad, LoadOp};
 use smelt_cmd::snap::{Buf, Snapshot};
-use smelt_cmd::{mtlstate, texstate, vfetch};
+use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
 
 use crate::iosgpu::{assemble_on, IosBase};
 use crate::manydraws::{self, Arena, Compiled, Programs};
+use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS};
 use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 
 /// The target every pass is drawn into.
 pub const TARGET: (u32, u32) = (780, 1740);
-/// Metal's formats of colour attachment 0.
-pub const RGBA8: u64 = 70;
+/// `MTLPixelFormatBGRA8Unorm`: colour attachment 0 of every UI pass in the recording, and the only target the kicker's words are for.
 pub const BGRA8: u64 = 80;
 
 const GEN: u64 = 0x80_0000_0000;
@@ -58,7 +58,7 @@ const FLAGS: u64 = 0x333;
 /// The most bytes in one buffer (`render` takes no larger one).
 const PART: u64 = 0x10_0000;
 /// The most bytes a pass may read.
-const DATA_MOST: u64 = 0x600_0000;
+pub const DATA_MOST: u64 = 0x600_0000;
 
 /// A pipeline as a session keeps it.
 #[derive(Clone, Debug)]
@@ -164,7 +164,8 @@ impl Reload {
     pub fn read(dir: &std::path::Path) -> Option<Reload> {
         let b = std::fs::read(dir.join("reload3.bin")).ok()?;
         let w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        (b.len() == 76).then(|| Reload(w.try_into().unwrap()))
+        // One program, whole: its end word is the last.
+        (b.len() == 76 && w.iter().position(|&x| x == 0x8000_031c) == Some(18)).then(|| Reload(w.try_into().unwrap()))
     }
 }
 
@@ -193,6 +194,8 @@ pub struct Job {
     pub built: multi::Built,
     /// The buffers that are not pm4's: (address, bytes).
     pub ours: Vec<(u64, u64)>,
+    /// The pass's own words as they must stay: background data, its fixed programs, the clear values.
+    pub fixed: Vec<(u64, Vec<u32>)>,
     /// Each of `Ui::buffers`' and `Ui::textures`' address.
     pub buffers: Vec<u64>,
     pub textures: Vec<u64>,
@@ -274,7 +277,7 @@ pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) ->
     if ui.width == 0 || ui.height == 0 || ui.width > TARGET.0 || ui.height > TARGET.1 {
         return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, TARGET.0, TARGET.1));
     }
-    if ui.format != RGBA8 && ui.format != BGRA8 {
+    if ui.format != BGRA8 {
         return Err(format!("refused: ui-target-format: MTLPixelFormat {}", ui.format));
     }
     if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
@@ -314,6 +317,13 @@ pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) ->
             unique.len() - 1
         })
     }).collect();
+
+    // The limits of the other iOS passes (no repeated full-screen count there either).
+    let triangles: u64 = ui.draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum();
+    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles, TARGET.0 as u64, TARGET.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
+    if ui.draws.is_empty() {
+        return Err("refused: ui-empty: no draw".into());
+    }
 
     let mut draws = Vec::new();
     let mut zero_pages: Vec<u64> = Vec::new();
@@ -431,13 +441,13 @@ pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) ->
     for (va, w) in manydraws::writes(&built) {
         put(&mut snap, va, &w, "stream, constants or PDS data")?;
     }
-    pass_words(base, &mut snap, &built, ui, reload)?;
-    Ok(Job { snap, pass, built, ours: spans, buffers, textures })
+    let fixed = pass_words(base, &mut snap, &built, ui, reload)?;
+    Ok(Job { snap, pass, built, fixed, ours: spans, buffers, textures })
 }
 
 /// The pass's own words: the state record, the background's sources, clear or load, and the fixed programs (`vcown::place` step 5 for one
 /// draw; its step 6 must not run here, see `manydraws::state_record`).
-fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui, reload: Option<&Reload>) -> Result<(), String> {
+fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui, reload: Option<&Reload>) -> Result<Vec<(u64, Vec<u32>)>, String> {
     let part = |p: &str, off: usize| base.snap.parts.get(p).and_then(|v| v.get(off / 4)).copied().ok_or_else(|| format!("refused: ui-base: no {p} +{off:#x}"));
     let rec = (part("TA", 0x18)? as u64 | (part("TA", 0x1c)? as u64) << 32) & MASK40;
     let [w0, w2] = manydraws::state_record(built);
@@ -473,7 +483,8 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         passes::ios_pass_atts(TARGET.0, TARGET.1, true, None, &atts, &[], &places, &inputs, None).map_err(e)?
     };
     *snap = assemble_on(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?.0;
-    Ok(())
+    // The end-of-tile program names the target, which `ReplayKicker::finish` writes; `check` reads that one itself.
+    Ok(blocks.into_iter().filter(|b| b.va != smelt_cmd::fixed::U_EOR).map(|b| (b.va, b.words)).collect())
 }
 
 /// The loaded target's image state, and the word that names it.
@@ -524,9 +535,10 @@ impl Mapped {
 /// A wrong address can hang the GPU, so any doubt is an error.
 ///
 /// `hidden`: the GPU-only buffers (`pvrexec::tri_hidden`), where `render` leaves out a buffer of the job that lies over one, without a word;
-/// `target`: the colour target's bytes. Not looked at: addresses inside USC code (not decoded; the vendor's programs take theirs from the
+/// `desc`: what the job is submitted with; the TA command is made from it (`build::ta`). Not looked at: addresses inside USC code (not decoded; the vendor's programs take theirs from the
 /// registers the DMAs fill), and pm4's own commands and programs, which are as they ran.
-pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, target: (u64, u64), hidden: &[(u64, u64)]) -> Result<Checked, String> {
+pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, desc: &Desc, hidden: &[(u64, u64)]) -> Result<Checked, String> {
+    let target = (desc.layout.image, desc.layout.image_size);
     let no = |e: String| format!("refused: ui-check: {e}");
     let len = |b: &Buf| 4 * b.words.len() as u64;
     for &(a, n) in &job.ours {
@@ -571,8 +583,31 @@ pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, ta
     };
     let part = |p: &str, off: usize| s.parts.get(p).and_then(|v| v.get(off / 4)).copied().ok_or_else(|| no(format!("no {p} +{off:#x}")));
 
-    // The TA command's record: the term block's first {stream / 8, length / 8} and the word before the count.
-    let rec = (part("TA", 0x18)? as u64 | (part("TA", 0x1c)? as u64) << 32) & MASK40;
+    // The pass's own words, and those of the target: its end-of-tile program and its image states.
+    for (va, w) in &job.fixed {
+        if rd(*va, w.len()).as_ref() != Some(w) {
+            return Err(no(format!("the pass's words at {va:#x} are not as laid out")));
+        }
+    }
+    if rd(smelt_cmd::fixed::U_EOR, 2).as_deref() != Some(&smelt_cmd::size::usc_addr_words(target.0)[..]) {
+        return Err(no("the end-of-tile program does not name the target".into()));
+    }
+    let state = &smelt_cmd::build::target_state(desc).words[..8];
+    // An image state is named by its address in the heap of texture states >> 4; bit 26 and bit 2 (a pass that loads) are flags.
+    let names_target = |word: u32, what: &str| -> Result<(), String> {
+        let a = 0xf0_4000_0000 + (((word & 0xff_ffff) as u64 & !4) << 4);
+        if word >> 24 != 4 || rd(a, 8).as_deref() != Some(state) {
+            return Err(no(format!("{what} {word:08x} does not name the target's state")));
+        }
+        Ok(())
+    };
+
+    // The TA command as it is submitted, and its record: the term block's first {stream / 8, length / 8} and the word before the count.
+    let ta = smelt_cmd::build::ta(desc, 0).words;
+    let rec = (ta[0x18 / 4] as u64 | (ta[0x1c / 4] as u64) << 32) & MASK40;
+    if [ta[0x18 / 4], ta[0x1c / 4] & 0xff] != [part("TA", 0x18)?, part("TA", 0x1c)? & 0xff] {
+        return Err(no(format!("the TA command names the record {rec:#x}, the job's is another")));
+    }
     let r = rd(rec, 4).ok_or_else(|| no(format!("the TA record {rec:#x} is not mapped")))?;
     let was = base.snap.find(rec, 4).map(|(i, k)| &base.snap.bufs[i].words[k..k + 4]).ok_or_else(|| no("pm4 has no TA record".into()))?;
     if [r[1], r[3]] != [was[1], was[3]] {
@@ -617,6 +652,11 @@ pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, ta
         if back.pass.pipes.get(back.pass.draws[k].pipe).map(still) != job.pass.pipes.get(d.pipe).map(still) {
             return Err(no(format!("draw {k} reads back with another pipeline")));
         }
+    }
+    // The bytes of indices the GPU may read ahead.
+    for b in job.built.blocks.iter().filter(|b| b.part == multi::Part::IndexRecord) {
+        let w = rd(b.va, 3).ok_or_else(|| no("an index record".into()))?;
+        follow(w[0] as u64 | (w[1] as u64) << 32, w[2] as u64, &|| format!("draw {}: index bytes", b.draw))?;
     }
     // The one pointer `read` does not follow: a draw's tail.
     for b in job.built.blocks.iter().filter(|b| b.part == multi::Part::StreamDraw) {
@@ -767,18 +807,23 @@ pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, ta
         }
         follow(w[0] as u64 | (w[1] as u64) << 32, 4 * words, &|| "the background's words".into())?;
     }
+    let at = |i: usize| rd(x[i] as u64 | (x[i + 1] as u64) << 32, 1).unwrap()[0];
+    names_target(at(4), "the second word")?;
+    if ui.load {
+        names_target(at(0), "the loaded target's word")?;
+    }
     Ok(out)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pushbind::Binding;
     use crate::vcown;
     use std::path::PathBuf;
 
     /// Every recorded grab (shadow101 to shadow104), by name.
-    fn grabs() -> Vec<(String, Snapshot)> {
+    pub(crate) fn grabs() -> Vec<(String, Snapshot)> {
         let Ok(p) = std::env::var("PVRSP") else { return vec![] };
         let mut v: Vec<PathBuf> = Vec::new();
         for s in ["shadow101", "shadow102", "shadow103", "shadow104"] {
@@ -790,7 +835,7 @@ mod tests {
             Snapshot::load_tri(d).unwrap())).collect()
     }
 
-    fn base() -> Option<(PathBuf, IosBase)> {
+    pub(crate) fn base() -> Option<(PathBuf, IosBase)> {
         let d = PathBuf::from(std::env::var("PVRSP").ok()?).join("ios3pm/pm4");
         let mut b = IosBase::load_pm4(&d).ok()?;
         b.size = TARGET;
@@ -798,7 +843,7 @@ mod tests {
     }
 
     /// A target region, leaked.
-    fn region() -> crate::pvrexec::HostRegion {
+    pub(crate) fn region() -> crate::pvrexec::HostRegion {
         let len = 0x52_e000usize;
         let p = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(len, 0x4000).unwrap()) };
         // SAFETY: leaked, so mapped for good, and used by nothing else.
@@ -1090,7 +1135,7 @@ mod tests {
                     };
                     let (desc, finished) = kicker.finish(&job.snap, false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
                     let hidden = crate::pvrexec::reserved(&desc);
-                    let c = check(&base, &finished, &job, &ui, &pipes, (desc.layout.image, desc.layout.image_size), &hidden).unwrap_or_else(|e| panic!("{name} {:#x}: {e}", b.va + 4 * o as u64));
+                    let c = check(&base, &finished, &job, &ui, &pipes, &desc, &hidden).unwrap_or_else(|e| panic!("{name} {:#x}: {e}", b.va + 4 * o as u64));
                     compare(&rec, &r.pass, &taken, &finished, &ui, &mut n);
                     n.passes += 1;
                     n.whole += (taken.len() == r.pass.draws.len()) as usize;
@@ -1147,7 +1192,7 @@ mod tests {
     fn no_wrong_address_passes_the_check() {
         let Some((base, pipes, ui, mut job, desc, s)) = small(false) else { return println!("SKIP: no recorded grabs") };
         let hidden = crate::pvrexec::reserved(&desc);
-        let run = |s: &Snapshot, job: &Job| check(&base, s, job, &ui, &pipes, (desc.layout.image, desc.layout.image_size), &hidden);
+        let run = |s: &Snapshot, job: &Job| check(&base, s, job, &ui, &pipes, &desc, &hidden);
         println!("UI {:?}", run(&s, &job).unwrap());
         let mut let_through: BTreeMap<(String, usize), usize> = BTreeMap::new();
         let mut tried = 0;
@@ -1189,8 +1234,10 @@ mod tests {
         println!("UI {tried} changes tried; let through:");
         for (k, n) in &let_through { println!("UI   {k:?} {n}") }
         // Constants, sizes, tiles, clear values and the background's DMA controls: none names memory.
-        const NO_ADDRESS: [(&str, &[usize]); 8] = [("Background", &[2, 3, 6, 7, 9]), ("IndexRecord", &[2]), ("State", &[3, 6, 7, 14, 17, 18, 20, 21, 22]),
-            ("StreamHead", &[5]), ("StreamState", &[4, 8]), ("StreamVertex", &[5]), ("Term", &[1, 2, 12, 13, 14, 15, 16]), ("Record", &[])];
+        // Background: a gap, and past its nine words. State of a first draw: item 2 (stencil), 10 (tiles), 16, 19, 20, 22 and 23, constants of
+        // `multi::build`. Streams: zeros, and the marks of a list's last rectangle. Term: the target's tiles, a zero.
+        const NO_ADDRESS: [(&str, &[usize]); 6] = [("Background", &[3, 9]), ("State", &[3, 6, 7, 14, 17, 18, 20, 21, 22]), ("StreamHead", &[5]),
+            ("StreamState", &[4, 8]), ("StreamVertex", &[5]), ("Term", &[1, 2])];
         assert!(let_through.keys().all(|(p, i)| NO_ADDRESS.iter().any(|(q, w)| p == q && w.contains(i))), "an address the check does not follow");
     }
 
@@ -1201,7 +1248,7 @@ mod tests {
         let out = PathBuf::from(std::env::var("PVRSP").unwrap_or_default()).join("capshare1/out");
         let Ok(cap) = Snapshot::load_capture(&out, "p3_ld_780x1740") else { return println!("SKIP: no capshare1") };
         let Some((base, pipes, ui, job, desc, s)) = small(true) else { return println!("SKIP: no recorded grabs") };
-        check(&base, &s, &job, &ui, &pipes, (desc.layout.image, desc.layout.image_size), &crate::pvrexec::reserved(&desc)).unwrap();
+        check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
         let (ours, theirs) = (&s.parts["3D"], &cap.parts["3D"]);
         let differ: Vec<usize> = (0..ours.len()).filter(|&i| ours[i] != theirs[i]).map(|i| 4 * i).collect();
         let bg = |s: &Snapshot| {

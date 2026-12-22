@@ -29,6 +29,8 @@ pub mod guest_tex;
 pub mod pushbind;
 #[cfg(feature = "hybrid")]
 pub mod uipass;
+#[cfg(feature = "ui")]
+pub mod uilive;
 pub mod iosgpu;
 pub mod manydraws;
 pub mod vcown;

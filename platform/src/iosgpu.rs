@@ -378,12 +378,23 @@ mod gpu {
             if self.view != (self.desc.target.width, self.desc.target.height) || self.view != crate::uipass::TARGET || self.screen.is_some() {
                 return Err(Step::Refuse(format!("ui-target: the kicker draws {:?}", self.view)));
             }
+            // The switches of the single draw's experiments leave out words this job needs.
+            for (k, v) in [("SMELT_KICK_SR", "0"), ("SMELT_KICK_SKIP_D3_PATCH", "1"), ("SMELT_KICK_SKIP_TS_PATCH", "1"), ("SMELT_KICK_GREEN", "1"), ("SMELT_KICK_PM4_32", "1")] {
+                if std::env::var(k).is_ok_and(|x| x == v) {
+                    return Err(Step::Refuse(format!("ui-switch: {k}={v} is set")));
+                }
+            }
             let (desc, s) = self.patch_for(snap, false);
             let mut s = s.ok_or_else(|| Step::Refuse("ui-target: nothing to patch".into()))?;
             if load {
                 crate::uipass::load_state(&mut s, &smelt_cmd::build::target_state(&desc).words).map_err(Step::Refuse)?;
             }
             Ok((desc, s))
+        }
+
+        /// The target's first `n` bytes, after a kick.
+        pub fn picture(&self, n: usize) -> Result<Vec<u8>, String> {
+            self.exec.target_bytes(n).map_err(|e| format!("{e:?}"))
         }
 
         /// Submits a finished job ([`finish`](Self::finish), checked by `uipass::check`). `before`: the target's earlier rows (`row` bytes each)
