@@ -1,8 +1,8 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `66a6281`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `11b7aae`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-22 — `main` at `66a6281`)
+## 1a. Latest State (2026-12-22 — `main` at `11b7aae`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
@@ -45,6 +45,13 @@ Read this first. It assumes no knowledge of earlier conversations.
   5. `0x8001d85118(1w:draw ISPA (bit 25 blend))`
   - Next: bisect `assemble_on` blocks vs `vcown::place_many` via `SMELT_KICK_SKIP_BLOCKS=1`.
 - **`shadow88` (`66a6281`, `SMELT_KICK_SKIP_BLOCKS=1`):** Even with all 5 `assemble_on` blocks skipped, `displayPresent` returned `nonzero_bytes=0` (`ta_us=1795 d3_us=1961`). This **proves `vcown::place_many` is the sole remaining layer** separating `shadow86` (`2304 bytes`, `0xff400000`) from `displayPresent`! Also noted `passes.rs:648` `pass_spm` hardcodes `0x80_0036_f000 + 0x52e000 = 0x80_0089_d000` (overlaps `RELOCATED_TARGET_VA = 0x80_0080_0000`) — fix that when re-enabling `assemble_on`.
+- **SMOKING GUN `shadow89` (`11b7aae`):** Logged `vcown::place_many` ops (`177 ops`) and found the exact root cause: **`vcown::place` overwrites `pm4`'s fixed `BG` (clear) and `EOT` (store!) programs with `displayPresent`'s draw programs!**
+  - `0xda_0001_d680` = `pm4` `P_BG_DESC` (overwritten by `VDM w20-26 vertex PDS code`)
+  - `0xda_0001_d700` = `pm4` `P_BG_CODE` (overwritten by `VDM w0-6 shared PDS code`)
+  - `0xda_0001_d780` = `pm4` `P_EOT_DESC` (overwritten by `0xed entry word 0 (per-pixel)`)
+  - `0xda_0001_d800` = `pm4` `P_EOT_CODE` (overwritten by `0xed entry word 3 (DOUTI block)`)
+  - `0xe0_0024_9280` = `pm4` `U_BG` (overwritten by `vertex DOUT U -> USC`)
+  - **Next fix:** Relocate `pm4`'s `BG`/`EOT` (`P_BG_*`, `P_EOT_*`, `U_BG`, `U_PRBG`) to free PDS/USC offsets and update `3D +0x1c8/+0x1cc/+0x1e0/+0x1e4` (or keep `vcown::place` from overwriting them) → first live `displayPresent` pixels!
 
 **Progress `shadow66`–`shadow71` (`0cdc316`):**
 - **`shadow66` (`a8c77be`):** Moved `RELOCATED_TARGET_VA` from `0x80_0200_0000` (bit 25 = 1) to `0x80_0080_0000` (bit 25 = 0, proven `usc_addr_words` range); kept `base_hi >= 0x80_0300_0000`. Also cleaned `guest_tex.rs` `unused_unsafe` and added `stb` VA to `vcown.rs` error. Clean run (`ta_us=1980 d3_us=3731`), still `nonzero_bytes=0`.
