@@ -1058,6 +1058,8 @@ impl Worker {
         if let Some(turn) = t.record.turn.clone() {
             return self.in_turn(t, &turn);
         }
+        // Where gpu-host has its frame threads, as our screen threads; to see what the core is worth.
+        if std::env::var("SMELT_UI_CPU").is_ok_and(|v| v == "1") { crate::cpu::place_this_thread("smelt-ui") }
         uisession::begin();
         let buffers = t.buffers.clone()?;
         let until = Instant::now() + COPY_FOR;
@@ -1095,7 +1097,7 @@ impl Worker {
         }
         let laid = crate::uiown::laid(&pass);
         lap("samplers");
-        uisession::say_faults("faults-copies");
+        uisession::mark();
         let size = uipass::target_for(p.width, p.height);
         let format = uipass::target_format(p.format).ok_or_else(|| No(format!("ui-target-format:{}", p.format), "no such target".into()))?;
         let mut kicker = self.kicker.on(size, format);
@@ -1116,7 +1118,7 @@ impl Worker {
             lap("check");
             (desc, finished, checked)
         };
-        uisession::say_faults("faults-checked");
+        uisession::mark_end();
         self.dump("last", t, Some(&finished), &[]);
         lap("dump");
 
@@ -1205,7 +1207,7 @@ impl Worker {
             self.bad_dumps += 1;
             self.dump(&format!("bad-{}", self.bad_dumps), t, Some(&finished), &pictures);
         }
-        if d.pixels == 0 && uisession::bursts() > 0 {
+        if d.pixels == 0 && uisession::bursts() > 0 && ui.state().shapes.get(&p.shape) == Some(&1) {
             let all = kicker.picture(stride * p.height as usize).map_err(|e| No("ui-burst".into(), e))?;
             let rows = laid.as_deref().or(before.as_deref()).map(|b| (b, row, stride));
             match uisession::burst(uisession::bursts(), &self.base, &kicker, &self.pipes, &pass, self.reload.as_ref(), crate::iosgpu::UNWRITTEN, rows, &all) {

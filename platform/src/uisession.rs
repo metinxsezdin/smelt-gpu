@@ -30,37 +30,47 @@ struct Laps {
     steps: Vec<(&'static str, Duration)>,
     /// What else the line says.
     said: Vec<(&'static str, u64)>,
-    /// This thread's page faults when the job began.
-    faults: u64,
+    /// [`used`] at [`mark`].
+    mark: (u64, u64, u64),
 }
 
-/// Pages this thread touched for the first time so far (minor faults). 0 where the system does not count them for a thread.
-fn faults() -> u64 {
+/// What this thread used so far: pages touched for the first time (minor faults), and microseconds on a CPU; and the CPU it is on. Zeros where the system does not
+/// say it of a thread.
+fn used() -> (u64, u64, u64) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         unsafe extern "C" {
             fn getrusage(who: i32, usage: *mut i64) -> i32;
+            fn clock_gettime(clock: i32, t: *mut i64) -> i32;
+            fn sched_getcpu() -> i32;
         }
-        // struct rusage on 64-bit Linux: two timevals, then 14 longs, of which ru_minflt is the fifth. RUSAGE_THREAD is 1.
-        let mut u = [0i64; 18];
-        // SAFETY: room for the whole struct.
-        if unsafe { getrusage(1, u.as_mut_ptr()) } == 0 {
-            return u[8] as u64;
-        }
+        // struct rusage on 64-bit Linux: two timevals, then 14 longs, of which ru_minflt is the fifth. RUSAGE_THREAD is 1, CLOCK_THREAD_CPUTIME_ID 3.
+        let (mut u, mut t) = ([0i64; 18], [0i64; 2]);
+        // SAFETY: room for each whole struct.
+        let cpu = unsafe { (getrusage(1, u.as_mut_ptr()), clock_gettime(3, t.as_mut_ptr()), sched_getcpu()).2 };
+        return (u[8] as u64, t[0] as u64 * 1_000_000 + t[1] as u64 / 1000, cpu.max(0) as u64);
     }
-    0
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    (0, 0, 0)
 }
 
-/// The faults since the job began, under `name`.
-pub fn say_faults(name: &'static str) {
-    let n = LAPS.with_borrow(|l| l.as_ref().map(|l| l.faults));
-    if let Some(n) = n { say(name, faults() - n) }
+/// From here to [`mark_end`] the thread's own use is counted: wall time far above `cpu-us` is time off the CPU; many faults, fresh memory; neither, a slow core.
+pub fn mark() {
+    LAPS.with_borrow_mut(|l| if let Some(l) = l { l.mark = used() });
+}
+
+pub fn mark_end() {
+    let Some(m) = LAPS.with_borrow(|l| l.as_ref().map(|l| l.mark)) else { return };
+    let u = used();
+    say("faults", u.0 - m.0);
+    say("cpu-us", u.1 - m.1);
+    say("core", u.2);
 }
 
 /// A job starts on this thread; what an earlier one left unsaid is dropped.
 pub fn begin() {
     let now = Instant::now();
-    LAPS.set(Some(Laps { start: now, last: now, steps: Vec::with_capacity(32), said: Vec::new(), faults: faults() }));
+    LAPS.set(Some(Laps { start: now, last: now, steps: Vec::with_capacity(32), said: Vec::new(), mark: (0, 0, 0) }));
 }
 
 /// The step `name` ends here: it took the time since the one before it.
@@ -146,6 +156,8 @@ const HELD_MOST: u64 = 0x800_0000;
 const LEARN: u32 = 3;
 /// The pages the GPU writes in every job with the tail pointer array at its old place (shadow118 and all screen sessions after it).
 const OLD_TAIL_PAGES: [u64; 3] = [0x80_0002_0000, 0x80_0002_1000, 0x80_0002_2000];
+/// The buffer the fragment context's data names (`build::ctx_frag`). The GPU wrote 136 words of its first page once in 110 jobs (sess2): probably a context switch.
+const CONTEXT_PAGES: [u64; 2] = [0x80_0012_0000, 0x80_0012_1000];
 
 /// Addresses the GPU runs programs from: USC and PDS code, and the 0xed entries that name them. The PDS buffer at 0xda00020000 is data.
 fn code(va: u64) -> bool {
@@ -315,13 +327,16 @@ impl Session {
             if let Some(i) = self.slots.iter().position(|s| matches!(s.state, State::Free) && fits(s)) {
                 break Some(i);
             }
+            for s in self.slots.iter().filter(|s| matches!(s.state, State::Free)) {
+                eprintln!("smelt-hybrid: ui session: slot {} does not take the job: {}", s.number, s.changes(j.snap).unwrap_or_else(|| "another target, or too much memory".into()));
+            }
             if self.slots.len() < self.settings.slots {
                 break None;
             }
             // No slot is right: the one unused for longest makes room, or the oldest job's when it is done and its picture was taken.
             if let Some(i) = (0..self.slots.len()).filter(|&i| matches!(self.slots[i].state, State::Free)).min_by_key(|&i| self.slots[i].used) {
                 let s = self.slots.swap_remove(i);
-                eprintln!("smelt-hybrid: ui session: a slot of {} jobs makes room", s.jobs);
+                eprintln!("smelt-hybrid: ui session: slot {} of {} jobs makes room", s.number, s.jobs);
                 if let Err(e) = s.close() {
                     return self.end(kmd(e));
                 }
@@ -430,7 +445,7 @@ impl Slot {
         let extra = (settings.tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
         let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, tails,
-            dirty: if tails.is_none() { OLD_TAIL_PAGES.into() } else { BTreeSet::new() }, next: 0, jobs: 0, used: 0, state: State::Free };
+            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let r = s.hold(rest).and_then(|()| s.hold(&snap.bufs)).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
             if rest.iter().chain(&snap.bufs).any(is_ts) {
@@ -465,6 +480,15 @@ impl Slot {
         (held + snap.bufs.iter().map(new).sum::<usize>()) as u64 <= HELD_MOST && snap.bufs.iter().filter(|b| code(b.va)).all(|b| self.parts(b.va, 4 * b.words.len() as u64).all(|(a, at, va, n)| {
             let (old, new) = (&self.held[&a].words[at..at + n], &b.words[((va - b.va) / 4) as usize..][..n]);
             old == new || old.iter().zip(new).all(|(&o, &n)| o == n || o == 0 && self.settings.append)
+        }))
+    }
+
+    /// The first program the job has where this slot has another, or none, for the log.
+    fn changes(&self, snap: &Snapshot) -> Option<String> {
+        snap.bufs.iter().filter(|b| code(b.va)).find_map(|b| self.parts(b.va, 4 * b.words.len() as u64).find_map(|(a, at, va, n)| {
+            let (old, new) = (&self.held[&a].words[at..at + n], &b.words[((va - b.va) / 4) as usize..][..n]);
+            let i = old.iter().zip(new).position(|(&o, &n)| o != n && (o != 0 || !self.settings.append))?;
+            Some(format!("{} program at {:#x}", if old[i] == 0 { "a new" } else { "another" }, va + 4 * i as u64))
         }))
     }
 
@@ -789,7 +813,7 @@ mod maker {
         })
     }
 
-    /// `SMELT_UI_BURST=n` (at most 64): how often a pass that came out equal is drawn again, twice over ([`burst`]). Only with `SMELT_UI_SLIM=1`.
+    /// `SMELT_UI_BURST=n` (at most 64): how often the first pass of each shape is drawn again if it came out equal, twice over ([`burst`]). These submits come on top of `SMELT_UI_MAX`. Only with `SMELT_UI_SLIM=1`.
     pub fn bursts() -> usize {
         static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         if slim() { *N.get_or_init(|| std::env::var("SMELT_UI_BURST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(64)) } else { 0 }
@@ -829,7 +853,9 @@ mod maker {
         };
         let (_, _, _, wrong) = round(true)?;
         let (all, making, waiting, _) = round(false)?;
-        Ok(format!("burst: {n} times, {deep} at once: {}; then {n} unchecked: {all} us each ({} a second), of it making {making}, waiting for the GPU {waiting}",
+        static MORE: AtomicU64 = AtomicU64::new(0);
+        let more = MORE.fetch_add(2 * n as u64, Relaxed) + 2 * n as u64;
+        Ok(format!("burst: {n} times, {deep} at once: {}; then {n} unchecked: {all} us each ({} a second), of it making {making}, waiting for the GPU {waiting}; {more} submits by bursts so far, not counted in SMELT_UI_MAX",
             if wrong == 0 { "ALL EQUAL".to_string() } else { format!("{wrong} DIFFERENT") }, 1_000_000 / all.max(1)))
     }
 
@@ -1400,7 +1426,7 @@ mod tests {
                 s.wait(t).unwrap();
                 s.release(t);
             }
-            assert_eq!(s.slots[0].dirty, if tails { BTreeSet::new() } else { OLD_TAIL_PAGES.into() });
+            assert_eq!(s.slots[0].dirty.len(), if tails { 2 } else { 5 });
             let mut w = w.lock().unwrap();
             assert_eq!(w.tails, [0x80_0002_0400, 0x80_0002_0b00, at]);
             assert!(w.kicks.iter().all(|k| k.memory == w.kicks[0].memory && k.memory[&OWN].iter().all(|&b| b == 0)));
@@ -1434,7 +1460,7 @@ mod tests {
                 // The third lacks the second's program.
                 assert_eq!(s.slots[0].number, slots[n], "job {n}, append {append}");
             }
-            assert_eq!(s.slots[0].dirty, [0x80_0036_3000].into());
+            assert!(s.slots[0].dirty.len() == 3 && s.slots[0].dirty.contains(&0x80_0036_3000));
             let n = s.slots[0].number;
             let t = s.submit(&open, &Job { desc: d, snap: &data, fill: Some(0), before: None, after: &[] });
             // `data` lacks the entry: gone, so another program again.
