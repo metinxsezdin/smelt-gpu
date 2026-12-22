@@ -17,7 +17,7 @@
 //! The recorded library is not in the hook's record. Where a run must not need the folder, iDroid can hand the bytes over: compiler side
 //! note `pvr/SOLVER-NOTES.md`, "Route B".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -166,7 +166,8 @@ fn block(p: &Programs, a: u64) -> Option<&[u32]> {
 pub fn replace(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) {
     let Some(mut own) = pipes.own.take() else { return };
     let name = p.fragment.as_ref().map_or("-", |f| f.name.as_str());
-    match own.compile(p).and_then(|o| put(&mut pipes.programs, made, p, &o)) {
+    // The vendor's side first: only a program without data reaches our compiler here, so none of iOS's large ones.
+    match dataless(&pipes.programs, made).and_then(|()| own.compile(p)).and_then(|o| put(&mut pipes.programs, made, p, &o)) {
         Ok(o) => {
             say!("{name}: OUR program, {} words at {:#x}, entry {:#x}, tile word {:?}{}", o.program.1.len(), o.program.0, (o.entry.0 - IND) / 16, tile_word(&o.program.1),
                 if o.opaque { "" } else { ", blended" });
@@ -177,7 +178,23 @@ pub fn replace(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) {
     pipes.own = Some(own);
 }
 
+/// Refuses a pipeline whose program from the vendor is given data.
+fn dataless(programs: &Programs, made: &Pipe) -> Result<(), String> {
+    let p = &made.compiled.pipeline;
+    let e = block(programs, IND + 16 * (p.state.ed & 0xfff) as u64).and_then(|w| w.get(..4)).ok_or("own-vendor: its entry is not placed")?;
+    if e[0] >> 31 != 0 || e[1] != 0 || !p.frag_dma.is_empty() || p.frag_usc.is_some() {
+        return Err("own-data: the vendor's program is given data (DMAs or a per-draw program): not built yet".into());
+    }
+    Ok(())
+}
+
+/// Which of `made` have a program of ours; None: the switch is off. `uilive` gives its turns to passes with one of them.
+pub fn ours(pipes: &Pipes, made: &[Pipe]) -> Option<BTreeSet<usize>> {
+    pipes.own.as_ref().map(|_| made.iter().enumerate().filter(|(_, p)| p.own.is_some()).map(|(i, _)| i).collect())
+}
+
 fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &varying::PixelProgram) -> Result<Placed, String> {
+    dataless(programs, made)?;
     let pl = &mut made.compiled.pipeline;
     // The vendor's, from where it was placed.
     let gone = |what: &str| format!("own-vendor: its {what} is not placed");
@@ -187,9 +204,6 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &varying::P
     let s: [u32; 2] = block(programs, start).and_then(|w| w.get(..2)).ok_or_else(|| gone("start"))?.try_into().unwrap();
     let (usc, iter) = (USC + ((s[0] as u64) << 2), PDS + e[3] as u64);
     let theirs = block(programs, usc).ok_or_else(|| gone("program"))?;
-    if e[0] >> 31 != 0 || e[1] != 0 || !pl.frag_dma.is_empty() || pl.frag_usc.is_some() {
-        return Err("own-data: the vendor's program is given data (DMAs or a per-draw program): not built yet".into());
-    }
     if !o.block.is_empty() || o.uniform.is_some() {
         return Err("own-data: our program is given data: not built yet".into());
     }
@@ -235,6 +249,7 @@ pub fn draws(ui: &Ui) -> usize {
 }
 
 /// Whether to leave `ui` alone: the switch is on, the pass has no program of ours, and the clearing pass that loads wait for has come out equal.
+/// (`Ui::turn` says so before the pass is copied; this is for one that got its turn just before.)
 pub fn idle(pipes: &Pipes, ui: &Ui, equal_clears: u32) -> bool {
     pipes.own.is_some() && equal_clears > 0 && draws(ui) == 0
 }
@@ -310,7 +325,7 @@ pub fn report(pipes: &Pipes, n: u32, ui: &Ui, laid: bool, ours: &[u8]) {
     if pipes.own.is_none() { return }
     let left = ours.as_chunks::<4>().0.iter().filter(|p| u32::from_le_bytes(**p) == MARK).count();
     say!("submit {n}: {} of {} draws with OUR program; {}", draws(ui), ui.draws.len(),
-        if laid { format!("colour 0 was filled with the mark, {left} pixels of it left") } else { "no mark".into() });
+        if laid { format!("colour 0 was filled with the mark and not the earlier picture ({left} pixels of it left as they were)") } else { "no mark".into() });
 }
 
 #[cfg(test)]

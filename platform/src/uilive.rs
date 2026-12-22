@@ -406,6 +406,8 @@ struct State {
     shapes: BTreeMap<String, u32>,
     counts: Counts,
     equal_clears: u32,
+    /// The worker's pipelines with a program of ours (`uiown::ours`).
+    ours: Option<std::collections::BTreeSet<usize>>,
     /// Why there is no submit any more; the first wins.
     over: Option<String>,
     /// It was a hang or a fault: the hook is to turn itself off.
@@ -440,7 +442,7 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
         let counts = Counts { seen: 0, submitted: 0, equal: 0, different: 0, worst: (0, 0), waiting: 0, enough: 0, refused: BTreeMap::new() };
-        let state = State { turn: Turn::Idle, compiles: vec![], shapes: BTreeMap::new(), counts, equal_clears: 0, over: None, fault: false, said: None };
+        let state = State { turn: Turn::Idle, compiles: vec![], shapes: BTreeMap::new(), counts, equal_clears: 0, ours: None, over: None, fault: false, said: None };
         Ui { settings, sampled, state: Mutex::new(state), worker: Mutex::new(worker) }
     }
 
@@ -524,6 +526,11 @@ impl Ui {
                     self.send(Message::Compile(Arc::clone(q)));
                 }
             }
+        }
+        // With `SMELT_UI_OWN=1` the turns are for passes with a program of ours, once loading passes may be drawn: they get few.
+        if ready && s.equal_clears > 0 && s.ours.as_ref().is_some_and(|o| !s.compiles.iter().any(|(x, c)| matches!(c, Compile::Done(i) if o.contains(i)) && p.pipelines.iter().any(|q| Arc::ptr_eq(x, q) || x == q))) {
+            s.counts.enough += 1;
+            return false;
         }
         let free = match s.turn {
             Turn::Idle => true,
@@ -752,6 +759,7 @@ impl Worker {
                         say!("not compiled {}+{} {:?}: {class}: {why}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()), p.colors);
                     }
                     let mut s = ui.state();
+                    s.ours = crate::uiown::ours(&self.pipes, &self.made);
                     if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, &p)) {
                         let rounds = match x.1 { Compile::Asked(n) => n + 1, _ => 1 };
                         x.1 = match got {
@@ -1286,6 +1294,15 @@ pub(crate) mod tests {
         // A draw that leaves some of the pass alone: the earlier picture is needed, and is there.
         assert_eq!(offer(&mut exec, &mut seq, &pass(0x1111_1111, w - 1)), Ok(None));
         assert_eq!(counts(&ui), (3, 2, 1, None));
+        // A pass without a program of ours gets no turn: ours would wait behind the display's own, which never end.
+        let foreign = pass(0, w);
+        ui.state().ours = Some(Default::default());
+        let enough = ui.state().counts.enough;
+        assert!(!exec.0.after(1000, &foreign));
+        assert!(ui.state().turn == Turn::Idle && ui.state().counts.enough == enough + 1 && counts(&ui).0 == 3);
+        // But the clearing pass that loads wait for does.
+        ui.state().equal_clears = 0;
+        assert!(exec.0.after(1001, &foreign));
     }
 
     #[test]

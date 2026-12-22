@@ -127,7 +127,9 @@ Tried on the Mac (KosmicKrisp): 62 of 62 reach the end. The scorer, given the wo
 
 ### Our program in iOS's passes, step 1 (`SMELT_UI_OWN=1`)
 Taken: a pipeline whose program from our compiler equals the vendor's word for word at the pass's tile word, that is given no data. In the recorded passes that is the moved colour (boot logo,
-first draw; 104 of the 21,569 recorded passes have it, 99 of them the logo's). s.rgba, clamped and blended are step 2: the vendor's compiles of them are other programs (92 to 132 words, four DMAs, the texture's handle read in
+first draw; 104 of the 21,569 recorded passes have it, 99 of them the logo's). What a run of it can show: the logo pass first paints all of it opaque black, (0, 0, 0, 1) at every corner, then blends the logo, then
+`luma_boost` rewrites every pixel. So EQUAL, with the target filled with a mark before, shows that our entry, start, iterators, program and tile word are right in iOS's own pass. It does not test channel order,
+interpolation or our compiler's arithmetic, and the words are the vendor's: a test of the way in, with ui5's submit 3 (the same pass, the vendor's program, EQUAL) as its control. s.rgba, clamped and blended are step 2: the vendor's compiles of them are other programs (92 to 132 words, four DMAs, the texture's handle read in
 the shader), so there is nothing to be equal to: they need learn7 and the constant block and descriptor pair in the push block. These go **behind the block's described bytes** (100 of 256 at most), not into the vendor's
 range: `uipass::check` follows every described field, and those must stay true.
 
