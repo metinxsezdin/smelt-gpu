@@ -1,6 +1,6 @@
 //! Passes over the straight-line IR: scalarise, constant folding, dead code.
 
-use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Scalar, Stage, Ty, V};
+use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Scalar, Soft, Stage, Ty, V};
 use crate::Error;
 
 /// Split every vector value into one value per lane. Vector ops (extract, insert, shuffle)
@@ -60,6 +60,18 @@ pub fn scalarise(f: &Func) -> Result<Func, Error> {
                             offset: o,
                         },
                     )
+                })
+                .collect(),
+            Op::Soft(what @ Soft::LoadInt { bits, .. }, a) => (0..n)
+                .map(|k| {
+                    let o = lane_offset_by(&mut out, lanes[a[0] as usize][0], k, *bits as u32 / 8);
+                    out.push(t, Op::Soft(*what, vec![o]))
+                })
+                .collect(),
+            Op::Soft(what, a) => (0..n)
+                .map(|k| {
+                    let a = a.iter().map(|&v| ln(&lanes, v, k)).collect();
+                    out.push(t, Op::Soft(*what, a))
                 })
                 .collect(),
             Op::StoreBuf {
@@ -212,6 +224,16 @@ fn subnormal(b: u32) -> bool {
 /// - integer division by zero, signed overflow division and shifts >= 32 are not folded;
 /// - float -> int is folded only for in-range, non-NaN inputs;
 /// - select with a constant condition forwards the chosen operand.
+/// `x` of `x * 1.0`, x a texture sample. Not an identity in general here (the GPU may flush a subnormal, and nothing is said of NaN); a sample of the
+/// formats this compiler takes is a unorm or a half widened to f32, which is never subnormal, and a NaN stays one.
+fn times_one(f: &Func, v: V) -> Option<V> {
+    let Op::Bin(BinOp::FMul, a, b) = f.insts[v as usize].op else { return None };
+    let one = |v: V| konst(f, v) == Some(1f32.to_bits());
+    let x = if one(b) { a } else if one(a) { b } else { return None };
+    matches!(f.insts[x as usize].op, Op::Sample { .. }).then_some(x)
+}
+
+/// Constant folding, and selects whose condition is constant or does not matter.
 pub fn fold(f: &Func) -> Func {
     let mut g = f.clone();
     let mut alias: Vec<V> = (0..g.insts.len() as V).collect();
@@ -236,6 +258,11 @@ pub fn fold(f: &Func) -> Func {
             Op::Select(cnd, t, e) => {
                 if let Some(x) = k(*cnd) {
                     alias[i] = if x & 1 == 1 { *t } else { *e };
+                } else if t == e || times_one(&g, *t) == Some(*e) {
+                    // one value whatever the condition
+                    alias[i] = *e;
+                } else if times_one(&g, *e) == Some(*t) {
+                    alias[i] = *t;
                 }
                 None
             }
@@ -338,6 +365,37 @@ fn fold_cast(o: CastOp, x: u32) -> Option<u32> {
         CastOp::FToUI => (!subnormal(x) && f > -1.0 && f < 4294967296.0).then_some(f as u32),
         CastOp::Bitcast => Some(x),
     }
+}
+
+/// Refuses, by name, a function with a live operation that has no measured hardware form ([`Op::Soft`]).
+pub fn soft(f: &Func) -> Result<(), Error> {
+    match f.insts.iter().find_map(|i| match i.op {
+        Op::Soft(what, _) => Some(what),
+        _ => None,
+    }) {
+        Some(what) => Err(Error::Unsupported(what.refusal().into())),
+        None => Ok(()),
+    }
+}
+
+/// One instruction for each value: a later instruction with the same operation and operands is the earlier one. Loads too: a shader's buffers do not
+/// change under it but by its own stores, and a function with a store is left as it is.
+pub fn cse(f: &Func) -> Func {
+    if f.insts.iter().any(|i| matches!(i.op, Op::StoreBuf { .. })) {
+        return f.clone();
+    }
+    let mut g = f.clone();
+    let mut alias: Vec<V> = (0..g.insts.len() as V).collect();
+    let mut seen: std::collections::HashMap<String, V> = Default::default();
+    for i in 0..g.insts.len() {
+        g.insts[i].op.map_operands(|v| alias[v as usize]);
+        let undef = matches!(&g.insts[i].op, Op::Const(c) if c.contains(&None));
+        if g.insts[i].op.has_effect() || undef {
+            continue;
+        }
+        alias[i] = *seen.entry(format!("{:?}{:?}", g.insts[i].ty, g.insts[i].op)).or_insert(i as V);
+    }
+    g
 }
 
 /// Remove instructions whose result nothing needs; renumber the rest.
@@ -501,6 +559,8 @@ pub fn instance_loads(f: &Func) -> Func {
 
 /// The standard pipeline: scalarise, fold, and-of-and, per-instance loads, dead code.
 pub fn optimise(f: &Func) -> Result<Func, Error> {
-    let s = scalarise(f)?;
-    Ok(dce(&instance_loads(&fold_and(&fold(&s)))))
+    let s = fold(&scalarise(f)?);
+    // the fragment shapes are matched on values, so equal ones are one; the other stages keep the order their programs were captured in
+    let s = if f.stage == Stage::Fragment { fold(&cse(&s)) } else { s };
+    Ok(dce(&instance_loads(&fold_and(&s))))
 }

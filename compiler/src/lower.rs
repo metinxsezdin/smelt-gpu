@@ -1,7 +1,7 @@
 //! AIR (as canonicalized by metal2vulkan-air) -> our IR. Anything outside the straight-line,
 //! 32-bit subset is an `Error::Unsupported` naming the AIR construct; nothing is guessed.
 
-use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Output, Scalar, Stage, Ty, V};
+use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Output, Scalar, Soft, Stage, Ty, V};
 use crate::Error;
 use metal2vulkan_air::abi::{Builtin, Interpolation, OutputRole, ParamRole, Stage as AStage};
 use metal2vulkan_air::budget::{Budget, Meter};
@@ -257,6 +257,15 @@ impl<'a> Cx<'a> {
         Err(Error::Invalid("struct field out of range".into()))
     }
 
+    /// Zero of type `t`, members of a struct each.
+    fn zero(&mut self, t: TypeId) -> Result<LV, Error> {
+        if let Type::Struct { fields, .. } = self.ty(t).clone() {
+            return Ok(LV::Agg(fields.iter().map(|f| self.zero(*f).map(Some)).collect::<Result<_, _>>()?));
+        }
+        let ty = self.our_ty(t)?;
+        Ok(LV::Val(self.f.push(ty, Op::Const(vec![Some(0); ty.lanes.max(1) as usize]))))
+    }
+
     fn constant(&mut self, c: ConstId) -> Result<LV, Error> {
         if let Some(lv) = self.consts.get(&c) {
             return Ok(lv.clone());
@@ -267,6 +276,11 @@ impl<'a> Cx<'a> {
                 let elems: Vec<Option<ConstId>> = match v {
                     Const::Aggregate(e) => e.iter().map(|x| Some(*x)).collect(),
                     Const::Undef | Const::Poison => vec![None; fields.len()],
+                    Const::Null => {
+                        let lv = self.zero(k.ty)?;
+                        self.consts.insert(c, lv.clone());
+                        return Ok(lv);
+                    }
                     other => return Err(unsup(format!("struct constant {other:?}"))),
                 };
                 let mut out = vec![];
@@ -990,6 +1004,13 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                                 (ACast::ZExt | ACast::SExt | ACast::Trunc, Scalar::Bool, _)
                                 | (ACast::Trunc, _, Scalar::Bool)
                                 | (ACast::UIToFP | ACast::FPToSI | ACast::FPToUI, _, _) => {}
+                                // a half and its bits
+                                (ACast::Bitcast, Scalar::F32, Scalar::I32) if nt == Some(16) => {
+                                    return Ok(Some(LV::Val(cx.f.push(ty, Op::Soft(Soft::HalfToBits, vec![v])))))
+                                }
+                                (ACast::Bitcast, Scalar::I32, Scalar::F32) if nf == Some(16) => {
+                                    return Ok(Some(LV::Val(cx.f.push(ty, Op::Soft(Soft::BitsToHalf, vec![v])))))
+                                }
                                 _ => {
                                     return Err(unsup(format!(
                                         "8/16-bit integer cast {}",
@@ -1205,11 +1226,6 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             dyn_off,
                         }
                     }
-                    InstKind::Load { .. } if cx.nbits(inst.ty).is_some() => {
-                        return Err(unsup(
-                            "load of 8/16-bit integers: their memory layout is not measured",
-                        ))
-                    }
                     InstKind::Load {
                         ptr,
                         volatile: false,
@@ -1244,6 +1260,10 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             return Err(unsup("load of a bool"));
                         }
                         let o = cx.offset_value(off, dyn_off);
+                        if let Some(bits) = cx.nbits(inst.ty) {
+                            let what = Soft::LoadInt { binding, bits: bits as u8 };
+                            return Ok(Some(LV::Val(cx.f.push(ty, Op::Soft(what, vec![o])))));
+                        }
                         LV::Val(cx.f.push(ty, Op::LoadBuf { binding, offset: o }))
                     }
                     InstKind::Store { val, .. }
@@ -1577,7 +1597,33 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             unreachable!()
                         };
                         let plain = cv.src_fp8.is_none() && cv.rounding.is_none() && !cv.saturate;
+                        if !plain || c.args.len() != 1 {
+                            return Err(unsup(format!(
+                                "conversion with rounding/saturation/fp8 {cv:?}"
+                            )));
+                        }
+                        let ty = cx.our_ty(inst.ty)?;
+                        let mut v = cx.val(c.args[0])?;
                         let op = match (cv.src.elem, cv.src_kind, cv.dst.elem, cv.dst_kind) {
+                            // half is computed as f32 (see `our_ty`): between the two nothing is left to do
+                            (Elem::F32 | Elem::F16, NumKind::Float, Elem::F32 | Elem::F16, NumKind::Float) => {
+                                return Ok(Some(LV::Val(v)))
+                            }
+                            // 8- and 16-bit integers are kept zero-extended in an I32
+                            (Elem::I8 | Elem::I16 | Elem::I32, NumKind::Unsigned, Elem::F32 | Elem::F16, NumKind::Float) => {
+                                CastOp::UIToF
+                            }
+                            (Elem::I8 | Elem::I16, NumKind::Signed, Elem::F32 | Elem::F16, NumKind::Float) => {
+                                v = cx.sext(v, if cv.src.elem == Elem::I8 { 8 } else { 16 });
+                                CastOp::SIToF
+                            }
+                            // bool(x) is x != 0, true for NaN
+                            (Elem::F32 | Elem::F16, NumKind::Float, Elem::I1, _) => {
+                                let from = cx.f.ty(v);
+                                let z = cx.f.push(from, Op::Const(vec![Some(0); from.lanes.max(1) as usize]));
+                                let ne = Cmp::F { lt: true, eq: false, gt: true, unordered: true };
+                                return Ok(Some(LV::Val(cx.f.push(ty, Op::Cmp(ne, v, z)))));
+                            }
                             (Elem::I32, NumKind::Signed, Elem::F32, NumKind::Float) => {
                                 CastOp::SIToF
                             }
@@ -1592,13 +1638,6 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             }
                             _ => return Err(unsup(format!("conversion {cv:?}"))),
                         };
-                        if !plain || c.args.len() != 1 {
-                            return Err(unsup(format!(
-                                "conversion with rounding/saturation/fp8 {cv:?}"
-                            )));
-                        }
-                        let ty = cx.our_ty(inst.ty)?;
-                        let v = cx.val(c.args[0])?;
                         LV::Val(cx.f.push(ty, Op::Cast(op, v)))
                     }
                     // f16 fma / fabs / fmin / fmax on half lowered as the f32 op (half is computed as f32, see `our_ty`).
@@ -1999,9 +2038,7 @@ fn fold_intrinsic(
         "air.sqrt" | "air.fast_sqrt" => {
             let v = cx.val(args[0])?;
             let Some(l) = const_lanes(&cx.f, v) else {
-                return Err(unsup(format!(
-                    "call to {name}: sqrt of a computed value has no measured hardware form"
-                )));
+                return Ok(Some(LV::Val(cx.f.push(rty, Op::Soft(Soft::Sqrt, vec![v])))));
             };
             let r: Vec<u32> = l
                 .iter()
@@ -2019,12 +2056,26 @@ fn fold_intrinsic(
         "air.fwidth" => {
             let v = cx.val(args[0])?;
             if const_lanes(&cx.f, v).is_none() {
-                return Err(unsup(format!(
-                    "call to {name}: fwidth of a computed value has no measured hardware form"
-                )));
+                return Ok(Some(LV::Val(cx.f.push(rty, Op::Soft(Soft::Fwidth, vec![v])))));
             }
             let n = rty.lanes.max(1) as usize;
             Ok(Some(konst(cx, vec![0; n])))
+        }
+        "air.rsqrt" | "air.fast_rsqrt" | "air.dfdx" | "air.dfdy" => {
+            let v = cx.val(args[0])?;
+            let what = match base.as_str() { "air.dfdx" => Soft::Dfdx, "air.dfdy" => Soft::Dfdy, _ => Soft::RSqrt };
+            Ok(Some(LV::Val(cx.f.push(rty, Op::Soft(what, vec![v])))))
+        }
+        "air.dot" | "air.fast_dot" => {
+            let (a, b) = (cx.val(args[0])?, cx.val(args[1])?);
+            let n = cx.f.insts[a as usize].ty.lanes.max(1);
+            let mut l = vec![];
+            for v in [a, b] {
+                for k in 0..n {
+                    l.push(if n == 1 { v } else { cx.f.push(rty, Op::Extract(v, k)) });
+                }
+            }
+            Ok(Some(LV::Val(cx.f.push(rty, Op::Soft(Soft::DotHalf, l)))))
         }
         // clamp = max then min (INTR-NOTES 7: the measured max group then min group); saturate = clamp(x, 0, 1).
         // NaN: the IR's fmax gives the other operand, so a NaN input gives lo (0 for saturate); the GPU's NaN
@@ -2121,12 +2172,15 @@ fn pure_inst(k: &metal2vulkan_air::ir::InstKind) -> bool {
         | InstKind::InsertElement { .. }
         | InstKind::ShuffleVector { .. }
         | InstKind::Phi { .. }
+        // a load runs though its arm is not taken: its value is then not used, and a buffer too short for it is refused when the draw's constants are read
+        | InstKind::Load { volatile: false, atomic: None, .. }
+        | InstKind::Gep { .. }
         | InstKind::Br { .. }
         | InstKind::CondBr { .. } => true,
         InstKind::Call(c) => matches!(
             &c.callee,
             Callee::Air {
-                op: A::Math(_) | A::Convert(_) | A::Pack(_) | A::BoolReduce(_),
+                op: A::Math(_) | A::Convert(_) | A::Pack(_) | A::BoolReduce(_) | A::Derivative(_),
                 ..
             }
         ),

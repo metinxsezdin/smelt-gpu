@@ -347,6 +347,7 @@ pub struct FragProgram {
 /// The general back end first, the old selection as fallback when it refuses. Both refusals are named when both
 /// refuse.
 pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Error> {
+    crate::passes::soft(f)?;
     if f.insts.iter().any(|i| {
         matches!(
             i.op,
@@ -1165,6 +1166,7 @@ pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error>
 
 /// The old per-draw fragment selection (uniform colour programs).
 pub fn select_fragment_old(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error> {
+    crate::passes::soft(f)?;
     if f.stage != Stage::Fragment || !f.is_scalar() {
         return Err(Error::Invalid(
             "select_fragment needs an optimised scalar fragment function".into(),
@@ -1481,6 +1483,7 @@ fn sorted(a: u8, b: u8) -> (Reg, Reg) {
 
 /// Our groups for the batch 3 shell (T0 first), for an optimised scalar kernel of the form above.
 pub fn select_shell_kernel(f: &Func) -> Result<Vec<MachineOp>, Error> {
+    crate::passes::soft(f)?;
     if f.stage != Stage::Kernel || !f.is_scalar() {
         return Err(Error::Invalid(
             "select_shell_kernel needs an optimised scalar kernel".into(),

@@ -81,6 +81,8 @@ fn run(
         return Err((st, coll.join(" ;; ")));
     }
     let f = passes::optimise(&f).map_err(|e| (st.clone(), e.to_string()))?;
+    // every live operation without a measured hardware form, not the first alone (the dump below still shows the whole function)
+    let soft: std::collections::BTreeSet<&str> = f.insts.iter().filter_map(|i| match i.op { Op::Soft(w, _) => Some(w.refusal()), _ => None }).collect();
     if std::env::var("CENSUS_DUMP").is_ok() {
         // local inspection only (stderr): the IR of a recorded shader is never stored
         for (i, x) in f.insts.iter().enumerate() {
@@ -186,6 +188,9 @@ fn run(
                 .collect::<Vec<_>>()
                 .join(",")
         );
+    }
+    if !soft.is_empty() {
+        return Err((st, soft.into_iter().collect::<Vec<_>>().join(" ;; ")));
     }
     // CENSUS_DEADCOL = colour targets dead in every pass the pipeline is used in: their outputs are dropped
     let f = match std::env::var("CENSUS_DEADCOL") {
