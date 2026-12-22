@@ -696,7 +696,7 @@ mod maker {
             if let Some(i) = self.known.iter().position(|k| k.load == load && k.asked == kicker.desc) {
                 return Ok(i);
             }
-            let (desc, s) = kicker.finish(&base.snap, load).map_err(said)?;
+            let (desc, s) = kicker.finish_as((kicker.desc.target.width, kicker.desc.target.height), &base.snap, load).map_err(said)?;
             let mut memory = Vec::new();
             for (a, b) in base.snap.bufs.iter().zip(&s.bufs) {
                 if a.va != b.va || a.words.len() != b.words.len() {
@@ -1110,7 +1110,7 @@ mod tests {
         let mut maker = maker::TestMaker::new(&base);
         k.exec.ui_rest(maker.rest.clone());
         let programs = |va: u64| (ARENA.pds.0..ARENA.pds.1).contains(&va) || (ARENA.usc.0..ARENA.usc.1).contains(&va);
-        let reload = Reload([(0, vec![1; 19]), (2, vec![2; 18])].into());
+        let reload = Reload([((80, 0), vec![1; 19]), ((80, 2), vec![2; 18])].into());
         let (mut times, mut sizes) = (BTreeMap::<&str, Vec<u64>>::new(), Vec::new());
         for (i, (name, ui)) in passes.iter().enumerate() {
             for load in [false, true].into_iter().take(if i % 8 == 0 { 2 } else { 1 }) {

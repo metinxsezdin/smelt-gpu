@@ -346,7 +346,7 @@ mod gpu {
             desc.layout.image = Self::target_va_for(base);
             let len = (desc.layout.image_size as usize).max(4096);
             #[cfg(feature = "ui")]
-            let len = len.max(crate::uishared::room());
+            let len = len.max(crate::uishared::room()).max(crate::uipass::ROOM);
             let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_RW, MAP_PRIVATE_ANON, -1, 0) };
             if ptr == !0usize as *mut std::ffi::c_void {
                 return Err(format!("mmap({len}) failed: {}", std::io::Error::last_os_error()));
@@ -420,17 +420,26 @@ mod gpu {
         pub fn kick_finished(&mut self, desc: &Desc, job: &Snapshot, before: Option<(&[u8], usize)>) -> Result<Kicked, Step> {
             let start = Instant::now();
             if crate::uisession::on() {
-                let r = self.exec.run_ui(desc, job, UNWRITTEN, before.map(|(rows, row)| (rows, row, 4 * self.view.0 as usize)));
+                let r = self.exec.run_ui(desc, job, UNWRITTEN, before.map(|(rows, row)| (rows, row, desc.target.row_pitch() as usize)));
                 return self.answer(r, start, Instant::now());
             }
             self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
             if let Some((rows, row)) = before {
-                self.exec.write_target(rows, row, 4 * self.view.0 as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
+                self.exec.write_target(rows, row, desc.target.row_pitch() as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
             }
             crate::uisession::lap("fill");
             let r = self.exec.run_replay(desc, job, &self.replay, &[]);
             crate::uisession::lap("close");
             self.answer(r, start, Instant::now())
+        }
+
+        /// A kicker for a target in rows of `size` and `format` where this one's lies.
+        pub(crate) fn on(&self, size: (u32, u32), format: smelt_cmd::desc::Format) -> ReplayKicker {
+            let mut d = Desc::new(smelt_cmd::desc::Target { width: size.0, height: size.1, tiling: smelt_cmd::desc::Tiling::Linear, format });
+            d.layout.image = self.desc.layout.image;
+            // As in `set_screen`: `check` asks for a captured size because of the partial-render program, which here is `ios_pass`'s.
+            d.force = size != crate::uipass::TARGET || format == smelt_cmd::desc::Format::Rgba16f;
+            self.beside(d)
         }
 
         /// A kicker for another target on the same executor: a hang or a refused import of either ends both.

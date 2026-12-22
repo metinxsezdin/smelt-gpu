@@ -216,6 +216,12 @@ IOS3_EXTRA = {(1, 'RGBA16Float'), (2, 'R32Float')}
 VERTEX_HEADERS = {4, 5, 6, 8, 10, 12}  # draws::vertex_header (10: 0x08500050, 0f371b6)
 
 
+# where the vendor keeps an 8-bit colour 0 in the tile, by the pipeline's formats (dynamic rendering; UICAP-NOTES section 2 and 8): seen
+# lists only; any other list is tile word 9, which the compiler refuses by name
+TILE_WORDS = {('BGRA8Unorm',): 0, ('RGBA8Unorm',): 0, ('BGRA8Unorm', 'RGBA16Float'): 2, ('BGRA8Unorm', 'RGBA16Float', 'R32Float'): 2,
+              ('BGRA8Unorm', 'RG32Float', 'BGRA8Unorm'): 2}
+
+
 def draw_refusals(cols, vout, pm=()):
     r = []
     for c in cols.split():
@@ -363,7 +369,7 @@ def main():
     for (v, f, cols), n, st in split:
         dc = sorted(deadcols.get((v, f, cols), set()))
         s0 = next((x for x in st or () if x[0] == 0), None)
-        c0 = '%s;%d;%s' % s0[1:] if s0 and s0[1] in DRAW_FORMATS and not a.no_state else ''
+        c0 = '%s;%d;%s;%d' % (*s0[1:], TILE_WORDS.get(tuple(x[1] for x in sorted(st)), 9)) if s0 and s0[1] in DRAW_FORMATS and not a.no_state else ''
         if s0 and s0[2] == 0: c0 = ''                            # colour 0 not written: the fragment's own outputs decide
         rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), ''), frag_keys(f)), one(f, 'fragment', dead=','.join(map(str, dc)), c0=c0)
         cols = ' '.join(c for c in cols.split() if int(c[1:c.index(':')]) not in dc)

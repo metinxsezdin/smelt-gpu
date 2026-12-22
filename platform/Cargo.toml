@@ -31,8 +31,12 @@ api = ["dep:reims-vgpu"]
 hybrid = ["reims-vgpu-vulkan/smelt-hybrid"]
 # iOS's own UI passes on Smelt in shadow mode (src/uilive.rs, SMELT_UI=1). Needs the iDroid changes of $PVRSP/hybrid/ui in the tree above.
 ui = ["hybrid"]
+# Smelt's turn with iOS's own pictures (src/turn.rs, SMELT_SHARED_TURN=1). Needs the iDroid changes of $PVRSP/hybrid/turn in the tree above.
+turn = ["ui"]
 # UI passes that draw into a mip level (the blur chain). Needs the iDroid change `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` in the tree above.
 levels = ["ui"]
+# UI passes into RGBA16F (`SMELT_UI_HALF=1`). Needs the iDroid change `$PVRSP/hybrid/half/half-reims-vgpu.diff` in the tree above.
+half = ["ui"]
 
 [build-dependencies]
 # build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).

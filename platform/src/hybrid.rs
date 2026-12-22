@@ -1196,6 +1196,10 @@ impl IosGpu for NoGpuSide {
 pub fn install() {
     let table = if std::env::var("SMELT_HYBRID_TABLE").ok().as_deref() == Some("closed") { IosTable::default() } else { IosTable::open() };
     let mode = offload::Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref());
+    #[cfg(feature = "turn")]
+    if crate::turn::probe_wanted(mode) {
+        return crate::turn::install_probe();
+    }
     #[cfg(feature = "ui")]
     if crate::uilive::wanted(mode) {
         return crate::uilive::install();

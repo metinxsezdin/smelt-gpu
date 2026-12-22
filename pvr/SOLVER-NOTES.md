@@ -104,6 +104,43 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 8 (2026-12-22): the tile word is in the compiler; programs of ours that sample, in iOS's passes (`SMELT_UI_OWN=2` to `4`)
+
+### learn7 read: the tile word is decoded
+Blind, no bit masked: `tile2` 52 of 52, `tile0` 6 of 6, both `state` groups complete. 60 outputs have `DYN`: the 60 `f_t` shaders. So `ColourState::tile_word` (0 or 2): bit 18 of the one write word, for the
+12 write words of the package (`isel::TILE_WORD_2`), on BGRA8; tile words 1, 3 and more, RGBA8 at 2 and per-draw programs at 2 are refused by name.
+One correction on the way: h * s.rgb, h * s.a and h * s.r without blending got the write word `80126c6a` from us, which ran on the GPU at word 0, while every capture of them (82 dumps) has `8013686a`. At word 2 the compiler
+gives the captured one; all 42 captures that the shape test covers are now ours to the last bit.
+
+### Honest share with iOS's own tile words: 40,789 of 135,490 binds = 30.1 %, unchanged
+Every bind we compile has colour 0 at word 2, so before learn7 none of the share was proven for iOS's own passes; asked with a tile word nobody has, the census says 0 %. It is the same number with the fragment function alone, which is
+what `uiown` needs (the vertex program stays the vendor's): all of it is `fixed_frag_lph_cph`.
+
+### What a sampling program is given (`uiown.rs`)
+Two DMAs, no per-draw program: the constant block to register 7 (2 words) or 11 (5 or 6 words), then the pair and zeros to registers 0 up to it. Captured so: `x_rrr` (7: `1000e002`, `90000007`), `f_t2_p0ra_same` and its like
+(11: `10016001`, `9000000b`), entry word 2 with bit 9 and two DMAs' data, PDS code `f0001000 f4001810`.
+The pair: each word is an entry's address less 0xf0'0000'0000, >> 4. Seen: `00001002`, `1004`, `1006`, `1008` and `04000ffb` to `04000ffe` in the captures, and iOS's own programs are given `04001000` and `04081000`, the bases of the images' and the plain samplers' arrays.
+Both lie in the push block behind the bytes metal2vulkan describes (44 of 64 words are used then at most).
+The vendor's program also reads the texture's and the sampler's word. Ours does not, so only BGRA8 and A8 textures, and samplers with word 0 or 6 (normalized, clamped to the edge) are taken: all that the recorded passes bind to these pipelines.
+
+### What each level can show, from the recorded passes
+| level | pipeline | pass | what is seen there |
+|---|---|---|---|
+| 2 | s.rgba | one draw, 126x126, 174x174, 212x212 (`dontcare atts=2`) | the pair, coordinates and channels: red is not blue in 84 to 100 % of the pixels, the pixel to the right is another in 30 to 82 %. **Not the constants**: the bias is 0 and the texture has one level |
+| 3 | s.rgba, clamped | 68x72 (`clear atts=2`) | also the four bounds: the coordinates run from -12 to 56 on a texture 42 wide; red is not blue in 95 % |
+| 4 | colour * s.rgba, blended | 780x1740, ui7 | also the multiply: the vertex colour is 0.4 in all four channels, so it shows a missing factor and not an exchange of the colour's own channels |
+| 4 | s.a on all four, blended | home screen, ui9 | text: coverage and the constant 1.0; no channel order |
+| 4 | s.rgba, blended | the boot logo | next to nothing: grey |
+A pass that does not load has no mark; there "1 of 1 draws with OUR program" and EQUAL with many colours is the evidence.
+
+### ui9's home screen (81 draws)
+Ours at level 4: 19 draws, 114,306 pixels touched, the last to touch 99,643 of the 933,118 drawn (10.7 %; geometry, transparent texels counted). Next in size there: the dither (29 draws, 365,180 pixels) and a colour matrix over colour 0
+read in place (22 draws, 910,178 pixels: a sample's alpha, 20 half constants, divide, compare and select).
+
+### Write mask 0 (own1's log): not worth building now
+The vendor's program for it is the moved colour written to colour 1, RGBA16F at tile word 0 (write word `80126a6a`, six words). One live compile, no capture of ours has that write word. 168 binds (0.1 %), and `attachment_clear_frag_lph` beside it
+256. The large group with that mask (3,948 binds) has byte loads and branches. The picture that is compared is colour 0, so EQUAL could not judge it.
+
 ## Learn loop, round 7 (2026-12-22): colour 0's tile word; our program in iOS's passes (`platform/src/uiown.rs`); learn7 written (not run)
 
 ### Where colour 0's tile word stands

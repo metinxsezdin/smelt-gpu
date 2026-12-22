@@ -46,6 +46,29 @@ pub fn specialize(bytes: &[u8], entry: &str) -> Result<Entry, Error> {
         .map_err(|e| Error::Air(format!("specialize: {e:?}")))
 }
 
+/// The Metal slots `[[texture(n)]]` and `[[sampler(n)]]` of the one texture and sampler `f`, lowered from `e`, samples (`Op::Sample` names entry
+/// parameters). None: it samples nothing. Refused: two of either, or a slot that is no plain number.
+pub fn sample_slots(e: &Entry, f: &Func) -> Result<Option<(u32, u32)>, Error> {
+    let mut one = None;
+    for i in &f.insts {
+        if let Op::Sample { texture, sampler, .. } = i.op {
+            if *one.get_or_insert((texture, sampler)) != (texture, sampler) {
+                return Err(unsup("samples of more than one texture or sampler"));
+            }
+        }
+    }
+    let Some((t, s)) = one else { return Ok(None) };
+    let role = |n: u32| e.ep.params.iter().find(|p| p.param == n).map(|p| &p.role);
+    let slot = |l: &metal2vulkan_air::abi::Slot| match (&l.index, &l.count) {
+        (metal2vulkan_air::abi::AbiInt::Const(i), metal2vulkan_air::abi::AbiInt::Const(1)) => Ok(*i),
+        _ => Err(unsup("a texture or sampler slot that is an array or from a function constant")),
+    };
+    match (role(t), role(s)) {
+        (Some(ParamRole::Texture(t)), Some(ParamRole::Sampler { location })) => Ok(Some((slot(&t.location)?, slot(location)?))),
+        _ => Err(unsup("a sample through something else than a texture and a sampler parameter")),
+    }
+}
+
 /// As [`specialize`], with Metal function constants: (index, MTLDataType value, little-endian bytes), as recorded.
 pub fn specialize_with(bytes: &[u8], entry: &str, consts: &[(u32, u32, Vec<u8>)]) -> Result<Entry, Error> {
     let bc = bitcode_of(bytes, entry)?;

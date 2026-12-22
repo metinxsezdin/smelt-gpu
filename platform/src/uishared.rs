@@ -6,8 +6,8 @@
 //!
 //! - `SMELT_UI_SHARED=1`: [`beside`]. After a pass came out equal by copies (`uilive`), the same pass again with its sources in place, into
 //!   memory of Smelt's own that has the shape of iOS's target. Nothing of iOS's is written.
-//! - [`into`] draws into iOS's own image. It needs a [`Turn`]: Vulkan done with the pictures before our job, and held until after it. iDroid
-//!   gives none yet, so no switch leads here and every call without one is refused ("shared-fence").
+//! - [`into`] draws into iOS's own image. It needs a [`Turn`]: Vulkan done with the pictures before our job, and held until after it.
+//!   iDroid's comes through `turn`; a call without one is refused ("shared-fence").
 //!
 //! An import lives as long as its job: `PvrExecutor::run_replay_to` maps each picture whole, waits for the job and unmaps it. A refused
 //! import, a hang or a late fence ends the executor for the process.
@@ -456,16 +456,16 @@ pub(crate) mod tests {
 
     /// What a fake kernel saw.
     #[derive(Default)]
-    struct Log {
+    pub(crate) struct Log {
         opened: u32,
         /// Descriptor, GPU address, bytes mapped.
         imported: Vec<(i32, u64, u64)>,
         /// TA and 3D command of each submit.
-        kicks: Vec<(Vec<u32>, Vec<u32>)>,
+        pub(crate) kicks: Vec<(Vec<u32>, Vec<u32>)>,
         /// In order: "wait", "import FD", "kick", "done END".
-        order: Vec<String>,
+        pub(crate) order: Vec<String>,
     }
-    type Seen = Arc<Mutex<Log>>;
+    pub(crate) type Seen = Arc<Mutex<Log>>;
 
     /// smelt-kmd's `Recorder` with dma-bufs of known sizes; one without a size is refused.
     struct Kernel(Recorder, HashMap<i32, u64>, Seen, RefCell<HashMap<u64, i32>>);
@@ -511,7 +511,7 @@ pub(crate) mod tests {
     }
 
     /// A kicker on a fake kernel that knows these dma-bufs; `hangs`: no fence ever signals.
-    fn kicker(dir: &std::path::Path, base: &IosBase, sizes: &[(i32, u64)], hangs: bool) -> (ReplayKicker, Seen) {
+    pub(crate) fn kicker(dir: &std::path::Path, base: &IosBase, sizes: &[(i32, u64)], hangs: bool) -> (ReplayKicker, Seen) {
         let (seen, sizes): (Seen, HashMap<_, _>) = (Seen::default(), sizes.iter().copied().collect());
         let s = seen.clone();
         let p = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(ROOM as usize, 0x4000).unwrap()) };
@@ -534,9 +534,9 @@ pub(crate) mod tests {
     }
 
     /// The pass of `uilive`'s tests into a shared `w` x `h` target in rows of `row`, its one texture shared in rows of 48 (40x20, RGBA16F).
-    struct Case { dir: PathBuf, base: IosBase, pipes: Pipes, rec: PassRecord, pipe: uipass::Pipe, reload: Reload }
+    pub(crate) struct Case { pub(crate) dir: PathBuf, pub(crate) base: IosBase, pipes: Pipes, pub(crate) rec: PassRecord, pipe: uipass::Pipe, reload: Reload }
 
-    fn case(w: u32, h: u32, row: u32) -> Option<Case> {
+    pub(crate) fn case(w: u32, h: u32, row: u32) -> Option<Case> {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { println!("SKIP: no pm4 or grabs"); return None };
         let mut pipes = Pipes::default();
         let mut pipe = pipes.add(&found, crate::bridge::push(p.push.as_ref().unwrap())).unwrap();
@@ -546,12 +546,12 @@ pub(crate) mod tests {
         let mut rec = record(&p, w as u64, h as u64, vec![0x5a; (w * h * 4) as usize]);
         rec.textures.get_mut(&1).unwrap().shared = Some(picture(100, TARGET_FD, 44, w, h, row, 4));
         rec.textures.get_mut(&3).unwrap().shared = Some(picture(101, SOURCE_FD, 97, 40, 20, 48, 8));
-        Some(Case { dir, base, pipes, rec, pipe, reload: Reload([(0, vec![1; 19])].into()) })
+        Some(Case { dir, base, pipes, rec, pipe, reload: Reload([((BGRA8, 0), vec![1; 19])].into()) })
     }
 
     impl Case {
         /// As `uilive` makes them of a record.
-        fn made(&self) -> (Arc<PassRecord>, Plan, Ui) {
+        pub(crate) fn made(&self) -> (Arc<PassRecord>, Plan, Ui) {
             let rec = Arc::new(self.rec.clone());
             let plan = crate::uilive::plan(&rec, sampled).unwrap();
             let textures = plan.textures.iter().map(|&(id, word, swizzle)| {
@@ -566,13 +566,13 @@ pub(crate) mod tests {
                 buffers: plan.buffers.iter().map(|b| Arc::new(rec.buffers[b].bytes().unwrap())).collect(), textures, samplers };
             (rec, plan, ui)
         }
-        fn maker<'a>(&'a self, kicker: &'a ReplayKicker) -> Maker<'a> {
+        pub(crate) fn maker<'a>(&'a self, kicker: &'a ReplayKicker) -> Maker<'a> {
             Maker { kicker, base: &self.base, pipes: &self.pipes, reload: Some(&self.reload) }
         }
-        fn sizes(&self) -> Vec<(i32, u64)> {
+        pub(crate) fn sizes(&self) -> Vec<(i32, u64)> {
             [1, 3].iter().map(|t| self.rec.textures[t].shared.unwrap()).map(|s| (s.fd, s.size)).collect()
         }
-        fn load(&mut self) {
+        pub(crate) fn load(&mut self) {
             self.rec.colors[0] = RecAttachment { load: 1, ..self.rec.colors[0] };
         }
     }
