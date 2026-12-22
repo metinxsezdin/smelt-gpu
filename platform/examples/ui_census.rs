@@ -1,0 +1,621 @@
+//! ui_census: every render pass of an iOS recording asked of `uilive::plan`, and why it says no.
+//!
+//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245]
+//!
+//! RUN_DIR: a call recording with its metallibs (`m0/*.m2vr`, `blobs/`; ~/idroid-m0/run1). Guest data, never in git; this prints counts and
+//! names only. PROFILE.json: a device profile of metal2vulkan (`metal2vulkan-validation/profiles`), for the pipelines' push blocks.
+//!
+//! `plan` stops at its first no. To see the others, the thing it names is taken out of the pass's record ([`lift`]) and `plan` asked
+//! again, until it says yes: that gives the whole set of reasons of a pass. "alone": the passes whose set is that reason only.
+//! Not seen here: what only the phone's compile of a pipeline tells (`vcown::find_programs`, `Pipes::add`), and what needs the buffers' bytes.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use metal2vulkan::Budget;
+use metal2vulkan::device::{Device, DeviceDescription};
+use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues, Library};
+use metal2vulkan::metal::{BlendFactor, BlendOperation, ColorWriteMask, DataType, PixelFormat, VertexFormat, VertexStepFunction};
+use metal2vulkan::pipeline::{
+    ColorAttachmentDescriptor, FunctionDescriptor, PushField, PushLoc, RenderPipelineDescriptor, SlotClass, Stage, StageSource, VertexAttributeDescriptor,
+    VertexBufferLayoutDescriptor, VertexDescriptor, VertexStride,
+};
+use reims_vgpu_vulkan::offload::{self, PassRecord, PushFieldAt, PushFields, PushValue, RecAttachment, RecBuffer, RecCmd, RecFn, RecPipeline, RecSampler, RecTexture};
+use smelt_platform::uilive::{No, plan};
+
+/// A value of the recording (metal2vulkan docs/REPLAY-STREAM.md).
+#[derive(Clone, Debug)]
+enum V {
+    Nil,
+    Bool(bool),
+    Int(i128),
+    Float(f64),
+    Obj(u64),
+    Text(String),
+    Blob(String),
+    List(Vec<V>),
+    Map(Vec<(String, V)>),
+}
+
+impl V {
+    fn get(&self, k: &str) -> &V {
+        match self { V::Map(m) => m.iter().find(|x| x.0 == k).map_or(&V::Nil, |x| &x.1), _ => &V::Nil }
+    }
+    fn int(&self) -> Option<u64> {
+        match self { V::Int(i) => u64::try_from(*i).ok(), V::Bool(b) => Some(*b as u64), _ => None }
+    }
+    fn n(&self, k: &str, or: u64) -> u64 { self.get(k).int().unwrap_or(or) }
+    fn float(&self) -> f64 {
+        match self { V::Float(f) => *f, V::Int(i) => *i as f64, _ => 0.0 }
+    }
+    fn obj(&self) -> Option<u64> { match self { V::Obj(o) => Some(*o), _ => None } }
+    fn list(&self) -> &[V] { match self { V::List(l) => l, _ => &[] } }
+    fn text(&self) -> &str { match self { V::Text(t) | V::Blob(t) => t, _ => "" } }
+}
+
+struct Reader<'a> { d: &'a [u8], p: usize }
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> &'a [u8] {
+        self.p += n;
+        &self.d[self.p - n..self.p]
+    }
+    fn varint(&mut self) -> u128 {
+        let (mut r, mut s) = (0u128, 0);
+        loop {
+            let b = self.take(1)[0];
+            r |= ((b & 0x7f) as u128) << s;
+            if b < 0x80 { return r }
+            s += 7;
+        }
+    }
+    fn len(&mut self) -> usize { self.varint() as usize }
+    fn string(&mut self) -> String {
+        let n = self.len();
+        String::from_utf8_lossy(self.take(n)).into_owned()
+    }
+    fn value(&mut self, names: &[String]) -> V {
+        match self.take(1)[0] {
+            0 => V::Nil,
+            t @ (1 | 2) => V::Bool(t == 2),
+            3 => V::Int(self.varint() as i128),
+            4 => { let z = self.varint(); V::Int((z >> 1) as i128 ^ -((z & 1) as i128)) }
+            5 => V::Float(f32::from_le_bytes(self.take(4).try_into().unwrap()) as f64),
+            6 => V::Float(f64::from_le_bytes(self.take(8).try_into().unwrap())),
+            7 => V::Obj(self.varint() as u64),
+            8 => V::Int(self.varint() as i128),
+            9 => V::Text(self.string()),
+            10 => { let n = self.len(); self.take(n); V::Nil }
+            11 => V::Blob(self.take(32).iter().map(|b| format!("{b:02x}")).collect()),
+            12 => { let n = self.len(); V::List((0..n).map(|_| self.value(names)).collect()) }
+            13 => { let n = self.len(); V::Map((0..n).map(|_| { let k = names[self.len() - 1].clone(); (k, self.value(names)) }).collect()) }
+            t => panic!("value tag {t}"),
+        }
+    }
+}
+
+/// A pipeline's push block as rt's `RenderPipelineState::push_fields` gives it on the phone, from metal2vulkan's own compile; and whether a
+/// sampler its shaders state themselves may read a texture's level 1 or higher.
+fn push_fields(dev: &Device, d: &V, libs: &mut HashMap<String, Library>, blobs: &Path, fns: [&RecFnOf; 2]) -> Result<(PushFields, bool), String> {
+    let mut f = |f: &RecFnOf| -> Result<FunctionDescriptor, String> {
+        if !libs.contains_key(&f.library) {
+            let b = std::fs::read(blobs.join(&f.library)).map_err(|_| "no library".to_string())?;
+            libs.insert(f.library.clone(), Library::parse(&b).map_err(|e| format!("{e:?}"))?);
+        }
+        let mut x = FunctionDescriptor::new(libs[&f.library].function(&f.f.name).map_err(|e| format!("{e:?}"))?);
+        let mut c = FunctionConstantValues::defaults();
+        for (i, ty, b) in &f.f.constants {
+            c = c.with_index(*i, FunctionConstantValue::new(DataType::try_from(*ty).map_err(|e| format!("{e:?}"))?, b.clone()));
+        }
+        x.constants = c;
+        Ok(x)
+    };
+    let mut p = RenderPipelineDescriptor::new(StageSource::Function(f(fns[0])?));
+    p.fragment = Some(StageSource::Function(f(fns[1])?));
+    macro_rules! raw { ($t:ty, $v:expr, $k:expr) => { <$t>::try_from($v.n($k, 0) as u32).map_err(|e| format!("{e:?}"))? } }
+    for c in d.get("colors").list() {
+        let [i, x] = c.list() else { continue };
+        if x.n("pixelFormat", 0) == 0 { continue }
+        let mut q = ColorAttachmentDescriptor::new(raw!(PixelFormat, x, "pixelFormat"));
+        q.blending_enabled = x.n("blendingEnabled", 0) != 0;
+        (q.source_rgb_blend_factor, q.destination_rgb_blend_factor) = (raw!(BlendFactor, x, "sourceRgbBlendFactor"), raw!(BlendFactor, x, "destinationRgbBlendFactor"));
+        (q.source_alpha_blend_factor, q.destination_alpha_blend_factor) = (raw!(BlendFactor, x, "sourceAlphaBlendFactor"), raw!(BlendFactor, x, "destinationAlphaBlendFactor"));
+        (q.rgb_blend_operation, q.alpha_blend_operation) = (raw!(BlendOperation, x, "rgbBlendOperation"), raw!(BlendOperation, x, "alphaBlendOperation"));
+        q.write_mask = raw!(ColorWriteMask, x, "writeMask");
+        p.color_attachments[i.int().unwrap() as usize] = Some(q);
+    }
+    let vd = d.get("vertexDescriptor");
+    if let V::Map(_) = vd {
+        let mut o = VertexDescriptor::new();
+        for l in vd.get("layouts").list() {
+            let mut y = VertexBufferLayoutDescriptor::new(Some(l.n("stride", 0) as u32));
+            (y.step_function, y.step_rate) = (raw!(VertexStepFunction, l, "stepFunction"), l.n("stepRate", 1) as u32);
+            o.layouts.insert(l.n("bufferIndex", 0) as u32, y);
+        }
+        for t in vd.get("attributes").list() {
+            o.attributes.insert(t.n("attributeIndex", 0) as u32, VertexAttributeDescriptor::new(raw!(VertexFormat, t, "format"), t.n("offset", 0) as u32, t.n("bufferIndex", 0) as u32));
+        }
+        p.vertex_descriptor = Some(o);
+    }
+    let r = dev.compile_render_pipeline(&p, &Budget::standard()).map_err(|e| format!("{e:?}"))?;
+    let mut out = PushFields { bindings: r.vertex_input.bindings.iter().map(|b| (b.binding, b.buffer_index, match b.stride { VertexStride::Static(s) => Some(s), _ => None })).collect(), ..Default::default() };
+    let mut levels = false;
+    for q in &r.interface.push {
+        let at = match q.stage { Stage::Vertex => 0, Stage::Fragment => 1, s => return Err(format!("stage {s:?}")) };
+        if let Some((o, n)) = q.push_range {
+            out.len = out.len.max(o + n);
+            out.ranges[at] = Some((o, o + n));
+        }
+        for x in &q.fields {
+            let (in_block, offset) = match x.loc { PushLoc::Push { offset } => (false, offset), PushLoc::ArgumentTable { offset } => (true, offset), _ => return Err("a push place".into()) };
+            let value = match x.field {
+                PushField::ArgumentTableAddress => { out.blocks[at] = Some((q.argument_table_size, offset)); continue }
+                PushField::SlotGuestBase(s) => match s.class {
+                    SlotClass::Buffer => PushValue::Buffer { slot: s.index, mask: 0 },
+                    SlotClass::Texture => PushValue::Texture { slot: s.index },
+                    SlotClass::Sampler => PushValue::Sampler { slot: s.index },
+                },
+                PushField::SlotBounds(s) => PushValue::Bounds { slot: s.index },
+                PushField::ZeroAddress => PushValue::ZeroAddress,
+                PushField::ConstexprSampler(c) => {
+                    let s = c.constexpr_sampler(dev.profile()).map_err(|e| format!("{e:?}"))?.ok_or("a sampler without a state")?;
+                    levels |= s.max_lod >= 0.5;
+                    PushValue::ConstexprSampler
+                }
+                PushField::FetchedColor { color, .. } => PushValue::FetchedColor { color },
+                PushField::TextureIntegerChannels(_) => PushValue::Other("TextureIntegerChannels"),
+                PushField::BicubicTexels(_) => PushValue::Other("BicubicTexels"),
+                PushField::TextureLevels(_) => PushValue::Other("TextureLevels"),
+                PushField::TextureLevelBase(_) => PushValue::Other("TextureLevelBase"),
+                PushField::VertexBufferStride(_) => PushValue::Other("VertexBufferStride"),
+                PushField::AlphaTestReference => PushValue::Other("AlphaTestReference"),
+                _ => PushValue::Other("another"),
+            };
+            out.fields.push(PushFieldAt { stage: at, offset, in_block, value });
+        }
+    }
+    Ok((out, levels))
+}
+
+#[derive(Clone, Default)]
+struct RecFnOf { library: String, f: Arc<RecFn> }
+
+/// The recording's objects, as far as a pass names them.
+#[derive(Default)]
+struct World {
+    libraries: HashMap<u64, String>,
+    functions: HashMap<u64, RecFnOf>,
+    pipelines: HashMap<u64, Arc<RecPipeline>>,
+    /// Those whose own samplers may read levels.
+    levels: HashSet<u64>,
+    /// Why metal2vulkan gave no push block, by pipeline.
+    without: BTreeMap<String, usize>,
+    descriptors: HashMap<u64, V>,
+    textures: HashMap<u64, RecTexture>,
+    buffers: HashMap<u64, u64>,
+    samplers: HashMap<u64, ([u64; 3], RecSampler)>,
+    /// Depth states that test or write.
+    depth: HashMap<u64, bool>,
+    passes: HashMap<u64, Vec<(u64, V)>>,
+}
+
+fn texture(d: &V) -> RecTexture {
+    let mut t = RecTexture::default();
+    (t.texture_type, t.pixel_format, t.width, t.height) = (d.n("textureType", 2), d.n("pixelFormat", 0), d.n("width", 0), d.n("height", 0));
+    (t.depth, t.mipmap_level_count, t.sample_count, t.array_length, t.usage) = (d.n("depth", 1), d.n("mipmapLevelCount", 1), d.n("sampleCount", 1), d.n("arrayLength", 1), d.n("usage", 0));
+    t
+}
+
+struct Pass {
+    frame: u64,
+    rec: PassRecord,
+    depth: bool,
+    /// The offload hook never hands this pass over: what colour 0 is.
+    hidden: Option<&'static str>,
+}
+
+/// Every render pass of the recording, as the offload hook records one.
+fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
+    let mut files: Vec<_> = std::fs::read_dir(dir.join("m0")).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "m2vr")).collect();
+    files.sort();
+    let mut w = World::default();
+    let (mut names, mut frame, mut out) = (Vec::new(), 0, Vec::new());
+    let mut open: HashMap<u64, Pass> = HashMap::new();
+    let (mut libs, mut made): (_, HashMap<String, Option<(PushFields, bool)>>) = (HashMap::new(), HashMap::new());
+    for f in files {
+        let data = std::fs::read(&f).unwrap();
+        assert_eq!(&data[..8], b"M2VRSTRM");
+        let mut r = Reader { d: &data, p: 16 };
+        while r.p < data.len() {
+            let (kind, n) = (r.take(1)[0], r.len());
+            if r.p + n > data.len() { eprintln!("{}: cut short", f.display()); break }
+            let mut p = Reader { d: r.take(n), p: 0 };
+            match kind { 1 => { names.push(String::from_utf8_lossy(p.d).into_owned()); continue } 3 => {} _ => continue }
+            let sel = names[p.len() - 1].clone();
+            if sel == "m2v.write" { continue }
+            let (on, made_id) = (p.varint() as u64, p.varint() as u64);
+            let n = p.len();
+            let a: Vec<V> = (0..n).map(|_| p.value(&names)).collect();
+            if let Some(e) = open.get_mut(&on) {
+                if sel == "endEncoding" { out.push(open.remove(&on).unwrap()) } else { command(&mut e.rec, &w, &sel, &a) }
+                continue;
+            }
+            match sel.as_str() {
+                "m2v.present" => frame += 1,
+                "newLibraryWithData:error:" => { w.libraries.insert(made_id, a[0].text().into()); }
+                "newFunctionWithName:constantValues:error:" | "newFunctionWithName:" => {
+                    let constants = a.get(1).map_or(&[][..], |c| c.list()).iter().map(|c| {
+                        let ty = c.n("dataType", 0) as u32;
+                        // The recording pads every value: MTLDataType's vectors of 1 to 4 components, in runs of four codes.
+                        let size = match ty { 3..=6 => 4 * (ty as usize - 2), 29..=36 => 4 * ((ty as usize - 29) % 4 + 1), 16..=19 => 2 * (ty as usize - 15), 37..=44 => 2 * ((ty as usize - 37) % 4 + 1),
+                            45..=56 => (ty as usize - 45) % 4 + 1, _ => usize::MAX };
+                        (c.n("index", 0) as u32, ty, c.get("value").list().iter().take(size).map(|b| b.int().unwrap() as u8).collect())
+                    }).collect();
+                    w.functions.insert(made_id, RecFnOf { library: w.libraries.get(&on).cloned().unwrap_or_default(),
+                        f: Arc::new(RecFn { library_hash: None, name: a[0].text().into(), constants }) });
+                }
+                "newRenderPipelineStateWithDescriptor:error:" => {
+                    let d = &a[0];
+                    let of = |k: &str| d.get(k).obj().and_then(|o| w.functions.get(&o).cloned());
+                    let (v, fr) = (of("vertex").unwrap_or_default(), of("fragment"));
+                    let mut q = RecPipeline { vertex: v.f.clone(), fragment: fr.as_ref().map(|f| f.f.clone()), ..Default::default() };
+                    for c in d.get("colors").list() {
+                        let (i, x) = (c.list()[0].int().unwrap(), &c.list()[1]);
+                        if x.n("pixelFormat", 0) == 0 { continue }
+                        q.colors.push((i, x.n("pixelFormat", 0)));
+                        q.write_masks.push((i, x.n("writeMask", 15)));
+                        if x.n("blendingEnabled", 0) != 0 {
+                            let k = ["sourceRgbBlendFactor", "destinationRgbBlendFactor", "rgbBlendOperation", "sourceAlphaBlendFactor", "destinationAlphaBlendFactor", "alphaBlendOperation", "writeMask"];
+                            q.blends.push((i, k.map(|k| x.n(k, 0))));
+                        }
+                    }
+                    (q.raster_sample_count, q.depth_pixel_format, q.stencil_pixel_format) = (d.n("rasterSampleCount", 1), d.n("depthPixelFormat", 0), d.n("stencilPixelFormat", 0));
+                    let vd = d.get("vertexDescriptor");
+                    q.steps = vd.get("layouts").list().iter().map(|l| (l.n("bufferIndex", 0), l.n("stepFunction", 1), l.n("stepRate", 1))).collect();
+                    if let V::Map(_) = vd {
+                        q.vertex_layout = Some((vd.get("layouts").list().iter().map(|l| (l.n("bufferIndex", 0), l.n("stride", 0))).collect(),
+                            vd.get("attributes").list().iter().map(|t| (t.n("attributeIndex", 0), t.n("format", 0), t.n("offset", 0), t.n("bufferIndex", 0))).collect()));
+                    }
+                    if let Some(fr) = fr {
+                        let key = format!("{} {} {:?} {:?} {:?} {:?} {:?} {:?}", v.library, fr.library, q.vertex, q.fragment, q.colors, q.blends, q.write_masks, (&q.vertex_layout, &q.steps));
+                        let made = made.entry(key).or_insert_with(|| push_fields(dev, d, &mut libs, &dir.join("blobs"), [&v, &fr]).map_err(|e| {
+                            *w.without.entry(format!("{}+{}: {}", v.f.name, fr.f.name, e.chars().take(110).collect::<String>())).or_default() += 1;
+                        }).ok());
+                        if made.as_ref().is_some_and(|m| m.1) { w.levels.insert(made_id); }
+                        q.push = made.as_ref().map(|m| m.0.clone());
+                    }
+                    w.pipelines.insert(made_id, Arc::new(q));
+                }
+                "m2v.textureDescriptor" => { w.descriptors.insert(made_id, a[0].clone()); }
+                s if s.starts_with("newTextureWithDescriptor:") || s.starts_with("newLinearTextureWithDescriptor:") => {
+                    // On a heap or a buffer the descriptor is the first argument too; one of another place names it by its receiver.
+                    if let Some(d) = [a[0].obj(), Some(on)].into_iter().flatten().find_map(|o| w.descriptors.get(&o)) {
+                        w.textures.insert(made_id, texture(d));
+                    }
+                }
+                s if s.starts_with("newTextureViewWithPixelFormat:") => if let Some(base) = w.textures.get(&on) {
+                    let mut t = base.clone();
+                    t.pixel_format = a[0].int().unwrap();
+                    if s.contains("levels:slices:") {
+                        let of = |v: &V| (v.n("location", 0), v.n("length", 1));
+                        let (l, s) = (of(&a[2]), of(&a[3]));
+                        t.texture_type = a[1].int().unwrap();
+                        (t.width, t.height, t.mipmap_level_count) = ((t.width >> l.0).max(1), (t.height >> l.0).max(1), l.1);
+                        t.array_length = if t.texture_type == 2 { 1 } else { s.1 };
+                    }
+                    w.textures.insert(made_id, t);
+                },
+                "newBufferWithLength:options:" => { w.buffers.insert(made_id, a[0].int().unwrap()); }
+                "newBufferWithDescriptor:" => { w.buffers.insert(made_id, a[0].n("length", 0)); }
+                "m2v.newBufferInBlock:offset:length:options:" => { w.buffers.insert(made_id, a[2].int().unwrap()); }
+                "newSamplerStateWithDescriptor:" => {
+                    let d = &a[0];
+                    let s = RecSampler { address: [d.n("sAddressMode", 0), d.n("tAddressMode", 0), d.n("rAddressMode", 0)], border_color: d.n("borderColor", 0), normalized: d.n("normalizedCoordinates", 1) != 0,
+                        lod: ["lodMinClamp", "lodMaxClamp", "lodBias"].map(|k| (d.get(k).float() as f32).to_bits()), lod_average: d.n("lodAverage", 0) != 0, max_anisotropy: d.n("maxAnisotropy", 1) as u32,
+                        compare: d.n("compareFunction", 0), reduction: d.n("reductionMode", 0), element: 1, word: 0 };
+                    w.samplers.insert(made_id, (["minFilter", "magFilter", "mipFilter"].map(|k| d.n(k, 0)), s));
+                }
+                "newDepthStencilStateWithDescriptor:" => {
+                    let d = &a[0];
+                    let face = |f: &V| f.n("stencilCompareFunction", 7) == 7 && f.n("depthStencilPassOperation", 0) == 0 && f.n("depthFailureOperation", 0) == 0 && f.n("stencilFailureOperation", 0) == 0;
+                    w.depth.insert(made_id, d.n("depthCompareFunction", 7) != 7 || d.n("depthWriteEnabled", 0) != 0 || !face(d.get("front")) || !face(d.get("back")));
+                }
+                "MTLRenderPassDescriptor.new" | "MTLRenderPassDescriptor.renderPassDescriptor" => { w.passes.insert(made_id, vec![]); }
+                "m2v.setColorAttachment" => if let Some(p) = w.passes.get_mut(&on) {
+                    let i = a[0].int().unwrap();
+                    p.retain(|x| x.0 != i);
+                    p.push((i, a[1].clone()));
+                },
+                "m2v.setDepthAttachment" | "m2v.setStencilAttachment" => if let Some(p) = w.passes.get_mut(&on) { p.push((99, V::Nil)) },
+                "renderCommandEncoderWithDescriptor:" => {
+                    let mut rec = PassRecord::default();
+                    let d = &w.passes[&a[0].obj().unwrap()];
+                    let mut hidden = None;
+                    for (i, c) in d.iter().filter(|c| c.0 != 99) {
+                        let Some(t) = c.get("texture").obj() else { continue };
+                        let Some(mut x) = w.textures.get(&t).cloned() else { continue };
+                        // The hook leaves such an attachment out of the record. Here it is a texture of its own, of the level's size.
+                        let level = c.n("level", 0);
+                        let t = if level != 0 || c.n("slice", 0) != 0 {
+                            if *i == 0 { hidden = Some("a level") }
+                            (x.width, x.height, x.mipmap_level_count) = ((x.width >> level).max(1), (x.height >> level).max(1), 1);
+                            1 << 40 | level << 32 | t
+                        } else { t };
+                        rec.textures.insert(t, x);
+                        let k = c.get("clearColor");
+                        rec.colors.push(RecAttachment { index: *i, texture: t, load: c.n("loadAction", 0), store: c.n("storeAction", 0),
+                            clear: ["red", "green", "blue", "alpha"].map(|x| k.get(x).float().to_bits()) });
+                    }
+                    // rt_platform/command.rs `offer_pass`: colour 0 at level 0, slice 0, of a format `offload::bytes_per_pixel` knows.
+                    if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some()) {
+                        hidden = hidden.or(Some("a format"));
+                    }
+                    open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden });
+                }
+                _ => {}
+            }
+        }
+    }
+    (w, out)
+}
+
+fn leak(s: &str) -> &'static str {
+    static ALL: std::sync::Mutex<BTreeSet<&'static str>> = std::sync::Mutex::new(BTreeSet::new());
+    let mut all = ALL.lock().unwrap();
+    if let Some(x) = all.get(s) { return x }
+    let x = Box::leak(s.to_owned().into_boxed_str());
+    all.insert(x);
+    x
+}
+
+/// As `offload_rec::note` records it.
+fn command(rec: &mut PassRecord, w: &World, sel: &str, a: &[V]) {
+    let n = |i: usize| a[i].int().unwrap();
+    let mut buffer = |v: &V| { let id = v.obj()?; let len = *w.buffers.get(&id)?; rec.buffers.entry(id).or_insert_with(|| RecBuffer::new(len, || None)); Some(id) };
+    let c = match sel {
+        "release" | "retain" | "setLabel:" => return,
+        "setRenderPipelineState:" => {
+            let id = a[0].obj().filter(|id| w.pipelines.contains_key(id));
+            if let Some(id) = id { rec.pipelines.entry(id).or_insert_with(|| w.pipelines[&id].clone()); }
+            RecCmd::Pipeline(id)
+        }
+        "setVertexBuffer:offset:atIndex:" if a[0].obj().is_some() => RecCmd::VertexBuffer { buffer: buffer(&a[0]).unwrap_or(0), offset: n(1), index: n(2) },
+        "setFragmentBuffer:offset:atIndex:" if a[0].obj().is_some() => RecCmd::FragmentBuffer { buffer: buffer(&a[0]).unwrap_or(0), offset: n(1), index: n(2) },
+        "setVertexBufferOffset:atIndex:" => RecCmd::VertexBufferOffset { offset: n(0), index: n(1) },
+        "setFragmentBufferOffset:atIndex:" => RecCmd::FragmentBufferOffset { offset: n(0), index: n(1) },
+        "setFragmentTexture:atIndex:" => {
+            let t = a[0].obj();
+            if let Some(x) = t.and_then(|t| w.textures.get(&t)) { rec.textures.insert(t.unwrap(), x.clone()); }
+            RecCmd::FragmentTexture { texture: t, index: n(1) }
+        }
+        "setFragmentSamplerStates:withRange:" => {
+            for (k, s) in a[0].list().iter().enumerate() {
+                let s = s.obj().and_then(|s| w.samplers.get(&s));
+                rec.cmds.push(RecCmd::FragmentSampler { filters: s.map(|s| s.0), index: a[1].n("location", 0) + k as u64, sampler: s.map(|s| s.1) });
+            }
+            return;
+        }
+        "setViewport:" => RecCmd::Viewport(["originX", "originY", "width", "height", "znear", "zfar"].map(|k| a[0].get(k).float().to_bits())),
+        "setScissorRect:" => RecCmd::Scissor(["x", "y", "width", "height"].map(|k| a[0].n(k, 0))),
+        "setCullMode:" => RecCmd::CullMode(n(0)),
+        "setFrontFacingWinding:" => RecCmd::FrontFacing(n(0)),
+        "setDepthStencilState:" => RecCmd::DepthStencil { disabled: !a[0].obj().and_then(|d| w.depth.get(&d)).copied().unwrap_or(false) },
+        "drawPrimitives:vertexStart:vertexCount:" => RecCmd::Draw { primitive: n(0), start: n(1), count: n(2) },
+        "drawPrimitives:vertexStart:vertexCount:instanceCount:" => RecCmd::DrawInstanced { primitive: n(0), start: n(1), count: n(2), instances: n(3) },
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:" =>
+            RecCmd::DrawIndexed { primitive: n(0), count: n(1), index_type: n(2), buffer: buffer(&a[3]).unwrap_or(0), offset: n(4) },
+        "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:" =>
+            RecCmd::DrawIndexedInstanced { primitive: n(0), count: n(1), index_type: n(2), buffer: buffer(&a[3]).unwrap_or(0), offset: n(4), instances: n(5) },
+        s => RecCmd::Other(leak(s)),
+    };
+    rec.cmds.push(c);
+}
+
+/// The reason as counted: its class, with what tells two of one class apart; pipeline names left out.
+fn reason(no: &No) -> String {
+    let d = no.1.rsplit_once(": ").map_or(no.1.as_str(), |x| x.1);
+    match no.0.as_str() {
+        "ui-attachments" | "ui-store" | "ui-clear-colour" | "ui-depth" | "ui-cull" | "ui-vertex-step" | "ui-primitive" | "ui-pipeline" | "ui-push" | "ui-texture-type" | "ui-texture" => format!("{}: {d}", no.0),
+        "ui-size" if d.contains("reads") => "ui-size: bytes read".into(),
+        c => c.into(),
+    }
+}
+
+/// Takes what `no` names out of the record. False: nothing here can.
+fn lift(r: &mut PassRecord, no: &No) -> bool {
+    const SPARE: u64 = u64::MAX;
+    let pipes = |r: &mut PassRecord, f: &dyn Fn(&mut RecPipeline)| r.pipelines.values_mut().for_each(|p| f(Arc::make_mut(p)));
+    let push = |r: &mut PassRecord, f: &dyn Fn(&mut PushFields)| pipes(r, &|p| if let Some(x) = &mut p.push { f(x) });
+    let class = no.0.split(':').next().unwrap();
+    // Colour 0 gets a number of its own: the pass may sample the same texture.
+    let c0 = |r: &mut PassRecord, f: &dyn Fn(&mut RecTexture)| if let Some(t) = r.colors.iter().find(|c| c.index == 0).map(|c| c.texture) { f(r.textures.get_mut(&t).unwrap()) };
+    match class {
+        "ui-target-format" => {
+            c0(r, &|t| t.pixel_format = 80);
+            pipes(r, &|p| if let Some(c) = p.colors.iter_mut().find(|c| c.0 == 0) { c.1 = 80 });
+        }
+        "ui-attachments" => {
+            if !r.colors.iter().any(|c| c.index == 0) || r.colors.iter().any(|c| !r.textures.contains_key(&c.texture)) { return false }
+            r.colors.retain(|c| c.index == 0);
+            pipes(r, &|p| p.colors = vec![(0, 80)]);
+        }
+        "ui-samples" => { c0(r, &|t| (t.texture_type, t.sample_count) = (2, 1)); pipes(r, &|p| p.raster_sample_count = 1); }
+        "ui-size" if no.1.contains("reads") => return false,
+        "ui-size" => {
+            c0(r, &|t| (t.width, t.height) = (780, 1740));
+            r.cmds.retain(|c| !matches!(c, RecCmd::Viewport(_) | RecCmd::Scissor(_)));
+        }
+        "ui-store" => r.colors.iter_mut().for_each(|c| c.store = (c.index == 0) as u64),
+        "ui-load" => r.colors.iter_mut().filter(|c| c.index != 0).for_each(|c| c.load = 0),
+        "ui-clear-colour" => r.colors.iter_mut().for_each(|c| c.clear = [0; 4]),
+        "ui-depth" => pipes(r, &|p| (p.depth_pixel_format, p.stencil_pixel_format) = (0, 0)),
+        "ui-vertex-step" => pipes(r, &|p| p.steps.iter_mut().for_each(|s| (s.1, s.2) = (1, 1))),
+        "ui-push" => pipes(r, &|p| {
+            let x = p.push.get_or_insert_default();
+            x.blocks = [None; 2];
+            x.fields.retain(|f| !f.in_block && !matches!(f.value, PushValue::Other(_)));
+        }),
+        "ui-vertex-texture" => push(r, &|x| x.fields.retain(|f| f.stage == 1 || !matches!(f.value, PushValue::Texture { .. } | PushValue::Sampler { .. }))),
+        "ui-vertex" => push(r, &|x| x.bindings.iter_mut().for_each(|b| b.2 = b.2.or(Some(16)))),
+        "ui-command" => { let s = no.0["ui-command:".len()..].to_owned(); r.cmds.retain(|c| !matches!(c, RecCmd::Other(x) if *x == s)) }
+        "ui-primitive" => r.cmds.iter_mut().for_each(|c| match c {
+            RecCmd::Draw { primitive, .. } | RecCmd::DrawInstanced { primitive, .. } | RecCmd::DrawIndexed { primitive, .. } | RecCmd::DrawIndexedInstanced { primitive, .. } => *primitive = 3,
+            _ => {}
+        }),
+        "ui-instances" => r.cmds.iter_mut().for_each(|c| if let RecCmd::DrawInstanced { instances, .. } | RecCmd::DrawIndexedInstanced { instances, .. } = c { *instances = 1 }),
+        "ui-cull" => r.cmds.retain(|c| !matches!(c, RecCmd::CullMode(_) | RecCmd::FrontFacing(_))),
+        "ui-viewport" => r.cmds.retain(|c| !matches!(c, RecCmd::Viewport(_))),
+        "ui-texture-type" => r.textures.values_mut().for_each(|t| (t.texture_type, t.sample_count, t.depth, t.array_length) = (2, 1, 1, 1)),
+        "ui-texture-format" => {
+            let f: u64 = no.0["ui-texture-format:".len()..].parse().unwrap();
+            r.textures.values_mut().filter(|t| t.pixel_format == f).for_each(|t| t.pixel_format = 80);
+        }
+        "ui-mipmaps" => r.textures.values_mut().for_each(|t| t.mipmap_level_count = 1),
+        "ui-texture" | "ui-buffer" | "ui-sampler" => {
+            // Something of the kind at every slot nothing is bound at, and in place of what cannot be.
+            if r.textures.contains_key(&SPARE) && class == "ui-texture" || r.buffers.contains_key(&SPARE) && class == "ui-buffer" { return false }
+            let mut t = RecTexture::default();
+            (t.texture_type, t.pixel_format, t.width, t.height, t.depth, t.mipmap_level_count, t.sample_count, t.array_length) = (2, 80, 8, 8, 1, 1, 1, 1);
+            let own: Vec<u64> = r.colors.iter().map(|c| c.texture).collect();
+            let known: BTreeSet<u64> = r.textures.keys().copied().collect();
+            r.textures.insert(SPARE, t);
+            r.buffers.insert(SPARE, RecBuffer::new(1 << 16, || None));
+            let sampler = RecSampler { element: 1, ..Default::default() };
+            for c in &mut r.cmds {
+                match c {
+                    RecCmd::FragmentTexture { texture, .. } if texture.is_none_or(|t| own.contains(&t) || !known.contains(&t)) => *texture = Some(SPARE),
+                    RecCmd::FragmentSampler { filters, sampler: s, .. } if s.is_none() => (*filters, *s) = (Some([0; 3]), Some(sampler)),
+                    RecCmd::VertexBuffer { buffer, offset, .. } | RecCmd::FragmentBuffer { buffer, offset, .. } if class == "ui-buffer" => (*buffer, *offset) = (SPARE, 0),
+                    _ => {}
+                }
+            }
+            let all = (0..32).flat_map(|index| [RecCmd::VertexBuffer { buffer: SPARE, offset: 0, index }, RecCmd::FragmentBuffer { buffer: SPARE, offset: 0, index },
+                RecCmd::FragmentTexture { texture: Some(SPARE), index }, RecCmd::FragmentSampler { filters: Some([0; 3]), index, sampler: Some(sampler) }]);
+            let rest = std::mem::take(&mut r.cmds);
+            r.cmds = all.chain(rest).collect();
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let since: u64 = a.iter().position(|x| x == "--since-frame").map_or(1245, |i| a[i + 1].parse().unwrap());
+    let dev = Device::from_queries(DeviceDescription::from_khronos_json(&std::fs::read_to_string(&a[1]).unwrap(), None).unwrap()).unwrap();
+    let (w, all) = passes(Path::new(&a[0]), &dev);
+    println!("{} passes in all; {} pipelines, {} without a push block:", all.len(), w.pipelines.len(), w.without.values().sum::<usize>());
+    for (k, n) in &w.without { println!("  {n} {k}") }
+
+    if a.iter().any(|x| x == "--push") {
+        let mut v: Vec<String> = w.pipelines.values().filter_map(|p| Some((p, p.push.as_ref()?))).map(|(p, f)| format!("{}+{} {f:?}", p.vertex.name, p.fragment.as_ref().map_or("", |x| x.name.as_str()))).collect();
+        v.sort();
+        v.dedup();
+        for x in v { println!("PUSH {x}") }
+        return;
+    }
+
+    let sampled = |_: &RecTexture| Some((0, [2, 3, 4, 5]));
+    // The host's own present pass is no pass of iOS's.
+    let own = |p: &Pass| p.rec.pipelines.values().any(|x| x.vertex.name == "displayPresentVertex");
+    let used: Vec<&Pass> = all.iter().filter(|p| p.frame >= since && !own(p)).collect();
+    struct Row { sort: usize, draws: u64, first: Option<String>, all: BTreeSet<String>, detail: Vec<(String, String)> }
+    let rows: Vec<Row> = used.iter().map(|p| {
+        let c0 = p.rec.colors.iter().find(|c| c.index == 0);
+        let load = c0.map_or(3, |c| c.load);
+        let mut row = Row { sort: [2, 1, 0, 3][load.min(3) as usize], draws: smelt_platform::bridge::draws(&p.rec), first: None, all: BTreeSet::new(), detail: vec![] };
+        let mut r = p.rec.clone();
+        let mut step = 0;
+        // `uipass::build`'s limits, on the draws as they are.
+        let t: u64 = p.rec.cmds.iter().map(|c| {
+            let (primitive, count, instances) = match *c {
+                RecCmd::Draw { primitive, count, .. } | RecCmd::DrawIndexed { primitive, count, .. } => (primitive, count, 1),
+                RecCmd::DrawInstanced { primitive, count, instances, .. } | RecCmd::DrawIndexedInstanced { primitive, count, instances, .. } => (primitive, count, instances),
+                _ => return 0,
+            };
+            instances * match primitive { 4 => count.saturating_sub(2), 3 => count / 3, _ => 0 }
+        }).sum();
+        if t > smelt_platform::pvrexec::MAX_TRIANGLES_PER_PASS { row.all.insert("ui-limit: triangles".into()); row.detail.push(("ui-limit: triangles".into(), format!("{t}"))); }
+        if row.draws as usize > smelt_platform::pvrexec::MAX_IOS_DRAWS_PER_PASS { row.all.insert("ui-limit: draws".into()); }
+        loop {
+            match plan(&r, sampled) {
+                Ok(_) => break,
+                Err(no) => {
+                    let mut k = reason(&no);
+                    // First only the samplers that stay at level 0.
+                    if k == "ui-mipmaps" {
+                        let plain: Vec<u64> = r.pipelines.keys().copied().filter(|id| !w.levels.contains(id)).collect();
+                        let mut any = false;
+                        for id in plain {
+                            if let Some(x) = &mut Arc::make_mut(r.pipelines.get_mut(&id).unwrap()).push {
+                                let n = x.fields.len();
+                                x.fields.retain(|f| f.value != PushValue::ConstexprSampler);
+                                any |= n != x.fields.len();
+                            }
+                        }
+                        k = "ui-mipmaps: a sampler that reads levels".into();
+                        if any && plan(&r, sampled).map_err(|e| reason(&e)).err().as_deref() != Some("ui-mipmaps") {
+                            k = "ui-mipmaps: samplers of level 0 alone".into();
+                            row.detail.push((k.clone(), String::new()));
+                            row.all.insert(k);
+                            continue;
+                        }
+                    }
+                    row.detail.push((k.clone(), no.1.clone()));
+                    row.all.insert(k);
+                    step += 1;
+                    if step > 40 || !lift(&mut r, &no) { row.all.insert("(nothing after it was looked at)".into()); break }
+                }
+            }
+        }
+        if let Some(what) = p.hidden { row.all.insert(format!("hook: not offered, colour 0 is {what}")); }
+        if p.depth { row.all.insert("(has a depth attachment)".into()); }
+        row.first = row.detail.first().map(|x| x.0.clone());
+        row
+    }).collect();
+    let real = |r: &Row| r.all.iter().filter(|x| !x.starts_with('(')).cloned().collect::<BTreeSet<_>>();
+    for (sort, name) in ["CLEAR", "LOAD", "DONTCARE", "no colour 0", "ALL"].iter().enumerate() {
+        let of: Vec<&Row> = rows.iter().filter(|r| sort == 4 || r.sort == sort).collect();
+        if of.is_empty() { continue }
+        let (n, d) = (of.len(), of.iter().map(|r| r.draws).sum::<u64>());
+        let share = |x: &[&Row]| { let y: u64 = x.iter().map(|r| r.draws).sum(); format!("{:6} passes {:5.1} %  {:7} draws {:5.1} %", x.len(), 100.0 * x.len() as f64 / n as f64, y, 100.0 * y as f64 / d.max(1) as f64) };
+        println!("\n== {name}: {n} passes, {d} draws");
+        println!("{} | taken", share(&of.iter().copied().filter(|r| real(r).is_empty()).collect::<Vec<_>>()));
+        let keys: BTreeSet<String> = of.iter().flat_map(|r| r.all.iter().cloned()).collect();
+        let mut lines: Vec<(usize, String)> = keys.iter().map(|k| {
+            let has: Vec<&Row> = of.iter().copied().filter(|r| r.all.contains(k)).collect();
+            let first = has.iter().filter(|r| r.first.as_ref() == Some(k)).count();
+            let alone: Vec<&Row> = has.iter().copied().filter(|r| real(r).len() == 1).collect();
+            (has.len(), format!("{} | {k} | first {first} | alone {}, {} draws", share(&has), alone.len(), alone.iter().map(|r| r.draws).sum::<u64>()))
+        }).collect();
+        lines.sort_by_key(|x| std::cmp::Reverse(x.0));
+        for l in &lines { println!("{}", l.1) }
+        // The best next set to lift, again and again.
+        println!("-- lifted one set after the other:");
+        let mut open: BTreeSet<String> = BTreeSet::new();
+        for _ in 0..14 {
+            let mut sets: BTreeMap<BTreeSet<String>, (usize, u64)> = BTreeMap::new();
+            for r in &of {
+                let left: BTreeSet<String> = real(r).difference(&open).cloned().collect();
+                if !left.is_empty() { let e = sets.entry(left).or_default(); e.0 += 1; e.1 += r.draws; }
+            }
+            // What a set opens counts the passes of its subsets too.
+            let Some((best, _)) = sets.keys().map(|s| (s.clone(), sets.iter().filter(|(k, _)| k.is_subset(s)).map(|x| x.1.0).sum::<usize>() as f64 / s.len() as f64)).max_by(|a, b| a.1.total_cmp(&b.1)) else { break };
+            open.extend(best.iter().cloned());
+            println!("{} | + {}", share(&of.iter().copied().filter(|r| real(r).is_subset(&open)).collect::<Vec<_>>()), best.into_iter().collect::<Vec<_>>().join(" + "));
+        }
+    }
+    // Which details each reason was given with.
+    println!("\n== details");
+    let mut det: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (k, d) in rows.iter().flat_map(|r| &r.detail) { *det.entry((k.clone(), d.clone())).or_default() += 1 }
+    let mut det: Vec<_> = det.into_iter().collect();
+    det.sort_by_key(|x| (x.0.0.clone(), std::cmp::Reverse(x.1)));
+    let mut last = (String::new(), 0);
+    for ((k, d), n) in det {
+        if last.0 != k { last = (k.clone(), 0) }
+        last.1 += 1;
+        if last.1 <= 12 { println!("{n:6} {k} [{}]", d.chars().take(150).collect::<String>()) }
+    }
+}
