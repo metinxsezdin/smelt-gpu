@@ -365,20 +365,24 @@ fn same_fn(k: &crate::objects::FnRef, r: &reims_vgpu_vulkan::offload::RecFn) -> 
     r.library_hash == Some(k.library_hash) && r.name == k.function && r.constants == k.constants
 }
 
+/// Whether `p` is a pipeline the vendor compiles as `key`'s.
+fn same_pipeline(key: &ProgKey, p: &reims_vgpu_vulkan::offload::RecPipeline) -> bool {
+    same_fn(&key.vertex, &p.vertex) && p.fragment.as_deref().is_some_and(|f| same_fn(&key.fragment, f))
+        && key.same_state(&p.colors, &p.blends, p.vertex_layout.as_ref().map(|(l, a)| (&l[..], &a[..])))
+}
+
 impl VendorDraw for PhoneDraw {
     fn run(&mut self, key: &ProgKey) -> Result<Snapshot, String> {
         use crate::vgrab_phone as ph;
         if ph::patched() == 0 {
             return Err(format!("{RETRY}no vendor ioctl slot patched"));
         }
-        let which = |p: &reims_vgpu_vulkan::offload::RecPipeline| {
-            same_fn(&key.vertex, &p.vertex) && p.fragment.as_deref().is_some_and(|f| same_fn(&key.fragment, f)) && p.colors == key.colors
-        };
+        let which = |p: &reims_vgpu_vulkan::offload::RecPipeline| same_pipeline(key, p);
         ph::arm();
         let r = reims_vgpu_vulkan::offload::scratch_draw(&which);
         let (mut snaps, others) = ph::disarm();
         match r {
-            None => Err(format!("{RETRY}no live pipeline of these functions and colours")),
+            None => Err(format!("{RETRY}no live pipeline of these functions, colours, blends and vertex layout")),
             Some(Err(e)) => Err(e),
             Some(Ok(())) if !snaps.is_empty() => {
                 // The kicks in the window can be iOS's: of ours, the first snapshot `find` takes, else the first (its refusal is the answer).
@@ -451,7 +455,7 @@ mod tests {
 
     fn key() -> ProgKey {
         let f = crate::objects::FnRef { library_hash: [0; 32], function: "m2v_fixed".into(), constants: Vec::new() };
-        ProgKey { vertex: f.clone(), fragment: f, colors: vec![(0, 80)] }
+        ProgKey { vertex: f.clone(), fragment: f, colors: vec![(0, 80)], blends: vec![], layout: Default::default() }
     }
 
     #[test]
@@ -546,6 +550,28 @@ mod tests {
         // Small buffers go first, in the order they were mapped (shadow16).
         assert_eq!(s.bufs.iter().map(|b| b.va).collect::<Vec<_>>(), vec![0x10000, 0x20000]);
         assert!(log.skipped[0].starts_with("BUDGET va 0x30000"));
+    }
+
+    /// The scratch draw is taken of a pipeline with the key's blending, write mask and vertex layout, not of the first one with
+    /// its functions.
+    #[test]
+    fn the_scratch_draw_is_the_keys_own_pipeline() {
+        use crate::objects::VertexLayout;
+        use reims_vgpu_vulkan::offload::{RecFn, RecPipeline};
+        let f = Arc::new(RecFn { library_hash: Some([0; 32]), name: "m2v_fixed".into(), constants: vec![] });
+        let p = |blends: Vec<(u64, [u64; 7])>, vertex_layout| RecPipeline { vertex: f.clone(), fragment: Some(f.clone()), colors: vec![(0, 80)], blends,
+            vertex_layout, raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0 };
+        let premul = |mask| vec![(0, [1, 5, 0, 1, 5, 0, mask])];
+        let (layouts, attributes) = (vec![(1, 48)], vec![(0, 31, 0, 1)]);
+        assert!(same_pipeline(&key(), &p(vec![], None)));
+        // No vertex descriptor and an empty one are the same.
+        assert!(same_pipeline(&key(), &p(vec![], Some((vec![], vec![])))));
+        assert!(!same_pipeline(&key(), &p(premul(15), None)));
+        assert!(!same_pipeline(&key(), &p(vec![], Some((layouts.clone(), attributes.clone())))));
+        let k = ProgKey { blends: premul(15), layout: VertexLayout { layouts: layouts.clone(), attributes: attributes.clone() }, ..key() };
+        assert!(same_pipeline(&k, &p(premul(15), Some((layouts.clone(), attributes.clone())))));
+        assert!(!same_pipeline(&k, &p(premul(7), Some((layouts, attributes.clone())))));
+        assert!(!same_pipeline(&k, &p(premul(15), Some((vec![(1, 32)], attributes)))));
     }
 
     #[test]

@@ -717,6 +717,19 @@ pub struct ProgKey {
     pub fragment: FnRef,
     /// (colour index, MTLPixelFormat) of the pass the pipeline draws into.
     pub colors: Vec<(u64, u64)>,
+    /// The attachments that blend, with their write masks: the vendor compiles both into the program. iOS makes pipelines that
+    /// differ in nothing else (20 of the 421 sets of functions, constants and formats in our recording). A mask without
+    /// blending is not here: the hook does not record it.
+    pub blends: Vec<(u64, crate::objects::Blend)>,
+    /// The vertex descriptor, which the vertex fetch is compiled for; empty for none.
+    pub layout: crate::objects::VertexLayout,
+}
+
+impl ProgKey {
+    /// Whether a pipeline of these colours, blends and vertex descriptor is compiled as this key's (its functions aside).
+    pub fn same_state(&self, colors: &[(u64, u64)], blends: &[(u64, crate::objects::Blend)], layout: Option<(&[(u64, u64)], &[(u64, u64, u64, u64)])>) -> bool {
+        self.colors == colors && self.blends == blends && (&self.layout.layouts[..], &self.layout.attributes[..]) == layout.unwrap_or_default()
+    }
 }
 
 /// A vendor-compiled program as our pass consumes it: its words and the GPU address they are placed at.
@@ -855,9 +868,9 @@ struct Ios {
     compiler: Box<dyn VendorCompiler>,
     gpu: Box<dyn IosGpu>,
     limits: Limits,
-    /// Pipelines (vertex, fragment) whose vendor compile was refused for good, with the refusal: a pass
+    /// Pipelines whose vendor compile was refused for good, with the refusal: a pass
     /// drawing with one is refused before translate (which copies every bound buffer) and the compile.
-    refused: Vec<(FnRef, FnRef, String)>,
+    refused: Vec<(ProgKey, String)>,
     /// Screen mode: the display pass's last job that went the full way.
     kept: Option<Kept>,
 }
@@ -955,7 +968,7 @@ impl PresentKey {
             return None;
         }
         // `Ios::plan` compiles for the pass's formats, not the pipeline's.
-        let prog = ProgKey { vertex: p.vertex.clone(), fragment: p.fragment.clone()?, colors: vec![(0, target.0)] };
+        let prog = ProgKey { vertex: p.vertex.clone(), fragment: p.fragment.clone()?, colors: vec![(0, target.0)], blends: p.blends.clone(), layout: Default::default() };
         Some((PresentKey { cmds, prog, colors: p.colors.clone(), blends: p.blends.clone(), target, texture, indices, vertices }, tex_id))
     }
 }
@@ -984,9 +997,9 @@ enum Planned {
 /// `draw` without what belongs to its one frame. Every field is named, so that a new one is looked at here: a frame's own memory
 /// kept for the next would show an old picture.
 fn without_frame(draw: IosDrawPlan) -> IosDrawPlan {
-    let IosDrawPlan { vertex, fragment, blend, primitive, index, vertices, layout, vertex_buffers, fragment_buffers, fragment_textures,
+    let IosDrawPlan { vertex, fragment, blend, blends, primitive, index, vertices, layout, vertex_buffers, fragment_buffers, fragment_textures,
         fragment_tex0_bytes: _, vertex_data: _, fragment_samplers, viewport, scissor, vertex_program, fragment_program } = draw;
-    IosDrawPlan { vertex, fragment, blend, primitive, index, vertices, layout, vertex_buffers, fragment_buffers, fragment_textures,
+    IosDrawPlan { vertex, fragment, blend, blends, primitive, index, vertices, layout, vertex_buffers, fragment_buffers, fragment_textures,
         fragment_tex0_bytes: None, vertex_data: Vec::new(), fragment_samplers, viewport, scissor, vertex_program, fragment_program }
 }
 
@@ -1012,7 +1025,8 @@ impl Ios {
             let Some(pl) = list.refs.render_pipelines.get(id) else { continue };
             let pd = pl.0.d.lock();
             let Some(f) = pd.fragment.as_ref() else { continue };
-            if let Some((_, _, why)) = self.refused.iter().find(|(v, ff, _)| *v == pd.vertex && ff == f) {
+            let layout = pd.layout.as_ref().map(|l| (&l.layouts[..], &l.attributes[..]));
+            if let Some((_, why)) = self.refused.iter().find(|(k, _)| k.vertex == pd.vertex && k.fragment == *f && k.same_state(&pd.colors, &pd.blends, layout)) {
                 return Err(Step::Refuse(why.clone()));
             }
         }
@@ -1037,7 +1051,7 @@ impl Ios {
         colors.extend(job.more.iter().map(|a| (a.index, a.format)));
         let mut progs = Vec::new();
         for d in &job.draws {
-            let key = ProgKey { vertex: d.vertex.clone(), fragment: d.fragment.clone(), colors: colors.clone() };
+            let key = ProgKey { vertex: d.vertex.clone(), fragment: d.fragment.clone(), colors: colors.clone(), blends: d.blends.clone(), layout: d.layout.clone() };
             watch::set(4);
             let got = self.compiler.programs(&key);
             watch::set(3);
@@ -1048,9 +1062,9 @@ impl Ios {
                     // Kept unless it may go otherwise next time (vendorgrab::RETRY).
                     if let Step::Refuse(why) = &e
                         && !why.contains(crate::vendorgrab::RETRY)
-                        && !self.refused.iter().any(|(v, f, _)| *v == key.vertex && *f == key.fragment)
+                        && !self.refused.iter().any(|(k, _)| *k == key)
                     {
-                        self.refused.push((key.vertex.clone(), key.fragment.clone(), why.clone()));
+                        self.refused.push((key, why.clone()));
                     }
                     return Err(e);
                 }
@@ -1343,7 +1357,7 @@ mod tests {
     #[test]
     fn the_vulkan_compiler_refuses_until_extraction_is_measured() {
         let f = FnRef { library_hash: [0; 32], function: "v".into(), constants: Vec::new() };
-        let k = ProgKey { vertex: f.clone(), fragment: f, colors: vec![(0, 80)] };
+        let k = ProgKey { vertex: f.clone(), fragment: f, colors: vec![(0, 80)], blends: vec![], layout: Default::default() };
         assert!(matches!(VulkanCompiler.programs(&k), Err(Step::Refuse(_))));
     }
 
@@ -1811,6 +1825,29 @@ mod tests {
         let (i, k) = snap.find(*at, 8).unwrap();
         snap.bufs[i].words[k..k + 8].copy_from_slice(&e);
         vec![(va, RING.with(|r| r[REGION.get() as usize].clone()))]
+    }
+
+    /// Two pipelines that differ in blending alone are two vendor compiles, and the refusal of one is not the other's.
+    #[test]
+    fn blending_is_part_of_the_compiles_key() {
+        struct Asked(Arc<Mutex<Vec<ProgKey>>>);
+        impl VendorCompiler for Asked {
+            fn programs(&mut self, k: &ProgKey) -> Result<VendorPrograms, Step> {
+                self.0.lock().unwrap().push(k.clone());
+                Err(Step::Refuse("for good".into()))
+            }
+        }
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut ios = Ios { table: IosTable::open(), compiler: Box::new(Asked(asked.clone())), gpu: Box::new(NoGpuSide), limits: Limits::default(),
+            refused: vec![], kept: None };
+        let premul = vec![(0, pvrexec::PREMUL_OVER)];
+        for (blends, asks) in [(vec![], 1), (premul.clone(), 2), (vec![], 2), (premul.clone(), 2)] {
+            assert_eq!(ios.plan(&Pass { blends, ..pass() }.list()).err(), Some(Step::Refuse("vendor-compile: for good".into())));
+            assert_eq!(asked.lock().unwrap().len(), asks);
+        }
+        let k = asked.lock().unwrap();
+        assert_eq!((&k[0].blends, &k[1].blends), (&vec![], &premul));
+        assert_eq!(ProgKey { blends: vec![], ..k[1].clone() }, k[0]);
     }
 
     /// The executor's side in screen mode with the job it queued last.

@@ -1403,6 +1403,8 @@ pub struct IosDrawPlan {
     pub fragment: FnRef,
     /// c0 premultiplied over (true) or blending off (false): the two c0 blends `plan_ios` takes.
     pub blend: bool,
+    /// The blending of every colour attachment that blends, write mask included: part of the vendor compile's key.
+    pub blends: Vec<(u64, crate::objects::Blend)>,
     pub primitive: u64,
     pub index: translate::IndexDesc,
     /// Lowest and highest vertex the indices name.
@@ -1627,6 +1629,7 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
             vertex: d.vertex_fn.clone(),
             fragment: frag.unwrap_or_else(|| d.vertex_fn.clone()),
             blend: blend.is_some(),
+            blends: pd.blends.clone(),
             primitive: d.primitive,
             vertices: (lo, hi),
             index,

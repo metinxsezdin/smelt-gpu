@@ -909,7 +909,9 @@ mod gpu {
             let mut ispas = Vec::with_capacity(p.ispa_vas.len());
             for &va in &p.ispa_vas {
                 let w = p.snap.find(va, 1).map(|(i, at)| p.snap.bufs[i].words[at]).ok_or_else(|| Step::Refuse("vendor ISPA slot not mapped".into()))?;
-                ispas.push((va, w & !(1 << 25)));
+                // As the vendor made it. Bit 25 is not c0's blending alone: a blending c1 or c2 and a partial write mask set it too
+                // (pvr/DRAWS-NOTES.md, capst and capmix2), so it cannot be made again from c0 (`IosDraw::blend` only adds it).
+                ispas.push((va, w));
             }
             l.ispa = ispas;
             klog!("smelt-hybrid: times: place {} us", self.began.elapsed().as_micros());
@@ -1237,7 +1239,7 @@ mod tests {
         use crate::translate::IndexDesc;
         let f = FnRef { library_hash: [0; 32], function: "m2v_fixed".into(), constants: Vec::new() };
         let index = IndexDesc { index_type: 0, buffer: reims_vgpu_vulkan::core::platform::ObjId(0), offset: 0, values: vec![] };
-        let d = crate::pvrexec::IosDrawPlan { vertex: f.clone(), fragment: f, blend: true, primitive: 3, index, vertices: (0, 0),
+        let d = crate::pvrexec::IosDrawPlan { vertex: f.clone(), fragment: f, blend: true, blends: vec![], primitive: 3, index, vertices: (0, 0),
             layout: VertexLayout { layouts: vec![], attributes: vec![] }, vertex_buffers: vec![], fragment_buffers: vec![],
             fragment_textures: vec![], fragment_samplers: vec![], viewport: [0.0; 6], scissor: [0; 4],
             vertex_program: String::new(), fragment_program: String::new(), fragment_tex0_bytes: None, vertex_data: vec![] };
@@ -1259,7 +1261,7 @@ mod tests {
             return println!("SKIP: no pm4 / vcomp / vcown v2 in $PVRSP");
         }
         let j = job1();
-        let key = ProgKey { vertex: j.draws[0].vertex.clone(), fragment: j.draws[0].fragment.clone(), colors: vec![(0, 80)] };
+        let key = ProgKey { vertex: j.draws[0].vertex.clone(), fragment: j.draws[0].fragment.clone(), colors: vec![(0, 80)], blends: vec![], layout: Default::default() };
         let mut c = DumpCompiler::load(&dump, key.clone(), true).unwrap();
         // The 2x2 texture is not in vcomp's dump; mkvcown synthesised its page (all texels 0xff2060a0), so does the test.
         Arc::get_mut(&mut c.found).unwrap().bufs.push(Buf { va: 0x80_0038_5000, flags: 0xa900_0000_0000_0033, words: vec![0xff20_60a0; 0x400] });
@@ -1300,6 +1302,37 @@ mod tests {
         assert!(matches!(g.kick(&j, &blocks), Err(Step::Refuse(w)) if w.contains("not placed")));
     }
 
+    /// The draw's ISPA word goes into the job as the vendor made it, bit 25 on or off, where c0 does not blend: a blending c1
+    /// or c2 and a partial write mask set the bit too.
+    #[test]
+    fn the_vendors_ispa_word_is_kept_whole() {
+        use crate::hybrid::{DumpCompiler, ProgKey, VendorCompiler};
+        use smelt_cmd::passes::{ios_pass, IosDraw};
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let sp = std::path::PathBuf::from(sp);
+        let (pm4, dump) = (sp.join("ios3pm/pm4"), sp.join("vcomp/out/m2v_fixed.va.ta3d"));
+        if !pm4.join("tri.cmd").exists() || !dump.exists() {
+            return println!("SKIP: no pm4 / vcomp in $PVRSP");
+        }
+        let mut j = job1();
+        j.draws[0].blend = false;
+        let key = ProgKey { vertex: j.draws[0].vertex.clone(), fragment: j.draws[0].fragment.clone(), colors: vec![(0, 80)], blends: vec![], layout: Default::default() };
+        let mut c = DumpCompiler::load(&dump, key.clone(), true).unwrap();
+        for word in [0x022e_0f00, 0x002e_0f00] {
+            let f = Arc::get_mut(&mut c.found).unwrap();
+            let at = f.state_block + 8;
+            let b = f.bufs.iter_mut().find(|b| b.va <= at && at < b.va + 4 * b.words.len() as u64).unwrap();
+            b.words[((at - b.va) / 4) as usize] = word;
+            let progs = vec![c.programs(&key).unwrap()];
+            let mut g = IosExec::new(IosBase::load_pm4(&pm4).unwrap(), Fake { fence: FenceWait::Signalled, got: Default::default(), poisoned: Default::default() });
+            let l = g.layout(&j, &progs).unwrap();
+            assert_eq!(l.ispa, [(at, word)]);
+            let d = IosDraw { ispa_va: at, ispa: l.ispa[0].1, blend: j.draws[0].blend, programs: vec![] };
+            let blocks = ios_pass(32, 32, true, Some(crate::vcown::PM4_SPM.0), 0, &[d], &l.places, &l.inputs).unwrap();
+            assert_eq!(blocks.iter().find(|b| b.va == at).map(|b| &b.words[..]), Some(&[word][..]));
+        }
+    }
+
     /// vcomp2 (PHONE-RUNS 2026-12-18 03:23): each shifted-layout dump through the same driver path as vcown v2. The
     /// kick takes it; the vendor buffers are in the kicked memory at their own (moved) VAs with the vendor's words,
     /// except the background slots, which carry the base's words (place step 5); the ISPA slot is the moved one.
@@ -1314,7 +1347,7 @@ mod tests {
             let dump = sp.join(format!("vcomp2/out/m2v_{job}.va.ta3d"));
             if !pm4.join("tri.cmd").exists() || !dump.exists() { println!("SKIP: no pm4 / {}", dump.display()); continue }
             let j = job1();
-            let key = ProgKey { vertex: j.draws[0].vertex.clone(), fragment: j.draws[0].fragment.clone(), colors: vec![(0, 80)] };
+            let key = ProgKey { vertex: j.draws[0].vertex.clone(), fragment: j.draws[0].fragment.clone(), colors: vec![(0, 80)], blends: vec![], layout: Default::default() };
             let mut c = DumpCompiler::load(&dump, key.clone(), true).unwrap();
             let f = c.found.clone();
             let progs = vec![c.programs(&key).unwrap()];

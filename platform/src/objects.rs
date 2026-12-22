@@ -137,7 +137,7 @@ pub struct RenderPipelineData { pub vertex: FnRef, pub fragment: Option<FnRef>, 
 /// A blending colour attachment: source/destination RGB factor, RGB op, source/destination alpha factor, alpha op, write mask.
 pub type Blend = [u64; 7];
 /// The pipeline's vertex descriptor: (buffer index, stride) per layout, (attribute, format, offset, buffer index) per attribute.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VertexLayout { pub layouts: Vec<(u64, u64)>, pub attributes: Vec<(u64, u64, u64, u64)> }
 /// A sampler as the executor needs it today: min, mag and mip filter.
 pub struct SamplerData { pub filters: [u64; 3] }
