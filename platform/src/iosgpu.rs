@@ -607,6 +607,7 @@ mod gpu {
             let own = found.iter().all(|&(_, o)| o);
             let fs: Vec<&crate::vcown::VendorFound> = found.iter().map(|&(f, _)| f).collect();
             let p = crate::vcown::place_many(&self.base.snap, l.ispa[0].0, l.places.bg_data, &fs).map_err(Step::Refuse)?;
+            eprintln!("smelt-hybrid: vcown-place: {} ops, first={:?}", p.log.len(), &p.log[..p.log.len().min(20)]);
             // the pass's background words follow the moved DOUT D sources; the ISPA slots are the vendor state blocks'
             l.places.clear_values = p.clear_values;
             l.places.second_word = p.second_word;
