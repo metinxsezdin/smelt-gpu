@@ -153,8 +153,67 @@ struct Reach<'a> {
     holes: Vec<(u64, u64)>,
 }
 
+thread_local! {
+    /// While [`find_reading`] looks: the addresses and words asked for that the snapshot lacks.
+    static MISSED: std::cell::RefCell<Option<Vec<(u64, usize)>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn missed(a: u64, words: usize) {
+    MISSED.with(|m| if let Some(v) = m.borrow_mut().as_mut() { v.push((a, words)) });
+}
+
+/// The most rounds of [`find_reading`]: a draw's words lie a dozen steps deep.
+const ROUNDS: usize = 64;
+
+/// `find` over memory that is read as it asks for it: `read(address, bytes)` gives the buffer that holds them, or None where nothing can
+/// be read. `s` holds the kick's commands and its VDM stream ([`names_kick`]). What `find` gives in the end, and what was read is in `s`.
+pub fn find_reading<T>(s: &mut Snapshot, find: impl Fn(&Snapshot) -> Result<T, String>, read: &mut dyn FnMut(u64, u64) -> Option<Buf>) -> Result<T, String> {
+    let mut asked = HashSet::new();
+    for _ in 0..ROUNDS {
+        MISSED.with(|m| *m.borrow_mut() = Some(Vec::new()));
+        let r = find(s);
+        let want = MISSED.with(|m| m.borrow_mut().take()).unwrap_or_default();
+        let mut more = false;
+        for (a, n) in want {
+            if a >> 32 == 0 || s.find(a, n).is_some() || !asked.insert((a, n)) {
+                continue;
+            }
+            let Some(b) = read(a, 4 * n as u64) else { continue };
+            // A part of a long buffer read before is in the way of a longer one.
+            let end = |b: &Buf| b.va + 4 * b.words.len() as u64;
+            if s.bufs.iter().any(|o| o.va <= b.va && end(&b) <= end(o)) {
+                continue;
+            }
+            s.bufs.retain(|o| !(b.va <= o.va && end(o) <= end(&b)));
+            s.bufs.push(b);
+            more = true;
+        }
+        if !more {
+            return r;
+        }
+    }
+    Err(format!("vendor: its memory is not read whole in {ROUNDS} rounds"))
+}
+
+/// The bytes of a one-draw stream.
+pub const STREAM_BYTES: u64 = 4 * 34;
+
+/// Whether a stream in `b` names the state block of the kick whose TA record starts with `rec`.
+pub fn names_kick(b: &Buf, rec: u32) -> bool {
+    names(b, GEN + ((rec as u64) << 3) - 0x90).next().is_some()
+}
+
+/// The one-draw streams in `b` that name the state block `stb`: address, last word.
+fn names(b: &Buf, stb: u64) -> impl Iterator<Item = (u64, u32)> + '_ {
+    b.words.windows(34).enumerate().filter(move |(_, w)| w[..2] == [0x0800_0000, 0x0480_0000] && GEN + ((w[18] as u64) << 2) == stb).map(|(i, w)| (b.va + 4 * i as u64, w[33]))
+}
+
 fn buf_at(s: &Snapshot, a: u64) -> Option<&Buf> {
-    s.bufs.iter().find(|b| b.va <= a && a < b.va + 4 * b.words.len() as u64)
+    let b = s.bufs.iter().find(|b| b.va <= a && a < b.va + 4 * b.words.len() as u64);
+    if b.is_none() {
+        missed(a, 1);
+    }
+    b
 }
 
 /// gfxreach `w`: up to `n` words from `a`, cut at the buffer's end; None if unmapped.
@@ -450,11 +509,14 @@ pub const SAMPLER_ARRAYS: [u64; 3] = [0xf0_4081_0000, 0xf0_4083_0000, 0xf0_4085_
 pub const SAMPLER_ELEMENTS: usize = 4000;
 
 fn rd(s: &Snapshot, a: u64, n: usize) -> Result<Vec<u32>, String> {
-    s.find(a, n).map(|(i, at)| s.bufs[i].words[at..at + n].to_vec()).ok_or_else(|| format!("{n} words at {a:#x} not mapped"))
+    s.find(a, n).map(|(i, at)| s.bufs[i].words[at..at + n].to_vec()).ok_or_else(|| {
+        missed(a, n);
+        format!("{n} words at {a:#x} not mapped")
+    })
 }
 
 /// TA command +0x18: the state record's address.
-fn ta_record_va(v: &Snapshot) -> Option<u64> {
+pub fn ta_record_va(v: &Snapshot) -> Option<u64> {
     let ta = v.parts.get("TA").filter(|t| t.len() > 7)?;
     Some((ta[6] as u64 | (ta[7] as u64) << 32) & MASK40)
 }
@@ -467,11 +529,7 @@ fn stream_of(v: &Snapshot) -> Result<u64, String> {
     let stb = GEN + ((rd(v, rec, 1)?[0] as u64) << 3) - 0x90;
     let mut at = Vec::new();
     for b in v.bufs.iter().filter(|b| b.va >> 32 == STREAM >> 32) {
-        for (i, w) in b.words.windows(34).enumerate() {
-            if w[..2] == [0x0800_0000, 0x0480_0000] && GEN + ((w[18] as u64) << 2) == stb {
-                at.push((b.va + 4 * i as u64, w[33]));
-            }
-        }
+        at.extend(names(b, stb));
     }
     match at[..] {
         // w33: the end word of a one-draw stream, in every dump.
@@ -562,7 +620,10 @@ fn find_draw(v: &Snapshot, textures: bool) -> Result<VendorFound, String> {
     // The rest reads the stream at STREAM, where `place` also puts it.
     let words = rd(v, stream, 34)?;
     let mut v = v.clone();
-    let (i, at) = v.find(STREAM, 34).ok_or("vendor: no buffer at 0xeb00002000")?;
+    let Some((i, at)) = v.find(STREAM, 34) else {
+        missed(STREAM, 34);
+        return Err("vendor: no buffer at 0xeb00002000".into());
+    };
     v.bufs[i].words[at..at + 34].copy_from_slice(&words);
     let mut f = find_at_stream(&v)?;
     // `find_at_stream`'s texture address comes from a scan for the vcomp layout: not used here.
@@ -744,6 +805,9 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
                         return Some(b.va + (idx as u64) * 16);
                     }
                 }
+            }
+            if MISSED.with(|m| m.borrow().is_some()) {
+                return None;
             }
             let whys: Vec<&str> = ranges.iter().map(|r| r.why.as_str()).collect();
             eprintln!("smelt-hybrid: vcown::find no tex_state_va; ranges({}): {:?}", whys.len(), &whys[..whys.len().min(12)]);
