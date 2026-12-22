@@ -447,9 +447,11 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   seconds 60 with Smelt, 62-65 with Vulkan alone. The linear screen buffer costs nothing measurable.
 - **Both drivers can hold one picture** (`memq1`, `EXTERNAL-MEMORY.md` row 3): AHardwareBuffers in rows, for BGRA8, RGBA8 and RGBA16F, with every use iOS needs.
 
-- **STOPPED at `shadow125` (06:55): a real hang.** The frame's copy buffer, exported by Vulkan, was refused by the kernel (6.16, error 3); the session was dropped, a second one made in the same
-  process, and its first job hung for 63 ms. No reboot. Until the cause is known: `SMELT_LATE_DMABUF=0`, and never a second session after a dead one. The path before it (one session, CPU copy) ran
-  clean again in `shadow124` (1321 frames in a row).
+- **STOPPED at `shadow125` (06:55): a real hang; the cause is found and fixed offline, not run again yet.** The draw's state block lay at 0x80_032c_5140, under the base's unused
+  readback buffer (0x80_0300_1000 + 0x55_0000), and the session silently left that page out, so the GPU read zeros (that the page was lost is certain, that it caused the hang is
+  inferred). In every run before, the block lay below 0x80_0300_0000: luck. Now the base's own buffers go where the vendor has nothing (`iosgpu::clear_of`), a job with a page that has
+  no place is refused (`draw::job::lost`), a refused import ends Smelt for the process, and there is one session a process. **Libraries built before 2026-12-22 07:00 have the fault.**
+  The import itself (6.16, error 3) failed because a dma-buf must be mapped at its whole length. `pvr/sh/run_importq.sh` tries that alone, with no submit.
 
 Next: (1) route 3 of `EXTERNAL-MEMORY.md`: iOS's textures on AHardwareBuffers, and first the frame's copy into an exported buffer (no CPU copy); (2) the generic push binder (`pushbind`) and the compiler's learning loop (`learn`);
 (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run. Only when
