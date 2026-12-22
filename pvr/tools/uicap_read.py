@@ -65,6 +65,16 @@ def level_offsets(w, h, n, bpp=4):
     return out
 
 
+def level_pages(w, h, n):
+    """The 4 KiB pages of an image with levels that hold a texel. The vendor backs these and no others: in the padded part of a level lie
+    holes, and the memory (as the CPU maps it, or as a descriptor exports it) holds the backed ones in address order [cap: capui1, 5 sizes]."""
+    p = set()
+    for l, o in enumerate(level_offsets(w, h, n)[:n]):
+        pw, ph = max(pow2(w) >> l, 1), max(pow2(h) >> l, 1)
+        p |= {(o + 4 * twiddle(x, y, pw, ph)) >> 12 for y in range(max(h >> l, 1)) for x in range(max(w >> l, 1))}
+    return sorted(p)
+
+
 def entry(w, h, va, code, swz, w4, row=None, levels=1, base=0, view=1):
     """The 8 words of an image entry [cap], with the fields of several levels [grabs: 3, 4, 7, 9, 10 more levels; first level 0 to 3]."""
     return [((w - 1) & 31) << 27 | code << 15 | swz << 3 | (1 if row is None else 4), (w - 1) >> 5 | (h - 1) << 10, va & 0xffffffff,
@@ -75,11 +85,11 @@ def swz(r, g, b, a): return r << 9 | g << 6 | b << 3 | a
 FMT = {'rgba8': (0x0c, swz(0, 1, 2, 3), 0, 4), 'bgra8': (0x0c, swz(2, 1, 0, 3), 0x100, 4), 'rg8': (0x07, swz(0, 1, 5, 4), 0x200, 2), 'rgba16f': (0x1c, swz(0, 1, 2, 3), 0, 8)}
 
 SCATTER = {16: 30, 17: 29, 18: 26, 19: 19, 20: 21, 21: 24, 22: 23, 23: 22, 24: 20, 25: 27}   # address bit -> bit of word 0 (smelt-cmd size.rs)
-SCATTER_LO = {12: 6, 13: 5, 14: 4, 15: 3}                                                      # -> bit of word 1
+SCATTER_LO = {11: 8, 12: 6, 13: 5, 14: 4, 15: 3}   # address bit -> bit of word 1; bit 11 in one capture only (g_16x7_5of6)
 
 
 def stored_at(w0, w1):
-    """Bits 12 to 25 of the address an end-of-tile store names, and the bits of the two words no rule explains."""
+    """Bits 11 to 25 of the address an end-of-tile store names, and the bits of the two words no rule explains."""
     a = sum(1 << k for k, b in SCATTER.items() if w0 >> b & 1) | sum(1 << k for k, b in SCATTER_LO.items() if w1 >> b & 1)
     return a, (w0 & ~sum(1 << b for b in SCATTER.values()) & ~0xffff, w1 & ~sum(1 << b for b in SCATTER_LO.values()) & ~0x80000400)
 
@@ -213,16 +223,19 @@ def score_pass(j, p):
             r = os.path.join(os.environ.get('PVRSP', ''), 'hybrid', {0: 'ui/reload3.bin', 2: 'ui-refusals/reload2.bin'}.get(pp[0] if pp else -1, '-'))
             if pp and os.path.exists(r): say.append('the program is%s %s' % ('' if hashlib.sha256(open(r, 'rb').read()).hexdigest()[:12] == pp[1] else ' not', os.path.basename(r)))
     s = j.rd(STATE, 8)
-    if 'state' in p:
-        if not s: raise Unread('no image state')
+    if 'state' in p and j.loads(): # a cleared colour 0 has no image state before the copy back
+        if not s or not any(s): raise Unread('no image state')
         bad += ['image state +%#x %08x, predicted %08x' % (4 * i, a, b) for i, (a, b) in enumerate(zip(s, p['state'])) if b is not None and a != b]
     if 'level at' in p:
         m = re.search(r'TARGETLEVEL \d+ of \d+: (\d+) words written, (0x\w+) to (0x\w+) of (0x\w+)', j.text); w, h = j.size(); a, rest = stored_at(*g[0][2:4])
-        say.append('image state %s; store address bits %#x, unexplained %x %x' % (' '.join('%08x' % x for x in s or []), a, *rest))
+        n = j.n('tlevels'); base = min((v for v, x in j.B.items() if v >> 32 == 0x80 and x[:4] == b'ZZZZ'), default=None)
+        if base is None: raise Unread('the image is not in the dump')
+        want = base + p['level at'] & 0x3fff800; say.append('image at %#x; the store names address bits %#x, unexplained %x %x' % (base, a, *rest))
+        if a != want or any(rest): bad.append('the store names address bits %#x (unexplained %x %x), predicted %#x' % (a, *rest, want))
         if not m: raise Unread('the image was not mapped: where the level lies is not known')
         else:
-            say.append('written %s to %s of %s, %s words' % (m[2], m[3], m[4], m[1])); end = p['level at'] + 4 * pow2(w) * pow2(h)
-            if int(m[2], 16) != p['level at'] or int(m[3], 16) > end: bad.append('level at %s to %s, predicted %#x to %#x' % (m[2], m[3], p['level at'], end))
+            say.append('written %s to %s of %s, %s words' % (m[2], m[3], m[4], m[1])); l = j.n('tlevel'); at = 4096 * level_pages(w << l, h << l, n).index(p['level at'] >> 12) + p['level at'] % 4096
+            if int(m[2], 16) != at or int(m[1]) != w * h: bad.append('written from %s, %s words; predicted %#x of the backed pages, %d words' % (m[2], m[1], at, w * h))
     return bad, say
 
 
@@ -250,11 +263,18 @@ def score_levels(j, p):
             bad += ['entry +%#x %08x, predicted %08x' % (4 * i, a, b) for i, (a, b) in enumerate(zip(e, p['entry'])) if (a & ~0xff if i == 3 else a) != b and i != 2]
             if e[3] & 0x2000: bad.append('the image is compressed')
     for l, o, r in re.findall(r'TLVLAYOUT (\d+) offset (\w+) .*rowPitch (\w+)', j.text): say.append('level %s at %s, rows of %s bytes' % (l, o, r))
-    f = j.p + '.tex'
-    if not os.path.exists(f):
+    base = e[2] | (e[3] & 255) << 32; end = base + level_offsets(w, h, n)[n]; raw = bytearray(end - base); got = set()
+    for va, x in j.B.items():   # from the logger's dump, by GPU address; what is not mapped stays zero
+        if base <= va < end:
+            x = x[:end - va]; raw[va - base:va - base + len(x)] = x; got |= set(range(va - base >> 12, va - base + len(x) + 4095 >> 12))
+    if not got and os.path.exists(j.p + '.tex'): raw = bytearray(open(j.p + '.tex', 'rb').read())
+    if not any(raw):
         if bad: return bad, say
         raise Unread('no dump of the texture')
-    raw = bytearray(open(f, 'rb').read()); flip = os.environ.get('UICAP_FLIP')
+    if got:
+        need = set(level_pages(w, h, n)); say.append('%d pages mapped, %d hold a texel%s' % (len(got), len(need), '' if got == need else ': NOT the same ones'))
+        if got != need and any('levels at' == k for k in p): bad.append('other pages are mapped than those that hold a texel')
+    flip = os.environ.get('UICAP_FLIP')
     if flip: raw[4 * int(flip)] ^= 1
     at = texels(bytes(raw), w, h, n, j.kv.get('texfmt') == 'bgra8'); right = total = 0
     for l, t in enumerate(at):

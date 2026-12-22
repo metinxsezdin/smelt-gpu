@@ -1145,13 +1145,14 @@ int main(int argc, char **argv) {
   printf("SUBMIT render\n"); fflush(stdout);
   CK(vkQueueSubmit(q, 1, &si, fe)); CK(vkWaitForFences(d, 1, &fe, VK_TRUE, 2000000000ull)); CK(vkResetFences(d, 1, &fe));
 
-  if (TEXDUMP) { // the texture's bytes as they lie in memory, read through the kernel: an address that is not there is an error, not a signal
+  if (TEXDUMP) { // the texture's bytes as they lie in memory: its own mapping, or a lock's, whose length is not known, through the kernel
+    // (which reads no mapping of the driver's: capui1's dumps are empty for that)
     FILE *f = 0; unsigned char *base = texp; VkDeviceSize n_ = texn, at_ = 0;
     if (AHBMIP == 1) { void *v = 0; int e = AHardwareBuffer_lock(mipb.b, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, 0, &v); printf("AHB levels lock %d\n", e); base = e ? 0 : v; n_ = 8u << 20; }
     else if (base) { VkMappedMemoryRange mm = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, .memory = texm, .size = VK_WHOLE_SIZE}; CK(vkInvalidateMappedMemoryRanges(d, 1, &mm)); }
     if (base && !(f = fopen(TEXDUMP, "wb"))) { printf("FAIL cannot write %s\n", TEXDUMP); return 1; }
     static unsigned char pg[4096];
-    while (base && at_ < n_) { if (!readsafe(pg, base + at_, sizeof pg)) break; fwrite(pg, 1, sizeof pg, f); at_ += sizeof pg; }
+    while (base && at_ < n_) { if (AHBMIP) { if (!readsafe(pg, base + at_, sizeof pg)) break; } else memcpy(pg, base + at_, sizeof pg); fwrite(pg, 1, sizeof pg, f); at_ += sizeof pg; }
     if (f) fclose(f);
     printf("TEXDUMP %llu bytes\n", (unsigned long long)at_);
   }
