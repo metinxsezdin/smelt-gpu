@@ -25,7 +25,7 @@ use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
 
 use crate::iosgpu::{assemble_on, IosBase};
 use crate::manydraws::{self, Arena, Compiled, Programs};
-use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS};
+use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS, MAX_TRIANGLES_PER_PASS};
 use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 
@@ -84,11 +84,18 @@ pub struct Pipe {
 /// Compiles kept for a session: their programs placed once.
 pub struct Pipes {
     programs: Programs,
+    /// The most triangles of a pass, instances counted. [`MAX_TRIANGLES_PER_PASS`] unless a run asks for more, at most [`TRIANGLES_MOST`].
+    pub triangles: u64,
 }
+
+/// No switch goes above this: iOS's largest pass has 3,238. Nothing of ours holds a partial render (UI-PASSES-PLAN, "Over 1000 triangles"), so
+/// a pass must stay well inside the parameter memory: 2.3 MiB before it first grows, against 0.73 MiB for 4,000 triangles of separate corners
+/// with 16 words each (the most of a recorded pipeline), and what their lists take.
+pub const TRIANGLES_MOST: u64 = 4000;
 
 impl Default for Pipes {
     fn default() -> Self {
-        Pipes { programs: Programs::new(ARENA) }
+        Pipes { programs: Programs::new(ARENA), triangles: MAX_TRIANGLES_PER_PASS }
     }
 }
 
@@ -303,11 +310,17 @@ fn swizzle(s: [u32; 4]) -> Result<String, String> {
     s.iter().map(|&c| "01rgba".chars().nth(c as usize).ok_or_else(|| format!("refused: ui-texture: swizzle {s:?}"))).collect()
 }
 
+/// Bytes of a texel of the formats [`image`] has an entry for (`MTLPixelFormat`): the one list of them.
+pub fn texel_bytes(format: u32) -> Option<u32> {
+    Some(match format { 1 | 10 => 1, 30 => 2, 55 | 70 | 80 => 4, 115 => 8, _ => return None })
+}
+
 /// The image entry of `t` at `va`, rows without gaps, or of the picture `outside`.
 ///
-/// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle).
+/// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle), RG8
+/// (capst `a_rg8_lin`, capui1 `s_rg8_*`; nearest filter only, but the filter is the sampler's).
 fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
-    if ![1, 10, 55, 70, 80, 115].contains(&t.format) {
+    if texel_bytes(t.format).is_none() {
         return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
     }
     let (f, s) = mtlstate::texture_from_metal(t.format, &swizzle(t.swizzle)?).map_err(|e| format!("refused: ui-texture: {e}"))?;
@@ -321,6 +334,11 @@ fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], Strin
         return Err(format!("refused: ui-texture: {} bytes of a {}x{} texture of format {}", t.bytes.len(), t.width, t.height, t.format));
     }
     texstate::guest_linear_image(va, need.next_multiple_of(0x1000), 0, t.width, t.height, f, &s, row, 1).map_err(|e| format!("refused: ui-texture: {e}"))
+}
+
+/// The triangles of a pass, those of every instance.
+pub fn triangles(draws: &[Draw]) -> u64 {
+    draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum()
 }
 
 /// Writes `words` at `va` in `s`.
@@ -402,8 +420,12 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     }).collect();
 
     // The limits of the other iOS passes (no repeated full-screen count there either).
-    let triangles: u64 = ui.draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum();
-    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles, target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
+    let triangles = triangles(&ui.draws);
+    let most = pipes.triangles.min(TRIANGLES_MOST);
+    if triangles > most {
+        return Err(format!("refused: ui-limit: {triangles} triangles in one pass (at most {most})"));
+    }
+    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
     if ui.draws.is_empty() {
         return Err("refused: ui-empty: no draw".into());
     }
@@ -912,7 +934,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                     let (t, o) = (&ui.textures[ti], outside.textures.get(&ti));
                     let (w, h) = ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1);
                     let (va, row) = (e[2] as u64 | ((e[3] & 0xff) as u64) << 32, (e[3] >> 14 & 0xffff) as u64 + 1);
-                    let bpp = match t.format { 1 | 10 => 1, 115 => 8, _ => 4 };
+                    let bpp = texel_bytes(t.format).ok_or_else(|| no(at(&format!("texture {slot} of format {}", t.format))))?;
                     if (w, h) != (t.width, t.height) || row < w as u64 {
                         return Err(no(at(&format!("texture {slot}'s entry is {w}x{h}, rows of {row}, of a {}x{} one", t.width, t.height))));
                     }
@@ -920,7 +942,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                         // `image` below holds its rows to its memory.
                         Some(o) if o.va == va => {}
                         Some(o) => return Err(no(at(&format!("texture {slot}'s texels are at {va:#x}, the picture at {:#x}", o.va)))),
-                        None => follow(va, row * h as u64 * bpp, &|| at(&format!("texture {slot}'s texels")))?,
+                        None => follow(va, row * h as u64 * bpp as u64, &|| at(&format!("texture {slot}'s texels")))?,
                     }
                     if va % 0x1000 != 0 || image(t, va, o).as_ref() != Ok(&e) {
                         return Err(no(at(&format!("texture {slot}'s entry {e:08x?} is not its own"))));
@@ -1296,7 +1318,7 @@ pub(crate) mod tests {
                         let (element, word) = (push[f.offset as usize / 4], push[f.offset as usize / 4 + 1]);
                         // Without its entry (a dump of limited size) the size is made up.
                         let (w, h) = rd(s, IMAGES + 0x20 * element as u64, 8).map_or((64, 48), |e| ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1));
-                        let bpp = match word >> 16 { 1 | 10 => 1, 115 => 8, 55 | 70 | 80 => 4, _ => return Err("a texture format without a linear entry") };
+                        let Some(bpp) = texel_bytes(word >> 16) else { return Err("a texture format without a linear entry") };
                         let n = (w * h * bpp) as usize;
                         ui.textures.push(Texture { format: word >> 16, swizzle: [2, 3, 4, 5], width: w, height: h, word, bytes: Arc::new((0..n).map(|i| (i * 7 + ui.textures.len()) as u8).collect()) });
                         textures.insert((f.stage, slot), ui.textures.len() - 1);
@@ -1526,6 +1548,20 @@ pub(crate) mod tests {
         found.pop_first()
     }
 
+    /// RG8 in rows: the entries of three captures whose pictures were right, but for the address (word 2 and the low byte of word 3).
+    #[test]
+    fn an_rg8_entry_is_the_captured_one() {
+        for (w, h, want) in [(129, 129, [0x0003_8364, 0x0002_0004, 0, 0x4020_0000, 0x200, 0, 0, 0]), (23, 23, [0xb003_8364, 0x0000_5800, 0, 0x4005_8000, 0x200, 0, 0, 0]),
+            (16, 16, [0x7803_8364, 0x0000_3c00, 0, 0x4003_c000, 0x200, 0, 0, 0u32])] {
+            let t = Texture { format: 30, swizzle: [2, 3, 4, 5], width: w, height: h, word: 0, bytes: Arc::new(vec![0; (2 * w * h) as usize]) };
+            let mut e = image(&t, 0x80_0037_4000, None).unwrap();
+            assert_eq!((e[2], e[3] & 0xff), (0x0037_4000, 0x80));
+            (e[2], e[3]) = (0, e[3] & !0xff);
+            assert_eq!(e, want, "{w}x{h}");
+        }
+        assert_eq!([1, 10, 30, 55, 70, 80, 115, 542].map(texel_bytes), [Some(1), Some(1), Some(2), Some(4), Some(4), Some(4), Some(8), None]);
+    }
+
     /// The display's pass into RGBA8, against the job that drew it right on the phone (shadow110): everything that names or describes the target.
     #[test]
     fn an_rgba8_target_has_the_words_that_ran() {
@@ -1566,6 +1602,30 @@ pub(crate) mod tests {
         assert!(build(&base, &pipes, &ui, None).unwrap_err().contains("ui-target-format"));
         (ui.load, ui.pipes[0].colour0) = (false, Some(2));
         assert!(build(&base, &pipes, &ui, None).unwrap_err().contains("ui-target-format"));
+    }
+
+    /// The limit is 1000 unless a run asks for more, and what it asks for has an end.
+    #[test]
+    fn the_triangle_limit_moves_only_by_a_switch() {
+        let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+        let d = ui.draws[0].clone();
+        let one = triangles(&ui.draws[..1]);
+        let mut of = |pipes: &Pipes, n: u64| {
+            ui.draws = vec![d.clone(); 2];
+            ui.draws[1].instances = (n / one) as u32 - 1;
+            assert_eq!(triangles(&ui.draws), n / one * one);
+            build(&base, pipes, &ui, None).map(|_| ()).map_err(|e| e.split(" (").next().unwrap().to_owned())
+        };
+        let over = |r: Result<(), String>| r.is_err_and(|e| e.starts_with("refused: ui-limit"));
+        assert_eq!(pipes.triangles, 1000);
+        assert_eq!(of(&pipes, 990), Ok(()));
+        assert!(over(of(&pipes, 1100)));
+        pipes.triangles = 2000;
+        assert_eq!(of(&pipes, 1990), Ok(()));
+        assert!(over(of(&pipes, 2100)));
+        pipes.triangles = u64::MAX;
+        assert_eq!(of(&pipes, 3990), Ok(()));
+        assert!(over(of(&pipes, 4100)));
     }
 
     /// The loading program of the layout iOS's pipelines are compiled for: it writes the word they have colour 0 in. And a job made with it: the

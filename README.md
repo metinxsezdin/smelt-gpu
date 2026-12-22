@@ -20,9 +20,8 @@ It talks to the GPU's kernel driver itself. The goal is to draw all of iOS witho
 - UI passes: iOS's own ones run on the phone beside Vulkan, only compared: the last 31 of 31 equal Vulkan's picture in every pixel, full-screen ones included (`ui3` to `ui5`). Smelt accepts 26 % of
   17,035 recorded passes so far; every other one is refused by name.
 - No copies for the rest of iOS's pictures: the same shared memory as for the frame.
-- Our own shader compiler (`compiler/`): it covers 0.3 % of the pipeline binds in a recording of iOS's UI, 8.1 % on the branch `learn-next`. (Earlier versions of
-  this page said 18.2 %; that count took no notice of blending, which changes the program.) A learning loop (`pvr/tools/learn/`) finds new encodings by comparing
-  with the vendor compiler.
+- Our own shader compiler (`compiler/`): it has programs for 30.0 % of the pipeline binds in a recording of iOS's UI, equal word for word to the vendor compiler's.
+  They have not run on the GPU yet. A learning loop (`pvr/tools/learn/`) finds new encodings by predicting the vendor's output before seeing it.
 
 ## Rules of the work
 - No encoding is guessed. A field counts as decoded when 3 or more values were seen and every capture agrees; anything else is a named refusal in the code.

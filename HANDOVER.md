@@ -455,6 +455,8 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 
 ### The afternoon's runs (2026-12-22 16:20-16:45): newest state
 
+- **Our compiler, 20:30: 30.0 % of the binds (40,639 of 135,490), 28,661 of them blended**, on main since 964a665. Every shape is one that `learn4` or `learn5` predicted blind and got right. A general
+  rule for blending failed twice (`learn5`, `learn6`), so shapes go in one by one. None of these programs has run on the GPU; branch `own-gpu` is to put them into the UI path beside Vulkan.
 - **CORRECTION, 17:15: every drawable share of our compiler given before this line (18.0, 18.2, 25.6 %) is wrong.** The census did not look at the blend state, and most binds it called drawable blend
   (premultiplied over), which changes the program. Counted right, of 135,490 binds: main 0.3 %, `learn-next` 8.1 % (10,955; colour x block, unblended). Colour 0 of all binds: no blending 55,139,
   premultiplied over 54,600, not written 23,776. Even the 8.1 % assumes that iOS's masked extra targets leave the program unchanged; `learn5` tests that and the blended programs.
