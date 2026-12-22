@@ -9,7 +9,8 @@
 //! Switches (all read once, at the start):
 //! - `SMELT_UI=1`: on. Anything else: this file does nothing.
 //! - `SMELT_UI_MAX` (40): submits in this run; then quiet. `SMELT_UI_EACH` (3): submits of one shape (its functions, load, attachments).
-//! - `SMELT_UI_LOAD=1`: also passes that load colour 0, once a pass that clears it came out equal; needs `reload3.bin` beside pm4's files.
+//! - `SMELT_UI_LOAD=1`: also passes that load colour 0, once a pass that clears it came out equal; needs `reload2.bin` beside pm4's files
+//!   (colour 0 with others behind it: all of iOS's), `reload3.bin` for colour 0 alone.
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, and up to three `bad-N` with both pictures.
 //!
 //! A hang, a fault, or a poisoned device ends it for the process: no further submit, and the hook turns itself off.
@@ -217,17 +218,16 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
             4 => Topology::Strip,
             p => return no("ui-primitive", format!("primitive {p}")),
         };
-        if instances != 1 {
-            return no("ui-instances", format!("{instances} instances"));
-        }
         if cull != 0 || front != 0 {
             return no("ui-cull", format!("cull mode {cull}, front facing {front}"));
         }
-        if *count < 3 || scissor.w == 0 || scissor.h == 0 {
+        if *count < 3 || instances == 0 || scissor.w == 0 || scissor.h == 0 {
             continue; // draws nothing
         }
         let viewport = match &viewport { Ok(v) => *v, Err(v) => return no("ui-viewport", v.clone()) };
-        let (Ok(count), Ok(first)) = (u32::try_from(*count), u32::try_from(first)) else { return no("ui-size", format!("{count} vertices from {first}")) };
+        let (Ok(count), Ok(first), Ok(instances)) = (u32::try_from(*count), u32::try_from(first), u32::try_from(instances)) else {
+            return no("ui-size", format!("{count} vertices from {first}, {instances} times"));
+        };
         let Some(pi) = pipe else { return no("ui-pipeline", "a draw without one") };
         let mut bind = |id: u64, offset: u64| -> Result<Bind, No> {
             let Some(b) = rec.buffers.get(&id) else { return no("ui-buffer", "not recorded") };
@@ -238,7 +238,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
             Ok(Bind { buffer, offset })
         };
         // Only what the pipeline reads: iOS leaves other things bound.
-        let mut d = uipass::Draw { pipe: pi, buffers: BTreeMap::new(), textures: BTreeMap::new(), samplers: BTreeMap::new(), topology, index: None, count, instances: 1, first,
+        let mut d = uipass::Draw { pipe: pi, buffers: BTreeMap::new(), textures: BTreeMap::new(), samplers: BTreeMap::new(), topology, index: None, count, instances, first,
             base_vertex: 0, scissor, viewport };
         let mut buffer = |stage: Stage, slot: u32| -> Result<(), No> {
             let Some(&(id, offset)) = buffers.get(&(stage, slot as u64)) else { return no("ui-buffer", format!("{stage:?} buffer {slot} is not bound")) };
@@ -874,10 +874,10 @@ pub fn install() {
     };
     let mut settings = settings;
     if settings.load && reload.is_none() {
-        say!("SMELT_UI_LOAD=1 without a good reload3.bin beside pm4's files: passes that load are refused");
+        say!("SMELT_UI_LOAD=1 without a good reload2.bin or reload3.bin beside pm4's files: passes that load are refused");
         settings.load = false;
     }
-    say!("on: {settings:?}");
+    say!("on: {settings:?}; loading programs for tile words {:?}", reload.iter().flat_map(|r| r.0.keys()).collect::<Vec<_>>());
     offload::set_before_device(crate::vgrab_phone::install_interposer);
     let (to, from) = std::sync::mpsc::channel();
     let ui = Arc::new(Ui::new(settings, RecTexture::sampled, to));
@@ -1080,6 +1080,13 @@ mod tests {
         let q = plan(&good, sampled).unwrap();
         assert_eq!((q.draws.len(), q.textures.len(), q.samplers.len() <= 1, q.buffers.len()), (2, 1, true, 2), "{q:?}");
         assert_eq!(q.draws[1].scissor, Rect { x: 8, y: 0, w: 16, h: 16 });
+        // Instances are drawn as many as asked for, and none is no draw.
+        let of_instances = |instances| {
+            let mut r = good.clone();
+            r.cmds.push(RecCmd::DrawInstanced { primitive: 3, start: 0, count: 3, instances });
+            plan(&r, sampled).unwrap().draws.iter().map(|d| d.instances).collect::<Vec<_>>()
+        };
+        assert_eq!((of_instances(5), of_instances(0)), (vec![1, 1, 5], vec![1, 1]));
         let class = |change: &dyn Fn(&mut PassRecord)| {
             let mut r = good.clone();
             change(&mut r);
@@ -1101,7 +1108,6 @@ mod tests {
             ("ui-pipeline", class(&|r| r.cmds.insert(2, RecCmd::Pipeline(None)))),
             ("ui-cull", class(&|r| r.cmds.insert(2, RecCmd::CullMode(2)))),
             ("ui-viewport", class(&|r| r.cmds.insert(3, RecCmd::Viewport([1.0, 0.0, 64.0, 48.0, 0.0, 1.0].map(f64::to_bits))))),
-            ("ui-instances", class(&|r| r.cmds.push(RecCmd::DrawInstanced { primitive: 3, start: 0, count: 3, instances: 2 }))),
             ("ui-primitive", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 1, start: 0, count: 3 }))),
             ("ui-buffer", class(&|r| r.cmds.push(RecCmd::DrawIndexed { primitive: 3, count: 3, index_type: 0, buffer: 77, offset: 0 }))),
             ("ui-empty", class(&|r| r.cmds.truncate(3))),
