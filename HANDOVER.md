@@ -453,7 +453,18 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   no place is refused (`draw::job::lost`), a refused import ends Smelt for the process, and there is one session a process. **Libraries built before 2026-12-22 07:00 have the fault.**
   The import itself (6.16, error 3) failed because a dma-buf must be mapped at its whole length. `pvr/sh/run_importq.sh` tries that alone, with no submit.
 
-### iOS's own UI passes, ready for a first run (2026-12-22 07:40, nothing run yet)
+### The afternoon's runs (2026-12-22 16:20-16:45): newest state
+
+- `importq1`: a dma-buf mapped at its whole length is accepted, a shorter one gives error 3 (shadow125's refusal). `capshare2`: 12/12. `learn3`: compute model 104/104 blind; **rule 3f09654 failed
+  its blind test (`f_p1v_k`), so `learn` is not merged and the drawable share stays 18.2 %.**
+- **The hang of shadow125 did not come back** in four screen runs (shadow126-129) with library 0fcfb8b1.
+- **The frame without a copy (`SMELT_LATE_DMABUF=1`) shows BLACK**: 8 of 8 screenshots in shadow128; with the CPU copy (`=0`, shadow129) 4 of 4 are right, 1.1 ms a frame. The library's own default is
+  still on: set `SMELT_LATE_DMABUF=0` in every run (`tools/screen.sh` does). Cause unknown: Vulkan's writes not in memory when we read, or our job sampling elsewhere.
+  A run with `MARK=1 DMABUF=1` tells them apart (the CPU writes a green square into the exported buffer). A count of frames says nothing about the picture: always look at the screenshots.
+- **First UI pass on the phone (`ui1`, shadow mode, 126x126, one draw): no hang, but Smelt's picture is empty** (Vulkan: 1,580 colours). Job and pictures in `$PVRSP/hybrid/shadow1/out/ui1`.
+  Runs with `tools/ui.sh NAME SECONDS MAX` (installs `$PVRSP/hybrid/uirun`).
+
+### iOS's own UI passes, ready for a first run (2026-12-22 07:40, before its first run)
 
 `SMELT_UI=1` in shadow mode (`platform/src/uilive.rs`, `uipass.rs`, feature `ui`): Vulkan draws as always, Smelt draws the same pass into its own memory after it, and the pictures are
 compared. Any pipeline: push blocks from metal2vulkan's own description (`pushbind.rs`), up to 90 draws a pass (`smelt-cmd` `multi.rs`), real index and vertex buffers. Offline: 149 recorded

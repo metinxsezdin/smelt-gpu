@@ -14,11 +14,11 @@ It talks to the GPU's kernel driver itself. The goal is to draw all of iOS witho
 **Not there yet**
 - iOS's own UI passes are still drawn by Vulkan, so Smelt is not faster than Vulkan today.
 - The shaders in use are compiled by the phone's vendor compiler (iOS AIR -> metal2vulkan SPIR-V -> vendor compiler).
-- The last screen run (`shadow125`) hung the GPU; it recovered without a reboot. The likely cause is fixed, and the fix has not yet been tried in a screen run.
+- Reading the frame straight from memory shared with Vulkan gives a black picture (`shadow128`), so the CPU still copies each frame (about 1 ms).
 
 **In progress**
-- UI passes: Smelt builds 149 recorded passes (1,249 draws) offline and they read back like the recordings. Their pixels have not been compared yet; the
-  first run on the phone draws beside Vulkan and only compares.
+- UI passes: Smelt builds 149 recorded passes (1,249 draws) offline and they read back like the recordings. The first one run on the phone, beside Vulkan
+  and only compared, did not hang but came out empty (`ui1`).
 - No copies: iOS's pictures in memory both drivers can use. The kernel accepts such buffers when they are mapped at their whole length (`importq1`).
 - Our own shader compiler (`compiler/`): it covers 18.2 % of the pipeline binds in a recording of iOS's UI. A learning loop (`pvr/tools/learn/`, branch `learn`) finds new
   encodings by comparing with the vendor compiler.
