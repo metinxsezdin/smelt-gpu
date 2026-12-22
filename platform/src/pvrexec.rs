@@ -223,6 +223,7 @@ mod draw {
                 };
                 let d3 = bytes(&snap.parts["3D"]);
                 let t0 = Instant::now();
+                let t0_ns = smelt_kmd::transport::monotonic_ns();
                 let (fta, f3d) = rctx.kick(&RenderKick {
                     hwrt: &sets[2], sync: &sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: 1,
@@ -236,10 +237,16 @@ mod draw {
                 let t = Timing { ta_us, ..t };
                 f3d.wait(wait_ms).map_err(|_| hang("3D", us(Instant::now()), true, t, false))?;
                 let d3_us = us(Instant::now());
-                let t = Timing { d3_us, ..t };
+                let mut t = Timing { d3_us, ..t };
+                // As a session: the limits are the GPU's, by the kernel's own times of the fences where it gives them (shadow113 was
+                // stopped by a busy CPU).
+                if let (Some(a), Some(b)) = (fta.signalled_at(), f3d.signalled_at()) {
+                    t = Timing { woke_us: d3_us, ta_us: a.saturating_sub(t0_ns) / 1000, d3_us: b.saturating_sub(t0_ns) / 1000, ..t };
+                }
+                let d3_us = t.d3_us;
                 // PHONE-RUNS "Changed rules": a fence later than hang_us after the kick call returned, or later than
                 // total_us counting the kick call, stops everything.
-                if d3_us - kick_us > hang_us || d3_us > total_us {
+                if d3_us.saturating_sub(kick_us) > hang_us || d3_us > total_us {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                     let read_ok = imports.invalidate_all().is_ok();
                     if read_ok {
