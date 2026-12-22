@@ -157,7 +157,8 @@ ui5 (EACH=2): `displayPresentVertex+displayPresentFragment dontcare atts=1`, 780
 exchanged would not show. What is left: one EQUAL of the same line with colours that are not grey (`equal-N/vulkan.bgra`: some pixel whose first and third byte differ). The logo uses
 up the two submits of the shape: `SMELT_UI_FROM=3500` waits for that many passes (in ui5 the first coloured full picture was pass 3413). The log says `(all grey ...)` where it is. The same words drew colour right in shadow110 through the other path.
 
-## Textures with levels, and passes that draw into one (2026-12-22, branch `ui-mips`, offline; nothing has run on the phone)
+## Textures with levels, and passes that draw into one (2026-12-22, branch `ui-mips`)
+**Reading levels ran on the phone: mips1, 2 of 2 equal. Drawing into a level has been tested offline only.**
 Way (b) of `pvr/UICAP-NOTES.md` section 11: iDroid's hook copies every level's rows, Smelt places them in the vendor's layout (`platform/src/uimips.rs`). (a), iOS's own image in place, has the same
 layout and entry and stays the goal.
 
@@ -182,5 +183,5 @@ Both diffs go on before or after `hybrid/turn`'s. Smelt with `ui` alone builds w
 runtime switched off for that run.
 **Placing the texels, measured on the Mac (M3, loaded), not on the phone:** about 3.5 GB/s: 512x224 with 6 levels 0.16 ms, 224x336 with 4 0.11 ms, 256x256 with 5 0.09 ms, 224x112 with 4 0.04 ms.
 
-**Runs** (shadow): `LOAD=1 MIPS=1 EACH=2 sh $PVRSP/hybrid/mips/ui.sh NAME 90 12`. `SMELT_UI_MIPS=1` draws only passes that read levels once a clearing pass came out equal. Good: EQUAL with more than one colour on
+**Runs** (shadow): `LOAD=1 MIPS=1 EACH=2 sh $PVRSP/hybrid/shadow1/tools/ui.sh NAME 90 12`. `SMELT_UI_MIPS=1` draws only passes that read levels once a clearing pass came out equal. Good: EQUAL with more than one colour on
 submits whose shape ends in `levels`, and for diff 2 in `levels into a level`.

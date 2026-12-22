@@ -55,7 +55,7 @@ changes. D32S8 alone has three sizes; its clear and the stencil test have one ea
 - Writing levels: Smelt would have to place the texels itself, and the hook copies level 0 only. The mip fields are proven on BGRA8, R8, RG8 and RGBA16F entries, the texel places on BGRA8 only.
 - Sides over 512, and a level as target in rows (the driver may not make one).
 - Depth and stencil: more sizes, references, depth values. Format 542 (two planes), 204 (ASTC), 550, 554; 4 samples.
-- **capui2**, the next package: depth and stencil to 3 values each; a partial render (57,172 draws are behind the 1000-triangle limit, a design is in UI-PASSES-PLAN.md); 542 once the runtime's second plane is understood.
+- **capui2**, the next package (list: section 12): depth and stencil to 3 values each; a partial render (57,172 draws are behind the 1000-triangle limit, a design is in UI-PASSES-PLAN.md); 542 once the runtime's second plane is understood.
 
 ## 6. The run, and two faults of the reader
 Every frozen prediction held (pred.txt unchanged). `$PVRSP/capui1/read.txt` said CONTRADICTED three times; `read2.txt` is the mended reader's output.
@@ -123,3 +123,15 @@ of (a), so (a) later changes only the address and the mapping. (b) must not beco
 Each frees nothing alone: of the 7,902 passes 1,397 have no other reason, 5,684 also draw into a level, which the hook does not offer (`color0`, `offload_colors`: level 0 only) and `uilive` refuses as "samples its own
 target": it must compare the level as well as the texture. In shadow mode such a pass can go into rows of ours; its target words matter for (a) only.
 Refuse until seen: compressed images (+0xc bit 13), other formats' levels, sides over 512, and a level that begins off a multiple of 0x800 as target (address bit 11 was seen once, lower bits never).
+
+## 12. What the live run still refuses, and what capui2 must capture (mips1, 2026-12-22)
+| refused in mips1 | settled by captures we have | still to capture |
+|---|---|---|
+| texture format 542, 1,759 passes | It is **two images**, plane 0 R8 and plane 1 RG8, both 4:4:4 [src: `plane_formats`]; both entries in rows are settled (`uipass::image`; RG8: section 10) | The **second descriptor set**: the shader takes plane 1 from set 2, binding 0, the same index as in set 1 [src: `arrays.rs`]. No job of ours ever bound a third set; the grabs of iOS's runtime were not searched for one. Three indices, so that its address and stride are seen; then once more with set 2 bound and not read |
+| attachments (80, 105, 80), 210 | Tile words 2, 0, 3 (4 sizes) and loading colour 0 (3 sizes): the z jobs; D32S8's words at 3 sizes (section 10); the stencil test is in the stream | Clearing depth to 3 values (seen: 1.0) and stencil to 3; the test with 3 references; RG32F's store group a second and third time (seen once). Without them: only depth cleared to 1.0, and RG32F not stored |
+| texture format 204 (ASTC 4x4), 129 | The entry's format code, sizes in texels: cap6 `r01_astc` 16x16, `r02_astc8` 8x8, optimal: word 0 is (W-1 & 31) << 27 and 0x310299, word 1 and 3 as for an uncompressed one | A third size, and the **order of the blocks** with a different colour in each: 780x1740, 162x162 and 342x162 are iOS's. (cap6's two are square, 4 and 2 blocks a side.) And whether +0xc bit 13 can be set for it |
+| target format 81 (BGRA8 sRGB), 8 | Alone, cleared, stored, in rows: 64x64, 512x224, 780x1740 (capshare1 `t_srgb_*`), `passes::SRGB_SIZES` | Nothing for that form. Loaded, blended in rows, or with a second attachment: not seen. The log gives only the size, so **which form these 8 are is not known**; a line with load action and attachments would tell |
+
+None of the four is freed by capui1 alone. **Order by passes: 542, the depth pass, ASTC.** 81 needs a log line first, not a capture.
+For 542 and 204 the hook also has to copy: 542 plane by plane, 204 in blocks (`copied_bytes_per_pixel` knows neither).
+Beside these capui2 keeps its older items: a partial render, and levels with a side over 512 or a last block under 8 (448x960 with 5, 32x88 with 4: 434 passes of the recording).
