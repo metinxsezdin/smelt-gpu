@@ -610,6 +610,16 @@ pub struct HostRegion {
     ptr: *mut u8,
     len: usize,
     release: Option<Box<dyn FnOnce() + Send + Sync>>,
+    /// The picture that goes into it before the kick (`guest_tex::fill_late`).
+    late: Option<LateFill>,
+}
+
+/// A frame's pixels to come, `rows` rows of `row` bytes without gaps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LateFill {
+    pub late: reims_vgpu_vulkan::offload::Late,
+    pub row: usize,
+    pub rows: usize,
 }
 
 // SAFETY: the region is only touched by the executor under its job mutex (see `HostRegion::new`).
@@ -622,7 +632,15 @@ impl HostRegion {
     /// `release` runs (at the drop; never after a hang), and is not read or written by anyone else while the
     /// executor that holds it lives.
     pub unsafe fn new(ptr: *mut u8, len: usize, release: Option<Box<dyn FnOnce() + Send + Sync>>) -> HostRegion {
-        HostRegion { ptr, len, release }
+        HostRegion { ptr, len, release, late: None }
+    }
+    /// The region with `late` to be written into it.
+    pub fn with_late(mut self, late: Option<LateFill>) -> HostRegion {
+        self.late = late;
+        self
+    }
+    pub fn late(&self) -> Option<&LateFill> {
+        self.late.as_ref()
     }
     pub fn ptr(&self) -> *mut u8 {
         self.ptr
@@ -1079,6 +1097,17 @@ impl PvrExecutor {
     /// Slower frames are counted in the log.
     const SCREEN_LATE_US: u64 = 5_000;
 
+    /// Counts a screen frame slower than [`Self::SCREEN_LATE_US`].
+    fn note_late(t: &Timing) {
+        static LATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if t.d3_us.saturating_sub(t.kick_us) > Self::SCREEN_LATE_US {
+            let n = LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 10 || n % 50 == 0 {
+                eprintln!("smelt-hybrid: session: late frame {n}: kick_us={} ta_us={} d3_us={} woke_us={}", t.kick_us, t.ta_us, t.d3_us, t.woke_us);
+            }
+        }
+    }
+
     /// The most sessions of one process: each holds its GPU memory until the process ends.
     const MAX_SESSIONS: u32 = 4;
 
@@ -1112,17 +1141,13 @@ impl PvrExecutor {
         let Some(s) = st.session.as_mut() else { return Err(ExecError::Hung) };
         // SAFETY: the regions are the ring's, which are never unmapped (this function's contract).
         let r = unsafe { s.frame(d, snap, &tex, screen, Self::SCREEN_WAIT_MS, Self::SCREEN_HANG_US, u64::MAX) };
-        if let Ok(t) = &r
-            && t.d3_us.saturating_sub(t.kick_us) > Self::SCREEN_LATE_US
-        {
-            static LATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let n = LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n <= 10 || n % 50 == 0 {
-                eprintln!("smelt-hybrid: session: late frame {n}: kick_us={} ta_us={} d3_us={} woke_us={}", t.kick_us, t.ta_us, t.d3_us, t.woke_us);
-            }
+        if let Ok(t) = &r {
+            Self::note_late(t);
         }
         if r.is_err() {
             st.hung = true;
+            // The GPU may still read them: their places in the ring are not given out again.
+            st.kept.extend(textures.iter().map(|t| t.1.clone()));
         }
         r.map_err(kmd)
     }
@@ -1188,9 +1213,14 @@ impl PvrExecutor {
         let Some(s) = st.session.as_mut() else { return Ok(None) };
         let tex: Vec<(u64, *mut u8, u64)> = textures.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
         // SAFETY: as in `run_screen`.
-        let r = unsafe { s.frame_with_changes(d, parts, changes, &tex, screen, self.wait_ms, self.hang_us, self.total_us) };
+        let r = unsafe { s.frame_with_changes(d, parts, changes, &tex, screen, Self::SCREEN_WAIT_MS, Self::SCREEN_HANG_US, u64::MAX) };
+        if let Ok(Some(t)) = &r {
+            Self::note_late(t);
+        }
         if r.is_err() {
             st.hung = true;
+            // As in `run_screen`.
+            st.kept.extend(textures.iter().map(|t| t.1.clone()));
         }
         r.map_err(|e| match e {
             draw::job::JobError::Kmd(e) => ExecError::Kmd(e.to_string()),
@@ -1352,6 +1382,20 @@ pub struct IosAttachment {
     pub store: u64,
 }
 
+/// Fragment texture 0's pixels: here, or (`bytes` empty) to come with Vulkan's command buffer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tex0 {
+    pub bytes: Vec<u8>,
+    pub late: Option<reims_vgpu_vulkan::offload::Late>,
+}
+
+impl std::ops::Deref for Tex0 {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// One planned draw: everything the job reads, as offsets into the buffers the draw bound.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IosDrawPlan {
@@ -1370,7 +1414,7 @@ pub struct IosDrawPlan {
     /// (index, format, width, height).
     pub fragment_textures: Vec<(u64, u64, u64, u64)>,
     /// Optional CPU bytes for slot-0 fragment texture (populated only when requested, e.g. displayPresent).
-    pub fragment_tex0_bytes: Option<Vec<u8>>,
+    pub fragment_tex0_bytes: Option<Tex0>,
     /// The bound vertex buffers' bytes (slot, from the bound offset on), for displayPresent only (`guest_tex`).
     pub vertex_data: Vec<(u64, Vec<u8>)>,
     pub fragment_samplers: Vec<(u64, [u64; 3])>,
@@ -1559,8 +1603,8 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
             if *k == 0 {
                 if let Some(tex_obj) = list.refs.textures.get(t) {
                     let b = &tex_obj.0.d.lock().bytes;
-                    if !b.is_empty() {
-                        tex0_bytes = Some(b.to_vec());
+                    if !b.is_empty() || tex_obj.1.is_some() {
+                        tex0_bytes = Some(Tex0 { bytes: b.to_vec(), late: tex_obj.1.clone() });
                     }
                 }
             }

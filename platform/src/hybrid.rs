@@ -601,7 +601,9 @@ impl OffloadExecutor for SmeltOffload {
         crate::cpu::place_this_thread("the executor");
         watch::set(1);
         self.refusals.lock().unwrap_or_else(|p| p.into_inner()).verdict.clear();
+        crate::screen::begin(pass.seq);
         let r = self.try_pass_counted(pass);
+        crate::screen::end(|| format!("refused: {}", self.refusals.lock().unwrap_or_else(|p| p.into_inner()).verdict));
         watch::set(0);
         if let Some(rec) = pass.record.as_deref() {
             let last = self.refusals.lock().unwrap_or_else(|p| p.into_inner()).verdict.clone();
@@ -990,7 +992,9 @@ fn without_frame(draw: IosDrawPlan) -> IosDrawPlan {
 
 /// `draw` with the bytes of `texture` taken out of `list` (`plan_ios` copies them), as `guest_tex::bind_draw_textures` wants them.
 fn with_texture(mut draw: IosDrawPlan, list: &CommandList, texture: ObjId) -> IosDrawPlan {
-    draw.fragment_tex0_bytes = list.refs.textures.get(&texture).map(|t| std::mem::take(&mut t.0.d.lock().bytes).into_vec()).filter(|b| !b.is_empty());
+    draw.fragment_tex0_bytes = list.refs.textures.get(&texture)
+        .map(|t| pvrexec::Tex0 { bytes: std::mem::take(&mut t.0.d.lock().bytes).into_vec(), late: t.1.clone() })
+        .filter(|t| !t.bytes.is_empty() || t.late.is_some());
     draw
 }
 
@@ -1194,6 +1198,7 @@ pub fn install() {
                                         crate::screen::install(k, crate::iosgpu::kick_for());
                                         offload::set_present_route(present_hook);
                                         offload::set_self_drawn(crate::screen::draws_alone);
+                                        offload::set_late_textures(crate::screen::expect, crate::screen::dropped);
                                     }
                                     Err(e) => eprintln!("smelt-hybrid: screen: no kicker ({e})"),
                                 }
@@ -1798,7 +1803,7 @@ mod tests {
     fn bind(snap: &mut Snapshot, draws: &[IosDrawPlan], vas: &[Option<u64>]) -> Vec<(u64, Arc<crate::pvrexec::HostRegion>)> {
         use smelt_cmd::texstate::{guest_linear_image, Format};
         let ([d], [Some(at)]) = (draws, vas) else { panic!("one draw with a texture") };
-        assert_eq!(d.fragment_tex0_bytes.as_ref().map(Vec::len), Some(64), "the frame's own bytes");
+        assert_eq!(d.fragment_tex0_bytes.as_ref().map(|t| t.len()), Some(64), "the frame's own bytes");
         let (_, f, w, h) = d.fragment_textures[0];
         let va = crate::guest_tex::GUEST_TEX_BASE_VA + REGION.get() * 0x80_0000;
         let f = if f == 70 { Format::Rgba8 } else { Format::Bgra8 };

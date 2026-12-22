@@ -176,7 +176,11 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
         // Replace mode reads each frame's.
         let max_reads = if replacing() { usize::MAX } else { 64 };
         static READ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let bytes = if present_tex_id == Some(*id)
+        // Pixels that come with the pass's own command buffer are not read here: the job takes them after Vulkan's fence
+        // (`guest_tex::fill_late`).
+        let late = t.late.clone().filter(|_| present_tex_id == Some(*id) && texture_read_due());
+        let bytes = if t.late.is_none()
+            && present_tex_id == Some(*id)
             && t.width > 0
             && t.height > 0
             && texture_read_due()
@@ -193,7 +197,7 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
         } else {
             Box::default()
         };
-        refs.textures.insert(ObjId(*id), PvrTexture::make(TextureData { desc, bytes }));
+        refs.textures.insert(ObjId(*id), PvrTexture::make_late(TextureData { desc, bytes }, late));
     }
     for id in buffers {
         if refs.buffers.contains_key(&ObjId(id)) {
@@ -268,3 +272,56 @@ fn texture_read_due() -> bool {
     true
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reims_vgpu_vulkan::offload::{Late, RecAttachment, RecBuffer, RecTexture};
+
+    fn texture(format: u64) -> RecTexture {
+        let mut t = RecTexture::default().with_reader(|_| panic!("read on the CPU"));
+        (t.texture_type, t.pixel_format, t.width, t.height, t.depth) = (2, format, 780, 1740, 1);
+        (t.mipmap_level_count, t.sample_count, t.array_length) = (1, 1, 1);
+        t
+    }
+
+    /// The display's pass, its sampled texture's pixels to come: they are not read, and the plan carries the handle.
+    #[test]
+    fn a_picture_to_come_is_carried_to_the_plan_and_not_read() {
+        let f = |name: &str| Arc::new(RecFn { library_hash: Some([1; 32]), name: name.into(), constants: Vec::new() });
+        let mut rec = PassRecord::default();
+        rec.colors.push(RecAttachment { index: 0, texture: 1, load: 2, store: 1, clear: [0; 4] });
+        rec.textures.insert(1, texture(70));
+        let late = Late::default();
+        let mut sampled = texture(80);
+        sampled.late = Some(late.clone());
+        rec.textures.insert(5, sampled);
+        rec.pipelines.insert(9, Arc::new(RecPipeline {
+            vertex: f("displayPresentVertex"),
+            fragment: Some(f("displayPresentFragment")),
+            colors: vec![(0, 70)],
+            blends: Vec::new(),
+            vertex_layout: None,
+            raster_sample_count: 1,
+            depth_pixel_format: 0,
+            stencil_pixel_format: 0,
+        }));
+        for (id, len) in [(20, 64), (21, 32)] {
+            rec.buffers.insert(id, RecBuffer::new(len, move || Some(vec![0; len as usize])));
+        }
+        rec.cmds = vec![
+            RecCmd::Pipeline(Some(9)),
+            RecCmd::VertexBuffer { buffer: 20, offset: 0, index: 0 },
+            RecCmd::VertexBuffer { buffer: 21, offset: 0, index: 1 },
+            RecCmd::FragmentTexture { texture: Some(5), index: 0 },
+            RecCmd::FragmentSampler { filters: Some([1, 1, 0]), index: 0 },
+            RecCmd::Draw { primitive: 4, start: 0, count: 4 },
+        ];
+        let list = command_list(&rec).unwrap();
+        assert_eq!(list.refs.textures[&ObjId(5)].1, Some(late.clone()));
+        assert_eq!(list.refs.textures[&ObjId(1)].1, None);
+        let job = crate::pvrexec::plan_ios(&list, &crate::pvrexec::IosTable::open()).unwrap();
+        let tex0 = job.draws[0].fragment_tex0_bytes.as_ref().unwrap();
+        assert!(tex0.is_empty() && tex0.late == Some(late));
+    }
+}

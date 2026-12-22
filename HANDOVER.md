@@ -433,7 +433,18 @@ So the time is waiting and memory work, or the CPU's clock staying low between f
 "read" is a GPU copy, a wait for it, and a CPU copy. In work: the image-to-buffer copy recorded in the frame's own command buffer, so the commit does not wait.
 The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we decoded; it needs a capture with an AHardwareBuffer. Plan for iOS's passes: `UI-PASSES-PLAN.md`.
 
-Next: (1) take the helpers' results in; (2) the copy in the frame's command buffer; (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run. Only when
+### No more waiting: `shadow122` (2026-12-22 05:51). 47-83 frames a second while swiping, was 23-44
+
+- **The commit waits for nobody.** The display pass's own command buffer copies the frame it samples into a linear Shared buffer (iDroid patch
+  `offload-the-frame-Smelt-samples-comes-with-the-command-b.patch`, `offload::Late`); `guest_tex::fill_late` copies it into the ring after Vulkan's fence.
+- **Each pass has a slot** (`screen::expect` at `endEncoding`, `queue` from the executor, `presented`, `draw`), so frames overlap. `endEncoding` waits up to
+  5 ms for a busy executor: before, such frames were dropped, the likely cause of the 7 missed ones. None was missed in 1453 frames.
+- **The job is kept between frames** (`Ios::kept`, `ReplayKicker::kick_screen`): only the image entry changes. `SMELT_SCREEN_REUSE=0` turns it off.
+- gpu-host's `copy` is 3.6 ms (was 24; Vulkan alone 1.6). It now ends before our draw. The reader's part comes after it, mean: Vulkan's fence 2.3 ms, our copy 1.1, our draw 2.3.
+- Left to win here: the CPU copy (dma-buf instead of the Shared buffer) and the linear screen buffer's cost (`tools/linear_ab.sh`, `SMELT_LINEAR=1`, not run).
+
+Next: (1) the external-memory query (helper, branch `extmem`); (2) the generic push binder (`pushbind`) and the compiler's learning loop (`learn`);
+(3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run. Only when
 Smelt draws those does Vulkan's work go away; until then this cannot be faster than Vulkan. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `screen.sh NAME SECONDS
 MARK` (`SWIPE=0` leaves the phone to the person, `ALONE=0` keeps Vulkan's draw), `sstat.py NAME`, `go.sh` (shadow), `motion.sh` (shadow while swiping),
 `replace.sh`, `free.sh`, `stat.py`, `png.py`, `ab.sh` / `abrel.sh` (builds). Each takes the lock and cleans up. Unproven leads: a c0-alone CLEAR goes through
