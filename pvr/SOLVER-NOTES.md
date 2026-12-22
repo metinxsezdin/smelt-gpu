@@ -104,6 +104,62 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 7 (2026-12-22): colour 0's tile word; our program in iOS's passes (`platform/src/uiown.rs`); learn7 written (not run)
+
+### Where colour 0's tile word stands
+The write word's bits 18 and 19 are the tile word's bits 1 and 0 (`passes::tile_write`; bit 17, its bit 2, is also set by every write of two registers, so by all of ours). Our programs write word 0; iOS's pipelines keep colour 0 at word 2.
+What the captures that exist say, all read as whole programs:
+- **capui1 does not settle it.** `r_dyn1` to `r_dyn6` and `z_32x32_all` have a shader that no word-0 capture has (three outputs; it writes twice), and the `g_*` and
+  `z_*` jobs have the flat shader of 554 older captures, but linked from pipeline libraries: 16 words at word 2 against 5 at word 0. No pair there is the same program but for the write.
+- The seven pairs of the live dumps (same program, colour 0 at 0 and at 2): bit 18 flips in all that change the word; in two nothing else does, in three **bit 9** flips
+  too; and in two pairs bit 9 flips alone, at one and the same tile word. So bit 9 is no part of the tile word there, but what sets it is not known. Among all captured programs of one write,
+  bit 9 is 0 or 1 at word 0 (1,489 and 699 programs).
+- The moved colour of ui5's boot logo pass is our program with bit 18 set and nothing else.
+By AGENTS.md's rule for one bit (both values, exactly that bit, on every capture) this is **not decoded**. The compiler has no tile word; `uiown` takes a program at word 2 only where the vendor's
+compile of the same pipeline is that program word for word.
+
+### learn7 (written, NOT run): compile only, 62 fragment shaders, 7 jobs, under a minute
+`$PVRSP/learn7`, `pred.txt` sha256 90574ef6. All 12 write words the compiler gives out for these shapes, 26 programs: with RGBA16F behind colour 0 (`f_t2`), with RGBA16F and R32F (`f_t3`), and six with colour 0 alone (`f_t1`).
+The pass is made with `vkCmdBeginRendering`, which alone moves colour 0 to word 2 (capui1 `r_dyn1`): `captri_stop.c`, option `dyn=1`.
+Frozen: the captured program of learn3 to learn6 with bit 18 set, **no bit masked**; and that temporaries, entry word 2 and iterators do not change (`STATE` lines: the answer to "does anything else depend on RGBA16F behind colour 0").
+Bar, fixed in the package's README: all of `tile2` and all of `tile0`. One miss, also in bit 9 alone, and word 2 stays refused.
+Tried on the Mac (KosmicKrisp): 62 of 62 reach the end. The scorer, given the word-0 captures as results, says 52 of 52 wrong; with bit 18 set in them, 52 of 52 right.
+
+### Our program in iOS's passes, step 1 (`SMELT_UI_OWN=1`)
+Taken: a pipeline whose program from our compiler equals the vendor's word for word at the pass's tile word, that is given no data. In the recorded passes that is the moved colour (boot logo,
+first draw; 104 of the 21,569 recorded passes have it, 99 of them the logo's). What a run of it can show: the logo pass first paints all of it opaque black, (0, 0, 0, 1) at every corner, then blends the logo, then
+`luma_boost` rewrites every pixel. So EQUAL, with the target filled with a mark before, shows that our entry, start, iterators, program and tile word are right in iOS's own pass. It does not test channel order,
+interpolation or our compiler's arithmetic, and the words are the vendor's: a test of the way in, with ui5's submit 3 (the same pass, the vendor's program, EQUAL) as its control. s.rgba, clamped and blended are step 2: the vendor's compiles of them are other programs (92 to 132 words, four DMAs, the texture's handle read in
+the shader), so there is nothing to be equal to: they need learn7 and the constant block and descriptor pair in the push block. These go **behind the block's described bytes** (100 of 256 at most), not into the vendor's
+range: `uipass::check` follows every described field, and those must stay true.
+
+### Route B, if a run must not need the folder of libraries (iDroid; not edited, not compiled)
+In `crates/reims-vgpu-vulkan/src/offload.rs`, after `library_hash`:
+```rust
+/// The bytes of the libraries made while SMELT_UI_OWN=1, by `library_hash`.
+static KEPT: Mutex<BTreeMap<[u8; 32], Arc<[u8]>>> = Mutex::new(BTreeMap::new());
+pub fn keep_library(hash: [u8; 32], bytes: &[u8]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("SMELT_UI_OWN").is_ok_and(|v| v == "1")) {
+        KEPT.lock().unwrap_or_else(|p| p.into_inner()).entry(hash).or_insert_with(|| bytes.into());
+    }
+}
+pub fn library_bytes(hash: &[u8; 32]) -> Option<Arc<[u8]>> {
+    KEPT.lock().unwrap_or_else(|p| p.into_inner()).get(hash).cloned()
+}
+```
+In `src/rt_platform/library.rs`, `new_library`: `let hash = crate::offload::recording().then(|| { let h = crate::offload::library_hash(bytes); crate::offload::keep_library(h, bytes); h });`
+Cost: 121 libraries, 54 MB in run1. `uiown::Own::library` would ask `library_bytes` first.
+
+### The dither (largest blended program not covered): the evidence it needs. Not started
+10,738 binds, about 11,900 with its two variants. The captures `n4` and `n4c` have nearly its arithmetic, blended and not. Missing, each to be seen with three values or both settings:
+1. the noise texture's size: a u8 loaded and made f32;
+2. the pixel's position made uint and then float;
+3. a second texture, with a sampler the shader states itself, read at that position;
+4. the infinity constant in its operand slot;
+5. the command side: descriptors and DMAs of two textures for one program of ours (one texture is proven).
+A blind round for 1 to 4 first (compile only), then 5 with a drawn capture.
+
 ## Learn loop, round 6 (2026-12-22): learn6 read, h * s.r blended; what our programs need to run in iOS's passes
 
 ### learn6

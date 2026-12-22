@@ -110,6 +110,7 @@ def next_(d=None):
     if n == 4: frag += gen.frag4() + gen.vert4()
     if n == 5: frag += gen.frag5()
     if n == 6: frag += gen.frag6()
+    if n == 7: frag += gen.frag7(); S = [s for s in S if s['name'].startswith('ctl_')]      # small: one question
     empty += sorted({x['fam'] for x in frag if x['name'] in had}); frag = [x for x in frag if x['name'] not in had]
     if empty: print('still open, but every shader of the template was captured; needs a new template in gen.py:', ', '.join(empty))
     shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/push/lists')
@@ -153,6 +154,7 @@ def package(d, name, S, frag):
     open(d + '/jobs.txt', 'w').write('\n'.join(J) + '\n')
     sec = 0.4 * (k['c'] + k['t']) + 0.7 * (k['p'] + k['f']) + 4 * (k['v'] + k['g']) + 10                         # learn3: 147 compute 0.4 s, 159 graphics 0.65 s each, job starts included; 175 s in all
     open(d + '/README.txt', 'w').write(README % dict(c0=(lambda n: 'After the run, before the score:  grep -l "C0ONLY" out/*.out | wc -l  must print %d (shaders whose other targets are masked off; needs independentBlend).\n' % n if n else '')(sum('c0only=1' in s.get('args', '') for s in ALL)), name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
+    if any(' dyn=1' in s.get('args', '') for s in frag): open(d + '/README.txt', 'a').write(BAR7)
     print('estimated run time %d:%02d min' % divmod(round(sec), 60))
 
 
@@ -168,8 +170,18 @@ Run (coordinator only: iOS off, phone lock taken and PHONE-STOP moved aside as i
   (cd %(d)s && shasum -a 256 -c pred.sha256) && python3 pvr/sh/runcap.py %(d)s --phone /data/local/tmp/smelt%(name)s
 Time: about %(sec)s min, from learn3 (306 shaders in 2:55 min).
 Afterwards, offline:  python3 pvr/tools/learn/learn.py take %(d)s
-%(c0)sPredictions: pred.txt, frozen by pred.sha256 before any run. FRAG lines are whole programs, open bits of the write word ignored. A miss that differs
+%(c0)sPredictions: pred.txt, frozen by pred.sha256 before any run. FRAG lines are whole programs, open bits of the write word ignored (exact.*: every bit compared). A miss that differs
   only in the registers the vendor's DMA fills is counted as wrong and named ("the uniforms' registers only").
+'''
+
+BAR7 = '''
+Round 7: colour 0's tile word. f_t2 / f_t3: RGBA16F (and R32F) behind colour 0, pass made with vkCmdBeginRendering: word 2 instead of 0. f_t1: colour 0 alone, word 0.
+Before the score:  grep -l "^DYN " out/*.out  must name every job with f_t shaders, or the passes were not what they are for.
+THE BAR, fixed before the run:
+  1. fragment hypothesis:exact.tile2 and state.tile2: every one right, no bit masked. Then the compiler takes tile word 2 for these write words, by setting bit 18.
+  2. fragment hypothesis:exact.tile0 and state.tile0: every one right (the control: dynamic rendering alone changes nothing).
+  One miss of either, also one in bit 9 alone, and the compiler goes on refusing tile word 2 by name; the captures are then read for a new rule, which needs its own blind round.
+  3. "not scorable" counts as a miss. f_t4 (two RGBA16F behind) has no prediction and counts for nothing.
 '''
 
 
@@ -267,8 +279,20 @@ def edited(p):
         for x, a in zip(M, p['A']): x[0] = put(x[0], REGA, a)
     if p.get('sat'): g = saturated(g)
     if 'refined' in p: g = refined(g, **p['refined'])
+    if p.get('tile') == 2:                                        # colour 0 at tile word 2 instead of 0: bit 18 of the one write word
+        if g[-2][0] >> 18 & 1 or len(g[-2]) != 1: raise SystemExit('not one write to tile word 0: ' + p['base'])
+        g[-2][0] |= 1 << 18
     if p.get('blend'): g[-2][0] ^= 0x74a04000                      # as 80126c6a -> f4b22c6a and 8012686a -> f4b2286a (capbl, capbl2)
     return [w for x in g for w in x]
+
+
+def usc_state(p):
+    """what else the per-pixel program needs besides its words, addresses left out: temps, 0xed entry word 2, iterator words"""
+    import frag_fields as FF
+    B = FF.load_dump(p); e = FF.words(B, 0xed00000d10, 4); d = FF.words(B, 0xda00000000 + ((e[0] & 0x7fffffff) << 4), 2)
+    if FF.words(B, FF.PP_DOUTU, 2) != d: raise ValueError('entry 0xd1 is not the per-pixel program\'s')
+    it = FF.words(B, 0xda00000000 + e[3], 8) if e[3] else []; n = next((i + 1 for i in range(1, len(it), 2) if it[i] >> 31), len(it))
+    return [d[1], e[2]] + it[:n]
 
 
 def registers_only(got, want):
@@ -300,6 +324,9 @@ def predictions(d, S, MM, frag=()):
         x = ('hypothesis:' + s['pred']['kind'], edited(s['pred'])) if s.get('pred') else frame(s['attrs']) if s['fam'] == 'f_prod' else None
         if s.get('twin'): t = s['twin']; n['twin ' + t['kind']] += 1; out.append('TWIN %s %s %s mv=%d' % (s['name'], t['of'], t['kind'], t['mv']))
         if x: n['fragment ' + x[0]] += 1; out.append('FRAG %s %s %s' % (s['name'], x[0], ' '.join('%08x' % w for w in x[1])))
+    for s in frag:
+        if s.get('pred') and '.' in s['pred']['kind'] and s['pred']['kind'][:6] == 'exact.':
+            n['state'] += 1; out.append('STATE %s state.%s %s' % (s['name'], s['pred']['kind'][6:], ' '.join('%08x' % w for w in usc_state(os.path.join(P, s['pred']['base'] + '.va.ta3d')))))
     if any(s.get('twin') for s in frag): out.append('# rule %s = sha256 of the source of learn.py refined(), applied to the captured twin of every TWIN line' % rule_hash())
     out.append('# counts %s' % dict(n)); open(d + '/pred.txt', 'w').write('\n'.join(out) + '\n')
     h = hashlib.sha256(open(d + '/pred.txt', 'rb').read()).hexdigest(); open(d + '/pred.sha256', 'w').write(h + '  pred.txt\n')
@@ -323,11 +350,17 @@ def frozen(d, R, b):
             sc[k]['right' if got == want else 'wrong'] += 1
             if got != want: print('  BLIND WRONG %s (%s) %d words, captured %d' % (f[1], k, len(want), len(got)))
             continue
+        if f[:1] == ['STATE']:                                   # temps, 0xed word 2, iterators
+            try: got = usc_state(os.path.join(d, 'out', f[1] + '.va.ta3d'))
+            except Exception: sc[f[2]]['not scorable (no dump, or another shape)'] += 1; continue
+            sc[f[2]]['right' if got == [int(w, 16) for w in f[3:]] else 'wrong'] += 1
+            if got != [int(w, 16) for w in f[3:]]: print('  BLIND WRONG STATE %s: %s' % (f[1], ' '.join('%08x' % w for w in got)))
+            continue
         if f[:1] == ['FRAG']:                                    # whole per-pixel program; open bits of the write word (INTR-NOTES 11) ignored
             p = os.path.join(d, 'out', f[1] + '.va.ta3d'); k = 'fragment ' + f[2]
             try: got = [w for g in program(p) for w in g]
             except Exception: sc[k]['not scorable (no dump, or another shape)'] += 1; continue
-            want = [int(w, 16) for w in f[3:]]; m = lambda L: L[:-2] + [w & ~0x00f17f00 for w in L[-2:-1]] + L[-1:]
+            want = [int(w, 16) for w in f[3:]]; m = (lambda L: L) if ':exact.' in f[2] else lambda L: L[:-2] + [w & ~0x00f17f00 for w in L[-2:-1]] + L[-1:]
             sc[k]['right' if m(got) == m(want) else 'wrong'] += 1
             if m(got) != m(want): print('  BLIND WRONG %s (%s) %d words, captured %d%s' % (f[1], k, len(want), len(got), ', the uniforms\' registers only' if registers_only(m(got), m(want)) else ''))
             continue

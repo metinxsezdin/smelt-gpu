@@ -31,6 +31,8 @@ pub mod pushbind;
 pub mod uimips;
 #[cfg(feature = "hybrid")]
 pub mod uipass;
+#[cfg(feature = "hybrid")]
+pub mod uiown;
 #[cfg(feature = "ui")]
 pub mod uilive;
 #[cfg(feature = "ui")]

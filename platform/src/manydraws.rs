@@ -71,6 +71,24 @@ impl Programs {
         Ok(to)
     }
 
+    /// Puts a block of ours beside them, never shared, at the low address bits of `like` (`uiown`).
+    pub(crate) fn place(&mut self, like: u64, words: Vec<u32>) -> Result<u64, String> {
+        let to = self.take(like, 4 * words.len() as u64)?;
+        self.blocks.push((to, words));
+        Ok(to)
+    }
+
+    /// The next free 0xed entry, with these words.
+    pub(crate) fn place_entry(&mut self, words: [u32; 4]) -> Result<u64, String> {
+        let i = self.arena.entries.0;
+        if i >= self.arena.entries.1 || i > 0xfff {
+            return Err("refused: no free 0xed entry".into());
+        }
+        self.arena.entries.0 += 1;
+        self.blocks.push((IND + 16 * i as u64, words.to_vec()));
+        Ok(IND + 16 * i as u64)
+    }
+
     /// Places `f`'s programs (those not yet there) and gives its pipeline, naming them where they are now.
     /// On an error nothing is kept of `f`.
     pub fn add(&mut self, f: &VendorFound) -> Result<Compiled, String> {
