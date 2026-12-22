@@ -99,7 +99,14 @@ impl Pipes {
         // The description is of this very program: each stage loads the bytes it names.
         let p = &compiled.pipeline;
         let first = |d: &[multi::Dma]| d.iter().find_map(|d| match d.src { Src::Push(o) => Some((o as u64, d.words)), _ => None });
-        pushbind::locate(&push, first(&p.shared_dma), first(&p.frag_dma)).map_err(|e| e.to_string())?;
+        let at = pushbind::locate(&push, first(&p.shared_dma), first(&p.frag_dma)).map_err(|e| e.to_string())?;
+        if at.block != 0 {
+            return Err(format!("push-other-program: the programs' push block starts at +{:#x}", at.block));
+        }
+        // A program that leaves out its first fields says less of whose it is: then the block itself must be this description's.
+        if at.short {
+            pushbind::scratch_block(&push, &compiled.push).map_err(|e| e.to_string())?;
+        }
         let needs = manydraws::needs(p).into_iter().map(|(a, bytes)| {
             let b = f.bufs.iter().find(|b| b.va <= a && a + bytes as u64 <= b.va + 4 * b.words.len() as u64)
                 .ok_or_else(|| format!("refused: the driver's constants at {a:#x} are not in the compile"))?;
@@ -1088,7 +1095,7 @@ pub(crate) mod tests {
     fn as_compile(s: &Snapshot, p: &multi::Pipeline, push: &[u32]) -> Snapshot {
         const RECORD: u64 = 0x80_7100_0000;
         let small = Rect { x: 0, y: 0, w: 16, h: 16 };
-        let draw = multi::Draw { pipe: 0, push: Some(push.to_vec()), buffers: vec![], topology: Topology::Triangles, index: None, count: 3, instances: 1, first: 0, base_vertex: 0,
+        let draw = multi::Draw { pipe: 0, push: Some(push.to_vec()), buffers: vec![vfetch::Buffer { stride: 48, va: 0x80_0030_0000, size: 1 << 20 }; p.fetch.bindings.len()], topology: Topology::Triangles, index: None, count: 3, instances: 1, first: 0, base_vertex: 0,
             scissor: small, viewport: Viewport::flipped(16, 16) };
         let pass = multi::Pass { pipes: vec![p.clone()], draws: vec![draw], width: 16, height: 16, samples: 1, pass_words: vec![0; 5], prologue: None };
         let at = Place { stream: 0xeb_00f0_0000, consts: 0x80_7000_0000, pds_data: 0xda_00f0_0000 };
@@ -1104,6 +1111,54 @@ pub(crate) mod tests {
         put(&mut s, RECORD, &r, "test").unwrap();
         s.bufs.sort_by_key(|b| b.va);
         s
+    }
+
+    /// iOS's pipelines whose fragment program loads its push block from the second field on, as ui4's refused compile does ("Fragment program loads
+    /// (38, d)"): the description is theirs, for the field left out holds what it says. They compile, and their passes read as recorded.
+    #[test]
+    fn a_program_may_leave_out_its_first_field() {
+        let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
+        let (mut n, mut seen) = (Compared::default(), std::collections::HashSet::new());
+        for (name, s) in &g {
+            for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
+                for o in (0..b.words.len()).step_by(512) {
+                    let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
+                    let first = |p: &multi::Pipeline| p.frag_dma.iter().find_map(|d| match d.src { Src::Push(o) => Some((o, d.words)), _ => None });
+                    let Some(i) = r.pass.pipes.iter().position(|p| first(p) == Some((0x38, 0xd))) else { continue };
+                    if !seen.insert((name.split(' ').next_back().map(str::to_owned), b.va + 4 * o as u64, b.words[o..o + r.stream_words].to_vec())) { continue }
+                    let push = pushbind::grabs::skipped_first();
+                    // The buffer at 48 was pushed though the program does not load it: an address, on what the shader's buffer needs.
+                    let mut block = Vec::new();
+                    for d in &r.pass.draws {
+                        block = d.push.clone().unwrap_or(block);
+                        if d.pipe == i { assert_eq!((block[13], block[12] % 16), (0x7f, 0), "{name}") }
+                    }
+                    let scratch = pushbind::grabs::scratch_words(&push);
+                    let f = vcown::find_programs(&as_compile(s, &r.pass.pipes[i], &scratch));
+                    let Ok(mut f) = f else { println!("UI {name}: {}", f.unwrap_err()); continue };
+                    f.colour0 = written(&f.fragment.1);
+                    let mut pipes = Pipes::default();
+                    let pipe = pipes.add(&f, push.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    // The same programs with a block that is not the description's are another pipeline's.
+                    let mut wrong = scratch.clone();
+                    (wrong[12], wrong[13]) = (0x0050_0d24, 0);
+                    let mut g = vcown::find_programs(&as_compile(s, &r.pass.pipes[i], &wrong)).unwrap();
+                    g.colour0 = f.colour0;
+                    assert!(Pipes::default().add(&g, push).unwrap_err().contains("push-other-program"));
+                    let kept = [Kept { pipe, usc: usc(&|a, k| rd(s, a, k), &r.pass.pipes[i]).unwrap() }];
+                    let rec = Recording { s, index: Default::default() };
+                    let (ui, taken) = match translate(&rec, &r.pass, &kept) { Ok(x) => x, Err(e) => { println!("UI {name}: {e}"); continue } };
+                    let job = build(&base, &pipes, &ui, None).unwrap();
+                    let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+                    let (desc, finished) = kicker.finish(&job.snap, false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                    check(&base, &finished, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+                    compare(&rec, &r.pass, &taken, &finished, &ui, &mut n);
+                    n.passes += 1;
+                }
+            }
+        }
+        println!("UI first field left out: {n:?}");
+        if !g.is_empty() { assert!(n.passes > 0) }
     }
 
     /// iOS's instanced draws (without stencil), whose pipelines no scratch draw was recorded of: as jobs of ours they read as recorded, the number

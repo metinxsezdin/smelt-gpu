@@ -687,6 +687,10 @@ impl Worker {
                         continue;
                     }
                     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile(&p))).unwrap_or_else(|_| no("ui-compile", "panicked"));
+                    if let Err(No(class, why)) = &got {
+                        // Each in full: the summary has the first of a class, cut short.
+                        say!("not compiled {}+{} {:?}: {class}: {why}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()), p.colors);
+                    }
                     let mut s = ui.state();
                     if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, &p)) {
                         x.1 = match got { Ok(i) => Compile::Done(i), Err(e) => Compile::Refused(e) };
