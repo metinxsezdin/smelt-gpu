@@ -879,7 +879,14 @@ the 2x MSAA+resolve variant stays refused until measured).
   did reach 64 MiB in those runs follows from the counts of ui7's first grab (8,990 page records, 35 MiB at the least) but was not logged.
 - "no 16x16 kick among the snapshots": iOS's kicks could take all four places before ours came. (From the code; not logged.)
 - Now: of iOS's kicks only the size is looked at. Our kick is read as `vcown::find` asks (`vcown::find_reading`): 0.6 to 1.2 MiB in the 25
-  grabs, with 512 MiB of older mappings too, and the same result as from the whole memory. An address belongs to the newest mapping.
+  grabs, with 512 MiB of older mappings too, and the same pipelines (24 through `uipass::Pipes::add`) as from the whole memory. The single-pass
+  path (`vcown::find`) reads long buffers whole, 0.7 to 9.2 MiB, and places the same (13), but for a page its scan took along and nothing names.
+- Unmaps and frees are followed, so a handle or an address given out again never reads as what it was. Read off 207 captures: 6.17 {what 6.16
+  gave}, 308 of 308; 6.7 {PMR}, never while it is mapped; 6.34 {reservation u64, page count u32, page index u32}, 18 calls, three pairs, all
+  explained (pvr/TEXTURE-NOTES 13.10 had guessed index before count); 6.32 {reservation}, 12 of 12.
 - The draw's stream starts a stream buffer (25 of 25), so of the others only the first 136 bytes are read.
+- ui9 (the first of these commits): 43 grabs, 43 usable, up to 4,427 records and more than 800 MiB mapped; the kick held 12.8 ms at the median.
+- A vertex program can end in 0x80000f1c too (`vcown::USC_LAST`). Refused before as "no end word" where it lies at its buffer's end: ui8's fits
+  that (0x100 bytes to a page end, as a recorded one). ui9's, 0x180 bytes to a page end, can be that or a page not read on, which is mended too.
 - At most four grabs a second (`SMELT_GRAB_GAP_MS`, 250), and after each a rest of 20 times as long as it held the driver's kick.
 - `SMELT_GRAB_DUMP` still keeps all of the memory of its eight grabs: those hold the kick long.
