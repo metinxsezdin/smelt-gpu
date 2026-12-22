@@ -52,7 +52,9 @@ const IMGSTATE: u64 = 0xf0_4000_0000;
 const IND: u64 = 0xed_0000_0000;
 const TEXSTATE: u64 = 0xf0_0000_0000;
 const USC_END: u32 = 0x8000_031c;
-const USC_LAST: [u32; 2] = [0x8000_071c, 0x8000_0b1c];
+/// The last group of a vertex program, where zeros follow. All four words 0x8000031c with bits 10 and 11 end programs; 0x80000f1c, with both, ends two
+/// of the 61 vertex programs of iOS's passes in the recorded grabs (shadow103), and zeros follow it in all 167 places it is in.
+const USC_LAST: [u32; 3] = [0x8000_071c, 0x8000_0b1c, 0x8000_0f1c];
 const HI: [u64; 7] = [0x80, 0xda, 0xe0, 0xeb, 0xec, 0xed, 0xf0];
 const MASK40: u64 = 0xff_ffff_ffff;
 
@@ -1434,6 +1436,30 @@ mod tests {
     /// caphome1 (PHONE-RUNS 2026-12-18 04:21) and caphome2 (04:39): found, with the state block offset; pblit (+0x130,
     /// DOUT D end +0x124) accepted once caphome3 (pclear/aclear +0x120 / +0x114) and capimg1 (primitive_image, attribute-less
     /// vertex, set 1 arrays: +0x1b0 / +0x1ac) gave the round-up-to-0x10 rule three values (2026-12-18). glass's second fragment USC page
+    /// The vertex programs of iOS's own that end in 0x80000f1c, as recorded: one with 0x100 bytes to its buffer's end, as the one ui8 refused.
+    #[test]
+    fn a_vertex_program_ends_in_any_of_its_four_words() {
+        let mut s = Snapshot::default();
+        for (k, last) in [USC_END, USC_LAST[0], USC_LAST[1], USC_LAST[2]].into_iter().enumerate() {
+            let mut words = vec![1; 0x400];
+            words[0x3cd] = last;
+            words[0x3ce..].fill(0);
+            s.bufs.push(Buf { va: USC + 0x2000 * k as u64, flags: 0x333, words });
+        }
+        let len = |s: &Snapshot, a| Reach { s, hits: vec![], seen: HashSet::new(), links: vec![], holes: vec![] }.usc_len(a);
+        for k in 0..4 {
+            assert_eq!(len(&s, USC + 0x2000 * k + 0xf00), 4 * 14, "{k}");
+        }
+        let Some(p) = sp() else { return println!("SKIP: no $PVRSP") };
+        for (grab, a, words) in [("3-std_vert0_lph-edr_scale_lph-0", 0xe0_0034_1000, 195), ("4-fixed_vert_lph_spc-fixed_frag_lph_cph-0", 0xe0_004b_5f00, 14)] {
+            let d = p.join("hybrid/shadow1/kick/shadow103/smelt-grab").join(grab);
+            if !d.exists() { println!("SKIP: no {}", d.display()); continue }
+            let s = Snapshot::load_tri(&d).unwrap();
+            assert_eq!(len(&s, a), 4 * words, "{grab}");
+            assert_eq!(w(&s, a + 4 * words - 4, 1), Some(vec![USC_LAST[2]]));
+        }
+    }
+
     /// 0xe00025d000 is not mapped in pm4: place() maps it from the dump (`VendorFound::pages`).
     #[test]
     fn caphome_found_or_refused_by_name() {

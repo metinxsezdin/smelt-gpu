@@ -21,8 +21,8 @@ const STREAM: u64 = 0xeb_0000_2000;
 const PDS_PAGE: u64 = 0xda_0002_0000;
 /// Blocks keep their address bits below this: 0xed word 1 names code by >> 8, with bit 7 in word 0 bit 31.
 const STEP: u64 = 0x100;
-/// The two ways a USC program ends (`vcown`): the end word, or a last-task word.
-const USC_ENDS: [u32; 3] = [0x8000_031c, 0x8000_071c, 0x8000_0b1c];
+/// The ways a USC program ends (`vcown`): the end word, or a last-task word.
+const USC_ENDS: [u32; 4] = [0x8000_031c, 0x8000_071c, 0x8000_0b1c, 0x8000_0f1c];
 
 /// Memory of ours for program blocks: PDS code, USC code, and entries of the 0xed table. The caller maps it and keeps it free of
 /// anything else, also of the pass's own programs.
