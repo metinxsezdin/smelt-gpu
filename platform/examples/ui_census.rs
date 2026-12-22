@@ -201,6 +201,20 @@ struct World {
     /// Depth states that test or write.
     depth: HashMap<u64, bool>,
     passes: HashMap<u64, Vec<(u64, V)>>,
+    /// What a texture's texels lie in: itself, or the texture it is a view of.
+    root: HashMap<u64, u64>,
+    /// The call that made a root.
+    maker: HashMap<u64, String>,
+    /// The commands that wrote a root so far, and the last one's kind.
+    writes: HashMap<u64, (u64, &'static str)>,
+}
+
+impl World {
+    fn wrote(&mut self, t: u64, how: &'static str) {
+        let root = self.root.get(&t).copied().unwrap_or(t);
+        let w = self.writes.entry(root).or_default();
+        *w = (w.0 + 1, how);
+    }
 }
 
 fn texture(d: &V) -> RecTexture {
@@ -216,6 +230,8 @@ struct Pass {
     depth: bool,
     /// The offload hook never hands this pass over: what colour 0 is.
     hidden: Option<&'static str>,
+    /// Each texture's writes before the pass ([`World::writes`]).
+    writes: HashMap<u64, (u64, &'static str)>,
 }
 
 /// Every render pass of the recording, as the offload hook records one.
@@ -241,7 +257,12 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
             let n = p.len();
             let a: Vec<V> = (0..n).map(|_| p.value(&names)).collect();
             if let Some(e) = open.get_mut(&on) {
-                if sel == "endEncoding" { out.push(open.remove(&on).unwrap()) } else { command(&mut e.rec, &w, &sel, &a) }
+                if sel == "endEncoding" {
+                    let mut e = open.remove(&on).unwrap();
+                    e.writes = e.rec.textures.keys().map(|t| (*t, w.root.get(t).and_then(|r| w.writes.get(r)).copied().unwrap_or_default())).collect();
+                    for c in &e.rec.colors { w.wrote(c.texture & 0xffff_ffff, "a pass") }
+                    out.push(e);
+                } else { command(&mut e.rec, &w, &sel, &a) }
                 continue;
             }
             match sel.as_str() {
@@ -295,6 +316,8 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     // On a heap or a buffer the descriptor is the first argument too; one of another place names it by its receiver.
                     if let Some(d) = [a[0].obj(), Some(on)].into_iter().flatten().find_map(|o| w.descriptors.get(&o)) {
                         w.textures.insert(made_id, texture(d));
+                        w.root.insert(made_id, made_id);
+                        w.maker.insert(made_id, s.to_string());
                         if s.contains("iosurface:") { w.surfaces.insert(made_id); }
                     }
                 }
@@ -309,6 +332,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                         t.array_length = if t.texture_type == 2 { 1 } else { s.1 };
                     }
                     w.textures.insert(made_id, t);
+                    w.root.insert(made_id, w.root.get(&on).copied().unwrap_or(on));
                     if w.surfaces.contains(&on) { w.surfaces.insert(made_id); }
                 },
                 "newBufferWithLength:options:" => { w.buffers.insert(made_id, a[0].int().unwrap()); }
@@ -359,8 +383,15 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some()) {
                         hidden = hidden.or(Some("a format"));
                     }
-                    open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden });
+                    open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden, writes: HashMap::new() });
                 }
+                s if s.starts_with("copyFrom") && s.contains(":toTexture:") => {
+                    let at = s.split(':').position(|x| x == "toTexture").unwrap();
+                    if let Some(t) = a[at].obj() { w.wrote(t, if s.starts_with("copyFromBuffer") { "an upload" } else { "a blit" }) }
+                }
+                "generateMipmapsForTexture:" => if let Some(t) = a[0].obj() { w.wrote(t, "a blit") },
+                // A kernel's: written if its usage lets it be.
+                "setTexture:atIndex:" => if let Some(t) = a[0].obj() && w.textures.get(&t).is_some_and(|t| t.usage & 2 != 0) { w.wrote(t, "a kernel") },
                 _ => {}
             }
         }
@@ -560,6 +591,70 @@ fn shared(w: &World, all: &[Pass], used: &[&Pass], sampled: smelt_platform::uili
     }
 }
 
+/// `--sources`: what stands between a pass with a shared target and a turn, if a source that is not shared is copied into rows of shared memory
+/// ahead of it, once, and again only after a write of the texture it views.
+fn copied(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
+    let root = |id: u64| w.root.get(&id).copied().unwrap_or(id);
+    let rows = |t: &RecTexture| t.mipmap_level_count == 1 && t.texture_type == 2 && t.sample_count <= 1 && t.array_length <= 1;
+    let shared = |id: u64, t: &RecTexture| (t.usage & 4 != 0 || w.surfaces.contains(&id)) && rows(t) && [70, 80, 115].contains(&t.pixel_format);
+    let known = |q: &smelt_platform::uilive::Plan| smelt_platform::uishared::TARGET_SIZES.contains(&(q.width, q.height));
+    let (mut taken, mut target, mut whole, mut sized) = (0, 0, [0; 3], [0; 3]);
+    let mut kept: HashMap<(u64, u64, u64), (u64, u64)> = HashMap::new();
+    let (mut kinds, mut stops, mut again): (BTreeMap<String, (usize, u64)>, BTreeMap<String, usize>, BTreeMap<&str, (usize, u64)>) = Default::default();
+    let (mut bindings, mut frames, mut most_live) = (0, BTreeMap::<u64, (u64, u64)>::new(), 0);
+    for p in used.iter().filter(|p| p.hidden.is_none()) {
+        let Ok(q) = plan(&p.rec, sampled) else { continue };
+        taken += 1;
+        let c0 = p.rec.colors.iter().find(|c| c.index == 0).unwrap().texture;
+        if !shared(c0, &p.rec.textures[&c0]) { continue }
+        target += 1;
+        // Shared as today; with copies of level 0; with copies of levels too.
+        let (mut now, mut level0) = (true, true);
+        for (&(id, ..), &levels) in q.textures.iter().zip(&q.levels) {
+            let t = &p.rec.textures[&id];
+            if shared(id, t) { continue }
+            now = false;
+            bindings += 1;
+            let bytes = (0..levels).map(|l| (t.width >> l).max(1) * (t.height >> l).max(1)).sum::<u64>() * smelt_platform::uipass::texel_bytes(t.pixel_format as u32).unwrap_or(4) as u64;
+            let maker = w.maker.get(&root(id)).map_or("?", |m| m.as_str());
+            let k = kinds.entry(format!("{maker} format {} {}", t.pixel_format, if levels > 1 { "levels read" } else if t.mipmap_level_count > 1 { "level 0 of several" } else { "one level" })).or_default();
+            *k = (k.0 + 1, k.1 + bytes);
+            if levels > 1 {
+                level0 = false;
+                *stops.entry(format!("levels read: format {} {}x{} {levels}", t.pixel_format, t.width, t.height)).or_default() += 1;
+            }
+            let (n, how) = p.writes.get(&id).copied().unwrap_or_default();
+            let over = maker.contains("bytesPerRow");
+            // Texels of a buffer change with no call that names the texture.
+            if over || kept.get(&(root(id), t.width << 32 | t.height, t.pixel_format)).is_none_or(|k| k.0 != n) {
+                kept.insert((root(id), t.width << 32 | t.height, t.pixel_format), (n, bytes.next_multiple_of(0x1000)));
+                let a = again.entry(if over { "over a buffer" } else if n == 0 { "never written" } else { how }).or_default();
+                *a = (a.0 + 1, a.1 + bytes);
+                let f = frames.entry(p.frame).or_default();
+                *f = (f.0 + 1, f.1 + bytes);
+                most_live = most_live.max(kept.values().map(|k| k.1).sum::<u64>());
+            }
+        }
+        for (i, ok) in [now, level0, true].into_iter().enumerate() {
+            whole[i] += ok as usize;
+            sized[i] += (ok && known(&q)) as usize;
+        }
+    }
+    println!("{taken} passes taken, {target} with a shared target");
+    for (i, what) in ["every source shared as today", "sources of one level read copied", "levels too"].iter().enumerate() { println!("{:6} {:6} at a known size: {what}", whole[i], sized[i]) }
+    println!("-- unshared sources bound: {bindings}");
+    let mut v: Vec<_> = kinds.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+    for (k, (n, b)) in v { println!("{n:6} {:8} KiB {k}", b >> 10) }
+    let mut v: Vec<_> = stops.into_iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    println!("-- levels: {:?}", &v[..v.len().min(20)]);
+    println!("-- copies made, by the write before: {again:?}; {} copies held at the end, {} KiB held at most with nothing let go", kept.len(), most_live >> 10);
+    let mut f: Vec<_> = frames.values().map(|x| x.1).collect();
+    f.sort_unstable();
+    println!("-- frames that copy: {}, KiB a frame: median {}, 90th {}, most {}", f.len(), f[f.len() / 2] >> 10, f[f.len() * 9 / 10] >> 10, f[f.len() - 1] >> 10);
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let since: u64 = a.iter().position(|x| x == "--since-frame").map_or(1245, |i| a[i + 1].parse().unwrap());
@@ -582,6 +677,9 @@ fn main() {
     let used: Vec<&Pass> = all.iter().filter(|p| p.frame >= since && !own(p)).collect();
     if a.iter().any(|x| x == "--shared") {
         return shared(&w, &all, &used, sampled);
+    }
+    if a.iter().any(|x| x == "--sources") {
+        return copied(&w, &used, sampled);
     }
     struct Row { sort: usize, draws: u64, first: Option<String>, all: BTreeSet<String>, detail: Vec<(String, String)> }
     let rows: Vec<Row> = used.iter().map(|p| {
