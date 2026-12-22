@@ -7,7 +7,8 @@ Tags: [phone] seen there, [cap] vendor captures, [src] read in source, [off] off
 
 ## Blocked: a picture sampled where another driver put it came out BLACK
 shadow127/128 [phone]: the frame sampled in Vulkan's exported buffer was black, fences signalled, no refusal. The same library with the CPU's copy (shadow129) was right. This design needs
-the same mechanism, so it is **not to be trusted until that is explained**.
+the same mechanism, so it is **not to be trusted until that is explained**. The two runs differ in two things: `SMELT_LATE_DMABUF=0` also makes Vulkan copy into another, ordinary buffer. So nothing shows
+yet that its copy ever reached the exported memory.
 
 **Does our job sample elsewhere? Not by its words.** [off, `a_dma_buf_frame_differs_from_a_copied_one_in_its_address_alone`] 14 frames through the kept session and job, once with dma-bufs
 (10 buffers over 8 addresses), once with our copies. At every kick all 79 buffers (the texture-state heap included), the TA and 3D commands and the 107 other mappings are equal. One word
@@ -20,7 +21,8 @@ differs, the address in the image entry, and it names the picture's mapping, whi
 |---|---|---|
 | **(a)** Vulkan's writes sit in the GPU's cache; our uncached mapping reads memory | The flags above. iDroid's export is `opaque_fd`, released to `QUEUE_FAMILY_EXTERNAL` ("same driver") [src], so the vendor has no reason to flush [inf]. Our own copy is mapped uncached too, but the CPU writes it | 1,713 frames through 2 buffers of 5 MB and no trace of any older picture in 8 screenshots: lines pushed out of a cache should have reached memory. The GPU's cache size is not in our notes [?] |
 | **(b)** The job names something else, or a page is missing | - | The test above. A dropped render (shadow105) is still possible: with `SMELT_ALONE=1` Vulkan clears and does not draw, so a drop is black too |
-| **(c)** Texture addresses above what ever worked | Every right picture sampled at 0x80_0400_0000 to 0x80_057f_ffff (the ring). Both black ones lay higher: 0x80_0600_0000 and 0x80_0680_0000 (shadow127/128), and 0x80_1104_1000 in **ui1, which imports nothing**: its texels, vertices and matrix in the dump look right, its picture is zero | No reason known: the entry's address field has 40 bits, and the kernel takes such mappings (importq1) |
+| **(c)** Texture addresses above what ever worked | Every right picture sampled at 0x80_0400_0000 to 0x80_057f_ffff (the ring). Both black ones lay higher: 0x80_0600_0000 and 0x80_0680_0000 (shadow127/128), and 0x80_1104_1000 in ui1, which imports nothing: its texels, vertices and matrix in the dump look right, its picture is zero | Weak: ui1's vertices and constants lie high too. No reason known: the entry's address field has 40 bits, and the kernel takes such mappings (importq1) |
+| **(d)** Vulkan's copy never lands in the exported block, or the descriptor names other memory | Fits a black without any trace of a picture. Never tested | None found in the source: `memory::export` binds one buffer to the memory whose descriptor it gives |
 
 The release is not late [src, metal2vulkan-runtime `submit.rs` `parts`]: it is recorded inside the submission, before the signal we wait for. That holds for the exported *buffer*. iDroid's shared
 *images* are never released to anyone (`shared.rs`: "which this does not order").
@@ -32,9 +34,12 @@ shown to cure the black**. The screen's own buffer keeps 0x3, which works [phone
 | Seen | Means |
 |---|---|
 | Vulkan's picture, no green square | our render was dropped |
-| black with the green square | we read the right memory, Vulkan's writes are missing: (a) |
-| black without it | we read other memory, or zeros: (c), or the mapping |
+| black with the green square | we read the memory the CPU wrote; Vulkan's writes are missing there: (a) or (d) |
+| black without it | we read other memory, or zeros: (c), (d), or the mapping |
 | the picture with the square | it works |
+
+The library now also says, for the first 10 such frames and before the mark, what the CPU finds in that memory: `late dma-buf: buffer 1 at 0x8006000000: the CPU sees N of 1325 sampled pixels not black`.
+N large and the screen black: Vulkan's copy is in memory, and the fault is our mapping, address or sampling. N = 0 while iOS shows a picture: the copy is not there, so (a) or (d), and not (c).
 
 First the old library, or the new one with `SMELT_PICTURE_FLAGS=3`; then the same with 0x303. For (c) alone: the copying path (`DMABUF=0`) with `guest_tex::GUEST_TEX_BASE_VA` at 0x80_0600_0000.
 
@@ -63,7 +68,7 @@ First the old library, or the new one with `SMELT_PICTURE_FLAGS=3`; then the sam
 
 ## Order between Vulkan and Smelt
 **Reading beside Vulkan (`SMELT_UI_SHARED=1`, `uishared::beside`).** The pass's own copies are ready only when its command buffer completed, so everything the pass sampled was written by then. After it
-nothing holds iOS back: it may write a texture before we read it. So the CPU compares each shared texture with its copy before the submit (different: no submit) and after it. A
+nothing holds iOS back: it may write a texture before we read it. So the CPU compares each shared texture with its copy before the submit and after it. Different before: no submit (`shared-moved`: written since, or Vulkan's writes are not visible). A
 DIFFERENT picture counts only if the textures are still the same.
 
 **Writing (`uishared::into`).** Needs a `Turn`:
@@ -106,7 +111,7 @@ After Broken iOS's picture may be half drawn until iOS draws it again.
 With 2 in place, Smelt's side needs about 20 lines in `uilive.rs` (take the turn in `UiExec::try_pass`, call `into`, no waiting for copies) and a switch value of its own.
 
 ## Not proven
-- Everything on the phone: `SMELT_SHARED_IMAGES=1` itself has never run there, nor 0x303 through our import, nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
+- Everything on the phone: `SMELT_SHARED_IMAGES=1` itself has never run there, nor sampling through a 0x303 mapping of ours (importq1 only mapped so, and not an AHardwareBuffer), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
 - `ui1` came out empty by copies. `beside` starts only after a pass came out EQUAL by copies, so it cannot run before that is solved.
 - Whether the CPU may map a gralloc dma-buf to compare it (`look`). If not, the log says so and a DIFFERENT stays open.
@@ -116,7 +121,7 @@ With 2 in place, Smelt's side needs about 20 lines in `uilive.rs` (take the turn
 1. **The black frame**: the runs of the first section. Without an answer nothing below makes sense.
 2. **Counting only, no submit of ours:** `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1`, without `SMELT_UI` and `SMELT_HYBRID_KICK`. The log must show `smelt-shared: ... extension enabled, buffer functions found`, images
    made in rows, `smelt-shared: passes` with targets and sources, and no crash; iOS must look right. It tells which sizes are worth capturing.
-3. **First shared pass, after ui1 is solved:** the same with `SMELT_UI=1 SMELT_UI_SHARED=1 SMELT_UI_MAX=2`. Shadow mode: nothing of iOS's is written; two submits at most, the limits of the UI path unchanged (5 ms from
+3. **First shared pass, after ui1 is solved and with iDroid's change 1** (without the hand-over a black picture would say nothing): the same with `SMELT_UI=1 SMELT_UI_SHARED=1 SMELT_UI_MAX=2`. Shadow mode: nothing of iOS's is written; two submits at most, the limits of the UI path unchanged (5 ms from
    the kick's return, 20 ms in all). The log must show, in this order: `submit 1: EQUAL`; `submit 2: shared: ... N of M textures in place`, N at least 1; `submit 2: shared: EQUAL`. If DIFFERENT, its line says
    whether a texture was written since. Look at the pictures in `SMELT_UI_DUMP`, too: a count says nothing. Stop at `STOP:`, any `hang`, a reboot or lost adb.
 4. **Into iOS's own image:** only after iDroid's changes 1 to 4, a `shared: EQUAL`, and **the user's yes for that run**. One CLEAR pass at 780x1740 over Vulkan's own picture, `SMELT_UI_MAX` so that one is written.

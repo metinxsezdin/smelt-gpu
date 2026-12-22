@@ -189,11 +189,31 @@ pub(crate) fn in_dmabufs(textures: &[(u64, Arc<HostRegion>)], changes: &[(u64, V
             Some(c) => c.1 = entry.to_vec(),
             None => changes.push((fill.entry, entry.to_vec())),
         }
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            // Before the mark: whether Vulkan's copy is in this memory at all, as the CPU sees it (shadow128 was black; SHARED-TARGETS.md).
+            // SAFETY: as below.
+            let (seen, of) = unsafe { sample(from.address as *const u8, fill.row * fill.rows) };
+            eprintln!("smelt-hybrid: late dma-buf: buffer {} at {va:#x}: the CPU sees {seen} of {of} sampled pixels not black", d.id);
+        }
         // SAFETY: this frame's own `len` bytes, mapped while `from` lives, and neither GPU works on them now.
         unsafe { mark(from.address as *mut u8, fill.row * fill.rows, fill.row) };
         to.push((va, Arc::new(HostRegion::of_dmabuf(d, len, from))));
     }
     Ok(Some((to, changes)))
+}
+
+/// Of one 4-byte pixel in each 4 KiB of the `len` bytes at `ptr`, how many have a colour (alpha aside), and how many were looked at.
+///
+/// # Safety
+/// `len` readable bytes at `ptr`, 4-byte aligned.
+#[cfg(feature = "hybrid")]
+unsafe fn sample(ptr: *const u8, len: usize) -> (usize, usize) {
+    // Not all in one column of the picture.
+    let at = (0..len / 4096).map(|k| 4096 * k + 4 * (k * 37 % 1024));
+    // SAFETY: inside the `len` bytes.
+    let seen = at.clone().filter(|&o| unsafe { (ptr.add(o) as *const u32).read_volatile() } & 0xff_ffff != 0).count();
+    (seen, at.count())
 }
 
 /// Whether Smelt has the words to sample `from`'s picture in `d`, mapped whole.
@@ -522,6 +542,16 @@ mod tests {
         late.fail("the texture's format");
         assert_eq!(fill_late(&[(1, r.clone())]), Err("the texture's format".into()));
         assert_eq!(read(&r, 32), [0xee; 32]);
+    }
+
+    #[test]
+    fn a_black_picture_is_told_from_one_with_colours() {
+        let mut p = vec![0xff00_0000u32; 3 * 1024 + 5];
+        let look = |p: &[u32]| unsafe { sample(p.as_ptr() as *const u8, 4 * p.len()) };
+        assert_eq!(look(&p), (0, 3), "black with alpha");
+        p[1024 + 37] = 0xff00_0001;
+        assert_eq!(look(&p), (1, 3));
+        assert_eq!((look(&vec![0xffff_ffff; 1024 * 8]), look(&[1; 8])), ((8, 8), (0, 0)));
     }
 
     #[test]

@@ -274,7 +274,7 @@ pub enum End {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sources {
     Same,
-    /// Written since: a different picture says nothing.
+    /// Other bytes: written since, or Vulkan's writes are not visible to the CPU. A different picture says nothing.
     Moved,
     /// The CPU cannot read them.
     Unknown,
@@ -309,7 +309,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, theirs: &[
         }
         let job = prepare(m, ui, &pics, rec)?;
         if sources(look, &pics, ui) == Sources::Moved {
-            return no("shared-moved", "iOS wrote a texture after the pass");
+            return no("shared-moved", "a texture's memory does not hold what the pass sampled: written since, or Vulkan's writes are not visible");
         }
         submit(&job, &pics)?;
         Ok((job, pics))

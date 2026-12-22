@@ -836,7 +836,7 @@ impl Worker {
             End::Compared(d, _) if d.pixels == 0 => say!("submit {n}: shared: EQUAL, {} pixels", theirs.len() / 4),
             End::Compared(d, moved) => say!("submit {n}: shared: DIFFERENT, {d:?}; {}", match moved {
                 Sources::Same => "the textures are as they were",
-                Sources::Moved => "a texture was written since, so this says nothing",
+                Sources::Moved => "a texture's memory holds something else now, so this says nothing",
                 Sources::Unknown => "the CPU cannot read the textures: perhaps written since",
             }),
             End::Drawn => {}
