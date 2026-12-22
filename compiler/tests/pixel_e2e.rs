@@ -299,6 +299,12 @@ fn capture(name: &str) -> Option<Dump> {
     Some(load_dump(&p))
 }
 
+/// Whether the capture is there; [`capture`] says so aloud where it is not.
+fn cap_exists(name: &str) -> bool {
+    let sp = std::env::var("PVRSP").unwrap_or("/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17".into());
+    Path::new(&sp).join(format!("{name}.va.ta3d")).exists()
+}
+
 /// The per-pixel program of a dump, `n` words, and its DOUTU temps word
 fn pixel_words(b: &Dump, n: usize) -> (Vec<u32>, u32) {
     let du = words(b, PP_DOUTU, 2);
@@ -386,6 +392,7 @@ const PREMUL: smelt_shaderc::isel::ColourState = smelt_shaderc::isel::ColourStat
     format: "BGRA8Unorm",
     blend: Some(smelt_shaderc::isel::Blend::PREMUL_OVER),
     write_mask: 0xf,
+    tile_word: 0,
 };
 const OPAQUE: smelt_shaderc::isel::ColourState = smelt_shaderc::isel::ColourState { blend: None, ..PREMUL };
 
@@ -561,6 +568,7 @@ fn proven_shapes_match_every_capture() {
     let r = shape([0; 4], true);
     let l = Some((12, 11)); // bias, h where the learn programs have them; None: our registers are the captured ones
     let i = Some((11, 8));
+    let mut exact = (0u32, 0u32);
     #[rustfmt::skip]
     let cases: &[(Shape, bool, Option<(u32, u32)>, &[&str])] = &[
         (rgb, false, l, &["learn3/out/f_p0raf_same", "learn5/out/f_x3_p0raf_same"]),
@@ -609,7 +617,31 @@ fn proven_shapes_match_every_capture() {
             assert_eq!(temps, p.doutu_hi, "{name} temps");
             assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name} iterator block");
         }
+        // The same with RGBA16F (t2), and with RGBA16F and R32F (t3), behind the colour, which then lies at tile word 2 (learn7, blind).
+        let at2 = smelt_shaderc::isel::ColourState { tile_word: 2, ..if *blend { PREMUL } else { OPAQUE } };
+        let q = varying::select_pixel_for(&sample_outputs(*s, "b_uv", "a_col"), &at2).unwrap_or_else(|e| panic!("{names:?} at word 2: {e}"));
+        let v = regs.map_or(q.words.clone(), |(b, h)| relayout(&q.words, b, h));
+        assert!((q.doutu_hi, &q.state.issues, &q.block) == (p.doutu_hi, &p.state.issues, &p.block));
+        for t in ["t2", "t3"] {
+            for x in names.iter().filter_map(|n| n.split("/f_").nth(1)) {
+                let name = format!("learn7/out/f_{t}_{x}");
+                if !cap_exists(&name) { continue }
+                let Some(d) = capture(&name) else { return };
+                let (got, temps) = pixel_words(&d, v.len());
+                let n = v.len() - 2;
+                assert_eq!((&got[..n], got[n + 1], temps), (&v[..n], v[n + 1], q.doutu_hi), "{name}:\n{}\n{}", hex(&v), hex(&got));
+                // every bit but those our table leaves to the hardware's form: bit 18 is none of them
+                assert_eq!(got[n] & !WRITE_OPEN_BITS, v[n] & !WRITE_OPEN_BITS, "{name} write word");
+                assert_eq!((got[n] >> 18 & 1, v[n] >> 18 & 1), (1, 1), "{name}");
+                if got[n] != v[n] { println!("OPEN {name}: ours {:08x}, captured {:08x}", v[n], got[n]) }
+                exact.0 += (got[n] == v[n]) as u32;
+                exact.1 += 1;
+                assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name} iterator block");
+            }
+        }
     }
+    println!("tile word 2: {} of {} captures have our write word to the last bit", exact.0, exact.1);
+    assert!(exact.1 == 0 || exact.1 == 42, "{exact:?}");
     // colour x factors, blended: the register of the block is the only difference (sh3 there, sh0 here)
     let p = varying::select_pixel_for(&rgb_times_half(false, [0, 1, 2, 3], 148), &PREMUL).unwrap();
     for name in ["learn4/out/f_cb_vbl", "learn5/out/f_x3_cb_vbl", "learn5/out/f_x8_cb_vbl", "learn6/out/f_2_cb_vbl"] {
@@ -715,6 +747,23 @@ fn colour_state_decides() {
     for c in [PREMUL, ColourState { write_mask: 7, ..OPAQUE }, ColourState { format: "RGBA16Float", ..OPAQUE }] {
         assert!(select_fragment_for(&u, t(), &c).is_err());
     }
+    // the tile word: bit 18 of the one write word, for the write words learn7 has; nothing for another word, format or program
+    let at = |t| ColourState { tile_word: t, ..OPAQUE };
+    for f in [&mv, &colour, &sample] {
+        for c in [OPAQUE, PREMUL] {
+            let (p, q) = (varying::select_pixel_for(f, &c).unwrap(), varying::select_pixel_for(f, &ColourState { tile_word: 2, ..c }).unwrap());
+            let differ: Vec<_> = p.words.iter().zip(&q.words).enumerate().filter(|(_, (a, b))| a != b).map(|(k, (a, b))| (p.words.len() - k, a ^ b)).collect();
+            assert_eq!(differ, [(2, 1 << 18)]);
+            assert_eq!((p.doutu_hi, p.state, p.block), (q.doutu_hi, q.state, q.block));
+        }
+        for t in [1, 3, 4] {
+            assert!(refusal(f, &at(t)).contains("tile word"));
+        }
+        assert!(refusal(f, &ColourState { format: "RGBA8Unorm", ..at(2) }).contains("RGBA8Unorm at tile word 2"));
+    }
+    assert!(select_fragment_for(&u, t(), &at(2)).unwrap_err().to_string().contains("per-draw program"));
+    use smelt_shaderc::isel::at_tile_word;
+    assert!(at_tile_word(vec![1, 0x8000_76aa, 0x8000_031c], 2).is_err() && at_tile_word(vec![1, 0x8016_686a, 0x8000_031c], 2).is_err());
     // everything else about the target
     let other = Blend { dst_rgb: 3, ..Blend::PREMUL_OVER };
     for f in [&mv, &colour, &sample] {
