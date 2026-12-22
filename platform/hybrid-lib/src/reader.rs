@@ -1,7 +1,9 @@
 //! The two `AImageReader` calls gpu-host makes on its window (iDroid `gpu/host/display_out.hpp`), as this library's own
 //! symbols. gpu-host names this library first in its DT_NEEDED, so its references bind here; each calls the platform's.
 //! With `SMELT_SCREEN=1` the reader's buffers are linear, and Smelt draws its frame into each one before gpu-host sends it
-//! to the app (`smelt_platform::screen`). Without it both are the platform's calls and nothing else.
+//! to the app (`smelt_platform::screen`). With `SMELT_LINEAR=1` alone the buffers are linear in the same way and nothing is
+//! drawn: the measurement of what the linear layout costs Vulkan and the display. Without either both are the platform's
+//! calls, unchanged. In every mode the log gets one line with the reader's usage and one with its first buffer.
 
 use std::ffi::{CStr, c_char, c_int, c_short, c_void};
 use std::sync::OnceLock;
@@ -86,12 +88,18 @@ fn api() -> &'static Api {
     })
 }
 
+/// `SMELT_LINEAR=1`: linear buffers, whether or not Smelt draws into them.
+fn linear() -> bool {
+    static W: OnceLock<bool> = OnceLock::new();
+    *W.get_or_init(|| std::env::var("SMELT_LINEAR").ok().as_deref() == Some("1"))
+}
+
 /// # Safety
 /// The NDK's contract for `AImageReader_newWithUsage`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn AImageReader_newWithUsage(w: i32, h: i32, format: i32, usage: u64, images: i32, out: *mut *mut c_void) -> c_int {
     let Some(new) = api().new else { return AMEDIA_ERROR_UNKNOWN };
-    if screen::wanted() {
+    if screen::wanted() || linear() {
         // SAFETY: the caller's contract.
         let r = unsafe { new(w, h, format, usage | screen::USAGE, images, out) };
         eprintln!("smelt-hybrid: screen: reader {w}x{h} usage {usage:#x} | {:#x}: {r}", screen::USAGE);
@@ -100,7 +108,9 @@ pub unsafe extern "C" fn AImageReader_newWithUsage(w: i32, h: i32, format: i32, 
         }
     }
     // SAFETY: the caller's contract.
-    unsafe { new(w, h, format, usage, images, out) }
+    let r = unsafe { new(w, h, format, usage, images, out) };
+    eprintln!("smelt-hybrid: screen: reader {w}x{h} usage {usage:#x} as asked: {r}");
+    r
 }
 
 /// # Safety
@@ -110,12 +120,33 @@ pub unsafe extern "C" fn AImageReader_acquireNextImageAsync(reader: *mut c_void,
     let Some(acquire) = api().acquire else { return AMEDIA_ERROR_UNKNOWN };
     // SAFETY: the caller's contract.
     let r = unsafe { acquire(reader, image, fence) };
+    if r == 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        // SAFETY: the call answered an image into the caller's place.
+        SAID.call_once(|| unsafe { say_buffer(*image) });
+    }
     if r == 0 && screen::wanted() {
         // A panic must not reach the C++ caller; the frame is then Vulkan's as it came.
         // SAFETY: the call answered an image and a fence into the caller's places.
         let _ = std::panic::catch_unwind(|| unsafe { draw(*image, fence) });
     }
     r
+}
+
+/// Logs what `image`'s buffer is.
+unsafe fn say_buffer(image: *mut c_void) {
+    let a = api();
+    let (Some(buffer), Some(describe)) = (a.buffer, a.describe) else { return };
+    let mut b = std::ptr::null_mut();
+    let mut d = Desc::default();
+    // SAFETY: `image` is live and the caller's; its buffer lives as long.
+    unsafe {
+        if image.is_null() || buffer(image, &mut b) != 0 || b.is_null() {
+            return;
+        }
+        describe(b, &mut d);
+    }
+    eprintln!("smelt-hybrid: screen: first buffer {}x{} stride {} format {} usage {:#x}", d.width, d.height, d.stride, d.format, d.usage);
 }
 
 /// Draws our picture into `image`'s buffer, after `*fence` (Vulkan's), which is then closed and -1.
