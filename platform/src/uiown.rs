@@ -654,7 +654,7 @@ pub(crate) mod tests {
     fn the_moved_colour_is_ours_and_nothing_else_changes() {
         let (Some(p), Some(own)) = (recorded(), library("1")) else { return println!("SKIP: no ui5 dump or no library folder") };
         let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
-        let reload = Reload(BTreeMap::from([(2, vec![2; 18])]));
+        let reload = Reload(BTreeMap::from([((80, 2), vec![2; 18])]));
         let job = |pipes: &Pipes, ui: &Ui| {
             let job = build(&p.base, pipes, ui, Some(&reload)).unwrap();
             let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
@@ -863,7 +863,7 @@ pub(crate) mod tests {
         for (name, level, want) in passes {
             let (Some(p), Some(own)) = (dumped(name), library(level)) else { println!("SKIP: no {name} or no library folder"); continue };
             let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
-            let reload = Reload(BTreeMap::from([(0, vec![2; 19]), (2, vec![2; 18])]));
+            let reload = Reload(BTreeMap::from([((80, 0), vec![2; 19]), ((80, 2), vec![2; 18])]));
             let order: Vec<usize> = (0..p.recs.len()).collect();
             let job = |pipes: &Pipes, ui: &Ui| {
                 let job = build(&p.base, pipes, ui, Some(&reload)).unwrap_or_else(|e| panic!("{name}: {e}"));

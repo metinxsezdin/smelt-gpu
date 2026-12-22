@@ -35,6 +35,8 @@ ui = ["hybrid"]
 turn = ["ui"]
 # UI passes that draw into a mip level (the blur chain). Needs the iDroid change `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` in the tree above.
 levels = ["ui"]
+# UI passes into RGBA16F (`SMELT_UI_HALF=1`). Needs the iDroid change `$PVRSP/hybrid/half/half-reims-vgpu.diff` in the tree above.
+half = ["ui"]
 
 [build-dependencies]
 # build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).
