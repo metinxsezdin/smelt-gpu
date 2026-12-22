@@ -30,12 +30,37 @@ struct Laps {
     steps: Vec<(&'static str, Duration)>,
     /// What else the line says.
     said: Vec<(&'static str, u64)>,
+    /// This thread's page faults when the job began.
+    faults: u64,
+}
+
+/// Pages this thread touched for the first time so far (minor faults). 0 where the system does not count them for a thread.
+fn faults() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        unsafe extern "C" {
+            fn getrusage(who: i32, usage: *mut i64) -> i32;
+        }
+        // struct rusage on 64-bit Linux: two timevals, then 14 longs, of which ru_minflt is the fifth. RUSAGE_THREAD is 1.
+        let mut u = [0i64; 18];
+        // SAFETY: room for the whole struct.
+        if unsafe { getrusage(1, u.as_mut_ptr()) } == 0 {
+            return u[8] as u64;
+        }
+    }
+    0
+}
+
+/// The faults since the job began, under `name`.
+pub fn say_faults(name: &'static str) {
+    let n = LAPS.with_borrow(|l| l.as_ref().map(|l| l.faults));
+    if let Some(n) = n { say(name, faults() - n) }
 }
 
 /// A job starts on this thread; what an earlier one left unsaid is dropped.
 pub fn begin() {
     let now = Instant::now();
-    LAPS.set(Some(Laps { start: now, last: now, steps: Vec::with_capacity(32), said: Vec::new() }));
+    LAPS.set(Some(Laps { start: now, last: now, steps: Vec::with_capacity(32), said: Vec::new(), faults: faults() }));
 }
 
 /// The step `name` ends here: it took the time since the one before it.
@@ -163,8 +188,8 @@ impl Settings {
 pub struct Job<'a> {
     pub desc: &'a Desc,
     pub snap: &'a Snapshot,
-    /// The target's bytes before the job, then its earlier rows: (rows, bytes of one, bytes from one to the next).
-    pub fill: u8,
+    /// The target's bytes before the job (None: as the job before left them), then its earlier rows: (rows, bytes of one, bytes from one to the next).
+    pub fill: Option<u8>,
     pub before: Option<(&'a [u8], usize, usize)>,
     /// Jobs that must be done first.
     pub after: &'a [u64],
@@ -533,15 +558,20 @@ impl Slot {
         Ok((wrote, programs))
     }
 
-    fn target(&mut self, fill: u8, before: Option<(&[u8], usize, usize)>) -> Result<(), ExecError> {
+    fn target(&mut self, fill: Option<u8>, before: Option<(&[u8], usize, usize)>) -> Result<(), ExecError> {
         // SAFETY: the region holds the target (`Slot::new`), `submit` holds the rows to it, and the slot has no job.
         unsafe {
-            std::ptr::write_bytes(self.target.ptr(), fill, self.target.len());
+            if let Some(fill) = fill {
+                std::ptr::write_bytes(self.target.ptr(), fill, self.target.len());
+            }
             if let Some((rows, row, stride)) = before {
                 for (y, r) in rows.chunks_exact(row).enumerate() {
                     std::ptr::copy_nonoverlapping(r.as_ptr(), self.target.ptr().add(y * stride), row);
                 }
             }
+        }
+        if fill.is_none() && before.is_none() {
+            return Ok(());
         }
         self.ground.imports.clean_all().map_err(kmd)
     }
@@ -645,7 +675,7 @@ fn pages(len: usize) -> Result<HostRegion, ExecError> {
 // ---- Jobs without what never changes ----
 
 #[cfg(feature = "hybrid")]
-pub use maker::{make, whole, Made};
+pub use maker::{burst, bursts, make, whole, Made};
 
 /// `uipass::build`, `ReplayKicker::finish` and `uipass::check` for the session. The first two copy 3.4 MB for each job that are the same in all of them: pm4's own
 /// memory, and the program areas, mostly empty. Here a job is built on the part of pm4 that a job's words lie in; the rest goes into a slot when that is
@@ -759,6 +789,50 @@ mod maker {
         })
     }
 
+    /// `SMELT_UI_BURST=n` (at most 64): how often a pass that came out equal is drawn again, twice over ([`burst`]). Only with `SMELT_UI_SLIM=1`.
+    pub fn bursts() -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        if slim() { *N.get_or_init(|| std::env::var("SMELT_UI_BURST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(64)) } else { 0 }
+    }
+
+    /// The same pass `n` times, each built, checked and written anew, as many on their way at once as there are slots. Once with every picture held against
+    /// `ours`, the target's bytes when it was equal; then again for the time alone, without filling the target or reading it. What the log is to say. The textures and buffers are the
+    /// same each time, so nearly nothing is written: this is the pace of everything but copying. An error is the end, as for any submit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn burst(n: usize, base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, fill: u8, before: Option<(&[u8], usize, usize)>, ours: &[u8]) -> Result<String, String> {
+        let exec = &kicker.exec;
+        let deep = exec.ui_slots();
+        let mut round = |check: bool| -> Result<(u64, u64, u64, usize), String> {
+            let (began, mut making, mut waiting, mut wrong) = (Instant::now(), Duration::ZERO, Duration::ZERO, 0);
+            let mut flying = std::collections::VecDeque::new();
+            for i in 0..n + deep {
+                if flying.len() == deep || i >= n {
+                    let Some(t) = flying.pop_front() else { break };
+                    let w = Instant::now();
+                    exec.ui_wait(t).map_err(|e| format!("{e:?}"))?;
+                    waiting += w.elapsed();
+                    if check {
+                        wrong += (exec.ui_picture(t, ours.len()).map_err(|e| format!("{e:?}"))? != ours) as usize;
+                    }
+                    exec.ui_release(t);
+                }
+                if i < n {
+                    let m = Instant::now();
+                    let j = make(base, kicker, pipes, ui, reload)?;
+                    making += m.elapsed();
+                    let t = exec.ui_submit(&j.desc, &j.job.snap, check.then_some(fill), before.filter(|_| check), &[]).map_err(|e| format!("{e:?}"))?;
+                    flying.push_back(t);
+                }
+            }
+            let us = |d: Duration| d.as_micros() as u64 / n as u64;
+            Ok((us(began.elapsed()), us(making), us(waiting), wrong))
+        };
+        let (_, _, _, wrong) = round(true)?;
+        let (all, making, waiting, _) = round(false)?;
+        Ok(format!("burst: {n} times, {deep} at once: {}; then {n} unchecked: {all} us each ({} a second), of it making {making}, waiting for the GPU {waiting}",
+            if wrong == 0 { "ALL EQUAL".to_string() } else { format!("{wrong} DIFFERENT") }, 1_000_000 / all.max(1)))
+    }
+
     /// A job as the GPU has it, for a file: with what it was built without.
     pub fn whole(s: &Snapshot) -> std::borrow::Cow<'_, Snapshot> {
         let Some(rest) = MAKER.with_borrow(|m| m.as_ref().map(|m| m.rest.clone())) else { return std::borrow::Cow::Borrowed(s) };
@@ -823,7 +897,7 @@ mod tests {
                 let (d, s) = k.finish(&crate::uipass::build(&base, &pipes, ui, None).unwrap().snap, false).map_err(|e| format!("{e:?}")).unwrap();
                 begin();
                 k.exec.run_ui(&d, &s, 0x5a, None).unwrap();
-                LAPS.with_borrow_mut(|l| { let l = l.as_mut().unwrap(); let n = l.said[2].1; l.steps.push(("(kB written)", Duration::from_micros(n >> 10))) });
+                LAPS.with_borrow_mut(|l| { let l = l.as_mut().unwrap(); let n = l.said.iter().find(|x| x.0 == "wrote-bytes").unwrap().1; l.steps.push(("(kB written)", Duration::from_micros(n >> 10))) });
                 for (n, us) in steps().unwrap().0 { match kept.iter_mut().find(|x| x.0 == n) { Some(x) => x.1.push(us), None => kept.push((n, vec![us])) } }
                 w.lock().unwrap().kicks.clear();
             }
@@ -1164,6 +1238,30 @@ mod tests {
         w.lock().unwrap().clear();
     }
 
+    /// A burst keeps as many jobs on their way as there are slots, holds each picture against the one given, and ends at a fault.
+    #[test]
+    fn a_burst_fills_every_slot() {
+        let Some((dir, base)) = crate::uipass::tests::base() else { return println!("SKIP: no pm4") };
+        let Some((_, pipes, ui, ..)) = crate::uipass::tests::small(None) else { return println!("SKIP: no grabs") };
+        let (k, w) = kicker(&dir, &base);
+        let all = vec![0x5a; 4 * 780 * 10];
+        make(&base, &k, &pipes, &ui, None).unwrap();
+        assert_eq!(k.exec.ui_slots(), 3);
+        let l = burst(5, &base, &k, &pipes, &ui, None, 0x5a, None, &all).unwrap();
+        assert!(l.contains("5 times, 3 at once: ALL EQUAL"), "{l}");
+        {
+            let mut w = w.lock().unwrap();
+            let (mut flying, mut most) = (0, 0);
+            for (what, _) in &w.log { if *what == "kick" { flying += 1; most = flying.max(most) } else { flying -= 1 } }
+            assert_eq!((w.kicks.len(), w.connections, flying, most), (10, 3, 0, 3));
+            w.log.clear();
+        }
+        assert!(burst(5, &base, &k, &pipes, &ui, None, 0x5b, None, &all).unwrap().contains("5 DIFFERENT"));
+        w.lock().unwrap().dead = true;
+        assert!(burst(5, &base, &k, &pipes, &ui, None, 0x5a, None, &all).unwrap_err().contains("Hang") && k.exec.hung());
+        w.lock().unwrap().clear();
+    }
+
     /// Clearing and loading passes in turn: each kind has its slot, so no program is ever another one at its address. With one slot, that one is taken down and made again.
     #[test]
     fn a_program_is_never_changed_where_it_lies() {
@@ -1173,7 +1271,7 @@ mod tests {
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots, tails: slots == 3, look: slots == 3, append: false });
             for i in 0..6 {
                 let (d, snap) = &jobs[i % 2];
-                let t = s.submit(&open, &Job { desc: d, snap, fill: 0x5a, before: None, after: &[] }).unwrap();
+                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[] }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
             }
@@ -1204,7 +1302,7 @@ mod tests {
         let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
         let (w, open) = world();
         let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 3, tails: true, look: true, append: false });
-        let go = |s: &mut Session, i: usize, fill: u8, after: &[u64]| s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill, before: None, after });
+        let go = |s: &mut Session, i: usize, fill: u8, after: &[u64]| s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(fill), before: None, after });
         let (a, b, c) = (go(&mut s, 0, 1, &[]).unwrap(), go(&mut s, 0, 2, &[]).unwrap(), go(&mut s, 1, 3, &[]).unwrap());
         assert_eq!(w.lock().unwrap().log, [("kick", 0), ("kick", 1), ("kick", 2)]);
         // No slot is free: refused, nothing happened, and the session goes on.
@@ -1249,12 +1347,12 @@ mod tests {
                     if let Err(x) = s.wait(t) { e = Some(x); break }
                     s.release(t);
                 }
-                match s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: 0, before: None, after: &[] }) { Ok(t) => flying.push(t), Err(x) => { e = Some(x); break } }
+                match s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(0), before: None, after: &[] }) { Ok(t) => flying.push(t), Err(x) => { e = Some(x); break } }
             }
             let calls = w.lock().unwrap().calls;
             if e.is_some() {
                 assert!(s.ended(), "{e:?}");
-                assert_eq!(s.submit(&open, &Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: 0, before: None, after: &[] }), Err(ExecError::Hung));
+                assert_eq!(s.submit(&open, &Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(0), before: None, after: &[] }), Err(ExecError::Hung));
                 assert_eq!(s.wait(1), Err(ExecError::Hung));
                 assert_eq!(w.lock().unwrap().calls, calls, "a call after the end");
             }
@@ -1298,7 +1396,7 @@ mod tests {
             w.lock().unwrap().writes = vec![at & !0xfff];
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails, look: true, append: false });
             for _ in 0..3 {
-                let t = s.submit(&open, &Job { desc: d, snap, fill: 0x5a, before: None, after: &[] }).unwrap();
+                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[] }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
             }
@@ -1330,7 +1428,7 @@ mod tests {
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append });
             for (n, j) in [snap, &usc, &entry, &entry, &entry].into_iter().enumerate() {
                 if n == 4 { w.lock().unwrap().writes = vec![0x80_0036_3000] }
-                let t = s.submit(&open, &Job { desc: d, snap: j, fill: 0, before: None, after: &[] }).unwrap();
+                let t = s.submit(&open, &Job { desc: d, snap: j, fill: Some(0), before: None, after: &[] }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
                 // The third lacks the second's program.
@@ -1338,7 +1436,7 @@ mod tests {
             }
             assert_eq!(s.slots[0].dirty, [0x80_0036_3000].into());
             let n = s.slots[0].number;
-            let t = s.submit(&open, &Job { desc: d, snap: &data, fill: 0, before: None, after: &[] });
+            let t = s.submit(&open, &Job { desc: d, snap: &data, fill: Some(0), before: None, after: &[] });
             // `data` lacks the entry: gone, so another program again.
             t.unwrap();
             assert_eq!(s.slots[0].number, n + 1);
@@ -1355,7 +1453,7 @@ mod tests {
         let mut refused = |va: u64, words: usize, flags: u64| {
             let mut j = snap.clone();
             j.bufs.push(Buf { va, flags, words: vec![1; words] });
-            matches!(s.submit(&open, &Job { desc: d, snap: &j, fill: 0, before: None, after: &[] }), Err(ExecError::Overlap(_) | ExecError::Region(_)))
+            matches!(s.submit(&open, &Job { desc: d, snap: &j, fill: Some(0), before: None, after: &[] }), Err(ExecError::Overlap(_) | ExecError::Region(_)))
         };
         // Under the slot's unused buffers, the target, the tail pointers' buffer; not whole pages; too large; not the CPU's.
         assert!(refused(UNUSED_VA + 0x5000, 0x400, 0x333) && refused(d.layout.image + 0x1000, 0x400, 0x333) && refused(d.layout.extra, 0x400, 0x333));

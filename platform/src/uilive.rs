@@ -1095,6 +1095,7 @@ impl Worker {
         }
         let laid = crate::uiown::laid(&pass);
         lap("samplers");
+        uisession::say_faults("faults-copies");
         let size = uipass::target_for(p.width, p.height);
         let format = uipass::target_format(p.format).ok_or_else(|| No(format!("ui-target-format:{}", p.format), "no such target".into()))?;
         let mut kicker = self.kicker.on(size, format);
@@ -1115,6 +1116,7 @@ impl Worker {
             lap("check");
             (desc, finished, checked)
         };
+        uisession::say_faults("faults-checked");
         self.dump("last", t, Some(&finished), &[]);
         lap("dump");
 
@@ -1202,6 +1204,17 @@ impl Worker {
         if d.pixels > 0 && self.bad_dumps < 3 {
             self.bad_dumps += 1;
             self.dump(&format!("bad-{}", self.bad_dumps), t, Some(&finished), &pictures);
+        }
+        if d.pixels == 0 && uisession::bursts() > 0 {
+            let all = kicker.picture(stride * p.height as usize).map_err(|e| No("ui-burst".into(), e))?;
+            let rows = laid.as_deref().or(before.as_deref()).map(|b| (b, row, stride));
+            match uisession::burst(uisession::bursts(), &self.base, &kicker, &self.pipes, &pass, self.reload.as_ref(), crate::iosgpu::UNWRITTEN, rows, &all) {
+                Ok(l) => say!("submit {n}: {l}"),
+                Err(e) => {
+                    ui.state().end(format!("submit {n} (pass {}, {}), drawn again: {e}", t.seq, p.shape), true);
+                    return Ok(());
+                }
+            }
         }
         if d.pixels == 0 && crate::uishared::wanted() && size == TARGET && !half {
             if let Err(Step::Refuse(e) | Step::Fault(e)) = crate::iosgpu::Kicker::set_format(&mut self.kicker, p.format) {

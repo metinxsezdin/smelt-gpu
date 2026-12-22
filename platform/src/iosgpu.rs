@@ -37,7 +37,7 @@ pub const RELOCATED_TARGET_VA: u64 = 0x80_0080_0000;
 
 /// The byte the kick's target is filled with before the submit.
 #[cfg(feature = "hybrid")]
-const UNWRITTEN: u8 = 0x5a;
+pub(crate) const UNWRITTEN: u8 = 0x5a;
 /// A pixel of it.
 pub const UNWRITTEN_PIXEL: u32 = 0x5a5a_5a5a;
 

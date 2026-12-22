@@ -1533,7 +1533,7 @@ impl PvrExecutor {
     /// [`run_replay`](Self::run_replay) for a finished UI job in the session kept between jobs (`uisession`), and its target prepared there:
     /// `fill` in every byte, then `before` ([`write_target`](Self::write_target)'s rows, their bytes and distance). Its limits are those of `run_replay`.
     pub fn run_ui(&self, d: &Desc, snap: &Snapshot, fill: u8, before: Option<(&[u8], usize, usize)>) -> Result<Timing, ExecError> {
-        let t = self.ui_submit(d, snap, fill, before, &[])?;
+        let t = self.ui_submit(d, snap, Some(fill), before, &[])?;
         let r = self.ui_wait(t)?;
         self.state.lock().shown = Some(t);
         Ok(r)
@@ -1542,7 +1542,7 @@ impl PvrExecutor {
     /// Gives a finished job to the kernel in the UI passes' session, behind the jobs already there; `after`: those whose pictures it reads or
     /// that read its target. Its number, for [`ui_wait`](Self::ui_wait). Refused before the first call: [`ExecError::Overlap`] and
     /// [`ExecError::Region`]; any other error ends the executor.
-    pub fn ui_submit(&self, d: &Desc, snap: &Snapshot, fill: u8, before: Option<(&[u8], usize, usize)>, after: &[u64]) -> Result<u64, ExecError> {
+    pub fn ui_submit(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64]) -> Result<u64, ExecError> {
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
@@ -1568,6 +1568,11 @@ impl PvrExecutor {
     pub fn ui_rest(&self, rest: std::sync::Arc<Vec<smelt_cmd::snap::Buf>>) {
         let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
         self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::new(limits)).rest = rest;
+    }
+
+    /// How many jobs the UI passes' session takes at once.
+    pub fn ui_slots(&self) -> usize {
+        self.state.lock().ui.as_ref().map_or(1, |u| u.settings.slots)
     }
 
     /// Waits for a job of [`ui_submit`](Self::ui_submit) and those before it. Its picture stays until [`ui_release`](Self::ui_release).
