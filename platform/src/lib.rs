@@ -27,6 +27,7 @@ pub mod pvrpresent;
 pub mod guestmem;
 pub mod guest_tex;
 pub mod iosgpu;
+pub mod manydraws;
 pub mod vcown;
 #[cfg(feature = "hybrid")]
 pub mod vendorgrab;
