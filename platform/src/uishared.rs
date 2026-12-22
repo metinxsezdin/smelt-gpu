@@ -546,7 +546,7 @@ pub(crate) mod tests {
         let mut rec = record(&p, w as u64, h as u64, vec![0x5a; (w * h * 4) as usize]);
         rec.textures.get_mut(&1).unwrap().shared = Some(picture(100, TARGET_FD, 44, w, h, row, 4));
         rec.textures.get_mut(&3).unwrap().shared = Some(picture(101, SOURCE_FD, 97, 40, 20, 48, 8));
-        Some(Case { dir, base, pipes, rec, pipe, reload: Reload([(0, vec![1; 19])].into()) })
+        Some(Case { dir, base, pipes, rec, pipe, reload: Reload([((BGRA8, 0), vec![1; 19])].into()) })
     }
 
     impl Case {

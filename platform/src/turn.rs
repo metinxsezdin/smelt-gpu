@@ -192,7 +192,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>
         let blind = || No("turn-look".into(), "the CPU cannot read iOS's memory".into());
         let theirs = texels(&pics.target?, look).ok_or_else(blind)?;
         // Equal to a picture of one colour shows nothing of ours, and an equal turn opens the way into iOS's image.
-        if crate::uilive::content(&theirs).0 < 2 {
+        if crate::uilive::content(&theirs, 4).0 < 2 {
             return no("turn-blank", "Vulkan's picture has one colour");
         }
         let mut ui = make()?;

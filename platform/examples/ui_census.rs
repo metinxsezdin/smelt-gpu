@@ -8,6 +8,7 @@
 //! `plan` stops at its first no. To see the others, the thing it names is taken out of the pass's record ([`lift`]) and `plan` asked
 //! again, until it says yes: that gives the whole set of reasons of a pass. "alone": the passes whose set is that reason only.
 //! With `--features levels` passes that draw into a mip level are asked of `plan` too, as iDroid with `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` offers them.
+//! With `--features half` those into RGBA16F too (`$PVRSP/hybrid/half/half-reims-vgpu.diff`).
 //! Not seen here: what only the phone's compile of a pipeline tells (`vcown::find_programs`, `Pipes::add`), and what needs the buffers' bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -200,6 +201,9 @@ struct World {
     samplers: HashMap<u64, ([u64; 3], RecSampler)>,
     /// Depth states that test or write.
     depth: HashMap<u64, bool>,
+    /// The same in words, and how often what of depth and stencil was seen.
+    depth_words: HashMap<u64, String>,
+    notes: std::cell::RefCell<BTreeMap<String, usize>>,
     passes: HashMap<u64, Vec<(u64, V)>>,
 }
 
@@ -324,6 +328,9 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                 "newDepthStencilStateWithDescriptor:" => {
                     let d = &a[0];
                     let face = |f: &V| f.n("stencilCompareFunction", 7) == 7 && f.n("depthStencilPassOperation", 0) == 0 && f.n("depthFailureOperation", 0) == 0 && f.n("stencilFailureOperation", 0) == 0;
+                    let words = |f: &V| format!("compare {} pass {} depth-fail {} fail {} masks {:x} {:x}", f.n("stencilCompareFunction", 7), f.n("depthStencilPassOperation", 0), f.n("depthFailureOperation", 0),
+                        f.n("stencilFailureOperation", 0), f.n("readMask", 0xffff_ffff), f.n("writeMask", 0xffff_ffff));
+                    w.depth_words.insert(made_id, format!("depth compare {} write {}; front {}; back {}", d.n("depthCompareFunction", 7), d.n("depthWriteEnabled", 0), words(d.get("front")), words(d.get("back"))));
                     w.depth.insert(made_id, d.n("depthCompareFunction", 7) != 7 || d.n("depthWriteEnabled", 0) != 0 || !face(d.get("front")) || !face(d.get("back")));
                 }
                 "MTLRenderPassDescriptor.new" | "MTLRenderPassDescriptor.renderPassDescriptor" => { w.passes.insert(made_id, vec![]); }
@@ -332,10 +339,14 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     p.retain(|x| x.0 != i);
                     p.push((i, a[1].clone()));
                 },
-                "m2v.setDepthAttachment" | "m2v.setStencilAttachment" => if let Some(p) = w.passes.get_mut(&on) { p.push((99, V::Nil)) },
+                "m2v.setDepthAttachment" | "m2v.setStencilAttachment" => if let Some(p) = w.passes.get_mut(&on) { p.push((99, a[0].clone())) },
                 "renderCommandEncoderWithDescriptor:" => {
                     let mut rec = PassRecord::default();
                     let d = &w.passes[&a[0].obj().unwrap()];
+                    for c in d.iter().filter(|c| c.0 == 99) {
+                        let c = &c.1;
+                        *w.notes.borrow_mut().entry(format!("attachment: load {} store {} clear depth {} stencil {}", c.n("loadAction", 0), c.n("storeAction", 0), c.get("clearDepth").float(), c.n("clearStencil", 0))).or_default() += 1;
+                    }
                     let mut hidden = None;
                     for (i, c) in d.iter().filter(|c| c.0 != 99) {
                         let Some(t) = c.get("texture").obj() else { continue };
@@ -356,7 +367,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                             clear: ["red", "green", "blue", "alpha"].map(|x| k.get(x).float().to_bits()) });
                     }
                     // rt_platform/command.rs `offer_pass`: colour 0 at level 0, slice 0, of a format `offload::bytes_per_pixel` knows.
-                    if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some()) {
+                    if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some() || cfg!(feature = "half") && t.pixel_format == 115) {
                         hidden = hidden.or(Some("a format"));
                     }
                     open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden });
@@ -381,6 +392,10 @@ fn leak(s: &str) -> &'static str {
 fn command(rec: &mut PassRecord, w: &World, sel: &str, a: &[V]) {
     let n = |i: usize| a[i].int().unwrap();
     let mut buffer = |v: &V| { let id = v.obj()?; let len = *w.buffers.get(&id)?; rec.buffers.entry(id).or_insert_with(|| RecBuffer::new(len, || None)); Some(id) };
+    if sel.starts_with("setStencil") || sel == "setDepthStencilState:" {
+        let what = if sel == "setDepthStencilState:" { a[0].obj().and_then(|d| w.depth_words.get(&d)).cloned().unwrap_or("nil".into()) } else { format!("{:?}", a.iter().map(|x| x.int()).collect::<Vec<_>>()) };
+        *w.notes.borrow_mut().entry(format!("{sel} {what}")).or_default() += 1;
+    }
     let c = match sel {
         "release" | "retain" | "setLabel:" => return,
         "setRenderPipelineState:" => {
@@ -637,6 +652,45 @@ fn main() {
         row.first = row.detail.first().map(|x| x.0.clone());
         row
     }).collect();
+    {
+        // The passes whose colour 0 is RGBA16F: what lies behind it, how it begins and ends, and with what it is drawn.
+        let mut n: BTreeMap<String, (usize, BTreeSet<(u64, u64)>)> = BTreeMap::new();
+        for p in &used {
+            let of = |c: &RecAttachment| p.rec.textures.get(&c.texture).map_or(0, |t| t.pixel_format);
+            let mut c = p.rec.colors.clone();
+            c.sort_by_key(|c| c.index);
+            let Some(c0) = c.first().filter(|c| c.index == 0 && of(c) == 115) else { continue };
+            let names = p.rec.pipelines.values().map(|x| format!("{}+{}", x.vertex.name, x.fragment.as_ref().map_or("-", |f| f.name.as_str()))).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(",");
+            let t = &p.rec.textures[&c0.texture];
+            let k = format!("{:?} depth {} {}", c.iter().map(|c| (c.index, of(c), c.load, c.store, c.clear.map(f64::from_bits))).collect::<Vec<_>>(), p.depth, names);
+            let e = n.entry(k).or_default();
+            e.0 += 1;
+            e.1.insert((t.width, t.height));
+        }
+        println!("== depth and stencil");
+        for (k, n) in w.notes.borrow().iter() { println!("{n:6} {k}") }
+        println!("== lines");
+        let mut lines: BTreeMap<String, usize> = BTreeMap::new();
+        for p in &used {
+            let mut pipe = String::new();
+            for c in &p.rec.cmds {
+                let (kind, primitive, count, instances) = match *c {
+                    RecCmd::Pipeline(id) => { pipe = id.map_or("nil".into(), |i| { let x = &p.rec.pipelines[&i]; format!("{}+{}", x.vertex.name, x.fragment.as_ref().map_or("-", |f| f.name.as_str())) }); continue }
+                    RecCmd::Draw { primitive, count, .. } => ("draw", primitive, count, 1),
+                    RecCmd::DrawIndexed { primitive, count, .. } => ("indexed", primitive, count, 1),
+                    RecCmd::DrawInstanced { primitive, count, instances, .. } => ("draw", primitive, count, instances),
+                    RecCmd::DrawIndexedInstanced { primitive, count, instances, .. } => ("indexed", primitive, count, instances),
+                    _ => continue,
+                };
+                if primitive != 3 && primitive != 4 {
+                    *lines.entry(format!("primitive {primitive} {kind} {count} corners, {instances} instances: {pipe}, colour 0 {}", p.rec.colors.first().and_then(|c| p.rec.textures.get(&c.texture)).map_or(0, |t| t.pixel_format))).or_default() += 1;
+                }
+            }
+        }
+        for (k, n) in &lines { println!("{n:6} {k}") }
+        println!("== passes into RGBA16F: (index, format, load action, store action, clear colour)");
+        for (k, (n, s)) in n { println!("{n:6} {k} | {} sizes, {:?} to {:?}", s.len(), s.iter().min_by_key(|s| s.0 * s.1).unwrap(), s.iter().max_by_key(|s| s.0 * s.1).unwrap()) }
+    }
     #[cfg(feature = "levels")]
     {
         // The passes taken that draw into a level: how large the level is, and with what.

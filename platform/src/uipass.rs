@@ -5,7 +5,10 @@
 //! vendor's programs, `pushbind` each draw's push block, `smelt_cmd::multi` the stream, `passes::ios_pass_atts` the pass's words.
 //! Everything the pass reads is copied into memory of the job, so the job is one `Snapshot` and nothing else.
 //!
-//! - **Target.** Always the linear 780x1740 one that ran. A smaller pass draws into its corner: its viewport and scissor are its own.
+//! - **Target.** The linear 780x1740 one that ran, or one of 832x1792 for a pass that does not fit ([`target_for`]). A smaller pass draws into its
+//!   corner: its viewport and scissor are its own.
+//! - **RGBA16F as colour 0**, with RGBA16F behind it and nothing else, loaded or cleared to zero (all of iOS's, and what capui1 `h_*` captured). The
+//!   job is the BGRA8 one but for the target's own words, the stored tile word and its format, and, loaded, the background's ([`HALF_LOAD`]).
 //! - **Attachments.** Always a pass of 4 tile words, as pm4's (but for [`RGBA8`]'s). Which of them is colour 0 the pipelines say ([`Pipe::colour0`]): the vendor keeps
 //!   it at word 2 where RGBA16F lies behind it, at 0 where it is alone. The end-of-tile program stores that word. (The first run, ui1, stored
 //!   word 0 of a pass whose programs wrote word 2: a picture of zeros.)
@@ -21,6 +24,7 @@ use smelt_cmd::draws::Rect;
 use smelt_cmd::multi::{self, Index, Place, Src, Topology, Viewport};
 use smelt_cmd::passes::{self, IosLoad, LoadOp};
 use smelt_cmd::snap::{Buf, Snapshot};
+use smelt_cmd::desc::Format;
 use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
 
 use crate::iosgpu::{assemble_on, IosBase};
@@ -37,6 +41,22 @@ pub const BGRA8: u64 = 80;
 /// `MTLPixelFormatRGBA8Unorm`: the display's own pass, colour 0 alone with undefined contents, as it ran in shadow110: one tile word. The
 /// target's words follow from the format (`ReplayKicker`).
 pub const RGBA8: u64 = 70;
+/// `MTLPixelFormatRGBA16Float`.
+pub const RGBA16F: u64 = 115;
+/// The target of passes that are larger than [`TARGET`]: the size of iOS's own largest pictures. capui1 `h_832x1792_ld` has the vendor's words for it.
+pub const WIDE: (u32, u32) = (832, 1792);
+/// The bytes of the largest target.
+pub const ROOM: usize = WIDE.0 as usize * WIDE.1 as usize * 8;
+
+/// The target a pass of this size is drawn into.
+pub fn target_for(width: u32, height: u32) -> (u32, u32) {
+    if width <= TARGET.0 && height <= TARGET.1 { TARGET } else { WIDE }
+}
+
+/// Colour 0's format as `smelt_cmd` calls it.
+pub fn target_format(mtl: u64) -> Option<Format> {
+    Some(match mtl { BGRA8 => Format::Bgra8, RGBA8 => Format::Rgba8, RGBA16F => Format::Rgba16f, _ => return None })
+}
 
 const GEN: u64 = 0x80_0000_0000;
 const PDS: u64 = 0xda_0000_0000;
@@ -186,14 +206,19 @@ pub struct Draw {
     pub viewport: (u32, u32),
 }
 
-/// The programs a loading pass needs beside pm4's: vendor code, taken at run time from files next to pm4's (never in git). By the tile
-/// word they put the earlier picture in, which must be the one the pass's pipelines have colour 0 in.
+/// The programs a loading pass needs beside pm4's: vendor code, taken at run time from files next to pm4's (never in git). By colour 0's
+/// format and the tile word they put the earlier picture in, which must be the one the pass's pipelines have colour 0 in.
 ///
 /// Both load colour 0 through the target's state and clear RGBA16F and R32F, from the same four words: `reload3.bin` is capshare1's
 /// (`p3_ld_*`: colour 0 at word 0); `reload2.bin` is iOS's own, of the layout its pipelines are compiled for (word 2), in the grabs of three boots.
 /// They have the same fetch, word for word, and differ in the tile words they write; the descriptor that starts each has the same second word.
+/// `reload0_rgba16f.bin` (capui1 `h_*_ld`, cap21, and iOS's in the grabs) loads RGBA16F into words 0 and 1 and clears the RGBA16F behind it. It has
+/// the same fetch and word 0 as `reload3.bin`: only [`HALF_LOADER`] tells the two apart.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Reload(pub BTreeMap<u32, Vec<u32>>);
+pub struct Reload(pub BTreeMap<(u64, u32), Vec<u32>>);
+
+/// The one program of [`RGBA16F`]: how many words, and the first after the fetch. What the word's bits say is not decoded.
+const HALF_LOADER: (usize, u32) = (15, 0x8012_4a6a);
 
 /// The fetch both start with: the target's state from the first word, the pixel's own texel.
 const RELOAD_FETCH: [u32; 8] = [0x4301_e1e0, 0xd091_a13a, 0x3380_303e, 0x4240_0008, 0x820d_0100, 0x8001_01dc, 0x0000_029c, 0x8004_0000];
@@ -201,20 +226,21 @@ const RELOAD_FETCH: [u32; 8] = [0x4301_e1e0, 0xd091_a13a, 0x3380_303e, 0x4240_00
 impl Reload {
     /// The files `dir` has; None where it has no good one.
     pub fn read(dir: &std::path::Path) -> Option<Reload> {
-        let at = [(0, "reload3.bin"), (2, "reload2.bin")].into_iter().filter_map(|(word, name)| {
+        let at = [(BGRA8, 0, "reload3.bin"), (BGRA8, 2, "reload2.bin"), (RGBA16F, 0, "reload0_rgba16f.bin")].into_iter().filter_map(|(format, word, name)| {
             let b = std::fs::read(dir.join(name)).ok()?;
             let w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-            (b.len() % 4 == 0 && Reload::loads(&w) == Some(word)).then_some((word, w))
+            (b.len() % 4 == 0 && Reload::loads(&w) == Some((format, word))).then_some(((format, word), w))
         }).collect::<BTreeMap<_, _>>();
         (!at.is_empty()).then_some(Reload(at))
     }
 
-    /// The tile word such a program puts the picture in, from its first tile write (`passes::tile_write`, one word); None: not such a program,
-    /// or not one whole program.
-    pub fn loads(w: &[u32]) -> Option<u32> {
+    /// The format such a program loads and the tile word it puts the picture in, from its first tile write (`passes::tile_write`, one word); None:
+    /// not such a program, or not one whole program.
+    pub fn loads(w: &[u32]) -> Option<(u64, u32)> {
         let whole = w.len() <= 19 && w.iter().position(|&x| x == 0x8000_031c) == Some(w.len().checked_sub(1)?);
         let write = *w.get(8).filter(|_| whole && w[..8] == RELOAD_FETCH)?;
-        Some((write >> 18 & 1) << 1 | write >> 19 & 1)
+        let format = if (w.len(), write) == HALF_LOADER { RGBA16F } else { BGRA8 };
+        Some((format, (write >> 18 & 1) << 1 | write >> 19 & 1))
     }
 }
 
@@ -273,7 +299,7 @@ pub struct Outside {
 
 impl Outside {
     fn target(&self, ui: &Ui) -> (u32, u32) {
-        if self.own_size { (ui.width, ui.height) } else { TARGET }
+        if self.own_size { (ui.width, ui.height) } else { target_for(ui.width, ui.height) }
     }
     /// The memories, each once: two textures may be one.
     fn spans(&self) -> Vec<(u64, u64)> {
@@ -381,10 +407,10 @@ pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) ->
 /// [`build`] with some of the pass's pictures in memory of their own.
 pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Job, String> {
     let target = outside.target(ui);
-    if ui.width == 0 || ui.height == 0 || ui.width > TARGET.0 || ui.height > TARGET.1 {
-        return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, TARGET.0, TARGET.1));
+    if ui.width == 0 || ui.height == 0 || ui.width > WIDE.0 || ui.height > WIDE.1 {
+        return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, WIDE.0, WIDE.1));
     }
-    if ui.format != BGRA8 && (ui.format != RGBA8 || ui.load || !ui.undefined) {
+    if !match ui.format { BGRA8 => true, RGBA8 => !ui.load && ui.undefined, RGBA16F => !ui.undefined, _ => false } {
         return Err(format!("refused: ui-target-format: MTLPixelFormat {}", ui.format));
     }
     if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
@@ -519,6 +545,9 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if ui.format == RGBA8 && c0 != 0 {
         return Err("refused: ui-target-format: RGBA8 with other colours behind it".into());
     }
+    if ui.format == RGBA16F && c0 != 0 {
+        return Err(format!("refused: ui-tile: RGBA16F at tile word {c0}, captured at 0 only"));
+    }
     if let Some(other) = colour0.find(|&o| o != c0) {
         return Err(format!("refused: ui-tile: colour 0 lies at tile word {c0} for one pipeline, at {other} for another"));
     }
@@ -594,7 +623,9 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         let d = PDS + part("3D", o + 8)? as u64;
         put(snap, d, &[to as u32, (to >> 32) as u32], "background source")?;
     }
-    put(snap, STORE, &[store(c0)], "end-of-tile program")?;
+    for (at, w) in store(ui.format, c0) {
+        put(snap, at, &[w], "end-of-tile program")?;
+    }
     let mut atts = passes::ios_attachments(0);
     let e = |e: smelt_cmd::Error| format!("refused: ui-pass: {e}");
     let inputs = base.inputs()?;
@@ -604,7 +635,7 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         for w in snap.parts.get_mut("3D").and_then(|w| w.get_mut(0x4c / 4..0x54 / 4)).ok_or("refused: ui-base: no 3D +0x4c")? {
             *w &= !0x40;
         }
-        let r = reload.and_then(|r| r.0.get(&c0)).ok_or_else(|| format!("refused: ui-load: no program beside pm4's files that loads tile word {c0}"))?;
+        let r = reload.and_then(|r| r.0.get(&(ui.format, c0))).ok_or_else(|| format!("refused: ui-load: no program beside pm4's files that loads MTLPixelFormat {} at tile word {c0}", ui.format))?;
         atts[0].load = LoadOp::Load;
         // As the vendor's pass without a texture has it: the target's state at 0xf040011000, its copy at + 0x40, both named by
         // 04001100 / 04001104. `ReplayKicker::finish` writes the words of the target; these places are pm4's own texture, unused here.
@@ -614,6 +645,12 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         // The reload program of three attachments is not that of one, and it lies where the clear program does.
         b.retain(|b| !["clear program", "reload program", "second target image state"].contains(&b.name));
         b.push(passes::IosBlock { va: smelt_cmd::fixed::U_BG, words: r.clone(), origin: passes::IosOrigin::Input, name: "reload program" });
+        if ui.format == RGBA16F {
+            for (name, words) in HALF_LOAD {
+                let x = b.iter_mut().find(|x| x.name == name).filter(|x| x.words.len() == words.len()).ok_or_else(|| format!("refused: ui-pass: no {name}"))?;
+                x.words = words.to_vec();
+            }
+        }
         b
     } else if ui.format == RGBA8 {
         // The vendor's words of colour 0 alone and dontCare; pm4's clear program still runs, as it did in shadow110.
@@ -634,11 +671,17 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
     Ok(blocks.into_iter().filter(|b| b.va != smelt_cmd::fixed::U_EOR).map(|b| (b.va, b.words)).collect())
 }
 
-/// The end-of-tile program's word B, which names the tile word it stores, and that word for tile word `c0` (`vcown::colour0` the other way).
-/// 0080019c and 0090019c: the vendor's own, of iOS's passes that store colour 0 alone.
+/// The words of the background of a pass that loads RGBA16F and clears the RGBA16F behind it to zero, where they differ from BGRA8's (capui1 `h_*_ld`,
+/// 4 sizes): fewer tile words are cleared, so fewer are fetched. The fourth clear value is not read. What a partial render would run is not among
+/// them, and neither are its words right for these formats: no pass of ours may have one (`MAX_TRIANGLES_PER_PASS`).
+const HALF_LOAD: [(&str, &[u32]); 3] = [("bg USC start: tile mask", &[0x000f_0002]), ("bg DMA 1: clear words", &[0x9000_0003]), ("clear values", &[LOAD_SECOND, 0, 0, 0])];
+
+/// The end-of-tile program's words B, which names the format and the tile word it stores, and D, for tile word `c0` (`vcown::colour0` the other way).
+/// 0080019c and 0090019c: the vendor's own, of iOS's passes that store colour 0 alone; 0400019c: capui1 `h_*`, capshare1 `t_rgba16f_*`.
 const STORE: u64 = smelt_cmd::fixed::U_EOR + 8;
-fn store(c0: u32) -> u32 {
-    0x0080_019c | (c0 & 1) << 22 | (c0 >> 1 & 1) << 20 | (c0 >> 2 & 1) << 27
+fn store(format: u64, c0: u32) -> [(u64, u32); 2] {
+    let (b, d) = if format == RGBA16F { (0x0400_019c, 0x0000_019c) } else { (0x0080_019c, 0x0000_419c) };
+    [(STORE, b | (c0 & 1) << 22 | (c0 >> 1 & 1) << 20 | (c0 >> 2 & 1) << 27), (STORE + 8, d)]
 }
 
 /// What a pass with undefined contents is cleared to. Not the target's filling before a submit (0x5a5a5a5a): the two and zero tell what
@@ -767,7 +810,10 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
     if rd(smelt_cmd::fixed::U_EOR, 2).as_deref() != Some(&smelt_cmd::size::usc_addr_words(target.0)[..]) {
         return Err(no("the end-of-tile program does not name the target".into()));
     }
-    if rd(STORE, 1) != Some(vec![store(job.colour0)]) || ui.draws.iter().any(|d| ui.pipes[d.pipe].colour0.is_some_and(|c| c != job.colour0)) {
+    if (Some(desc.target.format), (desc.target.width, desc.target.height)) != (target_format(ui.format), outside.target(ui)) {
+        return Err(no(format!("the target is {:?}, the pass {}x{} of MTLPixelFormat {}", desc.target, ui.width, ui.height, ui.format)));
+    }
+    if store(ui.format, job.colour0).iter().any(|&(at, w)| rd(at, 1) != Some(vec![w])) || ui.draws.iter().any(|d| ui.pipes[d.pipe].colour0.is_some_and(|c| c != job.colour0)) {
         return Err(no("the end-of-tile program does not store the tile word the pipelines have colour 0 in".into()));
     }
     let state = &smelt_cmd::build::target_state(desc).words[..8];
@@ -1032,7 +1078,7 @@ pub(crate) mod tests {
 
     /// A target region, leaked.
     pub(crate) fn region() -> crate::pvrexec::HostRegion {
-        let len = 0x52_e000usize;
+        let len = ROOM;
         let p = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(len, 0x4000).unwrap()) };
         // SAFETY: leaked, so mapped for good, and used by nothing else.
         unsafe { crate::pvrexec::HostRegion::new(p, len, None) }
@@ -1526,11 +1572,16 @@ pub(crate) mod tests {
 
     /// A small recorded pass, finished: what the check is tried on. `load`: it loads colour 0, at this tile word.
     fn small(load: Option<u32>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
+        small_as(load, BGRA8, None)
+    }
+
+    /// [`small`] into another format, as large as `size`.
+    fn small_as(load: Option<u32>, format: u64, size: Option<(u32, u32)>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
         let (dir, base) = base()?;
         let g = grabs();
         let (pipes, kept) = compiles(&g);
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
-        let reload = Reload(BTreeMap::from([(0, vec![1; 19]), (2, loader(&g).map_or(vec![2; 18], |l| l.0))]));
+        let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19]), ((BGRA8, 2), loader(&g).map_or(vec![2; 18], |l| l.0)), ((RGBA16F, 0), vec![3; 15])]));
         for (_, s) in &g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
@@ -1542,8 +1593,12 @@ pub(crate) mod tests {
                     ui.load = load.is_some();
                     // capshare1's pass keeps colour 0 at tile word 0, these pipelines at 2.
                     if load.is_some() { ui.pipes.iter_mut().for_each(|p| p.colour0 = load) }
+                    if format == RGBA16F { ui.pipes.iter_mut().for_each(|p| p.colour0 = Some(0)) }
+                    ui.format = format;
+                    if let Some(s) = size { (ui.width, ui.height) = s }
                     let job = build(&base, &pipes, &ui, Some(&reload)).unwrap();
-                    let (desc, s) = kicker.finish(&job.snap, ui.load).map_err(|e| format!("{e:?}")).unwrap();
+                    let to = target_for(ui.width, ui.height);
+                    let (desc, s) = kicker.on(to, target_format(format).unwrap()).finish_as(to, &job.snap, ui.load).map_err(|e| format!("{e:?}")).unwrap();
                     return Some((base, pipes, ui, job, desc, s));
                 }
             }
@@ -1624,6 +1679,93 @@ pub(crate) mod tests {
         assert!(build(&base, &pipes, &ui, None).unwrap_err().contains("ui-target-format"));
     }
 
+    /// What the background of `s` does: its descriptor's second word, how many clear values it fetches, and those.
+    fn background(s: &Snapshot) -> (u32, u32, Vec<u32>) {
+        let at = |off: usize| PDS + s.parts["3D"][off / 4] as u64;
+        let (desc, data) = (rd(s, at(0x1c8), 2).unwrap(), rd(s, at(0x1d0), 3).unwrap());
+        (desc[1], data[2], rd(s, data[0] as u64 | (data[1] as u64) << 32, (data[2] & 0xfff) as usize).unwrap())
+    }
+    /// The target's state but for its address.
+    fn state(s: &Snapshot) -> Vec<u32> {
+        let mut w = rd(s, LOAD_STATE, 10).unwrap();
+        (w[2], w[3]) = (0, w[3] & !0xff);
+        w
+    }
+    /// The end-of-tile program but for the target's address.
+    fn end_of_tile(s: &Snapshot) -> Vec<u32> {
+        let mut w = rd(s, smelt_cmd::fixed::U_EOR, 10).unwrap();
+        w[..2].fill(0);
+        w
+    }
+
+    /// A pass into RGBA16F, against the vendor's own of the same formats made as the runtime makes them (capui1 `h_*`): what the pass's own words are,
+    /// at the size of the largest also its whole 3D command but for where things lie. And 832x1792 in BGRA8, which differs from that by its format alone.
+    #[test]
+    fn a_half_float_pass_has_the_vendors_words() {
+        let out = PathBuf::from(std::env::var("PVRSP").unwrap_or_default()).join("capui1/out");
+        let (Ok(ld), Ok(clr)) = (Snapshot::load_capture(&out, "h_832x1792_ld"), Snapshot::load_capture(&out, "h_200x440_clr")) else { return println!("SKIP: no capui1") };
+        let Some((base, pipes, ui, job, desc, s)) = small_as(Some(0), RGBA16F, Some(WIDE)) else { return println!("SKIP: no recorded grabs") };
+        println!("UI {:?}", check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap());
+        assert_eq!((desc.target.width, desc.target.height, desc.layout.image_size), (832, 1792, ROOM as u64));
+        assert_eq!(background(&s), background(&ld));
+        assert_eq!(state(&s), state(&ld));
+        assert_eq!(end_of_tile(&s), end_of_tile(&ld));
+        assert_eq!(rd(&s, smelt_cmd::fixed::U_BG, 15).unwrap(), [3; 15]);
+        let differ = |a: &Snapshot, b: &Snapshot| -> Vec<usize> { let (a, b) = (&a.parts["3D"], &b.parts["3D"]); (0..a.len()).filter(|&i| a[i] != b[i]).map(|i| 4 * i).collect() };
+        // Where programs and their data lie, the buffer at + 0x90; and the partial render's three (UICAP-NOTES 9): ours is pm4's, whose attachments are transient.
+        let places = [0x54, 0x90, 0x1c8, 0x1cc, 0x1d0, 0x1e0, 0x1e4, 0x1e8, 0x1f0, 0x220];
+        assert_eq!(differ(&s, &ld), places);
+
+        // Cleared to zero it is the BGRA8 job but for the target.
+        let (base, pipes, ui, job, desc, s) = small_as(None, RGBA16F, None).unwrap();
+        check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+        let (a, b) = (background(&s), background(&clr));
+        assert_eq!(((a.0, a.1), a.2), ((b.0, b.1), vec![0; 4]));
+        assert_eq!((end_of_tile(&s), s.parts["3D"][0xf8 / 4]), (end_of_tile(&clr), clr.parts["3D"][0xf8 / 4]));
+
+        // The wide target in BGRA8: the vendor's size words, our format's.
+        let (base, pipes, ui, job, desc, s) = small_as(Some(2), BGRA8, Some(WIDE)).unwrap();
+        check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+        assert_eq!(differ(&s, &ld), [&places[..2], &[0xf8], &places[2..]].concat());
+        let p3 = Snapshot::load_capture(&out.join("../../capshare1/out"), "p3_ld_780x1740").unwrap();
+        assert_eq!(s.parts["3D"][0xf8 / 4], p3.parts["3D"][0xf8 / 4]);
+        let (mut a, mut b, c) = (state(&s), state(&ld), state(&p3));
+        assert_eq!((a[0] & 0x7ff_ffff, a[4]), (c[0] & 0x7ff_ffff, c[4]));
+        for w in [&mut a, &mut b] { (w[0], w[4]) = (w[0] >> 27, 0) }
+        assert_eq!(a, b);
+        // One target is not another's: a job checked with the wrong one is refused.
+        let (base, pipes, mut ui, job, desc, s) = small(None).unwrap();
+        ui.format = RGBA16F;
+        assert!(check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap_err().contains("the target is"));
+    }
+
+    /// The larger targets lie over nothing the compiles need: the driver's constants, whose addresses are the process's.
+    #[test]
+    fn the_larger_targets_are_clear_of_the_compiles() {
+        let (_, kept) = compiles(&grabs());
+        let at = crate::iosgpu::RELOCATED_TARGET_VA;
+        let pages: std::collections::BTreeSet<u64> = kept.iter().flat_map(|k| &k.pipe.needs).map(|n| n.0 >> 12 << 12).collect();
+        println!("UI pages of the driver's constants: {pages:x?}");
+        assert!(pages.iter().all(|&p| p + 0x1000 <= at || p >= at + ROOM as u64), "{pages:x?}");
+    }
+
+    /// RGBA16F's loading program is told from BGRA8's of the same tile word, and each is taken under its own name only.
+    #[test]
+    fn a_loading_program_is_taken_for_its_format() {
+        let p = PathBuf::from(std::env::var("PVRSP").unwrap_or_default());
+        let (Ok(half), Ok(two)) = (std::fs::read(p.join("capui1/reload0_rgba16f.bin")), std::fs::read(p.join("hybrid/ui-refusals/reload2.bin"))) else { return println!("SKIP: no programs") };
+        let d = std::env::temp_dir().join(format!("smelt-reload-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let read = |files: &[(&str, &[u8])]| {
+            for f in std::fs::read_dir(&d).unwrap().flatten() { std::fs::remove_file(f.path()).unwrap() }
+            for (n, b) in files { std::fs::write(d.join(n), b).unwrap() }
+            Reload::read(&d).map(|r| r.0.into_keys().collect::<Vec<_>>())
+        };
+        assert_eq!(read(&[("reload0_rgba16f.bin", &half), ("reload2.bin", &two)]), Some(vec![(BGRA8, 2), (RGBA16F, 0)]));
+        assert_eq!(read(&[("reload3.bin", &half), ("reload0_rgba16f.bin", &two)]), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     /// The limit is 1000 unless a run asks for more, and what it asks for has an end.
     #[test]
     fn the_triangle_limit_moves_only_by_a_switch() {
@@ -1656,14 +1798,14 @@ pub(crate) mod tests {
         let Some((program, n)) = loader(&g) else { return println!("SKIP: no recorded grabs") };
         println!("UI iOS's loading program: {} words, in {n} grabs", program.len());
         assert!(n >= 3);
-        assert_eq!(Reload::loads(&program), Some(2));
+        assert_eq!(Reload::loads(&program), Some((BGRA8, 2)));
         let mut cut = program.clone();
         cut.pop();
         assert_eq!((Reload::loads(&cut), Reload::loads(&[0; 19]), Reload::loads(&[])), (None, None, None));
         // The captured loader of the other layout.
         let out = PathBuf::from(std::env::var("PVRSP").unwrap()).join("capshare1/out");
         if let Ok(c) = Snapshot::load_capture(&out, "p3_ld_780x1740") {
-            assert_eq!(Reload::loads(&rd(&c, smelt_cmd::fixed::U_BG, 19).unwrap()), Some(0));
+            assert_eq!(Reload::loads(&rd(&c, smelt_cmd::fixed::U_BG, 19).unwrap()), Some((BGRA8, 0)));
         }
         let (Some((base, pipes, ui, job, desc, s)), Some((.., other))) = (small(Some(2)), small(Some(0))) else { return println!("SKIP: no pm4") };
         check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
@@ -1676,7 +1818,7 @@ pub(crate) mod tests {
         }).collect();
         assert!(differ.iter().all(|a| *a == STORE || (smelt_cmd::fixed::U_BG..smelt_cmd::fixed::U_BG + 76).contains(a)), "{differ:x?}");
         // Without a program for the word there is no job.
-        let e = build(&base, &pipes, &ui, Some(&Reload(BTreeMap::from([(0, vec![1; 19])])))).unwrap_err();
+        let e = build(&base, &pipes, &ui, Some(&Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19])])))).unwrap_err();
         assert!(e.starts_with("refused: ui-load"), "{e}");
     }
 
