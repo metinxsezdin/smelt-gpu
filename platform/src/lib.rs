@@ -32,6 +32,8 @@ pub mod uimips;
 #[cfg(feature = "hybrid")]
 pub mod uipass;
 #[cfg(feature = "ui")]
+pub mod uicache;
+#[cfg(feature = "ui")]
 pub mod uilive;
 #[cfg(feature = "ui")]
 pub mod uishared;

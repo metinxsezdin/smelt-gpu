@@ -1122,6 +1122,7 @@ pub fn install() {
         // This very pipeline: two that differ in a write mask alone are compiled differently.
         find(&crate::vendorgrab::grab(find, &name, &|q| std::ptr::eq(q, &**p) || q == &**p)?)
     });
+    let grab = crate::uicache::before(grab);
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
     let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, lost: 0, bad_dumps: 0, good_dumps: 0 };
