@@ -31,6 +31,8 @@ api = ["dep:reims-vgpu"]
 hybrid = ["reims-vgpu-vulkan/smelt-hybrid"]
 # iOS's own UI passes on Smelt in shadow mode (src/uilive.rs, SMELT_UI=1). Needs the iDroid changes of $PVRSP/hybrid/ui in the tree above.
 ui = ["hybrid"]
+# Smelt's turn with iOS's own pictures (src/turn.rs, SMELT_SHARED_TURN=1). Needs the iDroid changes of $PVRSP/hybrid/turn in the tree above.
+turn = ["ui"]
 
 [dev-dependencies]
 # The test guest's wire messages (tests/guest_rings.rs).
