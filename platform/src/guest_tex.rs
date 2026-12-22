@@ -88,8 +88,9 @@ pub fn bind_draw_textures(
             w[2] = va as u32;
             w[3] = (w[3] & !0xff) | (((va >> 32) & 0xff) as u32);
             eprintln!(
-                "smelt-hybrid: guest-tex0[{k}] bound va={va:#x} {tw}x{th} ({} bytes) ts_va={ts_va:#x}",
-                bytes.len()
+                "smelt-hybrid: guest-tex0[{k}] bound va={va:#x} {tw}x{th} ({} bytes, {} not zero) ts_va={ts_va:#x}",
+                bytes.len(),
+                bytes.iter().filter(|&&b| b != 0).count()
             );
             textures.push((va, region));
         }

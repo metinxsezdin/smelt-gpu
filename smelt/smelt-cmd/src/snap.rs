@@ -56,6 +56,26 @@ impl Snapshot {
         Ok(s)
     }
 
+    /// Writes what [`Snapshot::load_tri`] reads: `dir/tri.cmd` (a missing part as zeros) and `dir/tri_va.bin`.
+    pub fn save_tri(&self, dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut c = Vec::new();
+        for (name, n) in PARTS {
+            let end = c.len() + n;
+            c.extend(self.parts.get(name).into_iter().flatten().flat_map(|w| w.to_le_bytes()));
+            c.resize(end, 0);
+        }
+        let mut v = Vec::new();
+        for b in &self.bufs {
+            for x in [b.va, 4 * b.words.len() as u64, b.flags] {
+                v.extend(x.to_le_bytes());
+            }
+            v.extend(b.words.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        std::fs::write(dir.join("tri.cmd"), c).map_err(|e| format!("tri.cmd: {e}"))?;
+        std::fs::write(dir.join("tri_va.bin"), v).map_err(|e| format!("tri_va.bin: {e}"))
+    }
+
     /// A vadump_gfx dump (`NAME.va`, the tri_va.bin format: va, length, flags, bytes per buffer); no commands.
     pub fn load_va(path: &Path) -> Result<Snapshot, String> {
         let v = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;

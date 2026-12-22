@@ -35,6 +35,10 @@ pub const PM4_TARGET_VA: u64 = 0x80_0037_0000;
 /// within `smelt_cmd::size::usc_addr_words`'s proven bit 12..24 range, bit 25 = 0; PBE linear target address is patched at `U_EOR`).
 pub const RELOCATED_TARGET_VA: u64 = 0x80_0080_0000;
 
+/// The byte the kick's target is filled with before the submit.
+#[cfg(feature = "hybrid")]
+const UNWRITTEN: u8 = 0x5a;
+
 /// What the GPU side needs from a job: places, inputs, one ISPA slot per draw, linear target, optional reload info.
 #[derive(Clone, Debug)]
 pub struct Layout {
@@ -250,7 +254,8 @@ mod gpu {
             if ptr == !0usize as *mut std::ffi::c_void {
                 return Err(format!("mmap({len}) failed: {}", std::io::Error::last_os_error()));
             }
-            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, len) };
+            // A pattern, not zeros: a pixel the GPU never wrote must not look like black (shadow97).
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, UNWRITTEN, len) };
             let addr = ptr as usize;
             let region = unsafe {
                 crate::pvrexec::HostRegion::new(ptr as *mut u8, len, Some(Box::new(move || {
@@ -463,6 +468,11 @@ mod gpu {
             } else {
                 snap
             };
+            // SMELT_KICK_DUMP=dir: the job as submitted, in pm4's file format, to compare off the phone.
+            if let Some(dir) = std::env::var_os("SMELT_KICK_DUMP").filter(|d| !d.is_empty()) {
+                let r = snap_ref.save_tri(std::path::Path::new(&dir));
+                eprintln!("smelt-hybrid: kick-dump {dir:?}: {r:?}");
+            }
             if let Some((bi, at)) = snap_ref.find(0xeb_0000_2000, 34) {
                 eprintln!("smelt-hybrid: kick-vdm: {:08x?}", &snap_ref.bufs[bi].words[at..at + 34]);
             }
@@ -514,9 +524,16 @@ mod gpu {
         fn picture(&mut self, w: u32, h: u32) -> Result<Pixels, Step> {
             let row = 4 * w as usize;
             let data = self.exec.target_bytes(row * h as usize).map_err(|e| Step::Fault(format!("{e:?}")))?;
-            let nz = data.iter().filter(|&&b| b != 0).count();
-            let first_nz = data.iter().position(|&b| b != 0).map(|i| (i, data[i]));
-            eprintln!("smelt-hybrid: replay-kick: picture {w}x{h} len={} nonzero_bytes={nz} first_nz={first_nz:?}", data.len());
+            let (mut unwritten, mut zero) = (0usize, 0usize);
+            let mut other: Option<(usize, [u8; 4])> = None;
+            for (i, p) in data.as_chunks::<4>().0.iter().enumerate() {
+                match *p {
+                    [UNWRITTEN, UNWRITTEN, UNWRITTEN, UNWRITTEN] => unwritten += 1,
+                    [0, 0, 0, 0] => zero += 1,
+                    px => { other.get_or_insert((i, px)); }
+                }
+            }
+            eprintln!("smelt-hybrid: replay-kick: picture {w}x{h} pixels={} unwritten={unwritten} zero={zero} first_other={other:02x?}", data.len() / 4);
             Ok(Pixels { width: w, height: h, bytes_per_row: row, data })
         }
         fn poison_keep(&self) {
@@ -612,6 +629,8 @@ mod gpu {
             RANGES.call_once(|| for (k, f) in fs.iter().enumerate() {
                 let rs: Vec<_> = f.draw.iter().chain(&f.pds_data).map(|(r, _)| format!("{:x}..{:x} {}", r.start, r.end, r.why)).collect();
                 eprintln!("smelt-hybrid: vcown-ranges: draw {k}: {rs:?}");
+                let ops: Vec<_> = p.log.iter().filter(|l| !l.contains("vendor draw") && !l.contains("vendor PDS data") && !l.contains("VDM stream")).collect();
+                eprintln!("smelt-hybrid: vcown-other-ops: {ops:?}");
             });
             // the pass's background words follow the moved DOUT D sources; the ISPA slots are the vendor state blocks'
             l.places.clear_values = p.clear_values;
@@ -997,5 +1016,19 @@ mod tests {
             }
             println!("vcomp2 {job}: {} vendor buffers, {n} words placed equal", f.bufs.len());
         }
+    }
+
+    /// `SMELT_KICK_DUMP`'s files read back as the same job.
+    #[test]
+    fn a_saved_job_loads_back_equal() {
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let pm4 = std::path::PathBuf::from(sp).join("ios3pm/pm4");
+        if !pm4.join("tri.cmd").exists() { return println!("SKIP: no pm4") }
+        let a = Snapshot::load_tri(&pm4).unwrap();
+        let d = std::env::temp_dir().join(format!("smelt-save-tri-{}", std::process::id()));
+        a.save_tri(&d).unwrap();
+        let b = Snapshot::load_tri(&d).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!((a.parts, a.bufs), (b.parts, b.bufs));
     }
 }

@@ -198,7 +198,7 @@ struct Worker {
 }
 
 /// Scratch draws per key that may end in a retry refusal before it is cached (each is a vendor draw).
-pub const MAX_RETRIES: u32 = 2;
+pub const MAX_RETRIES: u32 = 4;
 /// A draw in flight this long is reported stalled in the refusals (and by the hybrid watchdog's stage).
 pub const STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -228,7 +228,10 @@ impl GrabCompiler {
     fn take(&mut self, key: ProgKey, r: Result<Snapshot, String>) {
         self.in_flight = None;
         let r = r.and_then(|s| vcown::find(&s)).map(Arc::new).map_err(|e| {
-            if e.contains("reach: state block not mapped") && !e.starts_with(RETRY) {
+            // The same pipeline gives these on some boots and a good draw on others (displayPresent, 2026-12-21/22: the
+            // snapshot can be another kick's), so they are tried again.
+            let passing = ["reach: state block not mapped", "vendor: state block", "vendor: no USC program reached"];
+            if passing.iter().any(|p| e.starts_with(p)) {
                 format!("{RETRY}{e}")
             } else {
                 e
@@ -359,7 +362,20 @@ impl VendorDraw for PhoneDraw {
         match r {
             None => Err(format!("{RETRY}no live pipeline of these functions and colours")),
             Some(Err(e)) => Err(e),
-            Some(Ok(())) if !snaps.is_empty() => Ok(snaps.remove(0)),
+            Some(Ok(())) if !snaps.is_empty() => {
+                // The kicks in the window can be iOS's: the first snapshot `find` takes, else the first (its refusal is the answer).
+                let k = snaps.iter().position(|s| vcown::find(s).is_ok());
+                eprintln!("smelt-hybrid: vendorgrab: {} snapshot(s), usable {k:?}", snaps.len());
+                // SMELT_GRAB_DUMP=dir: the first scratch draw's raw snapshots, one folder per kick, to study off the phone.
+                static DUMPED: std::sync::Once = std::sync::Once::new();
+                if let Some(dir) = std::env::var_os("SMELT_GRAB_DUMP").filter(|d| !d.is_empty()) {
+                    DUMPED.call_once(|| for (n, s) in snaps.iter().enumerate() {
+                        let d = std::path::Path::new(&dir).join(format!("{}-{n}", key.vertex.function));
+                        eprintln!("smelt-hybrid: grab-dump {d:?}: {:?}", s.save_tri(&d));
+                    });
+                }
+                Ok(snaps.swap_remove(k.unwrap_or(0)))
+            }
             Some(Ok(())) => Err(format!("{RETRY}0 3D kicks ({others} ignored)")),
         }
     }

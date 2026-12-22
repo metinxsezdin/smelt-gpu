@@ -60,6 +60,19 @@ static ORIG: AtomicUsize = AtomicUsize::new(0);
 static PATCHED: AtomicUsize = AtomicUsize::new(0);
 
 thread_local!(static IN_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+// The input block (address, size) of the bridge call `before` is looking at.
+thread_local!(static CALL_IN: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) });
+
+/// The TA and 3D commands of the 130.10 call being made: input +120 / +104 (pointers), +248 / +192 (sizes)
+/// (GFX-NOTES "130.10 RGXKickTA3D2").
+fn kick_commands() -> Option<(Vec<u32>, Vec<u32>)> {
+    let (p, n) = CALL_IN.with(|c| c.get());
+    let b = bytes(p, n);
+    let u64a = |o: usize| b.get(o..o + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()));
+    let u32a = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()));
+    let cmd = |p: u64, n: u32| bytes(p, n).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect::<Vec<u32>>();
+    Some((cmd(u64a(120)?, u32a(248)?), cmd(u64a(104)?, u32a(192)?)))
+}
 
 /// Header of the bridge call (vadump2's struct c).
 fn header(arg: *const c_void) -> (u32, u32, u64, u64, u32, u32) {
@@ -88,8 +101,9 @@ pub fn pass_through(
 ) -> c_int {
     let bridge = req as u32 == BRIDGE_REQ && !arg.is_null() && !IN_HOOK.with(|h| h.get());
     let h = bridge.then(|| header(arg));
-    if let Some((g, f, ..)) = h {
+    if let Some((g, f, i, _, is, _)) = h {
         IN_HOOK.with(|x| x.set(true));
+        CALL_IN.with(|c| c.set((i, is)));
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| before(fd, g, f)));
         IN_HOOK.with(|x| x.set(false));
     }
@@ -112,6 +126,9 @@ fn before(fd: c_int, g: u32, f: u32) {
     }
 }
 
+/// Snapshots kept per scratch draw: iOS's kicks in the window are among them, `PhoneDraw` picks the usable one.
+const MAX_SNAPS: usize = 4;
+
 /// A 3D kick on `fd` from the calling thread: snapshot only where it is the armed (scratch draw's) thread, read
 /// off the lock (other threads' bridge calls never wait for the read).
 fn on_kick(fd: c_int, mem: &dyn PmrMem) {
@@ -125,7 +142,7 @@ fn on_kick(fd: c_int, mem: &dyn PmrMem) {
                 if KICK_DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
                     eprintln!("smelt-hybrid: vendorgrab-diag: kick on thread {me:?} (armed={t:?}) fd={fd} snaps={}", a.len());
                 }
-                if a.len() >= 2 {
+                if a.len() >= MAX_SNAPS {
                     st.others += 1;
                     return;
                 }
@@ -135,7 +152,12 @@ fn on_kick(fd: c_int, mem: &dyn PmrMem) {
         let Some(l) = st.logs.get(&fd) else { return };
         l.clone()
     };
-    let snap = log.snapshot_within(mem, SNAPSHOT_BUDGET);
+    let cmds = kick_commands();
+    let mut snap = log.snapshot_within(mem, SNAPSHOT_BUDGET);
+    if let Some((ta, d3)) = cmds {
+        snap.parts.insert("TA", ta);
+        snap.parts.insert("3D", d3);
+    }
     {
         static SNAP_DIAG: AtomicU64 = AtomicU64::new(0);
         if SNAP_DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
@@ -154,7 +176,7 @@ fn on_kick(fd: c_int, mem: &dyn PmrMem) {
     }
     if let Ok(mut s) = STATE.lock()
         && let Some((_, a)) = s.as_mut().and_then(|st| st.armed.as_mut())
-        && a.len() < 2
+        && a.len() < MAX_SNAPS
     {
         a.push(snap);
     }

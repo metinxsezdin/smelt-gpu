@@ -478,9 +478,13 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     };
     let bg = |a: u64| -> Result<u64, String> { let x = rd(v, a, 2)?; Ok((x[0] as u64 | (x[1] as u64) << 32) & MASK40) };
     let rec_va = ranges.iter().find(|r| r.why.starts_with("VDM w27-28 record")).map_or(VCOMP_TA_RECORD, |r| r.start);
-    let rec: [u32; 4] = rd(v, rec_va, 4)?.try_into().unwrap();
-    
+    let mut rec: [u32; 4] = rd(v, rec_va, 4)?.try_into().unwrap();
     let state_block = GEN + ((rd(v, STREAM + 4 * 18, 1)?[0] as u64) << 2);
+    // Live, the VDM w27-28 place is the state block's own +0x90 (kick-vdm, shadow97/98), not a TA record: its words name
+    // the two targets only if they point at +0x90 / +0xa0. Others are treated as "no record" (0), as when it is zero.
+    if [GEN + ((rec[0] as u64) << 3), (rec[2] as u64 | ((rec[3] & 0xff) as u64) << 32) & MASK40] != [state_block + 0x90, state_block + 0xa0] {
+        rec = [0; 4];
+    }
     // Background slots: the two DOUT D source pairs 0x10 and 0x20 bytes after the shared PDS data's end (0xb0/0xc0 in
     // vcomp, vcomp2, caphome1, edr; 0xc0/0xd0 in glass and vblur, whose 124-byte push block grows the shared data).
     let raw_bg = [bg(shared.end + VCOMP_BG_DATA[0])?, bg(shared.end + VCOMP_BG_DATA[1])?];
@@ -833,7 +837,13 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
         }
     }
     let mut p = Put { s: &mut s, log: &mut log };
-    p.put(VCOMP_OUT_WORD, f.out_word, "vendor vertex-output buffer word")?;
+    // The word names a buffer; without the vendor's (live: not CPU-readable, so not in `bufs`) the base's word and
+    // buffer stay together.
+    if f.bufs.iter().any(|b| b.va == GEN | f.out_word as u64) {
+        p.put(VCOMP_OUT_WORD, f.out_word, "vendor vertex-output buffer word")?;
+    } else {
+        p.log.push(format!("{VCOMP_OUT_WORD:x} kept (vendor word {:#x} names no buffer we have)", f.out_word));
+    }
     // 5. background DOUT D sources (base 3D +0x1c8/+0x1e0 data) -> the vendor's slots; their words come along.
     let mut srcs = [0u64; 2];
     for (k, o) in [0x1c8, 0x1e0].into_iter().enumerate() {

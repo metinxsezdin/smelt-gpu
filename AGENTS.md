@@ -11,7 +11,9 @@ The user writes Turkish; answer in short, plain Turkish.
   put it back right after, `phonelock.sh release <name>`. Stop on any hang, reboot or "device offline".
 - Standing yes from the user: prepared iOS-off capture packages (`python3 pvr/sh/runcap.py <dir> --phone /data/local/tmp/smelt<name>`), after
   reading the package's README.txt and jobs.txt.
-- Needs an explicit yes from the user each time: iOS-on runs (shadow / replace mode), our own GPU submits, installing a library into the app.
+- Standing yes from the user (2026-12-22): our own GPU submits in shadow mode, with the library install and iOS start such a run needs.
+  Stop and tell the user on any hang, reboot or lost adb; do not run again before they answer.
+- Needs an explicit yes from the user each time: replace mode.
 - iOS-on runs use `$PVRSP/hybrid/shadow1/` (`install.sh`, then the user boots iOS and uses it, `collect.sh`, the user shuts iOS down,
   `rollback.sh`). Rollback must report sha 5eb6f4ad… ; never touch `shadow1/backup/`.
 - No downloads, no `rustup`, no package installs without asking (metered internet).

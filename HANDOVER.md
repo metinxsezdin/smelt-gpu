@@ -157,8 +157,8 @@ smelt-hybrid-v010 are local only (user: don't push, no fork). Phone stays on v0.
 ## 2. Rules from the user (keep them)
 
 - The user writes Turkish. Answer in plain, short Turkish; big picture first, little detail. Say openly when something was wrong.
-- **Own submits to the GPU need the user's yes each time.** A bad command can reset the GPU or reboot the phone. The last approvals are used up;
-  small vendor captures also need a new yes.
+- **Own submits to the GPU in shadow mode have a standing yes** (the user, 2026-12-22; before that each one needed its own). A bad command can
+  still reset the GPU or reboot the phone: stop on any sign of it and ask. Replace mode still needs a yes each time.
 - iOS must be off for every GPU run: `adb shell 'ps -A -o NAME | grep -c ^libikernel'` must print 0. Ask the user to shut it down.
 - Stop everything on a hang, a fence later than 5 ms after the submit call (or 20 ms in total), a fault, a reboot, lost adb. Do not rerun
   without a cause and a new yes. `/Users/ecemnurerdem/idroid-build/PHONE-STOP` blocks all run scripts; it is in place now.
@@ -314,3 +314,33 @@ them a test helper stalled three times on 2026-12-17. Keep debugging, new code a
 1. **First live `displayPresent` pixels through `vcown`:** Instead of skipping `PM4_PROTECTED` words in `vcown.rs`, **relocate the draw's** PDS (`0x1d680..d880`) and USC (`0x249280..9380`) blocks to free offsets and repoint the VDM/0xed references, leaving `pm4`'s BG/EOT untouched at `0x1d680..0x1d800` / `0xe0_0024_9280..9300`.
 2. Verify `shadow-compare: bad=0` on `displayPresent`, then enable `SMELT_HYBRID=replace` for that pass.
 3. Expand toward full UI: MSAA (`samples=2/3`), multi-attachment (`atts=2/3`), `depth-stencil`, `LoadAction`, remaining `kept_bpp` formats, and cold-boot `vendorgrab.rs:224` timing.
+
+## 10. Session Update (2026-12-22, `shadow97`)
+
+- **Section 9's next step 1 is done, and it did not give pixels.** `vcown::place` moves the draw blocks that overlap pm4's programs to
+  free slots and repoints VDM w2/w22, 0xed w0/w3 and the DOUT U word (`relocate`). The offline test
+  `a_draw_over_the_pass_programs_is_moved_whole` passes and the phone log shows the moved words, but `nonzero_bytes=0`.
+- Section 9 missed two things, both fixed: the live draw's PDS data (0xda00022000 / 0xda00023000, varies by boot) was **never placed**, and
+  pm4's pass also uses USC 0x249380 and 0x249400 (kept range now ends at 0x249440).
+- `nonzero_bytes=0` cannot tell "nothing written" from "zeros written": the target started as zeros. The target is now filled with 0x5a,
+  the log gives `unwritten` / `zero` / `first_other`, and `guest-tex0` gives how many source bytes are not zero. Earlier runs' zeros have
+  the same ambiguity.
+- One phone run may need several scratch draws: `no USC program reached` and `state block` errors are retried (4 tries).
+- Two older tests fail (they did not compile before): `snapshot_budget_keeps_the_newest`, `only_the_armed_threads_kicks_are_snapshot`.
+  Not looked into.
+
+Next: run the pattern build. `unwritten` = all: the end-of-tile store does not run; look at the pass (EOT
+descriptor word 0x1d784 is written as 0, "none"). `zero` = all: the pass stores but the draw covers it with 0; look at the texture and shader
+inputs. Unproven leads from a code read: c0 is fmt70 (RGBA8) while the kick's target is built as BGRA8 (`for_pm4`); a c0-alone CLEAR goes through
+`passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
+
+### Direction (the user, 2026-12-22)
+
+The goal is a full driver, not a tool that patches one draw at a time: all of iOS's Metal work on our own compiler (`compiler/`) and our own
+command builder, with no Vulkan. Shaders become ours too (today the PowerVR vendor compiler makes them through the scratch draw). Steps, each
+useful on its own:
+1. The submitted job as files (`SMELT_KICK_DUMP`), compared with working pm4 on the Mac.
+2. Several settings tried per iOS boot, and the vendor compiles kept on disk.
+3. Commands built from the job instead of patched into pm4.
+4. Our compiler, first on one shader pair (displayPresent), checked word for word against the vendor's.
+5. A loop that replays recorded frames and reports the share of passes that match exactly; that number is the progress measure.
