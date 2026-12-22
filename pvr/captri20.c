@@ -4,6 +4,7 @@
 //            runtime does; the images change layout in a submit of their own before it. Each number adds one thing of that runtime:
 //            2 the attachment feedback loop (3 extensions, the images' usage, its dynamic state off)  3 VK_EXT_shader_tile_image
 //            4 the pipeline linked from two graphics pipeline libraries (vertex; fragment + output)  5 its 17 dynamic states
+//            6 every image of the pass in the general layout, with VK_KHR_unified_image_layouts where the device has it (the runtime does so then)
 //   zclr     1: attachments 1.. are cleared to zero (the runtime clears a colour Metal does not load to zero)
 //   tlevels / tlevel   colour 0 is level `tlevel` of an image of `tlevels` levels, optimal, not compressed; width/height are the level's,
 //            the image's are those << tlevel. Its memory is mapped when it can be
@@ -516,7 +517,7 @@ int main(int argc, char **argv) {
   if (BLEND > 7 || (READATT && CHECKTEX)) { printf("bad option value\n"); return 2; }
   if (AHBMIP) { uint32_t m = TW > TH ? TW : TH; LEVELS = 1; while (m >>= 1) LEVELS++; }
   if (!VIEWLV) VIEWLV = LEVELS - (BASELV < LEVELS ? BASELV : 0);
-  if (DYN > 5 || ZCLR > 1 || DS8 > 1 || DSCLR > 1 || STEN > 1 || MIPQ > 1 || TEXEXP > 1 || AHBMIP > 2 || (ZCLR && !DYN) || (DYN && (INATT || CLEARONLY || STORAGE || MUTABLE || DEPTH)) ||
+  if (DYN > 6 || ZCLR > 1 || DS8 > 1 || DSCLR > 1 || STEN > 1 || MIPQ > 1 || TEXEXP > 1 || AHBMIP > 2 || (ZCLR && !DYN) || (DYN && (INATT || CLEARONLY || STORAGE || MUTABLE || DEPTH)) ||
       (DS8 && !DYN) || ((DSCLR || STEN) && !DS8) || (STEN && !DSCLR) || SREF < 1 || SREF > 255 ||
       TLEVELS < 1 || TLEVELS > 13 || TLEVEL >= TLEVELS || (TLEVELS > 1 && (!DYN || LINEAR || AHBT || PRELOAD || FMT0 != 9 || W << TLEVEL > 4096 || H << TLEVEL > 4096)) ||
       LEVELS < 1 || LEVELS > 13 || BASELV + VIEWLV > LEVELS || (LEVELS > 1) != (TPAT == 5) || (TPAT == 5) != (CHECKTEX == 3) ||
@@ -602,6 +603,7 @@ int main(int argc, char **argv) {
   VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT ffd = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_FEATURES_EXT, .attachmentFeedbackLoopDynamicState = VK_TRUE};
   // VK_KHR_dynamic_rendering_local_read is newer than the NDK's header: its feature structure, from the registry
   struct { VkStructureType sType; void *pNext; VkBool32 localRead; } flr = {(VkStructureType)1000232000, 0, VK_TRUE};
+  struct { VkStructureType sType; void *pNext; VkBool32 layouts, video; } ful = {(VkStructureType)1000527000, 0, 0, 0}; // VK_KHR_unified_image_layouts, as above
   VkPhysicalDeviceShaderTileImageFeaturesEXT fti = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TILE_IMAGE_FEATURES_EXT, .shaderTileImageColorReadAccess = VK_TRUE};
   VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT fgl = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, .graphicsPipelineLibrary = VK_TRUE};
 #define CHAIN(x) do { (x).pNext = (void *)dc.pNext; dc.pNext = &(x); } while (0)
@@ -609,11 +611,13 @@ int main(int argc, char **argv) {
     static const struct { uint32_t from; const char *n; } X[6] = {{2, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME}, {2, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME},
       {2, "VK_KHR_dynamic_rendering_local_read"}, {3, VK_EXT_SHADER_TILE_IMAGE_EXTENSION_NAME}, {4, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME}, {4, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME}};
     for (int k = 0; k < 6; k++) if (DYN >= X[k].from) { if (!hasext(pd, X[k].n)) { printf("RESULT SKIP no %s\n", X[k].n); return 0; } exts[nx++] = X[k].n; }
+    if (DYN >= 6 && hasext(pd, "VK_KHR_unified_image_layouts")) { exts[nx++] = "VK_KHR_unified_image_layouts"; ful.layouts = 1; }
     const void *had = dc.pNext; dc.pNext = 0;
-    CHAIN(fdr); if (DYN >= 2) { CHAIN(ffl); CHAIN(ffd); CHAIN(flr); } if (DYN >= 3) CHAIN(fti); if (DYN >= 4) CHAIN(fgl);
+    CHAIN(fdr); if (DYN >= 2) { CHAIN(ffl); CHAIN(ffd); CHAIN(flr); } if (DYN >= 3) CHAIN(fti); if (DYN >= 4) CHAIN(fgl); if (ful.layouts) CHAIN(ful);
     // only what the device reports is asked for; the structures then hold the answers
     VkPhysicalDeviceFeatures2 fq = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = (void *)dc.pNext}; vkGetPhysicalDeviceFeatures2(pd, &fq);
-    fti.shaderTileImageDepthReadAccess = fti.shaderTileImageStencilReadAccess = VK_FALSE; fdr.pNext = (void *)had;
+    fti.shaderTileImageDepthReadAccess = fti.shaderTileImageStencilReadAccess = VK_FALSE; fdr.pNext = (void *)had; ful.video = 0;
+    if (DYN >= 6) printf("DYNFEAT unified layouts %u\n", ful.layouts);
     printf("DYNFEAT rendering %u loop %u %u %u tile %u library %u (of dyn=%u)\n", fdr.dynamicRendering, DYN >= 2 ? ffl.attachmentFeedbackLoopLayout : 0, DYN >= 2 ? ffd.attachmentFeedbackLoopDynamicState : 0,
       DYN >= 2 ? flr.localRead : 0, DYN >= 3 ? fti.shaderTileImageColorReadAccess : 0, DYN >= 4 ? fgl.graphicsPipelineLibrary : 0, DYN);
     if (!fdr.dynamicRendering || (DYN >= 2 && !(ffl.attachmentFeedbackLoopLayout && ffd.attachmentFeedbackLoopDynamicState)) || (DYN >= 4 && !fgl.graphicsPipelineLibrary)) { printf("RESULT SKIP a feature is not there\n"); return 0; }
@@ -1044,7 +1048,7 @@ int main(int argc, char **argv) {
   if (PRELOAD) { // a barrier alone: the CPU's contents become colour 0's
     VkCommandBuffer pb; VkCommandBufferAllocateInfo pai = cai; pai.commandBufferCount = 1; CK(vkAllocateCommandBuffers(d, &pai, &pb));
     VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = AHBT ? 0 : VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-      .oldLayout = AHBT ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PREINITIALIZED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .oldLayout = AHBT ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_PREINITIALIZED, .newLayout = DYN >= 6 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
       .srcQueueFamilyIndex = AHBT ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = AHBT ? 0 : VK_QUEUE_FAMILY_IGNORED, .image = img[0], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     vkBeginCommandBuffer(pb, &bg);
     vkCmdPipelineBarrier(pb, AHBT ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, 0, 0, 0, 1, &b); CK(vkEndCommandBuffer(pb));
@@ -1059,17 +1063,17 @@ int main(int argc, char **argv) {
     vkBeginCommandBuffer(pb, &bg);
     for (uint32_t i = PRELOAD ? 1 : 0; i < NATT + DS8; i++) { const int z = i == NATT;
       VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = z ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = z ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .newLayout = DYN >= 6 ? VK_IMAGE_LAYOUT_GENERAL : z ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = img[i], .subresourceRange = {z ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0, i ? 1 : TLEVELS, 0, 1}};
       vkCmdPipelineBarrier(pb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, z ? VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, 0, 0, 0, 1, &b); }
     CK(vkEndCommandBuffer(pb)); if (!fe) CK(vkCreateFence(d, &fci, 0, &fe));
     si.pCommandBuffers = &pb; printf("SUBMIT layouts\n"); fflush(stdout);
     CK(vkQueueSubmit(q, 1, &si, fe)); CK(vkWaitForFences(d, 1, &fe, VK_TRUE, 2000000000ull)); CK(vkResetFences(d, 1, &fe));
     si.pCommandBuffers = &cb[0];
-    for (uint32_t i = 0; i < NATT; i++) ra[i] = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view[i], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+    for (uint32_t i = 0; i < NATT; i++) ra[i] = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view[i], .imageLayout = DYN >= 6 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
       .loadOp = LDM >> i & 1 ? VK_ATTACHMENT_LOAD_OP_LOAD : DCM >> i & 1 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR,
       .storeOp = (TRM | STM) >> i & 1 ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE};
-    rds = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = DS8 ? view[NATT] : 0, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    rds = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = DS8 ? view[NATT] : 0, .imageLayout = DYN >= 6 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
       .loadOp = DSCLR ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .clearValue.depthStencil = {1, 0}};
     ri = (VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = sc, .layerCount = 1, .colorAttachmentCount = NATT, .pColorAttachments = ra, .pDepthAttachment = DS8 ? &rds : 0, .pStencilAttachment = DS8 ? &rds : 0};
   }
@@ -1157,7 +1161,7 @@ int main(int argc, char **argv) {
   VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
     .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = img[READATT], .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, READATT ? 0 : TLEVEL, 1, 0, 1}};
-  if (DYN) ib.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  if (DYN) ib.oldLayout = DYN >= 6 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
   vkCmdPipelineBarrier(cb[1], VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, 0, 0, 0, 1, &ib);
   VkBufferImageCopy bic = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, READATT ? 0 : TLEVEL, 0, 1}, {0, 0, 0}, {W, H, 1}};
   vkCmdCopyImageToBuffer(cb[1], img[READATT], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf[1], 1, &bic);

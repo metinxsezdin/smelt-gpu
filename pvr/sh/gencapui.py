@@ -5,7 +5,7 @@ Vendor Vulkan through captri20. "log" mode where the pass's commands matter, "va
 usage: gencapui.py OUTDIR     makes OUTDIR (must not exist, not inside git): push/, jobs.txt, pred.txt, pred.sha256, README.txt
 
 What makes a vendor pass one of iOS's: metal2vulkan's runtime renders dynamically (vkCmdBeginRendering), clears to zero every colour Metal does
-not load, and stores a memoryless colour nowhere without calling it transient. captri's older packages did none of the three: dyn=5 zclr=1 stmask=.
+not load, and stores a memoryless colour nowhere without calling it transient. captri's older packages did none of the three: dyn=6 zclr=1 stmask=.
 The six r_ jobs change one of the runtime's settings at a time, to say which of them moves colour 0 to tile word 2.
 
 Order = the passes a job can free (census of 17,035 recorded passes), so a stop loses the least.
@@ -38,7 +38,7 @@ def levels(s, n, more='texnocomp=1 texhv=1', tag=''):
     job(name, 'tex=1 texfmt=bgra8 texw=%d texh=%d %s pattern=lvl check=lvl addr=2 pos=2 size=64 texdump=o/%s.tex %s' % (s[0], s[1], 'levels=%d' % n if n else '', name, more), 'levels', 'va')
 
 
-DYN = 'dyn=5 zclr=1'
+DYN = 'dyn=6 zclr=1'
 IOS = 'pos=0 colour=0x%08x %s' % (K, DYN)
 
 
@@ -68,10 +68,10 @@ def jobs():
     for s, n, l in (((256, 112), 6, 1), ((128, 56), 6, 2), ((16, 7), 6, 5), ((52, 16), 3, 1), ((112, 168), 4, 1)): level_target(s, n, l)
     for s in ((390, 102), (92, 20), (280, 12), (832, 1792)): half(s)
     half((200, 440), False)
-    depth((478, 243), 'col'); depth((478, 243), 'ds', 'ds8=1'); depth((478, 243), 'dsclr', 'ds8=1 dsclr=1'); depth((478, 243), 'sten', 'ds8=1 dsclr=1 sten=1 sref=1'); depth((74, 44), 'ds', 'ds8=1')
-    job('z_32x32_all', 'natt=3 attfmts=rg32f,bgra8 format=bgra8 pos=0 colour=0x%08x size=32 dyn=5' % K, 'all')
+    depth((478, 243), 'col'); depth((478, 243), 'ds', 'ds8=1'); depth((478, 243), 'dsclr', 'ds8=1 dsclr=1'); depth((478, 243), 'sten', 'ds8=1 dsclr=1 sten=1 sref=1'); depth((74, 44), 'ds', 'ds8=1'); depth((698, 338), 'ds', 'ds8=1')
+    job('z_32x32_all', 'natt=3 attfmts=rg32f,bgra8 format=bgra8 pos=0 colour=0x%08x size=32 dyn=6' % K, 'all')
     for s in ((129, 129), (23, 23)): job('s_rg8_' + nm(s), 'tex=1 check=samp addr=2 pos=2 size=64 texfmt=rg8 texw=%d texh=%d filter=nearest pattern=code textiling=linear texhost=1' % s, 'tex')
-    for k in range(6): ladder(k)
+    for k in range(1, 7): ladder(k)
 
 
 README = '''%(name)s (prepared 2026-12-22 by pvr/sh/gencapui.py, NOT run). %(n)d vendor Vulkan captures, for what Smelt refuses most of iOS's own UI passes.
@@ -81,7 +81,7 @@ push/captri = pvr/captri20.c, NDK android33-clang -O2 -s -Wall -Wextra -Werror -
 sha256 %(sha)s; .so files = pvr/fulllog_gfx.c, vadump_gfx.c as in %(so)s.
 Every job checks its own picture: RESULT PASS or FAIL; q_mips ends with RESULT QUERY. RESULT SKIP: the driver or gralloc makes no such image (likely for m_*_lin and
 m_*_ahb: that is an answer too). The m jobs also write their texture's memory to o/NAME.tex, read after the render.
-New under the loggers: Vulkan 1.3 devices with up to 7 extensions, dynamic rendering, pipeline libraries, one AHardwareBuffer with levels. captri asks for no feature the device
+New under the loggers: Vulkan 1.3 devices with up to 8 extensions, dynamic rendering, pipeline libraries, one AHardwareBuffer with levels. captri asks for no feature the device
 does not report; without the feedback loop or the libraries the g, h, z and r jobs end as RESULT SKIP.
 Tried on the Mac against another Vulkan driver, never on the phone. No submit of ours: all GPU work is the vendor driver's.
 Expected: 3 to 4 minutes over Wi-Fi (capshare2 took 5 s a job; at capshare1's 11 s it would be 6 to 7). One job is large (h_832x1792_ld).
@@ -90,7 +90,8 @@ Run (one line; iOS off; it does not move PHONE-STOP):
   %(cmd)s
 runcap stops on a hang (30 s a job), signal, reboot, device lost and iOS on. A FAIL picture does not stop it: the words are the measurement.
 After a stop, "--from NAME" goes on after the job that stopped; do that only after the user's yes.
-Read the result:  python3 pvr/tools/uicap_read.py $PVRSP/%(name)s $PVRSP/capst
+Read the result (from a checkout that has pvr/tools/uicap_read.py: branch capui, or main once it is merged):
+  python3 pvr/tools/uicap_read.py $PVRSP/%(name)s $PVRSP/capst
 (capst: the RG8 texture already captured); for what depth and stencil change, the same with $PVRSP/%(name)s --pair z_478x243_col z_478x243_ds;
 for every word of the h passes against smelt-cmd, sh pvr/tools/capshare-read/read.sh $PVRSP/%(name)s h_390x102_ld h_92x20_ld h_280x12_ld h_832x1792_ld h_200x440_clr
 '''
@@ -117,7 +118,7 @@ def main():
         j.write('# %s: passes shaped like iOS\'s own UI passes (pvr/sh/gencapui.py)\n' % name)
         p.write('Every job: RESULT PASS, but q_mips (QUERY) and, if there is no such image, m_*_exp, m_*_lin, m_*_ahb (SKIP).\n'
                 'The words below: pvr/tools/uicap_read.py --predict. "entry" is the texture\'s image entry (word 2 and the low byte of word 3 are its address), "state" colour 0\'s.\n'
-                'Tile words are those of the stored attachments. Of the r jobs only r_dyn0 is known (a VkRenderPass: 0 2 1); that r_dyn1 already differs is the guess.\n'
+                'Tile words are those of the stored attachments. A VkRenderPass has 0 2 1 for the r jobs\' formats (29 older captures); that r_dyn1 already differs is the guess.\n'
                 'Levels: every offset below is a hint from open source (Mesa), not from a capture.\n')
         for n, mode, a, fs in J:
             line = '%s %s %s dir=tex/%s' % (n, mode, a, fs); j.write(line + '\n'); p.write('%-22s %s\n' % (n, uicap_read.text(uicap_read.predict(uicap_read.Job(line, out)))))

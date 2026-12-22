@@ -1,6 +1,6 @@
 # Captures for iOS's own UI passes: package capui1 (2026-12-22, prepared, NOT run)
 
-Generator `sh/gencapui.py`, program `captri20.c`, reader `tools/uicap_read.py`; package `$PVRSP/capui1` (34 jobs, 3 to 4 minutes at capshare2's speed, 6 to 7 at capshare1's).
+Generator `sh/gencapui.py`, program `captri20.c`, reader `tools/uicap_read.py`; package `$PVRSP/capui1` (35 jobs, 3 to 4 minutes at capshare2's speed, 6 to 7 at capshare1's).
 Labels: [grabs] recorded passes of iOS's runtime (shadow101 to 104), [cap] captri captures, [rec] the call recording `~/idroid-m0/run1`, [src] metal2vulkan's source,
 [mesa] a hint from open source, not a measurement. Pass counts: the census in UI-PASSES-PLAN.md (17,035 recorded passes). They are upper bounds, and most passes have several reasons.
 
@@ -16,13 +16,15 @@ Labels: [grabs] recorded passes of iOS's runtime (shadow101 to 104), [cap] captr
 - **Lines**: the grabs hold line draws; what is missing there is a compile for lines, not a capture of a pass.
 
 ## 2. Why colour 0 lies at tile word 2
-The rule for iOS's passes [grabs, 25 of 25]: the two-word formats first, then the others, each in slot order. BGRA8 + RGBA16F + R32F: 2, 0, 3. A VkRenderPass goes in slot order: 0, 2, 1.
+The rule for iOS's passes [grabs]: the two-word formats first, then the others, each in slot order. BGRA8 + RGBA16F + R32F: 2, 0, 3 (11 grabs); BGRA8 + RGBA16F: 2, 0 (3). The other 11 grabs fit slot order
+as well, which is what a VkRenderPass has (0, 2, 1). So the rule rests on two format lists; for BGRA8 + RG32F + BGRA8 it is a guess that `z_32x32_all` tests first.
 - Not the shaders, the descriptor layout, the blending or the write masks: captrim2v draws `fixed_vert_lph_spc` + `fixed_frag_lph_cph` with all of these as iOS has them, and gets word 0.
 - Not storing the attachments: 29 captri passes store all three and keep word 0.
 - What is left [src]: the runtime renders dynamically (`vkCmdBeginRendering`, the pipeline knows formats only); no captri ever did. **Likely, not shown**: the r jobs add the runtime's settings one at
-  a time (dynamic rendering, feedback loop, tile image, pipeline libraries, 17 dynamic states).
-Two more things the package copies [src, `pass.rs`]: a colour Metal does not load is **cleared to zero**, not DONT_CARE; and a memoryless colour is not TRANSIENT, only not stored. So 3D +0x4c / +0x50 bit 6
-(some attachment is cleared in memory) should be set in iOS's passes; Smelt's memoryless form leaves it clear.
+  a time (dynamic rendering, feedback loop, tile image, pipeline libraries, 17 dynamic states, the general layout for every image). A CONTRADICTED T cell can still be the answer: the job's tile words
+show at which step they change. The g, h and z jobs have all six.
+Two more things the package copies [src, `pass.rs`]: a colour Metal does not load is **cleared to zero**, not DONT_CARE; and a memoryless colour is not TRANSIENT, only not stored. By the rule of `passes::bit6_4c`
+3D +0x4c / +0x50 bit 6 would then be set in iOS's own passes where Smelt's memoryless form has it clear [concluded, not seen]; the h jobs show it through capshare-read.
 
 ## 3. What the package decides
 | jobs | question | prediction (pred.txt) | passes |
@@ -32,16 +34,16 @@ Two more things the package copies [src, `pass.rs`]: a colour Metal does not loa
 | m_*_exp, _lin, _ahb | the same in exported memory, rows, an AHardwareBuffer | exported: the same. The others may be SKIP | the same |
 | g_* (5) | a level as colour 0: its state, the address its store names, where the pixels land | tile word 2, mask 7, the level's place as above | 5,684, all with the m reason too |
 | h_* (5) | RGBA16F + RGBA16F in rows, 4 loaded, 1 cleared; 2 with a side of 20 or less | word 0, mask f, the state's words | 3,528 of the hook's 3,706 |
-| z_* (6) | BGRA8 + RG32F + BGRA8: tile words, RG32F's store code; what D32S8, its clear and a stencil test change | words 2, 0, 3 | 545, none alone |
+| z_* (7) | BGRA8 + RG32F + BGRA8: tile words, RG32F's store code; what D32S8, its clear and a stencil test change | words 2, 0, 3 | 545, none alone |
 | s_rg8_* (2) | RG8 in rows, sizes 2 and 3 | the entry | 270, 187 alone |
-| r_* (6) | section 2 | only r_dyn0 known | none by itself |
+| r_* (6) | section 2 | words 2, 0, 3 from the first step on (a guess) | none by itself |
 
 A CONFIRMED z cell speaks of the tile words and the loader. The depth and stencil words have no prediction: `--pair z_478x243_col z_478x243_ds`, `.._ds .._dsclr`, `.._dsclr .._sten` print what each step
-changes. Two sizes and one stencil reference are below the decoding rule, so they stay refusals after this run.
+changes. D32S8 alone has three sizes; its clear and the stencil test have one each, below the decoding rule, so those stay refusals after this run.
 
 ## 4. How far it was tried
 - Every option on the Mac: SwiftShader and KosmicKrisp from the Android emulator. All pictures right, but in changed copies of captri20: neither has compression control or renders to linear images, KosmicKrisp has
-  no pipeline libraries, and SwiftShader draws nothing with a dynamic viewport count (KosmicKrisp does). An export with an AHardwareBuffer was never tried. Nothing ran on the phone.
+  no pipeline libraries, and SwiftShader draws nothing with a dynamic viewport count (KosmicKrisp does). Exported memory and the AHardwareBuffer were never tried. Nothing ran on the phone.
 - captri20 prints the same as captri19 for 61 jobs of 6 older packages (SwiftShader).
 - The reader: older packages as above. Made to be wrong it says so: capshare1 `p3_ld_780x1740` taken as iOS's (`--as-dyn`), one flipped bit in a texture dump, a dump in another driver's layout (it then
   names that layout). Missing, FAIL and SKIP jobs leave a cell OPEN.

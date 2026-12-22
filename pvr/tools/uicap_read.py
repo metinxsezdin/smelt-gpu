@@ -36,7 +36,7 @@ def off_pass(f):
 
 
 def off_dyn(f):
-    """iOS's runtime: the two-word formats first, then the others, each group in slot order [grabs: 3 format lists]."""
+    """iOS's runtime: the two-word formats first, then the others, each group in slot order [grabs: 14 of them over 2 format lists]."""
     out, o = [0] * len(f), 0
     for size in (2, 1):
         for i, x in enumerate(f):
