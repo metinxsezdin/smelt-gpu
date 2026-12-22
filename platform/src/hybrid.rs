@@ -624,6 +624,7 @@ impl SmeltOffload {
         self.refusals.lock().unwrap_or_else(|p| p.into_inner()).saw(pass.seq);
         if let Some(rec) = pass.record.as_deref() {
             crate::surface_log::pass(rec);
+            crate::shared_log::pass(rec);
         }
         let owned = {
             let mut g = self.gate.lock().unwrap_or_else(|p| p.into_inner());
