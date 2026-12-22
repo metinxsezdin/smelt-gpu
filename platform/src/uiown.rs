@@ -308,8 +308,9 @@ fn data(push: &Push, o: &Program) -> Result<Option<Data>, String> {
     let Some((texture, sampler)) = o.slots else {
         return if o.pixel.block.is_empty() && o.pixel.uniform.is_none() { Ok(None) } else { Err("own-data: constants without a texture: not built".into()) };
     };
-    if o.pixel.block.is_empty() || o.pixel.uniform.is_some() || ![FIN_BLOCK_REG, CLAMP_BLOCK_REG].contains(&o.pixel.block_reg) {
-        return Err("own-data: a sample without a constant block".into());
+    // The program reads its block's registers and the pair's two, none else: known for these blocks (first register, words).
+    if o.pixel.uniform.is_some() || ![(FIN_BLOCK_REG, 2), (CLAMP_BLOCK_REG, 5), (CLAMP_BLOCK_REG, 6)].contains(&(o.pixel.block_reg, o.pixel.block.len())) {
+        return Err(format!("own-data: a block of {} constants at register {}", o.pixel.block.len(), o.pixel.block_reg));
     }
     let has = |k: Kind| push.fields.iter().filter(|f| f.stage == Stage::Fragment && f.kind == k).count() == 1;
     if !has(Kind::Texture { slot: texture }) || !has(Kind::Sampler { slot: sampler }) {
@@ -468,7 +469,22 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
             let a = HEAP + ((word as u64) << 4);
             if a != want || rd(a, n).is_none_or(|w| w.iter().all(|&x| x == 0)) { return no("its pair names another image or sampler") }
         }
-        // It reads no register beyond those the DMAs fill (bias and constants: `block_reg` on).
+        // The same once more by the other road, the one the vendor's program would take: the push block's described fields, out of memory.
+        let fields = &ui.pipes[u.pipe].push.fields;
+        let field = |k: &dyn Fn(Kind) -> bool| fields.iter().find(|f| f.stage == Stage::Fragment && k(f.kind)).map(|f| f.offset as usize / 4);
+        let (Some(ti), Some(si)) = (field(&|k| k == Kind::Texture { slot: data.texture }), field(&|k| k == Kind::Sampler { slot: data.sampler })) else { return no("its texture or sampler is not described") };
+        if [pair[0], pair[1]] != [((IMAGES + 0x20 * push[ti] as u64 - HEAP) >> 4) as u32, ((SAMPLER_ARRAYS[0] + 0x10 * push[si] as u64 - HEAP) >> 4) as u32] { return no("its pair is not what the push block's handles name") }
+        for (x, b) in now.iter().zip(&data.block) {
+            let (binding, byte, half) = match *b {
+                BlockWord::F32 { binding, byte } => (binding, byte, false),
+                BlockWord::HalfToF32 { binding, byte } => (binding, byte, true),
+                BlockWord::Bits(_) => continue,
+            };
+            let Some(i) = field(&|k| matches!(k, Kind::Buffer { slot, .. } if slot == binding)) else { return no("a constant's buffer is not described") };
+            let a = (push[i] as u64 | (push[i + 1] as u64) << 32).wrapping_add(1 << 31) + byte as u64;
+            let there = rd(a & !3, 1).map(|w| if half { smelt_cmd::draws::half_to_f32((w[0] >> (8 * (a & 2))) as u16) } else { w[0] });
+            if there != Some(*x) { return no("a constant is not what its buffer holds") }
+        }
         if pair[2..].iter().any(|&x| x != 0) || pair.len() != data.reg as usize { return no("its pair is not as long as the registers before its constants") }
     }
     Ok(())
@@ -799,17 +815,19 @@ pub(crate) mod tests {
         let persp = vec![i(0, 0, 1, false, false), i(1, 2, 2, true, true)];
         let both = vec![i(0, 2, 4, false, false), i(4, 10, 2, false, true)];
         let mut seen = 0;
-        for (n, issues, dmas) in [("f_t2_p0ra_same", &uv, 2), ("f_t3_bl_id", &uv, 2), ("f_t3_xs_bl_id", &persp, 2), ("f_t3_cl_id", &uv, 3), ("f_t3_bl0aaf", &uv, 3), ("f_t3_pc_ra_bl", &both, 3)] {
-            let Some(b) = load(&format!("learn7/out/{n}")) else { println!("SKIP {n}"); continue };
+        for (n, issues, dmas) in [("f_t2_p0ra_same", &uv, 2), ("f_t3_bl_id", &uv, 2), ("f_t3_xs_bl_id", &persp, 2), ("f_t3_cl_id", &uv, 3), ("f_t3_bl0aaf", &uv, 3), ("f_t3_pc_ra_bl", &both, 3),
+            ("x_rrr", &persp, 2)] {
+            let Some(b) = load(&if n.starts_with("f_") { format!("learn7/out/{n}") } else { format!("intrdec/captex2/{n}") }) else { println!("SKIP {n}"); continue };
             let rd = |a: u64, k: usize| b.iter().find(|(v, w)| *v <= a && a + 4 * k as u64 <= v + 4 * w.len() as u64).map(|(v, w)| w[((a - v) / 4) as usize..][..k].to_vec()).unwrap();
             let e = rd(IND + 0xd10, 4);
             assert_eq!(e[2] - ((dmas - 2) << 27), sizes(issues, true), "{n}: {:08x}", e[2]);
             if dmas == 2 {
                 assert_eq!(rd(PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80, 4), TWO_DMAS, "{n}");
-                // Its DMAs: the bias to its register, then the set to register 0, up to that register.
-                let d = Data { at: 0, block: vec![BlockWord::Bits(0)], reg: 11, texture: 0, sampler: 0 }.dmas();
+                // Its DMAs: the bias (and, in x_rrr, h, as ours for s.rgba) to its register, then the set to register 0, up to that register.
+                let (reg, n_block, controls) = if n == "x_rrr" { (7, 2, [0x1000_e002, 0x9000_0007]) } else { (11, 1, [0x1001_6001, 0x9000_000b]) };
+                let d = Data { at: 0, block: vec![BlockWord::Bits(0); n_block], reg, texture: 0, sampler: 0 }.dmas();
                 // Slots: the first address and its control, the second control, the second address.
-                let at = (0..0x100).map(|i| 0xda_0002_0000 + 8 * i).find(|&a| rd(a, 4)[2..] == [0x1001_6001, 0x9000_000b]).expect(n);
+                let at = (0..0x100).map(|i| 0xda_0002_0000 + 8 * i).find(|&a| rd(a, 4)[2..] == controls).expect(n);
                 let w = rd(at, 6);
                 let src = |i: usize| w[i] as u64 | (w[i + 1] as u64) << 32;
                 let ours: Vec<_> = d.iter().zip([src(0), src(4)]).map(|(d, src)| smelt_cmd::draws::FragDma { src, dst: d.reg, words: d.words }).collect();
@@ -823,7 +841,7 @@ pub(crate) mod tests {
             }
             seen += 1;
         }
-        assert!(seen == 0 || seen == 6);
+        assert!(seen == 0 || seen == 7);
         // iOS's own programs are given the bases of the arrays in the same form: entry 0 of the images' and of the samplers'.
         if let Some(p) = recorded() {
             let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
@@ -874,6 +892,26 @@ pub(crate) mod tests {
                 assert_eq!(u, v, "{name}: draw {k}");
                 let state = |q: &multi::Pipeline| { let mut t = q.state.clone(); t.ed &= !0xfff; t };
                 assert_eq!(state(&a.pipes[x.pipe]), state(&b.pipes[y.pipe]), "{name}: draw {k}");
+            }
+            // What the draws would show: the constants, the texture's levels, and the corners' coordinates and colours.
+            let mut said = std::collections::BTreeSet::new();
+            for (k, d) in b.draws.iter().enumerate() {
+                let Some((data, _)) = ou.pipes[ou.draws[k].pipe].own.as_ref().and_then(|o| o.data.as_ref()) else { continue };
+                let q = d.push.as_ref().unwrap();
+                let of = |a: u64, n: usize| rd(&p.s, a, n).unwrap();
+                let (v, i) = (&a.draws[k].buffers[0], a.draws[k].index.unwrap());
+                let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
+                let (v, i) = (r.draws[k].buffers.first().unwrap_or(v), r.draws[k].index.unwrap_or(i));
+                let corners: std::collections::BTreeSet<Vec<u32>> = (0..d.count as u64).map(|j| of(i.va + 2 * j & !3, 1)[0] >> (8 * (i.va + 2 * j & 2)) & 0xffff).map(|x| of(v.va + 48 * x as u64 + 16, 6)).collect();
+                let t = &ou.textures[ou.draws[k].textures[&(Stage::Fragment, data.texture)]];
+                let word = rd(&p.s, IMAGES + 0x20 * r.draws[k].push.as_ref().unwrap()[ou.pipes[ou.draws[k].pipe].push.fields.iter().find(|f| matches!(f.kind, Kind::Texture { .. })).unwrap().offset as usize / 4] as u64, 8).unwrap();
+                let f = |x: u32| f32::from_bits(x);
+                let half = |x: u32| f(smelt_cmd::draws::half_to_f32(x as u16));
+                let uv = |n: usize| corners.iter().map(|c| f(c[n])).fold((f32::MAX, f32::MIN), |a, b| (a.0.min(b), a.1.max(b)));
+                let colours: std::collections::BTreeSet<String> = corners.iter().map(|c| format!("{:?}", [half(c[4]), half(c[4] >> 16), half(c[5]), half(c[5] >> 16)])).collect();
+                let line = format!("constants {:?}, {}x{} texture, levels - 1 = {}, u {:?} v {:?}, vertex colours {:?}, sampler {}", q[data.at..data.at + data.block.len()].iter().map(|&x| f(x)).collect::<Vec<_>>(), t.width, t.height, word[4] >> 10 & 15,
+                    uv(0), uv(1), colours.iter().take(3).collect::<Vec<_>>(), ou.samplers[ou.draws[k].samplers[&(Stage::Fragment, data.sampler)]].word);
+                if said.insert(line.clone()) && said.len() <= 6 { println!("SHOWS {name} draw {k}: {line}") }
             }
             // Every word of ours: the blocks, and all of the push block behind the described bytes, of the first and the last draw.
             let mut places: BTreeMap<u64, u32> = BTreeMap::new();

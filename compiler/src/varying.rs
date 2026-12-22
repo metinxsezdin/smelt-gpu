@@ -380,6 +380,14 @@ pub const SAMPLE_REFUSAL: &str = "texture sample (Op::Sample): the sample destin
 /// The per-pixel program for a colour target 0 in state `c` (format, blending, write mask). Use this one for a pipeline.
 pub fn select_pixel_for(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Error> {
     let mut p = at_word_0(f, c)?;
+    // h * s.rgb, h * s.a and h * s.r, not blended: at word 0 their write word is the one that ran on the GPU (80126c6a); every capture of them, at word 0
+    // and at word 2 (learn7), has another (8013686a), so at word 2 it is that one.
+    if c.tile_word == 2 && f.insts.iter().any(|i| matches!(i.op, crate::ir::Op::Sample { .. })) {
+        let n = p.words.len();
+        if p.words[n - 2] == 0x8012_6c6a {
+            p.words[n - 2] = 0x8013_686a;
+        }
+    }
     p.words = crate::isel::at_tile_word(p.words, c.tile_word)?;
     Ok(p)
 }
