@@ -39,9 +39,11 @@ pub enum Format {
     Rgba8,
     /// B8G8R8A8: the pixel back end swaps R and B; the clear word and colour constants stay as for RGBA8 [meas s07].
     Bgra8,
-    /// R16G16B16A16 float, 8 bytes a pixel: 32x32 optimal only (passes::rgba16f_target, cap14 w03_h1); `check`
-    /// refuses every other size and tiling, and running it (half clear value, 8-byte readback copy) until batch 27.
+    /// R16G16B16A16 float, 8 bytes a pixel. Linear at the captured sizes (passes::RGBA16F_SIZES: cap30, capshare1), clear value through
+    /// passes::build_with_pass; optimal is refused by `check` (32x32 was captured, cap14 w03_h1, but not its readback copy at other sizes).
     Rgba16f,
+    /// B8G8R8A8 with the sRGB curve: linear at the captured sizes (passes::SRGB_SIZES), through passes::build_with_pass.
+    Bgra8Srgb,
     /// A2B10G10R10 (Metal RGB10A2Unorm 90) and A2R10G10B10 (Metal BGR10A2Unorm 94), 4 bytes a pixel: 32x32 optimal
     /// only (capfmt 2026-12-18; words from `mtlstate::target10_from_metal`). `check` refuses other sizes and tilings.
     A2b10g10r10,
@@ -107,10 +109,10 @@ impl Target {
     pub fn bytes_per_pixel(&self) -> u64 {
         if self.format == Format::Rgba16f { 8 } else { 4 }
     }
-    /// Bytes per pixel of the on-chip (SPM) buffer: 8 for RGBA16F and for the 10-bit targets (capfmt: SPM state
+    /// Bytes per pixel of the on-chip (SPM) buffer: 8 for RGBA16F, for BGRA8 sRGB [meas capshare1] and for the 10-bit targets (capfmt: SPM state
     /// +0x10 0x200 and the constants one page later than RGBA8, 0x8000376000), else 4.
     pub fn spm_bytes_per_pixel(&self) -> u64 {
-        if self.format == Format::Rgba16f || self.format.target10().is_some() { 8 } else { 4 }
+        if matches!(self.format, Format::Rgba16f | Format::Bgra8Srgb) || self.format.target10().is_some() { 8 } else { 4 }
     }
     /// RGBA16F's measured words (passes::rgba16f_target); None for the 8-bit formats or a size not captured.
     pub fn rgba16f(&self) -> Option<crate::passes::Rgba16fTarget> {
@@ -123,6 +125,8 @@ impl Target {
             Format::Bgra8 => (abgr & 0xff00_ff00) | (abgr & 0xff) << 16 | (abgr >> 16 & 0xff),
             // Not a 32-bit pixel; no RGBA16F picture is read by this crate (refused in `check`).
             Format::Rgba16f => abgr,
+            // The colour goes through the sRGB curve: the expected words are the capture job's own.
+            Format::Bgra8Srgb => abgr,
             // Not an 8-bit-per-channel pixel: no 10-bit picture is read by this crate (the expected words are the
             // capture job's own, capfmt jobs.txt).
             Format::A2b10g10r10 | Format::A2r10g10b10 => abgr,
@@ -189,20 +193,26 @@ impl Layout {
     /// The vendor's addresses for a target (pvr/tools/mksize.py `layout`) [fit: r02 r07 s01-s16]. Every allocation
     /// after the image moves by the growth of what lies before it.
     pub fn vendor(t: &Target) -> Layout {
+        Layout::vendor_rows(t, t.width)
+    }
+
+    /// The same for a linear target whose rows are `row` pixels long [meas capshare1: the SPM buffer follows page(row * H * bytes) at
+    /// 100x36, 300x300, 780x1740 BGRA8 and 780x1740 RGBA16F].
+    pub fn vendor_rows(t: &Target, row: u32) -> Layout {
         let (w, h) = (t.width as u64, t.height as u64);
         let (wp, hp) = t.pow2();
         let padded = page(wp as u64 * hp as u64 * 4);
         let image_size = match t.rgba16f() {
-            Some(f) => f.image_size, // page(W*H*8) + FBC header [meas w03_h1: SPM at 0x8000372000]
-            None if t.linear() => page(t.row_pitch() * h),
-            None => padded + crate::size::fbc_header(t.width, t.height),
+            Some(f) if !t.linear() => f.image_size, // page(W*H*8) + FBC header [meas w03_h1: SPM at 0x8000372000]
+            _ if t.linear() => page(row as u64 * t.bytes_per_pixel() * h),
+            _ => padded + crate::size::fbc_header(t.width, t.height),
         };
         let image = 0x80_0036_f000;
         let spm = image + image_size;
         // The SPM buffer keeps the padded size with a height of at least 32 [fit capsz 280x12, 74x6, 76x8].
         let vertex = spm + page(wp as u64 * (hp as u64).max(32) * t.spm_bytes_per_pixel()); // the SPM buffer keeps the padded size, even for linear (s13)
         let readback = vertex + 0x1000;
-        let readback_size = page(w * h * 4 + 1);
+        let readback_size = page(w * h * t.bytes_per_pixel() + 1); // RGBA16F [meas cap30, capshare1: 32x32, 104x32, 780x1740]
         let consts = readback + readback_size;
         // After the constants: the ta buffer, the extra buffer, then the TDM stream (crate::size) [fit cap16].
         let ta_buf_size = crate::size::ta_buf_size(t.width, t.height);
@@ -344,6 +354,8 @@ pub struct Desc {
     /// Use only what the fit runs taught (TARGET-NOTES 6.4 `--fitonly`): drop the table entries read from the
     /// held-out runs s03, s06, s13 and use the +0x84 constant fitted without s13. For held-out scores only.
     pub fit_only: bool,
+    /// Pixels a row of a linear target is long, when that is more than its width (`Desc::with_rows`); None: the width.
+    pub row: Option<u32>,
 }
 
 impl Desc {
@@ -365,7 +377,20 @@ impl Desc {
             programs: Programs::vendor(),
             force: false,
             fit_only: false,
+            row: None,
         }
+    }
+
+    /// As [`Desc::new`] for a linear target whose rows are `row` pixels long (an AHardwareBuffer's stride). What follows the row and not
+    /// the width: 3D +0x10c, the stride in the image states that name the target, and the size of its memory; everything else, the
+    /// viewport and tile counts included, follows the width [meas capshare1 at_bgra8_*: rows of 128, 320, 800 for 100, 300, 780].
+    pub fn with_rows(target: Target, row: u32) -> Desc {
+        Desc { layout: Layout::vendor_rows(&target, row), row: Some(row), ..Desc::new(target) }
+    }
+
+    /// Pixels from one row of a linear target to the next.
+    pub fn row_pixels(&self) -> u32 {
+        self.row.unwrap_or(self.target.width)
     }
 
     pub fn width(&self) -> u32 {
@@ -438,22 +463,32 @@ impl Desc {
         }
         if self.target.format == Format::Rgba16f {
             let lin = self.target.linear();
-            if let Err(e) = crate::passes::rgba16f_target(w, h, lin) {
+            let rule = crate::passes::rgba16f_target(w, h, lin);
+            if let (Err(e), false) = (rule, lin && self.force) {
                 // kept wording: "not in passes::RGBA16F_SIZES" (tests/rgba16f_sizes.rs); the rule is now a size range
                 return Err(Error::Unmeasured(format!("RGBA16F {w}x{h} {:?}: not in passes::RGBA16F_SIZES rule ({e:?})", self.target.tiling)));
             }
             if !lin && !self.target.fbc() {
                 return Err(Error::Unmeasured(format!("RGBA16F {w}x{h}: optimal without FBC not captured")));
             }
-            // SPM state +0x20 f8118361: w03_h1 (optimal) and cap30 t2_lin (linear) both 32x32
-            if (w, h) != (32, 32) {
-                return Err(Error::Unmeasured(format!("RGBA16F {w}x{h}: SPM state +0x20 whole word measured at 32x32 optimal only (w03_h1) and 32x32 linear (cap30 t2_lin)")));
+            if !lin && (w, h) != (32, 32) {
+                return Err(Error::Unmeasured(format!("RGBA16F {w}x{h}: SPM state +0x20 whole word measured at 32x32 optimal only (w03_h1), and linear")));
             }
-            if !self.force {
-                // settled: the half clear (passes::half_clear_words, cap27 h1 / cap29) and PDS +0x88 (= the clear DMA's
-                // word count, passes::clear_setup: 2 with CLEAR, 1 with LOAD; build an RGBA16F target with passes::pass_job)
-                return Err(Error::Unmeasured("RGBA16F run: the TDM readback command for 8-byte pixels is not captured \
-                    (stream +0x84 002d2100 is, cap27; command: batch cap30, log mode)".into()));
+            // Linear: the readback copy, the SPM state and the clear are captured (cap30 t2_lin, capshare1 t_rgba16f_*).
+            if !lin && !self.force {
+                return Err(Error::Unmeasured("RGBA16F optimal run: the TDM readback command for 8-byte pixels is only checked for \
+                    linear targets (cap30 t2_lin, capshare1)".into()));
+            }
+        }
+        if self.target.format == Format::Bgra8Srgb && !(self.target.linear() && (self.force || crate::passes::SRGB_SIZES.contains(&(w, h)))) {
+            return Err(Error::Unmeasured(format!("BGRA8 sRGB target {w}x{h} {:?}: not in passes::SRGB_SIZES (linear)", self.target.tiling)));
+        }
+        if let Some(r) = self.row.filter(|r| *r != w) {
+            if !self.target.linear() || r < w || r > 4096 {
+                return Err(Error::Unmeasured(format!("rows of {r} pixels for a {w}x{h} {:?} target", self.target.tiling)));
+            }
+            if self.target.format != Format::Bgra8 && !self.force {
+                return Err(Error::Unmeasured(format!("{:?} target with rows longer than its width ({r} for {w}): only BGRA8 captured at 3 sizes (capshare1)", self.target.format)));
             }
         }
         if self.target.format.target10().is_some() && ((w, h) != (32, 32) || !self.target.fbc()) {

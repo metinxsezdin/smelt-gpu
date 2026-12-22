@@ -10,8 +10,8 @@
 //!
 //! The words of a verdict:
 //!   smelt      smelt-cmd builds this today without being forced
-//!   candidate  smelt-cmd refuses it; the words come from its own rules with the refusal lifted, or, for an sRGB source, from BGRA8's
-//!              entry. A candidate that is right everywhere is still not in smelt-cmd.
+//!   candidate  smelt-cmd refuses it; the words come from its own rules with the refusal lifted. A candidate that is right everywhere is
+//!              still not accepted there.
 //! A cell is CONFIRMED only if every one of its captures has the right picture, no wrong word, and the sizes or rows took 3 or more values.
 
 mod cap;
@@ -34,7 +34,6 @@ struct Cell {
     values: BTreeSet<String>,
     /// place -> (job, built, captured)
     wrong: BTreeMap<String, Vec<(String, u32, u32)>>,
-    row: BTreeMap<String, usize>,
 }
 
 fn target_cell(j: &Job, longer: bool) -> String {
@@ -125,18 +124,10 @@ fn run() -> Result<(), String> {
                     if !r.absent.is_empty() {
                         cell.missing.push(format!("{name} (no words of: {})", r.absent.join(", ")));
                     }
-                    for d in &r.follow_row {
-                        *cell.row.entry(d.at.clone()).or_default() += 1;
-                    }
                     if !quiet {
-                        println!("{name}: target {w}x{h}, rows of {row}, picture {}: {} words compared, {} wrong{} [{}]", c.result, r.words, r.wrong.len(),
-                            if r.follow_row.is_empty() { String::new() } else { format!(", {} follow the row length", r.follow_row.len()) },
+                        println!("{name}: target {w}x{h}, rows of {row}, picture {}: {} words compared, {} wrong [{}]", c.result, r.words, r.wrong.len(),
                             r.refused.as_deref().map_or("smelt".into(), |e| format!("candidate; smelt: {e}")));
                         show(&r.wrong, all);
-                        if !r.follow_row.is_empty() {
-                            println!("    built from the row length instead of the width these are right:");
-                            show(&r.follow_row, all);
-                        }
                         for m in &r.moved {
                             println!("    address: {m}");
                         }
@@ -159,11 +150,10 @@ fn run() -> Result<(), String> {
                     cell.missing.push(format!("{name} ({e})"));
                 }
                 Ok(r) => {
-                    cell.note(&name, passed, r.refused.as_deref(), format!("{w}x{h} rows of {row}"), &r.wrong);
+                    cell.note(&name, passed, None, format!("{w}x{h} rows of {row}"), &r.wrong);
                     if !quiet {
-                        println!("{name}: source {w}x{h}, rows of {row}, {} filter, picture {}: W-1 {} H-1 {} row-1 {}, {} wrong [{}]",
-                            match j.str("filter") { "" => "nearest", f => f }, c.result, r.fields[0], r.fields[1], r.fields[2], r.wrong.len(),
-                            r.refused.as_deref().map_or("smelt".into(), |e| format!("candidate = BGRA8's entry; smelt: {e}")));
+                        println!("{name}: source {w}x{h}, rows of {row}, {} filter, picture {}: W-1 {} H-1 {} row-1 {}, {} wrong",
+                            match j.str("filter") { "" => "nearest", f => f }, c.result, r.fields[0], r.fields[1], r.fields[2], r.wrong.len());
                         show(&r.wrong, all);
                         if let Some(m) = &r.address {
                             println!("    address: {m}");
@@ -217,9 +207,6 @@ impl Cell {
         }
         if self.wrong.len() > 12 {
             println!("    wrong: {} more places", self.wrong.len() - 12);
-        }
-        for (at, n) in &self.row {
-            println!("    follows the row length, not the width, in {n} of {}: {at}", self.jobs);
         }
         for r in &self.refused {
             println!("    smelt today: {r}");

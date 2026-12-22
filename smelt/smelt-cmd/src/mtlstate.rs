@@ -175,7 +175,7 @@ pub fn texture_from_metal(pixel_format: u32, swizzle: &str) -> Result<(crate::te
     let f = match pixel_format {
         1 => return Ok((Format::R8, swizzle.chars().map(|c| match c { 'a' => 'r', 'r' | 'g' | 'b' => '0', x => x }).collect())),
         10 => Format::R8, 30 => Format::Rg8, 55 => Format::R32f, 70 => Format::Rgba8, 80 => Format::Bgra8,
-        115 => Format::Rgba16f,
+        81 => Format::Bgra8Srgb, 115 => Format::Rgba16f,
         p => return Err(format!("Metal pixel format {p} not captured")),
     };
     Ok((f, swizzle.to_string()))

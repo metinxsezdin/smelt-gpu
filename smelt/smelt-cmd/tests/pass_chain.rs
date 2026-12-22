@@ -352,3 +352,16 @@ fn ios_pass_sizes_against_captures() {
     }
     eprintln!("ios_pass sizes: {n} captures word for word");
 }
+
+/// capshare1: iOS's 3 attachments with colour 0 in plain rows, CLEAR and LOAD, 780x1740 among the sizes, without forcing anything.
+#[test]
+fn pass_chain_capshare1() {
+    let Some(dir) = std::env::var_os("SMELT_SP").map(|s| PathBuf::from(s).join("capshare1/out")).filter(|d| d.is_dir()) else { return };
+    let mut clear = sh("B");
+    clear[0].load = LoadOp::Clear;
+    for (run, w, h, a) in [("p3_clr_64x64", 64, 64, &clear), ("p3_clr_100x36", 100, 36, &clear), ("p3_clr_780x1740", 780, 1740, &clear), ("p3_ld_780x1740", 780, 1740, &sh("B"))] {
+        let (right, total, wrong) = score_run(&dir, run, w, h, true, a, false).unwrap_or_else(|| panic!("{run} refused"));
+        println!("capshare1 {run}: {right} / {total}");
+        assert!(wrong.is_empty() && total > 170, "{run}: {wrong:?}");
+    }
+}
