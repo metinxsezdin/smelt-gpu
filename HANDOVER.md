@@ -477,7 +477,9 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 
 ### Who works on what (2026-12-22 21:05)
 
-- Bottleneck of the UI path: getting the vendor's compiles on a live GPU (`ui8`: 73 pipelines still asked for at the end, 5,080 of 6,682 passes waiting). Branch `grab-cache`: keep them on disk.
+- **`ui9`, 24 of 24 EQUAL: iOS's whole home screen in one pass (81 draws, 250 triangles, 90,371 colours, glass effects, mipmapped textures).** Grabs work for good now, 43 of 43: a grab reads only the scratch
+  draw's own kick and what the draw reaches (before, 64 MiB went to the oldest mappings first, and grabs stopped working as the process aged). 52 frames a second meanwhile. Of 24,000 passes the hook
+  handed over, 2,383 were refused: format 542 1,978, (80,105,80) 240, 204 155. The hook still hands over only part of iOS's passes. Branch `grab-cache` goes on: compiles kept on disk.
 - Textures of several levels work (`mips1`, 2 of 2 EQUAL; layout measured by `capui1`, `pvr/UICAP-NOTES.md` 6-11): iDroid's hook copies all levels (patch in iDroid's `gpu/patches/reims-vgpu`, local).
   Branch `ui-mips` goes on with passes that draw into a level. Shared Android buffers cannot hold levels.
 - iOS's textures in shared memory (`SMELT_SHARED_IMAGES=1`) look right and cost no frame rate (`shimg1`).
