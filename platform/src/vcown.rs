@@ -40,6 +40,7 @@
 //! Vendor bytes: read at run time only, never in git.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use smelt_cmd::snap::{Buf, Snapshot};
 
@@ -756,24 +757,59 @@ pub struct Placed {
     pub clear_values: u64,
     pub second_word: u64,
     /// Every word written, with its reason (mkvcown words.txt).
-    pub log: Vec<String>,
+    pub log: Vec<Op>,
     /// Vendor texture image-state VA (if reached).
     pub tex_state_va: Option<u64>,
     /// Texture image-state VAs for all placed draws (draw 0 matches `tex_state_va`).
     pub tex_state_vas: Vec<Option<u64>>,
 }
 
+/// One line of [`Placed::log`], made into text only where it is printed: a placed draw writes thousands of words.
+#[derive(Clone)]
+pub enum Op {
+    /// A word that changed: where, from, to, and why.
+    Word(u64, u32, u32, Arc<str>),
+    Note(String),
+}
+
+impl std::fmt::Display for Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Op::Word(a, old, x, why) => write!(f, "{a:x} {old:08x} -> {x:08x} {why}"),
+            Op::Note(s) => f.write_str(s),
+        }
+    }
+}
+impl std::fmt::Debug for Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.to_string())
+    }
+}
+impl Op {
+    pub fn contains(&self, s: &str) -> bool {
+        self.to_string().contains(s)
+    }
+}
+
 struct Put<'a> {
     s: &'a mut Snapshot,
-    log: &'a mut Vec<String>,
+    log: &'a mut Vec<Op>,
 }
 
 impl Put<'_> {
     fn put(&mut self, a: u64, x: u32, why: &str) -> Result<(), String> {
+        self.put_all(a, &[x], why)
+    }
+    /// `words` from `a` on.
+    fn put_all(&mut self, a: u64, words: &[u32], why: &str) -> Result<(), String> {
+        let why: Arc<str> = why.into();
+        words.iter().enumerate().try_for_each(|(k, &x)| self.word(a + 4 * k as u64, x, &why))
+    }
+    fn word(&mut self, a: u64, x: u32, why: &Arc<str>) -> Result<(), String> {
         let (i, at) = self.s.find(a, 1).ok_or_else(|| format!("place: {why}: {a:#x} not in a base buffer"))?;
         let old = std::mem::replace(&mut self.s.bufs[i].words[at], x);
         if old != x {
-            self.log.push(format!("{a:x} {old:08x} -> {x:08x} {why}"));
+            self.log.push(Op::Word(a, old, x, why.clone()));
         }
         Ok(())
     }
@@ -872,7 +908,7 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     let (f, moves) = relocate(base, f)?;
     let f = &f;
     for (a, to, n) in moves {
-        log.push(format!("{a:x}..{:x} moved to {to:x} (the pass's programs are there)", a + n));
+        log.push(Op::Note(format!("{a:x}..{:x} moved to {to:x} (the pass's programs are there)", a + n)));
     }
     let base_stb = GEN + ((rd(base, STREAM + 4 * 18, 1)?[0] as u64) << 2);
     // Bit 25 is the draw's blend bit (`ios_pass`), the draw's own.
@@ -906,7 +942,7 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
         if over {
             return Err(format!("place: draw page {:#x} is mapped only in part by the base", pg.va));
         }
-        log.push(format!("{:x} page from the vendor (draw range outside the base's buffers)", pg.va));
+        log.push(Op::Note(format!("{:x} page from the vendor (draw range outside the base's buffers)", pg.va)));
         s.bufs.push(pg.clone());
     }
     s.bufs.sort_by_key(|b| b.va);
@@ -917,9 +953,7 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
             if pds_low(r.start) && rd(base, r.start & !3, words.len())?.iter().zip(words).any(|(&b, &x)| b != 0 && b != x) {
                 return Err(format!("place: draw range {:#x}..{:#x} ({}) lies over other words of the base", r.start, r.end, r.why));
             }
-            for (k, &x) in words.iter().enumerate() {
-                p.put((r.start & !3) + 4 * k as u64, x, &format!("vendor draw: {}", r.why))?;
-            }
+            p.put_all(r.start & !3, words, &format!("vendor draw: {}", r.why))?;
         }
         // 2. PDS data page: vertex/fragment data below the shared data, shared data moved to SHARED_TO.
         // When `sh >= 0x200` (live iOS), the draw's PDS data goes to its own VAs: no move, no VDM w4 rewrite.
@@ -927,9 +961,7 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
             if hits((r.start, r.end), PASS_DATA) {
                 return Err(format!("place: draw PDS data {:#x}..{:#x} ({}) overlaps the pass's PDS data", r.start, r.end, r.why));
             }
-            for (k, &x) in words.iter().enumerate() {
-                p.put(r.start + 4 * k as u64, x, &format!("vendor PDS data: {}", r.why))?;
-            }
+            p.put_all(r.start, words, &format!("vendor PDS data: {}", r.why))?;
         }
         let (sh, n) = f.shared;
         if sh < 0x200 {
@@ -949,9 +981,7 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
             }
         }
         // 3. VDM stream, w4 = the moved shared data (only when moved).
-        for (k, &x) in f.vdm.iter().enumerate() {
-            p.put(STREAM + 4 * k as u64, x, "vendor VDM stream")?;
-        }
+        p.put_all(STREAM, &f.vdm, "vendor VDM stream")?;
         if sh < 0x200 {
             p.put(STREAM + 16, ((PDS_PAGE - PDS) + SHARED_TO) as u32, "VDM w4 shared PDS data offset (moved)")?;
         }
@@ -974,7 +1004,7 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
             if b.words[c / 4..].iter().any(|&x| x != 0) || c == 0 {
                 return Err(format!("place: vendor buffer {:#x} cut at +{c:#x} is not zero there", b.va));
             }
-            log.push(format!("{:x} record cut 0x{:x} -> 0x{c:x} (rest zero)", b.va, len(&b)));
+            log.push(Op::Note(format!("{:x} record cut 0x{:x} -> 0x{c:x} (rest zero)", b.va, len(&b))));
             b.words.truncate(c / 4);
         }
         add.push(b);
@@ -982,12 +1012,12 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     s.bufs.retain(|o| {
         let keep = !add.iter().any(|b| o.va < b.va + 4 * b.words.len() as u64 && b.va < o.va + 4 * o.words.len() as u64);
         if !keep {
-            log.push(format!("{:x} base record dropped (under a vendor buffer)", o.va));
+            log.push(Op::Note(format!("{:x} base record dropped (under a vendor buffer)", o.va)));
         }
         keep
     });
     for b in add {
-        log.push(format!("{:x} record from the vendor (0x{:x} bytes)", b.va, 4 * b.words.len()));
+        log.push(Op::Note(format!("{:x} record from the vendor (0x{:x} bytes)", b.va, 4 * b.words.len())));
         s.bufs.push(b);
     }
     s.bufs.sort_by_key(|b| b.va);
@@ -1000,7 +1030,7 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     for &z in &f.zeros {
         for va in (z..z + ZERO_BYTES).step_by(0x1000) {
             if !s.bufs.iter().any(|b| b.va < va + 0x1000 && va < b.va + 4 * b.words.len() as u64) {
-                log.push(format!("{va:x} zero page (the scratch draw's buffer)"));
+                log.push(Op::Note(format!("{va:x} zero page (the scratch draw's buffer)")));
                 s.bufs.push(Buf { va, flags: ZERO_FLAGS, words: vec![0; 0x400] });
             }
         }
@@ -1012,7 +1042,7 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     if f.bufs.iter().any(|b| b.va == GEN | f.out_word as u64) {
         p.put(VCOMP_OUT_WORD, f.out_word, "vendor vertex-output buffer word")?;
     } else {
-        p.log.push(format!("{VCOMP_OUT_WORD:x} kept (vendor word {:#x} names no buffer we have)", f.out_word));
+        p.log.push(Op::Note(format!("{VCOMP_OUT_WORD:x} kept (vendor word {:#x} names no buffer we have)", f.out_word)));
     }
     // 5. background DOUT D sources (base 3D +0x1c8/+0x1e0 data) -> the vendor's slots; their words come along.
     let mut srcs = [0u64; 2];
@@ -1110,7 +1140,7 @@ pub fn place_many(base: &Snapshot, base_ispa: u64, bg_data: u64, fs: &[&VendorFo
             if over {
                 return Err(format!("place_many: draw {k} page {:#x} is mapped only in part", pg.va));
             }
-            placed.log.push(format!("{:x} page from vendor draw {k}", pg.va));
+            placed.log.push(Op::Note(format!("{:x} page from vendor draw {k}", pg.va)));
             placed.snap.bufs.push(pg.clone());
             added_page = true;
         }
@@ -1136,9 +1166,7 @@ pub fn place_many(base: &Snapshot, base_ispa: u64, bg_data: u64, fs: &[&VendorFo
                 ));
             }
             let mut p = Put { s: &mut placed.snap, log: &mut placed.log };
-            for (j, &x) in words.iter().enumerate() {
-                p.put(a + 4 * j as u64, x, &format!("vendor draw {k}: {}", r.why))?;
-            }
+            p.put_all(a, words, &format!("vendor draw {k}: {}", r.why))?;
             written.push((a, end));
         }
 
@@ -1148,9 +1176,7 @@ pub fn place_many(base: &Snapshot, base_ispa: u64, bg_data: u64, fs: &[&VendorFo
         }
         {
             let mut p = Put { s: &mut placed.snap, log: &mut placed.log };
-            for (j, &x) in f.vdm[0..32].iter().enumerate() {
-                p.put(STREAM + 4 * (32 * k + j) as u64, x, &format!("vendor draw {k} VDM stream"))?;
-            }
+            p.put_all(STREAM + 4 * (32 * k) as u64, &f.vdm[0..32], &format!("vendor draw {k} VDM stream"))?;
         }
 
         placed.ispa_vas.push(f.state_block + 8);

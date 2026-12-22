@@ -205,6 +205,22 @@ mod gpu {
     /// Guest texture import VA (well above `RELOCATED_TARGET_VA` 0x80_0200_0000 + 5.4 MB).
     pub const GUEST_TEX_VA: u64 = 0x80_0400_0000;
 
+    /// pm4's own target state, which `ReplayKicker::patch` looks for in every buffer and writes the target's over.
+    const TARGET_STATE_PAT: [u32; 4] = [0xf806_221c, 0x0000_7c00, 0x0036_f000, 0x4007_c080];
+
+    /// `snap` with `changes` written in; None where it has them already.
+    fn with_changes(snap: &Snapshot, changes: &[(u64, Vec<u32>)]) -> Result<Option<Snapshot>, String> {
+        let at = |va: u64, n| snap.find(va, n).ok_or_else(|| format!("screen: {n} words at {va:#x} not in the job"));
+        let mut out: Option<Snapshot> = None;
+        for (va, w) in changes {
+            let (i, k) = at(*va, w.len())?;
+            if snap.bufs[i].words[k..k + w.len()] != **w {
+                out.get_or_insert_with(|| snap.clone()).bufs[i].words[k..k + w.len()].copy_from_slice(w);
+            }
+        }
+        Ok(out)
+    }
+
     /// Submits an assembled snapshot. `picture` gives c0 (BGRA8 rows) after the fence.
     pub trait Kicker: Send {
         fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step>;
@@ -240,6 +256,31 @@ mod gpu {
         view: (u32, u32),
         /// The next kick's target is this dma-buf, not the executor's region.
         screen: Option<i32>,
+        /// The job the executor's session holds, after a screen frame that went well.
+        loaded: Option<Loaded>,
+        /// Screen frames made from the one before.
+        pub reused: u64,
+    }
+
+    /// The last screen frame's job as submitted.
+    struct Loaded {
+        /// What it was made from (`screen::Job::snap`, by identity) and the kicker's Desc then (format, row length, address).
+        base: Arc<Snapshot>,
+        asked: Desc,
+        /// Where its changes lay: another frame's must cover the same words.
+        at: Vec<(u64, usize)>,
+        /// The patched job's Desc, and its parts without the buffers.
+        desc: Desc,
+        parts: Snapshot,
+    }
+
+    /// Whether `patch` gives the same words before and after `changes`: it reads and writes the 0x80, 0xe0 and 0xeb addresses,
+    /// and in the 0xf0 heap (the image entries) only what matches [`TARGET_STATE_PAT`], so an entry that neither holds it nor can
+    /// be the start or end of it takes no part.
+    pub(crate) fn apart_from_patch(changes: &[(u64, Vec<u32>)]) -> bool {
+        let p = TARGET_STATE_PAT;
+        let part = |w: &[u32]| w.len() < 4 || w.windows(4).any(|x| *x == p) || (1..4).any(|k| w[..k] == p[4 - k..] || w[w.len() - k..] == p[..k]);
+        !changes.is_empty() && changes.iter().all(|(va, w)| va >> 32 == 0xf0 && !part(w))
     }
 
     impl ReplayKicker {
@@ -253,7 +294,7 @@ mod gpu {
                 return Err(format!("Desc target {:#x} (linear {}): expected {:#x} linear", desc.layout.image, desc.target.linear(), expected_va));
             }
             let view = (desc.target.width, desc.target.height);
-            Ok(ReplayKicker { exec, desc, replay, raw_pm4: None, view, screen: None })
+            Ok(ReplayKicker { exec, desc, replay, raw_pm4: None, view, screen: None, loaded: None, reused: 0 })
         }
 
         /// The next kicks draw into the linear dma-buf `fd`, `stride` pixels a row. The target is as wide as the row, the
@@ -324,80 +365,11 @@ mod gpu {
         }
     }
 
-    impl Kicker for ReplayKicker {
-        /// The two 8-bit orders: the target's image state and 3D +0xf8 are built for it (`build::target_state`, `build::d3`).
-        fn set_format(&mut self, mtl: u64) -> Result<(), Step> {
-            self.desc.target.format = match mtl {
-                70 => smelt_cmd::desc::Format::Rgba8,
-                80 => smelt_cmd::desc::Format::Bgra8,
-                f => return Err(Step::Refuse(format!("kick target: MTLPixelFormat {f} (RGBA8 70 and BGRA8 80 only)"))),
-            };
-            Ok(())
-        }
-        fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
-            let kick_start = Instant::now();
-            if let Some(mut pm4_snap) = self.raw_pm4.take() {
-                let is_780 = std::env::var("SMELT_KICK_PM4_780").map(|v| v == "1").unwrap_or(false);
-                let (w, h) = if is_780 { (780u32, 1740u32) } else { (32u32, 32u32) };
-                let mut d32 = smelt_cmd::desc::Desc::new(smelt_cmd::desc::Target {
-                    width: w,
-                    height: h,
-                    tiling: smelt_cmd::desc::Tiling::Linear,
-                    format: smelt_cmd::desc::Format::Bgra8,
-                });
-                let do_reloc = is_780 || std::env::var("SMELT_KICK_PM4_32_RELOC").map(|v| v == "1").unwrap_or(false);
-                if do_reloc {
-                    d32.layout.image = RELOCATED_TARGET_VA;
-                    if is_780 {
-                        let base_hi = ((d32.layout.image + d32.layout.image_size + 0x00ff_ffff) & !0x00ff_ffff).max(0x80_0300_0000);
-                        d32.layout.vertex = base_hi;
-                        d32.layout.readback = base_hi + 0x1000;
-                    }
-                    if let Some((i, at)) = pm4_snap.find(smelt_cmd::fixed::U_EOR, 2) {
-                        let [e0, e1] = smelt_cmd::size::usc_addr_words(d32.layout.image);
-                        pm4_snap.bufs[i].words[at] = e0;
-                        pm4_snap.bufs[i].words[at + 1] = e1;
-                    }
-                    let ts = smelt_cmd::build::target_state(&d32);
-                    let pat = [0xf806_221cu32, 0x0000_7c00, 0x0036_f000, 0x4007_c080];
-                    for b in &mut pm4_snap.bufs {
-                        for idx in 0..b.words.len().saturating_sub(3) {
-                            if b.words[idx..idx + 4] == pat {
-                                let n = (b.words.len() - idx).min(ts.words.len()).min(8);
-                                b.words[idx..idx + n].copy_from_slice(&ts.words[..n]);
-                            }
-                        }
-                    }
-                }
-                let replay32 = Replay {
-                    ta: pm4_snap.parts.get("TA").cloned().unwrap_or_default(),
-                    ..Replay::default()
-                };
-                unsafe extern "C" {
-                    fn fork() -> i32;
-                    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
-                    fn _exit(status: i32) -> !;
-                }
-                let pid = unsafe { fork() };
-                if pid == 0 {
-                    let r32 = self.exec.run_replay(&d32, &pm4_snap, &replay32, &[]);
-                    let nbytes = (w as usize) * (h as usize) * 4;
-                    let px32 = self.exec.target_bytes(nbytes).unwrap_or_default();
-                    let nz32 = px32.iter().filter(|&&b| b != 0).count();
-                    klog!("smelt-hybrid: pm4-{}x{}-fork: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", w, h, &px32[..px32.len().min(8)]);
-                    unsafe { _exit(0) };
-                } else if pid > 0 {
-                    let mut st = 0i32;
-                    unsafe { waitpid(pid, &mut st, 0) };
-                }
-                return Err(Step::Refuse("pm4-32x32 baseline done".into()));
-            }
-            // Each submit starts from the pattern, so `picture` sees this one's pixels only.
-            if self.screen.is_none() {
-                self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
-            }
+    impl ReplayKicker {
+        /// The job `snap` is submitted as (None: as it is) and its Desc: a function of `snap`, the kicker's Desc and view, and the
+        /// process's `SMELT_KICK_*` settings.
+        fn patch(&self, snap: &Snapshot) -> (Desc, Option<Snapshot>) {
             let view = self.view;
-            let patched;
             let mut desc = self.desc.clone();
             // pm4's per-render state record is at 0x80_0002_0e00 (TA +0x18/+0x1c), whereas Desc::new defaults to
             // 0x80_0002_0d80 (all zeros in pm4). Copy the base TA's state_record VA so build::ta points at it.
@@ -419,7 +391,7 @@ mod gpu {
             let needs_patch = desc.layout.image != PM4_TARGET_VA
                 || desc.target.width != 32
                 || desc.target.height != 32;
-            let snap_ref = if needs_patch {
+            let patched = needs_patch.then(|| {
                 // Relocate hidden(d) vertex and readback above RELOCATED_TARGET_VA + image_size so they never
                 // overlap vendor draw-state buffers (e.g. 0x80_0137_8000) in snap.bufs; keep ta_buf/ta_ctrl/extra.
                 let base_hi = ((desc.layout.image + desc.layout.image_size + 0x00ff_ffff) & !0x00ff_ffff).max(0x80_0300_0000);
@@ -439,7 +411,7 @@ mod gpu {
                     }
                     if !skip_ts {
                         let ts = smelt_cmd::build::target_state(&desc);
-                        let pat = [0xf806_221cu32, 0x0000_7c00, 0x0036_f000, 0x4007_c080];
+                        let pat = TARGET_STATE_PAT;
                         let mut patched_ts = 0usize;
                         for b in &mut s.bufs {
                             for idx in 0..b.words.len().saturating_sub(3) {
@@ -523,11 +495,77 @@ mod gpu {
                         }
                     }
                 }
-                patched = s;
-                &patched
-            } else {
-                snap
-            };
+                s
+            });
+            (desc, patched)
+        }
+
+        /// The whole way: patches `snap` and submits it. Also gives the patched job's Desc and parts.
+        fn kick_full(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<(Kicked, Desc, Snapshot), Step> {
+            let kick_start = Instant::now();
+            self.loaded = None;
+            if let Some(mut pm4_snap) = self.raw_pm4.take() {
+                let is_780 = std::env::var("SMELT_KICK_PM4_780").map(|v| v == "1").unwrap_or(false);
+                let (w, h) = if is_780 { (780u32, 1740u32) } else { (32u32, 32u32) };
+                let mut d32 = smelt_cmd::desc::Desc::new(smelt_cmd::desc::Target {
+                    width: w,
+                    height: h,
+                    tiling: smelt_cmd::desc::Tiling::Linear,
+                    format: smelt_cmd::desc::Format::Bgra8,
+                });
+                let do_reloc = is_780 || std::env::var("SMELT_KICK_PM4_32_RELOC").map(|v| v == "1").unwrap_or(false);
+                if do_reloc {
+                    d32.layout.image = RELOCATED_TARGET_VA;
+                    if is_780 {
+                        let base_hi = ((d32.layout.image + d32.layout.image_size + 0x00ff_ffff) & !0x00ff_ffff).max(0x80_0300_0000);
+                        d32.layout.vertex = base_hi;
+                        d32.layout.readback = base_hi + 0x1000;
+                    }
+                    if let Some((i, at)) = pm4_snap.find(smelt_cmd::fixed::U_EOR, 2) {
+                        let [e0, e1] = smelt_cmd::size::usc_addr_words(d32.layout.image);
+                        pm4_snap.bufs[i].words[at] = e0;
+                        pm4_snap.bufs[i].words[at + 1] = e1;
+                    }
+                    let ts = smelt_cmd::build::target_state(&d32);
+                    let pat = TARGET_STATE_PAT;
+                    for b in &mut pm4_snap.bufs {
+                        for idx in 0..b.words.len().saturating_sub(3) {
+                            if b.words[idx..idx + 4] == pat {
+                                let n = (b.words.len() - idx).min(ts.words.len()).min(8);
+                                b.words[idx..idx + n].copy_from_slice(&ts.words[..n]);
+                            }
+                        }
+                    }
+                }
+                let replay32 = Replay {
+                    ta: pm4_snap.parts.get("TA").cloned().unwrap_or_default(),
+                    ..Replay::default()
+                };
+                unsafe extern "C" {
+                    fn fork() -> i32;
+                    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+                    fn _exit(status: i32) -> !;
+                }
+                let pid = unsafe { fork() };
+                if pid == 0 {
+                    let r32 = self.exec.run_replay(&d32, &pm4_snap, &replay32, &[]);
+                    let nbytes = (w as usize) * (h as usize) * 4;
+                    let px32 = self.exec.target_bytes(nbytes).unwrap_or_default();
+                    let nz32 = px32.iter().filter(|&&b| b != 0).count();
+                    klog!("smelt-hybrid: pm4-{}x{}-fork: res={r32:?} nonzero_bytes={nz32} first8={:02x?}", w, h, &px32[..px32.len().min(8)]);
+                    unsafe { _exit(0) };
+                } else if pid > 0 {
+                    let mut st = 0i32;
+                    unsafe { waitpid(pid, &mut st, 0) };
+                }
+                return Err(Step::Refuse("pm4-32x32 baseline done".into()));
+            }
+            // Each submit starts from the pattern, so `picture` sees this one's pixels only.
+            if self.screen.is_none() {
+                self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
+            }
+            let (desc, patched) = self.patch(snap);
+            let snap_ref = patched.as_ref().unwrap_or(snap);
             // SMELT_KICK_DUMP=dir: the job as submitted, in pm4's file format, to compare off the phone.
             if let Some(dir) = std::env::var_os("SMELT_KICK_DUMP").filter(|d| !d.is_empty()) {
                 static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -558,6 +596,54 @@ mod gpu {
             };
             let kicked = Instant::now();
             klog!("smelt-hybrid: times: patch {} us, run_replay {} us", (before - kick_start).as_micros(), (kicked - before).as_micros());
+            let parts = Snapshot { parts: snap_ref.parts.clone(), bufs: Vec::new() };
+            self.answer(r, kick_start, kicked).map(|k| (k, desc, parts))
+        }
+
+        /// One frame into the buffer [`ReplayKicker::set_screen`] named. A frame that shares its `snap` with the one before it, for
+        /// the same target, is that job with this one's changes written in.
+        pub fn kick_screen(&mut self, job: &crate::screen::Job) -> Result<Kicked, Step> {
+            let start = Instant::now();
+            let reuse = crate::screen::reuse() && apart_from_patch(&job.changes);
+            let loaded = self.loaded.take().filter(|l| reuse && Arc::ptr_eq(&l.base, &job.snap) && l.asked == self.desc
+                && l.at.iter().copied().eq(job.changes.iter().map(|c| (c.0, c.1.len()))));
+            let (k, l) = match loaded {
+                Some(l) => {
+                    let before = Instant::now();
+                    let r = match self.screen {
+                        Some(fd) => self.exec.run_screen_with_changes(&l.desc, &l.parts, &job.changes, &job.textures, fd).transpose(),
+                        None => None,
+                    };
+                    match r {
+                        Some(r) => {
+                            let kicked = Instant::now();
+                            self.reused += 1;
+                            klog!("smelt-hybrid: times: patch {} us, run_replay {} us (job kept)", (before - start).as_micros(), (kicked - before).as_micros());
+                            (self.answer(r, start, kicked)?, Some(l))
+                        }
+                        None => self.kick_first(job, reuse)?,
+                    }
+                }
+                None => self.kick_first(job, reuse)?,
+            };
+            if matches!(k.fence.wait(Duration::ZERO), FenceWait::Signalled) {
+                self.loaded = l;
+            }
+            Ok(k)
+        }
+
+        /// A frame's whole job, and what the next can start from.
+        fn kick_first(&mut self, job: &crate::screen::Job, reuse: bool) -> Result<(Kicked, Option<Loaded>), Step> {
+            let changed = with_changes(&job.snap, &job.changes).map_err(Step::Refuse)?;
+            let (k, desc, parts) = self.kick_full(changed.as_ref().unwrap_or(&job.snap), &job.textures)?;
+            // `patch` also writes at the state record's address, which the job's own words give.
+            let l = (reuse && desc.layout.state_record >> 32 != 0xf0).then(|| Loaded { base: job.snap.clone(), asked: self.desc.clone(),
+                at: job.changes.iter().map(|c| (c.0, c.1.len())).collect(), desc, parts });
+            Ok((k, l))
+        }
+
+        /// A submit's result as the kick's answer.
+        fn answer(&self, r: Result<crate::pvrexec::Timing, ExecError>, kick_start: Instant, kicked: Instant) -> Result<Kicked, Step> {
             let target_va = self.desc.layout.image;
             let size = (self.desc.target.width, self.desc.target.height);
             let (fence, kick_start) = match r {
@@ -586,6 +672,21 @@ mod gpu {
                 Err(e) => return Err(Step::Fault(format!("kick: {e:?}"))),
             };
             Ok(Kicked { fence: Box::new(Decided(fence)), kick_start, kicked })
+        }
+    }
+
+    impl Kicker for ReplayKicker {
+        /// The two 8-bit orders: the target's image state and 3D +0xf8 are built for it (`build::target_state`, `build::d3`).
+        fn set_format(&mut self, mtl: u64) -> Result<(), Step> {
+            self.desc.target.format = match mtl {
+                70 => smelt_cmd::desc::Format::Rgba8,
+                80 => smelt_cmd::desc::Format::Bgra8,
+                f => return Err(Step::Refuse(format!("kick target: MTLPixelFormat {f} (RGBA8 70 and BGRA8 80 only)"))),
+            };
+            Ok(())
+        }
+        fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
+            self.kick_full(snap, textures).map(|(k, _, _)| k)
         }
         fn picture(&mut self, w: u32, h: u32) -> Result<Pixels, Step> {
             let row = 4 * w as usize;
@@ -731,6 +832,21 @@ mod gpu {
         if p.is_empty() { vec!["full".into()] } else { p }
     }
 
+    /// An image entry's words (`smelt_cmd::texstate::guest_linear_image`).
+    const ENTRY_WORDS: usize = 8;
+
+    /// The display pass's job as it was queued for the screen: the next frame is the same but for its texture's image entry.
+    pub struct Ready {
+        snap: Arc<Snapshot>,
+        /// The image entry's address, and its words in `snap`.
+        entry: (u64, Vec<u32>),
+        format: u64,
+    }
+
+    /// Binds the draws' guest textures: `guest_tex::bind_draw_textures`, or a test's.
+    type Bind = fn(&mut Snapshot, &[crate::pvrexec::IosDrawPlan], &[Option<u64>]) -> Vec<(u64, Arc<crate::pvrexec::HostRegion>)>;
+    type Queue = Box<dyn FnMut(crate::screen::Job) -> Step + Send>;
+
     /// The GPU side of hybrid's iOS path: a base and a kicker.
     pub struct IosExec<K: Kicker> {
         pub base: IosBase,
@@ -744,11 +860,17 @@ mod gpu {
         placed: Option<(crate::vcown::Placed, bool)>,
         /// Shadow-mode single-shot opt-in: allow kicking a placed vendor draw with the vendor scratch data.
         pub allow_vendor_data: bool,
+        pub(crate) bind: Bind,
+        /// Screen mode: where the prepared jobs go instead of the kicker.
+        pub(crate) queue: Option<Queue>,
+        /// The job just queued, until hybrid takes it.
+        ready: Option<Ready>,
     }
 
     impl<K: Kicker> IosExec<K> {
         pub fn new(base: IosBase, kicker: K) -> Self {
-            IosExec { base, kicker, ran: false, shot: 0, began: Instant::now(), placed: None, allow_vendor_data: false }
+            IosExec { base, kicker, ran: false, shot: 0, began: Instant::now(), placed: None, allow_vendor_data: false,
+                bind: crate::guest_tex::bind_draw_textures, queue: crate::screen::wanted().then(|| Box::new(crate::screen::queue) as Queue), ready: None }
         }
     }
 
@@ -796,6 +918,7 @@ mod gpu {
         }
         fn kick(&mut self, job: &IosJob, blocks: &[IosBlock]) -> Result<Kicked, Step> {
             self.ran = false;
+            self.ready = None;
             let variant = kick_plan().get(self.shot).cloned().unwrap_or_else(|| "full".into());
             let skip_blocks = variant == "skip" || std::env::var("SMELT_KICK_SKIP_BLOCKS").map(|v| v == "1").unwrap_or(false);
             let (mut snap, tex_state_vas) = match &self.placed {
@@ -818,7 +941,7 @@ mod gpu {
                     (self.base.assemble(blocks).map_err(Step::Refuse)?.0, &[][..])
                 }
             };
-            let textures = crate::guest_tex::bind_draw_textures(&mut snap, &job.draws, tex_state_vas);
+            let textures = (self.bind)(&mut snap, &job.draws, tex_state_vas);
             // A draw that samples must have the guest's texture: the scratch one's memory is not mapped in our job.
             // SMELT_KICK_COLOUR=n: submit only when at least n per mille of the guest's texture is coloured.
             if let Some(min) = std::env::var("SMELT_KICK_COLOUR").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -931,9 +1054,19 @@ mod gpu {
                 }
             }
             let use_base = variant == "base" || std::env::var("SMELT_KICK_USE_BASE_SNAP").map(|v| v == "1").unwrap_or(false);
-            if crate::screen::wanted() {
+            if let Some(queue) = &mut self.queue {
                 klog!("smelt-hybrid: times: prepared {} us after layout began", self.began.elapsed().as_micros());
-                return Err(crate::screen::queue(crate::screen::Job { snap, textures, format: job.target.format }));
+                let snap = Arc::new(snap);
+                let mut changes = Vec::new();
+                if let ([Some(va)], [_], [d]) = (tex_state_vas, &textures[..], &job.draws[..])
+                    && !d.fragment_textures.is_empty()
+                    && crate::screen::reuse()
+                    && let Ok(words) = word(&snap, *va, ENTRY_WORDS)
+                {
+                    changes.push((*va, words.clone()));
+                    self.ready = Some(Ready { snap: snap.clone(), entry: (*va, words), format: job.target.format });
+                }
+                return Err(queue(crate::screen::Job { snap, changes, textures, format: job.target.format }));
             }
             self.kicker.set_format(job.target.format)?;
             let k = if use_base {
@@ -946,6 +1079,30 @@ mod gpu {
             self.shot += 1;
             self.ran = true;
             Ok(k)
+        }
+        fn keeps(&self) -> bool {
+            self.queue.is_some() && crate::screen::reuse()
+        }
+        fn ready(&mut self) -> Option<Ready> {
+            self.ready.take()
+        }
+        fn again(&mut self, r: &Ready, draw: crate::pvrexec::IosDrawPlan) -> Step {
+            let began = Instant::now();
+            if self.kicker.hung() {
+                return Step::Fault("GPU side hung earlier".into());
+            }
+            // The entry alone, for `bind` to write as it does in a whole job.
+            let (va, words) = &r.entry;
+            let mut entry = Snapshot { parts: Default::default(), bufs: vec![smelt_cmd::snap::Buf { va: *va, flags: 0, words: words.clone() }] };
+            let textures = (self.bind)(&mut entry, std::slice::from_ref(&draw), &[Some(*va)]);
+            let (Some(b), false) = (entry.bufs.pop(), textures.is_empty()) else {
+                return Step::Refuse("0 of 1 sampling draws have the guest's texture bound".into());
+            };
+            klog!("smelt-hybrid: times: prepared {} us after layout began (job kept)", began.elapsed().as_micros());
+            match &mut self.queue {
+                Some(queue) => queue(crate::screen::Job { snap: r.snap.clone(), changes: vec![(*va, b.words)], textures, format: r.format }),
+                None => Step::Refuse("not in screen mode".into()),
+            }
         }
         fn pixels(&mut self, job: &IosJob) -> Result<Pixels, Step> {
             if !self.ran {
@@ -1233,6 +1390,18 @@ mod tests {
         assert_eq!(fl(0x80_0f00_0000 + 16 * 5, 4), [12.0, 13.0, 14.0, 15.0]); // the last index, 3
         assert_eq!(fl(0x80_0f00_0800 + 8 * 3, 2), [4.0, 5.0]); // the fourth, 2
         assert!(crate::guest_tex::bind_present_vertices(&mut s, &[d]).unwrap_err().contains("not the scratch draw's"));
+    }
+
+    /// An entry that is, or could be part of, the words `patch` looks for is never written in after it.
+    #[test]
+    fn an_entry_like_the_target_state_goes_the_whole_way() {
+        let p = [0xf806_221cu32, 0x0000_7c00, 0x0036_f000, 0x4007_c080];
+        let ok = |va, w: &[u32]| super::gpu::apart_from_patch(&[(va, w.to_vec())]);
+        const E: u64 = 0xf0_4020_fbc0;
+        assert!(ok(E, &[p[0], 1, 2, 3, 4, 0, 0, 0]), "a texture 32 n wide begins as pm4's target does");
+        assert!(!ok(E, &[p[0], p[1], p[2], p[3], 0x100, 0, 0, 0]) && !ok(E, &[0, 0, p[0], p[1], p[2], p[3], 0, 0]));
+        assert!(!ok(E, &[p[3], 0, 0, 0, 0, 0, 0, 0]) && !ok(E, &[p[2], p[3], 0, 0, 0, 0, 0, 0]) && !ok(E, &[0, 0, 0, 0, 0, 0, 0, p[0]]));
+        assert!(!ok(0x80_0039_7000, &[0; 8]) && !super::gpu::apart_from_patch(&[]));
     }
 
     #[test]

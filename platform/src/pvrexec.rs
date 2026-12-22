@@ -498,6 +498,43 @@ mod draw {
                     }
                 }
             }
+
+            /// [`Session::frame`] for the very job of the frame before it but for `changes` (address, words): no compare of the
+            /// buffers. `parts` is that job's snapshot without its buffers. None, with nothing done: a change lies in no buffer of
+            /// the session.
+            ///
+            /// # Safety
+            /// As [`Session::frame`].
+            pub unsafe fn frame_with_changes(&mut self, d: &Desc, parts: &Snapshot, changes: &[(u64, Vec<u32>)], textures: &[(u64, *mut u8, u64)],
+                screen: i32, wait_ms: i32, hang_us: u64, total_us: u64) -> std::result::Result<Option<Timing>, JobError> {
+                let place = |kept: &[Kept], va: u64, n: usize| kept.iter()
+                    .position(|k| va >= k.va && va % 4 == 0 && va + 4 * n as u64 <= k.va + 4 * k.words.len() as u64)
+                    .map(|i| (i, ((va - kept[i].va) / 4) as usize));
+                if !parts.bufs.is_empty() || changes.iter().any(|(va, w)| place(&self.kept, *va, w.len()).is_none()) {
+                    return Ok(None);
+                }
+                for (va, words) in changes {
+                    let Some((i, at)) = place(&self.kept, *va, words.len()) else { return Ok(None) };
+                    let k = &mut self.kept[i];
+                    if k.words[at..at + words.len()] == **words {
+                        continue;
+                    }
+                    k.words[at..at + words.len()].copy_from_slice(words);
+                    match k.buf {
+                        Some(g) => words.iter().enumerate().for_each(|(j, &x)| { g.write(at + j, x); }),
+                        None => self.heap.as_ref().ok_or_else(|| input("session: no texture-state heap"))?.write(k.va, &k.words)?,
+                    }
+                }
+                // What the GPU writes is written whole, as `frame` does.
+                for k in self.kept.iter().filter(|k| k.gpu_writes) {
+                    if let Some(g) = k.buf {
+                        k.words.iter().enumerate().for_each(|(i, &x)| { g.write(i, x); });
+                    }
+                }
+                // With no buffers in `parts`, `frame` has none to compare: the rest of it is the same.
+                // SAFETY: the caller's contract.
+                unsafe { self.frame(d, parts, textures, screen, wait_ms, hang_us, total_us) }.map(Some)
+            }
         }
 
         #[cfg(test)]
@@ -1120,6 +1157,28 @@ impl PvrExecutor {
                 Err(ExecError::Kmd(e.to_string()))
             }
         }
+    }
+
+    /// [`PvrExecutor::run_screen`] for the very job of the call before it, which must have been `Ok`, but for `changes` (address,
+    /// words; `draw::job::Session::frame_with_changes`). `parts`: that job's snapshot without its buffers. None, with nothing done:
+    /// the session cannot take it, `run_screen` can.
+    pub fn run_screen_with_changes(&self, d: &Desc, parts: &Snapshot, changes: &[(u64, Vec<u32>)], textures: &[(u64, std::sync::Arc<HostRegion>)],
+        screen: i32) -> Result<Option<Timing>, ExecError> {
+        let mut st = self.state.lock();
+        if st.hung {
+            return Err(ExecError::Hung);
+        }
+        let Some(s) = st.session.as_mut() else { return Ok(None) };
+        let tex: Vec<(u64, *mut u8, u64)> = textures.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
+        // SAFETY: as in `run_screen`.
+        let r = unsafe { s.frame_with_changes(d, parts, changes, &tex, screen, self.wait_ms, self.hang_us, self.total_us) };
+        if r.is_err() {
+            st.hung = true;
+        }
+        r.map_err(|e| match e {
+            draw::job::JobError::Kmd(e) => ExecError::Kmd(e.to_string()),
+            draw::job::JobError::Hang { what, after_us, timed_out, timing, picture_read } => ExecError::Hang { what, after_us, timed_out, timing, picture_read },
+        })
     }
 }
 
