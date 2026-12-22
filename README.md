@@ -20,8 +20,9 @@ It talks to the GPU's kernel driver itself. The goal is to draw all of iOS witho
 - UI passes: Smelt builds 149 recorded passes (1,249 draws) offline and they read back like the recordings. The first one run on the phone, beside Vulkan
   and only compared, did not hang but came out empty (`ui1`).
 - No copies: iOS's pictures in memory both drivers can use. The kernel accepts such buffers when they are mapped at their whole length (`importq1`).
-- Our own shader compiler (`compiler/`): it covers 18.2 % of the pipeline binds in a recording of iOS's UI. A learning loop (`pvr/tools/learn/`, branch `learn`) finds new
-  encodings by comparing with the vendor compiler.
+- Our own shader compiler (`compiler/`): it covers 0.3 % of the pipeline binds in a recording of iOS's UI, 8.1 % on the branch `learn-next`. (Earlier versions of
+  this page said 18.2 %; that count took no notice of blending, which changes the program.) A learning loop (`pvr/tools/learn/`) finds new encodings by comparing
+  with the vendor compiler.
 
 ## Rules of the work
 - No encoding is guessed. A field counts as decoded when 3 or more values were seen and every capture agrees; anything else is a named refusal in the code.

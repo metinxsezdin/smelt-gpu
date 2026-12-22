@@ -455,6 +455,9 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 
 ### The afternoon's runs (2026-12-22 16:20-16:45): newest state
 
+- **CORRECTION, 17:15: every drawable share of our compiler given before this line (18.0, 18.2, 25.6 %) is wrong.** The census did not look at the blend state, and most binds it called drawable blend
+  (premultiplied over), which changes the program. Counted right, of 135,490 binds: main 0.3 %, `learn-next` 8.1 % (10,955; colour x block, unblended). Colour 0 of all binds: no blending 55,139,
+  premultiplied over 54,600, not written 23,776. Even the 8.1 % assumes that iOS's masked extra targets leave the program unchanged; `learn5` tests that and the blended programs.
 - `importq1`: a dma-buf mapped at its whole length is accepted, a shorter one gives error 3 (shadow125's refusal). `capshare2`: 12/12. `learn3`: compute model 104/104 blind; **rule 3f09654 failed
   its blind test (`f_p1v_k`), so `learn` is not merged and the drawable share stays 18.2 %.**
 - `learn4` (branch `learn-next`, not merged): 3f09654 is confirmed blind without blending (9 of 9), and **blending changes the program itself** (1 of 13 right). The census share (18.2 %) may count
