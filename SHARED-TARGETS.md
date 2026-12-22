@@ -176,7 +176,8 @@ probe answer at once and compile elsewhere: no `hook off` in turn1, ui9, mips2, 
 2. **Turns without a job of ours**: done, turn1. `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI_TURN=end SMELT_UI_TURN_MAX=20 SMELT_UI_TURN_FROM=300` (library with feature `turn`; the first 300 passes that could have a
    turn go by, for the boot's are blank). Nothing is submitted by us and nothing of iOS's is written. The log must show `turn: on, after passes, at most 300ms each`, `probe: End`, up to 20 times `pass N: After, Vulkan came after ...,
    in time: true; ... the CPU sees X of Y words not zero`, X above 0 in some of them, and `over: Smelt(Untouched)`; no `STOP`, and in every turn run no `hook off`: after that no turn is given. iOS must look right and stay smooth.
-3. **The limit:** as 2 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=1`. One pause of 0.3 s; `pass N: taken after ..., and kept for good`, `over: Limit(true)`, then `turn: STOP: no more turns`; the picture right, iOS goes on.
+3. **The limit:** as 2 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=3` (3, for a turn may end `Failed` before it begins; the first that Smelt takes is the last). One pause of 0.3 s; `pass N: taken after ..., and kept for good`,
+   `over: Limit(true)`, then `turn: STOP: no more turns`, which is right here; others still open end `Failed("no more turns")`. The picture right, iOS goes on.
 4. **Beside, in a turn:** `SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI=1 SMELT_UI_LOAD=1 SMELT_UI_TURN=beside SMELT_UI_MAX=24 SMELT_UI_EACH=4`. Each shape is compared by copies until it is equal, from then on in turns alone.
    `submit N: turn: pass ... beside, K textures in place`, then `submit N: turn: EQUAL`. Our target, their sources; nothing of iOS's is written. Only passes with every source shared and a known size get here (2 % in the recording): the
    summary's `shared-copy`, `shared-target-size` and `turn-load` say how many did not.
