@@ -191,6 +191,10 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>
         side.take(COMES).map_err(|e| No("shared-fence".into(), e))?;
         let blind = || No("turn-look".into(), "the CPU cannot read iOS's memory".into());
         let theirs = texels(&pics.target?, look).ok_or_else(blind)?;
+        // Equal to a picture of one colour shows nothing of ours, and an equal turn opens the way into iOS's image.
+        if crate::uilive::content(&theirs).0 < 2 {
+            return no("turn-blank", "Vulkan's picture has one colour");
+        }
         let mut ui = make()?;
         for (i, p) in &pics.textures {
             let t = ui.textures.get_mut(*i).ok_or_else(|| No("ui-texture".into(), "no such texture".into()))?;
@@ -467,17 +471,20 @@ mod tests {
             let look = |fd: i32, size: u64| {
                 looks.borrow_mut().push(fd);
                 assert!(!seen.lock().unwrap().order.iter().any(|x| x.starts_with("end")), "looked at after the turn");
-                Some(vec![if fd == 30 { 0x5a } else { 7 }; size as usize])
+                let mut b = vec![if fd == 30 { 0x5a } else { 7 }; size as usize];
+                if fd == 30 { b[4 * 5] = 0x5b }
+                Some(b)
             };
             let s = side(&seen);
             let mut asked = 0;
             let end = beside(&c.maker(&k), &rec, &plan, &mut make, &look, &s, &mut |_, _| { asked += 1; Ok(()) });
-            assert!(matches!(end, End::Compared(d, Sources::Same) if d.pixels == 0), "{end:?}");
+            assert!(matches!(end, End::Compared(d, Sources::Same) if (d.pixels, d.first) == (1, Some((5, 0)))), "{end:?}");
             assert_eq!((asked, looks.borrow()[0]), (1, 30));
             assert_eq!(seen.lock().unwrap().order, ["take", "still ours", "import 40", "kick", "end Untouched"]);
-            // Nothing of Vulkan's to compare with, or nothing the CPU sees: no submit.
-            for (s, blind, want) in [(Fake { drew: false, ..side(&seen) }, false, "turn-nothing"), (side(&seen), true, "turn-look")] {
-                let end = beside(&c.maker(&k), &rec, &plan, &mut make, &|fd, n| if blind { None } else { look(fd, n) }, &s, &mut |_, _| panic!());
+            // Nothing of Vulkan's to compare with, nothing the CPU sees, or one colour alone: no submit.
+            let blank = |_: i32, n: u64| Some(vec![0x5a; n as usize]);
+            for (s, look, want) in [(Fake { drew: false, ..side(&seen) }, &look as &Look<'_>, "turn-nothing"), (side(&seen), &|_, _| None, "turn-look"), (side(&seen), &blank, "turn-blank")] {
+                let end = beside(&c.maker(&k), &rec, &plan, &mut make, look, &s, &mut |_, _| panic!());
                 assert_eq!(class(end), want);
                 assert_eq!(*s.ends.borrow(), [TurnEnd::Untouched]);
             }

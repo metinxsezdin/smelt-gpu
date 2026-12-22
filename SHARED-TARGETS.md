@@ -142,7 +142,7 @@ The turn goes *before* the pass, and Vulkan's pass is dropped only if Smelt said
 pass (`PassRecord::before`) is ready once the turn is taken.
 
 ## What the first run and the recording say about sharing
-**shimg1 [phone]:** `SMELT_SHARED_IMAGES=1` works, screenshots right. No image of a new kind was made after iOS had started, and fewer than 200 in all. Its log has no `smelt-shared: passes` line: the hook turned itself off
+**shimg1 [phone]:** `SMELT_SHARED_IMAGES=1` works, screenshots right (the frame rate it was compared by is mostly without the hook, see below). No image of a new kind was made after iOS had started, and fewer than 200 in all. Its log has no `smelt-shared: passes` line: the hook turned itself off
 10 s in (an answer past `SMELT_HYBRID_TIMEOUT_MS`).
 
 **The recording** (`ui_census --shared`; 17,035 passes, `plan` takes 6,418 that the hook hands over):
@@ -173,12 +173,13 @@ pass (`PassRecord::before`) is ready once the turn is taken.
 1. **The black frame**: done, shadow131 and shadow132.
 2. **Shared images alone**: done, shimg1.
 3. **Turns without a job of ours:** `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI_TURN=end SMELT_UI_TURN_MAX=20` (library with feature `turn`). Nothing is submitted by us and nothing of
-   iOS's is written. The log must show `turn: on, after passes, at most 300ms each`, `probe: End`, up to 20 times `pass N: After, Vulkan came after ..., in time: true; ... the CPU sees X of Y words not zero` with X above 0, and
-   `over: Smelt(Untouched)`; no `STOP`. iOS must look right and stay smooth.
+   iOS's is written. The log must show `turn: on, after passes, at most 300ms each`, `probe: End`, up to 20 times `pass N: After, Vulkan came after ..., in time: true; ... the CPU sees X of Y words not zero`, X above 0 in some of them (the first passes may be blank), and
+   `over: Smelt(Untouched)`; no `STOP`, and in every turn run no `hook off`: after that no turn is given. iOS must look right and stay smooth.
 4. **The same before the passes:** `SMELT_SHARED_TURN=instead`. `pass N: Instead, ...`, the sums say `0 passes left out`. Vulkan draws every pass behind its turn, so a wrong picture here is iDroid's half alone.
+   X may be 0: the CPU looks before the pass. Compare the frame rate with run 3: every pass into a shared target gets a segment of its own.
 5. **The limit:** as 4 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=1`. One pause of 0.3 s; `over: Limit(true)`, then `STOP: no more turns`; the picture right, iOS goes on.
 6. **Beside, in a turn:** `SMELT_SHARED_TURN=1 SMELT_UI=1 SMELT_UI_LOAD=1 SMELT_UI_TURN=beside SMELT_UI_MAX=6` (needs `uilive-turn.diff`). `turn: EQUAL` for a shape that came out equal by copies. Our target, their sources; nothing of iOS's is
    written. Only passes with every source shared and a known size get here (3 % in the recording): the summary's `shared-copy` and `shared-target-size` say how many did not.
-7. **Into iOS's own image, over Vulkan's picture:** `SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`, only after 3 to 6 and with **the user's yes for that run**. CLEAR passes; a shape is drawn there only once it came out equal in a turn of the same
+7. **Into iOS's own image, over Vulkan's picture:** `SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`, only after 3 to 6 and with **the user's yes for that run**. CLEAR passes; a shape is drawn there only once it came out equal, at that size and not of one colour, in a turn of the same
    process. A turn refused before our submit leaves Vulkan's picture; one that breaks off after it may leave a mixture until iOS draws again.
 8. **In Vulkan's stead:** `SMELT_SHARED_TURN=instead SMELT_UI_TURN=into`, with **a yes of its own**. `DRAWN into iOS's image, Instead`, and `N passes left out of Vulkan's work`. If it breaks off, Vulkan draws the pass.
