@@ -621,6 +621,18 @@ pub(crate) mod grabs {
             && write(p, &resources(p, None, &c.push), &c.push).is_ok_and(|b| b.words == c.push[..b.words.len()] && c.push[b.words.len()..].iter().all(|&x| x == 0)))
     }
 
+    /// stroke_lines and stroke_joins, compiled on the Mac as the others: what iOS draws in instances.
+    const INSTANCED: &str = "0-56 b0@0 b1@8 z@16 l1@48 | 56-64 b0@56";
+
+    /// The one description whose bytes a pipeline's programs load, for a pipeline taken from iOS's own passes, whose push block is no scratch draw's.
+    pub(crate) fn describe_loads(p: &smelt_cmd::multi::Pipeline) -> Option<Push> {
+        use smelt_cmd::multi::{Dma, Src};
+        let first = |d: &[Dma]| d.iter().find_map(|d| match d.src { Src::Push(o) => Some((o as u64, d.words)), _ => None });
+        let (v, f) = (first(&p.shared_dma), first(&p.frag_dma));
+        let mut fit = DESCRIPTIONS.iter().chain(&MORE).copied().chain([INSTANCED]).map(parse).filter(|p| locate(p, v, f).is_ok());
+        fit.next().filter(|_| fit.next().is_none())
+    }
+
     /// The offsets follow from the kinds: metal2vulkan's `lower/push.rs`, read and written down again. Each field at the next
     /// multiple of its size; the last bounds or zero range, or else a zero word, 24 bytes above the others; a lone field has no
     /// tail; the fragment stage starts where the vertex stage ends.
