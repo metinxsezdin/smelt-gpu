@@ -55,6 +55,9 @@ extern "C" fn smelt_hybrid_init(argc: c_int, argv: *const *const c_char, _envp: 
     });
 }
 
+#[cfg(target_os = "android")]
+mod reader;
+
 #[used]
 #[cfg_attr(any(target_os = "linux", target_os = "android"), unsafe(link_section = ".init_array"))]
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]

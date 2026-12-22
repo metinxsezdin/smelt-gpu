@@ -1,0 +1,179 @@
+//! Smelt draws straight into the buffer the phone shows (`SMELT_SCREEN=1`, replace mode).
+//!
+//! gpu-host's window is an `AImageReader`'s (iDroid `gpu/host/display_out.hpp`): each frame Vulkan presents comes back as an
+//! `AHardwareBuffer`, whose handle goes to the app. gpu-host resolves the reader's functions in our library first (it is
+//! first in its DT_NEEDED), so hybrid-lib's `AImageReader_acquireNextImageAsync` sees each frame before it is sent. There,
+//! after Vulkan's fence, our job for that frame draws over it: no copy of the picture, and no use of an image Vulkan owns.
+//!
+//! Order: the hook's executor prepares the display pass's job ([`queue`]) while the commit waits for its answer; the present
+//! hook ties it to the present ([`presented`]); the reader gives the frames in the order presented ([`draw`]). A frame
+//! with no job, a refusal or a fault keeps Vulkan's picture. A hang or a fault turns this off for the session.
+//!
+//! The buffers must be linear: `AImageReader_newWithUsage` is given a CPU usage too ([`USAGE`]).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use smelt_cmd::snap::Snapshot;
+
+use crate::hybrid::Step;
+use crate::iosgpu::{Kicker, ReplayKicker};
+use crate::pvrexec::HostRegion;
+use crate::sync::FenceWait;
+
+/// CPU_READ_OFTEN | GPU_FRAMEBUFFER: a buffer the CPU may lock is linear.
+pub const USAGE: u64 = 3 | 1 << 9;
+
+/// One frame's job, ready to submit.
+pub struct Job {
+    pub snap: Snapshot,
+    pub textures: Vec<(u64, Arc<HostRegion>)>,
+    pub format: u64,
+}
+
+struct State {
+    kicker: ReplayKicker,
+    /// The job prepared since the last present.
+    latest: Option<Job>,
+    /// One entry a present, oldest first: the window image's texture and its job.
+    frames: VecDeque<(u64, Option<Job>)>,
+    /// Which buffer each window image was, to notice a present that never came to the reader.
+    buffers: Vec<(u64, u64)>,
+    first: Option<Instant>,
+    time: Duration,
+}
+
+static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+static OFF: AtomicBool = AtomicBool::new(false);
+static DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// `SMELT_SCREEN=1`.
+pub fn wanted() -> bool {
+    static W: OnceLock<bool> = OnceLock::new();
+    *W.get_or_init(|| std::env::var("SMELT_SCREEN").ok().as_deref() == Some("1"))
+}
+
+pub fn install(kicker: ReplayKicker, time: Duration) {
+    let _ = STATE.set(Mutex::new(State { kicker, latest: None, frames: VecDeque::new(), buffers: Vec::new(), first: None, time }));
+}
+
+fn off(why: &str) {
+    if !OFF.swap(true, Ordering::Relaxed) {
+        eprintln!("smelt-hybrid: screen: off for the session: {why}");
+    }
+}
+
+fn state() -> Option<std::sync::MutexGuard<'static, State>> {
+    if OFF.load(Ordering::Relaxed) {
+        return None;
+    }
+    STATE.get()?.lock().ok()
+}
+
+/// The executor's end: keeps `job` for the next present. The answer is always a refusal, so Vulkan's picture is not touched.
+pub fn queue(job: Job) -> Step {
+    let Some(mut s) = state() else { return Step::Refuse("screen: off".into()) };
+    let first = *s.first.get_or_insert_with(Instant::now);
+    if first.elapsed() > s.time {
+        return Step::Refuse("screen: the time is over".into());
+    }
+    s.latest = Some(job);
+    Step::Refuse("screen: queued".into())
+}
+
+/// The present hook: `surface` is about to be presented, with the job prepared for it or none.
+pub fn presented(surface: u64) {
+    if let Some(mut s) = state() {
+        let job = s.latest.take();
+        s.frames.push_back((surface, job));
+        if s.frames.len() > 16 {
+            // The reader takes no frames (the app shows nothing): nothing to keep.
+            s.frames.clear();
+        }
+    }
+}
+
+/// A frame's buffer as the reader gives it.
+pub struct Buffer {
+    pub id: u64,
+    pub fd: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Pixels a row.
+    pub stride: u32,
+}
+
+/// Whether the frame `(surface, buffer)` fits what was seen: a window image is always the same buffer.
+fn same_buffer(seen: &mut Vec<(u64, u64)>, surface: u64, buffer: u64) -> bool {
+    match seen.iter().find(|(s, b)| *s == surface || *b == buffer) {
+        Some(&(s, b)) => (s, b) == (surface, buffer),
+        None => {
+            seen.push((surface, buffer));
+            true
+        }
+    }
+}
+
+/// The reader's end, once per frame, in order: `vulkan_done` waits for Vulkan's picture (false: it did not come). True:
+/// the buffer holds our picture.
+pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
+    let Some(mut s) = state() else { return false };
+    let Some((surface, job)) = s.frames.pop_front() else { return false };
+    if !same_buffer(&mut s.buffers, surface, b.id) {
+        // A present was lost or the window was made again: start over with the next one.
+        s.frames.clear();
+        s.buffers.clear();
+        crate::iosgpu::klog!("smelt-hybrid: screen: frame order lost, starting over");
+        return false;
+    }
+    let Some(job) = job else { return false };
+    let began = Instant::now();
+    if !vulkan_done() {
+        return false;
+    }
+    let waited = began.elapsed();
+    let drawn = (|| -> Result<(), Step> {
+        s.kicker.set_format(job.format)?;
+        s.kicker.set_screen(b.fd, (b.width, b.height), b.stride)?;
+        let k = s.kicker.kick(&job.snap, &job.textures)?;
+        match k.fence.wait(Duration::ZERO) {
+            FenceWait::Signalled => Ok(()),
+            f => Err(Step::Fault(format!("fence {f:?}"))),
+        }
+    })();
+    match drawn {
+        Ok(()) => {
+            let n = DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 5 || n % 100 == 0 {
+                eprintln!("smelt-hybrid: screen: {n} frames drawn; this one: Vulkan's fence {} us, ours {} us", waited.as_micros(), (began.elapsed() - waited).as_micros());
+            }
+            if n == 100 {
+                crate::iosgpu::QUIET.store(true, Ordering::Relaxed);
+            }
+            true
+        }
+        Err(Step::Refuse(why)) => {
+            crate::iosgpu::klog!("smelt-hybrid: screen: refused: {why}");
+            false
+        }
+        Err(Step::Fault(why)) => {
+            off(&why);
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_image_keeps_its_buffer() {
+        let mut seen = Vec::new();
+        assert!(same_buffer(&mut seen, 1, 10) && same_buffer(&mut seen, 2, 20) && same_buffer(&mut seen, 1, 10));
+        assert!(!same_buffer(&mut seen, 1, 20), "two images swapped: a frame was lost");
+        assert!(!same_buffer(&mut seen, 3, 10));
+    }
+}

@@ -236,6 +236,10 @@ mod gpu {
         pub desc: Desc,
         pub replay: Replay,
         pub raw_pm4: Option<Snapshot>,
+        /// The picture's size: the viewport and scissor. The target may be wider (a screen buffer's stride).
+        view: (u32, u32),
+        /// The next kick's target is this dma-buf, not the executor's region.
+        screen: Option<i32>,
     }
 
     impl ReplayKicker {
@@ -248,7 +252,30 @@ mod gpu {
             if desc.layout.image != expected_va || !desc.target.linear() {
                 return Err(format!("Desc target {:#x} (linear {}): expected {:#x} linear", desc.layout.image, desc.target.linear(), expected_va));
             }
-            Ok(ReplayKicker { exec, desc, replay, raw_pm4: None })
+            let view = (desc.target.width, desc.target.height);
+            Ok(ReplayKicker { exec, desc, replay, raw_pm4: None, view, screen: None })
+        }
+
+        /// The next kicks draw into the linear dma-buf `fd`, `stride` pixels a row. The target is as wide as the row, the
+        /// picture only `size`, so every row length in the job follows from the target's width as it always has.
+        pub fn set_screen(&mut self, fd: i32, size: (u32, u32), stride: u32) -> Result<(), Step> {
+            if size != self.view || stride < size.0 || stride > size.0.next_multiple_of(64) + 64 {
+                return Err(Step::Refuse(format!("screen buffer {}x{} stride {stride}: the picture is {}x{}", size.0, size.1, self.view.0, self.view.1)));
+            }
+            if self.desc.target.width != stride {
+                let image = self.desc.layout.image;
+                let mut t = self.desc.target;
+                t.width = stride;
+                self.desc = Desc::new(t);
+                self.desc.layout.image = image;
+                // `check` refuses linear widths no capture has because of the partial-render program's USC words. This job has
+                // that program from `ios_pass`, not from the target; what it takes from the target are the width fields of
+                // `build::d3` and `build::target_state`, exact on every captured width (32 to 1080)
+                // (test `a_target_as_wide_as_a_screen_row_changes_only_its_width`).
+                self.desc.force = true;
+            }
+            self.screen = Some(fd);
+            Ok(())
         }
 
         /// Builds a `ReplayKicker` for pm4's linear BGRA8 target (`SMELT_HYBRID_KICK=1` in Shadow mode).
@@ -366,7 +393,10 @@ mod gpu {
                 return Err(Step::Refuse("pm4-32x32 baseline done".into()));
             }
             // Each submit starts from the pattern, so `picture` sees this one's pixels only.
-            self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
+            if self.screen.is_none() {
+                self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
+            }
+            let view = self.view;
             let patched;
             let mut desc = self.desc.clone();
             // pm4's per-render state record is at 0x80_0002_0e00 (TA +0x18/+0x1c), whereas Desc::new defaults to
@@ -439,8 +469,8 @@ mod gpu {
                 if let Some((i, at)) = s.find(0xeb_0000_2000, 14) {
                     let w = &mut s.bufs[i].words[at..at + 14];
                     if w[7] == 0x0900_0000 && w[11] == 0x0900_0000 {
-                        let ww = desc.target.width << 16;
-                        let hh = desc.target.height << 16;
+                        let ww = view.0 << 16;
+                        let hh = view.1 << 16;
                         // The viewport rectangle of a y-flipped draw ends at 2 H (live: 16 -> 0x20, 1740 -> 0xd98; shadow101).
                         let flipped = w[9] != 0 && w[13] == 2 * w[9];
                         w[8] = ww;
@@ -469,8 +499,8 @@ mod gpu {
                             w[0x18 / 4], w[0x1c / 4], w[0x84 / 4]);
                         w[0x18 / 4] = 0x8000_0000 | (tx - 1);
                         w[0x1c / 4] = ty - 1;
-                        let hw = (desc.target.width as f32 / 2.0).to_bits();
-                        let hh = (desc.target.height as f32 / 2.0).to_bits();
+                        let hw = (view.0 as f32 / 2.0).to_bits();
+                        let hh = (view.1 as f32 / 2.0).to_bits();
                         w[0x20 / 4] = hw;
                         w[0x24 / 4] = hw;
                         w[0x28 / 4] = hh;
@@ -522,7 +552,7 @@ mod gpu {
                 }
             }
             let before = Instant::now();
-            let r = self.exec.run_replay(&desc, snap_ref, &self.replay, textures);
+            let r = self.exec.run_replay_to(&desc, snap_ref, &self.replay, textures, self.screen);
             let kicked = Instant::now();
             klog!("smelt-hybrid: times: patch {} us, run_replay {} us", (before - kick_start).as_micros(), (kicked - before).as_micros());
             let target_va = self.desc.layout.image;
@@ -898,6 +928,10 @@ mod gpu {
                 }
             }
             let use_base = variant == "base" || std::env::var("SMELT_KICK_USE_BASE_SNAP").map(|v| v == "1").unwrap_or(false);
+            if crate::screen::wanted() {
+                klog!("smelt-hybrid: times: prepared {} us after layout began", self.began.elapsed().as_micros());
+                return Err(crate::screen::queue(crate::screen::Job { snap, textures, format: job.target.format }));
+            }
             self.kicker.set_format(job.target.format)?;
             let k = if use_base {
                 klog!("smelt-hybrid: ios-exec: USE_BASE_SNAP=1 (bypassing vcown::place_many)");
@@ -1222,5 +1256,32 @@ mod tests {
         assert_eq!(p("full:2,base"), ["full", "full", "base"]);
         assert_eq!(p("full:9999").len(), super::gpu::MAX_SHOTS);
         assert_eq!((p(""), p("nonsense:3"), p("full:x")), (vec!["full".to_string()], vec!["full".to_string()], vec!["full".to_string()]));
+    }
+
+    /// A screen buffer's rows are wider than the picture (780 in rows of 800, shadow116): the target takes the row's width, and
+    /// of the words a kick takes from it only the known width fields change.
+    #[test]
+    fn a_target_as_wide_as_a_screen_row_changes_only_its_width() {
+        use smelt_cmd::desc::{Desc, Format, Target, Tiling};
+        let d = |width| {
+            let mut d = Desc::new(Target { width, height: 1740, tiling: Tiling::Linear, format: Format::Rgba8 });
+            d.layout.image = RELOCATED_TARGET_VA;
+            d.force = true;
+            d.check().unwrap();
+            d
+        };
+        let (a, b) = (d(780), d(800));
+        let diff = |x: &[u32], y: &[u32]| (0..x.len()).filter(|&i| x[i] != y[i]).map(|i| 4 * i).collect::<Vec<_>>();
+        // The offsets `kick` copies, without those that hold the caller's addresses.
+        let used = [0x68, 0x6c, 0x74, 0x78, 0x7c, 0x80, 0x84, 0x88, 0xf8, 0xfc, 0x100, 0x104, 0x10c];
+        let (x, y) = (smelt_cmd::build::d3(&a), smelt_cmd::build::d3(&b));
+        let changed: Vec<usize> = diff(&x.words, &y.words).into_iter().filter(|o| used.contains(o)).collect();
+        println!("3D words that change with the width: {changed:x?}");
+        assert!(changed.iter().all(|o| [0x68, 0x6c, 0x74, 0x7c, 0x78, 0x80, 0x84, 0x88, 0x104, 0x10c].contains(o)), "{changed:x?}");
+        assert_eq!((y.words[0x68 / 4], y.words[0x10c / 4], y.words[0x104 / 4]), (1739 << 16 | 799, 799, 799));
+        let (x, y) = (smelt_cmd::build::target_state(&a), smelt_cmd::build::target_state(&b));
+        assert_eq!(diff(&x.words[..8], &y.words[..8]), [0, 0xc]);
+        assert_eq!((y.words[0] >> 27, y.words[1] & 0x3ff, y.words[3] >> 14 & 0xffff), (799 & 31, 799 >> 5, 799));
+        assert_eq!(a.target.tiles(), b.target.tiles(), "the tile counts in the draw state stay");
     }
 }

@@ -66,6 +66,17 @@ pub fn bind_draw_textures(
                 continue;
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
+            if crate::screen::wanted() && std::env::var("SMELT_MARK").ok().as_deref() == Some("1") {
+                // The green square (`iosgpu::mark`) in our copy of the frame: only a picture Smelt drew has it.
+                let row = 4 * tw as usize;
+                for (y, x) in (1440..1488usize).flat_map(|y| (10..58usize).map(move |x| (y, x))) {
+                    let at = y * row + 4 * x;
+                    if at + 4 <= bytes.len() {
+                        // SAFETY: inside the `len`-byte mapping made above.
+                        unsafe { std::ptr::copy_nonoverlapping([0u8, 255, 0, 255].as_ptr(), (ptr as *mut u8).add(at), 4) };
+                    }
+                }
+            }
             let addr = ptr as usize;
             let region = Arc::new(unsafe {
                 HostRegion::new(

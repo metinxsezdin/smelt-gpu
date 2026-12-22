@@ -422,6 +422,10 @@ pub fn decide(p: &Mutex<Presenter>, surface: u64) -> bool {
 }
 
 fn present_hook(surface: u64) -> bool {
+    if crate::screen::wanted() {
+        crate::screen::presented(surface);
+        return false;
+    }
     if let Some(g) = OWNER_GATE.get()
         && let Ok(mut g) = g.lock()
         && let Some(o) = g.owner.as_mut()
@@ -1018,6 +1022,15 @@ pub fn install() {
                     base.size = (kw, kh);
                     match crate::iosgpu::ReplayKicker::for_pm4(std::path::Path::new(&dir), &base) {
                         Ok(rk) => {
+                            if mode == offload::Mode::Replace && crate::screen::wanted() {
+                                match crate::iosgpu::ReplayKicker::for_pm4(std::path::Path::new(&dir), &base) {
+                                    Ok(k) => {
+                                        crate::screen::install(k, crate::iosgpu::kick_for());
+                                        offload::set_present_route(present_hook);
+                                    }
+                                    Err(e) => eprintln!("smelt-hybrid: screen: no kicker ({e})"),
+                                }
+                            }
                             let mut exec = crate::iosgpu::IosExec::new(base, if mode == offload::Mode::Replace {
                                 crate::iosgpu::OneShotKicker::for_a_while(rk, crate::iosgpu::kick_for())
                             } else {

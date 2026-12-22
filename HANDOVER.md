@@ -381,11 +381,29 @@ buffers made and freed per frame), GPU 1.5 ms; layout to fence 27 ms. An optimis
 **What it does not show yet:** any other pass (iOS's UI is still Vulkan's; Smelt draws the last step), our own shaders (still vendor compiles), and speed.
 Displaying needs displayPresent's two buffers only (`bind_present_vertices`); other shaders need the general push layout (`PipelineInterface::push`).
 
-Next: (1) speed: keep the contexts, heaps and buffers between frames and rewrite only what changes; import the frame's memory instead of copying it (this
-also settles the partial-update question if the import is fenced); (2) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes)
-can run. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `go.sh` (shadow), `motion.sh` (shadow while swiping), `replace.sh` (marked), `free.sh NAME SECONDS` (no
-mark, the user holds the phone), `stat.py`, `png.py`, `ab.sh` / `abrel.sh` (builds). Each takes the lock and cleans up. Unproven leads: a c0-alone CLEAR goes
-through `passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
+### Straight into the screen's buffer: `shadow117` (2026-12-22 05:05), `SMELT_SCREEN=1`
+
+Over 600 frames in 35 s, no fault, 20-28 frames a second while swiping (`shadow114`: about 12-20; Vulkan: up to 119). There is no copy of the picture any more:
+the job's target is the `AHardwareBuffer` the app shows. No iDroid change was needed.
+- gpu-host's window is an `AImageReader`'s (iDroid `gpu/host/display_out.hpp`). gpu-host names our library first in its DT_NEEDED, so
+  `platform/hybrid-lib/src/reader.rs` provides `AImageReader_newWithUsage` (adds a CPU usage: linear buffers) and `AImageReader_acquireNextImageAsync`:
+  each frame passes there before it goes to the app, and after Vulkan's fence our job draws over it.
+- `platform/src/screen.rs`: the executor queues the frame's job, the present hook ties it to the present, the reader draws it. A lost present is
+  noticed because a window image is always the same buffer. Any refusal keeps Vulkan's picture; a hang or fault turns it off for the session.
+- The buffer is 780x1740 in rows of 800 pixels, two descriptors, the first is the dma-buf (11.0, flags 0x3). The target takes the row's width (800), the
+  viewport and scissor the picture's. `Desc::force` is set for it: the guard concerns the partial-render program's USC words, which this job has from
+  `ios_pass`; test `a_target_as_wide_as_a_screen_row_changes_only_its_width` holds that only the known width fields change.
+- The reader's own limit still applies: the picture is made while gpu-host holds its display lock, and a linear buffer costs Vulkan its compression.
+
+Time per frame (medians): on the executor 11 ms before the present (texture copy 6 ms, placing and binding the rest), then 17-18 ms in the reader
+(`run_replay` 15 ms, patching 2 ms; GPU 1.5 ms).
+
+Next: (1) keep the contexts, heaps and buffers between frames and rewrite only what changes (most of `run_replay`'s 15 ms); (2) import the frame's memory
+instead of copying it (this also settles the partial-update question if the import is fenced); (3) the general push layout, so `fixed_vert_lph_spc` +
+`fixed_frag_lph_cph` (most passes) can run. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `screen.sh NAME SECONDS MARK` (this mode; `SWIPE=0` leaves the phone
+to the person), `go.sh` (shadow), `motion.sh` (shadow while swiping), `replace.sh`, `free.sh`, `stat.py`, `png.py`, `ab.sh` / `abrel.sh` (builds). Each takes
+the lock and cleans up. Unproven leads: a c0-alone CLEAR goes through `passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook
+may wait for each other on one completion thread.
 
 ### Direction (the user, 2026-12-22)
 

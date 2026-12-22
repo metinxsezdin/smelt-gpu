@@ -86,7 +86,12 @@ mod draw {
             pub tex_state: &'a [(u64, Vec<u32>)],
             /// More host mappings wrapped like the target (va, host address, bytes): the guest texture.
             pub imports: &'a [(u64, *mut u8, u64)],
+            /// The colour target is this dma-buf (11.0) instead of the host mapping `target`, which is then not touched.
+            pub target_dmabuf: Option<i32>,
         }
+
+        /// GPU read and write, as the vendor maps its window images (6.16 flags 0x3, smelt-surface lines).
+        const SCREEN_FLAGS: u64 = 0x3;
 
         /// # Safety
         /// The target and every `extra.imports` range are live host mappings that stay mapped until this returns
@@ -116,7 +121,9 @@ mod draw {
                 if has_ts_in_snap && va >= TS_BASE && va < TS_BASE + TS_SIZE {
                     continue;
                 }
-                if va == import_va {
+                if let (true, Some(fd)) = (va == import_va, extra.target_dmabuf) {
+                    bufs.add(mem.import_dmabuf(Place::At(va), fd, size, SCREEN_FLAGS, "Screen")?);
+                } else if va == import_va {
                     // SAFETY: the caller's contract for `target`.
                     unsafe { imports.import_at(va, target, size) }?;
                 } else {
@@ -724,6 +731,11 @@ impl PvrExecutor {
     /// wrapped at its GPU address like the target. The picture stays in the executor's region (the caller's memfd).
     /// Gates as `run_prepared`; after a hang or a poisoned device the target and every texture region are kept.
     pub fn run_replay(&self, d: &Desc, snap: &Snapshot, r: &Replay, textures: &[(u64, std::sync::Arc<HostRegion>)]) -> Result<Timing, ExecError> {
+        self.run_replay_to(d, snap, r, textures, None)
+    }
+
+    /// As `run_replay`, into the dma-buf `screen` where there is one (the executor's region is then not used).
+    pub fn run_replay_to(&self, d: &Desc, snap: &Snapshot, r: &Replay, textures: &[(u64, std::sync::Arc<HostRegion>)], screen: Option<i32>) -> Result<Timing, ExecError> {
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
@@ -734,7 +746,7 @@ impl PvrExecutor {
         if !d.target.linear() {
             return Err(ExecError::Target("run_replay reads a linear picture only".into()));
         }
-        if (self.region.len as u64) < d.layout.image_size {
+        if screen.is_none() && (self.region.len as u64) < d.layout.image_size {
             return Err(ExecError::Region(format!("{:#x} bytes needed", d.layout.image_size)));
         }
         let imports: Vec<(u64, *mut u8, u64)> = textures.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
@@ -745,6 +757,7 @@ impl PvrExecutor {
             ta: (!r.ta.is_empty()).then_some(r.ta.as_slice()),
             tex_state: &r.tex_state,
             imports: &imports,
+            target_dmabuf: screen,
         };
         // SAFETY: the regions' contract (HostRegion::new); on a hang or poison they are kept for good below.
         let res = unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &extra, &mut |_| {}) };
