@@ -5,6 +5,7 @@
   learn.py take DIR       read a finished batch (DIR/out): controls first, then the score of the predictions the model
                           froze in pred.txt before the run, then add it to the known captures
   learn.py report [-v]    per pool and field: decoded / partial / unknown, values, captures, contradictions, held-out scores
+  learn.py backtest       every capture set predicted from the earlier ones; fails on a wrong model prediction
   learn.py selftest       normal form round trip on every labelled group; shuffled labels must decode nothing
   learn.py defaults       count groups that contradict the "trailing default word is dropped" rule in every dump on disk
 State: $PVRSP/learn/state.json (list of batches; taken or not). No adb here; the package is run with pvr/sh/runcap.py.
@@ -16,7 +17,7 @@ sys.path.insert(0, HERE)
 import gen, fit, norm, records  # noqa: E402  (gen first: see its note on dis)
 P = records.PVRSP
 STATE = os.path.join(P, 'learn', 'state.json')
-PER_JOB = {'c': 22, 'g': 10}
+PER_JOB = {'c': 22, 't': 22, 'g': 5, 'v': 5, 'p': 4}       # 30 s per runcap job; learn1: 0.6 s per compute shader, 4 s per draw
 
 
 def state():
@@ -34,8 +35,8 @@ def known(extra=()):
         r, s = records.compute(k); R += [x for x in r if (x['cls'] == 'int') == (k == 'int')]; skip['old compute, labels of the %s pool' % k] = s
     for b in state()['batches']:
         if b['taken']: r, p, s = records.learn(b['dir']); R += r; pos += p; skip[b['name']] = s
-    v, s = records.vertex(); skip['vertex'] = s
-    pools = {c: fit.dedupe([r for r in R if r['cls'] == c]) for c in ('float', 'int', 'cvt')}; pools['vertex float'] = fit.dedupe(v)
+    v, s = records.vertex(); skip['vertex'] = s; v += [r for r in R if r.get('pool') == 'vertex float']
+    pools = {c: fit.dedupe([r for r in R if (r.get('pool') or r['cls']) == c]) for c in ('float', 'int', 'cvt', 'sfu', 'float, 24 registers', 'float, shared operands')}; pools['vertex float'] = fit.dedupe(v)
     return {k: x for k, x in pools.items() if x}, pos, skip
 
 
@@ -67,7 +68,7 @@ def pos_score(fam):
         for g, M in zip(p['groups'], fam['models']):
             if M is None: continue
             r = dict(num=dict(p['vars']), src={k: 'R' for k in p['vars']}, cat=dict(p.get('attrs') or {}), ctx={})
-            v, und, un = M.predict(r); b = norm.norm(g)
+            v, und, un = M.predict(r); un = un or M.small and M.small; b = norm.norm(g)
             if b is None: b = sum((w & norm.W) << 32 * k for k, w in enumerate(g[:3]))
             if und or un: ref += 1
             elif v == b: ok += 1
@@ -90,11 +91,21 @@ def next_(d=None):
     def undecided(s):
         o = []
         for r in records.hypo(s):
-            m = MM[records.pool(r['cat']['op'])]; v, und, un = m.predict(r); o += un + ['u%d' % p for p in und if p not in ctxbits(m)]
+            m = MM[records.pool(r['cat']['op'])]; v, und, un = m.predict(r); o += un + ['u%d' % p for p in und if p not in ctxbits(m)] + [x for x in m.basis(r) if x[:3] != 'pool']
         return sorted(set(o))
-    solved = {f for f, x in positional(pos).items() if x['models'] and all(m and not m.table()['unknown'] and all(y['status'] == 'decoded' for y in m.table()['fields'] if y['field'][:3] == 'reg') for m in x['models'])}
+    solved = set(); fams = defaultdict(list)                     # families whose every capture is labelled and predicted from covered ground
+    for c, R in pools.items():
+        m = fit.Model(R, floats='float' in c)
+        for r in R:
+            if r['set'] == 'learn': v, u, n_, b_ = m.predict_h(r); fams[r['name'].split('#')[0]].append(not (u or n_ or b_) or c == 'float, shared operands')
+    fam = {x['name']: x['fam'] for b in st['batches'] if b['taken'] for x in json.load(open(b['dir'] + '/spec.json'))}; byf = defaultdict(list)
+    for x, ok in fams.items(): byf[fam.get(x)].append(all(ok))
+    solved = {f for f, k in byf.items() if f and all(k)} - {fam[p['name']] for p in pos if p['name'] in fam}
     done = [x for b in st['batches'] for x in json.load(open(b['dir'] + '/spec.json')) if not x['name'].startswith('ctl_') and not x.get('old')]; had = {x['name'] for x in done}
-    S, empty = gen.choose(undecided, solved, seen_weights(M), done, seed=6 + n); frag, vert = gen.fragments(); frag = [x for x in frag if x['fam'] not in solved]
+    S, empty = gen.choose(undecided, solved, seen_weights(M), done, seed=6 + n); frag, vert = [], None
+    if not done: frag, vert = gen.fragments()                    # first round only: later rounds prefer compile-only shaders
+    frag += [x for x in S if x['kind'] in 'vp']; S = [x for x in S if x['kind'] in 'ct']
+    if done: frag += gen.probes(json.load(open(P + '/cap13/spec.json')))
     empty += sorted({x['fam'] for x in frag if x['name'] in had}); frag = [x for x in frag if x['name'] not in had]
     if empty: print('still open, but every shader of the template was captured; needs a new template in gen.py:', ', '.join(empty))
     shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/push/lists')
@@ -106,61 +117,73 @@ def next_(d=None):
     json.dump(S + frag, open(d + '/spec.json', 'w'), indent=0)
     st['batches'].append(dict(name=name, dir=d, taken=False, shaders=len(S) + len(frag))); save(st)
     why = Counter((s['why'].split(':')[0] if s['why'][:4] == 'open' else s['why'].split(' ')[0]) for s in S + frag)
-    print('%s: %d compute shaders (compile only) + %d fragment draws, %d jobs' % (d, len(S), len(frag), len(open(d + '/jobs.txt').read().split('\nL')) - 1), dict(why))
+    k = Counter(s['kind'] for s in S + frag)
+    print('%s: %d compute + %d texture compute (compile only), %d compile-only graphics tests, %d vendor draws, %d jobs' % (d, k['c'], k['t'], k['p'], k['v'] + k['g'], len(open(d + '/jobs.txt').read().split('\nL')) - 1), dict(why))
     return 0
 
 
 def package(d, name, S, frag):
-    """runcap.py layout: push/captri = learncap.c, push/captri_gfx = the captri build of capintr3 with its two dump libraries"""
+    """runcap.py layout: push/captri = learncap.c, captri_stop + vastop.so = compile-only graphics, captri_gfx / captri_v = the captri
+    builds of capintr3 / cap13 with the dump libraries they were used with"""
     ndk = os.path.expanduser(os.environ.get('NDK', '~/Android/sdk/ndk/29.0.14206865')); cc = glob.glob(ndk + '/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android33-clang')[0]
-    subprocess.run([cc, '-O2', '-s', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-missing-field-initializers', '-Wno-unused-variable', '-o', d + '/push/captri',
-                    os.path.join(HERE, 'learncap.c'), '-lvulkan'], check=True)
-    src = os.path.join(P, 'capintr3', 'push')
-    for a, b in (('captri', 'captri_gfx'), ('vadump_gfx.so', 'vadump_gfx.so'), ('fulllog_gfx.so', 'fulllog_gfx.so')): shutil.copy2(os.path.join(src, a), d + '/push/' + b)
+    W = [cc, '-O2', '-s', '-Wall', '-Wextra', '-Werror'] + ['-Wno-' + x for x in ('unused-parameter', 'missing-field-initializers', 'unused-variable', 'unused-but-set-variable', 'unused-function')]
+    for a in (['captri', 'learncap.c', '-lvulkan'], ['captri_stop', 'captri_stop.c', '-lvulkan', '-lm'], ['vastop.so', 'vastop.c', '-shared', '-fPIC']):
+        subprocess.run(W + ['-o', d + '/push/' + a[0], os.path.join(HERE, a[1])] + a[2:], check=True)
+        nm = subprocess.run([os.path.dirname(cc) + '/llvm-nm', '-D', d + '/push/' + a[0]], capture_output=True, text=True, check=True).stdout
+        if 'vkQueueSubmit' in nm: raise SystemExit(a[0] + ' can submit')
+    for a, b in (('capintr3/push/captri', 'captri_gfx'), ('cap13/push/captri', 'captri_v'), ('capintr3/push/vadump_gfx.so', 'vadump_gfx.so'), ('capintr3/push/fulllog_gfx.so', 'fulllog_gfx.so')): shutil.copy2(os.path.join(P, a), d + '/push/' + b)
     os.makedirs(d + '/push/stub', exist_ok=True)
     for x in ('tri.vert.spv', 'tri.frag.spv'): open(d + '/push/stub/' + x, 'wb').close()       # runcap.py check_push placeholders
-    J = ['# %s (pvr/tools/learn/learn.py next): one job = one list of shaders, see README.txt' % name]
-    for kind, L in (('c', S), ('g', frag)):
-        for k in range(0, len(L), PER_JOB[kind]):
-            f = 'L%s%02d' % (kind, k // PER_JOB[kind])
+    J = ['# %s (pvr/tools/learn/learn.py next): one job = one list of shaders, see README.txt' % name]; ALL = S + frag; k = Counter(s['kind'] for s in ALL)
+    for kind in 'ctpvg':
+        L = [s for s in ALL if s['kind'] == kind]
+        for i in range(0, len(L), PER_JOB[kind]):
+            f = 'L%s%02d' % (kind, i // PER_JOB[kind])
             with open('%s/push/lists/%s.txt' % (d, f), 'w') as o:
-                for s in L[k:k + PER_JOB[kind]]:
-                    o.write('c %s spv/%s.spv%s\n' % (s['name'], s['name'], ' f16' if s['f16'] else '') if kind == 'c'
-                            else 'g %s %s tol=255 colour=0xc3965a21 dir=tex/%s\n' % (s['name'], s['args'], s['name']))
+                for s in L[i:i + PER_JOB[kind]]:
+                    if kind in 'ct': o.write('%s %s spv/%s.spv%s\n' % (kind, s['name'], s['name'], ' f16' if s['f16'] else ''))
+                    else: o.write('%s %s %s tol=255 colour=%s dir=tex/%s\n' % (kind, s['name'], s.get('args') or 'vb=1 vcomp=4 vpush=1 a2=1', '0xc3965a21' if kind == 'g' else '0xc3965a80', s['name']))
             J.append('%s plain list=lists/%s.txt dir=stub' % (f, f))
     open(d + '/jobs.txt', 'w').write('\n'.join(J) + '\n')
-    open(d + '/README.txt', 'w').write(README % dict(name=name, nc=len(S), ng=len(frag), jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d))
+    sec = 0.6 * (k['c'] + k['t'] + k['p']) + 4 * (k['v'] + k['g']) + 3 * (len(J) - 1)          # learn1: 13 s per 22 compute, 40 s per 10 draws, runcap overhead
+    open(d + '/README.txt', 'w').write(README % dict(name=name, c=k['c'], t=k['t'], p=k['p'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
+    print('estimated run time %d:%02d min' % divmod(round(sec), 60))
 
 
-README = '''%(name)s (written by pvr/tools/learn/learn.py next, NOT run). %(nc)d compute shaders + %(ng)d fragment shaders, own synthetic GLSL, %(jobs)d jobs.
-Compute (jobs Lc..): COMPILE ONLY. push/captri = pvr/tools/learn/learncap.c: comp.c up to its vkQueueSubmit, which is not in the binary
-  (llvm-nm -D shows no vkQueueSubmit). The vendor driver compiles the shader and records a dispatch; the memory is dumped; nothing is submitted.
-Fragment (jobs Lg..): push/captri_gfx = the captri of capintr3 with vadump_gfx.so: each one SUBMITS one small vendor draw (32x32), as in
-  earlier capture batches. The picture is not checked (tol=255).
-Expected per job: "RESULT LIST ... ok=N bad=0". "NOTE name exit 3" = the f16 features are missing; exit 124 = a hang, runcap.py stops.
+README = '''%(name)s (written by pvr/tools/learn/learn.py next, NOT run). Own synthetic GLSL, %(jobs)d jobs.
+COMPILE ONLY, nothing is submitted: %(c)d compute shaders (Lc), %(t)d compute shaders with textures (Lt), %(p)d vertex shaders as a test (Lp).
+  The programs end where comp.c / captri5.c would call vkQueueSubmit; that symbol is not in push/captri nor push/captri_stop (checked at build).
+  Lp repeats 4 captures of cap13: if the dumps match, later vertex and fragment batches need no draws. If they fail ("NOTE") nothing is lost.
+VENDOR DRAWS, one small 32x32 draw each, as in earlier batches: %(v)d shaders (Lv / Lg). The picture is not checked (tol=255).
+Per job: "RESULT LIST ... ok=N bad=0". A hang, a crash in a draw or a lost device ends the job with exit 124 and runcap.py stops.
 Run (coordinator only: iOS off, phone lock taken and PHONE-STOP moved aside as in AGENTS.md):
   export ANDROID_SERIAL=172.19.5.82:5555 PVRSP=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17
   (cd %(d)s && shasum -a 256 -c pred.sha256) && python3 pvr/sh/runcap.py %(d)s --phone /data/local/tmp/smelt%(name)s
-Time: about 2 to 3 minutes (estimate from alusv: 25 shaders in 13 s, and about 2 s per runcap job). Not run yet, so not measured.
-Compute part only: add  --jobs %(d)s/jobs_compute.txt
+Time: about %(sec)s min, from the measured times of learn1. Without the draws: add  --jobs %(d)s/jobs_compute.txt
 Afterwards, offline:  python3 pvr/tools/learn/learn.py take %(d)s
 Predictions: pred.txt, frozen by pred.sha256 before any run.
 '''
 
 
 def predictions(d, S, MM):
-    """pred.txt: every labelled op group whose bits the model (or a hypothesis of fit.predict_h) already determines"""
-    n = Counter(); out = ['# predictions of learn.py next, before any run. mask = scheduling bits that depend on the neighbouring load/store (scored with the captured neighbour)',
+    """pred.txt: every labelled op group: 'model' (inside the captured domain), 'hypothesis' (put together from parts) or
+    'refused' with the reason. Alternatives separated by | are the vendor's free choices, see records.claims"""
+    n = Counter(); out = ['# predictions of learn.py next, before any run. NAME KIND word0 word1 word2 [| other operand order] (end bits cleared, dropped default words filled in)',
                           '# mask bits: %s' % json.dumps({k: sorted(ctxbits(m)) for k, m in MM.items()})]
     for s in S:
-        for r in records.hypo(s):
-            M = MM[records.pool(r['cat']['op'])]; v, und, un, h = M.predict_h(r); und = [p for p in und if p not in ctxbits(M)]
-            k = 'refused' if und or un else 'hypothesis' if h else 'model'; n[k] += 1
-            out.append('%s %s %s' % (r['name'], k, ' '.join('%08x' % (v >> 32 * i & norm.W) for i in range(3)) if k != 'refused' else ','.join(un + ['u%d' % p for p in und])))
-        if not s['labels']: n['no label'] += 1
+        if not s.get('labels'): n['no label'] += 1; continue
+        for name, V in records.claims(s):
+            words, kinds, why = [], set(), []
+            for r in V:
+                M = MM[records.pool(r['cat']['op'])]; v, und, un, base = M.predict_h(r); und = [p for p in und if p not in ctxbits(M)]
+                kinds.add('refused' if und or un else 'hypothesis' if base else 'model'); why += un + ['u%d' % p for p in und] + base
+                words.append(' '.join('%08x' % (v >> 32 * i & norm.W) for i in range(3)))
+            k = 'refused' if 'refused' in kinds else 'hypothesis' if 'hypothesis' in kinds else 'model'
+            if '#' in name or len(s['labels']) == 1 or s.get('multi'): n[k] += 1                # a packed alternative is not a second claim
+            out.append('%s %s %s' % (name, k, ' | '.join(sorted(set(words))) if k != 'refused' else '; '.join(sorted(set(map(str, why))))))
     out.append('# counts %s' % dict(n)); open(d + '/pred.txt', 'w').write('\n'.join(out) + '\n')
     h = hashlib.sha256(open(d + '/pred.txt', 'rb').read()).hexdigest(); open(d + '/pred.sha256', 'w').write(h + '  pred.txt\n')
-    L = open(d + '/jobs.txt').read().splitlines(); open(d + '/jobs_compute.txt', 'w').write('\n'.join(x for x in L if not x.startswith('Lg')) + '\n')
+    L = open(d + '/jobs.txt').read().splitlines(); open(d + '/jobs_compute.txt', 'w').write('\n'.join(x for x in L if x[:2] not in ('Lg', 'Lv')) + '\n')
     print('predictions', dict(n), 'pred.txt sha256', h)
 
 
@@ -171,11 +194,15 @@ def frozen(d, R, b):
     for x in open(d + '/pred.txt'):
         if x.startswith('# mask bits: '): mask = json.loads(x[13:])
         f = x.split()
-        if x[:1] != '#' and len(f) == 5 and f[1] in ('model', 'hypothesis'): pred[f[0]] = (f[1], sum(int(w, 16) << 32 * i for i, w in enumerate(f[2:])))
-    for n, (k, v) in pred.items():
+        if x[:1] != '#' and len(f) > 4 and f[1] in ('model', 'hypothesis'):
+            pred[f[0]] = (f[1], [sum(int(w, 16) << 32 * i for i, w in enumerate(y.split())) for y in x.split(None, 2)[2].split('|')])
+    packed = {n for n in pred if n + '#0' in pred}
+    for n, (k, vs) in pred.items():
         r = by.get(n)
+        if n in packed and r is None or n[-2:] in ('#0', '#1') and n[:-2] in packed and by.get(n[:-2]) and n[-1] == '1': continue      # one of the two shapes came
+        if r is None and n[-2:] == '#0' and n[:-2] in packed and by.get(n[:-2]): continue
         if r is None: sc[k]['not scorable (no dump, or another shape)'] += 1; continue
-        w = [p for p in fit.BITS if (v ^ r['bits']) >> p & 1 and p not in mask.get(records.pool(r['cat']['op']), ())]
+        w = min(([p for p in fit.BITS if (v ^ r['bits']) >> p & 1 and p not in mask.get(records.pool(r['cat']['op']), ())] for v in vs), key=len)
         sc[k]['wrong' if w else 'right'] += 1
         if w: print('  BLIND WRONG %s (%s) bits %s' % (n, k, w))
     for k, c in sorted(sc.items()): print('BLIND, frozen pred.txt, %s: %s, of %d predicted groups' % (k, dict(c), sum(c.values())))
@@ -188,15 +215,22 @@ def take(d):
     if hashlib.sha256(open(d + '/pred.txt', 'rb').read()).hexdigest() != open(d + '/pred.sha256').read().split()[0]: raise SystemExit('pred.txt changed after it was frozen')
     was = b['taken']; b['taken'] = False; json.dump(st, open(STATE, 'w'), indent=1) if was else None
     for s in json.load(open(d + '/spec.json')):                                # controls: same op groups as the old capture
-        if not s.get('old'): continue
+        if not s.get('old') or s['kind'] != 'c': continue
         g = [records.FL.parts(records.FL.program(p)[0], 8)[0] for p in (os.path.join(d, 'out', s['name'] + '.bin'), os.path.join(P, 'alu/out', s['old'] + '.bin'))]
         if g[0] != g[1]: raise SystemExit('CONTROL %s differs from %s: compile-only dumps are not comparable, batch refused' % (s['name'], s['old']))
         print('control %s = %s' % (s['name'], s['old']))
-    pools, pos0, _ = known(); R, pos, skip = records.learn(d); sc = defaultdict(Counter); M = {c: fit.Model(p, floats=c == 'float') for c, p in pools.items()}
+    for s in json.load(open(d + '/spec.json')):
+        if s['kind'] == 'p':
+            import valu
+            try: same = valu.vprog(os.path.join(d, 'out', s['name'] + '.va.ta3d')) == valu.vprog(os.path.join(P, s['old'] + '.va.ta3d'))
+            except Exception as e: same = 'no program found (%s)' % type(e).__name__
+            print('compile-only graphics %s: same vertex program as the drawn capture: %s' % (s['name'], same))
+    pools, pos0, _ = known(); R, pos, skip = records.learn(d); sc = defaultdict(Counter); M = {c: fit.Model(p, floats='float' in c) for c, p in pools.items()}
     miss = []
     for r in R:
-        if r['cls'] not in M: sc['no pool yet: ' + r['cls']]['refused'] += 1; continue
-        v, und, un, h = M[r['cls']].predict_h(r); k = '%s, %s' % (r['cls'], 'hypothesis' if h else 'model')
+        c = r.get('pool') or r['cls']
+        if c not in M: sc['no pool yet: ' + c]['refused'] += 1; continue
+        v, und, un, h = M[c].predict_h(r); k = '%s, %s' % (c, 'hypothesis' if h else 'model')
         res = 'refused' if und or un else 'right' if norm.denorm(v, r['cls']) == r['words'] else 'wrong'
         sc[k][res] += 1
         if res == 'wrong': miss.append((r['name'], [p for p in fit.BITS if (v ^ r['bits']) >> p & 1]))
@@ -215,8 +249,67 @@ def show(t, M, v):
         print('  %-8s %-9s bits %-34s %2d values, %3d captures%s%s' % (f['status'], f['field'], str([b[0] if isinstance(b, list) and len(b) == 1 else b for b in f['bits']]), len(vals), sup,
               ', %d one-difference pairs' % f['pairs'] if f.get('pairs') else '', '  | ' + '; '.join(f['why'])[:260] if f['why'] else ''))
     for p, n in t['context'].items(): print('  context  bit %d = %s (scheduling, not an operand)' % (p, n[0]))
+    for x in M.clash: print('  NOT TOLD APART (same group up to registers, scheduling and unknown bits): %s' % ' / '.join(x))
     for p in t['unknown']:
         b = M.blame(p); print('  UNKNOWN  u%d: closest %s, contradicted by %d captures: %s' % (p, ' '.join(map(str, b[0])), b[1], ', '.join(b[2])))
+
+
+def domain(R):
+    """where the rules of this pool hold: per form (operation, operand kinds, modifiers) the captures and distinct registers"""
+    F = defaultdict(list)
+    for r in R: F[r['form']].append(r)
+    n = lambda L, x: len({r['num'][x] for r in L if x in r['num']})
+    good = {f: L for f, L in F.items() if len(L) >= fit.MIN_SEEN}
+    print('  domain: %d forms with %d or more captures (distinct registers per slot): %s' % (len(good), fit.MIN_SEEN, '; '.join('%s x%d (%s)' % (f, len(L), ' '.join('%s%d' % (x, n(L, x)) for x in 'DABC' if n(L, x))) for f, L in sorted(good.items()))))
+    print('  open, form captured once: %s' % (', '.join(sorted(f for f in F if f not in good)) or 'none'))
+
+
+def order():
+    """the capture sets in the order they were made: name -> loader of labelled records"""
+    old = [('alu', [0]), ('flt', [2]), ('flt2 fit', [3]), ('flt2 blind', [4]), ('alu_sv', [1])]
+    out = [(n, lambda i=i: [r for k in ('float', 'int') for r in records.compute(k, [records.COMPUTE[j] for j in i])[0] if (r['cls'] == 'int') == (k == 'int')]) for n, i in old]
+    return out + [(b['name'], lambda b=b: records.learn(b['dir'])[0]) for b in state()['batches'] if b['taken']]
+
+
+def backtest():
+    """every capture set predicted from the sets made before it: a wrong model prediction means that something was called
+    known that was not. Exit 1 if there is one."""
+    have, bad = [], 0
+    for n, load in order():
+        new = load(); T = Counter(); miss = []
+        for c in sorted({r.get('pool') or r['cls'] for r in new}):
+            tr = fit.dedupe([r for r in have if (r.get('pool') or r['cls']) == c])
+            if not tr or 'shared' in c: T['refused'] += sum((r.get('pool') or r['cls']) == c for r in new); continue
+            M = fit.Model(tr, floats='float' in c)
+            for r in new:
+                if (r.get('pool') or r['cls']) == c: fit.score(M, r, T, miss, 'float' if 'float' in c else c)
+        if have: print('%-11s after %4d groups: model %d right, %d WRONG; hypothesis %d right, %d wrong; refused %d' % (n, len(have), T['model right'], T['model wrong'], T['hypothesis right'], T['hypothesis wrong'], T['refused']))
+        for x in miss:
+            if x[1][:5] == 'model': print('    MODEL WRONG %s bits %s' % (x[0], x[2])); bad += 1
+        b = next((b for b in state()['batches'] if b['name'] == n), None)
+        if b: x = refreeze(b, have); print('    the same for its pred.txt, written again by the present solver from those groups: %s' % x); bad += x.get('model WRONG', 0)
+        have += new
+    tr, s = records.vertex(); M = fit.Model([r for r in tr if not r['held']]); T, miss = Counter(), []
+    for r in tr:
+        if r['held']: fit.score(M, r, T, miss)
+    bad += T['model wrong']; print('vertex blind set after its fit set:', dict((k, v) for k, v in T.items() if 'bits' not in k)); return int(bad > 0)
+
+
+def refreeze(b, have):
+    """the predictions `next` would freeze today for a finished batch, given only the captures from before it -> score"""
+    MM = {k: fit.Model(fit.dedupe([r for r in have if (r.get('pool') or r['cls']) == k]), floats=k == 'float') for k in ('float', 'cvt')}; T = Counter(); by = {r['name']: r for r in records.learn(b['dir'])[0]}
+    for s in json.load(open(b['dir'] + '/spec.json')):
+        if not s.get('labels'): continue
+        for name, V in records.claims(s):
+            if '#' not in name and len(s['labels']) > 1: continue
+            res = []; g = by.get(name)
+            for r in V:
+                M = MM[records.pool(r['cat']['op'])]; v, und, un, base = M.predict_h(r); mask = ctxbits(M)
+                k = 'refused' if un or [p for p in und if p not in mask] else 'hypothesis' if base else 'model'
+                res.append((k, g is not None and not [p for p in fit.BITS if (v ^ g['bits']) >> p & 1 and p not in mask]))
+            k = max((x[0] for x in res), key=('model', 'hypothesis', 'refused').index)
+            T[k + ('' if k == 'refused' else ' not scorable' if g is None else ' right' if any(x[1] for x in res) else ' WRONG')] += 1
+    return dict(T)
 
 
 def report(v=False):
@@ -224,38 +317,34 @@ def report(v=False):
     for k, s in skip.items(): print('left out, %s: %s' % (k, dict(s)))
     for c, R in pools.items():
         cl = 'float' if 'float' in c else c; M = fit.Model(R, floats=cl == 'float'); t = M.table()
+        if 'shared' in c: print('\n== %s: %d groups. The vendor keeps operands of neighbouring groups in internal registers here (bits 34-37, 54, 67, 73, 76); optional for an encoder, not solved' % (c, len(R))); continue
         print('\n== %s: %d distinct captured groups, %d constant bits, %d unknown bits' % (c, t['n'], t['const'], len(t['unknown']))); show(t, M, v)
-        form = lambda r: (r['cat']['opcond'], r['cat']['kA'], r['cat']['kB'], r['cat']['kC'])
-        runs = [('5 random folds, 3 seeds', None)] + ([('whole operand form hidden', form)] if c == 'vertex float' else [])
-        for nm, key in runs:
-            tot, miss = Counter(), []
-            for seed in ((1, 2, 3) if key is None else (1,)):
-                s, m = fit.holdout(R, key, seed=seed, cls=cl); tot += s; miss += m
-            n = tot['right'] + tot['wrong'] + tot['refused']
-            print('  held-out %-26s exact %d of %d, wrong %d, refused %d (a value never seen in training); bits right %.2f %%' % (nm, tot['right'], n, tot['wrong'], tot['refused'], 100 * tot['bits right'] / tot['bits']))
-            for x in miss:
-                if x[1] == 'wrong' or v: print('     %s %s %s %s' % x)
-        if any(r['held'] for r in R):                                         # the split fixed when the captures were made
-            tr = [r for r in R if not r['held']]; M2 = fit.Model(tr, floats=cl == 'float'); s, m = Counter(), []
-            for r in R:
-                if r['held']: fit.score(M2, r, s, m, cl)
-            print('  held-out %-26s exact %d of %d, wrong %d, refused %d' % ('original held-out/blind set', s['right'], s['right'] + s['wrong'] + s['refused'], s['wrong'], s['refused']))
+        line = lambda s: 'model %d right, %d WRONG; hypothesis %d right, %d wrong; refused %d' % tuple(s[k] for k in ('model right', 'model wrong', 'hypothesis right', 'hypothesis wrong', 'refused'))
+        tot = Counter()
+        for seed in (1, 2, 3): tot += fit.holdout(R, None, seed=seed, cls=cl)[0]
+        print('  held-out, 5 random folds x 3 seeds: ' + line(tot))
+        s, m = fit.holdout(R, lambda r: r['prog'], cls=cl); print('  held-out, a whole program shape hidden: ' + line(s))
+        if v: [print('     %s %s %s %s' % x) for x in m]
+        domain(R)
     for k, s in skip.items():
         for x in s:
             if 'CONTRADICTION' in x: print('\n%s: %s  (its register fields do NOT hold on every capture)' % (k, x))
     print('\n== constant operands: one code per value in every slot and stage?')
-    T = defaultdict(lambda: defaultdict(list))
+    T = defaultdict(lambda: defaultdict(list)); lit = set()
     for c in pools:
         if 'float' in c:
+            for r in pools[c]:                                       # not a table entry: bit 15 clear = a register the driver filled
+                if r['src'].get('A', '')[:2] == 'K:' and not r['bits'] >> 15 & 1: lit.add(r['src']['A'][2:])
             for k, x in fit.constants(pools[c]).items():
                 for a, b in x.items(): T[k][a] += [(c[:1], y[0]) for y in b]
     for k, x in sorted(T.items(), key=lambda z: float(z[0])):
-        print('  %-9s %s' % (k, '; '.join('index %d %s: %s' % (a[0], 'f32' if a[1] else 'f16 %s half' % ('high' if a[2] else 'low'), ' '.join('%s.%s x%d' % (('compute', 'vertex')[s == 'v'], y, n) for (s, y), n in sorted(Counter(b).items()))) for a, b in x.items()) + ('  CONTRADICTION' if len(x) > 1 else '')))
+        print('  %-9s %s' % (k, '; '.join('index %d %s: %s' % (a[0], 'f32' if a[1] else 'f16 %s half' % ('high' if a[2] else 'low'), ' '.join('%s.%s x%d' % (('compute', 'vertex')[s == 'v'], y, n) for (s, y), n in sorted(Counter(b).items()))) for a, b in x.items()) + ('  (not in the table: loaded into this register)' if k in lit else '  CONTRADICTION' if len(x) > 1 else '')))
+    print('\n== families without slot labels (solved by position; too few captures of one shape = open)')
     for f, x in positional(pos).items():
-        print('\n== family %s (by position): %d programs, %d of the common shape, %d shapes' % (f, x['programs'], x['same'], x['shapes']))
+        big = [i for i, M in enumerate(x['models']) if M and not M.small and x['same'] >= 8]
+        print('  %-9s %2d programs, %d of the common shape (%d groups), %d shapes%s' % (f, x['programs'], x['same'], x['shape'], x['shapes'], '' if big else ': open'))
         for i, M in enumerate(x['models']):
-            if M and (v or any(y['field'][:3] == 'reg' and any(y['bits']) for y in M.table()['fields']) or M.table()['unknown']): print(' group %d' % i); show(M.table(), M, v)
-        print('  held-out groups right/wrong/refused', pos_score(x))
+            if M and (v or i in big): print('   group %d' % i); show(M.table(), M, v)
 
 
 def selftest():
@@ -267,8 +356,8 @@ def selftest():
     for seed in range(5):                                                      # negative control
         R = copy.deepcopy(pools['float']); rnd = random.Random(seed); lab = [(r['num'], r['src'], r['cat'], r['ctx']) for r in R]; rnd.shuffle(lab)
         for r, x in zip(R, lab): r['num'], r['src'], r['cat'], r['ctx'] = x
-        d = [f['field'] for f in fit.Model(R).table()['fields'] if f['status'] == 'decoded']; s, _ = fit.holdout(R); bad += bool(d) + s['right']
-        print('shuffled labels, seed %d: decoded %s, held-out exact %d of %d' % (seed, d, s['right'], len(R)))
+        d = [f['field'] for f in fit.Model(R).table()['fields'] if f['status'] == 'decoded']; s, _ = fit.holdout(R); bad += bool(d) + s['model right'] + s['hypothesis right']
+        print('shuffled labels, seed %d: decoded %s, held-out exact %d of %d' % (seed, d, s['model right'] + s['hypothesis right'], len(R)))
     print('OK' if not bad else 'FAILED'); return int(bad > 0)
 
 
@@ -293,5 +382,5 @@ def defaults():
 
 if __name__ == '__main__':
     a = sys.argv[1:]
-    if not a or a[0] not in ('next', 'take', 'report', 'defaults', 'selftest') or a[0] == 'take' and len(a) < 2: print(__doc__); sys.exit(2)
-    sys.exit({'next': lambda: next_(*a[1:2]), 'take': lambda: take(a[1]), 'report': lambda: report('-v' in a), 'defaults': defaults, 'selftest': selftest}[a[0]]())
+    if not a or a[0] not in ('next', 'take', 'report', 'defaults', 'selftest', 'backtest') or a[0] == 'take' and len(a) < 2: print(__doc__); sys.exit(2)
+    sys.exit({'next': lambda: next_(*a[1:2]), 'take': lambda: take(a[1]), 'report': lambda: report('-v' in a), 'defaults': defaults, 'selftest': selftest, 'backtest': backtest}[a[0]]())
