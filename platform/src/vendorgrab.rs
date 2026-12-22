@@ -208,7 +208,11 @@ pub struct GrabCompiler {
     /// How long the pass that starts a draw waits for it.
     pub wait: std::time::Duration,
     in_flight: Option<(ProgKey, std::time::Instant)>,
+    /// What reads a draw's memory: [`vcown::find`], or [`vcown::find_programs`].
+    pub find: Find,
 }
+
+pub type Find = fn(&Snapshot) -> Result<VendorFound, String>;
 
 struct Worker {
     to: std::sync::mpsc::Sender<ProgKey>,
@@ -239,13 +243,13 @@ impl GrabCompiler {
                 .ok()?;
             Some(Worker { to, from })
         });
-        GrabCompiler { worker, cache: Vec::new(), draws_run: 0, retries: Vec::new(), wait: std::time::Duration::from_millis(1000), in_flight: None }
+        GrabCompiler { worker, cache: Vec::new(), draws_run: 0, retries: Vec::new(), wait: std::time::Duration::from_millis(1000), in_flight: None, find: vcown::find }
     }
 
     /// Takes a finished draw's result into the cache (or the retry count).
     fn take(&mut self, key: ProgKey, r: Result<Snapshot, String>) {
         self.in_flight = None;
-        let r = r.and_then(|s| vcown::find(&s)).map(Arc::new).map_err(|e| {
+        let r = r.and_then(|s| (self.find)(&s)).map(Arc::new).map_err(|e| {
             // The same pipeline gives these on some boots and a good draw on others (displayPresent, 2026-12-21/22: the
             // snapshot can be another kick's), so they are tried again.
             let passing = ["reach: state block not mapped", "vendor: state block", "vendor: no USC program reached"];
@@ -297,7 +301,7 @@ impl GrabCompiler {
     }
 
     /// The result for `key`, starting its draw where none is in flight; `Err(retry)` while it is not known.
-    fn lookup(&mut self, key: &ProgKey) -> Result<Arc<VendorFound>, String> {
+    pub fn lookup(&mut self, key: &ProgKey) -> Result<Arc<VendorFound>, String> {
         if let Some(r) = self.cached(key) {
             return r;
         }
@@ -351,15 +355,20 @@ pub const RETRY: &str = "retry: ";
 /// The phone's draw runner (off unless `SMELT_HYBRID` is set): the interposer is installed just before gpu-host's
 /// Vulkan device is made (`offload::before_device`), the draw is gpu-host's own `offload::scratch_draw`.
 pub fn phone_draw() -> Option<Box<dyn VendorDraw>> {
+    phone_draw_for(vcown::find)
+}
+
+/// [`phone_draw`] for a [`GrabCompiler`] that reads with `find`: of several kicks, the first it takes.
+pub fn phone_draw_for(find: Find) -> Option<Box<dyn VendorDraw>> {
     use reims_vgpu_vulkan::offload::{self, Mode};
     if Mode::parse(std::env::var("SMELT_HYBRID").ok().as_deref()) == Mode::Off {
         return None;
     }
     offload::set_before_device(crate::vgrab_phone::install_interposer);
-    Some(Box::new(PhoneDraw))
+    Some(Box::new(PhoneDraw(find)))
 }
 
-struct PhoneDraw;
+struct PhoneDraw(Find);
 
 fn same_fn(k: &crate::objects::FnRef, r: &reims_vgpu_vulkan::offload::RecFn) -> bool {
     r.library_hash == Some(k.library_hash) && r.name == k.function && r.constants == k.constants
@@ -392,7 +401,7 @@ impl VendorDraw for PhoneDraw {
                 if snaps.is_empty() {
                     return Err(format!("{RETRY}no 16x16 kick among the snapshots"));
                 }
-                let k = snaps.iter().position(|s| vcown::find(s).is_ok());
+                let k = snaps.iter().position(|s| (self.0)(s).is_ok());
                 eprintln!("smelt-hybrid: vendorgrab: {} snapshot(s), usable {k:?}", snaps.len());
                 // SMELT_GRAB_DUMP=dir: the first eight scratch draws' raw snapshots, one folder per kick, to study off the phone.
                 static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
