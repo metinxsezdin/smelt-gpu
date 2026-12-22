@@ -69,6 +69,14 @@ fn run(
     let f = f.map_err(|e| ("?".into(), e.to_string()))?;
     let st = format!("{:?}", f.stage).to_lowercase();
     if !coll.is_empty() {
+        if std::env::var("CENSUS_DUMP").is_ok() {
+            // local inspection only (stderr), as below: the IR with placeholders where a refused instruction was
+            if let Ok(g) = passes::optimise(&f) {
+                for (i, x) in g.insts.iter().enumerate() {
+                    eprintln!("{i}: {:?} {:?}", x.ty, x.op);
+                }
+            }
+        }
         // further refusals behind these are not meaningful (placeholders): report the lowering list only
         return Err((st, coll.join(" ;; ")));
     }
@@ -199,6 +207,18 @@ fn run(
         }
         _ => f,
     };
+    // CENSUS_C0 = "FORMAT;WRITEMASK;off" or "FORMAT;WRITEMASK;srcRgb,dstRgb,srcA,dstA,opRgb,opA": colour 0 of the pipeline
+    let c0s = std::env::var("CENSUS_C0").unwrap_or("BGRA8Unorm;15;off".into());
+    let part: Vec<&str> = c0s.split(';').collect();
+    let bf: Vec<u8> = part[2].split(',').filter_map(|x| x.parse().ok()).collect();
+    let c0 = isel::ColourState {
+        format: part[0],
+        write_mask: part[1].parse().expect("write mask"),
+        blend: match bf[..] {
+            [src_rgb, dst_rgb, src_a, dst_a, op_rgb, op_a] => Some(isel::Blend { src_rgb, dst_rgb, src_a, dst_a, op_rgb, op_a }),
+            _ => None,
+        },
+    };
     let res = match f.stage {
         Stage::Vertex => {
             let mut locs: Vec<u32> = f
@@ -299,20 +319,9 @@ fn run(
                     }
                 )
             }) {
-                match std::env::var("CENSUS_PM") {
-                    Ok(_) => Err(smelt_shaderc::Error::Unsupported(
-                        "premultiplied over: no blended capture of the uniform-colour program"
-                            .into(),
-                    )),
-                    Err(_) => isel::select_fragment(&f, isel::FragTarget::RAWTRI_GROWN)
-                        .map(|_| String::new()),
-                }
+                isel::select_fragment_for(&f, isel::FragTarget::RAWTRI_GROWN, &c0).map(|_| String::new())
             } else {
-                varying::select_pixel(&f).and_then(|p| match std::env::var("CENSUS_PM") {
-                    // CENSUS_PM = the format of the premultiplied-over colour 0
-                    Ok(fmt) => isel::premul_over(&p.words, &fmt).map(|_| String::new()),
-                    Err(_) => Ok(String::new()),
-                })
+                varying::select_pixel_for(&f, &c0).map(|_| String::new())
             }
         }
         _ => return Err((st, "not a vertex or fragment function".into())),

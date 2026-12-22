@@ -415,6 +415,8 @@ pub fn frag_job(j: &FragJob) -> Result<DrawProg, String> {
 pub enum ConstSrc {
     F32 { binding: u32, byte: u32 },
     HalfToF32 { binding: u32, byte: u32 },
+    /// A constant of the shader (f32 bits), no buffer read.
+    Bits(u32),
 }
 
 /// The compiler's description of the block: one entry per 32-bit word, in order.
@@ -464,6 +466,10 @@ pub fn commit_const_block<'a>(b: &ConstBlock, bound: &dyn Fn(u32) -> Option<Boun
         let (binding, byte, size) = match *w {
             ConstSrc::F32 { binding, byte } => (binding, byte, 4usize),
             ConstSrc::HalfToF32 { binding, byte } => (binding, byte, 2usize),
+            ConstSrc::Bits(x) => {
+                out.push(x);
+                continue;
+            }
         };
         let buf = bound(binding).ok_or(format!("refused: word {i}: nothing bound at fragment buffer {binding}"))?;
         if buf.gpu_writable {
@@ -766,6 +772,9 @@ mod tests {
         let bound = |i: u32| match i { 1 => Some(BoundBuf { bytes: &b1, gpu_writable: false }), 2 => Some(BoundBuf { bytes: &b2, gpu_writable: false }), _ => None };
         assert_eq!(commit_const_block(&blk, &bound).unwrap(), vec![0.25f32.to_bits(), 0.71923828125f32.to_bits()]);
         let e = |b: ConstBlock| commit_const_block(&b, &bound).unwrap_err();
+        // a shader constant needs no buffer (the 1.0 of a moved channel, compiler varying::select_pixel)
+        let k = ConstBlock { words: vec![ConstSrc::HalfToF32 { binding: 1, byte: 148 }, ConstSrc::Bits(0x3f80_0000)] };
+        assert_eq!(commit_const_block(&k, &bound).unwrap()[1], 0x3f80_0000);
         assert!(e(ConstBlock { words: vec![ConstSrc::F32 { binding: 2, byte: 2 }] }).contains("aligned"));
         assert!(e(ConstBlock { words: vec![ConstSrc::HalfToF32 { binding: 1, byte: 159 }] }).contains("aligned"));
         assert!(e(ConstBlock { words: vec![ConstSrc::F32 { binding: 2, byte: 8 }] }).contains("outside"));

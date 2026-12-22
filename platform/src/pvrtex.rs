@@ -86,6 +86,7 @@ pub fn const_src(w: BlockWord) -> ConstSrc {
     match w {
         BlockWord::F32 { binding, byte } => ConstSrc::F32 { binding, byte },
         BlockWord::HalfToF32 { binding, byte } => ConstSrc::HalfToF32 { binding, byte },
+        BlockWord::Bits(x) => ConstSrc::Bits(x),
     }
 }
 
@@ -119,6 +120,9 @@ pub fn fin_frag_job(
     }
     if prog.block.is_empty() {
         return Err("refused: fin_frag_job requires a non-empty PixelProgram.block".into());
+    }
+    if prog.block_reg != smelt_shaderc::isel::FIN_BLOCK_REG {
+        return Err(format!("refused: fin_frag_job puts the block at sh{}, the program reads it at sh{}", smelt_shaderc::isel::FIN_BLOCK_REG, prog.block_reg));
     }
     let offs = (0..prog.block.len() as u32).map(|i| 4 * i).collect();
     draws::frag_job(&FragJob {
