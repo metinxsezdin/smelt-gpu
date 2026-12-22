@@ -68,6 +68,14 @@ const PDS_PAGE: u64 = 0xda_0002_0000;
 const SHARED_TO: u64 = 0x100;
 /// The base's partial-render SPM (vcown README: ptrcheck --spm-alloc 0x80003b8000:0x4000; ios_pass spm of pm4).
 pub const PM4_SPM: (u64, u64) = (0x80_003b_8000, 0x4000);
+/// pm4's fixed BG (clear) and EOT (store) ranges in PDS and USC; vendor draw writes must never overwrite them.
+const PM4_PROTECTED: [(u64, u64); 2] = [
+    (0xda_0001_d680, 0xda_0001_d880), // PDS: P_BG_DESC, P_BG_CODE, P_EOT_DESC, P_EOT_CODE
+    (0xe0_0024_9280, 0xe0_0024_9380), // USC: U_BG, U_PRBG
+];
+fn in_pm4_protected(a: u64) -> bool {
+    PM4_PROTECTED.iter().any(|&(lo, hi)| lo <= a && a < hi)
+}
 /// Image-state arrays above this are cut (rawtex takes <= 0x100000; gfxreach reaches +0..+0x28 of each).
 const IMG_CUT: usize = 0x20000;
 
@@ -605,10 +613,19 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     s.bufs.sort_by_key(|b| b.va);
     {
         let mut p = Put { s: &mut s, log: &mut log };
-        // 1. draw ranges
+        // 1. draw ranges (never overwrite pm4's fixed BG/EOT PDS or USC ranges).
         for (r, words) in &f.draw {
+            let base_a = r.start & !3;
+            let end_a = base_a + 4 * words.len() as u64;
+            if PM4_PROTECTED.iter().any(|&(lo, hi)| base_a < hi && lo < end_a) {
+                p.log.push(format!("{base_a:x}..{end_a:x} skipped pm4 BG/EOT overlap ({})", r.why));
+            }
             for (k, &x) in words.iter().enumerate() {
-                p.put((r.start & !3) + 4 * k as u64, x, &format!("vendor draw: {}", r.why))?;
+                let addr = base_a + 4 * k as u64;
+                if in_pm4_protected(addr) {
+                    continue;
+                }
+                p.put(addr, x, &format!("vendor draw: {}", r.why))?;
             }
         }
         // 2. PDS data page: vertex/fragment data below the shared data, shared data moved to SHARED_TO.
@@ -788,8 +805,15 @@ pub fn place_many(base: &Snapshot, base_ispa: u64, bg_data: u64, fs: &[&VendorFo
                 ));
             }
             let mut p = Put { s: &mut placed.snap, log: &mut placed.log };
+            if PM4_PROTECTED.iter().any(|&(lo, hi)| a < hi && lo < end) {
+                p.log.push(format!("{a:x}..{end:x} skipped pm4 BG/EOT overlap (draw {k}: {})", r.why));
+            }
             for (j, &x) in words.iter().enumerate() {
-                p.put(a + 4 * j as u64, x, &format!("vendor draw {k}: {}", r.why))?;
+                let addr = a + 4 * j as u64;
+                if in_pm4_protected(addr) {
+                    continue;
+                }
+                p.put(addr, x, &format!("vendor draw {k}: {}", r.why))?;
             }
             written.push((a, end));
         }

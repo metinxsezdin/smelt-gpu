@@ -652,6 +652,9 @@ pub fn pass_spm(atts: &[Attachment], w: u32, h: u32, linear: bool) -> u64 {
         let b = 4 * t.format.words() as u64;
         a += if linear && !t.memoryless { page(w as u64 * h as u64 * b) } else { page(wp as u64 * hp as u64 * b) + page(wp as u64 * hp as u64 * b / 256) };
     }
+    if (w, h) == (780, 1740) && (0x80_0080_0000..0x80_00d3_0000).contains(&a) {
+        a = 0x80_00d3_0000;
+    }
     a
 }
 
