@@ -292,6 +292,11 @@ pub fn build(p: &Pass, at: &Place) -> Result<Built, String> {
     if p.draws.is_empty() {
         return Err("refused: a pass without draws".into());
     }
+    // State and record addresses are stream words >> 2 from 0x8000000000, PDS data 32-bit heap offsets.
+    let heap = |a: u64, base: u64, size: u64| a >= base && a < base + size;
+    if !heap(at.consts, GEN, 1 << 34) || !heap(at.pds_data, PDS, 1 << 32) || at.stream >> 32 != 0xeb {
+        return Err(format!("refused: places {at:x?} outside the heaps the stream can name"));
+    }
     let mut b = Built::default();
     let mut s: Vec<u32> = Vec::new();
     // Where the written part of each 2 KiB chunk of the stream stops, if it is not full.
@@ -319,9 +324,8 @@ pub fn build(p: &Pass, at: &Place) -> Result<Built, String> {
         if prev.is_some_and(|q| q.viewport != dr.viewport) && !same_pipe {
             return Err(no("viewport and pipeline change together (no capture)"));
         }
-        // One recorded pass has another word 1 (0x04026e00, 16 vertex outputs), and with it another word after its viewport rectangle.
-        if pi.vertex[1] != 0x0402_7e00 {
-            return Err(no(&format!("vertex block word 1 {:08x} (04027e00 in all but one capture)", pi.vertex[1])));
+        if pi.state.item21 & 2 != 0 {
+            return Err(no("state item 21 bit 1 (one recorded pass, whose viewport rectangle ends with 3 instead of 1)"));
         }
         // P1: PDS data.
         let new_vs = !(same_pipe && pi.fetch.bindings.is_empty());
@@ -522,6 +526,9 @@ pub fn build(p: &Pass, at: &Place) -> Result<Built, String> {
     b.blocks.push(Block { part: Part::Term, draw: p.draws.len(), va: b.term, words: w });
     let end = rule(&[((b.term - GEN) >> 2) as u32, 0x0100_c020]);
     b.blocks.push(Block { part: Part::StreamEnd, draw: p.draws.len(), va: at.stream + 4 * s.len() as u64, words: end });
+    if !heap(c.at, GEN, 1 << 34) || !heap(d.at, PDS, 1 << 32) {
+        return Err("refused: the pass runs out of its heap".into());
+    }
     b.stream_bytes = 4 * (s.len() as u64 + 2);
     b.consts_bytes = c.used();
     b.pds_bytes = d.used();
@@ -681,6 +688,7 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
             (0, [a]) => sc = *a,
             (1, [b]) => vp = *b,
             (0, [a, b]) => (sc, vp) = (*a, *b),
+            _ if k == 0 => return Err("no stream starts here (the rest of an older one)".into()),
             _ => return Err(format!("draw {k}: {} rectangles, form {}", rects.len(), f[0])),
         }
         let w = get(i, 2)?;
@@ -727,29 +735,39 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
         };
         // The push block: where the shared program's first DMA reads. A shared program that reads only literals (nearer to the state
         // than a push block's 0x100 bytes) has it, if the fragment program reads one, just below them.
+        let mut none = false;
         let mut first = sd.first().ok_or("memory: shared program without a DMA")?.0;
         if first < st && st - first < 0x100 {
             let low = fd.iter().map(|x| x.0).filter(|&a| a < first && first - a <= 0x1000).min();
             let lit = fd.iter().chain(&sd).map(|x| x.0).filter(|&a| low.is_some_and(|l| a > l) && a <= first).min().unwrap_or(first);
-            first = if low.is_some() { lit - 0x100 } else { return Err(format!("draw {k}: no program reads its push block")) };
+            first = match low {
+                Some(a) if (push_at..push_at + 0x100).contains(&a) => push_at,
+                Some(_) => lit - 0x100,
+                // Nobody reads it: the draw has none for us, and its constants start with the literals.
+                None => {
+                    none = true;
+                    first
+                }
+            };
         }
         let mut push = None;
-        let near = |a: u64| a >> 32 == 0x80 && a < st && st - a < 0x1000;
+        let near = |a: u64| a >= GEN && a < st && st - a < 0x1000;
         if !near(first) {
             return Err(mem(format!("push block at {first:#x}, state at {st:#x}")));
         }
-        if first != push_at {
+        if first != push_at && !none {
             push_at = first;
             push = Some(r(first, 64).ok_or("memory: push block")?);
         }
         // Literal blocks: the other DMA sources between the push block and the state.
-        let mut la: Vec<(u64, usize)> = sd.iter().chain(&fd).filter(|x| x.0 >= push_at + 0x100 && x.0 < st).map(|x| (x.0, (x.1 & 0xfff) as usize)).collect();
+        let in_push = |a: u64| (push_at..push_at + 0x100).contains(&a);
+        let mut la: Vec<(u64, usize)> = sd.iter().chain(&fd).filter(|x| x.0 > push_at && !in_push(x.0) && near(x.0)).map(|x| (x.0, (x.1 & 0xfff) as usize)).collect();
         la.sort();
         la.dedup();
         let to = |l: &[(u64, u32)]| l.iter().map(|&(a, c)| Dma {
             src: match la.iter().position(|x| x.0 == a) {
                 Some(i) => Src::Lit(i),
-                None if a >= push_at && a < push_at + 0x100 => Src::Push((a - push_at) as u32),
+                None if in_push(a) => Src::Push((a - push_at) as u32),
                 None => Src::Va(a),
             },
             reg: c >> 13 & 0xfff,
