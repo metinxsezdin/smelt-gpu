@@ -333,13 +333,18 @@ mod draw {
             hidden(d).into_iter().filter(|h| h.0 != d.layout.image && !(ts && h.0 >= TS.0 && h.0 < TS.0 + TS.1)).collect()
         }
         /// A buffer of the job's that a session would not hold, or a texture's address would hide, and what lies there: its GPU
-        /// would read zeros or another's bytes at the address. shadow125 hung on one, the draw's state block.
+        /// would read zeros or another's bytes at the address. shadow125 hung on one, the draw's state block. A page the draw no
+        /// longer reads may lie under the target, which keeps the address mapped (1321 frames of shadow124 were so).
         pub fn lost(d: &Desc, snap: &Snapshot, textures: &[Tex]) -> Option<String> {
             let mut over: Vec<(u64, u64, &str)> = gpu_only(d, snap).iter().map(|h| (h.0, h.1, h.3)).collect();
             over.extend([(d.layout.image, d.layout.image_size, "the target"), (VA_SPILL, 0x24_0000, "the spill buffer")]);
             over.extend(textures.iter().map(|t| (t.va, t.len, "a texture")));
             snap.bufs.iter().filter(|b| !is_ts(b)).find_map(|b| {
-                let o = over.iter().find(|o| overlap((b.va, 4 * b.words.len() as u64), (o.0, o.1)))?;
+                let r = (b.va, 4 * b.words.len() as u64);
+                let o = over.iter().find(|o| overlap(r, (o.0, o.1)))?;
+                if o.0 == d.layout.image && r.0 >= o.0 && r.0 + r.1 <= o.0 + o.1 && crate::guest_tex::unread(snap, b.va) {
+                    return None;
+                }
                 Some(format!("the job's buffer {:#x} lies under {} ({:#x}+{:#x})", b.va, o.2, o.0, o.1))
             })
         }
@@ -610,6 +615,17 @@ mod draw {
                 assert!(why(0).unwrap().contains("a texture") && why(1).unwrap().contains("the target") && why(2).unwrap().contains("the spill"));
                 assert!(why(3).is_some() && why(4).is_none());
                 assert_eq!(lost(&d, &one(&snap.bufs[0]), &[]), None);
+                // The scratch draw's vertices, once replaced, may lie under the target; nothing else, and nowhere else.
+                let mut under = one(&b(d.layout.image + 0x7_3000, 0x333));
+                assert!(lost(&d, &under, &[]).is_some());
+                let pushed = |va: u64| vec![(va - 0x8000_0000) as u32, 0x7f];
+                under.parts.insert(crate::guest_tex::UNREAD, pushed(d.layout.image + 0x7_0000));
+                assert_eq!(lost(&d, &under, &[]), None);
+                under.parts.insert(crate::guest_tex::UNREAD, pushed(d.layout.image + 0x6_3000));
+                assert!(lost(&d, &under, &[]).is_some());
+                under.bufs[0].va = VA_SPILL;
+                under.parts.insert(crate::guest_tex::UNREAD, pushed(VA_SPILL));
+                assert!(lost(&d, &under, &[]).unwrap().contains("the spill"));
             }
 
             /// The recorder, which notes the descriptors imported (each of 0x530000 bytes, the screen's of the target's) and the kicks,
@@ -732,6 +748,12 @@ mod draw {
 
 pub use draw::classify;
 pub use draw::job::Timing;
+
+/// `draw::job::lost` for a job with no texture.
+#[cfg(test)]
+pub(crate) fn lost(d: &Desc, snap: &Snapshot) -> Option<String> {
+    draw::job::lost(d, snap, &[])
+}
 
 /// Metal's pixel formats the executor renders to.
 const BGRA8: u64 = 80;

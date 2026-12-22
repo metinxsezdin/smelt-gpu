@@ -377,7 +377,7 @@ mod gpu {
     impl ReplayKicker {
         /// The job `snap` is submitted as (None: as it is) and its Desc: a function of `snap`, the kicker's Desc and view, and the
         /// process's `SMELT_KICK_*` settings.
-        fn patch(&self, snap: &Snapshot) -> (Desc, Option<Snapshot>) {
+        pub(crate) fn patch(&self, snap: &Snapshot) -> (Desc, Option<Snapshot>) {
             let view = self.view;
             let mut desc = self.desc.clone();
             // pm4's per-render state record is at 0x80_0002_0e00 (TA +0x18/+0x1c), whereas Desc::new defaults to
@@ -682,7 +682,11 @@ mod gpu {
                     (if timed_out { FenceWait::TimedOut } else { FenceWait::Failed }, kick_start)
                 }
                 // Nothing was sent to the kernel.
-                Err(ExecError::Overlap(why)) => return Err(Step::Refuse(why)),
+                Err(ExecError::Overlap(why)) => {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| eprintln!("smelt-hybrid: session: the job is refused, Vulkan draws: {why}"));
+                    return Err(Step::Refuse(why));
+                }
                 Err(e) => return Err(Step::Fault(format!("kick: {e:?}"))),
             };
             Ok(Kicked { fence: Box::new(Decided(fence)), kick_start, kicked })
@@ -1453,6 +1457,43 @@ mod tests {
         assert_eq!(fl(0x80_0f00_0000 + 16 * 5, 4), [12.0, 13.0, 14.0, 15.0]); // the last index, 3
         assert_eq!(fl(0x80_0f00_0800 + 8 * 3, 2), [4.0, 5.0]); // the fourth, 2
         assert!(crate::guest_tex::bind_present_vertices(&mut s, &[d]).unwrap_err().contains("not the scratch draw's"));
+    }
+
+    /// The real display job, and the same with one more page where shadow125 had its state block: the base's own buffers move out of
+    /// its way, the page is kept, and not a word of the TA command, the 3D command or any other buffer changes.
+    #[test]
+    fn a_page_where_the_readback_buffer_was_changes_no_word_of_the_job() {
+        use smelt_cmd::desc::{Desc, Format, Target, Tiling};
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let sp = std::path::PathBuf::from(sp);
+        let g = sp.join("hybrid/shadow1/kick/shadow103/smelt-grab/1-displayPresentVertex-displayPresentFragment-0");
+        if !g.join("tri_va.bin").exists() { return println!("SKIP: no shadow103") }
+        let mut base = IosBase::load_pm4(&sp.join("ios3pm/pm4")).unwrap();
+        base.size = (780, 1740);
+        let f = crate::vcown::find(&Snapshot::load_tri(&g).unwrap()).unwrap();
+        let job = crate::vcown::place(&base.snap, base.ispa_slots[0], base.places.bg_data, &f).unwrap().snap;
+        let mut more = job.clone();
+        const PAGE: u64 = 0x80_032c_5000;
+        more.bufs.push(Buf { va: PAGE, flags: 0x333, words: vec![7; 0x400] });
+        more.bufs.sort_by_key(|b| b.va);
+        // SAFETY: never read, as nothing is submitted.
+        let region = unsafe { crate::pvrexec::HostRegion::new(std::ptr::null_mut(), 0, None) };
+        let exec = crate::pvrexec::PvrExecutor::new(Box::new(|| Err("no phone".into())), "".into(), Default::default(), region);
+        let mut desc = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Rgba8 });
+        desc.layout.image = ReplayKicker::target_va_for(&base);
+        let mut k = ReplayKicker::new(Arc::new(exec), desc, Default::default(), &base).unwrap();
+        k.set_screen(3, (780, 1740), 800).unwrap();
+        let ((da, a), (db, b)) = (k.patch(&job), k.patch(&more));
+        let (a, mut b) = (a.unwrap(), b.unwrap());
+        assert_eq!((da.layout.vertex, da.layout.readback), (0x80_0300_0000, 0x80_0300_1000));
+        assert_eq!((db.layout.vertex, db.layout.readback), (0x80_0a00_0000, 0x80_0a00_1000));
+        assert_eq!([crate::pvrexec::lost(&da, &a), crate::pvrexec::lost(&db, &b)], [None, None]);
+        assert!(crate::pvrexec::lost(&da, &b).unwrap().contains("rawtri readback"), "what shadow125 submitted");
+        assert_eq!(smelt_cmd::build::ta(&da, 0x1234).words, smelt_cmd::build::ta(&db, 0x1234).words);
+        let i = b.bufs.iter().position(|b| b.va == PAGE).unwrap();
+        assert_eq!(b.bufs.remove(i).words, [7; 0x400]);
+        assert_eq!(a.parts, b.parts);
+        assert_eq!(a.bufs, b.bufs);
     }
 
     /// An entry that is, or could be part of, the words `patch` looks for is never written in after it.

@@ -152,4 +152,6 @@ Fences: 5 ms limit, then stop (nothing freed). Any failure poisons every open co
 - **The job itself had lost the draw's state block** [log, src]. It was at 0x80032c5020, and `ReplayKicker::patch` puts the base's unused readback buffer at
   0x8003001000+0x550000; a session silently left out every page under such a buffer. So the TA read zeros there. All 20 earlier runs with a kick had the
   block below 0x8003000000. That this caused the 63 ms TA is [inf] (a wrong state record gave a 60 ms TA before, shadow58 to 62); a first session would have had the same job.
-  Now the buffer goes where the snapshot has nothing (`clear_of`), and a page with no place refuses the frame by name (`draw::job::lost`).
+  Now the buffer goes where the snapshot has nothing (`clear_of`; no word of the job names it), and a page with no place refuses the frame by name
+  (`draw::job::lost`). One kind may stay without a place: the scratch draw's replaced vertices under the target, as in shadow120, 122, 124 [log].
+  Shadow mode (`render`) has the first correction only: it still skips an overlapped page and submits.
