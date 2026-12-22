@@ -12,7 +12,7 @@
 //! - A slot's memory changes only when its job is done and its picture let go.
 //! - Two jobs can fly at once only in two slots, so in two address spaces: nothing of one is mapped in the other. Nobody asks for that yet, and it has not
 //!   run on the phone. A job that reads another's target waits for it on the CPU.
-//! - No slot runs a program where it had another one: such a job gets another slot. New words of data at an old address are what every job after the first
+//! - No slot runs a program where it had another one, or none: such a job gets another slot, so each new compile makes one. New words of data at an old address are what every job after the first
 //!   brings; that the GPU sees them is known of the screen's session for an image entry, of the rest only by the first run.
 //! - Pages the GPU writes are found by reading back, and written whole before each kick.
 //! - Any error after the first call for a job ends the session and the executor, and nothing of either is freed.
@@ -111,8 +111,10 @@ const UNUSED_VA: u64 = 0x80_0c00_0000;
 /// The most memory a job has, and a slot holds, of all its jobs: one that would grow past it makes room for a new one.
 const JOB_MOST: u64 = 0x700_0000;
 const HELD_MOST: u64 = 0x800_0000;
-/// After each of a slot's first jobs, and later at every power of two, all its memory is read back; after the others one page.
+/// With `SMELT_UI_LOOK=0`: after each of a slot's first jobs, and later at every power of two, all its memory is read back; after the others one page.
 const LEARN: u32 = 3;
+/// The pages the GPU writes in every job with the tail pointer array at its old place (shadow118 and all screen sessions after it).
+const OLD_TAIL_PAGES: [u64; 3] = [0x80_0002_0000, 0x80_0002_1000, 0x80_0002_2000];
 
 /// Addresses the GPU runs programs from: USC and PDS code, and the 0xed entries that name them. The PDS buffer at 0xda00020000 is data.
 fn code(va: u64) -> bool {
@@ -137,12 +139,17 @@ pub struct Settings {
     pub slots: usize,
     /// `SMELT_UI_TAILS=1`: the tail pointer array in the buffer the vendor gives it (`Layout::extra`), not over pm4's state record.
     pub tails: bool,
+    /// All of a slot's memory is read back after every job, so no job runs on a page the GPU changed unseen. `SMELT_UI_LOOK=0`: see [`LEARN`].
+    pub look: bool,
+    /// `SMELT_UI_APPEND=1`: a slot also takes a job that has new programs where it held zeros. Else each new compile brings a new slot.
+    pub append: bool,
 }
 
 impl Settings {
     fn from_env() -> Settings {
         let var = |k: &str| std::env::var(k).ok();
-        Settings { slots: var("SMELT_UI_SLOTS").and_then(|v| v.trim().parse().ok()).unwrap_or(3).clamp(1, 6), tails: var("SMELT_UI_TAILS").is_some_and(|v| v == "1") }
+        Settings { slots: var("SMELT_UI_SLOTS").and_then(|v| v.trim().parse().ok()).unwrap_or(3).clamp(1, 6), tails: var("SMELT_UI_TAILS").is_some_and(|v| v == "1"),
+            look: var("SMELT_UI_LOOK").is_none_or(|v| v != "0"), append: var("SMELT_UI_APPEND").is_some_and(|v| v == "1") }
     }
 }
 
@@ -174,6 +181,9 @@ enum State {
 
 /// One address space, and the job in it. Its memory changes only while it is [`State::Free`]: so never before the fence of the job that reads it.
 struct Slot {
+    /// Which it was of those made.
+    number: u32,
+    settings: Settings,
     ground: Ground,
     held: BTreeMap<u64, Held>,
     contexts: (Vec<u32>, Vec<u32>),
@@ -286,7 +296,7 @@ impl Session {
             Some(i) => i,
             None => {
                 let began = Instant::now();
-                let made = open().map_err(ExecError::Kmd).and_then(|t| Slot::new(t, &d, j.snap, frag, geom, self.settings.tails));
+                let made = open().map_err(ExecError::Kmd).and_then(|t| Slot::new(t, &d, j.snap, frag, geom, self.settings, self.made + 1));
                 match made {
                     Ok(s) => self.slots.push(s),
                     Err(e) => return self.end(e),
@@ -367,7 +377,7 @@ impl Session {
 }
 
 impl Slot {
-    fn new(t: Box<dyn Transport>, d: &Desc, snap: &Snapshot, frag: &[u32], geom: &[u32], own_tails: bool) -> Result<Slot, ExecError> {
+    fn new(t: Box<dyn Transport>, d: &Desc, snap: &Snapshot, frag: &[u32], geom: &[u32], settings: Settings, number: u32) -> Result<Slot, ExecError> {
         let target = Arc::new(pages(d.layout.image_size as usize)?);
         // SAFETY: `target` is kept in the slot, which lives until its `close` or for good (`Session::end`); on an error it is leaked here.
         let ground = match unsafe { Ground::open(t, d, snap, target.ptr()) } {
@@ -379,10 +389,10 @@ impl Slot {
         };
         // Vendor captures, 60 sizes: the array of the data set a kick uses lies behind the state record in small passes, else in a buffer of its own
         // (0x10000 bytes at 780x1740, right behind the TA's). `Layout::extra` is that buffer.
-        let extra = (own_tails && d.layout.extra_size != 0).then_some(d.layout.extra);
+        let extra = (settings.tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
-        let mut s = Slot { ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, tails,
-            dirty: BTreeSet::new(), next: 0, jobs: 0, used: 0, state: State::Free };
+        let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, tails,
+            dirty: if tails.is_none() { OLD_TAIL_PAGES.into() } else { BTreeSet::new() }, next: 0, jobs: 0, used: 0, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let r = s.hold(snap).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
             if snap.bufs.iter().any(is_ts) {
@@ -409,14 +419,14 @@ impl Slot {
         })
     }
 
-    /// Whether the job runs no program from an address where this address space already had another: whether the GPU then sees the new words
-    /// at once was never measured. A clearing and a loading pass have different programs at one place (`fixed::U_BG`), so each has its slot.
+    /// Whether the job runs no program from an address where this address space already had another, or zeros the GPU may have read with a program or
+    /// an entry beside them: whether it then sees the new words at once was never measured. A clearing and a loading pass have different programs at one place (`fixed::U_BG`), so each has its slot.
     fn takes(&self, snap: &Snapshot) -> bool {
         let new = |b: &Buf| 4 * b.words.len() - self.parts(b.va, 4 * b.words.len() as u64).map(|p| 4 * p.3).sum::<usize>();
         let held: usize = self.held.values().map(|h| 4 * h.words.len()).sum();
         (held + snap.bufs.iter().map(new).sum::<usize>()) as u64 <= HELD_MOST && snap.bufs.iter().filter(|b| code(b.va)).all(|b| self.parts(b.va, 4 * b.words.len() as u64).all(|(a, at, va, n)| {
             let (old, new) = (&self.held[&a].words[at..at + n], &b.words[((va - b.va) / 4) as usize..][..n]);
-            old == new || old.iter().zip(new).all(|(&o, &n)| o == n || o == 0)
+            old == new || old.iter().zip(new).all(|(&o, &n)| o == n || o == 0 && self.settings.append)
         }))
     }
 
@@ -458,7 +468,7 @@ impl Slot {
     fn write(&mut self, snap: &Snapshot) -> Result<(), ExecError> {
         debug_assert!(matches!(self.state, State::Free));
         self.hold(snap)?;
-        let mut wrote = 0;
+        let (mut wrote, mut programs) = (0, 0);
         for b in &snap.bufs {
             let parts: Vec<_> = self.parts(b.va, 4 * b.words.len() as u64).collect();
             for (a, at, va, n) in parts {
@@ -479,11 +489,15 @@ impl Slot {
                         g.write_words(at + 64 * k, new);
                         old.copy_from_slice(new);
                         wrote += new.len();
+                        programs += if code(b.va) { new.len() } else { 0 };
                     }
                 }
             }
         }
+        say("slot", self.number as u64);
+        say("job", self.jobs as u64 + 1);
         say("wrote-bytes", 4 * wrote as u64);
+        say("of-programs", 4 * programs as u64);
         say("dirty-pages", self.dirty.len() as u64);
         for &p in &self.dirty {
             if let Some((a, h)) = self.held.range(..=p).next_back()
@@ -539,7 +553,7 @@ impl Slot {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         self.ground.imports.invalidate_all().map_err(kmd)?;
         lap("invalidate");
-        self.look(self.jobs <= LEARN || self.jobs.is_power_of_two());
+        self.look(self.settings.look || self.jobs <= LEARN || self.jobs.is_power_of_two());
         lap("look");
         Ok(t)
     }
@@ -660,7 +674,7 @@ mod tests {
                 let (d, s) = k.finish(&crate::uipass::build(&base, &pipes, ui, None).unwrap().snap, false).map_err(|e| format!("{e:?}")).unwrap();
                 begin();
                 k.exec.run_ui(&d, &s, 0x5a, None).unwrap();
-                LAPS.with_borrow_mut(|l| { let l = l.as_mut().unwrap(); let n = l.said[0].1; l.steps.push(("(kB written)", Duration::from_micros(n >> 10))) });
+                LAPS.with_borrow_mut(|l| { let l = l.as_mut().unwrap(); let n = l.said[2].1; l.steps.push(("(kB written)", Duration::from_micros(n >> 10))) });
                 for (n, us) in steps().unwrap().0 { match kept.iter_mut().find(|x| x.0 == n) { Some(x) => x.1.push(us), None => kept.push((n, vec![us])) } }
                 w.lock().unwrap().kicks.clear();
             }
@@ -951,7 +965,7 @@ mod tests {
         let Some((dir, base, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
         for (slots, connections) in [(3, 2), (1, 6)] {
             let (w, open) = world();
-            let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots, tails: slots == 3 });
+            let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots, tails: slots == 3, look: slots == 3, append: false });
             for i in 0..6 {
                 let (d, snap) = &jobs[i % 2];
                 let t = s.submit(&open, &Job { desc: d, snap, fill: 0x5a, before: None, after: &[] }).unwrap();
@@ -984,7 +998,7 @@ mod tests {
     fn jobs_that_overlap_share_nothing() {
         let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
         let (w, open) = world();
-        let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 3, tails: true });
+        let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 3, tails: true, look: true, append: false });
         let go = |s: &mut Session, i: usize, fill: u8, after: &[u64]| s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill, before: None, after });
         let (a, b, c) = (go(&mut s, 0, 1, &[]).unwrap(), go(&mut s, 0, 2, &[]).unwrap(), go(&mut s, 1, 3, &[]).unwrap());
         assert_eq!(w.lock().unwrap().log, [("kick", 0), ("kick", 1), ("kick", 2)]);
@@ -1019,7 +1033,7 @@ mod tests {
         let run = |fail: Option<usize>, dead_at: Option<usize>| {
             let (w, open) = world();
             w.lock().unwrap().fail = fail;
-            let mut s = Session::with(Limits { wait_ms: 1, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 2, tails: true });
+            let mut s = Session::with(Limits { wait_ms: 1, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 2, tails: true, look: true, append: false });
             // Two at once, the third in the first's place, the fourth where a slot must go.
             let mut e = None;
             let mut flying: Vec<u64> = Vec::new();
@@ -1077,13 +1091,13 @@ mod tests {
             let (w, open) = world();
             // Where the GPU would write: the fake one writes 0xe00 on in a page.
             w.lock().unwrap().writes = vec![at & !0xfff];
-            let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails });
+            let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails, look: true, append: false });
             for _ in 0..3 {
                 let t = s.submit(&open, &Job { desc: d, snap, fill: 0x5a, before: None, after: &[] }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
             }
-            assert_eq!(s.slots[0].dirty.iter().copied().collect::<Vec<_>>(), if tails { vec![] } else { vec![0x80_0002_0000] });
+            assert_eq!(s.slots[0].dirty, if tails { BTreeSet::new() } else { OLD_TAIL_PAGES.into() });
             let mut w = w.lock().unwrap();
             assert_eq!(w.tails, [0x80_0002_0400, 0x80_0002_0b00, at]);
             assert!(w.kicks.iter().all(|k| k.memory == w.kicks[0].memory && k.memory[&OWN].iter().all(|&b| b == 0)));
@@ -1092,12 +1106,46 @@ mod tests {
         assert!(kicks[0].memory == kicks[1].memory && kicks[0].ta == kicks[1].ta && kicks[0].d3 == kicks[1].d3);
     }
 
+    /// A pipeline compiled between two jobs: its programs lie where the slot held zeros. A new slot, unless `append` allows it; data there may change. And a page the
+    /// GPU writes for the first time late is found after that very job.
+    #[test]
+    fn a_new_compile_brings_a_new_slot() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        let (d, snap) = &jobs[0];
+        let with = |at: u64| {
+            let mut s = snap.clone();
+            let (i, k) = s.find(at, 4).unwrap();
+            assert_eq!(s.bufs[i].words[k..k + 4], [0; 4], "{at:#x}");
+            s.bufs[i].words[k..k + 4].fill(7);
+            s
+        };
+        let (usc, entry, data) = (with(crate::uipass::ARENA.usc.1 - 0x100), with(0xed_0000_0000 + 16 * (crate::uipass::ARENA.entries.1 as u64 - 1)), with(crate::uipass::DATA_VA + 0x1000 - 16));
+        for (append, slots) in [(false, [1, 2, 3, 3, 3]), (true, [1, 1, 2, 2, 2])] {
+            let (w, open) = world();
+            let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append });
+            for (n, j) in [snap, &usc, &entry, &entry, &entry].into_iter().enumerate() {
+                if n == 4 { w.lock().unwrap().writes = vec![0x80_0036_3000] }
+                let t = s.submit(&open, &Job { desc: d, snap: j, fill: 0, before: None, after: &[] }).unwrap();
+                s.wait(t).unwrap();
+                s.release(t);
+                // The third lacks the second's program.
+                assert_eq!(s.slots[0].number, slots[n], "job {n}, append {append}");
+            }
+            assert_eq!(s.slots[0].dirty, [0x80_0036_3000].into());
+            let n = s.slots[0].number;
+            let t = s.submit(&open, &Job { desc: d, snap: &data, fill: 0, before: None, after: &[] });
+            // `data` lacks the entry: gone, so another program again.
+            t.unwrap();
+            assert_eq!(s.slots[0].number, n + 1);
+        }
+    }
+
     /// What `submit` refuses before any call, and the windows it takes from `uipass`.
     #[test]
     fn a_job_that_does_not_fit_costs_nothing() {
         let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
         let (w, open) = world();
-        let mut s = Session::with(Limits { wait_ms: 1, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: false });
+        let mut s = Session::with(Limits { wait_ms: 1, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: false, look: true, append: false });
         let (d, snap) = &jobs[0];
         let mut refused = |va: u64, words: usize, flags: u64| {
             let mut j = snap.clone();
