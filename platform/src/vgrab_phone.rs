@@ -6,7 +6,8 @@
 //!   arguments and returns its result with its errno; around it, the bridge calls (0xc0206440) go to an
 //!   [`IoctlLog`] per fd. Installed only through `offload::before_device` (hook on, i.e. `SMELT_HYBRID` set), before
 //!   the device's allocations. Android aarch64 only; elsewhere nothing is patched.
-//! - While [`arm`]ed, each 3D kick (130.10) is snapshot before it is issued (vadump2's `.ta3d`).
+//! - While [`arm`]ed, the scratch draw's own 3D kick (130.10) is read before it is issued (vadump2's `.ta3d`). The driver waits meanwhile, and
+//!   iOS with it: only what the draw reaches is read.
 //! - [`FdPmrMem`]: `mmap(fd, pmr << 12, PROT_READ)` only for flags with 0x10 (CPU read), unmapped after.
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
@@ -15,7 +16,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use smelt_cmd::snap::Snapshot;
 
-use crate::vendorgrab::{BRIDGE_REQ, IoctlLog, KICK_3D, PmrMem};
+use crate::vcown::VendorFound;
+use crate::vendorgrab::{BRIDGE_REQ, Find, IoctlLog, KICK_3D, PmrMem};
 
 pub type IoctlFn = unsafe extern "C" fn(c_int, c_int, *mut c_void) -> c_int;
 
@@ -46,14 +48,40 @@ const MAP_SHARED: c_int = 1;
 #[derive(Default)]
 struct State {
     logs: HashMap<c_int, IoctlLog>,
-    /// `Some` while a scratch draw runs: the arming thread (the scratch draw's) and the snapshots of its 3D kicks.
-    armed: Option<(std::thread::ThreadId, Vec<Snapshot>)>,
-    /// 3D kicks from other threads (iOS's own work) while armed: not snapshot, only counted.
-    others: u32,
+    /// `Some` while a scratch draw runs.
+    armed: Option<Armed>,
 }
-/// Bytes of vendor memory one kick's snapshot reads at most (newest mappings first): the log keeps every mapping
-/// the process ever made, and the read runs inside the vendor's submit (shadow6).
-pub const SNAPSHOT_BUDGET: u64 = 64 << 20;
+
+/// What a scratch draw's kick gave.
+pub struct Grabbed {
+    pub snap: Snapshot,
+    pub found: Result<VendorFound, String>,
+    /// How long the kick was held for the reading.
+    pub took: std::time::Duration,
+    pub bytes: u64,
+}
+
+/// A scratch draw's window: the first 3D kick of a 16x16 target in it is read, the rest only counted. The driver kicks on a thread of its
+/// own (shadow9), so iOS's kicks are in the window too.
+pub struct Armed {
+    find: Find,
+    /// Keep the whole of the driver's memory, not only what `find` asks for (`SMELT_GRAB_DUMP`).
+    whole: bool,
+    taken: bool,
+    pub ours: Option<Grabbed>,
+    /// More kicks of a 16x16 target.
+    pub more: u32,
+    /// Kicks of other sizes: iOS's.
+    pub others: u32,
+    /// The log's records at the kick ([`IoctlLog::counts`]).
+    pub records: (usize, usize, u64),
+}
+
+impl Armed {
+    fn new(find: Find, whole: bool) -> Armed {
+        Armed { find, whole, taken: false, ours: None, more: 0, others: 0, records: (0, 0, 0) }
+    }
+}
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// libc's `ioctl`, as the slots held it before the patch.
 static ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -122,75 +150,47 @@ pub fn pass_through(
 
 fn before(fd: c_int, g: u32, f: u32) {
     if (g, f) == KICK_3D {
-        on_kick(fd, &FdPmrMem::new(fd));
+        on_kick(fd, &FdPmrMem::new(fd), &kick_commands);
     }
 }
 
-/// Snapshots kept per scratch draw: iOS's kicks in the window are among them, `PhoneDraw` picks the usable one.
-const MAX_SNAPS: usize = 4;
+/// TA command +0x84 of a pass on the scratch draw's target: (W-1) | (H-1) << 16.
+const SCRATCH: u32 = 0x000f_000f;
 
-/// A 3D kick on `fd` from the calling thread: snapshot only where it is the armed (scratch draw's) thread, read
-/// off the lock (other threads' bridge calls never wait for the read).
-fn on_kick(fd: c_int, mem: &dyn PmrMem) {
-    let me = std::thread::current().id();
-    let mut log = {
-        let Ok(mut s) = STATE.lock() else { return };
-        let Some(st) = s.as_mut() else { return };
-        match &st.armed {
-            Some((t, a)) => {
-                static KICK_DIAG: AtomicU64 = AtomicU64::new(0);
-                if KICK_DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
-                    eprintln!("smelt-hybrid: vendorgrab-diag: kick on thread {me:?} (armed={t:?}) fd={fd} snaps={}", a.len());
-                }
-                if a.len() >= MAX_SNAPS {
-                    st.others += 1;
-                    return;
-                }
-            }
-            None => return,
-        }
-        let Some(l) = st.logs.get(&fd) else { return };
-        l.clone()
-    };
-    let cmds = kick_commands();
-    let mut snap = log.snapshot_within(mem, SNAPSHOT_BUDGET);
-    if let Some((ta, d3)) = cmds {
-        snap.parts.insert("TA", ta);
-        snap.parts.insert("3D", d3);
-        for va in crate::vcown::pushed_pointers(&snap).unwrap_or_default() {
-            if snap.find(va, 1).is_some() {
-                continue;
-            }
-            match log.read_at(mem, va, crate::vcown::PUSHED_BYTES) {
-                Ok(b) => {
-                    eprintln!("smelt-hybrid: vendorgrab: pushed {va:#x}: {:#x} bytes, {} words not zero", 4 * b.words.len(), b.words.iter().filter(|&&x| x != 0).count());
-                    snap.bufs.push(b);
-                }
-                Err(e) => eprintln!("smelt-hybrid: vendorgrab: pushed {e}"),
-            }
-        }
+/// A 3D kick on `fd`. Of iOS's own kicks only the pass's size is looked at. The reading is done off the lock: other threads' bridge calls
+/// never wait for it.
+fn on_kick(fd: c_int, mem: &dyn PmrMem, commands: &dyn Fn() -> Option<(Vec<u32>, Vec<u32>)>) {
+    let armed = || STATE.lock().is_ok_and(|s| s.as_ref().is_some_and(|s| s.armed.is_some()));
+    if !armed() {
+        return;
     }
-    {
-        static SNAP_DIAG: AtomicU64 = AtomicU64::new(0);
-        if SNAP_DIAG.fetch_add(1, Ordering::Relaxed) < 4 {
-            let (nm, na, nr, np) = log.counts();
-            eprintln!(
-                "smelt-hybrid: vendorgrab-snap: bufs={} m={} a={} r={} p={} skipped={} first={:?}",
-                snap.bufs.len(),
-                nm,
-                na,
-                nr,
-                np,
-                log.skipped.len(),
-                &log.skipped[..log.skipped.len().min(4)]
-            );
+    let start = std::time::Instant::now();
+    let cmds = commands();
+    let (log, find, whole, ta, d3) = {
+        let Ok(mut s) = STATE.lock() else { return };
+        let Some(State { logs, armed: Some(a) }) = s.as_mut() else { return };
+        let Some((ta, d3)) = cmds.filter(|c| c.0.get(0x84 / 4) == Some(&SCRATCH)) else {
+            a.others += 1;
+            return;
+        };
+        if a.taken {
+            a.more += 1;
+            return;
         }
+        let Some(l) = logs.get(&fd) else { return };
+        a.taken = true;
+        a.records = l.counts();
+        (l.clone(), a.find, a.whole, ta, d3)
+    };
+    let (mut snap, found) = log.read_for(mem, HashMap::from([("TA", ta), ("3D", d3)]), find);
+    let bytes = snap.bufs.iter().map(|b| 4 * b.words.len() as u64).sum();
+    if whole {
+        snap.bufs = { log }.snapshot(mem).bufs;
     }
     if let Ok(mut s) = STATE.lock()
-        && let Some((_, a)) = s.as_mut().and_then(|st| st.armed.as_mut())
-        && a.len() < MAX_SNAPS
+        && let Some(a) = s.as_mut().and_then(|st| st.armed.as_mut())
     {
-        a.push(snap);
+        a.ours = Some(Grabbed { snap, found, took: start.elapsed(), bytes });
     }
 }
 
@@ -209,21 +209,16 @@ pub unsafe extern "C" fn hook(fd: c_int, req: c_int, arg: *mut c_void) -> c_int 
     pass_through(fd, req, arg, orig, &before, &after)
 }
 
-/// Snapshots at each 3D kick from now until [`disarm`].
-/// Only the calling thread's kicks count (the scratch draw commits on its own thread, under rt's work lock).
-pub fn arm() {
+/// Reads the scratch draw's kick from now until [`disarm`].
+pub fn arm(find: Find, whole: bool) {
     if let Ok(mut s) = STATE.lock() {
-        let st = s.get_or_insert_with(State::default);
-        st.armed = Some((std::thread::current().id(), Vec::new()));
-        st.others = 0;
+        s.get_or_insert_with(State::default).armed = Some(Armed::new(find, whole));
     }
 }
 
-/// The armed thread's kick snapshots, and the other threads' kicks counted meanwhile.
-pub fn disarm() -> (Vec<Snapshot>, u32) {
-    let Ok(mut s) = STATE.lock() else { return (Vec::new(), 0) };
-    let Some(st) = s.as_mut() else { return (Vec::new(), 0) };
-    (st.armed.take().map(|(_, v)| v).unwrap_or_default(), std::mem::take(&mut st.others))
+/// What came of it.
+pub fn disarm() -> Armed {
+    STATE.lock().ok().and_then(|mut s| s.as_mut()?.armed.take()).unwrap_or(Armed::new(crate::vcown::find, false))
 }
 
 /// Per vendor fd, [`IoctlLog::at_least`] (smelt-surface measurement); empty without the interposer.
@@ -276,8 +271,18 @@ impl PmrMem for FdPmrMem {
         if p as isize == -1 {
             return None;
         }
-        let w = p as *const u32;
-        let words = (off / 4..(off + len) / 4).map(|k| unsafe { std::ptr::read_volatile(w.add(k as usize)) }).collect();
+        // The driver's memory is not cached for the CPU, so each access goes to the memory: 16 bytes at a time where they lie even.
+        let mut words = Vec::with_capacity(len as usize / 4);
+        let (mut at, end) = (off as usize, (off + len) as usize);
+        while at < end {
+            if at % 16 == 0 && at + 16 <= end {
+                words.extend(unsafe { std::ptr::read_volatile(p.byte_add(at) as *const [u32; 4]) });
+                at += 16;
+            } else {
+                words.push(unsafe { std::ptr::read_volatile(p.byte_add(at) as *const u32) });
+                at += 4;
+            }
+        }
         unsafe { munmap(p, maplen as usize) };
         Some(words)
     }
@@ -426,29 +431,43 @@ mod tests {
         assert_eq!(c, vec![("b", 7, 6, 16, vec![]), ("b", 3, 6, 16, vec![]), ("a", 3, 6, 16, inb.to_vec())]);
     }
 
-    struct Ones;
+    struct Ones(std::cell::Cell<u32>);
     impl PmrMem for Ones {
-        fn read(&self, _: u64, _: u64, _: u64, _: u64, len: u64) -> Option<Vec<u32>> { Some(vec![1; (len / 4) as usize]) }
+        fn read(&self, _: u64, _: u64, _: u64, _: u64, len: u64) -> Option<Vec<u32>> {
+            self.0.set(self.0.get() + 1);
+            Some(vec![1; (len / 4) as usize])
+        }
     }
 
+    /// Of all kicks in the window only the first of a 16x16 target is read, whichever thread makes it (the driver kicks from its own, shadow9).
     #[test]
-    fn kicks_of_any_thread_are_snapshot_while_armed() {
+    fn only_the_scratch_draws_kick_is_read() {
         let le = |xs: &[u64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         after(41, 6, 16, &le(&[0x1000, 0x10, 0x1000, 0, 1]), &[]);
-        arm();
-        // The vendor kicks from its submit thread, not the armed one (shadow9): every kick in the window is kept, up to
-        // MAX_SNAPS, and the rest counted.
-        std::thread::spawn(|| on_kick(41, &Ones)).join().unwrap();
-        for _ in 0..MAX_SNAPS {
-            on_kick(41, &Ones);
+        let kick = |size: u32| move || {
+            let mut ta = vec![0; 0x90 / 4];
+            (ta[6], ta[0x84 / 4]) = (0x1000, size);
+            Some((ta, vec![]))
+        };
+        let find: Find = |s| Err(format!("{} buffers", s.bufs.len()));
+        let mem = || Ones(Default::default());
+        arm(find, false);
+        let ios = mem();
+        for _ in 0..9 {
+            on_kick(41, &ios, &kick(1079 | 2423 << 16));
         }
-        let (snaps, others) = disarm();
-        assert_eq!((snaps.len(), others), (MAX_SNAPS, 1));
-        assert_eq!(snaps[0].bufs[0].words.len(), 0x400);
+        assert_eq!(ios.0.get(), 0, "iOS's kicks wait for no reading");
+        std::thread::spawn(move || on_kick(41, &Ones(Default::default()), &kick(SCRATCH))).join().unwrap();
+        let second = mem();
+        on_kick(41, &second, &kick(SCRATCH));
+        assert_eq!(second.0.get(), 0);
+        let a = disarm();
+        let g = a.ours.unwrap();
+        assert_eq!((g.snap.bufs[0].words.len(), g.bytes, g.found.err().as_deref(), a.others, a.more, a.records), (0x400, 0x1000, Some("1 buffers"), 9, 1, (1, 1, 0x1000)));
         // Disarmed: nothing.
-        on_kick(41, &Ones);
-        let (s, o) = disarm();
-        assert!(s.is_empty() && o == 0);
+        let late = mem();
+        on_kick(41, &late, &kick(SCRATCH));
+        assert!(late.0.get() == 0 && disarm().ours.is_none());
     }
 
     #[test]

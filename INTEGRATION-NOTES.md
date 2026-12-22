@@ -869,3 +869,17 @@ the 2x MSAA+resolve variant stays refused until measured).
 - pblit (state block +0x130 vs shared DOUT D end +0x124): vcomp/all has only rows 4, 6, 54, 71 with a vertex push
   block > 44 (all 56, all path_blit_vert_lph; 71 = 54's pair). caphome3 (pvr/tools/gencaphome3.py, NOT run):
   m2v_h_pclear (row 4) and m2v_h_aclear (row 54), vpe=56 fpb=56 fpe=60; runcap --list 0 problems; run line in its README.
+
+## 2026-12-22: a grab reads the draw's own kick, and only what the draw reaches
+- **Losses came with the age of the process, not with the load.** The snapshot at a kick read at most 64 MiB of the driver's memory: every
+  mapping ever made counted, also those the CPU cannot read, and small ones came oldest first. Past that the scratch draw's own, the newest,
+  were left out. Phone (tries whose 16x16 kick was in the snapshots): ui4 16 of 16, then 0 of 10; ui7 10 of 10, then 0 of 18; ui8 23 of 23,
+  then 1 of 70. Offline: the 25 recorded grabs, all good, with 64 MiB of older mappings before the draw's last ones: 13 lost, with ui7's and
+  ui8's words ("0 streams name the kick's state block", "1 words at ... not mapped"); readable or not made no difference. That the process
+  did reach 64 MiB in those runs follows from the counts of ui7's first grab (8,990 page records, 35 MiB at the least) but was not logged.
+- "no 16x16 kick among the snapshots": iOS's kicks could take all four places before ours came. (From the code; not logged.)
+- Now: of iOS's kicks only the size is looked at. Our kick is read as `vcown::find` asks (`vcown::find_reading`): 0.6 to 1.2 MiB in the 25
+  grabs, with 512 MiB of older mappings too, and the same result as from the whole memory. An address belongs to the newest mapping.
+- The draw's stream starts a stream buffer (25 of 25), so of the others only the first 136 bytes are read.
+- At most four grabs a second (`SMELT_GRAB_GAP_MS`, 250), and after each a rest of 20 times as long as it held the driver's kick.
+- `SMELT_GRAB_DUMP` still keeps all of the memory of its eight grabs: those hold the kick long.

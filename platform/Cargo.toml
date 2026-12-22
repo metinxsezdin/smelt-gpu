@@ -33,6 +33,8 @@ hybrid = ["reims-vgpu-vulkan/smelt-hybrid"]
 ui = ["hybrid"]
 # Smelt's turn with iOS's own pictures (src/turn.rs, SMELT_SHARED_TURN=1). Needs the iDroid changes of $PVRSP/hybrid/turn in the tree above.
 turn = ["ui"]
+# UI passes that draw into a mip level (the blur chain). Needs the iDroid change `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` in the tree above.
+levels = ["ui"]
 
 [dev-dependencies]
 # The test guest's wire messages (tests/guest_rings.rs).
