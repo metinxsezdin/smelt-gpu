@@ -48,6 +48,12 @@ pub fn rows_bytes(w: u32, h: u32, levels: u32, bpp: u32) -> u64 {
     (0..levels).map(|l| extent(w, l) as u64 * extent(h, l) as u64 * bpp as u64).sum()
 }
 
+/// Level `level`'s rows in all levels' rows.
+pub fn level_rows(rows: &[u8], w: u32, h: u32, level: u32, bpp: u32) -> Option<&[u8]> {
+    let at = rows_bytes(w, h, level, bpp) as usize;
+    rows.get(at..at + extent(w, level) as usize * extent(h, level) as usize * bpp as usize)
+}
+
 /// Where each level begins in the placed image, and its end behind the last.
 pub fn offsets(w: u32, h: u32, levels: u32) -> Vec<u64> {
     let mut at = vec![0];
