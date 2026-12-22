@@ -669,6 +669,7 @@ mod gpu {
                     }
                     (if timed_out { FenceWait::TimedOut } else { FenceWait::Failed }, kick_start)
                 }
+                Err(ExecError::Import(why)) => return Err(Step::Refuse(why)),
                 Err(e) => return Err(Step::Fault(format!("kick: {e:?}"))),
             };
             Ok(Kicked { fence: Box::new(Decided(fence)), kick_start, kicked })
