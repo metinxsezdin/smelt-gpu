@@ -172,7 +172,7 @@ pass (`PassRecord::before`) is ready once the turn is taken.
 ## First runs, in this order
 1. **The black frame**: done, shadow131 and shadow132.
 2. **Shared images alone**: done, shimg1.
-3. **Turns without a job of ours:** `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI_TURN=end SMELT_UI_TURN_MAX=20` (library with feature `turn`). Nothing is submitted by us and nothing of
+3. **Turns without a job of ours:** `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI_TURN=end SMELT_UI_TURN_MAX=20 SMELT_UI_TURN_FROM=300` (library with feature `turn`; the first 300 passes that could have a turn go by, for the boot's are blank). Nothing is submitted by us and nothing of
    iOS's is written. The log must show `turn: on, after passes, at most 300ms each`, `probe: End`, up to 20 times `pass N: After, Vulkan came after ..., in time: true; ... the CPU sees X of Y words not zero`, X above 0 in some of them (the first passes may be blank), and
    `over: Smelt(Untouched)`; no `STOP`, and in every turn run no `hook off`: after that no turn is given. iOS must look right and stay smooth.
 4. **The same before the passes:** `SMELT_SHARED_TURN=instead`. `pass N: Instead, ...`, the sums say `0 passes left out`. Vulkan draws every pass behind its turn, so a wrong picture here is iDroid's half alone.
