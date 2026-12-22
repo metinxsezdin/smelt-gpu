@@ -229,6 +229,36 @@ pub struct Job {
     pub textures: Vec<u64>,
 }
 
+/// A picture that lies in memory of its own beside the job (`uishared`): its GPU address, its memory's bytes, texels a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub va: u64,
+    pub size: u64,
+    pub row: u32,
+}
+
+/// What of a pass is not the job's own memory (`uishared`). Nothing, by default.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outside {
+    /// The target is as large as the pass, and not the corner of [`TARGET`].
+    pub own_size: bool,
+    /// By index into [`Ui::textures`]; their `bytes` are not looked at.
+    pub textures: BTreeMap<usize, Span>,
+}
+
+impl Outside {
+    fn target(&self, ui: &Ui) -> (u32, u32) {
+        if self.own_size { (ui.width, ui.height) } else { TARGET }
+    }
+    /// The memories, each once: two textures may be one.
+    fn spans(&self) -> Vec<(u64, u64)> {
+        let mut v: Vec<_> = self.textures.values().map(|s| (s.va, s.size)).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
 /// Memory of ours: whole pages at the next free address, in buffers of at most [`PART`].
 struct Memory {
     at: u64,
@@ -263,15 +293,18 @@ fn swizzle(s: [u32; 4]) -> Result<String, String> {
     s.iter().map(|&c| "01rgba".chars().nth(c as usize).ok_or_else(|| format!("refused: ui-texture: swizzle {s:?}"))).collect()
 }
 
-/// The image entry of `t` at `va`, rows without gaps.
+/// The image entry of `t` at `va`, rows without gaps, or of the picture `outside`.
 ///
 /// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle).
-fn image(t: &Texture, va: u64) -> Result<[u32; 8], String> {
+fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
     if ![1, 10, 55, 70, 80, 115].contains(&t.format) {
         return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
     }
     let (f, s) = mtlstate::texture_from_metal(t.format, &swizzle(t.swizzle)?).map_err(|e| format!("refused: ui-texture: {e}"))?;
     let bpp = f.bpp().ok_or("refused: ui-texture-format: compressed")?;
+    if let Some(o) = outside {
+        return texstate::guest_linear_image(va, o.size, 0, t.width, t.height, f, &s, o.row * bpp, 1).map_err(|e| format!("refused: ui-texture: {e}"));
+    }
     let row = t.width * bpp;
     let need = row as u64 * t.height as u64;
     if t.bytes.len() as u64 != need {
@@ -302,6 +335,12 @@ fn last_vertex(d: &Draw, buffers: &[Arc<Vec<u8>>]) -> Result<u64, String> {
 
 /// `ui` as a job on `base` (pm4). Errors start with "refused: " and a class.
 pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) -> Result<Job, String> {
+    build_beside(base, pipes, ui, reload, &Outside::default())
+}
+
+/// [`build`] with some of the pass's pictures in memory of their own.
+pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Job, String> {
+    let target = outside.target(ui);
     if ui.width == 0 || ui.height == 0 || ui.width > TARGET.0 || ui.height > TARGET.1 {
         return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, TARGET.0, TARGET.1));
     }
@@ -315,11 +354,17 @@ pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) ->
     let buffers = ui.buffers.iter().map(|b| mem.put(b)).collect::<Result<Vec<_>, _>>()?;
     let mut images = Vec::new();
     let mut textures = Vec::new();
-    for t in &ui.textures {
-        // The entry first: a refused format costs no copy.
-        image(t, DATA_VA)?;
-        let va = mem.put(&t.bytes)?;
-        images.extend(image(t, va)?);
+    for (i, t) in ui.textures.iter().enumerate() {
+        let out = outside.textures.get(&i);
+        let va = match out {
+            Some(o) => o.va,
+            None => {
+                // The entry first: a refused format costs no copy.
+                image(t, DATA_VA, None)?;
+                mem.put(&t.bytes)?
+            }
+        };
+        images.extend(image(t, va, out)?);
         textures.push(va);
     }
 
@@ -348,7 +393,7 @@ pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) ->
 
     // The limits of the other iOS passes (no repeated full-screen count there either).
     let triangles: u64 = ui.draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum();
-    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles, TARGET.0 as u64, TARGET.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
+    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles, target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
     if ui.draws.is_empty() {
         return Err("refused: ui-empty: no draw".into());
     }
@@ -417,7 +462,7 @@ pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) ->
         draws.push(multi::Draw { pipe: which[d.pipe], push: Some(push), buffers: fetched, topology: d.topology, index, count: d.count, instances: d.instances,
             first: if d.index.is_some() { 0 } else { d.first }, base_vertex: d.base_vertex, scissor: d.scissor, viewport: Viewport::flipped(d.viewport.0, d.viewport.1) });
     }
-    let pass = multi::Pass { pipes: unique.into_iter().cloned().collect(), draws, width: TARGET.0, height: TARGET.1, samples: 1, pass_words: vec![0; 5], prologue: None };
+    let pass = multi::Pass { pipes: unique.into_iter().cloned().collect(), draws, width: target.0, height: target.1, samples: 1, pass_words: vec![0; 5], prologue: None };
     let built = multi::build(&pass, &Place { stream: STREAM, consts: CONSTS_VA, pds_data: PDS_DATA.0 })?;
     if PDS_DATA.0 + built.pds_bytes > PDS_DATA.1 || CONSTS_VA + built.consts_bytes > CONSTS_END || built.stream_bytes > 0x2_0000 {
         return Err(format!("refused: ui-size: {:#x} bytes of PDS data, {:#x} of constants, {:#x} of stream", built.pds_bytes, built.consts_bytes, built.stream_bytes));
@@ -476,13 +521,19 @@ pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) ->
     for (va, w) in manydraws::writes(&built) {
         put(&mut snap, va, &w, "stream, constants or PDS data")?;
     }
-    let fixed = pass_words(base, &mut snap, &built, ui, c0, reload)?;
+    let fixed = pass_words(base, &mut snap, &built, ui, target, c0, reload)?;
     Ok(Job { snap, pass, built, fixed, colour0: c0, ours: spans, buffers, textures })
+}
+
+/// Where a partial render would store its tiles; nothing is allocated there. [`TARGET`]'s place by the vendor's rule for every size: the
+/// rule's place for a smaller one lies under our target.
+pub(crate) fn spill_va() -> u64 {
+    passes::pass_spm(&passes::ios_attachments(0), TARGET.0, TARGET.1, true)
 }
 
 /// The pass's own words: the state record, the background's sources, clear or load, and the fixed programs (`vcown::place` step 5 for one
 /// draw; its step 6 must not run here, see `manydraws::state_record`).
-fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui, c0: u32, reload: Option<&Reload>) -> Result<Vec<(u64, Vec<u32>)>, String> {
+fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui, target: (u32, u32), c0: u32, reload: Option<&Reload>) -> Result<Vec<(u64, Vec<u32>)>, String> {
     let part = |p: &str, off: usize| base.snap.parts.get(p).and_then(|v| v.get(off / 4)).copied().ok_or_else(|| format!("refused: ui-base: no {p} +{off:#x}"));
     let rec = (part("TA", 0x18)? as u64 | (part("TA", 0x1c)? as u64) << 32) & MASK40;
     let [w0, w2] = manydraws::state_record(built);
@@ -499,6 +550,7 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
     let mut atts = passes::ios_attachments(0);
     let e = |e: smelt_cmd::Error| format!("refused: ui-pass: {e}");
     let inputs = base.inputs()?;
+    let spill = Some(spill_va());
     let mut blocks = if ui.load {
         // 3D +0x4c / +0x50 bit 6: some attachment is cleared in memory; here c0 is loaded and the others never reach memory.
         for w in snap.parts.get_mut("3D").and_then(|w| w.get_mut(0x4c / 4..0x54 / 4)).ok_or("refused: ui-base: no 3D +0x4c")? {
@@ -510,13 +562,13 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         // 04001100 / 04001104. `ReplayKicker::finish` writes the words of the target; these places are pm4's own texture, unused here.
         places.second_word_base = LOAD_SECOND;
         let l = IosLoad { reload: Default::default(), target_state_va: LOAD_STATE, state: [0; 8] };
-        let mut b = passes::ios_pass_atts(TARGET.0, TARGET.1, true, None, &atts, &[], &places, &inputs, Some(&l)).map_err(e)?;
+        let mut b = passes::ios_pass_atts(target.0, target.1, true, spill, &atts, &[], &places, &inputs, Some(&l)).map_err(e)?;
         // The reload program of three attachments is not that of one, and it lies where the clear program does.
         b.retain(|b| !["clear program", "reload program", "second target image state"].contains(&b.name));
         b.push(passes::IosBlock { va: smelt_cmd::fixed::U_BG, words: r.clone(), origin: passes::IosOrigin::Input, name: "reload program" });
         b
     } else {
-        passes::ios_pass_atts(TARGET.0, TARGET.1, true, None, &atts, &[], &places, &inputs, None).map_err(e)?
+        passes::ios_pass_atts(target.0, target.1, true, spill, &atts, &[], &places, &inputs, None).map_err(e)?
     };
     if ui.undefined && !ui.load {
         // Every tile word the same, so it does not matter which one colour 0 is.
@@ -589,6 +641,13 @@ impl Mapped {
 /// `desc`: what the job is submitted with; the TA command is made from it (`build::ta`). Not looked at: addresses inside USC code (not decoded; the vendor's programs take theirs from the
 /// registers the DMAs fill), and pm4's own commands and programs, which are as they ran.
 pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, desc: &Desc, hidden: &[(u64, u64)]) -> Result<Checked, String> {
+    check_beside(base, s, job, ui, pipes, desc, hidden, &Outside::default())
+}
+
+/// [`check`] for a job of [`build_beside`]: its pictures lie clear of everything else of the job, and count as mapped.
+#[allow(clippy::too_many_arguments)]
+pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, desc: &Desc, hidden: &[(u64, u64)], outside: &Outside)
+    -> Result<Checked, String> {
     let target = (desc.layout.image, desc.layout.image_size);
     let no = |e: String| format!("refused: ui-check: {e}");
     let len = |b: &Buf| 4 * b.words.len() as u64;
@@ -603,13 +662,19 @@ pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, de
         }
     }
     // Nor any page of pm4's: `render` leaves such a one out (shadow125 hung so).
-    if let Some(e) = crate::pvrexec::lost(desc, s) {
+    let spans = outside.spans();
+    if let Some(e) = crate::pvrexec::lost(desc, s, &spans) {
         return Err(no(e));
+    }
+    if let Some((p, h)) = spans.iter().find_map(|p| Some((p, hidden.iter().chain([&target]).find(|h| p.0 < h.0 + h.1 && h.0 < p.0 + p.1)?))) {
+        return Err(no(format!("the picture {:#x}+{:#x} lies over the GPU's {:#x}+{:#x}", p.0, p.1, h.0, h.1)));
     }
     // The buffers `render` maps: those not over a GPU-only one.
     let mut kept: Vec<&Buf> = s.bufs.iter().filter(|b| !hidden.iter().chain([&target]).any(|h| b.va < h.0 + h.1 && h.0 < b.va + len(b))).collect();
     kept.sort_by_key(|b| b.va);
     let map = Mapped::of(kept.iter().map(|b| (b.va, len(b)))).map_err(no)?;
+    // The pictures lie apart, from each other too.
+    Mapped::of(kept.iter().map(|b| (b.va, len(b))).chain(spans.iter().copied())).map_err(no)?;
     let rd = |a: u64, n: usize| -> Option<Vec<u32>> {
         if a % 4 != 0 || !map.holds(a, 4 * n as u64) {
             return None;
@@ -823,15 +888,21 @@ pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, de
                     let e = IMAGES + 0x20 * push[i] as u64;
                     follow(e, 0x20, &|| at(&format!("texture {slot}'s entry")))?;
                     let e: [u32; 8] = rd(e, 8).unwrap().try_into().unwrap();
-                    let t = &ui.textures[u.textures[&(f.stage, slot)]];
+                    let ti = u.textures[&(f.stage, slot)];
+                    let (t, o) = (&ui.textures[ti], outside.textures.get(&ti));
                     let (w, h) = ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1);
                     let (va, row) = (e[2] as u64 | ((e[3] & 0xff) as u64) << 32, (e[3] >> 14 & 0xffff) as u64 + 1);
-                    let bpp = t.bytes.len() as u64 / (t.width as u64 * t.height as u64);
+                    let bpp = match t.format { 1 | 10 => 1, 115 => 8, _ => 4 };
                     if (w, h) != (t.width, t.height) || row < w as u64 {
                         return Err(no(at(&format!("texture {slot}'s entry is {w}x{h}, rows of {row}, of a {}x{} one", t.width, t.height))));
                     }
-                    follow(va, row * h as u64 * bpp, &|| at(&format!("texture {slot}'s texels")))?;
-                    if va % 0x1000 != 0 || image(t, va).as_ref() != Ok(&e) {
+                    match o {
+                        // `image` below holds its rows to its memory.
+                        Some(o) if o.va == va => {}
+                        Some(o) => return Err(no(at(&format!("texture {slot}'s texels are at {va:#x}, the picture at {:#x}", o.va)))),
+                        None => follow(va, row * h as u64 * bpp, &|| at(&format!("texture {slot}'s texels")))?,
+                    }
+                    if va % 0x1000 != 0 || image(t, va, o).as_ref() != Ok(&e) {
                         return Err(no(at(&format!("texture {slot}'s entry {e:08x?} is not its own"))));
                     }
                 }
@@ -1281,6 +1352,8 @@ pub(crate) mod tests {
         let (pipes, kept) = compiles(&g);
         let (mut kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
         let mut n = Compared::default();
+        #[cfg(feature = "ui")]
+        let mut shared = (Compared::default(), 0, 0);
         let mut not: BTreeMap<String, usize> = BTreeMap::new();
         let mut done = std::collections::HashSet::new();
         for (name, s) in &g {
@@ -1308,6 +1381,13 @@ pub(crate) mod tests {
                     }
                     let c = check(&base, &finished, &job, &ui, &pipes, &desc, &hidden).unwrap_or_else(|e| panic!("{name} {:#x}: {e}", b.va + 4 * o as u64));
                     compare(&rec, &r.pass, &taken, &finished, &ui, &mut n);
+                    // Again with its textures, and the target where we can, in memory of their own.
+                    #[cfg(feature = "ui")]
+                    {
+                        let (s, pictures, target) = crate::uishared::tests::all_shared(&base, &pipes, &kicker, &ui);
+                        compare(&rec, &r.pass, &taken, &s, &ui, &mut shared.0);
+                        shared = (shared.0, shared.1 + pictures, shared.2 + target as usize);
+                    }
                     n.passes += 1;
                     n.whole += (taken.len() == r.pass.draws.len()) as usize;
                     n.addresses += c.addresses;
@@ -1328,6 +1408,8 @@ pub(crate) mod tests {
             }
         }
         println!("UI {n:?}");
+        #[cfg(feature = "ui")]
+        println!("UI in shared memory: {shared:?} (pictures, targets)");
         for (e, k) in &not { println!("UI   not taken {k}: {e}") }
         assert!(n.passes > 0);
     }

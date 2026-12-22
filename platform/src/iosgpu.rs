@@ -345,6 +345,8 @@ mod gpu {
             let mut desc = Desc::new(Target { width: base.size.0, height: base.size.1, tiling: Tiling::Linear, format: Format::Bgra8 });
             desc.layout.image = Self::target_va_for(base);
             let len = (desc.layout.image_size as usize).max(4096);
+            #[cfg(feature = "ui")]
+            let len = len.max(crate::uishared::room());
             let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_RW, MAP_PRIVATE_ANON, -1, 0) };
             if ptr == !0usize as *mut std::ffi::c_void {
                 return Err(format!("mmap({len}) failed: {}", std::io::Error::last_os_error()));
@@ -386,7 +388,12 @@ mod gpu {
         /// A job of `uipass::build` with the target's words in it: as [`patch`](Self::patch), but the stream, the draws' constants and the
         /// state record are the job's own and stay. `load`: the pass loads the target.
         pub fn finish(&self, snap: &Snapshot, load: bool) -> Result<(Desc, Snapshot), Step> {
-            if self.view != (self.desc.target.width, self.desc.target.height) || self.view != crate::uipass::TARGET || self.screen.is_some() {
+            self.finish_as(crate::uipass::TARGET, snap, load)
+        }
+
+        /// [`finish`](Self::finish) for a job built for a target of `size`, the kicker's own.
+        pub(crate) fn finish_as(&self, size: (u32, u32), snap: &Snapshot, load: bool) -> Result<(Desc, Snapshot), Step> {
+            if self.view != (self.desc.target.width, self.desc.target.height) || self.view != size || self.screen.is_some() {
                 return Err(Step::Refuse(format!("ui-target: the kicker draws {:?}", self.view)));
             }
             // The switches of the single draw's experiments leave out words this job needs.
@@ -417,6 +424,27 @@ mod gpu {
                 self.exec.write_target(rows, row, 4 * self.view.0 as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
             }
             let r = self.exec.run_replay(desc, job, &self.replay, &[]);
+            self.answer(r, start, Instant::now())
+        }
+
+        /// A kicker for another target on the same executor: a hang or a refused import of either ends both.
+        pub(crate) fn beside(&self, desc: Desc) -> ReplayKicker {
+            let view = (desc.target.width, desc.target.height);
+            ReplayKicker { exec: self.exec.clone(), desc, replay: self.replay.clone(), raw_pm4: None, view, screen: None, loaded: None, reused: 0 }
+        }
+
+        /// [`kick_finished`](Self::kick_finished) with `textures` mapped beside the job and `ta` as its TA command. `into`: the target is this
+        /// dma-buf, which the CPU does not touch, and not the executor's region.
+        pub(crate) fn kick_beside(&mut self, desc: &Desc, job: &Snapshot, ta: Vec<u32>, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)],
+            into: Option<i32>, before: Option<(&[u8], usize)>) -> Result<Kicked, Step> {
+            let start = Instant::now();
+            if into.is_none() {
+                self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
+                if let Some((rows, row)) = before {
+                    self.exec.write_target(rows, row, 4 * desc.row_pixels() as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
+                }
+            }
+            let r = self.exec.run_replay_to(desc, job, &Replay { ta, ..self.replay.clone() }, textures, into);
             self.answer(r, start, Instant::now())
         }
 
@@ -1531,8 +1559,8 @@ mod tests {
         let (a, mut b) = (a.unwrap(), b.unwrap());
         assert_eq!((da.layout.vertex, da.layout.readback), (0x80_0300_0000, 0x80_0300_1000));
         assert_eq!((db.layout.vertex, db.layout.readback), (0x80_0a00_0000, 0x80_0a00_1000));
-        assert_eq!([crate::pvrexec::lost(&da, &a), crate::pvrexec::lost(&db, &b)], [None, None]);
-        assert!(crate::pvrexec::lost(&da, &b).unwrap().contains("rawtri readback"), "what shadow125 submitted");
+        assert_eq!([crate::pvrexec::lost(&da, &a, &[]), crate::pvrexec::lost(&db, &b, &[])], [None, None]);
+        assert!(crate::pvrexec::lost(&da, &b, &[]).unwrap().contains("rawtri readback"), "what shadow125 submitted");
         assert_eq!(smelt_cmd::build::ta(&da, 0x1234).words, smelt_cmd::build::ta(&db, 0x1234).words);
         let i = b.bufs.iter().position(|b| b.va == PAGE).unwrap();
         assert_eq!(b.bufs.remove(i).words, [7; 0x400]);

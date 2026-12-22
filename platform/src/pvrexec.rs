@@ -93,10 +93,21 @@ mod draw {
             pub imports: &'a [(u64, *mut u8, u64)],
             /// The colour target is this dma-buf (11.0) instead of the host mapping `target`, which is then not touched.
             pub target_dmabuf: Option<i32>,
+            /// Pictures another driver made (11.0): va, descriptor, the whole memory's bytes.
+            pub dmabufs: &'a [(u64, i32, u64)],
         }
 
         /// GPU read and write, as the vendor maps its window images (6.16 flags 0x3, smelt-surface lines).
         const SCREEN_FLAGS: u64 = 0x3;
+
+        /// How a picture that Vulkan also uses is mapped: GPU read and write, GPU cache mode 3 (bits 8-9), as the vendor's driver maps every
+        /// AHardwareBuffer it imports (32 of 32 in capshare1 and capshare2) and every `VkDeviceMemory` it made (196 of 196). With 0x3, GPU
+        /// uncached, Vulkan's frame was black on the phone (shadow127, shadow128). That this cures it is not shown yet (SHARED-TARGETS.md);
+        /// `SMELT_PICTURE_FLAGS=3` gives the old mapping, to compare.
+        pub(crate) fn picture_flags() -> u64 {
+            static F: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *F.get_or_init(|| if std::env::var("SMELT_PICTURE_FLAGS").is_ok_and(|v| v == "3") { 0x3 } else { 0x303 })
+        }
 
         /// # Safety
         /// The target and every `extra.imports` range are live host mappings that stay mapped until this returns
@@ -127,7 +138,7 @@ mod draw {
                     continue;
                 }
                 if let (true, Some(fd)) = (va == import_va, extra.target_dmabuf) {
-                    bufs.add(mem.import_dmabuf(Place::At(va), fd, size, SCREEN_FLAGS, "Screen")?);
+                    bufs.add(mem.import_dmabuf(Place::At(va), fd, size, picture_flags(), "Picture")?);
                 } else if va == import_va {
                     // SAFETY: the caller's contract for `target`.
                     unsafe { imports.import_at(va, target, size) }?;
@@ -138,6 +149,9 @@ mod draw {
             for &(va, ptr, size) in extra.imports {
                 // SAFETY: the caller's contract for `extra.imports`.
                 unsafe { imports.import_at(va, ptr, size) }?;
+            }
+            for &(va, fd, size) in extra.dmabufs {
+                bufs.add(mem.import_dmabuf(Place::At(va), fd, size, picture_flags(), "Picture")?);
             }
             let pages: Vec<u32> = (1..=0x17f).collect();
             bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
@@ -456,10 +470,10 @@ mod draw {
                         drop(self.frames_in.swap_remove(i));
                     }
                     let began = Instant::now();
-                    let b = self.mem.import_dmabuf(Place::At(t.va), fd, t.len, SCREEN_FLAGS, "Frame")
+                    let b = self.mem.import_dmabuf(Place::At(t.va), fd, t.len, picture_flags(), "Frame")
                         .map_err(|e| format!("import of frame buffer {id} at {:#x}: {e}", t.va))?;
                     self.frames_in.push((t.va, id, t.len, b));
-                    crate::iosgpu::klog!("smelt-hybrid: session: frame buffer {id} imported at {:#x}, {} us, {} held", t.va, began.elapsed().as_micros(),
+                    crate::iosgpu::klog!("smelt-hybrid: session: frame buffer {id} imported at {:#x} with flags {:#x}, {} us, {} held", t.va, picture_flags(), began.elapsed().as_micros(),
                         self.frames_in.len());
                 }
                 Ok(())
@@ -758,10 +772,13 @@ mod draw {
 
 pub use draw::classify;
 pub use draw::job::Timing;
+#[cfg(test)]
+pub(crate) use draw::job::picture_flags;
 
-/// `draw::job::lost` for a job with no texture.
-pub(crate) fn lost(d: &Desc, snap: &Snapshot) -> Option<String> {
-    draw::job::lost(d, snap, &[])
+/// `draw::job::lost` for a job with these pictures (address, bytes) beside it.
+pub(crate) fn lost(d: &Desc, snap: &Snapshot, beside: &[(u64, u64)]) -> Option<String> {
+    let tex: Vec<_> = beside.iter().map(|&(va, len)| draw::job::Tex { va, ptr: std::ptr::null_mut(), len, dmabuf: None }).collect();
+    draw::job::lost(d, snap, &tex)
 }
 
 /// Metal's pixel formats the executor renders to.
@@ -1292,7 +1309,9 @@ impl PvrExecutor {
         self.run_replay_to(d, snap, r, textures, None)
     }
 
-    /// As `run_replay`, into the dma-buf `screen` where there is one (the executor's region is then not used).
+    /// As `run_replay`, into the dma-buf `screen` where there is one (the executor's region is then not used). Textures may be dma-bufs.
+    /// With any dma-buf in the job, a buffer of it without a place is a refusal before the first call ([`ExecError::Overlap`]), and any
+    /// error of the driver, a refused import first of all, ends the executor as a hang does (shadow125).
     pub fn run_replay_to(&self, d: &Desc, snap: &Snapshot, r: &Replay, textures: &[(u64, std::sync::Arc<HostRegion>)], screen: Option<i32>) -> Result<Timing, ExecError> {
         let mut st = self.state.lock();
         if st.hung {
@@ -1307,7 +1326,16 @@ impl PvrExecutor {
         if screen.is_none() && (self.region.len as u64) < d.layout.image_size {
             return Err(ExecError::Region(format!("{:#x} bytes needed", d.layout.image_size)));
         }
-        let imports: Vec<(u64, *mut u8, u64)> = textures.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
+        let (outside, own): (Vec<_>, Vec<_>) = textures.iter().partition(|t| t.1.dmabuf.is_some());
+        let imports: Vec<(u64, *mut u8, u64)> = own.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
+        let dmabufs: Vec<(u64, i32, u64)> = outside.iter().filter_map(|(va, h)| Some((*va, h.dmabuf?.fd, h.len as u64))).collect();
+        let shared = screen.is_some() || !dmabufs.is_empty();
+        if shared {
+            let tex: Vec<_> = textures.iter().map(|(va, h)| h.tex(*va)).collect();
+            if let Some(why) = draw::job::lost(d, snap, &tex) {
+                return Err(ExecError::Overlap(why));
+            }
+        }
         let t = (self.transport)().map_err(ExecError::Kmd)?;
         let dev = Device::connect(t).map_err(|e| ExecError::Kmd(e.to_string()))?;
         let extra = draw::job::Extra {
@@ -1316,6 +1344,7 @@ impl PvrExecutor {
             tex_state: &r.tex_state,
             imports: &imports,
             target_dmabuf: screen,
+            dmabufs: &dmabufs,
         };
         // SAFETY: the regions' contract (HostRegion::new); on a hang or poison they are kept for good below.
         let res = unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &extra, &mut |_| {}) };
@@ -1335,6 +1364,7 @@ impl PvrExecutor {
                 if dev.is_poisoned() {
                     keep(&mut st);
                 }
+                st.hung |= shared;
                 let _ = dev.close();
                 Err(ExecError::Kmd(e.to_string()))
             }

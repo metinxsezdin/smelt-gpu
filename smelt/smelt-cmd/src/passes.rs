@@ -340,7 +340,7 @@ pub fn check_pointers(d3: &Block, placed: &[PassBlock], pds_heap: u64) -> Result
 }
 
 /// [`pass_size_ok`] with the attachments known: one attachment is what the single target's rules accept, iOS's 3 attachments have
-/// a size of their own, and colour 0 in rows longer than its width, RGBA16F or sRGB is only captured alone.
+/// sizes of their own, colour 0 in rows longer than its width is captured alone and with those 3, and RGBA16F or sRGB only alone.
 pub fn pass_ok(d: &crate::Desc, atts: &[Attachment]) -> Result<(), Error> {
     let (w, h, lin) = (d.target.width, d.target.height, d.target.linear());
     if atts.len() == 1 {
@@ -358,9 +358,6 @@ pub fn pass_ok(d: &crate::Desc, atts: &[Attachment]) -> Result<(), Error> {
         }
         return d.check();
     }
-    if d.row_pixels() != w {
-        return Err(refuse(&format!("{} attachments, colour 0 in rows longer than its width (capshare1: one size)", atts.len())));
-    }
     if lin && matches!(d.target.format, crate::Format::Rgba16f | crate::Format::Bgra8Srgb) {
         return Err(refuse(&format!("linear {:?} colour 0 with more attachments (no checked picture)", d.target.format)));
     }
@@ -368,7 +365,11 @@ pub fn pass_ok(d: &crate::Desc, atts: &[Attachment]) -> Result<(), Error> {
     let same = |a: &Attachment, b: Attachment| Attachment { clear: [0; 2], ..*a } == b;
     let ios3 = atts.len() == 3 && atts[0].format == AttFormat::Bgra8 && atts[0].stored() && atts[0].load != LoadOp::DontCare
         && same(&atts[1], m(AttFormat::Rgba16f)) && same(&atts[2], m(AttFormat::R32f));
-    if pass_size_ok(d) || (lin && ios3 && PASS_SIZES_IOS3.contains(&(w, h))) {
+    let long = d.row_pixels() != w;
+    if long && !(lin && ios3 && d.row_pixels() > w) {
+        return Err(refuse(&format!("{} attachments, colour 0 in rows of {} for {w}: only captured with iOS's 3", atts.len(), d.row_pixels())));
+    }
+    if pass_size_ok(d) || (lin && ios3 && (PASS_SIZES_IOS3.contains(&(w, h)) || long && PASS_SIZES_IOS3_ROWS.contains(&(w, h)))) {
         return Ok(());
     }
     Err(refuse(&format!("{w}x{h} {} pass (not captured; PASS_SIZES)", if lin { "linear" } else { "optimal" })))
@@ -406,6 +407,9 @@ pub const PASS_SIZES: &[(u32, u32, bool)] = &[(32, 32, false), (64, 64, false), 
 
 /// Linear sizes captured for iOS's 3 attachments alone (c0 BGRA8, c1 RGBA16F and c2 R32F memoryless; CLEAR and LOAD, capshare1 p3_*).
 pub const PASS_SIZES_IOS3: &[(u32, u32)] = &[(780, 1740)];
+
+/// The same, captured only with colour 0 in rows longer than its width (capshare2 ap3_*_300x300; 100x36 and 780x1740 are captured both ways).
+pub const PASS_SIZES_IOS3_ROWS: &[(u32, u32)] = &[(300, 300)];
 
 /// Linear BGRA8 sRGB colour 0 alone, cleared and stored [meas capshare1 t_srgb_*].
 pub const SRGB_SIZES: &[(u32, u32)] = &[(64, 64), (512, 224), (780, 1740)];
@@ -615,7 +619,10 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         b.mem.push(Placed { va: d.layout.target_state + 0x40, block: st2 });
     }
     if let Some((usc, data)) = pl.pr {
-        let spm = pass_spm(atts, w, h, d.target.linear());
+        // Colour 0 in longer rows takes more memory, and what lies behind it moves [meas capshare1, capshare2 ap3_*: 3 sizes].
+        let spm = pass_spm(atts, w, h, d.target.linear()) + if atts.len() > 1 && d.target.linear() {
+            page(d.row_pixels() as u64 * h as u64 * 4) - page(w as u64 * h as u64 * 4)
+        } else { 0 };
         b.mem.push(Placed { va: usc, block: pr_program(atts, w, h, spm)? });
         b.mem.push(Placed { va: data, block: pr_pds_data(usc) });
     }
@@ -892,6 +899,8 @@ pub const RGBA16F_MIN_SIDE: u32 = 20;
 /// The captured sizes themselves (kept for desc.rs until it calls `rgba16f_target(..).is_ok()`; the rule accepts more).
 pub const RGBA16F_SIZES: &[(u32, u32, bool)] = &[(32, 32, false), (390, 102, false), (92, 20, false), (832, 1792, false), (102, 222, false), (32, 32, true),
     (104, 32, true), (780, 1740, true)];
+/// Linear, captured only in rows longer than the width (capshare2 at_rgba16f_*).
+pub const RGBA16F_SIZES_ROWS: &[(u32, u32)] = &[(100, 36), (300, 300)];
 pub const RGBA16F_MAX_PADDED: u64 = 16 << 20;
 
 pub fn rgba16f_target(width: u32, height: u32, linear: bool) -> Result<Rgba16fTarget, Error> {

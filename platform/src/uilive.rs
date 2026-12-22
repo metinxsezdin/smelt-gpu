@@ -2,16 +2,17 @@
 //! the same into its own memory after Vulkan is done, and the two pictures are compared. Nothing of iOS's is written.
 //!
 //! Three threads. The guest's, at `endEncoding` ([`Ui::after`]): is this a pass we can draw, are its pipelines compiled, is it our turn?
-//! If so, its command buffer copies the textures and colour 0 right behind the pass. The hook's ([`UiExec::try_pass`]): takes the bytes of
-//! the pass's buffers at once and answers "not mine", so nothing ever waits for us. Ours, "smelt-ui": compiles pipelines, waits for the
-//! copies, builds (`uipass::build`), checks (`uipass::check`), submits, compares, writes the log and the dumps. One pass at a time.
+//! If so, its command buffer copies the textures and colour 0 right behind the pass. The hook's ([`UiExec::try_pass`]): takes the pass,
+//! answers "not mine", so nothing ever waits for us, and leaves a thread that reads the pass's buffers as its command buffer completes.
+//! Ours, "smelt-ui": compiles pipelines, waits for the copies, builds (`uipass::build`), checks (`uipass::check`), submits, compares, writes the log and the dumps. One pass at a time.
 //!
 //! Switches (all read once, at the start):
 //! - `SMELT_UI=1`: on. Anything else: this file does nothing.
 //! - `SMELT_UI_MAX` (40): submits in this run; then quiet. `SMELT_UI_EACH` (3): submits of one shape (its functions, load, attachments).
 //! - `SMELT_UI_LOAD=1`: also passes that load colour 0, once a pass that clears it came out equal; needs `reload2.bin` beside pm4's files
 //!   (colour 0 with others behind it: all of iOS's), `reload3.bin` for colour 0 alone.
-//! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, and up to three `bad-N` with both pictures.
+//! - `SMELT_UI_SHARED=1`: a pass that came out equal once more with iOS's own textures in place (`uishared`).
+//! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, up to three `bad-N` and four `equal-N` with both pictures.
 //!
 //! A hang, a fault, or a poisoned device ends it for the process: no further submit, and the hook turns itself off.
 
@@ -45,7 +46,7 @@ fn no<T>(class: &str, detail: impl Into<String>) -> Result<T, No> {
 }
 
 /// "refused: class: detail" of `uipass` and below.
-fn no_of(e: &str) -> No {
+pub(crate) fn no_of(e: &str) -> No {
     let e = e.strip_prefix("refused: ").unwrap_or(e);
     match e.split_once(": ") {
         Some((c, d)) if !c.contains(' ') => No(c.into(), d.into()),
@@ -350,6 +351,10 @@ enum Turn {
 
 /// A pass whose copies never came this far gives its turn back after this long (its hand-over was dropped).
 const GIVEN_FOR: Duration = Duration::from_secs(2);
+/// The longest wait for a pass's copies.
+const COPY_FOR: Duration = Duration::from_secs(2);
+/// Pictures that came out equal kept in the dump.
+const EQUAL_DUMPS: u32 = 4;
 
 #[derive(Debug)]
 struct Counts {
@@ -381,13 +386,13 @@ enum Message {
     Pass(Box<Taken>),
 }
 
-/// A pass in our hands: what `plan` made of it, and its buffers' bytes as they were at its end.
+/// A pass in our hands: what `plan` made of it, and its buffers' bytes as its commit left them ([`Ui::take`]).
 struct Taken {
     seq: u64,
     record: Arc<PassRecord>,
     plan: Plan,
     pipes: Vec<usize>,
-    buffers: Vec<Arc<Vec<u8>>>,
+    buffers: Result<Vec<Arc<Vec<u8>>>, No>,
 }
 
 /// What the hook's threads share with ours.
@@ -499,15 +504,26 @@ impl Ui {
             (plan, pipes)
         };
         let (plan, pipes) = pipes;
-        // As they are now: once the GPU is done iOS may write the next frame's into them.
-        let buffers = plan.buffers.iter().map(|id| match rec_bytes(&record, *id) {
-            Some(b) => Ok(Arc::new(b)),
-            None => no("ui-buffer", "the CPU cannot read it"),
-        }).collect::<Result<Vec<_>, No>>()?;
-        if !self.send(Message::Pass(Box::new(Taken { seq: pass.seq, record, plan, pipes, buffers }))) {
-            return no("ui-worker", "its thread ended");
+        // What the record reads is the runtime's copy of iOS's pages, and only a commit that uses it brings it up to date. This pass is not
+        // committed yet: its indices, vertices and uniforms may still be an older frame's, or zeros (ui2, submit 1). So they are read the moment
+        // its command buffer completed, before iOS hears of it, by a thread that waits for nothing else: ours may be compiling.
+        let (seq, to) = (pass.seq, self.worker.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        let read = move || {
+            let done = record.after.as_ref().map_or_else(|| Err("none asked for".to_string()), |l| l.wait(COPY_FOR).map(drop));
+            let buffers = match done {
+                Err(e) => no("ui-copy", format!("colour 0 after the pass: {e}")),
+                Ok(()) => plan.buffers.iter().map(|id| match rec_bytes(&record, *id) {
+                    Some(b) => Ok(Arc::new(b)),
+                    None => no("ui-buffer", "the CPU cannot read it"),
+                }).collect(),
+            };
+            // With our thread gone nobody waits for the answer.
+            let _ = to.send(Message::Pass(Box::new(Taken { seq, record, plan, pipes, buffers })));
+        };
+        match std::thread::Builder::new().name("smelt-ui-bytes".into()).spawn(read) {
+            Ok(_) => Ok(()),
+            Err(e) => no("ui-worker", format!("no thread: {e}")),
         }
-        Ok(())
     }
 }
 
@@ -584,6 +600,13 @@ struct Worker {
     /// The vendor driver's memory now ([`crate::vgrab_phone::read_words`]).
     words: Words,
     bad_dumps: u32,
+    good_dumps: u32,
+}
+
+/// How many colours a picture has, and how many pixels that are not zero.
+pub fn content(picture: &[u8]) -> (usize, usize) {
+    let p = picture.as_chunks::<4>().0;
+    (p.iter().collect::<std::collections::HashSet<_>>().len(), p.iter().filter(|p| **p != [0; 4]).count())
 }
 
 /// Two pictures of `w` pixels a row, tight.
@@ -720,7 +743,8 @@ impl Worker {
         if let Some(why) = ui.state().over.clone() {
             return no("ui-over", why);
         }
-        let until = Instant::now() + Duration::from_secs(2);
+        let buffers = t.buffers.clone()?;
+        let until = Instant::now() + COPY_FOR;
         let copy = |l: Option<&Late>, row: usize, rows: usize, what: &str| -> Result<Vec<u8>, No> {
             let Some(l) = l else { return no("ui-copy", format!("{what}: none asked for")) };
             wait(l, row, rows, until).map_err(|e| No("ui-copy".into(), format!("{what}: {e}")))
@@ -737,7 +761,7 @@ impl Worker {
         }
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let pass = uipass::Ui { width: p.width, height: p.height, format: BGRA8, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
-            buffers: t.buffers.clone(), textures, samplers };
+            buffers: buffers.clone(), textures, samplers };
         let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
         let (desc, finished) = match self.kicker.finish(&job.snap, p.load) {
             Ok(x) => x,
@@ -780,22 +804,24 @@ impl Worker {
             }
         };
         let d = difference(&theirs, &ours, p.width);
+        let (colours, filled) = content(&theirs);
         let moved = if d.pixels == 0 { 0 } else {
-            // Buffers iOS wrote between the end of the pass and now: Vulkan may have read the later bytes.
-            p.buffers.iter().zip(&t.buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
+            // Buffers written between the end of the pass on the GPU and now.
+            p.buffers.iter().zip(&buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
         };
         {
             let mut s = ui.state();
             if d.pixels == 0 {
                 s.counts.equal += 1;
-                s.equal_clears += !p.load as u32;
+                // A picture of one colour does not show that we draw.
+                s.equal_clears += (!p.load && colours > 1) as u32;
             } else {
                 s.counts.different += 1;
                 s.counts.worst = (s.counts.worst.0.max(d.pixels), s.counts.worst.1.max(d.most));
             }
         }
         if d.pixels == 0 {
-            say!("submit {n}: EQUAL, {} pixels", theirs.len() / 4);
+            say!("submit {n}: EQUAL, {} pixels: {colours} colours, {filled} pixels not zero{}", theirs.len() / 4, if colours < 2 { " (says nothing)" } else { "" });
         } else {
             let at = d.first.map_or(0, |(x, y)| (y as usize * p.width as usize + x as usize) * 4);
             say!("submit {n}: DIFFERENT, {} of {} pixels ({} by one), at most by {}, first {:?} vulkan {:02x?} smelt {:02x?}, within {:?}; {moved} of {} buffers written since",
@@ -807,11 +833,52 @@ impl Worker {
         if n == 1 {
             self.dump("first", t, Some(&finished), &pictures);
         }
+        if d.pixels == 0 && self.good_dumps < EQUAL_DUMPS {
+            self.good_dumps += 1;
+            self.dump(&format!("equal-{}", self.good_dumps), t, Some(&finished), &pictures);
+        }
         if d.pixels > 0 && self.bad_dumps < 3 {
             self.bad_dumps += 1;
             self.dump(&format!("bad-{}", self.bad_dumps), t, Some(&finished), &pictures);
         }
+        if d.pixels == 0 && crate::uishared::wanted() {
+            self.shared(t, &pass, &theirs, before.as_deref());
+        }
         Ok(())
+    }
+
+    /// The pass that just came out equal, again with iOS's own pictures in place (`uishared::beside`).
+    fn shared(&mut self, t: &Taken, pass: &uipass::Ui, theirs: &[u8], before: Option<&[u8]>) {
+        use crate::uishared::{beside, look, End, Maker, Sources};
+        let (ui, mut n) = (Arc::clone(&self.ui), 0);
+        let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
+        let end = beside(&m, &t.record, &t.plan, pass, theirs, before, &look, &mut |job, pics| {
+            self.dump("shared", t, Some(&job.snap), &[]);
+            let mut s = ui.state();
+            if s.over.is_some() || s.counts.submitted >= ui.settings.most {
+                return no("shared-over", "no submit left");
+            }
+            s.counts.submitted += 1;
+            n = s.counts.submitted;
+            say!("submit {n}: shared: pass {} with {} of {} textures in place {:?}, target {:?}; {} addresses checked", t.seq, pics.textures.len(),
+                pass.textures.len(), pics.textures.values().map(|p| (p.id, p.width, p.height, p.row)).collect::<Vec<_>>(), pics.target, job.checked.addresses);
+            Ok(())
+        });
+        let mut s = ui.state();
+        match end {
+            End::NotDrawn(why) => {
+                say!("pass {} not drawn from shared memory: {}: {}", t.seq, why.0, why.1);
+                s.refuse(why);
+            }
+            End::Compared(d, _) if d.pixels == 0 => say!("submit {n}: shared: EQUAL, {} pixels", theirs.len() / 4),
+            End::Compared(d, moved) => say!("submit {n}: shared: DIFFERENT, {d:?}; {}", match moved {
+                Sources::Same => "the textures are as they were",
+                Sources::Moved => "a texture's memory holds something else now, so this says nothing",
+                Sources::Unknown => "the CPU cannot read the textures: perhaps written since",
+            }),
+            End::Drawn => {}
+            End::Over(why) => s.end(format!("submit {n} (pass {}, shared): {why}", t.seq), true),
+        }
     }
 
     /// Writes a pass to `SMELT_UI_DUMP`/`name`, over what is there. On disk when this returns: a hang may take the phone down.
@@ -887,7 +954,7 @@ pub fn install() {
         // This very pipeline: two that differ in a write mask alone are compiled differently.
         find(&crate::vendorgrab::grab(find, &name, &|q| std::ptr::eq(q, &**p) || q == &**p)?)
     });
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes: Pipes::default(), made: vec![], grab, words: crate::vgrab_phone::read_words, bad_dumps: 0 };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes: Pipes::default(), made: vec![], grab, words: crate::vgrab_phone::read_words, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -899,7 +966,7 @@ pub fn install() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::manydraws::Programs;
     use crate::pushbind::Binding;
@@ -942,7 +1009,7 @@ mod tests {
         element: 7, word: 0x55 };
 
     /// The fixed pair as iOS uses it, twice, into `w` x `h` with a half float attachment behind: everything its description names is bound.
-    fn record(p: &Arc<RecPipeline>, w: u64, h: u64, after: Vec<u8>) -> PassRecord {
+    pub(crate) fn record(p: &Arc<RecPipeline>, w: u64, h: u64, after: Vec<u8>) -> PassRecord {
         let mut r = PassRecord::default();
         let a = |index, texture, load, store| RecAttachment { index, texture, load, store, clear: [0; 4] };
         r.colors = vec![a(0, 1, 2, 1), a(1, 2, 0, 0)];
@@ -967,12 +1034,12 @@ mod tests {
         r
     }
 
-    fn sampled(t: &RecTexture) -> Option<(u32, [u32; 4])> {
+    pub(crate) fn sampled(t: &RecTexture) -> Option<(u32, [u32; 4])> {
         Some(((t.pixel_format as u32) << 16 | 1, [2, 3, 4, 5]))
     }
 
     /// A pipeline of the fixed pair, and what a scratch draw of it gave on the phone.
-    fn fixed() -> Option<(Arc<RecPipeline>, VendorFound)> {
+    pub(crate) fn fixed() -> Option<(Arc<RecPipeline>, VendorFound)> {
         let f = grabs().into_iter().filter(|(n, _)| n.contains("fixed_vert_lph_spc")).find_map(|(_, s)| {
             let f = crate::vcown::find_programs(&s).ok()?;
             let mut push = crate::pushbind::grabs::describe(&Programs::new(uipass::ARENA).add(&f).ok()?)?;
@@ -991,7 +1058,7 @@ mod tests {
         let (to, from) = std::sync::mpsc::channel();
         let ui = Arc::new(Ui::new(settings, sampled, to));
         let w = Worker { ui: ui.clone(), base, kicker, reload: None, pipes: Pipes::default(), made: vec![], grab: Box::new(move |_| Ok(found.clone())),
-            words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()), bad_dumps: 0 };
+            words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()), bad_dumps: 0, good_dumps: 0 };
         std::thread::spawn(move || w.run(from));
         (UiExec(ui.clone()), ui)
     }
@@ -1029,6 +1096,8 @@ mod tests {
             let s = ui.state();
             assert_eq!((s.counts.submitted, s.counts.equal, s.counts.different), (1, 1, 0), "{:?}", s.counts);
         }
+        assert!(!ui.before(780, 1740, 80), "a picture of one colour");
+        ui.state().equal_clears = 1;
         assert!(ui.before(780, 1740, 80) && !ui.before(780, 1741, 80) && !ui.before(64, 64, 115));
         // The same shape again, one pixel other.
         let mut other = vec![0x5a; 64 * 48 * 4];
@@ -1051,6 +1120,48 @@ mod tests {
         assert_eq!(back.draws.iter().map(|d| (d.count, d.scissor.x, d.index.unwrap().bits)).collect::<Vec<_>>(), [(6, 0, 16), (6, 8, 16)]);
         assert_eq!(kicks.lock().unwrap().len(), 2);
         std::fs::remove_dir_all(&dump).unwrap();
+    }
+
+    /// The runtime's copy of a buffer is an older frame's until the pass is committed (ui2, submit 1: a picture of zeros; and two passes whose
+    /// indices named vertices far past the buffer). What is drawn is what the commit brought.
+    #[test]
+    fn buffers_are_read_after_the_commit() {
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let dump = std::env::temp_dir().join(format!("smelt-ui-late-{}", std::process::id()));
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()) });
+        let mut r = record(&p, 64, 48, vec![]);
+        let to_come = Late::default();
+        r.after = Some(to_come.clone());
+        // Indices past the end before the commit, the draw's own after it.
+        let seen = to_come.clone();
+        r.buffers.insert(21, RecBuffer::new(12, move || {
+            let i = if seen.wait(Duration::ZERO).is_ok() { [0u16, 1, 2, 2, 1, 3] } else { [0x8000; 6] };
+            Some(i.iter().flat_map(|i| i.to_le_bytes()).collect())
+        }));
+        // The compile first, with a pass that is there.
+        let mut seq = 0;
+        assert_eq!(offer(&mut exec, &mut seq, &record(&p, 64, 48, vec![0x5a; 64 * 48 * 4])), Ok(None));
+        let commit = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let keep = Arc::new(vec![0x5au8; 64 * 48 * 4]);
+            to_come.recorded(LateBytes::new(keep.as_ptr() as usize, keep.len(), 64 * 4, keep.clone()));
+            to_come.ready();
+        });
+        assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
+        commit.join().unwrap();
+        let s = ui.state();
+        assert_eq!((s.counts.submitted, s.counts.equal, s.counts.refused.len()), (2, 2, 0), "{:?}", s.counts);
+        // Both pictures are kept, and one of a single colour does not open the way for passes that load.
+        assert!(dump.join("equal-1/vulkan.bgra").exists() && dump.join("equal-2/smelt.bgra").exists());
+        assert_eq!(s.equal_clears, 0);
+        std::fs::remove_dir_all(&dump).unwrap();
+    }
+
+    #[test]
+    fn a_pictures_content_is_counted() {
+        assert_eq!(content(&[[0; 4]; 6].concat()), (1, 0));
+        assert_eq!(content(&[[0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 9]].concat()), (3, 3));
     }
 
     /// A device that fails ends it: no second submit, and the hook hears of it.

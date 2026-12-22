@@ -453,7 +453,25 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   no place is refused (`draw::job::lost`), a refused import ends Smelt for the process, and there is one session a process. **Libraries built before 2026-12-22 07:00 have the fault.**
   The import itself (6.16, error 3) failed because a dma-buf must be mapped at its whole length. `pvr/sh/run_importq.sh` tries that alone, with no submit.
 
-### iOS's own UI passes, ready for a first run (2026-12-22 07:40, nothing run yet)
+### The afternoon's runs (2026-12-22 16:20-16:45): newest state
+
+- **CORRECTION, 17:15: every drawable share of our compiler given before this line (18.0, 18.2, 25.6 %) is wrong.** The census did not look at the blend state, and most binds it called drawable blend
+  (premultiplied over), which changes the program. Counted right, of 135,490 binds: main 0.3 %, `learn-next` 8.1 % (10,955; colour x block, unblended). Colour 0 of all binds: no blending 55,139,
+  premultiplied over 54,600, not written 23,776. Even the 8.1 % assumes that iOS's masked extra targets leave the program unchanged; `learn5` tests that and the blended programs.
+- `importq1`: a dma-buf mapped at its whole length is accepted, a shorter one gives error 3 (shadow125's refusal). `capshare2`: 12/12. `learn3`: compute model 104/104 blind; **rule 3f09654 failed
+  its blind test (`f_p1v_k`), so `learn` is not merged and the drawable share stays 18.2 %.**
+- `learn4` (branch `learn-next`, not merged): 3f09654 is confirmed blind without blending (9 of 9), and **blending changes the program itself** (1 of 13 right). The census share (18.2 %) may count
+  blended pipelines as drawable; it is being recounted. The branch also fixes a wrong start word for no_perspective coordinates (nothing on main draws with it).
+- **The hang of shadow125 did not come back** in four screen runs (shadow126-129) with library 0fcfb8b1.
+- **The frame without a copy works since `shadow131`:** Vulkan's buffer must be mapped GPU cached (0x303), as the vendor's driver maps all 32 it imports in the captures. With 0x3 every screenshot was
+  black (`shadow127`, `shadow128`; libraries before 38c16f95). In `shadow131` 3 of 3 screenshots show iOS and our green mark; the copy fell from 1.1 to 0.2 ms, our draw to 1.4 ms a frame.
+  That run had `ALONE=0`; one with `ALONE=1` is still to be done, so `tools/screen.sh` keeps `DMABUF=0` as its default until then. A count of frames says nothing about the picture: always look at
+  the screenshots. The phone must be unlocked (`shadow130` ran behind the lock screen); the scripts check it now.
+- **iOS's own UI passes come out equal to Vulkan's: `ui2`, 5 of 6 submits, every pixel** (shadow mode, 126x126, 200x440 with 2 draws, 224x112). `ui1` was empty because iOS's pixel programs keep
+  colour 0 at tile word 2 (RGBA16F lies behind it) and our end-of-tile program stored word 0. Open: submit 1 of `ui2` was all zeros where the same shape was equal later; whether the equal pictures of
+  submits 5 and 6 are not blank. Runs with `tools/ui.sh NAME SECONDS MAX` (installs `$PVRSP/hybrid/uirun`).
+
+### iOS's own UI passes, ready for a first run (2026-12-22 07:40, before its first run)
 
 `SMELT_UI=1` in shadow mode (`platform/src/uilive.rs`, `uipass.rs`, feature `ui`): Vulkan draws as always, Smelt draws the same pass into its own memory after it, and the pictures are
 compared. Any pipeline: push blocks from metal2vulkan's own description (`pushbind.rs`), up to 90 draws a pass (`smelt-cmd` `multi.rs`), real index and vertex buffers. Offline: 149 recorded

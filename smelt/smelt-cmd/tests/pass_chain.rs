@@ -20,12 +20,18 @@ fn rd(s: &Snapshot, a: u64, n: usize) -> Vec<u32> {
 
 /// One run: built vs captured words; None when refused. `force` lets unmeasured sizes through (exploration only).
 pub fn score_run(dir: &std::path::Path, run: &str, w: u32, h: u32, linear: bool, atts: &[Attachment], force: bool) -> Option<(usize, usize, Vec<String>)> {
+    score_rows(dir, run, w, h, linear.then_some(w), atts, force)
+}
+
+/// [`score_run`] with a linear target's row length in pixels (None: optimal).
+fn score_rows(dir: &std::path::Path, run: &str, w: u32, h: u32, row: Option<u32>, atts: &[Attachment], force: bool) -> Option<(usize, usize, Vec<String>)> {
     let tr = Snapshot::load_capture(dir, run).unwrap_or_else(|e| panic!("{run}: {e}"));
     let t3 = &tr.parts["3D"];
     // pass words only: the target's own words are not scored here, so RGBA16F colour 0 keeps the RGBA8 target (as
     // before) except in the cap30 check, which forces Format::Rgba16f past the readback refusal
     let fmt = match atts[0].format { AttFormat::Bgra8 => Format::Bgra8, AttFormat::Rgba16f if force => Format::Rgba16f, _ => Format::Rgba8 };
-    let mut d = Desc::new(Target { width: w, height: h, tiling: if linear { Tiling::Linear } else { Tiling::Optimal }, format: fmt });
+    let t = Target { width: w, height: h, tiling: if row.is_some() { Tiling::Linear } else { Tiling::Optimal }, format: fmt };
+    let mut d = row.map_or_else(|| Desc::new(t), |r| Desc::with_rows(t, r));
     d.force = force;
     let heap = d.programs.pds_heap;
     let (r, bgo, eo) = (t3[0x54 / 4], t3[0x1d0 / 4], t3[0x1e8 / 4]);
@@ -363,5 +369,20 @@ fn pass_chain_capshare1() {
         let (right, total, wrong) = score_run(&dir, run, w, h, true, a, false).unwrap_or_else(|| panic!("{run} refused"));
         println!("capshare1 {run}: {right} / {total}");
         assert!(wrong.is_empty() && total > 170, "{run}: {wrong:?}");
+    }
+}
+
+/// The same with colour 0 in rows longer than its width, 3 sizes, CLEAR and LOAD (capshare1, capshare2): an AHardwareBuffer's rows.
+#[test]
+fn pass_chain_in_longer_rows() {
+    let Some(sp) = std::env::var_os("SMELT_SP").map(PathBuf::from).filter(|d| d.join("capshare2/out").is_dir()) else { return println!("SKIP: no capshare2") };
+    let mut clear = sh("B");
+    clear[0].load = LoadOp::Clear;
+    for (dir, size, w, h, row) in [("capshare2/out", "100x36", 100, 36, 128), ("capshare2/out", "300x300", 300, 300, 320), ("capshare1/out", "780x1740", 780, 1740, 800)] {
+        for (run, a) in [(format!("ap3_clr_{size}"), &clear), (format!("ap3_ld_{size}"), &sh("B"))] {
+            let (right, total, wrong) = score_rows(&sp.join(dir), &run, w, h, Some(row), a, false).unwrap_or_else(|| panic!("{run} refused"));
+            println!("{run}: {right} / {total}");
+            assert!(wrong.is_empty() && total > 170, "{run}: {wrong:?}");
+        }
     }
 }
