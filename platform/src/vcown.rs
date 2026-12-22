@@ -52,7 +52,9 @@ const IMGSTATE: u64 = 0xf0_4000_0000;
 const IND: u64 = 0xed_0000_0000;
 const TEXSTATE: u64 = 0xf0_0000_0000;
 const USC_END: u32 = 0x8000_031c;
-const USC_LAST: [u32; 2] = [0x8000_071c, 0x8000_0b1c];
+/// The last group of a vertex program, where zeros follow. All four words 0x8000031c with bits 10 and 11 end programs; 0x80000f1c, with both, ends two
+/// of the 61 vertex programs of iOS's passes in the recorded grabs (shadow103), and zeros follow it in all 167 places it is in.
+const USC_LAST: [u32; 3] = [0x8000_071c, 0x8000_0b1c, 0x8000_0f1c];
 const HI: [u64; 7] = [0x80, 0xda, 0xe0, 0xeb, 0xec, 0xed, 0xf0];
 const MASK40: u64 = 0xff_ffff_ffff;
 
@@ -158,16 +160,24 @@ thread_local! {
     static MISSED: std::cell::RefCell<Option<Vec<(u64, usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// [`find`] takes buffers whole and tells them by where they start, so it asks for the whole of each; [`find_programs`] only for the words it needs.
+    static LONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// More words than any buffer has.
+const ALL: usize = 1 << 28;
+
 fn missed(a: u64, words: usize) {
+    let words = if LONG.with(|l| l.get()) { ALL } else { words };
     MISSED.with(|m| if let Some(v) = m.borrow_mut().as_mut() { v.push((a, words)) });
 }
 
 /// The most rounds of [`find_reading`]: a draw's words lie a dozen steps deep.
 const ROUNDS: usize = 64;
 
-/// `find` over memory that is read as it asks for it: `read(address, bytes)` gives the buffer that holds them, or None where nothing can
-/// be read. `s` holds the kick's commands and its VDM stream ([`names_kick`]). What `find` gives in the end, and what was read is in `s`.
-pub fn find_reading<T>(s: &mut Snapshot, find: impl Fn(&Snapshot) -> Result<T, String>, read: &mut dyn FnMut(u64, u64) -> Option<Buf>) -> Result<T, String> {
+/// `find` over memory that is read as it asks for it: `read(address, bytes, had)` gives a buffer that holds them, or None where nothing (more)
+/// can be read; `had` is the buffer (start, end) that has some of them, which the new one takes in. `s` holds the kick's commands and its VDM stream ([`names_kick`]). What `find` gives in the end, and what was read is in `s`.
+pub fn find_reading<T>(s: &mut Snapshot, find: impl Fn(&Snapshot) -> Result<T, String>, read: &mut dyn FnMut(u64, u64, Option<(u64, u64)>) -> Option<Buf>) -> Result<T, String> {
     let mut asked = HashSet::new();
     for _ in 0..ROUNDS {
         MISSED.with(|m| *m.borrow_mut() = Some(Vec::new()));
@@ -178,12 +188,9 @@ pub fn find_reading<T>(s: &mut Snapshot, find: impl Fn(&Snapshot) -> Result<T, S
             if a >> 32 == 0 || s.find(a, n).is_some() || !asked.insert((a, n)) {
                 continue;
             }
-            let Some(b) = read(a, 4 * n as u64) else { continue };
-            // A part of a long buffer read before is in the way of a longer one.
             let end = |b: &Buf| b.va + 4 * b.words.len() as u64;
-            if s.bufs.iter().any(|o| o.va <= b.va && end(&b) <= end(o)) {
-                continue;
-            }
+            let had = s.bufs.iter().find(|b| b.va <= a && a < end(b)).map(|b| (b.va, end(b)));
+            let Some(b) = read(a, 4 * n as u64, had) else { continue };
             s.bufs.retain(|o| !(b.va <= o.va && end(o) <= end(&b)));
             s.bufs.push(b);
             more = true;
@@ -217,12 +224,15 @@ fn buf_at(s: &Snapshot, a: u64) -> Option<&Buf> {
 }
 
 /// gfxreach `w`: up to `n` words from `a`, cut at the buffer's end; None if unmapped.
-fn w(s: &Snapshot, a: u64, n: usize) -> Option<Vec<u32>> {
+pub(crate) fn w(s: &Snapshot, a: u64, n: usize) -> Option<Vec<u32>> {
     let b = buf_at(s, a)?;
     if a % 4 != 0 {
         return None;
     }
     let at = ((a - b.va) / 4) as usize;
+    if at + n > b.words.len() {
+        missed(a, n);
+    }
     Some(b.words[at..(at + n).min(b.words.len())].to_vec())
 }
 
@@ -613,6 +623,13 @@ pub fn find_programs(v: &Snapshot) -> Result<VendorFound, String> {
 }
 
 fn find_draw(v: &Snapshot, textures: bool) -> Result<VendorFound, String> {
+    LONG.with(|l| l.set(textures));
+    if textures {
+        // Taken along where the snapshot has them (`find_at_stream`): so they are asked for.
+        for &a in VCOMP_TAKE_FIXED {
+            buf_at(v, a);
+        }
+    }
     let stream = stream_of(v)?;
     if stream == STREAM {
         return find_at_stream(v);
@@ -782,6 +799,12 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
     // (the shader reads ptr + 0x80000000). All five dumps: sb+0 = BDA - 0x80000000, sb+8 = +0x100 (2026-12-18).
     let pc = rd(v, sb, 2)?;
     let data = ((pc[1] as u64) << 32 | pc[0] as u64).wrapping_add(0x8000_0000);
+    if LONG.with(|l| l.get()) {
+        // Taken only if they are there: so they are asked for.
+        for a in [data, out, tex] {
+            buf_at(v, a);
+        }
+    }
     if buf_of(data) == Some(data) {
         take.push(data);
     }
@@ -1413,6 +1436,30 @@ mod tests {
     /// caphome1 (PHONE-RUNS 2026-12-18 04:21) and caphome2 (04:39): found, with the state block offset; pblit (+0x130,
     /// DOUT D end +0x124) accepted once caphome3 (pclear/aclear +0x120 / +0x114) and capimg1 (primitive_image, attribute-less
     /// vertex, set 1 arrays: +0x1b0 / +0x1ac) gave the round-up-to-0x10 rule three values (2026-12-18). glass's second fragment USC page
+    /// The vertex programs of iOS's own that end in 0x80000f1c, as recorded: one with 0x100 bytes to its buffer's end, as the one ui8 refused.
+    #[test]
+    fn a_vertex_program_ends_in_any_of_its_four_words() {
+        let mut s = Snapshot::default();
+        for (k, last) in [USC_END, USC_LAST[0], USC_LAST[1], USC_LAST[2]].into_iter().enumerate() {
+            let mut words = vec![1; 0x400];
+            words[0x3cd] = last;
+            words[0x3ce..].fill(0);
+            s.bufs.push(Buf { va: USC + 0x2000 * k as u64, flags: 0x333, words });
+        }
+        let len = |s: &Snapshot, a| Reach { s, hits: vec![], seen: HashSet::new(), links: vec![], holes: vec![] }.usc_len(a);
+        for k in 0..4 {
+            assert_eq!(len(&s, USC + 0x2000 * k + 0xf00), 4 * 14, "{k}");
+        }
+        let Some(p) = sp() else { return println!("SKIP: no $PVRSP") };
+        for (grab, a, words) in [("3-std_vert0_lph-edr_scale_lph-0", 0xe0_0034_1000, 195), ("4-fixed_vert_lph_spc-fixed_frag_lph_cph-0", 0xe0_004b_5f00, 14)] {
+            let d = p.join("hybrid/shadow1/kick/shadow103/smelt-grab").join(grab);
+            if !d.exists() { println!("SKIP: no {}", d.display()); continue }
+            let s = Snapshot::load_tri(&d).unwrap();
+            assert_eq!(len(&s, a), 4 * words, "{grab}");
+            assert_eq!(w(&s, a + 4 * words - 4, 1), Some(vec![USC_LAST[2]]));
+        }
+    }
+
     /// 0xe00025d000 is not mapped in pm4: place() maps it from the dump (`VendorFound::pages`).
     #[test]
     fn caphome_found_or_refused_by_name() {

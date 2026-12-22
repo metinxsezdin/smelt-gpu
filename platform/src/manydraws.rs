@@ -21,8 +21,8 @@ const STREAM: u64 = 0xeb_0000_2000;
 const PDS_PAGE: u64 = 0xda_0002_0000;
 /// Blocks keep their address bits below this: 0xed word 1 names code by >> 8, with bit 7 in word 0 bit 31.
 const STEP: u64 = 0x100;
-/// The two ways a USC program ends (`vcown`): the end word, or a last-task word.
-const USC_ENDS: [u32; 3] = [0x8000_031c, 0x8000_071c, 0x8000_0b1c];
+/// The ways a USC program ends (`vcown`): the end word, or a last-task word.
+const USC_ENDS: [u32; 4] = [0x8000_031c, 0x8000_071c, 0x8000_0b1c, 0x8000_0f1c];
 
 /// Memory of ours for program blocks: PDS code, USC code, and entries of the 0xed table. The caller maps it and keeps it free of
 /// anything else, also of the pass's own programs.
@@ -38,7 +38,8 @@ pub struct Arena {
 #[derive(Clone, Debug)]
 pub struct Programs {
     arena: Arena,
-    /// What was placed: (the vendor's address, its words) -> ours.
+    /// What was placed: (the vendor's address, its words and those of every block they name) -> ours. The words alone do not say which
+    /// programs a descriptor names: the driver gives an address out again, and in another process it is another program's.
     done: HashMap<(u64, Vec<u32>), u64>,
     /// Blocks to write: address, words.
     pub blocks: Vec<(u64, Vec<u32>)>,
@@ -113,6 +114,26 @@ impl Programs {
             return Err(format!("refused: program blocks {:#x}..{:#x} and {:#x} overlap", w[0].0, w[0].1, w[1].0));
         }
         let mut m = Memory::of(f);
+        // A block's words, then those of the blocks named by words in it.
+        fn whole(f: &VendorFound, m: &Memory, a: u64, e: u64, depth: u32, out: &mut Vec<u32>) -> Option<()> {
+            out.extend(m.strict(a, ((e - a) / 4) as usize)?);
+            let mut named: Vec<_> = f.links.iter().filter(|l| l.end > l.start && a <= l.ptr && l.ptr < e && l.start != a).map(|l| (l.ptr, l.start, l.end)).collect();
+            named.sort();
+            named.dedup();
+            // Entry, descriptor or code, program: three steps.
+            for (_, s, e) in named {
+                out.extend([s as u32, (s >> 32) as u32, (e - s) as u32]);
+                if depth == 0 {
+                    return None;
+                }
+                whole(f, m, s, e, depth - 1, out)?;
+            }
+            Some(())
+        }
+        let key = |m: &Memory, a: u64, e: u64| {
+            let mut w = Vec::new();
+            whole(f, m, a, e, 8, &mut w).map(|()| (a, w)).ok_or_else(|| format!("refused: a program {a:#x} names is not in the compile"))
+        };
         let mut moves: Vec<(u64, u64, u64)> = Vec::new();
         let mut fresh = Vec::new();
         for &(a, e) in &starts {
@@ -120,7 +141,7 @@ impl Programs {
             if a >> 32 == USC >> 32 && !w.last().is_some_and(|x| USC_ENDS.contains(x)) {
                 return Err(format!("refused: USC program {a:#x} has no end word in its {:#x} bytes (find reads 2 KiB)", e - a));
             }
-            let key = (a, w);
+            let key = key(&m, a, e)?;
             let to = match self.done.get(&key) {
                 Some(&to) => to,
                 None => {
@@ -140,8 +161,8 @@ impl Programs {
             return Err(format!("refused: compile's state header {:08x} (00ff0d87 in every scratch draw)", header[0]));
         }
         let old = (header[5] & 0xfff) as u64;
-        let e = m.strict(IND + 16 * old, 4).ok_or("refused: 0xed entry not in the compile")?;
-        let ekey = (IND + 16 * old, e);
+        m.strict(IND + 16 * old, 4).ok_or("refused: 0xed entry not in the compile")?;
+        let ekey = key(&m, IND + 16 * old, IND + 16 * old + 16)?;
         let entry = match self.done.get(&ekey) {
             Some(&to) => to,
             None => {
@@ -323,6 +344,43 @@ mod tests {
         let e = r(IND + 16 * (p.state.ed & 0xfff) as u64, 1)?[0] & !(1 << 31);
         let d = r(PDS + ((e as u64) << 4), 1)?[0];
         Some([usc(r, p.vertex_data[p.vertex_data.len() - 2])?, usc(r, d)?])
+    }
+
+    /// The compiles of all boots in one session, in both orders: each pipeline runs the programs of its own compile, whatever else has the same
+    /// addresses. (Before the key held what a block names, an equal descriptor of another boot was taken with its programs.)
+    #[test]
+    fn compiles_of_several_boots_keep_their_own_programs() {
+        let g = grabs();
+        if g.is_empty() {
+            return println!("SKIP: no recorded grabs under $PVRSP");
+        }
+        let found: Vec<_> = g.iter().filter_map(|d| vcown::find_programs(&Snapshot::load_tri(d).unwrap()).ok()).collect();
+        let wide = Arena { entries: (0x100, 0x1a9), ..ARENA };
+        let read = |blocks: &[(u64, Vec<u32>)], p: &Pipeline| programs(&|a, n| blocks.iter().find(|(b, w)| *b <= a && a + 4 * n as u64 <= b + 4 * w.len() as u64).map(|(b, w)| w[((a - b) / 4) as usize..][..n].to_vec()), p).unwrap();
+        for order in [(0..found.len()).collect::<Vec<_>>(), (0..found.len()).rev().collect()] {
+            let mut all = Programs::new(wide);
+            let made: Vec<_> = order.iter().map(|&i| (i, all.add(&found[i]).unwrap())).collect();
+            for (i, c) in &made {
+                let mut alone = Programs::new(wide);
+                let own = alone.add(&found[*i]).unwrap();
+                assert_eq!(read(&all.blocks, &c.pipeline), read(&alone.blocks, &own.pipeline), "{:?}", g[*i]);
+            }
+        }
+        // Two compiles alike but for the pixel program, at the same addresses, as a process of its own may have them.
+        let a = &found[0];
+        let mut b = a.clone();
+        let l = a.links.iter().find(|l| l.start == a.fragment.0).unwrap();
+        for (r, w) in b.draw.iter_mut().filter(|(r, _)| r.start <= l.start && l.start < r.end) {
+            w[((l.start - (r.start & !3)) / 4) as usize] ^= 1 << 20;
+        }
+        for p in b.pages.iter_mut().chain(&mut b.bufs).filter(|p| p.va <= l.start && l.start < p.va + 4 * p.words.len() as u64) {
+            p.words[((l.start - p.va) / 4) as usize] ^= 1 << 20;
+        }
+        let mut both = Programs::new(wide);
+        let (pa, pb) = (both.add(a).unwrap(), both.add(&b).unwrap());
+        let (ua, ub) = (read(&both.blocks, &pa.pipeline), read(&both.blocks, &pb.pipeline));
+        assert_eq!((ua[0] == ub[0], ua[1][0] ^ ub[1][0]), (true, 1 << 20), "the second runs its own pixel program");
+        println!("{} compiles of four boots, {} blocks", found.len(), both.blocks.len());
     }
 
     /// Each scratch compile gives a pipeline, its programs are placed once, and the pipeline equals the one iOS's own

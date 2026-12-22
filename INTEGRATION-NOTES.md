@@ -879,7 +879,30 @@ the 2x MSAA+resolve variant stays refused until measured).
   did reach 64 MiB in those runs follows from the counts of ui7's first grab (8,990 page records, 35 MiB at the least) but was not logged.
 - "no 16x16 kick among the snapshots": iOS's kicks could take all four places before ours came. (From the code; not logged.)
 - Now: of iOS's kicks only the size is looked at. Our kick is read as `vcown::find` asks (`vcown::find_reading`): 0.6 to 1.2 MiB in the 25
-  grabs, with 512 MiB of older mappings too, and the same result as from the whole memory. An address belongs to the newest mapping.
+  grabs, with 512 MiB of older mappings too, and the same pipelines (24 through `uipass::Pipes::add`) as from the whole memory. The single-pass
+  path (`vcown::find`) reads long buffers whole, 0.7 to 9.2 MiB, and places the same (13), but for a page its scan took along and nothing names.
+- Unmaps and frees are followed, so a handle or an address given out again never reads as what it was. Read off 207 captures: 6.17 {what 6.16
+  gave}, 308 of 308; 6.7 {PMR}, never while it is mapped; 6.34 {reservation u64, page count u32, page index u32}, 18 calls, three pairs, all
+  explained (pvr/TEXTURE-NOTES 13.10 had guessed index before count); 6.32 {reservation}, 12 of 12.
 - The draw's stream starts a stream buffer (25 of 25), so of the others only the first 136 bytes are read.
+- ui9 (the first of these commits): 43 grabs, 43 usable, up to 4,427 records and more than 800 MiB mapped; the kick held 12.8 ms at the median.
+- A vertex program can end in 0x80000f1c too (`vcown::USC_LAST`). Refused before as "no end word" where it lies at its buffer's end: ui8's fits
+  that (0x100 bytes to a page end, as a recorded one). ui9's, 0x180 bytes to a page end, can be that or a page not read on, which is mended too.
 - At most four grabs a second (`SMELT_GRAB_GAP_MS`, 250), and after each a rest of 20 times as long as it held the driver's kick.
 - `SMELT_GRAB_DUMP` still keeps all of the memory of its eight grabs: those hold the kick long.
+
+## 2026-12-22: the vendor's compiles of UI pipelines on disk (platform/src/uicache.rs), and what is compiled first (uiqueue.rs)
+- `SMELT_UI_CACHE=dir`: each pipeline's compile in a file of its own (at most 44 KiB for the 24 recorded ones; 64 MiB in all, the oldest go
+  first). Vendor code: phone and $PVRSP only. `SMELT_UI_CACHE_CHECK=1`: a kept compile that is used is also made anew and compared;
+  one that differs goes.
+- The key, in full in the file: all of `RecPipeline`, a hash of the translator's sources (`platform/build.rs`: metal2vulkan, reims-vgpu's
+  `rt_platform`, `hybrid-lib/Cargo.lock`, and our `vcown.rs`, `vendorgrab.rs`, `uicache.rs`), the variables `M2V_*` and `REIMS_*`, the bytes of the loaded driver libraries, the vendor image's
+  fingerprint. So most rebuilds of Smelt keep the cache; a change in one of
+  those files, in iDroid's translator or an update of the phone starts it anew.
+  `RecPipeline` lacks alpha to coverage and to one, rasterization off, input topology, amplification, linked functions, private state and
+  tessellation: such pipelines are one to `uilive` today as well.
+- Boots: of the recorded compiles 21 pairs of two boots have the same programs, constants, samplers and tile word. Not the same: the element
+  of a shader's own sampler (0xf1b, 0xf31, 0xf99 for two samplers). A kept one names an element of 0x800 to 0xdff that goes by the sampler.
+- `manydraws::Programs` took a block as known by its address and words. A descriptor at an address used again names another program with the
+  same words, so the key now holds the blocks it names too. The recorded grabs have no such case; a made one ran the wrong pixel program.
+- Order of the queue: a pass in hand before any compile; then pipelines with a file; then the one that alone holds up the most passes.
