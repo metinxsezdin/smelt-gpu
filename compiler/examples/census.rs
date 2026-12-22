@@ -69,6 +69,14 @@ fn run(
     let f = f.map_err(|e| ("?".into(), e.to_string()))?;
     let st = format!("{:?}", f.stage).to_lowercase();
     if !coll.is_empty() {
+        if std::env::var("CENSUS_DUMP").is_ok() {
+            // local inspection only (stderr), as below: the IR with placeholders where a refused instruction was
+            if let Ok(g) = passes::optimise(&f) {
+                for (i, x) in g.insts.iter().enumerate() {
+                    eprintln!("{i}: {:?} {:?}", x.ty, x.op);
+                }
+            }
+        }
         // further refusals behind these are not meaningful (placeholders): report the lowering list only
         return Err((st, coll.join(" ;; ")));
     }

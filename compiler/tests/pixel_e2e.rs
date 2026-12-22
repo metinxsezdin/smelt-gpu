@@ -284,6 +284,100 @@ fn half_uniform_and_moved_alpha_use_the_block() {
     assert_eq!(words(&dump, 0xe0_0000_0000 + ((pc as u64) << 2), p.words.len()), p.words, "b27 per-pixel program");
 }
 
+/// The learn3 captures (compile only, 2026-12-22), read from the scratchpad at run time.
+fn learn3(name: &str) -> Option<Dump> {
+    let sp = std::env::var("PVRSP").unwrap_or("/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17".into());
+    let p = Path::new(&sp).join(format!("learn3/out/{name}.va.ta3d"));
+    if !p.exists() {
+        eprintln!("SKIPPED {name}: capture not here");
+        return None;
+    }
+    Some(load_dump(&p))
+}
+
+/// The per-pixel program of a dump, `n` words, and its DOUTU temps word
+fn pixel_words(b: &Dump, n: usize) -> (Vec<u32>, u32) {
+    let du = words(b, PP_DOUTU, 2);
+    (words(b, 0xe0_0000_0000 + ((du[0] as u64) << 2), n), du[1])
+}
+
+/// colour x half with a moved alpha (the iOS shape, no perspective): the whole emitted program, its temps word and its
+/// iterator block are the vendor's for `colour * vec4(half4 uniform)`, where the per-draw program widens the four halves
+/// into sh0-3. This was found AFTER the run. The frozen blind test of this rule (f_p1v_k) was scored wrong: there the
+/// vendor's DMA puts the four words at sh3, so A = 3..6. The second half checks that this register is the only difference.
+#[test]
+fn half_uniform_program_is_captured_without_perspective() {
+    let p = varying::select_pixel(&rgb_times_half(false, [0, 1, 2, 3], 148)).unwrap();
+    let iter = varying::douti_block(&p.state.issues).unwrap();
+    for name in ["f_u_h4", "f_u_h4s"] {
+        let Some(d) = learn3(name) else { return };
+        assert_eq!(pixel_words(&d, p.words.len()), (p.words.clone(), p.doutu_hi), "{name}");
+        assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name} iterator block");
+    }
+    // the missed blind tests: A = the register the DMA control word names (bits 13 and up), everything else equal
+    for (name, src, step) in [("f_p1v_k", 32, 1), ("f_p1f_k", 148, 0)] {
+        let Some(d) = learn3(name) else { return };
+        let pds = words(&d, 0xda_0001_f000, 0x20);
+        let ctl = (2..0x20).find(|&i| pds[i - 1] == 0x80 && pds[i - 2] & 0xffff == 0x1000 + src).map(|i| pds[i]).expect("the uniform's DMA");
+        let base = ctl >> 13 & 0x7f;
+        assert_ne!(base, 0, "{name}: our programs assume register 0");
+        let (got, temps) = pixel_words(&d, p.words.len());
+        assert_eq!(temps, p.doutu_hi);
+        let mut w = p.words.clone();
+        for (k, i) in [1usize, 2, 5, 7].into_iter().enumerate() {
+            let a = base + step * k as u32;
+            for (j, b) in varying::A_BITS.iter().enumerate() {
+                w[i] = w[i] & !(1 << b) | (a >> j & 1) << b;
+            }
+        }
+        assert_eq!(hex(&got), hex(&w), "{name}");
+    }
+}
+
+/// `o = (s.rgb * h, s.a)` with a biased sample, as IR
+fn sample_times_half(persp: bool) -> Func {
+    use smelt_shaderc::ir::{BinOp, Input, Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "sample_times_half".into(), stage: Stage::Fragment, insts: vec![] };
+    let uv: Vec<_> = (0..2)
+        .map(|comp| f.push(f32_, Op::Input { input: Input::Varying { key: "uv".into(), flat: false, persp }, comp }))
+        .collect();
+    let o0 = f.push(i32_, Op::Const(vec![Some(0)]));
+    let bias = f.push(f32_, Op::LoadBuf { binding: 2, offset: o0 });
+    let s: Vec<_> = (0..4)
+        .map(|comp| {
+            f.push(f32_, Op::Sample { texture: 0, sampler: 0, coord: [uv[0], uv[1]], lod: None, bias: Some(bias), offset: None, comp })
+        })
+        .collect();
+    let o1 = f.push(i32_, Op::Const(vec![Some(148)]));
+    let h = f.push(f32_, Op::LoadHalf { binding: 1, offset: o1 });
+    let mut out: Vec<_> = (0..3).map(|k| f.push(f32_, Op::Bin(BinOp::FMul, h, s[k]))).collect();
+    out.push(s[3]);
+    for (comp, &val) in out.iter().enumerate() {
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: comp as u8, val });
+    }
+    f
+}
+
+/// The start word and the iterator state agree: the perspective start word reads 1/W, which only the perspective
+/// state iterates. Until 2026-12-22 every single-sample program had the perspective word, also for iOS's
+/// no_perspective coordinates. The iterator block is learn3's.
+#[test]
+fn sample_program_follows_the_interpolation() {
+    let sm = varying::select_pixel(&sample_times_half(true)).unwrap();
+    let np = varying::select_pixel(&sample_times_half(false)).unwrap();
+    assert_eq!((sm.words[0], np.words[0]), (0xa011_804c, 0xa000_804c));
+    assert_eq!(sm.words[1..], np.words[1..]);
+    assert_eq!((sm.state.issues.len(), np.state.issues.len()), (2, 1));
+    assert!(sm.state.issues[1].perspective && !np.state.issues[0].perspective);
+    let iter = varying::douti_block(&np.state.issues).unwrap();
+    for name in ["f_p0raf_same", "f_p0ra_same", "f_s_nobias_id"] {
+        let Some(d) = learn3(name) else { return };
+        assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name}");
+        assert_eq!(pixel_words(&d, 1).0[0], np.words[0], "{name}");
+    }
+}
+
 #[test]
 fn half_uniform_refusals() {
     for (f, want) in [
