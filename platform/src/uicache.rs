@@ -21,7 +21,7 @@
 //!   (`uipass::build`).
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use reims_vgpu_vulkan::offload::RecPipeline;
 use sha2::{Digest, Sha256};
@@ -48,17 +48,33 @@ const OWN: std::ops::Range<u32> = 0x800..0xe00;
 /// A shader's own sampler: its entry in each of [`SAMPLER_ARRAYS`].
 type Entries = [[u32; 4]; 3];
 
+/// The names of the files there are, and what they start from, once the cache is open.
+static KNOWN: Mutex<Option<(String, BTreeSet<String>)>> = Mutex::new(None);
+
+/// Whether a file of `p`'s name is there: it needs no scratch draw, if the file is good.
+pub fn has(p: &RecPipeline) -> bool {
+    let known = KNOWN.lock().unwrap_or_else(|p| p.into_inner());
+    known.as_ref().is_some_and(|(by, files)| key(p).is_some_and(|k| files.contains(&file_of(by, &k))))
+}
+
 /// `grab` with the compiles of earlier runs before it, where `SMELT_UI_CACHE` names a folder. `SMELT_UI_CACHE_CHECK=1`: every kept compile
 /// used is also made anew and compared.
-pub fn before(mut grab: Grab) -> Grab {
+pub fn before(grab: Grab) -> Grab {
     let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let Some(dir) = var("SMELT_UI_CACHE") else { return grab };
     let check = var("SMELT_UI_CACHE_CHECK").as_deref() == Some("1");
+    with(grab, check, move || made_by().and_then(|by| Cache::open(Path::new(&dir), by)))
+}
+
+/// `open` is called for the first pipeline, not at the start: the driver's libraries are loaded by then.
+fn with(mut grab: Grab, check: bool, open: impl Fn() -> Result<Cache, String> + Send + 'static) -> Grab {
     let mut cache: Option<Option<Cache>> = None;
     Box::new(move |p| {
-        // Here, not at the start: the driver's libraries are loaded by now.
-        let cache = cache.get_or_insert_with(|| match made_by().and_then(|by| Cache::open(Path::new(&dir), by)) {
-            Ok(c) => Some(c),
+        let cache = cache.get_or_insert_with(|| match open() {
+            Ok(c) => {
+                *KNOWN.lock().unwrap_or_else(|p| p.into_inner()) = Some((c.made_by.clone(), c.files.keys().cloned().collect()));
+                Some(c)
+            }
             Err(e) => {
                 say!("off: {e}");
                 None
@@ -178,6 +194,14 @@ fn property(_: &str) -> String {
     String::new()
 }
 
+fn file_of(made_by: &str, key: &str) -> String {
+    let mut h = Sha256::new();
+    h.update((made_by.len() as u64).to_le_bytes());
+    h.update(made_by);
+    h.update(key);
+    hex(h.finalize()) + END
+}
+
 /// The folder, for one driver and one translator.
 pub struct Cache {
     dir: PathBuf,
@@ -212,11 +236,7 @@ impl Cache {
     }
 
     fn file(&self, key: &str) -> String {
-        let mut h = Sha256::new();
-        h.update((self.made_by.len() as u64).to_le_bytes());
-        h.update(&self.made_by);
-        h.update(key);
-        hex(h.finalize()) + END
+        file_of(&self.made_by, key)
     }
 
     /// `p`'s compile of an earlier run. A file that is not as it was written, or whose compile does not make `p`'s pipeline, is as none.
@@ -467,14 +487,14 @@ impl Write for Vec<u8> {
         self.ranges(draw);
         self.u32(links.len() as u32);
         for l in links {
-            [l.start, l.end, l.ptr, l.shift as u64, l.mask as u64].map(|x| self.u64(x));
+            [l.start, l.end, l.ptr, l.shift as u64, l.mask as u64].iter().for_each(|&x| self.u64(x));
         }
         self.ranges(pds_data);
         self.words(pds_page);
         self.u64(shared.0);
         self.u64(shared.1 as u64);
         self.words(vdm);
-        [*state_block, bg_src[0], bg_src[1]].map(|x| self.u64(x));
+        [*state_block, bg_src[0], bg_src[1]].iter().for_each(|&x| self.u64(x));
         self.words(ta_record);
         self.words(&ta_targets[0]);
         self.words(&ta_targets[1]);
@@ -697,6 +717,37 @@ mod tests {
         }
         println!("UICACHE {pairs} pairs of two boots compiled alike, {} pixel programs", kinds.len());
         assert!(all.is_empty() || (pairs >= 3 && kinds.len() >= 3));
+    }
+
+    /// Two runs: the first makes each compile and keeps it, the second makes none; with the check it makes each again, and a kept one that is not what
+    /// is compiled now is not used.
+    #[test]
+    fn a_second_run_needs_no_scratch_draw() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let all = compiles();
+        let Some((a, b)) = all.iter().find_map(|a| Some((a, all.iter().find(|b| b.3 == a.3 && differs(&a.2, &b.2, &a.3).is_some())?))) else { return println!("SKIP: no recorded grabs under $PVRSP") };
+        let d = Folder::new("runs");
+        let (p, made) = (Arc::new(pipeline("v", 1, &a.3)), Arc::new(AtomicU32::new(0)));
+        let run = |f: &VendorFound, check: bool| {
+            let (f, n, dir) = (f.clone(), made.clone(), d.0.clone());
+            let grab: Grab = Box::new(move |_| {
+                n.fetch_add(1, SeqCst);
+                Ok(f.clone())
+            });
+            with(grab, check, move || Cache::open(&dir, "driver 1, translator 1".into()))
+        };
+        assert_eq!(run(&a.2, false)(&p).unwrap(), a.2);
+        assert_eq!(made.load(SeqCst), 1);
+        assert_eq!(differs(&run(&a.2, false)(&p).unwrap(), &a.2, &a.3), None);
+        assert_eq!(made.load(SeqCst), 1, "none in the second run");
+        assert_eq!(differs(&run(&a.2, true)(&p).unwrap(), &a.2, &a.3), None);
+        assert_eq!(made.load(SeqCst), 2, "the check makes it");
+        // The driver now compiles it otherwise (`b`): seen, and the new one is taken.
+        assert_eq!(run(&b.2, true)(&p).unwrap(), b.2);
+        // Without a folder that can be made the grabs go on as before.
+        let n = made.load(SeqCst);
+        let mut off = with(Box::new(|_| Err("a grab".into())), false, || Err("no folder".into()));
+        assert_eq!((off(&p).unwrap_err(), made.load(SeqCst)), ("a grab".into(), n));
     }
 
     fn small() -> Option<(VendorFound, Push)> {
