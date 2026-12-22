@@ -218,7 +218,8 @@ def saturated(G):
 
 
 def refined(G, mv=0):
-    """CANDIDATE rule (fits all 69 blended pairs of learn4 and learn5 after the fact; not confirmed): the program of the same shader on a
+    """CANDIDATE rule (fits the 69 blended pairs of learn4 and learn5 that keep their structure, after the fact; not confirmed; NOT for a texture sample
+    that is moved whole to the output, s.rgba or s.aaaa: all six such pairs are other programs): the program of the same shader on a
     target with premultiplied over. mv: the channels moved unchanged come from a varying although the program samples a texture.
     1. a float group with an f16 result that computes gets the saturate bit;
     2. a moved texture channel gets it; a moved varying, a constant and a copy of a value that was saturated before do not;

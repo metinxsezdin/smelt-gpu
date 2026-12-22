@@ -118,15 +118,16 @@ those 39 are blended, most of them with saturated groups, so these *shapes* are 
 | h * s.a x3, s.a; also s.aaaa with h = 1 | yes | no perspective; BGRA8, RGBA8 | 18,228 + 246 blended |
 | h * s.rgb, s.a | yes | same | 5,763 blended |
 | h * s.abg, s.r (new) | BGRA8 | no perspective, BGRA8 | 745 blended |
-| s.rgba | yes | yes (four saturating moves) | 67 + 30 blended |
+| s.rgba | yes | BGRA8; RGBA8 without perspective (four saturating moves) | 67 + 30 blended |
 | colour x four factors (3f09654) | yes | no perspective; BGRA8, RGBA8 | 9,066 + 977 blended |
 | colour x sample (rgba or a) x factors (new) | BGRA8 | no perspective, BGRA8 | 2,669 blended |
-| clamped s.rgba | BGRA8 | BGRA8 | 1,427 |
+| clamped s.rgba | BGRA8, RGBA8 | BGRA8 | 1,427 |
 | h * s.rgb, 1.0 and the same clamped (new) | BGRA8 | refused | 112 + 914 |
-| moved varying | yes | yes | 392 + 3 blended |
+| moved varying | yes | BGRA8 | 392 + 3 blended |
 One composition: for colour x sample the vendor's vertex program puts the colour before the coordinate, ours follows iOS's key order. The iterator words
 then have the two offsets the other way round (a field of its own, decoded); registers and program are as captured.
-Bias register: word 1 bits 10, 8, 11, 6, 12, 13 (weights 1 to 32), now explained on every capture whose DMA list was read: decoded.
+Bias register: word 1 bits 10, 8, 11, 6, 12, 13 (weights 1 to 32): all 181 captures with one biased sample read the register their DMA fills: decoded.
+The blended programs match captures; none of them has run on the GPU yet (pm2 to pm4 ran without the saturate bits).
 
 ### Honest drawable share: 40,639 of 135,490 binds = 30.0 % (28,661 blended, 11,978 not; 23 states)
 Round 4 had 10,955. three_targets.blended (with rgba8) brings 28,628, moved_sample with it 30, repeat 1,026; three_targets confirms the 10,955 themselves.
@@ -138,14 +139,15 @@ binds blend and still lack their unblended program (dither, rounded shapes, path
 - `p0aaf_k`, `m_dot4u`, `w_x`: one value on all four outputs. It is saturated once already; the second packed copy `0080ae1b` becomes another group.
 - `l_xyz`: alpha is a moved varying. The rule had set bit 75 on that move; the capture has the group unchanged, as in bl_col.
 Refined (`learn.py refined()`): groups that compute an f16 result saturate; a moved texture channel too; a moved varying, a constant and a copy of a saturated
-value do not; four equal outputs take the other copy; alpha constant 1.0 leaves the write word unblended. It fits all 69 blended pairs of learn4 and learn5,
-after the fact. Not known: values that arithmetic keeps in 0..1, moved uniforms, a varying moved beside a texture, other constants.
+value do not; four equal outputs take the other copy; alpha constant 1.0 leaves the write word unblended. It fits the 69 blended pairs of learn4 and learn5
+that keep their structure, after the fact. It is not for a sample moved whole (s.rgba, s.aaaa): those six pairs are other programs. Not known: values that arithmetic keeps in 0..1, moved uniforms, a varying moved beside a texture, other constants.
 
 ### learn6 (written, NOT run): compile only
-142 compute and 134 graphics shaders, 18 jobs, about 2:40 min. 53 whole programs predicted; 39 new shaders come with their unblended twin, and the rule, frozen
-by its hash in pred.txt, is applied to the captured twin. **Bar, fixed now:** `refined.ios` (15), `refined.wide` (27) and `refined.rrr` (4) must all be right or the rule
-stays out. If they are, it goes in for exactly those kinds of output whose limit group is all right: `range` 13 (values in 0..1), `moved` 8, `const` 6, `splat` 8.
-`two_targets` (11) stands alone. The rule of learn5 differs from the refined one on 11 of the 42 whole programs.
+142 compute and 134 graphics shaders, 18 jobs, about 2:40 min. 52 whole programs predicted; 37 new shaders come with their unblended twin, and the rule, frozen
+by its hash in pred.txt, is applied to the captured twin. **Bar, fixed now:** `refined.ios` (9) and `refined.wide` (24) must all be right or the rule stays out. If they are, it goes in for exactly those
+kinds of output whose limit group is all right: `range` 13 (values in 0..1), `moved` 5 + 8, `const` 3 + 6, `splat` 8. `rrr` (2) and `two_targets` (11) stand
+alone: they prove one shape and one condition each. s.rrrr and the clamped s.aaaa are captured to be read, without a prediction. (A first version had them in the
+groups that must be right although bl_aaaa already shows that they are not; changed before any run.)
 
 ### sh0 and sh11: what would prove the constant block there
 - The place is written in one word only, the DMA control word (register at bits 13 and up, count below). Whole dumps of `cl_id` and `cl_v`, which use shared registers
@@ -155,6 +157,10 @@ stays out. If they are, it goes in for exactly those kinds of output whose limit
   without a texture descriptor.
 - **sh11** (5,010 binds): captured in cl_id, cl_f1 and pc_aa32 as two DMAs, 4 words to 11 (`10016004`) and the rest to 15 (`1001e001`, `1001e002` for cl_f1), then the
   descriptor to 0 (`9000000b`). A job that writes these words from one block (block, block + 16) is proven by them. One DMA of 5 or 6 words to 11 is not captured.
+- Going from two to three DMAs changes two more places, both captured: the PDS code at 0xda0001dc00 gets a third DOUT (`f0001000 f0001810 f4004018`), and
+  the fragment entry's word 2 has the DMA data blocks in bits 27 and up (`10400601` -> `18400601`). `varying::indirect_entry` writes the second; for the code there is no
+  builder, fin's comes with its job as an input. `passes::ed_word2` ties the same bit to the number of targets: learn5's three-target dumps with
+  two DMAs have `10400601`, so that rule does not hold there and should be looked at.
 - sh7 (25,191 binds) is what `fin_frag_job` accepts; 395 binds need no block, which it refuses as an empty block.
 Neither place has run on the GPU with these programs.
 

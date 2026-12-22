@@ -715,13 +715,16 @@ def frag6():
                             pred=None, twin=dict(of='f_y' + name, kind='refined.' + kind, mv=mv) if b else None, why='position', target=17))
     U = lambda *f: G3.ubo(list(f)); TU, S = TARG + ' ' + UARG, '  vec4 s = %s;\n' % S0; H = U((32, 'vec4', 'h')); T = TEXD + U2 + H
     # 1. captured unblended, never blended: the shapes iOS blends most (dither, rounded shapes, colour with a moved alpha), then everything else
-    for x in ('n1', 'n2', 'n3', 'n4c', 'r0', 'r1', 'r2', 'r_ds', 'pm_uint8', 'pm_uint16', 'cl_h1', 'cl_aaaa'): old('z', 'f_' + x, 'refined.ios', BL, refined={})
-    for x in ('p1f_same', 'p1h_same', 'p1v_same'): old('z', 'f_' + x, 'refined.ios', BL, refined=dict(mv=1))
-    for x in ('p1ra_same', 'p1aa_same', 'c_step', 'c_smooth', 'd_aa', 'd_aal', 'd_fwx', 'm_clampu', 'm_div', 'm_divm', 'm_nrm', 'u_mcol', 'u_uint16_0', 'u_flag_uint', 's_kbias_mul', 's_nobias_mul', 's_cl_mul', 't_add', 't_mask', 't_over', 't_mix3',
+    # (a texture channel moved to all outputs, s.aaaa, is known not to follow the rule: bl_aaaa; it is here to be read, not predicted)
+    for x in ('n1', 'n2', 'n3', 'n4c', 'r1', 'r2', 'r_ds', 'pm_uint8', 'pm_uint16'): old('z', 'f_' + x, 'refined.ios', BL, refined={})
+    for x in ('p1f_same', 'p1h_same', 'p1v_same', 'm_div', 'm_divm'): old('z', 'f_' + x, 'refined.moved', BL, refined=dict(mv=1))
+    for x in ('r0', 'cl_h1', 'm_nrm'): old('z', 'f_' + x, 'refined.const', BL, refined={})
+    old('z', 'f_cl_aaaa', 'open', BL); out[-1]['pred'] = None
+    for x in ('p1ra_same', 'p1aa_same', 'c_step', 'c_smooth', 'd_aa', 'd_aal', 'd_fwx', 'm_clampu', 'u_mcol', 'u_uint16_0', 'u_flag_uint', 's_kbias_mul', 's_nobias_mul', 's_cl_mul', 't_add', 't_mask', 't_over', 't_mix3',
               'tv2', 'tv5', 'w_s2c', 'w_su', 'w_xyz', 'w_ux'): old('z', 'f_' + x, 'refined.wide', BL, refined={})
     # 2. the one-channel shape of the compiler with a float h, and two targets instead of three
     for sm in (False, True):
-        z = '_sm' if sm else ''; new('rrf' + z, 'rrr', 'vec4(s.rrr * u.h.x, s.r)', T, TU, S, smooth=sm); new('rrrr' + z, 'rrr', 's.rrrr', TEXD + U2, TU, S, smooth=sm)
+        z = '_sm' if sm else ''; new('rrf' + z, 'rrr', 'vec4(s.rrr * u.h.x, s.r)', T, TU, S, smooth=sm); new('rrrr' + z, 'open', 's.rrrr', TEXD + U2, TU, S, smooth=sm); out[-1]['twin'] = None
     A2 = ' natt=2 attfmts=rgba16f trmask=2 c0only=1'
     for x in ('cl_id', 'cl_f1', 'a1_f', 'p1_same', 'p0ra_same', 'bl0aaf', 'bl0raf', 'bl_col', 'cb_vbl', 'pc_aa_bl', 'sw_f_bl'): old('2', 'f_' + x, 'two_targets', A2)
     # 3. limit: "already in 0..1". Inside: clamped values, copied or not; outside: other bounds, arithmetic on clamped values

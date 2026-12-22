@@ -409,6 +409,9 @@ fn colour_times_block_matches_learn4() {
         ("cb_h24", false, [0, 1, 2, 3]),
         ("cb_h40", false, [0, 1, 2, 3]),
         ("cb_hsm", true, [0, 1, 2, 3]),
+        ("../../learn5/out/f_x3_cb_h24", false, [0, 1, 2, 3]),
+        ("../../learn5/out/f_x8_cb_h24", false, [0, 1, 2, 3]),
+        ("../../learn5/out/f_x3_cb_v64", false, [3, 4, 5, 6]),
         ("cb_v0", false, [3, 4, 5, 6]),
         ("cb_v64", false, [3, 4, 5, 6]),
         ("cb_v112", false, [3, 4, 5, 6]),
@@ -419,7 +422,8 @@ fn colour_times_block_matches_learn4() {
         if a[0] == 0 {
             assert_eq!(with_a(&p.words, a), p.words);
         }
-        let Some(d) = capture(&format!("learn4/out/f_{name}")) else { return };
+        let path = name.strip_prefix("../../").map_or(format!("learn4/out/f_{name}"), String::from);
+        let Some(d) = capture(&path) else { return };
         assert_eq!(pixel_words(&d, p.words.len()), (with_a(&p.words, a), p.doutu_hi), "{name}");
         let iter = varying::douti_block(&p.state.issues).unwrap();
         assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name}");
@@ -565,7 +569,7 @@ fn proven_shapes_match_every_capture() {
         (id, false, i, &["learn3/out/f_p0ra_same", "learn5/out/f_x3_p0ra_same"]),
         (id, true, i, &["learn4/out/f_bl_id", "learn5/out/f_x3_bl_id", "learn5/out/f_x8_bl_id"]),
         (persp(id), true, i, &["learn5/out/f_xs_bl_id"]),
-        (clamp(id), false, None, &["learn4/out/f_cl_id", "learn4/out/f_cl_16", "learn5/out/f_x3_cl_id"]),
+        (clamp(id), false, None, &["learn4/out/f_cl_id", "learn4/out/f_cl_16", "learn5/out/f_x3_cl_id", "learn5/out/f_x8_cl_id"]),
         (clamp(id), true, None, &["learn4/out/f_cl_id_bl", "learn5/out/f_x3_cl_id_bl"]),
         (persp(clamp(id)), true, None, &["learn5/out/f_xs_cl_id_bl"]),
         (abgr, false, l, &["learn4/out/f_sw_f", "learn5/out/f_x3_sw_f"]),
@@ -592,7 +596,8 @@ fn proven_shapes_match_every_capture() {
             let Some(d) = capture(name) else { return };
             let (got, temps) = pixel_words(&d, w.len());
             for (k, (x, y)) in w.iter().zip(&got).enumerate() {
-                let open = if k == w.len() - 2 { WRITE_OPEN_BITS } else { 0 };
+                // the unblended write word is the table's, the blended one is the captured word
+                let open = if k == w.len() - 2 && !blend { WRITE_OPEN_BITS } else { 0 };
                 assert_eq!(x & !open, y & !open, "{name} word {k}:\n{}\n{}", hex(&w), hex(&got));
             }
             assert_eq!(temps, p.doutu_hi, "{name} temps");
@@ -650,10 +655,12 @@ fn colour_state_decides() {
     let refusal = |f: &Func, c: &ColourState| varying::select_pixel_for(f, c).unwrap_err().to_string();
     // the one blended program: the moved varying, whole, predicted before its run
     let w = varying::select_pixel_for(&mv, &PREMUL).unwrap();
-    for name in ["learn4/out/f_bl_col"] {
+    let off = varying::select_pixel_for(&mv, &OPAQUE).unwrap();
+    for (name, w) in [("learn4/out/f_bl_col", &w), ("learn5/out/f_x3_bl_col", &w), ("learn3/out/f_p1_same", &off), ("learn5/out/f_x3_p1_same", &off)] {
         let Some(d) = capture(name) else { return };
         assert_eq!(pixel_words(&d, w.words.len()), (w.words.clone(), w.doutu_hi), "{name}");
     }
+    assert!(refusal(&mv, &ColourState { format: "RGBA8Unorm", ..PREMUL }).contains("RGBA8Unorm"));
     // before learn4 a computed colour got its unblended program with another write word: the vendor's is longer
     for (f, name) in [(&colour, "learn4/out/f_cb_vbl"), (&sample, "learn4/out/f_bl0raf")] {
         let off = varying::select_pixel_for(f, &OPAQUE).unwrap().words;
@@ -683,8 +690,15 @@ fn colour_state_decides() {
     // a clamped coordinate with another use of the sample; shapes captured on BGRA8 only
     assert!(refusal(&sample_outputs(Shape { clamp: true, ..rgb }, "a_uv", "b_col"), &OPAQUE).contains("clamped"));
     let rgba8 = ColourState { format: "RGBA8Unorm", ..OPAQUE };
-    for s in [shape([3, 2, 1, 0], true), shape([0, 1, 2, ONE], true), Shape { colour: true, ..a }, Shape { clamp: true, ..shape([0, 1, 2, 3], false) }] {
+    let id = shape([0, 1, 2, 3], false);
+    for s in [shape([3, 2, 1, 0], true), shape([0, 1, 2, ONE], true), Shape { colour: true, ..a }] {
         assert!(refusal(&sample_outputs(s, "a_uv", "b_col"), &rgba8).contains("BGRA8 only"));
+    }
+    let rgba8_blended = ColourState { blend: PREMUL.blend, ..rgba8 };
+    for s in [Shape { clamp: true, ..id }, sm(id)] {
+        let f = sample_outputs(s, "a_uv", "b_col");
+        assert!(varying::select_pixel_for(&f, &rgba8).is_ok());
+        assert!(refusal(&f, &rgba8_blended).contains("BGRA8 only"));
     }
     for s in [rgb, a, shape([0, 1, 2, 3], false)] {
         assert!(varying::select_pixel_for(&sample_outputs(s, "a_uv", "b_col"), &ColourState { format: "RGBA8Unorm", ..PREMUL }).is_ok());

@@ -893,7 +893,8 @@ pub fn single_sample_program(f: &Func, c: &ColourState) -> Option<Result<SingleP
         let one = s.outs[3] == SingleOut::One;
         let abgr = s.outs[3] == SingleOut::Chan(0) && s.channels == 0xf;
         // what was only captured on BGRA8 (learn4, learn5) is given out for BGRA8 only
-        if c.format != "BGRA8Unorm" && (one || abgr || s.clamp.is_some()) {
+        let id = !one && !abgr && s.outs[0] == SingleOut::Chan(0) && s.channels == 0xf;
+        if c.format != "BGRA8Unorm" && (one || abgr || (s.blend && (s.clamp.is_some() || id && s.persp))) {
             return Err(unsup(format!("this sample program on a {} target: captured on BGRA8 only", c.format)));
         }
         if let Some(b) = s.clamp {
@@ -1655,9 +1656,10 @@ pub fn fin_rgb_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
     Ok(w)
 }
 
-/// The tail of an ALU colour in output registers 0 and 1: `800101dc`, the write word (unblended or premultiplied over), end.
+/// The tail of an ALU colour in output registers 0 and 1: `800101dc`, the write word, end. Blended: the very word of the captured
+/// programs (f4b3286a); that its open bits do not matter was only shown for unblended writes.
 fn alu_tail(blend: bool) -> Result<[u32; 3], Error> {
-    Ok([0x8001_01dc, write_word_allowed(if blend { 0xf4b2_2c6a } else { 0x8012_6c6a })?, 0x8000_031c])
+    Ok([0x8001_01dc, if blend { 0xf4b3_286a } else { write_word_allowed(0x8012_6c6a)? }, 0x8000_031c])
 }
 
 /// The blended fin_rgb and fin_a programs are proven without perspective only: whole captures bl0raf and bl0aaf (learn4), the

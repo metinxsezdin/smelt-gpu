@@ -87,6 +87,8 @@ pub fn douti_block(issues: &[Issue]) -> Result<Vec<u32>, Error> {
     Ok(w)
 }
 
+/// **Not for programs that sample with a bias or take derivatives:** their word 2 has bit 9 where this has bit 8 (all 220
+/// captures of cap23 and learn3-5 whose level comes from derivatives; the 22 with an explicit level have bit 8). Only tests call this.
 /// The fragment entry of the PDS indirect-state heap (16 bytes at 0xed00000000 + 16 x the st+0x14 index):
 /// word 0 = the per-pixel DOUTU block >> 4; word 1 = the uniform DMA program's code >> 8 (0 if none); word 2 =
 /// bit 0 (DMA program present) | bit 8 (always) | ceil(iterated components / 4) << 10 | iterator data words / 4 << 22 |
@@ -614,6 +616,9 @@ fn pixel(f: &Func, c: &crate::isel::ColourState, blend: bool) -> Result<PixelPro
     if ch.iter().all(|c| matches!(c, Chan::Move(_))) {
         // the component order is in the iterator issues (describe); the program is the same for any order
         let w = [vec![MOVE_START | p], MOVE_TAIL.to_vec()].concat();
+        if blend && c.format != "BGRA8Unorm" {
+            return Err(crate::isel::no_blended_capture(&format!("a moved varying on {}", c.format)));
+        }
         words = if blend { crate::isel::premul_over_move(&w)? } else { w };
         doutu_hi = DOUTU_HI_MOVE;
     } else {
