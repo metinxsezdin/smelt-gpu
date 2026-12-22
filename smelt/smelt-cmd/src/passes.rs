@@ -339,6 +339,41 @@ pub fn check_pointers(d3: &Block, placed: &[PassBlock], pds_heap: u64) -> Result
     Ok(())
 }
 
+/// [`pass_size_ok`] with the attachments known: one attachment is what the single target's rules accept, iOS's 3 attachments have
+/// a size of their own, and colour 0 in rows longer than its width, RGBA16F or sRGB is only captured alone.
+pub fn pass_ok(d: &crate::Desc, atts: &[Attachment]) -> Result<(), Error> {
+    let (w, h, lin) = (d.target.width, d.target.height, d.target.linear());
+    if atts.len() == 1 {
+        let two = matches!(atts[0].format, AttFormat::Rgba16f | AttFormat::Bgra8Srgb);
+        let named = match atts[0].format {
+            AttFormat::Rgba16f => d.target.format == crate::Format::Rgba16f,
+            AttFormat::Bgra8Srgb => d.target.format == crate::Format::Bgra8Srgb,
+            _ => !matches!(d.target.format, crate::Format::Rgba16f | crate::Format::Bgra8Srgb),
+        };
+        if lin && !named {
+            return Err(refuse(&format!("attachment {:?} in a {:?} target", atts[0].format, d.target.format)));
+        }
+        if lin && atts[0].load != LoadOp::Clear && (two || d.row_pixels() != w) {
+            return Err(refuse("linear colour 0 alone, RGBA16F, sRGB or in rows longer than its width: only CLEAR captured"));
+        }
+        return d.check();
+    }
+    if d.row_pixels() != w {
+        return Err(refuse(&format!("{} attachments, colour 0 in rows longer than its width (capshare1: one size)", atts.len())));
+    }
+    if lin && matches!(d.target.format, crate::Format::Rgba16f | crate::Format::Bgra8Srgb) {
+        return Err(refuse(&format!("linear {:?} colour 0 with more attachments (no checked picture)", d.target.format)));
+    }
+    let m = |f| Attachment { format: f, load: LoadOp::Clear, store: false, memoryless: true, clear: [0; 2] };
+    let same = |a: &Attachment, b: Attachment| Attachment { clear: [0; 2], ..*a } == b;
+    let ios3 = atts.len() == 3 && atts[0].format == AttFormat::Bgra8 && atts[0].stored() && atts[0].load != LoadOp::DontCare
+        && same(&atts[1], m(AttFormat::Rgba16f)) && same(&atts[2], m(AttFormat::R32f));
+    if pass_size_ok(d) || (lin && ios3 && PASS_SIZES_IOS3.contains(&(w, h))) {
+        return Ok(());
+    }
+    Err(refuse(&format!("{w}x{h} {} pass (not captured; PASS_SIZES)", if lin { "linear" } else { "optimal" })))
+}
+
 /// Everything one pass needs from this module.
 #[derive(Clone, Debug)]
 pub struct PassOut {
@@ -368,6 +403,12 @@ pub const EOT_USC_VA: u64 = 0xe0_0024_a000;
 /// Pass sizes captured (fit runs): (width, height, linear). Others are refused unless `Desc::force`.
 pub const PASS_SIZES: &[(u32, u32, bool)] = &[(32, 32, false), (64, 64, false), (128, 128, false), (100, 36, false),
     (1080, 2410, false), (780, 1740, false), (32, 32, true), (64, 64, true), (100, 36, true), (1080, 2410, true)];
+
+/// Linear sizes captured for iOS's 3 attachments alone (c0 BGRA8, c1 RGBA16F and c2 R32F memoryless; CLEAR and LOAD, capshare1 p3_*).
+pub const PASS_SIZES_IOS3: &[(u32, u32)] = &[(780, 1740)];
+
+/// Linear BGRA8 sRGB colour 0 alone, cleared and stored [meas capshare1 t_srgb_*].
+pub const SRGB_SIZES: &[(u32, u32)] = &[(64, 64), (512, 224), (780, 1740)];
 
 pub fn pass_size_measured(w: u32, h: u32, linear: bool) -> bool {
     PASS_SIZES.contains(&(w, h, linear))
@@ -451,6 +492,9 @@ pub fn build_load(d: &crate::Desc, geom: &[u32], sync: u32, reload: &[u32]) -> R
     if reload.len() != RELOAD_PROG_WORDS {
         return Err(refuse(&format!("reload program: {} words, the captured one has {RELOAD_PROG_WORDS}", reload.len())));
     }
+    if !d.force && d.row_pixels() != d.target.width {
+        return Err(refuse("LOAD of a target with rows longer than its width (not captured alone)"));
+    }
     let mut b = crate::build(d, geom, sync)?;
     let k = b.mem.iter_mut().find(|p| p.va == d.layout.consts).ok_or_else(|| refuse("no constants block"))?;
     k.block.set(0x1c0, 0x0400_1100, Measured, "load marker word (in place of the clear value) [meas capst c_ld 3 sizes]");
@@ -491,20 +535,22 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
         return crate::build(d, geom, sync);
     }
     let (w, h) = (d.target.width, d.target.height);
-    if !d.force && !pass_size_ok(d) {
-        return Err(refuse(&format!("{w}x{h} {} pass (not captured; PASS_SIZES)", if d.target.linear() { "linear" } else { "optimal" })));
+    if !d.force {
+        pass_ok(d, atts)?;
     }
     let mut d = d.clone();
     d.programs.render_data = pl.render_data;
     d.programs.bg_data = pl.bg_data;
     d.programs.eot_data = pl.eot_data;
-    let mut b = crate::build(&d, geom, sync)?;
+    let mut b = crate::build::parts(&d, geom, sync)?;
     let heap = d.programs.pds_heap;
     let owned = [heap + pl.bg_data as u64, heap + pl.eot_data as u64];
     b.mem.retain(|p| !owned.contains(&p.va));
     d3_pass_words(&mut b.d3, atts, &lay);
-    if d.target.linear() {
-        // Linear multi-attachment targets: the 3D size words use the size rounded up to 8 [fit cap21 100x36, 1080x2410].
+    if d.target.linear() && atts.len() > 1 {
+        // The render works on the size rounded up to 8 as soon as one of its images is twiddled, which the memoryless attachments
+        // always are [fit cap21 100x36, 1080x2410; capshare1 p3_* 100x36, 780x1740]. A linear target alone keeps the exact size whatever
+        // its format: 780x1740 stays 780x1740 for BGRA8, RGBA16F and sRGB (capshare1), as RGBA8 at all sizes of `size::USC_LINEAR_08`.
         let mut p = d.clone();
         p.target.width = w.div_ceil(8) * 8;
         p.target.height = h.div_ceil(8) * 8;
@@ -515,7 +561,8 @@ pub fn build_with_pass(d: &crate::Desc, geom: &[u32], sync: u32, atts: &[Attachm
     }
     let eot = eot_program_t(atts, wide, d.target.linear())?;
     let cs = clear_setup(atts)?;
-    let clear_va = d.layout.consts + 0x1d0;
+    // One attachment of two words has them where the single target's clear word is [meas cap30, capshare1 t_rgba16f_*, t_srgb_*].
+    let clear_va = d.layout.consts + if atts.len() == 1 { 0x1c0 } else { 0x1d0 };
     let n = cs.clear_words.unwrap_or(0);
     let second_va = clear_va + (4 * n as u64).div_ceil(16) * 16;
     let first = (clear_va, 0x9000_0000 | n);
@@ -840,15 +887,16 @@ pub struct Rgba16fTarget {
 
 /// Size limits of the RGBA16F colour 0 rule [meas, optimal: 32x32, 390x102, 92x20, 832x1792 fit; 102x222 held out
 /// (cap29 f1, predictions frozen, 7/7 incl. FBC entry 0)]: both sides at least 20 (smallest captured: 92x20) and
-/// padded bytes (Wp*Hp*8) at most 16 MiB (largest captured: 832x1792). Linear: 32x32 only (cap27 h3).
+/// padded bytes (Wp*Hp*8) at most 16 MiB (largest captured: 832x1792). Linear: the captured sizes (cap27 h3, cap30, capshare1).
 pub const RGBA16F_MIN_SIDE: u32 = 20;
 /// The captured sizes themselves (kept for desc.rs until it calls `rgba16f_target(..).is_ok()`; the rule accepts more).
-pub const RGBA16F_SIZES: &[(u32, u32, bool)] = &[(32, 32, false), (390, 102, false), (92, 20, false), (832, 1792, false), (102, 222, false), (32, 32, true)];
+pub const RGBA16F_SIZES: &[(u32, u32, bool)] = &[(32, 32, false), (390, 102, false), (92, 20, false), (832, 1792, false), (102, 222, false), (32, 32, true),
+    (104, 32, true), (780, 1740, true)];
 pub const RGBA16F_MAX_PADDED: u64 = 16 << 20;
 
 pub fn rgba16f_target(width: u32, height: u32, linear: bool) -> Result<Rgba16fTarget, Error> {
-    if linear && (width, height) != (32, 32) {
-        return Err(refuse("RGBA16F colour 0 linear: only 32x32 captured"));
+    if linear && !RGBA16F_SIZES.contains(&(width, height, true)) {
+        return Err(refuse("RGBA16F colour 0 linear: only 32x32, 104x32 and 780x1740 captured"));
     }
     if width < RGBA16F_MIN_SIDE || height < RGBA16F_MIN_SIDE {
         return Err(refuse("RGBA16F colour 0: a side below 20 (not captured)"));
@@ -860,7 +908,7 @@ pub fn rgba16f_target(width: u32, height: u32, linear: bool) -> Result<Rgba16fTa
     // +0 bits 27-31 = (W-1) low 5 bits, the RGBA8 size field [meas cap28 s1 0x28.., s2 0xd8..]; format bits 0x0e0299
     let size_bits = ((width - 1) & 31) << 27;
     Ok(if linear {
-        Rgba16fTarget { fbc_format: None, image_state0: size_bits | 0x000e_029c, image_size: page(32 * 32 * 8), spm_state_10: 0x200, fbc_units: 0 }
+        Rgba16fTarget { fbc_format: None, image_state0: size_bits | 0x000e_029c, image_size: page(width as u64 * height as u64 * 8), spm_state_10: 0x200, fbc_units: 0 }
     } else {
         // image = padded pixels at 8 bytes plus an FBC header of padded bytes / 256 [meas cap28: SPM address right in 4/4,
         // 832x1792: header 0x10000, double RGBA8's]
@@ -1178,7 +1226,8 @@ pub fn ios_pass_atts(width: u32, height: u32, linear: bool, spm: Option<u64>, a:
             return Err(refuse("iOS pass c0 BGRA8_sRGB: only alone, CLEAR, stored is measured (capfmt81); MSAA/resolve, LOAD, DONT_CARE, more attachments not"));
         }
         if linear || (width, height) != (32, 32) {
-            return Err(refuse("iOS pass c0 BGRA8_sRGB: only optimal 32x32 captured (capfmt81)"));
+            // The linear words are known (build_with_pass, SRGB_SIZES), but one of them is in the 3D command, which is the job's own here.
+            return Err(refuse("iOS pass c0 BGRA8_sRGB: only optimal 32x32 captured (capfmt81); a linear one also needs 3D +0xf8 bit 5 (capshare1), which this pass does not write"));
         }
         let Some(ts) = pl.target_state else {
             return Err(refuse("iOS pass c0 BGRA8_sRGB: the target image state place is unknown (needed for +0x10 = 0x110)"));

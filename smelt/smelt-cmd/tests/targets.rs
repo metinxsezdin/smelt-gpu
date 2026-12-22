@@ -203,8 +203,8 @@ fn rgba16f_32x32_against_w03_h1() {
     let sz32 = Snapshot::load_tri(&d.join("sz32")).expect("sz32");
     let t = Target { width: 32, height: 32, tiling: Tiling::Optimal, format: Format::Rgba16f };
     let mut dd = Desc::new(t);
-    assert!(dd.check().is_err(), "running RGBA16F stays refused");
-    assert!(Desc::new(Target { tiling: Tiling::Linear, ..t }).check().is_err());
+    assert!(dd.check().is_err(), "running an optimal RGBA16F target stays refused");
+    assert!(Desc::new(Target { tiling: Tiling::Linear, ..t }).check().is_ok()); // tests/capshare.rs
     assert!(Desc::new(Target { width: 64, height: 64, ..t }).check().is_err());
     dd.force = true;
     let tr = Snapshot::load_va(&va).expect("w03_h1");

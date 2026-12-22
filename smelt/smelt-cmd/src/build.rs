@@ -39,6 +39,15 @@ impl Built {
 /// words are taken as they are. `sync_fw_addr`: firmware address of the TA sync prim (TA +0xa0), known only once
 /// the sync block exists (0 is fine for comparisons that skip it).
 pub fn build(d: &Desc, geom_input: &[u32], sync_fw_addr: u32) -> Result<Built, Error> {
+    if matches!(d.target.format, Format::Rgba16f | Format::Bgra8Srgb) && !d.force {
+        d.check()?;
+        return Err(Error::Unmeasured(format!("{:?} target: its clear value has two words, build it with passes::build_with_pass", d.target.format)));
+    }
+    parts(d, geom_input, sync_fw_addr)
+}
+
+/// [`build`] for `passes::build_with_pass`, which replaces the clear value and the blocks that load it.
+pub(crate) fn parts(d: &Desc, geom_input: &[u32], sync_fw_addr: u32) -> Result<Built, Error> {
     d.check()?;
     let (l, p) = (&d.layout, &d.programs);
     let mut mem = vec![
@@ -214,19 +223,21 @@ pub fn d3(d: &Desc) -> Block {
     if t.fbc() {
         q |= 1 << 3;
     }
-    // RGBA16F: no command capture (w03_h1 is a memory dump); kept as RGBA8 [guess].
+    // RGBA16F has RGBA8's word [meas cap30 t2_lin, capshare1: 32x32, 104x32, 780x1740 linear].
     // 10-bit targets [meas capmix2 l_fmt_*, 2026-12-18]: the bit follows the channel order, A2R10G10B10 bit 11 as
     // BGRA8, A2B10G10R10 bit 17 as RGBA8 (whole +0xf8 equal to the 8-bit run of the same order).
     match t.format {
         Format::Bgra8 | Format::A2r10g10b10 => q |= 1 << 11,
+        // BGRA8's word with bit 5 set [meas capshare1 t_srgb_* 64x64, 512x224, 780x1740; clear in every other log capture].
+        Format::Bgra8Srgb => q |= 1 << 11 | 1 << 5,
         _ => q |= 1 << 17,
     }
     b.set(0xf8, q as u32, Partial, "clog2 W, clog2 H, twiddled, format, FBC bits over UNKNOWN_3D_0F8_LOW");
     b.set(0xfc, (q >> 32) as u32, Measured, "bit 0: clog2(H) bit 3");
     b.set(0x100, h16 - 1, Measured, "H16-1");
     b.set(0x104, w16 - 1, Measured, "W16-1");
-    let row = if t.linear() { t.width } else { t.pow2().0 };
-    b.set(0x10c, row - 1, Measured, "Wp-1 (optimal) / W-1 = row pitch / 4 - 1 (linear)");
+    let row = if t.linear() { d.row_pixels() } else { t.pow2().0 };
+    b.set(0x10c, row - 1, Measured, "Wp-1 (optimal) / pixels per row - 1 (linear)");
     b.unknowns(&[UNKNOWN_3D_1B8, UNKNOWN_3D_1BC, UNKNOWN_3D_1C0, UNKNOWN_3D_1C4]);
     b.set(0x1c8, p.bg_code, Input, "background PDS code");
     b.set(0x1cc, p.bg_code2, Input, "background PDS code (second)");
@@ -274,11 +285,16 @@ pub fn tdm_stream(d: &Desc) -> Block {
     let (w, h) = (d.width(), d.height());
     let mut b = Block::new("TDM stream", 0xcc);
     b.unknowns(&[UNKNOWN_TDMS_000, UNKNOWN_TDMS_080, UNKNOWN_TDMS_084]);
+    // RGBA16F: bit 15 off, and other high bits beside the destination [meas cap27, cap30, capshare1; the same bits as upload.rs].
+    let wide = d.target.format == Format::Rgba16f;
+    if wide {
+        b.set(0x84, 0x002d_2100, Measured, "copy of 8-byte pixels");
+    }
     b.set(0x8c, h - 1, Measured, "H-1");
     b.set(0x90, w - 1, Measured, "W-1");
     b.set(0x98, w - 1, Measured, "W-1");
     b.set(0x9c, lo(l.readback), Measured, "destination (readback) bits 0-31");
-    b.set(0xa0, UNKNOWN_TDMS_0A0_HIGH.value | (l.readback >> 32) as u32, Partial, "destination bits 32-39 | UNKNOWN_TDMS_0A0_HIGH");
+    b.set(0xa0, if wide { 0x0011_8000 } else { UNKNOWN_TDMS_0A0_HIGH.value } | (l.readback >> 32) as u32, Partial, "destination bits 32-39 | UNKNOWN_TDMS_0A0_HIGH");
     b.unknowns(&[UNKNOWN_TDMS_0A4, UNKNOWN_TDMS_0A8]);
     b.set(0xac, w - 1, Measured, "W-1");
     b.set(0xb0, h - 1, Measured, "H-1");
@@ -311,7 +327,7 @@ fn size_bits(d: &Desc, low: u64) -> u64 {
 
 /// An image state that names the colour target (its own state, or the copy's source) [meas s07 s08 s12 s13]:
 /// +0 bits 0-2 layout (1 twiddled, 4 linear); +8 image VA bits 0-31 (0 with FBC: the FBC table has it);
-/// +0xc 0x40000000 | 0x2000 with FBC, else VA bits 32-39 | (row pitch / 4 - 1) << 14 for linear; +0x1c 0x20000 with FBC.
+/// +0xc 0x40000000 | 0x2000 with FBC, else VA bits 32-39 | (pixels per row - 1) << 14 for linear; +0x1c 0x20000 with FBC.
 fn image_state(name: &'static str, d: &Desc, low: u64, bytes: usize) -> Block {
     let (t, l) = (&d.target, &d.layout);
     let mut b = Block::new(name, bytes);
@@ -323,9 +339,9 @@ fn image_state(name: &'static str, d: &Desc, low: u64, bytes: usize) -> Block {
         b.set(0x1c, 0x0002_0000, Measured, "FBC on (0x20000)");
     } else {
         b.set(0x08, lo(l.image), Measured, "colour target bits 0-31");
-        let stride = if t.linear() { ((t.row_pitch() / 4 - 1) as u32) << 14 } else { 0 };
+        let stride = if t.linear() { (d.row_pixels() - 1) << 14 } else { 0 };
         b.set(0x0c, UNKNOWN_TEX_00C_HIGH.value | (l.image >> 32) as u32 | stride, Partial,
-            "colour target bits 32-39 | (row pitch / 4 - 1) << 14 | UNKNOWN high bits");
+            "colour target bits 32-39 | (pixels per row - 1) << 14 | UNKNOWN high bits");
     }
     b
 }
@@ -333,13 +349,20 @@ fn image_state(name: &'static str, d: &Desc, low: u64, bytes: usize) -> Block {
 /// The colour target's own state 0xf040011000 (section 1 called it "SPM texture state b"), 0x20 bytes;
 /// BGRA8: +0 bit 7 -> bit 13 and +0x10 = 0x100 [meas s07 s12].
 pub fn target_state(d: &Desc) -> Block {
-    let bgra = d.target.format == Format::Bgra8;
-    let low = UNKNOWN_TGT_000.value as u64 | if bgra { 1 << 13 } else { 1 << 7 };
+    let bgra = matches!(d.target.format, Format::Bgra8 | Format::Bgra8Srgb);
+    let low = match d.target.format {
+        // [meas w03_h1, cap28 4 sizes; linear cap27, cap30, capshare1: 0x0e029c with the layout bits]
+        Format::Rgba16f => 0x000e_0298,
+        _ => UNKNOWN_TGT_000.value as u64 | if bgra { 1 << 13 } else { 1 << 7 },
+    };
     let mut b = image_state("colour target image state", d, low, 0x20);
     let w0 = b.get(0);
     b.set(0, w0, Partial, "layout (bits 0-2), format (bit 7 RGBA8 / bit 13 BGRA8), (W-1) << 27 over UNKNOWN low bits");
     if bgra {
         b.set(0x10, 0x100, Measured, "BGRA8 (0x100)");
+    }
+    if d.target.format == Format::Bgra8Srgb {
+        b.set(0x10, crate::passes::SRGB_IMAGE_STATE_10, Measured, "BGRA8 sRGB (0x110) [meas capfmt81, capshare1]");
     }
     if let Some(f) = d.target.format.target10() {
         b.set(0, w0 & !0x07ff_ffff | f.image_state0_low, Measured, "10-bit: format field 0x07, selects as RGBA8/BGRA8 [meas capfmt]");
@@ -347,16 +370,21 @@ pub fn target_state(d: &Desc) -> Block {
             b.set(0x10, f.image_state_10, Measured, "A2R10G10B10 (0x100, as BGRA8) [meas capfmt]");
         }
     }
-    if let Some(f) = d.target.rgba16f() {
-        b.set(0, f.image_state0, Measured, "RGBA16F: (W-1) & 31 << 27 | 0x0e0299 (0x0e029c linear) [meas w03_h1, cap28 4 sizes]");
-    }
     b
 }
 
-/// The 137.4 copy's source state 0xf040031000 (the colour target; its format does not change with BGRA8).
+/// Bits of word +0 of an 8-byte-pixel state (copy source, SPM), without layout and size bits [meas cap30, capshare1; the SPM state also
+/// w03_h1, capfmt, capfmt81].
+const WIDE_000: u64 = 0x0011_8360;
+
+/// The 137.4 copy's source state 0xf040031000 (the colour target; its format does not change with BGRA8 or sRGB).
 pub fn copy_src_state(d: &Desc) -> Block {
-    let mut b = image_state("copy source image state", d, UNKNOWN_TEX_COPY_000.value as u64, 0x28);
+    let wide = d.target.format == Format::Rgba16f;
+    let mut b = image_state("copy source image state", d, if wide { WIDE_000 } else { UNKNOWN_TEX_COPY_000.value as u64 }, 0x28);
     b.unknowns(&[UNKNOWN_TEX_COPY_010, UNKNOWN_TEX_COPY_020, UNKNOWN_TEX_COPY_024]);
+    if wide {
+        b.set(0x10, 0x200, Measured, "RGBA16F: 0x100 per 4 bytes of pixel [meas cap30, capshare1]");
+    }
     b
 }
 
@@ -371,22 +399,17 @@ pub fn spm_state_for_test(d: &Desc) -> u64 {
 fn spm_state(d: &Desc) -> Block {
     let l = &d.layout;
     let mut b = Block::new("SPM texture state (+0x20)", 0x14);
-    let q = size_bits(d, UNKNOWN_TEX_COPY_000.value as u64 | 1);
+    // 8-byte SPM pixels: RGBA16F, sRGB and the 10-bit targets have the same two words [meas w03_h1, capfmt, capshare1].
+    let wide = d.target.spm_bytes_per_pixel() == 8;
+    let q = size_bits(d, if wide { WIDE_000 } else { UNKNOWN_TEX_COPY_000.value as u64 } | 1);
     b.set(0, q as u32, Partial, "size: (W-1) << 27 over UNKNOWN low bits");
     b.set(4, (q >> 32) as u32, Measured, "size: (W-1) >> 5 | (H-1) << 10");
     b.set(0x08, lo(l.spm), Measured, "SPM buffer bits 0-31");
     b.set(0x0c, UNKNOWN_TEX_00C_HIGH.value | (l.spm >> 32) as u32, Partial, "SPM buffer bits 32-39 | UNKNOWN high bits");
-    match d.target.rgba16f() {
-        Some(f) => {
-            b.set(0x10, f.spm_state_10, Measured, "RGBA16F: 0x100 per 4 bytes of pixel [meas w03_h1]");
-            b.set(0, 0xf811_8361, Measured, "RGBA16F 32x32: whole word [fit w03_h1 only]");
-        }
-        None if d.target.format.target10().is_some() => {
-            // the same two words as RGBA16F 32x32 (8-byte SPM pixels) [meas capfmt, all 8 jobs]
-            b.set(0x10, 0x200, Measured, "10-bit: 0x200 (8-byte SPM pixels) [meas capfmt]");
-            b.set(0, 0xf811_8361, Measured, "10-bit 32x32: whole word [meas capfmt]");
-        }
-        None => b.unknown(UNKNOWN_TEX_SPMA_010),
+    if wide {
+        b.set(0x10, 0x200, Measured, "8-byte SPM pixels: 0x100 per 4 bytes");
+    } else {
+        b.unknown(UNKNOWN_TEX_SPMA_010);
     }
     b
 }
