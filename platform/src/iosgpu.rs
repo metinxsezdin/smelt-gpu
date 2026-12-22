@@ -37,7 +37,7 @@ pub const RELOCATED_TARGET_VA: u64 = 0x80_0080_0000;
 
 /// The byte the kick's target is filled with before the submit.
 #[cfg(feature = "hybrid")]
-const UNWRITTEN: u8 = 0x5a;
+pub(crate) const UNWRITTEN: u8 = 0x5a;
 /// A pixel of it.
 pub const UNWRITTEN_PIXEL: u32 = 0x5a5a_5a5a;
 
@@ -419,11 +419,17 @@ mod gpu {
         /// for a pass that loads them.
         pub fn kick_finished(&mut self, desc: &Desc, job: &Snapshot, before: Option<(&[u8], usize)>) -> Result<Kicked, Step> {
             let start = Instant::now();
+            if crate::uisession::on() {
+                let r = self.exec.run_ui(desc, job, UNWRITTEN, before.map(|(rows, row)| (rows, row, desc.target.row_pitch() as usize)));
+                return self.answer(r, start, Instant::now());
+            }
             self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
             if let Some((rows, row)) = before {
                 self.exec.write_target(rows, row, desc.target.row_pitch() as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
             }
+            crate::uisession::lap("fill");
             let r = self.exec.run_replay(desc, job, &self.replay, &[]);
+            crate::uisession::lap("close");
             self.answer(r, start, Instant::now())
         }
 

@@ -75,7 +75,7 @@ const SAMPLERS_MOST: usize = 0xff;
 /// Memory of the job, clear of pm4's buffers, the target, the GPU-only buffers (`check` holds that) and the imports' window.
 const CONSTS_VA: u64 = 0x80_1000_0000;
 const CONSTS_END: u64 = 0x80_1100_0000;
-const DATA_VA: u64 = 0x80_1100_0000;
+pub(crate) const DATA_VA: u64 = 0x80_1100_0000;
 const DATA_END: u64 = 0x80_4000_0000;
 /// PDS data goes behind the base pass's own, in the same buffer.
 const PDS_DATA: (u64, u64) = (0xda_0002_1000, 0xda_0004_0000);
@@ -295,6 +295,8 @@ pub struct Outside {
     pub own_size: bool,
     /// By index into [`Ui::textures`]; their `bytes` are not looked at.
     pub textures: BTreeMap<usize, Span>,
+    /// The program areas only as far as programs lie in them, and a page more (`uisession`).
+    pub tight: bool,
 }
 
 impl Outside {
@@ -327,11 +329,14 @@ impl Memory {
         for part in (0..len).step_by(PART as usize) {
             let n = (len - part).min(PART) as usize;
             let from = bytes.get(part as usize..).unwrap_or_default();
-            let mut words: Vec<u32> = from[..from.len().min(n)].chunks(4).map(|c| {
+            let (whole, rest) = from[..from.len().min(n)].as_chunks::<4>();
+            let mut words = Vec::with_capacity(n / 4);
+            words.extend(whole.iter().map(|c| u32::from_le_bytes(*c)));
+            if !rest.is_empty() {
                 let mut w = [0; 4];
-                w[..c.len()].copy_from_slice(c);
-                u32::from_le_bytes(w)
-            }).collect();
+                w[..rest.len()].copy_from_slice(rest);
+                words.push(u32::from_le_bytes(w));
+            }
             words.resize(n / 4, 0);
             self.bufs.push(Buf { va: va + part, flags: FLAGS, words });
         }
@@ -559,8 +564,9 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: vec![0; ((bytes - at).min(PART) / 4) as usize] });
     };
     region(CONSTS_VA, built.consts_bytes.next_multiple_of(0x1000) + 0x1000);
-    region(ARENA.pds.0, ARENA.pds.1 - ARENA.pds.0);
-    region(ARENA.usc.0, ARENA.usc.1 - ARENA.usc.0);
+    let (pds, usc) = if outside.tight { pipes.programs.ends() } else { (ARENA.pds.1, ARENA.usc.1) };
+    region(ARENA.pds.0, pds - ARENA.pds.0);
+    region(ARENA.usc.0, usc - ARENA.usc.0);
     for (array, e) in SAMPLER_ARRAYS.iter().zip(&elements) {
         for &i in e.keys() {
             region((array + 0x10 * i as u64) & !0xfff, 0x1000);
@@ -1570,8 +1576,24 @@ pub(crate) mod tests {
         assert!(n.passes > 0);
     }
 
+    /// Every recorded pass that becomes a job, in the order recorded: (the grab, the pass).
+    pub(crate) fn recorded() -> Option<(PathBuf, IosBase, Pipes, Vec<(String, Ui)>)> {
+        let (g, (dir, base)) = (grabs(), base()?);
+        let (pipes, kept) = compiles(&g);
+        let (mut done, mut v) = (std::collections::HashSet::new(), Vec::new());
+        for (name, s) in &g {
+            for (b, o) in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400).flat_map(|b| (0..b.words.len()).step_by(512).map(move |o| (b, o))) {
+                let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
+                if !done.insert((name.split(' ').next_back().map(str::to_owned), b.va + 4 * o as u64, b.words[o..o + r.stream_words].to_vec())) { continue }
+                let Ok((ui, _)) = translate(&Recording { s, index: Default::default() }, &r.pass, &kept) else { continue };
+                if build(&base, &pipes, &ui, None).is_ok() { v.push((name.clone(), ui)) }
+            }
+        }
+        (!v.is_empty()).then_some((dir, base, pipes, v))
+    }
+
     /// A small recorded pass, finished: what the check is tried on. `load`: it loads colour 0, at this tile word.
-    fn small(load: Option<u32>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
+    pub(crate) fn small(load: Option<u32>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
         small_as(load, BGRA8, None)
     }
 
@@ -1802,6 +1824,7 @@ pub(crate) mod tests {
         let mut cut = program.clone();
         cut.pop();
         assert_eq!((Reload::loads(&cut), Reload::loads(&[0; 19]), Reload::loads(&[])), (None, None, None));
+        drop(g); // `small` reads them again: 1.2 GB
         // The captured loader of the other layout.
         let out = PathBuf::from(std::env::var("PVRSP").unwrap()).join("capshare1/out");
         if let Ok(c) = Snapshot::load_capture(&out, "p3_ld_780x1740") {

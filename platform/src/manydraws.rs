@@ -59,6 +59,12 @@ impl Programs {
         Programs { arena, done: HashMap::new(), blocks: Vec::new() }
     }
 
+    /// Whole pages to the end of the PDS and USC programs placed so far, and a page more where the arena has one.
+    pub fn ends(&self) -> (u64, u64) {
+        let of = |r: (u64, u64)| (r.0.next_multiple_of(0x1000) + 0x1000).min(r.1);
+        (of(self.arena.pds), of(self.arena.usc))
+    }
+
     fn take(&mut self, a: u64, bytes: u64) -> Result<u64, String> {
         let usc = a >> 32 == USC >> 32;
         let r = if usc { &mut self.arena.usc } else { &mut self.arena.pds };
