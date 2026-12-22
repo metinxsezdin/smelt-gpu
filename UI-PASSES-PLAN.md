@@ -76,3 +76,43 @@ vertex without indices; more than 2 vertex bindings; buffers over 4 GiB; a pipel
   driver change anything in the stream or commands, and which size first runs the SPM program. Until then keep `build` to passes no larger than what ran.
 - *Term word 1.* 3 jobs with a 256x256 target and render areas 32x32, 64x32, 128x64. Question: does the word give the target's size or the render area's. The grabs do not tell (it is an input of `build`).
 - *Restart with 32-bit indices*, only if a guest pass asks for it: 1 strip job, expected words 0xffa80080 0x06ffffff. *Base instance*: 3 jobs with 1, 2, 5 on a `gl_InstanceIndex` shader.
+
+## What is refused, and what lifting it would give (2026-12-22, branch `ui-refusals`)
+Counted by `platform/examples/ui_census.rs`: every pass of the recording `~/idroid-m0/run1` from frame 1245 is put to `uilive::plan`, each reason taken out in turn to see the next.
+`cargo run --offline --features hybrid,ui --example ui_census -- ~/idroid-m0/run1 PROFILE.json` (PROFILE: metal2vulkan's `amd-780m-radv.json`; its 256 push bytes are the phone's).
+**17,035 passes, 159,624 draws**, gpu-host's own present pass left out. An upper bound: what only the phone's compile tells, and what needs the buffers' bytes, is not in it.
+
+| | passes | draws |
+|---|---|---|
+| taken before (`d42458a`) | 4,319 (25.4 %) | 23,579 (14.8 %) |
+| taken now | 4,443 (26.1 %) | 26,281 (16.5 %) |
+| of these CLEAR and DONTCARE (no switch) | 2,367 (13.9 %) | 3,361 (2.1 %) |
+| of these LOAD (`SMELT_UI_LOAD=1`) | 2,076 (12.2 %) | 22,920 (14.4 %) |
+
+The hook hands over 7,645 of the 17,035; of those 58 % are taken now. "Taken before" is what `plan` said yes to: none of them could have come out right, as the pass stored the wrong tile
+word. The earlier "37 % of the CLEAR passes" is too high: its script did not look at an attachment's mip level. It is 2,040 of 9,577 (21.3 %).
+
+| reason | passes | draws | alone | what is missing |
+|---|---|---|---|---|
+| `ui-mipmaps`: a shader's own sampler reads levels (blur, glass) | 7,902 (46.4 %) | 59,487 (37.3 %) | 1,397 / 25,652 | the hook copies level 0 only; images with several levels in rows: no capture |
+| hook: colour 0 is a mip level (the blur chain) | 5,684 (33.4 %) | 5,684 (3.6 %) | 0 | iDroid: `color0()` and `offload_colors` take level 0 only. Every one also has `ui-mipmaps` |
+| hook: colour 0 is RGBA16F, or 542, 550, 554 | 3,706 (21.8 %) | 8,355 (5.2 %) | 0 | iDroid: `offload::bytes_per_pixel`; and the target's words |
+| `ui-limit`: over 1000 triangles | 476 (2.8 %) | 57,172 (35.8 %) | 462 / 55,722 | our own limit, until a partial render has been seen (above). iOS has up to 3,230 and more |
+| attachments (80, 105, 80) with depth and stencil | 545 (3.2 %) | 2,103 (1.3 %) | 0 | the depth buffer, RG32F, the tile layout |
+| `ui-texture-format:542` (two planes) | 516 (3.0 %) | 30,512 (19.1 %) | 101 / 5,829 | no copy of it in the hook, no entry of the second plane |
+| `ui-size` | 270 (1.6 %) | 700 (0.4 %) | 0 | a target above 780x1740; nearly all RGBA16F |
+| `ui-texture-format:30` (RG8) | 270 (1.6 %) | 1,508 (0.9 %) | 187 / 773 | one linear capture (`a_rg8_lin`, 16x16) in 2,484 dumps; two more sizes would do |
+| `ui-primitive`: lines | 184 (1.1 %) | 2,319 (1.5 %) | 177 / 1,716 | one recorded form; ISPA and item 21 differ from triangles', and our compile draws triangles |
+| `ui-texture-format:204` (ASTC) | 161 (0.9 %) | 6,936 (4.3 %) | 64 / 169 | no copy in the hook, no entry in rows |
+
+The largest steps after today's: RGBA16F and `ui-mipmaps` with the hook's two limits (to 85.5 % of the passes, 38.0 % of the draws), then 542 (54.7 % of the draws), then the triangle limit (91.5 %).
+The captures for loading at tile word 2, mipmaps, RGBA8, the depth attachments and 4 samples are `$PVRSP/capui1`'s. Not in it: RG8 in rows, lines, a partial render.
+
+**Lifted, and on what:**
+- *Colour 0's tile word* (ui1's zeros). With RGBA16F behind it the vendor keeps colour 0 at word 2, alone at 0: 25 of 25 scratch passes, by their end-of-tile program and by the pixel program's last write.
+  Ran on the phone: ui2, 5 of 6 equal.
+- *Loading at word 2.* `reload2.bin`: iOS's own program, in 21 grabs of three boots, named by a descriptor with the captured second word; its fetch is the captured loader's. Offline only.
+- *Instances.* The draw record's second word equals the instance data a draw reads / 16 bytes for 2, 3, 4, 5, 6 and 11. Five recorded passes with instanced draws read back the same. Offline only; no compile of
+  `path_rect_vert_lph`, which most of iOS's instanced draws use, has been recorded.
+- *RGBA8, alone and dontCare* (the display's pass; live only, not in the table). Every word of the pass and the target equals shadow110's job, which drew right.
+- *Buffers after the commit* (ui2, submit 1, and `ui-vertex`). The record reads the runtime's copy of iOS's pages, which a commit brings up to date.
