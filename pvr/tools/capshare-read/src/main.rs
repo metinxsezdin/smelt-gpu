@@ -122,6 +122,9 @@ fn run() -> Result<(), String> {
                 }
                 Ok(r) => {
                     cell.note(&name, passed, r.refused.as_deref(), format!("{w}x{h} rows of {row}"), &r.wrong);
+                    if !r.absent.is_empty() {
+                        cell.missing.push(format!("{name} (no words of: {})", r.absent.join(", ")));
+                    }
                     for d in &r.follow_row {
                         *cell.row.entry(d.at.clone()).or_default() += 1;
                     }
@@ -136,6 +139,9 @@ fn run() -> Result<(), String> {
                         }
                         for m in &r.moved {
                             println!("    address: {m}");
+                        }
+                        for m in &r.absent {
+                            println!("    not in the capture: {m}");
                         }
                     }
                 }
@@ -159,6 +165,9 @@ fn run() -> Result<(), String> {
                             match j.str("filter") { "" => "nearest", f => f }, c.result, r.fields[0], r.fields[1], r.fields[2], r.wrong.len(),
                             r.refused.as_deref().map_or("smelt".into(), |e| format!("candidate = BGRA8's entry; smelt: {e}")));
                         show(&r.wrong, all);
+                        if let Some(m) = &r.address {
+                            println!("    address: {m}");
+                        }
                     }
                 }
             }

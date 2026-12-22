@@ -78,9 +78,9 @@ S, M, L, E, T = (100, 36), (300, 300), (780, 1740), (64, 64), (96, 48)
 # Small and plain first, the first AHardwareBuffer second, the large ones last: a stop loses as little as possible.
 target(E); target(E, 0); target(S, 1)
 source('bgra8', T); source('bgra8', T, ahb=0)
-source('bgra8', S, ahb=1); source('bgra8', S, 'linear', 1); source('rgba8', S, ahb=1)
+source('bgra8', S, ahb=1); source('bgra8', S, 'linear', 1); source('rgba8', S, ahb=1); source('rgba8', S, 'linear', 1)
 source('rgba16f', S); source('rgba16f', S, ahb=1); source('r32f', S); source('bgra8srgb', S)
-half((104, 32)); srgb(E); three(False, None, E); three(False, None, S); target(M, 1)
+half((104, 32)); srgb(E); three(False, None, E); three(False, 0, E); three(False, None, S); target(M, 1)
 source('bgra8', M, ahb=1); source('rgba8', M, ahb=1); source('rgba16f', M); source('rgba16f', M, ahb=1); source('r32f', M); source('bgra8srgb', M)
 srgb((512, 224))
 target(L); target(L, 1); three(False, None); three(True, None); three(False, 1); three(True, 1)
@@ -104,7 +104,7 @@ Run (one line; iOS off; it does not move PHONE-STOP):
   %(cmd)s
 runcap stops on a hang (30 s a job), signal, reboot, device lost and iOS on. A FAIL picture does not stop it: the words are the measurement.
 After a stop, "--from NAME" goes on after the job that stopped; do that only after the user's yes.
-Read the result:  sh pvr/tools/capshare-read/read.sh $PVRSP/capshare1 $PVRSP/cap21 $PVRSP/cap30
+Read the result:  sh %(repo)s/pvr/tools/capshare-read/read.sh $PVRSP/capshare1 $PVRSP/cap21 $PVRSP/cap30
 (cap21 and cap30: earlier captures that give two cells their other sizes)
 '''
 CMD = ('S=/Users/ecemnurerdem/idroid-build/PHONE-STOP; H=/Users/ecemnurerdem/idroid-build/phonelock.sh; export ANDROID_SERIAL=172.19.5.82:5555; '
@@ -139,7 +139,7 @@ def main():
     sha = lambda f: hashlib.sha256(open(f, 'rb').read()).hexdigest()
     open(out + '/pred.sha256', 'w').write('%s  pred.txt\n' % sha(out + '/pred.txt'))
     repo = '/Users/ecemnurerdem/pixel10-powervr-driver'  # runcap.py is the same on main; the package needs nothing else from the repository
-    open(out + '/README.txt', 'w').write(README % dict(n=len(J), a=sum('ahb=1' in x[2] for x in J), sha=sha(push + '/captri'), so=so, cmd=CMD % repo))
+    open(out + '/README.txt', 'w').write(README % dict(n=len(J), a=sum('ahb=1' in x[2] for x in J), sha=sha(push + '/captri'), so=so, repo=os.path.dirname(PVR), cmd=CMD % repo))
     print('%d jobs in %s' % (len(J), out)); return 0
 
 

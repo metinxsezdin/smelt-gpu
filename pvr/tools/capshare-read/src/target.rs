@@ -30,6 +30,8 @@ pub struct Cmp {
     pub follow_row: Vec<Diff>,
     /// Addresses that are not the vendor's usual ones for this size.
     pub moved: Vec<String>,
+    /// Built blocks the capture has no words for: nothing is known about them.
+    pub absent: Vec<String>,
 }
 
 fn desc(w: u32, h: u32, f: Format) -> Desc {
@@ -88,15 +90,17 @@ fn moved(l: &Layout, v: &Layout) -> Vec<String> {
         .collect()
 }
 
+#[derive(Default)]
 struct Tally {
     n: usize,
     d: Vec<Diff>,
+    absent: Vec<String>,
 }
 
 impl Tally {
     fn block(&mut self, what: &str, base: u64, built: &[u32], captured: &[u32]) {
         if captured.len() < built.len() {
-            self.d.push(Diff { at: format!("{what}: not in the capture"), built: built.len() as u32, captured: captured.len() as u32 });
+            self.absent.push(format!("{what} {base:#x}"));
             return;
         }
         self.n += built.len();
@@ -120,7 +124,7 @@ fn single(c: &Cap, base: &Snapshot, w: u32, f: Format) -> Result<(Tally, Layout,
     s.relocate(&Layout::vendor(&Target::new(32, 32)), &d.layout);
     let b = build(&d, &base.parts["ctxG"], 0).map_err(|e| e.to_string())?;
     s.apply(&b)?;
-    let mut t = Tally { n: 0, d: Vec::new() };
+    let mut t = Tally::default();
     for (name, _) in smelt_cmd::snap::PARTS {
         let mut built = s.parts[name].clone();
         let got = c.part(name);
@@ -133,6 +137,17 @@ fn single(c: &Cap, base: &Snapshot, w: u32, f: Format) -> Result<(Tally, Layout,
         if let Some(k) = c.snap.bufs.iter().find(|k| k.va == g.va && k.words.len() == g.words.len()) {
             t.block("buffer", g.va, &g.words, &k.words);
         }
+    }
+    // Every built block must have been among them; one whose buffer has another size is compared by itself.
+    let whole = |va: u64| {
+        let same = |g: &smelt_cmd::snap::Buf| c.snap.bufs.iter().any(|k| k.va == g.va && k.words.len() == g.words.len());
+        s.bufs.iter().any(|g| va >= g.va && va < g.va + 4 * g.words.len() as u64 && same(g))
+    };
+    for p in b.mem.iter().filter(|p| !whole(p.va)) {
+        t.block(p.block.name, p.va, &p.block.words, c.words(p.va, p.block.words.len()));
+    }
+    for p in b.bits.iter().filter(|p| !whole(p.va)) {
+        t.block(p.src.name, p.va, &[p.value], c.words(p.va, 1));
     }
     Ok((t, d.layout, vendor))
 }
@@ -177,7 +192,7 @@ fn pass(c: &Cap, w: u32) -> Result<(Tally, Layout, Layout), String> {
         AttFormat::Bgra8Srgb => st[4] = passes::SRGB_IMAGE_STATE_10,
         _ => {}
     }
-    let mut t = Tally { n: 0, d: Vec::new() };
+    let mut t = Tally::default();
     t.block("3D", 0, &b.d3.words, d3);
     let fixed = [PDS + smelt_cmd::fixed::P_BG_DESC as u64, PDS + smelt_cmd::fixed::P_EOT_CODE as u64, passes::EOT_USC_VA];
     for p in &b.mem {
@@ -218,7 +233,7 @@ pub fn compare(c: &Cap, base: &Snapshot) -> Result<Cmp, String> {
         }
     };
     let (t, l, v) = one(w)?;
-    let mut out = Cmp { words: t.n, moved: moved(&l, &v), ..Cmp::default() };
+    let mut out = Cmp { words: t.n, moved: moved(&l, &v), absent: t.absent, ..Cmp::default() };
     if atts.len() > 1 {
         out.moved.truncate(2); // what lies behind the memoryless images is not predicted here
         out.moved.retain(|m| m.starts_with("image") || m.starts_with("SPM"));
@@ -229,7 +244,7 @@ pub fn compare(c: &Cap, base: &Snapshot) -> Result<Cmp, String> {
     for d in t.d {
         // Right when built for the row length: neither built width gives a second wrong word at that place.
         match &at_row {
-            Some(r) if !d.at.ends_with("capture") && !r.d.iter().any(|x| x.at == d.at) => out.follow_row.push(d),
+            Some(r) if !r.d.iter().any(|x| x.at == d.at) => out.follow_row.push(d),
             _ => out.wrong.push(d),
         }
     }

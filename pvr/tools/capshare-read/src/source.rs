@@ -8,6 +8,8 @@ pub struct Cmp {
     /// The format smelt-cmd does not know, if so: `wrong` is then the difference to BGRA8's entry.
     pub refused: Option<String>,
     pub wrong: Vec<Diff>,
+    /// Where the texture lies, if not at the start of a mapping the log shows (how the vendor maps an imported buffer is not known).
+    pub address: Option<String>,
     /// W-1, H-1 and row - 1 as the captured entry holds them.
     pub fields: [u32; 3],
 }
@@ -32,11 +34,11 @@ pub fn compare(c: &Cap) -> Result<Cmp, String> {
     let row = c.texture_row.ok_or("captri printed no row length for the texture")?;
     let va = e[2] as u64 | ((e[3] & 0xff) as u64) << 32;
     let mut wrong = Vec::new();
-    // The address must be a mapping's start, long enough for the rows; it is the one input taken from the entry.
-    match c.mapping(va) {
-        Some(m) if m.va == va && m.len >= row as u64 * h as u64 => {}
-        m => wrong.push(Diff { at: format!("image entry address {va:#x} is not the start of a long enough mapping ({m:x?})"), built: 0, captured: e[2] }),
-    }
+    // The address is the one input taken from the entry. The picture shows that it is the right one.
+    let address = match c.mapping(va) {
+        Some(m) if m.va == va && m.len >= row as u64 * h as u64 => None,
+        m => Some(format!("texture {va:#x} is not the start of a long enough mapping ({m:x?})")),
+    };
     let built = sampled_image(w, h, va, f, "rgba", Some(row))?;
     let mut block = |what: &str, base: u64, b: &[u32], got: &[u32]| {
         if got.len() < b.len() {
@@ -51,5 +53,5 @@ pub fn compare(c: &Cap) -> Result<Cmp, String> {
     let a = c.job.num("addr").unwrap_or(0);
     let s = sampler(&Sampler { mag: lin, min: lin, u: a, v: a, w: a, aniso: 1, border: 4, ..Sampler::default() })?;
     block("sampler entry", samp, &s, c.words(samp, 4));
-    Ok(Cmp { refused, wrong, fields: [e[0] >> 27 | (e[1] & 0x3ff) << 5, e[1] >> 10, e[3] >> 14 & 0xffff] })
+    Ok(Cmp { refused, wrong, address, fields: [e[0] >> 27 | (e[1] & 0x3ff) << 5, e[1] >> 10, e[3] >> 14 & 0xffff] })
 }
