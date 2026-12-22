@@ -40,6 +40,8 @@ pub mod surface_log;
 #[cfg(feature = "hybrid")]
 pub mod chain_log;
 #[cfg(feature = "hybrid")]
+pub mod cpu;
+#[cfg(feature = "hybrid")]
 pub mod screen;
 pub mod sync;
 pub mod target_owner;

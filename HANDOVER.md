@@ -426,8 +426,14 @@ frames a second). Known parts: the texture copy 6.8 ms and preparing 6.3 ms, bot
 In work by helper agents (2026-12-22 05:25), each in its own worktree: the frame without a copy, the job kept between frames, a linear/compressed measurement, and
 a plan for iOS's own passes.
 
-Next: (1) take the helpers' results in; (2) import the frame's memory instead of copying it (this also settles the
-partial-update question if the import is fenced); (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run. Only when
+`shadow121`: full optimisation (`dev-fast` is now opt-level 3) and our two threads on the fast CPUs (`platform/src/cpu.rs`) changed almost nothing (about 24 ms, was 26).
+So the time is waiting and memory work, or the CPU's clock staying low between frames (not measured), not slow code.
+
+**The frame is not in shared memory** (helper agent, from source): displayPresent samples a private, vendor-compressed Vulkan image; the memfd pages are stale. The 6.5 ms
+"read" is a GPU copy, a wait for it, and a CPU copy. In work: the image-to-buffer copy recorded in the frame's own command buffer, so the commit does not wait.
+The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we decoded; it needs a capture with an AHardwareBuffer. Plan for iOS's passes: `UI-PASSES-PLAN.md`.
+
+Next: (1) take the helpers' results in; (2) the copy in the frame's command buffer; (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run. Only when
 Smelt draws those does Vulkan's work go away; until then this cannot be faster than Vulkan. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `screen.sh NAME SECONDS
 MARK` (`SWIPE=0` leaves the phone to the person, `ALONE=0` keeps Vulkan's draw), `sstat.py NAME`, `go.sh` (shadow), `motion.sh` (shadow while swiping),
 `replace.sh`, `free.sh`, `stat.py`, `png.py`, `ab.sh` / `abrel.sh` (builds). Each takes the lock and cleans up. Unproven leads: a c0-alone CLEAR goes through

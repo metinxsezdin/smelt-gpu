@@ -164,6 +164,7 @@ fn same_buffer(seen: &mut Vec<(u64, u64)>, surface: u64, buffer: u64) -> bool {
 /// The reader's end, once per frame, in order: `vulkan_done` waits for Vulkan's picture (false: it did not come). True:
 /// the buffer holds our picture.
 pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
+    crate::cpu::place_this_thread("the reader");
     let Some(mut s) = state() else { return false };
     let Some((surface, job)) = s.frames.pop_front() else {
         missed("no present for it");

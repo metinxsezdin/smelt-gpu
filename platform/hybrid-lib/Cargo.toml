@@ -42,5 +42,5 @@ panic = "unwind"
 inherits = "release"
 lto = false
 debug = false
-opt-level = 1
+opt-level = 3
 incremental = true

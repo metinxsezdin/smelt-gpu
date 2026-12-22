@@ -596,6 +596,7 @@ fn watchdog(refusals: Arc<Mutex<Refusals>>, every: Duration) {
 
 impl OffloadExecutor for SmeltOffload {
     fn try_pass(&mut self, pass: &PassView) -> Result<Option<Pixels>, String> {
+        crate::cpu::place_this_thread("the executor");
         watch::set(1);
         self.refusals.lock().unwrap_or_else(|p| p.into_inner()).verdict.clear();
         let r = self.try_pass_counted(pass);
