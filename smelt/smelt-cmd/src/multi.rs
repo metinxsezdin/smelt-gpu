@@ -152,6 +152,8 @@ pub struct Pass {
     /// The render target's size.
     pub width: u32,
     pub height: u32,
+    /// Samples per pixel: 1, 2, 4 or 8. The word after the first draw's viewport rectangle has one bit each.
+    pub samples: u32,
     /// The pass's own words after the term block's chunk list (clear values, end-of-tile word), as `passes::ios_pass` makes them.
     pub pass_words: Vec<u32>,
     /// Only [`read`] sets it: the vendor's own first draw. [`build`] keeps its words and draws nothing for it.
@@ -289,6 +291,9 @@ pub fn build(p: &Pass, at: &Place) -> Result<Built, String> {
     if at.stream % CHUNK != 0 || at.consts % 16 != 0 || at.pds_data % 16 != 0 {
         return Err(format!("refused: places {at:x?} (stream on 2 KiB, the others on 16 bytes)"));
     }
+    if ![1, 2, 4, 8].contains(&p.samples) {
+        return Err(format!("refused: {} samples", p.samples));
+    }
     if p.draws.is_empty() {
         return Err("refused: a pass without draws".into());
     }
@@ -321,11 +326,15 @@ pub fn build(p: &Pass, at: &Place) -> Result<Built, String> {
         if dr.scissor.w == 0 || dr.scissor.h == 0 {
             return Err(no("an empty scissor (leave the draw out)"));
         }
+        let r = dr.scissor;
+        if r.x.max(r.w).max(r.y).max(r.h) > 0x7fff || r.x + r.w > p.width || r.y + r.h > p.height {
+            return Err(no(&format!("scissor {r:?} outside the {}x{} target", p.width, p.height)));
+        }
+        if pi.shared_dma.is_empty() && pi.shared_usc.is_none() {
+            return Err(no("a pipeline without a shared program (captures have the form, no iOS pass does: not built)"));
+        }
         if prev.is_some_and(|q| q.viewport != dr.viewport) && !same_pipe {
             return Err(no("viewport and pipeline change together (no capture)"));
-        }
-        if pi.state.item21 & 2 != 0 {
-            return Err(no("state item 21 bit 1 (one recorded pass, whose viewport rectangle ends with 3 instead of 1)"));
         }
         // P1: PDS data.
         let new_vs = !(same_pipe && pi.fetch.bindings.is_empty());
@@ -454,6 +463,9 @@ pub fn build(p: &Pass, at: &Place) -> Result<Built, String> {
                 Some((used, Rule)), Some(((ix.bits == 32) as u32, Rule))] });
             b.blocks.push(Block { part: Part::DrawRecord, draw: k, va: rec + 0x10, words });
         } else {
+            if dr.base_vertex != 0 {
+                return Err(no("a base vertex without indices"));
+            }
             rec = c.take(0x10)?;
             tail = c.take(0x10)?;
             (nrec, nt) = (1, vec![Some((0, Rule)), Some((0x1000_0000, Rule)), None, None]);
@@ -480,10 +492,13 @@ pub fn build(p: &Pass, at: &Place) -> Result<Built, String> {
         rects.extend(new_sc.then_some(sc));
         rects.extend(new_vp.then_some(dr.viewport.rect));
         if !rects.is_empty() {
+            if p.samples > 1 && k > 0 {
+                return Err(no("a new scissor or viewport in a pass with more than one sample (no capture)"));
+            }
             w.extend(rule(&[!new_sc as u32]));
             for (j, r) in rects.iter().enumerate() {
                 // 1 = more follows, 2 = the last of a later draw; the first draw ends its two with 1 and {0x08000000, 3}.
-                let last = if k > 0 && j + 1 == rects.len() { 2 } else { 1 };
+                let last = if j + 1 < rects.len() { 1 } else if k > 0 { 2 } else { (1 << p.samples) - 1 };
                 w.extend([Some((0x0900_0000, Rule)), Some((r[0], Draw)), Some((r[1], Draw)), Some((last, Rule))]);
             }
             if k == 0 {
@@ -627,11 +642,12 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
         *i += 6;
         Ok(w)
     };
-    let mut p = Pass { pipes: vec![], draws: vec![], width: 0, height: 0, pass_words: vec![], prologue: None };
+    let mut p = Pass { pipes: vec![], draws: vec![], width: 0, height: 0, samples: 1, pass_words: vec![], prologue: None };
     let mut keys: Vec<Vec<u32>> = Vec::new();
     let mut items: Vec<Option<Vec<u32>>> = vec![None; 32];
     let mut at = Place { stream, consts: 0, pds_data: 0 };
-    let mut push_at = 0;
+    // The current push block; where the last draw's constants end; the first draw's constants if it has no push block.
+    let (mut push_at, mut ends, mut base0) = (0u64, 0u64, 0u64);
     let (mut sc, mut vp) = ([0u32; 2], [0u32; 2]);
     let mut i = 0;
     let w = get(0, 14)?;
@@ -673,6 +689,9 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
                     break;
                 }
                 rects.push([w[1], w[2]]);
+                if k == 0 && w[3] != 1 {
+                    p.samples = w[3].trailing_ones();
+                }
                 i += 4;
             }
             if get(i, 2)? == [0x0800_0000, 3] {
@@ -733,37 +752,60 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
             let fcode = code(r, PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80).map_err(mem)?;
             dout(&fcode, &r(PDS + fs as u64, 32).ok_or("memory: fragment PDS data")?).map_err(mem)?
         };
-        // The push block: where the shared program's first DMA reads. A shared program that reads only literals (nearer to the state
-        // than a push block's 0x100 bytes) has it, if the fragment program reads one, just below them.
-        let mut none = false;
-        let mut first = sd.first().ok_or("memory: shared program without a DMA")?.0;
-        if first < st && st - first < 0x100 {
-            let low = fd.iter().map(|x| x.0).filter(|&a| a < first && first - a <= 0x1000).min();
-            let lit = fd.iter().chain(&sd).map(|x| x.0).filter(|&a| low.is_some_and(|l| a > l) && a <= first).min().unwrap_or(first);
-            first = match low {
-                Some(a) if (push_at..push_at + 0x100).contains(&a) => push_at,
-                Some(_) => lit - 0x100,
-                // Nobody reads it: the draw has none for us, and its constants start with the literals.
-                None => {
-                    none = true;
-                    first
-                }
-            };
-        }
+        // The draw's own constants are the DMA sources below its state: parts of its push block, then its literal blocks.
+        let mut own: Vec<(u64, u64)> = sd.iter().chain(&fd).filter(|x| x.0 >= GEN && x.0 < st && st - x.0 < 0x1000).map(|x| (x.0, 4 * (x.1 & 0xfff) as u64)).collect();
+        own.sort();
+        own.dedup();
+        let bytes = (w[1] >> 12 & 0xfff) as u64;
         let mut push = None;
-        let near = |a: u64| a >= GEN && a < st && st - a < 0x1000;
-        if !near(first) {
-            return Err(mem(format!("push block at {first:#x}, state at {st:#x}")));
-        }
-        if first != push_at && !none {
-            push_at = first;
-            push = Some(r(first, 64).ok_or("memory: push block")?);
-        }
-        // Literal blocks: the other DMA sources between the push block and the state.
-        let in_push = |a: u64| (push_at..push_at + 0x100).contains(&a);
-        let mut la: Vec<(u64, usize)> = sd.iter().chain(&fd).filter(|x| x.0 > push_at && !in_push(x.0) && near(x.0)).map(|x| (x.0, (x.1 & 0xfff) as usize)).collect();
-        la.sort();
-        la.dedup();
+        let la: Vec<(u64, u64)> = if push_at != 0 && own.iter().any(|x| x.0 >= push_at && x.0 < push_at + 0x100) {
+            own.into_iter().filter(|x| x.0 >= push_at + 0x100).collect()
+        } else if ends != 0 && own.first().is_some_and(|x| x.0 >= ends && x.0 < ends + 0x100) {
+            // A draw's constants follow the last draw's.
+            push_at = ends;
+            push = Some(r(ends, 64).ok_or("memory: push block")?);
+            own.into_iter().filter(|x| x.0 >= ends + 0x100).collect()
+        } else {
+            // Rule C1 finds the push block's start: 0x100 before the first literal (or the state), with every literal block and the state
+            // where the rule puts it. The fewest sources in the push block that fit.
+            let fits = |from: u64, l: &[(u64, u64)]| {
+                let mut c = Bump { base: from, at: from };
+                l.iter().all(|x| c.take(x.1) == Ok(x.0)) && c.take(bytes) == Ok(st)
+            };
+            let split = (1..=own.len()).find_map(|i| {
+                let next = own.get(i).map_or(st, |x| x.0);
+                let base = next - 0x100;
+                (base % 16 == 0 && base <= own[0].0 && own[i - 1].0 < next && fits(next, &own[i..])).then_some((i, base))
+            });
+            // Else a literal or the state moved to the next 2 KiB, and only a program that reads the first push word tells the start. Without the
+            // fragment program's sources too: a first draw can reuse the data block of the last pass, which names that pass's constants.
+            let split = split.or_else(|| {
+                let mut only: Vec<u64> = sd.iter().map(|x| x.0).filter(|&a| own.iter().any(|x| x.0 == a)).collect();
+                only.sort();
+                [own.first().map(|x| x.0), only.first().copied()].into_iter().flatten().find_map(|base| {
+                    let i = own.partition_point(|x| x.0 < base + 0x100);
+                    let mut c = Bump { base, at: base };
+                    (base % 16 == 0 && c.take(0x100) == Ok(base) && fits(c.at, &own[i..])).then_some((i, base))
+                })
+            });
+            let near = own.first().map_or(st, |x| x.0);
+            match split {
+                Some((i, base)) => {
+                    push_at = base;
+                    push = Some(r(base, 64).ok_or("memory: push block")?);
+                    own.split_off(i)
+                }
+                // Nobody reads a push block.
+                None if fits(near, &own) => {
+                    if k == 0 {
+                        base0 = near;
+                    }
+                    own
+                }
+                None => return Err(mem(format!("constants {own:x?} before the state {st:#x}"))),
+            }
+        };
+        let in_push = |a: u64| push_at != 0 && a >= push_at && a < push_at + 0x100;
         let to = |l: &[(u64, u32)]| l.iter().map(|&(a, c)| Dma {
             src: match la.iter().position(|x| x.0 == a) {
                 Some(i) => Src::Lit(i),
@@ -773,7 +815,7 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
             reg: c >> 13 & 0xfff,
             words: c & 0xfff,
         }).collect::<Vec<_>>();
-        let lits = la.iter().map(|&(a, n)| r(a, n)).collect::<Option<Vec<_>>>().ok_or("memory: literals")?;
+        let lits = la.iter().map(|&(a, n)| r(a, n as usize / 4)).collect::<Option<Vec<_>>>().ok_or("memory: literals")?;
         let ispctl = item(0)?;
         let stencil = if ispctl >> 18 & 1 == 1 { Some([item(2)?, item(4)?]) } else { None };
         let state = State { ispctl, ispa: item(1)?, stencil, ed,
@@ -796,10 +838,13 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
         let topology = [Topology::Triangles, Topology::Strip, Topology::Lines].into_iter()
             .find(|&t| topology_words(t, index).is_ok_and(|w| w == [d[0], d[1], d[5]]))
             .ok_or_else(|| format!("draw words {:08x} {:08x} {:08x}", d[0], d[1], d[5]))?;
+        let e = GEN + ((d[2] as u64) << 3) + 0x10;
+        ends = if e % CHUNK + 0x100 > CHUNK { e.next_multiple_of(CHUNK) } else { e };
         let rect = |w: [u32; 2]| Rect { x: w[0] & 0xffff, y: w[1] & 0xffff, w: (w[0] >> 16) - (w[0] & 0xffff), h: (w[1] >> 16) - (w[1] & 0xffff) };
         let vi: [u32; 6] = items[11].clone().ok_or("memory: no viewport")?.try_into().unwrap();
         if k == 0 {
             let vs = PDS + v[4] as u64;
+            let first = if push.is_some() { push_at } else { base0 };
             match &mut p.prologue {
                 Some(g) => (g.consts, g.pds) = (first.wrapping_sub(at.consts), vs.wrapping_sub(at.pds_data)),
                 None => (at.consts, at.pds_data) = (first, vs),

@@ -149,6 +149,10 @@ impl Programs {
             m.add(n, w);
         }
         let r = multi::read(&|a, n| m.read(a, n), STREAM)?;
+        // The compile's constants start its own buffer, the push block first (every live and captri compile).
+        if r.at.consts != st & !0xfff {
+            return Err(format!("refused: push block at {:#x}, the compile's constants start at {:#x}", r.at.consts, st & !0xfff));
+        }
         match r.pass.pipes.len() {
             1 => Ok(r.pass.pipes.into_iter().next().unwrap()),
             n => Err(format!("refused: {n} pipelines in one compile")),
@@ -387,7 +391,7 @@ mod tests {
             viewport: Viewport::flipped(780, 1740),
         };
         // `read` counts the target in whole tiles.
-        let mut p = Pass { draws: vec![draw(0, 1), draw(1, 2), draw(0, 3)], pipes: pipes.clone(), width: 800, height: 1760, pass_words: vec![], prologue: None };
+        let mut p = Pass { draws: vec![draw(0, 1), draw(1, 2), draw(0, 3)], pipes: pipes.clone(), width: 800, height: 1760, samples: 1, pass_words: vec![], prologue: None };
         let at = Place { stream: STREAM, consts: 0x80_5000_0000, pds_data: 0xda_0020_0000 };
         let b = multi::build(&p, &at).unwrap();
         let mut n = Snapshot::default();

@@ -74,6 +74,8 @@ struct Score {
     /// (part) -> equal by origin (rule, pipeline, draw), different, unwritten by the rules
     parts: BTreeMap<Part, [usize; 5]>,
     diff: BTreeMap<(Part, usize), (usize, String)>,
+    /// Distinct values of each field the caller sets, in passes that came out whole.
+    values: BTreeMap<&'static str, std::collections::BTreeSet<i64>>,
 }
 
 impl Score {
@@ -86,6 +88,9 @@ impl Score {
             sum.iter_mut().zip(n).for_each(|(a, b)| *a += b);
         }
         println!("  {:<14}{:>10}{:>10}{:>10}{:>8}{:>10}", "all", sum[0], sum[1], sum[2], sum[3], sum[4]);
+        for (f, v) in &self.values {
+            println!("  {f}: {} values, {:?}", v.len(), v.iter().take(24).collect::<Vec<_>>());
+        }
         for ((p, i), (n, e)) in &self.diff {
             println!("  differ {p:?} word {i}: {n}, e.g. {e}");
         }
@@ -160,6 +165,30 @@ fn compare(sc: &mut Score, s: &Snapshot, name: &str, rec: &multi::Recorded) -> R
         }
     }
     sc.whole += (bad == 0) as usize;
+    if bad == 0 {
+        let p = &rec.pass;
+        for (k, d) in p.draws.iter().enumerate() {
+            let mut v = |f, x: i64| sc.values.entry(f).or_default().insert(x);
+            if let Some(i) = d.index {
+                v("index bits", i.bits as i64);
+                v("index address mod 256", i.va as i64 & 0xff);
+                v("first index", d.first as i64);
+                v("base vertex", d.base_vertex as i64);
+            } else {
+                v("first vertex", d.first as i64);
+                v("fourth word without indices", d.base_vertex as i64);
+            }
+            v("instances", d.instances as i64);
+            v("scissors", (d.scissor.x as i64) << 48 | (d.scissor.y as i64) << 32 | (d.scissor.w as i64) << 16 | d.scissor.h as i64);
+            v("bindings", d.buffers.len() as i64);
+            d.buffers.iter().for_each(|b| { v("stride", b.stride as i64); });
+            p.pipes[d.pipe].fetch.fetches.iter().for_each(|f| { v("attribute offset", f.offset as i64); });
+            if k > 0 && p.draws[k - 1].viewport != d.viewport {
+                v("draws with a new viewport", k as i64);
+            }
+        }
+        sc.values.entry("pipelines in a pass").or_default().insert(p.pipes.len() as i64);
+    }
     Ok(bad)
 }
 
@@ -230,8 +259,11 @@ fn vendor_captures_built_again() {
     let Ok(p) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
     let mut sc = Score::default();
     let mut out: BTreeMap<String, (usize, String)> = BTreeMap::new();
-    for set in ["cap4", "cap5", "cap11", "cap17", "cap17/blind", "cap24", "cap24/blind", "vcomp", "vcomp2", "caphome1", "caphome2", "caphome3", "capimg1", "capst", "capmix2", "cap23"] {
-        let mut v: Vec<_> = std::fs::read_dir(PathBuf::from(&p).join(set).join("out")).into_iter().flatten().flatten().map(|e| e.path())
+    let mut sets: Vec<String> = std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("cap") || n.starts_with("vcomp")).flat_map(|n| [format!("{n}/blind"), n]).collect();
+    sets.sort();
+    for set in sets {
+        let mut v: Vec<_> = std::fs::read_dir(PathBuf::from(&p).join(&set).join("out")).into_iter().flatten().flatten().map(|e| e.path())
             .filter(|f| f.to_string_lossy().ends_with(".va.ta3d")).collect();
         v.sort();
         for f in v {
