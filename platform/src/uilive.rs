@@ -1507,8 +1507,31 @@ pub(crate) mod tests {
         assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
         r.after = Some(copy(0x5b));
         assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
-        let s = ui.state();
-        assert_eq!((s.counts.submitted, s.counts.equal, s.counts.different, s.counts.worst), (2, 1, 1, (64 * 48, 1)), "{:?}", s.counts);
+        {
+            let s = ui.state();
+            assert_eq!((s.counts.submitted, s.counts.equal, s.counts.different, s.counts.worst), (2, 1, 1, (64 * 48, 1)), "{:?}", s.counts);
+        }
+        // The smallest iOS draws (recorded: 4x15, 16x5): a corner of the same target, so only the viewport and scissor are small.
+        for (w, h, levels, level) in [(256u64, 80u64, 5u64, 4u32), (39, 120, 4, 3)] {
+            let (lw, lh) = (w >> level, h >> level);
+            let mut r = r.clone();
+            let rows: Vec<u8> = (0..levels as u32).flat_map(|l| vec![if l == level { 0x5a } else { 0x11 }; ((w >> l) * (h >> l) * 4) as usize]).collect();
+            let t = r.textures.get_mut(&1).unwrap();
+            (*t, t.mipmap_level_count) = (texture(80, w, h), levels);
+            t.late = Some(late(rows, 4 * w as usize));
+            (r.after, r.level) = (t.late.clone(), level);
+            r.textures.insert(2, texture(115, lw, lh));
+            for c in &mut r.cmds {
+                match c {
+                    RecCmd::Viewport(v) => *v = [0.0, 0.0, lw as f64, lh as f64, 0.0, 1.0].map(f64::to_bits),
+                    RecCmd::Scissor(s) => *s = [0, 0, lw, lh],
+                    _ => {}
+                }
+            }
+            let equal = ui.state().counts.equal;
+            assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
+            assert_eq!(ui.state().counts.equal, equal + 1, "{lw}x{lh}: {:?}", ui.state().counts.refused);
+        }
     }
 
     /// A copy that is neither level 0 nor all levels is a copy's fault, not the hook's age.

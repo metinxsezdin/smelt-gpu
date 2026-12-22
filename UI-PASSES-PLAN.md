@@ -181,6 +181,9 @@ Both diffs go on before or after `hybrid/turn`'s. Smelt with `ui` alone builds w
 
 **Tests:** all 7 capui1 images rebuilt byte for byte from their pattern, their entries word for word; the 1249 recorded draws unchanged; the hook's copy on MoltenVK (4 levels, odd sides), with one floor check of the
 runtime switched off for that run.
+Diff 2 on MoltenVK, the same way: passes that clear levels 0 to 3 of a 64x40 texture; not asked for, only level 0 is offered; asked for, level 2 comes as 16x10 with every level's bytes behind it.
+All of iOS's passes into a level use one pipeline, `downsample_blur_vert_lph` + `variable_blur_downsample_frag_lph`: **if its grab is lost, a run shows none of them.** The smallest are 4x15 and 16x5 (the
+smallest pass that ran on the phone: 42x46). Our target is always the 780x1740 one, so only viewport and scissor get that small; 4x15 and 16x5 pass the offline check.
 **Placing the texels, measured on the Mac (M3, loaded), not on the phone:** about 3.5 GB/s: 512x224 with 6 levels 0.16 ms, 224x336 with 4 0.11 ms, 256x256 with 5 0.09 ms, 224x112 with 4 0.04 ms.
 
 **Runs** (shadow): `LOAD=1 MIPS=1 EACH=2 sh $PVRSP/hybrid/shadow1/tools/ui.sh NAME 90 12`. `SMELT_UI_MIPS=1` draws only passes that read levels once a clearing pass came out equal. Good: EQUAL with more than one colour on

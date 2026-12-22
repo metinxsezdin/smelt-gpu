@@ -578,6 +578,19 @@ fn main() {
         row.first = row.detail.first().map(|x| x.0.clone());
         row
     }).collect();
+    #[cfg(feature = "levels")]
+    {
+        // The passes taken that draw into a level: how large the level is, and with what.
+        let mut n: BTreeMap<(u64, u64, String), usize> = BTreeMap::new();
+        for (p, r) in used.iter().zip(&rows).filter(|(p, r)| p.rec.level > 0 && r.all.iter().all(|x| x.starts_with('('))) {
+            let c0 = &p.rec.textures[&p.rec.colors.iter().find(|c| c.index == 0).unwrap().texture];
+            let names = p.rec.pipelines.values().map(|x| format!("{}+{}", x.vertex.name, x.fragment.as_ref().map_or("-", |f| f.name.as_str()))).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(",");
+            *n.entry(((c0.width >> p.rec.level).max(1), (c0.height >> p.rec.level).max(1), names)).or_default() += 1;
+            let _ = r;
+        }
+        println!("== taken passes that draw into a level");
+        for ((w, h, names), n) in n { println!("{n:6} {w}x{h} {names}") }
+    }
     let real = |r: &Row| r.all.iter().filter(|x| !x.starts_with('(')).cloned().collect::<BTreeSet<_>>();
     for (sort, name) in ["CLEAR", "LOAD", "DONTCARE", "no colour 0", "ALL"].iter().enumerate() {
         let of: Vec<&Row> = rows.iter().filter(|r| sort == 4 || r.sort == sort).collect();
