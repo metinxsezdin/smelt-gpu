@@ -56,7 +56,7 @@ pub fn room() -> usize {
 /// A texture's memory as iDroid tells of it, checked: a whole picture in rows that Smelt has the words for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Picture {
-    /// The memory's number: two textures of one number are one memory.
+    /// The memory's number: two textures of one number are one memory. Numbers of [`COPIES`] on are iDroid's buffers of kept copies.
     pub id: u64,
     pub fd: i32,
     /// The whole memory's bytes: it is mapped whole or not at all (importq1).
@@ -67,9 +67,32 @@ pub struct Picture {
     pub height: u32,
     /// `MTLPixelFormat`.
     pub format: u64,
+    /// The first row's first byte in the memory: a page's first. 0 for iOS's own pictures.
+    pub offset: u64,
 }
 
+/// iDroid numbers its images and its exported buffers apart; here the buffers' numbers begin at this.
+const COPIES: u64 = 1 << 63;
+
 impl Picture {
+    /// The copy of `t` that a turn brought, if it lies in memory our job can map and is of one level: rows without gaps, as the job would have
+    /// placed them itself, so its entry is the one of every pass drawn by copies (`uipass`). Its texels never change while the record lives.
+    pub fn of_copy(t: &RecTexture, levels: u32) -> Option<Picture> {
+        let b = t.late.as_ref()?.wait(Duration::ZERO).ok()?;
+        let d = b.dmabuf?;
+        let bpp = uipass::texel_bytes(u32::try_from(t.pixel_format).ok()?)? as u64;
+        let (width, height) = (u32::try_from(t.width).ok()?, u32::try_from(t.height).ok()?);
+        let need = (t.width * bpp * t.height).next_multiple_of(0x1000);
+        let fits = levels == 1 && width > 0 && height > 0 && b.bytes_per_row as u64 == t.width * bpp && d.fd >= 0;
+        (fits && d.offset % 0x1000 == 0 && d.size % 0x1000 == 0 && d.offset + need <= d.size)
+            .then_some(Picture { id: COPIES | d.id, fd: d.fd, size: d.size, row: width, width, height, format: t.pixel_format, offset: d.offset })
+    }
+
+    /// Whether it is one.
+    pub fn is_copy(&self) -> bool {
+        self.id >= COPIES
+    }
+
     /// The picture under `t`; None: its memory is Vulkan's alone.
     pub fn of(t: &RecTexture) -> Result<Option<Picture>, No> {
         let Some(s) = t.shared else { return Ok(None) };
@@ -100,7 +123,7 @@ impl Picture {
         if s.fd < 0 {
             return no("shared-fd", format!("descriptor {}", s.fd));
         }
-        Ok(Some(Picture { id: s.id, fd: s.fd, size: s.size, row: row as u32, width: s.width, height: s.height, format: t.pixel_format }))
+        Ok(Some(Picture { id: s.id, fd: s.fd, size: s.size, row: row as u32, width: s.width, height: s.height, format: t.pixel_format, offset: 0 }))
     }
 
     /// As a colour 0: what the job is made for.
@@ -148,7 +171,13 @@ pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
     let mut textures = BTreeMap::new();
     for (i, (id, ..)) in plan.textures.iter().enumerate() {
         let Some(t) = rec.textures.get(id) else { return no("ui-texture", "not recorded") };
-        let Some(p) = Picture::of(t)? else { continue };
+        let p = match Picture::of(t)? {
+            Some(p) => p,
+            None => match Picture::of_copy(t, plan.levels[i]) {
+                Some(p) => { textures.insert(i, p); continue }
+                None => continue,
+            },
+        };
         // Two textures may be one memory: a view of the target, for one.
         if t0.shared.is_some_and(|s| s.id == p.id) {
             return no("shared-loop", format!("the pass samples its own target's memory ({})", p.id));
@@ -224,7 +253,9 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
                 va
             }
         };
-        outside.textures.insert(i, Span { va, size: p.size, row: p.row });
+        // Of a buffer of copies its own pages alone.
+        let size = if p.is_copy() { (p.row as u64 * t.texel_bytes() * p.height as u64).next_multiple_of(0x1000) } else { p.size };
+        outside.textures.insert(i, Span { va: va + p.offset, size, row: p.row });
     }
     let kicker = m.kicker.beside(desc.unwrap_or_else(|| m.kicker.desc.clone()));
     let size = (kicker.desc.target.width, kicker.desc.target.height);
@@ -290,7 +321,8 @@ pub type Look<'a> = dyn Fn(i32, u64) -> Option<Vec<u8>> + 'a;
 
 fn sources(look: &Look<'_>, pics: &Pictures, ui: &Ui) -> Sources {
     let mut all = Sources::Same;
-    for (&i, p) in &pics.textures {
+    // Kept copies are never written again.
+    for (&i, p) in pics.textures.iter().filter(|x| !x.1.is_copy()) {
         let bpp = if p.format == 115 { 8 } else { 4 };
         let (w, row) = (p.width as usize * bpp, p.row as usize * bpp);
         match look(p.fd, p.size) {
@@ -470,7 +502,7 @@ pub(crate) mod tests {
     pub(crate) struct Log {
         opened: u32,
         /// Descriptor, GPU address, bytes mapped.
-        imported: Vec<(i32, u64, u64)>,
+        pub(crate) imported: Vec<(i32, u64, u64)>,
         /// TA and 3D command of each submit.
         pub(crate) kicks: Vec<(Vec<u32>, Vec<u32>)>,
         /// In order: "wait", "import FD", "kick", "done END".
@@ -876,7 +908,7 @@ pub(crate) mod tests {
         let of = |id: u64, format: u64, width: u32, height: u32| {
             let bpp = if format == 115 { 8 } else { 4 };
             let row = (width * bpp).next_multiple_of(128) / bpp;
-            Picture { id, fd: 1, size: (row as u64 * bpp as u64 * height as u64).next_multiple_of(0x1000), row, width, height, format }
+            Picture { id, fd: 1, size: (row as u64 * bpp as u64 * height as u64).next_multiple_of(0x1000), row, width, height, format, offset: 0 }
         };
         let textures: BTreeMap<_, _> = ui.textures.iter().enumerate().filter(|(_, t)| [70, 80, 115].contains(&t.format))
             .map(|(i, t)| (i, of(i as u64 + 1, t.format as u64, t.width, t.height))).collect();

@@ -169,6 +169,13 @@ pub struct Texture {
     pub bytes: Arc<Vec<u8>>,
 }
 
+impl Texture {
+    /// A texel's bytes; 0 for a format without rows.
+    pub fn texel_bytes(&self) -> u64 {
+        texel_bytes(self.format).unwrap_or(0) as u64
+    }
+}
+
 /// A sampler state: its entries as the process has them now in its three arrays ([`SAMPLER_ARRAYS`]), and metal2vulkan's word of it.
 /// Not the arrays of a compile: those are as old as the compile, and a sampler made since is not in them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
