@@ -25,6 +25,7 @@ use crate::hybrid::{Kicked, Step};
 use crate::iosgpu::{IosBase, ReplayKicker, RELOCATED_TARGET_VA};
 use crate::pvrexec::HostRegion;
 use crate::sync::FenceWait;
+use crate::turn::lap;
 use crate::uilive::{difference, Difference, No, Plan};
 use crate::uipass::{self, Checked, Outside, Pipes, Reload, Span, Ui, BGRA8};
 
@@ -232,11 +233,15 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     if let Some(o) = mapped.values().map(|(va, p)| (*va, p.size)).chain([target]).find(|o| o.0 < s.0 + s.1 && s.0 < o.0 + o.1) {
         return no("shared-address", format!("{:#x}+{:#x} lies where a partial render would store {:#x}+{:#x}", o.0, o.1, s.0, s.1));
     }
+    lap("prepare");
     let job = uipass::build_beside(m.base, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
+    lap("build");
     let (desc, mut snap) = kicker.finish_as(size, &job.snap, ui.load).map_err(|e| match e { Step::Refuse(e) | Step::Fault(e) => refused(&e) })?;
+    lap("finish");
     let ta = if outside.own_size { round_to_8(&desc, &mut snap)? } else { vec![] };
     let checked = uipass::check_beside(m.base, &snap, &job, ui, m.pipes, &desc, &crate::pvrexec::reserved(&desc), &outside).map_err(|e| refused(&e))?;
     let textures = mapped.values().map(|(va, p)| (*va, p.region(keep))).collect();
+    lap("check");
     Ok(Prepared { kicker, desc, snap, ta, textures, checked })
 }
 
@@ -299,10 +304,11 @@ fn sources(look: &Look<'_>, pics: &Pictures, ui: &Ui) -> Sources {
 
 /// `ui` again after it came out equal by copies: with its shared sources in place, into memory of ours shaped as iOS's own target where that is
 /// one we have words for. `theirs` is Vulkan's picture, `before` the earlier one of a pass that loads it, both without gaps. `submit` is asked
-/// last, with the job: it writes the log and may refuse.
+/// last, with the job: it writes the log and may refuse. `done`: our job ended, and iOS's pictures are not looked at any more; the comparing
+/// is still to come.
 #[allow(clippy::too_many_arguments)]
 pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, theirs: &[u8], before: Option<&[u8]>, look: &Look<'_>,
-    submit: &mut dyn FnMut(&Prepared, &Pictures) -> Result<(), No>) -> End {
+    submit: &mut dyn FnMut(&Prepared, &Pictures) -> Result<(), No>, done: &mut dyn FnMut()) -> End {
     let made = pictures(rec, plan).and_then(|pics| {
         if pics.textures.is_empty() && pics.target.is_err() {
             return no("shared-none", "nothing of the pass is in shared memory");
@@ -322,11 +328,15 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, theirs: &[
     if let Err(why) = job.submit(None, before.map(|b| (b, row)), rec) {
         return End::Over(why);
     }
+    lap("job");
+    let held = sources(look, &pics, ui);
+    lap("look");
+    done();
     let stride = 4 * job.desc.row_pixels() as usize;
     match job.kicker.picture(stride * ui.height as usize) {
         Ok(b) => {
             let ours: Vec<u8> = b.chunks_exact(stride).flat_map(|r| &r[..row]).copied().collect();
-            End::Compared(difference(theirs, &ours, ui.width), sources(look, &pics, ui))
+            End::Compared(difference(theirs, &ours, ui.width), held)
         }
         Err(e) => End::Over(format!("no picture: {e}")),
     }
@@ -685,8 +695,8 @@ pub(crate) mod tests {
             now.borrow_mut()[y * 48 * 8..][..r.len()].copy_from_slice(r);
         }
         let look = |fd: i32, size: u64| { assert_eq!((fd, size), (SOURCE_FD, 0x2000)); Some(now.borrow().clone()) };
-        let mut asked = 0;
-        let mut go = |theirs: &[u8], look: &Look<'_>| beside(&c.maker(&k), &rec, &plan, &ui, theirs, None, look, &mut |_, _| { asked += 1; Ok(()) });
+        let (mut asked, mut done) = (0, 0);
+        let mut go = |theirs: &[u8], look: &Look<'_>| beside(&c.maker(&k), &rec, &plan, &ui, theirs, None, look, &mut |_, _| { asked += 1; Ok(()) }, &mut || done += 1);
         assert_eq!(go(&theirs, &look), End::Compared(difference(&theirs, &theirs, 100), Sources::Same));
         {
             let log = seen.lock().unwrap();
@@ -701,8 +711,8 @@ pub(crate) mod tests {
         // Written over since: no submit.
         now.borrow_mut()[7] ^= 1;
         assert!(matches!(go(&theirs, &look), End::NotDrawn(No(w, _)) if w == "shared-moved"));
-        assert_eq!((asked, seen.lock().unwrap().kicks.len()), (2, 2));
-        assert_eq!(beside(&c.maker(&k), &rec, &plan, &ui, &theirs, None, &|_, _| None, &mut |_, _| no("shared-over", "")), End::NotDrawn(No("shared-over".into(), "".into())));
+        assert_eq!((asked, done, seen.lock().unwrap().kicks.len()), (2, 2, 2), "the end of each job is told, and of nothing else");
+        assert_eq!(beside(&c.maker(&k), &rec, &plan, &ui, &theirs, None, &|_, _| None, &mut |_, _| no("shared-over", ""), &mut || panic!()), End::NotDrawn(No("shared-over".into(), "".into())));
         assert_eq!(seen.lock().unwrap().kicks.len(), 2);
     }
 
@@ -763,7 +773,7 @@ pub(crate) mod tests {
         for sizes in [vec![], vec![(SOURCE_FD, 0x3000u64)], vec![(SOURCE_FD, 0x1000)]] {
             let (k, seen) = kicker(&c.dir, &c.base, &sizes, false);
             let before = Arc::strong_count(&rec);
-            let go = || beside(&c.maker(&k), &rec, &plan, &ui, &theirs, None, &|_, _| None, &mut |_, _| Ok(()));
+            let go = || beside(&c.maker(&k), &rec, &plan, &ui, &theirs, None, &|_, _| None, &mut |_, _| Ok(()), &mut || ());
             let End::Over(why) = go() else { panic!() };
             assert!(why.contains("Kmd"), "{why}");
             assert!(k.exec.hung() && Arc::strong_count(&rec) > before, "held for good");

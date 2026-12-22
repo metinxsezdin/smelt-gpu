@@ -678,11 +678,19 @@ impl Ui {
             true => (TurnKind::After, Use::Over),
             false => (TurnKind::After, Use::Compare),
         };
-        if let Err(why) = crate::turn::wanted(rec, &p, what, crate::turn::copies()) {
+        let asked = crate::turn::wanted(rec, &p, what, crate::turn::copies());
+        // To compare a pass that loads, what it loaded must have been copied as it began. `turn` asks for that at the next pass of its size
+        // and format (`before`), if nothing else is in this one's way.
+        let load = what == Use::Compare && matches!(&asked, Err(No(c, _)) if c == "turn-load");
+        if let Err(why) = asked && !load {
             s.refuse(why);
             return None;
         }
         if s.compiles.iter().any(|(_, c)| matches!(c, Compile::Asked(_))) {
+            return None;
+        }
+        if load {
+            self.turn(&mut s, seq, &p, false);
             return None;
         }
         let ours = self.turn(&mut s, seq, &p, true);
@@ -1228,9 +1236,13 @@ impl Worker {
         } else {
             crate::turn::beside(&m, &t.record, p, &mut || describe(), &self.look, turn, &mut |_: &Prepared, pics: &Pictures| count(&format!("beside, {} textures in place", pics.textures.len())))
         };
+        if n > 0 {
+            say!("submit {n}: turn: {}", crate::turn::steps());
+        }
         let mut s = ui.state();
         match end {
             End::NotDrawn(why) => {
+                say!("pass {}: turn: {}", t.seq, crate::turn::steps());
                 // Vulkan waited for nothing: `each` of these, too, and no more.
                 if n == 0 {
                     *s.shapes.entry(p.shape.clone()).or_default() += 1;
@@ -1265,7 +1277,7 @@ impl Worker {
             say!("submit {n}: shared: pass {} with {} of {} textures in place {:?}, target {:?}; {} addresses checked", t.seq, pics.textures.len(),
                 pass.textures.len(), pics.textures.values().map(|p| (p.id, p.width, p.height, p.row)).collect::<Vec<_>>(), pics.target, job.checked.addresses);
             Ok(())
-        });
+        }, &mut || ());
         let mut s = ui.state();
         match end {
             End::NotDrawn(why) => {
@@ -1845,6 +1857,40 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// A turn to compare a pass that loads needs a copy of what it loads, made as it begins: the first such pass asks for it, so that the next of
+    /// its size gets the turn; and only while the shape has submits left.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_turn_for_a_pass_that_loads_asks_for_what_it_loads() {
+        use crate::uishared::tests::{case, kicker};
+        let (Some(mut c), Some((_, found))) = (case(100, 36, 128), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (k, _) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        let settings = Settings { most: 9, each: 2, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(false), half: false };
+        let (mut exec, ui) = start(k, base().unwrap().1, found, settings);
+        let mut seq = 0;
+        assert_eq!(offer(&mut exec, &mut seq, &c.rec), Ok(None));
+        c.load();
+        let shape = plan(&c.rec, sampled).unwrap().shape;
+        ui.state().equal_shapes.insert(shape.clone());
+        ui.state().equal_clears[0] = 1;
+        c.rec.before = None;
+        assert!(!ui.before(100, 36, 80));
+        assert_eq!(ui.turned(9000, &c.rec, false), None);
+        assert!(!ui.after(9000, &c.rec), "no copies after it: it is a turn's");
+        assert!(ui.before(100, 36, 80) && !ui.before(780, 1740, 80));
+        assert!(!ui.state().counts.refused.contains_key("turn-load"));
+        c.rec.before = c.rec.after.clone();
+        assert_eq!(ui.turned(9001, &c.rec, false), Some(offload::TurnKind::After));
+        assert!(!ui.before(100, 36, 80), "asked for once a turn");
+        let mut s = ui.state();
+        s.turn = Turn::Idle;
+        s.shapes.insert(shape, 2);
+        drop(s);
+        c.rec.before = None;
+        assert_eq!(ui.turned(9002, &c.rec, false), None);
+        assert!(!ui.before(100, 36, 80), "nothing is left to compare");
     }
 
     /// A device that fails ends it: no second submit, and the hook hears of it.

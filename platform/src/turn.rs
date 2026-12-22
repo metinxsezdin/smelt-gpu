@@ -163,11 +163,43 @@ fn rows_of(late: &Late, row: usize, rows: usize) -> Result<Vec<u8>, String> {
     }
     // SAFETY: `len` bytes from `address`, valid and not written while `b` lives (`LateBytes`).
     let all = unsafe { std::slice::from_raw_parts(b.address as *const u8, b.len) };
-    Ok((0..rows).flat_map(|y| &all[y * b.bytes_per_row..][..row]).copied().collect())
+    if b.bytes_per_row == row {
+        return Ok(all[..row * rows].to_vec());
+    }
+    Ok((0..rows).map(|y| &all[y * b.bytes_per_row..][..row]).collect::<Vec<_>>().concat())
 }
 
 /// Makes the pass's description, once Vulkan came to the turn ([`buffers`], [`textures`]).
 pub type Make<'a> = dyn FnMut() -> Result<Ui, No> + 'a;
+
+thread_local! {
+    static STEPS: std::cell::RefCell<(Option<std::time::Instant>, Vec<(&'static str, u64)>)> = const { std::cell::RefCell::new((None, vec![])) };
+}
+
+/// A turn of this thread's begins.
+fn begin() {
+    STEPS.set((Some(std::time::Instant::now()), vec![]));
+}
+
+/// The step `name` of this thread's turn ends here.
+pub(crate) fn lap(name: &'static str) {
+    STEPS.with_borrow_mut(|(last, steps)| {
+        let now = std::time::Instant::now();
+        // Outside a turn there is nobody to tell.
+        if let Some(before) = last {
+            steps.push((name, (now - *before).as_micros() as u64));
+            *before = now;
+        }
+    });
+}
+
+/// The steps of this thread's last turn in microseconds, for the log. Vulkan waited from the end of `comes` to that of `ends`.
+pub fn steps() -> String {
+    let (_, steps) = STEPS.take();
+    let at = |name| steps.iter().position(|s| s.0 == name);
+    let held: u64 = match (at("comes"), at("ends")) { (Some(a), Some(b)) if a < b => steps[a + 1..=b].iter().map(|s| s.1).sum(), _ => 0 };
+    format!("steps us: {}; Vulkan waited {held}", steps.iter().map(|(n, us)| format!("{n}={us}")).collect::<Vec<_>>().join(" "))
+}
 
 /// Ends the turn as untouched, whatever happens: for what never writes there, or not yet.
 struct Ends<'a>(Option<&'a dyn Side>);
@@ -175,6 +207,7 @@ impl Drop for Ends<'_> {
     fn drop(&mut self) {
         if let Some(side) = self.0 {
             side.end(TurnEnd::Untouched);
+            lap("ends");
         }
     }
 }
@@ -182,9 +215,11 @@ impl Drop for Ends<'_> {
 /// [`uishared::into`] in iDroid's turn, after the pass or in Vulkan's stead. `make`'s textures need no texels ([`textures`]); it writes the log
 /// and may refuse, too.
 pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, equal: bool, side: &dyn Side) -> End {
+    begin();
     let mut ends = Ends(Some(side));
     let what = if side.vulkan_drew() { Use::Over } else { Use::Instead };
-    let made = wanted(rec, plan, what, false).and_then(|()| side.take(COMES).map_err(|e| No("shared-fence".into(), e))).and_then(|()| make());
+    let made = wanted(rec, plan, what, false).and_then(|()| side.take(COMES).map_err(|e| No("shared-fence".into(), e))).and_then(|()| { lap("comes"); make() });
+    lap("copies");
     let ui = match made {
         Ok(ui) => ui,
         Err(why) => return End::NotDrawn(why),
@@ -193,6 +228,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     ends.0 = None;
     let held = Held::new(side);
     let end = uishared::into(m, rec, plan, &ui, equal, Some(&held));
+    lap("ends");
     match end {
         End::Drawn if held.late.load(Ordering::Relaxed) => End::Over("our job ended after Vulkan had gone on: iOS's image may hold both".into()),
         end => end,
@@ -203,7 +239,8 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
 /// [`uishared::beside`]'s.
 pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, look: &Look<'_>, side: &dyn Side,
     submit: &mut dyn FnMut(&Prepared, &Pictures) -> Result<(), No>) -> End {
-    let _ends = Ends(Some(side));
+    begin();
+    let mut ends = Some(Ends(Some(side)));
     let seen = (|| {
         wanted(rec, plan, Use::Compare, false)?;
         if !side.vulkan_drew() {
@@ -211,12 +248,14 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>
         }
         let pics = uishared::pictures(rec, plan)?;
         side.take(COMES).map_err(|e| No("shared-fence".into(), e))?;
+        lap("comes");
         let blind = || No("turn-look".into(), "the CPU cannot read iOS's memory".into());
         let theirs = texels(&pics.target?, look).ok_or_else(blind)?;
         // Equal to a picture of one colour shows nothing of ours, and an equal turn opens the way into iOS's image.
-        if crate::uilive::content(&theirs, 4).0 < 2 {
+        if theirs.chunks_exact(4).all(|p| p == &theirs[..4]) {
             return no("turn-blank", "Vulkan's picture has one colour");
         }
+        lap("theirs");
         let mut ui = make()?;
         for (i, p) in &pics.textures {
             let t = ui.textures.get_mut(*i).ok_or_else(|| No("ui-texture".into(), "no such texture".into()))?;
@@ -227,10 +266,15 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>
             _ => None,
         };
         side.holds().map_err(|e| No("shared-fence".into(), e))?;
+        lap("copies");
         Ok((theirs, ui, before))
     })();
     match seen {
-        Ok((theirs, ui, before)) => uishared::beside(m, rec, plan, &ui, &theirs, before.as_deref(), look, submit),
+        Ok((theirs, ui, before)) => {
+            let end = uishared::beside(m, rec, plan, &ui, &theirs, before.as_deref(), look, submit, &mut || drop(ends.take()));
+            lap("compare");
+            end
+        }
         Err(why) => End::NotDrawn(why),
     }
 }
