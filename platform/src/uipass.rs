@@ -310,11 +310,17 @@ fn swizzle(s: [u32; 4]) -> Result<String, String> {
     s.iter().map(|&c| "01rgba".chars().nth(c as usize).ok_or_else(|| format!("refused: ui-texture: swizzle {s:?}"))).collect()
 }
 
+/// Bytes of a texel of the formats [`image`] has an entry for (`MTLPixelFormat`): the one list of them.
+pub fn texel_bytes(format: u32) -> Option<u32> {
+    Some(match format { 1 | 10 => 1, 30 => 2, 55 | 70 | 80 => 4, 115 => 8, _ => return None })
+}
+
 /// The image entry of `t` at `va`, rows without gaps, or of the picture `outside`.
 ///
-/// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle).
+/// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle), RG8
+/// (capst `a_rg8_lin`, capui1 `s_rg8_*`; nearest filter only, but the filter is the sampler's).
 fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
-    if ![1, 10, 55, 70, 80, 115].contains(&t.format) {
+    if texel_bytes(t.format).is_none() {
         return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
     }
     let (f, s) = mtlstate::texture_from_metal(t.format, &swizzle(t.swizzle)?).map_err(|e| format!("refused: ui-texture: {e}"))?;
@@ -928,7 +934,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                     let (t, o) = (&ui.textures[ti], outside.textures.get(&ti));
                     let (w, h) = ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1);
                     let (va, row) = (e[2] as u64 | ((e[3] & 0xff) as u64) << 32, (e[3] >> 14 & 0xffff) as u64 + 1);
-                    let bpp = match t.format { 1 | 10 => 1, 115 => 8, _ => 4 };
+                    let bpp = texel_bytes(t.format).ok_or_else(|| no(at(&format!("texture {slot} of format {}", t.format))))?;
                     if (w, h) != (t.width, t.height) || row < w as u64 {
                         return Err(no(at(&format!("texture {slot}'s entry is {w}x{h}, rows of {row}, of a {}x{} one", t.width, t.height))));
                     }
@@ -1312,7 +1318,7 @@ pub(crate) mod tests {
                         let (element, word) = (push[f.offset as usize / 4], push[f.offset as usize / 4 + 1]);
                         // Without its entry (a dump of limited size) the size is made up.
                         let (w, h) = rd(s, IMAGES + 0x20 * element as u64, 8).map_or((64, 48), |e| ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1));
-                        let bpp = match word >> 16 { 1 | 10 => 1, 115 => 8, 55 | 70 | 80 => 4, _ => return Err("a texture format without a linear entry") };
+                        let Some(bpp) = texel_bytes(word >> 16) else { return Err("a texture format without a linear entry") };
                         let n = (w * h * bpp) as usize;
                         ui.textures.push(Texture { format: word >> 16, swizzle: [2, 3, 4, 5], width: w, height: h, word, bytes: Arc::new((0..n).map(|i| (i * 7 + ui.textures.len()) as u8).collect()) });
                         textures.insert((f.stage, slot), ui.textures.len() - 1);
@@ -1540,6 +1546,20 @@ pub(crate) mod tests {
         }
         assert!(found.len() <= 1, "{found:08x?}");
         found.pop_first()
+    }
+
+    /// RG8 in rows: the entries of three captures whose pictures were right, but for the address (word 2 and the low byte of word 3).
+    #[test]
+    fn an_rg8_entry_is_the_captured_one() {
+        for (w, h, want) in [(129, 129, [0x0003_8364, 0x0002_0004, 0, 0x4020_0000, 0x200, 0, 0, 0]), (23, 23, [0xb003_8364, 0x0000_5800, 0, 0x4005_8000, 0x200, 0, 0, 0]),
+            (16, 16, [0x7803_8364, 0x0000_3c00, 0, 0x4003_c000, 0x200, 0, 0, 0u32])] {
+            let t = Texture { format: 30, swizzle: [2, 3, 4, 5], width: w, height: h, word: 0, bytes: Arc::new(vec![0; (2 * w * h) as usize]) };
+            let mut e = image(&t, 0x80_0037_4000, None).unwrap();
+            assert_eq!((e[2], e[3] & 0xff), (0x0037_4000, 0x80));
+            (e[2], e[3]) = (0, e[3] & !0xff);
+            assert_eq!(e, want, "{w}x{h}");
+        }
+        assert_eq!([1, 10, 30, 55, 70, 80, 115, 542].map(texel_bytes), [Some(1), Some(1), Some(2), Some(4), Some(4), Some(4), Some(8), None]);
     }
 
     /// The display's pass into RGBA8, against the job that drew it right on the phone (shadow110): everything that names or describes the target.

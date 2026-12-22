@@ -265,7 +265,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
                     if t.texture_type != 2 || t.sample_count > 1 || t.depth > 1 || t.array_length > 1 {
                         return no("ui-texture-type", format!("type {}, {} samples, depth {}, {} slices", t.texture_type, t.sample_count, t.depth, t.array_length));
                     }
-                    if ![1, 10, 55, 70, 80, 115].contains(&t.pixel_format) {
+                    if u32::try_from(t.pixel_format).ok().and_then(uipass::texel_bytes).is_none() {
                         return no(&format!("ui-texture-format:{}", t.pixel_format), format!("{}x{}", t.width, t.height));
                     }
                     if colors.iter().any(|c| c.texture == id) {
@@ -319,7 +319,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
 
 /// Bytes a texel of the sampled formats.
 fn bytes_of(format: u64) -> u64 {
-    match format { 1 | 10 => 1, 115 => 8, _ => 4 }
+    u32::try_from(format).ok().and_then(uipass::texel_bytes).unwrap_or(4) as u64
 }
 
 /// The run's switches.
@@ -1312,7 +1312,7 @@ pub(crate) mod tests {
             ("ui-store", class(&|r| r.colors[1].store = 1)),
             ("ui-load", class(&|r| r.colors[1].load = 1)),
             ("ui-clear-colour", class(&|r| r.colors[0].clear[3] = 1f64.to_bits())),
-            ("ui-texture-format:30", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 30)),
+            ("ui-texture-format:542", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
             ("ui-texture-type", class(&|r| r.textures.get_mut(&3).unwrap().texture_type = 3)),
             ("ui-command:setBlendColor", class(&|r| r.cmds.insert(2, RecCmd::Other("setBlendColor")))),
             ("ui-pipeline", class(&|r| r.cmds.insert(2, RecCmd::Pipeline(None)))),
