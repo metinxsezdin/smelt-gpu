@@ -573,6 +573,16 @@ pub struct HostRegion {
     ptr: *mut u8,
     len: usize,
     release: Option<Box<dyn FnOnce() + Send + Sync>>,
+    /// The picture that goes into it before the kick (`guest_tex::fill_late`).
+    late: Option<LateFill>,
+}
+
+/// A frame's pixels to come, `rows` rows of `row` bytes without gaps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LateFill {
+    pub late: reims_vgpu_vulkan::offload::Late,
+    pub row: usize,
+    pub rows: usize,
 }
 
 // SAFETY: the region is only touched by the executor under its job mutex (see `HostRegion::new`).
@@ -585,7 +595,15 @@ impl HostRegion {
     /// `release` runs (at the drop; never after a hang), and is not read or written by anyone else while the
     /// executor that holds it lives.
     pub unsafe fn new(ptr: *mut u8, len: usize, release: Option<Box<dyn FnOnce() + Send + Sync>>) -> HostRegion {
-        HostRegion { ptr, len, release }
+        HostRegion { ptr, len, release, late: None }
+    }
+    /// The region with `late` to be written into it.
+    pub fn with_late(mut self, late: Option<LateFill>) -> HostRegion {
+        self.late = late;
+        self
+    }
+    pub fn late(&self) -> Option<&LateFill> {
+        self.late.as_ref()
     }
     pub fn ptr(&self) -> *mut u8 {
         self.ptr
@@ -1086,6 +1104,8 @@ impl PvrExecutor {
         }
         if r.is_err() {
             st.hung = true;
+            // The GPU may still read them: their places in the ring are not given out again.
+            st.kept.extend(textures.iter().map(|t| t.1.clone()));
         }
         r.map_err(kmd)
     }
@@ -1293,6 +1313,20 @@ pub struct IosAttachment {
     pub store: u64,
 }
 
+/// Fragment texture 0's pixels: here, or (`bytes` empty) to come with Vulkan's command buffer.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Tex0 {
+    pub bytes: Vec<u8>,
+    pub late: Option<reims_vgpu_vulkan::offload::Late>,
+}
+
+impl std::ops::Deref for Tex0 {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// One planned draw: everything the job reads, as offsets into the buffers the draw bound.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IosDrawPlan {
@@ -1311,7 +1345,7 @@ pub struct IosDrawPlan {
     /// (index, format, width, height).
     pub fragment_textures: Vec<(u64, u64, u64, u64)>,
     /// Optional CPU bytes for slot-0 fragment texture (populated only when requested, e.g. displayPresent).
-    pub fragment_tex0_bytes: Option<Vec<u8>>,
+    pub fragment_tex0_bytes: Option<Tex0>,
     /// The bound vertex buffers' bytes (slot, from the bound offset on), for displayPresent only (`guest_tex`).
     pub vertex_data: Vec<(u64, Vec<u8>)>,
     pub fragment_samplers: Vec<(u64, [u64; 3])>,
@@ -1500,8 +1534,8 @@ pub fn plan_ios(list: &CommandList, table: &IosTable) -> Result<IosJob, ExecErro
             if *k == 0 {
                 if let Some(tex_obj) = list.refs.textures.get(t) {
                     let b = &tex_obj.0.d.lock().bytes;
-                    if !b.is_empty() {
-                        tex0_bytes = Some(b.to_vec());
+                    if !b.is_empty() || tex_obj.1.is_some() {
+                        tex0_bytes = Some(Tex0 { bytes: b.to_vec(), late: tex_obj.1.clone() });
                     }
                 }
             }

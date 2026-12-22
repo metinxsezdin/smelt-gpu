@@ -7,6 +7,7 @@ use reims_vgpu_vulkan::core::platform::command::{CompletedHandler, ScheduledHand
 use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
 use reims_vgpu_vulkan::core::platform::values::TextureDesc;
 use reims_vgpu_vulkan::core::platform::{Handle, ObjId};
+use reims_vgpu_vulkan::offload::Late;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -150,7 +151,6 @@ handle! {
     PvrComputeEnc(PvrCmdBuf);
     PvrRenderEnc(PvrCmdBuf);
     PvrBuffer(BufferData);
-    PvrTexture(TextureData);
     PvrTexDesc(TextureDesc);
     PvrPassDesc(PassData);
     PvrLibrary(LibraryData);
@@ -173,6 +173,24 @@ handle! {
     PvrIcb(());
     PvrRateMapDesc(());
     PvrRateLayerDesc(());
+}
+
+/// A texture's node, and its pixels to come where they are not in `bytes` yet: the screen's frame, which Vulkan's
+/// command buffer copies out after the job is planned (`offload::Late`).
+pub struct PvrTexture(pub Arc<Node<TextureData>>, pub Option<Late>);
+
+impl PvrTexture {
+    pub fn make(d: TextureData) -> Self {
+        Self::make_late(d, None)
+    }
+    pub fn make_late(d: TextureData, late: Option<Late>) -> Self {
+        PvrTexture(Arc::new(Node { id: ObjId(NEXT.fetch_add(1, Ordering::Relaxed)), d: Mutex::new(d) }), late)
+    }
+}
+
+impl Handle for PvrTexture {
+    fn clone_ref(&self) -> Self { PvrTexture(self.0.clone(), self.1.clone()) }
+    fn id(&self) -> ObjId { self.0.id }
 }
 
 /// Lent ICB commands: never lent, as no ICB is ever made.

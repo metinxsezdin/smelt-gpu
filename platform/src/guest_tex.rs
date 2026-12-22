@@ -10,6 +10,8 @@ use std::sync::Arc;
 use smelt_cmd::snap::Snapshot;
 
 use crate::pvrexec::{HostRegion, IosDrawPlan};
+#[cfg(feature = "hybrid")]
+use crate::pvrexec::LateFill;
 
 /// Base GPU VA for guest slot-0 texture mappings (above pm4 and relocated target ranges).
 pub const GUEST_TEX_BASE_VA: u64 = 0x80_0400_0000;
@@ -18,15 +20,107 @@ pub const GUEST_TEX_BASE_VA: u64 = 0x80_0400_0000;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const GUEST_TEX_VA_ALIGN: u64 = 0x10000;
 
-/// The screen's texture regions (host address, bytes, GPU address, region): made on demand, never unmapped.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-static RING: std::sync::Mutex<Vec<(usize, usize, u64, Arc<HostRegion>)>> = std::sync::Mutex::new(Vec::new());
 /// Frames that can wait for the reader at once.
-#[cfg(any(target_os = "linux", target_os = "android"))]
 const RING_LEN: usize = 4;
 /// 8 MiB between them: a 780x1740 frame is 5.2 MiB.
-#[cfg(any(target_os = "linux", target_os = "android"))]
 const RING_STEP: u64 = 0x80_0000;
+
+/// The screen's texture regions. The session wraps a region once and keeps it, so they are made on demand and never
+/// unmapped, each at its own GPU address. A frame holds its place until its region is dropped (drawn, refused, or never
+/// presented).
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+struct Ring(Vec<Place>);
+
+struct Place {
+    ptr: usize,
+    len: usize,
+    va: u64,
+    /// Held by the frame that has the place.
+    lease: Arc<()>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static RING: std::sync::Mutex<Ring> = std::sync::Mutex::new(Ring(Vec::new()));
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+impl Ring {
+    /// A place of `len` bytes that no frame holds: its GPU address and its region.
+    ///
+    /// # Safety
+    /// `map` gives a mapping of `len` bytes that is never unmapped.
+    unsafe fn take(&mut self, len: usize, map: impl FnOnce() -> Option<*mut u8>) -> Result<(u64, HostRegion), String> {
+        if len as u64 > RING_STEP {
+            return Err(format!("the frame's {len} bytes are more than a place of the ring holds"));
+        }
+        let free = self.0.iter_mut().rposition(|p| p.len == len && Arc::get_mut(&mut p.lease).is_some());
+        let i = match free {
+            Some(i) => i,
+            None if self.0.len() < RING_LEN => {
+                let ptr = map().ok_or_else(|| format!("mmap({len}) failed"))? as usize;
+                let va = GUEST_TEX_BASE_VA + self.0.len() as u64 * RING_STEP;
+                self.0.push(Place { ptr, len, va, lease: Arc::new(()) });
+                self.0.len() - 1
+            }
+            None => {
+                let held = self.0.iter().filter(|p| Arc::strong_count(&p.lease) > 1).count();
+                return Err(format!("no free place in the ring for {len} bytes ({held} of {RING_LEN} hold a frame)"));
+            }
+        };
+        let (p, lease) = (&self.0[i], self.0[i].lease.clone());
+        // SAFETY: a live mapping that is never unmapped, and nobody else's until the lease is dropped.
+        Ok((p.va, unsafe { HostRegion::new(p.ptr as *mut u8, p.len, Some(Box::new(move || drop(lease)))) }))
+    }
+}
+
+/// The longest [`fill_late`] waits for a picture after Vulkan's fence: the runtime's completion thread runs then.
+#[cfg(feature = "hybrid")]
+const LATE_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Copies the pictures that came with Vulkan's command buffer into the regions of `textures` that wait for one. Call it after
+/// Vulkan's fence and before the kick. An error is a frame that cannot be drawn (no fault).
+#[cfg(feature = "hybrid")]
+pub fn fill_late(textures: &[(u64, Arc<HostRegion>)]) -> Result<(), String> {
+    for (_, region) in textures {
+        let Some(LateFill { late, row, rows }) = region.late() else { continue };
+        let from = late.wait(LATE_WAIT)?;
+        let need = rows.checked_sub(1).and_then(|r| r.checked_mul(from.bytes_per_row)?.checked_add(*row));
+        if from.bytes_per_row < *row || need.is_none_or(|n| n > from.len) || row * rows > region.len() {
+            return Err(format!("the frame's copy ({} bytes, rows of {}) is not {rows} rows of {row}", from.len, from.bytes_per_row));
+        }
+        let (src, dst) = (from.address as *const u8, region.ptr());
+        // SAFETY: `from` keeps its `len` bytes mapped and unwritten; the region's frame alone has its place in the ring and is
+        // not kicked yet; both ranges were checked above, and they are different mappings.
+        unsafe {
+            if from.bytes_per_row == *row {
+                std::ptr::copy_nonoverlapping(src, dst, row * rows);
+            } else {
+                for y in 0..*rows {
+                    std::ptr::copy_nonoverlapping(src.add(y * from.bytes_per_row), dst.add(y * row), *row);
+                }
+            }
+            mark(dst, row * rows, *row);
+        }
+    }
+    Ok(())
+}
+
+/// `SMELT_MARK=1` on the screen: the green square (`iosgpu::mark`) in our copy of the frame, so only a picture Smelt drew has it.
+///
+/// # Safety
+/// `len` bytes at `ptr` are the caller's to write.
+#[cfg(feature = "hybrid")]
+unsafe fn mark(ptr: *mut u8, len: usize, row: usize) {
+    if !crate::screen::wanted() || std::env::var("SMELT_MARK").ok().as_deref() != Some("1") {
+        return;
+    }
+    for (y, x) in (1440..1488usize).flat_map(|y| (10..58usize).map(move |x| (y, x))) {
+        let at = y * row + 4 * x;
+        if at + 4 <= len {
+            // SAFETY: inside the `len` bytes.
+            unsafe { std::ptr::copy_nonoverlapping([0u8, 255, 0, 255].as_ptr(), ptr.add(at), 4) };
+        }
+    }
+}
 
 /// Bind per-draw guest slot-0 textures into `snap`, returning `(gpu_va, host_region)` pairs
 /// to be wrapped as extra GPU imports at kick time.
@@ -54,41 +148,49 @@ pub fn bind_draw_textures(
 
         let mut next_va = GUEST_TEX_BASE_VA;
         for (k, (draw, &ts_va_opt)) in draws.iter().zip(tex_state_vas.iter()).enumerate() {
-            let (Some(ts_va), Some(bytes), Some(&(_, tf, tw, th))) = (
+            let (Some(ts_va), Some(tex0), Some(&(_, tf, tw, th))) = (
                 ts_va_opt,
-                draw.fragment_tex0_bytes.as_deref(),
+                draw.fragment_tex0_bytes.as_ref(),
                 draw.fragment_textures.iter().find(|t| t.0 == 0),
             ) else {
                 continue;
             };
-            if bytes.is_empty() || tw == 0 || th == 0 {
+            let bytes = &tex0.bytes[..];
+            if (bytes.is_empty() && tex0.late.is_none()) || tw == 0 || th == 0 {
                 continue;
             }
             let Some((bi, at)) = snap.find(ts_va, 8).filter(|&(_, at)| at % 8 == 0) else {
                 crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: ts_va={ts_va:#x} not in snap");
                 continue;
             };
-            let len = bytes.len().next_multiple_of(4096);
+            // A picture to come has rows of `tw` 4-byte pixels too (the formats taken below).
+            let size = if tex0.late.is_some() { (4 * tw * th) as usize } else { bytes.len() };
+            let len = size.next_multiple_of(4096);
             let map = || {
                 // PROT_READ | PROT_WRITE = 1 | 2, MAP_SHARED | MAP_ANONYMOUS = 0x01 | 0x20
                 let p = unsafe { mmap(std::ptr::null_mut(), len, 1 | 2, 0x01 | 0x20, -1, 0) };
                 (p != !0usize as *mut std::ffi::c_void).then_some(p as *mut u8)
             };
-            // The screen's session wraps a region once and keeps it: one of a few that are never unmapped, each at its own
-            // address, free again when the job that had it is gone.
             let (ptr, va, region) = if crate::screen::wanted() {
                 let Ok(mut ring) = RING.lock() else { continue };
-                if ring.len() < RING_LEN {
-                    let Some(p) = map() else { continue };
-                    let va = GUEST_TEX_BASE_VA + ring.len() as u64 * RING_STEP;
-                    // SAFETY: a live mapping that is never unmapped.
-                    ring.push((p as usize, len, va, Arc::new(unsafe { HostRegion::new(p, len, None) })));
+                // SAFETY: `map`'s mapping is never unmapped.
+                match unsafe { ring.take(len, map) } {
+                    Ok((va, region)) => {
+                        let late = tex0.late.clone().map(|late| LateFill { late, row: 4 * tw as usize, rows: th as usize });
+                        (region.ptr(), va, Arc::new(region.with_late(late)))
+                    }
+                    Err(why) => {
+                        static MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        if n <= 5 || n % 100 == 0 {
+                            eprintln!("smelt-hybrid: guest-tex0[{k}] skip {n}: {why}");
+                        }
+                        continue;
+                    }
                 }
-                let Some(r) = ring.iter().rev().find(|r| r.1 == len && Arc::strong_count(&r.3) == 1) else {
-                    crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: every region of the ring is in use");
-                    continue;
-                };
-                (r.0 as *mut u8, r.2, r.3.clone())
+            } else if tex0.late.is_some() {
+                crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: a picture to come, without the screen mode");
+                continue;
             } else {
                 let Some(p) = map() else {
                     crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: mmap({len}) failed");
@@ -108,16 +210,11 @@ pub fn bind_draw_textures(
                 next_va = next_va.wrapping_add((len as u64).next_multiple_of(GUEST_TEX_VA_ALIGN));
                 (p, va, region)
             };
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
-            if crate::screen::wanted() && std::env::var("SMELT_MARK").ok().as_deref() == Some("1") {
-                // The green square (`iosgpu::mark`) in our copy of the frame: only a picture Smelt drew has it.
-                let row = 4 * tw as usize;
-                for (y, x) in (1440..1488usize).flat_map(|y| (10..58usize).map(move |x| (y, x))) {
-                    let at = y * row + 4 * x;
-                    if at + 4 <= bytes.len() {
-                        // SAFETY: inside the `len`-byte mapping made above.
-                        unsafe { std::ptr::copy_nonoverlapping([0u8, 255, 0, 255].as_ptr(), ptr.add(at), 4) };
-                    }
+            if tex0.late.is_none() {
+                // SAFETY: the `len >= bytes.len()` bytes made or taken above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                    mark(ptr, bytes.len(), 4 * tw as usize);
                 }
             }
 
@@ -213,4 +310,87 @@ pub fn bind_present_vertices(snap: &mut Snapshot, draws: &[IosDrawPlan]) -> Resu
 pub fn colour_per_mille(px: &[u8]) -> usize {
     let px = px.as_chunks::<4>().0;
     1000 * px.iter().filter(|p| p[0].abs_diff(p[2]) > 16).count() / px.len().max(1)
+}
+
+#[cfg(all(test, feature = "hybrid"))]
+mod tests {
+    use super::*;
+    use reims_vgpu_vulkan::offload::{Late, LateBytes};
+
+    /// `len` bytes for good.
+    fn map(len: usize) -> Option<*mut u8> {
+        Some(Box::leak(vec![0xeeu8; len].into_boxed_slice()).as_mut_ptr())
+    }
+
+    #[test]
+    fn a_place_in_the_ring_is_given_out_again_only_once_its_frame_is_gone() {
+        let mut ring = Ring(Vec::new());
+        let mut take = |len: usize| unsafe { ring.take(len, || map(len)) };
+        let mut frames: Vec<_> = (0..RING_LEN).map(|_| take(0x1000).unwrap()).collect();
+        let vas: Vec<u64> = frames.iter().map(|f| f.0).collect();
+        assert_eq!(vas, [0x80_0400_0000, 0x80_0480_0000, 0x80_0500_0000, 0x80_0580_0000]);
+        let why = take(0x1000).err().unwrap();
+        assert!(why.contains("4 of 4 hold a frame"), "{why}");
+        // The job's clone keeps the place after the ring's caller let go of it.
+        let (va, gone) = frames.remove(1);
+        let gone = Arc::new(gone);
+        let job = Arc::clone(&gone);
+        let ptr = gone.ptr();
+        drop(gone);
+        assert!(take(0x1000).is_err());
+        drop(job);
+        let again = take(0x1000).unwrap();
+        assert_eq!((again.0, again.1.ptr()), (va, ptr));
+        // One of another size does not get a place made for this size, nor one larger than the step.
+        drop(again);
+        assert!(take(0x2000).is_err() && take(RING_STEP as usize + 1).err().unwrap().contains("more than"));
+    }
+
+    fn region(len: usize, late: &Late, row: usize, rows: usize) -> Arc<HostRegion> {
+        let r = unsafe { HostRegion::new(map(len).unwrap(), len, None) };
+        Arc::new(r.with_late(Some(LateFill { late: late.clone(), row, rows })))
+    }
+    fn picture(late: &Late, bytes: &Arc<Vec<u8>>, bytes_per_row: usize) {
+        late.recorded(LateBytes::new(bytes.as_ptr() as usize, bytes.len(), bytes_per_row, Arc::clone(bytes) as _));
+        late.ready();
+    }
+    fn read(r: &HostRegion, n: usize) -> Vec<u8> {
+        unsafe { std::slice::from_raw_parts(r.ptr(), n) }.to_vec()
+    }
+
+    #[test]
+    fn a_late_picture_is_copied_row_by_row_or_whole() {
+        let (row, rows) = (8, 3);
+        for pitch in [8usize, 12] {
+            let late = Late::default();
+            let bytes = Arc::new((0..(pitch * rows) as u8).collect::<Vec<u8>>());
+            picture(&late, &bytes, pitch);
+            let r = region(32, &late, row, rows);
+            // A region with nothing to come is left alone.
+            let plain = Arc::new(unsafe { HostRegion::new(map(32).unwrap(), 32, None) });
+            fill_late(&[(1, r.clone()), (2, plain.clone())]).unwrap();
+            let want: Vec<u8> = (0..rows).flat_map(|y| bytes[y * pitch..][..row].to_vec()).collect();
+            assert_eq!(read(&r, 24), want);
+            assert_eq!(read(&r, 32)[24..], [0xee; 8]);
+            assert_eq!(read(&plain, 32), [0xee; 32]);
+        }
+    }
+
+    #[test]
+    fn a_picture_that_did_not_come_or_does_not_fit_is_refused_by_name() {
+        let late = Late::default();
+        let r = region(32, &late, 8, 3);
+        assert!(fill_late(&[(1, r.clone())]).unwrap_err().contains("not recorded"));
+        // Rows too short, then a buffer too short, then a region too small.
+        for (n, pitch, len) in [(24, 4, 32), (23, 8, 32), (24, 8, 16)] {
+            let late = Late::default();
+            picture(&late, &Arc::new(vec![1; n]), pitch);
+            let r = region(len, &late, 8, 3);
+            assert!(fill_late(&[(1, r.clone())]).unwrap_err().contains("is not 3 rows of 8"));
+            assert_eq!(read(&r, len), vec![0xee; len]);
+        }
+        late.fail("the texture's format");
+        assert_eq!(fill_late(&[(1, r.clone())]), Err("the texture's format".into()));
+        assert_eq!(read(&r, 32), [0xee; 32]);
+    }
 }
