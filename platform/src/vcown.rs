@@ -158,16 +158,24 @@ thread_local! {
     static MISSED: std::cell::RefCell<Option<Vec<(u64, usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// [`find`] takes buffers whole and tells them by where they start, so it asks for the whole of each; [`find_programs`] only for the words it needs.
+    static LONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// More words than any buffer has.
+const ALL: usize = 1 << 28;
+
 fn missed(a: u64, words: usize) {
+    let words = if LONG.with(|l| l.get()) { ALL } else { words };
     MISSED.with(|m| if let Some(v) = m.borrow_mut().as_mut() { v.push((a, words)) });
 }
 
 /// The most rounds of [`find_reading`]: a draw's words lie a dozen steps deep.
 const ROUNDS: usize = 64;
 
-/// `find` over memory that is read as it asks for it: `read(address, bytes)` gives the buffer that holds them, or None where nothing can
-/// be read. `s` holds the kick's commands and its VDM stream ([`names_kick`]). What `find` gives in the end, and what was read is in `s`.
-pub fn find_reading<T>(s: &mut Snapshot, find: impl Fn(&Snapshot) -> Result<T, String>, read: &mut dyn FnMut(u64, u64) -> Option<Buf>) -> Result<T, String> {
+/// `find` over memory that is read as it asks for it: `read(address, bytes, had)` gives a buffer that holds them, or None where nothing (more)
+/// can be read; `had` is the buffer (start, end) that has some of them, which the new one takes in. `s` holds the kick's commands and its VDM stream ([`names_kick`]). What `find` gives in the end, and what was read is in `s`.
+pub fn find_reading<T>(s: &mut Snapshot, find: impl Fn(&Snapshot) -> Result<T, String>, read: &mut dyn FnMut(u64, u64, Option<(u64, u64)>) -> Option<Buf>) -> Result<T, String> {
     let mut asked = HashSet::new();
     for _ in 0..ROUNDS {
         MISSED.with(|m| *m.borrow_mut() = Some(Vec::new()));
@@ -178,12 +186,9 @@ pub fn find_reading<T>(s: &mut Snapshot, find: impl Fn(&Snapshot) -> Result<T, S
             if a >> 32 == 0 || s.find(a, n).is_some() || !asked.insert((a, n)) {
                 continue;
             }
-            let Some(b) = read(a, 4 * n as u64) else { continue };
-            // A part of a long buffer read before is in the way of a longer one.
             let end = |b: &Buf| b.va + 4 * b.words.len() as u64;
-            if s.bufs.iter().any(|o| o.va <= b.va && end(&b) <= end(o)) {
-                continue;
-            }
+            let had = s.bufs.iter().find(|b| b.va <= a && a < end(b)).map(|b| (b.va, end(b)));
+            let Some(b) = read(a, 4 * n as u64, had) else { continue };
             s.bufs.retain(|o| !(b.va <= o.va && end(o) <= end(&b)));
             s.bufs.push(b);
             more = true;
@@ -217,12 +222,15 @@ fn buf_at(s: &Snapshot, a: u64) -> Option<&Buf> {
 }
 
 /// gfxreach `w`: up to `n` words from `a`, cut at the buffer's end; None if unmapped.
-fn w(s: &Snapshot, a: u64, n: usize) -> Option<Vec<u32>> {
+pub(crate) fn w(s: &Snapshot, a: u64, n: usize) -> Option<Vec<u32>> {
     let b = buf_at(s, a)?;
     if a % 4 != 0 {
         return None;
     }
     let at = ((a - b.va) / 4) as usize;
+    if at + n > b.words.len() {
+        missed(a, n);
+    }
     Some(b.words[at..(at + n).min(b.words.len())].to_vec())
 }
 
@@ -613,6 +621,13 @@ pub fn find_programs(v: &Snapshot) -> Result<VendorFound, String> {
 }
 
 fn find_draw(v: &Snapshot, textures: bool) -> Result<VendorFound, String> {
+    LONG.with(|l| l.set(textures));
+    if textures {
+        // Taken along where the snapshot has them (`find_at_stream`): so they are asked for.
+        for &a in VCOMP_TAKE_FIXED {
+            buf_at(v, a);
+        }
+    }
     let stream = stream_of(v)?;
     if stream == STREAM {
         return find_at_stream(v);
@@ -782,6 +797,12 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
     // (the shader reads ptr + 0x80000000). All five dumps: sb+0 = BDA - 0x80000000, sb+8 = +0x100 (2026-12-18).
     let pc = rd(v, sb, 2)?;
     let data = ((pc[1] as u64) << 32 | pc[0] as u64).wrapping_add(0x8000_0000);
+    if LONG.with(|l| l.get()) {
+        // Taken only if they are there: so they are asked for.
+        for a in [data, out, tex] {
+            buf_at(v, a);
+        }
+    }
     if buf_of(data) == Some(data) {
         take.push(data);
     }

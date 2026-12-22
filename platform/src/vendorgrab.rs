@@ -12,6 +12,7 @@
 //! Not built here (needs the phone): the ioctl interposer in gpu-host that calls [`IoctlLog::on_call`] and the PMR
 //! reader over the vendor's fd ([`PmrMem`] impl doing vadump2's `mmap(fd, pmr << 12)`), and the scratch draw
 //! ([`VendorDraw`]). Until then [`GrabCompiler`] with no draw runner refuses like `VulkanCompiler`.
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use smelt_cmd::snap::{Buf, Snapshot};
@@ -31,27 +32,34 @@ fn u32_at(b: &[u8], o: usize) -> Option<u32> {
     b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()))
 }
 
-/// Memory of the vendor's at a GPU address: `len` bytes at `va`, from byte `off` of PMR `pmr` (flags `fl`, `size` bytes).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Rec { va: u64, len: u64, pmr: u64, fl: u64, size: u64, off: u64, pages: bool }
+/// Memory of the vendor's at a GPU address: `len` bytes at `va`, from byte `off` of PMR `pmr` (flags `fl`, `size` bytes). `res`: what its 6.16
+/// gave back, which its unmap call names (0 for pages). `n`: which call made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rec { va: u64, len: u64, pmr: u64, fl: u64, size: u64, off: u64, pages: bool, res: u64, n: u64 }
 impl Rec {
     fn end(&self) -> u64 {
         self.va + self.len
     }
+    /// The part of it from `lo` to `hi`.
+    fn part(&self, lo: u64, hi: u64) -> Rec {
+        Rec { va: lo, len: hi - lo, off: self.off + lo - self.va, ..*self }
+    }
 }
-#[derive(Clone, Debug, Default)]
-struct Alloc { pmr: u64, fl: u64, len: u64 }
-#[derive(Clone, Debug, Default)]
-struct Resv { h: u64, base: u64 }
 
-/// The bridge calls that place vendor memory at GPU VAs (vadump2's M/A/R/P tables), in the order they were made. The driver's unmap calls
-/// are not followed (6.17 and 6.34; the second was never captured): an address belongs to the newest call that covers it, and a call all
-/// of whose addresses were given out again since is dropped.
+/// The bridge calls that place vendor memory at GPU VAs (vadump2's M/A/R/P tables), less what was unmapped (6.17) or freed (6.7) since. The
+/// unmap of pages (6.34) was never captured and is not followed: an address belongs to the newest call that covers it.
 #[derive(Clone, Debug, Default)]
 pub struct IoctlLog {
-    recs: Vec<Rec>,
-    a: Vec<Alloc>,
-    r: Vec<Resv>,
+    /// By address; no two overlap.
+    recs: BTreeMap<u64, Rec>,
+    /// Where a PMR is, or was, mapped, and where the mapping of a 6.16 is.
+    of_pmr: HashMap<u64, Vec<u64>>,
+    of_res: HashMap<u64, u64>,
+    /// 6.8: flags and length by PMR.
+    a: HashMap<u64, (u64, u64)>,
+    /// 6.31: base by reservation.
+    r: HashMap<u64, u64>,
+    calls: u64,
     /// 6.33 calls whose reservation or allocation was not seen.
     lost: Vec<String>,
     /// Lines vadump2 prints to stderr (NOREAD/NORESV/NOALLOC): what the snapshot lacks.
@@ -75,14 +83,38 @@ impl IoctlLog {
     /// `(pmr, flags, len)` of at least `min` bytes, newest first, at most `n` of each. Nothing links them to a
     /// swapchain image; they are candidates by size only.
     pub fn at_least(&self, min: u64, n: usize) -> (Vec<(u64, u64, u64, u64)>, Vec<(u64, u64, u64)>) {
-        let m = self.recs.iter().rev().filter(|x| !x.pages && x.len >= min).take(n).map(|x| (x.va, x.fl, x.len, x.pmr)).collect();
-        let a = self.a.iter().rev().filter(|x| x.len >= min).take(n).map(|x| (x.pmr, x.fl, x.len)).collect();
+        let m = self.by_call().into_iter().rev().filter(|x| !x.pages && x.len >= min).take(n).map(|x| (x.va, x.fl, x.len, x.pmr)).collect();
+        // Handles count up.
+        let mut a: Vec<_> = self.a.iter().filter(|(_, x)| x.1 >= min).map(|(&pmr, x)| (pmr, x.0, x.1)).collect();
+        a.sort_by_key(|x| std::cmp::Reverse(x.0));
+        a.truncate(n);
         (m, a)
     }
 
+    /// The records in the order of their calls.
+    fn by_call(&self) -> Vec<&Rec> {
+        let mut v: Vec<&Rec> = self.recs.values().collect();
+        v.sort_by_key(|r| (r.n, r.va));
+        v
+    }
+
     fn put(&mut self, new: Rec) {
-        self.recs.retain(|o| o.va < new.va || new.end() < o.end());
-        self.recs.push(new);
+        // What it covers of older ones is gone.
+        while let Some(old) = self.recs.range(..new.end()).next_back().map(|(_, r)| *r).filter(|r| r.end() > new.va) {
+            self.recs.remove(&old.va);
+            for part in [(old.va < new.va).then(|| old.part(old.va, new.va)), (new.end() < old.end()).then(|| old.part(new.end(), old.end()))].into_iter().flatten() {
+                if part.va != old.va {
+                    self.of_pmr.entry(part.pmr).or_default().push(part.va);
+                }
+                self.recs.insert(part.va, part);
+            }
+        }
+        self.calls += 1;
+        self.of_pmr.entry(new.pmr).or_default().push(new.va);
+        if new.res != 0 {
+            self.of_res.insert(new.res, new.va);
+        }
+        self.recs.insert(new.va, Rec { n: self.calls, ..new });
     }
 
     /// After a bridge call `(g, f)` returned 0, with its in/out buffers (vadump2's post-syscall branch).
@@ -90,34 +122,53 @@ impl IoctlLog {
         match (g, f) {
             (6, 16) => {
                 if let (Some(va), Some(fl), Some(len), Some(pmr)) = (u64_at(i, 0), u64_at(i, 8), u64_at(i, 16), u64_at(i, 32)) {
-                    self.put(Rec { va, len, pmr, fl, size: len, off: 0, pages: false });
+                    self.put(Rec { va, len, pmr, fl, size: len, off: 0, pages: false, res: u64_at(o, 0).unwrap_or(0), n: 0 });
                 }
             }
             (6, 8) if i.len() >= 16 && o.len() >= 16 => {
-                // Of two with one handle the newest is meant (a handle is free again once its memory is).
-                let a = Alloc { fl: u64_at(i, 0).unwrap(), len: u64_at(i, 8).unwrap(), pmr: u64_at(o, 8).unwrap() };
-                self.a.retain(|x| x.pmr != a.pmr);
-                self.a.push(a);
+                let pmr = u64_at(o, 8).unwrap();
+                self.free(pmr);
+                self.a.insert(pmr, (u64_at(i, 0).unwrap(), u64_at(i, 8).unwrap()));
+            }
+            // Unmap and free as pvr/rawfill.c makes them and the driver's teardown does: a handle in, an error out.
+            (6, 17) if u32_at(o, 0) == Some(0) => {
+                if let Some(h) = u64_at(i, 0)
+                    && let Some(va) = self.of_res.remove(&h)
+                    && self.recs.get(&va).is_some_and(|r| r.res == h)
+                {
+                    self.recs.remove(&va);
+                }
+            }
+            (6, 7) if u32_at(o, 0) == Some(0) => {
+                if let Some(h) = u64_at(i, 0) {
+                    self.free(h);
+                }
             }
             (6, 31) if i.len() >= 16 && o.len() >= 8 => {
-                let r = Resv { base: u64_at(i, 0).unwrap(), h: u64_at(o, 0).unwrap() };
-                self.r.retain(|x| x.h != r.h);
-                self.r.push(r);
+                self.r.insert(u64_at(o, 0).unwrap(), u64_at(i, 0).unwrap());
             }
             (6, 33) if i.len() >= 36 => {
                 let (pmr, resv) = (u64_at(i, 8).unwrap(), u64_at(i, 16).unwrap());
-                let [cnt, poff, vidx] = [24, 28, 32].map(|at| u32_at(i, at).unwrap() as u64 * 4096);
-                let Some(r) = self.r.iter().find(|r| r.h == resv) else {
+                let [len, off, at] = [24, 28, 32].map(|at| u32_at(i, at).unwrap() as u64 * 4096);
+                let Some(va) = self.r.get(&resv).map(|base| base + at) else {
                     return self.lose(format!("NORESV pmr {pmr:#x} resv {resv:#x}"));
                 };
-                let va = r.base + vidx;
-                let Some(a) = self.a.iter().find(|a| a.pmr == pmr).filter(|a| poff + cnt <= a.len) else {
+                let Some(&(fl, size)) = self.a.get(&pmr).filter(|a| off + len <= a.1) else {
                     return self.lose(format!("NOALLOC va {va:#x} pmr {pmr:#x}"));
                 };
-                let (fl, size) = (a.fl, a.len);
-                self.put(Rec { va, len: cnt, pmr, fl, size, off: poff, pages: true });
+                self.put(Rec { va, len, pmr, fl, size, off, pages: true, res: 0, n: 0 });
             }
             _ => {}
+        }
+    }
+
+    /// PMR `pmr` has gone: its handle may name other memory from now on, so nothing mapped of it is read any more.
+    fn free(&mut self, pmr: u64) {
+        self.a.remove(&pmr);
+        for va in self.of_pmr.remove(&pmr).unwrap_or_default() {
+            if let Some(r) = self.recs.get_mut(&va).filter(|r| r.pmr == pmr) {
+                r.fl &= !0x10;
+            }
         }
     }
 
@@ -127,14 +178,19 @@ impl IoctlLog {
         }
     }
 
-    fn newest(&self, va: u64) -> Option<usize> {
-        self.recs.iter().rposition(|r| r.va <= va && va < r.end())
+    fn at(&self, va: u64) -> Option<&Rec> {
+        self.recs.range(..=va).next_back().map(|(_, r)| r).filter(|r| va < r.end())
     }
 
-    /// The newest mapping of `va`, where it holds the `len` bytes there: its PMR, flags and length, and `va`'s offset in it.
+    /// The mapping of `va`, where it holds the `len` bytes there: its PMR, flags and length, and `va`'s offset in it.
     pub fn place(&self, va: u64, len: u64) -> Option<(u64, u64, u64, u64)> {
-        let r = &self.recs[self.newest(va)?];
+        let r = self.at(va)?;
         (va + len <= r.end()).then_some((r.pmr, r.fl, r.size, r.off + va - r.va))
+    }
+
+    /// The records alone: what a grab reads by, for use off the lock.
+    pub fn records(&self) -> IoctlLog {
+        IoctlLog { recs: self.recs.clone(), ..Default::default() }
     }
 
     fn buf(r: &Rec, lo: u64, hi: u64, mem: &dyn PmrMem) -> Option<Buf> {
@@ -145,31 +201,43 @@ impl IoctlLog {
         Some(Buf { va: lo, flags: r.fl | (r.pages as u64) << 63, words: mem.read(r.pmr, r.fl, r.size, r.off + lo - r.va, hi - lo)? })
     }
 
-    /// The buffer that holds `va`, as it is now: whole up to [`WHOLE`] bytes, of a longer one the pages of the `len` bytes there, and nothing
-    /// of it that was mapped anew since. None where there is nothing the CPU can read.
+    /// The buffer that holds `va`, as it is now: whole up to [`WHOLE`] bytes or `len`, of a longer one the pages of the `len` bytes there. None where there is nothing the CPU can read.
     pub fn read(&self, mem: &dyn PmrMem, va: u64, len: u64) -> Option<Buf> {
-        let at = self.newest(va)?;
-        let r = &self.recs[at];
-        let (mut lo, mut hi) = if r.len <= WHOLE { (r.va, r.end()) } else { ((va & !0xfff).max(r.va), (va + len).next_multiple_of(0x1000).min(r.end())) };
-        for n in &self.recs[at + 1..] {
-            if n.end() <= va {
-                lo = lo.max(n.end());
-            } else {
-                hi = hi.min(n.va);
+        self.read_more(mem, va, len, None)
+    }
+
+    /// [`Self::read`], where `had` (start, end) of it was read before: that and more, or None where there is no more.
+    fn read_more(&self, mem: &dyn PmrMem, va: u64, len: u64, had: Option<(u64, u64)>) -> Option<Buf> {
+        let r = self.at(va)?;
+        let (mut lo, hi) = if r.len <= WHOLE.max(len) { (r.va, r.end()) } else { ((va & !0xfff).max(r.va), (va + len).next_multiple_of(0x1000).min(r.end())) };
+        if let Some((start, end)) = had {
+            if hi <= end {
+                return None;
             }
+            lo = lo.min(start);
         }
         Self::buf(r, lo, hi, mem)
     }
 
-    /// The memory of the kick with the commands `parts` that `find` asks for, and what `find` gives ([`vcown::find_reading`]).
-    pub fn read_for(&self, mem: &dyn PmrMem, parts: Parts, find: Find) -> (Snapshot, Result<VendorFound, String>) {
+    /// Why nothing was read at `va`.
+    fn why(&self, va: u64) -> String {
+        match self.at(va) {
+            None => format!("{va:#x} in no record"),
+            Some(r) if r.fl & 0x10 == 0 => format!("{va:#x} not for the CPU, or freed ({:#x}+{:#x} flags {:#x})", r.va, r.len, r.fl),
+            Some(r) => format!("{va:#x} not mapped by the kernel ({:#x}+{:#x} flags {:#x})", r.va, r.len, r.fl),
+        }
+    }
+
+    /// The memory of the kick with the commands `parts` that `find` asks for, and what `find` gives ([`vcown::find_reading`]); with a refusal,
+    /// why the first addresses that it asked for in vain were not read.
+    pub fn read_for(&self, mem: &dyn PmrMem, parts: Parts, find: Find) -> (Snapshot, Result<VendorFound, String>, String) {
         let mut s = Snapshot { parts, ..Default::default() };
         let record = vcown::ta_record_va(&s).and_then(|va| Some((va, self.read(mem, va, 16)?)));
         if let Some((va, b)) = record {
             let word = b.words.get(((va - b.va) / 4) as usize).copied().unwrap_or(0);
             // No command names the draw's stream. A command buffer of its own has it at the start of a buffer (25 of 25 grabs of four boots), so
             // the starts are looked at, and all of the streams only where none of them is it.
-            let eb: Vec<&Rec> = self.recs.iter().enumerate().filter(|(i, r)| r.va >> 32 == 0xeb && self.newest(r.va) == Some(*i)).map(|(_, r)| r).collect();
+            let eb: Vec<&Rec> = self.recs.range(0xeb_0000_0000..0xec_0000_0000).map(|(_, r)| r).collect();
             let starts = eb.iter().filter_map(|r| Self::buf(r, r.va, r.va + vcown::STREAM_BYTES.min(r.len), mem));
             let mut ours: Vec<u64> = starts.filter(|b| vcown::names_kick(b, word)).map(|b| b.va).collect();
             if ours.is_empty() {
@@ -178,27 +246,38 @@ impl IoctlLog {
             s.bufs = ours.iter().filter_map(|&va| self.read(mem, va, 4)).collect();
             s.bufs.push(b);
         }
-        let r = vcown::find_reading(&mut s, find, &mut |va, len| self.read(mem, va, len));
-        (s, r)
+        let mut vain = Vec::new();
+        let r = vcown::find_reading(&mut s, find, &mut |va, len, had| {
+            let b = self.read_more(mem, va, len, had);
+            if b.is_none() && had.is_none() && vain.len() < 4 {
+                vain.push(va);
+            }
+            b
+        });
+        let why = if r.is_ok() { String::new() } else { vain.iter().map(|&a| self.why(a)).collect::<Vec<_>>().join(", ") };
+        (s, r, why)
     }
 
     /// The GPU memory as vadump2's `dump` writes it (same records, same flags, same order: the 6.16 ones, then the pages).
     pub fn snapshot(&mut self, mem: &dyn PmrMem) -> Snapshot {
         let mut s = Snapshot::default();
         self.skipped = self.lost.clone();
-        for r in self.recs.iter().filter(|r| !r.pages).chain(self.recs.iter().filter(|r| r.pages)) {
+        let all = self.by_call();
+        let mut skipped = Vec::new();
+        for r in all.iter().filter(|r| !r.pages).chain(all.iter().filter(|r| r.pages)) {
             match Self::buf(r, r.va, r.end(), mem) {
                 Some(b) => s.bufs.push(b),
-                None if r.fl & 0x10 == 0 => self.skipped.push(format!("NOREAD va {:#x} len {:#x} flags {:#x}", r.va, r.len, r.fl)),
-                None => self.skipped.push(format!("NOMAP va {:#x}", r.va)),
+                None if r.fl & 0x10 == 0 => skipped.push(format!("NOREAD va {:#x} len {:#x} flags {:#x}", r.va, r.len, r.fl)),
+                None => skipped.push(format!("NOMAP va {:#x}", r.va)),
             }
         }
+        self.skipped.extend(skipped);
         s
     }
 
     /// The records kept: how many, how many of them the CPU can read, and the bytes of all.
     pub fn counts(&self) -> (usize, usize, u64) {
-        (self.recs.len(), self.recs.iter().filter(|r| r.fl & 0x10 != 0).count(), self.recs.iter().map(|r| r.len).sum())
+        (self.recs.len(), self.recs.values().filter(|r| r.fl & 0x10 != 0).count(), self.recs.values().map(|r| r.len).sum())
     }
 }
 
@@ -237,7 +316,7 @@ pub struct GrabCompiler {
 /// (ui7: 15 pipelines, each lost at its first try; the same pipelines were good in ui3 to ui5).
 pub fn may_pass(e: &str) -> bool {
     ["reach: state block not mapped", "reach: 0xed entry not mapped", "vendor: state block", "vendor: no USC program reached"].iter().any(|p| e.starts_with(p))
-        || e.starts_with("vendor: 0 streams name the kick's state block") || (e.contains(" words at 0x") && e.ends_with(" not mapped"))
+        || (e.starts_with("vendor: ") && e.contains(" streams name the kick's state block")) || (e.contains(" words at 0x") && e.ends_with(" not mapped"))
 }
 
 pub type Find = fn(&Snapshot) -> Result<VendorFound, String>;
@@ -459,7 +538,7 @@ pub fn grab(find: Find, name: &str, which: &dyn Fn(&reims_vgpu_vulkan::offload::
     let ms = |t: std::time::Duration| t.as_secs_f64() * 1e3;
     let (n, readable, bytes) = a.records;
     eprintln!("smelt-hybrid: vendorgrab: {name}: {}; held the kick {:.1} ms for {} KiB (of {n} records, {readable} readable, {} MiB), the draw took {:.1} ms, {} other kicks",
-        g.found.as_ref().map_or_else(|e| e.as_str(), |_| "usable"), ms(held), g.bytes >> 10, bytes >> 20, ms(took), a.others + a.more);
+        g.found.as_ref().map_or_else(|e| format!("{e} [{}]", g.why), |_| "usable".into()), ms(held), g.bytes >> 10, bytes >> 20, ms(took), a.others + a.more);
     if let Some(dir) = dump {
         let d = std::path::Path::new(&dir).join(format!("{}-{name}-0", DUMPED.fetch_add(1, Relaxed)));
         eprintln!("smelt-hybrid: grab-dump {d:?}: {:?}", g.snap.save_tri(&d));
@@ -490,6 +569,11 @@ mod tests {
     /// top-bit ones), as raw in/out bytes.
     fn replay(v: &Snapshot) -> IoctlLog {
         let mut log = IoctlLog::default();
+        replay_into(&mut log, v);
+        log
+    }
+
+    fn replay_into(log: &mut IoctlLog, v: &Snapshot) {
         let le = |xs: &[u64]| xs.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         for (i, b) in v.bufs.iter().enumerate() {
             let (pmr, len) = (i as u64, 4 * b.words.len() as u64);
@@ -504,7 +588,6 @@ mod tests {
                 log.on_call(6, 33, &p, &[]);
             }
         }
-        log
     }
 
     struct Replay(Snapshot);
@@ -629,7 +712,18 @@ mod tests {
         // Of a long one the pages asked for.
         log.on_call(6, 16, &le(&[0x100_0000, 0x10, 0x40_0000, 0, 5]), &[]);
         assert_eq!(log.read(&Numbered, 0x110_0ffc, 8).map(|b| (b.va, b.words.len())), Some((0x110_0000, 0x800)));
-        // A handle given out twice: pages mapped before keep the memory of theirs.
+        // Unmapped: gone, and what was there before does not come back.
+        log.on_call(6, 16, &le(&[0x1_0000, 0x10, 0x4000, 0, 6]), &le(&[88]));
+        assert_eq!(at(&log, 0x1_1000), Some((0x1_0000, 6, 0x4000)));
+        log.on_call(6, 17, &le(&[88]), &1u32.to_le_bytes());
+        assert!(at(&log, 0x1_1000).is_some(), "the driver's call failed");
+        log.on_call(6, 17, &le(&[88]), &[0; 4]);
+        assert_eq!((at(&log, 0x1_1000), log.why(0x1_1000)), (None, "0x11000 in no record".into()));
+        // Freed: its handle names nothing of ours any more.
+        log.on_call(6, 16, &le(&[0x1_0000, 0x10, 0x4000, 0, 7]), &le(&[89]));
+        log.on_call(6, 7, &le(&[7]), &[0; 4]);
+        assert_eq!(at(&log, 0x1_1000), None);
+        // A handle given out again without a free that was seen: the pages mapped by it before are not read through it.
         for (size, page) in [(0x2000, 0), (0x1000, 8)] {
             log.on_call(6, 8, &le(&[0x10, size]), &le(&[0, 77]));
             log.on_call(6, 31, &le(&[0x200_0000]), &[]);
@@ -638,8 +732,54 @@ mod tests {
             for x in [size as u32 / 4096, 0, page] { p.extend(x.to_le_bytes()) }
             log.on_call(6, 33, &p, &[]);
         }
-        assert_eq!(log.read(&Numbered, 0x200_0000, 4).map(|b| b.words.len()), Some(0x800));
+        assert_eq!(log.read(&Numbered, 0x200_0000, 4), None);
         assert_eq!(log.read(&Numbered, 0x200_8000, 4).map(|b| b.words.len()), Some(0x400));
+    }
+
+    /// Of a long record only pages are read; a program that runs on into the next page is read on, not taken as shorter.
+    #[test]
+    fn a_long_record_is_read_on() {
+        struct Count;
+        impl PmrMem for Count {
+            fn read(&self, _: u64, _: u64, _: u64, off: u64, len: u64) -> Option<Vec<u32>> {
+                Some((off / 4..(off + len) / 4).map(|x| x as u32).collect())
+            }
+        }
+        let mut log = IoctlLog::default();
+        log.on_call(6, 16, &le(&[0xda_0010_0000, 0x10, 0x40_0000, 0, 5]), &[]);
+        let mut s = Snapshot::default();
+        let asks = [(0xda_0010_1ff0u64, 32usize), (0xda_0010_0ff8, 8)];
+        let mut reads = 0;
+        let got = vcown::find_reading(&mut s, |s| Ok(asks.map(|(a, n)| vcown::w(s, a, n))), &mut |a, n, had| {
+            reads += 1;
+            log.read_more(&Count, a, n, had)
+        }).unwrap();
+        for ((a, n), w) in asks.iter().zip(got) {
+            let first = (a - 0xda_0010_0000) as u32 / 4;
+            assert_eq!(w, Some((first..first + *n as u32).collect::<Vec<_>>()), "{a:#x}");
+        }
+        // At the record's end there is no more, and it is not read again.
+        let end = 0xda_0050_0000 - 8;
+        assert_eq!(vcown::find_reading(&mut s, |s| Ok(vcown::w(s, end, 32)), &mut |a, n, had| log.read_more(&Count, a, n, had)).unwrap().map(|w| w.len()), Some(2));
+    }
+
+    /// The driver's own calls keep their speed however long the process runs.
+    #[test]
+    fn following_the_driver_is_cheap() {
+        for n in [10_000u64, 50_000] {
+            let mut log = IoctlLog::default();
+            for k in 1..n {
+                log.on_call(6, 16, &le(&[0x90_0000_0000 + k * 0x1000, 0x10, 0x1000, 0, k]), &le(&[1 << 40 | k]));
+            }
+            let start = std::time::Instant::now();
+            for k in 0..200 {
+                log.on_call(6, 8, &le(&[0x10, 0x1000]), &le(&[0, n + k]));
+                log.on_call(6, 16, &le(&[0x80_0000_0000 + k * 0x1000, 0x10, 0x1000, 0, n + k]), &le(&[n + k + 1]));
+                log.on_call(6, 17, &le(&[n + k + 1]), &[0; 4]);
+                log.on_call(6, 7, &le(&[n + k]), &[0; 4]);
+            }
+            println!("GRAB {n} records: {:.1} us for an allocation's four calls", start.elapsed().as_secs_f64() * 1e6 / 200.0);
+        }
     }
 
     /// A recorded grab as memory; buffers from [`OLD`] on are old mappings of no use.
@@ -661,7 +801,8 @@ mod tests {
     #[test]
     fn a_grab_reads_what_the_draw_reaches() {
         let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
-        let (mut n, mut same) = (0, 0);
+        let (mut n, mut same, mut pipelines, mut placed, mut extra) = (0, 0, 0, 0, 0);
+        let pm4 = crate::iosgpu::IosBase::load_pm4(&PathBuf::from(&sp).join("ios3pm/pm4")).ok();
         for boot in ["shadow101", "shadow102", "shadow103", "shadow104"] {
             let Ok(dirs) = std::fs::read_dir(PathBuf::from(&sp).join("hybrid/shadow1/kick").join(boot).join("smelt-grab")) else { continue };
             for d in dirs.flatten().map(|e| e.path()).filter(|d| d.join("tri_va.bin").exists()) {
@@ -671,25 +812,50 @@ mod tests {
                 for k in 0..4096 {
                     log.on_call(6, 16, &le(&[0x90_0000_0000 + k * 0x2_0000, 0x333, 0x2_0000, 0, OLD + k]), &[]);
                 }
-                let recent = replay(&v);
-                log.recs.extend(recent.recs);
+                replay_into(&mut log, &v);
                 let name = d.file_name().unwrap().to_string_lossy().into_owned();
                 for find in [vcown::find_programs as Find, vcown::find] {
                     let mem = Aged(&v, Default::default());
                     let start = std::time::Instant::now();
-                    let (s, got) = log.read_for(&mem, v.parts.clone(), find);
+                    let (s, got, _) = log.read_for(&mem, v.parts.clone(), find);
                     let took = start.elapsed();
                     let programs = find as usize == vcown::find_programs as Find as usize;
                     match (find(&v), got) {
                         (Ok(a), Ok(b)) => {
-                            let place = |f: &VendorFound| {
-                                let mut p = crate::manydraws::Programs::new(crate::uipass::ARENA);
-                                let c = p.add(f).map(|c| { let needs = crate::manydraws::needs(&c.pipeline); (c, needs) });
-                                (c, p.blocks)
+                            // As the UI path takes it: `Pipes::add` with metal2vulkan's description, the driver's constants and the samplers included.
+                            let pipe = |f: &VendorFound| {
+                                let mut programs = crate::manydraws::Programs::new(crate::uipass::ARENA);
+                                let c = programs.add(f)?;
+                                let mut push = crate::pushbind::grabs::describe(&c).ok_or("no description")?;
+                                if !name.contains("displayPresent") {
+                                    push.bindings = vec![crate::pushbind::Binding { binding: 0, slot: 1, stride: Some(48) }];
+                                }
+                                let p = crate::uipass::Pipes::default().add(f, push)?;
+                                Ok::<_, String>((format!("{p:?}"), programs.blocks))
                             };
-                            assert_eq!(place(&a), place(&b), "{name}");
-                            assert_eq!((a.colour0, a.samplers.len()), (b.colour0, b.samplers.len()), "{name}");
-                            assert!(a.samplers.iter().zip(&b.samplers).all(|(a, b)| a.words == b.words), "{name}");
+                            let (pa, pb) = (pipe(&a), pipe(&b));
+                            assert!(pa == pb, "{name}: {:?} {:?}", pa.as_ref().err(), pb.as_ref().err());
+                            pipelines += (programs && pa.is_ok()) as u32;
+                            if !programs {
+                                // The single-pass path (`GrabCompiler`) puts it into pm4's pass.
+                                if let Some(base) = &pm4 {
+                                    let put = |f| vcown::place(&base.snap, base.ispa_slots[0], base.places.bg_data, f).map(|p| (p.snap.parts, p.snap.bufs));
+                                    let (qa, qb) = (put(&a), put(&b));
+                                    // `find`'s look for a texture of vcomp's layout goes through all memory for any 16x16 image and takes that page along;
+                                    // nothing names it (`find_draw` drops the address). It is the only thing left out.
+                                    if let (Ok(qa), Ok(qb)) = (&qa, &qb) {
+                                        assert_eq!(qa.0, qb.0, "{name}");
+                                        let (more, rest): (Vec<_>, Vec<_>) = qa.1.iter().partition(|x| !qb.1.iter().any(|y| y.va == x.va));
+                                        assert!(more.len() <= 1 && more.iter().all(|x| x.va >> 32 == 0xf0 && x.words.len() == 0x400), "{name}: {:x?}", more.iter().map(|x| x.va).collect::<Vec<_>>());
+                                        let differ: Vec<_> = rest.iter().filter(|x| !qb.1.contains(x)).map(|x| (x.va, x.flags, x.words.len())).collect();
+                                        assert!(differ.is_empty() && rest.len() == qb.1.len(), "{name}: {differ:x?}, {} and {}", rest.len(), qb.1.len());
+                                        extra += more.len();
+                                    } else {
+                                        assert_eq!(qa.as_ref().err(), qb.as_ref().err(), "{name}");
+                                    }
+                                    placed += qa.is_ok() as u32;
+                                }
+                            }
                             assert_eq!((&a.draw, &a.links, &a.vdm, &a.pds_page, &a.pds_data, &a.vertex, &a.fragment), (&b.draw, &b.links, &b.vdm, &b.pds_page, &b.pds_data, &b.vertex, &b.fragment), "{name}");
                             if !programs {
                                 assert_eq!((a.tex_state_va, &a.zeros, a.shared, a.bg_src, a.ta_record, &a.ta_targets, a.state_block), (b.tex_state_va, &b.zeros, b.shared, b.bg_src, b.ta_record, &b.ta_targets, b.state_block), "{name}");
@@ -701,12 +867,13 @@ mod tests {
                         (a, b) => assert_eq!(a.map(drop), b.map(drop), "{name}"),
                     }
                     println!("GRAB {boot} {name} programs {programs}: read {} KiB of {} KiB, {} buffers, {:.1} ms here", mem.1.get() >> 10, whole >> 10, s.bufs.len(), took.as_secs_f64() * 1e3);
-                    assert!(mem.1.get() < 3 << 20, "{name}: read {} KiB", mem.1.get() >> 10);
+                    assert!(!programs || mem.1.get() < 3 << 20, "{name}: read {} KiB", mem.1.get() >> 10);
                     n += 1;
                 }
             }
         }
-        println!("GRAB {n} readings, {same} usable, each as from the whole memory");
+        println!("GRAB {n} readings, {same} usable, each as from the whole memory; {pipelines} pipelines, {placed} placed in pm4's pass ({extra} without a page nothing names)");
+        assert!(n == 0 || pipelines >= 20);
     }
 
     #[test]

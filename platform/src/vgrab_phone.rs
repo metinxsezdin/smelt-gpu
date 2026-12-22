@@ -56,6 +56,8 @@ struct State {
 pub struct Grabbed {
     pub snap: Snapshot,
     pub found: Result<VendorFound, String>,
+    /// With a refusal: why memory it asked for was not read.
+    pub why: String,
     /// How long the kick was held for the reading.
     pub took: std::time::Duration,
     pub bytes: u64,
@@ -180,9 +182,9 @@ fn on_kick(fd: c_int, mem: &dyn PmrMem, commands: &dyn Fn() -> Option<(Vec<u32>,
         let Some(l) = logs.get(&fd) else { return };
         a.taken = true;
         a.records = l.counts();
-        (l.clone(), a.find, a.whole, ta, d3)
+        (l.records(), a.find, a.whole, ta, d3)
     };
-    let (mut snap, found) = log.read_for(mem, HashMap::from([("TA", ta), ("3D", d3)]), find);
+    let (mut snap, found, why) = log.read_for(mem, HashMap::from([("TA", ta), ("3D", d3)]), find);
     let bytes = snap.bufs.iter().map(|b| 4 * b.words.len() as u64).sum();
     if whole {
         snap.bufs = { log }.snapshot(mem).bufs;
@@ -190,7 +192,7 @@ fn on_kick(fd: c_int, mem: &dyn PmrMem, commands: &dyn Fn() -> Option<(Vec<u32>,
     if let Ok(mut s) = STATE.lock()
         && let Some(a) = s.as_mut().and_then(|st| st.armed.as_mut())
     {
-        a.ours = Some(Grabbed { snap, found, took: start.elapsed(), bytes });
+        a.ours = Some(Grabbed { snap, found, why, took: start.elapsed(), bytes });
     }
 }
 
