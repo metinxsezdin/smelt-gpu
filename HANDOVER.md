@@ -433,7 +433,7 @@ So the time is waiting and memory work, or the CPU's clock staying low between f
 "read" is a GPU copy, a wait for it, and a CPU copy. In work: the image-to-buffer copy recorded in the frame's own command buffer, so the commit does not wait.
 The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we decoded; it needs a capture with an AHardwareBuffer. Plan for iOS's passes: `UI-PASSES-PLAN.md`.
 
-### No more waiting: `shadow122` (2026-12-22 05:51). 47-83 frames a second while swiping, was 23-44
+### No more waiting: `shadow122` (2026-12-22 05:51). 39-83 frames a second while swiping, was 23-44
 
 - **The commit waits for nobody.** The display pass's own command buffer copies the frame it samples into a linear Shared buffer (iDroid patch
   `offload-the-frame-Smelt-samples-comes-with-the-command-b.patch`, `offload::Late`); `guest_tex::fill_late` copies it into the ring after Vulkan's fence.
