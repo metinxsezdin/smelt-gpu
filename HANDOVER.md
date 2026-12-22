@@ -329,10 +329,27 @@ them a test helper stalled three times on 2026-12-17. Keep debugging, new code a
 - Two older tests fail (they did not compile before): `snapshot_budget_keeps_the_newest`, `only_the_armed_threads_kicks_are_snapshot`.
   Not looked into.
 
-Next: run the pattern build. `unwritten` = all: the end-of-tile store does not run; look at the pass (EOT
-descriptor word 0x1d784 is written as 0, "none"). `zero` = all: the pass stores but the draw covers it with 0; look at the texture and shader
-inputs. Unproven leads from a code read: c0 is fmt70 (RGBA8) while the kick's target is built as BGRA8 (`for_pm4`); a c0-alone CLEAR goes through
-`passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
+### Root cause of every empty shadow kick (`shadow98`-`shadow104`)
+
+**Every shadow kick up to `shadow100` placed the wrong draw.** `vcown::find` read the VDM stream at the fixed 0xeb00002000. In a live process that
+is iOS's first pass (780x1740, two or more draws), not our 16x16, 3-vertex scratch draw. Proven with the raw grab of `shadow101`; the target
+filled with 0x5a showed the GPU wrote no pixel at all (`shadow98`, `shadow100`). Now found through the kick itself: TA +0x18 -> state record -> w0 << 3 =
+state block + 0x90 -> the stream that names that block. Result: 8 of 8 grabs usable in `shadow103` (before: about half refused, the rest wrong).
+
+Learned from the live grabs (`$PVRSP/hybrid/shadow1/kick/shadow101..104/smelt-grab`, offline tests `the_live_grab_gives_the_scratch_draw`,
+`live_grabs_found_and_placed`):
+- 0xed word 0 bit 31 = bit 7 of the fragment PDS code address (word 1 is address >> 8).
+- State block +0x90 word 0 from bit 14 up counts the process's render targets: the pass's, so the base's words are written there.
+- y-flipped viewports: scale y negative at +0x2c, the second VDM rectangle ends at 2 H. iOS's tile word 0x600036 equals ours.
+- Image entry of a pushed handle {index, ....0d24}: 0xf040210000 + 0x20 * index. The sampler index follows.
+
+**State:** no kick has run with the right draw yet. `shadow103`/`104` stopped before the submit: first the texture slot was unknown, then the bridge had
+used up its 8 texture copies (now 64). The library with that fix is in `shadow1/`.
+
+Next: one run with `SMELT_HYBRID_KICK=1 SMELT_KICK_DUMP=smelt-kick SMELT_GRAB_DUMP=smelt-grab SMELT_HYBRID_TIMEOUT_MS=2000`; read `unwritten` / `zero` /
+`first_other` and `shadow-compare bad=`. Then: the target is built as BGRA8 while c0 is fmt70 (RGBA8), so red and blue may be swapped; the pushed uniforms are
+still the scratch draw's zeros; draws with two image handles (`fixed_frag`, glass) are refused; multi-draw passes too. Unproven leads: a c0-alone CLEAR goes
+through `passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
 
 ### Direction (the user, 2026-12-22)
 

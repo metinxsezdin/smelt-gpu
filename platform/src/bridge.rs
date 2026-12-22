@@ -171,11 +171,14 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
             usage: t.usage,
             ..TextureDesc::default()
         };
+        // Passes whose sampled texture is copied (5.4 MB each): enough to outlast the vendor grab of displayPresent, which
+        // takes 8 or more passes (shadow104 ran out at 8 and never had a texture to bind).
+        const MAX_TEXTURE_READS: usize = 64;
         static READ_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let bytes = if present_tex_id == Some(*id)
             && t.width > 0
             && t.height > 0
-            && READ_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+            && READ_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MAX_TEXTURE_READS
         {
             let bpp = crate::caps::bpp(t.pixel_format).unwrap_or(4) as usize;
             let b = t.bytes(t.width as usize * bpp);
