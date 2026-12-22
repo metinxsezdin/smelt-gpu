@@ -384,9 +384,12 @@ enum Compile {
 
 /// The class of a compile whose tries all failed for a reason that passes (`vendorgrab::may_pass`).
 const BUSY: &str = "ui-grab";
-/// How long such a pipeline rests, and how many rounds it gets.
+/// How long such a pipeline rests, and how many rounds it gets. One: in ui4, ui7 and ui8 grabs stopped working for good at some point (23 of 23, then
+/// 1 of 70), and each try cost iOS about 0.7 s, so ui8's six rounds took it from 45 to 14 frames a second.
 const GRAB_AGAIN: Duration = Duration::from_secs(3);
-const GRAB_ROUNDS: u32 = 6;
+const GRAB_ROUNDS: u32 = 1;
+/// This many pipelines lost in a row: no more grabs in this process.
+const GRAB_LOST: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turn {
@@ -679,6 +682,8 @@ struct Worker {
     grab: Grab,
     /// The vendor driver's memory now ([`crate::vgrab_phone::read_words`]).
     words: Words,
+    /// Pipelines in a row whose every grab was lost.
+    lost: u32,
     bad_dumps: u32,
     good_dumps: u32,
 }
@@ -824,6 +829,9 @@ impl Worker {
 
     fn compile(&mut self, p: &Arc<RecPipeline>) -> Result<usize, No> {
         let name = format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
+        if self.lost >= GRAB_LOST {
+            return no(BUSY, format!("{name}: no more grabs in this process, the last {GRAB_LOST} were lost"));
+        }
         let mut last = String::new();
         for t in 0..crate::vendorgrab::MAX_RETRIES {
             if t > 0 {
@@ -838,6 +846,7 @@ impl Worker {
                         continue;
                     }
                     say!("compiled {name} {:?} (try {}), colour 0 at tile word {:?}", p.colors, t + 1, made.colour0);
+                    self.lost = 0;
                     self.made.push(made);
                     return Ok(self.made.len() - 1);
                 }
@@ -845,6 +854,7 @@ impl Worker {
                 Err(e) => return no("ui-compile", format!("{name}: {e}")),
             }
         }
+        self.lost += 1;
         no(BUSY, format!("{name}: {last}"))
     }
 
@@ -1079,7 +1089,7 @@ pub fn install() {
     });
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, bad_dumps: 0, good_dumps: 0 };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, lost: 0, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -1183,7 +1193,7 @@ pub(crate) mod tests {
         let (to, from) = std::sync::mpsc::channel();
         let ui = Arc::new(Ui::new(settings, sampled, to));
         let w = Worker { ui: ui.clone(), base, kicker, reload: None, pipes: Pipes::default(), made: vec![], grab: Box::new(move |_| Ok(found.clone())),
-            words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()), bad_dumps: 0, good_dumps: 0 };
+            words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()), lost: 0, bad_dumps: 0, good_dumps: 0 };
         std::thread::spawn(move || w.run(from));
         (UiExec(ui.clone()), ui)
     }
@@ -1309,7 +1319,7 @@ pub(crate) mod tests {
         }
         assert!(!crate::vendorgrab::may_pass("push-other-program: Fragment program loads Some((38, d))"));
         let (to, from) = std::sync::mpsc::channel();
-        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0 }, sampled, to);
+        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false }, sampled, to);
         let mut s = ui.state();
         let plan = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
         let busy = No(BUSY.into(), "lost".into());
