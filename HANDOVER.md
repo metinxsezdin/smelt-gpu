@@ -1,8 +1,8 @@
-# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `5b844e1`)
+# Handover: Smelt, a direct Metal GPU driver for the Pixel 10 Pro (state: 2026-12-22, `main` at `66a6281`)
 
 Read this first. It assumes no knowledge of earlier conversations.
 
-## 1a. Latest State (2026-12-22 — `main` at `5b844e1`)
+## 1a. Latest State (2026-12-22 — `main` at `66a6281`)
 
 **Phone & ADB:**
 - Pixel 10 Pro on **Wi-Fi ADB `172.19.5.82:5555`** (or USB `56111FDCH00BS1`; `shadow1/{install,collect,rollback}.sh` accept `ANDROID_SERIAL`).
@@ -44,6 +44,7 @@ Read this first. It assumes no knowledge of earlier conversations.
   4. `0xed00000d18(1w:0xed entry word 2)`
   5. `0x8001d85118(1w:draw ISPA (bit 25 blend))`
   - Next: bisect `assemble_on` blocks vs `vcown::place_many` via `SMELT_KICK_SKIP_BLOCKS=1`.
+- **`shadow88` (`66a6281`, `SMELT_KICK_SKIP_BLOCKS=1`):** Even with all 5 `assemble_on` blocks skipped, `displayPresent` returned `nonzero_bytes=0` (`ta_us=1795 d3_us=1961`). This **proves `vcown::place_many` is the sole remaining layer** separating `shadow86` (`2304 bytes`, `0xff400000`) from `displayPresent`! Also noted `passes.rs:648` `pass_spm` hardcodes `0x80_0036_f000 + 0x52e000 = 0x80_0089_d000` (overlaps `RELOCATED_TARGET_VA = 0x80_0080_0000`) — fix that when re-enabling `assemble_on`.
 
 **Progress `shadow66`–`shadow71` (`0cdc316`):**
 - **`shadow66` (`a8c77be`):** Moved `RELOCATED_TARGET_VA` from `0x80_0200_0000` (bit 25 = 1) to `0x80_0080_0000` (bit 25 = 0, proven `usc_addr_words` range); kept `base_hi >= 0x80_0300_0000`. Also cleaned `guest_tex.rs` `unused_unsafe` and added `stb` VA to `vcown.rs` error. Clean run (`ta_us=1980 d3_us=3731`), still `nonzero_bytes=0`.
