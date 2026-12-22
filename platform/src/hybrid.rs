@@ -1244,12 +1244,20 @@ mod tests {
         assert!(s.starts_with("unseen 1, bridge ") && s.ends_with(", x 1/0"), "{s}");
     }
 
+    /// A 2D render target (`RecTexture` has a private reader field, so no struct literal here).
+    fn rec_texture(format: u64, width: u64, height: u64, samples: u64) -> reims_vgpu_vulkan::offload::RecTexture {
+        let mut t = reims_vgpu_vulkan::offload::RecTexture::default();
+        (t.texture_type, t.pixel_format, t.width, t.height) = (2, format, width, height);
+        (t.depth, t.mipmap_level_count, t.sample_count, t.array_length, t.usage) = (1, 1, samples, 1, 4);
+        t
+    }
+
     /// A pass the shadow runs saw: c0 BGRA8, 23 indexed draws of one pipeline over a 4 MB vertex buffer.
     fn heavy(blend: [u64; 7], samples: u64) -> reims_vgpu_vulkan::offload::PassRecord {
-        use reims_vgpu_vulkan::offload::{PassRecord, RecAttachment, RecBuffer, RecCmd, RecFn, RecPipeline, RecTexture};
+        use reims_vgpu_vulkan::offload::{PassRecord, RecAttachment, RecBuffer, RecCmd, RecFn, RecPipeline};
         let mut rec = PassRecord::default();
         rec.colors.push(RecAttachment { index: 0, texture: 1, load: 2, store: 1, clear: [0; 4] });
-        let tex = RecTexture { texture_type: 2, pixel_format: 80, width: 1080, height: 2400, depth: 1, mipmap_level_count: 1, sample_count: samples, array_length: 1, usage: 4 };
+        let tex = rec_texture(80, 1080, 2400, samples);
         rec.textures.insert(1, tex);
         let f = |n: &str| Arc::new(RecFn { library_hash: Some([7; 32]), name: n.into(), constants: vec![] });
         rec.pipelines.insert(9, Arc::new(RecPipeline {
@@ -1337,7 +1345,7 @@ mod tests {
         let pass = |fmt: u64| {
             let mut rec = reims_vgpu_vulkan::offload::PassRecord::default();
             rec.colors.push(RecAttachment { index: 0, texture: 5, load: 2, store: 1, clear: [0; 4] });
-            rec.textures.insert(5, RecTexture { texture_type: 2, pixel_format: fmt, width: 64, height: 32, depth: 1, mipmap_level_count: 1, sample_count: 1, array_length: 1, usage: 4 });
+            rec.textures.insert(5, rec_texture(fmt, 64, 32, 1));
             PassView { record: Some(Arc::new(rec)), seq: 1, width: 64, height: 32, format: fmt, bytes_per_pixel: 4 }
         };
         assert!(drawn_target(Box::new(|_, _| None))(&pass(70)).is_none());

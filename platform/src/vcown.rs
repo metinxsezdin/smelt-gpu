@@ -68,13 +68,20 @@ const PDS_PAGE: u64 = 0xda_0002_0000;
 const SHARED_TO: u64 = 0x100;
 /// The base's partial-render SPM (vcown README: ptrcheck --spm-alloc 0x80003b8000:0x4000; ios_pass spm of pm4).
 pub const PM4_SPM: (u64, u64) = (0x80_003b_8000, 0x4000);
-/// pm4's fixed BG (clear) and EOT (store) ranges in PDS and USC; vendor draw writes must never overwrite them.
-const PM4_PROTECTED: [(u64, u64); 2] = [
-    (0xda_0001_d680, 0xda_0001_d880), // PDS: P_BG_DESC, P_BG_CODE, P_EOT_DESC, P_EOT_CODE
-    (0xe0_0024_9280, 0xe0_0024_9380), // USC: U_BG, U_PRBG
-];
-fn in_pm4_protected(a: u64) -> bool {
-    PM4_PROTECTED.iter().any(|&(lo, hi)| lo <= a && a < hi)
+/// The base pass's own PDS and USC programs, which must stay as they are: PDS BG/EOT descriptors and code (3D
+/// +0x1c8..+0x1e4; no pm4 command names the PDS words after them); USC U_BG, U_PRBG, `dout_u_prog`
+/// 0x249380 (named by the pass data word 0xda000200a0) and U_SPM 0x249400 (`assemble_on` writes its 16 words after
+/// `place`). A vendor draw block that overlaps them is moved ([`relocate`]).
+const PASS_KEEP: [(u64, u64); 2] = [(0xda_0001_d680, 0xda_0001_d880), (0xe0_0024_9280, 0xe0_0024_9440)];
+/// The base pass's PDS data (3D +0x54 0x20070, BG 0x20080, EOT 0x20090, USC word 0x200a0): never written over by draw data.
+const PASS_DATA: (u64, u64) = (0xda_0002_0070, 0xda_0002_00b0);
+/// Where moved blocks go: the first slot in these windows that is zero in the base and reached by no draw range.
+const FREE_PDS: (u64, u64) = (0xda_0001_dd00, 0xda_0001_e000);
+const FREE_USC: (u64, u64) = (0xe0_0024_9680, 0xe0_0024_a000);
+/// Alignment of the vendor's PDS and USC program slots (every program in the dumps; a 0xed word 1 target needs 0x100).
+const SLOT: u64 = 0x80;
+fn hits(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
 }
 /// Image-state arrays above this are cut (rawtex takes <= 0x100000; gfxreach reaches +0..+0x28 of each).
 const IMG_CUT: usize = 0x20000;
@@ -108,6 +115,16 @@ const VCOMP_TEX_STATE: u64 = 0xf0_4001_1000;
 /// vcomp USC words outside the draw ranges that differ between layouts (an absolute VA in code; not placed).
 pub const VCOMP_USC_LAYOUT_WORDS: (u64, u64) = (0xe0_0024_9488, 0xe0_0024_9490);
 
+/// A word that names a program block: `(block address >> shift)` in the bits `mask` of the word at `ptr`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub start: u64,
+    pub end: u64,
+    pub ptr: u64,
+    pub shift: u32,
+    pub mask: u32,
+}
+
 /// A reached range and who reached it (gfxreach's `why`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Range {
@@ -120,6 +137,7 @@ struct Reach<'a> {
     s: &'a Snapshot,
     hits: Vec<Range>,
     seen: HashSet<(u8, u64, u64)>,
+    links: Vec<Link>,
 }
 
 fn buf_at(s: &Snapshot, a: u64) -> Option<&Buf> {
@@ -146,10 +164,18 @@ impl<'a> Reach<'a> {
             self.hits.push(Range { start: a, end: a + n, why });
         }
     }
-    fn usc(&mut self, a: u64, why: &str) {
-        if !self.seen.insert((0, a, 0)) {
-            return;
+    fn link(&mut self, start: u64, bytes: u64, ptr: u64, shift: u32, mask: u32) {
+        self.links.push(Link { start, end: start + bytes, ptr, shift, mask });
+    }
+    /// `ptr`: the word that holds the program's address >> 2.
+    fn usc(&mut self, a: u64, ptr: u64, why: &str) {
+        let n = self.usc_len(a);
+        self.link(a, n, ptr, 2, !0);
+        if self.seen.insert((0, a, 0)) {
+            self.mark(a, n, format!("{why} -> USC to end word"));
         }
+    }
+    fn usc_len(&self, a: u64) -> u64 {
         let ws = w(self.s, a, 512).unwrap_or_default();
         let mut n = 0;
         for (i, &x) in ws.iter().enumerate() {
@@ -158,13 +184,16 @@ impl<'a> Reach<'a> {
                 break;
             }
         }
-        self.mark(a, n, format!("{why} -> USC to end word"));
+        n
     }
-    fn usc_desc(&mut self, a: u64, why: &str) {
+    /// `ptr`: the word that holds the descriptor's address >> 4.
+    fn usc_desc(&mut self, a: u64, ptr: u64, why: &str) {
         let Some(ws) = w(self.s, a, 2) else { return };
         self.mark(a, 8, format!("{why} (USC descriptor)"));
-        self.usc(USC + ((ws[0] as u64) << 2), why);
-        if w(self.s, a + 0x20, 1).and_then(|v| v.first().copied()) == Some(0xf400_1002) {
+        self.usc(USC + ((ws[0] as u64) << 2), a, why);
+        let dout = w(self.s, a + 0x20, 1).and_then(|v| v.first().copied()) == Some(0xf400_1002);
+        self.link(a, if dout { 0x24 } else { 8 }, ptr, 4, !0);
+        if dout {
             self.mark(a + 0x20, 4, format!("{why} (dout.U at descriptor + 0x20)"));
         }
     }
@@ -226,7 +255,7 @@ impl<'a> Reach<'a> {
                     self.mark(v & MASK40, n, format!("{why} DOUT D"));
                     self.data_ptrs(v & MASK40, n, &format!("{why} DMA data"));
                 }
-                2 => self.usc(USC + ((v & 0xffff_ffff) << 2), &format!("{why} DOUT U")),
+                2 => self.usc(USC + ((v & 0xffff_ffff) << 2), data + 4 * i0.max(0) as u64, &format!("{why} DOUT U")),
                 1 => self.ptr(v, &format!("{why} DOUT W value")),
                 _ => {}
             }
@@ -237,7 +266,7 @@ impl<'a> Reach<'a> {
         self.mark(data, 4 * need.max(ndata).max(1) as u64, format!("{why} PDS data"));
         Ok(())
     }
-    fn douti_block(&mut self, e: &[u32], why: &str) {
+    fn douti_block(&mut self, e: &[u32], ptr: u64, why: &str) {
         let a = PDS + e[3] as u64;
         let mut nd = (((e[2] >> 22) & 0x1f) * 4) as u64;
         if nd == 0 {
@@ -257,6 +286,7 @@ impl<'a> Reach<'a> {
         }
         let n = self.code(a + 4 * nd).len() as u64;
         self.mark(a + 4 * nd, 4 * n.max(1), format!("{why} code"));
+        self.link(a, 4 * (nd + n.max(1)), ptr, 0, !0);
     }
     fn ptr(&mut self, v: u64, why: &str) {
         let a = v & MASK40;
@@ -300,7 +330,11 @@ impl<'a> Reach<'a> {
         };
         self.mark(STREAM, 4 * 34, "VDM stream".into());
         let sz = |x: u32| 4 * ((x >> 1) & 0x3f) as i64;
-        self.pds_prog(PDS + ((st[2] as u64) << 4), PDS + st[4] as u64, "VDM w0-6 shared", 0, sz(st[3]))?;
+        let len = |r: &Self, a: u64| 4 * r.code(a).len() as u64;
+        let (sh, vx) = (PDS + ((st[2] as u64) << 4), PDS + (st[22] & 0xff_ffff) as u64 * 16);
+        self.link(sh, len(self, sh), STREAM + 4 * 2, 4, !0);
+        self.link(vx, len(self, vx), STREAM + 4 * 22, 4, 0xff_ffff);
+        self.pds_prog(sh, PDS + st[4] as u64, "VDM w0-6 shared", 0, sz(st[3]))?;
         let stb = GEN + ((st[18] as u64) << 2);
         self.mark(stb, 0x60, "VDM w17-19 state block".into());
         let sb = w(self.s, stb, 6).filter(|v| v.len() == 6).ok_or_else(|| format!("reach: state block not mapped (stb={stb:#x})"))?;
@@ -308,13 +342,15 @@ impl<'a> Reach<'a> {
         let e = w(self.s, ind, 4).filter(|v| v.len() == 4).ok_or("reach: 0xed entry not mapped")?;
         self.mark(ind, 16, "state block +0x14 -> PDS indirect entry".into());
         if e[1] != 0 || sb[4] != 0 {
+            let fr = PDS + ((e[1] as u64) << 8);
+            self.link(fr, len(self, fr), ind + 4, 8, !0);
             self.pds_prog(PDS + ((e[1] as u64) << 8), PDS + sb[4] as u64, "fragment (state +0x10 data, 0xed entry code)", 0, 0)?;
         }
         if e[3] != 0 {
-            self.douti_block(&e, "0xed entry word 3 (DOUTI block)");
+            self.douti_block(&e, ind + 12, "0xed entry word 3 (DOUTI block)");
         }
-        self.usc_desc(PDS + ((e[0] as u64) << 4), "0xed entry word 0 (per-pixel)");
-        self.pds_prog(PDS + (st[22] & 0xff_ffff) as u64 * 16, PDS + st[24] as u64, "VDM w20-26 vertex", 4, sz(st[23]) - 4)?;
+        self.usc_desc(PDS + ((e[0] as u64) << 4), ind, "0xed entry word 0 (per-pixel)");
+        self.pds_prog(vx, PDS + st[24] as u64, "VDM w20-26 vertex", 4, sz(st[23]) - 4)?;
         self.mark(GEN + ((st[28] as u64) << 3), 16, "VDM w27-28 record (>> 3)".into());
         self.mark(GEN + ((st[30] as u64) << 2), 16, "VDM w29-30 draw {count, instances}".into());
         self.mark(GEN + ((st[32] as u64) << 2), 0x30, "VDM w32-33 term block".into());
@@ -324,12 +360,17 @@ impl<'a> Reach<'a> {
 
 /// Every range the draw (VDM stream at 0xeb00002000) reaches in `s`, sorted, duplicates removed.
 pub fn draw_ranges(s: &Snapshot) -> Result<Vec<Range>, String> {
-    let mut r = Reach { s, hits: Vec::new(), seen: HashSet::new() };
+    reach(s).map(|r| r.0)
+}
+
+/// [`draw_ranges`] and the words that name the draw's program blocks.
+fn reach(s: &Snapshot) -> Result<(Vec<Range>, Vec<Link>), String> {
+    let mut r = Reach { s, hits: Vec::new(), seen: HashSet::new(), links: Vec::new() };
     r.stream()?;
-    let mut h = r.hits;
+    let (mut h, links) = (r.hits, r.links);
     h.sort_by(|a, b| (a.start, a.end).cmp(&(b.start, b.end)));
     h.dedup_by(|a, b| a.start == b.start && a.end == b.end);
-    Ok(h)
+    Ok((h, links))
 }
 
 /// What the vendor job gives our submit: found in its GPU memory, nothing guessed.
@@ -337,6 +378,11 @@ pub fn draw_ranges(s: &Snapshot) -> Result<Vec<Range>, String> {
 pub struct VendorFound {
     /// Draw ranges in the heaps (PDS data page excluded) with the vendor's words.
     pub draw: Vec<(Range, Vec<u32>)>,
+    /// The words that name the draw's program blocks (for [`relocate`]).
+    pub links: Vec<Link>,
+    /// The draw's PDS data when its shared data lies outside the first 0x200 bytes of the PDS data page (live iOS:
+    /// vertex 0xda00022000, shared 0xda00022050), placed at its own VAs; empty in the vcomp layout (`pds_page`).
+    pub pds_data: Vec<(Range, Vec<u32>)>,
     /// The vendor's PDS data page: vertex/fragment data `[0, shared)`, shared data `[shared, shared + 4 * len)`.
     pub pds_page: Vec<u32>,
     pub shared: (u64, usize),
@@ -366,7 +412,7 @@ fn rd(s: &Snapshot, a: u64, n: usize) -> Result<Vec<u32>, String> {
 
 /// The vendor side: the draw of the vendor job in `v` (its GPU memory after the job ran).
 pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
-    let ranges = draw_ranges(v)?;
+    let (ranges, links) = reach(v)?;
     // Fixed-VA buffers: vcomp's set, plus a USC chain. From 0xe00024a000 the USC allocations are contiguous and end
     // in the 0x11000 tail buffer: tail at +0 (vcomp, vcomp2, luma, pblit), +0x1000 (edr), +0x2000 (afford), +0x3000
     // (blurds), +0xb000 (vblur), and glass's 0x9000/0x1000/0x9000/0x1000 chain with the tail at +0x14000 (twelve
@@ -416,6 +462,12 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
         .or_else(|| ranges.iter().find(|r| r.why == "VDM w0-6 shared PDS data"))
         .ok_or_else(|| format!("vendor: shared PDS data not reached (shared_at={shared_at:#x}, vdm4={:#x})", vdm[4]))?;
     let pds_page = rd(v, PDS_PAGE, 0x200 / 4)?;
+    let mut pds_data = Vec::new();
+    if shared_at.checked_sub(PDS_PAGE).ok_or_else(|| format!("vendor: shared PDS data {shared_at:#x} below the PDS data page"))? >= 0x200 {
+        for r in ranges.iter().filter(|r| (PDS_PAGE..PDS_PAGE + 0x20000).contains(&r.start)) {
+            pds_data.push((r.clone(), rd(v, r.start, ((r.end - r.start) / 4) as usize)?));
+        }
+    }
     let pick = |pre: &str| -> Result<(u64, Vec<u32>), String> {
         let r = ranges.iter().find(|r| r.why.starts_with(pre) && r.why.ends_with("-> USC to end word"))
             .ok_or_else(|| {
@@ -518,6 +570,8 @@ pub fn find(v: &Snapshot) -> Result<VendorFound, String> {
     }
     Ok(VendorFound {
         draw,
+        links,
+        pds_data,
         shared: (shared_at - PDS_PAGE, ((shared.end - shared.start) / 4) as usize),
         pds_page,
         vdm,
@@ -573,12 +627,96 @@ fn part(s: &Snapshot, p: &str, off: usize) -> Result<u32, String> {
     s.parts.get(p).and_then(|v| v.get(off / 4)).copied().ok_or_else(|| format!("base: no {p} +{off:#x}"))
 }
 
+/// `f` with every program block that overlaps the base pass's programs ([`PASS_KEEP`]) moved to a free slot and the
+/// words that name it repointed. Moving is safe for these blocks: the dumps hold identical USC programs at up to four
+/// VAs (0xe000249400/480/500/580), PDS code takes its data through the VDM / 0xed data offsets, and every pointer to a
+/// moved block is in `links` (a range nobody names is refused).
+/// Unchanged when nothing overlaps. Returns the moves (from, to, bytes).
+fn relocate(base: &Snapshot, f: &VendorFound) -> Result<(VendorFound, Vec<(u64, u64, u64)>), String> {
+    let mut f = f.clone();
+    let mut moves: Vec<(u64, u64, u64)> = Vec::new();
+    // One block per start; ranges of the draw that share words with it must lie inside it.
+    let mut blocks: Vec<(u64, u64)> = Vec::new();
+    for l in &f.links {
+        if l.end > l.start && !blocks.contains(&(l.start, l.end)) {
+            blocks.push((l.start, l.end));
+        }
+    }
+    let mut taken: Vec<(u64, u64)> = f.draw.iter().map(|(r, _)| (r.start, r.end)).collect();
+    for &(a, e) in blocks.iter().filter(|&&b| PASS_KEEP.iter().any(|&k| hits(k, b))) {
+        if let Some((r, _)) = f.draw.iter().find(|(r, _)| hits((r.start, r.end), (a, e)) && (r.start < a || r.end > e)) {
+            return Err(format!("place: draw range {:#x}..{:#x} ({}) is only partly in the block {a:#x}..{e:#x} to move", r.start, r.end, r.why));
+        }
+        let shift = f.links.iter().filter(|l| l.start == a).map(|l| l.shift).max().unwrap_or(0);
+        let align = SLOT.max(1 << shift);
+        let win = if a >> 32 == USC >> 32 { FREE_USC } else { FREE_PDS };
+        // Whole slots; a USC program also keeps the slot after it free (instruction fetch past the end word).
+        let span = (e - a).next_multiple_of(SLOT) + if a >> 32 == USC >> 32 { SLOT } else { 0 };
+        let to = (win.0.next_multiple_of(align)..win.1).step_by(align as usize)
+            .find(|&t| t + span <= win.1 && !taken.iter().any(|&x| hits(x, (t, t + span)))
+                && rd(base, t, (span / 4) as usize).is_ok_and(|w| w.iter().all(|&x| x == 0)))
+            .ok_or_else(|| format!("place: no free slot of {span:#x} bytes for the draw block {a:#x}..{e:#x}"))?;
+        taken.push((to, to + span));
+        moves.push((a, to, e - a));
+    }
+    let moved = |a: u64| moves.iter().find(|m| m.0 <= a && a < m.0 + m.2).map_or(a, |m| a - m.0 + m.1);
+    for (r, _) in f.draw.iter_mut() {
+        let to = moved(r.start);
+        if to != r.start {
+            *r = Range { start: to, end: r.end - r.start + to, why: std::mem::take(&mut r.why) };
+        } else if PASS_KEEP.iter().any(|&k| hits(k, (r.start, r.end))) {
+            return Err(format!("place: draw range {:#x}..{:#x} ({}) overlaps the pass's programs and no known word names it", r.start, r.end, r.why));
+        }
+    }
+    let links = f.links.clone();
+    for l in &links {
+        let Some(m) = moves.iter().find(|m| m.0 == l.start) else { continue };
+        let ptr = moved(l.ptr);
+        let base_of = if l.start >> 32 == USC >> 32 { USC } else { PDS };
+        let new = ((m.1 - base_of) >> l.shift) as u32;
+        let old = ((m.0 - base_of) >> l.shift) as u32;
+        // The pointer word may be held more than once (overlapping ranges, the stream copy): all copies follow.
+        let mut n = 0;
+        let mut fix = |va: u64, ws: &mut [u32]| -> Result<(), String> {
+            if ptr < va || ptr >= va + 4 * ws.len() as u64 {
+                return Ok(());
+            }
+            let x = &mut ws[((ptr - va) / 4) as usize];
+            if *x & l.mask != old {
+                return Err(format!("place: the word at {ptr:#x} ({x:#x}) does not name {:#x}", m.0));
+            }
+            *x = *x & !l.mask | new;
+            n += 1;
+            Ok(())
+        };
+        for (r, ws) in f.draw.iter_mut().chain(f.pds_data.iter_mut()) {
+            fix(r.start & !3, ws)?;
+        }
+        fix(STREAM, &mut f.vdm)?;
+        if f.shared.0 < 0x200 {
+            fix(PDS_PAGE, &mut f.pds_page)?;
+        }
+        if n == 0 {
+            return Err(format!("place: the word at {ptr:#x} that names the moved block {:#x} is not placed", m.0));
+        }
+    }
+    for p in [&mut f.vertex.0, &mut f.fragment.0] {
+        *p = moved(*p);
+    }
+    Ok((f, moves))
+}
+
 /// The GPU side: `base` (pm4: commands + pass words) with the vendor draw `f` placed at its own VAs.
 /// `base_ispa` is the base's draw-state ISPA slot (checked = base state block + 8, the rule seen in both dumps);
 /// `bg_data` the base's background PDS data (`IosPlaces::bg_data`: two DOUT D pairs, then the USC word at +0x20).
 pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> Result<Placed, String> {
     let mut s = base.clone();
     let mut log = Vec::new();
+    let (f, moves) = relocate(base, f)?;
+    let f = &f;
+    for (a, to, n) in moves {
+        log.push(format!("{a:x}..{:x} moved to {to:x} (the pass's programs are there)", a + n));
+    }
     let base_stb = GEN + ((rd(base, STREAM + 4 * 18, 1)?[0] as u64) << 2);
     if base_stb + 8 != base_ispa || rd(base, base_stb + 8, 1)?[0] != rd_found(f, f.state_block + 8)? {
         return Err(format!("place: ISPA slot {base_ispa:#x} is not the base state block {base_stb:#x} + 8 with the vendor's word"));
@@ -613,24 +751,22 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
     s.bufs.sort_by_key(|b| b.va);
     {
         let mut p = Put { s: &mut s, log: &mut log };
-        // 1. draw ranges (never overwrite pm4's fixed BG/EOT PDS or USC ranges).
+        // 1. draw ranges (moved off the pass's programs above).
         for (r, words) in &f.draw {
-            let base_a = r.start & !3;
-            let end_a = base_a + 4 * words.len() as u64;
-            if PM4_PROTECTED.iter().any(|&(lo, hi)| base_a < hi && lo < end_a) {
-                p.log.push(format!("{base_a:x}..{end_a:x} skipped pm4 BG/EOT overlap ({})", r.why));
-            }
             for (k, &x) in words.iter().enumerate() {
-                let addr = base_a + 4 * k as u64;
-                if in_pm4_protected(addr) {
-                    continue;
-                }
-                p.put(addr, x, &format!("vendor draw: {}", r.why))?;
+                p.put((r.start & !3) + 4 * k as u64, x, &format!("vendor draw: {}", r.why))?;
             }
         }
         // 2. PDS data page: vertex/fragment data below the shared data, shared data moved to SHARED_TO.
-        // When `sh >= 0x200` (live iOS), shared PDS data is already outside the base pass data window
-        // (`PDS_PAGE..PDS_PAGE+0x200`), so no move or VDM w4 rewrite is needed.
+        // When `sh >= 0x200` (live iOS), the draw's PDS data goes to its own VAs: no move, no VDM w4 rewrite.
+        for (r, words) in &f.pds_data {
+            if hits((r.start, r.end), PASS_DATA) {
+                return Err(format!("place: draw PDS data {:#x}..{:#x} ({}) overlaps the pass's PDS data", r.start, r.end, r.why));
+            }
+            for (k, &x) in words.iter().enumerate() {
+                p.put(r.start + 4 * k as u64, x, &format!("vendor PDS data: {}", r.why))?;
+            }
+        }
         let (sh, n) = f.shared;
         if sh < 0x200 {
             let pass_end = bg_data.checked_sub(PDS_PAGE).filter(|&o| o < 0x200).ok_or("place: background data not in the PDS data page")? + 0x24;
@@ -715,8 +851,11 @@ pub fn place(base: &Snapshot, base_ispa: u64, bg_data: u64, f: &VendorFound) -> 
         srcs[k] = f.bg_src[k];
     }
     // 6. TA record w0/w2 = the vendor's (targets checked equal above).
-    p.put(rec, vr[0], "TA +0x18 state record w0 (vendor's)")?;
-    p.put(rec + 8, vr[2], "TA +0x18 state record w2 (vendor's)")?;
+    // A vendor record not written yet (w0 = 0, live and vcomp at its VDM w27-28 place) is made from the state block:
+    // targets at +0x90 / +0xa0 (`find` checks that rule on every dump).
+    let (w0, w2) = if vr[0] != 0 { (vr[0], vr[2]) } else { (((f.state_block + 0x90 - GEN) >> 3) as u32, (f.state_block + 0xa0) as u32) };
+    p.put(rec, w0, "TA +0x18 state record w0 (vendor's)")?;
+    p.put(rec + 8, w2, "TA +0x18 state record w2 (vendor's)")?;
     Ok(Placed {
         snap: s,
         ispa_va: f.state_block + 8,
@@ -736,6 +875,12 @@ pub fn place_many(base: &Snapshot, base_ispa: u64, bg_data: u64, fs: &[&VendorFo
     }
     if fs.len() == 1 {
         return place(base, base_ispa, bg_data, fs[0]);
+    }
+    // Only one draw's blocks are moved, and only one draw's PDS data is placed: later draws that need either are refused.
+    for (k, f) in fs.iter().enumerate() {
+        if !f.pds_data.is_empty() || f.draw.iter().any(|(r, _)| PASS_KEEP.iter().any(|&p| hits(p, (r.start, r.end)))) {
+            return Err(format!("place_many: draw {k} of {} needs its blocks moved or its PDS data placed (done for one draw only)", fs.len()));
+        }
     }
     let mut placed = place(base, base_ispa, bg_data, fs[0])?;
     let mut written: Vec<(u64, u64)> = fs[0]
@@ -805,15 +950,8 @@ pub fn place_many(base: &Snapshot, base_ispa: u64, bg_data: u64, fs: &[&VendorFo
                 ));
             }
             let mut p = Put { s: &mut placed.snap, log: &mut placed.log };
-            if PM4_PROTECTED.iter().any(|&(lo, hi)| a < hi && lo < end) {
-                p.log.push(format!("{a:x}..{end:x} skipped pm4 BG/EOT overlap (draw {k}: {})", r.why));
-            }
             for (j, &x) in words.iter().enumerate() {
-                let addr = a + 4 * j as u64;
-                if in_pm4_protected(addr) {
-                    continue;
-                }
-                p.put(addr, x, &format!("vendor draw {k}: {}", r.why))?;
+                p.put(a + 4 * j as u64, x, &format!("vendor draw {k}: {}", r.why))?;
             }
             written.push((a, end));
         }
@@ -1014,5 +1152,81 @@ mod tests {
             }
         }
         println!("PLACE {n} placed");
+    }
+
+    /// A vcomp dump with its draw moved to the live displayPresent layout (kick-vdm and the op log, 2026-12-22): vertex
+    /// PDS 0x1d680, shared 0x1d700, per-pixel descriptor 0x1d780, DOUTI block 0x1d800, vertex USC 0xe000249280, shared
+    /// USC over U_SPM, vertex / shared PDS data at 0xda00022000 / 0xda00022050.
+    fn live_layout(v: &Snapshot) -> Snapshot {
+        let (ranges, links) = reach(v).unwrap();
+        let mut s = v.clone();
+        let set = |s: &mut Snapshot, a: u64, x: u32| { let (i, at) = s.find(a, 1).unwrap(); s.bufs[i].words[at] = x };
+        let st = rd(v, STREAM, 34).unwrap();
+        let find = |why: &str| ranges.iter().find(|r| r.why.starts_with(why)).unwrap_or_else(|| panic!("{why}")).start;
+        let to = [(PDS + (st[22] & 0xff_ffff) as u64 * 16, 0xda_0001_d680u64), (PDS + ((st[2] as u64) << 4), 0xda_0001_d700),
+            (find("0xed entry word 0 (per-pixel) (USC descriptor)"), 0xda_0001_d780), (find("0xed entry word 3 (DOUTI block) data"), 0xda_0001_d800),
+            (find("VDM w20-26 vertex DOUT U -> USC"), 0xe0_0024_9280), (find("VDM w0-6 shared DOUT U -> USC"), 0xe0_0024_9400)];
+        let moved = |a: u64| links.iter().find(|l| l.start <= a && a < l.end).and_then(|l| to.iter().find(|t| t.0 == l.start)).map_or(a, |t| a - t.0 + t.1);
+        // Clear the old places first, then write the blocks (the new places overlap the vendor's own pass programs).
+        let blocks: Vec<_> = to.iter().map(|&(a, t)| {
+            let e = links.iter().filter(|l| l.start == a).map(|l| l.end).max().unwrap();
+            (t, rd(v, a, ((e - a) / 4) as usize).unwrap(), a)
+        }).collect();
+        for (_, ws, a) in &blocks { for k in 0..ws.len() { set(&mut s, a + 4 * k as u64, 0) } }
+        for (t, ws, _) in &blocks { for (k, &x) in ws.iter().enumerate() { set(&mut s, t + 4 * k as u64, x) } }
+        for l in links.iter().filter(|l| to.iter().any(|t| t.0 == l.start)) {
+            let heap = if l.start >> 32 == 0xe0 { USC } else { PDS };
+            let p = moved(l.ptr);
+            let old = rd(&s, p, 1).unwrap()[0];
+            set(&mut s, p, old & !l.mask | ((moved(l.start) - heap) >> l.shift) as u32);
+        }
+        // PDS data: vertex and shared data to 0x22000 / 0x22050 (the old words cleared).
+        for (w, at) in [(24, 0x22000u32), (4, 0x22050)] {
+            let old = PDS + st[w] as u64;
+            for r in ranges.iter().filter(|r| r.start == old) {
+                for k in 0..(r.end - r.start) / 4 {
+                    let x = rd(&s, old + 4 * k, 1).unwrap()[0];
+                    if x != 0 { set(&mut s, PDS + at as u64 + 4 * k, x); set(&mut s, old + 4 * k, 0) }
+                }
+            }
+            set(&mut s, STREAM + 4 * w as u64, at);
+        }
+        s
+    }
+
+    /// The live layout placed over pm4: the pass's programs and PDS data stay pm4's word for word, and the draw reached in
+    /// the placed memory is the vendor's draw: same ranges, same words, but for the words that name moved blocks.
+    #[test]
+    fn a_draw_over_the_pass_programs_is_moved_whole() {
+        let Some(p) = sp() else { return println!("SKIP: no $PVRSP vcomp dump") };
+        let pm4 = p.join("ios3pm/pm4");
+        if !pm4.join("tri.cmd").exists() { return println!("SKIP: no pm4") }
+        let base = crate::iosgpu::IosBase::load_pm4(&pm4).unwrap();
+        let v = live_layout(&Snapshot::load_va(&p.join("vcomp/out/m2v_fixed.va.ta3d")).unwrap());
+        let f = find(&v).unwrap();
+        assert!(!f.pds_data.is_empty());
+        assert_eq!(f.vertex.0, 0xe0_0024_9280);
+        let pl = place(&base.snap, base.ispa_slots[0], base.places.bg_data, &f).unwrap();
+        for l in pl.log.iter().filter(|l| l.contains("moved to")) { println!("{l}") }
+        assert_eq!(pl.log.iter().filter(|l| l.contains("moved to")).count(), 6);
+        for (a, e) in PASS_KEEP {
+            let n = ((e - a) / 4) as usize;
+            assert_eq!(rd(&pl.snap, a, n), rd(&base.snap, a, n), "pass programs at {a:#x}");
+        }
+        let (want, links) = reach(&v).unwrap();
+        let (got, _) = reach(&pl.snap).unwrap();
+        assert_eq!(want.len(), got.len());
+        let ptrs: Vec<u64> = links.iter().map(|l| l.ptr).collect();
+        for r in &want {
+            let same: Vec<_> = got.iter().filter(|g| g.why == r.why && g.end - g.start == r.end - r.start).collect();
+            let n = ((r.end - r.start) / 4) as usize;
+            let a = rd(&v, r.start & !3, n).unwrap();
+            assert!(same.iter().any(|g| {
+                let b = rd(&pl.snap, g.start & !3, n).unwrap();
+                (0..n).all(|k| a[k] == b[k] || ptrs.contains(&(r.start + 4 * k as u64)))
+            }), "{:#x}..{:#x} {} not placed whole", r.start, r.end, r.why);
+        }
+        // Multi-draw passes that would need the same are refused, not drawn half.
+        assert!(place_many(&base.snap, base.ispa_slots[0], base.places.bg_data, &[&f, &f]).unwrap_err().contains("one draw only"));
     }
 }

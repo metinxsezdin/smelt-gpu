@@ -608,6 +608,11 @@ mod gpu {
             let fs: Vec<&crate::vcown::VendorFound> = found.iter().map(|&(f, _)| f).collect();
             let p = crate::vcown::place_many(&self.base.snap, l.ispa[0].0, l.places.bg_data, &fs).map_err(Step::Refuse)?;
             eprintln!("smelt-hybrid: vcown-place: {} ops, first={:?}", p.log.len(), &p.log[..p.log.len().min(20)]);
+            static RANGES: std::sync::Once = std::sync::Once::new();
+            RANGES.call_once(|| for (k, f) in fs.iter().enumerate() {
+                let rs: Vec<_> = f.draw.iter().chain(&f.pds_data).map(|(r, _)| format!("{:x}..{:x} {}", r.start, r.end, r.why)).collect();
+                eprintln!("smelt-hybrid: vcown-ranges: draw {k}: {rs:?}");
+            });
             // the pass's background words follow the moved DOUT D sources; the ISPA slots are the vendor state blocks'
             l.places.clear_values = p.clear_values;
             l.places.second_word = p.second_word;
@@ -783,7 +788,7 @@ mod tests {
         poisoned: Arc<Mutex<u32>>,
     }
     impl Kicker for Fake {
-        fn kick(&mut self, snap: &Snapshot) -> Result<Kicked, Step> {
+        fn kick(&mut self, snap: &Snapshot, _: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             *self.got.lock().unwrap() = Some(snap.clone());
             let t = Instant::now();
             Ok(Kicked { fence: Box::new(Decided(self.fence)), kick_start: t, kicked: t })
@@ -802,7 +807,7 @@ mod tests {
     fn base() -> IosBase {
         let snap = Snapshot { parts: Default::default(), bufs: vec![Buf { va: 0x1000, flags: 0, words: vec![7; 16] }] };
         IosBase { snap, size: (32, 32), linear: true, target_va: 0, places: IosPlaces::rawtex_pm4(), ispa_slots: vec![],
-            base_data_is_the_jobs: true }
+            base_data_is_the_jobs: true, allow_any_size: false, reload_prog: None }
     }
     fn job() -> IosJob {
         let target = IosAttachment { index: 0, format: 80, width: 32, height: 32, load: 2, store: 1 };
@@ -883,7 +888,7 @@ mod tests {
         let d = crate::pvrexec::IosDrawPlan { vertex: f.clone(), fragment: f, blend: true, primitive: 3, index, vertices: (0, 0),
             layout: VertexLayout { layouts: vec![], attributes: vec![] }, vertex_buffers: vec![], fragment_buffers: vec![],
             fragment_textures: vec![], fragment_samplers: vec![], viewport: [0.0; 6], scissor: [0; 4],
-            vertex_program: String::new(), fragment_program: String::new() };
+            vertex_program: String::new(), fragment_program: String::new(), fragment_tex0_bytes: None };
         IosJob { draws: vec![d], ..job() }
     }
 
