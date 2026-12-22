@@ -1,9 +1,15 @@
-//! Smelt's end of a turn with iOS's own pictures: after a pass Vulkan hands its shared pictures over and waits, Smelt uses them, and
-//! says it is done (iDroid's `offload/turn.rs`, `SMELT_SHARED_TURN=1`; why it is so: SHARED-TARGETS.md, "The turn").
+//! Smelt's end of a turn with iOS's own pictures: after a pass, or before it in Vulkan's stead, Vulkan hands its shared pictures over and
+//! waits, Smelt uses them, and says it is done (iDroid's `offload/turn.rs`, `SMELT_SHARED_TURN=1|instead`; why it is so: SHARED-TARGETS.md,
+//! "The turn").
 //!
 //! - [`into`] draws the pass into iOS's own image ([`uishared::into`]). A job that ended after Vulkan had gone on ends Smelt's submits.
+//!   In a turn in Vulkan's stead Vulkan leaves its pass out after our "drawn", and draws it after anything else.
 //! - [`beside`] draws it from iOS's own textures into memory of Smelt's, and compares with what Vulkan left in iOS's image. While Vulkan
 //!   waits nothing can be written over, so a difference is ours. Nothing of iOS's is written.
+//!
+//! What the pass's buffers hold is read in the turn: the runtime brings its copies of iOS's pages up to date at the commit alone, and
+//! Vulkan comes to the turn only after it (`uilive`'s `take` waits for the command buffer's end instead, which would never come here).
+//!
 //! - [`wanted`] says, before a turn is asked for, whether either could use it: a turn that is refused afterwards held Vulkan for nothing.
 //! - [`install_probe`] (`SMELT_UI_TURN=end|never`) makes no job at all: it takes each turn and ends it, or never answers.
 //!
@@ -13,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use reims_vgpu_vulkan::offload::PassRecord;
+use reims_vgpu_vulkan::offload::{Late, PassRecord};
 
 use crate::uilive::{No, Plan};
 use crate::uipass::{Texture, Ui};
@@ -32,11 +38,13 @@ pub trait Side {
     fn vulkan_drew(&self) -> bool;
     /// Waits for Vulkan and takes the pictures. An error: they are not ours.
     fn take(&self, most: Duration) -> Result<(), String>;
+    /// Whether they are ours still, for long enough to begin a job.
+    fn holds(&self) -> Result<(), String>;
     /// Vulkan goes on; false: it had gone on before, for the limit.
     fn end(&self, end: TurnEnd) -> bool;
 }
 
-/// A [`Side`] as `uishared` takes it, which keeps whether our end came in time.
+/// A [`Side`] that has the pictures, as `uishared` takes it; it keeps whether our end came in time.
 struct Held<'a> {
     side: &'a dyn Side,
     late: AtomicBool,
@@ -52,8 +60,9 @@ impl Turn for Held<'_> {
     fn vulkan_drew(&self) -> bool {
         self.side.vulkan_drew()
     }
-    fn wait(&self, most: Duration) -> Result<(), String> {
-        self.side.take(most)
+    /// The pictures are ours already. Asked last before the submit: is there time for it?
+    fn wait(&self, _: Duration) -> Result<(), String> {
+        self.side.holds()
     }
     fn done(&self, end: TurnEnd) {
         if !self.side.end(end) {
@@ -62,23 +71,42 @@ impl Turn for Held<'_> {
     }
 }
 
+/// What a turn is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+    /// [`beside`], after the pass.
+    Compare,
+    /// [`into`], after the pass: over Vulkan's picture.
+    Over,
+    /// [`into`], before the pass, which Vulkan then leaves out.
+    Instead,
+}
+
 /// Whether a turn with `rec`'s pictures could be used, before it is asked for: every picture of the pass is in shared memory, and the
-/// target is one we have words for. `writes`: for [`into`].
-pub fn wanted(rec: &PassRecord, plan: &Plan, writes: bool) -> Result<(), No> {
+/// target is one we have words for.
+pub fn wanted(rec: &PassRecord, plan: &Plan, what: Use) -> Result<(), No> {
     let pics = uishared::pictures(rec, plan)?;
     pics.target?;
     if let Some(i) = (0..plan.textures.len()).find(|i| !pics.textures.contains_key(i)) {
         return no("shared-copy", format!("texture {i} is not in shared memory"));
     }
     // Our job clears such a target to a colour of its own, which would stay wherever no draw comes.
-    if writes && plan.undefined {
+    if what != Use::Compare && plan.undefined {
         return no("turn-undefined", "colour 0 is neither loaded nor cleared");
     }
-    // By the time we may look, Vulkan has drawn over what the pass loaded.
-    if !writes && plan.load {
+    // By the time we may look, Vulkan has drawn over what the pass loaded. To compare, a copy made before the pass will do.
+    if plan.load && (what == Use::Over || what == Use::Compare && rec.before.is_none()) {
         return no("turn-load", "what the pass loads is gone once Vulkan drew it");
     }
     Ok(())
+}
+
+/// The bytes of the plan's buffers now: in a turn, after the commit that brought them up to date.
+pub fn buffers(rec: &PassRecord, plan: &Plan) -> Result<Vec<Arc<Vec<u8>>>, No> {
+    plan.buffers.iter().map(|id| match rec.buffers.get(id).and_then(|b| b.bytes().filter(|x| x.len() as u64 == b.len)) {
+        Some(b) => Ok(Arc::new(b)),
+        None => no("ui-buffer", "the CPU cannot read it"),
+    }).collect()
 }
 
 /// The plan's textures without their texels, for a job that takes them from iOS's memory.
@@ -87,7 +115,7 @@ pub fn textures(rec: &PassRecord, plan: &Plan) -> Result<Vec<Texture>, No> {
         let Some(t) = rec.textures.get(&id) else { return no("ui-texture", "not recorded") };
         let Some(p) = Picture::of(t)? else { return no("shared-copy", format!("texture {id} is not in shared memory")) };
         let bytes = Arc::new(vec![0; tight(&p).0 * p.height as usize]);
-        Ok(Texture { format: p.format as u32, swizzle, width: p.width, height: p.height, word, bytes })
+        Ok(Texture { format: p.format as u32, swizzle, width: p.width, height: p.height, word, levels: 1, bytes })
     }).collect()
 }
 
@@ -105,34 +133,57 @@ fn texels(p: &Picture, look: &Look<'_>) -> Option<Vec<u8>> {
     (rows.len() == p.height as usize).then(|| rows.concat())
 }
 
-/// [`uishared::into`] in iDroid's turn. `ui`'s textures need no texels ([`textures`]).
-pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool, side: &dyn Side) -> End {
-    let held = Held::new(side);
-    if let Err(why) = wanted(rec, plan, true) {
-        held.done(TurnEnd::Untouched);
-        return End::NotDrawn(why);
+/// The first `rows` rows of a copy that is there, without gaps.
+fn rows_of(late: &Late, row: usize, rows: usize) -> Result<Vec<u8>, String> {
+    let b = late.wait(Duration::ZERO)?;
+    if rows == 0 || b.bytes_per_row < row || b.len < b.bytes_per_row * (rows - 1) + row {
+        return Err(format!("{} bytes, rows of {}, for {rows} rows of {row}", b.len, b.bytes_per_row));
     }
-    let end = uishared::into(m, rec, plan, ui, equal, Some(&held));
+    // SAFETY: `len` bytes from `address`, valid and not written while `b` lives (`LateBytes`).
+    let all = unsafe { std::slice::from_raw_parts(b.address as *const u8, b.len) };
+    Ok((0..rows).flat_map(|y| &all[y * b.bytes_per_row..][..row]).copied().collect())
+}
+
+/// Makes the pass's description, once Vulkan came to the turn ([`buffers`], [`textures`]).
+pub type Make<'a> = dyn FnMut() -> Result<Ui, No> + 'a;
+
+/// Ends the turn as untouched, whatever happens: for what never writes there, or not yet.
+struct Ends<'a>(Option<&'a dyn Side>);
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        if let Some(side) = self.0 {
+            side.end(TurnEnd::Untouched);
+        }
+    }
+}
+
+/// [`uishared::into`] in iDroid's turn, after the pass or in Vulkan's stead. `make`'s textures need no texels ([`textures`]); it writes the log
+/// and may refuse, too.
+pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, equal: bool, side: &dyn Side) -> End {
+    let mut ends = Ends(Some(side));
+    let what = if side.vulkan_drew() { Use::Over } else { Use::Instead };
+    let made = wanted(rec, plan, what).and_then(|()| side.take(COMES).map_err(|e| No("shared-fence".into(), e))).and_then(|()| make());
+    let ui = match made {
+        Ok(ui) => ui,
+        Err(why) => return End::NotDrawn(why),
+    };
+    // From here on `uishared` ends it.
+    ends.0 = None;
+    let held = Held::new(side);
+    let end = uishared::into(m, rec, plan, &ui, equal, Some(&held));
     match end {
         End::Drawn if held.late.load(Ordering::Relaxed) => End::Over("our job ended after Vulkan had gone on: iOS's image may hold both".into()),
         end => end,
     }
 }
 
-/// `ui` from iOS's textures in place into memory of ours while Vulkan waits, compared with what it left in iOS's image. `submit` as
+/// `make`'s pass from iOS's textures in place into memory of ours while Vulkan waits, compared with what it left in iOS's image. `submit` as
 /// [`uishared::beside`]'s.
-pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, look: &Look<'_>, side: &dyn Side,
+pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, look: &Look<'_>, side: &dyn Side,
     submit: &mut dyn FnMut(&Prepared, &Pictures) -> Result<(), No>) -> End {
-    /// Whatever happens: we never write here.
-    struct Ends<'a>(&'a dyn Side);
-    impl Drop for Ends<'_> {
-        fn drop(&mut self) {
-            self.0.end(TurnEnd::Untouched);
-        }
-    }
-    let _ends = Ends(side);
+    let _ends = Ends(Some(side));
     let seen = (|| {
-        wanted(rec, plan, false)?;
+        wanted(rec, plan, Use::Compare)?;
         if !side.vulkan_drew() {
             return no("turn-nothing", "Vulkan did not draw the pass: there is nothing to compare with");
         }
@@ -140,15 +191,20 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, look: &Loo
         side.take(COMES).map_err(|e| No("shared-fence".into(), e))?;
         let blind = || No("turn-look".into(), "the CPU cannot read iOS's memory".into());
         let theirs = texels(&pics.target?, look).ok_or_else(blind)?;
-        let mut ui = ui.clone();
+        let mut ui = make()?;
         for (i, p) in &pics.textures {
             let t = ui.textures.get_mut(*i).ok_or_else(|| No("ui-texture".into(), "no such texture".into()))?;
             t.bytes = Arc::new(texels(p, look).ok_or_else(blind)?);
         }
-        Ok((theirs, ui))
+        let before = match (plan.load, &rec.before) {
+            (true, Some(l)) => Some(rows_of(l, 4 * ui.width as usize, ui.height as usize).map_err(|e| No("ui-copy".into(), e))?),
+            _ => None,
+        };
+        side.holds().map_err(|e| No("shared-fence".into(), e))?;
+        Ok((theirs, ui, before))
     })();
     match seen {
-        Ok((theirs, ui)) => uishared::beside(m, rec, plan, &ui, &theirs, None, look, submit),
+        Ok((theirs, ui, before)) => uishared::beside(m, rec, plan, &ui, &theirs, before.as_deref(), look, submit),
         Err(why) => End::NotDrawn(why),
     }
 }
@@ -156,7 +212,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, look: &Loo
 #[cfg(feature = "turn")]
 mod idroid {
     use super::*;
-    use reims_vgpu_vulkan::offload::{self, Mode, OffloadExecutor, PassView, Pixels, SharedTurn};
+    use reims_vgpu_vulkan::offload::{self, Asked, Mode, OffloadExecutor, PassView, Pixels, SharedTurn, TurnKind};
     use std::sync::OnceLock;
     use std::sync::atomic::AtomicU32;
     use std::sync::mpsc::{channel, Receiver, Sender};
@@ -170,6 +226,9 @@ mod idroid {
         }
         fn take(&self, most: Duration) -> Result<(), String> {
             self.wait(most)
+        }
+        fn holds(&self) -> Result<(), String> {
+            SharedTurn::holds(self)
         }
         fn end(&self, end: TurnEnd) -> bool {
             self.done(match end {
@@ -204,9 +263,14 @@ mod idroid {
 
     static LEFT: AtomicU32 = AtomicU32::new(0);
 
-    fn asked(_: u64, rec: &PassRecord) -> bool {
+    /// With `SMELT_SHARED_TURN=instead`, turns before the passes: Vulkan's then go behind them, as after any answer but "drawn".
+    fn asked(_: u64, rec: &PassRecord, aside: bool) -> Asked {
+        static INSTEAD: OnceLock<bool> = OnceLock::new();
+        let instead = *INSTEAD.get_or_init(|| std::env::var("SMELT_SHARED_TURN").is_ok_and(|v| v.trim() == "instead"));
         let t = rec.colors.iter().find(|c| c.index == 0).and_then(|c| rec.textures.get(&c.texture));
-        t.is_some_and(|t| matches!(Picture::of(t), Ok(Some(_)))) && LEFT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+        let ours = t.is_some_and(|t| matches!(Picture::of(t), Ok(Some(_)))) && aside >= instead
+            && LEFT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok();
+        ours.then_some(if instead { TurnKind::Instead } else { TurnKind::After })
     }
 
     /// Hands each pass with a turn to a thread of its own and answers "not mine" at once.
@@ -248,7 +312,7 @@ mod idroid {
             Some((p, None)) => format!("{}x{} format {}: the CPU cannot read it", p.width, p.height, p.format),
             None => "no picture".into(),
         };
-        say!("pass {}: Vulkan came after {came:?}, looked for {:?}, in time: {ended}; {what}", turn.seq(), looked.elapsed());
+        say!("pass {}: {:?}, Vulkan came after {came:?}, looked for {:?}, in time: {ended}; {what}", turn.seq(), turn.kind(), looked.elapsed());
     }
 
     /// Installs it in place of every other executor. `SMELT_UI_TURN_MAX` (20): turns in this run.
@@ -285,6 +349,7 @@ mod tests {
         drew: bool,
         comes: Result<(), String>,
         in_time: bool,
+        time: Result<(), String>,
         seen: Seen,
         ends: RefCell<Vec<TurnEnd>>,
         taken: Cell<bool>,
@@ -299,6 +364,10 @@ mod tests {
             self.taken.set(self.comes.is_ok());
             self.comes.clone()
         }
+        fn holds(&self) -> Result<(), String> {
+            self.seen.lock().unwrap().order.push("still ours".into());
+            self.time.clone()
+        }
         fn end(&self, end: TurnEnd) -> bool {
             self.seen.lock().unwrap().order.push(format!("end {end:?}"));
             self.ends.borrow_mut().push(end);
@@ -307,35 +376,48 @@ mod tests {
     }
 
     fn side(seen: &Seen) -> Fake {
-        Fake { drew: true, comes: Ok(()), in_time: true, seen: seen.clone(), ends: Default::default(), taken: Default::default() }
+        Fake { drew: true, comes: Ok(()), in_time: true, time: Ok(()), seen: seen.clone(), ends: Default::default(), taken: Default::default() }
     }
 
     fn class(e: End) -> String {
         match e { End::NotDrawn(n) => n.0, e => format!("{e:?}") }
     }
 
-    /// Into iOS's image in its turn, from textures whose texels nobody read; and late, which ends our submits.
+    /// Into iOS's image in its turn, from textures whose texels nobody read; what the pass reads is read in the turn, and whether there is time
+    /// is asked last. Late, it ends our submits.
     #[test]
     fn the_guests_image_is_drawn_into_between_take_and_end() {
         let Some(c) = case(780, 1740, 800) else { return };
-        let (rec, plan, mut ui) = c.made();
-        ui.textures = textures(&rec, &plan).unwrap();
-        assert!(ui.textures.iter().all(|t| t.bytes.iter().all(|&b| b == 0)));
+        let (rec, plan, ui) = c.made();
         let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        let make = |seen: &Seen| {
+            seen.lock().unwrap().order.push("read".into());
+            let ui = Ui { textures: textures(&rec, &plan)?, buffers: buffers(&rec, &plan)?, ..ui.clone() };
+            assert!(ui.textures.iter().all(|t| t.bytes.iter().all(|&b| b == 0)));
+            Ok(ui)
+        };
         let s = side(&seen);
-        assert_eq!(into(&c.maker(&k), &rec, &plan, &ui, true, &s), End::Drawn);
-        assert_eq!(std::mem::take(&mut seen.lock().unwrap().order), ["take", "import 30", "import 40", "kick", "end Drawn"]);
+        assert_eq!(into(&c.maker(&k), &rec, &plan, &mut || make(&seen), true, &s), End::Drawn);
+        assert_eq!(std::mem::take(&mut seen.lock().unwrap().order), ["take", "read", "still ours", "import 30", "import 40", "kick", "end Drawn"]);
         let s = Fake { in_time: false, ..side(&seen) };
-        assert!(matches!(into(&c.maker(&k), &rec, &plan, &ui, true, &s), End::Over(w) if w.contains("gone on")));
-        // Vulkan never comes: nothing is imported or submitted, and the turn ends once.
+        assert!(matches!(into(&c.maker(&k), &rec, &plan, &mut || make(&seen), true, &s), End::Over(w) if w.contains("gone on")));
+        // Vulkan never comes, and the time runs out as the job is built: nothing is imported or submitted, and the turn ends once.
+        for (s, want) in [(Fake { comes: Err("the turn has not come".into()), ..side(&seen) }, vec!["take", "end Untouched"]),
+            (Fake { time: Err("too little of the turn is left".into()), ..side(&seen) }, vec!["take", "read", "still ours", "end Untouched"])] {
+            seen.lock().unwrap().order.clear();
+            assert_eq!(class(into(&c.maker(&k), &rec, &plan, &mut || make(&seen), true, &s)), "shared-fence");
+            assert_eq!(seen.lock().unwrap().order, want);
+        }
+        // A shape not yet equal, and a pass that cannot be described: the same.
         seen.lock().unwrap().order.clear();
-        let s = Fake { comes: Err("the turn has not come".into()), ..side(&seen) };
-        assert_eq!(class(into(&c.maker(&k), &rec, &plan, &ui, true, &s)), "shared-fence");
-        assert_eq!(seen.lock().unwrap().order, ["take", "end Untouched"]);
+        let s = side(&seen);
+        assert_eq!(class(into(&c.maker(&k), &rec, &plan, &mut || make(&seen), false, &s)), "shared-unproved");
+        assert_eq!(class(into(&c.maker(&k), &rec, &plan, &mut || no("ui-buffer", ""), true, &s)), "ui-buffer");
+        assert_eq!(*s.ends.borrow(), [TurnEnd::Untouched; 2]);
         // A hang: Broken, and nothing after it.
         let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), true);
         let s = side(&seen);
-        assert!(matches!(into(&c.maker(&k), &rec, &plan, &ui, true, &s), End::Over(_)));
+        assert!(matches!(into(&c.maker(&k), &rec, &plan, &mut || make(&seen), true, &s), End::Over(_)));
         assert_eq!(*s.ends.borrow(), [TurnEnd::Broken]);
     }
 
@@ -343,49 +425,63 @@ mod tests {
     #[test]
     fn a_turn_nobody_can_use_is_not_asked_for() {
         let Some(mut c) = case(100, 36, 128) else { return };
+        let all = |rec: &PassRecord, plan: &Plan| [Use::Compare, Use::Over, Use::Instead].map(|u| wanted(rec, plan, u).map_err(|n| n.0).err().unwrap_or_default());
         let (rec, mut plan, ui) = c.made();
-        assert_eq!((wanted(&rec, &plan, true), wanted(&rec, &plan, false)), (Ok(()), Ok(())));
+        assert_eq!(all(&rec, &plan), ["", "", ""]);
         plan.undefined = true;
-        assert_eq!(wanted(&rec, &plan, true).unwrap_err().0, "turn-undefined");
+        assert_eq!(all(&rec, &plan), ["", "turn-undefined", "turn-undefined"]);
         let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
         let s = side(&seen);
-        assert_eq!(class(into(&c.maker(&k), &rec, &plan, &ui, true, &s)), "turn-undefined");
+        assert_eq!(class(into(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), true, &s)), "turn-undefined");
         assert_eq!((s.taken.get(), s.ends.borrow().as_slice()), (false, &[TurnEnd::Untouched][..]));
+        // A pass that loads: only in Vulkan's stead, or compared with a copy of what it loaded.
         c.load();
+        let (rec, plan, ui) = c.made();
+        assert_eq!(all(&rec, &plan), ["turn-load", "turn-load", ""]);
+        assert_eq!(class(into(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), true, &side(&seen))), "turn-load");
+        assert_eq!(into(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), true, &Fake { drew: false, ..side(&seen) }), End::Drawn);
+        c.rec.before = c.rec.after.clone();
         let (rec, plan, _) = c.made();
-        assert_eq!((wanted(&rec, &plan, true), wanted(&rec, &plan, false).unwrap_err().0.as_str()), (Ok(()), "turn-load"));
+        assert_eq!(all(&rec, &plan), ["", "turn-load", ""]);
         c.rec.textures.get_mut(&3).unwrap().shared = None;
         let (rec, plan, _) = c.made();
-        assert_eq!(wanted(&rec, &plan, true).unwrap_err().0, "shared-copy");
+        assert_eq!(all(&rec, &plan), ["shared-copy"; 3]);
         assert_eq!(textures(&rec, &plan).unwrap_err().0, "shared-copy");
     }
 
-    /// Beside, under the turn: iOS's target is read and never mapped for the GPU, and Vulkan waits until the pictures are compared.
+    /// Beside, under the turn: iOS's target is read and never mapped for the GPU, and Vulkan waits until the pictures are compared. A pass that
+    /// loads starts from the copy made before it.
     #[test]
     fn a_pass_is_compared_with_what_vulkan_left_while_it_waits() {
-        let Some(c) = case(100, 36, 128) else { return };
-        let (rec, plan, mut ui) = c.made();
-        ui.textures = textures(&rec, &plan).unwrap();
-        let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
-        // The fake kernel draws nothing: our picture is what the target was filled with.
-        let looks = RefCell::new(vec![]);
-        let look = |fd: i32, size: u64| {
-            looks.borrow_mut().push(fd);
-            assert!(!seen.lock().unwrap().order.iter().any(|x| x.starts_with("end")), "looked at after the turn");
-            Some(vec![if fd == 30 { 0x5a } else { 7 }; size as usize])
-        };
-        let s = side(&seen);
-        let mut asked = 0;
-        let end = beside(&c.maker(&k), &rec, &plan, &ui, &look, &s, &mut |_, _| { asked += 1; Ok(()) });
-        assert!(matches!(end, End::Compared(d, Sources::Same) if d.pixels == 0), "{end:?}");
-        assert_eq!((asked, looks.borrow()[0]), (1, 30));
-        assert_eq!(seen.lock().unwrap().order, ["take", "import 40", "kick", "end Untouched"]);
-        // Nothing of Vulkan's to compare with, or nothing the CPU sees: no submit.
-        for (s, blind, want) in [(Fake { drew: false, ..side(&seen) }, false, "turn-nothing"), (side(&seen), true, "turn-look")] {
-            let end = beside(&c.maker(&k), &rec, &plan, &ui, &|fd, n| if blind { None } else { look(fd, n) }, &s, &mut |_, _| panic!());
-            assert_eq!(class(end), want);
-            assert_eq!(*s.ends.borrow(), [TurnEnd::Untouched]);
+        for load in [false, true] {
+            let Some(mut c) = case(100, 36, 128) else { return };
+            if load {
+                c.load();
+                c.rec.before = c.rec.after.clone();
+            }
+            let (rec, plan, ui) = c.made();
+            let mut make = || Ok(Ui { textures: textures(&rec, &plan)?, ..ui.clone() });
+            let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+            // The fake kernel draws nothing: our picture is what the target was filled with.
+            let looks = RefCell::new(vec![]);
+            let look = |fd: i32, size: u64| {
+                looks.borrow_mut().push(fd);
+                assert!(!seen.lock().unwrap().order.iter().any(|x| x.starts_with("end")), "looked at after the turn");
+                Some(vec![if fd == 30 { 0x5a } else { 7 }; size as usize])
+            };
+            let s = side(&seen);
+            let mut asked = 0;
+            let end = beside(&c.maker(&k), &rec, &plan, &mut make, &look, &s, &mut |_, _| { asked += 1; Ok(()) });
+            assert!(matches!(end, End::Compared(d, Sources::Same) if d.pixels == 0), "{end:?}");
+            assert_eq!((asked, looks.borrow()[0]), (1, 30));
+            assert_eq!(seen.lock().unwrap().order, ["take", "still ours", "import 40", "kick", "end Untouched"]);
+            // Nothing of Vulkan's to compare with, or nothing the CPU sees: no submit.
+            for (s, blind, want) in [(Fake { drew: false, ..side(&seen) }, false, "turn-nothing"), (side(&seen), true, "turn-look")] {
+                let end = beside(&c.maker(&k), &rec, &plan, &mut make, &|fd, n| if blind { None } else { look(fd, n) }, &s, &mut |_, _| panic!());
+                assert_eq!(class(end), want);
+                assert_eq!(*s.ends.borrow(), [TurnEnd::Untouched]);
+            }
+            assert_eq!(seen.lock().unwrap().kicks.len(), 1);
         }
-        assert_eq!(seen.lock().unwrap().kicks.len(), 1);
     }
 }

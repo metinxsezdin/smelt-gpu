@@ -1,6 +1,6 @@
 //! ui_census: every render pass of an iOS recording asked of `uilive::plan`, and why it says no.
 //!
-//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245]
+//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared]
 //!
 //! RUN_DIR: a call recording with its metallibs (`m0/*.m2vr`, `blobs/`; ~/idroid-m0/run1). Guest data, never in git; this prints counts and
 //! names only. PROFILE.json: a device profile of metal2vulkan (`metal2vulkan-validation/profiles`), for the pipelines' push blocks.
@@ -193,6 +193,8 @@ struct World {
     without: BTreeMap<String, usize>,
     descriptors: HashMap<u64, V>,
     textures: HashMap<u64, RecTexture>,
+    /// Those over an IOSurface, and views of them.
+    surfaces: HashSet<u64>,
     buffers: HashMap<u64, u64>,
     samplers: HashMap<u64, ([u64; 3], RecSampler)>,
     /// Depth states that test or write.
@@ -292,6 +294,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     // On a heap or a buffer the descriptor is the first argument too; one of another place names it by its receiver.
                     if let Some(d) = [a[0].obj(), Some(on)].into_iter().flatten().find_map(|o| w.descriptors.get(&o)) {
                         w.textures.insert(made_id, texture(d));
+                        if s.contains("iosurface:") { w.surfaces.insert(made_id); }
                     }
                 }
                 s if s.starts_with("newTextureViewWithPixelFormat:") => if let Some(base) = w.textures.get(&on) {
@@ -305,6 +308,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                         t.array_length = if t.texture_type == 2 { 1 } else { s.1 };
                     }
                     w.textures.insert(made_id, t);
+                    if w.surfaces.contains(&on) { w.surfaces.insert(made_id); }
                 },
                 "newBufferWithLength:options:" => { w.buffers.insert(made_id, a[0].int().unwrap()); }
                 "newBufferWithDescriptor:" => { w.buffers.insert(made_id, a[0].n("length", 0)); }
@@ -500,6 +504,47 @@ fn lift(r: &mut PassRecord, no: &No) -> bool {
     true
 }
 
+/// Of the passes `plan` takes as they are: whose pictures iDroid would keep in shared memory (`SMELT_SHARED_IMAGES=1`), and why others not.
+/// iDroid asks for it for colour targets and IOSurfaces alone (reims `texture.rs`), and refuses by format, levels and type (rt `shared.rs`).
+fn shared(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
+    let why = |id: u64, t: &RecTexture| -> Option<String> {
+        if t.usage & 4 == 0 && !w.surfaces.contains(&id) { return Some(format!("no colour target, so never asked for: format {}{}", t.pixel_format, if t.mipmap_level_count > 1 { ", levels" } else { "" })) }
+        if t.mipmap_level_count > 1 { return Some("levels".into()) }
+        if ![70, 80, 115].contains(&t.pixel_format) { return Some(format!("format {}", t.pixel_format)) }
+        (t.texture_type != 2 || t.sample_count > 1 || t.array_length > 1).then(|| format!("type {}", t.texture_type))
+    };
+    let (mut n, mut target, mut sources, mut whole, mut none) = (0, 0, 0, 0, 0);
+    let (mut of, mut alone, mut sizes, mut targets): (BTreeMap<String, usize>, BTreeMap<String, usize>, BTreeMap<(u64, u64), usize>, BTreeMap<(u64, u64), usize>) = Default::default();
+    for p in used.iter().filter(|p| p.hidden.is_none()) {
+        let Ok(q) = plan(&p.rec, sampled) else { continue };
+        n += 1;
+        let c0 = p.rec.colors.iter().find(|c| c.index == 0).unwrap().texture;
+        let t = why(c0, &p.rec.textures[&c0]);
+        let s: BTreeSet<String> = q.textures.iter().filter_map(|x| why(x.0, &p.rec.textures[&x.0])).collect();
+        (target, sources, none) = (target + t.is_none() as usize, sources + s.is_empty() as usize, none + q.textures.is_empty() as usize);
+        if t.is_none() { *targets.entry((q.width as u64, q.height as u64)).or_default() += 1 }
+        if t.is_none() && s.is_empty() {
+            whole += 1;
+            *sizes.entry((q.width as u64, q.height as u64)).or_default() += 1;
+        }
+        if let Some(t) = t { *of.entry(format!("target: {t}")).or_default() += 1 }
+        for x in &s { *of.entry(format!("source: {x}")).or_default() += 1 }
+        if s.len() == 1 { *alone.entry(s.into_iter().next().unwrap()).or_default() += 1 }
+    }
+    println!("{} passes, {n} taken and handed over: target shared {target}, every source shared {sources} ({none} sample nothing), both {whole}", used.len());
+    let top = |m: BTreeMap<String, usize>| { let mut v: Vec<_> = m.into_iter().collect(); v.sort_by_key(|x| std::cmp::Reverse(x.1)); v };
+    for (k, n) in top(of) { println!("{n:6} {k}") }
+    println!("-- the only thing in the way of the sources:");
+    for (k, n) in top(alone) { println!("{n:6} {k}") }
+    let known = |x: &((u64, u64), usize)| smelt_platform::uishared::TARGET_SIZES.contains(&(x.0.0 as u32, x.0.1 as u32));
+    for (what, sizes) in [("both shared", sizes), ("the target shared, whatever the sources", targets)] {
+        let mut v: Vec<_> = sizes.into_iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1));
+        println!("-- {what}, by target size: {} of {} have words; {} sizes, those without: {:?}", v.iter().filter(|x| known(x)).map(|x| x.1).sum::<usize>(), v.iter().map(|x| x.1).sum::<usize>(), v.len(),
+            v.iter().filter(|x| !known(x)).take(20).collect::<Vec<_>>());
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let since: u64 = a.iter().position(|x| x == "--since-frame").map_or(1245, |i| a[i + 1].parse().unwrap());
@@ -516,10 +561,13 @@ fn main() {
         return;
     }
 
-    let sampled = |_: &RecTexture| Some((0, [2, 3, 4, 5]));
+    let sampled: smelt_platform::uilive::Sampled = |_: &RecTexture| Some((0, [2, 3, 4, 5]));
     // The host's own present pass is no pass of iOS's.
     let own = |p: &Pass| p.rec.pipelines.values().any(|x| x.vertex.name == "displayPresentVertex");
     let used: Vec<&Pass> = all.iter().filter(|p| p.frame >= since && !own(p)).collect();
+    if a.iter().any(|x| x == "--shared") {
+        return shared(&w, &used, sampled);
+    }
     struct Row { sort: usize, draws: u64, first: Option<String>, all: BTreeSet<String>, detail: Vec<(String, String)> }
     let rows: Vec<Row> = used.iter().map(|p| {
         let c0 = p.rec.colors.iter().find(|c| c.index == 0);
