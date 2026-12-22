@@ -74,6 +74,7 @@ fn dummy_pixel_program(block: Vec<smelt_shaderc::isel::BlockWord>, uniform: Opti
         state: smelt_shaderc::varying::State { issues: vec![], st14_bit31: false },
         uniform,
         block,
+        block_reg: smelt_shaderc::isel::FIN_BLOCK_REG,
     }
 }
 
@@ -86,6 +87,7 @@ fn block_word_mapping_and_commit() {
     let bw_f32 = BlockWord::F32 { binding: 1, byte: 4 };
     let bw_h0 = BlockWord::HalfToF32 { binding: 2, byte: 2 };
     let bw_h1 = BlockWord::HalfToF32 { binding: 2, byte: 6 };
+    assert_eq!(const_src(BlockWord::Bits(7)), ConstSrc::Bits(7));
     assert_eq!(const_src(bw_f32), ConstSrc::F32 { binding: 1, byte: 4 });
     assert_eq!(const_src(bw_h0), ConstSrc::HalfToF32 { binding: 2, byte: 2 });
     assert_eq!(
@@ -225,6 +227,11 @@ fn fin_pixel_program_to_frag_job() {
     let mut p_three = prog.clone();
     p_three.block.push(BlockWord::F32 { binding: 1, byte: 0 });
     assert!(fin_frag_job(&p_three, block_va, desc_va, shared_lits.clone(), 6).is_err());
+
+    // Refusals: a program that reads its block elsewhere (the varying multiply form reads it at sh0)
+    let mut p_reg = prog.clone();
+    p_reg.block_reg = 0;
+    assert!(fin_frag_job(&p_reg, block_va, desc_va, shared_lits.clone(), 6).unwrap_err().contains("sh0"));
 
     // Refusals: uniform.is_some()
     let mut p_uni = prog;

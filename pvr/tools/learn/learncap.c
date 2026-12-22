@@ -3,7 +3,8 @@
 //                                             t NAME SPV           compute shader with two 2D textures (bindings 1, 2), COMPILE ONLY
 //                                             g NAME ARG...        ./captri_gfx ARG... (a vendor draw)
 //                                             v NAME ARG...        ./captri_v ARG... (a vendor draw, vertex shader tests)
-//                                             p NAME ARG...        ./captri_stop ARG... with vastop.so: graphics, COMPILE ONLY
+//                                             p NAME ARG...        ./captri_stop ARG... with vastop.so: vertex tests, COMPILE ONLY
+//                                             f NAME ARG...        ./captri_fstop ARG... the same for fragment tests
 // One fresh child process per line, so every dump has the memory layout the program finder expects.
 // c lines: comp.c unchanged up to its vkQueueSubmit, which is replaced by "stop here": the vendor driver compiles the
 //          shader and records one dispatch, the GPU-shared memory of the process is dumped to o/NAME.bin (dumpsmall.c
@@ -92,8 +93,9 @@ static int child(char **t, int n) { // in the forked process
   if (t[0][0] == 'c' || t[0][0] == 't') { char bin[300]; snprintf(bin, sizeof bin, "o/%s.bin", t[1]); setenv("PVRDUMP", bin, 1); F16 = n > 3 && !strcmp(t[3], "f16");
     if (access(t[2], R_OK)) return 5;
     char *av[] = {"comp", t[2], 0}; alarm(8); int r = t[0][0] == 't' ? tex_main(t[2]) : comp_main(2, av); fflush(stdout); return r; }
-  char va[300]; snprintf(va, sizeof va, "o/%s.va", t[1]); int p = t[0][0] == 'p'; setenv("LD_PRELOAD", p ? "./vastop.so" : "./vadump_gfx.so", 1); setenv("VADUMP", va, 1);
-  t[1] = p ? "./captri_stop" : t[0][0] == 'v' ? "./captri_v" : "./captri_gfx"; t[n] = 0; alarm(20); execv(t[1], t + 1); return 6;
+  char va[300]; snprintf(va, sizeof va, "o/%s.va", t[1]); int p = t[0][0] == 'p' || t[0][0] == 'f'; setenv("LD_PRELOAD", p ? "./vastop.so" : "./vadump_gfx.so", 1); setenv("VADUMP", va, 1);
+  for (int i = 2; i < n; i++) if (!strcmp(t[i], "bit8=1") || !strcmp(t[i], "c0only=1")) { setenv(t[i][0] == 'b' ? "LEARN_8BIT" : "LEARN_C0", "1", 1); for (int j = i; j < n - 1; j++) t[j] = t[j + 1]; n--; i--; }
+  t[1] = t[0][0] == 'f' ? "./captri_fstop" : p ? "./captri_stop" : t[0][0] == 'v' ? "./captri_v" : "./captri_gfx"; t[n] = 0; alarm(20); execv(t[1], t + 1); return 6;
 }
 
 // captri prints "FAIL call code" and exits 1 on a Vulkan error: echo it, so that runcap.py sees it. -> 0 none, 1 other, 2 device lost
@@ -109,13 +111,13 @@ int main(int c, char **a) {
   FILE *f = list ? fopen(list, "r") : 0; if (!f) { printf("FAIL no list\n"); return 2; }
   // the whole list is read before the first fork: a crashing child could otherwise move the shared file offset back
   static char all[65536]; size_t len = fread(all, 1, sizeof all - 1, f); fclose(f); all[len] = 0;
-  chmod("captri_gfx", 0755); chmod("captri_v", 0755); chmod("captri_stop", 0755); int ok = 0, bad = 0; char *ls = 0;
+  chmod("captri_gfx", 0755); chmod("captri_v", 0755); chmod("captri_stop", 0755); chmod("captri_fstop", 0755); int ok = 0, bad = 0; char *ls = 0;
   for (char *l = strtok_r(all, "\n", &ls); l; l = strtok_r(0, "\n", &ls)) { char *t[40], *s = 0; int n = 0; for (char *p = strtok_r(l, " ", &s); p && n < 39; p = strtok_r(0, " ", &s)) t[n++] = p;
     if (n < 2 || t[0][0] == '#') continue;
     char name[200]; snprintf(name, sizeof name, "%s", t[1]); int gfx = t[0][0] == 'g' || t[0][0] == 'v'; char t0 = t[0][0]; fflush(stdout);
     pid_t p = fork(); if (!p) _exit(child(t, n));
     int st = 0; if (p < 0 || waitpid(p, &st, 0) != p) { printf("FAIL fork %s\n", name); return 124; }
-    if (gfx || t0 == 'p') { char va[300]; snprintf(va, sizeof va, "o/%s.va", name); unlink(va); } // only .va.ta3d is read
+    if (gfx || t0 == 'p' || t0 == 'f') { char va[300]; snprintf(va, sizeof va, "o/%s.va", name); unlink(va); } // only .va.ta3d is read
     int sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0, ex = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
     if (sig == SIGALRM || (sig && gfx)) { printf("RESULT STOP %s signal %d\n", name, sig); return 124; }
     int fl = failed(name); if (fl == 2) { printf("RESULT STOP %s device lost\n", name); return 124; }

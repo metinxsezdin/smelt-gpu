@@ -363,7 +363,7 @@ pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Erro
              and the tile write of a computed result (ATTACH-NOTES 8.2) are not decoded"
         )));
     }
-    if let Some(r) = single_sample_program(f) {
+    if let Some(r) = single_sample_program(f, &ColourState { format: "BGRA8Unorm", blend: None, write_mask: 0xf }) {
         let b = r?.block;
         return Err(unsup(format!(
             "{} [single sample program built, constant block {b:?}: the PixelProgram has no constant-block field yet]",
@@ -459,45 +459,79 @@ pub fn write_word_allowed(w: u32) -> Result<u32, Error> {
     }
 }
 
-/// Premultiplied over (ONE, ONE_MINUS_SRC_ALPHA, add, mask 0xf) on a single BGRA8/RGBA8 colour 0: the per-pixel program
-/// with its write word replaced, for the forms captured only (the program before the write equal to the captured
-/// case, the INTR-NOTES 11 condition):
-/// - packed-output write `800076aa` -> `f4b234aa` [meas cap6 b01/b02, pmlin, capbl bl1; phone q6/q7/g3];
-/// - the varying move form (varying::MOVE_TAIL, write `8012686a`) -> `f4b2286a` [meas capbl bl3 vs its twin].
-/// Every other write (the multiply form's `80126c6a`, other bits, other programs) is refused by name: no blended
-/// capture, and the w1/w2 result that bits 10/16 do not matter is for unblended writes only.
-pub fn premul_over(words: &[u32], format: &str) -> Result<Vec<u32>, Error> {
-    if !READ_FORMATS.contains(&format) {
-        return Err(unsup(format!(
-            "premultiplied over on a {format} target: not captured"
-        )));
+/// Blend factors and operations of a colour target, numbered as Metal does (MTLBlendFactor, MTLBlendOperation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blend {
+    pub src_rgb: u8,
+    pub dst_rgb: u8,
+    pub src_a: u8,
+    pub dst_a: u8,
+    pub op_rgb: u8,
+    pub op_a: u8,
+}
+
+impl Blend {
+    /// one, oneMinusSourceAlpha, add for colour and alpha: every blended iOS pipeline but 98 binds (run1)
+    pub const PREMUL_OVER: Blend = Blend { src_rgb: 1, dst_rgb: 5, src_a: 1, dst_a: 5, op_rgb: 0, op_a: 0 };
+}
+
+/// The state of colour target 0 that changes the per-pixel program. The vendor compiles another program for a blended
+/// target than for an unblended one (learn4: 22 of 23 twins differ in more than the write word), so a program is only
+/// valid for the state it was selected for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColourState<'a> {
+    pub format: &'a str,
+    /// None: blending off
+    pub blend: Option<Blend>,
+    pub write_mask: u8,
+}
+
+impl ColourState<'_> {
+    /// Refuses by name every state without captures. -> premultiplied over is on
+    pub fn check(&self) -> Result<bool, Error> {
+        if !READ_FORMATS.contains(&self.format) {
+            return Err(unsup(format!("colour state: {} target not captured", self.format)));
+        }
+        if self.write_mask != 0xf {
+            return Err(unsup(format!("colour state: write mask {:#x} not captured", self.write_mask)));
+        }
+        match self.blend {
+            None => Ok(false),
+            Some(Blend::PREMUL_OVER) => Ok(true),
+            Some(b) => Err(unsup(format!("colour state: blending {b:?}: only premultiplied over is captured"))),
+        }
     }
+}
+
+/// Refusal of a blended program that is not one of the captured shapes. The rule that would give it (output groups
+/// saturate) failed its blind test (learn5: 34 of 35 and 19 of 22), so it is not in the compiler.
+pub fn no_blended_capture(what: &str) -> Error {
+    unsup(format!("premultiplied over: {what}: not one of the blended programs proven in learn4 and learn5 (the general saturate rule is not confirmed)"))
+}
+
+/// Premultiplied over of the varying move form (varying::MOVE_TAIL): its write word `8012686a` becomes `f4b2286a`, nothing
+/// else changes [meas capbl bl3, capbl2 pc2; predicted: learn4 bl_col, learn5 with three targets].
+pub fn premul_over_move(words: &[u32]) -> Result<Vec<u32>, Error> {
     let n = words.len();
     let mv = &crate::varying::MOVE_TAIL;
-    let is_move = n == 1 + mv.len()
-        && words[0] & 0xffff == crate::varying::MOVE_START & 0xffff
-        && words[1..] == mv[..];
+    if n != 1 + mv.len() || words[0] & 0xffff != crate::varying::MOVE_START & 0xffff || words[1..] != mv[..] {
+        return Err(no_blended_capture("a program that is not the moved varying"));
+    }
+    write_word_allowed(0xf4b2_286a)?;
     let mut w = words.to_vec();
-    if is_move {
-        // iterator colour: the bit-10-clear twin of the table word [meas capbl bl3, capbl2 pc2]
-        write_word_allowed(0xf4b2_286a)?;
-        w[n - 2] = 0xf4b2_286a;
-        return Ok(w);
-    }
-    if n >= 2 && w[n - 2] == 0x8012_6c6a && !w.contains(&0x0000_029c) {
-        // ALU colour, no 029c group [meas capbl2 pc1, pc3]
-        w[n - 2] = write_word_allowed(0xf4b2_2c6a)?;
-        return Ok(w);
-    }
-    let packed = w.iter().filter(|x| **x == 0x8000_76aa).count();
-    if packed == 1 && n >= 2 && w[n - 2] == 0x8000_76aa {
-        w[n - 2] = 0xf4b2_34aa;
-        return Err(unsup(
-            "premultiplied over of the packed-output write: word measured (f4b234aa), but the vendor's blended program also \
-             changes the groups before it (capbl bl1): not emitted",
-        ));
-    }
-    Err(unsup("premultiplied over: no blended capture of this program's write (only the varying move form is captured)"))
+    w[n - 2] = 0xf4b2_286a;
+    Ok(w)
+}
+
+/// A float group with the saturate bit (75) set. Dropped trailing words are the defaults `00400808` and `00000400`, the
+/// end mark is bit 31 of the last word. Only for the groups where a captured program has it: which groups those are is
+/// part of each shape below, not a rule.
+pub(crate) fn saturate(g: &[u32]) -> Vec<u32> {
+    let mut w = g.to_vec();
+    *w.last_mut().unwrap() &= !(1 << 31);
+    w.extend(&[0x0040_0808, 0x0000_0400][w.len() - 1..]);
+    w[2] |= 1 << 31 | 1 << 11;
+    w
 }
 
 /// Tile layout offset and size of a single 8-bit 4-channel colour target: offset 0, one word.
@@ -644,6 +678,12 @@ fn uniform_word(f: &Func, v: crate::ir::V) -> Option<(u32, u32)> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingleSample {
     pub form: crate::sample::Form,
+    /// the coordinate varying is iterated with perspective (picks the start word, [`sample_start`])
+    pub persp: bool,
+    /// the coordinate is clamp(uv, lo, hi): lo.x, lo.y, hi.x, hi.y
+    pub clamp: Option<[BlockWord; 4]>,
+    /// colour 0 blends (premultiplied over)
+    pub blend: bool,
     /// sampled channels (bit per component)
     pub channels: u8,
     /// colour output channel -> where it comes from
@@ -656,6 +696,8 @@ pub enum SingleOut {
     Chan(u8),
     /// the sample's channel times a half uniform (binding, byte)
     MulHalf(u8, u32, u32),
+    /// the constant 1.0
+    One,
     /// anything else
     Other,
 }
@@ -697,9 +739,10 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
                 }
             )
         };
-        if !(vary(coord[0]) && vary(coord[1])) {
+        let clamp = clamped(f, coord);
+        if clamp.is_none() && !(vary(coord[0]) && vary(coord[1])) {
             return Err(unsup(
-                "single sample: computed coordinate (this form: varying only)",
+                "single sample: computed coordinate (captured: a varying, or clamp(varying, uniform, uniform))",
             ));
         }
         if offset.is_some() || lod.is_some() {
@@ -732,6 +775,8 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
                             .map_or(SingleOut::Other, |o| SingleOut::MulHalf(c, *binding, o)),
                         _ => SingleOut::Other,
                     }
+                } else if const_bits(f, *val) == Some(1f32.to_bits()) {
+                    SingleOut::One
                 } else {
                     SingleOut::Other
                 };
@@ -750,26 +795,23 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
         let rgb_shape = chans == 0xf && outs == [m(0), m(1), m(2), ch(3)];
         let rrr_shape = chans == 0x1 && outs == [m(0), m(0), m(0), ch(0)];
         let id_shape = chans == 0xf && outs == [ch(0), ch(1), ch(2), ch(3)];
-        let aaaa_shape = chans == 0x8 && outs == [ch(3); 4];
-        if chans == 0xf && outs == [m(3), m(2), m(1), ch(0)] {
-            return Err(unsup(
-                "single sample (h*s.abg, s.r): captured (captex2 x_bgra), but its write word 8213686a (form \
-                 8202006a, output registers 4-5) is in one vendor program only and no own run: not in the write table",
-            ));
-        }
-        if aaaa_shape {
-            return Err(unsup(
-                "single sample s.aaaa: captured once (captex2 x_aaaa), groups not decoded from >=3 values; not emitted (no vendor program copies)",
-            ));
-        }
-        if !(a_shape || rgb_shape || rrr_shape || id_shape) {
+        // one channel on all four outputs: the h * s.a (h * s.r) x3 program with h = 1.0, exact in f32
+        let splat_shape = (chans == 0x8 && outs == [ch(3); 4]) || (chans == 0x1 && outs == [ch(0); 4]);
+        let abgr_shape = chans == 0xf && outs == [m(3), m(2), m(1), ch(0)];
+        let one_shape = chans == 0x7 && outs == [m(0), m(1), m(2), SingleOut::One];
+        if !(a_shape || rgb_shape || rrr_shape || id_shape || splat_shape || abgr_shape || one_shape) {
             return Err(unsup(format!(
                 "single sample: channels {chans:#x}, outputs {outs:?}: only h*s.a x3, s.a (fin_a), h*s.rgb, s.a \
-                 (fin_rgb), h*s.r x3, s.r (x_rrr) and s.rgba (x_id) are captured"
+                 (fin_rgb), h*s.r x3, s.r (x_rrr), these with h = 1, h*s.abg, s.r, h*s.rgb, 1.0 and s.rgba (x_id) are captured"
             )));
         }
+        if clamp.is_some() && !(id_shape || one_shape) {
+            return Err(unsup(
+                "single sample with a clamped coordinate: only s.rgba (cl_id) and h*s.rgb, 1.0 (cl_f1) are captured more than once",
+            ));
+        }
         let form = crate::sample::Form {
-            coord: crate::sample::Coord::Varying,
+            coord: if clamp.is_some() { crate::sample::Coord::Computed } else { crate::sample::Coord::Varying },
             // bias slot 13 with the bias (and h) uniforms loaded [meas fin_a, fin_rgb, captex2]; other layouts: not captured
             lod: crate::sample::Lod::Bias { slot: 13 },
             use_: if id_shape {
@@ -781,12 +823,42 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
             offset: (0, 0),
             binding: 0,
         };
+        let persp = f
+            .insts
+            .iter()
+            .any(|x| matches!(x.op, Op::Input { input: Input::Varying { persp: true, .. }, .. }));
         Ok(SingleSample {
             form,
+            persp,
+            clamp,
+            blend: false,
             channels: chans,
             outs,
         })
     })())
+}
+
+/// `min(max(uv.x, lo.x), hi.x)` and the same for y, uv one varying's components 0 and 1, the bounds float uniforms
+fn clamped(f: &Func, coord: [V; 2]) -> Option<[BlockWord; 4]> {
+    let two = |v: V, op: BinOp| match f.insts[v as usize].op {
+        Op::Bin(o, a, b) if o == op => {
+            // the uniform on either side (min and max commute)
+            [(a, b), (b, a)].into_iter().find_map(|(x, u)| uniform_word(f, u).map(|(binding, byte)| (x, BlockWord::F32 { binding, byte })))
+        }
+        _ => None,
+    };
+    let mut r = [BlockWord::Bits(0); 4];
+    let mut key = None;
+    for k in 0..2 {
+        let (m, hi) = two(coord[k], BinOp::FMin)?;
+        let (v, lo) = two(m, BinOp::FMax)?;
+        match &f.insts[v as usize].op {
+            Op::Input { input: Input::Varying { key: name, .. }, comp } if *comp as usize == k && *key.get_or_insert(name) == name => {}
+            _ => return None,
+        }
+        (r[k], r[2 + k]) = (lo, hi);
+    }
+    Some(r)
 }
 
 /// One word of the per-draw constant block the command side builds at commit (smelt-cmd draws::ConstSrc).
@@ -794,40 +866,58 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
 pub enum BlockWord {
     F32 { binding: u32, byte: u32 },
     HalfToF32 { binding: u32, byte: u32 },
+    /// A constant of the shader (f32 bits).
+    Bits(u32),
 }
 
 /// The single-sample program in the fin layout plus its constant block: word 0 = the bias (f32), word 1 = h (half
 /// widened exactly to f32 at commit). The command side DMAs the block where fin's one uniform block lands; the
 /// program reads them where fin_a / fin_rgb do (bias slot 13, h register FIN_H_REG). Other shapes: refused by name.
-pub fn single_sample_program(f: &Func) -> Option<Result<SinglePixel, Error>> {
+pub fn single_sample_program(f: &Func, c: &ColourState) -> Option<Result<SinglePixel, Error>> {
     let bias = f.insts.iter().find_map(|x| match x.op {
         Op::Sample { bias: Some(b), .. } => uniform_word(f, b),
         _ => None,
     });
     single_sample(f).map(|r| {
-        let s = r?;
+        let mut s = r?;
+        s.blend = c.check()?;
         let (bb, bo) = bias.ok_or_else(|| unsup("single sample: bias not a uniform word"))?;
         let bw = BlockWord::F32 {
             binding: bb,
             byte: bo,
         };
-        let (words, doutu_hi) = match s.outs[0] {
-            SingleOut::MulHalf(..) if s.channels == 0x8 => (fin_a_program(&s)?, 4),
-            SingleOut::MulHalf(..) if s.channels == 0x1 => (fin_rrr_program(&s)?, 4),
-            SingleOut::MulHalf(..) => (fin_rgb_program(&s)?, 4),
-            _ => (fin_id_program(&s)?, 2),
+        let h = match s.outs[0] {
+            SingleOut::MulHalf(_, hb, ho) => Some(BlockWord::HalfToF32 { binding: hb, byte: ho }),
+            _ => None,
         };
-        // the second block word: h widened, or (no h) the bias again so the block keeps fin's 2-word shape
-        let w1 = match s.outs[0] {
-            SingleOut::MulHalf(_, hb, ho) => BlockWord::HalfToF32 {
-                binding: hb,
-                byte: ho,
-            },
-            _ => bw,
+        let one = s.outs[3] == SingleOut::One;
+        let abgr = s.outs[3] == SingleOut::Chan(0) && s.channels == 0xf;
+        // what was only captured on BGRA8 (learn4, learn5) is given out for BGRA8 only
+        let id = !one && !abgr && s.outs[0] == SingleOut::Chan(0) && s.channels == 0xf;
+        if c.format != "BGRA8Unorm" && (one || abgr || (s.blend && (s.clamp.is_some() || id && s.persp || s.channels == 0x1))) {
+            return Err(unsup(format!("this sample program on a {} target: captured on BGRA8 only", c.format)));
+        }
+        if let Some(b) = s.clamp {
+            let mut block = [&b[..], &[bw]].concat();
+            let words = if one { clamp_one_program(&s)? } else { clamp_id_program(&s)? };
+            block.extend(h.filter(|_| one));
+            return Ok(SinglePixel { words, block, block_reg: CLAMP_BLOCK_REG, doutu_hi: if one || s.blend { 4 } else { 2 } });
+        }
+        let (words, doutu_hi) = match (s.channels, s.outs[0]) {
+            _ if one => (sample_one_program(&s)?, 4),
+            _ if abgr => (sample_abgr_program(&s)?, 6),
+            (0x8, _) => (fin_a_program(&s)?, 4),
+            (0x1, _) => (fin_rrr_program(&s)?, 4),
+            (_, SingleOut::MulHalf(..)) => (fin_rgb_program(&s)?, 4),
+            _ => (fin_id_program(&s)?, if s.blend { 4 } else { 2 }),
         };
+        // the second block word: h widened, 1.0 when one channel goes to all outputs, or (s.rgba, not read) the bias
+        // again so the block keeps fin's 2-word shape
+        let w1 = h.unwrap_or(if s.channels != 0xf { BlockWord::Bits(1f32.to_bits()) } else { bw });
         Ok(SinglePixel {
             words,
             block: vec![bw, w1],
+            block_reg: FIN_BLOCK_REG,
             doutu_hi,
         })
     })
@@ -839,6 +929,8 @@ pub fn single_sample_program(f: &Func) -> Option<Result<SinglePixel, Error>> {
 pub struct SinglePixel {
     pub words: Vec<u32>,
     pub block: Vec<BlockWord>,
+    /// shared register of block word 0
+    pub block_reg: u32,
     pub doutu_hi: u32,
 }
 
@@ -1017,6 +1109,16 @@ pub fn sample_sum(f: &Func) -> Result<SampleSum, Error> {
 
 /// As [`select_fragment_prog`]; a program that needs literal words is refused here (callers that DMA them use
 /// `select_fragment_prog`).
+/// [`select_fragment`] for a colour target 0 in state `c`. The per-draw program has no blended capture of a program we emit:
+/// only an 8-bit target with blending off and all channels written is accepted.
+pub fn select_fragment_for(f: &Func, t: FragTarget, c: &ColourState) -> Result<Vec<MachineOp>, Error> {
+    if c.check()? {
+        return Err(no_blended_capture("a per-draw program"));
+    }
+    select_fragment(f, t)
+}
+
+/// The per-draw program for blending off; [`select_fragment_for`] takes the state of the target.
 pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error> {
     let p = select_fragment_prog(f, t)?;
     if !p.literals.is_empty() {
@@ -1504,13 +1606,22 @@ pub const FA: [usize; 7] = [6, 12, 20, 19, 29, 28, 46];
 pub const FB: [usize; 5] = [22, 32, 38, 40, 50];
 pub const FC: [usize; 6] = [14, 21, 25, 27, 37, 39];
 pub const FD: [usize; 3] = [4, 16, 24];
-/// Varying-iteration start with a varying coordinate (SAMPLE-NOTES 5.3) [meas cap23, fin].
-pub const SAMPLE_START: u32 = 0xa011_804c;
+/// Varying-iteration start with a varying coordinate and no perspective [meas learn3: 27 programs].
+pub const SAMPLE_START: u32 = 0xa000_804c;
+
+/// The start word of the single-sample programs: with perspective bits 16 and 20 are set as well (rule I1), and nothing
+/// else in the program changes [meas: 4 pairs of whole captured programs, test `sample_start_pairs`]. The iterator state
+/// (varying::describe) must match: only a perspective varying has the W issue the set bits read.
+pub fn sample_start(persp: bool) -> u32 {
+    SAMPLE_START | if persp { 1 << 16 | 1 << 20 } else { 0 }
+}
 /// The move of a sample channel into an output half: constant bits with C = D = 0 [seen fin_rgb, fin_a, f2_amv
 /// identically; meaning UNKNOWN].
 pub const MOVE_GROUP: [u32; 3] = [0x0482_8e03, 0x0040_0a08, 0x8000_0500];
 /// h's shared register in the fin layout (bias + h in one block) [meas fin_rgb; weight-register rule, blur C].
 pub const FIN_H_REG: u32 = 8;
+/// Shared register of word 0 of the constant block in that layout (the bias) [meas fin_rgb, fin_a].
+pub const FIN_BLOCK_REG: u32 = 7;
 
 /// The per-pixel program of the fin_rgb shape (out = h * s.rgb, s.a; f32 h in the bias's block, one PDS DMA): start,
 /// sample group (sample::encode), the 3 multiply groups (varying::MUL_GROUP forms, A = h, B = channel), the alpha
@@ -1524,8 +1635,9 @@ pub fn fin_rgb_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
     if s.channels != 0xf || s.outs != [m(0), m(1), m(2), SingleOut::Chan(3)] {
         return Err(unsup("fin_rgb program: not the h*s.rgb, s.a shape"));
     }
+    blended_np(s, "h*s.rgb, s.a")?;
     let sg = crate::sample::encode(&s.form).map_err(unsup)?;
-    let mut w = vec![SAMPLE_START];
+    let mut w = vec![sample_start(s.persp)];
     w.extend(sg.words);
     for c in 0..3u32 {
         let mut g = crate::varying::MUL_GROUP[c as usize].to_vec();
@@ -1534,14 +1646,29 @@ pub fn fin_rgb_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
         crate::varying::put(&mut g, &FA, FIN_H_REG, "A (h register)")?;
         crate::varying::put(&mut g, &FB, c, "B (sample channel)")?;
         crate::varying::put(&mut g, &FD, c / 2, "D (output half)")?;
-        w.extend(g);
+        w.extend(if s.blend { saturate(&g) } else { g });
     }
     let mut g = MOVE_GROUP.to_vec();
     crate::varying::put(&mut g, &FC, 3, "C (sample channel)")?;
     crate::varying::put(&mut g, &FD, 1, "D (output half)")?;
-    w.extend(g);
-    w.extend([0x8001_01dc, write_word_allowed(0x8012_6c6a)?, 0x8000_031c]);
+    w.extend(if s.blend { saturate(&g) } else { g });
+    w.extend(alu_tail(s.blend)?);
     Ok(w)
+}
+
+/// The tail of an ALU colour in output registers 0 and 1: `800101dc`, the write word, end. Blended: the very word of the captured
+/// programs (f4b3286a); that its open bits do not matter was only shown for unblended writes.
+fn alu_tail(blend: bool) -> Result<[u32; 3], Error> {
+    Ok([0x8001_01dc, if blend { 0xf4b3_286a } else { write_word_allowed(0x8012_6c6a)? }, 0x8000_031c])
+}
+
+/// The blended fin_rgb and fin_a programs are proven without perspective only: whole captures bl0raf and bl0aaf (learn4), the
+/// same again, predicted, with three targets and on RGBA8 (learn5).
+fn blended_np(s: &SingleSample, what: &str) -> Result<(), Error> {
+    if s.blend && s.persp {
+        return Err(no_blended_capture(&format!("{what} with perspective")));
+    }
+    Ok(())
 }
 
 /// fin_a writer forms (a0ad2b3c573c5d2e5: fitted fin_a, held out ios_a, 4/4 with fields masked). Constant bits with the
@@ -1557,16 +1684,14 @@ pub const FIN_A_COPY1: u32 = 0x8002_8e03;
 /// The per-pixel program of the fin_a shape (out = h * s.a in rgb, s.a in alpha; f32 h in the bias's block, the fin
 /// layout only): start, sample group, product, two copies, alpha move, `800101dc`, write (form 8002006a), end.
 pub fn fin_a_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
-    let h = match s.outs[0] {
-        SingleOut::MulHalf(_, b, o) => (b, o),
-        _ => return Err(unsup("fin_a program: not the h*s.a x3, s.a shape")),
-    };
-    let m = SingleOut::MulHalf(3, h.0, h.1);
-    if s.channels != 0x8 || s.outs != [m, m, m, SingleOut::Chan(3)] {
+    // h * s.a, or s.a itself (h = 1.0 in the block)
+    let m = s.outs[0];
+    if !matches!(m, SingleOut::MulHalf(3, ..) | SingleOut::Chan(3)) || s.channels != 0x8 || s.outs != [m, m, m, SingleOut::Chan(3)] {
         return Err(unsup("fin_a program: not the h*s.a x3, s.a shape"));
     }
+    blended_np(s, "h*s.a x3, s.a")?;
     let sg = crate::sample::encode(&s.form).map_err(unsup)?;
-    let mut w = vec![SAMPLE_START];
+    let mut w = vec![sample_start(s.persp)];
     w.extend(sg.words);
     let mut g = FIN_A_MUL.to_vec();
     crate::varying::put(&mut g, &FA, FIN_H_REG, "A (h register, fin layout only)")?;
@@ -1576,11 +1701,12 @@ pub fn fin_a_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
     let mut g = vec![FIN_A_COPY1];
     crate::varying::put(&mut g, &FD, 1, "D (output half)")?;
     w.extend(g);
+    // blended: the product is saturated already, only the moved alpha changes
     let mut g = MOVE_GROUP.to_vec();
     crate::varying::put(&mut g, &FC, 3, "C (sample channel)")?;
     crate::varying::put(&mut g, &FD, 1, "D (output half)")?;
-    w.extend(g);
-    w.extend([0x8001_01dc, write_word_allowed(0x8012_6c6a)?, 0x8000_031c]);
+    w.extend(if s.blend { saturate(&g) } else { g });
+    w.extend(alu_tail(s.blend)?);
     Ok(w)
 }
 
@@ -1593,19 +1719,15 @@ pub const R_ONLY_REG: u32 = 2;
 /// The per-pixel program of the x_rrr shape (out = h * s.r x3, s.r): fin_a's program with the r-only sample group and
 /// B = C = 2 (the register the r-only group writes). Fields: A = FIN_H_REG, B/C = source register, D = output half.
 pub fn fin_rrr_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
-    let h = match s.outs[0] {
-        SingleOut::MulHalf(_, b, o) => (b, o),
-        _ => return Err(unsup("x_rrr program: not the h*s.r x3, s.r shape")),
-    };
-    let m = SingleOut::MulHalf(0, h.0, h.1);
-    if s.channels != 0x1 || s.outs != [m, m, m, SingleOut::Chan(0)] || s.form.use_ != crate::sample::Use::MulUniform
+    let m = s.outs[0];
+    if !matches!(m, SingleOut::MulHalf(0, ..) | SingleOut::Chan(0)) || s.channels != 0x1 || s.outs != [m, m, m, SingleOut::Chan(0)] || s.form.use_ != crate::sample::Use::MulUniform
     {
         return Err(unsup("x_rrr program: not the h*s.r x3, s.r shape"));
     }
     if s.form.lod != (crate::sample::Lod::Bias { slot: 13 }) {
         return Err(unsup("x_rrr program: bias slot other than 13 not captured"));
     }
-    let mut w = vec![SAMPLE_START];
+    let mut w = vec![sample_start(s.persp)];
     w.extend(R_ONLY_SAMPLE);
     let mut g = FIN_A_MUL.to_vec();
     crate::varying::put(&mut g, &FA, FIN_H_REG, "A (h register, fin layout only)")?;
@@ -1618,8 +1740,9 @@ pub fn fin_rrr_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
     let mut g = MOVE_GROUP.to_vec();
     crate::varying::put(&mut g, &FC, R_ONLY_REG, "C (sample register)")?;
     crate::varying::put(&mut g, &FD, 1, "D (output half)")?;
-    w.extend(g);
-    w.extend([0x8001_01dc, write_word_allowed(0x8012_6c6a)?, 0x8000_031c]);
+    // blended: as fin_a, only the moved alpha changes [learn6 yrrf_bl, yrrf_sm_bl, predicted]
+    w.extend(if s.blend { saturate(&g) } else { g });
+    w.extend(alu_tail(s.blend)?);
     Ok(w)
 }
 
@@ -1631,11 +1754,161 @@ pub fn fin_id_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
     if s.channels != 0xf || s.outs != [c(0), c(1), c(2), c(3)] || s.form.use_ != crate::sample::Use::Output {
         return Err(unsup("x_id program: not the s.rgba shape"));
     }
+    let mut w = vec![sample_start(s.persp)];
+    if s.blend {
+        // bias register 7 (bits 10, 8, 11), result to ALU and output: consumer 0x28
+        w.extend([0x3008_303e, 0xc040_0d28]);
+        w.extend(SAT_MOVES.concat());
+        w.extend([0x8001_01dc, 0xf4b3_a86a, 0x8000_031c]);
+        return Ok(w);
+    }
     let sg = crate::sample::encode(&s.form).map_err(unsup)?;
-    let mut w = vec![SAMPLE_START];
     w.extend(sg.words);
     w.extend(&crate::varying::MOVE_TAIL[1..]);
     Ok(w)
+}
+
+/// Shared register of the clamped programs' block: lo.x, lo.y, hi.x, hi.y in 11-14, the bias in 15 [meas learn4 cl_id].
+pub const CLAMP_BLOCK_REG: u32 = 11;
+/// The two groups per axis, max(uv.k, lo.k) then min(that, hi.k), with A = 0 [meas cl_id, cl_16, cl_id_sm; cl_yx has the same
+/// words with other A registers]. Everything but A: constant bits.
+pub const CLAMP_GROUPS: [[u32; 2]; 4] = [
+    [0x0406_272b, 0x8061_1808],
+    [0x0402_260b, 0x8060_1818],
+    [0x0406_672b, 0x8061_1808],
+    [0x0482_261b, 0x8060_1818],
+];
+
+/// The per-pixel program of `texture(t, clamp(uv, lo, hi), bias)` straight to the output: start word, clamp, sample, the
+/// iterator-colour tail with the write word of this output register [meas learn4: cl_id and cl_16 (no perspective) and
+/// cl_id_sm (perspective), whole programs; the word 805260ea ends five different vendor programs].
+///
+/// Blended: the four saturating moves of [`SAT_MOVES`] [cl_id_bl (learn4), predicted with perspective and three targets in learn5].
+pub fn clamp_id_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
+    let c = SingleOut::Chan;
+    if s.clamp.is_none() || s.channels != 0xf || s.outs != [c(0), c(1), c(2), c(3)] {
+        return Err(unsup("clamped program: not the s.rgba shape"));
+    }
+    let mut w = clamp_start(s)?;
+    if s.blend {
+        w.extend([0x2008_b03e, 0xc040_8d48]);
+        w.extend(SAT_MOVES.concat());
+        w.extend([0x8001_01dc, 0xf4f3_a0ea, 0x8000_031c]);
+        return Ok(w);
+    }
+    // the group of s.rgba with a computed coordinate and the bias in register 15 (bits 10, 8, 11 and 6)
+    w.extend([0x2008_b03e, 0xc040_0d48]);
+    w.extend([0x8001_01dc, 0x0000_029c, 0x8010_0000, 0x8052_60ea, 0x8000_031c]);
+    Ok(w)
+}
+
+/// Start word and the two groups per axis of a clamped coordinate
+fn clamp_start(s: &SingleSample) -> Result<Vec<u32>, Error> {
+    let mut w = vec![0xa000_124c | if s.persp { 1 << 16 | 1 << 20 } else { 0 }];
+    for (g, a) in CLAMP_GROUPS.iter().zip([0, 2, 1, 3]) {
+        let mut g = g.to_vec();
+        crate::varying::put(&mut g, &FA[..4], CLAMP_BLOCK_REG + a, "A (bound)")?;
+        w.extend(g);
+    }
+    Ok(w)
+}
+
+/// Blended s.rgba: the four sample channels moved to the output with saturate, instead of the direct tail [meas bl_id, cl_id_bl
+/// and their predicted learn5 repeats; identical in all of them].
+pub const SAT_MOVES: [[u32; 3]; 4] = [
+    [0x0003_8e03, 0x0040_0808, 0x8000_0c00],
+    [0x0003_8e03, 0x0040_0808, 0x8000_8d00],
+    [0x0003_ce13, 0x0040_0808, 0x8000_0c00],
+    [0x0083_ce13, 0x0040_0a08, 0x8000_8d00],
+];
+
+/// Multiplies of h * s.rgb with the alpha set to 1.0 between them, A (h's register) = 0: s.r, s.g, the constant, s.b
+/// [meas a1_f and cl_f1; again, predicted, with perspective and three targets].
+const ONE_GROUPS: [&[u32]; 4] = [
+    &[0x8400_0685],
+    &[0x0440_0685, 0x0040_0808, 0x8000_0500],
+    &[0x0a02_8e17, 0x0040_0808, 0x8000_8500],
+    &[0x0480_0695, 0x8040_0a09],
+];
+
+fn one_groups(h_reg: u32) -> Result<Vec<u32>, Error> {
+    let mut w = vec![];
+    for (k, g) in ONE_GROUPS.iter().enumerate() {
+        let mut g = g.to_vec();
+        if k != 2 {
+            crate::varying::put(&mut g, &FA[..5], h_reg, "A (h register)")?;
+        }
+        w.extend(g);
+    }
+    Ok(w)
+}
+
+fn not_blended(s: &SingleSample, what: &str) -> Result<(), Error> {
+    if s.blend { Err(no_blended_capture(what)) } else { Ok(()) }
+}
+
+/// out = h * s.rgb, 1.0
+pub fn sample_one_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
+    not_blended(s, "h*s.rgb, 1.0")?;
+    // three channels read: word 0 bit 13 clear; bias register 7
+    let mut w = vec![sample_start(s.persp), 0x3008_103e, 0xc040_0d20];
+    w.extend(one_groups(FIN_H_REG)?);
+    w.extend([0x8001_01dc, 0x8013_686a, 0x8000_031c]);
+    Ok(w)
+}
+
+/// The same with a clamped coordinate: bounds in 11-14, bias in 15, h in 16, as captured (cl_f1)
+pub fn clamp_one_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
+    not_blended(s, "clamped h*s.rgb, 1.0")?;
+    let mut w = clamp_start(s)?;
+    w.extend([0x2008_903e, 0xc040_8d40]);
+    w.extend(one_groups(CLAMP_BLOCK_REG + 5)?);
+    w.extend([0x8001_01dc, 0x8053_60ea, 0x8000_031c]);
+    Ok(w)
+}
+
+/// out = h * s.abg, s.r: three multiplies and a move into output registers 4 and 5 [meas captex2 x_bgra, learn4 sw_f; predicted: with
+/// perspective, with three targets, and blended (sw_f_bl) with three targets].
+pub fn sample_abgr_program(s: &SingleSample) -> Result<Vec<u32>, Error> {
+    blended_np(s, "h*s.abg, s.r")?;
+    let mut w = vec![sample_start(s.persp), 0x3008_303e, 0xc040_0d20];
+    let muls: [&[u32]; 3] = [&[0x0540_0685, 0x8040_0809], &[0x0500_0685, 0x0040_0809, 0x8000_0500], &[0x8540_0695]];
+    for g in muls {
+        let mut g = g.to_vec();
+        crate::varying::put(&mut g, &FA, FIN_H_REG, "A (h register)")?;
+        w.extend(if s.blend { saturate(&g) } else { g });
+    }
+    let g = [0x0582_8e13, 0x0040_0a08, 0x8000_0500];
+    w.extend(if s.blend { saturate(&g) } else { g.to_vec() });
+    w.extend([0x8001_01dc, if s.blend { 0xf6b3_286a } else { 0x8213_686a }, 0x8000_031c]);
+    Ok(w)
+}
+
+/// Shared register of the colour x sample program's block: the four factors in 11-14, the bias in 15 [meas pc_aa32, pc_ra32].
+pub const COLOUR_SAMPLE_BLOCK_REG: u32 = 11;
+
+/// out.k = colour.k * s.k (or s.a) * factor.k: start word, sample, the four products into temporaries, the four multiplies by the
+/// block, tail. -> (words, temps word). [One factor for all: learn3 p1aaf_k, p1raf_k; a factor per channel: 7 of 7 predicted in
+/// learn4; blended pc_aa_bl, pc_ra_bl, predicted with three targets in learn5.]
+pub fn colour_sample_program(alpha_only: bool, persp: bool, blend: bool) -> Result<(Vec<u32>, u32), Error> {
+    if blend && persp {
+        return Err(no_blended_capture("colour * sample * factors with perspective"));
+    }
+    let mut w = vec![0xa000_884c | if persp { 1 << 16 | 1 << 20 } else { 0 }];
+    let products: &[u32] = if alpha_only {
+        &[0x3448_303e, 0xc040_0d60, 0x0440_968d, 0x0000_0908, 0x8000_0608, 0x0444_97ed, 0x8040_080c, 0x0450_869d, 0x8040_080c, 0x0454_87fd, 0x8040_080c]
+    } else {
+        &[0x3448_303e, 0xc040_0d61, 0x0440_968d, 0x8040_0849, 0x0404_97ed, 0x8040_0908, 0x0450_869d, 0x8040_0908, 0x0414_87fd, 0x8040_0909]
+    };
+    w.extend(products);
+    let muls: [&[u32]; 4] = [&[0x8400_0685], &[0x0400_0685, 0x0040_080c, 0x8000_0500], &[0x8440_0695], &[0x04c0_0695, 0x0040_0a0c, 0x8000_0500]];
+    for (k, g) in muls.iter().enumerate() {
+        let mut g = g.to_vec();
+        crate::varying::put(&mut g, &FA[..4], COLOUR_SAMPLE_BLOCK_REG + k as u32, "A (factor)")?;
+        w.extend(if blend { saturate(&g) } else { g });
+    }
+    w.extend([0x8001_01dc, if blend { 0xf4b3_286a } else { 0x8013_686a }, 0x8000_031c]);
+    Ok((w, if alpha_only { 10 } else { 12 }))
 }
 
 #[cfg(test)]
@@ -1699,6 +1972,9 @@ mod fin_tests {
                 offset: (0, 0),
                 binding: 0,
             },
+            persp: true,
+            clamp: None,
+            blend: false,
             channels: 0x8,
             outs: [m, m, m, SingleOut::Chan(3)],
         };
@@ -1719,6 +1995,9 @@ mod fin_tests {
                 offset: (0, 0),
                 binding: 0,
             },
+            persp: true,
+            clamp: None,
+            blend: false,
             channels: 0xf,
             outs: [
                 SingleOut::MulHalf(0, 0, 4),
@@ -1777,6 +2056,9 @@ mod fin_tests {
         let m = SingleOut::MulHalf(0, 0, 4);
         let s = SingleSample {
             form: form(crate::sample::Use::MulUniform),
+            persp: true,
+            clamp: None,
+            blend: false,
             channels: 0x1,
             outs: [m, m, m, SingleOut::Chan(0)],
         };
@@ -1791,6 +2073,9 @@ mod fin_tests {
         let c = SingleOut::Chan;
         let s = SingleSample {
             form: form(crate::sample::Use::Output),
+            persp: true,
+            clamp: None,
+            blend: false,
             channels: 0xf,
             outs: [c(0), c(1), c(2), c(3)],
         };
@@ -1803,4 +2088,102 @@ mod fin_tests {
         assert!(fin_id_program(&t).is_err());
     }
 
+    /// bias register field of the sample group's second word (weights 1, 2, 4, 8) [52 of 54 captured programs with one
+    /// biased sample read back the register their DMA fills; the other two: register 16 (bit 12) and an unread DMA list]
+    const BIAS_REG: [usize; 4] = [10, 8, 11, 6];
+
+    /// our program with the bias and h registers of another captured layout: only these two decoded fields are rewritten
+    fn relayout(w: &[u32], bias: u32, h: u32) -> Vec<u32> {
+        let set = |x: &mut u32, bits: &[usize], v: u32| {
+            for (i, b) in bits.iter().enumerate() {
+                *x = *x & !(1 << b) | (v >> i & 1) << b;
+            }
+        };
+        let mut w = w.to_vec();
+        set(&mut w[2], &BIAS_REG, bias);
+        for x in &mut w[3..] {
+            // the multiply groups' first words, recognised by the h register in A
+            let a = (0..4).map(|i| (*x >> FA[i] & 1) << i).sum::<u32>();
+            if matches!(*x & 0x3f, 0x05 | 0x15 | 0x25) && *x & 0x80 != 0 && a == FIN_H_REG {
+                set(x, &FA[..4], h);
+            }
+        }
+        w
+    }
+
+    fn single(persp: bool, channels: u8, outs: [SingleOut; 4]) -> SingleSample {
+        let id = matches!(outs[0], SingleOut::Chan(_)) && channels == 0xf;
+        SingleSample {
+            form: form(if id { crate::sample::Use::Output } else { crate::sample::Use::MulUniform }),
+            persp,
+            clamp: None,
+            blend: false,
+            channels,
+            outs,
+        }
+    }
+
+    fn whole(w: &[u32], path: &str) -> bool {
+        let Some(c) = captured(&format!("{SP}/{path}.va.ta3d")) else {
+            eprintln!("{path} absent: skipped");
+            return false;
+        };
+        assert_eq!(w.len(), c.len(), "{path}");
+        for (i, (a, b)) in w.iter().zip(&c).enumerate() {
+            let open = if i == w.len() - 2 { WRITE_OPEN_BITS } else { 0 };
+            assert_eq!(a & !open, b & !open, "{path} word {i}: {a:08x} vs {b:08x}");
+        }
+        true
+    }
+
+    /// Whole captured programs that differ in nothing but the interpolation of the coordinate: exactly bits 16 and 20 of
+    /// the start word change (rule I1 in the sampling family).
+    #[test]
+    fn sample_start_pairs() {
+        for (smooth, np) in [
+            ("cap23/fit/out/b_none", "learn3/out/f_s_nobias_id"),
+            ("cap23/fit/out/b_k", "learn3/out/f_s_kbias_id"),
+            ("finios/run/out/ios_rgb", "learn3/out/f_p0rah_same"),
+            ("finios/run/out/ios_a", "learn3/out/f_p0aah_same"),
+        ] {
+            let c = |n: &str| captured(&format!("{SP}/{n}.va.ta3d"));
+            let (Some(a), Some(b)) = (c(smooth), c(np)) else {
+                eprintln!("{smooth} / {np} absent: skipped");
+                continue;
+            };
+            assert_eq!((a[0], b[0]), (sample_start(true), sample_start(false)), "{smooth} / {np}");
+            assert_eq!(a[1..], b[1..], "{smooth} / {np}");
+        }
+    }
+
+    /// The no_perspective programs against learn3, word for word, in the register layout of those captures
+    #[test]
+    fn no_perspective_programs_match_learn3() {
+        let (c, m) = (SingleOut::Chan, |k| SingleOut::MulHalf(k, 0, 4));
+        let rgb = fin_rgb_program(&single(false, 0xf, [m(0), m(1), m(2), c(3)])).unwrap();
+        let a = fin_a_program(&single(false, 0x8, [m(3), m(3), m(3), c(3)])).unwrap();
+        let id = fin_id_program(&single(false, 0xf, [c(0), c(1), c(2), c(3)])).unwrap();
+        let n = [
+            whole(&relayout(&rgb, 12, 11), "learn3/out/f_p0raf_same"),
+            whole(&relayout(&a, 12, 11), "learn3/out/f_p0aaf_same"),
+            whole(&relayout(&id, 11, 0), "learn3/out/f_p0ra_same"),
+        ];
+        eprintln!("compared {}", n.iter().filter(|x| **x).count());
+        // the relayout itself changes nothing but registers: the fin layout gives the program back
+        assert_eq!(relayout(&rgb, 7, FIN_H_REG), rgb);
+    }
+
+    /// One channel on all outputs is the h * s.a program with h = 1.0 in the block
+    #[test]
+    fn splat_is_the_h_program_with_one() {
+        let (c, m) = (SingleOut::Chan, |k| SingleOut::MulHalf(k, 0, 4));
+        for (ch, k) in [(0x8, 3), (0x1, 0)] {
+            let of = |outs| {
+                let s = single(false, ch, outs);
+                if ch == 0x8 { fin_a_program(&s) } else { fin_rrr_program(&s) }
+            };
+            assert_eq!(of([c(k); 4]).unwrap(), of([m(k), m(k), m(k), c(k)]).unwrap());
+            assert!(of([c(1); 4]).is_err());
+        }
+    }
 }

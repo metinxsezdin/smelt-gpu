@@ -6,7 +6,7 @@
 //! Everything the pass reads is copied into memory of the job, so the job is one `Snapshot` and nothing else.
 //!
 //! - **Target.** Always the linear 780x1740 one that ran. A smaller pass draws into its corner: its viewport and scissor are its own.
-//! - **Attachments.** Always a pass of 4 tile words, as pm4's. Which of them is colour 0 the pipelines say ([`Pipe::colour0`]): the vendor keeps
+//! - **Attachments.** Always a pass of 4 tile words, as pm4's (but for [`RGBA8`]'s). Which of them is colour 0 the pipelines say ([`Pipe::colour0`]): the vendor keeps
 //!   it at word 2 where RGBA16F lies behind it, at 0 where it is alone. The end-of-tile program stores that word. (The first run, ui1, stored
 //!   word 0 of a pass whose programs wrote word 2: a picture of zeros.)
 //! - **Load.** The earlier contents go into the target before the submit, and the background program becomes the vendor's reload program of
@@ -25,14 +25,17 @@ use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
 
 use crate::iosgpu::{assemble_on, IosBase};
 use crate::manydraws::{self, Arena, Compiled, Programs};
-use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS};
+use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS, MAX_TRIANGLES_PER_PASS};
 use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 
 /// The target every pass is drawn into.
 pub const TARGET: (u32, u32) = (780, 1740);
-/// `MTLPixelFormatBGRA8Unorm`: colour attachment 0 of every UI pass in the recording, and the only target the kicker's words are for.
+/// `MTLPixelFormatBGRA8Unorm`: colour attachment 0 of the UI passes.
 pub const BGRA8: u64 = 80;
+/// `MTLPixelFormatRGBA8Unorm`: the display's own pass, colour 0 alone with undefined contents, as it ran in shadow110: one tile word. The
+/// target's words follow from the format (`ReplayKicker`).
+pub const RGBA8: u64 = 70;
 
 const GEN: u64 = 0x80_0000_0000;
 const PDS: u64 = 0xda_0000_0000;
@@ -81,11 +84,18 @@ pub struct Pipe {
 /// Compiles kept for a session: their programs placed once.
 pub struct Pipes {
     programs: Programs,
+    /// The most triangles of a pass, instances counted. [`MAX_TRIANGLES_PER_PASS`] unless a run asks for more, at most [`TRIANGLES_MOST`].
+    pub triangles: u64,
 }
+
+/// No switch goes above this: iOS's largest pass has 3,238. Nothing of ours holds a partial render (UI-PASSES-PLAN, "Over 1000 triangles"), so
+/// a pass must stay well inside the parameter memory: 2.3 MiB before it first grows, against 0.73 MiB for 4,000 triangles of separate corners
+/// with 16 words each (the most of a recorded pipeline), and what their lists take.
+pub const TRIANGLES_MOST: u64 = 4000;
 
 impl Default for Pipes {
     fn default() -> Self {
-        Pipes { programs: Programs::new(ARENA) }
+        Pipes { programs: Programs::new(ARENA), triangles: MAX_TRIANGLES_PER_PASS }
     }
 }
 
@@ -96,7 +106,14 @@ impl Pipes {
         // The description is of this very program: each stage loads the bytes it names.
         let p = &compiled.pipeline;
         let first = |d: &[multi::Dma]| d.iter().find_map(|d| match d.src { Src::Push(o) => Some((o as u64, d.words)), _ => None });
-        pushbind::locate(&push, first(&p.shared_dma), first(&p.frag_dma)).map_err(|e| e.to_string())?;
+        let at = pushbind::locate(&push, first(&p.shared_dma), first(&p.frag_dma)).map_err(|e| e.to_string())?;
+        if at.block != 0 {
+            return Err(format!("push-other-program: the programs' push block starts at +{:#x}", at.block));
+        }
+        // A program that leaves out its first fields says less of whose it is: then the block itself must be this description's.
+        if at.short {
+            pushbind::scratch_block(&push, &compiled.push).map_err(|e| e.to_string())?;
+        }
         let needs = manydraws::needs(p).into_iter().map(|(a, bytes)| {
             let b = f.bufs.iter().find(|b| b.va <= a && a + bytes as u64 <= b.va + 4 * b.words.len() as u64)
                 .ok_or_else(|| format!("refused: the driver's constants at {a:#x} are not in the compile"))?;
@@ -161,17 +178,35 @@ pub struct Draw {
     pub viewport: (u32, u32),
 }
 
-/// The programs a loading pass needs beside pm4's: vendor code, taken at run time from a file next to pm4's (never in git).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Reload(pub [u32; 19]);
+/// The programs a loading pass needs beside pm4's: vendor code, taken at run time from files next to pm4's (never in git). By the tile
+/// word they put the earlier picture in, which must be the one the pass's pipelines have colour 0 in.
+///
+/// Both load colour 0 through the target's state and clear RGBA16F and R32F, from the same four words: `reload3.bin` is capshare1's
+/// (`p3_ld_*`: colour 0 at word 0); `reload2.bin` is iOS's own, of the layout its pipelines are compiled for (word 2), in the grabs of three boots.
+/// They have the same fetch, word for word, and differ in the tile words they write; the descriptor that starts each has the same second word.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reload(pub BTreeMap<u32, Vec<u32>>);
+
+/// The fetch both start with: the target's state from the first word, the pixel's own texel.
+const RELOAD_FETCH: [u32; 8] = [0x4301_e1e0, 0xd091_a13a, 0x3380_303e, 0x4240_0008, 0x820d_0100, 0x8001_01dc, 0x0000_029c, 0x8004_0000];
 
 impl Reload {
-    /// `reload3.bin`: 76 bytes.
+    /// The files `dir` has; None where it has no good one.
     pub fn read(dir: &std::path::Path) -> Option<Reload> {
-        let b = std::fs::read(dir.join("reload3.bin")).ok()?;
-        let w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        // One program, whole: its end word is the last.
-        (b.len() == 76 && w.iter().position(|&x| x == 0x8000_031c) == Some(18)).then(|| Reload(w.try_into().unwrap()))
+        let at = [(0, "reload3.bin"), (2, "reload2.bin")].into_iter().filter_map(|(word, name)| {
+            let b = std::fs::read(dir.join(name)).ok()?;
+            let w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+            (b.len() % 4 == 0 && Reload::loads(&w) == Some(word)).then_some((word, w))
+        }).collect::<BTreeMap<_, _>>();
+        (!at.is_empty()).then_some(Reload(at))
+    }
+
+    /// The tile word such a program puts the picture in, from its first tile write (`passes::tile_write`, one word); None: not such a program,
+    /// or not one whole program.
+    pub fn loads(w: &[u32]) -> Option<u32> {
+        let whole = w.len() <= 19 && w.iter().position(|&x| x == 0x8000_031c) == Some(w.len().checked_sub(1)?);
+        let write = *w.get(8).filter(|_| whole && w[..8] == RELOAD_FETCH)?;
+        Some((write >> 18 & 1) << 1 | write >> 19 & 1)
     }
 }
 
@@ -275,11 +310,17 @@ fn swizzle(s: [u32; 4]) -> Result<String, String> {
     s.iter().map(|&c| "01rgba".chars().nth(c as usize).ok_or_else(|| format!("refused: ui-texture: swizzle {s:?}"))).collect()
 }
 
+/// Bytes of a texel of the formats [`image`] has an entry for (`MTLPixelFormat`): the one list of them.
+pub fn texel_bytes(format: u32) -> Option<u32> {
+    Some(match format { 1 | 10 => 1, 30 => 2, 55 | 70 | 80 => 4, 115 => 8, _ => return None })
+}
+
 /// The image entry of `t` at `va`, rows without gaps, or of the picture `outside`.
 ///
-/// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle).
+/// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle), RG8
+/// (capst `a_rg8_lin`, capui1 `s_rg8_*`; nearest filter only, but the filter is the sampler's).
 fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
-    if ![1, 10, 55, 70, 80, 115].contains(&t.format) {
+    if texel_bytes(t.format).is_none() {
         return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
     }
     let (f, s) = mtlstate::texture_from_metal(t.format, &swizzle(t.swizzle)?).map_err(|e| format!("refused: ui-texture: {e}"))?;
@@ -293,6 +334,11 @@ fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], Strin
         return Err(format!("refused: ui-texture: {} bytes of a {}x{} texture of format {}", t.bytes.len(), t.width, t.height, t.format));
     }
     texstate::guest_linear_image(va, need.next_multiple_of(0x1000), 0, t.width, t.height, f, &s, row, 1).map_err(|e| format!("refused: ui-texture: {e}"))
+}
+
+/// The triangles of a pass, those of every instance.
+pub fn triangles(draws: &[Draw]) -> u64 {
+    draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum()
 }
 
 /// Writes `words` at `va` in `s`.
@@ -326,7 +372,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if ui.width == 0 || ui.height == 0 || ui.width > TARGET.0 || ui.height > TARGET.1 {
         return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, TARGET.0, TARGET.1));
     }
-    if ui.format != BGRA8 {
+    if ui.format != BGRA8 && (ui.format != RGBA8 || ui.load || !ui.undefined) {
         return Err(format!("refused: ui-target-format: MTLPixelFormat {}", ui.format));
     }
     if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
@@ -374,8 +420,12 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     }).collect();
 
     // The limits of the other iOS passes (no repeated full-screen count there either).
-    let triangles: u64 = ui.draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum();
-    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles, target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
+    let triangles = triangles(&ui.draws);
+    let most = pipes.triangles.min(TRIANGLES_MOST);
+    if triangles > most {
+        return Err(format!("refused: ui-limit: {triangles} triangles in one pass (at most {most})"));
+    }
+    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
     if ui.draws.is_empty() {
         return Err("refused: ui-empty: no draw".into());
     }
@@ -453,6 +503,9 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     // One end-of-tile program for the pass: all its pipelines must have colour 0 in the same word.
     let mut colour0 = ui.pipes.iter().zip(&used).filter(|(_, u)| **u).filter_map(|(p, _)| p.colour0);
     let c0 = colour0.next().ok_or("refused: ui-tile: no compile shows where colour 0 lies in the tile")?;
+    if ui.format == RGBA8 && c0 != 0 {
+        return Err("refused: ui-target-format: RGBA8 with other colours behind it".into());
+    }
     if let Some(other) = colour0.find(|&o| o != c0) {
         return Err(format!("refused: ui-tile: colour 0 lies at tile word {c0} for one pipeline, at {other} for another"));
     }
@@ -534,14 +587,11 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
     let inputs = base.inputs()?;
     let spill = Some(spill_va());
     let mut blocks = if ui.load {
-        if c0 != 0 {
-            return Err(format!("refused: ui-load: the reload program puts the earlier picture at tile word 0, the pipelines have colour 0 at {c0}"));
-        }
         // 3D +0x4c / +0x50 bit 6: some attachment is cleared in memory; here c0 is loaded and the others never reach memory.
         for w in snap.parts.get_mut("3D").and_then(|w| w.get_mut(0x4c / 4..0x54 / 4)).ok_or("refused: ui-base: no 3D +0x4c")? {
             *w &= !0x40;
         }
-        let r = reload.ok_or("refused: ui-load: no reload3.bin beside pm4's files")?;
+        let r = reload.and_then(|r| r.0.get(&c0)).ok_or_else(|| format!("refused: ui-load: no program beside pm4's files that loads tile word {c0}"))?;
         atts[0].load = LoadOp::Load;
         // As the vendor's pass without a texture has it: the target's state at 0xf040011000, its copy at + 0x40, both named by
         // 04001100 / 04001104. `ReplayKicker::finish` writes the words of the target; these places are pm4's own texture, unused here.
@@ -550,7 +600,14 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         let mut b = passes::ios_pass_atts(target.0, target.1, true, spill, &atts, &[], &places, &inputs, Some(&l)).map_err(e)?;
         // The reload program of three attachments is not that of one, and it lies where the clear program does.
         b.retain(|b| !["clear program", "reload program", "second target image state"].contains(&b.name));
-        b.push(passes::IosBlock { va: smelt_cmd::fixed::U_BG, words: r.0.to_vec(), origin: passes::IosOrigin::Input, name: "reload program" });
+        b.push(passes::IosBlock { va: smelt_cmd::fixed::U_BG, words: r.clone(), origin: passes::IosOrigin::Input, name: "reload program" });
+        b
+    } else if ui.format == RGBA8 {
+        // The vendor's words of colour 0 alone and dontCare; pm4's clear program still runs, as it did in shadow110.
+        atts[0].load = LoadOp::DontCare;
+        let mut b = passes::ios_pass_atts(target.0, target.1, true, spill, &atts[..1], &[], &places, &inputs, None).map_err(e)?;
+        b.extend([(places.clear_values, vec![0; 4], "clear values"), (places.second_word, vec![places.second_word_base], "second DMA word")]
+            .map(|(va, words, name)| passes::IosBlock { va, words, origin: passes::IosOrigin::Ours, name }));
         b
     } else {
         passes::ios_pass_atts(target.0, target.1, true, spill, &atts, &[], &places, &inputs, None).map_err(e)?
@@ -877,7 +934,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                     let (t, o) = (&ui.textures[ti], outside.textures.get(&ti));
                     let (w, h) = ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1);
                     let (va, row) = (e[2] as u64 | ((e[3] & 0xff) as u64) << 32, (e[3] >> 14 & 0xffff) as u64 + 1);
-                    let bpp = match t.format { 1 | 10 => 1, 115 => 8, _ => 4 };
+                    let bpp = texel_bytes(t.format).ok_or_else(|| no(at(&format!("texture {slot} of format {}", t.format))))?;
                     if (w, h) != (t.width, t.height) || row < w as u64 {
                         return Err(no(at(&format!("texture {slot}'s entry is {w}x{h}, rows of {row}, of a {}x{} one", t.width, t.height))));
                     }
@@ -885,7 +942,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                         // `image` below holds its rows to its memory.
                         Some(o) if o.va == va => {}
                         Some(o) => return Err(no(at(&format!("texture {slot}'s texels are at {va:#x}, the picture at {:#x}", o.va)))),
-                        None => follow(va, row * h as u64 * bpp, &|| at(&format!("texture {slot}'s texels")))?,
+                        None => follow(va, row * h as u64 * bpp as u64, &|| at(&format!("texture {slot}'s texels")))?,
                     }
                     if va % 0x1000 != 0 || image(t, va, o).as_ref() != Ok(&e) {
                         return Err(no(at(&format!("texture {slot}'s entry {e:08x?} is not its own"))));
@@ -1056,6 +1113,129 @@ pub(crate) mod tests {
         assert_eq!(vcown::colour0(&rd(&s, smelt_cmd::fixed::U_EOR, 10).unwrap()), Some(0));
     }
 
+    /// A pipeline of iOS's own passes in `s` as a scratch compile of it would be: `s` with one draw of it, and a kick that names that draw.
+    fn as_compile(s: &Snapshot, p: &multi::Pipeline, push: &[u32]) -> Snapshot {
+        const RECORD: u64 = 0x80_7100_0000;
+        let small = Rect { x: 0, y: 0, w: 16, h: 16 };
+        let draw = multi::Draw { pipe: 0, push: Some(push.to_vec()), buffers: vec![vfetch::Buffer { stride: 48, va: 0x80_0030_0000, size: 1 << 20 }; p.fetch.bindings.len()], topology: Topology::Triangles, index: None, count: 3, instances: 1, first: 0, base_vertex: 0,
+            scissor: small, viewport: Viewport::flipped(16, 16) };
+        let pass = multi::Pass { pipes: vec![p.clone()], draws: vec![draw], width: 16, height: 16, samples: 1, pass_words: vec![0; 5], prologue: None };
+        let at = Place { stream: 0xeb_00f0_0000, consts: 0x80_7000_0000, pds_data: 0xda_00f0_0000 };
+        let b = multi::build(&pass, &at).unwrap();
+        let mut s = s.clone();
+        s.bufs.extend([at.stream, at.consts, at.pds_data, RECORD].map(|va| Buf { va, flags: FLAGS, words: vec![0; 0x400] }));
+        for (va, w) in manydraws::writes(&b) { put(&mut s, va, &w, "test").unwrap() }
+        let ta = s.parts.get_mut("TA").unwrap();
+        let was = (ta[6] as u64 | (ta[7] as u64) << 32) & MASK40;
+        (ta[6], ta[7]) = (RECORD as u32, ta[7] & !0xff | 0x80);
+        let mut r = rd(&s, was, 4).unwrap();
+        [r[0], r[2]] = manydraws::state_record(&b);
+        put(&mut s, RECORD, &r, "test").unwrap();
+        s.bufs.sort_by_key(|b| b.va);
+        s
+    }
+
+    /// iOS's pipelines whose fragment program loads its push block from the second field on, as ui4's refused compile does ("Fragment program loads
+    /// (38, d)"): the description is theirs, for the field left out holds what it says. They compile, and their passes read as recorded.
+    #[test]
+    fn a_program_may_leave_out_its_first_field() {
+        let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
+        let (mut n, mut seen) = (Compared::default(), std::collections::HashSet::new());
+        for (name, s) in &g {
+            for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
+                for o in (0..b.words.len()).step_by(512) {
+                    let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
+                    let first = |p: &multi::Pipeline| p.frag_dma.iter().find_map(|d| match d.src { Src::Push(o) => Some((o, d.words)), _ => None });
+                    let Some(i) = r.pass.pipes.iter().position(|p| first(p) == Some((0x38, 0xd))) else { continue };
+                    if !seen.insert((name.split(' ').next_back().map(str::to_owned), b.va + 4 * o as u64, b.words[o..o + r.stream_words].to_vec())) { continue }
+                    let push = pushbind::grabs::skipped_first();
+                    // The buffer at 48 was pushed though the program does not load it: an address, on what the shader's buffer needs.
+                    let mut block = Vec::new();
+                    for d in &r.pass.draws {
+                        block = d.push.clone().unwrap_or(block);
+                        if d.pipe == i { assert_eq!((block[13], block[12] % 16), (0x7f, 0), "{name}") }
+                    }
+                    let scratch = pushbind::grabs::scratch_words(&push);
+                    let f = vcown::find_programs(&as_compile(s, &r.pass.pipes[i], &scratch));
+                    let Ok(mut f) = f else { println!("UI {name}: {}", f.unwrap_err()); continue };
+                    f.colour0 = written(&f.fragment.1);
+                    let mut pipes = Pipes::default();
+                    let pipe = pipes.add(&f, push.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    // The same programs with a block that is not the description's are another pipeline's.
+                    let mut wrong = scratch.clone();
+                    (wrong[12], wrong[13]) = (0x0050_0d24, 0);
+                    let mut g = vcown::find_programs(&as_compile(s, &r.pass.pipes[i], &wrong)).unwrap();
+                    g.colour0 = f.colour0;
+                    assert!(Pipes::default().add(&g, push).unwrap_err().contains("push-other-program"));
+                    let kept = [Kept { pipe, usc: usc(&|a, k| rd(s, a, k), &r.pass.pipes[i]).unwrap() }];
+                    let rec = Recording { s, index: Default::default() };
+                    let (ui, taken) = match translate(&rec, &r.pass, &kept) { Ok(x) => x, Err(e) => { println!("UI {name}: {e}"); continue } };
+                    let job = build(&base, &pipes, &ui, None).unwrap();
+                    let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+                    let (desc, finished) = kicker.finish(&job.snap, false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                    check(&base, &finished, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+                    compare(&rec, &r.pass, &taken, &finished, &ui, &mut n);
+                    n.passes += 1;
+                }
+            }
+        }
+        println!("UI first field left out: {n:?}");
+        if !g.is_empty() { assert!(n.passes > 0) }
+    }
+
+    /// iOS's instanced draws (without stencil), whose pipelines no scratch draw was recorded of: as jobs of ours they read as recorded, the number
+    /// of instances included. And that number is what the recording's own data say: a draw of 4 corners an instance reads 16 bytes for each,
+    /// and what it reads next starts right behind them.
+    #[test]
+    fn instanced_draws_read_the_same() {
+        let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
+        let (mut n, mut seen, mut numbers) = (Compared::default(), std::collections::HashSet::new(), std::collections::BTreeSet::new());
+        let mut not: BTreeMap<String, usize> = BTreeMap::new();
+        for (name, s) in &g {
+            for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
+                for o in (0..b.words.len()).step_by(512) {
+                    let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
+                    if !seen.insert((name.split(' ').next_back().map(str::to_owned), b.va + 4 * o as u64, b.words[o..o + r.stream_words].to_vec())) { continue }
+                    let mut push = Vec::new();
+                    let (mut pipes, mut kept, mut done) = (Pipes::default(), Vec::new(), std::collections::HashSet::new());
+                    for d in &r.pass.draws {
+                        push = d.push.clone().unwrap_or(push);
+                        let p = &r.pass.pipes[d.pipe];
+                        if d.instances < 2 { continue }
+                        if (d.topology, d.count) == (Topology::Strip, 4) {
+                            let at = |i: usize| push[i] as u64 | (push[i + 1] as u64) << 32;
+                            assert_eq!(at(0) - at(2), 16 * d.instances as u64, "{name}");
+                            numbers.insert(d.instances);
+                        }
+                        if !done.insert(d.pipe) { continue }
+                        let why = if p.state.stencil.is_some() { Err("a stencil pipeline".to_string()) } else {
+                            let f = vcown::find_programs(&as_compile(s, p, &push)).map_err(|e| format!("find: {e}"));
+                            f.and_then(|mut f| {
+                                f.colour0 = written(&f.fragment.1);
+                                let d = pushbind::grabs::describe_loads(p).ok_or("no description")?;
+                                Ok(Kept { pipe: pipes.add(&f, d)?, usc: usc(&|a, k| rd(s, a, k), p).ok_or("a program is not in the dump")? })
+                            })
+                        };
+                        match why { Ok(k) => kept.push(k), Err(e) => *not.entry(e.chars().take(80).collect()).or_default() += 1 }
+                    }
+                    if kept.is_empty() { continue }
+                    let rec = Recording { s, index: Default::default() };
+                    let (ui, taken) = translate(&rec, &r.pass, &kept).unwrap();
+                    assert!(ui.draws.iter().any(|d| d.instances > 1));
+                    let job = build(&base, &pipes, &ui, None).unwrap();
+                    let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+                    let (desc, finished) = kicker.finish(&job.snap, false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                    check(&base, &finished, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+                    compare(&rec, &r.pass, &taken, &finished, &ui, &mut n);
+                    n.passes += 1;
+                }
+            }
+        }
+        println!("UI instanced: {n:?}, instances {numbers:?}");
+        for (e, k) in &not { println!("UI   instanced, not taken {k}: {e}") }
+        if !g.is_empty() { assert!(n.passes > 0 && numbers.len() >= 3) }
+    }
+
     /// A recording's memory. The dumps never hold iOS's own vertex, index and constant buffers (the CPU cannot read them), so there every
     /// word is made from its address: a job that reads it from any other place than the recording does shows at once. Index buffers get
     /// indices below the number of vertices.
@@ -1138,7 +1318,7 @@ pub(crate) mod tests {
                         let (element, word) = (push[f.offset as usize / 4], push[f.offset as usize / 4 + 1]);
                         // Without its entry (a dump of limited size) the size is made up.
                         let (w, h) = rd(s, IMAGES + 0x20 * element as u64, 8).map_or((64, 48), |e| ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1));
-                        let bpp = match word >> 16 { 1 | 10 => 1, 115 => 8, 55 | 70 | 80 => 4, _ => return Err("a texture format without a linear entry") };
+                        let Some(bpp) = texel_bytes(word >> 16) else { return Err("a texture format without a linear entry") };
                         let n = (w * h * bpp) as usize;
                         ui.textures.push(Texture { format: word >> 16, swizzle: [2, 3, 4, 5], width: w, height: h, word, bytes: Arc::new((0..n).map(|i| (i * 7 + ui.textures.len()) as u8).collect()) });
                         textures.insert((f.stage, slot), ui.textures.len() - 1);
@@ -1324,13 +1504,13 @@ pub(crate) mod tests {
         assert!(n.passes > 0);
     }
 
-    /// A small recorded pass, finished: what the check is tried on.
-    fn small(load: bool) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
+    /// A small recorded pass, finished: what the check is tried on. `load`: it loads colour 0, at this tile word.
+    fn small(load: Option<u32>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
         let (dir, base) = base()?;
         let g = grabs();
         let (pipes, kept) = compiles(&g);
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
-        let reload = Reload([1; 19]);
+        let reload = Reload(BTreeMap::from([(0, vec![1; 19]), (2, loader(&g).map_or(vec![2; 18], |l| l.0))]));
         for (_, s) in &g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
@@ -1339,11 +1519,11 @@ pub(crate) mod tests {
                     let Ok((mut ui, _)) = translate(&rec, &r.pass, &kept) else { continue };
                     if ui.draws.len() < 3 || ui.textures.len() < 2 || ui.pipes.len() < 2 { continue }
                     ui.draws.truncate(3);
-                    ui.load = load;
-                    // The reload program and capshare1's pass keep colour 0 at tile word 0.
-                    if load { ui.pipes.iter_mut().for_each(|p| p.colour0 = Some(0)) }
+                    ui.load = load.is_some();
+                    // capshare1's pass keeps colour 0 at tile word 0, these pipelines at 2.
+                    if load.is_some() { ui.pipes.iter_mut().for_each(|p| p.colour0 = load) }
                     let job = build(&base, &pipes, &ui, Some(&reload)).unwrap();
-                    let (desc, s) = kicker.finish(&job.snap, load).map_err(|e| format!("{e:?}")).unwrap();
+                    let (desc, s) = kicker.finish(&job.snap, ui.load).map_err(|e| format!("{e:?}")).unwrap();
                     return Some((base, pipes, ui, job, desc, s));
                 }
             }
@@ -1351,11 +1531,140 @@ pub(crate) mod tests {
         None
     }
 
+    /// iOS's own program for a pass that loads colour 0 and has RGBA16F and R32F behind it, and in how many grabs a descriptor of the second word
+    /// 000f0004 (capshare1's `p3_ld_*` has the same) names it.
+    fn loader(g: &[(String, Snapshot)]) -> Option<(Vec<u32>, usize)> {
+        let mut found: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
+        for (_, s) in g {
+            let mut here = std::collections::BTreeSet::new();
+            for w in s.bufs.iter().filter(|b| b.va >> 32 == 0xda).flat_map(|b| b.words.chunks_exact(4)).filter(|w| w[1] == 0x000f_0004) {
+                let Some(p) = rd(s, USC + ((w[0] as u64) << 2), 19) else { continue };
+                let Some(n) = p.iter().position(|&x| x == 0x8000_031c) else { continue };
+                if Reload::loads(&p[..=n]).is_some() { here.insert(p[..=n].to_vec()); }
+            }
+            for p in here { *found.entry(p).or_default() += 1 }
+        }
+        assert!(found.len() <= 1, "{found:08x?}");
+        found.pop_first()
+    }
+
+    /// RG8 in rows: the entries of three captures whose pictures were right, but for the address (word 2 and the low byte of word 3).
+    #[test]
+    fn an_rg8_entry_is_the_captured_one() {
+        for (w, h, want) in [(129, 129, [0x0003_8364, 0x0002_0004, 0, 0x4020_0000, 0x200, 0, 0, 0]), (23, 23, [0xb003_8364, 0x0000_5800, 0, 0x4005_8000, 0x200, 0, 0, 0]),
+            (16, 16, [0x7803_8364, 0x0000_3c00, 0, 0x4003_c000, 0x200, 0, 0, 0u32])] {
+            let t = Texture { format: 30, swizzle: [2, 3, 4, 5], width: w, height: h, word: 0, bytes: Arc::new(vec![0; (2 * w * h) as usize]) };
+            let mut e = image(&t, 0x80_0037_4000, None).unwrap();
+            assert_eq!((e[2], e[3] & 0xff), (0x0037_4000, 0x80));
+            (e[2], e[3]) = (0, e[3] & !0xff);
+            assert_eq!(e, want, "{w}x{h}");
+        }
+        assert_eq!([1, 10, 30, 55, 70, 80, 115, 542].map(texel_bytes), [Some(1), Some(1), Some(2), Some(4), Some(4), Some(4), Some(8), None]);
+    }
+
+    /// The display's pass into RGBA8, against the job that drew it right on the phone (shadow110): everything that names or describes the target.
+    #[test]
+    fn an_rgba8_target_has_the_words_that_ran() {
+        let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
+        let ran = PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/shadow1/kick/shadow110/smelt-kick/0");
+        let (Ok(ran), false) = (Snapshot::load_tri(&ran), g.is_empty()) else { return println!("SKIP: no shadow110 or grabs") };
+        let (pipes, kept) = compiles(&g);
+        let pipe = kept.iter().find(|k| k.pipe.colour0 == Some(0)).unwrap().pipe.clone();
+        let (mut buffers, mut textures) = (BTreeMap::new(), BTreeMap::new());
+        for f in &pipe.push.fields {
+            match f.kind {
+                Kind::Buffer { slot, .. } => { buffers.insert((f.stage, slot), Bind { buffer: 0, offset: 0 }); }
+                Kind::Texture { slot } => { textures.insert((f.stage, slot), 0); }
+                _ => {}
+            }
+        }
+        let draw = Draw { pipe: 0, buffers, textures, samplers: BTreeMap::new(), topology: Topology::Strip, index: None, count: 4, instances: 1, first: 0, base_vertex: 0,
+            scissor: Rect { x: 0, y: 0, w: 780, h: 1740 }, viewport: TARGET };
+        let texture = Texture { format: 80, swizzle: [2, 3, 4, 5], width: 780, height: 1740, word: 0x0050_0d24, bytes: Arc::new(vec![7; 780 * 1740 * 4]) };
+        let mut ui = Ui { width: 780, height: 1740, format: RGBA8, load: false, undefined: true, pipes: vec![pipe], draws: vec![draw], buffers: vec![Arc::new(vec![0; 0x1000])],
+            textures: vec![texture], samplers: vec![] };
+        let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        crate::iosgpu::Kicker::set_format(&mut kicker, RGBA8).unwrap();
+        let job = build(&base, &pipes, &ui, None).unwrap();
+        let (desc, s) = kicker.finish(&job.snap, false).map_err(|e| format!("{e:?}")).unwrap();
+        check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+        assert_eq!(s.parts["3D"], ran.parts["3D"]);
+        assert_eq!(desc.target.format, smelt_cmd::desc::Format::Rgba8);
+        // Beside the target's: the tile words of the clear and the reload program, and the clear program.
+        for (a, n) in [(smelt_cmd::fixed::U_EOR, 10), (0xf0_4003_1000, 10), (PDS + smelt_cmd::fixed::P_BG_DESC as u64, 2), (PDS + smelt_cmd::fixed::P_EOT_DESC as u64, 2),
+            (PDS + smelt_cmd::fixed::P_EOT_CODE as u64, 2), (smelt_cmd::fixed::U_BG, 12)] {
+            assert_eq!(rd(&s, a, n), rd(&ran, a, n), "{a:#x}");
+        }
+        // As BGRA8 it is another job, and neither a loaded one nor one with colours behind is taken.
+        crate::iosgpu::Kicker::set_format(&mut kicker, BGRA8).unwrap();
+        assert_ne!(rd(&kicker.finish(&job.snap, false).map_err(|e| format!("{e:?}")).unwrap().1, 0xf0_4003_1000, 10), rd(&ran, 0xf0_4003_1000, 10));
+        ui.load = true;
+        assert!(build(&base, &pipes, &ui, None).unwrap_err().contains("ui-target-format"));
+        (ui.load, ui.pipes[0].colour0) = (false, Some(2));
+        assert!(build(&base, &pipes, &ui, None).unwrap_err().contains("ui-target-format"));
+    }
+
+    /// The limit is 1000 unless a run asks for more, and what it asks for has an end.
+    #[test]
+    fn the_triangle_limit_moves_only_by_a_switch() {
+        let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+        let d = ui.draws[0].clone();
+        let one = triangles(&ui.draws[..1]);
+        let mut of = |pipes: &Pipes, n: u64| {
+            ui.draws = vec![d.clone(); 2];
+            ui.draws[1].instances = (n / one) as u32 - 1;
+            assert_eq!(triangles(&ui.draws), n / one * one);
+            build(&base, pipes, &ui, None).map(|_| ()).map_err(|e| e.split(" (").next().unwrap().to_owned())
+        };
+        let over = |r: Result<(), String>| r.is_err_and(|e| e.starts_with("refused: ui-limit"));
+        assert_eq!(pipes.triangles, 1000);
+        assert_eq!(of(&pipes, 990), Ok(()));
+        assert!(over(of(&pipes, 1100)));
+        pipes.triangles = 2000;
+        assert_eq!(of(&pipes, 1990), Ok(()));
+        assert!(over(of(&pipes, 2100)));
+        pipes.triangles = u64::MAX;
+        assert_eq!(of(&pipes, 3990), Ok(()));
+        assert!(over(of(&pipes, 4100)));
+    }
+
+    /// The loading program of the layout iOS's pipelines are compiled for: it writes the word they have colour 0 in. And a job made with it: the
+    /// job of the other layout but for that program, the stored word, and nothing else.
+    #[test]
+    fn a_pass_loads_the_word_its_pipelines_have() {
+        let g = grabs();
+        let Some((program, n)) = loader(&g) else { return println!("SKIP: no recorded grabs") };
+        println!("UI iOS's loading program: {} words, in {n} grabs", program.len());
+        assert!(n >= 3);
+        assert_eq!(Reload::loads(&program), Some(2));
+        let mut cut = program.clone();
+        cut.pop();
+        assert_eq!((Reload::loads(&cut), Reload::loads(&[0; 19]), Reload::loads(&[])), (None, None, None));
+        // The captured loader of the other layout.
+        let out = PathBuf::from(std::env::var("PVRSP").unwrap()).join("capshare1/out");
+        if let Ok(c) = Snapshot::load_capture(&out, "p3_ld_780x1740") {
+            assert_eq!(Reload::loads(&rd(&c, smelt_cmd::fixed::U_BG, 19).unwrap()), Some(0));
+        }
+        let (Some((base, pipes, ui, job, desc, s)), Some((.., other))) = (small(Some(2)), small(Some(0))) else { return println!("SKIP: no pm4") };
+        check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+        assert_eq!(rd(&s, smelt_cmd::fixed::U_BG, 18).unwrap(), program);
+        assert_eq!(vcown::colour0(&rd(&s, smelt_cmd::fixed::U_EOR, 10).unwrap()), Some(2));
+        assert_eq!(s.parts, other.parts);
+        let differ: Vec<u64> = s.bufs.iter().zip(&other.bufs).flat_map(|(a, b)| {
+            assert_eq!(a.va, b.va);
+            a.words.iter().zip(&b.words).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| a.va + 4 * i as u64).collect::<Vec<_>>()
+        }).collect();
+        assert!(differ.iter().all(|a| *a == STORE || (smelt_cmd::fixed::U_BG..smelt_cmd::fixed::U_BG + 76).contains(a)), "{differ:x?}");
+        // Without a program for the word there is no job.
+        let e = build(&base, &pipes, &ui, Some(&Reload(BTreeMap::from([(0, vec![1; 19])])))).unwrap_err();
+        assert!(e.starts_with("refused: ui-load"), "{e}");
+    }
+
     /// Every word of the job that names an address, moved off by a lot: the check must say no to each. What it lets through is listed, and
     /// is no address.
     #[test]
     fn no_wrong_address_passes_the_check() {
-        let Some((base, pipes, ui, mut job, desc, s)) = small(false) else { return println!("SKIP: no recorded grabs") };
+        let Some((base, pipes, ui, mut job, desc, s)) = small(None) else { return println!("SKIP: no recorded grabs") };
         let hidden = crate::pvrexec::reserved(&desc);
         let run = |s: &Snapshot, job: &Job| check(&base, s, job, &ui, &pipes, &desc, &hidden);
         println!("UI {:?}", run(&s, &job).unwrap());
@@ -1412,7 +1721,7 @@ pub(crate) mod tests {
     fn a_loading_pass_has_the_vendors_words() {
         let out = PathBuf::from(std::env::var("PVRSP").unwrap_or_default()).join("capshare1/out");
         let Ok(cap) = Snapshot::load_capture(&out, "p3_ld_780x1740") else { return println!("SKIP: no capshare1") };
-        let Some((base, pipes, ui, job, desc, s)) = small(true) else { return println!("SKIP: no recorded grabs") };
+        let Some((base, pipes, ui, job, desc, s)) = small(Some(0)) else { return println!("SKIP: no recorded grabs") };
         check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
         let (ours, theirs) = (&s.parts["3D"], &cap.parts["3D"]);
         let differ: Vec<usize> = (0..ours.len()).filter(|&i| ours[i] != theirs[i]).map(|i| 4 * i).collect();

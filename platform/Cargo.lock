@@ -601,6 +601,7 @@ name = "smelt-platform"
 version = "0.1.0"
 dependencies = [
  "log",
+ "metal2vulkan",
  "parking_lot",
  "reims-vgpu",
  "reims-vgpu-graphics",

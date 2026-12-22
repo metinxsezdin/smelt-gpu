@@ -310,29 +310,77 @@ impl Push {
     }
 }
 
+/// The scratch draw's push block, found: its address, and whether some program leaves out the first of its stage's fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Located {
+    pub block: u64,
+    pub short: bool,
+}
+
 /// The address of the scratch draw's push block. `vertex` and `fragment`: the first DMA of the shared PDS program (the vertex
 /// stage's push) and of the fragment stage's PDS program, as (source address, words); `None` where a program has none.
 ///
-/// The vendor's compiler loads each stage's bytes from the first field to the end metal2vulkan states (all 16 scratch draws), so
-/// a program cached under a pipeline that pushes other bytes is refused here. Two descriptions can name the same bytes with
-/// other fields in them: this does not replace a right key.
-pub fn locate(push: &Push, vertex: Option<(u64, u32)>, fragment: Option<(u64, u32)>) -> Result<u64, Refusal> {
-    let mut at = None;
+/// The vendor's compiler loads each stage's bytes up to the end metal2vulkan states, from the first field on, or from a later one where the
+/// shader has no use for those before it: of 370 pipelines of iOS's own in the grabs 358 load all of a description, 6 leave out its first field
+/// (fixed_frag's buffer at 48, a colour at 8), which their blocks hold all the same, and 6 fit none. A program cached under a pipeline that pushes other bytes is refused
+/// here. Two descriptions can name the same bytes with other fields in them: this does not replace a right key, and where fields are left out
+/// ([`Located::short`]) the block must be looked at too ([`scratch_block`]).
+pub fn locate(push: &Push, vertex: Option<(u64, u32)>, fragment: Option<(u64, u32)>) -> Result<Located, Refusal> {
+    let mut at: Option<Located> = None;
     for (stage, dma) in [(Stage::Vertex, vertex), (Stage::Fragment, fragment)] {
         let want = push.loads(stage);
         let other = || Refusal::OtherProgram(format!("{stage:?} program loads {dma:x?}, the description's bytes are {want:?}"));
-        let (va, (first, end)) = match (dma, want) {
+        let (va, words, first, end) = match (dma, want) {
             (None, None) => continue,
-            (Some((va, words)), Some(w)) if 4 * words == w.1 - w.0 => (va, w),
+            (Some((va, words)), Some((first, end))) => (va, words, first, end),
             _ => return Err(other()),
         };
-        let block = va.checked_sub(first.into()).ok_or_else(other)?;
-        if end > push.len || at.is_some_and(|a| a != block) {
+        let from = words.checked_mul(4).and_then(|n| end.checked_sub(n)).ok_or_else(other)?;
+        if from != first && !push.fields.iter().any(|f| f.stage == stage && f.offset == from) {
             return Err(other());
         }
-        at = Some(block);
+        let block = va.checked_sub(from.into()).ok_or_else(other)?;
+        if end > push.len || at.is_some_and(|a| a.block != block) {
+            return Err(other());
+        }
+        at = Some(Located { block, short: from != first || at.is_some_and(|a| a.short) });
     }
     at.ok_or_else(|| Refusal::OtherProgram("no stage pushes anything".into()))
+}
+
+/// What reims' `render_pipeline::scratch_draw` binds at every index: one zeroed buffer of this length, a 16x16 texture of this format,
+/// and one default sampler, whose word is 0.
+const SCRATCH_LENGTH: u64 = 1 << 20;
+const SCRATCH_FORMAT: u32 = 70;
+
+/// Whether `block` is what the scratch draw of a pipeline described by `push` was given: every field holds what that draw binds, every other
+/// byte of the description's is zero.
+pub fn scratch_block(push: &Push, block: &[u32]) -> Result<(), Refusal> {
+    let mut left = block.get(..push.len as usize / 4).ok_or_else(|| Refusal::Description(format!("{} words of the scratch block", block.len())))?.to_vec();
+    let mut buffer = None;
+    for f in &push.fields {
+        let i = f.offset as usize / 4;
+        let no = || Refusal::OtherProgram(format!("{:?} {:?} at +{:#x} of the scratch block is {:08x?}", f.stage, f.kind, f.offset, &block[i..(i + 2).min(block.len())]));
+        let pair = || Some(*block.get(i)? as u64 | (*block.get(i + 1)? as u64) << 32);
+        let ok = match f.kind {
+            Kind::Buffer { .. } => pair().is_some_and(|v| v.wrapping_add(BIAS) >> 32 == 0x80 && *buffer.get_or_insert(v) == v),
+            Kind::Bounds { .. } => pair() == Some(SCRATCH_LENGTH << 32),
+            Kind::Texture { .. } => pair().is_some_and(|v| v as u32 != 0 && (v >> 48) as u32 == SCRATCH_FORMAT),
+            Kind::Sampler { .. } => pair().is_some_and(|v| v != 0 && v < SAMPLERS as u64),
+            Kind::ZeroAddress => pair().is_some_and(|v| v >> 32 == 0x80 && v % 16 == 0),
+            Kind::ConstexprSampler => (1..SAMPLERS).contains(&block[i]),
+            Kind::FetchedColor { .. } => block[i] == IN_PLACE,
+            Kind::Other(n) => return Err(Refusal::Field(n)),
+        };
+        if !ok {
+            return Err(no());
+        }
+        left[i..i + f.kind.size() as usize / 4].fill(0);
+    }
+    match left.iter().position(|&x| x != 0) {
+        Some(i) => Err(Refusal::OtherProgram(format!("+{:#x} of the scratch block is {:#x}, no field's", 4 * i, left[i]))),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -440,11 +488,15 @@ mod tests {
     fn a_block_is_located_only_for_its_own_program() {
         let p = parse(EDR);
         const V: Option<(u64, u32)> = Some((0x80_01e1_5000, 2));
-        assert_eq!(locate(&p, V, Some((0x80_01e1_5008, 22))), Ok(0x80_01e1_5000));
+        const AT: u64 = 0x80_01e1_5000;
+        assert_eq!(locate(&p, V, Some((0x80_01e1_5008, 22))), Ok(Located { block: AT, short: false }));
+        // From a later field on, to the same end; not from between two fields.
+        assert_eq!(locate(&p, V, Some((AT + 16, 20))), Ok(Located { block: AT, short: true }));
+        assert!(locate(&p, V, Some((AT + 12, 21))).is_err());
         for (v, f) in [(V, None), (None, Some((0x80_01e1_5008, 22))), (V, Some((0x80_01e1_5008, 21))), (V, Some((0x80_01e1_5010, 22))), (V, Some((0, 22)))] {
             assert!(matches!(locate(&p, v, f), Err(Refusal::OtherProgram(_))), "{v:x?} {f:x?}");
         }
-        assert_eq!(locate(&parse("0-8 b2@0 | -"), V, None), Ok(0x80_01e1_5000));
+        assert_eq!(locate(&parse("0-8 b2@0 | -"), V, None), Ok(Located { block: AT, short: false }));
         assert!(matches!(locate(&Push::default(), None, None), Err(Refusal::OtherProgram(_))));
     }
 }
@@ -513,9 +565,6 @@ pub(crate) mod grabs {
     const PDS: u64 = 0xda_0000_0000;
     const GEN: u64 = 0x80_0000_0000;
     const MASK40: u64 = 0xff_ffff_ffff;
-    /// What reims' `render_pipeline::scratch_draw` binds at every index: one zeroed buffer of this length, a 16x16 RGBA8
-    /// texture of its own at each slot, and one default sampler, whose word is 0.
-    const SCRATCH_LENGTH: u64 = 1 << 20;
     /// metal2vulkan's word of an RGBA8 texture (docs/RESOURCE-ID.md): the format, and per channel the border colours that read 1:
     /// red, green and blue for opaque white, alpha for both opaque ones.
     const RGBA8_WORD: u32 = 70 << 16 | 1 << 2 | 1 << 5 | 1 << 8 | 0b110 << 9;
@@ -617,8 +666,42 @@ pub(crate) mod grabs {
         use smelt_cmd::multi::{Dma, Src};
         let first = |d: &[Dma]| d.iter().find_map(|d| match d.src { Src::Push(o) => Some((o as u64, d.words)), _ => None });
         let (v, f) = (first(&c.pipeline.shared_dma), first(&c.pipeline.frag_dma));
-        DESCRIPTIONS.iter().chain(&MORE).map(|d| parse(d)).find(|p| locate(p, v, f).is_ok()
+        DESCRIPTIONS.iter().chain(&MORE).map(|d| parse(d)).find(|p| locate(p, v, f).is_ok_and(|l| !l.short)
             && write(p, &resources(p, None, &c.push), &c.push).is_ok_and(|b| b.words == c.push[..b.words.len()] && c.push[b.words.len()..].iter().all(|&x| x == 0)))
+    }
+
+    /// The fixed pair's description whose fragment program iOS's grabs have from the second field on: (0x38, 0xd).
+    pub(crate) fn skipped_first() -> Push {
+        let mut p = parse(DESCRIPTIONS.iter().find(|d| d.ends_with("44-108 b1@48 b2@56 t3@64 s0@72")).unwrap());
+        p.bindings = vec![Binding { binding: 0, slot: 1, stride: Some(48) }];
+        p
+    }
+
+    /// A block as the scratch draw of `p` is given.
+    pub(crate) fn scratch_words(p: &Push) -> Vec<u32> {
+        let mut w = vec![0; 64];
+        for f in &p.fields {
+            let i = f.offset as usize / 4;
+            match f.kind {
+                Kind::Buffer { .. } => (w[i], w[i + 1]) = (0x8030_0000, 0x7f),
+                Kind::Texture { .. } => (w[i], w[i + 1]) = (0xff80, RGBA8_WORD),
+                Kind::Sampler { .. } => w[i] = 0xf40,
+                _ => unreachable!(),
+            }
+        }
+        w
+    }
+
+    /// stroke_lines and stroke_joins, compiled on the Mac as the others: what iOS draws in instances.
+    const INSTANCED: &str = "0-56 b0@0 b1@8 z@16 l1@48 | 56-64 b0@56";
+
+    /// The one description whose bytes a pipeline's programs load, for a pipeline taken from iOS's own passes, whose push block is no scratch draw's.
+    pub(crate) fn describe_loads(p: &smelt_cmd::multi::Pipeline) -> Option<Push> {
+        use smelt_cmd::multi::{Dma, Src};
+        let first = |d: &[Dma]| d.iter().find_map(|d| match d.src { Src::Push(o) => Some((o as u64, d.words)), _ => None });
+        let (v, f) = (first(&p.shared_dma), first(&p.frag_dma));
+        let mut fit = DESCRIPTIONS.iter().chain(&MORE).copied().chain([INSTANCED]).map(parse).filter(|p| locate(p, v, f).is_ok_and(|l| !l.short));
+        fit.next().filter(|_| fit.next().is_none())
     }
 
     /// The offsets follow from the kinds: metal2vulkan's `lower/push.rs`, read and written down again. Each field at the next
@@ -649,6 +732,25 @@ pub(crate) mod grabs {
                 start = end;
             }
         }
+    }
+
+    /// The scratch draw's block is told from another pipeline's by what it holds, not only by the bytes its program loads.
+    #[test]
+    fn a_scratch_block_is_its_own_descriptions() {
+        let all: Vec<Push> = DESCRIPTIONS.iter().map(|d| parse(d)).collect();
+        let (mut own, mut others, mut taken) = (0, 0, 0);
+        for (name, s) in &dumps() {
+            let j = job(s);
+            let of: Vec<&Push> = all.iter().filter(|p| predict(p, &j, &j.block).as_ref() == Ok(&j.block)).collect();
+            for p in &of { scratch_block(p, &j.block).unwrap_or_else(|e| panic!("{name}: {e}")); own += 1 }
+            for p in all.iter().filter(|p| !of.iter().any(|q| shape(q) == shape(p))) {
+                others += 1;
+                // The bytes and the block together never take another shape's.
+                if locate(p, j.dma[0], j.dma[1]).is_ok() && scratch_block(p, &j.block).is_ok() { taken += 1; println!("PUSH {name} also {:?}", shape(p)) }
+            }
+        }
+        println!("PUSH scratch blocks: {own} descriptions of their own, {others} others tried, {taken} taken");
+        assert_eq!(taken, 0);
     }
 
     /// Each of the 16 grabs is explained, all 64 words, by the descriptions of exactly one shape, of its own shader pair.
@@ -712,7 +814,7 @@ pub(crate) mod grabs {
                 let (Some(f), Some(v)) = (dma(w), dma(&w[12..])) else { continue };
                 let Some((i, at)) = s.find(v.0, 64).filter(|_| v.0 % 256 == 0 && f.0 & !0xff == v.0) else { continue };
                 let block = &s.bufs[i].words[at..at + 64];
-                let programs: Vec<&Push> = all.iter().filter(|p| locate(p, Some(v), Some(f)).is_ok()).collect();
+                let programs: Vec<&Push> = all.iter().filter(|p| locate(p, Some(v), Some(f)).is_ok_and(|l| !l.short)).collect();
                 if programs.is_empty() || !seen.insert(block.to_vec()) {
                     continue; // another shader pair's
                 }

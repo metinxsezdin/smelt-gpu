@@ -76,3 +76,83 @@ vertex without indices; more than 2 vertex bindings; buffers over 4 GiB; a pipel
   driver change anything in the stream or commands, and which size first runs the SPM program. Until then keep `build` to passes no larger than what ran.
 - *Term word 1.* 3 jobs with a 256x256 target and render areas 32x32, 64x32, 128x64. Question: does the word give the target's size or the render area's. The grabs do not tell (it is an input of `build`).
 - *Restart with 32-bit indices*, only if a guest pass asks for it: 1 strip job, expected words 0xffa80080 0x06ffffff. *Base instance*: 3 jobs with 1, 2, 5 on a `gl_InstanceIndex` shader.
+
+## What is refused, and what lifting it would give (2026-12-22, branch `ui-refusals`)
+Counted by `platform/examples/ui_census.rs`: every pass of the recording `~/idroid-m0/run1` from frame 1245 is put to `uilive::plan`, each reason taken out in turn to see the next.
+`cargo run --offline --features hybrid,ui --example ui_census -- ~/idroid-m0/run1 PROFILE.json` (PROFILE: metal2vulkan's `amd-780m-radv.json`; its 256 push bytes are the phone's).
+**17,035 passes, 159,624 draws**, gpu-host's own present pass left out. An upper bound: what only the phone's compile tells, and what needs the buffers' bytes, is not in it.
+
+| | passes | draws |
+|---|---|---|
+| taken before (`d42458a`) | 4,319 (25.4 %) | 23,579 (14.8 %) |
+| taken now | 4,443 (26.1 %) | 26,281 (16.5 %) |
+| of these CLEAR and DONTCARE (no switch) | 2,367 (13.9 %) | 3,361 (2.1 %) |
+| of these LOAD (`SMELT_UI_LOAD=1`) | 2,076 (12.2 %) | 22,920 (14.4 %) |
+
+The hook hands over 7,645 of the 17,035; of those 58 % are taken now. "Taken before" is what `plan` said yes to: none of them could have come out right, as the pass stored the wrong tile
+word. The earlier "37 % of the CLEAR passes" is too high: its script did not look at an attachment's mip level. It is 2,040 of 9,577 (21.3 %).
+
+| reason | passes | draws | alone | what is missing |
+|---|---|---|---|---|
+| `ui-mipmaps`: a shader's own sampler reads levels (blur, glass) | 7,902 (46.4 %) | 59,487 (37.3 %) | 1,397 / 25,652 | the hook copies level 0 only; images with several levels in rows: no capture |
+| hook: colour 0 is a mip level (the blur chain) | 5,684 (33.4 %) | 5,684 (3.6 %) | 0 | iDroid: `color0()` and `offload_colors` take level 0 only. Every one also has `ui-mipmaps` |
+| hook: colour 0 is RGBA16F, or 542, 550, 554 | 3,706 (21.8 %) | 8,355 (5.2 %) | 0 | iDroid: `offload::bytes_per_pixel`; and the target's words |
+| `ui-limit`: over 1000 triangles | 476 (2.8 %) | 57,172 (35.8 %) | 462 / 55,722 | our own limit, until a partial render has been seen (above). iOS has up to 3,238 |
+| attachments (80, 105, 80) with depth and stencil | 545 (3.2 %) | 2,103 (1.3 %) | 0 | the depth buffer, RG32F, the tile layout |
+| `ui-texture-format:542` (two planes) | 516 (3.0 %) | 30,512 (19.1 %) | 101 / 5,829 | no copy of it in the hook, no entry of the second plane |
+| `ui-size` | 270 (1.6 %) | 700 (0.4 %) | 0 | a target above 780x1740; nearly all RGBA16F |
+| `ui-texture-format:30` (RG8) | 270 (1.6 %) | 1,508 (0.9 %) | 187 / 773 | one linear capture (`a_rg8_lin`, 16x16) in 2,484 dumps; two more sizes would do |
+| `ui-primitive`: lines | 184 (1.1 %) | 2,319 (1.5 %) | 177 / 1,716 | one recorded form; ISPA and item 21 differ from triangles', and our compile draws triangles |
+| `ui-texture-format:204` (ASTC) | 161 (0.9 %) | 6,936 (4.3 %) | 64 / 169 | no copy in the hook, no entry in rows |
+
+The largest steps after today's: RGBA16F and `ui-mipmaps` with the hook's two limits (to 86.3 % of the passes, 39.7 % of the draws), then the triangle limit (74.9 % of the draws), then 542 (91.5 %).
+The captures for loading at tile word 2, mipmaps, RGBA8, the depth attachments and 4 samples are `$PVRSP/capui1`'s. Not in it: RG8 in rows, lines, a partial render.
+
+**Lifted, and on what:**
+- *Colour 0's tile word* (ui1's zeros). With RGBA16F behind it the vendor keeps colour 0 at word 2, alone at 0: 25 of 25 scratch passes, by their end-of-tile program and by the pixel program's last write.
+  Ran on the phone: ui2, 5 of 6 equal.
+- *Loading at word 2.* `reload2.bin`: iOS's own program, in 21 grabs of three boots, named by a descriptor with the captured second word; its fetch is the captured loader's. Offline only.
+- *Instances.* The draw record's second word equals the instance data a draw reads / 16 bytes for 2, 3, 4, 5, 6 and 11. Five recorded passes with instanced draws read back the same. Offline only; no compile of
+  `path_blit_vert_lph`, `path_cubic_vert_1_lph` or `path_rect_vert_lph` has been recorded, which 24,655 of iOS's 25,217 instanced draws use.
+- *RGBA8, alone and dontCare* (the display's pass; live only, not in the table). Every word of the pass and the target equals shadow110's job, which drew right.
+- *Buffers after the commit* (ui2, submit 1, and `ui-vertex`). The record reads the runtime's copy of iOS's pages, which a commit brings up to date.
+
+## Over 1000 triangles: a partial render, and how far away it is (2026-12-22)
+When the parameter memory is full in the middle of a pass, the GPU stores its tiles to a spill buffer, frees the memory, and loads them again. No capture we have shows one.
+
+**What it needs, and what our job has** (vendor: capshare1 `p3_clr_64x64`, `p3_clr_780x1740`, `t_bgra8_780x1740`; ours: ui4's last job)
+| part | vendor | ours |
+|---|---|---|
+| store program (3D +0x1e4) | for the pass's size and spill address | yes, by the captured rule (`pr_program`); never run |
+| spill buffer | address range reserved (6.15), object made (130.1), 16 bytes a pixel of 1024x2048 at 780x1740 | address only, **no memory behind it** |
+| image state of the spill buffer (0xf040010020) | `58180299 001b2c18` + its address | **pm4's**: 32x32, one word a pixel, another address |
+| spill object in the kick (`hZSBuffer`), its filling (130.3) | 0, and never called, in every capture | 0, never called |
+| loading program (3D +0x1e0) | same words | same words |
+
+So a partial render of ours would store to unmapped memory: a fault or a hang. How the vendor hands the buffer over when it needs it is unknown. We stay away from it instead.
+
+**How much fits before one happens**
+- [cap] Our free lists have the vendor's sizes: 0x4a pages of the pass and 0x200 common ones at the start, 0x100 more at a time, at most 0x10000.
+- [src] The firmware asks the kernel to grow a list (`RGXFWIF_FWCCB_CMD_FREELIST_GROW`) and counts partial renders apart. [inf] It grows first, and a page is 4 KiB: 2.3 MiB at the start, 256 MiB at most.
+- [inf] iOS's largest pass (3,238 triangles, 6,654 corners, 139 draws) needs at most 0.41 MiB for its corners, at 16 words each (the most of a recorded pipeline), and its lists. That is
+  about a fifth of what is there before the first growth. The page size, the lists' share and the growth are not measured on this phone, so the limit goes up in steps.
+
+**Runs** (shadow, `SMELT_UI_LOAD=1`: 472 of iOS's 476 such passes load). `SMELT_UI_TRIANGLES=MIN-MAX` draws, after the first equal clear, only passes between the two. Default 1000, never above 4000.
+| step | switch | such passes in run1 | draws |
+|---|---|---|---|
+| 1 | `1000-2000` | 42 | 3,383 |
+| 2 | `2000-2500` | 120 | 12,570 |
+| 3 | `2500-3000` | 96 | 11,405 |
+| 4 | `3000-3300` | 218 | 29,814 |
+
+`SMELT_UI_MAX=4` each. A step is good when at least two submits over its lower bound say EQUAL with more than one colour, `d3_us - kick_us` stays under 5 ms, and `ta_us - kick_us` grows no faster than the
+triangles. Stop at DIFFERENT, a late or missing fence, or a jump of either time at the same kind of pass: that is what a growth or a partial render would look like from outside. No submit at all is no
+result: these passes use `path_*` pipelines, whose compile has not been seen; look for `not compiled path_...`.
+
+**Captures that would decide it** (extends "Partial render" above): 780x1740, one pipeline, 1k, 8k, 64k triangles in a log capture. Look at `hZSBuffer` and 130.3 of each kick, 0xf040010020, and the first
+size at which any of them changes.
+
+## The display's RGBA8 pass: ran, but on a grey picture
+ui5 (EACH=2): `displayPresentVertex+displayPresentFragment dontcare atts=1`, 780x1740, 2 of 2 EQUAL, 225 colours, tile word 0. Both frames are the boot logo, and every colour of it is grey, so red and blue
+exchanged would not show. What is left: one EQUAL of the same line with colours that are not grey (`equal-N/vulkan.bgra`: some pixel whose first and third byte differ). The logo uses
+up the two submits of the shape: `SMELT_UI_FROM=3500` waits for that many passes (in ui5 the first coloured full picture was pass 3413). The log says `(all grey ...)` where it is. The same words drew colour right in shadow110 through the other path.

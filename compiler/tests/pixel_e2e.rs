@@ -220,7 +220,6 @@ fn half_lowered_to_f32() {
 #[test]
 fn pixel_refusals() {
     for (src, want) in [
-        ("p_half_u", "16-bit (half) uniform"),
         ("p_mul_k", "varying times a constant"),
         ("v25", "flat varying"),
         ("v28", "2 varyings"),
@@ -231,6 +230,512 @@ fn pixel_refusals() {
                 eprintln!("{src}: refused: {s}");
             }
             other => panic!("{src}: expected a refusal naming `{want}`, got {other:?}"),
+        }
+    }
+}
+
+/// `o = (v.rgb * h, v.a)` with h a half uniform, built as IR: `sel[k]` = varying component read by channel k.
+fn rgb_times_half(persp: bool, sel: [u8; 4], byte: u32) -> Func {
+    use smelt_shaderc::ir::{BinOp, Input, Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "rgb_times_half".into(), stage: Stage::Fragment, insts: vec![] };
+    let v: Vec<_> = (0..4)
+        .map(|comp| f.push(f32_, Op::Input { input: Input::Varying { key: "v0".into(), flat: false, persp }, comp }))
+        .collect();
+    let off = f.push(i32_, Op::Const(vec![Some(byte)]));
+    let h = f.push(f32_, Op::LoadHalf { binding: 1, offset: off });
+    let mut out: Vec<_> = (0..3).map(|k| f.push(f32_, Op::Bin(BinOp::FMul, h, v[sel[k] as usize]))).collect();
+    out.push(v[sel[3] as usize]);
+    for (comp, &val) in out.iter().enumerate() {
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: comp as u8, val });
+    }
+    f
+}
+
+/// A half uniform and a moved channel both go through the constant block: the program is the captured `v * u` (b27) word
+/// for word, the block is h, h, h, 1.0, and the block's values give the shader's result.
+#[test]
+fn half_uniform_and_moved_alpha_use_the_block() {
+    use smelt_shaderc::isel::BlockWord;
+    let p = varying::select_pixel(&rgb_times_half(true, [0, 1, 2, 3], 148)).unwrap();
+    let vec4 = varying::select_pixel(&compile("p_mul_sm_v").unwrap()).unwrap();
+    assert_eq!((&p.words, p.doutu_hi, &p.state), (&vec4.words, vec4.doutu_hi, &vec4.state));
+    let h = BlockWord::HalfToF32 { binding: 1, byte: 148 };
+    assert_eq!(p.block, [h, h, h, BlockWord::Bits(0x3f80_0000)]);
+    assert_eq!((p.uniform, p.block_reg), (None, 0));
+    // no_perspective (the iOS case): only the two perspective bits of the start word change (rule I1)
+    let np = varying::select_pixel(&rgb_times_half(false, [0, 1, 2, 3], 148)).unwrap();
+    assert_eq!(np.words[0], p.words[0] & !(1 << 16 | 1 << 20));
+    assert_eq!(np.words[1..], p.words[1..]);
+    // one half on every channel (p_half_u)
+    let b = varying::select_pixel(&compile("p_half_u").unwrap()).unwrap().block;
+    assert_eq!(b, [BlockWord::HalfToF32 { binding: 0, byte: 0 }; 4]);
+    // a move is exact as x * 1.0
+    for x in [0f32, -0.0, 1.0, 0.1, 1.5e-39, f32::MAX, f32::INFINITY] {
+        assert_eq!((x * f32::from_bits(0x3f80_0000)).to_bits(), x.to_bits());
+    }
+    // the captured b27 program itself
+    let Ok(c2) = std::env::var("SMELT_CAP2") else {
+        eprintln!("SKIPPED the capture: set SMELT_CAP2");
+        return;
+    };
+    let dump = load_dump(&find(&Path::new(&c2).join("frag"), "b27").expect("b27"));
+    let pc = words(&dump, PP_DOUTU, 1)[0];
+    assert_eq!(words(&dump, 0xe0_0000_0000 + ((pc as u64) << 2), p.words.len()), p.words, "b27 per-pixel program");
+}
+
+/// The learn captures (compile only, 2026-12-22), read from the scratchpad at run time.
+fn learn3(name: &str) -> Option<Dump> {
+    capture(&format!("learn3/out/{name}"))
+}
+
+fn capture(name: &str) -> Option<Dump> {
+    let sp = std::env::var("PVRSP").unwrap_or("/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17".into());
+    let p = Path::new(&sp).join(format!("{name}.va.ta3d"));
+    if !p.exists() {
+        eprintln!("SKIPPED {name}: capture not here");
+        return None;
+    }
+    Some(load_dump(&p))
+}
+
+/// The per-pixel program of a dump, `n` words, and its DOUTU temps word
+fn pixel_words(b: &Dump, n: usize) -> (Vec<u32>, u32) {
+    let du = words(b, PP_DOUTU, 2);
+    (words(b, 0xe0_0000_0000 + ((du[0] as u64) << 2), n), du[1])
+}
+
+/// colour x half with a moved alpha (the iOS shape, no perspective): the whole emitted program, its temps word and its
+/// iterator block are the vendor's for `colour * vec4(half4 uniform)`, where the per-draw program widens the four halves
+/// into sh0-3. This was found AFTER the run. The frozen blind test of this rule (f_p1v_k) was scored wrong: there the
+/// vendor's DMA puts the four words at sh3, so A = 3..6. The second half checks that this register is the only difference.
+#[test]
+fn half_uniform_program_is_captured_without_perspective() {
+    let p = varying::select_pixel(&rgb_times_half(false, [0, 1, 2, 3], 148)).unwrap();
+    let iter = varying::douti_block(&p.state.issues).unwrap();
+    for name in ["f_u_h4", "f_u_h4s"] {
+        let Some(d) = learn3(name) else { return };
+        assert_eq!(pixel_words(&d, p.words.len()), (p.words.clone(), p.doutu_hi), "{name}");
+        assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name} iterator block");
+    }
+    // the missed blind tests: A = the register the DMA control word names (bits 13 and up), everything else equal
+    for (name, src, step) in [("f_p1v_k", 32, 1), ("f_p1f_k", 148, 0)] {
+        let Some(d) = learn3(name) else { return };
+        let pds = words(&d, 0xda_0001_f000, 0x20);
+        let ctl = (2..0x20).find(|&i| pds[i - 1] == 0x80 && pds[i - 2] & 0xffff == 0x1000 + src).map(|i| pds[i]).expect("the uniform's DMA");
+        let base = ctl >> 13 & 0x7f;
+        assert_ne!(base, 0, "{name}: our programs assume register 0");
+        let (got, temps) = pixel_words(&d, p.words.len());
+        assert_eq!(temps, p.doutu_hi);
+        let mut w = p.words.clone();
+        for (k, i) in [1usize, 2, 5, 7].into_iter().enumerate() {
+            let a = base + step * k as u32;
+            for (j, b) in varying::A_BITS.iter().enumerate() {
+                w[i] = w[i] & !(1 << b) | (a >> j & 1) << b;
+            }
+        }
+        assert_eq!(hex(&got), hex(&w), "{name}");
+    }
+}
+
+/// `o = (s.rgb * h, s.a)` with a biased sample, as IR
+fn sample_times_half(persp: bool) -> Func {
+    use smelt_shaderc::ir::{BinOp, Input, Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "sample_times_half".into(), stage: Stage::Fragment, insts: vec![] };
+    let uv: Vec<_> = (0..2)
+        .map(|comp| f.push(f32_, Op::Input { input: Input::Varying { key: "uv".into(), flat: false, persp }, comp }))
+        .collect();
+    let o0 = f.push(i32_, Op::Const(vec![Some(0)]));
+    let bias = f.push(f32_, Op::LoadBuf { binding: 2, offset: o0 });
+    let s: Vec<_> = (0..4)
+        .map(|comp| {
+            f.push(f32_, Op::Sample { texture: 0, sampler: 0, coord: [uv[0], uv[1]], lod: None, bias: Some(bias), offset: None, comp })
+        })
+        .collect();
+    let o1 = f.push(i32_, Op::Const(vec![Some(148)]));
+    let h = f.push(f32_, Op::LoadHalf { binding: 1, offset: o1 });
+    let mut out: Vec<_> = (0..3).map(|k| f.push(f32_, Op::Bin(BinOp::FMul, h, s[k]))).collect();
+    out.push(s[3]);
+    for (comp, &val) in out.iter().enumerate() {
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: comp as u8, val });
+    }
+    f
+}
+
+/// The start word and the iterator state agree: the perspective start word reads 1/W, which only the perspective
+/// state iterates. Until 2026-12-22 every single-sample program had the perspective word, also for iOS's
+/// no_perspective coordinates. The iterator block is learn3's.
+#[test]
+fn sample_program_follows_the_interpolation() {
+    let sm = varying::select_pixel(&sample_times_half(true)).unwrap();
+    let np = varying::select_pixel(&sample_times_half(false)).unwrap();
+    assert_eq!((sm.words[0], np.words[0]), (0xa011_804c, 0xa000_804c));
+    assert_eq!(sm.words[1..], np.words[1..]);
+    assert_eq!((sm.state.issues.len(), np.state.issues.len()), (2, 1));
+    assert!(sm.state.issues[1].perspective && !np.state.issues[0].perspective);
+    let iter = varying::douti_block(&np.state.issues).unwrap();
+    for name in ["f_p0raf_same", "f_p0ra_same", "f_s_nobias_id"] {
+        let Some(d) = learn3(name) else { return };
+        assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name}");
+        assert_eq!(pixel_words(&d, 1).0[0], np.words[0], "{name}");
+    }
+}
+
+const PREMUL: smelt_shaderc::isel::ColourState = smelt_shaderc::isel::ColourState {
+    format: "BGRA8Unorm",
+    blend: Some(smelt_shaderc::isel::Blend::PREMUL_OVER),
+    write_mask: 0xf,
+};
+const OPAQUE: smelt_shaderc::isel::ColourState = smelt_shaderc::isel::ColourState { blend: None, ..PREMUL };
+
+/// The multiply form with slot A = `a` per channel, everything else ours
+fn with_a(w: &[u32], a: [u32; 4]) -> Vec<u32> {
+    let mut w = w.to_vec();
+    for (i, a) in [1usize, 2, 5, 7].into_iter().zip(a) {
+        for (j, b) in varying::A_BITS.iter().enumerate() {
+            w[i] = w[i] & !(1 << b) | (a >> j & 1) << b;
+        }
+    }
+    w
+}
+
+/// learn4, colour x four factors: the nine unblended whole programs that were predicted before the run. Ours reads the
+/// factors from sh0-3, which is the vendor's place for a half4; for a float vec4 it is sh3-6.
+#[test]
+fn colour_times_block_matches_learn4() {
+    for (name, persp, a) in [
+        ("cb_h8", false, [0, 1, 2, 3]),
+        ("cb_h24", false, [0, 1, 2, 3]),
+        ("cb_h40", false, [0, 1, 2, 3]),
+        ("cb_hsm", true, [0, 1, 2, 3]),
+        ("../../learn5/out/f_x3_cb_h24", false, [0, 1, 2, 3]),
+        ("../../learn5/out/f_x8_cb_h24", false, [0, 1, 2, 3]),
+        ("../../learn5/out/f_x3_cb_v64", false, [3, 4, 5, 6]),
+        ("cb_v0", false, [3, 4, 5, 6]),
+        ("cb_v64", false, [3, 4, 5, 6]),
+        ("cb_v112", false, [3, 4, 5, 6]),
+        ("cb_vsm", true, [3, 4, 5, 6]),
+        ("cb_vsw", false, [6, 5, 4, 3]),
+    ] {
+        let p = varying::select_pixel_for(&rgb_times_half(persp, [0, 1, 2, 3], 148), &OPAQUE).unwrap();
+        if a[0] == 0 {
+            assert_eq!(with_a(&p.words, a), p.words);
+        }
+        let path = name.strip_prefix("../../").map_or(format!("learn4/out/f_{name}"), String::from);
+        let Some(d) = capture(&path) else { return };
+        assert_eq!(pixel_words(&d, p.words.len()), (with_a(&p.words, a), p.doutu_hi), "{name}");
+        let iter = varying::douti_block(&p.state.issues).unwrap();
+        assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name}");
+    }
+}
+
+/// `o = texture(clamp(uv, lo, hi), bias)`, bounds at bytes 192-207 of buffer 1 (the iOS shape)
+fn clamped_sample(persp: bool, swap: bool, comps: u8) -> Func {
+    use smelt_shaderc::ir::{BinOp, Input, Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "clamped_sample".into(), stage: Stage::Fragment, insts: vec![] };
+    let load = |f: &mut Func, binding: u32, byte: u32| {
+        let offset = f.push(i32_, Op::Const(vec![Some(byte)]));
+        f.push(f32_, Op::LoadBuf { binding, offset })
+    };
+    let mut coord = [0; 2];
+    for k in 0..2u8 {
+        let v = f.push(f32_, Op::Input { input: Input::Varying { key: "uv".into(), flat: false, persp }, comp: k });
+        let (lo, hi) = (load(&mut f, 1, 192 + 4 * k as u32), load(&mut f, 1, 200 + 4 * k as u32));
+        let m = f.push(f32_, Op::Bin(BinOp::FMax, v, lo));
+        coord[k as usize ^ swap as usize] = f.push(f32_, Op::Bin(BinOp::FMin, m, hi));
+    }
+    let bias = load(&mut f, 2, 0);
+    let s: Vec<_> = (0..4)
+        .map(|c| f.push(f32_, Op::Sample { texture: 0, sampler: 0, coord, lod: None, bias: Some(bias), offset: None, comp: c % comps }))
+        .collect();
+    for (comp, &val) in s.iter().enumerate() {
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: comp as u8, val });
+    }
+    f
+}
+
+/// A clamped coordinate with the sample straight to the output: whole captured programs, with their registers, temps
+/// word and iterator block. Other uses of the sample, other bounds and blending are refused.
+#[test]
+fn clamped_sample_matches_learn4() {
+    use smelt_shaderc::isel::{BlockWord, CLAMP_BLOCK_REG};
+    let p = varying::select_pixel_for(&clamped_sample(false, false, 4), &OPAQUE).unwrap();
+    let u = |binding, byte| BlockWord::F32 { binding, byte };
+    assert_eq!(p.block, [u(1, 192), u(1, 196), u(1, 200), u(1, 204), u(2, 0)]);
+    assert_eq!(p.block_reg, CLAMP_BLOCK_REG);
+    let sm = varying::select_pixel_for(&clamped_sample(true, false, 4), &OPAQUE).unwrap();
+    assert!(varying::select_pixel(&clamped_sample(false, true, 4)).is_err(), "bounds of the other axis");
+    assert!(varying::select_pixel(&clamped_sample(false, false, 2)).is_err(), "another use of the sample");
+    for (name, p) in [("cl_id", &p), ("cl_16", &p), ("cl_id_sm", &sm)] {
+        let Some(d) = capture(&format!("learn4/out/f_{name}")) else { return };
+        assert_eq!(pixel_words(&d, p.words.len()), (p.words.clone(), p.doutu_hi), "{name}");
+        let iter = varying::douti_block(&p.state.issues).unwrap();
+        assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name}");
+    }
+}
+
+/// One biased sample at `uv` (or uv clamped to bytes 192-207 of buffer 1); output k = sample channel outs[k] (ONE: the
+/// constant 1.0), times a colour varying if `colour`, then times h in rgb if `half`
+#[derive(Clone, Copy)]
+struct Shape {
+    outs: [u8; 4],
+    half: bool,
+    colour: bool,
+    clamp: bool,
+    persp: bool,
+}
+const ONE: u8 = 255;
+
+fn shape(outs: [u8; 4], half: bool) -> Shape {
+    Shape { outs, half, colour: false, clamp: false, persp: false }
+}
+
+fn sample_outputs(s: Shape, uv: &str, col: &str) -> Func {
+    use smelt_shaderc::ir::{BinOp, Input, Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "sample_outputs".into(), stage: Stage::Fragment, insts: vec![] };
+    let vary = |f: &mut Func, key: &str, comp| f.push(f32_, Op::Input { input: Input::Varying { key: key.into(), flat: false, persp: s.persp }, comp });
+    let load = |f: &mut Func, binding, byte, half| {
+        let offset = f.push(i32_, Op::Const(vec![Some(byte)]));
+        f.push(f32_, if half { Op::LoadHalf { binding, offset } } else { Op::LoadBuf { binding, offset } })
+    };
+    let mut coord = [vary(&mut f, uv, 0), vary(&mut f, uv, 1)];
+    if s.clamp {
+        for (k, c) in coord.iter_mut().enumerate() {
+            let (lo, hi) = (load(&mut f, 1, 192 + 4 * k as u32, false), load(&mut f, 1, 200 + 4 * k as u32, false));
+            let m = f.push(f32_, Op::Bin(BinOp::FMax, *c, lo));
+            *c = f.push(f32_, Op::Bin(BinOp::FMin, m, hi));
+        }
+    }
+    let bias = load(&mut f, 2, 0, false);
+    let h = load(&mut f, 1, 148, true);
+    let mut t = std::collections::BTreeMap::new();
+    for c in s.outs {
+        t.entry(c).or_insert_with(|| match c {
+            ONE => f.push(f32_, Op::Const(vec![Some(1f32.to_bits())])),
+            _ => f.push(f32_, Op::Sample { texture: 0, sampler: 0, coord, lod: None, bias: Some(bias), offset: None, comp: c }),
+        });
+    }
+    for (k, c) in s.outs.into_iter().enumerate() {
+        let mut v = t[&c];
+        if s.colour {
+            let col = vary(&mut f, col, k as u8);
+            v = f.push(f32_, Op::Bin(BinOp::FMul, col, v));
+        }
+        if s.half && k < 3 {
+            v = f.push(f32_, Op::Bin(BinOp::FMul, h, v));
+        }
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: k as u8, val: v });
+    }
+    passes::optimise(&f).unwrap()
+}
+
+/// The program with the bias and h registers of a learn capture (fin layout: 7 and 8 -> `bias` and `h`): two decoded fields
+fn relayout(w: &[u32], bias: u32, h: u32) -> Vec<u32> {
+    let set = |x: &mut u32, bits: &[usize], v: u32| {
+        for (i, b) in bits.iter().enumerate() {
+            *x = *x & !(1 << b) | (v >> i & 1) << b;
+        }
+    };
+    let mut w = w.to_vec();
+    set(&mut w[2], &[10, 8, 11, 6], bias);
+    for x in &mut w[3..] {
+        let a = [6, 12, 20, 19].iter().enumerate().map(|(i, b)| (*x >> b & 1) << i).sum::<u32>();
+        if matches!(*x & 0x3f, 0x05 | 0x15 | 0x25) && *x & 0x80 != 0 && a == 8 {
+            set(x, &[6, 12, 20, 19], h);
+        }
+    }
+    w
+}
+
+/// Every shape that learn4 and learn5 prove, blended or not, against each capture of it: program (write word by its form),
+/// temps word and iterator block. The three-target (x3), RGBA8 (x8) and perspective (xs) captures were predicted before their
+/// run; for the blended ones the prediction was the captured program, not the unconfirmed saturate rule.
+#[test]
+fn proven_shapes_match_every_capture() {
+    use smelt_shaderc::isel::WRITE_OPEN_BITS;
+    let (rgb, a, id, abgr, one) = (shape([0, 1, 2, 3], true), shape([3; 4], true), shape([0, 1, 2, 3], false), shape([3, 2, 1, 0], true), shape([0, 1, 2, ONE], true));
+    let (persp, clamp, colour) = (|s| Shape { persp: true, ..s }, |s| Shape { clamp: true, ..s }, |s| Shape { colour: true, ..s });
+    let r = shape([0; 4], true);
+    let l = Some((12, 11)); // bias, h where the learn programs have them; None: our registers are the captured ones
+    let i = Some((11, 8));
+    #[rustfmt::skip]
+    let cases: &[(Shape, bool, Option<(u32, u32)>, &[&str])] = &[
+        (rgb, false, l, &["learn3/out/f_p0raf_same", "learn5/out/f_x3_p0raf_same"]),
+        (rgb, true, l, &["learn4/out/f_bl0raf", "learn5/out/f_x3_bl0raf", "learn5/out/f_x8_bl0raf", "learn6/out/f_2_bl0raf"]),
+        (a, false, l, &["learn3/out/f_p0aaf_same", "learn5/out/f_x3_p0aaf_same"]),
+        (a, true, l, &["learn4/out/f_bl0aaf", "learn5/out/f_x3_bl0aaf", "learn5/out/f_x8_bl0aaf", "learn6/out/f_2_bl0aaf"]),
+        (r, false, l, &["learn6/out/f_yrrf"]),
+        (r, true, l, &["learn6/out/f_yrrf_bl"]),
+        (persp(r), false, l, &["learn6/out/f_yrrf_sm"]),
+        (persp(r), false, None, &["intrdec/captex2/x_rrr"]),
+        (persp(r), true, l, &["learn6/out/f_yrrf_sm_bl"]),
+        (id, false, i, &["learn3/out/f_p0ra_same", "learn5/out/f_x3_p0ra_same", "learn6/out/f_2_p0ra_same"]),
+        (id, true, i, &["learn4/out/f_bl_id", "learn5/out/f_x3_bl_id", "learn5/out/f_x8_bl_id"]),
+        (persp(id), true, i, &["learn5/out/f_xs_bl_id"]),
+        (clamp(id), false, None, &["learn4/out/f_cl_id", "learn4/out/f_cl_16", "learn5/out/f_x3_cl_id", "learn5/out/f_x8_cl_id", "learn6/out/f_2_cl_id"]),
+        (clamp(id), true, None, &["learn4/out/f_cl_id_bl", "learn5/out/f_x3_cl_id_bl"]),
+        (persp(clamp(id)), true, None, &["learn5/out/f_xs_cl_id_bl"]),
+        (abgr, false, l, &["learn4/out/f_sw_f", "learn5/out/f_x3_sw_f"]),
+        (persp(abgr), false, l, &["learn5/out/f_xs_sw_f"]),
+        (persp(abgr), false, None, &["intrdec/captex2/x_bgra"]),
+        (abgr, true, l, &["learn4/out/f_sw_f_bl", "learn5/out/f_x3_sw_f_bl", "learn6/out/f_2_sw_f_bl"]),
+        (one, false, l, &["learn4/out/f_a1_f", "learn5/out/f_x3_a1_f", "learn6/out/f_2_a1_f"]),
+        (persp(one), false, l, &["learn5/out/f_xs_a1_f"]),
+        (clamp(one), false, None, &["learn4/out/f_cl_f1", "learn5/out/f_x3_cl_f1", "learn6/out/f_2_cl_f1"]),
+        (persp(clamp(one)), false, None, &["learn5/out/f_xs_cl_f1"]),
+        (colour(a), false, None, &["learn4/out/f_pc_aa32", "learn4/out/f_pc_aa80", "learn5/out/f_x3_pc_aa32"]),
+        (colour(a), true, None, &["learn4/out/f_pc_aa_bl", "learn5/out/f_x3_pc_aa_bl", "learn6/out/f_2_pc_aa_bl"]),
+        (persp(colour(a)), false, None, &["learn4/out/f_pc_aa_sm"]),
+        (colour(rgb), false, None, &["learn4/out/f_pc_ra32", "learn4/out/f_pc_ra80", "learn5/out/f_x3_pc_ra32"]),
+        (colour(rgb), true, None, &["learn4/out/f_pc_ra_bl", "learn5/out/f_x3_pc_ra_bl"]),
+        (persp(colour(rgb)), false, None, &["learn4/out/f_pc_ra_sm"]),
+    ];
+    for (s, blend, regs, names) in cases {
+        // the learn programs iterate the colour from offset 2 and the coordinate after it: the colour's key sorts first here
+        let p = varying::select_pixel_for(&sample_outputs(*s, "b_uv", "a_col"), if *blend { &PREMUL } else { &OPAQUE }).unwrap_or_else(|e| panic!("{names:?}: {e}"));
+        let w = regs.map_or(p.words.clone(), |(b, h)| relayout(&p.words, b, h));
+        let iter = varying::douti_block(&p.state.issues).unwrap();
+        for name in *names {
+            let Some(d) = capture(name) else { return };
+            let (got, temps) = pixel_words(&d, w.len());
+            for (k, (x, y)) in w.iter().zip(&got).enumerate() {
+                // the unblended write word is the table's, the blended one is the captured word
+                let open = if k == w.len() - 2 && !blend { WRITE_OPEN_BITS } else { 0 };
+                assert_eq!(x & !open, y & !open, "{name} word {k}:\n{}\n{}", hex(&w), hex(&got));
+            }
+            assert_eq!(temps, p.doutu_hi, "{name} temps");
+            assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name} iterator block");
+        }
+    }
+    // colour x factors, blended: the register of the block is the only difference (sh3 there, sh0 here)
+    let p = varying::select_pixel_for(&rgb_times_half(false, [0, 1, 2, 3], 148), &PREMUL).unwrap();
+    for name in ["learn4/out/f_cb_vbl", "learn5/out/f_x3_cb_vbl", "learn5/out/f_x8_cb_vbl", "learn6/out/f_2_cb_vbl"] {
+        let Some(d) = capture(name) else { return };
+        let mut w = p.words.clone();
+        for (k, i) in [1usize, 4, 7, 10].into_iter().enumerate() {
+            for (j, b) in varying::A_BITS.iter().enumerate() {
+                w[i] = w[i] & !(1 << b) | ((3 + k as u32) >> j & 1) << b;
+            }
+        }
+        assert_eq!(pixel_words(&d, w.len()), (w, p.doutu_hi), "{name}");
+    }
+}
+
+/// The iterator state of colour x sample in iOS's key order (coordinate first): registers as captured, offsets swapped
+#[test]
+fn colour_sample_iterators() {
+    let s = Shape { colour: true, ..shape([3; 4], true) };
+    let p = varying::select_pixel_for(&sample_outputs(s, "a_uv", "b_col"), &PREMUL).unwrap();
+    let i: Vec<_> = p.state.issues.iter().map(|i| (i.dest, i.offset, i.comps, i.last)).collect();
+    assert_eq!(i, [(0, 6, 4, false), (4, 2, 2, true)]);
+    use smelt_shaderc::isel::BlockWord;
+    let h = BlockWord::HalfToF32 { binding: 1, byte: 148 };
+    assert_eq!(p.block, [h, h, h, BlockWord::Bits(0x3f80_0000), BlockWord::F32 { binding: 2, byte: 0 }]);
+    assert_eq!(p.block_reg, 11);
+}
+
+/// `o = u` with u a uniform float4: a per-draw program
+fn uniform_colour() -> Func {
+    use smelt_shaderc::ir::{Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "uniform_colour".into(), stage: Stage::Fragment, insts: vec![] };
+    for k in 0..4u32 {
+        let offset = f.push(i32_, Op::Const(vec![Some(4 * k)]));
+        let val = f.push(f32_, Op::LoadBuf { binding: 0, offset });
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: k as u8, val });
+    }
+    f
+}
+
+/// A program is only given out for the colour state it is proven for. The vendor's blended programs of learn4 are not the
+/// ones our unblended words would make with another write word, which is what was emitted before.
+#[test]
+fn colour_state_decides() {
+    use smelt_shaderc::isel::{Blend, ColourState};
+    let mv = compile("p_mov_np").unwrap();
+    let colour = rgb_times_half(false, [0, 1, 2, 3], 148);
+    let sample = sample_times_half(false);
+    let refusal = |f: &Func, c: &ColourState| varying::select_pixel_for(f, c).unwrap_err().to_string();
+    // the one blended program: the moved varying, whole, predicted before its run
+    let w = varying::select_pixel_for(&mv, &PREMUL).unwrap();
+    let off = varying::select_pixel_for(&mv, &OPAQUE).unwrap();
+    for (name, w) in [("learn4/out/f_bl_col", &w), ("learn5/out/f_x3_bl_col", &w), ("learn3/out/f_p1_same", &off), ("learn5/out/f_x3_p1_same", &off), ("learn6/out/f_2_bl_col", &w), ("learn6/out/f_2_p1_same", &off)] {
+        let Some(d) = capture(name) else { return };
+        assert_eq!(pixel_words(&d, w.words.len()), (w.words.clone(), w.doutu_hi), "{name}");
+    }
+    assert!(refusal(&mv, &ColourState { format: "RGBA8Unorm", ..PREMUL }).contains("RGBA8Unorm"));
+    // before learn4 a computed colour got its unblended program with another write word: the vendor's is longer
+    for (f, name) in [(&colour, "learn4/out/f_cb_vbl"), (&sample, "learn4/out/f_bl0raf")] {
+        let off = varying::select_pixel_for(f, &OPAQUE).unwrap().words;
+        let Some(d) = capture(name) else { return };
+        let end = |w: &[u32]| w.iter().position(|x| *x == 0x8000_031c).unwrap();
+        assert_ne!(end(&pixel_words(&d, 40).0), end(&off), "{name}");
+    }
+    // blended programs that only the failed saturate groups cover, or that nothing covers
+    let sm = |s| Shape { persp: true, ..s };
+    let (rgb, a) = (shape([0, 1, 2, 3], true), shape([3; 4], true));
+    for s in [
+        shape([0, 1, 2, ONE], true),
+        Shape { clamp: true, ..shape([0, 1, 2, ONE], true) },
+        sm(rgb),
+        sm(a),
+        sm(shape([3, 2, 1, 0], true)),
+        Shape { colour: true, ..sm(a) },
+        Shape { colour: true, ..sm(rgb) },
+    ] {
+        let f = sample_outputs(s, "a_uv", "b_col");
+        assert!(varying::select_pixel_for(&f, &OPAQUE).is_ok(), "{:?} {} {}", s.outs, s.persp, s.colour);
+        assert!(refusal(&f, &PREMUL).contains("not one of the blended programs proven"), "{:?} {} {}", s.outs, s.persp, s.colour);
+    }
+    assert!(refusal(&rgb_times_half(true, [0, 1, 2, 3], 148), &PREMUL).contains("not one of the blended programs proven"));
+    // a clamped coordinate with another use of the sample; shapes captured on BGRA8 only
+    assert!(refusal(&sample_outputs(Shape { clamp: true, ..rgb }, "a_uv", "b_col"), &OPAQUE).contains("clamped"));
+    let rgba8 = ColourState { format: "RGBA8Unorm", ..OPAQUE };
+    let id = shape([0, 1, 2, 3], false);
+    for s in [shape([3, 2, 1, 0], true), shape([0, 1, 2, ONE], true), Shape { colour: true, ..a }] {
+        assert!(refusal(&sample_outputs(s, "a_uv", "b_col"), &rgba8).contains("BGRA8 only"));
+    }
+    let rgba8_blended = ColourState { blend: PREMUL.blend, ..rgba8 };
+    for s in [Shape { clamp: true, ..id }, sm(id)] {
+        let f = sample_outputs(s, "a_uv", "b_col");
+        assert!(varying::select_pixel_for(&f, &rgba8).is_ok());
+        assert!(refusal(&f, &rgba8_blended).contains("BGRA8 only"));
+    }
+    for s in [rgb, a, shape([0, 1, 2, 3], false)] {
+        assert!(varying::select_pixel_for(&sample_outputs(s, "a_uv", "b_col"), &ColourState { format: "RGBA8Unorm", ..PREMUL }).is_ok());
+    }
+    // the per-draw program
+    use smelt_shaderc::isel::{select_fragment, select_fragment_for, FragTarget};
+    let u = uniform_colour();
+    let t = || FragTarget::RAWTRI_GROWN;
+    assert_eq!(format!("{:?}", select_fragment_for(&u, t(), &OPAQUE).unwrap()), format!("{:?}", select_fragment(&u, t()).unwrap()));
+    for c in [PREMUL, ColourState { write_mask: 7, ..OPAQUE }, ColourState { format: "RGBA16Float", ..OPAQUE }] {
+        assert!(select_fragment_for(&u, t(), &c).is_err());
+    }
+    // everything else about the target
+    let other = Blend { dst_rgb: 3, ..Blend::PREMUL_OVER };
+    for f in [&mv, &colour, &sample] {
+        assert!(refusal(f, &ColourState { blend: Some(other), ..OPAQUE }).contains("only premultiplied over"));
+        assert!(refusal(f, &ColourState { write_mask: 7, ..OPAQUE }).contains("write mask"));
+        assert!(refusal(f, &ColourState { write_mask: 7, ..PREMUL }).contains("write mask"));
+        assert!(refusal(f, &ColourState { format: "RGBA16Float", ..OPAQUE }).contains("RGBA16Float"));
+        assert_eq!(varying::select_pixel_for(f, &OPAQUE).unwrap(), varying::select_pixel(f).unwrap());
+    }
+}
+
+#[test]
+fn half_uniform_refusals() {
+    for (f, want) in [
+        (rgb_times_half(true, [0, 1, 2, 0], 148), "in another order"),
+        (rgb_times_half(true, [2, 1, 0, 3], 148), "in another order"),
+        (rgb_times_half(true, [0, 1, 2, 3], 147), "unaligned"),
+    ] {
+        match varying::select_pixel(&f) {
+            Err(Error::Unsupported(s)) => assert!(s.contains(want), "{s}"),
+            other => panic!("expected `{want}`, got {other:?}"),
         }
     }
 }
@@ -753,17 +1258,15 @@ fn small_branches_become_selects() {
 /// programs and formats are refused by name.
 #[test]
 fn premultiplied_over_move_form() {
-    use smelt_shaderc::isel::{premul_over, write_word_allowed};
+    use smelt_shaderc::isel::{premul_over_move, write_word_allowed};
     let p = varying::select_pixel(&compile("p_mov_np").unwrap()).unwrap();
     // iterator colour: f4b2286a in place of the write, nothing else changes [capbl bl3, capbl2 pc2]
-    let w = premul_over(&p.words, "BGRA8Unorm").unwrap();
+    let w = premul_over_move(&p.words).unwrap();
     let d: Vec<usize> = (0..w.len()).filter(|&i| w[i] != p.words[i]).collect();
     assert_eq!(d, vec![w.len() - 2]);
     assert_eq!(w[w.len() - 2], 0xf4b2_286a);
-    // ALU colour: f4b22c6a [capbl2 pc1, pc3]
-    let a = [0x1234_5678, 0x8012_6c6a, 0];
-    assert_eq!(premul_over(&a, "BGRA8Unorm").unwrap()[1], 0xf4b2_2c6a);
-    assert!(premul_over(&p.words, "RGBA16Float").is_err());
+    let a = varying::select_pixel(&compile("p_mul_np_x").unwrap()).unwrap();
+    assert!(premul_over_move(&a.words).is_err());
     assert_eq!(write_word_allowed(0x8012_686a).unwrap(), 0x8012_6c6a);
     assert_eq!(write_word_allowed(0xf4b2_34aa).unwrap(), 0xf4b2_34aa);
     assert!(write_word_allowed(0x8000_0000).is_err());

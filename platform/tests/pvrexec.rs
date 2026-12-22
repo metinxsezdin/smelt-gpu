@@ -53,6 +53,8 @@ struct Shared {
     inner: Recorder,
     log: Arc<Mutex<Log>>,
     poll_delay_ms: u64,
+    /// When the last kick came (ns), and the fences asked for since ([`rig_with`]).
+    kernel_times: Option<Mutex<(u64, u64)>>,
 }
 
 fn u64_at(b: &[u8], at: usize) -> u64 {
@@ -83,6 +85,7 @@ impl Transport for Shared {
                     l.cmds.push(("ctxG".into(), copy(u64_at(input, offset_of!(InRenderCtx, geom)), u32_at(input, offset_of!(InRenderCtx, geom_size)))));
                 }
                 (130, 10) => {
+                    if let Some(k) = &self.kernel_times { *k.lock().unwrap() = (smelt_kmd::transport::monotonic_ns(), 0) }
                     l.cmds.push(("TA".into(), copy(u64_at(input, offset_of!(InRender, cmd_ta)), u32_at(input, offset_of!(InRender, size_ta)))));
                     l.cmds.push(("3D".into(), copy(u64_at(input, offset_of!(InRender, cmd_3d)), u32_at(input, offset_of!(InRender, size_3d)))));
                 }
@@ -105,6 +108,12 @@ impl Transport for Shared {
     fn poll(&self, fd: i32, timeout_ms: i32) -> Result<bool, Errno> {
         std::thread::sleep(std::time::Duration::from_millis(self.poll_delay_ms));
         self.inner.poll(fd, timeout_ms)
+    }
+    /// The kernel's own times: each fence of the last kick `poll_delay_ms` after the one before it, whatever this machine is busy with.
+    fn signalled_at(&self, _fd: i32) -> Option<u64> {
+        let mut k = self.kernel_times.as_ref()?.lock().unwrap();
+        k.1 += 1;
+        Some(k.0 + k.1 * self.poll_delay_ms * 1_000_000)
     }
     fn close(&self, fd: i32) {
         self.inner.close(fd)
@@ -157,13 +166,18 @@ struct Rig {
 }
 
 fn rig(dir: PathBuf, signal: bool, poll_delay_ms: u64, region_len: usize) -> Rig {
+    rig_with(dir, signal, poll_delay_ms, region_len, false)
+}
+
+/// `kernel_times`: the fences say when they were signalled, as the phone's do; else the limits go by the wall clock.
+fn rig_with(dir: PathBuf, signal: bool, poll_delay_ms: u64, region_len: usize, kernel_times: bool) -> Rig {
     let log = Arc::new(Mutex::new(Log::default()));
     let connects = Arc::new(AtomicUsize::new(0));
     let (l2, c2) = (log.clone(), connects.clone());
     let factory = Box::new(move || {
         c2.fetch_add(1, Ordering::SeqCst);
         let inner = if signal { Recorder::new(false) } else { Recorder::new(false).unsignalled() };
-        Ok(Box::new(Shared { inner, log: l2.clone(), poll_delay_ms }) as Box<dyn Transport>)
+        Ok(Box::new(Shared { inner, log: l2.clone(), poll_delay_ms, kernel_times: kernel_times.then(Default::default) }) as Box<dyn Transport>)
     });
     // tri.vert stands in for "v0" of every library the tests use.
     let known = ["cc1_move", "cc5_quarter", "b22", "t_unfused"].map(|n| KnownVertex {
@@ -316,7 +330,7 @@ fn metaltri_pass_matches_the_draw_path() {
 
     // The proven path: draw --linear --bgra8 with the same colour, on the same kind of transport.
     let dlog = Arc::new(Mutex::new(Log::default()));
-    let t = Box::new(Shared { inner: Recorder::new(false), log: dlog.clone(), poll_delay_ms: 0 });
+    let t = Box::new(Shared { inner: Recorder::new(false), log: dlog.clone(), poll_delay_ms: 0, kernel_times: None });
     let o = draw::Opts { linear: true, bgra8: true, colour: COLOUR_ABGR, ..Default::default() };
     draw::run(t, &dir, &o).expect("draw");
 
@@ -431,11 +445,12 @@ fn fences_under_the_limits_complete() {
         eprintln!("SKIP: no SMELT_TRI_DATA");
         return;
     };
-    let r = rig(dir, true, 1, 0x1000); // two fences, 1 ms each: about 2-3 ms after the kick, under 5 ms and 20 ms
+    // Two fences, 1 ms each by the kernel's times: 2 ms after the kick, under 5 ms and 20 ms. By the wall clock a busy Mac took 6 to 10 ms.
+    let r = rig_with(dir, true, 1, 0x1000, true);
     let (status, err, _) = commit(r.exec.clone(), &Pass::default());
     assert_eq!(status, CommandBufferStatus::COMPLETED, "{err:?}");
     let Ok(t) = r.exec.runs()[0].result else { panic!() };
-    assert!(t.kick_us <= t.ta_us && t.ta_us <= t.d3_us && t.d3_us - t.kick_us < 5000);
+    assert!(t.ta_us <= t.d3_us && t.d3_us.saturating_sub(t.kick_us) < 5000 && t.d3_us >= 2000 && t.woke_us > 0, "{t:?}");
 }
 
 #[test]

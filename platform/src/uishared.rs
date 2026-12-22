@@ -534,7 +534,7 @@ pub(crate) mod tests {
     }
 
     /// The pass of `uilive`'s tests into a shared `w` x `h` target in rows of `row`, its one texture shared in rows of 48 (40x20, RGBA16F).
-    pub(crate) struct Case { pub(crate) dir: PathBuf, pub(crate) base: IosBase, pipes: Pipes, pub(crate) rec: PassRecord, pipe: uipass::Pipe }
+    pub(crate) struct Case { pub(crate) dir: PathBuf, pub(crate) base: IosBase, pipes: Pipes, pub(crate) rec: PassRecord, pipe: uipass::Pipe, reload: Reload }
 
     pub(crate) fn case(w: u32, h: u32, row: u32) -> Option<Case> {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { println!("SKIP: no pm4 or grabs"); return None };
@@ -546,7 +546,7 @@ pub(crate) mod tests {
         let mut rec = record(&p, w as u64, h as u64, vec![0x5a; (w * h * 4) as usize]);
         rec.textures.get_mut(&1).unwrap().shared = Some(picture(100, TARGET_FD, 44, w, h, row, 4));
         rec.textures.get_mut(&3).unwrap().shared = Some(picture(101, SOURCE_FD, 97, 40, 20, 48, 8));
-        Some(Case { dir, base, pipes, rec, pipe })
+        Some(Case { dir, base, pipes, rec, pipe, reload: Reload([(0, vec![1; 19])].into()) })
     }
 
     impl Case {
@@ -567,7 +567,7 @@ pub(crate) mod tests {
             (rec, plan, ui)
         }
         pub(crate) fn maker<'a>(&'a self, kicker: &'a ReplayKicker) -> Maker<'a> {
-            Maker { kicker, base: &self.base, pipes: &self.pipes, reload: Some(&Reload([1; 19])) }
+            Maker { kicker, base: &self.base, pipes: &self.pipes, reload: Some(&self.reload) }
         }
         pub(crate) fn sizes(&self) -> Vec<(i32, u64)> {
             [1, 3].iter().map(|t| self.rec.textures[t].shared.unwrap()).map(|s| (s.fd, s.size)).collect()

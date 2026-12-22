@@ -40,6 +40,12 @@ reims-vgpu = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vg
 reims-vgpu-graphics = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-graphics" }
 zerocopy = { version = "0.8", features = ["derive"] }
 reims-vgpu-vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-vulkan", features = ["testkit"] }
+# The pipelines' push blocks on the Mac (examples/ui_census.rs).
+metal2vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan" }
+
+[[example]]
+name = "ui_census"
+required-features = ["ui"]
 
 # The same working copy of metal2vulkan reims-vgpu itself patches in (its Cargo.toml).
 [patch."https://github.com/steelbrain/metal2vulkan"]

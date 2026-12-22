@@ -1,0 +1,125 @@
+# Captures for iOS's own UI passes: package capui1 (2026-12-22)
+
+**Ran 2026-12-22: 32 PASS, 1 QUERY, 2 SKIP. The results are sections 6 to 11; sections 1 to 5 were written before the run** and are corrected where a line says so.
+
+Generator `sh/gencapui.py`, program `captri20.c`, reader `tools/uicap_read.py`; package `$PVRSP/capui1` (35 jobs, 3 to 4 minutes at capshare2's speed, 6 to 7 at capshare1's).
+Labels: [grabs] recorded passes of iOS's runtime (shadow101 to 104), [cap] captri captures, [rec] the call recording `~/idroid-m0/run1`, [src] metal2vulkan's source,
+[mesa] a hint from open source, not a measurement. Pass counts: the census in UI-PASSES-PLAN.md (17,035 recorded passes). They are upper bounds, and most passes have several reasons.
+
+## 1. What existing captures already settle (no job for it)
+- **Loading colour 0** [grabs]. A loader is named by a descriptor {program / 4, mask << 16 | n}; the mask holds the tile words the loader writes: 1, 3, 4, f, 1f, 3f seen, and the first word each of
+  12 loaders writes is in its mask (`uicap_read.py --mask`). For BGRA8 at word 2 there are two programs: `000f0004` loads it and clears the rest (reload2.bin), `00040002` loads it and leaves the
+  rest alone. For RGBA16F at word 0: `000f0002` with a second RGBA16F cleared, `00030002` without. Each in 3 boots.
+- **The image entry of a texture with levels** [grabs]. +0xc bit 29: it has levels. +0x10 bits 10-13: levels - 1 (3, 4, 7, 9, 10 seen; 224x112 has 4 levels in the recording, so it is not the full chain).
+  +0x10 bits 0-3: the view's first level (0, 1, 2, 3 on one 8x8 RGBA16F image). Width, height and address stay the image's. Bit 29 lies inside what texstate.rs calls the 18-bit row length.
+  Not seen: first level above 0 together with more than one level (job m_512x224_6_from1).
+- **Tile layout of a VkRenderPass** [cap]. Right in all of capshare1, capshare2, capmix2, cap6 (74 jobs) and, but for pictures that were not checked, cap10, cap14, cap19, cap21.
+- **RGBA8, 780x1740, alone**: shadow110 (the UI agent). **RG8 in rows**: one capture, capst `a_rg8_lin`; two sizes are missing.
+- **Lines**: the grabs hold line draws; what is missing there is a compile for lines, not a capture of a pass.
+
+## 2. Why colour 0 lies at tile word 2
+The rule for iOS's passes [grabs]: the two-word formats first, then the others, each in slot order. BGRA8 + RGBA16F + R32F: 2, 0, 3 (11 grabs); BGRA8 + RGBA16F: 2, 0 (3). The other 11 grabs fit slot order
+as well, which is what a VkRenderPass has (0, 2, 1). So the rule rests on two format lists; for BGRA8 + RG32F + BGRA8 it is a guess that `z_32x32_all` tests first.
+- Not the shaders, the descriptor layout, the blending or the write masks: captrim2v draws `fixed_vert_lph_spc` + `fixed_frag_lph_cph` with all of these as iOS has them, and gets word 0.
+- Not storing the attachments: 29 captri passes store all three and keep word 0.
+- What is left [src]: the runtime renders dynamically (`vkCmdBeginRendering`, the pipeline knows formats only); no captri ever did. **Likely, not shown**: the r jobs add the runtime's settings one at
+  a time (dynamic rendering, feedback loop, tile image, pipeline libraries, 17 dynamic states, the general layout for every image). A CONTRADICTED T cell can still be the answer: the job's tile words
+show at which step they change. The g, h and z jobs have all six.
+Two more things the package copies [src, `pass.rs`]: a colour Metal does not load is **cleared to zero**, not DONT_CARE; and a memoryless colour is not TRANSIENT, only not stored. 
+**Corrected by the run:** what was
+concluded here about 3D +0x4c / +0x50 bit 6 is wrong, see section 9.
+
+## 3. What the package decides
+| jobs | question | prediction (pred.txt) | passes |
+|---|---|---|---|
+| q_mips | how many levels may an image have in rows, exported, or in an AHardwareBuffer | none | all with levels |
+| m_* (6) | where each texel of each level lies, uncompressed optimal; 5 of iOS's sizes | level 0 first, each level the padded size halved, no gaps [mesa]; Morton order [cap, sides 8 to 64] | 7,902, 1,397 of them alone |
+| m_*_exp, _lin, _ahb | the same in exported memory, rows, an AHardwareBuffer | exported: the same. The others may be SKIP | the same |
+| g_* (5) | a level as colour 0: its state, the address its store names, where the pixels land | tile word 2, mask 7, the level's place as above | 5,684, all with the m reason too |
+| h_* (5) | RGBA16F + RGBA16F in rows, 4 loaded, 1 cleared; 2 with a side of 20 or less | word 0, mask f, the state's words | 3,528 of the hook's 3,706 |
+| z_* (7) | BGRA8 + RG32F + BGRA8: tile words, RG32F's store code; what D32S8, its clear and a stencil test change | words 2, 0, 3 | 545, none alone |
+| s_rg8_* (2) | RG8 in rows, sizes 2 and 3 | the entry | 270, 187 alone |
+| r_* (6) | section 2 | words 2, 0, 3 from the first step on (a guess) | none by itself |
+
+A CONFIRMED z cell speaks of the tile words and the loader. The depth and stencil words have no prediction: `--pair z_478x243_col z_478x243_ds`, `.._ds .._dsclr`, `.._dsclr .._sten` print what each step
+changes. D32S8 alone has three sizes; its clear and the stencil test have one each, below the decoding rule, so those stay refusals after this run.
+
+## 4. How far it was tried
+- Every option on the Mac: SwiftShader and KosmicKrisp from the Android emulator. All pictures right, but in changed copies of captri20: neither has compression control or renders to linear images, KosmicKrisp has
+  no pipeline libraries, and SwiftShader draws nothing with a dynamic viewport count (KosmicKrisp does). Exported memory and the AHardwareBuffer were never tried. Nothing ran on the phone.
+- captri20 prints the same as captri19 for 61 jobs of 6 older packages (SwiftShader).
+- The reader: older packages as above. Made to be wrong it says so: capshare1 `p3_ld_780x1740` taken as iOS's (`--as-dyn`), one flipped bit in a texture dump, a dump in another driver's layout (it then
+  names that layout). Missing, FAIL and SKIP jobs leave a cell OPEN.
+
+## 5. Open even if every job passes
+- Writing levels: Smelt would have to place the texels itself, and the hook copies level 0 only. The mip fields are proven on BGRA8, R8, RG8 and RGBA16F entries, the texel places on BGRA8 only.
+- Sides over 512, and a level as target in rows (the driver may not make one).
+- Depth and stencil: more sizes, references, depth values. Format 542 (two planes), 204 (ASTC), 550, 554; 4 samples.
+- **capui2**, the next package: depth and stencil to 3 values each; a partial render (57,172 draws are behind the 1000-triangle limit, a design is in UI-PASSES-PLAN.md); 542 once the runtime's second plane is understood.
+
+## 6. The run, and two faults of the reader
+Every frozen prediction held (pred.txt unchanged). `$PVRSP/capui1/read.txt` said CONTRADICTED three times; `read2.txt` is the mended reader's output.
+- **"0 texels found" (M1, exported M2):** the .tex dumps are empty (0 bytes). captri20 read its own mapping through the kernel (`process_vm_readv`), which reads no mapping of the driver's. The logger's
+  `.va.ta3d` holds the same memory, so nothing has to be repeated. Neither compression nor another layout was the cause: entry +0x1c is 0 and the texels lie there in the clear.
+- **"level at 0x70000, predicted 0x80000" (G):** the prediction is a GPU address, captri printed the place in the CPU's mapping. They differ because the image has holes (section 7). The address the
+  end-of-tile program names is the predicted one in 5 of 5.
+- h_200x440_clr "no image state": a colour 0 that is cleared has none before the copy back; only a loading pass needs it.
+- Left OPEN: linear images and AHardwareBuffers with levels do not exist (SKIP, q_mips); exported memory has one size, equal in all 152,880 texels.
+The reader was mended after seeing the data. The offsets, entries and tile words it checks were frozen before; the rule of the holes was not.
+
+## 7. Where the texels of an image with levels lie [cap, 5 sizes, 366,000 different texels, every one]
+Uncompressed optimal BGRA8. With Wp, Hp the sides rounded up to powers of two:
+- Level l begins at the sum over k < l of max(Wp >> k, 1) * max(Hp >> k, 1) * 4 bytes. No gaps, no alignment (level 5 of 512x224 begins at 0xaa800).
+- In it texel (x, y) lies at `twiddle(x, y)` of a block max(Wp >> l, 1) x max(Hp >> l, 1): the rule of `upload::twiddle_index`, now seen for sides 8 to 512 and for sides that are no power of two.
+- **Holes:** the vendor backs only the 4 KiB pages that hold a texel, exactly those (155 of 171 for 512x224x6, 109 of 170 for 224x336x4; none are missing for 256x256x5). The memory, as the CPU maps it, holds the
+  backed pages in address order. `uicap_read.level_pages` gives the list.
+- The image entry is the one of section 1 for all of it; with first level 1 and 4 levels +0x10 is 0xd01, so the two fields are independent.
+- **A level as colour 0** (5 levels of 3 images): the end-of-tile program names the level's address (words as in rows; address bit 11 is bit 8 of word 1). 3D +0xf8 = clog2 W << 24, clog2 H << 29 and 0x00582900,
+  +0x100 / +0x104 / +0x10c = H-1, W-1, Wp-1 of the level, render size exact. Tile word 2, mask 7. As a plain target of the level's size.
+- Compressed or not: with the attachment feedback loop's usage (r_dyn2 on) the driver leaves compression off (3D +0xf8 bit 3 goes from 1 to 0). iOS's render targets have that usage, and its blur chains in
+  the grabs (224x112, 68x72, 152x148) are plain. Its 512x512 images with a full chain are compressed (+0xc bit 13); those are only sampled.
+
+## 8. Why tile word 2: dynamic rendering alone
+r_dyn1 (vkCmdBeginRendering, nothing else of the runtime) already has 2, 0, 3; the five further settings change no tile word. BGRA8 + RG32F + BGRA8 has 2, 0, 3 too, so the rule of section 2 now rests on three format lists.
+What else the settings change in the 3D command: r_dyn2 clears bit 3 of +0xf8, +0x110 and +0x128 (compression); r_dyn4 moves programs. RG32F's store group has format code 0x2020 (word B 2020019c at tile word 0; one capture).
+
+## 9. RGBA16F as colour 0, with RGBA16F behind it, in rows [cap, 4 loaded sizes, 1 cleared]
+Beside our BGRA8 pass of 4 tile words (3D +0x10 = 1 in both) these change; all else follows the size as before:
+| what | BGRA8 at word 2 | RGBA16F at word 0 |
+|---|---|---|
+| end-of-tile program, words 2 and 4 | 0090019c, 0000419c | 0400019c, 0000019c |
+| 3D +0xf8 (rows) | 00182900 | 001a2100 |
+| 0xf040011000 +0 (loading), +0x10 | (W-1 & 31) << 27 and 0x0006221c, 0x100 | the same and 0x000e029c, 0 |
+| the same +4, +0xc | (W-1) >> 5 and (H-1) << 10; 0x40000000, (row-1) << 14, address bits 32 to 39 | the same, row in texels of 8 bytes |
+| background descriptor's mask, LOAD | 000f0004 | 000f0002 |
+| clear values, LOAD | 04001100 and the other 3 words | 04001100 and 2 words of zeros (3 words) |
+| clear values, CLEAR | 4 words | 2 words of halves (0.1, 0.5, 2.5, -1 is 38002e66 bc004100), then 2 zeros |
+| loading program | reload2.bin | 15 words, sha c4355c1824e5, the same as in the grabs and in cap21: `$PVRSP/capui1/reload0_rgba16f.bin` (vendor code, not in git) |
+- `uipass::Reload` is keyed by tile word alone. reload3.bin also loads word 0, but for BGRA8: the key needs the format too.
+- The render size is exact here (3D +0x68 to +0x88, TA +0x84), also with 2 or 3 attachments. It was rounded up to 8 in the older captures, whose attachments behind colour 0 were compressed. Our UI jobs send it exact.
+- **3D +0x4c / +0x50 bit 6** is set when an attachment is cleared **and stored**: 143 of 143 log captures. `passes::bit6_4c` asks "cleared and not memoryless", which is wrong for the 10 that clear a colour
+  they neither store nor call transient. For our passes both give the same: clear when colour 0 is loaded, set when it is cleared. So iOS-like passes and ours agree, as the 31 equal pictures say. Nothing to change in a job.
+- **A difference that will matter once a partial render happens:** with more than one attachment, colour 0 alone stored and the others not transient (16 jobs), the vendor has 3D +0x1f0 =
+  08000001, +0x220 = 0x80000, and one common reloading program for partial renders with descriptor 00010004. With transient attachments, and in our job, they are 10000001, 0, and a program of the pass. The grabs
+  hold that common program (same sha, 4 boots), so iOS's own passes have this form. What +0x220 bit 19 does is not known. It bears on UI-PASSES-PLAN's triangle limit, not on today's pictures.
+
+## 10. Depth and stencil D32S8 (not stored, 3 sizes): what the 3D command gains
++0xb8, +0xc0, +0xc8, +0xd0: the image's address. +0xe0 / +0xe4: clog2 W at bits 24 to 27, clog2 H at bits 29 to 32, and 0x400000. +0xe8 = H-1, +0xec = W-1. +0x224 = +0x228 = Wp * Hp * 8 bytes. +0x60 = 0x460000 and +0x220 bits 7
+and 8: constant in the 3. Clearing depth to 1.0 writes 3f800000 at +0x34 and nothing else (one value). The stencil test and its reference change no word of the TA or 3D command: they are in the stream, where `multi.rs` keeps them.
+
+RG8 in rows is settled (3 sizes): `texstate` builds it, `uipass` and `uilive` refuse it by a list, and `uilive::bytes_of` needs `30 => 2`.
+
+## 11. A way for textures with levels
+No memory both drivers can share in rows has levels (q_mips), so a level can only be read in the layout of section 7.
+| | (a) iOS's own image, exported, in place | (b) the hook copies every level, we place the texels | (c) Vulkan copies the levels into a pool of exported images of our own making |
+|---|---|---|---|
+| proven | layout and entry of an exported image equal to a plain one (1 size); a level as target: tile words, the store's address, size words (5) | layout, holes irrelevant (we map every page), entry, sampler words are the process's own | as (a) for the layout |
+| not proven | our import mapped page by page around the holes (6.33; imports so far were whole and in one piece); that each of iOS's chains is uncompressed; the hand-over between the drivers | our job sampling it: no job of ours read a texture with levels yet | our import, as (a); that Vulkan may make them uncompressed with our usage (it did here) |
+| cost a frame | no copy. A wait on each side for the hand-over | recording, frames that sample levels: 1.6 MB at the median, 7.4 MB at the 90th percentile, 37 MB at most, counted per binding. The straight copy of 5.4 MB cost 1.1 ms; twiddling costs more, not measured | the same bytes, copied by the GPU; no CPU work |
+| iDroid must | make these images with exportable memory, give the descriptor and size, and the turns of SHARED-TARGETS.md | `PassCopies::one`: a loop over the levels, `Late` with an offset and row length for each | make and keep the pool, copy into it, hand the descriptors over once |
+
+**Recommended: (b) now, (a) as the goal.** (b) needs one small change in iDroid and no shared memory, everything it stands on is measured, and shadow mode compares its picture with Vulkan's. The entry and the layout are those
+of (a), so (a) later changes only the address and the mapping. (b) must not become the fast path: at the 90th percentile its copy alone is over a millisecond. (c) is the way out if iDroid's images cannot be made exportable.
+Each frees nothing alone: of the 7,902 passes 1,397 have no other reason, 5,684 also draw into a level, which the hook does not offer (`color0`, `offload_colors`: level 0 only) and `uilive` refuses as "samples its own
+target": it must compare the level as well as the texture. In shadow mode such a pass can go into rows of ours; its target words matter for (a) only.
+Refuse until seen: compressed images (+0xc bit 13), other formats' levels, sides over 512, and a level that begins off a multiple of 0x800 as target (address bit 11 was seen once, lower bits never).

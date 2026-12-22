@@ -455,6 +455,8 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 
 ### The afternoon's runs (2026-12-22 16:20-16:45): newest state
 
+- **Our compiler, 20:30: 30.0 % of the binds (40,639 of 135,490), 28,661 of them blended**, on main since 964a665. Every shape is one that `learn4` or `learn5` predicted blind and got right. A general
+  rule for blending failed twice (`learn5`, `learn6`), so shapes go in one by one. None of these programs has run on the GPU; branch `own-gpu` is to put them into the UI path beside Vulkan.
 - **CORRECTION, 17:15: every drawable share of our compiler given before this line (18.0, 18.2, 25.6 %) is wrong.** The census did not look at the blend state, and most binds it called drawable blend
   (premultiplied over), which changes the program. Counted right, of 135,490 binds: main 0.3 %, `learn-next` 8.1 % (10,955; colour x block, unblended). Colour 0 of all binds: no blending 55,139,
   premultiplied over 54,600, not written 23,776. Even the 8.1 % assumes that iOS's masked extra targets leave the program unchanged; `learn5` tests that and the blended programs.
@@ -468,9 +470,18 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   `shadow132` did the same with Vulkan's draw left out (`ALONE=1`): 893 frames, 4 of 4 screenshots right. `tools/screen.sh` uses this path by default now. A count of frames says nothing about the
   picture: always look at
   the screenshots. The phone must be unlocked (`shadow130` ran behind the lock screen); the scripts check it now.
-- **iOS's own UI passes come out equal to Vulkan's: `ui2`, 5 of 6 submits, every pixel** (shadow mode, 126x126, 200x440 with 2 draws, 224x112). `ui1` was empty because iOS's pixel programs keep
-  colour 0 at tile word 2 (RGBA16F lies behind it) and our end-of-tile program stored word 0. Open: submit 1 of `ui2` was all zeros where the same shape was equal later; whether the equal pictures of
-  submits 5 and 6 are not blank. Runs with `tools/ui.sh NAME SECONDS MAX` (installs `$PVRSP/hybrid/uirun`).
+- **iOS's own UI passes come out equal to Vulkan's, every pixel: `ui3` 6 of 6, `ui4` 10 of 10, `ui5` 15 of 15, `ui7` 3 of 3, `ui8` 6 of 6**, none blank (shadow mode; up to the full screen, 780x1740 with 83,288 colours, three targets, 3 draws; many load the earlier picture, which needs
+  `reload2.bin` beside pm4's files: `LOAD=1 tools/ui.sh NAME SECONDS MAX`, library `uirun/`). Two faults on the way: colour 0 lies at tile word 2 in iOS's programs (`ui1`), and the buffers must be read
+  after the pass's commit, not at endEncoding (`ui2`). Of 17,035 recorded passes the code accepts 26 %; the largest reasons for the rest are in UI-PASSES-PLAN.md (mip levels 7,902 passes; passes the
+  hook does not hand over; over 1000 triangles).
+
+### Who works on what (2026-12-22 21:05)
+
+- Bottleneck of the UI path: getting the vendor's compiles on a live GPU (`ui8`: 73 pipelines still asked for at the end, 5,080 of 6,682 passes waiting). Branch `grab-cache`: keep them on disk.
+- Branch `ui-mips`: textures of several levels (layout measured by `capui1`, `pvr/UICAP-NOTES.md` 6-11), copied by the hook at first. Shared Android buffers cannot hold levels.
+- Branch `ui-turn`: iDroid's half of drawing into iOS's own image (diffs in `$PVRSP/hybrid/turn/`, never in iDroid's tree). Drawing there needs the user's yes.
+- Branch `own-gpu`: our own fragment programs in the UI path. They write colour 0 to tile word 0 and iOS's passes need word 2, so none may run before that bit is a proven compiler input.
+- Phone runs: the phone must be unlocked; iDroid's "update available" window is put off by `tools/ui.sh`. **iDroid must not be updated**: that replaces our library, and Smelt is written against this version.
 
 ### iOS's own UI passes, ready for a first run (2026-12-22 07:40, before its first run)
 
