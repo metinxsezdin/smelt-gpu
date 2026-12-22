@@ -6,8 +6,9 @@
 //! Everything the pass reads is copied into memory of the job, so the job is one `Snapshot` and nothing else.
 //!
 //! - **Target.** Always the linear 780x1740 one that ran. A smaller pass draws into its corner: its viewport and scissor are its own.
-//! - **Attachments.** Always the iOS 3-target layout that ran (c0 at tile word 0, c2 at 1, c1 at 2 and 3). c0 alone and c0 with c1 lie in the
-//!   same words (`passes::tile_layout`); displayPresent, c0 alone, is drawn this way since shadow108.
+//! - **Attachments.** Always a pass of 4 tile words, as pm4's. Which of them is colour 0 the pipelines say ([`Pipe::colour0`]): the vendor keeps
+//!   it at word 2 where RGBA16F lies behind it, at 0 where it is alone. The end-of-tile program stores that word. (The first run, ui1, stored
+//!   word 0 of a pass whose programs wrote word 2: a picture of zeros.)
 //! - **Load.** The earlier contents go into the target before the submit, and the background program becomes the vendor's reload program of
 //!   that layout ([`Reload`]; capshare1 `p3_ld_780x1740`: every word as we build it).
 //!
@@ -39,9 +40,11 @@ const USC: u64 = 0xe0_0000_0000;
 const IND: u64 = 0xed_0000_0000;
 const STREAM: u64 = 0xeb_0000_2000;
 const MASK40: u64 = 0xff_ffff_ffff;
-/// The images' array (metal2vulkan set 1, binding 0): 0x20 bytes an element. Ours are 1 to 127, in its first page.
+/// The images' array (metal2vulkan set 1, binding 0): 0x20 bytes an element. Ours are 2 to 127, in its first page: 0 and 1 are pm4's own
+/// entries, of its partial render.
 const IMAGES: u64 = 0xf0_4001_0000;
-const IMAGES_MOST: usize = 0x7f;
+const IMAGE_FIRST: usize = 2;
+const IMAGES_MOST: usize = 0x80 - IMAGE_FIRST;
 /// Ours in the sampler arrays are 1 to 255, in their first page; a shader's own samplers lie near element 4000.
 const SAMPLERS_MOST: usize = 0xff;
 
@@ -52,8 +55,9 @@ const DATA_VA: u64 = 0x80_1100_0000;
 const DATA_END: u64 = 0x80_4000_0000;
 /// PDS data goes behind the base pass's own, in the same buffer.
 const PDS_DATA: (u64, u64) = (0xda_0002_1000, 0xda_0004_0000);
-/// Programs: PDS and USC code in buffers of their own, 0xed entries the base leaves zero.
-pub const ARENA: Arena = Arena { pds: (0xda_0010_0000, 0xda_0012_0000), usc: (0xe0_0040_0000, 0xe0_0060_0000), entries: (0x400, 0x500) };
+/// Programs: PDS and USC code in buffers of their own, 0xed entries the base leaves zero, below 0x1a9: iOS's own passes name entries up to
+/// 0x1a8, and how wide the state word's index is was not measured.
+pub const ARENA: Arena = Arena { pds: (0xda_0010_0000, 0xda_0012_0000), usc: (0xe0_0040_0000, 0xe0_0060_0000), entries: (0x100, 0x1a9) };
 const FLAGS: u64 = 0x333;
 /// The most bytes in one buffer (`render` takes no larger one).
 const PART: u64 = 0x10_0000;
@@ -70,6 +74,8 @@ pub struct Pipe {
     needs: Vec<(u64, Vec<u32>)>,
     /// The process's sampler arrays when it was compiled.
     samplers: Vec<Buf>,
+    /// The tile word its pixel program has colour 0 in (`vcown::colour0`); None: not in the compile's dump.
+    pub colour0: Option<u32>,
 }
 
 /// Compiles kept for a session: their programs placed once.
@@ -100,7 +106,7 @@ impl Pipes {
         if p.fetch.bindings.len() != push.bindings.len() {
             return Err(format!("refused: the vertex program fetches {} buffers, the pipeline describes {}", p.fetch.bindings.len(), push.bindings.len()));
         }
-        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone() })
+        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0 })
     }
 }
 
@@ -178,6 +184,8 @@ pub struct Ui {
     pub format: u64,
     /// It is loaded: the target holds its earlier contents before the submit.
     pub load: bool,
+    /// Its earlier contents are nobody's (load action dontCare): the pass is cleared to [`UNDRAWN`], so what no draw touched shows.
+    pub undefined: bool,
     pub pipes: Vec<Pipe>,
     pub draws: Vec<Draw>,
     pub buffers: Vec<Arc<Vec<u8>>>,
@@ -196,6 +204,8 @@ pub struct Job {
     pub ours: Vec<(u64, u64)>,
     /// The pass's own words as they must stay: background data, its fixed programs, the clear values.
     pub fixed: Vec<(u64, Vec<u32>)>,
+    /// The tile word of colour 0 in this pass.
+    pub colour0: u32,
     /// Each of `Ui::buffers`' and `Ui::textures`' address.
     pub buffers: Vec<u64>,
     pub textures: Vec<u64>,
@@ -324,7 +334,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     }
     let mut mem = Memory { at: DATA_VA, bufs: Vec::new() };
     let buffers = ui.buffers.iter().map(|b| mem.put(b)).collect::<Result<Vec<_>, _>>()?;
-    let mut images = vec![0u32; 0x400];
+    let mut images = Vec::new();
     let mut textures = Vec::new();
     for (i, t) in ui.textures.iter().enumerate() {
         let out = outside.textures.get(&i);
@@ -336,7 +346,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
                 mem.put(&t.bytes)?
             }
         };
-        images[8 * (i + 1)..8 * (i + 2)].copy_from_slice(&image(t, va, out)?);
+        images.extend(image(t, va, out)?);
         textures.push(va);
     }
 
@@ -386,7 +396,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         }
         for (&at, &t) in &d.textures {
             let word = ui.textures.get(t).ok_or_else(|| no("refused: ui-texture: no such texture".into()))?.word;
-            bound.textures.insert(at, Handle { element: t as u32 + 1, word });
+            bound.textures.insert(at, Handle { element: (t + IMAGE_FIRST) as u32, word });
         }
         for (&at, &s) in &d.samplers {
             let s0 = ui.samplers.get(s).ok_or_else(|| no("refused: ui-sampler: no such sampler".into()))?;
@@ -440,6 +450,13 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         return Err(format!("refused: ui-size: {:#x} bytes of PDS data, {:#x} of constants, {:#x} of stream", built.pds_bytes, built.consts_bytes, built.stream_bytes));
     }
 
+    // One end-of-tile program for the pass: all its pipelines must have colour 0 in the same word.
+    let mut colour0 = ui.pipes.iter().zip(&used).filter(|(_, u)| **u).filter_map(|(p, _)| p.colour0);
+    let c0 = colour0.next().ok_or("refused: ui-tile: no compile shows where colour 0 lies in the tile")?;
+    if let Some(other) = colour0.find(|&o| o != c0) {
+        return Err(format!("refused: ui-tile: colour 0 lies at tile word {c0} for one pipeline, at {other} for another"));
+    }
+
     // The job's memory: pm4's, and ours beside it.
     let mut snap = base.snap.clone();
     let mut ours: BTreeMap<u64, Buf> = mem.bufs.into_iter().map(|b| (b.va, b)).collect();
@@ -474,7 +491,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         }
         put(&mut snap, i, &[x], "driver constants")?;
     }
-    put(&mut snap, IMAGES, &images, "image entries")?;
+    put(&mut snap, IMAGES + 0x20 * IMAGE_FIRST as u64, &images, "image entries")?;
     for (array, e) in SAMPLER_ARRAYS.iter().zip(&elements) {
         for (&i, w) in e {
             put(&mut snap, array + 0x10 * i as u64, w, "sampler entry")?;
@@ -486,8 +503,8 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     for (va, w) in manydraws::writes(&built) {
         put(&mut snap, va, &w, "stream, constants or PDS data")?;
     }
-    let fixed = pass_words(base, &mut snap, &built, ui, target, reload)?;
-    Ok(Job { snap, pass, built, fixed, ours: spans, buffers, textures })
+    let fixed = pass_words(base, &mut snap, &built, ui, target, c0, reload)?;
+    Ok(Job { snap, pass, built, fixed, colour0: c0, ours: spans, buffers, textures })
 }
 
 /// Where a partial render would store its tiles; nothing is allocated there. [`TARGET`]'s place by the vendor's rule for every size: the
@@ -498,7 +515,7 @@ pub(crate) fn spill_va() -> u64 {
 
 /// The pass's own words: the state record, the background's sources, clear or load, and the fixed programs (`vcown::place` step 5 for one
 /// draw; its step 6 must not run here, see `manydraws::state_record`).
-fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui, target: (u32, u32), reload: Option<&Reload>) -> Result<Vec<(u64, Vec<u32>)>, String> {
+fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui, target: (u32, u32), c0: u32, reload: Option<&Reload>) -> Result<Vec<(u64, Vec<u32>)>, String> {
     let part = |p: &str, off: usize| base.snap.parts.get(p).and_then(|v| v.get(off / 4)).copied().ok_or_else(|| format!("refused: ui-base: no {p} +{off:#x}"));
     let rec = (part("TA", 0x18)? as u64 | (part("TA", 0x1c)? as u64) << 32) & MASK40;
     let [w0, w2] = manydraws::state_record(built);
@@ -511,11 +528,15 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         let d = PDS + part("3D", o + 8)? as u64;
         put(snap, d, &[to as u32, (to >> 32) as u32], "background source")?;
     }
+    put(snap, STORE, &[store(c0)], "end-of-tile program")?;
     let mut atts = passes::ios_attachments(0);
     let e = |e: smelt_cmd::Error| format!("refused: ui-pass: {e}");
     let inputs = base.inputs()?;
     let spill = Some(spill_va());
-    let blocks = if ui.load {
+    let mut blocks = if ui.load {
+        if c0 != 0 {
+            return Err(format!("refused: ui-load: the reload program puts the earlier picture at tile word 0, the pipelines have colour 0 at {c0}"));
+        }
         // 3D +0x4c / +0x50 bit 6: some attachment is cleared in memory; here c0 is loaded and the others never reach memory.
         for w in snap.parts.get_mut("3D").and_then(|w| w.get_mut(0x4c / 4..0x54 / 4)).ok_or("refused: ui-base: no 3D +0x4c")? {
             *w &= !0x40;
@@ -534,10 +555,25 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
     } else {
         passes::ios_pass_atts(target.0, target.1, true, spill, &atts, &[], &places, &inputs, None).map_err(e)?
     };
+    if ui.undefined && !ui.load {
+        // Every tile word the same, so it does not matter which one colour 0 is.
+        blocks.iter_mut().filter(|b| b.name == "clear values").for_each(|b| b.words.fill(UNDRAWN));
+    }
     *snap = assemble_on(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?.0;
     // The end-of-tile program names the target, which `ReplayKicker::finish` writes; `check` reads that one itself.
     Ok(blocks.into_iter().filter(|b| b.va != smelt_cmd::fixed::U_EOR).map(|b| (b.va, b.words)).collect())
 }
+
+/// The end-of-tile program's word B, which names the tile word it stores, and that word for tile word `c0` (`vcown::colour0` the other way).
+/// 0080019c and 0090019c: the vendor's own, of iOS's passes that store colour 0 alone.
+const STORE: u64 = smelt_cmd::fixed::U_EOR + 8;
+fn store(c0: u32) -> u32 {
+    0x0080_019c | (c0 & 1) << 22 | (c0 >> 1 & 1) << 20 | (c0 >> 2 & 1) << 27
+}
+
+/// What a pass with undefined contents is cleared to. Not the target's filling before a submit (0x5a5a5a5a): the two and zero tell what
+/// was never written, what no draw covered, and what a draw wrote as zero.
+pub const UNDRAWN: u32 = 0x5a00_ff5a;
 
 /// The loaded target's image state, and the word that names it.
 pub const LOAD_STATE: u64 = 0xf0_4001_1000;
@@ -660,6 +696,9 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
     }
     if rd(smelt_cmd::fixed::U_EOR, 2).as_deref() != Some(&smelt_cmd::size::usc_addr_words(target.0)[..]) {
         return Err(no("the end-of-tile program does not name the target".into()));
+    }
+    if rd(STORE, 1) != Some(vec![store(job.colour0)]) || ui.draws.iter().any(|d| ui.pipes[d.pipe].colour0.is_some_and(|c| c != job.colour0)) {
+        return Err(no("the end-of-tile program does not store the tile word the pipelines have colour 0 in".into()));
     }
     let state = &smelt_cmd::build::target_state(desc).words[..8];
     // An image state is named by its address in the heap of texture states >> 4; bit 26 and bit 2 (a pass that loads) are flags.
@@ -968,7 +1007,9 @@ pub(crate) mod tests {
     fn compiles(g: &[(String, Snapshot)]) -> (Pipes, Vec<Kept>) {
         let (mut pipes, mut kept) = (Pipes::default(), Vec::new());
         for (n, s) in g {
-            let f = vcown::find_programs(s).unwrap();
+            let mut f = vcown::find_programs(s).unwrap();
+            // On the phone such a compile is asked for again; here the pixel program says the same (test below).
+            f.colour0 = f.colour0.or_else(|| written(&f.fragment.1));
             let Some(mut push) = pushbind::grabs::describe(&Programs::new(ARENA).add(&f).unwrap()) else {
                 println!("UI {n}: no description of this pair in the tables");
                 continue;
@@ -983,6 +1024,36 @@ pub(crate) mod tests {
             kept.push(Kept { pipe, usc: u });
         }
         (pipes, kept)
+    }
+
+    /// The tile word of a pixel program's last write (`passes::tile_write`): bits 18 and 19 are the word's bits 1 and 0. Its bit 2, bit 17, is
+    /// also set by a write of two registers: such a word of 4 and more does not occur here.
+    fn written(program: &[u32]) -> Option<u32> {
+        let w = *program.get(program.len().checked_sub(2)?)?;
+        Some((w >> 18 & 1) << 1 | w >> 19 & 1)
+    }
+
+    /// Where the vendor keeps colour 0 in the tile, from two sides: the end-of-tile program of the scratch draw's pass, and the last write of the
+    /// pixel program. And the job of the first run on the phone (ui1), whose picture was all zeros: its program wrote word 2, its pass stored word 0.
+    #[test]
+    fn the_pixel_programs_write_the_word_their_pass_stores() {
+        let g = grabs();
+        if g.is_empty() { return println!("SKIP: no recorded grabs") }
+        let mut n = BTreeMap::new();
+        for (name, s) in &g {
+            let f = vcown::find_programs(s).unwrap();
+            let w = written(&f.fragment.1);
+            assert!(f.colour0.is_none_or(|c| Some(c) == w), "{name}: stored {:?}, written {w:?}", f.colour0);
+            assert_eq!(w, Some(if name.contains("displayPresent") { 0 } else { 2 }), "{name}");
+            *n.entry((f.colour0, w)).or_insert(0) += 1;
+        }
+        println!("UI colour 0: (stored, written) {n:?}");
+        assert!(n[&(Some(2), Some(2))] >= 3 && n[&(Some(0), Some(0))] >= 3);
+        let d = PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/shadow1/out/ui1/smelt-ui/first");
+        let Ok(s) = Snapshot::load_tri(&d) else { return println!("SKIP: no ui1") };
+        let p = multi::read(&|a, k| rd(&s, a, k), STREAM).unwrap().pass;
+        assert_eq!(written(&usc(&|a, k| rd(&s, a, k), &p.pipes[0]).unwrap()[1]), Some(2));
+        assert_eq!(vcown::colour0(&rd(&s, smelt_cmd::fixed::U_EOR, 10).unwrap()), Some(0));
     }
 
     /// A recording's memory. The dumps never hold iOS's own vertex, index and constant buffers (the CPU cannot read them), so there every
@@ -1028,7 +1099,7 @@ pub(crate) mod tests {
         }
         let known: Vec<usize> = which.iter().flatten().copied().collect();
         if known.is_empty() { return Err("no pipeline with a recorded compile") }
-        let mut ui = Ui { width: 0, height: 0, format: BGRA8, load: false, pipes: known.iter().map(|&k| kept[k].pipe.clone()).collect(), draws: vec![],
+        let mut ui = Ui { width: 0, height: 0, format: BGRA8, load: false, undefined: false, pipes: known.iter().map(|&k| kept[k].pipe.clone()).collect(), draws: vec![],
             buffers: vec![], textures: vec![], samplers: vec![] };
         // First, as the buffers of one draw may lie next to the indices of another.
         let vertices = r.draws.iter().flat_map(|d| &d.buffers).map(|b| (b.size as u64).min(0x1000) / b.stride.max(1) as u64).min().unwrap_or(16);
@@ -1212,6 +1283,12 @@ pub(crate) mod tests {
                     };
                     let (desc, finished) = kicker.finish(&job.snap, false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
                     let hidden = crate::pvrexec::reserved(&desc);
+                    // What the fix of ui1 is: the pass stores the word every one of its pixel programs writes.
+                    let stored = vcown::colour0(&rd(&finished, smelt_cmd::fixed::U_EOR, 10).unwrap());
+                    let back = multi::read(&|a, k| rd(&finished, a, k), STREAM).unwrap().pass;
+                    for p in &back.pipes {
+                        assert_eq!(stored, written(&usc(&|a, k| rd(&finished, a, k), p).unwrap()[1]), "{name}");
+                    }
                     let c = check(&base, &finished, &job, &ui, &pipes, &desc, &hidden).unwrap_or_else(|e| panic!("{name} {:#x}: {e}", b.va + 4 * o as u64));
                     compare(&rec, &r.pass, &taken, &finished, &ui, &mut n);
                     // Again with its textures, and the target where we can, in memory of their own.
@@ -1263,6 +1340,8 @@ pub(crate) mod tests {
                     if ui.draws.len() < 3 || ui.textures.len() < 2 || ui.pipes.len() < 2 { continue }
                     ui.draws.truncate(3);
                     ui.load = load;
+                    // The reload program and capshare1's pass keep colour 0 at tile word 0.
+                    if load { ui.pipes.iter_mut().for_each(|p| p.colour0 = Some(0)) }
                     let job = build(&base, &pipes, &ui, Some(&reload)).unwrap();
                     let (desc, s) = kicker.finish(&job.snap, load).map_err(|e| format!("{e:?}")).unwrap();
                     return Some((base, pipes, ui, job, desc, s));
@@ -1314,7 +1393,7 @@ pub(crate) mod tests {
             }
             t.bufs[b].words[k] = old;
         };
-        for i in 0..8 * ui.textures.len() { one(IMAGES + 0x20 + 4 * i as u64, "Image".into(), i % 8) }
+        for i in 0..8 * ui.textures.len() { one(IMAGES + 0x20 * IMAGE_FIRST as u64 + 4 * i as u64, "Image".into(), i % 8) }
         for i in 0..4 { one(0x80_0002_0e00 + 4 * i as u64, "Record".into(), i) }
         for i in 0..10 { one(0xda_0002_0080 + 4 * i as u64, "Background".into(), i) }
         println!("UI {tried} changes tried; let through:");

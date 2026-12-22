@@ -559,7 +559,7 @@ pub(crate) mod tests {
                 Texture { format: t.pixel_format as u32, swizzle, width: t.width as u32, height: t.height as u32, word, bytes: Arc::new(bytes) }
             }).collect();
             let samplers = plan.samplers.iter().map(|s| Sampler { entries: [[0x8000_0fff, 0x0012_4500, 0, 0]; 3], word: s.0.word }).collect();
-            let ui = Ui { width: plan.width, height: plan.height, format: BGRA8, load: plan.load, pipes: vec![self.pipe.clone(); plan.pipelines.len()], draws: plan.draws.clone(),
+            let ui = Ui { width: plan.width, height: plan.height, format: BGRA8, load: plan.load, undefined: plan.undefined, pipes: vec![self.pipe.clone(); plan.pipelines.len()], draws: plan.draws.clone(),
                 buffers: plan.buffers.iter().map(|b| Arc::new(rec.buffers[b].bytes().unwrap())).collect(), textures, samplers };
             (rec, plan, ui)
         }
@@ -660,7 +660,7 @@ pub(crate) mod tests {
             let (k, _) = kicker(&c.dir, &c.base, &[], false);
             let p = prepare(&c.maker(&k), &ui, &pictures(&rec, &plan).unwrap(), &rec).unwrap();
             let cap = Snapshot::load_capture(&out, run).unwrap();
-            let (mut a, mut b) = (rd(&p.snap, IMAGES + 0x20, 8), rd(&cap, 0xf0_0001_0020, 8));
+            let (mut a, mut b) = (rd(&p.snap, IMAGES + 0x40, 8), rd(&cap, 0xf0_0001_0020, 8));
             assert_eq!((a[2] as u64 | ((a[3] & 0xff) as u64) << 32, p.textures.len()), (p.textures[0].0, 1));
             (a[2], b[2]) = (0, 0);
             assert_eq!(a, b, "{run}");
@@ -788,7 +788,7 @@ pub(crate) mod tests {
         assert_eq!(check(&p.snap, &out), "");
         for (i, x) in [(2, 0x1_0000), (3, 1), (3, 1 << 14)] {
             let mut s = p.snap.clone();
-            let (b, at) = s.find(IMAGES + 0x20, 8).unwrap();
+            let (b, at) = s.find(IMAGES + 0x40, 8).unwrap();
             s.bufs[b].words[at + i] ^= x;
             assert!(check(&s, &out).contains("texture"), "word {i}");
         }
