@@ -410,7 +410,7 @@ part in the reader fell from 17-18 ms to 5-8 ms (the job itself: median 3.6 ms).
   100 frames, by the kernel's clock; the exact value was not logged (it is now). Each job did finish. Of the first 100 frames of `shadow119` the slowest took
   2.6 ms. Likely cause, not proven: our job waits behind Vulkan's on the shared GPU. `PHONE-STOP` is written; the user decides about the limit.
 
-**Vulkan no longer draws the display's pass: `shadow120`, `SMELT_ALONE=1`** (default in `screen.sh`; more than 100 frames by Smelt alone, one missed for want of a job, no
+**Vulkan no longer draws the display's pass: `shadow120`, `SMELT_ALONE=1`** (default in `screen.sh`; more than 600 frames by Smelt alone, 7 missed for want of a job, no
 hang). After 30 good frames in a row Vulkan is no longer given the display pass's draw; a frame
 Smelt misses gives it back at once and is counted. It needs the second iDroid patch (local commit, `offload-Smelt-can-draw-a-pass-alone.patch`). Also new: the
 kicker has its own lock, and nothing is prepared once the screen mode is off (it slowed Vulkan before).
@@ -418,8 +418,10 @@ kicker has its own lock, and nothing is prepared once the screen mode is off (it
 Frames a second did not rise much yet (25-43 while swiping): the commit still waits for the executor, 7.7 ms median, of which the texture copy is 6.5 ms.
 Other suspects, not measured: the linear buffer without compression, sharing the GPU, and the phone at 17 % without power.
 
-The user removed the 5 ms rule for the screen mode (PHONE-RUNS "Changed rules"): a late frame is logged, 50 ms or no fence in 300 ms is a hang. In `shadow120` the frame
-rate was the same (25-38) with Smelt and, after its time was over, with Vulkan alone, so something else holds it: the linear buffer, the missing charger, or iOS.
+The user removed the 5 ms rule for the screen mode (PHONE-RUNS "Changed rules"): a late frame is logged, 50 ms or no fence in 300 ms is a hang. **The limit on the
+frame rate is our own path:** gpu-host's `swaps: ... copy` line (from a present to its picture) is about 26 ms with Smelt and 1.6 ms with Vulkan alone (`shadow111`, up to 120
+frames a second). Known parts: the texture copy 6.8 ms and preparing 6.3 ms, both while the commit waits, then 5 ms in the reader; the rest is not found yet. The cause of the
+7 missed frames is open too (no job queued: the executor was busy or no region of the ring was free).
 
 In work by helper agents (2026-12-22 05:25), each in its own worktree: the frame without a copy, the job kept between frames, a linear/compressed measurement, and
 a plan for iOS's own passes.
