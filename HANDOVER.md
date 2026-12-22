@@ -278,3 +278,39 @@ them a test helper stalled three times on 2026-12-17. Keep debugging, new code a
 - The signing key is in `idroid-pixel10-handover`: keep that repository private, or replace the key before sharing it.
 - This repository's git history contains a few vendor program pieces, listed at the end of `HISTORY.md`; clean them up before going public.
 - There is no licence file yet.
+
+
+## 9. Session Update (2026-12-22, `shadow90`–`shadow96`, `main` @ `778b92e`)
+
+### Current state
+- Repo `metinxsezdin/smelt-gpu` `main` is at **`778b92e`** (built, pushed, and installed on phone).
+- Phone ADB: wireless `adb-56111FDCH00BS1-odBMq6._adb-tls-connect._tcp`.
+- Phone is clean: `dev.idroid.panel` is force-stopped and `files/gpu-host.args` is restored to clean defaults (no `SMELT_HYBRID_KICK=1`).
+
+### Key findings & proof
+1. **Live `780x1740` pixel write PROVEN inside `IosExec::kick` (`bb908cf`):**
+   - `SMELT_KICK_USE_BASE_SNAP=1` (bypassing `vcown::place_many`) produced:
+     `ok kick_us=490 ta_us=917 d3_us=1199 target_va=0x8000800000 size=780x1740`
+     **`nonzero_bytes=3053700 first_nz=Some((0, 64))`** (`sm0=[40, 00, 00, ff, 40, 00, 00, ff]`).
+   - This proves `kicker.kick`, `780x1740` relocation (`0x80_0080_0000`), `state_record`, `consts`, and `target_state` are all healthy.
+2. **Exact root cause of `nonzero_bytes=0` in `vcown` path:**
+   - `shadow90` (`4589054`) relocated `pm4`'s BG/EOT to `0x1dc80..0x1de00` / `0xe0_0024_9e80..9f00`, which gave `nonzero_bytes=0` even with `32w`/`64w` copies (`shadow95`, `SMELT_KICK_RELOC_BG=1`).
+   - `shadow91` verified `BG_DESC` / `EOT_DESC` word encoding was exact (`old=[000924a0,...] new0=0x927a0`, `old=[000924c0,...] new0=0x927c0`).
+   - `shadow93` (`SMELT_KICK_SNAP_DIFF=1`) + binary search via `SMELT_KICK_RESTORE_BUFS`:
+     - Restoring `3D,0x8000020000,0xeb00002000,0xda0001a000,0xda0001f000,0xda00020000,0xe000246000` produced **`nonzero_bytes=576776`** (`sm0=[40, 00, 00, ff, 40, 00, 00, ff]`).
+     - `snap-diff-3D` showed **only** `+0x1c8:0x1d680->0x1dc80 +0x1cc:0x1d700->0x1dd00 +0x1e0:0x1d780->0x1dd80 +0x1e4:0x1d800->0x1de00`.
+3. **`shadow96` (`778b92e`):**
+   - `platform/src/vcown.rs`: Added `PM4_PROTECTED` (`0xda_0001_d680..0xda_0001_d880` and `0xe0_0024_9280..0xe0_0024_9380`) so `place()` / `place_many()` skip overlapping writes. On device, 7 overlapping ops were cleanly skipped (`ta_us=2112 d3_us=2262`, no hang), but **`nonzero_bytes=0`** because skipping omits the draw's own PDS/USC words at those VAs.
+   - `smelt/smelt-cmd/src/passes.rs`: Fixed `pass_spm` overlap for `(780, 1740)` by bumping `0x80_0080_0000..0x80_00d3_0000` to `0x80_00d3_0000`.
+4. **Parallel read-only audits completed:**
+   - `platform/src/vendorgrab.rs:224`: `scratch draw started, not done in 1000 ms` (~1/3 cold boots) is `recv_timeout(self.wait)` expiring while the draw is still in flight; doc notes 500 ms hook budget vs `wait: 1000 ms`.
+   - `platform/src/bridge.rs` / `caps.rs` / `iosgpu.rs` full-UI blockers:
+     - `samples=2/3` (MSAA): hard refusal at `bridge.rs:209-211` + `caps.rs:37` (1x only).
+     - `atts=2/3`: `bridge.rs` already accepts multiple color attachments; downstream `iosgpu.rs` (`Format::Bgra8` single target) is the limit.
+     - `depth-stencil`: refuses at `bridge.rs:212-227` when `any_draw_with_ds == true`; `LoadAction::Load` needs `reload.bin` + `target_state`.
+     - `format`: add remaining iOS `MTLPixelFormat`s to `caps.rs:78-86` (`kept_bpp`).
+
+### Next steps for Claude
+1. **First live `displayPresent` pixels through `vcown`:** Instead of skipping `PM4_PROTECTED` words in `vcown.rs`, **relocate the draw's** PDS (`0x1d680..d880`) and USC (`0x249280..9380`) blocks to free offsets and repoint the VDM/0xed references, leaving `pm4`'s BG/EOT untouched at `0x1d680..0x1d800` / `0xe0_0024_9280..9300`.
+2. Verify `shadow-compare: bad=0` on `displayPresent`, then enable `SMELT_HYBRID=replace` for that pass.
+3. Expand toward full UI: MSAA (`samples=2/3`), multi-attachment (`atts=2/3`), `depth-stencil`, `LoadAction`, remaining `kept_bpp` formats, and cold-boot `vendorgrab.rs:224` timing.
