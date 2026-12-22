@@ -699,6 +699,52 @@ def frag5():
     return out
 
 
+# ------------------------------------------------------------------ round 6, compile only
+def frag6():
+    """round 6: the refined saturate rule (learn.py refined()). First programs whose unblended capture exists: whole words predicted. Then new
+    shaders on both sides of every limit of the rule, each with its unblended twin in the same batch: the rule, frozen by its hash, is applied to
+    the captured twin. mv=1: the moved channels are a varying (the rule needs to be told beside a texture sample)"""
+    V, G3 = fvert(); F3, F4 = {x['name']: x for x in frag3()}, {x['name']: x for x in frag4()}; out = []; BL = ' blend=3'
+    def old(tag, src, kind, args='', **edit):
+        n = 3 if src in F3 else 4; s = (F3 if n == 3 else F4)[src]
+        out.append(dict(s, name='f_' + tag + '_' + src[2:], fam='f6_' + kind.split('.')[0], args=s['args'] + args, attrs={}, held=False, old=None, why='position', target=17, pred=dict(edit, kind=kind, base='learn%d/out/%s' % (n, src))))
+    def new(name, kind, body, decl='', args='', pre='', mv=0, smooth=False):
+        fr = FHEAD + decl + VARY % ('noperspective', 'noperspective', '') + 'layout(location = 0) out vec4 o;\nvoid main() {\n%s  o = %s;\n}\n' % (pre, body)
+        for b in ('', BL):
+            out.append(dict(name='f_y%s%s' % (name, '_bl' if b else ''), kind='f', fam='f6_' + kind, frag=SMOOTH(fr) if smooth else fr, vert3=SMOOTH(V) if smooth else V, args=('format=bgra8 ' + args).strip() + b, vars={}, attrs={}, held=False,
+                            pred=None, twin=dict(of='f_y' + name, kind='refined.' + kind, mv=mv) if b else None, why='position', target=17))
+    U = lambda *f: G3.ubo(list(f)); TU, S = TARG + ' ' + UARG, '  vec4 s = %s;\n' % S0; H = U((32, 'vec4', 'h')); T = TEXD + U2 + H
+    # 1. captured unblended, never blended: the shapes iOS blends most (dither, rounded shapes, colour with a moved alpha), then everything else
+    for x in ('n1', 'n2', 'n3', 'n4c', 'r0', 'r1', 'r2', 'r_ds', 'pm_uint8', 'pm_uint16', 'cl_h1', 'cl_aaaa'): old('z', 'f_' + x, 'refined.ios', BL, refined={})
+    for x in ('p1f_same', 'p1h_same', 'p1v_same'): old('z', 'f_' + x, 'refined.ios', BL, refined=dict(mv=1))
+    for x in ('p1ra_same', 'p1aa_same', 'c_step', 'c_smooth', 'd_aa', 'd_aal', 'd_fwx', 'm_clampu', 'm_div', 'm_divm', 'm_nrm', 'u_mcol', 'u_uint16_0', 'u_flag_uint', 's_kbias_mul', 's_nobias_mul', 's_cl_mul', 't_add', 't_mask', 't_over', 't_mix3',
+              'tv2', 'tv5', 'w_s2c', 'w_su', 'w_xyz', 'w_ux'): old('z', 'f_' + x, 'refined.wide', BL, refined={})
+    # 2. the one-channel shape of the compiler with a float h, and two targets instead of three
+    for sm in (False, True):
+        z = '_sm' if sm else ''; new('rrf' + z, 'rrr', 'vec4(s.rrr * u.h.x, s.r)', T, TU, S, smooth=sm); new('rrrr' + z, 'rrr', 's.rrrr', TEXD + U2, TU, S, smooth=sm)
+    A2 = ' natt=2 attfmts=rgba16f trmask=2 c0only=1'
+    for x in ('cl_id', 'cl_f1', 'a1_f', 'p1_same', 'p0ra_same', 'bl0aaf', 'bl0raf', 'bl_col', 'cb_vbl', 'pc_aa_bl', 'sw_f_bl'): old('2', 'f_' + x, 'two_targets', A2)
+    # 3. limit: "already in 0..1". Inside: clamped values, copied or not; outside: other bounds, arithmetic on clamped values
+    C = lambda x, lo='0.0', hi='1.0': 'clamp(%s, %s, %s)' % (x, lo, hi)
+    for n, e in (('sat', C('col.a * u.h.x')), ('sat2', C('col.a * u.h.x', hi='2.0')), ('sathalf', C('col.a * u.h.x', hi='0.5')), ('satneg', C('col.a * u.h.x', '-1.0')), ('min1', 'min(col.a * u.h.x, 1.0)'), ('max0', 'max(col.a * u.h.x, 0.0)'),
+                 ('satmul', C('col.a * u.h.x') + ' * ' + C('col.r + u.h.y')), ('satinv', '1.0 - ' + C('col.a * u.h.x')), ('fract', 'fract(col.a * u.h.x)'), ('step', 'step(u.h.x, col.a)')):
+        new('a_' + n, 'range', 'vec4(col.rgb * u.h.y, %s)' % e, H, 'ubo=1 need16=1')
+    new('c_all', 'range', 'clamp(col * u.h, 0.0, 1.0)', H, 'ubo=1 need16=1'); new('c_used', 'range', 'vec4(col.rgb * a, a)', H, 'ubo=1 need16=1', pre='  float a = %s;\n' % C('col.a * u.h.x')); new('c_smp', 'range', 'clamp(s * u.h, 0.0, 1.0)', T, TU, S)
+    # 4. limit: what is moved. A varying is not saturated, a sample is; both in one program; a uniform
+    new('m_va', 'moved', 'vec4(s.rgb * u.h.x, col.a)', T, TU, S, mv=1); new('m_sa', 'moved', 'vec4(col.rgb * u.h.x, s.a)', T, TU, S); new('m_vr', 'moved', 'vec4(col.r, s.gb * u.h.x, s.a * u.h.y)', T, TU, S, mv=1)
+    new('m_v3', 'moved', 'vec4(col.rgb, col.a * u.h.x)', H, 'ubo=1 need16=1', mv=1); new('m_ua', 'moved', 'vec4(col.rgb * u.h.x, u.h.w)', H, 'ubo=1 need16=1'); new('m_uas', 'moved', 'vec4(s.rgb * u.h.x, u.h.w)', T, TU, S)
+    new('m_uv', 'moved', 'vec4(col.rg * u.h.x, uv.x, col.a)', H, 'ubo=1 need16=1', mv=1); new('m_neg', 'moved', 'vec4(col.rgb * u.h.x, -col.a)', H, 'ubo=1 need16=1')
+    # 5. limit: constants. Alpha 1.0 turns blending off, another constant does not, 1.0 in colour does not
+    for n, e in (('1', 'vec4(col.rgb * u.h.x, 1.0)'), ('05', 'vec4(col.rgb * u.h.x, 0.5)'), ('0', 'vec4(col.rgb * u.h.x, 0.0)'), ('2', 'vec4(col.rgb * u.h.x, 2.0)'), ('r1', 'vec4(1.0, col.gb * u.h.x, col.a * u.h.y)'), ('rgb1', 'vec4(1.0, 1.0, 1.0, col.a * u.h.y)')):
+        new('k_' + n, 'const', e, H, 'ubo=1 need16=1')
+    # 6. limit: one value on all four outputs, against two or three equal ones, and a value that is clamped anyway
+    for n, e in (('mul4', 'vec4(col.x * u.h.x)'), ('add4', 'vec4(col.x + u.h.x)'), ('max4', 'vec4(max(col.x, u.h.x))'), ('sat4', 'vec4(clamp(col.x * u.h.x, 0.0, 1.0))'), ('mul22', 'vec4(vec2(col.x * u.h.x), vec2(col.y * u.h.y))'),
+                 ('mul3', 'vec4(vec3(col.x * u.h.x), col.a * u.h.y)'), ('mul3k', 'vec4(vec3(col.x * u.h.x), 0.5)'), ('smp4', None)):
+        new('s_' + n, 'splat', e or 'vec4(s.g * u.h.x)', T if e is None else H, TU if e is None else 'ubo=1 need16=1', S if e is None else '')
+    for x in ('f_bl0aaf', 'f_p1f_same', 'f_cb_vbl'): z = F4.get(x) or F3[x]; out.insert(0, dict(z, name='q6_' + x[2:], fam='probe', attrs={}, pred=None, old='learn%d/out/%s' % (4 if x in F4 else 3, x), why='compile-only fragment test', target=0))
+    return out
+
+
 # ------------------------------------------------------------------ compile + check
 def compile_all(S, out, vert=None, jobs=6):
     """glslc + spirv-val + the opcode check of alu_gen.ops (the intended operation is there); -> list of failures"""

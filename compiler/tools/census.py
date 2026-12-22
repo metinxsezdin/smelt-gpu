@@ -40,7 +40,7 @@ def category(stage, r):
         (r'Int\(16\)|Int\(8\)', '16/8-bit integers'),
         (r'Depth|PointSize', 'depth / point-size output'),
         (r'PointCoord', 'point coordinate input'),
-        (r'premultiplied over of a computed colour', 'blended program of a computed colour (saturate rule not confirmed)'),
+        (r'not one of the blended programs proven', 'blended program not captured (saturate rule not confirmed)'),
         (r'colour state', 'colour state (format, blending, write mask) not captured'),
         (r'I8, lanes.*src_kind', 'conversion from u8'),
         (r'Convert \{', 'conversion'),

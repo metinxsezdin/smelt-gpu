@@ -109,6 +109,7 @@ def next_(d=None):
     if n == 3: frag += gen.frag3() + gen.vert3()                 # compile only, shown equal to drawn captures in round 2
     if n == 4: frag += gen.frag4() + gen.vert4()
     if n == 5: frag += gen.frag5()
+    if n == 6: frag += gen.frag6()
     empty += sorted({x['fam'] for x in frag if x['name'] in had}); frag = [x for x in frag if x['name'] not in had]
     if empty: print('still open, but every shader of the template was captured; needs a new template in gen.py:', ', '.join(empty))
     shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/push/lists')
@@ -151,7 +152,7 @@ def package(d, name, S, frag):
             J.append('%s plain list=lists/%s.txt dir=stub' % (f, f))
     open(d + '/jobs.txt', 'w').write('\n'.join(J) + '\n')
     sec = 0.4 * (k['c'] + k['t']) + 0.7 * (k['p'] + k['f']) + 4 * (k['v'] + k['g']) + 10                         # learn3: 147 compute 0.4 s, 159 graphics 0.65 s each, job starts included; 175 s in all
-    open(d + '/README.txt', 'w').write(README % dict(c0=(lambda n: 'After the run, before the score:  grep -l "C0ONLY 3" out/*.out | wc -l  must print %d (shaders with targets 1 and 2 masked off; needs independentBlend).\n' % n if n else '')(sum('c0only=1' in s.get('args', '') for s in ALL)), name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
+    open(d + '/README.txt', 'w').write(README % dict(c0=(lambda n: 'After the run, before the score:  grep -l "C0ONLY" out/*.out | wc -l  must print %d (shaders whose other targets are masked off; needs independentBlend).\n' % n if n else '')(sum('c0only=1' in s.get('args', '') for s in ALL)), name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
     print('estimated run time %d:%02d min' % divmod(round(sec), 60))
 
 
@@ -202,7 +203,7 @@ def mulreg(w):
 
 
 def saturated(G):
-    """CANDIDATE rule (read from 19 twins of learn4, not confirmed): the program of the same shader on a target with premultiplied over.
+    """The rule of learn5, FAILED there (34 of 35, 19 of 22); kept for its predictions, see refined(). (Read from 19 twins of learn4): the program of the same shader on a target with premultiplied over.
     Every float group with an f16 result (an output half; temporaries are f32) gets the saturate bit, except a moved constant and a
     copy of a saturated result; the write word changes as 80126c6a -> f4b22c6a. Known not to follow it: a sample or a varying moved to
     the output (another shape), an alpha of constant 1.0 (blending is off), an output that was clamped before"""
@@ -216,11 +217,47 @@ def saturated(G):
     return [list(x) for x in out[:-2]] + [[out[-2][0] ^ 0x74a04000], list(out[-1])]
 
 
+def refined(G, mv=0):
+    """CANDIDATE rule (fits all 69 blended pairs of learn4 and learn5 after the fact; not confirmed): the program of the same shader on a
+    target with premultiplied over. mv: the channels moved unchanged come from a varying although the program samples a texture.
+    1. a float group with an f16 result that computes gets the saturate bit;
+    2. a moved texture channel gets it; a moved varying, a constant and a copy of a value that was saturated before do not;
+    3. one value on all four outputs: the second packed copy is another group;
+    4. the write word gets the blend bits, unless alpha is the constant 1.0: then blending is off."""
+    out, sat, opaque = [], set(), False; field = lambda b, F: sum((b >> p & 1) << i for i, p in enumerate(F))
+    varying = mv or not any(x[0] & 0x3f == 0x3e for x in G)
+    for x in G:
+        x = tuple(x); b = norm.norm(x) if norm.cls(x) == 'float' else None
+        if b is None: out.append(x); continue
+        if x[0] == 0x0080ae1b and out[-1][0] == 0x0000ae0b: out.append(norm.denorm(0x04828e1b | (0x00400808 | x[1] & 0x200) << 32 | 0x400 << 64, 'float')); continue
+        if b >> 3 & 1:                                             # an f32 result (a temporary) or a packed copy
+            if x[0] & ~0x00800010 != 0x0000ae0b: (sat.add if b >> 75 & 1 else sat.discard)(field(b, (4, 16, 24, 33)))
+            out.append(x); continue
+        mov, const = x[0] & 0x2083 == 3, x[0] & 15 == 7
+        opaque |= x == (0x0a028e17, 0x00400808, 0x80008500) or x[0] == 0x0a828e17
+        if mov and (const or varying or field(b, (14, 21, 25, 27)) in sat): out.append(x); continue
+        if b >> 75 & 1: sat.add(field(b, (4, 16, 24)))
+        out.append(norm.denorm(b | 1 << 75, 'float'))
+    return [list(x) for x in out[:-2]] + [[out[-2][0] ^ (0 if opaque else 0x74a04000)], list(out[-1])]
+
+
+def rule_hash():
+    """of the text of refined() in this file"""
+    s = open(os.path.abspath(__file__)).read(); i = s.index('\ndef refined('); return hashlib.sha256(s[i:s.index('\n\n\n', i)].encode()).hexdigest()
+
+
+def program(p):
+    """the whole per-pixel program of a dump up to its end group, also when it is longer than intr.load reads -> groups"""
+    import frag_fields as FF
+    B = FF.load_dump(p); at = FF.usc(FF.words(B, FF.PP_DOUTU, 2)[0])
+    w = next(w for w in (FF.words(B, at, k) for k in range(512, 0, -8)) if w)
+    return [list(g) for g in FF.groups(w[:w.index(0x8000031c) + 1])]
+
+
 def edited(p):
-    """the program a fragment spec predicts: its learn3 capture with the named fields rewritten, nothing else -> words"""
-    import intr
+    """the program a fragment spec predicts: its learn capture with the named fields rewritten, nothing else -> words"""
     put = lambda w, bits, v: sum(1 << b for i, b in enumerate(bits) if v >> i & 1) | w & ~sum(1 << b for b in bits)
-    g = [list(x) for x in intr.load(os.path.join(P, p['base'] + '.va.ta3d'))['perpixel']]
+    g = program(os.path.join(P, p['base'] + '.va.ta3d'))
     if p.get('smooth'): g[0][0] |= 1 << 16 | 1 << 20               # perspective iteration (rule I1)
     if 'bias' in p: x = next(x for x in g if x[0] & 0x3f == 0x3e); x[1] = put(x[1], BIAS, p['bias'])
     if 'A' in p:                                                  # the last four multiplies, one per channel
@@ -228,6 +265,7 @@ def edited(p):
         if len(M) != 4: raise SystemExit('four multiplies expected in ' + p['base'])
         for x, a in zip(M, p['A']): x[0] = put(x[0], REGA, a)
     if p.get('sat'): g = saturated(g)
+    if 'refined' in p: g = refined(g, **p['refined'])
     if p.get('blend'): g[-2][0] ^= 0x74a04000                      # as 80126c6a -> f4b22c6a and 8012686a -> f4b2286a (capbl, capbl2)
     return [w for x in g for w in x]
 
@@ -259,7 +297,9 @@ def predictions(d, S, MM, frag=()):
             out.append('%s %s %s' % (name, k, ' | '.join(sorted(set(words))) if k != 'refused' else '; '.join(sorted(set(map(str, why))))))
     for s in frag:
         x = ('hypothesis:' + s['pred']['kind'], edited(s['pred'])) if s.get('pred') else frame(s['attrs']) if s['fam'] == 'f_prod' else None
+        if s.get('twin'): t = s['twin']; n['twin ' + t['kind']] += 1; out.append('TWIN %s %s %s mv=%d' % (s['name'], t['of'], t['kind'], t['mv']))
         if x: n['fragment ' + x[0]] += 1; out.append('FRAG %s %s %s' % (s['name'], x[0], ' '.join('%08x' % w for w in x[1])))
+    if any(s.get('twin') for s in frag): out.append('# rule %s = sha256 of the source of learn.py refined(), applied to the captured twin of every TWIN line' % rule_hash())
     out.append('# counts %s' % dict(n)); open(d + '/pred.txt', 'w').write('\n'.join(out) + '\n')
     h = hashlib.sha256(open(d + '/pred.txt', 'rb').read()).hexdigest(); open(d + '/pred.sha256', 'w').write(h + '  pred.txt\n')
     L = open(d + '/jobs.txt').read().splitlines(); open(d + '/jobs_compute.txt', 'w').write('\n'.join(x for x in L if x[:2] not in ('Lg', 'Lv')) + '\n')
@@ -273,10 +313,18 @@ def frozen(d, R, b):
     for x in open(d + '/pred.txt'):
         if x.startswith('# mask bits: '): mask = json.loads(x[13:])
         f = x.split()
+        if f[:2] == ['#', 'rule'] and f[2] != rule_hash(): raise SystemExit('refined() is not the rule that was frozen')
+        if f[:1] == ['TWIN']:                                    # the frozen rule on the captured unblended twin
+            k = 'twin ' + f[3]; m = lambda L: L[:-2] + [w & ~0x00f17f00 for w in L[-2:-1]] + L[-1:]
+            try: got, off = [program(os.path.join(d, 'out', x + '.va.ta3d')) for x in f[1:3]]
+            except Exception: sc[k]['not scorable (no dump, or another shape)'] += 1; continue
+            got, want = [m([w for g in x for w in g]) for x in (got, refined(off, mv=int(f[4][3:])))]
+            sc[k]['right' if got == want else 'wrong'] += 1
+            if got != want: print('  BLIND WRONG %s (%s) %d words, captured %d' % (f[1], k, len(want), len(got)))
+            continue
         if f[:1] == ['FRAG']:                                    # whole per-pixel program; open bits of the write word (INTR-NOTES 11) ignored
-            import intr
             p = os.path.join(d, 'out', f[1] + '.va.ta3d'); k = 'fragment ' + f[2]
-            try: got = [w for g in intr.load(p)['perpixel'] for w in g]
+            try: got = [w for g in program(p) for w in g]
             except Exception: sc[k]['not scorable (no dump, or another shape)'] += 1; continue
             want = [int(w, 16) for w in f[3:]]; m = lambda L: L[:-2] + [w & ~0x00f17f00 for w in L[-2:-1]] + L[-1:]
             sc[k]['right' if m(got) == m(want) else 'wrong'] += 1

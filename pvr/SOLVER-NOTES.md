@@ -104,9 +104,63 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 5 (2026-12-22): learn5 read, blended shapes in the compiler, honest share 30.0 %, learn6 written (not run)
+
+### Blind score of learn5 (bar fixed before the run: a group counts only if all of it is right)
+Compute model 109 of 109. Whole fragment programs: three_targets 13 / 13, three_targets.blended 12 / 12, rgba8 6 / 6, moved_sample 3 / 3, repeat 5 / 5;
+**saturate 34 / 35 and saturate.general 19 / 22: the rule failed.**
+The groups that passed do not rest on that rule: their predictions were captured programs (learn3, learn4), repeated under another condition. 19 of
+those 39 are blended, most of them with saturated groups, so these *shapes* are proven; the rule that would give other shapes is not.
+
+### In the compiler now (each program explicit, only under the conditions that were tested; test `proven_shapes_match_every_capture`)
+| shape | not blended | premultiplied over | binds today |
+|---|---|---|---|
+| h * s.a x3, s.a; also s.aaaa with h = 1 | yes | no perspective; BGRA8, RGBA8 | 18,228 + 246 blended |
+| h * s.rgb, s.a | yes | same | 5,763 blended |
+| h * s.abg, s.r (new) | BGRA8 | no perspective, BGRA8 | 745 blended |
+| s.rgba | yes | yes (four saturating moves) | 67 + 30 blended |
+| colour x four factors (3f09654) | yes | no perspective; BGRA8, RGBA8 | 9,066 + 977 blended |
+| colour x sample (rgba or a) x factors (new) | BGRA8 | no perspective, BGRA8 | 2,669 blended |
+| clamped s.rgba | BGRA8 | BGRA8 | 1,427 |
+| h * s.rgb, 1.0 and the same clamped (new) | BGRA8 | refused | 112 + 914 |
+| moved varying | yes | yes | 392 + 3 blended |
+One composition: for colour x sample the vendor's vertex program puts the colour before the coordinate, ours follows iOS's key order. The iterator words
+then have the two offsets the other way round (a field of its own, decoded); registers and program are as captured.
+Bias register: word 1 bits 10, 8, 11, 6, 12, 13 (weights 1 to 32), now explained on every capture whose DMA list was read: decoded.
+
+### Honest drawable share: 40,639 of 135,490 binds = 30.0 % (28,661 blended, 11,978 not; 23 states)
+Round 4 had 10,955. three_targets.blended (with rgba8) brings 28,628, moved_sample with it 30, repeat 1,026; three_targets confirms the 10,955 themselves.
+1,974 of the binds are pipelines with two targets; captured are one and three.
+Still refused for the missing rule: 239 binds (h * s.r x3, s.r and s.rrrr). So for the shapes known today it is worth 0.2 %. Its use is later: 25,700 other
+binds blend and still lack their unblended program (dither, rounded shapes, paths).
+
+### The four misses, and the refined rule (CANDIDATE, not in the compiler)
+- `p0aaf_k`, `m_dot4u`, `w_x`: one value on all four outputs. It is saturated once already; the second packed copy `0080ae1b` becomes another group.
+- `l_xyz`: alpha is a moved varying. The rule had set bit 75 on that move; the capture has the group unchanged, as in bl_col.
+Refined (`learn.py refined()`): groups that compute an f16 result saturate; a moved texture channel too; a moved varying, a constant and a copy of a saturated
+value do not; four equal outputs take the other copy; alpha constant 1.0 leaves the write word unblended. It fits all 69 blended pairs of learn4 and learn5,
+after the fact. Not known: values that arithmetic keeps in 0..1, moved uniforms, a varying moved beside a texture, other constants.
+
+### learn6 (written, NOT run): compile only
+142 compute and 134 graphics shaders, 18 jobs, about 2:40 min. 53 whole programs predicted; 39 new shaders come with their unblended twin, and the rule, frozen
+by its hash in pred.txt, is applied to the captured twin. **Bar, fixed now:** `refined.ios` (15), `refined.wide` (27) and `refined.rrr` (4) must all be right or the rule
+stays out. If they are, it goes in for exactly those kinds of output whose limit group is all right: `range` 13 (values in 0..1), `moved` 8, `const` 6, `splat` 8.
+`two_targets` (11) stands alone. The rule of learn5 differs from the refined one on 11 of the 42 whole programs.
+
+### sh0 and sh11: what would prove the constant block there
+- The place is written in one word only, the DMA control word (register at bits 13 and up, count below). Whole dumps of `cl_id` and `cl_v`, which use shared registers
+  up to 15 and 19, differ outside the shader code in the temps word and the two control words, nothing else.
+- **sh0, four words** (10,043 binds): captured. b27's block `address, 90000004` is what `draws::frag_block` writes for one DMA of 4 words to 0, and
+  `pixel_programs_vs_captures` compares it. One word at sh0 (`90000001`) also ran on the GPU as our own job (CC6 v3, v5, v6). Missing is code: a job
+  without a texture descriptor.
+- **sh11** (5,010 binds): captured in cl_id, cl_f1 and pc_aa32 as two DMAs, 4 words to 11 (`10016004`) and the rest to 15 (`1001e001`, `1001e002` for cl_f1), then the
+  descriptor to 0 (`9000000b`). A job that writes these words from one block (block, block + 16) is proven by them. One DMA of 5 or 6 words to 11 is not captured.
+- sh7 (25,191 binds) is what `fin_frag_job` accepts; 395 binds need no block, which it refuses as an empty block.
+Neither place has run on the GPU with these programs.
+
 ## Learn loop, round 4 (2026-12-22): learn4 read, the program depends on blending, honest share 8.1 %, learn5 written (not run)
 
-### Honest drawable share: 10,955 of 135,490 binds = 8.1 % (run1, counted per colour state)
+### Honest drawable share at that point: 10,955 of 135,490 binds = 8.1 % (run1, counted per colour state)
 The census had called blended pipelines drawable with our unblended program: it asked for the blended one only when colour 0 was the single live
 target, and iOS has three. It also merged pipelines whose factors or masks differ. Counted again:
 | rules | reported | of it unblended | of it blended | honest |
@@ -138,7 +192,7 @@ is then no default any more. This gives 18 of 18 twins of the same structure wor
 - an alpha that was clamped before is not saturated again (`n4_bl`); an alpha of constant 1.0 turns the blending off (`a1_f_bl`).
 The temps word (DOUTU) is the same blended and unblended in 21 of the 23 twins; `bl_id` and `cl_id_bl` go from 2 to 4. A moved varying is not saturated. pm1 / pm2 on the phone changed the write word only and passed, with colours inside 0..1, where saturating does nothing.
 
-### learn5 (written, NOT run): compile only
+### learn5 (as written before its run; score in round 5): compile only
 145 compute and 104 graphics shaders, 16 jobs, about 2:20 min; 96 whole programs predicted. `captri_stop.c` has a new option c0only=1 (targets 1 and 2 not
 blended, write mask 0, with the device feature independentBlend). Decided before the run: a rule goes into the compiler only for a group in which every prediction is right; a miss in the uniforms'
 registers counts as wrong and is looked at by hand.
