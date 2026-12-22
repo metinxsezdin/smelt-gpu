@@ -12,19 +12,19 @@
 //! runtime `render.rs` (`draws`) and `render_encoder.rs` (`fill_push`: the values). `fill_push` sets the block to zero before it
 //! writes the fields, so every byte no field covers is zero: the holes and the tail word.
 //!
-//! What each kind was seen with (dumps of shadow103 and shadow104, 2026-12-22: 16 scratch draws, and the 506 different push
-//! blocks of iOS's own draws in the same dumps, 473 of them explained by the descriptions metal2vulkan gives the pipelines of
-//! our iOS recording. Of the other 33, 23 hold a texture's second element, index 65536 and up, and 10 are not explained):
+//! What each kind was seen with in the dumps of shadow103 and shadow104 (tests in `grabs`): 16 scratch draws, and 443 different
+//! blocks of iOS's own draws that load the bytes one of our descriptions names. 430 of those hold what it says; the other 13
+//! belong to pipelines we have no description of, or are not push blocks.
 //!
 //! | kind | here | seen |
 //! |---|---|---|
-//! | buffer address less 2^31 | written | 636 values |
-//! | bounds {bind offset, length} | written | 15 values; address - offset is page-aligned in all, 9 offsets into one buffer |
-//! | texture {element, word} | written | 8 words |
-//! | sampler {element, word} | written | words 0, 6, 7 |
+//! | buffer address less 2^31 | written | 625 values |
+//! | bounds {bind offset, length} | written | 27 values; address less offset is always page-aligned |
+//! | texture {element, word} | written | 7 words |
+//! | sampler {element, word} | written | words 0 and 6 (and 7, in a glass background's block) |
 //! | holes, tail word | zero | always zero |
 //! | zero range's address | kept | one value, the device's |
-//! | constexpr sampler's element | kept | 23 values: the vendor's own sampler, which the scratch job has at that element |
+//! | constexpr sampler's element | kept | many values: the vendor's own sampler, which the scratch job has at that element |
 //! | fetched colour | kept, only as "in place" (bit 31 alone) | that value alone |
 //! | anything else, or a parameter block in memory | refused by name | never |
 
@@ -313,9 +313,9 @@ impl Push {
 /// The address of the scratch draw's push block. `vertex` and `fragment`: the first DMA of the shared PDS program (the vertex
 /// stage's push) and of the fragment stage's PDS program, as (source address, words); `None` where a program has none.
 ///
-/// The vendor's compiler loads each stage's bytes from the first field to the end metal2vulkan states, so the sources and counts
-/// tell whether `push` describes this very program (all 16 scratch draws, and 473 different blocks of iOS's own). A program
-/// cached under the wrong pipeline is refused here.
+/// The vendor's compiler loads each stage's bytes from the first field to the end metal2vulkan states (all 16 scratch draws), so
+/// a program cached under a pipeline that pushes other bytes is refused here. Two descriptions can name the same bytes with
+/// other fields in them: this does not replace a right key.
 pub fn locate(push: &Push, vertex: Option<(u64, u32)>, fragment: Option<(u64, u32)>) -> Result<u64, Refusal> {
     let mut at = None;
     for (stage, dma) in [(Stage::Vertex, vertex), (Stage::Fragment, fragment)] {
@@ -446,5 +446,294 @@ mod tests {
         }
         assert_eq!(locate(&parse("0-8 b2@0 | -"), V, None), Ok(0x80_01e1_5000));
         assert!(matches!(locate(&Push::default(), None, None), Err(Refusal::OtherProgram(_))));
+    }
+}
+
+/// The scratch draws recorded on the phone (shadow103 and shadow104), whose blocks [`write()`] must give word for word.
+#[cfg(test)]
+mod grabs {
+    use super::tests::parse;
+    use super::*;
+    use smelt_cmd::snap::Snapshot;
+    use std::collections::BTreeSet;
+
+    /// Every description metal2vulkan (0.2.0, the working copy of 2026-12-22) gives the pipelines of three shader pairs, each once:
+    /// displayPresent from reims-vgpu's own library, then the 240 fixed_vert_lph_spc + fixed_frag_lph_cph pipelines of our iOS
+    /// recording and std_vert0_lph + edr_scale_lph, compiled on the Mac with their recorded constants. None was read from a grab.
+    const DESCRIPTIONS: [&str; 36] = [
+        "0-64 b0@0 b1@8 z@16 l0@24 l1@56 | 64-104 t0@64 c@72",
+        "0-44 b2@0 b3@8 | 44-108 b1@48 b2@56 t3@64 s0@72",
+        "0-44 b2@0 b3@8 | 44-100 b2@48 t3@56 s0@64",
+        "0-44 b2@0 b3@8 | 44-108 f0@44 b1@48 b2@56 t3@64 s0@72",
+        "0-44 b2@0 b3@8 | 44-56 b1@48",
+        "0-8 b2@0 | -",
+        "0-44 b2@0 b3@8 | 44-92 f0@44 f1@48 b1@56",
+        "0-44 b2@0 b3@8 | 44-84 f0@44 b1@48",
+        "0-44 b2@0 b3@8 | 44-128 b1@48 b2@56 b5@64 t3@72 t9@80 s0@88 c@96",
+        "0-8 b2@0 | 8-52 f0@8 b1@16",
+        "0-44 b2@0 b3@8 | 44-128 b1@48 b2@56 b7@64 t3@72 s0@80 z@88 l7@120",
+        "0-44 b2@0 b3@8 | -",
+        "0-44 b2@0 b3@8 | 44-128 b2@48 b4@56 b7@64 t3@72 s0@80 z@88 l7@120",
+        "0-44 b2@0 b3@8 | 44-84 f1@44 b1@48",
+        "0-44 b2@0 b3@8 | 44-120 b2@48 b5@56 t3@64 t9@72 s0@80 c@88",
+        "0-44 b2@0 b3@8 | 44-112 f0@44 f1@48 b1@56 b7@64 z@72 l7@104",
+        "0-44 b2@0 b3@8 | 44-100 f1@44 b2@48 t3@56 s0@64",
+        "0-44 b2@0 b3@8 | 44-124 b1@48 b2@56 t3@64 t4@72 s0@80 s1@88",
+        "0-44 b2@0 b3@8 | 44-48 f0@44",
+        "0-8 b2@0 | 8-16 b1@8",
+        "0-44 b2@0 b3@8 | 44-136 b1@48 b2@56 b4@64 b7@72 t3@80 s0@88 z@96 l7@128",
+        "0-44 b2@0 b3@8 | 44-104 f0@44 b1@48 b7@56 z@64 l7@96",
+        "0-44 b2@0 b3@8 | 44-128 f0@44 b1@48 b2@56 b7@64 t4@72 s1@80 z@88 l7@120",
+        "0-44 b2@0 b3@8 | 44-108 f0@44 b1@48 b2@56 t4@64 s1@72",
+        "0-44 b2@0 b3@8 | 44-120 f0@44 b2@48 b5@56 t3@64 t9@72 s0@80 c@88",
+        "0-44 b2@0 b3@8 | 44-80 f0@44 f1@48",
+        "0-44 b2@0 b3@8 | 44-104 b1@48 b5@56 t9@64 c@72",
+        "0-44 b2@0 b3@8 | 44-116 f0@44 f1@48 b1@56 b2@64 t3@72 s0@80",
+        "0-44 b2@0 b3@8 | 44-48 f1@44",
+        "0-44 b2@0 b3@8 | 44-128 f0@44 b1@48 b2@56 b5@64 t3@72 t9@80 s0@88 c@96",
+        "0-44 b2@0 b3@8 | 44-128 f0@44 b1@48 b2@56 b7@64 t3@72 s0@80 z@88 l7@120",
+        "0-8 b2@0 | 8-12 f0@8",
+        "0-8 b2@0 | 8-52 f1@8 b1@16",
+        "0-8 b2@0 | 8-64 b1@8 b5@16 t9@24 c@32",
+        "0-8 b2@0 | 8-56 b5@8 t9@16 c@24",
+        "0-8 b2@0 | 8-96 f0@8 b1@16 b5@24 b7@32 t9@40 c@48 z@56 l7@88",
+    ];
+
+    /// Four more pairs of the recording (primitive_image, primitive_gradient, mask_color, mask_accumulate), whose buffers with
+    /// bounds iOS binds at offsets.
+    const MORE: [&str; 6] = [
+        "0-8 b0@0 | 8-88 f0@8 b0@16 b5@24 t0@32 s0@40 z@48 l5@80",
+        "0-8 b0@0 | 8-88 f1@8 b0@16 b5@24 t3@32 c@40 z@48 l5@80",
+        "0-8 b0@0 | 8-80 b0@8 b5@16 t0@24 s0@32 z@40 l5@72",
+        "0-8 b0@0 | 8-80 b0@8 b3@16 t3@24 c@32 z@40 l3@72",
+        "0-56 b0@0 b1@8 z@16 l1@48 | 56-112 b0@56 b2@64 z@72 l2@104",
+        "0-56 b0@0 b1@8 z@16 l1@48 | 56-104 b2@56 z@64 l2@96",
+    ];
+
+    const PDS: u64 = 0xda_0000_0000;
+    const GEN: u64 = 0x80_0000_0000;
+    const MASK40: u64 = 0xff_ffff_ffff;
+    /// What reims' `render_pipeline::scratch_draw` binds at every index: one zeroed buffer of this length, a 16x16 RGBA8
+    /// texture of its own at each slot, and one default sampler, whose word is 0.
+    const SCRATCH_LENGTH: u64 = 1 << 20;
+    /// metal2vulkan's word of an RGBA8 texture (docs/RESOURCE-ID.md): the format, and per channel the border colours that read 1:
+    /// red, green and blue for opaque white, alpha for both opaque ones.
+    const RGBA8_WORD: u32 = 70 << 16 | 1 << 2 | 1 << 5 | 1 << 8 | 0b110 << 9;
+
+    /// One scratch draw as its dump has it.
+    struct Job {
+        /// The first DMA of the vertex and the fragment stage: source and words.
+        dma: [Option<(u64, u32)>; 2],
+        /// The address the vertex fetch reads, where the pipeline has one: the same zeroed buffer, named outside the block.
+        fetch: Option<u64>,
+        block: Vec<u32>,
+    }
+
+    fn rd<const N: usize>(s: &Snapshot, a: u64) -> [u32; N] {
+        let (i, at) = s.find(a, N).unwrap_or_else(|| panic!("{N} words at {a:#x} not in the dump"));
+        s.bufs[i].words[at..at + N].try_into().unwrap()
+    }
+
+    fn address(w: &[u32]) -> u64 {
+        (w[0] as u64 | (w[1] as u64) << 32) & MASK40
+    }
+
+    /// The places are `vcown`'s (`stream_of`, `Reach::stream`), read here again: its `find` refuses draws with two textures.
+    fn job(s: &Snapshot) -> Job {
+        let state = GEN + ((rd::<1>(s, address(&s.parts["TA"][6..8]))[0] as u64) << 3) - 0x90;
+        let streams: Vec<&[u32]> = s.bufs.iter().filter(|b| b.va >> 32 == 0xeb).flat_map(|b| b.words.windows(34))
+            .filter(|w| w[..2] == [0x0800_0000, 0x0480_0000] && GEN + ((w[18] as u64) << 2) == state).collect();
+        let [w] = streams[..] else { panic!("{} streams name the state block {state:#x}", streams.len()) };
+        let vertex = rd::<4>(s, PDS + w[4] as u64);
+        let block = address(&vertex);
+        // The vertex PDS program: `0x400195` is a fetch whose binding is at data word 2 * bits 7..11, less the 4 words preloaded.
+        let code = rd::<1>(s, PDS + (w[22] & 0xff_ffff) as u64 * 16)[0];
+        let fetch = (code >> 30 == 0 && code >> 4 & 7 == 1).then(|| address(&rd::<2>(s, PDS + w[24] as u64 + 4 * (2 * (code >> 7 & 0xf) as u64 - 4))));
+        let entry = {
+            let sb = rd::<6>(s, state);
+            (rd::<2>(s, 0xed_0000_0000 + (sb[5] & 0xfff) as u64 * 16), PDS + sb[4] as u64)
+        };
+        let fcode = rd::<1>(s, PDS + ((entry.0[1] as u64) << 8) + (entry.0[0] >> 31) as u64 * 0x80)[0];
+        // The fragment program's first DMA is of the block, of the literals behind it (0x100 on), or there is none.
+        let fragment = (fcode == 0xf000_1000).then(|| rd::<4>(s, entry.1)).map(|d| (address(&d), d[2] & 0xfff))
+            .filter(|d| (block..block + WINDOW as u64).contains(&d.0));
+        Job { dma: [Some((block, vertex[2] & 0xfff)), fragment], fetch, block: rd::<64>(s, block).to_vec() }
+    }
+
+    /// What was bound, as far as `p` reads it: from the scratch draw's source code, the vertex fetch, and, for what only the block
+    /// says (which element each texture and the sampler got, and the buffer where nothing fetches), from `block`.
+    fn resources(p: &Push, fetch: Option<u64>, block: &[u32]) -> Bound {
+        let mut b = Bound::default();
+        let first = |k: fn(&Kind) -> bool| p.fields.iter().find(|f| k(&f.kind)).map(|f| f.offset as usize / 4);
+        let buffer = fetch.or_else(|| first(|k| matches!(k, Kind::Buffer { .. })).map(|i| (block[i] as u64 | (block[i + 1] as u64) << 32).wrapping_add(BIAS)));
+        let sampler = first(|k| matches!(k, Kind::Sampler { .. })).map(|i| block[i]);
+        for f in &p.fields {
+            match f.kind {
+                Kind::Buffer { slot, .. } => { b.buffers.insert((f.stage, slot), Buffer { address: buffer.unwrap(), offset: 0, length: SCRATCH_LENGTH }); }
+                Kind::Texture { slot } => { b.textures.insert((f.stage, slot), Handle { element: block[f.offset as usize / 4], word: RGBA8_WORD }); }
+                Kind::Sampler { slot } => { b.samplers.insert((f.stage, slot), Handle { element: sampler.unwrap(), word: 0 }); }
+                _ => {}
+            }
+        }
+        b
+    }
+
+    /// All 64 words the draw is given, for a pipeline described by `p`.
+    fn predict(p: &Push, j: &Job, block: &[u32]) -> Result<Vec<u32>, Refusal> {
+        locate(p, j.dma[0], j.dma[1])?;
+        let mut w = write(p, &resources(p, j.fetch, block), block)?.words;
+        w.resize(WINDOW as usize / 4, 0);
+        Ok(w)
+    }
+
+    /// Every grab under shadow103 and shadow104, by name; none where the data is absent.
+    fn dumps() -> Vec<(String, Snapshot)> {
+        let Ok(sp) = std::env::var("PVRSP") else { return Vec::new() };
+        let mut d: Vec<_> = ["shadow103", "shadow104"].iter()
+            .filter_map(|s| std::fs::read_dir(format!("{sp}/hybrid/shadow1/kick/{s}/smelt-grab")).ok()).flatten().flatten().map(|e| e.path()).collect();
+        d.sort();
+        d.into_iter().map(|d| (d.components().rev().step_by(2).take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" "),
+            Snapshot::load_tri(&d).unwrap())).collect()
+    }
+
+    /// A description without its slots: the scratch draw binds the same buffer and sampler at every index, so its block cannot
+    /// tell two that differ in slots alone.
+    fn shape(p: &Push) -> Vec<(u32, &'static str)> {
+        p.fields.iter().map(|f| (f.offset, match f.kind {
+            Kind::Buffer { .. } => "buffer",
+            Kind::Bounds { .. } => "bounds",
+            Kind::Texture { .. } => "texture",
+            Kind::Sampler { .. } => "sampler",
+            Kind::ZeroAddress => "zero",
+            Kind::ConstexprSampler => "constexpr",
+            Kind::FetchedColor { .. } => "colour",
+            Kind::Other(n) => n,
+        })).collect()
+    }
+
+    /// The offsets follow from the kinds: metal2vulkan's `lower/push.rs`, read and written down again. Each field at the next
+    /// multiple of its size; the last bounds or zero range, or else a zero word, 24 bytes above the others; a lone field has no
+    /// tail; the fragment stage starts where the vertex stage ends.
+    #[test]
+    fn the_descriptions_follow_metal2vulkans_layout_rule() {
+        for d in DESCRIPTIONS.iter().chain(&MORE) {
+            let p = parse(d);
+            let mut start = 0u32;
+            for stage in [Stage::Vertex, Stage::Fragment] {
+                let f: Vec<Field> = p.fields.iter().copied().filter(|f| f.stage == stage).collect();
+                let tail = f.iter().rposition(|f| matches!(f.kind, Kind::Bounds { .. } | Kind::ZeroAddress)).filter(|_| f.len() > 1);
+                let mut end = start;
+                for (i, x) in f.iter().enumerate().filter(|(i, _)| Some(*i) != tail) {
+                    let at = end.next_multiple_of(x.kind.size());
+                    assert_eq!(x.offset, at, "{d}: field {i}");
+                    end = at + x.kind.size();
+                }
+                if let Some(t) = tail {
+                    let at = (end + 24).next_multiple_of(8);
+                    assert_eq!(f[t].offset, at, "{d}: tail");
+                    end = at + 8;
+                } else if f.len() > 1 {
+                    end += 24 + 4;
+                }
+                assert_eq!(p.ranges[stage as usize], (!f.is_empty()).then_some((start, end)), "{d}");
+                start = end;
+            }
+        }
+    }
+
+    /// Each of the 16 grabs is explained, all 64 words, by the descriptions of exactly one shape, of its own shader pair.
+    #[test]
+    fn every_scratch_draws_block_is_predicted_word_for_word() {
+        let all: Vec<Push> = DESCRIPTIONS.iter().map(|d| parse(d)).collect();
+        let dumps = dumps();
+        if dumps.is_empty() { return println!("SKIP: no $PVRSP grabs") }
+        let (mut predicted, mut nonzero, mut copied, mut zero) = (0, 0, 0, 0);
+        let mut shapes = BTreeSet::new();
+        for (name, s) in &dumps {
+            let j = job(s);
+            let fits: Vec<usize> = (0..all.len()).filter(|&i| predict(&all[i], &j, &j.block).as_ref() == Ok(&j.block)).collect();
+            let of: BTreeSet<_> = fits.iter().map(|&i| shape(&all[i])).collect();
+            assert_eq!(of.len(), 1, "{name}: {fits:?} explain it");
+            let own = |i: usize| match i { 0 => "displayPresentVertex-", 35 => "std_vert0_lph-", _ => "fixed_vert_lph_spc-" };
+            assert!(fits.iter().all(|&i| name.contains(own(i))), "{name}: explained by {fits:?}, another pair's");
+            shapes.extend(of);
+            let p = &all[fits[0]];
+            // A word counts as predicted only if changing it in the dump leaves its prediction as it was.
+            let copies: Vec<usize> = (0..64).filter(|&k| {
+                let mut b = j.block.clone();
+                b[k] ^= 0x10;
+                predict(p, &j, &b).map(|w| w[k]) != Ok(j.block[k])
+            }).collect();
+            let n = p.len as usize / 4;
+            let mine: Vec<usize> = (0..n).filter(|k| !copies.contains(k)).collect();
+            println!("PUSH {name}: {}, {n} words, copied {:x?}, fetched buffer {}", DESCRIPTIONS[fits[0]],
+                copies.iter().map(|k| 4 * k).collect::<Vec<_>>(), j.fetch.is_some());
+            predicted += mine.len();
+            nonzero += mine.iter().filter(|&&k| j.block[k] != 0).count();
+            copied += copies.len();
+            zero += 64 - n;
+            // The copied texture elements are the scratch draw's: 16x16 images, wherever the dump holds the array.
+            for f in p.fields.iter().filter(|f| matches!(f.kind, Kind::Texture { .. })) {
+                if let Some((i, at)) = s.find(0xf0_4001_0000 + 0x20 * j.block[f.offset as usize / 4] as u64, 4) {
+                    let e = &s.bufs[i].words[at..at + 4];
+                    assert_eq!(((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1), (16, 16), "{name}");
+                }
+            }
+        }
+        println!("PUSH {} blocks, {} shapes: {predicted} words predicted ({nonzero} not zero), {copied} copied; {zero} zeros past the blocks", dumps.len(), shapes.len());
+        assert_eq!((dumps.len(), shapes.len(), predicted, nonzero, copied), (16, 9, 296, 115, 41));
+    }
+
+    /// iOS's own draws in the same dumps, with real offsets, formats and samplers: no prediction (each value is read from the block
+    /// first), but what the values are. A block fits a description only if every field holds what its kind may hold and every
+    /// other word is zero; then [`write()`] gives it back word for word.
+    #[test]
+    fn ios_own_blocks_hold_what_the_kinds_say() {
+        let all: Vec<Push> = DESCRIPTIONS.iter().chain(&MORE).map(|d| parse(d)).collect();
+        let dumps = dumps();
+        if dumps.is_empty() { return println!("SKIP: no $PVRSP grabs") }
+        let mut seen = std::collections::HashSet::new();
+        let (mut fit, mut unfit) = (0, 0);
+        let (mut buffers, mut bounds, mut textures, mut samplers) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        for (_, s) in &dumps {
+            for w in s.bufs.iter().filter(|b| b.va >> 32 == 0xda).flat_map(|b| b.words.windows(16)) {
+                // A fragment stage's PDS data followed by the shared program's: {source, size and place} each.
+                let dma = |d: &[u32]| (d[1] == 0x80 && matches!(d[2] >> 28, 1 | 9)).then(|| (address(d), d[2] & 0xfff));
+                let (Some(f), Some(v)) = (dma(w), dma(&w[12..])) else { continue };
+                let Some((i, at)) = s.find(v.0, 64).filter(|_| v.0 % 256 == 0 && f.0 & !0xff == v.0) else { continue };
+                let block = &s.bufs[i].words[at..at + 64];
+                let programs: Vec<&Push> = all.iter().filter(|p| locate(p, Some(v), Some(f)).is_ok()).collect();
+                if programs.is_empty() || !seen.insert(block.to_vec()) {
+                    continue; // another shader pair's
+                }
+                let long = |o: u32| block[o as usize / 4] as u64 | (block[o as usize / 4 + 1] as u64) << 32;
+                let of = |p: &Push| {
+                    let mut b = Bound::default();
+                    for x in &p.fields {
+                        let (v, key) = (long(x.offset), |slot| (x.stage, slot));
+                        let handle = Handle { element: v as u32, word: (v >> 32) as u32 };
+                        match x.kind {
+                            Kind::Buffer { slot, .. } => { b.buffers.insert(key(slot), Buffer { address: v.wrapping_add(BIAS), offset: 0, length: BIAS }); }
+                            Kind::Bounds { slot } => if let Some(b) = b.buffers.get_mut(&key(slot)) { (b.offset, b.length) = (v & 0xffff_ffff, v >> 32) },
+                            Kind::Texture { slot } => { b.textures.insert(key(slot), handle); }
+                            Kind::Sampler { slot } => { b.samplers.insert(key(slot), handle); }
+                            _ => {}
+                        }
+                    }
+                    let sane = b.buffers.values().all(|b| b.address >> 32 == 0x80 && (b.length == BIAS || (b.address - b.offset) % 4096 == 0))
+                        && b.textures.values().all(|t| t.word & 0xe000 == 0 && t.word >> 16 != 0) && b.samplers.values().all(|s| s.word >> 30 == 0);
+                    (sane && write(p, &b, block).is_ok_and(|w| w.words == block[..w.words.len()])).then_some(b)
+                };
+                let Some(b) = programs.iter().find_map(|p| of(p)) else { unfit += 1; continue };
+                fit += 1;
+                buffers.extend(b.buffers.values().map(|b| b.address));
+                bounds.extend(b.buffers.values().filter(|b| b.length != BIAS).map(|b| (b.offset, b.length)));
+                textures.extend(b.textures.values().map(|t| t.word));
+                samplers.extend(b.samplers.values().map(|s| s.word));
+            }
+        }
+        println!("PUSH iOS's own: {fit} blocks fit, {unfit} do not; {} addresses, {} bounds {bounds:x?}, texture words {textures:x?}, sampler words {samplers:x?}",
+            buffers.len(), bounds.len());
+        assert_eq!((fit, unfit, buffers.len(), bounds.len(), textures.len(), samplers.len()), (430, 13, 625, 27, 7, 2));
     }
 }
