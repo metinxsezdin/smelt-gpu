@@ -167,9 +167,15 @@ impl IoctlLog {
         let record = vcown::ta_record_va(&s).and_then(|va| Some((va, self.read(mem, va, 16)?)));
         if let Some((va, b)) = record {
             let word = b.words.get(((va - b.va) / 4) as usize).copied().unwrap_or(0);
-            // No command names the draw's stream: all streams are looked through, and that one is kept.
-            let all = self.recs.iter().filter(|r| r.va >> 32 == 0xeb).filter_map(|r| self.read(mem, r.va, r.len)).filter(|x| x.va >> 32 == 0xeb).collect();
-            s.bufs = vcown::streams(all, word);
+            // No command names the draw's stream. A command buffer of its own has it at the start of a buffer (25 of 25 grabs of four boots), so
+            // the starts are looked at, and all of the streams only where none of them is it.
+            let eb: Vec<&Rec> = self.recs.iter().enumerate().filter(|(i, r)| r.va >> 32 == 0xeb && self.newest(r.va) == Some(*i)).map(|(_, r)| r).collect();
+            let starts = eb.iter().filter_map(|r| Self::buf(r, r.va, r.va + vcown::STREAM_BYTES.min(r.len), mem));
+            let mut ours: Vec<u64> = starts.filter(|b| vcown::names_kick(b, word)).map(|b| b.va).collect();
+            if ours.is_empty() {
+                ours = eb.iter().filter(|r| self.read(mem, r.va, r.len).is_some_and(|b| vcown::names_kick(&b, word))).map(|r| r.va).collect();
+            }
+            s.bufs = ours.iter().filter_map(|&va| self.read(mem, va, 4)).collect();
             s.bufs.push(b);
         }
         let r = vcown::find_reading(&mut s, find, &mut |va, len| self.read(mem, va, len));
@@ -412,7 +418,7 @@ static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 
 /// The least time from the end of one grab to the start of the next (`SMELT_GRAB_GAP_MS` sets it), and how many times as long as the
 /// driver's kick was held: iOS's frames wait for that.
-const GAP: std::time::Duration = std::time::Duration::from_millis(500);
+const GAP: std::time::Duration = std::time::Duration::from_millis(250);
 const REST: u32 = 20;
 static NEXT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
@@ -684,7 +690,7 @@ mod tests {
                             assert_eq!(place(&a), place(&b), "{name}");
                             assert_eq!((a.colour0, a.samplers.len()), (b.colour0, b.samplers.len()), "{name}");
                             assert!(a.samplers.iter().zip(&b.samplers).all(|(a, b)| a.words == b.words), "{name}");
-                            assert_eq!((&a.draw, &a.links, &a.vdm, &a.pds_page, &a.pds_data, a.vertex, a.fragment), (&b.draw, &b.links, &b.vdm, &b.pds_page, &b.pds_data, b.vertex, b.fragment), "{name}");
+                            assert_eq!((&a.draw, &a.links, &a.vdm, &a.pds_page, &a.pds_data, &a.vertex, &a.fragment), (&b.draw, &b.links, &b.vdm, &b.pds_page, &b.pds_data, &b.vertex, &b.fragment), "{name}");
                             if !programs {
                                 assert_eq!((a.tex_state_va, &a.zeros, a.shared, a.bg_src, a.ta_record, &a.ta_targets, a.state_block), (b.tex_state_va, &b.zeros, b.shared, b.bg_src, b.ta_record, &b.ta_targets, b.state_block), "{name}");
                             }
@@ -695,7 +701,7 @@ mod tests {
                         (a, b) => assert_eq!(a.map(drop), b.map(drop), "{name}"),
                     }
                     println!("GRAB {boot} {name} programs {programs}: read {} KiB of {} KiB, {} buffers, {:.1} ms here", mem.1.get() >> 10, whole >> 10, s.bufs.len(), took.as_secs_f64() * 1e3);
-                    assert!(mem.1.get() < 12 << 20, "{name}: read {} KiB", mem.1.get() >> 10);
+                    assert!(mem.1.get() < 3 << 20, "{name}: read {} KiB", mem.1.get() >> 10);
                     n += 1;
                 }
             }

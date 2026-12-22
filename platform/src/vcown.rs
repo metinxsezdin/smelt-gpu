@@ -166,7 +166,7 @@ fn missed(a: u64, words: usize) {
 const ROUNDS: usize = 64;
 
 /// `find` over memory that is read as it asks for it: `read(address, bytes)` gives the buffer that holds them, or None where nothing can
-/// be read. `s` holds the kick's commands and the VDM streams ([`streams`]). What `find` gives in the end, and what was read is in `s`.
+/// be read. `s` holds the kick's commands and its VDM stream ([`names_kick`]). What `find` gives in the end, and what was read is in `s`.
 pub fn find_reading<T>(s: &mut Snapshot, find: impl Fn(&Snapshot) -> Result<T, String>, read: &mut dyn FnMut(u64, u64) -> Option<Buf>) -> Result<T, String> {
     let mut asked = HashSet::new();
     for _ in 0..ROUNDS {
@@ -195,11 +195,12 @@ pub fn find_reading<T>(s: &mut Snapshot, find: impl Fn(&Snapshot) -> Result<T, S
     Err(format!("vendor: its memory is not read whole in {ROUNDS} rounds"))
 }
 
-/// Of the stream buffers `eb` those [`find_draw`] needs: the one at [`STREAM`], and every one with a stream that names the state block of
-/// the kick whose TA record starts with `rec` (two such are refused there).
-pub fn streams(eb: Vec<Buf>, rec: u32) -> Vec<Buf> {
-    let stb = GEN + ((rec as u64) << 3) - 0x90;
-    eb.into_iter().filter(|b| (b.va..b.va + 4 * b.words.len() as u64).contains(&STREAM) || names(b, stb).next().is_some()).collect()
+/// The bytes of a one-draw stream.
+pub const STREAM_BYTES: u64 = 4 * 34;
+
+/// Whether a stream in `b` names the state block of the kick whose TA record starts with `rec`.
+pub fn names_kick(b: &Buf, rec: u32) -> bool {
+    names(b, GEN + ((rec as u64) << 3) - 0x90).next().is_some()
 }
 
 /// The one-draw streams in `b` that name the state block `stb`: address, last word.
@@ -619,7 +620,10 @@ fn find_draw(v: &Snapshot, textures: bool) -> Result<VendorFound, String> {
     // The rest reads the stream at STREAM, where `place` also puts it.
     let words = rd(v, stream, 34)?;
     let mut v = v.clone();
-    let (i, at) = v.find(STREAM, 34).ok_or("vendor: no buffer at 0xeb00002000")?;
+    let Some((i, at)) = v.find(STREAM, 34) else {
+        missed(STREAM, 34);
+        return Err("vendor: no buffer at 0xeb00002000".into());
+    };
     v.bufs[i].words[at..at + 34].copy_from_slice(&words);
     let mut f = find_at_stream(&v)?;
     // `find_at_stream`'s texture address comes from a scan for the vcomp layout: not used here.
