@@ -106,7 +106,8 @@ def next_(d=None):
     if not done: frag, vert = gen.fragments()                    # first round only: later rounds prefer compile-only shaders
     frag += [x for x in S if x['kind'] in 'vp']; S = [x for x in S if x['kind'] in 'ct']
     if n == 2: frag += gen.probes(json.load(open(P + '/cap13/spec.json')))
-    if n >= 3: frag += gen.frag3() + gen.vert3()                 # compile only, shown equal to drawn captures in round 2
+    if n == 3: frag += gen.frag3() + gen.vert3()                 # compile only, shown equal to drawn captures in round 2
+    if n >= 4: frag += gen.frag4() + gen.vert4()
     empty += sorted({x['fam'] for x in frag if x['name'] in had}); frag = [x for x in frag if x['name'] not in had]
     if empty: print('still open, but every shader of the template was captured; needs a new template in gen.py:', ', '.join(empty))
     shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/push/lists')
@@ -148,7 +149,7 @@ def package(d, name, S, frag):
                     else: o.write('%s %s %s tol=255 colour=%s dir=tex/%s\n' % (kind, s['name'], s['args'] if 'args' in s else 'vb=1 vcomp=4 vpush=1 a2=1', '0xc3965a21' if kind in 'gf' else '0xc3965a80', s['name']))
             J.append('%s plain list=lists/%s.txt dir=stub' % (f, f))
     open(d + '/jobs.txt', 'w').write('\n'.join(J) + '\n')
-    sec = 0.35 * (k['c'] + k['t']) + 1.3 * (k['p'] + k['f']) + 4 * (k['v'] + k['g']) + 2 * (len(J) - 1)          # learn2: 241 compute, 4 graphics, 14 draws: 141 s in all
+    sec = 0.4 * (k['c'] + k['t']) + 0.7 * (k['p'] + k['f']) + 4 * (k['v'] + k['g']) + 10                         # learn3: 147 compute 0.4 s, 159 graphics 0.65 s each, job starts included; 175 s in all
     open(d + '/README.txt', 'w').write(README % dict(name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
     print('estimated run time %d:%02d min' % divmod(round(sec), 60))
 
@@ -156,16 +157,17 @@ def package(d, name, S, frag):
 README = '''%(name)s (written by pvr/tools/learn/learn.py next, NOT run). Own synthetic GLSL, %(jobs)d jobs.
 COMPILE ONLY, nothing is submitted: %(c)d compute (Lc), %(t)d compute with textures (Lt), %(p)d graphics shaders (Lf fragment, Lp vertex).
   The programs end where comp.c / captri6.c / captri12x.c would call vkQueueSubmit; that symbol is in none of push/captri, captri_stop,
-  captri_fstop (checked at build). learn2 showed for 4 vertex programs that such dumps equal drawn captures; Lf starts with 3 fragment controls.
+  captri_fstop (checked at build). Such dumps equal drawn captures (4 vertex programs in learn2, 3 fragment programs in learn3); Lf starts with 3 controls.
 VENDOR DRAWS (one small 32x32 draw each, picture not checked): %(v)d.
 Per job: "RESULT LIST ... ok=N bad=0". "NOTE name ..." = that shader did not compile or a feature is missing; the list goes on. A hang ends the
   job with exit 124 and runcap.py stops.
 Run (coordinator only: iOS off, phone lock taken and PHONE-STOP moved aside as in AGENTS.md):
   export ANDROID_SERIAL=172.19.5.82:5555 PVRSP=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17
   (cd %(d)s && shasum -a 256 -c pred.sha256) && python3 pvr/sh/runcap.py %(d)s --phone /data/local/tmp/smelt%(name)s
-Time: about %(sec)s min. Compute from learn2 (240 shaders); 1.3 s per graphics program is from only 4 programs of learn2.
+Time: about %(sec)s min, from learn3 (306 shaders in 2:55 min).
 Afterwards, offline:  python3 pvr/tools/learn/learn.py take %(d)s
-Predictions: pred.txt, frozen by pred.sha256 before any run.
+Predictions: pred.txt, frozen by pred.sha256 before any run. FRAG lines are whole programs, open bits of the write word ignored. A miss that differs
+  only in the registers the vendor's DMA fills is counted as wrong and named ("the uniforms' registers only").
 '''
 
 
@@ -190,6 +192,38 @@ def frame(at):
     return 'hypothesis', [0xa0001a0c] + sum(g[:3], []) + [0x04a2ce13, 0x00400a08, 0x80000500, 0x800101dc, 0x80126c6a, 0x8000031c]
 
 
+BIAS, REGA = (10, 8, 11, 6, 12), (6, 12, 20, 19, 29)           # register of a biased sample's bias (word 1), register in slot A: weights 1, 2, 4, 8, 16
+
+
+def mulreg(w):
+    """register in slot A of a float multiply group's first word, or None"""
+    return sum((w >> b & 1) << i for i, b in enumerate(REGA)) if w & 0x80 and w & 0x3f in (0x05, 0x15) and not w & 0x4000 else None
+
+
+def edited(p):
+    """the program a fragment spec predicts: its learn3 capture with the named fields rewritten, nothing else -> words"""
+    import intr
+    put = lambda w, bits, v: sum(1 << b for i, b in enumerate(bits) if v >> i & 1) | w & ~sum(1 << b for b in bits)
+    g = [list(x) for x in intr.load(os.path.join(P, p['base'] + '.va.ta3d'))['perpixel']]
+    if p.get('smooth'): g[0][0] |= 1 << 16 | 1 << 20               # perspective iteration (rule I1)
+    if 'bias' in p: x = next(x for x in g if x[0] & 0x3f == 0x3e); x[1] = put(x[1], BIAS, p['bias'])
+    if 'A' in p:                                                  # the last four multiplies, one per channel
+        M = [x for x in g if mulreg(x[0]) is not None][-4:]
+        if len(M) != 4: raise SystemExit('four multiplies expected in ' + p['base'])
+        for x, a in zip(M, p['A']): x[0] = put(x[0], REGA, a)
+    if p.get('blend'): g[-2][0] ^= 0x74a04000                      # as 80126c6a -> f4b22c6a and 8012686a -> f4b2286a (capbl, capbl2)
+    return [w for x in g for w in x]
+
+
+def registers_only(got, want):
+    """does a missed whole program differ only in where the vendor put the uniforms (slot A of the multiplies, the bias register)?"""
+    if len(got) != len(want): return False
+    for i, (a, b) in enumerate(zip(got, want)):
+        m = sum(1 << x for x in REGA) if mulreg(a) is not None and mulreg(b) is not None else sum(1 << x for x in BIAS) if i and got[i - 1] & 0x3f == 0x3e and not got[i - 1] >> 31 else 0
+        if (a ^ b) & ~m: return False
+    return True
+
+
 def predictions(d, S, MM, frag=()):
     """pred.txt: every labelled op group: 'model' (inside the captured domain), 'hypothesis' (put together from parts) or
     'refused' with the reason. Alternatives separated by | are the vendor's free choices, see records.claims"""
@@ -207,7 +241,7 @@ def predictions(d, S, MM, frag=()):
             if '#' in name or len(s['labels']) == 1 or s.get('multi'): n[k] += 1                # a packed alternative is not a second claim
             out.append('%s %s %s' % (name, k, ' | '.join(sorted(set(words))) if k != 'refused' else '; '.join(sorted(set(map(str, why))))))
     for s in frag:
-        x = frame(s['attrs']) if s['fam'] == 'f_prod' else None
+        x = ('hypothesis:' + s['pred']['kind'], edited(s['pred'])) if s.get('pred') else frame(s['attrs']) if s['fam'] == 'f_prod' else None
         if x: n['fragment ' + x[0]] += 1; out.append('FRAG %s %s %s' % (s['name'], x[0], ' '.join('%08x' % w for w in x[1])))
     out.append('# counts %s' % dict(n)); open(d + '/pred.txt', 'w').write('\n'.join(out) + '\n')
     h = hashlib.sha256(open(d + '/pred.txt', 'rb').read()).hexdigest(); open(d + '/pred.sha256', 'w').write(h + '  pred.txt\n')
@@ -229,7 +263,7 @@ def frozen(d, R, b):
             except Exception: sc[k]['not scorable (no dump, or another shape)'] += 1; continue
             want = [int(w, 16) for w in f[3:]]; m = lambda L: L[:-2] + [w & ~0x00f17f00 for w in L[-2:-1]] + L[-1:]
             sc[k]['right' if m(got) == m(want) else 'wrong'] += 1
-            if m(got) != m(want): print('  BLIND WRONG %s (%s) %d words, captured %d' % (f[1], k, len(want), len(got)))
+            if m(got) != m(want): print('  BLIND WRONG %s (%s) %d words, captured %d%s' % (f[1], k, len(want), len(got), ', the uniforms\' registers only' if registers_only(m(got), m(want)) else ''))
             continue
         if x[:1] != '#' and len(f) > 4 and f[1] in ('model', 'hypothesis'):
             pred[f[0]] = (f[1], [sum(int(w, 16) << 32 * i for i, w in enumerate(y.split())) for y in x.split(None, 2)[2].split('|')])

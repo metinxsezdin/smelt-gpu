@@ -104,6 +104,64 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 3 (2026-12-22): learn3 read, a start-word defect fixed, learn4 written (not run)
+
+### Blind score of learn3 (frozen `pred.txt`)
+| claim | right | wrong | not scorable |
+|---|---|---|---|
+| compute, model | 104 | 0 | 0 |
+| compute, hypothesis | 21 | 0 | 4 |
+| fragment program, model | 1 | 1 (`f_p1f_k`) | 0 |
+| fragment program, hypothesis | 0 | 2 (`f_p1v_k`, `f_p1f_same`) | 0 |
+
+**What the three misses are** (test `half_uniform_program_is_captured_without_perspective`):
+- `f_p1f_k`, `f_p1v_k`: 13 words each, only slot A of the four multiplies differs. The DMA control word of the same dump puts the uniform at
+  sh3 (sh0 in k24 and b27), and A = that register (+ channel for a vec4). The prediction had assumed sh0; that assumption was never a
+  captured rule for this harness. The compiler's own uniform DMA goes to sh0 (`dma_ctrl`), so its program and its register agree.
+- `f_p1f_same`: the vendor compiles a moved alpha to a longer program with another start word. The alpha move "as after a texture sample" was a
+  guess of `learn.py frame()` and is wrong. The compiler never emitted it (it multiplies by 1.0 instead).
+
+**Rule 3f09654 (colour x half, moved alpha): its blind test failed, the rule is unchanged and kept.** The words it emits, the temps word and the iterator
+block are captured whole in `f_u_h4` and `f_u_h4s` (colour x half4). That was found after the run, so it is not a blind confirmation: `cb_*` in
+learn4 is. Without this rule the drawable share is 18.4 %, with it 25.8 %.
+
+### Defect fixed: the start word of every single-sample program
+The compiler wrote the perspective start word for no_perspective coordinates too, next to an iterator state without W. iOS's coordinates are
+no_perspective: 24,130 of the 24,625 binds counted as drawable before round 2 were affected. No capture with a no_perspective sample existed until
+learn3. Bits 16 and 20 now follow the varying: 4 pairs of whole programs (b_none, b_k, ios_rgb, ios_a against learn3) differ in exactly these bits, and
+three no_perspective programs are reproduced word for word. Only tests call this path in platform/, so nothing wrong was ever submitted.
+
+New field (52 of 54 programs): the bias register of a biased sample = word 1 bits 10, 8, 11, 6 (weights 1, 2, 4, 8), weight 16 = bit 12 (one program).
+
+### Drawable share (census run1, 135,490 binds, 302 pipeline states)
+18.2 % (start word wrong) -> 18.4 % (start word right, `s.aaaa` as h * s.a with h = 1.0: +337 binds) -> 25.8 % with 3f09654.
+
+What blocks the rest. "alone" = binds gained if only this went away; an upper bound, refusals in selection hide behind those in lowering.
+| reason | binds blocked | alone | % alone |
+|---|---|---|---|
+| one sample + colour 0 read in place + a long ALU tail (90 operations, one shader) | 13,644 | 13,600 | 10.0 |
+| u8 -> f32 (behind it: a second texture at the pixel position, compares, limits) | 12,835 | 12,136 | 9.0 |
+| several samples (blurs; whole-program templates were rejected earlier) | 7,240 | 6,057 | 4.5 |
+| 8/16-bit integer loads (flags) | 12,094 | 2,688 | 2.0 |
+| colour x sample x h: captured, but the blended write word is not | 2,642 | 2,642 | 1.9 |
+| clamped coordinate | 2,476 | 2,431 | 1.8 |
+| half dot product (behind it: in-place read, lookup texture) | 8,481 | 1,876 | 1.4 |
+| target RGBA16Float (command side) | 5,658 | 906 | 0.7 |
+| h * s.abg, s.r: blended write word | 745 | 745 | 0.5 |
+| fwidth 14,479; branch on a refused value 17,254; vertex ALU 13,174 and 12,638; gl_FragCoord 12,378; sqrt 11,464; blending 12,751 | | 0 | 0 |
+Together: the first two 44.8 %, the first three 49.3 %, with the path vertex and coverage shaders 67.7 %.
+In 1,338 binds of the flag loads the flag has no effect: both arms are the same value (x * 1.0 and x); left are h * s.rgb and alpha 1.0.
+
+### learn4 (written, NOT run): compile only
+146 compute (mostly held-out rows) and 142 graphics shaders, 20 jobs, about 2:50 min. What each group decides:
+- `cb_*`: 3f09654 again, blind, at other offsets, smooth, blended (10 whole programs predicted).
+- `pc_*`, `cl_v`: may a program captured with one factor for all channels take one register per channel (10 predicted)? Then colour x sample x h and the
+  clamped s.rgba need no new encoding.
+- `bl*`, `sw_*`: blended twins of the captured shapes; predicted: only the write word changes, as in capbl and capbl2 (13 predicted).
+- `cl_*`, `a1_*`, `pm_*`: clamped coordinates, alpha 1.0, premultiply by a flag. `t*`, `n*`, `l*`, `r*`, `k*`: the long tail, dither, luma, rounded shapes and path
+  coverage, one step more per shader. `w_*`: start word against the number of components read. `w4_*`: vertex programs of the path shapes.
+A miss that differs only in the registers the vendor's DMA fills is counted as wrong and named.
+
 ## Learn loop, round 2 (2026-12-22): learn2 run, first rule wired into the compiler, learn3 written (not run)
 
 ### Blind score of learn2 (frozen `pred.txt`)
@@ -147,7 +205,7 @@ captured (k24, k27) with one uniform for all channels, so the emitted no_perspec
 kept: perspective against no_perspective changes exactly bits 16 and 20 of the start word and nothing else in every pair of captures with
 otherwise equal programs, in three families: move 2011188c / 2000188c, f32 multiply a0111a0c / a0001a0c, f16 multiply a0111a8c / a0001a8c
 (no counterexample); and the smooth start word is the same with one uniform (k26) and four (b27). `f_p1v_k` in learn3 is its blind test; it is
-listed there as a hypothesis. If it is wrong, the refusal must come back and the census falls to 18.2 %.
+listed there as a hypothesis. If it is wrong, the refusal must come back and the census falls to 18.2 %. (It was wrong; see round 3 for what differed.)
 `PixelProgram.block_reg` names the register the block lands in: 7 for the single-sample programs, 0 here.
 
 Census on run1: compiles 18.9 % -> 26.3 %, drawable 18.2 % -> 25.6 % of 135,490 binds (9 -> 11 of 302 states).
@@ -162,7 +220,7 @@ also needs a texture sample next to arithmetic, control flow, or a derivative, w
 Next largest: 12,338 (sample, colour 0 read in place, colour matrix), 12,005 (I8 -> F32, but also two samples and position), 4 x 6,166+ (path
 vertex programs), 1,901 + 741 (sample x colour x half: learn3 has the grid).
 
-### learn3 (written, NOT run): compile only, nothing submitted
+### learn3 (as written before its run; score in round 3): compile only, nothing submitted
 147 compute and 159 graphics shaders in 21 jobs, about 5 min (the 1.3 s per graphics program is from only 4 programs of learn2). Tools: `captri_stop.c` now also builds from captri12x.c
 (textures: the upload submit is skipped, the program ends at the render submit), `vastop.c` leaves out runs of zero pages (checked
 on old dumps of learn1, learn2, c23vs, cap20 and capios: the readers give the same programs).

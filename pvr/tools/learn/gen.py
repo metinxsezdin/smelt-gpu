@@ -537,6 +537,129 @@ def vert3():
     return out
 
 
+# ------------------------------------------------------------------ round 4, compile only
+SMOOTH = lambda x: x.replace('noperspective ', '')
+P3 = 'learn3/out/f_'
+
+
+def frag4():
+    """round 4: what keeps the most iOS binds off Smelt after round 3 (SOLVER-NOTES has the counts). Own GLSL. `pred` = the whole
+    program expected, as a learn3 capture (base) with named field edits; learn.py freezes the words. Groups:
+    colour x block (the failed blind test of 3f09654, again), a uniform per channel (sample x colour x h), blended writes, clamped
+    coordinates, alpha 1, premultiply by flag, the ALU tail after an in-place read, dither, luma, start word, sdf, path coverage"""
+    V, G3 = fvert(); out = []
+    def add(name, fam, body, decl='', args='', pre='', smooth=False, pred=None, attrs=None, outd=None):
+        fr = (FHEAD + ('#extension GL_EXT_shader_8bit_storage : require\n#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require\n' if 'uint8_t' in decl else '')
+              + decl + VARY % ('noperspective', 'noperspective', '') + (outd or 'layout(location = 0) out vec4 o;\n') + 'void main() {\n%s  %s;\n}\n' % (pre, body if outd else 'o = ' + body))
+        out.append(dict(name='f_' + name, kind='f', fam='f4_' + fam, frag=SMOOTH(fr) if smooth else fr, vert3=SMOOTH(V) if smooth else V, args=('format=bgra8 ' + args).strip() + (' bit8=1' if 'uint8_t' in decl else ''),
+                        vars={}, attrs=attrs or {}, held=False, pred=pred, why='position', target=14))
+    U = lambda *f: G3.ubo(list(f)); F4 = lambda o, n='h': (o, 'vec4', n); H4 = lambda o, n='h': (o, 'f16vec4', n)
+    TU, S = TARG + ' ' + UARG, '  vec4 s = %s;\n' % S0; BL = ' blend=3'
+
+    # 1. colour x four factors, no texture: 3f09654's program. A = the register the factor lands in: 3.. for a float vec4 (learn3 f_p1v_k),
+    #    0.. for a half4 the per-draw program widens (f_u_h4)
+    cb = lambda base, A, **k: dict(kind='colour_x_block', base=P3 + base, A=A, **k)
+    for o in (0, 64, 112): add('cb_v%d' % o, 'cb', 'col * u.h', U(F4(o)), UARG, pred=cb('p1v_k', (3, 4, 5, 6)))
+    for o in (8, 24, 40): add('cb_h%d' % o, 'cb', 'col * vec4(u.h)', U(H4(o)), UARG, pred=cb('u_h4', (0, 1, 2, 3)))
+    add('cb_vsm', 'cb', 'col * u.h', U(F4(32)), UARG, smooth=True, pred=cb('p1v_k', (3, 4, 5, 6), smooth=1)); add('cb_hsm', 'cb', 'col * vec4(u.h)', U(H4(16)), UARG, smooth=True, pred=cb('u_h4', (0, 1, 2, 3), smooth=1))
+    add('cb_vsw', 'cb', 'col * u.h.wzyx', U(F4(32)), UARG, pred=cb('p1v_k', (6, 5, 4, 3))); add('cb_vbl', 'cb', 'col * u.h', U(F4(32)), UARG + BL, pred=cb('p1v_k', (3, 4, 5, 6), blend=1))
+    add('cb_hxw', 'cb', 'col * vec4(u.h.xxx, u.h.w)', U(H4(16)), UARG); add('cb_h1', 'cb', 'vec4(col.rgb * float(u.h), col.a * float(u.g))', U((148, 'float16_t', 'h'), (150, 'float16_t', 'g')), UARG); add('cb_f1', 'cb', 'vec4(col.rgb * u.h, col.a * u.g)', U((16, 'float', 'h'), (20, 'float', 'g')), UARG)
+
+    # 2. a factor per output channel in the three shapes captured with one factor for all (iOS: h, h, h, 1.0)
+    pc = lambda base, A, bias, **k: dict(kind='per_channel', base=P3 + base, A=A, bias=bias, **k)
+    for t, x, base in (('aa', 's.aaaa', 'p1aaf_k'), ('ra', 's', 'p1raf_k')):
+        for o in (32, 80): add('pc_%s%d' % (t, o), 'pc', 'col * %s * u.h' % x, TEXD + U2 + U(F4(o)), TU, pre=S, pred=pc(base, (11, 12, 13, 14), 15))
+        add('pc_%s_bl' % t, 'pc', 'col * %s * u.h' % x, TEXD + U2 + U(F4(32)), TU + BL, pre=S, pred=pc(base, (11, 12, 13, 14), 15, blend=1))
+        add('pc_%s_sm' % t, 'pc', 'col * %s * u.h' % x, TEXD + U2 + U(F4(32)), TU, pre=S, smooth=True, pred=pc(base, (11, 12, 13, 14), 15, smooth=1))
+        add('pc_%s_h' % t, 'pc', 'col * %s * vec4(u.h)' % x, TEXD + U2 + U(H4(16)), TU, pre=S); add('pc_%s_1' % t, 'pc', 'col * %s * vec4(vec3(u.h), u.g)' % x, TEXD + U2 + U((16, 'float', 'h'), (20, 'float', 'g')), TU, pre=S)
+    for t, x, base in (('0ra', 's', 'p0raf_k'), ('0aa', 's.aaaa', 'p0aaf_k')): add('pc_%s' % t, 'pc', '%s * u.h' % x, TEXD + U2 + U(F4(32)), TU, pre=S, pred=pc(base, (11, 12, 13, 14), 15) if t == '0ra' else None)
+
+    # 3. premultiplied-over writes of every write-word form the iOS shapes need: the unblended twin with the blended write word
+    bl = lambda base: dict(kind='blend', base=P3 + base, blend=1)
+    H1 = U((148, 'float16_t', 'h')); G1 = U((148, 'float', 'h'))
+    for v, vv in ((1, 'col.%s * '), (0, '')):
+        for t, x in (('ra', ('s.rgb', 's.a')), ('aa', ('s.aaa', 's.a')), ('rr', ('s.rrr', 's.r'))):
+            for k, d, e in (('h', H1, 'float(u.h)'), ('f', G1, 'u.h')):
+                if t == 'rr' and k == 'f': continue
+                add('bl%d%s%s' % (v, t, k), 'blend', 'vec4(%s%s * %s, %s%s)' % (vv % 'rgb' if v else '', x[0], e, vv % 'a' if v else '', x[1]), TEXD + U2 + d, TU + BL, pre=S, pred=bl('p%d%s%s_same' % (v, t, k)))
+    add('bl_id', 'blend', 's', TEXD + U2, TU + BL, pre=S, pred=bl('p0ra_same')); add('bl_aaaa', 'blend', 's.aaaa', TEXD + U2, TU + BL, pre=S, pred=bl('p0aa_same')); add('bl_col', 'blend', 'col', '', BL.strip(), pred=bl('p1_same'))
+    for k, d, e in (('h', H1, 'float(u.h)'), ('f', G1, 'u.h')):
+        for b in ('', BL): add('sw_%s%s' % (k, '_bl' if b else ''), 'swz', 'vec4(s.abg * %s, s.r)' % e, TEXD + U2 + d, TU + b, pre=S)
+
+    # 4. clamped coordinate (iOS: clamp(uv, u.xy, u.zw)), then every use of the sample
+    CL = 'clamp(uv, u.lo.xy, u.lo.zw)'; SC = '  vec4 s = texture(t, %s, u2.bias);\n' % CL; LO = F4(32, 'lo')
+    add('cl_v', 'clamp', 's * u.k4', TEXD + U2 + U(LO, F4(48, 'k4')), TU, pre=SC, pred=dict(kind='per_channel_clamp', base=P3 + 's_cl_mul', A=(15, 16, 17, 18), oldA=16, bias=19))
+    for n, e in (('id', 's'), ('aaaa', 's.aaaa'), ('h1', 'vec4(s.rgb * float(u.h), 1.0)'), ('f1', 'vec4(s.rgb * u2.k, 1.0)'), ('hs', 'vec4(s.rgb * float(u.h), s.a)'), ('hc', 'vec4(col.rgb * s.a * float(u.h), col.a * s.a)')):
+        add('cl_' + n, 'clamp', e, TEXD + U2 + U(LO, (148, 'float16_t', 'h')), TU, pre=SC)
+    add('cl_id_bl', 'clamp', 's', TEXD + U2 + U(LO), TU + BL, pre=SC); add('cl_id_sm', 'clamp', 's', TEXD + U2 + U(LO), TU, pre=SC, smooth=True); add('cl_max', 'clamp', 's', TEXD + U2 + U(LO), TU, pre=SC.replace(CL, 'max(uv, u.lo.xy)'))
+    add('cl_yx', 'clamp', 's', TEXD + U2 + U(LO), TU, pre=SC.replace(CL, 'clamp(uv, u.lo.yx, u.lo.wz)')); add('cl_16', 'clamp', 's', TEXD + U2 + U(F4(112, 'lo')), TU, pre=SC)
+
+    # 5. alpha 1.0, and rgb premultiplied by a flag (a real branch value, and as a factor the command side can fill: a * f + g)
+    for b in ('', BL):
+        z = '_bl' if b else ''; add('a1_f' + z, 'alpha1', 'vec4(s.rgb * u.h, 1.0)', TEXD + U2 + G1, TU + b, pre=S)
+        add('pm_mad' + z, 'premul', 'vec4(s.rgb * (s.a * u.h.x + u.h.y) * u.h.z, s.a)', TEXD + U2 + U(F4(32)), TU + b, pre=S)
+    for ty in ('uint8_t', 'uint16_t', 'uint'): add('pm_' + ty.split('_')[0], 'premul', 'vec4(((uint(u.f) & 1u) != 0u ? s.rgb * s.a : s.rgb) * float(u.h), s.a)', TEXD + U2 + U((146, ty, 'f') if ty != 'uint' else (140, ty, 'f'), (148, 'float16_t', 'h')), TU, pre=S)
+
+    # 6. the long ALU tail: colour 0 read in place, unpremultiply, colour matrix, clamp, times a sample, limit, over. One step more each time
+    IP = 'layout(input_attachment_index = 0, set = 0, binding = 2) uniform subpassInput ip;\n'; IA = 'natt=3 attfmts=rgba16f,r32f trmask=6 inatt=1 inattk=0 '
+    M = U(F4(0, 'a'), F4(16, 'b'), F4(32, 'c'), F4(48, 'd'), F4(64, 'e'), F4(80, 'q')); E = '0.0001'
+    st = ['  vec4 d = subpassLoad(ip);\n', '  vec3 n = d.rgb * u.q.x / max(d.a, %s);\n' % E, '  vec4 m = n.x * u.a + n.y * u.b + n.z * u.c + d.a * u.d + u.e;\n', '  float al = clamp(m.a, 0.0, 1.0); vec4 p = vec4(m.rgb * al, al);\n', S + '  p *= s.a;\n',
+          '  vec3 r = p.rgb / max(p.a, %s); float mx = max(max(r.x, r.y), r.z); vec3 r1 = mx > u.q.y ? r * (u.q.y / mx) : r;\n' % E, '  vec3 r2 = clamp(r, -0.75, u.q.y); p.rgb = (u.q.z > 0.0 ? r1 : r2) * p.a;\n', '  vec4 w = d * (1.0 - p.a) + p;\n']
+    ends = ['d', 'vec4(n, d.a)', 'm', 'p', 'p', 'vec4(r1, p.a)', 'p', 'w']
+    for k in range(1, 8): add('t%d' % k, 'tail', ends[k], (TEXD if k > 3 else '') + IP + U2 + M, IA + (TARG + ' ' if k > 3 else '') + UARG, pre=''.join(st[:k + 1]))
+    add('t8', 'tail', 'vec4(w.rgb * u.q.w, clamp(w.a, 0.0, 1.0))', TEXD + IP + U2 + M, IA + TU, pre=''.join(st)); add('t8c', 'tail', 'vec4(w.rgb * u.q.w, clamp(w.a, 0.0, 1.0))', TEXD + IP + U2 + M, IA + TU, pre=''.join(st).replace('p *= s.a', 'p *= s.a * col.a'))
+    for k in (1, 2, 3, 5): add('tv%d' % k, 'tailv', ends[k], U2 + M, UARG, pre=''.join(st[:4] + st[5:k + 1] if k > 4 else st[:k + 1]).replace('subpassLoad(ip)', 'col'))      # the same on a varying: which words belong to the read
+    add('ts', 'tail', 'd * s.a', TEXD + IP + U2, IA + TU, pre=st[0] + S); add('tso', 'tail', 'd * (1.0 - s.a) + s', TEXD + IP + U2, IA + TU, pre=st[0] + S)
+
+    # 7. dither: a second texture at the pixel position, small signed noise, limit
+    N = '  vec4 z = texture(t1, vec2(uvec2(gl_FragCoord.xy)) / u2.k) - 0.5;\n'; A2 = TARG + ' tex2=1 ' + UARG; Q = U(F4(32, 'q'))
+    y = [S + N, '  vec4 c = vec4(s.rgb + z.rgb * u.q.x * s.a, s.a);\n', '  c.a = clamp(s.a + (s.a > 0.0 && s.a < 1.0 ? z.a * u.q.x : 0.0), 0.0, 1.0);\n', '  float lim = any(greaterThan(abs(s.rgb), vec3(s.a))) ? 1e30 : c.a;\n', '  c.rgb = min(c.rgb, vec3(lim * u.q.y)) * u.q.z;\n']
+    add('n0', 'dither', 'z', TEX2D + U2 + Q, A2, pre=N); add('n0i', 'dither', 'vec4(vec2(uvec2(gl_FragCoord.xy)) * u2.k, 0.0, 1.0)', U2, UARG)
+    for k in range(4): add('n%d' % (k + 1), 'dither', 'c' if k != 2 else 'vec4(c.rgb, lim)', TEX2D + U2 + Q, A2, pre=''.join(y[:k + 2]))
+    add('n4_bl', 'dither', 'c', TEX2D + U2 + Q, A2 + BL, pre=''.join(y)); add('n4c', 'dither', 'c * col', TEX2D + U2 + Q, A2, pre=''.join(y))
+
+    # 8. luma of colour 0 through a lookup texture
+    L = '  vec4 d = subpassLoad(ip);\n  float l = dot(d.rgb, u.q.xyz);\n'; T = '  float g = texture(t, vec2(l * 0.984375 + 0.0078125, 0.5)).r;\n'
+    for n, e, pre in (('l0', 'vec4(l)', L), ('l1', 'vec4(g)', L + T), ('l2', 'vec4(d.rgb + g * u.q.w, d.a)', L + T)): add(n, 'luma', e, (TEXD if 'texture' in pre else '') + IP + Q, IA + (TARG + ' ' if 'texture' in pre else '') + 'ubo=1 need16=1', pre=pre)
+    for w in ('xyz', 'yzx', 'zxy'): add('l_' + w, 'luma', 'vec4(vec3(dot(col.%s, u.q.xyz)), col.a)' % w, Q, 'ubo=1 need16=1')
+
+    # 9. start word: how many varying components the ALU reads, beside a sample or not
+    K = U2; k4 = 'vec4(%s) * u2.k'
+    for n, e in (('x', 'col.x'), ('xy', 'col.xyxy'), ('xyz', 'col.xyzx'), ('w', 'col.w'), ('u', 'uv.x'), ('uv', 'uv.xyxy'), ('ux', 'uv.xy, col.xy'), ('uc', 'uv.xy + col.xy, col.zw'), ('m5', 'uv.x * col.x, col.yzw')):
+        add('w_' + n, 'start', k4 % e, K, UARG)
+        if n in ('x', 'uv', 'ux'): add('w_%s_sm' % n, 'start', k4 % e, K, UARG, smooth=True)
+    for n, e in (('sx', 's * col.x'), ('sxy', 's * col.xyxy'), ('sxyz', 's * col.xyzx'), ('sw', 's * col.w'), ('su', 's * uv.x'), ('suv', 's * uv.xyxy'), ('sa', 's + col'), ('s2', 's * texture(t, uv.yx, u2.bias)'), ('s2c', 's * texture(t, col.xy, u2.bias) * col')):
+        add('w_' + n, 'start', e, TEXD + K, TU, pre=S)
+        if n in ('sx', 'suv'): add('w_%s_sm' % n, 'start', e, TEXD + K, TU, pre=S, smooth=True)
+
+    # 10. rounded shapes with fwidth, one step more each time
+    D = ['  vec2 q = abs(uv - 0.5) - u.q.xy;\n', '  float g = length(max(q, 0.0)) - u.q.z;\n', '  g += min(max(q.x, q.y), 0.0);\n', '  float a = clamp(0.5 - g / fwidth(g), 0.0, 1.0);\n']
+    for k, e in enumerate(('vec4(q, 0.0, 1.0)', 'vec4(g)', 'vec4(g)', 'col * a')): add('r%d' % k, 'sdf', e, Q, 'ubo=1 need16=1', pre=''.join(D[:k + 1]))
+    add('r_ds', 'sdf', 'col * (a * s.a)', TEXD + U2 + Q, TU, pre=''.join(D) + S); add('r_bl', 'sdf', 'col * a', Q, 'ubo=1 need16=1' + BL, pre=''.join(D))
+
+    # 11. path coverage: position against edges, written to colour 2 only
+    IB = IA.replace(' inatt=1 inattk=0', ''); O2 = 'layout(location = 2) out float c;\n'
+    add('k0', 'path', 'c = 0.0', '', IB, outd=O2); add('k0a', 'path', 'c = u.q.x', Q, IB + 'ubo=1 need16=1', outd=O2)
+    # controls: three learn3 programs the predictions are built from, compiled again
+    for x in frag3():
+        if x['name'] in ('f_p1aaf_k', 'f_u_h4', 'f_s_cl_mul'): out.insert(0, dict(x, name='q4_' + x['name'][2:], fam='probe', attrs={}, old='learn3/out/' + x['name'], why='compile-only fragment test', target=0))
+    add('k1', 'path', 'c = clamp(gl_FragCoord.x + 0.5 - col.x, 0.0, 1.0)', '', IB, outd=O2); add('k2', 'path', 'c = (min(gl_FragCoord.x + 0.5, col.y) - max(gl_FragCoord.x - 0.5, col.x)) * col.z', '', IB, outd=O2)
+    return out
+
+
+def vert4():
+    """round 4 vertex programs: corners from the vertex number, instance data from attributes, min / max / divide / select chains (the
+    path shapes), more than seven registers of attributes and uniforms"""
+    H = ('#version 450\nlayout(location = 0) in vec4 pos;\nlayout(location = 1) in vec4 q;\nlayout(location = 2) in vec4 c;\nlayout(set = 0, binding = 3) uniform U { mat4 m; vec4 so; vec4 b; } u;\n'
+         'layout(set = 0, binding = 4) uniform U2 { vec4 a; vec4 b; vec4 c; vec4 d; } u2;\nlayout(location = 0) noperspective out vec4 v;\n')
+    X, Y = 'float(gl_VertexIndex & 1)', 'float(gl_VertexIndex >> 1)'
+    J = [('ix', 'v = vec4(%s);' % X), ('iy', 'v = vec4(%s);' % Y), ('ixy', 'v = vec4(%s, %s, 0.25, 1.0);' % (X, Y)), ('sel', 'v = (gl_VertexIndex & 1) != 0 ? q : c;'), ('rect', 'v = vec4(mix(q.xy, q.zw, vec2(%s, %s)), 0.0, 1.0);' % (X, Y)),
+         ('rects', 'v = vec4(mix(q.xy, q.zw, vec2(%s, %s)) * u2.a.xy + u2.a.zw, 0.0, 1.0);' % (X, Y)), ('grow', 'v = vec4(min(q.xy, q.zw) - 1.0, max(q.xy, q.zw) + 1.0);'), ('div', 'v = q / max(c.w, u2.a.x);'), ('ab', 'v = abs(q - c) * u2.a;'),
+         ('len', 'v = vec4(length(q.xy - c.xy));'), ('rot', 'v = vec4(q.x * u2.a.x - q.y * u2.a.y, q.x * u2.a.y + q.y * u2.a.x, 0.0, 1.0);'), ('cm', 'v = q * u2.a + c * u2.b + u2.c;'), ('cw', 'v = vec4(q.xyz * c.w, c.w) * u2.d;'), ('two', 'v = vec4(q.xy * u2.a.xy + u2.a.zw, q.zw * u2.b.xy + u2.b.zw) * c;')]
+    return [dict(name='w4_' + n, kind='p', fam='vert4', vert=H + 'void main() {\n  gl_Position = pos;\n  %s\n}\n' % e, frag='#version 450\nlayout(location = 0) noperspective in vec4 v;\nlayout(location = 0) out vec4 o;\nvoid main() { o = v; }\n',
+                 args='vb=1 vcomp=4 vm=1 a2=1 a3=1 ubo=2', vars={}, attrs={}, held=False, why='position', target=15) for n, e in J]
+
+
 # ------------------------------------------------------------------ compile + check
 def compile_all(S, out, vert=None, jobs=6):
     """glslc + spirv-val + the opcode check of alu_gen.ops (the intended operation is there); -> list of failures"""
