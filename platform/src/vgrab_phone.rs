@@ -236,6 +236,16 @@ pub fn mappings_at_least(min: u64, n: usize) -> Vec<(c_int, Vec<(u64, u64, u64, 
     }).collect()
 }
 
+/// `n` words of the vendor driver's memory at `va`, as they are now; None where it is not mapped or the CPU cannot read it.
+pub fn read_words(va: u64, n: usize) -> Option<Vec<u32>> {
+    let len = 4 * n as u64;
+    let (fd, (pmr, fl, size, off)) = {
+        let s = STATE.lock().ok()?;
+        s.as_ref()?.logs.iter().find_map(|(fd, l)| l.place(va, len).map(|p| (*fd, p)))?
+    };
+    FdPmrMem::new(fd).read(pmr, fl, size, off, len)
+}
+
 /// Slots patched so far.
 pub fn patched() -> usize {
     PATCHED.load(Ordering::Relaxed)

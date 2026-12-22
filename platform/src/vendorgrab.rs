@@ -92,6 +92,11 @@ impl IoctlLog {
         }
     }
 
+    /// The newest mapping that holds the `len` bytes at `va`: its PMR, flags and length, and `va`'s offset in it.
+    pub fn place(&self, va: u64, len: u64) -> Option<(u64, u64, u64, u64)> {
+        self.m.iter().rev().find(|m| m.va <= va && va + len <= m.va + m.len).map(|m| (m.pmr, m.fl, m.len, va - m.va))
+    }
+
     /// Up to `max` bytes of the newest mapping that holds `va`, from `va`'s page on; or why not. For single addresses a
     /// draw names inside buffers too big for the snapshot's budget.
     pub fn read_at(&self, mem: &dyn PmrMem, va: u64, max: u64) -> Result<Buf, String> {
@@ -569,7 +574,8 @@ mod tests {
         use reims_vgpu_vulkan::offload::{RecFn, RecPipeline};
         let f = Arc::new(RecFn { library_hash: Some([0; 32]), name: "m2v_fixed".into(), constants: vec![] });
         let p = |blends: Vec<(u64, [u64; 7])>, vertex_layout| RecPipeline { vertex: f.clone(), fragment: Some(f.clone()), colors: vec![(0, 80)], blends,
-            vertex_layout, raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0 };
+            vertex_layout, raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0,
+            #[cfg(feature = "ui")] write_masks: vec![], #[cfg(feature = "ui")] steps: vec![], #[cfg(feature = "ui")] push: None };
         let premul = |mask| vec![(0, [1, 5, 0, 1, 5, 0, mask])];
         let (layouts, attributes) = (vec![(1, 48)], vec![(0, 31, 0, 1)]);
         assert!(same_pipeline(&key(), &p(vec![], None)));

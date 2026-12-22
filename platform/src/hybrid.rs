@@ -1272,7 +1272,7 @@ pub fn install() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -1474,6 +1474,7 @@ mod tests {
         rec.pipelines.insert(9, Arc::new(RecPipeline {
             vertex: f("v"), fragment: Some(f("f")), colors: vec![(0, 80)], blends: vec![(0, blend)],
             vertex_layout: Some((vec![(0, 16)], vec![(0, 30, 0, 0)])), raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0,
+            #[cfg(feature = "ui")] write_masks: vec![], #[cfg(feature = "ui")] steps: vec![], #[cfg(feature = "ui")] push: None,
         }));
         let vb = vec![0u8; 4 << 20];
         rec.buffers.insert(5, RecBuffer::new(vb.len() as u64, move || Some(vb.clone())));
@@ -1722,7 +1723,7 @@ mod tests {
         assert!(PresentKey::of(&two).is_none(), "two draws");
     }
 
-    type Memory = BTreeMap<u64, Vec<u8>>;
+    pub(crate) type Memory = BTreeMap<u64, Vec<u8>>;
 
     /// No GPU: smelt-kmd's `Recorder`, which also keeps every buffer's bytes at each kick and then writes into three of them,
     /// as the GPU does (HANDOVER 10, shadow118).
@@ -1877,15 +1878,18 @@ mod tests {
         }
     }
 
-    type Kicks = Arc<Mutex<Vec<(Memory, Vec<u8>, Vec<u8>)>>>;
+    pub(crate) type Kicks = Arc<Mutex<Vec<(Memory, Vec<u8>, Vec<u8>)>>>;
     fn kicker(pm4: &std::path::Path) -> (crate::iosgpu::ReplayKicker, Kicks) {
+        kicker_into(pm4, page())
+    }
+    pub(crate) fn kicker_into(pm4: &std::path::Path, region: crate::pvrexec::HostRegion) -> (crate::iosgpu::ReplayKicker, Kicks) {
         use smelt_cmd::desc::{Desc, Format, Target, Tiling};
         let mut base = crate::iosgpu::IosBase::load_pm4(pm4).unwrap();
         base.size = (780, 1740);
         let kicks = Kicks::default();
         let k = kicks.clone();
         let mut exec = PvrExecutor::new(Box::new(move || Ok(Box::new(Memories { inner: smelt_kmd::transport::Recorder::new(false), va: Default::default(),
-            maps: Default::default(), kicks: k.clone() }) as Box<dyn smelt_kmd::Transport>)), pm4.into(), Default::default(), page());
+            maps: Default::default(), kicks: k.clone() }) as Box<dyn smelt_kmd::Transport>)), pm4.into(), Default::default(), region);
         (exec.hang_us, exec.total_us) = (u64::MAX, u64::MAX);
         let mut desc = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Bgra8 });
         desc.layout.image = crate::iosgpu::ReplayKicker::target_va_for(&base);

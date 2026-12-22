@@ -369,6 +369,37 @@ mod gpu {
         /// The job `snap` is submitted as (None: as it is) and its Desc: a function of `snap`, the kicker's Desc and view, and the
         /// process's `SMELT_KICK_*` settings.
         fn patch(&self, snap: &Snapshot) -> (Desc, Option<Snapshot>) {
+            self.patch_for(snap, true)
+        }
+
+        /// A job of `uipass::build` with the target's words in it: as [`patch`](Self::patch), but the stream, the draws' constants and the
+        /// state record are the job's own and stay. `load`: the pass loads the target.
+        pub fn finish(&self, snap: &Snapshot, load: bool) -> Result<(Desc, Snapshot), Step> {
+            if self.view != (self.desc.target.width, self.desc.target.height) || self.view != crate::uipass::TARGET || self.screen.is_some() {
+                return Err(Step::Refuse(format!("ui-target: the kicker draws {:?}", self.view)));
+            }
+            let (desc, s) = self.patch_for(snap, false);
+            let mut s = s.ok_or_else(|| Step::Refuse("ui-target: nothing to patch".into()))?;
+            if load {
+                crate::uipass::load_state(&mut s, &smelt_cmd::build::target_state(&desc).words).map_err(Step::Refuse)?;
+            }
+            Ok((desc, s))
+        }
+
+        /// Submits a finished job ([`finish`](Self::finish), checked by `uipass::check`). `before`: the target's earlier rows (`row` bytes each)
+        /// for a pass that loads them.
+        pub fn kick_finished(&mut self, desc: &Desc, job: &Snapshot, before: Option<(&[u8], usize)>) -> Result<Kicked, Step> {
+            let start = Instant::now();
+            self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
+            if let Some((rows, row)) = before {
+                self.exec.write_target(rows, row, 4 * self.view.0 as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
+            }
+            let r = self.exec.run_replay(desc, job, &self.replay, &[]);
+            self.answer(r, start, Instant::now())
+        }
+
+        /// `single`: the job is one draw placed by `vcown::place`, whose stream, constants and state record follow the target too.
+        fn patch_for(&self, snap: &Snapshot, single: bool) -> (Desc, Option<Snapshot>) {
             let view = self.view;
             let mut desc = self.desc.clone();
             // pm4's per-render state record is at 0x80_0002_0e00 (TA +0x18/+0x1c), whereas Desc::new defaults to
@@ -438,7 +469,7 @@ mod gpu {
                     }
                     klog!("smelt-hybrid: kick-clear 0x80003971d0 old={old:08x?} green={green}");
                 }
-                if let Some((i, at)) = s.find(0xeb_0000_2000, 14) {
+                if let Some((i, at)) = s.find(0xeb_0000_2000, 14).filter(|_| single) {
                     let w = &mut s.bufs[i].words[at..at + 14];
                     if w[7] == 0x0900_0000 && w[11] == 0x0900_0000 {
                         let ww = view.0 << 16;
@@ -452,7 +483,7 @@ mod gpu {
                     }
                 }
                 // Derive the active draw's consts base from VDM+0x48 (shifted << 2, minus 0x120).
-                let active_consts_base = s.find(0xeb_0000_2000, 19).map(|(i, at)| {
+                let active_consts_base = s.find(0xeb_0000_2000, 19).filter(|_| single).map(|(i, at)| {
                     0x80_0000_0000 | (((s.bufs[i].words[at + 18] as u64) << 2).saturating_sub(0x120))
                 });
                 // Patch the active consts buffer tile counts (+0x138/+0x13c, +0x1a4) and viewport (+0x140..+0x14c)

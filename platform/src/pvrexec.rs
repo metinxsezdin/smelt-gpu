@@ -39,6 +39,9 @@ use std::path::PathBuf;
 mod draw {
     include!("../../smelt/smelt-cmd/examples/draw.rs");
 
+    /// `render`'s spill buffer.
+    pub(crate) const SPILL: (u64, u64) = (VA_SPILL, 0x24_0000);
+
     /// rawtri's GPU-only buffers for `d` (pvrpresent starts from these).
     pub(crate) fn hidden_of(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
         hidden(d)
@@ -820,6 +823,13 @@ impl Drop for HostRegion {
 }
 
 /// Why a list was not run, or how its run ended. Every refusal is decided before the first bridge call.
+/// The addresses `render` keeps for itself: the GPU-only buffers and the spill buffer, without the colour target and the window of the
+/// texture-state heap (its pages come from the job).
+pub(crate) fn reserved(d: &Desc) -> Vec<(u64, u64)> {
+    let ts = (0xf0_0001_0000, 0xf0_4001_0000);
+    let own = draw::hidden_of(d).into_iter().map(|h| (h.0, h.1)).filter(|h| h.0 != d.layout.image && !(ts.0..ts.1).contains(&h.0));
+    own.chain([(draw::SPILL.0, draw::SPILL.1)]).collect()
+}
 pub(crate) fn tri_hidden(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
     draw::hidden_of(d)
 }
@@ -1024,6 +1034,21 @@ impl PvrExecutor {
         }
         // SAFETY: the region holds `len` bytes (HostRegion::new contract); no job runs while the state is locked.
         unsafe { std::ptr::write_bytes(self.region.ptr, byte, self.region.len) };
+        Ok(())
+    }
+    /// Writes `rows` (`row` bytes each) into the target's first rows, which are `stride` bytes apart, before a submit.
+    pub fn write_target(&self, rows: &[u8], row: usize, stride: usize) -> Result<(), ExecError> {
+        let st = self.state.lock();
+        if st.hung {
+            return Err(ExecError::Hung);
+        }
+        if row == 0 || row > stride || rows.len() % row != 0 || rows.len() / row * stride > self.region.len {
+            return Err(ExecError::Region(format!("{} bytes in rows of {row} (apart: {stride})", rows.len())));
+        }
+        for (y, r) in rows.chunks_exact(row).enumerate() {
+            // SAFETY: the region holds `len` bytes (HostRegion::new contract), checked above; no job runs while the state is locked.
+            unsafe { std::ptr::copy_nonoverlapping(r.as_ptr(), self.region.ptr.add(y * stride), row) };
+        }
         Ok(())
     }
     pub fn target_bytes(&self, n: usize) -> Result<Vec<u8>, ExecError> {

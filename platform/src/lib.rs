@@ -27,6 +27,8 @@ pub mod pvrpresent;
 pub mod guestmem;
 pub mod guest_tex;
 pub mod pushbind;
+#[cfg(feature = "hybrid")]
+pub mod uipass;
 pub mod iosgpu;
 pub mod manydraws;
 pub mod vcown;
