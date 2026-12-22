@@ -942,7 +942,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                         // `image` below holds its rows to its memory.
                         Some(o) if o.va == va => {}
                         Some(o) => return Err(no(at(&format!("texture {slot}'s texels are at {va:#x}, the picture at {:#x}", o.va)))),
-                        None => follow(va, row * h as u64 * bpp, &|| at(&format!("texture {slot}'s texels")))?,
+                        None => follow(va, row * h as u64 * bpp as u64, &|| at(&format!("texture {slot}'s texels")))?,
                     }
                     if va % 0x1000 != 0 || image(t, va, o).as_ref() != Ok(&e) {
                         return Err(no(at(&format!("texture {slot}'s entry {e:08x?} is not its own"))));
