@@ -40,6 +40,10 @@ def category(stage, r):
         (r'Int\(16\)|Int\(8\)', '16/8-bit integers'),
         (r'Depth|PointSize', 'depth / point-size output'),
         (r'PointCoord', 'point coordinate input'),
+        (r'premultiplied over of a computed colour', 'blended program of a computed colour (saturate rule not confirmed)'),
+        (r'colour state', 'colour state (format, blending, write mask) not captured'),
+        (r'I8, lanes.*src_kind', 'conversion from u8'),
+        (r'Convert \{', 'conversion'),
         (r'saturate', 'unsupported intrinsic call'),
         (r'air (decode|specialize)', 'AIR decode/specialise failed'),
         (r'a loop', 'control flow: loop'),
@@ -111,14 +115,6 @@ def vertex_formats(run_dir):
                     if isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict):
                         c = item[1]
                         cols.append('c%s:%s%s' % (item[0], mc.fmt_name(c.get('pixelFormat')), '+blend' if c.get('blendingEnabled') else ''))
-                pmi = []
-                for item in d.get('colors') or []:
-                    if isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict):
-                        c = item[1]
-                        if c.get('blendingEnabled') and all(c.get(k, dflt) == v for k, v, dflt in PREMUL):
-                            pmi.append(int(item[0]))
-                key = (fn.get(mc.obj(d.get('vertex'))), fn.get(mc.obj(d.get('fragment'))), ' '.join(cols))
-                if pmi: PM_COLS[key] = set(pmi)
                 vd = d.get('vertexDescriptor'); at = (vd or {}).get('attributes') if isinstance(vd, dict) else None
                 fm = ','.join('%d=%d' % (x['attributeIndex'], x['format']) for x in at or [] if isinstance(x, dict) and x.get('format'))
                 out[(fn.get(mc.obj(d.get('vertex'))), fn.get(mc.obj(d.get('fragment'))), ' '.join(cols))] = fm
@@ -171,10 +167,48 @@ def pass_uses(run_dir):
     return out
 
 
-# premultiplied over: (sourceRgb, destRgb, sourceAlpha, destAlpha) = (one, oneMinusSourceAlpha) x2, add, all channels
-PREMUL = [('sourceRgbBlendFactor', 1, 1), ('destinationRgbBlendFactor', 5, 0), ('sourceAlphaBlendFactor', 1, 1),
-          ('destinationAlphaBlendFactor', 5, 0), ('rgbBlendOperation', 0, 0), ('alphaBlendOperation', 0, 0), ('writeMask', 15, 15)]
-PM_COLS = {}  # pso key -> colour indices with premultiplied-over blending (filled by vertex_formats)
+BLEND = [('sourceRgbBlendFactor', 1), ('destinationRgbBlendFactor', 0), ('sourceAlphaBlendFactor', 1), ('destinationAlphaBlendFactor', 0),
+         ('rgbBlendOperation', 0), ('alphaBlendOperation', 0)]     # Metal's defaults
+PREMUL = '1,5,1,5,0,0'                                            # one, oneMinusSourceAlpha, add, for colour and alpha
+
+
+def colour_states(run_dir, since):
+    """-> {pso key of SN.walk: Counter {((index, format, write mask, 'off' or the six blend numbers), ...): binds}}. The walk's key
+    says only that a target blends: pipelines with other factors or masks share it."""
+    import m0_census as mc
+    out = collections.defaultdict(collections.Counter)
+    for stem, files in mc.segments_of(os.path.join(run_dir, 'm0')).items():
+        names, n, frames, lib, fn, pso = {}, 0, 0, {}, {}, {}
+        for kind, p in mc.records(files):
+            if kind == 1:
+                n += 1; names[n] = bytes(p).decode('utf-8', 'replace'); continue
+            if kind != 3: continue
+            r = mc.Reader(p); sel = names.get(r.varint(), '?')
+            if sel == 'm2v.write': continue
+            recv, res = r.varint(), r.varint(); args = [r.value(names) for _ in range(r.varint())]
+            if sel == 'm2v.present': frames += 1
+            elif sel == 'newLibraryWithData:error:' and args and isinstance(args[0], tuple): lib[res] = args[0][1]
+            elif sel.startswith('newLibraryWithSource'): lib[res] = 'source'
+            elif sel.startswith('newFunctionWithName') and args and res:
+                consts = []
+                if len(args) > 1 and isinstance(args[1], list):
+                    for c in args[1]:
+                        if not isinstance(c, dict): continue
+                        dt = c.get('dataType'); v = c.get('value') or []; size = SN.DT_SIZE.get(dt)
+                        consts.append((c.get('index'), dt, bytes(v[:size] if size else v).hex()))
+                fn[res] = (lib.get(recv, '?'), args[0], tuple(sorted(consts, key=lambda x: (x[0] is None, x[0]))))
+            elif sel.startswith('newRenderPipelineState') and args and isinstance(args[0], dict) and res:
+                d = args[0]; cols, st = [], []
+                for item in d.get('colors') or []:
+                    if isinstance(item, list) and len(item) == 2 and isinstance(item[1], dict):
+                        c = item[1]; f = mc.fmt_name(c.get('pixelFormat')); on = c.get('blendingEnabled')
+                        cols.append('c%s:%s%s' % (item[0], f, '+blend' if on else ''))
+                        st.append((int(item[0]), f, c.get('writeMask', 15), ','.join(str(c.get(k, v)) for k, v in BLEND) if on else 'off'))
+                pso[res] = ((fn.get(mc.obj(d.get('vertex'))), fn.get(mc.obj(d.get('fragment'))), ' '.join(cols)), tuple(st))
+            elif sel == 'setRenderPipelineState:' and args and frames >= since:
+                k = pso.get(mc.obj(args[0]))
+                if k: out[k[0]][k[1]] += 1
+    return out
 
 # what the command side can draw today (smelt-cmd passes.rs / draws.rs), checked after both functions compile
 DRAW_FORMATS = {'BGRA8Unorm', 'RGBA8Unorm'}
@@ -262,7 +296,7 @@ def main():
                     'the render server (backboardd) is the queue with most binds, see --list-queues')
     ap.add_argument('--list-queues', action='store_true', help='binds per command queue (all frames), then exit')
     ap.add_argument('--pipelines', action='store_true', help='also list each pipeline with its binds and refusals (names of functions only)')
-    ap.add_argument('--raw', action='store_true'); a = ap.parse_args()
+    ap.add_argument('--raw', action='store_true'); a = ap.parse_args(); a.no_state = bool(os.environ.get('CENSUS_NOSTATE'))
     if a.list_queues:
         for q, (b, e, f0, f1) in sorted(walk_queue(a.run_dir, 0, 0, (), True).items(), key=lambda x: -x[1][0]): print('queue %s: %d binds, frames %d-%d' % (q, b, f0, f1))
         return
@@ -303,52 +337,49 @@ def main():
             for k in ks:
                 deadcols[k] = deadcols.get(k, dead - read) & (dead - read)
 
-    def one(spec, stage, fm='', live=None, dead='', pm=''):
+    def one(spec, stage, fm='', live=None, dead='', c0=''):
         if not spec or spec[0] in ('?', 'source'): return False, ['%s: no library blob (source or unknown library)' % stage], ''
-        if (spec, fm, live, dead, pm) not in cache:
+        if (spec, fm, live, dead, c0) not in cache:
             blob = os.path.join(a.run_dir, 'blobs', spec[0])
             cargs = ['%d:%d:%s' % c for c in spec[2] if c[0] is not None and c[1] is not None]
             env = dict(os.environ, CENSUS_VFMT=fm)
             if live is not None: env['CENSUS_LIVE'] = live
             if dead: env['CENSUS_DEADCOL'] = dead
-            if pm: env['CENSUS_PM'] = pm
+            if c0: env['CENSUS_C0'] = c0
             out = subprocess.run([BIN, blob, spec[1]] + cargs, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL, env=env).stdout.strip()
-            if out.startswith('ACCEPT'): cache[(spec, fm, live, dead, pm)] = (True, None, out)
+            if out.startswith('ACCEPT'): cache[(spec, fm, live, dead, c0)] = (True, None, out)
             else:
                 parts = out.split(' ', 2) + ['', '']
                 cats = sorted({category(stage, x) for x in parts[2].split(' ;; ')}, key=lambda c: parts[2].find(c))
-                cache[(spec, fm, live, dead, pm)] = (False, cats, parts[2])
-        return cache[(spec, fm, live, dead, pm)]
+                cache[(spec, fm, live, dead, c0)] = (False, cats, parts[2])
+        return cache[(spec, fm, live, dead, c0)]
 
-    pm_ok = set()
-    total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []
+    # one row per pipeline and colour state (CENSUS_NOSTATE: colour 0 taken as unblended, the count before 2026-12-22)
+    states = colour_states(a.run_dir, a.since_frame) if not a.queue else {}
+    split = [((v, f, cols), n, None) for (v, f, cols), n in uses.items()] if a.queue else [(k, n, st) for k, c in states.items() for st, n in c.items()]
+    if not a.queue and sum(n for _, n, _ in split) != sum(uses.values()): raise SystemExit('colour states: binds differ from the walk')
+    total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []; by_state = collections.Counter()
     compiled = 0
-    for (v, f, cols), n in uses.items():
-        cols0 = cols
+    for (v, f, cols), n, st in split:
         dc = sorted(deadcols.get((v, f, cols), set()))
-        rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), ''), frag_keys(f)), one(f, 'fragment', dead=','.join(map(str, dc)))
+        s0 = next((x for x in st or () if x[0] == 0), None)
+        c0 = '%s;%d;%s' % s0[1:] if s0 and s0[1] in DRAW_FORMATS and not a.no_state else ''
+        if s0 and s0[2] == 0: c0 = ''                            # colour 0 not written: the fragment's own outputs decide
+        rv, rf = one(v, 'vertex', vfmt.get((v, f, cols), ''), frag_keys(f)), one(f, 'fragment', dead=','.join(map(str, dc)), c0=c0)
         cols = ' '.join(c for c in cols.split() if int(c[1:c.index(':')]) not in dc)
-        # premultiplied over on a single live 8-bit colour 0: the fragment must also take the blended write
-        pmc = PM_COLS.get((v, f, cols0), set())
-        live_cols = cols.split()
-        if pmc and live_cols and len(live_cols) == 1 and live_cols[0].startswith('c0:') and 0 in pmc:
-            fmt = live_cols[0].split(':')[1].replace('+blend', '')
-            if fmt in DRAW_FORMATS:
-                rf2 = one(f, 'fragment', dead=','.join(map(str, dc)), pm=fmt)
-                if rf[0] and rf2[0]: pm_ok.add((v, f, cols0))
-                elif rf[0]: rf = rf2
+        pm = {x[0] for x in st or () if x[3] == PREMUL and x[2] == 15}
         reasons = [c for x in (rv, rf) if not x[0] for c in x[1]]
         if not reasons: compiled += n
         # draw refusals always (formats and blending do not depend on compiling; the vertex output count only
         # when the vertex function was accepted)
-        reasons = reasons + [d for d in draw_refusals(cols, rv[2] if rv[0] else '', PM_COLS.get((v, f, cols0), ())) if d not in reasons
-                             and not (d.startswith('draw: premultiplied over') and (v, f, cols0) in pm_ok)]
+        reasons = reasons + [d for d in draw_refusals(cols, rv[2] if rv[0] else '', pm) if d not in reasons]
         per.append((n, reasons))
-        if not reasons: acc += n
+        if not reasons:
+            acc += n; by_state['no colour 0' if not s0 else 'colour 0 %s, write mask %d, blending %s' % (s0[1], s0[2], {'off': 'off', PREMUL: 'premultiplied over'}.get(s0[3], s0[3]))] += n
         else: first[reasons[0]] += n
         for r in set(reasons): allr[r] += n
     if a.pipelines:
-        for (n, r), (v, f, cols) in sorted(zip(per, uses), key=lambda x: -x[0][0]):
+        for (n, r), ((v, f, cols), _, st) in sorted(zip(per, split), key=lambda x: -x[0][0]):
             print('PIPE %d | %s + %s | %s | %s' % (n, v[1] if v else '?', f[1] if f else '?', cols, '; '.join(r) or 'drawable'))
     if a.raw:
         for (spec, _, _, _, _), (ok, cat, raw) in cache.items(): print(spec[1], 'ACCEPT' if ok else ' + '.join(cat) + ' | ' + raw)
@@ -357,6 +388,8 @@ def main():
     w('binds counted: %d over %d specialised pipeline states (%d binds with an unresolved pipeline not counted)' % (total, len(uses), sum(unresolved.values())))
     w('compiles (both functions): %d binds = %.1f %%' % (compiled, 100.0 * compiled / total))
     w('drawable today (compiles, and target formats, blending and vertex output count measured): %d binds = %.1f %%, %d of %d pipeline states\n' % (acc, 100.0 * acc / total, sum(1 for n, r in per if not r), len(per)))
+    for k, n in by_state.most_common(): w('- %s: %d binds = %.1f %%' % (k, n, 100.0 * n / total))
+    w('')
     w('| refusal category | binds (first refusal) | % | binds (any refusal) | % |'); w('|---|---|---|---|---|')
     for k, n in allr.most_common():
         w('| %s | %d | %.1f | %d | %.1f |' % (k, first[k], 100.0 * first[k] / total, n, 100.0 * n / total))

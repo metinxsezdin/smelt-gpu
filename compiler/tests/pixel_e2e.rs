@@ -284,10 +284,14 @@ fn half_uniform_and_moved_alpha_use_the_block() {
     assert_eq!(words(&dump, 0xe0_0000_0000 + ((pc as u64) << 2), p.words.len()), p.words, "b27 per-pixel program");
 }
 
-/// The learn3 captures (compile only, 2026-12-22), read from the scratchpad at run time.
+/// The learn captures (compile only, 2026-12-22), read from the scratchpad at run time.
 fn learn3(name: &str) -> Option<Dump> {
+    capture(&format!("learn3/out/{name}"))
+}
+
+fn capture(name: &str) -> Option<Dump> {
     let sp = std::env::var("PVRSP").unwrap_or("/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17".into());
-    let p = Path::new(&sp).join(format!("learn3/out/{name}.va.ta3d"));
+    let p = Path::new(&sp).join(format!("{name}.va.ta3d"));
     if !p.exists() {
         eprintln!("SKIPPED {name}: capture not here");
         return None;
@@ -375,6 +379,131 @@ fn sample_program_follows_the_interpolation() {
         let Some(d) = learn3(name) else { return };
         assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name}");
         assert_eq!(pixel_words(&d, 1).0[0], np.words[0], "{name}");
+    }
+}
+
+const PREMUL: smelt_shaderc::isel::ColourState = smelt_shaderc::isel::ColourState {
+    format: "BGRA8Unorm",
+    blend: Some(smelt_shaderc::isel::Blend::PREMUL_OVER),
+    write_mask: 0xf,
+};
+const OPAQUE: smelt_shaderc::isel::ColourState = smelt_shaderc::isel::ColourState { blend: None, ..PREMUL };
+
+/// The multiply form with slot A = `a` per channel, everything else ours
+fn with_a(w: &[u32], a: [u32; 4]) -> Vec<u32> {
+    let mut w = w.to_vec();
+    for (i, a) in [1usize, 2, 5, 7].into_iter().zip(a) {
+        for (j, b) in varying::A_BITS.iter().enumerate() {
+            w[i] = w[i] & !(1 << b) | (a >> j & 1) << b;
+        }
+    }
+    w
+}
+
+/// learn4, colour x four factors: the nine unblended whole programs that were predicted before the run. Ours reads the
+/// factors from sh0-3, which is the vendor's place for a half4; for a float vec4 it is sh3-6.
+#[test]
+fn colour_times_block_matches_learn4() {
+    for (name, persp, a) in [
+        ("cb_h8", false, [0, 1, 2, 3]),
+        ("cb_h24", false, [0, 1, 2, 3]),
+        ("cb_h40", false, [0, 1, 2, 3]),
+        ("cb_hsm", true, [0, 1, 2, 3]),
+        ("cb_v0", false, [3, 4, 5, 6]),
+        ("cb_v64", false, [3, 4, 5, 6]),
+        ("cb_v112", false, [3, 4, 5, 6]),
+        ("cb_vsm", true, [3, 4, 5, 6]),
+        ("cb_vsw", false, [6, 5, 4, 3]),
+    ] {
+        let p = varying::select_pixel_for(&rgb_times_half(persp, [0, 1, 2, 3], 148), &OPAQUE).unwrap();
+        if a[0] == 0 {
+            assert_eq!(with_a(&p.words, a), p.words);
+        }
+        let Some(d) = capture(&format!("learn4/out/f_{name}")) else { return };
+        assert_eq!(pixel_words(&d, p.words.len()), (with_a(&p.words, a), p.doutu_hi), "{name}");
+        let iter = varying::douti_block(&p.state.issues).unwrap();
+        assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name}");
+    }
+}
+
+/// `o = texture(clamp(uv, lo, hi), bias)`, bounds at bytes 192-207 of buffer 1 (the iOS shape)
+fn clamped_sample(persp: bool, swap: bool, comps: u8) -> Func {
+    use smelt_shaderc::ir::{BinOp, Input, Op, Output, Scalar, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "clamped_sample".into(), stage: Stage::Fragment, insts: vec![] };
+    let load = |f: &mut Func, binding: u32, byte: u32| {
+        let offset = f.push(i32_, Op::Const(vec![Some(byte)]));
+        f.push(f32_, Op::LoadBuf { binding, offset })
+    };
+    let mut coord = [0; 2];
+    for k in 0..2u8 {
+        let v = f.push(f32_, Op::Input { input: Input::Varying { key: "uv".into(), flat: false, persp }, comp: k });
+        let (lo, hi) = (load(&mut f, 1, 192 + 4 * k as u32), load(&mut f, 1, 200 + 4 * k as u32));
+        let m = f.push(f32_, Op::Bin(BinOp::FMax, v, lo));
+        coord[k as usize ^ swap as usize] = f.push(f32_, Op::Bin(BinOp::FMin, m, hi));
+    }
+    let bias = load(&mut f, 2, 0);
+    let s: Vec<_> = (0..4)
+        .map(|c| f.push(f32_, Op::Sample { texture: 0, sampler: 0, coord, lod: None, bias: Some(bias), offset: None, comp: c % comps }))
+        .collect();
+    for (comp, &val) in s.iter().enumerate() {
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: comp as u8, val });
+    }
+    f
+}
+
+/// A clamped coordinate with the sample straight to the output: whole captured programs, with their registers, temps
+/// word and iterator block. Other uses of the sample, other bounds and blending are refused.
+#[test]
+fn clamped_sample_matches_learn4() {
+    use smelt_shaderc::isel::{BlockWord, CLAMP_BLOCK_REG};
+    let p = varying::select_pixel_for(&clamped_sample(false, false, 4), &OPAQUE).unwrap();
+    let u = |binding, byte| BlockWord::F32 { binding, byte };
+    assert_eq!(p.block, [u(1, 192), u(1, 196), u(1, 200), u(1, 204), u(2, 0)]);
+    assert_eq!(p.block_reg, CLAMP_BLOCK_REG);
+    let sm = varying::select_pixel_for(&clamped_sample(true, false, 4), &OPAQUE).unwrap();
+    assert!(varying::select_pixel(&clamped_sample(false, true, 4)).is_err(), "bounds of the other axis");
+    assert!(varying::select_pixel(&clamped_sample(false, false, 2)).is_err(), "another use of the sample");
+    assert!(varying::select_pixel_for(&clamped_sample(false, false, 4), &PREMUL).is_err());
+    for (name, p) in [("cl_id", &p), ("cl_16", &p), ("cl_id_sm", &sm)] {
+        let Some(d) = capture(&format!("learn4/out/f_{name}")) else { return };
+        assert_eq!(pixel_words(&d, p.words.len()), (p.words.clone(), p.doutu_hi), "{name}");
+        let iter = varying::douti_block(&p.state.issues).unwrap();
+        assert_eq!(words(&d, 0xda_0001_dc80, iter.len()), iter, "{name}");
+    }
+}
+
+/// A program is only given out for the colour state it is proven for. The vendor's blended programs of learn4 are not the
+/// ones our unblended words would make with another write word, which is what was emitted before.
+#[test]
+fn colour_state_decides() {
+    use smelt_shaderc::isel::{Blend, ColourState};
+    let mv = compile("p_mov_np").unwrap();
+    let colour = rgb_times_half(false, [0, 1, 2, 3], 148);
+    let sample = sample_times_half(false);
+    let refusal = |f: &Func, c: &ColourState| varying::select_pixel_for(f, c).unwrap_err().to_string();
+    // the one blended program: the moved varying, whole, predicted before its run
+    let w = varying::select_pixel_for(&mv, &PREMUL).unwrap();
+    for name in ["learn4/out/f_bl_col"] {
+        let Some(d) = capture(name) else { return };
+        assert_eq!(pixel_words(&d, w.words.len()), (w.words.clone(), w.doutu_hi), "{name}");
+    }
+    // computed colours: refused, and rightly so (length or words differ from the write-word-only version)
+    for (f, name) in [(&colour, "learn4/out/f_cb_vbl"), (&sample, "learn4/out/f_bl0raf")] {
+        assert!(refusal(f, &PREMUL).contains("computed colour"));
+        let off = varying::select_pixel_for(f, &OPAQUE).unwrap().words;
+        let Some(d) = capture(name) else { return };
+        let end = |w: &[u32]| w.iter().position(|x| *x == 0x8000_031c).unwrap();
+        assert_ne!(end(&pixel_words(&d, 40).0), end(&off), "{name}");
+    }
+    // everything else about the target
+    let other = Blend { dst_rgb: 3, ..Blend::PREMUL_OVER };
+    for f in [&mv, &colour, &sample] {
+        assert!(refusal(f, &ColourState { blend: Some(other), ..OPAQUE }).contains("only premultiplied over"));
+        assert!(refusal(f, &ColourState { write_mask: 7, ..OPAQUE }).contains("write mask"));
+        assert!(refusal(f, &ColourState { write_mask: 7, ..PREMUL }).contains("write mask"));
+        assert!(refusal(f, &ColourState { format: "RGBA16Float", ..OPAQUE }).contains("RGBA16Float"));
+        assert_eq!(varying::select_pixel_for(f, &OPAQUE).unwrap(), varying::select_pixel(f).unwrap());
     }
 }
 
@@ -917,9 +1046,9 @@ fn premultiplied_over_move_form() {
     let d: Vec<usize> = (0..w.len()).filter(|&i| w[i] != p.words[i]).collect();
     assert_eq!(d, vec![w.len() - 2]);
     assert_eq!(w[w.len() - 2], 0xf4b2_286a);
-    // ALU colour: f4b22c6a [capbl2 pc1, pc3]
-    let a = [0x1234_5678, 0x8012_6c6a, 0];
-    assert_eq!(premul_over(&a, "BGRA8Unorm").unwrap()[1], 0xf4b2_2c6a);
+    // a computed colour is refused: the blended program is another one (learn4)
+    let a = varying::select_pixel(&compile("p_mul_np_x").unwrap()).unwrap();
+    assert!(premul_over(&a.words, "BGRA8Unorm").unwrap_err().to_string().contains("computed colour"));
     assert!(premul_over(&p.words, "RGBA16Float").is_err());
     assert_eq!(write_word_allowed(0x8012_686a).unwrap(), 0x8012_6c6a);
     assert_eq!(write_word_allowed(0xf4b2_34aa).unwrap(), 0xf4b2_34aa);

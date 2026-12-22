@@ -375,6 +375,15 @@ enum Chan {
 /// Refusal of a program with texture samples until their registers are decoded.
 pub const SAMPLE_REFUSAL: &str = "texture sample (Op::Sample): the sample destination and result registers are not decoded yet (SAMPLE-NOTES 6); selection refuses it";
 
+/// The per-pixel program for a colour target 0 in state `c` (format, blending, write mask). Use this one for a pipeline.
+pub fn select_pixel_for(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Error> {
+    let mut p = select_pixel(f)?;
+    p.words = crate::isel::for_colour_state(&p.words, c)?;
+    Ok(p)
+}
+
+/// The program for an 8-bit colour target with **blending off** and all channels written. It is wrong for any other state:
+/// [`select_pixel_for`] takes the state and refuses what is not proven.
 pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
     let unsup = |s: &str| Error::Unsupported(s.to_string());
     if f.stage != Stage::Fragment || !f.is_scalar() {
@@ -397,7 +406,7 @@ pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
                     state: describe(f)?,
                     uniform: None,
                     block: p.block,
-                    block_reg: crate::isel::FIN_BLOCK_REG,
+                    block_reg: p.block_reg,
                 })
             }
             None => Err(unsup(SAMPLE_REFUSAL)),
