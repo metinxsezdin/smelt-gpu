@@ -156,6 +156,13 @@ pub fn late_dmabufs(textures: &[(u64, Arc<HostRegion>)], changes: &[(u64, Vec<u3
     if !offload::late_dmabufs() || !textures.iter().any(|t| t.1.late().is_some()) {
         return Ok(None);
     }
+    in_dmabufs(textures, changes)
+}
+
+/// [`late_dmabufs`] without its switch.
+#[cfg(feature = "hybrid")]
+pub(crate) fn in_dmabufs(textures: &[(u64, Arc<HostRegion>)], changes: &[(u64, Vec<u32>)]) -> Result<Option<FrameJob>, String> {
+    use reims_vgpu_vulkan::offload;
     let (mut to, mut changes) = (Vec::with_capacity(textures.len()), changes.to_vec());
     for (va, region) in textures {
         let Some(fill) = region.late() else {
