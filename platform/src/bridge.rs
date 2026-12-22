@@ -116,7 +116,7 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
                 Cmd::DrawIndexed { primitive: *p, count: *count, index_type: *index_type, buffer: buffer(*b), offset: *offset }
             }
             RecCmd::FragmentTexture { texture, index } => Cmd::SetFragmentTexture { texture: texture.map(ObjId), index: *index },
-            RecCmd::FragmentSampler { filters, index } => Cmd::SetFragmentSampler { filters: *filters, index: *index },
+            RecCmd::FragmentSampler { filters, index, .. } => Cmd::SetFragmentSampler { filters: *filters, index: *index },
             RecCmd::Viewport(v) => Cmd::SetViewport(v.map(f64::from_bits)),
             RecCmd::Scissor(r) => Cmd::SetScissor(*r),
             RecCmd::CullMode(m) if *m <= 2 => Cmd::SetCullMode(*m),
