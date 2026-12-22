@@ -6,7 +6,8 @@
 //          shader and records one dispatch, the GPU-shared memory of the process is dumped to o/NAME.bin (dumpsmall.c
 //          format, trailing zero pages of a mapping left out), and the process ends. No vkQueueSubmit call is made.
 // g lines: the existing captri build with vadump_gfx.so (as runcap.py mode va): this one submits a vendor draw.
-// A child that hangs (alarm) stops the list with exit 124; a graphics child killed by a signal does too.
+// A child that hangs (alarm) or loses the device (FAIL ... -4) stops the list with exit 124; so does a graphics child
+// killed by a signal. Every FAIL line of a child is repeated in the job output for runcap.py.
 #define _GNU_SOURCE
 #include <vulkan/vulkan.h>
 #include <fcntl.h>
@@ -57,6 +58,14 @@ static int child(char **t, int n) { // in the forked process
   t[1] = "./captri_gfx"; t[n] = 0; alarm(20); execv(t[1], t + 1); return 6;
 }
 
+// captri prints "FAIL call code" and exits 1 on a Vulkan error: echo it, so that runcap.py sees it. -> 0 none, 1 other, 2 device lost
+static int failed(const char *name) {
+  char p[300], l[600]; snprintf(p, sizeof p, "o/%s.out", name); FILE *f = fopen(p, "r"); int r = f ? 0 : 1;
+  while (f && fgets(l, sizeof l, f)) if (strstr(l, "FAIL")) { l[strcspn(l, "\n")] = 0; printf("%s: %s\n", name, l); if (r < 1) r = 1; if (strstr(l, " -4")) r = 2; }
+  if (f) fclose(f);
+  return r;
+}
+
 int main(int c, char **a) {
   const char *list = 0; for (int i = 1; i < c; i++) if (!strncmp(a[i], "list=", 5)) list = a[i] + 5;
   FILE *f = list ? fopen(list, "r") : 0; if (!f) { printf("FAIL no list\n"); return 2; }
@@ -71,6 +80,7 @@ int main(int c, char **a) {
     if (gfx) { char va[300]; snprintf(va, sizeof va, "o/%s.va", name); unlink(va); } // only .va.ta3d is read
     int sig = WIFSIGNALED(st) ? WTERMSIG(st) : 0, ex = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
     if (sig == SIGALRM || (sig && gfx)) { printf("RESULT STOP %s signal %d\n", name, sig); return 124; }
-    if (sig || (gfx ? ex > 1 : ex)) { bad++; printf("NOTE %s exit %d signal %d\n", name, ex, sig); } else ok++; }
+    int fl = failed(name); if (fl == 2) { printf("RESULT STOP %s device lost\n", name); return 124; }
+    if (sig || ex || fl) { bad++; printf("NOTE %s exit %d signal %d\n", name, ex, sig); } else ok++; }
   printf("RESULT LIST %s ok=%d bad=%d\n", list, ok, bad); return bad ? 1 : 0;
 }

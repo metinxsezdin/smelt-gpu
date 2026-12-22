@@ -107,7 +107,7 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 ## Learn loop (2026-12-22, offline; batch learn1 written, NOT run)
 
 `pvr/tools/learn/learn.py next | take DIR | report [-v] | selftest | defaults`. The phone's vendor compiler is the teacher: `next` writes a
-batch from what the solver cannot decide yet, the coordinator runs it with runcap.py, `take` scores the frozen predictions and adds the
+batch from what the solver cannot decide yet (never a shader already captured; it names families that need a new template), the coordinator runs it with runcap.py, `take` scores the words frozen in `pred.txt` and adds the
 captures. State, packages, dumps and predictions stay in `$PVRSP` (`learn/state.json`, `learnN/`).
 Files: `norm.py` (one 96-bit form per group), `fit.py` (strict solver, held-out), `records.py` (labels), `gen.py` (generator, row choice),
 `learncap.c` (phone side). Reused: alu_gen.py (shell, opcode check), flt_lib/alu_lib (finder, store map), valu.py/intr.py (graphics dumps),
@@ -115,7 +115,8 @@ solver/core.py (value transforms), runcap.py.
 
 **How a capture works.** `comp.c` creates the pipeline, records one dispatch, calls `pvr_dump()` and only then `vkQueueSubmit`. So the old
 batches did submit one vendor dispatch per shader, but the dump never needed it. `learncap.c` includes comp.c and ends the process at
-that point: compile only, `vkQueueSubmit` is not even in the binary's symbols. Fragment shaders still go through captri (a small vendor draw).
+that point: compile only, `vkQueueSubmit` is not even in the binary's symbols. Fragment shaders still go through captri (a small vendor draw);
+a `FAIL ... -4` (device lost), a hang or a signal in one of them ends the job with exit 124, so runcap.py stops. Host-tested with a stub.
 
 **Findings on the captures on disk**
 - **The group length is not a field** [2145 distinct float/integer groups in compute, vertex and fragment dumps, 0 exceptions]: a trailing word
@@ -148,6 +149,13 @@ counted. Rule for tables: at least 3 values with 2 captures each; values seen on
 **learn1**: 236 compute shaders (compile only) + 40 fragment draws. Covers f32 with sat/abs/rounding/registers 8-23, chains, dot, real f16 arithmetic and
 conversions, compare/select, u8/u16/u32 <-> float, sqrt/rsqrt/reciprocal/divide, integer logic, 24 constants in 2 slots, real jumps, 16-bit loads; fragment:
 half/ushort uniforms per slot, fwidth/dFdx/dFdy, sqrt/rsqrt/reciprocal with four live lanes. Not covered: texture sampling, vertex programs.
-**Share of iOS binds** (census 2026-12-22: drawable 24,625 = 18.2 %). If the targets are decoded AND wired in, upper bounds because selection
-refusals behind these are not visible: conversions +9.0 %, 16-bit memory +12.7 %, both +21.6 %, with fwidth/dot/sqrt/rsqrt +29.8 %. Texture
-sampling, not a target here, would add most of what is left (+49.0 % in all).
+**Share of iOS binds** (census 2026-12-22: drawable 24,625 = 18.2 %). Extra binds if the targets are decoded AND wired into the compiler. Upper
+bounds: refusals hidden behind these are not visible, and compute fields must also hold in fragment code (not scored yet).
+| solved | + % of binds |
+|---|---|
+| conversions (u8/u32 -> f32, f32 -> uint) | 9.0 |
+| half uniforms | 7.4 |
+| both | 16.4 |
+| + fwidth, dot, sqrt, rsqrt | 24.5 |
+| + 8/16-bit integer loads (learn1 has 16-bit loads only; the census does not say how many need 8-bit) | 29.8 |
+Texture sampling is not in learn1: alone it is +19.1 %, the largest single blocker.

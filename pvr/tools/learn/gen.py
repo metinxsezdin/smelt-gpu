@@ -167,28 +167,35 @@ def make(t, n, m, q, held, why, tag=''):
     d = t['build'](m, q); f = t.get('fam') or t['name']
     nm = '%s_%s' % (t['name'], '_'.join(map(str, [m] + q))) + tag
     v = dict(D=m); v.update(zip('ABC', q[:3])); v.update({'s%d' % i: x for i, x in enumerate(q[3:])})
-    return dict(name=nm.replace('.', 'p'), kind='c', fam=f, n=n, m=m, srcs=q, out={m: d['expr']}, labels=d['labels'], need=d['need'], f16=d.get('f16', 0),
+    return dict(name=nm.replace('.', 'p'), kind='c', tmpl=t['name'], fam=f, n=n, m=m, srcs=q, out={m: d['expr']}, labels=d['labels'], need=d['need'], f16=d.get('f16', 0),
                 vars=v, attrs=d.get('attrs', {}), held=held, why=why, target=t['target'])
 
 
-def choose(undecided, solved, weights, seed=7):
+def choose(undecided, solved, weights, done=(), seed=7):
     """-> list of shader specs. undecided(spec) -> list of what the current model cannot say about the op groups of a
     labelled spec ([] = fully predicted); solved: positional families with nothing open; weights: register weights
-    {(slot, bit)} already seen set. A template with nothing open gets no training rows, only one held-out check."""
-    rnd = random.Random(seed); S, used = [], set()
+    {(slot, bit)} already seen set; done: specs already captured, never written again (their rows count for the
+    separation of a new operation's operands). A template with nothing open gets no training rows, only one held-out check."""
+    rnd = random.Random(seed); S, used = [], {x['name'] for x in done}; empty = set()
+    old = {}
+    for x in done:
+        if x['kind'] == 'c' and x['m'] is not None and x.get('tmpl'): old.setdefault(x['tmpl'], []).append((x['m'], x['srcs']))
     def push(x):
         if x['name'] not in used: used.add(x['name']); S.append(x)
     cnt = Counter()
     for t in TMPL.values():
         fam = t.get('fam') or t['name']; R = []; lab0 = t['build'](*next(rows(t, rnd, None))[1:])['labels']
         if fam in solved: continue
-        cap = t['rows']; open_ = None
+        cap = t['rows']; open_ = None; prev = old.get(t['name'], [])
+        known = t['new'] and lab0 and not undecided(make(t, *next(rows(t, rnd, None)), False, ''))
+        if known:                                                # a labelled new operation that is predicted now: one check
+            push(make(t, *next(rows(t, rnd, None)), True, 'held out')); continue
         while len(R) < cap:
             best = None
             for i in range(60):
                 n, m, q = next(rows(t, rnd, None if t['new'] or i % 3 else 16))
-                if any(m == a and q == b for _, a, b in R): continue
-                if t['new']: k = confounds([(a, b) for _, a, b in R] + [(m, q)])
+                if any(m == a and q == b for _, a, b in R) or (m, q) in prev: continue
+                if t['new']: k = confounds(prev + [(a, b) for _, a, b in R] + [(m, q)])
                 else:
                     x = make(t, n, m, q, False, ''); u = undecided(x)
                     w = {(y, s) for _, sl, _, d in x['labels'] for y, r in list(sl.items()) + [('D', d)] if isinstance(r, int) for s in range(3, r.bit_length()) if r >> s & 1}
@@ -209,8 +216,9 @@ def choose(undecided, solved, weights, seed=7):
         for x in [y for y in S if y['fam'] == a and not y['held']][:1]: push(make(TMPL[b], x['n'], x['m'], x['srcs'], False, 'pair'))
     for x in wide_rows(rnd) + const_shells() + branches() + loads16():
         if x['labels'] and not x.get('multi') and not undecided(x) or x['fam'] in solved: continue
+        if x['name'] in used: empty.add(x['fam'])
         push(x)
-    return controls() + S
+    return controls() + S, sorted(empty - {x['fam'] for x in S})
 
 
 def wide_rows(rnd):

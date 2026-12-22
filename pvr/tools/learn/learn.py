@@ -3,7 +3,7 @@
 
   learn.py next [DIR]     write the next batch package from what the solver cannot decide yet (default $PVRSP/learnN)
   learn.py take DIR       read a finished batch (DIR/out): controls first, then the score of the predictions the model
-                          made without it, then add it to the known captures
+                          froze in pred.txt before the run, then add it to the known captures
   learn.py report [-v]    per pool and field: decoded / partial / unknown, values, captures, contradictions, held-out scores
   learn.py selftest       normal form round trip on every labelled group; shuffled labels must decode nothing
   learn.py defaults       count groups that contradict the "trailing default word is dropped" rule in every dump on disk
@@ -77,6 +77,7 @@ def pos_score(fam):
 
 # ------------------------------------------------------------------ next
 def seen_weights(M): return {x for x in M.sl}
+def ctxbits(M): return {p for p in fit.BITS if M.rules[p] and all(u[0] == 'ctx' for u in M.rules[p])}
 
 
 def next_(d=None):
@@ -85,20 +86,23 @@ def next_(d=None):
     n = len(st['batches']) + 1; name = 'learn%d' % n; d = os.path.abspath(d or os.path.join(P, name))
     if st['batches'] and not st['batches'][-1]['taken']: raise SystemExit('batch %s is not taken yet: run it and `take` it first' % st['batches'][-1]['name'])
     if glob.glob(d + '/out/*'): raise SystemExit(d + '/out exists: batch already run')
-    pools, pos, _ = known(); M = fit.Model(pools['float']); ctxbits = {p for p in fit.BITS if M.rules[p] and all(u[0] == 'ctx' for u in M.rules[p])}
+    pools, pos, _ = known(); MM = {k: fit.Model(pools[k], floats=k == 'float') for k in ('float', 'cvt')}; M = MM['float']
     def undecided(s):
         o = []
         for r in records.hypo(s):
-            v, und, un = M.predict(r); o += un + ['u%d' % p for p in und if p not in ctxbits]
+            m = MM[records.pool(r['cat']['op'])]; v, und, un = m.predict(r); o += un + ['u%d' % p for p in und if p not in ctxbits(m)]
         return sorted(set(o))
     solved = {f for f, x in positional(pos).items() if x['models'] and all(m and not m.table()['unknown'] and all(y['status'] == 'decoded' for y in m.table()['fields'] if y['field'][:3] == 'reg') for m in x['models'])}
-    S = gen.choose(undecided, solved, seen_weights(M)); frag, vert = gen.fragments(); frag = [x for x in frag if x['fam'] not in solved]
+    done = [x for b in st['batches'] for x in json.load(open(b['dir'] + '/spec.json')) if not x['name'].startswith('ctl_') and not x.get('old')]; had = {x['name'] for x in done}
+    S, empty = gen.choose(undecided, solved, seen_weights(M), done, seed=6 + n); frag, vert = gen.fragments(); frag = [x for x in frag if x['fam'] not in solved]
+    empty += sorted({x['fam'] for x in frag if x['name'] in had}); frag = [x for x in frag if x['name'] not in had]
+    if empty: print('still open, but every shader of the template was captured; needs a new template in gen.py:', ', '.join(empty))
     shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/push/lists')
     bad = gen.compile_all(S + frag, d + '/push', vert)
     shutil.move(d + '/push/src', d + '/src')
     if bad: print('COMPILE FAILURES:', *bad[:10], sep='\n  '); return 1
     package(d, name, S, frag)
-    predictions(d, S, M, ctxbits)
+    predictions(d, S, MM)
     json.dump(S + frag, open(d + '/spec.json', 'w'), indent=0)
     st['batches'].append(dict(name=name, dir=d, taken=False, shaders=len(S) + len(frag))); save(st)
     why = Counter((s['why'].split(':')[0] if s['why'][:4] == 'open' else s['why'].split(' ')[0]) for s in S + frag)
@@ -144,13 +148,13 @@ Predictions: pred.txt, frozen by pred.sha256 before any run.
 '''
 
 
-def predictions(d, S, M, ctxbits):
+def predictions(d, S, MM):
     """pred.txt: every labelled op group whose bits the model (or a hypothesis of fit.predict_h) already determines"""
     n = Counter(); out = ['# predictions of learn.py next, before any run. mask = scheduling bits that depend on the neighbouring load/store (scored with the captured neighbour)',
-                          '# mask bits: %s' % sorted(ctxbits)]
+                          '# mask bits: %s' % json.dumps({k: sorted(ctxbits(m)) for k, m in MM.items()})]
     for s in S:
         for r in records.hypo(s):
-            v, und, un, h = M.predict_h(r); und = [p for p in und if p not in ctxbits]
+            M = MM[records.pool(r['cat']['op'])]; v, und, un, h = M.predict_h(r); und = [p for p in und if p not in ctxbits(M)]
             k = 'refused' if und or un else 'hypothesis' if h else 'model'; n[k] += 1
             out.append('%s %s %s' % (r['name'], k, ' '.join('%08x' % (v >> 32 * i & norm.W) for i in range(3)) if k != 'refused' else ','.join(un + ['u%d' % p for p in und])))
         if not s['labels']: n['no label'] += 1
@@ -161,6 +165,23 @@ def predictions(d, S, M, ctxbits):
 
 
 # ------------------------------------------------------------------ take
+def frozen(d, R, b):
+    """the blind score: the words written in pred.txt before the run against the captured groups, scheduling bits masked"""
+    mask = {}; pred = {}; sc = defaultdict(Counter); by = {r['name']: r for r in R}
+    for x in open(d + '/pred.txt'):
+        if x.startswith('# mask bits: '): mask = json.loads(x[13:])
+        f = x.split()
+        if x[:1] != '#' and len(f) == 5 and f[1] in ('model', 'hypothesis'): pred[f[0]] = (f[1], sum(int(w, 16) << 32 * i for i, w in enumerate(f[2:])))
+    for n, (k, v) in pred.items():
+        r = by.get(n)
+        if r is None: sc[k]['not scorable (no dump, or another shape)'] += 1; continue
+        w = [p for p in fit.BITS if (v ^ r['bits']) >> p & 1 and p not in mask.get(records.pool(r['cat']['op']), ())]
+        sc[k]['wrong' if w else 'right'] += 1
+        if w: print('  BLIND WRONG %s (%s) bits %s' % (n, k, w))
+    for k, c in sorted(sc.items()): print('BLIND, frozen pred.txt, %s: %s, of %d predicted groups' % (k, dict(c), sum(c.values())))
+    b['blind'] = {k: dict(c) for k, c in sc.items()}
+
+
 def take(d):
     d = os.path.abspath(d); st = state(); b = next((x for x in st['batches'] if x['dir'] == d), None)
     if b is None: raise SystemExit('unknown batch ' + d)
@@ -179,11 +200,11 @@ def take(d):
         res = 'refused' if und or un else 'right' if norm.denorm(v, r['cls']) == r['words'] else 'wrong'
         sc[k][res] += 1
         if res == 'wrong': miss.append((r['name'], [p for p in fit.BITS if (v ^ r['bits']) >> p & 1]))
-    print('left out / positional:', dict(skip))
-    for k, c in sc.items(): print('blind %s: right %d, wrong %d, refused %d' % (k, c['right'], c['wrong'], c['refused']))
+    print('left out / positional:', dict(skip)); frozen(d, R, b)
+    for k, c in sc.items(): print('not blind, model as it is now, %s: right %d, wrong %d, refused %d' % (k, c['right'], c['wrong'], c['refused']))
     for x in miss: print('  wrong %s bits %s' % x)
     for f, x in positional(pos0 + pos).items(): print('positional %-10s %d programs, %d of the common shape (%d groups); held-out groups right/wrong/refused %s' % (f, x['programs'], x['same'], x['shape'], pos_score(x)))
-    b['taken'] = True; b['blind'] = {k: dict(c) for k, c in sc.items()}; save(st); return 0
+    b['taken'] = True; save(st); return 0
 
 
 # ------------------------------------------------------------------ report
@@ -219,6 +240,9 @@ def report(v=False):
             for r in R:
                 if r['held']: fit.score(M2, r, s, m, cl)
             print('  held-out %-26s exact %d of %d, wrong %d, refused %d' % ('original held-out/blind set', s['right'], s['right'] + s['wrong'] + s['refused'], s['wrong'], s['refused']))
+    for k, s in skip.items():
+        for x in s:
+            if 'CONTRADICTION' in x: print('\n%s: %s  (its register fields do NOT hold on every capture)' % (k, x))
     print('\n== constant operands: one code per value in every slot and stage?')
     T = defaultdict(lambda: defaultdict(list))
     for c in pools:

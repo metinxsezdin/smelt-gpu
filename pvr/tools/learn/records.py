@@ -141,6 +141,10 @@ def compute(kind='float', sets=None):
 WHOLE = ('br', 'ld16_f', 'ld16_u')
 
 
+CVT = ('u2f', 'i2f', 'f2u', 'f2i')
+def pool(op): return 'cvt' if op in CVT else 'float'
+
+
 def hypo(s):
     """records a labelled spec would give (bits 0, no context): used to ask the model what it can predict"""
     out = []
@@ -180,10 +184,11 @@ def learn(d):
                 b = norm.norm(o); dd = None if b is None else sum((b >> p & 1) << i for i, p in enumerate((4, 16, 24, 33)))
                 seq.append(byD.pop(dd, None))
         else: seq = lab
+        idx = [lab.index(x) if x else 0 for x in seq]
         reads = [{y for y in (x[1].values() if x else ()) if isinstance(y, int)} for x in seq]
         for i, (o, x) in enumerate(zip(ops, seq)):
             if x is None: skip['group without a label'] += 1; continue
-            r = rec(s['name'] + ('#%d' % i if len(ops) > 1 else ''), o, x[0], x[1], x[2], x[3], ctx(shell, len(st), i, reads, ll), 'learn')
+            r = rec(s['name'] + ('#%d' % idx[i] if len(lab) > 1 else ''), o, x[0], x[1], x[2], x[3], ctx(shell, len(st), i, reads, ll), 'learn')
             if r is None: skip['no form'] += 1; continue
             r['held'] = s['held']; R.append(r)
     return R, pos, skip
@@ -208,7 +213,7 @@ def vertex(sets=('cap8', 'cap13', 'cap8/blind', 'cap13/blind')):
             op = c[0]
             if op in ('mul', 'fma', 'nfma') and all(k != 'R' for k, _ in ops[:2]) and op != 'mul': skip['uniform product moved out'] += 1; continue
             lab = vlabel(op, ops, gs[0])
-            if lab is None: skip['no slot order fits'] += 1; continue
+            if lab is None: skip['CONTRADICTION, no slot order reads back: ' + n] += 1; continue
             sl, at = lab
             r = rec(n, gs[0], {'sub': 'add', 'nfma': 'fma'}.get(op, op), sl, at, None, {}, d)
             r['held'] = 'blind' in d; R.append(r)
