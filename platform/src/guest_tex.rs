@@ -81,7 +81,7 @@ const LATE_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
 #[cfg(feature = "hybrid")]
 pub fn fill_late(textures: &[(u64, Arc<HostRegion>)]) -> Result<(), String> {
     for (_, region) in textures {
-        let Some(LateFill { late, row, rows }) = region.late() else { continue };
+        let Some(LateFill { late, row, rows, .. }) = region.late() else { continue };
         let from = late.wait(LATE_WAIT)?;
         let need = rows.checked_sub(1).and_then(|r| r.checked_mul(from.bytes_per_row)?.checked_add(*row));
         if from.bytes_per_row < *row || need.is_none_or(|n| n > from.len) || row * rows > region.len() {
@@ -100,6 +100,101 @@ pub fn fill_late(textures: &[(u64, Arc<HostRegion>)]) -> Result<(), String> {
             }
             mark(dst, row * rows, *row);
         }
+    }
+    Ok(())
+}
+
+/// Waits for the pictures `textures` are to get, as [`fill_late`] and [`late_dmabufs`] then find them.
+#[cfg(feature = "hybrid")]
+pub fn wait_late(textures: &[(u64, Arc<HostRegion>)]) -> Result<(), String> {
+    textures.iter().filter_map(|t| t.1.late()).try_for_each(|l| l.late.wait(LATE_WAIT).map(drop))
+}
+
+/// Where the frames' own dma-bufs go: past the ring's places, [`RING_STEP`] apart, below [`PRESENT_VERTICES_VA`].
+#[cfg(feature = "hybrid")]
+const FRAMES_VA: u64 = GUEST_TEX_BASE_VA + RING_LEN as u64 * RING_STEP;
+/// The most of them at once: iDroid's pool holds 6 (`offload::LatePool`), and a new size comes beside the old one.
+#[cfg(feature = "hybrid")]
+const FRAMES_MOST: usize = 8;
+
+/// The dma-bufs' GPU addresses by number (`offload::LateDmaBuf::id`), the least recently used first.
+#[cfg(feature = "hybrid")]
+struct Frames(Vec<(u64, u64)>);
+#[cfg(feature = "hybrid")]
+static FRAMES: std::sync::Mutex<Frames> = std::sync::Mutex::new(Frames(Vec::new()));
+
+#[cfg(feature = "hybrid")]
+impl Frames {
+    /// The address of `id`: its own, a free one, or that of the one not used for longest.
+    fn place(&mut self, id: u64) -> u64 {
+        let va = match self.0.iter().position(|f| f.0 == id) {
+            Some(i) => self.0.remove(i).1,
+            None if self.0.len() < FRAMES_MOST => FRAMES_VA + self.0.len() as u64 * RING_STEP,
+            None => self.0.remove(0).1,
+        };
+        self.0.push((id, va));
+        va
+    }
+}
+
+/// A job's textures and changes, as [`late_dmabufs`] gives them.
+#[cfg(feature = "hybrid")]
+type FrameJob = (Vec<(u64, Arc<HostRegion>)>, Vec<(u64, Vec<u32>)>);
+
+/// The job's `textures` and `changes` for sampling the pictures where Vulkan copied them, with no copy of ours: each is its dma-buf
+/// (which its region keeps from being used again until it is dropped), and its image entry names that address. None: there is no
+/// dma-buf to take, or one that is refused by name (they are then off); [`fill_late`] does it. Call it after Vulkan's fence, and
+/// after [`wait_late`]. By then the submission that copied has also released the memory to the external queue family, which makes
+/// its writes available outside Vulkan; the CPU wrote nothing there that a cache of its own could hold.
+#[cfg(feature = "hybrid")]
+pub fn late_dmabufs(textures: &[(u64, Arc<HostRegion>)], changes: &[(u64, Vec<u32>)]) -> Result<Option<FrameJob>, String> {
+    use reims_vgpu_vulkan::offload;
+    if !offload::late_dmabufs() || !textures.iter().any(|t| t.1.late().is_some()) {
+        return Ok(None);
+    }
+    let (mut to, mut changes) = (Vec::with_capacity(textures.len()), changes.to_vec());
+    for (va, region) in textures {
+        let Some(fill) = region.late() else {
+            to.push((*va, region.clone()));
+            continue;
+        };
+        let from = fill.late.wait(LATE_WAIT)?;
+        let Some(d) = from.dmabuf else { return Ok(None) };
+        let len = (fill.row * fill.rows).next_multiple_of(4096);
+        let entry = frame_fits(fill, &from, &d, len).and_then(|()| {
+            let va = FRAMES.lock().unwrap_or_else(|p| p.into_inner()).place(d.id);
+            let e = smelt_cmd::texstate::guest_linear_image(va, len as u64, 0, (fill.row / 4) as u32, fill.rows as u32, fill.format, "rgba", fill.row as u32, 1)?;
+            Ok((va, e))
+        });
+        let (va, entry) = match entry {
+            Ok(e) => e,
+            Err(why) => {
+                offload::late_dmabufs_off(&why);
+                return Ok(None);
+            }
+        };
+        match changes.iter_mut().find(|c| c.0 == fill.entry) {
+            Some(c) => c.1 = entry.to_vec(),
+            None => changes.push((fill.entry, entry.to_vec())),
+        }
+        // SAFETY: this frame's own `len` bytes, mapped while `from` lives, and neither GPU works on them now.
+        unsafe { mark(from.address as *mut u8, fill.row * fill.rows, fill.row) };
+        to.push((va, Arc::new(HostRegion::of_dmabuf(d, len, from))));
+    }
+    Ok(Some((to, changes)))
+}
+
+/// Whether Smelt has the words to sample `from`'s picture in `d`, mapping `len` bytes.
+#[cfg(feature = "hybrid")]
+fn frame_fits(fill: &LateFill, from: &reims_vgpu_vulkan::offload::LateBytes, d: &reims_vgpu_vulkan::offload::LateDmaBuf, len: usize) -> Result<(), String> {
+    if from.bytes_per_row != fill.row {
+        return Err(format!("a source with rows of {} bytes for {} of picture was never captured", from.bytes_per_row, fill.row));
+    }
+    if d.offset != 0 {
+        return Err(format!("a picture {:#x} bytes into its memory", d.offset));
+    }
+    if fill.row * fill.rows > from.len || len as u64 > d.size.min(RING_STEP) {
+        return Err(format!("{} rows of {} do not lie in {} bytes of {:#x}", fill.rows, fill.row, from.len, d.size));
     }
     Ok(())
 }
@@ -163,7 +258,12 @@ pub fn bind_draw_textures(
                 crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: ts_va={ts_va:#x} not in snap");
                 continue;
             };
-            // A picture to come has rows of `tw` 4-byte pixels too (the formats taken below).
+            use smelt_cmd::texstate::{guest_linear_image, Format};
+            let f = match tf { 70 => Format::Rgba8, 80 => Format::Bgra8, _ => {
+                crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: MTLPixelFormat {tf} has no linear entry here");
+                continue;
+            } };
+            // A picture to come has rows of `tw` 4-byte pixels too (the formats taken above).
             let size = if tex0.late.is_some() { (4 * tw * th) as usize } else { bytes.len() };
             let len = size.next_multiple_of(4096);
             let map = || {
@@ -176,7 +276,7 @@ pub fn bind_draw_textures(
                 // SAFETY: `map`'s mapping is never unmapped.
                 match unsafe { ring.take(len, map) } {
                     Ok((va, region)) => {
-                        let late = tex0.late.clone().map(|late| LateFill { late, row: 4 * tw as usize, rows: th as usize });
+                        let late = tex0.late.clone().map(|late| LateFill { late, row: 4 * tw as usize, rows: th as usize, entry: ts_va, format: f });
                         (region.ptr(), va, Arc::new(region.with_late(late)))
                     }
                     Err(why) => {
@@ -219,11 +319,6 @@ pub fn bind_draw_textures(
             }
 
             // The whole entry, built for guest memory (linear rows): the scratch texture's own may be tiled.
-            use smelt_cmd::texstate::{guest_linear_image, Format};
-            let f = match tf { 70 => Format::Rgba8, 80 => Format::Bgra8, _ => {
-                crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: MTLPixelFormat {tf} has no linear entry here");
-                continue;
-            } };
             let e = match guest_linear_image(va, len as u64, 0, tw as u32, th as u32, f, "rgba", 4 * tw as u32, 1) {
                 Ok(e) => e,
                 Err(e) => { crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: {e}"); continue }
@@ -346,9 +441,11 @@ mod tests {
         assert!(take(0x2000).is_err() && take(RING_STEP as usize + 1).err().unwrap().contains("more than"));
     }
 
+    const ENTRY: u64 = 0xf0_4001_0020;
+
     fn region(len: usize, late: &Late, row: usize, rows: usize) -> Arc<HostRegion> {
         let r = unsafe { HostRegion::new(map(len).unwrap(), len, None) };
-        Arc::new(r.with_late(Some(LateFill { late: late.clone(), row, rows })))
+        Arc::new(r.with_late(Some(LateFill { late: late.clone(), row, rows, entry: ENTRY, format: smelt_cmd::texstate::Format::Bgra8 })))
     }
     fn picture(late: &Late, bytes: &Arc<Vec<u8>>, bytes_per_row: usize) {
         late.recorded(LateBytes::new(bytes.as_ptr() as usize, bytes.len(), bytes_per_row, Arc::clone(bytes) as _));
@@ -392,5 +489,74 @@ mod tests {
         late.fail("the texture's format");
         assert_eq!(fill_late(&[(1, r.clone())]), Err("the texture's format".into()));
         assert_eq!(read(&r, 32), [0xee; 32]);
+    }
+
+    #[test]
+    fn a_dma_buf_keeps_its_address_and_the_longest_unused_gives_way() {
+        let mut f = Frames(Vec::new());
+        let vas: Vec<u64> = (1..=FRAMES_MOST as u64).map(|id| f.place(id)).collect();
+        assert_eq!((vas[0], vas[1], vas[FRAMES_MOST - 1]), (0x80_0600_0000, 0x80_0680_0000, 0x80_0980_0000));
+        assert!(vas[FRAMES_MOST - 1] + RING_STEP <= PRESENT_VERTICES_VA);
+        assert_eq!(f.place(1), vas[0]);
+        // 2 is now the one not used for longest, then 3.
+        assert_eq!((f.place(50), f.place(51), f.place(1), f.place(50)), (vas[1], vas[2], vas[0], vas[1]));
+        assert_eq!(f.0.len(), FRAMES_MOST);
+    }
+
+    /// Every way through `late_dmabufs` in one test: what turns it off does so for the whole process.
+    #[test]
+    fn a_picture_in_a_dma_buf_is_sampled_where_it_is_until_one_is_refused() {
+        use reims_vgpu_vulkan::offload::{late_dmabufs as on, LateDmaBuf};
+        let (row, rows) = (4 * 780usize, 1740usize);
+        let bytes = Arc::new(vec![7u8; row * rows]);
+        let of = |pitch: usize, d: Option<LateDmaBuf>| {
+            let late = Late::default();
+            late.recorded(LateBytes::new(bytes.as_ptr() as usize, bytes.len(), pitch, Arc::clone(&bytes) as _).with_dmabuf(d));
+            late.ready();
+            late
+        };
+        let d = LateDmaBuf { id: 1 << 40, fd: 5, offset: 0, size: 0x53_0000 };
+        let ring = |late: &Late| vec![(1u64, region(0x52_e000, late, row, rows)), (2, Arc::new(unsafe { HostRegion::new(map(32).unwrap(), 32, None) }))];
+        if !on() {
+            return println!("SKIP: SMELT_LATE_DMABUF=0");
+        }
+        // Not come yet: a frame's refusal, not the dma-bufs' end. None given: the copy.
+        assert!(late_dmabufs(&ring(&Late::default()), &[]).err().unwrap().contains("not recorded"));
+        assert!(late_dmabufs(&ring(&of(row, None)), &[]).unwrap().is_none() && on());
+
+        let late = of(row, Some(d));
+        let textures = ring(&late);
+        for changes in [vec![(9, vec![1]), (ENTRY, vec![0; 8])], vec![(9, vec![1])]] {
+            let (to, changed) = late_dmabufs(&textures, &changes).unwrap().unwrap();
+            let (va, r) = &to[0];
+            assert!(*va >= FRAMES_VA && (va - FRAMES_VA) % RING_STEP == 0);
+            assert_eq!((r.dmabuf(), r.len(), r.late()), (Some(d), 0x52_e000, None));
+            assert_eq!((to[1].0, to[1].1.ptr()), (2, textures[1].1.ptr()));
+            let e = smelt_cmd::texstate::guest_linear_image(*va, 0x52_e000, 0, 780, 1740, smelt_cmd::texstate::Format::Bgra8, "rgba", 3120, 1).unwrap();
+            assert_eq!(changed, [(9, vec![1]), (ENTRY, e.to_vec())]);
+            // The ring's place is not touched.
+            assert_eq!(read(&textures[0].1, 4), [0xee; 4]);
+        }
+        // The region alone keeps the picture's memory, whoever lets go of the rest (a hang keeps the regions for good).
+        let held = late_dmabufs(&textures, &[]).unwrap().unwrap().0;
+        drop((textures, late));
+        assert_eq!(Arc::strong_count(&bytes), 2);
+        drop(held);
+        assert_eq!(Arc::strong_count(&bytes), 1);
+
+        // Named refusals of what was never captured.
+        let from = |pitch| LateBytes::new(bytes.as_ptr() as usize, bytes.len(), pitch, Arc::clone(&bytes) as _);
+        let fill = LateFill { late: Late::default(), row, rows, entry: ENTRY, format: smelt_cmd::texstate::Format::Bgra8 };
+        let why = |pitch, d: LateDmaBuf| frame_fits(&fill, &from(pitch), &d, 0x52_e000);
+        assert_eq!(why(row, d), Ok(()));
+        assert!(why(3200, d).unwrap_err().contains("rows of 3200 bytes for 3120 of picture was never captured"));
+        assert!(why(row, LateDmaBuf { offset: 64, ..d }).unwrap_err().contains("0x40 bytes into"));
+        assert!(why(row, LateDmaBuf { size: 0x52_d000, ..d }).unwrap_err().contains("do not lie in"));
+        // One of them ends it, and the copy takes that frame.
+        let textures = ring(&of(row, Some(LateDmaBuf { offset: 64, ..d })));
+        assert!(late_dmabufs(&textures, &[]).unwrap().is_none() && !on());
+        assert!(late_dmabufs(&ring(&of(row, Some(d))), &[]).unwrap().is_none());
+        fill_late(&textures).unwrap();
+        assert_eq!(read(&textures[0].1, row * rows)[row * rows - 1], 7);
     }
 }

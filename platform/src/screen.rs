@@ -96,6 +96,8 @@ static TIME: OnceLock<Duration> = OnceLock::new();
 static FIRST: OnceLock<Instant> = OnceLock::new();
 static OFF: AtomicBool = AtomicBool::new(false);
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Those of them that sampled the picture where Vulkan put it (`guest_tex::late_dmabufs`).
+static IN_PLACE: AtomicU64 = AtomicU64::new(0);
 /// Frames drawn in a row, back to 0 when one was not.
 static ROW: AtomicU64 = AtomicU64::new(0);
 /// Frames whose Vulkan draw was left out, and those of them that Smelt then did not draw (a visible fault).
@@ -333,14 +335,31 @@ pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
         return false;
     }
     let waited = began.elapsed();
-    let (mut reused, mut copied) = (0, waited);
+    let (mut reused, mut came, mut copied, mut in_place) = (0, waited, waited, false);
     let drawn = (|| -> Result<(), Step> {
-        crate::guest_tex::fill_late(&job.textures).map_err(Step::Refuse)?;
+        crate::guest_tex::wait_late(&job.textures).map_err(Step::Refuse)?;
+        came = began.elapsed();
+        let own = crate::guest_tex::late_dmabufs(&job.textures, &job.changes).map_err(Step::Refuse)?
+            .map(|(textures, changes)| Job { snap: job.snap.clone(), changes, textures, format: job.format });
+        if own.is_none() {
+            crate::guest_tex::fill_late(&job.textures).map_err(Step::Refuse)?;
+        }
         copied = began.elapsed();
         let mut kicker = KICKER.get().and_then(|k| k.lock().ok()).ok_or_else(|| Step::Fault("no kicker".into()))?;
         kicker.set_format(job.format)?;
         kicker.set_screen(b.fd, (b.width, b.height), b.stride)?;
-        let k = kicker.kick_screen(&job)?;
+        in_place = own.is_some();
+        let k = match own.as_ref().map(|own| kicker.kick_screen(own)) {
+            // Refused before anything ran: the same frame with our copy of its picture.
+            Some(Err(Step::Refuse(why))) => {
+                reims_vgpu_vulkan::offload::late_dmabufs_off(&why);
+                in_place = false;
+                crate::guest_tex::fill_late(&job.textures).map_err(Step::Refuse)?;
+                kicker.kick_screen(&job)?
+            }
+            Some(k) => k?,
+            None => kicker.kick_screen(&job)?,
+        };
         reused = kicker.reused;
         match k.fence.wait(Duration::ZERO) {
             FenceWait::Signalled => Ok(()),
@@ -351,10 +370,11 @@ pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
         Ok(()) => {
             ROW.fetch_add(1, Ordering::Relaxed);
             let n = DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
+            let own = IN_PLACE.fetch_add(in_place as u64, Ordering::Relaxed) + in_place as u64;
             TIMES.note([ready, waited - ready, copied - waited, began.elapsed() - copied]);
             if n <= 5 || n % 100 == 0 {
-                eprintln!("smelt-hybrid: screen: {n} frames drawn ({reused} from the job before); us for the job, Vulkan's fence, the copy, ours: this one {:?}, mean {:?}",
-                    [ready, waited - ready, copied - waited, began.elapsed() - copied].map(|d| d.as_micros()), TIMES.mean());
+                eprintln!("smelt-hybrid: screen: {n} frames drawn ({reused} from the job before); us for the job, Vulkan's fence, the copy, ours: this one {:?}, mean {:?}; {own} with no copy of ours, this one's picture came after {} us",
+                    [ready, waited - ready, copied - waited, began.elapsed() - copied].map(|d| d.as_micros()), TIMES.mean(), (came - waited).as_micros());
             }
             if n == 100 {
                 crate::iosgpu::QUIET.store(true, Ordering::Relaxed);

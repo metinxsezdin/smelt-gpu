@@ -40,6 +40,8 @@ pub mod present_route;
 #[cfg(feature = "hybrid")]
 pub mod surface_log;
 #[cfg(feature = "hybrid")]
+pub mod shared_log;
+#[cfg(feature = "hybrid")]
 pub mod chain_log;
 #[cfg(feature = "hybrid")]
 pub mod cpu;
