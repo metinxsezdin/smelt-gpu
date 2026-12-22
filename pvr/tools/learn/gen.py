@@ -31,7 +31,7 @@ T16 = ('lo', 'hi')
 def shell(s):
     N = s['n']; b = 'uint b=gl_LocalInvocationIndex;' + ''.join('uint r%d=v[b+%du];' % (k, 32 * k) for k in range(N))
     o = ['r%d' % k for k in range(N)]
-    if s.get('f16'): b += ''.join('f16vec2 h%d=unpackFloat2x16(r%d);' % (i, i) for i in sorted(set(s['srcs'])))
+    if s.get('f16'): b += ''.join('f16vec2 h%d=unpackFloat2x16(r%d);' % (i, i) for i in (range(N) if s.get('pre16') else sorted(set(s['srcs']))))
     for k, e in s['out'].items(): o[int(k)] = e
     b += s.get('pre', '')
     return HDR % ((X16 if s.get('f16') else '') + '#extension GL_EXT_control_flow_attributes : enable\n' * ('[[' in s.get('post', ''))) + b + ''.join('v[b+%du]=%s;' % (32 * (N + k), o[k]) for k in range(N)) + s.get('post', '') + '}\n'
@@ -240,7 +240,7 @@ def choose(undecided, solved, weights, done=(), seed=7):
             n, m, q = next(rows(t, rnd, None)); push(make(t, n, m, q, True, 'held out'))
     for a, b in (('mul_absa', 'mul'), ('mul_absb', 'mul'), ('fma_negc', 'fma')):
         for x in [y for y in list(done) + S if y['fam'] == a and not y['held']][:1]: push(make(TMPL[b], x['n'], x['m'], x['srcs'], False, 'pair'))
-    for x in wide_rows(rnd) + locked() + textures() + vertices():
+    for x in wide_rows(rnd) + locked() + textures() + vertices() + const_shells16():
         if x.get('labels') and not undecided(x) or x['fam'] in solved and x.get('n', 0) <= 16: continue
         if x['name'] in used: empty.add(x['fam'])
         push(x)
@@ -282,6 +282,19 @@ def const_shells():
                 o[d] = U(e); lab.append((g[0], g[1], {}, d))
             out.append(dict(name='k_%s_%d' % (op, n), kind='c', fam='k_' + op, n=8 if op in ('mul', 'add', 'max') else 16, m=None, srcs=[], out=o, labels=lab, multi=1,
                             need=[], f16=0, vars={}, attrs={}, held=False, why='constant', target=6))
+    return out
+
+
+def const_shells16():
+    """the same for packed f16 operations: does every constant have a half entry, and which"""
+    out = []
+    for n, ks in enumerate(KSETS):
+        for op in ('mul', 'add'):
+            o, lab = {}, []
+            for k, K in enumerate(ks):
+                o[k] = 'packFloat2x16(h%d%sfloat16_t(%r))' % (k, '*' if op == 'mul' else '+', K)
+                lab.append((op, {'A': 'K:%g' % K, 'B' if op == 'mul' else 'C': k}, {'t' + ('B' if op == 'mul' else 'C'): 'x2', 'tD': 'x2'}, k))
+            out.append(dict(name='k16_%s_%d' % (op, n), kind='c', fam='k16_' + op, n=8, m=None, srcs=[], pre16=1, out=o, labels=lab, multi=1, need=[], f16=1, vars={}, attrs={}, held=False, why='constant', target=6))
     return out
 
 
@@ -407,6 +420,121 @@ def probes(spec):
             for n in ('i02_mul_SR', 'i21_fma_RKS', 'i09_add_RS', 'a_aff')]
 
 
+# ------------------------------------------------------------------ fragment shaders, compile only (learncap.c kind f = captri12x.c that stops)
+FHEAD = ('#version 450\n#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require\n#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require\n'
+         '#extension GL_EXT_shader_16bit_storage : require\n')
+TEXD = 'layout(set = 0, binding = 0) uniform sampler2D t;\n'
+TEX2D = TEXD + 'layout(set = 0, binding = 1) uniform sampler2D t1;\n'
+TEX3D = TEX2D + 'layout(set = 0, binding = 2) uniform sampler2D t2;\n'
+U2 = 'layout(set = 0, binding = 4) uniform B2 { float bias; float k; } u2;\n'
+VARY = 'layout(location = 0) %s in vec2 uv;\nlayout(location = 1) %s in %svec4 col;\n'
+TARG, UARG = 'tex=1 texw=4 texh=4 pattern=grad', 'ubo=1 ubo2=1 need16=1'
+S0 = 'texture(t, uv, u2.bias)'
+
+
+def fvert():
+    """tri.vert with the two varyings every shader below declares (no_perspective, not foldable)"""
+    sys.path.insert(0, os.path.join(HERE, '..', '..', 'sh'))
+    import gencapintr3 as G3
+    v = open(os.path.join(HERE, '..', '..', 'sh', 'tri.vert')).read().replace('vec2 c = p.v', 'vec2 cc = p.v').replace('(c.y + 1.0)', '(cc.y + 1.0)').replace('vec4(c.x, y', 'vec4(cc.x, y')
+    v = v.replace('void main() {\n', 'layout(location = 0) noperspective out vec2 uv;\nlayout(location = 1) noperspective out vec4 col;\nvoid main() {\n', 1)
+    return v.replace('0.5, 1.0);\n', '0.5, 1.0);\n  uv = cc * 0.25 + 0.5;\n  col = vec4(cc.x, y, cc.x + y, 1.0) * float(p.n);\n', 1), G3
+
+
+def frag3():
+    """round 3: a grid of small colour programs, own GLSL: products of varying colour, one biased texture sample and a uniform
+    (float / half), then samplers and coordinates, 2-3 textures, derivatives, maths, compare / select, narrow uniforms, tile reads"""
+    V, G3 = fvert(); out = []
+    def add(name, fam, body, decl='', args='', v=None, half=False, pre='', attrs=None, outd=None, held=False):
+        q = 'mediump ' if half else ''
+        fr = (FHEAD + ('#extension GL_EXT_shader_8bit_storage : require\n#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require\n' if 'uint8_t' in decl else '')
+              + decl + VARY % ('noperspective', 'noperspective', q) + (outd or 'layout(location = 0) out %svec4 o;\n' % q) + 'void main() {\n%s  o = %s;\n}\n' % (pre, body))
+        out.append(dict(name='f_' + name, kind='f', fam='f_' + fam, frag=fr, vert3=V, args=('format=bgra8 ' + args).strip() + (' bit8=1' if 'uint8_t' in decl else ''), vars=v or {}, attrs=attrs or {}, held=held,
+                        why='position', target=12))
+    B1 = lambda ty, off=148: G3.ubo([(off, ty, 'h')])
+    # products
+    for vv in (0, 1):
+        for s in ('', 'rgba', 'aaaa', 'rrrr'):
+            for k in ('', 'f', 'h'):
+                for al in ('same', 'k', 'one'):
+                    if not vv and not s or not k and al == 'k': continue
+                    tr = (['col.rgb'] if vv else []) + (['s.' + {'rgba': 'rgb', 'aaaa': 'aaa', 'rrrr': 'rrr'}[s]] if s else []); ta = (['col.a'] if vv else []) + (['s.' + s[-1]] if s else [])
+                    K = {'f': ['u.h'], 'h': ['float(u.h)'], '': []}[k]; at = dict(v=str(vv), s=s or '-', k=k or '-', alpha=al)
+                    body = 'vec4(%s, %s)' % (' * '.join(tr + K), {'same': ' * '.join(ta), 'k': ' * '.join(ta + K), 'one': '1.0'}[al])
+                    d = (TEXD + U2 if s else '') + (B1({'f': 'float', 'h': 'float16_t'}[k]) if k else ''); a = ' '.join(([TARG] if s else []) + ([UARG] if s or k else []))
+                    pre = '  vec4 s = %s;\n' % S0 if s else ''
+                    add('p%d%s%s_%s' % (vv, s[:1] and s[0] + s[-1], k, al), 'prod', body, d, a, pre=pre, attrs=at)
+                    if k == 'h' and al == 'same': add('m%d%s_%s' % (vv, s[:1] and s[0] + s[-1], al), 'prodm', body.replace('float(u.h)', 'u.h') if not s and not vv else body, d, a, pre=pre.replace('vec4', 'mediump vec4', 1), half=True, attrs=at)
+    F1 = B1('vec4', 32)
+    # a uniform per channel; 1.0 for a moved alpha is what compiler varying::select_pixel makes of colour x half
+    add('p1v_k', 'prod', 'col * u.h', F1, UARG, attrs=dict(v='1', s='-', k='v', alpha='k')); add('p1v_same', 'prod', 'vec4(col.rgb * u.h.rgb, col.a)', F1, UARG, attrs=dict(v='1', s='-', k='v', alpha='same'))
+    # sampler and coordinate forms, times a float uniform
+    for n, e in (('nobias', 'texture(t, uv)'), ('kbias', 'texture(t, uv, 0.5)'), ('lod0', 'textureLod(t, uv, 0.0)'), ('lodu', 'textureLod(t, uv, u2.bias)'), ('off10', 'textureOffset(t, uv, ivec2(1, 0), u2.bias)'),
+                 ('off23', 'textureOffset(t, uv, ivec2(-2, 3), u2.bias)'), ('yx', 'texture(t, uv.yx, u2.bias)'), ('so', 'texture(t, uv * u.h.xy + u.h.zw, u2.bias)'), ('ku', 'texture(t, uv + vec2(0.25, 0.5), u2.bias)'),
+                 ('uo', 'texture(t, uv + u.h.xy, u2.bias)'), ('ko', 'texture(t, uv * 0.5, u2.bias)'), ('cc', 'texture(t, col.xy, u2.bias)'), ('cl', 'texture(t, clamp(uv, u.h.xy, u.h.zw), u2.bias)')):
+        for m in ('id', 'mul'): add('s_%s_%s' % (n, m), 'samp', e + (' * u2.k' if m == 'mul' else ''), TEXD + U2 + F1, TARG + ' ' + UARG, attrs=dict(form=n, use=m))
+    for f in ('linear', 'nearest'): add('s_%s' % f, 'filter', S0, TEXD + U2, '%s %s filter=%s' % (TARG, UARG, f), attrs=dict(f=f))
+    # two and three textures
+    A2, A3 = TARG + ' tex2=1 ' + UARG, TARG + ' tex2=1 ntex=3 ' + UARG
+    s1, s1c, s2 = 'texture(t1, uv, u2.bias)', 'texture(t1, col.xy, u2.bias)', 'texture(t2, uv, u2.bias)'
+    for n, e, d, a in (('add', S0 + ' + ' + s1, TEX2D, A2), ('mul', S0 + ' * ' + s1, TEX2D, A2), ('mask', S0 + ' * ' + s1 + '.a', TEX2D, A2), ('maskc', S0 + ' * ' + s1c + '.a', TEX2D, A2), ('mixk', 'mix(%s, %s, u2.k)' % (S0, s1), TEX2D, A2),
+                       ('over', '%s + (1.0 - s.a) * %s' % ('s', s1), TEX2D, A2), ('mix3', 'mix(%s, %s, %s.a)' % (S0, s1, s2), TEX3D, A3), ('add3', '%s * u2.k + %s + %s' % (S0, s1, s2), TEX3D, A3), ('mul3', '%s * %s.a * %s.r' % (S0, s1, s2), TEX3D, A3)):
+        add('t_' + n, 'multi', e, d + U2, a, pre='  vec4 s = %s;\n' % S0 if 's.a' in e else '', attrs=dict(form=n))
+    # derivatives
+    for n, e in (('fwx', 'fwidth(uv.x)'), ('fwy', 'fwidth(uv.y)'), ('fw2', 'fwidth(uv).x + fwidth(uv).y'), ('fwc', 'fwidth(col.z)'), ('dx2', 'length(dFdx(uv))'), ('len', 'fwidth(length(uv))'),
+                 ('aa', 'clamp(0.5 - uv.x / fwidth(uv.x), 0.0, 1.0)'), ('aal', 'clamp(0.5 - (length(uv) - 0.5) / fwidth(length(uv)), 0.0, 1.0)'), ('aau', 'clamp((u2.k - abs(uv.y)) / fwidth(uv.y), 0.0, 1.0)')):
+        add('d_' + n, 'deriv', 'col * (%s)' % e, U2, UARG, attrs=dict(form=n)); add('dm_' + n, 'derivm', 'col * float(float16_t(%s))' % e, U2, UARG, attrs=dict(form=n))
+    # maths on the varying colour
+    for n, e in (('sqrt', 'sqrt(col)'), ('rsqrt', 'inversesqrt(col)'), ('rcp', '1.0 / col'), ('div', 'vec4(col.rgb / col.a, col.a)'), ('divm', 'vec4(col.rgb / max(col.a, 0.001), col.a)'), ('len2', 'vec4(length(uv))'), ('len3', 'vec4(length(col.xyz))'),
+                 ('nrm', 'vec4(normalize(col.xyz), 1.0)'), ('dot3u', 'vec4(vec3(dot(col.rgb, u.h.rgb)), col.a)'), ('dot4u', 'vec4(dot(col, u.h))'), ('maxk', 'max(col, 0.25)'), ('minu', 'min(col, u.h)'), ('clampu', 'clamp(col, 0.0, u2.k)'),
+                 ('one_m', '1.0 - col'), ('fma', 'col * u.h + 0.25'), ('floor', 'floor(col * 4.0) * 0.25'), ('fract', 'fract(col * 4.0)'), ('absd', 'abs(col - 0.5)')):
+        add('m_' + n, 'math', e, U2 + F1, UARG, attrs=dict(form=n))
+        if n in ('sqrt', 'rsqrt', 'rcp', 'div', 'dot3u', 'dot4u', 'len2', 'fma', 'one_m'): add('mm_' + n, 'mathm', e, U2 + F1, UARG, half=True, attrs=dict(form=n))
+    # compare and select
+    for n, e in (('gt0', 'col.a > 0.0 ? col : u.h'), ('gtu', 'col.a > u2.k ? col : u.h'), ('lt1', 'col.a < 1.0 ? col : vec4(0.0)'), ('ch', 'vec4(col.r > 0.5 ? 1.0 : 0.0, col.g > 0.5 ? 1.0 : 0.0, col.b, col.a)'), ('and', '(col.a > 0.0 && col.a < 1.0) ? col : u.h'),
+                 ('uni', 'u2.k > 0.5 ? col : u.h'), ('step', 'col * step(0.5, uv.x)'), ('smooth', 'col * smoothstep(0.25, 0.75, uv.x)')):
+        add('c_' + n, 'sel', e, U2 + F1, UARG, attrs=dict(form=n))
+    # narrow and half uniforms at several offsets
+    for ty, off, e in [('uint8_t', o, 'float(uint(u.h)) / 255.0') for o in (0, 1, 2, 3, 6)] + [('uint16_t', o, 'float(uint(u.h)) / 65535.0') for o in (0, 2, 6)] + [('float16_t', o, 'float(u.h)') for o in (0, 2, 4, 6, 10)] + [('uint', 0, 'float(u.h)')]:
+        add('u_%s_%d' % (ty.split('_')[0], off), 'narrow', 'col * (%s)' % e, G3.ubo([(off, ty, 'h')]), UARG, attrs=dict(ty=ty), v=dict(W=off >> 2, B=off & 3))
+    for ty in ('uint', 'uint16_t', 'uint8_t'): add('u_flag_%s' % ty.split('_')[0], 'flag', '(uint(u.h) & 1u) != 0u ? col : col.bgra', G3.ubo([(4, ty, 'h')]), UARG, attrs=dict(ty=ty))
+    add('u_h4', 'halfvec', 'col * vec4(u.h)', G3.ubo([(16, 'f16vec4', 'h')]), UARG); add('u_h4s', 'halfvec', 'col * vec4(u.h.wzyx)', G3.ubo([(16, 'f16vec4', 'h')]), UARG)
+    H3 = G3.ubo([(16, 'f16vec4', 'a'), (24, 'f16vec4', 'b'), (32, 'f16vec4', 'c'), (40, 'f16vec4', 'e')])
+    add('u_mrow', 'halfvec', 'vec4(dot(col, vec4(u.a)), dot(col, vec4(u.b)), dot(col, vec4(u.c)), col.a)', H3, UARG); add('u_mcol', 'halfvec', 'col.r * vec4(u.a) + col.g * vec4(u.b) + col.b * vec4(u.c) + vec4(u.e)', H3, UARG)
+    # colour 0 read in place (three attachments, 1 and 2 memoryless)
+    IP = 'layout(input_attachment_index = 0, set = 0, binding = 2) uniform subpassInput ip;\n'; IA = 'natt=3 attfmts=rgba16f,r32f trmask=6 inatt=1 inattk=0 '
+    for n, e in (('mulu', 'd * u2.k'), ('mulv', 'd * col'), ('addv', 'd + col'), ('over', 'col + d * (1.0 - col.a)'), ('unp', 'vec4(d.rgb / max(d.a, 0.001), d.a)'), ('dot', 'vec4(vec3(dot(d.rgb, u.h.rgb)), d.a)'), ('swz', 'd.bgra * u2.k')):
+        add('i_' + n, 'inplace', e, IP + U2 + F1, IA + UARG, pre='  vec4 d = subpassLoad(ip);\n', attrs=dict(form=n))
+    # position input, extra constant targets
+    for n, e in (('xy', 'col * fract(gl_FragCoord.x * 0.25)'), ('y', 'col * fract(gl_FragCoord.y * 0.25)'), ('two', 'col * fract((gl_FragCoord.x + gl_FragCoord.y) * 0.25)')): add('fc_' + n, 'coord', e, '', '', attrs=dict(form=n))
+    O3 = 'layout(location = 0) out vec4 o;\nlayout(location = 1) out vec4 o1;\nlayout(location = 2) out float o2;\n'
+    add('mrt_v', 'mrt', 'col', '', IA.replace(' inatt=1 inattk=0', ''), pre='  o1 = vec4(0.25);\n  o2 = 0.5;\n', outd=O3); add('mrt_vk', 'mrt', 'col * u2.k', U2, IA.replace('inatt=1 inattk=0', '') + UARG, pre='  o1 = col;\n  o2 = 0.0;\n', outd=O3)
+    # controls: captures of round 1, drawn then, compile only now
+    old, vert = fragments()
+    for s in old:
+        if s['name'] in ('fwidth_xyzw', 'h_w1h', 'us_w0l'): out.insert(0, dict(s, name='q_' + s['name'], kind='f', fam='probe', vert3=vert, old='learn1/out/' + s['name'], held=False, why='compile-only fragment test', target=0))
+    return out
+
+
+def vert3():
+    """round 3 vertex programs (captri6.c that stops): matrix to position next to one or two scaled coordinates and a colour, attributes in
+    registers 0-3, 4-7 and 8-9 (half4)"""
+    H = ('#version 450\nlayout(location = 0) in vec4 pos;\nlayout(location = 1) in vec4 q;\nlayout(location = 2) in vec4 c;\nlayout(set = 0, binding = 3) uniform U { mat4 m; vec4 so; vec4 b; } u;\n'
+         'layout(set = 0, binding = 4) uniform U2 { vec4 a; vec4 b; vec4 c; vec4 d; } u2;\n')
+    O = {'uv': 'layout(location = %d) noperspective out vec2 uv;\n', 'uw': 'layout(location = %d) noperspective out vec2 uw;\n', 'col': 'layout(location = %d) noperspective out vec4 col;\n', 'f': 'layout(location = %d) noperspective out float f;\n'}
+    P, A, B_, C = 'gl_Position = u.m * pos;', 'uv = q.xy * u2.a.xy + u2.a.zw;', 'uw = q.zw * u2.b.xy + u2.b.zw;', 'col = c;'
+    J = [('p', [P]), ('p_c', [P, C]), ('p_a_c', [P, A, C]), ('p_a_b', [P, A, B_]), ('p_a_b_c', [P, A, B_, C]), ('c_a_p', [C, A, P]), ('a_b_p_c', [A, B_, P, C]), ('p_ck', [P, 'col = c * u2.c;']), ('p_ck1', [P, 'col = c * u2.c.x;']), ('p_a_ck', [P, A, 'col = c * u2.c;']),
+         ('p_f', [P, 'f = min(q.x, u2.c.x);']), ('p_fm', [P, 'f = max(q.w, u2.c.y) * u2.c.z;']), ('p_fd', [P, 'f = q.x / u2.c.x;']), ('p_fs', [P, 'f = q.x < u2.c.x ? q.y : q.z;']), ('p_uvq', [P, 'uv = q.xy;', C]), ('mixr', ['gl_Position = vec4(mix(u2.a.xy, u2.a.zw, q.xy) * u2.b.xy + u2.b.zw, 0.0, 1.0);', C]),
+         ('mixm', ['gl_Position = u.m * vec4(mix(u2.a.xy, u2.a.zw, q.xy), 0.0, 1.0);', C]), ('p_off', ['gl_Position = u.m * vec4(pos.xy * u2.c.xy + u2.c.zw, 0.0, 1.0);', A]), ('p_dot', [P, 'f = dot(q, u2.c);']), ('p_two', [P, 'f = (q.x + q.y) * u2.c.x + q.z * q.w;'])]
+    out = []
+    for n, L in J:
+        read = [x for x in O if any(l.startswith(x + ' =') for l in L)]     # the fragment reads them all, or the vendor drops the output
+        o = ''.join(O[x] % k for k, x in enumerate(read))
+        out.append(dict(name='w_' + n, kind='p', fam='vert3', vert=H + o + 'void main() {\n  ' + '\n  '.join(L) + '\n}\n', frag='#version 450\n' + o.replace(' out ', ' in ') + 'layout(location = 0) out vec4 o;\nvoid main() { o = %s; }\n' % (' + '.join({'uv': 'uv.xyxy', 'uw': 'uw.yxyx', 'col': 'col', 'f': 'vec4(f)'}[x] for x in read) or 'vec4(0.25, 0.5, 0.75, 1.0)'),
+                        args='vb=1 vcomp=4 vm=1 a2=1 a3=1 ubo=2', vars={}, attrs={}, held=False, why='position', target=13))
+    return out
+
+
 # ------------------------------------------------------------------ compile + check
 def compile_all(S, out, vert=None, jobs=6):
     """glslc + spirv-val + the opcode check of alu_gen.ops (the intended operation is there); -> list of failures"""
@@ -414,9 +542,9 @@ def compile_all(S, out, vert=None, jobs=6):
     G = paths.glslc(); val, dis = AG.tool('spirv-val'), AG.tool('spirv-dis'); os.makedirs(out + '/spv', exist_ok=True); os.makedirs(out + '/src', exist_ok=True)
     def sh(*a): return subprocess.run(a, capture_output=True, text=True)
     def go(s):
-        if s['kind'] in 'gvp':
+        if s['kind'] in 'gvpf':
             d = '%s/tex/%s' % (out, s['name']); os.makedirs(d, exist_ok=True); bad = ''
-            for fn, src, st in (('tri_vb.vert' if s.get('vert') else 'tri.vert', s.get('vert') or vert, 'vert'), ('tri.frag', s.get('frag') or VFRAG, 'frag')):
+            for fn, src, st in (('tri_vb.vert' if s.get('vert') else 'tri.vert', s.get('vert') or s.get('vert3') or vert, 'vert'), ('tri.frag', s.get('frag') or VFRAG, 'frag')):
                 p = '%s/src/%s.%s' % (out, s['name'], st); open(p, 'w').write(src)
                 r = sh(G, '--target-env=vulkan1.1', '-fshader-stage=' + st, p, '-o', '%s/%s.spv' % (d, fn)); bad += r.stderr if r.returncode else ''
                 if not r.returncode and sh(val, '--target-env', 'vulkan1.1', '%s/%s.spv' % (d, fn)).returncode: bad += 'spirv-val'

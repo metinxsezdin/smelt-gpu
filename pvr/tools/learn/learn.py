@@ -17,7 +17,7 @@ sys.path.insert(0, HERE)
 import gen, fit, norm, records  # noqa: E402  (gen first: see its note on dis)
 P = records.PVRSP
 STATE = os.path.join(P, 'learn', 'state.json')
-PER_JOB = {'c': 22, 't': 22, 'g': 5, 'v': 5, 'p': 4}       # 30 s per runcap job; learn1: 0.6 s per compute shader, 4 s per draw
+PER_JOB = {'c': 24, 't': 24, 'g': 5, 'v': 5, 'p': 20, 'f': 20}     # 30 s per runcap job; learn2: 0.35 s per shader, 4 s per draw
 
 
 def state():
@@ -105,7 +105,8 @@ def next_(d=None):
     S, empty = gen.choose(undecided, solved, seen_weights(M), done, seed=6 + n); frag, vert = [], None
     if not done: frag, vert = gen.fragments()                    # first round only: later rounds prefer compile-only shaders
     frag += [x for x in S if x['kind'] in 'vp']; S = [x for x in S if x['kind'] in 'ct']
-    if done: frag += gen.probes(json.load(open(P + '/cap13/spec.json')))
+    if n == 2: frag += gen.probes(json.load(open(P + '/cap13/spec.json')))
+    if n >= 3: frag += gen.frag3() + gen.vert3()                 # compile only, shown equal to drawn captures in round 2
     empty += sorted({x['fam'] for x in frag if x['name'] in had}); frag = [x for x in frag if x['name'] not in had]
     if empty: print('still open, but every shader of the template was captured; needs a new template in gen.py:', ', '.join(empty))
     shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/push/lists')
@@ -113,12 +114,12 @@ def next_(d=None):
     shutil.move(d + '/push/src', d + '/src')
     if bad: print('COMPILE FAILURES:', *bad[:10], sep='\n  '); return 1
     package(d, name, S, frag)
-    predictions(d, S, MM)
+    predictions(d, S, MM, frag)
     json.dump(S + frag, open(d + '/spec.json', 'w'), indent=0)
     st['batches'].append(dict(name=name, dir=d, taken=False, shaders=len(S) + len(frag))); save(st)
     why = Counter((s['why'].split(':')[0] if s['why'][:4] == 'open' else s['why'].split(' ')[0]) for s in S + frag)
     k = Counter(s['kind'] for s in S + frag)
-    print('%s: %d compute + %d texture compute (compile only), %d compile-only graphics tests, %d vendor draws, %d jobs' % (d, k['c'], k['t'], k['p'], k['v'] + k['g'], len(open(d + '/jobs.txt').read().split('\nL')) - 1), dict(why))
+    print('%s: %d compute + %d texture compute (compile only), %d graphics (compile only), %d vendor draws, %d jobs' % (d, k['c'], k['t'], k['p'] + k['f'], k['v'] + k['g'], len(open(d + '/jobs.txt').read().split('\nL')) - 1), dict(why))
     return 0
 
 
@@ -126,46 +127,70 @@ def package(d, name, S, frag):
     """runcap.py layout: push/captri = learncap.c, captri_stop + vastop.so = compile-only graphics, captri_gfx / captri_v = the captri
     builds of capintr3 / cap13 with the dump libraries they were used with"""
     ndk = os.path.expanduser(os.environ.get('NDK', '~/Android/sdk/ndk/29.0.14206865')); cc = glob.glob(ndk + '/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android33-clang')[0]
-    W = [cc, '-O2', '-s', '-Wall', '-Wextra', '-Werror'] + ['-Wno-' + x for x in ('unused-parameter', 'missing-field-initializers', 'unused-variable', 'unused-but-set-variable', 'unused-function')]
-    for a in (['captri', 'learncap.c', '-lvulkan'], ['captri_stop', 'captri_stop.c', '-lvulkan', '-lm'], ['vastop.so', 'vastop.c', '-shared', '-fPIC']):
+    W = [cc, '-O2', '-s', '-Wall', '-Wextra', '-Werror'] + ['-Wno-' + x for x in ('unused-parameter', 'missing-field-initializers', 'unused-variable', 'unused-but-set-variable', 'unused-function', 'unused-value')]
+    for a in (['captri', 'learncap.c', '-lvulkan'], ['captri_stop', 'captri_stop.c', '-lvulkan', '-lm', '-DSRC="../../captri6.c"'], ['captri_fstop', 'captri_stop.c', '-lvulkan', '-lm', '-DSRC="../../captri12x.c"'], ['vastop.so', 'vastop.c', '-shared', '-fPIC']):
         subprocess.run(W + ['-o', d + '/push/' + a[0], os.path.join(HERE, a[1])] + a[2:], check=True)
         nm = subprocess.run([os.path.dirname(cc) + '/llvm-nm', '-D', d + '/push/' + a[0]], capture_output=True, text=True, check=True).stdout
         if 'vkQueueSubmit' in nm: raise SystemExit(a[0] + ' can submit')
-    for a, b in (('capintr3/push/captri', 'captri_gfx'), ('cap13/push/captri', 'captri_v'), ('capintr3/push/vadump_gfx.so', 'vadump_gfx.so'), ('capintr3/push/fulllog_gfx.so', 'fulllog_gfx.so')): shutil.copy2(os.path.join(P, a), d + '/push/' + b)
+    for a, b in (('capintr3/push/captri', 'captri_gfx'), ('cap13/push/captri', 'captri_v'), ('capintr3/push/vadump_gfx.so', 'vadump_gfx.so'), ('capintr3/push/fulllog_gfx.so', 'fulllog_gfx.so')):
+        if b[-3:] != '.so' and not any(s['kind'] in 'gv' for s in S): continue      # nothing that can submit in a compile-only package
+        shutil.copy2(os.path.join(P, a), d + '/push/' + b)
     os.makedirs(d + '/push/stub', exist_ok=True)
     for x in ('tri.vert.spv', 'tri.frag.spv'): open(d + '/push/stub/' + x, 'wb').close()       # runcap.py check_push placeholders
     J = ['# %s (pvr/tools/learn/learn.py next): one job = one list of shaders, see README.txt' % name]; ALL = S + frag; k = Counter(s['kind'] for s in ALL)
-    for kind in 'ctpvg':
+    for kind in 'ctfpvg':
         L = [s for s in ALL if s['kind'] == kind]
         for i in range(0, len(L), PER_JOB[kind]):
             f = 'L%s%02d' % (kind, i // PER_JOB[kind])
             with open('%s/push/lists/%s.txt' % (d, f), 'w') as o:
                 for s in L[i:i + PER_JOB[kind]]:
                     if kind in 'ct': o.write('%s %s spv/%s.spv%s\n' % (kind, s['name'], s['name'], ' f16' if s['f16'] else ''))
-                    else: o.write('%s %s %s tol=255 colour=%s dir=tex/%s\n' % (kind, s['name'], s.get('args') or 'vb=1 vcomp=4 vpush=1 a2=1', '0xc3965a21' if kind == 'g' else '0xc3965a80', s['name']))
+                    else: o.write('%s %s %s tol=255 colour=%s dir=tex/%s\n' % (kind, s['name'], s['args'] if 'args' in s else 'vb=1 vcomp=4 vpush=1 a2=1', '0xc3965a21' if kind in 'gf' else '0xc3965a80', s['name']))
             J.append('%s plain list=lists/%s.txt dir=stub' % (f, f))
     open(d + '/jobs.txt', 'w').write('\n'.join(J) + '\n')
-    sec = 0.6 * (k['c'] + k['t'] + k['p']) + 4 * (k['v'] + k['g']) + 3 * (len(J) - 1)          # learn1: 13 s per 22 compute, 40 s per 10 draws, runcap overhead
-    open(d + '/README.txt', 'w').write(README % dict(name=name, c=k['c'], t=k['t'], p=k['p'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
+    sec = 0.35 * (k['c'] + k['t']) + 0.6 * (k['p'] + k['f']) + 4 * (k['v'] + k['g']) + 3 * (len(J) - 1)          # learn2: 245 shaders + 14 draws + 16 jobs in 141 s; graphics dumps are larger
+    open(d + '/README.txt', 'w').write(README % dict(name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
     print('estimated run time %d:%02d min' % divmod(round(sec), 60))
 
 
 README = '''%(name)s (written by pvr/tools/learn/learn.py next, NOT run). Own synthetic GLSL, %(jobs)d jobs.
-COMPILE ONLY, nothing is submitted: %(c)d compute shaders (Lc), %(t)d compute shaders with textures (Lt), %(p)d vertex shaders as a test (Lp).
-  The programs end where comp.c / captri5.c would call vkQueueSubmit; that symbol is not in push/captri nor push/captri_stop (checked at build).
-  Lp repeats 4 captures of cap13: if the dumps match, later vertex and fragment batches need no draws. If they fail ("NOTE") nothing is lost.
-VENDOR DRAWS, one small 32x32 draw each, as in earlier batches: %(v)d shaders (Lv / Lg). The picture is not checked (tol=255).
-Per job: "RESULT LIST ... ok=N bad=0". A hang, a crash in a draw or a lost device ends the job with exit 124 and runcap.py stops.
+COMPILE ONLY, nothing is submitted: %(c)d compute (Lc), %(t)d compute with textures (Lt), %(p)d graphics shaders (Lf fragment, Lp vertex).
+  The programs end where comp.c / captri6.c / captri12x.c would call vkQueueSubmit; that symbol is in none of push/captri, captri_stop,
+  captri_fstop (checked at build). learn2 showed for 4 vertex programs that such dumps equal drawn captures; Lf starts with 3 fragment controls.
+VENDOR DRAWS (one small 32x32 draw each, picture not checked): %(v)d.
+Per job: "RESULT LIST ... ok=N bad=0". "NOTE name ..." = that shader did not compile or a feature is missing; the list goes on. A hang ends the
+  job with exit 124 and runcap.py stops.
 Run (coordinator only: iOS off, phone lock taken and PHONE-STOP moved aside as in AGENTS.md):
   export ANDROID_SERIAL=172.19.5.82:5555 PVRSP=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17
   (cd %(d)s && shasum -a 256 -c pred.sha256) && python3 pvr/sh/runcap.py %(d)s --phone /data/local/tmp/smelt%(name)s
-Time: about %(sec)s min, from the measured times of learn1. Without the draws: add  --jobs %(d)s/jobs_compute.txt
+Time: about %(sec)s min, from the measured times of learn2.
 Afterwards, offline:  python3 pvr/tools/learn/learn.py take %(d)s
 Predictions: pred.txt, frozen by pred.sha256 before any run.
 '''
 
 
-def predictions(d, S, MM):
+MUL = ((0x84000685,), (0x04000685, 0x00400808, 0x80000500), (0x04000695, 0x80400808), (0x04800695, 0x00400808, 0x80000500))       # compiler varying.rs MUL_GROUP
+
+
+def frame(at):
+    """per-pixel program predicted for a product shader of gen.frag3 without a texture: (kind, words) or None. Model: the
+    move and the splat multiply forms the compiler already matches to captures. Hypothesis: one uniform per channel (the b27 groups
+    behind the no_perspective start word: what the compiler emits for colour x half); colour times uniform with a moved
+    alpha = the same start word and multiply groups, the f32 -> high-half move of register 3 (as after a texture sample)"""
+    if at.get('v') != '1' or at.get('s') != '-' or at['k'] == 'h' or at['alpha'] == 'one': return None
+    if at['k'] == '-': return 'model', [0x2000188c, 0xa1000090, 0x800101dc, 0x0000029c, 0x80040000, 0x8012686a, 0x8000031c]
+    g = [list(x) for x in MUL]
+    for c, bits in enumerate(((), (22,), (32,), (22, 32))):
+        for p in bits: g[c][p // 32] |= 1 << p % 32
+    if at['k'] == 'v':                                          # one uniform per channel: A = channel (b27)
+        if at['alpha'] != 'k': return None
+        for c, bits in enumerate(((), (6,), (12,), (6, 12))):
+            for p in bits: g[c][0] |= 1 << p
+    if at['alpha'] == 'k': return ('hypothesis' if at['k'] == 'v' else 'model'), [0xa0001a0c] + sum(g, []) + [0x800101dc, 0x80126c6a, 0x8000031c]
+    return 'hypothesis', [0xa0001a0c] + sum(g[:3], []) + [0x04a2ce13, 0x00400a08, 0x80000500, 0x800101dc, 0x80126c6a, 0x8000031c]
+
+
+def predictions(d, S, MM, frag=()):
     """pred.txt: every labelled op group: 'model' (inside the captured domain), 'hypothesis' (put together from parts) or
     'refused' with the reason. Alternatives separated by | are the vendor's free choices, see records.claims"""
     n = Counter(); out = ['# predictions of learn.py next, before any run. NAME KIND word0 word1 word2 [| other operand order] (end bits cleared, dropped default words filled in)',
@@ -181,6 +206,9 @@ def predictions(d, S, MM):
             k = 'refused' if 'refused' in kinds else 'hypothesis' if 'hypothesis' in kinds else 'model'
             if '#' in name or len(s['labels']) == 1 or s.get('multi'): n[k] += 1                # a packed alternative is not a second claim
             out.append('%s %s %s' % (name, k, ' | '.join(sorted(set(words))) if k != 'refused' else '; '.join(sorted(set(map(str, why))))))
+    for s in frag:
+        x = frame(s['attrs']) if s['fam'] == 'f_prod' else None
+        if x: n['fragment ' + x[0]] += 1; out.append('FRAG %s %s %s' % (s['name'], x[0], ' '.join('%08x' % w for w in x[1])))
     out.append('# counts %s' % dict(n)); open(d + '/pred.txt', 'w').write('\n'.join(out) + '\n')
     h = hashlib.sha256(open(d + '/pred.txt', 'rb').read()).hexdigest(); open(d + '/pred.sha256', 'w').write(h + '  pred.txt\n')
     L = open(d + '/jobs.txt').read().splitlines(); open(d + '/jobs_compute.txt', 'w').write('\n'.join(x for x in L if x[:2] not in ('Lg', 'Lv')) + '\n')
@@ -194,6 +222,15 @@ def frozen(d, R, b):
     for x in open(d + '/pred.txt'):
         if x.startswith('# mask bits: '): mask = json.loads(x[13:])
         f = x.split()
+        if f[:1] == ['FRAG']:                                    # whole per-pixel program; open bits of the write word (INTR-NOTES 11) ignored
+            import intr
+            p = os.path.join(d, 'out', f[1] + '.va.ta3d'); k = 'fragment ' + f[2]
+            try: got = [w for g in intr.load(p)['perpixel'] for w in g]
+            except Exception: sc[k]['not scorable (no dump, or another shape)'] += 1; continue
+            want = [int(w, 16) for w in f[3:]]; m = lambda L: L[:-2] + [w & ~0x00f17f00 for w in L[-2:-1]] + L[-1:]
+            sc[k]['right' if m(got) == m(want) else 'wrong'] += 1
+            if m(got) != m(want): print('  BLIND WRONG %s (%s) %d words, captured %d' % (f[1], k, len(want), len(got)))
+            continue
         if x[:1] != '#' and len(f) > 4 and f[1] in ('model', 'hypothesis'):
             pred[f[0]] = (f[1], [sum(int(w, 16) << 32 * i for i, w in enumerate(y.split())) for y in x.split(None, 2)[2].split('|')])
     packed = {n for n in pred if n + '#0' in pred}
@@ -220,7 +257,12 @@ def take(d):
         if g[0] != g[1]: raise SystemExit('CONTROL %s differs from %s: compile-only dumps are not comparable, batch refused' % (s['name'], s['old']))
         print('control %s = %s' % (s['name'], s['old']))
     for s in json.load(open(d + '/spec.json')):
-        if s['kind'] == 'p':
+        if s['kind'] == 'f' and s.get('old'):
+            import intr
+            try: same = intr.load(os.path.join(d, 'out', s['name'] + '.va.ta3d')) == intr.load(os.path.join(P, s['old'] + '.va.ta3d'))
+            except Exception as e: same = 'no program found (%s)' % type(e).__name__
+            print('compile-only fragment %s: same programs as the drawn capture: %s' % (s['name'], same))
+        if s['kind'] == 'p' and s.get('old'):
             import valu
             try: same = valu.vprog(os.path.join(d, 'out', s['name'] + '.va.ta3d')) == valu.vprog(os.path.join(P, s['old'] + '.va.ta3d'))
             except Exception as e: same = 'no program found (%s)' % type(e).__name__
@@ -337,7 +379,7 @@ def report(v=False):
                 if r['src'].get('A', '')[:2] == 'K:' and not r['bits'] >> 15 & 1: lit.add(r['src']['A'][2:])
             for k, x in fit.constants(pools[c]).items():
                 for a, b in x.items(): T[k][a] += [(c[:1], y[0]) for y in b]
-    for k, x in sorted(T.items(), key=lambda z: float(z[0])):
+    for k, x in sorted(T.items(), key=lambda z: (z[0][-1:] == 'h', float(z[0].rstrip('h')))):
         print('  %-9s %s' % (k, '; '.join('index %d %s: %s' % (a[0], 'f32' if a[1] else 'f16 %s half' % ('high' if a[2] else 'low'), ' '.join('%s.%s x%d' % (('compute', 'vertex')[s == 'v'], y, n) for (s, y), n in sorted(Counter(b).items()))) for a, b in x.items()) + ('  (not in the table: loaded into this register)' if k in lit else '  CONTRADICTION' if len(x) > 1 else '')))
     print('\n== families without slot labels (solved by position; too few captures of one shape = open)')
     for f, x in positional(pos).items():

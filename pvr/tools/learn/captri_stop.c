@@ -1,10 +1,24 @@
-// captri_stop: captri5.c (vertex push constants, second attribute) that ends where its render submit would be: the pipelines are
-// compiled and the draw is recorded, pvr_dump() (vastop.so) writes the buffers, the process exits. No vkQueueSubmit in the binary.
-// Only for jobs without a texture (their first submit is the upload).
+// captri_stop: a captri source (-DSRC="...": captri6.c for vertex tests, captri12x.c for fragment tests) that ends where its render submit would be:
+// the pipelines are compiled and the draw is recorded, pvr_dump() (vastop.so) writes the buffers, the process exits.
+// No vkQueueSubmit in the binary. The texture upload, which is a submit of its own before the render (TEX), is skipped: texel
+// contents do not matter for the code. 8-bit uniform reads are enabled when the device has them.
 #include <vulkan/vulkan.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 __attribute__((weak)) void pvr_dump(void);
-static VkResult learn_stop(void) { if (pvr_dump) pvr_dump(); printf("COMPILED (no submit)\n"); fflush(stdout); _exit(0); }
-#define vkQueueSubmit(q, n, s, f) learn_stop()
-#include "../../captri5.c"
+static VkResult learn_submit(int tex) {
+  static int n; if (tex && !n++) { printf("UPLOAD skipped\n"); return VK_SUCCESS; }
+  if (pvr_dump) pvr_dump(); printf("COMPILED (no submit)\n"); fflush(stdout); _exit(0); }
+static VkResult learn_device8(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *d) {
+  VkPhysicalDevice8BitStorageFeatures s = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
+  VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s}; vkGetPhysicalDeviceFeatures2(pd, &q);
+  static const char *ext[16]; uint32_t n = ci->enabledExtensionCount;
+  if (!getenv("LEARN_8BIT") || !s.uniformAndStorageBuffer8BitAccess || n > 14) return vkCreateDevice(pd, ci, a, d);
+  for (uint32_t i = 0; i < n; i++) ext[i] = ci->ppEnabledExtensionNames[i];
+  ext[n++] = "VK_KHR_8bit_storage"; VkDeviceCreateInfo c = *ci; s.storagePushConstant8 = 0; s.pNext = (void *)ci->pNext; c.pNext = &s; c.enabledExtensionCount = n; c.ppEnabledExtensionNames = ext;
+  return vkCreateDevice(pd, &c, a, d); }
+#define vkQueueSubmit(q, n, s, f) learn_submit((int)TEX)
+#define vkWaitForFences(d, n, f, w, t) ((void)(f), VK_SUCCESS)
+#define vkCreateDevice(pd, ci, a, d) learn_device8(pd, ci, a, d)
+#include SRC

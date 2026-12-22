@@ -104,6 +104,70 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 2 (2026-12-22): learn2 run, first rule wired into the compiler, learn3 written (not run)
+
+### Blind score of learn2 (frozen `pred.txt`)
+| claim | right | wrong |
+|---|---|---|
+| model (inside the captured domain) | 68 | 0 |
+| hypothesis | 67 | 11 |
+
+The domain rule of round 1 held. The 11 wrong hypotheses are two readings, corrected in `records.py`:
+- half x constant and half + constant (packed): the constant sits in slot B (mul) or C (add), the register pair in A; and an f16
+  operation uses the half entry of the constant table: 0.5 = index 3 low half, 2 = index 6 low half, 0.25 = index 4 high half.
+  Label `K:0.5h`, separate from the f32 entry. Three values seen, too few captures of each: not model.
+- the sign of a packed C operand sets two bits, 52 (as in f32) and 78 (the high lane). Only seen together: 78 is `partial`.
+Left as wrong labels, the new captures had made 20 float bits look unknown and register fields "partial" for every form: a wrong label
+poisons the whole pool. After the correction: 533 float groups, 0 unknown bits.
+
+Compile-only graphics: 4 of 4 vertex programs equal their drawn captures, so no draws are needed for vertex programs. For fragment
+programs this is not shown yet; learn3 starts with 3 controls.
+
+### Status after learn2 (compute)
+| class | captures | decoded | open |
+|---|---|---|---|
+| float (mul add fma min max mov) | 533, 58 forms with 3+ captures | reg D A B C, abs A B C, neg A C, sat, compare condition 44/48, f16 halves, constants | round (57), op, condition bit 49, dst class: "partial" (bit 45 fits several labels) |
+| int (add mad) | 35 | reg D B C, neg B C, op | reg A, constants |
+| cvt (u2f i2f f2u f2i) | 72 | reg D 9,10,23; reg A 18,22,21; op | see below |
+| sfu (rcp rsqrt) | 19 | reg D 7,8,16; reg A 9,13,19 | op 17 (no one-difference pair) |
+| vertex float | 58 | reg A B C, neg A C, constant and uniform sources | anyR (8) |
+| 24 registers | 16 | nothing | weights 16 fit (D 42, A 29, B 50, C 37) but a chance fit is possible |
+
+u8 byte 1, byte 2 and unorm8 y, z, w compile to the IDENTICAL conversion group in the same shell (locked rows of learn2): the byte is
+selected outside the group. These forms must stay refused; byte 0, unorm8 x and the low u16 are told apart inside the group.
+
+Held out at random (5 folds, 3 seeds): model 1079 right 0 wrong (float), 84/0 (int), 142/0 (cvt), 54/0 (sfu). Not blind.
+
+### Compiler: colour x half uniform with a moved alpha (3f09654)
+`o = vec4(v.rgb * h, v.a)` is the largest shape blocked by one thing only (9,066 + 977 binds). It needs no new encoding: the program is
+the captured `v * u` (b27: A = channel, B = channel), its four factors come from the constant block, where the command side widens the
+half exactly to f32 and supplies 1.0 for the moved channel. Equal to b27 word for word (test); the no_perspective start word a0001a0c is
+captured (k24, k27) with one uniform for all channels, so start word and groups together are a composition, not a capture.
+`PixelProgram.block_reg` names the register the block lands in: 7 for the single-sample programs, 0 here.
+
+Census on run1: compiles 18.9 % -> 26.3 %, drawable 18.2 % -> 25.6 % of 135,490 binds (9 -> 11 of 302 states).
+"Drawable" is the census definition (functions compile; formats, blending, output count measured). Not included in it:
+- never run on the GPU as our program;
+- the command side has no DMA yet for a block at sh0 (`fin_frag_job` refuses block_reg 0 by name; b27 and k24 are captured with it).
+
+Refused by name still: another component order in the multiply form, a computed or unaligned offset.
+Not wired, because no pipeline is unlocked by them: conversions, half arithmetic, select, sfu, constants. Every pipeline that needs one
+also needs a texture sample next to arithmetic, control flow, or a derivative, whose programs are not decoded.
+Next largest: 12,338 (sample, colour 0 read in place, colour matrix), 12,005 (I8 -> F32, but also two samples and position), 4 x 6,166+ (path
+vertex programs), 1,901 + 741 (sample x colour x half: learn3 has the grid).
+
+### learn3 (written, NOT run): compile only, nothing submitted
+147 compute and 211 graphics shaders in 18 jobs, about 3:52 min estimated from learn2. Tools: `captri_stop.c` now also builds from captri12x.c
+(textures: the upload submit is skipped, the program ends at the render submit), `vastop.c` leaves out runs of zero pages (checked
+on old dumps of learn1, learn2, c23vs and captex2: the readers give the same programs).
+- products: varying colour x one biased sample (rgba, aaaa, rrrr) x uniform (none, float, half), alpha same / multiplied / 1; the vec4 uniform form;
+- samplers and coordinates (13 forms), filter, 2 and 3 textures, fwidth and derivatives, maths, compare/select, 8/16-bit and half uniforms at
+  several offsets, half vectors and matrices, colour 0 read in place, position input, extra targets;
+- 20 vertex programs (matrix next to one or two scaled coordinates and a colour); the fragment reads every output;
+- compute: the held-out rows, half constants (24 values), half subtract.
+Predictions: 100 model and 33 hypothesis groups, 64 refused, 46 without a label; whole fragment programs 2 model, 2 hypothesis (one of them is the program the compiler
+emits for colour x half). Most fragment shaders have NO prediction: they are there to learn from.
+
 ## Learn loop, round 1 (2026-12-22): learn1 run, solver corrected, learn2 written (not run)
 
 ### Blind score of learn1 (frozen `pred.txt`, as first scored; not changed afterwards)
@@ -171,7 +235,7 @@ No emitted encoding is contradicted, so no refusal was added.
 | `tileread_f32.rs` sat_abs_group, mul_s_group | agree (saturate 75, abs 70, high result 72). Not called from selection; `encode` always refuses |
 Shared operands and f16 results wider than those templates are not emitted anywhere.
 
-### learn2 (written, NOT run)
+### learn2 (as written before its run; score above)
 206 compute + 35 texture compute shaders (compile only), 4 vertex shaders as a test of compile-only graphics (`captri_stop.c`, `vastop.c`, compared with
 cap13), 14 vendor draws (vertex forms seen once, min/max). Covers: new rows for known shapes as a test of the model, a third capture for shapes seen once or twice, f16 with constants / saturate / subtract, registers 16-23, byte and half selects on
 common rows, sqrt / rsqrt / rcp / divide, integer compare and logic, one texture sample with one change at a time (destination, coordinates, level, offset, binding,

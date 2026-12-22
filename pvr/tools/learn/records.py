@@ -109,7 +109,13 @@ def rec(name, g, op, slots, attrs, dst, cx, setn, regkind='R'):
         else: num[x] = v; src[x] = regkind
     ty = {x: attrs.pop('t' + x) for x in 'ABC' if 't' + x in attrs}        # f16 operand: part of the slot's descriptor
     for x, y in ty.items(): src[x] += '.' + y
-    cat = {'op': op, 'negA': 0, 'negB': 0, 'negC': 0, 'absA': 0, 'absB': 0, 'absC': 0, 'sat': 0, 'round': '-', 'cond': '-',
+    # the constant of an f16 operation has its own table entry (a half), and a sign of a packed operand has a second bit
+    if attrs.get('tD', 'f32') != 'f32':
+        for x in 'ABC':
+            if src.get(x, '')[:2] == 'K:': src[x] += 'h'
+    for x in 'ABC':
+        if src.get(x, '')[-3:] == '.x2' and attrs.get('neg' + x): attrs['neg%s2' % x] = 1
+    cat = {'op': op, 'negA': 0, 'negB': 0, 'negC': 0, 'negA2': 0, 'negC2': 0, 'absA': 0, 'absB': 0, 'absC': 0, 'sat': 0, 'round': '-', 'cond': '-',
            'tD': 'f32', 'dst': 'p' if dst is None else 'R'}; cat.update(attrs)
     cat['opcond'] = op if cat['cond'] == '-' else op + '.' + cat['cond']
     for x in 'ABC': cat['k' + x] = src.get(x, 'none').split(':')[0].split('.')[0]
@@ -218,7 +224,8 @@ def swaps(lab):
     opt = []
     for op, sl, at, dd in lab:
         o = [(op, sl, at, dd)]; y = 'B' if 'B' in sl else 'C'
-        if op in COMM and y in sl and not str(sl['A']).startswith(('K:', 'I')):
+        # a constant sits in slot A next to an f32 register, but in slot B / C of the f16 groups learnt so far: read back too
+        if op in COMM and y in sl and (not str(sl['A']).startswith(('K:', 'I')) or str(sl['A']).startswith('K:') and 'tD' in at):
             t = dict(at)
             for k in ('t', 'neg', 'abs'):
                 a_, b_ = t.pop(k + 'A', None), t.pop(k + y, None)
@@ -264,15 +271,18 @@ def learn(d):
         if s['kind'] in 'vp':
             p = os.path.join(d, 'out', s['name'] + '.va.ta3d')
             if not os.path.exists(p): skip['no dump'] += 1; continue
+            if s['kind'] == 'p' and s['fam'] != 'probe':
+                import valu
+                pos.append(dict(name=s['name'], fam=s['name'], vars={}, held=False, groups=[tuple(g) for g in valu.vprog(p)])); continue
             if s['kind'] == 'v':
                 x = vrec(s['name'], s, p, 'learn', skip)
                 if x: x['pool'] = 'vertex float'; R.append(x)
             continue
-        if s['kind'] == 'g':
+        if s['kind'] in 'gf':
             p = os.path.join(d, 'out', s['name'] + '.va.ta3d')
             if not os.path.exists(p): skip['no dump'] += 1; continue
             import intr
-            x = intr.load(p); pos.append(dict(name=s['name'], fam=s['fam'], vars=s['vars'], held=s['held'], groups=[tuple(g) for k in ('perdraw', 'perpixel') for g in x[k]]))
+            x = intr.load(p); pos.append(dict(name=s['name'], fam=s['fam'], vars=s['vars'], held=s['held'], groups=[tuple(g) for k in ('perdraw', 'perpixel') for g in x[k]], attrs=s['attrs']))
             continue
         p = os.path.join(d, 'out', s['name'] + '.bin')
         if not os.path.exists(p): skip['no dump'] += 1; continue
