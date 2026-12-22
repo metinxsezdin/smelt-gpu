@@ -18,6 +18,16 @@ pub const GUEST_TEX_BASE_VA: u64 = 0x80_0400_0000;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const GUEST_TEX_VA_ALIGN: u64 = 0x10000;
 
+/// The screen's texture regions (host address, bytes, GPU address, region): made on demand, never unmapped.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+static RING: std::sync::Mutex<Vec<(usize, usize, u64, Arc<HostRegion>)>> = std::sync::Mutex::new(Vec::new());
+/// Frames that can wait for the reader at once.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const RING_LEN: usize = 4;
+/// 8 MiB between them: a 780x1740 frame is 5.2 MiB.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const RING_STEP: u64 = 0x80_0000;
+
 /// Bind per-draw guest slot-0 textures into `snap`, returning `(gpu_va, host_region)` pairs
 /// to be wrapped as extra GPU imports at kick time.
 ///
@@ -59,13 +69,46 @@ pub fn bind_draw_textures(
                 continue;
             };
             let len = bytes.len().next_multiple_of(4096);
-            // PROT_READ | PROT_WRITE = 1 | 2, MAP_SHARED | MAP_ANONYMOUS = 0x01 | 0x20
-            let ptr = unsafe { mmap(std::ptr::null_mut(), len, 1 | 2, 0x01 | 0x20, -1, 0) };
-            if ptr == !0usize as *mut std::ffi::c_void {
-                crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: mmap({len}) failed");
-                continue;
-            }
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()) };
+            let map = || {
+                // PROT_READ | PROT_WRITE = 1 | 2, MAP_SHARED | MAP_ANONYMOUS = 0x01 | 0x20
+                let p = unsafe { mmap(std::ptr::null_mut(), len, 1 | 2, 0x01 | 0x20, -1, 0) };
+                (p != !0usize as *mut std::ffi::c_void).then_some(p as *mut u8)
+            };
+            // The screen's session wraps a region once and keeps it: one of a few that are never unmapped, each at its own
+            // address, free again when the job that had it is gone.
+            let (ptr, va, region) = if crate::screen::wanted() {
+                let Ok(mut ring) = RING.lock() else { continue };
+                if ring.len() < RING_LEN {
+                    let Some(p) = map() else { continue };
+                    let va = GUEST_TEX_BASE_VA + ring.len() as u64 * RING_STEP;
+                    // SAFETY: a live mapping that is never unmapped.
+                    ring.push((p as usize, len, va, Arc::new(unsafe { HostRegion::new(p, len, None) })));
+                }
+                let Some(r) = ring.iter().rev().find(|r| r.1 == len && Arc::strong_count(&r.3) == 1) else {
+                    crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: every region of the ring is in use");
+                    continue;
+                };
+                (r.0 as *mut u8, r.2, r.3.clone())
+            } else {
+                let Some(p) = map() else {
+                    crate::iosgpu::klog!("smelt-hybrid: guest-tex0[{k}] skip: mmap({len}) failed");
+                    continue;
+                };
+                let addr = p as usize;
+                let region = Arc::new(unsafe {
+                    HostRegion::new(
+                        p,
+                        len,
+                        Some(Box::new(move || {
+                            let _ = munmap(addr as *mut std::ffi::c_void, len);
+                        })),
+                    )
+                });
+                let va = next_va;
+                next_va = next_va.wrapping_add((len as u64).next_multiple_of(GUEST_TEX_VA_ALIGN));
+                (p, va, region)
+            };
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
             if crate::screen::wanted() && std::env::var("SMELT_MARK").ok().as_deref() == Some("1") {
                 // The green square (`iosgpu::mark`) in our copy of the frame: only a picture Smelt drew has it.
                 let row = 4 * tw as usize;
@@ -73,23 +116,10 @@ pub fn bind_draw_textures(
                     let at = y * row + 4 * x;
                     if at + 4 <= bytes.len() {
                         // SAFETY: inside the `len`-byte mapping made above.
-                        unsafe { std::ptr::copy_nonoverlapping([0u8, 255, 0, 255].as_ptr(), (ptr as *mut u8).add(at), 4) };
+                        unsafe { std::ptr::copy_nonoverlapping([0u8, 255, 0, 255].as_ptr(), ptr.add(at), 4) };
                     }
                 }
             }
-            let addr = ptr as usize;
-            let region = Arc::new(unsafe {
-                HostRegion::new(
-                    ptr as *mut u8,
-                    len,
-                    Some(Box::new(move || {
-                        let _ = munmap(addr as *mut std::ffi::c_void, len);
-                    })),
-                )
-            });
-
-            let va = next_va;
-            next_va = next_va.wrapping_add((len as u64).next_multiple_of(GUEST_TEX_VA_ALIGN));
 
             // The whole entry, built for guest memory (linear rows): the scratch texture's own may be tiled.
             use smelt_cmd::texstate::{guest_linear_image, Format};

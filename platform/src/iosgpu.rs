@@ -552,7 +552,10 @@ mod gpu {
                 }
             }
             let before = Instant::now();
-            let r = self.exec.run_replay_to(&desc, snap_ref, &self.replay, textures, self.screen);
+            let r = match self.screen {
+                Some(fd) => self.exec.run_screen(&desc, snap_ref, textures, fd),
+                None => self.exec.run_replay(&desc, snap_ref, &self.replay, textures),
+            };
             let kicked = Instant::now();
             klog!("smelt-hybrid: times: patch {} us, run_replay {} us", (before - kick_start).as_micros(), (kicked - before).as_micros());
             let target_va = self.desc.layout.image;
@@ -560,22 +563,22 @@ mod gpu {
             let (fence, kick_start) = match r {
                 Ok(t) => {
                     klog!(
-                        "smelt-hybrid: replay-kick: ok kick_us={} ta_us={} d3_us={} target_va={:#x} size={}x{}",
-                        t.kick_us, t.ta_us, t.d3_us, target_va, size.0, size.1,
+                        "smelt-hybrid: replay-kick: ok kick_us={} ta_us={} d3_us={} woke_us={} target_va={:#x} size={}x{}",
+                        t.kick_us, t.ta_us, t.d3_us, t.woke_us, target_va, size.0, size.1,
                     );
                     (FenceWait::Signalled, kicked.checked_sub(Duration::from_micros(t.d3_us)).unwrap_or(kick_start))
                 }
                 Err(ExecError::Hang { what, after_us, timed_out, timing, picture_read }) => {
                     if picture_read {
                         let sm0 = self.exec.target_bytes(8).unwrap_or_default();
-                        klog!(
-                            "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} picture_read={picture_read} sm0={sm0:02x?} target_va={:#x} size={}x{}",
-                            timing.kick_us, timing.ta_us, timing.d3_us, target_va, size.0, size.1,
+                        eprintln!(
+                            "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} woke_us={} picture_read={picture_read} sm0={sm0:02x?} target_va={:#x} size={}x{}",
+                            timing.kick_us, timing.ta_us, timing.d3_us, timing.woke_us, target_va, size.0, size.1,
                         );
                     } else {
-                        klog!(
-                            "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} picture_read={picture_read} target_va={:#x} size={}x{}",
-                            timing.kick_us, timing.ta_us, timing.d3_us, target_va, size.0, size.1,
+                        eprintln!(
+                            "smelt-hybrid: replay-kick: hang what={what} after_us={after_us} timed_out={timed_out} kick_us={} ta_us={} d3_us={} woke_us={} picture_read={picture_read} target_va={:#x} size={}x{}",
+                            timing.kick_us, timing.ta_us, timing.d3_us, timing.woke_us, target_va, size.0, size.1,
                         );
                     }
                     (if timed_out { FenceWait::TimedOut } else { FenceWait::Failed }, kick_start)

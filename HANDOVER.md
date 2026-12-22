@@ -398,12 +398,31 @@ the job's target is the `AHardwareBuffer` the app shows. No iDroid change was ne
 Time per frame (medians): on the executor 11 ms before the present (texture copy 6 ms, placing and binding the rest), then 17-18 ms in the reader
 (`run_replay` 15 ms, patching 2 ms; GPU 1.5 ms).
 
-Next: (1) keep the contexts, heaps and buffers between frames and rewrite only what changes (most of `run_replay`'s 15 ms); (2) import the frame's memory
-instead of copying it (this also settles the partial-update question if the import is fenced); (3) the general push layout, so `fixed_vert_lph_spc` +
-`fixed_frag_lph_cph` (most passes) can run. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `screen.sh NAME SECONDS MARK` (this mode; `SWIPE=0` leaves the phone
-to the person), `go.sh` (shadow), `motion.sh` (shadow while swiping), `replace.sh`, `free.sh`, `stat.py`, `png.py`, `ab.sh` / `abrel.sh` (builds). Each takes
-the lock and cleans up. Unproven leads: a c0-alone CLEAR goes through `passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook
-may wait for each other on one completion thread.
+### One session for all frames: `shadow118`, `shadow119` (2026-12-22 05:13, 05:16). STOPPED at the 5 ms limit
+
+`draw::job::Session` (`platform/src/pvrexec.rs`) makes the connection, contexts, free lists and about 45 buffers once and writes only changed words. The
+part in the reader fell from 17-18 ms to 5-8 ms (the job itself: median 3.6 ms). Over 100 frames were right (screenshots).
+- **The GPU writes three of the prepared buffers** (0x8000020000, 21000, 22000: tail pointers and region data). The session finds them by reading back after
+  the first three frames and writes them whole before each kick.
+- The guest's frame goes through a ring of four regions that stay mapped (`guest_tex::RING`).
+- Fence times are now the kernel's (`SYNC_IOC_FILE_INFO`), not this thread's wake-up.
+- **Both runs ended at the 5 ms rule.** `shadow118`: frame 2, 6.0 ms by this thread's clock (cause open: late wake-up or slow GPU). `shadow119`: after more than
+  100 frames, by the kernel's clock; the exact value was not logged (it is now). Each job did finish. Of the first 100 frames of `shadow119` the slowest took
+  2.6 ms. Likely cause, not proven: our job waits behind Vulkan's on the shared GPU. `PHONE-STOP` is written; the user decides about the limit.
+
+Ready, not run on the phone: `SMELT_ALONE=1` (default in `screen.sh`). After 30 good frames in a row Vulkan is no longer given the display pass's draw; a frame
+Smelt misses gives it back at once and is counted. It needs the second iDroid patch (local commit, `offload-Smelt-can-draw-a-pass-alone.patch`). Also new: the
+kicker has its own lock, and nothing is prepared once the screen mode is off (it slowed Vulkan before).
+
+Frames a second did not rise much yet (25-43 while swiping): the commit still waits for the executor, 7.7 ms median, of which the texture copy is 6.5 ms.
+Other suspects, not measured: the linear buffer without compression, sharing the GPU, and the phone at 17 % without power.
+
+Next: (1) after the user's answer about the limit, `screen.sh` with `SMELT_ALONE`; (2) import the frame's memory instead of copying it (this also settles the
+partial-update question if the import is fenced); (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run. Only when
+Smelt draws those does Vulkan's work go away; until then this cannot be faster than Vulkan. Scripts in `$PVRSP/hybrid/shadow1/tools/`: `screen.sh NAME SECONDS
+MARK` (`SWIPE=0` leaves the phone to the person, `ALONE=0` keeps Vulkan's draw), `sstat.py NAME`, `go.sh` (shadow), `motion.sh` (shadow while swiping),
+`replace.sh`, `free.sh`, `stat.py`, `png.py`, `ab.sh` / `abrel.sh` (builds). Each takes the lock and cleans up. Unproven leads: a c0-alone CLEAR goes through
+`passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
 
 ### Direction (the user, 2026-12-22)
 

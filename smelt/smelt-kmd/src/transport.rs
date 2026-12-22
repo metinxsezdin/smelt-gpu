@@ -24,7 +24,20 @@ pub trait Transport {
     fn open_timeline(&self, name: &[u8; 32]) -> Result<i32, Errno>;
     /// Waits for a sync_file fd: Ok(true) when signalled within `timeout_ms`.
     fn poll(&self, fd: i32, timeout_ms: i32) -> Result<bool, Errno>;
+    /// When the kernel marked a signalled fence done (CLOCK_MONOTONIC, ns); None if it cannot say.
+    fn signalled_at(&self, _fd: i32) -> Option<u64> {
+        None
+    }
     fn close(&self, fd: i32);
+}
+
+/// CLOCK_MONOTONIC now, ns: the clock of [`Transport::signalled_at`].
+#[cfg(unix)]
+pub fn monotonic_ns() -> u64 {
+    let mut t = [0i64; 2];
+    // SAFETY: a timespec of two 64-bit values, as on every 64-bit target here. Clock 1 is CLOCK_MONOTONIC on Linux.
+    unsafe { sys::clock_gettime(1, t.as_mut_ptr()) };
+    t[0] as u64 * 1_000_000_000 + t[1] as u64
 }
 
 /// One recorded bridge call.
@@ -185,6 +198,29 @@ mod sys {
         pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
         pub fn poll(fds: *mut PollFd, n: NfdsT, timeout: c_int) -> c_int;
         pub fn close(fd: c_int) -> c_int;
+        pub fn clock_gettime(clock: c_int, t: *mut i64) -> c_int;
+    }
+    /// SYNC_IOC_FILE_INFO, `_IOWR('>', 4, struct sync_file_info)` (linux/sync_file.h).
+    pub const SYNC_IOC_FILE_INFO: c_ulong = 0xc038_3e04;
+    #[repr(C)]
+    pub struct SyncFileInfo {
+        pub name: [u8; 32],
+        pub status: i32,
+        pub flags: u32,
+        pub num_fences: u32,
+        pub pad: u32,
+        pub fences: u64,
+    }
+    // The sizes in the uapi header; the first is also in the request number.
+    const _: () = assert!(size_of::<SyncFileInfo>() == 0x38 && size_of::<SyncFenceInfo>() == 80);
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct SyncFenceInfo {
+        pub obj_name: [u8; 32],
+        pub driver_name: [u8; 32],
+        pub status: i32,
+        pub flags: u32,
+        pub timestamp_ns: u64,
     }
     pub const PROT_RW: c_int = 3;
     pub const MAP_SHARED: c_int = 1;
@@ -264,6 +300,14 @@ impl Transport for Ioctl {
         // SAFETY: one pollfd.
         let r = unsafe { sys::poll(&mut p, 1, timeout_ms) };
         if r < 0 { Err(errno()) } else { Ok(r == 1) }
+    }
+    fn signalled_at(&self, fd: i32) -> Option<u64> {
+        let mut f = [sys::SyncFenceInfo { obj_name: [0; 32], driver_name: [0; 32], status: 0, flags: 0, timestamp_ns: 0 }; 4];
+        let mut i = sys::SyncFileInfo { name: [0; 32], status: 0, flags: 0, num_fences: f.len() as u32, pad: 0, fences: f.as_mut_ptr() as u64 };
+        // SAFETY: the uapi struct and room for the four fences it names.
+        let r = unsafe { sys::ioctl(fd, sys::SYNC_IOC_FILE_INFO, &mut i) };
+        let n = (i.num_fences as usize).min(f.len());
+        (r == 0 && i.status == 1 && n > 0).then(|| f[..n].iter().map(|x| x.timestamp_ns).max()).flatten().filter(|&t| t != 0)
     }
     fn close(&self, fd: i32) {
         if fd >= 0 {

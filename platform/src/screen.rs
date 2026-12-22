@@ -34,20 +34,29 @@ pub struct Job {
 }
 
 struct State {
-    kicker: ReplayKicker,
     /// The job prepared since the last present.
     latest: Option<Job>,
     /// One entry a present, oldest first: the window image's texture and its job.
     frames: VecDeque<(u64, Option<Job>)>,
     /// Which buffer each window image was, to notice a present that never came to the reader.
     buffers: Vec<(u64, u64)>,
-    first: Option<Instant>,
-    time: Duration,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+/// Apart from the queue, so the next frame is prepared while this one is drawn.
+static KICKER: OnceLock<Mutex<ReplayKicker>> = OnceLock::new();
+static TIME: OnceLock<Duration> = OnceLock::new();
+/// The first frame's time.
+static FIRST: OnceLock<Instant> = OnceLock::new();
 static OFF: AtomicBool = AtomicBool::new(false);
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// Frames drawn in a row, back to 0 when one was not.
+static ROW: AtomicU64 = AtomicU64::new(0);
+/// Frames whose Vulkan draw was left out, and those of them that Smelt then did not draw (a visible fault).
+static ALONE: AtomicU64 = AtomicU64::new(0);
+static MISSED: AtomicU64 = AtomicU64::new(0);
+/// Frames in a row before Vulkan stops drawing the pass.
+const TRUST_AFTER: u64 = 30;
 
 /// `SMELT_SCREEN=1`.
 pub fn wanted() -> bool {
@@ -56,7 +65,43 @@ pub fn wanted() -> bool {
 }
 
 pub fn install(kicker: ReplayKicker, time: Duration) {
-    let _ = STATE.set(Mutex::new(State { kicker, latest: None, frames: VecDeque::new(), buffers: Vec::new(), first: None, time }));
+    let _ = KICKER.set(Mutex::new(kicker));
+    let _ = TIME.set(time);
+    let _ = STATE.set(Mutex::new(State { latest: None, frames: VecDeque::new(), buffers: Vec::new() }));
+}
+
+/// Whether frames are still taken (not off, and the time is not over).
+pub fn active() -> bool {
+    !OFF.load(Ordering::Relaxed) && TIME.get().is_some_and(|t| FIRST.get().is_none_or(|f| f.elapsed() <= *t))
+}
+
+/// `SMELT_ALONE=1`: asked at each draw of an offered pass. True for the display's own pass once Smelt drew
+/// [`TRUST_AFTER`] frames in a row: Vulkan then does not draw it. A frame Smelt misses gives the pass back at once.
+pub fn draws_alone(rec: &reims_vgpu_vulkan::offload::PassRecord) -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    if !*WANTED.get_or_init(|| std::env::var("SMELT_ALONE").ok().as_deref() == Some("1")) || ROW.load(Ordering::Relaxed) < TRUST_AFTER {
+        return false;
+    }
+    let present = rec.pipelines.len() == 1 && rec.pipelines.values().all(|p| p.vertex.name == crate::guest_tex::PRESENT_VERTEX);
+    if !present || !active() {
+        return false;
+    }
+    let n = ALONE.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n % 100 == 0 {
+        eprintln!("smelt-hybrid: screen: {n} frames without Vulkan's draw, {} missed", MISSED.load(Ordering::Relaxed));
+    }
+    true
+}
+
+/// A frame Smelt did not draw.
+fn missed(why: &str) {
+    let row = ROW.swap(0, Ordering::Relaxed);
+    if row >= TRUST_AFTER {
+        let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 10 {
+            eprintln!("smelt-hybrid: screen: a frame was not drawn after {row} in a row ({why}); Vulkan draws again");
+        }
+    }
 }
 
 fn off(why: &str) {
@@ -74,11 +119,11 @@ fn state() -> Option<std::sync::MutexGuard<'static, State>> {
 
 /// The executor's end: keeps `job` for the next present. The answer is always a refusal, so Vulkan's picture is not touched.
 pub fn queue(job: Job) -> Step {
-    let Some(mut s) = state() else { return Step::Refuse("screen: off".into()) };
-    let first = *s.first.get_or_insert_with(Instant::now);
-    if first.elapsed() > s.time {
-        return Step::Refuse("screen: the time is over".into());
+    FIRST.get_or_init(Instant::now);
+    if !active() {
+        return Step::Refuse("screen: off or the time is over".into());
     }
+    let Some(mut s) = state() else { return Step::Refuse("screen: off".into()) };
     s.latest = Some(job);
     Step::Refuse("screen: queued".into())
 }
@@ -120,24 +165,33 @@ fn same_buffer(seen: &mut Vec<(u64, u64)>, surface: u64, buffer: u64) -> bool {
 /// the buffer holds our picture.
 pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
     let Some(mut s) = state() else { return false };
-    let Some((surface, job)) = s.frames.pop_front() else { return false };
+    let Some((surface, job)) = s.frames.pop_front() else {
+        missed("no present for it");
+        return false;
+    };
     if !same_buffer(&mut s.buffers, surface, b.id) {
         // A present was lost or the window was made again: start over with the next one.
         s.frames.clear();
         s.buffers.clear();
-        crate::iosgpu::klog!("smelt-hybrid: screen: frame order lost, starting over");
+        missed("frame order lost, starting over");
         return false;
     }
-    let Some(job) = job else { return false };
+    let Some(job) = job else {
+        missed("no job");
+        return false;
+    };
+    drop(s);
     let began = Instant::now();
     if !vulkan_done() {
+        missed("Vulkan's fence");
         return false;
     }
     let waited = began.elapsed();
     let drawn = (|| -> Result<(), Step> {
-        s.kicker.set_format(job.format)?;
-        s.kicker.set_screen(b.fd, (b.width, b.height), b.stride)?;
-        let k = s.kicker.kick(&job.snap, &job.textures)?;
+        let mut kicker = KICKER.get().and_then(|k| k.lock().ok()).ok_or_else(|| Step::Fault("no kicker".into()))?;
+        kicker.set_format(job.format)?;
+        kicker.set_screen(b.fd, (b.width, b.height), b.stride)?;
+        let k = kicker.kick(&job.snap, &job.textures)?;
         match k.fence.wait(Duration::ZERO) {
             FenceWait::Signalled => Ok(()),
             f => Err(Step::Fault(format!("fence {f:?}"))),
@@ -145,6 +199,7 @@ pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
     })();
     match drawn {
         Ok(()) => {
+            ROW.fetch_add(1, Ordering::Relaxed);
             let n = DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 5 || n % 100 == 0 {
                 eprintln!("smelt-hybrid: screen: {n} frames drawn; this one: Vulkan's fence {} us, ours {} us", waited.as_micros(), (began.elapsed() - waited).as_micros());
@@ -155,10 +210,11 @@ pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
             true
         }
         Err(Step::Refuse(why)) => {
-            crate::iosgpu::klog!("smelt-hybrid: screen: refused: {why}");
+            missed(&why);
             false
         }
         Err(Step::Fault(why)) => {
+            missed(&why);
             off(&why);
             false
         }

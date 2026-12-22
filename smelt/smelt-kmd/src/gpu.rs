@@ -82,6 +82,10 @@ impl<'d> Fence<'d> {
     pub fn fd(&self) -> i32 {
         self.fd
     }
+    /// When the kernel marked it done (CLOCK_MONOTONIC, ns), once it is: the job's end without this thread's wake-up.
+    pub fn signalled_at(&self) -> Option<u64> {
+        self.dev.transport().signalled_at(self.fd)
+    }
     /// Ok when signalled within `timeout_ms`. Otherwise the device is poisoned (nothing is freed any more,
     /// the GPU may still use every buffer) and the error is returned.
     pub fn wait(&self, timeout_ms: i32) -> Result<()> {

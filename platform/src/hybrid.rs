@@ -58,6 +58,10 @@ pub fn record_bridge() -> Bridge {
         if only_present && !rec.pipelines.values().any(|p| p.vertex.name == crate::guest_tex::PRESENT_VERTEX) {
             return Err(no("not-present", "SMELT_ONLY_PRESENT".into()));
         }
+        // Nothing to prepare for: do not hold the commit up with the frame's copy.
+        if crate::screen::wanted() && !crate::screen::active() {
+            return Err(no("screen-off", "off or the time is over".into()));
+        }
         early.check(rec)?;
         crate::bridge::command_list(rec)
     })
@@ -1027,6 +1031,7 @@ pub fn install() {
                                     Ok(k) => {
                                         crate::screen::install(k, crate::iosgpu::kick_for());
                                         offload::set_present_route(present_hook);
+                                        offload::set_self_drawn(crate::screen::draws_alone);
                                     }
                                     Err(e) => eprintln!("smelt-hybrid: screen: no kicker ({e})"),
                                 }

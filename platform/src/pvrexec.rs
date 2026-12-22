@@ -59,6 +59,8 @@ mod draw {
             pub kick_us: u64,
             pub ta_us: u64,
             pub d3_us: u64,
+            /// When this thread saw the 3D fence, where `ta_us` and `d3_us` are the kernel's times; 0 where they are this thread's.
+            pub woke_us: u64,
         }
 
         pub enum JobError {
@@ -269,6 +271,251 @@ mod draw {
             drop(heap);
             drop(mem);
             Ok(timing)
+        }
+
+        /// How many frames' buffers are read back to learn which ones the GPU writes.
+        const LEARN: u32 = 3;
+
+        /// One prepared buffer of a session: what it should hold before a kick.
+        struct Kept {
+            va: u64,
+            words: Vec<u32>,
+            /// None: a texture-state page (written through the heap).
+            buf: Option<&'static smelt_kmd::Buffer<'static>>,
+            /// The GPU writes it (seen in the first frames): written whole before each kick.
+            gpu_writes: bool,
+        }
+
+        /// `render`'s connection, contexts, free lists and buffers, made once and used for many frames of the same layout
+        /// (the same buffers at the same addresses): each frame writes the words that changed. The frames are strictly one
+        /// after the other (each waits its fences). Everything is made for the process's life (leaked): it ends with the
+        /// process, as after a hang.
+        pub struct Session {
+            dev: &'static Device,
+            mem: &'static MemContext<'static>,
+            rctx: RenderContext<'static>,
+            sets: Vec<HwrtSet<'static>>,
+            sync: SyncBlock<'static>,
+            heap: Option<smelt_kmd::TextureStateHeap<'static>>,
+            kept: Vec<Kept>,
+            imports: Imports<'static>,
+            /// (GPU address, host address, bytes, index in `imports`).
+            wraps: Vec<(u64, u64, u64, usize)>,
+            contexts: (Vec<u8>, Vec<u8>),
+            hidden: Vec<(u64, u64)>,
+            frames: u32,
+        }
+        // SAFETY: the raw pointers inside (CPU mappings, host addresses) belong to the session alone, which is used under the
+        // executor's lock by one thread at a time; the kernel calls take no thread's identity.
+        unsafe impl Send for Session {}
+
+        const TS: (u64, u64) = (0xf0_0001_0000, 0x4000_0000);
+        fn is_ts(b: &smelt_cmd::snap::Buf) -> bool {
+            b.flags >> 63 != 0 && b.va >= TS.0 && b.va < TS.0 + TS.1
+        }
+        /// `hidden(d)` without the target and, with texture-state pages in the snapshot, without that window (as `render`).
+        fn gpu_only(d: &Desc, snap: &Snapshot) -> Vec<(u64, u64, u64, &'static str)> {
+            let ts = snap.bufs.iter().any(is_ts);
+            hidden(d).into_iter().filter(|h| h.0 != d.layout.image && !(ts && h.0 >= TS.0 && h.0 < TS.0 + TS.1)).collect()
+        }
+        fn overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+            a.0 < b.0 + b.1 && b.0 < a.0 + a.1
+        }
+        /// The snapshot's buffers a session holds: those `render` allocates, in order.
+        fn wanted<'s>(d: &Desc, snap: &'s Snapshot, hidden: &[(u64, u64, u64, &'static str)]) -> Vec<&'s smelt_cmd::snap::Buf> {
+            let image = (d.layout.image, d.layout.image_size);
+            snap.bufs.iter().filter(|b| {
+                let r = (b.va, 4 * b.words.len() as u64);
+                is_ts(b) || !(overlap(r, image) || overlap(r, (VA_SPILL, 0x24_0000)) || hidden.iter().any(|h| overlap(r, (h.0, h.1))))
+            }).collect()
+        }
+
+        impl Session {
+            pub fn new(dev: Device, d: &Desc, snap: &Snapshot) -> std::result::Result<Session, JobError> {
+                let dev: &'static Device = Box::leak(Box::new(dev));
+                let mem: &'static MemContext<'static> = Box::leak(Box::new(MemContext::new(dev)?));
+                for i in 0..16u32 {
+                    let h = mem.open_heap(i)?;
+                    if h.base != smelt_kmd::abi::HEAP_BASES[i as usize] {
+                        return Err(Error::HeapLayout { index: i, base: h.base }.into());
+                    }
+                }
+                let bufs: &'static BufferSet<'static> = Box::leak(Box::new(BufferSet::new()));
+                let hid = gpu_only(d, snap);
+                for &(va, size, flags, name) in &hid {
+                    bufs.add(mem.alloc(Place::At(va), size, flags, name)?);
+                }
+                let pages: Vec<u32> = (1..=0x17f).collect();
+                bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
+                let mut kept = Vec::new();
+                for b in wanted(d, snap, &hid) {
+                    let size = 4 * b.words.len() as u64;
+                    let buf = if is_ts(b) {
+                        None
+                    } else {
+                        if size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30 {
+                            return Err(input(format!("session: buffer {:#x}", b.va)).into());
+                        }
+                        let flags = if b.flags >> 32 != 0 { 0x333 } else { b.flags };
+                        let g = bufs.add(mem.alloc(Place::At(b.va), size, flags, SUB)?);
+                        if !g.write_bytes(0, &bytes(&b.words)) || g.read(b.words.len() - 1) != b.words.last().copied() {
+                            return Err(input(format!("session: readback of buffer {:#x}", b.va)).into());
+                        }
+                        Some(g)
+                    };
+                    kept.push(Kept { va: b.va, words: b.words.clone(), buf, gpu_writes: false });
+                }
+                if d.target.fbc() {
+                    mem.invalidate_fbsc_table(1)?;
+                }
+                let contexts = (bytes(&snap.parts["ctxF"]), bytes(&snap.parts["ctxG"]));
+                let rctx = RenderContext::new(mem, &RenderContextDesc { priority: 1, flags: 0, frag_state: &contexts.0, geom_state: &contexts.1,
+                    max_3d_deadline_ms: 0xffff_ffff, max_ta_deadline_ms: 0xffff_ffff, ccb_size: 0 })?;
+                let pm: &'static BufferSet<'static> = Box::leak(Box::new(BufferSet::new()));
+                let pm_global = pm.add(mem.alloc(Place::At(0xfa_4000_0000), 0x41000, PM_FLAGS, PM)?);
+                let fl_global: &'static FreeList<'static> = Box::leak(Box::new(FreeList::new(mem, pm_global, None, 0x100, 0xd, 0x200, 0x10000)?));
+                let sync = SyncBlock::new(dev)?;
+                let mut sets = Vec::new();
+                for i in 0..3 {
+                    let fl_buf = pm.add(mem.alloc(Place::At(PM_FL[i]), 0x1000, PM_FLAGS, PM)?);
+                    let fl_local = FreeList::new(mem, fl_buf, Some(fl_global), 0, 0, 0x4a, 0x60)?;
+                    let ml = pm.add(mem.alloc(Place::At(PM_ML[i]), 0x2000, 0x400_0103, "MLIST")?);
+                    let st = pm.add(mem.alloc(Place::At(PM_ST[i]), 0x1000, 0x400_4103, "PMRenderStateBuffer")?);
+                    sets.push(HwrtSet::new(mem, ml, st, &TAIL_PTR[i..i + 1], fl_local, fl_global)?);
+                }
+                let heap = if kept.iter().any(|k| k.buf.is_none()) { Some(smelt_kmd::TextureStateHeap::new(mem)?) } else { None };
+                if let Some(h) = &heap {
+                    for k in kept.iter().filter(|k| k.buf.is_none()) {
+                        h.write(k.va, &k.words)?;
+                    }
+                }
+                Ok(Session { dev, mem, rctx, sets, sync, heap, kept, imports: Imports::new(mem, GUEST_WINDOW, WRAP_FLAGS), wraps: Vec::new(),
+                    contexts, hidden: hid.iter().map(|h| (h.0, h.1)).collect(), frames: 0 })
+            }
+
+            /// Whether `snap` for `d` has this session's buffers and contexts, so only words differ.
+            pub fn fits(&self, d: &Desc, snap: &Snapshot) -> bool {
+                let hid = gpu_only(d, snap);
+                let w = wanted(d, snap, &hid);
+                self.hidden.iter().copied().eq(hid.iter().map(|h| (h.0, h.1)))
+                    && w.len() == self.kept.len()
+                    && w.iter().zip(&self.kept).all(|(b, k)| b.va == k.va && b.words.len() == k.words.len())
+                    && self.contexts == (bytes(&snap.parts["ctxF"]), bytes(&snap.parts["ctxG"]))
+            }
+
+            /// One frame into the dma-buf `screen`. A guest texture is wrapped the first time it is seen and cleaned each time.
+            ///
+            /// # Safety
+            /// Each of `textures` (GPU address, host address, bytes) is a live mapping that stays for the process's life.
+            pub unsafe fn frame(&mut self, d: &Desc, snap: &Snapshot, textures: &[(u64, *mut u8, u64)], screen: i32, wait_ms: i32, hang_us: u64,
+                total_us: u64) -> std::result::Result<Timing, JobError> {
+                for (b, k) in wanted(d, snap, &gpu_only(d, snap)).into_iter().zip(&mut self.kept) {
+                    let Some(g) = k.buf else {
+                        if b.words != k.words {
+                            self.heap.as_ref().ok_or_else(|| input("session: no texture-state heap"))?.write(k.va, &b.words)?;
+                            k.words.clone_from(&b.words);
+                        }
+                        continue;
+                    };
+                    for (i, (&new, old)) in b.words.iter().zip(&mut k.words).enumerate() {
+                        if new != *old || k.gpu_writes {
+                            g.write(i, new);
+                            *old = new;
+                        }
+                    }
+                }
+                for &(va, ptr, len) in textures {
+                    let i = match self.wraps.iter().find(|w| (w.0, w.1, w.2) == (va, ptr as u64, len)) {
+                        Some(w) => w.3,
+                        None => {
+                            // SAFETY: the caller's contract.
+                            let i = unsafe { self.imports.import_at(va, ptr, len) }?.region;
+                            self.wraps.push((va, ptr as u64, len, i));
+                            i
+                        }
+                    };
+                    let b = self.imports.buffer(i).ok_or_else(|| input("session: wrap"))?;
+                    b.cache_op(smelt_kmd::CacheOp::Clean, ptr, 0, len)?;
+                }
+                let target = self.mem.import_dmabuf(Place::At(d.layout.image), screen, d.layout.image_size, SCREEN_FLAGS, "Screen")?;
+                for k in 0..2 {
+                    self.sync.set(4 + k, 0)?;
+                }
+                let t = {
+                    let (tla, tl3) = (Timeline::new(self.dev, "smelt-TA")?, Timeline::new(self.dev, "smelt-3D")?);
+                    let ta = smelt_cmd::build::ta(d, self.sync.fw_addr() + 0x10).bytes();
+                    let d3 = bytes(&snap.parts["3D"]);
+                    let t0 = Instant::now();
+                    let t0_ns = smelt_kmd::transport::monotonic_ns();
+                    let us = |t: Instant| t.duration_since(t0).as_micros() as u64;
+                    let (fta, f3d) = self.rctx.kick(&RenderKick {
+                        hwrt: &self.sets[2], sync: &self.sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
+                        update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: self.frames + 1,
+                    })?;
+                    let mut t = Timing { kick_us: us(Instant::now()), ..Timing::default() };
+                    let late = |what, t: Timing| JobError::Hang { what, after_us: us(Instant::now()), timed_out: true, timing: t, picture_read: false };
+                    if fta.wait(wait_ms).is_err() {
+                        std::mem::forget(target);
+                        return Err(late("TA", t));
+                    }
+                    t.ta_us = us(Instant::now());
+                    if f3d.wait(wait_ms).is_err() {
+                        std::mem::forget(target);
+                        return Err(late("3D", t));
+                    }
+                    t.d3_us = us(Instant::now());
+                    // The limits are the GPU's: the kernel's own times of the two fences, where it gives them, not when the
+                    // scheduler let this thread run again.
+                    if let (Some(a), Some(b)) = (fta.signalled_at(), f3d.signalled_at()) {
+                        t.woke_us = t.d3_us;
+                        t.ta_us = a.saturating_sub(t0_ns) / 1000;
+                        t.d3_us = b.saturating_sub(t0_ns) / 1000;
+                    }
+                    t
+                };
+                if t.d3_us.saturating_sub(t.kick_us) > hang_us || t.d3_us > total_us {
+                    // The same limits as `render`: the frame came, too late.
+                    self.dev.poison(Error::FenceTimeout("render signalled after the hang limit"));
+                    std::mem::forget(target);
+                    return Err(JobError::Hang { what: "3D", after_us: t.d3_us, timed_out: false, timing: t, picture_read: false });
+                }
+                drop(target);
+                self.frames += 1;
+                if self.frames <= LEARN {
+                    self.learn();
+                }
+                Ok(t)
+            }
+
+            /// Finds the buffers the GPU wrote in the frame just done.
+            fn learn(&mut self) {
+                for k in self.kept.iter_mut().filter(|k| !k.gpu_writes) {
+                    let Some(g) = k.buf else { continue };
+                    let n = (0..k.words.len()).filter(|&i| g.read(i) != Some(k.words[i])).count();
+                    if n > 0 {
+                        k.gpu_writes = true;
+                        eprintln!("smelt-hybrid: session: the GPU wrote {n} words of buffer {:#x} ({:#x} bytes): written anew each frame", k.va, 4 * k.words.len());
+                    }
+                }
+            }
+        }
+
+        #[cfg(test)]
+        mod session_tests {
+            use super::*;
+            use smelt_cmd::snap::Buf;
+
+            /// The buffers a session keeps are `render`'s: none under the target, the spill buffer or a GPU-only buffer.
+            #[test]
+            fn a_session_keeps_the_buffers_render_allocates() {
+                let d = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Rgba8 });
+                let b = |va, flags| Buf { va, flags, words: vec![0; 0x400] };
+                let hid = hidden(&d);
+                let snap = Snapshot { parts: Default::default(), bufs: vec![b(0xda_0001_a000, 0x333), b(d.layout.image + 0x1000, 0x333), b(VA_SPILL, 0x333),
+                    b(hid[0].0, 0x333), b(TS.0, 1 << 63 | 0x1833)] };
+                let got: Vec<u64> = wanted(&d, &snap, &gpu_only(&d, &snap)).iter().map(|b| b.va).collect();
+                assert_eq!(got, [0xda_0001_a000, TS.0]);
+            }
         }
     }
 }
@@ -503,6 +750,9 @@ pub(crate) struct State {
     runs: Vec<Run>,
     /// After a hang: kept for good (never unmapped).
     kept: Vec<std::sync::Arc<HostRegion>>,
+    /// The screen's session ([`PvrExecutor::run_screen`]) and how many were made.
+    session: Option<draw::job::Session>,
+    sessions: u32,
 }
 
 /// Runs one simple render pass per command buffer on the GPU (module doc).
@@ -532,7 +782,7 @@ impl PvrExecutor {
             wait_ms: 1000,
             hang_us: 5000,
             total_us: 20000,
-            state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new() }),
+            state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new(), session: None, sessions: 0 }),
         }
     }
     /// True after a hang: nothing runs any more.
@@ -781,6 +1031,46 @@ impl PvrExecutor {
                 Err(ExecError::Kmd(e.to_string()))
             }
         }
+    }
+
+    /// The most sessions of one process: each holds its GPU memory until the process ends.
+    const MAX_SESSIONS: u32 = 4;
+
+    /// As `run_replay_to` into the dma-buf `screen`, in a session kept between frames (`draw::job::Session`): the contexts and
+    /// buffers are made once. `textures` must be regions kept for good (`guest_tex`'s ring).
+    pub fn run_screen(&self, d: &Desc, snap: &Snapshot, textures: &[(u64, std::sync::Arc<HostRegion>)], screen: i32) -> Result<Timing, ExecError> {
+        let mut st = self.state.lock();
+        if st.hung {
+            return Err(ExecError::Hung);
+        }
+        d.check().map_err(|e| ExecError::Target(e.to_string()))?;
+        let kmd = |e: draw::job::JobError| match e {
+            draw::job::JobError::Kmd(e) => ExecError::Kmd(e.to_string()),
+            draw::job::JobError::Hang { what, after_us, timed_out, timing, picture_read } => ExecError::Hang { what, after_us, timed_out, timing, picture_read },
+        };
+        if !st.session.as_ref().is_some_and(|s| s.fits(d, snap)) {
+            if st.sessions >= Self::MAX_SESSIONS {
+                return Err(ExecError::Region(format!("{} sessions made: the layout keeps changing", st.sessions)));
+            }
+            let t = (self.transport)().map_err(ExecError::Kmd)?;
+            let dev = Device::connect(t).map_err(|e| ExecError::Kmd(e.to_string()))?;
+            st.sessions += 1;
+            if let Some(old) = st.session.take() {
+                std::mem::forget(old);
+            }
+            let new = draw::job::Session::new(dev, d, snap).map_err(kmd)?;
+            eprintln!("smelt-hybrid: session {} made", st.sessions);
+            st.session = Some(new);
+        }
+        let tex: Vec<(u64, *mut u8, u64)> = textures.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
+        let (wait, hang, total) = (self.wait_ms, self.hang_us, self.total_us);
+        let Some(s) = st.session.as_mut() else { return Err(ExecError::Hung) };
+        // SAFETY: the regions are the ring's, which are never unmapped (this function's contract).
+        let r = unsafe { s.frame(d, snap, &tex, screen, wait, hang, total) };
+        if r.is_err() {
+            st.hung = true;
+        }
+        r.map_err(kmd)
     }
 
     fn run_prepared_in(&self, d: &Desc, snap: &Snapshot, tex: &crate::objects::PvrTexture, tex_state: &[(u64, Vec<u32>)], state: &mut State) -> Result<Timing, ExecError> {
