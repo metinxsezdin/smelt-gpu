@@ -143,43 +143,45 @@ pass (`PassRecord::before`) is ready once the turn is taken.
 
 ## What the first run and the recording say about sharing
 **shimg1 [phone]:** `SMELT_SHARED_IMAGES=1` works, screenshots right (the frame rate it was compared by is mostly without the hook, see below). No image of a new kind was made after iOS had started, and fewer than 200 in all. Its log has no `smelt-shared: passes` line: the hook turned itself off
-10 s in (an answer past `SMELT_HYBRID_TIMEOUT_MS`).
+10 s in. With `SMELT_UI=0` and no turns the old executor (`SmeltOffload`) runs, which asks the vendor's compiler on the hook's own thread before it answers (479 ms a pass on average, against a limit of 500). The UI path and the turns'
+probe answer at once and compile elsewhere: no `hook off` in turn1, ui9, mips2, own1 or cache1.
 
-**The recording** (`ui_census --shared`; 17,035 passes, `plan` takes 6,418 that the hook hands over):
+**turn1 [phone]:** Vulkan handed 20 passes over and took them back. The CPU saw every word of the 780x1740 target, held 5.8 ms on average, most of it our own look. Two turns ended `Failed`: the hook's executor had no room for the pass
+(one waits at most), so nothing was encoded and nothing waited. The log now names the reason of every turn that ends neither `Untouched` nor `Drawn`.
+
+**The recording** (`ui_census --shared`, feature `levels`; 17,035 passes; the hook offers those with a 4-byte colour 0, `plan` takes 11,746):
 | | Passes |
 |---|---|
-| Colour 0 shared | 4,741; the other 1,677 draw level 0 of a texture with levels |
-| Every sampled texture shared | 2,575 |
-| Both | **898 (14 %)**; 189 of them (3 %) at a target size we have words for |
+| Colour 0 shared | 4,741; the other **7,005 draw into a texture with levels** |
+| Every sampled texture shared | 2,575; of the others 5,708 lack nothing but textures with levels |
+| Both | **898 (8 %)**; 189 of them (2 %) at a target size we have words for |
 
 - **What refuses the most is in no refusal count:** iDroid asks for shared memory for colour targets and IOSurfaces alone. Images iOS uploads (icons, glyph masks: A8, R8, BGRA8, RGBA8, RGBA16F) are never asked for.
-- `memoryless` and `format` cost none of these passes: memoryless attachments never reach memory. `levels` does, and rows cannot hold levels.
+- `memoryless` and `format` cost none of these passes: memoryless attachments never reach memory. **`levels` does, the most of all:** iOS's blur chains, format 80 with 3 to 6 levels. Rows cannot hold levels, so they need another way of sharing.
 - **So not every source should have to be shared.** Copies recorded *before* the hand-over are ready when the turn begins, as the copy of a loaded target already is. With the unshared sources copied there, the target alone must be
-  shared: 4,741 passes instead of 898, and **3,737 instead of 189** at a target size we have words for (58 % of all we take, not 3 %). Not written: the next step.
+  shared: 4,741 passes instead of 898, and **3,737 instead of 189** at a target size we have words for (32 % of all we take, not 2 %). Not written: the next step.
 - **Time of a make:** the log's "us a make" is a running mean. Taken apart, single makes took 0.4 to 3.8 ms, and ten in a row 8.4 ms (line 300-310): half a frame at 60 Hz, all of it at 120 Hz. It *can* cost a frame when something opens. shimg1
   opened no app, so whether it does was not seen. Hardware buffers kept for reuse by size and format would cure it.
 
 ## Not proven
-- On the phone nothing but `SMELT_SHARED_IMAGES=1` ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
+- On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
-- The turn: that rt's hold, the hand-over to FOREIGN and the taking back do on PowerVR what the source says; what a turn costs (how long a hold takes, what holding every queue does to the frame rate);
-  that iOS sends its UI passes in command buffers where a turn comes within 100 ms of the pass's end. Offline only the rules are tested, with events of a test's own. rt's own test of the hold
-  (`every_device_holds_all_later_commits_at_another_drivers_turn`) needs a Vulkan device and was compiled, not run.
+- The turn: what a hold costs without our look, and with a job of ours; that Vulkan goes on after the limit (run 3). rt's own test of the hold (`every_device_holds_all_later_commits_at_another_drivers_turn`) needs a Vulkan device
+  and was compiled, not run.
 - The fifth change on PowerVR; what a segment of its own costs for every pass into a shared target. rt's test of it (`every_device_draws_a_pass_unless_another_driver_drew_it`) was compiled, not run.
-- Whether the CPU may map a gralloc dma-buf to compare it (`look`). If not, the log says so and a DIFFERENT stays open.
 - Scaled filtering is right in the vendor's pictures; our own job never did it on such a source.
 
 ## First runs, in this order
-1. **The black frame**: done, shadow131 and shadow132.
-2. **Shared images alone**: done, shimg1.
-3. **Turns without a job of ours:** `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI_TURN=end SMELT_UI_TURN_MAX=20 SMELT_UI_TURN_FROM=300` (library with feature `turn`; the first 300 passes that could have a turn go by, for the boot's are blank). Nothing is submitted by us and nothing of
-   iOS's is written. The log must show `turn: on, after passes, at most 300ms each`, `probe: End`, up to 20 times `pass N: After, Vulkan came after ..., in time: true; ... the CPU sees X of Y words not zero`, X above 0 in some of them (the first passes may be blank), and
-   `over: Smelt(Untouched)`; no `STOP`, and in every turn run no `hook off`: after that no turn is given. iOS must look right and stay smooth.
-4. **The same before the passes:** `SMELT_SHARED_TURN=instead`. `pass N: Instead, ...`, the sums say `0 passes left out`. Vulkan draws every pass behind its turn, so a wrong picture here is iDroid's half alone.
-   X may be 0: the CPU looks before the pass. Compare the frame rate with run 3: every pass into a shared target gets a segment of its own.
-5. **The limit:** as 4 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=1`. One pause of 0.3 s; `over: Limit(true)`, then `STOP: no more turns`; the picture right, iOS goes on.
-6. **Beside, in a turn:** `SMELT_SHARED_TURN=1 SMELT_UI=1 SMELT_UI_LOAD=1 SMELT_UI_TURN=beside SMELT_UI_MAX=6` (needs `uilive-turn.diff`). `turn: EQUAL` for a shape that came out equal by copies. Our target, their sources; nothing of iOS's is
-   written. Only passes with every source shared and a known size get here (3 % in the recording): the summary's `shared-copy` and `shared-target-size` say how many did not.
-7. **Into iOS's own image, over Vulkan's picture:** `SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`, only after 3 to 6 and with **the user's yes for that run**. CLEAR passes; a shape is drawn there only once it came out equal, at that size and not of one colour, in a turn of the same
+1. **Shared images alone**: done, shimg1. (Before it the black frame: shadow131, shadow132.)
+2. **Turns without a job of ours**: done, turn1. `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI_TURN=end SMELT_UI_TURN_MAX=20 SMELT_UI_TURN_FROM=300` (library with feature `turn`; the first 300 passes that could have a
+   turn go by, for the boot's are blank). Nothing is submitted by us and nothing of iOS's is written. The log must show `turn: on, after passes, at most 300ms each`, `probe: End`, up to 20 times `pass N: After, Vulkan came after ...,
+   in time: true; ... the CPU sees X of Y words not zero`, X above 0 in some of them, and `over: Smelt(Untouched)`; no `STOP`, and in every turn run no `hook off`: after that no turn is given. iOS must look right and stay smooth.
+3. **The limit:** as 2 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=1`. One pause of 0.3 s; `pass N: taken after ..., and kept for good`, `over: Limit(true)`, then `turn: STOP: no more turns`; the picture right, iOS goes on.
+4. **Beside, in a turn:** `SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI=1 SMELT_UI_LOAD=1 SMELT_UI_TURN=beside SMELT_UI_MAX=24 SMELT_UI_EACH=4`. Each shape is compared by copies until it is equal, from then on in turns alone.
+   `submit N: turn: pass ... beside, K textures in place`, then `submit N: turn: EQUAL`. Our target, their sources; nothing of iOS's is written. Only passes with every source shared and a known size get here (2 % in the recording): the
+   summary's `shared-copy`, `shared-target-size` and `turn-load` say how many did not.
+5. **Turns before the passes, without a job:** as 2 with `SMELT_SHARED_TURN=instead`. `pass N: Instead, ...`, the sums say `0 passes left out`. Vulkan draws every pass behind its turn, so a wrong picture here is iDroid's half alone.
+   X may be 0: the CPU looks before the pass. Compare the frame rate with run 2: every pass into a shared target gets a segment of its own.
+6. **Into iOS's own image, over Vulkan's picture:** `SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`, only after 2 to 5 and with **the user's yes for that run**. CLEAR passes; a shape is drawn there only once it came out equal, at that size and not of one colour, in a turn of the same
    process. A turn refused before our submit leaves Vulkan's picture; one that breaks off after it may leave a mixture until iOS draws again.
-8. **In Vulkan's stead:** `SMELT_SHARED_TURN=instead SMELT_UI_TURN=into`, with **a yes of its own**. `DRAWN into iOS's image, Instead`, and `N passes left out of Vulkan's work`. If it breaks off, Vulkan draws the pass.
+7. **In Vulkan's stead:** `SMELT_SHARED_TURN=instead SMELT_UI_TURN=into`, with **a yes of its own**. `DRAWN into iOS's image, Instead`, and `N passes left out of Vulkan's work`. If it breaks off, Vulkan draws the pass.
