@@ -647,6 +647,7 @@ fn record(name: &str) -> Option<(PassRecord, [u8; 32])> {
                     raster_sample_count: 1,
                     depth_pixel_format: 0,
                     stencil_pixel_format: 0,
+                    #[cfg(feature = "ui")] write_masks: vec![], #[cfg(feature = "ui")] steps: vec![], #[cfg(feature = "ui")] push: None,
                 }));
             }
             "pass" => {
@@ -660,7 +661,7 @@ fn record(name: &str) -> Option<(PassRecord, [u8; 32])> {
                 "vb" => RecCmd::VertexBuffer { buffer: id(f[2]), offset: n(f[3]), index: n(f[4]) },
                 "fb" => RecCmd::FragmentBuffer { buffer: id(f[2]), offset: n(f[3]), index: n(f[4]) },
                 "tex" => RecCmd::FragmentTexture { texture: Some(id(f[2])), index: n(f[3]) },
-                "smp" => RecCmd::FragmentSampler { filters: Some(samplers[f[2]]), index: n(f[3]) },
+                "smp" => RecCmd::FragmentSampler { filters: Some(samplers[f[2]]), index: n(f[3]), #[cfg(feature = "ui")] sampler: None },
                 "viewport" => RecCmd::Viewport(std::array::from_fn(|k| f[2 + k].parse::<f64>().unwrap().to_bits())),
                 "scissor" => RecCmd::Scissor([n(f[2]), n(f[3]), n(f[4]), n(f[5])]),
                 "drawidx" => RecCmd::DrawIndexed { primitive: n(f[2]), count: n(f[3]), index_type: n(f[4]), buffer: id(f[5]), offset: n(f[6]) },
