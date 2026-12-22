@@ -389,8 +389,9 @@ impl<'d> MemContext<'d> {
         })
     }
 
-    /// 11.0 PHYSMEMIMPORTDMABUF: a dma-buf fd becomes a GPU buffer. The kernel reports the size; `size` (whole
-    /// pages) is how much to map and must not exceed it. The caller keeps and closes `fd`.
+    /// 11.0 PHYSMEMIMPORTDMABUF: a dma-buf fd becomes a GPU buffer of all its `size` bytes: 6.16 maps a PMR whole or not at all
+    /// (devicemem_server.c `DevmemIntMapPMR`: PMR_LogicalSize == the reservation's length, else INVALID_PARAMS, 3: shadow125).
+    /// Another size than the one the kernel reports for it is refused here, before 6.16. The caller keeps and closes `fd`.
     pub fn import_dmabuf(&self, place: Place, fd: i32, size: u64, flags: u64, name: &str) -> Result<Buffer<'_>> {
         if fd < 0 {
             return Err(Error::Input(format!("bad dma-buf fd {fd}")));
@@ -402,9 +403,9 @@ impl<'d> MemContext<'d> {
             let mut o = abi::OutImportDmaBuf::default();
             self.dev.call(&abi::IMPORT_DMABUF, &ii, &mut o)?;
             let (got, pmr) = (o.size, o.pmr);
-            if got < size {
+            if got != size {
                 self.dev.release(&abi::PMR_UNREF, pmr);
-                return Err(Error::Input(format!("dma-buf holds {got:#x} bytes, {size:#x} wanted")));
+                return Err(Error::Input(format!("dma-buf holds {got:#x} bytes, {size:#x} wanted: it is mapped whole or not at all")));
             }
             Ok((pmr, got))
         })

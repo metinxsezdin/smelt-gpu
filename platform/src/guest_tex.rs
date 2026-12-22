@@ -117,6 +117,10 @@ const FRAMES_VA: u64 = GUEST_TEX_BASE_VA + RING_LEN as u64 * RING_STEP;
 #[cfg(feature = "hybrid")]
 const FRAMES_MOST: usize = 8;
 
+/// All the GPU addresses the frames' textures may take, the ring's and the dma-bufs'.
+#[cfg(feature = "hybrid")]
+pub const PLACES: std::ops::Range<u64> = GUEST_TEX_BASE_VA..FRAMES_VA + FRAMES_MOST as u64 * RING_STEP;
+
 /// The dma-bufs' GPU addresses by number (`offload::LateDmaBuf::id`), the least recently used first.
 #[cfg(feature = "hybrid")]
 struct Frames(Vec<(u64, u64)>);
@@ -160,8 +164,9 @@ pub fn late_dmabufs(textures: &[(u64, Arc<HostRegion>)], changes: &[(u64, Vec<u3
         };
         let from = fill.late.wait(LATE_WAIT)?;
         let Some(d) = from.dmabuf else { return Ok(None) };
-        let len = (fill.row * fill.rows).next_multiple_of(4096);
-        let entry = frame_fits(fill, &from, &d, len).and_then(|()| {
+        // The whole dma-buf: the kernel maps no part of one (`MemContext::import_dmabuf`).
+        let len = d.size as usize;
+        let entry = frame_fits(fill, &from, &d).and_then(|()| {
             let va = FRAMES.lock().unwrap_or_else(|p| p.into_inner()).place(d.id);
             let e = smelt_cmd::texstate::guest_linear_image(va, len as u64, 0, (fill.row / 4) as u32, fill.rows as u32, fill.format, "rgba", fill.row as u32, 1)?;
             Ok((va, e))
@@ -184,16 +189,19 @@ pub fn late_dmabufs(textures: &[(u64, Arc<HostRegion>)], changes: &[(u64, Vec<u3
     Ok(Some((to, changes)))
 }
 
-/// Whether Smelt has the words to sample `from`'s picture in `d`, mapping `len` bytes.
+/// Whether Smelt has the words to sample `from`'s picture in `d`, mapped whole.
 #[cfg(feature = "hybrid")]
-fn frame_fits(fill: &LateFill, from: &reims_vgpu_vulkan::offload::LateBytes, d: &reims_vgpu_vulkan::offload::LateDmaBuf, len: usize) -> Result<(), String> {
+fn frame_fits(fill: &LateFill, from: &reims_vgpu_vulkan::offload::LateBytes, d: &reims_vgpu_vulkan::offload::LateDmaBuf) -> Result<(), String> {
     if from.bytes_per_row != fill.row {
         return Err(format!("a source with rows of {} bytes for {} of picture was never captured", from.bytes_per_row, fill.row));
     }
     if d.offset != 0 {
         return Err(format!("a picture {:#x} bytes into its memory", d.offset));
     }
-    if fill.row * fill.rows > from.len || len as u64 > d.size.min(RING_STEP) {
+    if d.size > RING_STEP || d.size % 4096 != 0 {
+        return Err(format!("memory of {:#x} bytes: whole pages, at most {RING_STEP:#x}", d.size));
+    }
+    if fill.row * fill.rows > from.len || from.len as u64 > d.size {
         return Err(format!("{} rows of {} do not lie in {} bytes of {:#x}", fill.rows, fill.row, from.len, d.size));
     }
     Ok(())
@@ -530,9 +538,9 @@ mod tests {
             let (to, changed) = late_dmabufs(&textures, &changes).unwrap().unwrap();
             let (va, r) = &to[0];
             assert!(*va >= FRAMES_VA && (va - FRAMES_VA) % RING_STEP == 0);
-            assert_eq!((r.dmabuf(), r.len(), r.late()), (Some(d), 0x52_e000, None));
+            assert_eq!((r.dmabuf(), r.len(), r.late()), (Some(d), 0x53_0000, None));
             assert_eq!((to[1].0, to[1].1.ptr()), (2, textures[1].1.ptr()));
-            let e = smelt_cmd::texstate::guest_linear_image(*va, 0x52_e000, 0, 780, 1740, smelt_cmd::texstate::Format::Bgra8, "rgba", 3120, 1).unwrap();
+            let e = smelt_cmd::texstate::guest_linear_image(*va, 0x53_0000, 0, 780, 1740, smelt_cmd::texstate::Format::Bgra8, "rgba", 3120, 1).unwrap();
             assert_eq!(changed, [(9, vec![1]), (ENTRY, e.to_vec())]);
             // The ring's place is not touched.
             assert_eq!(read(&textures[0].1, 4), [0xee; 4]);
@@ -547,11 +555,13 @@ mod tests {
         // Named refusals of what was never captured.
         let from = |pitch| LateBytes::new(bytes.as_ptr() as usize, bytes.len(), pitch, Arc::clone(&bytes) as _);
         let fill = LateFill { late: Late::default(), row, rows, entry: ENTRY, format: smelt_cmd::texstate::Format::Bgra8 };
-        let why = |pitch, d: LateDmaBuf| frame_fits(&fill, &from(pitch), &d, 0x52_e000);
+        let why = |pitch, d: LateDmaBuf| frame_fits(&fill, &from(pitch), &d);
         assert_eq!(why(row, d), Ok(()));
         assert!(why(3200, d).unwrap_err().contains("rows of 3200 bytes for 3120 of picture was never captured"));
         assert!(why(row, LateDmaBuf { offset: 64, ..d }).unwrap_err().contains("0x40 bytes into"));
         assert!(why(row, LateDmaBuf { size: 0x52_d000, ..d }).unwrap_err().contains("do not lie in"));
+        assert!(why(row, LateDmaBuf { size: 0x52_e800, ..d }).unwrap_err().contains("whole pages"));
+        assert!(why(row, LateDmaBuf { size: RING_STEP + 0x1000, ..d }).unwrap_err().contains("at most"));
         // One of them ends it, and the copy takes that frame.
         let textures = ring(&of(row, Some(LateDmaBuf { offset: 64, ..d })));
         assert!(late_dmabufs(&textures, &[]).unwrap().is_none() && !on());

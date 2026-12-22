@@ -283,6 +283,15 @@ mod gpu {
         !changes.is_empty() && changes.iter().all(|(va, w)| va >> 32 == 0xf0 && !part(w))
     }
 
+    /// The first multiple of 16 MiB from `from` on with `size` bytes that no buffer of `snap` and none of the places of
+    /// `guest_tex` lies in: for the buffers a job has only because its base has them.
+    pub(crate) fn clear_of(snap: &Snapshot, from: u64, size: u64) -> Option<u64> {
+        const STEP: u64 = 0x100_0000;
+        let taken = |at: u64| crate::guest_tex::PLACES.start < at + size && at < crate::guest_tex::PLACES.end
+            || snap.bufs.iter().any(|b| b.va < at + size && at < b.va + 4 * b.words.len() as u64);
+        (from.next_multiple_of(STEP)..smelt_kmd::import::GUEST_WINDOW.0).step_by(STEP as usize).find(|&at| !taken(at))
+    }
+
     impl ReplayKicker {
         pub fn target_va_for(base: &IosBase) -> u64 {
             if base.size == (32, 32) { base.target_va } else { RELOCATED_TARGET_VA }
@@ -394,7 +403,10 @@ mod gpu {
             let patched = needs_patch.then(|| {
                 // Relocate hidden(d) vertex and readback above RELOCATED_TARGET_VA + image_size so they never
                 // overlap vendor draw-state buffers (e.g. 0x80_0137_8000) in snap.bufs; keep ta_buf/ta_ctrl/extra.
+                // Nor the vendor's pages, wherever this process has them (0x80_032c_5000 in shadow125, which lost its state block
+                // to the readback buffer and hung).
                 let base_hi = ((desc.layout.image + desc.layout.image_size + 0x00ff_ffff) & !0x00ff_ffff).max(0x80_0300_0000);
+                let base_hi = clear_of(snap, base_hi, 0x1000 + desc.layout.readback_size).unwrap_or(base_hi);
                 desc.layout.vertex = base_hi;
                 desc.layout.readback = base_hi + 0x1000;
 
@@ -669,7 +681,8 @@ mod gpu {
                     }
                     (if timed_out { FenceWait::TimedOut } else { FenceWait::Failed }, kick_start)
                 }
-                Err(ExecError::Import(why)) => return Err(Step::Refuse(why)),
+                // Nothing was sent to the kernel.
+                Err(ExecError::Overlap(why)) => return Err(Step::Refuse(why)),
                 Err(e) => return Err(Step::Fault(format!("kick: {e:?}"))),
             };
             Ok(Kicked { fence: Box::new(Decided(fence)), kick_start, kicked })
@@ -1301,6 +1314,22 @@ mod tests {
         let progs = vec![c2.programs(&key).unwrap()];
         g.layout(&j, &progs).unwrap();
         assert!(matches!(g.kick(&j, &blocks), Err(Step::Refuse(w)) if w.contains("not placed")));
+    }
+
+    /// shadow125: the vendor's state block at 0x80_032c_5000 lay under the readback buffer, which a job has only because its base
+    /// has one. Every other run's lay below 0x80_0300_0000.
+    #[test]
+    fn the_bases_own_buffers_go_where_the_vendor_has_nothing() {
+        let page = |va| Buf { va, flags: 0x333, words: vec![0; 0x400] };
+        let at = |vas: &[u64], from| clear_of(&Snapshot { parts: Default::default(), bufs: vas.iter().map(|&v| page(v)).collect() }, from, 0x55_1000);
+        assert_eq!(at(&[0x80_02da_4000], 0x80_0300_0000), Some(0x80_0300_0000));
+        // Past the frames' own places too.
+        let places = crate::guest_tex::PLACES;
+        assert_eq!((places.start, places.end), (0x80_0400_0000, 0x80_0a00_0000));
+        assert_eq!(at(&[0x80_032c_5000], 0x80_0300_0000), Some(0x80_0a00_0000));
+        assert_eq!(at(&[0x80_032c_5000, 0x80_0a55_0000, 0x80_0b00_0000], 0x80_0300_0000), Some(0x80_0c00_0000));
+        assert_eq!(at(&[0x80_032c_5000, 0x80_0a55_1000], 0x80_0300_0000), Some(0x80_0a00_0000));
+        assert_eq!(at(&[], 0x80_3fff_0000), None);
     }
 
     /// The draw's ISPA word goes into the job as the vendor made it, bit 25 on or off, where c0 does not blend: a blending c1

@@ -142,3 +142,14 @@ Fences: 5 ms limit, then stop (nothing freed). Any failure poisons every open co
 - **[meas]** GPU writes do not update or invalidate the CPU's cached lines here: 13.1 op 2 (invalidate) is required before the
   CPU reads. The clean before the job (op 1) is accepted; whether it is needed was not tested.
 - Open: cost and limits for large ranges (surface RAM is 1 GiB), `MAP_NORESERVE` holes, and use inside gpu-host.
+
+## 7. The length of an import, and what hung in shadow125 (2026-12-22, offline)
+
+- **6.16 maps a PMR whole or not at all** [src `devicemem_server.c`, `DevmemIntMapPMR`: `PMR_LogicalSize(psPMR) == psReservation->uiLength`, else
+  INVALID_PARAMS = 3]. shadow125 mapped 0x52e000 of 0x530000. Every import that worked had equal lengths (memprobe 0x4000; the screen 0x550000 of 0x550000).
+  Flags are not the reason: a mapping flag the PMR lacks gives INVALID_FLAGS, and `DevmemValidateFlags` does not look at the cache bits.
+  `MemContext::import_dmabuf` now refuses another length before 6.16. To check on the phone, with nothing submitted: `pvr/sh/run_importq.sh`.
+- **The job itself had lost the draw's state block** [log, src]. It was at 0x80032c5020, and `ReplayKicker::patch` puts the base's unused readback buffer at
+  0x8003001000+0x550000; a session silently left out every page under such a buffer. So the TA read zeros there. All 20 earlier runs with a kick had the
+  block below 0x8003000000. That this caused the 63 ms TA is [inf] (a wrong state record gave a 60 ms TA before, shadow58 to 62); a first session would have had the same job.
+  Now the buffer goes where the snapshot has nothing (`clear_of`), and a page with no place refuses the frame by name (`draw::job::lost`).
