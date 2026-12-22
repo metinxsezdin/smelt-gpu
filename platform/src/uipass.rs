@@ -46,8 +46,8 @@ const STREAM: u64 = 0xeb_0000_2000;
 const MASK40: u64 = 0xff_ffff_ffff;
 /// The images' array (metal2vulkan set 1, binding 0): 0x20 bytes an element. Ours are 2 to 127, in its first page: 0 and 1 are pm4's own
 /// entries, of its partial render.
-const IMAGES: u64 = 0xf0_4001_0000;
-const IMAGE_FIRST: usize = 2;
+pub(crate) const IMAGES: u64 = 0xf0_4001_0000;
+pub(crate) const IMAGE_FIRST: usize = 2;
 const IMAGES_MOST: usize = 0x80 - IMAGE_FIRST;
 /// Ours in the sampler arrays are 1 to 255, in their first page; a shader's own samplers lie near element 4000.
 const SAMPLERS_MOST: usize = 0xff;
@@ -503,6 +503,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         let index = d.index.map(|(b, bits)| buffer(b).map(|v| Index { va: v.address, bits })).transpose()?;
         let mut push = block.words;
         push.resize(pushbind::WINDOW as usize / 4, 0);
+        crate::uiown::fill(p, d, ui, &mut push).map_err(no)?;
         draws.push(multi::Draw { pipe: which[d.pipe], push: Some(push), buffers: fetched, topology: d.topology, index, count: d.count, instances: d.instances,
             first: if d.index.is_some() { 0 } else { d.first }, base_vertex: d.base_vertex, scissor: d.scissor, viewport: Viewport::flipped(d.viewport.0, d.viewport.1) });
     }

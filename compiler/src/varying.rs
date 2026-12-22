@@ -379,6 +379,21 @@ pub const SAMPLE_REFUSAL: &str = "texture sample (Op::Sample): the sample destin
 
 /// The per-pixel program for a colour target 0 in state `c` (format, blending, write mask). Use this one for a pipeline.
 pub fn select_pixel_for(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Error> {
+    let mut p = at_word_0(f, c)?;
+    // h * s.rgb, h * s.a and h * s.r, not blended: at word 0 their write word is the one that ran on the GPU (80126c6a); every capture of them, at word 0
+    // and at word 2 (learn7), has another (8013686a), so at word 2 it is that one.
+    if c.tile_word == 2 && f.insts.iter().any(|i| matches!(i.op, crate::ir::Op::Sample { .. })) {
+        let n = p.words.len();
+        if p.words[n - 2] == 0x8012_6c6a {
+            p.words[n - 2] = 0x8013_686a;
+        }
+    }
+    p.words = crate::isel::at_tile_word(p.words, c.tile_word)?;
+    Ok(p)
+}
+
+/// [`select_pixel_for`] with the colour at tile word 0, whatever `c` says of it.
+fn at_word_0(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Error> {
     let blend = c.check()?;
     let unsup = |s: &str| Error::Unsupported(s.to_string());
     if let Some(r) = colour_sample(f) {
@@ -489,7 +504,7 @@ fn colour_sample(f: &Func) -> Option<Result<(bool, bool, State, Vec<BlockWord>),
 /// The program for an 8-bit colour target with **blending off** and all channels written. It is wrong for any other state:
 /// [`select_pixel_for`] takes the state and refuses what is not proven.
 pub fn select_pixel(f: &Func) -> Result<PixelProgram, Error> {
-    select_pixel_for(f, &crate::isel::ColourState { format: "BGRA8Unorm", blend: None, write_mask: 0xf })
+    select_pixel_for(f, &crate::isel::ColourState { format: "BGRA8Unorm", blend: None, write_mask: 0xf, tile_word: 0 })
 }
 
 fn pixel(f: &Func, c: &crate::isel::ColourState, blend: bool) -> Result<PixelProgram, Error> {
