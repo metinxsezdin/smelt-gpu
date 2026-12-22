@@ -16,6 +16,7 @@
 //! seconds, 30 by default; a dump on demand: with `SMELT_HYBRID_DUMP=<path>`, creating `<path>` makes
 //! the next pass write the table to `<path>.out` and remove `<path>`; also logged when the hook faults).
 
+use reims_vgpu_vulkan::core::platform::ObjId;
 use reims_vgpu_vulkan::offload::{self, OffloadExecutor, PassView, Pixels};
 
 use std::collections::BTreeMap;
@@ -25,9 +26,10 @@ use std::time::{Duration, Instant};
 
 use smelt_cmd::passes::{self, IosBlock, IosDraw, IosInputs, IosPlaces};
 
-use crate::cmd::CommandList;
-use crate::objects::FnRef;
-use crate::pvrexec::{self, ExecError, IosJob, IosTable, PvrExecutor};
+use crate::cmd::{Cmd, CommandList};
+use crate::iosgpu::Ready;
+use crate::objects::{Bytes, FnRef};
+use crate::pvrexec::{self, ExecError, IosDrawPlan, IosJob, IosTable, PvrExecutor};
 use crate::sync::{GpuFence, Limits, ResourceId, Sync};
 use crate::guestmem::{GuestMem, Wrapper};
 use crate::present_route::{Display, Drawable, PresentRoute, Route};
@@ -467,7 +469,7 @@ impl SmeltOffload {
         let counted = Arc::clone(&refusals);
         let gate = Arc::new(Mutex::new(Gate::default()));
         let gated = Arc::clone(&gate);
-        let mut ios = Ios { table, compiler, gpu, limits, refused: Vec::new() };
+        let mut ios = Ios { table, compiler, gpu, limits, refused: Vec::new(), kept: None };
         let run: Runner = Box::new(move |list| {
             let draws = list.cmds.iter().filter(|c| matches!(c, crate::cmd::Cmd::Draw { .. } | crate::cmd::Cmd::DrawIndexed { .. })).count() as u64;
             let mut r = counted.lock().unwrap_or_else(|p| p.into_inner());
@@ -812,6 +814,18 @@ pub trait IosGpu: Send {
     fn pixels(&mut self, job: &IosJob) -> Result<Pixels, Step>;
     /// The hang cleanup (poison the device, free nothing, keep mappings).
     fn poison_keep(&self);
+    /// Screen mode with `ready` and `again` below.
+    fn keeps(&self) -> bool {
+        false
+    }
+    /// Screen mode: the job the last `kick` queued, where the next frame can be made from it.
+    fn ready(&mut self) -> Option<Ready> {
+        None
+    }
+    /// Queues `ready` again with `draw`'s texture. The answer is `kick`'s: a refusal, so the hook leaves Vulkan's picture alone.
+    fn again(&mut self, _ready: &Ready, _draw: IosDrawPlan) -> Step {
+        Step::Refuse("no job kept".into())
+    }
 }
 
 /// [`PvrExecutor`] as the GPU side. Its own runs are rawtri-input jobs; assembling `IosBlock`s into a job
@@ -842,6 +856,115 @@ struct Ios {
     /// Pipelines (vertex, fragment) whose vendor compile was refused for good, with the refusal: a pass
     /// drawing with one is refused before translate (which copies every bound buffer) and the compile.
     refused: Vec<(FnRef, FnRef, String)>,
+    /// Screen mode: the display pass's last job that went the full way.
+    kept: Option<Kept>,
+}
+
+/// Everything the display pass's job takes from the pass, but for its texture's place and bytes: two passes with equal keys
+/// give the same job, word for word. The ids and offsets of its objects are left out (they change from frame to frame) and what
+/// they name is here instead. What the job does not read is not here: fragment buffers' bytes, vertex buffers above 1,
+/// vertices no index names.
+#[derive(Clone, Debug, PartialEq)]
+struct PresentKey {
+    /// The pass's commands in order, without ids and buffer offsets.
+    cmds: Vec<Cmd>,
+    prog: ProgKey,
+    /// The pipeline's colour formats and blends.
+    colors: Vec<(u64, u64)>,
+    blends: Vec<(u64, crate::objects::Blend)>,
+    /// Pixel format, width and height of the target and of the sampled texture.
+    target: (u64, u64, u64),
+    texture: (u64, u64, u64),
+    /// The indices as drawn, and the vertices they name: position (16 bytes) and texture coordinate (8) of each.
+    indices: Vec<u32>,
+    vertices: Vec<u8>,
+}
+
+/// More indices than any display pass has; `guest_tex::bind_present_vertices` refuses above 128.
+const KEY_INDICES: u64 = 128;
+
+impl PresentKey {
+    /// The key of `list` and its sampled texture, where it is the display's own pass: one draw of
+    /// [`crate::guest_tex::PRESENT_VERTEX`] with one texture into one target. None: any other pass, or one the plan may refuse.
+    fn of(list: &CommandList) -> Option<(PresentKey, ObjId)> {
+        const NONE: ObjId = ObjId(0);
+        let desc = |id: &ObjId| list.refs.textures.get(id).map(|t| { let d = t.0.d.lock().desc; (d.pixel_format, d.width, d.height) });
+        let buffer = |id: &ObjId| list.refs.buffers.contains_key(id).then_some(NONE);
+        // `n` bytes at `at` of a buffer.
+        let bytes = |id: &ObjId, at: u64, n: u64| -> Option<Vec<u8>> {
+            let b = list.refs.buffers.get(id)?.0.d.lock();
+            let Bytes::Own(b) = &b.bytes else { return None };
+            Some(b.get(usize::try_from(at).ok()?..usize::try_from(at.checked_add(n)?).ok()?)?.to_vec())
+        };
+        let mut cmds = Vec::with_capacity(list.cmds.len());
+        let (mut target, mut pipe, mut texture) = (None, None, None);
+        let mut slots: [Option<(ObjId, u64)>; 2] = [None; 2];
+        let mut drawn = None;
+        for c in &list.cmds {
+            cmds.push(match c {
+                Cmd::BeginRender { color0: Some(t), load, store, clear } if target.is_none() => {
+                    target = Some(desc(t)?);
+                    Cmd::BeginRender { color0: None, load: *load, store: *store, clear: *clear }
+                }
+                Cmd::SetRenderPipeline(id) => {
+                    pipe = Some(*id);
+                    Cmd::SetRenderPipeline(NONE)
+                }
+                Cmd::SetVertexBuffer { buffer: b, offset, index } => {
+                    if let Some(s) = slots.get_mut(*index as usize) {
+                        *s = Some((*b, *offset));
+                    }
+                    Cmd::SetVertexBuffer { buffer: buffer(b)?, offset: 0, index: *index }
+                }
+                Cmd::SetFragmentBuffer { buffer: b, index, .. } => Cmd::SetFragmentBuffer { buffer: buffer(b)?, offset: 0, index: *index },
+                Cmd::SetFragmentTexture { texture: Some(t), index: 0 } => {
+                    texture = Some((*t, desc(t)?));
+                    Cmd::SetFragmentTexture { texture: Some(NONE), index: 0 }
+                }
+                Cmd::Draw { start, count, .. } | Cmd::DrawIndexed { offset: start, count, .. } if drawn.is_none() && (1..=KEY_INDICES).contains(count) => {
+                    let (indices, cmd) = match c {
+                        Cmd::DrawIndexed { primitive, index_type, buffer: b, .. } => {
+                            let w = if *index_type == 0 { 2 } else { 4 };
+                            let v = bytes(b, *start, w * count)?.chunks_exact(w as usize)
+                                .map(|c| c.iter().rev().fold(0, |x, &b| x << 8 | u32::from(b))).collect();
+                            (v, Cmd::DrawIndexed { primitive: *primitive, count: *count, index_type: *index_type, buffer: NONE, offset: 0 })
+                        }
+                        _ => ((*start..start.checked_add(*count)?).map(|i| u32::try_from(i).ok()).collect::<Option<Vec<_>>>()?, c.clone()),
+                    };
+                    let (&[Some(pos), Some(tex)], Some(id)) = (&slots, pipe) else { return None };
+                    let mut vertices = Vec::with_capacity(24 * indices.len());
+                    for &i in &indices {
+                        for ((b, at), n) in [(pos, 16), (tex, 8)] {
+                            vertices.extend(bytes(&b, at.checked_add(n * u64::from(i))?, n)?);
+                        }
+                    }
+                    drawn = Some((indices, vertices, id, texture?));
+                    cmd
+                }
+                Cmd::SetFragmentSampler { .. } | Cmd::SetViewport(_) | Cmd::SetScissor(_) | Cmd::SetCullMode(_) | Cmd::SetFrontFacing(_)
+                    | Cmd::EndEncoding => c.clone(),
+                _ => return None,
+            });
+        }
+        let (target, (indices, vertices, id, (tex_id, texture))) = (target?, drawn?);
+        let p = list.refs.render_pipelines.get(&id)?.0.d.lock();
+        // A vertex descriptor would add what the plan checks against the buffers' lengths; this shader has none.
+        if p.vertex.function != crate::guest_tex::PRESENT_VERTEX || p.layout.as_ref().is_some_and(|l| !l.layouts.is_empty() || !l.attributes.is_empty()) {
+            return None;
+        }
+        // `Ios::plan` compiles for the pass's formats, not the pipeline's.
+        let prog = ProgKey { vertex: p.vertex.clone(), fragment: p.fragment.clone()?, colors: vec![(0, target.0)] };
+        Some((PresentKey { cmds, prog, colors: p.colors.clone(), blends: p.blends.clone(), target, texture, indices, vertices }, tex_id))
+    }
+}
+
+/// A job that went the full way, for the frames that differ from it only in their texture.
+struct Kept {
+    key: PresentKey,
+    found: Arc<crate::vcown::VendorFound>,
+    ready: Ready,
+    /// Its draw without the texture's and vertices' bytes.
+    draw: IosDrawPlan,
 }
 
 /// The one resource a lone pass writes (c0); the hook offers committed passes in order, so it has no
@@ -849,9 +972,26 @@ struct Ios {
 const C0: ResourceId = ResourceId(0);
 
 /// A pass planned, placed and laid out, not yet submitted (the pre-submit verdict of [`Ios::plan`]).
-struct Planned {
-    job: IosJob,
-    blocks: Vec<IosBlock>,
+enum Planned {
+    /// `key`: of a display pass, to keep the job under.
+    Full { job: IosJob, blocks: Vec<IosBlock>, key: Option<(PresentKey, Arc<crate::vcown::VendorFound>)> },
+    /// The job kept in [`Ios::kept`], with this frame's texture in `draw`.
+    Again { draw: IosDrawPlan },
+}
+
+/// `draw` without what belongs to its one frame. Every field is named, so that a new one is looked at here: a frame's own memory
+/// kept for the next would show an old picture.
+fn without_frame(draw: IosDrawPlan) -> IosDrawPlan {
+    let IosDrawPlan { vertex, fragment, blend, primitive, index, vertices, layout, vertex_buffers, fragment_buffers, fragment_textures,
+        fragment_tex0_bytes: _, vertex_data: _, fragment_samplers, viewport, scissor, vertex_program, fragment_program } = draw;
+    IosDrawPlan { vertex, fragment, blend, primitive, index, vertices, layout, vertex_buffers, fragment_buffers, fragment_textures,
+        fragment_tex0_bytes: None, vertex_data: Vec::new(), fragment_samplers, viewport, scissor, vertex_program, fragment_program }
+}
+
+/// `draw` with the bytes of `texture` taken out of `list` (`plan_ios` copies them), as `guest_tex::bind_draw_textures` wants them.
+fn with_texture(mut draw: IosDrawPlan, list: &CommandList, texture: ObjId) -> IosDrawPlan {
+    draw.fragment_tex0_bytes = list.refs.textures.get(&texture).map(|t| std::mem::take(&mut t.0.d.lock().bytes).into_vec()).filter(|b| !b.is_empty());
+    draw
 }
 
 impl Ios {
@@ -871,6 +1011,14 @@ impl Ios {
             if let Some((_, _, why)) = self.refused.iter().find(|(v, ff, _)| *v == pd.vertex && ff == f) {
                 return Err(Step::Refuse(why.clone()));
             }
+        }
+        // The display's own pass is the same job every frame but for its texture.
+        let present = if self.gpu.keeps() { PresentKey::of(list) } else { None };
+        if let (Some((key, texture)), Some(k)) = (&present, &self.kept)
+            && *key == k.key
+            && matches!(self.compiler.programs(&key.prog), Ok(VendorPrograms { placed: Some(f), .. }) if Arc::ptr_eq(&f, &k.found))
+        {
+            return Ok(Planned::Again { draw: with_texture(k.draw.clone(), list, *texture) });
         }
         let job = pvrexec::plan_ios(list, &self.table).map_err(refuse)?;
         pvrexec::ios_buildable(&job).map_err(refuse)?;
@@ -961,18 +1109,31 @@ impl Ios {
             let ios_load = if c0_load == passes::LoadOp::Load { lay.load.as_ref() } else { None };
             passes::ios_pass_atts(w, h, lay.linear, None, &atts, &draws, &lay.places, &lay.inputs, ios_load)
         }.map_err(|e| Step::Refuse(format!("ios_pass: {e}")))?;
-        Ok(Planned { job, blocks })
+        let key = present.map(|p| p.0).zip(match &progs[..] { [p] => p.placed.clone(), _ => None });
+        Ok(Planned::Full { job, blocks, key })
     }
 
     /// Kicks a planned pass and waits for it (synchronous: nothing of ours is outstanding after it returns).
     fn submit(&mut self, p: Planned) -> Result<Pixels, Step> {
-        let Planned { job, blocks } = p;
         let gpu = &mut self.gpu;
+        let (mut job, blocks, key) = match p {
+            Planned::Full { job, blocks, key } => (job, blocks, key),
+            Planned::Again { draw } => {
+                let Some(k) = &self.kept else { return Err(Step::Refuse("kick: no job kept".into())) };
+                return Err(tag("kick", gpu.again(&k.ready, draw)));
+            }
+        };
         let hung = std::cell::Cell::new(false);
         let k = {
             let mut sync = Sync::new(self.limits, Box::new(|_, _| false), Box::new(|| hung.set(true)));
             sync.before(&[], &[C0]).map_err(|e| Step::Fault(format!("sync: {e:?}")))?;
-            let k = gpu.kick(&job, &blocks).map_err(|e| tag("kick", e))?;
+            let k = gpu.kick(&job, &blocks);
+            if let (Some((key, found)), Some(ready)) = (key, gpu.ready())
+                && let Some(d) = job.draws.pop()
+            {
+                self.kept = Some(Kept { key, found, ready, draw: without_frame(d) });
+            }
+            let k = k.map_err(|e| tag("kick", e))?;
             let j = sync.submitted(k.fence, k.kick_start, k.kicked, &[], &[C0]);
             sync.finish(j)
         };
@@ -1434,5 +1595,347 @@ mod tests {
                 assert_eq!(vk, 1);
             }
         }
+    }
+
+    // ------------------------------------------------------------ the display pass's kept job
+
+    use crate::objects::{BufferData, PvrBuffer, PvrRenderPipeline, PvrTexture, RenderPipelineData, TextureData};
+    use smelt_cmd::snap::Snapshot;
+
+    /// A display pass as the bridge gives it.
+    #[derive(Clone)]
+    struct Pass {
+        /// Its objects' ids start here, its vertices lie at this offset, and every byte the job does not read has this value.
+        ids: u64,
+        offset: u64,
+        junk: u8,
+        format: u64,
+        texture: (u64, u64, u64),
+        pos: [f32; 16],
+        uv: [f32; 8],
+        count: u64,
+        indexed: Option<Vec<u16>>,
+        filter: u64,
+        clear: f64,
+        blends: Vec<(u64, crate::objects::Blend)>,
+        function: &'static str,
+    }
+
+    fn pass() -> Pass {
+        Pass { ids: 100, offset: 0, junk: 0, format: 70, texture: (80, 780, 1740), count: 4, indexed: None, filter: 1, clear: 0.0, blends: vec![],
+            pos: [-1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0], uv: [0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+            function: crate::guest_tex::PRESENT_VERTEX }
+    }
+
+    impl Pass {
+        fn list(&self) -> CommandList {
+            let id = |k: u64| ObjId(self.ids + k);
+            let mut l = list();
+            let desc = |f, w, h| reims_vgpu_vulkan::core::platform::values::TextureDesc { pixel_format: f, width: w, height: h, ..Default::default() };
+            l.refs.textures.insert(id(0), PvrTexture::make(TextureData { desc: desc(self.format, 780, 1740), bytes: Box::default() }));
+            let (f, w, h) = self.texture;
+            l.refs.textures.insert(id(1), PvrTexture::make(TextureData { desc: desc(f, w, h), bytes: vec![self.junk; 64].into() }));
+            let buffer = |v: &[u8]| {
+                let mut b = vec![self.junk; self.offset as usize];
+                b.extend_from_slice(v);
+                b.extend([self.junk; 40]);
+                PvrBuffer::make(BufferData { bytes: Bytes::Own(b.into()), options: 0 })
+            };
+            let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+            l.refs.buffers.insert(id(2), buffer(&floats(&self.pos)));
+            l.refs.buffers.insert(id(3), buffer(&floats(&self.uv)));
+            l.refs.buffers.insert(id(4), buffer(&[]));
+            let f = |n: &str| FnRef { library_hash: [7; 32], function: n.into(), constants: vec![] };
+            l.refs.render_pipelines.insert(id(5), PvrRenderPipeline::make(RenderPipelineData { vertex: f(self.function), fragment: Some(f("displayPresentFragment")),
+                fragment_air: None, colors: vec![(0, self.format)], blends: self.blends.clone(), layout: None }));
+            l.cmds = vec![
+                Cmd::BeginRender { color0: Some(id(0)), load: 2, store: 1, clear: [self.clear; 4] },
+                Cmd::SetRenderPipeline(id(5)),
+                Cmd::SetVertexBuffer { buffer: id(2), offset: self.offset, index: 0 },
+                Cmd::SetVertexBuffer { buffer: id(3), offset: self.offset, index: 1 },
+                Cmd::SetFragmentBuffer { buffer: id(4), offset: self.offset, index: 0 },
+                Cmd::SetFragmentTexture { texture: Some(id(1)), index: 0 },
+                Cmd::SetFragmentSampler { filters: Some([self.filter; 3]), index: 0 },
+            ];
+            l.cmds.push(match &self.indexed {
+                None => Cmd::Draw { primitive: 4, start: 0, count: self.count },
+                Some(v) => {
+                    l.refs.buffers.insert(id(6), buffer(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>()));
+                    Cmd::DrawIndexed { primitive: 3, count: v.len() as u64, index_type: 0, buffer: id(6), offset: self.offset }
+                }
+            });
+            l.cmds.push(Cmd::EndEncoding);
+            l
+        }
+    }
+
+    /// What decides the job changes the key; what does not, does not.
+    #[test]
+    fn the_present_key_holds_what_the_job_reads() {
+        let key = |p: &Pass| PresentKey::of(&p.list()).map(|k| k.0);
+        let a = key(&pass()).unwrap();
+        assert_eq!(key(&Pass { ids: 900, offset: 256, junk: 0xee, ..pass() }), Some(a.clone()), "other objects, offsets and unread bytes");
+        let (mut pos, mut uv) = (pass().pos, pass().uv);
+        pos[13] = 0.5;
+        uv[7] = 0.25;
+        for (what, p) in [
+            ("position", Pass { pos, ..pass() }),
+            ("texture coordinate", Pass { uv, ..pass() }),
+            ("vertex count", Pass { count: 3, ..pass() }),
+            ("indexed", Pass { indexed: Some(vec![0, 1, 2]), ..pass() }),
+            ("target format", Pass { format: 80, ..pass() }),
+            ("texture format", Pass { texture: (70, 780, 1740), ..pass() }),
+            ("texture width", Pass { texture: (80, 640, 1740), ..pass() }),
+            ("texture height", Pass { texture: (80, 780, 1700), ..pass() }),
+            ("sampler", Pass { filter: 0, ..pass() }),
+            ("clear", Pass { clear: 1.0, ..pass() }),
+            ("blend", Pass { blends: vec![(0, pvrexec::PREMUL_OVER)], ..pass() }),
+        ] {
+            assert!(key(&p).is_some_and(|k| k != a), "{what}");
+        }
+        let indexed = |v: &[u16]| key(&Pass { indexed: Some(v.to_vec()), ..pass() });
+        assert_ne!(indexed(&[0, 1, 2]), indexed(&[0, 2, 1]));
+        assert_eq!(indexed(&[0, 1, 200]), None, "a vertex past the buffer");
+        assert_eq!(key(&Pass { function: "other", ..pass() }), None);
+        let mut two = pass().list();
+        two.cmds.insert(8, two.cmds[7].clone());
+        assert!(PresentKey::of(&two).is_none(), "two draws");
+    }
+
+    type Memory = BTreeMap<u64, Vec<u8>>;
+
+    /// No GPU: smelt-kmd's `Recorder`, which also keeps every buffer's bytes at each kick and then writes into three of them,
+    /// as the GPU does (HANDOVER 10, shadow118).
+    struct Memories {
+        inner: smelt_kmd::transport::Recorder,
+        va: std::cell::RefCell<BTreeMap<u64, u64>>,
+        maps: std::cell::RefCell<BTreeMap<u64, (usize, usize)>>,
+        kicks: Arc<Mutex<Vec<(Memory, Vec<u8>, Vec<u8>)>>>,
+    }
+    const GPU_WRITES: [u64; 3] = [0x80_0002_0000, 0x80_0002_1000, 0x80_0002_2000];
+    const SCRIBBLE: u8 = 0xa7;
+
+    impl smelt_kmd::Transport for Memories {
+        fn drm_version(&self, v: &mut smelt_kmd::abi::DrmVersion) -> Result<(), i32> {
+            self.inner.drm_version(v)
+        }
+        fn bridge(&self, call: &smelt_kmd::abi::Call, input: &[u8], output: &mut [u8]) -> Result<(), i32> {
+            use smelt_kmd::abi::{InMap, InRender};
+            use std::mem::offset_of;
+            let u64_at = |at: usize| u64::from_le_bytes(input[at..at + 8].try_into().unwrap());
+            let u32_at = |at: usize| u32::from_le_bytes(input[at..at + 4].try_into().unwrap());
+            // SAFETY: live maps of `inner`, and the caller's command bytes, alive during the call.
+            unsafe {
+                if (call.group, call.func) == (6, 16) {
+                    self.va.borrow_mut().insert(u64_at(offset_of!(InMap, pmr)), u64_at(offset_of!(InMap, addr)));
+                }
+                if (call.group, call.func) == (130, 10) {
+                    let t = Instant::now();
+                    let maps = self.maps.borrow();
+                    let mem = maps.iter().map(|(va, &(p, n))| (*va, std::slice::from_raw_parts(p as *const u8, n).to_vec())).collect();
+                    let cmd = |p, n| std::slice::from_raw_parts(u64_at(p) as *const u8, u32_at(n) as usize).to_vec();
+                    self.kicks.lock().unwrap().push((mem, cmd(offset_of!(InRender, cmd_ta), offset_of!(InRender, size_ta)),
+                        cmd(offset_of!(InRender, cmd_3d), offset_of!(InRender, size_3d))));
+                    for va in GPU_WRITES {
+                        std::ptr::write_bytes((maps[&va].0 + 0x40) as *mut u8, SCRIBBLE, 8);
+                    }
+                    COPIED.set(t.elapsed().as_micros());
+                }
+            }
+            let r = self.inner.bridge(call, input, output);
+            if (call.group, call.func) == (11, 0) {
+                output[8..16].copy_from_slice(&0x100_0000u64.to_le_bytes()); // the screen's dma-buf
+            }
+            r
+        }
+        fn map(&self, pmr: u64, size: usize) -> Result<*mut u8, i32> {
+            let p = self.inner.map(pmr, size)?;
+            if let Some(va) = self.va.borrow().get(&pmr) {
+                self.maps.borrow_mut().insert(*va, (p as usize, size));
+            }
+            Ok(p)
+        }
+        unsafe fn unmap(&self, ptr: *mut u8, size: usize) {
+            self.maps.borrow_mut().retain(|_, m| m.0 != ptr as usize);
+            // SAFETY: the caller's contract.
+            unsafe { self.inner.unmap(ptr, size) }
+        }
+        fn open_timeline(&self, name: &[u8; 32]) -> Result<i32, i32> {
+            self.inner.open_timeline(name)
+        }
+        fn poll(&self, fd: i32, timeout_ms: i32) -> Result<bool, i32> {
+            self.inner.poll(fd, timeout_ms)
+        }
+        fn close(&self, fd: i32) {
+            self.inner.close(fd)
+        }
+    }
+
+    struct One(Arc<crate::vcown::VendorFound>);
+    impl VendorCompiler for One {
+        fn programs(&mut self, _: &ProgKey) -> Result<VendorPrograms, Step> {
+            let p = Program { va: 0, words: vec![] };
+            Ok(VendorPrograms { vertex: p.clone(), fragment: p, placed: Some(self.0.clone()), data_is_the_jobs: false })
+        }
+    }
+
+    thread_local! {
+        /// Time spent copying memory in the last kick, for the times printed.
+        static COPIED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+        /// Which region of the ring the next bound texture gets.
+        static REGION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        static RING: [Arc<crate::pvrexec::HostRegion>; 4] = std::array::from_fn(|_| Arc::new(page()));
+    }
+
+    fn page() -> crate::pvrexec::HostRegion {
+        #[repr(align(4096))]
+        struct Page(#[allow(dead_code)] [u8; 4096]);
+        // SAFETY: leaked, so mapped for good, and used by nothing else.
+        unsafe { crate::pvrexec::HostRegion::new(Box::leak(Box::new(Page([0; 4096]))) as *mut Page as *mut u8, 4096, None) }
+    }
+
+    /// `guest_tex::bind_draw_textures`' words, where that one binds nothing (not Linux).
+    fn bind(snap: &mut Snapshot, draws: &[IosDrawPlan], vas: &[Option<u64>]) -> Vec<(u64, Arc<crate::pvrexec::HostRegion>)> {
+        use smelt_cmd::texstate::{guest_linear_image, Format};
+        let ([d], [Some(at)]) = (draws, vas) else { panic!("one draw with a texture") };
+        assert_eq!(d.fragment_tex0_bytes.as_ref().map(Vec::len), Some(64), "the frame's own bytes");
+        let (_, f, w, h) = d.fragment_textures[0];
+        let va = crate::guest_tex::GUEST_TEX_BASE_VA + REGION.get() * 0x80_0000;
+        let f = if f == 70 { Format::Rgba8 } else { Format::Bgra8 };
+        let e = guest_linear_image(va, (4 * w * h).next_multiple_of(4096), 0, w as u32, h as u32, f, "rgba", 4 * w as u32, 1).unwrap();
+        let (i, k) = snap.find(*at, 8).unwrap();
+        snap.bufs[i].words[k..k + 8].copy_from_slice(&e);
+        vec![(va, RING.with(|r| r[REGION.get() as usize].clone()))]
+    }
+
+    /// The executor's side in screen mode with the job it queued last.
+    struct Side {
+        ios: Ios,
+        queued: Arc<Mutex<Option<crate::screen::Job>>>,
+    }
+
+    impl Side {
+        fn new(pm4: &std::path::Path, found: &Arc<crate::vcown::VendorFound>) -> Side {
+            let mut base = crate::iosgpu::IosBase::load_pm4(pm4).unwrap();
+            base.size = (780, 1740);
+            let mut gpu = crate::iosgpu::IosExec::new(base, crate::iosgpu::NoKick);
+            let queued = Arc::new(Mutex::new(None));
+            let q = queued.clone();
+            gpu.allow_vendor_data = true;
+            gpu.bind = bind;
+            gpu.queue = Some(Box::new(move |j| { *q.lock().unwrap() = Some(j); Step::Refuse("screen: queued".into()) }));
+            Side { ios: Ios { table: IosTable::open(), compiler: Box::new(One(found.clone())), gpu: Box::new(gpu), limits: Limits::default(), refused: vec![], kept: None },
+                queued }
+        }
+        fn frame(&mut self, list: &CommandList) -> crate::screen::Job {
+            let e = self.ios.plan(list).and_then(|p| self.ios.submit(p)).err();
+            assert_eq!(e, Some(Step::Refuse("kick: screen: queued".into())));
+            self.queued.lock().unwrap().take().unwrap()
+        }
+    }
+
+    type Kicks = Arc<Mutex<Vec<(Memory, Vec<u8>, Vec<u8>)>>>;
+    fn kicker(pm4: &std::path::Path) -> (crate::iosgpu::ReplayKicker, Kicks) {
+        use smelt_cmd::desc::{Desc, Format, Target, Tiling};
+        let mut base = crate::iosgpu::IosBase::load_pm4(pm4).unwrap();
+        base.size = (780, 1740);
+        let kicks = Kicks::default();
+        let k = kicks.clone();
+        let mut exec = PvrExecutor::new(Box::new(move || Ok(Box::new(Memories { inner: smelt_kmd::transport::Recorder::new(false), va: Default::default(),
+            maps: Default::default(), kicks: k.clone() }) as Box<dyn smelt_kmd::Transport>)), pm4.into(), Default::default(), page());
+        (exec.hang_us, exec.total_us) = (u64::MAX, u64::MAX);
+        let mut desc = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Bgra8 });
+        desc.layout.image = crate::iosgpu::ReplayKicker::target_va_for(&base);
+        (crate::iosgpu::ReplayKicker::new(Arc::new(exec), desc, Default::default(), &base).unwrap(), kicks)
+    }
+
+    /// The whole of it: the same frames through one executor and kicker that keep the job, and through ones made anew for each frame
+    /// (executor) or given a job of their own each time (kicker). At every kick the GPU's memory, TA and 3D command are the same,
+    /// byte for byte. Between them come frames whose key differs, a frame that never reaches the kicker, and another row length.
+    #[test]
+    fn a_kept_job_is_the_full_paths_word_for_word() {
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let sp = PathBuf::from(sp);
+        let (pm4, grab) = (sp.join("ios3pm/pm4"), sp.join("hybrid/shadow1/kick/shadow103/smelt-grab/1-displayPresentVertex-displayPresentFragment-0"));
+        if !pm4.join("tri.cmd").exists() || !grab.join("tri_va.bin").exists() { return println!("SKIP: no pm4 or shadow103") }
+        let find = || Arc::new(crate::vcown::find(&Snapshot::load_tri(&grab).unwrap()).unwrap());
+        let found = find();
+        let mut keeps = Side::new(&pm4, &found);
+        let ((mut a, kicks_a), (mut b, kicks_b)) = (kicker(&pm4), kicker(&pm4));
+        let mut pos = pass().pos;
+        pos[12] = 0.5;
+        let p = |k: u64| Pass { ids: 1000 * k, offset: 16 * k, junk: k as u8 + 1, ..pass() };
+        // (pass, row length, kicked, executor keeps, kicker keeps)
+        let frames = [
+            (p(1), 800, true, false, false),
+            (p(2), 800, true, true, true),
+            (p(3), 800, true, true, true),
+            (p(4), 800, true, true, true),
+            (p(5), 800, false, true, false), // a present that was lost
+            (p(6), 800, true, true, true),
+            (Pass { pos, ..p(7) }, 800, true, false, false),
+            (Pass { pos, ..p(8) }, 800, true, true, true),
+            (Pass { pos, format: 80, ..p(9) }, 800, true, false, false),
+            (Pass { pos, format: 80, ..p(10) }, 832, true, true, false), // the job kept, for another buffer
+            (Pass { pos, format: 80, ..p(11) }, 832, true, true, true),
+            (Pass { pos, format: 80, texture: (80, 640, 1700), ..p(12) }, 832, false, false, false), // the first of a job is lost
+            (Pass { pos, format: 80, texture: (80, 640, 1700), ..p(13) }, 832, true, true, false),
+            (Pass { pos, format: 80, texture: (80, 640, 1700), ..p(14) }, 832, true, true, true),
+        ];
+        let us = |t: Instant| t.elapsed().as_micros();
+        let mut last: Option<Arc<Snapshot>> = None;
+        let mut n = 0;
+        for (i, (f, stride, kicked, exec_keeps, kicker_keeps)) in frames.iter().enumerate() {
+            REGION.set(i as u64 % 4);
+            let (la, lb) = (f.list(), f.list());
+            let t = Instant::now();
+            let ja = keeps.frame(&la);
+            let ta = us(t);
+            let mut fresh = Side::new(&pm4, &found);
+            let t = Instant::now();
+            let jb = fresh.frame(&lb);
+            let tb = us(t);
+            assert_eq!(last.as_ref().is_some_and(|l| Arc::ptr_eq(l, &ja.snap)), *exec_keeps, "frame {i}: executor");
+            last = Some(ja.snap.clone());
+            assert_eq!((ja.format, ja.textures[0].0), (jb.format, jb.textures[0].0));
+            assert_eq!(ja.changes, jb.changes, "frame {i}: the image entry");
+            if !kicked {
+                continue;
+            }
+            let go = |k: &mut crate::iosgpu::ReplayKicker, j: &crate::screen::Job| {
+                use crate::iosgpu::Kicker;
+                k.set_format(j.format).unwrap();
+                k.set_screen(5, (780, 1740), *stride).unwrap();
+                let (r, t) = (k.reused, Instant::now());
+                let x = k.kick_screen(j).unwrap();
+                assert_eq!(x.fence.wait(Duration::ZERO), crate::sync::FenceWait::Signalled);
+                (k.reused > r, us(t) - COPIED.get())
+            };
+            let ((ra, ka), (rb, kb)) = (go(&mut a, &ja), go(&mut b, &jb));
+            println!("frame {i}: executor {ta} us (whole {tb}), kicker {ka} us (whole {kb}), kept {ra}");
+            assert_eq!((ra, rb), (*kicker_keeps, false), "frame {i}: kicker");
+            n += 1;
+            let (x, y) = (kicks_a.lock().unwrap(), kicks_b.lock().unwrap());
+            assert_eq!((x.len(), y.len()), (n, n));
+            let ((ma, taa, d3a), (mb, tab, d3b)) = (&x[n - 1], &y[n - 1]);
+            assert!(ma.len() > 40, "{} buffers", ma.len());
+            assert_eq!(ma.keys().collect::<Vec<_>>(), mb.keys().collect::<Vec<_>>());
+            for (va, w) in ma {
+                assert!(*w == mb[va], "frame {i}: buffer {va:#x} differs");
+            }
+            assert!(taa == tab && d3a == d3b, "frame {i}: commands");
+            for va in GPU_WRITES {
+                assert_ne!(ma[&va][0x40..0x48], [SCRIBBLE; 8], "frame {i}: {va:#x} not written anew");
+            }
+            // And it is this frame's picture that is sampled, not the last one's.
+            let (at, e) = &ja.changes[0];
+            let (page, bytes) = ma.range(..=at).next_back().unwrap();
+            let o = (at - page) as usize;
+            assert_eq!(bytes[o..o + 32], e.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>(), "frame {i}");
+        }
+        // Other programs under the same key: the whole way.
+        keeps.ios.compiler = Box::new(One(find()));
+        let j = keeps.frame(&frames[13].0.list());
+        assert!(!last.is_some_and(|l| Arc::ptr_eq(&l, &j.snap)));
     }
 }

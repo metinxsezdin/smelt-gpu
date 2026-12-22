@@ -26,9 +26,11 @@ use crate::sync::FenceWait;
 /// CPU_READ_OFTEN | GPU_FRAMEBUFFER: a buffer the CPU may lock is linear.
 pub const USAGE: u64 = 3 | 1 << 9;
 
-/// One frame's job, ready to submit.
+/// One frame's job, ready to submit: `snap` with `changes` (address, words) in it. Frames that differ only in their changes
+/// share one `snap` (`iosgpu::Ready`), by which the kicker knows them.
 pub struct Job {
-    pub snap: Snapshot,
+    pub snap: Arc<Snapshot>,
+    pub changes: Vec<(u64, Vec<u32>)>,
     pub textures: Vec<(u64, Arc<HostRegion>)>,
     pub format: u64,
 }
@@ -117,6 +119,16 @@ fn state() -> Option<std::sync::MutexGuard<'static, State>> {
     STATE.get()?.lock().ok()
 }
 
+/// Whether a frame may be made from the one before it (`iosgpu::Ready`). Off with `SMELT_SCREEN_REUSE=0`, and with the settings
+/// that look at every frame's whole job or texture.
+pub fn reuse() -> bool {
+    static R: OnceLock<bool> = OnceLock::new();
+    *R.get_or_init(|| {
+        let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+        std::env::var("SMELT_SCREEN_REUSE").ok().as_deref() != Some("0") && !["SMELT_KICK_DUMP", "SMELT_KICK_COLOUR", "SMELT_KICK_SNAP_DIFF"].into_iter().any(set)
+    })
+}
+
 /// The executor's end: keeps `job` for the next present. The answer is always a refusal, so Vulkan's picture is not touched.
 pub fn queue(job: Job) -> Step {
     FIRST.get_or_init(Instant::now);
@@ -188,11 +200,13 @@ pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
         return false;
     }
     let waited = began.elapsed();
+    let mut reused = 0;
     let drawn = (|| -> Result<(), Step> {
         let mut kicker = KICKER.get().and_then(|k| k.lock().ok()).ok_or_else(|| Step::Fault("no kicker".into()))?;
         kicker.set_format(job.format)?;
         kicker.set_screen(b.fd, (b.width, b.height), b.stride)?;
-        let k = kicker.kick(&job.snap, &job.textures)?;
+        let k = kicker.kick_screen(&job)?;
+        reused = kicker.reused;
         match k.fence.wait(Duration::ZERO) {
             FenceWait::Signalled => Ok(()),
             f => Err(Step::Fault(format!("fence {f:?}"))),
@@ -203,7 +217,7 @@ pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
             ROW.fetch_add(1, Ordering::Relaxed);
             let n = DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 5 || n % 100 == 0 {
-                eprintln!("smelt-hybrid: screen: {n} frames drawn; this one: Vulkan's fence {} us, ours {} us", waited.as_micros(), (began.elapsed() - waited).as_micros());
+                eprintln!("smelt-hybrid: screen: {n} frames drawn ({reused} from the job before); this one: Vulkan's fence {} us, ours {} us", waited.as_micros(), (began.elapsed() - waited).as_micros());
             }
             if n == 100 {
                 crate::iosgpu::QUIET.store(true, Ordering::Relaxed);
