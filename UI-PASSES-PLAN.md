@@ -23,8 +23,9 @@ take several images and every sampler element; `RecPipeline.push` through `bridg
    `IosExec::layout` drops ISPA bit 25 and rebuilds it from c0's blend alone.
 2. iDroid patch: `RecPipeline` gets the push fields, blocks, length and bindings; full sampler descriptors, texture word and swizzle.
 3. A generic binder in place of `bind_present_vertices`; image and sampler elements per draw. Test: predict all 16 push blocks.
-4. Vertex fetch: patch every address in the data (stride, {address, size}, control, extra addresses); real index records.
+4. Vertex fetch: patch every address in the data (stride, {address, size}, control, extra addresses); real index records. **Built, see below.**
 5. Several draws: through `draws::operands_from` and `layout_prog`, not `place_many`. The grabs hold iOS's own streams, up to 132 draws, to test against.
+   **Built, see below** (not through `layout_prog`; the longest stream has 90 draws).
 6. Shapes. Open [C]: viewport change with a pipeline change, 2-attachment LOAD, linear 780x1740 with 3 attachments, more than 3 pipelines a pass, RGBA16F c0, sRGB c0.
 7. **Own the targets.** Candidate [I]: IOSurface and offscreen colour textures as linear dma-bufs (`new_exported_surface`) that both drivers use (our 11.0 import works).
    First ask the vendor's Vulkan whether it exports dma-bufs and takes such images in place; then measure the lost compression.
@@ -33,3 +34,45 @@ take several images and every sampler element; `RecPipeline.push` through `bridg
 
 Smallest useful set: displayPresent, the final composite, every pass it samples from, and textures the CPU uploads.
 `samples=` in the chain log counts bound textures, not MSAA (HANDOVER section 9 misreads it).
+
+## Steps 4 and 5: built (2026-12-22, branch `many-draws`, offline, nothing wired in, nothing run on the phone)
+Code: `smelt/smelt-cmd/src/multi.rs` (`build`, and `read` = a recorded stream as a draw list), `src/vfetch.rs` (vertex buffers), `platform/src/manydraws.rs`
+(scratch compiles -> pipelines, programs placed once). Rules and score: `pvr/DRAWS-NOTES.md`, last section.
+
+**Score** (`cargo test --test multi_grabs -- --nocapture` in `smelt/smelt-cmd`): 828 iOS streams, 3560 draws, up to 90 draws and 20 pipelines a pass; 826 streams equal in every
+word. Of the 173,458 words our rules make, 39 differ, all in the first draw of two passes. The 855 vendor captures of other jobs: 855 equal. A scratch compile gives the same pipeline
+as iOS's own passes hold for the same programs: 26 of 26 (13 compiles; `find` refuses the other 12 grabs).
+
+**The study's claims:**
+- Confirmed: the data holds the stride, {address, size to the end of the buffer} and one more address per attribute offset; the Metal offset is in the address
+  (5963 bindings, 4 buffer ends, each on a page). Index records are real: 16-bit, address with the offset, first index 0, base vertex 0.
+- Wrong: "control" is not patched. It names registers and the address pair, and belongs to the program.
+- Wrong: 132 draws. The longest stream has 90. Likely cause: behind a stream's end word the buffer often holds the rest of an older one.
+- Wrong: `draws::operands_from` / `layout_prog`. They know one topology, one instance, fixed ISPCTL / ISPA words, four state headers, and no scissor above 32x32.
+- Answered without a capture: more than 3 pipelines a pass (up to 20 here).
+
+**Calls to add** (in the live path, once per pass):
+1. When a pipeline is compiled: `vcown::find` as today, then `Programs::add(&found)` on one `manydraws::Programs` kept for the session. Its `Arena` is PDS code, USC code and 0xed
+   entries that the job maps and that nothing else uses. Keep the `Compiled` it returns: the pipeline, and the scratch draw's push block.
+2. Per draw a `multi::Draw`: `push` = the words of `pushbind::write(description, bound, &compiled.push)`; `buffers` = one `vfetch::Buffer { stride, va: buffer + offset, size: length - offset }` per Vulkan binding in binding
+   order; index buffer + offset; counts; scissor; `Viewport::flipped(w, h)` with the viewport's own size (3536 of iOS's 3560 draws; the 24 upright ones, `Viewport::of`,
+   are helper draws without varyings). Refuse a viewport origin other than 0, 0. A base instance other than 0 must be refused by the caller: `Draw` has no field for it.
+3. `multi::build(&pass, &place)`, then write `Programs::blocks` and `manydraws::writes(&built)`. `place`: the stream at 0xeb00002000, constants and PDS data in buffers of their own
+   (`consts_bytes`, `pds_bytes` say how much was used), clear of the base pass's PDS data.
+4. In the base: the TA +0x18 record's words 0 and 2 = `manydraws::state_record(&built)`; the two background DMA sources (3D +0x1c8 / +0x1e0 data) = `built.term + 4 * (count_word + 2)` and the
+   pass's second word after it, as `vcown::place` step 5 does. **Never run `place`'s step 6 on such a pass**: it copies the base's words over
+   the term block's first chunk entry, {stream offset / 8, length / 8}, and the base's length is that of one draw. Then `pass_words` = the pass's clear and end words; the ISPA slot = `built.states[0] + 8`.
+5. Map `manydraws::needs(&pipeline)` with the compile's words (`VendorFound::bufs`), the guest's vertex and index buffers, the texture and sampler elements the push blocks name, and the
+   compile's own sampler pages (`VendorFound::pages`).
+
+**Named refusals left:** viewport and pipeline change together; a new scissor or viewport in a multisampled pass; strips with 32-bit indices; lines without 16-bit indices; a base
+vertex without indices; more than 2 vertex bindings; buffers over 4 GiB; a pipeline without a shared program; a USC program over 2 KiB (`find` cuts it); empty draws and scissors.
+
+**Captures needed** (vendor driver, iOS off, one 32x32 target unless said; designed, not built):
+- *Viewport with pipeline change.* 3 jobs, 2 draws, 2 pipelines, the second draw with viewport 8,8,16,16: alone; with blending on; with a new scissor too. Expected: state header 0x981 / 0x983 / 0xd81 and
+  the rectangles as today. iOS does not need it: none of its 2732 later draws changes the viewport.
+- *Scissor in a multisampled pass.* 3 jobs (2, 4, 8 samples), 2 draws of one pipeline, the second with scissor 4,4,8,8. Question: the word after the last rectangle, 2 or the sample mask.
+- *Partial render.* 3 jobs at 780x1740, one pipeline with one vec4 binding, 90 indexed draws of 1k, 8k and 64k triangles each. Dump the stream, the TA / 3D commands and the free lists' state. Question: does the
+  driver change anything in the stream or commands, and which size first runs the SPM program. Until then keep `build` to passes no larger than what ran.
+- *Term word 1.* 3 jobs with a 256x256 target and render areas 32x32, 64x32, 128x64. Question: does the word give the target's size or the render area's. The grabs do not tell (it is an input of `build`).
+- *Restart with 32-bit indices*, only if a guest pass asks for it: 1 strip job, expected words 0xffa80080 0x06ffffff. *Base instance*: 3 jobs with 1, 2, 5 on a `gl_InstanceIndex` shader.

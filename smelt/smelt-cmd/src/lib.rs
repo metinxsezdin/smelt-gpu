@@ -15,6 +15,7 @@ pub mod draws;
 pub mod fixed;
 pub mod msaa;
 pub mod mtlstate;
+pub mod multi;
 pub mod passes;
 pub mod pairjob;
 pub mod pds;
@@ -24,6 +25,7 @@ pub mod snap;
 pub mod texjob;
 pub mod texstate;
 pub mod upload;
+pub mod vfetch;
 
 pub use build::{build, Built};
 pub use desc::{Desc, Draw, Format, Layout, Programs, Target, Tiling};

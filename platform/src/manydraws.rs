@@ -1,0 +1,449 @@
+//! From the vendor's scratch compiles ([`vcown::find`]) to a pass of many draws (`smelt_cmd::multi`): every pipeline's program blocks
+//! put once into memory of ours, the words that name them repointed, and the pipeline read out for `multi::build`.
+//!
+//! `vcown::place_many` cannot do this: it chains whole scratch draws, so two draws of one pipeline share a push block, only one draw's
+//! blocks are moved, and it has no vertex buffers, records or scissors. Here nothing of a scratch draw is kept but its programs
+//! and what `multi::Pipeline` holds; the draws come from the guest.
+//!
+//! Nothing here is wired into the live path. The calls to add are in `UI-PASSES-PLAN.md`, "Steps 4 and 5: built".
+
+use std::collections::HashMap;
+
+use smelt_cmd::multi;
+
+use crate::vcown::VendorFound;
+
+const PDS: u64 = 0xda_0000_0000;
+const USC: u64 = 0xe0_0000_0000;
+const IND: u64 = 0xed_0000_0000;
+const GEN: u64 = 0x80_0000_0000;
+const STREAM: u64 = 0xeb_0000_2000;
+const PDS_PAGE: u64 = 0xda_0002_0000;
+/// Blocks keep their address bits below this: 0xed word 1 names code by >> 8, with bit 7 in word 0 bit 31.
+const STEP: u64 = 0x100;
+/// The two ways a USC program ends (`vcown`): the end word, or a last-task word.
+const USC_ENDS: [u32; 3] = [0x8000_031c, 0x8000_071c, 0x8000_0b1c];
+
+/// Memory of ours for program blocks: PDS code, USC code, and entries of the 0xed table. The caller maps it and keeps it free of
+/// anything else, also of the pass's own programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arena {
+    pub pds: (u64, u64),
+    pub usc: (u64, u64),
+    /// First and end index in the 0xed table (12 bits).
+    pub entries: (u32, u32),
+}
+
+/// The program blocks of a pass's pipelines, each placed once.
+#[derive(Clone, Debug)]
+pub struct Programs {
+    arena: Arena,
+    /// What was placed: (the vendor's address, its words) -> ours.
+    done: HashMap<(u64, Vec<u32>), u64>,
+    /// Blocks to write: address, words.
+    pub blocks: Vec<(u64, Vec<u32>)>,
+}
+
+/// One compile, ready for `multi::build`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compiled {
+    pub pipeline: multi::Pipeline,
+    /// The scratch draw's push block (64 words): `pushbind::write` keeps some of its words (the zero range's address, the shader's own
+    /// samplers, a colour read in place). Empty if no program reads one.
+    pub push: Vec<u32>,
+}
+
+impl Programs {
+    pub fn new(arena: Arena) -> Programs {
+        Programs { arena, done: HashMap::new(), blocks: Vec::new() }
+    }
+
+    fn take(&mut self, a: u64, bytes: u64) -> Result<u64, String> {
+        let usc = a >> 32 == USC >> 32;
+        let r = if usc { &mut self.arena.usc } else { &mut self.arena.pds };
+        let to = r.0.next_multiple_of(STEP) + a % STEP;
+        // A USC program keeps a slot after it free: the hardware fetches past the end word.
+        let end = to + bytes + if usc { STEP } else { 0 };
+        if end > r.1 {
+            return Err(format!("refused: no room for {bytes:#x} bytes of programs at {to:#x} (ends at {:#x})", r.1));
+        }
+        r.0 = end;
+        Ok(to)
+    }
+
+    /// Places `f`'s programs (those not yet there) and gives its pipeline, naming them where they are now.
+    /// On an error nothing is kept of `f`.
+    pub fn add(&mut self, f: &VendorFound) -> Result<Compiled, String> {
+        let saved = self.clone();
+        self.add_all(f).inspect_err(|_| *self = saved)
+    }
+
+    fn add_all(&mut self, f: &VendorFound) -> Result<Compiled, String> {
+        // The program blocks, as the words that name them say.
+        let mut starts: Vec<(u64, u64)> = f.links.iter().filter(|l| l.end > l.start).map(|l| (l.start, l.end)).collect();
+        starts.sort();
+        starts.dedup();
+        if let Some(w) = starts.windows(2).find(|w| w[1].0 < w[0].1) {
+            return Err(format!("refused: program blocks {:#x}..{:#x} and {:#x} overlap", w[0].0, w[0].1, w[1].0));
+        }
+        let mut m = Memory::of(f);
+        let mut moves: Vec<(u64, u64, u64)> = Vec::new();
+        let mut fresh = Vec::new();
+        for &(a, e) in &starts {
+            let w = m.strict(a, ((e - a) / 4) as usize).ok_or_else(|| format!("refused: program {a:#x}..{e:#x} is not in the compile"))?;
+            if a >> 32 == USC >> 32 && !w.last().is_some_and(|x| USC_ENDS.contains(x)) {
+                return Err(format!("refused: USC program {a:#x} has no end word in its {:#x} bytes (find reads 2 KiB)", e - a));
+            }
+            let key = (a, w);
+            let to = match self.done.get(&key) {
+                Some(&to) => to,
+                None => {
+                    let to = self.take(a, e - a)?;
+                    fresh.push((to, e - a));
+                    self.done.insert(key, to);
+                    to
+                }
+            };
+            moves.push((a, to, e - a));
+        }
+        // The 0xed entry: one per pipeline, the state names it by index.
+        let st = f.state_block;
+        let bytes = (f.vdm.get(19).ok_or("refused: compile without a stream")? >> 12 & 0xfff) as usize;
+        let header = m.strict(st, bytes / 4).ok_or("refused: state block not in the compile")?;
+        if header[0] != 0x00ff_0d87 {
+            return Err(format!("refused: compile's state header {:08x} (00ff0d87 in every scratch draw)", header[0]));
+        }
+        let old = (header[5] & 0xfff) as u64;
+        let e = m.strict(IND + 16 * old, 4).ok_or("refused: 0xed entry not in the compile")?;
+        let ekey = (IND + 16 * old, e);
+        let entry = match self.done.get(&ekey) {
+            Some(&to) => to,
+            None => {
+                let i = self.arena.entries.0;
+                if i >= self.arena.entries.1 || i > 0xfff {
+                    return Err("refused: no free 0xed entry".into());
+                }
+                self.arena.entries.0 += 1;
+                let to = IND + 16 * i as u64;
+                fresh.push((to, 16));
+                self.done.insert(ekey, to);
+                to
+            }
+        };
+        moves.push((IND + 16 * old, entry, 16));
+        let to = |a: u64| moves.iter().find(|m| m.0 <= a && a < m.0 + m.2).map_or(a, |m| a - m.0 + m.1);
+        // Everything named by a link is repointed, in the block's old place; then the blocks go to their new one.
+        for l in &f.links {
+            if l.end == l.start {
+                continue;
+            }
+            let heap = if l.start >> 32 == USC >> 32 { USC } else { PDS };
+            let (was, now) = (((l.start - heap) >> l.shift) as u32, ((to(l.start) - heap) >> l.shift) as u32);
+            let x = m.strict(l.ptr, 1).ok_or_else(|| format!("refused: the word at {:#x} that names {:#x} is not in the compile", l.ptr, l.start))?[0];
+            // A block two links name through one word is done after the first.
+            if x & l.mask == now & l.mask && was != now {
+                continue;
+            }
+            if x & l.mask != was {
+                return Err(format!("refused: the word at {:#x} ({x:#x}) does not name {:#x}", l.ptr, l.start));
+            }
+            m.put(l.ptr, x & !l.mask | now);
+        }
+        m.put(st + 4 * 5, header[5] & !0xfff | ((entry - IND) / 16) as u32);
+        for &(a, n, len) in &moves {
+            let w = m.strict(a, (len / 4) as usize).unwrap();
+            if fresh.contains(&(n, len)) {
+                self.blocks.push((n, w.clone()));
+            }
+            m.add(n, w);
+        }
+        let r = multi::read(&|a, n| m.read(a, n), STREAM)?;
+        // The compile's constants start its own buffer, the push block first (every live and captri compile).
+        if r.at.consts != st & !0xfff {
+            return Err(format!("refused: push block at {:#x}, the compile's constants start at {:#x}", r.at.consts, st & !0xfff));
+        }
+        let (mut pipes, mut draws) = (r.pass.pipes, r.pass.draws);
+        if pipes.len() != 1 || draws.len() != 1 {
+            return Err(format!("refused: {} draws in one compile", draws.len()));
+        }
+        Ok(Compiled { pipeline: pipes.remove(0), push: draws.remove(0).push.unwrap_or_default() })
+    }
+}
+
+/// The 0x80 memory a pipeline reads that is neither its push block nor its literals: (address, bytes), for the caller to map with the
+/// compile's words (`VendorFound::bufs` holds them).
+pub fn needs(p: &multi::Pipeline) -> Vec<(u64, u32)> {
+    let mut v: Vec<_> = p.shared_dma.iter().chain(&p.frag_dma).filter_map(|d| match d.src {
+        multi::Src::Va(a) => Some((a, 4 * d.words)),
+        _ => None,
+    }).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The words of a compile by address; the last one added wins.
+struct Memory {
+    runs: Vec<(u64, Vec<u32>)>,
+}
+
+impl Memory {
+    fn of(f: &VendorFound) -> Memory {
+        // Whole pages first: a block has gaps that no range names (the per-pixel descriptor's, + 8 to + 0x20).
+        let mut runs: Vec<(u64, Vec<u32>)> = f.pages.iter().chain(&f.bufs).map(|b| (b.va, b.words.clone())).collect();
+        runs.push((PDS_PAGE, f.pds_page.clone()));
+        runs.extend(f.draw.iter().chain(&f.pds_data).filter(|(r, _)| r.start >> 32 != STREAM >> 32).map(|(r, w)| (r.start & !3, w.clone())));
+        runs.push((STREAM, f.vdm.clone()));
+        Memory { runs }
+    }
+    fn word(&self, a: u64) -> Option<u32> {
+        self.runs.iter().rev().find(|(b, w)| *b <= a && a < b + 4 * w.len() as u64).map(|(b, w)| w[((a - b) / 4) as usize])
+    }
+    fn strict(&self, a: u64, n: usize) -> Option<Vec<u32>> {
+        (0..n as u64).map(|i| self.word(a + 4 * i)).collect()
+    }
+    /// PDS data is held to its exact length: zeros follow it.
+    fn read(&self, a: u64, n: usize) -> Option<Vec<u32>> {
+        if a >> 32 == PDS >> 32 && self.word(a).is_some() {
+            return Some((0..n as u64).map(|i| self.word(a + 4 * i).unwrap_or(0)).collect());
+        }
+        self.strict(a, n)
+    }
+    fn put(&mut self, a: u64, x: u32) {
+        for (b, w) in &mut self.runs {
+            if *b <= a && a < *b + 4 * w.len() as u64 {
+                w[((a - *b) / 4) as usize] = x;
+            }
+        }
+    }
+    fn add(&mut self, a: u64, w: Vec<u32>) {
+        self.runs.push((a, w));
+    }
+}
+
+/// `b`'s words as writes, the padding left out: what goes over the base's memory next to [`Programs::blocks`].
+pub fn writes(b: &multi::Built) -> Vec<(u64, Vec<u32>)> {
+    let mut v = Vec::new();
+    for bl in &b.blocks {
+        let mut run: Option<(u64, Vec<u32>)> = None;
+        for (i, w) in bl.words.iter().enumerate() {
+            match (w, &mut run) {
+                (Some((x, _)), Some(r)) => r.1.push(*x),
+                (Some((x, _)), None) => run = Some((bl.va + 4 * i as u64, vec![*x])),
+                (None, _) => v.extend(run.take()),
+            }
+        }
+        v.extend(run);
+    }
+    v
+}
+
+/// The TA +0x18 state record's words 0 and 2 for this pass: the first chunk pair >> 3 and the count word less 2 (DRAWS-NOTES rules 4 and 14:
+/// cap17 and cap24 up to 300 draws in `smelt-cmd/tests/draws17.rs`, `draws24.rs`; the kicks of the live grabs in the test below).
+///
+/// The first chunk pair is the stream's own {offset / 8, length / 8}: `vcown::place` step 6, which writes the base's words over it, must
+/// not run on a pass of ours. A one-draw length there would cut the stream.
+pub fn state_record(b: &multi::Built) -> [u32; 2] {
+    [((b.term + 0x10 - GEN) >> 3) as u32, (b.term + 4 * (b.count_word as u64 - 2)) as u32]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vcown;
+    use smelt_cmd::multi::{Draw, Index, Pass, Pipeline, Place, Topology, Viewport};
+    use smelt_cmd::draws::Rect;
+    use smelt_cmd::snap::Snapshot;
+    use smelt_cmd::vfetch::Buffer;
+    use std::path::PathBuf;
+
+    const ARENA: Arena = Arena { pds: (0xda_0010_0000, 0xda_0011_0000), usc: (0xe0_0040_0000, 0xe0_0050_0000), entries: (0x400, 0x440) };
+
+    fn grabs() -> Vec<PathBuf> {
+        let Ok(p) = std::env::var("PVRSP") else { return vec![] };
+        let mut v = Vec::new();
+        for s in ["shadow101", "shadow102", "shadow103", "shadow104"] {
+            let d = PathBuf::from(&p).join("hybrid/shadow1/kick").join(s).join("smelt-grab");
+            v.extend(std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("tri_va.bin").exists()));
+        }
+        v.sort();
+        v
+    }
+
+    fn rd(s: &Snapshot, a: u64, n: usize) -> Option<Vec<u32>> {
+        let b = s.bufs.iter().find(|b| b.va <= a && a < b.va + 4 * b.words.len() as u64)?;
+        let at = ((a - b.va) / 4) as usize;
+        let mut v = b.words[at..(at + n).min(b.words.len())].to_vec();
+        v.resize(n, 0);
+        (a % 4 == 0).then_some(v)
+    }
+
+    /// A USC program's words from a start word (address >> 2) to its end word.
+    fn usc(r: &dyn Fn(u64, usize) -> Option<Vec<u32>>, start: u32) -> Option<Vec<u32>> {
+        let a = USC + ((start as u64) << 2);
+        let mut w = Vec::new();
+        while w.len() < 0x1000 {
+            let x = r(a + 4 * w.len() as u64, 1)?[0];
+            w.push(x);
+            if USC_ENDS.contains(&x) {
+                return Some(w);
+            }
+        }
+        None
+    }
+
+    /// The vertex and the per-pixel program of a pipeline.
+    fn programs(r: &dyn Fn(u64, usize) -> Option<Vec<u32>>, p: &Pipeline) -> Option<[Vec<u32>; 2]> {
+        let e = r(IND + 16 * (p.state.ed & 0xfff) as u64, 1)?[0] & !(1 << 31);
+        let d = r(PDS + ((e as u64) << 4), 1)?[0];
+        Some([usc(r, p.vertex_data[p.vertex_data.len() - 2])?, usc(r, d)?])
+    }
+
+    /// Each scratch compile gives a pipeline, its programs are placed once, and the pipeline equals the one iOS's own
+    /// passes in the same memory use for the same programs: literals, DMAs, sizes, vertex data, state.
+    #[test]
+    fn a_scratch_compile_gives_the_live_pipeline() {
+        let g = grabs();
+        if g.is_empty() {
+            return println!("SKIP: no recorded grabs under $PVRSP");
+        }
+        let (mut read, mut same, mut diff) = (0, 0, 0);
+        for d in &g {
+            let n = d.file_name().unwrap().to_string_lossy().into_owned();
+            let s = Snapshot::load_tri(d).unwrap();
+            let f = match vcown::find(&s) {
+                Ok(f) => f,
+                Err(e) => { println!("{n}: find: {e}"); continue }
+            };
+            let mut pr = Programs::new(ARENA);
+            let c = match pr.add(&f) {
+                Ok(c) => c,
+                Err(e) => { println!("{n}: {e}"); continue }
+            };
+            read += 1;
+            // The kick's own TA record names this stream's term block.
+            let r = multi::read(&|a, k| if a >= STREAM && a < STREAM + 136 { f.vdm.get(((a - STREAM) / 4) as usize..).and_then(|w| w.get(..k)).map(|w| w.to_vec()) } else { rd(&s, a, k) }, STREAM).unwrap();
+            let b = multi::build(&r.pass, &r.at).unwrap();
+            assert_eq!([f.ta_record[0], f.ta_record[2]], state_record(&b), "{n}");
+            assert_eq!(c.push, r.pass.draws[0].push.clone().unwrap(), "{n}");
+            let p = c.pipeline.clone();
+            let (blocks, end) = (pr.blocks.clone(), pr.arena);
+            assert_eq!(pr.add(&f).as_ref(), Ok(&c), "{n}: the same pipeline twice");
+            assert_eq!((&pr.blocks, pr.arena), (&blocks, end), "{n}: placed twice");
+            let ours = |a: u64, k: usize| -> Option<Vec<u32>> {
+                let (b, w) = blocks.iter().find(|(b, w)| *b <= a && a < b + 4 * w.len() as u64)?;
+                let at = ((a - b) / 4) as usize;
+                w.get(at..at + k).map(|x| x.to_vec())
+            };
+            let live = |a: u64, k: usize| rd(&s, a, k);
+            let mine = programs(&ours, &p).unwrap_or_else(|| panic!("{n}: a program is not placed"));
+            // The live passes of this grab.
+            let mut seen = Vec::new();
+            for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
+                for o in (0..b.words.len()).step_by(512) {
+                    let Ok(r) = multi::read(&live, b.va + 4 * o as u64) else { continue };
+                    // Not the scratch draw itself (16x16).
+                    if r.pass.draws[0].scissor == (Rect { x: 0, y: 0, w: 16, h: 16 }) {
+                        continue;
+                    }
+                    for q in r.pass.pipes {
+                        if programs(&live, &q).as_ref() == Some(&mine) && !seen.contains(&q) {
+                            seen.push(q);
+                        }
+                    }
+                }
+            }
+            for q in &seen {
+                // Program places and the guest's buffers apart.
+                let mut a = p.clone();
+                (a.shared[0], a.vertex[2], a.state.ed) = (q.shared[0], q.vertex[2], q.state.ed & 0xfff | a.state.ed & !0xfff);
+                for (x, y) in [(&mut a.shared_usc, q.shared_usc), (&mut a.frag_usc, q.frag_usc)] {
+                    if let (Some(x), Some(y)) = (x, y) { x[0] = y[0] }
+                }
+                let u = a.vertex_data.len() - 2;
+                a.vertex_data[u] = q.vertex_data[u];
+                for (i, _) in q.fetch.written() { a.vertex_data[i] = q.vertex_data[i] }
+                if a == *q { same += 1 } else {
+                    diff += 1;
+                    println!("{n}: compile and live pipeline differ: lits {} dma {} {} state {:x?} {:x?} fetch {} data {} words {}", a.lits == q.lits,
+                        a.shared_dma == q.shared_dma, a.frag_dma == q.frag_dma, a.state, q.state, a.fetch == q.fetch, a.vertex_data == q.vertex_data, a.vertex == q.vertex);
+                }
+            }
+            println!("{n}: {} literal blocks, {} fetches, needs {:x?}, live pipelines of the same programs {}", p.lits.len(), p.fetch.fetches.len(), needs(&p), seen.len());
+        }
+        println!("{read} compiles read, live pipelines equal {same}, different {diff}");
+        assert_eq!(diff, 0);
+    }
+
+    /// Compiles of two pipelines, three guest draws (the first pipeline twice): built, written, and followed by two readers: `multi::read`
+    /// gives the same draws, and `vcown::draw_ranges` (the port of gfxreach.py) reaches only what we wrote or the draw's own data.
+    #[test]
+    fn two_compiles_three_draws() {
+        let mut fs = Vec::new();
+        for d in grabs() {
+            if let Ok(f) = vcown::find(&Snapshot::load_tri(&d).unwrap()) {
+                let mut one = Programs::new(ARENA);
+                let Ok(Compiled { pipeline: p, .. }) = one.add(&f) else { continue };
+                if fs.iter().all(|(_, q): &(VendorFound, Pipeline)| q.vertex_data.len() != p.vertex_data.len()) {
+                    fs.push((f, p));
+                }
+            }
+        }
+        if fs.len() < 2 {
+            return println!("SKIP: no two recorded compiles");
+        }
+        let mut pr = Programs::new(ARENA);
+        let pipes: Vec<Pipeline> = fs.iter().map(|(f, _)| pr.add(f).unwrap().pipeline).collect();
+        for (i, (a, w)) in pr.blocks.iter().enumerate() {
+            assert!(pr.blocks[..i].iter().all(|(b, v)| a + 4 * w.len() as u64 <= *b || b + 4 * v.len() as u64 <= *a), "blocks overlap");
+        }
+        let draw = |pipe: usize, k: u32| Draw {
+            pipe,
+            push: Some((0..64).map(|i| 0x100 * k + i).collect()),
+            buffers: pipes[pipe].fetch.bindings.iter().map(|_| Buffer { stride: 48, va: 0x80_4000_0000 + 0x1000 * k as u64 + 64, size: 0xfc0 }).collect(),
+            topology: Topology::Triangles,
+            index: Some(Index { va: 0x80_4000_0000 + 0x1000 * k as u64 + 6, bits: 16 }),
+            count: 6,
+            instances: 1,
+            first: 0,
+            base_vertex: 0,
+            scissor: Rect { x: 0, y: 40 * k, w: 780, h: 100 },
+            viewport: Viewport::flipped(780, 1740),
+        };
+        // `read` counts the target in whole tiles.
+        let mut p = Pass { draws: vec![draw(0, 1), draw(1, 2), draw(0, 3)], pipes: pipes.clone(), width: 800, height: 1760, samples: 1, pass_words: vec![], prologue: None };
+        let at = Place { stream: STREAM, consts: 0x80_5000_0000, pds_data: 0xda_0020_0000 };
+        let b = multi::build(&p, &at).unwrap();
+        let mut n = Snapshot::default();
+        for (va, words) in [(STREAM, 0x400), (at.consts, 0x4000), (at.pds_data, 0x1000), (ARENA.pds.0, 0x4000), (ARENA.usc.0, 0x4_0000), (IND, 0x4000)] {
+            n.bufs.push(smelt_cmd::snap::Buf { va, flags: 0, words: vec![0; words] });
+        }
+        for (a, w) in pr.blocks.iter().cloned().chain(writes(&b)) {
+            let (i, k) = n.find(a, w.len()).unwrap_or_else(|| panic!("{a:#x} not mapped"));
+            n.bufs[i].words[k..k + w.len()].copy_from_slice(&w);
+        }
+        let r = multi::read(&|a, k| rd(&n, a, k), STREAM).unwrap();
+        // (The pipelines read back hold the first draw's buffers where the compile's were.)
+        assert_eq!((&r.pass.draws, r.at), (&p.draws, at));
+        assert!(multi::build(&r.pass, &r.at).unwrap() == b);
+        let reached = vcown::draw_ranges(&n).unwrap();
+        let usc: Vec<_> = reached.iter().filter(|r| r.start >> 32 == 0xe0).collect();
+        assert!(usc.len() >= 3 && usc.iter().all(|r| pr.blocks.iter().any(|(a, w)| *a == r.start && a + 4 * w.len() as u64 == r.end)), "{usc:x?}");
+        for (change, why) in [(0, "no such pipeline"), (1, "nothing to draw"), (2, "empty scissor"), (3, "viewport and pipeline"), (4, "vertex buffers")] {
+            let mut q = p.clone();
+            let d = &mut q.draws[1];
+            match change {
+                0 => d.pipe = 9,
+                1 => d.count = 0,
+                2 => d.scissor.w = 0,
+                3 => d.viewport = Viewport::flipped(100, 100),
+                _ => d.buffers.push(Buffer { stride: 4, va: 4, size: 4 }),
+            }
+            let e = multi::build(&q, &at).unwrap_err();
+            assert!(e.starts_with("refused") && e.contains(why), "{e}");
+        }
+        p.draws[1].topology = Topology::Strip;
+        p.draws[1].index = Some(Index { va: 0x80_4000_0000, bits: 32 });
+        assert!(multi::build(&p, &at).unwrap_err().contains("32-bit"));
+    }
+}
