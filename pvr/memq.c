@@ -295,8 +295,21 @@ static void img_line(const Ctx *c, const Fmt *f, const char *tiling, VkImageTili
   printf("\n");
 }
 
+// metal2vulkan-runtime floor.rs BUFFER_USAGE: every buffer of the runtime.
+#define B(x) VK_BUFFER_USAGE_##x##_BIT
+#define RUNTIME_BUFFER (B(TRANSFER_SRC) | B(TRANSFER_DST) | B(UNIFORM_TEXEL_BUFFER) | B(STORAGE_TEXEL_BUFFER) | B(UNIFORM_BUFFER) | \
+                        B(STORAGE_BUFFER) | B(INDEX_BUFFER) | B(VERTEX_BUFFER) | B(INDIRECT_BUFFER) | B(SHADER_DEVICE_ADDRESS))
+
+static bool buffers_export(const Ctx *c, const Handle *h, VkBufferUsageFlags u) {
+  VkPhysicalDeviceExternalBufferInfo i = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, .usage = u, .handleType = h->bit};
+  VkExternalBufferProperties o = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
+  vkGetPhysicalDeviceExternalBufferProperties(c->pd, &i, &o);
+  return o.externalMemoryProperties.externalMemoryFeatures & X_EXPORT;
+}
+
 // The same decisions metal2vulkan-runtime takes, so that the answer is about iDroid and not only about the driver:
 //   way=surface  surface.rs Query::plane, held_usage, tiling_verdict: new_exported_surface, in place or the copy form
+//                (export.rs Exports::offers asks the runtime's buffers for the handle first: buffers_ok)
 //   way=over     texture.rs check_over, linear_keeps, laid_extent: a texture over imported pages, in place or a copy
 static void runtime_line(const Ctx *c, const Fmt *f, const Feats *ft, const char *way, const Handle *h, VkImageTiling t, const Use *u) {
   bool surface = !strcmp(way, "surface"), drm = t == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
@@ -312,9 +325,10 @@ static void runtime_line(const Ctx *c, const Fmt *f, const Feats *ft, const char
   bool ext = !r && can(&a, surface ? X_EXPORT | X_IMPORT : X_IMPORT) && (dedicated_ok || !can(&a, X_DEDICATED)) &&
              a.p.maxExtent.width >= W && a.p.maxExtent.height >= H;
   bool foreign = h != &HANDLES[H_DMABUF] || c->ext[E_FOREIGN];
+  bool buffers = !surface || buffers_export(c, h, RUNTIME_BUFFER);
   bool unified = h != &HANDLES[H_HOST] || c->p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
-  printf(" in_place=%d feature_lacks=%s query=%s export=%d import=%d dedicated_only=%d foreign_ok=%d unified_ok=%d\n",
-         !lacks && ext && foreign && unified, feat(lacks), res(r), can(&a, X_EXPORT), can(&a, X_IMPORT), can(&a, X_DEDICATED), foreign, unified);
+  printf(" in_place=%d feature_lacks=%s query=%s export=%d import=%d dedicated_only=%d foreign_ok=%d unified_ok=%d buffers_ok=%d\n",
+         !lacks && ext && foreign && unified && buffers, feat(lacks), res(r), can(&a, X_EXPORT), can(&a, X_IMPORT), can(&a, X_DEDICATED), foreign, unified, buffers);
 }
 
 static void case_images(int fi) {
@@ -354,11 +368,6 @@ static void case_images(int fi) {
 // ---- the device's lists --------------------------------------------------------------------------------------------
 
 static void nospace(char *s) { for (; *s; s++) if (*s == ' ') *s = '_'; }
-
-// metal2vulkan-runtime floor.rs BUFFER_USAGE: every buffer of the runtime.
-#define B(x) VK_BUFFER_USAGE_##x##_BIT
-#define RUNTIME_BUFFER (B(TRANSFER_SRC) | B(TRANSFER_DST) | B(UNIFORM_TEXEL_BUFFER) | B(STORAGE_TEXEL_BUFFER) | B(UNIFORM_BUFFER) | \
-                        B(STORAGE_BUFFER) | B(INDEX_BUFFER) | B(VERTEX_BUFFER) | B(INDIRECT_BUFFER) | B(SHADER_DEVICE_ADDRESS))
 
 static void case_caps(int unused) {
   (void)unused;
@@ -620,10 +629,7 @@ static void case_alloc_buffer(int handle) {
   if (!open_device(&c)) return;
   if (!has(&c, h)) { printf("ALLOC id=%s result=no_extension\n", id); return; }
   VkBufferUsageFlags usage = RUNTIME_BUFFER & ~B(SHADER_DEVICE_ADDRESS);  // that feature is not enabled here
-  VkPhysicalDeviceExternalBufferInfo xi = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, .usage = usage, .handleType = h->bit};
-  VkExternalBufferProperties xo = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
-  vkGetPhysicalDeviceExternalBufferProperties(c.pd, &xi, &xo);
-  if (!(xo.externalMemoryProperties.externalMemoryFeatures & X_EXPORT)) { printf("ALLOC id=%s result=not_exportable call=query\n", id); return; }
+  if (!buffers_export(&c, h, usage)) { printf("ALLOC id=%s result=not_exportable call=query\n", id); return; }
   VkExternalMemoryBufferCreateInfo x = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = h->bit};
   VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &x, .size = PAGE_UP(BUF_BYTES), .usage = usage};
   uint32_t bits = ~0u;

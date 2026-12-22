@@ -3,7 +3,7 @@
 # memq asks the vendor's Vulkan questions and makes a few allocations; it submits nothing to the GPU (EXTERNAL-MEMORY.md).
 #   OUTDIR   outside any git repository, and without a memq.txt yet
 #   --dry    build and print the phone commands; no adb, no lock
-#   CASE...  only these cases (names: the case= list in EXTERNAL-MEMORY.md, or memq --list on the phone)
+#   CASE...  only these cases (their names: the CASE lines of a finished memq.txt)
 # Needs ANDROID_SERIAL, iOS off and no PHONE-STOP file (this script never moves that file). Takes the phone lock itself.
 # Exit: 0 the whole list ran, 1 not run or incomplete, 3 STOP: a hang, a reboot or a lost phone. After 3 do not run it again; tell the user.
 D=/data/local/tmp/smeltmemq; N=memq; LIMIT=120

@@ -22,6 +22,7 @@ Rule: metal2vulkan `lower/push.rs` `tail_layout`. displayPresent [V]: +0, +8 buf
 6. Shapes. Open [C]: viewport change with a pipeline change, 2-attachment LOAD, linear 780x1740 with 3 attachments, more than 3 pipelines a pass, RGBA16F c0, sRGB c0.
 7. **Own the targets.** Candidate [I]: IOSurface and offscreen colour textures as linear dma-bufs (`new_exported_surface`) that both drivers use (our 11.0 import works).
    First ask the vendor's Vulkan whether it exports dma-bufs and takes such images in place; then measure the lost compression.
+   The question to run and the route for each answer: `EXTERNAL-MEMORY.md`.
 8. Other pipelines: the fixed pair covers 6 % of frames; with edr_scale, luma_boost and glass_background_cr 69 %; with glass_background_all 87 % (relative weights).
 
 Smallest useful set: displayPresent, the final composite, every pass it samples from, and textures the CPU uploads.
