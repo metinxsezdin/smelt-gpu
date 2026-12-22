@@ -1033,6 +1033,15 @@ impl PvrExecutor {
         }
     }
 
+    /// The screen's hang limit, from the kick's return to the 3D fence. The 5 ms rule of the experiments does not hold there (the
+    /// user, 2026-12-22): Vulkan shares the GPU and a frame may wait behind its work. Real hangs, which the firmware ends
+    /// with a reset, took 55 to 70 ms (PHONE-RUNS "Changed rules").
+    const SCREEN_HANG_US: u64 = 50_000;
+    /// No fence at all after this long: hung.
+    const SCREEN_WAIT_MS: i32 = 300;
+    /// Slower frames are counted in the log.
+    const SCREEN_LATE_US: u64 = 5_000;
+
     /// The most sessions of one process: each holds its GPU memory until the process ends.
     const MAX_SESSIONS: u32 = 4;
 
@@ -1063,10 +1072,18 @@ impl PvrExecutor {
             st.session = Some(new);
         }
         let tex: Vec<(u64, *mut u8, u64)> = textures.iter().map(|(va, h)| (*va, h.ptr, h.len as u64)).collect();
-        let (wait, hang, total) = (self.wait_ms, self.hang_us, self.total_us);
         let Some(s) = st.session.as_mut() else { return Err(ExecError::Hung) };
         // SAFETY: the regions are the ring's, which are never unmapped (this function's contract).
-        let r = unsafe { s.frame(d, snap, &tex, screen, wait, hang, total) };
+        let r = unsafe { s.frame(d, snap, &tex, screen, Self::SCREEN_WAIT_MS, Self::SCREEN_HANG_US, u64::MAX) };
+        if let Ok(t) = &r
+            && t.d3_us.saturating_sub(t.kick_us) > Self::SCREEN_LATE_US
+        {
+            static LATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = LATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 10 || n % 50 == 0 {
+                eprintln!("smelt-hybrid: session: late frame {n}: kick_us={} ta_us={} d3_us={} woke_us={}", t.kick_us, t.ta_us, t.d3_us, t.woke_us);
+            }
+        }
         if r.is_err() {
             st.hung = true;
         }

@@ -101,6 +101,8 @@ Later, when the other agents finish: VX (vertex captures, into S1-type session) 
   They stop on: device lost, GPU error or fault, hang or timeout, uptime going backwards, adb loss, iOS on.
 - Our own submits: stop on a fence slower than 5 ms measured from AFTER the submit/kick call returns, or more than 20 ms in total
   including the submit call, or an unexpected picture, GPU error or fault, uptime going backwards, iOS on. Real hangs measured 55-70 ms.
+- **2026-12-22, the user removed the 5 ms rule for Smelt's frames on the screen (`SMELT_SCREEN`)**, after shadow118 and shadow119: a late frame is logged, not a stop.
+  A 3D fence later than 50 ms, or none after 300 ms, is a hang and turns Smelt off. The experiments (shadow mode, iOS-off submits) keep 5 ms / 20 ms.
 - A stop means: create PHONE-STOP with the reason, release the lock, run nothing more. Only the user clears it.
 - No pkill, killall or kill by name or pattern on the Mac or the phone; only exact PIDs you started and saved.
 - After the 06:01 hang (ccown4 v1_mv_sm, 3D fence 58 ms) the user cleared the stop again for everything EXCEPT the compiler's varying
