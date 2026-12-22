@@ -748,6 +748,28 @@ def frag6():
     return out
 
 
+# ------------------------------------------------------------------ round 7, compile only
+SHAPES7 = ('learn3 p1_same u_h4 p0raf_same p0aaf_same p0ra_same learn4 cb_v64 cb_vbl bl0raf bl0aaf bl_id bl_col cl_id cl_id_bl sw_f sw_f_bl a1_f cl_f1 pc_aa32 pc_ra32 pc_aa_bl pc_ra_bl '
+           'learn5 xs_bl_id xs_cl_id_bl xs_sw_f learn6 yrrf yrrf_bl')
+
+
+def frag7():
+    """round 7: colour 0's tile word. Every program shape the compiler gives out, with the pass made as iOS's runtime makes it (dyn=1): colour 0 at tile word 2
+    with RGBA16F behind it (two targets) and with RGBA16F and R32F (three). Predicted: the captured program with bit 18 of the write word set and nothing else,
+    compared without a mask. And with colour 0 alone, where the word stays 0: nothing changes. Two shaders with word 4 to be read"""
+    F = {3: {x['name']: x for x in frag3()}, 4: {x['name']: x for x in frag4()}, 5: {x['name']: x for x in frag5()}, 6: {x['name']: x for x in frag6()}}; out = []; n = 0
+    def add(tag, src, kind, args, **edit):
+        s = F[n]['f_' + src]; out.append(dict(s, name='f_%s_%s' % (tag, src), fam='f7_' + kind.split('.')[-1], args=s['args'] + args + ' dyn=1', attrs={}, held=False, old=None, twin=None, why='position', target=18,
+                                              pred=dict(edit, kind=kind, base='learn%d/out/f_%s' % (n, src)) if kind != 'open' else None))
+    for w in SHAPES7.split():
+        if w[:5] == 'learn': n = int(w[5:]); continue
+        add('t2', w, 'exact.tile2', ' natt=2 attfmts=rgba16f c0only=1', tile=2); add('t3', w, 'exact.tile2', ' natt=3 attfmts=rgba16f,r32f c0only=1', tile=2)
+        if w in ('p1_same', 'p0raf_same', 'cb_vbl', 'bl0aaf', 'cl_id', 'pc_aa_bl'): add('t1', w, 'exact.tile0', '')
+        if w in ('p1_same', 'bl0raf'): add('t4', w, 'open', ' natt=3 attfmts=rgba16f,rgba16f c0only=1')
+    for x in ('p1_same', 'p0raf_same'): out.insert(0, dict(F[3]['f_' + x], name='q7_' + x, fam='probe', attrs={}, pred=None, old='learn3/out/f_' + x, why='compile-only fragment test', target=0))
+    return out
+
+
 # ------------------------------------------------------------------ compile + check
 def compile_all(S, out, vert=None, jobs=6):
     """glslc + spirv-val + the opcode check of alu_gen.ops (the intended operation is there); -> list of failures"""

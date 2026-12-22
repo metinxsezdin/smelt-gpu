@@ -94,7 +94,7 @@ static int child(char **t, int n) { // in the forked process
     if (access(t[2], R_OK)) return 5;
     char *av[] = {"comp", t[2], 0}; alarm(8); int r = t[0][0] == 't' ? tex_main(t[2]) : comp_main(2, av); fflush(stdout); return r; }
   char va[300]; snprintf(va, sizeof va, "o/%s.va", t[1]); int p = t[0][0] == 'p' || t[0][0] == 'f'; setenv("LD_PRELOAD", p ? "./vastop.so" : "./vadump_gfx.so", 1); setenv("VADUMP", va, 1);
-  for (int i = 2; i < n; i++) if (!strcmp(t[i], "bit8=1") || !strcmp(t[i], "c0only=1")) { setenv(t[i][0] == 'b' ? "LEARN_8BIT" : "LEARN_C0", "1", 1); for (int j = i; j < n - 1; j++) t[j] = t[j + 1]; n--; i--; }
+  for (int i = 2; i < n; i++) if (!strcmp(t[i], "bit8=1") || !strcmp(t[i], "c0only=1") || !strcmp(t[i], "dyn=1")) { setenv(t[i][0] == 'b' ? "LEARN_8BIT" : t[i][0] == 'd' ? "LEARN_DYN" : "LEARN_C0", "1", 1); for (int j = i; j < n - 1; j++) t[j] = t[j + 1]; n--; i--; }
   t[1] = t[0][0] == 'f' ? "./captri_fstop" : p ? "./captri_stop" : t[0][0] == 'v' ? "./captri_v" : "./captri_gfx"; t[n] = 0; alarm(20); execv(t[1], t + 1); return 6;
 }
 
