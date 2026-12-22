@@ -349,17 +349,8 @@ pub fn draw(b: &Buffer, vulkan_done: impl FnOnce() -> bool) -> bool {
         kicker.set_format(job.format)?;
         kicker.set_screen(b.fd, (b.width, b.height), b.stride)?;
         in_place = own.is_some();
-        let k = match own.as_ref().map(|own| kicker.kick_screen(own)) {
-            // Refused before anything ran: the same frame with our copy of its picture.
-            Some(Err(Step::Refuse(why))) => {
-                reims_vgpu_vulkan::offload::late_dmabufs_off(&why);
-                in_place = false;
-                crate::guest_tex::fill_late(&job.textures).map_err(Step::Refuse)?;
-                kicker.kick_screen(&job)?
-            }
-            Some(k) => k?,
-            None => kicker.kick_screen(&job)?,
-        };
+        // An import the kernel refuses is a fault: nothing more is submitted in this process, this frame's copy included.
+        let k = kicker.kick_screen(own.as_ref().unwrap_or(&job))?;
         reused = kicker.reused;
         match k.fence.wait(Duration::ZERO) {
             FenceWait::Signalled => Ok(()),

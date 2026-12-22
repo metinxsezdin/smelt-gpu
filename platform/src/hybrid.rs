@@ -1769,7 +1769,8 @@ pub(crate) mod tests {
             }
             let r = self.inner.bridge(call, input, output);
             if (call.group, call.func) == (11, 0) {
-                output[8..16].copy_from_slice(&0x100_0000u64.to_le_bytes()); // the screen's dma-buf
+                // The screen's dma-buf: the test's descriptor is its row length.
+                output[8..16].copy_from_slice(&(4 * 1740 * u32_at(offset_of!(smelt_kmd::abi::InImportDmaBuf, fd)) as u64).next_multiple_of(4096).to_le_bytes());
             }
             r
         }
@@ -1894,7 +1895,7 @@ pub(crate) mod tests {
         let k = kicks.clone();
         let mut exec = PvrExecutor::new(Box::new(move || Ok(Box::new(Memories { inner: smelt_kmd::transport::Recorder::new(false), va: Default::default(),
             maps: Default::default(), kicks: k.clone() }) as Box<dyn smelt_kmd::Transport>)), pm4.into(), Default::default(), region);
-        (exec.hang_us, exec.total_us) = (u64::MAX, u64::MAX);
+        (exec.hang_us, exec.total_us, exec.max_sessions) = (u64::MAX, u64::MAX, 4);
         let mut desc = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Bgra8 });
         desc.layout.image = crate::iosgpu::ReplayKicker::target_va_for(&base);
         (crate::iosgpu::ReplayKicker::new(Arc::new(exec), desc, Default::default(), &base).unwrap(), kicks)
@@ -1956,7 +1957,7 @@ pub(crate) mod tests {
             let go = |k: &mut crate::iosgpu::ReplayKicker, j: &crate::screen::Job| {
                 use crate::iosgpu::Kicker;
                 k.set_format(j.format).unwrap();
-                k.set_screen(5, (780, 1740), *stride).unwrap();
+                k.set_screen(*stride as i32, (780, 1740), *stride).unwrap();
                 let (r, t) = (k.reused, Instant::now());
                 let x = k.kick_screen(j).unwrap();
                 assert_eq!(x.fence.wait(Duration::ZERO), crate::sync::FenceWait::Signalled);

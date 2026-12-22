@@ -10,6 +10,7 @@ Status, the repository rule by construction:
   decoded     register field: >= 3 distinct values, every value bit up to the highest seen has exactly one kind of
               explanation, no other rule explains the same bits, and no capture disagrees (a rule that fails on one
               capture is not collected at all).
+              register fields also need enough captures: an accidental fit of some rule to some bit must be below 1 %.
               table (attribute with >= 3 values): >= 3 values with at least 2 captures each; values seen in one capture are
               listed as open, and so are bits that only such values set.
               1-bit setting: both values captured, and in every pair of captures that differs only in the setting exactly
@@ -28,6 +29,9 @@ from core import T as TRANSFORM  # noqa: E402  the value transforms of the first
 # out of the register sweeps; the higher weights and the two flags are the hypothesis "one operand code, the same in
 # every slot", which constants() tests: the same constant must read the same code wherever it is captured.
 CODE = {'A': ((6, 12, 20, 19, 29, 28, 46), 9, 81), 'B': ((22, 32, 38, 40, 50, 58, 71), 10, 80), 'C': ((14, 21, 25, 27, 37, 39, 51), 26, 79)}
+
+
+MIN_SEEN = 3         # captures of a program shape / constant before it counts as covered (the repository's rule of three)
 
 
 def code(bits, x):
@@ -79,6 +83,22 @@ class Model:
             m = sum(r['ctx'][c] << i for i, r in enumerate(R))
             if m and m != self.all: self.ctx[m].append(c)
         self.rules = {p: self.search(p) for p in BITS}
+        live = sum(self.rules[p][:1] != [('const', 0)] and self.rules[p][:1] != [('const', 1)] for p in BITS)
+        # chance that some rule of the vocabulary fits some live bit by accident; a register rule only counts the captures with that operand
+        self.chance = lambda k: live * (len(self.sl) + len(self.val) + len(self.ctx)) * 0.5 ** k
+        self.small = self.chance(n) > 0.01
+        self.formbits = {(r.get('form'), x, s) for r in R for x, v in r['num'].items() for s in range(3, v.bit_length()) if v >> s & 1}
+        self.ctxseen = {(c, r['ctx'][c]) for r in R for c in r['ctx']}
+        # two different operations whose groups differ in nothing but register fields, scheduling and unexplained bits: what
+        # tells them apart is not in the group, so neither may be predicted or called decoded
+        hide = sum(1 << p for p in BITS if not self.rules[p] or any(u[0] in ('slice', 'ctx') for u in self.rules[p])); T = defaultdict(set)
+        for r in R:
+            if r.get('form'): T[(r['bits'] & ~hide, tuple(sorted(k for k in r['src'].values() if k[:2] == 'K:')))].add(r['form'])
+        self.clash = sorted(sorted(x) for x in T.values() if len(x) > 1)
+        self.byform = defaultdict(list)
+        for r in R: self.byform[r.get('form')].append(r)
+        self.shapes = Counter(p for p, _ in {(r.get('prog'), r['name'].split('#')[0]) for r in R})
+        self.kseen = Counter((x, k) for r in R for x, k in r['src'].items() if k[:2] == 'K:')
         self.kcode = {k: next(iter(c)) for k, c in constants(R).items() if len(c) == 1} if floats else {}
 
     def masks(self, f):
@@ -146,25 +166,44 @@ class Model:
                 if r['num'][x] >> s & 1 and (x, s) not in self.sl: miss.append('%s bit %d' % (x, s))
         return miss
 
+    def basis(self, r):
+        """[] if r lies inside what the captures cover, else the reasons why a prediction would be put together from parts:
+        a rule holds only in the domain it was seen in. Covered = at least MIN_SEEN captures of the same program shape
+        (the forms of all its op groups: operations, operand kinds and types, modifiers) and of every constant in its slot,
+        and every register weight of 8 or more seen set in that slot of that form"""
+        out = []
+        if self.shapes[r.get('prog')] < MIN_SEEN: out.append('shape %s' % (r.get('prog'),))
+        for x, k in r['src'].items():
+            if k[:2] == 'K:' and self.kseen[(x, k)] < MIN_SEEN: out.append('%s=%s' % (x, k))
+        for x, v in r['num'].items():
+            out += ['%s bit %d not seen in this form' % (x, s) for s in range(3, v.bit_length()) if v >> s & 1 and (r.get('form'), x, s) not in self.formbits]
+        if self.small: out.append('pool of %d captures only' % len(self.R))
+        if any(r.get('form') in x for x in self.clash): out.append('same group as another operation')
+        new = sorted(c for c, v in r['ctx'].items() if (c, v) not in self.ctxseen)
+        if new: out.append('neighbourhood never seen: %s' % new[:2])
+        return out
+
     def predict_h(self, r):
-        """predict(), and for what was never captured two hypotheses. Operand code: a register weight not yet seen set in a
-        source slot is the CODE bit of that weight. f16: the slot's f32 flag clear, the high-half flag for the upper half;
-        f16 result: bit 3 clear, bit 72 for the upper half. -> (bits, undecided, reasons, hypothesis used)"""
-        v, und, un = self.predict(r); hy = False
+        """-> (bits, undecided, unseen, basis). basis == []: a model prediction. Otherwise a hypothesis: the additive rules
+        carried outside their domain, plus two guesses for values never seen: the CODE bit of a register weight, and the
+        operand types (f32 flag, high flag) = f32 (1,0), f16 low (0,0), f16 high (0,1), both halves packed (1,1), in the
+        result bits 3 and 72 with the same table. A hypothesis is never counted as decoded."""
+        v, und, un = self.predict(r); base = self.basis(r); TY = {'lo': (0, 0), 'hi': (0, 1), 'x2': (1, 1)}
         def weights(v, un):
-            left, used = [], False
+            left = []
             for u in un:
                 x = u.split(' bit ')
-                if len(x) == 2 and x[0] in CODE and int(x[1]) < 7: v |= 1 << CODE[x[0]][0][int(x[1])]; used = True
+                if len(x) == 2 and x[0] in CODE and int(x[1]) < 7: v |= 1 << CODE[x[0]][0][int(x[1])]; base.append(u)
                 else: left.append(u)
-            return v, left, used
-        if self.floats: v, un, hy = weights(v, un)
-        if not [u for u in un if u[:2] == 'tD' or u[:3] == 'src' and u[-3:] in ('.lo', '.hi')]: return v, und, un, hy
-        q = dict(r, cat=dict(r['cat'], tD='f32'), src={x: k[:-3] if k[-3:] in ('.lo', '.hi') else k for x, k in r['src'].items()}); v, und, un = self.predict(q); v, un, _ = weights(v, un)
+            return v, left
+        if self.floats: v, un = weights(v, un)
+        if not self.floats or not [u for u in un if u[:2] == 'tD' or u[:3] == 'src' and u[-2:] in TY]: return v, und, un, base
+        q = dict(r, cat=dict(r['cat'], tD='f32'), src={x: k[:-3] if k[-2:] in TY and k[-3] == '.' else k for x, k in r['src'].items()}); v, und, un = self.predict(q); v, un = weights(v, un)
+        def flag(p, b): nonlocal v, und; v = v & ~(1 << p) | b << p; und = [z for z in und if z != p]
         for x, k in r['src'].items():
-            if k[-3:] in ('.lo', '.hi'): v = v & ~(1 << CODE[x][1]) | (k[-2:] == 'hi') << CODE[x][2]; und = [p for p in und if p not in CODE[x][1:]]
-        if r['cat']['tD'] != 'f32': v = v & ~(1 << 3) | (r['cat']['tD'] == 'hi') << 72; und = [p for p in und if p not in (3, 72)]
-        return v, und, un, True
+            if k[-2:] in TY and k[-3] == '.': flag(CODE[x][1], TY[k[-2:]][0]); flag(CODE[x][2], TY[k[-2:]][1])
+        if r['cat']['tD'] != 'f32': flag(3, TY[r['cat']['tD']][0]); flag(72, TY[r['cat']['tD']][1])
+        return v, und, un, base or ['operand type']
 
     def predict(self, r):
         """(96-bit prediction, undecided bits, reasons). A bit is undecided when no rule is left or the rules disagree."""
@@ -175,6 +214,9 @@ class Model:
         for p in BITS:
             if p in over: v |= over[p] << p; continue
             vs = {x for x in (self.value(p, u, r) for u in self.rules[p]) if x is not None}
+            if not self.rules[p]:                                       # no rule for the whole pool: only what never changed inside this form
+                c = {z['bits'] >> p & 1 for z in self.byform[r.get('form')]}
+                if len(self.byform[r.get('form')]) >= 3 and len(c) == 1: vs = c
             if len(vs) == 1: v |= vs.pop() << p
             else: und.append(p)
         return v, und, self.seen(r)
@@ -209,6 +251,7 @@ class Model:
             why = []
             if len(vals) < 3: why.append('only %d values' % len(vals))
             if gaps: why.append('no bit for value bit %s' % gaps)
+            if self.chance(sum(x in r['num'] for r in self.R)) > 0.01: why.append('%d captures: a chance fit is possible' % sum(x in r['num'] for r in self.R))
             if clash: why.append('confounded %s' % [(p, [' '.join(map(str, u)) for u in us]) for p, us in clash])
             F.append(dict(field='reg ' + x, bits=[sl.get(s, []) for s in range(top)], values=sorted(vals),
                           support=sum(x in r['num'] for r in self.R), status='partial' if why else 'decoded', why=why))
@@ -232,6 +275,7 @@ class Model:
                 good = {v: m for v, m in vm.items() if sup[v] >= 2}; once = sorted(str(v) for v in vm if v not in good)
                 solid = [p for p in only if len({self.col[p] & m != 0 for m in good.values()}) == 2]
                 note = (['open, seen in one capture: %s' % ', '.join(once)] if once else []) + (['bits %s rest on those only' % [p for p in only if p not in solid]] if solid != only else [])
+                if self.small: why.append('%d captures: a chance fit is possible' % len(self.R))
                 if len(vm) < 3: why.append('two values, not a 1-bit setting')
                 elif len(good) < 3 or not solid: why.append('fewer than 3 values with 2 captures')
                 if not why: only = solid
@@ -280,9 +324,8 @@ def holdout(R, key=None, folds=5, seed=1, cls='float'):
 
 
 def score(M, r, sc, miss, cls='float'):
-    v, und, unseen = M.predict(r); want = r['bits']
-    right = sum((v ^ want) >> p & 1 == 0 for p in BITS if p not in und)
-    sc['bits'] += len(BITS); sc['bits right'] += right; sc['bits undecided'] += len(und)
-    if und or unseen: sc['refused'] += 1; miss.append((r['name'], 'refused', und, unseen))
-    elif norm.denorm(v, cls) == r['words']: sc['right'] += 1
-    else: sc['wrong'] += 1; miss.append((r['name'], 'wrong', [p for p in BITS if (v ^ want) >> p & 1], []))
+    """model predictions (inside the captured domain) and hypotheses are counted apart"""
+    v, und, unseen, base = M.predict_h(r); want = r['bits']; k = 'hypothesis ' if base else 'model '
+    if und or unseen: sc['refused'] += 1
+    elif norm.denorm(v, cls) == r['words']: sc[k + 'right'] += 1
+    else: sc[k + 'wrong'] += 1; miss.append((r['name'], k + 'wrong', [p for p in BITS if (v ^ want) >> p & 1], base))

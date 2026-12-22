@@ -91,19 +91,21 @@ for Vulkan's fence before Smelt draws; the other direction (Vulkan waits for Sme
 ## Words Smelt has for linear pictures
 | | Linear target | Linear source |
 |---|---|---|
-| **BGRA8 / RGBA8** | Yes. 32 exact sizes, 780x1740 among them (`smelt/smelt-cmd/src/size.rs:43`), rows of exactly W*4. Wider rows only as a wider target (`iosgpu.rs:302`, ran at 800x1740). Other sizes refused: [C] | Yes (`texstate.rs:62`, `:154`), ran at 780x1740 |
-| **BGRA8 sRGB** | Refused: only optimal 32x32 captured (`passes.rs:1181`). [C] | No sRGB format in `texstate.rs`. [C] |
-| **RGBA16F** | 32x32 only (`passes.rs:850`), and not as an iOS c0 (`platform/src/hybrid.rs:54` takes 70, 80, 81). [C] for 780x1740 and the blur sizes | Format and linear fields each captured, never together: [C], one check |
-| **R32F** | Not as colour 0: `desc::Format` (`desc.rs:38`) has no R32F. As a memoryless c2 it works and needs no sharing. [C] | As RGBA16F: [C], one check |
-| **3 attachments, c0 linear** | Captured at 32, 64, 100x36 and 1080x2410 (`PASS_SIZES`, `passes.rs:369`), not at 780x1740. [C] | - |
+| **BGRA8 / RGBA8** | Yes. 32 exact sizes, 780x1740 among them (`size::USC_LINEAR_08`). BGRA8 also in rows longer than its width: `Desc::with_rows` [meas capshare1, 3 sizes]; RGBA8 that way refused until capshare2 ran, today only as a wider target (`iosgpu.rs` `set_screen`, ran at 800x1740). Other sizes refused: [C] | Yes (`texstate.rs`), any row length [meas capshare1], nearest and linear filter at other scales than 1:1 right |
+| **BGRA8 sRGB** | Alone, CLEAR, 64x64, 512x224, 780x1740 (`passes::SRGB_SIZES`, `build_with_pass`) [meas capshare1]. `ios_pass_atts` refuses it linear: 3D +0xf8 bit 5 is needed and is not among its blocks | Yes, linear (`texstate::Format::Bgra8Srgb`) [meas capshare1] |
+| **RGBA16F** | Alone, 32x32, 104x32, 780x1740 (`passes::RGBA16F_SIZES`) [meas cap30, capshare1], not as an iOS c0 (`platform/src/hybrid.rs` takes 70, 80, 81). Longer rows: 1 of 3 sizes, refused until capshare2 ran | Yes, any row length [meas capshare1] |
+| **R32F** | Not as colour 0: `desc::Format` has no R32F. As a memoryless c2 it works and needs no sharing. [C] | Yes [meas capshare1, rows = width] |
+| **3 attachments, c0 linear BGRA8** | 32, 64, 100x36, 780x1740, 1080x2410, CLEAR and LOAD (`passes::PASS_SIZES`, `PASS_SIZES_IOS3`) [meas cap21, capshare1]. Longer rows: 1 of 3 sizes, refused until capshare2 ran | - |
 
-A source whose rows are longer than its width: the pitch field is decoded, but every capture had pitch = width [meas]. [C] before route 3 samples a padded buffer.
+An AHardwareBuffer whose rows are its width gives the same words as plain linear memory, all of them [meas capshare1: 3 pairs]. With longer rows, 3D +0x10c and
+the stride of the image states that name the target follow the row; everything else, viewport and tiles included, follows the width.
 
-**Package capshare1 (prepared, not run)** captures these cells: `pvr/sh/gencapshare.py` (44 jobs; `--cells` lists the cell of each), captri19's capshare
-options, and the reader `pvr/tools/capshare-read/read.sh` (command in the package's README), which prints CONFIRMED, CONTRADICTED or OPEN per cell. Plain LINEAR images cannot
-have rows longer than their width, nor be filtered, so those jobs use AHardwareBuffers. Not in it: R32F as colour 0.
+**Packages.** capshare1 ran on 2026-12-22 (44 of 44 pictures right). capshare2 (prepared, not run, 12 small jobs) closes the cells marked "until capshare2 ran".
+Both from `pvr/sh/gencapshare.py` (`BATCH --cells` lists the cell of each job); the reader `pvr/tools/capshare-read/read.sh` (command in the package's README)
+prints CONFIRMED, CONTRADICTED or OPEN per cell. Plain LINEAR images cannot have rows longer than their width, nor be filtered: those jobs use AHardwareBuffers.
+Not in them: R32F as colour 0.
 
 ## Next step per row
-1, 1b or 2: a vendor capture batch for the [C] cells above, then one offscreen BGRA8 texture through `new_exported_surface` in shadow mode.
-2 also: Smelt's scaled filtering over a linear source against a known picture. 3: a capture with an AHardwareBuffer source. 4: optimal BGRA8 sources at
+1, 1b or 2: one offscreen BGRA8 texture through `new_exported_surface` in shadow mode.
+2 also: Smelt's scaled filtering over a linear source against a known picture. 3: the captures are there (capshare1), next is the import in the runtime. 4: optimal BGRA8 sources at
 780x1740. 5: measure the two copies at 780x1740 before writing anything else. 6: back to the user, the direction needs another plan.

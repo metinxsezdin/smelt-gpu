@@ -348,7 +348,9 @@ fn field<'a>(t: &[&'a str], key: &str) -> Option<&'a str> {
 /// PMR handle -> GPU address, from the 6.16 (map) and 6.31/6.33 (reserve + map) calls of the log.
 fn allocs(log: &str) -> HashMap<u64, u64> {
     let mut out = HashMap::new();
-    let mut res = None;
+    let mut last = None;
+    let mut resv = HashMap::new();
+    let u32_at = |b: &[u8], at: usize| b.get(at..at + 4).map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64);
     for l in log.lines() {
         let t: Vec<&str> = l.split_whitespace().collect();
         let Some(br) = t.iter().position(|x| *x == "BR") else { continue };
@@ -357,10 +359,16 @@ fn allocs(log: &str) -> HashMap<u64, u64> {
             "6.16" => {
                 out.entry(u64_at(&i, 32)).or_insert(u64_at(&i, 0));
             }
-            "6.31" => res = Some(u64_at(&i, 0)),
+            "6.31" => {
+                last = Some(u64_at(&i, 0));
+                if let Some(o) = field(&t, "OUT=").and_then(hex) {
+                    resv.insert(u64_at(&o, 0), u64_at(&i, 0));
+                }
+            }
+            // +16 the reservation, +28 the first PMR page, +32 the page of the reservation it goes to (pvr/tools/capmap.py)
             "6.33" => {
-                if let Some(r) = res {
-                    out.entry(u64_at(&i, 8)).or_insert(r);
+                if let Some(r) = resv.get(&u64_at(&i, 16)).copied().or(last) {
+                    out.entry(u64_at(&i, 8)).or_insert(r + (u32_at(&i, 32).wrapping_sub(u32_at(&i, 28)) as u32 as u64) * 4096);
                 }
             }
             _ => {}

@@ -68,8 +68,7 @@ tmpl('fma_sat', 1, 3, lambda m, q: one(U('clamp(fma(%s,%s,%s),0.0,1.0)' % tuple(
 tmpl('fma_negc', 1, 3, lambda m, q: one(U('fma(%s,%s,-%s)' % tuple(map(F, q))), [('fma', dict(A=max(q[:2]), B=min(q[:2]), C=q[2]), {'negC': 1}, m)], ['Fma', 'OpFNegate']), rows=2)
 tmpl('mul_absa', 1, 2, lambda m, q: one(U('abs(%s)*%s' % (F(max(q)), F(min(q)))), [('mul', dict(A=max(q), B=min(q)), {'absA': 1}, m)], ['OpFMul', 'FAbs']), rows=2)
 tmpl('mul_absb', 1, 2, lambda m, q: one(U('%s*abs(%s)' % (F(max(q)), F(min(q)))), [('mul', dict(A=max(q), B=min(q)), {'absB': 1}, m)], ['OpFMul', 'FAbs']))
-for r in ('ceil', 'trunc', 'roundEven', 'floor'):
-    tmpl(r, 1, 1, lambda m, q, r=r: one(U('%s(%s)' % (r, F(q[0]))), [('mov', dict(C=q[0]), {'round': r}, m)], [r[0].upper() + r[1:]]), rows=3 if r != 'floor' else 1)
+tmpl('floor', 1, 1, lambda m, q: one(U('floor(%s)' % F(q[0])), [('mov', dict(C=q[0]), {'round': 'floor'}, m)], ['Floor']), rows=1)   # ceil = -floor(-x), 2 groups; trunc, roundEven 6 and 11 (learn1)
 tmpl('chain_mm', 1, 3, lambda m, q: one(U('%s*%s*%s' % tuple(map(F, q))), None, ['OpFMul']), new=True, rows=3)
 tmpl('chain_am', 1, 3, lambda m, q: one(U('(%s+%s)*%s' % tuple(map(F, q))), None, ['OpFAdd', 'OpFMul']), new=True, rows=3)
 tmpl('chain_ma', 1, 3, lambda m, q: one(U('min(%s*%s,%s)' % tuple(map(F, q))), None, ['OpFMul', 'FMin']), new=True, rows=3)
@@ -102,6 +101,18 @@ for d in (0, 1):
 tmpl('f2h', 2, 2, lambda m, q: one('packFloat2x16(f16vec2(float16_t(%s),float16_t(%s)))' % (F(q[0]), F(q[1])),
      [('mov', dict(C=q[0]), dict(tD='lo'), m), ('mov', dict(C=q[1]), dict(tD='hi'), m)], ['OpFConvert'], f16=1), rows=4)
 
+# f16 with a table constant, saturate and negate: the commonest half forms of the colour path
+def h1(op, g, sl, at=None):
+    """packed result, one f16 source (and a constant)"""
+    def b(m, q):
+        lab = [(op, sl(q, d), dict({'t' + k: T16[d] for k, x in sl(q, d).items() if isinstance(x, int)}, tD=T16[d], **(at or {})), m) for d in (0, 1)]
+        return one('packFloat2x16(f16vec2(%s,%s))' % tuple(g % tuple(H(x, d) for x in q) for d in (0, 1)), lab, [], f16=1)
+    return b
+for k in (0.5, 2.0, 0.25): tmpl('h_mulk%g' % k, 2, 1, h1('mul', '%%s*%r' % k, lambda q, d, k=k: dict(A='K:%g' % k, B=q[0])), rows=2)
+tmpl('h_addk', 2, 1, h1('add', '%s+0.5', lambda q, d: dict(A='K:0.5', C=q[0])), rows=2)
+tmpl('h_sat', 2, 1, h1('mov', 'clamp(%s,float16_t(0.0),float16_t(1.0))', lambda q, d: dict(C=q[0]), {'sat': 1}), rows=2)
+tmpl('h_sub', 2, 2, h1('add', '%s-%s', lambda q, d: dict(A=q[0], C=q[1]), {'negC': 1}), rows=3)
+
 # target 3: compare and select
 COND = dict(lt='<', le='<=', gt='>', ge='>=', eq='==', ne='!=')
 for c in COND:
@@ -124,9 +135,21 @@ for n, e, need in (('u2f', 'float(r%d)', 'OpConvertUToF'), ('i2f', 'float(int(r%
     tmpl(n, 4, 1, lambda m, q, n=n, e=e, need=need: one(U(e % q[0]), [(n, dict(A=q[0]), {}, m)], [need]), new=True)
 for n, e, need in (('f2u', 'uint(%s)', 'OpConvertFToU'), ('f2i', 'uint(int(%s))', 'OpConvertFToS')):
     tmpl(n, 4, 1, lambda m, q, n=n, e=e, need=need: one(e % F(q[0]), [(n, dict(A=q[0]), {}, m)], [need]), new=True)
-for k in range(4): tmpl('u8f_%d' % k, 4, 1, lambda m, q, k=k: one(U('float((r%d>>%du)&255u)' % (q[0], 8 * k)), None, ['OpConvertUToF'], attrs={'byte': 'b%d' % k}), new=True, rows=2, fam='u8f')
-for k in range(2): tmpl('u16f_%d' % k, 4, 1, lambda m, q, k=k: one(U('float((r%d>>%du)&65535u)' % (q[0], 16 * k)), None, ['OpConvertUToF'], attrs={'half': T16[k]}), new=True, rows=2, fam='u16f')
-tmpl('un8f', 4, 1, lambda m, q: one(U('unpackUnorm4x8(r%d).y' % q[0]), None, ['UnpackUnorm4x8']), new=True, rows=3)
+# learn1: byte 1, byte 2 and unorm came out as the same group up to one unexplained bit, so they are captured again on common
+# rows: any difference between two shaders of a row is then the byte / half / scale select
+LOCK = [('u8f', {'byte': 'b%d' % k}, 'float((r%%d>>%du)&255u)' % (8 * k), 'OpConvertUToF') for k in range(4)]
+LOCK += [('un8f', {'lane': c}, 'unpackUnorm4x8(r%d).' + c, 'UnpackUnorm4x8') for c in 'xyzw']
+LOCK += [('u16f', {'half': T16[k]}, 'float((r%%d>>%du)&65535u)' % (16 * k), 'OpConvertUToF') for k in range(2)]
+
+
+def locked():
+    out = []
+    for m, q in ((6, 3), (5, 0), (7, 4)):
+        for f, at, e, need in LOCK:
+            out.append(dict(name='lk_%s_%s_%d_%d' % (f, list(at.values())[0], m, q), kind='c', fam=f, n=8, m=m, srcs=[q], out={m: U(e % q)}, labels=None, need=[need], f16=0,
+                            vars=dict(D=m, A=q), attrs=at, held=False, why='locked rows', target=4))
+    return out
+
 
 # target 5: sqrt / rsqrt / reciprocal / divide
 for n, e, need in (('sqrt', 'sqrt(%s)', 'Sqrt'), ('rsqrt', 'inversesqrt(%s)', 'InverseSqrt'), ('rcp', '1.0/%s', 'OpFDiv')):
@@ -185,7 +208,10 @@ def choose(undecided, solved, weights, done=(), seed=7):
     cnt = Counter()
     for t in TMPL.values():
         fam = t.get('fam') or t['name']; R = []; lab0 = t['build'](*next(rows(t, rnd, None))[1:])['labels']
-        if fam in solved: continue
+        if fam in solved:                                        # known ground: two new rows that test the model's claims
+            if lab0:
+                for _ in range(2): push(make(t, *next(rows(t, rnd, None)), True, 'held out'))
+            continue
         cap = t['rows']; open_ = None; prev = old.get(t['name'], [])
         known = t['new'] and lab0 and not undecided(make(t, *next(rows(t, rnd, None)), False, ''))
         if known:                                                # a labelled new operation that is predicted now: one check
@@ -212,10 +238,10 @@ def choose(undecided, solved, weights, done=(), seed=7):
             n, m, q = R[0]; push(make(TMPL[t['name'].split('_')[0]], n, m, q, False, 'pair ' + t['pair']))
         if t['new'] and cap >= 4:                                # held out: predicted by `take` before it is used
             n, m, q = next(rows(t, rnd, None)); push(make(t, n, m, q, True, 'held out'))
-    for a, b in (('mul_absa', 'mul'), ('fma_negc', 'fma')):
-        for x in [y for y in S if y['fam'] == a and not y['held']][:1]: push(make(TMPL[b], x['n'], x['m'], x['srcs'], False, 'pair'))
-    for x in wide_rows(rnd) + const_shells() + branches() + loads16():
-        if x['labels'] and not x.get('multi') and not undecided(x) or x['fam'] in solved: continue
+    for a, b in (('mul_absa', 'mul'), ('mul_absb', 'mul'), ('fma_negc', 'fma')):
+        for x in [y for y in list(done) + S if y['fam'] == a and not y['held']][:1]: push(make(TMPL[b], x['n'], x['m'], x['srcs'], False, 'pair'))
+    for x in wide_rows(rnd) + locked() + textures() + vertices():
+        if x.get('labels') and not undecided(x) or x['fam'] in solved and x.get('n', 0) <= 16: continue
         if x['name'] in used: empty.add(x['fam'])
         push(x)
     return controls() + S, sorted(empty - {x['fam'] for x in S})
@@ -224,7 +250,11 @@ def choose(undecided, solved, weights, done=(), seed=7):
 def wide_rows(rnd):
     """registers 16-23: 24-element shell"""
     out = []
-    for t, m, q in (('add', 18, [21, 5]), ('add', 4, [23, 17]), ('mul', 22, [20, 19]), ('mul', 9, [17, 6]), ('fma', 20, [23, 18, 16]), ('fma', 16, [21, 3, 22])):
+    R1 = [('add', 18, [21, 5]), ('add', 4, [23, 17]), ('mul', 22, [20, 19]), ('mul', 9, [17, 6]), ('fma', 20, [23, 18, 16]), ('fma', 16, [21, 3, 22])]
+    # second round: destinations and sources on both sides of 16, rows without a register rename in the first round (m > 16)
+    R2 = [('add', 19, [22, 4]), ('add', 23, [18, 20]), ('add', 17, [19, 21]), ('mul', 21, [22, 17]), ('mul', 18, [23, 6]), ('mul', 20, [21, 16]), ('mul', 5, [20, 18]),
+          ('fma', 19, [21, 16, 20]), ('fma', 22, [17, 23, 9]), ('fma', 23, [22, 19, 17]), ('min', 21, [20, 23]), ('max', 18, [22, 19])]
+    for t, m, q in R1 + R2:
         out.append(make(TMPL[t], 24, m, q, False, 'weight 16'))
     return out
 
@@ -315,6 +345,68 @@ def fragments():
     return out, G3.VERT
 
 
+# ------------------------------------------------------------------ texture sampling in compute (learncap.c kind t)
+def textures():
+    """one sample per shader, one thing changed at a time from the base (coordinates r4, r5, level 0.0, no offset, texture 1, four
+    channels to o0-o3): destination, coordinate registers, level (constant / register), offset, binding, channels, op, a second sample"""
+    out = []
+    def add(tag, xy=(4, 5), lod='0.0', off=None, tex=1, ch='xyzw', at=(0, 1, 2, 3), op='sample', lodr=-1, expr=None, extra='', shape='tex'):
+        co = 'vec2(%s,%s)' % (F(xy[0]), F(xy[1])); T = 'T%d' % tex
+        e = expr or {'sample': 'textureLod(%s,%s,%s)' % (T, co, lod) if off is None else 'textureLodOffset(%s,%s,%s,ivec2(%d,%d))' % (T, co, lod, *off),
+                     'fetch': 'texelFetch(%s,ivec2(int(r%d),int(r%d)),0)' % (T, *xy), 'gather': 'textureGather(%s,%s)' % (T, co)}[op]
+        body = ('uint b=gl_LocalInvocationIndex;' + ''.join('uint r%d=v[b+%du];' % (k, 32 * k) for k in range(8)) + 'vec4 t=%s;%s' % (e, extra))
+        o = ['r%d' % k for k in range(8)]
+        for c, m in zip(ch, at): o[m] = 'floatBitsToUint(t.%s)' % c
+        src = ('#version 450\nlayout(local_size_x=32) in;\nlayout(std430,binding=0) buffer B{uint v[];};\nlayout(binding=1) uniform sampler2D T1;\nlayout(binding=2) uniform sampler2D T2;\nvoid main(){'
+               + body + ''.join('v[b+%du]=%s;' % (256 + 32 * k, o[k]) for k in range(8)) + '}\n')
+        out.append(dict(name='tx_' + tag, kind='t', fam=shape, n=8, m=None, srcs=[], out={}, src=src, labels=None, need=[], f16=0, attrs=dict(op=op, ch=ch), held=False, why='texture',
+                        vars=dict(X=xy[0], Y=xy[1], D=at[0], L=lodr + 1, U=(off or (0, 0))[0] & 15, V=(off or (0, 0))[1] & 15, T=tex), target=10))
+    add('base')
+    for xy in ((5, 4), (6, 7), (7, 5), (4, 6), (5, 6), (7, 4)): add('xy%d%d' % xy, xy)
+    for l in ('1.0', '2.0', '0.5'): add('lod' + l.replace('.', 'p'), lod=l)
+    for r in (6, 7): add('lodr%d' % r, lod=F(r), lodr=r)
+    for o in ((1, 0), (0, 1), (3, 2), (-1, 4), (7, -8), (-3, -2)): add('off%d_%d' % (o[0] & 15, o[1] & 15), off=o)
+    add('t2', tex=2); add('t2xy67', (6, 7), tex=2)
+    for ch in ('x', 'y', 'z', 'w', 'xy', 'xyz', 'yw'): add('ch_' + ch, ch=ch, at=tuple(range(len(ch))))
+    for at in ((4, 5, 6, 7), (2, 3, 4, 5), (3, 2, 1, 0)): add('at%d%d' % at[:2], (0, 1) if at[0] != 3 else (4, 5), at=at)
+    add('fetch', op='fetch'); add('fetch67', (6, 7), op='fetch'); add('gather', op='gather')
+    add('two', extra='t+=textureLod(T2,vec2(%s,%s),0.0);' % (F(6), F(7)), shape='tex2'); add('dep', extra='t=textureLod(T2,t.xy,0.0);', shape='tex2')
+    return out
+
+
+# ------------------------------------------------------------------ vertex shaders (captri draw) and the compile-only graphics test
+UVF = [(3 + 2 * k) / 128 for k in range(16)] + [(37 + 2 * k) / 128 for k in range(8)]     # captri3.c / captri5.c push block
+
+
+def vertices():
+    """one ALU operation on attributes (R), push constants (S) and table constants (K) into one varying component"""
+    RN = dict(z='pos.z', w='pos.w', q0='q.x', q1='q.y', q2='q.z', q3='q.w')
+    def t(o):
+        if o[0] == 'R': return RN[o[1]]
+        if o[0] == 'K': return repr(o[2])
+        k = int(o[1][1:]); return 'u.m[%d][%d]' % (k // 4, k % 4) if k < 16 else 'u.%s.%s' % ('ab'[k // 4 - 4], 'xyzw'[k % 4])
+    R = lambda n: ['R', n, 0.0]; S = lambda k: ['S', 'u%d' % k, UVF[k]]; K = lambda v: ['K', repr(v), v]
+    G = dict(mul='(%s * %s)', add='(%s + %s)', sub='(%s - %s)', fma='fma(%s, %s, %s)', nfma='(-(%s * %s) + %s)', min='min(%s, %s)', max='max(%s, %s)')
+    J = [('mul', R('q1'), R('w')), ('mul', S(9), K(0.75)), ('add', R('q2'), R('z')), ('add', K(0.25), R('q3')), ('sub', K(0.5), R('q2')), ('sub', S(18), R('z')), ('fma', R('q0'), R('q1'), R('z')),
+         ('fma', S(6), R('q2'), R('w')), ('fma', R('q3'), R('z'), K(0.5)), ('nfma', R('q1'), S(3), S(17)), ('min', S(5), R('q1')), ('min', R('q3'), S(16)), ('max', S(20), R('z')), ('mul', S(11), K(2.0))]
+    out = []
+    for i, (op, *a) in enumerate(J):
+        e = G[op] % tuple(t(x) for x in a)
+        vert = ('#version 450\nlayout(location = 0) in vec4 pos;\nlayout(location = 1) in vec4 q;\nlayout(push_constant) uniform U { mat4 m; vec4 a; vec4 b; } u;\n'
+                'layout(location = 0) out vec4 v;\nvoid main() {\n  v = vec4(%s, 0.46875, 0.53125, 0.59375);\n  gl_Position = pos;\n}\n' % e)
+        out.append(dict(name='v%02d_%s_%s' % (i, op, ''.join(x[0] for x in a)), kind='v', fam='vertex', vert=vert, comps=[[op] + a], vars={}, attrs={}, held=False, why='vertex form', target=11))
+    return out
+
+
+VFRAG = '#version 450\nlayout(location = 0) in vec4 v;\nlayout(location = 0) out vec4 o;\nvoid main() { o = v; }\n'
+
+
+def probes(spec):
+    """captures that exist (cap13), made again without a submit: is a compile-only graphics dump the same program?"""
+    return [dict(name='p_' + n, kind='p', fam='probe', vert=spec[n]['vert'], comps=spec[n]['comps'], old='cap13/out/' + n, vars={}, attrs={}, held=False, why='compile-only graphics test', target=0)
+            for n in ('i02_mul_SR', 'i21_fma_RKS', 'i09_add_RS', 'a_aff')]
+
+
 # ------------------------------------------------------------------ compile + check
 def compile_all(S, out, vert=None, jobs=6):
     """glslc + spirv-val + the opcode check of alu_gen.ops (the intended operation is there); -> list of failures"""
@@ -322,9 +414,9 @@ def compile_all(S, out, vert=None, jobs=6):
     G = paths.glslc(); val, dis = AG.tool('spirv-val'), AG.tool('spirv-dis'); os.makedirs(out + '/spv', exist_ok=True); os.makedirs(out + '/src', exist_ok=True)
     def sh(*a): return subprocess.run(a, capture_output=True, text=True)
     def go(s):
-        if s['kind'] == 'g':
+        if s['kind'] in 'gvp':
             d = '%s/tex/%s' % (out, s['name']); os.makedirs(d, exist_ok=True); bad = ''
-            for fn, src, st in (('tri.vert', vert, 'vert'), ('tri.frag', s['frag'], 'frag')):
+            for fn, src, st in (('tri_vb.vert' if s.get('vert') else 'tri.vert', s.get('vert') or vert, 'vert'), ('tri.frag', s.get('frag') or VFRAG, 'frag')):
                 p = '%s/src/%s.%s' % (out, s['name'], st); open(p, 'w').write(src)
                 r = sh(G, '--target-env=vulkan1.1', '-fshader-stage=' + st, p, '-o', '%s/%s.spv' % (d, fn)); bad += r.stderr if r.returncode else ''
                 if not r.returncode and sh(val, '--target-env', 'vulkan1.1', '%s/%s.spv' % (d, fn)).returncode: bad += 'spirv-val'

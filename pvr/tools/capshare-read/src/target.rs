@@ -19,25 +19,33 @@ pub struct Diff {
     pub captured: u32,
 }
 
-/// The result for one capture. `refused`: smelt-cmd builds no such target; the words compared are then this tool's candidate.
+/// The result for one capture. `refused`: smelt-cmd builds no such target; the words compared are then its rules with the refusal lifted.
 #[derive(Default)]
 pub struct Cmp {
     pub refused: Option<String>,
     pub words: usize,
-    /// Wrong whatever the row length is taken for.
     pub wrong: Vec<Diff>,
-    /// Built from the row length instead of the width these are right (only with rows longer than the width).
-    pub follow_row: Vec<Diff>,
     /// Addresses that are not the vendor's usual ones for this size.
     pub moved: Vec<String>,
     /// Built blocks the capture has no words for: nothing is known about them.
     pub absent: Vec<String>,
 }
 
-fn desc(w: u32, h: u32, f: Format) -> Desc {
-    let mut d = Desc::new(Target { width: w, height: h, tiling: Tiling::Linear, format: f });
+fn desc(w: u32, h: u32, row: u32, f: Format) -> Desc {
+    let mut d = Desc::with_rows(Target { width: w, height: h, tiling: Tiling::Linear, format: f }, row);
     d.force = true;
     d
+}
+
+/// smelt-cmd's target format for a colour 0, if it has one.
+fn format(a: AttFormat) -> Option<Format> {
+    match a {
+        AttFormat::Rgba8 => Some(Format::Rgba8),
+        AttFormat::Bgra8 => Some(Format::Bgra8),
+        AttFormat::Rgba16f => Some(Format::Rgba16f),
+        AttFormat::Bgra8Srgb => Some(Format::Bgra8Srgb),
+        _ => None,
+    }
 }
 
 /// The attachments of a captri job (clear values: captri's own, so input).
@@ -111,10 +119,10 @@ impl Tally {
 }
 
 /// One RGBA8 / BGRA8 attachment: the whole input as smelt-cmd's own tests prepare it from the 32x32 base, every word of the five
-/// commands and of all buffers both have. `w`: the width to build for.
-fn single(c: &Cap, base: &Snapshot, w: u32, f: Format) -> Result<(Tally, Layout, Layout), String> {
-    let (_, h) = c.job.size();
-    let mut d = desc(w, h, f);
+/// commands and of all buffers both have.
+fn single(c: &Cap, base: &Snapshot, row: u32, f: Format) -> Result<(Tally, Layout, Layout), String> {
+    let (w, h) = c.job.size();
+    let mut d = desc(w, h, row, f);
     if let Some(k) = c.job.num("colour") {
         d.draws[0].colour = k;
     }
@@ -152,59 +160,40 @@ fn single(c: &Cap, base: &Snapshot, w: u32, f: Format) -> Result<(Tally, Layout,
     Ok((t, d.layout, vendor))
 }
 
-/// Any other pass: the 3D command, the pass's blocks (PDS data, end-of-tile and partial-render programs, LOAD state), as
-/// smelt-cmd/tests/pass_chain.rs compares them, and the target's and SPM buffer's image states.
-fn pass(c: &Cap, w: u32) -> Result<(Tally, Layout, Layout), String> {
-    let (_, h) = c.job.size();
+/// Any other pass: the 3D and copy commands, the blocks `build_with_pass` makes for the pass and the target (PDS data, end-of-tile and
+/// partial-render programs, image states, copy stream), not the draw's own constants and stream.
+fn pass(c: &Cap, row: u32, f: Format) -> Result<(Tally, Layout, Layout), String> {
+    let (w, h) = c.job.size();
     let atts = attachments(&c.job);
-    // smelt-cmd's target knows neither sRGB nor RGBA16F at other sizes than 32x32: the nearest 8-bit one, and the format's words below.
-    let f = if matches!(c.job.format(), "bgra8" | "bgra8srgb") { Format::Bgra8 } else { Format::Rgba8 };
-    let mut d = desc(w, h, f);
-    let mut vendor = d.layout;
-    vendor.spm = passes::pass_spm(&atts, w, h, true);
-    if atts[0].format == AttFormat::Bgra8Srgb {
-        vendor.spm = vendor.image + (w as u64 * h as u64 * 4).next_multiple_of(4096); // pass_spm counts 8 bytes a pixel
-    }
     let one = atts.len() == 1;
+    let mut d = desc(w, h, row, f);
+    let mut vendor = d.layout;
+    if !one {
+        vendor.spm = passes::pass_spm(&atts, w, h, true);
+    }
     let l = layout(c, vendor, if one { 0x1c0 } else { 0x1d0 }).ok_or("a pointer of the target is not in the capture")?;
     d.layout = l;
-    if one {
-        d.layout.consts -= 0x10; // build_with_pass puts the clear values at + 0x1d0; one attachment has them at + 0x1c0
-    }
     let d3 = c.part("3D");
     let (rd, bg, ed) = (d3[0x54 / 4], d3[0x1d0 / 4], d3[0x1e8 / 4]);
     let usc_word = c.words(PDS + bg as u64 + 0x20, 1).first().copied().unwrap_or(0);
     let pr = c.words(0xda_0001_d980, 1).first().map(|p| USC + 4 * *p as u64);
     let pl = PassPlaces { render_data: rd, bg_data: bg, eot_data: ed, usc_word, pr: None };
     let b = passes::build_with_pass(&d, c.part("ctxG"), 0, &atts, &pl, None).map_err(|e| e.to_string())?;
-    // The two image states. The low bits per format are 32x32 captures' (cap30 t2_lin, capfmt81); the sizes and rows are the usual fields.
-    let mut st = smelt_cmd::build::target_state(&d).words;
-    let mut spm = [((w - 1) & 31) << 27 | 0x000c_0b61, (w - 1) >> 5 | (h - 1) << 10, l.spm as u32, 0x4000_0000 | (l.spm >> 32) as u32, 0x100];
-    if atts[0].format.words() == 2 {
-        spm[0] = ((w - 1) & 31) << 27 | 0x0011_8361;
-        spm[4] = 0x200;
-    }
-    match atts[0].format {
-        AttFormat::Rgba16f => {
-            st[0] = ((w - 1) & 31) << 27 | 0x000e_029c;
-            st[4] = 0;
-        }
-        AttFormat::Bgra8Srgb => st[4] = passes::SRGB_IMAGE_STATE_10,
-        _ => {}
-    }
     let mut t = Tally::default();
     t.block("3D", 0, &b.d3.words, d3);
-    let fixed = [PDS + smelt_cmd::fixed::P_BG_DESC as u64, PDS + smelt_cmd::fixed::P_EOT_CODE as u64, passes::EOT_USC_VA];
+    let copied = !c.part("TDM").is_empty();
+    if copied {
+        t.block("copy command", 0, &b.tdm.words, c.part("TDM"));
+    }
+    let fixed = [PDS + smelt_cmd::fixed::P_BG_DESC as u64, PDS + smelt_cmd::fixed::P_EOT_CODE as u64, passes::EOT_USC_VA, l.target_state];
     for p in &b.mem {
         let pds = [rd, bg, ed].iter().any(|o| p.va == PDS + *o as u64);
-        if pds || fixed.contains(&p.va) || (p.va == l.target_state + 0x40 && atts[0].load == LoadOp::Load) {
+        let copy = copied && [l.tdm_stream, l.copy_src_state].contains(&p.va);
+        if pds || fixed.contains(&p.va) || copy || (one && p.va == l.spm_state) || (p.va == l.target_state + 0x40 && atts[0].load == LoadOp::Load) {
             let mut words = p.block.words.clone();
             if p.va == passes::EOT_USC_VA && words[0] & 0xffff == 0x019c {
                 // eot_program names the vendor's usual image address; here the captured one.
                 words[..2].copy_from_slice(&smelt_cmd::size::usc_addr_words(l.image));
-            }
-            if p.va == l.target_state + 0x40 {
-                words[..8].copy_from_slice(&st); // a LOAD reads the target through a copy of its state
             }
             t.block(p.block.name, p.va, &words, c.words(p.va, words.len()));
         }
@@ -213,10 +202,6 @@ fn pass(c: &Cap, w: u32) -> Result<(Tally, Layout, Layout), String> {
         let p = passes::pr_program(&atts, w, h, l.spm).map_err(|e| e.to_string())?;
         t.block("partial-render store program", va, &p.words, c.words(va, p.words.len()));
     }
-    t.block("target image state", l.target_state, &st, c.words(l.target_state, st.len()));
-    if atts.len() == 1 {
-        t.block("SPM image state", l.spm_state, &spm, c.words(l.spm_state, spm.len()));
-    }
     Ok((t, l, vendor))
 }
 
@@ -224,49 +209,18 @@ fn pass(c: &Cap, w: u32) -> Result<(Tally, Layout, Layout), String> {
 pub fn compare(c: &Cap, base: &Snapshot) -> Result<Cmp, String> {
     let (w, h) = c.job.size();
     let atts = attachments(&c.job);
-    let eight = matches!(atts[0].format, AttFormat::Rgba8 | AttFormat::Bgra8);
-    let one = |w: u32| {
-        if eight && atts.len() == 1 && atts[0].load == LoadOp::Clear {
-            single(c, base, w, if atts[0].format == AttFormat::Bgra8 { Format::Bgra8 } else { Format::Rgba8 })
-        } else {
-            pass(c, w)
-        }
-    };
-    let (t, l, v) = one(w)?;
-    let mut out = Cmp { words: t.n, moved: moved(&l, &v), absent: t.absent, ..Cmp::default() };
+    let f = format(atts[0].format).ok_or("smelt-cmd has no such colour 0")?;
+    let bpp = if f == Format::Rgba16f { 8 } else { 4 };
+    let row = c.target_row.map_or(w, |r| r / bpp);
+    let whole = matches!(f, Format::Rgba8 | Format::Bgra8) && atts.len() == 1 && atts[0].load == LoadOp::Clear;
+    let (t, l, v) = if whole { single(c, base, row, f) } else { pass(c, row, f) }?;
+    let mut out = Cmp { words: t.n, wrong: t.d, moved: moved(&l, &v), absent: t.absent, refused: None };
     if atts.len() > 1 {
         out.moved.truncate(2); // what lies behind the memoryless images is not predicted here
         out.moved.retain(|m| m.starts_with("image") || m.starts_with("SPM"));
     }
-    let bpp = if atts[0].format == AttFormat::Rgba16f { 8 } else { 4 };
-    let row = c.target_row.map_or(w, |r| r / bpp);
-    let at_row = if row != w { Some(one(row)?.0) } else { None };
-    for d in t.d {
-        // Right when built for the row length: neither built width gives a second wrong word at that place.
-        match &at_row {
-            Some(r) if !r.d.iter().any(|x| x.at == d.at) => out.follow_row.push(d),
-            _ => out.wrong.push(d),
-        }
-    }
-    out.refused = refusal(&atts, w, h, row);
-    Ok(out)
-}
-
-/// What smelt-cmd says to this target when nothing is forced.
-fn refusal(atts: &[Attachment], w: u32, h: u32, row: u32) -> Option<String> {
-    let f = match atts[0].format {
-        AttFormat::Bgra8 => Format::Bgra8,
-        AttFormat::Rgba8 => Format::Rgba8,
-        AttFormat::Rgba16f => Format::Rgba16f,
-        _ => return Some("no such colour 0 in desc::Format".into()),
-    };
-    let mut d = desc(w, h, f);
+    let mut d = desc(w, h, row, f);
     d.force = false;
-    if let Err(e) = d.check() {
-        return Some(e.to_string());
-    }
-    if atts.len() > 1 && !passes::pass_size_ok(&d) {
-        return Some(format!("{w}x{h} linear is not in passes::PASS_SIZES"));
-    }
-    (row != w).then(|| "desc::Target has no row length of its own (rows = width)".into())
+    out.refused = d.check().and_then(|()| passes::pass_ok(&d, &atts)).err().map(|e| e.to_string());
+    Ok(out)
 }

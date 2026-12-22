@@ -5,8 +5,6 @@ use crate::target::Diff;
 use smelt_cmd::texstate::{sampled_image, sampler, Allocator, Format, Sampler};
 
 pub struct Cmp {
-    /// The format smelt-cmd does not know, if so: `wrong` is then the difference to BGRA8's entry.
-    pub refused: Option<String>,
     pub wrong: Vec<Diff>,
     /// Where the texture lies, if not at the start of a mapping the log shows (how the vendor maps an imported buffer is not known).
     pub address: Option<String>,
@@ -26,11 +24,7 @@ pub fn compare(c: &Cap) -> Result<Cmp, String> {
         "" => "rgba8",
         n => n,
     };
-    let (f, refused) = match Format::by_name(name) {
-        Ok(f) => (f, None),
-        Err(e) if name == "bgra8srgb" => (Format::Bgra8, Some(e)),
-        Err(e) => return Err(e),
-    };
+    let f = Format::by_name(name)?;
     let row = c.texture_row.ok_or("captri printed no row length for the texture")?;
     let va = e[2] as u64 | ((e[3] & 0xff) as u64) << 32;
     let mut wrong = Vec::new();
@@ -53,5 +47,5 @@ pub fn compare(c: &Cap) -> Result<Cmp, String> {
     let a = c.job.num("addr").unwrap_or(0);
     let s = sampler(&Sampler { mag: lin, min: lin, u: a, v: a, w: a, aniso: 1, border: 4, ..Sampler::default() })?;
     block("sampler entry", samp, &s, c.words(samp, 4));
-    Ok(Cmp { refused, wrong, address, fields: [e[0] >> 27 | (e[1] & 0x3ff) << 5, e[1] >> 10, e[3] >> 14 & 0xffff] })
+    Ok(Cmp { wrong, address, fields: [e[0] >> 27 | (e[1] & 0x3ff) << 5, e[1] >> 10, e[3] >> 14 & 0xffff] })
 }

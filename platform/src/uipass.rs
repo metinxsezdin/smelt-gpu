@@ -551,6 +551,10 @@ pub fn check(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pipes, de
             return Err(no(format!("buffer {a:#x}: {:#x} bytes, flags {:#x}", len(b), b.flags)));
         }
     }
+    // Nor any page of pm4's: `render` leaves such a one out (shadow125 hung so).
+    if let Some(e) = crate::pvrexec::lost(desc, s) {
+        return Err(no(e));
+    }
     // The buffers `render` maps: those not over a GPU-only one.
     let mut kept: Vec<&Buf> = s.bufs.iter().filter(|b| !hidden.iter().chain([&target]).any(|h| b.va < h.0 + h.1 && h.0 < b.va + len(b))).collect();
     kept.sort_by_key(|b| b.va);
