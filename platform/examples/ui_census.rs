@@ -510,13 +510,24 @@ fn lift(r: &mut PassRecord, no: &No) -> bool {
 
 /// Of the passes `plan` takes as they are: whose pictures iDroid would keep in shared memory (`SMELT_SHARED_IMAGES=1`), and why others not.
 /// iDroid asks for it for colour targets and IOSurfaces alone (reims `texture.rs`), and refuses by format, levels and type (rt `shared.rs`).
-fn shared(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
+fn shared(w: &World, all: &[Pass], used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
     let why = |id: u64, t: &RecTexture| -> Option<String> {
         if t.usage & 4 == 0 && !w.surfaces.contains(&id) { return Some(format!("no colour target, so never asked for: format {}{}", t.pixel_format, if t.mipmap_level_count > 1 { ", levels" } else { "" })) }
         if t.mipmap_level_count > 1 { return Some("levels".into()) }
         if ![70, 80, 115].contains(&t.pixel_format) { return Some(format!("format {}", t.pixel_format)) }
         (t.texture_type != 2 || t.sample_count > 1 || t.array_length > 1).then(|| format!("type {}", t.texture_type))
     };
+    // What the hook offers at all (`offload::bytes_per_pixel`), boot and all: by colour 0, and how many of those `plan` takes.
+    let mut offered: BTreeMap<String, (usize, usize)> = Default::default();
+    for p in all {
+        let Some(t) = p.rec.colors.iter().find(|c| c.index == 0).and_then(|c| Some((c.texture, p.rec.textures.get(&c.texture)?))) else { continue };
+        if [70, 71, 80, 81].contains(&t.1.pixel_format) {
+            let e = offered.entry(why(t.0, t.1).map_or("shared".into(), |w| format!("{w}: format {} levels {}", t.1.pixel_format, t.1.mipmap_level_count))).or_default();
+            *e = (e.0 + 1, e.1 + plan(&p.rec, sampled).is_ok() as usize);
+        }
+    }
+    println!("-- colour 0 of every pass the hook offers, the boot's too: passes, of them taken by plan");
+    for (k, (n, t)) in &offered { println!("{n:6} {t:6} {k}") }
     let (mut n, mut target, mut sources, mut whole, mut none) = (0, 0, 0, 0, 0);
     let (mut of, mut alone, mut sizes, mut targets): (BTreeMap<String, usize>, BTreeMap<String, usize>, BTreeMap<(u64, u64), usize>, BTreeMap<(u64, u64), usize>) = Default::default();
     for p in used.iter().filter(|p| p.hidden.is_none()) {
@@ -570,7 +581,7 @@ fn main() {
     let own = |p: &Pass| p.rec.pipelines.values().any(|x| x.vertex.name == "displayPresentVertex");
     let used: Vec<&Pass> = all.iter().filter(|p| p.frame >= since && !own(p)).collect();
     if a.iter().any(|x| x == "--shared") {
-        return shared(&w, &used, sampled);
+        return shared(&w, &all, &used, sampled);
     }
     struct Row { sort: usize, draws: u64, first: Option<String>, all: BTreeSet<String>, detail: Vec<(String, String)> }
     let rows: Vec<Row> = used.iter().map(|p| {
