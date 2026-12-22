@@ -103,3 +103,51 @@ RG16Float 225, RG8Unorm 180, R8Uint 135, RGBA8Unorm 90; storage shared 3772 / pr
 So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp-to-edge = addr 2) and clampToZero
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
+
+## Learn loop (2026-12-22, offline; batch learn1 written, NOT run)
+
+`pvr/tools/learn/learn.py next | take DIR | report [-v] | selftest | defaults`. The phone's vendor compiler is the teacher: `next` writes a
+batch from what the solver cannot decide yet, the coordinator runs it with runcap.py, `take` scores the frozen predictions and adds the
+captures. State, packages, dumps and predictions stay in `$PVRSP` (`learn/state.json`, `learnN/`).
+Files: `norm.py` (one 96-bit form per group), `fit.py` (strict solver, held-out), `records.py` (labels), `gen.py` (generator, row choice),
+`learncap.c` (phone side). Reused: alu_gen.py (shell, opcode check), flt_lib/alu_lib (finder, store map), valu.py/intr.py (graphics dumps),
+solver/core.py (value transforms), runcap.py.
+
+**How a capture works.** `comp.c` creates the pipeline, records one dispatch, calls `pvr_dump()` and only then `vkQueueSubmit`. So the old
+batches did submit one vendor dispatch per shader, but the dump never needed it. `learncap.c` includes comp.c and ends the process at
+that point: compile only, `vkQueueSubmit` is not even in the binary's symbols. Fragment shaders still go through captri (a small vendor draw).
+
+**Findings on the captures on disk**
+- **The group length is not a field** [2145 distinct float/integer groups in compute, vertex and fragment dumps, 0 exceptions]: a trailing word
+  equal to a default is dropped. Float: word 1 = `00400808`, word 2 = `00000400`; integer add: word 2 = `040c0a98` (without the end bit). So 1-, 2-
+  and 3-word groups are one form. This explains the open "compare is 2 or 3 words" and "select bit 41" of FLOW-NOTES 4.1.
+- **Two bits are scheduling, not operands** [fit, compute]: bit 41 (integer: 18) follows bit 15 of the next store; bit 68 (integer: 87) is on the
+  group just before the first user of the second load, when that load has word 0 bit 11 set.
+- Compute float (158 groups): dst 4, 16, 24, 33; A 6, 12, 20, 19; B 22, 32, 38, 40; C 14, 21, 25; negate A 47 / C 52; abs A 60 / C 70; condition
+  44, 48, 49; operation 7, 13, 17, 53, 62. No unknown bit. New against the notes: the weight-8 bits dst 33 and B 40 (separated), abs A/C.
+- Vertex float, isolated groups (45): no unknown bit. Operand kinds: A register = 11, A constant = 15; B, C kinds and bit 8 (set when no operand
+  is an attribute register) are partial (no one-difference pairs).
+- **Constants: one operand code** = 7-bit index + f32 flag + high-half flag, per slot: A 6 12 20 19 29 28 46, 9, 81; B 22 32 38 40 50 58 71, 10, 80;
+  C 14 21 25 27 37 39 51, 26, 79. 0.125, 0.25, 0.5, 0.75, 2.0 and 3.0 read the same code in every slot and stage they were captured in
+  (0.5: 10 captures); the other values were captured once and are open.
+
+**Held-out scores** (whole group byte for byte, length included; "refused" = a value never seen in training)
+| pool | random 5 folds x 3 seeds | split fixed when captured | whole operand form hidden |
+|---|---|---|---|
+| compute float | 421/474, 0 wrong, 53 refused | 29/32, 0 wrong | - |
+| compute integer | 99/105, 0 wrong, 6 refused | 10/10 | - |
+| vertex float | 118/135, 0 wrong, 17 refused | 8/9, 0 wrong | 41/45, 0 wrong |
+| conversions | 0/39, 0 wrong (3 unknown bits: 11, 41, 45) | 0/4 | - |
+
+Negative control (`selftest`): with shuffled labels nothing decodes and 0 of 158 groups are predicted.
+**Caveats.** The default words, the two scheduling rules and the slot order were found while looking at all these captures, so the scores are not
+blind; the frozen `learn1/pred.txt` (182 predicted groups) is the blind test. Compute registers come through the hand-decoded store
+data field. Vertex operands are put in the slot order that reads back (one bit of freedom per group). Six compute programs with extra moves are left out and
+counted. Rule for tables: at least 3 values with 2 captures each; values seen once are listed as open.
+
+**learn1**: 236 compute shaders (compile only) + 40 fragment draws. Covers f32 with sat/abs/rounding/registers 8-23, chains, dot, real f16 arithmetic and
+conversions, compare/select, u8/u16/u32 <-> float, sqrt/rsqrt/reciprocal/divide, integer logic, 24 constants in 2 slots, real jumps, 16-bit loads; fragment:
+half/ushort uniforms per slot, fwidth/dFdx/dFdy, sqrt/rsqrt/reciprocal with four live lanes. Not covered: texture sampling, vertex programs.
+**Share of iOS binds** (census 2026-12-22: drawable 24,625 = 18.2 %). If the targets are decoded AND wired in, upper bounds because selection
+refusals behind these are not visible: conversions +9.0 %, 16-bit memory +12.7 %, both +21.6 %, with fwidth/dot/sqrt/rsqrt +29.8 %. Texture
+sampling, not a target here, would add most of what is left (+49.0 % in all).
