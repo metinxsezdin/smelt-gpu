@@ -483,8 +483,11 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
 - Textures of several levels work (`mips1`, 2 of 2 EQUAL; layout measured by `capui1`, `pvr/UICAP-NOTES.md` 6-11): iDroid's hook copies all levels (patch in iDroid's `gpu/patches/reims-vgpu`, local).
   Passes that draw into a level work too (`mips2`, 10 of 10; feature `levels`, second iDroid patch): by the census up to 66 % of iOS's passes are accepted. Shared Android buffers cannot hold levels.
 - iOS's textures in shared memory (`SMELT_SHARED_IMAGES=1`) look right and cost no frame rate (`shimg1`).
+- Branch `ui-session`: one GPU session for all UI jobs, several on their way. iOS asks for 456 to 661 passes a second; today each job sets up everything anew.
+- Branch `ui-half`: RGBA16F as colour 0, then `capui2`.
 - Branch `ui-turn`: iDroid's half of drawing into iOS's own image (diffs in `$PVRSP/hybrid/turn/`, never in iDroid's tree). Drawing there needs the user's yes.
-- Branch `own-gpu`: our own fragment programs in the UI path. They write colour 0 to tile word 0 and iOS's passes need word 2, so none may run before that bit is a proven compiler input.
+- **A program of our own compiler ran in one of iOS's passes (`own1`, `SMELT_UI_OWN=1`), EQUAL.** It is the constant-colour form of `fixed_frag_lph_cph`, word for word the vendor's, so it shows the way in (entry,
+  start, iterators, placing, tile word 2), not our arithmetic. `learn7` settled the tile word (116 of 116, no bit masked). Branch `own-gpu2`: the tile word in the compiler, then programs with data.
 - Phone runs: the phone must be unlocked; iDroid's "update available" window is put off by `tools/ui.sh`. **iDroid must not be updated**: that replaces our library, and Smelt is written against this version.
 
 ### iOS's own UI passes, ready for a first run (2026-12-22 07:40, before its first run)
