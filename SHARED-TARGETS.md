@@ -149,17 +149,28 @@ probe answer at once and compile elsewhere: no `hook off` in turn1, ui9, mips2, 
 **turn1 [phone]:** Vulkan handed 20 passes over and took them back. The CPU saw every word of the 780x1740 target, held 5.8 ms on average, most of it our own look. Two turns ended `Failed`. The log has no reason; deduced: 18 passes reached the probe and none was "not taken", so two never
 came to it, which only "the executor is busy" explains (one pass waits at most). Then nothing is encoded and nothing waits. The log now names the reason of every turn that ends neither `Untouched` nor `Drawn`.
 
-**The recording** (`ui_census --shared`, feature `levels`; 17,035 passes; the hook offers those with a 4-byte colour 0, `plan` takes 11,746):
-| | Passes |
-|---|---|
-| Colour 0 shared | 4,741; the other **7,005 draw into a texture with levels** |
-| Every sampled texture shared | 2,575; of the others 5,708 lack nothing but textures with levels |
-| Both | **898 (8 %)**; 189 of them (2 %) at a target size we have words for |
+**turn3 [phone]:** the limit holds: over after 300.2 ms, one `STOP`, iOS goes on. **turn4 [phone]:** 11 shapes equal by copies and not one turn: 5,739 passes refused as `shared-copy`.
 
-- **What refuses the most is in no refusal count:** iDroid asks for shared memory for colour targets and IOSurfaces alone. Images iOS uploads (icons, glyph masks: A8, R8, BGRA8, RGBA8, RGBA16F) are never asked for.
-- `memoryless` and `format` cost none of these passes: `plan` wants colour 0 stored, in formats that are shared. **`levels` does, the most of all:** iOS's blur chains, format 80 with 3 to 6 levels. Rows cannot hold levels, so they need another way of sharing.
-- **So not every source should have to be shared.** Copies recorded *before* the hand-over are ready when the turn begins, as the copy of a loaded target already is. With the unshared sources copied there, the target alone must be
-  shared: 4,741 passes instead of 898, and **3,737 instead of 189** at a target size we have words for (32 % of all we take, not 2 %). Not written: the next step.
+**The recording** (`ui_census --sources`; 6,418 passes after boot that `plan` takes, without those into a mip level). A target placed in a heap is not shared either: iDroid asks for shared memory for textures of their own and IOSurfaces
+alone. (Before 2026-12-23 this table counted them as shared.)
+| | Passes | At a size we have words for |
+|---|---|---|
+| Colour 0 shared | 3,752 | 3,744 |
+| Every source shared too | 164 | 149 |
+| With copies of the others, those with one level read | 2,630 | 2,602 |
+| With copies of every level read, too | **3,752** | **3,744** |
+
+- What the sources that are not shared lie in: **a buffer iOS's CPU writes** (icons and glyph masks, rows of their own; nearly every pass), textures in a heap, textures of their own that no pass draws into. The first kind is written with no call that names
+  the texture.
+- They hardly change. Of 49,303 binds 2,727 need a copy if 32 MiB are kept: 115 for a write of the CPU's, 593 after a pass into them, the rest for the first time. 16 MiB: 3,759 copies; more than 32 MiB saves next to nothing.
+  A frame that copies copies 344 KiB at the median, 1.9 MiB at the 90th percentile.
+- `memoryless` and `format` cost none of these passes. `levels` as a target costs 1,677: iOS's blur chains, format 80. Rows cannot hold levels.
+
+### Copies of the sources, with each turn (`SMELT_SHARED_SOURCES=1`; the first piece)
+iDroid records an ordinary copy of every sampled texture that is not shared between the pass and the hand-over, each time: so whatever wrote it is in the copy, and nothing has to be watched. It is ready when Smelt takes the turn, and
+Smelt places its texels in the job itself, levels too, as in every pass it draws by copies. That is for comparing (`beside`) and for drawing over Vulkan's picture; it costs copies and the CPU's time while Vulkan waits.
+A turn in Vulkan's stead gets none: what a pass samples is known only at its end, behind the place where the copies would have to be.
+**Next piece:** copies kept in exported buffers until their texels change, which Smelt maps instead of copying; then a pass whose sources are all kept needs no copy, and may be drawn in Vulkan's stead.
 - **Time of a make:** the log's "us a make" is a running mean. Taken apart, single makes took 0.4 to 3.8 ms, and ten in a row 8.4 ms (line 300-310): half a frame at 60 Hz, all of it at 120 Hz. It *can* cost a frame when something opens. shimg1
   opened no app, so whether it does was not seen. Hardware buffers kept for reuse by size and format would cure it.
 
@@ -176,10 +187,10 @@ came to it, which only "the executor is busy" explains (one pass waits at most).
 2. **Turns without a job of ours**: done, turn1. `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI_TURN=end SMELT_UI_TURN_MAX=20 SMELT_UI_TURN_FROM=300` (library with feature `turn`; the first 300 passes that could have a
    turn go by, for the boot's are blank). Nothing is submitted by us and nothing of iOS's is written. The log must show `turn: on, after passes, at most 300ms each`, `probe: End`, up to 20 times `pass N: After, Vulkan came after ...,
    in time: true; ... the CPU sees X of Y words not zero`, X above 0 in some of them, and `over: Smelt(Untouched)`; no `STOP`, and in every turn run no `hook off`: after that no turn is given. iOS must look right and stay smooth.
-3. **The limit:** as 2 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=3` (3, for a turn may end `Failed` before it begins; the first that Smelt takes is the last). One pause of 0.3 s; `pass N: taken after ..., and kept for good`,
+3. **The limit**: done, turn3. as 2 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=3` (3, for a turn may end `Failed` before it begins; the first that Smelt takes is the last). One pause of 0.3 s; `pass N: taken after ..., and kept for good`,
    `over: Limit(true)`, then `turn: STOP: no more turns`, which is right here; others still open say `not taken: ...` or end `Failed("no more turns")`. The picture right, iOS goes on.
-4. **Beside, in a turn:** `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI=1 SMELT_UI_LOAD=1 SMELT_UI_TURN=beside SMELT_UI_MAX=40 SMELT_UI_EACH=4` (ui9 had 14 shapes, and each takes a submit by copies first). Each shape is compared by copies until it is equal, from then on in turns alone.
-   `submit N: turn: pass ... beside, K textures in place`, then `submit N: turn: EQUAL`. Our target, their sources; nothing of iOS's is written. Only passes with every source shared and a known size get here (2 % in the recording): the
+4. **Beside, in a turn:** `SMELT_HYBRID=shadow SMELT_SHARED_IMAGES=1 SMELT_SHARED_TURN=1 SMELT_UI=1 SMELT_UI_LOAD=1 SMELT_SHARED_SOURCES=1 SMELT_UI_TURN=beside SMELT_UI_MAX=40 SMELT_UI_EACH=4` (turn4 ran without the sources and had no turn; ui9 had 14 shapes, and each takes a submit by copies first). Each shape is compared by copies until it is equal, from then on in turns alone.
+   `submit N: turn: pass ... beside, K textures in place`, then `submit N: turn: EQUAL`. Our target, their sources, in place or copied; nothing of iOS's is written. The
    summary's `shared-copy`, `shared-target-size` and `turn-load` say how many did not. **Without a line `submit N: turn:` the run says nothing**, neither good nor bad.
 5. **Turns before the passes, without a job:** as 2 with `SMELT_SHARED_TURN=instead`. `pass N: Instead, ...`, the sums say `0 passes left out`. Vulkan draws every pass behind its turn, so a wrong picture here is iDroid's half alone.
    X may be 0: the CPU looks before the pass. Compare the frame rate with run 2: every pass into a shared target gets a segment of its own.
