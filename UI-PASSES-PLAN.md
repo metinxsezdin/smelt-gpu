@@ -156,3 +156,31 @@ size at which any of them changes.
 ui5 (EACH=2): `displayPresentVertex+displayPresentFragment dontcare atts=1`, 780x1740, 2 of 2 EQUAL, 225 colours, tile word 0. Both frames are the boot logo, and every colour of it is grey, so red and blue
 exchanged would not show. What is left: one EQUAL of the same line with colours that are not grey (`equal-N/vulkan.bgra`: some pixel whose first and third byte differ). The logo uses
 up the two submits of the shape: `SMELT_UI_FROM=3500` waits for that many passes (in ui5 the first coloured full picture was pass 3413). The log says `(all grey ...)` where it is. The same words drew colour right in shadow110 through the other path.
+
+## Textures with levels, and passes that draw into one (2026-12-22, branch `ui-mips`, offline; nothing has run on the phone)
+Way (b) of `pvr/UICAP-NOTES.md` section 11: iDroid's hook copies every level's rows, Smelt places them in the vendor's layout (`platform/src/uimips.rs`). (a), iOS's own image in place, has the same
+layout and entry and stays the goal.
+
+| | iDroid (`$PVRSP/hybrid/mips/`) | Smelt | passes taken by the census | draws |
+|---|---|---|---|---|
+| before | - | - | 26.1 % | 16.5 % |
+| 1. reading levels | `mips-reims-vgpu.diff`: `PassCopies::one` | feature `ui` | 34.9 % | 33.2 % |
+| 2. drawing into a level | `levels-reims-vgpu.diff`, on top of 1: `PassRecord::level`, `offer_levels`; `color0`, `offload_colors`, `offer_pass` | feature `levels` | 66.2 % | 36.6 % |
+
+Both diffs go on before or after `hybrid/turn`'s. Smelt with `ui` alone builds with and without diff 1; `levels` needs both.
+- **Without diff 1** the copy is level 0 alone. That shows by its length: the first such pass is refused before a submit, and no other is asked for.
+- **A view that starts at a later level** is a texture of its own, of that level's size: so Metal describes it and the hook copies it. `uimips::entry` can name a first level (captured), but nothing needs it.
+- **Drawing into a level:** the job is one of the level's size into rows of ours, like any small pass. The hook is told to drop our answer, so it never writes such a level; Smelt compares with that level of the copy.
+  In shadow mode only, and only where `SMELT_UI=1` asked for them.
+- **"Samples its own target"** now means the same level. Which level a shader reads is in its code or its constants, so it is not checked: a pass is taken if the sampler may read others. The copy is made after the
+  pass, so the drawn level in it is already the new one; a shader that did read it would show as DIFFERENT.
+- **Refused by name:** formats other than BGRA8, a side over 512 (448x960, 448x768), chains whose last block has a side under 8 (32x88 with 4 levels), loading a level (`ui-target-level`; not in the recording).
+  Compressed images are not a case here: we get rows and make a plain one.
+- RGBA16F as colour 0 stays refused (`ui-target-format:115`; the hook does not offer it either). It needs its own target in `iosgpu.rs`, the format in `Reload`'s key and the words of UICAP-NOTES section 9.
+
+**Tests:** all 7 capui1 images rebuilt byte for byte from their pattern, their entries word for word; the 1249 recorded draws unchanged; the hook's copy on MoltenVK (4 levels, odd sides), with one floor check of the
+runtime switched off for that run.
+**Placing the texels, measured on the Mac (M3, loaded), not on the phone:** about 3.5 GB/s: 512x224 with 6 levels 0.16 ms, 224x336 with 4 0.11 ms, 256x256 with 5 0.09 ms, 224x112 with 4 0.04 ms.
+
+**Runs** (shadow): `LOAD=1 MIPS=1 EACH=2 sh $PVRSP/hybrid/mips/ui.sh NAME 90 12`. `SMELT_UI_MIPS=1` draws only passes that read levels once a clearing pass came out equal. Good: EQUAL with more than one colour on
+submits whose shape ends in `levels`, and for diff 2 in `levels into a level`.

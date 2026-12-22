@@ -7,6 +7,7 @@
 //!
 //! `plan` stops at its first no. To see the others, the thing it names is taken out of the pass's record ([`lift`]) and `plan` asked
 //! again, until it says yes: that gives the whole set of reasons of a pass. "alone": the passes whose set is that reason only.
+//! With `--features levels` passes that draw into a mip level are asked of `plan` too, as iDroid with `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` offers them.
 //! Not seen here: what only the phone's compile of a pipeline tells (`vcown::find_programs`, `Pipes::add`), and what needs the buffers' bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -337,6 +338,9 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                         let Some(mut x) = w.textures.get(&t).cloned() else { continue };
                         // The hook leaves such an attachment out of the record. Here it is a texture of its own, of the level's size.
                         let level = c.n("level", 0);
+                        // With the change the feature stands for it offers colour 0 at any level.
+                        #[cfg(feature = "levels")]
+                        let level = if *i == 0 && c.n("slice", 0) == 0 { rec.level = level as u32; 0 } else { level };
                         let t = if level != 0 || c.n("slice", 0) != 0 {
                             if *i == 0 { hidden = Some("a level") }
                             (x.width, x.height, x.mipmap_level_count) = ((x.width >> level).max(1), (x.height >> level).max(1), 1);
