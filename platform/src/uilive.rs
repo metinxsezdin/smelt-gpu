@@ -33,7 +33,7 @@ use crate::hybrid::Step;
 use crate::iosgpu::{IosBase, ReplayKicker};
 use crate::pushbind::{Kind, Push, Stage};
 use crate::sync::FenceWait;
-use crate::uipass::{self, Bind, Pipe, Pipes, Reload, Sampler, Texture, BGRA8, TARGET};
+use crate::uipass::{self, Bind, Pipe, Pipes, Reload, Sampler, Texture, BGRA8, RGBA8, TARGET};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 use crate::vendorgrab::RETRY;
 
@@ -59,6 +59,8 @@ pub(crate) fn no_of(e: &str) -> No {
 pub struct Plan {
     pub width: u32,
     pub height: u32,
+    /// Colour 0's: `BGRA8` or `RGBA8`.
+    pub format: u64,
     pub load: bool,
     /// Colour 0's load action is dontCare.
     pub undefined: bool,
@@ -125,7 +127,8 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let formats: Vec<(u64, u64)> = colors.iter().map(|c| (c.index, rec.textures.get(&c.texture).map_or(0, |t| t.pixel_format))).collect();
     let Some(c0) = colors.first().filter(|c| c.index == 0) else { return no("ui-attachments", "no colour 0") };
     let Some(t0) = rec.textures.get(&c0.texture) else { return no("ui-attachments", "colour 0 is not recorded") };
-    if t0.pixel_format != BGRA8 {
+    // RGBA8 as it ran: the display's pass, alone and of undefined contents.
+    if t0.pixel_format != BGRA8 && (t0.pixel_format != RGBA8 || formats.len() > 1 || c0.load == LOAD || c0.load == CLEAR) {
         return no(&format!("ui-target-format:{}", t0.pixel_format), format!("{}x{}", t0.width, t0.height));
     }
     // What the 3-target layout holds behind colour 0 (`passes::ios_attachments`), none of it ever stored.
@@ -149,7 +152,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         return no("ui-clear-colour", format!("{:?}", colors.iter().map(|c| c.clear.map(f64::from_bits)).collect::<Vec<_>>()));
     }
 
-    let mut out = Plan { width, height, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], samplers: vec![], shape: String::new() };
+    let mut out = Plan { width, height, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], samplers: vec![], shape: String::new() };
     let mut pushes: Vec<Push> = Vec::new();
     let mut pipe: Option<usize> = None;
     let mut buffers: HashMap<(Stage, u64), (u64, u64)> = HashMap::new();
@@ -760,9 +763,12 @@ impl Worker {
             textures.push(Texture { format: r.pixel_format as u32, swizzle, width: r.width as u32, height: r.height as u32, word, bytes: Arc::new(bytes) });
         }
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
-        let pass = uipass::Ui { width: p.width, height: p.height, format: BGRA8, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
+        let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
         let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
+        if let Err(Step::Refuse(e) | Step::Fault(e)) = crate::iosgpu::Kicker::set_format(&mut self.kicker, p.format) {
+            return Err(no_of(&e));
+        }
         let (desc, finished) = match self.kicker.finish(&job.snap, p.load) {
             Ok(x) => x,
             Err(Step::Refuse(e) | Step::Fault(e)) => return Err(no_of(&e)),
@@ -1204,6 +1210,15 @@ pub(crate) mod tests {
             plan(&r, sampled).map_err(|n| n.0).err().unwrap_or_default()
         };
         let of = |f: &dyn Fn(&mut RecPipeline)| { let mut x = (*p).clone(); f(&mut x); Arc::new(x) };
+        // RGBA8 is the display's: alone, neither loaded nor cleared.
+        let rgba8 = |r: &mut PassRecord, alone: bool, load: u64| {
+            r.textures.get_mut(&1).unwrap().pixel_format = 70;
+            r.colors[0].load = load;
+            if alone { r.colors.truncate(1) }
+            r.pipelines.insert(9, of(&|p| p.colors = if alone { vec![(0, 70)] } else { vec![(0, 70), (1, 115)] }));
+        };
+        assert_eq!([(true, 0), (true, 2), (true, 1), (false, 0)].map(|(alone, load)| class(&|r| rgba8(r, alone, load))),
+            ["", "ui-target-format:70", "ui-target-format:70", "ui-target-format:70"]);
         let table: Vec<(&str, String)> = vec![
             ("ui-target-format:115", class(&|r| r.textures.get_mut(&1).unwrap().pixel_format = 115)),
             ("ui-attachments", class(&|r| r.textures.get_mut(&2).unwrap().pixel_format = 105)),
