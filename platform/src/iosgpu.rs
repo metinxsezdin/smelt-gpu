@@ -646,6 +646,50 @@ mod gpu {
             let textures = crate::guest_tex::bind_draw_textures(&mut snap, &job.draws, tex_state_vas);
             let blocks_info: Vec<String> = blocks.iter().map(|b| format!("{:#x}({}w:{})", b.va, b.words.len(), b.name)).collect();
             eprintln!("smelt-hybrid: ios-exec: skip_blocks={skip_blocks} blocks={} {:?}", blocks.len(), blocks_info);
+            // Preserve pm4's BG (clear) and EOT (store) PDS/USC programs by copying them from self.base.snap
+            // to free offsets so vcown::place's draw programs at 0xda0001d680..d800 / 0xe000249280 don't clobber them.
+            if self.placed.is_some() {
+                let mut copied = 0usize;
+                let copy_block = |dst_snap: &mut Snapshot, src_snap: &Snapshot, src_va: u64, dst_va: u64, nwords: usize| -> bool {
+                    let Some((si, sat)) = src_snap.find(src_va, nwords) else { return false };
+                    let Some((di, dat)) = dst_snap.find(dst_va, nwords) else { return false };
+                    let words = src_snap.bufs[si].words[sat..sat + nwords].to_vec();
+                    dst_snap.bufs[di].words[dat..dat + nwords].copy_from_slice(&words);
+                    true
+                };
+                const NEW_P_BG_DESC: u32 = 0x1dc80;
+                const NEW_P_BG_CODE: u32 = 0x1dd00;
+                const NEW_P_EOT_DESC: u32 = 0x1dd80;
+                const NEW_P_EOT_CODE: u32 = 0x1de00;
+                const NEW_U_BG: u64 = 0xe0_0024_9e80;
+                const NEW_U_PRBG: u64 = 0xe0_0024_9f00;
+                let pds_base = 0xda_0000_0000u64;
+                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d680, pds_base + NEW_P_BG_DESC as u64, 16) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d700, pds_base + NEW_P_BG_CODE as u64, 16) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d780, pds_base + NEW_P_EOT_DESC as u64, 16) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, pds_base + 0x1d800, pds_base + NEW_P_EOT_CODE as u64, 16) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, 0xe0_0024_9280, NEW_U_BG, 32) as usize;
+                copied += copy_block(&mut snap, &self.base.snap, 0xe0_0024_9300, NEW_U_PRBG, 32) as usize;
+                if copied == 6 {
+                    if let Some((i, at)) = snap.find(pds_base + NEW_P_BG_DESC as u64, 1) {
+                        snap.bufs[i].words[at] = ((NEW_U_BG & 0x0fff_ffff) >> 2) as u32;
+                    }
+                    if let Some((i, at)) = snap.find(pds_base + NEW_P_EOT_DESC as u64, 1) {
+                        snap.bufs[i].words[at] = ((NEW_U_PRBG & 0x0fff_ffff) >> 2) as u32;
+                    }
+                    if let Some(d3) = snap.parts.get_mut("3D") {
+                        if d3.len() > 0x1e4 / 4 {
+                            d3[0x1c8 / 4] = NEW_P_BG_DESC;
+                            d3[0x1cc / 4] = NEW_P_BG_CODE;
+                            d3[0x1e0 / 4] = NEW_P_EOT_DESC;
+                            d3[0x1e4 / 4] = NEW_P_EOT_CODE;
+                        }
+                    }
+                    eprintln!("smelt-hybrid: pm4 BG/EOT relocated (6/6) -> pds=0x1dc80..0x1de00 usc=0x249e80/0x249f00");
+                } else {
+                    eprintln!("smelt-hybrid: pm4 BG/EOT relocate incomplete ({copied}/6)");
+                }
+            }
             let k = self.kicker.kick(&snap, &textures)?;
             self.ran = true;
             Ok(k)
