@@ -1095,20 +1095,26 @@ impl Worker {
         }
         let laid = crate::uiown::laid(&pass);
         lap("samplers");
-        let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
-        lap("build");
         let size = uipass::target_for(p.width, p.height);
         let format = uipass::target_format(p.format).ok_or_else(|| No(format!("ui-target-format:{}", p.format), "no such target".into()))?;
         let mut kicker = self.kicker.on(size, format);
-        let (desc, finished) = match kicker.finish_as(size, &job.snap, p.load) {
-            Ok(x) => x,
-            Err(Step::Refuse(e) | Step::Fault(e)) => return Err(no_of(&e)),
+        let (desc, finished, checked) = if uisession::slim() {
+            let m = uisession::make(&self.base, &kicker, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
+            (m.desc, m.job.snap, m.checked)
+        } else {
+            let job = uipass::build(&self.base, &self.pipes, &pass, self.reload.as_ref()).map_err(|e| no_of(&e))?;
+            lap("build");
+            let (desc, finished) = match kicker.finish_as(size, &job.snap, p.load) {
+                Ok(x) => x,
+                Err(Step::Refuse(e) | Step::Fault(e)) => return Err(no_of(&e)),
+            };
+            lap("finish");
+            let checked = uipass::check(&self.base, &finished, &job, &pass, &self.pipes, &desc, &crate::pvrexec::reserved(&desc)).inspect_err(|_| {
+                self.dump("refused", t, Some(&finished), &[]);
+            }).map_err(|e| no_of(&e))?;
+            lap("check");
+            (desc, finished, checked)
         };
-        lap("finish");
-        let checked = uipass::check(&self.base, &finished, &job, &pass, &self.pipes, &desc, &crate::pvrexec::reserved(&desc)).inspect_err(|_| {
-            self.dump("refused", t, Some(&finished), &[]);
-        }).map_err(|e| no_of(&e))?;
-        lap("check");
         self.dump("last", t, Some(&finished), &[]);
         lap("dump");
 
@@ -1308,7 +1314,7 @@ impl Worker {
             let text = format!("pass {} {}x{} {}\npipelines {}\ntextures {:?}\nsamplers {:x?}\ndraws {:#?}\n", t.seq, p.width, p.height, p.shape, pipes.join("\n  "),
                 p.textures.iter().map(|(id, w, s)| (&t.record.textures[id], w, s)).collect::<Vec<_>>(), p.samplers, p.draws);
             std::fs::write(d.join("pass.txt"), text).map_err(e)?;
-            if let Some(j) = job.filter(|j| j.bufs.iter().map(|b| 4 * b.words.len()).sum::<usize>() <= DUMP_MOST) {
+            if let Some(j) = job.map(uisession::whole).filter(|j| j.bufs.iter().map(|b| 4 * b.words.len()).sum::<usize>() <= DUMP_MOST) {
                 j.save_tri(&d)?;
             }
             for (n, b) in pictures {

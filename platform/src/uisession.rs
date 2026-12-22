@@ -100,6 +100,12 @@ pub fn on() -> bool {
     *ON.get_or_init(|| std::env::var("SMELT_UI_SESSION").is_ok_and(|v| v == "1"))
 }
 
+/// Whether jobs are also built without what never changes ([`make`]): `SMELT_UI_SLIM=1`, in the session only.
+pub fn slim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    on() && *ON.get_or_init(|| std::env::var("SMELT_UI_SLIM").is_ok_and(|v| v == "1"))
+}
+
 /// A job's own windows (`uipass`: constants, then what the pass reads): memory there is mapped in whole [`CHUNK`]s, as each job is of another size.
 const GROWING: std::ops::Range<u64> = 0x80_1000_0000..0x80_4000_0000;
 /// The largest buffer (`render` takes no larger one).
@@ -754,11 +760,13 @@ mod maker {
     }
 
     /// A job as the GPU has it, for a file: with what it was built without.
-    pub fn whole(s: &Snapshot) -> Snapshot {
+    pub fn whole(s: &Snapshot) -> std::borrow::Cow<'_, Snapshot> {
+        let Some(rest) = MAKER.with_borrow(|m| m.as_ref().map(|m| m.rest.clone())) else { return std::borrow::Cow::Borrowed(s) };
         let mut s = s.clone();
-        MAKER.with_borrow(|m| if let Some(m) = m { s.bufs.extend(m.rest.iter().filter(|r| !s.bufs.iter().any(|b| b.va == r.va)).cloned().collect::<Vec<_>>()) });
+        let more: Vec<Buf> = rest.iter().filter(|r| !s.bufs.iter().any(|b| b.va == r.va)).cloned().collect();
+        s.bufs.extend(more);
         s.bufs.sort_by_key(|b| b.va);
-        s
+        std::borrow::Cow::Owned(s)
     }
     #[cfg(test)]
     pub(super) use Maker as TestMaker;
