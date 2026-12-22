@@ -468,9 +468,10 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   `shadow132` did the same with Vulkan's draw left out (`ALONE=1`): 893 frames, 4 of 4 screenshots right. `tools/screen.sh` uses this path by default now. A count of frames says nothing about the
   picture: always look at
   the screenshots. The phone must be unlocked (`shadow130` ran behind the lock screen); the scripts check it now.
-- **iOS's own UI passes come out equal to Vulkan's: `ui2`, 5 of 6 submits, every pixel** (shadow mode, 126x126, 200x440 with 2 draws, 224x112). `ui1` was empty because iOS's pixel programs keep
-  colour 0 at tile word 2 (RGBA16F lies behind it) and our end-of-tile program stored word 0. Open: submit 1 of `ui2` was all zeros where the same shape was equal later; whether the equal pictures of
-  submits 5 and 6 are not blank. Runs with `tools/ui.sh NAME SECONDS MAX` (installs `$PVRSP/hybrid/uirun`).
+- **iOS's own UI passes come out equal to Vulkan's, every pixel: `ui3` 6 of 6, `ui4` 10 of 10**, none blank (shadow mode; up to 390x614 with 2 draws; 4 of them load the earlier picture, which needs
+  `reload2.bin` beside pm4's files: `LOAD=1 tools/ui.sh NAME SECONDS MAX`, library `uirun/`). Two faults on the way: colour 0 lies at tile word 2 in iOS's programs (`ui1`), and the buffers must be read
+  after the pass's commit, not at endEncoding (`ui2`). Of 17,035 recorded passes the code accepts 26 %; the largest reasons for the rest are in UI-PASSES-PLAN.md (mip levels 7,902 passes; passes the
+  hook does not hand over; over 1000 triangles).
 
 ### iOS's own UI passes, ready for a first run (2026-12-22 07:40, before its first run)
 
