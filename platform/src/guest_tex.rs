@@ -166,3 +166,10 @@ pub fn bind_present_vertices(snap: &mut Snapshot, draws: &[IosDrawPlan]) -> Resu
     eprintln!("smelt-hybrid: present vertices: indices {:?} positions {:?} tex {:?}", d.index.values, f(&p), f(&t));
     Ok(())
 }
+
+/// The share (per mille) of 4-byte pixels whose first and third channel differ by more than 16: 0 in a grey picture, which
+/// cannot tell red from blue.
+pub fn colour_per_mille(px: &[u8]) -> usize {
+    let px = px.as_chunks::<4>().0;
+    1000 * px.iter().filter(|p| p[0].abs_diff(p[2]) > 16).count() / px.len().max(1)
+}

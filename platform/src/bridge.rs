@@ -178,6 +178,7 @@ pub fn command_list(rec: &PassRecord) -> Result<CommandList, Refusal> {
         let bytes = if present_tex_id == Some(*id)
             && t.width > 0
             && t.height > 0
+            && texture_read_due()
             && READ_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < MAX_TEXTURE_READS
         {
             let bpp = crate::caps::bpp(t.pixel_format).unwrap_or(4) as usize;
@@ -241,3 +242,21 @@ fn pipeline(p: &RecPipeline, any_draw_with_ds: bool) -> Result<PvrRenderPipeline
         layout: p.vertex_layout.as_ref().map(|(l, a)| VertexLayout { layouts: l.clone(), attributes: a.clone() }),
     }))
 }
+/// With `SMELT_KICK_AFTER_S=n` the sampled texture is copied only from n seconds after the first pass, and at most every 200 ms:
+/// a kick that waits for the home screen must not spend the copies on the boot logo. Always due without it.
+fn texture_read_due() -> bool {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    static CLOCK: Mutex<Option<(Instant, Option<Instant>)>> = Mutex::new(None);
+    let Some(after) = *AFTER.get_or_init(|| std::env::var("SMELT_KICK_AFTER_S").ok().and_then(|v| v.parse().ok())) else { return true };
+    let Ok(mut c) = CLOCK.lock() else { return false };
+    let now = Instant::now();
+    let (first, last) = c.get_or_insert((now, None));
+    if now - *first < Duration::from_secs(after) || last.is_some_and(|l| now - l < Duration::from_millis(200)) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+

@@ -200,6 +200,10 @@ mod gpu {
     /// Submits an assembled snapshot. `picture` gives c0 (BGRA8 rows) after the fence.
     pub trait Kicker: Send {
         fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step>;
+        /// The c0 format (raw `MTLPixelFormat`) of the pass the next kick draws. Fakes ignore it.
+        fn set_format(&mut self, _mtl: u64) -> Result<(), Step> {
+            Ok(())
+        }
         fn picture(&mut self, w: u32, h: u32) -> Result<Pixels, Step>;
         fn poison_keep(&self);
         fn hung(&self) -> bool;
@@ -282,6 +286,15 @@ mod gpu {
     }
 
     impl Kicker for ReplayKicker {
+        /// The two 8-bit orders: the target's image state and 3D +0xf8 are built for it (`build::target_state`, `build::d3`).
+        fn set_format(&mut self, mtl: u64) -> Result<(), Step> {
+            self.desc.target.format = match mtl {
+                70 => smelt_cmd::desc::Format::Rgba8,
+                80 => smelt_cmd::desc::Format::Bgra8,
+                f => return Err(Step::Refuse(format!("kick target: MTLPixelFormat {f} (RGBA8 70 and BGRA8 80 only)"))),
+            };
+            Ok(())
+        }
         fn kick(&mut self, snap: &Snapshot, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)]) -> Result<Kicked, Step> {
             let kick_start = Instant::now();
             if let Some(mut pm4_snap) = self.raw_pm4.take() {
@@ -590,6 +603,9 @@ mod gpu {
             self.used += 1;
             self.inner.kick(snap, textures)
         }
+        fn set_format(&mut self, mtl: u64) -> Result<(), Step> {
+            self.inner.set_format(mtl)
+        }
         fn picture(&mut self, w: u32, h: u32) -> Result<Pixels, Step> {
             self.inner.picture(w, h)
         }
@@ -694,6 +710,14 @@ mod gpu {
             };
             let textures = crate::guest_tex::bind_draw_textures(&mut snap, &job.draws, tex_state_vas);
             // A draw that samples must have the guest's texture: the scratch one's memory is not mapped in our job.
+            // SMELT_KICK_COLOUR=n: submit only when at least n per mille of the guest's texture is coloured.
+            if let Some(min) = std::env::var("SMELT_KICK_COLOUR").ok().and_then(|v| v.parse::<usize>().ok()) {
+                let c = job.draws.first().and_then(|d| d.fragment_tex0_bytes.as_deref()).map_or(0, crate::guest_tex::colour_per_mille);
+                if c < min {
+                    return Err(Step::Refuse(format!("waiting for a coloured frame ({min} per mille)")));
+                }
+                eprintln!("smelt-hybrid: coloured frame: {c} per mille");
+            }
             crate::guest_tex::bind_present_vertices(&mut snap, &job.draws).map_err(Step::Refuse)?;
             let need = job.draws.iter().zip(tex_state_vas).filter(|(d, _)| !d.fragment_textures.is_empty()).count();
             if textures.len() < need {
@@ -797,6 +821,7 @@ mod gpu {
                 }
             }
             let use_base = variant == "base" || std::env::var("SMELT_KICK_USE_BASE_SNAP").map(|v| v == "1").unwrap_or(false);
+            self.kicker.set_format(job.target.format)?;
             let k = if use_base {
                 eprintln!("smelt-hybrid: ios-exec: USE_BASE_SNAP=1 (bypassing vcown::place_many)");
                 self.kicker.kick(&self.base.snap, &[])?
@@ -1090,5 +1115,23 @@ mod tests {
         assert_eq!(fl(0x80_0f00_0000 + 16 * 5, 4), [12.0, 13.0, 14.0, 15.0]); // the last index, 3
         assert_eq!(fl(0x80_0f00_0800 + 8 * 3, 2), [4.0, 5.0]); // the fourth, 2
         assert!(crate::guest_tex::bind_present_vertices(&mut s, &[d]).unwrap_err().contains("not the scratch draw's"));
+    }
+
+    #[test]
+    fn grey_pixels_are_not_colour() {
+        let c = crate::guest_tex::colour_per_mille;
+        assert_eq!(c(&[9, 9, 9, 255, 200, 0, 0, 255, 0, 0, 200, 255, 0, 200, 0, 255]), 500);
+        assert_eq!((c(&[]), c(&[255; 8])), (0, 0));
+    }
+
+    /// shadow109: a c0 of RGBA8 drawn as BGRA8 had red and blue exchanged. The words the kick builds follow the format.
+    #[test]
+    fn the_target_words_follow_the_channel_order() {
+        use smelt_cmd::desc::{Desc, Format, Target, Tiling};
+        let d = |format| Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format });
+        let w = |f| (smelt_cmd::build::d3(&d(f)).words[0xf8 / 4], smelt_cmd::build::target_state(&d(f)).words[0], smelt_cmd::build::target_state(&d(f)).words[4]);
+        let (b, r) = (w(Format::Bgra8), w(Format::Rgba8));
+        assert_eq!((b.0, b.1, b.2), (0x0018_2900, 0x5806_221c, 0x100)); // kick-d3 and kick-target-state, shadow108
+        assert_eq!((r.0 ^ b.0, r.1 ^ b.1, r.2), (1 << 17 | 1 << 11, 1 << 13 | 1 << 7, 0));
     }
 }

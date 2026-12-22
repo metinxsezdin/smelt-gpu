@@ -352,16 +352,24 @@ Smelt's own submit of iOS's `displayPresent` pass (780x1740) equals the Vulkan p
 - `shadow107`: the guest's vertices bound (`guest_tex::bind_present_vertices`), but the image and sampler elements were at the wrong addresses.
 - `shadow108`: right addresses, `bad=0`.
 
-**What it does not show yet:**
-- Red/blue order: every colour in the frame is grey. The target is built as BGRA8 while c0 is fmt70 (RGBA8). Needs a coloured frame.
-- Any other pass. `bind_present_vertices` knows displayPresent's two buffers only; other shaders need the general push layout
-  (`PipelineInterface::push` in metal2vulkan), and draws with two images, several draws, depth, MSAA and LOAD are still refused.
-- The shaders are still the vendor's compiles, taken from the scratch draw. Shadow mode only: the screen still shows Vulkan's picture.
+**The same on a coloured frame: `shadow110`, the iOS home screen, `bad=0`** (86,074 colours, 57.6 % of the pixels coloured). `shadow109` had red and blue
+exchanged: the target was always built as BGRA8, c0 is RGBA8 (70). The kicker now takes the pass's format (`Kicker::set_format`, 70 and 80 only).
+`SMELT_KICK_AFTER_S=25 SMELT_KICK_COLOUR=50` hold the submits back until a frame with at least 50 per mille of coloured pixels. A still home screen
+presents almost nothing, so one frame per run is what to expect.
 
-Next: (1) the same comparison on a coloured frame (home screen; the submits must wait until then, and `MAX_TEXTURE_READS` must last); (2) with `bad=0` there,
-`SMELT_HYBRID=replace` for this pass (needs the user's yes); (3) the general push layout, so `fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run.
-Script: `sh $PVRSP/hybrid/shadow1/tools/go.sh <name>` (USB serial 56111FDCH00BS1 is faster than Wi-Fi). Unproven leads: a c0-alone CLEAR goes through
-`passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one completion thread.
+**What it does not show yet:**
+- Any other pass. `bind_present_vertices` knows displayPresent's two buffers only; other shaders need the general push layout
+  (`PipelineInterface::push` in metal2vulkan), and draws with two images, several draws, depth, MSAA and LOAD are still refused. iOS's own UI passes are
+  therefore still drawn by Vulkan; Smelt draws the last step, the finished frame to the screen's image.
+- The shaders are still the vendor's compiles, taken from the scratch draw. Shadow mode only: the screen still shows Vulkan's picture.
+- Speed. Each kick builds its contexts and buffers anew and copies the texture on the CPU; nothing was compared with Vulkan's time.
+
+Next: (1) `SMELT_HYBRID=replace` for this pass (needs the user's yes). Code needed first: `hybrid::install` allows the kicker in Shadow only; the submit cap
+(`kick_plan`, at most 4) and `MAX_TEXTURE_READS` (64) must go for it, with a stop on the first hang or fault. (2) The general push layout, so
+`fixed_vert_lph_spc` + `fixed_frag_lph_cph` (most passes) can run.
+Script: `sh $PVRSP/hybrid/shadow1/tools/go.sh <name>` (USB serial 56111FDCH00BS1 is faster than Wi-Fi), then `tools/png.py <kick dir>` for pictures. Unproven
+leads: a c0-alone CLEAR goes through `passes::ios_pass` (3-target layout) in `hybrid.rs`; the scratch draw and the hook may wait for each other on one
+completion thread.
 
 ### Direction (the user, 2026-12-22)
 
