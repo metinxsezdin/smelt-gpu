@@ -136,21 +136,14 @@ demand: pvr/UICAP-NOTES.md section 13. Ours can be made the same way.)
 over more tiles than any pass of ours that came out equal (109,060). The submit line says both. A DIFFERENT pass over the lower bound ends the run.
 (The first form of this guard also counted tiles, against 109,060, and would have refused all of run1's 466 large passes.)
 
-**Dropped passes: open (2026-12-23).** The fence comes in time, no pixel is touched. iOS off, one submit each (`$PVRSP/hybrid/dropped`; counted by `hybrid/cover/corners.py`):
-| job | draws | corners | their bytes | tiles | |
-|---|---|---|---|---|---|
-| k129 | 129 | 1,162 | 36,872 | 137,609 | rendered |
-| b-k129+60x1 | 130 | 1,168 | 37,136 | 137,666 | dropped |
-| t120 | 120 | 720 | 25,920 | 165,000 | rendered |
-| c30 / c80 | 31 / 81 | 1,626 / 4,326 | 84,456 / 224,856 | 22,375 / 57,375 | dropped |
-| w17 | 18 | 924 | 47,952 | 13,275 | dropped |
-| n51 | 51 | 1,188 | 33,360 | 2,375 | dropped |
-- No weights on draws, corners, words, tiles and triangles explain all 17 jobs. `dropped/jobs-count` repeats one draw until it happens. **`ui-corners` (1,078) and `ui-tiles` (165,000) are no safe limits**, only the most that was seen drawn.
-- **Not it:** all memory of the vendor's at 780x1740 is ours, size for size, and grows with nothing (capui2, capui4: up to 192,000 corners); the free lists' numbers; the TA record, the term block; the tail pointers (all3 had them in the vendor's place).
-- **What is left of the differences:** the vendor gives a spill buffer to every pass with a colour that is not stored, and two fields of the 3D command with it (+0x1f0 = 08000001, +0x220 bit 19), also to all ten of capui4, whose vertex programs are like
-  iOS's. Ours has none, and its store program names 32 MiB from 0x80020b5000 on, over the job's own vertices at 0x8003000000.
-- **To find out:** `SMELT_KICK` (`platform/src/kickopts.rs`) changes one thing of `ui_replay`'s kick: `spill`, `tails`, `local=`, `global=`.
-The series waits for this.
+**Dropped passes: solved (2026-12-23): the table of the pass's scissors was too short.** The fence comes in time and no pixel is touched. The GPU writes the scissors of a pass into a table that only it sees; the vendor
+ends it 0x80 bytes further for every 16 changes (`pvr/UICAP-NOTES.md` section 15), ours always ended after 16. The rule is `kickopts::scissors_end`, used where a job is finished; `uipass::check` refuses a job without it.
+- **Shown by:** seven jobs of 17 to 81 changes draw with that one address changed (`$PVRSP/hybrid/dropped/scis`), six of them dropped each time before; all3's real pass (133 draws, 19 changes) is then equal to Vulkan's in all 1,357,200 pixels.
+- **How it was found:** 17 changes drew and 18 did not, with several kinds of draw, one of them without any constants (`iso1`, `iso2`, predictions written first). 100 copies of a draw under one scissor draw.
+- **What it was not, each tried on the phone or against captures:** corners, tiles, draws, constants, stream words; the tail pointers, a spill buffer, larger free lists, the rounded size (`SMELT_KICK`); our kick (three of the vendor's own
+  passes with up to 12,150 corners draw through it). `ui-corners` and `ui-tiles` are gone. `ui-scissors` refuses more changes than were captured: 130 for BGRA8 at 780x1740, 65 at other sizes and for RGBA16F, 33 where the viewport changes.
+- **Not explained:** all3's last pass drew with 21 changes and the short table. Without its draw 65 it was dropped. [inf] What the 18th entry overwrites matters by its value.
+- The other addresses in the TA and 3D commands follow size, format, samples or a depth buffer, not an amount (312 captures); the pass's own program data lies behind the draws' in the vendor's, in front of them in ours.
 
 **How much fits before one happens**
 - [cap] Our free lists have the vendor's sizes: 0x4a pages of the pass and 0x200 common ones at the start, 0x100 more at a time, at most 0x10000.

@@ -68,7 +68,7 @@ pub const SCISSORS_AT: u64 = 0x80_0011_f080;
 pub const SCISSORS_MOST: u64 = 130;
 
 /// Where the table of `n` changes ends, TA +0x50 and 3D +0xa0, +0xa8: 8 bytes a change, room for 16 at a time. Right for all 12 passes of capui5
-/// (1, 2, 16, 17, 18, 19, 40 and 130 changes). With the end where 16 of them stop, the GPU dropped every pass of 18 but one: the fence comes, no pixel is
+/// (1, 2, 16, 17, 18, 19, 40 and 130 changes) and all 28 of capui6 (four sizes, two formats, up to 65; viewports up to 33). With the end where 16 of them stop, the GPU dropped every pass of 18 but one: the fence comes, no pixel is
 /// touched. With this end those passes draw, all3's real one as Vulkan does (2026-12-23, `$PVRSP/hybrid/dropped/scis`).
 pub fn scissors_end(n: u64) -> Result<u64, String> {
     if n == 0 || n > SCISSORS_MOST { return Err(format!("refused: ui-scissors: {n} changes of the scissor in one pass (1 to {SCISSORS_MOST})")) }
@@ -215,6 +215,20 @@ mod tests {
             assert_eq!([ta[0x50 / 4], d3[0xa0 / 4], d3[0xa8 / 4]], [end as u32; 3], "{job}");
             assert_eq!([ta[0x4c / 4], ta[0x54 / 4], d3[0x9c / 4], d3[0xa4 / 4], d3[0xac / 4]], [0x80; 5], "{job}");
             seen += 1;
+        }
+        // The other sizes and format, and viewports: alone, and with a scissor at the same draw. A range of depth alone names nothing.
+        for (kind, scale) in [("z832x1792", 1), ("z352x352", 1), ("z390x102", 1), ("h", 1), ("view", 1), ("both", 1), ("depth", 0)] {
+            for n in [9, 16, 17, 33, 65] {
+                let Ok(log) = std::fs::read(format!("{sp}/capui6/out/{kind}_{n}.log")) else { continue };
+                let log = String::from_utf8_lossy(&log);
+                let words = |what: &str| -> Vec<u32> {
+                    let x = log.lines().rfind(|l| l.starts_with(&format!("CMD 130.10 {what} "))).unwrap().split(' ').nth(4).unwrap();
+                    (0..x.len() / 8).map(|i| u32::from_str_radix(&x[8 * i..8 * i + 8], 16).unwrap().swap_bytes()).collect()
+                };
+                let (ta, d3, end) = (words("TA"), words("3D"), scissors_end(if scale == 0 { 1 } else { n }).unwrap());
+                assert_eq!([ta[0x50 / 4], d3[0xa0 / 4], d3[0xa8 / 4], ta[0x48 / 4]], [end as u32, end as u32, end as u32, SCISSORS_AT as u32], "{kind}_{n}");
+                seen += 1;
+            }
         }
         println!("{seen} passes of the vendor's");
         let Ok(snap) = smelt_cmd::snap::Snapshot::load_tri(&std::path::PathBuf::from(sp).join("hybrid/shadow1/out/all3/smelt-ui/bad-1")) else { return println!("SKIP: no all3") };
