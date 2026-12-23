@@ -268,6 +268,14 @@ their sizes: most are not among the five of `TARGET_SIZES`.
 - **Time of a make:** the log's "us a make" is a running mean. Taken apart, single makes took 0.4 to 3.8 ms, and ten in a row 8.4 ms (line 300-310): half a frame at 60 Hz, all of it at 120 Hz. It *can* cost a frame when something opens. shimg1
   opened no app, so whether it does was not seen. Hardware buffers kept for reuse by size and format would cure it.
 
+**What "proved" means, and what it does not (2026-12-23).** A pass goes into iOS's image only if each of its very pipelines (the words as placed, `Pipes::print`) was in an equal picture by copies in which
+a pixel changed inside a scissor of its own draws, and the pass, with exactly these pipelines, its size, format, clear and kinds of textures, came out equal in a turn and in a dry job, pixels changed. A pipeline that was in a
+different picture is out for the whole process; dropped pipelines take all proofs with them. The limits:
+- Every EQUAL is of the whole picture. A changed pixel in a pipeline's scissor may be another draw's: in the dumped passes of screen size 583 of 764 pipelines have a draw whose scissor is the whole target, so for them the rule asks
+  nothing. A program that is wrong only where it is covered, or draws nothing, is not seen. The sums say how many of the proved pipelines had a pixel no other pipeline's scissor reaches: that one is certainly their own.
+- It is of the data it was drawn with. Other vertices, constants or texels can take another way through the same program.
+- It is of our list of placed words, which is written to the slots, not of the slots' memory.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
