@@ -61,6 +61,17 @@ def varyings(p,frag):
         if hi>>31: break
     return out
 ONLY=['']
+def starts(g):
+    """the groups before the first one that computes, samples or ends the program. Bit 7 of their low byte: the inputs are packed as halves"""
+    out=[]
+    for w in g:
+        w=tuple(w)
+        if norm.cls(w) in ('float','sfu') or w[0]&0xff==0x3e or w[0]==0x800101dc: break
+        if w[0]&0xf==0xc: out.append(w)
+    return out
+def first(w):
+    """the first register a write word reads its halves from: bits 24, 15, 25"""
+    return (w>>24&1)|(w>>15&1)<<1|(w>>25&1)<<2
 def programs(rounds):
     for n in rounds:
         d=P+'/learn%d'%n
@@ -77,6 +88,7 @@ def members(f):
             at+=n*(2 if h else 4)
     return out
 K=None
+def halfbits(x): return struct.unpack('<H',struct.pack('<e',spvrun.f16(x)))[0]*0x10001
 def both(x):
     """an iterated input: f32, or a half where it is read as one (assumption, tested by the comparison: the start words set it)"""
     return lambda t: fb(x) if t=='f32' else struct.unpack('<H',struct.pack('<e',spvrun.f16(x)))[0]*0x10001
@@ -88,9 +100,14 @@ class Inputs(dict):
     def __getitem__(self,i):
         if dict.__contains__(self,i): return dict.__getitem__(self,i)
         def at(t):
+            if t=='f32' and (PACK[0] or WIDE[0]):
+                k=(i,'in f')
+                if k not in ASSIGN:
+                    if k not in ASKED: ASKED.append(k)
+                    return 0x7fc00000
+                return fb(self.v[ASSIGN[k]])
             if t=='f32':
                 if i in self.order: return fb(self.v[self.order[i]])
-                if PACK[0]: return 0x7fc00000
                 raise Open('register %d is not written'%i)
             def part(t):
                 if not PACK[0]:
@@ -116,18 +133,25 @@ def draw_program(k):
         except Exception: X[k]=[]
     return X[k]
 def perdraw(k,shared):
-    """what the program of the draw leaves in shared registers. Bits 55 and 56 of its groups are not explained and not read"""
-    out={}; m=fdec.Machine({},shared,K)
+    """what the program of the draw leaves in shared registers, where that is known. Bits 55 and 56 of its groups are not explained and not read"""
+    out={}; m=fdec.Machine({},shared,K); bad=lambda w: (lambda x: x&0x7f800000==0x7f800000 and x&0x7fffff)(w('f32') if callable(w) else w)
     for w in draw_program(k):
         w=tuple(w); i=fdec.store(w)
         if i is not None:
-            if 0 in m.I: out[i]=m.I[0]
+            if 0 in m.I and not bad(m.I[0]): out[i]=m.I[0]
             continue
         m.I.pop(0,None)
         if norm.cls(w)!='float': continue
         try: m.group(fdec.decode(w,(55,56)))
         except (Open,Missing): m.I.pop(0,None)
     return out
+def value(c,env):
+    """a candidate for a shared register: ('u', binding, byte, h or f, rcp or '') a uniform, ('i', binding, byte, bits, divisor) an integer as a float,
+    ('bit', binding, byte, bits) its lowest bit, ('lit', x)"""
+    if c[0]=='lit': return c[1]
+    if c[0]=='u':
+        x=struct.unpack('<e' if c[3]=='h' else '<f',env.uniform(c[1],c[2],2 if c[3]=='h' else 4))[0]; return spvrun.f32(spvrun.sdiv(1.0,x)) if c[4] else x
+    n=int.from_bytes(env.uniform(c[1],c[2],c[3]//8),'little'); return n&1 if c[0]=='bit' else n/c[4]
 KEY=None; SEARCH=[0]; PLACED=[]
 def emulate(g,inputs,S,env):
     done=None
@@ -136,16 +160,18 @@ def emulate(g,inputs,S,env):
         m=S.get(i)
         if not m and KEY:
             if done is None: done={}; n0=len(ASKED); done=perdraw(KEY,shared); del ASKED[n0:]
-            if i in done and ('S',i) not in ASSIGN: return done[i]
+            if i in done: return done[i]
         if not m:
-            k=('S',i)
-            if k not in ASSIGN:
-                if k not in ASKED: ASKED.append(k)
-                return lambda t: 0x7fc00000 if t=='f32' else 0x7e007e00
-            m=ASSIGN[k]
-        if len(m)==4 and m[3]==0: return int.from_bytes(env.uniform(m[0],m[1],int(m[2][1:])//8),'little')&1
-        if len(m)==4: return fb(int.from_bytes(env.uniform(m[0],m[1],int(m[2][1:])//8),'little')/m[3])
-        if len(m)==3: return both(struct.unpack('<e',env.uniform(m[0],m[1],2))[0])
+            # filled by the program of the draw: each part is asked when something reads it
+            def at(t):
+                def part(t):
+                    k=('S',i,'f' if t=='f32' else t)
+                    if k not in ASSIGN:
+                        if k not in ASKED: ASKED.append(k)
+                        return 0x7fc00000 if t=='f32' else 0x7e007e00
+                    x=value(ASSIGN[k],env); return (x if ASSIGN[k][0]=='bit' else fb(spvrun.f32(x))) if t=='f32' else halfbits(x)
+                return part(t) if t!='x2' else part('lo')&0xffff|part('hi')&0xffff0000
+            return at
         return struct.unpack('<I',env.uniform(m[0],m[1],4))[0]
     ms=[fdec.Machine({},shared,K) for i in inputs]
     for m,i in zip(ms,inputs): m.R=i
@@ -216,20 +242,25 @@ if __name__=='__main__':
         try:
             g=learn.program(p)
             if g is None: raise Open('no program')
+            if sum(len(w)==1 and w[0]&0xf==0xa and w[0]>>16&0xff in range(0x02,0x60) and [0x800101dc] in [list(y) for y in g[:j]] for j,w in enumerate(g))>1: raise Open('several targets')
             e_=[list(x) for x in g]
             if [0x800101dc] in e_ and any(len(x)==2 and x[0]&0xff==0x6a for x in g[e_.index([0x800101dc]):]): raise Open('a write that computes')
-            ASKED.clear(); PACK[0]=int(any(w[-1]==0xa1000090 for w in g)); SAMPLES[0]=sum(w[0]&0xff==0x3e for w in g); ASSIGN.clear()
+            ASKED.clear(); PACK[0]=int(any(w[0]&0x8f==0x8c for w in starts(g))); SAMPLES[0]=sum(w[0]&0xff==0x3e for w in g); ASSIGN.clear()
             if SAMPLES[0]!=len(re.findall(r'\btexture\w*\(',f[f.index('void main'):])): raise Open('samples in a loop or folded')
             if 'subpass' in f: raise Open('tile read')
+            if not s['args'].startswith('format=bgra8') and 'format=' in s['args'] or 'rgba16f' in s['args'].split('attfmts')[0]: raise Open('another target format')
             B=FF.load_dump(p); u=ubos(B,f)
             if u is None: raise Open('uniform buffers')
             KEY='learn%d/out/%s.va.ta3d'%(n,s['name']); S=loads(B,u); order=varyings(p,f)
             m=spvrun.Module(spv); bad=None; w=outputs(g)
             # a register the program of the draw fills (no load): the one uniform of the shader, read as a half or a float, with which all pixels agree
-            cand=[(b,int(o)+j*z,)+((0,) if h else ()) for b,o,t,cnt in members(f) for h in (t=='h',) for z in (2 if h else 4,) for j in range(cnt)]
+            cand=[('u',b,int(o)+j*(2 if t=='h' else 4),t,k) for b,o,t,cnt in members(f) for k in ('','rcp') for j in range(cnt)]
             def pixels(S,way='halves0'):
               for k in range(24):
-                  e=SEnv(random.Random(k)); e.sampled=[]; want=spvrun.run(m,e); ENV[0]=e
+                  e=SEnv(random.Random(k)); e.sampled=[]
+                  for b_,o_,t_,c_ in members(f):
+                      if t_=='h': e.halves(b_,[int(o_)+2*j_ for j_ in range(c_)])
+                  want=spvrun.run(m,e); ENV[0]=e
                   if 0 not in want or len(want[0])!=4: raise Open('not one vec4 at location 0')
                   want=want[0]
                   inp=[Inputs({o:q.input(*o) for o in order.values()},order) for q in (e,e.moved(1),e.moved(2))]
@@ -243,32 +274,42 @@ if __name__=='__main__':
                   cl=lambda x: min(max(x,0),1) if x==x else 0
                   if any(abs(cl(a)-cl(b))>.0011 for a,b in zip(got,want)): return (got,want)
               return None
-            lits=sorted({float(x) for x in re.findall(r'(?<![\w.])\d+\.\d+|(?<![\w.])\d+(?![\w.])',f[f.index('void main'):])}|{0.0,1.0}); lits=sorted({y for x in lits for y in (x,-x,)+((1/x,) if x else ())})
+            u_=[x for x in g if len(x)==1]
+            if w is None and len(u_)>1 and u_[-2][0]>>16&0x12!=0x12: raise Open('write word of another form')      # bits 17 and 20 are set in every write that was explained
+            base_lits=sorted({float(x) for x in re.findall(r'(?<![\w.])\d+\.?\d*(?:e-?\d+)?(?![\w.])',f[f.index('void main'):])}|{0.0,1.0})
+            # what the compiler may fold: the literal, its reciprocal, one minus it, products and sums of two
+            lits=[]
+            for x in base_lits: lits+=[x]+([1/x] if x else [])+[1-x]
+            for x in base_lits:
+                for y in base_lits: lits+=[x*y,x+y,x-y]+([x/y] if y else [])
+            lits=list(dict.fromkeys(lits)); lits=[z for x in lits for z in ((x,-x) if x else (x,))]
             # an integer of the uniforms that the program of the draw turns into a float
-            ints=[(b,o,'u%d'%z,q) for b,o,z in uints(f) for q in (1.,2.**z-1)+((0,) if '& 1u' in f else ())]
+            ints=[('i',b,o,z,q) for b,o,z in uints(f) for q in (1.,2.**z-1)]+[('bit',b,o,z) for b,o,z in uints(f) if '& 1u' in f]
             full=[]; last=[None]; steps=[0]
             def dom(i,way):
-                if i[0]=='S': return cand+ints
-                if i[0]=='K': return lits
-                if i[1][:2]=='in': return list(order.values())
+                if i[0]=='S': return (cand+ints if i[2]=='f' else [c for c in cand if not c[4]])+[('lit',x) for x in (lits if WIDE[0] else base_lits)]
+                if i[0]=='K': return lits if WIDE[0] else [z for x in base_lits for z in ((x,-x) if x else (x,))]
+                if i[1][:2]=='in': return ([order[i[0]]] if i[1]=='in f' and i[0] in order else [])+[c for r_,c in order.items() if not(i[1]=='in f' and r_==i[0])]
                 return (['input'] if i[0] in order else [])+[('in',c) for r_,c in order.items() if WIDE[0] and r_!=i[0]]+[(q,c) for q in range(SAMPLES[0]) for c in range(4)]
             def dfs(way):
                 steps[0]+=1
-                if steps[0]>4000: raise Open('search too large')
+                if steps[0]>12000: raise Open('search too large')
                 ASKED.clear(); SEARCH[0]=1; x=pixels(S,way); SEARCH[0]=0
                 if x is None: full.append((dict(ASSIGN),way)); return
                 if x!='more': last[0]=x; return
-                i=ASKED[0]; taken=set(str(v) for k,v in ASSIGN.items() if k[0] not in ('S','K')) if i[0] not in ('S','K') else set()
+                i=ASKED[0]
+                # an input, a channel or a uniform stands in one place (the wide search lets go of that)
+                taken=set(str(v) for k,v in ASSIGN.items() if k[0]!='K' and v!='input' and v[0]!='lit' and (k[0]=='S')==(i[0]=='S')) if i[0]!='K' and not WIDE[0] or i[0] not in ('S','K') and i[1][:2]!='in' else set()
                 for v in dom(i,way):
                     if v!='input' and str(v) in taken: continue
                     ASSIGN[i]=v; dfs(way); del ASSIGN[i]
                     if len(full)>8: return
-            for WIDE[0],way in [(z,y) for z in (0,1) for y in ('halves0','floats0','halves1','floats1','halves2','floats2','halves3','floats3','halves4','floats4')]:
-                if WIDE[0] and not SAMPLES[0]: break
-                if way=='halves0': steps[0]=0
+            w=[x for x in g if len(x)==1][-2][0] if not w else w
+            for WIDE[0],way in [(z,y) for z in (0,1) for y in ('halves%d'%first(w),'floats%d'%first(w),'floats%d'%(2*first(w)))]:
+                if way[0]=='h': steps[0]=0
                 dfs(way)
                 if full: break
-            w=[x for x in g if len(x)==1][-2][0] if not w else w; bad=None
+            bad=None
             if not full:
                 if steps[0]==2: bad=last[0]
                 else: raise Misread()
