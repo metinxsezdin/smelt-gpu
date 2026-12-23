@@ -315,6 +315,8 @@ pub(crate) mod draw {
             pub bufs: &'static BufferSet<'static>,
             pub imports: Imports<'static>,
             pub heap: Option<smelt_kmd::TextureStateHeap<'static>>,
+            /// Kept for all kicks; None: each kick makes its own, as `render`.
+            pub timelines: Option<(Timeline<'static>, Timeline<'static>)>,
             /// GPU-only buffers, the target and the spill buffer: where nothing of a job's may lie.
             pub hidden: Vec<(u64, u64)>,
             dev: &'static Device,
@@ -326,7 +328,7 @@ pub(crate) mod draw {
         pub(crate) struct Flight {
             pub ta: smelt_kmd::Fence<'static>,
             pub d3: smelt_kmd::Fence<'static>,
-            _timelines: (Timeline<'static>, Timeline<'static>),
+            _timelines: Option<(Timeline<'static>, Timeline<'static>)>,
             pub began: Instant,
             pub began_ns: u64,
             pub kick_us: u64,
@@ -360,7 +362,7 @@ pub(crate) mod draw {
                 unsafe { imports.import_at(d.layout.image, target, d.layout.image_size) }?;
                 let pages: Vec<u32> = (1..=0x17f).collect();
                 bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
-                Ok(Ground { mem, bufs, imports, heap: None, hidden: places(d, snap), dev, pm: lend(BufferSet::new()), lists: None })
+                Ok(Ground { mem, bufs, imports, heap: None, timelines: None, hidden: places(d, snap), dev, pm: lend(BufferSet::new()), lists: None })
             }
 
             /// The contexts, free lists and data sets, after the job's buffers as in `render`. `tails`: the tail pointer array of the data set
@@ -394,14 +396,19 @@ pub(crate) mod draw {
                 for k in 0..2 {
                     sync.set(4 + k, 0)?;
                 }
-                let (tla, tl3) = (Timeline::new(self.dev, "smelt-TA")?, Timeline::new(self.dev, "smelt-3D")?);
+                let own = if self.timelines.is_none() { Some(self.new_timelines()?) } else { None };
+                let (tla, tl3) = self.timelines.as_ref().or(own.as_ref()).ok_or(Error::NoHandle("timelines"))?;
                 let (ta, d3) = (smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).bytes(), bytes(d3));
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
                 let (fta, f3d) = rctx.kick(&RenderKick {
                     hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
-                    update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: job,
+                    update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: tla, timeline_3d: tl3, job_ref: job,
                 })?;
-                Ok(Flight { ta: fta, d3: f3d, _timelines: (tla, tl3), began, began_ns, kick_us: began.elapsed().as_micros() as u64 })
+                Ok(Flight { ta: fta, d3: f3d, _timelines: own, began, began_ns, kick_us: began.elapsed().as_micros() as u64 })
+            }
+
+            pub(crate) fn new_timelines(&self) -> Result<(Timeline<'static>, Timeline<'static>)> {
+                Ok((Timeline::new(self.dev, "smelt-TA")?, Timeline::new(self.dev, "smelt-3D")?))
             }
 
             /// Nothing is freed any more: a fence came too late.
@@ -418,7 +425,8 @@ pub(crate) mod draw {
                 unsafe fn back<T>(x: &'static T) {
                     drop(unsafe { Box::from_raw(x as *const T as *mut T) });
                 }
-                let Ground { mem, bufs, imports, heap, dev, pm, lists, .. } = self;
+                let Ground { mem, bufs, imports, heap, timelines, dev, pm, lists, .. } = self;
+                drop(timelines);
                 unsafe {
                     if let Some((global, rctx, mut sets, sync)) = lists {
                         while let Some(s) = sets.pop() {
@@ -1533,7 +1541,7 @@ impl PvrExecutor {
     /// [`run_replay`](Self::run_replay) for a finished UI job in the session kept between jobs (`uisession`), and its target prepared there:
     /// `fill` in every byte, then `before` ([`write_target`](Self::write_target)'s rows, their bytes and distance). Its limits are those of `run_replay`.
     pub fn run_ui(&self, d: &Desc, snap: &Snapshot, fill: u8, before: Option<(&[u8], usize, usize)>) -> Result<Timing, ExecError> {
-        let t = self.ui_submit(d, snap, Some(fill), before, &[])?;
+        let t = self.ui_submit(d, snap, Some(fill), before, &[], false)?;
         let r = self.ui_wait(t)?;
         self.state.lock().shown = Some(t);
         Ok(r)
@@ -1542,7 +1550,7 @@ impl PvrExecutor {
     /// Gives a finished job to the kernel in the UI passes' session, behind the jobs already there; `after`: those whose pictures it reads or
     /// that read its target. Its number, for [`ui_wait`](Self::ui_wait). Refused before the first call: [`ExecError::Overlap`] and
     /// [`ExecError::Region`]; any other error ends the executor.
-    pub fn ui_submit(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64]) -> Result<u64, ExecError> {
+    pub fn ui_submit(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64], anew: bool) -> Result<u64, ExecError> {
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
@@ -1559,7 +1567,7 @@ impl PvrExecutor {
         if let Some(t) = st.shown.take() {
             ui.release(t);
         }
-        let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after });
+        let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after, anew });
         Self::ui_ended(st);
         r
     }

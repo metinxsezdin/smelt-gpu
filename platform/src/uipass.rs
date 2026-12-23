@@ -27,9 +27,9 @@ use smelt_cmd::snap::{Buf, Snapshot};
 use smelt_cmd::desc::Format;
 use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
 
-use crate::iosgpu::{assemble_on, IosBase};
+use crate::iosgpu::{assemble_in, IosBase};
 use crate::manydraws::{self, Arena, Compiled, Programs};
-use crate::uimips;
+use crate::{uimips, uipool};
 use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS, MAX_TRIANGLES_PER_PASS};
 use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
@@ -330,7 +330,7 @@ impl Memory {
             let n = (len - part).min(PART) as usize;
             let from = bytes.get(part as usize..).unwrap_or_default();
             let (whole, rest) = from[..from.len().min(n)].as_chunks::<4>();
-            let mut words = Vec::with_capacity(n / 4);
+            let mut words = uipool::room(n / 4);
             words.extend(whole.iter().map(|c| u32::from_le_bytes(*c)));
             if !rest.is_empty() {
                 let mut w = [0; 4];
@@ -558,10 +558,10 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     }
 
     // The job's memory: pm4's, and ours beside it.
-    let mut snap = base.snap.clone();
+    let mut snap = uipool::copy(&base.snap);
     let mut ours: BTreeMap<u64, Buf> = mem.bufs.into_iter().map(|b| (b.va, b)).collect();
     let mut region = |va: u64, bytes: u64| for at in (0..bytes).step_by(PART as usize) {
-        ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: vec![0; ((bytes - at).min(PART) / 4) as usize] });
+        ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: uipool::zeros(((bytes - at).min(PART) / 4) as usize) });
     };
     region(CONSTS_VA, built.consts_bytes.next_multiple_of(0x1000) + 0x1000);
     let (pds, usc) = if outside.tight { pipes.programs.ends() } else { (ARENA.pds.1, ARENA.usc.1) };
@@ -672,7 +672,7 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         // Every tile word the same, so it does not matter which one colour 0 is.
         blocks.iter_mut().filter(|b| b.name == "clear values").for_each(|b| b.words.fill(UNDRAWN));
     }
-    *snap = assemble_on(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?.0;
+    assemble_in(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?;
     // The end-of-tile program names the target, which `ReplayKicker::finish` writes; `check` reads that one itself.
     Ok(blocks.into_iter().filter(|b| b.va != smelt_cmd::fixed::U_EOR).map(|b| (b.va, b.words)).collect())
 }
