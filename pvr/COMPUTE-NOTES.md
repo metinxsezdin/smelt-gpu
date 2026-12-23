@@ -87,6 +87,6 @@ The streams and shared-data programs of 55 of the 57 compute captures come out w
 - **The firmware's command** (129.8, 0x78 bytes): the same in all 12 logs but for the stream's address and word 16, which is 2 in `ios` and 0 elsewhere; its meaning is unknown, so it is copied from the log of the same shape.
 
 ### A job of ours for them (built, not run)
-`smelt-cmd/examples/luma.rs`: `prepare` turns a capture into a job, `run` sends it once. The kernels' programs, their data and the constants are the capture's; the stream, the shared-data programs (at addresses of our own) and the command are
+`smelt-cmd/examples/luma.rs`: `prepare` turns a capture into a job, `run` sends it once (`sh/run_luma.sh`). The kernels' programs, their data and the constants are the capture's; the stream, the shared-data programs (at addresses of our own) and the command are
 ours, and picture and box are new, so the capture's own results would be wrong. First on capluma's `ios` (our own kernels in the shapes of iOS's). The model behind its expected words gives the three values the phone printed.
 **iOS's real kernels** need one vendor capture first: `$PVRSP/lumaios` (`tools/genlumaios.py`, `lumaios.c`; 8 jobs, predictions frozen, pred.txt sha256 d0123914...). It holds iOS code: never in git. On the Mac with KosmicKrisp 5 of 5 PASS.
