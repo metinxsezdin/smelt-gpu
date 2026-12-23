@@ -103,6 +103,8 @@ pub struct Pipe {
     pub colour0: Option<u32>,
     /// Our program, where it took the place of the vendor's (`uiown`).
     pub own: Option<Arc<crate::uiown::Placed>>,
+    /// The pipeline's id in the log and whose fragment program it has (`uiown::report`).
+    pub told: Option<String>,
     /// Our vertex program, likewise (`uivert`).
     pub vert: Option<Arc<crate::uivert::Placed>>,
 }
@@ -168,7 +170,7 @@ impl Pipes {
         if p.fetch.bindings.len() != push.bindings.len() {
             return Err(format!("refused: the vertex program fetches {} buffers, the pipeline describes {}", p.fetch.bindings.len(), push.bindings.len()));
         }
-        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0, own: None, vert: None })
+        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0, own: None, told: None, vert: None })
     }
 }
 
