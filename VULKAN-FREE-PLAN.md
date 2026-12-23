@@ -210,3 +210,62 @@ R2's open points, to settle before its patch is written:
   500 frames in a row from the ring, 0 unknown releases, 4 screenshots with iOS's picture and the green mark, crash 0; then the app closed and opened once with pictures out.
 
 No diff is attached: R1 needs none in iDroid, and R2's open points above decide what its patch looks like.
+
+## 7. What is left beside the render passes (2026-12-23)
+**Counts.** "Tonight" = gpu-host's own lines in the 52 logs of 2026-12-23, 01:48 to 06:06, most of them short Smelt runs from a boot on. They count encoders by process, not what a blit does. "run1" = the recording, all processes
+together: boot = frames before 1245, UI = after. Processes that draw once and end are missing from tonight's lines (section 2).
+**Under iOS Smelt takes none of this today:** the hook offers render passes only [C reims-vgpu-vulkan/src/offload.rs has no blit and no dispatch]. "Proven" below means as a job of ours, iOS off.
+
+| Work | How often | Smelt | What is missing |
+|---|---|---|---|
+| **The two luma kernels** (backboardd) | tonight 163 encoders, 326 dispatches, **all in 2 of 52 runs** (all1 21, all2 142). run1: 10 encoders, all UI | **proven**: iOS's own kernels, three jobs with every word right on the phone (l_16f, l_16f_big, l_8b) | the hook does not offer compute; the kernels' programs still come from Vulkan's compile |
+| **cameracaptured's boot work** | tonight in 50 of 52 runs, a boot: 401 compute encoders, 1,566 dispatches, 242 blits, 351 ms of GPU. run1: 37 kernels from 4 libraries, 2,083 dispatches with the luma ones | **refused**: 3 of the 37 do not convert (2 need imageblocks, 1 a storage texture), the other 34 were never captured. The builder also stops at 3 dispatches a kick; one buffer here has 431 | nothing, if the camera stays off: only the camera needs it (section 8). With the camera: 37 kernels |
+| **Buffer to texture** | run1: 253 at boot, 54 in the UI (40 ASTC, mostly 162x162; 13 full screen, BGRA8 or 554). Boot: 180 RGBA16F of 7x8 and 2x64, 32 R16F, 14 larger RGBA16F (mostly 174x174 and 192x192), 27 others; no mip level by itself | **offline only**: words for BGRA8 with sides 8 to 64 and RGBA16F 16x16 and 32x16. ASTC and full screen refused: never captured | no GPU copy at all where our textures lie in rows: the CPU writes them (step 6). Else a capture for ASTC blocks and large sizes |
+| **Buffer to buffer** | run1: 12 at boot, 122 in the UI | not built. One GPU fill proven (`rawfill`) | a CPU copy, once the order around it is ours (step 2) |
+| **Texture to buffer** | run1: 18 at boot, 9 in the UI (8 full screen) | words exist for reading our own targets back, not for iOS's textures | the same as buffer to buffer |
+| **Texture to texture** | run1: 114 at boot, 0 in the UI | not built | boot only. 69 come from the queue that also makes the 7 mip chains: they copy those chains level by level (R8, BGRA8). 45 are R16F 160x120 on the camera's own queues or unnamed ones, gone with the camera |
+| **Mip chains** | run1: 7 at boot, 0 in the UI | not built as a blit. Drawing into a level: proven in shadow (mips2) | a draw per level; not urgent |
+| **Passes that only clear** | run1: 6 of 21,569 (4 in the UI) | clears are taken with a draw; without one not tried | nothing urgent |
+| **Buffer fill, indirect, tile, mesh** | run1: none | - | nothing to do |
+| **Events between command buffers** | run1, UI: 6,111 signals, 2,162 waits | on the CPU only | **needed by every line above** (step 2) |
+
+Blit encoders tonight by process: cameracaptured 12,102; backboardd 1,489 beside 1,115,177 passes (0.13 %; the most in one run 132, step4c); GeneralMapsWidg 975 in 14 runs; MercuryPosterEx 600 (12 a boot); iconservicesage 61; WidgetRenderer_ 53.
+
+**What comes after the UI passes, by this count**
+1. **Order and memory (steps 1 and 2)**, not another kind of work: every blit above becomes a CPU copy or disappears once the textures lie in our rows and we know when they are ready.
+2. **Luma in the hook** is ready to be built but saves little: it ran in 2 of 52 runs. It is worth it for "no Vulkan in this frame", not for speed.
+3. **The camera's boot work is the largest block nobody has** (99 % of tonight's compute encoders), and only the camera needs it (section 8): with the app's setting "iPhone camera" off it is gone.
+
+**The camera's 2,069 boot dispatches of run1 against our builder, by group shape alone:** 1,211 are taken. Refused: 582 for the size of their threadgroup memory (540 of them one kernel with 2,048 bytes, 41 with 2,176, 1 with 8,704), 186 for more groups than
+captured, 89 for a group taller than 32 or 160 and 224 threads, 1 for more than 16 bytes a thread. 366 of the 1,211 are the three kernels that do not convert, so 845 are left. Of the 360 command buffers 130 have at most 3 dispatches, the most a kick of ours
+may have; the largest has 431. All this matters only if the camera is to run without Vulkan.
+
+## 8. Prepared, not run: one boot without the camera's GPU work (2026-12-23)
+**It needs no code.** iDroid has the switch, and the installed app has it too [read in the APK's `libikernel.so` and `classes.dex`]:
+- `--gpu-not cameracaptured`: the program finds no accelerator, so Metal gives it no device, "as in a boot without a GPU" [C kernel/gpu.h:39]. No command fails halfway: there are none.
+- With it ikernel leaves the camera out of the hardware iOS sees, because a camera without a GPU made the service abort again and again (iDroid #1672) [C kernel/iokit.cpp:508-517; the comparison is in the installed library].
+- The app's own setting **"iPhone camera"** gives the same option: "Turn off to reduce memory and GPU use when you don't need the camera. Takes effect the next time iOS starts." It is on by default [C Gpu.java serviceOptions; Kernel.java:139].
+- iDroid's development boots always run this way [C scripts/boot-gpu.sh:53,69].
+
+**So half of the question is answered without a run:** iOS boots and works without this GPU work, and the camera does not. What only a run shows is what we gain on this phone and whether anything else misses it.
+
+**Two ways**
+1. The setting in the app, by the user: off, start iOS, later on again. Nothing to install. It is the way to keep, if the camera is not needed.
+2. For one run by a script: `pvr/sh/nocamera.sh on OUTDIR` (iOS off), the usual **shadow** run, `report OUTDIR` while iOS is on, iOS off, `off OUTDIR`. It adds two lines to the app's `files/ikernel.args`, keeps the old file and puts it
+   back. Tried against a fake `adb` only.
+
+**What could go wrong for iOS**
+| What | How likely | What to do |
+|---|---|---|
+| No camera in that boot: Camera app, QR codes, video calls, any app that takes a picture | **certain**, that is the switch | tell the user before; the next boot without it has the camera again |
+| cameracaptured aborts and is started again without end: heat, battery, a slow phone | unlikely: the installed app leaves the camera out | `report` looks twice, 30 s apart: a new process number each time means STOP, iOS off, `off` |
+| An app that expects a camera on an iPhone behaves badly or closes | possible [G] | note which one; nothing lasts |
+| iOS remembers "no camera" somewhere (a control, a permission, an icon) | possible, not found in the sources [G] | after `off`: open the Camera app once and look |
+| The file is left behind, so the camera stays away | only if `off` is forgotten or fails | `off` checks what it wrote; `state` in OUTDIR says a kept file is still waiting |
+| A "safe" start of the app ignores `ikernel.args` | possible | `report` then shows cameracaptured with a GPU: the run says nothing |
+
+The picture on the screen, Smelt's mode and our GPU submits are not touched by it. Vulkan draws as before.
+
+**What the run answers.** Good: 0 lines of cameracaptured in gpu-host's log (1 in all 52 runs of 2026-12-23), one process number, the home screen, Photos, Control Center and the lock screen as always, crash 0.
+Then about 1,566 dispatches, 401 compute and 242 blit encoders and 351 ms of GPU a boot are gone, and with them all compute but luma. Also worth reading: seconds to the home screen, since it makes 8,358 compute pipelines at boot (run1).
+**What it does not answer:** the camera with our driver. Whoever wants the camera without Vulkan still needs its 37 kernels.

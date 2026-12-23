@@ -773,6 +773,23 @@ pub(crate) mod draw {
                 }
             }
 
+            /// [`crate::kickopts::crowded`] for the memory as `changes` would leave it.
+            pub fn crowded(&self, d: &Desc, parts: &Snapshot, changes: &[(u64, Vec<u32>)]) -> Option<String> {
+                let rd = |a: u64, n: usize| {
+                    let k = self.kept.iter().find(|k| a >= k.va && a + 4 * n as u64 <= k.va + 4 * k.words.len() as u64)?;
+                    let at = ((a - k.va) / 4) as usize;
+                    let mut w = k.words[at..at + n].to_vec();
+                    for (va, new) in changes {
+                        for (i, x) in new.iter().enumerate() {
+                            let there = va + 4 * i as u64;
+                            if there >= a && there < a + 4 * n as u64 { w[((there - a) / 4) as usize] = *x }
+                        }
+                    }
+                    Some(w)
+                };
+                crate::kickopts::crowded(d, parts.parts.get("3D")?, &rd)
+            }
+
             /// [`Session::frame`] for the very job of the frame before it but for `changes` (address, words): no compare of the
             /// buffers. `parts` is that job's snapshot without its buffers. None, with nothing done: a change lies in no buffer of
             /// the session.
@@ -1744,6 +1761,9 @@ impl PvrExecutor {
         if let Some(why) = draw::job::lost(d, snap, &tex) {
             return Err(ExecError::Overlap(why));
         }
+        if let Some(why) = snap.parts.get("3D").and_then(|w| crate::kickopts::crowded(d, w, &|a, n| snap.find(a, n).map(|(i, k)| snap.bufs[i].words[k..k + n].to_vec()))) {
+            return Err(ExecError::Overlap(why));
+        }
         if !st.session.as_ref().is_some_and(|s| s.fits(d, snap)) {
             if st.sessions >= self.max_sessions {
                 return Err(ExecError::Region(format!("{} sessions made: the layout keeps changing", st.sessions)));
@@ -1838,6 +1858,9 @@ impl PvrExecutor {
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
+        }
+        if let Some(why) = st.session.as_ref().and_then(|s| s.crowded(d, parts, changes)) {
+            return Err(ExecError::Overlap(why));
         }
         let tex: Vec<_> = textures.iter().map(|(va, h)| h.tex(*va)).collect();
         Self::bring(&mut st, &tex)?;
