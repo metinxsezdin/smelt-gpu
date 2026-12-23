@@ -104,6 +104,46 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 11 (2026-12-23): what 31.1 % means; the half factor; iterators corrected; learn9 and capfac2
+
+**The share is run1's display state.** Function constant 42 of `fixed_frag_lph_cph` multiplies by a half for the whole display (fragment buffer 1, byte 148). It is on in 132,625 of run1's 141,761
+draws with that function; it was off in every live pass until both4 (2026-12-23, 05:32), where it is on. Each of the eight large run1 pipelines compared has a live twin that differs in this constant alone. The value, read from run1's
+recorded buffers, is 0.9214 in 84,581 draws (about a quarter of the values read are implausible: pages rewritten before the draw). What switches it on is not known.
+
+| before half-rounding went out | binds | share |
+|---|---|---|
+| counted as drawable | 42,127 | 31.1 % |
+| of these with the factor on | 39,930 | 29.5 % |
+| of these with constant 42 off | 2,197 | 1.6 % |
+
+own1 to own6 were EQUAL with programs of ours for shaders with the factor off, own6 in 379 of 1,027 draws. That is the figure for iOS as it runs today; it is not a share of run1.
+(Round 10's "h = 1.067" was wrong: the test had switched constant 42 on there.)
+
+**half-rounding: our programs for the factor and for colour x sample were wrong by one step; they are out (2026-12-23).** iOS's shaders compute in half: every operation rounds. Ours computed in f32
+and rounded once, at the output, and the lowering left no trace of it. Now every rounding of a fragment function is an operation (`Soft::RoundHalf`), `passes::rounding` drops the one in front of the
+output, and any other refuses the shader by the name **half-rounding**. `SMELT_UI_OWN=5` alone still takes such programs, for measuring, and says so.
+
+Honest share: **2,173 of 135,490 binds = 1.6 %** (before 31.1 %): samples as they are, clamped or in another order, and moved colours. Out went 39,930 binds with the factor and 24 of colour x sample.
+What is left computes nothing in half; the moved colour is used only where it is the vendor's program word for word (`uiown`, own-differs).
+
+Evidence: capfac2 (236 of 236 PASS, `genfac.py --score`), predictions frozen before the run. iOS's modules through the vendor's driver give the picture of "every step rounded" in 0 of 4,096
+pixels otherwise, in every job with a prediction; our GLSL twin gives ours. At the factor 0.9214 texels 108, 146 and 172 of h * s.aaa differ; colour x sample without a factor in 77 and 120 pixels.
+Live: both4 (own-vert's run), 112 passes EQUAL, 3 DIFFERENT, each 692 pixels by one step, in a pass whose draw of ours is colour x alpha x factor. The factor was on there (constant 42).
+
+**A control of capfac2 failed, so its modules are not the running iOS's.** The vendor's programs for the controls (constant 42 off) should have been the ones the live passes hold. They are not: the live moved
+colour is five groups, word for word ours; capfac2's is a long one that rounds explicitly. The modules were made with metal2vulkan's runtime-floor profile, which has no 16-bit arithmetic; [guess, not
+measured] the running iOS translates for a device that has it. So capfac2 proves that the roundings matter and how large the error is. Which roundings the vendor keeps in a LIVE program must come from live programs and pictures.
+capfac2's rows 16-31 (colour gradients) are the same matter: iOS's module there against a twin that is our program; nothing in them speaks against the live moved colour.
+
+**Iterators of colour x sample were mislabelled** (found by the vertex agent): the row is `u v r g | b a`, coordinate in slots 4-5, colour in 6-9. Our own list was wrong for a vertex program of ours; passes
+that copy the vendor's block were right.
+
+**read2 opens nothing by itself:** learn's `t8` is not iOS's colour matrix (iOS blends with d.rgb * q.x and has a flag that skips the limit). learn9 holds the right shape (`e9_matrix`).
+
+**Operand banks are two bits** (A 11, 15; B 1, 43; C 2, 35): 00 shared, 01 register, 10 attribute, 11 constant table. The vertex pool's 58 isolated groups are read right with it; found on these same 58.
+
+**learn9** (run, not scored here): 933 fragments (`gen9f.py`, most of them random), 124 vertex programs (`gen9v.py`), half of the names held back by their hash.
+
 ## Learn loop, round 10 (2026-12-23): learn8 scored; displayPresent and premultiply by a flag; a decoder of fragment float groups, blind 261 of 476
 
 **learn8** (pred.txt unchanged): exact.premul2 4 of 4, exact.read2 10 of 10, exact.dither2 8 of 8, state 12 of 12; no miss. Everything else in it was captured to be read.
@@ -292,8 +332,8 @@ shape; the other 89 are per-draw programs (a uniform colour, blended), which sta
 - **Colour 0's tile word.** iOS's compiles keep colour 0 at tile word 2 when RGBA16F lies behind it; captri's, and so every program of ours, at word 0. In the write word
   that is bit 18 and nothing else: iOS's moved-colour pipeline in ui5 is our program word for word, iterator block and temps word included, but for `8016686a` against
   `8012686a`; five pairs of whole live programs differ in this bit (and open bits) only; word 3 sets bits 18 and 19. The compiler has no input for it yet.
-- **Varyings.** With the vendor's vertex program the offsets are the vendor's: read them from the pipeline's own iterator block. For colour and coordinate it has the colour at
-  2 and the coordinate at 10 (48 live dumps), as in our captures, not iOS's key order. That order (2,669 binds of the share) matters only with our own vertex program;
+- **Varyings.** With the vendor's vertex program the offsets are the vendor's: read them from the pipeline's own iterator block. For colour and coordinate it iterates
+  4 components at 2 and 2 at 10 (48 live dumps), as in our captures: that is `u v r g`, then `b a`, the coordinate in slots 4-5 and the colour in 6-9 (corrected in round 11);
   offsets that run against the register order occur in live programs, so the two fields are independent.
 - **Constants and texture.** The per-draw push block has 64 words and the vendor's fragment range of it is free once its program is replaced: the constant block and
   the descriptor pair can live there (`multi::Src::Push`), so no new memory. A pair names image and sampler by address >> 4 (`uipass::check` reads the target's the same way).
@@ -318,8 +358,7 @@ those 39 are blended, most of them with saturated groups, so these *shapes* are 
 | clamped s.rgba | BGRA8, RGBA8 | BGRA8 | 1,427 |
 | h * s.rgb, 1.0 and the same clamped (new) | BGRA8 | refused | 112 + 914 |
 | moved varying | yes | BGRA8 | 392 + 3 blended |
-One composition: for colour x sample the vendor's vertex program puts the colour before the coordinate, ours follows iOS's key order. The iterator words
-then have the two offsets the other way round (a field of its own, decoded); registers and program are as captured.
+(Corrected in round 11: the vendor puts the coordinate first and iterates the row in fours, `u v r g`, then `b a`. What stood here had them the other way round.)
 Bias register: word 1 bits 10, 8, 11, 6, 12, 13 (weights 1 to 32): all 181 captures with one biased sample read the register their DMA fills: decoded.
 The blended programs match captures; none of them has run on the GPU yet (pm2 to pm4 ran without the saturate bits).
 

@@ -95,9 +95,11 @@ fn placed_copy(t: &RecTexture, levels: u32) -> Option<(u64, Arc<Vec<u8>>)> {
     let kept = { drop(b); None };
     placed(kept?, || {
         let (w, h) = (u32::try_from(t.width).ok()?, u32::try_from(t.height).ok()?);
-        uimips::refusal(u32::try_from(t.pixel_format).ok()?, w, h, levels).is_none().then_some(())?;
-        let rows = crate::uilive::wait_levels(t.late.as_ref()?, (w, h, levels, 4), std::time::Instant::now()).ok()?;
-        uimips::place(&rows, w, h, levels).ok()
+        let format = u32::try_from(t.pixel_format).ok()?;
+        uimips::refusal(format, w, h, levels).is_none().then_some(())?;
+        let bpp = crate::uipass::texel_bytes(format)?;
+        let rows = crate::uilive::wait_levels(t.late.as_ref()?, (w, h, levels, bpp), std::time::Instant::now()).ok()?;
+        uimips::place(&rows, w, h, levels, bpp).ok()
     })
 }
 
@@ -705,7 +707,8 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
             match (n, after, own) {
                 (None, ..) | (_, None, Some(_)) => End::Over(unseen()),
                 (Some(n), ..) if n > 0 && !ui.load => End::Over(format!("{n} of {} marks are left in iOS's image: the GPU signalled and did not draw", at.len())),
-                (Some(0), ..) if ui.load => End::NotDrawn(No(UNCHANGED.into(), "the GPU signalled, and nothing of iOS's image changed".into())),
+                // A dry one is looked at whole: that tells a dropped job from a change that lies between the places.
+                (Some(0), ..) if ui.load && !dry => End::NotDrawn(No(UNCHANGED.into(), "the GPU signalled, and nothing of iOS's image changed".into())),
                 (_, Some(b), Some(own)) => {
                     let seen = tight(&b);
                     End::Dry(difference(&own, &seen, ui.width), before.as_ref().map(|b| Loaded::of(b, &own, &seen)))
@@ -1340,6 +1343,36 @@ pub(crate) mod tests {
             let end = into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, true, &mut |_| panic!());
             assert!(matches!(end, End::NotDrawn(n) if n.0 == if load { "shared-load" } else { "shared-dry" }));
         }
+    }
+
+    /// A dry job that changed nothing at the places looked at: equal, if its change lies between them; dropped, if iOS's image is as before and our own
+    /// memory is not.
+    #[test]
+    fn a_dry_job_tells_a_small_change_from_a_dropped_one() {
+        let Some(mut c) = case(100, 36, 128) else { return };
+        c.load();
+        let (rec, plan, ui) = c.made();
+        let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        /// Looks at the places always see the same; the whole image is `before`, then `after`.
+        struct Between(RefCell<Vec<Vec<u8>>>);
+        impl Cpu for Between {
+            fn look(&self, _: i32, _: u64) -> Option<Vec<u8>> { Some(self.0.borrow_mut().remove(0)) }
+            fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { panic!() }
+            fn words(&self, _: i32, _: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> { Some(vec![[1; 4]; at.len()]) }
+        }
+        let size = c.sizes()[0].1 as usize;
+        let go = |after: Vec<u8>| {
+            let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+            let end = into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &Between(vec![vec![7; size], after].into()), true, &mut |_| Ok(()));
+            assert_eq!(*t.ends.borrow(), [TurnEnd::Untouched]);
+            end
+        };
+        // The fake GPU changes nothing in our own memory, either, which holds what was loaded.
+        assert!(matches!(go(vec![7; size]), End::Dry(d, Some(Loaded { changed: 0, dropped: false })) if d.pixels == 0));
+        let mut one = vec![7; size];
+        one[4 * 3] = 8;
+        assert!(matches!(go(one), End::Dry(d, Some(_)) if d.pixels == 1));
+        assert_eq!(Loaded::of(&[7; 8], &[7, 7, 7, 7, 8, 7, 7, 7], &[7; 8]), Loaded { changed: 1, dropped: true });
     }
 
     /// Of a pass that loads: how much Vulkan changed, and whether ours is what was loaded.

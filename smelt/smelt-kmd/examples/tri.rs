@@ -176,7 +176,7 @@ fn job(dev: &Device, cmd: &mut Cmd, va_bin: &[u8], colour: u32, shift: i32) -> R
         // TA +0xa0: firmware address of this set's sync prim, the only run-dependent word of both commands.
         cmd.ta[0xa0 / 4] = sync.fw_addr() + 0x10;
         let (ta, d3) = (bytes(&cmd.ta), bytes(&cmd.d3));
-        let (fta, f3d) = rctx.kick(&RenderKick {
+        let (fta, f3d) = rctx.kick(&RenderKick { spill: None,
             hwrt: &sets[2], sync: &sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
             update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: 1,
         })?;

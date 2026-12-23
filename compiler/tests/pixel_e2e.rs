@@ -206,12 +206,14 @@ fn pixel_programs_vs_captures() {
     assert_eq!((progs_ok, ok), (progs, n));
 }
 
-/// The #4 look-alike with a float uniform: half is lowered to f32, so we emit the f32 form (= k24 word for word); the
-/// vendor compiled the mediump version to the f16 form (k25: start bit 7, two packed groups, DOUTU 2), which we do not.
+/// The #4 look-alike with a float uniform: the shader rounds the colour to half before the product, the f32 form (= k24 word for word) does not, so it is
+/// refused by name; for measuring it is there (`select_pixel_near`). The vendor compiled the mediump version to the f16 form (k25: start bit 7, two packed
+/// groups, DOUTU 2), which we do not have.
 #[test]
 fn half_lowered_to_f32() {
     let f = compile("p_half_np").unwrap();
-    let h = varying::select_pixel(&f).unwrap();
+    assert!(varying::select_pixel(&f).unwrap_err().to_string().contains("half-rounding"));
+    let h = varying::select_pixel_near(&f, &OPAQUE).unwrap();
     let g = varying::select_pixel(&compile("p_mul_np_x").unwrap()).unwrap();
     assert_eq!(h, g, "half4 * float uniform = the f32 program");
     assert_eq!(h.words[0] & 0x80, 0, "no f16 start bit");
@@ -267,8 +269,10 @@ fn half_uniform_and_moved_alpha_use_the_block() {
     let np = varying::select_pixel(&rgb_times_half(false, [0, 1, 2, 3], 148)).unwrap();
     assert_eq!(np.words[0], p.words[0] & !(1 << 16 | 1 << 20));
     assert_eq!(np.words[1..], p.words[1..]);
-    // one half on every channel (p_half_u)
-    let b = varying::select_pixel(&compile("p_half_u").unwrap()).unwrap().block;
+    // one half on every channel (p_half_u): halves multiplied, so the f32 program is not equal
+    let hu = compile("p_half_u").unwrap();
+    assert!(varying::select_pixel(&hu).unwrap_err().to_string().contains("half-rounding"));
+    let b = varying::select_pixel_near(&hu, &OPAQUE).unwrap().block;
     assert_eq!(b, [BlockWord::HalfToF32 { binding: 0, byte: 0 }; 4]);
     // a move is exact as x * 1.0
     for x in [0f32, -0.0, 1.0, 0.1, 1.5e-39, f32::MAX, f32::INFINITY] {
@@ -602,8 +606,8 @@ fn proven_shapes_match_every_capture() {
         (persp(colour(rgb)), false, None, &["learn4/out/f_pc_ra_sm"]),
     ];
     for (s, blend, regs, names) in cases {
-        // the learn programs iterate the colour from offset 2 and the coordinate after it: the colour's key sorts first here
-        let p = varying::select_pixel_for(&sample_outputs(*s, "b_uv", "a_col"), if *blend { &PREMUL } else { &OPAQUE }).unwrap_or_else(|e| panic!("{names:?}: {e}"));
+        // the learn programs have the coordinate first among the vertex outputs: so do these keys
+        let p = varying::select_pixel_for(&sample_outputs(*s, "a_uv", "b_col"), if *blend { &PREMUL } else { &OPAQUE }).unwrap_or_else(|e| panic!("{names:?}: {e}"));
         let w = regs.map_or(p.words.clone(), |(b, h)| relayout(&p.words, b, h));
         let iter = varying::douti_block(&p.state.issues).unwrap();
         for name in *names {
@@ -619,7 +623,7 @@ fn proven_shapes_match_every_capture() {
         }
         // The same with RGBA16F (t2), and with RGBA16F and R32F (t3), behind the colour, which then lies at tile word 2 (learn7, blind).
         let at2 = smelt_shaderc::isel::ColourState { tile_word: 2, ..if *blend { PREMUL } else { OPAQUE } };
-        let q = varying::select_pixel_for(&sample_outputs(*s, "b_uv", "a_col"), &at2).unwrap_or_else(|e| panic!("{names:?} at word 2: {e}"));
+        let q = varying::select_pixel_for(&sample_outputs(*s, "a_uv", "b_col"), &at2).unwrap_or_else(|e| panic!("{names:?} at word 2: {e}"));
         let v = regs.map_or(q.words.clone(), |(b, h)| relayout(&q.words, b, h));
         assert!((q.doutu_hi, &q.state.issues, &q.block) == (p.doutu_hi, &p.state.issues, &p.block));
         for t in ["t2", "t3"] {
@@ -659,7 +663,16 @@ fn colour_sample_iterators() {
     let s = Shape { colour: true, ..shape([3; 4], true) };
     let p = varying::select_pixel_for(&sample_outputs(s, "a_uv", "b_col"), &PREMUL).unwrap();
     let i: Vec<_> = p.state.issues.iter().map(|i| (i.dest, i.offset, i.comps, i.last)).collect();
-    assert_eq!(i, [(0, 6, 4, false), (4, 2, 2, true)]);
+    // u v r g, then b a: the captured block, which is what the program's registers mean
+    assert_eq!(i, [(0, 2, 4, false), (4, 10, 2, true)]);
+    for n in ["learn4/out/f_pc_aa80", "learn4/out/f_pc_ra80"] {
+        let Some(d) = capture(n) else { break };
+        let w = varying::douti_block(&p.state.issues).unwrap();
+        assert_eq!(words(&d, 0xda_0001_dc80, w.len()), w, "{n}");
+    }
+    // the colour first in the row would put its red where the program reads u
+    let r = varying::select_pixel_for(&sample_outputs(s, "b_uv", "a_col"), &PREMUL).map(|_| ()).unwrap_err().to_string();
+    assert!(r.contains("before the coordinate"), "{r}");
     use smelt_shaderc::isel::BlockWord;
     let h = BlockWord::HalfToF32 { binding: 1, byte: 148 };
     assert_eq!(p.block, [h, h, h, BlockWord::Bits(0x3f80_0000), BlockWord::F32 { binding: 2, byte: 0 }]);
@@ -1142,7 +1155,8 @@ fn saturate_and_clamp_interpreted() {
             _ => None,
         })
         .unwrap();
-    for (x, y) in [(-0.5f32, -3.0f32), (0.25, 0.0), (0.75, 1.0), (3.0, 0.2)] {
+    // halves, so that rounding them changes nothing
+    for (x, y) in [(-0.5f32, -3.0f32), (0.25, 0.0), (0.75, 1.0), (3.0, 0.1875)] {
         let mut env = Env::default();
         env.set(key.clone(), &[x, y, 0.0, 0.0].map(f32::to_bits));
         let r = run(&g, &env, None).unwrap();

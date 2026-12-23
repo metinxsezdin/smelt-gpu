@@ -205,12 +205,13 @@ pub(crate) fn lap(name: &'static str) {
     });
 }
 
-/// The steps of this thread's last turn in microseconds, for the log. Vulkan waited from the end of `comes` to that of `ends`.
-pub fn steps() -> String {
+/// The steps of this thread's last turn in microseconds, for the log, and how long Vulkan waited: from the end of `comes` to that of `ends`.
+pub fn steps() -> (String, u64) {
     let (_, steps) = STEPS.take();
     let at = |name| steps.iter().position(|s| s.0 == name);
     let held: u64 = match (at("comes"), at("ends")) { (Some(a), Some(b)) if a < b => steps[a + 1..=b].iter().map(|s| s.1).sum(), _ => 0 };
-    format!("steps us: {}; Vulkan waited {held};{}", steps.iter().map(|(n, us)| format!("{n}={us}")).collect::<Vec<_>>().join(" "), crate::uisession::said())
+    let line = format!("steps us: {}; Vulkan waited {held};{}", steps.iter().map(|(n, us)| format!("{n}={us}")).collect::<Vec<_>>().join(" "), crate::uisession::said());
+    (line, held)
 }
 
 /// Ends the turn as untouched, whatever happens: for what never writes there, or not yet.

@@ -24,6 +24,9 @@ FS = {'flat': '#version 460\n' + P + 'void main() { o = p.c; }\n', 'fdepth': '#v
       'mips16': S % '' + 'void main() { %sivec3 n = ivec3(%s.xyz); o = vec4(n.x & 255, n.y & 255, (n.x >> 8 & 3) | (n.y >> 8 & 3) << 2 | n.z << 4, 255) / 255.0; }\n' % (LEVEL, T % 't'),
       'planes': S % 'layout(set = 2, binding = 0) uniform texture2D u[];\n' + 'void main() { %so = vec4(%s.r, %s.rg, 1); }\n' % (BASE, T % 't', T % 'u'),
       'plane0': S % '' + 'void main() { %so = vec4(%s.r, 0, 0, 1); }\n' % (BASE, T % 't')}
+# Like iOS's: the vertex program loads constants and passes on more than the position (four words more).
+VS = {'vary': '#version 460\nlayout(location = 0) in vec4 v;\nlayout(push_constant) uniform P { vec4 c; } p;\nlayout(location = 0) out vec4 c;\nvoid main() { c = p.c; gl_Position = v; }\n'}
+FS['vary'] = '#version 460\nlayout(location = 0) in vec4 c;\nlayout(location = 0) out vec4 o;\nvoid main() { o = c; }\n'
 J = []
 
 
@@ -97,7 +100,7 @@ def main(jobs=jobs, readme=README, pred=PRED):
     for f in ('fulllog_gfx.so', 'vadump_gfx.so'): shutil.copy(os.path.join(os.environ['PVRSP'], so, f), push)
     for fs, text in FS.items():
         d = os.path.join(push, 'tex', fs); os.makedirs(d)
-        for fn, src, st in (('tri.vert', VERT, 'vert'), ('tri.frag', text, 'frag')):
+        for fn, src, st in (('tri.vert', VS.get(fs, VERT), 'vert'), ('tri.frag', text, 'frag')):
             open(os.path.join(d, fn), 'w').write(src)
             subprocess.run([GLSLC, '--target-env=vulkan1.3', '-fshader-stage=' + st, os.path.join(d, fn), '-o', os.path.join(d, fn + '.spv')], check=True)
     with open(out + '/jobs.txt', 'w') as j, open(out + '/pred.txt', 'w') as p:

@@ -134,8 +134,23 @@ demand: pvr/UICAP-NOTES.md section 13. Ours can be made the same way.)
 
 **Refused before the submit** (`uipass::Load`, class `ui-parameters`), only over 1000 triangles: more than 912,261 bytes of corners (three a triangle, each with all output words of its pipeline; iOS's largest pass has at most 621,696), or draws
 over more tiles than any pass of ours that came out equal (109,060). The submit line says both. A DIFFERENT pass over the lower bound ends the run.
-**With this guard the series below submits nothing.** Of run1's 466 such passes that nothing else refuses, all fit the corners' bound and none the tiles' one: they come to 1.3 to 2.2 million tiles, because each instance counts as if it covered
-its draw's whole scissor. Where the instances really lie only the vertex program knows. Before the series: another measure, or the spill buffer. And passes of more than 129 draws have been dropped without a picture (all3), unexplained.
+(The first form of this guard also counted tiles, against 109,060, and would have refused all of run1's 466 large passes.)
+
+**Dropped passes: open (2026-12-23).** The fence comes in time, no pixel is touched. iOS off, one submit each (`$PVRSP/hybrid/dropped`; counted by `hybrid/cover/corners.py`):
+| job | draws | corners | their bytes | tiles | |
+|---|---|---|---|---|---|
+| k129 | 129 | 1,162 | 36,872 | 137,609 | rendered |
+| b-k129+60x1 | 130 | 1,168 | 37,136 | 137,666 | dropped |
+| t120 | 120 | 720 | 25,920 | 165,000 | rendered |
+| c30 / c80 | 31 / 81 | 1,626 / 4,326 | 84,456 / 224,856 | 22,375 / 57,375 | dropped |
+| w17 | 18 | 924 | 47,952 | 13,275 | dropped |
+| n51 | 51 | 1,188 | 33,360 | 2,375 | dropped |
+- No weights on draws, corners, words, tiles and triangles explain all 17 jobs. `dropped/jobs-count` repeats one draw until it happens. **`ui-corners` (1,078) and `ui-tiles` (165,000) are no safe limits**, only the most that was seen drawn.
+- **Not it:** all memory of the vendor's at 780x1740 is ours, size for size, and grows with nothing (capui2, capui4: up to 192,000 corners); the free lists' numbers; the TA record, the term block; the tail pointers (all3 had them in the vendor's place).
+- **What is left of the differences:** the vendor gives a spill buffer to every pass with a colour that is not stored, and two fields of the 3D command with it (+0x1f0 = 08000001, +0x220 bit 19), also to all ten of capui4, whose vertex programs are like
+  iOS's. Ours has none, and its store program names 32 MiB from 0x80020b5000 on, over the job's own vertices at 0x8003000000.
+- **To find out:** `SMELT_KICK` (`platform/src/kickopts.rs`) changes one thing of `ui_replay`'s kick: `spill`, `tails`, `local=`, `global=`.
+The series waits for this.
 
 **How much fits before one happens**
 - [cap] Our free lists have the vendor's sizes: 0x4a pages of the pass and 0x200 common ones at the start, 0x100 more at a time, at most 0x10000.

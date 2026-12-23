@@ -94,6 +94,8 @@ pub(crate) mod draw {
             pub hidden: Option<&'a [(u64, u64, u64, &'static str)]>,
             /// TA command words in place of `build::ta(d)`; +0xa0 gets the sync prim's firmware address.
             pub ta: Option<&'a [u32]>,
+            /// Where `SMELT_KICK=spill` puts the spill buffer of a job that names one itself.
+            pub spill: Option<(u64, u64)>,
             /// Texture-state heap entries (va, words), written before the kick.
             pub tex_state: &'a [(u64, Vec<u32>)],
             /// More host mappings wrapped like the target (va, host address, bytes): the guest texture.
@@ -202,12 +204,13 @@ pub(crate) mod draw {
                 max_3d_deadline_ms: 0xffff_ffff, max_ta_deadline_ms: 0xffff_ffff, ccb_size: 0 })?;
             let pm = BufferSet::new();
             let pm_global = pm.add(mem.alloc(Place::At(0xfa_4000_0000), 0x41000, PM_FLAGS, PM)?);
-            let fl_global = FreeList::new(&mem, pm_global, None, 0x100, 0xd, 0x200, 0x10000)?;
+            let change = crate::kickopts::get().map_err(|e| JobError::Kmd(input(e)))?;
+            let fl_global = FreeList::new(&mem, pm_global, None, 0x100, 0xd, change.global, 0x10000)?;
             let mut sync: Option<SyncBlock> = None;
             let mut sets: Vec<HwrtSet> = Vec::new();
             for i in 0..3 {
                 let fl_buf = pm.add(mem.alloc(Place::At(PM_FL[i]), 0x1000, PM_FLAGS, PM)?);
-                let fl_local = FreeList::new(&mem, fl_buf, Some(&fl_global), 0, 0, 0x4a, 0x60)?;
+                let fl_local = FreeList::new(&mem, fl_buf, Some(&fl_global), 0, 0, change.local.0, change.local.1)?;
                 let ml = pm.add(mem.alloc(Place::At(PM_ML[i]), 0x2000, 0x400_0103, "MLIST")?);
                 let st = pm.add(mem.alloc(Place::At(PM_ST[i]), 0x1000, 0x400_4103, "PMRenderStateBuffer")?);
                 if sync.is_none() {
@@ -217,7 +220,16 @@ pub(crate) mod draw {
                 for k in 0..2 {
                     s.set(i as u32 * 2 + k, 0)?;
                 }
-                sets.push(HwrtSet::new(&mem, ml, st, &TAIL_PTR[i..i + 1], fl_local, &fl_global)?);
+                let tails = if i == 2 && change.tails {
+                    // 8 bytes a tile, as many as the TA's buffer in front of it is made for. Never an address nothing is mapped at.
+                    let (at, n) = (d.layout.extra, d.layout.ta_buf_size.max(0x1000));
+                    if d.layout.extra_size < n || !bufs.iter().any(|b| b.va() <= at && at + n <= b.va() + b.size()) {
+                        return Err(input("SMELT_KICK: tails: the job has no buffer behind the TA's").into());
+                    }
+                    crate::iosgpu::klog!("smelt-hybrid: tail pointers at {at:#x}, {:#x} bytes mapped", d.layout.extra_size);
+                    at
+                } else { TAIL_PTR[i] };
+                sets.push(HwrtSet::new(&mem, ml, st, &[tails], fl_local, &fl_global)?);
             }
             let sync = sync.ok_or(Error::NoHandle("sync block"))?;
             crate::uisession::lap("contexts");
@@ -236,28 +248,50 @@ pub(crate) mod draw {
                     h.write(*va, words)?;
                 }
             }
+            let mut d3_words = snap.parts["3D"].clone();
+            let spill = if let (true, Some((va, size))) = (change.spill, extra.spill) {
+                Some(smelt_kmd::SpillBuffer::new(&mem, va, size)?)
+            } else if change.spill {
+                let s = crate::kickopts::spill(d.target.width, d.target.height).map_err(|e| JobError::Kmd(input(e)))?;
+                s.command(&mut d3_words);
+                let state = bufs.iter().find(|b| b.va() <= s.state.0 && s.state.0 + 32 <= b.va() + b.size()).ok_or_else(|| input("no page for the spill buffer's image state"))?;
+                if !state.write_words(((s.state.0 - state.va()) / 4) as usize, &s.state.1) {
+                    return Err(input("the spill buffer's image state was not written").into());
+                }
+                let code = bufs.iter().find(|b| b.va() <= s.store.0 && s.store.0 + 16 <= b.va() + b.size()).ok_or_else(|| input("no store program in the job"))?;
+                let at = ((s.store.0 - code.va()) / 4) as usize;
+                if !(0..4).all(|i| code.read(at + i) == Some(s.store.1[i])) || !code.write_words(at, &s.store.2) {
+                    return Err(input("the job's store program is not the one we know").into());
+                }
+                Some(smelt_kmd::SpillBuffer::new(&mem, s.va, s.size)?)
+            } else { None };
+            if !change.is_vendors() { crate::iosgpu::klog!("smelt-hybrid: kick changed: {change:x?}") }
             crate::uisession::lap("texstate");
             // The CPU wrote the target last (or never): write its lines back before the GPU uses the pages.
             imports.clean_all()?;
             crate::uisession::lap("clean");
             let timing = {
                 let (tla, tl3) = (Timeline::new(dev, "rawtri-TA")?, Timeline::new(dev, "rawtri-3D")?);
-                let ta = match extra.ta {
+                let mut ta_words = match extra.ta {
                     Some(w) => {
                         let mut w = w.to_vec();
                         *w.get_mut(0xa0 / 4).ok_or_else(|| input("TA command too short"))? = sync.fw_addr() + 0x10;
-                        bytes(&w)
+                        w
                     }
-                    None => smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).bytes(),
+                    None => smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).words,
                 };
-                let d3 = bytes(&snap.parts["3D"]);
+                if change.round8 {
+                    crate::kickopts::round8(d.target.width, d.target.height, &mut ta_words, &mut d3_words).map_err(|e| JobError::Kmd(input(e)))?;
+                }
+                let ta = bytes(&ta_words);
+                let d3 = bytes(&d3_words);
                 if let Some(ask) = extra.ask {
                     ask().map_err(JobError::Late)?;
                 }
                 crate::uisession::lap("ask");
                 let t0 = Instant::now();
                 let t0_ns = smelt_kmd::transport::monotonic_ns();
-                let (fta, f3d) = rctx.kick(&RenderKick {
+                let (fta, f3d) = rctx.kick(&RenderKick { spill: spill.as_ref(),
                     hwrt: &sets[2], sync: &sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: 1,
                 })?;
@@ -430,7 +464,7 @@ pub(crate) mod draw {
                 let after = smelt_kmd::Fence::after(after)?;
                 crate::uisession::lap("before-kick");
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
-                let (fta, f3d) = rctx.kick_after(&RenderKick {
+                let (fta, f3d) = rctx.kick_after(&RenderKick { spill: None,
                     hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: tla, timeline_3d: tl3, job_ref: job,
                 }, after.as_ref())?;
@@ -722,7 +756,7 @@ pub(crate) mod draw {
                     let t0 = Instant::now();
                     let t0_ns = smelt_kmd::transport::monotonic_ns();
                     let us = |t: Instant| t.duration_since(t0).as_micros() as u64;
-                    let (fta, f3d) = self.rctx.kick(&RenderKick {
+                    let (fta, f3d) = self.rctx.kick(&RenderKick { spill: None,
                         hwrt: &self.sets[2], sync: &self.sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                         update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: self.frames + 1,
                     })?;
@@ -1108,6 +1142,8 @@ pub struct Replay {
     pub hidden: Vec<(u64, u64, u64, &'static str)>,
     pub ta: Vec<u32>,
     pub tex_state: Vec<(u64, Vec<u32>)>,
+    /// A capture's own spill buffer, for `SMELT_KICK=spill`: address and bytes. Its commands and programs name it already.
+    pub spill: Option<(u64, u64)>,
 }
 
 /// Own-run limits until the partial-render store program is built and checked (ATTACH-NOTES 16).
@@ -1572,6 +1608,7 @@ impl PvrExecutor {
         let extra = draw::job::Extra {
             hidden: (!r.hidden.is_empty()).then_some(r.hidden.as_slice()),
             ta: (!r.ta.is_empty()).then_some(r.ta.as_slice()),
+            spill: r.spill,
             tex_state: &r.tex_state,
             imports: &imports,
             target_dmabuf: screen,

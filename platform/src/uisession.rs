@@ -1525,11 +1525,14 @@ mod maker {
         std::borrow::Cow::Owned(s)
     }
     #[cfg(test)]
-    pub(super) use Maker as TestMaker;
+    pub(crate) use Maker as TestMaker;
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) use maker::TestMaker;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1610,7 +1613,7 @@ mod tests {
 
     /// The fake GPU's side of every connection: what is mapped, what was kicked, which fences are open.
     #[derive(Default)]
-    struct World {
+    pub(crate) struct World {
         connections: usize,
         closed: usize,
         /// Calls to the kernel, and the one that fails.
@@ -1869,7 +1872,7 @@ mod tests {
     }
 
     /// A kicker on a fake GPU of its own.
-    fn kicker(dir: &std::path::Path, base: &IosBase) -> (ReplayKicker, Arc<Mutex<World>>) {
+    pub(crate) fn kicker(dir: &std::path::Path, base: &IosBase) -> (ReplayKicker, Arc<Mutex<World>>) {
         use smelt_cmd::desc::{Format, Target, Tiling};
         let (w, open) = world();
         let mut exec = PvrExecutor::new(open, dir.into(), Default::default(), crate::uipass::tests::region());
@@ -2003,7 +2006,7 @@ mod tests {
             let mut at = 0x80_4000_0000;
             let (mut outside, mut texels) = (Outside::default(), Vec::new());
             for (i, t) in ui.textures.iter().enumerate().filter(|x| x.1.levels > 1) {
-                let b = Arc::new(crate::uimips::place(&t.bytes, t.width, t.height, t.levels).unwrap());
+                let b = Arc::new(crate::uimips::place(&t.bytes, t.width, t.height, t.levels, crate::uipass::texel_bytes(t.format).unwrap()).unwrap());
                 let size = (b.len() as u64).next_multiple_of(PAGE);
                 outside.textures.insert(i, Span { va: at, size, row: 0, placed: true });
                 n += 1;
@@ -2149,48 +2152,57 @@ mod tests {
         worlds.iter().for_each(|w| w.lock().unwrap().clear());
     }
 
+    /// The session's job of `ui`, made in the memory of the one before, against the whole one made of copies, and as it lies in the slot when it is kicked. Its bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn slim_is_whole(name: &str, (k, w): (&ReplayKicker, &Arc<Mutex<World>>), maker: &mut maker::TestMaker, base: &IosBase, pipes: &crate::uipass::Pipes, ui: &crate::uipass::Ui,
+        reload: &crate::uipass::Reload, times: &mut BTreeMap<&'static str, Vec<u64>>) -> usize {
+        use crate::uipass::ARENA;
+        let programs = |va: u64| (ARENA.pds.0..ARENA.pds.1).contains(&va) || (ARENA.usc.0..ARENA.usc.1).contains(&va);
+        let job = crate::uipass::build(base, pipes, ui, Some(reload)).unwrap();
+        let (d, s) = k.finish(&job.snap, ui.load).map_err(|e| format!("{e:?}")).unwrap();
+        let c = crate::uipass::check(base, &s, &job, ui, pipes, &d, &crate::pvrexec::reserved(&d)).unwrap();
+        begin();
+        let m = maker.make(base, k, pipes, ui, Some(reload), &crate::uipass::Outside::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        k.exec.run_ui(&m.desc, &m.job.snap, 0x5a, None).unwrap();
+        steps().unwrap().0.into_iter().for_each(|(n, us)| times.entry(n).or_default().push(us));
+        assert_eq!((c, &s.parts), (m.checked, &m.job.snap.parts), "{name}");
+        let mut all = m.job.snap.bufs.clone();
+        let size = 4 * all.iter().map(|b| b.words.len()).sum::<usize>();
+        all.extend(maker.rest.iter().cloned());
+        assert_eq!(all.len(), s.bufs.iter().filter(|b| !programs(b.va)).count() + all.iter().filter(|b| programs(b.va)).count());
+        let mut world = w.lock().unwrap();
+        for b in &s.bufs {
+            let bytes: Vec<u8> = b.words.iter().flat_map(|x| x.to_le_bytes()).collect();
+            match all.iter().find(|a| a.va == b.va) {
+                Some(a) if programs(b.va) => assert!(b.words[..a.words.len()] == a.words[..] && b.words[a.words.len()..].iter().all(|&x| x == 0), "{name}: {:#x}", b.va),
+                Some(a) => assert!(a == b, "{name}: {:#x}", b.va),
+                None => { assert!(programs(b.va) && b.words.iter().all(|&x| x == 0), "{name}: {:#x} is missing", b.va); continue }
+            }
+            let n = all.iter().find(|a| a.va == b.va).map_or(0, |a| 4 * a.words.len());
+            assert!(at(&world.kicks[0].memory, b.va, n).unwrap() == bytes[..n], "{name}: {:#x} at the kick", b.va);
+        }
+        world.kicks.clear();
+        drop(world);
+        // The next job is made in this one's memory; every one of them is held to a whole job here.
+        maker.done(m.job.snap);
+        size
+    }
+
     /// A job made without what never changes is the job `build` and `finish` make, word for word, but for the empty end of the program areas: every recorded pass, and
     /// passes that load. Through a session it reaches the GPU as the whole job does.
     #[test]
     fn a_slim_job_is_the_whole_one() {
-        use crate::uipass::{build, check, Reload, ARENA};
+        use crate::uipass::Reload;
         let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
         let (k, w) = kicker(&dir, &base);
         let mut maker = maker::TestMaker::new(&base);
         k.exec.ui_rest(maker.rest.clone());
-        let programs = |va: u64| (ARENA.pds.0..ARENA.pds.1).contains(&va) || (ARENA.usc.0..ARENA.usc.1).contains(&va);
         let reload = Reload([((80, 0), vec![1; 19]), ((80, 2), vec![2; 18])].into());
         let (mut times, mut sizes) = (BTreeMap::<&str, Vec<u64>>::new(), Vec::new());
         for (i, (name, ui)) in passes.iter().enumerate() {
             for load in [false, true].into_iter().take(if i % 8 == 0 { 2 } else { 1 }) {
                 let ui = crate::uipass::Ui { load, ..ui.clone() };
-                let job = build(&base, &pipes, &ui, Some(&reload)).unwrap();
-                let (d, s) = k.finish(&job.snap, load).map_err(|e| format!("{e:?}")).unwrap();
-                let c = check(&base, &s, &job, &ui, &pipes, &d, &crate::pvrexec::reserved(&d)).unwrap();
-                begin();
-                let m = maker.make(&base, &k, &pipes, &ui, Some(&reload), &crate::uipass::Outside::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
-                k.exec.run_ui(&m.desc, &m.job.snap, 0x5a, None).unwrap();
-                steps().unwrap().0.into_iter().for_each(|(n, us)| times.entry(n).or_default().push(us));
-                assert_eq!((c, &s.parts), (m.checked, &m.job.snap.parts), "{name}");
-                let mut all = m.job.snap.bufs.clone();
-                sizes.push(4 * all.iter().map(|b| b.words.len()).sum::<usize>());
-                all.extend(maker.rest.iter().cloned());
-                assert_eq!(all.len(), s.bufs.iter().filter(|b| !programs(b.va)).count() + all.iter().filter(|b| programs(b.va)).count());
-                let mut world = w.lock().unwrap();
-                for b in &s.bufs {
-                    let bytes: Vec<u8> = b.words.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    match all.iter().find(|a| a.va == b.va) {
-                        Some(a) if programs(b.va) => assert!(b.words[..a.words.len()] == a.words[..] && b.words[a.words.len()..].iter().all(|&x| x == 0), "{name}: {:#x}", b.va),
-                        Some(a) => assert!(a == b, "{name}: {:#x}", b.va),
-                        None => { assert!(programs(b.va) && b.words.iter().all(|&x| x == 0), "{name}: {:#x} is missing", b.va); continue }
-                    }
-                    let n = all.iter().find(|a| a.va == b.va).map_or(0, |a| 4 * a.words.len());
-                    assert!(at(&world.kicks[0].memory, b.va, n).unwrap() == bytes[..n], "{name}: {:#x} at the kick", b.va);
-                }
-                world.kicks.clear();
-                drop(world);
-                // The next job is made in this one's memory; every one of them is held to a whole job here.
-                maker.done(m.job.snap);
+                sizes.push(slim_is_whole(name, (&k, &w), &mut maker, &base, &pipes, &ui, &reload, &mut times));
             }
         }
         sizes.sort();

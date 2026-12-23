@@ -250,7 +250,7 @@ fn job(dev: &Device, d: &Desc, snap: &Snapshot, built_changed: usize) -> Result<
         // TA +0xa0: the only run-time word, the firmware address of this set's sync prim.
         let ta = smelt_cmd::build::ta(d, sync.fw_addr() + 0x10);
         let (ta, d3) = (ta.bytes(), bytes(&snap.parts["3D"]));
-        let (fta, f3d) = rctx.kick(&RenderKick {
+        let (fta, f3d) = rctx.kick(&RenderKick { spill: None,
             hwrt: &sets[2], sync: &sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
             update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: &tla, timeline_3d: &tl3, job_ref: 1,
         })?;
