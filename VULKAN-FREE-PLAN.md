@@ -210,3 +210,30 @@ R2's open points, to settle before its patch is written:
   500 frames in a row from the ring, 0 unknown releases, 4 screenshots with iOS's picture and the green mark, crash 0; then the app closed and opened once with pictures out.
 
 No diff is attached: R1 needs none in iDroid, and R2's open points above decide what its patch looks like.
+
+## 7. What is left beside the render passes (2026-12-23)
+**Counts.** "Tonight" = gpu-host's own lines in the 52 logs of 2026-12-23, 01:48 to 06:06, most of them short Smelt runs from a boot on. They count encoders by process, not what a blit does. "run1" = the recording, all processes
+together: boot = frames before 1245, UI = after. Processes that draw once and end are missing from tonight's lines (section 2).
+**Under iOS Smelt takes none of this today:** the hook offers render passes only [C reims-vgpu-vulkan/src/offload.rs has no blit and no dispatch]. "Proven" below means as a job of ours, iOS off.
+
+| Work | How often | Smelt | What is missing |
+|---|---|---|---|
+| **The two luma kernels** (backboardd) | tonight 163 encoders, 326 dispatches, **all in 2 of 52 runs** (all1 21, all2 142). run1: 10 encoders, all UI | **proven**: iOS's own kernels, three jobs with every word right on the phone (l_16f, l_16f_big, l_8b) | the hook does not offer compute; the kernels' programs still come from Vulkan's compile |
+| **cameracaptured's boot work** | tonight in 50 of 52 runs, a boot: 401 compute encoders, 1,566 dispatches, 242 blits, 351 ms of GPU. run1: 37 kernels from 4 libraries, 2,083 dispatches with the luma ones | **refused**: 3 of the 37 do not convert (2 need imageblocks, 1 a storage texture), the other 34 were never captured. The builder also stops at 3 dispatches a kick; one buffer here has 431 | whether iOS needs it at all: refuse it once and look (step 10). Cheaper than 34 kernels |
+| **Buffer to texture** | run1: 253 at boot, 54 in the UI (40 ASTC, mostly 162x162; 13 full screen, BGRA8 or 554) | **offline only**: words for BGRA8 with sides 8 to 64 and RGBA16F 16x16 and 32x16. ASTC and full screen refused: never captured | no GPU copy at all where our textures lie in rows: the CPU writes them (step 6). Else a capture for ASTC blocks and large sizes |
+| **Buffer to buffer** | run1: 12 at boot, 122 in the UI | not built. One GPU fill proven (`rawfill`) | a CPU copy, once the order around it is ours (step 2) |
+| **Texture to buffer** | run1: 18 at boot, 9 in the UI (8 full screen) | words exist for reading our own targets back, not for iOS's textures | the same as buffer to buffer |
+| **Texture to texture** | run1: 114 at boot, 0 in the UI | not built | boot only: which process, not counted yet |
+| **Mip chains** | run1: 7 at boot, 0 in the UI | not built as a blit. Drawing into a level: proven in shadow (mips2) | a draw per level; not urgent |
+| **Buffer fill, indirect, tile, mesh** | run1: none | - | nothing to do |
+| **Events between command buffers** | run1, UI: 6,111 signals, 2,162 waits | on the CPU only | **needed by every line above** (step 2) |
+
+Blit encoders tonight by process: cameracaptured 12,102; backboardd 1,489 beside 1,115,177 passes (0.13 %; the most in one run 132, step4c); GeneralMapsWidg 975 in 14 runs; MercuryPosterEx 600 (12 a boot); iconservicesage 61; WidgetRenderer_ 53.
+
+**What comes after the UI passes, by this count**
+1. **Order and memory (steps 1 and 2)**, not another kind of work: every blit above becomes a CPU copy or disappears once the textures lie in our rows and we know when they are ready.
+2. **Luma in the hook** is ready to be built but saves little: it ran in 2 of 52 runs. It is worth it for "no Vulkan in this frame", not for speed.
+3. **The camera's boot work is the largest block nobody has** (99 % of tonight's compute encoders), and perhaps not needed. One run that refuses it decides whether 34 kernels must ever be captured.
+
+Not counted yet: sizes and formats of the boot blits, which queue sends the 114 texture copies, passes that only clear, and which group shapes of the camera's kernels the builder takes. The script is ready (`$PVRSP/hybrid/vkfree/census/work.py`); it
+reads run1 again for half a minute.
