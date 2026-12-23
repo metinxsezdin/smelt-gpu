@@ -367,12 +367,12 @@ fn fold_cast(o: CastOp, x: u32) -> Option<u32> {
     }
 }
 
-/// The roundings to half of a fragment function ([`Soft::RoundHalf`]): those of a value that is a half already are none, and one right in front of a colour output
+/// The roundings to half of a fragment or vertex function ([`Soft::RoundHalf`]): those of a value that is a half already are none, and one right in front of a colour output
 /// goes, for the output rounds to half itself. It goes from a sample, an input, a product, a sum or a difference alone: there rounding the f32 result to half
-/// is rounding the exact one. Through a minimum, maximum or selection of halves too, which only choose. What is left makes a difference ([`soft`] refuses it).
+/// is rounding the exact one. A vertex output keeps its value to the fragments, so every rounding before one stays. Through a minimum, maximum or selection of halves too, which only choose. What is left makes a difference ([`soft`] refuses it).
 pub fn rounding(f: &Func) -> Func {
     let round = |i: &Inst| matches!(&i.op, Op::Soft(Soft::RoundHalf, _));
-    if f.stage != Stage::Fragment || !f.insts.iter().any(round) {
+    if f.stage == Stage::Kernel || !f.insts.iter().any(round) {
         return f.clone();
     }
     // what is a half without a rounding of its own
@@ -656,7 +656,7 @@ pub fn instance_loads(f: &Func) -> Func {
 pub fn optimise(f: &Func) -> Result<Func, Error> {
     let s = fold(&scalarise(f)?);
     // the fragment shapes are matched on values, so equal ones are one; the other stages keep the order their programs were captured in
-    let s = if f.stage == Stage::Fragment { fold(&cse(&rounding(&s))) } else { s };
+    let s = match f.stage { Stage::Fragment => fold(&cse(&rounding(&s))), Stage::Vertex => rounding(&s), Stage::Kernel => s };
     Ok(dce(&instance_loads(&fold_and(&s))))
 }
 

@@ -94,8 +94,8 @@ static int child(char **t, int n) { // in the forked process
     if (access(t[2], R_OK)) return 5;
     char *av[] = {"comp", t[2], 0}; alarm(8); int r = t[0][0] == 't' ? tex_main(t[2]) : comp_main(2, av); fflush(stdout); return r; }
   char va[300]; snprintf(va, sizeof va, "o/%s.va", t[1]); int p = t[0][0] == 'p' || t[0][0] == 'f'; setenv("LD_PRELOAD", p ? "./vastop.so" : "./vadump_gfx.so", 1); setenv("VADUMP", va, 1);
-  for (int i = 2; i < n; i++) if (!strncmp(t[i], "bit8=", 5) || !strncmp(t[i], "c0only=", 7) || !strncmp(t[i], "dyn=", 4) || !strncmp(t[i], "tgt=", 4) || !strncmp(t[i], "f016=", 5) || !strncmp(t[i], "inst=", 5)) {
-    setenv(t[i][0] == 'b' ? "LEARN_8BIT" : t[i][0] == 'd' ? "LEARN_DYN" : t[i][0] == 't' ? "LEARN_TGT" : t[i][0] == 'f' ? "LEARN_F016" : t[i][0] == 'i' ? "LEARN_INST" : "LEARN_C0", strchr(t[i], '=') + 1, 1); for (int j = i; j < n - 1; j++) t[j] = t[j + 1]; n--; i--; }
+  for (int i = 2; i < n; i++) if (!strncmp(t[i], "bit8=", 5) || !strncmp(t[i], "c0only=", 7) || !strncmp(t[i], "dyn=", 4) || !strncmp(t[i], "tgt=", 4) || !strncmp(t[i], "f016=", 5) || !strncmp(t[i], "inst=", 5) || !strncmp(t[i], "rec=", 4)) {
+    setenv(t[i][0] == 'b' ? "LEARN_8BIT" : t[i][0] == 'd' ? "LEARN_DYN" : t[i][0] == 't' ? "LEARN_TGT" : t[i][0] == 'f' ? "LEARN_F016" : t[i][0] == 'i' ? "LEARN_INST" : t[i][0] == 'r' ? "LEARN_REC" : "LEARN_C0", strchr(t[i], '=') + 1, 1); for (int j = i; j < n - 1; j++) t[j] = t[j + 1]; n--; i--; }
   t[1] = t[0][0] == 'f' ? "./captri_fstop" : p ? "./captri_stop" : t[0][0] == 'v' ? "./captri_v" : "./captri_gfx"; t[n] = 0; alarm(20); execv(t[1], t + 1); return 6;
 }
 

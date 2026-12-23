@@ -147,7 +147,7 @@ pub enum Soft {
     /// The 16 bits of a half that is computed as f32, zero-extended; and back.
     HalfToBits,
     BitsToHalf,
-    /// a0 rounded to half: what a fragment function's operation on halves does to its result, half being computed as f32.
+    /// a0 rounded to half: what a fragment or vertex function's operation on halves does to its result, half being computed as f32.
     RoundHalf,
 }
 
