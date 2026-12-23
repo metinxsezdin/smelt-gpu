@@ -406,6 +406,7 @@ pub fn triangles(draws: &[Draw]) -> u64 {
 fn put(s: &mut Snapshot, va: u64, words: &[u32], what: &str) -> Result<(), String> {
     let (i, at) = s.find(va, words.len()).ok_or_else(|| format!("refused: ui-memory: {what}: {} words at {va:#x} not in the job", words.len()))?;
     s.bufs[i].words[at..at + words.len()].copy_from_slice(words);
+    uipool::wrote(va, words.len());
     Ok(())
 }
 
@@ -576,10 +577,10 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     }
 
     // The job's memory: pm4's, and ours beside it.
-    let mut snap = uipool::copy(&base.snap);
+    let mut snap = if outside.tight { uipool::start(&base.snap, pipes.programs.stamp) } else { uipool::copy(&base.snap) };
     let mut ours: BTreeMap<u64, Buf> = mem.bufs.into_iter().map(|b| (b.va, b)).collect();
     let mut region = |va: u64, bytes: u64| for at in (0..bytes).step_by(PART as usize) {
-        ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: uipool::zeros(((bytes - at).min(PART) / 4) as usize) });
+        ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: uipool::page(va + at, ((bytes - at).min(PART) / 4) as usize) });
     };
     region(CONSTS_VA, built.consts_bytes.next_multiple_of(0x1000) + 0x1000);
     let (pds, usc) = if outside.tight { pipes.programs.ends() } else { (ARENA.pds.1, ARENA.usc.1) };
@@ -616,8 +617,8 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             put(&mut snap, array + 0x10 * i as u64, w, "sampler entry")?;
         }
     }
-    for (va, w) in pipes.programs.blocks.iter().map(|(a, w)| (*a, w)) {
-        put(&mut snap, va, w, "program")?;
+    if !(outside.tight && uipool::placed()) {
+        uipool::placing(|| pipes.programs.blocks.iter().try_for_each(|(va, w)| put(&mut snap, *va, w, "program")))?;
     }
     for (va, w) in manydraws::writes(&built) {
         put(&mut snap, va, &w, "stream, constants or PDS data")?;
