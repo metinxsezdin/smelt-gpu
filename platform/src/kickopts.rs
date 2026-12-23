@@ -77,14 +77,12 @@ pub fn scissors_end(n: u64) -> Result<u64, String> {
 
 /// The draws of a job that name a scissor or a viewport: `0900_0000 x y 2, 0a00_0000`, at the first draw `.. 0800_0000 3 0a00_0000`. Only the words that
 /// the TA's record says are the stream: behind them may lie those of a longer job before (`uipool`).
-#[cfg(feature = "hybrid")]
 pub fn changes(s: &smelt_cmd::snap::Snapshot) -> Result<u64, String> {
     let ta = s.parts.get("TA").filter(|t| t.len() > 7).ok_or("refused: ui-scissors: no TA command")?;
     changes_at(ta[6] as u64 | (ta[7] as u64) << 32, &|a, n| s.find(a, n).map(|(i, k)| s.bufs[i].words[k..k + n].to_vec()))
 }
 
 /// [`changes`] of the stream that the TA's record at `record` names, in a memory that `rd` reads.
-#[cfg(feature = "hybrid")]
 fn changes_at(record: u64, rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>) -> Result<u64, String> {
     const GEN: u64 = 0x80 << 32;
     let no = |what: &str| format!("refused: ui-scissors: {what}");
@@ -101,7 +99,6 @@ fn changes_at(record: u64, rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>) -> Resul
 
 /// Why the GPU would drop a job whose table nobody lengthens (the screen's session): it names more scissors than its commands have room for, or how many
 /// is not to be seen. `d3`: its 3D command; the TA command is built of `d`. A job without a stream draws nothing.
-#[cfg(feature = "hybrid")]
 pub fn crowded(d: &smelt_cmd::Desc, d3: &[u32], rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>) -> Option<String> {
     rd(0xeb_0000_2000, 1)?;
     let n = match changes_at(d.layout.state_record, rd) { Ok(n) => n, Err(e) => return Some(e) };
@@ -112,7 +109,6 @@ pub fn crowded(d: &smelt_cmd::Desc, d3: &[u32], rd: &dyn Fn(u64, usize) -> Optio
 }
 
 /// Ends a job's table of scissors where the vendor would, in its 3D command; the address is for `Layout::geom_b`, of which the TA command is built.
-#[cfg(feature = "hybrid")]
 pub fn table(s: &mut smelt_cmd::snap::Snapshot) -> Result<u64, String> {
     let end = scissors_end(changes(s)?)?;
     let d3 = s.parts.get_mut("3D").filter(|w| w.len() > 0xac / 4).ok_or("refused: ui-scissors: no 3D command")?;
@@ -124,7 +120,6 @@ pub fn table(s: &mut smelt_cmd::snap::Snapshot) -> Result<u64, String> {
 }
 
 /// `scissors`: the end of the job's table in both commands. Returns the changes and the end.
-#[cfg(feature = "hybrid")]
 pub fn scissors(snap: &smelt_cmd::snap::Snapshot, ta: &mut [u32], d3: &mut [u32]) -> Result<(u64, u64), String> {
     let n = changes(snap)?;
     let end = scissors_end(n)?;
