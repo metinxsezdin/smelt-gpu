@@ -152,9 +152,9 @@ impl<'a> Cx<'a> {
             Type::Int(32) => Ok(Scalar::I32),
             Type::Float => Ok(Scalar::F32),
             // LOWERED: half is computed as f32 (the f16 ALU forms are not decoded, TARGET4-NOTES 5.3). Each half op
-            // rounds to f16 in Metal; here only the final unorm8 conversion rounds (one f16 rounding, ISA-FRAG 3.1),
-            // so a chain of half ops can differ from Metal by the f16 rounding of the intermediate results (for
-            // `v * u` one rounding is skipped: at most 1 unorm8 step, at exact halves of a step). Memory of half type
+            // rounds to f16 in Metal; our programs round once, at the output (ISA-FRAG 3.1). In fragment and vertex functions every
+            // rounding is kept as `Soft::RoundHalf`; `passes::rounding` drops the one in front of the output, and what
+            // is left is refused by name (half-rounding: capfac2 measured one unorm8 step). Memory of half type
             // is refused (loads, stores, vertex attributes): its 16-bit layout would be read as f32.
             Type::Half => Ok(Scalar::F32),
             Type::BFloat => Err(unsup(format!("16-bit float type {t:?}"))),
@@ -637,6 +637,18 @@ pub fn lower_collect(e: &Entry) -> (Result<Func, Error>, Vec<String>) {
     (r, v)
 }
 
+/// The vertex attributes the shader declares as halves: a vertex format of floats would be rounded on the way in.
+pub fn half_inputs(e: &Entry) -> Vec<u32> {
+    let m = &e.module;
+    let Some(func) = m.func(e.func) else { return vec![] };
+    let Some(Type::Function { params, .. }) = m.types().get(func.ty).cloned() else { return vec![] };
+    let half = |t: TypeId| match m.types().get(t) { Some(Type::Half) => true, Some(Type::Vector { elem, .. }) => matches!(m.types().get(*elem), Some(Type::Half)), _ => false };
+    e.ep.params.iter().filter_map(|p| match (&p.role, params.get(p.param as usize)) {
+        (ParamRole::VertexInput { location } | ParamRole::StageIn { location }, Some(t)) if half(*t) => match location.index { metal2vulkan_air::abi::AbiInt::Const(k) => Some(k), _ => None },
+        _ => None,
+    }).collect()
+}
+
 fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func, Error> {
     let m = &e.module;
     let func = m
@@ -728,7 +740,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     }
                     persp = perspective;
                 }
-                LV::Val(cx.f.push(
+                let v = cx.f.push(
                     ty,
                     Op::Input {
                         input: Input::Varying {
@@ -738,7 +750,9 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         },
                         comp: 0,
                     },
-                ))
+                );
+                // the shader sees it rounded
+                LV::Val(if cx.is_half(pty) { cx.f.push(ty, Op::Soft(Soft::RoundHalf, vec![v])) } else { v })
             }
             ParamRole::Builtin(b) => {
                 let name = match b {
@@ -1731,16 +1745,14 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                 }))
             })();
             match r {
-                Ok(Some(lv)) => {
+                Ok(Some(mut lv)) => {
                     if cx.is_half(inst.ty) {
                         cx.half_vals.insert(Value::Inst(id));
+                        if let (LV::Val(v), true) = (&lv, cx.f.stage != Stage::Kernel && rounds(m, &inst.kind)) {
+                            let ty = cx.f.insts[*v as usize].ty;
+                            lv = LV::Val(cx.f.push(ty, Op::Soft(Soft::RoundHalf, vec![*v])));
+                        }
                     }
-                    // Halves that are only moved are exact; what computes one, or rounds to one, is not the f32 our groups give.
-                    let rounds = matches!(inst.kind, InstKind::BinOp { .. } | InstKind::Cast { op: ACast::FPTrunc | ACast::SIToFP | ACast::UIToFP, .. } | InstKind::Call(_));
-                    let lv = match lv {
-                        LV::Val(v) if rounds && cx.f.stage == Stage::Vertex && cx.is_half(inst.ty) && const_lanes(&cx.f, v).is_none() => { let t = cx.f.insts[v as usize].ty; LV::Val(cx.f.push(t, Op::Soft(Soft::RoundHalf, vec![v]))) }
-                        lv => lv,
-                    };
                     cx.vals.insert(Value::Inst(id), lv);
                 }
                 Ok(None) => {}
@@ -2016,6 +2028,18 @@ mod mask_tests {
     }
 }
 
+/// Whether an instruction whose result is a half rounds it: every one but those that hand on a half as it is, or one of their operands.
+fn rounds(m: &Module, k: &InstKind) -> bool {
+    match k {
+        InstKind::BinOp { .. } | InstKind::Cast { .. } | InstKind::ExtractValue { .. } => true,
+        InstKind::Call(c) => {
+            let name = c.callee.func().and_then(|f| m.func(f)).and_then(|f| m.symbols().get(f.name)).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
+            !["fabs", "fmin", "fmax", "clamp", "saturate"].iter().any(|x| name.contains(x))
+        }
+        _ => false,
+    }
+}
+
 /// Intrinsics lowered exactly or folded when their operands are function constants (INTR-NOTES): `any` / `all`
 /// (an or / and of the lanes, exact for any operand), `sqrt` / `fast_sqrt` and `fwidth` of constants (fwidth of a
 /// constant is 0), `fmax` / `fmin` on half (exact: the result is one of the operands). None: not handled here.
@@ -2142,7 +2166,10 @@ fn fold_intrinsic(
         // Half: computed as f32 like air.fma on half (same last-bit caveat).
         "air.mix" | "air.fast_mix" if args.len() == 3 => {
             let (a, b, t) = (cx.val(args[0])?, cx.val(args[1])?, cx.val(args[2])?);
-            let d = cx.f.push(rty, Op::Bin(BinOp::FSub, b, a));
+            let mut d = cx.f.push(rty, Op::Bin(BinOp::FSub, b, a));
+            if half && cx.f.stage != Stage::Kernel {
+                d = cx.f.push(rty, Op::Soft(Soft::RoundHalf, vec![d]));
+            }
             Ok(Some(LV::Val(cx.f.push(rty, Op::Fma(t, d, a)))))
         }
         // llvm.fmuladd may be fused or not: the measured fma group (one rounding), as `a*b+c` contracts on this GPU

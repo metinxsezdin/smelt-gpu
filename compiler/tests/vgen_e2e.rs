@@ -309,7 +309,7 @@ fn half_arithmetic_is_refused() {
     let names: std::collections::BTreeSet<String> = String::from_utf8_lossy(&blob).split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|n| n.len() < 64 && n.contains("_vert") && n.ends_with("_lph")).map(String::from).collect();
     for n in names {
         match air_func(&blob, &n, &[], &[(0, 31), (1, 29), (2, 29), (3, 27)], None) {
-            Ok((f, _)) => if passes::soft(&f).is_err_and(|e| e.to_string().contains("arithmetic in half")) { with.push(n) } else { without += 1 },
+            Ok((f, _)) => if passes::soft(&f).is_err_and(|e| e.to_string().contains("half-rounding")) { with.push(n) } else { without += 1 },
             Err(_) => other += 1,
         }
     }
@@ -332,6 +332,16 @@ fn a_half_product_is_refused() {
         let l = Layout { attr_words: vec![(0, 4), (1, 2), (2, 2)], half_attrs: vec![2], ubo: true, ..Default::default() };
         let e = smelt_shaderc::vertex::select_vertex(&f, &l).err().map(|e| e.to_string());
         println!("VGEN {name}: {e:?}");
-        assert_eq!(e.is_some_and(|e| e.contains("arithmetic in half")), refused);
+        assert_eq!(e.is_some_and(|e| e.contains("half-rounding")), refused);
     }
+}
+
+/// iOS's colour attribute is a half in the shader and in the vertex format; with a format of floats the function is refused.
+#[test]
+fn a_float_format_for_a_half_is_refused() {
+    const BLOB: &str = "255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad";
+    let Some(blob) = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join("idroid-m0/run1/blobs").join(BLOB)).ok()) else { return println!("SKIP: no recording") };
+    let consts = [(0, 53, vec![0]), (3, 49, vec![0]), (46, 53, vec![0]), (53, 49, vec![0]), (54, 49, vec![0])];
+    let of = |colour: u32| air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 31), (1, 29), (2, 29), (3, colour)], None);
+    assert!(of(27).is_ok() && of(31).unwrap_err().to_string().contains("attribute 3 is a half"));
 }

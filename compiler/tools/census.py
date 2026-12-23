@@ -378,7 +378,7 @@ def main():
     split = [((v, f, cols), n, None) for (v, f, cols), n in uses.items()] if a.queue else [(k, n, st) for k, c in states.items() for st, n in c.items()]
     if not a.queue and sum(n for _, n, _ in split) != sum(uses.values()): raise SystemExit('colour states: binds differ from the walk')
     total = sum(uses.values()); acc = 0; first = collections.Counter(); allr = collections.Counter(); per = []; by_state = collections.Counter()
-    compiled = 0
+    compiled = factor = 0
     for (v, f, cols), n, st in split:
         dc = sorted(deadcols.get((v, f, cols), set()))
         s0 = next((x for x in st or () if x[0] == 0), None)
@@ -394,6 +394,7 @@ def main():
         reasons = reasons + [d for d in draw_refusals(cols, rv[2] if rv[0] else '', pm) if d not in reasons]
         per.append((n, reasons))
         if not reasons:
+            factor += n * any(c[0] == 42 and c[2][:2] == '01' for c in f[2] if f[1] == 'fixed_frag_lph_cph') if f else 0
             acc += n; by_state['no colour 0' if not s0 else 'colour 0 %s, write mask %d, blending %s' % (s0[1], s0[2], {'off': 'off', PREMUL: 'premultiplied over'}.get(s0[3], s0[3]))] += n
         else: first[reasons[0]] += n
         for r in set(reasons): allr[r] += n
@@ -408,6 +409,8 @@ def main():
     w('compiles (both functions): %d binds = %.1f %%' % (compiled, 100.0 * compiled / total))
     w('drawable today (compiles, and target formats, blending and vertex output count measured): %d binds = %.1f %%, %d of %d pipeline states\n' % (acc, 100.0 * acc / total, sum(1 for n, r in per if not r), len(per)))
     for k, n in by_state.most_common(): w('- %s: %d binds = %.1f %%' % (k, n, 100.0 * n / total))
+    w('\nThis share describes the display state of the recording: of these binds %d (%.1f %% of all) are fixed_frag_lph_cph with function constant 42 on (a half factor for the whole display), '
+      '%d (%.1f %%) are not. Live passes have had it off and on (both4, 2026-12-23).' % (factor, 100.0 * factor / total, acc - factor, 100.0 * (acc - factor) / total))
     w('')
     w('| refusal category | binds (first refusal) | % | binds (any refusal) | % |'); w('|---|---|---|---|---|')
     for k, n in allr.most_common():
