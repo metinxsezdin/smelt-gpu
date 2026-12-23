@@ -1308,6 +1308,19 @@ impl PvrExecutor {
         unsafe { std::ptr::copy_nonoverlapping(self.region.ptr, v.as_mut_ptr(), n) };
         Ok(v)
     }
+    /// The target's first `len` bytes for a job of another executor to sample, after this one's fence. They stay as they are only until this executor
+    /// draws again: the caller sends one job at a time.
+    pub fn target_view(&self, len: u64) -> Result<std::sync::Arc<HostRegion>, ExecError> {
+        if self.hung() {
+            return Err(ExecError::Hung);
+        }
+        if len > self.region.len as u64 {
+            return Err(ExecError::Region(format!("{len:#x} bytes asked, region holds {:#x}", self.region.len)));
+        }
+        let keep = self.region.clone();
+        // SAFETY: the same mapping, which `keep` holds as long as this lives (`HostRegion::new`'s contract, but for the other user: see above).
+        Ok(std::sync::Arc::new(unsafe { HostRegion::new(self.region.ptr, len as usize, Some(Box::new(move || drop(keep)))) }))
+    }
     /// Every submit so far.
     pub fn runs(&self) -> Vec<Run> {
         self.state.lock().runs.clone()
