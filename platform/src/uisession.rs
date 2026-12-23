@@ -358,6 +358,8 @@ struct Slot {
     jobs: u32,
     /// The ticket it was last given.
     used: u64,
+    /// What it was given when it was made of what every job comes without ([`Session::rest`]).
+    rest: Arc<Vec<Buf>>,
     /// What the job before said of itself; `trust`: such words were right so far.
     last: Option<crate::uipool::Changes>,
     trust: bool,
@@ -534,7 +536,7 @@ impl Session {
 
         let places = job::places(&d, j.snap);
         let i = loop {
-            let fits = |s: &Slot| s.target.is_some() == own && !s.held.iter().any(|(a, h)| under(*a, 4 * h.words.len() as u64).is_some()) && s.contexts.0 == *frag && s.contexts.1 == *geom && s.image == (d.layout.image, d.layout.image_size) && s.ground.hidden == places && s.takes(j.snap, j.changes.as_ref());
+            let fits = |s: &Slot| Arc::ptr_eq(&s.rest, &self.rest) && s.target.is_some() == own && !s.held.iter().any(|(a, h)| under(*a, 4 * h.words.len() as u64).is_some()) && s.contexts.0 == *frag && s.contexts.1 == *geom && s.image == (d.layout.image, d.layout.image_size) && s.ground.hidden == places && s.takes(j.snap, j.changes.as_ref());
             // Its target is sampled by a job on its way, or holds another's picture that is still wanted: it cannot be drawn into, nor go.
             let lent = |s: &Slot| s.target.as_ref().is_some_and(|t| self.slots.iter().any(|o| {
                 matches!(o.state, State::Laid(..) | State::Flying(..)) && o.source.as_ref().is_some_and(|x| Arc::ptr_eq(&x.1, t)) || !matches!(o.state, State::Free) && o.onto.as_ref().is_some_and(|x| Arc::ptr_eq(x, t))
@@ -746,7 +748,7 @@ impl Session {
 impl Slot {
     /// `own`: with a target of its own. `contexts`: the fragment's and the geometry's data.
     #[allow(clippy::too_many_arguments)]
-    fn new(t: Box<dyn Transport>, d: &Desc, snap: &Snapshot, own: bool, (frag, geom): (&[u32], &[u32]), rest: &[Buf], clear: Option<(u64, u64)>, settings: Settings, number: u32) -> Result<Slot, ExecError> {
+    fn new(t: Box<dyn Transport>, d: &Desc, snap: &Snapshot, own: bool, (frag, geom): (&[u32], &[u32]), rest: &Arc<Vec<Buf>>, clear: Option<(u64, u64)>, settings: Settings, number: u32) -> Result<Slot, ExecError> {
         let target = if own { Some(Arc::new(pages(d.layout.image_size as usize)?)) } else { None };
         // SAFETY: `target` is kept in the slot, which lives until its `close` or for good (`Session::end`); on an error it is leaked here.
         let ground = match unsafe { Ground::open(t, d, snap, target.as_ref().map(|t| t.ptr())) } {
@@ -761,7 +763,7 @@ impl Slot {
         let extra = (settings.tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
         let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, into: None, brought: vec![], tails,
-            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, last: None, trust: true, source: None, onto: None, drawn: 0, ends: None, unlooked: None, waited_for: false, state: State::Free };
+            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, rest: rest.clone(), last: None, trust: true, source: None, onto: None, drawn: 0, ends: None, unlooked: None, waited_for: false, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let r = s.hold(rest, clear).and_then(|()| s.hold(&snap.bufs, clear)).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
             if rest.iter().chain(&snap.bufs).any(is_ts) {
@@ -903,7 +905,8 @@ impl Slot {
                 && let Some(g) = h.buf
             {
                 let at = ((p - a) / 4) as usize;
-                g.write_words(at, &h.words[at..at + (PAGE / 4) as usize]);
+                // A page this slot does not have is not written.
+                if let Some(w) = h.words.get(at..at + (PAGE / 4) as usize) { g.write_words(at, w); }
             }
         }
         if let Some(t) = self.tails {
@@ -1309,11 +1312,9 @@ mod maker {
     /// [`make`] of a pass with pictures of another driver's.
     pub fn make_beside(base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Made, String> {
         MAKER.with_borrow_mut(|m| {
-            let m = m.get_or_insert_with(|| {
-                let m = Maker::new(base);
-                kicker.exec.ui_rest(m.rest.clone());
-                m
-            });
+            let m = m.get_or_insert_with(|| Maker::new(base));
+            // Every executor, not the first alone: a job without the rest has memory missing.
+            kicker.exec.ui_rest(m.rest.clone());
             m.make(base, kicker, pipes, ui, reload, outside)
         })
     }
@@ -1891,8 +1892,8 @@ pub(crate) mod tests {
         (ReplayKicker::new(Arc::new(exec), desc, Default::default(), base).unwrap(), w)
     }
 
-    /// The `n` bytes at `va` in a kick's memory.
-    fn at(m: &BTreeMap<u64, Vec<u8>>, va: u64, n: usize) -> Option<Vec<u8>> {
+    /// The `n` bytes at `va` in a kick's memory, in whatever pieces that is mapped.
+    pub(crate) fn at(m: &BTreeMap<u64, Vec<u8>>, va: u64, n: usize) -> Option<Vec<u8>> {
         let mut v = Vec::with_capacity(n);
         while v.len() < n {
             let a = va + v.len() as u64;
@@ -2133,6 +2134,7 @@ pub(crate) mod tests {
     /// those of a fresh job of the same pass.
     #[test]
     fn a_session_is_a_fresh_job_at_every_kick() {
+        if on() { return println!("SKIP: with SMELT_UI_SESSION=1 there is no job without a session to hold it against") }
         let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
         let ((mut fresh, a), (kept, b)) = (kicker(&dir, &base), kicker(&dir, &base));
         let worlds = [a.clone(), b.clone()];
@@ -2532,6 +2534,24 @@ pub(crate) mod tests {
             let w = w.lock().unwrap();
             assert_eq!((w.kicks.iter().any(|k| !k.after.is_empty()), w.freed_early), (fences, 0));
         }
+    }
+
+    /// Two executors on one thread: the jobs of both come without what every job has, so the memory of both must have it. The second had it not, and nothing said so.
+    #[test]
+    fn a_second_executor_gets_the_whole_job_too() {
+        let Some((dir, base)) = crate::uipass::tests::base() else { return println!("SKIP: no pm4") };
+        let Some((_, pipes, ui, ..)) = crate::uipass::tests::small(None) else { return println!("SKIP: no grabs") };
+        let mut had = Vec::new();
+        for _ in 0..2 {
+            let (k, w) = kicker(&dir, &base);
+            let m = make(&base, &k, &pipes, &ui, None).unwrap();
+            k.exec.run_ui(&m.desc, &m.job.snap, 0, None).unwrap();
+            done(m.job.snap);
+            let mut w = w.lock().unwrap();
+            had.push(w.kicks[0].memory.keys().copied().collect::<Vec<_>>());
+            w.clear();
+        }
+        assert!(!had[0].is_empty() && had[0] == had[1]);
     }
 
     /// A table of scissors that ends elsewhere than the vendor's would, in either command, is found before any call, whoever made the job.

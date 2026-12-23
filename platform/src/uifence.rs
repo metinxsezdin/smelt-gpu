@@ -57,6 +57,12 @@ pub fn submits(links: usize, wait: Wait) -> usize {
 /// A slot takes milliseconds to make and its first job to write, far longer than a job runs. So without the CPU waiting the first jobs are sent once before, one after
 /// the other, and then laid out all, before the first of them is kicked: the kicks follow each other as fast as the calls allow.
 pub fn run(exec: &PvrExecutor, links: &[Link], wait: Wait) -> Result<Ran, ExecError> {
+    run_with(exec, links, wait, &mut |_, _| Ok(()))
+}
+
+/// [`run`], and `behind` is called once, right behind the last kick of the chain and before anything of it is waited for but what made room, with the last job's number:
+/// for another driver that is to wait for its fence ([`PvrExecutor::ui_fence`]). Its error is the end, as any other.
+pub fn run_with(exec: &PvrExecutor, links: &[Link], wait: Wait, behind: &mut dyn FnMut(&PvrExecutor, u64) -> Result<(), ExecError>) -> Result<Ran, ExecError> {
     if links.is_empty() || links.len() > LINKS || links[0].source.is_some() || links[1..].iter().any(|l| l.source.is_none()) {
         return Err(ExecError::Region(format!("a chain of {} jobs, each but the first with a source (at most {LINKS})", links.len())));
     }
@@ -107,6 +113,7 @@ pub fn run(exec: &PvrExecutor, links: &[Link], wait: Wait) -> Result<Ran, ExecEr
         flying.push_back(t);
         last = Some(t);
     }
+    if let Some(t) = last { behind(exec, t)? }
     while !flying.is_empty() {
         take(&mut flying)?;
     }

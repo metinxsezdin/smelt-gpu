@@ -1721,6 +1721,12 @@ pub(crate) mod tests {
                         let mem = &k[0].0;
                         for &(a, len) in &job.ours {
                             let w: Vec<u8> = finished.bufs.iter().find(|b| b.va == a).unwrap().words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            #[cfg(feature = "ui")]
+                            if crate::uisession::on() {
+                                // A slot maps larger pieces than the job's buffers.
+                                assert!(crate::uisession::tests::at(mem, a, w.len()).as_ref() == Some(&w), "{name}: buffer {a:#x}");
+                                continue;
+                            }
                             if a >> 32 == 0xf0 && !mem.contains_key(&a) { panic!("{a:#x} not given to the kernel") }
                             assert!(mem[&a][..] == w[..] && w.len() as u64 == len, "{name}: buffer {a:#x}");
                         }

@@ -1166,6 +1166,7 @@ pub(crate) mod tests {
     /// A picture where the job has something of its own: refused before a connection is opened (shadow125's page).
     #[test]
     fn no_job_goes_out_with_a_page_under_a_picture() {
+        if crate::uisession::slim() { return println!("SKIP: it checks the whole job; a slim one and its slot: uisession's a_slot_keeps_the_pictures_its_jobs_name") }
         let Some(c) = case(100, 36, 128) else { return };
         let (rec, plan, ui) = c.made();
         let (mut k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
@@ -1273,7 +1274,9 @@ pub(crate) mod tests {
             };
             let (end, order, ends) = go(Hands::default(), Ok(()));
             assert_eq!((end, ends), (End::Drawn, vec![TurnEnd::Drawn]));
-            assert_eq!(order, format!("wait import 30 import 40 wait {} wait kick {} done Drawn", if load { "words" } else { "mark" }, "words"));
+            // A session brings the sources first, then the target.
+            let imports = if crate::uisession::on() { "import 40 import 30" } else { "import 30 import 40" };
+            assert_eq!(order, format!("wait {imports} wait {} wait kick {} done Drawn", if load { "words" } else { "mark" }, "words"));
             let (end, order, ends) = go(Hands { left: 3, looks: vec![7].into(), ..Hands::default() }, Ok(()));
             assert_eq!(ends, [TurnEnd::Untouched]);
             assert!(order.contains("kick"));
@@ -1415,7 +1418,8 @@ pub(crate) mod tests {
         assert_eq!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(())), End::Drawn);
         let order = std::mem::take(&mut seen.lock().unwrap().order);
         // Whether the turn is still ours is asked last, however long the imports took.
-        assert_eq!(order, ["wait", "import 30", "import 40", "wait", "kick", "done Drawn"]);
+        let (one, two) = if crate::uisession::on() { ("import 40", "import 30") } else { ("import 30", "import 40") };
+        assert_eq!(order, ["wait", one, two, "wait", "kick", "done Drawn"]);
         assert_eq!(seen.lock().unwrap().imported, [(TARGET_FD, RELOCATED_TARGET_VA, 0x55_0000), (SOURCE_FD, GUEST_WINDOW.0, 0x2000)]);
         assert!(k.exec.target_bytes(ROOM as usize).unwrap().iter().all(|&b| b == 0x11), "our own target is not touched");
         // Refused: nothing submitted, and the turn ends at once.
