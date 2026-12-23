@@ -38,8 +38,9 @@ fn topology_words(t: Topology, index: Option<Index>) -> Result<[u32; 3], String>
         (Topology::Strip, Some(16)) => Ok([0xffa8_0080, 0x0600_00ff, 0x00f8_0020]),
         (Topology::Strip, None) => Ok([0x0028_0080, 0x0600_0000, 0x00f8_0020]),
         (Topology::Strip, Some(b)) => Err(format!("refused: triangle strip with {b}-bit indices (16 only: the restart index of others was not captured)")),
-        (Topology::Lines, Some(16)) => Ok([0x0008_0080, 0x0600_0000, 0x0100_0020]),
-        (Topology::Lines, _) => Err("refused: lines without 16-bit indices (not captured)".into()),
+        // With 16-bit indices or none (capui2 `l_*`: 76, 126 and 314 corners).
+        (Topology::Lines, None | Some(16)) => Ok([0x0008_0080, 0x0600_0000, 0x0100_0020]),
+        (Topology::Lines, Some(b)) => Err(format!("refused: lines with {b}-bit indices (not captured)")),
     }
 }
 
@@ -84,6 +85,18 @@ pub struct State {
     pub outputs: u32,
     pub varyings: u32,
     pub item21: u32,
+}
+
+impl State {
+    /// What of the state says that lines are drawn: a bit of item 1 and one of item 21. With the same program all 226 states of triangle draws have both off,
+    /// all 5 of line draws both on, and nothing else differs (capui2 to capui6, `tex/flat`; lines by Bresenham's rule, as iOS's runtime has them).
+    pub const LINES: (u32, u32) = (1 << 28, 1 << 15);
+
+    /// The state for lines of a pipeline compiled for triangles; None: it is not such a one.
+    pub fn for_lines(self) -> Option<State> {
+        let (a, b) = State::LINES;
+        (self.ispa & a == 0 && self.item21 & b == 0).then_some(State { ispa: self.ispa | a, item21: self.item21 | b, ..self })
+    }
 }
 
 /// A compiled pipeline: what one scratch draw of it holds in GPU memory. Program code is not touched here: the words

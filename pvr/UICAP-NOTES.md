@@ -160,6 +160,8 @@ such levels in a row (36x128 with 6) and in RGBA16F. `uimips` has it.
 Comparisons and operations are Metal's (and Vulkan's) numbers: all 8 comparisons of each kind, all 8 operations in each place. A change of item 1 brings items 0 and 1, and 2 and 4 with the test on; a change of 2 or 4 alone brings 0, 2 and 4.
 
 **Lines (5):** without indices the draw is an indexed line list's (`00080080 06000000`) with a record of 0x10 bytes for 0x20 (`00800010 ... 01000020`); 76, 126 and 314 corners.
+Their state differs from a triangle draw's of the same program in two bits: bit 28 of item 1 and bit 15 of item 21 (`tex/flat`: all 226 states of triangle draws have both off, all 5 of line draws both
+on, nothing else differs). `multi::State::for_lines` sets them. Not captured: lines with varyings, with 32-bit indices, line strips, points.
 
 **Textures (9):** A2R10G10B10 in rows (554): code 0x0e, swizzle as BGRA8, word 4 0x100. RGBA16Unorm in rows (110): code 0x1d, swizzle as RGBA8, word 4 0. ASTC 4x4: code 0x62, sizes in texels, word 7 0x10000, blocks of 16 bytes twiddled
 in ceil(w/4) x ceil(h/4) rounded up to powers of two. Three sizes each.

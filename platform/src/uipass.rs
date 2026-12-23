@@ -564,7 +564,8 @@ pub fn tiles_of(r: Rect) -> u64 {
 }
 
 fn per_instance(topology: Topology, count: u32) -> u64 {
-    match topology { Topology::Strip => (count as u64).saturating_sub(2), _ => count as u64 / 3 }
+    // A line counts as a triangle: it has fewer corners.
+    match topology { Topology::Strip => (count as u64).saturating_sub(2), Topology::Triangles => count as u64 / 3, Topology::Lines => count as u64 / 2 }
 }
 
 impl Load {
@@ -746,7 +747,14 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         draws.push(multi::Draw { pipe: which[d.pipe], push: Some(push), buffers: fetched, topology: d.topology, index, count: d.count, instances: d.instances,
             first: if d.index.is_some() { 0 } else { d.first }, base_vertex: d.base_vertex, scissor: d.scissor, viewport: Viewport::flipped(d.viewport.0, d.viewport.1) });
     }
-    let pass = multi::Pass { pipes: unique.into_iter().cloned().collect(), draws, width: target.0, height: target.1, samples: 1, pass_words: vec![0; 5], prologue: None };
+    // Lines have a state of their own; the runtime's scratch draw, which our compiles come from, draws a triangle.
+    let mut all: Vec<multi::Pipeline> = unique.into_iter().cloned().collect();
+    for d in draws.iter_mut().filter(|d| d.topology == Topology::Lines) {
+        let p = &all[d.pipe];
+        let lines = multi::Pipeline { state: p.state.for_lines().ok_or("refused: ui-lines: the pipeline is not compiled for triangles")?, ..p.clone() };
+        d.pipe = all.iter().position(|q| *q == lines).unwrap_or_else(|| { all.push(lines); all.len() - 1 });
+    }
+    let pass = multi::Pass { pipes: all, draws, width: target.0, height: target.1, samples: 1, pass_words: vec![0; 5], prologue: None };
     let built = multi::build(&pass, &Place { stream: STREAM, consts: CONSTS_VA, pds_data: PDS_DATA.0 })?;
     if PDS_DATA.0 + built.pds_bytes > PDS_DATA.1 || CONSTS_VA + built.consts_bytes > CONSTS_END || built.stream_bytes > 0x2_0000 {
         return Err(format!("refused: ui-size: {:#x} bytes of PDS data, {:#x} of constants, {:#x} of stream", built.pds_bytes, built.consts_bytes, built.stream_bytes));
@@ -2194,6 +2202,37 @@ pub(crate) mod tests {
         assert_eq!((scissors(&v), over(&v, 130).map(|o| o.0), over(&v[..33], 130)), (34, Some("ui-scissors"), None));
         pipes.triangles = TRIANGLES_MOST;
         assert_eq!(of(&pipes, turns(131)), Err("ui-scissors".into()));
+    }
+
+    /// Lines draw with the state the vendor's have, beside triangles of the same pipeline, with indices and without; the stream's words are those of capui2 `l_76` and
+    /// `l_76_indexed`.
+    #[test]
+    fn lines_have_a_state_of_their_own() {
+        let Some((base, pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+        let mut d = ui.draws[0].clone();
+        (d.index, d.first, d.base_vertex, d.instances, d.topology, d.count) = (None, 0, 0, 1, Topology::Triangles, 6);
+        let line = Draw { topology: Topology::Lines, count: 4, ..d.clone() };
+        ui.buffers.push(Arc::new([0u16, 1, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect()));
+        let indexed = Draw { index: Some((Bind { buffer: ui.buffers.len() - 1, offset: 0 }, 16)), ..line.clone() };
+        ui.draws = vec![d, line.clone(), indexed.clone()];
+        assert_eq!(triangles(&ui.draws), 2 + 2 + 2);
+        let job = build(&base, &pipes, &ui, None).unwrap();
+        let state = |k: usize| job.pass.pipes[job.pass.draws[k].pipe].state;
+        let (t, l) = (state(0), state(1));
+        assert_eq!((t.ispa >> 28 & 1, t.item21 >> 15 & 1, l), (0, 0, multi::State { ispa: t.ispa | 1 << 28, item21: t.item21 | 1 << 15, ..t }));
+        assert_eq!((state(2), l.for_lines()), (l, None));
+        let w = rd(&job.snap, STREAM, 0x400).unwrap();
+        // The draw's two words, the tail and record pointers, and the word behind them.
+        let draws: Vec<_> = w.windows(6).filter(|w| w[1] == 0x0600_0000).map(|w| (w[0], w[5])).collect();
+        assert_eq!(draws, [(0x0020_0080, 0x00fc_0020), (0x0008_0080, 0x0100_0020), (0x0008_0080, 0x0100_0020)]);
+        let back = multi::read(&|a, n| rd(&job.snap, a, n), STREAM).unwrap();
+        assert_eq!(back.pass.draws.iter().map(|d| (d.topology, d.count)).collect::<Vec<_>>(), [(Topology::Triangles, 6), (Topology::Lines, 4), (Topology::Lines, 4)]);
+        assert_eq!(back.pass.draws.iter().map(|d| back.pass.pipes[d.pipe].state).collect::<Vec<_>>(), [t, l, l]);
+        // Lines alone: the pipeline for triangles stays unused. And no indices of 32 bits.
+        ui.draws = vec![line];
+        assert!(build(&base, &pipes, &ui, None).is_ok());
+        ui.draws = vec![Draw { index: indexed.index.map(|(b, _)| (b, 32)), count: 2, ..indexed }];
+        assert!(build(&base, &pipes, &ui, None).is_err_and(|e| e.contains("lines with 32-bit indices")));
     }
 
     /// Over 1000 triangles a pass must also fit the parameter memory, by its own words.

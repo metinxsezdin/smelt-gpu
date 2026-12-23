@@ -286,18 +286,22 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
             RecCmd::DrawIndexedInstanced { primitive, count, index_type, buffer, offset, instances } => (primitive, count, Some((*buffer, *index_type, *offset)), 0, *instances),
         };
         let topology = match primitive {
+            1 => Topology::Lines,
             3 => Topology::Triangles,
             4 => Topology::Strip,
-            p => return no("ui-primitive", format!("primitive {p}")),
+            // Points and line strips: no capture of either. Each has a count of its own.
+            p => return no(&format!("ui-primitive:{p}"), format!("{count} vertices, {instances} times")),
         };
         if cull != 0 || front != 0 {
             return no("ui-cull", format!("cull mode {cull}, front facing {front}"));
         }
-        if *count < 3 || instances == 0 || scissor.w == 0 || scissor.h == 0 {
+        // A vertex over is left out, as Metal does.
+        let count = if topology == Topology::Lines { count & !1 } else { *count };
+        if count < if topology == Topology::Lines { 2 } else { 3 } || instances == 0 || scissor.w == 0 || scissor.h == 0 {
             continue; // draws nothing
         }
         let viewport = match &viewport { Ok(v) => *v, Err(v) => return no("ui-viewport", v.clone()) };
-        let (Ok(count), Ok(first), Ok(instances)) = (u32::try_from(*count), u32::try_from(first), u32::try_from(instances)) else {
+        let (Ok(count), Ok(first), Ok(instances)) = (u32::try_from(count), u32::try_from(first), u32::try_from(instances)) else {
             return no("ui-size", format!("{count} vertices from {first}, {instances} times"));
         };
         let Some(pi) = pipe else { return no("ui-pipeline", "a draw without one") };
@@ -379,7 +383,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
             out.levels[i] = t.mipmap_level_count as u32;
         }
         if let Some((id, ty, offset)) = index {
-            let bits = match ty { 0 => 16, 1 => 32, t => return no("ui-index", format!("index type {t}")) };
+            let bits = match ty { 0 => 16, 1 if topology != Topology::Lines => 32, t => return no("ui-index", format!("index type {t}, primitive {primitive}")) };
             d.index = Some((bind(id, offset)?, bits));
         }
         #[cfg(feature = "planes")]
@@ -2994,7 +2998,10 @@ pub(crate) mod tests {
             ("ui-pipeline", class(&|r| r.cmds.insert(2, RecCmd::Pipeline(None)))),
             ("ui-cull", class(&|r| r.cmds.insert(2, RecCmd::CullMode(2)))),
             ("ui-viewport", class(&|r| r.cmds.insert(3, RecCmd::Viewport([1.0, 0.0, 64.0, 48.0, 0.0, 1.0].map(f64::to_bits))))),
-            ("ui-primitive", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 1, start: 0, count: 3 }))),
+            ("ui-primitive:0", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 0, start: 0, count: 3 }))),
+            ("ui-primitive:2", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 2, start: 0, count: 3 }))),
+            ("", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 1, start: 0, count: 3 }))),
+            ("ui-index", class(&|r| r.cmds.push(RecCmd::DrawIndexed { primitive: 1, count: 2, index_type: 1, buffer: 21, offset: 0 }))),
             ("ui-buffer", class(&|r| r.cmds.push(RecCmd::DrawIndexed { primitive: 3, count: 3, index_type: 0, buffer: 77, offset: 0 }))),
             ("ui-empty", class(&|r| r.cmds.truncate(3))),
             ("ui-size", class(&|r| { r.buffers.insert(20, RecBuffer::new(uipass::DATA_MOST, || None)); })),
