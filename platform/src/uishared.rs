@@ -609,6 +609,8 @@ pub(crate) fn marks(p: &Picture) -> Vec<u64> {
 /// and one that loads must have changed something at the same places. If not, the turn ends `Untouched` and Vulkan draws. Marks that are left end our submits; an
 /// unchanged target ([`UNCHANGED`]) may be right.
 ///
+/// A pass with a vertex program of ours is refused, whatever it proved and dry or not: this is the one place that gives a job iOS's image, so the rule is kept here.
+///
 /// `dry`, in Vulkan's stead alone: the same job goes into memory of ours first, then into iOS's image, where the CPU compares the two. Vulkan
 /// draws the pass whatever comes out.
 #[allow(clippy::too_many_arguments)]
@@ -620,6 +622,9 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
     let row = 4 * ui.width as usize;
     let made = pictures(rec, plan).and_then(|pics| {
         let target = pics.target.clone()?;
+        if ui.pipes.iter().any(|p| p.vert.is_some()) {
+            return no("shared-vert", "a vertex program of ours never draws into iOS's image");
+        }
         if !equal {
             return no("shared-unproved", "no pass of this shape came out equal yet");
         }
@@ -1329,6 +1334,28 @@ pub(crate) mod tests {
         assert_eq!(end, End::NotDrawn(No("shared-job".into(), "late".into())));
         let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
         assert_eq!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(())), End::Drawn);
+    }
+
+    /// A pass with a vertex program of ours never gets iOS's image, though its shape is proved: not in Vulkan's stead, not dry, not over Vulkan's picture. Nothing is mapped and nothing is
+    /// kicked, and the turn goes back as it came. Beside Vulkan's picture it draws.
+    #[test]
+    fn our_vertex_program_never_gets_the_guests_image() {
+        let Some(mut c) = case(100, 36, 128) else { return };
+        if !crate::uivert::tests::put_ours(&mut c.pipes, &mut c.pipe, &c.rec.pipelines[&9]) { return println!("SKIP: no library folder") }
+        for load in [false, true] {
+            if load { c.load() }
+            let (rec, plan, ui) = c.made();
+            assert!(ui.pipes.iter().all(|p| p.vert.is_some()));
+            let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+            for (drew, dry) in [(false, false), (false, true), (true, false), (true, true)] {
+                let t = Fake { drew, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+                let end = into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, dry, &mut |_| panic!("submitted"));
+                assert!(matches!(&end, End::NotDrawn(n) if n.0 == "shared-vert"), "drew {drew}, dry {dry}: {end:?}");
+                assert_eq!(*t.ends.borrow(), [TurnEnd::Untouched]);
+            }
+            let log = seen.lock().unwrap();
+            assert!(log.kicks.is_empty() && log.imported.is_empty(), "{:?}", log.order);
+        }
     }
 
     /// Dry: the job goes into memory of ours, then into iOS's image; the CPU compares the two there, and Vulkan draws the pass all the same.

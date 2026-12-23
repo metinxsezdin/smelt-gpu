@@ -5,6 +5,7 @@
 //! Fetch word (VERTEX-NOTES 10.3): bits 20-26 stride as a 32-bit word index, 7-10 base and 0-3 control as 64-bit register
 //! indices, 4-6 = 1, bit 15 instance rate. Every index counts the 4 words the hardware preloads (vertex id, instance id, ..)
 //! in front of the data: data word = index - 4.
+//! A record that steps every 2 to 255 instances (capvin): three words divide the instance number by a data word, and the fetches behind them have bit 16 in place of bit 15.
 //! Data: one stride word per binding; per binding {address, size to the end of the buffer, 0}; per fetch {address + attribute
 //! offset} only when that offset is not 0; per fetch {last << 31 | first register << 13 | words, pair register << 1 | 1}. The
 //! control's second word names the binding's {address, size} pair.
@@ -37,7 +38,13 @@ pub struct Fetch {
     pub words: u32,
     pub reg: u32,
     pub instance: bool,
+    /// Data word with the number of instances that share a record; None: one instance, or no instance rate.
+    pub step: Option<usize>,
 }
+
+/// The words that divide the instance number by a data word, the middle one with that word's index from bit 5 up. Two indices were captured (with 10 and 4 steps), no other is taken.
+const DIVIDE: (u32, u32, u32) = (0xc160_8042, 0xd3b0_8002, 0xc061_0042);
+const DIVISORS: [u32; 2] = [5, 18];
 
 /// One binding's words in the data block: the stride, and the {address, address high, size, 0} pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +88,21 @@ fn q(d: &[u32], i: usize) -> Result<u64, String> {
 pub fn layout(code: &[u32], data: &[u32]) -> Result<Layout, String> {
     let reg = |x: u32| (2 * x as usize).checked_sub(PRELOAD).ok_or_else(|| format!("refused: vertex fetch register q{x} is a preloaded one"));
     let mut l = Layout::default();
+    let (mut step, mut skip) = (None, 0);
     for (n, &x) in code.iter().enumerate() {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        if x == DIVIDE.0 {
+            let i = DIVISORS.into_iter().find(|i| code.get(n + 1) == Some(&(DIVIDE.1 | i << 5)) && code.get(n + 2) == Some(&DIVIDE.2));
+            let i = i.filter(|_| step.is_none()).ok_or_else(|| format!("refused: vertex PDS word {n} {x:08x} begins no captured division"))? as usize - PRELOAD;
+            if !(2..=255).contains(&at(data, i)?) {
+                return Err(format!("refused: a vertex buffer that steps every {} instances (captures: 2 to 255)", at(data, i)?));
+            }
+            (step, skip) = (Some(i), 2);
+            continue;
+        }
         if x >> 28 == 0xf {
             if x >> 26 & 1 == 1 {
                 break;
@@ -89,7 +110,8 @@ pub fn layout(code: &[u32], data: &[u32]) -> Result<Layout, String> {
             continue;
         }
         // Bits 4-6 are 1 and the bits of no field are 0 in every capture.
-        if x >> 27 != 0 || x >> 4 & 7 != 1 || x & 0x000f_7800 != 0 {
+        let divided = x >> 16 & 1 == 1;
+        if x >> 27 != 0 || x >> 4 & 7 != 1 || x & 0x000e_7800 != 0 || divided != step.is_some() || divided && x >> 15 & 1 == 1 {
             return Err(format!("refused: vertex PDS word {n} {x:08x} is not a decoded fetch"));
         }
         let stride = (x >> 20 & 0x7f) as usize;
@@ -109,7 +131,7 @@ pub fn layout(code: &[u32], data: &[u32]) -> Result<Layout, String> {
             l.bindings.len() - 1
         });
         let offset = q(data, addr)?.checked_sub(q(data, pair)?).filter(|&o| o < 0x1_0000).ok_or("refused: vertex fetch address below its buffer")?;
-        l.fetches.push(Fetch { binding, addr, offset: offset as u32, words: c & 0xfff, reg: c >> 13 & 0xfff, instance: x >> 15 & 1 == 1 });
+        l.fetches.push(Fetch { binding, addr, offset: offset as u32, words: c & 0xfff, reg: c >> 13 & 0xfff, instance: divided || x >> 15 & 1 == 1, step });
     }
     // The vendor gives the bindings their stride words in binding order.
     let mut order: Vec<usize> = (0..l.bindings.len()).collect();
@@ -118,8 +140,8 @@ pub fn layout(code: &[u32], data: &[u32]) -> Result<Layout, String> {
     for f in &mut l.fetches {
         f.binding = order.iter().position(|&i| i == f.binding).unwrap();
     }
-    if l.bindings.len() > 2 {
-        return Err(format!("refused: {} vertex bindings (captures have 1 and 2)", l.bindings.len()));
+    if l.bindings.len() > 3 {
+        return Err(format!("refused: {} vertex bindings (captures have 1 to 3)", l.bindings.len()));
     }
     Ok(l)
 }
@@ -173,7 +195,7 @@ mod tests {
         let mut d = vec![0x30, 0, 0x1000, 0x80, 0x500, 0, 4, 7, 0x1020, 0x80, 0x8000_8002, 7, 0x1234, 0x12];
         let l = layout(&code, &d).unwrap();
         assert_eq!(l.bindings, [Slot { stride: 0, pair: 2 }]);
-        assert_eq!(l.fetches[1], Fetch { binding: 0, addr: 8, offset: 0x20, words: 2, reg: 4, instance: false });
+        assert_eq!(l.fetches[1], Fetch { binding: 0, addr: 8, offset: 0x20, words: 2, reg: 4, instance: false, step: None });
         let b = Buffer { stride: 0x40, va: 0x81_0000_2300, size: 0x700 };
         bind(&l, &mut d, &[b]).unwrap();
         assert_eq!(d, [0x40, 0, 0x2300, 0x81, 0x700, 0, 4, 7, 0x2320, 0x81, 0x8000_8002, 7, 0x1234, 0x12]);
@@ -184,5 +206,22 @@ mod tests {
         assert!(bind(&l, &mut d, &[]).is_err());
         assert!(layout(&[0x1040_0195], &d).is_err());
         assert_eq!(layout(&[0xf000_2301, 0xfc00_281a], &d), Ok(Layout::default()));
+    }
+
+    /// capvin `ft_8`: a mask per vertex, two words per instance, and ten words of a record every 8 instances; addresses made up.
+    #[test]
+    fn a_record_every_few_instances() {
+        let code = [0x0040_0195, 0x0050_8318, 0xc160_8042, 0xd3b0_8242, 0xc061_0042, 0x0131_051c, 0x0131_069e, 0xfc01_007a];
+        let d = vec![16, 8, 0x4000, 0x80, 0x30, 0, 4, 7, 0x8000, 0x80, 0xf000, 0, 0x8002, 0xd, 8, 40, 0x9000, 0x80, 0xe000, 0, 0xc008, 0x15, 0x9020, 0x80, 0x8001_c002, 0x15, 0x1234, 2];
+        let l = layout(&code, &d).unwrap();
+        assert_eq!(l.bindings, [Slot { stride: 0, pair: 2 }, Slot { stride: 1, pair: 8 }, Slot { stride: 15, pair: 16 }]);
+        let f = |binding, addr, offset, words, reg, instance, step| Fetch { binding, addr, offset, words, reg, instance, step };
+        assert_eq!(l.fetches, [f(0, 2, 0, 4, 0, false, None), f(1, 8, 0, 2, 4, true, None), f(2, 16, 0, 8, 6, true, Some(14)), f(2, 22, 0x20, 2, 14, true, Some(14))]);
+        let mut e = d.clone();
+        bind(&l, &mut e, &read(&l, &d).unwrap()).unwrap();
+        assert_eq!(e, d);
+        // Another step, no step, a division of another word, half a division, and a fetch without the division it names.
+        for (i, x, ok) in [(14, 2, true), (14, 255, true), (14, 1, false), (14, 256, false)] { let mut e = d.clone(); e[i] = x; assert_eq!(layout(&code, &e).is_ok(), ok, "{x}"); }
+        for (i, x) in [(3, 0xd3b0_8262), (4, 0), (2, 0x0131_051c), (5, 0x0131_851c)] { let mut c = code; c[i] = x; assert!(layout(&c, &d).unwrap_err().starts_with("refused"), "{x:08x}"); }
     }
 }
