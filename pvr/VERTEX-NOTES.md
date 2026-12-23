@@ -572,6 +572,16 @@ per-draw program computes them and the vertex program loads the constants itself
   captures the registers are filled by two or three DMAs; one DMA over the same registers uses decoded fields only, but that pairing with S8 is ours.
 - **Which varyings** a pipeline has is read off the vendor's compile: one set alone may fetch the same words to the same registers, count the same outputs and components.
 
+- **Which slot has what**, read by hand from the live programs of all five forms with varyings (attribute register of the group before each output): the first coordinate (R4, R5) in slots 4-5, the
+  second (R6, R7) in 6-7, the colour behind them, the point size last: ours are the same.
+
+### Result, offline (tests in `uivert.rs`)
+101 jobs from the dumps (each pass with the vendor's fragment programs, and with ours at level 4): built with the vendor's vertex programs and with ours, they differ in our words alone, and
+`uipass::check` passes them. Ours: 487 of 504 draws (467 of 469 of `fixed_vert_lph_spc`). The vendor's stay for `sdf_filter` (a moved coordinate beside the matrix), `std_vert0` and `path_blit`
+(not compiled), and 2 draws where the driver keeps only the colour's alpha (3 components: no set of whole varyings fits). Every bit of our programs, code, start, header, output count and
+constants, and of the draw's stream, state and PDS blocks, flipped: refused, for each form. With `SMELT_UI_OWN=4` 8 more draws have no room (`vert-room`): 44 of 64 words are used, our 20 start at 40.
+The constants end 4 words before the push block's end: at the very end `multi::read` takes them for a literal block and the job does not read back.
+
 ### Where colour and coordinate lie together (open label, no fault found)
 In `w_p_a_c` and in the live programs with 11 outputs the coordinate is in slots 4-5 and the colour in 6-9 (live: the colour's alpha goes to slot 9, decoded from the output group
 behind its conversion). Both have the iterator block `030c0202 / 03040a0a`. With one offset per slot, 2 + 2 (slot - 4), as every other capture has it, that block is {u, v, red, green}
