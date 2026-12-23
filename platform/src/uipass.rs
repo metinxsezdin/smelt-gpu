@@ -547,7 +547,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         textures.push(va);
     }
 
-    let masks = crate::uivert::page(ui).map(|b| mem.put(&b)).transpose()?;
+    let page = crate::uivert::page(ui)?.map(|p| Ok::<_, String>((mem.put(&p.bytes)?, p.at))).transpose()?;
 
     // Sampler elements: the pass's own from 1 on; a shader's own where the compile has it.
     let mut elements: [BTreeMap<u32, [u32; 4]>; 3] = Default::default();
@@ -643,7 +643,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             }
             Ok(vfetch::Buffer { stride, va: v.address, size: size as u32 })
         }).collect::<Result<Vec<_>, String>>()?;
-        let fetched = crate::uivert::buffers(p, d, ui, &buffers, masks, last).map_err(no)?.unwrap_or(fetched);
+        let fetched = crate::uivert::buffers(p, d, ui, &buffers, page.as_ref().map(|(va, at)| (*va, at[k])), last).map_err(no)?.unwrap_or(fetched);
         let index = d.index.map(|(b, bits)| buffer(b).map(|v| Index { va: v.address, bits })).transpose()?;
         let mut push = block.words;
         push.resize(pushbind::WINDOW as usize / 4, 0);

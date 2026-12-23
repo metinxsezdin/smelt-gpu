@@ -1,11 +1,12 @@
 //! Our compiler's vertex program in place of the vendor's, in iOS's own UI passes (`SMELT_UI_VERT`; shadow mode only, because `uilive` is).
 //! The fragment side stays what it is, the vendor's or ours (`uiown`), so the picture against Vulkan's judges our program.
 //!
-//! - `SMELT_UI_VERT=1` to `6`: on. Anything else: this file does nothing.
+//! - `SMELT_UI_VERT=1` to `7`: on. Anything else: this file does nothing.
 //!   `1`: position times the matrix, and a colour moved (the program HM1 ran on the GPU as ours). `2`: also one scaled coordinate alone.
 //!   `3`: every form a capture holds whole (`vertex::VertexProgram::doutu_hi`): the matrix alone, two coordinates, coordinates and colour, and
 //!   coordinates the fragment reads with perspective. `4`: also what our compiler makes group by group (`vgen::select`): path blit, path rect, sdf filter. `5`: also path cubic,
 //!   without the instance number (`passes::path_steps`). `6`: also a colour of which the fragments read the alpha alone, and `displayPresentVertex`, whose two loads by the vertex number are a fetch of two buffers.
+//!   `7`: also `plane__vertex` and its kin, and `mask__vertex`: a table by the vertex number, and an instance's integers as floats (`passes::attributes`), both made by the CPU for the draw.
 //!   Every multiply and add is rounded by itself where the shader states them so (`vgen::apart_of`), as iOS's shaders do through Vulkan: the same bits.
 //! - `SMELT_UI_AIR=dir`: iOS's metallibs, as for `uiown`.
 //!
@@ -63,6 +64,8 @@ const POINT_SIZE: u32 = 1 << 18;
 const TWO_FETCHES: [u32; 4] = [0x0040_0195, 0x0050_8318, 0xfc00_a04a, 0];
 /// Two fetches of a buffer each, both by vertices (cap3 `v12_bind2`, cap4 `o14_v4b2`, `o15`, `o16_v3b2`); the data are those of [`TWO_FETCHES`].
 const VERTEX_FETCHES: [u32; 4] = [0x0040_0195, 0x0050_0318, 0xfc00_a04a, 0];
+/// One fetch by vertices (every capture with one buffer and one attribute).
+const ONE_FETCH: [u32; 4] = [0x0040_0195, 0xfc00_2832, 0, 0];
 /// The same with three: the second by instances, then the instance number divided by a data word, and two fetches of the record it gives (capvin `ft_2` to `ft_16`, `pc_two_*`: 40-byte records,
 /// ten words).
 const STEPPED_FETCHES: [u32; 8] = [0x0040_0195, 0x0050_8318, 0xc160_8042, 0xd3b0_8242, 0xc061_0042, 0x0131_051c, 0x0131_069e, 0xfc01_007a];
@@ -119,6 +122,8 @@ enum Fetch {
     Instances(Instances),
     /// Two buffers by vertices, the first's words from register 0 on, the second's behind them.
     Vertices([Run; 2]),
+    /// Four words of the program's own table per vertex to registers 0 to 3; behind them, if there are fields, an instance's integers as floats.
+    Table { table: Arc<Vec<[f32; 4]>>, record: Vec<passes::Field> },
 }
 
 /// `words` from byte `offset` of each vertex's record in a buffer.
@@ -143,14 +148,16 @@ impl Fetch {
     fn own(&self, hi: u32) -> Option<Own> {
         match self {
             Fetch::Vendors(_) => None,
-            Fetch::Instances(i) => { let (code, length) = i.code(); Some(Own { code, length, data: i.data(hi) }) }
+            Fetch::Instances(i) => i.own(hi),
+            Fetch::Table { record, .. } if record.is_empty() => Some(Own { code: ONE_FETCH.to_vec(), length: 0x1000_0000, data: vec![MASK_STRIDE, 0, 0, 0, 0, 0, 1 << 31 | 4, 7, 0, hi] }),
+            Fetch::Table { record, .. } => Instances { slot: 0, stride: 4 * record.len() as u32, offset: 0, words: record.len() as u32, stepped: false }.own(hi),
             Fetch::Vertices([a, b]) => Some(Own { code: VERTEX_FETCHES.to_vec(), length: 0x1000_0000, data: vec![a.stride, b.stride, 0, 0, 0, 0, a.words, 7, 0, 0, 0, 0, 1 << 31 | a.words << 13 | b.words, 0xd, 0, hi] }),
         }
     }
 
     /// Metal vertex buffers it reads.
     fn slots(&self) -> Vec<u32> {
-        match self { Fetch::Vendors(_) => vec![], Fetch::Instances(i) => vec![i.slot], Fetch::Vertices(r) => r.iter().map(|r| r.slot).collect() }
+        match self { Fetch::Vendors(_) => vec![], Fetch::Instances(i) => vec![i.slot], Fetch::Vertices(r) => r.iter().map(|r| r.slot).collect(), Fetch::Table { record, .. } => record.first().map(|f| f.binding).into_iter().collect() }
     }
 }
 
@@ -235,6 +242,11 @@ impl Instances {
         if self.stepped { (STEPPED_FETCHES.to_vec(), 0x2000_0000) } else { (TWO_FETCHES.to_vec(), 0x1000_0000) }
     }
 
+    fn own(&self, hi: u32) -> Option<Own> {
+        let (code, length) = self.code();
+        Some(Own { code, length, data: self.data(hi) })
+    }
+
     /// Records that `instances` read.
     fn records(&self, instances: u32) -> u64 {
         if self.stepped { instances.div_ceil(passes::STEP) as u64 } else { instances as u64 }
@@ -269,21 +281,66 @@ fn parameters(ui: &Ui) -> u32 {
     n.min(INSTANCES_MOST).next_multiple_of(1024)
 }
 
-/// The page of masks, and the instances' parameters behind them, if a pipeline of the pass needs it.
-pub fn page(ui: &Ui) -> Option<Vec<u8>> {
-    ui.pipes.iter().any(|p| instances(p).is_some()).then(|| {
-        let mut b = masks();
-        b.extend((0..parameters(ui)).flat_map(passes::path_params).flat_map(f32::to_le_bytes));
-        b
-    })
+/// What the CPU makes for a pass's vertex programs, and where in it each draw finds its own: what comes by vertices, and what comes by instances behind it.
+pub struct Page {
+    pub bytes: Vec<u8>,
+    pub at: Vec<(u64, u64)>,
 }
 
-/// The buffers of draw `d` where the fetch is our own; None: those the pipeline describes. `at`: each buffer's address, `masks`: the page's, `last`: the highest vertex.
-pub fn buffers(p: &Pipe, d: &Draw, ui: &Ui, at: &[u64], masks: Option<u64>, last: u64) -> Result<Option<Vec<smelt_cmd::vfetch::Buffer>>, String> {
+/// The page of masks, and the instances' parameters behind them, if a pipeline of the pass needs it; then the tables, one for each pipeline that has one, and the draws' records.
+pub fn page(ui: &Ui) -> Result<Option<Page>, String> {
+    let mut bytes = Vec::new();
+    if ui.pipes.iter().any(|p| instances(p).is_some()) {
+        bytes = masks();
+        bytes.extend((0..parameters(ui)).flat_map(passes::path_params).flat_map(f32::to_le_bytes));
+    }
+    let mut tables = std::collections::BTreeMap::new();
+    let mut at = Vec::with_capacity(ui.draws.len());
+    for (k, d) in ui.draws.iter().enumerate() {
+        let Some(Fetch::Table { table, record }) = ui.pipes[d.pipe].vert.as_ref().map(|v| &v.fetch) else { at.push((0, MASK_BYTES)); continue };
+        let t = *tables.entry(d.pipe).or_insert_with(|| { let t = bytes.len() as u64; bytes.extend(table.iter().flatten().flat_map(|x| x.to_le_bytes())); t });
+        let r = bytes.len() as u64;
+        bytes.extend(records(record, d, ui).map_err(|e| format!("{e} (draw {k})"))?.iter().flat_map(|x| x.to_le_bytes()));
+        bytes.resize(bytes.len().next_multiple_of(16), 0);
+        at.push((t, r));
+    }
+    Ok((!bytes.is_empty()).then_some(Page { bytes, at }))
+}
+
+/// The integers of draw `d`'s instances as floats, one behind the other. One of 32 bits must be a float exactly: how the GPU rounds it was not measured.
+fn records(record: &[passes::Field], d: &Draw, ui: &Ui) -> Result<Vec<f32>, String> {
+    let Some(first) = record.first() else { return Ok(vec![]) };
+    if d.instances > INSTANCES_MOST { return Err(format!("refused: vert-instances: {} instances (at most {INSTANCES_MOST})", d.instances)) }
+    let b = d.buffers.get(&(Stage::Vertex, first.binding)).ok_or_else(|| format!("refused: vert-instances: vertex buffer {} is not bound", first.binding))?;
+    let from = ui.buffers.get(b.buffer).and_then(|x| x.get(b.offset as usize..)).ok_or("refused: vert-instances: no such buffer")?;
+    let mut v = Vec::with_capacity(record.len() * d.instances as usize);
+    for i in 0..d.instances as usize {
+        for f in record {
+            let at = i * f.stride as usize + f.offset as usize;
+            let w = from.get(at..at + if f.short { 2 } else { 4 }).ok_or_else(|| format!("refused: vert-instances: instance {i} lies past vertex buffer {}", f.binding))?;
+            let x = if f.short { i16::from_le_bytes([w[0], w[1]]) as i32 } else { i32::from_le_bytes(w.try_into().unwrap()) };
+            if x.unsigned_abs() > 1 << 24 { return Err(format!("refused: vert-domain: {x} is more than a float holds")) }
+            v.push(x as f32);
+        }
+    }
+    Ok(v)
+}
+
+/// The buffers of draw `d` where the fetch is our own; None: those the pipeline describes. `at`: each buffer's address, `page`: the page's address and the draw's places in it ([`Page`]), `last`: the highest vertex.
+pub fn buffers(p: &Pipe, d: &Draw, ui: &Ui, at: &[u64], page: Option<(u64, (u64, u64))>, last: u64) -> Result<Option<Vec<smelt_cmd::vfetch::Buffer>>, String> {
     if let Some(Fetch::Vertices(r)) = p.vert.as_ref().map(|v| &v.fetch) {
         return r.iter().map(|r| { let (b, from, size) = r.buffer(d, ui, last)?; Ok(smelt_cmd::vfetch::Buffer { stride: r.stride, va: at[b] + from, size: size as u32 }) }).collect::<Result<Vec<_>, String>>().map(Some);
     }
+    if let Some(Fetch::Table { record, .. }) = p.vert.as_ref().map(|v| &v.fetch) {
+        if last >= passes::TABLE as u64 { return Err(format!("refused: vert-table: vertex {last}, a table for {}", passes::TABLE)) }
+        let (va, (table, own)) = page.ok_or("refused: vert-table: no table")?;
+        let mut v = vec![smelt_cmd::vfetch::Buffer { stride: MASK_STRIDE, va: va + table, size: MASK_STRIDE * passes::TABLE }];
+        let stride = 4 * record.len() as u32;
+        if stride > 0 { v.push(smelt_cmd::vfetch::Buffer { stride, va: va + own, size: stride * d.instances }) }
+        return Ok(Some(v));
+    }
     let Some(Fetch::Instances(i)) = p.vert.as_ref().map(|v| &v.fetch) else { return Ok(None) };
+    let masks = page.map(|p| p.0);
     if last >= MASKS { return Err(format!("refused: vert-instances: vertex {last}, masks for {MASKS}")) }
     let (b, from, size) = i.buffer(d, ui)?;
     let mask = masks.ok_or("refused: vert-instances: no masks")?;
@@ -351,7 +408,7 @@ pub fn from_env() -> Option<Vert> {
 pub(crate) fn read(level: Option<&str>, air: Option<&str>) -> Result<Option<Vert>, String> {
     let level = match level {
         None | Some("" | "0") => return Ok(None),
-        Some(x) => x.parse().ok().filter(|l| (1..=6).contains(l)).ok_or_else(|| format!("SMELT_UI_VERT={x} is not known (1 to 6)"))?,
+        Some(x) => x.parse().ok().filter(|l| (1..=7).contains(l)).ok_or_else(|| format!("SMELT_UI_VERT={x} is not known (1 to 7)"))?,
     };
     Ok(crate::uiown::read(Some("1"), air)?.map(|libraries| Vert { level, libraries }))
 }
@@ -421,12 +478,17 @@ impl Vert {
                     other => {
                         if let Err(e) = other { why = plain(e) }
                         if !general { continue }
-                        let (h, least) = passes::path_steps(&g);
+                        let passes::Attributes { f: h, least, table, record } = passes::attributes(&g).map_err(plain)?;
                         match vgen::select(&h, &l) {
                             Ok(q) => {
                                 q.check().map_err(|e| format!("vert-compile: {e}"))?;
                                 let two = match Run::two(&q.fetch) { Some(Err(e)) => { why = e; continue } Some(Ok(r)) => Some(Fetch::Vertices(r)), None => None };
-                                let Some(fetch) = two.or_else(|| vendors(&q.fetch)).or_else(|| Instances::of(&q.fetch).map(Fetch::Instances)) else { why = "vert-fetch: attributes of another kind".into(); continue };
+                                let made = match table {
+                                    Some(t) if whole_table(&q.fetch, record.len()) => Some(Fetch::Table { table: Arc::new(t), record }),
+                                    None if record.is_empty() => None,
+                                    _ => { why = "vert-fetch: a table or a record beside other attributes".into(); continue }
+                                };
+                                let Some(fetch) = made.or(two).or_else(|| vendors(&q.fetch)).or_else(|| Instances::of(&q.fetch).map(Fetch::Instances)) else { why = "vert-fetch: attributes of another kind".into(); continue };
                                 if let Fetch::Instances(i) = &fetch { if let Err(e) = i.captured() { why = e; continue } }
                                 // The shared program brings at least one word, as in every capture with a DMA; a program without constants does not read it.
                                 let mut block = q.block;
@@ -468,6 +530,17 @@ impl Vert {
     }
 }
 
+/// Whether a program fetches four words of a table to registers 0 to 3 and `n` floats of a record behind them, and nothing else: with a record that is learn9's `v9_in_c_*` and capvin's fetches.
+fn whole_table(fetch: &[AttrFetch], n: usize) -> bool {
+    let mut reg = 0;
+    for (i, a) in fetch.iter().enumerate() {
+        let (location, words) = if i == 0 { (passes::TABLE_LOCATION, 4) } else { (passes::RECORD_LOCATION + i as u32 - 1, (n + 4).saturating_sub(4 * i).min(4) as u16) };
+        if (a.location, a.ao, a.words as u16) != (location, reg, words) { return false }
+        reg += words;
+    }
+    reg as usize == 4 + n && n <= 8
+}
+
 /// The components of the varyings a pipeline iterates, by how: with perspective, flat, without (state item 18: ten bits each, VERTEX-NOTES 7.3).
 fn components(varyings: u32) -> [u32; 3] {
     [varyings & 0x3ff, varyings >> 10 & 0x3f, varyings >> 16 & 0x3ff]
@@ -498,7 +571,7 @@ fn start(p: &multi::Pipeline) -> Result<[u32; 2], String> {
 /// The least `SMELT_UI_VERT` that takes the program.
 fn level(q: &Candidate, varyings: u32) -> u32 {
     if q.alpha.is_some() { return 6 }
-    if !q.captured { return match q.fetch { Fetch::Vertices(_) => 6, Fetch::Instances(Instances { stepped: true, .. }) => 5, _ => 4 } }
+    if !q.captured { return match q.fetch { Fetch::Table { .. } => 7, Fetch::Vertices(_) => 6, Fetch::Instances(Instances { stepped: true, .. }) => 5, _ => 4 } }
     match (&q.varyings[..], components(varyings)[0]) {
         ([4], 0) => 1,
         ([2], 0) => 2,
@@ -667,7 +740,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         let vertex_code = PDS + (p.vertex[2] & 0xff_ffff) as u64 * 16;
         match (&o.fetch, &o.code) {
             (Fetch::Vendors(f), None) => if !fetches(&p.fetch, f) || p.vertex[3] >> 22 != o.registers.div_ceil(2) { return no("the fetch is not the one it was compiled for") },
-            (fetch @ (Fetch::Instances(_) | Fetch::Vertices(_)), Some(c)) => {
+            (fetch @ (Fetch::Instances(_) | Fetch::Vertices(_) | Fetch::Table { .. }), Some(c)) => {
                 let own = fetch.own(o.hi).unwrap();
                 if vertex_code != c.0 || words(c).is_none_or(|w| w != own.code) || p.vertex[2] >> 28 != own.length >> 28 || p.vertex[3] != size(o.registers, p.vertex_data.len()) { return no("its fetch code is not as placed") }
                 // The data but for the buffers and the start, which are looked at apart.
@@ -681,6 +754,25 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
                 let push = back.draws[k].push.as_deref().unwrap_or_default();
                 let described = |slot: u32| ui.pipes[u.pipe].push.fields.iter().find(|f| f.stage == Stage::Vertex && matches!(f.kind, Kind::Buffer { slot: s, .. } if s == slot)).map(|f| f.offset as usize / 4)
                     .filter(|f| f + 1 < push.len()).map(|f| (push[f] as u64 | (push[f + 1] as u64) << 32).wrapping_add(1 << 31));
+                if let Fetch::Table { table, record } = fetch {
+                    let b = &back.draws[k].buffers;
+                    let own = match records(record, u, ui) { Ok(r) => r, Err(e) => return no(&e) };
+                    if b.len() != 1 + !record.is_empty() as usize { return no("it fetches another number of buffers") }
+                    let holds = |b: &smelt_cmd::vfetch::Buffer, stride: u32, want: Vec<u32>| (b.stride, b.size as usize) == (stride, 4 * want.len()) && rd(b.va, want.len()) == Some(want);
+                    if !holds(&b[0], MASK_STRIDE, table.iter().flatten().map(|x| x.to_bits()).collect()) { return no("its table is not in memory") }
+                    if let Some(b) = b.get(1) {
+                        if !holds(b, 4 * record.len() as u32, own.iter().map(|x| x.to_bits()).collect()) { return no("its instances' records are not in memory") }
+                        // The vendor's program would find the integers at the address in the push block: they are the ones the records were made of.
+                        let Some(a) = described(record[0].binding) else { return no("its instance buffer is not described") };
+                        for (i, r) in own.chunks(record.len()).enumerate() {
+                            for (f, x) in record.iter().zip(r) {
+                                let at = a + i as u64 * f.stride as u64 + f.offset as u64;
+                                let Some(w) = rd(at & !3, 1).map(|w| w[0]) else { return no("its instance buffer is not in memory") };
+                                if *x != if f.short { (w >> (8 * (at & 3))) as u16 as i16 as f32 } else { w as i32 as f32 } { return no("a record is not what its buffer holds") }
+                            }
+                        }
+                    }
+                }
                 if let Fetch::Vertices(r) = fetch {
                     let b = &back.draws[k].buffers;
                     if b.len() != 2 { return no("it fetches another number of buffers") }
@@ -878,7 +970,7 @@ pub(crate) mod tests {
         let (mut passes_ours, mut n, mut skipped) = (0, 0, 0);
         for name in passes() {
             for own in [None, Some("4")] {
-                let Some(t) = two(&name, own, "6") else { skipped += 1; continue };
+                let Some(t) = two(&name, own, "7") else { skipped += 1; continue };
                 t.run(&t.ours, &t.ui).unwrap_or_else(|e| panic!("{name}: {e}"));
                 t.same_but_for_ours(&name);
                 n += 1;
@@ -903,7 +995,7 @@ pub(crate) mod tests {
         let mut forms = BTreeSet::new();
         for name in passes() {
             for own in [None, Some("4")] {
-                let Some(t) = two(&name, own, "6") else { continue };
+                let Some(t) = two(&name, own, "7") else { continue };
                 let Some(k) = (0..t.ui.draws.len()).find(|&k| t.ui.pipes[t.ui.draws[k].pipe].vert.as_ref().is_some_and(|o| forms.insert((o.program.1.clone(), own)))) else { continue };
                 let pipe = &t.ui.pipes[t.ui.draws[k].pipe];
                 let o = pipe.vert.as_ref().unwrap();
@@ -946,7 +1038,7 @@ pub(crate) mod tests {
                 refused("one output more", &|q, b| { q.outputs += 1 << 24; b.state.outputs = q.outputs; q.header = vertex_header(q.outputs >> 24).unwrap_or(0); b.vertex[0] = q.header });
                 refused("another register of the constants", &|q, _| q.data.reg += 4);
                 refused("another buffer's constants", &|q, _| { if let BlockWord::F32 { byte, .. } = &mut q.data.block[0] { *byte += 4 } });
-                refused("another fetch", &|q, _| match &mut q.fetch { Fetch::Vendors(f) => f[0].0 += 1, Fetch::Instances(i) => i.words -= 1, Fetch::Vertices(r) => r[1].words -= 1 });
+                refused("another fetch", &|q, _| match &mut q.fetch { Fetch::Vendors(f) => f[0].0 += 1, Fetch::Instances(i) => i.words -= 1, Fetch::Vertices(r) => r[1].words -= 1, Fetch::Table { record, .. } => { record.pop(); } });
                 refused("another count of registers", &|q, _| q.registers += 2);
                 // The vendor's draw may not start ours.
                 let mut ui = t.ui.clone();
@@ -972,7 +1064,7 @@ pub(crate) mod tests {
         assert_eq!(k.exec.ui_slots(), 3);
         let (mut jobs, mut both, mut times) = (0, 0, BTreeMap::new());
         for (i, name) in passes().iter().enumerate() {
-            let Some(t) = two(name, Some("4"), "6") else { continue };
+            let Some(t) = two(name, Some("4"), "7") else { continue };
             if draws(&t.ui) == 0 || crate::uipass::target_for(t.ui.width, t.ui.height) != crate::uipass::TARGET { continue }
             both += t.ui.draws.iter().filter(|d| t.ui.pipes[d.pipe].vert.is_some() && t.ui.pipes[d.pipe].own.is_some()).count();
             let mut half = t.ui.clone();
@@ -1001,7 +1093,7 @@ pub(crate) mod tests {
     /// A pipeline that is dropped gives back the room of our programs too.
     #[test]
     fn a_dropped_pipeline_frees_ours() {
-        let Some(t) = two("ui9/smelt-ui/last", Some("4"), "6") else { return println!("SKIP: no ui9 dump or no library folder") };
+        let Some(t) = two("ui9/smelt-ui/last", Some("4"), "7") else { return println!("SKIP: no ui9 dump or no library folder") };
         let mut pipes = t.pipes;
         let ours: Vec<u64> = t.ui.pipes.iter().filter_map(|p| p.vert.as_ref()).flat_map(|o| o.places()).collect();
         assert!(!ours.is_empty() && ours.iter().all(|a| pipes.programs.used().contains(a)));
@@ -1081,6 +1173,15 @@ pub(crate) mod tests {
             n += 1;
         }
         println!("VERT {n} of 4 captures have our fetch of two vertex buffers");
+        // One buffer, four words: capvin `rc_v0` to `rc_v3` fetch the vertex's place alone.
+        for name in ["rc_v0", "rc_v3"] {
+            let Some((v, code, data)) = pds(&sp, &format!("capvin/out/{name}"), 10) else { println!("SKIP {name}"); continue };
+            let own = Fetch::Table { table: Arc::new(vec![]), record: vec![] }.own(data[9]).unwrap();
+            assert_eq!((&code[..2], v[2] >> 28, v[3]), (&own.code[..2], own.length >> 28, size(4, own.data.len())), "{name}");
+            let mut got = data.clone();
+            for k in [2, 3, 4, 8] { got[k] = 0 }
+            assert_eq!(got, own.data, "{name}");
+        }
         // What was not captured is named.
         let a = |binding: u32, stride: u32, offset: u32, ao, words| AttrFetch { location: passes::PARAM_LOCATION | binding << 24 | (stride / 4) << 12 | offset / 4, ao, words };
         assert!(matches!(Run::two(&[a(0, 16, 0, 0, 4), a(1, 8, 0, 4, 2)]), Some(Ok(_))));
@@ -1088,11 +1189,92 @@ pub(crate) mod tests {
         assert!(Run::two(&[a(0, 16, 0, 0, 4)]).is_none());
     }
 
+    /// The vertex block, PDS code and `n` words of PDS data of a capture.
+    fn pds(sp: &str, name: &str, n: usize) -> Option<(Vec<u32>, Vec<u32>, Vec<u32>)> {
+        let d = std::fs::read(std::path::Path::new(sp).join(format!("{name}.va.ta3d"))).ok()?;
+        let (mut o, mut b) = (0, vec![]);
+        while o + 24 <= d.len() {
+            let q = |i: usize| u64::from_le_bytes(d[o + i..o + i + 8].try_into().unwrap());
+            b.push((q(0), o + 24, q(8) as usize));
+            o += 24 + q(8) as usize;
+        }
+        let rd = |a: u64| b.iter().find(|x| x.0 <= a && a + 4 <= x.0 + x.2 as u64).map(|x| { let i = x.1 + (a - x.0) as usize; u32::from_le_bytes(d[i..i + 4].try_into().unwrap()) });
+        let s: Vec<u32> = (0..64).map_while(|i| rd(0xeb_0000_2000 + 4 * i)).collect();
+        let v = s[s.windows(2).position(|w| w[0] >> 24 == 8 && w[0] & 0xff_0000 != 0 && w[1] & 0xffff_00ff == 0x0402_0000)?..][..6].to_vec();
+        let code = (0..4).map(|k| rd(PDS + (v[2] as u64 & 0xff_ffff) * 16 + 4 * k)).collect::<Option<_>>()?;
+        let data = (0..n as u64).map(|k| rd(PDS + v[4] as u64 + 4 * k)).collect::<Option<_>>()?;
+        Some((v, code, data))
+    }
+
+    /// `plane__vertex` and `mask__vertex` as jobs, in place of a recorded path blit: built, read back and checked, and refused when a word of the table or of a record, the buffer or the number of
+    /// instances is another. Their library is beside the other two in a folder of this work alone.
+    #[test]
+    fn tables_and_records_become_jobs() {
+        const HASH: &str = "88b0364afbfa19ed4fd0abf59b4b489448a1ff698b93001b45b2c57b74aece84";
+        let Some(dir) = std::env::var("PVRSP").ok().map(|p| p + "/hybrid/vert/air").filter(|d| std::path::Path::new(d).join(HASH).exists()) else { return println!("SKIP: no folder with the library") };
+        let Some(name) = passes().into_iter().find(|n| dumped(n).is_some_and(|p| p.recs.iter().any(|r| r.vertex.name == "path_blit_vert_lph")) && two(n, None, "7").is_some()) else { return println!("SKIP: no recording with path blit") };
+        let mut v = read(Some("7"), Some(&dir)).unwrap().unwrap();
+        for (function, varyings, instances) in [("plane__vertex", 0, 1), ("mask__vertex", 3, 5)] {
+            let p = dumped(&name).unwrap();
+            let order: Vec<usize> = (0..p.recs.len()).collect();
+            let (mut pipes, mut ui) = again_with(&p, None, None, &order);
+            let i = p.recs.iter().position(|r| r.vertex.name == "path_blit_vert_lph").unwrap();
+            let k = ui.draws.iter().position(|d| d.pipe == i).unwrap();
+            let mut rec = p.recs[i].clone();
+            let f = Arc::make_mut(&mut rec.vertex);
+            f.name = function.into();
+            f.constants.clear();
+            f.library_hash = (0..32).map(|i| u8::from_str_radix(&HASH[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<_>>().try_into().ok();
+            let mut made = ui.pipes[i].clone();
+            let st = &mut made.compiled.pipeline.state;
+            let point = st.outputs >> 18 & 1;
+            (st.outputs, st.varyings) = ((4 + varyings + point) << 24 | st.outputs & 0xff_ffff, varyings);
+            made.push.fields.push(crate::pushbind::Field { stage: Stage::Vertex, offset: 24, kind: Kind::Buffer { slot: 0, mask: 15 } });
+            let found = v.compile(&rec).unwrap_or_else(|e| panic!("{function}: {e}"));
+            assert!(put(&mut pipes.programs.clone(), &mut made.clone(), &found, 6).unwrap_err().starts_with("vert-level: SMELT_UI_VERT=7"));
+            let (o, _) = put(&mut pipes.programs, &mut made, &found, 7).unwrap_or_else(|e| panic!("{function}: {e}"));
+            made.vert = Some(Arc::new(o));
+            ui.pipes[i] = made;
+            let n = ui.buffers.len();
+            ui.buffers.push(Arc::new([0.002f32, 0.0, 0.0, -0.001, -1.0, 1.0, 3.0, 0.0].into_iter().flat_map(f32::to_le_bytes).collect()));
+            // Whole numbers of both signs: four halves and two words an instance.
+            ui.buffers.push(Arc::new((0..8).flat_map(|i: i32| { let mut b = vec![]; for h in [7 - 9 * i, -3 * i, 100 + i, 40] { b.extend((h as i16).to_le_bytes()) } for w in [70000 * i, -5 - i] { b.extend(w.to_le_bytes()) } b }).collect()));
+            let d = &mut ui.draws[k];
+            d.buffers.insert((Stage::Vertex, 0), crate::uipass::Bind { buffer: n, offset: 0 });
+            d.buffers.insert((Stage::Vertex, 1), crate::uipass::Bind { buffer: n + 1, offset: 0 });
+            d.instances = instances;
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+            let size = crate::uipass::target_for(ui.width, ui.height);
+            let job = build(&p.base, &pipes, &ui, Some(&reload())).unwrap_or_else(|e| panic!("{function}: {e}"));
+            let (desc, s) = kicker.on(size, smelt_cmd::desc::Format::Bgra8).finish_as(size, &job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            let run = |s: &Snapshot, ui: &Ui| pass_check(&p.base, s, &job, ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).map(|_| ());
+            run(&s, &ui).unwrap_or_else(|e| panic!("{function}: {e}"));
+            let b = multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass.draws[k].buffers.clone();
+            println!("VERT {function} with {instances} instances: a job in {name}, buffers {b:x?}, {} words", ui.pipes[i].vert.as_ref().unwrap().program.1.len());
+            assert_eq!(b.len(), if function == "mask__vertex" { 2 } else { 1 });
+            for a in &b {
+                let mut s = s.clone();
+                let w = s.bufs.iter_mut().find(|x| x.va <= a.va && a.va < x.va + 4 * x.words.len() as u64).unwrap();
+                let at = ((a.va - w.va) / 4) as usize;
+                w.words[at] ^= 1;
+                assert!(run(&s, &ui).is_err(), "{function}: a changed word at {:#x}", a.va);
+            }
+            let mut u = ui.clone();
+            u.draws[k].instances += 1;
+            println!("VERT refused: {}", run(&s, &u).unwrap_err());
+            if function == "mask__vertex" {
+                let refused = |f: &dyn Fn(&mut Ui)| { let mut u = ui.clone(); f(&mut u); build(&p.base, &pipes, &u, Some(&reload())).err().unwrap() };
+                assert!(refused(&|u| u.draws[k].instances = 9).contains("vert-instances"));
+                assert!(refused(&|u| Arc::make_mut(&mut u.buffers[n + 1])[8..12].copy_from_slice(&(1i32 << 25).to_le_bytes())).contains("vert-domain"));
+            }
+        }
+    }
+
     /// Path rect and path cubic as jobs. No recording the tests can make again has them, so a pass with path blit gets their functions in its place, as a pipeline whose vendor's program
     /// writes as much as theirs: built, read back and checked as any job, and refused when a parameter, a record's place or the number of instances is another.
     #[test]
     fn path_shapes_become_jobs() {
-        let Some(name) = passes().into_iter().find(|n| dumped(n).is_some_and(|p| p.recs.iter().any(|r| r.vertex.name == "path_blit_vert_lph")) && two(n, None, "6").is_some()) else { return println!("SKIP: no recording with path blit") };
+        let Some(name) = passes().into_iter().find(|n| dumped(n).is_some_and(|p| p.recs.iter().any(|r| r.vertex.name == "path_blit_vert_lph")) && two(n, None, "7").is_some()) else { return println!("SKIP: no recording with path blit") };
         let Some(mut v) = vert("5") else { return println!("SKIP: no library folder") };
         // The state words are those of iOS's live pipelines (set2).
         for (function, word, varyings, instances) in [("path_blit_vert_lph", 0x400, 4, 2), ("path_rect_vert_lph", 3, 3, 3), ("path_cubic_vert_1_lph", 6, 6, 40), ("path_cubic_vert_1_lph", 6, 6, 1)] {
@@ -1159,7 +1341,7 @@ pub(crate) mod tests {
     #[test]
     fn what_we_do_not_take_is_named() {
         assert!(read(None, Some("x")).unwrap().is_none() && read(Some("0"), None).unwrap().is_none());
-        assert!(read(Some("1"), None).is_err_and(|e| e.contains("SMELT_UI_AIR")) && ["7", "x", "-1"].iter().all(|l| read(Some(l), Some("x")).is_err_and(|e| e.contains("not known"))));
+        assert!(read(Some("1"), None).is_err_and(|e| e.contains("SMELT_UI_AIR")) && ["8", "x", "-1"].iter().all(|l| read(Some(l), Some("x")).is_err_and(|e| e.contains("not known"))));
         let (Some(p), Some(mut v)) = (dumped("ui9/smelt-ui/last"), vert("3")) else { return println!("SKIP: no ui9 dump or no library folder") };
         let order: Vec<usize> = (0..p.recs.len()).collect();
         let (pipes, ui) = again_with(&p, None, None, &order);
