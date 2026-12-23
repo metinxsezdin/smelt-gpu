@@ -223,8 +223,9 @@ The GPU drops a render that reads what is not mapped, and its fence comes all th
    it, covers them. Dots on the screen: the restore does not work.
 6. **The limit, before a pass:** as 5 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=3`. As run 3; the pass must be on the screen.
 7. **Beside, in the session, with kept copies:** as 4 with `SMELT_UI_SESSION=1 SMELT_UI_TAILS=1 SMELT_UI_SLIM=1`. The line `turn: steps us:` ends with `fence=1`, `brought`, `pictures`, `texel-bytes` and `texel-bytes-kept`.
-8. **Dry, in Vulkan's stead:** as 7 with `SMELT_SHARED_TURN=instead SMELT_UI_TURN=dry`, **the first GPU write of ours into iOS's image: with the user's yes.** Our job goes into our memory and into iOS's image, the CPU compares them, and Vulkan draws the
-   pass whatever comes out. `turn: DRY: ... EQUAL`, `marks-left=0`, `over: Smelt(Untouched)`, `0 passes left out`.
-9. **In Vulkan's stead:** as 8 with `SMELT_UI_TURN=into`, with **a yes of its own**. `DRAWN into iOS's image, Instead`, for each `pass P over: Smelt(Drawn)`, and as many `passes left out of Vulkan's work`. First with a small `SMELT_UI_MAX`.
+8. **Dry, in Vulkan's stead:** as 7 with `SMELT_SHARED_TURN=instead SMELT_UI_TURN=dry SMELT_UI_SLOTS=6 SMELT_UI_EACH=12 SMELT_UI_MAX=120`, **the first GPU write of ours into iOS's image: with the user's yes.** Our job goes into our memory and into iOS's
+   image, the CPU compares them, and Vulkan draws the pass whatever comes out. A shape needs an equal job by copies and an equal turn that changed something before it, all in one process (so `EACH`); a job into iOS's image needs a slot without a target of its
+   own (so `SLOTS`). `turn: DRY: ... EQUAL ...; the job changed N pixels`, `over: Smelt(Untouched)`, `0 passes left out`. `NOT DRAWN: shared-unchanged` is harmless.
+9. **In Vulkan's stead:** as 8 with `SMELT_UI_TURN=into`, with **a yes of its own**. Each shape goes dry first in this process, too. Then `DRAWN into iOS's image, Instead`, for each `pass P over: Smelt(Drawn)`, and as many `passes left out of Vulkan's work`.
 
 Over Vulkan's picture (`SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`) needs no run of its own: it proves less than 8, and a job that breaks off leaves a mixture there that nothing repairs.

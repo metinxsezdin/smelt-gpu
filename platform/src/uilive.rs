@@ -391,7 +391,8 @@ fn in_place(p: &Plan, rec: &PassRecord) -> String {
     let mut pipes: Vec<String> = p.pipelines.iter().map(|q| format!("{q:?}")).collect();
     pipes.sort();
     pipes.hash(&mut h);
-    let textures: Vec<_> = p.textures.iter().zip(&p.levels).map(|(t, l)| (rec.textures.get(&t.0).map(|t| t.pixel_format), *l)).collect();
+    // The kinds, not how many of each: a pass with one icon more has the same words.
+    let textures: std::collections::BTreeSet<_> = p.textures.iter().zip(&p.levels).map(|(t, l)| (rec.textures.get(&t.0).map_or(0, |t| t.pixel_format), *l)).collect();
     format!("{} {}x{} clear {:x?} textures {textures:?} pipelines {:016x}", p.shape, p.width, p.height, p.clear, h.finish())
 }
 
