@@ -296,6 +296,10 @@ unsafe fn draw(reader: *mut c_void, image: *mut *mut c_void, fence: *mut c_int) 
         let (fds, ints) = unsafe { ((*h).num_fds, (*h).num_ints) };
         eprintln!("smelt-hybrid: screen: buffer {}x{} stride {} format {} usage {:#x}, {fds} fds {ints} ints", d.width, d.height, d.stride, d.format, d.usage);
     });
+    let ring = ring::wanted().then(|| RING.get_or_init(|| Ring::new(Platform)));
+    if let Some(r) = ring {
+        r.seen(key);
+    }
     // Only a buffer the CPU may read is known to be linear, and only RGBA8 is what the job writes.
     if d.usage & 0xf == 0 || d.format != 1 {
         return;
@@ -303,16 +307,15 @@ unsafe fn draw(reader: *mut c_void, image: *mut *mut c_void, fence: *mut c_int) 
     // SAFETY: the caller's places.
     let (image, fence) = unsafe { (&mut *image, &mut *fence) };
     let into = |fd: c_int, stride: u32, fence: &mut c_int| screen::draw(&screen::Buffer { id: key, fd, width: d.width, height: d.height, stride }, || vulkan_done(fence));
-    if ring::wanted() && screen::active() && a.delete_image.is_some() {
-        let ring = RING.get_or_init(|| Ring::new(Platform));
+    if let Some(ring) = ring.filter(|_| screen::active() && a.delete_image.is_some()) {
         if ring.off().is_none() {
             let mut at = *image as usize;
             let like = Shape { width: d.width, height: d.height, stride: d.stride, format: d.format };
             let tried = std::cell::Cell::new(false);
             ring.swap(reader as usize, &mut at, fence, like, |m, fence| {
                 tried.set(true);
-                // A frame that ended `screen` for good may still be drawn.
-                if into(m.fd, m.shape.stride, fence) { Drawn::Yes } else if screen::active() { Drawn::No } else { Drawn::Fault }
+                // After a hang or a fault the GPU may still draw into it. (The time running out is neither.)
+                if into(m.fd, m.shape.stride, fence) { Drawn::Yes } else if screen::failed() { Drawn::Fault } else { Drawn::No }
             }, |image, fence| {
                 if let Some(f) = a.delete_image {
                     // SAFETY: the reader's own image, acquired above and given to no one, with what is left of its fence.

@@ -6,6 +6,7 @@
 //! into a buffer of this ring, Vulkan's image goes back to its swapchain at once, and gpu-host gets a handle of ours in its place.
 //!
 //! This is the table of the buffers, without a platform call, so all of it is tested on the Mac. The rules:
+//! - Ring and swapchain together never have more buffers than the app keeps ([`APP_BUFFERS`]).
 //! - Nothing here waits. No buffer free, or none whose release fence has signalled: the frame is Vulkan's.
 //! - A buffer is drawn into only after its release came and that release's fence signalled.
 //! - One wrong thing turns the ring off for the session: a fault while drawing (that buffer is never used again), a buffer of another layout, a release of
@@ -14,8 +15,13 @@
 
 use std::sync::Mutex;
 
-/// gpu-host's comment names 5 to 6 pictures out at once at 120 Hz. With the swapchain's 8 this stays below the app's 16 (`app/jni/display.c`).
+/// gpu-host's comment names 5 to 6 pictures out at once at 120 Hz.
 pub const SLOTS: usize = 6;
+/// The app keeps this many buffers by id until the link ends, and throws out one that may be in use for one more (`app/jni/display.c`, `kBuffers`). The
+/// swapchain's come first; how many it has is the driver's to say, so they are counted ([`Ring::seen`]) and the ring takes what is left.
+pub const APP_BUFFERS: usize = 16;
+/// Frames without a new buffer of the window's before the ring makes its first: by then the swapchain has shown all it has.
+const SETTLED: u32 = 60;
 /// Handles go round, so a late call with an old one is known as such.
 const HANDLES: usize = 64;
 /// The longest a release fence may take.
@@ -77,6 +83,11 @@ struct Table {
     shown: u64,
     none_free: u64,
     most_out: usize,
+    /// The window's own buffers, by id, and the frames since the last new one.
+    window: Vec<u64>,
+    settled: u32,
+    /// Buffers of ours the app may know: all made since the link began, those given up too.
+    made: usize,
 }
 
 pub struct Ring<M: Media> {
@@ -103,6 +114,17 @@ impl<M: Media> Ring<M> {
     /// Why the ring is off, if it is.
     pub fn off(&self) -> Option<String> {
         self.table().off.clone()
+    }
+
+    /// A frame of the window's came in buffer `id`. To be called for every one, from the first on.
+    pub fn seen(&self, id: u64) {
+        let mut t = self.table();
+        if t.window.contains(&id) {
+            t.settled = t.settled.saturating_add(1);
+        } else {
+            t.window.push(id);
+            t.settled = 0;
+        }
     }
 
     /// Vulkan's frame `image` of `reader`, whose buffer is `like`. `draw` draws the frame into a buffer of ours; where it did, `give_back` gets Vulkan's
@@ -135,7 +157,8 @@ impl<M: Media> Ring<M> {
         let out = t.slots.iter().filter(|s| matches!(s.1, State::Out { .. })).count();
         t.most_out = t.most_out.max(out);
         if t.shown <= 3 || t.shown % 100 == 0 {
-            eprintln!("smelt-hybrid: ring: {} frames from our own buffers, {} without a free one; {} buffers, {out} out, at most {}", t.shown, t.none_free, t.slots.len(), t.most_out);
+            eprintln!("smelt-hybrid: ring: {} frames from our own buffers, {} without a free one; {} buffers beside the window's {}, {out} out, at most {}",
+                t.shown, t.none_free, t.slots.len(), t.window.len(), t.most_out);
         }
         drop(t);
         give_back(std::mem::replace(image, handle), std::mem::replace(fence, -1));
@@ -169,12 +192,20 @@ impl<M: Media> Ring<M> {
             t.turn_off("a release fence did not come");
             return None;
         }
-        if t.slots.len() == SLOTS {
+        if t.settled < SETTLED {
+            return None;
+        }
+        if t.slots.len() == SLOTS || t.window.len() + t.made >= APP_BUFFERS {
             t.none_free += 1;
+            if t.slots.is_empty() {
+                let why = format!("no room in the app beside {} buffers of the window's and {} given up", t.window.len(), t.made);
+                t.turn_off(&why);
+            }
             return None;
         }
         match self.media.make(like.width, like.height) {
             Ok(m) if m.shape == like => {
+                t.made += 1;
                 t.slots.push((m, State::Drawing));
                 Some(m)
             }
@@ -226,12 +257,15 @@ impl<M: Media> Ring<M> {
         true
     }
 
-    /// `reader` is about to be deleted, and with it, for gpu-host, every image it still has.
+    /// `reader` is about to be deleted, and with it, for gpu-host, every image it still has. gpu-host does that only after the link was lost, and at its end the
+    /// app forgets all buffers: the count begins again.
     pub fn reader_gone(&self, reader: usize) {
         let mut t = self.table();
         while let Some(i) = t.slots.iter().position(|s| matches!(s.1, State::Out { reader: r, .. } if r == reader)) {
             self.drop_slot(&mut t, i);
         }
+        t.window.clear();
+        (t.settled, t.made) = (0, t.slots.len());
     }
 }
 
@@ -295,7 +329,13 @@ mod tests {
     }
     fn ring() -> (Ring<Fake>, Fake) {
         let f = Fake(Arc::new(Mutex::new(World { stride: 800, ..Default::default() })));
-        (Ring::new(f.clone()), f)
+        let r = Ring::new(f.clone());
+        settle(&r, 10);
+        (r, f)
+    }
+    /// The window's frames before ours: `n` buffers in turn.
+    fn settle(r: &Ring<Fake>, n: u64) {
+        (0..n + SETTLED as u64).for_each(|i| r.seen(0x5000 + i % n));
     }
     const READER: usize = 7;
     /// Vulkan's image `image` comes; our handle where the frame was ours, with what went back.
@@ -382,6 +422,7 @@ mod tests {
         r.reader_gone(READER + 1);
         assert!(r.buffer(a.0).is_some());
         r.reader_gone(READER);
+        settle(&r, 10);
         assert_eq!((r.buffer(a.0), f.0.lock().unwrap().gone.clone()), (None, vec![0x1000 * a.1 as usize]));
         // The one that was back is used again, then a new one: never the id the app may still show.
         assert_eq!((frame(&r).unwrap().1, frame(&r).unwrap().1, r.off()), (b.1, 3, None));
@@ -412,6 +453,26 @@ mod tests {
         f.0.lock().unwrap().stride = 832;
         assert_eq!(frame_as(&r, 1, LIKE, Drawn::Yes), None);
         assert!(r.off().unwrap().contains("832"));
+    }
+
+    /// The window's buffers and ours together are never more than the app keeps, and none of ours comes while the window still shows new ones.
+    #[test]
+    fn the_app_has_room_for_sixteen() {
+        for (window, ours) in [(3, 6), (10, 6), (11, 5), (13, 3), (15, 1)] {
+            let f = Fake(Arc::new(Mutex::new(World { stride: 800, ..Default::default() })));
+            let r = Ring::new(f.clone());
+            assert_eq!(frame(&r), None, "nothing is known of the window yet");
+            settle(&r, window);
+            r.seen(0x5000 + window - 1);
+            assert_eq!(std::iter::from_fn(|| frame(&r)).count(), ours, "{window}");
+            assert!(r.off().is_none() && f.0.lock().unwrap().made.len() == ours);
+        }
+        let (r, _) = ring();
+        r.seen(0x7777);
+        assert_eq!((frame(&r), r.off()), (None, None), "a new one of the window's: wait");
+        let r = Ring::new(Fake(Arc::new(Mutex::new(World { stride: 800, ..Default::default() }))));
+        settle(&r, 16);
+        assert!(frame(&r).is_none() && r.off().unwrap().contains("no room in the app"));
     }
 
     #[test]

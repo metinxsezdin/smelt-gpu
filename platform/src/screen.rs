@@ -132,6 +132,11 @@ pub fn active() -> bool {
     !OFF.load(Ordering::Relaxed) && TIME.get().is_some_and(|t| FIRST.get().is_none_or(|f| f.elapsed() <= *t))
 }
 
+/// Whether a hang or a fault ended it, not the time.
+pub fn failed() -> bool {
+    OFF.load(Ordering::Relaxed)
+}
+
 fn is_present(rec: &PassRecord) -> bool {
     rec.pipelines.len() == 1 && rec.pipelines.values().all(|p| p.vertex.name == crate::guest_tex::PRESENT_VERTEX)
 }

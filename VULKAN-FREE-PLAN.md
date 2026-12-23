@@ -175,7 +175,8 @@ So the answer to "what the screen's colour space needs" is: nothing from us, the
 ### 6b. The ring
 - **Buffers:** `AHardwareBuffer_allocate`, 780x1740, RGBA8, the usage the reader's buffers have now (`0x100 | 0x800 | screen::USAGE`): the same linear layout with rows of 800 pixels that shadow117 to 132 drew into.
   The layout is read from each buffer and refused by name if it differs. About 5.6 MB each.
-- **How many:** 6. gpu-host's comment names 5 to 6 pictures out at once at 120 Hz. Ring and swapchain together must stay within the app's 16 ids, or the app throws out a buffer that is still in use.
+- **How many:** 6 at most. gpu-host's comment names 5 to 6 pictures out at once at 120 Hz. Ring and swapchain together must stay within the app's 16 ids, or the app throws out a buffer that is still in use. How many the swapchain has is
+  the driver's to say (more than the 8 gpu-host may hold) and in no log I can read, so the ring counts them from the first frame, waits until 60 frames brought no new one, and takes what is left of 16.
 - **A slot** is free, being drawn, or out (with gpu-host). `AImage_deleteAsync` on our image makes it free and leaves its release fence in the slot. Before we draw into the slot again that fence must have signalled; nobody waits for it, another slot is taken;
   a kick of ours that waits for a fence is not decoded (step 2).
 - **No free slot:** never wait. That frame goes the way it goes without the ring.
@@ -201,7 +202,7 @@ R2's open points, to settle before its patch is written:
 - **Both need the user's yes for each run: this is replace mode**, since what is on the glass is ours.
 - One wrong thing turns the ring off for the session, with its reason in the log: a hang or a fault, a buffer of another layout, a release for a slot that is not out, a release fence that has not come 100 ms after the release.
   Vulkan's swapchain stays alive throughout, so the next frame is simply its own.
-- The log each 100 frames: frames from the ring, frames without a free slot, buffers made, out now and at most.
+- The log each 100 frames: frames from the ring, frames without a free slot, buffers beside the window's (whose number we then know), out now and at most.
 - **R1 as built:** the table is `platform/src/ring.rs`, tested on the Mac against a fake platform (1,000 frames, releases out of order, twice and late, a reader deleted with buffers out, no free slot, another size or layout,
   a fault). `hybrid-lib/src/reader.rs` answers five of the eight calls (new reader, acquire, buffer, delete image, delete reader); the other three need nothing. Not tested offline: whether `AHardwareBuffer_allocate` gives this process the
   reader's layout (another one turns the ring off, by name), and how the app and the compositor take two families of buffers in turn.
