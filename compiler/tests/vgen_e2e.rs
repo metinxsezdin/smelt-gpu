@@ -557,7 +557,31 @@ fn a_colours_alpha_alone() {
     let Ok(sp) = std::env::var("PVRSP") else { return };
     let words = |n: &str| captured(&Path::new(&sp).join(format!("learn9/out/{n}.va.ta3d"))).map(|g| g.concat());
     if let Some(w) = words("v9_mv_p_uv_w") { assert!(moves_high_half(&w, 6, 6), "the vendor's twin"); }
-    if let Some(w) = words("v9_mv_p_w") { assert!(moves_high_half(&w, 4, 4)); }
+    // Without a coordinate the vendor leaves a register out: the word is in V5, not in V4.
+    if let Some(w) = words("v9_mv_p_w") { assert!(moves_high_half(&w, 5, 4) && !moves_high_half(&w, 4, 4)); }
     if let Some(w) = words("v9_bl_f") { assert!(!moves_high_half(&w, 8, 4), "its red is the low half"); }
     if let Some(w) = words("v9_pp_p_a") { assert!((0..8).all(|s| (0..16).all(|r| !moves_high_half(&w, r, s)))); }
+}
+
+/// iOS's function with constant 3 also states a point size: refused with it, a captured program without it.
+#[test]
+fn a_point_size_is_dropped_by_name_alone() {
+    use smelt_shaderc::vertex::{drop_dead_varyings, select_vertex, without_point_size};
+    const BLOB: &str = "255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad";
+    let Some(blob) = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join("idroid-m0/run1/blobs").join(BLOB)).ok()) else { return println!("SKIP: no recording") };
+    let consts = [(0, 53, vec![0]), (3, 49, vec![1]), (46, 53, vec![0]), (53, 49, vec![0]), (54, 49, vec![0])];
+    let (f, l) = air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 31), (1, 29), (2, 29), (3, 27)], None).unwrap();
+    assert!(f.insts.iter().any(|i| matches!(i.op, Op::Output { output: Output::PointSize, .. })));
+    let trim = |g: &Func| { let used: Vec<u32> = g.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location), _ => None }).collect(); let mut m = l.clone(); m.attr_words.retain(|a| used.contains(&a.0)); m };
+    // Dropping varyings leaves it in place.
+    let g = drop_dead_varyings(&f, &[]);
+    assert!(select_vertex(&g, &trim(&g)).is_err() && select(&g, &trim(&g)).unwrap_err().to_string().contains("PointSize"));
+    let mut keys: Vec<String> = vec![];
+    for i in &f.insts { if let Op::Output { output: Output::Varying { key }, .. } = &i.op { if !keys.contains(key) { keys.push(key.clone()) } } }
+    for live in [vec![], keys.clone()] {
+        let g = without_point_size(&drop_dead_varyings(&f, &live));
+        let p = select_vertex(&g, &trim(&g));
+        println!("VGEN constant 3, {} varyings of {keys:?}: {:?}", live.len(), p.as_ref().map(|p| (p.words.len(), p.doutu_hi)).map_err(|e| e.to_string()));
+        if live.is_empty() { assert!(p.unwrap().doutu_hi.is_some()); }
+    }
 }

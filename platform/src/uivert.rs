@@ -387,6 +387,8 @@ impl Vert {
             // Without the piece of iOS's shader some refusals quote.
             let plain = |e: smelt_shaderc::Error| format!("vert-compile: {}", e.to_string().split('`').next().unwrap_or_default().trim_end_matches([':', ' ']));
             let (all, layout) = vertex::air_func(&b, &f.name, &f.constants, &formats, None).map_err(plain)?;
+            // What is drawn is held to triangles and lines (`fill`).
+            let all = if self.level >= 6 { vertex::without_point_size(&all) } else { all };
             let mut keys: Vec<String> = Vec::new();
             for i in &all.insts {
                 if let Op::Output { output: Output::Varying { key }, .. } = &i.op { if !keys.contains(key) { keys.push(key.clone()) } }
@@ -610,6 +612,8 @@ pub fn from(p: &Pipe) -> usize {
 /// Puts the constants of our program, if the draw's pipeline has one, into its finished push block. After `uiown::fill`.
 pub fn fill(p: &Pipe, d: &Draw, ui: &Ui, push: &mut [u32]) -> Result<(), String> {
     let Some(o) = &p.vert else { return Ok(()) };
+    // Our programs write no point size, the vendor's do. Another topology must be thought of here before it draws.
+    match d.topology { multi::Topology::Triangles | multi::Topology::Strip | multi::Topology::Lines => {} }
     if push.len() != WORDS || 4 * o.data.at() < p.push.len as usize || push[o.data.at()..].iter().any(|&x| x != 0) {
         return Err("refused: vert-room: the push block is not free there".into());
     }

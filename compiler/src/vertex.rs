@@ -406,6 +406,13 @@ pub fn drop_dead_varyings(f: &Func, live: &[String]) -> Func {
     crate::passes::dce(&g)
 }
 
+/// The function without the point size it states: for draws of triangles and lines, where it says nothing. The caller holds its draws to that.
+pub fn without_point_size(f: &Func) -> Func {
+    let mut g = f.clone();
+    for i in &mut g.insts { if matches!(i.op, Op::Output { output: Output::PointSize, .. }) { i.op = Op::Const(vec![None]) } }
+    crate::passes::dce(&g)
+}
+
 /// The function with the last component alone of a varying that hands on a half4 attribute (a colour's alpha, where the fragments read no more), if it has one, and that is all its use of the
 /// attribute: the varying has one component then, and the attribute is its second word alone. -> function, layout, the attribute.
 pub fn alpha_alone(f: &Func, l: &Layout) -> Option<(Func, Layout, u32)> {

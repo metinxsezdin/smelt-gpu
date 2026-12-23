@@ -832,6 +832,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
     for ob in &e.ep.outputs {
         let o = match &ob.role {
             OutputRole::Position { .. } => Output::Position,
+            OutputRole::PointSize => Output::PointSize,
             OutputRole::VertexOutput(k) => Output::Varying { key: key(&k.0) },
             OutputRole::RenderTarget {
                 attachment,

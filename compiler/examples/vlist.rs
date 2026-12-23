@@ -48,6 +48,12 @@ fn main() {
             _ => {}
         }
         let (f, l) = match vertex::air_func(&b, c[2], &consts, &formats, None) { Ok(x) => x, Err(e) => { println!("{}", plain(e)); continue } };
+        // VLIST_IR=NAME: that function's operations, for a look on this Mac alone.
+        if std::env::var("VLIST_IR").is_ok_and(|n| n.split(',').any(|n| n == c[2])) {
+            let (h, _) = passes::path_steps(&f);
+            println!("");
+            for (i, x) in h.insts.iter().enumerate() { println!("  {i}: {:?} {:?}", x.ty.s, x.op) }
+        }
         let mut keys: Vec<String> = vec![];
         for i in &f.insts { if let Op::Output { output: Output::Varying { key }, .. } = &i.op { if !keys.contains(key) { keys.push(key.clone()) } } }
         let mut say = vec![];
