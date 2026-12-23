@@ -265,6 +265,8 @@ impl Programs {
         };
         moves.push((IND + 16 * old, entry, 16));
         let to = |a: u64| moves.iter().find(|m| m.0 <= a && a < m.0 + m.2).map_or(a, |m| a - m.0 + m.1);
+        let read = |m: &Memory| moves.iter().map(|&(a, _, len)| m.strict(a, (len / 4) as usize)).collect::<Option<Vec<_>>>().ok_or("refused: a program is not in the compile");
+        let as_compiled = read(&m)?;
         // Everything named by a link is repointed, in the block's old place; then the blocks go to their new one.
         for l in &f.links {
             if l.end == l.start {
@@ -283,8 +285,14 @@ impl Programs {
             m.put(l.ptr, x & !l.mask | now);
         }
         m.put(st + 4 * 5, header[5] & !0xfff | ((entry - IND) / 16) as u32);
-        for &(a, n, len) in &moves {
-            let w = m.strict(a, (len / 4) as usize).unwrap();
+        // All of them are read before the first is put down: the driver's own places reach into our arena once a process has compiled enough (0xe000400000
+        // on), and a block read after another was put there had that one's words in it (step3h: a pixel program with this pipeline's vertex program inside).
+        let blocks = read(&m)?;
+        for ((&(a, n, len), w), was) in moves.iter().zip(blocks).zip(&as_compiled) {
+            // Nothing but the words that name a block may have changed.
+            if let Some(i) = (0..w.len()).find(|&i| w[i] != was[i] && a + 4 * i as u64 != st + 4 * 5 && !f.links.iter().any(|l| l.ptr == a + 4 * i as u64)) {
+                return Err(format!("refused: program {a:#x}: word {i} is {:08x}, compiled as {:08x}", w[i], was[i]));
+            }
             if fresh.contains(&(n, len)) {
                 self.blocks.push((n, w.clone()));
                 self.stamp = stamp();
@@ -468,6 +476,43 @@ mod tests {
         let (ua, ub) = (read(&both.blocks, &pa.pipeline), read(&both.blocks, &pb.pipeline));
         assert_eq!((ua[0] == ub[0], ua[1][0] ^ ub[1][0]), (true, 1 << 20), "the second runs its own pixel program");
         println!("{} compiles of four boots, {} blocks", found.len(), both.blocks.len());
+    }
+
+    /// The driver's places of a compile's programs may lie where ours go: every block must still arrive whole (step3h, 2026-12-23: 66 pictures wrong).
+    #[test]
+    fn programs_arrive_whole_where_the_drivers_lie_in_the_arena() {
+        let g = grabs();
+        if g.is_empty() {
+            return println!("SKIP: no recorded grabs under $PVRSP");
+        }
+        let (mut tried, mut over) = (0, 0);
+        for d in &g {
+            let n = d.file_name().unwrap().to_string_lossy().into_owned();
+            let Ok(f) = vcown::find_programs(&Snapshot::load_tri(d).unwrap()) else { continue };
+            let mut usual = Programs::new(ARENA);
+            if usual.add(&f).is_err() { continue }
+            let of = |p: &Programs, heap: u64| p.blocks.iter().filter(|b| b.0 >> 32 == heap >> 32).map(|b| b.1.clone()).collect::<Vec<_>>();
+            let theirs = |heap: u64| {
+                let r: Vec<(u64, u64)> = f.links.iter().filter(|l| l.end > l.start && l.start >> 32 == heap >> 32).map(|l| (l.start, l.end)).collect();
+                (r.iter().map(|r| r.0).min().unwrap() & !0xff, r)
+            };
+            // Our arena from 4 KiB below the driver's lowest program to 4 KiB above it; USC and PDS each, the other where it is.
+            for heap in [USC, PDS] {
+                let (low, all) = theirs(heap);
+                for k in -16i64..16 {
+                    let from = low.wrapping_add_signed(0x100 * k);
+                    let arena = if heap == USC { Arena { usc: (from, from + 0x20_0000), ..ARENA } } else { Arena { pds: (from, from + 0x10_0000), ..ARENA } };
+                    let mut p = Programs::new(arena);
+                    p.add(&f).unwrap_or_else(|e| panic!("{n}, ours from {from:#x}: {e}"));
+                    // USC words name no place; PDS words name USC ones, which are the usual then.
+                    assert!(of(&p, heap) == of(&usual, heap), "{n}, ours from {from:#x}: a block is not as compiled");
+                    tried += 1;
+                    over += p.blocks.iter().any(|b| all.iter().any(|r| b.0 < r.1 && r.0 < b.0 + 4 * b.1.len() as u64)) as u32;
+                }
+            }
+        }
+        println!("{tried} placings, {over} of them over the driver's own places");
+        assert!(over > 0);
     }
 
     /// Each scratch compile gives a pipeline, its programs are placed once, and the pipeline equals the one iOS's own
