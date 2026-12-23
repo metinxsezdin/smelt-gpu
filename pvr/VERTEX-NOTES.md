@@ -654,7 +654,7 @@ This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled
   number alone and beside fetches; reciprocals and bit operations by source; whole shapes of our own by each of the three ways. 32 fetches are predicted and frozen, the bar is in its pred.txt.
   The reader was tried on learn9's captures: 5 of 5 right, a planted wrong prediction found.
 
-## 2026-12-23, evening: capvin's answers; path rect and path cubic (code written on battery, NOT built or run yet)
+## 2026-12-23, evening: capvin's answers; path rect and path cubic
 - **capvin** ran: 163 of 163 compiled. The 32 frozen fetches: 32 right, so by the bar set before the run records of whole words up to 64 bytes with 1 to 8 words are taken: path rect's too.
 - **A step of more than one instance**: three words, `c1608042 d3b08002|i<<5 c0610042` (i: 32-bit index of the step, preload counted), divide the instance number; the fetches behind them have bit 16
   in place of bit 15. The step is plain data: 2 to 255 give the same code (10 values with i = 5, 4 with i = 18); 256 gives another word. A first instance changes nothing in code or data.
@@ -668,3 +668,19 @@ This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled
 - **State item 18 with a flat varying**: one flat vec4 alone is `00000400` (cap3 `v23_flat`, learn8 `f_pbf_1` to `3`, `f_pbp_3`; a fragment that does not read it: 0), and so is iOS's path blit with
   its colour (set2: item 17 `09050000`, position, colour and point size). Whether bits 10 up count vec4s or say something else is open: no other value was ever seen, and `uivert` takes this word alone.
   Live path rect has `00000003` with 8 outputs, live path cubic `00000006` with 11: smooth.
+
+## 2026-12-24: which of iOS's vertex functions are not ours, and what each lacked
+Shares of the 161,501 draws of run1's UI part. The list is `compiler/examples/vlist.rs` on rows of the recording (kept beside it, not in git): it names everything a function lacks, not the first refusal.
+
+| Function | Share | What it lacked | Now |
+|---|---|---|---|
+| `displayPresentVertex` | 1.16 % | loads by the vertex number | a fetch of two vertex buffers, vec4 and vec2 (cap5 `o14_v4b2`): `SMELT_UI_VERT=6` |
+| `std_vert0_lph` | 1.16 % | one varying is undefined in the shader | dropped where nobody reads it: the captured matrix program; read by somebody, it stays refused |
+| `fixed_vert_lph_spc`, the colour's alpha alone | not visible in run1; 4 of 454 dumped draws | the driver hands on one component of the colour | level 6, if the vendor's own program moves that half (`vgen::moves_high_half`) |
+| `plane__vertex`, `accumulator_gradient_vertex`, `plane_image_stretch_vertex` | 0.66 % | compares on the vertex number | level 7: a table of floats by vertex, made by the interpreter |
+| `fixed_vert_lph_spc`, constant 3 | 0.30 % | a point size, and a position of two words | open: 249 of its draws are lines, 235 points, none triangles |
+| `mask__vertex` | 0.29 % | integers of 16 and 32 bits by instance | level 7: made floats by the CPU, exactly or refused (`vert-domain`) |
+| `primitive_*`, `path_exterior`, `stroke_*` | under 0.1 % each | branches with loads in them, arrays, a switch | open: our lowering refuses them, so whether an encoding is missing as well is not known |
+
+- **A constant times a uniform** takes the constant from the table: no group reads two shared registers in A and B.
+- **Not on the GPU yet:** all of levels 6 and 7.
