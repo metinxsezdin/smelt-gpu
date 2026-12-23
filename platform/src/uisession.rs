@@ -1183,6 +1183,17 @@ mod maker {
     use crate::iosgpu::{IosBase, ReplayKicker};
     use crate::uipass::{self, Checked, Outside, Pipes, Reload, Span, Ui};
 
+    /// The TA command of a pass at its target's own size (`uishared::round_to_8`). Only the feature `ui` makes such passes.
+    #[cfg(feature = "ui")]
+    fn rounded(desc: &Desc, snap: &mut Snapshot) -> Result<Vec<u32>, String> {
+        crate::uishared::round_to_8(desc, snap).map_err(|e| format!("refused: {}: {}", e.0, e.1))
+    }
+
+    #[cfg(not(feature = "ui"))]
+    fn rounded(_: &Desc, _: &mut Snapshot) -> Result<Vec<u32>, String> {
+        Err("refused: shared-base: a pass at its target's own size needs the feature `ui`".into())
+    }
+
     /// The memory of pm4 that jobs write: the TA's state record; the pass's PDS code and data; its fixed USC programs; the stream; the 0xed entries; the texture states.
     /// A job that writes elsewhere is refused by `build` (`ui-memory`).
     const OURS: [std::ops::Range<u64>; 6] = [0x80_0002_0000..0x80_0002_3000, 0xda_0001_a000..0xda_0004_0000, 0xe0_0024_6000..0xe0_0025_b000, 0xeb_0000_2000..0xeb_0002_2000,
@@ -1292,7 +1303,7 @@ mod maker {
             let mut desc = k.desc.clone();
             desc.layout.geom_b = crate::kickopts::table(&mut job.snap)?;
             (desc.layout.vertex, desc.layout.readback) = (UNUSED_VA, UNUSED_VA + PAGE);
-            let ta = if outside.own_size { crate::uishared::round_to_8(&desc, &mut job.snap).map_err(|e| format!("refused: {}: {}", e.0, e.1))? } else { vec![] };
+            let ta = if outside.own_size { rounded(&desc, &mut job.snap)? } else { vec![] };
             lap("finish");
             // Nothing of the job may lie where the slot has something else: the GPU-only buffers, and what the job was built without.
             let mut taken = crate::pvrexec::reserved(&desc);
@@ -1937,6 +1948,7 @@ pub(crate) mod tests {
 
     /// A pass on other drivers' pictures through a session: at each kick the memory and the commands are those of a job of its own with the same pictures,
     /// whole or slim, into memory of ours and into theirs; and what never changes is only left out.
+    #[cfg(feature = "ui")]
     #[test]
     fn a_pass_beside_another_drivers_is_a_fresh_job() {
         use crate::uishared::tests::case;
@@ -2165,6 +2177,7 @@ pub(crate) mod tests {
     }
 
     /// The session's job of `ui`, made in the memory of the one before, against the whole one made of copies, and as it lies in the slot when it is kicked. Its bytes.
+    #[cfg(feature = "hybrid")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn slim_is_whole(name: &str, (k, w): (&ReplayKicker, &Arc<Mutex<World>>), maker: &mut maker::TestMaker, base: &IosBase, pipes: &crate::uipass::Pipes, ui: &crate::uipass::Ui,
         reload: &crate::uipass::Reload, times: &mut BTreeMap<&'static str, Vec<u64>>) -> usize {

@@ -653,3 +653,18 @@ This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled
 - **capvin** (`pvr/sh/gencapvin.py`, 163 own shaders, compile only): records of 4 to 64 bytes with 1 to 12 words, whole, from the middle and in other cuts; steps 2 to 256; two bindings; the instance
   number alone and beside fetches; reciprocals and bit operations by source; whole shapes of our own by each of the three ways. 32 fetches are predicted and frozen, the bar is in its pred.txt.
   The reader was tried on learn9's captures: 5 of 5 right, a planted wrong prediction found.
+
+## 2026-12-23, evening: capvin's answers; path rect and path cubic (code written on battery, NOT built or run yet)
+- **capvin** ran: 163 of 163 compiled. The 32 frozen fetches: 32 right, so by the bar set before the run records of whole words up to 64 bytes with 1 to 8 words are taken: path rect's too.
+- **A step of more than one instance**: three words, `c1608042 d3b08002|i<<5 c0610042` (i: 32-bit index of the step, preload counted), divide the instance number; the fetches behind them have bit 16
+  in place of bit 15. The step is plain data: 2 to 255 give the same code (10 values with i = 5, 4 with i = 18); 256 gives another word. A first instance changes nothing in code or data.
+- **The vertex block's third word**, top digit: 1 with 2 to 5 words of PDS code, 2 with 6 to 8 (321 captures).
+- **The instance number**: a DOUT of one word (`f0002b01`, `f0009301`, .. and data `80000042`). Read, not used: path cubic does not need it.
+- **Reciprocal**, one word `..1a`: source V in bits 9, 13, 19, 22 (bank V: 27), result in 7, 8, 16, 20 (bank V: 23), slot in 14 and 12 (1, 2, 3), bits 10 / 15: the source is an ALU result with mark 0 / 1.
+  Bit 17: square root's kin. 60 captures, no exception: marks as said, no reader before a wait for the slot, and no output takes a slot a reciprocal still has.
+  A division is the product with the reciprocal. Not covered: |x| as its source (two words), a temporary, a uniform.
+- **Path cubic** (`passes::path_steps`): the record steps every 8 instances, t0 and t1 come per instance from a page of ours, and the sign by bits is a compare: the difference it is taken of cannot be
+  -0 while the target's size is 1 or more, which each draw is held to (`vert-domain`). A NaN is left out of that proof.
+- **State item 18 with a flat varying**: one flat vec4 alone is `00000400` (cap3 `v23_flat`, learn8 `f_pbf_1` to `3`, `f_pbp_3`; a fragment that does not read it: 0), and so is iOS's path blit with
+  its colour (set2: item 17 `09050000`, position, colour and point size). Whether bits 10 up count vec4s or say something else is open: no other value was ever seen, and `uivert` takes this word alone.
+  Live path rect has `00000003` with 8 outputs, live path cubic `00000006` with 11: smooth.

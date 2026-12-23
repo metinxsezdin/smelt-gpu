@@ -410,6 +410,13 @@ const BARRED_EACH: u32 = 10;
 /// Equal pictures by copies of the same pipelines, in a run with turns, that prove nothing new: then no more of them.
 const VAIN_MOST: u32 = 10;
 
+/// Whether an equal turn proves its pass for iOS's own image: not one that is barred by its shape or a pipeline, not one where Vulkan changed nothing of what it loaded (a dropped job comes out equal there, too: all3), and
+/// not one with a vertex program of ours, which never goes there (`uishared::into`).
+#[cfg(feature = "turn")]
+fn proves(barred: bool, changed: Option<u64>, vert: bool) -> bool {
+    !barred && !vert && changed.is_none_or(|c| c > 0)
+}
+
 /// The run's switches.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -1633,7 +1640,8 @@ impl Worker {
             Ok(())
         };
         // A vertex program of ours draws beside Vulkan's picture only, never into iOS's own image.
-        let equal = !t.pipes.iter().any(|&i| self.made[i].vert.is_some()) && { let s = ui.state(); !s.barred(p) && s.proved_by_copies(p) && s.equal_in_place.contains(&key) };
+        let vert = t.pipes.iter().any(|&i| self.made[i].vert.is_some());
+        let equal = !vert && { let s = ui.state(); !s.barred(p) && s.proved_by_copies(p) && s.equal_in_place.contains(&key) };
         let mut kind = "beside";
         let end = if ui.settings.turn == Some(true) && equal && !turn.vulkan_drew() {
             // In Vulkan's stead only what was right in iOS's image while Vulkan drew behind it.
@@ -1687,8 +1695,7 @@ impl Worker {
             End::Compared(d, _, loaded) if d.pixels == 0 => {
                 s.counts.equal += 1;
                 let changed = match loaded { Some(l) => format!("the pass changed {} pixels of what it loaded{}", l.changed, if l.changed == 0 { " (says nothing)" } else { "" }), None => "a clearing pass".into() };
-                // Where Vulkan changed nothing, a job that was dropped comes out equal, too (all3).
-                if !s.barred.contains(&p.shape) && loaded.is_none_or(|l| l.changed > 0) {
+                if proves(s.barred(p), loaded.map(|l| l.changed), vert) {
                     s.equal_in_place.insert(key);
                 }
                 say!("submit {n}: turn: EQUAL, {} pixels; {changed}", p.width * p.height);
@@ -1703,7 +1710,7 @@ impl Worker {
             }
             End::Dry(d, loaded) if d.pixels == 0 => {
                 s.counts.equal += 1;
-                if !s.barred.contains(&p.shape) && loaded.is_none_or(|l| l.changed > 0) {
+                if proves(s.barred(p), loaded.map(|l| l.changed), vert) {
                     s.equal_dry.insert(key);
                 }
                 let changed = loaded.map_or("a clearing pass".into(), |l| format!("the job changed {} pixels of what it loaded", l.changed));
@@ -2469,6 +2476,63 @@ pub(crate) mod tests {
                     s.equal(&shape, &[0], &[SHOWN]);
                     (s.barred, s.barred_prints) = Default::default();
                 }
+            }
+        }
+    }
+
+    /// With a vertex program of ours in the pass, a turn draws beside Vulkan's picture only: also where the shape is proved, in place and dry, and the turn comes in Vulkan's stead. iOS's image
+    /// is never mapped. And what such a pass shows proves nothing.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_turn_with_our_vertex_program_keeps_off_the_guests_image() {
+        use crate::uishared::tests::{case, kicker};
+        use offload::TurnKind::{After, Instead};
+        struct Events;
+        impl offload::TurnEvents for Events {
+            fn wait_done(&self, _: Duration) -> Result<bool, String> { Ok(true) }
+            fn leave_out(&self) { panic!("Vulkan's pass was left out") }
+            fn go_on(&self) {}
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+        assert_eq!([(false, None, false), (false, Some(3), false), (true, None, false), (false, Some(0), false), (false, None, true), (false, Some(3), true)].map(|(b, c, v)| proves(b, c, v)), [true, true, false, false, false, false]);
+        for dry in [false, true] {
+            let (Some(mut c), Some((_, found))) = (case(100, 36, 128), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+            let Some(vert) = crate::uivert::tests::vert("5") else { return println!("SKIP: no library folder") };
+            let p = Arc::new(crate::uivert::tests::live(&c.rec.pipelines[&9]));
+            c.rec.pipelines.insert(9, p);
+            let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+            let settings = Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry, into: 9, half: false };
+            let (mut exec, ui) = start_with(k, base().unwrap().1, found, settings, Pipes { vert: Some(vert), ..Pipes::default() }, None);
+            let mut seq = 0;
+            assert_eq!(offer(&mut exec, &mut seq, &c.rec), Ok(None));
+            assert_eq!(ui.state().ours, Some([0].into()), "the pipeline has our vertex program");
+            let plan = plan(&c.rec, sampled).unwrap();
+            for proved in [false, true] {
+                let mut s = ui.state();
+                s.equal(&plan.shape, &[0], &[SHOWN]);
+                (s.barred, s.barred_prints) = Default::default();
+                // As if it had been proved, in place and dry.
+                let key = in_place(&plan, &c.rec, &s.prints_of(&plan).unwrap());
+                if proved { (s.equal_in_place, s.equal_dry) = ([key.clone()].into(), [key].into()) }
+                drop(s);
+                seen.lock().unwrap().order.clear();
+                let turns = offload::Turns::new(Duration::from_secs(60), true);
+                let mut rec = c.rec.clone();
+                (rec.after, rec.before) = (None, None);
+                rec.textures.values_mut().for_each(|t| t.late = None);
+                let id: offload::TurnBufferId = Arc::new(0u8);
+                seq += 1;
+                let turn = turns.give(seq, &rec, (true, true), &id, &|| Ok(Arc::new(Events) as _), &|n, r, a| ui.turned(n, r, a)).unwrap();
+                assert_eq!(turn.kind(), if proved { Instead } else { After });
+                turn.cell().encoded();
+                rec.turn = Some(turn);
+                exec.try_pass(&PassView { record: Some(Arc::new(rec)), seq, width: 100, height: 36, format: 80, bytes_per_pixel: 4 }).unwrap();
+                let until = Instant::now() + Duration::from_secs(60);
+                while ui.state().turn != Turn::Idle { assert!(Instant::now() < until); std::thread::sleep(Duration::from_millis(5)); }
+                let did = seen.lock().unwrap().order.join(" ");
+                assert!(!did.contains("import 30"), "dry {dry}, proved {proved}: {did}");
+                assert_eq!(did.contains("kick"), !proved, "beside Vulkan's picture alone: {did}");
+                assert!(ui.state().over.is_none() && proved != ui.state().equal_in_place.is_empty());
             }
         }
     }

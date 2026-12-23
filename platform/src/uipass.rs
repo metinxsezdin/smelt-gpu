@@ -580,7 +580,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         textures.push(va);
     }
 
-    let masks = crate::uivert::page(&ui.pipes).map(|b| mem.put(&b)).transpose()?;
+    let masks = crate::uivert::page(ui).map(|b| mem.put(&b)).transpose()?;
 
     // Sampler elements: the pass's own from 1 on; a shader's own where the compile has it.
     let mut elements: [BTreeMap<u32, [u32; 4]>; 3] = Default::default();
@@ -1151,10 +1151,11 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         let f = &back.pass.pipes[d.pipe].fetch;
         for (i, b) in d.buffers.iter().enumerate() {
             let by_instance = f.fetches.iter().any(|x| x.binding == i && x.instance);
+            let step = f.fetches.iter().find(|x| x.binding == i).and_then(|x| x.step).map_or(1, |s| back.pass.pipes[d.pipe].vertex_data[s].max(1));
             let reads = f.fetches.iter().filter(|x| x.binding == i).map(|x| x.offset + 4 * x.words).max().unwrap_or(b.stride) as u64;
-            let (n, to) = if by_instance { (d.instances as u64 - 1, reads) } else { (last, b.stride as u64) };
+            let (n, to) = if by_instance { ((d.instances as u64 - 1) / step as u64, reads) } else { (last, b.stride as u64) };
             if n * b.stride as u64 + to > b.size as u64 {
-                return Err(no(at(&format!("{} {n} of {} bytes past {:#x} bytes", if by_instance { "instance" } else { "vertex" }, b.stride, b.size))));
+                return Err(no(at(&format!("{} {n} of {} bytes past {:#x} bytes", if by_instance { "record" } else { "vertex" }, b.stride, b.size))));
             }
         }
         let push = d.push.as_ref().ok_or_else(|| no(at("no push block")))?;
