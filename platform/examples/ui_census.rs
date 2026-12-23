@@ -713,6 +713,7 @@ fn copied(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
         f.sort_unstable();
         println!("-- at most {most} MiB: {} binds, {} copies {again:?}, {} KiB held at most; frames that copy {}, KiB in one: median {}, 90th {}, most {}", copies.len(), again.values().map(|x| x.0).sum::<usize>(), top >> 10,
             f.len(), f[f.len() / 2] >> 10, f[f.len() * 9 / 10] >> 10, f[f.len() - 1] >> 10);
+    }
 }
 
 /// How often a pass is one of the last [`KEPT`] different ones again, in iOS's order: what keeping a built job would be worth (`--repeat`). Of the passes `plan` takes.
