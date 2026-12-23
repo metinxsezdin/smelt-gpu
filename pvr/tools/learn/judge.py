@@ -1,6 +1,6 @@
 """May our program stand in for the vendor's in iOS's live pass? Only if it makes the same products and the same roundings to half (2026-12-23).
 
-  judge.py EXPORT DRAWN CHANNELS OUT
+  judge.py EXPORT DRAWN OUT
     EXPORT    what platform's test the_list_of_seen_programs_is_of_the_cache_and_of_our_compiler writes with SMELT_SEEN_OUT (vendor code: never in git)
     DRAWN     genfac.py --drawn CAPDIR: the fragment functions whose picture on the phone was that of our arithmetic
     OUT       platform/src/uiown-seen.txt, hashes alone
@@ -161,12 +161,17 @@ def constants(v,reg,block):
     return ('leaf',v[1],v[2])
 
 
-def samples(words): return [g for g in groups(words) if g[0]&0xff==0x3e]
+def samples(words): return [g for g in groups(words) if g[0]&0x7f==0x3e]
 
 
-def channels(words,base):
+def base(g):
+    """the register of a sample's channel 0: bits 32, 22 and 26, each the only one that fits (162 programs of learn3 to 6, registers 0, 2, 5, 6, 7)"""
+    return (g[1]&1)|(g[0]>>22&1)<<1|(g[0]>>26&1)<<2
+
+
+def channels(words):
     """the texel channels the vendor's program reads behind its one sample: the registers of the f32 groups between it and the next write of them"""
-    G=groups(words); k=next(i for i,g in enumerate(G) if g[0]&0xff==0x3e); b=base(G[k]); R=set(); W=set()
+    G=groups(words); k=next(i for i,g in enumerate(G) if g[0]&0x7f==0x3e); b=base(G[k]); R=set(); W=set()
     for g in G[k+1:]:
         if g==(0x800101dc,): break
         if not isf(g): continue
@@ -176,7 +181,7 @@ def channels(words,base):
     return R
 
 
-def function(vw,ow,form,described,slots,reg,block,drawn,base):
+def function(vw,ow,form,described,slots,reg,block,drawn):
     """why the two programs may not compute the same function (None: nothing speaks against it)"""
     I=form.split('\n'); S={re.search(r'texture: (\d+), sampler: (\d+), coord: (\[[^\]]*\])',x).groups() for x in I if 'Sample {' in x}
     B={int(x) for l in I for x in re.findall(r'Load(?:Half|Buf) \{ binding: (\d+)',l)}; q=re.findall(r'\d+|None',slots)
@@ -185,9 +190,7 @@ def function(vw,ow,form,described,slots,reg,block,drawn,base):
     if got!=want_: return 'other resources: '+' '.join(sorted((got-want_)+(want_-got)))
     if len(S)>1 or len(samples(vw))!=len(S): return 'another number of samples'
     if S:
-        b=base(samples(vw)[0])
-        if b is None: return "the sample's register is not read"
-        try: c=channels(vw,base)
+        try: c=channels(vw)
         except fdec.Open: return 'a group behind the sample is not read'
         mine={int(re.search(r'comp: (\d)',x).group(1)) for x in I if 'Sample {' in x and re.search(r'\b%s\b'%x.split(':')[0],' '.join(y.split(':',1)[1] for y in I if 'Sample {' not in y))}
         if c!=mine: return 'texel channels %s, ours %s'%(sorted(c),sorted(mine))
@@ -199,11 +202,35 @@ def function(vw,ow,form,described,slots,reg,block,drawn,base):
             o=[constants(x,reg,block) for x in o]; a=want(form,'once')
             if same(o,a) is None: return 'our words are not our form'
             if v!='moved':
-                n=same(v,[(lambda f: f(f,x))(lambda f,y: ('leaf',y[1]+'.'+y[2],y[2]) if y[0]=='leaf' and y[2]!='any' else y if y[0]=='leaf' else (y[0],*[f(f,z) for z in y[1:]])) for x in o]); own=[g for g in groups(ow) if g[0]&0xff==0x3e]
+                n=same(v,[(lambda f: f(f,x))(lambda f,y: ('leaf',y[1]+'.'+y[2],y[2]) if y[0]=='leaf' and y[2]!='any' else y if y[0]=='leaf' else (y[0],*[f(f,z) for z in y[1:]])) for x in o]); own=samples(ow)
                 if n is None: return 'our words round elsewhere'
                 first_=base(own[0]) if own else 99
                 for (r,_),l in n.items():
                     m=re.match(r'R(\d+)\.f32$',l)
-                    if m and int(m.group(1))<first_ and r!='R'+m.group(1): return 'an input in another register: %s, ours %s'%(r,l)
+                    if m and int(m.group(1))<first_ and r!='R'+m.group(1):
+                        # a start word packed it as a half, into a register that is not read off the program: the drawn picture has to say so
+                        if _=='f32' or not drawn: return 'an input in another register: %s, ours %s'%(r,l)
     if any('Half' in x or 'F32' in x for x in block if 'byte: 0' not in x or 'Half' in x) and not drawn: return 'a constant of the draw, and the function was not drawn'
     return None
+
+
+def lines(path):
+    for l in open(path):
+        q=l.rstrip('\n').split('\t'); side=q[0].split(' '); w=[[int(x,16) for x in y.split(',')] for y in (q[2],q[3])]
+        yield dict(line=q[0],vendor=w[0],ours=w[1],near=q[1]=='1',function=q[4],described=q[5],slots=q[6],reg=int(q[7]),block=re.findall(r'\w+(?: \{[^}]*\}|\([^)]*\))',q[8]),uniform=q[9],form=q[11].replace(';;','\n'))
+
+
+def main(export,drawn,out):
+    D={l.strip() for l in open(drawn)}; L=[]; why=collections.Counter()
+    for e in lines(export):
+        if e['block']==[]: why['without data: compared word for word at run time']+=1; continue
+        t=roundings(e['vendor'],e['form'])
+        if 'once' not in t: why[t]+=1; continue
+        f=function(e['vendor'],e['ours'],e['form'],e['described'],e['slots'],e['reg'],e['block'],e['function'] in D)
+        if f: why['not shown to be the same function: '+f]+=1; continue
+        why['LISTED'+(', left out before' if e['near'] else '')]+=1; L.append(e['line'])
+    open(out,'w').write('# made by pvr/tools/learn/judge.py: sha256 of the fragment side, of the vendor\'s live program, of ours\n'+''.join(x+'\n' for x in sorted(set(L))))
+    for k,n in why.most_common(): print(n,k)
+
+
+if __name__=='__main__': main(*sys.argv[1:4])

@@ -60,6 +60,8 @@ const START: [u32; 10] = [0, 0, 0, 0, 0, 0, 0xf400_1002, 0, 0, 0];
 const TILE: u32 = 3 << 18;
 /// PDS code of a fragment side with two DMAs and no per-draw program (learn3 to learn7: every program with two).
 const TWO_DMAS: [u32; 4] = [0xf000_1000, 0xf400_1810, 0, 0];
+/// The same with one, of constants alone: end bit and the first DMA (`varying::DMA_CODE`; every capture of a colour times a uniform, k24 to k31, b27, b32).
+const ONE_DMA: [u32; 4] = [varying::DMA_CODE, 0, 0, 0];
 /// The heap a descriptor pair's words are an address in, >> 4.
 const HEAP: u64 = 0xf0_0000_0000;
 /// Texture formats our programs may sample: BGRA8Unorm and A8Unorm. The vendor's program tests the word for the XR formats, whose texels it maps.
@@ -108,7 +110,7 @@ impl Placed {
     }
 }
 
-/// What a sampling program of ours reads from shared registers: a block of constants, and the image and sampler it samples.
+/// What a program of ours reads from shared registers: a block of constants, and the image and sampler if it samples.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Data {
     /// Where its words start in the push block, behind the described ones.
@@ -116,15 +118,21 @@ pub struct Data {
     block: Vec<BlockWord>,
     /// The register of the block's first word. The pair and zeros fill those before it, as the vendor's descriptor DMA does.
     reg: u32,
-    /// Metal's fragment slots. A sampler of None is made in the shader: metal2vulkan's element of it is in the push block.
-    texture: u32,
-    sampler: Option<u32>,
+    /// Metal's fragment slots of the texture and its sampler; None: constants alone, from register 0 on. A sampler of None is made in the shader:
+    /// metal2vulkan's element of it is in the push block.
+    pair: Option<(u32, Option<u32>)>,
 }
 
 impl Data {
-    /// The two DMAs, in the captured order: the block, then the pair.
+    /// The PDS code that starts them.
+    fn code(&self) -> [u32; 4] {
+        if self.pair.is_some() { TWO_DMAS } else { ONE_DMA }
+    }
+
+    /// The two DMAs, in the captured order: the block, then the pair; or the block's alone.
     fn dmas(&self) -> Vec<Dma> {
         let n = self.block.len();
+        if self.pair.is_none() { return vec![Dma { src: Src::Push(4 * self.at as u32), reg: self.reg, words: n as u32 }] }
         vec![Dma { src: Src::Push(4 * self.at as u32), reg: self.reg, words: n as u32 }, Dma { src: Src::Push(4 * (self.at + n) as u32), reg: 0, words: self.reg }]
     }
 
@@ -140,9 +148,10 @@ impl Data {
             Some(BoundBuf { bytes: ui.buffers.get(b.buffer)?.get(b.offset as usize..)?, gpu_writable: false })
         };
         let mut w = smelt_cmd::draws::commit_const_block(&crate::pvrtex::const_block(&self.block), &bound).map_err(|e| format!("refused: own-block: {}", e.trim_start_matches("refused: ")))?;
-        let t = *d.textures.get(&(Stage::Fragment, self.texture)).ok_or("refused: own-texture: none bound")?;
+        let Some((texture, sampler)) = self.pair else { return Ok(w) };
+        let t = *d.textures.get(&(Stage::Fragment, texture)).ok_or("refused: own-texture: none bound")?;
         let tex = ui.textures.get(t).ok_or("refused: own-texture: none")?;
-        let sampler = match self.sampler {
+        let sampler = match sampler {
             Some(slot) => {
                 let s = *d.samplers.get(&(Stage::Fragment, slot)).ok_or("refused: own-sampler: none bound")?;
                 let smp = ui.samplers.get(s).ok_or("refused: own-sampler: none")?;
@@ -193,7 +202,8 @@ impl Program {
     fn level(&self, blended: bool, seen: bool) -> u32 {
         match self.slots {
             _ if self.near && !seen => 5,
-            None => 1,
+            None if self.pixel.block.is_empty() => 1,
+            None => if blended { 4 } else { 2 },
             Some(_) if blended || self.pixel.state.issues.iter().any(|i| i.comps == 4) => 4,
             Some(_) if self.pixel.block_reg == CLAMP_BLOCK_REG => 3,
             Some(_) => 2,
@@ -300,7 +310,7 @@ pub fn replace(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) {
     match made_one {
         Ok(o) => {
             say!("{name}: OUR program, {} words at {:#x}, entry {:#x}, tile word {:?}{}{}, in {} ms", o.program.1.len(), o.program.0, (o.entry.0 - IND) / 16, tile_word(&o.program.1),
-                if o.opaque { "" } else { ", blended" }, o.data.as_ref().map_or(String::new(), |d| format!(", texture {} and {} constants{}", d.0.texture, d.0.block.len(), if o.near { ", OURS IN F32, OFF BY AT MOST ONE" } else { "" })), began.elapsed().as_millis());
+                if o.opaque { "" } else { ", blended" }, o.data.as_ref().map_or(String::new(), |d| format!(", {} and {} constants{}", d.0.pair.map_or("no texture".into(), |p| format!("texture {}", p.0)), d.0.block.len(), if o.near { ", OURS IN F32, OFF BY AT MOST ONE" } else { "" })), began.elapsed().as_millis());
             made.own = Some(Arc::new(o));
         }
         Err(e) => say!("{name}: the vendor's program stays: {e}"),
@@ -360,16 +370,27 @@ fn iterators(issues: &[varying::Issue], theirs: &[u32]) -> Option<Vec<u32>> {
 }
 
 /// Word 2 of the 0xed entry (`varying::indirect_entry`, whose bit 8 is bit 9 in every program that samples with a bias), data or none.
-fn sizes(issues: &[varying::Issue], data: bool) -> u32 {
+fn sizes(issues: &[varying::Issue], data: Option<&Data>) -> u32 {
     let w = varying::indirect_entry(0, None, 0, None, issues)[2];
-    // Two DMAs: eight words of PDS data.
-    if data { w & !(1 << 8) | 1 << 9 | 1 | 2 << 27 } else { w }
+    match data.map(|d| d.pair) {
+        None => w,
+        // One DMA: four words of PDS data, and no level from derivatives.
+        Some(None) => varying::indirect_entry(0, Some(0), 3, None, issues)[2],
+        // Two DMAs: eight.
+        Some(Some(_)) => w & !(1 << 8) | 1 << 9 | 1 | 2 << 27,
+    }
 }
 
 /// The data `o` is given, if `push` leaves room for it and describes its slots.
 fn data(push: &Push, o: &Program) -> Result<Option<Data>, String> {
+    let fits = |d: Data| if d.end() > WINDOW as usize / 4 { Err(format!("own-data: no room behind the push block's {} bytes", push.len)) } else { Ok(Some(d)) };
+    let at = (push.len as usize).next_multiple_of(16) / 4;
     let Some((texture, sampler)) = o.slots else {
-        return if o.pixel.block.is_empty() && o.pixel.uniform.is_none() { Ok(None) } else { Err("own-data: constants without a texture: not built".into()) };
+        return match (&o.pixel.uniform, o.pixel.block.len(), o.pixel.block_reg) {
+            (None, 0, _) => Ok(None),
+            (None, 4, 0) => fits(Data { at, block: o.pixel.block.clone(), reg: 0, pair: None }),
+            (u, n, r) => Err(format!("own-data: {n} constants at register {r} without a texture{}: not built", if u.is_some() { ", or a plain run" } else { "" })),
+        };
     };
     // The program reads its block's registers and the pair's two, none else: known for these blocks (first register, words).
     if o.pixel.uniform.is_some() || ![(FIN_BLOCK_REG, 2), (CLAMP_BLOCK_REG, 5), (CLAMP_BLOCK_REG, 6), (PREMUL_BLOCK_REG, 4)].contains(&(o.pixel.block_reg, o.pixel.block.len())) {
@@ -379,11 +400,7 @@ fn data(push: &Push, o: &Program) -> Result<Option<Data>, String> {
     if !has(Kind::Texture { slot: texture }) || !has(sampler.map_or(Kind::ConstexprSampler, |slot| Kind::Sampler { slot })) {
         return Err(format!("own-slots: texture {texture} and sampler {sampler:?} are not in the push block"));
     }
-    let d = Data { at: (push.len as usize).next_multiple_of(16) / 4, block: o.pixel.block.clone(), reg: o.pixel.block_reg, texture, sampler };
-    if d.end() > WINDOW as usize / 4 {
-        return Err(format!("own-data: no room behind the push block's {} bytes", push.len));
-    }
-    Ok(Some(d))
+    fits(Data { at, block: o.pixel.block.clone(), reg: o.pixel.block_reg, pair: Some((texture, sampler)) })
 }
 
 fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, level: u32) -> Result<Placed, String> {
@@ -411,7 +428,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
     if data.is_some() && !seen && level < 5 {
         return Err(format!("own-unseen: the vendor's program ({} words) is not one that was read and rounds where ours does", until_end(theirs).len()));
     }
-    let sizes = sizes(&o.pixel.state.issues, data.is_some());
+    let sizes = sizes(&o.pixel.state.issues, data.as_ref());
     if data.is_none() {
         if program != theirs {
             let n = if program.len() == theirs.len() { format!(", {} words of them others", program.iter().zip(theirs).filter(|(a, b)| a != b).count()) } else { String::new() };
@@ -441,9 +458,10 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
         let data = match data.clone() {
             None => None,
             Some(x) => {
-                let c = programs.place(code, TWO_DMAS.to_vec())?;
+                let c = programs.place(code, x.code().to_vec())?;
                 (en[0], en[1]) = (en[0] | ((c >> 7 & 1) as u32) << 31, ((c - PDS) >> 8) as u32);
-                Some((x, (c, TWO_DMAS.to_vec())))
+                let words = x.code().to_vec();
+                Some((x, (c, words)))
             }
         };
         let mut vendors = vec![at, start, iter, usc];
@@ -518,9 +536,9 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         if issues.map(|n| (2 * n as u32).div_ceil(4)) != Some(e[2] >> 22 & 0x1f) { return no("its iterators are not as many as its entry says") }
         if [at[0], at[1], at[2], usc].iter().chain(&code).any(|a| o.vendors.contains(a)) { return no("a part of the vendor's is still named") }
         // Two DMAs are eight words of data, and the level of a sample comes from derivatives.
-        if (e[2] & 1, e[2] >> 27, e[2] >> 8 & 3) != if o.data.is_some() { (1, 2, 2) } else { (0, 0, 1) } { return no("its entry counts other data") }
+        if (e[2] & 1, e[2] >> 27, e[2] >> 8 & 3) != match o.data.as_ref().map(|d| d.0.pair) { Some(Some(_)) => (1, 2, 2), Some(None) => (1, 1, 1), None => (0, 0, 1) } { return no("its entry counts other data") }
         let Some((data, code)) = &o.data else { continue };
-        if words(code).is_none_or(|w| w != TWO_DMAS) { return no("its DMA code is not as placed") }
+        if words(code).is_none_or(|w| w != data.code()) { return no("its DMA code is not as placed") }
         // The data, out of the push block as the GPU's DMAs will read it: behind what is described, the constants the draw's buffers hold, and a pair that
         // names the very entries of the draw's texture and sampler, which `uipass::check` follows by the push block's own fields.
         let push = d.push.as_deref().unwrap_or_default();
@@ -534,17 +552,19 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
             Err(e) => return no(&e),
         }
         let pair = &now[data.block.len()..];
-        let t = u.textures[&(Stage::Fragment, data.texture)];
-        let Some(s) = data.sampler.map_or_else(|| made_sampler(described, push), |s| Some(sampler_entry(u.samplers[&(Stage::Fragment, s)]))) else { return no("its sampler is not in the push block") };
-        for (word, n, want) in [(pair[0], 8, image_entry(t)), (pair[1], 4, s)] {
-            let a = HEAP + ((word as u64) << 4);
-            if a != want || rd(a, n).is_none_or(|w| w.iter().all(|&x| x == 0)) { return no("its pair names another image or sampler") }
-        }
-        // The same once more by the other road, the one the vendor's program would take: the push block's described fields, out of memory.
         let fields = &ui.pipes[u.pipe].push.fields;
         let field = |k: &dyn Fn(Kind) -> bool| fields.iter().find(|f| f.stage == Stage::Fragment && k(f.kind)).map(|f| f.offset as usize / 4);
-        let (Some(ti), Some(si)) = (field(&|k| k == Kind::Texture { slot: data.texture }), field(&|k| k == data.sampler.map_or(Kind::ConstexprSampler, |slot| Kind::Sampler { slot }))) else { return no("its texture or sampler is not described") };
-        if [pair[0], pair[1]] != [((IMAGES + 0x20 * push[ti] as u64 - HEAP) >> 4) as u32, ((SAMPLER_ARRAYS[0] + 0x10 * push[si] as u64 - HEAP) >> 4) as u32] { return no("its pair is not what the push block's handles name") }
+        if let Some((texture, sampler)) = data.pair {
+            let t = u.textures[&(Stage::Fragment, texture)];
+            let Some(s) = sampler.map_or_else(|| made_sampler(described, push), |s| Some(sampler_entry(u.samplers[&(Stage::Fragment, s)]))) else { return no("its sampler is not in the push block") };
+            for (word, n, want) in [(pair[0], 8, image_entry(t)), (pair[1], 4, s)] {
+                let a = HEAP + ((word as u64) << 4);
+                if a != want || rd(a, n).is_none_or(|w| w.iter().all(|&x| x == 0)) { return no("its pair names another image or sampler") }
+            }
+            // The same once more by the other road, the one the vendor's program would take: the push block's described fields, out of memory.
+            let (Some(ti), Some(si)) = (field(&|k| k == Kind::Texture { slot: texture }), field(&|k| k == sampler.map_or(Kind::ConstexprSampler, |slot| Kind::Sampler { slot }))) else { return no("its texture or sampler is not described") };
+            if [pair[0], pair[1]] != [((IMAGES + 0x20 * push[ti] as u64 - HEAP) >> 4) as u32, ((SAMPLER_ARRAYS[0] + 0x10 * push[si] as u64 - HEAP) >> 4) as u32] { return no("its pair is not what the push block's handles name") }
+        }
         for (x, b) in now.iter().zip(&data.block) {
             let (binding, byte, half) = match *b {
                 BlockWord::F32 { binding, byte } => (binding, byte, false),
@@ -955,17 +975,26 @@ pub(crate) mod tests {
         let persp = vec![i(0, 0, 1, false, false), i(1, 2, 2, true, true)];
         let both = vec![i(0, 2, 4, false, false), i(4, 10, 2, false, true)];
         let mut seen = 0;
+        // Constants alone: one DMA. (Its data words are those of `smelt_cmd::draws::frag_block`, against k24 to k31 in the compiler's tests.)
+        if let Some(b) = load("learn3/out/f_mrt_v") {
+            let rd = |a: u64, k: usize| b.iter().find(|(v, w)| *v <= a && a + 4 * k as u64 <= v + 4 * w.len() as u64).map(|(v, w)| w[((a - v) / 4) as usize..][..k].to_vec()).unwrap();
+            let (e, one) = (rd(IND + 0xd10, 4), Data { at: 0, block: vec![BlockWord::Bits(0); 4], reg: 0, pair: None });
+            assert_eq!(e[2], sizes(&[i(0, 2, 4, false, true)], Some(&one)));
+            assert_eq!(rd(PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80, 4), one.code());
+            assert_eq!(one.dmas(), [Dma { src: Src::Push(0), reg: 0, words: 4 }]);
+        }
         for (n, issues, dmas) in [("f_t2_p0ra_same", &uv, 2), ("f_t3_bl_id", &uv, 2), ("f_t3_xs_bl_id", &persp, 2), ("f_t3_cl_id", &uv, 3), ("f_t3_bl0aaf", &uv, 3), ("f_t3_pc_ra_bl", &both, 3),
             ("x_rrr", &persp, 2)] {
             let Some(b) = load(&if n.starts_with("f_") { format!("learn7/out/{n}") } else { format!("intrdec/captex2/{n}") }) else { println!("SKIP {n}"); continue };
             let rd = |a: u64, k: usize| b.iter().find(|(v, w)| *v <= a && a + 4 * k as u64 <= v + 4 * w.len() as u64).map(|(v, w)| w[((a - v) / 4) as usize..][..k].to_vec()).unwrap();
             let e = rd(IND + 0xd10, 4);
-            assert_eq!(e[2] - ((dmas - 2) << 27), sizes(issues, true), "{n}: {:08x}", e[2]);
+            let some = Data { at: 0, block: vec![], reg: 11, pair: Some((0, Some(0))) };
+            assert_eq!(e[2] - ((dmas - 2) << 27), sizes(issues, Some(&some)), "{n}: {:08x}", e[2]);
             if dmas == 2 {
                 assert_eq!(rd(PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80, 4), TWO_DMAS, "{n}");
                 // Its DMAs: the bias (and, in x_rrr, h, as ours for s.rgba) to its register, then the set to register 0, up to that register.
                 let (reg, n_block, controls) = if n == "x_rrr" { (7, 2, [0x1000_e002, 0x9000_0007]) } else { (11, 1, [0x1001_6001, 0x9000_000b]) };
-                let d = Data { at: 0, block: vec![BlockWord::Bits(0); n_block], reg, texture: 0, sampler: Some(0) }.dmas();
+                let d = Data { at: 0, block: vec![BlockWord::Bits(0); n_block], reg, pair: Some((0, Some(0))) }.dmas();
                 // Slots: the first address and its control, the second control, the second address.
                 let at = (0..0x100).map(|i| 0xda_0002_0000 + 8 * i).find(|&a| rd(a, 4)[2..] == controls).expect(n);
                 let w = rd(at, 6);
@@ -1048,6 +1077,7 @@ pub(crate) mod tests {
             let mut said = std::collections::BTreeSet::new();
             for (k, d) in b.draws.iter().enumerate() {
                 let Some((data, _)) = ou.pipes[ou.draws[k].pipe].own.as_ref().and_then(|o| o.data.as_ref()) else { continue };
+                let Some(pair) = data.pair else { println!("SHOWS {name} draw {k}: no texture, {:?}", data.block); continue };
                 let q = d.push.as_ref().unwrap();
                 let of = |a: u64, n: usize| rd(&p.s, a, n).unwrap();
                 // displayPresent makes its corners itself: no buffer to show
@@ -1055,14 +1085,14 @@ pub(crate) mod tests {
                 let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
                 let (v, i) = (r.draws[k].buffers.first().unwrap_or(v), r.draws[k].index.unwrap_or(i));
                 let corners: std::collections::BTreeSet<Vec<u32>> = (0..d.count as u64).map(|j| of(i.va + 2 * j & !3, 1)[0] >> (8 * (i.va + 2 * j & 2)) & 0xffff).map(|x| of(v.va + 48 * x as u64 + 16, 6)).collect();
-                let t = &ou.textures[ou.draws[k].textures[&(Stage::Fragment, data.texture)]];
+                let t = &ou.textures[ou.draws[k].textures[&(Stage::Fragment, pair.0)]];
                 let word = rd(&p.s, IMAGES + 0x20 * r.draws[k].push.as_ref().unwrap()[ou.pipes[ou.draws[k].pipe].push.fields.iter().find(|f| matches!(f.kind, Kind::Texture { .. })).unwrap().offset as usize / 4] as u64, 8).unwrap();
                 let f = |x: u32| f32::from_bits(x);
                 let half = |x: u32| f(smelt_cmd::draws::half_to_f32(x as u16));
                 let uv = |n: usize| corners.iter().map(|c| f(c[n])).fold((f32::MAX, f32::MIN), |a, b| (a.0.min(b), a.1.max(b)));
                 let colours: std::collections::BTreeSet<String> = corners.iter().map(|c| format!("{:?}", [half(c[4]), half(c[4] >> 16), half(c[5]), half(c[5] >> 16)])).collect();
                 let line = format!("constants {:?}, {}x{} texture, levels - 1 = {}, u {:?} v {:?}, vertex colours {:?}, sampler {:?}", q[data.at..data.at + data.block.len()].iter().map(|&x| f(x)).collect::<Vec<_>>(), t.width, t.height, word[4] >> 10 & 15,
-                    uv(0), uv(1), colours.iter().take(3).collect::<Vec<_>>(), data.sampler.map(|s| ou.samplers[ou.draws[k].samplers[&(Stage::Fragment, s)]].word));
+                    uv(0), uv(1), colours.iter().take(3).collect::<Vec<_>>(), pair.1.map(|s| ou.samplers[ou.draws[k].samplers[&(Stage::Fragment, s)]].word));
                 if said.insert(line.clone()) && said.len() <= 6 { println!("SHOWS {name} draw {k}: {line}") }
             }
             // Every word of ours: the blocks, and all of the push block behind the described bytes, of the first and the last draw.
@@ -1097,9 +1127,10 @@ pub(crate) mod tests {
                 println!("OWN {what}: {e}");
             };
             let data = &ou.pipes[ou.draws[k].pipe].own.as_ref().unwrap().data.as_ref().unwrap().0;
-            let tex = ou.draws[k].textures[&(Stage::Fragment, data.texture)];
+            let Some(pair) = data.pair else { continue };
+            let tex = ou.draws[k].textures[&(Stage::Fragment, pair.0)];
             refused("a texture word of another format", &|u| u.textures[tex].word = 554 << 16);
-            let Some(smp) = data.sampler.map(|s| ou.draws[k].samplers[&(Stage::Fragment, s)]) else { continue };
+            let Some(smp) = pair.1.map(|s| ou.draws[k].samplers[&(Stage::Fragment, s)]) else { continue };
             refused("a sampler in pixels", &|u| u.samplers[smp].word |= 1);
             refused("a sampler that repeats", &|u| u.samplers[smp].word |= 2 << 5);
         }
