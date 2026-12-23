@@ -1234,3 +1234,63 @@ fn ios_home_fixed_vert() {
         eprintln!("fixed_vert_lph_spc linked {linked}: {} words, {} outputs, = vp_hm", p.words.len(), p.outputs);
     }
 }
+
+/// The programs iOS's UI passes need, whole, against the vendor's compile of own GLSL twins (learn3, compile only; cap23 s_mt, drawn): the matrix alone, next
+/// to a colour, one or two scaled coordinates, and both. Words, fetch registers, buffer DMAs, output count and the start's high word (`doutu_hi`).
+/// And from the recorded library `fixed_vert_lph_spc` gives the same words for each set of varyings a fragment can leave.
+#[test]
+fn ios_shapes_are_whole_captures() {
+    use smelt_shaderc::vertex::{drop_dead_varyings, from_air};
+    let f = compile("vert", "vp_two").unwrap();
+    let blob = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join("idroid-m0/run1/blobs/255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad")).ok());
+    let (uv, uw, col) = ("generated(14texcoord0A_linDv2_f)", "generated(14texcoord1A_linDv2_f)", "generated(9color_linDv4_Dh)");
+    let mut seen = 0;
+    for (live, cap, header, ios) in [
+        (&[][..], "learn3/out/w_p", 0x0820_0000, &[][..]),
+        (&["user(col)"], "learn3/out/w_p_c", 0x0840_005c, &[col]),
+        (&["user(uv)"], "c23vs/out/s_mt", 0x0830_006c, &[uv]),
+        (&["user(uv)", "user(col)"], "learn3/out/w_p_a_c", 0x0850_0050, &[uv, col]),
+        (&["user(uv)", "user(uw)"], "learn3/out/w_p_a_b", 0x0840_005c, &[uv, uw]),
+        (&["user(uv)", "user(uw)", "user(col)"], "learn3/out/w_p_a_b_c", 0x0860_0048, &[uv, uw, col]),
+    ] {
+        let keys = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let g = drop_dead_varyings(&f, &keys(live));
+        let words = |k: u32| [4, 2, 2, 2][k as usize];
+        let read: std::collections::BTreeSet<u32> = g.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location), _ => None }).collect();
+        let l = Layout { attr_words: read.iter().map(|&k| (k, words(k))).collect(), half_attrs: vec![3], ubo: true, ..Default::default() };
+        let p = select_vertex(&g, &l).unwrap_or_else(|e| panic!("{cap}: {e}"));
+        assert_eq!(p.outputs as usize, 4 + live.iter().map(|k| if *k == "user(col)" { 4 } else { 2 }).sum::<usize>());
+        if let Some(b) = &blob {
+            let consts: Vec<(u32, u32, Vec<u8>)> = vec![(0, 53, vec![0]), (3, 49, vec![0]), (46, 53, vec![0]), (53, 49, vec![1]), (54, 49, vec![1])];
+            let q = from_air(b, "fixed_vert_lph_spc", &consts, &[(0, 31), (1, 29), (2, 29), (3, 27)], Some(&keys(ios))).unwrap();
+            assert_eq!((&q.words, q.doutu_hi, q.outputs), (&p.words, p.doutu_hi, p.outputs), "{ios:?}");
+        }
+        let Ok(sp) = std::env::var("PVRSP") else { continue };
+        let Some(b) = load(&Path::new(&sp).join(format!("{cap}.va.ta3d"))) else { eprintln!("SKIP {cap}"); continue };
+        let c = vcap(&b, p.words.len()).expect("capture layout");
+        let same = c.prog.iter().zip(&p.words).filter(|(a, b)| a == b).count();
+        eprintln!("{cap}: {same} of {} words, start {:?}", p.words.len(), p.doutu_hi);
+        assert_eq!(c.prog, p.words, "{cap}");
+        // the vertex block of the stream, and the start in the vertex PDS data: the last pair before the padding
+        let s = rd(&b, STREAM, 40).unwrap();
+        let i = s.iter().position(|&w| w == 0x10001da8).unwrap();
+        let code = rd(&b, PDS + 0x1da80, 4).unwrap();
+        let end = code.iter().find(|w| *w >> 28 == 0xf && *w >> 26 & 1 == 1).unwrap();
+        let q = 2 * (end >> 3 & 0x7f) as usize - 4;
+        let d = rd(&b, PDS + s[i + 2] as u64, q + 2).unwrap();
+        assert_eq!(Some(d[q + 1]), p.doutu_hi, "{cap}: the start's high word");
+        assert_eq!((s[i - 2], s[i + 1] >> 22), (header, p.vdm_w23_inputs), "{cap}");
+        // the buffers' DMAs, as the compiler places them
+        let n = p.shared_dmas.len();
+        let ours: Vec<(u32, u32)> = p.shared_dmas.iter().map(|d| (d.dst, d.words)).collect();
+        let theirs: Vec<(u32, u32)> = c.dmas.iter().take(n).map(|(k, _)| (k >> 13 & 0xfff, k & 0xfff)).collect();
+        assert_eq!(ours, theirs, "{cap}");
+        seen += 1;
+    }
+    eprintln!("{seen} of 6 captures");
+    // another order of the same work starts otherwise (s_order: 0), and nothing is said of it
+    let l = Layout { attr_words: vec![(0, 4), (1, 2)], ubo: true, ..Default::default() };
+    assert_eq!(select_vertex(&compile("vert", "vs_order").unwrap(), &l).unwrap().doutu_hi, None);
+    // same buffer for both: a program of its own (s_same), not one of these
+    assert_eq!(select_vertex(&compile("vert", "vs_same").unwrap(), &l).unwrap().doutu_hi, None);
+}

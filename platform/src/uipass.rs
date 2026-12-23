@@ -103,6 +103,8 @@ pub struct Pipe {
     pub colour0: Option<u32>,
     /// Our program, where it took the place of the vendor's (`uiown`).
     pub own: Option<Arc<crate::uiown::Placed>>,
+    /// Our vertex program, likewise (`uivert`).
+    pub vert: Option<Arc<crate::uivert::Placed>>,
 }
 
 /// Compiles kept for a session: their programs placed once.
@@ -110,6 +112,8 @@ pub struct Pipes {
     pub(crate) programs: Programs,
     /// `SMELT_UI_OWN=1`.
     pub(crate) own: Option<crate::uiown::Own>,
+    /// `SMELT_UI_VERT`.
+    pub(crate) vert: Option<crate::uivert::Vert>,
     /// The most triangles of a pass, instances counted. [`MAX_TRIANGLES_PER_PASS`] unless a run asks for more, at most [`TRIANGLES_MOST`].
     pub triangles: u64,
     /// The most changes of the scissor of a pass: [`SCISSORS_DRAWN`]. No switch raises it; tests do.
@@ -123,7 +127,7 @@ pub const TRIANGLES_MOST: u64 = 4000;
 
 impl Default for Pipes {
     fn default() -> Self {
-        Pipes { programs: Programs::new(ARENA), own: None, triangles: MAX_TRIANGLES_PER_PASS, scissors: SCISSORS_DRAWN }
+        Pipes { programs: Programs::new(ARENA), own: None, vert: None, triangles: MAX_TRIANGLES_PER_PASS, scissors: SCISSORS_DRAWN }
     }
 }
 
@@ -142,6 +146,7 @@ impl Pipes {
             self.programs.release(&[o.entry.0, o.start.0, o.iterators.0, o.program.0]);
             if let Some((_, d)) = &o.data { self.programs.release(&[d.0]) }
         }
+        if let Some(o) = &pipe.vert { self.programs.release(&o.places()) }
     }
 
     fn described(&self, f: &VendorFound, push: Push, compiled: Compiled) -> Result<Pipe, String> {
@@ -165,7 +170,7 @@ impl Pipes {
         if p.fetch.bindings.len() != push.bindings.len() {
             return Err(format!("refused: the vertex program fetches {} buffers, the pipeline describes {}", p.fetch.bindings.len(), push.bindings.len()));
         }
-        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0, own: None })
+        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0, own: None, vert: None })
     }
 }
 
@@ -627,6 +632,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         let mut push = block.words;
         push.resize(pushbind::WINDOW as usize / 4, 0);
         crate::uiown::fill(p, d, ui, &mut push).map_err(no)?;
+        crate::uivert::fill(p, d, ui, &mut push).map_err(no)?;
         draws.push(multi::Draw { pipe: which[d.pipe], push: Some(push), buffers: fetched, topology: d.topology, index, count: d.count, instances: d.instances,
             first: if d.index.is_some() { 0 } else { d.first }, base_vertex: d.base_vertex, scissor: d.scissor, viewport: Viewport::flipped(d.viewport.0, d.viewport.1) });
     }
@@ -1063,6 +1069,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
     }
 
     crate::uiown::check(&rd, &back.pass, ui, job.colour0).map_err(no)?;
+    crate::uivert::check(&rd, &back.pass, ui).map_err(no)?;
 
     // What each draw reads.
     for (k, (d, u)) in back.pass.draws.iter().zip(&ui.draws).enumerate() {

@@ -379,6 +379,10 @@ pub const SAMPLE_REFUSAL: &str = "texture sample (Op::Sample): the sample destin
 
 /// The per-pixel program for a colour target 0 in state `c` (format, blending, write mask). Use this one for a pipeline.
 pub fn select_pixel_for(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Error> {
+    // before anything else, so that its name is said: what our arithmetic would get wrong
+    if f.insts.iter().any(|i| matches!(i.op, Op::Soft(crate::ir::Soft::RoundHalf, _))) {
+        return Err(Error::Unsupported(crate::ir::Soft::RoundHalf.refusal().into()));
+    }
     if let Some(r) = crate::isel::premul_flag_program(f, c) {
         let p = r?;
         let words = crate::isel::at_tile_word(p.words, c.tile_word)?;
@@ -396,6 +400,11 @@ pub fn select_pixel_for(f: &Func, c: &crate::isel::ColourState) -> Result<PixelP
     }
     p.words = crate::isel::at_tile_word(p.words, c.tile_word)?;
     Ok(p)
+}
+
+/// The program of a function whose roundings to half are left out ([`crate::passes::unrounded`]): **off by up to one step**, for measuring alone.
+pub fn select_pixel_near(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Error> {
+    select_pixel_for(&crate::passes::unrounded(f)?, c)
 }
 
 /// [`select_pixel_for`] with the colour at tile word 0, whatever `c` says of it.
@@ -486,23 +495,21 @@ fn colour_sample(f: &Func) -> Option<Result<(bool, bool, State, Vec<BlockWord>),
         return None;
     }
     block.push(word(bias).filter(|w| matches!(w, BlockWord::F32 { .. }))?);
-    // registers: the colour first, then the coordinate, as in the captures; offsets: the varyings' own, in key order
+    // The captured program reads the coordinate from the first two registers and the colour from the four behind them. The two lie side by side among the
+    // vertex outputs, coordinate first, and the row of six is iterated in fours: u v r g, then b a [86 captures; 21 more use three colour
+    // components only and still begin with four, so those are not the colour].
     let persp = vars[0].persp;
-    let widths: Vec<(u8, bool)> = vars.iter().map(|v| (v.comps, persp)).collect();
     if vars.iter().any(|v| v.comps != if v.key == *u.0 { 2 } else { 4 }) {
         return None;
     }
-    let mut at = packed_issues(&widths, Shade::Gouraud, 0);
-    at.sort_by_key(|i| std::cmp::Reverse(i.comps));
+    if vars[0].key != *u.0 {
+        return Some(Err(Error::Unsupported("colour x sample with the colour before the coordinate among the vertex outputs: captured the other way round".into())));
+    }
     let mut issues = vec![];
     if persp {
         issues.push(Issue { dest: 0, offset: 0, comps: 1, shade: Shade::Gouraud, perspective: false, last: false });
     }
-    let mut dest = persp as u8;
-    for i in at {
-        issues.push(Issue { dest, ..i });
-        dest += i.comps;
-    }
+    issues.extend(packed_issues(&[(4, persp), (2, persp)], Shade::Gouraud, persp as u8));
     issues.last_mut().unwrap().last = true;
     Some(Ok((alpha_only, persp, State { issues, st14_bit31: true }, block)))
 }

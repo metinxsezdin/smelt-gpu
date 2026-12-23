@@ -139,6 +139,9 @@ pub struct VertexProgram {
     /// written by the driver and DMA'd as 4n - 1 words to S0 as the last DMA (ctrl 1 << 31 | 1 << 28 | 4n - 1)
     /// [meas ci40, cap23; TARGET4-NOTES 11]. The bindings, in order; empty without buffers.
     pub buffer_records: Vec<u32>,
+    /// High word of the program's start (DOUTU), for a program that a capture holds whole ([`captured_start`]). None: no such capture, and no
+    /// rule gives it (s_mt has 2, s_order, the same work in another order, 0).
+    pub doutu_hi: Option<u32>,
 }
 
 impl VertexProgram {
@@ -185,6 +188,8 @@ const A_BITS: [usize; 5] = [6, 12, 20, 19, 29];
 const H1_HIGH: [u32; 3] = [0x0082_8e2f, 0x0040_0800, 0x8000_8400];
 const H1_LOW: [u32; 2] = [0x0082_8e2f, 0x8040_0a00];
 const C_BITS: [usize; 3] = [14, 21, 25];
+/// The half moves' register, with weight 8 on bit 27 as in FMA_C: R8 and R9 in learn3 w_p_a_b_c and w_a_b_p_c, none above.
+const H1_REG: [usize; 4] = [14, 21, 25, 27];
 
 /// Vertex fmin / fmax group, A = shared register, C = attribute register, result to temp t [fit valu4 w_min, w_max,
 /// w_miny, w_minzc, w_minwc, w_minz, w_minw (2026-12-18)]. Template = FMA_T + the fragment min bits 13, 17, 44, 53
@@ -885,6 +890,7 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
         program_alu(&slots, &kind_of, pos_first)?
     };
     let p1 = matches!(kind_of.first(), Some(Some(Kind::Mat { b0: 0, .. })));
+    let doutu_hi = if l.ubo && pos_first { captured_start(&kind_of, &shared_dmas) } else { None };
     if l.ubo && !literals.is_empty() {
         return Err(unsup(
             "literals next to uniform-buffer DMAs: the literal DMA's target is not decoded (cap23 90000003)",
@@ -940,7 +946,29 @@ pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
             vec![]
         },
         shared_dmas,
+        doutu_hi,
     })
+}
+
+/// The start's high word of a program that a capture holds whole: position = matrix (column-major, one buffer) * R0..R3, stored first, then up to two
+/// `R * so.xy + so.zw` from the second buffer, then at most one half4 moved whole. learn3 `w_p`, `w_p_c`, `w_p_a_c`, `w_p_a_b`, `w_p_a_b_c` and cap23 `s_mt`
+/// (test `ios_shapes_are_whole_captures`): 2 in all of them. Any other register or order is another program.
+fn captured_start(kinds: &[Option<Kind>], dmas: &[SharedDma]) -> Option<u32> {
+    let uvs = kinds.iter().filter(|k| matches!(k, Some(Kind::Fma { .. }))).count() / 2;
+    let halves = kinds.iter().filter(|k| matches!(k, Some(Kind::Half { .. }))).count();
+    if uvs > 2 || !(halves == 0 || halves == 4) {
+        return None;
+    }
+    let so = 4 * uvs as u32;
+    let matrix = if uvs == 0 { 3 } else { 8 + so };
+    let mut want: Vec<Option<Kind>> = (0..4u32).map(|r| Some(Kind::Mat { a: [0, 1, 2, 3].map(|c| (matrix + 4 * c + r) as u8), b0: 0 })).collect();
+    for u in 0..uvs as u8 {
+        want.extend((0..2).map(|c| Some(Kind::Fma { a: 8 + 4 * u + c, b: 4 + 2 * u + c, c: 10 + 4 * u + c })));
+    }
+    want.extend((0..halves as u8).map(|c| Some(Kind::Half { reg: 4 + 2 * uvs as u8 + c / 2, high: c % 2 == 1 })));
+    let blocks: Vec<(u32, u32, u32)> = dmas.iter().map(|d| (d.offset, d.words, d.dst)).collect();
+    let want_blocks = if uvs == 0 { vec![(0, 16, 3)] } else { vec![(0, so, 8), (0, 16, 8 + so)] };
+    (kinds == want && blocks == want_blocks).then_some(2)
 }
 
 /// P1: `uniform mat4 * vec4 position attribute` (R0-R3) to gl_Position, the other outputs moved from shared registers
@@ -1038,14 +1066,15 @@ fn program_p1(
         // the inputs: those would have to be counted too (14 integer captures, i00_mul_RR ..., fetch 6 words and have
         // 4). Programs from other generators that write beyond the inputs must be refused until that rule is checked.
         debug_assert!(dst.map_or(true, |d| regs.contains(&d)));
-        if dst.is_some_and(|d| d >= 8) {
-            return Err(unsup("result register >= R8: its dst bit 3 is not decoded"));
+        if dst.is_some_and(|d| d > 9) {
+            return Err(unsup("result register above R9: none was captured"));
         }
         let set_dst = |g: &mut Vec<u32>| {
             g[0] &= !(1 << 4 | 1 << 5 | 1 << 16 | 1 << 24);
             if let Some(d) = dst {
                 let d = d as u32;
                 g[0] |= 1 << 5 | (d & 1) << 4 | (d >> 1 & 1) << 16 | (d >> 2 & 1) << 24;
+                g[1] |= (d >> 3 & 1) << 1; // R8 and R9 in moves and in matrix rows, learn3 w_p_a_b_c and w_a_b_p_c
             }
         };
         match kinds[k] {
@@ -1067,7 +1096,10 @@ fn program_p1(
                 } else {
                     H1_LOW.to_vec()
                 };
-                put_field(&mut g, &C_BITS, reg as u32)?;
+                if reg > 9 {
+                    return Err(unsup("half attribute above R9: none was captured"));
+                }
+                put_field(&mut g, &H1_REG, reg as u32)?;
                 set_dst(&mut g);
                 w.extend(g);
             }
@@ -1108,14 +1140,17 @@ fn program_p1(
         w.push(o);
         n += 1;
     }
-    // an output group followed by an fma group: bits 20-23 = 4 | [2, 1, 8][counter - 1]
+    // an output group followed by an fma group: bits 20-23 = 4 | [2, 1, 8][counter - 1] (s_mt, w_p_a_c, w_p_a_b, w_p_a_b_c), but 4 behind a half's
+    // output (xs_fullord with counter 3, w_c_a_p with 1). Seen, not understood.
     for (i, &p) in out_at.iter().enumerate() {
         if order
             .get(i + 1)
             .is_some_and(|&k| matches!(kinds[k], Some(Kind::Fma { .. })))
         {
             let c = (w[p] >> 10) & 3;
-            w[p] |= [2u32, 1, 0][c as usize - 1] << 20;
+            if !matches!(kinds[order[i]], Some(Kind::Half { .. })) {
+                w[p] |= [2u32, 1, 8][c as usize - 1] << 20;
+            }
         }
     }
     // A whole half4 moved next to a matrix (four half outputs): the second half output group (after the first

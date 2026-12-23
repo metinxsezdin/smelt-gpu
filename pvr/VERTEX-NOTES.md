@@ -536,3 +536,90 @@ SP/tri SP/fragcap still 6/6 and 16/16; vbcheck cap3 + cap4 still 4/4 and 21/21.
   vertex ALU refusals 25,812 binds.
 - $PVRSP/valu4/rules.txt + rules.sha256 (a8029b49...) frozen. Blind xv_abs is uniform-only + abs, a form the compiler
   does not emit: low value, run only if a phone slot is free anyway.
+
+## 2026-12-23: our vertex program in iOS's UI passes (`platform/src/uivert.rs`, `SMELT_UI_VERT=1` to `3`; offline, nothing run)
+
+### What iOS uses
+Recording run1 (`compiler/tools/census.py RUN --vertex`, 135,490 binds) and the 185 passes dumped by shadow runs up to sess10 (604 draws):
+| vertex function | binds | dumped draws | our compiler |
+|---|---|---|---|
+| `fixed_vert_lph_spc`, constant 53 (a scaled coordinate) | 54.0 % | 354 | yes |
+| the same, none (colour alone) | 9.4 % | 66 | yes |
+| the same, 53 and 54 (two coordinates) | 4.5 % | 16 | yes (new) |
+| the same, constant 3 | 0.3 % | 0 | no: depth or point-size output |
+| `path_blit`, `path_cubic`, `path_rect` | 18.5 % | 0 | no: arithmetic on temporaries |
+| `downsample_blur_vert_lph`, `std_vert1_lph` | 7.3 % | 57 | yes, the same forms |
+| `displayPresentVertex` | 1.4 % | 82 | no library in the recording; attribute-less |
+| `variable_blur_vert_lph` | 1.4 % | 13 | yes, the form with two coordinates |
+| `sdf_filter_vert_lph`, `std_vert0_lph` | 2.1 % | 16 | no |
+
+### The forms (`vertex.rs` `captured_start`, test `ios_shapes_are_whole_captures`)
+Position = matrix * R0-R3, stored first, then 0 to 2 scaled coordinates, then at most one half4. Six forms, each equal **word for word** to the vendor's compile of an
+own GLSL twin: learn3 `w_p`, `w_p_c`, `w_p_a_c`, `w_p_a_b`, `w_p_a_b_c`, cap23 `s_mt`; so are fetch registers, buffer DMAs, vertex header, size word's inputs and the start's
+high word (2 in all six; `s_order`, the same work in another order, has 0, so it is no rule and no other program gets one).
+`fixed_vert_lph_spc` from the recorded library gives the same words. The colour-alone form is HM1, which ran as ours (hm_asm1, hm_asm2).
+- New from these captures: R8 and R9 as a half's source (C bit 27) and as a result (word 1 bit 1); the wait bits of an output group in front of a scaled coordinate
+  are 4 | 8 with counter 3, but plain 4 behind a half's output (`xs_fullord`, `w_c_a_p`). The wait bits are matched, not understood.
+- `w_*` are compile only. `s_mt` and HM1 were drawn.
+
+### Against iOS's live programs: another program, on purpose
+The live compile of the coordinate form has 94 words, ours 45 (colour alone: 92 and 54). Each difference has a cause: metal2vulkan's buffers are addresses, so the vendor's
+per-draw program computes them and the vertex program loads the constants itself; multiplies and adds are separate groups, ours are fused; it writes a point size.
+- **Fused or not:** over the 2,970 distinct vertices of every dumped draw `uivert` takes, both ways give the same bits. The ground is narrow: all matrices are axis-aligned with w = 1 and all
+  32 scale/offset sets have offset 0, where the two always agree. A rotated matrix or a coordinate with an offset may differ in the last bit.
+- **Point size:** the last output, so nothing else moves. Without it: count one lower, item 17 without bit 18 (v27 and o17 against v00 and o04), the header of that count.
+- **Kept from the vendor:** vertex PDS code, fetch, varyings' words, item 21.
+- **The one state combination no dump holds:** no point size with item 21 = 000006a0. Item 21 is PPP_CTRL (GFXOWN-NOTES 3.1), its bit 16 unexplained: clear in every live iOS draw, all with a
+  point size (356 dumps); set in the captures, with a point size (34) and without (2,710). So the bit does not follow the point size, but clear and without one was never seen. If a
+  draw goes missing on the phone, look here first.
+- **Shared program:** one DMA and no USC program (`f4001000`, size word 00010002: every capture with one block) from the end of the draw's push block. In the
+  captures the registers are filled by two or three DMAs; one DMA over the same registers uses decoded fields only, but that pairing with S8 is ours.
+- **Which varyings** a pipeline has is read off the vendor's compile: one set alone may fetch the same words to the same registers, count the same outputs and components.
+
+- **Which slot has what**, read by hand from the live programs of all five forms with varyings (attribute register of the group before each output): the first coordinate (R4, R5) in slots 4-5, the
+  second (R6, R7) in 6-7, the colour behind them, the point size last: ours are the same.
+
+### Result, offline (tests in `uivert.rs`)
+111 jobs from the dumps (each pass with the vendor's fragment programs, and with ours at level 4): built with the vendor's vertex programs and with ours, they differ in our words alone, and
+`uipass::check` passes them. Ours: 545 of 562 draws (520 of 522 of `fixed_vert_lph_spc`), the dumps of
+2026-12-23 04:30. These are the passes with that function; 21 jobs could not be made again by the test. Over all 604 draws of the table above it is 504 = 83 % (82 of the others are
+`displayPresentVertex`). In the recording 76.6 % of the binds have a vertex function that compiles: an upper bound, as not every set of varyings is a whole capture. The vendor's stay for `sdf_filter` (a moved coordinate beside the matrix), `std_vert0` and `path_blit`
+(not compiled), and 2 draws where the driver keeps only the colour's alpha (3 components: no set of whole varyings fits). Every bit of our programs, code, start, header, output count and
+constants, and of the draw's stream, state and PDS blocks, flipped: refused, for each form. With `SMELT_UI_OWN=4` 8 more draws have no room (`vert-room`): 44 of 64 words are used, our 20 start at 40.
+Without that gap they would fit. The constants end 4 words before the push block's end: at the very end `multi::read` takes them for a literal block and the job does not read back.
+
+### Where colour and coordinate lie together (open label, no fault found)
+In `w_p_a_c` and in the live programs with 11 outputs the coordinate is in slots 4-5 and the colour in 6-9 (live: the colour's alpha goes to slot 9, decoded from the output group
+behind its conversion). Both have the iterator block `030c0202 / 03040a0a`. With one offset per slot, 2 + 2 (slot - 4), as every other capture has it, that block is {u, v, red, green}
+and {blue, alpha}, not "colour at 2, coordinate at 10" (SOLVER-NOTES round 6, `uiown::iterators`). `uiown` is not affected: its program and block are the captured ones for
+this same layout, whatever the parts are called. But the block the compiler makes by itself for such a pair (coordinate 2, colour 6) is no capture's.
+
+### On the phone (2026-12-23): vert1 14 of 14, vert3 30 of 30, both3 30 of 30 EQUAL
+52 of 250, 68 of 73 and 38 of 42 draws with our vertex program; both3 (`SMELT_UI_OWN=4` too) has 6 passes with every program ours. So no point size with item 21 = 000006a0 draws. Logs: PHONE-RUNS.
+
+### Fused or not: what to watch for (`pvr/tools/fusedcheck.py`, arithmetic only)
+Ours fuse multiply and add, iOS's through Vulkan do not. Exact arithmetic over made-up inputs, 4,000 each; that the hardware's three-operand group rounds once is assumed.
+| input | other bits | another 1/256 pixel or filter weight |
+|---|---|---|
+| corners: the screen, moved, scaled (every dumped pass) | 0 | 0 |
+| corners turned by up to 3 degrees; by any angle; perspective | 4 %; 24 %; 20 % | 0; 0.1 %; 0.1 % |
+| coordinate in texels, no offset (every dumped draw); offset, side a power of two | 0 | 0 |
+| coordinate in texels with an offset, another side | 17 % | 0, at most 2.4e-4 texel |
+| a coordinate between the corners | 15 % | 0.1 % |
+So: icons that shake or turn, 3D transitions, and parts of an atlas whose side is no power of two. A difference there is single pixels at an edge, or one step of colour; missing or moved
+draws are something else. The twins that do not fuse (`precise`) are `v9_pp_*` in package learn9 (`gen9v.py`); with them the compiler could give iOS's own rounding.
+
+## 2026-12-23: vertex programs are readable; how results, outputs and registers wait for each other (`pvr/tools/learn/vdec.py`)
+Every bit of a vertex float group has a field now (banks from the fragment agent's fdec.py). 22 of 22 readable programs of learn3 and learn4 give what their GLSL gives, none misread; 12 are not read, by name
+(vertex number, program per draw, reciprocal and roots, one table constant). Fit data: learn9 is the blind test.
+Scheduling, over the distinct programs of cap3 to cap22, c23vs, valu4 and learn1 to learn4 (scripts local, `$PVRSP/hybrid/vert/work/sync2.py`, `slot2.py`, `temps.py`):
+| field | reading | evidence |
+|---|---|---|
+| output group bits 10-11 | the slot (1, 2, 3 in turn) its read of the register is noted in; 0: none (R7 ran so) | all output groups |
+| group bits 65, 68, 69; output bits 21, 20, 23 | wait until slot 1, 2, 3 is done | a register an output still reads is written again only after such a wait: 1,170 float groups, no exception (3 in programs with integer groups); the last output waits for itself, 225 of 225 |
+| group bit 23, bit 41 | an output will read the result; which of two marks it sets | bit 23 with a result to an output, clear with one that only groups read (28) or one handed on (637) |
+| output bits 16, 17 | wait for mark 0, 1 | = bit 41 of the group that made the value, 526 of 526 |
+| (none) | a group that reads another group's result needs no wait, also right behind it | 33 of 33 |
+| start's high word | twice the number of temporaries (bank T) | 286 of 286; supersedes "no rule" for `doutu_hi` |
+| stream w23, bits 22 up | registers of bank V, in twos, at least all that are used | no exception; 9 programs have one more than they use |
+This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled coordinate, and bit 20 of the second half output.

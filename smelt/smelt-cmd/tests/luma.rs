@@ -18,9 +18,9 @@ fn at(j: &Job, a: u64) -> Option<u32> {
 }
 fn jobs() -> Vec<(String, Job)> {
     let mut v = vec![];
-    if let Some(c) = cap("capluma") { v.push(("capluma ios".into(), prepare(&c, "ios").unwrap())) }
+    if let Some(c) = cap("capluma") { v.push(("capluma ios".into(), prepare(&c, "ios", 1).unwrap())) }
     if let Some(c) = cap("lumaios") {
-        for n in ["l_16f", "l_8", "l_16f_box", "l_16f_one", "l_16f_big"] { v.push((format!("lumaios {n}"), prepare(&c, n).unwrap())) }
+        for n in ["l_16f", "l_8", "l_16f_box", "l_16f_one", "l_16f_big"] { v.push((format!("lumaios {n}"), prepare(&c, n, 1).unwrap())) }
     }
     v
 }
@@ -40,7 +40,7 @@ fn the_job_is_ours() {
         assert_eq!(streams, 1, "{n}");
         let (good, all, _) = judge(&j.want, &|a| at(&j, a));
         let stay: usize = j.want.iter().map(|w| match w { Want::Words(_, w) if w.len() < 100 => w.len(), Want::Words(_, w) => w.len() - 2049, _ => 0 }).sum();
-        println!("LUMA {n}: {good} of {all} results before the kick, word 16 {}", j.word16);
+        println!("LUMA {n}: {good} of {all} results before the kick, {:x?}", j.fw);
         assert!(good >= stay && good <= stay + 4, "{n}: {good} {stay} {all}");
     }
 }
@@ -54,7 +54,7 @@ fn a_job_survives_its_files() {
     std::fs::remove_file(d.join("job.va")).unwrap();
     std::fs::remove_file(d.join("job.txt")).unwrap();
     std::fs::remove_dir(&d).unwrap();
-    assert!(j.snap.bufs == k.snap.bufs && (j.stream, j.word16, &j.hidden, &j.want) == (k.stream, k.word16, &k.hidden, &k.want));
+    assert!(j.snap.bufs == k.snap.bufs && (j.stream, j.fw, &j.hidden, &j.want) == (k.stream, k.fw, &k.hidden, &k.want));
 }
 
 /// One kick, of our command, in a context with the logs' data; the GPU-only buffers and the texture states as `draw` has them. The recorder draws nothing, so
@@ -139,6 +139,25 @@ fn the_model_is_what_the_phone_gave() {
     assert!(out.contains(&format!("WORDS first {:#010x} last {:#010x} sum {:#010x}\n", m[0], m[2047], m[4096])), "{:#x} {:#x} {:#x}", m[0], m[2047], m[4096]);
 }
 
+/// The same of iOS's own kernels: with lumaios' pictures and boxes the model gives the sums the phone printed (six digits), in all five jobs.
+#[test]
+fn the_model_of_ioss_kernels_is_what_the_phone_gave() {
+    let Some(c) = cap("lumaios") else { return println!("skip: no lumaios") };
+    for (n, area, g, half) in [("l_16f", [0, 0, 280, 12], 2, true), ("l_8", [0, 0, 280, 12], 2, false), ("l_16f_box", [3, 1, 201, 11], 2, true),
+        ("l_16f_one", [0, 0, 196, 10], 1, true), ("l_16f_big", [100, 5, 600, 37], 2, true)] {
+        let m = luma::lumas(&|x, y, c| luma::texel_value(luma::lumaios_level(x, y, c), c == 3, half), area, g);
+        let out = std::fs::read_to_string(c.join(format!("out/{n}.out"))).unwrap();
+        let mut lines = 0;
+        for l in out.lines().filter_map(|l| l.strip_prefix("WORDS ")) {
+            let mut f = l.split(' ');
+            let i = match f.next().unwrap() { "group0" => 0, "group1" => 1, _ => g as usize };
+            for (got, want) in f.take(4).map(|x| x.parse::<f64>().unwrap()).zip(m[i]) { assert!((got - want).abs() <= want * 6e-6, "{n} {l}: {want}") }
+            lines += 1;
+        }
+        assert_eq!(lines, g + 1, "{n}");
+    }
+}
+
 /// Every result, and the picture, lies in a buffer the GPU does not cache.
 #[test]
 fn results_are_in_uncached_memory() {
@@ -149,6 +168,21 @@ fn results_are_in_uncached_memory() {
         }
         assert!(j.snap.bufs.iter().all(|b| [0x33, 0x333, 0x133, 0x1833].contains(&(luma::mapped(b) & 0xffff)) && luma::mapped(b) & 0x33 == 0x33), "{n}");
     }
+}
+
+/// A BGRA8 texel is read as a half float: the three sums of the run luma-l_8 that exact 255ths miss come out to the bit, and all twelve within the model.
+/// Picture 2 was made to tell the two apart in every sum of the colours.
+#[test]
+fn a_texel_of_bgra8_is_read_as_a_half_float() {
+    let of = |p: u32, half: bool| luma::lumas(&move |x, y, c| {
+        let l = luma::new_level(p, x, y, c);
+        if half { luma::texel_value(l, c == 3, false) } else if c == 3 { 128.0 / 255.0 } else { l as f64 * 3.0 / 255.0 }
+    }, [5, 1, 280 - 9, 12 - 1], 2);
+    let m = of(1, true);
+    assert_eq!([m[0][1], m[1][1], m[2][1]].map(|v| v as f32), [905.06591796875, 34.18115234375, 939.2470703125]);
+    let (m, e) = (of(2, true), of(2, false));
+    for (m, e) in m.iter().zip(&e) { for c in 0..3 { assert!((m[c] - e[c]).abs() > 1.5e-4 * e[c], "{} {}", m[c], e[c]) } }
+    assert_eq!([0.0, 1.0, 0.5, 128.0 / 255.0].map(luma::half_of), [0.0, 1.0, 0.5, 1028.0 / 2048.0]);
 }
 
 #[test]

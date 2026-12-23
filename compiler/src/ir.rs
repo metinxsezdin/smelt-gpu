@@ -147,6 +147,8 @@ pub enum Soft {
     /// The 16 bits of a half that is computed as f32, zero-extended; and back.
     HalfToBits,
     BitsToHalf,
+    /// a0 rounded to half: what a fragment function's operation on halves does to its result, half being computed as f32.
+    RoundHalf,
 }
 
 impl Soft {
@@ -160,6 +162,7 @@ impl Soft {
             Soft::Dfdx | Soft::Dfdy => "call to air.dfdx: a derivative has no measured hardware form",
             Soft::DotHalf => "call to air.dot of halves: its f16 rounding is not matched",
             Soft::HalfToBits | Soft::BitsToHalf => "8/16-bit integer cast bitcast",
+            Soft::RoundHalf => "half-rounding: a value is rounded to half before another operation, our programs round once at the end: off by up to one step",
         }
     }
 }
