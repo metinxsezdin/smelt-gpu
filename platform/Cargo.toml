@@ -51,6 +51,10 @@ reims-vgpu-vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/r
 # The pipelines' push blocks on the Mac (examples/ui_census.rs).
 metal2vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan" }
 
+# The system's Vulkan beside us, for examples/vk_wait.rs. The version iDroid's crates take.
+[target.'cfg(target_os = "android")'.dev-dependencies]
+ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
+
 [[example]]
 name = "ui_census"
 required-features = ["ui"]
@@ -61,6 +65,10 @@ required-features = ["ui"]
 
 [[example]]
 name = "ui_fence"
+required-features = ["ui"]
+
+[[example]]
+name = "vk_wait"
 required-features = ["ui"]
 
 # The same working copy of metal2vulkan reims-vgpu itself patches in (its Cargo.toml).
