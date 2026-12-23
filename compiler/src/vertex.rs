@@ -187,7 +187,9 @@ const A_BITS: [usize; 5] = [6, 12, 20, 19, 29];
 /// (14, 21, 25) = the register [fit cap8 h_q16; xb_hq is the same program].
 const H1_HIGH: [u32; 3] = [0x0082_8e2f, 0x0040_0800, 0x8000_8400];
 const H1_LOW: [u32; 2] = [0x0082_8e2f, 0x8040_0a00];
-const C_BITS: [usize; 4] = [14, 21, 25, 27]; // 27: R8, R9 of learn3 w_p_a_b_c and w_a_b_p_c, as in FMA_C
+const C_BITS: [usize; 3] = [14, 21, 25];
+/// The half moves' register, with weight 8 on bit 27 as in FMA_C: R8 and R9 in learn3 w_p_a_b_c and w_a_b_p_c, none above.
+const H1_REG: [usize; 4] = [14, 21, 25, 27];
 
 /// Vertex fmin / fmax group, A = shared register, C = attribute register, result to temp t [fit valu4 w_min, w_max,
 /// w_miny, w_minzc, w_minwc, w_minz, w_minw (2026-12-18)]. Template = FMA_T + the fragment min bits 13, 17, 44, 53
@@ -1064,8 +1066,8 @@ fn program_p1(
         // the inputs: those would have to be counted too (14 integer captures, i00_mul_RR ..., fetch 6 words and have
         // 4). Programs from other generators that write beyond the inputs must be refused until that rule is checked.
         debug_assert!(dst.map_or(true, |d| regs.contains(&d)));
-        if dst.is_some_and(|d| d >= 16) {
-            return Err(unsup("result register >= R16: its dst bit 4 is not decoded"));
+        if dst.is_some_and(|d| d > 9) {
+            return Err(unsup("result register above R9: none was captured"));
         }
         let set_dst = |g: &mut Vec<u32>| {
             g[0] &= !(1 << 4 | 1 << 5 | 1 << 16 | 1 << 24);
@@ -1094,7 +1096,10 @@ fn program_p1(
                 } else {
                     H1_LOW.to_vec()
                 };
-                put_field(&mut g, &C_BITS, reg as u32)?;
+                if reg > 9 {
+                    return Err(unsup("half attribute above R9: none was captured"));
+                }
+                put_field(&mut g, &H1_REG, reg as u32)?;
                 set_dst(&mut g);
                 w.extend(g);
             }

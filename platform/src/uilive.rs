@@ -1254,7 +1254,8 @@ impl Worker {
             say!("submit {n}: turn: pass {} {}x{} {}: {what}", t.seq, p.width, p.height, p.shape);
             Ok(())
         };
-        let equal = ui.state().equal_in_place.contains(&in_place(p));
+        // A vertex program of ours draws beside Vulkan's picture only, never into iOS's own image.
+        let equal = ui.state().equal_in_place.contains(&in_place(p)) && !t.pipes.iter().any(|&i| self.made[i].vert.is_some());
         let end = if ui.settings.turn == Some(true) && equal {
             let what = format!("into iOS's own image, {:?} Vulkan's pass", turn.kind());
             crate::turn::into(&m, &t.record, p, &mut || { let d = describe()?; count(&what)?; Ok(d) }, equal, turn)
