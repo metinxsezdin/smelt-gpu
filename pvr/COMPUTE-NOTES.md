@@ -66,3 +66,10 @@ Command side, what exists vs missing for compute:
   (Shape::own_kernel), else refused. SHAPE_SUB/SHAPE_PUSH kept as copied. Test capcw6_kernel_word6 rebuilds all 13
   streams plus shared-data code/data word for word (constants DMA is 4 words in the gs 512 build, 3 elsewhere: a
   compiler output, passed as input).
+
+## capluma (2026-12-23, prepared, not run): what iOS's two UI kernels need
+- run1, all 10 compute encoders of the UI part: compute_average_luma with 2x1x1 (once 1x1x1) groups of 32x32x1 threads, 16384 bytes of threadgroup memory, one picture, two buffers; then
+  compute_sum_luma, one group of one thread, 16 bytes, bound to the buffer range the first one wrote. So the second dispatch depends on the first [recording].
+- Package `$PVRSP/capluma` (42 jobs, 37 va and 5 log) by `tools/gencapluma.py`, program `capluma.c`, reader and score `tools/lumaread.py` (it finds the one stream in each of the 14 older
+  compute captures). Predictions frozen, sha256 of pred.txt 22480321.... Threads and groups in y and z are predicted; threadgroup memory, a barrier and pictures are open questions.
+- The jobs' results were worked out by the program and tried on the Mac: KosmicKrisp 37 of 37 PASS; SwiftShader 32 PASS, 5 SKIP (its limit of threadgroup memory).
