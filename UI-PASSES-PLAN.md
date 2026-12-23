@@ -129,7 +129,13 @@ When the parameter memory is full in the middle of a pass, the GPU stores its ti
 | spill object in the kick (`hZSBuffer`), its filling (130.3) | 0, and never called, in every capture | 0, never called |
 | loading program (3D +0x1e0) | same words | same words |
 
-So a partial render of ours would store to unmapped memory: a fault or a hang. How the vendor hands the buffer over when it needs it is unknown. We stay away from it instead.
+So a partial render of ours would store to unmapped memory: a fault or a hang. We stay away from it instead. (capui2, 2026-12-23: the vendor does hand the buffer over, as the kick's `hMSAAScratchBuffer` at +16, and its memory is backed on
+demand: pvr/UICAP-NOTES.md section 13. Ours can be made the same way.)
+
+**Refused before the submit** (`uipass::Load`, class `ui-parameters`), only over 1000 triangles: more than 912,261 bytes of corners (three a triangle, each with all output words of its pipeline; iOS's largest pass has at most 621,696), or draws
+over more tiles than any pass of ours that came out equal (109,060). The submit line says both. A DIFFERENT pass over the lower bound ends the run.
+**With this guard the series below submits nothing.** Of run1's 466 such passes that nothing else refuses, all fit the corners' bound and none the tiles' one: they come to 1.3 to 2.2 million tiles, because each instance counts as if it covered
+its draw's whole scissor. Where the instances really lie only the vertex program knows. Before the series: another measure, or the spill buffer. And passes of more than 129 draws have been dropped without a picture (all3), unexplained.
 
 **How much fits before one happens**
 - [cap] Our free lists have the vendor's sizes: 0x4a pages of the pass and 0x200 common ones at the start, 0x100 more at a time, at most 0x10000.
