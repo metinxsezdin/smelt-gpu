@@ -19,6 +19,8 @@
 //   full       1: the arrays as large as the runtime's (26 MB more in a log job's dumps); 0 (default): 64 elements each
 //   pad        this many sets like set 2 are made before it
 //   split      scene tris: in this many draws (1)      vpush=1  the vertex shader reads the push constants too
+//   sciss      scene tris: every draw gets a scissor unlike the one before it, which cuts nothing off: 1 the rows its triangles are in; 2 every second draw the
+//              whole target instead
 //   trans      1: the formats behind colour 0 are TRANSIENT (metal2vulkan's are not; captri's were)
 //   dir        folder with tri.vert.spv, tri.frag.spv
 // Prints DRAW lines (every state of every draw), then RESULT PASS / FAIL (each pixel against the draws done again on the CPU) or RESULT SKIP.
@@ -31,7 +33,7 @@
 #define CK(x) do { VkResult r_ = (x); if (r_) { printf("FAIL %s %d\n", #x, r_); return 1; } } while (0)
 #define SKIP(...) do { printf("RESULT SKIP " __VA_ARGS__); printf("\n"); return 0; } while (0)
 enum { MOST = 48, HOSTMEM = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT };
-static uint32_t W = 64, H = 64, ROWS = 1, LOAD = 0, MS = 1, SVAL = 0, DLOAD = 1, TRIS = 4000, SEG = 38, IDX = 5, FULL = 0, TW = 64, TH = 64, LEVELS = 1, SETS = 0, READ2 = 1, PAD = 0, SPLIT = 1, TRANS = 0, VPUSH = 0;
+static uint32_t W = 64, H = 64, ROWS = 1, LOAD = 0, MS = 1, SVAL = 0, DLOAD = 1, TRIS = 4000, SEG = 38, IDX = 5, FULL = 0, TW = 64, TH = 64, LEVELS = 1, SETS = 0, READ2 = 1, PAD = 0, SPLIT = 1, TRANS = 0, VPUSH = 0, SCISS = 0;
 static const char *C0 = "bgra8", *ATT = "", *DS = "", *SCENE = "one", *TEX = "", *TFMT = "bgra8", *DIR = ".";
 static float CLR[4] = {0, 0, 0, 0}, DVAL = 0;
 
@@ -138,7 +140,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     char *e = strchr(argv[i], '='); if (!e) { printf("usage: see capcover.c\n"); return 2; } *e++ = 0; const char *o = argv[i];
     static const struct { const char *n; uint32_t *p; } U[] = {{"w", &W}, {"h", &H}, {"rows", &ROWS}, {"load", &LOAD}, {"ms", &MS}, {"sval", &SVAL}, {"dload", &DLOAD}, {"tris", &TRIS}, {"seg", &SEG}, {"idx", &IDX}, {"full", &FULL}, {"tw", &TW},
-      {"th", &TH}, {"levels", &LEVELS}, {"sets", &SETS}, {"read2", &READ2}, {"pad", &PAD}, {"split", &SPLIT}, {"trans", &TRANS}, {"vpush", &VPUSH}};
+      {"th", &TH}, {"levels", &LEVELS}, {"sets", &SETS}, {"read2", &READ2}, {"pad", &PAD}, {"split", &SPLIT}, {"sciss", &SCISS}, {"trans", &TRANS}, {"vpush", &VPUSH}};
     static const struct { const char *n; const char **p; } S[] = {{"c0", &C0}, {"att", &ATT}, {"ds", &DS}, {"scene", &SCENE}, {"tex", &TEX}, {"tfmt", &TFMT}, {"dir", &DIR}};
     int ok = 0; for (size_t k = 0; k < sizeof U / sizeof *U; k++) if (!strcmp(o, U[k].n)) { *U[k].p = (uint32_t)strtoul(e, 0, 0); ok = 1; }
     for (size_t k = 0; k < sizeof S / sizeof *S; k++) if (!strcmp(o, S[k].n)) { *S[k].p = e; ok = 1; }
@@ -312,7 +314,10 @@ int main(int argc, char **argv) {
     vkCmdSetDepthTestEnable(b, df && (w->dc != 7 || w->dw)); vkCmdSetDepthWriteEnable(b, w->dw); vkCmdSetDepthCompareOp(b, (VkCompareOp)w->dc); vkCmdSetStencilTestEnable(b, w->sten);
     vkCmdSetStencilOp(b, both, (VkStencilOp)w->sf, (VkStencilOp)w->sp, (VkStencilOp)w->sz, (VkCompareOp)w->sc); vkCmdSetStencilCompareMask(b, both, w->rm); vkCmdSetStencilWriteMask(b, both, w->wm); vkCmdSetStencilReference(b, both, w->ref);
     Push pc = {{0}, IDX, 3, LEVELS, w->z, TW, TH, {0, 0}}; parts(pc.c, w->col); vkCmdPushConstants(b, pl, pst, 0, sizeof pc, &pc);
-    if (ilines) vkCmdDrawIndexed(b, nv, 1, 0, 0, 0); else if (tris) for (uint32_t i = 0; i < SPLIT; i++) { const uint32_t f = TRIS * i / SPLIT, t_ = TRIS * (i + 1) / SPLIT; if (t_ > f) vkCmdDraw(b, 3 * (t_ - f), 1, 3 * f, 0); }
+    if (ilines) vkCmdDrawIndexed(b, nv, 1, 0, 0, 0); else if (tris) for (uint32_t i = 0; i < SPLIT; i++) { const uint32_t f = TRIS * i / SPLIT, t_ = TRIS * (i + 1) / SPLIT; if (t_ <= f) continue;
+      if (SCISS) { const uint32_t r0 = f / 2 / grid, r1 = (t_ - 1) / 2 / grid + 1, o = i & 1; uint32_t y0 = r0 * H / grid, y1 = (r1 * H + grid - 1) / grid; y0 = y0 > 1 + o ? y0 - 1 - o : 0; y1 = y1 + 1 + o < H ? y1 + 1 + o : H; // a pixel or two more: distinct
+        const VkRect2D sc = SCISS == 2 && !o ? whole : (VkRect2D){{0, (int32_t)y0}, {W, y1 - y0}}; vkCmdSetScissorWithCount(b, 1, &sc); printf("SCISSOR %u: %d..%u\n", i, sc.offset.y, (uint32_t)sc.offset.y + sc.extent.height); }
+      vkCmdDraw(b, 3 * (t_ - f), 1, 3 * f, 0); }
     else if (lines) vkCmdDraw(b, nv, 1, 0, 0); else vkCmdDraw(b, 6, 1, 6 * k, 0); }
   vkCmdEndRendering(b); GO(1, "render");
 

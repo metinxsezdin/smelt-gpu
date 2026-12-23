@@ -787,7 +787,7 @@ fn main() {
         for (p, row) in used.iter().zip(&rows) {
             let Ok(plan) = plan(&p.rec, sampled) else { continue };
             if !row.all.is_empty() { continue }
-            let e = size.entry(if uipass::over(&plan.draws, uipass::SCISSORS_DRAWN).is_some() { "ui-scissors" } else { "drawn" }).or_default();
+            let e = size.entry(if uipass::over(&plan.draws, uipass::scissors_most(uipass::target_for(plan.width, plan.height))).is_some() { "ui-scissors" } else { "drawn" }).or_default();
             *e = (e.0 + 1, e.1 + row.draws, e.2.max(uipass::scissors(&plan.draws)));
         }
         println!("== taken so far, but with more changes of the scissor than one that drew: passes, draws, most changes");
@@ -802,7 +802,7 @@ fn main() {
             let corners = n * 3 * 64;
             e[0] += 1;
             e[1] += row.all.iter().all(|x| x == "ui-limit: triangles") as u64;
-            e[2] += (corners > uipass::CORNERS_MOST || uipass::over(&plan.draws, uipass::SCISSORS_DRAWN).is_some()) as u64;
+            e[2] += (corners > uipass::CORNERS_MOST || uipass::over(&plan.draws, uipass::scissors_most(uipass::target_for(plan.width, plan.height))).is_some()) as u64;
             e[3] = e[3].max(corners);
             e[4] = e[4].max(tiles);
         }
