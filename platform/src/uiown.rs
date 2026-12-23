@@ -11,7 +11,8 @@
 //! - `2`: one texture sample moved to the output or times a uniform, not blended. `3`: also with a clamped coordinate. `4`: also blended, and times the colour.
 //!
 //! - `5`: also programs that compute in f32 what iOS's shader rounds more than once in half: **off by at most one step**, so not equal. The log says so of each.
-//!   That is every product with iOS's factor and colour x sample (2026-12-23, capfac2): the levels before take none of them.
+//!   The levels before take a program with data only where the vendor's live program for the pipeline was read and rounds where ours does, also with iOS's
+//!   factor and for colour x sample ([`SEEN`], 2026-12-23: capfac2, capfac3 and the live pass of both4).
 //!
 //! From 2 on the vendor's program is another one (it finds its texture through metal2vulkan's arrays, with a per-draw program and four DMAs), so nothing
 //! offline can say "equal": the picture against Vulkan's does. Ours is given its data by two DMAs, as learn3 to learn7 captured the program: a block of
@@ -1027,8 +1028,8 @@ pub(crate) mod tests {
     #[test]
     fn sampling_programs_in_recorded_passes() {
         // Pass, level, draws with a program of ours at that level.
-        let passes = [("ui1/smelt-ui/bad-1", "2", 1), ("ui3/smelt-ui/equal-2", "2", 0), ("ui3/smelt-ui/equal-2", "3", 1), ("ui5/smelt-ui/equal-3", "3", 1), ("ui5/smelt-ui/equal-3", "4", 2),
-            ("ui7/smelt-ui/equal-3", "4", 0), ("ui7/smelt-ui/equal-3", "5", 0), ("own1/smelt-ui/last", "4", 4), ("ui9/smelt-ui/last", "4", 19), ("ui9/smelt-ui/equal-1", "2", 1), ("mips2/smelt-ui/last", "4 premultiplied", 0), ("mips2/smelt-ui/last", "5 premultiplied", 0)];
+        let passes = [("ui1/smelt-ui/bad-1", "2", 1), ("ui3/smelt-ui/equal-2", "2", 0), ("ui3/smelt-ui/equal-2", "3", 0), ("ui5/smelt-ui/equal-3", "3", 1), ("ui5/smelt-ui/equal-3", "4", 2),
+            ("ui7/smelt-ui/equal-3", "4", 0), ("ui7/smelt-ui/equal-3", "5", 0), ("own1/smelt-ui/last", "4", 5), ("step3/smelt-ui/into-1", "2", 4), ("step3/smelt-ui/into-2", "4", 10), ("step4b/smelt-ui/last", "4", 11), ("ui9/smelt-ui/last", "4", 19), ("ui9/smelt-ui/equal-1", "2", 1), ("mips2/smelt-ui/last", "4 premultiplied", 0), ("mips2/smelt-ui/last", "5 premultiplied", 0)];
         let mut wrong = vec![];
         for (name, level, want) in passes {
             let (Some(mut p), Some(own)) = (dumped(name), library(&level[..1])) else { println!("SKIP: no {name} or no library folder"); continue };
@@ -1053,7 +1054,8 @@ pub(crate) mod tests {
             // Those that are off by at most one are level 5's alone, on top of the others.
             let near = ou.draws.iter().filter(|d| ou.pipes[d.pipe].own.as_ref().is_some_and(|o| o.near)).count();
             println!("OWN {name} at {level}: {} draws ours, {} with a factor other than 0 and 1, {near} in f32", draws(&ou), factors(&ou));
-            // Colour x sample and iOS's factor are level 5's alone since capfac2 and the live pass of both4 (half-rounding).
+            // Colour x sample and iOS's factor only where the vendor's live program was read (uiown-seen.txt); others are level 5's alone, or refused.
+            // ui3's is refused since then: it reads a constant of the draw, and its function was never drawn by us.
             if (draws(&ou) - near, near > 0) != (want, level.starts_with('5')) { wrong.push(format!("{name} at {level}: {} equal and {near} near ones, {want} equal ones expected", draws(&ou) - near)) }
             let hidden = crate::pvrexec::reserved(&desc);
             let run = |s: &Snapshot| pass_check(&p.base, s, &ojob, &ou, &op, &desc, &hidden).map(|_| ());
