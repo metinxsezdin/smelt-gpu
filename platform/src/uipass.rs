@@ -126,18 +126,20 @@ pub struct Pipes {
     pub(crate) own: Option<crate::uiown::Own>,
     /// `SMELT_UI_VERT`.
     pub(crate) vert: Option<crate::uivert::Vert>,
-    /// The most triangles of a pass, instances counted. [`MAX_TRIANGLES_PER_PASS`] unless a run asks for more, at most [`TRIANGLES_MOST`].
+    /// The most triangles of a pass, instances counted: [`TRIANGLES_MOST`] unless a run asks for fewer.
     pub triangles: u64,
 }
 
 /// No switch goes above this: iOS's largest pass has 3,238. Nothing of ours holds a partial render (UI-PASSES-PLAN, "Over 1000 triangles"), so
 /// a pass must stay well inside the parameter memory: 2.3 MiB before it first grows, against 0.73 MiB for 4,000 triangles of separate corners
-/// with 16 words each (the most of a recorded pipeline), and what their lists take.
+/// with 16 words each (the most of a recorded pipeline), and what their lists take. Shown on the phone (tria1 to tria3, 2026-12-24): 42 passes of 1,212 to
+/// 3,238 triangles, all equal, with up to 0.39 MiB of corners and 2.2 million tiles in the draws' scissors; all of one kind (`path_cubic`, `path_rect`,
+/// `path_blit`), and none slower than smaller passes. The older paths keep [`MAX_TRIANGLES_PER_PASS`].
 pub const TRIANGLES_MOST: u64 = 4000;
 
 impl Default for Pipes {
     fn default() -> Self {
-        Pipes { programs: Programs::new(ARENA), own: None, vert: None, triangles: MAX_TRIANGLES_PER_PASS }
+        Pipes { programs: Programs::new(ARENA), own: None, vert: None, triangles: TRIANGLES_MOST }
     }
 }
 
@@ -2216,7 +2218,7 @@ pub(crate) mod tests {
         for n in 4..=12 { if let Some(h) = smelt_cmd::draws::vertex_header(n) { assert_eq!((h >> 19 & 0x1f, h >> 24), (n, 8)) } }
     }
 
-    /// The limit is 1000 unless a run asks for more, and what it asks for has an end.
+    /// The limit is 4000 unless a run asks for fewer, and nothing raises it.
     #[test]
     fn the_triangle_limit_moves_only_by_a_switch() {
         let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
@@ -2230,7 +2232,10 @@ pub(crate) mod tests {
             build(&base, pipes, &ui, None).map(|_| ()).map_err(|e| e.split(" (").next().unwrap().to_owned())
         };
         let over = |r: Result<(), String>| r.is_err_and(|e| e.starts_with("refused: ui-limit"));
-        assert_eq!(pipes.triangles, 1000);
+        assert_eq!(pipes.triangles, 4000);
+        assert_eq!(of(&pipes, 3990), Ok(()));
+        assert!(over(of(&pipes, 4100)));
+        pipes.triangles = 1000;
         assert_eq!(of(&pipes, 990), Ok(()));
         assert!(over(of(&pipes, 1100)));
         pipes.triangles = 2000;

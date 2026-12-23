@@ -11,7 +11,7 @@
 //! - `SMELT_UI_MAX` (40): submits in this run; then quiet. `SMELT_UI_EACH` (3): submits of one shape (its functions, load, attachments).
 //! - `SMELT_UI_LOAD=1`: also passes that load colour 0, once a pass that clears it came out equal; needs `reload2.bin` beside pm4's files
 //!   (colour 0 with others behind it: all of iOS's), `reload3.bin` for colour 0 alone.
-//! - `SMELT_UI_TRIANGLES` (1000): the most triangles of a pass, at most 4000. `1500-2000`: besides, once a clearing pass came out equal, only
+//! - `SMELT_UI_TRIANGLES` (4000, which is also the most it can be): the most triangles of a pass. In iOS's own image: `SMELT_UI_INTO_TRIANGLES` ([`crate::turn`]). `1500-2000`: besides, once a clearing pass came out equal, only
 //!   passes with more than 1500 are drawn, so a short run reaches them (UI-PASSES-PLAN, "Over 1000 triangles").
 //! - `SMELT_UI_FROM` (0): no pass is drawn before this many were seen. The first ones are the boot logo's, all grey.
 //! - `SMELT_UI_MIPS=1`: once a clearing pass came out equal, only passes whose samplers read a texture's levels are drawn (`uimips`). They are drawn
@@ -483,7 +483,7 @@ pub struct Settings {
 
 /// "2000" or "1500-2000"; anything else is the usual limit.
 fn triangle_range(v: Option<&str>) -> (u64, u64) {
-    let usual = (0, crate::pvrexec::MAX_TRIANGLES_PER_PASS);
+    let usual = (0, uipass::TRIANGLES_MOST);
     let Some(v) = v else { return usual };
     let (from, to) = v.split_once('-').unwrap_or(("0", v));
     match (from.trim().parse(), to.trim().parse()) {
@@ -2314,8 +2314,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_triangle_switch_is_read_strictly() {
-        let usual = (0, 1000);
-        for (v, want) in [(None, usual), (Some("2000"), (0, 2000)), (Some("1500-2000"), (1500, 2000)), (Some(" 1500 - 2000 "), (1500, 2000)), (Some("4000"), (0, 4000)),
+        let usual = (0, 4000);
+        for (v, want) in [(None, usual), (Some("1000"), (0, 1000)), (Some("2000"), (0, 2000)), (Some("1500-2000"), (1500, 2000)), (Some(" 1500 - 2000 "), (1500, 2000)), (Some("4000"), (0, 4000)),
             (Some("4001"), usual), (Some("2000-1500"), usual), (Some("many"), usual), (Some(""), usual), (Some("-5"), usual)] {
             assert_eq!(triangle_range(v), want, "{v:?}");
         }
