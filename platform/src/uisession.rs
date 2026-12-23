@@ -511,6 +511,14 @@ impl Session {
         {
             return Err(ExecError::Overlap(format!("the job's buffer {:#x} lies over the base's {:#x}", a.va, b.va)));
         }
+        // Whoever made the job: where the table of its scissors ends, which the GPU writes. With a short one the GPU drops the pass and says nothing.
+        let end = crate::kickopts::changes(j.snap).and_then(crate::kickopts::scissors_end).map_err(ExecError::Region)?;
+        let ta = if j.beside.ta.is_empty() { d.layout.geom_b as u32 } else { j.beside.ta.get(0x50 / 4).copied().unwrap_or(0) };
+        let d3 = |at: usize| j.snap.parts.get("3D").and_then(|w| w.get(at / 4)).copied().unwrap_or(0);
+        let names = [ta, d3(0xa0), d3(0xa8)];
+        if names != [end as u32; 3] {
+            return Err(ExecError::Region(format!("refused: ui-scissors: the table must end at {end:#x}, the commands say {names:08x?}")));
+        }
         let Some([frag, geom, d3]) = ["ctxF", "ctxG", "3D"].map(|p| j.snap.parts.get(p)).into_iter().collect::<Option<Vec<_>>>().and_then(|v| <[_; 3]>::try_from(v).ok()) else {
             return Err(ExecError::VendorData("a job without contexts or 3D command".into()));
         };
@@ -2524,6 +2532,28 @@ pub(crate) mod tests {
             let w = w.lock().unwrap();
             assert_eq!((w.kicks.iter().any(|k| !k.after.is_empty()), w.freed_early), (fences, 0));
         }
+    }
+
+    /// A table of scissors that ends elsewhere than the vendor's would, in either command, is found before any call, whoever made the job.
+    #[test]
+    fn no_job_goes_out_with_a_wrong_table_of_scissors() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        let (w, open) = world();
+        let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 2, tails: true, look: false, append: false, timelines: false, fences: true });
+        let ta = smelt_cmd::build::ta(&jobs[0].0, 0).words;
+        let mut go = |change: &dyn Fn(&mut Desc, &mut Snapshot, &mut Vec<u32>), own: bool| {
+            let (mut d, mut j, mut ta) = (jobs[0].0.clone(), jobs[0].1.clone(), ta.clone());
+            change(&mut d, &mut j, &mut ta);
+            let beside = Beside { ta: if own { &ta } else { &[] }, ..Beside::default() };
+            s.lay(&open, &Job { desc: &d, snap: &j, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside })
+        };
+        let no = |r: Result<u64, ExecError>| matches!(r, Err(ExecError::Region(e)) if e.contains("ui-scissors"));
+        assert!(no(go(&|d, _, _| d.layout.geom_b += 0x80, false)) && no(go(&|_, _, t| t[0x50 / 4] += 0x80, true)));
+        for at in [0xa0, 0xa8] { assert!(no(go(&|_, j, _| j.parts.get_mut("3D").unwrap()[at / 4] += 0x80, false))) }
+        assert_eq!(w.lock().unwrap().calls, 0);
+        assert_eq!([go(&|_, _, _| (), false), go(&|_, _, _| (), true)], [Ok(1), Ok(2)]);
+        std::mem::forget(s);
+        w.lock().unwrap().clear();
     }
 
     /// The job others wait for goes wrong: none of theirs counts, nothing more is sent, and nothing is freed.
