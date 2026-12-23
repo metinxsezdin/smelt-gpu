@@ -684,3 +684,22 @@ Shares of the 161,501 draws of run1's UI part. The list is `compiler/examples/vl
 
 - **A constant times a uniform** takes the constant from the table: no group reads two shared registers in A and B.
 - **Not on the GPU yet:** all of levels 6 and 7.
+
+## 2026-12-24: set4, path blit, path rect and path cubic with our programs on the GPU
+Shadow run, library 678bb734 (own-vert 9b4741c), `SMELT_UI_VERT=5`, session, at most 1000 triangles, iOS's Settings scrolled: 332 of 332 passes EQUAL, 1,444 of 1,502 draws ours.
+- **Shown:** 21 of those passes draw `path_clear`, `path_rect`, `path_cubic` and `path_blit` into colour 0 (`path_blit_frag_lph`), every draw of each with our program (20 of 20 to 39 of 39), all EQUAL. The
+  mask that rect and cubic write to colour 2 is read by path blit, which blends it into colour 0. So the picture depends on the geometry of all three: path blit with its flat colour (43 words), path rect
+  (98) and path cubic (188), and with them the record every 8 instances, the page of parameters, the reciprocal and the sign as a compare.
+- **That it is visible** is read from set2's dump of the same screen, for set4 kept none of these passes: the shape is a switch that is off, 115 by 36 pixels, colour 0.07 at 0.298, 12 curves of
+  which 8 bend, two bars and two blits.
+- **Not shown:** `path_clear`'s geometry. It writes 0 to colour 2 before the mask; if 0 was there already, a clear in the wrong place changes nothing. Nor: path cubic with other shapes than such controls,
+  passes with more than 364 triangles (most of iOS's have 2000 to 3238), and what `vert-domain` and `vert-instances` refuse, which did not occur.
+- set1 and set3 say nothing of paths: Settings had not opened. set2 (level 4) had the vendor's programs for the three.
+
+**The predictions (pred6, pred6b), held against it.** Right: EQUAL, no hang, no wrong slopes, no wrong step; Settings as the place; such passes fit under 1000 triangles. Wrong or missing:
+1. pred6, Q4: "path blit, rect and cubic write colour 2, seldom colour 0". In the passes that matter path blit writes colour 0. Corrected in pred6b before the run.
+2. Not foreseen: path blit's colour is a flat varying (state word `00000400`), which the library pred6 was written for refused. It would have left path blit to the vendor in just those passes, and an EQUAL
+   would have said nothing of it. set2's log showed it, not I.
+3. I had put path rect's and path cubic's varyings down as without perspective in my test; live they are plain smooth ones (`00000003`, `00000006`). The code took both kinds, so nothing came of it.
+4. pred6b's "path_blit alone could be proven today" (said to the coordinator beside it, not in the file) was wrong for the same reason as 2.
+5. Q1 to Q3 name runs at levels 3, 4 and 5; with this library only level 5 was run.
