@@ -1,6 +1,6 @@
 //! ui_census: every render pass of an iOS recording asked of `uilive::plan`, and why it says no.
 //!
-//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared] [--repeat]
+//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared] [--repeat] [--frames]
 //!
 //! RUN_DIR: a call recording with its metallibs (`m0/*.m2vr`, `blobs/`; ~/idroid-m0/run1). Guest data, never in git; this prints counts and
 //! names only. PROFILE.json: a device profile of metal2vulkan (`metal2vulkan-validation/profiles`), for the pipelines' push blocks.
@@ -191,6 +191,8 @@ struct World {
     pipelines: HashMap<u64, Arc<RecPipeline>>,
     /// Those whose own samplers may read levels.
     levels: HashSet<u64>,
+    /// A view -> the texture it is of.
+    views: HashMap<u64, u64>,
     /// Why metal2vulkan gave no push block, by pipeline.
     without: BTreeMap<String, usize>,
     descriptors: HashMap<u64, V>,
@@ -303,6 +305,8 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     }
                 }
                 s if s.starts_with("newTextureViewWithPixelFormat:") => if let Some(base) = w.textures.get(&on) {
+                    let of = *w.views.get(&on).unwrap_or(&on);
+                    w.views.insert(made_id, of);
                     let mut t = base.clone();
                     t.pixel_format = a[0].int().unwrap();
                     if s.contains("levels:slices:") {
@@ -634,6 +638,64 @@ fn repeat(used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
     for (k, x) in differ { println!("REPEAT   from the last of its layout: {k} differs in {x}") }
 }
 
+/// What of a frame can overlap, by the recorded order, and what a frame would take (`--frames`). A pass waits for an earlier one that draws what it samples or loads,
+/// or that samples or draws what it draws. Colour 0 alone: the others are never stored. A view counts as its texture, and any level as all of it.
+/// The times are a model with the phone's numbers (sess12, sess13), in microseconds: the CPU makes one pass after the other; the GPU takes `busy` for a pass and
+/// is done `latency` after the kick when nothing is before it. `texels`: a pass whose copied textures are over 4 MB costs that much more to make.
+fn frames(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
+    struct Job { reads: Vec<u64>, writes: u64, full: bool, big: bool, taken: bool }
+    let mut all: BTreeMap<u64, Vec<Job>> = BTreeMap::new();
+    for p in used {
+        let Some(c0) = p.rec.colors.iter().find(|c| c.index == 0) else { continue };
+        let mut reads: Vec<u64> = p.rec.cmds.iter().filter_map(|c| match c { RecCmd::FragmentTexture { texture, .. } => *texture, _ => None }).collect();
+        reads.sort();
+        reads.dedup();
+        let big: u64 = reads.iter().filter_map(|t| p.rec.textures.get(t)).map(|t| t.width * t.height * 4).sum();
+        if c0.load == 1 { reads.push(c0.texture) }
+        let of = |t: &u64| *w.views.get(t).unwrap_or(t);
+        reads.iter_mut().for_each(|t| *t = of(t));
+        let full = p.rec.textures.get(&c0.texture).is_some_and(|t| t.width * t.height > 1_000_000);
+        all.entry(p.frame).or_default().push(Job { reads, writes: of(&c0.texture), full, big: big > 4_000_000, taken: plan(&p.rec, sampled).is_ok() });
+    }
+    let median = |v: &mut Vec<f64>| { v.sort_by(f64::total_cmp); v.get(v.len() / 2).copied().unwrap_or(0.0) };
+    let deps = |f: &[Job]| -> Vec<Vec<usize>> {
+        (0..f.len()).map(|i| (0..i).filter(|&j| f[i].reads.contains(&f[j].writes) || f[j].writes == f[i].writes || f[j].reads.contains(&f[i].writes)).collect()).collect()
+    };
+    // The frame's end: `fences`: the GPU waits for a dependency, and the CPU for a free slot alone; else the CPU waits before the kick.
+    let time = |f: &[Job], slots: usize, fences: bool, texels: bool| -> f64 {
+        let d = deps(f);
+        let (mut cpu, mut gpu) = (0.0f64, 0.0f64);
+        let mut end = vec![0.0f64; f.len()];
+        for (i, j) in f.iter().enumerate() {
+            let (make, kick) = (if j.full { 700.0 } else { 550.0 } + if texels && j.big { 1300.0 } else { 0.0 }, 120.0);
+            let (busy, latency) = if j.full { (700.0, 1100.0) } else { (350.0, 750.0) };
+            if i >= slots { let mut e: Vec<f64> = end[..i].to_vec(); e.sort_by(f64::total_cmp); cpu = cpu.max(e[i - slots]) }
+            cpu += make;
+            if !fences { cpu = d[i].iter().map(|&k| end[k]).fold(cpu, f64::max) }
+            cpu += kick;
+            let ready = d[i].iter().map(|&k| end[k]).fold(cpu, f64::max);
+            // Behind others the GPU goes on at once; alone, or after a wait for a dependency, it takes the latency.
+            let start = ready.max(gpu);
+            end[i] = if gpu > ready { start + busy } else { ready + if fences && !d[i].is_empty() && ready > cpu { busy } else { latency } };
+            gpu = end[i];
+        }
+        end.iter().copied().fold(0.0, f64::max)
+    };
+    println!("FRAMES {} with a pass; passes a frame -> frames, deps: passes that wait for another, chain: longest, then the model's ms a frame", all.len());
+    for (lo, hi) in [(1, 5), (6, 9), (10, 12), (13, 20), (21, 27), (28, 33), (34, 60), (61, 1000)] {
+        let v: Vec<&Vec<Job>> = all.values().filter(|f| (lo..=hi).contains(&f.len())).collect();
+        if v.is_empty() { continue }
+        let mut col = |f: &dyn Fn(&[Job]) -> f64| median(&mut v.iter().map(|x| f(x)).collect());
+        let chain = |f: &[Job]| { let d = deps(f); let mut c = vec![1usize; f.len()]; for i in 0..f.len() { c[i] = 1 + d[i].iter().map(|&k| c[k]).max().unwrap_or(0) } c.into_iter().max().unwrap_or(0) as f64 };
+        println!("FRAMES {lo:3}-{hi:<4} {:5} frames; taken {:.0}%, full-screen {}, over 4 MB {}; deps {}, chain {}; one at a time {:.1}; 3 slots {:.1}; 3 slots, GPU waits {:.1}; without texel copies: one {:.1}, 3 {:.1}, 3 GPU waits {:.1}, 6 GPU waits {:.1}",
+            v.len(), 100.0 * v.iter().flat_map(|f| f.iter()).filter(|j| j.taken).count() as f64 / v.iter().map(|f| f.len()).sum::<usize>() as f64,
+            col(&|f| f.iter().filter(|j| j.full).count() as f64), col(&|f| f.iter().filter(|j| j.big).count() as f64),
+            col(&|f| deps(f).iter().filter(|d| !d.is_empty()).count() as f64), col(&chain),
+            col(&|f| time(f, 1, false, true)) / 1e3, col(&|f| time(f, 3, false, true)) / 1e3, col(&|f| time(f, 3, true, true)) / 1e3,
+            col(&|f| time(f, 1, false, false)) / 1e3, col(&|f| time(f, 3, false, false)) / 1e3, col(&|f| time(f, 3, true, false)) / 1e3, col(&|f| time(f, 6, true, false)) / 1e3);
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let since: u64 = a.iter().position(|x| x == "--since-frame").map_or(1245, |i| a[i + 1].parse().unwrap());
@@ -654,6 +716,9 @@ fn main() {
     // The host's own present pass is no pass of iOS's.
     let own = |p: &Pass| p.rec.pipelines.values().any(|x| x.vertex.name == "displayPresentVertex");
     let used: Vec<&Pass> = all.iter().filter(|p| p.frame >= since && !own(p)).collect();
+    if a.iter().any(|x| x == "--frames") {
+        return frames(&w, &used, sampled);
+    }
     if a.iter().any(|x| x == "--repeat") {
         return repeat(&used, sampled);
     }
