@@ -87,6 +87,8 @@ pub(crate) mod draw {
             pub hidden: Option<&'a [(u64, u64, u64, &'static str)]>,
             /// TA command words in place of `build::ta(d)`; +0xa0 gets the sync prim's firmware address.
             pub ta: Option<&'a [u32]>,
+            /// Where `SMELT_KICK=spill` puts the spill buffer of a job that names one itself.
+            pub spill: Option<(u64, u64)>,
             /// Texture-state heap entries (va, words), written before the kick.
             pub tex_state: &'a [(u64, Vec<u32>)],
             /// More host mappings wrapped like the target (va, host address, bytes): the guest texture.
@@ -238,7 +240,9 @@ pub(crate) mod draw {
                 }
             }
             let mut d3_words = snap.parts["3D"].clone();
-            let spill = if change.spill {
+            let spill = if let (true, Some((va, size))) = (change.spill, extra.spill) {
+                Some(smelt_kmd::SpillBuffer::new(&mem, va, size)?)
+            } else if change.spill {
                 let s = crate::kickopts::spill(d.target.width, d.target.height).map_err(|e| JobError::Kmd(input(e)))?;
                 s.command(&mut d3_words);
                 let state = bufs.iter().find(|b| b.va() <= s.state.0 && s.state.0 + 32 <= b.va() + b.size()).ok_or_else(|| input("no page for the spill buffer's image state"))?;
@@ -259,14 +263,18 @@ pub(crate) mod draw {
             crate::uisession::lap("clean");
             let timing = {
                 let (tla, tl3) = (Timeline::new(dev, "rawtri-TA")?, Timeline::new(dev, "rawtri-3D")?);
-                let ta = match extra.ta {
+                let mut ta_words = match extra.ta {
                     Some(w) => {
                         let mut w = w.to_vec();
                         *w.get_mut(0xa0 / 4).ok_or_else(|| input("TA command too short"))? = sync.fw_addr() + 0x10;
-                        bytes(&w)
+                        w
                     }
-                    None => smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).bytes(),
+                    None => smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).words,
                 };
+                if change.round8 {
+                    crate::kickopts::round8(d.target.width, d.target.height, &mut ta_words, &mut d3_words).map_err(|e| JobError::Kmd(input(e)))?;
+                }
+                let ta = bytes(&ta_words);
                 let d3 = bytes(&d3_words);
                 let t0 = Instant::now();
                 let t0_ns = smelt_kmd::transport::monotonic_ns();
@@ -1087,6 +1095,8 @@ pub struct Replay {
     pub hidden: Vec<(u64, u64, u64, &'static str)>,
     pub ta: Vec<u32>,
     pub tex_state: Vec<(u64, Vec<u32>)>,
+    /// A capture's own spill buffer, for `SMELT_KICK=spill`: address and bytes. Its commands and programs name it already.
+    pub spill: Option<(u64, u64)>,
 }
 
 /// Own-run limits until the partial-render store program is built and checked (ATTACH-NOTES 16).
@@ -1526,6 +1536,7 @@ impl PvrExecutor {
         let extra = draw::job::Extra {
             hidden: (!r.hidden.is_empty()).then_some(r.hidden.as_slice()),
             ta: (!r.ta.is_empty()).then_some(r.ta.as_slice()),
+            spill: r.spill,
             tex_state: &r.tex_state,
             imports: &imports,
             target_dmabuf: screen,

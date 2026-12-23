@@ -5,6 +5,8 @@
 //! - `spill`: a spill buffer the way the vendor makes it (capui2): 32 MiB backed on demand, handed to the kick, with the two bits of the 3D command
 //!   that come with it and its image state. 780x1740 and 832x1792 with 16 bytes a pixel in the tile, iOS's three colours or two of RGBA16F.
 //! - `tails`: the tail pointers of the data set that is used in the buffer behind the TA's, as the vendor has them at these sizes.
+//! - `round8`: the render size in the TA and the 3D command rounded up to 8, 784x1744 for 780x1740, with the scales that follow it, as in 23 captures
+//!   of the vendor's into a target like ours (pitch 3120): what is stored is cut by the target's image state, so nothing goes past it.
 //! - `local=HEX:HEX`: the pass's own free list, pages at the start and at most (the vendor's: 4a:60). Its buffer has room for 0x400.
 //! - `global=HEX`: the common free list's pages at the start (the vendor's: 200), of at most 0x10000.
 
@@ -14,11 +16,12 @@ use std::sync::OnceLock;
 pub struct Change {
     pub spill: bool,
     pub tails: bool,
+    pub round8: bool,
     pub local: (u32, u32),
     pub global: u32,
 }
 
-const VENDORS: Change = Change { spill: false, tails: false, local: (0x4a, 0x60), global: 0x200 };
+const VENDORS: Change = Change { spill: false, tails: false, round8: false, local: (0x4a, 0x60), global: 0x200 };
 
 impl Change {
     pub fn is_vendors(&self) -> bool {
@@ -33,6 +36,7 @@ fn parse(v: &str) -> Result<Change, String> {
         match w.split_once('=') {
             None if w == "spill" => c.spill = true,
             None if w == "tails" => c.tails = true,
+            None if w == "round8" => c.round8 = true,
             Some(("local", x)) => {
                 let (a, b) = x.split_once(':').ok_or("SMELT_KICK: local=START:MOST")?;
                 c.local = (hex(a)?, hex(b)?);
@@ -53,6 +57,18 @@ fn parse(v: &str) -> Result<Change, String> {
 pub fn get() -> Result<Change, String> {
     static C: OnceLock<Result<Change, String>> = OnceLock::new();
     C.get_or_init(|| std::env::var("SMELT_KICK").map_or(Ok(VENDORS), |v| parse(&v))).clone()
+}
+
+/// `round8`: TA +0x84 and the 3D command's words from +0x68 on, as the vendor has them for this size (capui2, capui4). The two must agree.
+pub fn round8(w: u32, h: u32, ta: &mut [u32], d3: &mut [u32]) -> Result<(), String> {
+    const SIZE: u32 = 1743 << 16 | 783;
+    if (w, h) != (780, 1740) || ta[0x84 / 4] != 1739 << 16 | 779 || d3[0x68 / 4] != ta[0x84 / 4] || d3[0x6c / 4] != ta[0x84 / 4] {
+        return Err(format!("SMELT_KICK: round8: {w}x{h} with {:08x} and {:08x}", ta[0x84 / 4], d3[0x68 / 4]));
+    }
+    ta[0x84 / 4] = SIZE;
+    (d3[0x68 / 4], d3[0x6c / 4]) = (SIZE, SIZE);
+    d3[0x74 / 4..0x8c / 4].copy_from_slice(&[0x39b3_2fd1, 0x3921_1a8d, 0x3b10_c90b, 0x3a82_2c89, 0x4605_ded6, 0x4694_e590]);
+    Ok(())
 }
 
 /// pm4's image state of its own spill buffer, the second element of the images' array: its programs name it, and so do our jobs' (`uipass`).
@@ -112,7 +128,7 @@ mod tests {
     #[test]
     fn the_switch_is_read_strictly() {
         assert!(parse("").unwrap().is_vendors());
-        assert_eq!(parse("spill, tails").unwrap(), Change { spill: true, tails: true, ..VENDORS });
+        assert_eq!(parse("spill, tails,round8").unwrap(), Change { spill: true, tails: true, round8: true, ..VENDORS });
         assert_eq!(parse("local=200:300,global=2000").unwrap(), Change { local: (0x200, 0x300), global: 0x2000, ..VENDORS });
         for bad in ["spil", "local=200", "local=0:60", "local=60:4a", "local=200:400", "global=100", "global=9000", "global=x", "spill=1"] { assert!(parse(bad).is_err(), "{bad}") }
     }
@@ -139,6 +155,16 @@ mod tests {
                 let l = log.lines().rfind(|l| l.starts_with("CMD 130.10 3D ")).unwrap().split(' ').nth(4).unwrap();
                 (0..l.len() / 8).map(|i| u32::from_str_radix(&l[8 * i..8 * i + 8], 16).unwrap().swap_bytes()).collect()
             };
+            if (w, h) == (780, 1740) {
+                // round8 on the exact size gives the vendor's words, in both commands.
+                let ta = log.lines().rfind(|l| l.starts_with("CMD 130.10 TA ")).unwrap().split(' ').nth(4).unwrap();
+                let ta: Vec<u32> = (0..ta.len() / 8).map(|i| u32::from_str_radix(&ta[8 * i..8 * i + 8], 16).unwrap().swap_bytes()).collect();
+                let (mut a, mut b) = (ta.clone(), d3.clone());
+                (a[0x84 / 4], b[0x68 / 4], b[0x6c / 4]) = (1739 << 16 | 779, 1739 << 16 | 779, 1739 << 16 | 779);
+                b[0x74 / 4..0x8c / 4].fill(0);
+                round8(w, h, &mut a, &mut b).unwrap();
+                assert_eq!((a, b), (ta, d3.clone()), "{job}");
+            }
             let mut ours = d3.clone();
             (ours[0x220 / 4], ours[0x1f0 / 4]) = (d3[0x220 / 4] & !0x8_0000, 0x1000_0001);
             s.command(&mut ours);
