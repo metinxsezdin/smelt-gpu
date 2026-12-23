@@ -32,6 +32,7 @@ pub mod uimips;
 #[cfg(feature = "hybrid")]
 pub mod uipass;
 pub mod uisession;
+pub mod uipool;
 #[cfg(feature = "hybrid")]
 pub mod uiown;
 #[cfg(feature = "ui")]
@@ -40,6 +41,8 @@ pub mod uicache;
 pub mod uilive;
 #[cfg(feature = "ui")]
 pub mod uiqueue;
+#[cfg(feature = "ui")]
+pub mod uireplay;
 #[cfg(feature = "ui")]
 pub mod uishared;
 #[cfg(feature = "ui")]

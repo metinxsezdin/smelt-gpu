@@ -144,6 +144,12 @@ impl IosBase {
 
 /// `blocks` written into a copy of `snap` (see [`IosBase::assemble`]).
 pub fn assemble_on(snap: &Snapshot, blocks: &[IosBlock]) -> Result<(Snapshot, usize, usize), String> {
+    let mut s = snap.clone();
+    assemble_in(&mut s, blocks).map(|(n, changed)| (s, n, changed))
+}
+
+/// [`assemble_on`] in place. After an error some of the blocks may be written.
+pub fn assemble_in(s: &mut Snapshot, blocks: &[IosBlock]) -> Result<(usize, usize), String> {
     {
         let span = |b: &IosBlock| (b.va, b.va + 4 * b.words.len() as u64);
         for (i, a) in blocks.iter().enumerate() {
@@ -154,7 +160,6 @@ pub fn assemble_on(snap: &Snapshot, blocks: &[IosBlock]) -> Result<(Snapshot, us
                 }
             }
         }
-        let mut s = snap.clone();
         let (mut n, mut changed) = (0, 0);
         for b in blocks {
             let (i, at) = s.find(b.va, b.words.len())
@@ -166,7 +171,7 @@ pub fn assemble_on(snap: &Snapshot, blocks: &[IosBlock]) -> Result<(Snapshot, us
             }
             n += b.words.len();
         }
-        Ok((s, n, changed))
+        Ok((n, changed))
     }
 }
 

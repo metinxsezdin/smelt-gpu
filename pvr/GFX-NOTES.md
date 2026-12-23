@@ -516,3 +516,14 @@ the phone folder /data/local/tmp/pvrfrag was deleted. Patch files: scratchpad `f
 - Measured: 0x21 * 0.5 gives 0x10, as in f09 (rounding of halves still not settled).
 - Ours: the choice and mix of instructions in G0-G3. Still the vendor's: the pixel write (G4), the end group, and the words of the `* 0.5` groups (copied, not decoded).
 - This replaces the earlier note that no patched render had been run.
+
+## The fences a kick is told to check: never used in any capture (2026-12-23, offline)
+Every IOCTL line of the logs under `$PVRSP` (307 files with a kick; `out/`-like folders, no build trees): 294 x 130.10, 320 x 137.4, 7 x 129.8, inputs whole.
+- `hCheckFence` and `hCheckFence3D` of 130.10 (+176, +180), the check fence of 137.4 and 129.8 (+72) and the export fence of both (+76): **-1 in all 621.**
+- That says nothing about whether they work. All 314 times two kicks follow each other in a log (274 a copy after a render, 40 a render after a copy), a `poll` between them had already seen the first
+  one's fence signalled: our capture programs wait on the CPU, so the driver never had a kick to make wait. The two were on different timelines each time.
+- Beside them: no sync PMRs in any kick; sync prim updates 1 (3D), 0 (TA fence), 1 (TA) in every 130.10, none in 137.4 and 129.8. After each 130.10 the driver merges its two
+  fences into one sync file (0xc0303e03, SYNC_IOC_MERGE, on the 3D fence with the TA fence, 294 of 294): what a kick gives back is an ordinary sync file.
+- iOS's own kicks were never logged: the grabs keep the memory calls and the kick's buffers, not 130.10's input.
+What would show it: a capture with two submits in flight, the second waiting for the first by a semaphore (vendor driver, iOS off); or one log line with the two words in `vendorgrab`'s interposer
+while iOS runs, where passes do depend on each other.

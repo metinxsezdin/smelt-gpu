@@ -61,8 +61,8 @@ GPU time is start to end of a whole command buffer: it cannot be split into rend
 
 ### 1c. The compute, exactly
 - **backboardd** has two kernels only, `compute_average_luma` and `compute_sum_luma` [M run1; all2 also makes 2 compute pipelines there]. Groups of 32x32 threads, 2x1 or 1x1 of them, then one group of one thread.
-  Both use threadgroup memory. The second dispatch most likely needs the first's result [G].
-- Our builder refuses all of that by name: a group's height other than 1 [C smelt-cmd/src/compute.rs:157], threadgroup memory (:171), a barrier between dispatches (:141). Not looked at: textures read by a kernel.
+  Both use threadgroup memory: 16,384 bytes and 16 [M run1]. The first reads one picture; the second is bound to the buffer range the first wrote, so it needs its result [M run1].
+- Our builder refuses all of that by name: a group's height other than 1 [C smelt-cmd/src/compute.rs:157], threadgroup memory (:171), a barrier between dispatches (:141). A picture read by a kernel was never captured. The package `capluma` asks for all of it (COMPUTE-NOTES.md).
 - **cameracaptured** at boot: run1 bound 37 kernels of 814 distinct pipelines (COMPUTE-NOTES). Its 431-dispatch buffer matches two matrix kernels (216 + 215 in run1).
   Two of the 37 need imageblocks. What breaks without it is not known; the Camera app was opened in one run only (ui8), with no line of its own.
 - Conflict: `docs/gpu/powervr.md` reports about 15 dispatches **a frame** in App Library drags on this phone (2026-12-12). No run of ours shows more than 12 a window. Another iOS or iDroid version, or nobody opened it [G].
@@ -108,7 +108,7 @@ Order by what blocks a whole frame, then a whole process, not by GPU time. One p
 | M0 | **The replay frame** of section 4 | Smallest proof of a frame without Vulkan; stands on nothing below, blocks nothing | none: the recorded jobs are here | a build; phone, iOS off |
 | 0 | Counting: `--trace` once, then the ops line | Cheap; decides 6, 7 and 10 | an iOS-on run | phone (iOS on); a build for the line |
 | 1 | **Memory: Smelt's rows as the home of iOS's textures.** Targets first, then sources. Linear textures over buffers (icons, glyphs) by mapping their pages; render targets in memory of ours | Everything after it stands on it; also the pace (jobs that copy many texels spend 5 to 11 ms on it [N PHONE-RUNS, sess9]) | sampling a wrapped guest page in a real job; a target not at the fixed address (refused: 14 bits known); iOS's mip chains in shared memory | Mac design, build, phone (iOS on, shadow) |
-| 2 | **Order: events, fences, commit order around our jobs** | A frame has several command buffers that wait for each other; today every job is waited for on the CPU | whether a kick waits for another job's fence: all three kinds of kick have a field for a fence to check (`check_ta`, `check_3d`, `check_fence`), always -1 so far [C smelt-kmd/src/gpu.rs:166,288,328]; look for other values in the existing call logs, then one iOS-off test | Mac first; then iOS off |
+| 2 | **Order: events, fences, commit order around our jobs** | A frame has several command buffers that wait for each other; today every job is waited for on the CPU | whether a kick waits for another job's fence: all three kinds of kick have a field for a fence to check (`check_ta`, `check_3d`, `check_fence`), always -1 so far [C smelt-kmd/src/gpu.rs:166,288,328]; no other value in 621 logged kicks, and no log had two in flight (GFX-NOTES.md, end): a capture with two dependent submits, or one iOS-off test | Mac first; then iOS off |
 | 3 | **Remaining render shapes**: over 1,000 triangles, 542, RG8, ASTC, lines, then depth + RG32F, 554, 110, 4 samples | Lifts whole frames from 50 to 92 % (1e) in this order | triangles: phone steps written in UI-PASSES-PLAN, no capture; 542, ASTC in rows, lines: a capture each; depth: capui2 | captures iOS off; the first by shadow runs |
 | 4 | **Present without a swapchain**: own ring of AHardwareBuffers, handles sent by gpu-host | Needed for any frame without Vulkan; no new decoding, since drawing into such a buffer is proven | release fences from the app; what the screen's colour space needs | build, phone (iOS on, **replace: user's yes**) |
 | 5 | **Drawing in Vulkan's stead** (turns, `instead`) | The first real relief for the GPU, and the test of 1 and 2 under iOS | runs 5 to 7 of SHARED-TARGETS.md; the zero where a `dontcare` pass draws nothing | phone, **user's yes each time** |
@@ -131,9 +131,10 @@ Sources: 163 textures in all; three quarters of the uses are linear textures ove
 **M0: one whole frame, iOS off, no Vulkan call at all. The smallest step.**
 Composite, then the display's pass that samples it, two jobs in a row in one program, from recorded jobs (they hold their programs); the picture compared with Vulkan's.
 - Already there: `replay1` sent one 88-draw composite that way, alone, in 2.9 ms after the kick; its source names no Vulkan call [C platform/examples/ui_replay.rs].
-  Two composites are recorded whole, with the earlier picture and Vulkan's result: `shadow1/out/own4/smelt-ui/equal-2` and `out/ui9/smelt-ui/equal-3`. So no new iOS run is needed. The display's pass came out equal on the phone (ui5, all1, all2), but
+  Composites are recorded whole, with the earlier picture and Vulkan's result. Best is `shadow1/out/turn4/smelt-ui/equal-3` (Vulkan changed 295,216 pixels, in colour). Not ui9's `equal-3`:
+  it changes no pixel, so it proves nothing. No new iOS run is needed. The display's pass came out equal on the phone (ui5, all1, all2), but
   the ones I looked at were the grey boot logo, where exchanged red and blue would not show.
-- In the way: `ui_replay` gives no earlier picture (the pass loads) and compares nothing; it takes BGRA8 jobs only, and the display's is RGBA8; the second job must read the first's target. I see no new decoding in it [G].
+- Built since, not run: `ui_replay --chain` gives the earlier picture, compares, and lets the display's RGBA8 job sample the first job's target (`pvr/sh/run_replay.sh`). I see no new decoding in it [G].
 - Needs: a small change to `ui_replay`, one build, one iOS-off run with GPU submits of ours (ask the user: the standing yes names shadow mode). It proves the GPU side only, not iDroid's.
 
 **M1: a run of idle home-screen frames under iOS that Vulkan does not draw.** Hook, turns `instead`, our present.

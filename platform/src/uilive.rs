@@ -890,6 +890,11 @@ pub fn content(picture: &[u8], bytes: usize) -> (usize, usize) {
     (p().collect::<std::collections::HashSet<_>>().len(), p().filter(|p| p.iter().any(|&b| b != 0)).count())
 }
 
+/// How many pixels of `bytes` bytes each differ between two pictures of one size.
+pub fn changed(before: &[u8], after: &[u8], bytes: usize) -> usize {
+    before.chunks_exact(bytes).zip(after.chunks_exact(bytes)).filter(|(a, b)| a != b).count()
+}
+
 /// Two pictures of `w` pixels a row, tight.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Difference {
@@ -1244,6 +1249,9 @@ impl Worker {
         lap("compare");
         if bare > 0 { say!("submit {n}: {bare} of {count} pixels of a pass with undefined contents are covered by no draw: not compared") }
         if let Some(l) = uisession::line() { say!("submit {n}: {l}") }
+        // What the pass changed. A pass that loads and changed nothing comes out equal although the GPU drew nothing.
+        let earlier = before.as_deref().filter(|b| laid.is_none() && b.len() == theirs.len());
+        let touched = earlier.map(|b| changed(b, &theirs, pixel));
         let moved = if d.pixels == 0 { 0 } else {
             // Buffers written between the end of the pass on the GPU and now.
             p.buffers.iter().zip(&buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
@@ -1254,7 +1262,7 @@ impl Worker {
                 s.counts.equal += 1;
                 // A picture of one colour does not show that we draw.
                 s.equal_clears[half as usize] += (!p.load && colours > 1) as u32;
-                if colours > 1 && !half { // no turn for RGBA16F: `turn` compares four bytes a pixel
+                if colours > 1 && touched != Some(0) && !half { // no turn for RGBA16F: `turn` compares four bytes a pixel
                     s.equal_shapes.insert(p.shape.clone());
                 }
             } else {
@@ -1262,6 +1270,12 @@ impl Worker {
                 s.counts.different += 1;
                 s.counts.worst = (s.counts.worst.0.max(d.pixels), s.counts.worst.1.max(d.most));
             }
+        }
+        if d.pixels > 0 && earlier.is_some_and(|b| changed(b, &ours, pixel) == 0) {
+            say!("submit {n}: DROPPED: smelt's picture is the earlier one in every pixel, though the fence came: the GPU drew nothing (REVIEW-INTO.md, A1)");
+        }
+        if let Some(t) = touched.filter(|_| d.pixels == 0) {
+            say!("submit {n}: the pass changed {t} pixels{}", if t == 0 { ": equal says nothing" } else { "" });
         }
         if d.pixels == 0 {
             say!("submit {n}: EQUAL, {} pixels: {colours} colours, {filled} pixels not zero{}", count, if colours < 2 { " (says nothing)" } else if !half && grey(&theirs) { " (all grey: red and blue may be exchanged)" } else { "" });
@@ -1307,6 +1321,7 @@ impl Worker {
             }
             self.shared(t, &pass, &theirs, before.as_deref());
         }
+        crate::uipool::give(finished);
         Ok(())
     }
 
@@ -1887,6 +1902,7 @@ pub(crate) mod tests {
         assert_eq!(content(&[[0; 4]; 6].concat(), 4), (1, 0));
         assert_eq!(content(&[[0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 9]].concat(), 4), (3, 3));
         assert_eq!(content(&[[0; 8], [0, 0, 0, 0, 0, 0, 0, 1]].concat(), 8), (2, 1));
+        assert_eq!((changed(&[1, 2, 3, 4, 5, 6, 7, 8], &[1, 2, 3, 4, 5, 6, 7, 9], 4), changed(&[1; 16], &[1; 16], 8)), (1, 0));
         assert!(grey(&[[7, 7, 7, 1], [0; 4]].concat()) && !grey(&[[7, 7, 7, 1], [7, 7, 8, 1]].concat()));
     }
 
