@@ -6,11 +6,21 @@
 //! 780x1740 BGRA8 in rows of 3120 bytes, and [`source`] refuses an entry that says anything else.
 //!
 //! **RGBA8's channel order: red is the first byte.** shadow110 drew the display's pass of iOS's home screen (86,074 colours) with this target state,
-//! and the bytes were those of Vulkan's own image of that format, red and blue apart. The recordings of the UI path do not show it: all their
-//! pictures of the display are the grey boot logo. [`shown`] says of a picture whether it can tell the two orders apart.
+//! and the bytes were those of Vulkan's own image of that format, red and blue apart; so were late2's passes 3030 and 3054, live and in 58,000 colours.
+//! The display's other recordings are the grey boot logo. [`shown`] says of a picture whether it can tell the two orders apart.
 //!
-//! **The display's filter.** Its shader samples with a linear filter at the texels' middle, but for the rounding of the coordinate. So the picture is
-//! not a copy: Vulkan's own of the boot logo is one off in 500 of 1,357,200 pixels, and never more (own4's `equal-1`, source and result).
+//! **The display's filter.** Its shader samples with a linear filter at the texels' middle, but the coordinate comes out a hair before it, so the texel to
+//! the left and the one above get 1/256 each, or nothing. So the display's picture is not a copy, and a channel can be two off its texel where both
+//! neighbours are far from it. Read off four pictures, three of them Vulkan's own (late2's `equal-3` and `equal-4`, own4's `equal-1`) and m0a's:
+//!
+//! | | one off | two off | furthest from the filter's unrounded value |
+//! |---|---|---|---|
+//! | late2 `equal-3`, Vulkan | 6,324 | 9 | 0.581 |
+//! | late2 `equal-4`, Vulkan | 6,583 | 9 | 0.581 |
+//! | own4 `equal-1`, Vulkan | 500 | 0 | 0.556 |
+//! | m0a, ours alone | 9,739 | 13 | 0.593 |
+//!
+//! [`shown`] judges by the last column, not by a count of steps.
 
 use std::sync::Arc;
 
@@ -72,7 +82,7 @@ pub fn source(s: &Snapshot) -> Result<u64, String> {
     }
     let va = entries[0][2] as u64 | (entries[0][3] as u64 & 0xff) << 32;
     let t = Texture { format: BGRA8 as u32, swizzle: [2, 3, 4, 5], width: TARGET.0, height: TARGET.1, word: 0, levels: 1, bytes: Arc::default() };
-    let want = uipass::image(&t, va, Some(&Span { va, size: PAGES, row: TARGET.0 }))?;
+    let want = uipass::image(&t, va, Some(&Span { va, size: PAGES, row: TARGET.0, placed: false }))?;
     if va % 0x1000 != 0 || entries[0] != want {
         return Err(format!("refused: chain-source: the picture's entry {:08x?} is not that of 780x1740 BGRA8 in rows of 3120 bytes", entries[0]));
     }
@@ -149,7 +159,7 @@ pub fn show(kicker: &mut ReplayKicker, s: &Second, picture: Arc<HostRegion>) -> 
     if picture.len() as u64 != PAGES {
         return Err(Step::Refuse(format!("chain-source: a picture of {:#x} bytes", picture.len())));
     }
-    kicker.kick_beside(&s.desc, &s.job, Vec::new(), &[(s.va, picture)], None, None)
+    kicker.kick_beside(&s.desc, &s.job, Vec::new(), &[(s.va, picture)], &[], None, None, None)
 }
 
 /// How many pixels two pictures differ in.
@@ -259,27 +269,55 @@ pub fn exchanged(picture: &[u8]) -> Vec<u8> {
     p
 }
 
-/// What the display's RGBA8 picture says when `frame` (BGRA8) was the picture it sampled: right if every channel is at most one off, the most its filter
-/// ever was in the recording (module doc), and if the picture could have shown red and blue the wrong way round.
+/// How far, in 65536ths of a step, a channel of the display's picture may lie from the filter's unrounded value: half a step for the rounding to eight bits,
+/// and an eighth for what the filter itself rounds. The furthest seen is 0.593 (module doc).
+const NEAR: i32 = 5 * 65536 / 8;
+
+/// Pixels of `ours` that are not `want`'s texel as the display's filter gives it (module doc), the most a channel is off what it could be (65536ths), and
+/// the first such pixel.
+fn misfits(want: &[u8], ours: &[u8]) -> (usize, i32, Option<(usize, usize)>) {
+    let w = TARGET.0 as usize;
+    let (p, o) = (want.as_chunks::<4>().0, ours.as_chunks::<4>().0);
+    let (mut n, mut most, mut first) = (0, 0, None);
+    for (i, got) in o.iter().enumerate() {
+        let (a, left, up) = (p[i], if i % w > 0 { 1 } else { 0 }, if i >= w { w } else { 0 });
+        let off = |lx: i32, ly: i32| (0..4).map(|c| {
+            let t = |k: usize| p[i - k][c] as i32;
+            let v = (256 - ly) * ((256 - lx) * t(0) + lx * t(left)) + ly * ((256 - lx) * t(up) + lx * t(up + left));
+            (got[c] as i32 * 65536 - v).abs()
+        }).max().unwrap();
+        let d = if *got == a { 0 } else { [(0, 0), (1, 0), (0, 1), (1, 1)].into_iter().map(|(x, y)| off(x, y)).min().unwrap() };
+        most = most.max(d);
+        if d > NEAR {
+            n += 1;
+            first.get_or_insert((i % w, i / w));
+        }
+    }
+    (n, most, first)
+}
+
+/// What the display's RGBA8 picture says when `frame` (BGRA8) was the picture it sampled: right if every pixel is what its filter can give, and if the
+/// picture could have shown red and blue the wrong way round.
 pub fn shown(frame: &[u8], ours: &[u8]) -> (String, bool) {
     if frame.len() != ours.len() {
         return (format!("DIFFERENT, {} bytes against {}", ours.len(), frame.len()), false);
     }
     let want = exchanged(frame);
-    let (d, wrong) = (difference(&want, ours, TARGET.0), difference(frame, ours, TARGET.0));
+    let (d, changed) = (misfits(&want, ours), apart(&want, ours));
+    let wrong = misfits(frame, ours);
     let (colours, _) = content(frame, 4);
-    let tells = d.most <= 1 && wrong.most > 1;
+    let tells = d.0 == 0 && wrong.0 > 0;
     let order = if tells {
-        format!("red first; blue first would be off in {} pixels, at most by {}", wrong.pixels, wrong.most)
-    } else if wrong.most <= 1 && d.most > 1 {
+        format!("red first; blue first would be wrong in {} pixels", wrong.0)
+    } else if wrong.0 == 0 && d.0 > 0 {
         "RED AND BLUE EXCHANGED".into()
-    } else if d.most <= 1 {
+    } else if d.0 == 0 {
         "NOT SHOWN which of red and blue is first: the picture has no colour that tells".into()
     } else {
-        "neither order".into()
+        format!("the first at {:?}; {}", d.2, off(&difference(&want, ours, TARGET.0), &want, ours))
     };
-    let how = if d.pixels == 0 { "every pixel as sampled".into() } else { off(&d, &want, ours) };
-    (format!("{}, {} pixels, {colours} colours: {how}; {order}", if d.most <= 1 { "RIGHT WITHIN ONE" } else { "DIFFERENT" }, want.len() / 4), tells)
+    (format!("{}, {} pixels, {colours} colours: {} the filter cannot give, {changed} it changed, the furthest {:.3} of a step from its unrounded value; {order}",
+        if d.0 == 0 { "RIGHT" } else { "DIFFERENT" }, want.len() / 4, d.0, d.1 as f64 / 65536.0), tells)
 }
 
 #[cfg(test)]
@@ -372,16 +410,29 @@ mod tests {
         }
     }
 
-    /// What the module doc says of the filter and of the grey logo, from the recording: Vulkan's picture and the one it sampled.
+    /// The module doc's table, from the recordings: Vulkan's pictures and the ones they sampled, and m0a's.
     #[test]
-    fn the_displays_filter_is_at_most_one_off() {
-        let Some((s, theirs)) = job(DISPLAY, "vulkan.bgra") else { return println!("SKIP: no {DISPLAY}") };
-        let frame = held(&s, source(&s).unwrap(), BYTES).unwrap();
-        let d = difference(&exchanged(&frame), &theirs, TARGET.0);
-        assert_eq!((d.pixels, d.by_one, d.most), (500, 500, 1));
-        assert!(grey(&theirs));
-        let (line, right) = shown(&frame, &theirs);
-        assert!(line.starts_with("RIGHT WITHIN ONE") && line.contains("NOT SHOWN") && !right, "{line}");
+    fn the_displays_filter_gives_the_left_and_upper_texel_a_256th() {
+        let mut seen = vec![];
+        for (run, ones, twos, colour) in [("late2/smelt-ui/equal-3", 6324, 9, true), ("late2/smelt-ui/equal-4", 6583, 9, true), (DISPLAY, 500, 0, false)] {
+            let Some((s, theirs)) = job(run, "vulkan.bgra") else { println!("SKIP: no {run}"); continue };
+            seen.push((run, held(&s, source(&s).unwrap(), BYTES).unwrap(), theirs, ones, twos, colour));
+        }
+        let m0a = PathBuf::from(std::env::var("PVRSP").unwrap_or_default()).join("hybrid/shadow1/out/m0a");
+        if let (Ok(frame), Ok(ours)) = (std::fs::read(m0a.join("picture.bgra")), std::fs::read(m0a.join("display.rgba"))) { seen.push(("m0a", frame, ours, 9739, 13, true)) }
+        for (run, frame, got, ones, twos, colour) in &seen {
+            let d = difference(&exchanged(frame), got, TARGET.0);
+            assert_eq!((d.by_one, d.pixels - d.by_one, d.most), (*ones, *twos, 1 + (*twos > 0) as u32), "{run}");
+            let (line, right) = shown(frame, got);
+            println!("REPLAY {run}: {line}");
+            assert!(line.starts_with("RIGHT, ") && right == *colour && line.contains(if *colour { "red first" } else { "NOT SHOWN" }), "{run}: {line}");
+            // The same picture a pixel to the right, or with one channel three off, is not what the filter gives.
+            assert!(!shown(frame, &[&got[got.len() - 4..], &got[..got.len() - 4]].concat()).0.starts_with("RIGHT"));
+            let mut o = got.clone();
+            let i = o.iter().position(|&b| (3..250).contains(&b)).unwrap();
+            o[i] += 3;
+            assert!(shown(frame, &o).0.starts_with("DIFFERENT"), "{run}");
+        }
     }
 
     /// The chain on a kernel that draws nothing: the second job goes out once, with the first one's own pages where its picture was, and with every other
@@ -478,8 +529,6 @@ mod tests {
         let frame: Vec<u8> = (0..BYTES / 4).flat_map(|i| [(i % 200) as u8, 7, 250, 255]).collect();
         let mut ours = exchanged(&frame);
         assert!(shown(&frame, &ours).1);
-        ours[0] -= 1;
-        assert!(shown(&frame, &ours).1 && shown(&frame, &ours).0.contains("1 pixels (1 by one)"));
         ours[0] -= 1;
         assert!(!shown(&frame, &ours).1 && shown(&frame, &ours).0.starts_with("DIFFERENT"));
         assert!(!shown(&frame, &frame).1 && shown(&frame, &frame).0.contains("EXCHANGED"));

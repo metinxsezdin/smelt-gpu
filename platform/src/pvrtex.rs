@@ -87,6 +87,7 @@ pub fn const_src(w: BlockWord) -> ConstSrc {
         BlockWord::F32 { binding, byte } => ConstSrc::F32 { binding, byte },
         BlockWord::HalfToF32 { binding, byte } => ConstSrc::HalfToF32 { binding, byte },
         BlockWord::Bits(x) => ConstSrc::Bits(x),
+        BlockWord::Flag { binding, byte, bits, mask, set } => ConstSrc::Flag { binding, byte, bits, mask, set },
     }
 }
 

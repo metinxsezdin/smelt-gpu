@@ -64,13 +64,13 @@ pub fn run(exec: &PvrExecutor, links: &[Link], wait: Wait) -> Result<Ran, ExecEr
     let lay = |l: &Link, last: Option<u64>, wait: Wait| -> Result<u64, ExecError> {
         let after: Vec<u64> = last.into_iter().filter(|_| wait != Wait::None).collect();
         exec.ui_lay(&Job { desc: l.desc, snap: l.job, fill: Some(UNWRITTEN), before: l.before.map(|b| (b, ROW, l.desc.target.row_pitch() as usize)), after: &after, anew: false,
-            changes: None, source: l.source.zip(last).map(|(va, job)| Source { va, len: PAGES, job }), unordered: wait == Wait::None })
+            changes: None, source: l.source.zip(last).map(|(va, job)| Source { va, len: PAGES, job }), unordered: wait == Wait::None, beside: Default::default() })
     };
     if wait != Wait::Cpu {
         let mut held: Vec<u64> = Vec::new();
         for l in links.iter().take(SLOTS) {
             let t = lay(l, held.last().copied(), Wait::Cpu)?;
-            exec.ui_kick(t)?;
+            exec.ui_kick(t, None)?;
             exec.ui_wait(t)?;
             held.push(t);
         }
@@ -95,7 +95,7 @@ pub fn run(exec: &PvrExecutor, links: &[Link], wait: Wait) -> Result<Ran, ExecEr
         last = Some(t);
     }
     for &t in &flying {
-        exec.ui_kick(t)?;
+        exec.ui_kick(t, None)?;
     }
     for l in &links[first..] {
         // One slot is the composite's, one is read by the oldest job on its way, one is for this job.
@@ -103,7 +103,7 @@ pub fn run(exec: &PvrExecutor, links: &[Link], wait: Wait) -> Result<Ran, ExecEr
             take(&mut flying)?;
         }
         let t = lay(l, last, wait)?;
-        exec.ui_kick(t)?;
+        exec.ui_kick(t, None)?;
         flying.push_back(t);
         last = Some(t);
     }

@@ -455,18 +455,33 @@ mod gpu {
         }
 
         /// [`kick_finished`](Self::kick_finished) with `textures` mapped beside the job and `ta` as its TA command. `into`: the target is this
-        /// dma-buf, which the CPU does not touch, and not the executor's region.
+        /// dma-buf, which the CPU does not touch, and not the executor's region. `ask` is asked right before the kick. [`Step::Refuse`]: nothing was
+        /// sent, and the next job may be; anything else is the end.
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn kick_beside(&mut self, desc: &Desc, job: &Snapshot, ta: Vec<u32>, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)],
-            into: Option<i32>, before: Option<(&[u8], usize)>) -> Result<Kicked, Step> {
+            texels: &[crate::uisession::Texels], into: Option<i32>, before: Option<(&[u8], usize)>, ask: Option<&crate::uisession::Ask>) -> Result<Kicked, Step> {
             let start = Instant::now();
+            let unsent = |r: Result<crate::pvrexec::Timing, ExecError>| match r {
+                Err(e) if e.unsent() => Err(Step::Refuse(match e { ExecError::Late(why) | ExecError::Overlap(why) => why, e => format!("{e:?}") })),
+                r => Ok(r),
+            };
+            if crate::uisession::on() {
+                let fill = into.is_none().then_some(UNWRITTEN);
+                let before = before.filter(|_| into.is_none()).map(|(rows, row)| (rows, row, 4 * desc.row_pixels() as usize));
+                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, texels, into, ask });
+                return self.answer(unsent(r)?, start, Instant::now());
+            }
+            if !texels.is_empty() {
+                return Err(Step::Refuse("ui-session: texels to keep, and no session".into()));
+            }
             if into.is_none() {
                 self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
                 if let Some((rows, row)) = before {
                     self.exec.write_target(rows, row, 4 * desc.row_pixels() as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
                 }
             }
-            let r = self.exec.run_replay_to(desc, job, &Replay { ta, ..self.replay.clone() }, textures, into);
-            self.answer(r, start, Instant::now())
+            let r = self.exec.run_replay_to(desc, job, &Replay { ta, ..self.replay.clone() }, textures, into, ask);
+            self.answer(unsent(r)?, start, Instant::now())
         }
 
         /// `single`: the job is one draw placed by `vcown::place`, whose stream, constants and state record follow the target too.
