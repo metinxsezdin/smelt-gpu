@@ -488,3 +488,166 @@ fn a_float_format_for_a_half_is_refused() {
     let of = |colour: u32| air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 31), (1, 29), (2, 29), (3, colour)], None);
     assert!(of(27).is_ok() && of(31).unwrap_err().to_string().contains("attribute 3 is a half"));
 }
+
+/// iOS's `displayPresentVertex`: its two loads by the vertex number are attributes of two buffers, and what is left only moves them; the same outputs as the function itself.
+#[test]
+fn display_present_is_two_fetches() {
+    let Some(blob) = std::env::var_os("PVRSP").and_then(|p| std::fs::read(Path::new(&p).join("hybrid/own/air/6bb937f75cc1d8e9113080f5bb25d981e638465936201bc1891695c103698027")).ok()) else { return println!("SKIP: no library") };
+    let (f, l) = air_func(&blob, "displayPresentVertex", &[], &[], None).unwrap();
+    assert!(select(&f, &l).unwrap_err().to_string().contains("vertex_id"));
+    let (g, least) = passes::path_steps(&f);
+    assert!(least.is_empty());
+    let p = same("displayPresentVertex", &g, &l, 50);
+    let fetch: Vec<_> = p.fetch.iter().map(|a| (passes::vertex_attr(a.location).map(|i| (i.binding, i.stride, i.offset)), a.ao, a.words)).collect();
+    println!("VGEN displayPresentVertex: {} words, {} outputs, {} constants, fetch {fetch:?}", p.words.len(), p.outputs, p.block.len());
+    assert_eq!(fetch, [(Some((0, 16, 0)), 0, 4), (Some((1, 8, 0)), 4, 2)]);
+    for vertex in 0..8u32 {
+        let words = |b: u32, i: u32| (100.0 * b as f32 + i as f32 / 3.0).to_bits();
+        let (mut a, mut b) = (Env::default(), Env::default());
+        a.set(Input::Builtin("vertex_id".into()), &[vertex]);
+        for k in 0..2 { a.buffers.insert(k, (0..64).map(|i| words(k, i)).collect()); }
+        for t in &p.fetch { let r = passes::vertex_attr(t.location).unwrap(); for c in 0..t.words { b.inputs.insert((Input::VertexAttr { location: t.location }, c), words(r.binding, vertex * r.stride / 4 + r.offset / 4 + c as u32)); } }
+        assert_eq!(run(&f, &a, None).unwrap().outputs, run(&g, &b, None).unwrap().outputs, "vertex {vertex}");
+    }
+}
+
+/// `std_vert0_lph` leaves a varying undefined: with it the function is refused, without it, as its only fragment function has it, it is a captured program.
+#[test]
+fn an_undefined_varying_is_refused_unless_it_is_dropped() {
+    use smelt_shaderc::vertex::{drop_dead_varyings, select_vertex};
+    const BLOB: &str = "255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad";
+    let Some(blob) = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join("idroid-m0/run1/blobs").join(BLOB)).ok()) else { return println!("SKIP: no recording") };
+    let (f, l) = air_func(&blob, "std_vert0_lph", &[], &[(0, 31), (1, 29), (2, 29), (3, 27)], None).unwrap();
+    let whole = (select_vertex(&f, &l).err().map(|e| e.to_string()), select(&f, &l).err().map(|e| e.to_string()));
+    assert!(whole.0.is_some() && whole.1.is_some(), "{whole:?}");
+    let g = drop_dead_varyings(&f, &[]);
+    let used: Vec<u32> = g.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location), _ => None }).collect();
+    let mut m = l.clone();
+    m.attr_words.retain(|a| used.contains(&a.0));
+    let p = select_vertex(&g, &m).unwrap();
+    println!("VGEN std_vert0_lph: whole refused ({}), position alone {} words, start {:?}", whole.1.unwrap(), p.words.len(), p.doutu_hi);
+    assert!(p.doutu_hi.is_some());
+}
+
+/// A colour's alpha alone: iOS's function with a coordinate, as the driver has it where the fragments read no more of the colour. The vendor's twin (learn9 `v9_mv_p_uv_w`) moves the same half.
+#[test]
+fn a_colours_alpha_alone() {
+    use smelt_shaderc::vertex::{alpha_alone, drop_dead_varyings};
+    use smelt_shaderc::vgen::moves_high_half;
+    const BLOB: &str = "255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad";
+    let Some(blob) = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join("idroid-m0/run1/blobs").join(BLOB)).ok()) else { return println!("SKIP: no recording") };
+    let consts = [(0, 53, vec![0]), (3, 49, vec![0]), (46, 53, vec![0]), (53, 49, vec![1]), (54, 49, vec![0])];
+    let (f, l) = air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 31), (1, 29), (2, 29), (3, 27)], None).unwrap();
+    let mut keys: Vec<String> = vec![];
+    for i in &f.insts { if let Op::Output { output: Output::Varying { key }, .. } = &i.op { if !keys.contains(key) { keys.push(key.clone()) } } }
+    let live: Vec<String> = keys.iter().filter(|k| k.contains("texcoord0A") || k.contains("color")).cloned().collect();
+    let g = drop_dead_varyings(&f, &live);
+    let used: Vec<u32> = g.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location), _ => None }).collect();
+    let mut m = l.clone();
+    m.attr_words.retain(|a| used.contains(&a.0));
+    let (h, n, colour) = alpha_alone(&g, &m).unwrap();
+    let p = same("alpha alone", &h, &n, 60);
+    println!("VGEN alpha alone: {} words, {} outputs, varyings {:?}, fetch {:?}", p.words.len(), p.outputs, p.varyings.iter().map(|v| v.comps).collect::<Vec<_>>(), p.fetch);
+    assert_eq!((colour, p.outputs, p.varyings.iter().map(|v| v.comps).sum::<u8>()), (3, 7, 3));
+    let reg = p.fetch.iter().find(|a| a.location == 3).unwrap().ao as u8;
+    let slot = p.varyings.iter().find(|v| v.comps == 1).unwrap().first_slot;
+    assert!(moves_high_half(&p.words, reg, slot));
+    // Another register, another output, the low half, another word between, a program that moves something else: no.
+    assert!(!moves_high_half(&p.words, reg ^ 1, slot) && !moves_high_half(&p.words, reg, slot ^ 1) && !moves_high_half(&[], reg, slot));
+    let Ok(sp) = std::env::var("PVRSP") else { return };
+    let words = |n: &str| captured(&Path::new(&sp).join(format!("learn9/out/{n}.va.ta3d"))).map(|g| g.concat());
+    if let Some(w) = words("v9_mv_p_uv_w") { assert!(moves_high_half(&w, 6, 6), "the vendor's twin"); }
+    // Without a coordinate the vendor leaves a register out: the word is in V5, not in V4.
+    if let Some(w) = words("v9_mv_p_w") { assert!(moves_high_half(&w, 5, 4) && !moves_high_half(&w, 4, 4)); }
+    if let Some(w) = words("v9_bl_f") { assert!(!moves_high_half(&w, 8, 4), "its red is the low half"); }
+    if let Some(w) = words("v9_pp_p_a") { assert!((0..8).all(|s| (0..16).all(|r| !moves_high_half(&w, r, s)))); }
+}
+
+/// iOS's function with constant 3 also states a point size: refused with it, a captured program without it where the position has four words. iOS's own pipelines of it hand in two words, and
+/// that is refused as well: the other two would be constants, and a matrix column times a constant is no group we have.
+#[test]
+fn a_point_size_is_dropped_by_name_alone() {
+    use smelt_shaderc::vertex::{drop_dead_varyings, select_vertex, without_point_size};
+    const BLOB: &str = "255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad";
+    let Some(blob) = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join("idroid-m0/run1/blobs").join(BLOB)).ok()) else { return println!("SKIP: no recording") };
+    let consts = [(0, 53, vec![0]), (3, 49, vec![1]), (46, 53, vec![0]), (53, 49, vec![0]), (54, 49, vec![0])];
+    let (f, l) = air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 31), (1, 29), (2, 29), (3, 27)], None).unwrap();
+    assert!(f.insts.iter().any(|i| matches!(i.op, Op::Output { output: Output::PointSize, .. })));
+    let (two, m) = air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 29), (3, 27)], None).unwrap();
+    let two = without_point_size(&drop_dead_varyings(&two, &[]));
+    assert!(select(&two, &m).unwrap_err().to_string().contains("attribute 0 of 2 words"));
+    let trim = |g: &Func| { let used: Vec<u32> = g.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location), _ => None }).collect(); let mut m = l.clone(); m.attr_words.retain(|a| used.contains(&a.0)); m };
+    // Dropping varyings leaves it in place.
+    let g = drop_dead_varyings(&f, &[]);
+    assert!(select_vertex(&g, &trim(&g)).is_err() && select(&g, &trim(&g)).unwrap_err().to_string().contains("PointSize"));
+    let mut keys: Vec<String> = vec![];
+    for i in &f.insts { if let Op::Output { output: Output::Varying { key }, .. } = &i.op { if !keys.contains(key) { keys.push(key.clone()) } } }
+    for live in [vec![], keys.clone()] {
+        let g = without_point_size(&drop_dead_varyings(&f, &live));
+        let p = select_vertex(&g, &trim(&g));
+        println!("VGEN constant 3, {} varyings of {keys:?}: {:?}", live.len(), p.as_ref().map(|p| (p.words.len(), p.doutu_hi)).map_err(|e| e.to_string()));
+        if live.is_empty() { assert!(p.unwrap().doutu_hi.is_some()); }
+    }
+}
+
+/// iOS's `plane__vertex`, its two relatives and `mask__vertex` without the vertex and instance numbers: the table and the record give the same outputs as the functions themselves, bit for bit.
+#[test]
+fn tables_and_records() {
+    const BLOB: &str = "88b0364afbfa";
+    let Some(dir) = std::env::var_os("HOME").map(|h| Path::new(&h).join("idroid-m0/run1/blobs")) else { return };
+    let Some(blob) = std::fs::read_dir(&dir).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().starts_with(BLOB)).and_then(|e| std::fs::read(e.path()).ok()) else { return println!("SKIP: no recording") };
+    let mut r = 5u32;
+    let mut next = || { r = r.wrapping_mul(1664525).wrapping_add(1013904223); r >> 8 };
+    for (name, fields) in [("plane__vertex", 0), ("accumulator_gradient_vertex", 0), ("plane_image_stretch_vertex", 0), ("mask__vertex", 6)] {
+        let (f, l) = air_func(&blob, name, &[], &[], None).unwrap();
+        let a = passes::attributes(&f).unwrap();
+        let p = same(name, &a.f, &l, 60);
+        let table = a.table.as_ref().unwrap();
+        println!("VGEN {name}: {} words, {} outputs, start {}, {} constants, table of {:?}.., record {:?}", p.words.len(), p.outputs, p.doutu_hi, p.block.len(), &table[..4], a.record);
+        assert_eq!((table.len(), a.record.len(), a.least.len()), (256, fields, 0));
+        for k in 0..600u32 {
+            let (vertex, instance) = (k % 5, k / 7 % 20);
+            let (mut x, mut y) = (Env::default(), Env::default());
+            x.set(Input::Builtin("vertex_id".into()), &[vertex]);
+            x.set(Input::Builtin("instance_id".into()), &[instance]);
+            let mut bufs: BTreeMap<u32, Vec<u32>> = (0..4).map(|b| (b, (0..96).map(|_| ((next() % 4000) as f32 / 1000.0 - 2.0).to_bits()).collect())).collect();
+            // Whole numbers of both signs, in halves and in words, to the 24 bits a float holds.
+            if fields > 0 { bufs.insert(a.record[0].binding, (0..96).map(|i| if i % 4 < 2 { next() ^ next() << 9 } else { (next() as i32 % (1 << 24) - (1 << 23)) as u32 }).collect()); }
+            (x.buffers, y.buffers) = (bufs.clone(), bufs.clone());
+            y.set(Input::VertexAttr { location: passes::TABLE_LOCATION }, &table[vertex as usize].map(f32::to_bits));
+            for (i, t) in a.record.iter().enumerate() {
+                let at = (instance * t.stride + t.offset) as usize;
+                let w = bufs[&t.binding][at / 4];
+                let v = if t.short { (w >> (8 * (at % 4))) as u16 as i16 as f32 } else { w as i32 as f32 };
+                y.inputs.insert((Input::VertexAttr { location: passes::RECORD_LOCATION + i as u32 / 4 }, (i % 4) as u8), v.to_bits());
+            }
+            // The interpreter knows no loads of small integers: the function with its record alone replaced stands for it there.
+            let left = if fields > 0 { mask_by_hand(&bufs, vertex, instance, a.record[0].binding) } else { run(&f, &x, None).unwrap().outputs };
+            let right = run(&a.f, &y, None).unwrap().outputs;
+            for (o, v) in &right { assert!(left[o] == *v || f32::from_bits(left[o]) == f32::from_bits(*v), "{name}: vertex {vertex}, instance {instance}, {o:?}: {} against {}", f32::from_bits(left[o]), f32::from_bits(*v)); }
+            assert_eq!(left.len(), right.len());
+        }
+    }
+}
+
+/// `mask__vertex` written out from its operations, for the interpreter has no 16-bit loads.
+fn mask_by_hand(b: &BTreeMap<u32, Vec<u32>>, vertex: u32, instance: u32, record: u32) -> BTreeMap<(Output, u8), u32> {
+    let u: Vec<f32> = b[&0][..7].iter().map(|x| f32::from_bits(*x)).collect();
+    let w = &b[&record][4 * instance as usize..];
+    let s = |i: usize| (w[i / 2] >> (16 * (i % 2))) as u16 as i16 as f32;
+    let (x0, y0, dx, dy, offset, size) = (s(0), s(1), s(2), s(3), w[2] as i32 as f32, w[3] as i32 as f32);
+    let (px, py) = (if vertex == 0 || vertex == 3 { 0.0f32 } else { 1.0 }, if vertex > 1 { 1.0f32 } else { 0.0 });
+    let position = (py * dy + -0.5) * dx + px * dx;
+    let (x, y) = (px * dx + x0, py * dy + y0);
+    let mut o = BTreeMap::new();
+    let mut put = |k: Output, c: u8, v: f32| { o.insert((k, c), v.to_bits()); };
+    put(Output::Position, 0, x.mul_add(u[0], y.mul_add(u[2], u[4])));
+    put(Output::Position, 1, x.mul_add(u[1], y.mul_add(u[3], u[5])));
+    put(Output::Position, 2, u[6] * f32::from_bits(796917760));
+    put(Output::Position, 3, 1.0);
+    let v = |n: &str| Output::Varying { key: format!("generated({n}f)") };
+    put(v("11mask_offset"), 0, offset);
+    put(v("9mask_size"), 0, size);
+    put(v("13mask_position"), 0, position);
+    o
+}
