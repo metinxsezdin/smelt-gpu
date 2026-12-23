@@ -275,7 +275,7 @@ pub fn prepare_with(base: &Path, fill: Option<&Path>, w: u32, h: u32) -> Result<
     let own = own_draw_block(&mut snap, w, h)?;
     checks.push(own);
 
-    let replay = Replay { hidden, ta, tex_state };
+    let replay = Replay { hidden, ta, tex_state, spill: None };
     Ok(Prepared { desc: d, snap, replay, tex_va: vtex, tex_size, changes, checks })
 }
 

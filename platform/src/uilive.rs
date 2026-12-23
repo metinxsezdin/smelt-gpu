@@ -367,7 +367,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let wide = if target == WIDE { " wide" } else { "" };
     out.shape = format!("{} {} atts={}{levels}{drawn}{half}{wide}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
     // The read comes at once, so its size is limited before it.
-    let texels = |t: &RecTexture, levels: u32| if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
+    let texels = |t: &RecTexture, levels: u32| if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels, bytes_of(t.pixel_format) as u32)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
     let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().zip(&out.levels).map(|(t, l)| texels(&rec.textures[&t.0], *l)).sum::<u64>();
     if bytes > uipass::DATA_MOST {
         return no("ui-size", format!("the pass reads {bytes:#x} bytes"));
@@ -1995,8 +1995,8 @@ pub(crate) mod tests {
         let rd = |a: u64, n: usize| s.find(a, n).map(|(i, k)| s.bufs[i].words[k..k + n].to_vec()).unwrap();
         let e = rd(0xf0_4001_0040, 8);
         let va = e[2] as u64 | ((e[3] & 0xff) as u64) << 32;
-        assert_eq!(e, uimips::entry(va, 64, 48, "rgba", 4, 0, 4).unwrap());
-        let want: Vec<u32> = uimips::place(&rows, 64, 48, 4).unwrap().as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        assert_eq!(e, uimips::entry(80, va, 64, 48, "rgba", 4, 0, 4).unwrap());
+        let want: Vec<u32> = uimips::place(&rows, 64, 48, 4, 4).unwrap().as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         assert_eq!(rd(va, want.len()), want);
         std::fs::remove_dir_all(&dump).unwrap();
 
@@ -2133,9 +2133,9 @@ pub(crate) mod tests {
             ("ui-clear-colour", class(&|r| (r.colors[1].load, r.colors[1].clear[3]) = (2, 1f64.to_bits()))),
             ("ui-texture-format:542", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
             ("", class(&|r| { with_levels(r, true); })),
-            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().pixel_format = 115 })),
-            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().height = 513 })),
-            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().mipmap_level_count = 5 })),
+            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().pixel_format = 70 })),
+            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().height = 961 })),
+            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().mipmap_level_count = 7 })),
             ("", class(&|r| r.textures.get_mut(&3).unwrap().mipmap_level_count = 5)), // level 0 alone is read
             ("ui-texture", class(&|r| r.cmds.iter_mut().for_each(|c| if let RecCmd::FragmentTexture { texture, .. } = c { *texture = Some(1) }))),
             ("ui-texture-type", class(&|r| r.textures.get_mut(&3).unwrap().texture_type = 3)),

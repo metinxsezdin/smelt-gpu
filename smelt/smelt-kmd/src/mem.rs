@@ -176,6 +176,31 @@ impl MemContext<'_> {
     }
 }
 
+impl MemContext<'_> {
+    /// Memory that the firmware has backed when it needs it, and an address range for it, nothing mapped: (PMR, reservation), 6.8 then 6.15 as the
+    /// vendor. Both stay until the disconnect (their release packets are not captured), and so do the heap and the context. For [`crate::SpillBuffer`].
+    pub(crate) fn deferred(&self, va: u64, size: u64, flags: u64, name: &str) -> Result<(u64, u64)> {
+        let (hi, va) = self.reserve_va(Place::At(va), size)?;
+        let heap = {
+            let mut heaps = self.heaps.borrow_mut();
+            heaps[hi].keep = true;
+            heaps[hi].handle
+        };
+        let mut annot = name.as_bytes().to_vec();
+        annot.push(0);
+        let map_table = [0u32; 1];
+        let ia = abi::InAlloc {
+            flags, size, map_table: map_table.as_ptr() as u64, annot: annot.as_ptr() as u64, annot_len: annot.len() as u32,
+            log2_page: 12, n_phys: 1, n_virt: 1, pdump: 0, pid: std::process::id(),
+        };
+        let mut oa = abi::OutAlloc::default();
+        self.dev.call(&abi::PMR_NEW_RAM, &ia, &mut oa)?;
+        let mut oh = abi::OutHandle::default();
+        self.dev.call(&abi::RESERVE_ONLY, &abi::InReserveOnly { base: va, flags, size, heap }, &mut oh)?;
+        Ok((oa.pmr, oh.h))
+    }
+}
+
 impl Drop for MemContext<'_> {
     fn drop(&mut self) {
         let mut kept = false;

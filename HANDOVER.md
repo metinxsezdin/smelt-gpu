@@ -477,8 +477,9 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   hook does not hand over; over 1000 triangles).
 
 ### A pass can be dropped without an error (all3, 2026-12-23): open
-The GPU's fence comes, but no pixel was touched: 133 draws, 1,282 corners, 142,434 tiles under the draws' scissors. Its first 129 draws (1,162 corners, 137,609 tiles) do pixel work, one more small draw and they do not. Either number may be
-the limit; `$PVRSP/hybrid/dropped/jobs-limit` has the jobs that tell. Until then no UI pass goes out that is larger than any that came out equal: `ui-corners` (1,078) and `ui-tiles` (109,060), `uipass::over`, no switch.
+The GPU's fence comes, but no pixel was touched: 133 draws, 1,282 corners, 142,434 tiles under the draws' scissors. Its first 129 draws do pixel work, one more small draw and they do not. **Neither the
+draws, the corners, their bytes nor the tiles explain it alone** (table in UI-PASSES-PLAN.md, "Dropped passes"). `ui-corners` (1,078) and `ui-tiles` (165,000), `uipass::over`, only refuse what is larger than anything seen drawn: **no safe limit**; a
+pass of 18 draws and 924 corners was dropped too. Suspect: the vendor hands a spill buffer to every such pass, we hand none.
 **Not covered:** the screen path (`pvrexec.rs`, `pass_limit_n`), not in use now, has the same free lists and only a limit of 1000 triangles. A fence is no proof that a pass was drawn.
 
 ### Who works on what (2026-12-22 21:05)
