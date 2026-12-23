@@ -872,7 +872,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     }
                     let k = branch(&mut cx, *c)?;
                     if k.is_none() {
-                        if let Ok(join) = if_region(body, cur, *t, *f) {
+                        if let Ok(join) = if_region(m, stage, body, cur, *t, *f) {
                             let cv = cx.val(*c)?;
                             if cx.f.ty(cv).lanes == 1 && !cx.depends_on_undef(cv) {
                                 // an empty arm: its edge comes from the branch block
@@ -896,7 +896,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         } else {
                             format!(
                                 "control flow: a branch on a computed condition ({nblocks} basic blocks; {})",
-                                if_region(body, cur, *t, *f).err().unwrap_or("condition not scalar, or join shared with an outer branch")
+                                if_region(m, stage, body, cur, *t, *f).err().unwrap_or("condition not scalar, or join shared with an outer branch")
                             )
                         };
                         if let Some(col) = collect.as_mut() {
@@ -2153,6 +2153,21 @@ fn half_to_f32_bits(h: u16) -> u32 {
 /// Largest number of instructions in the arms of one if-converted branch (both arms always run).
 pub const IF_LIMIT: usize = 96;
 
+/// Whether a load may run though its arm is not taken: in a fragment function only, and at a constant offset of a parameter only. Such a word is read by the
+/// CPU for the draw's constant block, which refuses a buffer too short for it; any other load is the GPU's own and could leave its buffer.
+fn hoistable(m: &Module, body: &metal2vulkan_air::ir::Body, stage: Stage, k: &metal2vulkan_air::ir::InstKind) -> bool {
+    use metal2vulkan_air::ir::InstKind;
+    let InstKind::Load { ptr, volatile: false, atomic: None, .. } = k else { return false };
+    let mut p = *ptr;
+    while let Value::Inst(id) = p {
+        match body.insts.iter().find(|(i, _)| *i == id).map(|x| &x.1.kind) {
+            Some(InstKind::Gep { base, indices, .. }) if indices.iter().all(|i| matches!(i, Value::Const(c) if matches!(m.consts().get(*c).map(|c| &c.value), Some(Const::Int(_) | Const::Null)))) => p = *base,
+            _ => return false,
+        }
+    }
+    stage == Stage::Fragment && matches!(p, Value::Arg(_))
+}
+
 fn pure_inst(k: &metal2vulkan_air::ir::InstKind) -> bool {
     use metal2vulkan_air::intrinsics::AirIntrinsic as A;
     use metal2vulkan_air::ir::{BinOp as ABin, Callee, InstKind};
@@ -2172,8 +2187,6 @@ fn pure_inst(k: &metal2vulkan_air::ir::InstKind) -> bool {
         | InstKind::InsertElement { .. }
         | InstKind::ShuffleVector { .. }
         | InstKind::Phi { .. }
-        // a load runs though its arm is not taken: its value is then not used, and a buffer too short for it is refused when the draw's constants are read
-        | InstKind::Load { volatile: false, atomic: None, .. }
         | InstKind::Gep { .. }
         | InstKind::Br { .. }
         | InstKind::CondBr { .. } => true,
@@ -2190,9 +2203,11 @@ fn pure_inst(k: &metal2vulkan_air::ir::InstKind) -> bool {
 
 /// A branch from `cur` on a computed condition that can become selects exactly: the blocks between the branch and
 /// its join (arms of any number of blocks, nested branches included, converted inside out by the walk) only compute
-/// (no memory access, no call but pure math/convert/pack/bool-reduce intrinsics, no integer division), hold at most
+/// (no memory access but the loads of [`hoistable`], no call but pure math/convert/pack/bool-reduce intrinsics, no integer division), hold at most
 /// IF_LIMIT instructions, have no loop and leave only through the join. Returns the join, or None (refused as before).
 fn if_region(
+    m: &Module,
+    stage: Stage,
     body: &metal2vulkan_air::ir::Body,
     cur: metal2vulkan_air::ir::BlockId,
     t: metal2vulkan_air::ir::BlockId,
@@ -2259,7 +2274,7 @@ fn if_region(
             .iter()
             .filter(|(id, _)| *id >= blk.start && *id < blk.end)
         {
-            if !pure_inst(&inst.kind) {
+            if !pure_inst(&inst.kind) && !hoistable(m, body, stage, &inst.kind) {
                 return Err(impure_kind(&inst.kind));
             }
             n += 1;
