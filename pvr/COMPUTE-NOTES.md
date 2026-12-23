@@ -67,9 +67,26 @@ Command side, what exists vs missing for compute:
   streams plus shared-data code/data word for word (constants DMA is 4 words in the gs 512 build, 3 elsewhere: a
   compiler output, passed as input).
 
-## capluma (2026-12-23, prepared, not run): what iOS's two UI kernels need
+## capluma (2026-12-23, 42/42 PASS on the phone): what iOS's two UI kernels need
 - run1, all 10 compute encoders of the UI part: compute_average_luma with 2x1x1 (once 1x1x1) groups of 32x32x1 threads, 16384 bytes of threadgroup memory, one picture, two buffers; then
   compute_sum_luma, one group of one thread, 16 bytes, bound to the buffer range the first one wrote. So the second dispatch depends on the first [recording].
 - Package `$PVRSP/capluma` (42 jobs, 37 va and 5 log) by `tools/gencapluma.py`, program `capluma.c`, reader and score `tools/lumaread.py` (it finds the one stream in each of the 14 older
   compute captures). Predictions frozen, sha256 of pred.txt 22480321.... Threads and groups in y and z are predicted; threadgroup memory, a barrier and pictures are open questions.
 - The jobs' results were worked out by the program and tried on the Mac: KosmicKrisp 37 of 37 PASS; SwiftShader 32 PASS, 5 SKIP (its limit of threadgroup memory).
+
+### Read out (offline, `smelt-cmd` compute.rs, test `every_capture_word_for_word`)
+The streams and shared-data programs of 55 of the 57 compute captures come out word for word; the other two are refused by name.
+- **Groups and threads in y and z** decoded: words 3 to 5 = groups - 1; word 7 = x - 1 << 20 | y - 1 << 10 | z - 1. Word 6's bits 26-31 and K0's bit 20 go by all threads of the group, not by x.
+- **Threadgroup memory** decoded: word 6 bits 1-3 in 4 KiB (0 for none, 16, 256, 512 and 1024 bytes; 1 for 4096; 4 for 16384). Refused: 1025 to 4095, no multiple of 4096, above 16384.
+- **The two misses** (`m_4096`, `m_16384`): 64 threads with 4 and with 16 KiB have 32 in word 6's bits 26-31, not 0. All captures the rule explains have at most 16 bytes a thread, these two have 64 and 256. One value for one thread
+  count, so not decoded: more than 16 bytes a thread is refused. iOS's own two (16 KiB for 1024 threads, 16 bytes for one) are inside the rule. What would settle it: 32 and 64 bytes a thread at 16, 32, 256 and 1024 threads.
+- **A barrier** decoded: the first two of the three tail blocks, put between two dispatches (seen 0, 1 and 2 times, and between two pipelines). It has no field of its own.
+- **Shared-data word 6** decoded: the common store the DMAs fill, in 16 words, rounded up (1, 2, 4). This replaces the copied shapes SHAPE_SUB and SHAPE_PUSH.
+- **A picture read** moves no word of the stream. It is one more descriptor in the shared data; the picture's entry is the texture heap's.
+- Left as input, with the kernel's programs: K0 bits 12-18 (0, 1, 2) and whether word 6 has the count at all (pvrcompute's kernel has not). Refused: indirect dispatch, more than 3 dispatches, 65 to 127 threads.
+- **The firmware's command** (129.8, 0x78 bytes): the same in all 12 logs but for the stream's address and word 16, which is 2 in `ios` and 0 elsewhere; its meaning is unknown, so it is copied from the log of the same shape.
+
+### A job of ours for them (built, not run)
+`smelt-cmd/examples/luma.rs`: `prepare` turns a capture into a job, `run` sends it once (`sh/run_luma.sh`). The kernels' programs, their data and the constants are the capture's; the stream, the shared-data programs (at addresses of our own) and the command are
+ours, and picture and box are new, so the capture's own results would be wrong. First on capluma's `ios` (our own kernels in the shapes of iOS's). The model behind its expected words gives the three values the phone printed.
+**iOS's real kernels** need one vendor capture first: `$PVRSP/lumaios` (`tools/genlumaios.py`, `lumaios.c`; 8 jobs, predictions frozen, pred.txt sha256 d0123914...). It holds iOS code: never in git. On the Mac with KosmicKrisp 5 of 5 PASS.
