@@ -149,7 +149,8 @@ probe answer at once and compile elsewhere: no `hook off` in turn1, ui9, mips2, 
 **turn1 [phone]:** Vulkan handed 20 passes over and took them back. The CPU saw every word of the 780x1740 target, held 5.8 ms on average, most of it our own look. Two turns ended `Failed`. The log has no reason; deduced: 18 passes reached the probe and none was "not taken", so two never
 came to it, which only "the executor is busy" explains (one pass waits at most). Then nothing is encoded and nothing waits. The log now names the reason of every turn that ends neither `Untouched` nor `Drawn`.
 
-**turn3 [phone]:** the limit holds: over after 300.2 ms, one `STOP`, iOS goes on. **turn4 [phone]:** 11 shapes equal by copies and not one turn: 5,739 passes refused as `shared-copy`.
+**turn3 [phone]:** the limit holds: over after 300.2 ms, one `STOP`, iOS goes on. **turn4 [phone]:** 11 shapes equal by copies and not one turn: 5,739 passes refused as `shared-copy`. **turn5, turn6 [phone]:** 1 and 9 turns, all equal;
+Vulkan waited 32 to 70 ms in turn6, 50 at the median, of it 21 for the job's memory and contexts, 17 for build and finish, 7 for reading iOS's picture to compare it.
 
 **The recording** (`ui_census --sources`; 6,418 passes after boot that `plan` takes, without those into a mip level). A target placed in a heap is not shared either: iDroid asks for shared memory for textures of their own and IOSurfaces
 alone. (Before 2026-12-23 this table counted them as shared.)
@@ -166,11 +167,23 @@ alone. (Before 2026-12-23 this table counted them as shared.)
   A frame that copies copies 344 KiB at the median, 1.9 MiB at the 90th percentile.
 - `memoryless` and `format` cost none of these passes. `levels` as a target costs 1,677: iOS's blur chains, format 80. Rows cannot hold levels.
 
-### Copies of the sources, with each turn (`SMELT_SHARED_SOURCES=1`; the first piece)
-iDroid records an ordinary copy of every sampled texture that is not shared between the pass and the hand-over, each time: so whatever wrote it is in the copy, and nothing has to be watched. It is ready when Smelt takes the turn, and
-Smelt places its texels in the job itself, levels too, as in every pass it draws by copies. That is for comparing (`beside`) and for drawing over Vulkan's picture; it costs copies and the CPU's time while Vulkan waits.
-A turn in Vulkan's stead gets none: what a pass samples is known only at its end, behind the place where the copies would have to be.
-**Next piece:** copies kept in exported buffers until their texels change, which Smelt maps instead of copying; then a pass whose sources are all kept needs no copy, and may be drawn in Vulkan's stead.
+### Copies of the sources (`SMELT_SHARED_SOURCES=1`)
+Every sampled texture that is not shared comes with a turn as a copy, ready when Smelt takes the turn. **First piece [phone, turn5 and turn6]:** 10 of 10 turns equal, three of them with levels; copied each time, and placed in the job by the CPU.
+
+**Kept copies** (written, not yet run on the phone). iDroid keeps a copy until the texels change, so a later pass finds it and nothing is copied.
+- **Every write is seen** by the memory, not by the texture's name (rt's `watch.rs`): each command's writes of buffers and images, `replaceRegion:`, zero fills, and the guest pages iDroid itself copies in at a commit, which it announces to rt chunk by
+  chunk. That last one is how the CPU's writes under icons and glyph masks are seen. What counts is the order in which the submissions go, not the order of recording. A write through an address makes every copy stale.
+- **What is not seen is copied each time**, counted by name: memory the host writes unannounced, a drawable, another API's memory, heap memory that two resources share, two planes, a Managed buffer's device copy.
+- Whether a kept copy is right is decided as the turn's commands go to the GPU. If it is not, Smelt gets no texels, leaves the turn, and the next pass copies anew.
+- **Where:** exported buffers of 4 MiB, each copy at a page, rows without gaps. So the image entry is the one of every pass drawn by copies, for all its formats, and needs no new capture. At most 48 MiB (`SMELT_SHARED_SOURCES_MB`, 8 to 256). When it is
+  full, the copies used longest ago go, never one that somebody still holds; a place is not written again while it is held.
+- **In Vulkan's stead** a turn is given only if every source is kept already. If not, they are copied behind the pass, and a later pass gets the turn.
+
+**In the session** (`SMELT_UI_SESSION=1`, with `SMELT_UI_SLIM=1`): a slot maps each picture and each buffer of copies once, at one address for all jobs, and the image entry names it there. No texel passes through the job. Another memory at the address takes
+its place; a slot keeps at most 48 of them and 96 MiB. A target of iOS's is mapped while its job runs, as the screen's session does with each frame, and needs a slot without a target of its own.
+- **Levels** have no rows in shared memory. A copy that was kept since an earlier pass is placed once by the CPU (`uimips`) and written once into each slot that needs it, under its own number. The blur chains, which change with every pass, still go through the job.
+- The log says `texel-bytes` (through the job), `texel-bytes-kept` (written into the slot), `brought` (new imports) and `pictures` (held), and `turn: sources:` for iDroid's copies.
+
 - **Time of a make:** the log's "us a make" is a running mean. Taken apart, single makes took 0.4 to 3.8 ms, and ten in a row 8.4 ms (line 300-310): half a frame at 60 Hz, all of it at 120 Hz. It *can* cost a frame when something opens. shimg1
   opened no app, so whether it does was not seen. Hardware buffers kept for reuse by size and format would cure it.
 

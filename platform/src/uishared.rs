@@ -88,7 +88,12 @@ thread_local!(static KEPT: std::cell::RefCell<Kept> = const { std::cell::RefCell
 /// what changes with every pass, as the blur chains do, is placed in its job alone (`uipass`). A copy is placed once, whatever slots it goes to.
 fn placed_copy(t: &RecTexture, levels: u32) -> Option<(u64, Arc<Vec<u8>>)> {
     let b = t.late.as_ref().filter(|_| levels > 1 && crate::uisession::on())?.wait(Duration::ZERO).ok()?;
-    placed(b.kept?, || {
+    // Told by iDroid with the changes the feature `turn` stands for.
+    #[cfg(feature = "turn")]
+    let kept = b.kept;
+    #[cfg(not(feature = "turn"))]
+    let kept = { drop(b); None };
+    placed(kept?, || {
         let (w, h) = (u32::try_from(t.width).ok()?, u32::try_from(t.height).ok()?);
         uimips::refusal(u32::try_from(t.pixel_format).ok()?, w, h, levels).is_none().then_some(())?;
         let rows = crate::uilive::wait_levels(t.late.as_ref()?, (w, h, levels, 4), std::time::Instant::now()).ok()?;
@@ -617,7 +622,7 @@ pub(crate) mod tests {
     use crate::uilive::tests::{fixed, record, sampled};
     use crate::uipass::tests::base;
     use crate::uipass::{Sampler, Texture};
-    use reims_vgpu_vulkan::offload::{Late, LateBytes, RecAttachment, SharedPicture};
+    use reims_vgpu_vulkan::offload::{RecAttachment, SharedPicture};
     use smelt_kmd::abi::{Call, DrmVersion, InImportDmaBuf, InMap, InRender};
     use smelt_kmd::transport::Recorder;
     use std::cell::RefCell;
@@ -723,7 +728,13 @@ pub(crate) mod tests {
         get(2, PLACED_MOST - 100);
         assert_eq!(made, 4);
         assert!(placed(4, || None).is_none());
-        // Without a session there is nobody to hold them.
+    }
+
+    /// Without a session there is nobody to hold them.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn levels_are_not_kept_without_a_session() {
+        use reims_vgpu_vulkan::offload::{Late, LateBytes};
         let late = Late::default();
         late.recorded(LateBytes::new(0, 0, 0, Arc::new(())).with_kept(7));
         late.ready();
