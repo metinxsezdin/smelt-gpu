@@ -193,6 +193,8 @@ The GPU drops a render that reads what is not mapped, and its fence comes all th
 - `SMELT_UI_TURN=into` draws each shape **dry** first, and leaves Vulkan's pass out only once a dry job was equal and changed something.
 - A fence whose status is an error, or a poll event that is not "readable", counts as a hang. What was never kicked ends the turn `Untouched`, whatever went wrong.
 - Vulkan's pass covers the marks: rt sets a pass aside only if it renders the whole target, and narrows a render area only where every attachment loads. [src]
+- **step1 [phone]:** no turn at all before a pass. iOS states the render size in 17,589 of 18,448 passes [cap], and rt took any stated size for a part of the target. Now it is a part only where it is smaller. The log says every 5 s how many passes were set
+  aside, or why not.
 - **A shape is proved** by an equal turn of the same shape, size, pipelines, clear colour, and texture formats and levels, in which Vulkan changed something. One DIFFERENT, by copies or in a turn, bars the shape for the process.
 - **Only 10 of the 3,734 passes at a size we have words for clear their target** [cap]. So a run with clearing passes alone would most likely show nothing: loading passes are the case that counts.
 

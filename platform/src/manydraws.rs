@@ -43,6 +43,8 @@ pub struct Programs {
     done: HashMap<(u64, Vec<u32>), u64>,
     /// Blocks to write: address, words. Also those nobody uses any more, until their room is given to others.
     pub blocks: Vec<(u64, Vec<u32>)>,
+    /// Another number whenever `blocks` changes, never one used before.
+    pub stamp: u64,
     /// The room each block has, by its address.
     rooms: BTreeMap<u64, Room>,
 }
@@ -69,9 +71,14 @@ pub struct Compiled {
     pub places: Vec<u64>,
 }
 
+fn stamp() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Programs {
     pub fn new(arena: Arena) -> Programs {
-        Programs { arena, done: HashMap::new(), blocks: Vec::new(), rooms: BTreeMap::new() }
+        Programs { arena, done: HashMap::new(), blocks: Vec::new(), stamp: stamp(), rooms: BTreeMap::new() }
     }
 
     /// A pipeline is not used any more ([`Compiled::places`]). Its blocks stay as they are, and a pipeline of the same programs finds them again, until the
@@ -101,6 +108,7 @@ impl Programs {
         for a in &gone { self.rooms.remove(a); }
         self.done.retain(|_, a| !gone.contains(a));
         self.blocks.retain(|(a, _)| !gone.contains(a));
+        self.stamp = stamp();
         if to < last { self.rooms.insert(to, Room { from: to, end: last, users: 0 }); }
         debug_assert!(last <= end);
         Some((from, to))
@@ -133,6 +141,7 @@ impl Programs {
     pub(crate) fn place(&mut self, like: u64, words: Vec<u32>) -> Result<u64, String> {
         let to = self.take(like, 4 * words.len() as u64)?;
         self.blocks.push((to, words));
+        self.stamp = stamp();
         Ok(to)
     }
 
@@ -148,6 +157,7 @@ impl Programs {
     pub(crate) fn place_entry(&mut self, words: [u32; 4]) -> Result<u64, String> {
         let to = self.entry()?;
         self.blocks.push((to, words.to_vec()));
+        self.stamp = stamp();
         Ok(to)
     }
 
@@ -271,6 +281,7 @@ impl Programs {
             let w = m.strict(a, (len / 4) as usize).unwrap();
             if fresh.contains(&(n, len)) {
                 self.blocks.push((n, w.clone()));
+                self.stamp = stamp();
             }
             m.add(n, w);
         }

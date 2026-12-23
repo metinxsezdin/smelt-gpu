@@ -1334,7 +1334,7 @@ impl Worker {
             }
             self.shared(t, &pass, &theirs, before.as_deref());
         }
-        crate::uipool::give(finished);
+        uisession::done(finished);
         Ok(())
     }
 

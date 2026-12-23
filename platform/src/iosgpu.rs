@@ -170,6 +170,7 @@ pub fn assemble_in(s: &mut Snapshot, blocks: &[IosBlock]) -> Result<(usize, usiz
                 *x = *w;
             }
             n += b.words.len();
+            crate::uipool::wrote(b.va, b.words.len());
         }
         Ok((n, changed))
     }

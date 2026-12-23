@@ -104,6 +104,38 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 10 (2026-12-23): learn8 scored; displayPresent and premultiply by a flag; a decoder of fragment float groups, blind 261 of 476
+
+**learn8** (pred.txt unchanged): exact.premul2 4 of 4, exact.read2 10 of 10, exact.dither2 8 of 8, state 12 of 12; no miss. Everything else in it was captured to be read.
+
+**displayPresentFragment** (a sampler and a bias the shader states itself; 1,877 binds, not in the census, whose recording lacks the library): ours at level 2.
+Pixel coordinates, bicubic, comparing or run-time samplers in the shader are refused by name.
+
+**Premultiply by a flag** (`b2c9ea5ca6d2`, 1,338 binds = 1.0 %): exact.premul2 with x = flag, y = 1 - flag. f32 where the shader rounds twice in half:
+`SMELT_UI_OWN=5` only, "OURS IN F32, OFF BY AT MOST ONE" in the log, **not counted**. The share stays 31.1 %.
+
+**The shapes already counted, half against f32** [arithmetic model: IEEE half after every operation; the vendor was not measured]: h * sample differs by one step in about 1.0 % of
+values, varying * sample 1.0 %, varying * sample * h 0.7 %; with h = 0 or 1 h * sample does not differ. These are 27,242 + 2,669 of the 42,127 binds counted. Our programs
+there are the vendor's own for GLSL with a float result, and EQUAL in own1 to own4; that says little about h other than 0 and 1, so the log now counts such draws.
+
+**Decoder** (`fdec.py` fields, `spvrun.py` the shader's SPIR-V, `femu.py` the comparison on 24 random pixels). No whole group is matched: each bit belongs to a field or the group
+is open. Read from learn3 and learn4, tested by running: operand banks (A 11/15/30, B 1/34/43, C 2/35/36: register, shared, constant, handed on), two places for a value handed on (D of a
+5/8/18 group), bit 54 clear = an operand or the result is handed on (73, 76 say which, 67 the place), 59 = only if the predicate holds, select takes C if it holds, derivatives.
+Bits 23, 41, 64-66, 68, 69 cannot be seen by running and are not claimed. What a program leaves open (what a sample or start word put where, per-draw results, the first
+register of the write word) is searched and counts only if one answer fits.
+
+| | programs | equal | misread | open by name |
+|---|---|---|---|---|
+| fit: learn3, learn4 | 267 | 177 | 2 | 88 |
+| blind: learn5 | 104 | 99 | 0 | 5 |
+| blind: learn6 | 134 | 87 | 9 | 38 |
+| blind: learn8 | 238 | 75 | 26 | 137 |
+
+Of the 476 blind programs 334 have a sequence of float groups the fit had not: 172 equal, 35 misread, 127 open. **A misread is a wrong reading, so nothing may be emitted from this
+decoder.** Limits of "blind": round 9's bit counts had been taken over learn3 to learn6, and 23 of learn8's 47 half programs had been printed before the freeze (`split8.txt`).
+Known cause of some of the half misreads: start words `a000..8c` give packed halves (tried on the fit half of the split only: 7 misreads become 3 and 4 searches too large). Not put into the frozen decoder: it needs a new blind test.
+Open: tile reads, reciprocal and roots, integer groups, bits 55, 56, 61, predicates combined (5, 8 clear), writes that compute.
+
 ## Learn loop, round 9 (2026-12-23): what holds back the other binds; pieces without captures; learn8 written (not run)
 
 own4 (`SMELT_UI_OWN=4`): 38 of 38 submits EQUAL, 81 of 133 draws with programs of round 8.

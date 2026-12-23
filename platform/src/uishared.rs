@@ -536,7 +536,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, theirs: &[
     lap("look");
     done();
     job.kicker.exec.ui_look_due();
-    crate::uipool::give(std::mem::take(&mut job.snap));
+    crate::uisession::done(std::mem::take(&mut job.snap));
     match job.picture(ui.width, ui.height) {
         Ok(mut ours) => {
             if ui.undefined { uipass::unmark(theirs, &mut ours, 4); }
@@ -719,7 +719,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
     };
     drop(held);
     job.kicker.exec.ui_look_due();
-    crate::uipool::give(job.snap);
+    crate::uisession::done(job.snap);
     end
 }
 

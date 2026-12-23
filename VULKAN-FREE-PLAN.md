@@ -155,3 +155,54 @@ reads through Vulkan. So a small process brings the whole of steps 1 and 2 plus 
 - Whether iOS reaches textures through argument buffers. If it does, a pass can use a texture that no command names.
 - Whether a kick of ours can wait for a fence on the GPU (step 2), and what the camera needs.
 - How much of the GPU time in 1a is Smelt's own disturbance: no run with the same use and the hook off was compared.
+
+## 6. Design for step 4: a ring of our own buffers instead of the swapchain (2026-12-23, read in the sources, nothing built)
+**In short.** The app needs no change. gpu-host needs none for the first step either: it touches its pictures only through eight `AImageReader_*`/`AImage_*` calls, and our library is first in its
+link order, so all eight can be ours, as two of them are today [C hybrid-lib/src/reader.rs; `readelf` of the built gpu-host: the eight are unversioned; the `AHardwareBuffer_*` ones are versioned and stay the platform's].
+We hand gpu-host an image that is really a buffer of our ring; it sends, holds and releases it like any other. One small patch in reims comes only with the second step.
+
+### 6a. What each side does today
+| Side | What it needs from a picture | Where |
+|---|---|---|
+| The app | `kDisplayBuffer` {id, width, height} and the handle, once per buffer; then `kDisplayFrame` {id, sequence, flags} with an acquire fence or none. It keeps 16 buffers by id, sets sRGB itself on each frame, and answers `kDisplayReleased` with the sequence and perhaps a release fence | kernel/display_link.h; app/jni/display.c:536-592, 636-700 |
+| gpu-host | On the reader's callback: acquire the image and its fence, take its buffer and the buffer's id, send. Holds at most 8 images by sequence; a release goes to `AImage_deleteAsync(image, fence)`. No link, no surface or a hidden layer: the image goes straight back | gpu/host/display_out.hpp:215-309, 365-374 |
+| gpu-host, link lost with pictures out | makes a new reader, clears what it holds, deletes the old reader (which deletes its images) | display_out.hpp:127-157 |
+| reims | acquires a swapchain image, draws the display's pass, presents. The guest's present is answered when that draw is scheduled, and gpu-host waits up to 50 ms for the "copied" notice (IDCP), which says the surface has been read | rt_window.rs:233-308; graphics.rs:2792, 3318; gpu-host.cpp:3398 |
+| Smelt | with `SMELT_SCREEN=1` draws over Vulkan's picture in the reader's buffer, inside the acquire call; the source is the picture Vulkan copied to linear memory | platform/src/screen.rs |
+
+So the answer to "what the screen's colour space needs" is: nothing from us, the app says sRGB for every buffer. Release fences: they come back through `AImage_deleteAsync`.
+
+### 6b. The ring
+- **Buffers:** `AHardwareBuffer_allocate`, 780x1740, RGBA8, the usage the reader's buffers have now (`0x100 | 0x800 | screen::USAGE`): the same linear layout with rows of 800 pixels that shadow117 to 132 drew into.
+  The layout is read from each buffer and refused by name if it differs. About 5.6 MB each.
+- **How many:** 6. gpu-host's comment names 5 to 6 pictures out at once at 120 Hz. Ring and swapchain together must stay within the app's 16 ids, or the app throws out a buffer that is still in use.
+- **A slot** is free, being drawn, or out (with gpu-host). `AImage_deleteAsync` on our image makes it free and leaves its release fence in the slot. That fence is waited for on the CPU before we draw into the slot again;
+  a kick of ours that waits for a fence is not decoded (step 2).
+- **No free slot:** never wait. That frame is Vulkan's.
+- **The fence to the app:** none (-1), as our kick is waited for before the picture is handed over, as today. Handing over our own fence unwaited is a later gain, not needed here.
+- **A deleted reader:** its slots that are still out are not used again. Their buffers are released and new ones allocated, so no id the app may know comes back with another picture.
+- **Our images** are pointers into our own table, looked up by address; anything else goes to the platform's call unchanged.
+
+### 6c. Steps
+| Step | What changes | What Vulkan still does | What it proves | Needs |
+|---|---|---|---|---|
+| **R1, the smallest** | hybrid-lib only: the acquire call takes Vulkan's image as now, draws our job into a ring buffer **instead of over it**, gives Vulkan's image back at once, answers with ours. Any refusal: Vulkan's image as it came | everything, and its picture is thrown away | buffers we allocated on the glass; ids, sequence, release fences, reuse; link loss | a library build, one iOS-on run. No iDroid change |
+| **R2** | one reims patch, at the place where the Linux direct route already leaves the draw early (`rt_window.rs`, before `swapchain.acquire`): ask the hook "do you show this one?". Yes: no acquire, no draw, no present; the draw's answers go as `shown_on_plane` lets them go, `notify_copied` when our kick has ended, and our library calls gpu-host's image listener itself | only the copy of the source into linear memory | presents without the swapchain. This is where time is saved | R1; the patch in `gpu/patches/reims-vgpu`; a run |
+| **R3** | the source is iOS's own target in Smelt's rows (SHARED-TARGETS) | nothing for these frames | M2's display half | steps 1 and 2 of section 3 |
+
+R2's open points, to settle before its patch is written:
+- Where the source copy is recorded once the display's pass is not: today it hangs on that pass's command buffer.
+- The order of mixed frames: the listener must be called in the order of the presents, so a Vulkan frame still on its way has to be waited for or counted (`screen::State::frames` does the counting today).
+- `queued` surfaces are let go of at scheduling because Vulkan's one queue orders the guest's next write after the draw. Our kick is not in that queue, so the answers must wait for our fence. Letting them go early would tear.
+- Pictures with a cursor, an overlay, a colour table or another size: refused, Vulkan draws them (the direct route refuses the same ones by name).
+
+### 6d. Switches and safety
+- `SMELT_RING=1`, only together with `SMELT_SCREEN=1`; off by default. R2 has its own, `SMELT_RING_ALONE=1`, and starts after 30 frames in a row as `SMELT_ALONE` does.
+- **Both need the user's yes for each run: this is replace mode**, since what is on the glass is ours.
+- One wrong thing turns the ring off for the session, with its reason in the log: a hang or a fault, a buffer of another layout, a release for a slot that is not out, a release fence that does not come within 100 ms.
+  Vulkan's swapchain stays alive throughout, so the next frame is simply its own.
+- The log each 100 frames: frames from the ring, frames without a free slot, the longest wait for a release fence, slots out.
+- **Offline first:** the slot table and the eight calls against a fake platform (release out of order, release twice, reader deleted with slots out, no free slot, a platform image in between). The run must then show:
+  500 frames in a row from the ring, 0 unknown releases, 4 screenshots with iOS's picture and the green mark, crash 0; then the app closed and opened once with pictures out.
+
+No diff is attached: R1 needs none in iDroid, and R2's open points above decide what its patch looks like.
