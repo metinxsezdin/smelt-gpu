@@ -608,6 +608,22 @@ impl Reader<'_> {
     }
 }
 
+/// Of every file in `dir`, whoever made it: the pipeline as it prints, the vendor's fragment program and where colour 0 lies.
+#[cfg(test)]
+pub(crate) fn kept_files(dir: &Path) -> Vec<(String, Vec<u32>, Option<u32>)> {
+    let mut names: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(END)).collect();
+    names.sort();
+    names.iter().map(|p| {
+        let b = std::fs::read(p).unwrap();
+        let (body, sum) = b.strip_prefix(MAGIC).unwrap().split_last_chunk::<32>().unwrap();
+        assert_eq!(Sha256::digest(body)[..], sum[..], "{}", p.display());
+        let mut r = Reader(body);
+        let (_, key) = (r.text().unwrap(), r.text().unwrap());
+        let k = r.kept().unwrap();
+        (key, k.found.fragment.1, k.found.colour0)
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

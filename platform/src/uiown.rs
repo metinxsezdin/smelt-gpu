@@ -31,6 +31,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use reims_vgpu_vulkan::offload::RecPipeline;
+use sha2::{Digest, Sha256};
 use smelt_cmd::draws::Rect;
 use smelt_cmd::draws::BoundBuf;
 use smelt_cmd::multi::{self, Dma, Src, Topology};
@@ -189,9 +190,9 @@ struct Program {
 
 impl Program {
     /// The least `SMELT_UI_OWN` that takes it.
-    fn level(&self, blended: bool) -> u32 {
+    fn level(&self, blended: bool, seen: bool) -> u32 {
         match self.slots {
-            _ if self.near => 5,
+            _ if self.near && !seen => 5,
             None => 1,
             Some(_) if blended || self.pixel.state.issues.iter().any(|i| i.comps == 4) => 4,
             Some(_) if self.pixel.block_reg == CLAMP_BLOCK_REG => 3,
@@ -246,7 +247,6 @@ impl Own {
     /// The per-pixel program of `p`'s fragment function for `p`'s own colour state, with colour 0 at `tile_word`.
     fn compile(&mut self, p: &RecPipeline, tile_word: Option<u32>) -> Result<Program, String> {
         let tile_word = tile_word.and_then(|t| u8::try_from(t).ok()).ok_or("own-tile: the compile does not show where colour 0 lies")?;
-        let level = self.level;
         let f = p.fragment.as_ref().ok_or("own-function: none")?;
         let b = self.library(&f.library_hash.ok_or("own-library: made before the hook was on")?)?;
         let format = match p.colors.first() {
@@ -265,9 +265,9 @@ impl Own {
             let e = lower::specialize_with(&b, &f.name, &f.constants)?;
             let g = passes::optimise(&lower::lower(&e)?)?;
             let c = ColourState { format, blend, write_mask, tile_word };
-            // Level 5 alone takes a program that leaves out roundings to half.
+            // One that leaves out roundings to half: `put` takes it only where the vendor's own program leaves them out too, or at level 5.
             let (pixel, near) = match varying::select_pixel_for(&g, &c) {
-                Err(e) if level == 5 && e.to_string().contains("half-rounding") => (varying::select_pixel_near(&g, &c)?, true),
+                Err(e) if e.to_string().contains("half-rounding") => (varying::select_pixel_near(&g, &c)?, true),
                 r => (r?, false),
             };
             Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, near })
@@ -306,6 +306,31 @@ pub fn replace(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) {
         Err(e) => say!("{name}: the vendor's program stays: {e}"),
     }
     pipes.own = Some(own);
+}
+
+/// Pipelines of iOS's whose live program from the vendor was read (`pvr/tools/learn/judge.py`) and makes the products and the roundings to half that ours
+/// makes: a line for each, the hashes of [`side`], of the vendor's program and of ours. No capture of a module says what the vendor makes of iOS's (capfac2
+/// and capfac3 in PHONE-RUNS.md: neither form is the live one), so a program with data is ours only where all three are known; anything else is refused.
+const SEEN: &str = include_str!("uiown-seen.txt");
+
+fn sha(words: &[u32]) -> String {
+    hex(&Sha256::digest(words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()).into())
+}
+
+/// A program without what lies behind its last instruction.
+fn until_end(program: &[u32]) -> &[u32] {
+    &program[..program.iter().position(|&w| w == 0x8000_031c).map_or(program.len(), |i| i + 1)]
+}
+
+/// The fragment side of a pipeline: its function with the constants, and all of the colour state.
+fn side(p: &RecPipeline) -> String {
+    let f = p.fragment.as_ref().map(|f| (f.library_hash, &f.name, &f.constants));
+    hex(&Sha256::digest(format!("{f:?} {:?} {:?} {:?}", p.colors, p.blends, p.write_masks)).into())
+}
+
+fn seen(p: &RecPipeline, theirs: &[u32], ours: &[u32]) -> bool {
+    let line = format!("{} {} {}", side(p), sha(until_end(theirs)), sha(ours));
+    SEEN.lines().any(|l| l == line)
 }
 
 /// Refuses a pipeline whose program from the vendor is given data.
@@ -363,8 +388,9 @@ fn data(push: &Push, o: &Program) -> Result<Option<Data>, String> {
 
 fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, level: u32) -> Result<Placed, String> {
     let opaque = p.blends.iter().all(|b| b.0 != 0);
-    if o.level(!opaque) > level {
-        return Err(format!("own-level: SMELT_UI_OWN={} takes it", o.level(!opaque)));
+    // What it takes if the vendor's program is one of the list.
+    if o.level(!opaque, true) > level {
+        return Err(format!("own-level: SMELT_UI_OWN={} takes it", o.level(!opaque, true)));
     }
     let data = data(&made.push, o)?;
     if data.is_none() {
@@ -381,6 +407,10 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
     let code = PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80;
     let theirs = block(programs, usc).ok_or_else(|| gone("program"))?;
     let program = o.pixel.words.clone();
+    let seen = seen(p, theirs, &program);
+    if data.is_some() && !seen && level < 5 {
+        return Err(format!("own-unseen: the vendor's program ({} words) is not one that was read and rounds where ours does", until_end(theirs).len()));
+    }
     let sizes = sizes(&o.pixel.state.issues, data.is_some());
     if data.is_none() {
         if program != theirs {
@@ -418,7 +448,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
         };
         let mut vendors = vec![at, start, iter, usc];
         vendors.extend((e[1] != 0).then_some(code));
-        Ok(Placed { entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, near: o.near, position })
+        Ok(Placed { entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, near: o.near && !seen, position })
     };
     let r = all().inspect_err(|_| *programs = saved)?;
     let pl = &mut made.compiled.pipeline;
@@ -667,6 +697,29 @@ pub(crate) mod tests {
         let draws = text.lines().filter_map(|l| l.strip_prefix("        pipe: ")?.strip_suffix(',')?.parse().ok()).collect();
         Some(Pass { base, dir, s: Snapshot::load_tri(&d).ok()?, recs, pushes, draws })
     }
+    /// Every pipeline of the kept cache ($PVRSP/uicache, vendor code: never in git) again: the list names what our compiler makes today beside the vendor's
+    /// program, and nothing else. `SMELT_SEEN_OUT=file`: what `judge.py` reads to make the list.
+    #[test]
+    fn the_list_of_seen_programs_is_of_the_cache_and_of_our_compiler() {
+        let (Some(mut own), Ok(d)) = (library("5"), std::env::var("PVRSP")) else { return println!("SKIP: no PVRSP") };
+        let files = crate::uicache::kept_files(&std::path::Path::new(&d).join("uicache"));
+        if files.is_empty() { return println!("SKIP: no uicache") }
+        let (mut out, mut all, mut taken) = (String::new(), BTreeSet::new(), BTreeSet::new());
+        for (key, vendor, colour0) in &files {
+            let Some((p, _)) = pipelines(&format!("pipelines {key}\ntextures ")).pop() else { panic!("{key}") };
+            let Ok(o) = own.compile(&p, *colour0) else { continue };
+            let line = format!("{} {} {}", side(&p), sha(until_end(vendor)), sha(&o.pixel.words));
+            if !all.insert(line.clone()) { continue }
+            if seen(&p, vendor, &o.pixel.words) { taken.insert(line.clone()); }
+            let words = |w: &[u32]| w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(",");
+            out += &format!("{line} {} {} {} {}\n", o.near as u8, o.slots.is_some() as u8, words(until_end(vendor)), words(&o.pixel.words));
+        }
+        println!("{} files, {} pipelines with a program of ours, {} of them on the list", files.len(), all.len(), taken.len());
+        if let Ok(f) = std::env::var("SMELT_SEEN_OUT") { return std::fs::write(f, out).unwrap() }
+        let listed: BTreeSet<String> = SEEN.lines().filter(|l| !l.starts_with('#')).map(String::from).collect();
+        assert_eq!(listed, taken, "lines of the list that the cache or our compiler no longer gives");
+    }
+
     fn recorded() -> Option<Pass> {
         dumped("ui5/smelt-ui/equal-3")
     }
