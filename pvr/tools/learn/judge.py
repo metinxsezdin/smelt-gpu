@@ -181,6 +181,12 @@ def channels(words):
     return R
 
 
+def by_register(v):
+    """a tree of our words whose pixel registers go by their name and type, to see which of the vendor's each is"""
+    if v[0]!='leaf': return (v[0],*map(by_register,v[1:]))
+    return v if v[2]=='any' else ('leaf',v[1]+'.'+v[2],v[2])
+
+
 def function(vw,ow,form,described,slots,reg,block,drawn):
     """why the two programs may not compute the same function (None: nothing speaks against it)"""
     I=form.split('\n'); S={re.search(r'texture: (\d+), sampler: (\d+), coord: (\[[^\]]*\])',x).groups() for x in I if 'Sample {' in x}
@@ -202,14 +208,14 @@ def function(vw,ow,form,described,slots,reg,block,drawn):
             o=[constants(x,reg,block) for x in o]; a=want(form,'once')
             if same(o,a) is None: return 'our words are not our form'
             if v!='moved':
-                n=same(v,[(lambda f: f(f,x))(lambda f,y: ('leaf',y[1]+'.'+y[2],y[2]) if y[0]=='leaf' and y[2]!='any' else y if y[0]=='leaf' else (y[0],*[f(f,z) for z in y[1:]])) for x in o]); own=samples(ow)
+                n=same(v,[by_register(x) for x in o]); own=samples(ow)
                 if n is None: return 'our words round elsewhere'
                 first_=base(own[0]) if own else 99
-                for (r,_),l in n.items():
+                for (r,ty),l in n.items():
                     m=re.match(r'R(\d+)\.f32$',l)
                     if m and int(m.group(1))<first_ and r!='R'+m.group(1):
                         # a start word packed it as a half, into a register that is not read off the program: the drawn picture has to say so
-                        if _=='f32' or not drawn: return 'an input in another register: %s, ours %s'%(r,l)
+                        if ty=='f32' or not drawn: return 'an input in another register: %s, ours %s'%(r,l)
     if any('Half' in x or 'F32' in x for x in block if 'byte: 0' not in x or 'Half' in x) and not drawn: return 'a constant of the draw, and the function was not drawn'
     return None
 
