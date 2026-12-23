@@ -955,7 +955,7 @@ fn main() {
         }
         println!("== taken so far, but with more changes of the scissor than one that drew: passes, draws, most changes");
         for (k, e) in &size { println!("SIZE {k}: {e:?}") }
-        // Of each full-screen shape: passes, those with more than 17 changes, the most.
+        // Of each full-screen shape: passes, those with more than 17 changes (what the table held before 2026-12-23: the GPU dropped the others), the most.
         let mut full: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
         for p in &used {
             let Ok(q) = plan(&p.rec, sampled) else { continue };
