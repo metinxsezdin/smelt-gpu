@@ -28,6 +28,11 @@ pub trait Transport {
     fn signalled_at(&self, _fd: i32) -> Option<u64> {
         None
     }
+    /// What the kernel says of a fence: 1 done, 0 not yet, below 0 its error. None if it cannot say. [`Transport::poll`] takes a fence that
+    /// ended with an error for a signalled one.
+    fn status(&self, _fd: i32) -> Option<i32> {
+        None
+    }
     fn close(&self, fd: i32);
 }
 
@@ -64,6 +69,7 @@ pub struct Recorder {
     pub packets: Rc<RefCell<Vec<Packet>>>,
     echo: bool,
     signal: bool,
+    status: Option<i32>,
     next_handle: Cell<u64>,
     maps: RefCell<HashMap<usize, std::alloc::Layout>>,
 }
@@ -71,11 +77,16 @@ pub struct Recorder {
 impl Recorder {
     /// `echo`: print each packet as a PKT line when it is sent.
     pub fn new(echo: bool) -> Self {
-        Recorder { packets: Rc::default(), echo, signal: true, next_handle: Cell::new(0x100), maps: RefCell::default() }
+        Recorder { packets: Rc::default(), echo, signal: true, status: None, next_handle: Cell::new(0x100), maps: RefCell::default() }
     }
     /// Fences never signal (to test that nothing is freed afterwards).
     pub fn unsignalled(mut self) -> Self {
         self.signal = false;
+        self
+    }
+    /// Fences signal, and the kernel says `status` of each.
+    pub fn ended_with(mut self, status: i32) -> Self {
+        self.status = Some(status);
         self
     }
     fn handle(&self) -> u64 {
@@ -175,6 +186,9 @@ impl Transport for Recorder {
     fn poll(&self, _fd: i32, _timeout_ms: i32) -> Result<bool, Errno> {
         Ok(self.signal)
     }
+    fn status(&self, _fd: i32) -> Option<i32> {
+        self.status
+    }
     fn close(&self, _fd: i32) {}
 }
 
@@ -231,6 +245,20 @@ mod sys {
 #[cfg(unix)]
 pub struct Ioctl {
     node: std::fs::File,
+}
+
+const EINTR: Errno = 4;
+const EIO: Errno = 5;
+
+/// What poll's answer for one descriptor says: signalled, not in time, or an error. An event that is not "readable" is no signal.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn polled(r: i32, revents: i16, errno: Errno) -> Result<bool, Errno> {
+    match r {
+        r if r < 0 => Err(errno),
+        0 => Ok(false),
+        _ if revents & 1 != 0 && revents & !1 == 0 => Ok(true),
+        _ => Err(EIO),
+    }
 }
 
 #[cfg(unix)]
@@ -296,10 +324,23 @@ impl Transport for Ioctl {
         Ok(fd)
     }
     fn poll(&self, fd: i32, timeout_ms: i32) -> Result<bool, Errno> {
-        let mut p = sys::PollFd { fd, events: sys::POLLIN, revents: 0 };
-        // SAFETY: one pollfd.
-        let r = unsafe { sys::poll(&mut p, 1, timeout_ms) };
-        if r < 0 { Err(errno()) } else { Ok(r == 1) }
+        let began = std::time::Instant::now();
+        loop {
+            let mut p = sys::PollFd { fd, events: sys::POLLIN, revents: 0 };
+            let left = if timeout_ms < 0 { timeout_ms } else { timeout_ms.saturating_sub(began.elapsed().as_millis().min(i32::MAX as u128) as i32).max(0) };
+            // SAFETY: one pollfd.
+            let r = unsafe { sys::poll(&mut p, 1, left) };
+            match polled(r, p.revents, if r < 0 { errno() } else { 0 }) {
+                // A signal's handler ran: that says nothing of the job.
+                Err(EINTR) => continue,
+                x => return x,
+            }
+        }
+    }
+    fn status(&self, fd: i32) -> Option<i32> {
+        let mut i = sys::SyncFileInfo { name: [0; 32], status: 0, flags: 0, num_fences: 0, pad: 0, fences: 0 };
+        // SAFETY: the uapi struct; with room for no fence the kernel tells the file's status alone.
+        (unsafe { sys::ioctl(fd, sys::SYNC_IOC_FILE_INFO, &mut i) } == 0).then_some(i.status)
     }
     fn signalled_at(&self, fd: i32) -> Option<u64> {
         let mut f = [sys::SyncFenceInfo { obj_name: [0; 32], driver_name: [0; 32], status: 0, flags: 0, timestamp_ns: 0 }; 4];
@@ -314,5 +355,18 @@ impl Transport for Ioctl {
             // SAFETY: fd is one of ours.
             unsafe { sys::close(fd) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only "readable" and nothing else is a signal.
+    #[test]
+    fn an_event_that_is_no_signal_is_an_error() {
+        assert_eq!([polled(1, 1, 0), polled(0, 0, 0), polled(-1, 0, EINTR)], [Ok(true), Ok(false), Err(EINTR)]);
+        // POLLERR, POLLHUP, POLLNVAL, and an error beside a signal.
+        assert_eq!([8, 0x10, 0x20, 9, 0].map(|e| polled(1, e, 0)), [Err(EIO); 5]);
     }
 }

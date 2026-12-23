@@ -86,11 +86,22 @@ impl<'d> Fence<'d> {
     pub fn signalled_at(&self) -> Option<u64> {
         self.dev.transport().signalled_at(self.fd)
     }
-    /// Ok when signalled within `timeout_ms`. Otherwise the device is poisoned (nothing is freed any more,
+    /// What the kernel says of it: 1 done, 0 not yet, below 0 an error; None if it cannot say.
+    pub fn status(&self) -> Option<i32> {
+        self.dev.transport().status(self.fd)
+    }
+    /// Ok when signalled within `timeout_ms`, without an error. Otherwise the device is poisoned (nothing is freed any more,
     /// the GPU may still use every buffer) and the error is returned.
     pub fn wait(&self, timeout_ms: i32) -> Result<()> {
         match self.dev.transport().poll(self.fd, timeout_ms) {
-            Ok(true) => Ok(()),
+            Ok(true) => match self.status() {
+                Some(errno) if errno < 0 => {
+                    let e = Error::Fence { what: self.what, errno };
+                    self.dev.poison(e.clone());
+                    Err(e)
+                }
+                _ => Ok(()),
+            },
             Ok(false) => {
                 let e = Error::FenceTimeout(self.what);
                 self.dev.poison(e.clone());
