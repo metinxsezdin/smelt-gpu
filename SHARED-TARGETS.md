@@ -252,6 +252,15 @@ Today iDroid's submit thread waits on the CPU for Smelt's word, and Smelt for it
 **Passes that state a smaller render size** ("a part of the target": 2,540 in step4c). One that loads could have a turn: we load and store the whole target, and every draw's scissor is cut to the stated size, so the rest stays. One that clears could not, as Vulkan clears the part alone. For both iDroid must record the stated size, which
 `PassRecord` does not have: `plan` takes the target's own. So a pass drawn by copies today may draw outside the part; none came out different so far.
 
+**step3h [phone, heap2]: 66 of 66 dry jobs equal, "moves textures of a heap" gone, and 60 of 60 jobs by copies of one pass wrong** (178x208, `variable_blur_vert`+`glass_background_cr`, clearing, not one of the sizes that get a turn). Not the turn's fault: `Programs::add` moved that pipeline's programs from the
+driver's addresses to ours, reading and writing in one map, and the two ranges overlapped. The pixel program had three pieces of our own blocks in it. Main had the same fault; the fix is 299328f.
+
+**What a wrong program can do to iOS's picture.** A clearing pass: marks stay in the tiles where it dies, so Vulkan draws. A loading pass: the look only asks whether anything changed, so a program that dies in some tiles passes. What protects it is the proof before (by copies, in a turn, dry), with the same program. So a program must not
+change after the proof [src]:
+- One that is in use is not written over: rooms are given again only when no pipeline uses them, and `Programs::add` works on a map of its own.
+- **Not covered:** when the program area is full, a pipeline makes room for others and is compiled and placed again when it comes back. The proof was of the earlier placing, and `equal_in_place` and `equal_dry` keep it. To do: forget the proofs when a pipeline is dropped.
+- A compile kept on disk is used in every later run. To do: keep it only after a pass drawn with it came out equal, and forget one that was never equal after a different picture.
+
 **Targets in heaps.** About a quarter of all passes draw into a plain BGRA8 texture that is not shared (3,108 of 12,183 in step 1). In the recording every such one-level target lies in a heap (989 of 6,418). iDroid could give a heap texture shared memory of its own, at the cost of memory. It helps only with words for
 their sizes: most are not among the five of `TARGET_SIZES`.
 
