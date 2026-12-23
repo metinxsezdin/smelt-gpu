@@ -187,6 +187,11 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         return no("ui-size", format!("{width}x{height}"));
     }
     let (width, height) = (width as u32, height as u32);
+    // It neither clears nor draws outside that. We would: `uipass` knows the target's own size alone. Told by iDroid with the changes the feature `turn` stands for.
+    #[cfg(feature = "turn")]
+    if let Some((w, h)) = rec.part {
+        return no("ui-part", format!("renders {w}x{h} of {width}x{height}, load action {}", c0.load));
+    }
     if c0.store != 1 || colors[1..].iter().any(|c| c.store != 0) {
         return no("ui-store", format!("store actions {:?}", colors.iter().map(|c| c.store).collect::<Vec<_>>()));
     }
@@ -2135,6 +2140,18 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// A pass that states a size smaller than its target neither clears nor draws the rest. We would, so it is refused by name, by copies and in turns.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_pass_into_a_part_of_its_target_is_refused() {
+        let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
+        let mut rec = record(&p, 100, 36, vec![0x5a; 100 * 36 * 4]);
+        assert!(plan(&rec, sampled).is_ok());
+        rec.part = Some((100, 20));
+        let no = plan(&rec, sampled).err().unwrap();
+        assert_eq!((no.0.as_str(), no.1.starts_with("renders 100x20 of 100x36")), ("ui-part", true));
     }
 
     /// A turn to compare a pass that loads needs a copy of what it loads, made as it begins: the first such pass asks for it, so that the next of

@@ -208,6 +208,8 @@ struct World {
     depth_words: HashMap<u64, String>,
     notes: std::cell::RefCell<BTreeMap<String, usize>>,
     passes: HashMap<u64, Vec<(u64, V)>>,
+    /// The render size a pass descriptor states, 0 for none.
+    stated: HashMap<u64, (u64, u64)>,
     /// What a texture's texels lie in: itself, or the texture it is a view of.
     root: HashMap<u64, u64>,
     /// The call that made a root.
@@ -404,6 +406,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     w.depth.insert(made_id, d.n("depthCompareFunction", 7) != 7 || d.n("depthWriteEnabled", 0) != 0 || !face(d.get("front")) || !face(d.get("back")));
                 }
                 "MTLRenderPassDescriptor.new" | "MTLRenderPassDescriptor.renderPassDescriptor" => { w.passes.insert(made_id, vec![]); }
+                "m2v.setPass" => { w.stated.insert(on, (a[0].n("renderTargetWidth", 0) as u64, a[0].n("renderTargetHeight", 0) as u64)); }
                 "m2v.setColorAttachment" => if let Some(p) = w.passes.get_mut(&on) {
                     let i = a[0].int().unwrap();
                     p.retain(|x| x.0 != i);
@@ -435,6 +438,10 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                         let k = c.get("clearColor");
                         rec.colors.push(RecAttachment { index: *i, texture: t, load: c.n("loadAction", 0), store: c.n("storeAction", 0),
                             clear: ["red", "green", "blue", "alpha"].map(|x| k.get(x).float().to_bits()) });
+                    }
+                    if let (Some(c), Some(&(sw, sh))) = (rec.colors.iter().find(|c| c.index == 0), w.stated.get(&a[0].obj().unwrap())) && let Some(t) = rec.textures.get(&c.texture) {
+                        let (tw, th) = ((t.width >> rec.level).max(1), (t.height >> rec.level).max(1));
+                        if (sw != 0 && sw < tw) || (sh != 0 && sh < th) { *w.notes.borrow_mut().entry(format!("renders a part of its target: format {} load {} levels {}", t.pixel_format, c.load, t.mipmap_level_count)).or_default() += 1 }
                     }
                     // rt_platform/command.rs `offer_pass`: colour 0 at level 0, slice 0, of a format `offload::bytes_per_pixel` knows.
                     if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some() || cfg!(feature = "half") && t.pixel_format == 115) {
