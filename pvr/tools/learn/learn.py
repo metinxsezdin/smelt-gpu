@@ -112,6 +112,10 @@ def next_(d=None):
     if n == 6: frag += gen.frag6()
     if n == 7: frag += gen.frag7(); S = [s for s in S if s['name'].startswith('ctl_')]      # small: one question
     if n == 8: frag += gen.frag8(); S = [s for s in S if s['name'].startswith('ctl_')]      # fragments only
+    if n == 9:                                                   # programs nobody has looked at, for the decoder of fragments (gen9f) and of vertex programs (gen9v)
+        import gen9f, gen9v
+        frag += gen9f.frag9() + [dict(x, kind='p', fam='v9_' + x['name'].split('_')[1], vars={}, attrs={}, held=gen9f.held(x['name']), pred=None, twin=None, old=None, target=9) for x in gen9v.vertex9()]
+        S = [s for s in S if s['name'].startswith('ctl_')]
     empty += sorted({x['fam'] for x in frag if x['name'] in had}); frag = [x for x in frag if x['name'] not in had]
     if empty: print('still open, but every shader of the template was captured; needs a new template in gen.py:', ', '.join(empty))
     shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/push/lists')
@@ -157,6 +161,7 @@ def package(d, name, S, frag):
     open(d + '/README.txt', 'w').write(README % dict(c0=(lambda n: 'After the run, before the score:  grep -l "C0ONLY" out/*.out | wc -l  must print %d (shaders whose other targets are masked off; needs independentBlend).\n' % n if n else '')(sum('c0only=1' in s.get('args', '') for s in ALL)), name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
     if name == 'learn7': open(d + '/README.txt', 'a').write(BAR7)
     if name == 'learn8': open(d + '/README.txt', 'a').write(BAR8 % dict(lr=sum('dyn=2' in s.get('args', '') for s in frag), tgt=sum('tgt=' in s.get('args', '') for s in frag)))
+    if name == 'learn9': open(d + '/README.txt', 'a').write(BAR9 % dict(lr=sum('dyn=2' in s.get('args', '') for s in frag), f=sum(s['kind'] == 'f' for s in frag), v=sum(s['kind'] == 'p' for s in frag), held=sum(s['held'] for s in frag)))
     print('estimated run time %d:%02d min' % divmod(round(sec), 60))
 
 
@@ -200,6 +205,14 @@ Round 8. Groups, what each is for, and THE BAR, fixed before the run. Shares are
 Before the score:  grep -l "LOCAL READ on" out/*.out | wc -l  must print %(lr)d; grep -l "^TGT " out/*.out | wc -l  must print %(tgt)d.
 If dynamicRenderingLocalRead is missing the shaders with dyn=2 say FAIL ... -8; each shader is a process of its own, so the list goes on. (On this Mac no driver has the
   feature: that path was tried with the check left out, all 29 reach the end. capui1's r_dyn2 asked the phone's driver for it the same way and got it.)
+'''
+
+
+BAR9 = '''
+Round 9: %(f)d fragment and %(v)d vertex programs for the decoders (gen9f.py, gen9v.py). No program is predicted; what is frozen before the score is the DECODER.
+  Half of them (%(held)d, first hex digit of sha256(name) odd: `held` in spec.json) are only scored: nobody prints or reads them before the frozen decoder has.
+Before the score:  grep -l "LOCAL READ on" out/*.out | wc -l  must print %(lr)d.
+Shaders with square roots, reciprocals and random arithmetic may give infinities: nothing is drawn, so nothing can come of it.
 '''
 
 
