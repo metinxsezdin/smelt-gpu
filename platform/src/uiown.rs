@@ -587,7 +587,8 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
             let there = rd(a & !3, 1).map(|w| if half { smelt_cmd::draws::half_to_f32((w[0] >> (8 * (a & 2))) as u16) } else { w[0] });
             if there != Some(*x) { return no("a constant is not what its buffer holds") }
         }
-        if pair[2..].iter().any(|&x| x != 0) || pair.len() != data.reg as usize { return no("its pair is not as long as the registers before its constants") }
+        // Behind the constants: the two words of the pair and zeros up to the constants' register; nothing without a texture.
+        if pair.len() != data.reg as usize || data.pair.is_some() && pair.len() < 2 || pair.iter().skip(2).any(|&x| x != 0) { return no("its pair is not as long as the registers before its constants") }
     }
     Ok(())
 }
