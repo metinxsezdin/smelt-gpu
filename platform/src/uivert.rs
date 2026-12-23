@@ -134,10 +134,10 @@ impl Instances {
         (first.offset % 4 == 0 && first.stride % 4 == 0 && first.offset + 4 * words <= first.stride).then_some(Instances { slot: first.binding, stride: first.stride, offset: first.offset, words })
     }
 
-    /// Whether captures show such a fetch: records of 24 bytes, 4 or 6 words of each (learn9 `v9_in_q`, `v9_in_n`, `v9_in_c_*`). path_rect's 5 words of 20 bytes are not among them.
+    /// Whether captures show such a fetch: records of whole words to 64 bytes, 1 to 8 words of each (capvin: 32 fetches, all as predicted; learn9 `v9_in_*`).
     fn captured(&self) -> Result<(), String> {
-        if self.stride == 24 && matches!(self.words, 4 | 6) { return Ok(()) }
-        Err(format!("vert-instances: {} words of each {}-byte record: captures show 4 and 6 of 24", self.words, self.stride))
+        if self.stride % 4 == 0 && (4..=64).contains(&self.stride) && (1..=8).contains(&self.words) { return Ok(()) }
+        Err(format!("vert-instances: {} words of each {}-byte record: captures show 1 to 8, of at most 64 bytes", self.words, self.stride))
     }
 
     /// The vertex PDS data but for the buffers and the start's address.
