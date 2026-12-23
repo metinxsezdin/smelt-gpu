@@ -198,6 +198,33 @@ The GPU drops a render that reads what is not mapped, and its fence comes all th
 - **A shape is proved** by an equal turn of the same shape, size, pipelines, clear colour, and texture formats and levels, in which Vulkan changed something. One DIFFERENT, by copies or in a turn, bars the shape for the process.
 - **Only 10 of the 3,734 passes at a size we have words for clear their target** [cap]. So a run with clearing passes alone would most likely show nothing: loading passes are the case that counts.
 
+### The series of 2026-12-23 [phone, library e3a358f2, de28829]
+- **Before the passes, no job:** 5,430 of 12,183 passes set aside; Vulkan's restore or clear covers all 21,681 marks (none left in a later turn); the limit once, 301 ms. 11 of 20 turns failed with "the pass moves textures of a heap": too strict, see below.
+- **Dry:** 174 of 174 jobs left in iOS's image what they left in our memory, each changing 177 to 1,247,950 pixels. So the CPU sees our GPU's writes there, and the mapping, the rows and the address are right.
+- **In Vulkan's stead:** 5 passes drawn by us, 5 left out of Vulkan's work, no hole; then 158 dry ones, equal again. In 11 of the two runs' turns nothing changed at the places looked at (`shared-unchanged`), and Vulkan drew.
+- **Passes with heap textures** whose memory another texture shares: the moves of such textures that belong to the pass now also go as Vulkan takes the pictures back, so they are not lost with it. Written, type-checked, not run.
+
+**What a real pass costs, and what could go** (the 5 real ones; the two fastest waited 6.3 and 10.5 ms, three others also wrote a dump or checked a job against a copy). Milliseconds of the fastest:
+| Step | ms | For | Without proof, with fences |
+|---|---|---|---|
+| copies | 0.65 | the pass's buffers, right only after the commit | stays, on the CPU, but nobody waits for it |
+| build, with 0.6 of checks | 1.6 | the job's words | the same; most of it could be done before the commit |
+| slot, write, bring | 0.9 | the slot, its memory, iOS's image mapped | the same |
+| ask | 0.6 | is the turn still ours; 21,681 places before the job | goes |
+| kick | 0.6 | the kernel | stays |
+| gpu | 1.1 | the CPU waits for the fence | Vulkan's queue waits instead |
+| look | 0.5 | did anything change | goes |
+| ends | 0.2 to 4 | waking iDroid's submit thread | goes |
+
+Also gone then: the copy of the whole target before a loading pass and its restore, which only a fallback needs.
+
+**The fence instead of the wait.** Both halves exist, not yet together: the GPU waits for a sync file given to our kick (ui-fences, 5 of 5), Vulkan's binary semaphores give and take sync files (memq1), and rt already imports one for a surface (`release.rs`). Vulkan's hand-over would signal such a
+semaphore, our kick waits for it, and Vulkan's acquire waits for our 3D fence. **The price: the pass is left out before anybody knows that we drew it.** A dropped job is then a hole on the screen. So first the cause of the dropped jobs has to be known and refused or cured (PHONE-RUNS: more than 17 scissor
+changes), and a time without a single drop has to be shown with the look still on.
+
+**Targets in heaps.** About a quarter of all passes draw into a plain BGRA8 texture that is not shared (3,108 of 12,183 in step 1). In the recording every such one-level target lies in a heap (989 of 6,418). iDroid could give a heap texture shared memory of its own, at the cost of memory. It helps only with words for
+their sizes: most are not among the five of `TARGET_SIZES`.
+
 - **Time of a make:** the log's "us a make" is a running mean. Taken apart, single makes took 0.4 to 3.8 ms, and ten in a row 8.4 ms (line 300-310): half a frame at 60 Hz, all of it at 120 Hz. It *can* cost a frame when something opens. shimg1
   opened no app, so whether it does was not seen. Hardware buffers kept for reuse by size and format would cure it.
 
