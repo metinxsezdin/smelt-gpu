@@ -825,11 +825,14 @@ pub(crate) mod tests {
         pub(crate) kicks: Vec<(Vec<u32>, Vec<u32>)>,
         /// In order: "wait", "import FD", "kick", "done END".
         pub(crate) order: Vec<String>,
+        /// Descriptor whose mapping was taken down, and what had happened last in `order`.
+        gone: Vec<(i32, String)>,
     }
     pub(crate) type Seen = Arc<Mutex<Log>>;
 
     /// smelt-kmd's `Recorder` with dma-bufs of known sizes; one without a size is refused.
-    struct Kernel(Recorder, HashMap<i32, u64>, Seen, RefCell<HashMap<u64, i32>>);
+    /// The last two: the descriptor behind a PMR, and behind a mapping.
+    struct Kernel(Recorder, HashMap<i32, u64>, Seen, RefCell<HashMap<u64, i32>>, RefCell<HashMap<u64, i32>>);
 
     impl smelt_kmd::Transport for Kernel {
         fn drm_version(&self, v: &mut DrmVersion) -> Result<(), i32> { self.0.drm_version(v) }
@@ -849,6 +852,13 @@ pub(crate) mod tests {
                 }
                 (6, 16) => if let Some(&fd) = self.3.borrow().get(&u64_at(offset_of!(InMap, pmr))) {
                     log.imported.push((fd, u64_at(offset_of!(InMap, addr)), u64_at(offset_of!(InMap, len))));
+                    self.0.bridge(call, input, output)?;
+                    self.4.borrow_mut().insert(u64::from_le_bytes(output[..8].try_into().unwrap()), fd);
+                    return Ok(());
+                },
+                (6, 17) => if let Some(fd) = self.4.borrow_mut().remove(&u64_at(0)) {
+                    let last = log.order.last().cloned().unwrap_or_default();
+                    log.gone.push((fd, last));
                 },
                 (130, 10) => {
                     let cmd = |p, n| {
@@ -881,7 +891,7 @@ pub(crate) mod tests {
         let mut exec = PvrExecutor::new(Box::new(move || {
             s.lock().unwrap().opened += 1;
             let r = Recorder::new(false);
-            Ok(Box::new(Kernel(if hangs { r.unsignalled() } else { r }, sizes.clone(), s.clone(), Default::default())))
+            Ok(Box::new(Kernel(if hangs { r.unsignalled() } else { r }, sizes.clone(), s.clone(), Default::default(), Default::default())))
         }), dir.into(), Default::default(), region);
         (exec.hang_us, exec.total_us) = (u64::MAX, u64::MAX);
         let mut desc = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Bgra8 });
@@ -1420,6 +1430,9 @@ pub(crate) mod tests {
         // Whether the turn is still ours is asked last, however long the imports took.
         let (one, two) = if crate::uisession::on() { ("import 40", "import 30") } else { ("import 30", "import 40") };
         assert_eq!(order, ["wait", one, two, "wait", "kick", "done Drawn"]);
+        // iOS's image was mapped for the job alone: taken down behind it, before Vulkan went on. So with a session too, which keeps the source.
+        let gone = |seen: &Seen| seen.lock().unwrap().gone.iter().filter(|g| g.0 == TARGET_FD).map(|g| g.1.clone()).collect::<Vec<_>>();
+        assert_eq!(gone(&seen), ["kick"]);
         let mut imported = seen.lock().unwrap().imported.clone();
         imported.sort();
         assert_eq!(imported, [(TARGET_FD, RELOCATED_TARGET_VA, 0x55_0000), (SOURCE_FD, GUEST_WINDOW.0, 0x2000)]);
@@ -1452,6 +1465,8 @@ pub(crate) mod tests {
             let (k, seen) = kicker(&c.dir, &c.base, &sizes, hangs);
             let (t, before) = (turn(&seen, false, Ok(())), Arc::strong_count(&rec));
             assert!(matches!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(())), End::Over(_)));
+            // A job that hangs may still write there: its mapping stays.
+            assert_eq!(gone(&seen), [""; 0]);
             // What was never kicked wrote nothing: Vulkan need not wait for the limit.
             let end = if kicks > 0 { TurnEnd::Broken } else { TurnEnd::Untouched };
             assert_eq!((t.ends.borrow().as_slice(), seen.lock().unwrap().kicks.len()), (&[end][..], kicks));
