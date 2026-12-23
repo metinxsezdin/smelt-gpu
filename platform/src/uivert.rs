@@ -137,7 +137,7 @@ struct Run {
 }
 
 /// A fetch of our own: PDS code, the top byte of the block's word that names it, and the PDS data but for the buffers and the start's address.
-struct Own {
+struct OwnFetch {
     code: Vec<u32>,
     length: u32,
     data: Vec<u32>,
@@ -145,13 +145,13 @@ struct Own {
 
 impl Fetch {
     /// None: the vendor's.
-    fn own(&self, hi: u32) -> Option<Own> {
+    fn own(&self, hi: u32) -> Option<OwnFetch> {
         match self {
             Fetch::Vendors(_) => None,
             Fetch::Instances(i) => i.own(hi),
-            Fetch::Table { record, .. } if record.is_empty() => Some(Own { code: ONE_FETCH.to_vec(), length: 0x1000_0000, data: vec![MASK_STRIDE, 0, 0, 0, 0, 0, 1 << 31 | 4, 7, 0, hi] }),
+            Fetch::Table { record, .. } if record.is_empty() => Some(OwnFetch { code: ONE_FETCH.to_vec(), length: 0x1000_0000, data: vec![MASK_STRIDE, 0, 0, 0, 0, 0, 1 << 31 | 4, 7, 0, hi] }),
             Fetch::Table { record, .. } => Instances { slot: 0, stride: 4 * record.len() as u32, offset: 0, words: record.len() as u32, stepped: false }.own(hi),
-            Fetch::Vertices([a, b]) => Some(Own { code: VERTEX_FETCHES.to_vec(), length: 0x1000_0000, data: vec![a.stride, b.stride, 0, 0, 0, 0, a.words, 7, 0, 0, 0, 0, 1 << 31 | a.words << 13 | b.words, 0xd, 0, hi] }),
+            Fetch::Vertices([a, b]) => Some(OwnFetch { code: VERTEX_FETCHES.to_vec(), length: 0x1000_0000, data: vec![a.stride, b.stride, 0, 0, 0, 0, a.words, 7, 0, 0, 0, 0, 1 << 31 | a.words << 13 | b.words, 0xd, 0, hi] }),
         }
     }
 
@@ -242,9 +242,9 @@ impl Instances {
         if self.stepped { (STEPPED_FETCHES.to_vec(), 0x2000_0000) } else { (TWO_FETCHES.to_vec(), 0x1000_0000) }
     }
 
-    fn own(&self, hi: u32) -> Option<Own> {
+    fn own(&self, hi: u32) -> Option<OwnFetch> {
         let (code, length) = self.code();
-        Some(Own { code, length, data: self.data(hi) })
+        Some(OwnFetch { code, length, data: self.data(hi) })
     }
 
     /// Records that `instances` read.

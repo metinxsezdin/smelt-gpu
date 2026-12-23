@@ -563,7 +563,8 @@ fn a_colours_alpha_alone() {
     if let Some(w) = words("v9_pp_p_a") { assert!((0..8).all(|s| (0..16).all(|r| !moves_high_half(&w, r, s)))); }
 }
 
-/// iOS's function with constant 3 also states a point size: refused with it, a captured program without it.
+/// iOS's function with constant 3 also states a point size: refused with it, a captured program without it where the position has four words. iOS's own pipelines of it hand in two words, and
+/// that is refused as well: the other two would be constants, and a matrix column times a constant is no group we have.
 #[test]
 fn a_point_size_is_dropped_by_name_alone() {
     use smelt_shaderc::vertex::{drop_dead_varyings, select_vertex, without_point_size};
@@ -572,6 +573,9 @@ fn a_point_size_is_dropped_by_name_alone() {
     let consts = [(0, 53, vec![0]), (3, 49, vec![1]), (46, 53, vec![0]), (53, 49, vec![0]), (54, 49, vec![0])];
     let (f, l) = air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 31), (1, 29), (2, 29), (3, 27)], None).unwrap();
     assert!(f.insts.iter().any(|i| matches!(i.op, Op::Output { output: Output::PointSize, .. })));
+    let (two, m) = air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 29), (3, 27)], None).unwrap();
+    let two = without_point_size(&drop_dead_varyings(&two, &[]));
+    assert!(select(&two, &m).unwrap_err().to_string().contains("attribute 0 of 2 words"));
     let trim = |g: &Func| { let used: Vec<u32> = g.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location), _ => None }).collect(); let mut m = l.clone(); m.attr_words.retain(|a| used.contains(&a.0)); m };
     // Dropping varyings leaves it in place.
     let g = drop_dead_varyings(&f, &[]);
