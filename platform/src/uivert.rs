@@ -376,6 +376,17 @@ fn components(varyings: u32) -> [u32; 3] {
     [varyings & 0x3ff, varyings >> 10 & 0x3f, varyings >> 16 & 0x3ff]
 }
 
+/// How many components the pipeline iterates, if its state word was seen with a program of that many: smooth ones by their count, or one flat vec4 alone (`00000400`: capvert `v23`, learn8 `f_pbf_1`
+/// to `3`, `f_pbp_3`, and iOS's path blit with its colour). Flat ones of another size, more of them, or beside smooth ones were never captured.
+fn iterated(varyings: u32) -> Option<u32> {
+    let [persp, flat, plain] = components(varyings);
+    match flat {
+        0 if varyings == persp | plain << 16 => Some(persp + plain),
+        1 if varyings == 1 << 10 => Some(4),
+        _ => None,
+    }
+}
+
 /// Whether the vertex program's fetches bring each of `want` ({register, words, byte offset}) and not a word more.
 fn fetches(l: &smelt_cmd::vfetch::Layout, want: &[(u32, u32, u32)]) -> bool {
     let of = |&(reg, words, offset): &(u32, u32, u32)| l.fetches.iter().any(|f| f.offset <= offset && offset + 4 * words <= f.offset + 4 * f.words && f.reg + (offset - f.offset) / 4 == reg);
@@ -419,15 +430,12 @@ fn put(programs: &mut Programs, made: &mut Pipe, found: &[Candidate], most: u32)
     if v[1] != BLOCK || pl.state.outputs & 0xff_ffff != OUTPUTS | pl.state.outputs & POINT_SIZE {
         return Err(format!("vert-vendor: vertex block {:08x}, outputs {:08x}", v[1], pl.state.outputs));
     }
-    let [persp, flat, plain] = components(pl.state.varyings);
-    if flat != 0 || pl.state.varyings != persp | plain << 16 {
-        return Err(format!("vert-varyings: {:08x}", pl.state.varyings));
-    }
+    let Some(iterated) = iterated(pl.state.varyings) else { return Err(format!("vert-varyings: {:08x}", pl.state.varyings)) };
     // The one set of varyings the vendor's compile has.
     let fits: Vec<&Candidate> = found.iter().filter(|c| {
         // The vendor's program fetches the same words to the same registers, or, where ours comes with instances, nothing: it loads them.
         let fetch = match &c.fetch { Fetch::Vendors(f) => fetches(&pl.fetch, f) && v[3] >> 22 == c.registers.div_ceil(2), Fetch::Instances(_) => pl.fetch.bindings.is_empty() };
-        c.outputs + point as u32 == theirs && c.outputs - 4 == persp + plain && fetch
+        c.outputs + point as u32 == theirs && c.outputs - 4 == iterated && fetch
     }).collect();
     let [c] = fits[..] else {
         return Err(format!("vert-varyings: {} of {} sets of varyings are the vendor's ({theirs} outputs, {:08x})", fits.len(), found.len(), pl.state.varyings));
@@ -554,8 +562,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         if p.vertex[..2] != [o.header, BLOCK] || p.state.outputs != o.outputs { return no("the output count is not its own") }
         // One header per count, and no point size: position and as many components as the pipeline iterates.
         let n = p.state.outputs >> 24;
-        let [persp, flat, plain] = components(p.state.varyings);
-        if vertex_header(n) != Some(p.vertex[0]) || p.state.outputs != n << 24 | OUTPUTS || flat != 0 || n != 4 + persp + plain { return no("its outputs are not the varyings the pipeline iterates") }
+        if vertex_header(n) != Some(p.vertex[0]) || p.state.outputs != n << 24 | OUTPUTS || iterated(p.state.varyings).is_none_or(|i| n != 4 + i) { return no("its outputs are not the varyings the pipeline iterates") }
         let vertex_code = PDS + (p.vertex[2] & 0xff_ffff) as u64 * 16;
         match (&o.fetch, &o.code) {
             (Fetch::Vendors(f), None) => if !fetches(&p.fetch, f) || p.vertex[3] >> 22 != o.registers.div_ceil(2) { return no("the fetch is not the one it was compiled for") },
@@ -917,7 +924,8 @@ mod tests {
     fn path_shapes_become_jobs() {
         let Some(name) = passes().into_iter().find(|n| dumped(n).is_some_and(|p| p.recs.iter().any(|r| r.vertex.name == "path_blit_vert_lph")) && two(n, None, "5").is_some()) else { return println!("SKIP: no recording with path blit") };
         let Some(mut v) = vert("5") else { return println!("SKIP: no library folder") };
-        for (function, varyings, instances) in [("path_rect_vert_lph", 3, 3), ("path_cubic_vert_1_lph", 6, 40), ("path_cubic_vert_1_lph", 6, 1)] {
+        // The state words are those of iOS's live pipelines (set2).
+        for (function, word, varyings, instances) in [("path_blit_vert_lph", 0x400, 4, 2), ("path_rect_vert_lph", 3, 3, 3), ("path_cubic_vert_1_lph", 6, 6, 40), ("path_cubic_vert_1_lph", 6, 6, 1)] {
             let p = dumped(&name).unwrap();
             let order: Vec<usize> = (0..p.recs.len()).collect();
             let (mut pipes, mut ui) = again_with(&p, None, None, &order);
@@ -931,7 +939,7 @@ mod tests {
             let st = &mut made.compiled.pipeline.state;
             let point = st.outputs >> 18 & 1;
             st.outputs = (4 + varyings + point) << 24 | st.outputs & 0xff_ffff;
-            st.varyings = varyings << 16;
+            st.varyings = word;
             made.push.fields.push(crate::pushbind::Field { stage: Stage::Vertex, offset: 24, kind: Kind::Buffer { slot: 5, mask: 15 } });
             let found = v.compile(&rec).unwrap_or_else(|e| panic!("{function}: {e}"));
             if function.contains("cubic") { assert!(put(&mut pipes.programs.clone(), &mut made.clone(), &found, 4).unwrap_err().starts_with("vert-level: SMELT_UI_VERT=5")); }
@@ -1002,7 +1010,7 @@ mod tests {
         assert!(with(1, &|_| {}).starts_with("vert-level: SMELT_UI_VERT=2"));
         assert!(with(3, &|m| m.push.len = 184).starts_with("vert-room"));
         assert!(with(3, &|m| m.compiled.pipeline.state.varyings = 0x3_0000).starts_with("vert-varyings: 0 of"));
-        assert!(with(3, &|m| m.compiled.pipeline.state.varyings = 0x800).starts_with("vert-varyings"));
+        for bad in [0x800, 0xc00, 0x1000, 0x402, 0x2_0400] { assert!(with(3, &|m| m.compiled.pipeline.state.varyings = bad).starts_with("vert-varyings: 0"), "{bad:x}"); }
         assert!(with(3, &|m| m.compiled.pipeline.vertex[1] = 0x0402_6e00).starts_with("vert-vendor"));
         assert!(with(3, &|m| m.compiled.pipeline.fetch.fetches[0].reg = 1).starts_with("vert-varyings: 0 of"));
         assert!(with(3, &|m| m.compiled.pipeline.fetch.fetches[0].instance = true).starts_with("vert-varyings: 0 of"));

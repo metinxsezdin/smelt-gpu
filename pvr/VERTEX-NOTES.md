@@ -665,3 +665,6 @@ This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled
   A division is the product with the reciprocal. Not covered: |x| as its source (two words), a temporary, a uniform.
 - **Path cubic** (`passes::path_steps`): the record steps every 8 instances, t0 and t1 come per instance from a page of ours, and the sign by bits is a compare: the difference it is taken of cannot be
   -0 while the target's size is 1 or more, which each draw is held to (`vert-domain`). A NaN is left out of that proof.
+- **State item 18 with a flat varying**: one flat vec4 alone is `00000400` (cap3 `v23_flat`, learn8 `f_pbf_1` to `3`, `f_pbp_3`; a fragment that does not read it: 0), and so is iOS's path blit with
+  its colour (set2: item 17 `09050000`, position, colour and point size). Whether bits 10 up count vec4s or say something else is open: no other value was ever seen, and `uivert` takes this word alone.
+  Live path rect has `00000003` with 8 outputs, live path cubic `00000006` with 11: smooth.
