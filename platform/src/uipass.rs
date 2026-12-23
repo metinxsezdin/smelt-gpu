@@ -433,9 +433,10 @@ pub struct Load {
 /// Half of the common free list's first 0x200 pages less the 13 % the firmware keeps ready (`pvrexec`'s `FreeList::new`, the vendor's numbers). A page
 /// is 4 KiB [inf]. The pass's own list (0x4a pages) and the growth (to 0x10000 pages) are not counted on: neither was seen at work.
 pub const CORNERS_MOST: u64 = 0x200 * 4096 * 87 / 100 / 2;
-/// The most changes of the scissor of a pass into a target of this size. The vendor's table for more than 16 was captured at [`TARGET`]'s size alone.
-pub fn scissors_most(target: (u32, u32)) -> u64 {
-    if target == TARGET { crate::kickopts::SCISSORS_MOST } else { 16 }
+/// The most changes of the scissor of a pass into such a target: as many as the vendor was captured with. BGRA8 at [`TARGET`]'s size: 130 (capui5); at 832x1792,
+/// 352x352 and 390x102, and RGBA16F alone: 65 (capui6). The rule is the same in all of them. Any other format: what every pass had before, 16.
+pub fn scissors_most(target: (u32, u32), format: u64) -> u64 {
+    match format { BGRA8 if target == TARGET => crate::kickopts::SCISSORS_MOST, BGRA8 | RGBA16F => 65, _ => 16 }
 }
 
 /// The draws that name a scissor or viewport unlike the draw's before them: `multi::build` writes one change for each.
@@ -446,8 +447,8 @@ pub fn scissors(draws: &[Draw]) -> u64 {
 /// Whether a pass has more changes than the vendor was seen to make room for: class and detail. No switch raises that.
 pub fn over(draws: &[Draw], most: u64) -> Option<(&'static str, String)> {
     let n = scissors(draws);
-    // Whether a viewport takes room in the table too was not captured: more than 16 changes only under one viewport.
-    let most = if draws.windows(2).any(|d| d[0].viewport != d[1].viewport) { most.min(16) } else { most };
+    // A viewport of its own is a change like a scissor, and both at one draw are one: captured up to 33 (capui6).
+    let most = if draws.windows(2).any(|d| d[0].viewport != d[1].viewport) { most.min(33) } else { most };
     (n > most).then(|| ("ui-scissors", format!("{n} changes of the scissor in one pass (at most {most})")))
 }
 
@@ -575,7 +576,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if triangles > most {
         return Err(format!("refused: ui-limit: {triangles} triangles in one pass (at most {most})"));
     }
-    if let Some((class, why)) = over(&ui.draws, scissors_most(target)) { return Err(format!("refused: {class}: {why}")) }
+    if let Some((class, why)) = over(&ui.draws, scissors_most(target, ui.format)) { return Err(format!("refused: {class}: {why}")) }
     if triangles > MAX_TRIANGLES_PER_PASS { Load::of(&ui.pipes, &ui.draws)?.fits()? }
     pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
     if ui.draws.is_empty() {
@@ -2000,7 +2001,7 @@ pub(crate) mod tests {
     #[test]
     fn a_pass_with_too_many_scissors_is_refused() {
         let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
-        assert_eq!([TARGET, WIDE, (64, 48)].map(scissors_most), [130, 16, 16]);
+        assert_eq!([(TARGET, BGRA8), (WIDE, BGRA8), ((64, 48), BGRA8), (TARGET, RGBA16F), (TARGET, RGBA8)].map(|(t, f)| scissors_most(t, f)), [130, 65, 65, 65, 16]);
         let d = ui.draws[0].clone();
         let mut of = |pipes: &Pipes, draws: Vec<Draw>| {
             ui.draws = draws;
@@ -2021,9 +2022,9 @@ pub(crate) mod tests {
         two.push(turns(1)[0].clone());
         assert_eq!(of(&pipes, two), Err("ui-scissors".into()));
         // A viewport alone is a change too.
-        let mut v = vec![d.clone(); 18];
+        let mut v = vec![d.clone(); 34];
         v.iter_mut().step_by(2).for_each(|d| d.viewport.0 += 1);
-        assert_eq!((scissors(&v), over(&v, 130).map(|o| o.0), over(&v[..16], 130)), (18, Some("ui-scissors"), None));
+        assert_eq!((scissors(&v), over(&v, 130).map(|o| o.0), over(&v[..33], 130)), (34, Some("ui-scissors"), None));
         pipes.triangles = TRIANGLES_MOST;
         assert_eq!(of(&pipes, turns(131)), Err("ui-scissors".into()));
     }

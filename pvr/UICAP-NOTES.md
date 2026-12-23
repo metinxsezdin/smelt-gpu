@@ -178,3 +178,19 @@ tile bytes rounded up to a power of two (16 for iOS's three colours: 32 MiB at 7
 All pictures PASS. In every older capture with more than 900 corners the vertex program passes on the position alone; TA +0x5c is 0 there. With constants and a varying it is 0x10000 (10 of 10, predicted), and from 1,014 to 12,150 corners, in one
 draw or 130, only addresses change, as in capui2. All ten have the spill buffer at the kick's +16 and 3D +0x1f0 = 08000001, +0x220 bit 19.
 **Predicted wrong (4 jobs):** that transient colours do without it. They do not. What the 56 older captures with +0x1f0 = 10000001 and no spill buffer have in common (pm4, the base of our jobs, is of that kind) is not known.
+
+## 15. capui5 (12 jobs) and capui6 (28), 2026-12-23: many scissors in one pass
+338 triangles in up to 130 draws, each with a scissor or viewport of its own that cuts nothing off. All 40 pictures PASS.
+**Decoded: the table of the scissors.** It starts at 0x800011f080 (TA +0x48, 3D +0x98; the same in every capture with a logged kick) and ends at TA +0x50 = 3D +0xa0 = 3D +0xa8 = start + 0x80 x (changes / 16, rounded up), so 8 bytes a change:
+| changes | end |
+|---|---|
+| 1, 2, 9, 16 | 0x800011f100 |
+| 17, 18, 19 | 0x800011f180 |
+| 33, 40 | 0x800011f200 |
+| 65 | 0x800011f300 |
+| 130 | 0x800011f500 |
+
+- capui5: 780x1740 with three colours like iOS's. capui6, predicted first and right 16 of 16: 832x1792, 352x352, 390x102, and RGBA16F alone at 780x1740, each with 16, 17, 33 and 65.
+- **A change is a draw with `0a000000` in the stream**, the first draw included. A viewport's rectangle is one like a scissor's (`view_N`), and both at one draw are one (`both_17` ends where 17 do). A range of depth alone puts no rectangle into the
+  stream and takes no room (`depth_33` ends where 1 does).
+- The table lies in GPU-only memory: what is written there was not seen. Nothing else in the two commands follows the number of changes but where the pass's own program data lies (3D +0x54, +0x1d0), behind the draws'.
