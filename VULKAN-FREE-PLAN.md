@@ -236,7 +236,9 @@ Blit encoders tonight by process: cameracaptured 12,102; backboardd 1,489 beside
 2. **Luma in the hook** is ready to be built but saves little: it ran in 2 of 52 runs. It is worth it for "no Vulkan in this frame", not for speed.
 3. **The camera's boot work is the largest block nobody has** (99 % of tonight's compute encoders), and only the camera needs it (section 8): with the app's setting "iPhone camera" off it is gone.
 
-Still being counted: how many of the camera's 2,069 dispatches have a group shape our builder takes (my first count added up threadgroup memory wrongly). It matters only if the camera is to run without Vulkan.
+**The camera's 2,069 boot dispatches of run1 against our builder, by group shape alone:** 1,211 are taken. Refused: 582 for the size of their threadgroup memory (540 of them one kernel with 2,048 bytes, 41 with 2,176, 1 with 8,704), 186 for more groups than
+captured, 89 for a group taller than 32 or 160 and 224 threads, 1 for more than 16 bytes a thread. 366 of the 1,211 are the three kernels that do not convert, so 845 are left. Of the 360 command buffers 130 have at most 3 dispatches, the most a kick of ours
+may have; the largest has 431. All this matters only if the camera is to run without Vulkan.
 
 ## 8. Prepared, not run: one boot without the camera's GPU work (2026-12-23)
 **It needs no code.** iDroid has the switch, and the installed app has it too [read in the APK's `libikernel.so` and `classes.dex`]:
