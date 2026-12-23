@@ -332,6 +332,8 @@ pub(crate) mod draw {
             pub began: Instant,
             pub began_ns: u64,
             pub kick_us: u64,
+            /// How many fences the kernel was told to wait for: one that was done by then is not among them.
+            pub waits: usize,
         }
 
         fn lend<T>(x: T) -> &'static T {
@@ -391,7 +393,8 @@ pub(crate) mod draw {
             pub(crate) const OLD_TAILS: u64 = TAIL_PTR[2];
 
             /// Gives the job in this memory to the kernel. Nothing of the job before it may still run.
-            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], job: u32) -> Result<Flight> {
+            /// `after`: jobs of other connections of ours that must be done first; the GPU waits for them.
+            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], job: u32, after: &[&smelt_kmd::Fence]) -> Result<Flight> {
                 let (_, rctx, sets, sync) = self.lists.as_ref().ok_or(Error::NoHandle("contexts"))?;
                 for k in 0..2 {
                     sync.set(4 + k, 0)?;
@@ -399,17 +402,27 @@ pub(crate) mod draw {
                 let own = if self.timelines.is_none() { Some(self.new_timelines()?) } else { None };
                 let (tla, tl3) = self.timelines.as_ref().or(own.as_ref()).ok_or(Error::NoHandle("timelines"))?;
                 let (ta, d3) = (smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).bytes(), bytes(d3));
+                let after = smelt_kmd::Fence::after(after)?;
                 crate::uisession::lap("before-kick");
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
-                let (fta, f3d) = rctx.kick(&RenderKick {
+                let (fta, f3d) = rctx.kick_after(&RenderKick {
                     hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: tla, timeline_3d: tl3, job_ref: job,
-                })?;
-                Ok(Flight { ta: fta, d3: f3d, _timelines: own, began, began_ns, kick_us: began.elapsed().as_micros() as u64 })
+                }, after.as_ref())?;
+                Ok(Flight { ta: fta, d3: f3d, _timelines: own, began, began_ns, kick_us: began.elapsed().as_micros() as u64, waits: after.map_or(0, |a| a.count) })
             }
 
             pub(crate) fn new_timelines(&self) -> Result<(Timeline<'static>, Timeline<'static>)> {
                 Ok((Timeline::new(self.dev, "smelt-TA")?, Timeline::new(self.dev, "smelt-3D")?))
+            }
+
+            /// Memory of this process at `va`, for the GPU to read: another job's target.
+            ///
+            /// # Safety
+            /// As [`Ground::open`]'s target, until the buffer is dropped; for good after a hang.
+            pub(crate) unsafe fn wrap(&self, va: u64, ptr: *mut u8, len: u64) -> Result<Buffer<'static>> {
+                // SAFETY: the caller's contract.
+                unsafe { self.mem.wrap_host(Place::At(va), ptr, len, WRAP_FLAGS) }
             }
 
             /// Nothing is freed any more: a fence came too late.
@@ -1565,6 +1578,28 @@ impl PvrExecutor {
     /// that read its target. Its number, for [`ui_wait`](Self::ui_wait). Refused before the first call: [`ExecError::Overlap`] and
     /// [`ExecError::Region`]; any other error ends the executor.
     pub fn ui_submit(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64], anew: bool) -> Result<u64, ExecError> {
+        self.ui_send(&crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap), source: None, unordered: false })
+    }
+
+    /// [`ui_submit`](Self::ui_submit) of a job that may also read another's target ([`Job::source`](crate::uisession::Job::source)).
+    pub fn ui_send(&self, j: &crate::uisession::Job) -> Result<u64, ExecError> {
+        let t = self.ui_lay(j)?;
+        self.ui_kick(t)?;
+        Ok(t)
+    }
+
+    /// Gives the oldest job that is laid out to the kernel ([`Session::kick`](crate::uisession::Session::kick)).
+    pub fn ui_kick(&self, t: u64) -> Result<(), ExecError> {
+        let mut st = self.state.lock();
+        let Some(ui) = st.ui.as_mut() else { return Err(ExecError::Hung) };
+        let r = ui.kick(t);
+        Self::ui_ended(&mut st);
+        r
+    }
+
+    /// The first half of [`ui_send`](Self::ui_send): everything but the kick.
+    pub fn ui_lay(&self, j: &crate::uisession::Job) -> Result<u64, ExecError> {
+        let d = j.desc;
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
@@ -1581,7 +1616,7 @@ impl PvrExecutor {
         if let Some(t) = st.shown.take() {
             ui.release(t);
         }
-        let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap) });
+        let r = ui.lay(&self.transport, j);
         Self::ui_ended(st);
         r
     }
@@ -1590,6 +1625,17 @@ impl PvrExecutor {
     pub fn ui_rest(&self, rest: std::sync::Arc<Vec<smelt_cmd::snap::Buf>>) {
         let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
         self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::new(limits)).rest = rest;
+    }
+
+    /// A session with these settings and not the environment's, before the first job: for a tool that says itself what it runs.
+    pub fn ui_with(&self, settings: crate::uisession::Settings) {
+        let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
+        self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::with(limits, settings));
+    }
+
+    /// When a finished job was sent and ended. None: it is not here, or the kernel did not say.
+    pub fn ui_ends(&self, t: u64) -> Option<crate::uisession::Ends> {
+        self.state.lock().ui.as_ref()?.ends(t)
     }
 
     /// How many jobs the UI passes' session takes at once.

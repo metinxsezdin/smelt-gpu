@@ -33,6 +33,10 @@ pub trait Transport {
     fn status(&self, _fd: i32) -> Option<i32> {
         None
     }
+    /// A new sync file that is done when `a` and `b` are; both stay the caller's.
+    fn merge(&self, _a: i32, _b: i32) -> Result<i32, Errno> {
+        Err(38)
+    }
     fn close(&self, fd: i32);
 }
 
@@ -236,6 +240,17 @@ mod sys {
         pub flags: u32,
         pub timestamp_ns: u64,
     }
+    /// SYNC_IOC_MERGE, `_IOWR('>', 3, struct sync_merge_data)` (linux/sync_file.h); in the captures after each 130.10.
+    pub const SYNC_IOC_MERGE: c_ulong = 0xc030_3e03;
+    #[repr(C)]
+    pub struct SyncMergeData {
+        pub name: [u8; 32],
+        pub fd2: i32,
+        pub fence: i32,
+        pub flags: u32,
+        pub pad: u32,
+    }
+    const _: () = assert!(size_of::<SyncMergeData>() == 0x30);
     pub const PROT_RW: c_int = 3;
     pub const MAP_SHARED: c_int = 1;
     pub const POLLIN: i16 = 1;
@@ -349,6 +364,12 @@ impl Transport for Ioctl {
         let r = unsafe { sys::ioctl(fd, sys::SYNC_IOC_FILE_INFO, &mut i) };
         let n = (i.num_fences as usize).min(f.len());
         (r == 0 && i.status == 1 && n > 0).then(|| f[..n].iter().map(|x| x.timestamp_ns).max()).flatten().filter(|&t| t != 0)
+    }
+    fn merge(&self, a: i32, b: i32) -> Result<i32, Errno> {
+        let mut m = sys::SyncMergeData { name: [0; 32], fd2: b, fence: -1, flags: 0, pad: 0 };
+        m.name[..5].copy_from_slice(b"smelt");
+        // SAFETY: the uapi struct, alive during the call.
+        if unsafe { sys::ioctl(a, sys::SYNC_IOC_MERGE, &mut m) } != 0 { Err(errno()) } else { Ok(m.fence) }
     }
     fn close(&self, fd: i32) {
         if fd >= 0 {

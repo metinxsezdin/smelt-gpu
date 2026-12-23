@@ -14,7 +14,7 @@ mod texheap;
 pub mod transport;
 
 pub use error::{Error, Result};
-pub use gpu::{ComputeContext, Fence, FreeList, HwrtSet, RenderContext, RenderContextDesc, RenderKick, SyncBlock, Timeline,
+pub use gpu::{After, ComputeContext, Fence, FreeList, HwrtSet, RenderContext, RenderContextDesc, RenderKick, SyncBlock, Timeline,
     TransferContext, Update};
 pub use import::{Imports, Slice, VaAllocator};
 pub use mem::{Buffer, BufferSet, CacheOp, HeapInfo, MemContext, Place};
