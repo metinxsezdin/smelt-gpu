@@ -34,6 +34,8 @@ pub mod uipass;
 pub mod uisession;
 #[cfg(feature = "hybrid")]
 pub mod uiown;
+#[cfg(feature = "hybrid")]
+pub mod uivert;
 #[cfg(feature = "ui")]
 pub mod uicache;
 #[cfg(feature = "ui")]

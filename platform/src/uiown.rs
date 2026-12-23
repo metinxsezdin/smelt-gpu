@@ -95,6 +95,13 @@ pub struct Placed {
     position: Option<(u32, u64, u64)>,
 }
 
+impl Placed {
+    /// The first word of the push block behind this program's data (0: it has none).
+    pub(crate) fn end(&self) -> usize {
+        self.data.as_ref().map_or(0, |d| d.0.end())
+    }
+}
+
 /// What a sampling program of ours reads from shared registers: a block of constants, and the image and sampler it samples.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Data {
@@ -189,7 +196,7 @@ pub fn from_env() -> Option<Own> {
     }
 }
 
-fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, String> {
+pub(crate) fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, String> {
     let level = match own {
         None | Some("" | "0") => return Ok(None),
         Some(x) => x.parse().ok().filter(|l| (1..=4).contains(l)).ok_or_else(|| format!("SMELT_UI_OWN={x} is not known (1 to 4)"))?,
@@ -201,7 +208,7 @@ fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, String> {
 }
 
 impl Own {
-    fn library(&mut self, h: &[u8; 32]) -> Result<Arc<Vec<u8>>, String> {
+    pub(crate) fn library(&mut self, h: &[u8; 32]) -> Result<Arc<Vec<u8>>, String> {
         let dir = &self.dir;
         self.libraries.entry(*h).or_insert_with(|| {
             let name = hex(h);
@@ -456,7 +463,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         // names the very entries of the draw's texture and sampler, which `uipass::check` follows by the push block's own fields.
         let push = d.push.as_deref().unwrap_or_default();
         let len = ui.pipes[u.pipe].push.len as usize;
-        if 4 * data.at < len || data.end() > push.len() || push[len.div_ceil(4)..data.at].iter().chain(&push[data.end()..]).any(|&x| x != 0) { return no("its data lie outside the push block's free part") }
+        if 4 * data.at < len || data.end() > push.len() || push[len.div_ceil(4)..data.at].iter().chain(&push[data.end()..crate::uivert::from(&ui.pipes[u.pipe]).max(data.end())]).any(|&x| x != 0) { return no("its data lie outside the push block's free part") }
         let now = &push[data.at..data.end()];
         match data.words(u, ui) {
             Ok(w) if w == now => {}
@@ -544,16 +551,26 @@ pub(crate) mod tests {
     const STREAM: u64 = 0xeb_0000_2000;
 
     /// The pipelines of a `pass.txt`, as far as this module reads them.
-    fn pipelines(text: &str) -> Vec<(RecPipeline, Push)> {
+    pub(crate) fn pipelines(text: &str) -> Vec<(RecPipeline, Push)> {
         let between = |s: &str, a: &str, b: &str| -> String { let s = &s[s.find(a).unwrap() + a.len()..]; s[..s.find(b).unwrap()].to_string() };
         let numbers = |s: &str| -> Vec<u64> { s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect() };
         let text = &text[text.find("pipelines ").unwrap()..text.find("\ntextures ").unwrap()];
         text.split("RecPipeline { ").skip(1).map(|p| {
-            let f = &p[p.find("fragment: ").unwrap()..p.find("colors: ").unwrap()];
-            let hash: Vec<u8> = numbers(&between(f, "library_hash: Some([", "])")).iter().map(|&x| x as u8).collect();
-            let constants = between(f, "constants: [", "] })").split("), (").filter(|c| !c.is_empty()).map(|c| { let n = numbers(c); (n[0] as u32, n[1] as u32, n[2..].iter().map(|&x| x as u8).collect()) }).collect();
+            let function = |f: &str| -> Arc<RecFn> {
+                let hash: Vec<u8> = if f.contains("library_hash: Some([") { numbers(&between(f, "library_hash: Some([", "])")).iter().map(|&x| x as u8).collect() } else { vec![] };
+                let constants = if f.contains("constants: []") { String::new() } else { between(f, "constants: [", "] }") };
+                let constants = constants.split("), (").filter(|c| !c.is_empty()).map(|c| { let n = numbers(c); (n[0] as u32, n[1] as u32, n[2..].iter().map(|&x| x as u8).collect()) }).collect();
+                Arc::new(RecFn { library_hash: hash.try_into().ok(), name: between(f, "name: \"", "\""), constants })
+            };
+            let at = |x: &str| p.find(x).unwrap();
+            let (vertex, fragment) = (function(&p[at("vertex: ")..at("fragment: ")]), function(&p[at("fragment: ")..at("colors: ")]));
             let pairs = |s: &str| numbers(s).chunks(2).map(|x| (x[0], x[1])).collect::<Vec<_>>();
             let blends = numbers(&between(p, "blends: [", "], vertex_layout"));
+            let layout = p.contains("vertex_layout: Some(([").then(|| {
+                let v = between(p, "vertex_layout: Some(([", "])), raster");
+                let (l, a) = v.split_once("], [").unwrap();
+                (pairs(l), numbers(a).chunks(4).map(|x| (x[0], x[1], x[2], x[3])).collect())
+            });
             let kind = |f: &str| {
                 let v = f[f.find("value: ").unwrap() + 7..].to_string();
                 let n = numbers(&v);
@@ -574,17 +591,17 @@ pub(crate) mod tests {
             let push = Push { len: numbers(&between(q, "len: ", ","))[0] as u32, ranges: [ranges.next().unwrap(), ranges.next().unwrap()],
                 fields: q[..q.find("], blocks:").unwrap()].split("PushFieldAt { ").skip(1).map(|f| { let n = numbers(f); Field { stage: if n[0] == 0 { Stage::Vertex } else { Stage::Fragment }, offset: n[1] as u32, kind: kind(f) } }).collect(),
                 blocks: [None, None], bindings: numbers(&between(q, "bindings: [", "] }")).chunks(3).map(|b| Binding { binding: b[0] as u32, slot: b[1] as u32, stride: Some(b[2] as u32) }).collect() };
-            (RecPipeline { fragment: Some(Arc::new(RecFn { library_hash: hash.try_into().ok(), name: between(f, "name: \"", "\""), constants })), colors: pairs(&between(p, "colors: [", "], blends")),
+            (RecPipeline { vertex, fragment: Some(fragment), colors: pairs(&between(p, "colors: [", "], blends")),
                 blends: blends.chunks(8).map(|b| (b[0], b[1..].try_into().unwrap())).collect(), write_masks: pairs(&between(p, "write_masks: [", "], steps")),
-                vertex_layout: Some((vec![(1, 48)], vec![(0, 31, 0, 1)])), ..Default::default() }, push)
+                vertex_layout: layout, ..Default::default() }, push)
         }).collect()
     }
 
-    struct Pass { base: crate::iosgpu::IosBase, dir: PathBuf, s: Snapshot, recs: Vec<RecPipeline>, pushes: Vec<Push>, draws: Vec<usize> }
+    pub(crate) struct Pass { pub(crate) base: crate::iosgpu::IosBase, pub(crate) dir: PathBuf, pub(crate) s: Snapshot, pub(crate) recs: Vec<RecPipeline>, pub(crate) pushes: Vec<Push>, pub(crate) draws: Vec<usize> }
 
     /// A dumped pass of a run on the phone, such as `ui5/smelt-ui/equal-3`, the boot logo's: pipeline 0 moves the colour, 1 blends a texture over it, 2
     /// reads the result in place.
-    fn dumped(name: &str) -> Option<Pass> {
+    pub(crate) fn dumped(name: &str) -> Option<Pass> {
         let (dir, base) = base()?;
         let d = PathBuf::from(std::env::var("PVRSP").ok()?).join("hybrid/shadow1/out").join(name);
         let text = std::fs::read_to_string(d.join("pass.txt")).ok()?;
@@ -596,16 +613,19 @@ pub(crate) mod tests {
         dumped("ui5/smelt-ui/equal-3")
     }
 
-    fn library(level: &str) -> Option<Own> {
+    pub(crate) fn library(level: &str) -> Option<Own> {
         let d = std::env::var("PVRSP").ok()? + "/hybrid/own/air";
         std::path::Path::new(&d).is_dir().then(|| read(Some(level), Some(&d)).unwrap().unwrap())
     }
 
     /// The pass again from the recorded one, with our programs where they fit (`own`) or as it was. The pipelines are placed in `order`.
     fn again(p: &Pass, own: Option<Own>, order: &[usize]) -> (Pipes, Ui) {
+        again_with(p, own, None, order)
+    }
+    pub(crate) fn again_with(p: &Pass, own: Option<Own>, vert: Option<crate::uivert::Vert>, order: &[usize]) -> (Pipes, Ui) {
         let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
         let mut pipes = Pipes::default();
-        pipes.own = own;
+        (pipes.own, pipes.vert) = (own, vert);
         pipes.programs.skip();
         // The stream has its pipelines in order of first use, `pass.txt` in the record's: the draws say which is which.
         assert_eq!((r.pipes.len(), order.len(), r.draws.len()), (p.recs.len(), p.recs.len(), p.draws.len()));
@@ -626,6 +646,7 @@ pub(crate) mod tests {
             // `translate` knows a pipeline by the vendor's programs; ours goes in after it.
             let vendors = Kept { pipe: pipe.clone(), usc: usc(&|a, k| rd(&p.s, a, k), theirs).unwrap() };
             replace(&mut pipes, &mut pipe, &p.recs[i]);
+            crate::uivert::replace(&mut pipes, &mut pipe, &p.recs[i]);
             kept[i] = Some((vendors, pipe));
         }
         let (vendors, made): (Vec<_>, Vec<_>) = kept.into_iter().flatten().unzip();

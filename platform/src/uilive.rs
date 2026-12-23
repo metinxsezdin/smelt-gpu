@@ -976,7 +976,7 @@ impl Worker {
                         say!("not compiled {}+{} {:?}: {class}: {why}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()), p.colors);
                     }
                     let mut s = ui.state();
-                    s.ours = crate::uiown::ours(&self.pipes, &self.made);
+                    s.ours = crate::uivert::ours(&self.pipes, &self.made);
                     if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, &p)) {
                         let rounds = match x.1 { Compile::Asked(n) => n + 1, _ => 1 };
                         x.1 = match got {
@@ -1028,6 +1028,7 @@ impl Worker {
                     say!("compiled {name} {:?} (try {}), colour 0 at tile word {:?}", p.colors, t + 1, made.colour0);
                     self.lost = 0;
                     crate::uiown::replace(&mut self.pipes, &mut made, p);
+                    crate::uivert::replace(&mut self.pipes, &mut made, p);
                     self.made.push(made);
                     return Ok(self.made.len() - 1);
                 }
@@ -1092,7 +1093,7 @@ impl Worker {
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
-        if crate::uiown::idle(&self.pipes, &pass, ui.state().equal_clears[0]) {
+        if crate::uivert::idle(&self.pipes, &pass, ui.state().equal_clears[0]) {
             return no("ui-own-none", "no program of ours in the pass");
         }
         let laid = crate::uiown::laid(&pass);
@@ -1157,6 +1158,7 @@ impl Worker {
         };
         lap("picture");
         crate::uiown::report(&self.pipes, n, &pass, laid.is_some(), &ours);
+        crate::uivert::report(&self.pipes, n, &pass, before.as_deref(), &theirs, pixel);
         let d = if half { difference_half(&theirs, &ours, p.width) } else { difference(&theirs, &ours, p.width) };
         let (colours, filled) = content(&theirs, pixel);
         let count = theirs.len() / pixel;
@@ -1392,6 +1394,7 @@ pub fn install() {
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
+    pipes.vert = crate::uivert::from_env();
     let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, lost: 0, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");

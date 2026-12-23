@@ -536,3 +536,44 @@ SP/tri SP/fragcap still 6/6 and 16/16; vbcheck cap3 + cap4 still 4/4 and 21/21.
   vertex ALU refusals 25,812 binds.
 - $PVRSP/valu4/rules.txt + rules.sha256 (a8029b49...) frozen. Blind xv_abs is uniform-only + abs, a form the compiler
   does not emit: low value, run only if a phone slot is free anyway.
+
+## 2026-12-23: our vertex program in iOS's UI passes (`platform/src/uivert.rs`, `SMELT_UI_VERT=1` to `3`; offline, nothing run)
+
+### What iOS uses
+Recording run1 (`compiler/tools/census.py RUN --vertex`, 135,490 binds) and the 185 passes dumped by shadow runs up to sess10 (604 draws):
+| vertex function | binds | dumped draws | our compiler |
+|---|---|---|---|
+| `fixed_vert_lph_spc`, constant 53 (a scaled coordinate) | 54.0 % | 354 | yes |
+| the same, none (colour alone) | 9.4 % | 66 | yes |
+| the same, 53 and 54 (two coordinates) | 4.5 % | 16 | yes (new) |
+| the same, constant 3 | 0.3 % | 0 | no: depth or point-size output |
+| `path_blit`, `path_cubic`, `path_rect` | 18.5 % | 0 | no: arithmetic on temporaries |
+| `downsample_blur_vert_lph`, `std_vert1_lph` | 7.3 % | 57 | yes, the same forms |
+| `displayPresentVertex` | 1.4 % | 82 | no library in the recording; attribute-less |
+| `variable_blur`, `sdf_filter`, `std_vert0` | 3.5 % | 29 | compiles but no whole capture / no / no |
+
+### The forms (`vertex.rs` `captured_start`, test `ios_shapes_are_whole_captures`)
+Position = matrix * R0-R3, stored first, then 0 to 2 scaled coordinates, then at most one half4. Six forms, each equal **word for word** to the vendor's compile of an
+own GLSL twin: learn3 `w_p`, `w_p_c`, `w_p_a_c`, `w_p_a_b`, `w_p_a_b_c`, cap23 `s_mt`; so are fetch registers, buffer DMAs, vertex header, size word's inputs and the start's
+high word (2 in all six; `s_order`, the same work in another order, has 0, so it is no rule and no other program gets one).
+`fixed_vert_lph_spc` from the recorded library gives the same words. The colour-alone form is HM1, which ran as ours (hm_asm1, hm_asm2).
+- New from these captures: R8 and R9 as a half's source (C bit 27) and as a result (word 1 bit 1); the wait bits of an output group in front of a scaled coordinate
+  are 4 | 8 with counter 3, but plain 4 behind a half's output (`xs_fullord`, `w_c_a_p`). The wait bits are matched, not understood.
+- `w_*` are compile only. `s_mt` and HM1 were drawn.
+
+### Against iOS's live programs: another program, on purpose
+The live compile of the coordinate form has 94 words, ours 45 (colour alone: 92 and 54). Each difference has a cause: metal2vulkan's buffers are addresses, so the vendor's
+per-draw program computes them and the vertex program loads the constants itself; multiplies and adds are separate groups, ours are fused; it writes a point size.
+- **Fused or not:** over the 1,417 distinct vertices of the dumped draws of this function both ways give the same bits, for position (all matrices are axis-aligned, w = 1) and for
+  the 1,347 coordinates. A rotated matrix may differ in the last bit.
+- **Point size:** the last output, so nothing else moves. Without it: count one lower, item 17 without bit 18 (v27 and o17 against v00 and o04), the header of that count.
+- **Kept from the vendor:** vertex PDS code, fetch, varyings' words, item 21 (iOS 000006a0, every captri capture 000106a0: bit 16 unexplained, untouched).
+- **Shared program:** one DMA and no USC program (`f4001000`, size word 00010002: every capture with one block) from the end of the draw's push block. In the
+  captures the registers are filled by two or three DMAs; one DMA over the same registers uses decoded fields only, but that pairing with S8 is ours.
+- **Which varyings** a pipeline has is read off the vendor's compile: one set alone may fetch the same words to the same registers, count the same outputs and components.
+
+### Where colour and coordinate lie together (open label, no fault found)
+In `w_p_a_c` and in the live programs with 11 outputs the coordinate is in slots 4-5 and the colour in 6-9 (live: the colour's alpha goes to slot 9, decoded from the output group
+behind its conversion). Both have the iterator block `030c0202 / 03040a0a`. With one offset per slot, 2 + 2 (slot - 4), as every other capture has it, that block is {u, v, red, green}
+and {blue, alpha}, not "colour at 2, coordinate at 10" (SOLVER-NOTES round 6, `uiown::iterators`). `uiown` is not affected: its program and block are the captured ones for
+this same layout, whatever the parts are called. But the block the compiler makes by itself for such a pair (coordinate 2, colour 6) is no capture's.
