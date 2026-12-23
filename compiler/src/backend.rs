@@ -2,7 +2,7 @@
 //! PowerVR DXT-48-1536 USC (from pvr/ISA-NOTES.md and pvr/ISA-FRAG-NOTES.md), and an encoder for
 //! the confirmed ones only. Templates and bit positions are copied from pvr/tools/dis.py / asm.py.
 
-use crate::ir::{BinOp, Func, Input, Op, Output, Scalar};
+use crate::ir::{BinOp, Func, Input, Op, Output, Scalar, Soft};
 use crate::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -139,6 +139,8 @@ pub fn needed_ops(f: &Func) -> Vec<GpuOp> {
                 ..
             } => add(TileRead),
             Op::LoadBuf { .. } | Op::LoadHalf { .. } => add(BufferLoad),
+            Op::Soft(Soft::LoadInt { .. }, _) => add(BufferLoad),
+            Op::Soft(..) => add(Convert),
             Op::StoreBuf { .. } => add(BufferStore),
             Op::Bin(o, ..) => add(match o {
                 BinOp::Shl => IntShl,
