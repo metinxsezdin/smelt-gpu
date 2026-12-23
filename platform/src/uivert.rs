@@ -62,7 +62,7 @@ const POINT_SIZE: u32 = 1 << 18;
 /// Vertex PDS code of two fetches, the second one step per instance, and the start (learn9 `v9_in_c_*`, `v9_in_n`): the data are the two strides, {address, size}, control, {address,
 /// size}, control, start.
 const TWO_FETCHES: [u32; 4] = [0x0040_0195, 0x0050_8318, 0xfc00_a04a, 0];
-/// Two fetches of a buffer each, both by vertices (cap3 `v12_bind2`, cap4 `o14_v4b2`, `o15`, `o16_v3b2`); the data are those of [`TWO_FETCHES`].
+/// Two fetches of a buffer each, both by vertices (cap4 `v12_bind2`, cap5 `o14_v4b2`, `o15_v4b2dir`, `o16_v3b2`); the data are those of [`TWO_FETCHES`].
 const VERTEX_FETCHES: [u32; 4] = [0x0040_0195, 0x0050_0318, 0xfc00_a04a, 0];
 /// One fetch by vertices (every capture with one buffer and one attribute).
 const ONE_FETCH: [u32; 4] = [0x0040_0195, 0xfc00_2832, 0, 0];
@@ -1037,7 +1037,7 @@ pub(crate) mod tests {
                 refused("a point size", &|q, b| { q.outputs |= POINT_SIZE; b.state.outputs = q.outputs });
                 refused("one output more", &|q, b| { q.outputs += 1 << 24; b.state.outputs = q.outputs; q.header = vertex_header(q.outputs >> 24).unwrap_or(0); b.vertex[0] = q.header });
                 refused("another register of the constants", &|q, _| q.data.reg += 4);
-                refused("another buffer's constants", &|q, _| { if let BlockWord::F32 { byte, .. } = &mut q.data.block[0] { *byte += 4 } });
+                refused("another buffer's constants", &|q, _| match &mut q.data.block[0] { BlockWord::F32 { byte, .. } => *byte += 4, w => *w = BlockWord::Bits(1) });
                 refused("another fetch", &|q, _| match &mut q.fetch { Fetch::Vendors(f) => f[0].0 += 1, Fetch::Instances(i) => i.words -= 1, Fetch::Vertices(r) => r[1].words -= 1, Fetch::Table { record, .. } => { record.pop(); } });
                 refused("another count of registers", &|q, _| q.registers += 2);
                 // The vendor's draw may not start ours.
@@ -1073,7 +1073,9 @@ pub(crate) mod tests {
             let mut moved = t.ui.clone();
             for d in &t.ui.draws {
                 if let Some(o) = &t.ui.pipes[d.pipe].vert {
-                    let b = o.data.block.iter().filter_map(|b| match b { BlockWord::F32 { binding, .. } => Some(*binding), _ => None }).min().unwrap();
+                    let b = o.data.block.iter().filter_map(|b| match b { BlockWord::F32 { binding, .. } => Some(*binding), _ => None }).min();
+                    // `displayPresentVertex` has no constants to move.
+                    let Some(b) = b else { continue };
                     let b = d.buffers[&(Stage::Vertex, b)];
                     let bytes = &mut Arc::make_mut(&mut moved.buffers[b.buffer])[b.offset as usize..][..64];
                     bytes[48] ^= 1 + i as u8 % 7;
@@ -1143,6 +1145,7 @@ pub(crate) mod tests {
             n += 1;
         }
         println!("VERT {n} of 17 captures have our fetch by instances");
+        assert!(n == 17 || !std::path::Path::new(&sp).join("capvin/out").is_dir());
     }
 
     /// The fetch by vertices from two buffers is the vendor's in the captures that have one: code, data and the block's size word. `o14_v4b2` is `displayPresentVertex`'s: a vec4 and a vec2.
@@ -1150,7 +1153,7 @@ pub(crate) mod tests {
     fn the_fetch_of_two_vertex_buffers_is_the_vendors() {
         let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
         let mut n = 0;
-        for (name, first) in [("cap3/vert/v12_bind2", 2), ("cap4/out/o14_v4b2", 4), ("cap4/out/o15_v4b2dir", 4), ("cap4/out/o16_v3b2", 3)] {
+        for (name, first) in [("cap4/out/v12_bind2", 2), ("cap5/out/o14_v4b2", 4), ("cap5/out/o15_v4b2dir", 4), ("cap5/out/o16_v3b2", 3)] {
             let Ok(d) = std::fs::read(std::path::Path::new(&sp).join(format!("{name}.va.ta3d"))) else { println!("SKIP {name}"); continue };
             let (mut o, mut b) = (0, vec![]);
             while o + 24 <= d.len() {
@@ -1173,9 +1176,11 @@ pub(crate) mod tests {
             n += 1;
         }
         println!("VERT {n} of 4 captures have our fetch of two vertex buffers");
+        // Captures that are there and were not compared are no success.
+        assert!(n == 4 || !std::path::Path::new(&sp).join("cap5/out").is_dir());
         // One buffer, four words: capvin `rc_v0` to `rc_v3` fetch the vertex's place alone.
         for name in ["rc_v0", "rc_v3"] {
-            let Some((v, code, data)) = pds(&sp, &format!("capvin/out/{name}"), 10) else { println!("SKIP {name}"); continue };
+            let Some((v, code, data)) = pds(&sp, &format!("capvin/out/{name}"), 10) else { assert!(!std::path::Path::new(&sp).join("capvin/out").is_dir()); continue };
             let own = Fetch::Table { table: Arc::new(vec![]), record: vec![] }.own(data[9]).unwrap();
             assert_eq!((&code[..2], v[2] >> 28, v[3]), (&own.code[..2], own.length >> 28, size(4, own.data.len())), "{name}");
             let mut got = data.clone();
