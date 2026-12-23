@@ -435,6 +435,11 @@ impl Session {
         Ok(v)
     }
 
+    /// Reads back all memory of every free slot.
+    pub fn look(&mut self) {
+        self.slots.iter_mut().filter(|s| matches!(s.state, State::Free)).for_each(|s| s.look(true));
+    }
+
     /// The slot of job `t`, which is done, may take another.
     pub fn release(&mut self, t: u64) {
         if let Some(s) = self.slots.iter_mut().find(|s| matches!(s.state, State::Done(m, ..) if m == t)) {
@@ -648,13 +653,16 @@ impl Slot {
             self.ground.imports.invalidate_all().map_err(kmd)?;
         }
         lap("invalidate");
-        self.look(self.settings.look || self.jobs <= LEARN || self.jobs.is_power_of_two());
+        // Of a job that is timed one page, whatever the settings: all of a slot takes 5 to 7 ms on the phone, and the burst's end reads it.
+        self.look(read && (self.settings.look || self.jobs <= LEARN || self.jobs.is_power_of_two()));
         lap("look");
         Ok((t, read))
     }
 
     /// Finds pages the GPU wrote: in all of the slot's memory, or in the next page alone.
     fn look(&mut self, all: bool) {
+        #[cfg(test)]
+        if all { tests::READ_BACK.with(|n| if let State::Free = self.state { n.set((n.get().0 + 1, n.get().1)) } else { n.set((n.get().0, n.get().1 + 1)) }) }
         let mut found = Vec::new();
         let mut page = [0u32; (PAGE / 4) as usize];
         let mut one = |a: u64, h: &Held, at: usize| {
@@ -854,6 +862,7 @@ mod maker {
         let round = |deep: usize, check: bool| -> Result<Round, String> {
             let (mut wrong, mut flying) = (0, std::collections::VecDeque::new());
             begin();
+            mark();
             for i in 0..n + deep {
                 if flying.len() == deep || i >= n {
                     let Some(t) = flying.pop_front() else { break };
@@ -872,8 +881,14 @@ mod maker {
                 }
             }
             MORE.fetch_add(n as u64, Relaxed);
+            mark_end();
+            let used: Vec<_> = LAPS.with_borrow(|l| l.iter().flat_map(|l| &l.said).filter(|x| ["faults", "cpu-us", "wrote-bytes"].contains(&x.0)).copied().collect());
             let (s, all) = steps().unwrap_or_default();
-            Ok((all / n as u64, s.into_iter().map(|(k, us)| (k, us / n as u64)).filter(|x| x.1 > 0).collect(), wrong))
+            if !check { exec.ui_look() }
+            // `wrote-bytes` comes with each job.
+            let mut each: Vec<(&'static str, u64)> = s;
+            for (k, x) in used { match each.iter_mut().find(|e| e.0 == k) { Some(e) => e.1 += x, None => each.push((k, x)) } }
+            Ok((all / n as u64, each.into_iter().map(|(k, x)| (k, x / n as u64)).collect(), wrong))
         };
         let slots = exec.ui_slots();
         let wrong = round(slots, true)?.2;
@@ -977,6 +992,11 @@ mod tests {
     use crate::pvrexec::PvrExecutor;
     use smelt_kmd::abi;
     use std::sync::Mutex;
+
+    thread_local! {
+        /// Whole slots read back on this thread: free ones, and those whose job just ended.
+        pub(super) static READ_BACK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
 
     /// The fake GPU's side of every connection: what is mapped, what was kicked, which fences are open.
     #[derive(Default)]
@@ -1312,6 +1332,10 @@ mod tests {
             for (what, _) in &w.log { if *what == "kick" { flying += 1; most = flying.max(most) } else { flying -= 1 } }
             assert_eq!((w.kicks.len(), w.connections, flying, most), (25, 3, 0, 3));
             println!("BURST {l}");
+            // What is timed reads no slot back.
+            let timed = l.split("for the time").nth(1).unwrap();
+            assert!(timed.contains("before-kick=") && timed.contains("wrote-bytes="));
+            READ_BACK.with(|n| assert_eq!(n.get(), (4 * 3, 5), "every slot after each timed round, and the slots of the 5 checked jobs"));
             w.log.clear();
         }
         assert!(burst(5, &base, &k, &pipes, &ui, None, 0x5b, None, &all).unwrap().contains("5 DIFFERENT"));

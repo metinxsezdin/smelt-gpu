@@ -399,6 +399,7 @@ pub(crate) mod draw {
                 let own = if self.timelines.is_none() { Some(self.new_timelines()?) } else { None };
                 let (tla, tl3) = self.timelines.as_ref().or(own.as_ref()).ok_or(Error::NoHandle("timelines"))?;
                 let (ta, d3) = (smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).bytes(), bytes(d3));
+                crate::uisession::lap("before-kick");
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
                 let (fta, f3d) = rctx.kick(&RenderKick {
                     hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
@@ -1590,6 +1591,13 @@ impl PvrExecutor {
         let r = ui.wait(t);
         Self::ui_ended(&mut st);
         r
+    }
+
+    /// Reads back all memory of the UI passes' free slots, for pages the GPU wrote: after jobs that were timed ([`uisession::Job::fill`] None), which do without.
+    pub fn ui_look(&self) {
+        if let Some(ui) = self.state.lock().ui.as_mut() {
+            ui.look();
+        }
     }
 
     /// The first `n` bytes of a finished job's target.
