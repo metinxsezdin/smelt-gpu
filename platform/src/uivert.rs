@@ -79,6 +79,13 @@ pub struct Placed {
     pub vendors: Vec<u64>,
 }
 
+impl Placed {
+    /// Its blocks' addresses, for `Programs::release`.
+    pub(crate) fn places(&self) -> [u64; 2] {
+        [self.program.0, self.shared.0]
+    }
+}
+
 /// The constants: bytes of Metal vertex buffers, one behind the other, to shared registers from `reg` on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Data {
@@ -379,12 +386,11 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
     Ok(())
 }
 
-/// The log's line for a submit: how many draws were ours, and how much of the picture the pass changes at all.
-pub fn report(pipes: &Pipes, n: u32, ui: &Ui, before: Option<&[u8]>, theirs: &[u8], pixel: usize) {
+/// The log's line for a submit: how many draws were ours, and how many ours in both stages. (`uilive` says how many pixels the pass changes.)
+pub fn report(pipes: &Pipes, n: u32, ui: &Ui) {
     if pipes.vert.is_none() { return }
-    let changed = before.filter(|b| b.len() == theirs.len()).map(|b| b.chunks_exact(pixel).zip(theirs.chunks_exact(pixel)).filter(|(a, b)| a != b).count());
-    say!("submit {n}: {} of {} draws with OUR vertex program; {}", draws(ui), ui.draws.len(),
-        changed.map_or("the pass loads nothing".into(), |c| format!("Vulkan's pass changes {c} of {} pixels", theirs.len() / pixel)));
+    let both = ui.draws.iter().filter(|d| ui.pipes[d.pipe].vert.is_some() && ui.pipes[d.pipe].own.is_some()).count();
+    say!("submit {n}: {} of {} draws with OUR vertex program, {both} with both programs ours", draws(ui), ui.draws.len());
 }
 
 #[cfg(test)]
@@ -576,6 +582,54 @@ mod tests {
             }
         }
         assert!(vert("3").is_none() || forms.len() >= 4, "{} forms", forms.len());
+    }
+
+    /// In the session, with three slots: each pass with our programs of both stages, several times and changed in between, each job made in the memory of the one before. Every one is the
+    /// whole job word for word, in the slot when it is kicked too; other constants, fewer draws and other pipelines leave nothing of the last ones.
+    #[test]
+    fn the_session_with_our_programs() {
+        let Some((dir, base)) = crate::uipass::tests::base() else { return println!("SKIP: no pm4") };
+        let (k, w) = crate::uisession::tests::kicker(&dir, &base);
+        let mut maker = crate::uisession::TestMaker::new(&base);
+        k.exec.ui_rest(maker.rest.clone());
+        assert_eq!(k.exec.ui_slots(), 3);
+        let (mut jobs, mut both, mut times) = (0, 0, BTreeMap::new());
+        for (i, name) in passes().iter().enumerate() {
+            let Some(t) = two(name, Some("4"), "3") else { continue };
+            if draws(&t.ui) == 0 || crate::uipass::target_for(t.ui.width, t.ui.height) != crate::uipass::TARGET { continue }
+            both += t.ui.draws.iter().filter(|d| t.ui.pipes[d.pipe].vert.is_some() && t.ui.pipes[d.pipe].own.is_some()).count();
+            let mut half = t.ui.clone();
+            half.draws.truncate(half.draws.len().div_ceil(2));
+            // Another matrix in every draw of ours.
+            let mut moved = t.ui.clone();
+            for d in &t.ui.draws {
+                if let Some(o) = &t.ui.pipes[d.pipe].vert {
+                    let b = o.data.blocks.iter().map(|b| b.0).min().unwrap();
+                    let b = d.buffers[&(Stage::Vertex, b)];
+                    let bytes = &mut Arc::make_mut(&mut moved.buffers[b.buffer])[b.offset as usize..][..64];
+                    bytes[48] ^= 1 + i as u8 % 7;
+                }
+            }
+            let cleared = Ui { load: false, ..t.ui.clone() };
+            for ui in [&t.ui, &t.ui, &moved, &half, &cleared, &t.ui] {
+                crate::uisession::tests::slim_is_whole(name, (&k, &w), &mut maker, &base, &t.pipes, ui, &reload(), &mut times);
+                jobs += 1;
+            }
+        }
+        println!("VERT session: {jobs} jobs, {both} draws a round with both programs ours, each the whole job word for word");
+        assert!(vert("3").is_none() || jobs > 0 && both > 0);
+        drop(k);
+    }
+
+    /// A pipeline that is dropped gives back the room of our programs too.
+    #[test]
+    fn a_dropped_pipeline_frees_ours() {
+        let Some(t) = two("ui9/smelt-ui/last", Some("4"), "3") else { return println!("SKIP: no ui9 dump or no library folder") };
+        let mut pipes = t.pipes;
+        let ours: Vec<u64> = t.ui.pipes.iter().filter_map(|p| p.vert.as_ref()).flat_map(|o| o.places()).collect();
+        assert!(!ours.is_empty() && ours.iter().all(|a| pipes.programs.used().contains(a)));
+        for p in &t.ui.pipes { pipes.drop(p) }
+        assert_eq!(pipes.programs.used(), []);
     }
 
     /// Each reason not to take a pipeline has a name, leaves the vendor's program, and places nothing.
