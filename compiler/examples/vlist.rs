@@ -50,7 +50,7 @@ fn main() {
         let (f, l) = match vertex::air_func(&b, c[2], &consts, &formats, None) { Ok(x) => x, Err(e) => { println!("{}", plain(e)); continue } };
         // VLIST_IR=NAME: that function's operations, for a look on this Mac alone.
         if std::env::var("VLIST_IR").is_ok_and(|n| n.split(',').any(|n| n == c[2])) {
-            let (h, _) = passes::path_steps(&f);
+            let h = passes::attributes(&f).map(|a| a.f).unwrap_or(f.clone());
             println!("");
             for (i, x) in h.insts.iter().enumerate() { println!("  {i}: {:?} {:?}", x.ty.s, x.op) }
         }
@@ -65,7 +65,7 @@ fn main() {
             let how = match vertex::select_vertex(&g, &m) {
                 Ok(p) if p.doutu_hi.is_some() => "a captured program".to_string(),
                 _ => {
-                    let (h, least) = passes::path_steps(&g);
+                    let passes::Attributes { f: h, least, .. } = passes::attributes(&g).unwrap();
                     match vgen::select(&h, &m) {
                         Ok(p) => format!("group by group: {} words, start {}{}", p.words.len(), p.doutu_hi, if least.is_empty() { "" } else { ", with a floor" }),
                         Err(e) => format!("{}; missing {:?}", plain(e), missing(&h)),

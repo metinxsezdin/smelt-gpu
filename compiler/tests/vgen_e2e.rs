@@ -585,3 +585,65 @@ fn a_point_size_is_dropped_by_name_alone() {
         if live.is_empty() { assert!(p.unwrap().doutu_hi.is_some()); }
     }
 }
+
+/// iOS's `plane__vertex`, its two relatives and `mask__vertex` without the vertex and instance numbers: the table and the record give the same outputs as the functions themselves, bit for bit.
+#[test]
+fn tables_and_records() {
+    const BLOB: &str = "88b0364afbfa";
+    let Some(dir) = std::env::var_os("HOME").map(|h| Path::new(&h).join("idroid-m0/run1/blobs")) else { return };
+    let Some(blob) = std::fs::read_dir(&dir).into_iter().flatten().flatten().find(|e| e.file_name().to_string_lossy().starts_with(BLOB)).and_then(|e| std::fs::read(e.path()).ok()) else { return println!("SKIP: no recording") };
+    let mut r = 5u32;
+    let mut next = || { r = r.wrapping_mul(1664525).wrapping_add(1013904223); r >> 8 };
+    for (name, fields) in [("plane__vertex", 0), ("accumulator_gradient_vertex", 0), ("plane_image_stretch_vertex", 0), ("mask__vertex", 6)] {
+        let (f, l) = air_func(&blob, name, &[], &[], None).unwrap();
+        let a = passes::attributes(&f).unwrap();
+        let p = same(name, &a.f, &l, 60);
+        let table = a.table.as_ref().unwrap();
+        println!("VGEN {name}: {} words, {} outputs, start {}, {} constants, table of {:?}.., record {:?}", p.words.len(), p.outputs, p.doutu_hi, p.block.len(), &table[..4], a.record);
+        assert_eq!((table.len(), a.record.len(), a.least.len()), (256, fields, 0));
+        for k in 0..600u32 {
+            let (vertex, instance) = (k % 5, k / 7 % 20);
+            let (mut x, mut y) = (Env::default(), Env::default());
+            x.set(Input::Builtin("vertex_id".into()), &[vertex]);
+            x.set(Input::Builtin("instance_id".into()), &[instance]);
+            let mut bufs: BTreeMap<u32, Vec<u32>> = (0..4).map(|b| (b, (0..96).map(|_| ((next() % 4000) as f32 / 1000.0 - 2.0).to_bits()).collect())).collect();
+            // Whole numbers of both signs, in halves and in words, to the 24 bits a float holds.
+            if fields > 0 { bufs.insert(a.record[0].binding, (0..96).map(|i| if i % 4 < 2 { next() ^ next() << 9 } else { (next() as i32 % (1 << 24) - (1 << 23)) as u32 }).collect()); }
+            (x.buffers, y.buffers) = (bufs.clone(), bufs.clone());
+            y.set(Input::VertexAttr { location: passes::TABLE_LOCATION }, &table[vertex as usize].map(f32::to_bits));
+            for (i, t) in a.record.iter().enumerate() {
+                let at = (instance * t.stride + t.offset) as usize;
+                let w = bufs[&t.binding][at / 4];
+                let v = if t.short { (w >> (8 * (at % 4))) as u16 as i16 as f32 } else { w as i32 as f32 };
+                y.inputs.insert((Input::VertexAttr { location: passes::RECORD_LOCATION + i as u32 / 4 }, (i % 4) as u8), v.to_bits());
+            }
+            // The interpreter knows no loads of small integers: the function with its record alone replaced stands for it there.
+            let left = if fields > 0 { mask_by_hand(&bufs, vertex, instance, a.record[0].binding) } else { run(&f, &x, None).unwrap().outputs };
+            let right = run(&a.f, &y, None).unwrap().outputs;
+            for (o, v) in &right { assert!(left[o] == *v || f32::from_bits(left[o]) == f32::from_bits(*v), "{name}: vertex {vertex}, instance {instance}, {o:?}: {} against {}", f32::from_bits(left[o]), f32::from_bits(*v)); }
+            assert_eq!(left.len(), right.len());
+        }
+    }
+}
+
+/// `mask__vertex` written out from its operations, for the interpreter has no 16-bit loads.
+fn mask_by_hand(b: &BTreeMap<u32, Vec<u32>>, vertex: u32, instance: u32, record: u32) -> BTreeMap<(Output, u8), u32> {
+    let u: Vec<f32> = b[&0][..7].iter().map(|x| f32::from_bits(*x)).collect();
+    let w = &b[&record][4 * instance as usize..];
+    let s = |i: usize| (w[i / 2] >> (16 * (i % 2))) as u16 as i16 as f32;
+    let (x0, y0, dx, dy, offset, size) = (s(0), s(1), s(2), s(3), w[2] as i32 as f32, w[3] as i32 as f32);
+    let (px, py) = (if vertex == 0 || vertex == 3 { 0.0f32 } else { 1.0 }, if vertex > 1 { 1.0f32 } else { 0.0 });
+    let position = (py * dy + -0.5) * dx + px * dx;
+    let (x, y) = (px * dx + x0, py * dy + y0);
+    let mut o = BTreeMap::new();
+    let mut put = |k: Output, c: u8, v: f32| { o.insert((k, c), v.to_bits()); };
+    put(Output::Position, 0, x.mul_add(u[0], y.mul_add(u[2], u[4])));
+    put(Output::Position, 1, x.mul_add(u[1], y.mul_add(u[3], u[5])));
+    put(Output::Position, 2, u[6] * f32::from_bits(796917760));
+    put(Output::Position, 3, 1.0);
+    let v = |n: &str| Output::Varying { key: format!("generated({n}f)") };
+    put(v("11mask_offset"), 0, offset);
+    put(v("9mask_size"), 0, size);
+    put(v("13mask_position"), 0, position);
+    o
+}

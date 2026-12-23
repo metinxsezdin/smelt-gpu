@@ -263,7 +263,7 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
     let (mut fetch, mut at) = (Vec::new(), 0u16);
     for (&location, &m) in &most {
         let least = if half(location) { m / 2 + 1 } else { m + 1 };
-        let words = l.attr_words.iter().find(|a| a.0 == location).map_or(if location == crate::lower::MASK_LOCATION { 4 } else { least }, |a| a.1);
+        let words = l.attr_words.iter().find(|a| a.0 == location).map_or(if location == crate::lower::MASK_LOCATION || location == crate::passes::TABLE_LOCATION { 4 } else { least }, |a| a.1);
         if words < least || words > 4 { return Err(no(format!("attribute {location} of {words} words"))) }
         fetch.push(AttrFetch { location, ao: at, words });
         at += words as u16;
