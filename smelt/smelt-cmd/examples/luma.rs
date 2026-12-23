@@ -33,7 +33,7 @@ pub enum Want { Words(u64, Vec<u32>), Floats(u64, Vec<f64>, f64) }
 pub struct Job {
     pub snap: Snapshot,
     pub stream: u64,
-    pub word16: u32,
+    pub fw: compute::FwWords,
     /// Buffers only the GPU uses: address, bytes, flags.
     pub hidden: Vec<(u64, u64, u64)>,
     pub want: Vec<Want>,
@@ -53,11 +53,14 @@ fn put(s: &mut Snapshot, va: u64, w: &[u32]) -> Result<(), String> {
 fn get(s: &Snapshot, va: u64, n: usize) -> Option<Vec<u32>> {
     (0..n).map(|i| s.find(va + 4 * i as u64, 1).map(|(b, k)| s.bufs[b].words[k])).collect()
 }
-/// The one place that holds `w`, on 16 bytes, in the application's memory.
-fn find(s: &Snapshot, w: &[u32]) -> Result<u64, String> {
-    let at: Vec<u64> = s.bufs.iter().filter(|b| b.va >> 32 == 0x80 && b.flags >> 32 != 0)
-        .flat_map(|b| b.words.windows(w.len()).enumerate().step_by(4).filter(|(_, x)| *x == w).map(move |(i, _)| b.va + 4 * i as u64)).collect();
-    match at[..] { [a] => Ok(a), _ => Err(no(format!("the picture's first row is at {} places", at.len()))) }
+/// The one place of the application's memory, on 16 bytes, that holds the whole picture: `rows`, `pitch` bytes apart. (Its first texels alone come again in it.)
+fn find(s: &Snapshot, rows: &[Vec<u32>], pitch: u64) -> Result<u64, String> {
+    let mut at = vec![];
+    for b in s.bufs.iter().filter(|b| b.va >> 32 == 0x80 && b.flags >> 32 != 0) {
+        let holds = |i: usize| rows.iter().enumerate().all(|(y, r)| b.words.get(i + y * pitch as usize / 4..).and_then(|w| w.get(..r.len())) == Some(&r[..]));
+        at.extend((0..b.words.len()).step_by(4).filter(|&i| holds(i)).map(|i| b.va + 4 * i as u64));
+    }
+    match at[..] { [a] => Ok(a), _ => Err(no(format!("the picture is at {} places", at.len()))) }
 }
 
 /// k / 64 as a half float, 0 to 64.
@@ -112,23 +115,25 @@ pub fn prepare(cap: &Path, name: &str) -> Result<Job, String> {
     job.snap.bufs.extend([page(STREAM), page(PROGRAMS)]);
     let mut done: Vec<Shared> = vec![];
     for (i, d) in kick.dispatches.iter_mut().enumerate() {
-        for (a, n) in [(d.shared.code, 4), (d.shared.data, 12)] { if !done.iter().any(|x| x.code == a) { put(&mut job.snap, a, &vec![0; n])? } }
+        let (c, w) = compute::shared_program(&d.shared);
+        for (a, n) in [(d.shared.code, c.len()), (d.shared.data, w.len())] { if !done.iter().any(|x| x.code == a) { put(&mut job.snap, a, &vec![0; n])? } }
         done.push(d.shared.clone());
         (d.shared.code, d.shared.data) = (PROGRAMS + 0x100 * i as u64, PROGRAMS + 0x100 * i as u64 + 0x80);
         let (c, w) = compute::shared_program(&d.shared);
+        // Each has 0x80 bytes for its code and 0x80 for its data.
+        if c.len() > 32 || w.len() > 32 { return Err(no("a shared-data program is longer than its place")) }
         put(&mut job.snap, d.shared.code, &c)?;
         put(&mut job.snap, d.shared.data, &w)?;
     }
     put(&mut job.snap, STREAM, &compute::stream(&kick).map_err(no)?.words)?;
 
-    // Word 16 of the firmware's command, by the log of the same job where there is one, else of the package's first two-kernel log.
-    let logs = [format!("{name}_log"), "ios_log".into(), "l_16f_log".into()];
+    // The two words of the firmware's command that are not decoded: by the log of the same job, else of the package's job of the same shape.
+    let logs = [format!("{name}_log"), if ios { "l_16f_log" } else { "ios_log" }.into()];
     let log = logs.iter().find_map(|n| std::fs::read(cap.join("out").join(format!("{n}.log"))).ok()).ok_or_else(|| no("no log of such a kick"))?;
     let log = String::from_utf8_lossy(&log);
-    let hex = log.lines().find_map(|l| l.strip_prefix("PTR 129.8 +40 ")?.split(' ').nth(1)).ok_or_else(|| no("the log has no kick"))?;
+    let hex = log.lines().find_map(|l| l.strip_prefix("PTR 129.8 +40 ")?.split(' ').nth(1)).filter(|h| h.len() >= 240).ok_or_else(|| no("the log has no kick"))?;
     let w: Vec<u32> = hex.as_bytes()[..240].chunks(8).map(|c| u32::from_str_radix(std::str::from_utf8(c).unwrap_or(""), 16).map(u32::swap_bytes)).collect::<Result<_, _>>().map_err(no)?;
-    if w != compute::fw_command(w[6] as u64 | (w[7] as u64) << 32, w[16]) { return Err(no("the log's command is not of the known form")) }
-    job.word16 = w[16];
+    job.fw = compute::FwWords::of(&w.try_into().unwrap()).map_err(no)?;
 
     // What the driver has mapped and the CPU cannot read: the parameter memory of the 3D jobs (0xfa) is not for compute.
     for l in out.lines().filter_map(|l| l.strip_prefix("NOREAD va ")) {
@@ -174,7 +179,8 @@ fn shapes(j: &mut Job, k: &compute::Kick, pitch: u64, g: u32) -> Result<(), Stri
     if d[2] != 0x8000 { return Err(no(format!("a buffer of {:#x} bytes", d[2]))) }
     let (tw, th) = (64u32, 32u32);
     let new = |x: u32, y: u32| [(7 * x + 11 * y + 5) as u8, (13 * x) as u8 ^ y as u8, (3 * y + x) as u8, 200 - y as u8];
-    let picture = find(&j.snap, &(0..16).map(|x| u32::from_le_bytes(capluma_texel(x, 0))).collect::<Vec<_>>())?;
+    let old: Vec<Vec<u32>> = (0..th).map(|y| (0..tw).map(|x| u32::from_le_bytes(capluma_texel(x, y))).collect()).collect();
+    let picture = find(&j.snap, &old, pitch)?;
     for y in 0..th { put(&mut j.snap, picture + pitch * y as u64, &(0..tw).map(|x| u32::from_le_bytes(new(x, y))).collect::<Vec<_>>())? }
     let mut mem: Vec<u32> = (0..8192).map(|i| !seed(i)).collect();
     put(&mut j.snap, data, &mem)?;
@@ -198,30 +204,41 @@ pub fn shaped(mem: &mut [u32], g: u32, texel: &dyn Fn(u32, u32) -> [u8; 4]) {
 /// The texels of capluma's own picture.
 pub fn capluma_texel(x: u32, y: u32) -> [u8; 4] { [(3 * x + 1) as u8, (5 * y + 2) as u8, (x ^ y) as u8, 255] }
 
+/// The levels of lumaios' own picture, 0 to 64.
+pub fn lumaios_level(x: u32, y: u32, c: u32) -> u32 { if c == 3 { 64 } else { (x * (3 + 2 * c) + y * (7 + c) + c) % 65 } }
+/// What the kernel reads of a level: 64ths in RGBA16F; in BGRA8 three 255ths a level, and alpha 255 for level 64, 128 for another.
+pub fn texel_value(level: u32, alpha8: bool, half: bool) -> f64 {
+    if half { level as f64 / 64.0 } else if alpha8 { if level == 64 { 1.0 } else { 128.0 / 255.0 } } else { 3.0 * level as f64 / 255.0 }
+}
+/// The sums of iOS's two kernels over the texels of a box {x0, y0, x1, y1}: one for each of the `g` groups, then all.
+pub fn lumas(value: &dyn Fn(u32, u32, u32) -> f64, [x0, y0, x1, y1]: [u32; 4], g: u32) -> Vec<[f64; 4]> {
+    let mut want = vec![[0f64; 4]; g as usize + 1];
+    for y in y0..y1.min(y0 + 32) { for x in x0..x1.min(x0 + 256 * g) { for c in 0..4 {
+        let v = value(x, y, c);
+        want[((x - x0) / 256) as usize][c as usize] += v;
+        want[g as usize][c as usize] += v;
+    } } }
+    want
+}
+
 /// iOS's kernels (pvr/lumaios.c says what they do): the sums of the texels in a box, group by group and in all.
 fn luma(j: &mut Job, out: &str, pitch: u64, g: u32, t: &[u32], half: bool) -> Result<(), String> {
     let base = out.lines().find_map(|l| l.strip_prefix("BDA 0x")).and_then(|x| u64::from_str_radix(x, 16).ok()).ok_or_else(|| no("no BDA"))?;
     let (tw, th) = (t[0], t[1]);
-    let old = |x: u32, y: u32, c: u32| if c == 3 { 64 } else { (x * (3 + 2 * c) + y * (7 + c) + c) % 65 };
     let new = |x: u32, y: u32, c: u32| if c == 3 { 32 } else { (x * (11 - c) + y * 5 + 17 * c + 3) % 65 };
     let row = |f: &dyn Fn(u32, u32, u32) -> u32, y: u32, n: u32| -> Vec<u32> {
         let b: Vec<u8> = (0..n).flat_map(|x| if half { (0..4).flat_map(|c| half64(f(x, y, c)).to_le_bytes()).collect::<Vec<u8>>() }
             else { [2, 1, 0, 3].iter().map(|&c| if c == 3 { if f(x, y, 3) == 64 { 255 } else { 128 } } else { (3 * f(x, y, c)) as u8 }).collect() }).collect();
         words(&b)
     };
-    let picture = find(&j.snap, &row(&old, 0, 16))?;
+    let picture = find(&j.snap, &(0..th).map(|y| row(&lumaios_level, y, tw)).collect::<Vec<_>>(), pitch)?;
     for y in 0..th { put(&mut j.snap, picture + pitch * y as u64, &row(&new, y, tw))? }
     let (x0, y0, x1, y1) = (5, 1, tw - 9, (th - 1).min(33));
     let (params, sums, all) = (base, base + 256, base + 512);
     if get(&j.snap, params + 8, 2) != Some(vec![g, g]) { return Err(no("the parameters are not where the program says")) }
     put(&mut j.snap, params, &[x0 | y0 << 16, x1 | y1 << 16, g, g])?;
     for a in [sums, all] { put(&mut j.snap, a, &[0x5a5a_5a5a; 16])? }
-    let mut want = vec![[0f64; 4]; g as usize + 1];
-    for y in y0..y1.min(y0 + 32) { for x in x0..x1.min(x0 + 256 * g) { for c in 0..4 {
-        let v = if half { new(x, y, c) as f64 / 64.0 } else if c == 3 { 128.0 / 255.0 } else { 3.0 * new(x, y, c) as f64 / 255.0 };
-        want[((x - x0) / 256) as usize][c as usize] += v;
-        want[g as usize][c as usize] += v;
-    } } }
+    let want = lumas(&|x, y, c| texel_value(new(x, y, c), c == 3 && !half, half), [x0, y0, x1, y1], g);
     let near = if half { 0.0 } else { 1e-4 };
     j.want.push(Want::Floats(sums, want[..g as usize].concat(), near));
     j.want.push(Want::Floats(all, want[g as usize].to_vec(), near));
@@ -236,7 +253,7 @@ pub fn save(j: &Job, dir: &Path) -> Result<(), String> {
         for x in [b.va, 4 * b.words.len() as u64, b.flags] { v.extend(x.to_le_bytes()) }
         v.extend(b.words.iter().flat_map(|w| w.to_le_bytes()));
     }
-    let mut t = format!("stream {:x}\nword16 {:x}\n", j.stream, j.word16);
+    let mut t = format!("stream {:x}\nfw {:x} {:x}\n", j.stream, j.fw.w10, j.fw.w16);
     for h in &j.hidden { let _ = writeln!(t, "hidden {:x} {:x} {:x}", h.0, h.1, h.2); }
     for w in &j.want { let _ = match w {
         Want::Words(a, w) => writeln!(t, "words {a:x} {}", w.iter().map(|x| format!("{x:x}")).collect::<Vec<_>>().join(" ")),
@@ -257,14 +274,14 @@ pub fn load(dir: &Path) -> Result<Job, String> {
         let x = |i: usize| f.get(i).and_then(|v| u64::from_str_radix(v, 16).ok()).ok_or_else(bad);
         match f[0] {
             "stream" => j.stream = x(1)?,
-            "word16" => j.word16 = x(1)? as u32,
+            "fw" => j.fw = compute::FwWords { w10: x(1)? as u32, w16: x(2)? as u32 },
             "hidden" => j.hidden.push((x(1)?, x(2)?, x(3)?)),
             "words" => j.want.push(Want::Words(x(1)?, (2..f.len()).map(|i| x(i).map(|v| v as u32)).collect::<Result<_, _>>()?)),
             "floats" => j.want.push(Want::Floats(x(1)?, (3..f.len()).map(|i| x(i).map(f64::from_bits)).collect::<Result<_, _>>()?, f.get(2).and_then(|v| v.parse().ok()).ok_or_else(bad)?)),
             _ => return Err(bad()),
         }
     }
-    if j.stream == 0 || j.want.is_empty() { return Err(no("job.txt names no stream or no result")) }
+    if j.stream == 0 || j.fw.w10 == 0 || j.want.is_empty() { return Err(no("job.txt names no stream, no command words or no result")) }
     Ok(j)
 }
 
@@ -321,7 +338,7 @@ pub fn send(dev: &Device, j: &Job, limits: (u64, u64)) -> Result<End, Error> {
     let bytes = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
     let ctx = ComputeContext::new(&mem, 1, &bytes(&CONTEXT), 0, 0xffff_ffff, 0)?;
     let t0 = Instant::now();
-    let f = ctx.kick(&bytes(&compute::fw_command(j.stream, j.word16)), &tl, 1, "Compute dispatch")?;
+    let f = ctx.kick(&bytes(&compute::fw_command(j.stream, j.fw)), &tl, 1, "Compute dispatch")?;
     let kick_us = t0.elapsed().as_micros() as u64;
     // Whoever gets a hang ends the process: these must not be dropped before.
     if let Err(e) = f.wait(1000) {
@@ -355,8 +372,8 @@ fn main() {
     let (dir, dry) = match a[..] {
         ["prepare", cap, name, out] => {
             let j = prepare(Path::new(cap), name).and_then(|j| save(&j, Path::new(out)).map(|_| j)).unwrap_or_else(|e| end(2, e));
-            println!("{name}: {} buffers, {} GPU-only, stream {:#x}, word 16 {}, {} results; the stream and the shared-data programs made by our rules were the capture's word for word",
-                j.snap.bufs.len(), j.hidden.len(), j.stream, j.word16, j.want.iter().map(|w| match w { Want::Words(_, w) => w.len(), Want::Floats(_, f, _) => f.len() }).sum::<usize>());
+            println!("{name}: {} buffers, {} GPU-only, stream {:#x}, command words {:x?}, {} results; the stream and the shared-data programs made by our rules were the capture's word for word",
+                j.snap.bufs.len(), j.hidden.len(), j.stream, j.fw, j.want.iter().map(|w| match w { Want::Words(_, w) => w.len(), Want::Floats(_, f, _) => f.len() }).sum::<usize>());
             return;
         }
         ["run", dir] => (dir, false),

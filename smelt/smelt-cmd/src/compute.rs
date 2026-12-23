@@ -3,18 +3,18 @@
 //!
 //! Captures behind each rule (read at run time by the tests, never in git): `$PVRSP/pvrcompute/out/{a1,a2,g2,off,op,
 //! pad}.va` (one dispatch each), `$PVRSP/vcomp/compute/cap/out/m2v_chol.va` (two dispatches in one kick)
-//! and `$PVRSP/{capcw6,capmix2c,capluma}/out` (13 and 37).
+//! and `$PVRSP/{capcw6,capmix2c,capluma,lumaios,capdma}/out` (13, 37, 5 and 21).
 //!
 //! Stream: per dispatch a shared-data block then a kernel block, then one tail of three blocks (USC write-back
 //! block, two type-3 blocks); a barrier is the first two of the tail between two dispatches. Each block is 8 words:
 //! K0, K1 = PDS data offset | low bits, K2 = PDS code offset, words 3-5 = groups x, y, z - 1, word 6 see
 //! [`kernel_w6`] and `shared_w6`, word 7 = threads a group x - 1 << 20 | y - 1 << 10 | z - 1.
 //!
-//! Field evidence (values seen), all of it in every one of the 58 captures (`every_capture_word_for_word`):
-//! - DOUTD control (ao 0/4/6/8/10/14/34, bsize 3/4/5/8/18/24, last, common store).
+//! Field evidence (values seen), all of it in every one of the 83 captures (`every_capture_word_for_word`):
+//! - DOUTD control (ao 0 to 74, bsize 1 to 40: over 20 values each; last, common store).
 //! - shared-data packing (64-bit operand to the first free even pair, then 32-bit words first-fit, per instruction
 //!   in program order).
-//! - K0 PDS data size = ceil(data words / 4) [1, 2, 3].
+//! - K0 PDS data size = ceil(data words / 4) [1 to 8], for 1 to 9 DMAs with and without a program's start behind them.
 //! - groups - 1: x 0, 1, 2, 4 (by run result), 6, 63; y 0, 1, 2, 6; z 0, 1, 2, 4.
 //! - threads - 1: x 0 to 1023 (12 values); y 0, 1, 2, 4, 7, 15, 31; z 0, 3, 4, 7.
 //! - kernel K0 bit 20: 128 threads or more. Word 6 bits 26-31: threads mod 64 (1, 8, 15, 16, 30, 32, 0).
@@ -151,7 +151,10 @@ pub fn kernel_w6(k: Kernel, size: [u32; 3], local_bytes: u32) -> Result<u32, Str
     Ok(0x1001 | pages << 1 | (t & 63) << 26)
 }
 
-/// A shared-data block's word 6: the common store its DMAs fill, in 16 words (1, 2 and 4 captured: up to word 9, 13, 14, 18 and 58).
+/// The most DMAs of a shared-data program in the captures, which have every number from 1 on (capdma; 1 is the write-back's).
+pub const MAX_DMAS: usize = 9;
+
+/// A shared-data block's word 6: the common store its DMAs fill, in 16 words (1, 2, 3, 4, 5 and 8 captured, the last word anywhere from 9 to 114).
 fn shared_w6(s: &Shared) -> u32 {
     0x0200_0000 | s.dmas.iter().map(|d| d.ao + d.words).max().unwrap_or(0).div_ceil(16)
 }
@@ -178,16 +181,16 @@ pub fn check(k: &Kick) -> Result<(), String> {
         }
         kernel_w6(d.kernel, d.group_size, d.local_bytes)?;
         let s = &d.shared;
-        if s.dmas.is_empty() || s.dmas.len() > 2 {
-            return Err(format!("{} shared-data DMAs: only 1 (write-back) and 2 captured", s.dmas.len()));
+        if s.dmas.is_empty() || s.dmas.len() > MAX_DMAS {
+            return Err(format!("{} shared-data DMAs: 1 to {MAX_DMAS} were captured", s.dmas.len()));
         }
         for m in &s.dmas {
             if m.words == 0 || m.words > 0xfff || m.ao > 0x1fff {
                 return Err(format!("DMA ao {} words {}: outside the field widths", m.ao, m.words));
             }
         }
-        if shared_w6(s) & 0xff > 4 {
-            return Err(format!("{} words of common store: up to 64 captured", (shared_w6(s) & 0xff) * 16));
+        if shared_w6(s) & 0xff > 8 {
+            return Err(format!("{} words of common store: up to 128 captured", (shared_w6(s) & 0xff) * 16));
         }
     }
     Ok(())
@@ -293,7 +296,7 @@ pub fn read(s: &crate::snap::Snapshot, asked: &[Asked]) -> Result<(u64, Kick), S
         let (sd, k) = (rd(i, 8)?, rd(i + 32, 8)?);
         i += 64;
         let (data, code) = (PDS_HEAP + (sd[1] & !0xf) as u64, PDS_HEAP + sd[2] as u64);
-        let (dmas, usc) = crate::multi::dout(&rd(code, 16)?, &rd(data, 16)?)?;
+        let (dmas, usc) = crate::multi::dout(&rd(code, 16)?, &rd(data, 32)?)?;
         dispatches.push(Dispatch { shared: Shared { data, code, dmas: dmas.iter().map(|&(src, c)| Dma { src, ao: c >> 13 & 0x1fff, words: c & 0xfff }).collect(),
                 usc: usc.map(|u| (0xe0_0000_0000 + ((u[0] as u64) << 2), u[1])) },
             kernel_data: PDS_HEAP + k[1] as u64, kernel_code: PDS_HEAP + k[2] as u64, kernel: a.kernel, after_barrier: a.after_barrier,
@@ -302,14 +305,31 @@ pub fn read(s: &crate::snap::Snapshot, asked: &[Asked]) -> Result<(u64, Kick), S
     Ok((at, Kick { dispatches, tail: VENDOR_TAIL }))
 }
 
-/// The firmware's command for a compute kick (129.8, 0x78 bytes). `word16`: 2 where two kernels shared a kick, one of them with 16 KiB of threadgroup
-/// memory (capluma `ios`), 0 in the 11 other logs; its meaning is unknown, so the caller passes what the vendor's kick of the same shape had.
-pub fn fw_command(stream: u64, word16: u32) -> [u32; 30] {
+/// The words of the firmware's command that differ between the vendor's kicks and are not decoded, copied from its kick of the same shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FwWords {
+    /// Word 10: 0x01402083 in 12 logs, 0x01404083 in lumaios' three.
+    pub w10: u32,
+    /// Word 16: 2 in capluma's `ios` and lumaios' three (two kernels, one of them with 16 KiB of threadgroup memory), 0 in the 11 others.
+    pub w16: u32,
+}
+impl FwWords {
+    /// Of a vendor's command. Another word that is not as in all logs is refused.
+    pub fn of(cmd: &[u32; 30]) -> Result<FwWords, String> {
+        let f = FwWords { w10: cmd[10], w16: cmd[16] };
+        if ![0x0140_2083, 0x0140_4083].contains(&f.w10) || ![0, 2].contains(&f.w16) || *cmd != fw_command(cmd[6] as u64 | (cmd[7] as u64) << 32, f) {
+            return Err(format!("the firmware's command is not of the known form: {cmd:x?}"));
+        }
+        Ok(f)
+    }
+}
+
+/// The firmware's command for a compute kick (129.8, 0x78 bytes): the same in all 15 logs but for the stream's address and [`FwWords`].
+pub fn fw_command(stream: u64, f: FwWords) -> [u32; 30] {
     let mut w = [0u32; 30];
     (w[2], w[20]) = (0x000d_8c00, 1);
     w[3..6].fill(0x20);
-    w[10] = 0x0140_2083;
-    w[16] = word16;
+    (w[10], w[16]) = (f.w10, f.w16);
     for (i, a) in [(6, stream), (8, FW_BUFFERS[0]), (12, FW_BUFFERS[1])] {
         (w[i], w[i + 1]) = (a as u32, (a >> 32) as u32);
     }
@@ -360,6 +380,15 @@ mod tests {
             if n("two") == 1 { d.push(Asked { local_bytes: 16, after_barrier: true, ..one([1, 1, 1], [1, 1, 1], Kernel { unified: 0, counted: true }) }) }
             v.push((format!("capluma/out/{}", l.split(' ').next().unwrap()), d));
         }
+        // capdma: one group of 64 threads each.
+        for n in ["n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "u_4", "u_124", "u_421", "u_333", "u_12345", "u_8", "p_1", "p_4", "p_32", "p_4_n2", "p_16_n3", "p_4_n4", "p_32_n7"] {
+            v.push((format!("capdma/out/{n}"), vec![one([64, 1, 1], [1, 1, 1], OURS)]));
+        }
+        // lumaios: iOS's own two kernels.
+        for (n, x) in [("l_16f", 2), ("l_8", 2), ("l_16f_box", 2), ("l_16f_one", 1), ("l_16f_big", 2)] {
+            v.push((format!("lumaios/out/{n}"), vec![Asked { local_bytes: 16384, ..one([32, 32, 1], [x, 1, 1], Kernel { unified: 2, counted: true }) },
+                Asked { local_bytes: 16, after_barrier: true, ..one([1, 1, 1], [1, 1, 1], Kernel { unified: 0, counted: true }) }]));
+        }
         v
     }
 
@@ -368,9 +397,14 @@ mod tests {
     #[test]
     fn every_capture_word_for_word() {
         let Some(d) = dir() else { return println!("skip: PVRSP") };
-        let (mut same, mut refused) = (0, vec![]);
+        let (mut same, mut refused, mut packages, mut most) = (0, vec![], std::collections::BTreeMap::new(), 0);
         for (n, asked) in captures() {
-            let Ok(s) = Snapshot::load_va(&d.join(format!("{n}.va"))) else { println!("skip: {n}"); continue };
+            // A package is on this disk whole or not at all.
+            let f = d.join(format!("{n}.va"));
+            if !f.parent().unwrap().is_dir() { continue }
+            let s = Snapshot::load_va(&f).unwrap();
+            *packages.entry(n.split('/').next().unwrap().to_owned()).or_insert(0) += 1;
+            most = most.max(read(&s, &asked).unwrap().1.dispatches.iter().map(|d| d.shared.dmas.len()).max().unwrap());
             let (at, k) = read(&s, &asked).unwrap();
             let b = match stream(&k) {
                 Ok(b) => b,
@@ -388,7 +422,10 @@ mod tests {
         }
         println!("COMPUTE {same} captures word for word, refused {refused:?}");
         assert!(refused.iter().all(|(n, e)| ["capluma/out/m_4096", "capluma/out/m_16384"].contains(&n.as_str()) && e.contains("above 16 bytes a thread")), "{refused:?}");
-        assert!(same == 0 || dir().unwrap().join("capluma/out").exists() && (same, refused.len()) == (55, 2), "{same} {}", refused.len());
+        println!("COMPUTE by package {packages:?}, at most {most} DMAs");
+        assert_eq!(same + refused.len(), packages.values().sum::<usize>());
+        assert_eq!(refused.len(), if packages.contains_key("capluma") { 2 } else { 0 });
+        assert!(!packages.contains_key("capdma") || most == MAX_DMAS, "{most}");
     }
 
     /// The firmware's command against the logs' (`PTR 129.8 +40`), all but the stream's address and word 16.
@@ -396,14 +433,15 @@ mod tests {
     fn the_firmware_command_is_the_vendors() {
         let Some(d) = dir() else { return println!("skip: PVRSP") };
         let mut n = 0;
-        for f in ["pvrcompute/out", "capluma/out"].iter().flat_map(|p| std::fs::read_dir(d.join(p)).into_iter().flatten().flatten()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "log")) {
+        for f in ["pvrcompute/out", "capluma/out", "lumaios/out"].iter().flat_map(|p| std::fs::read_dir(d.join(p)).into_iter().flatten().flatten()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "log")) {
             let t = std::fs::read(&f).unwrap();
             let t = String::from_utf8_lossy(&t);
             for l in t.lines().filter_map(|l| l.strip_prefix("PTR 129.8 +40 ")) {
                 let hex = l.split(' ').nth(1).unwrap().as_bytes();
                 let w: Vec<u32> = hex[..240].chunks(8).map(|c| u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap().swap_bytes()).collect();
-                assert_eq!(w, fw_command(w[6] as u64 | (w[7] as u64) << 32, w[16]), "{}", f.display());
-                assert_eq!(w[16] == 2, f.ends_with("ios_log.log"), "{}", f.display());
+                let g = FwWords::of(&w.try_into().unwrap()).unwrap();
+                let two = f.ends_with("ios_log.log") || f.parent().unwrap().ends_with("lumaios/out");
+                assert_eq!((g.w16 == 2, g.w10 == 0x0140_4083), (two, two && !f.ends_with("ios_log.log")), "{}", f.display());
                 n += 1;
             }
         }
@@ -420,8 +458,9 @@ mod tests {
         assert!(no(&|k| k.dispatches[0].groups = Groups::Indirect(0x80_0000_0000)).contains("indirect"));
         assert!(no(&|k| k.dispatches[0].groups = Groups::Direct([1, 8, 1])).contains("group counts"));
         assert!(no(&|k| k.dispatches = vec![k.dispatches[0].clone(); 4]).contains("4 dispatches"));
+        assert!(no(&|k| k.dispatches[0].shared.dmas = vec![Dma { src: 0x80_0000_0000, ao: 0, words: 3 }; MAX_DMAS + 1]).contains("10 shared-data DMAs"));
         assert!(no(&|k| k.dispatches[0].kernel.unified = 3).contains("unified"));
-        assert!(no(&|k| k.dispatches[0].shared.dmas[0].ao = 62).contains("common store"));
+        assert!(no(&|k| k.dispatches[0].shared.dmas[0].ao = 126).contains("common store"));
         for size in [[65, 1, 1], [100, 1, 1], [3, 32, 1], [32, 3, 1], [130, 1, 1], [96, 3, 1]] {
             assert!(no(&|k| k.dispatches[0].group_size = size).contains("threads"), "{size:?}");
         }
