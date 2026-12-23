@@ -142,7 +142,8 @@ Package `$PVRSP/capui2` (`sh/gencapui2.py`, `capcover.c`), reader `tools/uicover
 **Levels (11): 10 as predicted, every texel and entry word.** 32x88, 28x128, 32x400 with 4 levels (last blocks 4x16, 4x16, 4x64), 100x12 with 3 (32x4), 448x960, 448x768, 384x576 with 5; RGBA16F 224x112/4, 64x48/3,
 256x256/5 (8 bytes a texel, the same places; code 0x1c, word 4 without 0x100). **The one against it: 20x40 with 4.** Its last level, 2x5, starts where the rule says (0x2a00), but its texels are in the order of a 2x8 block (its own
 size rounded up), not of the halved 4x8 one. The two are the same unless a level is no more than half its block on a side. iOS has such chains: 36x124, 36x128 and 68x128 with 4 levels, 25 passes of the
-recording, which `uimips` accepted before and would have placed wrong. Seen once: refused by name until capui3 (`sh/gencapui3.py`) shows more.
+recording, which `uimips` accepted before and would have placed wrong. **capui3** (`sh/gencapui3.py`, 10 images, 2026-12-23): the rule "a level is in the order of its own size" was frozen first and is right for all ten, also with two and three
+such levels in a row (36x128 with 6) and in RGBA16F. `uimips` has it.
 
 **The second plane (format 542; 7): decoded.**
 - Set 2's array holds plane 1's entry at + 0x20 x the element plane 0 has in set 1's (elements 5, 300, 40000): RG8 in rows, as `texstate` builds it.
@@ -172,3 +173,8 @@ in ceil(w/4) x ceil(h/4) rounded up to powers of two. Three sizes each.
 **The spill buffer reaches the kick at +16.** UI-PASSES-PLAN looked for it at +40 (`hZSBuffer`), which is 0 in all 300 log captures. The object of 130.1 is the kick's `hMSAAScratchBuffer` (+16) in 42 of them, in capui1 and capui2 exactly
 the passes with a colour that is not stored, as all of iOS's have. It is made from memory that is backed on demand: 6.8 with flags 0x8303, 6.15 (the address only), 130.1 {flags, memory, reservation}. Its size is padded width x height x the pixel's
 tile bytes rounded up to a power of two (16 for iOS's three colours: 32 MiB at 780x1740). Ours is 0. Its image states are at 0xf040011c20: 16 bytes a pixel, the pass's exact size.
+
+## 14. capui4, 10 jobs (2026-12-23): many corners with a vertex program like iOS's
+All pictures PASS. In every older capture with more than 900 corners the vertex program passes on the position alone; TA +0x5c is 0 there. With constants and a varying it is 0x10000 (10 of 10, predicted), and from 1,014 to 12,150 corners, in one
+draw or 130, only addresses change, as in capui2. All ten have the spill buffer at the kick's +16 and 3D +0x1f0 = 08000001, +0x220 bit 19.
+**Predicted wrong (4 jobs):** that transient colours do without it. They do not. What the 56 older captures with +0x1f0 = 10000001 and no spill buffer have in common (pm4, the base of our jobs, is of that kind) is not known.

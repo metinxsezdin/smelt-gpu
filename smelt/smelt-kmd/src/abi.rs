@@ -124,6 +124,10 @@ packed! {
     // Texture-state heap (pvr/TEXTURE-NOTES 11.1, 13.1): vendor packets k00L/k02L seq 117-128; sent by rawtex on the phone (q1-q7).
     /// 6.31 DEVMEMINTRESERVERANGE: base, size, heap handle. Out: OutHandle (reservation).
     pub struct InReserveRange { base: u64, size: u64, heap: u64 } = 24;
+    /// 6.15: an address range for memory that is backed later: nothing is mapped. Out: OutHandle (reservation). 130.1 RGXCREATEZSBUFFER takes it with
+    /// the memory (6.8). Layouts from the captures (one of each in all 300 log captures); 6.15's name is not known to us.
+    pub struct InReserveOnly { base: u64, flags: u64, size: u64, heap: u64 } = 32;
+    pub struct InZsBuffer { flags: u64, pmr: u64, res: u64 } = 24;
     /// 6.33 DEVMEMINTMAPPAGES: flags, PMR, reservation, page count, first PMR page, page index in the reservation.
     pub struct InMapPages { flags: u64, pmr: u64, res: u64, count: u32, pmr_page: u32, index: u32 } = 36;
 }
@@ -206,6 +210,10 @@ pub const EXPORT_DMABUF: Call = Call { group: GROUP_DMABUF, func: 1, name: "PHYS
     mask: H };
 pub const RESERVE_RANGE: Call = Call { group: 6, func: 31, name: "DEVMEMINTRESERVERANGE", err_off: offset_of!(OutHandle, err),
     mask: &[h!(InReserveRange, heap)] };
+pub const RESERVE_ONLY: Call = Call { group: 6, func: 15, name: "6.15 (reserve a range)", err_off: offset_of!(OutHandle, err),
+    mask: &[h!(InReserveOnly, heap)] };
+pub const ZSBUFFER_CREATE: Call = Call { group: 130, func: 1, name: "RGXCREATEZSBUFFER", err_off: offset_of!(OutHandle, err),
+    mask: &[h!(InZsBuffer, pmr), h!(InZsBuffer, res)] };
 pub const MAP_PAGES: Call = Call { group: 6, func: 33, name: "DEVMEMINTMAPPAGES", err_off: 0,
     mask: &[h!(InMapPages, pmr), h!(InMapPages, res)] };
 pub const CACHE_OP_EXEC: Call = Call { group: GROUP_CACHE, func: 1, name: "CACHEOPEXEC", err_off: 0,
@@ -217,7 +225,7 @@ pub const CALLS: &[&Call] = &[
     &CTX_CREATE, &CTX_DESTROY, &HEAP_CREATE, &HEAP_DESTROY, &MAP_PMR, &UNRESERVE, &SPARSE_ADD, &INVALIDATE_FBSC,
     &HEAP_DETAILS, &CDM_CREATE, &CDM_DESTROY, &CDM_KICK, &HWRT_DESTROY, &FREELIST_DESTROY, &RENDER_CTX_DESTROY,
     &KICK_TA3D, &HWRT_CREATE, &FREELIST_CREATE, &RENDER_CTX_CREATE, &TDM_CREATE, &TDM_DESTROY, &TDM_SUBMIT,
-    &WRAP_EXT_MEM, &IMPORT_DMABUF, &EXPORT_DMABUF, &CACHE_OP_EXEC, &RESERVE_RANGE, &MAP_PAGES,
+    &WRAP_EXT_MEM, &IMPORT_DMABUF, &EXPORT_DMABUF, &CACHE_OP_EXEC, &RESERVE_RANGE, &MAP_PAGES, &RESERVE_ONLY, &ZSBUFFER_CREATE,
 ];
 
 pub fn call_by_id(group: u32, func: u32) -> Option<&'static Call> {

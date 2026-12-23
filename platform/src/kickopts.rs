@@ -1,0 +1,155 @@
+//! `SMELT_KICK`: one thing of a render's surroundings changed, to learn what a dropped pass ran out of (UI-PASSES-PLAN, "Dropped passes"). For
+//! `pvrexec::render`, the path of `ui_replay`: single jobs with iOS off. Without it every number is the vendor's, as in all runs before.
+//!
+//! Words, by commas; anything else is an error, and nothing is sent:
+//! - `spill`: a spill buffer the way the vendor makes it (capui2): 32 MiB backed on demand, handed to the kick, with the two bits of the 3D command
+//!   that come with it and its image state. 780x1740 and 832x1792 with 16 bytes a pixel in the tile, iOS's three colours or two of RGBA16F.
+//! - `tails`: the tail pointers of the data set that is used in the buffer behind the TA's, as the vendor has them at these sizes.
+//! - `local=HEX:HEX`: the pass's own free list, pages at the start and at most (the vendor's: 4a:60). Its buffer has room for 0x400.
+//! - `global=HEX`: the common free list's pages at the start (the vendor's: 200), of at most 0x10000.
+
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub spill: bool,
+    pub tails: bool,
+    pub local: (u32, u32),
+    pub global: u32,
+}
+
+const VENDORS: Change = Change { spill: false, tails: false, local: (0x4a, 0x60), global: 0x200 };
+
+impl Change {
+    pub fn is_vendors(&self) -> bool {
+        *self == VENDORS
+    }
+}
+
+fn parse(v: &str) -> Result<Change, String> {
+    let mut c = VENDORS;
+    let hex = |x: &str| u32::from_str_radix(x.trim_start_matches("0x"), 16).map_err(|_| format!("SMELT_KICK: {x} is no hexadecimal number"));
+    for w in v.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        match w.split_once('=') {
+            None if w == "spill" => c.spill = true,
+            None if w == "tails" => c.tails = true,
+            Some(("local", x)) => {
+                let (a, b) = x.split_once(':').ok_or("SMELT_KICK: local=START:MOST")?;
+                c.local = (hex(a)?, hex(b)?);
+                // The vendor's buffer of 0x41000 bytes holds 0x10000 pages: 4 bytes a page and a page more.
+                if c.local.0 == 0 || c.local.0 > c.local.1 || c.local.1 > 0x300 { return Err(format!("SMELT_KICK: local={x} does not fit its buffer")) }
+            }
+            Some(("global", x)) => {
+                c.global = hex(x)?;
+                // The kernel: growth of 0x100 pages must fit between the start and the most.
+                if !(0x200..=0x8000).contains(&c.global) { return Err(format!("SMELT_KICK: global={x} is not between 200 and 8000")) }
+            }
+            _ => return Err(format!("SMELT_KICK: {w} is unknown")),
+        }
+    }
+    Ok(c)
+}
+
+pub fn get() -> Result<Change, String> {
+    static C: OnceLock<Result<Change, String>> = OnceLock::new();
+    C.get_or_init(|| std::env::var("SMELT_KICK").map_or(Ok(VENDORS), |v| parse(&v))).clone()
+}
+
+/// pm4's image state of its own spill buffer, the second element of the images' array: its programs name it, and so do our jobs' (`uipass`).
+#[cfg(feature = "hybrid")]
+const STATE: u64 = 0xf0_4001_0020;
+
+/// A spill buffer for a pass of iOS's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Spill {
+    pub va: u64,
+    pub size: u64,
+    /// Its image state: address and words. The partial render's loading program reads the tiles back through it.
+    pub state: (u64, [u32; 8]),
+    /// The program that stores the tiles: address, its first words in the job, which name the vendor's place, and those that name ours.
+    pub store: (u64, [u32; 4], [u32; 4]),
+}
+
+/// Where the spill buffer goes. The place our jobs' store program names (`uipass::spill_va`, the vendor's rule) is not free: 32 MiB from there on run
+/// over the job's vertices and readback at 0x8003000000. Nothing of a job lies between those and its data at 0x8010000000.
+#[cfg(feature = "hybrid")]
+const PLACE: u64 = 0x80_0800_0000;
+
+/// Only sizes and the pixel measured: capui2 `d_780x1740`, `d_832x1792`, `x_*`.
+#[cfg(not(feature = "hybrid"))]
+pub fn spill(w: u32, h: u32) -> Result<Spill, String> {
+    Err(format!("SMELT_KICK: no spill buffer for {w}x{h} in this build"))
+}
+
+/// Only sizes and the pixel measured: capui2 `d_780x1740`, `d_832x1792`, `x_*`.
+#[cfg(feature = "hybrid")]
+pub fn spill(w: u32, h: u32) -> Result<Spill, String> {
+    if (w, h) != crate::uipass::TARGET && (w, h) != crate::uipass::WIDE {
+        return Err(format!("SMELT_KICK: no spill buffer for {w}x{h}"));
+    }
+    let va = PLACE;
+    let store = |va: u64| -> Result<[u32; 4], String> {
+        let b = smelt_cmd::passes::pr_program(&smelt_cmd::passes::ios_attachments(0), w, h, va).map_err(|e| format!("SMELT_KICK: the store program: {e:?}"))?;
+        b.words.get(..4).and_then(|w| w.try_into().ok()).ok_or_else(|| "SMELT_KICK: no store program".into())
+    };
+    // Padded 1024x2048, 16 bytes a pixel.
+    let state = [((w - 1) & 31) << 27 | 0x0018_0299, (w - 1) >> 5 | (h - 1) << 10, va as u32, 0x4000_0000 | (va >> 32) as u32, 0, 0, 0, 0];
+    Ok(Spill { va, size: 1024 * 2048 * 16, state: (STATE, state), store: (smelt_cmd::fixed::U_SPM, store(crate::uipass::spill_va())?, store(va)?) })
+}
+
+impl Spill {
+    /// The words of the 3D command that differ between the vendor's passes with a spill buffer (42 captures) and those without whose colours are transient (56).
+    pub fn command(&self, d3: &mut [u32]) {
+        d3[0x220 / 4] |= 0x0008_0000;
+        d3[0x1f0 / 4] = 0x0800_0001;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_switch_is_read_strictly() {
+        assert!(parse("").unwrap().is_vendors());
+        assert_eq!(parse("spill, tails").unwrap(), Change { spill: true, tails: true, ..VENDORS });
+        assert_eq!(parse("local=200:300,global=2000").unwrap(), Change { local: (0x200, 0x300), global: 0x2000, ..VENDORS });
+        for bad in ["spil", "local=200", "local=0:60", "local=60:4a", "local=200:400", "global=100", "global=9000", "global=x", "spill=1"] { assert!(parse(bad).is_err(), "{bad}") }
+    }
+
+    /// Size, image state and the two bits of the 3D command are the vendor's, in every capture of these sizes with three colours like iOS's.
+    #[cfg(feature = "hybrid")]
+    #[test]
+    fn the_spill_buffer_is_the_vendors() {
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
+        let mut n = 0;
+        for (job, w, h) in [("x_1000", 780, 1740), ("l_126", 780, 1740), ("d_780x1740", 780, 1740), ("d_832x1792", 832, 1792)] {
+            let Ok(log) = std::fs::read(format!("{sp}/capui2/out/{job}.log")) else { return println!("SKIP: no capui2") };
+            let log = String::from_utf8_lossy(&log);
+            let input = |call: &str| -> Vec<u8> {
+                let l = log.lines().rfind(|l| l.contains(call)).unwrap();
+                let x = l.split("IN=").nth(1).unwrap().split(' ').next().unwrap();
+                (0..x.len() / 2).map(|i| u8::from_str_radix(&x[2 * i..2 * i + 2], 16).unwrap()).collect()
+            };
+            let at = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            let reserve = input("BR 6.15 ");
+            let s = spill(w, h).unwrap();
+            assert_eq!((at(&reserve, 8), at(&reserve, 16)), (0x8303, s.size), "{job}");
+            let d3: Vec<u32> = {
+                let l = log.lines().rfind(|l| l.starts_with("CMD 130.10 3D ")).unwrap().split(' ').nth(4).unwrap();
+                (0..l.len() / 8).map(|i| u32::from_str_radix(&l[8 * i..8 * i + 8], 16).unwrap().swap_bytes()).collect()
+            };
+            let mut ours = d3.clone();
+            (ours[0x220 / 4], ours[0x1f0 / 4]) = (d3[0x220 / 4] & !0x8_0000, 0x1000_0001);
+            s.command(&mut ours);
+            assert_eq!(ours, d3, "{job}");
+            n += 1;
+        }
+        assert_eq!(n, 4);
+        assert!(spill(390, 870).is_err());
+        let s = spill(780, 1740).unwrap();
+        assert_eq!(s.state.1[..4], [0x5818_0299, 0x001b_2c18, 0x0800_0000, 0x4000_0080]);
+        // The size stays, the address moves; the job's own words are all3's.
+        assert_eq!((s.store.1, s.store.1[..2] == s.store.2[..2], s.store.1[2..] == s.store.2[2..]), ([0x0800_019c, 0x8000_0400, 0x6808_019c, 0x8000_4450], true, false));
+    }
+}
