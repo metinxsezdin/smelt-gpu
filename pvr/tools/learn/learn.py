@@ -111,6 +111,7 @@ def next_(d=None):
     if n == 5: frag += gen.frag5()
     if n == 6: frag += gen.frag6()
     if n == 7: frag += gen.frag7(); S = [s for s in S if s['name'].startswith('ctl_')]      # small: one question
+    if n == 8: frag += gen.frag8(); S = [s for s in S if s['name'].startswith('ctl_')]      # fragments only
     empty += sorted({x['fam'] for x in frag if x['name'] in had}); frag = [x for x in frag if x['name'] not in had]
     if empty: print('still open, but every shader of the template was captured; needs a new template in gen.py:', ', '.join(empty))
     shutil.rmtree(d, ignore_errors=True); os.makedirs(d + '/push/lists')
@@ -154,7 +155,8 @@ def package(d, name, S, frag):
     open(d + '/jobs.txt', 'w').write('\n'.join(J) + '\n')
     sec = 0.4 * (k['c'] + k['t']) + 0.7 * (k['p'] + k['f']) + 4 * (k['v'] + k['g']) + 10                         # learn3: 147 compute 0.4 s, 159 graphics 0.65 s each, job starts included; 175 s in all
     open(d + '/README.txt', 'w').write(README % dict(c0=(lambda n: 'After the run, before the score:  grep -l "C0ONLY" out/*.out | wc -l  must print %d (shaders whose other targets are masked off; needs independentBlend).\n' % n if n else '')(sum('c0only=1' in s.get('args', '') for s in ALL)), name=name, c=k['c'], t=k['t'], p=k['p'] + k['f'], v=k['v'] + k['g'], jobs=len(J) - 1, d='$PVRSP/' + os.path.relpath(d, P) if d.startswith(P) else d, sec='%d:%02d' % divmod(round(sec), 60)))
-    if any(' dyn=1' in s.get('args', '') for s in frag): open(d + '/README.txt', 'a').write(BAR7)
+    if name == 'learn7': open(d + '/README.txt', 'a').write(BAR7)
+    if name == 'learn8': open(d + '/README.txt', 'a').write(BAR8 % dict(lr=sum('dyn=2' in s.get('args', '') for s in frag), tgt=sum('tgt=' in s.get('args', '') for s in frag)))
     print('estimated run time %d:%02d min' % divmod(round(sec), 60))
 
 
@@ -182,6 +184,22 @@ THE BAR, fixed before the run:
   2. fragment hypothesis:exact.tile0 and state.tile0: every one right (the control: dynamic rendering alone changes nothing).
   One miss of either, also one in bit 9 alone, and the compiler goes on refusing tile word 2 by name; the captures are then read for a new rule, which needs its own blind round.
   3. "not scorable" counts as a miss. f_t4 (two RGBA16F behind) has no prediction and counts for nothing.
+'''
+
+
+BAR8 = '''
+Round 8. Groups, what each is for, and THE BAR, fixed before the run. Shares are of the 135,490 recorded binds, fragment program only; a group not
+  scored is captured to be read and counts for nothing.
+  exact.premul2 (4)   s.rgb * (s.a * x + y) * z, s.a at tile word 2. All right: 1,338 binds (1.0 %%) more, the flag being the draw's x and y.
+  exact.read2 (10)    colour 0 read in place and written at tile word 2: the captured programs of learn3 and learn4 with rev3(2) at bit 13 of the read word and bit
+                      18 of the write word, nothing else. (11 more, f_ro_*, have the other form of the read word: captured to be read.) All right: the read's tile field and local read are settled for the general path (27,762 binds, 20.5 %%, need it).
+  exact.dither2 (8)   the dither's steps at tile word 2, blended and not (12,964 binds, 9.6 %%, need the last ones). All right: only bit 18 changes there too.
+  state.*             temporaries, 0xed word 2, iterators of premul2 and dither2: all as at tile word 0.
+  One miss in a group, also in one bit, and that group's rule stays out of the compiler. "Not scorable" is a miss.
+  Not scored: path (13 shaders, plain and added; 24,712 binds, 18.2 %%), blit, rgba16f and colour1, arith, live, logic, convert.
+Before the score:  grep -l "LOCAL READ on" out/*.out | wc -l  must print %(lr)d; grep -l "^TGT " out/*.out | wc -l  must print %(tgt)d.
+If dynamicRenderingLocalRead is missing the shaders with dyn=2 say FAIL ... -8; each shader is a process of its own, so the list goes on. (On this Mac no driver has the
+  feature: that path was tried with the check left out, all 29 reach the end. capui1's r_dyn2 asked the phone's driver for it the same way and got it.)
 '''
 
 
@@ -279,6 +297,10 @@ def edited(p):
         for x, a in zip(M, p['A']): x[0] = put(x[0], REGA, a)
     if p.get('sat'): g = saturated(g)
     if 'refined' in p: g = refined(g, **p['refined'])
+    if p.get('read') == 2:                                        # colour 0 read in place at tile word 2: the field of isel::tile_read_word, rev3(offset) at bit 13
+        r = [x for x in g if len(x) == 1 and x[0] & ~0x1100 == 0x802008ac]
+        if len(r) != 1: raise SystemExit('not one read of tile word 0: ' + p['base'])
+        r[0][0] |= 2 << 13
     if p.get('tile') == 2:                                        # colour 0 at tile word 2 instead of 0: bit 18 of the one write word
         if g[-2][0] >> 18 & 1 or len(g[-2]) != 1: raise SystemExit('not one write to tile word 0: ' + p['base'])
         g[-2][0] |= 1 << 18
@@ -326,6 +348,7 @@ def predictions(d, S, MM, frag=()):
         if x: n['fragment ' + x[0]] += 1; out.append('FRAG %s %s %s' % (s['name'], x[0], ' '.join('%08x' % w for w in x[1])))
     for s in frag:
         if s.get('pred') and '.' in s['pred']['kind'] and s['pred']['kind'][:6] == 'exact.':
+            if s['pred']['kind'] == 'exact.read2': continue        # the entry of a program that reads in place is not looked at
             n['state'] += 1; out.append('STATE %s state.%s %s' % (s['name'], s['pred']['kind'][6:], ' '.join('%08x' % w for w in usc_state(os.path.join(P, s['pred']['base'] + '.va.ta3d')))))
     if any(s.get('twin') for s in frag): out.append('# rule %s = sha256 of the source of learn.py refined(), applied to the captured twin of every TWIN line' % rule_hash())
     out.append('# counts %s' % dict(n)); open(d + '/pred.txt', 'w').write('\n'.join(out) + '\n')

@@ -104,6 +104,51 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 9 (2026-12-23): what holds back the other binds; pieces without captures; learn8 written (not run)
+
+own4 (`SMELT_UI_OWN=4`): 38 of 38 submits EQUAL, 81 of 133 draws with programs of round 8.
+
+### Which capability unlocks how much (fragment program only, the vertex program stays the vendor's; 135,490 binds)
+Counted per pipeline, by everything it needs at each pixel. What depends on uniforms alone is no need: the CPU can compute it for the draw's constant block. So the `u8 -> f32` that own4 names five times is gone: it is the
+dither's noise size. Scripts (local): `$PVRSP/learn4work/need.py`, `pp.py`, `unlock.py`, `greedy.py`.
+| capability | blocks | alone |
+|---|---|---|
+| general arithmetic | 54.1 % | 1.1 % |
+| colour 0 read in place | 20.5 | 0 |
+| pixel position | 20.1 | 0 |
+| colour 2 written (paths) | 18.3 | 4.6 |
+| two or more textures | 9.7 | 0 |
+| integer-float conversions | 9.6 | 0 |
+| integer work per pixel; table lookup in a buffer | 9.6; 8.3 | 0 |
+| derivatives; sqrt, rsqrt | 5.7; 4.6 | 0 |
+| many samples of a texture (blurs) | 5.4 | 0 |
+| colour 2 read in place, flat varying (path blit) | 4.6 | 0 |
+| discard | 4.0 | 0 |
+| RGBA16F as colour 0 | 3.4 | 0.7 |
+Almost nothing helps alone. In the best order: **31.1 % now**; 43.8 with general arithmetic and colour 0 in place; 57.5 with position and colour 2 written; 67.1 with conversions and a second texture; 71.6 with many samples; 76.2 with
+the path blit. (7.5 % have a rest behind a branch that is not seen; none of these steps counts them.)
+
+### Without captures, done
+- Lowering no longer stops at byte loads, sqrt, rsqrt, derivatives, half dot and half bits: they are `Op::Soft`, which every selector refuses by name and which goes when nothing needs it. Zero structs, narrow conversions, and loads in a
+  branch, but only in a fragment function at a constant offset (the CPU reads those; a kernel's bounds check stays a branch).
+- `h * s.rgb, 1.0` with a flag that changes nothing: 1,338 binds. 30.1 -> 31.1 %.
+- The library of `displayPresentFragment` (1,877 binds, 1.4 %) is iDroid's own `metallibs/shaders.metallib`, sha256 6bb937f7. The function is s.rgba through a sampler the shader states. Our program is there (a bias of 0 becomes a constant of
+  the block); missing is the sampler's element from the push block. Not in the share above: the recording has no library for it.
+
+### Half or f32
+iOS computes these shaders in half, our lowering in f32. Both ways on 4,000 random pixels: the colour matrix differs in 221 (5.5 %), the dither in 119 (3.0 %), always by one step of 255, never more. So f32 programs of these shaders cannot always be
+EQUAL to Vulkan's picture. learn8 has the half forms too.
+
+### How far the fragment groups are explained
+Distinct float groups of learn3 to learn7's per-pixel programs, against the forms decoded for compute: 147 of 2,642 are such a form exactly; 1,925 (73 %) with the fields that have names here already set aside (forwarding 8, 18, 34 to 36; shared operand 15;
+output half 3, 30, 72; saturate and signs). The rest differs in about 25 small patterns, first bit 5 (135 groups), {11, 26, 78, 81} (62), {2, 13, 62} (51), 54 (46), 17 (35), {54, 67, 73}. This says where fields are missing, **not** what the bits mean: a decoder has to
+compute what the shader computes, with no unexplained bit, before anything is emitted from it.
+
+### learn8 (written, NOT run): compile only, 238 fragment shaders and 2 kernels, 21 jobs, about three minutes
+`$PVRSP/learn8`, `pred.txt` sha256 9a28c2ed. New in `captri_stop.c`: `dyn=2` (a colour read in place under dynamic rendering, `VK_KHR_dynamic_rendering_local_read`, as iOS's runtime), `tgt=N` (the masks and blending of iOS's three targets), `f016=1` (colour 0 is RGBA16F).
+Predicted, every bit: `exact.premul2` 4, `exact.read2` 10, `exact.dither2` 8, and `state` for 12. The bar is in its README. The rest is captured to be read: the other form of the read word (11), paths (29), the blit (9), RGBA16F and colour 1 (12), arithmetic
+(120 and 14 with many live values), logic (12), conversions (6).
+
 ## Learn loop, round 8 (2026-12-22): the tile word is in the compiler; programs of ours that sample, in iOS's passes (`SMELT_UI_OWN=2` to `4`)
 
 ### learn7 read: the tile word is decoded

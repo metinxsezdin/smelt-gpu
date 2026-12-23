@@ -770,6 +770,80 @@ def frag7():
     return out
 
 
+# ------------------------------------------------------------------ round 8, compile only
+def frag8():
+    """round 8: what the largest iOS shaders need (SOLVER-NOTES, "Which capability unlocks how much"). Own GLSL.
+    1. captured programs at iOS's tile words, predicted whole: colour 0 read in place and written at word 2, the dither, premultiply by a factor
+    2. path coverage as iOS's pipelines have it: colour 2 alone written, added; the blit that reads colour 2 in place. One step more each
+    3. RGBA16F as colour 0, and colour 1 alone written
+    4. arithmetic, for the bits no field explains yet: each operation to an output, to a temporary read later, with constants, in f32 and in half; many live values"""
+    V, G3 = fvert(); F3, F4 = {x['name']: x for x in frag3()}, {x['name']: x for x in frag4()}; out = []
+    D1, D2 = ' natt=3 attfmts=rgba16f,r32f dyn=1', ' natt=3 attfmts=rgba16f,r32f inatt=1 inattk=%d dyn=2'
+    IA = 'natt=3 attfmts=rgba16f,r32f trmask=6 inatt=1 inattk=0 '
+    def old(tag, src, kind, args, drop='', **edit):
+        n = 3 if src in F3 else 4; s = (F3 if n == 3 else F4)[src]; assert drop in s['args']
+        out.append(dict(s, name='f_%s_%s' % (tag, src[2:]), fam='f8_' + kind.split('.')[-1], args=(s['args'].replace(drop, '') + args).replace('  ', ' '), attrs={}, held=False, old=None, twin=None, why='position', target=19,
+                        pred=dict(edit, kind=kind, base='learn%d/out/%s' % (n, src))))
+    def new(name, fam, body, decl='', args='', pre='', smooth=False, flat=False, outd=None, f0='bgra8'):
+        fr = FHEAD + decl + VARY % ('noperspective', 'noperspective', '') + (outd or 'layout(location = 0) out vec4 o;\n') + 'void main() {\n%s  %s;\n}\n' % (pre, body if outd else 'o = ' + body); vt = V
+        if smooth: fr, vt = SMOOTH(fr), SMOOTH(V)
+        if flat: fr, vt = [re.sub(r'(layout\(location = 1\) )noperspective ', r'\1flat ', x) for x in (fr, vt)]; assert 'flat' in fr and 'flat' in vt
+        out.append(dict(name='f_' + name, kind='f', fam='f8_' + fam, frag=fr, vert3=vt, args=('format=%s %s' % (f0, args)).strip(), vars={}, attrs={}, held=False, pred=None, twin=None, why='position', target=19))
+    U = lambda *f: G3.ubo(list(f)); TU, S = TARG + ' ' + UARG, '  vec4 s = %s;\n' % S0; H = U((32, 'vec4', 'h')); HA = 'ubo=1 need16=1'
+
+    # 1. whole programs predicted
+    # (the read word has two forms; the tile field is known for the one without a live varying, 802008ac. The others are captured to be read)
+    for x in ['i_' + k for k in ('mulu', 'unp', 'dot', 'swz')] + ['t1', 't2', 't3', 'l0', 'l1', 'l2']: old('r2', 'f_' + x, 'exact.read2', D2 % 0 + ' c0only=1', IA, tile=2, read=2)
+    for x in ('i_mulv', 'i_addv', 'i_over', 't4', 't5', 't6', 't7', 't8', 't8c', 'ts', 'tso'): old('ro', 'f_' + x, 'open', D2 % 0 + ' c0only=1', IA); out[-1]['pred'] = None
+    for x in ('n0', 'n0i', 'n1', 'n2', 'n3', 'n4', 'n4_bl', 'n4c'): old('t3', 'f_' + x, 'exact.dither2', D1 + ' c0only=1', tile=2)
+    for x in ('pm_mad', 'pm_mad_bl'):
+        old('t3', 'f_' + x, 'exact.premul2', D1 + ' c0only=1', tile=2); old('t2', 'f_' + x, 'exact.premul2', ' natt=2 attfmts=rgba16f dyn=1 c0only=1', tile=2)
+
+    # 2. paths. The varyings have perspective, one coverage value goes to colour 2
+    O2 = 'layout(location = 2) out float c;\n'; Y = '  float lo = max(gl_FragCoord.y, col.x), hi = min(gl_FragCoord.y + 1.0, col.y);\n'; SAT = 'clamp(%s, 0.0, 1.0)'
+    P0 = '  vec2 p0 = col.xy, dv = col.zw; float p1y = uv.x, w = uv.y;\n  float y0 = max(gl_FragCoord.y, p0.y), y1 = min(gl_FragCoord.y + 1.0, p1y);\n  float x0 = gl_FragCoord.x - p0.x, x1 = gl_FragCoord.x + 1.0 - p0.x, dy = y0 - p0.y;\n  float h = clamp(y1 - y0, 0.0, 1.0);\n'
+    P1 = '  float a = min(clamp(dv.y * x1 - dy, 0.0, 1.0), h), b = min(clamp(dv.y * x0 - dy, 0.0, 1.0), h);\n  float m = dv.x > 0.0 ? b + a : h * 2.0 - (b + a);\n'
+    P2 = '  float r0 = clamp(x1 - dy * dv.x, 0.0, 1.0), r1 = clamp(x1 - (y1 - p0.y) * dv.x, 0.0, 1.0);\n'
+    J = [('clear', '', 'c = 0.0'), ('one', '', 'c = 1.0'), ('v', '', 'c = col.z'), ('y', '', 'c = gl_FragCoord.y * col.z'), ('x', '', 'c = gl_FragCoord.x * col.z'), ('span', Y, 'c = hi - lo'), ('rect0', Y, 'c = ' + SAT % 'hi - lo'), ('rect', Y, 'c = %s * col.z' % (SAT % 'hi - lo')),
+         ('rectx', Y.replace('FragCoord.y', 'FragCoord.x'), 'c = %s * col.z' % (SAT % 'hi - lo')), ('cub0', P0, 'c = h * w'), ('cub1', P0 + P1, 'c = m * w'), ('cub2', P0 + P2, 'c = min(r0, r1) * h + abs(r0 - r1)'), ('cub', P0 + P1 + P2, 'c = (min(r0, r1) * h + m * 0.5 * abs(r0 - r1)) * w')]
+    for n, pre, e in J:
+        for t, a in (('1', D1 + ' tgt=1'), ('2', D1 + ' tgt=2')) + ((('p', ' natt=3 attfmts=rgba16f,r32f tgt=2'),) if n in ('clear', 'rect', 'cub') else ()): new('pa%s_%s' % (t, n), 'path', e, '', a, pre, smooth=True, outd=O2)
+    IP = 'layout(input_attachment_index = %d, set = 0, binding = 2) uniform subpassInput ip;\n'; O3 = 'layout(location = 0) out vec4 o;\nlayout(location = 1) out vec4 o1;\nlayout(location = 2) out float c;\n'
+    CV = '  float k = clamp(abs(subpassLoad(ip).x), 0.0, 1.0);\n'; K1 = U((0, 'float', 'g'))
+    B = [('0', 'o = vec4(k); c = 0.0', '', ''), ('1', 'o = col * k; c = 0.0', '', ''), ('2', 'vec4 q = col * k; o = vec4(q.rgb * u.g, q.a); c = 0.0', K1, HA), ('3', 'vec4 q = col * k; o = vec4(q.rgb * u.g, q.a); o1 = q; c = 0.0', K1, HA)]
+    for n, e, d, a in B:
+        for v, kw in (('f', dict(flat=True)), ('n', {})): new('pb%s_%s' % (v, n), 'blit', e, IP % 2 + d, (a + D2 % 2 + ' tgt=3').strip(), CV, outd=O3 if n == '3' else O3.replace('layout(location = 1) out vec4 o1;\n', ''), **kw)
+    new('pbp_3', 'blit', B[3][1], IP % 0 + K1, HA + ' natt=3 attfmts=rgba16f,r32f inatt=1 inattk=2 tgt=3', CV, flat=True, outd=O3)
+
+    # 3. the same moved colour, product, sample and constant to RGBA16F: as colour 0 with another behind it, and as colour 1 alone
+    O1 = 'layout(location = 1) out vec4 o;\n'
+    for n, e, d, a, pre in (('col', 'col', '', '', ''), ('mul', 'col * u.h', H, HA, ''), ('smp', 's', TEXD + U2, TU, S), ('zero', 'vec4(0.0)', '', '', ''), ('k', 'vec4(0.25, 0.5, 0.75, 1.0)', '', '', '')):
+        new('h0_' + n, 'rgba16f', e, d, a + ' natt=2 attfmts=rgba16f f016=1 dyn=1 c0only=1', pre); new('h1_' + n, 'colour1', 'o = ' + e, d, a + D1 + ' tgt=4', pre, outd=O1)
+    new('h1b_col', 'colour1', 'o = col', '', D1 + ' tgt=5', outd=O1); new('h1_2', 'colour1', 'o = col', '', ' natt=2 attfmts=rgba16f dyn=1 tgt=4', outd=O1)
+
+    # 4. arithmetic. a: varying, b: uniform, c: another uniform
+    OPS = [('mul', '{a} * {b}'), ('add', '{a} + {b}'), ('sub', '{a} - {b}'), ('rsub', '{b} - {a}'), ('max', 'max({a}, {b})'), ('min', 'min({a}, {b})'), ('fma', '{a} * {b} + {c}'), ('div', '{a} / {b}'), ('rdiv', '{b} / {a}'), ('abs', 'abs({a}) * {b}'), ('neg', '-{a} * {b}'),
+           ('sat', 'clamp({a} * {b}, {T}(0.0), {T}(1.0))'), ('lt', 'mix({c}, {b}, lessThan({a}, {b}))'), ('le', 'mix({c}, {a}, lessThanEqual({a}, {b}))'), ('eq', 'mix({c}, {a}, equal({a}, {b}))'), ('mix', 'mix({a}, {b}, {c})'), ('floor', 'floor({a} * {b})'), ('fract', 'fract({a} * {b})'), ('sqrt', 'sqrt({a})'), ('rsq', 'inversesqrt({a})')]
+    HC = U((32, 'vec4', 'h'), (48, 'vec4', 'g')); HH = U((32, 'f16vec4', 'h'), (40, 'f16vec4', 'g'))
+    for n, e in OPS:
+        for ty, d, z in (('vec4', HC, ''), ('f16vec4', HH, 'h')):
+            f = dict(a='col' if not z else 'x', b='u.h', c='u.g', T=ty); x = e.format(**f); pre = '  f16vec4 x = f16vec4(col);\n' if z else ''; w = (lambda q: q) if not z else (lambda q: 'vec4(%s)' % q)
+            new('ar%s_%s' % (z, n), 'arith', w(x), d, HA, pre)                                                    # straight to the output
+            new('at%s_%s' % (z, n), 'arith', w('r * r.wzyx + r.yzwx'), d, HA, pre + '  %s r = %s;\n' % (ty, x))      # each result read three times, by other channels
+        new('ak_' + n, 'arith', e.format(a='col', b='vec4(0.5, 2.0, 0.25, 3.0)', c='vec4(0.1)', T='vec4'), '', '')
+        new('av_' + n, 'arith', e.format(a='col', b='uv.xyxy', c='col.wzyx', T='vec4'), '', '')
+    for N in (5, 6, 7, 8, 10, 12, 16):                                                                       # N values alive at once
+        for ty, d, z in (('float', HC, ''), ('float16_t', HH, 'h')):
+            C = 'xyzw'; pre = '  %s x = %s(col);\n' % (('vec4', 'vec4') if not z else ('f16vec4', 'f16vec4')) + ''.join('  %s r%d = x.%s * u.h.%s + u.g.%s;\n' % (ty, k, C[k % 4], C[k // 4], C[(k + k // 4) % 4]) for k in range(N))
+            new('al%s_%d' % (z, N), 'live', 'vec4(%s)' % ', '.join(' + '.join('r%d * r%d' % (k, N - 1 - k) for k in range(N) if k % 4 == q) if N > 4 + q else 'r%d' % q for q in range(4)), d, HA, pre)
+    L = [('and', 'a.x > 0.0 && a.x < 1.0'), ('or', 'a.x > u.h.x || a.y > u.h.x'), ('or3', 'a.x > a.w || a.y > a.w || a.z > a.w'), ('andn', 'a.x > 0.0 && !(a.y > 0.5)'), ('u', '(uint(a.x * 255.0) & 1u) != 0u'), ('m', 'max(max(a.x, a.y), a.z) > u.h.y')]
+    for n, e in L: new('lo_' + n, 'logic', '(%s) ? a * u.h : u.g' % e, HC, HA, '  vec4 a = col;\n'); new('ls_' + n, 'logic', '(%s) ? a * u.h : u.g' % e, TEXD + U2 + HC, TU, S.replace('vec4 s', 'vec4 a'))
+    for n, e in (('u2f', 'vec4(vec2(uvec2(gl_FragCoord.xy)), 0.0, 1.0)'), ('u2fd', 'vec4(vec2(uvec2(gl_FragCoord.xy)) / 64.0, 0.0, 1.0)'), ('u2fm', 'vec4(vec2(uvec2(gl_FragCoord.xy)) * u.h.xy, col.xy)'), ('f2u', 'vec4(uvec4(col * 255.0)) * u.h'), ('f2i', 'vec4(ivec4(col * 255.0)) * u.h'), ('pos', 'gl_FragCoord * u.h')): new('cv_' + n, 'convert', e, H, HA)
+    # controls: three captures of learn4 and learn7's harness, compiled again
+    for x in ('f_t8', 'f_n4_bl', 'f_pm_mad'): out.insert(0, dict(F4[x], name='q8_' + x[2:], fam='probe', attrs={}, pred=None, old='learn4/out/' + x, why='compile-only fragment test', target=0))
+    return out
+
+
 # ------------------------------------------------------------------ compile + check
 def compile_all(S, out, vert=None, jobs=6):
     """glslc + spirv-val + the opcode check of alu_gen.ops (the intended operation is there); -> list of failures"""

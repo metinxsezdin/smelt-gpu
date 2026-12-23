@@ -14,7 +14,7 @@ static VkResult learn_device8_(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci
   VkPhysicalDevice8BitStorageFeatures s = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES};
   VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s}; vkGetPhysicalDeviceFeatures2(pd, &q);
   static const char *ext[16]; uint32_t n = ci->enabledExtensionCount; VkDeviceCreateInfo ib = *ci; VkPhysicalDeviceFeatures fe = {0}, have;
-  if (getenv("LEARN_C0")) {     // targets with different blend state and write mask: needs independentBlend, or the state is not valid
+  if (getenv("LEARN_C0") || getenv("LEARN_TGT")) {     // targets with different blend state and write mask: needs independentBlend, or the state is not valid
     vkGetPhysicalDeviceFeatures(pd, &have); if (!have.independentBlend) { printf("FAIL independentBlend missing -8\n"); fflush(stdout); _exit(7); }
     for (const VkBaseInStructure *x = ci->pNext; x; x = x->pNext) if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) { printf("FAIL features2 in the chain -8\n"); fflush(stdout); _exit(7); }
     if (ci->pEnabledFeatures) fe = *ci->pEnabledFeatures; fe.independentBlend = VK_TRUE; ib.pEnabledFeatures = &fe; ci = &ib; printf("INDEPENDENT BLEND on\n"); }
@@ -22,7 +22,14 @@ static VkResult learn_device8_(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci
   if (getenv("LEARN_DYN")) {
     VkPhysicalDeviceFeatures2 qd = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &dr}; vkGetPhysicalDeviceFeatures2(pd, &qd);
     if (!dr.dynamicRendering) { printf("FAIL dynamicRendering missing -8\n"); fflush(stdout); _exit(7); }
-    ib = *ci; dr.pNext = (void *)ib.pNext; ib.pNext = &dr; ci = &ib; printf("DYNAMIC RENDERING on\n"); }
+    ib = *ci; dr.pNext = (void *)ib.pNext; ib.pNext = &dr; ci = &ib; printf("DYNAMIC RENDERING on\n");
+    // dyn=2: a colour read in place through an input attachment, as iOS's runtime does it. The extension is newer than the NDK's header.
+    static struct { VkStructureType sType; void *pNext; VkBool32 localRead; } lr = {(VkStructureType)1000232000, 0, 0}; static const char *lx[16];
+    if (*getenv("LEARN_DYN") == '2') {
+      VkPhysicalDeviceFeatures2 ql = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &lr}; vkGetPhysicalDeviceFeatures2(pd, &ql);
+      if (!lr.localRead || n > 14) { printf("FAIL dynamicRenderingLocalRead missing -8\n"); fflush(stdout); _exit(7); }
+      for (uint32_t i = 0; i < n; i++) lx[i] = ci->ppEnabledExtensionNames[i];
+      lx[n++] = "VK_KHR_dynamic_rendering_local_read"; ib.ppEnabledExtensionNames = lx; ib.enabledExtensionCount = n; lr.pNext = (void *)ib.pNext; ib.pNext = &lr; printf("LOCAL READ on\n"); } }
   if (!getenv("LEARN_8BIT") || !s.uniformAndStorageBuffer8BitAccess || n > 14) return vkCreateDevice(pd, ci, a, d);
   for (uint32_t i = 0; i < n; i++) ext[i] = ci->ppEnabledExtensionNames[i];
   ext[n++] = "VK_KHR_8bit_storage"; VkDeviceCreateInfo c = *ci; s.storagePushConstant8 = 0; s.pNext = (void *)ci->pNext; c.pNext = &s; c.enabledExtensionCount = n; c.ppEnabledExtensionNames = ext;
@@ -34,21 +41,29 @@ static struct { VkFormat f[4]; uint32_t n; VkAttachmentLoadOp ld[4]; VkAttachmen
 static VkResult learn_instance(const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *i) {
   if (!getenv("LEARN_DYN")) return vkCreateInstance(ci, a, i);
   VkApplicationInfo ai = *ci->pApplicationInfo; VkInstanceCreateInfo c = *ci; ai.apiVersion = VK_API_VERSION_1_3; c.pApplicationInfo = &ai; return vkCreateInstance(&c, a, i); }
+static VkFormat learn_f(VkFormat f) { return getenv("LEARN_F016") && f == VK_FORMAT_B8G8R8A8_UNORM ? VK_FORMAT_R16G16B16A16_SFLOAT : f; }
 static VkResult learn_rp(VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *rp) {
   const VkSubpassDescription *s = ci->pSubpasses; LD.n = 0;
   if (getenv("LEARN_DYN")) {
-    if (ci->subpassCount != 1 || s->pDepthStencilAttachment || s->inputAttachmentCount || s->colorAttachmentCount > 4) { printf("FAIL dyn=1 with this pass -8\n"); fflush(stdout); _exit(7); }
+    if (ci->subpassCount != 1 || s->pDepthStencilAttachment || (s->inputAttachmentCount && *getenv("LEARN_DYN") != '2') || s->colorAttachmentCount > 4) { printf("FAIL dyn=1 with this pass -8\n"); fflush(stdout); _exit(7); }
     for (; LD.n < s->colorAttachmentCount; LD.n++) { const VkAttachmentDescription *t = &ci->pAttachments[s->pColorAttachments[LD.n].attachment]; LD.f[LD.n] = t->format; LD.ld[LD.n] = t->loadOp; LD.st[LD.n] = t->storeOp; } }
-  return vkCreateRenderPass(d, ci, a, rp); }
+  VkAttachmentDescription at[8]; VkRenderPassCreateInfo c = *ci; if (c.attachmentCount > 8) return vkCreateRenderPass(d, ci, a, rp);
+  for (uint32_t i = 0; i < c.attachmentCount; i++) { at[i] = ci->pAttachments[i]; at[i].format = learn_f(at[i].format); }
+  for (uint32_t i = 0; i < LD.n; i++) LD.f[i] = learn_f(LD.f[i]);
+  c.pAttachments = at; return vkCreateRenderPass(d, &c, a, rp); }
 static VkResult learn_fb(VkDevice d, const VkFramebufferCreateInfo *ci, const VkAllocationCallbacks *a, VkFramebuffer *fb) {
   for (uint32_t i = 0; i < LD.n; i++) LD.v[i] = ci->pAttachments[i];
   return vkCreateFramebuffer(d, ci, a, fb); }
 static VkDevice learn_dev;
+// f016=1 (LEARN_F016): the BGRA8 colour attachment, its view and its place in the pass are RGBA16F
+static VkResult learn_image(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *i) {
+  VkImageCreateInfo c = *ci; if (c.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) c.format = learn_f(c.format); return vkCreateImage(d, &c, a, i); }
+static VkResult learn_view(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *v) { VkImageViewCreateInfo c = *ci; c.format = learn_f(c.format); return vkCreateImageView(d, &c, a, v); }
 static void learn_begin(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents c) {
   if (!getenv("LEARN_DYN")) { vkCmdBeginRenderPass(cb, bi, c); return; }
   PFN_vkCmdBeginRendering f = (PFN_vkCmdBeginRendering)vkGetDeviceProcAddr(learn_dev, "vkCmdBeginRendering"); if (!f) { printf("FAIL no vkCmdBeginRendering -8\n"); fflush(stdout); _exit(7); }
   VkRenderingAttachmentInfo ra[4]; for (uint32_t i = 0; i < LD.n; i++) ra[i] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = LD.v[i],
-    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = LD.ld[i], .storeOp = LD.st[i], .clearValue = bi->pClearValues[i]};
+    .imageLayout = *getenv("LEARN_DYN") == '2' ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = LD.ld[i], .storeOp = LD.st[i], .clearValue = bi->pClearValues[i]};
   VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = bi->renderArea, .layerCount = 1, .colorAttachmentCount = LD.n, .pColorAttachments = ra}; f(cb, &ri); printf("DYN %u targets\n", LD.n); }
 static void learn_end(VkCommandBuffer cb) {
   if (!getenv("LEARN_DYN")) { vkCmdEndRenderPass(cb); return; }
@@ -57,6 +72,18 @@ static void learn_end(VkCommandBuffer cb) {
 static VkResult learn_pipes(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
   VkGraphicsPipelineCreateInfo gd; VkPipelineRenderingCreateInfo pr = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = LD.n, .pColorAttachmentFormats = LD.f};
   if (getenv("LEARN_DYN") && n == 1) { gd = *ci; pr.pNext = gd.pNext; gd.pNext = &pr; gd.renderPass = VK_NULL_HANDLE; ci = &gd; }
+  // tgt=N (LEARN_TGT): iOS's state of three targets. 1: colour 2 (red) alone written; 2: the same, added; 3: colour 0 premultiplied over and colour 2 written;
+  // 4: colour 1 alone written; 5: the same, premultiplied over. The others have write mask 0
+  if (getenv("LEARN_TGT") && n == 1 && ci->pColorBlendState && ci->pColorBlendState->attachmentCount <= 4) {
+    int k = atoi(getenv("LEARN_TGT")); VkPipelineColorBlendAttachmentState t[4] = {0}; VkPipelineColorBlendStateCreateInfo b = *ci->pColorBlendState; VkGraphicsPipelineCreateInfo g = *ci;
+    VkPipelineColorBlendAttachmentState over = {VK_TRUE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, 15};
+    if (k < 1 || k > 5 || b.attachmentCount < (k <= 3 ? 3u : 2u)) { printf("FAIL tgt=%d -8\n", k); fflush(stdout); _exit(7); }
+    if (k <= 3) t[2].colorWriteMask = 1;
+    if (k == 2) t[2] = (VkPipelineColorBlendAttachmentState){VK_TRUE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 1};
+    if (k == 3) t[0] = over;
+    if (k == 4) t[1].colorWriteMask = 15;
+    if (k == 5) t[1] = over;
+    b.pAttachments = t; g.pColorBlendState = &b; printf("TGT %d of %u targets\n", k, b.attachmentCount); return vkCreateGraphicsPipelines(d, c, 1, &g, a, p); }
   if (!getenv("LEARN_C0") || n != 1 || !ci->pColorBlendState || ci->pColorBlendState->attachmentCount > 4) return vkCreateGraphicsPipelines(d, c, n, ci, a, p);
   VkPipelineColorBlendAttachmentState t[4]; VkPipelineColorBlendStateCreateInfo b = *ci->pColorBlendState; VkGraphicsPipelineCreateInfo g = *ci;
   for (uint32_t i = 0; i < b.attachmentCount; i++) { t[i] = b.pAttachments[i]; if (i) { t[i].blendEnable = VK_FALSE; t[i].colorWriteMask = 0; } }
@@ -67,6 +94,8 @@ static VkResult learn_device8(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
 #define vkCreateDevice(pd, ci, a, d) learn_device8(pd, ci, a, d)
 #define vkCreateInstance(ci, a, i) learn_instance(ci, a, i)
 #define vkCreateRenderPass(d, ci, a, p) learn_rp(d, ci, a, p)
+#define vkCreateImage(d, ci, a, i) learn_image(d, ci, a, i)
+#define vkCreateImageView(d, ci, a, v) learn_view(d, ci, a, v)
 #define vkCreateFramebuffer(d, ci, a, p) learn_fb(d, ci, a, p)
 #define vkCmdBeginRenderPass(cb, bi, c) learn_begin(cb, bi, c)
 #define vkCmdEndRenderPass(cb) learn_end(cb)
