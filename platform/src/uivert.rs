@@ -671,7 +671,14 @@ mod tests {
         std::panic::set_hook(Box::new(|_| {}));
         let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let (vp, vendors) = again_with(&p, own(()), None, &order); let (_, _, theirs) = job(&vp, &vendors); (vendors, theirs) }));
         std::panic::set_hook(quiet);
-        let (vendors, theirs) = first.ok()?;
+        let (vendors, theirs) = match first {
+            Ok(x) => x,
+            Err(e) => {
+                let why = e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                println!("VERT not made again: {name}: {}", why.lines().next().unwrap_or_default().chars().take(150).collect::<String>());
+                return None;
+            }
+        };
         let (pipes, ui) = again_with(&p, own(()), Some(v), &order);
         let (job, desc, ours) = job(&pipes, &ui);
         Some(Two { p, theirs, ours, job, pipes, vendors, ui, desc })
@@ -859,7 +866,6 @@ mod tests {
         assert!(pipes.programs.used().is_empty());
     }
 
-    /// Each reason not to take a pipeline has a name, leaves the vendor's program, and places nothing.
     /// The fetch with instances is the vendor's: code, data and the vertex block's size word of the captures that load a rectangle, or a rectangle and a colour, per instance. Addresses, sizes
     /// and the stride of the per-vertex buffer are the draw's and left out.
     #[test]
@@ -903,6 +909,73 @@ mod tests {
         println!("VERT {n} of 17 captures have our fetch by instances");
     }
 
+    /// Path rect and path cubic as jobs. No recording the tests can make again has them, so a pass with path blit gets their functions in its place, as a pipeline whose vendor's program
+    /// writes as much as theirs: built, read back and checked as any job, and refused when a parameter, a record's place or the number of instances is another.
+    #[test]
+    fn path_shapes_become_jobs() {
+        let Some(name) = passes().into_iter().find(|n| dumped(n).is_some_and(|p| p.recs.iter().any(|r| r.vertex.name == "path_blit_vert_lph")) && two(n, None, "5").is_some()) else { return println!("SKIP: no recording with path blit") };
+        let Some(mut v) = vert("5") else { return println!("SKIP: no library folder") };
+        for (function, varyings, instances) in [("path_rect_vert_lph", 3, 3), ("path_cubic_vert_1_lph", 6, 40), ("path_cubic_vert_1_lph", 6, 1)] {
+            let p = dumped(&name).unwrap();
+            let order: Vec<usize> = (0..p.recs.len()).collect();
+            let (mut pipes, mut ui) = again_with(&p, None, None, &order);
+            let i = p.recs.iter().position(|r| r.vertex.name == "path_blit_vert_lph").unwrap();
+            let k = ui.draws.iter().position(|d| d.pipe == i).unwrap();
+            let mut rec = p.recs[i].clone();
+            let f = Arc::make_mut(&mut rec.vertex);
+            f.name = function.into();
+            f.constants.clear();
+            let mut made = ui.pipes[i].clone();
+            let st = &mut made.compiled.pipeline.state;
+            let point = st.outputs >> 18 & 1;
+            st.outputs = (4 + varyings + point) << 24 | st.outputs & 0xff_ffff;
+            st.varyings = varyings << 16;
+            made.push.fields.push(crate::pushbind::Field { stage: Stage::Vertex, offset: 24, kind: Kind::Buffer { slot: 5, mask: 15 } });
+            let found = v.compile(&rec).unwrap_or_else(|e| panic!("{function}: {e}"));
+            if function.contains("cubic") { assert!(put(&mut pipes.programs.clone(), &mut made.clone(), &found, 4).unwrap_err().starts_with("vert-level: SMELT_UI_VERT=5")); }
+            let (o, _) = put(&mut pipes.programs, &mut made, &found, 5).unwrap_or_else(|e| panic!("{function}: {e}"));
+            made.vert = Some(Arc::new(o));
+            ui.pipes[i] = made;
+            // 40 bytes a record are enough for both; the target's size; the matrix stays the recorded one.
+            let n = ui.buffers.len();
+            ui.buffers.push(Arc::new((0..10 * 64).flat_map(|x| (x as f32 / 7.0).to_le_bytes()).collect()));
+            ui.buffers.push(Arc::new([780f32, 1740.0, 1.0, 1.0].into_iter().flat_map(f32::to_le_bytes).collect()));
+            let d = &mut ui.draws[k];
+            d.buffers.insert((Stage::Vertex, 1), crate::uipass::Bind { buffer: n, offset: 0 });
+            d.buffers.insert((Stage::Vertex, 5), crate::uipass::Bind { buffer: n + 1, offset: 0 });
+            d.instances = instances;
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+            let job = build(&p.base, &pipes, &ui, Some(&reload())).unwrap_or_else(|e| panic!("{function}: {e}"));
+            let (desc, s) = kicker.on(crate::uipass::target_for(ui.width, ui.height), smelt_cmd::desc::Format::Bgra8).finish_as(crate::uipass::target_for(ui.width, ui.height), &job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            let run = |s: &Snapshot, ui: &Ui| pass_check(&p.base, s, &job, ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).map(|_| ());
+            run(&s, &ui).unwrap_or_else(|e| panic!("{function}: {e}"));
+            let back = multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass;
+            let b = &back.draws[k].buffers;
+            println!("VERT {function} with {instances} instances: a job in {name}, buffers {b:x?}, start {:?}, {} words", start(&back.pipes[back.draws[k].pipe]).unwrap(), ui.pipes[i].vert.as_ref().unwrap().program.1.len());
+            assert_eq!(b.len(), if function.contains("cubic") { 3 } else { 2 });
+            // Each fetched word that is ours, changed: refused.
+            for a in b[..b.len() - 1].iter().map(|b| b.va) {
+                let mut s = s.clone();
+                let w = s.bufs.iter_mut().find(|x| x.va <= a && a < x.va + 4 * x.words.len() as u64).unwrap();
+                let at = ((a - w.va) / 4) as usize;
+                w.words[at] ^= 1;
+                assert!(run(&s, &ui).is_err(), "{function}: a changed word at {a:#x}");
+            }
+            let changed = |f: &dyn Fn(&mut Draw)| { let mut u = ui.clone(); f(&mut u.draws[k]); run(&s, &u).unwrap_err() };
+            println!("VERT refused: {}", changed(&|d| d.buffers.get_mut(&(Stage::Vertex, 1)).unwrap().offset = 40));
+            println!("VERT refused: {}", changed(&|d| d.instances += 1));
+            // Records past the buffer, more vertices than masks; for path cubic, a target of no size.
+            let refused = |f: &dyn Fn(&mut Ui)| { let mut u = ui.clone(); f(&mut u); build(&p.base, &pipes, &u, Some(&reload())).err().unwrap_or_else(|| panic!("{function}: not refused")) };
+            let e = refused(&|u| u.draws[k].instances = if function.contains("cubic") { 8 * 64 + 1 } else { 129 });
+            assert!(e.contains("vert-instances") || e.contains("ui-limit"), "{e}");
+            if function.contains("cubic") {
+                let e = refused(&|u| u.buffers[n + 1] = Arc::new([0f32, 1740.0, 1.0, 1.0].into_iter().flat_map(f32::to_le_bytes).collect()));
+                assert!(e.contains("vert-domain"), "{e}");
+            }
+        }
+    }
+
+    /// Each reason not to take a pipeline has a name, leaves the vendor's program, and places nothing.
     #[test]
     fn what_we_do_not_take_is_named() {
         assert!(read(None, Some("x")).unwrap().is_none() && read(Some("0"), None).unwrap().is_none());
