@@ -47,6 +47,8 @@ pub mod uiqueue;
 #[cfg(feature = "ui")]
 pub mod uireplay;
 #[cfg(feature = "ui")]
+pub mod uifence;
+#[cfg(feature = "ui")]
 pub mod uishared;
 #[cfg(feature = "ui")]
 pub mod turn;

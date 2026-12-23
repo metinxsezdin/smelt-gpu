@@ -208,6 +208,38 @@ struct World {
     depth_words: HashMap<u64, String>,
     notes: std::cell::RefCell<BTreeMap<String, usize>>,
     passes: HashMap<u64, Vec<(u64, V)>>,
+    /// The render size a pass descriptor states, 0 for none.
+    stated: HashMap<u64, (u64, u64)>,
+    /// What a texture's texels lie in: itself, or the texture it is a view of.
+    root: HashMap<u64, u64>,
+    /// The call that made a root.
+    maker: HashMap<u64, String>,
+    /// The commands that wrote a root so far, and the last one's kind.
+    writes: HashMap<u64, (u64, &'static str)>,
+    /// Buffers in blocks, and textures over buffers: the block (or the buffer itself) and the bytes.
+    placed: HashMap<u64, (u64, u64)>,
+    over: HashMap<u64, (u64, u64, u64)>,
+    /// A block's 4 KiB pages as the CPU last left them, each by a number of its content.
+    pages: HashMap<u64, BTreeMap<u64, u64>>,
+}
+
+impl World {
+    /// What tells one content of `t`'s texels from another: for a texture over a buffer the pages under it, for any other its writes.
+    fn content(&self, t: u64) -> (u64, &'static str) {
+        use std::hash::{Hash, Hasher};
+        let root = self.root.get(&t).copied().unwrap_or(t);
+        let Some(&(block, start, end)) = self.over.get(&root) else { return self.writes.get(&root).copied().unwrap_or((0, "never written")) };
+        let mut h = std::hash::DefaultHasher::new();
+        if let Some(p) = self.pages.get(&block) { p.range(start & !0xfff..end).for_each(|x| x.hash(&mut h)) }
+        self.writes.get(&root).hash(&mut h);
+        (h.finish(), "the CPU")
+    }
+
+    fn wrote(&mut self, t: u64, how: &'static str) {
+        let root = self.root.get(&t).copied().unwrap_or(t);
+        let w = self.writes.entry(root).or_default();
+        *w = (w.0 + 1, how);
+    }
 }
 
 fn texture(d: &V) -> RecTexture {
@@ -223,6 +255,8 @@ struct Pass {
     depth: bool,
     /// The offload hook never hands this pass over: what colour 0 is.
     hidden: Option<&'static str>,
+    /// Each texture's writes before the pass ([`World::writes`]).
+    writes: HashMap<u64, (u64, &'static str)>,
 }
 
 /// Every render pass of the recording, as the offload hook records one.
@@ -232,6 +266,8 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
     let mut w = World::default();
     let (mut names, mut frame, mut out) = (Vec::new(), 0, Vec::new());
     let mut open: HashMap<u64, Pass> = HashMap::new();
+    // The blocks written since the last commit, and the first pass encoded since.
+    let (mut late, mut since): (Vec<u64>, usize) = (vec![], 0);
     let (mut libs, mut made): (_, HashMap<String, Option<(PushFields, bool)>>) = (HashMap::new(), HashMap::new());
     for f in files {
         let data = std::fs::read(&f).unwrap();
@@ -243,13 +279,33 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
             let mut p = Reader { d: r.take(n), p: 0 };
             match kind { 1 => { names.push(String::from_utf8_lossy(p.d).into_owned()); continue } 3 => {} _ => continue }
             let sel = names[p.len() - 1].clone();
-            if sel == "m2v.write" { continue }
             let (on, made_id) = (p.varint() as u64, p.varint() as u64);
             let n = p.len();
+            if sel == "m2v.write" {
+                // Pairs of a page's offset and its content's hash. They come at the commit, after the passes that read them.
+                for _ in 0..n / 2 {
+                    let (V::Int(at), V::Blob(what)) = (p.value(&names), p.value(&names)) else { break };
+                    w.pages.entry(on).or_default().insert(at as u64, u64::from_str_radix(&what[..16], 16).unwrap());
+                }
+                late.push(on);
+                continue
+            }
             let a: Vec<V> = (0..n).map(|_| p.value(&names)).collect();
             if let Some(e) = open.get_mut(&on) {
-                if sel == "endEncoding" { out.push(open.remove(&on).unwrap()) } else { command(&mut e.rec, &w, &sel, &a) }
+                if sel == "endEncoding" {
+                    let mut e = open.remove(&on).unwrap();
+                    e.writes = e.rec.textures.keys().map(|t| (*t, w.content(*t))).collect();
+                    for c in &e.rec.colors { w.wrote(c.texture & 0xffff_ffff, "a pass") }
+                    out.push(e);
+                } else { command(&mut e.rec, &w, &sel, &a) }
                 continue;
+            }
+            if sel == "commit" {
+                for e in out[since..].iter_mut() {
+                    let fresh = e.writes.keys().filter(|t| w.root.get(t).and_then(|r| w.over.get(r)).is_some_and(|o| late.contains(&o.0))).copied().collect::<Vec<_>>();
+                    fresh.into_iter().for_each(|t| { e.writes.insert(t, w.content(t)); });
+                }
+                (late, since) = (vec![], out.len());
             }
             match sel.as_str() {
                 "m2v.present" => frame += 1,
@@ -302,6 +358,13 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     // On a heap or a buffer the descriptor is the first argument too; one of another place names it by its receiver.
                     if let Some(d) = [a[0].obj(), Some(on)].into_iter().flatten().find_map(|o| w.descriptors.get(&o)) {
                         w.textures.insert(made_id, texture(d));
+                        w.root.insert(made_id, made_id);
+                        w.maker.insert(made_id, s.to_string());
+                        if s.contains("offset:bytesPerRow:") {
+                            let (block, at) = w.placed.get(&on).copied().unwrap_or((on, 0));
+                            let start = at + a[1].int().unwrap();
+                            w.over.insert(made_id, (block, start, start + a[2].int().unwrap() * w.textures[&made_id].height));
+                        }
                         if s.contains("iosurface:") { w.surfaces.insert(made_id); }
                     }
                 }
@@ -318,11 +381,15 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                         t.array_length = if t.texture_type == 2 { 1 } else { s.1 };
                     }
                     w.textures.insert(made_id, t);
+                    w.root.insert(made_id, w.root.get(&on).copied().unwrap_or(on));
                     if w.surfaces.contains(&on) { w.surfaces.insert(made_id); }
                 },
                 "newBufferWithLength:options:" => { w.buffers.insert(made_id, a[0].int().unwrap()); }
                 "newBufferWithDescriptor:" => { w.buffers.insert(made_id, a[0].n("length", 0)); }
-                "m2v.newBufferInBlock:offset:length:options:" => { w.buffers.insert(made_id, a[2].int().unwrap()); }
+                "m2v.newBufferInBlock:offset:length:options:" => {
+                    w.buffers.insert(made_id, a[2].int().unwrap());
+                    w.placed.insert(made_id, (a[0].obj().unwrap(), a[1].int().unwrap()));
+                }
                 "newSamplerStateWithDescriptor:" => {
                     let d = &a[0];
                     let s = RecSampler { address: [d.n("sAddressMode", 0), d.n("tAddressMode", 0), d.n("rAddressMode", 0)], border_color: d.n("borderColor", 0), normalized: d.n("normalizedCoordinates", 1) != 0,
@@ -339,6 +406,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     w.depth.insert(made_id, d.n("depthCompareFunction", 7) != 7 || d.n("depthWriteEnabled", 0) != 0 || !face(d.get("front")) || !face(d.get("back")));
                 }
                 "MTLRenderPassDescriptor.new" | "MTLRenderPassDescriptor.renderPassDescriptor" => { w.passes.insert(made_id, vec![]); }
+                "m2v.setPass" => { w.stated.insert(on, (a[0].n("renderTargetWidth", 0) as u64, a[0].n("renderTargetHeight", 0) as u64)); }
                 "m2v.setColorAttachment" => if let Some(p) = w.passes.get_mut(&on) {
                     let i = a[0].int().unwrap();
                     p.retain(|x| x.0 != i);
@@ -371,12 +439,23 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                         rec.colors.push(RecAttachment { index: *i, texture: t, load: c.n("loadAction", 0), store: c.n("storeAction", 0),
                             clear: ["red", "green", "blue", "alpha"].map(|x| k.get(x).float().to_bits()) });
                     }
+                    if let (Some(c), Some(&(sw, sh))) = (rec.colors.iter().find(|c| c.index == 0), w.stated.get(&a[0].obj().unwrap())) && let Some(t) = rec.textures.get(&c.texture) {
+                        let (tw, th) = ((t.width >> rec.level).max(1), (t.height >> rec.level).max(1));
+                        if (sw != 0 && sw < tw) || (sh != 0 && sh < th) { *w.notes.borrow_mut().entry(format!("renders a part of its target: format {} load {} levels {}", t.pixel_format, c.load, t.mipmap_level_count)).or_default() += 1 }
+                    }
                     // rt_platform/command.rs `offer_pass`: colour 0 at level 0, slice 0, of a format `offload::bytes_per_pixel` knows.
                     if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some() || cfg!(feature = "half") && t.pixel_format == 115) {
                         hidden = hidden.or(Some("a format"));
                     }
-                    open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden });
+                    open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden, writes: HashMap::new() });
                 }
+                s if s.starts_with("copyFrom") && s.contains(":toTexture:") => {
+                    let at = s.split(':').position(|x| x == "toTexture").unwrap();
+                    if let Some(t) = a[at].obj() { w.wrote(t, if s.starts_with("copyFromBuffer") { "an upload" } else { "a blit" }) }
+                }
+                "generateMipmapsForTexture:" => if let Some(t) = a[0].obj() { w.wrote(t, "a blit") },
+                // A kernel's: written if its usage lets it be.
+                "setTexture:atIndex:" => if let Some(t) = a[0].obj() && w.textures.get(&t).is_some_and(|t| t.usage & 2 != 0) { w.wrote(t, "a kernel") },
                 _ => {}
             }
         }
@@ -580,6 +659,70 @@ fn shared(w: &World, all: &[Pass], used: &[&Pass], sampled: smelt_platform::uili
     }
 }
 
+/// `--sources`: what stands between a pass with a shared target and a turn, if a source that is not shared is copied into shared memory ahead of
+/// it, and again only once its texels changed.
+fn copied(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
+    let root = |id: u64| w.root.get(&id).copied().unwrap_or(id);
+    let maker = |id: u64| w.maker.get(&root(id)).map_or("?", |m| m.as_str());
+    let shared = |id: u64, t: &RecTexture| (t.usage & 4 != 0 || w.surfaces.contains(&id)) && t.mipmap_level_count == 1 && t.texture_type == 2 && t.sample_count <= 1 && t.array_length <= 1
+        && [70, 80, 115].contains(&t.pixel_format) && maker(id) != "newTextureWithDescriptor:offset:";
+    let kind = |id: u64| match maker(id) { m if m.contains("bytesPerRow") => "over a buffer", "newTextureWithDescriptor:offset:" => "in a heap", _ => "of its own" };
+    let known = |q: &smelt_platform::uilive::Plan| smelt_platform::uishared::TARGET_SIZES.contains(&(q.width, q.height));
+    let (mut taken, mut target) = (0, BTreeMap::<String, usize>::new());
+    let (mut pieces, mut shapes): (BTreeMap<BTreeSet<String>, [usize; 2]>, BTreeMap<(String, bool), BTreeMap<String, usize>>) = Default::default();
+    type Key = (u64, u64, u64, u64);
+    let mut copies: Vec<(u64, Key, u64, u64, &str)> = vec![];
+    for p in used.iter().filter(|p| p.hidden.is_none()) {
+        let Ok(q) = plan(&p.rec, sampled) else { continue };
+        taken += 1;
+        let c0 = p.rec.colors.iter().find(|c| c.index == 0).unwrap().texture;
+        let t0 = &p.rec.textures[&c0];
+        if !shared(c0, t0) { *target.entry(format!("{} levels {}", kind(c0), t0.mipmap_level_count)).or_default() += 1; continue }
+        let mut needs = BTreeSet::new();
+        for (&(id, ..), &levels) in q.textures.iter().zip(&q.levels) {
+            let t = &p.rec.textures[&id];
+            if shared(id, t) { continue }
+            let bytes = (0..levels).map(|l| (t.width >> l).max(1) * (t.height >> l).max(1)).sum::<u64>() * smelt_platform::uipass::texel_bytes(t.pixel_format as u32).unwrap_or(4) as u64;
+            needs.insert(format!("{}{}", kind(id), if levels > 1 { ", levels read" } else { "" }));
+            if known(&q) { copies.push((p.frame, (root(id), t.width << 32 | t.height, t.pixel_format, levels as u64), p.writes[&id].0, bytes, p.writes[&id].1)) }
+        }
+        let e = pieces.entry(needs.clone()).or_default();
+        *e = [e[0] + 1, e[1] + known(&q) as usize];
+        *shapes.entry((q.shape.clone(), known(&q))).or_default().entry(format!("{needs:?}")).or_default() += 1;
+    }
+    println!("{taken} passes taken; {} with a shared target, not shared: {target:?}", taken - target.values().sum::<usize>());
+    println!("-- what else must be copied (passes, of them at a known size):");
+    let mut v: Vec<_> = pieces.iter().collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1[1]));
+    for (k, n) in v { println!("{:6} {:6} {k:?}", n[0], n[1]) }
+    println!("-- shapes at a known size:");
+    let mut v: Vec<_> = shapes.iter().filter(|x| x.0.1).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1.values().sum::<usize>()));
+    for (k, n) in v { println!("{:6} {} {n:?}", n.values().sum::<usize>(), k.0) }
+    // The passes at a known size, each source kept till its texels change or the least recently used has to go.
+    for most in [16u64, 32, 64, 128, 1 << 20] {
+        let mut kept: HashMap<Key, (u64, u64, u64)> = HashMap::new();
+        let (mut held, mut top, mut again, mut frames): (u64, u64, BTreeMap<&str, (usize, u64)>, BTreeMap<u64, u64>) = Default::default();
+        for (now, &(frame, key, content, bytes, how)) in copies.iter().enumerate() {
+            let now = now as u64;
+            if let Some(k) = kept.get_mut(&key) && k.0 == content { k.2 = now; continue }
+            let why = if let Some(k) = kept.remove(&key) { held -= k.1; how } else { "first, or let go" };
+            let room = bytes.next_multiple_of(0x1000);
+            while held + room > most << 20 && let Some((&old, _)) = kept.iter().min_by_key(|x| x.1.2) { held -= kept.remove(&old).unwrap().1 }
+            kept.insert(key, (content, room, now));
+            held += room;
+            top = top.max(held);
+            let a = again.entry(why).or_default();
+            *a = (a.0 + 1, a.1 + bytes);
+            *frames.entry(frame).or_default() += bytes;
+        }
+        let mut f: Vec<_> = frames.into_values().collect();
+        f.sort_unstable();
+        println!("-- at most {most} MiB: {} binds, {} copies {again:?}, {} KiB held at most; frames that copy {}, KiB in one: median {}, 90th {}, most {}", copies.len(), again.values().map(|x| x.0).sum::<usize>(), top >> 10,
+            f.len(), f[f.len() / 2] >> 10, f[f.len() * 9 / 10] >> 10, f[f.len() - 1] >> 10);
+    }
+}
+
 /// How often a pass is one of the last [`KEPT`] different ones again, in iOS's order: what keeping a built job would be worth (`--repeat`). Of the passes `plan` takes.
 /// - **same**: everything `uipass::build` reads but the buffers' and textures' bytes (the recording has none), and metal2vulkan's words of the textures.
 /// - **same layout**: the same blocks at the same places (pipelines, draws, what is bound, sizes in pages, where scissor and viewport change); numbers differ.
@@ -662,18 +805,29 @@ fn frames(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
     let deps = |f: &[Job]| -> Vec<Vec<usize>> {
         (0..f.len()).map(|i| (0..i).filter(|&j| f[i].reads.contains(&f[j].writes) || f[j].writes == f[i].writes || f[j].reads.contains(&f[i].writes)).collect()).collect()
     };
-    // The frame's end: `fences`: the GPU waits for a dependency, and the CPU for a free slot alone; else the CPU waits before the kick.
-    let time = |f: &[Job], slots: usize, fences: bool, texels: bool| -> f64 {
-        let d = deps(f);
+    // The frame's end: `fences`: the GPU waits for a dependency, and the CPU for a free slot alone; else the CPU waits before the kick. `row`: every pass waits for the one
+    // before it. `cores`: threads that make jobs; the kicks stay in order, on one. The numbers (us) are the phone's with iOS on: making and the kick call from fen2's rows,
+    // three at once, the GPU waiting (12 rounds of passes that read little, 8 of others): the medians, with `slow` the upper quarter. The latency of a job alone: sess14's, `slow`:
+    // sess15's one at a time. How long the GPU is busy behind another job: a full-screen pass from fence2 (iOS off: 456 to 749); with smaller ones a guess near Vulkan's, 0.42 to
+    // 0.47 ms a pass over frames of 8 or 9 (gpu-host's own count, fps-safe, fps-half, all5).
+    let time = |f: &[Job], slots: usize, fences: bool, texels: bool, cores: usize, row: bool, slow: bool| -> f64 {
+        let d = if row { (0..f.len()).map(|i| i.checked_sub(1).into_iter().collect()).collect() } else { deps(f) };
         let (mut cpu, mut gpu) = (0.0f64, 0.0f64);
+        let mut makers = vec![0.0f64; cores];
         let mut end = vec![0.0f64; f.len()];
         for (i, j) in f.iter().enumerate() {
-            let (make, kick) = (if j.full { 700.0 } else { 550.0 } + if texels && j.big { 1300.0 } else { 0.0 }, 120.0);
-            let (busy, latency) = if j.full { (700.0, 1100.0) } else { (350.0, 750.0) };
-            if i >= slots { let mut e: Vec<f64> = end[..i].to_vec(); e.sort_by(f64::total_cmp); cpu = cpu.max(e[i - slots]) }
-            cpu += make;
+            let copies = texels && j.big;
+            let (make, kick) = match (copies, slow) { (false, false) => (445.0, 250.0), (false, true) => (580.0, 345.0), (true, false) => (1860.0, 385.0), (true, true) => (2155.0, 515.0) };
+            let (busy, latency) = if j.full { (590.0, if slow { 1400.0 } else { 1100.0 }) } else { (390.0, if slow { 1200.0 } else { 850.0 }) };
+            let m = (0..cores).min_by(|&a, &b| makers[a].total_cmp(&makers[b])).unwrap_or(0);
+            let mut from = makers[m];
+            if i >= slots { let mut e: Vec<f64> = end[..i].to_vec(); e.sort_by(f64::total_cmp); from = from.max(e[i - slots]) }
+            makers[m] = from + make;
+            cpu = cpu.max(makers[m]);
             if !fences { cpu = d[i].iter().map(|&k| end[k]).fold(cpu, f64::max) }
             cpu += kick;
+            // One thread does it all.
+            if cores == 1 { makers[m] = cpu }
             let ready = d[i].iter().map(|&k| end[k]).fold(cpu, f64::max);
             // Behind others the GPU goes on at once; alone, or after a wait for a dependency, it takes the latency.
             let start = ready.max(gpu);
@@ -682,18 +836,24 @@ fn frames(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
         }
         end.iter().copied().fold(0.0, f64::max)
     };
+    // The model held to what was measured: rows of 16 passes that read little, 3 slots.
+    let same: Vec<Job> = (0..16).map(|_| Job { reads: vec![], writes: 0, full: true, big: false, taken: true }).collect();
+    let pace = |fences, slow| 16e6 / time(&same, 3, fences, false, 1, true, slow);
+    println!("FRAMES check: a row of 16 full-screen passes: GPU waits {:.0} to {:.0} a second (fen2, six shapes of all sizes: 484 to 2659, median 974), CPU waits {:.0} to {:.0} (237 to 1600, 527)", pace(true, true), pace(true, false), pace(false, true), pace(false, false));
     println!("FRAMES {} with a pass; passes a frame -> frames, deps: passes that wait for another, chain: longest, then the model's ms a frame", all.len());
     for (lo, hi) in [(1, 5), (6, 9), (10, 12), (13, 20), (21, 27), (28, 33), (34, 60), (61, 1000)] {
         let v: Vec<&Vec<Job>> = all.values().filter(|f| (lo..=hi).contains(&f.len())).collect();
         if v.is_empty() { continue }
         let mut col = |f: &dyn Fn(&[Job]) -> f64| median(&mut v.iter().map(|x| f(x)).collect());
         let chain = |f: &[Job]| { let d = deps(f); let mut c = vec![1usize; f.len()]; for i in 0..f.len() { c[i] = 1 + d[i].iter().map(|&k| c[k]).max().unwrap_or(0) } c.into_iter().max().unwrap_or(0) as f64 };
-        println!("FRAMES {lo:3}-{hi:<4} {:5} frames; taken {:.0}%, full-screen {}, over 4 MB {}; deps {}, chain {}; one at a time {:.1}; 3 slots {:.1}; 3 slots, GPU waits {:.1}; without texel copies: one {:.1}, 3 {:.1}, 3 GPU waits {:.1}, 6 GPU waits {:.1}",
+        println!("FRAMES {lo:3}-{hi:<4} {:5} frames; taken {:.0}%, full-screen {}, over 4 MB {}; deps {}, chain {}",
             v.len(), 100.0 * v.iter().flat_map(|f| f.iter()).filter(|j| j.taken).count() as f64 / v.iter().map(|f| f.len()).sum::<usize>() as f64,
             col(&|f| f.iter().filter(|j| j.full).count() as f64), col(&|f| f.iter().filter(|j| j.big).count() as f64),
-            col(&|f| deps(f).iter().filter(|d| !d.is_empty()).count() as f64), col(&chain),
-            col(&|f| time(f, 1, false, true)) / 1e3, col(&|f| time(f, 3, false, true)) / 1e3, col(&|f| time(f, 3, true, true)) / 1e3,
-            col(&|f| time(f, 1, false, false)) / 1e3, col(&|f| time(f, 3, false, false)) / 1e3, col(&|f| time(f, 3, true, false)) / 1e3, col(&|f| time(f, 6, true, false)) / 1e3);
+            col(&|f| deps(f).iter().filter(|d| !d.is_empty()).count() as f64), col(&chain));
+        for (name, slots, fences, texels, cores, row) in [("one at a time", 1, false, true, 1, true), ("3 slots, CPU waits", 3, false, true, 1, false), ("3 slots, GPU waits", 3, true, true, 1, false), ("one chain, CPU waits", 3, false, true, 1, true),
+            ("one chain, GPU waits", 3, true, true, 1, true), ("one chain, CPU waits, no texel copies", 3, false, false, 1, true), ("one chain, GPU waits, no texel copies", 3, true, false, 1, true), ("the same, 6 slots, 2 cores", 6, true, false, 2, true)] {
+            println!("FRAMES     {name}: {:.1} to {:.1} ms", col(&|f| time(f, slots, fences, texels, cores, row, false)) / 1e3, col(&|f| time(f, slots, fences, texels, cores, row, true)) / 1e3);
+        }
     }
 }
 
@@ -725,6 +885,9 @@ fn main() {
     }
     if a.iter().any(|x| x == "--shared") {
         return shared(&w, &all, &used, sampled);
+    }
+    if a.iter().any(|x| x == "--sources") {
+        return copied(&w, &used, sampled);
     }
     struct Row { sort: usize, draws: u64, first: Option<String>, all: BTreeSet<String>, detail: Vec<(String, String)> }
     let rows: Vec<Row> = used.iter().map(|p| {
@@ -792,6 +955,16 @@ fn main() {
         }
         println!("== taken so far, but with more changes of the scissor than one that drew: passes, draws, most changes");
         for (k, e) in &size { println!("SIZE {k}: {e:?}") }
+        // Of each full-screen shape: passes, those with more than 17 changes (what the table held before 2026-12-23: the GPU dropped the others), the most.
+        let mut full: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+        for p in &used {
+            let Ok(q) = plan(&p.rec, sampled) else { continue };
+            if (q.width, q.height) != (780, 1740) { continue }
+            let n = uipass::scissors(&q.draws);
+            let e = full.entry(q.shape.clone()).or_default();
+            *e = (e.0 + 1, e.1 + (n > 17) as u64, e.2.max(n));
+        }
+        for (k, e) in &full { println!("SCISSORS {e:?} {k}") }
         let mut steps: BTreeMap<(u64, u64), [u64; 5]> = BTreeMap::new();
         for (p, row) in used.iter().zip(&rows) {
             let Ok(plan) = plan(&p.rec, sampled) else { continue };
