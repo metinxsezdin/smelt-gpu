@@ -2125,6 +2125,7 @@ pub(crate) mod tests {
                 (true, true) => vec![beside, dry, if most > 0 { into } else { dry }],
             };
             let last = jobs.len() as u32 + 2;
+            let mut brought = 0;
             for (n, job) in (2..).zip(jobs.into_iter().chain([""])) {
                 if writes && !aside && n > 2 {
                     assert_eq!(ui.turned(9000, &c.rec, aside), None, "proved in place, and Vulkan's picture is there");
@@ -2150,7 +2151,15 @@ pub(crate) mod tests {
                 while ui.state().turn != Turn::Idle { assert!(Instant::now() < until); std::thread::sleep(Duration::from_millis(5)); }
                 assert!(events.0.load(Ordering::SeqCst), "Vulkan goes on");
                 // The last cannot be read: no submit, but the shape used one of its `each`.
-                assert_eq!(seen.lock().unwrap().order.join(" "), job, "submit {n}, {:?}", ui.state().counts);
+                let did = seen.lock().unwrap().order.join(" ");
+                if uisession::on() {
+                    // A slot keeps the source it was brought: once for ours, once for iOS's image. All else is the same.
+                    brought += did.matches("import 40").count();
+                    assert_eq!(did.replace("import 40 ", ""), job.replace("import 40 ", ""), "submit {n}, {:?}", ui.state().counts);
+                    assert!(brought <= 2, "submit {n}: {did}");
+                } else {
+                    assert_eq!(did, job, "submit {n}, {:?}", ui.state().counts);
+                }
                 let s = ui.state();
                 assert_eq!((s.counts.submitted, s.counts.different, s.over.is_none()), (n.min(last - 1), if writes { 1 } else { n.min(last - 1) - 1 }, true), "{:?}", s.counts);
                 assert_eq!(s.shapes.values().sum::<u32>(), n);
