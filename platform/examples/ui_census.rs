@@ -962,7 +962,7 @@ fn main() {
             if (q.width, q.height) != (780, 1740) { continue }
             let n = uipass::scissors(&q.draws);
             let e = full.entry(q.shape.clone()).or_default();
-            *e = (e.0 + 1, e.1 + (n > uipass::SCISSORS_DRAWN) as u64, e.2.max(n));
+            *e = (e.0 + 1, e.1 + (n > 17) as u64, e.2.max(n));
         }
         for (k, e) in &full { println!("SCISSORS {e:?} {k}") }
         let mut steps: BTreeMap<(u64, u64), [u64; 5]> = BTreeMap::new();
