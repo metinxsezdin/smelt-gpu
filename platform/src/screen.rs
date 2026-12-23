@@ -279,8 +279,9 @@ pub fn presented(surface: u64) {
     }
 }
 
-/// A frame's buffer as the reader gives it.
+/// A frame's buffer to draw into: the reader's, or one of `ring`'s in its place.
 pub struct Buffer {
+    /// The reader's buffer the frame came in, by which the frames' order is watched ([`same_buffer`]), whichever is drawn into.
     pub id: u64,
     pub fd: i32,
     pub width: u32,
