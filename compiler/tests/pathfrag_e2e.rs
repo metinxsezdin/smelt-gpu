@@ -1,0 +1,96 @@
+//! iOS's path fragment functions from the recorded library. The library stays on this Mac; without it these tests say SKIP.
+use smelt_shaderc::isel::ColourState;
+use smelt_shaderc::pathfrag::{self, PathProgram, Shape, SUM};
+use smelt_shaderc::{ir::Func, lower, passes};
+
+fn local(p: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("idroid-build/pvr-scratchpad-2026-12-17").join(p)
+}
+
+fn function(name: &str) -> Option<Result<Func, String>> {
+    let b = std::fs::read(local("hybrid/own/air/255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad")).ok()?;
+    Some(lower::specialize_with(&b, name, &[]).and_then(|e| passes::optimise(&lower::lower(&e)?)).map_err(|e| e.to_string()))
+}
+
+#[test]
+fn list() {
+    if std::env::var("PATHFRAG_LIST").is_err() { return }
+    for n in ["path_clear_frag_lph", "attachment_clear_frag_lph", "path_rect_frag_lph", "path_cubic_frag_lph", "path_blit_frag_lph"] {
+        match function(n) {
+            None => println!("SKIP {n}"),
+            Some(Err(e)) => println!("{n}: {e}"),
+            Some(Ok(f)) => { println!("{n}"); for (i, x) in f.insts.iter().enumerate() { println!("  {i}: {:?} {:?}", x.ty.s, x.op) } }
+        }
+    }
+}
+
+/// The function in iOS's pipeline: colour `at` with this mask and blending alone is written.
+fn made(name: &str, at: usize, mask: u8, sum: bool, word: u8) -> Option<Result<PathProgram, String>> {
+    let f = function(name)?.unwrap();
+    let mut t = ["BGRA8Unorm", "RGBA16Float", "R32Float"].map(|format| ColourState { format, blend: None, write_mask: 0, tile_word: word });
+    (t[at].write_mask, t[at].blend) = (mask, sum.then_some(SUM));
+    let t: Vec<_> = (0..).zip(t).collect();
+    Some(pathfrag::select(&f, &t).map_err(|e| e.to_string()))
+}
+
+/// The vendor's live programs (`programs.tsv`: name, words), read from uicache2 and equal to those in set2's and set4's dumps.
+fn live(name: &str) -> Option<Vec<u32>> {
+    let t = std::fs::read_to_string(local("hybrid/vert/livefrag/programs.tsv")).ok()?;
+    let l = t.lines().find(|l| l.split('\t').next() == Some(name)).unwrap_or_else(|| panic!("{name} is not among the live programs"));
+    Some(l.split('\t').nth(1).unwrap().split(' ').map(|w| u32::from_str_radix(w, 16).unwrap()).collect())
+}
+
+/// Iterator words without the offsets, which the pass's vertex layout gives.
+fn iterators(p: &PathProgram) -> Vec<[u32; 2]> {
+    p.pixel.state.issues.iter().map(|i| i.words().unwrap()).collect()
+}
+
+/// Both clears and path_rect: the live words, the live number of temporaries, the live iterators.
+#[test]
+fn the_vendors_words() {
+    let all = [("path_clear", 2, 8, false, 3, Shape::Clear, 2), ("attachment_clear", 1, 15, false, 0, Shape::Clear, 2), ("path_rect", 2, 8, true, 3, Shape::Rect, 4)];
+    for (n, at, mask, sum, word, shape, temps) in all {
+        let (Some(p), Some(want)) = (made(&format!("{n}_frag_lph"), at, mask, sum, word), live(n)) else { println!("SKIP {n}: iOS's library or the live programs are not here"); continue };
+        let p = p.unwrap();
+        assert_eq!(p.pixel.words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>(), want.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>(), "{n}");
+        assert_eq!((p.shape, p.pixel.doutu_hi, p.unrounded), (shape, temps, n == "path_rect"), "{n}");
+        assert_eq!(iterators(&p), if n == "path_rect" { vec![[0x0300_0000, 0], [0x0309_0000, 0x8040_0000]] } else { vec![] }, "{n}");
+        println!("{n}: {} words, the vendor's", want.len());
+    }
+}
+
+/// path_cubic: a program of its own. What it computes is held against the live one by `run.py` on this Mac; here its state, and that it is no copy.
+#[test]
+fn cubic_is_ours() {
+    let (Some(p), Some(theirs)) = (made("path_cubic_frag_lph", 2, 8, true, 3), live("path_cubic")) else { return println!("SKIP: iOS's library or the live programs are not here") };
+    let p = p.unwrap();
+    assert_eq!((p.shape, p.unrounded), (Shape::Cubic, false));
+    assert_ne!(p.pixel.words, theirs);
+    // As many groups; the same start, position, tile and write words.
+    let groups = |w: &[u32]| w.iter().filter(|x| **x >> 31 == 1).count();
+    assert_eq!(groups(&p.pixel.words), groups(&theirs));
+    assert_eq!(p.pixel.words[..3], theirs[..3]);
+    assert!(p.pixel.doutu_hi <= 10, "{} temporaries, the vendor's 10", p.pixel.doutu_hi);
+    let w = iterators(&p);
+    assert_eq!(w[..4], [[0x0300_0000, 0], [0x0305_0000, 0x0040_0000], [0x0301_0000, 0x00c0_0000], [0x0301_0000, 0x0100_0000]]);
+    println!("path_cubic: {} words, the vendor's {}; {} temporaries", p.pixel.words.len(), theirs.len(), p.pixel.doutu_hi);
+    if let Ok(o) = std::env::var("PATHFRAG_OUT") { std::fs::write(o, p.pixel.words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")).unwrap() }
+}
+
+/// What is not one of these is refused, by name.
+#[test]
+fn refusals() {
+    let Some(b) = made("path_blit_frag_lph", 0, 15, true, 0) else { return println!("SKIP: iOS's library is not here") };
+    for (what, r) in [
+        ("path_blit", b),
+        ("path_rect without the sum", made("path_rect_frag_lph", 2, 8, false, 3).unwrap()),
+        ("path_rect into another colour", made("path_rect_frag_lph", 1, 15, true, 0).unwrap()),
+        ("path_rect at another tile word", made("path_rect_frag_lph", 2, 8, true, 2).unwrap()),
+        ("path_clear into nothing", made("path_clear_frag_lph", 2, 0, false, 3).unwrap()),
+        ("path_clear at another tile word", made("path_clear_frag_lph", 2, 8, false, 1).unwrap()),
+    ] {
+        let e = r.expect_err(what);
+        assert!(e.contains("path-fragment: "), "{what}: {e}");
+        println!("{what}: {e}");
+    }
+}
