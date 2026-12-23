@@ -247,6 +247,11 @@ Today iDroid's submit thread waits on the CPU for Smelt's word, and Smelt for it
 - *Was it dropped whole?* The kernel's times of the two fences: a dropped job's 3D fence came 42 us after its TA fence (all3), a drawn one's takes hundreds. No memory is read. To be counted over many jobs before it decides anything.
 - *Is a part missing?* A few places inside each draw's rectangle instead of a fixed grid, and a note in the log when a large draw changed none of them. It can only be a hint. How often it is wrong can be counted offline on the equal dumps that have the earlier picture.
 
+**step4c [phone], the widgets page, `SMELT_UI_INTO=500`:** 500 of 500 drawn by us, none unchanged; Vulkan waited 5.3 ms at the median, 10.1 at 95 %, 16.3 at most.
+
+**Passes that state a smaller render size** ("a part of the target": 2,540 in step4c). One that loads could have a turn: we load and store the whole target, and every draw's scissor is cut to the stated size, so the rest stays. One that clears could not, as Vulkan clears the part alone. For both iDroid must record the stated size, which
+`PassRecord` does not have: `plan` takes the target's own. So a pass drawn by copies today may draw outside the part; none came out different so far.
+
 **Targets in heaps.** About a quarter of all passes draw into a plain BGRA8 texture that is not shared (3,108 of 12,183 in step 1). In the recording every such one-level target lies in a heap (989 of 6,418). iDroid could give a heap texture shared memory of its own, at the cost of memory. It helps only with words for
 their sizes: most are not among the five of `TARGET_SIZES`.
 

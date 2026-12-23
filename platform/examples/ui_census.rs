@@ -931,6 +931,16 @@ fn main() {
         }
         println!("== taken so far, but with more changes of the scissor than one that drew: passes, draws, most changes");
         for (k, e) in &size { println!("SIZE {k}: {e:?}") }
+        // Of each full-screen shape: passes, those with more than 17 changes, the most.
+        let mut full: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
+        for p in &used {
+            let Ok(q) = plan(&p.rec, sampled) else { continue };
+            if (q.width, q.height) != (780, 1740) { continue }
+            let n = uipass::scissors(&q.draws);
+            let e = full.entry(q.shape.clone()).or_default();
+            *e = (e.0 + 1, e.1 + (n > uipass::SCISSORS_DRAWN) as u64, e.2.max(n));
+        }
+        for (k, e) in &full { println!("SCISSORS {e:?} {k}") }
         let mut steps: BTreeMap<(u64, u64), [u64; 5]> = BTreeMap::new();
         for (p, row) in used.iter().zip(&rows) {
             let Ok(plan) = plan(&p.rec, sampled) else { continue };

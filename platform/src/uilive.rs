@@ -1395,7 +1395,7 @@ impl Worker {
             *s.shapes.entry(p.shape.clone()).or_default() += 1;
             s.counts.submitted += 1;
             n = s.counts.submitted;
-            say!("submit {n}: turn: pass {} {}x{} {}: {what}", t.seq, p.width, p.height, p.shape);
+            say!("submit {n}: turn: pass {} {}x{} {}: {what}; {} draws, {} scissor changes", t.seq, p.width, p.height, p.shape, p.draws.len(), uipass::scissors(&p.draws));
             Ok(())
         };
         // A vertex program of ours draws beside Vulkan's picture only, never into iOS's own image.
