@@ -1735,6 +1735,12 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     if cx.is_half(inst.ty) {
                         cx.half_vals.insert(Value::Inst(id));
                     }
+                    // Halves that are only moved are exact; what computes one, or rounds to one, is not the f32 our groups give.
+                    let rounds = matches!(inst.kind, InstKind::BinOp { .. } | InstKind::Cast { op: ACast::FPTrunc | ACast::SIToFP | ACast::UIToFP, .. } | InstKind::Call(_));
+                    let lv = match lv {
+                        LV::Val(v) if rounds && cx.f.stage == Stage::Vertex && cx.is_half(inst.ty) && const_lanes(&cx.f, v).is_none() => { let t = cx.f.insts[v as usize].ty; LV::Val(cx.f.push(t, Op::Soft(Soft::RoundHalf, vec![v]))) }
+                        lv => lv,
+                    };
                     cx.vals.insert(Value::Inst(id), lv);
                 }
                 Ok(None) => {}

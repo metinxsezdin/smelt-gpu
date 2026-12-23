@@ -533,6 +533,8 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         textures.push(va);
     }
 
+    let masks = crate::uivert::page(&ui.pipes).map(|b| mem.put(&b)).transpose()?;
+
     // Sampler elements: the pass's own from 1 on; a shader's own where the compile has it.
     let mut elements: [BTreeMap<u32, [u32; 4]>; 3] = Default::default();
     let entry = |p: &Pipe, array: usize, element: u32| -> Result<[u32; 4], String> {
@@ -627,6 +629,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             }
             Ok(vfetch::Buffer { stride, va: v.address, size: size as u32 })
         }).collect::<Result<Vec<_>, String>>()?;
+        let fetched = crate::uivert::buffers(p, d, ui, &buffers, masks, last).map_err(no)?.unwrap_or(fetched);
         let index = d.index.map(|(b, bits)| buffer(b).map(|v| Index { va: v.address, bits })).transpose()?;
         let mut push = block.words;
         push.resize(pushbind::WINDOW as usize / 4, 0);
@@ -1091,8 +1094,15 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
             last = (0..d.count as u64).map(of).filter(|&x| !(d.topology == Topology::Strip && x == (1u64 << i.bits) - 1)).max().unwrap_or(0);
             last = u64::try_from(last as i64 + d.base_vertex as i64).map_err(|_| no(at("a negative vertex")))?;
         }
-        if let Some(b) = d.buffers.iter().find(|b| (last + 1) * b.stride as u64 > b.size as u64) {
-            return Err(no(at(&format!("vertex {last} of {} bytes past {:#x} bytes", b.stride, b.size))));
+        // A record per vertex, or per instance; the last one as far as it is read.
+        let f = &back.pass.pipes[d.pipe].fetch;
+        for (i, b) in d.buffers.iter().enumerate() {
+            let by_instance = f.fetches.iter().any(|x| x.binding == i && x.instance);
+            let reads = f.fetches.iter().filter(|x| x.binding == i).map(|x| x.offset + 4 * x.words).max().unwrap_or(b.stride) as u64;
+            let (n, to) = if by_instance { (d.instances as u64 - 1, reads) } else { (last, b.stride as u64) };
+            if n * b.stride as u64 + to > b.size as u64 {
+                return Err(no(at(&format!("{} {n} of {} bytes past {:#x} bytes", if by_instance { "instance" } else { "vertex" }, b.stride, b.size))));
+            }
         }
         let push = d.push.as_ref().ok_or_else(|| no(at("no push block")))?;
         let p = &ui.pipes[u.pipe].push;
