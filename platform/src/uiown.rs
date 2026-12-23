@@ -739,6 +739,7 @@ pub(crate) mod tests {
     }
     /// Every pipeline of the kept cache ($PVRSP/uicache, vendor code: never in git) again: the list names what our compiler makes today beside the vendor's
     /// program, and nothing else. `SMELT_SEEN_OUT=file`: what `judge.py` reads to make the list.
+    #[cfg(feature = "ui")] // `uicache` is
     #[test]
     fn the_list_of_seen_programs_is_of_the_cache_and_of_our_compiler() {
         let (Some(mut own), Ok(d)) = (library("5"), std::env::var("PVRSP")) else { return println!("SKIP: no PVRSP") };
