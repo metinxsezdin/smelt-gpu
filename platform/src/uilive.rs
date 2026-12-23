@@ -2395,7 +2395,8 @@ pub(crate) mod tests {
                 }
                 let want = if n == 2 { After } else { kind };
                 seen.lock().unwrap().order.clear();
-                let (turns, events) = (offload::Turns::new(Duration::from_secs(1), true), Arc::new(Events::default()));
+                // A minute: on a busy Mac one second was over before the job was laid out. What happens then has tests of its own (`turn`, `uishared`).
+                let (turns, events) = (offload::Turns::new(Duration::from_secs(60), true), Arc::new(Events::default()));
                 let mut rec = c.rec.clone();
                 (rec.after, rec.before) = (None, None);
                 rec.textures.values_mut().for_each(|t| t.late = None);
