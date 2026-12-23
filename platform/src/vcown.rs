@@ -638,11 +638,16 @@ fn find_draw(v: &Snapshot, textures: bool) -> Result<VendorFound, String> {
     // The rest reads the stream at STREAM, where `place` also puts it.
     let words = rd(v, stream, 34)?;
     let mut v = v.clone();
-    let Some((i, at)) = v.find(STREAM, 34) else {
-        missed(STREAM, 34);
-        return Err("vendor: no buffer at 0xeb00002000".into());
-    };
-    v.bufs[i].words[at..at + 34].copy_from_slice(&words);
+    match v.find(STREAM, 34) {
+        Some((i, at)) => v.bufs[i].words[at..at + 34].copy_from_slice(&words),
+        // The process's first stream was there. The driver gives its buffer back at some point, and from then on no grab has it (set6, 2026-12-24: 17 grabs in a
+        // row, 16,045 passes refused). The programs' pointers are read from this draw's stream alone, so a page of our own will do.
+        None if !textures => v.bufs.push(Buf { va: STREAM, flags: ZERO_FLAGS, words: words.iter().copied().chain(std::iter::repeat(0)).take(0x400).collect() }),
+        None => {
+            missed(STREAM, 34);
+            return Err("vendor: no buffer at 0xeb00002000".into());
+        }
+    }
     let mut f = find_at_stream(&v)?;
     // `find_at_stream`'s texture address comes from a scan for the vcomp layout: not used here.
     f.tex_state_va = None;
