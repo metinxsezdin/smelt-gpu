@@ -68,10 +68,17 @@ pub(crate) mod draw {
 
         pub enum JobError {
             Kmd(Error),
+            /// Not sent ([`Extra::ask`]).
+            Late(String),
             /// Not signalled in `wait_ms` (`timed_out`), or later than the hang limit. The device is poisoned.
             /// `timing`: what was measured (0 = not reached). `picture_read`: both fences signalled (too late), so the
             /// target was invalidated and handed to `read` before the device was poisoned.
             Hang { what: &'static str, after_us: u64, timed_out: bool, timing: Timing, picture_read: bool },
+        }
+
+        /// Says what a fence's error was: [`JobError::Hang`] and `ExecError::Hang` have no room for it.
+        pub(crate) fn told(e: &Error) {
+            eprintln!("smelt-hybrid: fence: {e}");
         }
 
         impl From<Error> for JobError {
@@ -95,6 +102,8 @@ pub(crate) mod draw {
             pub target_dmabuf: Option<i32>,
             /// Pictures another driver made (11.0): va, descriptor, the whole memory's bytes.
             pub dmabufs: &'a [(u64, i32, u64)],
+            /// Asked last of all, right before the kick: an error, and the job is not sent.
+            pub ask: Option<&'a crate::uisession::Ask<'a>>,
         }
 
         /// GPU read and write, as the vendor maps its window images (6.16 flags 0x3, smelt-surface lines).
@@ -242,6 +251,10 @@ pub(crate) mod draw {
                     None => smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).bytes(),
                 };
                 let d3 = bytes(&snap.parts["3D"]);
+                if let Some(ask) = extra.ask {
+                    ask().map_err(JobError::Late)?;
+                }
+                crate::uisession::lap("ask");
                 let t0 = Instant::now();
                 let t0_ns = smelt_kmd::transport::monotonic_ns();
                 let (fta, f3d) = rctx.kick(&RenderKick {
@@ -253,10 +266,13 @@ pub(crate) mod draw {
                 crate::uisession::lap("kick");
                 let hang = |what, after_us, timed_out, timing, picture_read| JobError::Hang { what, after_us, timed_out, timing, picture_read };
                 let t = Timing { kick_us, ..Timing::default() };
-                fta.wait(wait_ms).map_err(|_| hang("TA", us(Instant::now()), true, t, false))?;
+                fta.wait(wait_ms).map_err(|e| { told(&e); hang("TA", us(Instant::now()), true, t, false) })?;
                 let ta_us = us(Instant::now());
                 let t = Timing { ta_us, ..t };
-                f3d.wait(wait_ms).map_err(|_| hang("3D", us(Instant::now()), true, t, false))?;
+                f3d.wait(wait_ms).map_err(|e| { told(&e); hang("3D", us(Instant::now()), true, t, false) })?;
+                if let Some(s) = f3d.status() {
+                    crate::uisession::say("fence", s as u64);
+                }
                 let d3_us = us(Instant::now());
                 let mut t = Timing { d3_us, ..t };
                 // As a session: the limits are the GPU's, by the kernel's own times of the fences where it gives them (shadow113 was
@@ -1138,11 +1154,20 @@ pub enum ExecError {
     Import(String),
     /// A buffer of the job's has no place in the session (`draw::job::lost`): no call was made.
     Overlap(String),
+    /// Right before the kick the caller said no (`uisession::Ask`): the job was not sent, and the next one may be.
+    Late(String),
     /// A fence did not signal in time, or signalled after a limit. Nothing was freed. `timing` holds what was
     /// measured; `picture_read`: the fences did signal and the texture's CPU copy holds the picture.
     Hang { what: &'static str, after_us: u64, timed_out: bool, timing: Timing, picture_read: bool },
     /// An earlier submit hung: the executor runs nothing more.
     Hung,
+}
+
+impl ExecError {
+    /// Whether nothing was sent to the kernel, or nothing but memory that is gone again: the executor goes on, and the pictures are free.
+    pub fn unsent(&self) -> bool {
+        !matches!(self, ExecError::Kmd(_) | ExecError::Import(_) | ExecError::Hang { .. } | ExecError::Hung)
+    }
 }
 
 impl ExecError {
@@ -1163,6 +1188,7 @@ impl ExecError {
             ExecError::Kmd(_) => "Kmd",
             ExecError::Import(_) => "Import",
             ExecError::Overlap(_) => "Overlap",
+            ExecError::Late(_) => "Late",
             ExecError::Hang { .. } => "Hang",
             ExecError::Hung => "Hung",
             ExecError::PassLimit(_) => "PassLimit",
@@ -1190,6 +1216,7 @@ impl ExecError {
             ExecError::PassLimit(_) => 15,
             ExecError::Import(_) => 16,
             ExecError::Overlap(_) => 17,
+            ExecError::Late(_) => 18,
         };
         NsErrorText { domain: "SmeltPvrExecutor".into(), code, description: format!("{}: {self:?}", self.name()) }
     }
@@ -1468,13 +1495,14 @@ impl PvrExecutor {
     /// wrapped at its GPU address like the target. The picture stays in the executor's region (the caller's memfd).
     /// Gates as `run_prepared`; after a hang or a poisoned device the target and every texture region are kept.
     pub fn run_replay(&self, d: &Desc, snap: &Snapshot, r: &Replay, textures: &[(u64, std::sync::Arc<HostRegion>)]) -> Result<Timing, ExecError> {
-        self.run_replay_to(d, snap, r, textures, None)
+        self.run_replay_to(d, snap, r, textures, None, None)
     }
 
     /// As `run_replay`, into the dma-buf `screen` where there is one (the executor's region is then not used). Textures may be dma-bufs.
     /// With any dma-buf in the job, a buffer of it without a place is a refusal before the first call ([`ExecError::Overlap`]), and any
-    /// error of the driver, a refused import first of all, ends the executor as a hang does (shadow125).
-    pub fn run_replay_to(&self, d: &Desc, snap: &Snapshot, r: &Replay, textures: &[(u64, std::sync::Arc<HostRegion>)], screen: Option<i32>) -> Result<Timing, ExecError> {
+    /// error of the driver, a refused import first of all, ends the executor as a hang does (shadow125). `ask` is asked right before the kick:
+    /// after its error nothing is sent, and the executor goes on ([`ExecError::Late`]).
+    pub fn run_replay_to(&self, d: &Desc, snap: &Snapshot, r: &Replay, textures: &[(u64, std::sync::Arc<HostRegion>)], screen: Option<i32>, ask: Option<&crate::uisession::Ask>) -> Result<Timing, ExecError> {
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
@@ -1514,6 +1542,7 @@ impl PvrExecutor {
             imports: &imports,
             target_dmabuf: screen,
             dmabufs: &dmabufs,
+            ask,
         };
         // SAFETY: the regions' contract (HostRegion::new); on a hang or poison they are kept for good below.
         let res = unsafe { draw::job::render(&dev, d, snap, self.region.ptr, self.wait_ms, self.hang_us, self.total_us, &extra, &mut |_| {}) };
@@ -1529,6 +1558,7 @@ impl PvrExecutor {
                 st.hung = true;
                 Err(ExecError::Hang { what, after_us, timed_out, timing, picture_read })
             }
+            Err(draw::job::JobError::Late(why)) => dev.close().map_err(|e| ExecError::Kmd(e.to_string())).and(Err(ExecError::Late(why))),
             Err(draw::job::JobError::Kmd(e)) => {
                 if dev.is_poisoned() {
                     keep(&mut st);
@@ -1547,11 +1577,15 @@ impl PvrExecutor {
     }
 
     /// [`run_ui`](Self::run_ui) with other drivers' pictures: `beside`. Into one of them nothing is filled, and no picture is ours to read. Any
-    /// error but [`ExecError::Overlap`] and [`ExecError::Region`] ends the executor: the caller keeps the pictures for good then.
+    /// error with [`ExecError::unsent`] leaves the executor as it was; any other ends it, and the caller keeps the pictures for good then. With an
+    /// [`Ask`](crate::uisession::Ask), somebody waits for the job's end: [`ui_look`](Self::ui_look) is the caller's to call then.
     pub fn run_ui_beside(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, beside: crate::uisession::Beside) -> Result<Timing, ExecError> {
-        let into = beside.into.is_some();
+        let (into, waited_for) = (beside.into.is_some(), beside.ask.is_some());
         let t = self.ui_give(d, snap, fill, before, &[], beside)?;
         let r = self.ui_wait(t)?;
+        if !waited_for {
+            self.ui_look();
+        }
         if into {
             self.ui_release(t);
             return Ok(r);
@@ -1587,6 +1621,14 @@ impl PvrExecutor {
         let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after, beside });
         Self::ui_ended(st);
         r
+    }
+
+    /// Looks for what the GPU wrote into the memory of the UI jobs done since the last time (`uisession::Session::look`): the next one waits for it
+    /// otherwise.
+    pub fn ui_look(&self) {
+        if let Some(ui) = self.state.lock().ui.as_mut() {
+            ui.look();
+        }
     }
 
     /// The base's buffers that finished UI jobs come without from now on (`uisession::Maker`).
@@ -1675,6 +1717,7 @@ impl PvrExecutor {
         d.check().map_err(|e| ExecError::Target(e.to_string()))?;
         let kmd = |e: draw::job::JobError| match e {
             draw::job::JobError::Kmd(e) => ExecError::Kmd(e.to_string()),
+            draw::job::JobError::Late(why) => ExecError::Late(why),
             draw::job::JobError::Hang { what, after_us, timed_out, timing, picture_read } => ExecError::Hang { what, after_us, timed_out, timing, picture_read },
         };
         let tex: Vec<_> = textures.iter().map(|(va, h)| h.tex(*va)).collect();
@@ -1756,6 +1799,10 @@ impl PvrExecutor {
                 state.hung = true;
                 Err(ExecError::Hang { what, after_us, timed_out, timing, picture_read })
             }
+            Err(draw::job::JobError::Late(why)) => {
+                let _ = dev.close();
+                Err(ExecError::Late(why))
+            }
             Err(draw::job::JobError::Kmd(e)) => {
                 if dev.is_poisoned() {
                     // A failed call after the wraps: the kernel may still hold them; keep the target.
@@ -1791,6 +1838,7 @@ impl PvrExecutor {
         }
         r.map_err(|e| match e {
             draw::job::JobError::Kmd(e) => ExecError::Kmd(e.to_string()),
+            draw::job::JobError::Late(why) => ExecError::Late(why),
             draw::job::JobError::Hang { what, after_us, timed_out, timing, picture_read } => ExecError::Hang { what, after_us, timed_out, timing, picture_read },
         })
     }

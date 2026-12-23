@@ -33,6 +33,21 @@ fn va_allocator_and_cleanup_order() {
     assert!(res.len() == 3 && res[0] > res[1] && res[1] > res[2], "{res:x?}");
 }
 
+/// A fence that ended with an error is signalled for poll. The job did not end as it should, so it counts as one that never did.
+#[test]
+fn a_fence_that_ended_with_an_error_is_no_signal() {
+    for (status, good) in [(1, true), (0, true), (-5, false), (-125, false)] {
+        let dev = Device::connect(Box::new(Recorder::new(false).ended_with(status))).unwrap();
+        let mem = MemContext::new(&dev).unwrap();
+        mem.open_heap(1).unwrap();
+        let tl = Timeline::new(&dev, "t").unwrap();
+        let tctx = TransferContext::new(&mem, 1, 4, 0xffff_ffff, 0x10).unwrap();
+        let f = tctx.submit(&[0u8; 56], &tl, 1, 0, "TDM").unwrap();
+        assert_eq!(f.wait(10), if good { Ok(()) } else { Err(Error::Fence { what: "TDM", errno: status }) });
+        assert_eq!((dev.is_poisoned(), f.status()), (!good, Some(status)));
+    }
+}
+
 #[test]
 fn nothing_freed_after_unsignalled_fence() {
     let rec = Recorder::new(false).unsignalled();

@@ -184,6 +184,18 @@ its place; a slot keeps at most 48 of them and 96 MiB. A target of iOS's is mapp
 - **Levels** have no rows in shared memory. A copy that was kept since an earlier pass is placed once by the CPU (`uimips`) and written once into each slot that needs it, under its own number. The blur chains, which change with every pass, still go through the job.
 - The log says `texel-bytes` (through the job), `texel-bytes-kept` (written into the slot), `brought` (new imports) and `pictures` (held), and `turn: sources:` for iDroid's copies.
 
+### A signalled fence is no proof (review of 2026-12-23, A1 and A2)
+The GPU drops a render that reads what is not mapped, and its fence comes all the same (shadow105; all3, submit 147). In Vulkan's stead nobody else would draw the pass.
+- **Before the kick**, as the very last thing, Smelt asks once more whether the turn is still its own for long enough. If not, nothing is sent, Vulkan goes on at once, and the next job may go.
+- **After the fence** the CPU looks at iOS's image. A pass that clears: marks (every 8th pixel, last row and column), put right before the kick, must all be gone; one left ends Smelt's submits. A pass that loads: one of the same places must have changed; if not
+  (`shared-unchanged`), the GPU dropped the job, or the pass changes nothing there, and Vulkan draws it. A job of which only part was dropped is not seen in a loading pass. Only these 21,681 words of 780x1740 are read, not the picture: reading all of it takes
+  the CPU 8 to 19 ms (turn7).
+- `SMELT_UI_TURN=into` draws each shape **dry** first, and leaves Vulkan's pass out only once a dry job was equal and changed something.
+- A fence whose status is an error, or a poll event that is not "readable", counts as a hang. What was never kicked ends the turn `Untouched`, whatever went wrong.
+- Vulkan's pass covers the marks: rt sets a pass aside only if it renders the whole target, and narrows a render area only where every attachment loads. [src]
+- **A shape is proved** by an equal turn of the same shape, size, pipelines, clear colour, and texture formats and levels, in which Vulkan changed something. One DIFFERENT, by copies or in a turn, bars the shape for the process.
+- **Only 10 of the 3,734 passes at a size we have words for clear their target** [cap]. So a run with clearing passes alone would most likely show nothing: loading passes are the case that counts.
+
 - **Time of a make:** the log's "us a make" is a running mean. Taken apart, single makes took 0.4 to 3.8 ms, and ten in a row 8.4 ms (line 300-310): half a frame at 60 Hz, all of it at 120 Hz. It *can* cost a frame when something opens. shimg1
   opened no app, so whether it does was not seen. Hardware buffers kept for reuse by size and format would cure it.
 
@@ -207,6 +219,12 @@ its place; a slot keeps at most 48 of them and 96 MiB. A target of iOS's is mapp
    summary's `shared-copy`, `shared-target-size` and `turn-load` say how many did not. **Without a line `submit N: turn:` the run says nothing**, neither good nor bad.
 5. **Turns before the passes, without a job:** as 2 with `SMELT_SHARED_TURN=instead`. `pass N: Instead, ...`, the sums say `0 passes left out`. Vulkan draws every pass behind its turn, so a wrong picture here is iDroid's half alone.
    X may be 0: the CPU looks before the pass. Compare the frame rate with run 2: every pass into a shared target gets a segment of its own.
-6. **Into iOS's own image, over Vulkan's picture:** `SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`, only after 2 to 5 and with **the user's yes for that run**. CLEAR passes; a shape is drawn there only once it came out equal, at that size and not of one colour, in a turn of the same
-   process. A turn refused before our submit leaves Vulkan's picture; one that breaks off after it may leave a mixture until iOS draws again.
-7. **In Vulkan's stead:** `SMELT_SHARED_TURN=instead SMELT_UI_TURN=into`, with **a yes of its own**. `DRAWN into iOS's image, Instead`, and `N passes left out of Vulkan's work`. If it breaks off, Vulkan draws the pass.
+   Then the same with `SMELT_UI_TURN=marks`: the CPU writes marks into iOS's image and looks for them; `marks: Some(0) from an earlier turn, N put: true ..., there at once: Some(N) ..., after 3 ms: Some(N)`. Vulkan's pass, or the restore ahead of
+   it, covers them. Dots on the screen: the restore does not work.
+6. **The limit, before a pass:** as 5 with `SMELT_UI_TURN=never SMELT_UI_TURN_MAX=3`. As run 3; the pass must be on the screen.
+7. **Beside, in the session, with kept copies:** as 4 with `SMELT_UI_SESSION=1 SMELT_UI_TAILS=1 SMELT_UI_SLIM=1`. The line `turn: steps us:` ends with `fence=1`, `brought`, `pictures`, `texel-bytes` and `texel-bytes-kept`.
+8. **Dry, in Vulkan's stead:** as 7 with `SMELT_SHARED_TURN=instead SMELT_UI_TURN=dry`, **the first GPU write of ours into iOS's image: with the user's yes.** Our job goes into our memory and into iOS's image, the CPU compares them, and Vulkan draws the
+   pass whatever comes out. `turn: DRY: ... EQUAL`, `marks-left=0`, `over: Smelt(Untouched)`, `0 passes left out`.
+9. **In Vulkan's stead:** as 8 with `SMELT_UI_TURN=into`, with **a yes of its own**. `DRAWN into iOS's image, Instead`, for each `pass P over: Smelt(Drawn)`, and as many `passes left out of Vulkan's work`. First with a small `SMELT_UI_MAX`.
+
+Over Vulkan's picture (`SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`) needs no run of its own: it proves less than 8, and a job that breaks off leaves a mixture there that nothing repairs.

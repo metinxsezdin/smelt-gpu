@@ -75,7 +75,17 @@ pub fn begin() {
 
 /// What the steps on this thread said so far (`turn`'s line has steps of its own): it is not said again.
 pub fn said() -> String {
-    LAPS.with_borrow_mut(|l| l.iter_mut().flat_map(|l| std::mem::take(&mut l.said)).map(|(n, x)| format!(" {n}={x}")).collect())
+    LAPS.with_borrow_mut(|l| {
+        let Some(l) = l else { return String::new() };
+        let all = |v: Vec<(&'static str, u64)>| v.into_iter().map(|(n, x)| format!(" {n}={x}")).collect::<String>();
+        let steps = std::mem::take(&mut l.steps).into_iter().map(|(n, d)| (n, d.as_micros() as u64)).collect();
+        format!(" in the session us:{};{}", all(steps), all(std::mem::take(&mut l.said)))
+    })
+}
+
+/// The next step of this thread's job begins here: `turn` counts what was before it.
+pub fn from_here() {
+    LAPS.with_borrow_mut(|l| if let Some(l) = l { l.last = Instant::now() });
 }
 
 /// The step `name` ends here: it took the time since the one before it.
@@ -213,6 +223,9 @@ pub struct Job<'a> {
     pub beside: Beside<'a>,
 }
 
+/// Asked right before a kick whether the job may go. An error: it is not sent.
+pub type Ask<'a> = dyn Fn() -> Result<(), String> + 'a;
+
 /// What of a job is another driver's, handed over for as long as the job runs (`uishared`). Nothing, by default.
 #[derive(Clone, Copy, Default)]
 pub struct Beside<'a> {
@@ -224,6 +237,7 @@ pub struct Beside<'a> {
     pub texels: &'a [Texels],
     /// The target is this dma-buf, not the slot's own memory. The CPU touches neither.
     pub into: Option<i32>,
+    pub ask: Option<&'a Ask<'a>>,
 }
 
 /// Texels that never change, by a number that stands for them alone (`uishared::PLACED`).
@@ -283,6 +297,8 @@ struct Slot {
     jobs: u32,
     /// The ticket it was last given.
     used: u64,
+    /// Its last job's writes were not looked for yet.
+    unlooked: bool,
     state: State,
 }
 
@@ -442,6 +458,15 @@ impl Session {
             self.land(t)?;
         }
         lap("after");
+        if let Some(ask) = j.beside.ask {
+            let r = ask();
+            lap("ask");
+            if let Err(why) = r {
+                // The slot is as it was, but for what it holds now: the next job writes over it.
+                self.slots[i].into = None;
+                return Err(ExecError::Late(why));
+            }
+        }
         self.tickets += 1;
         let t = self.tickets;
         let s = &mut self.slots[i];
@@ -488,6 +513,14 @@ impl Session {
         Ok(v)
     }
 
+    /// Finds what the GPU wrote into the slots' memory in the jobs done since the last time.
+    pub fn look(&mut self) {
+        if self.over.is_none() {
+            self.slots.iter_mut().for_each(Slot::look_once);
+            lap("look");
+        }
+    }
+
     /// The slot of job `t`, which is done, may take another.
     pub fn release(&mut self, t: u64) {
         if let Some(s) = self.slots.iter_mut().find(|s| matches!(s.state, State::Done(m, _) if m == t)) {
@@ -514,7 +547,7 @@ impl Slot {
         let extra = (settings.tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
         let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, into: None, brought: vec![], tails,
-            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, state: State::Free };
+            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, unlooked: false, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let r = s.hold(rest).and_then(|()| s.hold(&snap.bufs)).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
             if rest.iter().chain(&snap.bufs).any(is_ts) {
@@ -598,6 +631,7 @@ impl Slot {
     /// The job's words into the slot's memory, every page the GPU writes, and no tail pointers.
     fn prepare(&mut self, snap: &Snapshot) -> Result<(), ExecError> {
         debug_assert!(matches!(self.state, State::Free));
+        self.look_once();
         self.hold(&snap.bufs)?;
         let (wrote, programs) = self.write(&snap.bufs)?;
         say("slot", self.number as u64);
@@ -730,9 +764,12 @@ impl Slot {
         let us = || f.began.elapsed().as_micros() as u64;
         let mut t = Timing { kick_us: f.kick_us, ..Timing::default() };
         let late = |what, t: Timing| ExecError::Hang { what, after_us: us(), timed_out: true, timing: t, picture_read: false };
-        f.ta.wait(limits.wait_ms).map_err(|_| late("TA", t))?;
+        f.ta.wait(limits.wait_ms).map_err(|e| { job::told(&e); late("TA", t) })?;
         t.ta_us = us();
-        f.d3.wait(limits.wait_ms).map_err(|_| late("3D", t))?;
+        f.d3.wait(limits.wait_ms).map_err(|e| { job::told(&e); late("3D", t) })?;
+        if let Some(s) = f.d3.status() {
+            say("fence", s as u64);
+        }
         t.d3_us = us();
         let mut end_ns = f.began_ns + 1000 * t.d3_us;
         if let (Some(a), Some(b)) = (f.ta.signalled_at(), f.d3.signalled_at()) {
@@ -751,9 +788,15 @@ impl Slot {
         // Another driver's target is its again: nothing of this address space may reach it any more.
         self.into = None;
         lap("invalidate");
-        self.look(self.settings.look || self.jobs <= LEARN || self.jobs.is_power_of_two());
-        lap("look");
+        self.unlooked = true;
         Ok(t)
+    }
+
+    /// After a job, once: what the GPU wrote ([`look`](Self::look)). Not in [`land`](Self::land): somebody may wait for the job's end.
+    fn look_once(&mut self) {
+        if std::mem::take(&mut self.unlooked) && !matches!(self.state, State::Flying(..)) {
+            self.look(self.settings.look || self.jobs <= LEARN || self.jobs.is_power_of_two());
+        }
     }
 
     /// Finds pages the GPU wrote: in all of the slot's memory, or in the next page alone.
@@ -1351,7 +1394,7 @@ mod tests {
                 let before = load.then_some((&rows[..], 4 * w as usize));
                 let (m, stride) = (c.maker(&kept), 4 * row as usize);
                 let whole = crate::uishared::prepare(&m, &ui, &pics, &rec).unwrap();
-                fresh.kick_beside(&whole.desc, &whole.snap, whole.ta.clone(), &whole.textures, &whole.texels, fd, before).map_err(|e| format!("{e:?}")).unwrap();
+                fresh.kick_beside(&whole.desc, &whole.snap, whole.ta.clone(), &whole.textures, &whole.texels, fd, before, None).map_err(|e| format!("{e:?}")).unwrap();
                 let crate::uishared::Laid { kicker: k, outside, textures, .. } = crate::uishared::lay(&m, &ui, &pics, &rec).unwrap();
                 let mut maker = maker::TestMaker::new(&c.base);
                 let slim = maker.make(&c.base, &k, m.pipes, &ui, m.reload, &outside).unwrap();
@@ -1438,6 +1481,32 @@ mod tests {
 
     fn at_(k: &Kick, va: u64, n: usize) -> Vec<u8> {
         at(&k.memory, va, n).unwrap()
+    }
+
+    /// A no right before the kick: nothing is sent, iOS's image is mapped no longer, and the next job goes into the same slot.
+    #[test]
+    fn a_no_before_the_kick_costs_nothing() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        let (d, snap) = &jobs[0];
+        let (w, open) = world();
+        dmabuf(&w, 50, d.layout.image_size as usize, 50);
+        let mut s = Session::with(Limits { wait_ms: 1, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 2, tails: true, look: true, append: false });
+        let late = || Err("late".to_string());
+        let good = || Ok(());
+        for into in [None, Some(50)] {
+            for (ask, kicks) in [(&late as &Ask, 0), (&good, 1), (&late, 1), (&good, 2)] {
+                let r = s.submit(&open, &Job { desc: d, snap, fill: into.is_none().then_some(0x5a), before: None, after: &[], beside: Beside { into, ask: Some(ask), ..Beside::default() } });
+                match r {
+                    Ok(t) => { s.wait(t).unwrap(); s.look(); s.release(t) }
+                    Err(e) => assert!(e == ExecError::Late("late".into()) && e.unsent()),
+                }
+                assert!(!s.ended() && s.slots.iter().all(|s| s.into.is_none() && matches!(s.state, State::Free)));
+                assert_eq!(w.lock().unwrap().kicks.len(), kicks + if into.is_some() { 2 } else { 0 });
+            }
+        }
+        assert_eq!(w.lock().unwrap().connections, 2);
+        drop(s);
+        w.lock().unwrap().clear();
     }
 
     /// Other drivers' pictures in a slot: they stay for the jobs after, another memory takes an address over, what no job names goes, and a target of theirs
@@ -1776,6 +1845,7 @@ mod tests {
                 // The third lacks the second's program.
                 assert_eq!(s.slots[0].number, slots[n], "job {n}, append {append}");
             }
+            s.look();
             assert!(s.slots[0].dirty.len() == 3 && s.slots[0].dirty.contains(&0x80_0036_3000));
             let n = s.slots[0].number;
             let t = s.submit(&open, &Job { desc: d, snap: &data, fill: Some(0), before: None, after: &[], beside: Beside::default() });
