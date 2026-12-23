@@ -1,10 +1,11 @@
 //! Our compiler's vertex program in place of the vendor's, in iOS's own UI passes (`SMELT_UI_VERT`; shadow mode only, because `uilive` is).
 //! The fragment side stays what it is, the vendor's or ours (`uiown`), so the picture against Vulkan's judges our program.
 //!
-//! - `SMELT_UI_VERT=1` to `4`: on. Anything else: this file does nothing.
+//! - `SMELT_UI_VERT=1` to `5`: on. Anything else: this file does nothing.
 //!   `1`: position times the matrix, and a colour moved (the program HM1 ran on the GPU as ours). `2`: also one scaled coordinate alone.
 //!   `3`: every form a capture holds whole (`vertex::VertexProgram::doutu_hi`): the matrix alone, two coordinates, coordinates and colour, and
-//!   coordinates the fragment reads with perspective. `4`: also what our compiler makes group by group (`vgen::select`): path blit, sdf filter (path rect compiles, its instance record is no captured one).
+//!   coordinates the fragment reads with perspective. `4`: also what our compiler makes group by group (`vgen::select`): path blit, path rect, sdf filter. `5`: also path cubic,
+//!   without the instance number (`passes::path_steps`).
 //!   Every multiply and add is rounded by itself where the shader states them so (`vgen::apart_of`), as iOS's shaders do through Vulkan: the same bits.
 //! - `SMELT_UI_AIR=dir`: iOS's metallibs, as for `uiown`.
 //!
@@ -17,7 +18,8 @@
 //! PDS code, its fetch and the varyings' words stay the vendor's: ours must agree with them, or the pipeline is refused.
 //!
 //! **Path shapes** have no vertex descriptor: the vendor's program loads from the instance buffer by address. Ours has a fetch of its own (learn9 `v9_in_*`): a corner mask per vertex
-//! (`lower::vertex_mask`, a page of ours) and the instance's record per instance.
+//! (`lower::vertex_mask`, a page of ours) and the instance's record per instance. Path cubic's 8 instances share a record: a fetch that steps every 8, and the instance's two parameters from
+//! that page (capvin `ft_8`, `pc_two_*`).
 //!
 //! **Which varyings** the pipeline has is read off the vendor's compile, not off the fragment function (many do not lower): of the sets of varyings
 //! the function can leave, one alone may fetch the same words to the same registers and count the same outputs.
@@ -59,6 +61,11 @@ const POINT_SIZE: u32 = 1 << 18;
 /// Vertex PDS code of two fetches, the second one step per instance, and the start (learn9 `v9_in_c_*`, `v9_in_n`): the data are the two strides, {address, size}, control, {address,
 /// size}, control, start.
 const TWO_FETCHES: [u32; 4] = [0x0040_0195, 0x0050_8318, 0xfc00_a04a, 0];
+/// The same with three: the second by instances, then the instance number divided by a data word, and two fetches of the record it gives (capvin `ft_2` to `ft_16`, `pc_two_*`: 40-byte records,
+/// ten words).
+const STEPPED_FETCHES: [u32; 8] = [0x0040_0195, 0x0050_8318, 0xc160_8042, 0xd3b0_8242, 0xc061_0042, 0x0131_051c, 0x0131_069e, 0xfc01_007a];
+/// Bytes of an instance's parameters.
+const PARAM_STRIDE: u32 = 8;
 /// Vertices a page of masks has.
 const MASKS: u64 = 256;
 const MASK_STRIDE: u32 = 16;
@@ -117,6 +124,8 @@ struct Instances {
     stride: u32,
     offset: u32,
     words: u32,
+    /// `passes::STEP` instances share a record, and two parameters per instance come in front of it.
+    stepped: bool,
 }
 
 impl Instances {
@@ -124,32 +133,53 @@ impl Instances {
     fn of(fetch: &[AttrFetch]) -> Option<Instances> {
         let (mask, rest) = fetch.split_first()?;
         if (mask.location, mask.ao, mask.words) != (lower::MASK_LOCATION, 0, 4) { return None }
-        let first = passes::instance_attr(rest.first()?.location)?;
+        let params = rest.first().filter(|a| a.location == passes::PARAM_LOCATION);
+        if params.is_some_and(|a| (a.ao, a.words) != (4, 2)) { return None }
+        let (rest, reg) = if params.is_some() { (&rest[1..], 6) } else { (rest, 4) };
+        let of = |a: &AttrFetch| if params.is_some() { passes::step_attr(a.location) } else { passes::instance_attr(a.location) };
+        let first = of(rest.first()?)?;
         let mut words = 0;
         for a in rest {
-            let i = passes::instance_attr(a.location)?;
-            if (i.binding, i.stride) != (first.binding, first.stride) || i.offset != first.offset + 4 * words || a.ao as u32 != 4 + words { return None }
+            let i = of(a)?;
+            if (i.binding, i.stride) != (first.binding, first.stride) || i.offset != first.offset + 4 * words || a.ao as u32 != reg + words { return None }
             words += a.words as u32;
         }
-        (first.offset % 4 == 0 && first.stride % 4 == 0 && first.offset + 4 * words <= first.stride).then_some(Instances { slot: first.binding, stride: first.stride, offset: first.offset, words })
+        (first.offset % 4 == 0 && first.stride % 4 == 0 && first.offset + 4 * words <= first.stride).then_some(Instances { slot: first.binding, stride: first.stride, offset: first.offset, words, stepped: params.is_some() })
     }
 
     /// Whether captures show such a fetch: records of whole words to 64 bytes, 1 to 8 words of each (capvin: 32 fetches, all as predicted; learn9 `v9_in_*`).
     fn captured(&self) -> Result<(), String> {
+        if self.stepped {
+            if (self.stride, self.offset, self.words) == (40, 0, 10) { return Ok(()) }
+            return Err(format!("vert-instances: {} words from byte {} of a {}-byte record every {} instances: captures show 10 of 40", self.words, self.offset, self.stride, passes::STEP));
+        }
         if self.stride % 4 == 0 && (4..=64).contains(&self.stride) && (1..=8).contains(&self.words) { return Ok(()) }
         Err(format!("vert-instances: {} words of each {}-byte record: captures show 1 to 8, of at most 64 bytes", self.words, self.stride))
     }
 
     /// The vertex PDS data but for the buffers and the start's address.
     fn data(&self, hi: u32) -> Vec<u32> {
+        if self.stepped {
+            return vec![MASK_STRIDE, PARAM_STRIDE, 0, 0, 0, 0, 4, 7, 0, 0, 0, 0, 4 << 13 | 2, 0xd, passes::STEP, self.stride, 0, 0, 0, 0, 6 << 13 | 8, 0x15, 0x20, 0, 1 << 31 | 14 << 13 | 2, 0x15, 0, hi];
+        }
         vec![MASK_STRIDE, self.stride, 0, 0, 0, 0, 4, 7, 0, 0, 0, 0, 1 << 31 | 4 << 13 | self.words, 0xd, 0, hi]
+    }
+
+    /// The vertex PDS code, and the top byte of the block's word that names it: 1 up to 5 words, 2 from 6 to 8, in every capture.
+    fn code(&self) -> (Vec<u32>, u32) {
+        if self.stepped { (STEPPED_FETCHES.to_vec(), 0x2000_0000) } else { (TWO_FETCHES.to_vec(), 0x1000_0000) }
+    }
+
+    /// Records that `instances` read.
+    fn records(&self, instances: u32) -> u64 {
+        if self.stepped { instances.div_ceil(passes::STEP) as u64 } else { instances as u64 }
     }
 
     fn buffer(&self, d: &Draw, ui: &Ui) -> Result<(usize, u64, u64), String> {
         let b = d.buffers.get(&(Stage::Vertex, self.slot)).ok_or_else(|| format!("refused: vert-instances: vertex buffer {} is not bound", self.slot))?;
         let at = b.offset + self.offset as u64;
-        let size = (ui.buffers.get(b.buffer).ok_or("refused: vert-instances: no such buffer")?.len() as u64).checked_sub(at).filter(|s| *s >= d.instances as u64 * self.stride as u64 - self.offset as u64 && *s <= u32::MAX as u64)
-            .ok_or_else(|| format!("refused: vert-instances: {} records of {} bytes from byte {at} on do not lie in vertex buffer {}", d.instances, self.stride, self.slot))?;
+        let size = (ui.buffers.get(b.buffer).ok_or("refused: vert-instances: no such buffer")?.len() as u64).checked_sub(at).filter(|s| *s >= self.records(d.instances) * self.stride as u64 - self.offset as u64 && *s <= u32::MAX as u64)
+            .ok_or_else(|| format!("refused: vert-instances: {} records of {} bytes from byte {at} on do not lie in vertex buffer {}", self.records(d.instances), self.stride, self.slot))?;
         Ok((b.buffer, at, size))
     }
 }
@@ -159,9 +189,28 @@ fn masks() -> Vec<u8> {
     (0..MASKS as u32).flat_map(lower::vertex_mask).flat_map(f32::to_le_bytes).collect()
 }
 
-/// The page of masks, if a pipeline of `pipes` needs it.
-pub fn page(pipes: &[Pipe]) -> Option<Vec<u8>> {
-    pipes.iter().any(|p| p.vert.as_ref().is_some_and(|v| matches!(v.fetch, Fetch::Instances(_)))).then(masks)
+fn instances(p: &Pipe) -> Option<&Instances> {
+    match &p.vert.as_ref()?.fetch { Fetch::Instances(i) => Some(i), _ => None }
+}
+
+/// Bytes of masks, with which the page begins.
+const MASK_BYTES: u64 = MASKS * MASK_STRIDE as u64;
+/// Path cubic takes the low 16 bits of the instance number.
+const INSTANCES_MOST: u32 = 0x1_0000;
+
+/// The parameters the page has room for: those of the draw with the most instances, in steps of 1024 so that most passes have a page of one size.
+fn parameters(ui: &Ui) -> u32 {
+    let n = ui.draws.iter().filter(|d| instances(&ui.pipes[d.pipe]).is_some_and(|i| i.stepped)).map(|d| d.instances).max().unwrap_or(0);
+    n.min(INSTANCES_MOST).next_multiple_of(1024)
+}
+
+/// The page of masks, and the instances' parameters behind them, if a pipeline of the pass needs it.
+pub fn page(ui: &Ui) -> Option<Vec<u8>> {
+    ui.pipes.iter().any(|p| instances(p).is_some()).then(|| {
+        let mut b = masks();
+        b.extend((0..parameters(ui)).flat_map(passes::path_params).flat_map(f32::to_le_bytes));
+        b
+    })
 }
 
 /// The buffers of draw `d` where the fetch is our own; None: those the pipeline describes. `at`: each buffer's address, `masks`: the page's, `last`: the highest vertex.
@@ -170,7 +219,13 @@ pub fn buffers(p: &Pipe, d: &Draw, ui: &Ui, at: &[u64], masks: Option<u64>, last
     if last >= MASKS { return Err(format!("refused: vert-instances: vertex {last}, masks for {MASKS}")) }
     let (b, from, size) = i.buffer(d, ui)?;
     let mask = masks.ok_or("refused: vert-instances: no masks")?;
-    Ok(Some(vec![smelt_cmd::vfetch::Buffer { stride: MASK_STRIDE, va: mask, size: (MASKS as u32) * MASK_STRIDE }, smelt_cmd::vfetch::Buffer { stride: i.stride, va: at[b] + from, size: size as u32 }]))
+    let mut v = vec![smelt_cmd::vfetch::Buffer { stride: MASK_STRIDE, va: mask, size: MASK_BYTES as u32 }];
+    if i.stepped {
+        if d.instances > INSTANCES_MOST { return Err(format!("refused: vert-instances: {} instances (at most {INSTANCES_MOST})", d.instances)) }
+        v.push(smelt_cmd::vfetch::Buffer { stride: PARAM_STRIDE, va: mask + MASK_BYTES, size: PARAM_STRIDE * parameters(ui) });
+    }
+    v.push(smelt_cmd::vfetch::Buffer { stride: i.stride, va: at[b] + from, size: size as u32 });
+    Ok(Some(v))
 }
 
 /// The constants, one behind the other, to shared registers from `reg` on.
@@ -178,6 +233,8 @@ pub fn buffers(p: &Pipe, d: &Draw, ui: &Ui, at: &[u64], masks: Option<u64>, last
 pub struct Data {
     pub block: Vec<BlockWord>,
     pub reg: u32,
+    /// Uniforms {buffer, byte} that must be 1.0 or more for the program to be the shader (`passes::path_steps`).
+    pub least: Vec<(u32, u32)>,
 }
 
 impl Data {
@@ -190,14 +247,19 @@ impl Data {
     }
     /// The words for draw `d`, out of its buffers.
     fn words(&self, d: &Draw, ui: &Ui) -> Result<Vec<u32>, String> {
-        self.block.iter().map(|w| match *w {
-            BlockWord::Bits(x) => Ok(x),
-            BlockWord::F32 { binding, byte } => {
+        let uniform = |binding: u32, byte: u32| -> Result<u32, String> {
                 let b = d.buffers.get(&(Stage::Vertex, binding)).ok_or_else(|| format!("refused: vert-block: vertex buffer {binding} is not bound"))?;
                 let from = b.offset as usize + byte as usize;
                 let x = ui.buffers.get(b.buffer).and_then(|x| x.get(from..from + 4)).ok_or_else(|| format!("refused: vert-block: vertex buffer {binding} ends before byte {}", from + 4))?;
                 Ok(u32::from_le_bytes(x.try_into().unwrap()))
-            }
+        };
+        for &(binding, byte) in &self.least {
+            let x = f32::from_bits(uniform(binding, byte)?);
+            if !(x >= 1.0 && x.is_finite()) { return Err(format!("refused: vert-domain: byte {byte} of vertex buffer {binding} is {x}, not 1 or more")) }
+        }
+        self.block.iter().map(|w| match *w {
+            BlockWord::Bits(x) => Ok(x),
+            BlockWord::F32 { binding, byte } => uniform(binding, byte),
             w => Err(format!("refused: vert-block: {w:?}")),
         }).collect()
     }
@@ -221,7 +283,7 @@ pub fn from_env() -> Option<Vert> {
 pub(crate) fn read(level: Option<&str>, air: Option<&str>) -> Result<Option<Vert>, String> {
     let level = match level {
         None | Some("" | "0") => return Ok(None),
-        Some(x) => x.parse().ok().filter(|l| (1..=4).contains(l)).ok_or_else(|| format!("SMELT_UI_VERT={x} is not known (1 to 4)"))?,
+        Some(x) => x.parse().ok().filter(|l| (1..=5).contains(l)).ok_or_else(|| format!("SMELT_UI_VERT={x} is not known (1 to 5)"))?,
     };
     Ok(crate::uiown::read(Some("1"), air)?.map(|libraries| Vert { level, libraries }))
 }
@@ -282,18 +344,19 @@ impl Vert {
                                 (q.words.clone(), q.doutu_hi.unwrap(), first as u8, q.shared_dmas.iter().flat_map(|d| (0..d.words).map(|i| BlockWord::F32 { binding: d.binding, byte: d.offset + 4 * i })).collect())
                             }
                         };
-                        found.push(Candidate { words, hi, outputs: q.outputs as u32, varyings: q.varyings.iter().map(|v| v.comps).collect(), registers: q.input_words, data: Data { block, reg: reg as u32 }, live, fetch, captured: true });
+                        found.push(Candidate { words, hi, outputs: q.outputs as u32, varyings: q.varyings.iter().map(|v| v.comps).collect(), registers: q.input_words, data: Data { block, reg: reg as u32, least: vec![] }, live, fetch, captured: true });
                     }
                     other => {
                         if let Err(e) = other { why = plain(e) }
                         if !general { continue }
-                        match vgen::select(&g, &l) {
+                        let (h, least) = passes::path_steps(&g);
+                        match vgen::select(&h, &l) {
                             Ok(q) => {
                                 q.check().map_err(|e| format!("vert-compile: {e}"))?;
                                 let Some(fetch) = vendors(&q.fetch).or_else(|| Instances::of(&q.fetch).map(Fetch::Instances)) else { why = "vert-fetch: attributes of another kind".into(); continue };
                                 if let Fetch::Instances(i) = &fetch { if let Err(e) = i.captured() { why = e; continue } }
                                 found.push(Candidate { words: q.words, hi: q.doutu_hi, outputs: q.outputs as u32, varyings: q.varyings.iter().map(|v| v.comps).collect(), registers: q.registers as u32,
-                                    data: Data { block: q.block, reg: vgen::BLOCK_REG as u32 }, live, fetch, captured: false });
+                                    data: Data { block: q.block, reg: vgen::BLOCK_REG as u32, least }, live, fetch, captured: false });
                             }
                             Err(e) => why = plain(e),
                         }
@@ -326,7 +389,7 @@ fn start(p: &multi::Pipeline) -> Result<[u32; 2], String> {
 
 /// The least `SMELT_UI_VERT` that takes the program.
 fn level(q: &Candidate, varyings: u32) -> u32 {
-    if !q.captured { return 4 }
+    if !q.captured { return if matches!(q.fetch, Fetch::Instances(Instances { stepped: true, .. })) { 5 } else { 4 } }
     match (&q.varyings[..], components(varyings)[0]) {
         ([4], 0) => 1,
         ([2], 0) => 2,
@@ -398,19 +461,20 @@ fn put(programs: &mut Programs, made: &mut Pipe, found: &[Candidate], most: u32)
     }
     let saved = programs.clone();
     let theirs = PDS + (v[2] & 0xff_ffff) as u64 * 16;
-    let own = matches!(c.fetch, Fetch::Instances(_));
-    if own { vendors.push(theirs) }
+    let own = match &c.fetch { Fetch::Instances(i) => Some(i.code()), _ => None };
+    if own.is_some() { vendors.push(theirs) }
     let mut all = || -> Result<_, String> {
-        Ok((programs.place(usc, c.words.clone())?, programs.place(code, ONE_DMA.to_vec())?, own.then(|| programs.place(theirs, TWO_FETCHES.to_vec())).transpose()?))
+        Ok((programs.place(usc, c.words.clone())?, programs.place(code, ONE_DMA.to_vec())?, own.as_ref().map(|o| programs.place(theirs, o.0.clone())).transpose()?))
     };
     let (program, shared, fetch_code) = all().inspect_err(|_| *programs = saved)?;
     let o = Placed { program: (program, c.words.clone()), shared: (shared, ONE_DMA.to_vec()), hi, header, outputs: c.outputs << 24 | OUTPUTS, fetch: c.fetch.clone(), registers: c.registers, data,
-        code: fetch_code.map(|a| (a, TWO_FETCHES.to_vec())), vendors };
+        code: fetch_code.map(|a| (a, own.as_ref().unwrap().0.clone())), vendors };
     let pl = &mut made.compiled.pipeline;
     if let (Fetch::Instances(i), Some(a)) = (&c.fetch, fetch_code) {
         pl.vertex_data = i.data(hi);
-        pl.fetch = smelt_cmd::vfetch::layout(&TWO_FETCHES, &pl.vertex_data)?;
-        pl.vertex[2] = v[2] & !0xff_ffff | ((a - PDS) >> 4) as u32;
+        let (code, length) = i.code();
+        pl.fetch = smelt_cmd::vfetch::layout(&code, &pl.vertex_data)?;
+        pl.vertex[2] = length | v[2] & 0xf00_0000 | ((a - PDS) >> 4) as u32;
         pl.vertex[3] = size(c.registers, pl.vertex_data.len());
     }
     let n = pl.vertex_data.len();
@@ -495,7 +559,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         match (&o.fetch, &o.code) {
             (Fetch::Vendors(f), None) => if !fetches(&p.fetch, f) || p.vertex[3] >> 22 != o.registers.div_ceil(2) { return no("the fetch is not the one it was compiled for") },
             (Fetch::Instances(i), Some(c)) => {
-                if vertex_code != c.0 || words(c).is_none_or(|w| w != TWO_FETCHES) || p.vertex[3] != size(o.registers, p.vertex_data.len()) { return no("its fetch code is not as placed") }
+                if vertex_code != c.0 || words(c).is_none_or(|w| w != i.code().0) || p.vertex[2] >> 28 != i.code().1 >> 28 || p.vertex[3] != size(o.registers, p.vertex_data.len()) { return no("its fetch code is not as placed") }
                 // The data but for the buffers and the start, which are looked at apart.
                 let (mut d, n) = (p.vertex_data.clone(), p.vertex_data.len());
                 let mut want = i.data(o.hi);
@@ -504,7 +568,11 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
                 (d[n - 2], want[n - 2]) = (0, 0);
                 if d != want { return no("its fetch has other data") }
                 // The masks, and the instance's record where the vendor's program would look for it: at the address in the push block.
-                let [m, b] = back.draws[k].buffers[..] else { return no("it does not fetch two buffers") };
+                let (m, own, b) = match (&back.draws[k].buffers[..], i.stepped) { (&[m, b], false) => (m, None, b), (&[m, p, b], true) => (m, Some(p), b), _ => return no("it fetches another number of buffers") };
+                if let Some(p) = own {
+                    let want: Vec<u32> = (0..u.instances).flat_map(passes::path_params).map(f32::to_bits).collect();
+                    if p.stride != PARAM_STRIDE || (p.size as usize) < 4 * want.len() || rd(p.va, want.len()).as_ref() != Some(&want) { return no("its instances' parameters are not in memory") }
+                }
                 let mask: Vec<u32> = (0..MASKS as u32).flat_map(lower::vertex_mask).map(f32::to_bits).collect();
                 if (m.stride, m.size as usize) != (MASK_STRIDE, 4 * mask.len()) || rd(m.va, mask.len()).as_ref() != Some(&mask) { return no("its masks are not in memory") }
                 let push = back.draws[k].push.as_deref().unwrap_or_default();
