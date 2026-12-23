@@ -1,6 +1,6 @@
 //! ui_census: every render pass of an iOS recording asked of `uilive::plan`, and why it says no.
 //!
-//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared]
+//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared] [--repeat]
 //!
 //! RUN_DIR: a call recording with its metallibs (`m0/*.m2vr`, `blobs/`; ~/idroid-m0/run1). Guest data, never in git; this prints counts and
 //! names only. PROFILE.json: a device profile of metal2vulkan (`metal2vulkan-validation/profiles`), for the pipelines' push blocks.
@@ -575,6 +575,65 @@ fn shared(w: &World, all: &[Pass], used: &[&Pass], sampled: smelt_platform::uili
     }
 }
 
+/// How often a pass is one of the last [`KEPT`] different ones again, in iOS's order: what keeping a built job would be worth (`--repeat`). Of the passes `plan` takes.
+/// - **same**: everything `uipass::build` reads but the buffers' and textures' bytes (the recording has none), and metal2vulkan's words of the textures.
+/// - **same layout**: the same blocks at the same places (pipelines, draws, what is bound, sizes in pages, where scissor and viewport change); numbers differ.
+fn repeat(used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
+    const KEPT: usize = 64;
+    let page = |n: u64| n.next_multiple_of(0x1000);
+    let mut kept: [std::collections::VecDeque<String>; 2] = Default::default();
+    let mut last: HashMap<String, (u64, smelt_platform::uilive::Plan)> = HashMap::new();
+    let (mut n, mut hits, mut frames) = (0, [0; 2], BTreeSet::new());
+    let mut differ: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut draws = [0usize; 2];
+    for p in used {
+        let Ok(q) = plan(&p.rec, sampled) else { continue };
+        n += 1;
+        frames.insert(p.frame);
+        let buffers: Vec<u64> = q.buffers.iter().map(|b| p.rec.buffers[b].len).collect();
+        let textures: Vec<_> = q.textures.iter().zip(&q.levels).map(|((id, _, swizzle), levels)| { let t = &p.rec.textures[id]; (t.pixel_format, t.width, t.height, *levels, *swizzle) }).collect();
+        // Pipelines by identity: the record's own objects live as long as it does.
+        let pipelines: Vec<usize> = q.pipelines.iter().map(|x| Arc::as_ptr(x) as usize).collect();
+        let head = format!("{} {} {} {} {} {pipelines:?} {textures:?} {:?}", q.width, q.height, q.format, q.load, q.undefined, q.samplers);
+        let same = format!("{head} {buffers:?} {:?}", q.draws);
+        let mut plain = q.draws.clone();
+        let mut before = None;
+        for d in &mut plain {
+            // Whether the two items come again in the stream, and not what they say.
+            let now = (d.scissor, d.viewport);
+            let moved = before.map(|(s, v)| (s != d.scissor, v != d.viewport)).unwrap_or_default();
+            before = Some(now);
+            d.scissor = smelt_cmd::draws::Rect { x: moved.0 as u32, y: 0, w: 0, h: 0 };
+            d.viewport = (moved.1 as u32, 0);
+            d.buffers.values_mut().for_each(|b| b.offset = 0);
+            if let Some((b, _)) = &mut d.index { b.offset = 0 }
+            (d.count, d.first, d.base_vertex) = (0, 0, 0);
+        }
+        let layout = format!("{head} {:?} {plain:?}", buffers.iter().map(|b| page(*b)).collect::<Vec<_>>());
+        for (i, k) in [same, layout.clone()].into_iter().enumerate() {
+            if let Some(at) = kept[i].iter().position(|x| *x == k) {
+                hits[i] += 1;
+                draws[i] += q.draws.len();
+                kept[i].remove(at);
+            } else if kept[i].len() == KEPT { kept[i].pop_front(); }
+            kept[i].push_back(k);
+        }
+        if let Some((_, o)) = last.get(&layout) {
+            let mut say = |k: &'static str, x: bool| *differ.entry(k).or_default() += x as usize;
+            let any = |f: &dyn Fn(&smelt_platform::uipass::Draw, &smelt_platform::uipass::Draw) -> bool| q.draws.iter().zip(&o.draws).any(|(a, b)| f(a, b));
+            say("scissor", any(&|a, b| a.scissor != b.scissor));
+            say("viewport", any(&|a, b| a.viewport != b.viewport));
+            say("offset of a buffer", any(&|a, b| a.buffers != b.buffers));
+            say("offset or start of indices", any(&|a, b| a.index != b.index || a.first != b.first || a.base_vertex != b.base_vertex));
+            say("count", any(&|a, b| a.count != b.count));
+        }
+        last.insert(layout, (p.frame, q));
+    }
+    println!("REPEAT {n} passes that plan takes in {} frames; the last {KEPT} different ones kept: the same but for bytes {} ({:.1} %), the same layout {} ({:.1} %); {} different layouts in all",
+        frames.len(), hits[0], 100.0 * hits[0] as f64 / n as f64, hits[1], 100.0 * hits[1] as f64 / n as f64, last.len());
+    for (k, x) in differ { println!("REPEAT   from the last of its layout: {k} differs in {x}") }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let since: u64 = a.iter().position(|x| x == "--since-frame").map_or(1245, |i| a[i + 1].parse().unwrap());
@@ -595,6 +654,9 @@ fn main() {
     // The host's own present pass is no pass of iOS's.
     let own = |p: &Pass| p.rec.pipelines.values().any(|x| x.vertex.name == "displayPresentVertex");
     let used: Vec<&Pass> = all.iter().filter(|p| p.frame >= since && !own(p)).collect();
+    if a.iter().any(|x| x == "--repeat") {
+        return repeat(&used, sampled);
+    }
     if a.iter().any(|x| x == "--shared") {
         return shared(&w, &all, &used, sampled);
     }
