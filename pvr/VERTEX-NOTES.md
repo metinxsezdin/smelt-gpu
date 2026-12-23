@@ -593,3 +593,18 @@ In `w_p_a_c` and in the live programs with 11 outputs the coordinate is in slots
 behind its conversion). Both have the iterator block `030c0202 / 03040a0a`. With one offset per slot, 2 + 2 (slot - 4), as every other capture has it, that block is {u, v, red, green}
 and {blue, alpha}, not "colour at 2, coordinate at 10" (SOLVER-NOTES round 6, `uiown::iterators`). `uiown` is not affected: its program and block are the captured ones for
 this same layout, whatever the parts are called. But the block the compiler makes by itself for such a pair (coordinate 2, colour 6) is no capture's.
+
+### On the phone (2026-12-23): vert1 14 of 14, vert3 30 of 30, both3 30 of 30 EQUAL
+52 of 250, 68 of 73 and 38 of 42 draws with our vertex program; both3 (`SMELT_UI_OWN=4` too) has 6 passes with every program ours. So no point size with item 21 = 000006a0 draws. Logs: PHONE-RUNS.
+
+### Fused or not: what to watch for (`pvr/tools/fusedcheck.py`, arithmetic only)
+Ours fuse multiply and add, iOS's through Vulkan do not. Exact arithmetic over made-up inputs, 4,000 each; that the hardware's three-operand group rounds once is assumed.
+| input | other bits | another 1/256 pixel or filter weight |
+|---|---|---|
+| corners: the screen, moved, scaled (every dumped pass) | 0 | 0 |
+| corners turned by up to 3 degrees; by any angle; perspective | 4 %; 24 %; 20 % | 0; 0.1 %; 0.1 % |
+| coordinate in texels, no offset (every dumped draw); offset, side a power of two | 0 | 0 |
+| coordinate in texels with an offset, another side | 17 % | 0, at most 2.4e-4 texel |
+| a coordinate between the corners | 15 % | 0.1 % |
+So: icons that shake or turn, 3D transitions, and parts of an atlas whose side is no power of two. A difference there is single pixels at an edge, or one step of colour; missing or moved
+draws are something else. The twins that do not fuse (`precise`) are `v9_pp_*` in package learn9 (`gen9v.py`); with them the compiler could give iOS's own rounding.
