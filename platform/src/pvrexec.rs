@@ -283,6 +283,10 @@ pub(crate) mod draw {
                 if change.round8 {
                     crate::kickopts::round8(d.target.width, d.target.height, &mut ta_words, &mut d3_words).map_err(|e| JobError::Kmd(input(e)))?;
                 }
+                if change.scissors {
+                    let (n, end) = crate::kickopts::scissors(snap, &mut ta_words, &mut d3_words).map_err(|e| JobError::Kmd(input(e)))?;
+                    crate::iosgpu::klog!("smelt-hybrid: {n} changes of the scissor: their table ends at {end:#x}");
+                }
                 let ta = bytes(&ta_words);
                 let d3 = bytes(&d3_words);
                 if let Some(ask) = extra.ask {
@@ -1290,6 +1294,8 @@ pub(crate) struct State {
     /// The UI passes' session ([`PvrExecutor::run_ui`]) and the job whose picture `target_bytes` gives.
     ui: Option<crate::uisession::Session>,
     shown: Option<u64>,
+    /// The job that ended the executor was only late: its fences came, and the target was read back.
+    late: bool,
 }
 
 /// Runs one simple render pass per command buffer on the GPU (module doc).
@@ -1323,7 +1329,7 @@ impl PvrExecutor {
             hang_us: 5000,
             total_us: 20000,
             max_sessions: 1,
-            state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new(), session: None, sessions: 0, ui: None, shown: None }),
+            state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new(), session: None, sessions: 0, ui: None, shown: None, late: false }),
         }
     }
     /// True after a hang: nothing runs any more.
@@ -1364,6 +1370,16 @@ impl PvrExecutor {
             unsafe { std::ptr::copy_nonoverlapping(r.as_ptr(), self.region.ptr.add(y * stride), row) };
         }
         Ok(())
+    }
+    /// The first `n` bytes of the target after a job of [`run_replay`](Self::run_replay) that was over the limits, but whose fences came by themselves
+    /// within 20 ms. The executor stays ended; this is for `ui_replay`, which wants to see what such a job drew.
+    pub fn late_picture(&self, n: usize) -> Option<Vec<u8>> {
+        let st = self.state.lock();
+        if !st.late || n > self.region.len { return None }
+        let mut v = vec![0u8; n];
+        // SAFETY: the region holds `len >= n` bytes and is kept for good; the job that wrote it ended, and no other is sent.
+        unsafe { std::ptr::copy_nonoverlapping(self.region.ptr, v.as_mut_ptr(), n) };
+        Some(v)
     }
     pub fn target_bytes(&self, n: usize) -> Result<Vec<u8>, ExecError> {
         let st = self.state.lock();
@@ -1615,6 +1631,7 @@ impl PvrExecutor {
                 std::mem::forget(dev);
                 keep(&mut st);
                 st.hung = true;
+                st.late = !timed_out && picture_read && after_us <= 20_000;
                 Err(ExecError::Hang { what, after_us, timed_out, timing, picture_read })
             }
             Err(draw::job::JobError::Late(why)) => dev.close().map_err(|e| ExecError::Kmd(e.to_string())).and(Err(ExecError::Late(why))),
