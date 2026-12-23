@@ -629,7 +629,7 @@ mod tests {
         let ours: Vec<u64> = t.ui.pipes.iter().filter_map(|p| p.vert.as_ref()).flat_map(|o| o.places()).collect();
         assert!(!ours.is_empty() && ours.iter().all(|a| pipes.programs.used().contains(a)));
         for p in &t.ui.pipes { pipes.drop(p) }
-        assert_eq!(pipes.programs.used(), []);
+        assert!(pipes.programs.used().is_empty());
     }
 
     /// Each reason not to take a pipeline has a name, leaves the vendor's program, and places nothing.
