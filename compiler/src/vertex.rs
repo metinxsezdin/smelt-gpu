@@ -402,6 +402,7 @@ pub fn drop_dead_varyings(f: &Func, live: &[String]) -> Func {
 }
 
 pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
+    crate::passes::soft(f)?;
     if f.stage != Stage::Vertex || !f.is_scalar() {
         return Err(Error::Invalid(
             "select_vertex needs an optimised scalar vertex function".into(),

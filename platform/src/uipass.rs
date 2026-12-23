@@ -27,9 +27,9 @@ use smelt_cmd::snap::{Buf, Snapshot};
 use smelt_cmd::desc::Format;
 use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
 
-use crate::iosgpu::{assemble_on, IosBase};
+use crate::iosgpu::{assemble_in, IosBase};
 use crate::manydraws::{self, Arena, Compiled, Programs};
-use crate::uimips;
+use crate::{uimips, uipool};
 use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS, MAX_TRIANGLES_PER_PASS};
 use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
@@ -59,10 +59,10 @@ pub fn target_format(mtl: u64) -> Option<Format> {
 }
 
 const GEN: u64 = 0x80_0000_0000;
-const PDS: u64 = 0xda_0000_0000;
+pub(crate) const PDS: u64 = 0xda_0000_0000;
 const USC: u64 = 0xe0_0000_0000;
 const IND: u64 = 0xed_0000_0000;
-const STREAM: u64 = 0xeb_0000_2000;
+pub(crate) const STREAM: u64 = 0xeb_0000_2000;
 const MASK40: u64 = 0xff_ffff_ffff;
 /// The images' array (metal2vulkan set 1, binding 0): 0x20 bytes an element. Ours are 2 to 127, in its first page: 0 and 1 are pm4's own
 /// entries, of its partial render.
@@ -350,7 +350,7 @@ impl Memory {
             let n = (len - part).min(PART) as usize;
             let from = bytes.get(part as usize..).unwrap_or_default();
             let (whole, rest) = from[..from.len().min(n)].as_chunks::<4>();
-            let mut words = Vec::with_capacity(n / 4);
+            let mut words = uipool::room(n / 4);
             words.extend(whole.iter().map(|c| u32::from_le_bytes(*c)));
             if !rest.is_empty() {
                 let mut w = [0; 4];
@@ -378,7 +378,7 @@ pub fn texel_bytes(format: u32) -> Option<u32> {
 ///
 /// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle), RG8
 /// (capst `a_rg8_lin`, capui1 `s_rg8_*`; nearest filter only, but the filter is the sampler's).
-fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
+pub(crate) fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
     if texel_bytes(t.format).is_none() {
         return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
     }
@@ -476,6 +476,7 @@ impl Load {
 fn put(s: &mut Snapshot, va: u64, words: &[u32], what: &str) -> Result<(), String> {
     let (i, at) = s.find(va, words.len()).ok_or_else(|| format!("refused: ui-memory: {what}: {} words at {va:#x} not in the job", words.len()))?;
     s.bufs[i].words[at..at + words.len()].copy_from_slice(words);
+    uipool::wrote(va, words.len());
     Ok(())
 }
 
@@ -648,10 +649,10 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     }
 
     // The job's memory: pm4's, and ours beside it.
-    let mut snap = base.snap.clone();
+    let mut snap = if outside.tight { uipool::start(&base.snap, pipes.programs.stamp) } else { uipool::copy(&base.snap) };
     let mut ours: BTreeMap<u64, Buf> = mem.bufs.into_iter().map(|b| (b.va, b)).collect();
     let mut region = |va: u64, bytes: u64| for at in (0..bytes).step_by(PART as usize) {
-        ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: vec![0; ((bytes - at).min(PART) / 4) as usize] });
+        ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: uipool::page(va + at, ((bytes - at).min(PART) / 4) as usize) });
     };
     region(CONSTS_VA, built.consts_bytes.next_multiple_of(0x1000) + 0x1000);
     let (pds, usc) = if outside.tight { pipes.programs.ends() } else { (ARENA.pds.1, ARENA.usc.1) };
@@ -688,8 +689,8 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             put(&mut snap, array + 0x10 * i as u64, w, "sampler entry")?;
         }
     }
-    for (va, w) in pipes.programs.blocks.iter().map(|(a, w)| (*a, w)) {
-        put(&mut snap, va, w, "program")?;
+    if !(outside.tight && uipool::placed()) {
+        uipool::placing(|| pipes.programs.blocks.iter().try_for_each(|(va, w)| put(&mut snap, *va, w, "program")))?;
     }
     for (va, w) in manydraws::writes(&built) {
         put(&mut snap, va, &w, "stream, constants or PDS data")?;
@@ -767,7 +768,7 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         b.words[at(c0)?] = ui.clear[0];
         if ui.format == RGBA16F { b.words[at(c0 + 1)?] = ui.clear[1] }
     }
-    *snap = assemble_on(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?.0;
+    assemble_in(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?;
     // The end-of-tile program names the target, which `ReplayKicker::finish` writes; `check` reads that one itself.
     Ok(blocks.into_iter().filter(|b| b.va != smelt_cmd::fixed::U_EOR).map(|b| (b.va, b.words)).collect())
 }

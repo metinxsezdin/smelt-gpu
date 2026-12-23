@@ -1,7 +1,7 @@
 //! AIR (as canonicalized by metal2vulkan-air) -> our IR. Anything outside the straight-line,
 //! 32-bit subset is an `Error::Unsupported` naming the AIR construct; nothing is guessed.
 
-use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Output, Scalar, Stage, Ty, V};
+use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Output, Scalar, Soft, Stage, Ty, V};
 use crate::Error;
 use metal2vulkan_air::abi::{Builtin, Interpolation, OutputRole, ParamRole, Stage as AStage};
 use metal2vulkan_air::budget::{Budget, Meter};
@@ -47,8 +47,9 @@ pub fn specialize(bytes: &[u8], entry: &str) -> Result<Entry, Error> {
 }
 
 /// The Metal slots `[[texture(n)]]` and `[[sampler(n)]]` of the one texture and sampler `f`, lowered from `e`, samples (`Op::Sample` names entry
-/// parameters). None: it samples nothing. Refused: two of either, or a slot that is no plain number.
-pub fn sample_slots(e: &Entry, f: &Func) -> Result<Option<(u32, u32)>, Error> {
+/// parameters). None: it samples nothing. A sampler of None is made in the shader. Refused: two of either, or a slot that is no plain number.
+#[allow(clippy::type_complexity)]
+pub fn sample_slots(e: &Entry, f: &Func) -> Result<Option<(u32, Option<u32>)>, Error> {
     let mut one = None;
     for i in &f.insts {
         if let Op::Sample { texture, sampler, .. } = i.op {
@@ -64,7 +65,8 @@ pub fn sample_slots(e: &Entry, f: &Func) -> Result<Option<(u32, u32)>, Error> {
         _ => Err(unsup("a texture or sampler slot that is an array or from a function constant")),
     };
     match (role(t), role(s)) {
-        (Some(ParamRole::Texture(t)), Some(ParamRole::Sampler { location })) => Ok(Some((slot(&t.location)?, slot(location)?))),
+        (Some(ParamRole::Texture(t)), None) if s == u32::MAX => Ok(Some((slot(&t.location)?, None))),
+        (Some(ParamRole::Texture(t)), Some(ParamRole::Sampler { location })) => Ok(Some((slot(&t.location)?, Some(slot(location)?)))),
         _ => Err(unsup("a sample through something else than a texture and a sampler parameter")),
     }
 }
@@ -257,6 +259,15 @@ impl<'a> Cx<'a> {
         Err(Error::Invalid("struct field out of range".into()))
     }
 
+    /// Zero of type `t`, members of a struct each.
+    fn zero(&mut self, t: TypeId) -> Result<LV, Error> {
+        if let Type::Struct { fields, .. } = self.ty(t).clone() {
+            return Ok(LV::Agg(fields.iter().map(|f| self.zero(*f).map(Some)).collect::<Result<_, _>>()?));
+        }
+        let ty = self.our_ty(t)?;
+        Ok(LV::Val(self.f.push(ty, Op::Const(vec![Some(0); ty.lanes.max(1) as usize]))))
+    }
+
     fn constant(&mut self, c: ConstId) -> Result<LV, Error> {
         if let Some(lv) = self.consts.get(&c) {
             return Ok(lv.clone());
@@ -267,6 +278,11 @@ impl<'a> Cx<'a> {
                 let elems: Vec<Option<ConstId>> = match v {
                     Const::Aggregate(e) => e.iter().map(|x| Some(*x)).collect(),
                     Const::Undef | Const::Poison => vec![None; fields.len()],
+                    Const::Null => {
+                        let lv = self.zero(k.ty)?;
+                        self.consts.insert(c, lv.clone());
+                        return Ok(lv);
+                    }
                     other => return Err(unsup(format!("struct constant {other:?}"))),
                 };
                 let mut out = vec![];
@@ -420,6 +436,35 @@ impl<'a> Cx<'a> {
     }
 
     /// Number of members of an aggregate type (struct fields or array elements).
+    /// Refuses a sampler made in the shader that needs more than its device sampler: one in pixels (the translator divides by the texture's size), a
+    /// bicubic one (it fetches), one that compares; and a sampler that is chosen at run time.
+    fn made_sampler(&self, v: Option<Value>) -> Result<(), Error> {
+        use metal2vulkan_air::abi::{CompareFunction, Coordinates, Filter, SamplerState};
+        let word = |c: ConstId| match self.m.consts().get(c).map(|c| &c.value) {
+            Some(Const::Int(w)) => Some(*w),
+            Some(Const::Null) => Some(0),
+            _ => None,
+        };
+        let state = (|| {
+            let Some(Value::Const(c)) = v else { return None };
+            let Const::GlobalAddr(g) = self.m.consts().get(c)?.value else { return None };
+            let init = self.m.global(g)?.init?;
+            let w = match &self.m.consts().get(init)?.value {
+                Const::Aggregate(e) => [word(*e.first()?)?, e.get(1).map_or(Some(0), |e| word(*e))?],
+                _ => [word(init)?, 0],
+            };
+            SamplerState::from_words([w[0] & !(1 << 63), w[1]])
+        })()
+        .ok_or_else(|| unsup("texture form: a sampler chosen at run time, or one whose state is not read"))?;
+        if state.coordinates != Coordinates::Normalized {
+            return Err(unsup("texture form: a sampler in the shader with pixel coordinates"));
+        }
+        if [state.mag_filter, state.min_filter].contains(&Filter::Bicubic) || !matches!(state.compare, CompareFunction::None | CompareFunction::Never) {
+            return Err(unsup("texture form: a sampler in the shader that is bicubic or compares"));
+        }
+        Ok(())
+    }
+
     fn agg_len(&self, t: TypeId) -> Option<(usize, Vec<TypeId>)> {
         match self.ty(t) {
             Type::Struct { fields, .. } => Some((fields.len(), fields.to_vec())),
@@ -858,7 +903,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                     }
                     let k = branch(&mut cx, *c)?;
                     if k.is_none() {
-                        if let Ok(join) = if_region(body, cur, *t, *f) {
+                        if let Ok(join) = if_region(m, stage, body, cur, *t, *f) {
                             let cv = cx.val(*c)?;
                             if cx.f.ty(cv).lanes == 1 && !cx.depends_on_undef(cv) {
                                 // an empty arm: its edge comes from the branch block
@@ -882,7 +927,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                         } else {
                             format!(
                                 "control flow: a branch on a computed condition ({nblocks} basic blocks; {})",
-                                if_region(body, cur, *t, *f).err().unwrap_or("condition not scalar, or join shared with an outer branch")
+                                if_region(m, stage, body, cur, *t, *f).err().unwrap_or("condition not scalar, or join shared with an outer branch")
                             )
                         };
                         if let Some(col) = collect.as_mut() {
@@ -990,6 +1035,13 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                                 (ACast::ZExt | ACast::SExt | ACast::Trunc, Scalar::Bool, _)
                                 | (ACast::Trunc, _, Scalar::Bool)
                                 | (ACast::UIToFP | ACast::FPToSI | ACast::FPToUI, _, _) => {}
+                                // a half and its bits
+                                (ACast::Bitcast, Scalar::F32, Scalar::I32) if nt == Some(16) => {
+                                    return Ok(Some(LV::Val(cx.f.push(ty, Op::Soft(Soft::HalfToBits, vec![v])))))
+                                }
+                                (ACast::Bitcast, Scalar::I32, Scalar::F32) if nf == Some(16) => {
+                                    return Ok(Some(LV::Val(cx.f.push(ty, Op::Soft(Soft::BitsToHalf, vec![v])))))
+                                }
                                 _ => {
                                     return Err(unsup(format!(
                                         "8/16-bit integer cast {}",
@@ -1205,11 +1257,6 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             dyn_off,
                         }
                     }
-                    InstKind::Load { .. } if cx.nbits(inst.ty).is_some() => {
-                        return Err(unsup(
-                            "load of 8/16-bit integers: their memory layout is not measured",
-                        ))
-                    }
                     InstKind::Load {
                         ptr,
                         volatile: false,
@@ -1244,6 +1291,10 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             return Err(unsup("load of a bool"));
                         }
                         let o = cx.offset_value(off, dyn_off);
+                        if let Some(bits) = cx.nbits(inst.ty) {
+                            let what = Soft::LoadInt { binding, bits: bits as u8 };
+                            return Ok(Some(LV::Val(cx.f.push(ty, Op::Soft(what, vec![o])))));
+                        }
                         LV::Val(cx.f.push(ty, Op::LoadBuf { binding, offset: o }))
                     }
                     InstKind::Store { val, .. }
@@ -1428,7 +1479,11 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                                     };
                                     let sampler = match arg(TexRole::Sampler).map(|v| cx.lv(v)) {
                                         Some(Ok(LV::Smp(p))) => p,
-                                        _ => u32::MAX, // a sampler made in the shader (constexpr): its state is the pipeline's
+                                        _ => {
+                                            // a sampler made in the shader (constexpr): its state is the pipeline's
+                                            cx.made_sampler(arg(TexRole::Sampler))?;
+                                            u32::MAX
+                                        }
                                     };
                                     let LV::Val(cvec) = cx.lv(cv)? else {
                                         return Err(unsup(
@@ -1577,7 +1632,33 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             unreachable!()
                         };
                         let plain = cv.src_fp8.is_none() && cv.rounding.is_none() && !cv.saturate;
+                        if !plain || c.args.len() != 1 {
+                            return Err(unsup(format!(
+                                "conversion with rounding/saturation/fp8 {cv:?}"
+                            )));
+                        }
+                        let ty = cx.our_ty(inst.ty)?;
+                        let mut v = cx.val(c.args[0])?;
                         let op = match (cv.src.elem, cv.src_kind, cv.dst.elem, cv.dst_kind) {
+                            // half is computed as f32 (see `our_ty`): between the two nothing is left to do
+                            (Elem::F32 | Elem::F16, NumKind::Float, Elem::F32 | Elem::F16, NumKind::Float) => {
+                                return Ok(Some(LV::Val(v)))
+                            }
+                            // 8- and 16-bit integers are kept zero-extended in an I32
+                            (Elem::I8 | Elem::I16 | Elem::I32, NumKind::Unsigned, Elem::F32 | Elem::F16, NumKind::Float) => {
+                                CastOp::UIToF
+                            }
+                            (Elem::I8 | Elem::I16, NumKind::Signed, Elem::F32 | Elem::F16, NumKind::Float) => {
+                                v = cx.sext(v, if cv.src.elem == Elem::I8 { 8 } else { 16 });
+                                CastOp::SIToF
+                            }
+                            // bool(x) is x != 0, true for NaN
+                            (Elem::F32 | Elem::F16, NumKind::Float, Elem::I1, _) => {
+                                let from = cx.f.ty(v);
+                                let z = cx.f.push(from, Op::Const(vec![Some(0); from.lanes.max(1) as usize]));
+                                let ne = Cmp::F { lt: true, eq: false, gt: true, unordered: true };
+                                return Ok(Some(LV::Val(cx.f.push(ty, Op::Cmp(ne, v, z)))));
+                            }
                             (Elem::I32, NumKind::Signed, Elem::F32, NumKind::Float) => {
                                 CastOp::SIToF
                             }
@@ -1592,13 +1673,6 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             }
                             _ => return Err(unsup(format!("conversion {cv:?}"))),
                         };
-                        if !plain || c.args.len() != 1 {
-                            return Err(unsup(format!(
-                                "conversion with rounding/saturation/fp8 {cv:?}"
-                            )));
-                        }
-                        let ty = cx.our_ty(inst.ty)?;
-                        let v = cx.val(c.args[0])?;
                         LV::Val(cx.f.push(ty, Op::Cast(op, v)))
                     }
                     // f16 fma / fabs / fmin / fmax on half lowered as the f32 op (half is computed as f32, see `our_ty`).
@@ -1999,9 +2073,7 @@ fn fold_intrinsic(
         "air.sqrt" | "air.fast_sqrt" => {
             let v = cx.val(args[0])?;
             let Some(l) = const_lanes(&cx.f, v) else {
-                return Err(unsup(format!(
-                    "call to {name}: sqrt of a computed value has no measured hardware form"
-                )));
+                return Ok(Some(LV::Val(cx.f.push(rty, Op::Soft(Soft::Sqrt, vec![v])))));
             };
             let r: Vec<u32> = l
                 .iter()
@@ -2019,12 +2091,26 @@ fn fold_intrinsic(
         "air.fwidth" => {
             let v = cx.val(args[0])?;
             if const_lanes(&cx.f, v).is_none() {
-                return Err(unsup(format!(
-                    "call to {name}: fwidth of a computed value has no measured hardware form"
-                )));
+                return Ok(Some(LV::Val(cx.f.push(rty, Op::Soft(Soft::Fwidth, vec![v])))));
             }
             let n = rty.lanes.max(1) as usize;
             Ok(Some(konst(cx, vec![0; n])))
+        }
+        "air.rsqrt" | "air.fast_rsqrt" | "air.dfdx" | "air.dfdy" => {
+            let v = cx.val(args[0])?;
+            let what = match base.as_str() { "air.dfdx" => Soft::Dfdx, "air.dfdy" => Soft::Dfdy, _ => Soft::RSqrt };
+            Ok(Some(LV::Val(cx.f.push(rty, Op::Soft(what, vec![v])))))
+        }
+        "air.dot" | "air.fast_dot" => {
+            let (a, b) = (cx.val(args[0])?, cx.val(args[1])?);
+            let n = cx.f.insts[a as usize].ty.lanes.max(1);
+            let mut l = vec![];
+            for v in [a, b] {
+                for k in 0..n {
+                    l.push(if n == 1 { v } else { cx.f.push(rty, Op::Extract(v, k)) });
+                }
+            }
+            Ok(Some(LV::Val(cx.f.push(rty, Op::Soft(Soft::DotHalf, l)))))
         }
         // clamp = max then min (INTR-NOTES 7: the measured max group then min group); saturate = clamp(x, 0, 1).
         // NaN: the IR's fmax gives the other operand, so a NaN input gives lo (0 for saturate); the GPU's NaN
@@ -2102,6 +2188,21 @@ fn half_to_f32_bits(h: u16) -> u32 {
 /// Largest number of instructions in the arms of one if-converted branch (both arms always run).
 pub const IF_LIMIT: usize = 96;
 
+/// Whether a load may run though its arm is not taken: in a fragment function only, and at a constant offset of a parameter only. Such a word is read by the
+/// CPU for the draw's constant block, which refuses a buffer too short for it; any other load is the GPU's own and could leave its buffer.
+fn hoistable(m: &Module, body: &metal2vulkan_air::ir::Body, stage: Stage, k: &metal2vulkan_air::ir::InstKind) -> bool {
+    use metal2vulkan_air::ir::InstKind;
+    let InstKind::Load { ptr, volatile: false, atomic: None, .. } = k else { return false };
+    let mut p = *ptr;
+    while let Value::Inst(id) = p {
+        match body.insts.iter().find(|(i, _)| *i == id).map(|x| &x.1.kind) {
+            Some(InstKind::Gep { base, indices, .. }) if indices.iter().all(|i| matches!(i, Value::Const(c) if matches!(m.consts().get(*c).map(|c| &c.value), Some(Const::Int(_) | Const::Null)))) => p = *base,
+            _ => return false,
+        }
+    }
+    stage == Stage::Fragment && matches!(p, Value::Arg(_))
+}
+
 fn pure_inst(k: &metal2vulkan_air::ir::InstKind) -> bool {
     use metal2vulkan_air::intrinsics::AirIntrinsic as A;
     use metal2vulkan_air::ir::{BinOp as ABin, Callee, InstKind};
@@ -2121,12 +2222,13 @@ fn pure_inst(k: &metal2vulkan_air::ir::InstKind) -> bool {
         | InstKind::InsertElement { .. }
         | InstKind::ShuffleVector { .. }
         | InstKind::Phi { .. }
+        | InstKind::Gep { .. }
         | InstKind::Br { .. }
         | InstKind::CondBr { .. } => true,
         InstKind::Call(c) => matches!(
             &c.callee,
             Callee::Air {
-                op: A::Math(_) | A::Convert(_) | A::Pack(_) | A::BoolReduce(_),
+                op: A::Math(_) | A::Convert(_) | A::Pack(_) | A::BoolReduce(_) | A::Derivative(_),
                 ..
             }
         ),
@@ -2136,9 +2238,11 @@ fn pure_inst(k: &metal2vulkan_air::ir::InstKind) -> bool {
 
 /// A branch from `cur` on a computed condition that can become selects exactly: the blocks between the branch and
 /// its join (arms of any number of blocks, nested branches included, converted inside out by the walk) only compute
-/// (no memory access, no call but pure math/convert/pack/bool-reduce intrinsics, no integer division), hold at most
+/// (no memory access but the loads of [`hoistable`], no call but pure math/convert/pack/bool-reduce intrinsics, no integer division), hold at most
 /// IF_LIMIT instructions, have no loop and leave only through the join. Returns the join, or None (refused as before).
 fn if_region(
+    m: &Module,
+    stage: Stage,
     body: &metal2vulkan_air::ir::Body,
     cur: metal2vulkan_air::ir::BlockId,
     t: metal2vulkan_air::ir::BlockId,
@@ -2205,7 +2309,7 @@ fn if_region(
             .iter()
             .filter(|(id, _)| *id >= blk.start && *id < blk.end)
         {
-            if !pure_inst(&inst.kind) {
+            if !pure_inst(&inst.kind) && !hoistable(m, body, stage, &inst.kind) {
                 return Err(impure_kind(&inst.kind));
             }
             n += 1;

@@ -1302,6 +1302,87 @@ fn small_branches_become_selects() {
     }
 }
 
+/// `h * (flag ? s.rgb * s.a : s.rgb), s.a`: the captured `s.rgb * (s.a * x + y) * z, s.a` (learn4, and blind at tile word 2 in learn8) with x and y made of
+/// the draw's flag. In f32, so off by at most one: the program says so of itself. Another use of the flag or of the sample is another shader.
+#[test]
+fn premultiply_by_a_flag() {
+    use smelt_shaderc::ir::{BinOp, Cmp, Input, Op, Output, Scalar, Soft, Stage, Ty};
+    use smelt_shaderc::isel::{in_f32, BlockWord, ColourState};
+    let (f32_, i32_, bool_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32), Ty::scalar(Scalar::Bool));
+    // `alpha`: the channel premultiplied with; `flags`: the mask of each colour channel's flag; `test`: the comparison with 0; `bias`: from a buffer
+    let build = |alpha: u8, masks: [u32; 3], test: Cmp, bias: bool| {
+        let mut f = Func { name: "premul".into(), stage: Stage::Fragment, insts: vec![] };
+        let k = |f: &mut Func, x: u32| f.push(i32_, Op::Const(vec![Some(x)]));
+        let coord = [0, 1].map(|comp| f.push(f32_, Op::Input { input: Input::Varying { key: "uv".into(), flat: false, persp: false }, comp }));
+        let at = k(&mut f, 0);
+        let bias = if bias { f.push(f32_, Op::LoadBuf { binding: 2, offset: at }) } else { f.push(f32_, Op::Const(vec![Some(0.5f32.to_bits())])) };
+        let s: Vec<_> = (0..4).map(|comp| f.push(f32_, Op::Sample { texture: 0, sampler: 0, coord, lod: None, bias: Some(bias), offset: None, comp })).collect();
+        let at = k(&mut f, 148);
+        let h = f.push(f32_, Op::LoadHalf { binding: 1, offset: at });
+        for c in 0..3 {
+            let (at, mask, zero) = (k(&mut f, 152), k(&mut f, masks[c]), k(&mut f, 0));
+            let v = f.push(i32_, Op::Soft(Soft::LoadInt { binding: 1, bits: 8 }, vec![at]));
+            let v = f.push(i32_, Op::Bin(BinOp::And, v, mask));
+            let on = f.push(bool_, Op::Cmp(test, v, zero));
+            let m = f.push(f32_, Op::Bin(BinOp::FMul, s[c], s[alpha as usize]));
+            let v = f.push(f32_, Op::Select(on, m, s[c]));
+            let v = f.push(f32_, Op::Bin(BinOp::FMul, h, v));
+            f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: c as u8, val: v });
+        }
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: 3, val: s[3] });
+        passes::optimise(&f).unwrap()
+    };
+    let f = build(3, [1; 3], Cmp::INe, true);
+    let one = 1f32.to_bits();
+    for (blend, tile_word, names) in [(false, 0, vec!["learn4/out/f_pm_mad"]), (true, 0, vec!["learn4/out/f_pm_mad_bl"]), (false, 2, vec!["learn8/out/f_t2_pm_mad", "learn8/out/f_t3_pm_mad"]), (true, 2, vec!["learn8/out/f_t2_pm_mad_bl", "learn8/out/f_t3_pm_mad_bl"])] {
+        let c = ColourState { tile_word, ..if blend { PREMUL } else { OPAQUE } };
+        let p = varying::select_pixel_for(&f, &c).unwrap();
+        for n in names {
+            let Some(d) = capture(n) else { return };
+            assert_eq!(pixel_words(&d, p.words.len()), (p.words.clone(), p.doutu_hi), "{n}");
+            let i = varying::douti_block(&p.state.issues).unwrap();
+            assert_eq!(words(&d, 0xda_0001_dc80, i.len()), i, "{n}");
+        }
+        let flag = |set| BlockWord::Flag { binding: 1, byte: 152, bits: 8, mask: 1, set };
+        assert_eq!((p.block_reg, &p.block[..]), (12, &[flag([one, 0]), flag([0, one]), BlockWord::HalfToF32 { binding: 1, byte: 148 }, BlockWord::F32 { binding: 2, byte: 0 }][..]));
+        assert!(in_f32(&p.block));
+    }
+    // a bias written in the shader is a constant of the block, here and in the shapes of one sample
+    assert_eq!(varying::select_pixel_for(&build(3, [1; 3], Cmp::INe, false), &OPAQUE).unwrap().block[3], BlockWord::Bits(0.5f32.to_bits()));
+    let mut g = sample_outputs(shape([0, 1, 2, 3], false), "a_uv", "b_col");
+    let id = varying::select_pixel_for(&g, &OPAQUE).unwrap();
+    assert!(!in_f32(&id.block));
+    for i in &mut g.insts {
+        if matches!(i.op, Op::LoadBuf { .. }) { i.op = Op::Const(vec![Some(0)]) }
+    }
+    let made = varying::select_pixel_for(&g, &OPAQUE).unwrap();
+    assert_eq!((made.words, made.block), (id.words, vec![BlockWord::Bits(0); 2]));
+    // another shader: refused by name
+    let refusal = |f: &Func, c: &ColourState| varying::select_pixel_for(f, c).map(|p| p.words).unwrap_err().to_string();
+    for (what, g) in [("another channel", build(0, [1; 3], Cmp::INe, true)), ("another flag for one channel", build(3, [1, 1, 2], Cmp::INe, true)), ("the flag the other way", build(3, [1; 3], Cmp::IEq, true))] {
+        assert!(refusal(&g, &OPAQUE).contains("8/16-bit"), "{what}");
+    }
+    assert!(refusal(&f, &ColourState { format: "RGBA8Unorm", ..OPAQUE }).contains("BGRA8 only"));
+}
+
+/// A load behind a branch runs without it only where the CPU reads it for the draw: a fragment function, a constant offset. A kernel's bounds
+/// check, and any computed offset, keep the branch and are refused by name.
+#[test]
+fn a_load_stays_behind_its_branch_on_the_gpu() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::Output;
+    let g = passes::optimise(&compile("p_ifload").unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    for (x, want) in [(0.75f32, 9.0f32), (0.25, 0.25)] {
+        let mut env = Env::default();
+        env.buffers.insert(0, [x, 0.0, 0.0, 9.0].map(f32::to_bits).to_vec());
+        assert_eq!(run(&g, &env, None).unwrap().outputs[&(Output::Color { target: 0 }, 0)], want.to_bits());
+    }
+    for n in ["p_ifload_dyn", "k_ifload"] {
+        let e = compile(n).expect_err(n).to_string();
+        assert!(e.contains("arm with memory access"), "{n}: {e}");
+    }
+}
+
 /// Premultiplied over: the varying move form gets the blended write (capbl bl3), nothing else changes; other
 /// programs and formats are refused by name.
 #[test]

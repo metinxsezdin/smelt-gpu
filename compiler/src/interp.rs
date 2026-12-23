@@ -145,6 +145,7 @@ pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, E
                 }
                 Some(half_to_f32(b[(o / 4) as usize] >> (8 * (o % 4)) & 0xffff))
             }
+            Op::Soft(what, _) => return Err(Error::Interp(what.refusal().into())),
             Op::StoreBuf {
                 binding,
                 offset,

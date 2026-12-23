@@ -347,6 +347,7 @@ pub struct FragProgram {
 /// The general back end first, the old selection as fallback when it refuses. Both refusals are named when both
 /// refuse.
 pub fn select_fragment_prog(f: &Func, t: FragTarget) -> Result<FragProgram, Error> {
+    crate::passes::soft(f)?;
     if f.insts.iter().any(|i| {
         matches!(
             i.op,
@@ -782,8 +783,8 @@ pub fn single_sample(f: &Func) -> Option<Result<SingleSample, Error>> {
             ));
         }
         let b = bias.ok_or_else(|| unsup("single sample without bias: not this form"))?;
-        if uniform_word(f, b).is_none() {
-            return Err(unsup("single sample: bias that is not a uniform word"));
+        if uniform_word(f, b).is_none() && const_bits(f, b).is_none() {
+            return Err(unsup("single sample: bias that is neither a uniform word nor a constant"));
         }
         let mut outs = [SingleOut::Other; 4];
         for x in &f.insts {
@@ -899,24 +900,121 @@ pub enum BlockWord {
     HalfToF32 { binding: u32, byte: u32 },
     /// A constant of the shader (f32 bits).
     Bits(u32),
+    /// One of two constants, by a flag of the draw: the first if any bit of `mask` is set in the `bits`-bit integer there.
+    Flag { binding: u32, byte: u32, bits: u8, mask: u32, set: [u32; 2] },
+}
+
+/// Per-pixel program of `s.rgb * (s.a * x + y) * z, s.a` without perspective, x y z and the bias in registers 12 to 15 [learn4 pm_mad, pm_mad_bl;
+/// at tile word 2 with one and two targets behind, blind, every bit: learn8]. -> words, temporaries
+fn premul_program(blend: bool) -> (Vec<u32>, u32) {
+    let mut w = vec![0xa000_804c, 0x3008_303e, 0xc040_0d60, 0x0e5c_4729, 0x8040_0801, 0xc400_868d, 0xc444_87bd, 0x4404_87ad, 0x8040_0809];
+    w.extend(if blend {
+        [0x0418_1685, 0x0040_0808, 0x8000_0c00, 0x0458_1685, 0x0040_080c, 0x8000_0d00, 0x0418_1695, 0x0040_080c, 0x8000_0c00, 0x04a2_ce13, 0x0040_0a08, 0x8000_0d00].to_vec()
+    } else {
+        [0x8418_1685, 0x0458_1685, 0x0040_080c, 0x8000_0500, 0x0418_1695, 0x8040_080c, 0x04a2_ce13, 0x0040_0a08, 0x8000_0500].to_vec()
+    });
+    w.extend([0x8001_01dc, if blend { 0xf4b3_286a } else { 0x8013_686a }, 0x8000_031c]);
+    (w, 4)
+}
+
+/// `h * (flag ? s.rgb * s.a : s.rgb), s.a`, the flag a bit of an integer of the draw: iOS premultiplies so a texture that is not. The captured
+/// [`premul_program`] with x = flag, y = 1 - flag, z = h.
+///
+/// **In f32, off by at most one:** iOS multiplies twice in half and rounds twice; with the flag set and h other than 1 about 0.5 % of all values differ by one
+/// step of 255, none by more. So it is no equal program ([`in_f32`]).
+pub fn premul_flag_program(f: &Func, c: &ColourState) -> Option<Result<SinglePixel, Error>> {
+    let op = |v: V| &f.insts[v as usize].op;
+    let sample = |v: V, comp: u8| matches!(op(v), Op::Sample { comp: k, .. } if *k == comp);
+    // nonzero test of (integer & mask), either way round
+    let flag = |v: V| -> Option<(u32, u32, u8, u32)> {
+        let Op::Cmp(crate::ir::Cmp::INe, a, b) = *op(v) else { return None };
+        let x = if const_bits(f, b) == Some(0) { a } else if const_bits(f, a) == Some(0) { b } else { return None };
+        let (x, mask) = match *op(x) {
+            Op::Bin(BinOp::And, a, b) => (if const_bits(f, b).is_some() { a } else { b }, const_bits(f, b).or(const_bits(f, a))?),
+            _ => (x, u32::MAX),
+        };
+        let Op::Soft(crate::ir::Soft::LoadInt { binding, bits }, a) = op(x) else { return None };
+        Some((binding.to_owned(), const_bits(f, a[0])?, *bits, mask))
+    };
+    let mut outs = [None; 4];
+    for i in &f.insts {
+        match &i.op {
+            Op::Output { output: Output::Color { target: 0 }, comp, val } if *comp < 4 => outs[*comp as usize] = Some(*val),
+            Op::Output { .. } | Op::StoreBuf { .. } => return None,
+            Op::Soft(what, _) if !matches!(what, crate::ir::Soft::LoadInt { .. }) => return None,
+            _ => {}
+        }
+    }
+    let alpha = outs[3].filter(|&v| sample(v, 3))?;
+    let mut same = None; // factor and flag, one for the three channels
+    for k in 0..3u8 {
+        let Op::Bin(BinOp::FMul, a, b) = *op(outs[k as usize]?) else { return None };
+        let (h, sel) = if half_word(f, a).is_some() { (a, b) } else { (b, a) };
+        let Op::Select(cond, t, e) = *op(sel) else { return None };
+        let Op::Bin(BinOp::FMul, x, y) = *op(t) else { return None };
+        if !(sample(e, k) && ((x, y) == (e, alpha) || (y, x) == (e, alpha))) || *same.get_or_insert((half_word(f, h)?, flag(cond)?)) != (half_word(f, h)?, flag(cond)?) {
+            return None;
+        }
+    }
+    let ((hb, ho), (binding, byte, bits, mask)) = same?;
+    // one sample: a varying's x and y, a bias
+    let Op::Sample { texture, sampler, coord, lod: None, bias: Some(bias), offset: None, .. } = *op(alpha) else { return None };
+    if f.insts.iter().any(|i| matches!(i.op, Op::Sample { texture: t, sampler: s, coord: c, lod, bias: b, offset, .. } if (t, s, c, lod, b, offset) != (texture, sampler, coord, None, Some(bias), None))) {
+        return None;
+    }
+    let var = |v: V| match op(v) {
+        Op::Input { input: Input::Varying { key, flat: false, persp: false }, comp } => Some((key, *comp)),
+        _ => None,
+    };
+    let (u, v) = (var(coord[0])?, var(coord[1])?);
+    if u.0 != v.0 || (u.1, v.1) != (0, 1) {
+        return None;
+    }
+    let bias = uniform_word(f, bias).map(|(binding, byte)| BlockWord::F32 { binding, byte }).or(const_bits(f, bias).map(BlockWord::Bits))?;
+    Some((|| {
+        let blend = c.check()?;
+        if c.format != "BGRA8Unorm" {
+            return Err(unsup(format!("premultiply by a flag on a {} target: captured on BGRA8 only", c.format)));
+        }
+        let (words, doutu_hi) = premul_program(blend);
+        let one = 1f32.to_bits();
+        let word = |set| BlockWord::Flag { binding, byte, bits, mask, set };
+        Ok(SinglePixel { words, block: vec![word([one, 0]), word([0, one]), BlockWord::HalfToF32 { binding: hb, byte: ho }, bias], block_reg: PREMUL_BLOCK_REG, doutu_hi })
+    })())
+}
+
+/// The register of [`premul_flag_program`]'s block.
+pub const PREMUL_BLOCK_REG: u32 = 12;
+
+/// Whether a program computes in f32 what its shader rounds more than once in half, so that a pixel may be off by one step. Such a program is not counted as
+/// one we can draw.
+pub fn in_f32(block: &[BlockWord]) -> bool {
+    block.iter().any(|w| matches!(w, BlockWord::Flag { .. }))
+}
+
+/// (binding, byte) of a half loaded at a constant offset
+fn half_word(f: &Func, v: V) -> Option<(u32, u32)> {
+    match f.insts[v as usize].op {
+        Op::LoadHalf { binding, offset } => Some((binding, const_bits(f, offset)?)),
+        _ => None,
+    }
 }
 
 /// The single-sample program in the fin layout plus its constant block: word 0 = the bias (f32), word 1 = h (half
 /// widened exactly to f32 at commit). The command side DMAs the block where fin's one uniform block lands; the
 /// program reads them where fin_a / fin_rgb do (bias slot 13, h register FIN_H_REG). Other shapes: refused by name.
 pub fn single_sample_program(f: &Func, c: &ColourState) -> Option<Result<SinglePixel, Error>> {
+    // a bias written in the shader is a word of the block too: the program reads it where it reads a uniform one
     let bias = f.insts.iter().find_map(|x| match x.op {
-        Op::Sample { bias: Some(b), .. } => uniform_word(f, b),
+        Op::Sample { bias: Some(b), .. } => uniform_word(f, b)
+            .map(|(binding, byte)| BlockWord::F32 { binding, byte })
+            .or_else(|| const_bits(f, b).map(BlockWord::Bits)),
         _ => None,
     });
     single_sample(f).map(|r| {
         let mut s = r?;
         s.blend = c.check()?;
-        let (bb, bo) = bias.ok_or_else(|| unsup("single sample: bias not a uniform word"))?;
-        let bw = BlockWord::F32 {
-            binding: bb,
-            byte: bo,
-        };
+        let bw = bias.ok_or_else(|| unsup("single sample: bias neither a uniform word nor a constant"))?;
         let h = match s.outs[0] {
             SingleOut::MulHalf(_, hb, ho) => Some(BlockWord::HalfToF32 { binding: hb, byte: ho }),
             _ => None,
@@ -1165,6 +1263,7 @@ pub fn select_fragment(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error>
 
 /// The old per-draw fragment selection (uniform colour programs).
 pub fn select_fragment_old(f: &Func, t: FragTarget) -> Result<Vec<MachineOp>, Error> {
+    crate::passes::soft(f)?;
     if f.stage != Stage::Fragment || !f.is_scalar() {
         return Err(Error::Invalid(
             "select_fragment needs an optimised scalar fragment function".into(),
@@ -1481,6 +1580,7 @@ fn sorted(a: u8, b: u8) -> (Reg, Reg) {
 
 /// Our groups for the batch 3 shell (T0 first), for an optimised scalar kernel of the form above.
 pub fn select_shell_kernel(f: &Func) -> Result<Vec<MachineOp>, Error> {
+    crate::passes::soft(f)?;
     if f.stage != Stage::Kernel || !f.is_scalar() {
         return Err(Error::Invalid(
             "select_shell_kernel needs an optimised scalar kernel".into(),
