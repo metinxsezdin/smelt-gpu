@@ -623,3 +623,18 @@ Scheduling, over the distinct programs of cap3 to cap22, c23vs, valu4 and learn1
 | start's high word | twice the number of temporaries (bank T) | 286 of 286; supersedes "no rule" for `doutu_hi` |
 | stream w23, bits 22 up | registers of bank V, in twos, at least all that are used | no exception; 9 programs have one more than they use |
 This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled coordinate, and bit 20 of the second half output.
+
+## 2026-12-23, later: programs made group by group (`compiler/src/vgen.rs`), `SMELT_UI_VERT=4`
+- **learn9** (124 vertex programs). `vdec.py` frozen (e99e8696) before anything was opened: 22 equal, 4 misread, 98 open by name. After the changes read from the even half (values handed on as in
+  fragments, a test against zero, a second maximum, the reader's second binding): 111 equal, 0 misread, 13 open (reciprocal, roots, bits as integers, the vertex number). On the held half the
+  frozen one had 14 equal and 0 misread, the changed one 53, later 54. A script of mine then printed at least three programs of the held half: it counts as seen from there on.
+- **The encoder** (`Group::words`) gives 2,203 groups of captured programs again, bit for bit, read by a separate reader in the test.
+- **Multiply and add apart** (`apart`): the six matrix forms equal `v9_pp_*` word for word (492 words), start included. iOS's live programs have the same separate operations (16 multiplies and 12
+  additions for the matrix, 2 and 2 for a coordinate, no fused one), so `uivert` uses these now. The fused ones stay for a shader that states fused operations.
+- **Everything else** (`select`): results go to fetched registers nobody reads any more, then to temporaries; waits and marks by the rules of the table above; `check` holds the finished program to them
+  once more. Against the shader's own IR in software: path blit and path rect on 200 inputs each, 2,167 random programs, the same bits. Not the vendor's words, and not run on the GPU yet.
+- **Start's high word**: temporaries in twos (0, 1, 2, 3 temporaries give 0, 2, 2, 4; 411 programs), not one by one as the table above says.
+- **Instance rate** (`v9_in_*`): the second fetch word has bit 15, the data have both strides, {address, size} and control of each; the draw record has the instances in word 1 and the first instance in word
+  3. The data are the same for 2, 3 and 4 instances. `uivert` fetches a mask per vertex from a page of ours and the record per instance; more than 256 vertices are refused.
+- **Halves**: arithmetic in half in a vertex function is refused (`half-rounding`), a half from a float vertex format too. iOS's functions here only move halves.
+- Dumped passes (2026-12-23 05:50): 804 of 812 draws at level 4, all but `std_vert0` (6, not lowered) and two that keep the colour's alpha alone. path_rect is in one dump, which the test cannot make again.
