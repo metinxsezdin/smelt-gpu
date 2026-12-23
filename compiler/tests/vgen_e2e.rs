@@ -528,3 +528,36 @@ fn an_undefined_varying_is_refused_unless_it_is_dropped() {
     println!("VGEN std_vert0_lph: whole refused ({}), position alone {} words, start {:?}", whole.1.unwrap(), p.words.len(), p.doutu_hi);
     assert!(p.doutu_hi.is_some());
 }
+
+/// A colour's alpha alone: iOS's function with a coordinate, as the driver has it where the fragments read no more of the colour. The vendor's twin (learn9 `v9_mv_p_uv_w`) moves the same half.
+#[test]
+fn a_colours_alpha_alone() {
+    use smelt_shaderc::vertex::{alpha_alone, drop_dead_varyings};
+    use smelt_shaderc::vgen::moves_high_half;
+    const BLOB: &str = "255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad";
+    let Some(blob) = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join("idroid-m0/run1/blobs").join(BLOB)).ok()) else { return println!("SKIP: no recording") };
+    let consts = [(0, 53, vec![0]), (3, 49, vec![0]), (46, 53, vec![0]), (53, 49, vec![1]), (54, 49, vec![0])];
+    let (f, l) = air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 31), (1, 29), (2, 29), (3, 27)], None).unwrap();
+    let mut keys: Vec<String> = vec![];
+    for i in &f.insts { if let Op::Output { output: Output::Varying { key }, .. } = &i.op { if !keys.contains(key) { keys.push(key.clone()) } } }
+    let live: Vec<String> = keys.iter().filter(|k| k.contains("texcoord0A") || k.contains("color")).cloned().collect();
+    let g = drop_dead_varyings(&f, &live);
+    let used: Vec<u32> = g.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location), _ => None }).collect();
+    let mut m = l.clone();
+    m.attr_words.retain(|a| used.contains(&a.0));
+    let (h, n, colour) = alpha_alone(&g, &m).unwrap();
+    let p = same("alpha alone", &h, &n, 60);
+    println!("VGEN alpha alone: {} words, {} outputs, varyings {:?}, fetch {:?}", p.words.len(), p.outputs, p.varyings.iter().map(|v| v.comps).collect::<Vec<_>>(), p.fetch);
+    assert_eq!((colour, p.outputs, p.varyings.iter().map(|v| v.comps).sum::<u8>()), (3, 7, 3));
+    let reg = p.fetch.iter().find(|a| a.location == 3).unwrap().ao as u8;
+    let slot = p.varyings.iter().find(|v| v.comps == 1).unwrap().first_slot;
+    assert!(moves_high_half(&p.words, reg, slot));
+    // Another register, another output, the low half, another word between, a program that moves something else: no.
+    assert!(!moves_high_half(&p.words, reg ^ 1, slot) && !moves_high_half(&p.words, reg, slot ^ 1) && !moves_high_half(&[], reg, slot));
+    let Ok(sp) = std::env::var("PVRSP") else { return };
+    let words = |n: &str| captured(&Path::new(&sp).join(format!("learn9/out/{n}.va.ta3d"))).map(|g| g.concat());
+    if let Some(w) = words("v9_mv_p_uv_w") { assert!(moves_high_half(&w, 6, 6), "the vendor's twin"); }
+    if let Some(w) = words("v9_mv_p_w") { assert!(moves_high_half(&w, 4, 4)); }
+    if let Some(w) = words("v9_bl_f") { assert!(!moves_high_half(&w, 8, 4), "its red is the low half"); }
+    if let Some(w) = words("v9_pp_p_a") { assert!((0..8).all(|s| (0..16).all(|r| !moves_high_half(&w, r, s)))); }
+}

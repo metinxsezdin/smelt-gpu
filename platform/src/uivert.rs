@@ -5,7 +5,7 @@
 //!   `1`: position times the matrix, and a colour moved (the program HM1 ran on the GPU as ours). `2`: also one scaled coordinate alone.
 //!   `3`: every form a capture holds whole (`vertex::VertexProgram::doutu_hi`): the matrix alone, two coordinates, coordinates and colour, and
 //!   coordinates the fragment reads with perspective. `4`: also what our compiler makes group by group (`vgen::select`): path blit, path rect, sdf filter. `5`: also path cubic,
-//!   without the instance number (`passes::path_steps`). `6`: also `displayPresentVertex`, whose two loads by the vertex number are a fetch of two buffers.
+//!   without the instance number (`passes::path_steps`). `6`: also a colour of which the fragments read the alpha alone, and `displayPresentVertex`, whose two loads by the vertex number are a fetch of two buffers.
 //!   Every multiply and add is rounded by itself where the shader states them so (`vgen::apart_of`), as iOS's shaders do through Vulkan: the same bits.
 //! - `SMELT_UI_AIR=dir`: iOS's metallibs, as for `uiown`.
 //!
@@ -370,6 +370,8 @@ struct Candidate {
     fetch: Fetch,
     /// A capture holds the whole program; else it is made group by group.
     captured: bool,
+    /// It has the last component alone of a colour: the register its word is fetched to, and the output. The vendor's program must do the same.
+    alpha: Option<(u8, u8)>,
 }
 
 impl Vert {
@@ -412,7 +414,7 @@ impl Vert {
                                 (q.words.clone(), q.doutu_hi.unwrap(), first as u8, q.shared_dmas.iter().flat_map(|d| (0..d.words).map(|i| BlockWord::F32 { binding: d.binding, byte: d.offset + 4 * i })).collect())
                             }
                         };
-                        found.push(Candidate { words, hi, outputs: q.outputs as u32, varyings: q.varyings.iter().map(|v| v.comps).collect(), registers: q.input_words, data: Data { block, reg: reg as u32, least: vec![] }, live, fetch, captured: true });
+                        found.push(Candidate { words, hi, outputs: q.outputs as u32, varyings: q.varyings.iter().map(|v| v.comps).collect(), registers: q.input_words, data: Data { block, reg: reg as u32, least: vec![] }, live, fetch, captured: true, alpha: None });
                     }
                     other => {
                         if let Err(e) = other { why = plain(e) }
@@ -428,11 +430,32 @@ impl Vert {
                                 let mut block = q.block;
                                 if block.is_empty() { block.push(BlockWord::Bits(0)) }
                                 found.push(Candidate { words: q.words, hi: q.doutu_hi, outputs: q.outputs as u32, varyings: q.varyings.iter().map(|v| v.comps).collect(), registers: q.registers as u32,
-                                    data: Data { block, reg: vgen::BLOCK_REG as u32, least }, live, fetch, captured: false });
+                                    data: Data { block, reg: vgen::BLOCK_REG as u32, least }, live, fetch, captured: false, alpha: None });
                             }
                             Err(e) => why = plain(e),
                         }
                     }
+                }
+            }
+            // A colour of which the fragments read the alpha alone: the driver hands on no more.
+            if self.level >= 6 {
+                for set in 1..1u32 << keys.len() {
+                    let live: Vec<String> = keys.iter().enumerate().filter(|(i, _)| set >> i & 1 == 1).map(|(_, k)| k.clone()).collect();
+                    let g = vertex::drop_dead_varyings(&all, &live);
+                    let used: BTreeSet<u32> = g.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location), _ => None }).collect();
+                    let mut l = layout.clone();
+                    l.attr_words.retain(|a| used.contains(&a.0));
+                    let Some((g, l, colour)) = vertex::alpha_alone(&g, &l) else { continue };
+                    let Ok(q) = vgen::select(&g, &l) else { continue };
+                    q.check().map_err(|e| format!("vert-compile: {e}"))?;
+                    // Its second word, four bytes on.
+                    let places = |a: &AttrFetch| attributes.iter().find(|x| x.0 == a.location as u64).map(|x| (a.ao as u32, a.words as u32, x.2 as u32 + if a.location == colour { 4 } else { 0 }));
+                    let Some(fetch) = q.fetch.iter().map(places).collect::<Option<Vec<_>>>() else { continue };
+                    let Some(reg) = q.fetch.iter().find(|a| a.location == colour).map(|a| a.ao as u8) else { continue };
+                    let Some(slot) = q.varyings.iter().find(|v| v.comps == 1).map(|v| v.first_slot) else { continue };
+                    if q.varyings.iter().filter(|v| v.comps == 1).count() != 1 { continue }
+                    found.push(Candidate { words: q.words, hi: q.doutu_hi, outputs: q.outputs as u32, varyings: q.varyings.iter().map(|v| v.comps).collect(), registers: q.registers as u32,
+                        data: Data { block: q.block, reg: vgen::BLOCK_REG as u32, least: vec![] }, live, fetch: Fetch::Vendors(fetch), captured: false, alpha: Some((reg, slot)) });
                 }
             }
             if found.is_empty() { Err(why) } else { Ok(found) }
@@ -472,6 +495,7 @@ fn start(p: &multi::Pipeline) -> Result<[u32; 2], String> {
 
 /// The least `SMELT_UI_VERT` that takes the program.
 fn level(q: &Candidate, varyings: u32) -> u32 {
+    if q.alpha.is_some() { return 6 }
     if !q.captured { return match q.fetch { Fetch::Vertices(_) => 6, Fetch::Instances(Instances { stepped: true, .. }) => 5, _ => 4 } }
     match (&q.varyings[..], components(varyings)[0]) {
         ([4], 0) => 1,
@@ -507,7 +531,9 @@ fn put(programs: &mut Programs, made: &mut Pipe, found: &[Candidate], most: u32)
     let fits: Vec<&Candidate> = found.iter().filter(|c| {
         // The vendor's program fetches the same words to the same registers, or, where ours comes with instances, nothing: it loads them.
         let fetch = match &c.fetch { Fetch::Vendors(f) => fetches(&pl.fetch, f) && v[3] >> 22 == c.registers.div_ceil(2), _ => pl.fetch.bindings.is_empty() };
-        c.outputs + point as u32 == theirs && c.outputs - 4 == iterated && fetch
+        // Which component it is, the vendor's own program says.
+        let same = c.alpha.is_none_or(|(from, slot)| start(pl).ok().and_then(|s| programs.blocks.iter().find(|b| b.0 == USC + ((s[0] as u64) << 2))).is_some_and(|b| vgen::moves_high_half(&b.1, from, slot)));
+        c.outputs + point as u32 == theirs && c.outputs - 4 == iterated && fetch && same
     }).collect();
     let [c] = fits[..] else {
         return Err(format!("vert-varyings: {} of {} sets of varyings are the vendor's ({theirs} outputs, {:08x})", fits.len(), found.len(), pl.state.varyings));

@@ -406,6 +406,34 @@ pub fn drop_dead_varyings(f: &Func, live: &[String]) -> Func {
     crate::passes::dce(&g)
 }
 
+/// The function with the last component alone of a varying that hands on a half4 attribute (a colour's alpha, where the fragments read no more), if it has one, and that is all its use of the
+/// attribute: the varying has one component then, and the attribute is its second word alone. -> function, layout, the attribute.
+pub fn alpha_alone(f: &Func, l: &Layout) -> Option<(Func, Layout, u32)> {
+    let half = |v: u32| match &f.insts[v as usize].op {
+        Op::Input { input: Input::VertexAttr { location }, comp } if l.half_attrs.contains(location) && l.attr_words.contains(&(*location, 2)) => Some((*location, *comp)),
+        _ => None,
+    };
+    let of = |i: &crate::ir::Inst| match &i.op { Op::Output { output: Output::Varying { key }, comp, val } => half(*val).map(|(a, c)| (key.clone(), *comp, a, c)), _ => None };
+    let (key, _, location, _) = f.insts.iter().find_map(of)?;
+    let mut moved: Vec<(u8, u8)> = f.insts.iter().filter_map(of).filter(|x| x.0 == key && x.2 == location).map(|x| (x.1, x.3)).collect();
+    moved.sort();
+    // The four of them as they are, and no other output or operation that reads the attribute.
+    if moved != [(0, 0), (1, 1), (2, 2), (3, 3)] { return None }
+    let of_it: Vec<u32> = (0..f.insts.len() as u32).filter(|v| half(*v).is_some_and(|x| x.0 == location)).collect();
+    if f.insts.iter().filter(|i| i.op.operands().iter().any(|v| of_it.contains(v))).count() != 4 { return None }
+    let mut g = f.clone();
+    for i in &mut g.insts {
+        match &mut i.op {
+            Op::Output { output: Output::Varying { key: k }, comp, .. } if *k == key => if *comp == 3 { *comp = 0 } else { i.op = Op::Const(vec![None]) },
+            Op::Input { input: Input::VertexAttr { location: a }, comp } if *a == location && *comp == 3 => *comp = 1,
+            _ => {}
+        }
+    }
+    let mut m = l.clone();
+    for w in &mut m.attr_words { if w.0 == location { w.1 = 1 } }
+    Some((crate::passes::dce(&g), m, location))
+}
+
 pub fn select_vertex(f: &Func, l: &Layout) -> Result<VertexProgram, Error> {
     crate::passes::soft(f)?;
     if f.stage != Stage::Vertex || !f.is_scalar() {
