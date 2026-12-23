@@ -156,7 +156,7 @@ reads through Vulkan. So a small process brings the whole of steps 1 and 2 plus 
 - Whether a kick of ours can wait for a fence on the GPU (step 2), and what the camera needs.
 - How much of the GPU time in 1a is Smelt's own disturbance: no run with the same use and the hook off was compared.
 
-## 6. Design for step 4: a ring of our own buffers instead of the swapchain (2026-12-23, read in the sources, nothing built)
+## 6. Design for step 4: a ring of our own buffers instead of the swapchain (2026-12-23; R1 is built and tested offline, not run)
 **In short.** The app needs no change. gpu-host needs none for the first step either: it touches its pictures only through eight `AImageReader_*`/`AImage_*` calls, and our library is first in its
 link order, so all eight can be ours, as two of them are today [C hybrid-lib/src/reader.rs; `readelf` of the built gpu-host: the eight are unversioned; the `AHardwareBuffer_*` ones are versioned and stay the platform's].
 We hand gpu-host an image that is really a buffer of our ring; it sends, holds and releases it like any other. One small patch in reims comes only with the second step.
@@ -175,10 +175,11 @@ So the answer to "what the screen's colour space needs" is: nothing from us, the
 ### 6b. The ring
 - **Buffers:** `AHardwareBuffer_allocate`, 780x1740, RGBA8, the usage the reader's buffers have now (`0x100 | 0x800 | screen::USAGE`): the same linear layout with rows of 800 pixels that shadow117 to 132 drew into.
   The layout is read from each buffer and refused by name if it differs. About 5.6 MB each.
-- **How many:** 6. gpu-host's comment names 5 to 6 pictures out at once at 120 Hz. Ring and swapchain together must stay within the app's 16 ids, or the app throws out a buffer that is still in use.
-- **A slot** is free, being drawn, or out (with gpu-host). `AImage_deleteAsync` on our image makes it free and leaves its release fence in the slot. That fence is waited for on the CPU before we draw into the slot again;
+- **How many:** 6 at most. gpu-host's comment names 5 to 6 pictures out at once at 120 Hz. Ring and swapchain together must stay within the app's 16 ids, or the app throws out a buffer that is still in use. How many the swapchain has is
+  the driver's to say (more than the 8 gpu-host may hold) and in no log I can read, so the ring counts them from the first frame, waits until 60 frames brought no new one, and takes what is left of 16.
+- **A slot** is free, being drawn, or out (with gpu-host). `AImage_deleteAsync` on our image makes it free and leaves its release fence in the slot. Before we draw into the slot again that fence must have signalled; nobody waits for it, another slot is taken;
   a kick of ours that waits for a fence is not decoded (step 2).
-- **No free slot:** never wait. That frame is Vulkan's.
+- **No free slot:** never wait. That frame goes the way it goes without the ring.
 - **The fence to the app:** none (-1), as our kick is waited for before the picture is handed over, as today. Handing over our own fence unwaited is a later gain, not needed here.
 - **A deleted reader:** its slots that are still out are not used again. Their buffers are released and new ones allocated, so no id the app may know comes back with another picture.
 - **Our images** are pointers into our own table, looked up by address; anything else goes to the platform's call unchanged.
@@ -199,10 +200,40 @@ R2's open points, to settle before its patch is written:
 ### 6d. Switches and safety
 - `SMELT_RING=1`, only together with `SMELT_SCREEN=1`; off by default. R2 has its own, `SMELT_RING_ALONE=1`, and starts after 30 frames in a row as `SMELT_ALONE` does.
 - **Both need the user's yes for each run: this is replace mode**, since what is on the glass is ours.
-- One wrong thing turns the ring off for the session, with its reason in the log: a hang or a fault, a buffer of another layout, a release for a slot that is not out, a release fence that does not come within 100 ms.
+- One wrong thing turns the ring off for the session, with its reason in the log: a hang or a fault, a buffer of another layout, a release for a slot that is not out, a release fence that has not come 100 ms after the release.
   Vulkan's swapchain stays alive throughout, so the next frame is simply its own.
-- The log each 100 frames: frames from the ring, frames without a free slot, the longest wait for a release fence, slots out.
-- **Offline first:** the slot table and the eight calls against a fake platform (release out of order, release twice, reader deleted with slots out, no free slot, a platform image in between). The run must then show:
+- The log each 100 frames: frames from the ring, frames without a free slot, buffers beside the window's (whose number we then know), out now and at most.
+- **R1 as built:** the table is `platform/src/ring.rs`, tested on the Mac against a fake platform (1,000 frames, releases out of order, twice and late, a reader deleted with buffers out, no free slot, another size or layout,
+  a fault). `hybrid-lib/src/reader.rs` answers five of the eight calls (new reader, acquire, buffer, delete image, delete reader); the other three need nothing. Not tested offline: whether `AHardwareBuffer_allocate` gives this process the
+  reader's layout (another one turns the ring off, by name), and how the app and the compositor take two families of buffers in turn.
+- **The first run:** `ALONE=0 MARK=1`, so that any frame the ring misses is a whole picture of Vulkan's. It must show:
   500 frames in a row from the ring, 0 unknown releases, 4 screenshots with iOS's picture and the green mark, crash 0; then the app closed and opened once with pictures out.
 
 No diff is attached: R1 needs none in iDroid, and R2's open points above decide what its patch looks like.
+
+## 7. What is left beside the render passes (2026-12-23)
+**Counts.** "Tonight" = gpu-host's own lines in the 52 logs of 2026-12-23, 01:48 to 06:06, most of them short Smelt runs from a boot on. They count encoders by process, not what a blit does. "run1" = the recording, all processes
+together: boot = frames before 1245, UI = after. Processes that draw once and end are missing from tonight's lines (section 2).
+**Under iOS Smelt takes none of this today:** the hook offers render passes only [C reims-vgpu-vulkan/src/offload.rs has no blit and no dispatch]. "Proven" below means as a job of ours, iOS off.
+
+| Work | How often | Smelt | What is missing |
+|---|---|---|---|
+| **The two luma kernels** (backboardd) | tonight 163 encoders, 326 dispatches, **all in 2 of 52 runs** (all1 21, all2 142). run1: 10 encoders, all UI | **proven**: iOS's own kernels, three jobs with every word right on the phone (l_16f, l_16f_big, l_8b) | the hook does not offer compute; the kernels' programs still come from Vulkan's compile |
+| **cameracaptured's boot work** | tonight in 50 of 52 runs, a boot: 401 compute encoders, 1,566 dispatches, 242 blits, 351 ms of GPU. run1: 37 kernels from 4 libraries, 2,083 dispatches with the luma ones | **refused**: 3 of the 37 do not convert (2 need imageblocks, 1 a storage texture), the other 34 were never captured. The builder also stops at 3 dispatches a kick; one buffer here has 431 | whether iOS needs it at all: refuse it once and look (step 10). Cheaper than 34 kernels |
+| **Buffer to texture** | run1: 253 at boot, 54 in the UI (40 ASTC, mostly 162x162; 13 full screen, BGRA8 or 554) | **offline only**: words for BGRA8 with sides 8 to 64 and RGBA16F 16x16 and 32x16. ASTC and full screen refused: never captured | no GPU copy at all where our textures lie in rows: the CPU writes them (step 6). Else a capture for ASTC blocks and large sizes |
+| **Buffer to buffer** | run1: 12 at boot, 122 in the UI | not built. One GPU fill proven (`rawfill`) | a CPU copy, once the order around it is ours (step 2) |
+| **Texture to buffer** | run1: 18 at boot, 9 in the UI (8 full screen) | words exist for reading our own targets back, not for iOS's textures | the same as buffer to buffer |
+| **Texture to texture** | run1: 114 at boot, 0 in the UI | not built | boot only: which process, not counted yet |
+| **Mip chains** | run1: 7 at boot, 0 in the UI | not built as a blit. Drawing into a level: proven in shadow (mips2) | a draw per level; not urgent |
+| **Buffer fill, indirect, tile, mesh** | run1: none | - | nothing to do |
+| **Events between command buffers** | run1, UI: 6,111 signals, 2,162 waits | on the CPU only | **needed by every line above** (step 2) |
+
+Blit encoders tonight by process: cameracaptured 12,102; backboardd 1,489 beside 1,115,177 passes (0.13 %; the most in one run 132, step4c); GeneralMapsWidg 975 in 14 runs; MercuryPosterEx 600 (12 a boot); iconservicesage 61; WidgetRenderer_ 53.
+
+**What comes after the UI passes, by this count**
+1. **Order and memory (steps 1 and 2)**, not another kind of work: every blit above becomes a CPU copy or disappears once the textures lie in our rows and we know when they are ready.
+2. **Luma in the hook** is ready to be built but saves little: it ran in 2 of 52 runs. It is worth it for "no Vulkan in this frame", not for speed.
+3. **The camera's boot work is the largest block nobody has** (99 % of tonight's compute encoders), and perhaps not needed. One run that refuses it decides whether 34 kernels must ever be captured.
+
+Not counted yet: sizes and formats of the boot blits, which queue sends the 114 texture copies, passes that only clear, and which group shapes of the camera's kernels the builder takes. The script is ready (`$PVRSP/hybrid/vkfree/census/work.py`); it
+reads run1 again for half a minute.
