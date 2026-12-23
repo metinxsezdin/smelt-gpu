@@ -145,6 +145,7 @@ pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, E
                 }
                 Some(half_to_f32(b[(o / 4) as usize] >> (8 * (o % 4)) & 0xffff))
             }
+            Op::Soft(crate::ir::Soft::RoundHalf, a) => Some(round_half(get(a[0], &ssa, &regs)?)),
             Op::Soft(what, _) => return Err(Error::Interp(what.refusal().into())),
             Op::StoreBuf {
                 binding,
@@ -234,6 +235,20 @@ pub fn run(f: &Func, env: &Env, alloc: Option<&Allocation>) -> Result<Result_, E
         }
     }
     Ok(Result_ { outputs, buffers })
+}
+
+/// f32 bits rounded to the nearest half (ties to even), as f32 bits.
+pub fn round_half(x: u32) -> u32 {
+    let v = f32::from_bits(x);
+    let a = v.abs();
+    if !v.is_finite() || a == 0.0 {
+        return x;
+    }
+    // the step of the halves around it: 2^-24 at least, else 2^-10 of its power of two
+    let e = ((a.to_bits() >> 23) as i32 - 127).max(-14);
+    let step = 2f32.powi(e - 10);
+    let r = (a / step).round_ties_even() * step;
+    (if r >= 65520.0 { f32::INFINITY } else { r }).copysign(v).to_bits()
 }
 
 /// IEEE half bits to f32 bits (exact).

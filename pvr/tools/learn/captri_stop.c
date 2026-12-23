@@ -5,6 +5,7 @@
 #include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 __attribute__((weak)) void pvr_dump(void);
 static VkResult learn_submit(int tex) {
@@ -69,7 +70,23 @@ static void learn_end(VkCommandBuffer cb) {
   if (!getenv("LEARN_DYN")) { vkCmdEndRenderPass(cb); return; }
   PFN_vkCmdEndRendering f = (PFN_vkCmdEndRendering)vkGetDeviceProcAddr(learn_dev, "vkCmdEndRendering"); if (f) f(cb); }
 // c0only=1 (LEARN_C0): iOS's state of a pipeline with three targets: colour 0 as asked for, no blending and write mask 0 on the others
+// inst=N[,F] (LEARN_INST): the attributes behind the first (byte 16 on) come from a second binding, one step per instance, stride 24, over the same
+// buffer; the draw has N instances from F on (at most 4 records fit). iOS's path shapes: a corner mask per vertex, a rectangle and a colour per instance.
+static VkResult learn_pipes_(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p);
 static VkResult learn_pipes(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
+  if (!getenv("LEARN_INST") || n != 1) return learn_pipes_(d, c, n, ci, a, p);
+  VkGraphicsPipelineCreateInfo g = *ci; VkPipelineVertexInputStateCreateInfo v = *ci->pVertexInputState; VkVertexInputAttributeDescription t[4]; int k = atoi(getenv("LEARN_INST"));
+  if (v.vertexBindingDescriptionCount != 1 || v.vertexAttributeDescriptionCount > 4 || k < 1 || k > 4) { printf("FAIL inst -8\n"); fflush(stdout); _exit(7); }
+  VkVertexInputBindingDescription b[2] = {v.pVertexBindingDescriptions[0], {1, 24, VK_VERTEX_INPUT_RATE_INSTANCE}};
+  for (uint32_t i = 0; i < v.vertexAttributeDescriptionCount; i++) { t[i] = v.pVertexAttributeDescriptions[i]; if (t[i].offset >= 16) { t[i].binding = 1; t[i].offset -= 16; } }
+  v.vertexBindingDescriptionCount = 2; v.pVertexBindingDescriptions = b; v.pVertexAttributeDescriptions = t; g.pVertexInputState = &v; printf("INST %s\n", getenv("LEARN_INST"));
+  return learn_pipes_(d, c, n, &g, a, p); }
+static void learn_bind(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *o) {
+  if (!getenv("LEARN_INST") || first || n != 1) { vkCmdBindVertexBuffers(cb, first, n, b, o); return; }
+  VkBuffer v[2] = {b[0], b[0]}; VkDeviceSize f[2] = {o[0], o[0] + 16}; vkCmdBindVertexBuffers(cb, 0, 2, v, f); }
+static void learn_draw(VkCommandBuffer cb, uint32_t v, uint32_t i, uint32_t fv, uint32_t fi) {
+  const char *e = getenv("LEARN_INST"); if (e) { const char *f = strchr(e, ','); i = (uint32_t)atoi(e); fi = f ? (uint32_t)atoi(f + 1) : 0; } vkCmdDraw(cb, v, i, fv, fi); }
+static VkResult learn_pipes_(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
   VkGraphicsPipelineCreateInfo gd; VkPipelineRenderingCreateInfo pr = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = LD.n, .pColorAttachmentFormats = LD.f};
   if (getenv("LEARN_DYN") && n == 1) { gd = *ci; pr.pNext = gd.pNext; gd.pNext = &pr; gd.renderPass = VK_NULL_HANDLE; ci = &gd; }
   // tgt=N (LEARN_TGT): iOS's state of three targets. 1: colour 2 (red) alone written; 2: the same, added; 3: colour 0 premultiplied over and colour 2 written;
@@ -100,4 +117,6 @@ static VkResult learn_device8(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci,
 #define vkCmdBeginRenderPass(cb, bi, c) learn_begin(cb, bi, c)
 #define vkCmdEndRenderPass(cb) learn_end(cb)
 #define vkCreateGraphicsPipelines(d, c, n, ci, a, p) learn_pipes(d, c, n, ci, a, p)
+#define vkCmdBindVertexBuffers(cb, f, n, b, o) learn_bind(cb, f, n, b, o)
+#define vkCmdDraw(cb, v, i, fv, fi) learn_draw(cb, v, i, fv, fi)
 #include SRC

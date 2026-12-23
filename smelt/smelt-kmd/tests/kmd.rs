@@ -1,6 +1,6 @@
 //! Behaviour on the recording transport (no driver, no vendor data).
 
-use smelt_kmd::{Device, Error, MemContext, Place, Recorder, Timeline, TransferContext};
+use smelt_kmd::{Device, Error, MemContext, Place, Recorder, SpillBuffer, Timeline, TransferContext};
 
 fn ids(r: &std::rc::Rc<std::cell::RefCell<Vec<smelt_kmd::Packet>>>) -> Vec<(u32, u32)> {
     r.borrow().iter().map(|p| (p.group, p.func)).collect()
@@ -67,4 +67,42 @@ fn nothing_freed_after_unsignalled_fence() {
     assert_eq!(last, (137, 4), "no destroy, unref or disconnect after the submit");
     assert_eq!(dev.close(), Err(Error::FenceTimeout("TDM")));
     assert_eq!(*ids(&log).last().unwrap(), (137, 4));
+}
+
+/// The spill buffer's three calls, 6.8, 6.15 and 130.1, byte for byte the vendor's in capui2 `x_1000` but for handles, pointers and the process.
+#[test]
+fn the_spill_buffer_s_calls_are_the_vendors() {
+    let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
+    let Ok(log) = std::fs::read(format!("{sp}/capui2/out/x_1000.log")) else { return println!("SKIP: no capui2") };
+    let log = String::from_utf8_lossy(&log);
+    let theirs: Vec<(u32, u32, Vec<u8>)> = log.lines().filter_map(|l| {
+        let (_, l) = l.split_once(" BR ")?;
+        let (g, f) = l.split(' ').next()?.split_once('.')?;
+        let x = l.split("IN=").nth(1)?.split(' ').next()?;
+        Some((g.parse().ok()?, f.parse().ok()?, (0..x.len() / 2).map(|i| u8::from_str_radix(&x[2 * i..2 * i + 2], 16).unwrap()).collect()))
+    }).collect();
+    let at = theirs.iter().position(|c| (c.0, c.1) == (130, 1)).unwrap();
+    let theirs = &theirs[at - 2..=at];
+    let va = u64::from_le_bytes(theirs[1].2[..8].try_into().unwrap());
+    let rec = Recorder::new(false);
+    let log = rec.packets.clone();
+    let dev = Device::connect(Box::new(rec)).unwrap();
+    let before;
+    {
+        let mem = MemContext::new(&dev).unwrap();
+        mem.open_heap(0).unwrap();
+        mem.open_heap(1).unwrap();
+        before = log.borrow().len();
+        SpillBuffer::new(&mem, va, 0x200_0000).unwrap();
+        // The range is taken: nothing of ours can be put there.
+        assert!(mem.alloc(Place::At(va + 0x1000), 0x1000, 0x33, "x").is_err());
+    }
+    let ours: Vec<_> = log.borrow()[before..before + 3].iter().map(|p| (p.group, p.func, p.input.clone())).collect();
+    for (a, b) in ours.iter().zip(theirs) {
+        assert_eq!((a.0, a.1), (b.0, b.1));
+        let mask = |v: &[u8]| smelt_kmd::abi::mask_packet(a.0, a.1, v, true);
+        assert_eq!(mask(&a.2), mask(&b.2), "{}.{}", a.0, a.1);
+    }
+    // Its release was never captured: the heap and the context stay until the disconnect.
+    assert!(!log.borrow()[before + 3..].iter().any(|p| (p.group, p.func) == (6, 10)));
 }

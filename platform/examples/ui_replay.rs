@@ -4,6 +4,9 @@
 //
 //   ui_replay [--dry] [--compare] [--draws A..B] [--chain DISPLAYDIR OUT2] PM4DIR JOBDIR OUT
 //
+// A JOBDIR with a capture.txt is not ours but a capture of the vendor's driver (`capjob.py`): its memory, its TA and 3D commands and its GPU-only
+// buffers as recorded, through our kick, alone: with --compare, --draws or --chain it is refused. Lines, hexadecimal: `target VA BYTES PITCH`, `tails VA BYTES`, `spill VA BYTES`, `gpu VA BYTES FLAGS`.
+//
 // PM4DIR: pm4's files, as `SMELT_HYBRID_PM4`. Only 780x1740 BGRA8 jobs. OUT gets the target's rows. Run on the phone only with iOS shut down.
 //
 // Alone: the target holds 0x5a before the pass, not the earlier picture: a pass that loads shows that where it draws nothing. One submit, no retry.
@@ -66,6 +69,44 @@ fn about(name: &str, s: &Snapshot, d: &Desc, load: bool) {
         s.bufs.iter().map(|b| 4 * b.words.len()).sum::<usize>(), d.layout.image, d.layout.vertex, d.layout.readback, d.layout.state_record);
 }
 
+/// One submit of a capture of the vendor's.
+fn capture(kicker: &ReplayKicker, job: &Snapshot, text: &str, out: &Path) -> Result<i32, (i32, String)> {
+    let (mut desc, mut r, mut pitch) = (kicker.desc.clone(), smelt_platform::pvrexec::Replay::default(), 0);
+    for l in text.lines().filter(|l| !l.is_empty()) {
+        let mut w = l.split(' ');
+        let what = w.next().unwrap_or_default();
+        let n: Vec<u64> = w.map(|x| u64::from_str_radix(x.trim_start_matches("0x"), 16)).collect::<Result<_, _>>().map_err(|e| (2, format!("capture.txt: {l}: {e}")))?;
+        match (what, &n[..]) {
+            ("target", &[va, size, p]) => {
+                (desc.layout.image, desc.layout.image_size, pitch) = (va, size, p);
+                r.hidden.push((va, size, 0x8000_0033, "target"));
+            }
+            // As `SMELT_KICK=tails` takes them from a job of ours.
+            ("tails", &[va, size]) => (desc.layout.extra, desc.layout.extra_size) = (va, size),
+            ("spill", &[va, size]) => r.spill = Some((va, size)),
+            ("gpu", &[va, size, flags]) => r.hidden.push((va, size, flags, "PMR sub-allocated")),
+            _ => return Err((2, format!("capture.txt: {l}"))),
+        }
+    }
+    r.ta = job.parts.get("TA").cloned().unwrap_or_default();
+    if pitch == 0 || r.ta.len() != 44 { return Err((2, "capture.txt: no target, or no TA command".into())) }
+    println!("capture: {} buffers, {} bytes, {} GPU-only; target {:#x}, rows of {pitch}", job.bufs.len(), job.bufs.iter().map(|b| 4 * b.words.len()).sum::<usize>(), r.hidden.len(), desc.layout.image);
+    // What the pass did not touch must show: the captured picture under it is not wanted.
+    kicker.exec.fill_target(0x5a).map_err(|e| (3, format!("{e:?}")))?;
+    let filled = kicker.picture(desc.layout.image_size as usize).map_err(|e| (3, e))?;
+    if filled.iter().any(|b| *b != 0x5a) { return Err((3, "the target was not filled: nothing sent".into())) }
+    let end = kicker.exec.run_replay(&desc, job, &r, &[]);
+    println!("RESULT {end:?}");
+    let rows = kicker.picture(desc.layout.image_size as usize).map_err(|e| (3, format!("no picture: {e}")))?;
+    let row = TARGET.0 as usize * 4;
+    let pixels: Vec<u8> = rows.chunks(pitch as usize).take(TARGET.1 as usize).flat_map(|r| &r[..row.min(r.len())]).copied().collect();
+    let left = pixels.as_chunks::<4>().0.iter().filter(|p| **p == [0x5a; 4]).count();
+    println!("picture: rows of {row} bytes, {left} of {} pixels as before the pass", pixels.len() / 4);
+    std::fs::write(out, pixels).map_err(|e| (3, e.to_string()))?;
+    if end.is_err() { std::process::exit(4) }
+    Ok(0)
+}
+
 fn run() -> Result<i32, (i32, String)> {
     let u = |e: String| (2, e);
     let (mut is_dry, mut compare, mut chain, mut keep, mut paths) = (false, false, None, None, Vec::new());
@@ -93,6 +134,10 @@ fn run() -> Result<i32, (i32, String)> {
     let recorded = Snapshot::load_tri(job).map_err(u)?;
     let make = || if is_dry { dry(pm4, &base) } else { ReplayKicker::for_pm4(pm4, &base) }.map_err(u);
     let mut kicker = make()?;
+    if let Ok(text) = std::fs::read_to_string(job.join("capture.txt")) {
+        if compare || keep.is_some() { return Err(u("refused: a capture of the vendor's goes alone".into())) }
+        return capture(&kicker, &recorded, &text, Path::new(out));
+    }
     let mut say = |l: String| println!("{l}");
     // The recorded job is finished already: finishing it again gives its Desc, and must change no word.
     let known = uireplay::known(&mut kicker, &recorded, BGRA8, &mut say).ok_or_else(|| u("the job is not one this kicker finished: nothing sent".into()))?;

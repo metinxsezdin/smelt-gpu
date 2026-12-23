@@ -16,7 +16,7 @@ import attach, uicap_read as u
 STREAM = 0xeb00002000
 SETS = 0xf040010000                     # descriptor sets' arrays lie from here on; below are the driver's own copies of its image views
 CELLS = {'m': 'M levels: blocks under 8 texels, sides over 512, RGBA16F', 'p': 'P second plane (set 2)', 't': 'T textures in rows: A2R10G10B10, RGBA16', 'l': 'L lines without indices', 'd': 'D depth and stencil',
-         'b': 'B 10-bit colour 0 in rows', 'f': 'F RGBA16F + RG32F + BGRA8 (five tile words)', 'a': 'A ASTC 4x4', 's': 'S several samples, resolved', 'x': 'X many triangles'}
+         'b': 'B 10-bit colour 0 in rows', 'f': 'F RGBA16F + RG32F + BGRA8 (five tile words)', 'a': 'A ASTC 4x4', 's': 'S several samples, resolved', 'x': 'X many triangles', 'v': 'V many corners with a varying and vertex constants, as iOS has them'}
 ASTC = 0x62; A2R10 = 0x0e               # texture format codes: ASTC [cap6, 2 sizes]; A2R10G10B10 as the 10-bit target's state has it [capfmt], a guess for a texture
 h = lambda w: ' '.join('%08x' % x for x in (w or []))
 
@@ -47,13 +47,15 @@ def predict(j):
         p['3D'] = {0x34: bits(j.float('dval')), 0x60: 0x460000, 0xe0: (c(wp) << 24 | c(hp) << 29) & 0xffffffff | 0x400000, 0xe4: c(hp) >> 3, 0xe8: hh - 1, 0xec: w - 1, 0x224: wp * hp * 8, 0x228: wp * hp * 8}
     if k in 'bf' or (k in 'dl' and j.kv.get('att')): p['tile word'] = u.off_dyn(j.formats())[0]
     if k == 's': s = j.n('ms', 1); p['sample mask'] = (1 << s) - 1
+    if k == 'v':
+        p['TA'] = {0x5c: 0x10000}; p['spill'] = 0 if j.n('trans') else 1; p['3D bits'] = [0x10000001, 0] if j.n('trans') else [0x08000001, 0x80000]
     if k == 'x': p['no partial render?'] = 'the commands differ from x_1000 in nothing but places'
     return p
 
 
 def text(p):
     x = lambda v: 'none' if v is None else '%08x' % v
-    return '; '.join('%s %s' % (k, ' '.join('+%#x=%08x' % i for i in v.items()) if isinstance(v, dict) else ' '.join(x(i) if k[:5] == 'entry' or k == 'draw' else hex(i) for i in v) if isinstance(v, list) else hex(v) if k == 'sample mask' else v)
+    return '; '.join('%s %s' % (k, ' '.join('+%#x=%08x' % i for i in v.items()) if isinstance(v, dict) else ' '.join(x(i) if k[:5] == 'entry' or k == 'draw' else hex(i) for i in v) if isinstance(v, list) else hex(v) if k in ('sample mask', 'spill') else v)
                      for k, v in p.items()) or 'nothing (a question)'
 
 
@@ -153,6 +155,12 @@ def score(j, p):
         w = vdm(j); at = [i for i in range(len(w)) if w[i] == p['draw'][0]]
         for i in at: say.append('draw words from %#x: %s' % (STREAM + 4 * i, h(w[max(i - 2, 0):i + 8])))
         if not any(w[i + 1] == p['draw'][1] and p['draw'][2] in w[i + 2:i + 6] for i in at): bad.append('no draw with the words of indexed lines')
+    if k == 'v':
+        m = re.findall(r'BR 130\.10 in=256 out=12 IN=(\w+)', open(j.p + '.log', errors='replace').read())[-1]; spill = int(struct.unpack_from('<Q', bytes.fromhex(m[:64]), 16)[0] != 0); ta = j.cmd['TA']
+        bad += ['TA +%#x %08x, predicted %08x' % (o, ta[o // 4], v) for o, v in p['TA'].items() if ta[o // 4] != v]
+        if spill != p['spill']: bad.append('a spill buffer in the kick: %d, predicted %d' % (spill, p['spill']))
+        have = [d3[0x1f0 // 4], d3[0x220 // 4] & 0x80000]
+        if have != p['3D bits']: bad.append('3D +0x1f0, +0x220 bit 19: %08x %x, predicted %08x %x' % (*have, *p['3D bits']))
     if k == 's' and p['sample mask'] not in vdm(j)[:0x40]: bad.append('no sample mask %#x in the stream\'s first words' % p['sample mask'])
     if k == 'd' and '-v' in sys.argv: say += ['draw %s asks %s' % (d['n'], d) for d in drawn(j)]
     return bad, say

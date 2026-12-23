@@ -167,7 +167,7 @@ impl<'m> RenderContext<'m> {
         let (nta, n3d) = (name32("TA"), name32("3D"));
         let p = |x: *const u8| x as u64;
         let i = abi::InRender {
-            hwrt: k.hwrt.handles[0], pr_block: k.sync.handle(), rctx: self.h,
+            hwrt: k.hwrt.handles[0], msaa: k.spill.map_or(0, |s| s.h), pr_block: k.sync.handle(), rctx: self.h,
             upd3d_off: p(off3.as_ptr().cast()), upd3d_val: p(val3.as_ptr().cast()),
             tafence_off: p(none.as_ptr().cast()), tafence_val: p(none.as_ptr().cast()),
             updta_off: p(offta.as_ptr().cast()), updta_val: p(valta.as_ptr().cast()), sync_flags: p(none.as_ptr().cast()),
@@ -200,8 +200,31 @@ pub struct Update {
     pub value: u32,
 }
 
+/// Where a render stores its tiles when the parameter memory runs out in the middle of it. The kernel backs its memory only when the firmware asks. The
+/// vendor makes one for every render and hands it to those with a colour that is not stored (capui1, capui2). Never freed before the disconnect.
+pub struct SpillBuffer<'m> {
+    h: u64,
+    _mem: std::marker::PhantomData<&'m ()>,
+}
+
+impl<'m> SpillBuffer<'m> {
+    /// `size`: padded width x height x the pixel's tile bytes, these rounded up to a power of two.
+    pub fn new(mem: &'m MemContext<'m>, va: u64, size: u64) -> Result<Self> {
+        const FLAGS: u64 = 0x8303;
+        let (pmr, res) = mem.deferred(va, size, FLAGS, "RGXExportableSPMBuff")?;
+        let mut o = abi::OutHandle::default();
+        mem.device().call(&abi::ZSBUFFER_CREATE, &abi::InZsBuffer { flags: FLAGS, pmr, res }, &mut o)?;
+        if o.h == 0 {
+            return Err(Error::NoHandle("RGXCREATEZSBUFFER"));
+        }
+        Ok(SpillBuffer { h: o.h, _mem: std::marker::PhantomData })
+    }
+}
+
 /// One render kick.
 pub struct RenderKick<'a> {
+    /// The kick's `hMSAAScratchBuffer`.
+    pub spill: Option<&'a SpillBuffer<'a>>,
     pub hwrt: &'a HwrtSet<'a>,
     pub sync: &'a SyncBlock<'a>,
     pub update_ta: Update,

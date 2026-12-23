@@ -370,7 +370,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let wide = if target == WIDE { " wide" } else { "" };
     out.shape = format!("{} {} atts={}{levels}{drawn}{half}{wide}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
     // The read comes at once, so its size is limited before it.
-    let texels = |t: &RecTexture, levels: u32| if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
+    let texels = |t: &RecTexture, levels: u32| if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels, bytes_of(t.pixel_format) as u32)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
     let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().zip(&out.levels).map(|(t, l)| texels(&rec.textures[&t.0], *l)).sum::<u64>();
     if bytes > uipass::DATA_MOST {
         return no("ui-size", format!("the pass reads {bytes:#x} bytes"));
@@ -493,6 +493,30 @@ struct Counts {
     refused: BTreeMap<String, (u64, String)>,
 }
 
+/// How long Vulkan waited in the turns, in microseconds, and what the ones into iOS's image did.
+#[derive(Default)]
+struct TurnSums {
+    /// "real": left out of Vulkan's work, or meant to be; "dry": into iOS's image, and Vulkan drew; "beside".
+    waits: BTreeMap<&'static str, Vec<u64>>,
+    drawn: BTreeMap<String, u32>,
+    /// Nothing had changed at the places looked at.
+    unchanged: BTreeMap<&'static str, u32>,
+}
+
+impl TurnSums {
+    /// None: there was no turn.
+    fn line(&self) -> Option<String> {
+        let of = |v: &Vec<u64>| {
+            let mut v = v.clone();
+            v.sort_unstable();
+            let at = |p: usize| v[(v.len() * p / 100).min(v.len() - 1)];
+            format!("{} (median {}, 95 % {}, most {})", v.len(), at(50), at(95), v[v.len() - 1])
+        };
+        let waits: Vec<String> = self.waits.iter().map(|(k, v)| format!("{k} {}", of(v))).collect();
+        (!waits.is_empty()).then(|| format!("turns, and how many us Vulkan waited: {}; nothing changed {:?}; DRAWN by shape {:?}", waits.join(", "), self.unchanged, self.drawn))
+    }
+}
+
 struct State {
     turn: Turn,
     compiles: Vec<(Arc<RecPipeline>, Compile)>,
@@ -509,6 +533,8 @@ struct State {
     /// Those of them whose job into iOS's image left there what it left in our memory ([`crate::uishared::End::Dry`]), and changed something: what may be
     /// drawn in Vulkan's stead.
     equal_dry: std::collections::BTreeSet<String>,
+    /// What came of the turns ([`TurnSums`]).
+    turns: TurnSums,
     /// Shapes of which any picture came out different, by copies or in a turn: no turn into iOS's image, for the whole process.
     barred: std::collections::BTreeSet<String>,
     /// The worker's pipelines with a program of ours (`uiown::ours`).
@@ -553,7 +579,7 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
         let counts = Counts { seen: 0, submitted: 0, equal: 0, different: 0, worst: (0, 0), waiting: 0, enough: 0, refused: BTreeMap::new() };
-        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: None, ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
+        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: None, ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), turns: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
         Ui { settings, sampled, state: Mutex::new(state), worker: Mutex::new(worker) }
     }
 
@@ -832,6 +858,7 @@ impl State {
         say!("summary: seen {} submitted {} equal {} different {} (worst {} pixels, off by {}); waiting {} enough {}; pipelines {} compiled {} refused {} asked; refused {}",
             c.seen, c.submitted, c.equal, c.different, c.worst.0, c.worst.1, c.waiting, c.enough, compiled.0, compiled.1, compiled.2,
             refused.iter().map(|(k, (n, d))| format!("{k} {n} [{}]", d.chars().take(100).collect::<String>())).collect::<Vec<_>>().join(", "));
+        if let Some(l) = self.turns.line() { say!("{l}") }
         self.said = Some((Instant::now(), key));
     }
 }
@@ -1046,7 +1073,7 @@ impl Worker {
                         say!("not compiled {}+{} {:?}: {class}: {why}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()), p.colors);
                     }
                     let mut s = ui.state();
-                    s.ours = crate::uiown::ours(&self.pipes, &self.made);
+                    s.ours = crate::uivert::ours(&self.pipes, &self.made);
                     if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, &p)) {
                         let rounds = match x.1 { Compile::Asked(n) => n + 1, _ => 1 };
                         x.1 = match got {
@@ -1103,6 +1130,7 @@ impl Worker {
                     say!("compiled {name} {:?} (try {}), colour 0 at tile word {:?}", p.colors, t + 1, made.colour0);
                     self.lost = 0;
                     crate::uiown::replace(&mut self.pipes, &mut made, p);
+                    crate::uivert::replace(&mut self.pipes, &mut made, p);
                     self.made.push(made);
                     self.used.push(Some(Instant::now()));
                     return Ok(self.made.len() - 1);
@@ -1186,7 +1214,7 @@ impl Worker {
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
-        if crate::uiown::idle(&self.pipes, &pass, ui.state().equal_clears[0]) {
+        if crate::uivert::idle(&self.pipes, &pass, ui.state().equal_clears[0]) {
             return no("ui-own-none", "no program of ours in the pass");
         }
         let laid = crate::uiown::laid(&pass);
@@ -1252,6 +1280,7 @@ impl Worker {
         };
         lap("picture");
         crate::uiown::report(&self.pipes, n, &pass, laid.is_some(), &ours);
+        crate::uivert::report(&self.pipes, n, &pass);
         let mut seen = ours.clone();
         let bare = if p.undefined { uipass::unmark(&theirs, &mut seen, pixel) } else { 0 };
         let d = if half { difference_half(&theirs, &seen, p.width) } else { difference(&theirs, &seen, p.width) };
@@ -1369,10 +1398,13 @@ impl Worker {
             say!("submit {n}: turn: pass {} {}x{} {}: {what}", t.seq, p.width, p.height, p.shape);
             Ok(())
         };
-        let equal = { let s = ui.state(); !s.barred.contains(&p.shape) && s.equal_in_place.contains(&in_place(p, &t.record)) };
+        // A vertex program of ours draws beside Vulkan's picture only, never into iOS's own image.
+        let equal = !t.pipes.iter().any(|&i| self.made[i].vert.is_some()) && { let s = ui.state(); !s.barred.contains(&p.shape) && s.equal_in_place.contains(&in_place(p, &t.record)) };
+        let mut kind = "beside";
         let end = if ui.settings.turn == Some(true) && equal && !turn.vulkan_drew() {
             // In Vulkan's stead only what was right in iOS's image while Vulkan drew behind it.
             let dry = ui.settings.dry || self.drawn.get() >= ui.settings.into || !ui.state().equal_dry.contains(&in_place(p, &t.record));
+            kind = if dry { "dry" } else { "real" };
             let what = format!("into iOS's own image, {:?} Vulkan's pass{}", turn.kind(), if dry { ", dry" } else { "" });
             let intos = &self.intos;
             crate::turn::into(&m, &t.record, p, &mut || describe(), equal, turn, self.cpu, dry, &mut |job: &Prepared| {
@@ -1390,19 +1422,28 @@ impl Worker {
         } else {
             crate::turn::beside(&m, &t.record, p, &mut || describe(), &self.look, turn, &mut |_: &Prepared, pics: &Pictures| count(&format!("beside, {} textures in place", pics.textures.len())))
         };
+        let (steps, waited) = crate::turn::steps();
         if n > 0 {
-            say!("submit {n}: turn: {}", crate::turn::steps());
+            say!("submit {n}: turn: {steps}");
         }
         let mut s = ui.state();
+        if n > 0 {
+            s.turns.waits.entry(kind).or_default().push(waited);
+        }
         match end {
             End::NotDrawn(why) => {
-                say!("pass {}: turn: {}", t.seq, crate::turn::steps());
+                if n == 0 {
+                    say!("pass {}: turn: {steps}", t.seq);
+                }
                 // Vulkan waited for nothing: `each` of these, too, and no more.
                 if n == 0 {
                     *s.shapes.entry(p.shape.clone()).or_default() += 1;
                 }
                 if n > 0 {
-                    say!("submit {n}: turn: NOT DRAWN: {}: {}", why.0, why.1);
+                    say!("submit {n}: turn: NOT DRAWN: {kind}: {}: {}", why.0, why.1);
+                    if why.0 == crate::uishared::UNCHANGED {
+                        *s.turns.unchanged.entry(kind).or_default() += 1;
+                    }
                 }
                 return Err(why);
             }
@@ -1431,12 +1472,20 @@ impl Worker {
                 let changed = loaded.map_or("a clearing pass".into(), |l| format!("the job changed {} pixels of what it loaded", l.changed));
                 say!("submit {n}: turn: DRY: iOS's image held what our own memory did, EQUAL, {} pixels; {changed}; Vulkan draws the pass", p.width * p.height);
             }
+            End::Dry(d, Some(l)) if l.dropped => {
+                s.counts.different += 1;
+                s.bar(&p.shape);
+                say!("submit {n}: turn: DRY: DROPPED: the fence came, and iOS's image is what the pass loaded; in our own memory the same job changed {} pixels ({} differ); Vulkan draws the pass", l.changed, d.pixels);
+            }
             End::Dry(d, _) => {
                 s.counts.different += 1;
                 s.bar(&p.shape);
                 s.end(format!("submit {n} (pass {}, turn), dry: DIFFERENT: iOS's image did not hold what our own memory did: {d:?}", t.seq), true);
             }
-            End::Drawn => say!("submit {n}: turn: DRAWN into iOS's image, {:?}", turn.kind()),
+            End::Drawn => {
+                *s.turns.drawn.entry(p.shape.clone()).or_default() += 1;
+                say!("submit {n}: turn: DRAWN into iOS's image, {:?}", turn.kind());
+            }
             End::Over(why) => s.end(format!("submit {n} (pass {}, turn): {why}", t.seq), true),
         }
         Ok(())
@@ -1554,6 +1603,7 @@ pub fn install() {
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
+    pipes.vert = crate::uivert::from_env();
     let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, #[cfg(feature = "turn")] cpu: &crate::uishared::Phone, #[cfg(feature = "turn")] drawn: Default::default(), #[cfg(feature = "turn")] intos: Default::default(), lost: 0, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
@@ -2176,8 +2226,8 @@ pub(crate) mod tests {
         let rd = |a: u64, n: usize| s.find(a, n).map(|(i, k)| s.bufs[i].words[k..k + n].to_vec()).unwrap();
         let e = rd(0xf0_4001_0040, 8);
         let va = e[2] as u64 | ((e[3] & 0xff) as u64) << 32;
-        assert_eq!(e, uimips::entry(va, 64, 48, "rgba", 4, 0, 4).unwrap());
-        let want: Vec<u32> = uimips::place(&rows, 64, 48, 4).unwrap().as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        assert_eq!(e, uimips::entry(80, va, 64, 48, "rgba", 4, 0, 4).unwrap());
+        let want: Vec<u32> = uimips::place(&rows, 64, 48, 4, 4).unwrap().as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         assert_eq!(rd(va, want.len()), want);
         std::fs::remove_dir_all(&dump).unwrap();
 
@@ -2314,9 +2364,9 @@ pub(crate) mod tests {
             ("ui-clear-colour", class(&|r| (r.colors[1].load, r.colors[1].clear[3]) = (2, 1f64.to_bits()))),
             ("ui-texture-format:542", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
             ("", class(&|r| { with_levels(r, true); })),
-            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().pixel_format = 115 })),
-            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().height = 513 })),
-            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().mipmap_level_count = 5 })),
+            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().pixel_format = 70 })),
+            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().height = 961 })),
+            ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().mipmap_level_count = 7 })),
             ("", class(&|r| r.textures.get_mut(&3).unwrap().mipmap_level_count = 5)), // level 0 alone is read
             ("ui-texture", class(&|r| r.cmds.iter_mut().for_each(|c| if let RecCmd::FragmentTexture { texture, .. } = c { *texture = Some(1) }))),
             ("ui-texture-type", class(&|r| r.textures.get_mut(&3).unwrap().texture_type = 3)),

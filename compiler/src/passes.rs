@@ -1,6 +1,6 @@
 //! Passes over the straight-line IR: scalarise, constant folding, dead code.
 
-use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Op, Scalar, Soft, Stage, Ty, V};
+use crate::ir::{BinOp, CastOp, Cmp, Func, Input, Inst, Op, Output, Scalar, Soft, Stage, Ty, V};
 use crate::Error;
 
 /// Split every vector value into one value per lane. Vector ops (extract, insert, shuffle)
@@ -367,6 +367,101 @@ fn fold_cast(o: CastOp, x: u32) -> Option<u32> {
     }
 }
 
+/// The roundings to half of a fragment function ([`Soft::RoundHalf`]): those of a value that is a half already are none, and one right in front of a colour output
+/// goes, for the output rounds to half itself. It goes from a sample, an input, a product, a sum or a difference alone: there rounding the f32 result to half
+/// is rounding the exact one. Through a minimum, maximum or selection of halves too, which only choose. What is left makes a difference ([`soft`] refuses it).
+pub fn rounding(f: &Func) -> Func {
+    let round = |i: &Inst| matches!(&i.op, Op::Soft(Soft::RoundHalf, _));
+    if f.stage != Stage::Fragment || !f.insts.iter().any(round) {
+        return f.clone();
+    }
+    // what is a half without a rounding of its own
+    let mut half = vec![false; f.insts.len()];
+    for (k, i) in f.insts.iter().enumerate() {
+        half[k] = match &i.op {
+            Op::Soft(Soft::RoundHalf | Soft::BitsToHalf, _) | Op::LoadHalf { .. } => true,
+            Op::Const(c) => c.iter().all(|x| x.is_some_and(is_half)),
+            Op::Bin(BinOp::FMin | BinOp::FMax, a, b) | Op::Select(_, a, b) => half[*a as usize] && half[*b as usize],
+            Op::FNeg(a) | Op::FAbs(a) => half[*a as usize],
+            _ => false,
+        };
+    }
+    let mut g = Func { name: f.name.clone(), stage: f.stage, insts: vec![] };
+    let mut at: Vec<V> = Vec::with_capacity(f.insts.len());
+    for i in &f.insts {
+        let v = match &i.op {
+            Op::Soft(Soft::RoundHalf, a) if half[a[0] as usize] => at[a[0] as usize],
+            Op::Output { .. } => V::MAX,
+            op => {
+                let mut op = op.clone();
+                op.map_operands(|v| at[v as usize]);
+                g.push(i.ty, op)
+            }
+        };
+        at.push(v);
+    }
+    // the value as the output needs it: before its last rounding
+    fn open(g: &mut Func, v: V, seen: &mut std::collections::HashMap<V, V>) -> V {
+        if let Some(&x) = seen.get(&v) {
+            return x;
+        }
+        let (ty, op) = (g.insts[v as usize].ty, g.insts[v as usize].op.clone());
+        let x = match op {
+            Op::Soft(Soft::RoundHalf, a) => match g.insts[a[0] as usize].op {
+                Op::Sample { .. } | Op::Input { .. } | Op::Bin(BinOp::FMul | BinOp::FAdd | BinOp::FSub, ..) => a[0],
+                _ => v,
+            },
+            Op::Bin(o @ (BinOp::FMin | BinOp::FMax), a, b) => {
+                let (p, q) = (open(g, a, seen), open(g, b, seen));
+                if (p, q) == (a, b) { v } else { g.push(ty, Op::Bin(o, p, q)) }
+            }
+            Op::Select(c, a, b) => {
+                let (p, q) = (open(g, a, seen), open(g, b, seen));
+                if (p, q) == (a, b) { v } else { g.push(ty, Op::Select(c, p, q)) }
+            }
+            _ => v,
+        };
+        seen.insert(v, x);
+        x
+    }
+    let mut seen = Default::default();
+    for i in &f.insts {
+        if let Op::Output { output, comp, val } = &i.op {
+            let mut val = at[*val as usize];
+            if matches!(output, Output::Color { .. }) {
+                val = open(&mut g, val, &mut seen);
+            }
+            g.push(i.ty, Op::Output { output: output.clone(), comp: *comp, val });
+        }
+    }
+    g
+}
+
+/// Whether these f32 bits are a half's value.
+fn is_half(x: u32) -> bool {
+    let (e, m) = (x >> 23 & 0xff, x & 0x7f_ffff);
+    match e {
+        0 => m == 0,
+        0xff => true,
+        113..=142 => m & 0x1fff == 0,
+        103..=112 => (m | 0x80_0000) & ((1 << (126 - e)) - 1) == 0,
+        _ => false,
+    }
+}
+
+/// The function without its roundings to half: our programs' arithmetic. It is **not** the function's: off by up to one step of an 8-bit target.
+pub fn unrounded(f: &Func) -> Result<Func, Error> {
+    let mut g = f.clone();
+    let mut alias: Vec<V> = (0..g.insts.len() as V).collect();
+    for i in 0..g.insts.len() {
+        g.insts[i].op.map_operands(|v| alias[v as usize]);
+        if let Op::Soft(Soft::RoundHalf, a) = &g.insts[i].op {
+            alias[i] = a[0];
+        }
+    }
+    optimise(&g)
+}
+
 /// Refuses, by name, a function with a live operation that has no measured hardware form ([`Op::Soft`]).
 pub fn soft(f: &Func) -> Result<(), Error> {
     match f.insts.iter().find_map(|i| match i.op {
@@ -561,6 +656,94 @@ pub fn instance_loads(f: &Func) -> Func {
 pub fn optimise(f: &Func) -> Result<Func, Error> {
     let s = fold(&scalarise(f)?);
     // the fragment shapes are matched on values, so equal ones are one; the other stages keep the order their programs were captured in
-    let s = if f.stage == Stage::Fragment { fold(&cse(&s)) } else { s };
+    let s = if f.stage == Stage::Fragment { fold(&cse(&rounding(&s))) } else { s };
     Ok(dce(&instance_loads(&fold_and(&s))))
+}
+
+#[cfg(test)]
+mod half_rounding {
+    use super::*;
+
+    /// Every half is one, its neighbours in f32 are none.
+    #[test]
+    fn every_half_is_known() {
+        for h in 0..=u16::MAX {
+            let (e, m) = (h >> 10 & 31, (h & 0x3ff) as f32);
+            if e == 31 { continue }
+            let v = if e == 0 { m * 2f32.powi(-24) } else { (1.0 + m / 1024.0) * 2f32.powi(e as i32 - 15) };
+            let x = v.to_bits() | (h as u32 >> 15) << 31;
+            assert!(is_half(x), "{h:04x}");
+            assert!(!is_half(x + 1), "{h:04x} + 1");
+            assert_eq!(crate::interp::round_half(x), x);
+            assert_eq!(crate::interp::round_half(x + 1), if h & 0x7fff == 0 { x & 1 << 31 } else { x });
+        }
+    }
+
+    fn func(build: impl Fn(&mut Func, &dyn Fn(&mut Func, V) -> V) -> [V; 4]) -> Func {
+        let mut f = Func { name: "half".into(), stage: Stage::Fragment, insts: vec![] };
+        let round = |f: &mut Func, v: V| f.push(Ty::scalar(Scalar::F32), Op::Soft(Soft::RoundHalf, vec![v]));
+        for (k, val) in build(&mut f, &round).into_iter().enumerate() {
+            f.push(Ty::NONE, Op::Output { output: Output::Color { target: 0 }, comp: k as u8, val });
+        }
+        optimise(&f).unwrap()
+    }
+    fn input(f: &mut Func, key: &str, comp: u8) -> V {
+        f.push(Ty::scalar(Scalar::F32), Op::Input { input: Input::Varying { key: key.into(), flat: false, persp: false }, comp })
+    }
+    fn sample(f: &mut Func, comp: u8) -> V {
+        let coord = [input(f, "a_uv", 0), input(f, "a_uv", 1)];
+        let at = f.push(Ty::scalar(Scalar::I32), Op::Const(vec![Some(0)]));
+        let bias = f.push(Ty::scalar(Scalar::F32), Op::LoadBuf { binding: 2, offset: at });
+        f.push(Ty::scalar(Scalar::F32), Op::Sample { texture: 0, sampler: 0, coord, lod: None, bias: Some(bias), offset: None, comp })
+    }
+    fn says(f: &Func) -> Option<String> {
+        let c = crate::isel::ColourState { format: "BGRA8Unorm", blend: None, write_mask: 0xf, tile_word: 0 };
+        crate::varying::select_pixel_for(f, &c).err().map(|e| e.to_string())
+    }
+
+    /// The rounding in front of the output is the output's own; every other one is iOS's and ours is without it.
+    #[test]
+    fn only_the_last_rounding_is_ours() {
+        let bin = |f: &mut Func, o, a, b| f.push(Ty::scalar(Scalar::F32), Op::Bin(o, a, b));
+        let factor = |f: &mut Func| {
+            let at = f.push(Ty::scalar(Scalar::I32), Op::Const(vec![Some(148)]));
+            f.push(Ty::scalar(Scalar::F32), Op::LoadHalf { binding: 1, offset: at })
+        };
+        // s.rgba and a moved colour, rounded: the programs of the same without
+        let plain = func(|f, _| [0, 1, 2, 3].map(|k| sample(f, k)));
+        assert_eq!(func(|f, r| [0, 1, 2, 3].map(|k| { let s = sample(f, k); r(f, s) })), plain);
+        assert_eq!(says(&plain), None);
+        let moved = func(|f, r| [0, 1, 2, 3].map(|k| { let c = input(f, "col", k); r(f, c) }));
+        assert_eq!(says(&moved), None);
+        // clamped to 0 and 1, which are halves
+        let clamped = func(|f, r| [0, 1, 2, 3].map(|k| {
+            let s = sample(f, k);
+            let s = r(f, s);
+            let (lo, hi) = (f.push(Ty::scalar(Scalar::F32), Op::Const(vec![Some(0)])), f.push(Ty::scalar(Scalar::F32), Op::Const(vec![Some(1f32.to_bits())])));
+            let m = bin(f, BinOp::FMax, s, lo);
+            bin(f, BinOp::FMin, m, hi)
+        }));
+        assert!(!clamped.insts.iter().any(|i| matches!(i.op, Op::Soft(..))));
+        // the factor times the rounded texel; colour x sample, without a factor
+        let scaled = func(|f, r| [0, 1, 2, 3].map(|k| {
+            let s = sample(f, k);
+            let s = r(f, s);
+            if k == 3 { return s }
+            let h = factor(f);
+            let m = bin(f, BinOp::FMul, h, s);
+            r(f, m)
+        }));
+        let tinted = func(|f, r| [0, 1, 2, 3].map(|k| {
+            let (c, s) = (input(f, "b_col", k), sample(f, k));
+            let (c, s) = (r(f, c), r(f, s));
+            let m = bin(f, BinOp::FMul, c, s);
+            r(f, m)
+        }));
+        for f in [&scaled, &tinted] {
+            assert!(says(f).is_some_and(|e| e.contains("half-rounding")));
+            // without the roundings, for measuring
+            assert!(!unrounded(f).unwrap().insts.iter().any(|i| matches!(i.op, Op::Soft(..))));
+        }
+        assert_eq!(says(&unrounded(&scaled).unwrap()), None);
+    }
 }

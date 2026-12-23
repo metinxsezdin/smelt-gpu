@@ -18,6 +18,8 @@
 //   sets       2: no set 2 in the pipeline's layout; 3 (default for tex=planes)      read2=0: the layout has set 2, the shader does not read it
 //   full       1: the arrays as large as the runtime's (26 MB more in a log job's dumps); 0 (default): 64 elements each
 //   pad        this many sets like set 2 are made before it
+//   split      scene tris: in this many draws (1)      vpush=1  the vertex shader reads the push constants too
+//   trans      1: the formats behind colour 0 are TRANSIENT (metal2vulkan's are not; captri's were)
 //   dir        folder with tri.vert.spv, tri.frag.spv
 // Prints DRAW lines (every state of every draw), then RESULT PASS / FAIL (each pixel against the draws done again on the CPU) or RESULT SKIP.
 #include <vulkan/vulkan.h>
@@ -29,7 +31,7 @@
 #define CK(x) do { VkResult r_ = (x); if (r_) { printf("FAIL %s %d\n", #x, r_); return 1; } } while (0)
 #define SKIP(...) do { printf("RESULT SKIP " __VA_ARGS__); printf("\n"); return 0; } while (0)
 enum { MOST = 48, HOSTMEM = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT };
-static uint32_t W = 64, H = 64, ROWS = 1, LOAD = 0, MS = 1, SVAL = 0, DLOAD = 1, TRIS = 4000, SEG = 38, IDX = 5, FULL = 0, TW = 64, TH = 64, LEVELS = 1, SETS = 0, READ2 = 1, PAD = 0;
+static uint32_t W = 64, H = 64, ROWS = 1, LOAD = 0, MS = 1, SVAL = 0, DLOAD = 1, TRIS = 4000, SEG = 38, IDX = 5, FULL = 0, TW = 64, TH = 64, LEVELS = 1, SETS = 0, READ2 = 1, PAD = 0, SPLIT = 1, TRANS = 0, VPUSH = 0;
 static const char *C0 = "bgra8", *ATT = "", *DS = "", *SCENE = "one", *TEX = "", *TFMT = "bgra8", *DIR = ".";
 static float CLR[4] = {0, 0, 0, 0}, DVAL = 0;
 
@@ -136,7 +138,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     char *e = strchr(argv[i], '='); if (!e) { printf("usage: see capcover.c\n"); return 2; } *e++ = 0; const char *o = argv[i];
     static const struct { const char *n; uint32_t *p; } U[] = {{"w", &W}, {"h", &H}, {"rows", &ROWS}, {"load", &LOAD}, {"ms", &MS}, {"sval", &SVAL}, {"dload", &DLOAD}, {"tris", &TRIS}, {"seg", &SEG}, {"idx", &IDX}, {"full", &FULL}, {"tw", &TW},
-      {"th", &TH}, {"levels", &LEVELS}, {"sets", &SETS}, {"read2", &READ2}, {"pad", &PAD}};
+      {"th", &TH}, {"levels", &LEVELS}, {"sets", &SETS}, {"read2", &READ2}, {"pad", &PAD}, {"split", &SPLIT}, {"trans", &TRANS}, {"vpush", &VPUSH}};
     static const struct { const char *n; const char **p; } S[] = {{"c0", &C0}, {"att", &ATT}, {"ds", &DS}, {"scene", &SCENE}, {"tex", &TEX}, {"tfmt", &TFMT}, {"dir", &DIR}};
     int ok = 0; for (size_t k = 0; k < sizeof U / sizeof *U; k++) if (!strcmp(o, U[k].n)) { *U[k].p = (uint32_t)strtoul(e, 0, 0); ok = 1; }
     for (size_t k = 0; k < sizeof S / sizeof *S; k++) if (!strcmp(o, S[k].n)) { *S[k].p = e; ok = 1; }
@@ -150,13 +152,13 @@ int main(int argc, char **argv) {
   if (!SETS) SETS = planes ? 3 : 2;
   const uint32_t SAMPLED = FULL ? 131072 : 64, PLANES = FULL ? 65536 : 64, SAMPLERS = FULL ? 8000 : 64, TEXELS = FULL ? 65536 : 64;
   if (!W || !H || W > 4096 || H > 4096 || (MS != 1 && MS != 2 && MS != 4) || (MS > 1 && (ROWS || LOAD)) || (LOAD && !ROWS) || (tex && !(inrows || mips || astc)) || SETS < 2 || SETS > 3 || PAD > 4 || !IDX || IDX >= PLANES
-      || !TW || !TH || TW > 4096 || TH > 4096 || !LEVELS || LEVELS > 10 || SVAL > 255 || !SEG || SEG > 1024 || !TRIS || TRIS > 200000 || !scene()) { printf("bad option value\n"); return 2; }
+      || !TW || !TH || TW > 4096 || TH > 4096 || !LEVELS || LEVELS > 10 || SVAL > 255 || !SEG || SEG > 1024 || !TRIS || TRIS > 200000 || !SPLIT || SPLIT > 1000 || !scene()) { printf("bad option value\n"); return 2; }
   const VkFormat cf = fmt(C0, strlen(C0)), df = *DS ? fmt(DS, strlen(DS)) : VK_FORMAT_UNDEFINED; VkFormat af[4] = {cf}; uint32_t na = 1;
   for (const char *a = ATT; *a;) { const char *e = strchr(a, ','); const size_t n = e ? (size_t)(e - a) : strlen(a); if (na == 4 || !(af[na++] = fmt(a, n))) { printf("bad att\n"); return 2; } a += n + (e != 0); }
   if (!cf || (*DS && !df)) { printf("bad format\n"); return 2; }
   const int f16 = cf == VK_FORMAT_R16G16B16A16_SFLOAT, ten = cf == VK_FORMAT_A2R10G10B10_UNORM_PACK32; const uint32_t cb0 = f16 ? 8 : 4;
-  printf("CONFIG w=%u h=%u c0=%s att=%s rows=%u load=%u clr=%g,%g,%g,%g ms=%u ds=%s dload=%u dval=%g sval=%u scene=%s draws=%u tex=%s tfmt=%s tw=%u th=%u levels=%u idx=%u full=%u sets=%u read2=%u pad=%u dir=%s\n", W, H, C0, ATT, ROWS, LOAD,
-    CLR[0], CLR[1], CLR[2], CLR[3], MS, DS, DLOAD, DVAL, SVAL, SCENE, ND, TEX, TFMT, TW, TH, LEVELS, IDX, FULL, SETS, READ2, PAD, DIR);
+  printf("CONFIG w=%u h=%u c0=%s att=%s rows=%u load=%u clr=%g,%g,%g,%g ms=%u ds=%s dload=%u dval=%g sval=%u scene=%s draws=%u tex=%s tfmt=%s tw=%u th=%u levels=%u idx=%u full=%u sets=%u read2=%u pad=%u split=%u trans=%u vpush=%u dir=%s\n", W, H, C0, ATT, ROWS, LOAD,
+    CLR[0], CLR[1], CLR[2], CLR[3], MS, DS, DLOAD, DVAL, SVAL, SCENE, ND, TEX, TFMT, TW, TH, LEVELS, IDX, FULL, SETS, READ2, PAD, SPLIT, TRANS, VPUSH, DIR);
 
   VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3}; VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
   VkInstance in; CK(vkCreateInstance(&ic, 0, &in)); uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(in, &n, &pd); if (!n) SKIP("no device");
@@ -195,7 +197,7 @@ int main(int argc, char **argv) {
   Img c[4], ds, res, t[2]; memset(c, 0, sizeof c); memset(&ds, 0, sizeof ds); memset(&res, 0, sizeof res); memset(t, 0, sizeof t); int r;
 #define MK(img, ...) do { const Want want_ = {__VA_ARGS__}; if ((r = mkimg(pd, d, want_, &(img)))) return r == 2 ? 0 : 1; } while (0)
   static const char *CN[4] = {"colour0", "colour1", "colour2", "colour3"}; const VkImageUsageFlags loop = has[0] ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT | VK_IMAGE_USAGE_SAMPLED_BIT : 0, col = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, src = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-  for (uint32_t k = 0; k < na; k++) MK(c[k], CN[k], af[k], W, H, 1, MS, !k && ROWS, !k && ROWS, 0, col | (k || MS > 1 ? 0 : src | (ROWS ? 0 : loop)));
+  for (uint32_t k = 0; k < na; k++) MK(c[k], CN[k], af[k], W, H, 1, MS, !k && ROWS, !k && ROWS, 0, col | (k && TRANS ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT : 0) | (k || MS > 1 ? 0 : src | (ROWS ? 0 : loop)));
   if (MS > 1) MK(res, "resolved", cf, W, H, 1, 1, 0, 0, 0, col | src | loop);
   if (df) MK(ds, "depth", df, W, H, 1, MS, 0, 0, 0, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
   const int wide = mips && !strcmp(TFMT, "rgba16f"); const uint32_t tb = astc ? 16 : wide || rgba16 ? 8 : 4;
@@ -228,7 +230,7 @@ int main(int argc, char **argv) {
 
   // The pipeline.
   typedef struct { float c[4]; uint32_t tex, smp, levels; float z; uint32_t tw, th, pad[2]; } Push;
-  const VkPushConstantRange pcr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)}; VkPipelineLayoutCreateInfo pl0 = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = SETS, .pSetLayouts = sl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
+  const VkShaderStageFlags pst = VK_SHADER_STAGE_FRAGMENT_BIT | (VPUSH ? VK_SHADER_STAGE_VERTEX_BIT : 0); const VkPushConstantRange pcr = {pst, 0, sizeof(Push)}; VkPipelineLayoutCreateInfo pl0 = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = SETS, .pSetLayouts = sl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pcr};
   VkPipelineLayout pl; CK(vkCreatePipelineLayout(d, &pl0, 0, &pl)); uint32_t *vs, *fs; size_t vl, fl; if (load("tri.vert.spv", &vs, &vl) || load("tri.frag.spv", &fs, &fl)) return 1;
   VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = vl, .pCode = vs}; VkShaderModule vm, fm; CK(vkCreateShaderModule(d, &sm, 0, &vm)); sm.codeSize = fl; sm.pCode = fs; CK(vkCreateShaderModule(d, &sm, 0, &fm));
   const VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vm, .pName = "main"}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fm, .pName = "main"}};
@@ -309,8 +311,9 @@ int main(int argc, char **argv) {
     printf("DRAW %u rect %u,%u,%u,%u z %g colour %08x depth compare %u write %u stencil %u compare %u pass %u fail %u depth-fail %u ref %u read %02x write %02x\n", k, w->x0, w->y0, w->x1, w->y1, w->z, w->col, w->dc, w->dw, w->sten, w->sc, w->sp, w->sf, w->sz, w->ref, w->rm, w->wm);
     vkCmdSetDepthTestEnable(b, df && (w->dc != 7 || w->dw)); vkCmdSetDepthWriteEnable(b, w->dw); vkCmdSetDepthCompareOp(b, (VkCompareOp)w->dc); vkCmdSetStencilTestEnable(b, w->sten);
     vkCmdSetStencilOp(b, both, (VkStencilOp)w->sf, (VkStencilOp)w->sp, (VkStencilOp)w->sz, (VkCompareOp)w->sc); vkCmdSetStencilCompareMask(b, both, w->rm); vkCmdSetStencilWriteMask(b, both, w->wm); vkCmdSetStencilReference(b, both, w->ref);
-    Push pc = {{0}, IDX, 3, LEVELS, w->z, TW, TH, {0, 0}}; parts(pc.c, w->col); vkCmdPushConstants(b, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-    if (ilines) vkCmdDrawIndexed(b, nv, 1, 0, 0, 0); else if (lines || tris) vkCmdDraw(b, nv, 1, 0, 0); else vkCmdDraw(b, 6, 1, 6 * k, 0); }
+    Push pc = {{0}, IDX, 3, LEVELS, w->z, TW, TH, {0, 0}}; parts(pc.c, w->col); vkCmdPushConstants(b, pl, pst, 0, sizeof pc, &pc);
+    if (ilines) vkCmdDrawIndexed(b, nv, 1, 0, 0, 0); else if (tris) for (uint32_t i = 0; i < SPLIT; i++) { const uint32_t f = TRIS * i / SPLIT, t_ = TRIS * (i + 1) / SPLIT; if (t_ > f) vkCmdDraw(b, 3 * (t_ - f), 1, 3 * f, 0); }
+    else if (lines) vkCmdDraw(b, nv, 1, 0, 0); else vkCmdDraw(b, 6, 1, 6 * k, 0); }
   vkCmdEndRendering(b); GO(1, "render");
 
   vkBeginCommandBuffer(cb[2], &bg); vkCmdPipelineBarrier(cb[2], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, 0, 0, 0);

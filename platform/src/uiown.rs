@@ -11,6 +11,7 @@
 //! - `2`: one texture sample moved to the output or times a uniform, not blended. `3`: also with a clamped coordinate. `4`: also blended, and times the colour.
 //!
 //! - `5`: also programs that compute in f32 what iOS's shader rounds more than once in half: **off by at most one step**, so not equal. The log says so of each.
+//!   That is every product with iOS's factor and colour x sample (2026-12-23, capfac2): the levels before take none of them.
 //!
 //! From 2 on the vendor's program is another one (it finds its texture through metal2vulkan's arrays, with a per-draw program and four DMAs), so nothing
 //! offline can say "equal": the picture against Vulkan's does. Ours is given its data by two DMAs, as learn3 to learn7 captured the program: a block of
@@ -93,8 +94,17 @@ pub struct Placed {
     pub vendors: Vec<u64>,
     /// The colour is written over what was there: no blending, all channels.
     pub opaque: bool,
+    /// It leaves out roundings to half that iOS's shader has: off by up to one step. Level 5 alone.
+    pub near: bool,
     /// The vertex shader's position: Metal buffer index, byte offset, stride (four floats), where the pipeline says so.
     position: Option<(u32, u64, u64)>,
+}
+
+impl Placed {
+    /// The first word of the push block behind this program's data (0: it has none).
+    pub(crate) fn end(&self) -> usize {
+        self.data.as_ref().map_or(0, |d| d.0.end())
+    }
 }
 
 /// What a sampling program of ours reads from shared registers: a block of constants, and the image and sampler it samples.
@@ -173,14 +183,16 @@ struct Program {
     pixel: varying::PixelProgram,
     /// The Metal slots of its texture and sampler (None: made in the shader).
     slots: Option<(u32, Option<u32>)>,
+    /// See [`Placed::near`].
+    near: bool,
 }
 
 impl Program {
     /// The least `SMELT_UI_OWN` that takes it.
     fn level(&self, blended: bool) -> u32 {
         match self.slots {
+            _ if self.near => 5,
             None => 1,
-            Some(_) if smelt_shaderc::isel::in_f32(&self.pixel.block) => 5,
             Some(_) if blended || self.pixel.state.issues.iter().any(|i| i.comps == 4) => 4,
             Some(_) if self.pixel.block_reg == CLAMP_BLOCK_REG => 3,
             Some(_) => 2,
@@ -208,7 +220,7 @@ pub fn from_env() -> Option<Own> {
     }
 }
 
-fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, String> {
+pub(crate) fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, String> {
     let level = match own {
         None | Some("" | "0") => return Ok(None),
         Some(x) => x.parse().ok().filter(|l| (1..=5).contains(l)).ok_or_else(|| format!("SMELT_UI_OWN={x} is not known (1 to 5)"))?,
@@ -220,7 +232,7 @@ fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, String> {
 }
 
 impl Own {
-    fn library(&mut self, h: &[u8; 32]) -> Result<Arc<Vec<u8>>, String> {
+    pub(crate) fn library(&mut self, h: &[u8; 32]) -> Result<Arc<Vec<u8>>, String> {
         let dir = &self.dir;
         self.libraries.entry(*h).or_insert_with(|| {
             let name = hex(h);
@@ -234,6 +246,7 @@ impl Own {
     /// The per-pixel program of `p`'s fragment function for `p`'s own colour state, with colour 0 at `tile_word`.
     fn compile(&mut self, p: &RecPipeline, tile_word: Option<u32>) -> Result<Program, String> {
         let tile_word = tile_word.and_then(|t| u8::try_from(t).ok()).ok_or("own-tile: the compile does not show where colour 0 lies")?;
+        let level = self.level;
         let f = p.fragment.as_ref().ok_or("own-function: none")?;
         let b = self.library(&f.library_hash.ok_or("own-library: made before the hook was on")?)?;
         let format = match p.colors.first() {
@@ -251,7 +264,13 @@ impl Own {
         let job = || -> Result<Program, smelt_shaderc::Error> {
             let e = lower::specialize_with(&b, &f.name, &f.constants)?;
             let g = passes::optimise(&lower::lower(&e)?)?;
-            Ok(Program { pixel: varying::select_pixel_for(&g, &ColourState { format, blend, write_mask, tile_word })?, slots: lower::sample_slots(&e, &g)? })
+            let c = ColourState { format, blend, write_mask, tile_word };
+            // Level 5 alone takes a program that leaves out roundings to half.
+            let (pixel, near) = match varying::select_pixel_for(&g, &c) {
+                Err(e) if level == 5 && e.to_string().contains("half-rounding") => (varying::select_pixel_near(&g, &c)?, true),
+                r => (r?, false),
+            };
+            Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, near })
         };
         std::thread::scope(|s| std::thread::Builder::new().name("smelt-own".into()).stack_size(STACK).spawn_scoped(s, job).map(|t| t.join()))
             .map_err(|e| format!("own-compile: no thread: {e}"))?.map_err(|_| "own-compile: the compiler failed".to_string())?.map_err(|e| {
@@ -281,7 +300,7 @@ pub fn replace(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) {
     match made_one {
         Ok(o) => {
             say!("{name}: OUR program, {} words at {:#x}, entry {:#x}, tile word {:?}{}{}, in {} ms", o.program.1.len(), o.program.0, (o.entry.0 - IND) / 16, tile_word(&o.program.1),
-                if o.opaque { "" } else { ", blended" }, o.data.as_ref().map_or(String::new(), |d| format!(", texture {} and {} constants{}", d.0.texture, d.0.block.len(), if smelt_shaderc::isel::in_f32(&d.0.block) { ", OURS IN F32, OFF BY AT MOST ONE" } else { "" })), began.elapsed().as_millis());
+                if o.opaque { "" } else { ", blended" }, o.data.as_ref().map_or(String::new(), |d| format!(", texture {} and {} constants{}", d.0.texture, d.0.block.len(), if o.near { ", OURS IN F32, OFF BY AT MOST ONE" } else { "" })), began.elapsed().as_millis());
             made.own = Some(Arc::new(o));
         }
         Err(e) => say!("{name}: the vendor's program stays: {e}"),
@@ -399,7 +418,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
         };
         let mut vendors = vec![at, start, iter, usc];
         vendors.extend((e[1] != 0).then_some(code));
-        Ok(Placed { entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, position })
+        Ok(Placed { entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, near: o.near, position })
     };
     let r = all().inspect_err(|_| *programs = saved)?;
     let pl = &mut made.compiled.pipeline;
@@ -476,7 +495,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         // names the very entries of the draw's texture and sampler, which `uipass::check` follows by the push block's own fields.
         let push = d.push.as_deref().unwrap_or_default();
         let len = ui.pipes[u.pipe].push.len as usize;
-        if 4 * data.at < len || data.end() > push.len() || push[len.div_ceil(4)..data.at].iter().chain(&push[data.end()..]).any(|&x| x != 0) { return no("its data lie outside the push block's free part") }
+        if 4 * data.at < len || data.end() > push.len() || push[len.div_ceil(4)..data.at].iter().chain(&push[data.end()..crate::uivert::from(&ui.pipes[u.pipe]).max(data.end())]).any(|&x| x != 0) { return no("its data lie outside the push block's free part") }
         let now = &push[data.at..data.end()];
         let described = &ui.pipes[u.pipe].push;
         match data.words(u, ui, described, push) {
@@ -590,16 +609,26 @@ pub(crate) mod tests {
     const STREAM: u64 = 0xeb_0000_2000;
 
     /// The pipelines of a `pass.txt`, as far as this module reads them.
-    fn pipelines(text: &str) -> Vec<(RecPipeline, Push)> {
+    pub(crate) fn pipelines(text: &str) -> Vec<(RecPipeline, Push)> {
         let between = |s: &str, a: &str, b: &str| -> String { let s = &s[s.find(a).unwrap() + a.len()..]; s[..s.find(b).unwrap()].to_string() };
         let numbers = |s: &str| -> Vec<u64> { s.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect() };
         let text = &text[text.find("pipelines ").unwrap()..text.find("\ntextures ").unwrap()];
         text.split("RecPipeline { ").skip(1).map(|p| {
-            let f = &p[p.find("fragment: ").unwrap()..p.find("colors: ").unwrap()];
-            let hash: Vec<u8> = numbers(&between(f, "library_hash: Some([", "])")).iter().map(|&x| x as u8).collect();
-            let constants = between(f, "constants: [", "] })").split("), (").filter(|c| !c.is_empty()).map(|c| { let n = numbers(c); (n[0] as u32, n[1] as u32, n[2..].iter().map(|&x| x as u8).collect()) }).collect();
+            let function = |f: &str| -> Arc<RecFn> {
+                let hash: Vec<u8> = if f.contains("library_hash: Some([") { numbers(&between(f, "library_hash: Some([", "])")).iter().map(|&x| x as u8).collect() } else { vec![] };
+                let constants = if f.contains("constants: []") { String::new() } else { between(f, "constants: [", "] }") };
+                let constants = constants.split("), (").filter(|c| !c.is_empty()).map(|c| { let n = numbers(c); (n[0] as u32, n[1] as u32, n[2..].iter().map(|&x| x as u8).collect()) }).collect();
+                Arc::new(RecFn { library_hash: hash.try_into().ok(), name: between(f, "name: \"", "\""), constants })
+            };
+            let at = |x: &str| p.find(x).unwrap();
+            let (vertex, fragment) = (function(&p[at("vertex: ")..at("fragment: ")]), function(&p[at("fragment: ")..at("colors: ")]));
             let pairs = |s: &str| numbers(s).chunks(2).map(|x| (x[0], x[1])).collect::<Vec<_>>();
             let blends = numbers(&between(p, "blends: [", "], vertex_layout"));
+            let layout = p.contains("vertex_layout: Some(([").then(|| {
+                let v = between(p, "vertex_layout: Some(([", "])), raster");
+                let (l, a) = v.split_once("], [").unwrap();
+                (pairs(l), numbers(a).chunks(4).map(|x| (x[0], x[1], x[2], x[3])).collect())
+            });
             let kind = |f: &str| {
                 let v = f[f.find("value: ").unwrap() + 7..].to_string();
                 let n = numbers(&v);
@@ -620,17 +649,17 @@ pub(crate) mod tests {
             let push = Push { len: numbers(&between(q, "len: ", ","))[0] as u32, ranges: [ranges.next().unwrap(), ranges.next().unwrap()],
                 fields: q[..q.find("], blocks:").unwrap()].split("PushFieldAt { ").skip(1).map(|f| { let n = numbers(f); Field { stage: if n[0] == 0 { Stage::Vertex } else { Stage::Fragment }, offset: n[1] as u32, kind: kind(f) } }).collect(),
                 blocks: [None, None], bindings: numbers(&between(q, "bindings: [", "] }")).chunks(3).map(|b| Binding { binding: b[0] as u32, slot: b[1] as u32, stride: Some(b[2] as u32) }).collect() };
-            (RecPipeline { fragment: Some(Arc::new(RecFn { library_hash: hash.try_into().ok(), name: between(f, "name: \"", "\""), constants })), colors: pairs(&between(p, "colors: [", "], blends")),
+            (RecPipeline { vertex, fragment: Some(fragment), colors: pairs(&between(p, "colors: [", "], blends")),
                 blends: blends.chunks(8).map(|b| (b[0], b[1..].try_into().unwrap())).collect(), write_masks: pairs(&between(p, "write_masks: [", "], steps")),
-                vertex_layout: Some((vec![(1, 48)], vec![(0, 31, 0, 1)])), ..Default::default() }, push)
+                vertex_layout: layout, ..Default::default() }, push)
         }).collect()
     }
 
-    struct Pass { base: crate::iosgpu::IosBase, dir: PathBuf, s: Snapshot, recs: Vec<RecPipeline>, pushes: Vec<Push>, draws: Vec<usize> }
+    pub(crate) struct Pass { pub(crate) base: crate::iosgpu::IosBase, pub(crate) dir: PathBuf, pub(crate) s: Snapshot, pub(crate) recs: Vec<RecPipeline>, pub(crate) pushes: Vec<Push>, pub(crate) draws: Vec<usize> }
 
     /// A dumped pass of a run on the phone, such as `ui5/smelt-ui/equal-3`, the boot logo's: pipeline 0 moves the colour, 1 blends a texture over it, 2
     /// reads the result in place.
-    fn dumped(name: &str) -> Option<Pass> {
+    pub(crate) fn dumped(name: &str) -> Option<Pass> {
         let (dir, base) = base()?;
         let d = PathBuf::from(std::env::var("PVRSP").ok()?).join("hybrid/shadow1/out").join(name);
         let text = std::fs::read_to_string(d.join("pass.txt")).ok()?;
@@ -642,16 +671,19 @@ pub(crate) mod tests {
         dumped("ui5/smelt-ui/equal-3")
     }
 
-    fn library(level: &str) -> Option<Own> {
+    pub(crate) fn library(level: &str) -> Option<Own> {
         let d = std::env::var("PVRSP").ok()? + "/hybrid/own/air";
         std::path::Path::new(&d).is_dir().then(|| read(Some(level), Some(&d)).unwrap().unwrap())
     }
 
     /// The pass again from the recorded one, with our programs where they fit (`own`) or as it was. The pipelines are placed in `order`.
     fn again(p: &Pass, own: Option<Own>, order: &[usize]) -> (Pipes, Ui) {
+        again_with(p, own, None, order)
+    }
+    pub(crate) fn again_with(p: &Pass, own: Option<Own>, vert: Option<crate::uivert::Vert>, order: &[usize]) -> (Pipes, Ui) {
         let r = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
         let mut pipes = Pipes::default();
-        pipes.own = own;
+        (pipes.own, pipes.vert) = (own, vert);
         pipes.programs.skip();
         // The stream has its pipelines in order of first use, `pass.txt` in the record's: the draws say which is which.
         assert_eq!((r.pipes.len(), order.len(), r.draws.len()), (p.recs.len(), p.recs.len(), p.draws.len()));
@@ -672,6 +704,7 @@ pub(crate) mod tests {
             // `translate` knows a pipeline by the vendor's programs; ours goes in after it.
             let vendors = Kept { pipe: pipe.clone(), usc: usc(&|a, k| rd(&p.s, a, k), theirs).unwrap() };
             replace(&mut pipes, &mut pipe, &p.recs[i]);
+            crate::uivert::replace(&mut pipes, &mut pipe, &p.recs[i]);
             kept[i] = Some((vendors, pipe));
         }
         let (vendors, made): (Vec<_>, Vec<_>) = kept.into_iter().flatten().unzip();
@@ -905,7 +938,8 @@ pub(crate) mod tests {
     fn sampling_programs_in_recorded_passes() {
         // Pass, level, draws with a program of ours at that level.
         let passes = [("ui1/smelt-ui/bad-1", "2", 1), ("ui3/smelt-ui/equal-2", "2", 0), ("ui3/smelt-ui/equal-2", "3", 1), ("ui5/smelt-ui/equal-3", "3", 1), ("ui5/smelt-ui/equal-3", "4", 2),
-            ("ui7/smelt-ui/equal-3", "4", 1), ("own1/smelt-ui/last", "4", 5), ("ui9/smelt-ui/last", "4", 19), ("ui9/smelt-ui/equal-1", "2", 1), ("mips2/smelt-ui/last", "4 premultiplied", 1), ("mips2/smelt-ui/last", "5 premultiplied", 1)];
+            ("ui7/smelt-ui/equal-3", "4", 0), ("ui7/smelt-ui/equal-3", "5", 0), ("own1/smelt-ui/last", "4", 4), ("ui9/smelt-ui/last", "4", 19), ("ui9/smelt-ui/equal-1", "2", 1), ("mips2/smelt-ui/last", "4 premultiplied", 0), ("mips2/smelt-ui/last", "5 premultiplied", 0)];
+        let mut wrong = vec![];
         for (name, level, want) in passes {
             let (Some(mut p), Some(own)) = (dumped(name), library(&level[..1])) else { println!("SKIP: no {name} or no library folder"); continue };
             // No recorded pass has iOS's shader that premultiplies by a flag of the draw: here its function constant is turned on in one that has not.
@@ -927,9 +961,10 @@ pub(crate) mod tests {
             let (op, ou) = again(&p, Some(own), &order);
             let (ojob, desc, ours) = job(&op, &ou);
             // Those that are off by at most one are level 5's alone, on top of the others.
-            let near = ou.draws.iter().filter(|d| ou.pipes[d.pipe].own.as_ref().and_then(|o| o.data.as_ref()).is_some_and(|d| smelt_shaderc::isel::in_f32(&d.0.block))).count();
+            let near = ou.draws.iter().filter(|d| ou.pipes[d.pipe].own.as_ref().is_some_and(|o| o.near)).count();
             println!("OWN {name} at {level}: {} draws ours, {} with a factor other than 0 and 1, {near} in f32", draws(&ou), factors(&ou));
-            assert_eq!((draws(&ou) - near, near > 0), (want, level.starts_with('5')), "{name} at {level}");
+            // Colour x sample and iOS's factor are level 5's alone since capfac2 and the live pass of both4 (half-rounding).
+            if (draws(&ou) - near, near > 0) != (want, level.starts_with('5')) { wrong.push(format!("{name} at {level}: {} equal and {near} near ones, {want} equal ones expected", draws(&ou) - near)) }
             let hidden = crate::pvrexec::reserved(&desc);
             let run = |s: &Snapshot| pass_check(&p.base, s, &ojob, &ou, &op, &desc, &hidden).map(|_| ());
             run(&ours).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1007,6 +1042,7 @@ pub(crate) mod tests {
             refused("a sampler in pixels", &|u| u.samplers[smp].word |= 1);
             refused("a sampler that repeats", &|u| u.samplers[smp].word |= 2 << 5);
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// How much of ui9's last pass, the home screen, our programs would draw: draws, and the pixels they touch and are the last to touch.

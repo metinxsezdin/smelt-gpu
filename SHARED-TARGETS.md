@@ -218,9 +218,34 @@ The GPU drops a render that reads what is not mapped, and its fence comes all th
 
 Also gone then: the copy of the whole target before a loading pass and its restore, which only a fallback needs.
 
-**The fence instead of the wait.** Both halves exist, not yet together: the GPU waits for a sync file given to our kick (ui-fences, 5 of 5), Vulkan's binary semaphores give and take sync files (memq1), and rt already imports one for a surface (`release.rs`). Vulkan's hand-over would signal such a
-semaphore, our kick waits for it, and Vulkan's acquire waits for our 3D fence. **The price: the pass is left out before anybody knows that we drew it.** A dropped job is then a hole on the screen. So first the cause of the dropped jobs has to be known and refused or cured (PHONE-RUNS: more than 17 scissor
-changes), and a time without a single drop has to be shown with the look still on.
+**step4b [phone], `SMELT_UI_INTO=100`:** 95 passes drawn by us and left out of Vulkan's work, 5 more unchanged at the places looked at and drawn by Vulkan, 42 + 12 + 9 + 8 dry ones equal, no hole. Vulkan waited 8.9 ms at the median, 14.4 at 95 %, 26.1 at most (dry: 60.5).
+
+### A turn without the CPU waiting (design, nothing of it is built)
+Today iDroid's submit thread waits on the CPU for Smelt's word, and Smelt for its fence. What can go, one step after the other:
+
+**Risks first.**
+1. **Nobody looks any more.** A dropped job signals its fence with status 1. With the pass left out that is a hole nothing repairs. So not before the cause of the drops is cured and many passes went through with the look on. Until then only for dry turns, whose pass Vulkan draws anyway.
+2. **No way back.** After Vulkan's next work is submitted, neither the last look at the turn nor the limit of 300 ms can take the image back. If our job hangs, Vulkan's queue stands with it until the kernel ends the job (one hang measured: 59 ms). Whether the fence then signals and with what status is not known.
+3. **The kick can fail.** The pass may be left out only after the kick returned with a fence. Any failure before it: no semaphore, Vulkan draws.
+4. **Lifetime.** iOS's image and the copies stay mapped and referenced until the fence, though the turn is over on the CPU. Today the end of the turn and the end of the job are one moment; the record must then be held by the job.
+5. **Not known on this phone:** that our kick waits for a fence of *Vulkan's* (only for our own: fence2). That an imported file makes the vendor's queue wait (memq1 only asked whether it can be given and taken). Each needs a first run of its own without an iOS image.
+
+**Step A: Vulkan's queue waits for our fence** (saves the wait for the GPU and the look, 1.6 ms of the fastest turn, more where the thread wakes late).
+| Where | What |
+|---|---|
+| rt `encode_turn_before` / `Segment` | the taking-back segment gets a place for a sync file, set before `go_on` |
+| rt `stage` / `submit` | as that segment is staged: import the file into a binary semaphore of its own (`release.rs::import`), and wait for it in the submit info (`Group::waits`, which already destroys it when the submission retires) |
+| rt `release.rs`, `Exports::sync_file` | exist, but are built for Linux only (`cfg(target_os = "linux")`), so not in the phone's library; the extension has to be enabled there |
+| reims `SharedTurn` | a new end, `Drawn` with a file: stores the file, sets the word that leaves the pass out, then lets go; an import that fails before the submit puts the pass back |
+| Smelt | `uishared::into` ends the turn right after the kick with a dup of the 3D fence, and waits for the fence afterwards, for the session and for the log |
+
+**Step B: our kick waits for Vulkan** (saves waking us as Vulkan arrives, `comes`): the hand-over segment signals an exportable binary semaphore, its file goes to our kick as the check fence. rt can signal a binary semaphore already (`Segment::binary`, for presents). Needs the coordinator's yes and a run of its own.
+
+**Before both: build ahead.** What does not need the commit (pictures, layout, programs, checks) while Vulkan still works; only the pass's buffers are read after it. No new risk: `ask` stays the last thing before the kick.
+
+**A loading pass of which only a part was drawn.** Not one was seen: every dropped job left every pixel alone. An exact check from the geometry is not possible: an opaque draw may write the colour that is there. What can be had cheaply:
+- *Was it dropped whole?* The kernel's times of the two fences: a dropped job's 3D fence came 42 us after its TA fence (all3), a drawn one's takes hundreds. No memory is read. To be counted over many jobs before it decides anything.
+- *Is a part missing?* A few places inside each draw's rectangle instead of a fixed grid, and a note in the log when a large draw changed none of them. It can only be a hint. How often it is wrong can be counted offline on the equal dumps that have the earlier picture.
 
 **Targets in heaps.** About a quarter of all passes draw into a plain BGRA8 texture that is not shared (3,108 of 12,183 in step 1). In the recording every such one-level target lies in a heap (989 of 6,418). iDroid could give a heap texture shared memory of its own, at the cost of memory. It helps only with words for
 their sizes: most are not among the five of `TARGET_SIZES`.

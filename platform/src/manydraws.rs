@@ -153,6 +153,12 @@ impl Programs {
         self.arena.entries.0 += 0x40;
     }
 
+    /// The rooms somebody uses.
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> Vec<u64> {
+        self.rooms.iter().filter(|(_, r)| r.users > 0).map(|(a, _)| *a).collect()
+    }
+
     /// The next free 0xed entry, with these words.
     pub(crate) fn place_entry(&mut self, words: [u32; 4]) -> Result<u64, String> {
         let to = self.entry()?;

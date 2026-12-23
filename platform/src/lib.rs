@@ -21,6 +21,7 @@ mod m4;
 pub mod objects;
 pub mod platform;
 pub mod progcache;
+pub mod kickopts;
 pub mod pvrexec;
 pub mod pvrtex;
 pub mod pvrpresent;
@@ -35,6 +36,8 @@ pub mod uisession;
 pub mod uipool;
 #[cfg(feature = "hybrid")]
 pub mod uiown;
+#[cfg(feature = "hybrid")]
+pub mod uivert;
 #[cfg(feature = "ui")]
 pub mod uicache;
 #[cfg(feature = "ui")]
