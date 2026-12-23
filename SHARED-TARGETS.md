@@ -258,7 +258,8 @@ driver's addresses to ours, reading and writing in one map, and the two ranges o
 **What a wrong program can do to iOS's picture.** A clearing pass: marks stay in the tiles where it dies, so Vulkan draws. A loading pass: the look only asks whether anything changed, so a program that dies in some tiles passes. What protects it is the proof before (by copies, in a turn, dry), with the same program. So a program must not
 change after the proof [src]:
 - One that is in use is not written over: rooms are given again only when no pipeline uses them, and `Programs::add` works on a map of its own.
-- **Not covered:** when the program area is full, a pipeline makes room for others and is compiled and placed again when it comes back. The proof was of the earlier placing, and `equal_in_place` and `equal_dry` keep it. To do: forget the proofs when a pipeline is dropped.
+- **Not covered:** when the program area is full, a pipeline makes room for others and is compiled and placed again when it comes back. The proof was of the earlier placing, and `equal_in_place` and `equal_dry` keep it. To do: forget the proofs when a pipeline is dropped. It was not open in the runs so far:
+  steps 3 to 4c and 3h dropped none (36 to 41 pipelines each, at most 0x38000 of 0x200000 bytes of shader code) [phone].
 - A compile kept on disk is used in every later run. To do: keep it only after a pass drawn with it came out equal, and forget one that was never equal after a different picture.
 
 **Targets in heaps.** About a quarter of all passes draw into a plain BGRA8 texture that is not shared (3,108 of 12,183 in step 1). In the recording every such one-level target lies in a heap (989 of 6,418). iDroid could give a heap texture shared memory of its own, at the cost of memory. It helps only with words for
