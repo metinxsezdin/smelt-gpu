@@ -798,18 +798,19 @@ fn frames(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
     let deps = |f: &[Job]| -> Vec<Vec<usize>> {
         (0..f.len()).map(|i| (0..i).filter(|&j| f[i].reads.contains(&f[j].writes) || f[j].writes == f[i].writes || f[j].reads.contains(&f[i].writes)).collect()).collect()
     };
-    // The frame's end: `fences`: the GPU waits for a dependency, and the CPU for a free slot alone; else the CPU waits before the kick. `cores`: threads that make jobs; the
-    // kicks stay in order, on one. The numbers (us) are the phone's: making and the kick call from sess15's and sess12's bursts, three at once, the latency from sess14's
-    // single jobs (`slow`: from the bursts' jobs one at a time, whose kick calls were long too), and how long the GPU is busy with a full-screen pass behind another from fence2's
-    // chain (iOS off: 456 to 749). With smaller ones that is a guess, near Vulkan's: 0.42 to 0.47 ms a pass over frames of 8 or 9 (gpu-host's own count, fps-safe, -half, all5).
-    let time = |f: &[Job], slots: usize, fences: bool, texels: bool, cores: usize, slow: bool| -> f64 {
-        let d = deps(f);
+    // The frame's end: `fences`: the GPU waits for a dependency, and the CPU for a free slot alone; else the CPU waits before the kick. `row`: every pass waits for the one
+    // before it. `cores`: threads that make jobs; the kicks stay in order, on one. The numbers (us) are the phone's with iOS on: making and the kick call from fen2's rows,
+    // three at once, the GPU waiting (12 rounds of passes that read little, 8 of others): the medians, with `slow` the upper quarter. The latency of a job alone: sess14's, `slow`:
+    // sess15's one at a time. How long the GPU is busy behind another job: a full-screen pass from fence2 (iOS off: 456 to 749); with smaller ones a guess near Vulkan's, 0.42 to
+    // 0.47 ms a pass over frames of 8 or 9 (gpu-host's own count, fps-safe, fps-half, all5).
+    let time = |f: &[Job], slots: usize, fences: bool, texels: bool, cores: usize, row: bool, slow: bool| -> f64 {
+        let d = if row { (0..f.len()).map(|i| i.checked_sub(1).into_iter().collect()).collect() } else { deps(f) };
         let (mut cpu, mut gpu) = (0.0f64, 0.0f64);
         let mut makers = vec![0.0f64; cores];
         let mut end = vec![0.0f64; f.len()];
         for (i, j) in f.iter().enumerate() {
             let copies = texels && j.big;
-            let (make, kick) = (if copies { 2600.0 } else { 620.0 }, match (slow, copies) { (false, false) => 140.0, (false, true) => 240.0, (true, false) => 240.0, (true, true) => 870.0 });
+            let (make, kick) = match (copies, slow) { (false, false) => (445.0, 250.0), (false, true) => (580.0, 345.0), (true, false) => (1860.0, 385.0), (true, true) => (2155.0, 515.0) };
             let (busy, latency) = if j.full { (590.0, if slow { 1400.0 } else { 1100.0 }) } else { (390.0, if slow { 1200.0 } else { 850.0 }) };
             let m = (0..cores).min_by(|&a, &b| makers[a].total_cmp(&makers[b])).unwrap_or(0);
             let mut from = makers[m];
@@ -828,6 +829,10 @@ fn frames(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
         }
         end.iter().copied().fold(0.0, f64::max)
     };
+    // The model held to what was measured: rows of 16 passes that read little, 3 slots.
+    let same: Vec<Job> = (0..16).map(|_| Job { reads: vec![], writes: 0, full: true, big: false, taken: true }).collect();
+    let pace = |fences, slow| 16e6 / time(&same, 3, fences, false, 1, true, slow);
+    println!("FRAMES check: a row of 16 full-screen passes: GPU waits {:.0} to {:.0} a second (fen2, six shapes of all sizes: 484 to 2659, median 974), CPU waits {:.0} to {:.0} (237 to 1600, 527)", pace(true, true), pace(true, false), pace(false, true), pace(false, false));
     println!("FRAMES {} with a pass; passes a frame -> frames, deps: passes that wait for another, chain: longest, then the model's ms a frame", all.len());
     for (lo, hi) in [(1, 5), (6, 9), (10, 12), (13, 20), (21, 27), (28, 33), (34, 60), (61, 1000)] {
         let v: Vec<&Vec<Job>> = all.values().filter(|f| (lo..=hi).contains(&f.len())).collect();
@@ -838,9 +843,9 @@ fn frames(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
             v.len(), 100.0 * v.iter().flat_map(|f| f.iter()).filter(|j| j.taken).count() as f64 / v.iter().map(|f| f.len()).sum::<usize>() as f64,
             col(&|f| f.iter().filter(|j| j.full).count() as f64), col(&|f| f.iter().filter(|j| j.big).count() as f64),
             col(&|f| deps(f).iter().filter(|d| !d.is_empty()).count() as f64), col(&chain));
-        for (name, slots, fences, texels, cores) in [("one at a time", 1, false, true, 1), ("3 slots", 3, false, true, 1), ("3 slots, GPU waits", 3, true, true, 1), ("3 slots, no texel copies", 3, false, false, 1),
-            ("3 slots, GPU waits, no texel copies", 3, true, false, 1), ("6 slots, the same", 6, true, false, 1), ("6 slots, the same, CPU waits, 3 cores", 6, false, false, 3), ("6 slots, the same, 2 cores", 6, true, false, 2), ("6 slots, the same, 3 cores", 6, true, false, 3)] {
-            println!("FRAMES     {name}: {:.1} to {:.1} ms", col(&|f| time(f, slots, fences, texels, cores, false)) / 1e3, col(&|f| time(f, slots, fences, texels, cores, true)) / 1e3);
+        for (name, slots, fences, texels, cores, row) in [("one at a time", 1, false, true, 1, true), ("3 slots, CPU waits", 3, false, true, 1, false), ("3 slots, GPU waits", 3, true, true, 1, false), ("one chain, CPU waits", 3, false, true, 1, true),
+            ("one chain, GPU waits", 3, true, true, 1, true), ("one chain, CPU waits, no texel copies", 3, false, false, 1, true), ("one chain, GPU waits, no texel copies", 3, true, false, 1, true), ("the same, 6 slots, 2 cores", 6, true, false, 2, true)] {
+            println!("FRAMES     {name}: {:.1} to {:.1} ms", col(&|f| time(f, slots, fences, texels, cores, row, false)) / 1e3, col(&|f| time(f, slots, fences, texels, cores, row, true)) / 1e3);
         }
     }
 }
