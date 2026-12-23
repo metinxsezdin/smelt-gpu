@@ -64,27 +64,53 @@ pub fn get() -> Result<Change, String> {
 
 /// The table of a pass's scissors, in memory only the GPU sees: TA +0x48 and 3D +0x98.
 pub const SCISSORS_AT: u64 = 0x80_0011_f080;
-/// The most changes in one pass of the vendor's at 780x1740 (capui5's s_130, w_130), and what its table holds.
-pub const SCISSORS_MOST: u64 = 144;
+/// The most changes in one pass of the vendor's (capui5's s_130, w_130, at 780x1740).
+pub const SCISSORS_MOST: u64 = 130;
 
 /// Where the table of `n` changes ends, TA +0x50 and 3D +0xa0, +0xa8: 8 bytes a change, room for 16 at a time. Right for all 12 passes of capui5
-/// (1, 2, 16, 17, 18, 19, 40 and 130 changes). With the end where 16 of them stop, a pass of 18 is dropped by the GPU, one of 17 is not.
+/// (1, 2, 16, 17, 18, 19, 40 and 130 changes). With the end where 16 of them stop, the GPU dropped every pass of 18 but one: the fence comes, no pixel is
+/// touched. With this end those passes draw, all3's real one as Vulkan does (2026-12-23, `$PVRSP/hybrid/dropped/scis`).
 pub fn scissors_end(n: u64) -> Result<u64, String> {
-    if n == 0 || n > SCISSORS_MOST { return Err(format!("{n} changes of the scissor in one pass (1 to {SCISSORS_MOST})")) }
+    if n == 0 || n > SCISSORS_MOST { return Err(format!("refused: ui-scissors: {n} changes of the scissor in one pass (1 to {SCISSORS_MOST})")) }
     Ok(SCISSORS_AT + 0x80 * n.div_ceil(16))
 }
 
-/// The draws of a stream that name a scissor or a viewport.
-pub fn changes(stream: &[u32]) -> u64 {
-    (4..stream.len()).filter(|&i| stream[i] == 0x0a00_0000 && (stream[i - 4] == 0x0900_0000 || stream[i - 2..i] == [0x0800_0000, 3])).count() as u64
+/// The draws of a job that name a scissor or a viewport: `0900_0000 x y 2, 0a00_0000`, at the first draw `.. 0800_0000 3 0a00_0000`. Only the words that
+/// the TA's record says are the stream: behind them may lie those of a longer job before (`uipool`).
+#[cfg(feature = "hybrid")]
+pub fn changes(s: &smelt_cmd::snap::Snapshot) -> Result<u64, String> {
+    const GEN: u64 = 0x80 << 32;
+    let no = |what: &str| format!("refused: ui-scissors: {what}");
+    let rd = |a: u64, n: usize| s.find(a, n).map(|(i, k)| &s.bufs[i].words[k..k + n]);
+    let ta = s.parts.get("TA").filter(|t| t.len() > 7).ok_or_else(|| no("no TA command"))?;
+    let r = rd((ta[6] as u64 | (ta[7] as u64) << 32) & 0xff_ffff_ffff, 4).ok_or_else(|| no("no TA record"))?;
+    let count = rd((r[2] as u64 | (r[3] as u64 & 0xff) << 32) + 8, 1).ok_or_else(|| no("no count of the stream's chunks"))?[0] as usize;
+    let chunks = Some(count).filter(|c| (1..=64).contains(c)).and_then(|c| rd(GEN + ((r[0] as u64) << 3), 2 * c)).ok_or_else(|| no("no table of the stream's chunks"))?;
+    // The chunks behind each other, without what fills up the end of one: a draw's rectangles may go over it.
+    let mut w = Vec::new();
+    for (i, c) in chunks.chunks(2).enumerate() {
+        w.extend_from_slice(rd(0xeb_0000_2000 + 0x800 * i as u64, 2 * c[1] as usize).ok_or_else(|| no("a chunk of the stream is not in the job"))?);
+    }
+    Ok((4..w.len()).filter(|&k| w[k] == 0x0a00_0000 && (w[k - 4] == 0x0900_0000 || w[k - 2..k] == [0x0800_0000, 3])).count() as u64)
+}
+
+/// Ends a job's table of scissors where the vendor would, in its 3D command; the address is for `Layout::geom_b`, of which the TA command is built.
+#[cfg(feature = "hybrid")]
+pub fn table(s: &mut smelt_cmd::snap::Snapshot) -> Result<u64, String> {
+    let end = scissors_end(changes(s)?)?;
+    let d3 = s.parts.get_mut("3D").filter(|w| w.len() > 0xac / 4).ok_or("refused: ui-scissors: no 3D command")?;
+    if [d3[0x98 / 4], d3[0x9c / 4], d3[0xa4 / 4], d3[0xac / 4]] != [SCISSORS_AT as u32, 0x80, 0x80, 0x80] || d3[0xa0 / 4] != d3[0xa8 / 4] {
+        return Err(format!("refused: ui-scissors: the 3D command names another table: {:08x?}", &d3[0x98 / 4..0xb0 / 4]));
+    }
+    (d3[0xa0 / 4], d3[0xa8 / 4]) = (end as u32, end as u32);
+    Ok(end)
 }
 
 /// `scissors`: the end of the job's table in both commands. Returns the changes and the end.
 #[cfg(feature = "hybrid")]
 pub fn scissors(snap: &smelt_cmd::snap::Snapshot, ta: &mut [u32], d3: &mut [u32]) -> Result<(u64, u64), String> {
-    let stream = snap.bufs.iter().find(|b| b.va == 0xeb_0000_2000).ok_or("SMELT_KICK: scissors: no stream")?;
-    let n = changes(&stream.words);
-    let end = scissors_end(n).map_err(|e| format!("SMELT_KICK: scissors: {e}"))?;
+    let n = changes(snap)?;
+    let end = scissors_end(n)?;
     let at = |w: &[u32], o: usize| w[o / 4] as u64 | (w[o / 4 + 1] as u64) << 32;
     let old = at(ta, 0x50);
     if (at(ta, 0x48), at(d3, 0x98)) != (SCISSORS_AT, SCISSORS_AT) || at(d3, 0xa0) != old || at(d3, 0xa8) != old || old & 0xffff_ffff_ffff_f07f != 0x80_0011_f000 {
@@ -172,8 +198,8 @@ mod tests {
     #[cfg(feature = "hybrid")]
     #[test]
     fn the_scissor_table_ends_where_the_vendors_does() {
-        assert_eq!([1, 16, 17, 32, 33, 144].map(|n| scissors_end(n).unwrap() & 0xfff), [0x100, 0x100, 0x180, 0x180, 0x200, 0x500]);
-        assert!(scissors_end(0).is_err() && scissors_end(145).is_err());
+        assert_eq!([1, 16, 17, 32, 33, 130].map(|n| scissors_end(n).unwrap() & 0xfff), [0x100, 0x100, 0x180, 0x180, 0x200, 0x500]);
+        assert!(scissors_end(0).is_err() && scissors_end(131).is_err());
         let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
         let mut seen = 0;
         for (job, n) in [("n_40", 1), ("s_2", 2), ("s_16", 16), ("s_17", 17), ("s_18", 18), ("s_19", 19), ("s_40", 40), ("s_130", 130), ("w_17", 17), ("w_18", 18), ("w_40", 40), ("w_130", 130)] {
@@ -198,6 +224,13 @@ mod tests {
         assert_eq!(scissors(&snap, &mut ta, &mut d3), Ok((19, 0x80_0011_f180)));
         assert_eq!([ta[0x50 / 4], d3[0xa0 / 4], d3[0xa8 / 4]], [0x11_f180; 3]);
         assert_eq!(d3.iter().zip(&snap.parts["3D"]).filter(|(a, b)| a != b).count(), 2);
+        // What `finish` does to a job, and nothing else; what lies behind the stream is not counted.
+        let mut t = snap.clone();
+        let b = t.bufs.iter_mut().find(|b| b.va == 0xeb_0000_2000).unwrap();
+        let n = b.words.len();
+        b.words[n - 5..].copy_from_slice(&[0x0900_0000, 1, 1, 2, 0x0a00_0000]);
+        let same = t.clone();
+        assert_eq!((table(&mut t), t.parts["3D"] == d3, t.bufs == same.bufs), (Ok(0x80_0011_f180), true, true));
     }
 
     /// Size, image state and the two bits of the 3D command are the vendor's, in every capture of these sizes with three colours like iOS's.

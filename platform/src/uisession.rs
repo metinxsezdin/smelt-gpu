@@ -920,6 +920,7 @@ mod maker {
                 lap("against-a-copy");
             }
             let mut desc = k.desc.clone();
+            desc.layout.geom_b = crate::kickopts::table(&mut job.snap)?;
             (desc.layout.vertex, desc.layout.readback) = (UNUSED_VA, UNUSED_VA + PAGE);
             lap("finish");
             // Nothing of the job may lie where the slot has something else: the GPU-only buffers, and what the job was built without.
