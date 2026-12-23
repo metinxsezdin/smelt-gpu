@@ -1482,7 +1482,7 @@ pub(crate) mod tests {
         rec.pipelines.insert(9, Arc::new(RecPipeline {
             vertex: f("v"), fragment: Some(f("f")), colors: vec![(0, 80)], blends: vec![(0, blend)],
             vertex_layout: Some((vec![(0, 16)], vec![(0, 30, 0, 0)])), raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0,
-            #[cfg(feature = "ui")] write_masks: vec![], #[cfg(feature = "ui")] steps: vec![], #[cfg(feature = "ui")] push: None,
+            write_masks: vec![], steps: vec![], push: None,
         }));
         let vb = vec![0u8; 4 << 20];
         rec.buffers.insert(5, RecBuffer::new(vb.len() as u64, move || Some(vb.clone())));

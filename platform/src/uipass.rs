@@ -103,6 +103,8 @@ pub struct Pipe {
     pub colour0: Option<u32>,
     /// Our program, where it took the place of the vendor's (`uiown`).
     pub own: Option<Arc<crate::uiown::Placed>>,
+    /// The pipeline's id in the log and whose fragment program it has (`uiown::report`).
+    pub told: Option<String>,
     /// Our vertex program, likewise (`uivert`).
     pub vert: Option<Arc<crate::uivert::Placed>>,
 }
@@ -146,8 +148,8 @@ impl Pipes {
     /// where it was placed, so nothing can be said of the pipeline.
     pub fn print(&self, pipe: &Pipe) -> Option<Print> {
         use sha2::Digest;
-        // No `..`: a new field has to be put in here, too.
-        let Pipe { push, compiled, needs, samplers, colour0, own, vert } = pipe;
+        // No `..`: a new field has to be put in here, too. `told` is a name for the log alone.
+        let Pipe { push, compiled, needs, samplers, colour0, own, told: _, vert } = pipe;
         let mut h = sha2::Sha256::new();
         let mut words = |va: u64, w: &[u32]| {
             h.update(va.to_le_bytes());
@@ -201,7 +203,7 @@ impl Pipes {
         if p.fetch.bindings.len() != push.bindings.len() {
             return Err(format!("refused: the vertex program fetches {} buffers, the pipeline describes {}", p.fetch.bindings.len(), push.bindings.len()));
         }
-        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0, own: None, vert: None })
+        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0, own: None, told: None, vert: None })
     }
 }
 
