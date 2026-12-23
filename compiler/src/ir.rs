@@ -131,8 +131,44 @@ pub enum Cmp {
     },
 }
 
+/// What an [`Op::Soft`] computes, from scalar operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Soft {
+    /// An 8- or 16-bit integer of buffer `binding` at byte offset a0, zero-extended in an I32.
+    LoadInt { binding: u32, bits: u8 },
+    Sqrt,
+    RSqrt,
+    /// `|dfdx| + |dfdy|`, and the two alone.
+    Fwidth,
+    Dfdx,
+    Dfdy,
+    /// Dot product of halves: a0..an with an..a2n.
+    DotHalf,
+    /// The 16 bits of a half that is computed as f32, zero-extended; and back.
+    HalfToBits,
+    BitsToHalf,
+}
+
+impl Soft {
+    /// The refusal of every selector.
+    pub fn refusal(self) -> &'static str {
+        match self {
+            Soft::LoadInt { .. } => "load of 8/16-bit integers: their memory layout is not measured",
+            Soft::Sqrt => "call to air.sqrt: sqrt of a computed value has no measured hardware form",
+            Soft::RSqrt => "call to air.rsqrt: no measured hardware form",
+            Soft::Fwidth => "call to air.fwidth: fwidth of a computed value has no measured hardware form",
+            Soft::Dfdx | Soft::Dfdy => "call to air.dfdx: a derivative has no measured hardware form",
+            Soft::DotHalf => "call to air.dot of halves: its f16 rounding is not matched",
+            Soft::HalfToBits | Soft::BitsToHalf => "8/16-bit integer cast bitcast",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
+    /// A value whose meaning is known and whose hardware form is not measured: every selector refuses a live one by name
+    /// ([`crate::passes::soft`]); one that nothing needs goes with the dead code.
+    Soft(Soft, Vec<V>),
     /// One entry per lane: the lane's 32 bits, `None` for undef/poison.
     Const(Vec<Option<u32>>),
     Input {
@@ -191,6 +227,7 @@ impl Op {
     pub fn operands(&self) -> Vec<V> {
         match self {
             Op::Const(_) | Op::Input { .. } => vec![],
+            Op::Soft(_, a) => a.clone(),
             Op::LoadBuf { offset, .. } | Op::LoadHalf { offset, .. } => vec![*offset],
             Op::StoreBuf { offset, val, .. } => vec![*offset, *val],
             Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Shuffle(a, b, _) | Op::Insert(a, b, _) => {
@@ -211,6 +248,7 @@ impl Op {
     pub fn map_operands(&mut self, f: impl Fn(V) -> V) {
         match self {
             Op::Const(_) | Op::Input { .. } => {}
+            Op::Soft(_, a) => a.iter_mut().for_each(|v| *v = f(*v)),
             Op::LoadBuf { offset, .. } | Op::LoadHalf { offset, .. } => *offset = f(*offset),
             Op::StoreBuf { offset, val, .. } => {
                 *offset = f(*offset);

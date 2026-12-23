@@ -1302,6 +1302,24 @@ fn small_branches_become_selects() {
     }
 }
 
+/// A load behind a branch runs without it only where the CPU reads it for the draw: a fragment function, a constant offset. A kernel's bounds
+/// check, and any computed offset, keep the branch and are refused by name.
+#[test]
+fn a_load_stays_behind_its_branch_on_the_gpu() {
+    use smelt_shaderc::interp::{run, Env};
+    use smelt_shaderc::ir::Output;
+    let g = passes::optimise(&compile("p_ifload").unwrap_or_else(|e| panic!("{e}"))).unwrap();
+    for (x, want) in [(0.75f32, 9.0f32), (0.25, 0.25)] {
+        let mut env = Env::default();
+        env.buffers.insert(0, [x, 0.0, 0.0, 9.0].map(f32::to_bits).to_vec());
+        assert_eq!(run(&g, &env, None).unwrap().outputs[&(Output::Color { target: 0 }, 0)], want.to_bits());
+    }
+    for n in ["p_ifload_dyn", "k_ifload"] {
+        let e = compile(n).expect_err(n).to_string();
+        assert!(e.contains("arm with memory access"), "{n}: {e}");
+    }
+}
+
 /// Premultiplied over: the varying move form gets the blended write (capbl bl3), nothing else changes; other
 /// programs and formats are refused by name.
 #[test]
