@@ -728,7 +728,7 @@ mod tests {
         let (mut passes_ours, mut n, mut skipped) = (0, 0, 0);
         for name in passes() {
             for own in [None, Some("4")] {
-                let Some(t) = two(&name, own, "4") else { skipped += 1; continue };
+                let Some(t) = two(&name, own, "5") else { skipped += 1; continue };
                 t.run(&t.ours, &t.ui).unwrap_or_else(|e| panic!("{name}: {e}"));
                 t.same_but_for_ours(&name);
                 n += 1;
@@ -753,7 +753,7 @@ mod tests {
         let mut forms = BTreeSet::new();
         for name in passes() {
             for own in [None, Some("4")] {
-                let Some(t) = two(&name, own, "4") else { continue };
+                let Some(t) = two(&name, own, "5") else { continue };
                 let Some(k) = (0..t.ui.draws.len()).find(|&k| t.ui.pipes[t.ui.draws[k].pipe].vert.as_ref().is_some_and(|o| forms.insert((o.program.1.clone(), own)))) else { continue };
                 let pipe = &t.ui.pipes[t.ui.draws[k].pipe];
                 let o = pipe.vert.as_ref().unwrap();
@@ -822,7 +822,7 @@ mod tests {
         assert_eq!(k.exec.ui_slots(), 3);
         let (mut jobs, mut both, mut times) = (0, 0, BTreeMap::new());
         for (i, name) in passes().iter().enumerate() {
-            let Some(t) = two(name, Some("4"), "4") else { continue };
+            let Some(t) = two(name, Some("4"), "5") else { continue };
             if draws(&t.ui) == 0 || crate::uipass::target_for(t.ui.width, t.ui.height) != crate::uipass::TARGET { continue }
             both += t.ui.draws.iter().filter(|d| t.ui.pipes[d.pipe].vert.is_some() && t.ui.pipes[d.pipe].own.is_some()).count();
             let mut half = t.ui.clone();
@@ -851,7 +851,7 @@ mod tests {
     /// A pipeline that is dropped gives back the room of our programs too.
     #[test]
     fn a_dropped_pipeline_frees_ours() {
-        let Some(t) = two("ui9/smelt-ui/last", Some("4"), "4") else { return println!("SKIP: no ui9 dump or no library folder") };
+        let Some(t) = two("ui9/smelt-ui/last", Some("4"), "5") else { return println!("SKIP: no ui9 dump or no library folder") };
         let mut pipes = t.pipes;
         let ours: Vec<u64> = t.ui.pipes.iter().filter_map(|p| p.vert.as_ref()).flat_map(|o| o.places()).collect();
         assert!(!ours.is_empty() && ours.iter().all(|a| pipes.programs.used().contains(a)));
@@ -866,8 +866,10 @@ mod tests {
     fn the_fetch_by_instances_is_the_vendors() {
         let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
         let mut n = 0;
-        for (name, words) in [("n", 4), ("q", 4), ("c_1", 6), ("c_2", 6), ("c_3", 6), ("c_4", 6), ("c_2f1", 6), ("c_3f1", 6)] {
-            let Ok(d) = std::fs::read(std::path::Path::new(&sp).join(format!("learn9/out/v9_in_{name}.va.ta3d"))) else { println!("SKIP {name}"); continue };
+        let l9 = [("n", 4), ("q", 4), ("c_1", 6), ("c_2", 6), ("c_3", 6), ("c_4", 6), ("c_2f1", 6), ("c_3f1", 6)].map(|(n, w)| (format!("learn9/out/v9_in_{n}"), 24, w, false));
+        let cv = [("fr_20_5", 20, 5), ("pr_5", 20, 5), ("fr_24_6", 24, 6), ("fr_16_4", 16, 4), ("fr_32_8", 32, 8), ("fr_64_5", 64, 5), ("ft_8", 40, 10), ("pc_two_b", 40, 10), ("pc_two_s", 40, 10)].map(|(n, s, w)| (format!("capvin/out/{n}"), s, w, w == 10));
+        for (name, stride, words, stepped) in l9.into_iter().chain(cv) {
+            let Ok(d) = std::fs::read(std::path::Path::new(&sp).join(format!("{name}.va.ta3d"))) else { println!("SKIP {name}"); continue };
             let (mut o, mut b) = (0, vec![]);
             while o + 24 <= d.len() {
                 let q = |i: usize| u64::from_le_bytes(d[o + i..o + i + 8].try_into().unwrap());
@@ -877,29 +879,34 @@ mod tests {
             let rd = |a: u64| b.iter().find(|x| x.0 <= a && a + 4 <= x.0 + x.2 as u64).map(|x| { let i = x.1 + (a - x.0) as usize; u32::from_le_bytes(d[i..i + 4].try_into().unwrap()) });
             let s: Vec<u32> = (0..64).map_while(|i| rd(0xeb_0000_2000 + 4 * i)).collect();
             let v = &s[s.windows(2).position(|w| w[0] >> 24 == 8 && w[0] & 0xff_0000 != 0 && w[1] & 0xffff_00ff == 0x0402_0000).unwrap()..][..6];
-            let code: Vec<u32> = (0..3).map(|k| rd(PDS + (v[2] as u64 & 0xff_ffff) * 16 + 4 * k).unwrap()).collect();
-            assert_eq!(code, TWO_FETCHES[..3], "{name}");
-            let i = Instances { slot: 1, stride: 24, offset: 0, words };
+            let i = Instances { slot: 1, stride, offset: 0, words, stepped };
             assert!(i.captured().is_ok());
-            let hi = rd(PDS + v[4] as u64 + 4 * 15).unwrap();
+            let (ours, length) = i.code();
+            let used = ours.iter().position(|x| x >> 28 == 0xf).unwrap() + 1;
+            let code: Vec<u32> = (0..used as u64).map(|k| rd(PDS + (v[2] as u64 & 0xff_ffff) * 16 + 4 * k).unwrap()).collect();
+            assert_eq!(code, ours[..used], "{name}");
+            assert_eq!(v[2] >> 28, length >> 28, "{name}: length");
+            let n_data = i.data(0).len();
+            let hi = rd(PDS + v[4] as u64 + 4 * (n_data as u64 - 1)).unwrap();
             let want = i.data(hi);
-            assert_eq!(v[3], size(4 + words, want.len()), "{name}: size word");
+            assert_eq!(v[3], size(4 + 2 * stepped as u32 + words, want.len()), "{name}: size word");
             let mut got: Vec<u32> = (0..want.len() as u64).map(|k| rd(PDS + v[4] as u64 + 4 * k).unwrap()).collect();
             let mut mine = want.clone();
-            // Stride 0, {address, size} twice, the start.
-            for k in [0, 2, 3, 4, 8, 9, 10, 14] { (got[k], mine[k]) = (0, 0) }
+            // The stride per vertex, {address, size} of each buffer, the address in the record's middle, the start.
+            let draws: &[usize] = if stepped { &[0, 2, 3, 4, 8, 9, 10, 16, 17, 18, 22, 23, 26] } else { &[0, 2, 3, 4, 8, 9, 10, 14] };
+            for &k in draws { (got[k], mine[k]) = (0, 0) }
             assert_eq!(got, mine, "{name}");
             // The start's control, zero, behind them.
             assert_eq!(rd(PDS + v[4] as u64 + 4 * want.len() as u64), Some(0), "{name}");
             n += 1;
         }
-        println!("VERT {n} of 8 captures have our fetch by instances");
+        println!("VERT {n} of 17 captures have our fetch by instances");
     }
 
     #[test]
     fn what_we_do_not_take_is_named() {
         assert!(read(None, Some("x")).unwrap().is_none() && read(Some("0"), None).unwrap().is_none());
-        assert!(read(Some("1"), None).is_err_and(|e| e.contains("SMELT_UI_AIR")) && ["5", "x", "-1"].iter().all(|l| read(Some(l), Some("x")).is_err_and(|e| e.contains("not known"))));
+        assert!(read(Some("1"), None).is_err_and(|e| e.contains("SMELT_UI_AIR")) && ["6", "x", "-1"].iter().all(|l| read(Some(l), Some("x")).is_err_and(|e| e.contains("not known"))));
         let (Some(p), Some(mut v)) = (dumped("ui9/smelt-ui/last"), vert("3")) else { return println!("SKIP: no ui9 dump or no library folder") };
         let order: Vec<usize> = (0..p.recs.len()).collect();
         let (pipes, ui) = again_with(&p, None, None, &order);
@@ -928,13 +935,14 @@ mod tests {
         let mut q = p.recs[i].clone();
         q.vertex_layout = None;
         assert!(v.compile(&q).err().unwrap().starts_with("vert-compile"));
-        // Without a vertex descriptor and a function by instances: the blit's record is a captured one, the rectangle's is not.
-        let mut general = vert("4").unwrap();
+        // Without a vertex descriptor and a function by instances.
+        for (stride, words, offset, stepped, ok) in [(20, 5, 0, false, true), (24, 9, 0, false, false), (68, 4, 0, false, false), (40, 10, 0, true, true), (40, 8, 0, true, false), (40, 10, 4, true, false)] {
+            let i = Instances { slot: 1, stride, offset, words, stepped };
+            assert_eq!(i.captured().is_ok(), ok, "{i:?}");
+        }
+        let mut general = vert("5").unwrap();
         let mut path = |name: &str| { let mut r = q.clone(); let f = Arc::make_mut(&mut r.vertex); f.name = name.into(); f.constants.clear(); general.compile(&r).map(|c| c.len()) };
-        assert!(path("path_blit_vert_lph").is_ok_and(|n| n > 0));
-        let e = path("path_rect_vert_lph").unwrap_err();
-        println!("VERT refused: {e}");
-        assert!(e.starts_with("vert-instances: 5 words of each 20-byte"));
+        for name in ["path_blit_vert_lph", "path_rect_vert_lph", "path_cubic_vert_1_lph"] { assert!(path(name).is_ok_and(|n| n > 0), "{name}"); }
         let mut q = p.recs[i].clone();
         Arc::make_mut(&mut q.vertex).library_hash = Some([7; 32]);
         assert!(v.compile(&q).err().unwrap().starts_with("own-library: 0707"));

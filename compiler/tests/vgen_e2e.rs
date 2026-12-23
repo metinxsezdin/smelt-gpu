@@ -1,9 +1,9 @@
 //! Vertex programs made group by group (`vgen.rs`): the encoder against the groups of captured programs, and whole programs run in software against the shader's own IR.
 use smelt_shaderc::interp::{run, Env};
-use smelt_shaderc::ir::{BinOp, Cmp, Func, Input, Inst, Op, Output, Scalar, Stage, Ty};
+use smelt_shaderc::ir::{BinOp, CastOp, Cmp, Func, Input, Inst, Op, Output, Scalar, Stage, Ty};
 use smelt_shaderc::isel::BlockWord;
 use smelt_shaderc::vertex::{air_func, Layout};
-use smelt_shaderc::vgen::{apart, check, select, General, Group, Item, Kind, Reg, BLOCK_REG};
+use smelt_shaderc::vgen::{apart, check, select, General, Group, Item, Kind, Rcp, Reg, BLOCK_REG};
 use smelt_shaderc::{lower, passes};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -79,6 +79,7 @@ fn dump(p: &Path) -> Option<(Vec<Vec<u32>>, u32)> {
 fn captured_groups_come_out_again() {
     let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
     let (mut n, mut other, mut far, mut kinds) = (0, 0, 0, BTreeMap::<String, usize>::new());
+    let mut inverses = 0;
     for d in ["learn3/out", "learn4/out", "learn9/out", "capvin/out", "c23vs/out", "cap13/out", "cap15/out", "cap18/out", "valu4/out"] {
         let mut l: Vec<_> = std::fs::read_dir(Path::new(&sp).join(d)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".va.ta3d")).collect();
         l.sort();
@@ -86,6 +87,17 @@ fn captured_groups_come_out_again() {
             let name = p.file_name().unwrap().to_string_lossy().into_owned();
             if d.starts_with("learn") && !(name.starts_with("w") || name.starts_with("v9_")) { continue }
             for w in captured(&p).unwrap_or_default() {
+                // Reciprocals of one word from bank V to bank V (bits 27, 23), no square root (17, 18): read by the bits VERTEX-NOTES lists.
+                if let [x] = w[..] {
+                    let bit = |b: u32| x >> b & 1;
+                    if x & 0x3f == 0x1a && bit(27) == 1 && bit(23) == 1 && [6, 11, 17, 18, 21, 24, 25, 26, 28, 29, 30].iter().all(|b| bit(*b) == 0) {
+                        let num = |l: [u32; 4]| l.iter().enumerate().fold(0, |a, (i, b)| a | (bit(*b) as u8) << i);
+                        let r = Rcp { a: num([9, 13, 19, 22]), d: num([7, 8, 16, 20]), slot: (bit(14) + 2 * bit(12)) as u8, mark: match (bit(10), bit(15)) { (0, 0) => None, (1, 0) => Some(0), (0, 1) => Some(1), _ => panic!("{name}: {x:08x}") } };
+                        assert_eq!(r.word().unwrap(), x, "{name}: {r:?}");
+                        inverses += 1;
+                        continue;
+                    }
+                }
                 match read(&w) {
                     None => other += 1,
                     Some(g) => match g.words() {
@@ -96,8 +108,9 @@ fn captured_groups_come_out_again() {
             }
         }
     }
+    println!("VGEN {inverses} captured reciprocals equal");
     println!("VGEN {n} captured groups equal, {far} with registers we do not use, {other} of other kinds; {kinds:?}");
-    assert!(n == 0 || n > 500);
+    assert!(n == 0 || n > 500 && inverses > 30);
 }
 
 /// `at` a reciprocal's bits are 1 / x rounded once; the GPU's are its own.
@@ -224,6 +237,65 @@ fn path_shapes_from_the_library() {
     }
 }
 
+/// Divisions in random programs: what is accepted keeps the rules, with up to two reciprocals under way at once and results between them.
+#[test]
+fn random_divisions() {
+    let mut r = 21u32;
+    let mut next = |n: u32| { r = r.wrapping_mul(1664525).wrapping_add(1013904223); (r >> 8) % n };
+    let (mut ok, mut why) = (0, BTreeMap::<String, usize>::new());
+    let ft = Ty::scalar(Scalar::F32);
+    for t in 0..3000 {
+        let mut f = Func { name: "d".into(), stage: Stage::Vertex, insts: vec![] };
+        let mut vals: Vec<u32> = (0..8).map(|c| f.push(ft, Op::Input { input: Input::VertexAttr { location: c / 4 }, comp: (c % 4) as u8 })).collect();
+        let floor = f.push(ft, Op::Const(vec![Some(0.25f32.to_bits())]));
+        for k in 0..3 + next(9) {
+            let n = vals.len() as u32;
+            let mut pick = || vals[next(n).max(next(n)) as usize];
+            let (a, b, c) = (pick(), pick(), pick());
+            let v = match if k < 2 { 2 } else { next(5) } {
+                0 => f.push(ft, Op::Bin(BinOp::FAdd, a, b)),
+                1 => f.push(ft, Op::Bin(BinOp::FMul, a, b)),
+                // As path cubic divides: never by less than a floor.
+                2 | 3 => {
+                    let x = if next(2) == 0 { f.push(ft, Op::FAbs(b)) } else { b };
+                    let m = f.push(ft, Op::Bin(BinOp::FMax, floor, x));
+                    f.push(ft, Op::Bin(BinOp::FDiv, a, m))
+                }
+                _ => f.push(ft, Op::Fma(a, b, c)),
+            };
+            vals.push(v);
+        }
+        let n = 1 + next(4);
+        for c in 0..4 + n {
+            let val = vals[vals.len() - 1 - next(vals.len().min(7) as u32) as usize];
+            let (output, comp) = if c < 4 { (Output::Position, c) } else { (Output::Varying { key: "v".into() }, c - 4) };
+            f.insts.push(Inst { ty: Ty::NONE, op: Op::Output { output, comp: comp as u8, val } });
+        }
+        let Ok(g) = passes::optimise(&f) else { continue };
+        let l = Layout { attr_words: vec![(0, 4), (1, 4)], ..Default::default() };
+        match select(&g, &l) {
+            Ok(p) => {
+                p.check().unwrap_or_else(|e| panic!("random {t}: {e}\n{:#?}", p.items));
+                ok += 1;
+                // The values, but for what two roundings instead of one do to them.
+                let mut env = Env::default();
+                let mut attrs = BTreeMap::new();
+                for c in 0..8u32 { let x = (next(1000) as f32 / 250.0 - 2.0).to_bits(); attrs.insert((c / 4, (c % 4) as u8), x); env.inputs.insert((Input::VertexAttr { location: c / 4 }, (c % 4) as u8), x); }
+                let want = run(&g, &env, None).unwrap();
+                let got = simulate(&p, &attrs, &|_| false, &BTreeMap::new());
+                for ((o, c), x) in &want.outputs {
+                    let d = if *o == Output::Position { *c } else { 4 + c };
+                    let (x, y) = (f32::from_bits(*x), f32::from_bits(got[d as usize]));
+                    assert!((x - y).abs() <= 1e-3 * (1.0 + x.abs().max(y.abs())) || x.abs() > 1e6, "random {t}: output {d}: {y} against {x}");
+                }
+            }
+            Err(e) => *why.entry(e.to_string()).or_default() += 1,
+        }
+    }
+    println!("VGEN {ok} random programs with divisions right; refused {why:?}");
+    assert!(ok > 300);
+}
+
 /// Random programs: each that is accepted computes what its IR does and keeps the rules of `check`.
 #[test]
 fn random_programs() {
@@ -348,6 +420,43 @@ fn half_arithmetic_is_refused() {
         }
     }
     println!("VGEN {} vertex functions compute in half: {with:?}; {without} do not; {other} are refused before", with.len());
+}
+
+/// The sign by bits becomes a compare only where the value cannot be -0; elsewhere the function stays as it is and is refused.
+#[test]
+fn a_sign_needs_its_proof() {
+    let ft = Ty::scalar(Scalar::F32);
+    let build = |proved: bool| {
+        let mut f = Func { name: "s".into(), stage: Stage::Vertex, insts: vec![] };
+        let i = |f: &mut Func, x: u32| f.push(Ty::scalar(Scalar::I32), Op::Const(vec![Some(x)]));
+        let a: Vec<u32> = (0..2).map(|c| f.push(ft, Op::Input { input: Input::VertexAttr { location: 0 }, comp: c })).collect();
+        let o = i(&mut f, 8);
+        let u = f.push(ft, Op::LoadBuf { binding: 5, offset: o });
+        let half = f.push(ft, Op::Const(vec![Some(0.5f32.to_bits())]));
+        let x: Vec<u32> = a.iter().map(|&a| { let s = if proved { f.push(ft, Op::Bin(BinOp::FAdd, a, half)) } else { a }; f.push(ft, Op::Bin(BinOp::FMul, s, u)) }).collect();
+        let d = f.push(ft, Op::Bin(BinOp::FSub, x[0], x[1]));
+        let b = f.push(Ty::scalar(Scalar::I32), Op::Cast(CastOp::Bitcast, d));
+        let m = i(&mut f, 1 << 31);
+        let b = f.push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::And, b, m));
+        let one = i(&mut f, 1f32.to_bits());
+        let b = f.push(Ty::scalar(Scalar::I32), Op::Bin(BinOp::Or, b, one));
+        let s = f.push(ft, Op::Cast(CastOp::Bitcast, b));
+        for c in 0..4 { f.insts.push(Inst { ty: Ty::NONE, op: Op::Output { output: Output::Position, comp: c, val: s } }); }
+        f
+    };
+    let (g, least) = passes::path_steps(&build(true));
+    assert_eq!(least, [(5, 8)]);
+    assert!(g.insts.iter().any(|i| matches!(i.op, Op::Select(..))) && !g.insts.iter().any(|i| matches!(i.op, Op::Cast(..))));
+    for (a, b) in [(0.0f32, 0.0f32), (-0.0, 0.0), (-0.5, -0.5), (-0.5, 0.25), (0.25, -0.5), (1.0, 1.0), (-3.0, 2.0)] {
+        let mut e = Env::default();
+        e.set(Input::VertexAttr { location: 0 }, &[a.to_bits(), b.to_bits()]);
+        e.buffers.insert(5, vec![0, 0, 780f32.to_bits()]);
+        assert_eq!(run(&build(true), &e, None).unwrap().outputs, run(&g, &e, None).unwrap().outputs, "{a} {b}");
+    }
+    let f = build(false);
+    let (g, least) = passes::path_steps(&f);
+    assert!(least.is_empty() && !g.insts.iter().any(|i| matches!(i.op, Op::Select(..))));
+    assert!(select(&g, &Layout { attr_words: vec![(0, 4)], ..Default::default() }).is_err());
 }
 
 /// The refusal itself, on an own shader: vp_hm with its colour doubled in half, and as it is.
