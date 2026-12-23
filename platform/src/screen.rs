@@ -132,6 +132,11 @@ pub fn active() -> bool {
     !OFF.load(Ordering::Relaxed) && TIME.get().is_some_and(|t| FIRST.get().is_none_or(|f| f.elapsed() <= *t))
 }
 
+/// Whether a hang or a fault ended it, not the time.
+pub fn failed() -> bool {
+    OFF.load(Ordering::Relaxed)
+}
+
 fn is_present(rec: &PassRecord) -> bool {
     rec.pipelines.len() == 1 && rec.pipelines.values().all(|p| p.vertex.name == crate::guest_tex::PRESENT_VERTEX)
 }
@@ -279,8 +284,9 @@ pub fn presented(surface: u64) {
     }
 }
 
-/// A frame's buffer as the reader gives it.
+/// A frame's buffer to draw into: the reader's, or one of `ring`'s in its place.
 pub struct Buffer {
+    /// The reader's buffer the frame came in, by which the frames' order is watched ([`same_buffer`]), whichever is drawn into.
     pub id: u64,
     pub fd: i32,
     pub width: u32,
