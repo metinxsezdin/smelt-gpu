@@ -18,9 +18,9 @@ fn at(j: &Job, a: u64) -> Option<u32> {
 }
 fn jobs() -> Vec<(String, Job)> {
     let mut v = vec![];
-    if let Some(c) = cap("capluma") { v.push(("capluma ios".into(), prepare(&c, "ios").unwrap())) }
+    if let Some(c) = cap("capluma") { v.push(("capluma ios".into(), prepare(&c, "ios", 1).unwrap())) }
     if let Some(c) = cap("lumaios") {
-        for n in ["l_16f", "l_8", "l_16f_box", "l_16f_one", "l_16f_big"] { v.push((format!("lumaios {n}"), prepare(&c, n).unwrap())) }
+        for n in ["l_16f", "l_8", "l_16f_box", "l_16f_one", "l_16f_big"] { v.push((format!("lumaios {n}"), prepare(&c, n, 1).unwrap())) }
     }
     v
 }
@@ -151,7 +151,7 @@ fn the_model_of_ioss_kernels_is_what_the_phone_gave() {
         for l in out.lines().filter_map(|l| l.strip_prefix("WORDS ")) {
             let mut f = l.split(' ');
             let i = match f.next().unwrap() { "group0" => 0, "group1" => 1, _ => g as usize };
-            for (got, want) in f.take(4).map(|x| x.parse::<f64>().unwrap()).zip(m[i]) { assert!((got - want).abs() <= want * if half { 6e-6 } else { 1e-4 }, "{n} {l}: {want}") }
+            for (got, want) in f.take(4).map(|x| x.parse::<f64>().unwrap()).zip(m[i]) { assert!((got - want).abs() <= want * 6e-6, "{n} {l}: {want}") }
             lines += 1;
         }
         assert_eq!(lines, g + 1, "{n}");
@@ -168,6 +168,21 @@ fn results_are_in_uncached_memory() {
         }
         assert!(j.snap.bufs.iter().all(|b| [0x33, 0x333, 0x133, 0x1833].contains(&(luma::mapped(b) & 0xffff)) && luma::mapped(b) & 0x33 == 0x33), "{n}");
     }
+}
+
+/// A BGRA8 texel is read as a half float: the three sums of the run luma-l_8 that exact 255ths miss come out to the bit, and all twelve within the model.
+/// Picture 2 was made to tell the two apart in every sum of the colours.
+#[test]
+fn a_texel_of_bgra8_is_read_as_a_half_float() {
+    let of = |p: u32, half: bool| luma::lumas(&move |x, y, c| {
+        let l = luma::new_level(p, x, y, c);
+        if half { luma::texel_value(l, c == 3, false) } else if c == 3 { 128.0 / 255.0 } else { l as f64 * 3.0 / 255.0 }
+    }, [5, 1, 280 - 9, 12 - 1], 2);
+    let m = of(1, true);
+    assert_eq!([m[0][1], m[1][1], m[2][1]].map(|v| v as f32), [905.06591796875, 34.18115234375, 939.2470703125]);
+    let (m, e) = (of(2, true), of(2, false));
+    for (m, e) in m.iter().zip(&e) { for c in 0..3 { assert!((m[c] - e[c]).abs() > 1.5e-4 * e[c], "{} {}", m[c], e[c]) } }
+    assert_eq!([0.0, 1.0, 0.5, 128.0 / 255.0].map(luma::half_of), [0.0, 1.0, 0.5, 1028.0 / 2048.0]);
 }
 
 #[test]

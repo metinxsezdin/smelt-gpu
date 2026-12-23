@@ -1,6 +1,6 @@
 // luma: a compute kick of ours for iOS's two UI kernels (compute_average_luma, compute_sum_luma), or for our own two of the same shapes, without Vulkan.
 //
-//   luma prepare CAPDIR NAME JOBDIR   on the Mac: makes the job out of a vendor capture (packages capluma: NAME ios; lumaios: NAME l_*)
+//   luma prepare CAPDIR NAME JOBDIR [2]  on the Mac: makes the job out of a vendor capture (packages capluma: NAME ios; lumaios: NAME l_*)
 //   luma run JOBDIR [--dry]           on the phone, with iOS shut down: sends it once, compares. --dry: no driver, nothing compared
 //
 // The capture gives the memory: the kernels' programs and their data, the driver's constants and its context programs. Ours: the control stream and the
@@ -79,7 +79,9 @@ fn seed(i: u32) -> u32 {
 fn words(b: &[u8]) -> Vec<u32> { b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() }
 
 /// Makes the job of capture `name` of the package `cap`.
-pub fn prepare(cap: &Path, name: &str) -> Result<Job, String> {
+/// `picture`: 1 or, for iOS's kernels, 2 ([`new_level`]).
+pub fn prepare(cap: &Path, name: &str, picture: u32) -> Result<Job, String> {
+    if ![1, 2].contains(&picture) { return Err(no("picture 1 or 2")) }
     let read = |p: std::path::PathBuf| std::fs::read(&p).map_err(|e| no(format!("{}: {e}", p.display())));
     let text = |p| read(p).map(|b| String::from_utf8_lossy(&b).into_owned());
     let jobs = text(cap.join("jobs.txt"))?;
@@ -147,7 +149,7 @@ pub fn prepare(cap: &Path, name: &str) -> Result<Job, String> {
     // New input, and what must come of it.
     let row = |l: &str| out.lines().find_map(|x| x.strip_prefix(l)).map(str::to_owned).ok_or_else(|| no(format!("no {l}")));
     let pitch: u64 = row("PICTURE offset 0 row ")?.parse().map_err(no)?;
-    if ios { luma(&mut job, &out, pitch, g, &list("t", &[280, 12])?, of("fmt").as_deref() != Some("8"))? } else { shapes(&mut job, &kick, pitch, g)? }
+    if ios { luma(&mut job, &out, pitch, g, &list("t", &[280, 12])?, of("fmt").as_deref() != Some("8"), picture)? } else if picture == 2 { return Err(no("picture 2 is for iOS's kernels")) } else { shapes(&mut job, &kick, pitch, g)? }
     check(&job, &kick)?;
     Ok(job)
 }
@@ -206,10 +208,29 @@ pub fn capluma_texel(x: u32, y: u32) -> [u8; 4] { [(3 * x + 1) as u8, (5 * y + 2
 
 /// The levels of lumaios' own picture, 0 to 64.
 pub fn lumaios_level(x: u32, y: u32, c: u32) -> u32 { if c == 3 { 64 } else { (x * (3 + 2 * c) + y * (7 + c) + c) % 65 } }
-/// What the kernel reads of a level: 64ths in RGBA16F; in BGRA8 three 255ths a level, and alpha 255 for level 64, 128 for another.
-pub fn texel_value(level: u32, alpha8: bool, half: bool) -> f64 {
-    if half { level as f64 / 64.0 } else if alpha8 { if level == 64 { 1.0 } else { 128.0 / 255.0 } } else { 3.0 * level as f64 / 255.0 }
+/// The levels of the pictures the jobs have instead. 1: whole 64ths of every size. 2: four levels a channel whose 255ths a half float misses to one side only (up
+/// in red and blue, down in green), so that sums of rounded and of exact texels lie 2 to 4 parts in 10,000 apart in every sum.
+pub fn new_level(picture: u32, x: u32, y: u32, c: u32) -> u32 {
+    match (picture, c) {
+        (_, 3) => 32,
+        (1, _) => (x * (11 - c) + y * 5 + 17 * c + 3) % 65,
+        _ => [[5, 10, 20, 40], [7, 14, 28, 29], [6, 12, 24, 48]][c as usize][((x + 3 * y + x / 7) % 4) as usize],
+    }
 }
+/// `v` (0 to 1) as the nearest half float, the even one of two.
+pub fn half_of(v: f64) -> f64 {
+    if v == 0.0 { return 0.0 }
+    let q = 2f64.powi(v.log2().floor().max(-14.0) as i32 - 10);
+    (v / q).round_ties_even() * q
+}
+/// What the kernel reads of a level: 64ths in RGBA16F; in BGRA8 three 255ths a level, and alpha 255 for level 64, 128 for another, each rounded to a half
+/// float. (The run luma-l_8 and the vendor's own l_8 both say so: exact 255ths are 1.4e-4 off, these are not off at all.)
+pub fn texel_value(level: u32, alpha8: bool, half: bool) -> f64 {
+    if half { level as f64 / 64.0 } else { half_of(if alpha8 { if level == 64 { 255 } else { 128 } } else { 3 * level } as f64 / 255.0) }
+}
+/// How far a sum of ours may lie from the kernels': they add in f32, a value at most 20 times in a row (8 texels a thread, 10 levels of the tree over 1024
+/// threads, 2 groups), and nothing is below 0. The 64ths need no rounding at all.
+pub const NEAR8: f64 = 20.0 / (1 << 24) as f64;
 /// The sums of iOS's two kernels over the texels of a box {x0, y0, x1, y1}: one for each of the `g` groups, then all.
 pub fn lumas(value: &dyn Fn(u32, u32, u32) -> f64, [x0, y0, x1, y1]: [u32; 4], g: u32) -> Vec<[f64; 4]> {
     let mut want = vec![[0f64; 4]; g as usize + 1];
@@ -222,10 +243,10 @@ pub fn lumas(value: &dyn Fn(u32, u32, u32) -> f64, [x0, y0, x1, y1]: [u32; 4], g
 }
 
 /// iOS's kernels (pvr/lumaios.c says what they do): the sums of the texels in a box, group by group and in all.
-fn luma(j: &mut Job, out: &str, pitch: u64, g: u32, t: &[u32], half: bool) -> Result<(), String> {
+fn luma(j: &mut Job, out: &str, pitch: u64, g: u32, t: &[u32], half: bool, picture: u32) -> Result<(), String> {
     let base = out.lines().find_map(|l| l.strip_prefix("BDA 0x")).and_then(|x| u64::from_str_radix(x, 16).ok()).ok_or_else(|| no("no BDA"))?;
     let (tw, th) = (t[0], t[1]);
-    let new = |x: u32, y: u32, c: u32| if c == 3 { 32 } else { (x * (11 - c) + y * 5 + 17 * c + 3) % 65 };
+    let new = |x: u32, y: u32, c: u32| new_level(picture, x, y, c);
     let row = |f: &dyn Fn(u32, u32, u32) -> u32, y: u32, n: u32| -> Vec<u32> {
         let b: Vec<u8> = (0..n).flat_map(|x| if half { (0..4).flat_map(|c| half64(f(x, y, c)).to_le_bytes()).collect::<Vec<u8>>() }
             else { [2, 1, 0, 3].iter().map(|&c| if c == 3 { if f(x, y, 3) == 64 { 255 } else { 128 } } else { (3 * f(x, y, c)) as u8 }).collect() }).collect();
@@ -239,7 +260,7 @@ fn luma(j: &mut Job, out: &str, pitch: u64, g: u32, t: &[u32], half: bool) -> Re
     put(&mut j.snap, params, &[x0 | y0 << 16, x1 | y1 << 16, g, g])?;
     for a in [sums, all] { put(&mut j.snap, a, &[0x5a5a_5a5a; 16])? }
     let want = lumas(&|x, y, c| texel_value(new(x, y, c), c == 3 && !half, half), [x0, y0, x1, y1], g);
-    let near = if half { 0.0 } else { 1e-4 };
+    let near = if half { 0.0 } else { NEAR8 };
     j.want.push(Want::Floats(sums, want[..g as usize].concat(), near));
     j.want.push(Want::Floats(all, want[g as usize].to_vec(), near));
     j.want.push(Want::Words(sums + 16 * g as u64, vec![0x5a5a_5a5a; 16 - 4 * g as usize]));
@@ -370,15 +391,16 @@ fn main() {
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
     let end = |c: i32, e: String| -> ! { eprintln!("luma: {e}"); std::process::exit(c) };
     let (dir, dry) = match a[..] {
-        ["prepare", cap, name, out] => {
-            let j = prepare(Path::new(cap), name).and_then(|j| save(&j, Path::new(out)).map(|_| j)).unwrap_or_else(|e| end(2, e));
+        ["prepare", cap, name, out, ref n @ ..] if n.len() <= 1 => {
+            let n = match n { [] => 1, [n, ..] => n.parse().unwrap_or(0) };
+            let j = prepare(Path::new(cap), name, n).and_then(|j| save(&j, Path::new(out)).map(|_| j)).unwrap_or_else(|e| end(2, e));
             println!("{name}: {} buffers, {} GPU-only, stream {:#x}, command words {:x?}, {} results; the stream and the shared-data programs made by our rules were the capture's word for word",
                 j.snap.bufs.len(), j.hidden.len(), j.stream, j.fw, j.want.iter().map(|w| match w { Want::Words(_, w) => w.len(), Want::Floats(_, f, _) => f.len() }).sum::<usize>());
             return;
         }
         ["run", dir] => (dir, false),
         ["run", dir, "--dry"] | ["run", "--dry", dir] => (dir, true),
-        _ => end(2, "luma prepare CAPDIR NAME JOBDIR | luma run JOBDIR [--dry]".into()),
+        _ => end(2, "luma prepare CAPDIR NAME JOBDIR [2] | luma run JOBDIR [--dry]".into()),
     };
     let j = load(Path::new(dir)).unwrap_or_else(|e| end(2, e));
     let was = judge(&j.want, &|a| j.snap.find(a, 1).map(|(b, i)| j.snap.bufs[b].words[i]));
