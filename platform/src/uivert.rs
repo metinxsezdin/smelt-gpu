@@ -622,7 +622,7 @@ pub fn report(pipes: &Pipes, n: u32, ui: &Ui) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::uiown::tests::{again_with, dumped, library, Pass};
     use crate::uipass::tests::{rd, region};
@@ -633,9 +633,31 @@ mod tests {
 
     const STREAM: u64 = 0xeb_0000_2000;
 
-    fn vert(level: &str) -> Option<Vert> {
+    pub(crate) fn vert(level: &str) -> Option<Vert> {
         let d = std::env::var("PVRSP").ok()? + "/hybrid/own/air";
         std::path::Path::new(&d).is_dir().then(|| read(Some(level), Some(&d)).unwrap().unwrap())
+    }
+
+    /// A grabbed `fixed_vert_lph_spc` pipeline whose record names no library, as iOS's own record has it: library, constants, vertex descriptor.
+    pub(crate) fn live(p: &RecPipeline) -> RecPipeline {
+        const HASH: &str = "255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad";
+        let mut p = p.clone();
+        let hash: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&HASH[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let f = Arc::make_mut(&mut p.vertex);
+        f.library_hash = hash.try_into().ok();
+        f.constants = vec![(0, 53, vec![0]), (3, 49, vec![0]), (46, 53, vec![0]), (53, 49, vec![1]), (54, 49, vec![1])];
+        p.vertex_layout = Some((vec![(1, 48)], vec![(0, 31, 0, 1), (1, 29, 16, 1), (2, 29, 24, 1), (3, 27, 32, 1)]));
+        p
+    }
+
+    /// Our vertex program in `made`, compiled from `p` as [`live`] has it. false: there is no library folder.
+    pub(crate) fn put_ours(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) -> bool {
+        let Some(v) = vert("5") else { return false };
+        let was = pipes.vert.replace(v);
+        replace(pipes, made, &live(p));
+        pipes.vert = was;
+        assert!(made.vert.is_some(), "the grabbed pipeline takes none of ours");
+        true
     }
 
     /// Every dumped pass with `fixed_vert_lph_spc` in it, by name, each pass once.

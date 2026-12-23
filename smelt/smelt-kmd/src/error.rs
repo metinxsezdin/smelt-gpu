@@ -24,6 +24,8 @@ pub enum Error {
     NoHandle(&'static str),
     /// A fence did not signal in time. The device is poisoned: nothing is freed any more.
     FenceTimeout(&'static str),
+    /// A fence that signalled with an error: the job ended, and what it was to write is not known.
+    Fence { what: &'static str, errno: i32 },
     /// An earlier failure poisoned the device.
     Poisoned,
     /// Bad caller data (files, arguments).
@@ -45,6 +47,7 @@ impl fmt::Display for Error {
             Error::BadRange { va, size } => write!(f, "bad GPU range {va:#x} size {size:#x}"),
             Error::NoSpace { heap, size } => write!(f, "heap {heap}: no free range of {size:#x}"),
             Error::NoHandle(w) => write!(f, "{w}: zero handle"),
+            Error::Fence { what, errno } => write!(f, "{what} fence ended with error {errno}; nothing will be freed"),
             Error::FenceTimeout(w) => write!(f, "{w} fence not signalled; nothing will be freed"),
             Error::Poisoned => write!(f, "device poisoned by an earlier failure"),
             Error::Input(s) => write!(f, "{s}"),
