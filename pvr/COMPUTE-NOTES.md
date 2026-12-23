@@ -75,18 +75,24 @@ Command side, what exists vs missing for compute:
 - The jobs' results were worked out by the program and tried on the Mac: KosmicKrisp 37 of 37 PASS; SwiftShader 32 PASS, 5 SKIP (its limit of threadgroup memory).
 
 ### Read out (offline, `smelt-cmd` compute.rs, test `every_capture_word_for_word`)
-The streams and shared-data programs of 55 of the 57 compute captures come out word for word; the other two are refused by name.
+The streams and shared-data programs of 81 of the 83 compute captures (with lumaios and capdma, below) come out word for word; the other two are refused by name.
 - **Groups and threads in y and z** decoded: words 3 to 5 = groups - 1; word 7 = x - 1 << 20 | y - 1 << 10 | z - 1. Word 6's bits 26-31 and K0's bit 20 go by all threads of the group, not by x.
 - **Threadgroup memory** decoded: word 6 bits 1-3 in 4 KiB (0 for none, 16, 256, 512 and 1024 bytes; 1 for 4096; 4 for 16384). Refused: 1025 to 4095, no multiple of 4096, above 16384.
 - **The two misses** (`m_4096`, `m_16384`): 64 threads with 4 and with 16 KiB have 32 in word 6's bits 26-31, not 0. All captures the rule explains have at most 16 bytes a thread, these two have 64 and 256. One value for one thread
   count, so not decoded: more than 16 bytes a thread is refused. iOS's own two (16 KiB for 1024 threads, 16 bytes for one) are inside the rule. What would settle it: 32 and 64 bytes a thread at 16, 32, 256 and 1024 threads.
 - **A barrier** decoded: the first two of the three tail blocks, put between two dispatches (seen 0, 1 and 2 times, and between two pipelines). It has no field of its own.
-- **Shared-data word 6** decoded: the common store the DMAs fill, in 16 words, rounded up (1, 2, 4). This replaces the copied shapes SHAPE_SUB and SHAPE_PUSH.
+- **Shared-data word 6** decoded: the common store the DMAs fill, in 16 words, rounded up (1, 2, 3, 4, 5, 8). This replaces the copied shapes SHAPE_SUB and SHAPE_PUSH.
 - **A picture read** moves no word of the stream. It is one more descriptor in the shared data; the picture's entry is the texture heap's.
 - Left as input, with the kernel's programs: K0 bits 12-18 (0, 1, 2) and whether word 6 has the count at all (pvrcompute's kernel has not). Refused: indirect dispatch, more than 3 dispatches, 65 to 127 threads.
-- **The firmware's command** (129.8, 0x78 bytes): the same in all 12 logs but for the stream's address and word 16, which is 2 in `ios` and 0 elsewhere; its meaning is unknown, so it is copied from the log of the same shape.
+- **The firmware's command** (129.8, 0x78 bytes): the same in all 15 logs but for the stream's address and two words of unknown meaning, copied from the log of the same shape. Word 16: 2 in `ios` and lumaios, 0 elsewhere.
+  Word 10: 0x01404083 in lumaios' three logs, 0x01402083 in the 12 others.
 
-### A job of ours for them (built, not run)
+### capdma (2026-12-23, 21/21 PASS on the phone): how many DMAs a shared-data program has
+`$PVRSP/capdma` (`tools/gencapdma.py`, `capdma.c`): 1 to 8 descriptor sets of 1 to 8 buffers, 0 to 32 words of push constants. Frozen predictions: 210 right, 0 wrong.
+The programs have 2 to 9 DMAs, each number seen, with and without a program's start behind them. All 21 come out by the rules known before: a source in the first free pair of data words, its control in the first free word, K0 = data words / 4,
+word 6 = last word filled / 16. So 1 to 9 DMAs are accepted, more refused. A set is one DMA, whatever its length; the driver's own constants one, push constants one or part of it.
+
+### A job of ours for them: `ios` ran on the phone (2026-12-23, luma1: 8192 of 8192 right, 6143 before the kick)
 `smelt-cmd/examples/luma.rs`: `prepare` turns a capture into a job, `run` sends it once (`sh/run_luma.sh`). The kernels' programs, their data and the constants are the capture's; the stream, the shared-data programs (at addresses of our own) and the command are
 ours, and picture and box are new, so the capture's own results would be wrong. First on capluma's `ios` (our own kernels in the shapes of iOS's). The model behind its expected words gives the three values the phone printed.
-**iOS's real kernels** need one vendor capture first: `$PVRSP/lumaios` (`tools/genlumaios.py`, `lumaios.c`; 8 jobs, predictions frozen, pred.txt sha256 d0123914...). It holds iOS code: never in git. On the Mac with KosmicKrisp 5 of 5 PASS.
+**iOS's real kernels** come from the vendor capture `$PVRSP/lumaios` (8/8 PASS on the phone; score 95 right, 0 wrong) (`tools/genlumaios.py`, `lumaios.c`; 8 jobs, predictions frozen, pred.txt sha256 d0123914...). It holds iOS code: never in git. On the Mac with KosmicKrisp 5 of 5 PASS.

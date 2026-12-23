@@ -40,7 +40,7 @@ fn the_job_is_ours() {
         assert_eq!(streams, 1, "{n}");
         let (good, all, _) = judge(&j.want, &|a| at(&j, a));
         let stay: usize = j.want.iter().map(|w| match w { Want::Words(_, w) if w.len() < 100 => w.len(), Want::Words(_, w) => w.len() - 2049, _ => 0 }).sum();
-        println!("LUMA {n}: {good} of {all} results before the kick, word 16 {}", j.word16);
+        println!("LUMA {n}: {good} of {all} results before the kick, {:x?}", j.fw);
         assert!(good >= stay && good <= stay + 4, "{n}: {good} {stay} {all}");
     }
 }
@@ -54,7 +54,7 @@ fn a_job_survives_its_files() {
     std::fs::remove_file(d.join("job.va")).unwrap();
     std::fs::remove_file(d.join("job.txt")).unwrap();
     std::fs::remove_dir(&d).unwrap();
-    assert!(j.snap.bufs == k.snap.bufs && (j.stream, j.word16, &j.hidden, &j.want) == (k.stream, k.word16, &k.hidden, &k.want));
+    assert!(j.snap.bufs == k.snap.bufs && (j.stream, j.fw, &j.hidden, &j.want) == (k.stream, k.fw, &k.hidden, &k.want));
 }
 
 /// One kick, of our command, in a context with the logs' data; the GPU-only buffers and the texture states as `draw` has them. The recorder draws nothing, so
@@ -137,6 +137,25 @@ fn the_model_is_what_the_phone_gave() {
     luma::shaped(&mut m, 2, &luma::capluma_texel);
     let out = std::fs::read_to_string(c.join("out/ios.out")).unwrap();
     assert!(out.contains(&format!("WORDS first {:#010x} last {:#010x} sum {:#010x}\n", m[0], m[2047], m[4096])), "{:#x} {:#x} {:#x}", m[0], m[2047], m[4096]);
+}
+
+/// The same of iOS's own kernels: with lumaios' pictures and boxes the model gives the sums the phone printed (six digits), in all five jobs.
+#[test]
+fn the_model_of_ioss_kernels_is_what_the_phone_gave() {
+    let Some(c) = cap("lumaios") else { return println!("skip: no lumaios") };
+    for (n, area, g, half) in [("l_16f", [0, 0, 280, 12], 2, true), ("l_8", [0, 0, 280, 12], 2, false), ("l_16f_box", [3, 1, 201, 11], 2, true),
+        ("l_16f_one", [0, 0, 196, 10], 1, true), ("l_16f_big", [100, 5, 600, 37], 2, true)] {
+        let m = luma::lumas(&|x, y, c| luma::texel_value(luma::lumaios_level(x, y, c), c == 3, half), area, g);
+        let out = std::fs::read_to_string(c.join(format!("out/{n}.out"))).unwrap();
+        let mut lines = 0;
+        for l in out.lines().filter_map(|l| l.strip_prefix("WORDS ")) {
+            let mut f = l.split(' ');
+            let i = match f.next().unwrap() { "group0" => 0, "group1" => 1, _ => g as usize };
+            for (got, want) in f.take(4).map(|x| x.parse::<f64>().unwrap()).zip(m[i]) { assert!((got - want).abs() <= want * if half { 6e-6 } else { 1e-4 }, "{n} {l}: {want}") }
+            lines += 1;
+        }
+        assert_eq!(lines, g + 1, "{n}");
+    }
 }
 
 /// Every result, and the picture, lies in a buffer the GPU does not cache.
