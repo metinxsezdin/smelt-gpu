@@ -528,7 +528,10 @@ Every IOCTL line of the logs under `$PVRSP` (307 files with a kick; `out/`-like 
 What would show it: a capture with two submits in flight, the second waiting for the first by a semaphore (vendor driver, iOS off); or one log line with the two words in `vendorgrab`'s interposer
 while iOS runs, where passes do depend on each other.
 
-## Making a kick wait for another's fence: what the kernel's source says (2026-12-23, offline; not yet run)
+## Making a kick wait for another's fence: what the kernel's source says, and the phone (2026-12-23)
+**It waits** (fence1, fence2: iOS off, `examples/ui_fence.rs`, times by the kernel's clock). In a chain of six full-screen passes, each sampling the one before and all sent within 563 us, each job's TA ended
+2 to 50 us after the 3D before it; without a fence 596 to 2,270 us before that. The pictures are those of the same chain with the CPU waiting. A job behind another takes the GPU 456 to 749 us.
+
 Source: TI `ti-img-rogue-driver` 26.1.6967606, `rgxta3d.c` = `services/server/devices/volcanic/rgxta3d.c`, `bridge.h` = `generated/volcanic/rgxta3d_bridge/common_rgxta3d_bridge.h`. This is a kernel
 interface, not a hardware encoding.
 - **The field.** `hCheckFence` of 130.10 (`bridge.h`:265, byte +176 of the input), a file descriptor of a sync file, reaches the kick as `iCheckTAFence` (`rgxta3d.c`:3612). `hCheckFence3D` (:266, +180) is `iCheck3DFence`.

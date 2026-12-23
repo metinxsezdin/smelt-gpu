@@ -37,6 +37,10 @@ pub trait Transport {
     fn merge(&self, _a: i32, _b: i32) -> Result<i32, Errno> {
         Err(38)
     }
+    /// Another descriptor of the same file, the caller's to close.
+    fn dup(&self, _fd: i32) -> Result<i32, Errno> {
+        Err(38)
+    }
     fn close(&self, fd: i32);
 }
 
@@ -364,6 +368,12 @@ impl Transport for Ioctl {
         let r = unsafe { sys::ioctl(fd, sys::SYNC_IOC_FILE_INFO, &mut i) };
         let n = (i.num_fences as usize).min(f.len());
         (r == 0 && i.status == 1 && n > 0).then(|| f[..n].iter().map(|x| x.timestamp_ns).max()).flatten().filter(|&t| t != 0)
+    }
+    fn dup(&self, fd: i32) -> Result<i32, Errno> {
+        use std::os::fd::{BorrowedFd, IntoRawFd};
+        if fd < 0 { return Err(9) }
+        // SAFETY: the caller holds the fence, so the descriptor is open during the call.
+        unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map(|f| f.into_raw_fd()).map_err(|e| e.raw_os_error().unwrap_or(-1))
     }
     fn merge(&self, a: i32, b: i32) -> Result<i32, Errno> {
         let mut m = sys::SyncMergeData { name: [0; 32], fd2: b, fence: -1, flags: 0, pad: 0 };

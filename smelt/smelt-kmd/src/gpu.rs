@@ -90,6 +90,10 @@ impl<'d> Fence<'d> {
     pub fn status(&self) -> Option<i32> {
         self.dev.transport().status(self.fd)
     }
+    /// Another descriptor of its sync file, for another driver to wait for: the caller's to close, or to give away. It says when the job ended, not that it drew.
+    pub fn share(&self) -> Result<i32> {
+        self.dev.transport().dup(self.fd).map_err(|errno| Error::Os { what: "dup a fence", errno })
+    }
     /// Ok when signalled within `timeout_ms`, without an error. Otherwise the device is poisoned (nothing is freed any more,
     /// the GPU may still use every buffer) and the error is returned.
     pub fn wait(&self, timeout_ms: i32) -> Result<()> {

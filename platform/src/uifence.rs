@@ -64,7 +64,7 @@ pub fn run(exec: &PvrExecutor, links: &[Link], wait: Wait) -> Result<Ran, ExecEr
     let lay = |l: &Link, last: Option<u64>, wait: Wait| -> Result<u64, ExecError> {
         let after: Vec<u64> = last.into_iter().filter(|_| wait != Wait::None).collect();
         exec.ui_lay(&Job { desc: l.desc, snap: l.job, fill: Some(UNWRITTEN), before: l.before.map(|b| (b, ROW, l.desc.target.row_pitch() as usize)), after: &after, anew: false,
-            changes: None, source: l.source.zip(last).map(|(va, job)| Source { va, len: PAGES, job }), unordered: wait == Wait::None, beside: Default::default() })
+            changes: None, source: l.source.zip(last).map(|(va, job)| Source { va, len: PAGES, job }), onto: None, unordered: wait == Wait::None, beside: Default::default() })
     };
     if wait != Wait::Cpu {
         let mut held: Vec<u64> = Vec::new();
@@ -142,7 +142,7 @@ pub enum Shown {
 
 /// What the kernel's times say of job `i` (from 1 on) and the one before it. A job that came too late to overlap says nothing, though its TA ended after: so a fence that
 /// was not done must have been given, and without waiting the TA must have been able to end before the 3D of the one before, by the time it takes alone (`cpu`).
-/// With a control, that must have happened there.
+/// With a control, that must have happened there; how long it took there counts too, for alone the GPU may be cold: fence1's needed 1488 us so, and 481 behind the other.
 fn link(cpu: &Ran, gpu: &Ran, none: Option<&Ran>, i: usize) -> Shown {
     let of = |r: &Ran, i: usize| r.ends.get(i).copied().flatten();
     let (Some(e), Some(last), Some(alone)) = (of(gpu, i), of(gpu, i - 1), of(cpu, i)) else { return Shown::Nothing };
@@ -152,9 +152,10 @@ fn link(cpu: &Ran, gpu: &Ran, none: Option<&Ran>, i: usize) -> Shown {
     if e.ta <= last.d3 {
         return Shown::DoesNotWait;
     }
-    let could = e.returned + alone.ta.saturating_sub(alone.kicked) < last.d3;
-    let did = none.is_none_or(|n| matches!((of(n, i), of(n, i - 1)), (Some(e), Some(last)) if e.ta < last.d3));
-    if could && did { Shown::Waits } else { Shown::Nothing }
+    let took = |e: Ends| e.ta.saturating_sub(e.kicked);
+    let behind = none.map(|n| match (of(n, i), of(n, i - 1)) { (Some(e), Some(last)) if e.ta < last.d3 => Some(took(e)), _ => None });
+    let least = match behind { None => took(alone), Some(Some(t)) => t.min(took(alone)), Some(None) => return Shown::Nothing };
+    if e.returned + least < last.d3 { Shown::Waits } else { Shown::Nothing }
 }
 
 /// What `gpu` shows beside `cpu`, the same chain with the CPU waiting, and `none`, without waiting. One job that did not wait is enough against it, one that shows it waited for it.
@@ -191,6 +192,10 @@ mod tests {
         let of = |g: &Ran, n: Option<&Ran>| verdict(&cpu, g, n).1;
         assert_eq!((margins(&waited), margins(&none)), (vec![Some(100)], vec![Some(-500)]));
         assert_eq!([of(&waited, Some(&none)), of(&waited, None)], [Shown::Waits; 2]);
+        // fence1: the job alone came from a cold GPU. Without the control it says nothing.
+        let cold = ran(&[1, 2], &[(0, 3145, 3545, 4108, 0), (26273, 27126, 27761, 29008, 0)]);
+        let (free, held) = (ran(&[1, 2], &[(0, 542, 965, 1556, 0), (550, 561, 1031, 2143, 0)]), ran(&[1, 2], &[(0, 439, 841, 1482, 0), (446, 457, 1534, 2023, 1)]));
+        assert_eq!([verdict(&cold, &held, Some(&free)).1, verdict(&cold, &held, None).1], [Shown::Waits, Shown::Nothing]);
         // With a fence, and not in order.
         assert_eq!(of(&ran(&[1, 2], &[first, (50, 80, 400, 1300, 1)]), Some(&none)), Shown::DoesNotWait);
         // The fence was done already, so none was given; the kick came, or came back, too late to overlap; no times; a control that did not overlap.

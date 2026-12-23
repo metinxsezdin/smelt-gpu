@@ -1629,12 +1629,12 @@ impl PvrExecutor {
     /// that read its target. Its number, for [`ui_wait`](Self::ui_wait). Refused before the first call: [`ExecError::Overlap`] and
     /// [`ExecError::Region`]; any other error ends the executor.
     pub fn ui_submit(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64], anew: bool) -> Result<u64, ExecError> {
-        self.ui_send(&crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap), source: None, unordered: false, beside: crate::uisession::Beside::default() })
+        self.ui_send(&crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap), source: None, onto: None, unordered: false, beside: crate::uisession::Beside::default() })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn ui_give(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64], anew: bool, beside: crate::uisession::Beside) -> Result<u64, ExecError> {
-        self.ui_send(&crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap), source: None, unordered: false, beside })
+        self.ui_send(&crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap), source: None, onto: None, unordered: false, beside })
     }
 
     /// [`ui_submit`](Self::ui_submit) of a job that may also read another's target ([`Job::source`](crate::uisession::Job::source)).
@@ -1695,6 +1695,11 @@ impl PvrExecutor {
     pub fn ui_with(&self, settings: crate::uisession::Settings) {
         let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
         self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::with(limits, settings));
+    }
+
+    /// See [`Session::fence`](crate::uisession::Session::fence).
+    pub fn ui_fence(&self, t: u64) -> Result<i32, ExecError> {
+        self.state.lock().ui.as_ref().ok_or(ExecError::Hung)?.fence(t)
     }
 
     /// From the next job on the GPU waits for what a job must come after, or the CPU does; it was the CPU before if the answer is false ([`Settings::fences`](crate::uisession::Settings::fences)).

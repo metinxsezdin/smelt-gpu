@@ -242,6 +242,9 @@ pub struct Job<'a> {
     pub changes: Option<crate::uipool::Changes>,
     /// It samples the target of another job of this session.
     pub source: Option<Source>,
+    /// It draws into the target of this other job, over what is there: a pass that loads the picture of the one before. `after` names every job on its way that draws there or
+    /// samples it.
+    pub onto: Option<u64>,
     /// It may read that picture before it is drawn. For a tool that shows what waiting is worth, never for a picture anybody uses.
     pub unordered: bool,
     pub beside: Beside<'a>,
@@ -360,6 +363,10 @@ struct Slot {
     trust: bool,
     /// Another slot's target, mapped for this one's last job to read.
     source: Option<(Buffer<'static>, Arc<HostRegion>)>,
+    /// Another slot's target, into which its last job drew; `into` maps it.
+    onto: Option<Arc<HostRegion>>,
+    /// The last job that drew into its own target, of whichever slot.
+    drawn: u64,
     /// The last job's times ([`Session::ends`]).
     ends: Option<Ends>,
     /// Its last job's writes were not looked for yet: in all of its memory, or in one page.
@@ -418,6 +425,23 @@ impl Session {
         Err(e)
     }
 
+    /// The memory job `t` was drawn into, while its picture is still what lies there, and nothing on its way does to it what `after` does not name: draw there, or, with
+    /// `alone`, sample it.
+    fn drawn(&self, t: u64, after: &[u64], alone: bool, unordered: bool) -> Result<Arc<HostRegion>, ExecError> {
+        let no = |e: String| Err(ExecError::Region(e));
+        let ticket = |s: &Slot| match &s.state { State::Laid(n, _) | State::Flying(n, ..) | State::Done(n, ..) => Some(*n), State::Free => None };
+        let Some(target) = self.slots.iter().find(|s| ticket(s) == Some(t)).and_then(|s| s.region().cloned()) else { return no(format!("job {t} is not here, or its picture is another driver's")) };
+        let is = |x: Option<&Arc<HostRegion>>| x.is_some_and(|x| Arc::ptr_eq(x, &target));
+        if let Some(s) = self.slots.iter().find(|s| is(s.target.as_ref()) && s.drawn != t) {
+            return no(format!("job {} drew over job {t}'s picture", s.drawn));
+        }
+        let open = self.slots.iter().filter(|s| matches!(s.state, State::Laid(..) | State::Flying(..)) && (is(s.region()) || alone && is(s.source.as_ref().map(|x| &x.1))));
+        match open.filter_map(ticket).find(|n| !after.contains(n)) {
+            Some(n) if !unordered => no(format!("it needs job {t}'s picture, which job {n} is not done with, and does not wait for it")),
+            _ => Ok(target),
+        }
+    }
+
     /// Lays the job into a free slot and gives it to the kernel. Its number.
     pub fn submit(&mut self, open: &Open, j: &Job) -> Result<u64, ExecError> {
         let t = self.lay(open, j)?;
@@ -436,24 +460,23 @@ impl Session {
         let source = match j.source {
             None => None,
             Some(Source { va, len, job: t }) => {
-                let Some(s) = self.slots.iter().find(|s| matches!(&s.state, State::Laid(n, _) | State::Flying(n, ..) | State::Done(n, ..) if *n == t)) else {
-                    return Err(ExecError::Region(format!("it reads job {t}, which is not here")));
-                };
-                if !matches!(s.state, State::Done(..)) && !j.after.contains(&t) && !j.unordered {
-                    return Err(ExecError::Region(format!("it reads job {t}, which is not done, and does not wait for it")));
+                let target = self.drawn(t, j.after, false, j.unordered)?;
+                if len == 0 || len % PAGE != 0 || len > target.len() as u64 {
+                    return Err(ExecError::Region(format!("{len:#x} bytes of job {t}'s target, which holds {:#x}", target.len())));
                 }
-                let Some(target) = s.target.as_ref().filter(|x| len > 0 && len % PAGE == 0 && len <= x.len() as u64) else {
-                    return Err(ExecError::Region(format!("{len:#x} bytes of job {t}'s target, whose slot has {:#x} of its own", s.target.as_ref().map_or(0, |x| x.len()))));
-                };
                 if va % PAGE != 0 || self.rest.iter().any(|b| b.va < va + len && va < b.va + 4 * b.words.len() as u64) || d.layout.image < va + len && va < d.layout.image + d.layout.image_size {
                     return Err(ExecError::Overlap(format!("the picture's place {va:#x}+{len:#x} is taken")));
                 }
-                Some((va, len, target.clone()))
+                Some((va, len, target))
             }
         };
-        let own = j.beside.into.is_none();
+        let onto = j.onto.map(|t| self.drawn(t, j.after, true, false)).transpose()?;
+        if onto.as_ref().is_some_and(|o| j.beside.into.is_some() || d.layout.image_size > o.len() as u64 || source.as_ref().is_some_and(|s| Arc::ptr_eq(&s.2, o))) {
+            return Err(ExecError::Region("another job's target is too small, is sampled too, or is not the only one".into()));
+        }
+        let own = j.beside.into.is_none() && onto.is_none();
         if !own && (j.fill.is_some() || j.before.is_some()) {
-            return Err(ExecError::Region("another driver's target is not ours to fill".into()));
+            return Err(ExecError::Region("another's target is not this job's to fill".into()));
         }
         let mut textures = Vec::new();
         for (va, r) in j.beside.textures {
@@ -504,8 +527,10 @@ impl Session {
         let places = job::places(&d, j.snap);
         let i = loop {
             let fits = |s: &Slot| s.target.is_some() == own && !s.held.iter().any(|(a, h)| under(*a, 4 * h.words.len() as u64).is_some()) && s.contexts.0 == *frag && s.contexts.1 == *geom && s.image == (d.layout.image, d.layout.image_size) && s.ground.hidden == places && s.takes(j.snap, j.changes.as_ref());
-            // Its target is read by a job on its way: it cannot be drawn into, nor go.
-            let lent = |s: &Slot| self.slots.iter().any(|o| matches!(o.state, State::Laid(..) | State::Flying(..)) && o.source.as_ref().is_some_and(|x| s.target.as_ref().is_some_and(|t| Arc::ptr_eq(&x.1, t))));
+            // Its target is sampled by a job on its way, or holds another's picture that is still wanted: it cannot be drawn into, nor go.
+            let lent = |s: &Slot| s.target.as_ref().is_some_and(|t| self.slots.iter().any(|o| {
+                matches!(o.state, State::Laid(..) | State::Flying(..)) && o.source.as_ref().is_some_and(|x| Arc::ptr_eq(&x.1, t)) || !matches!(o.state, State::Free) && o.onto.as_ref().is_some_and(|x| Arc::ptr_eq(x, t))
+            }));
             let free = |s: &Slot| matches!(s.state, State::Free) && !lent(s);
             if let Some(i) = self.slots.iter().position(|s| free(s) && fits(s)) {
                 break Some(i);
@@ -543,11 +568,15 @@ impl Session {
                 self.slots.len() - 1
             }
         };
-        self.slots[i].source = None;
+        // What is mapped of others' already stays, if it is the same: a wrap goes through all its pages.
+        let s = &mut self.slots[i];
+        let same = |a: Option<&Arc<HostRegion>>, b: Option<&Arc<HostRegion>>| match (a, b) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), _ => false };
+        if !s.source.as_ref().zip(source.as_ref()).is_some_and(|(h, n)| (h.0.va(), h.0.size()) == (n.0, n.1) && Arc::ptr_eq(&h.1, &n.2)) { s.source = None }
+        if !same(s.onto.as_ref(), onto.as_ref()) { (s.into, s.onto) = (None, None) }
         if let Err(e) = self.slots[i].prepare(j.snap, j.anew, j.changes.as_ref(), source.as_ref().map(|s| (s.0, s.1))) {
             return self.end(e);
         }
-        if let Some((va, len, target)) = source {
+        if let Some((va, len, target)) = source.filter(|_| self.slots[i].source.is_none()) {
             // SAFETY: `target` is kept beside the buffer, whose slot is not reused while this one's job reads it (`lent`); after an error both stay for good.
             self.slots[i].brought.retain(|b| b.va + b.len <= va || va + len <= b.va);
             match unsafe { self.slots[i].ground.wrap(va, target.ptr(), len) } {
@@ -564,11 +593,21 @@ impl Session {
         if let Err(e) = self.slots[i].bring(&textures, j.beside.texels, j.beside.into, named) {
             return self.end(e);
         }
+        if let Some(target) = onto.filter(|_| self.slots[i].onto.is_none()) {
+            // SAFETY: `target` is kept beside the buffer; its slot is not reused while this one's job or its picture is there (`lent`); after an error both stay for good.
+            match unsafe { self.slots[i].ground.wrap(d.layout.image, target.ptr(), d.layout.image_size) } {
+                Ok(b) => (self.slots[i].into, self.slots[i].onto) = (Some(b), Some(target)),
+                Err(e) => return self.end(kmd(e)),
+            }
+        }
         lap("bring");
         self.tickets += 1;
         let t = self.tickets;
+        if let Some(target) = self.slots[i].region().cloned() {
+            self.slots.iter_mut().filter(|s| s.target.as_ref().is_some_and(|x| Arc::ptr_eq(x, &target))).for_each(|s| s.drawn = t);
+        }
         self.slots[i].used = t;
-        self.slots[i].state = State::Laid(t, Box::new(Laid { desc: d, d3: d3.clone(), ta: j.beside.ta.to_vec(), after: j.after.to_vec(), read: j.fill.is_some(), asks: j.beside.ask.is_some() }));
+        self.slots[i].state = State::Laid(t, Box::new(Laid { desc: d, d3: d3.clone(), ta: j.beside.ta.to_vec(), after: j.after.to_vec(), read: j.fill.is_some() || j.onto.is_some(), asks: j.beside.ask.is_some() }));
         Ok(t)
     }
 
@@ -588,7 +627,7 @@ impl Session {
         }
         let State::Laid(_, job) = std::mem::replace(&mut self.slots[i].state, State::Free) else { return Err(ExecError::Hung) };
         let Laid { desc: d, d3, ta, after, read, asks } = *job;
-        if let Some(&t) = after.iter().max().filter(|_| !self.settings.fences || asks || self.slots[i].into.is_some()) {
+        if let Some(&t) = after.iter().max().filter(|_| !self.settings.fences || asks || self.slots[i].foreign()) {
             self.land(t)?;
         }
         lap("after");
@@ -597,7 +636,7 @@ impl Session {
             lap("ask");
             if let Err(why) = r {
                 // The slot is as it was, but for what it holds now: the next job writes over it.
-                self.slots[i].into = None;
+                (self.slots[i].into, self.slots[i].onto) = (None, None);
                 return Err(ExecError::Late(why));
             }
         }
@@ -649,7 +688,8 @@ impl Session {
     /// The first `n` bytes of the target of job `t`, which is done and was not released.
     pub fn picture(&self, t: u64, n: usize) -> Result<Vec<u8>, ExecError> {
         let s = self.slots.iter().find(|s| matches!(s.state, State::Done(m, _, true) if m == t)).ok_or_else(|| ExecError::Region(format!("job {t} is not here")))?;
-        let target = s.target.as_ref().filter(|t| n <= t.len()).ok_or_else(|| ExecError::Region(format!("{n:#x} bytes asked, the slot's target holds {:#x}", s.target.as_ref().map_or(0, |t| t.len()))))?;
+        let target = self.drawn(t, &[], false, true)?;
+        let target = Some(target).filter(|t| n <= t.len()).ok_or_else(|| ExecError::Region(format!("{n:#x} bytes asked, the slot's target holds {:#x}", s.region().map_or(0, |t| t.len()))))?;
         let mut v = vec![0u8; n];
         // SAFETY: the region holds `len >= n` bytes and its job is done.
         unsafe { std::ptr::copy_nonoverlapping(target.ptr(), v.as_mut_ptr(), n) };
@@ -678,6 +718,15 @@ impl Session {
         self.slots.iter().find(|s| matches!(s.state, State::Done(n, ..) if n == t))?.ends
     }
 
+    /// A descriptor of the 3D fence of job `t`, which is on its way: the caller's to close, or to give to a driver that takes it. The job is still to be waited for here:
+    /// until then its slot keeps all that is mapped, another driver's image too. A job that the GPU dropped signals it as any other.
+    pub fn fence(&self, t: u64) -> Result<i32, ExecError> {
+        match self.slots.iter().find_map(|s| match &s.state { State::Flying(n, f, _) if *n == t => Some(&f.d3), _ => None }) {
+            Some(f) if self.over.is_none() => f.share().map_err(kmd),
+            _ => Err(ExecError::Region(format!("job {t} is not on its way"))),
+        }
+    }
+
     /// The slot of job `t`, which is done, may take another.
     pub fn release(&mut self, t: u64) {
         if let Some(s) = self.slots.iter_mut().find(|s| matches!(s.state, State::Done(m, ..) if m == t)) {
@@ -704,7 +753,7 @@ impl Slot {
         let extra = (settings.tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
         let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, into: None, brought: vec![], tails,
-            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, last: None, trust: true, source: None, ends: None, unlooked: None, waited_for: false, state: State::Free };
+            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, last: None, trust: true, source: None, onto: None, drawn: 0, ends: None, unlooked: None, waited_for: false, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let r = s.hold(rest, clear).and_then(|()| s.hold(&snap.bufs, clear)).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
             if rest.iter().chain(&snap.bufs).any(is_ts) {
@@ -918,7 +967,7 @@ impl Slot {
 
     /// The job's pictures into the address space: those there already stay. For what no job named lately, see [`BROUGHT_MOST`].
     fn bring(&mut self, textures: &[job::Tex], texels: &[Texels], into: Option<i32>, job: u64) -> Result<(), ExecError> {
-        debug_assert!(matches!(self.state, State::Free) && self.into.is_none());
+        debug_assert!(matches!(self.state, State::Free) && !self.foreign());
         let (mut new, mut wrote) = (0, 0);
         for t in textures {
             let ours = texels.iter().find(|x| x.va == t.va);
@@ -953,6 +1002,16 @@ impl Slot {
             self.into = Some(self.ground.import(self.image.0, fd, self.image.1).map_err(kmd)?);
         }
         Ok(())
+    }
+
+    /// The memory its job draws into, where that is a target of ours.
+    fn region(&self) -> Option<&Arc<HostRegion>> {
+        self.onto.as_ref().or(self.target.as_ref())
+    }
+
+    /// Its job draws into another driver's image.
+    fn foreign(&self) -> bool {
+        self.into.is_some() && self.onto.is_none()
     }
 
     fn target(&mut self, fill: Option<u8>, before: Option<(&[u8], usize, usize)>) -> Result<(), ExecError> {
@@ -1006,9 +1065,12 @@ impl Slot {
         let read = *read;
         if read {
             self.ground.imports.invalidate_all().map_err(kmd)?;
+            if let (Some(b), Some(t)) = (&self.into, &self.onto) {
+                b.cache_op(smelt_kmd::CacheOp::Invalidate, t.ptr(), 0, b.size()).map_err(kmd)?;
+            }
         }
         // Another driver's target is its again: nothing of this address space may reach it any more.
-        self.into = None;
+        if self.foreign() { self.into = None }
         lap("invalidate");
         // Of a job that is timed one page, whatever the settings: all of a slot takes 5 to 7 ms on the phone, and the burst's end reads it.
         // A job into another driver's image is no timed one, though it filled nothing.
@@ -1061,12 +1123,12 @@ impl Slot {
 
     fn close(self) -> smelt_kmd::Result<()> {
         debug_assert!(matches!(self.state, State::Free));
-        let Slot { ground, held, target, source, into, brought, .. } = self;
+        let Slot { ground, held, target, source, into, onto, brought, .. } = self;
         drop((held, source, into, brought));
         // SAFETY: the slot is free, so its last job is done, and `held` and `tails`, the borrowers, are gone.
         let r = unsafe { ground.close() };
         if r.is_err() {
-            std::mem::forget(target);
+            std::mem::forget((target, onto));
         }
         r
     }
@@ -1097,7 +1159,7 @@ fn pages(len: usize) -> Result<HostRegion, ExecError> {
 // ---- Jobs without what never changes ----
 
 #[cfg(feature = "hybrid")]
-pub use maker::{burst, bursts, chain, done, fences, make, make_beside, whole, Drawn, Made};
+pub use maker::{burst, bursts, chain, done, fences, make, make_beside, whole, Drawn, Link, Made};
 
 /// `uipass::build`, `ReplayKicker::finish` and `uipass::check` for the session. The first two copy 3.4 MB for each job that are the same in all of them: pm4's own
 /// memory, and the program areas, mostly empty. Here a job is built on the part of pm4 that a job's words lie in; the rest goes into a slot when that is
@@ -1343,9 +1405,26 @@ mod maker {
         pub picture: Vec<u8>,
     }
 
+    /// How the second pass of a [`chain`] has the first's picture.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Link {
+        /// As this texture.
+        Samples(usize),
+        /// It loads it and draws over it.
+        Loads,
+    }
+
     impl Drawn {
-        /// Which of its textures is `other`'s picture, byte for byte. A picture of one colour is none.
-        pub fn samples(&self, other: &Drawn) -> Option<usize> {
+        /// How it has `other`'s picture, byte for byte. A picture of one colour is none.
+        pub fn links(&self, other: &Drawn) -> Vec<Link> {
+            let loads = self.ui.load && (self.ui.width, self.ui.height, self.ui.format) == (other.ui.width, other.ui.height, other.ui.format) && self.before.as_ref() == Some(&other.picture)
+                && self.kicker.desc.target == other.kicker.desc.target && self.picture != other.picture
+                && uipass::texel_bytes(other.ui.format as u32).is_some_and(|n| other.picture.chunks_exact(n as usize).any(|p| *p != other.picture[..n as usize]));
+            self.samples(other).map(Link::Samples).into_iter().chain(loads.then_some(Link::Loads)).collect()
+        }
+
+        /// Which of its textures is `other`'s picture.
+        fn samples(&self, other: &Drawn) -> Option<usize> {
             let (o, bpp) = (&other.ui, uipass::texel_bytes(other.ui.format as u32)? as usize);
             // Longer rows are known of these alone.
             if ![70, 80, 115].contains(&o.format) || other.picture.chunks_exact(bpp).all(|p| *p == other.picture[..bpp]) { return None }
@@ -1357,33 +1436,41 @@ mod maker {
         }
     }
 
-    /// Two passes of iOS's as they hang together in a frame: `b` samples `a`'s picture, here not its copy but the memory `a` is drawn into, which holds `fill` until then.
+    /// Two passes of iOS's as they hang together in a frame: `b` samples `a`'s picture, or loads it, here not its copy but the memory `a` is drawn into, which holds `fill`, or
+    /// what `a` loads, until then.
     /// Both are laid out, then sent one behind the other; `n` times with the GPU waiting and `n` times with the CPU waiting, in turn. What the log is to say; an error is
     /// the end, as for any submit.
-    pub fn chain(n: usize, base: &IosBase, pipes: &Pipes, a: &Drawn, b: &Drawn, reload: Option<&Reload>, fill: u8) -> Result<String, String> {
+    pub fn chain(n: usize, base: &IosBase, pipes: &Pipes, a: &Drawn, b: &Drawn, link: Link, reload: Option<&Reload>, fill: u8) -> Result<String, String> {
         const AT: u64 = smelt_kmd::import::GUEST_WINDOW.0;
         let (exec, e) = (&a.kicker.exec, |e: ExecError| format!("{e:?}"));
-        let i = b.samples(a).ok_or("refused: ui-chain: the second samples no picture of the first's")?;
+        if !b.links(a).contains(&link) { return Err("refused: ui-chain: the second has no picture of the first's".into()) }
         let bpp = |d: &Drawn| uipass::texel_bytes(d.ui.format as u32).unwrap_or(4) as usize;
         let (row, rows) = (a.kicker.desc.target.row_pitch(), a.ui.height as u64);
         let len = (row * rows).next_multiple_of(PAGE);
         let ma = make(base, &a.kicker, pipes, &a.ui, reload)?;
-        let mb = make_beside(base, &b.kicker, pipes, &b.ui, reload, &Outside { textures: BTreeMap::from([(i, Span { va: AT, size: len, row: (row / bpp(a) as u64) as u32, placed: false })]), ..Outside::default() })?;
+        let outside = match link { Link::Samples(i) => BTreeMap::from([(i, Span { va: AT, size: len, row: (row / bpp(a) as u64) as u32, placed: false })]), Link::Loads => BTreeMap::new() };
+        let mb = make_beside(base, &b.kicker, pipes, &b.ui, reload, &Outside { textures: outside, ..Outside::default() })?;
         if exec.ui_slots() < 2 { return Err("refused: ui-chain: one slot".into()) }
-        let lay = |m: &Made, d: &Drawn, after: &[u64], source: Option<Source>| {
+        let lay = |m: &Made, d: &Drawn, before: Option<&[u8]>, after: Option<u64>| {
             let stride = d.kicker.desc.target.row_pitch() as usize;
-            exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: Some(fill), before: d.before.as_ref().map(|b| (&b[..], bpp(d) * d.ui.width as usize, stride)), after, anew: false, changes: None, source, unordered: false, beside: Beside::default() }).map_err(e)
+            let (source, onto) = match link { Link::Samples(_) => (after.map(|job| Source { va: AT, len, job }), None), Link::Loads => (None, after) };
+            exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: onto.is_none().then_some(fill), before: before.filter(|_| onto.is_none()).map(|b| (b, bpp(d) * d.ui.width as usize, stride)), after: after.as_slice(),
+                anew: false, changes: None, source, onto, unordered: false, beside: Beside::default() }).map_err(e)
         };
         // Whether the job's picture is the one that was equal to Vulkan's.
         let right = |t: u64, d: &Drawn| -> Result<bool, String> {
             let (stride, row) = (d.kicker.desc.target.row_pitch() as usize, bpp(d) * d.ui.width as usize);
             Ok(exec.ui_picture(t, stride * d.ui.height as usize).map_err(e)?.chunks_exact(stride).zip(d.picture.chunks_exact(row)).all(|(x, y)| x[..row] == *y))
         };
-        // First what the picture says: with a blank in the texture's place it must be another, or a job that did not wait would look right too.
+        // First what the picture says: with a blank in the first's place it must be another, or a job that did not wait would look right too.
         let mut blank = b.ui.clone();
-        blank.textures[i].bytes = Arc::new(vec![fill; blank.textures[i].bytes.len()]);
+        let mut empty = b.before.clone();
+        match link {
+            Link::Samples(i) => blank.textures[i].bytes = Arc::new(vec![fill; blank.textures[i].bytes.len()]),
+            Link::Loads => empty = Some(vec![fill; a.picture.len()]),
+        }
         let m = make(base, &b.kicker, pipes, &blank, reload)?;
-        let t = lay(&m, b, &[], None)?;
+        let t = lay(&m, b, empty.as_deref(), None)?;
         exec.ui_kick(t, None).map_err(e)?;
         exec.ui_wait(t).map_err(e)?;
         let tells = !right(t, b)?;
@@ -1396,13 +1483,14 @@ mod maker {
             let gpu = k % 2 == 0;
             exec.ui_fences(gpu);
             let r = (|| {
-                let ta = lay(&ma, a, &[], None)?;
-                let tb = lay(&mb, b, &[ta], Some(Source { va: AT, len, job: ta }))?;
+                let ta = lay(&ma, a, a.before.as_deref(), None)?;
+                let tb = lay(&mb, b, b.before.as_deref(), Some(ta))?;
                 exec.ui_kick(ta, None).map_err(e)?;
                 exec.ui_kick(tb, None).map_err(e)?;
                 exec.ui_wait(tb).map_err(e)?;
                 let g = &mut got[gpu as usize];
-                g.0 += !right(ta, a)? as usize;
+                // Where the second drew over it, the first's picture is gone.
+                g.0 += (link != Link::Loads && !right(ta, a)?) as usize;
                 g.1 += !right(tb, b)? as usize;
                 if let (Some(x), Some(y)) = (exec.ui_ends(ta), exec.ui_ends(tb)) {
                     g.2 += (y.waits > 0) as usize;
@@ -1421,8 +1509,8 @@ mod maker {
         got.iter_mut().for_each(|g| { g.3.sort(); g.4.sort() });
         let mid = |v: &[i64]| v.get(v.len() / 2).map_or("?".into(), |x| x.to_string());
         let [cpu, gpu] = &got;
-        Ok(format!("CHAIN submit {} then {}, which samples its picture ({}x{}): {}; the GPU waits: {} of {n} given a fence not done, pictures wrong {} and {}, its TA ended {:?} us after the first's 3D, both in {} us; the CPU waits: wrong {} and {}, both in {} us; {} submits, not counted in SMELT_UI_MAX",
-            a.submit, b.submit, a.ui.width, a.ui.height,
+        Ok(format!("CHAIN submit {} then {}, which {} its picture ({}x{}): {}; the GPU waits: {} of {n} given a fence not done, pictures wrong {} and {}, its TA ended {:?} us after the first's 3D, both in {} us; the CPU waits: wrong {} and {}, both in {} us; {} submits, not counted in SMELT_UI_MAX",
+            a.submit, b.submit, if link == Link::Loads { "loads" } else { "samples" }, a.ui.width, a.ui.height,
             match (tells, gpu.1 == 0, gpu.2) { (_, false, _) => "DIFFERENT", (false, ..) => "says nothing, a blank gives the same picture", (.., 0) => "says nothing, the first was always done", _ => "EQUAL" },
             gpu.2, gpu.0, gpu.1, gpu.3, mid(&gpu.4), cpu.0, cpu.1, mid(&cpu.4), 4 * n + 1))
     }
@@ -1543,6 +1631,8 @@ mod tests {
         bad: Option<usize>,
         /// Where a job finds the picture it samples: the fake GPU draws its first byte, one more.
         source: u64,
+        /// Every job adds one to its target's first byte, as a pass that loads would draw over what is there.
+        adds: bool,
         log: Vec<(&'static str, usize)>,
         /// CPU memory given back while a job of its connection was running.
         freed_early: usize,
@@ -1712,6 +1802,14 @@ mod tests {
         fn signalled_at(&self, _: i32) -> Option<u64> {
             Some(smelt_kmd::transport::monotonic_ns())
         }
+        fn dup(&self, fd: i32) -> Result<i32, i32> {
+            let mut w = self.world.lock().unwrap();
+            let k = w.open.get(&fd).ok_or(9)?.clone();
+            w.merged += 1;
+            let fd = 5000 + w.merged;
+            w.open.insert(fd, k);
+            Ok(fd)
+        }
         fn merge(&self, a: i32, b: i32) -> Result<i32, i32> {
             let mut w = self.world.lock().unwrap();
             let both = [w.open[&a].clone(), w.open[&b].clone()].concat();
@@ -1735,12 +1833,17 @@ mod tests {
                 let source = w.source;
                 for (va, m) in &w.kicks[n].maps {
                     // What it samples is another job's to write.
-                    if *va == source { continue }
+                    // So is the target of one that waits: it may be the other's too.
+                    if *va == source || *va == crate::iosgpu::RELOCATED_TARGET_VA && !w.kicks[n].after.is_empty() { continue }
                     assert!(copy(*m) == w.kicks[n].memory[va], "{va:#x} was changed under kick {n}");
                 }
                 if let (Some(s), Some(t)) = (w.kicks[n].maps.get(&source), w.kicks[n].maps.get(&crate::iosgpu::RELOCATED_TARGET_VA)) {
                     // SAFETY: live mappings of the fake's.
                     unsafe { (t.0 as *mut u8).write((s.0 as *const u8).read().wrapping_add(1)) };
+                }
+                if let (true, Some(t)) = (w.adds, w.kicks[n].maps.get(&crate::iosgpu::RELOCATED_TARGET_VA)) {
+                    // SAFETY: as above.
+                    unsafe { (t.0 as *mut u8).write((t.0 as *const u8).read().wrapping_add(1)) };
                 }
                 let own = w.writes.clone();
                 for va in own {
@@ -1948,7 +2051,7 @@ mod tests {
         let good = || Ok(());
         for into in [None, Some(50)] {
             for (ask, kicks) in [(&late as &Ask, 0), (&good, 1), (&late, 1), (&good, 2)] {
-                let r = s.submit(&open, &Job { desc: d, snap, fill: into.is_none().then_some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, unordered: false, beside: Beside { into, ask: Some(ask), ..Beside::default() } });
+                let r = s.submit(&open, &Job { desc: d, snap, fill: into.is_none().then_some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { into, ask: Some(ask), ..Beside::default() } });
                 match r {
                     Ok(t) => { s.wait(t).unwrap(); assert!(s.slots.iter().any(|s| s.unlooked == Some(true)), "all of it, into {into:?}"); s.look_due(); assert!(s.slots.iter().all(|s| s.unlooked.is_none())); s.release(t) }
                     Err(e) => assert!(e == ExecError::Late("late".into()) && e.unsent()),
@@ -1975,7 +2078,7 @@ mod tests {
         for fd in 0..60 { dmabuf(&w, 100 + fd, 0x2000, fd as u8) }
         for fd in [50, 51] { dmabuf(&w, fd, image, fd as u8) }
         let mut go = |textures: &[(u64, Arc<HostRegion>)], into: Option<i32>| {
-            let t = s.submit(&open, &Job { desc: d, snap, fill: into.is_none().then_some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, unordered: false, beside: Beside { textures, into, ..Beside::default() } })?;
+            let t = s.submit(&open, &Job { desc: d, snap, fill: into.is_none().then_some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { textures, into, ..Beside::default() } })?;
             let maps = |s: &Session| (s.slots.iter().map(|s| s.brought.len()).collect::<Vec<_>>(), s.slots.iter().any(|s| s.into.is_some()));
             let running = maps(&s);
             s.wait(t)?;
@@ -2159,8 +2262,8 @@ mod tests {
         let mut picture = vec![0x5a; n];
         picture[0] = 0x21;
         let b = Drawn { submit: 2, kicker: on(), ui: second, before: None, picture: picture.clone() };
-        assert_eq!((b.samples(&a), a.samples(&b)), (Some(1), None));
-        let l = chain(3, &base, &pipes, &a, &b, None, 0x5a).unwrap();
+        assert_eq!((b.links(&a), a.links(&b)), (vec![Link::Samples(1)], vec![]));
+        let l = chain(3, &base, &pipes, &a, &b, Link::Samples(1), None, 0x5a).unwrap();
         println!("{l}");
         assert!(l.contains("(780x1740): EQUAL; the GPU waits: 3 of 3 given") && l.contains("wrong 0 and 0, its TA") && l.contains("the CPU waits: wrong 0 and 0") && l.contains("13 submits"), "{l}");
         {
@@ -2171,14 +2274,33 @@ mod tests {
             let at = smelt_kmd::import::GUEST_WINDOW.0;
             assert!(w.kicks[2].maps.contains_key(&at) && !w.kicks[1].maps.contains_key(&at) && !w.kicks[0].maps.contains_key(&at));
         }
+        // One that loads it draws in the same memory.
+        w.lock().unwrap().adds = true;
+        let (mut over, mut start, mut last) = (ui.clone(), before.clone(), before.clone());
+        over.load = true;
+        (start[0], last[0]) = (0x1f, 0x21);
+        let a2 = Drawn { submit: 1, kicker: on(), ui: a.ui.clone(), before: Some(start), picture: before.clone() };
+        let c = Drawn { submit: 3, kicker: on(), ui: over, before: Some(before.clone()), picture: last };
+        assert_eq!((c.links(&a2), a2.links(&c)), (vec![Link::Loads], vec![]));
+        let kicks = w.lock().unwrap().kicks.len();
+        let reload = crate::uipass::Reload(BTreeMap::from([((crate::uipass::BGRA8, 0), vec![1; 19]), ((crate::uipass::BGRA8, 2), vec![2; 18])]));
+        let l = chain(3, &base, &pipes, &a2, &c, Link::Loads, Some(&reload), 0x5a).unwrap();
+        println!("{l}");
+        assert!(l.contains("which loads its picture (780x1740): EQUAL; the GPU waits: 3 of 3 given") && l.contains("the CPU waits: wrong 0 and 0"), "{l}");
+        {
+            let w = w.lock().unwrap();
+            let target = |k: usize| w.kicks[kicks + k].maps[&crate::iosgpu::RELOCATED_TARGET_VA].0;
+            assert!((0..6).all(|i| target(1 + 2 * i) == target(2 + 2 * i)), "both in one memory");
+        }
+        w.lock().unwrap().adds = false;
         // A picture that is another than it was is said.
         let mut other = Drawn { picture, ..b };
         other.picture[9] = 1;
-        assert!(chain(1, &base, &pipes, &a, &other, None, 0x5a).unwrap().contains("DIFFERENT"));
+        assert!(chain(1, &base, &pipes, &a, &other, Link::Samples(1), None, 0x5a).unwrap().contains("DIFFERENT"));
         // A picture of one colour, or another one, is no chain.
-        assert_eq!(other.samples(&Drawn { picture: vec![0x5a; n], kicker: on(), ui: a.ui.clone(), before: None, submit: 3 }), None);
+        assert_eq!(other.links(&Drawn { picture: vec![0x5a; n], kicker: on(), ui: a.ui.clone(), before: None, submit: 3 }), []);
         w.lock().unwrap().dead = true;
-        assert!(chain(1, &base, &pipes, &a, &other, None, 0x5a).unwrap_err().contains("Hang") && k.exec.hung());
+        assert!(chain(1, &base, &pipes, &a, &other, Link::Samples(1), None, 0x5a).unwrap_err().contains("Hang") && k.exec.hung());
         w.lock().unwrap().clear();
     }
 
@@ -2226,7 +2348,7 @@ mod tests {
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots, tails: slots == 3, look: slots == 3, append: false, timelines: slots == 3, fences: false });
             for i in 0..6 {
                 let (d, snap) = &jobs[i % 2];
-                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, unordered: false, beside: Beside::default() }).unwrap();
+                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
             }
@@ -2257,7 +2379,7 @@ mod tests {
         let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
         let (w, open) = world();
         let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 3, tails: true, look: true, append: false, timelines: false, fences: false });
-        let go = |s: &mut Session, i: usize, fill: u8, after: &[u64]| s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(fill), before: None, after, anew: false, changes: None, source: None, unordered: false, beside: Beside::default() });
+        let go = |s: &mut Session, i: usize, fill: u8, after: &[u64]| s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(fill), before: None, after, anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() });
         let (a, b, c) = (go(&mut s, 0, 1, &[]).unwrap(), go(&mut s, 0, 2, &[]).unwrap(), go(&mut s, 1, 3, &[]).unwrap());
         assert_eq!(w.lock().unwrap().log, [("kick", 0), ("kick", 1), ("kick", 2)]);
         // No slot is free: refused, nothing happened, and the session goes on.
@@ -2295,7 +2417,7 @@ mod tests {
             let (w, open) = world();
             w.lock().unwrap().source = AT;
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 4, tails: true, look: true, append: false, timelines: false, fences });
-            let job = |fill: u8, after: &'static [u64], source: Option<u64>, unordered: bool| Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(fill), before: None, after, anew: false, changes: None, source: source.map(from), unordered, beside: Beside::default() };
+            let job = |fill: u8, after: &'static [u64], source: Option<u64>, unordered: bool| Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(fill), before: None, after, anew: false, changes: None, source: source.map(from), onto: None, unordered, beside: Beside::default() };
             // The first draws 40; the second and the third what they read, and one more.
             assert_eq!(s.submit(&open, &job(40, &[], None, false)), Ok(1));
             // Reading a job that is not done without waiting for it, or one that is not here: refused before any call.
@@ -2341,6 +2463,56 @@ mod tests {
         }
     }
 
+    /// Jobs that draw into the target of the one before, over what it drew: a row of three in one memory, given to the kernel at once or one by one. What would break the
+    /// order, or read a picture that was drawn over, is refused.
+    #[test]
+    fn a_job_draws_over_anothers_picture() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        const AT: u64 = 0x80_2000_0000;
+        for fences in [true, false] {
+            let (w, open) = world();
+            w.lock().unwrap().adds = true;
+            let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 4, tails: true, look: true, append: false, timelines: false, fences });
+            fn job<'a>(j: &'a (Desc, Snapshot), fill: Option<u8>, after: &'a [u64], onto: Option<u64>) -> Job<'a> {
+                Job { desc: &j.0, snap: &j.1, fill, before: None, after, anew: false, changes: None, source: None, onto, unordered: false, beside: Beside::default() }
+            }
+            let go = |s: &mut Session, fill, after: &[u64], onto| s.submit(&open, &job(&jobs[0], fill, after, onto));
+            for round in 0..2 {
+                let a = go(&mut s, Some(40), &[], None).unwrap();
+                // Not without waiting for it, not filled, not where nothing is.
+                let calls = w.lock().unwrap().calls;
+                for (fill, after, onto) in [(None, vec![], Some(a)), (Some(1), vec![a], Some(a)), (None, vec![a + 9], Some(a + 9))] { assert!(matches!(go(&mut s, fill, &after, onto), Err(ExecError::Region(_)))) }
+                assert_eq!(w.lock().unwrap().calls, calls);
+                let b = go(&mut s, None, &[a], Some(a)).unwrap();
+                // a's picture is gone: over it only behind b, and by b's name.
+                for (after, onto) in [(vec![a], a), (vec![a, b], a)] { assert!(matches!(go(&mut s, None, &after, Some(onto)), Err(ExecError::Region(_)))) }
+                if fences { assert!(matches!(go(&mut s, None, &[a], Some(b)), Err(ExecError::Region(_)))) }
+                let c = go(&mut s, None, &[a, b], Some(b)).unwrap();
+                s.wait(c).unwrap();
+                assert_eq!(s.picture(c, 2).unwrap(), [43, 40], "round {round}");
+                assert!(s.picture(a, 1).is_err() && s.picture(b, 1).is_err());
+                // a's and b's slots are free, but the memory holds c's picture: it is not given out.
+                s.release(a);
+                s.release(b);
+                let d = go(&mut s, Some(7), &[], None).unwrap();
+                s.wait(d).unwrap();
+                assert_eq!((s.picture(c, 1).unwrap(), s.picture(d, 1).unwrap()), (vec![43], vec![8]));
+                // One that samples it keeps others from drawing over it until it is done.
+                s.release(d);
+                let mut e = job(&jobs[0], Some(0), &[], None);
+                e.source = Some(Source { va: AT, len: PAGE, job: c });
+                let e = s.submit(&open, &e).unwrap();
+                assert!(matches!(go(&mut s, None, &[], Some(c)), Err(ExecError::Region(_))));
+                let f = go(&mut s, None, &[e], Some(c)).unwrap();
+                s.wait(f).unwrap();
+                assert_eq!(s.picture(f, 1).unwrap(), [44]);
+                [c, e, f].map(|t| s.release(t));
+            }
+            let w = w.lock().unwrap();
+            assert_eq!((w.kicks.iter().any(|k| !k.after.is_empty()), w.freed_early), (fences, 0));
+        }
+    }
+
     /// The job others wait for goes wrong: none of theirs counts, nothing more is sent, and nothing is freed.
     #[test]
     fn what_waits_for_a_bad_job_is_bad() {
@@ -2350,7 +2522,7 @@ mod tests {
             let s = Session::with(Limits { wait_ms: 1, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 3, tails: true, look: false, append: false, timelines: false, fences: true });
             (w, open, s)
         };
-        let job = |after: &'static [u64]| Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(1), before: None, after, anew: false, changes: None, source: None, unordered: false, beside: Beside::default() };
+        let job = |after: &'static [u64]| Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(1), before: None, after, anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() };
         // It never ends, or ends with an error, when the next is with the kernel already.
         for dead in [true, false] {
             let (w, open, mut s) = start();
@@ -2366,6 +2538,14 @@ mod tests {
             drop(w);
             std::mem::forget(s);
         }
+        // Its fence for another driver: of its own, while the job is on its way and the session lives.
+        let (w, open, mut s) = start();
+        s.submit(&open, &job(&[])).unwrap();
+        let fd = s.fence(1).unwrap();
+        assert!(fd >= 5000 && w.lock().unwrap().open[&fd] == [0] && s.fence(2).is_err());
+        s.wait(1).unwrap();
+        assert!(s.fence(1).is_err() && w.lock().unwrap().open.contains_key(&fd), "not closed with the job's");
+        std::mem::forget(s);
         // It ended with an error before the next is sent: that one is not.
         let (w, open, mut s) = start();
         s.submit(&open, &job(&[])).unwrap();
@@ -2393,12 +2573,12 @@ mod tests {
                     if let Err(x) = s.wait(t) { e = Some(x); break }
                     s.release(t);
                 }
-                match s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, unordered: false, beside: Beside::default() }) { Ok(t) => flying.push(t), Err(x) => { e = Some(x); break } }
+                match s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() }) { Ok(t) => flying.push(t), Err(x) => { e = Some(x); break } }
             }
             let calls = w.lock().unwrap().calls;
             if e.is_some() {
                 assert!(s.ended(), "{e:?}");
-                assert_eq!(s.submit(&open, &Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, unordered: false, beside: Beside::default() }), Err(ExecError::Hung));
+                assert_eq!(s.submit(&open, &Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() }), Err(ExecError::Hung));
                 assert_eq!(s.wait(1), Err(ExecError::Hung));
                 assert_eq!(w.lock().unwrap().calls, calls, "a call after the end");
             }
@@ -2442,7 +2622,7 @@ mod tests {
             w.lock().unwrap().writes = vec![at & !0xfff];
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails, look: true, append: false, timelines: false, fences: false });
             for _ in 0..3 {
-                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, unordered: false, beside: Beside::default() }).unwrap();
+                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
             }
@@ -2474,7 +2654,7 @@ mod tests {
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append, timelines: append, fences: false });
             for (n, j) in [snap, &usc, &entry, &entry, &entry].into_iter().enumerate() {
                 if n == 4 { w.lock().unwrap().writes = vec![0x80_0036_3000] }
-                let t = s.submit(&open, &Job { desc: d, snap: j, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, unordered: false, beside: Beside::default() }).unwrap();
+                let t = s.submit(&open, &Job { desc: d, snap: j, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
                 // The third lacks the second's program.
@@ -2482,7 +2662,7 @@ mod tests {
             }
             assert!(s.slots[0].dirty.len() == 3 && s.slots[0].dirty.contains(&0x80_0036_3000));
             let n = s.slots[0].number;
-            let t = s.submit(&open, &Job { desc: d, snap: &data, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, unordered: false, beside: Beside::default() });
+            let t = s.submit(&open, &Job { desc: d, snap: &data, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() });
             // `data` lacks the entry: gone, so another program again.
             t.unwrap();
             assert_eq!(s.slots[0].number, n + 1);
@@ -2502,7 +2682,7 @@ mod tests {
         let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append: false, timelines: false, fences: false });
         for (n, (x, changes, trust)) in [(1, says(vec![(PLACE, 1)]), true), (2, says(vec![(PLACE, 1)]), true), (2, says(vec![]), true), (3, says(vec![]), false), (4, says(vec![(PLACE, 1)]), false)].into_iter().enumerate() {
             let j = with(x);
-            let t = s.submit(&open, &Job { desc: d, snap: &j, fill: Some(0), before: None, after: &[], anew: false, changes, source: None, unordered: false, beside: Beside::default() }).unwrap();
+            let t = s.submit(&open, &Job { desc: d, snap: &j, fill: Some(0), before: None, after: &[], anew: false, changes, source: None, onto: None, unordered: false, beside: Beside::default() }).unwrap();
             s.wait(t).unwrap();
             s.release(t);
             assert_eq!((s.slots[0].trust, s.slots.len()), (trust, 1), "job {n}");
@@ -2523,7 +2703,7 @@ mod tests {
         let mut refused = |va: u64, words: usize, flags: u64| {
             let mut j = snap.clone();
             j.bufs.push(Buf { va, flags, words: vec![1; words] });
-            matches!(s.submit(&open, &Job { desc: d, snap: &j, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, unordered: false, beside: Beside::default() }), Err(ExecError::Overlap(_) | ExecError::Region(_)))
+            matches!(s.submit(&open, &Job { desc: d, snap: &j, fill: Some(0), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() }), Err(ExecError::Overlap(_) | ExecError::Region(_)))
         };
         // Under the slot's unused buffers, the target, the tail pointers' buffer; not whole pages; too large; not the CPU's.
         assert!(refused(UNUSED_VA + 0x5000, 0x400, 0x333) && refused(d.layout.image + 0x1000, 0x400, 0x333) && refused(d.layout.extra, 0x400, 0x333));

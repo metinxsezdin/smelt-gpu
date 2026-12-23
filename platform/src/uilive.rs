@@ -25,7 +25,7 @@
 //!   Vulkan, for as many passes as come. With `into` and `instead` each shape goes dry until it was equal there and changed something. A shape that loads needs `SMELT_UI_LOAD=1` for its comparison. With
 //!   `SMELT_SHARED_SOURCES=1` a turn after a pass brings copies of the textures that are not in shared memory.
 //! - `SMELT_UI_INTO` (5): with `into`, how many passes of the process are really left out of Vulkan's work; after them they go dry again.
-//! - `SMELT_UI_FENCES=1` (with `SMELT_UI_SESSION=1`, `SMELT_UI_SLIM=1` and two slots or more): where an equal pass samples the picture of another equal one, both are drawn once more
+//! - `SMELT_UI_FENCES=1` (with `SMELT_UI_SESSION=1`, `SMELT_UI_SLIM=1` and two slots or more): where an equal pass samples or loads the picture of another equal one, both are drawn once more
 //!   as a chain, the GPU waiting for the first (`uisession::chain`). `SMELT_UI_BURST` then also draws each pass in a row.
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, up to three `bad-N` and four `equal-N` with both pictures.
 //!
@@ -1362,19 +1362,21 @@ impl Worker {
         Ok(())
     }
 
-    /// Draws `new` behind each kept pass whose picture it samples, and before each that samples its own ([`uisession::chain`]), then keeps it. An error: the kernel
+    /// Draws `new` behind each kept pass whose picture it samples or loads, and before each that has its own ([`uisession::chain`]), then keeps it. An error: the kernel
     /// said no, or a fence came late.
     fn chain(&mut self, new: uisession::Drawn) -> Result<(), String> {
         for k in 0..self.equals.len() {
             let old = &self.equals[k];
             for (a, b) in [(old, &new), (&new, old)] {
-                if self.chains.len() >= CHAINS_MOST || b.samples(a).is_none() { continue }
-                let shape = |d: &uisession::Drawn| format!("{}x{} {} {} {}", d.ui.width, d.ui.height, d.ui.format, d.ui.pipes.len(), d.ui.draws.len());
-                if !self.chains.insert((shape(a), shape(b))) { continue }
-                match uisession::chain(CHAIN_TIMES, &self.base, &self.pipes, a, b, self.reload.as_ref(), crate::iosgpu::UNWRITTEN) {
-                    Ok(l) => say!("submit {}: {l}", new.submit),
-                    Err(e) if e.starts_with("refused") => say!("submit {}: no chain of {} and {}: {e}", new.submit, a.submit, b.submit),
-                    Err(e) => return Err(e),
+                for link in b.links(a) {
+                    if self.chains.len() >= CHAINS_MOST { continue }
+                    let shape = |d: &uisession::Drawn| format!("{}x{} {} {} {}", d.ui.width, d.ui.height, d.ui.format, d.ui.pipes.len(), d.ui.draws.len());
+                    if !self.chains.insert((shape(a), format!("{} {link:?}", shape(b)))) { continue }
+                    match uisession::chain(CHAIN_TIMES, &self.base, &self.pipes, a, b, link, self.reload.as_ref(), crate::iosgpu::UNWRITTEN) {
+                        Ok(l) => say!("submit {}: {l}", new.submit),
+                        Err(e) if e.starts_with("refused") => say!("submit {}: no chain of {} and {}: {e}", new.submit, a.submit, b.submit),
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         }
