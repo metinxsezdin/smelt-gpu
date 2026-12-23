@@ -15,6 +15,8 @@
 //! - No slot runs a program where it had another one, or none: such a job gets another slot, so each new compile makes one. New words of data at an old address are what every job after the first
 //!   brings; that the GPU sees them is known of the screen's session for an image entry, of the rest only by the first run.
 //! - Pages the GPU writes are found by reading back, and written whole before each kick.
+//! - A job of [`make`] is made in the memory of the one before (`uipool`) and says where it differs from its base; only there is it compared with what the slot
+//!   holds. The first jobs of a slot and every power of two are compared whole, and one word found so ends the belief for that slot.
 //! - Any error after the first call for a job ends the session and the executor, and nothing of either is freed.
 
 use std::cell::RefCell;
@@ -219,6 +221,8 @@ pub struct Job<'a> {
     pub after: &'a [u64],
     /// What the pass reads is written whole, as another pass's would be, though it may be there already ([`burst`]).
     pub anew: bool,
+    /// Where it differs from its base, if that is known (`uipool`): the rest need not be compared with what the slot holds.
+    pub changes: Option<crate::uipool::Changes>,
 }
 
 /// Memory of a slot that stays mapped, and what it holds.
@@ -254,6 +258,9 @@ struct Slot {
     jobs: u32,
     /// The ticket it was last given.
     used: u64,
+    /// What the job before said of itself; `trust`: such words were right so far.
+    last: Option<crate::uipool::Changes>,
+    trust: bool,
     state: State,
 }
 
@@ -269,6 +276,8 @@ pub struct Session {
     /// Why it runs nothing more.
     over: Option<String>,
     made: u32,
+    /// Of the last kicks ([`Session::kicks`]): how long nothing of ours had run before it, and how long the call took, in microseconds.
+    kicks: std::collections::VecDeque<(u64, u64)>,
 }
 
 // SAFETY: as `job::Session`: the raw pointers inside belong to the session alone, which is used under the executor's lock.
@@ -287,7 +296,7 @@ impl Session {
 
     pub fn with(limits: Limits, settings: Settings) -> Session {
         eprintln!("smelt-hybrid: ui session: on, {settings:?}");
-        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0 }
+        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default() }
     }
 
     /// It met an error after its first call for a job, or a hang. Nothing of it may be freed.
@@ -337,7 +346,7 @@ impl Session {
 
         let places = job::places(&d, j.snap);
         let i = loop {
-            let fits = |s: &Slot| s.contexts.0 == *frag && s.contexts.1 == *geom && s.image == (d.layout.image, d.layout.image_size) && s.ground.hidden == places && s.takes(j.snap);
+            let fits = |s: &Slot| s.contexts.0 == *frag && s.contexts.1 == *geom && s.image == (d.layout.image, d.layout.image_size) && s.ground.hidden == places && s.takes(j.snap, j.changes.as_ref());
             if let Some(i) = self.slots.iter().position(|s| matches!(s.state, State::Free) && fits(s)) {
                 break Some(i);
             }
@@ -374,7 +383,7 @@ impl Session {
                 self.slots.len() - 1
             }
         };
-        if let Err(e) = self.slots[i].prepare(j.snap, j.anew) {
+        if let Err(e) = self.slots[i].prepare(j.snap, j.anew, j.changes.as_ref()) {
             return self.end(e);
         }
         lap("write");
@@ -389,9 +398,15 @@ impl Session {
         lap("after");
         self.tickets += 1;
         let t = self.tickets;
+        let busy = self.slots.iter().any(|s| matches!(s.state, State::Flying(..)));
         let s = &mut self.slots[i];
         match s.ground.kick(&d, d3, s.jobs + 1) {
             Ok(f) => {
+                let idle = if busy { 0 } else { f.began_ns.saturating_sub(self.ended_ns) / 1000 };
+                say("idle-us", idle);
+                say("kick-call-us", f.kick_us);
+                if self.kicks.len() == 64 { self.kicks.pop_front(); }
+                self.kicks.push_back((idle, f.kick_us));
                 s.state = State::Flying(t, f, j.fill.is_some());
                 (s.jobs, s.used) = (s.jobs + 1, t);
             }
@@ -435,6 +450,11 @@ impl Session {
         Ok(v)
     }
 
+    /// The last kicks (at most 64), each told once: whether a long call comes after an idle GPU. Vulkan's work is not known here.
+    pub fn kicks(&mut self) -> Vec<(u64, u64)> {
+        self.kicks.drain(..).collect()
+    }
+
     /// Reads back all memory of every free slot.
     pub fn look(&mut self) {
         self.slots.iter_mut().filter(|s| matches!(s.state, State::Free)).for_each(|s| s.look(true));
@@ -464,7 +484,7 @@ impl Slot {
         let extra = (settings.tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
         let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, tails,
-            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, state: State::Free };
+            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, last: None, trust: true, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let r = s.hold(rest).and_then(|()| s.hold(&snap.bufs)).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
             if rest.iter().chain(&snap.bufs).any(is_ts) {
@@ -496,13 +516,31 @@ impl Slot {
 
     /// Whether the job runs no program from an address where this address space already had another, or zeros the GPU may have read with a program or
     /// an entry beside them: whether it then sees the new words at once was never measured. A clearing and a loading pass have different programs at one place (`fixed::U_BG`), so each has its slot.
-    fn takes(&self, snap: &Snapshot) -> bool {
+    fn takes(&self, snap: &Snapshot, now: Option<&crate::uipool::Changes>) -> bool {
         let new = |b: &Buf| 4 * b.words.len() - self.parts(b.va, 4 * b.words.len() as u64).map(|p| 4 * p.3).sum::<usize>();
         let held: usize = self.held.values().map(|h| 4 * h.words.len()).sum();
-        (held + snap.bufs.iter().map(new).sum::<usize>()) as u64 <= HELD_MOST && snap.bufs.iter().filter(|b| code(b.va)).all(|b| self.parts(b.va, 4 * b.words.len() as u64).all(|(a, at, va, n)| {
+        if (held + snap.bufs.iter().map(new).sum::<usize>()) as u64 > HELD_MOST {
+            return false;
+        }
+        // The same programs as the job before: only what either wrote itself can be another.
+        if let Some(l) = self.like(now) {
+            return l.wrote.iter().chain(&now.map(|n| &n.wrote[..]).unwrap_or_default()[..]).filter(|w| code(w.0)).all(|&(va, n)| {
+                let Some((i, k)) = snap.find(va, n as usize) else { return false };
+                self.parts(va, 4 * n as u64).all(|(a, at, p, n)| {
+                    let (old, new) = (&self.held[&a].words[at..at + n], &snap.bufs[i].words[k + ((p - va) / 4) as usize..][..n]);
+                    old.iter().zip(new).all(|(&o, &n)| o == n || o == 0 && self.settings.append)
+                })
+            });
+        }
+        snap.bufs.iter().filter(|b| code(b.va)).all(|b| self.parts(b.va, 4 * b.words.len() as u64).all(|(a, at, va, n)| {
             let (old, new) = (&self.held[&a].words[at..at + n], &b.words[((va - b.va) / 4) as usize..][..n]);
             old == new || old.iter().zip(new).all(|(&o, &n)| o == n || o == 0 && self.settings.append)
         }))
+    }
+
+    /// The job before, if this one differs from it only where they say.
+    fn like(&self, now: Option<&crate::uipool::Changes>) -> Option<&crate::uipool::Changes> {
+        self.last.as_ref().filter(|l| self.trust && now.is_some_and(|n| n.stamp == l.stamp && n.base == l.base))
     }
 
     /// The first program the job has where this slot has another, or none, for the log.
@@ -549,10 +587,34 @@ impl Slot {
     }
 
     /// The job's words into the slot's memory, every page the GPU writes, and no tail pointers.
-    fn prepare(&mut self, snap: &Snapshot, anew: bool) -> Result<(), ExecError> {
+    fn prepare(&mut self, snap: &Snapshot, anew: bool, now: Option<&crate::uipool::Changes>) -> Result<(), ExecError> {
         debug_assert!(matches!(self.state, State::Free));
         self.hold(&snap.bufs)?;
-        let (wrote, programs) = self.write(&snap.bufs, anew)?;
+        let (mut wrote, mut programs) = (0, 0);
+        if let Some(l) = self.like(now).map(|l| l.wrote.clone()) {
+            let now = now.map(|n| n.clone()).unwrap_or_default();
+            for &(va, n) in l.iter().chain(&now.wrote) {
+                let Some((i, k)) = snap.find(va, n as usize) else { continue };
+                let (w, p) = self.put(va, &snap.bufs[i].words[k..k + n as usize], false)?;
+                (wrote, programs) = (wrote + w, programs + p);
+            }
+            for b in snap.bufs.iter().filter(|b| !code(b.va) && !now.base.contains(&b.va)) {
+                let (w, p) = self.put(b.va, &b.words, anew && GROWING.contains(&b.va))?;
+                (wrote, programs) = (wrote + w, programs + p);
+            }
+            // The first ones, and every power of two, are looked at whole.
+            if self.jobs < 8 || (self.jobs + 1).is_power_of_two() {
+                let (w, p) = self.write(&snap.bufs, false)?;
+                if w > 0 {
+                    eprintln!("smelt-hybrid: ui session: slot {}: {w} words of job {} were not where it said: all are compared from now on", self.number, self.jobs + 1);
+                    self.trust = false;
+                }
+                (wrote, programs) = (wrote + w, programs + p);
+            }
+        } else {
+            (wrote, programs) = self.write(&snap.bufs, anew)?;
+        }
+        self.last = now.cloned();
         say("slot", self.number as u64);
         say("job", self.jobs as u64 + 1);
         say("wrote-bytes", 4 * wrote as u64);
@@ -574,32 +636,45 @@ impl Slot {
         Ok(())
     }
 
-    /// The words of `bufs`, all held, that differ from what is there: how many, and how many of them programs'.
+    /// The words of `bufs`, all held, that differ from what is there: how many, and how many of them programs'. `anew`: all of what the pass reads.
     fn write(&mut self, bufs: &[Buf], anew: bool) -> Result<(usize, usize), ExecError> {
         let (mut wrote, mut programs) = (0, 0);
         for b in bufs {
-            let parts: Vec<_> = self.parts(b.va, 4 * b.words.len() as u64).collect();
-            for (a, at, va, n) in parts {
-                let new = &b.words[((va - b.va) / 4) as usize..][..n];
-                let Some(h) = self.held.get_mut(&a) else { continue };
-                let all = anew && GROWING.contains(&b.va);
-                if !all && h.words[at..at + n] == *new {
-                    continue;
-                }
-                let Some(g) = h.buf else {
-                    h.words[at..at + n].copy_from_slice(new);
-                    let heap = self.ground.heap.as_ref().ok_or_else(|| ExecError::Kmd("ui session: no texture-state heap".into()))?;
-                    heap.write(a, &h.words).map_err(kmd)?;
-                    wrote += h.words.len();
-                    continue;
-                };
-                for (k, (old, new)) in h.words[at..at + n].chunks_mut(64).zip(new.chunks(64)).enumerate() {
-                    if all || old != new {
-                        g.write_words(at + 64 * k, new);
-                        old.copy_from_slice(new);
-                        wrote += new.len();
-                        programs += if code(b.va) { new.len() } else { 0 };
-                    }
+            let (w, p) = self.put(b.va, &b.words, anew && GROWING.contains(&b.va))?;
+            (wrote, programs) = (wrote + w, programs + p);
+        }
+        Ok((wrote, programs))
+    }
+
+    /// `words` at `va`, all held: those that differ, or `all`.
+    fn put(&mut self, va: u64, words: &[u32], all: bool) -> Result<(usize, usize), ExecError> {
+        let (mut wrote, mut programs) = (0, 0);
+        let (start, mut from) = (va, va);
+        let end = va + 4 * words.len() as u64;
+        while from < end {
+            let Some((&a, h)) = self.held.range_mut(..=from).next_back().filter(|(a, h)| from < **a + 4 * h.words.len() as u64) else {
+                return Err(ExecError::Kmd(format!("ui session: {from:#x} is not held")));
+            };
+            let to = end.min(a + 4 * h.words.len() as u64);
+            let (at, n) = (((from - a) / 4) as usize, ((to - from) / 4) as usize);
+            let new = &words[((from - start) / 4) as usize..][..n];
+            from = to;
+            if !all && h.words[at..at + n] == *new {
+                continue;
+            }
+            let Some(g) = h.buf else {
+                h.words[at..at + n].copy_from_slice(new);
+                let heap = self.ground.heap.as_ref().ok_or_else(|| ExecError::Kmd("ui session: no texture-state heap".into()))?;
+                heap.write(a, &h.words).map_err(kmd)?;
+                wrote += h.words.len();
+                continue;
+            };
+            for (k, (old, new)) in h.words[at..at + n].chunks_mut(64).zip(new.chunks(64)).enumerate() {
+                if all || old != new {
+                    g.write_words(at + 64 * k, new);
+                    old.copy_from_slice(new);
+                    wrote += new.len();
+                    programs += if code(a) { new.len() } else { 0 };
                 }
             }
         }
@@ -729,7 +804,7 @@ fn pages(len: usize) -> Result<HostRegion, ExecError> {
 // ---- Jobs without what never changes ----
 
 #[cfg(feature = "hybrid")]
-pub use maker::{burst, bursts, make, whole, Made};
+pub use maker::{burst, bursts, done, make, whole, Made};
 
 /// `uipass::build`, `ReplayKicker::finish` and `uipass::check` for the session. The first two copy 3.4 MB for each job that are the same in all of them: pm4's own
 /// memory, and the program areas, mostly empty. Here a job is built on the part of pm4 that a job's words lie in; the rest goes into a slot when that is
@@ -756,10 +831,27 @@ mod maker {
         d3: Vec<(usize, u32)>,
     }
 
+    impl Known {
+        fn finish(&self, job: &mut uipass::Job) -> Result<(), String> {
+            for &(va, w) in &self.memory {
+                let (b, at) = job.snap.find(va, 1).ok_or_else(|| format!("refused: ui-memory: {va:#x} is not in the job"))?;
+                job.snap.bufs[b].words[at] = w;
+                crate::uipool::wrote(va, 1);
+            }
+            let d3 = job.snap.parts.get_mut("3D").ok_or("refused: ui-base: no 3D command")?;
+            for &(i, w) in &self.d3 {
+                *d3.get_mut(i).ok_or("refused: ui-base: a short 3D command")? = w;
+            }
+            Ok(())
+        }
+    }
+
     pub struct Maker {
         slim: IosBase,
         pub rest: Arc<Vec<Buf>>,
         known: Vec<Known>,
+        /// The programs' of the job made last.
+        stamp: u64,
     }
 
     /// A finished and checked job; its memory is in `job.snap`.
@@ -779,7 +871,7 @@ mod maker {
             let mut slim = base.clone();
             let (ours, rest) = slim.snap.bufs.drain(..).partition(|b| OURS.iter().any(|r| r.contains(&b.va)));
             slim.snap.bufs = ours;
-            Maker { slim, rest: Arc::new(rest), known: Vec::new() }
+            Maker { slim, rest: Arc::new(rest), known: Vec::new(), stamp: 0 }
         }
 
         fn known(&mut self, base: &IosBase, kicker: &ReplayKicker, load: bool) -> Result<usize, String> {
@@ -803,19 +895,29 @@ mod maker {
             Ok(self.known.len() - 1)
         }
 
+        /// [`done`] for a job of this one.
+        pub fn done(&self, s: Snapshot) {
+            crate::uipool::give_as(s, Some((&self.slim.snap, self.stamp)));
+        }
+
         /// The job of `ui` for `kicker`'s target. `base`: the one this was made of.
         pub fn make(&mut self, base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) -> Result<Made, String> {
             let i = self.known(base, kicker, ui.load)?;
-            let mut job = uipass::build_beside(&self.slim, pipes, ui, reload, &Outside { tight: true, ..Outside::default() })?;
-            lap("build");
             let k = &self.known[i];
-            for &(va, w) in &k.memory {
-                let (b, at) = job.snap.find(va, 1).ok_or_else(|| format!("refused: ui-memory: {va:#x} is not in the job"))?;
-                job.snap.bufs[b].words[at] = w;
-            }
-            let d3 = job.snap.parts.get_mut("3D").ok_or("refused: ui-base: no 3D command")?;
-            for &(i, w) in &k.d3 {
-                *d3.get_mut(i).ok_or("refused: ui-base: a short 3D command")? = w;
+            let build = || -> Result<uipass::Job, String> {
+                let mut job = uipass::build_beside(&self.slim, pipes, ui, reload, &Outside { tight: true, ..Outside::default() })?;
+                k.finish(&mut job)?;
+                Ok(job)
+            };
+            self.stamp = pipes.programs.stamp;
+            let mut job = build()?;
+            lap("build");
+            if crate::uipool::due() {
+                let other = crate::uipool::copied(build)?;
+                if !crate::uipool::holds(&job.snap, &other.snap) {
+                    job = other;
+                }
+                lap("against-a-copy");
             }
             let mut desc = k.desc.clone();
             (desc.layout.vertex, desc.layout.readback) = (UNUSED_VA, UNUSED_VA + PAGE);
@@ -841,6 +943,11 @@ mod maker {
             });
             m.make(base, kicker, pipes, ui, reload)
         })
+    }
+
+    /// The memory of a job of [`make`] that is done with, for the next one.
+    pub fn done(s: Snapshot) {
+        MAKER.with_borrow(|m| match m { Some(m) => m.done(s), None => crate::uipool::give(s) });
     }
 
     /// `SMELT_UI_BURST=n` (at most 64): how often the first pass of each shape is drawn again if it came out equal ([`burst`]: 3 or, with several slots, 5 times `n` submits). These submits come on top of `SMELT_UI_MAX`. Only with `SMELT_UI_SLIM=1`.
@@ -876,7 +983,7 @@ mod maker {
                     let j = make(base, kicker, pipes, ui, reload)?;
                     let t = exec.ui_submit(&j.desc, &j.job.snap, check.then_some(fill), before.filter(|_| check), &[], !check).map_err(e)?;
                     flying.push_back(t);
-                    crate::uipool::give(j.job.snap);
+                    done(j.job.snap);
                     lap("free");
                 }
             }
@@ -897,12 +1004,14 @@ mod maker {
             let one = |r: &Round| format!("{} ({})", r.0, r.1.iter().map(|(k, us)| format!("{k}={us}")).collect::<Vec<_>>().join(" "));
             format!("{} a second, us each: {}", 1_000_000 / all, r.iter().map(one).collect::<Vec<_>>().join(", "))
         };
+        let _ = exec.ui_kicks();
         let first = round(1, false)?;
+        let calls: Vec<String> = exec.ui_kicks().iter().map(|(idle, us)| format!("{idle}/{us}")).collect();
         let many = if slots > 1 { vec![round(slots, false)?, round(slots, false)?] } else { vec![] };
         let one = [first, round(1, false)?];
         let many = if many.is_empty() { String::new() } else { format!("; {slots} at once {}", pace(&many)) };
-        Ok(format!("burst: {n} times, {slots} at once: {}; for the time: one at a time {}{many}; {} submits by bursts so far, not counted in SMELT_UI_MAX",
-            if wrong == 0 { "ALL EQUAL".to_string() } else { format!("{wrong} DIFFERENT") }, pace(&one), MORE.load(Relaxed)))
+        Ok(format!("burst: {n} times, {slots} at once: {}; for the time: one at a time {}{many}; idle before/time of the kick call, one at a time: {}; {} submits by bursts so far, not counted in SMELT_UI_MAX",
+            if wrong == 0 { "ALL EQUAL".to_string() } else { format!("{wrong} DIFFERENT") }, pace(&one), calls.join(" "), MORE.load(Relaxed)))
     }
 
     /// A job as the GPU has it, for a file: with what it was built without.
@@ -1298,6 +1407,9 @@ mod tests {
                     assert!(at(&world.kicks[0].memory, b.va, n).unwrap() == bytes[..n], "{name}: {:#x} at the kick", b.va);
                 }
                 world.kicks.clear();
+                drop(world);
+                // The next job is made in this one's memory; every one of them is held to a whole job here.
+                maker.done(m.job.snap);
             }
         }
         sizes.sort();
@@ -1366,7 +1478,7 @@ mod tests {
                     k.exec.ui_wait(t).unwrap();
                     k.exec.ui_release(t);
                     lap("wait");
-                    if kept { crate::uipool::give(m.job.snap) } else { drop(m) }
+                    if kept { maker.done(m.job.snap) } else { drop(m) }
                     lap("free");
                     let said: Vec<_> = LAPS.with_borrow(|l| l.as_ref().unwrap().said.iter().filter(|x| ["faults", "wrote-bytes"].contains(&x.0)).copied().collect());
                     if i > 1 { said.into_iter().chain(steps().unwrap().0).for_each(|(n, x)| times.entry(n).or_default().push(x)) }
@@ -1388,7 +1500,7 @@ mod tests {
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots, tails: slots == 3, look: slots == 3, append: false, timelines: slots == 3 });
             for i in 0..6 {
                 let (d, snap) = &jobs[i % 2];
-                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[], anew: false }).unwrap();
+                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
             }
@@ -1419,7 +1531,7 @@ mod tests {
         let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
         let (w, open) = world();
         let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 3, tails: true, look: true, append: false, timelines: false });
-        let go = |s: &mut Session, i: usize, fill: u8, after: &[u64]| s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(fill), before: None, after, anew: false });
+        let go = |s: &mut Session, i: usize, fill: u8, after: &[u64]| s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(fill), before: None, after, anew: false, changes: None });
         let (a, b, c) = (go(&mut s, 0, 1, &[]).unwrap(), go(&mut s, 0, 2, &[]).unwrap(), go(&mut s, 1, 3, &[]).unwrap());
         assert_eq!(w.lock().unwrap().log, [("kick", 0), ("kick", 1), ("kick", 2)]);
         // No slot is free: refused, nothing happened, and the session goes on.
@@ -1464,12 +1576,12 @@ mod tests {
                     if let Err(x) = s.wait(t) { e = Some(x); break }
                     s.release(t);
                 }
-                match s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(0), before: None, after: &[], anew: false }) { Ok(t) => flying.push(t), Err(x) => { e = Some(x); break } }
+                match s.submit(&open, &Job { desc: &jobs[i].0, snap: &jobs[i].1, fill: Some(0), before: None, after: &[], anew: false, changes: None }) { Ok(t) => flying.push(t), Err(x) => { e = Some(x); break } }
             }
             let calls = w.lock().unwrap().calls;
             if e.is_some() {
                 assert!(s.ended(), "{e:?}");
-                assert_eq!(s.submit(&open, &Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(0), before: None, after: &[], anew: false }), Err(ExecError::Hung));
+                assert_eq!(s.submit(&open, &Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: Some(0), before: None, after: &[], anew: false, changes: None }), Err(ExecError::Hung));
                 assert_eq!(s.wait(1), Err(ExecError::Hung));
                 assert_eq!(w.lock().unwrap().calls, calls, "a call after the end");
             }
@@ -1513,7 +1625,7 @@ mod tests {
             w.lock().unwrap().writes = vec![at & !0xfff];
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails, look: true, append: false, timelines: false });
             for _ in 0..3 {
-                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[], anew: false }).unwrap();
+                let t = s.submit(&open, &Job { desc: d, snap, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
             }
@@ -1545,7 +1657,7 @@ mod tests {
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append, timelines: append });
             for (n, j) in [snap, &usc, &entry, &entry, &entry].into_iter().enumerate() {
                 if n == 4 { w.lock().unwrap().writes = vec![0x80_0036_3000] }
-                let t = s.submit(&open, &Job { desc: d, snap: j, fill: Some(0), before: None, after: &[], anew: false }).unwrap();
+                let t = s.submit(&open, &Job { desc: d, snap: j, fill: Some(0), before: None, after: &[], anew: false, changes: None }).unwrap();
                 s.wait(t).unwrap();
                 s.release(t);
                 // The third lacks the second's program.
@@ -1553,11 +1665,35 @@ mod tests {
             }
             assert!(s.slots[0].dirty.len() == 3 && s.slots[0].dirty.contains(&0x80_0036_3000));
             let n = s.slots[0].number;
-            let t = s.submit(&open, &Job { desc: d, snap: &data, fill: Some(0), before: None, after: &[], anew: false });
+            let t = s.submit(&open, &Job { desc: d, snap: &data, fill: Some(0), before: None, after: &[], anew: false, changes: None });
             // `data` lacks the entry: gone, so another program again.
             t.unwrap();
             assert_eq!(s.slots[0].number, n + 1);
         }
+    }
+
+    /// A job says where it differs from its base, and only there is it compared. One that leaves a word out is found by the look at the whole, still reaches the GPU
+    /// right, and from then on nothing is believed.
+    #[test]
+    fn a_job_that_says_too_little_is_found() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        let (d, snap) = &jobs[0];
+        const PLACE: u64 = 0x80_0002_0f00;
+        let with = |x: u32| { let mut s = snap.clone(); let (i, k) = s.find(PLACE, 1).unwrap(); s.bufs[i].words[k] = x; s };
+        let says = |wrote: Vec<(u64, u32)>| Some(crate::uipool::Changes { wrote, stamp: 3, base: snap.bufs.iter().map(|b| b.va).filter(|va| !GROWING.contains(va)).collect() });
+        let (w, open) = world();
+        let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append: false, timelines: false });
+        for (n, (x, changes, trust)) in [(1, says(vec![(PLACE, 1)]), true), (2, says(vec![(PLACE, 1)]), true), (2, says(vec![]), true), (3, says(vec![]), false), (4, says(vec![(PLACE, 1)]), false)].into_iter().enumerate() {
+            let j = with(x);
+            let t = s.submit(&open, &Job { desc: d, snap: &j, fill: Some(0), before: None, after: &[], anew: false, changes }).unwrap();
+            s.wait(t).unwrap();
+            s.release(t);
+            assert_eq!((s.slots[0].trust, s.slots.len()), (trust, 1), "job {n}");
+            let k = w.lock().unwrap();
+            assert_eq!(at(&k.kicks[n].memory, PLACE, 4).unwrap(), x.to_le_bytes(), "job {n}");
+        }
+        assert_eq!(w.lock().unwrap().connections, 1);
+        w.lock().unwrap().clear();
     }
 
     /// What `submit` refuses before any call, and the windows it takes from `uipass`.
@@ -1570,7 +1706,7 @@ mod tests {
         let mut refused = |va: u64, words: usize, flags: u64| {
             let mut j = snap.clone();
             j.bufs.push(Buf { va, flags, words: vec![1; words] });
-            matches!(s.submit(&open, &Job { desc: d, snap: &j, fill: Some(0), before: None, after: &[], anew: false }), Err(ExecError::Overlap(_) | ExecError::Region(_)))
+            matches!(s.submit(&open, &Job { desc: d, snap: &j, fill: Some(0), before: None, after: &[], anew: false, changes: None }), Err(ExecError::Overlap(_) | ExecError::Region(_)))
         };
         // Under the slot's unused buffers, the target, the tail pointers' buffer; not whole pages; too large; not the CPU's.
         assert!(refused(UNUSED_VA + 0x5000, 0x400, 0x333) && refused(d.layout.image + 0x1000, 0x400, 0x333) && refused(d.layout.extra, 0x400, 0x333));

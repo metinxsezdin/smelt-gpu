@@ -1581,7 +1581,7 @@ impl PvrExecutor {
         if let Some(t) = st.shown.take() {
             ui.release(t);
         }
-        let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after, anew });
+        let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap) });
         Self::ui_ended(st);
         r
     }
@@ -1604,6 +1604,11 @@ impl PvrExecutor {
         let r = ui.wait(t);
         Self::ui_ended(&mut st);
         r
+    }
+
+    /// See [`Session::kicks`](crate::uisession::Session::kicks).
+    pub fn ui_kicks(&self) -> Vec<(u64, u64)> {
+        self.state.lock().ui.as_mut().map(|u| u.kicks()).unwrap_or_default()
     }
 
     /// Reads back all memory of the UI passes' free slots, for pages the GPU wrote: after jobs that were timed ([`uisession::Job::fill`] None), which do without.

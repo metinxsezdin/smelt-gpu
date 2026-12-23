@@ -2,8 +2,17 @@
 //! once: on the phone each job then touched 570 to 900 pages for the first time (sess5), about as long as all the rest of its making.
 //!
 //! What is not given back ([`give`]) is freed as any other memory, so nothing depends on it.
+//!
+//! # The last job's memory as the next one's
+//! Most of a job is the same in the next: pm4's pages, and every program placed so far. So for the session ([`start`]) the pieces outside the pass's own data keep
+//! their words, and only what the last job wrote ([`wrote`]) is put back to what it was: pm4's word, or zero. Programs stay until another is placed
+//! (`Programs::stamp`). A job made so must be the one made of copies, word for word; that is looked at in the first jobs and at every power of two
+//! ([`holds`]), and if it ever is not, the thread goes back to copies for good.
+//!
+//! The same list tells the session where a job can differ from the one before ([`changes`]).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use smelt_cmd::snap::{Buf, Snapshot};
 
@@ -49,15 +58,167 @@ pub fn copy(s: &Snapshot) -> Snapshot {
     Snapshot { parts: s.parts.clone(), bufs }
 }
 
-/// The memory of a job that is done with.
+/// Where the pass's own data lies (`uipass::DATA_VA`): new in every job.
+const DATA: std::ops::Range<u64> = 0x80_1100_0000..0x80_4000_0000;
+
+#[derive(Default)]
+struct Work {
+    /// pm4's buffers and pages of ours, by address, as the last job left them; pages it did not use are zero.
+    kept: BTreeMap<u64, Vec<u32>>,
+    /// What the job being made, or made last, wrote: address, words.
+    log: Vec<(u64, u32)>,
+    /// That job: where its first buffer's words are.
+    job: usize,
+    /// The base and the programs `kept` has.
+    of: Option<(usize, u64)>,
+    /// The programs and the base's buffers of the job made last.
+    stamp: u64,
+    base: Vec<u64>,
+    /// [`copied`]: a job on the side, made of copies.
+    aside: bool,
+    /// The programs are in the job as they stand.
+    placed: bool,
+    jobs: u64,
+    /// A job was not what it should be: copies from now on.
+    off: bool,
+}
+
+thread_local!(static WORK: RefCell<Work> = RefCell::default());
+
+fn first(s: &Snapshot) -> usize {
+    s.bufs.first().map_or(0, |b| b.words.as_ptr() as usize)
+}
+
+/// `base` for a job: [`copy`], or the last job's own memory put back. `stamp`: the programs'.
+pub fn start(base: &Snapshot, stamp: u64) -> Snapshot {
+    if WORK.with_borrow(|w| w.aside) {
+        return copy(base);
+    }
+    let kept = WORK.with_borrow_mut(|w| {
+        let log = std::mem::take(&mut w.log);
+        w.jobs += 1;
+        w.placed = false;
+        if w.off || w.of.take() != Some((first(base), stamp)) {
+            w.kept.clear();
+            return None;
+        }
+        for (va, n) in log {
+            let (a, words) = w.kept.range_mut(..=va).next_back()?;
+            let at = ((va - a) / 4) as usize;
+            let to = words.get_mut(at..at + n as usize)?;
+            match base.find(va, n as usize) {
+                Some((i, k)) => to.copy_from_slice(&base.bufs[i].words[k..k + n as usize]),
+                None => to.fill(0),
+            }
+        }
+        let bufs = base.bufs.iter().map(|b| Some(Buf { va: b.va, flags: b.flags, words: w.kept.remove(&b.va)? })).collect::<Option<Vec<_>>>()?;
+        w.placed = true;
+        Some(Snapshot { parts: base.parts.clone(), bufs })
+    });
+    let s = kept.unwrap_or_else(|| {
+        WORK.with_borrow_mut(|w| w.kept.clear());
+        copy(base)
+    });
+    WORK.with_borrow_mut(|w| {
+        (w.job, w.stamp) = (first(&s), stamp);
+        w.base.clear();
+        w.base.extend(base.bufs.iter().map(|b| b.va));
+    });
+    s
+}
+
+/// `f`, whose jobs are made of copies and leave no trace here.
+pub fn copied<T>(f: impl FnOnce() -> T) -> T {
+    WORK.with_borrow_mut(|w| w.aside = true);
+    let r = f();
+    WORK.with_borrow_mut(|w| w.aside = false);
+    r
+}
+
+/// `n` words of a page of ours at `va`: zero, but for the programs if they are [`placed`].
+pub fn page(va: u64, n: usize) -> Vec<u32> {
+    match WORK.with_borrow_mut(|w| if w.aside || w.job == 0 { None } else { w.kept.remove(&va) }) {
+        Some(mut v) => {
+            v.resize(n, 0);
+            v
+        }
+        None => zeros(n),
+    }
+}
+
+/// Whether the job has the programs already.
+pub fn placed() -> bool {
+    WORK.with_borrow(|w| w.placed && !w.aside)
+}
+
+/// Runs `f`, which places the programs: what it writes stays for the next job, so it is not [`wrote`].
+pub fn placing<T>(f: impl FnOnce() -> T) -> T {
+    let n = WORK.with_borrow(|w| w.log.len());
+    let r = f();
+    WORK.with_borrow_mut(|w| w.log.truncate(n));
+    r
+}
+
+/// `n` words at `va` were written into the job being made.
+pub fn wrote(va: u64, n: usize) {
+    WORK.with_borrow_mut(|w| if w.job != 0 && !w.aside { w.log.push((va, n as u32)) });
+}
+
+/// Where a job differs from its base: two jobs of the same `stamp` (programs) are the same in the buffers `base` and in the program areas, but for the `wrote` of both.
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    pub wrote: Vec<(u64, u32)>,
+    pub stamp: u64,
+    pub base: Vec<u64>,
+}
+
+/// Those of `s`. None: it is not the job made last by [`start`] on this thread.
+pub fn changes(s: &Snapshot) -> Option<Changes> {
+    WORK.with_borrow(|w| (w.job == first(s) && w.job != 0 && !w.off).then(|| Changes { wrote: w.log.clone(), stamp: w.stamp, base: w.base.clone() }))
+}
+
+/// Whether the job made last should be held against one made of copies.
+pub fn due() -> bool {
+    WORK.with_borrow(|w| !w.off && w.placed && (w.jobs <= 8 || w.jobs.is_power_of_two()))
+}
+
+/// Holds job `s` against `other`, made of copies: false, and copies for good, if a word differs.
+pub fn holds(s: &Snapshot, other: &Snapshot) -> bool {
+    let same = s.bufs.len() == other.bufs.len() && s.parts == other.parts && s.bufs.iter().zip(&other.bufs).all(|(a, b)| a == b);
+    if !same {
+        let at = s.bufs.iter().zip(&other.bufs).find(|(a, b)| a != b).map(|(a, b)| a.va + 4 * a.words.iter().zip(&b.words).position(|(x, y)| x != y).unwrap_or(0) as u64);
+        eprintln!("smelt-hybrid: ui jobs: the last job's memory was not put back whole ({:#x}): each job is copied from now on", at.unwrap_or(0));
+        WORK.with_borrow_mut(|w| *w = Work { off: true, ..Work::default() });
+    }
+    same
+}
+
+/// The memory of a job that is done with. `base` and `stamp`: of the job made last by [`start`], whose words stay for the next.
 pub fn give(s: Snapshot) {
-    POOL.with_borrow_mut(|p| for b in s.bufs {
+    give_as(s, None);
+}
+
+pub fn give_as(s: Snapshot, of: Option<(&Snapshot, u64)>) {
+    let mut rest = s.bufs;
+    let last = first_of(&rest);
+    WORK.with_borrow_mut(|w| if let Some((base, stamp)) = of.filter(|_| w.job == last && last != 0 && !w.off) {
+        let (data, own): (Vec<_>, Vec<_>) = rest.drain(..).partition(|b| DATA.contains(&b.va));
+        w.kept.extend(own.into_iter().map(|b| (b.va, b.words)));
+        w.of = Some((first(base), stamp));
+        w.job = 0;
+        rest = data;
+    });
+    POOL.with_borrow_mut(|p| for b in rest {
         let n = b.words.capacity();
         if n > 0 && n <= PIECE_MOST + 0x400 && p.free.len() < PIECES && p.words + n <= WORDS {
             p.words += n;
             p.free.push(b.words);
         }
     });
+}
+
+fn first_of(b: &[Buf]) -> usize {
+    b.first().map_or(0, |b| b.words.as_ptr() as usize)
 }
 
 #[cfg(test)]
@@ -81,5 +242,61 @@ mod tests {
         // It does not grow without end.
         for _ in 0..2 * PIECES { give(Snapshot { parts: Default::default(), bufs: vec![Buf { va: 0, flags: 0, words: vec![0; PIECE_MOST] }] }) }
         POOL.with_borrow(|p| assert!(p.words <= WORDS && p.free.len() <= PIECES && p.words == p.free.iter().map(Vec::capacity).sum::<usize>()));
+    }
+
+    fn snap(bufs: &[(u64, u32, usize)]) -> Snapshot {
+        Snapshot { parts: Default::default(), bufs: bufs.iter().map(|&(va, x, n)| Buf { va, flags: 7, words: vec![x; n] }).collect() }
+    }
+
+    /// Jobs in one another's memory: what one wrote is not in the next, programs stay until their stamp changes, and a job that failed or never came back costs a copy, not a wrong word.
+    #[test]
+    fn a_job_leaves_nothing_in_the_next() {
+        const OURS: u64 = 0x80_1000_0000;
+        let base = snap(&[(0x1000, 1, 0x400), (0x8000, 2, 0x800)]);
+        // A job: programs at 0x8100 unless they are there, a word of the base, a page of ours of `n` words with one written.
+        let job = |stamp: u64, at: u64, n: usize| {
+            let mut s = start(&base, stamp);
+            let had = placed();
+            if !had { placing(|| { s.bufs[1].words[0x40] = 77; wrote(0x8100, 1) }) }
+            s.bufs[0].words[(at / 4) as usize] = 9;
+            wrote(0x1000 + at, 1);
+            let mut p = page(OURS, n);
+            p[n - 1] = 5;
+            wrote(OURS + 4 * (n as u64 - 1), 1);
+            s.bufs.push(Buf { va: OURS, flags: 7, words: p });
+            (s, had)
+        };
+        let whole = |s: &Snapshot, at: u64, n: usize| {
+            let mut w = Snapshot { parts: Default::default(), bufs: base.bufs.clone() };
+            (w.bufs[1].words[0x40], w.bufs[0].words[(at / 4) as usize]) = (77, 9);
+            w.bufs.push(Buf { va: OURS, flags: 7, words: (0..n).map(|i| if i == n - 1 { 5 } else { 0 }).collect() });
+            assert!(holds(s, &w), "at {at:#x}, {n} words");
+        };
+        // (stamp, where it writes, size of its page, given back) -> made in the last one's memory.
+        for (i, (stamp, at, n, back, kept)) in [(1, 0, 0x400, true, false), (1, 8, 0x800, true, true), (1, 16, 0x400, true, true), (1, 0, 0x800, false, true), (1, 4, 0x400, true, false),
+            (2, 4, 0x400, true, false), (2, 12, 0x400, true, true)].into_iter().enumerate() {
+            let (s, had) = job(stamp, at, n);
+            assert_eq!(had, kept, "job {i}");
+            whole(&s, at, n);
+            let c = changes(&s).unwrap();
+            assert_eq!((c.wrote, c.stamp, c.base), (vec![(0x1000 + at, 1), (OURS + 4 * (n as u64 - 1), 1)], stamp, vec![0x1000, 0x8000]));
+            // One on the side takes nothing and leaves nothing.
+            assert!(copied(|| { let s = start(&base, stamp); wrote(0x1000, 1); !placed() && page(OURS, 4) == [0; 4] && s.bufs == base.bufs }));
+            assert_eq!(changes(&s).unwrap().wrote.len(), 2);
+            if back { give_as(s, Some((&base, stamp))) }
+        }
+        assert!(changes(&base).is_none());
+        // A word nobody spoke of stays: found, and from then on every job is a copy.
+        let (mut s, _) = job(2, 4, 0x400);
+        s.bufs[0].words[0x30] = 1234;
+        give_as(s, Some((&base, 2)));
+        let (s, had) = job(2, 4, 0x400);
+        assert!(had && s.bufs[0].words[0x30] == 1234 && !holds(&s, &base));
+        give_as(s, Some((&base, 2)));
+        for _ in 0..3 {
+            let (s, had) = job(2, 4, 0x400);
+            assert!(!had && s.bufs[0].words[0x30] == 1 && changes(&s).is_none());
+            give_as(s, Some((&base, 2)));
+        }
     }
 }
