@@ -584,6 +584,10 @@ impl Ui {
             s.refuse(No("ui-limit".into(), format!("{n} triangles in one pass (at most {most})")));
             return false;
         }
+        if let Some((class, why)) = uipass::over(&p.draws, (uipass::CORNERS_DRAWN, uipass::TILES_DRAWN)) {
+            s.refuse(No(class.into(), why));
+            return false;
+        }
         let levels = p.levels.iter().any(|&l| l > 1);
         if (levels || p.level > 0) && s.one_level {
             s.refuse(No("ui-mipmaps".into(), ONE_LEVEL.into()));
@@ -1162,7 +1166,7 @@ impl Worker {
         };
         let asks = uipass::Load::of(&pass.pipes, &pass.draws).unwrap_or_default();
         say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners (at most {} of {} bytes, {} of {} tiles), {} addresses checked, {} of {} pipelines kept from an earlier run", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
-            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), asks.corners, uipass::CORNERS_MOST, asks.tiles, uipass::TILES_MOST, checked.addresses,
+            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), asks.corners, uipass::CORNERS_MOST, asks.tiles, uipass::TILES_DRAWN, checked.addresses,
             p.pipelines.iter().filter(|p| crate::uicache::has(p) == Some(true)).count(), p.pipelines.len());
         let kicked = kicker.kick_finished(&desc, &finished, laid.as_deref().or(before.as_deref()).map(|b| (b, row)));
         let kicked = match kicked {

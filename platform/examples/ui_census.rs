@@ -656,6 +656,16 @@ fn main() {
     {
         // The large passes: what they ask of the parameter memory at 16 output words a corner (no compile is at hand), and which nothing else stops.
         println!("== over 1000 triangles: step, passes, refused by nothing else, too much for uipass's bounds; most bytes of corners, most tiles");
+        let mut size: BTreeMap<&str, (u64, u64, u64)> = BTreeMap::new();
+        for (p, row) in used.iter().zip(&rows) {
+            let Ok(plan) = plan(&p.rec, sampled) else { continue };
+            if !row.all.is_empty() { continue }
+            let (c, t) = (uipass::over(&plan.draws, (uipass::CORNERS_DRAWN, u64::MAX)).is_some(), uipass::over(&plan.draws, (u64::MAX, uipass::TILES_DRAWN)).is_some());
+            let e = size.entry(match (c, t) { (true, true) => "both", (true, false) => "corners alone", (false, true) => "tiles alone", _ => "neither" }).or_default();
+            *e = (e.0 + 1, e.1 + row.draws, e.2.max(plan.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum()));
+        }
+        println!("== taken so far, but larger than any that drew: passes, draws, most corners");
+        for (k, e) in &size { println!("SIZE {k}: {e:?}") }
         let mut steps: BTreeMap<(u64, u64), [u64; 5]> = BTreeMap::new();
         for (p, row) in used.iter().zip(&rows) {
             let Ok(plan) = plan(&p.rec, sampled) else { continue };
@@ -666,7 +676,7 @@ fn main() {
             let corners = n * 3 * 64;
             e[0] += 1;
             e[1] += row.all.iter().all(|x| x == "ui-limit: triangles") as u64;
-            e[2] += (corners > uipass::CORNERS_MOST || tiles > uipass::TILES_MOST) as u64;
+            e[2] += (corners > uipass::CORNERS_MOST || tiles > uipass::TILES_DRAWN) as u64;
             e[3] = e[3].max(corners);
             e[4] = e[4].max(tiles);
         }

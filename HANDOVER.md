@@ -476,6 +476,11 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   after the pass's commit, not at endEncoding (`ui2`). Of 17,035 recorded passes the code accepts 26 %; the largest reasons for the rest are in UI-PASSES-PLAN.md (mip levels 7,902 passes; passes the
   hook does not hand over; over 1000 triangles).
 
+### A pass can be dropped without an error (all3, 2026-12-23): open
+The GPU's fence comes, but no pixel was touched: 133 draws, 1,282 corners, 142,434 tiles under the draws' scissors. Its first 129 draws (1,162 corners, 137,609 tiles) do pixel work, one more small draw and they do not. Either number may be
+the limit; `$PVRSP/hybrid/dropped/jobs-limit` has the jobs that tell. Until then no UI pass goes out that is larger than any that came out equal: `ui-corners` (1,078) and `ui-tiles` (109,060), `uipass::over`, no switch.
+**Not covered:** the screen path (`pvrexec.rs`, `pass_limit_n`), not in use now, has the same free lists and only a limit of 1000 triangles. A fence is no proof that a pass was drawn.
+
 ### Who works on what (2026-12-22 21:05)
 
 - **`ui9`, 24 of 24 EQUAL: iOS's whole home screen in one pass (81 draws, 250 triangles, 90,371 colours, glass effects, mipmapped textures).** Grabs work for good now, 43 of 43: a grab reads only the scratch
