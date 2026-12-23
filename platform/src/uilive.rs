@@ -2771,7 +2771,7 @@ pub(crate) mod tests {
     fn passes_that_load_do_not_starve_each_other() {
         use crate::uishared::tests::case;
         let mut passes = Vec::new();
-        for (w, h, row) in [(100, 36, 128), (64, 48, 64), (780, 100, 800)] {
+        for (w, h, row) in [(100, 36, 128), (300, 300, 320), (780, 1740, 800)] {
             let Some(mut c) = case(w, h, row) else { return println!("SKIP: no pm4 or grabs") };
             c.load();
             passes.push(c.rec);
