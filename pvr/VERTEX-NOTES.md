@@ -608,3 +608,18 @@ Ours fuse multiply and add, iOS's through Vulkan do not. Exact arithmetic over m
 | a coordinate between the corners | 15 % | 0.1 % |
 So: icons that shake or turn, 3D transitions, and parts of an atlas whose side is no power of two. A difference there is single pixels at an edge, or one step of colour; missing or moved
 draws are something else. The twins that do not fuse (`precise`) are `v9_pp_*` in package learn9 (`gen9v.py`); with them the compiler could give iOS's own rounding.
+
+## 2026-12-23: vertex programs are readable; how results, outputs and registers wait for each other (`pvr/tools/learn/vdec.py`)
+Every bit of a vertex float group has a field now (banks from the fragment agent's fdec.py). 22 of 22 readable programs of learn3 and learn4 give what their GLSL gives, none misread; 12 are not read, by name
+(vertex number, program per draw, reciprocal and roots, one table constant). Fit data: learn9 is the blind test.
+Scheduling, over the distinct programs of cap3 to cap22, c23vs, valu4 and learn1 to learn4 (scripts local, `$PVRSP/hybrid/vert/work/sync2.py`, `slot2.py`, `temps.py`):
+| field | reading | evidence |
+|---|---|---|
+| output group bits 10-11 | the slot (1, 2, 3 in turn) its read of the register is noted in; 0: none (R7 ran so) | all output groups |
+| group bits 65, 68, 69; output bits 21, 20, 23 | wait until slot 1, 2, 3 is done | a register an output still reads is written again only after such a wait: 1,170 float groups, no exception (3 in programs with integer groups); the last output waits for itself, 225 of 225 |
+| group bit 23, bit 41 | an output will read the result; which of two marks it sets | bit 23 with a result to an output, clear with one that only groups read (28) or one handed on (637) |
+| output bits 16, 17 | wait for mark 0, 1 | = bit 41 of the group that made the value, 526 of 526 |
+| (none) | a group that reads another group's result needs no wait, also right behind it | 33 of 33 |
+| start's high word | twice the number of temporaries (bank T) | 286 of 286; supersedes "no rule" for `doutu_hi` |
+| stream w23, bits 22 up | registers of bank V, in twos, at least all that are used | no exception; 9 programs have one more than they use |
+This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled coordinate, and bit 20 of the second half output.
