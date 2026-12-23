@@ -550,7 +550,8 @@ Recording run1 (`compiler/tools/census.py RUN --vertex`, 135,490 binds) and the 
 | `path_blit`, `path_cubic`, `path_rect` | 18.5 % | 0 | no: arithmetic on temporaries |
 | `downsample_blur_vert_lph`, `std_vert1_lph` | 7.3 % | 57 | yes, the same forms |
 | `displayPresentVertex` | 1.4 % | 82 | no library in the recording; attribute-less |
-| `variable_blur`, `sdf_filter`, `std_vert0` | 3.5 % | 29 | compiles but no whole capture / no / no |
+| `variable_blur_vert_lph` | 1.4 % | 13 | yes, the form with two coordinates |
+| `sdf_filter_vert_lph`, `std_vert0_lph` | 2.1 % | 16 | no |
 
 ### The forms (`vertex.rs` `captured_start`, test `ios_shapes_are_whole_captures`)
 Position = matrix * R0-R3, stored first, then 0 to 2 scaled coordinates, then at most one half4. Six forms, each equal **word for word** to the vendor's compile of an
@@ -564,10 +565,13 @@ high word (2 in all six; `s_order`, the same work in another order, has 0, so it
 ### Against iOS's live programs: another program, on purpose
 The live compile of the coordinate form has 94 words, ours 45 (colour alone: 92 and 54). Each difference has a cause: metal2vulkan's buffers are addresses, so the vendor's
 per-draw program computes them and the vertex program loads the constants itself; multiplies and adds are separate groups, ours are fused; it writes a point size.
-- **Fused or not:** over the 1,417 distinct vertices of the dumped draws of this function both ways give the same bits, for position (all matrices are axis-aligned, w = 1) and for
-  the 1,347 coordinates. A rotated matrix may differ in the last bit.
+- **Fused or not:** over the 2,970 distinct vertices of every dumped draw `uivert` takes, both ways give the same bits. The ground is narrow: all matrices are axis-aligned with w = 1 and all
+  32 scale/offset sets have offset 0, where the two always agree. A rotated matrix or a coordinate with an offset may differ in the last bit.
 - **Point size:** the last output, so nothing else moves. Without it: count one lower, item 17 without bit 18 (v27 and o17 against v00 and o04), the header of that count.
-- **Kept from the vendor:** vertex PDS code, fetch, varyings' words, item 21 (iOS 000006a0, every captri capture 000106a0: bit 16 unexplained, untouched).
+- **Kept from the vendor:** vertex PDS code, fetch, varyings' words, item 21.
+- **The one state combination no dump holds:** no point size with item 21 = 000006a0. Item 21 is PPP_CTRL (GFXOWN-NOTES 3.1), its bit 16 unexplained: clear in every live iOS draw, all with a
+  point size (356 dumps); set in the captures, with a point size (34) and without (2,710). So the bit does not follow the point size, but clear and without one was never seen. If a
+  draw goes missing on the phone, look here first.
 - **Shared program:** one DMA and no USC program (`f4001000`, size word 00010002: every capture with one block) from the end of the draw's push block. In the
   captures the registers are filled by two or three DMAs; one DMA over the same registers uses decoded fields only, but that pairing with S8 is ours.
 - **Which varyings** a pipeline has is read off the vendor's compile: one set alone may fetch the same words to the same registers, count the same outputs and components.
@@ -576,11 +580,13 @@ per-draw program computes them and the vertex program loads the constants itself
   second (R6, R7) in 6-7, the colour behind them, the point size last: ours are the same.
 
 ### Result, offline (tests in `uivert.rs`)
-101 jobs from the dumps (each pass with the vendor's fragment programs, and with ours at level 4): built with the vendor's vertex programs and with ours, they differ in our words alone, and
-`uipass::check` passes them. Ours: 487 of 504 draws (467 of 469 of `fixed_vert_lph_spc`). The vendor's stay for `sdf_filter` (a moved coordinate beside the matrix), `std_vert0` and `path_blit`
+111 jobs from the dumps (each pass with the vendor's fragment programs, and with ours at level 4): built with the vendor's vertex programs and with ours, they differ in our words alone, and
+`uipass::check` passes them. Ours: 545 of 562 draws (520 of 522 of `fixed_vert_lph_spc`), the dumps of
+2026-12-23 04:30. These are the passes with that function; 21 jobs could not be made again by the test. Over all 604 draws of the table above it is 504 = 83 % (82 of the others are
+`displayPresentVertex`). In the recording 76.6 % of the binds have a vertex function that compiles: an upper bound, as not every set of varyings is a whole capture. The vendor's stay for `sdf_filter` (a moved coordinate beside the matrix), `std_vert0` and `path_blit`
 (not compiled), and 2 draws where the driver keeps only the colour's alpha (3 components: no set of whole varyings fits). Every bit of our programs, code, start, header, output count and
 constants, and of the draw's stream, state and PDS blocks, flipped: refused, for each form. With `SMELT_UI_OWN=4` 8 more draws have no room (`vert-room`): 44 of 64 words are used, our 20 start at 40.
-The constants end 4 words before the push block's end: at the very end `multi::read` takes them for a literal block and the job does not read back.
+Without that gap they would fit. The constants end 4 words before the push block's end: at the very end `multi::read` takes them for a literal block and the job does not read back.
 
 ### Where colour and coordinate lie together (open label, no fault found)
 In `w_p_a_c` and in the live programs with 11 outputs the coordinate is in slots 4-5 and the colour in 6-9 (live: the colour's alpha goes to slot 9, decoded from the output group
