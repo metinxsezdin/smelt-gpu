@@ -890,9 +890,7 @@ pub(crate) mod tests {
     pub(crate) fn kicker(dir: &std::path::Path, base: &IosBase, sizes: &[(i32, u64)], hangs: bool) -> (ReplayKicker, Seen) {
         let (seen, sizes): (Seen, HashMap<_, _>) = (Seen::default(), sizes.iter().copied().collect());
         let s = seen.clone();
-        let p = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(ROOM as usize, 0x4000).unwrap()) };
-        // SAFETY: leaked, so mapped for good, and used by nothing else.
-        let region = unsafe { HostRegion::new(p, ROOM as usize, None) };
+        let region = crate::uipass::tests::zeroed(ROOM as usize);
         let mut exec = PvrExecutor::new(Box::new(move || {
             s.lock().unwrap().opened += 1;
             let r = Recorder::new(false);

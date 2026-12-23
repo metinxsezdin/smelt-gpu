@@ -1277,12 +1277,20 @@ pub(crate) mod tests {
         Some((d, b))
     }
 
-    /// A target region, leaked.
+    /// A target region, as large as the largest of a pass.
     pub(crate) fn region() -> crate::pvrexec::HostRegion {
-        let len = ROOM;
-        let p = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(len, 0x4000).unwrap()) };
-        // SAFETY: leaked, so mapped for good, and used by nothing else.
-        unsafe { crate::pvrexec::HostRegion::new(p, len, None) }
+        zeroed(ROOM)
+    }
+
+    /// `len` zeros for an executor to draw into, given back as it goes; kept for good after a hang, as the phone's. Every test's kicker has one, some a hundred: left
+    /// behind, they were half of the 13 GB the whole suite had grown to.
+    pub(crate) fn zeroed(len: usize) -> crate::pvrexec::HostRegion {
+        let layout = std::alloc::Layout::from_size_align(len, 0x4000).unwrap();
+        // SAFETY: a layout of nonzero size.
+        let p = unsafe { std::alloc::alloc_zeroed(layout) };
+        let at = p as usize;
+        // SAFETY: allocated right here with this layout, used by nothing else, and given back once, as the region goes.
+        unsafe { crate::pvrexec::HostRegion::new(p, len, Some(Box::new(move || std::alloc::dealloc(at as *mut u8, layout)))) }
     }
 
     /// Words of a recording: zeros past the end of a buffer.
