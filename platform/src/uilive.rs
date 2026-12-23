@@ -80,6 +80,8 @@ pub struct Plan {
     pub load: bool,
     /// Colour 0's load action is dontCare.
     pub undefined: bool,
+    /// What it is cleared to otherwise (`uipass::clear_words`).
+    pub clear: [u32; 2],
     pub pipelines: Vec<Arc<RecPipeline>>,
     pub draws: Vec<uipass::Draw>,
     pub buffers: Vec<u64>,
@@ -157,19 +159,19 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         BGRA8 => true,
         // As it ran: the display's pass, alone and of undefined contents.
         RGBA8 => formats.len() == 1 && c0.load != LOAD && c0.load != CLEAR,
-        // As it was captured, and all of iOS's are so.
-        RGBA16F => formats[1..] == [(1, 115)] && (c0.load == LOAD || c0.load == CLEAR),
+        // As it was captured; alone it is the same job, whose other tile words nobody reads.
+        RGBA16F => matches!(formats[1..], [] | [(1, 115)]),
         _ => false,
     };
     if !taken {
-        return no(&format!("ui-target-format:{}", t0.pixel_format), format!("{}x{}", t0.width, t0.height));
+        return no(&format!("ui-target-format:{}", t0.pixel_format), format!("{}x{} load {} store {} with {formats:?}, {} samples", t0.width, t0.height, c0.load, c0.store, t0.sample_count));
     }
     // What the 3-target layout holds behind colour 0 (`passes::ios_attachments`), none of it ever stored.
     if !matches!(formats[1..], [] | [(1, 115)] | [(1, 115), (2, 55)]) {
         return no("ui-attachments", format!("{formats:?}"));
     }
     if t0.texture_type != 2 || t0.sample_count > 1 {
-        return no("ui-samples", format!("colour 0 of type {}, {} samples", t0.texture_type, t0.sample_count));
+        return no("ui-samples", format!("colour 0 of type {}, {} samples, {}x{} load {} store {} with {formats:?}", t0.texture_type, t0.sample_count, t0.width, t0.height, c0.load, c0.store));
     }
     let level = target_level(rec);
     if level > 0 && (level as u64 >= t0.mipmap_level_count || c0.load == LOAD) {
@@ -188,11 +190,12 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     if colors[1..].iter().any(|c| c.load == LOAD) {
         return no("ui-load", "colour 1 or 2 is loaded");
     }
-    if colors.iter().any(|c| c.load == CLEAR && c.clear.iter().any(|&x| f64::from_bits(x) != 0.0)) {
+    let clear = uipass::clear_words(t0.pixel_format, if c0.load == CLEAR { c0.clear.map(f64::from_bits) } else { [0.0; 4] });
+    let (Some(clear), false) = (clear, colors[1..].iter().any(|c| c.load == CLEAR && c.clear.iter().any(|&x| f64::from_bits(x) != 0.0))) else {
         return no("ui-clear-colour", format!("{:?}", colors.iter().map(|c| c.clear.map(f64::from_bits)).collect::<Vec<_>>()));
-    }
+    };
 
-    let mut out = Plan { width, height, level, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
+    let mut out = Plan { width, height, level, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, clear, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
     let mut pushes: Vec<Push> = Vec::new();
     let mut pipe: Option<usize> = None;
     let mut buffers: HashMap<(Stage, u64), (u64, u64)> = HashMap::new();
@@ -581,6 +584,10 @@ impl Ui {
             s.refuse(No("ui-limit".into(), format!("{n} triangles in one pass (at most {most})")));
             return false;
         }
+        if let Some((class, why)) = uipass::over(&p.draws, (uipass::CORNERS_DRAWN, uipass::TILES_DRAWN)) {
+            s.refuse(No(class.into(), why));
+            return false;
+        }
         let levels = p.levels.iter().any(|&l| l > 1);
         if (levels || p.level > 0) && s.one_level {
             s.refuse(No("ui-mipmaps".into(), ONE_LEVEL.into()));
@@ -812,6 +819,8 @@ struct Worker {
     reload: Option<Reload>,
     pipes: Pipes,
     made: Vec<Pipe>,
+    /// By the number of a pipeline in `made`: when it was last used, or None: it made room for others.
+    used: Vec<Option<Instant>>,
     grab: Grab,
     /// The vendor driver's memory now ([`crate::vgrab_phone::read_words`]).
     words: Words,
@@ -833,6 +842,11 @@ pub fn grey(picture: &[u8]) -> bool {
 pub fn content(picture: &[u8], bytes: usize) -> (usize, usize) {
     let p = || picture.chunks_exact(bytes);
     (p().collect::<std::collections::HashSet<_>>().len(), p().filter(|p| p.iter().any(|&b| b != 0)).count())
+}
+
+/// How many pixels of `bytes` bytes each differ between two pictures of one size.
+pub fn changed(before: &[u8], after: &[u8], bytes: usize) -> usize {
+    before.chunks_exact(bytes).zip(after.chunks_exact(bytes)).filter(|(a, b)| a != b).count()
 }
 
 /// Two pictures of `w` pixels a row, tight.
@@ -1020,7 +1034,12 @@ impl Worker {
             match (self.grab)(p) {
                 Ok(f) => {
                     let Some(push) = &p.push else { return no("ui-push", name) };
-                    let mut made = self.pipes.add(&f, crate::bridge::push(push)).map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
+                    let mut made = self.pipes.add(&f, crate::bridge::push(push));
+                    if made.as_ref().is_err_and(|e| e.starts_with(crate::manydraws::FULL)) {
+                        self.make_room();
+                        made = self.pipes.add(&f, crate::bridge::push(push));
+                    }
+                    let mut made = made.map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
                     if made.colour0.is_none() && t + 1 < crate::vendorgrab::MAX_RETRIES {
                         last = "its pass's end-of-tile program is not in the dump".into();
                         continue;
@@ -1029,6 +1048,7 @@ impl Worker {
                     self.lost = 0;
                     crate::uiown::replace(&mut self.pipes, &mut made, p);
                     self.made.push(made);
+                    self.used.push(Some(Instant::now()));
                     return Ok(self.made.len() - 1);
                 }
                 Err(e) if e.starts_with(RETRY) || crate::vendorgrab::may_pass(&e) => last = e,
@@ -1037,6 +1057,20 @@ impl Worker {
         }
         self.lost += 1;
         no(BUSY, format!("{name}: {last}"))
+    }
+
+    /// The pipelines not used for longest make room for others, many at once: each new use of an old address costs every slot of the session. They are
+    /// asked for again when a pass comes that has them (from the kept compiles, where there are such).
+    fn make_room(&mut self) {
+        let mut old: Vec<(Instant, usize)> = self.used.iter().enumerate().filter_map(|(i, at)| Some(((*at)?, i))).collect();
+        old.sort();
+        old.truncate((old.len() / 4).clamp(1, 32));
+        for &(_, i) in &old {
+            self.pipes.drop(&self.made[i]);
+            self.used[i] = None;
+        }
+        say!("the program areas are full: {} of {} pipelines make room", old.len(), self.made.len());
+        self.ui.state().compiles.retain(|(_, c)| !matches!(c, Compile::Done(i) if old.iter().any(|o| o.1 == *i)));
     }
 
     /// [`wait_levels`], and what a copy of level 0 alone tells of the hook: no pass with levels is asked for again.
@@ -1053,6 +1087,10 @@ impl Worker {
         let ui = Arc::clone(&self.ui);
         if let Some(why) = ui.state().over.clone() {
             return no("ui-over", why);
+        }
+        for &i in &t.pipes {
+            let Some(at) = &mut self.used[i] else { return no("ui-room", "one of its pipelines made room for others since") };
+            *at = Instant::now();
         }
         #[cfg(feature = "turn")]
         if let Some(turn) = t.record.turn.clone() {
@@ -1090,7 +1128,7 @@ impl Worker {
         }
         lap("copies");
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
-        let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
+        let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
         if crate::uiown::idle(&self.pipes, &pass, ui.state().equal_clears[0]) {
             return no("ui-own-none", "no program of ours in the pass");
@@ -1131,8 +1169,9 @@ impl Worker {
             s.counts.submitted += 1;
             s.counts.submitted
         };
-        say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners, {} addresses checked, {} of {} pipelines kept from an earlier run", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
-            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), checked.addresses,
+        let asks = uipass::Load::of(&pass.pipes, &pass.draws).unwrap_or_default();
+        say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners (at most {} of {} bytes, {} of {} tiles), {} addresses checked, {} of {} pipelines kept from an earlier run", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
+            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), asks.corners, uipass::CORNERS_MOST, asks.tiles, uipass::TILES_DRAWN, checked.addresses,
             p.pipelines.iter().filter(|p| crate::uicache::has(p) == Some(true)).count(), p.pipelines.len());
         let kicked = kicker.kick_finished(&desc, &finished, laid.as_deref().or(before.as_deref()).map(|b| (b, row)));
         let kicked = match kicked {
@@ -1157,28 +1196,44 @@ impl Worker {
         };
         lap("picture");
         crate::uiown::report(&self.pipes, n, &pass, laid.is_some(), &ours);
-        let d = if half { difference_half(&theirs, &ours, p.width) } else { difference(&theirs, &ours, p.width) };
+        let mut seen = ours.clone();
+        let bare = if p.undefined { uipass::unmark(&theirs, &mut seen, pixel) } else { 0 };
+        let d = if half { difference_half(&theirs, &seen, p.width) } else { difference(&theirs, &seen, p.width) };
         let (colours, filled) = content(&theirs, pixel);
         let count = theirs.len() / pixel;
         lap("compare");
+        if bare > 0 { say!("submit {n}: {bare} of {count} pixels of a pass with undefined contents are covered by no draw: not compared") }
         if let Some(l) = uisession::line() { say!("submit {n}: {l}") }
+        // What the pass changed. A pass that loads and changed nothing comes out equal although the GPU drew nothing.
+        let earlier = before.as_deref().filter(|b| laid.is_none() && b.len() == theirs.len());
+        let touched = earlier.map(|b| changed(b, &theirs, pixel));
         let moved = if d.pixels == 0 { 0 } else {
             // Buffers written between the end of the pass on the GPU and now.
             p.buffers.iter().zip(&buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
         };
+        let mut large = false;
         {
             let mut s = ui.state();
             if d.pixels == 0 {
                 s.counts.equal += 1;
                 // A picture of one colour does not show that we draw.
                 s.equal_clears[half as usize] += (!p.load && colours > 1) as u32;
-                if colours > 1 && !half { // no turn for RGBA16F: `turn` compares four bytes a pixel
+                if colours > 1 && touched != Some(0) && !half { // no turn for RGBA16F: `turn` compares four bytes a pixel
                     s.equal_shapes.insert(p.shape.clone());
                 }
             } else {
                 s.counts.different += 1;
                 s.counts.worst = (s.counts.worst.0.max(d.pixels), s.counts.worst.1.max(d.most));
+                // A run with a rising limit: what is over its lower bound was never drawn before.
+                let (from, n) = (ui.settings.triangles.0, uipass::triangles(&p.draws));
+                large = from > 0 && n > from;
             }
+        }
+        if d.pixels > 0 && earlier.is_some_and(|b| changed(b, &ours, pixel) == 0) {
+            say!("submit {n}: DROPPED: smelt's picture is the earlier one in every pixel, though the fence came: the GPU drew nothing (REVIEW-INTO.md, A1)");
+        }
+        if let Some(t) = touched.filter(|_| d.pixels == 0) {
+            say!("submit {n}: the pass changed {t} pixels{}", if t == 0 { ": equal says nothing" } else { "" });
         }
         if d.pixels == 0 {
             say!("submit {n}: EQUAL, {} pixels: {colours} colours, {filled} pixels not zero{}", count, if colours < 2 { " (says nothing)" } else if !half && grey(&theirs) { " (all grey: red and blue may be exchanged)" } else { "" });
@@ -1207,6 +1262,10 @@ impl Worker {
             self.bad_dumps += 1;
             self.dump(&format!("bad-{}", self.bad_dumps), t, Some(&finished), &pictures);
         }
+        if large {
+            ui.state().end(format!("submit {n} (pass {}) is DIFFERENT, and larger than any pass drawn before this run", t.seq), true);
+            return Ok(());
+        }
         if d.pixels == 0 && uisession::bursts() > 0 && ui.state().shapes.get(&p.shape) == Some(&1) {
             let all = kicker.picture(stride * p.height as usize).map_err(|e| No("ui-burst".into(), e))?;
             let rows = laid.as_deref().or(before.as_deref()).map(|b| (b, row, stride));
@@ -1224,6 +1283,7 @@ impl Worker {
             }
             self.shared(t, &pass, &theirs, before.as_deref());
         }
+        uisession::done(finished);
         Ok(())
     }
 
@@ -1238,7 +1298,7 @@ impl Worker {
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let made = &self.made;
         // Read as Vulkan waits: the commit has brought the buffers up to date.
-        let describe = || Ok(uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
+        let describe = || Ok(uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
             draws: p.draws.clone(), buffers: crate::turn::buffers(&t.record, p)?, textures: crate::turn::textures(&t.record, p)?, samplers: samplers.clone() });
         let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
         let mut count = |what: &str| {
@@ -1392,7 +1452,7 @@ pub fn install() {
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, lost: 0, bad_dumps: 0, good_dumps: 0 };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, lost: 0, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -1507,7 +1567,7 @@ pub(crate) mod tests {
     fn start_with(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings, pipes: Pipes, reload: Option<Reload>) -> (UiExec, Arc<Ui>) {
         let (to, from) = std::sync::mpsc::channel();
         let ui = Arc::new(Ui::new(settings, sampled, to));
-        let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], grab: Box::new(move |_| Ok(found.clone())),
+        let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], used: vec![], grab: Box::new(move |_| Ok(found.clone())),
             words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()),
             look: |fd, n| (fd == 30 || fd == 40).then(|| {
                 let mut b = vec![if fd == 30 { 0x5a } else { 7 }; n as usize];
@@ -1691,9 +1751,10 @@ pub(crate) mod tests {
         assert_eq!((good.format, good.shape.ends_with(" clear atts=2 half"), good.undefined), (115, true, false));
         assert!(plan(&of(832, 1792, vec![]), sampled).unwrap().shape.ends_with(" half wide"));
         let class = |change: &dyn Fn(&mut PassRecord)| { let mut r = of(64, 48, vec![]); change(&mut r); plan(&r, sampled).map_err(|n| n.0).err().unwrap_or_default() };
-        assert_eq!(class(&|r| r.colors[0].load = 0), "ui-target-format:115");
-        assert_eq!(class(&|r| r.colors.truncate(1)), "ui-target-format:115");
-        assert_eq!(class(&|r| r.colors[0].clear[3] = 1f64.to_bits()), "ui-clear-colour");
+        assert_eq!(class(&|r| r.colors[0].load = 0), "");
+        assert_eq!(class(&|r| r.textures.get_mut(&2).unwrap().pixel_format = 55), "ui-target-format:115");
+        assert_eq!(class(&|r| r.colors[0].clear[3] = 1f64.to_bits()), "");
+        assert_eq!(class(&|r| r.colors[0].clear[3] = 0.1f64.to_bits()), "ui-clear-colour");
         assert_eq!(class(&|r| r.textures.get_mut(&1).unwrap().width = 833), "ui-size");
 
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
@@ -1745,6 +1806,7 @@ pub(crate) mod tests {
         assert_eq!(content(&[[0; 4]; 6].concat(), 4), (1, 0));
         assert_eq!(content(&[[0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0], [0, 0, 0, 9]].concat(), 4), (3, 3));
         assert_eq!(content(&[[0; 8], [0, 0, 0, 0, 0, 0, 0, 1]].concat(), 8), (2, 1));
+        assert_eq!((changed(&[1, 2, 3, 4, 5, 6, 7, 8], &[1, 2, 3, 4, 5, 6, 7, 9], 4), changed(&[1; 16], &[1; 16], 8)), (1, 0));
         assert!(grey(&[[7, 7, 7, 1], [0; 4]].concat()) && !grey(&[[7, 7, 7, 1], [7, 7, 8, 1]].concat()));
     }
 
@@ -2066,7 +2128,9 @@ pub(crate) mod tests {
             ("ui-store", class(&|r| r.colors[0].store = 0)),
             ("ui-store", class(&|r| r.colors[1].store = 1)),
             ("ui-load", class(&|r| r.colors[1].load = 1)),
-            ("ui-clear-colour", class(&|r| r.colors[0].clear[3] = 1f64.to_bits())),
+            ("", class(&|r| r.colors[0].clear[3] = 1f64.to_bits())),
+            ("ui-clear-colour", class(&|r| r.colors[0].clear[3] = 0.1f64.to_bits())),
+            ("ui-clear-colour", class(&|r| (r.colors[1].load, r.colors[1].clear[3]) = (2, 1f64.to_bits()))),
             ("ui-texture-format:542", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
             ("", class(&|r| { with_levels(r, true); })),
             ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().pixel_format = 115 })),

@@ -7,7 +7,7 @@
 //!
 //! - **Target.** The linear 780x1740 one that ran, or one of 832x1792 for a pass that does not fit ([`target_for`]). A smaller pass draws into its
 //!   corner: its viewport and scissor are its own.
-//! - **RGBA16F as colour 0**, with RGBA16F behind it and nothing else, loaded or cleared to zero (all of iOS's, and what capui1 `h_*` captured). The
+//! - **RGBA16F as colour 0**, with RGBA16F behind it and nothing else, loaded or cleared (all of iOS's, and what capui1 `h_*` captured), or alone. The
 //!   job is the BGRA8 one but for the target's own words, the stored tile word and its format, and, loaded, the background's ([`HALF_LOAD`]).
 //! - **Attachments.** Always a pass of 4 tile words, as pm4's (but for [`RGBA8`]'s). Which of them is colour 0 the pipelines say ([`Pipe::colour0`]): the vendor keeps
 //!   it at word 2 where RGBA16F lies behind it, at 0 where it is alone. The end-of-tile program stores that word. (The first run, ui1, stored
@@ -27,9 +27,9 @@ use smelt_cmd::snap::{Buf, Snapshot};
 use smelt_cmd::desc::Format;
 use smelt_cmd::{mtlstate, texstate, vfetch, Desc};
 
-use crate::iosgpu::{assemble_on, IosBase};
+use crate::iosgpu::{assemble_in, IosBase};
 use crate::manydraws::{self, Arena, Compiled, Programs};
-use crate::uimips;
+use crate::{uimips, uipool};
 use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS, MAX_TRIANGLES_PER_PASS};
 use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
@@ -59,10 +59,10 @@ pub fn target_format(mtl: u64) -> Option<Format> {
 }
 
 const GEN: u64 = 0x80_0000_0000;
-const PDS: u64 = 0xda_0000_0000;
+pub(crate) const PDS: u64 = 0xda_0000_0000;
 const USC: u64 = 0xe0_0000_0000;
 const IND: u64 = 0xed_0000_0000;
-const STREAM: u64 = 0xeb_0000_2000;
+pub(crate) const STREAM: u64 = 0xeb_0000_2000;
 const MASK40: u64 = 0xff_ffff_ffff;
 /// The images' array (metal2vulkan set 1, binding 0): 0x20 bytes an element. Ours are 2 to 127, in its first page: 0 and 1 are pm4's own
 /// entries, of its partial render.
@@ -79,9 +79,10 @@ pub(crate) const DATA_VA: u64 = 0x80_1100_0000;
 const DATA_END: u64 = 0x80_4000_0000;
 /// PDS data goes behind the base pass's own, in the same buffer.
 const PDS_DATA: (u64, u64) = (0xda_0002_1000, 0xda_0004_0000);
-/// Programs: PDS and USC code in buffers of their own, 0xed entries the base leaves zero, below 0x1a9: iOS's own passes name entries up to
-/// 0x1a8, and how wide the state word's index is was not measured.
-pub const ARENA: Arena = Arena { pds: (0xda_0010_0000, 0xda_0012_0000), usc: (0xe0_0040_0000, 0xe0_0060_0000), entries: (0x100, 0x1a9) };
+/// Programs: PDS and USC code in buffers of their own, 0xed entries the base leaves zero (pm4 has 0 to 0xd1), below 0x1a9: iOS's own passes name
+/// entries up to 0x1a8, and how wide the state word's index is was not measured. Its PDS code goes up to 0xda00454580. That is room for some 215
+/// pipelines; then those not used for longest make room (`Programs::release`): all2 had 214.
+pub const ARENA: Arena = Arena { pds: (0xda_0010_0000, 0xda_0020_0000), usc: (0xe0_0040_0000, 0xe0_0060_0000), entries: (0xd2, 0x1a9) };
 const FLAGS: u64 = 0x333;
 /// The most bytes in one buffer (`render` takes no larger one).
 const PART: u64 = 0x10_0000;
@@ -111,6 +112,8 @@ pub struct Pipes {
     pub(crate) own: Option<crate::uiown::Own>,
     /// The most triangles of a pass, instances counted. [`MAX_TRIANGLES_PER_PASS`] unless a run asks for more, at most [`TRIANGLES_MOST`].
     pub triangles: u64,
+    /// The most corners, and tiles under the draws' scissors, of a pass: [`CORNERS_DRAWN`], [`TILES_DRAWN`]. No switch raises them; tests do.
+    pub drawn: (u64, u64),
 }
 
 /// No switch goes above this: iOS's largest pass has 3,238. Nothing of ours holds a partial render (UI-PASSES-PLAN, "Over 1000 triangles"), so
@@ -120,7 +123,7 @@ pub const TRIANGLES_MOST: u64 = 4000;
 
 impl Default for Pipes {
     fn default() -> Self {
-        Pipes { programs: Programs::new(ARENA), own: None, triangles: MAX_TRIANGLES_PER_PASS }
+        Pipes { programs: Programs::new(ARENA), own: None, triangles: MAX_TRIANGLES_PER_PASS, drawn: (CORNERS_DRAWN, TILES_DRAWN) }
     }
 }
 
@@ -128,6 +131,20 @@ impl Pipes {
     /// The pipeline of a scratch draw (`vcown::find_programs`) described by `push`.
     pub fn add(&mut self, f: &VendorFound, push: Push) -> Result<Pipe, String> {
         let compiled = self.programs.add(f)?;
+        let places = compiled.places.clone();
+        self.described(f, push, compiled).inspect_err(|_| self.programs.release(&places))
+    }
+
+    /// `pipe` is used no more: others may get its programs' room.
+    pub fn drop(&mut self, pipe: &Pipe) {
+        self.programs.release(&pipe.compiled.places);
+        if let Some(o) = &pipe.own {
+            self.programs.release(&[o.entry.0, o.start.0, o.iterators.0, o.program.0]);
+            if let Some((_, d)) = &o.data { self.programs.release(&[d.0]) }
+        }
+    }
+
+    fn described(&self, f: &VendorFound, push: Push, compiled: Compiled) -> Result<Pipe, String> {
         // The description is of this very program: each stage loads the bytes it names.
         let p = &compiled.pipeline;
         let first = |d: &[multi::Dma]| d.iter().find_map(|d| match d.src { Src::Push(o) => Some((o as u64, d.words)), _ => None });
@@ -254,7 +271,10 @@ pub struct Ui {
     /// It is loaded: the target holds its earlier contents before the submit.
     pub load: bool,
     /// Its earlier contents are nobody's (load action dontCare): the pass is cleared to [`UNDRAWN`], so what no draw touched shows.
+    /// To draw in Vulkan's place set this false and `clear` to zeros: that is what the runtime leaves there.
     pub undefined: bool,
+    /// What it is cleared to otherwise, as the tile holds it ([`clear_words`]).
+    pub clear: [u32; 2],
     pub pipes: Vec<Pipe>,
     pub draws: Vec<Draw>,
     pub buffers: Vec<Arc<Vec<u8>>>,
@@ -330,7 +350,7 @@ impl Memory {
             let n = (len - part).min(PART) as usize;
             let from = bytes.get(part as usize..).unwrap_or_default();
             let (whole, rest) = from[..from.len().min(n)].as_chunks::<4>();
-            let mut words = Vec::with_capacity(n / 4);
+            let mut words = uipool::room(n / 4);
             words.extend(whole.iter().map(|c| u32::from_le_bytes(*c)));
             if !rest.is_empty() {
                 let mut w = [0; 4];
@@ -358,7 +378,7 @@ pub fn texel_bytes(format: u32) -> Option<u32> {
 ///
 /// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle), RG8
 /// (capst `a_rg8_lin`, capui1 `s_rg8_*`; nearest filter only, but the filter is the sampler's).
-fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
+pub(crate) fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
     if texel_bytes(t.format).is_none() {
         return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
     }
@@ -381,13 +401,81 @@ fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], Strin
 
 /// The triangles of a pass, those of every instance.
 pub fn triangles(draws: &[Draw]) -> u64 {
-    draws.iter().map(|d| d.instances as u64 * match d.topology { Topology::Strip => (d.count as u64).saturating_sub(2), _ => d.count as u64 / 3 }).sum()
+    draws.iter().map(|d| d.instances as u64 * per_instance(d.topology, d.count)).sum()
+}
+
+/// What a pass of more than [`MAX_TRIANGLES_PER_PASS`] triangles may ask of the parameter memory; under that the count alone decides, as before.
+/// We have no memory behind a partial render, so such a pass is refused before its submit, not found out by a hang.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Load {
+    /// Bytes of transformed corners, none shared between triangles: three a triangle, each with all its pipeline's output words.
+    pub corners: u64,
+    /// Tiles of 32x32 in the draws' scissors, each instance counted: how long the tiles' lists can get. How many bytes an entry has is not known.
+    pub tiles: u64,
+}
+
+/// Half of the common free list's first 0x200 pages less the 13 % the firmware keeps ready (`pvrexec`'s `FreeList::new`, the vendor's numbers). A page
+/// is 4 KiB [inf]. The pass's own list (0x4a pages) and the growth (to 0x10000 pages) are not counted on: neither was seen at work.
+pub const CORNERS_MOST: u64 = 0x200 * 4096 * 87 / 100 / 2;
+/// The most corners of a pass that came out equal (all1, submit 34: 360 triangles), each instance's counted. all3's pass of 1,282 was dropped: the fence
+/// came, no pixel was touched. Its first draws with 1,162 corners and 137,609 tiles did pixel work, with 1,168 and 137,666 they did not
+/// (`$PVRSP/hybrid/dropped`), so it is one of the two, and both are limits until it is known which.
+pub const CORNERS_DRAWN: u64 = 1_078;
+/// The most tiles of a pass that came out equal: iOS's home screen in turn6, 88 draws (`most_tiles_drawn` reads it from the dumped jobs).
+pub const TILES_DRAWN: u64 = 109_060;
+
+/// Whether a pass is larger than any that came out equal: class and detail. `most`: corners and tiles.
+pub fn over(draws: &[Draw], most: (u64, u64)) -> Option<(&'static str, String)> {
+    let corners = draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>();
+    let tiles = draws.iter().map(|d| d.instances as u64 * tiles_of(d.scissor)).sum::<u64>();
+    if corners > most.0 { return Some(("ui-corners", format!("{corners} corners in one pass (at most {}, the most that came out equal)", most.0))) }
+    (tiles > most.1).then(|| ("ui-tiles", format!("draws over {tiles} tiles in one pass (at most {}, the most that came out equal)", most.1)))
+}
+
+/// The output words of a vertex, from its pipeline's vertex block (`draws::vertex_header`: 8 counts seen, 4 to 12).
+fn outputs(p: &multi::Pipeline) -> Result<u64, String> {
+    let h = p.vertex[0];
+    let n = h >> 19 & 0x1f;
+    if h >> 24 != 8 || n < 4 { return Err(format!("refused: ui-parameters: vertex block {h:08x} does not say its output words")) }
+    Ok(n as u64)
+}
+
+/// `draws`: pipeline, triangles of an instance, instances, scissor.
+pub fn asks<'a>(draws: impl Iterator<Item = (&'a multi::Pipeline, u64, u64, Rect)>) -> Result<Load, String> {
+    let mut l = Load::default();
+    for (p, triangles, instances, r) in draws {
+        l.corners += 3 * triangles * instances * 4 * outputs(p)?;
+        l.tiles += instances * tiles_of(r);
+    }
+    Ok(l)
+}
+
+/// The tiles a rectangle touches.
+pub fn tiles_of(r: Rect) -> u64 {
+    if r.w == 0 || r.h == 0 { return 0 }
+    ((r.x + r.w - 1) / 32 - r.x / 32 + 1) as u64 * ((r.y + r.h - 1) / 32 - r.y / 32 + 1) as u64
+}
+
+fn per_instance(topology: Topology, count: u32) -> u64 {
+    match topology { Topology::Strip => (count as u64).saturating_sub(2), _ => count as u64 / 3 }
+}
+
+impl Load {
+    pub fn of(pipes: &[Pipe], draws: &[Draw]) -> Result<Load, String> {
+        asks(draws.iter().map(|d| (&pipes[d.pipe].compiled.pipeline, per_instance(d.topology, d.count), d.instances as u64, d.scissor)))
+    }
+
+    fn fits(&self) -> Result<(), String> {
+        if self.corners > CORNERS_MOST { return Err(format!("refused: ui-parameters: up to {} bytes of corners (at most {CORNERS_MOST})", self.corners)) }
+        Ok(())
+    }
 }
 
 /// Writes `words` at `va` in `s`.
 fn put(s: &mut Snapshot, va: u64, words: &[u32], what: &str) -> Result<(), String> {
     let (i, at) = s.find(va, words.len()).ok_or_else(|| format!("refused: ui-memory: {what}: {} words at {va:#x} not in the job", words.len()))?;
     s.bufs[i].words[at..at + words.len()].copy_from_slice(words);
+    uipool::wrote(va, words.len());
     Ok(())
 }
 
@@ -415,7 +503,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if ui.width == 0 || ui.height == 0 || ui.width > WIDE.0 || ui.height > WIDE.1 {
         return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, WIDE.0, WIDE.1));
     }
-    if !match ui.format { BGRA8 => true, RGBA8 => !ui.load && ui.undefined, RGBA16F => !ui.undefined, _ => false } {
+    if !match ui.format { BGRA8 => true, RGBA8 => !ui.load && ui.undefined, RGBA16F => true, _ => false } {
         return Err(format!("refused: ui-target-format: MTLPixelFormat {}", ui.format));
     }
     if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
@@ -468,6 +556,8 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if triangles > most {
         return Err(format!("refused: ui-limit: {triangles} triangles in one pass (at most {most})"));
     }
+    if let Some((class, why)) = over(&ui.draws, pipes.drawn) { return Err(format!("refused: {class}: {why}")) }
+    if triangles > MAX_TRIANGLES_PER_PASS { Load::of(&ui.pipes, &ui.draws)?.fits()? }
     pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
     if ui.draws.is_empty() {
         return Err("refused: ui-empty: no draw".into());
@@ -558,10 +648,10 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     }
 
     // The job's memory: pm4's, and ours beside it.
-    let mut snap = base.snap.clone();
+    let mut snap = if outside.tight { uipool::start(&base.snap, pipes.programs.stamp) } else { uipool::copy(&base.snap) };
     let mut ours: BTreeMap<u64, Buf> = mem.bufs.into_iter().map(|b| (b.va, b)).collect();
     let mut region = |va: u64, bytes: u64| for at in (0..bytes).step_by(PART as usize) {
-        ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: vec![0; ((bytes - at).min(PART) / 4) as usize] });
+        ours.insert(va + at, Buf { va: va + at, flags: FLAGS, words: uipool::page(va + at, ((bytes - at).min(PART) / 4) as usize) });
     };
     region(CONSTS_VA, built.consts_bytes.next_multiple_of(0x1000) + 0x1000);
     let (pds, usc) = if outside.tight { pipes.programs.ends() } else { (ARENA.pds.1, ARENA.usc.1) };
@@ -598,8 +688,8 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             put(&mut snap, array + 0x10 * i as u64, w, "sampler entry")?;
         }
     }
-    for (va, w) in pipes.programs.blocks.iter().map(|(a, w)| (*a, w)) {
-        put(&mut snap, va, w, "program")?;
+    if !(outside.tight && uipool::placed()) {
+        uipool::placing(|| pipes.programs.blocks.iter().try_for_each(|(va, w)| put(&mut snap, *va, w, "program")))?;
     }
     for (va, w) in manydraws::writes(&built) {
         put(&mut snap, va, &w, "stream, constants or PDS data")?;
@@ -671,8 +761,13 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
     if ui.undefined && !ui.load {
         // Every tile word the same, so it does not matter which one colour 0 is.
         blocks.iter_mut().filter(|b| b.name == "clear values").for_each(|b| b.words.fill(UNDRAWN));
+    } else if !ui.load && ui.clear != [0; 2] {
+        let b = blocks.iter_mut().find(|b| b.name == "clear values" && b.words.len() == 4).ok_or("refused: ui-pass: no clear values")?;
+        let at = |word: u32| CLEAR_AT.get(word as usize).copied().ok_or_else(|| format!("refused: ui-tile: a clear at tile word {word}"));
+        b.words[at(c0)?] = ui.clear[0];
+        if ui.format == RGBA16F { b.words[at(c0 + 1)?] = ui.clear[1] }
     }
-    *snap = assemble_on(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?.0;
+    assemble_in(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?;
     // The end-of-tile program names the target, which `ReplayKicker::finish` writes; `check` reads that one itself.
     Ok(blocks.into_iter().filter(|b| b.va != smelt_cmd::fixed::U_EOR).map(|b| (b.va, b.words)).collect())
 }
@@ -690,9 +785,35 @@ fn store(format: u64, c0: u32) -> [(u64, u32); 2] {
     [(STORE, b | (c0 & 1) << 22 | (c0 >> 1 & 1) << 20 | (c0 >> 2 & 1) << 27), (STORE + 8, d)]
 }
 
-/// What a pass with undefined contents is cleared to. Not the target's filling before a submit (0x5a5a5a5a): the two and zero tell what
+/// Which of the four clear values pm4's clear program puts into tile words 0 to 3. The vendor keeps the values in slot order (capshare1 `p3_clr_*`,
+/// 3 sizes: colour 0, both words of the RGBA16F, the R32F), its pass has those at words 0, 2 and 3, and 1, and its clear program is pm4's.
+const CLEAR_AT: [usize; 4] = [0, 3, 1, 2];
+
+/// Colour 0's clear as the tile holds it: red in the low byte, or red and green, blue and alpha as halves. None: the format cannot hold it exactly,
+/// and how the vendor rounds was not measured (capfmt81: a half is cut off, not rounded).
+pub fn clear_words(format: u64, clear: [f64; 4]) -> Option<[u32; 2]> {
+    let byte = |c: f64| { let x = c * 255.0; ((0.0..=255.0).contains(&x) && (x - x.round()).abs() < 1e-3).then_some(x.round() as u32) };
+    // Exact: the bits of the f64 with 10 of its fraction's and an exponent of a normal half, or zero.
+    let half = |c: f64| {
+        let (b, e) = (c.to_bits(), (c.to_bits() >> 52 & 0x7ff) as i64 - 1023 + 15);
+        let sign = (b >> 63 << 15) as u32;
+        if c == 0.0 { Some(sign) } else if (1..31).contains(&e) && b << 22 == 0 { Some(sign | (e as u32) << 10 | (b >> 42 & 0x3ff) as u32) } else { None }
+    };
+    let [r, g, b, a] = clear;
+    if format == RGBA16F { return Some([half(r)? | half(g)? << 16, half(b)? | half(a)? << 16]) }
+    Some([byte(r)? | byte(g)? << 8 | byte(b)? << 16 | byte(a)? << 24, 0])
+}
+
+/// What a pass with undefined contents is cleared to: the same with red and blue exchanged. Not the target's filling before a submit (0x5a5a5a5a): the two and zero tell what
 /// was never written, what no draw covered, and what a draw wrote as zero.
-pub const UNDRAWN: u32 = 0x5a00_ff5a;
+pub const UNDRAWN: u32 = 0x5a00_ff00;
+
+/// The pixels of `ours`, of a pass with undefined contents, that still hold [`UNDRAWN`] where Vulkan has zeros: no draw of either covered them, so they
+/// say nothing about ours. They become zeros; how many. A mark where Vulkan drew something stays: a draw of ours is missing there.
+pub fn unmark(theirs: &[u8], ours: &mut [u8], pixel: usize) -> usize {
+    let marked = |p: &[u8]| p.as_chunks::<4>().0.iter().all(|w| u32::from_le_bytes(*w) == UNDRAWN);
+    theirs.chunks_exact(pixel).zip(ours.chunks_exact_mut(pixel)).filter(|(t, o)| marked(o) && t.iter().all(|&b| b == 0)).map(|(_, o)| o.fill(0)).count()
+}
 
 /// The loaded target's image state, and the word that names it.
 pub const LOAD_STATE: u64 = 0xf0_4001_1000;
@@ -1348,7 +1469,7 @@ pub(crate) mod tests {
         }
         let known: Vec<usize> = which.iter().flatten().copied().collect();
         if known.is_empty() { return Err("no pipeline with a recorded compile") }
-        let mut ui = Ui { width: 0, height: 0, format: BGRA8, load: false, undefined: false, pipes: known.iter().map(|&k| kept[k].pipe.clone()).collect(), draws: vec![],
+        let mut ui = Ui { width: 0, height: 0, format: BGRA8, load: false, undefined: false, clear: [0; 2], pipes: known.iter().map(|&k| kept[k].pipe.clone()).collect(), draws: vec![],
             buffers: vec![], textures: vec![], samplers: vec![] };
         // First, as the buffers of one draw may lie next to the indices of another.
         let vertices = r.draws.iter().flat_map(|d| &d.buffers).map(|b| (b.size as u64).min(0x1000) / b.stride.max(1) as u64).min().unwrap_or(16);
@@ -1678,7 +1799,7 @@ pub(crate) mod tests {
         let draw = Draw { pipe: 0, buffers, textures, samplers: BTreeMap::new(), topology: Topology::Strip, index: None, count: 4, instances: 1, first: 0, base_vertex: 0,
             scissor: Rect { x: 0, y: 0, w: 780, h: 1740 }, viewport: TARGET };
         let texture = Texture { format: 80, swizzle: [2, 3, 4, 5], width: 780, height: 1740, word: 0x0050_0d24, levels: 1, bytes: Arc::new(vec![7; 780 * 1740 * 4]) };
-        let mut ui = Ui { width: 780, height: 1740, format: RGBA8, load: false, undefined: true, pipes: vec![pipe], draws: vec![draw], buffers: vec![Arc::new(vec![0; 0x1000])],
+        let mut ui = Ui { width: 780, height: 1740, format: RGBA8, load: false, undefined: true, clear: [0; 2], pipes: vec![pipe], draws: vec![draw], buffers: vec![Arc::new(vec![0; 0x1000])],
             textures: vec![texture], samplers: vec![] };
         let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         crate::iosgpu::Kicker::set_format(&mut kicker, RGBA8).unwrap();
@@ -1761,6 +1882,40 @@ pub(crate) mod tests {
         assert!(check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap_err().contains("the target is"));
     }
 
+    /// A clear lands in colour 0's tile word: pm4's clear program is the one of capshare1's passes, whose values are in slot order.
+    #[test]
+    fn a_clear_goes_to_its_tile_word() {
+        let out = PathBuf::from(std::env::var("PVRSP").unwrap_or_default()).join("capshare1/out");
+        let (Some((_, base)), Ok(cap)) = (base(), Snapshot::load_capture(&out, "p3_clr_780x1740")) else { return println!("SKIP: no pm4 or capshare1") };
+        let program = rd(&cap, smelt_cmd::fixed::U_BG, 12).unwrap();
+        assert_eq!(base.inputs().unwrap().clear_prog.to_vec(), program);
+        // Colour 0 (blue 0x40, opaque), the RGBA16F (the same as halves), the R32F (red, 0).
+        assert_eq!(background(&cap).2, [0xff40_0000, 0, 0x3c00_3404, 0]);
+        assert_eq!(clear_words(BGRA8, [0.0, 0.0, 64.0 / 255.0, 1.0]), Some([0xff40_0000, 0]));
+        assert_eq!(clear_words(RGBA16F, [0.5, -2.0, 0.0, 1.0]), Some([0xc000_3800, 0x3c00_0000]));
+        assert_eq!((clear_words(BGRA8, [0.1, 0.0, 0.0, 1.0]), clear_words(RGBA16F, [0.1; 4]), clear_words(BGRA8, [2.0; 4])), (None, None, None));
+        for (c0, format, want) in [(0, BGRA8, [7, 0, 0, 0]), (2, BGRA8, [0, 7, 0, 0]), (0, RGBA16F, [7, 0, 0, 9])] {
+            let (base, pipes, mut ui, ..) = small(None).unwrap();
+            (ui.format, ui.clear) = (format, [7, 9]);
+            ui.pipes.iter_mut().for_each(|p| p.colour0 = Some(c0));
+            assert_eq!(background(&build(&base, &pipes, &ui, None).unwrap().snap).2, want, "tile word {c0}");
+        }
+    }
+
+    /// all1, submit 196: one draw over the left half of a `dontcare` pass. What neither drew is no difference; what only Vulkan drew is.
+    #[test]
+    fn what_no_draw_covers_is_no_difference() {
+        let mark = UNDRAWN.to_le_bytes();
+        let theirs = [[1, 2, 3, 4], [0; 4], [0; 4], [9; 4]].concat();
+        let mut ours = [[1, 2, 3, 4], mark, [5; 4], mark].concat();
+        assert_eq!(unmark(&theirs, &mut ours, 4), 1);
+        assert_eq!(ours, [[1, 2, 3, 4], [0; 4], [5; 4], mark].concat());
+        let mut ours = [mark; 4].concat();
+        assert_eq!((unmark(&[0; 16], &mut ours, 8), ours), (2, vec![0; 16]));
+        // As the tile holds it and as memory does, red and blue exchanged, it is one word.
+        assert_eq!([mark[2], mark[1], mark[0], mark[3]], mark);
+    }
+
     /// The larger targets lie over nothing the compiles need: the driver's constants, whose addresses are the process's.
     #[test]
     fn the_larger_targets_are_clear_of_the_compiles() {
@@ -1788,6 +1943,74 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// [`TILES_DRAWN`] is no more than what a pass had that ran and came out equal, among the dumped jobs of all runs.
+    #[test]
+    fn most_tiles_drawn() {
+        let Ok(d) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
+        let Ok(runs) = std::fs::read_dir(PathBuf::from(d).join("hybrid/shadow1/out")) else { return println!("SKIP: no runs") };
+        let mut seen: Vec<(u64, u64, u64, usize, String)> = Vec::new();
+        for run in runs.flatten().map(|r| r.path()) {
+            let Ok(log) = std::fs::read(run.join("log.txt")) else { continue };
+            let log = String::from_utf8_lossy(&log);
+            let clean = log.contains(": EQUAL") && !log.contains(": DIFFERENT") && !log.contains("ui: STOP");
+            for job in std::fs::read_dir(run.join("smelt-ui")).into_iter().flatten().flatten().map(|j| j.path()) {
+                let name = job.file_name().unwrap().to_string_lossy().into_owned();
+                if !(name.starts_with("equal") || clean && name == "last") { continue }
+                let Ok(s) = Snapshot::load_tri(&job) else { continue };
+                let Ok(r) = multi::read(&|a, k| rd(&s, a, k), STREAM) else { continue };
+                let p = r.pass;
+                let l = asks(p.draws.iter().map(|d| (&p.pipes[d.pipe], per_instance(d.topology, d.count), d.instances as u64, d.scissor))).unwrap();
+                seen.push((l.tiles, l.corners, p.draws.iter().map(|d| d.instances as u64 * per_instance(d.topology, d.count)).sum(), p.draws.len(), job.display().to_string()));
+            }
+        }
+        seen.sort();
+        for x in seen.iter().rev().take(6) { println!("LOAD {} tiles, {} bytes of corners, {} triangles, {} draws: {}", x.0, x.1, x.2, x.3, x.4) }
+        let Some(most) = seen.last() else { return println!("SKIP: no dumped jobs") };
+        assert!(TILES_DRAWN <= most.0);
+    }
+
+    /// No pass goes to the GPU that has more corners, or tiles under its scissors, than one that came out equal. No run can switch that off.
+    #[test]
+    fn a_pass_larger_than_any_that_drew_is_refused() {
+        let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+        assert_eq!(pipes.drawn, (1078, 109_060));
+        let mut d = ui.draws[0].clone();
+        (d.scissor, d.index, d.topology, d.count) = (Rect { x: 0, y: 0, w: 780, h: 1740 }, None, Topology::Strip, 4);
+        let mut of = |pipes: &Pipes, draws: Vec<Draw>| { ui.draws = draws; build(&base, pipes, &ui, None).map(|_| ()).map_err(|e| e.split(": ").nth(1).unwrap().to_owned()) };
+        let with = |instances: u32, r: Rect| Draw { instances, scissor: r, ..d.clone() };
+        let tile = Rect { x: 0, y: 0, w: 32, h: 32 };
+        // 269 x 4 corners are 1076; one more instance is over. The same whether as instances or as draws.
+        assert_eq!((of(&pipes, vec![with(269, tile)]), of(&pipes, vec![with(270, tile)])), (Ok(()), Err("ui-corners".into())));
+        assert_eq!((of(&pipes, vec![with(1, tile); 269]), of(&pipes, vec![with(1, tile); 270])), (Ok(()), Err("ui-corners".into())));
+        // The whole screen is 1375 tiles: 79 times 1375 are 108,625.
+        assert_eq!((of(&pipes, vec![with(79, d.scissor)]), of(&pipes, vec![with(80, d.scissor)])), (Ok(()), Err("ui-tiles".into())));
+        // A run that asks for more triangles does not get more of these.
+        pipes.triangles = u64::MAX;
+        assert_eq!(of(&pipes, vec![with(270, tile)]), Err("ui-corners".into()));
+    }
+
+    /// Over 1000 triangles a pass must also fit the parameter memory, by its own words.
+    #[test]
+    fn a_large_pass_must_fit_the_parameter_memory() {
+        let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+        (pipes.triangles, pipes.drawn) = (u64::MAX, (u64::MAX, u64::MAX));
+        let mut d = ui.draws[0].clone();
+        let one = triangles(&ui.draws[..1]);
+        (d.scissor, d.instances) = (Rect { x: 0, y: 0, w: 16, h: 16 }, (1200 / one) as u32);
+        let words = outputs(&ui.pipes[d.pipe].compiled.pipeline).unwrap();
+        ui.draws = vec![d.clone()];
+        assert_eq!(Load::of(&ui.pipes, &ui.draws), Ok(Load { corners: 12 * words * (1200 / one * one), tiles: 1200 / one }));
+        assert!(build(&base, &pipes, &ui, None).is_ok());
+        // With as many output words as the block can say, 3000 triangles are too much.
+        (ui.draws[0].scissor, ui.draws[0].instances) = (d.scissor, (3000 / one) as u32);
+        ui.pipes[d.pipe].compiled.pipeline.vertex[0] |= 0x1f << 19;
+        assert!(build(&base, &pipes, &ui, None).is_err_and(|e| e.starts_with("refused: ui-parameters: up to")));
+        ui.pipes[d.pipe].compiled.pipeline.vertex[0] = 0;
+        assert!(build(&base, &pipes, &ui, None).is_err_and(|e| e.starts_with("refused: ui-parameters: vertex block")));
+        assert_eq!([Rect { x: 31, y: 0, w: 2, h: 1 }, Rect { x: 0, y: 0, w: 780, h: 1740 }, Rect { x: 5, y: 5, w: 0, h: 9 }].map(tiles_of), [2, 25 * 55, 0]);
+        for n in 4..=12 { if let Some(h) = smelt_cmd::draws::vertex_header(n) { assert_eq!((h >> 19 & 0x1f, h >> 24), (n, 8)) } }
+    }
+
     /// The limit is 1000 unless a run asks for more, and what it asks for has an end.
     #[test]
     fn the_triangle_limit_moves_only_by_a_switch() {
@@ -1796,12 +2019,14 @@ pub(crate) mod tests {
         let one = triangles(&ui.draws[..1]);
         let mut of = |pipes: &Pipes, n: u64| {
             ui.draws = vec![d.clone(); 2];
+            ui.draws[1].scissor = Rect { x: 0, y: 0, w: 32, h: 32 };
             ui.draws[1].instances = (n / one) as u32 - 1;
             assert_eq!(triangles(&ui.draws), n / one * one);
             build(&base, pipes, &ui, None).map(|_| ()).map_err(|e| e.split(" (").next().unwrap().to_owned())
         };
         let over = |r: Result<(), String>| r.is_err_and(|e| e.starts_with("refused: ui-limit"));
         assert_eq!(pipes.triangles, 1000);
+        pipes.drawn = (u64::MAX, u64::MAX);
         assert_eq!(of(&pipes, 990), Ok(()));
         assert!(over(of(&pipes, 1100)));
         pipes.triangles = 2000;
