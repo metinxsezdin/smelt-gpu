@@ -21,7 +21,7 @@
 //! - `SMELT_UI_SHARED=1`: a pass that came out equal once more with iOS's own textures in place (`uishared`).
 //! - `SMELT_UI_TURN=beside|into` (feature `turn`, with `SMELT_SHARED_TURN=1|instead`): a pass whose shape came out equal by copies gets a turn
 //!   with iOS's own pictures while Vulkan waits (`turn`): compared in memory of ours; `into`: once that was equal too, drawn into iOS's image,
-//!   over Vulkan's picture or, with `instead`, in Vulkan's stead; `dry` (with `instead`): drawn there, compared by the CPU, and drawn again by
+//!   in Vulkan's stead (`instead` alone; never over Vulkan's picture); `dry` (with `instead`): drawn there, compared by the CPU, and drawn again by
 //!   Vulkan, for as many passes as come. With `into` and `instead` each shape goes dry until it was equal there and changed something. A shape that loads needs `SMELT_UI_LOAD=1` for its comparison. With
 //!   `SMELT_SHARED_SOURCES=1` a turn after a pass brings copies of the textures that are not in shared memory.
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, up to three `bad-N` and four `equal-N` with both pictures.
@@ -707,8 +707,7 @@ impl Ui {
         }
         let (kind, what) = match writes && !s.barred.contains(&p.shape) && s.equal_in_place.contains(&in_place(&p, rec)) {
             true if aside => (TurnKind::Instead, Use::Instead),
-            // A dry one leaves nothing of ours: it needs Vulkan's pass behind it.
-            true if !self.settings.dry => (TurnKind::After, Use::Over),
+            // Over Vulkan's finished picture nothing would repair a job that breaks off, and nothing looks at what it left.
             true => return None,
             false => (TurnKind::After, Use::Compare),
         };
@@ -1365,9 +1364,9 @@ impl Worker {
             Ok(())
         };
         let equal = { let s = ui.state(); !s.barred.contains(&p.shape) && s.equal_in_place.contains(&in_place(p, &t.record)) };
-        let end = if ui.settings.turn == Some(true) && equal {
+        let end = if ui.settings.turn == Some(true) && equal && !turn.vulkan_drew() {
             // In Vulkan's stead only what was right in iOS's image while Vulkan drew behind it.
-            let dry = !turn.vulkan_drew() && (ui.settings.dry || !ui.state().equal_dry.contains(&in_place(p, &t.record)));
+            let dry = ui.settings.dry || !ui.state().equal_dry.contains(&in_place(p, &t.record));
             let what = format!("into iOS's own image, {:?} Vulkan's pass{}", turn.kind(), if dry { ", dry" } else { "" });
             let intos = &self.intos;
             crate::turn::into(&m, &t.record, p, &mut || describe(), equal, turn, self.cpu, dry, &mut |job: &Prepared| {
@@ -2013,11 +2012,16 @@ pub(crate) mod tests {
             // In Vulkan's stead the first goes dry: into our memory, then into iOS's.
             let jobs = match (writes, aside) {
                 (false, _) => vec![beside, beside],
-                (true, false) => vec![beside, into],
+                // Not set aside: no turn into iOS's image at all.
+                (true, false) => vec![beside],
                 (true, true) => vec![beside, "import 40 kick import 30 import 40 kick", into],
             };
             let last = jobs.len() as u32 + 2;
             for (n, job) in (2..).zip(jobs.into_iter().chain([""])) {
+                if writes && !aside && n > 2 {
+                    assert_eq!(ui.turned(9000, &c.rec, aside), None, "proved in place, and Vulkan's picture is there");
+                    break;
+                }
                 let want = if n == 2 { After } else { kind };
                 seen.lock().unwrap().order.clear();
                 let (turns, events) = (offload::Turns::new(Duration::from_secs(1), true), Arc::new(Events::default()));

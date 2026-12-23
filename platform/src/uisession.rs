@@ -818,7 +818,8 @@ impl Slot {
         self.into = None;
         lap("invalidate");
         // Of a job that is timed one page, whatever the settings: all of a slot takes 5 to 7 ms on the phone, and the burst's end reads it.
-        self.unlooked = Some(read && (self.settings.look || self.jobs <= LEARN || self.jobs.is_power_of_two()));
+        // A job into another driver's image is no timed one, though it filled nothing.
+        self.unlooked = Some((read || self.target.is_none()) && (self.settings.look || self.jobs <= LEARN || self.jobs.is_power_of_two()));
         if !self.waited_for {
             self.look_once();
             lap("look");
@@ -1554,7 +1555,7 @@ mod tests {
             for (ask, kicks) in [(&late as &Ask, 0), (&good, 1), (&late, 1), (&good, 2)] {
                 let r = s.submit(&open, &Job { desc: d, snap, fill: into.is_none().then_some(0x5a), before: None, after: &[], anew: false, beside: Beside { into, ask: Some(ask), ..Beside::default() } });
                 match r {
-                    Ok(t) => { s.wait(t).unwrap(); assert!(s.slots.iter().any(|s| s.unlooked.is_some())); s.look_due(); assert!(s.slots.iter().all(|s| s.unlooked.is_none())); s.release(t) }
+                    Ok(t) => { s.wait(t).unwrap(); assert!(s.slots.iter().any(|s| s.unlooked == Some(true)), "all of it, into {into:?}"); s.look_due(); assert!(s.slots.iter().all(|s| s.unlooked.is_none())); s.release(t) }
                     Err(e) => assert!(e == ExecError::Late("late".into()) && e.unsent()),
                 }
                 assert!(!s.ended() && s.slots.iter().all(|s| s.into.is_none() && matches!(s.state, State::Free)));
