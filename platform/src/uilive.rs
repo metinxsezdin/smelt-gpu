@@ -81,6 +81,8 @@ pub struct Plan {
     pub load: bool,
     /// Colour 0's load action is dontCare.
     pub undefined: bool,
+    /// What it is cleared to otherwise (`uipass::clear_words`).
+    pub clear: [u32; 2],
     pub pipelines: Vec<Arc<RecPipeline>>,
     pub draws: Vec<uipass::Draw>,
     pub buffers: Vec<u64>,
@@ -158,19 +160,19 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         BGRA8 => true,
         // As it ran: the display's pass, alone and of undefined contents.
         RGBA8 => formats.len() == 1 && c0.load != LOAD && c0.load != CLEAR,
-        // As it was captured, and all of iOS's are so.
-        RGBA16F => formats[1..] == [(1, 115)] && (c0.load == LOAD || c0.load == CLEAR),
+        // As it was captured; alone it is the same job, whose other tile words nobody reads.
+        RGBA16F => matches!(formats[1..], [] | [(1, 115)]),
         _ => false,
     };
     if !taken {
-        return no(&format!("ui-target-format:{}", t0.pixel_format), format!("{}x{}", t0.width, t0.height));
+        return no(&format!("ui-target-format:{}", t0.pixel_format), format!("{}x{} load {} store {} with {formats:?}, {} samples", t0.width, t0.height, c0.load, c0.store, t0.sample_count));
     }
     // What the 3-target layout holds behind colour 0 (`passes::ios_attachments`), none of it ever stored.
     if !matches!(formats[1..], [] | [(1, 115)] | [(1, 115), (2, 55)]) {
         return no("ui-attachments", format!("{formats:?}"));
     }
     if t0.texture_type != 2 || t0.sample_count > 1 {
-        return no("ui-samples", format!("colour 0 of type {}, {} samples", t0.texture_type, t0.sample_count));
+        return no("ui-samples", format!("colour 0 of type {}, {} samples, {}x{} load {} store {} with {formats:?}", t0.texture_type, t0.sample_count, t0.width, t0.height, c0.load, c0.store));
     }
     let level = target_level(rec);
     if level > 0 && (level as u64 >= t0.mipmap_level_count || c0.load == LOAD) {
@@ -189,11 +191,12 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     if colors[1..].iter().any(|c| c.load == LOAD) {
         return no("ui-load", "colour 1 or 2 is loaded");
     }
-    if colors.iter().any(|c| c.load == CLEAR && c.clear.iter().any(|&x| f64::from_bits(x) != 0.0)) {
+    let clear = uipass::clear_words(t0.pixel_format, if c0.load == CLEAR { c0.clear.map(f64::from_bits) } else { [0.0; 4] });
+    let (Some(clear), false) = (clear, colors[1..].iter().any(|c| c.load == CLEAR && c.clear.iter().any(|&x| f64::from_bits(x) != 0.0))) else {
         return no("ui-clear-colour", format!("{:?}", colors.iter().map(|c| c.clear.map(f64::from_bits)).collect::<Vec<_>>()));
-    }
+    };
 
-    let mut out = Plan { width, height, level, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
+    let mut out = Plan { width, height, level, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, clear, pipelines: vec![], draws: vec![], buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
     let mut pushes: Vec<Push> = Vec::new();
     let mut pipe: Option<usize> = None;
     let mut buffers: HashMap<(Stage, u64), (u64, u64)> = HashMap::new();
@@ -821,6 +824,8 @@ struct Worker {
     reload: Option<Reload>,
     pipes: Pipes,
     made: Vec<Pipe>,
+    /// By the number of a pipeline in `made`: when it was last used, or None: it made room for others.
+    used: Vec<Option<Instant>>,
     grab: Grab,
     /// The vendor driver's memory now ([`crate::vgrab_phone::read_words`]).
     words: Words,
@@ -1029,7 +1034,12 @@ impl Worker {
             match (self.grab)(p) {
                 Ok(f) => {
                     let Some(push) = &p.push else { return no("ui-push", name) };
-                    let mut made = self.pipes.add(&f, crate::bridge::push(push)).map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
+                    let mut made = self.pipes.add(&f, crate::bridge::push(push));
+                    if made.as_ref().is_err_and(|e| e.starts_with(crate::manydraws::FULL)) {
+                        self.make_room();
+                        made = self.pipes.add(&f, crate::bridge::push(push));
+                    }
+                    let mut made = made.map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
                     if made.colour0.is_none() && t + 1 < crate::vendorgrab::MAX_RETRIES {
                         last = "its pass's end-of-tile program is not in the dump".into();
                         continue;
@@ -1038,6 +1048,7 @@ impl Worker {
                     self.lost = 0;
                     crate::uiown::replace(&mut self.pipes, &mut made, p);
                     self.made.push(made);
+                    self.used.push(Some(Instant::now()));
                     return Ok(self.made.len() - 1);
                 }
                 Err(e) if e.starts_with(RETRY) || crate::vendorgrab::may_pass(&e) => last = e,
@@ -1046,6 +1057,20 @@ impl Worker {
         }
         self.lost += 1;
         no(BUSY, format!("{name}: {last}"))
+    }
+
+    /// The pipelines not used for longest make room for others, many at once: each new use of an old address costs every slot of the session. They are
+    /// asked for again when a pass comes that has them (from the kept compiles, where there are such).
+    fn make_room(&mut self) {
+        let mut old: Vec<(Instant, usize)> = self.used.iter().enumerate().filter_map(|(i, at)| Some(((*at)?, i))).collect();
+        old.sort();
+        old.truncate((old.len() / 4).clamp(1, 32));
+        for &(_, i) in &old {
+            self.pipes.drop(&self.made[i]);
+            self.used[i] = None;
+        }
+        say!("the program areas are full: {} of {} pipelines make room", old.len(), self.made.len());
+        self.ui.state().compiles.retain(|(_, c)| !matches!(c, Compile::Done(i) if old.iter().any(|o| o.1 == *i)));
     }
 
     /// [`wait_levels`], and what a copy of level 0 alone tells of the hook: no pass with levels is asked for again.
@@ -1062,6 +1087,10 @@ impl Worker {
         let ui = Arc::clone(&self.ui);
         if let Some(why) = ui.state().over.clone() {
             return no("ui-over", why);
+        }
+        for &i in &t.pipes {
+            let Some(at) = &mut self.used[i] else { return no("ui-room", "one of its pipelines made room for others since") };
+            *at = Instant::now();
         }
         #[cfg(feature = "turn")]
         if let Some(turn) = t.record.turn.clone() {
@@ -1099,7 +1128,7 @@ impl Worker {
         }
         lap("copies");
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
-        let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
+        let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
         if crate::uiown::idle(&self.pipes, &pass, ui.state().equal_clears[0]) {
             return no("ui-own-none", "no program of ours in the pass");
@@ -1166,10 +1195,13 @@ impl Worker {
         };
         lap("picture");
         crate::uiown::report(&self.pipes, n, &pass, laid.is_some(), &ours);
-        let d = if half { difference_half(&theirs, &ours, p.width) } else { difference(&theirs, &ours, p.width) };
+        let mut seen = ours.clone();
+        let bare = if p.undefined { uipass::unmark(&theirs, &mut seen, pixel) } else { 0 };
+        let d = if half { difference_half(&theirs, &seen, p.width) } else { difference(&theirs, &seen, p.width) };
         let (colours, filled) = content(&theirs, pixel);
         let count = theirs.len() / pixel;
         lap("compare");
+        if bare > 0 { say!("submit {n}: {bare} of {count} pixels of a pass with undefined contents are covered by no draw: not compared") }
         if let Some(l) = uisession::line() { say!("submit {n}: {l}") }
         let moved = if d.pixels == 0 { 0 } else {
             // Buffers written between the end of the pass on the GPU and now.
@@ -1247,7 +1279,7 @@ impl Worker {
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let made = &self.made;
         // Read as Vulkan waits: the commit has brought the buffers up to date.
-        let describe = || Ok(uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
+        let describe = || Ok(uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
             draws: p.draws.clone(), buffers: crate::turn::buffers(&t.record, p)?, textures: crate::turn::textures(&t.record, p)?, samplers: samplers.clone() });
         let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
         let mut count = |what: &str| {
@@ -1405,7 +1437,7 @@ pub fn install() {
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, lost: 0, bad_dumps: 0, good_dumps: 0 };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, lost: 0, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -1520,7 +1552,7 @@ pub(crate) mod tests {
     fn start_with(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings, pipes: Pipes, reload: Option<Reload>) -> (UiExec, Arc<Ui>) {
         let (to, from) = std::sync::mpsc::channel();
         let ui = Arc::new(Ui::new(settings, sampled, to));
-        let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], grab: Box::new(move |_| Ok(found.clone())),
+        let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], used: vec![], grab: Box::new(move |_| Ok(found.clone())),
             words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()),
             look: |fd, n| (fd == 30 || fd == 40).then(|| {
                 let mut b = vec![if fd == 30 { 0x5a } else { 7 }; n as usize];
@@ -1704,9 +1736,10 @@ pub(crate) mod tests {
         assert_eq!((good.format, good.shape.ends_with(" clear atts=2 half"), good.undefined), (115, true, false));
         assert!(plan(&of(832, 1792, vec![]), sampled).unwrap().shape.ends_with(" half wide"));
         let class = |change: &dyn Fn(&mut PassRecord)| { let mut r = of(64, 48, vec![]); change(&mut r); plan(&r, sampled).map_err(|n| n.0).err().unwrap_or_default() };
-        assert_eq!(class(&|r| r.colors[0].load = 0), "ui-target-format:115");
-        assert_eq!(class(&|r| r.colors.truncate(1)), "ui-target-format:115");
-        assert_eq!(class(&|r| r.colors[0].clear[3] = 1f64.to_bits()), "ui-clear-colour");
+        assert_eq!(class(&|r| r.colors[0].load = 0), "");
+        assert_eq!(class(&|r| r.textures.get_mut(&2).unwrap().pixel_format = 55), "ui-target-format:115");
+        assert_eq!(class(&|r| r.colors[0].clear[3] = 1f64.to_bits()), "");
+        assert_eq!(class(&|r| r.colors[0].clear[3] = 0.1f64.to_bits()), "ui-clear-colour");
         assert_eq!(class(&|r| r.textures.get_mut(&1).unwrap().width = 833), "ui-size");
 
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
@@ -2113,7 +2146,9 @@ pub(crate) mod tests {
             ("ui-store", class(&|r| r.colors[0].store = 0)),
             ("ui-store", class(&|r| r.colors[1].store = 1)),
             ("ui-load", class(&|r| r.colors[1].load = 1)),
-            ("ui-clear-colour", class(&|r| r.colors[0].clear[3] = 1f64.to_bits())),
+            ("", class(&|r| r.colors[0].clear[3] = 1f64.to_bits())),
+            ("ui-clear-colour", class(&|r| r.colors[0].clear[3] = 0.1f64.to_bits())),
+            ("ui-clear-colour", class(&|r| (r.colors[1].load, r.colors[1].clear[3]) = (2, 1f64.to_bits()))),
             ("ui-texture-format:542", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
             ("", class(&|r| { with_levels(r, true); })),
             ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().pixel_format = 115 })),

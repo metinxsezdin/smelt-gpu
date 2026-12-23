@@ -7,7 +7,7 @@
 //!
 //! - **Target.** The linear 780x1740 one that ran, or one of 832x1792 for a pass that does not fit ([`target_for`]). A smaller pass draws into its
 //!   corner: its viewport and scissor are its own.
-//! - **RGBA16F as colour 0**, with RGBA16F behind it and nothing else, loaded or cleared to zero (all of iOS's, and what capui1 `h_*` captured). The
+//! - **RGBA16F as colour 0**, with RGBA16F behind it and nothing else, loaded or cleared (all of iOS's, and what capui1 `h_*` captured), or alone. The
 //!   job is the BGRA8 one but for the target's own words, the stored tile word and its format, and, loaded, the background's ([`HALF_LOAD`]).
 //! - **Attachments.** Always a pass of 4 tile words, as pm4's (but for [`RGBA8`]'s). Which of them is colour 0 the pipelines say ([`Pipe::colour0`]): the vendor keeps
 //!   it at word 2 where RGBA16F lies behind it, at 0 where it is alone. The end-of-tile program stores that word. (The first run, ui1, stored
@@ -79,9 +79,10 @@ pub(crate) const DATA_VA: u64 = 0x80_1100_0000;
 const DATA_END: u64 = 0x80_4000_0000;
 /// PDS data goes behind the base pass's own, in the same buffer.
 const PDS_DATA: (u64, u64) = (0xda_0002_1000, 0xda_0004_0000);
-/// Programs: PDS and USC code in buffers of their own, 0xed entries the base leaves zero, below 0x1a9: iOS's own passes name entries up to
-/// 0x1a8, and how wide the state word's index is was not measured.
-pub const ARENA: Arena = Arena { pds: (0xda_0010_0000, 0xda_0012_0000), usc: (0xe0_0040_0000, 0xe0_0060_0000), entries: (0x100, 0x1a9) };
+/// Programs: PDS and USC code in buffers of their own, 0xed entries the base leaves zero (pm4 has 0 to 0xd1), below 0x1a9: iOS's own passes name
+/// entries up to 0x1a8, and how wide the state word's index is was not measured. Its PDS code goes up to 0xda00454580. That is room for some 215
+/// pipelines; then those not used for longest make room (`Programs::release`): all2 had 214.
+pub const ARENA: Arena = Arena { pds: (0xda_0010_0000, 0xda_0020_0000), usc: (0xe0_0040_0000, 0xe0_0060_0000), entries: (0xd2, 0x1a9) };
 const FLAGS: u64 = 0x333;
 /// The most bytes in one buffer (`render` takes no larger one).
 const PART: u64 = 0x10_0000;
@@ -128,6 +129,20 @@ impl Pipes {
     /// The pipeline of a scratch draw (`vcown::find_programs`) described by `push`.
     pub fn add(&mut self, f: &VendorFound, push: Push) -> Result<Pipe, String> {
         let compiled = self.programs.add(f)?;
+        let places = compiled.places.clone();
+        self.described(f, push, compiled).inspect_err(|_| self.programs.release(&places))
+    }
+
+    /// `pipe` is used no more: others may get its programs' room.
+    pub fn drop(&mut self, pipe: &Pipe) {
+        self.programs.release(&pipe.compiled.places);
+        if let Some(o) = &pipe.own {
+            self.programs.release(&[o.entry.0, o.start.0, o.iterators.0, o.program.0]);
+            if let Some((_, d)) = &o.data { self.programs.release(&[d.0]) }
+        }
+    }
+
+    fn described(&self, f: &VendorFound, push: Push, compiled: Compiled) -> Result<Pipe, String> {
         // The description is of this very program: each stage loads the bytes it names.
         let p = &compiled.pipeline;
         let first = |d: &[multi::Dma]| d.iter().find_map(|d| match d.src { Src::Push(o) => Some((o as u64, d.words)), _ => None });
@@ -261,7 +276,10 @@ pub struct Ui {
     /// It is loaded: the target holds its earlier contents before the submit.
     pub load: bool,
     /// Its earlier contents are nobody's (load action dontCare): the pass is cleared to [`UNDRAWN`], so what no draw touched shows.
+    /// To draw in Vulkan's place set this false and `clear` to zeros: that is what the runtime leaves there.
     pub undefined: bool,
+    /// What it is cleared to otherwise, as the tile holds it ([`clear_words`]).
+    pub clear: [u32; 2],
     pub pipes: Vec<Pipe>,
     pub draws: Vec<Draw>,
     pub buffers: Vec<Arc<Vec<u8>>>,
@@ -428,7 +446,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if ui.width == 0 || ui.height == 0 || ui.width > WIDE.0 || ui.height > WIDE.1 {
         return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, WIDE.0, WIDE.1));
     }
-    if !match ui.format { BGRA8 => true, RGBA8 => !ui.load && ui.undefined, RGBA16F => !ui.undefined, _ => false } {
+    if !match ui.format { BGRA8 => true, RGBA8 => !ui.load && ui.undefined, RGBA16F => true, _ => false } {
         return Err(format!("refused: ui-target-format: MTLPixelFormat {}", ui.format));
     }
     if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
@@ -684,6 +702,11 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
     if ui.undefined && !ui.load {
         // Every tile word the same, so it does not matter which one colour 0 is.
         blocks.iter_mut().filter(|b| b.name == "clear values").for_each(|b| b.words.fill(UNDRAWN));
+    } else if !ui.load && ui.clear != [0; 2] {
+        let b = blocks.iter_mut().find(|b| b.name == "clear values" && b.words.len() == 4).ok_or("refused: ui-pass: no clear values")?;
+        let at = |word: u32| CLEAR_AT.get(word as usize).copied().ok_or_else(|| format!("refused: ui-tile: a clear at tile word {word}"));
+        b.words[at(c0)?] = ui.clear[0];
+        if ui.format == RGBA16F { b.words[at(c0 + 1)?] = ui.clear[1] }
     }
     *snap = assemble_on(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?.0;
     // The end-of-tile program names the target, which `ReplayKicker::finish` writes; `check` reads that one itself.
@@ -703,9 +726,35 @@ fn store(format: u64, c0: u32) -> [(u64, u32); 2] {
     [(STORE, b | (c0 & 1) << 22 | (c0 >> 1 & 1) << 20 | (c0 >> 2 & 1) << 27), (STORE + 8, d)]
 }
 
-/// What a pass with undefined contents is cleared to. Not the target's filling before a submit (0x5a5a5a5a): the two and zero tell what
+/// Which of the four clear values pm4's clear program puts into tile words 0 to 3. The vendor keeps the values in slot order (capshare1 `p3_clr_*`,
+/// 3 sizes: colour 0, both words of the RGBA16F, the R32F), its pass has those at words 0, 2 and 3, and 1, and its clear program is pm4's.
+const CLEAR_AT: [usize; 4] = [0, 3, 1, 2];
+
+/// Colour 0's clear as the tile holds it: red in the low byte, or red and green, blue and alpha as halves. None: the format cannot hold it exactly,
+/// and how the vendor rounds was not measured (capfmt81: a half is cut off, not rounded).
+pub fn clear_words(format: u64, clear: [f64; 4]) -> Option<[u32; 2]> {
+    let byte = |c: f64| { let x = c * 255.0; ((0.0..=255.0).contains(&x) && (x - x.round()).abs() < 1e-3).then_some(x.round() as u32) };
+    // Exact: the bits of the f64 with 10 of its fraction's and an exponent of a normal half, or zero.
+    let half = |c: f64| {
+        let (b, e) = (c.to_bits(), (c.to_bits() >> 52 & 0x7ff) as i64 - 1023 + 15);
+        let sign = (b >> 63 << 15) as u32;
+        if c == 0.0 { Some(sign) } else if (1..31).contains(&e) && b << 22 == 0 { Some(sign | (e as u32) << 10 | (b >> 42 & 0x3ff) as u32) } else { None }
+    };
+    let [r, g, b, a] = clear;
+    if format == RGBA16F { return Some([half(r)? | half(g)? << 16, half(b)? | half(a)? << 16]) }
+    Some([byte(r)? | byte(g)? << 8 | byte(b)? << 16 | byte(a)? << 24, 0])
+}
+
+/// What a pass with undefined contents is cleared to: the same with red and blue exchanged. Not the target's filling before a submit (0x5a5a5a5a): the two and zero tell what
 /// was never written, what no draw covered, and what a draw wrote as zero.
-pub const UNDRAWN: u32 = 0x5a00_ff5a;
+pub const UNDRAWN: u32 = 0x5a00_ff00;
+
+/// The pixels of `ours`, of a pass with undefined contents, that still hold [`UNDRAWN`] where Vulkan has zeros: no draw of either covered them, so they
+/// say nothing about ours. They become zeros; how many. A mark where Vulkan drew something stays: a draw of ours is missing there.
+pub fn unmark(theirs: &[u8], ours: &mut [u8], pixel: usize) -> usize {
+    let marked = |p: &[u8]| p.as_chunks::<4>().0.iter().all(|w| u32::from_le_bytes(*w) == UNDRAWN);
+    theirs.chunks_exact(pixel).zip(ours.chunks_exact_mut(pixel)).filter(|(t, o)| marked(o) && t.iter().all(|&b| b == 0)).map(|(_, o)| o.fill(0)).count()
+}
 
 /// The loaded target's image state, and the word that names it.
 pub const LOAD_STATE: u64 = 0xf0_4001_1000;
@@ -1361,7 +1410,7 @@ pub(crate) mod tests {
         }
         let known: Vec<usize> = which.iter().flatten().copied().collect();
         if known.is_empty() { return Err("no pipeline with a recorded compile") }
-        let mut ui = Ui { width: 0, height: 0, format: BGRA8, load: false, undefined: false, pipes: known.iter().map(|&k| kept[k].pipe.clone()).collect(), draws: vec![],
+        let mut ui = Ui { width: 0, height: 0, format: BGRA8, load: false, undefined: false, clear: [0; 2], pipes: known.iter().map(|&k| kept[k].pipe.clone()).collect(), draws: vec![],
             buffers: vec![], textures: vec![], samplers: vec![] };
         // First, as the buffers of one draw may lie next to the indices of another.
         let vertices = r.draws.iter().flat_map(|d| &d.buffers).map(|b| (b.size as u64).min(0x1000) / b.stride.max(1) as u64).min().unwrap_or(16);
@@ -1691,7 +1740,7 @@ pub(crate) mod tests {
         let draw = Draw { pipe: 0, buffers, textures, samplers: BTreeMap::new(), topology: Topology::Strip, index: None, count: 4, instances: 1, first: 0, base_vertex: 0,
             scissor: Rect { x: 0, y: 0, w: 780, h: 1740 }, viewport: TARGET };
         let texture = Texture { format: 80, swizzle: [2, 3, 4, 5], width: 780, height: 1740, word: 0x0050_0d24, levels: 1, bytes: Arc::new(vec![7; 780 * 1740 * 4]) };
-        let mut ui = Ui { width: 780, height: 1740, format: RGBA8, load: false, undefined: true, pipes: vec![pipe], draws: vec![draw], buffers: vec![Arc::new(vec![0; 0x1000])],
+        let mut ui = Ui { width: 780, height: 1740, format: RGBA8, load: false, undefined: true, clear: [0; 2], pipes: vec![pipe], draws: vec![draw], buffers: vec![Arc::new(vec![0; 0x1000])],
             textures: vec![texture], samplers: vec![] };
         let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         crate::iosgpu::Kicker::set_format(&mut kicker, RGBA8).unwrap();
@@ -1772,6 +1821,40 @@ pub(crate) mod tests {
         let (base, pipes, mut ui, job, desc, s) = small(None).unwrap();
         ui.format = RGBA16F;
         assert!(check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap_err().contains("the target is"));
+    }
+
+    /// A clear lands in colour 0's tile word: pm4's clear program is the one of capshare1's passes, whose values are in slot order.
+    #[test]
+    fn a_clear_goes_to_its_tile_word() {
+        let out = PathBuf::from(std::env::var("PVRSP").unwrap_or_default()).join("capshare1/out");
+        let (Some((_, base)), Ok(cap)) = (base(), Snapshot::load_capture(&out, "p3_clr_780x1740")) else { return println!("SKIP: no pm4 or capshare1") };
+        let program = rd(&cap, smelt_cmd::fixed::U_BG, 12).unwrap();
+        assert_eq!(base.inputs().unwrap().clear_prog.to_vec(), program);
+        // Colour 0 (blue 0x40, opaque), the RGBA16F (the same as halves), the R32F (red, 0).
+        assert_eq!(background(&cap).2, [0xff40_0000, 0, 0x3c00_3404, 0]);
+        assert_eq!(clear_words(BGRA8, [0.0, 0.0, 64.0 / 255.0, 1.0]), Some([0xff40_0000, 0]));
+        assert_eq!(clear_words(RGBA16F, [0.5, -2.0, 0.0, 1.0]), Some([0xc000_3800, 0x3c00_0000]));
+        assert_eq!((clear_words(BGRA8, [0.1, 0.0, 0.0, 1.0]), clear_words(RGBA16F, [0.1; 4]), clear_words(BGRA8, [2.0; 4])), (None, None, None));
+        for (c0, format, want) in [(0, BGRA8, [7, 0, 0, 0]), (2, BGRA8, [0, 7, 0, 0]), (0, RGBA16F, [7, 0, 0, 9])] {
+            let (base, pipes, mut ui, ..) = small(None).unwrap();
+            (ui.format, ui.clear) = (format, [7, 9]);
+            ui.pipes.iter_mut().for_each(|p| p.colour0 = Some(c0));
+            assert_eq!(background(&build(&base, &pipes, &ui, None).unwrap().snap).2, want, "tile word {c0}");
+        }
+    }
+
+    /// all1, submit 196: one draw over the left half of a `dontcare` pass. What neither drew is no difference; what only Vulkan drew is.
+    #[test]
+    fn what_no_draw_covers_is_no_difference() {
+        let mark = UNDRAWN.to_le_bytes();
+        let theirs = [[1, 2, 3, 4], [0; 4], [0; 4], [9; 4]].concat();
+        let mut ours = [[1, 2, 3, 4], mark, [5; 4], mark].concat();
+        assert_eq!(unmark(&theirs, &mut ours, 4), 1);
+        assert_eq!(ours, [[1, 2, 3, 4], [0; 4], [5; 4], mark].concat());
+        let mut ours = [mark; 4].concat();
+        assert_eq!((unmark(&[0; 16], &mut ours, 8), ours), (2, vec![0; 16]));
+        // As the tile holds it and as memory does, red and blue exchanged, it is one word.
+        assert_eq!([mark[2], mark[1], mark[0], mark[3]], mark);
     }
 
     /// The larger targets lie over nothing the compiles need: the driver's constants, whose addresses are the process's.

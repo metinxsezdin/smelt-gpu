@@ -505,7 +505,8 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, theirs: &[
     let stride = 4 * job.desc.row_pixels() as usize;
     match job.kicker.picture(stride * ui.height as usize) {
         Ok(b) => {
-            let ours: Vec<u8> = b.chunks_exact(stride).flat_map(|r| &r[..row]).copied().collect();
+            let mut ours: Vec<u8> = b.chunks_exact(stride).flat_map(|r| &r[..row]).copied().collect();
+            if ui.undefined { uipass::unmark(theirs, &mut ours, 4); }
             End::Compared(difference(theirs, &ours, ui.width), held)
         }
         Err(e) => End::Over(format!("no picture: {e}")),
@@ -772,7 +773,7 @@ pub(crate) mod tests {
                 Texture { format: t.pixel_format as u32, swizzle, width: t.width as u32, height: t.height as u32, word, levels: 1, bytes: Arc::new(bytes) }
             }).collect();
             let samplers = plan.samplers.iter().map(|s| Sampler { entries: [[0x8000_0fff, 0x0012_4500, 0, 0]; 3], word: s.0.word }).collect();
-            let ui = Ui { width: plan.width, height: plan.height, format: BGRA8, load: plan.load, undefined: plan.undefined, pipes: vec![self.pipe.clone(); plan.pipelines.len()], draws: plan.draws.clone(),
+            let ui = Ui { width: plan.width, height: plan.height, format: BGRA8, load: plan.load, undefined: plan.undefined, clear: plan.clear, pipes: vec![self.pipe.clone(); plan.pipelines.len()], draws: plan.draws.clone(),
                 buffers: plan.buffers.iter().map(|b| Arc::new(rec.buffers[b].bytes().unwrap())).collect(), textures, samplers };
             (rec, plan, ui)
         }
