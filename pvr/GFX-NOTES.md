@@ -527,3 +527,28 @@ Every IOCTL line of the logs under `$PVRSP` (307 files with a kick; `out/`-like 
 - iOS's own kicks were never logged: the grabs keep the memory calls and the kick's buffers, not 130.10's input.
 What would show it: a capture with two submits in flight, the second waiting for the first by a semaphore (vendor driver, iOS off); or one log line with the two words in `vendorgrab`'s interposer
 while iOS runs, where passes do depend on each other.
+
+## Making a kick wait for another's fence: what the kernel's source says, and the phone (2026-12-23)
+**It waits** (fence1, fence2: iOS off, `examples/ui_fence.rs`, times by the kernel's clock). In a chain of six full-screen passes, each sampling the one before and all sent within 563 us, each job's TA ended
+2 to 50 us after the 3D before it; without a fence 596 to 2,270 us before that. The pictures are those of the same chain with the CPU waiting. A job behind another takes the GPU 456 to 749 us.
+
+Source: TI `ti-img-rogue-driver` 26.1.6967606, `rgxta3d.c` = `services/server/devices/volcanic/rgxta3d.c`, `bridge.h` = `generated/volcanic/rgxta3d_bridge/common_rgxta3d_bridge.h`. This is a kernel
+interface, not a hardware encoding.
+- **The field.** `hCheckFence` of 130.10 (`bridge.h`:265, byte +176 of the input), a file descriptor of a sync file, reaches the kick as `iCheckTAFence` (`rgxta3d.c`:3612). `hCheckFence3D` (:266, +180) is `iCheck3DFence`.
+- **What it does.** Not -1: `SyncCheckpointResolveFence` turns the descriptor into sync checkpoints (:3970-3984), which are added to what the TA command waits for (:4048-4053, :4676-4680) and go into
+  its firmware command (:5035). A kick with a TA has the 3D behind it, so the whole job waits. The 3D's own fence goes to the partial render's command instead when there is a TA (:4124-4135): we leave it at -1.
+- **When the descriptor cannot be resolved** the kick returns that error (:3985-3990, :5633-5659) before anything is scheduled: nothing was sent.
+- **Not in the source we have:** `SyncCheckpointResolveFence` itself. So what it answers for a wrong number, for a closed one, and for a fence already signalled is not known from here. A closed number is the
+  dangerous one: by then it can be another open file, even another fence. So no number is taken at all: `Fence::after` takes open `Fence`s of ours, asks the kernel for the state of each (SYNC_IOC_FILE_INFO), leaves out those
+  that are done, and refuses one that ended in an error or is no sync file.
+- **Several fences** are merged into one sync file first (SYNC_IOC_MERGE); the vendor's driver merges the two of each kick, 294 of 294.
+
+**When the first job goes wrong**, the second is in the kernel's hands already and cannot be taken back:
+| The first job | The waiting one |
+|---|---|
+| is dropped: its fence comes in time, nothing is drawn (all3) | runs, on a picture that is not there. No fence tells; waiting on the CPU has the same hole. Only looking at the picture does (`uilive`: DROPPED) |
+| hangs, and the firmware resets the GPU | runs after that. Seen: `bisect_2`'s 3D fence came 59 ms after its kick. Whether such a fence ends with an error here is not known |
+| never ends | never starts, and never ends |
+
+So our side holds: jobs are waited for in the order they were given, each at most 300 ms (iOS on) or 1 s (iOS off); the first one late, or with an error in its fence, ends the session, and every job given after it counts as broken,
+whatever its own fence says. Nothing is freed, and nothing more is sent. No job waits for one that did not come before it, so none can wait in a circle. In replace mode the pictures of all of them must be drawn again by Vulkan.

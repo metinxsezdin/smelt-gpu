@@ -25,6 +25,9 @@ use crate::hybrid::{Kicked, Step};
 use crate::iosgpu::{IosBase, ReplayKicker, RELOCATED_TARGET_VA};
 use crate::pvrexec::HostRegion;
 use crate::sync::FenceWait;
+use crate::turn::lap;
+use crate::uimips;
+use crate::uisession::{Ask, Texels};
 use crate::uilive::{difference, Difference, No, Plan};
 use crate::uipass::{self, Checked, Outside, Pipes, Reload, Span, Ui, BGRA8};
 
@@ -55,7 +58,7 @@ pub fn room() -> usize {
 /// A texture's memory as iDroid tells of it, checked: a whole picture in rows that Smelt has the words for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Picture {
-    /// The memory's number: two textures of one number are one memory.
+    /// The memory's number: two textures of one number are one memory. Numbers of [`COPIES`] on are iDroid's buffers of kept copies.
     pub id: u64,
     pub fd: i32,
     /// The whole memory's bytes: it is mapped whole or not at all (importq1).
@@ -66,9 +69,83 @@ pub struct Picture {
     pub height: u32,
     /// `MTLPixelFormat`.
     pub format: u64,
+    /// The first row's first byte in the memory: a page's first. 0 for iOS's own pictures.
+    pub offset: u64,
+}
+
+/// iDroid numbers its images and its exported buffers apart; here the buffers' numbers begin at this.
+const COPIES: u64 = 1 << 63;
+/// Texels of ours made of a kept copy: its number and this.
+const PLACED: u64 = 1 << 62;
+/// The most of them this thread keeps, in bytes.
+const PLACED_MOST: usize = 24 << 20;
+
+/// Texels by their number, each with when it was last used, and the uses so far.
+type Kept = (BTreeMap<u64, (Arc<Vec<u8>>, u64)>, u64);
+thread_local!(static KEPT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new((BTreeMap::new(), 0)) });
+
+/// The levels of `t` as the vendor's texture unit reads them, if a session is there to hold them and iDroid has kept the copy since an earlier pass:
+/// what changes with every pass, as the blur chains do, is placed in its job alone (`uipass`). A copy is placed once, whatever slots it goes to.
+fn placed_copy(t: &RecTexture, levels: u32) -> Option<(u64, Arc<Vec<u8>>)> {
+    let b = t.late.as_ref().filter(|_| levels > 1 && crate::uisession::on())?.wait(Duration::ZERO).ok()?;
+    // Told by iDroid with the changes the feature `turn` stands for.
+    #[cfg(feature = "turn")]
+    let kept = b.kept;
+    #[cfg(not(feature = "turn"))]
+    let kept = { drop(b); None };
+    placed(kept?, || {
+        let (w, h) = (u32::try_from(t.width).ok()?, u32::try_from(t.height).ok()?);
+        let format = u32::try_from(t.pixel_format).ok()?;
+        uimips::refusal(format, w, h, levels).is_none().then_some(())?;
+        let bpp = crate::uipass::texel_bytes(format)?;
+        let rows = crate::uilive::wait_levels(t.late.as_ref()?, (w, h, levels, bpp), std::time::Instant::now()).ok()?;
+        uimips::place(&rows, w, h, levels, bpp).ok()
+    })
+}
+
+/// Whether a job takes the levels of `t` from what a session keeps ([`pictures`]).
+pub(crate) fn is_placed(t: &RecTexture, levels: u32) -> bool {
+    placed_copy(t, levels).is_some()
+}
+
+fn placed(number: u64, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<(u64, Arc<Vec<u8>>)> {
+    KEPT.with_borrow_mut(|(kept, now)| {
+        *now += 1;
+        let bytes = match kept.get_mut(&number) {
+            Some(k) => { k.1 = *now; k.0.clone() }
+            None => {
+                let new = Arc::new(make()?);
+                kept.insert(number, (new.clone(), *now));
+                while kept.len() > 1 && kept.values().map(|k| k.0.len()).sum::<usize>() > PLACED_MOST {
+                    let old = *kept.iter().min_by_key(|k| k.1.1)?.0;
+                    kept.remove(&old);
+                }
+                new
+            }
+        };
+        Some((PLACED | number, bytes))
+    })
 }
 
 impl Picture {
+    /// The copy of `t` that a turn brought, if it lies in memory our job can map and is of one level: rows without gaps, as the job would have
+    /// placed them itself, so its entry is the one of every pass drawn by copies (`uipass`). Its texels never change while the record lives.
+    pub fn of_copy(t: &RecTexture, levels: u32) -> Option<Picture> {
+        let b = t.late.as_ref()?.wait(Duration::ZERO).ok()?;
+        let d = b.dmabuf?;
+        let bpp = uipass::texel_bytes(u32::try_from(t.pixel_format).ok()?)? as u64;
+        let (width, height) = (u32::try_from(t.width).ok()?, u32::try_from(t.height).ok()?);
+        let need = (t.width * bpp * t.height).next_multiple_of(0x1000);
+        let fits = levels == 1 && width > 0 && height > 0 && b.bytes_per_row as u64 == t.width * bpp && d.fd >= 0;
+        (fits && d.offset % 0x1000 == 0 && d.size % 0x1000 == 0 && d.offset + need <= d.size)
+            .then_some(Picture { id: COPIES | d.id, fd: d.fd, size: d.size, row: width, width, height, format: t.pixel_format, offset: d.offset })
+    }
+
+    /// Whether it is one.
+    pub fn is_copy(&self) -> bool {
+        self.id >= COPIES
+    }
+
     /// The picture under `t`; None: its memory is Vulkan's alone.
     pub fn of(t: &RecTexture) -> Result<Option<Picture>, No> {
         let Some(s) = t.shared else { return Ok(None) };
@@ -99,7 +176,7 @@ impl Picture {
         if s.fd < 0 {
             return no("shared-fd", format!("descriptor {}", s.fd));
         }
-        Ok(Some(Picture { id: s.id, fd: s.fd, size: s.size, row: row as u32, width: s.width, height: s.height, format: t.pixel_format }))
+        Ok(Some(Picture { id: s.id, fd: s.fd, size: s.size, row: row as u32, width: s.width, height: s.height, format: t.pixel_format, offset: 0 }))
     }
 
     /// As a colour 0: what the job is made for.
@@ -138,16 +215,27 @@ pub struct Pictures {
     pub target: Result<Picture, No>,
     /// By index into `Plan::textures`; the others are copied.
     pub textures: BTreeMap<usize, Picture>,
+    /// Those with levels that a session keeps placed ([`placed`]): their number and bytes.
+    pub placed: BTreeMap<usize, (u64, Arc<Vec<u8>>)>,
 }
 
 /// What of `rec` lies in shared memory. A shared texture that does not fit what we know refuses the pass.
 pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
     let t0 = rec.colors.iter().find(|c| c.index == 0).and_then(|c| rec.textures.get(&c.texture));
     let Some(t0) = t0 else { return no("shared-none", "no colour 0") };
-    let mut textures = BTreeMap::new();
+    let (mut textures, mut placed) = (BTreeMap::new(), BTreeMap::new());
     for (i, (id, ..)) in plan.textures.iter().enumerate() {
         let Some(t) = rec.textures.get(id) else { return no("ui-texture", "not recorded") };
-        let Some(p) = Picture::of(t)? else { continue };
+        let p = match Picture::of(t)? {
+            Some(p) => p,
+            None => match Picture::of_copy(t, plan.levels[i]) {
+                Some(p) => { textures.insert(i, p); continue }
+                None => {
+                    placed.extend(placed_copy(t, plan.levels[i]).map(|x| (i, x)));
+                    continue;
+                }
+            },
+        };
         // Two textures may be one memory: a view of the target, for one.
         if t0.shared.is_some_and(|s| s.id == p.id) {
             return no("shared-loop", format!("the pass samples its own target's memory ({})", p.id));
@@ -155,7 +243,7 @@ pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
         textures.insert(i, p);
     }
     let target = Picture::of(t0).and_then(|p| p.map_or_else(|| no("shared-none", "colour 0 is Vulkan's alone"), Ok)).and_then(|p| p.target().map(|_| p));
-    Ok(Pictures { target, textures })
+    Ok(Pictures { target, textures, placed })
 }
 
 /// The parts of `uilive`'s worker a job is made from.
@@ -174,12 +262,14 @@ pub struct Prepared {
     /// The TA command, where it is not `build::ta(desc)`.
     pub ta: Vec<u32>,
     pub textures: Vec<(u64, Arc<HostRegion>)>,
+    /// Those of ours that a session keeps.
+    pub texels: Vec<Texels>,
     pub checked: Checked,
 }
 
 /// The vendor's render size with several attachments: rounded up to 8, in the TA command and in the 3D command's size words (all linear
 /// captures with 2 and 3 attachments). The target's own size stays exact.
-fn round_to_8(desc: &Desc, snap: &mut Snapshot) -> Result<Vec<u32>, No> {
+pub(crate) fn round_to_8(desc: &Desc, snap: &mut Snapshot) -> Result<Vec<u32>, No> {
     let mut up = desc.clone();
     (up.target.width, up.target.height) = (desc.target.width.next_multiple_of(8), desc.target.height.next_multiple_of(8));
     let (d3, words) = (snap.parts.get_mut("3D").filter(|w| w.len() * 4 == build::D3_BYTES), build::d3(&up).words);
@@ -192,22 +282,81 @@ fn round_to_8(desc: &Desc, snap: &mut Snapshot) -> Result<Vec<u32>, No> {
     Ok(ta)
 }
 
+/// Where pictures lie in the jobs' address spaces: a memory at the same address in every job, so that a session finds it there again
+/// (`uisession::Beside`).
+struct Places {
+    free: VaAllocator,
+    /// By the memory's number: address, bytes, and the job that last had it.
+    of: BTreeMap<u64, (u64, u64, u64)>,
+    job: u64,
+}
+
+thread_local!(static PLACES: std::cell::RefCell<Option<Places>> = const { std::cell::RefCell::new(None) });
+
+/// The thread's [`Places`], for one job.
+struct Taken(Places);
+
+impl Places {
+    fn take() -> Taken {
+        let mut p = PLACES.take().unwrap_or_else(|| Places { free: VaAllocator::new(GUEST_WINDOW.0, GUEST_WINDOW.1), of: BTreeMap::new(), job: 0 });
+        p.job += 1;
+        Taken(p)
+    }
+}
+
+impl Taken {
+    /// Where memory `id` of `size` bytes lies. Those named longest ago make room, never one of this job. None: there is none.
+    fn of(&mut self, id: u64, size: u64) -> Option<u64> {
+        let p = &mut self.0;
+        if let Some(at) = p.of.get_mut(&id).filter(|at| at.1 == size) {
+            at.2 = p.job;
+            return Some(at.0);
+        }
+        // A number stands for one memory, whose size does not change; if it did, the old place is not this one's.
+        if let Some(old) = p.of.remove(&id) {
+            p.free.free(old.0);
+        }
+        loop {
+            if let Some(va) = p.free.alloc(size, 0x1_0000) {
+                p.of.insert(id, (va, size, p.job));
+                return Some(va);
+            }
+            let (old, at) = p.of.iter().filter(|(_, at)| at.2 != p.job).min_by_key(|(_, at)| at.2).map(|(id, at)| (*id, at.0))?;
+            p.of.remove(&old);
+            p.free.free(at);
+        }
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let empty = Places { free: VaAllocator::new(0, 0), of: BTreeMap::new(), job: 0 };
+        PLACES.set(Some(std::mem::replace(&mut self.0, empty)));
+    }
+}
+
 /// Where the partial-render program would store its tiles, whole (`passes::pr_program`: 4 tile words). Nothing is allocated there.
 fn spill(w: u32, h: u32) -> (u64, u64) {
     let (wp, hp) = (w.next_power_of_two() as u64, h.next_power_of_two() as u64);
     (uipass::spill_va(), wp * hp * 16)
 }
 
-/// The job of `ui` with `pics` in place, checked. `keep` is held as long as the kernel may use the pictures.
-pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> Result<Prepared, No> {
-    let refused = |e: &str| crate::uilive::no_of(e);
+/// Where the pictures of a pass lie in its job: the kicker of its target, what of the job is outside it, and the memories to map.
+pub(crate) struct Laid {
+    pub kicker: ReplayKicker,
+    pub outside: Outside,
+    pub textures: Vec<(u64, Arc<HostRegion>)>,
+    pub texels: Vec<Texels>,
+}
+
+pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> Result<Laid, No> {
     let desc = match &pics.target {
         Ok(p) if (p.width, p.height) != (ui.width, ui.height) => return no("shared-size", format!("a {}x{} pass into a {}x{} picture", ui.width, ui.height, p.width, p.height)),
         Ok(p) => Some(p.target()?),
         Err(_) => None,
     };
     let mut outside = Outside { own_size: desc.is_some(), textures: BTreeMap::new(), tight: false };
-    let mut free = VaAllocator::new(GUEST_WINDOW.0, GUEST_WINDOW.1);
+    let mut places = Places::take();
     let mut mapped: BTreeMap<u64, (u64, Picture)> = BTreeMap::new();
     for (&i, p) in &pics.textures {
         let t = ui.textures.get(i).ok_or_else(|| No("ui-texture".into(), "no such texture".into()))?;
@@ -218,12 +367,20 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
             Some((va, q)) if (q.fd, q.size) == (p.fd, p.size) => *va,
             Some(_) => return no("shared-memory", format!("memory {} is told of in two ways", p.id)),
             None => {
-                let va = free.alloc(p.size, 0x1_0000).ok_or_else(|| No("shared-address".into(), format!("no {:#x} bytes free for picture {}", p.size, p.id)))?;
+                let va = places.of(p.id, p.size).ok_or_else(|| No("shared-address".into(), format!("no {:#x} bytes free for picture {}", p.size, p.id)))?;
                 mapped.insert(p.id, (va, *p));
                 va
             }
         };
-        outside.textures.insert(i, Span { va, size: p.size, row: p.row });
+        // Of a buffer of copies its own pages alone.
+        let size = if p.is_copy() { (p.row as u64 * t.texel_bytes() * p.height as u64).next_multiple_of(0x1000) } else { p.size };
+        outside.textures.insert(i, Span { va: va + p.offset, size, row: p.row, placed: false });
+    }
+    let mut texels = Vec::new();
+    for (i, x) in &pics.placed {
+        let va = places.of(x.0, (x.1.len() as u64).next_multiple_of(0x1000)).ok_or_else(|| No("shared-address".into(), format!("no {:#x} bytes free for texels", x.1.len())))?;
+        outside.textures.insert(*i, Span { va, size: (x.1.len() as u64).next_multiple_of(0x1000), row: 0, placed: true });
+        texels.push(Texels { va, id: x.0, bytes: x.1.clone() });
     }
     let kicker = m.kicker.beside(desc.unwrap_or_else(|| m.kicker.desc.clone()));
     let size = (kicker.desc.target.width, kicker.desc.target.height);
@@ -232,42 +389,92 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     if let Some(o) = mapped.values().map(|(va, p)| (*va, p.size)).chain([target]).find(|o| o.0 < s.0 + s.1 && s.0 < o.0 + o.1) {
         return no("shared-address", format!("{:#x}+{:#x} lies where a partial render would store {:#x}+{:#x}", o.0, o.1, s.0, s.1));
     }
+    Ok(Laid { kicker, outside, textures: mapped.values().map(|(va, p)| (*va, p.region(keep))).collect(), texels })
+}
+
+/// The job of `ui` with `pics` in place, checked. `keep` is held as long as the kernel may use the pictures.
+pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> Result<Prepared, No> {
+    let refused = |e: &str| crate::uilive::no_of(e);
+    let Laid { kicker, outside, textures, texels } = lay(m, ui, pics, keep)?;
+    // What still goes through the job: the texels of what is not mapped.
+    let copied = ui.textures.iter().enumerate().filter(|(i, _)| !outside.textures.contains_key(i)).map(|(_, t)| t.bytes.len() as u64).sum();
+    crate::uisession::say("texel-bytes", copied);
+    lap("prepare");
+    if crate::uisession::slim() {
+        let m = crate::uisession::make_beside(m.base, &kicker, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
+        lap("build");
+        return Ok(Prepared { kicker, desc: m.desc, snap: m.job.snap, ta: m.ta, textures, texels, checked: m.checked });
+    }
     let job = uipass::build_beside(m.base, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
+    lap("build");
+    let size = (kicker.desc.target.width, kicker.desc.target.height);
     let (desc, mut snap) = kicker.finish_as(size, &job.snap, ui.load).map_err(|e| match e { Step::Refuse(e) | Step::Fault(e) => refused(&e) })?;
+    lap("finish");
     let ta = if outside.own_size { round_to_8(&desc, &mut snap)? } else { vec![] };
     let checked = uipass::check_beside(m.base, &snap, &job, ui, m.pipes, &desc, &crate::pvrexec::reserved(&desc), &outside).map_err(|e| refused(&e))?;
-    let textures = mapped.values().map(|(va, p)| (*va, p.region(keep))).collect();
-    Ok(Prepared { kicker, desc, snap, ta, textures, checked })
+    lap("check");
+    Ok(Prepared { kicker, desc, snap, ta, textures, texels, checked })
 }
 
 impl Prepared {
-    /// Submits it and waits for its fence. An error is the end of Smelt in this process, and `keep` then stays for good: the kernel or the
-    /// GPU may still have the pictures.
-    fn submit(&mut self, into: Option<i32>, before: Option<(&[u8], usize)>, keep: &Arc<PassRecord>) -> Result<(), String> {
-        let ended = match self.kicker.kick_beside(&self.desc, &self.snap, std::mem::take(&mut self.ta), &self.textures, into, before) {
+    /// Submits it and waits for its fence; `ask` is asked right before the kick. [`Step::Refuse`]: nothing was sent. [`Step::Fault`] is the end of
+    /// Smelt in this process, and `keep` then stays for good: the kernel or the GPU may still have the pictures.
+    fn submit(&mut self, into: Option<i32>, before: Option<(&[u8], usize)>, ask: Option<&Ask>, keep: &Arc<PassRecord>) -> Result<(), Step> {
+        let ended = match self.kicker.kick_beside(&self.desc, &self.snap, self.ta.clone(), &self.textures, &self.texels, into, before, ask) {
             Ok(Kicked { fence, .. }) => match fence.wait(Duration::ZERO) {
                 FenceWait::Signalled => return Ok(()),
                 f => format!("the GPU's fence {f:?}"),
             },
-            Err(Step::Refuse(e) | Step::Fault(e)) => e,
+            Err(Step::Refuse(e)) => return Err(Step::Refuse(e)),
+            Err(Step::Fault(e)) => e,
         };
         self.kicker.exec.poison_keep();
         std::mem::forget(Arc::clone(keep));
-        Err(ended)
+        Err(Step::Fault(ended))
+    }
+
+    /// Our picture in the executor's own memory: `h` rows of `w` pixels, without gaps.
+    fn picture(&mut self, w: u32, h: u32) -> Result<Vec<u8>, String> {
+        let (stride, row) = (4 * self.desc.row_pixels() as usize, 4 * w as usize);
+        self.kicker.picture(stride * h as usize).map(|b| b.chunks_exact(stride).flat_map(|r| &r[..row]).copied().collect())
     }
 }
 
 /// How a pass on shared pictures ended.
 #[derive(Clone, Debug, PartialEq)]
 pub enum End {
-    /// Nothing was submitted.
+    /// Nothing was submitted, or ([`UNCHANGED`]) nothing of ours was seen. Vulkan draws.
     NotDrawn(No),
-    /// [`beside`]: compared with Vulkan's picture.
-    Compared(Difference, Sources),
+    /// [`beside`]: compared with Vulkan's picture; of a pass that loads, what became of what it loaded.
+    Compared(Difference, Sources, Option<Loaded>),
     /// [`into`]: iOS's image holds our picture.
     Drawn,
+    /// [`into`], dry: iOS's image held our picture, compared with the one the same job drew into memory of ours. Vulkan draws the pass again.
+    /// For a pass that loads, what became of what it loaded.
+    Dry(Difference, Option<Loaded>),
     /// Submitted, or its import refused: nothing more is submitted in this process.
     Over(String),
+}
+
+/// The class of a job into iOS's image after which it was as before: the GPU dropped the job (all3, submit 147), or the pass changes nothing (16 of
+/// the 36 loading passes kept in all3).
+pub const UNCHANGED: &str = "shared-unchanged";
+
+/// A pass that loads, beside its earlier contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Loaded {
+    /// Pixels in which Vulkan's picture is not what was loaded. None: an equal picture of ours says nothing.
+    pub changed: u64,
+    /// Vulkan changed some, and ours is what was loaded: the GPU dropped the job.
+    pub dropped: bool,
+}
+
+impl Loaded {
+    /// Tight rows of four bytes a pixel: what was loaded, the picture to go by, and ours.
+    fn of(before: &[u8], theirs: &[u8], ours: &[u8]) -> Loaded {
+        let changed = before.chunks_exact(4).zip(theirs.chunks_exact(4)).filter(|(a, b)| a != b).count() as u64;
+        Loaded { changed, dropped: changed > 0 && before == ours }
+    }
 }
 
 /// Whether iOS's textures held, right after our job, what the pass had sampled.
@@ -285,7 +492,8 @@ pub type Look<'a> = dyn Fn(i32, u64) -> Option<Vec<u8>> + 'a;
 
 fn sources(look: &Look<'_>, pics: &Pictures, ui: &Ui) -> Sources {
     let mut all = Sources::Same;
-    for (&i, p) in &pics.textures {
+    // Kept copies are never written again.
+    for (&i, p) in pics.textures.iter().filter(|x| !x.1.is_copy()) {
         let bpp = if p.format == 115 { 8 } else { 4 };
         let (w, row) = (p.width as usize * bpp, p.row as usize * bpp);
         match look(p.fd, p.size) {
@@ -299,10 +507,11 @@ fn sources(look: &Look<'_>, pics: &Pictures, ui: &Ui) -> Sources {
 
 /// `ui` again after it came out equal by copies: with its shared sources in place, into memory of ours shaped as iOS's own target where that is
 /// one we have words for. `theirs` is Vulkan's picture, `before` the earlier one of a pass that loads it, both without gaps. `submit` is asked
-/// last, with the job: it writes the log and may refuse.
+/// last, with the job: it writes the log and may refuse. `done`: our job ended, and iOS's pictures are not looked at any more; the comparing
+/// is still to come.
 #[allow(clippy::too_many_arguments)]
 pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, theirs: &[u8], before: Option<&[u8]>, look: &Look<'_>,
-    submit: &mut dyn FnMut(&Prepared, &Pictures) -> Result<(), No>) -> End {
+    submit: &mut dyn FnMut(&Prepared, &Pictures) -> Result<(), No>, ask: Option<&Ask>, done: &mut dyn FnMut()) -> End {
     let made = pictures(rec, plan).and_then(|pics| {
         if pics.textures.is_empty() && pics.target.is_err() {
             return no("shared-none", "nothing of the pass is in shared memory");
@@ -319,15 +528,22 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, theirs: &[
         Err(why) => return End::NotDrawn(why),
     };
     let row = 4 * ui.width as usize;
-    if let Err(why) = job.submit(None, before.map(|b| (b, row)), rec) {
-        return End::Over(why);
+    match job.submit(None, before.map(|b| (b, row)), ask, rec) {
+        Ok(()) => {}
+        Err(Step::Refuse(why)) => return End::NotDrawn(No("shared-job".into(), why)),
+        Err(Step::Fault(why)) => return End::Over(why),
     }
-    let stride = 4 * job.desc.row_pixels() as usize;
-    match job.kicker.picture(stride * ui.height as usize) {
-        Ok(b) => {
-            let mut ours: Vec<u8> = b.chunks_exact(stride).flat_map(|r| &r[..row]).copied().collect();
+    lap("job");
+    let held = sources(look, &pics, ui);
+    lap("look");
+    done();
+    job.kicker.exec.ui_look_due();
+    crate::uisession::done(std::mem::take(&mut job.snap));
+    match job.picture(ui.width, ui.height) {
+        Ok(mut ours) => {
             if ui.undefined { uipass::unmark(theirs, &mut ours, 4); }
-            End::Compared(difference(theirs, &ours, ui.width), sources(look, &pics, ui))
+            let loaded = before.map(|b| Loaded::of(b, theirs, &ours));
+            End::Compared(difference(theirs, &ours, ui.width), held, loaded)
         }
         Err(e) => End::Over(format!("no picture: {e}")),
     }
@@ -363,67 +579,179 @@ impl Drop for Held<'_> {
     }
 }
 
+/// The CPU's hands on iOS's target.
+pub trait Cpu {
+    /// Its bytes ([`Look`]).
+    fn look(&self, fd: i32, size: u64) -> Option<Vec<u8>>;
+    /// Puts [`MARK`] at these offsets.
+    fn mark(&self, fd: i32, size: u64, at: &[u64]) -> bool;
+    /// The words at these offsets.
+    fn words(&self, fd: i32, size: u64, at: &[u64]) -> Option<Vec<[u8; 4]>>;
+}
+
+/// A colour with no alpha: no picture of iOS's is expected to hold it. One that did would only be drawn by Vulkan, and stop us.
+pub const MARK: [u8; 4] = [0xc5, 0x3a, 0x5c, 0];
+/// The distance of the marks, in pixels: less than any tile's side.
+const MARK_STEP: usize = 8;
+
+/// Where the marks lie in a target, and where one that is loaded is looked at before and after: a grid, and its last column and row.
+pub(crate) fn marks(p: &Picture) -> Vec<u64> {
+    let axis = |n: u32| (0..n as u64).step_by(MARK_STEP).chain((n as usize % MARK_STEP != 1).then_some(n as u64 - 1));
+    axis(p.height).flat_map(|y| axis(p.width).map(move |x| (x, y))).map(|(x, y)| p.offset + 4 * (y * p.row as u64 + x)).collect()
+}
+
 /// Draws `ui` into iOS's own image. `turn`: None is refused. `equal`: a pass of its shape came out equal in this process ([`beside`]). While the
-/// turn lasts no copy of iDroid's is ever ready (their command buffer is held for us), so every texture must be in shared memory.
-pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool, turn: Option<&dyn Turn>) -> End {
+/// turn lasts no copy recorded behind it is ever ready (their command buffer is held for us), so every texture must be in shared memory, or have
+/// a copy that the turn brought. `submit` hears of the job before it goes, and may refuse it.
+///
+/// A signalled fence does not say that anything was drawn: the GPU drops a render that reads what is not there (shadow105). In Vulkan's stead
+/// nobody else would draw the pass, so the target is looked at: a pass that clears must have covered the marks we put there right before the kick,
+/// and one that loads must have changed something at the same places. If not, the turn ends `Untouched` and Vulkan draws. Marks that are left end our submits; an
+/// unchanged target ([`UNCHANGED`]) may be right.
+///
+/// `dry`, in Vulkan's stead alone: the same job goes into memory of ours first, then into iOS's image, where the CPU compares the two. Vulkan
+/// draws the pass whatever comes out.
+#[allow(clippy::too_many_arguments)]
+pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool, turn: Option<&dyn Turn>, cpu: &dyn Cpu, dry: bool,
+    submit: &mut dyn FnMut(&Prepared) -> Result<(), No>) -> End {
     let Some(turn) = turn else { return End::NotDrawn(No("shared-fence".into(), "nothing orders Vulkan's work and ours".into())) };
     let mut held = Held(turn, TurnEnd::Untouched);
+    let instead = !turn.vulkan_drew();
+    let row = 4 * ui.width as usize;
     let made = pictures(rec, plan).and_then(|pics| {
         let target = pics.target.clone()?;
         if !equal {
             return no("shared-unproved", "no pass of this shape came out equal yet");
         }
-        if ui.load && turn.vulkan_drew() {
+        if ui.load && !instead {
             return no("shared-load", "Vulkan drew the pass already: loading that would blend it twice");
         }
-        if let Some(i) = (0..plan.textures.len()).find(|i| !pics.textures.contains_key(i)) {
+        if dry && !instead {
+            return no("shared-dry", "only before Vulkan's pass, which then covers what we drew");
+        }
+        if let Some(i) = (0..plan.textures.len()).find(|i| !pics.textures.contains_key(i) && rec.textures[&plan.textures[*i].0].late.is_none()) {
             return no("shared-copy", format!("texture {i} is not in shared memory"));
         }
         let job = prepare(m, ui, &pics, rec)?;
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
-        Ok((job, target.fd))
+        submit(&job)?;
+        Ok((job, target))
     });
-    let (mut job, fd) = match made {
+    let (mut job, target) = match made {
         Ok(x) => x,
         Err(why) => return End::NotDrawn(why),
     };
-    held.1 = TurnEnd::Broken;
-    match job.submit(Some(fd), None, rec) {
-        Ok(()) => {
+    let tight = |b: &[u8]| b[target.offset as usize..].chunks(4 * target.row as usize).take(ui.height as usize).flat_map(|r| &r[..row]).copied().collect::<Vec<u8>>();
+    let unseen = || "the CPU cannot read iOS's memory".to_string();
+    // The dry run's own picture: the same words but for the target's memory. And what iOS's image held before, of a pass that loads it.
+    let mut before = None;
+    let own = if dry {
+        before = match ui.load.then(|| cpu.look(target.fd, target.size).ok_or_else(unseen)).transpose() {
+            Ok(b) => b.map(|b| tight(&b)),
+            Err(why) => return End::NotDrawn(No("shared-look".into(), why)),
+        };
+        let r = job.submit(None, before.as_deref().map(|b| (b, row)), Some(&|| turn.wait(Duration::ZERO)), rec);
+        lap("own");
+        match r.and_then(|()| job.picture(ui.width, ui.height).map_err(Step::Fault)) {
+            Ok(b) => Some(b),
+            Err(Step::Refuse(why)) => return End::NotDrawn(No("shared-job".into(), why)),
+            Err(Step::Fault(why)) => return End::Over(why),
+        }
+    } else {
+        None
+    };
+    let at = if instead { marks(&target) } else { vec![] };
+    let (sent, loaded) = (std::cell::Cell::new(false), std::cell::RefCell::new(None));
+    let ask = || {
+        turn.wait(Duration::ZERO)?;
+        if instead && !ui.load {
+            // Vulkan's pass clears: it covers them if ours does not come.
+            if !cpu.mark(target.fd, target.size, &at) {
+                return Err("the CPU cannot write iOS's memory".into());
+            }
+            turn.wait(Duration::ZERO)?;
+        } else if instead {
+            loaded.replace(Some(cpu.words(target.fd, target.size, &at).ok_or_else(unseen)?));
+            turn.wait(Duration::ZERO)?;
+        }
+        sent.set(true);
+        Ok(())
+    };
+    let r = job.submit(Some(target.fd), None, Some(&ask), rec);
+    lap("job");
+    let end = match r {
+        Err(why) => {
+            // What was never sent has written nothing.
+            if sent.get() {
+                held.1 = TurnEnd::Broken;
+            }
+            match why { Step::Refuse(why) => End::NotDrawn(No("shared-job".into(), why)), Step::Fault(why) => End::Over(why) }
+        }
+        // Over Vulkan's picture, which stands if our job was dropped.
+        Ok(()) if !instead => {
             held.1 = TurnEnd::Drawn;
             End::Drawn
         }
-        Err(why) => End::Over(why),
-    }
+        // The job is over: whatever it left, Vulkan may draw at once.
+        Ok(()) => {
+            let now = cpu.words(target.fd, target.size, &at);
+            // Marks that are left, or places that changed.
+            let n = now.as_ref().map(|now| match loaded.borrow().as_ref() {
+                Some(before) => now.iter().zip(before).filter(|(a, b)| a != b).count(),
+                None => now.iter().filter(|w| **w == MARK).count(),
+            });
+            crate::uisession::say("looked-at", at.len() as u64);
+            crate::uisession::say(if ui.load { "changed" } else { "marks-left" }, n.map_or(u64::MAX, |n| n as u64));
+            let after = if dry { cpu.look(target.fd, target.size) } else { None };
+            lap("look");
+            match (n, after, own) {
+                (None, ..) | (_, None, Some(_)) => End::Over(unseen()),
+                (Some(n), ..) if n > 0 && !ui.load => End::Over(format!("{n} of {} marks are left in iOS's image: the GPU signalled and did not draw", at.len())),
+                // A dry one is looked at whole: that tells a dropped job from a change that lies between the places.
+                (Some(0), ..) if ui.load && !dry => End::NotDrawn(No(UNCHANGED.into(), "the GPU signalled, and nothing of iOS's image changed".into())),
+                (_, Some(b), Some(own)) => {
+                    let seen = tight(&b);
+                    End::Dry(difference(&own, &seen, ui.width), before.as_ref().map(|b| Loaded::of(b, &own, &seen)))
+                }
+                _ => {
+                    held.1 = TurnEnd::Drawn;
+                    End::Drawn
+                }
+            }
+        }
+    };
+    drop(held);
+    job.kicker.exec.ui_look_due();
+    crate::uisession::done(job.snap);
+    end
 }
 
-/// [`Look`] on the phone: a read-only map of the dma-buf, between the kernel's begin and end of CPU access.
+/// `f` on the CPU's map of a whole dma-buf, between the kernel's begin and end of CPU access. None: it cannot be mapped, or the kernel refused.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn look(fd: i32, size: u64) -> Option<Vec<u8>> {
+fn mapped<R>(fd: i32, size: u64, write: bool, f: impl FnOnce(*mut u8, usize) -> R) -> Option<R> {
     use std::ffi::c_void;
     unsafe extern "C" {
         fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> i32;
         fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
     }
-    // linux/dma-buf.h: DMA_BUF_IOCTL_SYNC, `_IOW('b', 0, struct dma_buf_sync)`; READ 1, START 0, END 4.
+    // linux/dma-buf.h: DMA_BUF_IOCTL_SYNC, `_IOW('b', 0, struct dma_buf_sync)`; READ 1, WRITE 2, START 0, END 4.
     const SYNC: std::ffi::c_ulong = 0x4008_6200;
+    let how = if write { 3u64 } else { 1 };
     let sync = |flags: u64| {
         // SAFETY: the kernel reads the 8 bytes.
         unsafe { ioctl(fd, SYNC, &flags as *const u64) == 0 }
     };
     let n = usize::try_from(size).ok()?;
-    // SAFETY: a new mapping, PROT_READ, MAP_SHARED, of a descriptor the caller's record keeps open.
-    let p = unsafe { mmap(std::ptr::null_mut(), n, 1, 1, fd, 0) };
+    // SAFETY: a new mapping, MAP_SHARED, of a descriptor the caller's record keeps open.
+    let p = unsafe { mmap(std::ptr::null_mut(), n, how as i32, 1, fd, 0) };
     if p == !0usize as *mut c_void {
         return None;
     }
     let mut out = None;
-    if sync(1) {
-        let mut v = vec![0u8; n];
-        // SAFETY: `n` mapped bytes; the GPU may write them meanwhile, which a byte copy takes as it finds.
-        unsafe { std::ptr::copy_nonoverlapping(p as *const u8, v.as_mut_ptr(), n) };
-        out = sync(1 | 4).then_some(v);
+    if sync(how) {
+        let r = f(p as *mut u8, n);
+        out = sync(how | 4).then_some(r);
     }
     // SAFETY: the mapping made above.
     unsafe { munmap(p, n) };
@@ -431,8 +759,40 @@ pub fn look(fd: i32, size: u64) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn look(_: i32, _: u64) -> Option<Vec<u8>> {
+fn mapped<R>(_: i32, _: u64, _: bool, _: impl FnOnce(*mut u8, usize) -> R) -> Option<R> {
     None
+}
+
+/// [`Look`] on the phone.
+pub fn look(fd: i32, size: u64) -> Option<Vec<u8>> {
+    mapped(fd, size, false, |p, n| {
+        let mut v = vec![0u8; n];
+        // SAFETY: `n` mapped bytes; the GPU may write them meanwhile, which a byte copy takes as it finds.
+        unsafe { std::ptr::copy_nonoverlapping(p as *const u8, v.as_mut_ptr(), n) };
+        v
+    })
+}
+
+/// [`Cpu`] on the phone.
+pub struct Phone;
+
+impl Cpu for Phone {
+    fn look(&self, fd: i32, size: u64) -> Option<Vec<u8>> {
+        look(fd, size)
+    }
+    fn mark(&self, fd: i32, size: u64, at: &[u64]) -> bool {
+        at.iter().all(|a| a + 4 <= size && a % 4 == 0) && mapped(fd, size, true, |p, _| {
+            // SAFETY: words inside the mapping.
+            at.iter().for_each(|&a| unsafe { (p.add(a as usize) as *mut u32).write_volatile(u32::from_le_bytes(MARK)) })
+        }).is_some()
+    }
+    fn words(&self, fd: i32, size: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> {
+        if !at.iter().all(|a| a + 4 <= size && a % 4 == 0) {
+            return None;
+        }
+        // SAFETY: words inside the mapping.
+        mapped(fd, size, false, |p, _| at.iter().map(|&a| unsafe { (p.add(a as usize) as *const u32).read_volatile() }.to_le_bytes()).collect())
+    }
 }
 
 #[cfg(test)]
@@ -460,16 +820,19 @@ pub(crate) mod tests {
     pub(crate) struct Log {
         opened: u32,
         /// Descriptor, GPU address, bytes mapped.
-        imported: Vec<(i32, u64, u64)>,
+        pub(crate) imported: Vec<(i32, u64, u64)>,
         /// TA and 3D command of each submit.
         pub(crate) kicks: Vec<(Vec<u32>, Vec<u32>)>,
         /// In order: "wait", "import FD", "kick", "done END".
         pub(crate) order: Vec<String>,
+        /// Descriptor whose mapping was taken down, and what had happened last in `order`.
+        gone: Vec<(i32, String)>,
     }
     pub(crate) type Seen = Arc<Mutex<Log>>;
 
     /// smelt-kmd's `Recorder` with dma-bufs of known sizes; one without a size is refused.
-    struct Kernel(Recorder, HashMap<i32, u64>, Seen, RefCell<HashMap<u64, i32>>);
+    /// The last two: the descriptor behind a PMR, and behind a mapping.
+    struct Kernel(Recorder, HashMap<i32, u64>, Seen, RefCell<HashMap<u64, i32>>, RefCell<HashMap<u64, i32>>);
 
     impl smelt_kmd::Transport for Kernel {
         fn drm_version(&self, v: &mut DrmVersion) -> Result<(), i32> { self.0.drm_version(v) }
@@ -489,6 +852,13 @@ pub(crate) mod tests {
                 }
                 (6, 16) => if let Some(&fd) = self.3.borrow().get(&u64_at(offset_of!(InMap, pmr))) {
                     log.imported.push((fd, u64_at(offset_of!(InMap, addr)), u64_at(offset_of!(InMap, len))));
+                    self.0.bridge(call, input, output)?;
+                    self.4.borrow_mut().insert(u64::from_le_bytes(output[..8].try_into().unwrap()), fd);
+                    return Ok(());
+                },
+                (6, 17) => if let Some(fd) = self.4.borrow_mut().remove(&u64_at(0)) {
+                    let last = log.order.last().cloned().unwrap_or_default();
+                    log.gone.push((fd, last));
                 },
                 (130, 10) => {
                     let cmd = |p, n| {
@@ -521,7 +891,7 @@ pub(crate) mod tests {
         let mut exec = PvrExecutor::new(Box::new(move || {
             s.lock().unwrap().opened += 1;
             let r = Recorder::new(false);
-            Ok(Box::new(Kernel(if hangs { r.unsignalled() } else { r }, sizes.clone(), s.clone(), Default::default())))
+            Ok(Box::new(Kernel(if hangs { r.unsignalled() } else { r }, sizes.clone(), s.clone(), Default::default(), Default::default())))
         }), dir.into(), Default::default(), region);
         (exec.hang_us, exec.total_us) = (u64::MAX, u64::MAX);
         let mut desc = Desc::new(Target { width: 780, height: 1740, tiling: Tiling::Linear, format: Format::Bgra8 });
@@ -532,6 +902,35 @@ pub(crate) mod tests {
     fn picture(id: u64, fd: i32, format: i32, width: u32, height: u32, row: u32, bpp: u64) -> SharedPicture {
         let bytes_per_row = row as u64 * bpp;
         SharedPicture { id, fd, offset: 0, bytes_per_row, size: (bytes_per_row * height as u64).next_multiple_of(0x1000), format, width, height }
+    }
+
+    /// A kept copy is placed once, however often it is asked for, and the ones used longest ago go.
+    #[test]
+    fn kept_levels_are_placed_once() {
+        let mut made = 0;
+        let mut get = |n: u64, len: usize| placed(n, || { made += 1; Some(vec![n as u8; len]) }).unwrap();
+        let first = get(1, 64);
+        assert!(first.0 == PLACED | 1 && Arc::ptr_eq(&get(1, 64).1, &first.1));
+        get(2, PLACED_MOST - 100);
+        get(1, 64);
+        get(3, 100);
+        assert!(Arc::ptr_eq(&get(1, 64).1, &first.1), "2 went, which was used before 1");
+        get(2, PLACED_MOST - 100);
+        assert_eq!(made, 4);
+        assert!(placed(4, || None).is_none());
+    }
+
+    /// Without a session there is nobody to hold them.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn levels_are_not_kept_without_a_session() {
+        use reims_vgpu_vulkan::offload::{Late, LateBytes};
+        let late = Late::default();
+        late.recorded(LateBytes::new(0, 0, 0, Arc::new(())).with_kept(7));
+        late.ready();
+        let mut t = RecTexture::default();
+        (t.late, t.pixel_format, t.width, t.height) = (Some(late), 80, 64, 64);
+        assert!(!is_placed(&t, 2));
     }
 
     /// The pass of `uilive`'s tests into a shared `w` x `h` target in rows of `row`, its one texture shared in rows of 48 (40x20, RGBA16F).
@@ -685,9 +1084,9 @@ pub(crate) mod tests {
             now.borrow_mut()[y * 48 * 8..][..r.len()].copy_from_slice(r);
         }
         let look = |fd: i32, size: u64| { assert_eq!((fd, size), (SOURCE_FD, 0x2000)); Some(now.borrow().clone()) };
-        let mut asked = 0;
-        let mut go = |theirs: &[u8], look: &Look<'_>| beside(&c.maker(&k), &rec, &plan, &ui, theirs, None, look, &mut |_, _| { asked += 1; Ok(()) });
-        assert_eq!(go(&theirs, &look), End::Compared(difference(&theirs, &theirs, 100), Sources::Same));
+        let (mut asked, mut done) = (0, 0);
+        let mut go = |theirs: &[u8], look: &Look<'_>| beside(&c.maker(&k), &rec, &plan, &ui, theirs, None, look, &mut |_, _| { asked += 1; Ok(()) }, None, &mut || done += 1);
+        assert_eq!(go(&theirs, &look), End::Compared(difference(&theirs, &theirs, 100), Sources::Same, None));
         {
             let log = seen.lock().unwrap();
             assert_eq!(log.imported, [(SOURCE_FD, GUEST_WINDOW.0, 0x2000)], "the source alone; the target is ours");
@@ -696,13 +1095,13 @@ pub(crate) mod tests {
         // A pixel of the last row, which lies behind the longer rows.
         let mut other = theirs.clone();
         other[(35 * 100 + 99) * 4] = 0;
-        let End::Compared(d, Sources::Unknown) = go(&other, &|_, _| None) else { panic!() };
+        let End::Compared(d, Sources::Unknown, _) = go(&other, &|_, _| None) else { panic!() };
         assert_eq!((d.pixels, d.first), (1, Some((99, 35))));
         // Written over since: no submit.
         now.borrow_mut()[7] ^= 1;
         assert!(matches!(go(&theirs, &look), End::NotDrawn(No(w, _)) if w == "shared-moved"));
-        assert_eq!((asked, seen.lock().unwrap().kicks.len()), (2, 2));
-        assert_eq!(beside(&c.maker(&k), &rec, &plan, &ui, &theirs, None, &|_, _| None, &mut |_, _| no("shared-over", "")), End::NotDrawn(No("shared-over".into(), "".into())));
+        assert_eq!((asked, done, seen.lock().unwrap().kicks.len()), (2, 2, 2), "the end of each job is told, and of nothing else");
+        assert_eq!(beside(&c.maker(&k), &rec, &plan, &ui, &theirs, None, &|_, _| None, &mut |_, _| no("shared-over", ""), None, &mut || panic!()), End::NotDrawn(No("shared-over".into(), "".into())));
         assert_eq!(seen.lock().unwrap().kicks.len(), 2);
     }
 
@@ -763,7 +1162,7 @@ pub(crate) mod tests {
         for sizes in [vec![], vec![(SOURCE_FD, 0x3000u64)], vec![(SOURCE_FD, 0x1000)]] {
             let (k, seen) = kicker(&c.dir, &c.base, &sizes, false);
             let before = Arc::strong_count(&rec);
-            let go = || beside(&c.maker(&k), &rec, &plan, &ui, &theirs, None, &|_, _| None, &mut |_, _| Ok(()));
+            let go = || beside(&c.maker(&k), &rec, &plan, &ui, &theirs, None, &|_, _| None, &mut |_, _| Ok(()), None, &mut || ());
             let End::Over(why) = go() else { panic!() };
             assert!(why.contains("Kmd"), "{why}");
             assert!(k.exec.hung() && Arc::strong_count(&rec) > before, "held for good");
@@ -777,15 +1176,16 @@ pub(crate) mod tests {
     /// A picture where the job has something of its own: refused before a connection is opened (shadow125's page).
     #[test]
     fn no_job_goes_out_with_a_page_under_a_picture() {
+        if crate::uisession::slim() { return println!("SKIP: it checks the whole job; a slim one and its slot: uisession's a_slot_keeps_the_pictures_its_jobs_name") }
         let Some(c) = case(100, 36, 128) else { return };
         let (rec, plan, ui) = c.made();
         let (mut k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
         let p = prepare(&c.maker(&k), &ui, &pictures(&rec, &plan).unwrap(), &rec).unwrap();
         let bad = vec![(0x80_1100_0000, p.textures[0].1.clone())];
-        assert!(matches!(k.kick_beside(&p.desc, &p.snap, p.ta.clone(), &bad, None, None), Err(Step::Refuse(w)) if w.contains("lies under a texture")));
+        assert!(matches!(k.kick_beside(&p.desc, &p.snap, p.ta.clone(), &bad, &[], None, None, None), Err(Step::Refuse(w)) if w.contains("lies under a texture")));
         assert_eq!((seen.lock().unwrap().opened, k.exec.hung()), (0, false));
         // The check says so too, and holds each entry to its picture.
-        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48 })].into(), tight: false };
+        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48, placed: false })].into(), tight: false };
         let job = uipass::build_beside(&c.base, &c.pipes, &ui, None, &out).unwrap();
         let hidden = crate::pvrexec::reserved(&p.desc);
         let check = |s: &Snapshot, out: &Outside| uipass::check_beside(&c.base, s, &job, &ui, &c.pipes, &p.desc, &hidden, out).map(|_| ()).err().unwrap_or_default();
@@ -800,6 +1200,211 @@ pub(crate) mod tests {
             out.textures.get_mut(&0).unwrap().va = va;
             assert!(check(&p.snap, &out).contains("lies"), "{va:#x}");
         }
+    }
+
+    /// The CPU's hands on a target that a fake GPU draws into, or does not.
+    #[derive(Default)]
+    pub(crate) struct Hands {
+        seen: Option<Seen>,
+        /// Marks a job leaves; the marks cannot be put.
+        left: usize,
+        no_marks: bool,
+        /// What the target holds at each look: the last stays.
+        looks: RefCell<Vec<u8>>,
+    }
+    /// Everything of ours arrives.
+    pub(crate) const CPU: Hands = Hands { seen: None, left: 0, no_marks: false, looks: RefCell::new(Vec::new()) };
+    impl Hands {
+        /// Another picture each time, if none is given.
+        fn next(&self) -> u8 {
+            static N: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            let mut looks = self.looks.borrow_mut();
+            if looks.len() > 1 { looks.remove(0) } else { looks.first().copied().unwrap_or_else(|| N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) }
+        }
+        fn say(&self, what: &str) {
+            if let Some(s) = &self.seen { s.lock().unwrap().order.push(what.into()) }
+        }
+    }
+    impl Cpu for Hands {
+        fn look(&self, _: i32, size: u64) -> Option<Vec<u8>> {
+            self.say("look");
+            Some(vec![self.next(); size as usize])
+        }
+        fn mark(&self, _: i32, size: u64, at: &[u64]) -> bool {
+            assert!(at.iter().all(|a| a + 4 <= size));
+            self.say("mark");
+            !self.no_marks
+        }
+        fn words(&self, _: i32, _: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> {
+            self.say("words");
+            let mut v = vec![[self.next(); 4]; at.len()];
+            v[..self.left].fill(MARK);
+            Some(v)
+        }
+    }
+
+    /// The marks reach every tile of a target and its last column and row.
+    #[test]
+    fn marks_lie_in_every_tile() {
+        for (w, h, row) in [(780, 1740, 800u32), (100, 36, 128), (17, 9, 32), (16, 8, 32)] {
+            let p = Picture::of(&shared_texture(w, h, row)).unwrap().unwrap();
+            let at = marks(&p);
+            let set: std::collections::BTreeSet<_> = at.iter().map(|a| ((a / 4) % row as u64, (a / 4) / row as u64)).collect();
+            assert_eq!(set.len(), at.len(), "each once");
+            assert!(set.iter().all(|&(x, y)| x < w as u64 && y < h as u64));
+            assert!(set.contains(&(w as u64 - 1, h as u64 - 1)));
+            for (x, y) in (0..w.div_ceil(16)).flat_map(|x| (0..h.div_ceil(16)).map(move |y| (x as u64, y as u64))) {
+                assert!(set.iter().any(|m| (m.0 / 16, m.1 / 16) == (x, y)), "{w}x{h}: tile {x} {y}");
+            }
+        }
+    }
+
+    fn shared_texture(w: u32, h: u32, row: u32) -> RecTexture {
+        let mut t = RecTexture::default();
+        (t.width, t.height, t.pixel_format, t.shared) = (w as u64, h as u64, 80, Some(picture(100, TARGET_FD, 44, w, h, row, 4)));
+        t
+    }
+
+    /// In Vulkan's stead a signalled fence is no proof (all3, submit 147): what the CPU sees in iOS's image is. Marks that are left, or a target
+    /// that did not change, and Vulkan draws the pass, at once.
+    #[test]
+    fn a_job_that_drew_nothing_leaves_the_pass_to_vulkan() {
+        let Some(mut c) = case(100, 36, 128) else { return };
+        let class = |e: End| match e { End::NotDrawn(n) => n.0, e => format!("{e:?}") };
+        for load in [false, true] {
+            if load { c.load() }
+            let (rec, plan, ui) = c.made();
+            let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+            let go = |cpu: Hands, gives: Result<(), String>| {
+                seen.lock().unwrap().order.clear();
+                let t = Fake { drew: false, gives, seen: seen.clone(), ends: Default::default() };
+                let end = into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &Hands { seen: Some(seen.clone()), ..cpu }, false, &mut |_| Ok(()));
+                let order = std::mem::take(&mut seen.lock().unwrap().order);
+                (end, order.join(" "), t.ends.take())
+            };
+            let (end, order, ends) = go(Hands::default(), Ok(()));
+            assert_eq!((end, ends), (End::Drawn, vec![TurnEnd::Drawn]));
+            // A session brings the sources first, then the target.
+            let imports = if crate::uisession::on() { "import 40 import 30" } else { "import 30 import 40" };
+            assert_eq!(order, format!("wait {imports} wait {} wait kick {} done Drawn", if load { "words" } else { "mark" }, "words"));
+            let (end, order, ends) = go(Hands { left: 3, looks: vec![7].into(), ..Hands::default() }, Ok(()));
+            assert_eq!(ends, [TurnEnd::Untouched]);
+            assert!(order.contains("kick"));
+            if load { assert_eq!(class(end), UNCHANGED) } else { assert!(matches!(&end, End::Over(w) if w.contains("3 of")), "{end:?}") }
+            assert!(!k.exec.hung(), "the job is over");
+            // No marks, no job.
+            if !load {
+                let (end, order, ends) = go(Hands { no_marks: true, ..Hands::default() }, Ok(()));
+                assert_eq!((class(end), ends), ("shared-job".into(), vec![TurnEnd::Untouched]));
+                assert!(!order.contains("kick") && !k.exec.hung());
+            }
+            assert_eq!(go(Hands::default(), Ok(())).0, End::Drawn, "the next one goes");
+        }
+    }
+
+    /// A turn that runs out while the job's memory is made: nothing is kicked, nothing is over, and the next job goes.
+    #[test]
+    fn a_job_that_is_late_is_not_kicked() {
+        struct Late(Fake, std::cell::Cell<u32>);
+        impl Turn for Late {
+            fn vulkan_drew(&self) -> bool { self.0.drew }
+            fn wait(&self, d: Duration) -> Result<(), String> {
+                self.0.wait(d)?;
+                self.1.set(self.1.get() - 1);
+                if self.1.get() == 0 { Err("too little of the turn is left".into()) } else { Ok(()) }
+            }
+            fn done(&self, end: TurnEnd) { self.0.done(end) }
+        }
+        let Some(c) = case(100, 36, 128) else { return };
+        let (rec, plan, ui) = c.made();
+        let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        for n in [2, 3] {
+            let t = Late(Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() }, n.into());
+            let end = into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(()));
+            assert_eq!(end, End::NotDrawn(No("shared-job".into(), "too little of the turn is left".into())));
+            assert_eq!(*t.0.ends.borrow(), [TurnEnd::Untouched]);
+            assert!(seen.lock().unwrap().kicks.is_empty() && !k.exec.hung());
+        }
+        let end = beside(&c.maker(&k), &rec, &plan, &ui, &[0x5a; 100 * 36 * 4], None, &|_, _| None, &mut |_, _| Ok(()), Some(&|| Err("late".into())), &mut || panic!());
+        assert_eq!(end, End::NotDrawn(No("shared-job".into(), "late".into())));
+        let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+        assert_eq!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(())), End::Drawn);
+    }
+
+    /// Dry: the job goes into memory of ours, then into iOS's image; the CPU compares the two there, and Vulkan draws the pass all the same.
+    #[test]
+    fn a_dry_job_is_compared_in_the_guests_image_and_drawn_again() {
+        let Some(mut c) = case(100, 36, 128) else { return };
+        for load in [false, true] {
+            if load { c.load() }
+            let (rec, plan, ui) = c.made();
+            let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+            // The fake GPU draws nothing: our own memory keeps what was put there: the filling, or what iOS's image held.
+            let ours = if load { 7 } else { crate::iosgpu::UNWRITTEN };
+            for (holds, pixels) in [(ours, 0), (ours ^ 1, 3600)] {
+                seen.lock().unwrap().order.clear();
+                let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+                let looks = if load { vec![7, 8, 9, holds] } else { vec![holds] };
+                let end = into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &Hands { looks: looks.into(), ..Hands::default() }, true, &mut |_| Ok(()));
+                assert!(matches!(end, End::Dry(d, _) if d.pixels == pixels), "load {load}: {end:?}");
+                assert_eq!(*t.ends.borrow(), [TurnEnd::Untouched]);
+                let order = seen.lock().unwrap().order.clone();
+                assert_eq!(order.iter().filter(|x| *x == "kick").count(), 2);
+                assert_eq!(order.iter().position(|x| x == "import 30").map(|i| order[..i].contains(&"kick".into())), Some(true), "ours first");
+            }
+            let t = Fake { drew: true, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+            let end = into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, true, &mut |_| panic!());
+            assert!(matches!(end, End::NotDrawn(n) if n.0 == if load { "shared-load" } else { "shared-dry" }));
+        }
+    }
+
+    /// A dry job that changed nothing at the places looked at: equal, if its change lies between them; dropped, if iOS's image is as before and our own
+    /// memory is not.
+    #[test]
+    fn a_dry_job_tells_a_small_change_from_a_dropped_one() {
+        let Some(mut c) = case(100, 36, 128) else { return };
+        c.load();
+        let (rec, plan, ui) = c.made();
+        let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        /// Looks at the places always see the same; the whole image is `before`, then `after`.
+        struct Between(RefCell<Vec<Vec<u8>>>);
+        impl Cpu for Between {
+            fn look(&self, _: i32, _: u64) -> Option<Vec<u8>> { Some(self.0.borrow_mut().remove(0)) }
+            fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { panic!() }
+            fn words(&self, _: i32, _: u64, at: &[u64]) -> Option<Vec<[u8; 4]>> { Some(vec![[1; 4]; at.len()]) }
+        }
+        let size = c.sizes()[0].1 as usize;
+        let go = |after: Vec<u8>| {
+            let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+            let end = into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &Between(vec![vec![7; size], after].into()), true, &mut |_| Ok(()));
+            assert_eq!(*t.ends.borrow(), [TurnEnd::Untouched]);
+            end
+        };
+        // The fake GPU changes nothing in our own memory, either, which holds what was loaded.
+        assert!(matches!(go(vec![7; size]), End::Dry(d, Some(Loaded { changed: 0, dropped: false })) if d.pixels == 0));
+        let mut one = vec![7; size];
+        one[4 * 3] = 8;
+        assert!(matches!(go(one), End::Dry(d, Some(_)) if d.pixels == 1));
+        assert_eq!(Loaded::of(&[7; 8], &[7, 7, 7, 7, 8, 7, 7, 7], &[7; 8]), Loaded { changed: 1, dropped: true });
+    }
+
+    /// Of a pass that loads: how much Vulkan changed, and whether ours is what was loaded.
+    #[test]
+    fn an_equal_picture_says_what_the_pass_changed() {
+        let Some(mut c) = case(100, 36, 128) else { return };
+        c.load();
+        let (rec, plan, ui) = c.made();
+        let (k, _) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        let n = 100 * 36 * 4;
+        let go = |theirs: &[u8]| match beside(&c.maker(&k), &rec, &plan, &ui, theirs, Some(&vec![3; n]), &|_, _| None, &mut |_, _| Ok(()), None, &mut || ()) {
+            End::Compared(d, _, l) => (d.pixels, l.unwrap()),
+            e => panic!("{e:?}"),
+        };
+        // The fake GPU draws nothing.
+        assert_eq!(go(&vec![3; n]), (0, Loaded { changed: 0, dropped: false }));
+        let mut theirs = vec![3; n];
+        theirs[..8].fill(4);
+        assert_eq!(go(&theirs), (2, Loaded { changed: 2, dropped: true }));
     }
 
     struct Fake { drew: bool, gives: Result<(), String>, seen: Seen, ends: RefCell<Vec<TurnEnd>> }
@@ -818,41 +1423,55 @@ pub(crate) mod tests {
         let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
         k.exec.fill_target(0x11).unwrap();
         let class = |e: End| match e { End::NotDrawn(n) => n.0, e => format!("{e:?}") };
-        assert_eq!(class(into(&c.maker(&k), &rec, &plan, &ui, true, None)), "shared-fence");
+        assert_eq!(class(into(&c.maker(&k), &rec, &plan, &ui, true, None, &CPU, false, &mut |_| Ok(()))), "shared-fence");
         let t = turn(&seen, true, Ok(()));
-        assert_eq!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t)), End::Drawn);
+        assert_eq!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(())), End::Drawn);
         let order = std::mem::take(&mut seen.lock().unwrap().order);
-        assert_eq!(order, ["wait", "import 30", "import 40", "kick", "done Drawn"]);
-        assert_eq!(seen.lock().unwrap().imported, [(TARGET_FD, RELOCATED_TARGET_VA, 0x55_0000), (SOURCE_FD, GUEST_WINDOW.0, 0x2000)]);
+        // Whether the turn is still ours is asked last, however long the imports took.
+        let (one, two) = if crate::uisession::on() { ("import 40", "import 30") } else { ("import 30", "import 40") };
+        assert_eq!(order, ["wait", one, two, "wait", "kick", "done Drawn"]);
+        // iOS's image was mapped for the job alone: taken down behind it, before Vulkan went on. So with a session too, which keeps the source.
+        let gone = |seen: &Seen| seen.lock().unwrap().gone.iter().filter(|g| g.0 == TARGET_FD).map(|g| g.1.clone()).collect::<Vec<_>>();
+        assert_eq!(gone(&seen), ["kick"]);
+        let mut imported = seen.lock().unwrap().imported.clone();
+        imported.sort();
+        assert_eq!(imported, [(TARGET_FD, RELOCATED_TARGET_VA, 0x55_0000), (SOURCE_FD, GUEST_WINDOW.0, 0x2000)]);
         assert!(k.exec.target_bytes(ROOM as usize).unwrap().iter().all(|&b| b == 0x11), "our own target is not touched");
         // Refused: nothing submitted, and the turn ends at once.
         let refused = |c: &Case, equal: bool, drew: bool, gives: Result<(), String>| {
             let (rec, plan, ui) = c.made();
             let t = turn(&seen, drew, gives);
-            let n = class(into(&c.maker(&k), &rec, &plan, &ui, equal, Some(&t)));
+            let n = class(into(&c.maker(&k), &rec, &plan, &ui, equal, Some(&t), &CPU, false, &mut |_| Ok(())));
             assert_eq!(*t.ends.borrow(), [TurnEnd::Untouched], "{n}");
             n
         };
         assert_eq!(refused(&c, false, true, Ok(())), "shared-unproved");
         assert_eq!(refused(&c, true, true, Err("no hand-over".into())), "shared-fence");
-        let source = c.rec.textures.get_mut(&3).unwrap().shared.take();
-        assert_eq!(refused(&c, true, true, Ok(())), "shared-copy", "a copy would never be ready while Vulkan waits");
-        c.rec.textures.get_mut(&3).unwrap().shared = source;
+        let mut bare = (*rec).clone();
+        let source = bare.textures.get_mut(&3).unwrap();
+        (source.shared, source.late) = (None, None);
+        let t = turn(&seen, true, Ok(()));
+        assert_eq!(class(into(&c.maker(&k), &Arc::new(bare), &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(()))), "shared-copy", "nothing brought a copy");
+        assert_eq!(*t.ends.borrow(), [TurnEnd::Untouched]);
         c.load();
         assert_eq!(refused(&c, true, true, Ok(())), "shared-load");
         assert_eq!(seen.lock().unwrap().kicks.len(), 1);
         // Vulkan left the pass out: what is there is loaded in place.
         let (rec, plan, ui) = c.made();
         let t = turn(&seen, false, Ok(()));
-        assert_eq!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t)), End::Drawn);
+        assert_eq!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(())), End::Drawn);
         // A hang, and a refused target.
         for (sizes, hangs, kicks) in [(c.sizes(), true, 1), (vec![], false, 0)] {
             let (k, seen) = kicker(&c.dir, &c.base, &sizes, hangs);
             let (t, before) = (turn(&seen, false, Ok(())), Arc::strong_count(&rec));
-            assert!(matches!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t)), End::Over(_)));
-            assert_eq!((t.ends.borrow().as_slice(), seen.lock().unwrap().kicks.len()), (&[TurnEnd::Broken][..], kicks));
+            assert!(matches!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(())), End::Over(_)));
+            // A job that hangs may still write there: its mapping stays.
+            assert_eq!(gone(&seen), [""; 0]);
+            // What was never kicked wrote nothing: Vulkan need not wait for the limit.
+            let end = if kicks > 0 { TurnEnd::Broken } else { TurnEnd::Untouched };
+            assert_eq!((t.ends.borrow().as_slice(), seen.lock().unwrap().kicks.len()), (&[end][..], kicks));
             assert!(k.exec.hung() && Arc::strong_count(&rec) > before);
-            assert!(matches!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t)), End::Over(w) if w.contains("Hung")));
+            assert!(matches!(into(&c.maker(&k), &rec, &plan, &ui, true, Some(&t), &CPU, false, &mut |_| Ok(())), End::Over(w) if w.contains("Hung")));
             assert_eq!(seen.lock().unwrap().kicks.len(), kicks);
         }
     }
@@ -863,12 +1482,12 @@ pub(crate) mod tests {
         let of = |id: u64, format: u64, width: u32, height: u32| {
             let bpp = if format == 115 { 8 } else { 4 };
             let row = (width * bpp).next_multiple_of(128) / bpp;
-            Picture { id, fd: 1, size: (row as u64 * bpp as u64 * height as u64).next_multiple_of(0x1000), row, width, height, format }
+            Picture { id, fd: 1, size: (row as u64 * bpp as u64 * height as u64).next_multiple_of(0x1000), row, width, height, format, offset: 0 }
         };
         let textures: BTreeMap<_, _> = ui.textures.iter().enumerate().filter(|(_, t)| [70, 80, 115].contains(&t.format))
             .map(|(i, t)| (i, of(i as u64 + 1, t.format as u64, t.width, t.height))).collect();
         let t = of(0, BGRA8, ui.width, ui.height);
-        let pics = Pictures { target: t.target().map(|_| t), textures };
+        let pics = Pictures { target: t.target().map(|_| t), textures, placed: BTreeMap::new() };
         let m = Maker { kicker, base, pipes, reload: None };
         let p = prepare(&m, ui, &pics, &Arc::new(PassRecord::default())).unwrap_or_else(|e| panic!("{e:?}"));
         (p.snap, p.textures.len(), pics.target.is_ok())

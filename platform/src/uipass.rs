@@ -191,6 +191,13 @@ pub struct Texture {
     pub bytes: Arc<Vec<u8>>,
 }
 
+impl Texture {
+    /// A texel's bytes; 0 for a format without rows.
+    pub fn texel_bytes(&self) -> u64 {
+        texel_bytes(self.format).unwrap_or(0) as u64
+    }
+}
+
 /// A sampler state: its entries as the process has them now in its three arrays ([`SAMPLER_ARRAYS`]), and metal2vulkan's word of it.
 /// Not the arrays of a compile: those are as old as the compile, and a sampler made since is not in them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +318,8 @@ pub struct Span {
     pub va: u64,
     pub size: u64,
     pub row: u32,
+    /// All the texture's levels, as [`uimips::place`] lays them: memory of ours that a session holds (`uisession::Beside::texels`), no other driver's.
+    pub placed: bool,
 }
 
 /// What of a pass is not the job's own memory (`uishared`). Nothing, by default.
@@ -390,10 +399,14 @@ pub(crate) fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32
     let (f, s) = mtlstate::texture_from_metal(t.format, &swizzle(t.swizzle)?).map_err(|e| format!("refused: ui-texture: {e}"))?;
     let bpp = f.bpp().ok_or("refused: ui-texture-format: compressed")?;
     if t.levels > 1 {
-        let why = if outside.is_some() { Some("levels in a picture of another driver's".into()) } else { uimips::refusal(t.format, t.width, t.height, t.levels) };
+        let held = |o: &Span| o.placed && o.size >= uimips::offsets(t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(4))[t.levels as usize];
+        let why = uimips::refusal(t.format, t.width, t.height, t.levels).or_else(|| (!outside.is_none_or(held)).then(|| "levels in a picture of another driver's".into()));
         return match why { Some(why) => Err(format!("refused: ui-mipmaps: {why}")), None => uimips::entry(t.format, va, t.width, t.height, &s, t.levels, 0, t.levels) };
     }
     if let Some(o) = outside {
+        if o.placed {
+            return Err("refused: ui-texture: one level, but not in rows".into());
+        }
         return texstate::guest_linear_image(va, o.size, 0, t.width, t.height, f, &s, o.row * bpp, 1).map_err(|e| format!("refused: ui-texture: {e}"));
     }
     let row = t.width * bpp;
@@ -1710,6 +1723,12 @@ pub(crate) mod tests {
                         let mem = &k[0].0;
                         for &(a, len) in &job.ours {
                             let w: Vec<u8> = finished.bufs.iter().find(|b| b.va == a).unwrap().words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                            #[cfg(feature = "ui")]
+                            if crate::uisession::on() {
+                                // A slot maps larger pieces than the job's buffers.
+                                assert!(crate::uisession::tests::at(mem, a, w.len()).as_ref() == Some(&w), "{name}: buffer {a:#x}");
+                                continue;
+                            }
                             if a >> 32 == 0xf0 && !mem.contains_key(&a) { panic!("{a:#x} not given to the kernel") }
                             assert!(mem[&a][..] == w[..] && w.len() as u64 == len, "{name}: buffer {a:#x}");
                         }

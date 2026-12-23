@@ -82,7 +82,7 @@ pub fn source(s: &Snapshot) -> Result<u64, String> {
     }
     let va = entries[0][2] as u64 | (entries[0][3] as u64 & 0xff) << 32;
     let t = Texture { format: BGRA8 as u32, swizzle: [2, 3, 4, 5], width: TARGET.0, height: TARGET.1, word: 0, levels: 1, bytes: Arc::default() };
-    let want = uipass::image(&t, va, Some(&Span { va, size: PAGES, row: TARGET.0 }))?;
+    let want = uipass::image(&t, va, Some(&Span { va, size: PAGES, row: TARGET.0, placed: false }))?;
     if va % 0x1000 != 0 || entries[0] != want {
         return Err(format!("refused: chain-source: the picture's entry {:08x?} is not that of 780x1740 BGRA8 in rows of 3120 bytes", entries[0]));
     }
@@ -159,7 +159,7 @@ pub fn show(kicker: &mut ReplayKicker, s: &Second, picture: Arc<HostRegion>) -> 
     if picture.len() as u64 != PAGES {
         return Err(Step::Refuse(format!("chain-source: a picture of {:#x} bytes", picture.len())));
     }
-    kicker.kick_beside(&s.desc, &s.job, Vec::new(), &[(s.va, picture)], None, None)
+    kicker.kick_beside(&s.desc, &s.job, Vec::new(), &[(s.va, picture)], &[], None, None, None)
 }
 
 /// How many pixels two pictures differ in.
@@ -450,7 +450,13 @@ mod tests {
         assert_eq!(bytes(&b) - bytes(&s.job), PAGES);
         for x in &s.job.bufs { assert_eq!(held(&b, x.va, 4 * x.words.len()).unwrap(), x.words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()) }
         one.kick_finished(&k.desc, &a, Some((&theirs, ROW))).map_err(|_| ()).unwrap();
-        show(&mut two, &s, one.exec.target_view(PAGES).unwrap()).map_err(|_| ()).unwrap();
+        let shown = show(&mut two, &s, one.exec.target_view(PAGES).unwrap());
+        if crate::uisession::on() {
+            // The first's picture lies in the session, not where the second would look: refused by name, and nothing sent.
+            assert!(matches!(shown, Err(Step::Refuse(e)) if e.starts_with("chain-session")) && lb.lock().unwrap().kicks == 0);
+            return;
+        }
+        shown.map_err(|_| ()).unwrap();
         let (la, lb) = (la.lock().unwrap(), lb.lock().unwrap());
         assert_eq!((la.kicks, lb.kicks), (1, 1));
         let target = la.wraps.iter().find(|w| w.1 == k.desc.layout.image).unwrap();
