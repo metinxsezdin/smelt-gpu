@@ -140,31 +140,33 @@ impl Pipes {
         self.described(f, push, compiled).inspect_err(|_| self.programs.release(&places))
     }
 
-    /// A name for what the GPU is given of `pipe` as it lies in memory now: every block of the vendor's and of ours by address and words, what the
-    /// pipeline loads and where to, and its constants (SHA-256). Two pipelines of the same functions have two, and so has one that was placed twice, or damaged as it was
-    /// placed. None: a block is not where it was placed, so nothing can be said of it.
+    /// A name for all we give the GPU of `pipe` (SHA-256): every block of the vendor's and of ours by address and words, as [`Programs::blocks`] holds them now, and
+    /// whatever else the pipeline is described by. Two pipelines of the same functions have two, and so has one that is placed elsewhere, or was damaged as it was
+    /// placed. It is of our own list, which is written to the slots: a slot whose memory changed afterwards is not seen. None: a block is not
+    /// where it was placed, so nothing can be said of the pipeline.
     pub fn print(&self, pipe: &Pipe) -> Option<Print> {
         use sha2::Digest;
+        // No `..`: a new field has to be put in here, too.
+        let Pipe { push, compiled, needs, samplers, colour0, own, vert } = pipe;
         let mut h = sha2::Sha256::new();
         let mut words = |va: u64, w: &[u32]| {
             h.update(va.to_le_bytes());
             h.update((w.len() as u64).to_le_bytes());
             w.iter().for_each(|x| h.update(x.to_le_bytes()));
         };
-        let mut at: Vec<u64> = pipe.compiled.places.clone();
-        if let Some(o) = &pipe.own {
+        let mut at: Vec<u64> = compiled.places.clone();
+        if let Some(o) = own {
             at.extend([o.entry.0, o.start.0, o.iterators.0, o.program.0]);
             at.extend(o.data.iter().map(|(_, d)| d.0));
         }
-        if let Some(o) = &pipe.vert { at.extend(o.places()) }
+        if let Some(o) = vert { at.extend(o.places()) }
         for a in at {
             let (va, w) = self.programs.blocks.iter().find(|(b, _)| *b == a)?;
             words(*va, w);
         }
-        words(0, &pipe.compiled.push);
-        pipe.needs.iter().for_each(|(va, w)| words(*va, w));
-        pipe.samplers.iter().for_each(|b| words(b.va, &b.words));
-        h.update(format!("{:?} {:?}", pipe.compiled.pipeline, pipe.colour0));
+        needs.iter().for_each(|(va, w)| words(*va, w));
+        samplers.iter().for_each(|b| words(b.va, &b.words));
+        h.update(format!("{push:?} {compiled:?} {colour0:?} {own:?} {vert:?}"));
         Some(h.finalize().into())
     }
 
@@ -1370,7 +1372,15 @@ pub(crate) mod tests {
             assert_eq!(pipes.print(&one), None, "{a:#x} is gone");
             pipes.programs.blocks.insert(k, gone);
         }
+        let at = std::time::Instant::now();
         assert_eq!(pipes.print(&one), Some(print));
+        println!("a print takes {:?}", at.elapsed());
+        // What is no block counts, too: where the app's words go, and where colour 0 is.
+        for change in [(|p| p.push.clone_from(&Default::default())) as fn(&mut Pipe), |p| p.colour0 = Some(p.colour0.map_or(0, |c| c + 1)), |p| p.compiled.push.push(7), |p| p.needs.push((0x1000, vec![1]))] {
+            let mut other = one.clone();
+            change(&mut other);
+            assert_ne!(pipes.print(&other), Some(print));
+        }
         // The same compile where another one lies before it.
         let further = Arena { usc: (ARENA.usc.0 + 0x1000, ARENA.usc.1), ..ARENA };
         let mut later = Pipes { programs: Programs::new(further), ..Pipes::default() };
