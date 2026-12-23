@@ -891,13 +891,13 @@ impl State {
         self.barred.contains(&p.shape) || self.prints_of(p).is_some_and(|v| v.iter().any(|x| self.barred_prints.contains(x)))
     }
 
-    #[cfg(feature = "turn")]
     /// Of how many pipelines the proof by copies stands, and of how many of them by a pixel of their own.
     fn proofs(&self) -> String {
         let good = |s: &std::collections::BTreeSet<uipass::Print>| s.difference(&self.barred_prints).count();
         format!("pipelines proved by copies {}, {} of them by a pixel no other's draws reach; barred {}", good(&self.equal_prints), good(&self.own_pixels), self.barred_prints.len())
     }
 
+    #[cfg(feature = "turn")]
     fn unproved(&mut self, what: &'static str) {
         *self.turns.unproved.entry(what).or_default() += 1;
     }
