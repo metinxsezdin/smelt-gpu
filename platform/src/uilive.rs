@@ -2548,7 +2548,8 @@ pub(crate) mod tests {
         let mut one = plan(&record(&p, 100, 36, vec![]), sampled).unwrap();
         let q = Arc::new(RecPipeline { write_masks: vec![(0, 7)], ..(*p).clone() });
         one.pipelines = vec![p.clone(), q.clone()];
-        let draw = |pipe: usize, x: u32, y: u32, w: u32, h: u32| { let mut d = one.draws[0].clone(); (d.pipe, d.scissor) = (pipe, Rect { x, y, w, h }); d };
+        let first = one.draws[0].clone();
+        let draw = |pipe: usize, x: u32, y: u32, w: u32, h: u32| { let mut d = first.clone(); (d.pipe, d.scissor) = (pipe, Rect { x, y, w, h }); d };
         // The first everywhere, the second (its scissor past the edge) in the last ten columns of rows 30 to 35.
         one.draws = vec![draw(0, 0, 0, 100, 36), draw(1, 90, 30, 50, 6)];
         let pixels = |of: Vec<(usize, usize)>| move |i: usize| of.contains(&(i % 100, i / 100));
