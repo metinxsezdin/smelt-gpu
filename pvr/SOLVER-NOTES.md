@@ -104,6 +104,35 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 (nearest Vulkan: addr 3 + border tb), U/V kept equal. aniso, mip, lodbias are nice-to-have (iOS home: unused).
 `pvr/tools/gencapsamp.py` writes `$PVRSP/capsamp1` (20 jobs, one setting each from cap6 base; NOT run).
 
+## Learn loop, round 11 (2026-12-23): what 31.1 % means; the half factor; iterators corrected; learn9 and capfac2
+
+**The share is run1's display state.** Function constant 42 of `fixed_frag_lph_cph` multiplies by a half for the whole display (fragment buffer 1, byte 148). It is on in 132,625 of run1's 141,761
+draws with that function and off in every live pass recorded so far; each of the eight large run1 pipelines compared has a live twin that differs in this constant alone. The value, read from run1's
+recorded buffers, is 0.9214 in 84,581 draws (about a quarter of the values read are implausible: pages rewritten before the draw). What switches it on is not known.
+
+| | binds | share |
+|---|---|---|
+| counted as drawable | 42,127 | 31.1 % |
+| of these with the factor on: no run has drawn them | 39,930 | 29.5 % |
+| of these as iOS makes them live (constant 42 off) | 2,197 | 1.6 % |
+
+own1 to own6 were EQUAL with programs of ours for shaders with the factor off, own6 in 379 of 1,027 draws. That is the figure for iOS as it runs today; it is not a share of run1.
+(Round 10's "h = 1.067" was wrong: the test had switched constant 42 on there.)
+
+**Do we round as the vendor does? Open; capfac2 measures it.** metal2vulkan's module rounds the texel to half, then every product (`OpQuantizeToF16`); our programs compute in f32 and round once.
+If the vendor's compiler keeps these roundings, h * s differs by one step at texels 108, 146 and 172 for h = 0.9214, and colour x sample differs **also without the factor**, for vertex colours other
+than plain ones. `pvr/capfac.c`, `pvr/tools/genfac.py`: iOS's modules and our GLSL twins over all 256 texel values, both models frozen. On the Mac's KosmicKrisp iOS's modules give the module's model in
+every pixel. If one texel differs on the phone, those shapes leave the accepted ones by name.
+
+**Iterators of colour x sample were mislabelled** (found by the vertex agent): the row is `u v r g | b a`, coordinate in slots 4-5, colour in 6-9. Our own list was wrong for a vertex program of ours; passes
+that copy the vendor's block were right.
+
+**read2 opens nothing by itself:** learn's `t8` is not iOS's colour matrix (iOS blends with d.rgb * q.x and has a flag that skips the limit). learn9 holds the right shape (`e9_matrix`).
+
+**Operand banks are two bits** (A 11, 15; B 1, 43; C 2, 35): 00 shared, 01 register, 10 attribute, 11 constant table. The vertex pool's 58 isolated groups are read right with it; found on these same 58.
+
+**learn9** (run, not scored here): 933 fragments (`gen9f.py`, most of them random), 124 vertex programs (`gen9v.py`), half of the names held back by their hash.
+
 ## Learn loop, round 10 (2026-12-23): learn8 scored; displayPresent and premultiply by a flag; a decoder of fragment float groups, blind 261 of 476
 
 **learn8** (pred.txt unchanged): exact.premul2 4 of 4, exact.read2 10 of 10, exact.dither2 8 of 8, state 12 of 12; no miss. Everything else in it was captured to be read.
