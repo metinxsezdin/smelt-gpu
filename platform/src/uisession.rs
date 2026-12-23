@@ -191,7 +191,8 @@ pub struct Limits {
 pub struct Settings {
     /// `SMELT_UI_SLOTS` (3, at most 6): address spaces, each with a connection, contexts, memory and a target of its own.
     pub slots: usize,
-    /// `SMELT_UI_TAILS=1`: the tail pointer array in the buffer the vendor gives it (`Layout::extra`), not over pm4's state record.
+    /// The tail pointer array in the buffer the vendor gives it (`Layout::extra`), as in every long run so far (all1 to all3: 930 equal submits).
+    /// `SMELT_UI_TAILS=0`: over pm4's state record and the pages behind it, as before that.
     pub tails: bool,
     /// All of a slot's memory is read back after every job, so no job runs on a page the GPU changed unseen. `SMELT_UI_LOOK=0`: see [`LEARN`].
     pub look: bool,
@@ -204,7 +205,7 @@ pub struct Settings {
 impl Settings {
     fn from_env() -> Settings {
         let var = |k: &str| std::env::var(k).ok();
-        Settings { slots: var("SMELT_UI_SLOTS").and_then(|v| v.trim().parse().ok()).unwrap_or(3).clamp(1, 6), tails: var("SMELT_UI_TAILS").is_some_and(|v| v == "1"),
+        Settings { slots: var("SMELT_UI_SLOTS").and_then(|v| v.trim().parse().ok()).unwrap_or(3).clamp(1, 6), tails: var("SMELT_UI_TAILS").is_none_or(|v| v != "0"),
             look: var("SMELT_UI_LOOK").is_none_or(|v| v != "0"), append: var("SMELT_UI_APPEND").is_some_and(|v| v == "1"),
             timelines: var("SMELT_UI_TIMELINES").is_some_and(|v| v == "1") }
     }
