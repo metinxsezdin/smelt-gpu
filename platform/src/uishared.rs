@@ -26,6 +26,8 @@ use crate::iosgpu::{IosBase, ReplayKicker, RELOCATED_TARGET_VA};
 use crate::pvrexec::HostRegion;
 use crate::sync::FenceWait;
 use crate::turn::lap;
+use crate::uimips;
+use crate::uisession::Texels;
 use crate::uilive::{difference, Difference, No, Plan};
 use crate::uipass::{self, Checked, Outside, Pipes, Reload, Span, Ui, BGRA8};
 
@@ -73,6 +75,50 @@ pub struct Picture {
 
 /// iDroid numbers its images and its exported buffers apart; here the buffers' numbers begin at this.
 const COPIES: u64 = 1 << 63;
+/// Texels of ours made of a kept copy: its number and this.
+const PLACED: u64 = 1 << 62;
+/// The most of them this thread keeps, in bytes.
+const PLACED_MOST: usize = 24 << 20;
+
+/// Texels by their number, each with when it was last used, and the uses so far.
+type Kept = (BTreeMap<u64, (Arc<Vec<u8>>, u64)>, u64);
+thread_local!(static KEPT: std::cell::RefCell<Kept> = const { std::cell::RefCell::new((BTreeMap::new(), 0)) });
+
+/// The levels of `t` as the vendor's texture unit reads them, if a session is there to hold them and iDroid has kept the copy since an earlier pass:
+/// what changes with every pass, as the blur chains do, is placed in its job alone (`uipass`). A copy is placed once, whatever slots it goes to.
+fn placed_copy(t: &RecTexture, levels: u32) -> Option<(u64, Arc<Vec<u8>>)> {
+    let b = t.late.as_ref().filter(|_| levels > 1 && crate::uisession::on())?.wait(Duration::ZERO).ok()?;
+    placed(b.kept?, || {
+        let (w, h) = (u32::try_from(t.width).ok()?, u32::try_from(t.height).ok()?);
+        uimips::refusal(u32::try_from(t.pixel_format).ok()?, w, h, levels).is_none().then_some(())?;
+        let rows = crate::uilive::wait_levels(t.late.as_ref()?, (w, h, levels, 4), std::time::Instant::now()).ok()?;
+        uimips::place(&rows, w, h, levels).ok()
+    })
+}
+
+/// Whether a job takes the levels of `t` from what a session keeps ([`pictures`]).
+pub(crate) fn is_placed(t: &RecTexture, levels: u32) -> bool {
+    placed_copy(t, levels).is_some()
+}
+
+fn placed(number: u64, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<(u64, Arc<Vec<u8>>)> {
+    KEPT.with_borrow_mut(|(kept, now)| {
+        *now += 1;
+        let bytes = match kept.get_mut(&number) {
+            Some(k) => { k.1 = *now; k.0.clone() }
+            None => {
+                let new = Arc::new(make()?);
+                kept.insert(number, (new.clone(), *now));
+                while kept.len() > 1 && kept.values().map(|k| k.0.len()).sum::<usize>() > PLACED_MOST {
+                    let old = *kept.iter().min_by_key(|k| k.1.1)?.0;
+                    kept.remove(&old);
+                }
+                new
+            }
+        };
+        Some((PLACED | number, bytes))
+    })
+}
 
 impl Picture {
     /// The copy of `t` that a turn brought, if it lies in memory our job can map and is of one level: rows without gaps, as the job would have
@@ -162,20 +208,25 @@ pub struct Pictures {
     pub target: Result<Picture, No>,
     /// By index into `Plan::textures`; the others are copied.
     pub textures: BTreeMap<usize, Picture>,
+    /// Those with levels that a session keeps placed ([`placed`]): their number and bytes.
+    pub placed: BTreeMap<usize, (u64, Arc<Vec<u8>>)>,
 }
 
 /// What of `rec` lies in shared memory. A shared texture that does not fit what we know refuses the pass.
 pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
     let t0 = rec.colors.iter().find(|c| c.index == 0).and_then(|c| rec.textures.get(&c.texture));
     let Some(t0) = t0 else { return no("shared-none", "no colour 0") };
-    let mut textures = BTreeMap::new();
+    let (mut textures, mut placed) = (BTreeMap::new(), BTreeMap::new());
     for (i, (id, ..)) in plan.textures.iter().enumerate() {
         let Some(t) = rec.textures.get(id) else { return no("ui-texture", "not recorded") };
         let p = match Picture::of(t)? {
             Some(p) => p,
             None => match Picture::of_copy(t, plan.levels[i]) {
                 Some(p) => { textures.insert(i, p); continue }
-                None => continue,
+                None => {
+                    placed.extend(placed_copy(t, plan.levels[i]).map(|x| (i, x)));
+                    continue;
+                }
             },
         };
         // Two textures may be one memory: a view of the target, for one.
@@ -185,7 +236,7 @@ pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
         textures.insert(i, p);
     }
     let target = Picture::of(t0).and_then(|p| p.map_or_else(|| no("shared-none", "colour 0 is Vulkan's alone"), Ok)).and_then(|p| p.target().map(|_| p));
-    Ok(Pictures { target, textures })
+    Ok(Pictures { target, textures, placed })
 }
 
 /// The parts of `uilive`'s worker a job is made from.
@@ -204,6 +255,8 @@ pub struct Prepared {
     /// The TA command, where it is not `build::ta(desc)`.
     pub ta: Vec<u32>,
     pub textures: Vec<(u64, Arc<HostRegion>)>,
+    /// Those of ours that a session keeps.
+    pub texels: Vec<Texels>,
     pub checked: Checked,
 }
 
@@ -282,7 +335,12 @@ fn spill(w: u32, h: u32) -> (u64, u64) {
 }
 
 /// Where the pictures of a pass lie in its job: the kicker of its target, what of the job is outside it, and the memories to map.
-type Laid = (ReplayKicker, Outside, Vec<(u64, Arc<HostRegion>)>);
+pub(crate) struct Laid {
+    pub kicker: ReplayKicker,
+    pub outside: Outside,
+    pub textures: Vec<(u64, Arc<HostRegion>)>,
+    pub texels: Vec<Texels>,
+}
 
 pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> Result<Laid, No> {
     let desc = match &pics.target {
@@ -309,7 +367,13 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
         };
         // Of a buffer of copies its own pages alone.
         let size = if p.is_copy() { (p.row as u64 * t.texel_bytes() * p.height as u64).next_multiple_of(0x1000) } else { p.size };
-        outside.textures.insert(i, Span { va: va + p.offset, size, row: p.row });
+        outside.textures.insert(i, Span { va: va + p.offset, size, row: p.row, placed: false });
+    }
+    let mut texels = Vec::new();
+    for (i, x) in &pics.placed {
+        let va = places.of(x.0, (x.1.len() as u64).next_multiple_of(0x1000)).ok_or_else(|| No("shared-address".into(), format!("no {:#x} bytes free for texels", x.1.len())))?;
+        outside.textures.insert(*i, Span { va, size: (x.1.len() as u64).next_multiple_of(0x1000), row: 0, placed: true });
+        texels.push(Texels { va, id: x.0, bytes: x.1.clone() });
     }
     let kicker = m.kicker.beside(desc.unwrap_or_else(|| m.kicker.desc.clone()));
     let size = (kicker.desc.target.width, kicker.desc.target.height);
@@ -318,13 +382,13 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
     if let Some(o) = mapped.values().map(|(va, p)| (*va, p.size)).chain([target]).find(|o| o.0 < s.0 + s.1 && s.0 < o.0 + o.1) {
         return no("shared-address", format!("{:#x}+{:#x} lies where a partial render would store {:#x}+{:#x}", o.0, o.1, s.0, s.1));
     }
-    Ok((kicker, outside, mapped.values().map(|(va, p)| (*va, p.region(keep))).collect()))
+    Ok(Laid { kicker, outside, textures: mapped.values().map(|(va, p)| (*va, p.region(keep))).collect(), texels })
 }
 
 /// The job of `ui` with `pics` in place, checked. `keep` is held as long as the kernel may use the pictures.
 pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> Result<Prepared, No> {
     let refused = |e: &str| crate::uilive::no_of(e);
-    let (kicker, outside, textures) = lay(m, ui, pics, keep)?;
+    let Laid { kicker, outside, textures, texels } = lay(m, ui, pics, keep)?;
     // What still goes through the job: the texels of what is not mapped.
     let copied = ui.textures.iter().enumerate().filter(|(i, _)| !outside.textures.contains_key(i)).map(|(_, t)| t.bytes.len() as u64).sum();
     crate::uisession::say("texel-bytes", copied);
@@ -332,7 +396,7 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     if crate::uisession::slim() {
         let m = crate::uisession::make_beside(m.base, &kicker, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
         lap("build");
-        return Ok(Prepared { kicker, desc: m.desc, snap: m.job.snap, ta: m.ta, textures, checked: m.checked });
+        return Ok(Prepared { kicker, desc: m.desc, snap: m.job.snap, ta: m.ta, textures, texels, checked: m.checked });
     }
     let job = uipass::build_beside(m.base, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
     lap("build");
@@ -342,14 +406,14 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     let ta = if outside.own_size { round_to_8(&desc, &mut snap)? } else { vec![] };
     let checked = uipass::check_beside(m.base, &snap, &job, ui, m.pipes, &desc, &crate::pvrexec::reserved(&desc), &outside).map_err(|e| refused(&e))?;
     lap("check");
-    Ok(Prepared { kicker, desc, snap, ta, textures, checked })
+    Ok(Prepared { kicker, desc, snap, ta, textures, texels, checked })
 }
 
 impl Prepared {
     /// Submits it and waits for its fence. An error is the end of Smelt in this process, and `keep` then stays for good: the kernel or the
     /// GPU may still have the pictures.
     fn submit(&mut self, into: Option<i32>, before: Option<(&[u8], usize)>, keep: &Arc<PassRecord>) -> Result<(), String> {
-        let ended = match self.kicker.kick_beside(&self.desc, &self.snap, std::mem::take(&mut self.ta), &self.textures, into, before) {
+        let ended = match self.kicker.kick_beside(&self.desc, &self.snap, std::mem::take(&mut self.ta), &self.textures, &self.texels, into, before) {
             Ok(Kicked { fence, .. }) => match fence.wait(Duration::ZERO) {
                 FenceWait::Signalled => return Ok(()),
                 f => format!("the GPU's fence {f:?}"),
@@ -553,7 +617,7 @@ pub(crate) mod tests {
     use crate::uilive::tests::{fixed, record, sampled};
     use crate::uipass::tests::base;
     use crate::uipass::{Sampler, Texture};
-    use reims_vgpu_vulkan::offload::{RecAttachment, SharedPicture};
+    use reims_vgpu_vulkan::offload::{Late, LateBytes, RecAttachment, SharedPicture};
     use smelt_kmd::abi::{Call, DrmVersion, InImportDmaBuf, InMap, InRender};
     use smelt_kmd::transport::Recorder;
     use std::cell::RefCell;
@@ -643,6 +707,29 @@ pub(crate) mod tests {
     fn picture(id: u64, fd: i32, format: i32, width: u32, height: u32, row: u32, bpp: u64) -> SharedPicture {
         let bytes_per_row = row as u64 * bpp;
         SharedPicture { id, fd, offset: 0, bytes_per_row, size: (bytes_per_row * height as u64).next_multiple_of(0x1000), format, width, height }
+    }
+
+    /// A kept copy is placed once, however often it is asked for, and the ones used longest ago go.
+    #[test]
+    fn kept_levels_are_placed_once() {
+        let mut made = 0;
+        let mut get = |n: u64, len: usize| placed(n, || { made += 1; Some(vec![n as u8; len]) }).unwrap();
+        let first = get(1, 64);
+        assert!(first.0 == PLACED | 1 && Arc::ptr_eq(&get(1, 64).1, &first.1));
+        get(2, PLACED_MOST - 100);
+        get(1, 64);
+        get(3, 100);
+        assert!(Arc::ptr_eq(&get(1, 64).1, &first.1), "2 went, which was used before 1");
+        get(2, PLACED_MOST - 100);
+        assert_eq!(made, 4);
+        assert!(placed(4, || None).is_none());
+        // Without a session there is nobody to hold them.
+        let late = Late::default();
+        late.recorded(LateBytes::new(0, 0, 0, Arc::new(())).with_kept(7));
+        late.ready();
+        let mut t = RecTexture::default();
+        (t.late, t.pixel_format, t.width, t.height) = (Some(late), 80, 64, 64);
+        assert!(!is_placed(&t, 2));
     }
 
     /// The pass of `uilive`'s tests into a shared `w` x `h` target in rows of `row`, its one texture shared in rows of 48 (40x20, RGBA16F).
@@ -893,10 +980,10 @@ pub(crate) mod tests {
         let (mut k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
         let p = prepare(&c.maker(&k), &ui, &pictures(&rec, &plan).unwrap(), &rec).unwrap();
         let bad = vec![(0x80_1100_0000, p.textures[0].1.clone())];
-        assert!(matches!(k.kick_beside(&p.desc, &p.snap, p.ta.clone(), &bad, None, None), Err(Step::Refuse(w)) if w.contains("lies under a texture")));
+        assert!(matches!(k.kick_beside(&p.desc, &p.snap, p.ta.clone(), &bad, &[], None, None), Err(Step::Refuse(w)) if w.contains("lies under a texture")));
         assert_eq!((seen.lock().unwrap().opened, k.exec.hung()), (0, false));
         // The check says so too, and holds each entry to its picture.
-        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48 })].into(), tight: false };
+        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48, placed: false })].into(), tight: false };
         let job = uipass::build_beside(&c.base, &c.pipes, &ui, None, &out).unwrap();
         let hidden = crate::pvrexec::reserved(&p.desc);
         let check = |s: &Snapshot, out: &Outside| uipass::check_beside(&c.base, s, &job, &ui, &c.pipes, &p.desc, &hidden, out).map(|_| ()).err().unwrap_or_default();
@@ -982,7 +1069,7 @@ pub(crate) mod tests {
         let textures: BTreeMap<_, _> = ui.textures.iter().enumerate().filter(|(_, t)| [70, 80, 115].contains(&t.format))
             .map(|(i, t)| (i, of(i as u64 + 1, t.format as u64, t.width, t.height))).collect();
         let t = of(0, BGRA8, ui.width, ui.height);
-        let pics = Pictures { target: t.target().map(|_| t), textures };
+        let pics = Pictures { target: t.target().map(|_| t), textures, placed: BTreeMap::new() };
         let m = Maker { kicker, base, pipes, reload: None };
         let p = prepare(&m, ui, &pics, &Arc::new(PassRecord::default())).unwrap_or_else(|e| panic!("{e:?}"));
         (p.snap, p.textures.len(), pics.target.is_ok())

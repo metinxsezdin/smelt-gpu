@@ -293,6 +293,8 @@ pub struct Span {
     pub va: u64,
     pub size: u64,
     pub row: u32,
+    /// All the texture's levels, as [`uimips::place`] lays them: memory of ours that a session holds (`uisession::Beside::texels`), no other driver's.
+    pub placed: bool,
 }
 
 /// What of a pass is not the job's own memory (`uishared`). Nothing, by default.
@@ -372,10 +374,14 @@ fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], Strin
     let (f, s) = mtlstate::texture_from_metal(t.format, &swizzle(t.swizzle)?).map_err(|e| format!("refused: ui-texture: {e}"))?;
     let bpp = f.bpp().ok_or("refused: ui-texture-format: compressed")?;
     if t.levels > 1 {
-        let why = if outside.is_some() { Some("levels in a picture of another driver's".into()) } else { uimips::refusal(t.format, t.width, t.height, t.levels) };
+        let held = |o: &Span| o.placed && o.size >= uimips::offsets(t.width, t.height, t.levels)[t.levels as usize];
+        let why = uimips::refusal(t.format, t.width, t.height, t.levels).or_else(|| (!outside.is_none_or(held)).then(|| "levels in a picture of another driver's".into()));
         return match why { Some(why) => Err(format!("refused: ui-mipmaps: {why}")), None => uimips::entry(va, t.width, t.height, &s, t.levels, 0, t.levels) };
     }
     if let Some(o) = outside {
+        if o.placed {
+            return Err("refused: ui-texture: one level, but not in rows".into());
+        }
         return texstate::guest_linear_image(va, o.size, 0, t.width, t.height, f, &s, o.row * bpp, 1).map_err(|e| format!("refused: ui-texture: {e}"));
     }
     let row = t.width * bpp;

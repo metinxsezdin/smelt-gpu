@@ -133,6 +133,9 @@ pub fn textures(rec: &PassRecord, plan: &Plan) -> Result<Vec<Texture>, No> {
                 // Mapped, not read (`uishared::pictures`).
                 return Ok(Texture { format, swizzle, width, height, word, levels, bytes: Arc::default() });
             }
+            if uishared::is_placed(t, levels) {
+                return Ok(Texture { format, swizzle, width, height, word, levels, bytes: Arc::default() });
+            }
             let bytes = match levels > 1 {
                 true => crate::uilive::wait_levels(late, (width, height, levels, bpp), std::time::Instant::now()),
                 false => rows_of(late, (width * bpp) as usize, height as usize),

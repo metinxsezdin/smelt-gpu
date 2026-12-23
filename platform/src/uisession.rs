@@ -220,19 +220,29 @@ pub struct Beside<'a> {
     pub ta: &'a [u32],
     /// Pictures in dma-bufs, whole, each at its address: `uishared` gives a memory the same one every time.
     pub textures: &'a [(u64, Arc<HostRegion>)],
+    /// Texels of ours that later jobs will name again, each at its address: written where a slot does not have them yet.
+    pub texels: &'a [Texels],
     /// The target is this dma-buf, not the slot's own memory. The CPU touches neither.
     pub into: Option<i32>,
 }
 
-/// Another driver's memory in a slot's address space.
+/// Texels that never change, by a number that stands for them alone (`uishared::PLACED`).
+#[derive(Clone)]
+pub struct Texels {
+    pub va: u64,
+    pub id: u64,
+    pub bytes: Arc<Vec<u8>>,
+}
+
+/// Memory in a slot's address space that is not one job's: another driver's, or [`Texels`].
 struct Brought {
     va: u64,
-    /// The memory's number (`LateDmaBuf::id`): another memory at the address takes its place.
+    /// Its number (`LateDmaBuf::id`, [`Texels::id`]): another's at the address takes its place.
     id: u64,
     len: u64,
     /// The last job that named it.
     used: u64,
-    _import: Buffer<'static>,
+    _memory: Vec<Buffer<'static>>,
 }
 /// How much of it a slot keeps for later jobs. An import keeps the memory alive after its owner let go of it, so what no job named lately goes.
 const BROUGHT_MOST: (usize, u64) = (48, 0x600_0000);
@@ -338,6 +348,12 @@ impl Session {
             };
             textures.push(job::Tex { va: *va, ptr: std::ptr::null_mut(), len: r.len() as u64, dmabuf: Some((b.id, b.fd)) });
         }
+        for t in j.beside.texels {
+            if t.va % PAGE != 0 || t.bytes.is_empty() || t.bytes.len() % 4 != 0 {
+                return Err(ExecError::Region(format!("{} bytes of texels at {:#x}", t.bytes.len(), t.va)));
+            }
+            textures.push(job::Tex { va: t.va, ptr: std::ptr::null_mut(), len: (t.bytes.len() as u64).next_multiple_of(PAGE), dmabuf: None });
+        }
         if let Some(why) = job::lost(&d, j.snap, &textures) {
             return Err(ExecError::Overlap(why));
         }
@@ -417,7 +433,7 @@ impl Session {
         }
         lap("target");
         let named = self.tickets + 1;
-        if let Err(e) = self.slots[i].bring(&textures, j.beside.into, named) {
+        if let Err(e) = self.slots[i].bring(&textures, j.beside.texels, j.beside.into, named) {
             return self.end(e);
         }
         lap("bring");
@@ -635,19 +651,42 @@ impl Slot {
         Ok((wrote, programs))
     }
 
+    /// New memory with `x`, in buffers of at most [`CHUNK`]. What of the last page it leaves is zero.
+    fn texels(&self, x: &Texels) -> Result<Vec<Buffer<'static>>, ExecError> {
+        x.bytes.chunks(CHUNK as usize).enumerate().map(|(i, part)| {
+            let va = x.va + CHUNK * i as u64;
+            let b = self.ground.mem.alloc(Place::At(va), (part.len() as u64).next_multiple_of(PAGE), 0x333, "PMR sub-allocated").map_err(kmd)?;
+            let mut words: Vec<u32> = part.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+            words.resize((part.len().next_multiple_of(PAGE as usize)) / 4, 0);
+            if !b.write_words(0, &words) {
+                return Err(ExecError::Kmd(format!("ui session: texels {va:#x} are not mapped")));
+            }
+            Ok(b)
+        }).collect()
+    }
+
     /// The job's pictures into the address space: those there already stay. For what no job named lately, see [`BROUGHT_MOST`].
-    fn bring(&mut self, textures: &[job::Tex], into: Option<i32>, job: u64) -> Result<(), ExecError> {
+    fn bring(&mut self, textures: &[job::Tex], texels: &[Texels], into: Option<i32>, job: u64) -> Result<(), ExecError> {
         debug_assert!(matches!(self.state, State::Free) && self.into.is_none());
-        let mut new = 0;
+        let (mut new, mut wrote) = (0, 0);
         for t in textures {
-            let Some((id, fd)) = t.dmabuf else { continue };
+            let ours = texels.iter().find(|x| x.va == t.va);
+            let Some(id) = t.dmabuf.map(|d| d.0).or(ours.map(|x| x.id)) else { continue };
             if let Some(b) = self.brought.iter_mut().find(|b| (b.va, b.id, b.len) == (t.va, id, t.len)) {
                 b.used = job;
                 continue;
             }
             // The address is another memory's now, whatever part of it that had.
             self.brought.retain(|b| b.va + b.len <= t.va || t.va + t.len <= b.va);
-            self.brought.push(Brought { va: t.va, id, len: t.len, used: job, _import: self.ground.import(t.va, fd, t.len).map_err(kmd)? });
+            let memory = match (t.dmabuf, ours) {
+                (Some((_, fd)), _) => vec![self.ground.import(t.va, fd, t.len).map_err(kmd)?],
+                (None, Some(x)) => {
+                    wrote += x.bytes.len() as u64;
+                    self.texels(x)?
+                }
+                (None, None) => continue,
+            };
+            self.brought.push(Brought { va: t.va, id, len: t.len, used: job, _memory: memory });
             new += 1;
         }
         self.brought.sort_by_key(|b| std::cmp::Reverse(b.used));
@@ -657,6 +696,7 @@ impl Slot {
         if !textures.is_empty() {
             say("brought", new);
             say("pictures", self.brought.len() as u64);
+            say("texel-bytes-kept", wrote);
         }
         if let Some(fd) = into {
             self.into = Some(self.ground.import(self.image.0, fd, self.image.1).map_err(kmd)?);
@@ -1311,14 +1351,14 @@ mod tests {
                 let before = load.then_some((&rows[..], 4 * w as usize));
                 let (m, stride) = (c.maker(&kept), 4 * row as usize);
                 let whole = crate::uishared::prepare(&m, &ui, &pics, &rec).unwrap();
-                fresh.kick_beside(&whole.desc, &whole.snap, whole.ta.clone(), &whole.textures, fd, before).map_err(|e| format!("{e:?}")).unwrap();
-                let (k, outside, textures) = crate::uishared::lay(&m, &ui, &pics, &rec).unwrap();
+                fresh.kick_beside(&whole.desc, &whole.snap, whole.ta.clone(), &whole.textures, &whole.texels, fd, before).map_err(|e| format!("{e:?}")).unwrap();
+                let crate::uishared::Laid { kicker: k, outside, textures, .. } = crate::uishared::lay(&m, &ui, &pics, &rec).unwrap();
                 let mut maker = maker::TestMaker::new(&c.base);
                 let slim = maker.make(&c.base, &k, m.pipes, &ui, m.reload, &outside).unwrap();
                 assert_eq!((&whole.checked, &whole.ta), (&slim.checked, &slim.ta));
                 let run = |d: &Desc, s: &Snapshot, ta: &[u32]| {
                     let before = before.map(|(r, n)| (r, n, stride));
-                    kept.exec.run_ui_beside(d, s, (!into).then_some(0x5a), before, Beside { ta, textures: &textures, into: fd }).unwrap();
+                    kept.exec.run_ui_beside(d, s, (!into).then_some(0x5a), before, Beside { ta, textures: &textures, into: fd, ..Beside::default() }).unwrap();
                 };
                 run(&whole.desc, &whole.snap, &whole.ta);
                 kept.exec.ui_rest(maker.rest.clone());
@@ -1333,7 +1373,7 @@ mod tests {
                 kept.exec.ui_rest(maker.rest.clone());
                 let before = before.map(|(r, n)| (r, n, stride));
                 for _ in 0..2 {
-                    kept.exec.run_ui_beside(&slim.desc, &slim.job.snap, (!into).then_some(0x5a), before, Beside { ta: &slim.ta, textures: &textures, into: fd }).unwrap();
+                    kept.exec.run_ui_beside(&slim.desc, &slim.job.snap, (!into).then_some(0x5a), before, Beside { ta: &slim.ta, textures: &textures, into: fd, ..Beside::default() }).unwrap();
                 }
                 let (a, b) = (a.lock().unwrap(), b.lock().unwrap());
                 let empty = |k: &Kick| Kick { memory: k.memory.iter().map(|(va, m)| {
@@ -1348,6 +1388,56 @@ mod tests {
                 assert_eq!(c.sizes().iter().map(|x| imports(x.0)).collect::<Vec<_>>(), [if into { 2 } else { 0 }, 1], "{what}");
             }
         }
+    }
+
+    /// Every recorded pass that reads levels, with these held by the session: the entry names them there, they are the bytes a job of its own has, and they
+    /// are written once for all jobs of a slot.
+    #[test]
+    fn levels_are_written_once() {
+        use crate::uipass::{Outside, Span};
+        let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
+        let (k, w) = kicker(&dir, &base);
+        let mut maker = maker::TestMaker::new(&base);
+        k.exec.ui_rest(maker.rest.clone());
+        let (mut n, mut bytes) = (0u64, 0);
+        for (name, ui) in &passes {
+            let mut at = 0x80_4000_0000;
+            let (mut outside, mut texels) = (Outside::default(), Vec::new());
+            for (i, t) in ui.textures.iter().enumerate().filter(|x| x.1.levels > 1) {
+                let b = Arc::new(crate::uimips::place(&t.bytes, t.width, t.height, t.levels).unwrap());
+                let size = (b.len() as u64).next_multiple_of(PAGE);
+                outside.textures.insert(i, Span { va: at, size, row: 0, placed: true });
+                n += 1;
+                bytes += b.len();
+                texels.push(Texels { va: at, id: 1 << 62 | n, bytes: b });
+                at += size.next_multiple_of(0x1_0000);
+            }
+            if texels.is_empty() { continue }
+            let m = maker.make(&base, &k, &pipes, ui, None, &outside).unwrap_or_else(|e| panic!("{name}: {e}"));
+            for again in [false, true] {
+                begin();
+                k.exec.run_ui_beside(&m.desc, &m.job.snap, Some(0x5a), None, Beside { texels: &texels, ..Beside::default() }).unwrap();
+                let wrote: u64 = if again { 0 } else { texels.iter().map(|t| t.bytes.len() as u64).sum() };
+                assert!(said().contains(&format!("texel-bytes-kept={wrote}")), "{name}");
+                let world = w.lock().unwrap();
+                let kick = world.kicks.last().unwrap();
+                for t in &texels { assert!(at_(kick, t.va, t.bytes.len()) == *t.bytes, "{name}: {:#x}", t.va) }
+            }
+            // An address of one that is not there is refused, as is a picture too small for the levels.
+            let mut short = outside.clone();
+            short.textures.values_mut().for_each(|s| s.size = PAGE);
+            if texels.iter().any(|t| t.bytes.len() as u64 > PAGE) { assert!(maker.make(&base, &k, &pipes, ui, None, &short).err().unwrap().contains("ui-mipmaps"), "{name}") }
+            let mut w = w.lock().unwrap();
+            w.kicks.clear();
+            w.fences.clear();
+        }
+        println!("SESSION {n} textures with levels, {bytes} bytes, held");
+        drop(k);
+        w.lock().unwrap().clear();
+    }
+
+    fn at_(k: &Kick, va: u64, n: usize) -> Vec<u8> {
+        at(&k.memory, va, n).unwrap()
     }
 
     /// Other drivers' pictures in a slot: they stay for the jobs after, another memory takes an address over, what no job names goes, and a target of theirs
