@@ -105,6 +105,20 @@ pub type Sampled = fn(&RecTexture) -> Option<(u32, [u32; 4])>;
 const LOAD: u64 = 1;
 const CLEAR: u64 = 2;
 
+/// The pipeline `p` as the runtime runs it with a texture of two planes at `slots`, (1 fragment, slot): its functions are lowered once more for them, so it
+/// is another pipeline, with a compile of its own. One for each `p` that lives.
+#[cfg(feature = "planes")]
+fn with_planes(p: &Arc<RecPipeline>, slots: &[(u32, u32)]) -> Arc<RecPipeline> {
+    type Made = (std::sync::Weak<RecPipeline>, Arc<RecPipeline>);
+    static MADE: Mutex<Vec<Made>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    made.retain(|m| m.0.strong_count() > 0);
+    if let Some(m) = made.iter().find(|m| std::ptr::eq(m.0.as_ptr(), Arc::as_ptr(p)) && m.1.planes == slots) { return Arc::clone(&m.1) }
+    let v = Arc::new(RecPipeline { planes: slots.to_vec(), ..(**p).clone() });
+    made.push((Arc::downgrade(p), Arc::clone(&v)));
+    v
+}
+
 fn pipeline(p: &RecPipeline, colors: &[(u64, u64)]) -> Result<Push, No> {
     let name = || format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("-", |f| f.name.as_str()));
     if p.fragment.is_none() {
@@ -307,6 +321,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
             buffer(Stage::Vertex, b.slot)?;
         }
         let (mut mips, mut mipmapped, mut own) = (vec![], false, false);
+        let mut planes: Vec<(u32, u32)> = Vec::new();
         for f in &pushes[pi].fields {
             match f.kind {
                 Kind::Buffer { slot, .. } | Kind::Bounds { slot } => buffer(f.stage, slot)?,
@@ -316,7 +331,11 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
                     if t.texture_type != 2 || t.sample_count > 1 || t.depth > 1 || t.array_length > 1 {
                         return no("ui-texture-type", format!("type {}, {} samples, depth {}, {} slices", t.texture_type, t.sample_count, t.depth, t.array_length));
                     }
-                    if u32::try_from(t.pixel_format).ok().and_then(uipass::texel_bytes).is_none() {
+                    let two = t.pixel_format == uipass::TWO_PLANES as u64;
+                    if two && cfg!(feature = "planes") {
+                        if f.stage != Stage::Fragment || t.mipmap_level_count > 1 { return no("ui-planes", format!("{:?} texture {slot}, {} levels", f.stage, t.mipmap_level_count)) }
+                        planes.push((1, slot));
+                    } else if u32::try_from(t.pixel_format).ok().and_then(uipass::texel_bytes).is_none() {
                         return no(&format!("ui-texture-format:{}", t.pixel_format), format!("{}x{}", t.width, t.height));
                     }
                     // Another level of the target's own texture may be read: iOS's blur draws each level from the one before.
@@ -363,10 +382,30 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
             let bits = match ty { 0 => 16, 1 => 32, t => return no("ui-index", format!("index type {t}")) };
             d.index = Some((bind(id, offset)?, bits));
         }
+        #[cfg(feature = "planes")]
+        if !planes.is_empty() {
+            planes.sort();
+            planes.dedup();
+            let v = with_planes(&out.pipelines[pi], &planes);
+            d.pipe = match out.pipelines.iter().position(|q| Arc::ptr_eq(&v, q) || v == *q) {
+                Some(i) => i,
+                None => {
+                    pushes.push(pushes[pi].clone());
+                    out.pipelines.push(v);
+                    pushes.len() - 1
+                }
+            };
+        }
         out.draws.push(d);
     }
     if out.draws.is_empty() {
         return no("ui-empty", "no draw that draws");
+    }
+    // A pipeline of which only the other lowering draws is not asked for.
+    if cfg!(feature = "planes") && !(0..out.pipelines.len()).all(|i| out.draws.iter().any(|d| d.pipe == i)) {
+        let kept: Vec<usize> = (0..out.pipelines.len()).filter(|i| out.draws.iter().any(|d| d.pipe == *i)).collect();
+        out.pipelines = kept.iter().map(|&i| Arc::clone(&out.pipelines[i])).collect();
+        for d in &mut out.draws { d.pipe = kept.iter().position(|&i| i == d.pipe).unwrap_or(d.pipe) }
     }
     let mut names: Vec<String> = out.pipelines.iter().map(|p| format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()))).collect();
     names.sort();
@@ -375,7 +414,8 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let drawn = if level > 0 { " into a level" } else { "" };
     let half = if t0.pixel_format == RGBA16F { " half" } else { "" };
     let wide = if target == WIDE { " wide" } else { "" };
-    out.shape = format!("{} {} atts={}{levels}{drawn}{half}{wide}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
+    let two = if out.textures.iter().any(|t| rec.textures[&t.0].pixel_format == uipass::TWO_PLANES as u64) { " planes" } else { "" };
+    out.shape = format!("{} {} atts={}{levels}{two}{drawn}{half}{wide}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
     // The read comes at once, so its size is limited before it.
     let texels = |t: &RecTexture, levels: u32| if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels, bytes_of(t.pixel_format) as u32)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
     let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().zip(&out.levels).map(|(t, l)| texels(&rec.textures[&t.0], *l)).sum::<u64>();
@@ -387,6 +427,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
 
 /// Bytes a texel of the sampled formats.
 fn bytes_of(format: u64) -> u64 {
+    if format == uipass::TWO_PLANES as u64 { return 3 }
     u32::try_from(format).ok().and_then(uipass::texel_bytes).unwrap_or(4) as u64
 }
 
@@ -1165,6 +1206,22 @@ fn number(h: u16) -> f32 {
     s * match e { 0 => m * 2f32.powi(-24), 31 if m == 0.0 => f32::INFINITY, 31 => f32::NAN, _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
 }
 
+/// The two planes of a texture of [`uipass::TWO_PLANES`], without gaps, one behind the other: a byte a texel, then two.
+#[cfg(feature = "planes")]
+fn wait_planes(late: &Late, width: usize, height: usize, until: Instant) -> Result<Vec<u8>, String> {
+    let b = late.wait(until.saturating_duration_since(Instant::now()))?;
+    let Some(planes) = b.planes else { return Err("a copy without planes".into()) };
+    let mut out = Vec::with_capacity(3 * width * height);
+    for (k, (at, apart)) in planes.into_iter().enumerate() {
+        let row = width * (k + 1);
+        if height == 0 || apart < row || at + apart * (height - 1) + row > b.len { return Err(format!("{} bytes, plane {k} at {at}, rows of {apart}, for {height} of {row}", b.len)) }
+        // SAFETY: `len` bytes from `address`, valid and not written while `b` lives (`LateBytes`).
+        let all = unsafe { std::slice::from_raw_parts(b.address as *const u8, b.len) };
+        for y in 0..height { out.extend_from_slice(&all[at + y * apart..][..row]) }
+    }
+    Ok(out)
+}
+
 /// A copy's bytes, rows without gaps.
 fn wait(late: &Late, row: usize, rows: usize, until: Instant) -> Result<Vec<u8>, String> {
     let b = late.wait(until.saturating_duration_since(Instant::now()))?;
@@ -1308,8 +1365,15 @@ impl Worker {
                     }
                     say!("compiled {name} {:?} (try {}), colour 0 at tile word {:?}", p.colors, t + 1, made.colour0);
                     self.lost = 0;
-                    crate::uiown::replace(&mut self.pipes, &mut made, p);
-                    crate::uivert::replace(&mut self.pipes, &mut made, p);
+                    // Our own programs know no second plane.
+                    #[cfg(feature = "planes")]
+                    let plain = p.planes.is_empty();
+                    #[cfg(not(feature = "planes"))]
+                    let plain = true;
+                    if plain {
+                        crate::uiown::replace(&mut self.pipes, &mut made, p);
+                        crate::uivert::replace(&mut self.pipes, &mut made, p);
+                    }
                     let print = self.pipes.print(&made);
                     self.ui.state().prints.push(print);
                     self.made.push(made);
@@ -1391,6 +1455,13 @@ impl Worker {
         let mut textures = Vec::new();
         for (&(id, word, swizzle), &levels) in p.textures.iter().zip(&p.levels) {
             let r = &t.record.textures[&id];
+            #[cfg(feature = "planes")]
+            if r.pixel_format == uipass::TWO_PLANES as u64 {
+                let Some(l) = r.late.as_ref() else { return no("ui-copy", "a texture of two planes: none asked for") };
+                let bytes = wait_planes(l, r.width as usize, r.height as usize, until).map_err(|e| No("ui-copy".into(), format!("a texture of two planes: {e}")))?;
+                textures.push(Texture { format: uipass::TWO_PLANES, swizzle, width: r.width as u32, height: r.height as u32, word, levels, bytes: Arc::new(bytes) });
+                continue;
+            }
             let bytes = if levels > 1 {
                 let Some(l) = r.late.as_ref() else { return no("ui-copy", "a texture: none asked for") };
                 self.levels(l, (r.width as u32, r.height as u32, levels, bytes_of(r.pixel_format) as u32), until)?
@@ -1840,6 +1911,11 @@ pub fn install() {
     let grab: Grab = Box::new(|p| {
         let name = format!("{}-{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
         let find = crate::vcown::find_programs;
+        #[cfg(feature = "planes")]
+        if !p.planes.is_empty() {
+            let plain = RecPipeline { planes: vec![], ..(**p).clone() };
+            return find(&crate::vendorgrab::grab_planes(find, &format!("{name}-planes"), &|q| *q == plain, &p.planes)?);
+        }
         // This very pipeline: two that differ in a write mask alone are compiled differently.
         find(&crate::vendorgrab::grab(find, &name, &|q| std::ptr::eq(q, &**p) || q == &**p)?)
     });
@@ -2904,7 +2980,9 @@ pub(crate) mod tests {
             ("", class(&|r| r.colors[0].clear[3] = 1f64.to_bits())),
             ("ui-clear-colour", class(&|r| r.colors[0].clear[3] = 0.1f64.to_bits())),
             ("ui-clear-colour", class(&|r| (r.colors[1].load, r.colors[1].clear[3]) = (2, 1f64.to_bits()))),
-            ("ui-texture-format:542", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
+            // With `planes` such a texture is taken, but not with levels.
+            (if cfg!(feature = "planes") { "" } else { "ui-texture-format:542" }, class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
+            (if cfg!(feature = "planes") { "ui-planes" } else { "ui-texture-format:542" }, class(&|r| { let t = r.textures.get_mut(&3).unwrap(); (t.pixel_format, t.mipmap_level_count) = (542, 2) })),
             ("", class(&|r| { with_levels(r, true); })),
             ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().pixel_format = 70 })),
             ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().height = 961 })),

@@ -69,6 +69,11 @@ const MASK40: u64 = 0xff_ffff_ffff;
 pub(crate) const IMAGES: u64 = 0xf0_4001_0000;
 pub(crate) const IMAGE_FIRST: usize = 2;
 const IMAGES_MOST: usize = 0x80 - IMAGE_FIRST;
+/// The second planes' array (metal2vulkan set 2, binding 0): the RG8 plane of a two-plane texture lies at the element its first has in [`IMAGES`]. A place the
+/// vendor had it at (capui2 `p_*`), of one page here. The pixel program of a compile that reads one loads the array's address >> 4 as a constant.
+pub(crate) const PLANES: u64 = 0xf0_40c7_0000;
+/// `MTLPixelFormatRGB8_444_2P`: a plane of a byte a texel, and one of two, both of the texture's size.
+pub const TWO_PLANES: u32 = 542;
 /// Ours in the sampler arrays are 1 to 255, in their first page; a shader's own samplers lie near element 4000.
 const SAMPLERS_MOST: usize = 0xff;
 
@@ -97,6 +102,8 @@ pub struct Pipe {
     pub compiled: Compiled,
     /// The driver's constants its programs load (`manydraws::needs`): address, words.
     needs: Vec<(u64, Vec<u32>)>,
+    /// Where among them the address of the second planes' array is, in a compile that reads one ([`second_array`]).
+    planes: Option<u64>,
     /// The process's sampler arrays when it was compiled.
     samplers: Vec<Buf>,
     /// The tile word its pixel program has colour 0 in (`vcown::colour0`); None: not in the compile's dump.
@@ -149,7 +156,7 @@ impl Pipes {
     pub fn print(&self, pipe: &Pipe) -> Option<Print> {
         use sha2::Digest;
         // No `..`: a new field has to be put in here, too. `told` is a name for the log alone.
-        let Pipe { push, compiled, needs, samplers, colour0, own, told: _, vert } = pipe;
+        let Pipe { push, compiled, needs, planes, samplers, colour0, own, told: _, vert } = pipe;
         let mut h = sha2::Sha256::new();
         let mut words = |va: u64, w: &[u32]| {
             h.update(va.to_le_bytes());
@@ -168,7 +175,7 @@ impl Pipes {
         }
         needs.iter().for_each(|(va, w)| words(*va, w));
         samplers.iter().for_each(|b| words(b.va, &b.words));
-        h.update(format!("{push:?} {compiled:?} {colour0:?} {own:?} {vert:?}"));
+        h.update(format!("{push:?} {compiled:?} {planes:?} {colour0:?} {own:?} {vert:?}"));
         Some(h.finalize().into())
     }
 
@@ -199,12 +206,26 @@ impl Pipes {
                 .ok_or_else(|| format!("refused: the driver's constants at {a:#x} are not in the compile"))?;
             let at = ((a - b.va) / 4) as usize;
             Ok((a, b.words[at..at + bytes as usize / 4].to_vec()))
-        }).collect::<Result<_, String>>()?;
+        }).collect::<Result<Vec<_>, String>>()?;
+        let planes = second_array(&p.frag_dma, &needs)?;
         if p.fetch.bindings.len() != push.bindings.len() {
             return Err(format!("refused: the vertex program fetches {} buffers, the pipeline describes {}", p.fetch.bindings.len(), push.bindings.len()));
         }
-        Ok(Pipe { push, compiled, needs, samplers: f.samplers.clone(), colour0: f.colour0, own: None, told: None, vert: None })
+        Ok(Pipe { push, compiled, needs, planes, samplers: f.samplers.clone(), colour0: f.colour0, own: None, told: None, vert: None })
     }
+}
+
+/// Where a pixel program's constants have the address of the second planes' array: a word of its own from the driver's memory whose value names, >> 4, an array
+/// in the heap of texture states that is none of set 1's (capui2: set 1's words come together, set 2's one behind them). None: it reads no second plane.
+fn second_array(dmas: &[multi::Dma], needs: &[(u64, Vec<u32>)]) -> Result<Option<u64>, String> {
+    let arrays = [IMAGES, SAMPLER_ARRAYS[0], SAMPLER_ARRAYS[1], SAMPLER_ARRAYS[2]];
+    let mut found = dmas.iter().filter_map(|d| match d.src { Src::Va(a) if d.words == 1 => Some(a), _ => None }).filter(|a| {
+        let w = needs.iter().find(|n| n.0 == *a).and_then(|n| n.1.first());
+        w.is_some_and(|&w| { let at = 0xf0 << 32 | (w as u64) << 4; w >> 24 == 4 && at & 0xffff == 0 && !arrays.contains(&at) })
+    });
+    let one = found.next();
+    if found.any(|a| Some(a) != one) { return Err("refused: ui-planes: the pixel program loads two arrays that set 1 does not have".into()) }
+    Ok(one)
 }
 
 /// A texture the pass samples: rows without gaps, of level 0 alone or of every level, one behind the other.
@@ -425,7 +446,36 @@ pub fn texel_bytes(format: u32) -> Option<u32> {
 ///
 /// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle), RG8
 /// (capst `a_rg8_lin`, capui1 `s_rg8_*`; nearest filter only, but the filter is the sampler's).
+/// Where the second plane of a two-plane texture lies behind its first in a job.
+fn second_plane(t: &Texture) -> u64 {
+    (t.width as u64 * t.height as u64).next_multiple_of(0x1000)
+}
+
+/// The entries of a two-plane texture at `va`, for [`IMAGES`] and for [`PLANES`]: R8 and RG8 in rows, each channel its own (capui2 `p_*`).
+fn planes(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[[u32; 8]; 2], String> {
+    if outside.is_some() || t.levels > 1 || t.swizzle != [2, 3, 4, 5] {
+        return Err(format!("refused: ui-planes: {} levels, channels {:?}{}", t.levels, t.swizzle, if outside.is_some() { ", in a picture of another driver's" } else { "" }));
+    }
+    let n = t.width as u64 * t.height as u64;
+    if t.bytes.len() as u64 != 3 * n { return Err(format!("refused: ui-planes: {} bytes of a {}x{} texture", t.bytes.len(), t.width, t.height)) }
+    let one = |format: u32, va: u64, bpp: u32| {
+        let (f, s) = mtlstate::texture_from_metal(format, &swizzle(t.swizzle)?).map_err(|e| format!("refused: ui-texture: {e}"))?;
+        texstate::guest_linear_image(va, (n * bpp as u64).next_multiple_of(0x1000), 0, t.width, t.height, f, &s, t.width * bpp, 1).map_err(|e| format!("refused: ui-texture: {e}"))
+    };
+    Ok([one(10, va, 1)?, one(30, va + second_plane(t), 2)?])
+}
+
+/// Its bytes as a job has them: the planes, the second on a page of its own.
+fn laid_planes(t: &Texture) -> Vec<u8> {
+    let (n, second) = ((t.width * t.height) as usize, second_plane(t) as usize);
+    let mut v = vec![0; second + 2 * n];
+    v[..n].copy_from_slice(&t.bytes[..n]);
+    v[second..].copy_from_slice(&t.bytes[n..]);
+    v
+}
+
 pub(crate) fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
+    if t.format == TWO_PLANES { return Ok(planes(t, va, outside)?[0]) }
     if texel_bytes(t.format).is_none() {
         return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
     }
@@ -568,6 +618,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     let buffers = ui.buffers.iter().map(|b| mem.put(b)).collect::<Result<Vec<_>, _>>()?;
     let mut images = Vec::new();
     let mut textures = Vec::new();
+    let mut seconds: Vec<(usize, [u32; 8])> = Vec::new();
     for (i, t) in ui.textures.iter().enumerate() {
         let out = outside.textures.get(&i);
         let va = match out {
@@ -575,10 +626,11 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             None => {
                 // The entry first: a refused format costs no copy.
                 image(t, DATA_VA, None)?;
-                if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0))?)? } else { mem.put(&t.bytes)? }
+                if t.format == TWO_PLANES { mem.put(&laid_planes(t))? } else if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0))?)? } else { mem.put(&t.bytes)? }
             }
         };
         images.extend(image(t, va, out)?);
+        if t.format == TWO_PLANES { seconds.push((i, planes(t, va, out)?[1])) }
         textures.push(va);
     }
 
@@ -635,7 +687,12 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             bound.buffers.insert(at, buffer(b)?);
         }
         for (&at, &t) in &d.textures {
-            let word = ui.textures.get(t).ok_or_else(|| no("refused: ui-texture: no such texture".into()))?.word;
+            let of = ui.textures.get(t).ok_or_else(|| no("refused: ui-texture: no such texture".into()))?;
+            // The runtime lowers a function apart for such a texture; any other program of it would read the first plane as the colour.
+            if of.format == TWO_PLANES && (p.planes.is_none() || at.0 != Stage::Fragment || p.own.is_some() || p.vert.is_some()) {
+                return Err(no("refused: ui-planes: the pipeline is not compiled for a texture of two planes".into()));
+            }
+            let word = of.word;
             bound.textures.insert(at, Handle { element: (t + IMAGE_FIRST) as u32, word });
         }
         for (&at, &s) in &d.samplers {
@@ -724,6 +781,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     for &z in &zero_pages {
         region(z, 0x1000);
     }
+    if !seconds.is_empty() { region(PLANES, 0x1000) }
     let needs: Vec<&(u64, Vec<u32>)> = ui.pipes.iter().zip(&used).filter(|(_, u)| **u).flat_map(|(p, _)| &p.needs).collect();
     for (va, w) in &needs {
         if va >> 12 != (va + 4 * w.len() as u64 - 1) >> 12 {
@@ -735,13 +793,19 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     snap.bufs.extend(ours.into_values());
     snap.bufs.sort_by_key(|b| b.va);
     let mut constants: BTreeMap<u64, u32> = BTreeMap::new();
+    let arrays: Vec<u64> = ui.pipes.iter().zip(&used).filter(|(_, u)| **u).filter_map(|(p, _)| p.planes).collect();
     for (i, x) in needs.iter().flat_map(|(va, w)| w.iter().enumerate().map(move |(i, &x)| (va + 4 * i as u64, x))) {
+        // The compile's process has its second planes elsewhere.
+        let x = if arrays.contains(&i) { (PLANES >> 4) as u32 } else { x };
         if constants.insert(i, x).is_some_and(|old| old != x) {
             return Err(format!("refused: ui-memory: two compiles disagree on the driver's constant at {i:#x}"));
         }
         put(&mut snap, i, &[x], "driver constants")?;
     }
     put(&mut snap, IMAGES + 0x20 * IMAGE_FIRST as u64, &images, "image entries")?;
+    for (i, e) in &seconds {
+        put(&mut snap, PLANES + 0x20 * (i + IMAGE_FIRST) as u64, e, "second plane's entry")?;
+    }
     for (array, e) in SAMPLER_ARRAYS.iter().zip(&elements) {
         for (&i, w) in e {
             put(&mut snap, array + 0x10 * i as u64, w, "sampler entry")?;
@@ -1196,6 +1260,18 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                     let (t, o) = (&ui.textures[ti], outside.textures.get(&ti));
                     let (w, h) = ((e[0] >> 27 | (e[1] & 0x3ff) << 5) + 1, (e[1] >> 10 & 0x3fff) + 1);
                     let (va, row) = (e[2] as u64 | ((e[3] & 0xff) as u64) << 32, (e[3] >> 14 & 0xffff) as u64 + 1);
+                    if t.format == TWO_PLANES {
+                        // Both entries at one element, their texels, and the word by which the program finds the second array.
+                        let [first, second] = planes(t, va, o)?;
+                        let there = PLANES + 0x20 * push[i] as u64;
+                        follow(there, 0x20, &|| at(&format!("texture {slot}'s second entry")))?;
+                        follow(va, second_plane(t) + 2 * t.width as u64 * t.height as u64, &|| at(&format!("texture {slot}'s planes")))?;
+                        let word = ui.pipes[u.pipe].planes.and_then(|a| rd(a, 1));
+                        if va % 0x1000 != 0 || e != first || rd(there, 8).as_deref() != Some(&second[..]) || word != Some(vec![(PLANES >> 4) as u32]) {
+                            return Err(no(at(&format!("texture {slot}'s planes: {e:08x?}, array {word:08x?}"))));
+                        }
+                        continue;
+                    }
                     let bpp = texel_bytes(t.format).ok_or_else(|| no(at(&format!("texture {slot} of format {}", t.format))))?;
                     // With levels there are no rows, and bit 29 is not theirs; `image` below holds the entry's other words.
                     let (row, size) = if t.levels > 1 { (w as u64, uimips::offsets(w, h, t.levels, bpp)[t.levels as usize]) } else { (row, row * h as u64 * bpp as u64) };
@@ -2251,6 +2327,99 @@ pub(crate) mod tests {
         const NO_ADDRESS: [(&str, &[usize]); 6] = [("Background", &[3, 9]), ("State", &[3, 6, 7, 14, 17, 18, 20, 21, 22]), ("StreamHead", &[5]),
             ("StreamState", &[4, 8]), ("StreamVertex", &[5]), ("Term", &[1, 2])];
         assert!(let_through.keys().all(|(p, i)| NO_ADDRESS.iter().any(|(q, w)| p == q && w.contains(i))), "an address the check does not follow");
+    }
+
+    /// The word that names the second planes' array, in the vendor's own programs (capui2 `p_*` as jobs, `cover/capjob.py`): where the array lay in that process.
+    #[test]
+    fn the_second_planes_array_is_found_in_the_vendors_programs() {
+        let Ok(d) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
+        let mut seen = 0;
+        for (name, array) in [("p_5_352x352", 0xf0_40c7_0000u64), ("p_300_704x352", 0xf0_40c7_0000), ("p_40000_352x352", 0xf0_40c7_0000), ("p_5_pad1", 0xf0_40e7_0000), ("p_5_pad2", 0xf0_4107_0000), ("p_5_unread", 0), ("p_5_two", 0)] {
+            let Ok(s) = Snapshot::load_tri(&PathBuf::from(&d).join("hybrid/planes/cap").join(name)) else { return println!("SKIP: no planes/cap") };
+            // Its vertex program loads nothing, so the stream has no head such as `multi::read` wants: the pixel program by its state block, items 7 and 8.
+            let w = rd(&s, STREAM, 64).unwrap();
+            let k = w.iter().position(|x| *x == 0x0a00_0000).unwrap() + 1;
+            let state = rd(&s, (0x80 << 32) + ((w[k] as u64) << 2), 40).unwrap();
+            let item = |b: u32| state[1 + (0..b).filter(|i| state[0] >> i & 1 == 1).map(|i| match i { 10 | 23 => 2, 11 => 6, _ => 1 }).sum::<usize>()];
+            let e = rd(&s, 0xed_0000_0000 + 16 * (item(8) as u64 & 0xfff), 4).unwrap();
+            let code = rd(&s, PDS + ((e[1] as u64) << 8) + (e[0] >> 31) as u64 * 0x80, 16).unwrap();
+            let data = rd(&s, PDS + item(7) as u64, 32).unwrap();
+            let (d, start) = multi::dout(&code, &data).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let dmas: Vec<multi::Dma> = d.iter().map(|&(a, c)| multi::Dma { src: Src::Va(a), reg: c >> 13 & 0xfff, words: c & 0xfff }).collect();
+            let needs: Vec<(u64, Vec<u32>)> = dmas.iter().map(|d| { let Src::Va(a) = d.src else { unreachable!() }; (a, rd(&s, a, d.words as usize).unwrap()) }).collect();
+            // `multi::build` lays the constants out as the vendor does, four of them too.
+            let start = start.unwrap();
+            let ours = smelt_cmd::draws::frag_block(&dmas.iter().zip(&needs).map(|(d, n)| smelt_cmd::draws::FragDma { src: n.0, dst: d.reg, words: d.words }).collect::<Vec<_>>(),
+                Some(((0xe0 << 32) + ((start[0] as u64) << 2), start[1])));
+            assert_eq!(ours, data[..ours.len()], "{name}");
+            let at = second_array(&dmas, &needs).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let found = at.map_or(0, |a| 0xf0 << 32 | (rd(&s, a, 1).unwrap()[0] as u64) << 4);
+            println!("{name}: {} DMAs, {:x?} -> {found:#x}", dmas.len(), at);
+            assert_eq!(found, array, "{name}");
+            seen += 1;
+        }
+        assert_eq!(seen, 7);
+    }
+
+    /// A job that samples a texture of two planes: both entries at one element, the word of the second array, and what the check says to anything else.
+    #[test]
+    fn a_texture_of_two_planes_has_both_entries() {
+        let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+        let Some((slot, ti)) = ui.draws.iter().find_map(|d| d.textures.iter().find(|((s, _), _)| *s == Stage::Fragment).map(|((_, slot), t)| (*slot, *t))) else { return println!("SKIP: no texture") };
+        let (w, h) = (352u32, 351u32);
+        let n = (w * h) as usize;
+        ui.textures[ti] = Texture { format: TWO_PLANES, swizzle: [2, 3, 4, 5], width: w, height: h, word: ui.textures[ti].word, levels: 1, bytes: Arc::new((0..3 * n).map(|i| (i * 7 % 251) as u8).collect()) };
+        let class = |r: Result<Job, String>| r.map(|_| ()).map_err(|e| e.split(": ").nth(1).unwrap_or("").to_owned());
+        // The plain compile of the pipeline would take the first plane for the colour.
+        assert_eq!(class(build(&base, &pipes, &ui, None)), Err("ui-planes".into()));
+        // As a compile for two planes has it: one more constant, whose value names an array of another process.
+        const AT: u64 = 0x80_7f3d_3020;
+        for d in ui.draws.iter().filter(|d| d.textures.contains_key(&(Stage::Fragment, slot))).map(|d| d.pipe).collect::<std::collections::BTreeSet<_>>() {
+            let p = &mut ui.pipes[d];
+            let q = &mut p.compiled.pipeline;
+            let reg = q.frag_dma.iter().map(|d| d.reg + d.words).max().unwrap();
+            q.frag_dma.push(multi::Dma { src: Src::Va(AT), reg, words: 1 });
+            p.needs.push((AT, vec![0x0410_7000]));
+            p.planes = second_array(&q.frag_dma, &p.needs).unwrap();
+            // A program that fetches one more, its words by where `frag_block` puts each (f0001000 f0001810 .. f400xxx2 are the vendor's), and an entry that names it.
+            let mut free = vec![true; 64];
+            let mut put = |n: usize| { let i = (0..).find(|i| (n == 1 || i % 2 == 0) && free[*i..i + n].iter().all(|f| *f)).unwrap(); free[i..i + n].fill(false); i as u32 };
+            let mut code: Vec<u32> = q.frag_dma.iter().map(|_| { let (a, c) = (put(2), put(1)); 0xf000_0000 | c * 2 << 10 | a / 2 << 3 }).collect();
+            let (a, c) = (put(2), put(1));
+            code.push(0xf400_0002 | c * 2 << 10 | a / 2 << 3);
+            let (there, entry) = (ARENA.pds.1 - 0x100 * (d as u64 + 1), ARENA.entries.1 as u32 - 1 - d as u32);
+            let old = 0xed_0000_0000 + 16 * (q.state.ed as u64 & 0xfff);
+            let mut e = pipes.programs.blocks.iter().find(|b| b.0 <= old && old + 16 <= b.0 + 4 * b.1.len() as u64).map(|b| b.1[((old - b.0) / 4) as usize..][..4].to_vec()).unwrap();
+            (e[0], e[1]) = (e[0] & !(1 << 31), ((there - PDS) >> 8) as u32);
+            q.state.ed = q.state.ed & !0xfff | entry;
+            pipes.programs.blocks.push((there, code));
+            pipes.programs.blocks.push((0xed_0000_0000 + 16 * entry as u64, e));
+            assert_eq!(p.planes, Some(AT));
+        }
+        let pipes = pipes;
+        let job = build(&base, &pipes, &ui, None).unwrap();
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&super::tests::base().unwrap().0, region());
+        let (desc, s) = kicker.finish(&job.snap, false).map_err(|e| format!("{e:?}")).unwrap();
+        let hidden = crate::pvrexec::reserved(&desc);
+        let run = |s: &Snapshot| check(&base, s, &job, &ui, &pipes, &desc, &hidden);
+        run(&s).unwrap();
+        let e = (ti + IMAGE_FIRST) as u64;
+        let (first, second) = (rd(&s, IMAGES + 0x20 * e, 8).unwrap(), rd(&s, PLANES + 0x20 * e, 8).unwrap());
+        let at = |e: &[u32]| e[2] as u64 | ((e[3] & 0xff) as u64) << 32;
+        assert_eq!((at(&first) % 0x1000, at(&second)), (0, at(&first) + (n as u64).next_multiple_of(0x1000)));
+        assert_eq!(rd(&s, AT, 1), Some(vec![(PLANES >> 4) as u32]));
+        let bytes = |a: u64, n: usize| rd(&s, a, n.div_ceil(4)).unwrap().iter().flat_map(|w| w.to_le_bytes()).take(n).collect::<Vec<u8>>();
+        assert!(bytes(at(&first), n) == ui.textures[ti].bytes[..n] && bytes(at(&second), 2 * n) == ui.textures[ti].bytes[n..]);
+        // The same words as the vendor's own entries at this size, but for where they lie.
+        for (va, what) in [(IMAGES + 0x20 * e + 8, "first"), (PLANES + 0x20 * e + 8, "second"), (PLANES + 0x20 * e, "second's size"), (AT, "array")] {
+            let mut t = s.clone();
+            let (b, k) = t.find(va, 1).unwrap();
+            t.bufs[b].words[k] ^= 0x1000;
+            assert!(run(&t).is_err(), "{what}");
+        }
+        // No other shape of it is taken.
+        let mut bad = |f: &dyn Fn(&mut Texture)| { let was = ui.textures[ti].clone(); f(&mut ui.textures[ti]); let r = class(build(&base, &pipes, &ui, None)); ui.textures[ti] = was; r };
+        assert_eq!([bad(&|t| t.levels = 2), bad(&|t| t.swizzle = [2, 3, 4, 1]), bad(&|t| t.width += 1)], [(); 3].map(|_| Err("ui-planes".into())));
     }
 
     /// A pass that loads c0, against the vendor's own of the same shape, size and layout (capshare1 `p3_ld_780x1740`): the whole 3D command

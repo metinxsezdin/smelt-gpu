@@ -331,7 +331,7 @@ mod tests {
             raster_sample_count: 1,
             depth_pixel_format: 0,
             stencil_pixel_format: 0,
-            write_masks: vec![], steps: vec![], push: None,
+            write_masks: vec![], steps: vec![], push: None, #[cfg(feature = "planes")] planes: vec![],
         }));
         for (id, len) in [(20, 64), (21, 32)] {
             rec.buffers.insert(id, RecBuffer::new(len, move || Some(vec![0; len as usize])));

@@ -37,6 +37,8 @@ turn = ["ui"]
 levels = ["ui"]
 # UI passes into RGBA16F (`SMELT_UI_HALF=1`). Needs the iDroid change `$PVRSP/hybrid/half/half-reims-vgpu.diff` in the tree above.
 half = ["ui"]
+# UI passes that sample a texture held as two planes (MTLPixelFormatRGB8_444_2P, 542). Needs the iDroid change `$PVRSP/hybrid/planes/planes-reims-vgpu.diff` above.
+planes = ["ui"]
 
 [build-dependencies]
 # build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).

@@ -352,6 +352,8 @@ pub fn locate(push: &Push, vertex: Option<(u64, u32)>, fragment: Option<(u64, u3
 /// and one default sampler, whose word is 0.
 const SCRATCH_LENGTH: u64 = 1 << 20;
 const SCRATCH_FORMAT: u32 = 70;
+/// Those at a slot the pipeline is lowered for two planes at (`vendorgrab::grab`).
+const SCRATCH_PLANES: u32 = 542;
 
 /// Whether `block` is what the scratch draw of a pipeline described by `push` was given: every field holds what that draw binds, every other
 /// byte of the description's is zero.
@@ -365,7 +367,7 @@ pub fn scratch_block(push: &Push, block: &[u32]) -> Result<(), Refusal> {
         let ok = match f.kind {
             Kind::Buffer { .. } => pair().is_some_and(|v| v.wrapping_add(BIAS) >> 32 == 0x80 && *buffer.get_or_insert(v) == v),
             Kind::Bounds { .. } => pair() == Some(SCRATCH_LENGTH << 32),
-            Kind::Texture { .. } => pair().is_some_and(|v| v as u32 != 0 && (v >> 48) as u32 == SCRATCH_FORMAT),
+            Kind::Texture { .. } => pair().is_some_and(|v| v as u32 != 0 && [SCRATCH_FORMAT, SCRATCH_PLANES].contains(&((v >> 48) as u32))),
             Kind::Sampler { .. } => pair().is_some_and(|v| v != 0 && v < SAMPLERS as u64),
             Kind::ZeroAddress => pair().is_some_and(|v| v >> 32 == 0x80 && v % 16 == 0),
             Kind::ConstexprSampler => (1..SAMPLERS).contains(&block[i]),

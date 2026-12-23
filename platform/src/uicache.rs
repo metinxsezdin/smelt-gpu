@@ -116,7 +116,8 @@ fn name_of(p: &RecPipeline) -> String {
 /// What names `p`'s compile, but for the driver and the translator. None: not everything it depends on is known.
 fn key(p: &RecPipeline) -> Option<String> {
     let known = p.vertex.library_hash.is_some() && p.fragment.as_ref().is_none_or(|f| f.library_hash.is_some()) && p.push.is_some();
-    known.then(|| format!("{p:?}"))
+    // Without a texture of two planes a pipeline has the name it had before the hook knew of them, so its file stays good.
+    known.then(|| format!("{p:?}").replace(", planes: []", ""))
 }
 
 fn hex(b: impl AsRef<[u8]>) -> String {
@@ -668,10 +669,22 @@ mod tests {
         Arc::new(RecFn { library_hash: Some([k; 32]), name: name.into(), constants: vec![(0, 53, vec![1])] })
     }
 
+    /// A pipeline without two planes keeps the name it had before the hook had a field for them, and its other lowering has one of its own.
+    #[cfg(feature = "planes")]
+    #[test]
+    fn two_planes_name_another_compile() {
+        let plain = pipeline("rects", 1, &Push::default());
+        let name = key(&plain).unwrap();
+        assert!(!name.contains("planes") && name.ends_with(" }"), "{name}");
+        let of = |planes: Vec<(u32, u32)>| key(&RecPipeline { planes, ..plain.clone() }).unwrap();
+        assert!(of(vec![(1, 0)]) != name && of(vec![(1, 0)]) != of(vec![(1, 1)]) && of(vec![(1, 0)]).contains("planes: [(1, 0)]"));
+        assert_eq!(of(vec![]), name);
+    }
+
     fn pipeline(name: &str, k: u8, push: &Push) -> RecPipeline {
         RecPipeline { vertex: function(name, k), fragment: Some(function("pixels", k)), colors: vec![(0, 80), (1, 115)], blends: vec![(0, [1, 5, 0, 1, 5, 0, 15])],
             vertex_layout: Some((vec![(1, 48)], vec![(0, 31, 0, 1), (1, 29, 16, 1)])), raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0,
-            write_masks: vec![(0, 15), (1, 15)], steps: vec![(1, 1, 1)], push: Some(fields(push)) }
+            write_masks: vec![(0, 15), (1, 15)], steps: vec![(1, 1, 1)], push: Some(fields(push)), #[cfg(feature = "planes")] planes: vec![] }
     }
 
     /// The scratch compiles of four boots that have a description: boot, name, compile, push block.
