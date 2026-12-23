@@ -140,7 +140,7 @@ iOS computes these shaders in half, our lowering in f32. Both ways on 4,000 rand
 EQUAL to Vulkan's picture. learn8 has the half forms too.
 
 ### How far the fragment groups are explained
-Distinct float groups of learn3 to learn7's per-pixel programs, against the forms decoded for compute: 147 of 2,642 are such a form exactly; 1,925 (73 %) with the fields that have names here already set aside (forwarding 8, 18, 34 to 36; shared operand 15;
+The float groups of the 438 distinct per-pixel programs of the learn captures, against the forms decoded for compute: 147 of 2,642 are such a form exactly; 1,925 (73 %) with the fields that have names here already set aside (forwarding 8, 18, 34 to 36; shared operand 15;
 output half 3, 30, 72; saturate and signs). The rest differs in about 25 small patterns, first bit 5 (135 groups), {11, 26, 78, 81} (62), {2, 13, 62} (51), 54 (46), 17 (35), {54, 67, 73}. This says where fields are missing, **not** what the bits mean: a decoder has to
 compute what the shader computes, with no unexplained bit, before anything is emitted from it.
 
