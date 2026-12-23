@@ -664,6 +664,12 @@ pub fn step_attr(location: u32) -> Option<InstanceAttr> {
     (location >> 30 == 1).then(|| InstanceAttr { half: false, ..instance_attr(location | 0x8000_0000).unwrap() })
 }
 
+/// A record of a location made by [`path_steps`] of a load by the vertex number (bit 29 alone of the top three; never [`PARAM_LOCATION`], whose stride is 0).
+pub fn vertex_attr(location: u32) -> Option<InstanceAttr> {
+    let a = InstanceAttr { binding: location >> 24 & 0x1f, stride: (location >> 12 & 0xfff) * 4, offset: (location & 0xfff) * 4, half: false };
+    (location >> 29 == 1 && a.stride != 0).then_some(a)
+}
+
 /// What the attribute [`PARAM_LOCATION`] holds for an instance.
 pub fn path_params(instance: u32) -> [f32; 2] {
     let n = instance % STEP;
@@ -672,6 +678,7 @@ pub fn path_params(instance: u32) -> [f32; 2] {
 
 /// iOS's path cubic (`path_cubic_vert_1_lph`) without the instance number and without bits of floats; any other vertex function comes back as it is.
 /// - A load at `(id >> 3) * S + c`, id = the instance number or its low 16 bits, is an attribute of a record that steps every 8 instances.
+/// - A load at `vertex number * S + c` is an attribute of a record per vertex ([`vertex_attr`]): iOS's `displayPresentVertex`.
 /// - `float(id & 7) * 0.125` and `(float(id & 7) + 1.0) * 0.125` are attributes of the instance: eighths, exact.
 /// - `asfloat(asuint(x) & 0x80000000 | 0x3f800000)` is `x < 0 ? -1 : 1` where x cannot be -0 (a NaN aside, whose sign means nothing).
 ///
@@ -689,13 +696,15 @@ pub fn path_steps(f: &Func) -> (Func, Vec<(u32, u32)>) {
     let low = |v: V| with(v, BinOp::And, 0xffff).unwrap_or(v);
     let id = |v: V| matches!(op(low(v)), Op::Input { input: Input::Builtin(n), .. } if n == "instance_id");
     let eighth = |v: V| matches!(op(low(v)), Op::Bin(BinOp::LShr, a, b) if k(*b) == Some(3) && id(*a));
-    // offset -> stride, constant
+    let vertex = |v: V| matches!(op(v), Op::Input { input: Input::Builtin(n), .. } if n == "vertex_id");
+    // offset -> stride, constant, and whether it goes by the vertex number
     let place = |mut v: V| {
         let mut c = 0u32;
         for _ in 0..8 {
             match op(v) {
                 Op::Bin(BinOp::Add, a, b) => match (k(*a), k(*b)) { (None, Some(x)) => { c = c.wrapping_add(x); v = *a } (Some(x), None) => { c = c.wrapping_add(x); v = *b } _ => return None },
-                Op::Bin(BinOp::Mul, a, b) => return match (k(*a), k(*b)) { (None, Some(s)) if eighth(*a) => Some((s, c)), (Some(s), None) if eighth(*b) => Some((s, c)), _ => None },
+                Op::Bin(BinOp::Mul, a, b) => return match (k(*a), k(*b)) { (None, Some(s)) if eighth(*a) || vertex(*a) => Some((s, c, vertex(*a))), (Some(s), None) if eighth(*b) || vertex(*b) => Some((s, c, vertex(*b))), _ => None },
+                Op::Bin(BinOp::Shl, a, b) if vertex(*a) => return k(*b).filter(|n| *n < 16).map(|n| (1 << n, c, true)),
                 _ => return None,
             }
         }
@@ -705,18 +714,18 @@ pub fn path_steps(f: &Func) -> (Func, Vec<(u32, u32)>) {
     let one = 1f32.to_bits();
     let mut least: Vec<(u32, u32)> = vec![];
     // Buffers whose stepped loads do not agree on the record are left alone, and so refused later.
-    let mut strides: std::collections::BTreeMap<u32, Option<u32>> = Default::default();
+    let mut strides: std::collections::BTreeMap<u32, Option<(u32, bool)>> = Default::default();
     for i in &f.insts {
-        if let Op::LoadBuf { binding, offset } = &i.op { if let Some((s, _)) = place(*offset) { let e = strides.entry(*binding).or_insert(Some(s)); if *e != Some(s) { *e = None } } }
+        if let Op::LoadBuf { binding, offset } = &i.op { if let Some((s, _, r)) = place(*offset) { let e = strides.entry(*binding).or_insert(Some((s, r))); if *e != Some((s, r)) { *e = None } } }
     }
     let mut g = Func { name: f.name.clone(), stage: f.stage, insts: vec![] };
     let mut at: Vec<V> = Vec::with_capacity(f.insts.len());
     for (v, i) in f.insts.iter().enumerate() {
         let v = v as V;
         let new = match &i.op {
-            Op::LoadBuf { binding, offset } if i.ty == Ty::scalar(Scalar::F32) => place(*offset).filter(|(s, c)| strides[binding] == Some(*s) && s % 4 == 0 && s / 4 <= 0xfff && c % 4 == 0 && c + 4 <= *s).map(|(s, c)| {
+            Op::LoadBuf { binding, offset } if i.ty == Ty::scalar(Scalar::F32) => place(*offset).filter(|(s, c, r)| strides[binding] == Some((*s, *r)) && *binding < 32 && s % 4 == 0 && s / 4 <= 0xfff && c % 4 == 0 && c + 4 <= *s).map(|(s, c, r)| {
                 let a = InstanceAttr { binding: *binding, stride: s, offset: c / 16 * 16, half: false };
-                Op::Input { input: Input::VertexAttr { location: instance_location(a) & 0x3fff_ffff | STEPPED }, comp: (c % 16 / 4) as u8 }
+                Op::Input { input: Input::VertexAttr { location: instance_location(a) & 0x1fff_ffff | if r { PARAM_LOCATION } else { STEPPED } }, comp: (c % 16 / 4) as u8 }
             }),
             Op::Bin(BinOp::FMul, ..) => with(v, BinOp::FMul, 0.125f32.to_bits()).and_then(|x| if n(x) { Some(0) } else { with(x, BinOp::FAdd, one).filter(|y| n(*y)).map(|_| 1) })
                 .map(|comp| Op::Input { input: Input::VertexAttr { location: PARAM_LOCATION }, comp }),

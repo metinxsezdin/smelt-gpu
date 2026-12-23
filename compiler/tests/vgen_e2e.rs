@@ -488,3 +488,43 @@ fn a_float_format_for_a_half_is_refused() {
     let of = |colour: u32| air_func(&blob, "fixed_vert_lph_spc", &consts, &[(0, 31), (1, 29), (2, 29), (3, colour)], None);
     assert!(of(27).is_ok() && of(31).unwrap_err().to_string().contains("attribute 3 is a half"));
 }
+
+/// iOS's `displayPresentVertex`: its two loads by the vertex number are attributes of two buffers, and what is left only moves them; the same outputs as the function itself.
+#[test]
+fn display_present_is_two_fetches() {
+    let Some(blob) = std::env::var_os("PVRSP").and_then(|p| std::fs::read(Path::new(&p).join("hybrid/own/air/6bb937f75cc1d8e9113080f5bb25d981e638465936201bc1891695c103698027")).ok()) else { return println!("SKIP: no library") };
+    let (f, l) = air_func(&blob, "displayPresentVertex", &[], &[], None).unwrap();
+    assert!(select(&f, &l).unwrap_err().to_string().contains("vertex_id"));
+    let (g, least) = passes::path_steps(&f);
+    assert!(least.is_empty());
+    let p = same("displayPresentVertex", &g, &l, 50);
+    let fetch: Vec<_> = p.fetch.iter().map(|a| (passes::vertex_attr(a.location).map(|i| (i.binding, i.stride, i.offset)), a.ao, a.words)).collect();
+    println!("VGEN displayPresentVertex: {} words, {} outputs, {} constants, fetch {fetch:?}", p.words.len(), p.outputs, p.block.len());
+    assert_eq!(fetch, [(Some((0, 16, 0)), 0, 4), (Some((1, 8, 0)), 4, 2)]);
+    for vertex in 0..8u32 {
+        let words = |b: u32, i: u32| (100.0 * b as f32 + i as f32 / 3.0).to_bits();
+        let (mut a, mut b) = (Env::default(), Env::default());
+        a.set(Input::Builtin("vertex_id".into()), &[vertex]);
+        for k in 0..2 { a.buffers.insert(k, (0..64).map(|i| words(k, i)).collect()); }
+        for t in &p.fetch { let r = passes::vertex_attr(t.location).unwrap(); for c in 0..t.words { b.inputs.insert((Input::VertexAttr { location: t.location }, c), words(r.binding, vertex * r.stride / 4 + r.offset / 4 + c as u32)); } }
+        assert_eq!(run(&f, &a, None).unwrap().outputs, run(&g, &b, None).unwrap().outputs, "vertex {vertex}");
+    }
+}
+
+/// `std_vert0_lph` leaves a varying undefined: with it the function is refused, without it, as its only fragment function has it, it is a captured program.
+#[test]
+fn an_undefined_varying_is_refused_unless_it_is_dropped() {
+    use smelt_shaderc::vertex::{drop_dead_varyings, select_vertex};
+    const BLOB: &str = "255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad";
+    let Some(blob) = std::env::var_os("HOME").and_then(|h| std::fs::read(Path::new(&h).join("idroid-m0/run1/blobs").join(BLOB)).ok()) else { return println!("SKIP: no recording") };
+    let (f, l) = air_func(&blob, "std_vert0_lph", &[], &[(0, 31), (1, 29), (2, 29), (3, 27)], None).unwrap();
+    let whole = (select_vertex(&f, &l).err().map(|e| e.to_string()), select(&f, &l).err().map(|e| e.to_string()));
+    assert!(whole.0.is_some() && whole.1.is_some(), "{whole:?}");
+    let g = drop_dead_varyings(&f, &[]);
+    let used: Vec<u32> = g.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::VertexAttr { location }, .. } => Some(*location), _ => None }).collect();
+    let mut m = l.clone();
+    m.attr_words.retain(|a| used.contains(&a.0));
+    let p = select_vertex(&g, &m).unwrap();
+    println!("VGEN std_vert0_lph: whole refused ({}), position alone {} words, start {:?}", whole.1.unwrap(), p.words.len(), p.doutu_hi);
+    assert!(p.doutu_hi.is_some());
+}
