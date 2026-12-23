@@ -417,6 +417,8 @@ pub enum ConstSrc {
     HalfToF32 { binding: u32, byte: u32 },
     /// A constant of the shader (f32 bits), no buffer read.
     Bits(u32),
+    /// `set[0]` if a bit of `mask` is set in the 8-, 16- or 32-bit integer there, else `set[1]`.
+    Flag { binding: u32, byte: u32, bits: u8, mask: u32, set: [u32; 2] },
 }
 
 /// The compiler's description of the block: one entry per 32-bit word, in order.
@@ -470,6 +472,8 @@ pub fn commit_const_block<'a>(b: &ConstBlock, bound: &dyn Fn(u32) -> Option<Boun
                 out.push(x);
                 continue;
             }
+            ConstSrc::Flag { binding, byte, bits, .. } if [8, 16, 32].contains(&bits) => (binding, byte, bits as usize / 8),
+            ConstSrc::Flag { bits, .. } => return Err(format!("refused: word {i}: a flag of {bits} bits")),
         };
         let buf = bound(binding).ok_or(format!("refused: word {i}: nothing bound at fragment buffer {binding}"))?;
         if buf.gpu_writable {
@@ -480,6 +484,11 @@ pub fn commit_const_block<'a>(b: &ConstBlock, bound: &dyn Fn(u32) -> Option<Boun
             return Err(format!("refused: word {i}: offset {byte} in fragment buffer {binding} not {size}-byte aligned"));
         }
         let x = buf.bytes.get(at..at + size).ok_or(format!("refused: word {i}: bytes {byte}..{} outside fragment buffer {binding} ({} bytes)", at + size, buf.bytes.len()))?;
+        if let ConstSrc::Flag { mask, set, .. } = *w {
+            let v = x.iter().rev().fold(0u32, |a, &b| a << 8 | b as u32);
+            out.push(set[(v & mask == 0) as usize]);
+            continue;
+        }
         out.push(match size {
             4 => u32::from_le_bytes([x[0], x[1], x[2], x[3]]),
             _ => half_to_f32(u16::from_le_bytes([x[0], x[1]])),
