@@ -3,7 +3,9 @@
 //!
 //! [`select`]'s programs are not the vendor's: they keep every value in a register the fetch filled and nobody reads any more (bank V, as the vendor does), or in a temporary (bank T),
 //! and hand no value on. [`apart`]'s are the vendor's, word for word.
-//! What a group may be is only what captures show: V, T and handed-on values in every slot, uniforms in A and C, result registers V0 to V9.
+//! What a group may be is only what captures show: V, T and handed-on values in every slot, uniforms in A and C, result registers V0 to V15.
+//! A division is the reciprocal of its divisor times the dividend, as the vendor has it. The reciprocal is a group of its own unit: it takes an output's slot, and its result may be read only
+//! after a wait for that slot (60 captured reciprocals, `pvr/VERTEX-NOTES.md`).
 //!
 //! Scheduling, as read from every capture: an output takes one of three slots in turn, and a register it reads is written again only after a wait for that slot or a later one; the group that
 //! makes an output's value sets one of two marks, which the output waits for; groups wait for each other by themselves; the last output waits for itself.
@@ -29,7 +31,7 @@ const BASE: u128 = 1 | 1 << 3 | 1 << 74;
 const WAIT: [u32; 3] = [65, 68, 69];
 const OUT_WAIT: [u32; 3] = [21, 20, 23];
 /// Highest result register, and highest operand registers, of the captures.
-const TOP: u8 = 9;
+const TOP: u8 = 15;
 /// Temporaries, as results and operands: to 10 in iOS's live programs (operands to 24).
 const TOP_T: u8 = 10;
 const TOP_S: u8 = 41;
@@ -61,6 +63,8 @@ pub enum Kind {
     Less,
     Equal,
     Greater,
+    /// 1 / A: no float group, [`Rcp`].
+    Rcp,
 }
 
 /// A float group. An operand the kind does not read is None.
@@ -72,6 +76,8 @@ pub struct Group {
     pub c: Option<Reg>,
     pub neg_a: bool,
     pub neg_c: bool,
+    /// |C|, of a maximum.
+    pub abs_c: bool,
     /// The result's register; V0 for a compare, which has none.
     pub d: Reg,
     /// An output reads the result: the mark it sets.
@@ -100,6 +106,7 @@ impl Group {
             Kind::Less => (bits(&[5, 7, 8, 17, 44, 45, 48, 49]), [true, false, true]),
             Kind::Equal => (bits(&[5, 7, 8, 17, 45, 48]), [true, false, true]),
             Kind::Greater => (bits(&[5, 7, 8, 17, 45, 49]), [true, false, true]),
+            Kind::Rcp => return Err(Error::Encode(format!("{self:?} is no float group"))),
         };
         if [self.a, self.b, self.c].map(|x| x.is_some()) != reads { return Err(Error::Encode(format!("operands of {self:?}"))) }
         let mut w = BASE | op;
@@ -123,6 +130,8 @@ impl Group {
         }
         if let Kind::Half { high } = self.kind { w |= (high as u128) << 79 }
         if (self.neg_a || self.neg_c) && self.kind != Kind::Add { return Err(no("a sign outside an addition")) }
+        if self.abs_c && self.kind != Kind::Max { return Err(no("an absolute value outside a maximum")) }
+        w |= (self.abs_c as u128) << 70;
         w |= (self.neg_a as u128) << 47 | (self.neg_c as u128) << 52;
         let tests = matches!(self.kind, Kind::Less | Kind::Equal | Kind::Greater);
         if tests && (self.d != Reg::V(0) || self.mark.is_some() || self.hand_b) { return Err(Error::Encode(format!("{self:?}"))) }
@@ -157,7 +166,8 @@ pub struct Move {
     pub from: Reg,
     pub slot: u8,
     pub mark: Option<u8>,
-    pub wait: bool,
+    /// Slots it waits for: bit 0 for slot 1, and so on.
+    pub waits: u8,
     pub last: bool,
 }
 
@@ -171,7 +181,28 @@ impl Move {
         };
         // `group` gives the last one its own wait already.
         let w = crate::vertex::group(self.d, src, self.slot, self.last)? & !((temp as u32) << 14);
-        Ok(w | self.mark.map_or(0, |m| 1 << (16 + m)) | if self.wait || self.last { 1 << OUT_WAIT[self.slot as usize - 1] } else { 0 })
+        let waits = (0..3).filter(|k| self.waits >> k & 1 == 1).fold(0, |a, k| a | 1 << OUT_WAIT[k as usize]);
+        Ok(w | self.mark.map_or(0, |m| 1 << (16 + m)) | waits)
+    }
+}
+
+/// `d` = 1 / `a`, both of bank V, noted in `slot`; `mark`: the source is a group's result with that mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rcp {
+    pub d: u8,
+    pub a: u8,
+    pub slot: u8,
+    pub mark: Option<u8>,
+}
+
+impl Rcp {
+    pub fn word(&self) -> Result<u32, Error> {
+        if self.d > TOP || self.a > TOP || !(1..=3).contains(&self.slot) { return Err(Error::Encode(format!("{self:?}"))) }
+        let mut w = 0u128;
+        put(&mut w, &[9, 13, 19, 22], self.a as u32);
+        put(&mut w, &[7, 8, 16, 20], self.d as u32);
+        put(&mut w, &[14, 12], self.slot as u32);
+        Ok(0x8880_001a | w as u32 | self.mark.map_or(0, |m| if m & 1 == 0 { 1 << 10 } else { 1 << 15 }))
     }
 }
 
@@ -179,6 +210,13 @@ impl Move {
 pub enum Item {
     Group(Group),
     Move(Move),
+    Rcp(Rcp),
+}
+
+impl Item {
+    pub fn words(&self) -> Result<Vec<u32>, Error> {
+        match self { Item::Group(g) => g.words(), Item::Move(m) => Ok(vec![m.word()?]), Item::Rcp(r) => Ok(vec![r.word()?]) }
+    }
 }
 
 /// A program and what it needs.
@@ -206,6 +244,7 @@ struct Step {
     c: Option<Val>,
     neg_a: bool,
     neg_c: bool,
+    abs_c: bool,
     d: Option<Val>,
 }
 
@@ -253,9 +292,19 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
         varyings.push(VaryingSlot { key: key.clone(), first_slot: slot, comps: *comps, flat: false });
         slot += comps;
     }
-    let plain = |kind, a, b, c, d| Step { kind, a, b, c, neg_a: false, neg_c: false, d };
+    let plain = |kind, a, b, c, d| Step { kind, a, b, c, neg_a: false, neg_c: false, abs_c: false, d };
+    // |x| that a maximum reads; the reciprocal of each divisor, a value the function does not have; products with one, which wait until they are needed.
+    let mut absolute: BTreeMap<Val, Val> = BTreeMap::new();
+    let mut inverse: BTreeMap<Val, Val> = BTreeMap::new();
+    let mut late: Vec<Step> = Vec::new();
+    let count = f.insts.len() as Val;
     for (v, i) in f.insts.iter().enumerate() {
         let v = v as Val;
+        if !late.is_empty() && !matches!(i.op, Op::Output { .. }) {
+            let mut needed = i.op.operands();
+            if let Op::Select(p, ..) = i.op { needed.extend(op(p).operands()) }
+            if needed.iter().any(|x| late.iter().any(|s| s.d == Some(*x))) { steps.append(&mut late) }
+        }
         match &i.op {
             Op::Input { input: Input::VertexAttr { location }, comp } => {
                 let a = fetch.iter().find(|a| a.location == *location).unwrap();
@@ -275,10 +324,23 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
                 BinOp::FAdd => plain(Kind::Add, Some(*a), None, Some(*b), Some(v)),
                 BinOp::FSub => Step { neg_c: true, ..plain(Kind::Add, Some(*a), None, Some(*b), Some(v)) },
                 BinOp::FMin => plain(Kind::Min, Some(*a), None, Some(*b), Some(v)),
-                BinOp::FMax => plain(Kind::Max, Some(*a), None, Some(*b), Some(v)),
+                BinOp::FMax => match (absolute.get(a), absolute.get(b)) {
+                    (None, None) => plain(Kind::Max, Some(*a), None, Some(*b), Some(v)),
+                    (None, Some(x)) => Step { abs_c: true, ..plain(Kind::Max, Some(*a), None, Some(*x), Some(v)) },
+                    (Some(x), None) => Step { abs_c: true, ..plain(Kind::Max, Some(*b), None, Some(*x), Some(v)) },
+                    _ => return Err(no("a maximum of two absolute values")),
+                },
+                BinOp::FDiv => {
+                    let next = count + inverse.len() as Val;
+                    let r = *inverse.entry(*b).or_insert_with(|| { steps.push(plain(Kind::Rcp, Some(*b), None, None, Some(next))); next });
+                    late.push(plain(Kind::Mul, Some(*a), Some(r), None, Some(v)));
+                    continue;
+                }
                 _ => return Err(no(format!("{o:?}"))),
             }),
             Op::Cmp(..) => {}
+            // Its user finds it, or finds no register.
+            Op::FAbs(x) => { absolute.insert(v, *x); }
             Op::Select(p, t, e) => {
                 let Op::Cmp(c, a, b) = op(*p) else { return Err(no("a select without a compare")) };
                 let kind = match c {
@@ -303,11 +365,12 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
             o => return Err(no(format!("{}", format!("{o:?}").split([' ', '(', '{']).next().unwrap_or("?")))),
         }
     }
+    steps.append(&mut late);
     let n = slot;
     if outs.len() != n as usize || (0..n).any(|d| outs.iter().filter(|o| o.0 == d).count() != 1) { return Err(no("outputs that are not each written once")) }
     if n > 20 { return Err(no(format!("{n} outputs"))) }
     // A constant that is an operand or an output.
-    let used: BTreeSet<Val> = steps.iter().flat_map(|s| [s.a, s.b, s.c]).flatten().chain(outs.iter().map(|o| o.1)).collect();
+    let used: BTreeSet<Val> = steps.iter().flat_map(|s| [s.a, s.b, s.c]).flatten().chain(outs.iter().map(|o| o.1)).filter(|v| *v < count).collect();
     for &v in &used {
         if let Op::Const(c) = op(v) {
             let x = c.first().copied().flatten().ok_or_else(|| no("an undefined value"))?;
@@ -325,7 +388,7 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
     let steps: Vec<Step> = steps.into_iter().chain(moves).collect();
     emit(&steps, &outs, &fixed, &halves, &fetch, at as u8).map(|(items, temporaries)| -> Result<General, Error> {
         let mut words = Vec::new();
-        for i in &items { match i { Item::Group(g) => words.extend(g.words()?), Item::Move(m) => words.push(m.word()?) } }
+        for i in &items { words.extend(i.words()?) }
         words.push(END);
         Ok(General { words, items, fetch: fetch.clone(), registers: at as u8, doutu_hi: high(temporaries), block: block.clone(), outputs: n, varyings: varyings.clone() })
     })?
@@ -350,22 +413,42 @@ fn emit(steps: &[Step], outs: &[(u8, Val)], fixed: &BTreeMap<Val, Reg>, halves: 
             if let Some(r @ Reg::V(_)) = at { held.insert(r, i); }
         }
     }
+    // A reciprocal reads its source at its own pace: the source stands until the first step that reads the result, which waits for it. Both lie in bank V, as in every capture but one form.
+    let mut in_v: BTreeSet<Val> = BTreeSet::new();
+    let mut sources: BTreeSet<Val> = BTreeSet::new();
+    for s in steps.iter().filter(|s| s.kind == Kind::Rcp) {
+        let (a, d) = (s.a.unwrap(), s.d.unwrap());
+        let read = steps.iter().position(|x| [x.a, x.b, x.c].contains(&Some(d))).ok_or_else(|| no("a reciprocal nobody reads"))?;
+        let e = last.get_mut(&a).unwrap();
+        *e = (*e).max(read);
+        match fixed.get(&a) { Some(r @ Reg::V(_)) => { let e = held.get_mut(r).unwrap(); *e = (*e).max(read) } Some(_) => return Err(no("the reciprocal of a uniform")), None => {} }
+        in_v.extend([a, d]);
+        sources.insert(a);
+        if outs.iter().any(|o| o.1 == a || o.1 == d) { return Err(no("a reciprocal or its source as an output")) }
+    }
+    // Slots of reciprocals nobody has waited for yet, by result.
+    let mut busy: BTreeMap<Val, u8> = BTreeMap::new();
+    let mut marks: BTreeMap<Val, u8> = BTreeMap::new();
     // `held`: what stands in a register, until which step. Results go to the fetched registers and to temporaries.
     let fetched = fetch.iter().map(|a| a.ao as u8 + a.words).max().unwrap_or(0).max(fetched).min(TOP + 1);
     let mut temporaries = 0u8;
     let mut items: Vec<Item> = Vec::new();
     // Registers an output may still read.
     let mut pending: BTreeSet<Reg> = BTreeSet::new();
-    let (mut count, mut mark) = (0u32, 0u8);
-    let out = |items: &mut Vec<Item>, pending: &mut BTreeSet<Reg>, count: &mut u32, d: u8, from: Reg, mark: Option<u8>| {
-        *count += 1;
+    let (mut slot, mut mark) = (0u8, 0u8);
+    // In turn, but not a slot a reciprocal still has.
+    fn turn(slot: &mut u8, busy: &BTreeMap<Val, u8>) -> Result<u8, Error> {
+        if busy.len() > 2 { return Err(no("more than two reciprocals at once")) }
+        loop { *slot = *slot % 3 + 1; if !busy.values().any(|b| b == slot) { return Ok(*slot) } }
+    }
+    let out = |items: &mut Vec<Item>, pending: &mut BTreeSet<Reg>, slot: u8, d: u8, from: Reg, mark: Option<u8>| {
         if !matches!(from, Reg::S(_)) { pending.insert(from); }
-        items.push(Item::Move(Move { d, from, slot: ((*count - 1) % 3) as u8 + 1, mark, wait: false, last: false }));
+        items.push(Item::Move(Move { d, from, slot, mark, waits: 0, last: false }));
     };
     // Outputs that no group makes: the fetched registers, then the constants, each group from the last output down as the vendor's.
     let mut early: Vec<(u8, Reg)> = outs.iter().filter_map(|(d, v)| fixed.get(v).map(|r| (*d, *r))).collect();
     early.sort_by_key(|(d, r)| (matches!(r, Reg::S(_)), std::cmp::Reverse(*d)));
-    for (d, r) in early { out(&mut items, &mut pending, &mut count, d, r, None) }
+    for (d, r) in early { out(&mut items, &mut pending, turn(&mut slot, &busy)?, d, r, None) }
     for (i, s) in steps.iter().enumerate() {
         let find = |v: Option<Val>| -> Result<Option<Reg>, Error> {
             v.map(|v| halves.get(&v).filter(|_| matches!(s.kind, Kind::Half { .. })).map(|h| h.0).or(reg.get(&v).copied()).ok_or_else(|| no("a value without a register"))).transpose()
@@ -377,7 +460,8 @@ fn emit(steps: &[Step], outs: &[(u8, Val)], fixed: &BTreeMap<Val, Reg>, halves: 
             // B is always a V register.
             Kind::Mul | Kind::Fma if is_s(b) => std::mem::swap(&mut a, &mut b),
             // The uniform in A, as nearly every capture has it.
-            Kind::Add | Kind::Min | Kind::Max if is_s(c) && !is_s(a) => { std::mem::swap(&mut a, &mut c); std::mem::swap(&mut neg_a, &mut neg_c) }
+            _ if s.abs_c && is_s(c) => return Err(no("the absolute value of a uniform")),
+            Kind::Add | Kind::Min | Kind::Max if is_s(c) && !is_s(a) && !s.abs_c => { std::mem::swap(&mut a, &mut c); std::mem::swap(&mut neg_a, &mut neg_c) }
             _ => {}
         }
         if is_s(b) || matches!(kind, Kind::Add | Kind::Min | Kind::Max) && is_s(a) && is_s(c) { return Err(no("an operation on uniforms alone (the CPU's to do)")) }
@@ -385,15 +469,17 @@ fn emit(steps: &[Step], outs: &[(u8, Val)], fixed: &BTreeMap<Val, Reg>, halves: 
             std::mem::swap(&mut a, &mut c);
             kind = if kind == Kind::Less { Kind::Greater } else { Kind::Less };
         }
+        for v in [s.a, s.b, s.c].into_iter().flatten() { busy.remove(&v); }
         // Registers whose last reader this step is are free for its result: a group reads before it writes.
         held.retain(|_, e| *e > i);
         let mut d = Reg::V(0);
         let mine: Vec<u8> = s.d.map_or(vec![], |v| outs.iter().filter(|o| o.1 == v).map(|o| o.0).collect());
         if let Some(v) = s.d {
-            let pool: Vec<Reg> = (0..fetched).map(Reg::V).chain((0..temporaries).map(Reg::T)).filter(|r| !held.contains_key(r)).collect();
+            let pool: Vec<Reg> = (0..fetched).map(Reg::V).chain((0..temporaries).map(Reg::T)).filter(|r| !held.contains_key(r) && (matches!(r, Reg::V(_)) || !in_v.contains(&v))).collect();
             // One nothing waits on, else one an output reads, else a new temporary.
             d = match pool.iter().find(|r| !pending.contains(r)).or(pool.first()) {
                 Some(r) => *r,
+                None if in_v.contains(&v) => return Err(no("no register for a reciprocal")),
                 None => { temporaries += 1; Reg::T(temporaries - 1) }
             };
             if matches!(d, Reg::T(t) if t > TOP_T) { return Err(no(format!("more than {} temporaries", TOP_T + 1))) }
@@ -402,9 +488,18 @@ fn emit(steps: &[Step], outs: &[(u8, Val)], fixed: &BTreeMap<Val, Reg>, halves: 
             reg.insert(v, d);
             if let Some(&e) = last.get(&v) { held.insert(d, e); }
         }
-        let m = (!mine.is_empty()).then(|| { mark ^= 1; mark ^ 1 });
-        items.push(Item::Group(Group { kind, a, b, c, neg_a, neg_c, d, mark: m, wait: None, hand_b: false }));
-        for (k, o) in mine.iter().enumerate() { out(&mut items, &mut pending, &mut count, *o, d, m.filter(|_| k == 0)) }
+        if kind == Kind::Rcp {
+            let (Some(Reg::V(a)), Reg::V(d)) = (a, d) else { return Err(no("a reciprocal outside the fetched registers")) };
+            let slot = turn(&mut slot, &busy)?;
+            items.push(Item::Rcp(Rcp { d, a, slot, mark: marks.remove(&s.a.unwrap()) }));
+            busy.insert(s.d.unwrap(), slot);
+            continue;
+        }
+        let read = s.d.is_some_and(|v| sources.contains(&v));
+        let m = (!mine.is_empty() || read).then(|| { mark ^= 1; mark ^ 1 });
+        if let (true, Some(m)) = (read, m) { marks.insert(s.d.unwrap(), m); }
+        items.push(Item::Group(Group { kind, a, b, c, neg_a, neg_c, abs_c: s.abs_c, d, mark: m, wait: None, hand_b: false }));
+        for (k, o) in mine.iter().enumerate() { out(&mut items, &mut pending, turn(&mut slot, &busy)?, *o, d, m.filter(|_| k == 0)) }
     }
     wait(&mut items)?;
     Ok((items, temporaries))
@@ -418,15 +513,21 @@ pub fn check(items: &[Item], outputs: u8, fetched: u8, shared: std::ops::Range<u
     let key = |r: Reg| match r { Reg::V(r) => Some((0, r)), Reg::T(r) => Some((1, r)), Reg::I(r) => Some((2, r)), Reg::S(_) => None };
     let (mut pending, mut count, mut slots) = (BTreeMap::<(u8, u8), u32>::new(), 0u32, [0u32; 3]);
     let mut marks: BTreeMap<(u8, u8), u8> = BTreeMap::new();
+    // Reciprocals nobody waited for: slot, source, result.
+    let mut open: Vec<(u8, (u8, u8), (u8, u8))> = Vec::new();
+    let plain = !items.iter().any(|i| matches!(i, Item::Rcp(_)));
     let mut compared = false;
     let mut done = BTreeSet::new();
     for (i, x) in items.iter().enumerate() {
-        let read = |known: &BTreeSet<(u8, u8)>, r: Reg| match r { Reg::S(r) => shared.contains(&r), r => known.contains(&key(r).unwrap()) };
+        let read = |known: &BTreeSet<(u8, u8)>, open: &[(u8, (u8, u8), (u8, u8))], r: Reg| match r { Reg::S(r) => shared.contains(&r), r => known.contains(&key(r).unwrap()) && !open.iter().any(|o| Some(o.2) == key(r)) };
+        let free = |open: &[(u8, (u8, u8), (u8, u8))], d: (u8, u8)| !open.iter().any(|o| o.1 == d || o.2 == d);
+        let mut waits = 0u8;
         match x {
             Item::Move(m) => {
                 count += 1;
-                if !read(&known, m.from) || !done.insert(m.d) { return Err(format!("item {i}: {m:?} reads nothing or writes twice")) }
-                if m.slot as u32 != (count - 1) % 3 + 1 || m.last != (i + 1 == items.len()) { return Err(format!("item {i}: slot or end of {m:?}")) }
+                if !read(&known, &open, m.from) || !done.insert(m.d) { return Err(format!("item {i}: {m:?} reads nothing or writes twice")) }
+                let turn = !(1..=3).contains(&m.slot) || open.iter().any(|o| o.0 == m.slot) || plain && m.slot as u32 != (count - 1) % 3 + 1;
+                if turn || m.last != (i + 1 == items.len()) || m.last && m.waits >> (m.slot - 1) & 1 == 0 { return Err(format!("item {i}: slot or end of {m:?}")) }
                 slots[m.slot as usize - 1] = count;
                 match key(m.from) {
                     Some(k) => {
@@ -436,10 +537,18 @@ pub fn check(items: &[Item], outputs: u8, fetched: u8, shared: std::ops::Range<u
                     None if m.mark.is_some() => return Err(format!("item {i}: a mark for a constant")),
                     None => {}
                 }
-                if m.wait || m.last { pending.retain(|_, c| *c > count) }
+                waits = m.waits;
+            }
+            Item::Rcp(r) => {
+                let (a, d) = ((0, r.a), (0, r.d));
+                if !read(&known, &open, Reg::V(r.a)) || open.iter().any(|o| o.0 == r.slot) || !(1..=3).contains(&r.slot) { return Err(format!("item {i}: source or slot of {r:?}")) }
+                if marks.remove(&a) != r.mark { return Err(format!("item {i}: mark of {r:?}")) }
+                if pending.contains_key(&d) || !free(&open, d) || marks.contains_key(&d) { return Err(format!("item {i}: {r:?} writes a register in use")) }
+                known.insert(d);
+                open.push((r.slot, a, d));
             }
             Item::Group(g) => {
-                if ![g.a, g.b, g.c].iter().flatten().all(|r| read(&known, *r)) { return Err(format!("item {i}: {g:?} reads what is not there")) }
+                if ![g.a, g.b, g.c].iter().flatten().all(|r| read(&known, &open, *r)) { return Err(format!("item {i}: {g:?} reads what is not there")) }
                 if g.hand_b { known.insert((2, 0)); }
                 match g.kind {
                     Kind::Less | Kind::Equal | Kind::Greater => compared = true,
@@ -447,17 +556,23 @@ pub fn check(items: &[Item], outputs: u8, fetched: u8, shared: std::ops::Range<u
                         let d = key(g.d).ok_or("a result in a shared register")?;
                         if g.kind == Kind::Sel && !compared { return Err(format!("item {i}: a select without a compare")) }
                         if pending.contains_key(&d) { return Err(format!("item {i}: {:?} is written while an output reads it", g.d)) }
+                        if !free(&open, d) { return Err(format!("item {i}: {:?} is written while a reciprocal has it", g.d)) }
                         // A mark nobody waited for would be taken by the next output.
                         if marks.values().any(|m| Some(*m) == g.mark) || marks.contains_key(&d) { return Err(format!("item {i}: a mark is set twice")) }
                         known.insert(d);
                         if let Some(m) = g.mark { marks.insert(d, m); }
                     }
                 }
-                if let Some(s) = g.wait { let to = slots[s as usize - 1]; pending.retain(|_, c| *c > to) }
+                if let Some(s) = g.wait { waits = 1 << (s - 1) }
             }
         }
+        for s in (1..=3u8).filter(|s| waits >> (s - 1) & 1 == 1) {
+            let to = slots[s as usize - 1];
+            pending.retain(|_, c| *c > to);
+            open.retain(|o| o.0 != s);
+        }
     }
-    if !marks.is_empty() || done.len() != outputs as usize { return Err("marks or outputs at the end".into()) }
+    if !marks.is_empty() || !open.is_empty() || done.len() != outputs as usize { return Err("marks, reciprocals or outputs at the end".into()) }
     Ok(())
 }
 
@@ -478,14 +593,14 @@ pub fn apart(coordinates: u8, colour: bool, matrix: u8, so: u8) -> Result<(Vec<u
     use Reg::{I, S, T, V};
     let mut items: Vec<Item> = Vec::new();
     let (mut count, mut mark) = (0u32, 0u8);
-    let g = |kind, a, b, c, d| Group { kind, a, b, c, neg_a: false, neg_c: false, d, mark: None, wait: None, hand_b: false };
+    let g = |kind, a, b, c, d| Group { kind, a, b, c, neg_a: false, neg_c: false, abs_c: false, d, mark: None, wait: None, hand_b: false };
     let mul = |s: u8, b: Reg, d: Reg| g(Kind::Mul, Some(S(s)), Some(b), None, d);
     let add = |a: Reg, c: Reg, d: Reg| g(Kind::Add, Some(a), None, Some(c), d);
     // A group whose result goes to output `o`, and that output.
     let mut result = |items: &mut Vec<Item>, x: Group, o: u8| {
         items.push(Item::Group(Group { mark: Some(mark), ..x }));
         count += 1;
-        items.push(Item::Move(Move { d: o, from: x.d, slot: ((count - 1) % 3) as u8 + 1, mark: Some(mark), wait: false, last: false }));
+        items.push(Item::Move(Move { d: o, from: x.d, slot: ((count - 1) % 3) as u8 + 1, mark: Some(mark), waits: 0, last: false }));
         mark ^= 1;
     };
     let first = 4 + 2 * coordinates;
@@ -524,7 +639,7 @@ pub fn apart(coordinates: u8, colour: bool, matrix: u8, so: u8) -> Result<(Vec<u
     }
     wait(&mut items)?;
     let mut words = Vec::new();
-    for i in &items { match i { Item::Group(g) => words.extend(g.words()?), Item::Move(m) => words.push(m.word()?) } }
+    for i in &items { words.extend(i.words()?) }
     words.push(END);
     // One temporary with a colour, two without.
     Ok((words, items, high(2 - colour as u8)))
@@ -573,22 +688,41 @@ pub fn apart_of(f: &Func, p: &crate::vertex::VertexProgram) -> Result<Option<(Ve
     Ok(Some((words, hi, first, block)))
 }
 
-/// Puts the waits where they are needed and no earlier: a register an output reads is written again only behind a wait, which the group right before the writer has. And the end.
+/// Puts the waits where they are needed and no earlier: a register an output reads is written again only behind a wait, which the group right before the writer has; a reciprocal's result is read,
+/// and its registers are written, only behind a wait for its slot, on the last group or output before that has none. And the end.
 fn wait(items: &mut [Item]) -> Result<(), Error> {
-    let mut pending: Vec<Reg> = Vec::new();
-    let mut slot = 0;
-    for i in 0..items.len() {
-        match items[i] {
-            Item::Move(m) => { pending.push(m.from); slot = m.slot }
-            Item::Group(g) if pending.contains(&g.d) && !matches!(g.kind, Kind::Less | Kind::Equal | Kind::Greater) => {
-                match &mut items[i - 1] { Item::Move(m) => m.wait = true, Item::Group(g) => g.wait = Some(slot) }
-                pending.clear();
-            }
-            _ => {}
+    let registers = |i: &Item| -> (Vec<Reg>, Option<Reg>) {
+        match i {
+            Item::Move(m) => (vec![m.from], None),
+            Item::Rcp(r) => (vec![Reg::V(r.a)], Some(Reg::V(r.d))),
+            Item::Group(g) => ([g.a, g.b, g.c].into_iter().flatten().collect(), (!matches!(g.kind, Kind::Less | Kind::Equal | Kind::Greater)).then_some(g.d)),
         }
+    };
+    // Sets the wait for `slot` on the last item of `from..to` that can carry it.
+    fn carry(items: &mut [Item], from: usize, to: usize, slot: u8) -> Result<(), Error> {
+        for i in (from..to).rev() {
+            match &mut items[i] {
+                Item::Move(m) => { m.waits |= 1 << (slot - 1); return Ok(()) }
+                Item::Group(g) if g.wait.is_none_or(|w| w == slot) => { g.wait = Some(slot); return Ok(()) }
+                _ => {}
+            }
+        }
+        Err(no("no group that could wait"))
+    }
+    let mut pending: Vec<Reg> = Vec::new();
+    let (mut slot, mut at) = (0, 0);
+    for i in 0..items.len() {
+        if let Item::Move(m) = items[i] { pending.push(m.from); (slot, at) = (m.slot, i); continue }
+        if registers(&items[i]).1.is_some_and(|d| pending.contains(&d)) { carry(items, at, i, slot)?; pending.clear() }
+    }
+    for i in 0..items.len() {
+        let Item::Rcp(r) = items[i] else { continue };
+        let (a, d) = (Reg::V(r.a), Reg::V(r.d));
+        let user = (i + 1..items.len()).find(|&j| { let (reads, writes) = registers(&items[j]); reads.contains(&d) || writes.is_some_and(|w| w == a || w == d) }).ok_or_else(|| no("a reciprocal nobody reads"))?;
+        carry(items, i + 1, user, r.slot)?;
     }
     match items.last_mut() {
-        Some(Item::Move(m)) => { m.last = true; Ok(()) }
+        Some(Item::Move(m)) => { m.last = true; m.waits |= 1 << (m.slot - 1); Ok(()) }
         _ => Err(no("a program that does not end in an output")),
     }
 }

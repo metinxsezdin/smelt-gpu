@@ -31,13 +31,13 @@ fn read(w: &[u32]) -> Option<Group> {
     let reads = match kind { Kind::Fma => [true; 3], Kind::Mul => [true, true, false], Kind::Half { .. } => [false, false, true], _ => [true, false, true] };
     if [a, b, c].map(|x| x.is_some()) != reads || matches!(b, Some(Reg::S(_))) { return None }
     // Halves, absolute values and other signs are not made.
-    if [55, 56, 60, 61, 70, 77, 78, 80, 81].iter().any(|b| bit(*b)) || !bit(9) || !bit(10) || bit(26) == matches!(kind, Kind::Half { .. }) || !matches!(kind, Kind::Half { .. }) && bit(79) || kind != Kind::Add && (bit(47) || bit(52)) { return None }
+    if [55, 56, 60, 61, 77, 78, 80, 81].iter().any(|b| bit(*b)) || !bit(9) || !bit(10) || bit(26) == matches!(kind, Kind::Half { .. }) || !matches!(kind, Kind::Half { .. }) && bit(79) || kind != Kind::Add && (bit(47) || bit(52)) || kind != Kind::Max && bit(70) { return None }
     let wait = match &set(&[65, 68, 69])[..] { [] => None, [65] => Some(1), [68] => Some(2), [69] => Some(3), _ => return None };
     let (n, tests) = (num(&[4, 16, 24, 33]), matches!(kind, Kind::Less | Kind::Equal | Kind::Greater));
     let d = match &set(&[5, 8, 18])[..] { [5] if !tests => Reg::V(n), [5, 8] if tests && n == 0 => Reg::V(0), [5, 8, 18] if !tests => Reg::I(n), [] if !tests => Reg::T(n), _ => return None };
     let hand_b = match (bit(54), bit(73), bit(67)) { (true, false, false) => false, (false, true, false) => true, _ => return None };
     if tests && bit(23) { return None }
-    Some(Group { kind, a, b, c, neg_a: bit(47), neg_c: bit(52), d, mark: bit(23).then(|| bit(41) as u8), wait, hand_b })
+    Some(Group { kind, a, b, c, neg_a: bit(47), neg_c: bit(52), abs_c: bit(70), d, mark: bit(23).then(|| bit(41) as u8), wait, hand_b })
 }
 
 /// The start's high word of a dump's vertex program.
@@ -79,7 +79,7 @@ fn dump(p: &Path) -> Option<(Vec<Vec<u32>>, u32)> {
 fn captured_groups_come_out_again() {
     let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
     let (mut n, mut other, mut far, mut kinds) = (0, 0, 0, BTreeMap::<String, usize>::new());
-    for d in ["learn3/out", "learn4/out", "learn9/out", "c23vs/out", "cap13/out", "cap15/out", "cap18/out", "valu4/out"] {
+    for d in ["learn3/out", "learn4/out", "learn9/out", "capvin/out", "c23vs/out", "cap13/out", "cap15/out", "cap18/out", "valu4/out"] {
         let mut l: Vec<_> = std::fs::read_dir(Path::new(&sp).join(d)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".va.ta3d")).collect();
         l.sort();
         for p in l {
@@ -100,6 +100,7 @@ fn captured_groups_come_out_again() {
     assert!(n == 0 || n > 500);
 }
 
+/// `at` a reciprocal's bits are 1 / x rounded once; the GPU's are its own.
 fn simulate(p: &General, attrs: &BTreeMap<(u32, u8), u32>, half: &dyn Fn(u32) -> bool, bufs: &BTreeMap<u32, Vec<u32>>) -> Vec<u32> {
     let mut v = [0x7fc0_dead_u32; 32];
     let mut t = [0x7fc0_dead_u32; 32];
@@ -116,11 +117,13 @@ fn simulate(p: &General, attrs: &BTreeMap<(u32, u8), u32>, half: &dyn Fn(u32) ->
     for i in &p.items {
         match i {
             Item::Move(m) => out[m.d as usize] = match m.from { Reg::V(r) => v[r as usize], Reg::S(r) => s(r), Reg::T(r) => t[r as usize], r => panic!("{r:?}") },
+            Item::Rcp(r) => v[r.d as usize] = (1.0 / f32::from_bits(v[r.a as usize])).to_bits(),
             Item::Group(g) => {
                 let f = |r: Option<Reg>| f32::from_bits(match r { Some(Reg::V(r)) => v[r as usize], Some(Reg::S(r)) => s(r), Some(Reg::T(r)) => t[r as usize], None => 0, r => panic!("{r:?}") });
                 let (mut a, b, mut c) = (f(g.a), f(g.b), f(g.c));
                 if let Kind::Half { high } = g.kind { let Some(Reg::V(r)) = g.c else { panic!() }; c = from_half(v[r as usize] >> (16 * high as u32) & 0xffff) }
                 if g.neg_a { a = -a }
+                if g.abs_c { c = c.abs() }
                 if g.neg_c { c = -c }
                 let x = match g.kind {
                     Kind::Fma => a.mul_add(b, c), Kind::Mul => a * b, Kind::Add => a + c, Kind::Min => a.min(c), Kind::Max => a.max(c), Kind::Half { .. } => c,
@@ -128,6 +131,7 @@ fn simulate(p: &General, attrs: &BTreeMap<(u32, u8), u32>, half: &dyn Fn(u32) ->
                     Kind::Less => { held = Some(a < c); continue }
                     Kind::Equal => { held = Some(a == c); continue }
                     Kind::Greater => { held = Some(a > c); continue }
+                    Kind::Rcp => panic!("{g:?}"),
                 };
                 match g.d { Reg::V(d) => v[d as usize] = x.to_bits(), Reg::T(d) => t[d as usize] = x.to_bits(), _ => panic!("{g:?}") }
             }
@@ -147,6 +151,7 @@ fn to_half(x: f32) -> u32 {
 
 /// The program's outputs and the IR's, on `n` inputs: the same bits (the shader's operations are each one group, so the roundings are the same).
 fn same(name: &str, f: &Func, l: &Layout, n: u32) -> General {
+    let divides = f.insts.iter().any(|i| matches!(i.op, Op::Bin(BinOp::FDiv, ..)));
     let p = select(f, l).unwrap_or_else(|e| panic!("{name}: {e}"));
     p.check().unwrap_or_else(|e| panic!("{name}: {e}\n{:#?}", p.items));
     let half = |loc: u32| l.half_attrs.contains(&loc) || passes::instance_attr(loc).is_some_and(|a| a.half);
@@ -158,7 +163,7 @@ fn same(name: &str, f: &Func, l: &Layout, n: u32) -> General {
         let mut attrs = BTreeMap::new();
         for a in &p.fetch {
             for c in 0..if half(a.location) { 2 * a.words } else { a.words } {
-                let x = if a.location == lower::MASK_LOCATION { lower::vertex_mask(k % 6)[c as usize] } else if half(a.location) { nice[(next().abs() * 3.9) as usize % 6] } else if k % 3 == 0 { nice[(next().abs() * 3.9) as usize % 6] } else { next() };
+                let x = if a.location == lower::MASK_LOCATION { lower::vertex_mask(k % 6)[c as usize] } else if a.location == passes::PARAM_LOCATION { passes::path_params(k)[c as usize] } else if half(a.location) { nice[(next().abs() * 3.9) as usize % 6] } else if k % 3 == 0 { nice[(next().abs() * 3.9) as usize % 6] } else { next() };
                 attrs.insert((a.location, c), x.to_bits());
                 env.inputs.insert((Input::VertexAttr { location: a.location }, c), x.to_bits());
             }
@@ -169,7 +174,9 @@ fn same(name: &str, f: &Func, l: &Layout, n: u32) -> General {
         let got = simulate(&p, &attrs, &half, &bufs);
         for ((o, c), x) in &want.outputs {
             let d = match o { Output::Position => *c, Output::Varying { key } => p.varyings.iter().find(|v| v.key == *key).unwrap().first_slot + c, o => panic!("{o:?}") };
-            assert!(got[d as usize] == *x || f32::from_bits(got[d as usize]) == f32::from_bits(*x), "{name}: input {k}, output {d}: {} against {}", f32::from_bits(got[d as usize]), f32::from_bits(*x));
+            // A division is two roundings here, one in the interpreter.
+            let near = divides && ((got[d as usize] as i64) - (*x as i64)).abs() <= 2;
+            assert!(got[d as usize] == *x || f32::from_bits(got[d as usize]) == f32::from_bits(*x) || near, "{name}: input {k}, output {d}: {} against {}", f32::from_bits(got[d as usize]), f32::from_bits(*x));
         }
     }
     p
@@ -187,7 +194,34 @@ fn path_shapes_from_the_library() {
             p.fetch.iter().map(|a| (passes::instance_attr(a.location).map(|i| (i.binding, i.stride, i.offset, i.half)), a.ao, a.words)).collect::<Vec<_>>());
     }
     let (f, l) = air_func(&blob, "path_cubic_vert_1_lph", &[], &[], None).unwrap();
-    println!("VGEN path_cubic_vert_1_lph refused: {}", select(&f, &l).unwrap_err());
+    assert!(select(&f, &l).unwrap_err().to_string().contains("instance_id"));
+    let (g, least) = passes::path_steps(&f);
+    let p = same("path_cubic_vert_1_lph", &g, &l, 400);
+    println!("VGEN path_cubic_vert_1_lph: {} words, {} items, {} registers, start {}, {} constants, {} outputs; at least 1: {least:?}; fetch {:?}", p.words.len(), p.items.len(), p.registers, p.doutu_hi, p.block.len(), p.outputs,
+        p.fetch.iter().map(|a| (passes::step_attr(a.location).map(|i| (i.binding, i.stride, i.offset)), a.ao, a.words)).collect::<Vec<_>>());
+    // The rewritten function is the function: on instances of many records, with the instance number itself.
+    let mut r = 99u32;
+    let mut next = || { r = r.wrapping_mul(1103515245).wrapping_add(12345); (r >> 16) as f32 / 65536.0 * 3.0 - 1.5 };
+    for k in 0..4000u32 {
+        let id = k * 37 % 1000;
+        let mut bufs: BTreeMap<u32, Vec<u32>> = (0..8).map(|b| (b, (0..32).map(|_| next().to_bits()).collect())).collect();
+        // Now and then points that coincide or lie on one line, where differences are 0.
+        let mut records: Vec<u32> = (0..10 * 125).map(|_| next().to_bits()).collect();
+        if k % 5 == 0 { for q in records.chunks_mut(10) { for c in 4..10 { q[c] = if c % 2 == 0 || k % 10 == 0 { 0 } else { q[c] } } } }
+        bufs.insert(1, records.clone());
+        bufs.get_mut(&5).unwrap()[0] = 780f32.to_bits();
+        bufs.get_mut(&5).unwrap()[1] = 1740f32.to_bits();
+        let (mut a, mut b) = (Env { buffers: bufs.clone(), ..Default::default() }, Env { buffers: bufs, ..Default::default() });
+        a.set(Input::Builtin("instance_id".into()), &[id]);
+        for e in [&mut a, &mut b] { e.set(Input::VertexAttr { location: lower::MASK_LOCATION }, &lower::vertex_mask(k % 4).map(f32::to_bits)); }
+        for t in &p.fetch {
+            for c in 0..t.words {
+                let x = match passes::step_attr(t.location) { Some(s) => records[(id / 8 * 10 + s.offset / 4) as usize + c as usize], None if t.location == passes::PARAM_LOCATION => passes::path_params(id)[c as usize].to_bits(), None => continue };
+                b.inputs.insert((Input::VertexAttr { location: t.location }, c), x);
+            }
+        }
+        assert_eq!(run(&f, &a, None).unwrap().outputs, run(&g, &b, None).unwrap().outputs, "instance {id}, input {k}");
+    }
 }
 
 /// Random programs: each that is accepted computes what its IR does and keeps the rules of `check`.
