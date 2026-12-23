@@ -302,6 +302,7 @@ def main():
                     'the render server (backboardd) is the queue with most binds, see --list-queues')
     ap.add_argument('--list-queues', action='store_true', help='binds per command queue (all frames), then exit')
     ap.add_argument('--pipelines', action='store_true', help='also list each pipeline with its binds and refusals (names of functions only)')
+    ap.add_argument('--vertex', action='store_true', help='only the vertex functions: binds, constants that are not 0, varyings the fragment reads, verdict')
     ap.add_argument('--raw', action='store_true'); a = ap.parse_args(); a.no_state = bool(os.environ.get('CENSUS_NOSTATE'))
     if a.list_queues:
         for q, (b, e, f0, f1) in sorted(walk_queue(a.run_dir, 0, 0, (), True).items(), key=lambda x: -x[1][0]): print('queue %s: %d binds, frames %d-%d' % (q, b, f0, f1))
@@ -359,6 +360,18 @@ def main():
                 cats = sorted({category(stage, x) for x in parts[2].split(' ;; ')}, key=lambda c: parts[2].find(c))
                 cache[(spec, fm, live, dead, c0)] = (False, cats, parts[2])
         return cache[(spec, fm, live, dead, c0)]
+
+    if a.vertex:
+        rows = collections.Counter()
+        for (v, f, cols), n in uses.items():
+            live = frag_keys(f)
+            ok, cats, _ = one(v, 'vertex', vfmt.get((v, f, cols), ''), live)
+            on = ','.join('%d=%s' % (c[0], c[2]) for c in v[2] if c[2] and c[2].strip('0')) if v else ''
+            rows[(v[1] if v else '?', on, '?' if live is None else ' '.join(sorted(live.split('|'))), 'compiles' if ok else '; '.join(cats))] += n
+        total = sum(rows.values())
+        print('binds: %d; vertex function compiles: %d = %.1f %%' % (total, *(lambda k: (k, 100.0 * k / total))(sum(n for r, n in rows.items() if r[3] == 'compiles'))))
+        for r, n in rows.most_common(): print('VERT %d %.1f %% | %s | %s | %s | %s' % (n, 100.0 * n / total, *r))
+        return
 
     # one row per pipeline and colour state (CENSUS_NOSTATE: colour 0 taken as unblended, the count before 2026-12-22)
     states = colour_states(a.run_dir, a.since_frame) if not a.queue else {}
