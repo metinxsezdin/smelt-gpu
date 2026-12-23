@@ -189,6 +189,10 @@ fn run(
                 .join(",")
         );
     }
+    // a program that is off by one step at most (isel::in_f32) is not counted: named, so that it can be
+    if f.stage == Stage::Fragment && smelt_shaderc::isel::premul_flag_program(&f, &isel::ColourState { format: "BGRA8Unorm", blend: None, write_mask: 0xf, tile_word: 0 }).is_some() {
+        return Err((st, "half arithmetic, ours in f32: off by at most one".into()));
+    }
     if !soft.is_empty() {
         return Err((st, soft.into_iter().collect::<Vec<_>>().join(" ;; ")));
     }

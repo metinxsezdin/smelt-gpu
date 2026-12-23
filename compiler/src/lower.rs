@@ -47,8 +47,9 @@ pub fn specialize(bytes: &[u8], entry: &str) -> Result<Entry, Error> {
 }
 
 /// The Metal slots `[[texture(n)]]` and `[[sampler(n)]]` of the one texture and sampler `f`, lowered from `e`, samples (`Op::Sample` names entry
-/// parameters). None: it samples nothing. Refused: two of either, or a slot that is no plain number.
-pub fn sample_slots(e: &Entry, f: &Func) -> Result<Option<(u32, u32)>, Error> {
+/// parameters). None: it samples nothing. A sampler of None is made in the shader. Refused: two of either, or a slot that is no plain number.
+#[allow(clippy::type_complexity)]
+pub fn sample_slots(e: &Entry, f: &Func) -> Result<Option<(u32, Option<u32>)>, Error> {
     let mut one = None;
     for i in &f.insts {
         if let Op::Sample { texture, sampler, .. } = i.op {
@@ -64,7 +65,8 @@ pub fn sample_slots(e: &Entry, f: &Func) -> Result<Option<(u32, u32)>, Error> {
         _ => Err(unsup("a texture or sampler slot that is an array or from a function constant")),
     };
     match (role(t), role(s)) {
-        (Some(ParamRole::Texture(t)), Some(ParamRole::Sampler { location })) => Ok(Some((slot(&t.location)?, slot(location)?))),
+        (Some(ParamRole::Texture(t)), None) if s == u32::MAX => Ok(Some((slot(&t.location)?, None))),
+        (Some(ParamRole::Texture(t)), Some(ParamRole::Sampler { location })) => Ok(Some((slot(&t.location)?, Some(slot(location)?)))),
         _ => Err(unsup("a sample through something else than a texture and a sampler parameter")),
     }
 }
@@ -434,6 +436,35 @@ impl<'a> Cx<'a> {
     }
 
     /// Number of members of an aggregate type (struct fields or array elements).
+    /// Refuses a sampler made in the shader that needs more than its device sampler: one in pixels (the translator divides by the texture's size), a
+    /// bicubic one (it fetches), one that compares; and a sampler that is chosen at run time.
+    fn made_sampler(&self, v: Option<Value>) -> Result<(), Error> {
+        use metal2vulkan_air::abi::{CompareFunction, Coordinates, Filter, SamplerState};
+        let word = |c: ConstId| match self.m.consts().get(c).map(|c| &c.value) {
+            Some(Const::Int(w)) => Some(*w),
+            Some(Const::Null) => Some(0),
+            _ => None,
+        };
+        let state = (|| {
+            let Some(Value::Const(c)) = v else { return None };
+            let Const::GlobalAddr(g) = self.m.consts().get(c)?.value else { return None };
+            let init = self.m.global(g)?.init?;
+            let w = match &self.m.consts().get(init)?.value {
+                Const::Aggregate(e) => [word(*e.first()?)?, e.get(1).map_or(Some(0), |e| word(*e))?],
+                _ => [word(init)?, 0],
+            };
+            SamplerState::from_words([w[0] & !(1 << 63), w[1]])
+        })()
+        .ok_or_else(|| unsup("texture form: a sampler chosen at run time, or one whose state is not read"))?;
+        if state.coordinates != Coordinates::Normalized {
+            return Err(unsup("texture form: a sampler in the shader with pixel coordinates"));
+        }
+        if [state.mag_filter, state.min_filter].contains(&Filter::Bicubic) || !matches!(state.compare, CompareFunction::None | CompareFunction::Never) {
+            return Err(unsup("texture form: a sampler in the shader that is bicubic or compares"));
+        }
+        Ok(())
+    }
+
     fn agg_len(&self, t: TypeId) -> Option<(usize, Vec<TypeId>)> {
         match self.ty(t) {
             Type::Struct { fields, .. } => Some((fields.len(), fields.to_vec())),
@@ -1448,7 +1479,11 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                                     };
                                     let sampler = match arg(TexRole::Sampler).map(|v| cx.lv(v)) {
                                         Some(Ok(LV::Smp(p))) => p,
-                                        _ => u32::MAX, // a sampler made in the shader (constexpr): its state is the pipeline's
+                                        _ => {
+                                            // a sampler made in the shader (constexpr): its state is the pipeline's
+                                            cx.made_sampler(arg(TexRole::Sampler))?;
+                                            u32::MAX
+                                        }
                                     };
                                     let LV::Val(cvec) = cx.lv(cv)? else {
                                         return Err(unsup(
