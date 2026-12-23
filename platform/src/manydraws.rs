@@ -7,7 +7,7 @@
 //!
 //! Nothing here is wired into the live path. The calls to add are in `UI-PASSES-PLAN.md`, "Steps 4 and 5: built".
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use smelt_cmd::multi;
 
@@ -41,9 +41,22 @@ pub struct Programs {
     /// What was placed: (the vendor's address, its words and those of every block they name) -> ours. The words alone do not say which
     /// programs a descriptor names: the driver gives an address out again, and in another process it is another program's.
     done: HashMap<(u64, Vec<u32>), u64>,
-    /// Blocks to write: address, words.
+    /// Blocks to write: address, words. Also those nobody uses any more, until their room is given to others.
     pub blocks: Vec<(u64, Vec<u32>)>,
+    /// The room each block has, by its address.
+    rooms: BTreeMap<u64, Room>,
 }
+
+/// What a block's place takes up, slots left free after it included, and how many pipelines name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    from: u64,
+    end: u64,
+    users: u32,
+}
+
+/// How an error of [`Programs::add`] begins that [`Programs::release`] of other pipelines may lift.
+pub const FULL: &str = "refused: the program areas are full";
 
 /// One compile, ready for `multi::build`.
 #[derive(Clone, Debug, PartialEq)]
@@ -52,11 +65,45 @@ pub struct Compiled {
     /// The scratch draw's push block (64 words): `pushbind::write` keeps some of its words (the zero range's address, the shader's own
     /// samplers, a colour read in place). Empty if no program reads one.
     pub push: Vec<u32>,
+    /// Its blocks' addresses, for [`Programs::release`].
+    pub places: Vec<u64>,
 }
 
 impl Programs {
     pub fn new(arena: Arena) -> Programs {
-        Programs { arena, done: HashMap::new(), blocks: Vec::new() }
+        Programs { arena, done: HashMap::new(), blocks: Vec::new(), rooms: BTreeMap::new() }
+    }
+
+    /// A pipeline is not used any more ([`Compiled::places`]). Its blocks stay as they are, and a pipeline of the same programs finds them again, until the
+    /// areas are full: then others get the room. A job made before that has its own copy; `uisession` never runs another program where a slot had one.
+    pub fn release(&mut self, places: &[u64]) {
+        for a in places {
+            if let Some(r) = self.rooms.get_mut(a) { r.users = r.users.saturating_sub(1) }
+        }
+    }
+
+    /// The smallest run of rooms next to each other that nobody uses with `bytes` in it, taken out: where it starts and ends.
+    fn reuse(&mut self, heap: u64, bytes: u64) -> Option<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut free: Vec<(u64, u64)> = self.rooms.iter().filter(|(a, r)| *a >> 32 == heap >> 32 && r.users == 0).map(|(_, r)| (r.from, r.end)).collect();
+        free.sort();
+        for (a, e) in free {
+            match runs.last_mut() {
+                Some(r) if r.1 == a => r.1 = e,
+                _ => runs.push((a, e)),
+            }
+        }
+        let (from, end) = runs.into_iter().filter(|r| r.1 - r.0 >= bytes).min_by_key(|r| r.1 - r.0)?;
+        // What is not needed stays a room of its own, without a block.
+        let to = from + bytes;
+        let gone: Vec<u64> = self.rooms.iter().filter(|(a, r)| *a >> 32 == heap >> 32 && r.users == 0 && r.from < to && from < r.end).map(|(a, _)| *a).collect();
+        let last = gone.iter().map(|a| self.rooms[a].end).max()?;
+        for a in &gone { self.rooms.remove(a); }
+        self.done.retain(|_, a| !gone.contains(a));
+        self.blocks.retain(|(a, _)| !gone.contains(a));
+        if to < last { self.rooms.insert(to, Room { from: to, end: last, users: 0 }); }
+        debug_assert!(last <= end);
+        Some((from, to))
     }
 
     /// Whole pages to the end of the PDS and USC programs placed so far, and a page more where the arena has one.
@@ -68,14 +115,18 @@ impl Programs {
     fn take(&mut self, a: u64, bytes: u64) -> Result<u64, String> {
         let usc = a >> 32 == USC >> 32;
         let r = if usc { &mut self.arena.usc } else { &mut self.arena.pds };
-        let to = r.0.next_multiple_of(STEP) + a % STEP;
+        let from = r.0.next_multiple_of(STEP);
         // A USC program keeps a slot after it free: the hardware fetches past the end word.
-        let end = to + bytes + if usc { STEP } else { 0 };
-        if end > r.1 {
-            return Err(format!("refused: no room for {bytes:#x} bytes of programs at {to:#x} (ends at {:#x})", r.1));
-        }
-        r.0 = end;
-        Ok(to)
+        let size = (a % STEP + bytes + if usc { STEP } else { 0 }).next_multiple_of(STEP);
+        let (from, end) = if from + size <= r.1 {
+            r.0 = from + size;
+            (from, from + size)
+        } else {
+            let most = r.1;
+            self.reuse(a, size).ok_or_else(|| format!("{FULL}: {bytes:#x} bytes at {from:#x} (ends at {most:#x})"))?
+        };
+        self.rooms.insert(from + a % STEP, Room { from, end, users: 1 });
+        Ok(from + a % STEP)
     }
 
     /// Puts a block of ours beside them, never shared, at the low address bits of `like` (`uiown`).
@@ -95,13 +146,21 @@ impl Programs {
 
     /// The next free 0xed entry, with these words.
     pub(crate) fn place_entry(&mut self, words: [u32; 4]) -> Result<u64, String> {
+        let to = self.entry()?;
+        self.blocks.push((to, words.to_vec()));
+        Ok(to)
+    }
+
+    fn entry(&mut self) -> Result<u64, String> {
         let i = self.arena.entries.0;
-        if i >= self.arena.entries.1 || i > 0xfff {
-            return Err("refused: no free 0xed entry".into());
-        }
-        self.arena.entries.0 += 1;
-        self.blocks.push((IND + 16 * i as u64, words.to_vec()));
-        Ok(IND + 16 * i as u64)
+        let to = if i < self.arena.entries.1 && i <= 0xfff {
+            self.arena.entries.0 += 1;
+            IND + 16 * i as u64
+        } else {
+            self.reuse(IND, 16).ok_or_else(|| format!("{FULL}: no free 0xed entry below {:#x}", self.arena.entries.1))?.0
+        };
+        self.rooms.insert(to, Room { from: to, end: to + 16, users: 1 });
+        Ok(to)
     }
 
     /// Places `f`'s programs (those not yet there) and gives its pipeline, naming them where they are now.
@@ -117,7 +176,11 @@ impl Programs {
         starts.sort();
         starts.dedup();
         if let Some(w) = starts.windows(2).find(|w| w[1].0 < w[0].1) {
-            return Err(format!("refused: program blocks {:#x}..{:#x} and {:#x} overlap", w[0].0, w[0].1, w[1].0));
+            // The end is the first end word found (`vcown`), so one not known yet makes the first block run into the second: then both end at the same
+            // place, and the last words before the second are the first one's end.
+            let before = Memory::of(f).strict(w[1].0 - 32, 8);
+            let by: Vec<_> = f.links.iter().filter(|l| [w[0].0, w[1].0].contains(&l.start)).map(|l| format!("{:#x} names {:#x}", l.ptr, l.start)).collect();
+            return Err(format!("refused: program blocks {:#x}..{:#x} and {:#x}..{:#x} overlap; before the second {before:08x?}; {}", w[0].0, w[0].1, w[1].0, w[1].1, by.join(", ")));
         }
         let mut m = Memory::of(f);
         // A block's words, then those of the blocks named by words in it.
@@ -149,7 +212,10 @@ impl Programs {
             }
             let key = key(&m, a, e)?;
             let to = match self.done.get(&key) {
-                Some(&to) => to,
+                Some(&to) => {
+                    self.rooms.get_mut(&to).ok_or("refused: a program without a place")?.users += 1;
+                    to
+                }
                 None => {
                     let to = self.take(a, e - a)?;
                     fresh.push((to, e - a));
@@ -170,14 +236,12 @@ impl Programs {
         m.strict(IND + 16 * old, 4).ok_or("refused: 0xed entry not in the compile")?;
         let ekey = key(&m, IND + 16 * old, IND + 16 * old + 16)?;
         let entry = match self.done.get(&ekey) {
-            Some(&to) => to,
+            Some(&to) => {
+                self.rooms.get_mut(&to).ok_or("refused: an entry without a place")?.users += 1;
+                to
+            }
             None => {
-                let i = self.arena.entries.0;
-                if i >= self.arena.entries.1 || i > 0xfff {
-                    return Err("refused: no free 0xed entry".into());
-                }
-                self.arena.entries.0 += 1;
-                let to = IND + 16 * i as u64;
+                let to = self.entry()?;
                 fresh.push((to, 16));
                 self.done.insert(ekey, to);
                 to
@@ -219,7 +283,7 @@ impl Programs {
         if pipes.len() != 1 || draws.len() != 1 {
             return Err(format!("refused: {} draws in one compile", draws.len()));
         }
-        Ok(Compiled { pipeline: pipes.remove(0), push: draws.remove(0).push.unwrap_or_default() })
+        Ok(Compiled { pipeline: pipes.remove(0), push: draws.remove(0).push.unwrap_or_default(), places: moves.iter().map(|m| m.1).collect() })
     }
 }
 
@@ -463,6 +527,47 @@ mod tests {
         }
         println!("{read} compiles read, live pipelines equal {same}, different {diff}");
         assert_eq!(diff, 0);
+    }
+
+    /// Areas far too small for all recorded compiles: the oldest make room. What a pipeline still in use names stays as it was, no block lies over another, and
+    /// one that comes back while nobody had its room lies where it did.
+    #[test]
+    fn old_pipelines_make_room() {
+        let fs: Vec<VendorFound> = grabs().iter().filter_map(|d| vcown::find(&Snapshot::load_tri(d).unwrap()).ok()).collect();
+        if fs.len() < 8 {
+            return println!("SKIP: no recorded compiles");
+        }
+        let small = Arena { pds: (ARENA.pds.0, ARENA.pds.0 + 0x2000), usc: (ARENA.usc.0, ARENA.usc.0 + 0x8000), entries: (ARENA.entries.0, ARENA.entries.0 + 5) };
+        let (mut pr, mut live, mut full, mut most) = (Programs::new(small), std::collections::VecDeque::<(Compiled, Vec<Vec<u32>>)>::new(), 0, 0);
+        let words = |pr: &Programs, a: u64| pr.blocks.iter().find(|b| b.0 == a).map(|b| b.1.clone());
+        for f in fs.iter().chain(&fs) {
+            let c = loop {
+                match pr.add(f) {
+                    Ok(c) => break c,
+                    Err(e) => {
+                        assert!(e.starts_with(FULL), "{e}");
+                        full += 1;
+                        pr.release(&live.pop_front().unwrap_or_else(|| panic!("{e}")).0.places);
+                    }
+                }
+            };
+            let w = c.places.iter().map(|&a| words(&pr, a).unwrap()).collect();
+            live.push_back((c, w));
+            most = most.max(live.len());
+            for (c, w) in &live {
+                assert_eq!(&c.places.iter().map(|&a| words(&pr, a).unwrap()).collect::<Vec<_>>(), w);
+            }
+            let mut at: Vec<(u64, u64)> = pr.blocks.iter().map(|(a, w)| (*a, *a + 4 * w.len() as u64)).collect();
+            at.sort();
+            assert!(at.windows(2).all(|w| w[0].1 <= w[1].0), "blocks overlap");
+            assert!(at.iter().all(|&(a, e)| [small.pds, small.usc, (IND + 16 * small.entries.0 as u64, IND + 16 * small.entries.1 as u64)].iter().any(|r| r.0 <= a && e <= r.1)));
+        }
+        println!("{} compiles, {full} made room, {most} at once", 2 * fs.len());
+        assert!(full > 10);
+        let mut pr = Programs::new(ARENA);
+        let first = pr.add(&fs[0]).unwrap();
+        pr.release(&first.places);
+        assert_eq!(pr.add(&fs[0]).unwrap(), first);
     }
 
     /// Compiles of two pipelines, three guest draws (the first pipeline twice): built, written, and followed by two readers: `multi::read`
