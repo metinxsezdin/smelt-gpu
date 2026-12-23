@@ -602,8 +602,8 @@ fn proven_shapes_match_every_capture() {
         (persp(colour(rgb)), false, None, &["learn4/out/f_pc_ra_sm"]),
     ];
     for (s, blend, regs, names) in cases {
-        // the learn programs iterate the colour from offset 2 and the coordinate after it: the colour's key sorts first here
-        let p = varying::select_pixel_for(&sample_outputs(*s, "b_uv", "a_col"), if *blend { &PREMUL } else { &OPAQUE }).unwrap_or_else(|e| panic!("{names:?}: {e}"));
+        // the learn programs have the coordinate first among the vertex outputs: so do these keys
+        let p = varying::select_pixel_for(&sample_outputs(*s, "a_uv", "b_col"), if *blend { &PREMUL } else { &OPAQUE }).unwrap_or_else(|e| panic!("{names:?}: {e}"));
         let w = regs.map_or(p.words.clone(), |(b, h)| relayout(&p.words, b, h));
         let iter = varying::douti_block(&p.state.issues).unwrap();
         for name in *names {
@@ -619,7 +619,7 @@ fn proven_shapes_match_every_capture() {
         }
         // The same with RGBA16F (t2), and with RGBA16F and R32F (t3), behind the colour, which then lies at tile word 2 (learn7, blind).
         let at2 = smelt_shaderc::isel::ColourState { tile_word: 2, ..if *blend { PREMUL } else { OPAQUE } };
-        let q = varying::select_pixel_for(&sample_outputs(*s, "b_uv", "a_col"), &at2).unwrap_or_else(|e| panic!("{names:?} at word 2: {e}"));
+        let q = varying::select_pixel_for(&sample_outputs(*s, "a_uv", "b_col"), &at2).unwrap_or_else(|e| panic!("{names:?} at word 2: {e}"));
         let v = regs.map_or(q.words.clone(), |(b, h)| relayout(&q.words, b, h));
         assert!((q.doutu_hi, &q.state.issues, &q.block) == (p.doutu_hi, &p.state.issues, &p.block));
         for t in ["t2", "t3"] {
@@ -659,7 +659,16 @@ fn colour_sample_iterators() {
     let s = Shape { colour: true, ..shape([3; 4], true) };
     let p = varying::select_pixel_for(&sample_outputs(s, "a_uv", "b_col"), &PREMUL).unwrap();
     let i: Vec<_> = p.state.issues.iter().map(|i| (i.dest, i.offset, i.comps, i.last)).collect();
-    assert_eq!(i, [(0, 6, 4, false), (4, 2, 2, true)]);
+    // u v r g, then b a: the captured block, which is what the program's registers mean
+    assert_eq!(i, [(0, 2, 4, false), (4, 10, 2, true)]);
+    for n in ["learn4/out/f_pc_aa80", "learn4/out/f_pc_ra80"] {
+        let Some(d) = capture(n) else { break };
+        let w = varying::douti_block(&p.state.issues).unwrap();
+        assert_eq!(words(&d, 0xda_0001_dc80, w.len()), w, "{n}");
+    }
+    // the colour first in the row would put its red where the program reads u
+    let r = varying::select_pixel_for(&sample_outputs(s, "b_uv", "a_col"), &PREMUL).map(|_| ()).unwrap_err().to_string();
+    assert!(r.contains("before the coordinate"), "{r}");
     use smelt_shaderc::isel::BlockWord;
     let h = BlockWord::HalfToF32 { binding: 1, byte: 148 };
     assert_eq!(p.block, [h, h, h, BlockWord::Bits(0x3f80_0000), BlockWord::F32 { binding: 2, byte: 0 }]);

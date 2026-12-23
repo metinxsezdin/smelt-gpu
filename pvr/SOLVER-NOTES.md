@@ -292,8 +292,8 @@ shape; the other 89 are per-draw programs (a uniform colour, blended), which sta
 - **Colour 0's tile word.** iOS's compiles keep colour 0 at tile word 2 when RGBA16F lies behind it; captri's, and so every program of ours, at word 0. In the write word
   that is bit 18 and nothing else: iOS's moved-colour pipeline in ui5 is our program word for word, iterator block and temps word included, but for `8016686a` against
   `8012686a`; five pairs of whole live programs differ in this bit (and open bits) only; word 3 sets bits 18 and 19. The compiler has no input for it yet.
-- **Varyings.** With the vendor's vertex program the offsets are the vendor's: read them from the pipeline's own iterator block. For colour and coordinate it has the colour at
-  2 and the coordinate at 10 (48 live dumps), as in our captures, not iOS's key order. That order (2,669 binds of the share) matters only with our own vertex program;
+- **Varyings.** With the vendor's vertex program the offsets are the vendor's: read them from the pipeline's own iterator block. For colour and coordinate it iterates
+  4 components at 2 and 2 at 10 (48 live dumps), as in our captures: that is `u v r g`, then `b a`, the coordinate in slots 4-5 and the colour in 6-9 (corrected in round 11);
   offsets that run against the register order occur in live programs, so the two fields are independent.
 - **Constants and texture.** The per-draw push block has 64 words and the vendor's fragment range of it is free once its program is replaced: the constant block and
   the descriptor pair can live there (`multi::Src::Push`), so no new memory. A pair names image and sampler by address >> 4 (`uipass::check` reads the target's the same way).
@@ -318,8 +318,7 @@ those 39 are blended, most of them with saturated groups, so these *shapes* are 
 | clamped s.rgba | BGRA8, RGBA8 | BGRA8 | 1,427 |
 | h * s.rgb, 1.0 and the same clamped (new) | BGRA8 | refused | 112 + 914 |
 | moved varying | yes | BGRA8 | 392 + 3 blended |
-One composition: for colour x sample the vendor's vertex program puts the colour before the coordinate, ours follows iOS's key order. The iterator words
-then have the two offsets the other way round (a field of its own, decoded); registers and program are as captured.
+(Corrected in round 11: the vendor puts the coordinate first and iterates the row in fours, `u v r g`, then `b a`. What stood here had them the other way round.)
 Bias register: word 1 bits 10, 8, 11, 6, 12, 13 (weights 1 to 32): all 181 captures with one biased sample read the register their DMA fills: decoded.
 The blended programs match captures; none of them has run on the GPU yet (pm2 to pm4 ran without the saturate bits).
 
