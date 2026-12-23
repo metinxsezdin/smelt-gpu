@@ -706,13 +706,21 @@ pub(crate) mod tests {
         if files.is_empty() { return println!("SKIP: no uicache") }
         let (mut out, mut all, mut taken) = (String::new(), BTreeSet::new(), BTreeSet::new());
         for (key, vendor, colour0) in &files {
-            let Some((p, _)) = pipelines(&format!("pipelines {key}\ntextures ")).pop() else { panic!("{key}") };
+            let Some((p, push)) = pipelines(&format!("pipelines {key}\ntextures ")).pop() else { panic!("{key}") };
             let Ok(o) = own.compile(&p, *colour0) else { continue };
             let line = format!("{} {} {}", side(&p), sha(until_end(vendor)), sha(&o.pixel.words));
             if !all.insert(line.clone()) { continue }
             if seen(&p, vendor, &o.pixel.words) { taken.insert(line.clone()); }
             let words = |w: &[u32]| w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(",");
-            out += &format!("{line} {} {} {} {}\n", o.near as u8, o.slots.is_some() as u8, words(until_end(vendor)), words(&o.pixel.words));
+            // Of the same function: what metal2vulkan says it reads, what ours reads, and ours before instruction selection.
+            let f = p.fragment.as_ref().unwrap();
+            let function = format!("{}|{}|{}", hex(&f.library_hash.unwrap()), f.name, f.constants.iter().map(|(i, t, v)| format!("{i}:{t}:{}", v.iter().map(|b| format!("{b:02x}")).collect::<String>())).collect::<Vec<_>>().join(","));
+            let described: Vec<_> = push.fields.iter().filter(|f| f.stage == Stage::Fragment).map(|f| format!("{:?}", f.kind)).collect();
+            let e = lower::specialize_with(&own.library(&f.library_hash.unwrap()).unwrap(), &f.name, &f.constants).unwrap();
+            let ir: Vec<_> = passes::optimise(&lower::lower(&e).unwrap()).unwrap().insts.iter().enumerate().map(|(i, x)| format!("{i}: {:?} {:?}", x.ty, x.op)).collect();
+            out += &[line, (o.near as u8).to_string(), words(until_end(vendor)), words(&o.pixel.words), function, described.join(";"), format!("{:?}", o.slots), o.pixel.block_reg.to_string(),
+                format!("{:?}", o.pixel.block), format!("{:?}", o.pixel.uniform), format!("{:?}", o.pixel.state.issues), ir.join(";;")].join("\t");
+            out.push('\n');
         }
         println!("{} files, {} pipelines with a program of ours, {} of them on the list", files.len(), all.len(), taken.len());
         if let Ok(f) = std::env::var("SMELT_SEEN_OUT") { return std::fs::write(f, out).unwrap() }

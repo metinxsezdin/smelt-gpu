@@ -249,6 +249,16 @@ def score2(out):
     return 0
 
 
+def drawn(out):
+    """the fragment functions whose picture (n form) is that of one rounding (the 4,096 pixels that have a model): library | name | constants, for learn/judge.py"""
+    pj = json.load(open(out + '/pred.json')); D = json.load(open(DESC)); L = []
+    for s in SHAPES:
+        if s[1] not in pj: continue
+        p = struct.unpack('<8192I', open('%s/out/n_%s.bgra' % (out, s[1]), 'rb').read())
+        if len(pj[s[1]]['once']) == 4096 and list(p[:4096]) == list(pj[s[1]]['once']): j = D[s[0]]['job']; L.append('%s|%s|%s' % (j[4], j[5], j[6]))
+    print('\n'.join(sorted(set(L)))); return 0
+
+
 def score(out, v=False):
     pj = json.load(open(out + '/pred.json')); names = [x.split()[0][2:] for x in open(out + '/jobs.txt') if x.startswith('i_')]; pic = lambda n: struct.unpack('<%dI' % (W * H), open('%s/out/%s.bgra' % (out, n), 'rb').read())
     far = lambda a, b: max(abs((a >> 8 * i & 255) - (b >> 8 * i & 255)) for i in range(4))
@@ -263,5 +273,6 @@ def score(out, v=False):
     return 0
 
 
+if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--drawn': sys.exit(drawn(os.path.abspath(sys.argv[2])))
 if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] in ('--forms', '--score2'): sys.exit(forms(sys.argv[2]) if sys.argv[1] == '--forms' else score2(os.path.abspath(sys.argv[2])))
 if __name__ == '__main__': sys.exit(score(os.path.abspath(sys.argv[2]), '-v' in sys.argv) if len(sys.argv) > 2 and sys.argv[1] == '--score' else main())
