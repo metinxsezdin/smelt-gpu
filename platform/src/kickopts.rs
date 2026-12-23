@@ -79,19 +79,36 @@ pub fn scissors_end(n: u64) -> Result<u64, String> {
 /// the TA's record says are the stream: behind them may lie those of a longer job before (`uipool`).
 #[cfg(feature = "hybrid")]
 pub fn changes(s: &smelt_cmd::snap::Snapshot) -> Result<u64, String> {
+    let ta = s.parts.get("TA").filter(|t| t.len() > 7).ok_or("refused: ui-scissors: no TA command")?;
+    changes_at(ta[6] as u64 | (ta[7] as u64) << 32, &|a, n| s.find(a, n).map(|(i, k)| s.bufs[i].words[k..k + n].to_vec()))
+}
+
+/// [`changes`] of the stream that the TA's record at `record` names, in a memory that `rd` reads.
+#[cfg(feature = "hybrid")]
+fn changes_at(record: u64, rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>) -> Result<u64, String> {
     const GEN: u64 = 0x80 << 32;
     let no = |what: &str| format!("refused: ui-scissors: {what}");
-    let rd = |a: u64, n: usize| s.find(a, n).map(|(i, k)| &s.bufs[i].words[k..k + n]);
-    let ta = s.parts.get("TA").filter(|t| t.len() > 7).ok_or_else(|| no("no TA command"))?;
-    let r = rd((ta[6] as u64 | (ta[7] as u64) << 32) & 0xff_ffff_ffff, 4).ok_or_else(|| no("no TA record"))?;
+    let r = rd(record & 0xff_ffff_ffff, 4).ok_or_else(|| no("no TA record"))?;
     let count = rd((r[2] as u64 | (r[3] as u64 & 0xff) << 32) + 8, 1).ok_or_else(|| no("no count of the stream's chunks"))?[0] as usize;
     let chunks = Some(count).filter(|c| (1..=64).contains(c)).and_then(|c| rd(GEN + ((r[0] as u64) << 3), 2 * c)).ok_or_else(|| no("no table of the stream's chunks"))?;
     // The chunks behind each other, without what fills up the end of one: a draw's rectangles may go over it.
     let mut w = Vec::new();
     for (i, c) in chunks.chunks(2).enumerate() {
-        w.extend_from_slice(rd(0xeb_0000_2000 + 0x800 * i as u64, 2 * c[1] as usize).ok_or_else(|| no("a chunk of the stream is not in the job"))?);
+        w.extend(rd(0xeb_0000_2000 + 0x800 * i as u64, 2 * c[1] as usize).ok_or_else(|| no("a chunk of the stream is not in the job"))?);
     }
     Ok((4..w.len()).filter(|&k| w[k] == 0x0a00_0000 && (w[k - 4] == 0x0900_0000 || w[k - 2..k] == [0x0800_0000, 3])).count() as u64)
+}
+
+/// Why the GPU would drop a job whose table nobody lengthens (the screen's session): it names more scissors than its commands have room for, or how many
+/// is not to be seen. `d3`: its 3D command; the TA command is built of `d`. A job without a stream draws nothing.
+#[cfg(feature = "hybrid")]
+pub fn crowded(d: &smelt_cmd::Desc, d3: &[u32], rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>) -> Option<String> {
+    rd(0xeb_0000_2000, 1)?;
+    let n = match changes_at(d.layout.state_record, rd) { Ok(n) => n, Err(e) => return Some(e) };
+    let ends = [0xa0, 0xa8].map(|o| d3.get(o / 4..o / 4 + 2).map(|w| w[0] as u64 | (w[1] as u64) << 32));
+    if ends != [Some(d.layout.geom_b); 2] { return Some(format!("refused: ui-scissors: the table ends at {:#x} in the TA command, at {ends:x?} in the 3D command", d.layout.geom_b)) }
+    let room = d.layout.geom_b.saturating_sub(d.layout.geom_a) / 0x80 * 16;
+    (n > room).then(|| format!("refused: ui-scissors: {n} changes of the scissor, a table for {room}"))
 }
 
 /// Ends a job's table of scissors where the vendor would, in its 3D command; the address is for `Layout::geom_b`, of which the TA command is built.
@@ -244,6 +261,17 @@ mod tests {
         let n = b.words.len();
         b.words[n - 5..].copy_from_slice(&[0x0900_0000, 1, 1, 2, 0x0a00_0000]);
         let same = t.clone();
+        // The screen's session does not lengthen it: such a job is refused there, and one of 16 is not.
+        let mut d = smelt_cmd::Desc::new(smelt_cmd::desc::Target { width: 780, height: 1740, tiling: smelt_cmd::desc::Tiling::Linear, format: smelt_cmd::desc::Format::Bgra8 });
+        d.layout.state_record = 0x80_0002_0e00;
+        let rd = |a: u64, n: usize| t.find(a, n).map(|(i, k)| t.bufs[i].words[k..k + n].to_vec());
+        let said = |d: &smelt_cmd::Desc, d3: &[u32]| crowded(d, d3, &rd).unwrap_or_default();
+        assert_eq!(said(&d, &snap.parts["3D"]), "refused: ui-scissors: 19 changes of the scissor, a table for 16");
+        assert!(said(&d, &d3).contains("in the 3D command"));
+        d.layout.geom_b = 0x80_0011_f180;
+        assert_eq!(said(&d, &d3), "");
+        assert!(crowded(&d, &d3, &|a, n| if a >> 32 == 0xeb { rd(a, n) } else { None }).unwrap().contains("no TA record"));
+        assert_eq!(crowded(&d, &d3, &|_, _| None), None);
         assert_eq!((table(&mut t), t.parts["3D"] == d3, t.bufs == same.bufs), (Ok(0x80_0011_f180), true, true));
     }
 
