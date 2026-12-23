@@ -476,11 +476,10 @@ The screen's own compressed layout (0x53a000 bytes) is not the Vulkan one we dec
   after the pass's commit, not at endEncoding (`ui2`). Of 17,035 recorded passes the code accepts 26 %; the largest reasons for the rest are in UI-PASSES-PLAN.md (mip levels 7,902 passes; passes the
   hook does not hand over; over 1000 triangles).
 
-### A pass can be dropped without an error (all3, 2026-12-23): open
-The GPU's fence comes, but no pixel was touched: 133 draws, 1,282 corners, 142,434 tiles under the draws' scissors. Its first 129 draws do pixel work, one more small draw and they do not. **Neither the
-draws, the corners, their bytes nor the tiles explain it alone** (table in UI-PASSES-PLAN.md, "Dropped passes"). `ui-corners` (1,078) and `ui-tiles` (165,000), `uipass::over`, only refuse what is larger than anything seen drawn: **no safe limit**; a
-pass of 18 draws and 924 corners was dropped too. Suspect: the vendor hands a spill buffer to every such pass, we hand none.
-**Not covered:** the screen path (`pvrexec.rs`, `pass_limit_n`), not in use now, has the same free lists and only a limit of 1000 triangles. A fence is no proof that a pass was drawn.
+### A pass can be dropped without an error (all3, 2026-12-23): solved for UI passes
+The fence comes in time, no pixel is touched: the table the GPU writes a pass's scissors into held 16, whatever the pass had. UI passes now get the vendor's room for it (`kickopts::scissors_end`; UI-PASSES-PLAN.md, "Dropped passes").
+**The screen path has no such guard:** `Session::new` in `pvrexec.rs` still has the table for 16, and nothing there counts the changes of a display pass. A dropped pass looks like success to a fence:
+only the picture tells, so compare it (`ui_replay --compare`).
 
 ### Who works on what (2026-12-22 21:05)
 
