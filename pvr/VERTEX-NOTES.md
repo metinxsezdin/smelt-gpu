@@ -641,3 +641,15 @@ This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled
   loads 5 words of 20 bytes: refused as `vert-instances`; a capture with that record is wanted. It has been compiled and run in software only, never made into a job.
 - **Halves**: arithmetic in half in a vertex function is refused (`half-rounding`), a half from a float vertex format too. iOS's functions here only move halves.
 - Dumped passes (2026-12-23 05:50): 804 of 812 draws at level 4, all but `std_vert0` (6, not lowered) and two that keep the colour's alpha alone. These are draws. Of the recording's binds path blit has 9.4 %, path cubic 4.6 % and path rect 4.6 %; only the first is ours.
+
+## 2026-12-23: what path rect and path cubic still need, and the capture package capvin (prepared, NOT run)
+- **path rect** (4.6 % of the binds): one fetch, 5 words of a 20-byte record by instances. The program compiles and runs right in software; only the record is not captured.
+- **path cubic** (4.6 %) uses the instance number for two things only: `(id & 0xffff) >> 3` picks a 40-byte record, `id & 7` gives t0 = n / 8 and t1 = (n + 1) / 8. Three ways:
+  1. records every 8 instances (a vertex binding's step) and {t0, t1} per instance from a page of ours: no instance number in the program. Needs the step's form in the fetch code.
+  2. the record copied by the CPU for each instance with {t0, t1} behind it, 48 bytes: needs no step, only a wider record; costs a copy a draw.
+  3. the instance number itself. The vendor's vertex PDS code writes it to a register (`v9_cu_idx`: code word f0002b01, data word 80000042) and integer groups take it apart. One capture with one
+     layout: not decoded.
+  Beside that, for all three: a reciprocal (one group of one word, `....1a`, a handful of captures) and a sign taken by bits, `(x & 0x80000000) | 1.0`.
+- **capvin** (`pvr/sh/gencapvin.py`, 163 own shaders, compile only): records of 4 to 64 bytes with 1 to 12 words, whole, from the middle and in other cuts; steps 2 to 256; two bindings; the instance
+  number alone and beside fetches; reciprocals and bit operations by source; whole shapes of our own by each of the three ways. 32 fetches are predicted and frozen, the bar is in its pred.txt.
+  The reader was tried on learn9's captures: 5 of 5 right, a planted wrong prediction found.
