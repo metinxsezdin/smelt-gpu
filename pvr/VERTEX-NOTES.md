@@ -547,11 +547,11 @@ Recording run1 (`compiler/tools/census.py RUN --vertex`, 135,490 binds) and the 
 | the same, none (colour alone) | 9.4 % | 66 | yes |
 | the same, 53 and 54 (two coordinates) | 4.5 % | 16 | yes (new) |
 | the same, constant 3 | 0.3 % | 0 | no: depth or point-size output |
-| `path_blit`, `path_cubic`, `path_rect` | 18.5 % | 0 | no: arithmetic on temporaries |
+| `path_blit`, `path_cubic`, `path_rect` | 18.5 % | 0 | then no; since `vgen` path_blit at level 4 (last section) |
 | `downsample_blur_vert_lph`, `std_vert1_lph` | 7.3 % | 57 | yes, the same forms |
 | `displayPresentVertex` | 1.4 % | 82 | no library in the recording; attribute-less |
 | `variable_blur_vert_lph` | 1.4 % | 13 | yes, the form with two coordinates |
-| `sdf_filter_vert_lph`, `std_vert0_lph` | 2.1 % | 16 | no |
+| `sdf_filter_vert_lph`, `std_vert0_lph` | 2.1 % | 16 | then no; since `vgen` sdf_filter at level 4 (last section) |
 
 ### The forms (`vertex.rs` `captured_start`, test `ios_shapes_are_whole_captures`)
 Position = matrix * R0-R3, stored first, then 0 to 2 scaled coordinates, then at most one half4. Six forms, each equal **word for word** to the vendor's compile of an
@@ -623,3 +623,33 @@ Scheduling, over the distinct programs of cap3 to cap22, c23vs, valu4 and learn1
 | start's high word | twice the number of temporaries (bank T) | 286 of 286; supersedes "no rule" for `doutu_hi` |
 | stream w23, bits 22 up | registers of bank V, in twos, at least all that are used | no exception; 9 programs have one more than they use |
 This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled coordinate, and bit 20 of the second half output.
+
+## 2026-12-23, later: programs made group by group (`compiler/src/vgen.rs`), `SMELT_UI_VERT=4`
+- **learn9** (124 vertex programs). `vdec.py` frozen (e99e8696) before anything was opened: 22 equal, 4 misread, 98 open by name. After the changes read from the even half (values handed on as in
+  fragments, a test against zero, a second maximum, the reader's second binding): 111 equal, 0 misread, 13 open (reciprocal, roots, bits as integers, the vertex number). On the held half the
+  frozen one had 14 equal and 0 misread, the changed one 53, later 54. A script of mine then printed at least three programs of the held half: it counts as seen from there on.
+- **The encoder** (`Group::words`) gives 2,203 groups of captured programs again, bit for bit, read by a separate reader in the test.
+- **Multiply and add apart** (`apart`): the six matrix forms equal `v9_pp_*` word for word (492 words), start included. iOS's live programs have the same separate operations (16 multiplies and 12
+  additions for the matrix, 2 and 2 for a coordinate, no fused one), so `uivert` uses these now. The fused ones stay for a shader that states fused operations.
+- **Everything else** (`select`): results go to fetched registers nobody reads any more, then to temporaries; waits and marks by the rules of the table above; `check` holds the finished program to them
+  once more. Against the shader's own IR in software: path blit and path rect on 200 inputs each, 2,167 random programs, the same bits. Not the vendor's words, and not run on the GPU yet.
+- **Start's high word**: temporaries in twos (0, 1, 2, 3 temporaries give 0, 2, 2, 4; 411 programs), not one by one as the table above says. 60 more programs have integer groups the decoder does not
+  read; the temporaries that do show there never exceed the word. iOS's live programs agree higher up: 16, 17, 21, 25 give 16, 18, 22, 26.
+- **Instance rate** (`v9_in_*`): the second fetch word has bit 15, the data have both strides, {address, size} and control of each; the draw record has the instances in word 1 and the first instance in word
+  3. The data are the same for 1 to 4 instances and for a first instance. `uivert` fetches a mask per vertex from a page of ours and the record per instance; more than 256 vertices are refused.
+  Code, data and the block's size word equal 8 captures (test `the_fetch_by_instances_is_the_vendors`). They show 4 and 6 words of 24-byte records, which is path blit without and with its colour. path rect
+  loads 5 words of 20 bytes: refused as `vert-instances`; a capture with that record is wanted. It has been compiled and run in software only, never made into a job.
+- **Halves**: arithmetic in half in a vertex function is refused (`half-rounding`), a half from a float vertex format too. iOS's functions here only move halves.
+- Dumped passes (2026-12-23 05:50): 804 of 812 draws at level 4, all but `std_vert0` (6, not lowered) and two that keep the colour's alpha alone. These are draws. Of the recording's binds path blit has 9.4 %, path cubic 4.6 % and path rect 4.6 %; only the first is ours.
+
+## 2026-12-23: what path rect and path cubic still need, and the capture package capvin (prepared, NOT run)
+- **path rect** (4.6 % of the binds): one fetch, 5 words of a 20-byte record by instances. The program compiles and runs right in software; only the record is not captured.
+- **path cubic** (4.6 %) uses the instance number for two things only: `(id & 0xffff) >> 3` picks a 40-byte record, `id & 7` gives t0 = n / 8 and t1 = (n + 1) / 8. Three ways:
+  1. records every 8 instances (a vertex binding's step) and {t0, t1} per instance from a page of ours: no instance number in the program. Needs the step's form in the fetch code.
+  2. the record copied by the CPU for each instance with {t0, t1} behind it, 48 bytes: needs no step, only a wider record; costs a copy a draw.
+  3. the instance number itself. The vendor's vertex PDS code writes it to a register (`v9_cu_idx`: code word f0002b01, data word 80000042) and integer groups take it apart. One capture with one
+     layout: not decoded.
+  Beside that, for all three: a reciprocal (one group of one word, `....1a`, a handful of captures) and a sign taken by bits, `(x & 0x80000000) | 1.0`.
+- **capvin** (`pvr/sh/gencapvin.py`, 163 own shaders, compile only): records of 4 to 64 bytes with 1 to 12 words, whole, from the middle and in other cuts; steps 2 to 256; two bindings; the instance
+  number alone and beside fetches; reciprocals and bit operations by source; whole shapes of our own by each of the three ways. 32 fetches are predicted and frozen, the bar is in its pred.txt.
+  The reader was tried on learn9's captures: 5 of 5 right, a planted wrong prediction found.

@@ -14,6 +14,7 @@ pub mod sample;
 pub mod tileread_f32;
 pub mod varying;
 pub mod vertex;
+pub mod vgen;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {

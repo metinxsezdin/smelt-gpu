@@ -729,11 +729,11 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
         // Programs and their data.
         let item = |b: usize| items[b].as_ref().map(|x| x[0]).ok_or_else(|| mem(format!("no state item {b}")));
         let vcode = code(r, PDS + ((v[2] & 0xff_ffff) as u64) * 16).map_err(mem)?;
-        let n = (v[3] >> 1 & 0x3f) as usize * 4 - vfetch::PRELOAD;
+        let n = ((v[3] >> 1 & 0x3f) as usize * 4).checked_sub(vfetch::PRELOAD).ok_or("memory: vertex PDS data without a size")?;
         let mut vdata = r(PDS + v[4] as u64, n).ok_or("memory: vertex PDS data")?;
         // The block ends with the USC start its last DOUT names; that DOUT's own control word is 0.
         let e = *vcode.last().unwrap();
-        let used = 2 * (e >> 3 & 0x7f) as usize + 2 - vfetch::PRELOAD;
+        let used = (2 * (e >> 3 & 0x7f) as usize + 2).checked_sub(vfetch::PRELOAD).filter(|u| *u >= 2).ok_or("memory: a vertex start among the preloaded words")?;
         let ctrl = ((e >> 10 & 0xff) as usize / 2).checked_sub(vfetch::PRELOAD);
         if used > n || vdata[used - 2] >> 28 != 0 || ctrl.is_none_or(|c| vdata.get(c) != Some(&0)) {
             return Err(mem(format!("vertex PDS data {vdata:08x?}, code {vcode:08x?}")));
