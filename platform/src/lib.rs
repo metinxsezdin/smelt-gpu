@@ -70,6 +70,8 @@ pub mod chain_log;
 pub mod cpu;
 #[cfg(feature = "hybrid")]
 pub mod screen;
+#[cfg(feature = "hybrid")]
+pub mod ring;
 pub mod sync;
 pub mod target_owner;
 pub mod translate;
