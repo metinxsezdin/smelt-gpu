@@ -1103,7 +1103,7 @@ impl Slot {
 
     /// Finds pages the GPU wrote: in all of the slot's memory, or in the next page alone.
     fn look(&mut self, all: bool) {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "hybrid"))]
         if all { tests::READ_BACK.with(|n| if let State::Free = self.state { n.set((n.get().0 + 1, n.get().1)) } else { n.set((n.get().0, n.get().1 + 1)) }) }
         let mut found = Vec::new();
         let mut page = [0u32; (PAGE / 4) as usize];
