@@ -396,8 +396,8 @@ def main():
     w('compiles (both functions): %d binds = %.1f %%' % (compiled, 100.0 * compiled / total))
     w('drawable today (compiles, and target formats, blending and vertex output count measured): %d binds = %.1f %%, %d of %d pipeline states\n' % (acc, 100.0 * acc / total, sum(1 for n, r in per if not r), len(per)))
     for k, n in by_state.most_common(): w('- %s: %d binds = %.1f %%' % (k, n, 100.0 * n / total))
-    w('\nWhat this share describes: the display state of the recording. %d of these binds (%.1f %% of all) are fixed_frag_lph_cph with function constant 42 on: a half factor for the whole '
-      'display, never on in a live pass so far, so no run has drawn those programs. %d binds (%.1f %%) are pipelines as iOS makes them live.' % (factor, 100.0 * factor / total, acc - factor, 100.0 * (acc - factor) / total))
+    w('\nThis share describes the display state of the recording: of these binds %d (%.1f %% of all) are fixed_frag_lph_cph with function constant 42 on (a half factor for the whole display), '
+      '%d (%.1f %%) are not. Live passes have had it off and on (both4, 2026-12-23).' % (factor, 100.0 * factor / total, acc - factor, 100.0 * (acc - factor) / total))
     w('')
     w('| refusal category | binds (first refusal) | % | binds (any refusal) | % |'); w('|---|---|---|---|---|')
     for k, n in allr.most_common():

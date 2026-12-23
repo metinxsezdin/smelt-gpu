@@ -107,22 +107,33 @@ So capsamp1 matters most for: min/mag linear vs nearest, address 0 (Vulkan clamp
 ## Learn loop, round 11 (2026-12-23): what 31.1 % means; the half factor; iterators corrected; learn9 and capfac2
 
 **The share is run1's display state.** Function constant 42 of `fixed_frag_lph_cph` multiplies by a half for the whole display (fragment buffer 1, byte 148). It is on in 132,625 of run1's 141,761
-draws with that function and off in every live pass recorded so far; each of the eight large run1 pipelines compared has a live twin that differs in this constant alone. The value, read from run1's
+draws with that function; it was off in every live pass until both4 (2026-12-23, 05:32), where it is on. Each of the eight large run1 pipelines compared has a live twin that differs in this constant alone. The value, read from run1's
 recorded buffers, is 0.9214 in 84,581 draws (about a quarter of the values read are implausible: pages rewritten before the draw). What switches it on is not known.
 
-| | binds | share |
+| before half-rounding went out | binds | share |
 |---|---|---|
 | counted as drawable | 42,127 | 31.1 % |
-| of these with the factor on: no run has drawn them | 39,930 | 29.5 % |
-| of these as iOS makes them live (constant 42 off) | 2,197 | 1.6 % |
+| of these with the factor on | 39,930 | 29.5 % |
+| of these with constant 42 off | 2,197 | 1.6 % |
 
 own1 to own6 were EQUAL with programs of ours for shaders with the factor off, own6 in 379 of 1,027 draws. That is the figure for iOS as it runs today; it is not a share of run1.
 (Round 10's "h = 1.067" was wrong: the test had switched constant 42 on there.)
 
-**Do we round as the vendor does? Open; capfac2 measures it.** metal2vulkan's module rounds the texel to half, then every product (`OpQuantizeToF16`); our programs compute in f32 and round once.
-If the vendor's compiler keeps these roundings, h * s differs by one step at texels 108, 146 and 172 for h = 0.9214, and colour x sample differs **also without the factor**, for vertex colours other
-than plain ones. `pvr/capfac.c`, `pvr/tools/genfac.py`: iOS's modules and our GLSL twins over all 256 texel values, both models frozen. On the Mac's KosmicKrisp iOS's modules give the module's model in
-every pixel. If one texel differs on the phone, those shapes leave the accepted ones by name.
+**half-rounding: our programs for the factor and for colour x sample were wrong by one step; they are out (2026-12-23).** iOS's shaders compute in half: every operation rounds. Ours computed in f32
+and rounded once, at the output, and the lowering left no trace of it. Now every rounding of a fragment function is an operation (`Soft::RoundHalf`), `passes::rounding` drops the one in front of the
+output, and any other refuses the shader by the name **half-rounding**. `SMELT_UI_OWN=5` alone still takes such programs, for measuring, and says so.
+
+Honest share: **2,173 of 135,490 binds = 1.6 %** (before 31.1 %): samples as they are, clamped or in another order, and moved colours. Out went 39,930 binds with the factor and 24 of colour x sample.
+What is left computes nothing in half; the moved colour is used only where it is the vendor's program word for word (`uiown`, own-differs).
+
+Evidence: capfac2 (236 of 236 PASS, `genfac.py --score`), predictions frozen before the run. iOS's modules through the vendor's driver give the picture of "every step rounded" in 0 of 4,096
+pixels otherwise, in every job with a prediction; our GLSL twin gives ours. At the factor 0.9214 texels 108, 146 and 172 of h * s.aaa differ; colour x sample without a factor in 77 and 120 pixels.
+Live: both4 (own-vert's run), 112 passes EQUAL, 3 DIFFERENT, each 692 pixels by one step, in a pass whose draw of ours is colour x alpha x factor. The factor was on there (constant 42).
+
+**A control of capfac2 failed, so its modules are not the running iOS's.** The vendor's programs for the controls (constant 42 off) should have been the ones the live passes hold. They are not: the live moved
+colour is five groups, word for word ours; capfac2's is a long one that rounds explicitly. The modules were made with metal2vulkan's runtime-floor profile, which has no 16-bit arithmetic; [guess, not
+measured] the running iOS translates for a device that has it. So capfac2 proves that the roundings matter and how large the error is. Which roundings the vendor keeps in a LIVE program must come from live programs and pictures.
+capfac2's rows 16-31 (colour gradients) are the same matter: iOS's module there against a twin that is our program; nothing in them speaks against the live moved colour.
 
 **Iterators of colour x sample were mislabelled** (found by the vertex agent): the row is `u v r g | b a`, coordinate in slots 4-5, colour in 6-9. Our own list was wrong for a vertex program of ours; passes
 that copy the vendor's block were right.

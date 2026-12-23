@@ -379,6 +379,10 @@ pub const SAMPLE_REFUSAL: &str = "texture sample (Op::Sample): the sample destin
 
 /// The per-pixel program for a colour target 0 in state `c` (format, blending, write mask). Use this one for a pipeline.
 pub fn select_pixel_for(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Error> {
+    // before anything else, so that its name is said: what our arithmetic would get wrong
+    if f.insts.iter().any(|i| matches!(i.op, Op::Soft(crate::ir::Soft::RoundHalf, _))) {
+        return Err(Error::Unsupported(crate::ir::Soft::RoundHalf.refusal().into()));
+    }
     if let Some(r) = crate::isel::premul_flag_program(f, c) {
         let p = r?;
         let words = crate::isel::at_tile_word(p.words, c.tile_word)?;
@@ -396,6 +400,11 @@ pub fn select_pixel_for(f: &Func, c: &crate::isel::ColourState) -> Result<PixelP
     }
     p.words = crate::isel::at_tile_word(p.words, c.tile_word)?;
     Ok(p)
+}
+
+/// The program of a function whose roundings to half are left out ([`crate::passes::unrounded`]): **off by up to one step**, for measuring alone.
+pub fn select_pixel_near(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Error> {
+    select_pixel_for(&crate::passes::unrounded(f)?, c)
 }
 
 /// [`select_pixel_for`] with the colour at tile word 0, whatever `c` says of it.

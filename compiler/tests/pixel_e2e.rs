@@ -206,12 +206,14 @@ fn pixel_programs_vs_captures() {
     assert_eq!((progs_ok, ok), (progs, n));
 }
 
-/// The #4 look-alike with a float uniform: half is lowered to f32, so we emit the f32 form (= k24 word for word); the
-/// vendor compiled the mediump version to the f16 form (k25: start bit 7, two packed groups, DOUTU 2), which we do not.
+/// The #4 look-alike with a float uniform: the shader rounds the colour to half before the product, the f32 form (= k24 word for word) does not, so it is
+/// refused by name; for measuring it is there (`select_pixel_near`). The vendor compiled the mediump version to the f16 form (k25: start bit 7, two packed
+/// groups, DOUTU 2), which we do not have.
 #[test]
 fn half_lowered_to_f32() {
     let f = compile("p_half_np").unwrap();
-    let h = varying::select_pixel(&f).unwrap();
+    assert!(varying::select_pixel(&f).unwrap_err().to_string().contains("half-rounding"));
+    let h = varying::select_pixel_near(&f, &OPAQUE).unwrap();
     let g = varying::select_pixel(&compile("p_mul_np_x").unwrap()).unwrap();
     assert_eq!(h, g, "half4 * float uniform = the f32 program");
     assert_eq!(h.words[0] & 0x80, 0, "no f16 start bit");
@@ -267,8 +269,10 @@ fn half_uniform_and_moved_alpha_use_the_block() {
     let np = varying::select_pixel(&rgb_times_half(false, [0, 1, 2, 3], 148)).unwrap();
     assert_eq!(np.words[0], p.words[0] & !(1 << 16 | 1 << 20));
     assert_eq!(np.words[1..], p.words[1..]);
-    // one half on every channel (p_half_u)
-    let b = varying::select_pixel(&compile("p_half_u").unwrap()).unwrap().block;
+    // one half on every channel (p_half_u): halves multiplied, so the f32 program is not equal
+    let hu = compile("p_half_u").unwrap();
+    assert!(varying::select_pixel(&hu).unwrap_err().to_string().contains("half-rounding"));
+    let b = varying::select_pixel_near(&hu, &OPAQUE).unwrap().block;
     assert_eq!(b, [BlockWord::HalfToF32 { binding: 0, byte: 0 }; 4]);
     // a move is exact as x * 1.0
     for x in [0f32, -0.0, 1.0, 0.1, 1.5e-39, f32::MAX, f32::INFINITY] {
@@ -1151,7 +1155,8 @@ fn saturate_and_clamp_interpreted() {
             _ => None,
         })
         .unwrap();
-    for (x, y) in [(-0.5f32, -3.0f32), (0.25, 0.0), (0.75, 1.0), (3.0, 0.2)] {
+    // halves, so that rounding them changes nothing
+    for (x, y) in [(-0.5f32, -3.0f32), (0.25, 0.0), (0.75, 1.0), (3.0, 0.1875)] {
         let mut env = Env::default();
         env.set(key.clone(), &[x, y, 0.0, 0.0].map(f32::to_bits));
         let r = run(&g, &env, None).unwrap();
