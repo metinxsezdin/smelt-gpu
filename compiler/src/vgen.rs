@@ -319,6 +319,11 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
                 fixed.insert(v, shared(if matches!(i.op, Op::LoadBuf { .. }) { BlockWord::F32 { binding: *binding, byte } } else { BlockWord::HalfToF32 { binding: *binding, byte } })?);
             }
             Op::Fma(a, b, c) => steps.push(plain(Kind::Fma, Some(*a), Some(*b), Some(*c), Some(v))),
+            Op::Bin(BinOp::FDiv, a, b) => {
+                let next = count + inverse.len() as Val;
+                let r = *inverse.entry(*b).or_insert_with(|| { steps.push(plain(Kind::Rcp, Some(*b), None, None, Some(next))); next });
+                late.push(plain(Kind::Mul, Some(*a), Some(r), None, Some(v)));
+            }
             Op::Bin(o, a, b) => steps.push(match o {
                 BinOp::FMul => plain(Kind::Mul, Some(*a), Some(*b), None, Some(v)),
                 BinOp::FAdd => plain(Kind::Add, Some(*a), None, Some(*b), Some(v)),
@@ -330,12 +335,6 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
                     (Some(x), None) => Step { abs_c: true, ..plain(Kind::Max, Some(*b), None, Some(*x), Some(v)) },
                     _ => return Err(no("a maximum of two absolute values")),
                 },
-                BinOp::FDiv => {
-                    let next = count + inverse.len() as Val;
-                    let r = *inverse.entry(*b).or_insert_with(|| { steps.push(plain(Kind::Rcp, Some(*b), None, None, Some(next))); next });
-                    late.push(plain(Kind::Mul, Some(*a), Some(r), None, Some(v)));
-                    continue;
-                }
                 _ => return Err(no(format!("{o:?}"))),
             }),
             Op::Cmp(..) => {}
