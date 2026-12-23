@@ -724,7 +724,15 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
         .or_else(|| ranges.iter().find(|r| r.start == shared_at))
         .or_else(|| ranges.iter().find(|r| r.why == "VDM w0-6 shared PDS data"))
         .ok_or_else(|| format!("vendor: shared PDS data not reached (shared_at={shared_at:#x}, vdm4={:#x})", vdm[4]))?;
-    let pds_page = rd(v, PDS_PAGE, 0x200 / 4)?;
+    // The first page of PDS data and the word at 0xda0001f080 are those of the process's first jobs. The driver gives them back at some point, and from
+    // then on no grab has them (all3, all7; ui4 to ui8 lost their grabs so). A draw whose own data lies elsewhere needs neither: `find_programs` takes
+    // them only where they are there. What such a draw does not have is missing in the compile, not zero.
+    let programs = !LONG.with(|l| l.get());
+    let old = |a: u64, n: usize| match rd(v, a, n) {
+        Err(_) if programs && !ranges.iter().any(|r| r.start < a + 4 * n as u64 && a < r.end) => Ok(Vec::new()),
+        r => r,
+    };
+    let pds_page = old(PDS_PAGE, 0x200 / 4)?;
     let mut pds_data = Vec::new();
     if shared_at.checked_sub(PDS_PAGE).ok_or_else(|| format!("vendor: shared PDS data {shared_at:#x} below the PDS data page"))? >= 0x200 {
         for r in ranges.iter().filter(|r| (PDS_PAGE..PDS_PAGE + 0x20000).contains(&r.start)) {
@@ -759,7 +767,7 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
     } else {
         [state_block + 0xb0, state_block + 0xc0]
     };
-    let out_word = rd(v, VCOMP_OUT_WORD, 1)?[0];
+    let out_word = old(VCOMP_OUT_WORD, 1)?.first().copied().unwrap_or(0);
     let tex_state_va = ranges.iter().find(|r| r.why.contains("image-state")).map_or(VCOMP_TEX_STATE, |r| r.start);
     let tex = rd(v, tex_state_va + 8, 2).map(|t| (t[0] as u64 | ((t[1] & 0xff) as u64) << 32) & MASK40).unwrap_or(0);
     let ta_t = if rec[0] != 0 {

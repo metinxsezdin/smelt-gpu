@@ -395,7 +395,7 @@ mod tests {
     use crate::vcown;
     use smelt_cmd::multi::{Draw, Index, Pass, Pipeline, Place, Topology, Viewport};
     use smelt_cmd::draws::Rect;
-    use smelt_cmd::snap::Snapshot;
+    use smelt_cmd::snap::{Buf, Snapshot};
     use smelt_cmd::vfetch::Buffer;
     use std::path::PathBuf;
 
@@ -476,6 +476,46 @@ mod tests {
         let (ua, ub) = (read(&both.blocks, &pa.pipeline), read(&both.blocks, &pb.pipeline));
         assert_eq!((ua[0] == ub[0], ua[1][0] ^ ub[1][0]), (true, 1 << 20), "the second runs its own pixel program");
         println!("{} compiles of four boots, {} blocks", found.len(), both.blocks.len());
+    }
+
+    /// The driver gives back the memory of the process's first jobs at some point (all3, all7). A compile whose own data lies elsewhere is the same without
+    /// those pages; one that has its data there is refused, as is the single draw's `find`, which takes the pages along.
+    #[test]
+    fn a_compile_does_not_need_the_first_jobs_pages() {
+        let g = grabs();
+        if g.is_empty() {
+            return println!("SKIP: no recorded grabs under $PVRSP");
+        }
+        let (mut same, mut there) = (0, 0);
+        for d in &g {
+            let n = d.file_name().unwrap().to_string_lossy().into_owned();
+            let s = Snapshot::load_tri(d).unwrap();
+            let Ok(f) = vcown::find_programs(&s) else { continue };
+            for gone in [vec![0xda_0001_f000u64], vec![PDS_PAGE], vec![0xda_0001_f000, PDS_PAGE]] {
+                let mut t = s.clone();
+                t.bufs = s.bufs.iter().flat_map(|b| {
+                    let page = |i: usize| b.va + 0x1000 * i as u64;
+                    if !gone.iter().any(|a| b.va <= *a && *a < b.va + 4 * b.words.len() as u64) { return vec![b.clone()] }
+                    b.words.chunks(0x400).enumerate().filter(|(i, _)| !gone.contains(&page(*i))).map(|(i, w)| Buf { va: page(i), flags: b.flags, words: w.to_vec() }).collect()
+                }).collect();
+                assert!(gone.iter().all(|a| t.find(*a, 1).is_none()), "{n}");
+                // Where the draw itself has something in the pages, nothing may stand in for it.
+                let own = f.draw.iter().chain(&f.pds_data).any(|(r, _)| gone.iter().any(|a| r.start < a + 0x1000 && *a < r.end)) || gone.contains(&PDS_PAGE) && f.shared.0 < 0x1000;
+                match vcown::find_programs(&t) {
+                    Ok(h) if !own => {
+                        assert_eq!(h.pds_page.is_empty(), gone.contains(&PDS_PAGE), "{n}");
+                        let add = |f: &VendorFound| { let mut p = Programs::new(ARENA); p.add(f).map(|c| (c, p.blocks)) };
+                        assert!(add(&f) == add(&h), "{n}: another compile without {gone:x?}");
+                        same += 1;
+                    }
+                    Err(e) if own => { assert!(e.contains("not mapped"), "{n}: {e}"); there += 1 }
+                    r => panic!("{n} without {gone:x?}: own {own}, {:?}", r.map(drop)),
+                }
+                assert!(vcown::find(&t).is_err(), "{n}: the single draw takes the pages along");
+            }
+        }
+        println!("{same} compiles without the first jobs' pages, {there} that have their data there");
+        assert!(same > 0);
     }
 
     /// The driver's places of a compile's programs may lie where ours go: every block must still arrive whole (step3h, 2026-12-23: 66 pictures wrong).

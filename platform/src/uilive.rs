@@ -436,17 +436,19 @@ enum Compile {
     Done(usize),
     Refused(No),
     /// Every try of these many rounds gave a snapshot without the draw, the last then: asked for again after [`GRAB_AGAIN`].
-    Later(No, u32, Instant),
+    /// Why, how many rounds it had, and how many passes were seen then.
+    Later(No, u32, u64),
 }
 
 /// The class of a compile whose tries all failed for a reason that passes (`vendorgrab::may_pass`).
 const BUSY: &str = "ui-grab";
-/// How long such a pipeline rests, and how many rounds it gets. One: in ui4, ui7 and ui8 grabs stopped working for good at some point (23 of 23, then
-/// 1 of 70), and each try cost iOS about 0.7 s, so ui8's six rounds took it from 45 to 14 frames a second.
-const GRAB_AGAIN: Duration = Duration::from_secs(3);
-const GRAB_ROUNDS: u32 = 1;
-/// This many pipelines lost in a row: no more grabs in this process.
+/// For how many passes such a pipeline rests, and how many rounds of grabs it gets. Each try costs iOS about 0.7 s where all of a round are lost: six
+/// rounds one after the other took ui8 from 45 to 14 frames a second. So a round after the first is one try.
+const GRAB_AGAIN: u64 = 300;
+const GRAB_ROUNDS: u32 = 4;
+/// This many pipelines lost in a row: then one try of one pipeline in [`GRAB_AGAIN`] passes, for all of them together, until one works; this many at most.
 const GRAB_LOST: u32 = 3;
+const GRAB_PROBES: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turn {
@@ -620,7 +622,7 @@ impl Ui {
                 Some(Compile::Done(_)) => {}
                 Some(Compile::Asked(_)) => ready = false,
                 Some(Compile::Later(why, rounds, at)) => {
-                    if at.elapsed() < GRAB_AGAIN {
+                    if s.counts.seen < at + GRAB_AGAIN {
                         s.refuse(why);
                         return false;
                     }
@@ -829,6 +831,10 @@ struct Worker {
     look: fn(i32, u64) -> Option<Vec<u8>>,
     /// Pipelines in a row whose every grab was lost.
     lost: u32,
+    /// Since then: grabs asked for all the same, and the pass from which the next may be. `grabbed`: the compile asked for last had a grab.
+    probes: u32,
+    probe_at: u64,
+    grabbed: bool,
     bad_dumps: u32,
     good_dumps: u32,
 }
@@ -985,17 +991,21 @@ impl Worker {
                     let known = unknown.into_iter().map(|p| { let k = crate::uicache::has(&p); (p, k) }).collect();
                     let p = { let mut s = ui.state(); s.queue.known(known); s.queue.next().unwrap_or(p) };
                     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile(&p))).unwrap_or_else(|_| no("ui-compile", "panicked"));
-                    if let Err(No(class, why)) = &got {
+                    // A pipeline that only waits for its turn at the grab is in the summary alone.
+                    if let Err(No(class, why)) = &got && (self.grabbed || class != BUSY) {
                         // Each in full: the summary has the first of a class, cut short.
                         say!("not compiled {}+{} {:?}: {class}: {why}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()), p.colors);
                     }
+                    let grabbed = std::mem::take(&mut self.grabbed);
                     let mut s = ui.state();
                     s.ours = crate::uivert::ours(&self.pipes, &self.made);
+                    let seen = s.counts.seen;
                     if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, &p)) {
-                        let rounds = match x.1 { Compile::Asked(n) => n + 1, _ => 1 };
+                        // A round counts only if it had a grab.
+                        let rounds = match x.1 { Compile::Asked(n) => n, _ => 0 } + grabbed as u32;
                         x.1 = match got {
                             Ok(i) => Compile::Done(i),
-                            Err(e) if e.0 == BUSY && rounds < GRAB_ROUNDS => Compile::Later(e, rounds, Instant::now()),
+                            Err(e) if e.0 == BUSY && rounds < GRAB_ROUNDS => Compile::Later(e, rounds, seen),
                             Err(e) => Compile::Refused(e),
                         };
                     }
@@ -1023,11 +1033,24 @@ impl Worker {
 
     fn compile(&mut self, p: &Arc<RecPipeline>) -> Result<usize, No> {
         let name = format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
-        if self.lost >= GRAB_LOST && crate::uicache::has(p) != Some(true) {
-            return no(BUSY, format!("{name}: no more grabs in this process, the last {GRAB_LOST} were lost"));
+        let mut tries = crate::vendorgrab::MAX_RETRIES;
+        if crate::uicache::has(p) != Some(true) {
+            let (seen, rounds) = { let s = self.ui.state(); (s.counts.seen, s.compiles.iter().find(|(x, _)| Arc::ptr_eq(x, p)).map_or(0, |x| match x.1 { Compile::Asked(n) => n, _ => 0 })) };
+            if self.lost >= GRAB_LOST {
+                if self.probes >= GRAB_PROBES {
+                    return no(BUSY, format!("{name}: no more grabs in this process, {} in a row were lost", self.lost));
+                }
+                if seen < self.probe_at {
+                    return no(BUSY, format!("{name}: the last {} grabs were lost, one more at pass {}", self.lost, self.probe_at));
+                }
+                self.probes += 1;
+                self.probe_at = seen + GRAB_AGAIN;
+            }
+            if rounds > 0 || self.lost >= GRAB_LOST { tries = 1 }
+            self.grabbed = true;
         }
         let mut last = String::new();
-        for t in 0..crate::vendorgrab::MAX_RETRIES {
+        for t in 0..tries {
             if t > 0 {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -1040,7 +1063,7 @@ impl Worker {
                         made = self.pipes.add(&f, crate::bridge::push(push));
                     }
                     let mut made = made.map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
-                    if made.colour0.is_none() && t + 1 < crate::vendorgrab::MAX_RETRIES {
+                    if made.colour0.is_none() && t + 1 < tries {
                         last = "its pass's end-of-tile program is not in the dump".into();
                         continue;
                     }
@@ -1057,6 +1080,7 @@ impl Worker {
             }
         }
         self.lost += 1;
+        if self.lost == GRAB_LOST { self.probe_at = self.ui.state().counts.seen + GRAB_AGAIN }
         no(BUSY, format!("{name}: {last}"))
     }
 
@@ -1456,7 +1480,7 @@ pub fn install() {
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
     pipes.vert = crate::uivert::from_env();
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, lost: 0, bad_dumps: 0, good_dumps: 0 };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, lost: 0, probes: 0, probe_at: 0, grabbed: false, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -1569,16 +1593,20 @@ pub(crate) mod tests {
     }
 
     fn start_with(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings, pipes: Pipes, reload: Option<Reload>) -> (UiExec, Arc<Ui>) {
+        start_grabbing(kicker, base, settings, pipes, reload, Box::new(move |_| Ok(found.clone())))
+    }
+
+    fn start_grabbing(kicker: ReplayKicker, base: IosBase, settings: Settings, pipes: Pipes, reload: Option<Reload>, grab: Grab) -> (UiExec, Arc<Ui>) {
         let (to, from) = std::sync::mpsc::channel();
         let ui = Arc::new(Ui::new(settings, sampled, to));
-        let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], used: vec![], grab: Box::new(move |_| Ok(found.clone())),
+        let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], used: vec![], grab,
             words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()),
             look: |fd, n| (fd == 30 || fd == 40).then(|| {
                 let mut b = vec![if fd == 30 { 0x5a } else { 7 }; n as usize];
                 // Not of one colour, which would say nothing: so not ours, either.
                 if fd == 30 { b[0] = 0x5b }
                 b
-            }), lost: 0, bad_dumps: 0, good_dumps: 0 };
+            }), lost: 0, probes: 0, probe_at: 0, grabbed: false, bad_dumps: 0, good_dumps: 0 };
         std::thread::spawn(move || w.run(from));
         (UiExec(ui.clone()), ui)
     }
@@ -1837,11 +1865,59 @@ pub(crate) mod tests {
         let mut s = ui.state();
         let plan = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
         let busy = No(BUSY.into(), "lost".into());
-        s.compiles.push((Arc::clone(&p), Compile::Later(busy.clone(), 2, Instant::now())));
+        s.counts.seen = 1000;
+        s.compiles.push((Arc::clone(&p), Compile::Later(busy.clone(), 2, 1000 - GRAB_AGAIN + 1)));
         assert!(!ui.turn(&mut s, 1, &plan, false) && s.counts.refused.contains_key(BUSY) && from.try_recv().is_err());
-        s.compiles[0].1 = Compile::Later(busy, 2, Instant::now().checked_sub(GRAB_AGAIN).unwrap());
+        s.compiles[0].1 = Compile::Later(busy, 2, 1000 - GRAB_AGAIN);
         assert!(!ui.turn(&mut s, 2, &plan, false));
         assert!(matches!(from.try_recv(), Ok(Message::Compile(_))) && s.compiles[0].1 == Compile::Asked(2));
+    }
+
+    /// After three pipelines lost in a row the others wait together for one try in 300 passes; the first that works ends that. No pipeline is asked for
+    /// more than four rounds.
+    #[test]
+    fn lost_grabs_do_not_end_them_for_good() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let (calls, good) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
+        let (c, g) = (Arc::clone(&calls), Arc::clone(&good));
+        let grab: Grab = Box::new(move |_| { c.fetch_add(1, SeqCst); if g.load(SeqCst) { Ok(found.clone()) } else { Err("1 words at 0x8000123000 not mapped".into()) } });
+        let settings = Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, half: false };
+        let (_exec, ui) = start_grabbing(kicker, base, settings, Pipes::default(), None, grab);
+        // Pipelines apart by a write mask alone.
+        let recs: Vec<PassRecord> = (0..5).map(|k| record(&Arc::new(RecPipeline { write_masks: vec![(0, k)], ..(*p).clone() }), 64, 48, vec![])).collect();
+        let state = |k: usize| ui.state().compiles.iter().find(|(x, _)| x.write_masks == [(0, k as u64)]).map(|x| x.1.clone());
+        let mut seq = 0;
+        let mut ask = |k: usize| {
+            seq += 1;
+            ui.after(seq, &recs[k]);
+            let until = Instant::now() + Duration::from_secs(60);
+            while matches!(state(k), Some(Compile::Asked(_))) { assert!(Instant::now() < until); std::thread::sleep(Duration::from_millis(2)); }
+            state(k).unwrap()
+        };
+        let tries = crate::vendorgrab::MAX_RETRIES;
+        for k in 0..3 { assert!(matches!(ask(k), Compile::Later(No(c, _), 1, _) if c == BUSY), "{k}"); }
+        assert_eq!(calls.load(SeqCst), 3 * tries);
+        // The next has no grab, and that is no round of its own.
+        assert!(matches!(ask(3), Compile::Later(No(_, w), 0, _) if w.contains("the last 3 grabs were lost, one more at pass")));
+        ui.state().counts.seen += GRAB_AGAIN;
+        // One try, lost; the one after it waits again, though its own time has come.
+        assert!(matches!(ask(3), Compile::Later(_, 1, _)));
+        assert!(matches!(ask(0), Compile::Later(_, 1, _)));
+        assert_eq!(calls.load(SeqCst), 3 * tries + 1);
+        // Never more than four rounds for one.
+        for round in 2..=GRAB_ROUNDS {
+            ui.state().counts.seen += GRAB_AGAIN;
+            let got = ask(0);
+            assert!(if round < GRAB_ROUNDS { matches!(got, Compile::Later(_, r, _) if r == round) } else { matches!(got, Compile::Refused(_)) }, "{round}: {got:?}");
+        }
+        assert_eq!(calls.load(SeqCst), 3 * tries + GRAB_ROUNDS);
+        // One that works, and the rest need not wait for each other any more.
+        good.store(true, SeqCst);
+        ui.state().counts.seen += GRAB_AGAIN;
+        assert!([3, 1, 2, 4].into_iter().all(|k| matches!(ask(k), Compile::Done(_))));
+        assert_eq!(calls.load(SeqCst), 3 * tries + GRAB_ROUNDS + 4);
     }
 
     /// Passes over the limit are refused before they cost a turn, and a run for large passes draws only those once a clear came out equal.
