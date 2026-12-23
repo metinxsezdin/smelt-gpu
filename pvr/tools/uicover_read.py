@@ -14,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import attach, uicap_read as u
 
 STREAM = 0xeb00002000
+SETS = 0xf040010000                     # descriptor sets' arrays lie from here on; below are the driver's own copies of its image views
 CELLS = {'m': 'M levels: blocks under 8 texels, sides over 512, RGBA16F', 'p': 'P second plane (set 2)', 't': 'T textures in rows: A2R10G10B10, RGBA16', 'l': 'L lines without indices', 'd': 'D depth and stencil',
          'b': 'B 10-bit colour 0 in rows', 'f': 'F RGBA16F + RG32F + BGRA8 (five tile words)', 'a': 'A ASTC 4x4', 's': 'S several samples, resolved', 'x': 'X many triangles'}
 ASTC = 0x62; A2R10 = 0x0e               # texture format codes: ASTC [cap6, 2 sizes]; A2R10G10B10 as the 10-bit target's state has it [capfmt], a guess for a texture
@@ -120,25 +121,27 @@ def score(j, p):
             lw, lh = max(cw >> l, 1), max(ch >> l, 1); pw, ph = max(u.pow2(cw) >> l, 1), max(u.pow2(ch) >> l, 1); ok = 0
             for y in range(lh):
                 for x in range(lw):
-                    at = offs[l] + unit * u.twiddle(x, y, pw, ph); v = raw[at:at + unit]; name = (x & 255, y & 255, (x >> 8 & 3) | (y >> 8 & 3) << 2 | l << 4)
+                    at = offs[l] + unit * u.twiddle(x, y, u.pow2(lw), u.pow2(lh));   # its own size, not the block's: capui2's 20x40
+                    v = raw[at:at + unit]; name = (x & 255, y & 255, (x >> 8 & 3) | (y >> 8 & 3) << 2 | l << 4)
                     if k == 'a': ok += v == struct.pack('<8H', 0xfdfc, 0xffff, 0xffff, 0xffff, *(257 * c for c in name), 65535)
                     elif unit == 4: ok += v == bytes((name[2], name[1], name[0], 255))
                     else: ok += v == struct.pack('<4e', x, y, l, 1)
             right += ok; total += lw * lh; say.append('level %d (%dx%d in %dx%d) from %#x: %d of %d where predicted' % (l, lw, lh, pw, ph, offs[l], ok, lw * lh))
             if ok != lw * lh: bad.append('level %d: %d of %d where predicted' % (l, ok, lw * lh))
         say.append('%#x bytes of %#x in the dump, %d of %d right' % (got, offs[n], right, total))
-    if k == 'p':   # where plane 1's entry lies, and who names the set
-        code = lambda w: w[0] >> 15 & 0xfff; two = [a for a, w in found if code(w) == u.FMT['rg8'][0]]; base1 = [a - 0x20 * idx for a, w in found if code(w) != u.FMT['rg8'][0]]
+    if k == 'p':   # where plane 1's entry lies, and who names the set: a block of one word a binding (the array's address >> 4), loaded by a DMA of the fragment's data
+        rg = u.FMT['rg8'][0]; code = lambda w: w[0] >> 15 & 0xfff; two = [a - 0x20 * idx for a, w in found if a >= SETS and code(w) == rg]; base1 = [a - 0x20 * idx for a, w in found if a >= SETS and code(w) != rg]
         if len(base1) != 1 or len(two) != (j.n('sets', 3) == 3): raise u.Unread('%d entries of plane 0, %d of plane 1' % (len(base1), len(two)))
-        other = two or [None]
-        for a in other:
-            for base, label in ([(a - 0x20 * idx, 'set 2')] if a else []) + [(base1[0], 'set 1')]:
-                if base & 0xfff: bad.append('%s would start at %#x' % (label, base))
-                for s in (0, 3, 4):
-                    v = (base & 0xffffffff) >> s
-                    for va, x in j.B.items():
-                        if va >> 32 in (0x80, 0xda, 0xe0):
-                            w = struct.unpack('<%dI' % (len(x) // 4), x); say += ['%s (%#x) >> %d named at %#x' % (label, base, s, va + 4 * i) for i, y in enumerate(w) if y == v and v]
+        want = u.entry(tw, th, 0, *u.FMT['rg8'][:3], tw)
+        for a, w in found:
+            if a >= SETS and code(w) == rg: bad += against(w, want, "plane 1's entry")
+        words = lambda heaps: ((va, struct.unpack('<%dI' % (len(x) // 4), x)) for va, x in j.B.items() if va >> 32 in heaps)
+        for base, label in [(b, 'set 1') for b in base1] + [(b, 'set 2') for b in two]:
+            at = [va + 4 * i for va, w in words((0x80,)) for i, y in enumerate(w) if y == (base & 0xffffffff) >> 4]
+            use = [(va + 4 * i, y, w[i + 2:i + 4]) for va, w in words((0xda,)) for i, y in enumerate(w[:-1]) if w[i + 1] & 0xff == 0x80 and 0x8000000000 | y in at]
+            say.append("%s's array at %#x, named in %d blocks, loaded by %s" % (label, base, len(at), ['%#x: %08x, then %s' % (a, y, h(n)) for a, y, n in use]))
+            if base & 0xfff: bad.append('%s would start at %#x' % (label, base))
+            if bool(use) != (label == 'set 1' or bool(j.n('read2', 1))): bad.append('%s: %d DMAs name its block' % (label, len(use)))
     d3 = j.cmd.get('3D')
     if '3D' in p:
         if not d3: raise u.Unread('no 3D command')

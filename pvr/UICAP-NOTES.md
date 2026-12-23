@@ -135,3 +135,40 @@ Refuse until seen: compressed images (+0xc bit 13), other formats' levels, sides
 None of the four is freed by capui1 alone. **Order by passes: 542, the depth pass, ASTC.** 81 needs a log line first, not a capture.
 For 542 and 204 the hook also has to copy: 542 plane by plane, 204 in blocks (`copied_bytes_per_pixel` knows neither).
 Beside these capui2 keeps its older items: a partial render, and levels with a side over 512 or a last block under 8 (448x960 with 5, 32x88 with 4: 434 passes of the recording).
+
+## 13. capui2, 62 jobs (2026-12-23, in two parts: the Wi-Fi link broke at `l_126`, the rest ran over the cable)
+Package `$PVRSP/capui2` (`sh/gencapui2.py`, `capcover.c`), reader `tools/uicover_read.py`, its output `read.txt`. All 62 pictures PASS; the predictions were frozen first (pred.sha256 a64f0592...). One of them failed.
+
+**Levels (11): 10 as predicted, every texel and entry word.** 32x88, 28x128, 32x400 with 4 levels (last blocks 4x16, 4x16, 4x64), 100x12 with 3 (32x4), 448x960, 448x768, 384x576 with 5; RGBA16F 224x112/4, 64x48/3,
+256x256/5 (8 bytes a texel, the same places; code 0x1c, word 4 without 0x100). **The one against it: 20x40 with 4.** Its last level, 2x5, starts where the rule says (0x2a00), but its texels are in the order of a 2x8 block (its own
+size rounded up), not of the halved 4x8 one. The two are the same unless a level is no more than half its block on a side. iOS has such chains: 36x124, 36x128 and 68x128 with 4 levels, 25 passes of the
+recording, which `uimips` accepted before and would have placed wrong. Seen once: refused by name until capui3 (`sh/gencapui3.py`) shows more.
+
+**The second plane (format 542; 7): decoded.**
+- Set 2's array holds plane 1's entry at + 0x20 x the element plane 0 has in set 1's (elements 5, 300, 40000): RG8 in rows, as `texstate` builds it.
+- A set has a block of one word a binding, the binding's array >> 4 (set 2: one word, padded to 0x10 bytes), in four copies. The fragment's PDS data loads one word of set 2's block behind set 1's, only if the shader reads it:
+  {address, 0x80, 00092520 ...}; without it the DMA before carries the end bit (9000a003 for 1000a003).
+- Set 2's array moves with other sets made before it (0xf040c70000, 0xf040e70000, 0xf041070000): read it from the block. At 0xf000010000 lies the driver's own copy of every view's entry; no program reads it.
+
+**Depth and stencil (11, and the 4 of 542's target, 3 with D16): decoded.** The 3D words are section 10's at 8 more sizes; +0x34 is the clear depth (0, 0.25, 0.5, 1.0). The clear stencil value is the low byte of +0x38 (0, 1, 90, 255; 0x200 above it always). Each draw's state, right for 218 of 218 draws:
+| item | bits |
+|---|---|
+| 0 | 18: stencil test on |
+| 1 | 0-7 reference (0 without the test); 17-19 depth comparison (7 without the test); 21 depth is **not** written |
+| 2 front, 4 back | 0-7 write mask; 8-15 read mask; 16-18 pass; 19-21 depth fail; 22-24 stencil fail; 25-27 comparison. Without the test item 2 is 0e000000 and item 4 is absent |
+Comparisons and operations are Metal's (and Vulkan's) numbers: all 8 comparisons of each kind, all 8 operations in each place. A change of item 1 brings items 0 and 1, and 2 and 4 with the test on; a change of 2 or 4 alone brings 0, 2 and 4.
+
+**Lines (5):** without indices the draw is an indexed line list's (`00080080 06000000`) with a record of 0x10 bytes for 0x20 (`00800010 ... 01000020`); 76, 126 and 314 corners.
+
+**Textures (9):** A2R10G10B10 in rows (554): code 0x0e, swizzle as BGRA8, word 4 0x100. RGBA16Unorm in rows (110): code 0x1d, swizzle as RGBA8, word 4 0. ASTC 4x4: code 0x62, sizes in texels, word 7 0x10000, blocks of 16 bytes twiddled
+in ceil(w/4) x ceil(h/4) rounded up to powers of two. Three sizes each.
+
+**Colour 0 as 542 (RGBA16F + RG32F + BGRA8, 4) and as 554 / 550 (A2R10G10B10, 5):** at tile word 0, store codes 0x400 and 0x2480, tile masks 0x1f and 0x1f (0xf with RGBA16F alone behind). A clear of A2R10G10B10 is given as two halves a word.
+
+**2 and 4 samples (6):** the stream's first rectangle carries 3 and 0xf; with D16, 3D +0x60 = 00440000, bit 3 of +0xe0 and bit 19 of +0x220 (the latter also without depth). What the resolve needs beside is not read out.
+
+**1,000, 4,000, 16,000, 64,000 triangles (4):** the TA and 3D commands differ in two addresses only, which the vertex buffer moves; 130.3 is never called.
+
+**The spill buffer reaches the kick at +16.** UI-PASSES-PLAN looked for it at +40 (`hZSBuffer`), which is 0 in all 300 log captures. The object of 130.1 is the kick's `hMSAAScratchBuffer` (+16) in 42 of them, in capui1 and capui2 exactly
+the passes with a colour that is not stored, as all of iOS's have. It is made from memory that is backed on demand: 6.8 with flags 0x8303, 6.15 (the address only), 130.1 {flags, memory, reservation}. Its size is padded width x height x the pixel's
+tile bytes rounded up to a power of two (16 for iOS's three colours: 32 MiB at 780x1740). Ours is 0. Its image states are at 0xf040011c20: 16 bytes a pixel, the pass's exact size.

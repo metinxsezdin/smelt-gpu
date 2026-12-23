@@ -81,7 +81,13 @@ Read the result (from a checkout that has pvr/tools/uicover_read.py):
 '''
 
 
-def main():
+PRED = ('Every job: RESULT PASS; SKIP for t16_*, t10_* or b_* if there is no such image in rows, for s2_* if sRGB has no 2 samples.\n'
+        'The words below: pvr/tools/uicover_read.py --predict. A key with ? is a guess; "nothing" is a question. "entry": the image entry (word 2 and the low byte of word 3 are its address).\n'
+        'Levels: the rule of capui1 (7 images, blocks of 8 and more, sides up to 512) carried on. ASTC: cap6\'s format code (2 sizes); the order of the blocks was never seen.\n'
+        'Depth: capui1\'s words at 3 other sizes. What a clear stencil value, the comparisons, operations, masks and references are in the state items is a question.\n')
+
+
+def main(jobs=jobs, readme=README, pred=PRED):
     if len(sys.argv) != 2 or sys.argv[1].startswith('-'): print(__doc__); return 2
     jobs(); out = os.path.abspath(sys.argv[1]); name = os.path.basename(out); so = 'capfmt81/push'
     if os.path.exists(out): print('refused: %s exists' % out); return 1
@@ -95,15 +101,12 @@ def main():
             open(os.path.join(d, fn), 'w').write(src)
             subprocess.run([GLSLC, '--target-env=vulkan1.3', '-fshader-stage=' + st, os.path.join(d, fn), '-o', os.path.join(d, fn + '.spv')], check=True)
     with open(out + '/jobs.txt', 'w') as j, open(out + '/pred.txt', 'w') as p:
-        j.write('# %s: what Smelt still refuses of iOS\'s UI passes (pvr/sh/gencapui2.py)\n' % name)
-        p.write('Every job: RESULT PASS; SKIP for t16_*, t10_* or b_* if there is no such image in rows, for s2_* if sRGB has no 2 samples.\n'
-                'The words below: pvr/tools/uicover_read.py --predict. A key with ? is a guess; "nothing" is a question. "entry": the image entry (word 2 and the low byte of word 3 are its address).\n'
-                'Levels: the rule of capui1 (7 images, blocks of 8 and more, sides up to 512) carried on. ASTC: cap6\'s format code (2 sizes); the order of the blocks was never seen.\n'
-                'Depth: capui1\'s words at 3 other sizes. What a clear stencil value, the comparisons, operations, masks and references are in the state items is a question.\n')
+        j.write('# %s (pvr/sh/%s)\n' % (name, os.path.basename(sys.argv[0])))
+        p.write(pred)
         for n, mode, a, fs in J: line = '%s %s %s dir=tex/%s' % (n, mode, a, fs); j.write(line + '\n'); p.write('%-20s %s\n' % (n, rd.text(rd.predict(rd.Job(line, out)))))
     sha = lambda f: hashlib.sha256(open(f, 'rb').read()).hexdigest()
     open(out + '/pred.sha256', 'w').write('%s  pred.txt\n' % sha(out + '/pred.txt'))
-    open(out + '/README.txt', 'w').write(README % dict(n=len(J), sha=sha(push + '/captri'), so=so, name=name, cmd=CMD.replace('NAME', name)))
+    open(out + '/README.txt', 'w').write(readme % dict(n=len(J), sha=sha(push + '/captri'), so=so, name=name, cmd=CMD.replace('NAME', name)))
     print('%d jobs in %s' % (len(J), out)); return 0
 
 
