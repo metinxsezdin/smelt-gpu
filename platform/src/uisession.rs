@@ -1278,6 +1278,7 @@ mod maker {
                 lap("against-a-copy");
             }
             let mut desc = k.desc.clone();
+            desc.layout.geom_b = crate::kickopts::table(&mut job.snap)?;
             (desc.layout.vertex, desc.layout.readback) = (UNUSED_VA, UNUSED_VA + PAGE);
             let ta = if outside.own_size { crate::uishared::round_to_8(&desc, &mut job.snap).map_err(|e| format!("refused: {}: {}", e.0, e.1))? } else { vec![] };
             lap("finish");

@@ -116,8 +116,6 @@ pub struct Pipes {
     pub(crate) vert: Option<crate::uivert::Vert>,
     /// The most triangles of a pass, instances counted. [`MAX_TRIANGLES_PER_PASS`] unless a run asks for more, at most [`TRIANGLES_MOST`].
     pub triangles: u64,
-    /// The most changes of the scissor of a pass: [`SCISSORS_DRAWN`]. No switch raises it; tests do.
-    pub scissors: u64,
 }
 
 /// No switch goes above this: iOS's largest pass has 3,238. Nothing of ours holds a partial render (UI-PASSES-PLAN, "Over 1000 triangles"), so
@@ -127,7 +125,7 @@ pub const TRIANGLES_MOST: u64 = 4000;
 
 impl Default for Pipes {
     fn default() -> Self {
-        Pipes { programs: Programs::new(ARENA), own: None, vert: None, triangles: MAX_TRIANGLES_PER_PASS, scissors: SCISSORS_DRAWN }
+        Pipes { programs: Programs::new(ARENA), own: None, vert: None, triangles: MAX_TRIANGLES_PER_PASS }
     }
 }
 
@@ -435,20 +433,21 @@ pub struct Load {
 /// Half of the common free list's first 0x200 pages less the 13 % the firmware keeps ready (`pvrexec`'s `FreeList::new`, the vendor's numbers). A page
 /// is 4 KiB [inf]. The pass's own list (0x4a pages) and the growth (to 0x10000 pages) are not counted on: neither was seen at work.
 pub const CORNERS_MOST: u64 = 0x200 * 4096 * 87 / 100 / 2;
-/// The most draws of a pass that name a scissor or viewport of their own, the first among them (`0900_0000` .. `0a00_0000` in the stream). With 18 the GPU
-/// drops the pass: the fence comes, no pixel is touched. 31 jobs on the phone, 2026-12-23 (UI-PASSES-PLAN, "Dropped passes"): 17 drew for four kinds of
-/// draw, one without any constants among them, and 18 were dropped for five; how many corners, tiles or draws there are does not matter. One recorded pass
-/// with 21 drew, and why is not known, so this refuses some that would. What the vendor does from there on is not known either (`capui5`).
-pub const SCISSORS_DRAWN: u64 = 17;
+/// The most changes of the scissor of a pass into a target of this size. The vendor's table for more than 16 was captured at [`TARGET`]'s size alone.
+pub fn scissors_most(target: (u32, u32)) -> u64 {
+    if target == TARGET { crate::kickopts::SCISSORS_MOST } else { 16 }
+}
 
 /// The draws that name a scissor or viewport unlike the draw's before them: `multi::build` writes one change for each.
 pub fn scissors(draws: &[Draw]) -> u64 {
     draws.iter().enumerate().filter(|(i, d)| *i == 0 || (draws[i - 1].scissor, draws[i - 1].viewport) != (d.scissor, d.viewport)).count() as u64
 }
 
-/// Whether the GPU would drop the pass: class and detail. No switch raises `most`.
+/// Whether a pass has more changes than the vendor was seen to make room for: class and detail. No switch raises that.
 pub fn over(draws: &[Draw], most: u64) -> Option<(&'static str, String)> {
     let n = scissors(draws);
+    // Whether a viewport takes room in the table too was not captured: more than 16 changes only under one viewport.
+    let most = if draws.windows(2).any(|d| d[0].viewport != d[1].viewport) { most.min(16) } else { most };
     (n > most).then(|| ("ui-scissors", format!("{n} changes of the scissor in one pass (at most {most})")))
 }
 
@@ -576,7 +575,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if triangles > most {
         return Err(format!("refused: ui-limit: {triangles} triangles in one pass (at most {most})"));
     }
-    if let Some((class, why)) = over(&ui.draws, pipes.scissors) { return Err(format!("refused: {class}: {why}")) }
+    if let Some((class, why)) = over(&ui.draws, scissors_most(target)) { return Err(format!("refused: {class}: {why}")) }
     if triangles > MAX_TRIANGLES_PER_PASS { Load::of(&ui.pipes, &ui.draws)?.fits()? }
     pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
     if ui.draws.is_empty() {
@@ -979,6 +978,12 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
     let rec = (ta[0x18 / 4] as u64 | (ta[0x1c / 4] as u64) << 32) & MASK40;
     if [ta[0x18 / 4], ta[0x1c / 4] & 0xff] != [part("TA", 0x18)?, part("TA", 0x1c)? & 0xff] {
         return Err(no(format!("the TA command names the record {rec:#x}, the job's is another")));
+    }
+    // The table of the scissors, which the GPU writes: as long as the vendor's for as many. A short one ran over what is behind it, and the pass was dropped.
+    let end = crate::kickopts::scissors_end(scissors(&ui.draws))? as u32;
+    let names = [ta[0x48 / 4], part("3D", 0x98)?, ta[0x50 / 4], part("3D", 0xa0)?, part("3D", 0xa8)?];
+    if names != [crate::kickopts::SCISSORS_AT as u32, crate::kickopts::SCISSORS_AT as u32, end, end, end] {
+        return Err(no(format!("the table of {} scissors must end at {end:#x}: {names:08x?}", scissors(&ui.draws))));
     }
     let r = rd(rec, 4).ok_or_else(|| no(format!("the TA record {rec:#x} is not mapped")))?;
     let was = base.snap.find(rec, 4).map(|(i, k)| &base.snap.bufs[i].words[k..k + 4]).ok_or_else(|| no("pm4 has no TA record".into()))?;
@@ -1995,7 +2000,7 @@ pub(crate) mod tests {
     #[test]
     fn a_pass_with_too_many_scissors_is_refused() {
         let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
-        assert_eq!(pipes.scissors, 17);
+        assert_eq!([TARGET, WIDE, (64, 48)].map(scissors_most), [130, 16, 16]);
         let d = ui.draws[0].clone();
         let mut of = |pipes: &Pipes, draws: Vec<Draw>| {
             ui.draws = draws;
@@ -2007,20 +2012,20 @@ pub(crate) mod tests {
         };
         // Tiles of two rows in turn: each unlike the one before.
         let turns = |n: u32| (0..n).map(|i| Draw { scissor: Rect { x: 0, y: i % 2 * 8, w: 16, h: 8 }, ..d.clone() }).collect::<Vec<_>>();
-        assert_eq!((of(&pipes, turns(17)), of(&pipes, turns(18))), (Ok((17, 17)), Err("ui-scissors".into())));
+        assert_eq!((of(&pipes, turns(130)), of(&pipes, turns(131))), (Ok((130, 130)), Err("ui-scissors".into())));
         // Any number of draws under one.
         assert_eq!(of(&pipes, vec![d.clone(); 60]), Ok((1, 1)));
-        let mut two = turns(17);
-        two.extend(vec![two[16].clone(); 40]);
-        assert_eq!(of(&pipes, two.clone()), Ok((17, 17)));
-        two.push(turns(2)[1].clone());
+        let mut two = turns(130);
+        two.extend(vec![two[129].clone(); 3]);
+        assert_eq!(of(&pipes, two.clone()), Ok((130, 130)));
+        two.push(turns(1)[0].clone());
         assert_eq!(of(&pipes, two), Err("ui-scissors".into()));
         // A viewport alone is a change too.
         let mut v = vec![d.clone(); 18];
         v.iter_mut().step_by(2).for_each(|d| d.viewport.0 += 1);
-        assert_eq!((scissors(&v), over(&v, 17).map(|o| o.0)), (18, Some("ui-scissors")));
+        assert_eq!((scissors(&v), over(&v, 130).map(|o| o.0), over(&v[..16], 130)), (18, Some("ui-scissors"), None));
         pipes.triangles = TRIANGLES_MOST;
-        assert_eq!(of(&pipes, turns(18)), Err("ui-scissors".into()));
+        assert_eq!(of(&pipes, turns(131)), Err("ui-scissors".into()));
     }
 
     /// Over 1000 triangles a pass must also fit the parameter memory, by its own words.
