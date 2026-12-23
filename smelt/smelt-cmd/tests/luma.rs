@@ -72,6 +72,10 @@ fn one_kick_is_sent() {
         let p = packets.borrow();
         assert_eq!(p.iter().filter(|p| (p.group, p.func) == (129, 8)).count(), 1, "{n}");
         assert_eq!(p.iter().filter(|p| (p.group, p.func) == (129, 0)).count(), 1, "{n}");
+        // What the CPU cannot fill starts as zeros: every buffer without the CPU's bits, but for the spill buffer.
+        let flags: Vec<u64> = p.iter().filter(|p| (p.group, p.func) == (smelt_kmd::abi::PMR_NEW_RAM.group, smelt_kmd::abi::PMR_NEW_RAM.func))
+            .map(|p| u64::from_le_bytes(p.input[..8].try_into().unwrap())).filter(|f| f & 0x30 == 0).collect();
+        assert_eq!((flags.len(), flags.iter().filter(|&&f| f & luma::ZEROED == 0).copied().collect::<Vec<_>>()), (j.hidden.len(), vec![0x4_0303]), "{n}");
         assert!(!p.iter().any(|p| [130, 137].contains(&p.group) && p.func != 0 && p.func < 5 && p.group == 137 || (p.group, p.func) == (130, 10)), "{n}: only a compute kick");
     }
 }
@@ -83,12 +87,30 @@ fn a_hang_frees_nothing() {
     let r = Recorder::new(false).unsignalled();
     let packets = r.packets.clone();
     let dev = Device::connect(Box::new(r)).unwrap();
-    assert!(matches!(send(&dev, &j, (5_000, 20_000)).unwrap(), End::Hang(_)));
+    assert!(matches!(send(&dev, &j, (5_000, 20_000)).unwrap(), End::Hang(_, None)));
     let p = packets.borrow();
     let k = p.iter().position(|p| (p.group, p.func) == (129, 8)).unwrap();
     assert!(p[k + 1..].is_empty(), "{:?}", p[k + 1..].iter().map(|p| (p.group, p.func)).collect::<Vec<_>>());
     drop(p);
     std::mem::forget(dev);
+}
+
+/// A fence after the limit is a hang too, but its results are told.
+#[test]
+fn a_late_fence_keeps_its_results() {
+    let Some((_, j)) = jobs().into_iter().next() else { return println!("skip: no capluma") };
+    let dev = Device::connect(Box::new(Recorder::new(false))).unwrap();
+    let End::Hang(_, Some((good, all, _))) = send(&dev, &j, (0, 0)).unwrap() else { panic!("not late, or without results") };
+    assert_eq!((good, all), (6143, 8192));
+    std::mem::forget(dev);
+}
+
+#[test]
+fn overlapping_buffers_are_refused() {
+    let Some((_, mut j)) = jobs().into_iter().next() else { return println!("skip: no capluma") };
+    luma::apart(&j).unwrap();
+    j.hidden.push((STREAM - 0x1000, 0x1004, 3));
+    assert!(luma::apart(&j).unwrap_err().contains("overlap"));
 }
 
 /// The context's data against every log of a compute context (the first of its three).

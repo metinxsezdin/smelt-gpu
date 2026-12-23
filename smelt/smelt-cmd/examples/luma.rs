@@ -21,6 +21,8 @@ pub const STREAM: u64 = 0x80_0100_0000;
 pub const PROGRAMS: u64 = 0xda_0010_0000;
 /// RGXCreateComputeContext's data in all logs: PDS offsets of the context-switch programs in the vendor's buffer 0xda00010000.
 pub const CONTEXT: [u32; 30] = [0x10330, 0x10301, 0x8100_0083, 0, 0x103b0, 0x103a1, 0x8040_0081, 0, 0x103f0, 0x103c0, 0x10380, 0x10351, 0x10430, 0x10400, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/// ZERO_ON_ALLOC. The CPU cannot read or fill the GPU-only buffers, so the kernel must clear them, as in `draw` and rawcompute (all but the spill buffer).
+pub const ZEROED: u64 = 0x8000_0000;
 const SPARSE: (u64, u64, u64) = (0x80_0012_3000, 0x24_0000, 0x4_0303);
 
 /// What must be in memory afterwards: words, or floats within a part of their value.
@@ -135,12 +137,21 @@ pub fn prepare(cap: &Path, name: &str) -> Result<Job, String> {
         if va >> 32 != 0xfa && !job.hidden.contains(&(va, n, f)) { job.hidden.push((va, n, f)) }
     }
 
+    apart(&job)?;
+
     // New input, and what must come of it.
     let row = |l: &str| out.lines().find_map(|x| x.strip_prefix(l)).map(str::to_owned).ok_or_else(|| no(format!("no {l}")));
     let pitch: u64 = row("PICTURE offset 0 row ")?.parse().map_err(no)?;
     if ios { luma(&mut job, &out, pitch, g, &list("t", &[280, 12])?, of("fmt").as_deref() != Some("8"))? } else { shapes(&mut job, &kick, pitch, g)? }
     check(&job, &kick)?;
     Ok(job)
+}
+
+/// No two buffers of the job overlap: our two pages lie where the capture has nothing.
+pub fn apart(j: &Job) -> Result<(), String> {
+    let mut all: Vec<(u64, u64)> = j.snap.bufs.iter().map(|b| (b.va, 4 * b.words.len() as u64)).chain(j.hidden.iter().map(|h| (h.0, h.1))).collect();
+    all.sort();
+    match all.windows(2).find(|w| w[0].0 + w[0].1 > w[1].0) { Some(w) => Err(no(format!("{:#x}+{:#x} and {:#x} overlap", w[0].0, w[0].1, w[1].0))), None => Ok(()) }
 }
 
 /// Every address the stream and the shared-data programs name is mapped.
@@ -281,7 +292,8 @@ pub fn judge(want: &[Want], rd: &dyn Fn(u64) -> Option<u32>) -> (usize, usize, V
 /// (smelt-cmd's `draw` says the same of its readback buffer); with the driver's 0x333 the CPU could read results that are still in the GPU's cache.
 pub fn mapped(b: &Buf) -> u64 { b.flags & 0xffff_ffff }
 
-pub enum End { Done { kick_us: u64, done_us: u64, good: usize, all: usize, wrong: Vec<String> }, Hang(String) }
+/// `Hang` with its results where the fence came, but after the limit.
+pub enum End { Done { kick_us: u64, done_us: u64, good: usize, all: usize, wrong: Vec<String> }, Hang(String, Option<(usize, usize, Vec<String>)>) }
 
 /// Sends the job. After [`End::Hang`] the caller must end the process without freeing anything (`dev` is not closed).
 pub fn send(dev: &Device, j: &Job, limits: (u64, u64)) -> Result<End, Error> {
@@ -295,7 +307,7 @@ pub fn send(dev: &Device, j: &Job, limits: (u64, u64)) -> Result<End, Error> {
         if (va, n, f) == SPARSE {
             let pages: Vec<u32> = (1..=0x17f).collect();
             bufs.add(mem.alloc_sparse(Place::At(va), n, f, "Spill buffer", 0x240, &pages)?);
-        } else { bufs.add(mem.alloc(Place::At(va), n, f, "luma gpu-only")?); }
+        } else { bufs.add(mem.alloc(Place::At(va), n, f | ZEROED, "luma gpu-only")?); }
     }
     let heap = TextureStateHeap::new(&mem)?;
     let input = |e: String| Error::Input(e);
@@ -311,18 +323,21 @@ pub fn send(dev: &Device, j: &Job, limits: (u64, u64)) -> Result<End, Error> {
     let t0 = Instant::now();
     let f = ctx.kick(&bytes(&compute::fw_command(j.stream, j.word16)), &tl, 1, "Compute dispatch")?;
     let kick_us = t0.elapsed().as_micros() as u64;
-    let hung = |e: String| { Ok(End::Hang(e)) };
     // Whoever gets a hang ends the process: these must not be dropped before.
-    if let Err(e) = f.wait(1000) { std::mem::forget((f, ctx, tl, heap, bufs)); std::mem::forget(mem); return hung(format!("no fence: {e}")) }
+    if let Err(e) = f.wait(1000) {
+        std::mem::forget((f, ctx, tl, heap, bufs));
+        std::mem::forget(mem);
+        return Ok(End::Hang(format!("no fence: {e}"), None));
+    }
     let done_us = t0.elapsed().as_micros() as u64;
-    if done_us - kick_us > limits.0 || done_us > limits.1 {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    let (good, all, wrong) = judge(&j.want, &|a| bufs.iter().find(|b| b.va() <= a && a < b.va() + b.size()).and_then(|b| b.read(((a - b.va()) / 4) as usize)));
+    if done_us - kick_us >= limits.0 || done_us >= limits.1 {
         dev.poison(Error::FenceTimeout("compute, after the limit"));
         std::mem::forget((f, ctx, tl, heap, bufs));
         std::mem::forget(mem);
-        return hung(format!("the fence came {done_us} us after the kick began (its call took {kick_us})"));
+        return Ok(End::Hang(format!("the fence came {done_us} us after the kick began (its call took {kick_us})"), Some((good, all, wrong))));
     }
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    let (good, all, wrong) = judge(&j.want, &|a| bufs.iter().find(|b| b.va() <= a && a < b.va() + b.size()).and_then(|b| b.read(((a - b.va()) / 4) as usize)));
     drop(f);
     drop(ctx);
     drop(tl);
@@ -359,7 +374,14 @@ fn main() {
     };
     let dev = Device::connect(t).unwrap_or_else(|e| end(3, e.to_string()));
     match send(&dev, &j, if dry { (u64::MAX, u64::MAX) } else { (5_000, 20_000) }) {
-        Ok(End::Hang(e)) => { println!("RESULT HANG: {e}"); std::process::exit(4) }
+        Ok(End::Hang(e, late)) => {
+            if let Some((good, all, wrong)) = late {
+                for w in &wrong { println!("WRONG {w}") }
+                println!("late, but it ended: {good} of {all} results right");
+            }
+            println!("RESULT HANG: {e}");
+            std::process::exit(4)
+        }
         Ok(End::Done { kick_us, done_us, good, all, wrong }) => {
             println!("submit 1 of 1: kick_us={kick_us} done_us={done_us}");
             for w in &wrong { println!("WRONG {w}") }
