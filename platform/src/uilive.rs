@@ -24,6 +24,7 @@
 //!   in Vulkan's stead (`instead` alone; never over Vulkan's picture); `dry` (with `instead`): drawn there, compared by the CPU, and drawn again by
 //!   Vulkan, for as many passes as come. With `into` and `instead` each shape goes dry until it was equal there and changed something. A shape that loads needs `SMELT_UI_LOAD=1` for its comparison. With
 //!   `SMELT_SHARED_SOURCES=1` a turn after a pass brings copies of the textures that are not in shared memory.
+//! - `SMELT_UI_INTO` (5): with `into`, how many passes of the process are really left out of Vulkan's work; after them they go dry again.
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, up to three `bad-N` and four `equal-N` with both pictures.
 //!
 //! A hang, a fault, or a poisoned device ends it for the process: no further submit, and the hook turns itself off.
@@ -413,6 +414,8 @@ pub struct Settings {
     pub turn: Option<bool>,
     /// `SMELT_UI_TURN=dry`: into it, and Vulkan draws the pass all the same.
     pub dry: bool,
+    /// `SMELT_UI_INTO` (5): the most passes of this process that are really left to us; after them every one goes dry again.
+    pub into: u32,
     /// Passes into RGBA16F, and only those after the first equal one.
     pub half: bool,
 }
@@ -435,7 +438,7 @@ impl Settings {
         Settings { most: n("SMELT_UI_MAX", 40), each: n("SMELT_UI_EACH", 3), load: var("SMELT_UI_LOAD").as_deref() == Some("1"), dump: var("SMELT_UI_DUMP").map(PathBuf::from),
             triangles: triangle_range(var("SMELT_UI_TRIANGLES").as_deref()),
             from: var("SMELT_UI_FROM").and_then(|v| v.parse().ok()).unwrap_or(0), mips: var("SMELT_UI_MIPS").as_deref() == Some("1"),
-            turn: match var("SMELT_UI_TURN").as_deref() { Some("beside") => Some(false), Some("into" | "dry") => Some(true), _ => None }, dry: var("SMELT_UI_TURN").as_deref() == Some("dry"),
+            turn: match var("SMELT_UI_TURN").as_deref() { Some("beside") => Some(false), Some("into" | "dry") => Some(true), _ => None }, dry: var("SMELT_UI_TURN").as_deref() == Some("dry"), into: n("SMELT_UI_INTO", 5),
             half: cfg!(feature = "half") && var("SMELT_UI_HALF").as_deref() == Some("1") }
     }
 }
@@ -874,6 +877,9 @@ struct Worker {
     look: fn(i32, u64) -> Option<Vec<u8>>,
     #[cfg(feature = "turn")]
     cpu: &'static (dyn crate::uishared::Cpu + Sync),
+    /// Passes drawn in Vulkan's stead, or that may have been.
+    #[cfg(feature = "turn")]
+    drawn: std::cell::Cell<u32>,
     /// Jobs into iOS's own image that were dumped.
     #[cfg(feature = "turn")]
     intos: std::cell::Cell<u32>,
@@ -1366,11 +1372,14 @@ impl Worker {
         let equal = { let s = ui.state(); !s.barred.contains(&p.shape) && s.equal_in_place.contains(&in_place(p, &t.record)) };
         let end = if ui.settings.turn == Some(true) && equal && !turn.vulkan_drew() {
             // In Vulkan's stead only what was right in iOS's image while Vulkan drew behind it.
-            let dry = ui.settings.dry || !ui.state().equal_dry.contains(&in_place(p, &t.record));
+            let dry = ui.settings.dry || self.drawn.get() >= ui.settings.into || !ui.state().equal_dry.contains(&in_place(p, &t.record));
             let what = format!("into iOS's own image, {:?} Vulkan's pass{}", turn.kind(), if dry { ", dry" } else { "" });
             let intos = &self.intos;
             crate::turn::into(&m, &t.record, p, &mut || describe(), equal, turn, self.cpu, dry, &mut |job: &Prepared| {
                 count(&what)?;
+                if !dry {
+                    self.drawn.set(self.drawn.get() + 1);
+                }
                 // On disk before the first ones go: a hang may take the phone down. Whether there is time left is asked once more after it.
                 if intos.get() < INTO_DUMPS {
                     intos.set(intos.get() + 1);
@@ -1545,7 +1554,7 @@ pub fn install() {
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, #[cfg(feature = "turn")] cpu: &crate::uishared::Phone, #[cfg(feature = "turn")] intos: Default::default(), lost: 0, bad_dumps: 0, good_dumps: 0 };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, #[cfg(feature = "turn")] cpu: &crate::uishared::Phone, #[cfg(feature = "turn")] drawn: Default::default(), #[cfg(feature = "turn")] intos: Default::default(), lost: 0, bad_dumps: 0, good_dumps: 0 };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -1682,6 +1691,8 @@ pub(crate) mod tests {
             #[cfg(feature = "turn")]
             cpu: &Sees,
             #[cfg(feature = "turn")]
+            drawn: Default::default(),
+            #[cfg(feature = "turn")]
             intos: Default::default(),
             lost: 0, bad_dumps: 0, good_dumps: 0 };
         std::thread::spawn(move || w.run(from));
@@ -1712,7 +1723,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
         let dump = std::env::temp_dir().join(format!("smelt-ui-{}", std::process::id()));
-        let settings = Settings { most: 3, each: 2, load: true, dump: Some(dump.clone()), triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, half: false };
+        let settings = Settings { most: 3, each: 2, load: true, dump: Some(dump.clone()), triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false };
         let (mut exec, ui) = start(kicker, base, found, settings);
         let mut seq = 0;
         assert!(!ui.before(780, 1740, 80), "no equal picture yet");
@@ -1762,7 +1773,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         let dump = std::env::temp_dir().join(format!("smelt-ui-late-{}", std::process::id()));
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, half: false });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false });
         let mut r = record(&p, 64, 48, vec![]);
         let to_come = Late::default();
         r.after = Some(to_come.clone());
@@ -1801,7 +1812,7 @@ pub(crate) mod tests {
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         let mut pipes = Pipes::default();
         pipes.own = Some(own);
-        let settings = Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, half: false };
+        let settings = Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false };
         let (mut exec, ui) = start_with(kicker, base, found, settings, pipes, Some(Reload(BTreeMap::from([((80, 2), vec![2; 18])]))));
         ui.state().equal_clears = [1, 0];
         let floats = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -1847,7 +1858,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, mut found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let q = Arc::new({ let mut x = (*p).clone(); x.colors = vec![(0, 115), (1, 115)]; x });
         found.colour0 = Some(0);
-        let wants = |half| Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, half };
+        let wants = |half| Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half };
         let of = |w: u64, h: u64, after: Vec<u8>| {
             let mut r = record(&q, w, h, vec![]);
             r.textures.insert(1, texture(115, w, h));
@@ -1938,7 +1949,7 @@ pub(crate) mod tests {
         }
         assert!(!crate::vendorgrab::may_pass("push-other-program: Fragment program loads Some((38, d))"));
         let (to, from) = std::sync::mpsc::channel();
-        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, half: false }, sampled, to);
+        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false }, sampled, to);
         let mut s = ui.state();
         let plan = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
         let busy = No(BUSY.into(), "lost".into());
@@ -1954,7 +1965,7 @@ pub(crate) mod tests {
     fn a_run_can_be_for_large_passes() {
         let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
         let (to, _from) = std::sync::mpsc::channel();
-        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (100, 200), from: 0, mips: false, turn: None, dry: false, half: false }, sampled, to);
+        let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (100, 200), from: 0, mips: false, turn: None, dry: false, into: 9, half: false }, sampled, to);
         let mut s = ui.state();
         s.compiles.push((Arc::clone(&p), Compile::Done(0)));
         let small = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
@@ -1993,10 +2004,10 @@ pub(crate) mod tests {
             fn go_on(&self) { self.0.store(true, Ordering::SeqCst) }
             fn as_any(&self) -> &dyn std::any::Any { self }
         }
-        for (writes, aside) in [(false, true), (true, false), (true, true)] {
+        for (writes, aside, most) in [(false, true, 9), (true, false, 9), (true, true, 9), (true, true, 0)] {
             let (Some(c), Some((_, found))) = (case(100, 36, 128), fixed()) else { return println!("SKIP: no pm4 or grabs") };
             let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
-            let settings = Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(writes), dry: false, half: false };
+            let settings = Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(writes), dry: false, into: most, half: false };
             let (mut exec, ui) = start(k, base().unwrap().1, found, settings);
             let mut seq = 0;
             assert_eq!(ui.turned(9000, &c.rec, aside), None, "no equal picture yet");
@@ -2008,13 +2019,14 @@ pub(crate) mod tests {
             assert!(!ui.after(9000, &c.rec), "no more copies of it");
             assert_eq!({ let s = ui.state(); (s.counts.submitted, s.counts.enough) }, (submitted, enough + 1));
             let kind = if writes && aside { Instead } else { After };
-            let (beside, into) = ("import 40 kick", "import 30 import 40 kick");
+            let (beside, into, dry) = ("import 40 kick", "import 30 import 40 kick", "import 40 kick import 30 import 40 kick");
             // In Vulkan's stead the first goes dry: into our memory, then into iOS's.
             let jobs = match (writes, aside) {
                 (false, _) => vec![beside, beside],
                 // Not set aside: no turn into iOS's image at all.
                 (true, false) => vec![beside],
-                (true, true) => vec![beside, "import 40 kick import 30 import 40 kick", into],
+                // No more than the most: then they go dry again.
+                (true, true) => vec![beside, dry, if most > 0 { into } else { dry }],
             };
             let last = jobs.len() as u32 + 2;
             for (n, job) in (2..).zip(jobs.into_iter().chain([""])) {
@@ -2083,7 +2095,7 @@ pub(crate) mod tests {
         use crate::uishared::tests::{case, kicker};
         let (Some(mut c), Some((_, found))) = (case(100, 36, 128), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (k, _) = kicker(&c.dir, &c.base, &c.sizes(), false);
-        let settings = Settings { most: 9, each: 2, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(false), dry: false, half: false };
+        let settings = Settings { most: 9, each: 2, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(false), dry: false, into: 9, half: false };
         let (mut exec, ui) = start(k, base().unwrap().1, found, settings);
         let mut seq = 0;
         assert_eq!(offer(&mut exec, &mut seq, &c.rec), Ok(None));
@@ -2115,7 +2127,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         kicker.exec = Arc::new(crate::pvrexec::PvrExecutor::new(Box::new(|| Err("gone".into())), dir, Default::default(), region()));
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, half: false });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false });
         let mut seq = 0;
         let r = record(&p, 64, 48, vec![0x5a; 64 * 48 * 4]);
         assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
@@ -2148,7 +2160,7 @@ pub(crate) mod tests {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         let dump = std::env::temp_dir().join(format!("smelt-ui-levels-{}", std::process::id()));
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000), from: 0, mips: true, turn: None, dry: false, half: false });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: Some(dump.clone()), triangles: (0, 1000), from: 0, mips: true, turn: None, dry: false, into: 9, half: false });
         let mut r = record(&p, 64, 48, vec![0x5a; 64 * 48 * 4]);
         let rows = with_levels(&mut r, true);
         let q = plan(&r, sampled).unwrap();
@@ -2189,7 +2201,7 @@ pub(crate) mod tests {
     fn a_pass_that_draws_a_level() {
         let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
-        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, half: false });
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false });
         // 256x192 with 4 levels, drawn at level 2: 64x48. Everything but that level is another colour.
         let mut r = record(&p, 64, 48, vec![]);
         let copy = |drawn: u8| late((0..4).flat_map(|l| vec![if l == 2 { drawn } else { 0x11 }; (256 >> l) * (192 >> l) * 4]).collect(), 1024);
