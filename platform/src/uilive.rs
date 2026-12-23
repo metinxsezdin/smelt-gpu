@@ -1504,7 +1504,7 @@ impl Worker {
             End::Compared(d, _, loaded) if d.pixels == 0 => {
                 s.counts.equal += 1;
                 let changed = match loaded { Some(l) => format!("the pass changed {} pixels of what it loaded{}", l.changed, if l.changed == 0 { " (says nothing)" } else { "" }), None => "a clearing pass".into() };
-                if proves(s.barred.contains(&p.shape), loaded.map(|l| l.changed as u64), vert) {
+                if proves(s.barred.contains(&p.shape), loaded.map(|l| l.changed), vert) {
                     s.equal_in_place.insert(in_place(p, &t.record));
                 }
                 say!("submit {n}: turn: EQUAL, {} pixels; {changed}", p.width * p.height);
@@ -1519,7 +1519,7 @@ impl Worker {
             }
             End::Dry(d, loaded) if d.pixels == 0 => {
                 s.counts.equal += 1;
-                if proves(s.barred.contains(&p.shape), loaded.map(|l| l.changed as u64), vert) {
+                if proves(s.barred.contains(&p.shape), loaded.map(|l| l.changed), vert) {
                     s.equal_dry.insert(in_place(p, &t.record));
                 }
                 let changed = loaded.map_or("a clearing pass".into(), |l| format!("the job changed {} pixels of what it loaded", l.changed));
