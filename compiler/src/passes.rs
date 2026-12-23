@@ -652,6 +652,109 @@ pub fn instance_loads(f: &Func) -> Func {
     g
 }
 
+/// Attribute locations made by [`path_steps`]: a record every [`STEP`] instances (bit 30, bit 31 clear; the fields of [`instance_location`]) ..
+const STEPPED: u32 = 0x4000_0000;
+/// .. and the two parameters of an instance, `n / 8` and `(n + 1) / 8` with n its number modulo 8 ([`path_params`]).
+pub const PARAM_LOCATION: u32 = 0x2000_0000;
+/// Instances that share a record.
+pub const STEP: u32 = 8;
+
+/// The record of a location made by [`path_steps`].
+pub fn step_attr(location: u32) -> Option<InstanceAttr> {
+    (location >> 30 == 1).then(|| InstanceAttr { half: false, ..instance_attr(location | 0x8000_0000).unwrap() })
+}
+
+/// What the attribute [`PARAM_LOCATION`] holds for an instance.
+pub fn path_params(instance: u32) -> [f32; 2] {
+    let n = instance % STEP;
+    [n as f32 / 8.0, (n + 1) as f32 / 8.0]
+}
+
+/// iOS's path cubic (`path_cubic_vert_1_lph`) without the instance number and without bits of floats; any other vertex function comes back as it is.
+/// - A load at `(id >> 3) * S + c`, id = the instance number or its low 16 bits, is an attribute of a record that steps every 8 instances.
+/// - `float(id & 7) * 0.125` and `(float(id & 7) + 1.0) * 0.125` are attributes of the instance: eighths, exact.
+/// - `asfloat(asuint(x) & 0x80000000 | 0x3f800000)` is `x < 0 ? -1 : 1` where x cannot be -0 (a NaN aside, whose sign means nothing).
+///
+/// -> the function, and the uniforms {buffer, byte} that must be 1.0 at least for that proof: the draw's side checks them.
+pub fn path_steps(f: &Func) -> (Func, Vec<(u32, u32)>) {
+    if f.stage != Stage::Vertex || !f.is_scalar() { return (f.clone(), vec![]) }
+    let op = |v: V| &f.insts[v as usize].op;
+    let k = |v: V| konst(f, v);
+    // The other operand of a commutative operation with the constant c.
+    let with = |v: V, o: BinOp, c: u32| match op(v) {
+        Op::Bin(x, a, b) if *x == o && k(*b) == Some(c) => Some(*a),
+        Op::Bin(x, a, b) if *x == o && k(*a) == Some(c) => Some(*b),
+        _ => None,
+    };
+    let low = |v: V| with(v, BinOp::And, 0xffff).unwrap_or(v);
+    let id = |v: V| matches!(op(low(v)), Op::Input { input: Input::Builtin(n), .. } if n == "instance_id");
+    let eighth = |v: V| matches!(op(low(v)), Op::Bin(BinOp::LShr, a, b) if k(*b) == Some(3) && id(*a));
+    // offset -> stride, constant
+    let place = |mut v: V| {
+        let mut c = 0u32;
+        for _ in 0..8 {
+            match op(v) {
+                Op::Bin(BinOp::Add, a, b) => match (k(*a), k(*b)) { (None, Some(x)) => { c = c.wrapping_add(x); v = *a } (Some(x), None) => { c = c.wrapping_add(x); v = *b } _ => return None },
+                Op::Bin(BinOp::Mul, a, b) => return match (k(*a), k(*b)) { (None, Some(s)) if eighth(*a) => Some((s, c)), (Some(s), None) if eighth(*b) => Some((s, c)), _ => None },
+                _ => return None,
+            }
+        }
+        None
+    };
+    let n = |v: V| matches!(op(v), Op::Cast(CastOp::SIToF | CastOp::UIToF, x) if with(*x, BinOp::And, 7).is_some_and(id));
+    let one = 1f32.to_bits();
+    let mut least: Vec<(u32, u32)> = vec![];
+    // Buffers whose stepped loads do not agree on the record are left alone, and so refused later.
+    let mut strides: std::collections::BTreeMap<u32, Option<u32>> = Default::default();
+    for i in &f.insts {
+        if let Op::LoadBuf { binding, offset } = &i.op { if let Some((s, _)) = place(*offset) { let e = strides.entry(*binding).or_insert(Some(s)); if *e != Some(s) { *e = None } } }
+    }
+    let mut g = Func { name: f.name.clone(), stage: f.stage, insts: vec![] };
+    let mut at: Vec<V> = Vec::with_capacity(f.insts.len());
+    for (v, i) in f.insts.iter().enumerate() {
+        let v = v as V;
+        let new = match &i.op {
+            Op::LoadBuf { binding, offset } if i.ty == Ty::scalar(Scalar::F32) => place(*offset).filter(|(s, c)| strides[binding] == Some(*s) && s % 4 == 0 && s / 4 <= 0xfff && c % 4 == 0 && c + 4 <= *s).map(|(s, c)| {
+                let a = InstanceAttr { binding: *binding, stride: s, offset: c / 16 * 16, half: false };
+                Op::Input { input: Input::VertexAttr { location: instance_location(a) & 0x3fff_ffff | STEPPED }, comp: (c % 16 / 4) as u8 }
+            }),
+            Op::Bin(BinOp::FMul, ..) => with(v, BinOp::FMul, 0.125f32.to_bits()).and_then(|x| if n(x) { Some(0) } else { with(x, BinOp::FAdd, one).filter(|y| n(*y)).map(|_| 1) })
+                .map(|comp| Op::Input { input: Input::VertexAttr { location: PARAM_LOCATION }, comp }),
+            Op::Cast(CastOp::Bitcast, x) if i.ty == Ty::scalar(Scalar::F32) => with(*x, BinOp::Or, one).and_then(|y| with(y, BinOp::And, 1 << 31)).and_then(|y| match op(y) { Op::Cast(CastOp::Bitcast, z) => Some(*z), _ => None })
+                .and_then(|z| { let mut l = vec![]; never_minus_zero(f, z, &mut l, 0).then(|| { least.append(&mut l); z }) })
+                .map(|z| {
+                    let c = |g: &mut Func, x: f32| g.push(Ty::scalar(Scalar::F32), Op::Const(vec![Some(x.to_bits())]));
+                    let (zero, minus, plus) = (c(&mut g, 0.0), c(&mut g, -1.0), c(&mut g, 1.0));
+                    let p = g.push(Ty::scalar(Scalar::Bool), Op::Cmp(Cmp::F { lt: true, eq: false, gt: false, unordered: false }, at[z as usize], zero));
+                    Op::Select(p, minus, plus)
+                }),
+            _ => None,
+        };
+        let new = new.unwrap_or_else(|| { let mut o = i.op.clone(); o.map_operands(|x| at[x as usize]); o });
+        at.push(g.push(i.ty, new));
+    }
+    least.sort();
+    least.dedup();
+    (dce(&g), least)
+}
+
+/// Whether x is never -0, rounding to nearest, if each uniform put into `least` is 1.0 or more. A sum or difference is -0 only if both its terms are zeros of that sign, so one with a constant
+/// that is not zero never is; times a number of 1 or more it stays so (such a sum is 0 or at least 2^-25 of the constant's size, so nothing underflows).
+fn never_minus_zero(f: &Func, v: V, least: &mut Vec<(u32, u32)>, depth: u32) -> bool {
+    if depth > 8 { return false }
+    let near = |v: V| konst(f, v).is_some_and(|x| (0.5..=2.0).contains(&f32::from_bits(x).abs()));
+    let sum = |v: V| matches!(&f.insts[v as usize].op, Op::Bin(BinOp::FAdd | BinOp::FSub, a, b) if near(*a) || near(*b));
+    let uniform = |v: V| match &f.insts[v as usize].op { Op::LoadBuf { binding, offset } => konst(f, *offset).map(|o| (*binding, o)), _ => None };
+    match &f.insts[v as usize].op {
+        // a - b = -0 only if a = -0 (and b = +0)
+        Op::Bin(BinOp::FSub, a, _) => sum(v) || never_minus_zero(f, *a, least, depth + 1),
+        Op::Bin(BinOp::FAdd, a, b) => sum(v) || never_minus_zero(f, *a, least, depth + 1) || never_minus_zero(f, *b, least, depth + 1),
+        Op::Select(_, a, b) => never_minus_zero(f, *a, least, depth + 1) && never_minus_zero(f, *b, least, depth + 1),
+        Op::Bin(BinOp::FMul, a, b) => match (sum(*a), uniform(*b), sum(*b), uniform(*a)) { (true, Some(u), ..) | (.., true, Some(u)) => { least.push(u); true } _ => false },
+        _ => false,
+    }
+}
+
 /// The standard pipeline: scalarise, fold, and-of-and, per-instance loads, dead code.
 pub fn optimise(f: &Func) -> Result<Func, Error> {
     let s = fold(&scalarise(f)?);
