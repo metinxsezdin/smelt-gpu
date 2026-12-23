@@ -453,6 +453,12 @@ mod gpu {
         pub(crate) fn kick_beside(&mut self, desc: &Desc, job: &Snapshot, ta: Vec<u32>, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)],
             into: Option<i32>, before: Option<(&[u8], usize)>) -> Result<Kicked, Step> {
             let start = Instant::now();
+            if crate::uisession::on() {
+                let fill = into.is_none().then_some(UNWRITTEN);
+                let before = before.filter(|_| into.is_none()).map(|(rows, row)| (rows, row, 4 * desc.row_pixels() as usize));
+                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, into });
+                return self.answer(r, start, Instant::now());
+            }
             if into.is_none() {
                 self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
                 if let Some((rows, row)) = before {

@@ -337,11 +337,11 @@ pub(crate) mod draw {
         }
 
         impl Ground {
-            /// The connection, the address space, the buffers only the GPU uses, and `target` at `d`'s image address.
+            /// The connection, the address space, the buffers only the GPU uses, and `target`, if there is one, at `d`'s image address.
             ///
             /// # Safety
             /// `target` is a live mapping of `d.layout.image_size` bytes that stays until [`Ground::close`] returned; for good without that call.
-            pub(crate) unsafe fn open(t: Box<dyn Transport>, d: &Desc, snap: &Snapshot, target: *mut u8) -> Result<Ground> {
+            pub(crate) unsafe fn open(t: Box<dyn Transport>, d: &Desc, snap: &Snapshot, target: Option<*mut u8>) -> Result<Ground> {
                 let dev = lend(Device::connect(t)?);
                 let mem = lend(MemContext::new(dev)?);
                 for i in 0..16u32 {
@@ -356,8 +356,10 @@ pub(crate) mod draw {
                     bufs.add(mem.alloc(Place::At(va), size, flags, name)?);
                 }
                 let mut imports = Imports::new(mem, GUEST_WINDOW, WRAP_FLAGS);
-                // SAFETY: the caller's contract.
-                unsafe { imports.import_at(d.layout.image, target, d.layout.image_size) }?;
+                if let Some(target) = target {
+                    // SAFETY: the caller's contract.
+                    unsafe { imports.import_at(d.layout.image, target, d.layout.image_size) }?;
+                }
                 let pages: Vec<u32> = (1..=0x17f).collect();
                 bufs.add(mem.alloc_sparse(Place::At(VA_SPILL), 0x24_0000, 0x40303, "Spill buffer", 0x240, &pages)?);
                 Ok(Ground { mem, bufs, imports, heap: None, hidden: places(d, snap), dev, pm: lend(BufferSet::new()), lists: None })
@@ -388,14 +390,22 @@ pub(crate) mod draw {
             /// Where [`contexts`](Self::contexts) has the tail pointer array in every job that ran so far: over pm4's TA state record.
             pub(crate) const OLD_TAILS: u64 = TAIL_PTR[2];
 
-            /// Gives the job in this memory to the kernel. Nothing of the job before it may still run.
-            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], job: u32) -> Result<Flight> {
+            /// Another driver's memory of `len` bytes at `va`, whole; for the GPU alone.
+            pub(crate) fn import(&self, va: u64, fd: i32, len: u64) -> Result<smelt_kmd::Buffer<'static>> {
+                self.mem.import_dmabuf(Place::At(va), fd, len, picture_flags(), "Picture")
+            }
+
+            /// Gives the job in this memory to the kernel. Nothing of the job before it may still run. `ta`: its TA command, if not
+            /// `build::ta(d)`.
+            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32) -> Result<Flight> {
                 let (_, rctx, sets, sync) = self.lists.as_ref().ok_or(Error::NoHandle("contexts"))?;
                 for k in 0..2 {
                     sync.set(4 + k, 0)?;
                 }
                 let (tla, tl3) = (Timeline::new(self.dev, "smelt-TA")?, Timeline::new(self.dev, "smelt-3D")?);
-                let (ta, d3) = (smelt_cmd::build::ta(d, sync.fw_addr() + 0x10).bytes(), bytes(d3));
+                let mut ta = if ta.is_empty() { smelt_cmd::build::ta(d, 0).words } else { ta.to_vec() };
+                *ta.get_mut(0xa0 / 4).ok_or_else(|| input("TA command too short"))? = sync.fw_addr() + 0x10;
+                let (ta, d3) = (bytes(&ta), bytes(d3));
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
                 let (fta, f3d) = rctx.kick(&RenderKick {
                     hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
@@ -1533,8 +1543,19 @@ impl PvrExecutor {
     /// [`run_replay`](Self::run_replay) for a finished UI job in the session kept between jobs (`uisession`), and its target prepared there:
     /// `fill` in every byte, then `before` ([`write_target`](Self::write_target)'s rows, their bytes and distance). Its limits are those of `run_replay`.
     pub fn run_ui(&self, d: &Desc, snap: &Snapshot, fill: u8, before: Option<(&[u8], usize, usize)>) -> Result<Timing, ExecError> {
-        let t = self.ui_submit(d, snap, Some(fill), before, &[])?;
+        self.run_ui_beside(d, snap, Some(fill), before, crate::uisession::Beside::default())
+    }
+
+    /// [`run_ui`](Self::run_ui) with other drivers' pictures: `beside`. Into one of them nothing is filled, and no picture is ours to read. Any
+    /// error but [`ExecError::Overlap`] and [`ExecError::Region`] ends the executor: the caller keeps the pictures for good then.
+    pub fn run_ui_beside(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, beside: crate::uisession::Beside) -> Result<Timing, ExecError> {
+        let into = beside.into.is_some();
+        let t = self.ui_give(d, snap, fill, before, &[], beside)?;
         let r = self.ui_wait(t)?;
+        if into {
+            self.ui_release(t);
+            return Ok(r);
+        }
         self.state.lock().shown = Some(t);
         Ok(r)
     }
@@ -1543,6 +1564,10 @@ impl PvrExecutor {
     /// that read its target. Its number, for [`ui_wait`](Self::ui_wait). Refused before the first call: [`ExecError::Overlap`] and
     /// [`ExecError::Region`]; any other error ends the executor.
     pub fn ui_submit(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64]) -> Result<u64, ExecError> {
+        self.ui_give(d, snap, fill, before, after, crate::uisession::Beside::default())
+    }
+
+    fn ui_give(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64], beside: crate::uisession::Beside) -> Result<u64, ExecError> {
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
@@ -1559,7 +1584,7 @@ impl PvrExecutor {
         if let Some(t) = st.shown.take() {
             ui.release(t);
         }
-        let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after });
+        let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after, beside });
         Self::ui_ended(st);
         r
     }

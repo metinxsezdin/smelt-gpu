@@ -183,6 +183,7 @@ thread_local! {
 /// A turn of this thread's begins.
 fn begin() {
     STEPS.set((Some(std::time::Instant::now()), vec![]));
+    crate::uisession::begin();
 }
 
 /// The step `name` of this thread's turn ends here.
@@ -202,7 +203,7 @@ pub fn steps() -> String {
     let (_, steps) = STEPS.take();
     let at = |name| steps.iter().position(|s| s.0 == name);
     let held: u64 = match (at("comes"), at("ends")) { (Some(a), Some(b)) if a < b => steps[a + 1..=b].iter().map(|s| s.1).sum(), _ => 0 };
-    format!("steps us: {}; Vulkan waited {held}", steps.iter().map(|(n, us)| format!("{n}={us}")).collect::<Vec<_>>().join(" "))
+    format!("steps us: {}; Vulkan waited {held};{}", steps.iter().map(|(n, us)| format!("{n}={us}")).collect::<Vec<_>>().join(" "), crate::uisession::said())
 }
 
 /// Ends the turn as untouched, whatever happens: for what never writes there, or not yet.

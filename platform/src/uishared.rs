@@ -209,7 +209,7 @@ pub struct Prepared {
 
 /// The vendor's render size with several attachments: rounded up to 8, in the TA command and in the 3D command's size words (all linear
 /// captures with 2 and 3 attachments). The target's own size stays exact.
-fn round_to_8(desc: &Desc, snap: &mut Snapshot) -> Result<Vec<u32>, No> {
+pub(crate) fn round_to_8(desc: &Desc, snap: &mut Snapshot) -> Result<Vec<u32>, No> {
     let mut up = desc.clone();
     (up.target.width, up.target.height) = (desc.target.width.next_multiple_of(8), desc.target.height.next_multiple_of(8));
     let (d3, words) = (snap.parts.get_mut("3D").filter(|w| w.len() * 4 == build::D3_BYTES), build::d3(&up).words);
@@ -222,22 +222,76 @@ fn round_to_8(desc: &Desc, snap: &mut Snapshot) -> Result<Vec<u32>, No> {
     Ok(ta)
 }
 
+/// Where pictures lie in the jobs' address spaces: a memory at the same address in every job, so that a session finds it there again
+/// (`uisession::Beside`).
+struct Places {
+    free: VaAllocator,
+    /// By the memory's number: address, bytes, and the job that last had it.
+    of: BTreeMap<u64, (u64, u64, u64)>,
+    job: u64,
+}
+
+thread_local!(static PLACES: std::cell::RefCell<Option<Places>> = const { std::cell::RefCell::new(None) });
+
+/// The thread's [`Places`], for one job.
+struct Taken(Places);
+
+impl Places {
+    fn take() -> Taken {
+        let mut p = PLACES.take().unwrap_or_else(|| Places { free: VaAllocator::new(GUEST_WINDOW.0, GUEST_WINDOW.1), of: BTreeMap::new(), job: 0 });
+        p.job += 1;
+        Taken(p)
+    }
+}
+
+impl Taken {
+    /// Where memory `id` of `size` bytes lies. Those named longest ago make room, never one of this job. None: there is none.
+    fn of(&mut self, id: u64, size: u64) -> Option<u64> {
+        let p = &mut self.0;
+        if let Some(at) = p.of.get_mut(&id).filter(|at| at.1 == size) {
+            at.2 = p.job;
+            return Some(at.0);
+        }
+        // A number stands for one memory, whose size does not change; if it did, the old place is not this one's.
+        if let Some(old) = p.of.remove(&id) {
+            p.free.free(old.0);
+        }
+        loop {
+            if let Some(va) = p.free.alloc(size, 0x1_0000) {
+                p.of.insert(id, (va, size, p.job));
+                return Some(va);
+            }
+            let (old, at) = p.of.iter().filter(|(_, at)| at.2 != p.job).min_by_key(|(_, at)| at.2).map(|(id, at)| (*id, at.0))?;
+            p.of.remove(&old);
+            p.free.free(at);
+        }
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        let empty = Places { free: VaAllocator::new(0, 0), of: BTreeMap::new(), job: 0 };
+        PLACES.set(Some(std::mem::replace(&mut self.0, empty)));
+    }
+}
+
 /// Where the partial-render program would store its tiles, whole (`passes::pr_program`: 4 tile words). Nothing is allocated there.
 fn spill(w: u32, h: u32) -> (u64, u64) {
     let (wp, hp) = (w.next_power_of_two() as u64, h.next_power_of_two() as u64);
     (uipass::spill_va(), wp * hp * 16)
 }
 
-/// The job of `ui` with `pics` in place, checked. `keep` is held as long as the kernel may use the pictures.
-pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> Result<Prepared, No> {
-    let refused = |e: &str| crate::uilive::no_of(e);
+/// Where the pictures of a pass lie in its job: the kicker of its target, what of the job is outside it, and the memories to map.
+type Laid = (ReplayKicker, Outside, Vec<(u64, Arc<HostRegion>)>);
+
+pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> Result<Laid, No> {
     let desc = match &pics.target {
         Ok(p) if (p.width, p.height) != (ui.width, ui.height) => return no("shared-size", format!("a {}x{} pass into a {}x{} picture", ui.width, ui.height, p.width, p.height)),
         Ok(p) => Some(p.target()?),
         Err(_) => None,
     };
     let mut outside = Outside { own_size: desc.is_some(), textures: BTreeMap::new(), tight: false };
-    let mut free = VaAllocator::new(GUEST_WINDOW.0, GUEST_WINDOW.1);
+    let mut places = Places::take();
     let mut mapped: BTreeMap<u64, (u64, Picture)> = BTreeMap::new();
     for (&i, p) in &pics.textures {
         let t = ui.textures.get(i).ok_or_else(|| No("ui-texture".into(), "no such texture".into()))?;
@@ -248,7 +302,7 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
             Some((va, q)) if (q.fd, q.size) == (p.fd, p.size) => *va,
             Some(_) => return no("shared-memory", format!("memory {} is told of in two ways", p.id)),
             None => {
-                let va = free.alloc(p.size, 0x1_0000).ok_or_else(|| No("shared-address".into(), format!("no {:#x} bytes free for picture {}", p.size, p.id)))?;
+                let va = places.of(p.id, p.size).ok_or_else(|| No("shared-address".into(), format!("no {:#x} bytes free for picture {}", p.size, p.id)))?;
                 mapped.insert(p.id, (va, *p));
                 va
             }
@@ -264,14 +318,29 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     if let Some(o) = mapped.values().map(|(va, p)| (*va, p.size)).chain([target]).find(|o| o.0 < s.0 + s.1 && s.0 < o.0 + o.1) {
         return no("shared-address", format!("{:#x}+{:#x} lies where a partial render would store {:#x}+{:#x}", o.0, o.1, s.0, s.1));
     }
+    Ok((kicker, outside, mapped.values().map(|(va, p)| (*va, p.region(keep))).collect()))
+}
+
+/// The job of `ui` with `pics` in place, checked. `keep` is held as long as the kernel may use the pictures.
+pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> Result<Prepared, No> {
+    let refused = |e: &str| crate::uilive::no_of(e);
+    let (kicker, outside, textures) = lay(m, ui, pics, keep)?;
+    // What still goes through the job: the texels of what is not mapped.
+    let copied = ui.textures.iter().enumerate().filter(|(i, _)| !outside.textures.contains_key(i)).map(|(_, t)| t.bytes.len() as u64).sum();
+    crate::uisession::say("texel-bytes", copied);
     lap("prepare");
+    if crate::uisession::slim() {
+        let m = crate::uisession::make_beside(m.base, &kicker, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
+        lap("build");
+        return Ok(Prepared { kicker, desc: m.desc, snap: m.job.snap, ta: m.ta, textures, checked: m.checked });
+    }
     let job = uipass::build_beside(m.base, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
     lap("build");
+    let size = (kicker.desc.target.width, kicker.desc.target.height);
     let (desc, mut snap) = kicker.finish_as(size, &job.snap, ui.load).map_err(|e| match e { Step::Refuse(e) | Step::Fault(e) => refused(&e) })?;
     lap("finish");
     let ta = if outside.own_size { round_to_8(&desc, &mut snap)? } else { vec![] };
     let checked = uipass::check_beside(m.base, &snap, &job, ui, m.pipes, &desc, &crate::pvrexec::reserved(&desc), &outside).map_err(|e| refused(&e))?;
-    let textures = mapped.values().map(|(va, p)| (*va, p.region(keep))).collect();
     lap("check");
     Ok(Prepared { kicker, desc, snap, ta, textures, checked })
 }
