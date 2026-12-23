@@ -304,7 +304,8 @@ fn block(p: &Programs, a: u64) -> Option<&[u32]> {
 /// Puts our program for `p` into `made` in place of the vendor's, if it can (`pipes.own` is None: nothing). One line in the log says which.
 pub fn replace(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) {
     let Some(mut own) = pipes.own.take() else { return };
-    let name = p.fragment.as_ref().map_or("-", |f| f.name.as_str());
+    let id = side(p)[..ID].to_string();
+    let name = format!("{id} {}", p.fragment.as_ref().map_or("-", |f| f.name.as_str()));
     let (level, began) = (own.level, std::time::Instant::now());
     // Without data asked for, only a program without data reaches our compiler.
     let made_one = if level < 2 { dataless(&pipes.programs, made) } else { Ok(()) }.and_then(|()| own.compile(p, made.colour0)).and_then(|o| put(&mut pipes.programs, made, p, &o, level));
@@ -313,8 +314,13 @@ pub fn replace(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) {
             say!("{name}: OUR program, {} words at {:#x}, entry {:#x}, tile word {:?}{}{}, in {} ms", o.program.1.len(), o.program.0, (o.entry.0 - IND) / 16, tile_word(&o.program.1),
                 if o.opaque { "" } else { ", blended" }, o.data.as_ref().map_or(String::new(), |d| format!(", {} and {} constants{}", d.0.pair.map_or("no texture".into(), |p| format!("texture {}", p.0)), d.0.block.len(), if o.near { ", OURS IN F32, OFF BY AT MOST ONE" } else { "" })), began.elapsed().as_millis());
             made.own = Some(Arc::new(o));
+            made.told = Some(format!("{id} ours"));
         }
-        Err(e) => say!("{name}: the vendor's program stays: {e}"),
+        Err(e) => {
+            say!("{name}: the vendor's program stays: {e}");
+            // The kind of the refusal; its words are in the line above, once.
+            made.told = Some(format!("{id} vendor's:{}", e.split(':').next().unwrap_or_default()));
+        }
     }
     pipes.own = Some(own);
 }
@@ -332,6 +338,9 @@ fn sha(words: &[u32]) -> String {
 fn until_end(program: &[u32]) -> &[u32] {
     &program[..program.iter().position(|&w| w == 0x8000_031c).map_or(program.len(), |i| i + 1)]
 }
+
+/// Digits of [`side`] in the log: enough to tell a run's pipelines apart, and to find one in uiown-seen.txt, whose lines begin with it.
+const ID: usize = 8;
 
 /// The fragment side of a pipeline: its function with the constants, and all of the colour state.
 fn side(p: &RecPipeline) -> String {
@@ -640,12 +649,21 @@ fn factors(ui: &Ui) -> usize {
     }).count()
 }
 
+/// The draws of each pipeline: its id, whose program (and why, if the vendor's), how many.
+fn by_pipeline(ui: &Ui) -> String {
+    let mut n: Vec<(usize, usize)> = Vec::new();
+    for d in &ui.draws {
+        match n.iter_mut().find(|x| x.0 == d.pipe) { Some(x) => x.1 += 1, None => n.push((d.pipe, 1)) }
+    }
+    n.iter().map(|&(p, k)| format!("{} x{k}", ui.pipes[p].told.as_deref().unwrap_or("?"))).collect::<Vec<_>>().join(", ")
+}
+
 /// The log's line for a submit: how much of the picture was ours to draw.
 pub fn report(pipes: &Pipes, n: u32, ui: &Ui, laid: bool, ours: &[u8]) {
     if pipes.own.is_none() { return }
     let left = ours.as_chunks::<4>().0.iter().filter(|p| u32::from_le_bytes(**p) == MARK).count();
-    say!("submit {n}: {} of {} draws with OUR program, {} of them with a factor other than 0 and 1; {}", draws(ui), ui.draws.len(), factors(ui),
-        if laid { format!("colour 0 was filled with the mark and not the earlier picture ({left} pixels of it left as they were)") } else { "no mark".into() });
+    say!("submit {n}: {} of {} draws with OUR program, {} of them with a factor other than 0 and 1; {}; {}", draws(ui), ui.draws.len(), factors(ui),
+        if laid { format!("colour 0 was filled with the mark and not the earlier picture ({left} pixels of it left as they were)") } else { "no mark".into() }, by_pipeline(ui));
 }
 
 #[cfg(test)]
@@ -728,8 +746,11 @@ pub(crate) mod tests {
         let files = crate::uicache::kept_files(&std::path::Path::new(&d).join("uicache"));
         if files.is_empty() { return println!("SKIP: no uicache") }
         let (mut out, mut all, mut taken) = (String::new(), BTreeSet::new(), BTreeSet::new());
+        let mut ids = BTreeSet::new();
         for (key, vendor, colour0) in &files {
             let Some((p, push)) = pipelines(&format!("pipelines {key}\ntextures ")).pop() else { panic!("{key}") };
+            let f = p.fragment.as_ref().unwrap();
+            ids.insert(format!("{} {} {:?} {:?} {:?} {:?}\n", &side(&p)[..ID], f.name, f.constants, p.colors, p.blends, p.write_masks));
             let Ok(o) = own.compile(&p, *colour0) else { continue };
             let line = format!("{} {} {}", side(&p), sha(until_end(vendor)), sha(&o.pixel.words));
             if !all.insert(line.clone()) { continue }
@@ -746,7 +767,12 @@ pub(crate) mod tests {
             out.push('\n');
         }
         println!("{} files, {} pipelines with a program of ours, {} of them on the list", files.len(), all.len(), taken.len());
-        if let Ok(f) = std::env::var("SMELT_SEEN_OUT") { return std::fs::write(f, out).unwrap() }
+        assert_eq!(ids.iter().map(|l| &l[..ID]).collect::<BTreeSet<_>>().len(), ids.len(), "two pipelines of the cache have one id");
+        if let Ok(f) = std::env::var("SMELT_SEEN_OUT") {
+            // FILE.ids: what each id of the log is.
+            std::fs::write(format!("{f}.ids"), ids.into_iter().collect::<String>()).unwrap();
+            return std::fs::write(f, out).unwrap();
+        }
         let listed: BTreeSet<String> = SEEN.lines().filter(|l| !l.starts_with('#')).map(String::from).collect();
         assert_eq!(listed, taken, "lines of the list that the cache or our compiler no longer gives");
     }
@@ -1055,6 +1081,13 @@ pub(crate) mod tests {
             let (ojob, desc, ours) = job(&op, &ou);
             // Those that are off by at most one are level 5's alone, on top of the others.
             let near = ou.draws.iter().filter(|d| ou.pipes[d.pipe].own.as_ref().is_some_and(|o| o.near)).count();
+            // The log's line by pipelines: every draw in it once, those of our programs as ours, no id twice.
+            let line = by_pipeline(&ou);
+            let told: Vec<(&str, &str, usize)> = line.split(", ").map(|x| { let (w, n) = x.rsplit_once(" x").unwrap(); let (id, whose) = w.split_once(' ').unwrap(); (id, whose, n.parse().unwrap()) }).collect();
+            assert_eq!(told.iter().map(|t| t.2).sum::<usize>(), ou.draws.len(), "{line}");
+            assert_eq!(told.iter().filter(|t| t.1 == "ours").map(|t| t.2).sum::<usize>(), draws(&ou), "{line}");
+            assert!(told.iter().all(|t| t.0.len() == ID && (t.1 == "ours" || t.1.starts_with("vendor's:own-"))) && told.iter().map(|t| t.0).collect::<BTreeSet<_>>().len() == told.len(), "{line}");
+            println!("OWN {name}: {line}");
             println!("OWN {name} at {level}: {} draws ours, {} with a factor other than 0 and 1, {near} in f32", draws(&ou), factors(&ou));
             // Colour x sample and iOS's factor only where the vendor's live program was read (uiown-seen.txt); others are level 5's alone, or refused.
             // ui3's is refused since then: it reads a constant of the draw, and its function was never drawn by us.
