@@ -2,6 +2,8 @@
 """genfac.py OUT: capture package: does the vendor round iOS's half factor as our programs do? (SOLVER-NOTES round 11). OUT must not exist and must lie outside
 any repository: push/tex/i_* hold metal2vulkan's modules of iOS's shaders, which never go into git.
        genfac.py --score OUT [-v]   after the run: iOS's module against our GLSL twin, pixel by pixel, and both against the two models of pred.json
+       genfac.py --forms OUT      the second package: the same shaders translated for a device with 16-bit arithmetic, which the phone is, in both ways metal2vulkan knows
+       genfac.py --score2 OUT     after its run: which of the two gives the vendor programs of iOS's live passes, word for word (LIVE), and what the pictures say
 Modules: $PVRSP/vcomp/all (every pipeline of the recording, by metal2vulkan with the runtime-floor profile). Push layouts: metal2vulkan's description of the pipeline,
 DESC (json: id -> {n: line of vcomp/all/jobs.tsv, desc}). Program: pvr/capfac.c."""
 import hashlib, json, os, re, shutil, struct, subprocess, sys
@@ -157,6 +159,106 @@ def main():
     va = sum(' va ' in x for x in lines); open(out + '/README.txt', 'w').write(README % dict(n=len(lines), va=va, dir=out)); print('%d jobs, %d failures' % (len(lines), bad)); return 1 if bad else 0
 
 
+README2 = '''capfac3 (prepared 2026-12-23, NOT run). The control of capfac2 that failed, made good. capfac2's modules were translated for a device without 16-bit arithmetic (metal2vulkan's
+runtime-floor profile), so they round with OpQuantizeToF16; the phone has shaderFloat16, and the running iDroid asks the device. Here the same shaders in both forms metal2vulkan has for such a device:
+  n_*  converted to 16 bits and back (shaderFloat16 alone)        k_*  16-bit instructions under the float controls (RTE, signed zeros, denormals, independence ALL)
+%(n)d jobs, each keeps the vendor's program; the factor is 0.9214, blending over 0. iOS must be off. No submit of ours: the vendor's driver sends them, one draw of 32 quads each.
+THE FOLDER HOLDS iOS CODE (push/tex/*/*.spv) AND, AFTER THE RUN, VENDOR CODE: never into git.
+
+THE BAR, fixed before the run: a form is the running iOS's only if its vendor programs are those of iOS's live passes word for word in ALL shaders of which one is known (%(live)s).
+If neither is, the package says nothing about the running iOS, and I say so. If both are the same, the question does not matter.
+Expected (pred.txt): aaa, col and cola round once (our arithmetic), colrgb rounds colour x texel and then the product (from the live pass both4 bad-1). The others are open.
+
+Must show: every job RESULT PASS, exit 0.
+After the run:  python3 pvr/tools/genfac.py --score2 CAPDIR
+Run:
+  export ANDROID_SERIAL=172.19.5.82:5555 PVRSP=/Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17
+  (cd %(dir)s && shasum -a 256 -c pred.sha256) && python3 pvr/sh/runcap.py %(dir)s --phone /data/local/tmp/smeltcapfac
+with the lock, PHONE-STOP and iOS check of AGENTS.md around it.
+'''
+# our name of a shader -> the pipeline id of iOS's live passes whose vendor program is known (learn4work/shmap.py)
+LIVE = dict(c_aaa='58a1c3', c_rgb='26ab8d', c_col='55b50c', c_cola='40ff82', c_colrgb='bf9623', c_id='9baacf', aaa='75c2cb', col='f97c01', cola='0148e7')
+
+
+def staged(name, colour, alpha, h, how):
+    """rows 0-15 with every product rounded to half, the texel not (how = products), or one rounding at the end (once)"""
+    if how == 'once': return model(colour, alpha, h, False)
+    out = []
+    for y in range(16):
+        c = [bits(v) for v in COL[y % 8]]
+        for x in range(W):
+            env = {'s': [f32(v / 255) for v in texel(x, y)], 'col': c}
+            def val(e, i):
+                r = None
+                for t in e.split(' * '):
+                    v = h if t == 'h' else 1.0 if t == '1.0' else (lambda a, b: env[a]['rgba'.index(b[i] if len(b) > 1 else b)])(*t.split('.'))
+                    r = v if r is None else half(f32(r * v))
+                return u8(half(r))
+            q = [val(colour, i) for i in range(3)] + [val(alpha, 0)]; out.append(q[2] | q[1] << 8 | q[0] << 16 | q[3] << 24)
+    return out
+
+
+def forms(out):
+    import gencapmix as M; out = os.path.abspath(out); d = out; F = os.path.dirname(DESC)
+    if os.path.exists(out): print('refused: %s exists' % out); return 1
+    while d != '/':
+        if os.path.exists(os.path.join(d, '.git')): print('refused: %s lies in a repository' % out); return 1
+        d = os.path.dirname(d)
+    D = json.load(open(DESC)); lines, preds, pj, bad = [], [], {}, 0
+    for s in SHAPES:
+        sid, name, bl, colour, alpha, fac = s; args, _ = layout(D[sid]); att = len(D[sid]['job'][9].split(';'))
+        for k, form in (('n', 'conv'), ('k', 'ctrl')):
+            t = '%s/push/tex/%s_%s' % (out, k, name); os.makedirs(t)
+            for a, b in (('VERTEX', 'vert'), ('FRAGMENT', 'frag')): shutil.copy('%s/%s/%s.VK_SHADER_STAGE_%s_BIT.spv' % (F, form, sid, a), '%s/tri.%s.spv' % (t, b))
+            mem = ['1:148:5f3b003c', '1:192:00000000000000000000803f0000803f'] + (['5:0:0024'] if 'dither' in name else [])
+            lines.append('%s_%s va name=%s_%s %s att=%d blend=%d clr=00000000 mem=%s dir=tex/%s_%s' % (k, name, k, name, args, att, bl, ','.join(mem), k, name))
+        if colour:
+            pj[name] = dict(once=staged(name, colour, alpha, bits(0x3b5f), 'once'), products=staged(name, colour, alpha, bits(0x3b5f), 'products'), module=model(colour, alpha, bits(0x3b5f), True))
+            n = [sum(a != b for a, b in zip(pj[name]['once'], pj[name][x])) for x in ('products', 'module')]
+            e = {'aaa': 'once', 'col': 'once', 'cola': 'once', 'c_aaa': 'once', 'c_rgb': 'once', 'c_id': 'once', 'c_col': 'once', 'colrgb': 'products'}.get(name, 'open')
+            preds.append('%s: expected %s; from "once" the picture differs in %d pixels if the products are rounded, in %d if the texel is too' % (name, e, n[0], n[1]))
+        else: preds.append('%s: open' % name)
+    preds.append('programs: one form is word for word the live one in all of ' + ', '.join(sorted(LIVE)))
+    bad += M.tool('capfac.c', os.path.join(out, 'push', 'captri')); M.finish(out, lines, preds, 'capfac3 graphics')
+    json.dump(pj, open(out + '/pred.json', 'w')); open(out + '/jobs.txt', 'w').write('# capfac3 (pvr/tools/genfac.py --forms)\n' + ''.join(x + '\n' for x in lines))
+    with open(out + '/pred.sha256', 'w') as f:
+        for x in ('pred.txt', 'pred.json'): f.write('%s  %s\n' % (hashlib.sha256(open(out + '/' + x, 'rb').read()).hexdigest(), x))
+    open(out + '/README.txt', 'w').write(README2 % dict(n=len(lines), live=', '.join(sorted(LIVE)), dir=out)); print('%d jobs, %d failures' % (len(lines), bad)); return 1 if bad else 0
+
+
+def score2(out):
+    """LIVEMAP (pickle of learn4work/shmap.py): pipeline id -> {program words: [pipeline, runs, (entry, temporaries, words)]}"""
+    import pickle, frag_fields as FF
+    pj = json.load(open(out + '/pred.json')); L = pickle.load(open(os.environ.get('LIVEMAP', P + '/learn4work/shmap.pkl'), 'rb')); ours = lambda runs: all(x.startswith(('own', 'both', 'vert')) for x in runs)
+    def program(n):
+        B = FF.load_dump('%s/out/%s.va.ta3d' % (out, n)); e = FF.words(B, 0xed00000d10, 4); d = FF.words(B, 0xda00000000 + ((e[0] & 0x7fffffff) << 4), 2); a = 0xe000000000 + (d[0] << 2); w = []
+        while 0x8000031c not in w and len(w) < 4096: w += FF.words(B, a + 4 * len(w), 16) or [0x8000031c]
+        return w[:w.index(0x8000031c) + 1], d[1]
+    for s in SHAPES:
+        n = s[1]; line = '%-10s' % n; P2 = {}
+        for k in 'nk':
+            try: w, t = program(k + '_' + n); p = struct.unpack('<8192I', open('%s/out/%s_%s.bgra' % (out, k, n), 'rb').read())
+            except Exception as e: line += ' | %s: missing (%s)' % (k, e); continue
+            P2[k] = (w, p); line += ' | %s: %d words' % (k, len(w))
+            if n in pj: line += ', off once/products/module %s' % '/'.join(str(sum(a != b for a, b in zip(p, pj[n][m]))) for m in ('once', 'products', 'module'))
+            if n in LIVE:
+                live = [list(x) for x, q in L[LIVE[n]].items() if not ours(q[1])]
+                line += ', LIVE word for word' if w in live else ', NOT the live program (%s words%s)' % (','.join(str(len(x)) for x in live), ''.join('; %d words differ' % sum(a != b for a, b in zip(x, w)) for x in live if len(x) == len(w)))
+        if len(P2) == 2: line += ' | the two forms: programs %s, pictures %s' % ('the same' if P2['n'][0] == P2['k'][0] else 'differ', 'the same' if P2['n'][1] == P2['k'][1] else 'differ')
+        print(line)
+    return 0
+
+
+def drawn(out):
+    """the fragment functions whose picture (n form) is that of one rounding (the 4,096 pixels that have a model): library | name | constants, for learn/judge.py"""
+    pj = json.load(open(out + '/pred.json')); D = json.load(open(DESC)); L = []
+    for s in SHAPES:
+        if s[1] not in pj: continue
+        p = struct.unpack('<8192I', open('%s/out/n_%s.bgra' % (out, s[1]), 'rb').read())
+        if len(pj[s[1]]['once']) == 4096 and list(p[:4096]) == list(pj[s[1]]['once']): j = D[s[0]]['job']; L.append('%s|%s|%s' % (j[4], j[5], j[6]))
+    print('\n'.join(sorted(set(L)))); return 0
+
+
 def score(out, v=False):
     pj = json.load(open(out + '/pred.json')); names = [x.split()[0][2:] for x in open(out + '/jobs.txt') if x.startswith('i_')]; pic = lambda n: struct.unpack('<%dI' % (W * H), open('%s/out/%s.bgra' % (out, n), 'rb').read())
     far = lambda a, b: max(abs((a >> 8 * i & 255) - (b >> 8 * i & 255)) for i in range(4))
@@ -171,4 +273,6 @@ def score(out, v=False):
     return 0
 
 
+if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] == '--drawn': sys.exit(drawn(os.path.abspath(sys.argv[2])))
+if __name__ == '__main__' and len(sys.argv) == 3 and sys.argv[1] in ('--forms', '--score2'): sys.exit(forms(sys.argv[2]) if sys.argv[1] == '--forms' else score2(os.path.abspath(sys.argv[2])))
 if __name__ == '__main__': sys.exit(score(os.path.abspath(sys.argv[2]), '-v' in sys.argv) if len(sys.argv) > 2 and sys.argv[1] == '--score' else main())
