@@ -22,6 +22,8 @@
 //! - `SMELT_UI_TURN=beside|into` (feature `turn`, with `SMELT_SHARED_TURN=1|instead`): a pass whose shape came out equal by copies gets a turn
 //!   with iOS's own pictures while Vulkan waits (`turn`): compared in memory of ours; `into`: once that was equal too, drawn into iOS's image,
 //!   over Vulkan's picture or, with `instead`, in Vulkan's stead. A shape that loads needs `SMELT_UI_LOAD=1` for its comparison.
+//! - `SMELT_UI_FENCES=1` (with `SMELT_UI_SESSION=1`, `SMELT_UI_SLIM=1` and two slots or more): where an equal pass samples the picture of another equal one, both are drawn once more
+//!   as a chain, the GPU waiting for the first (`uisession::chain`). `SMELT_UI_BURST` then also draws each pass in a row.
 //! - `SMELT_UI_DUMP=dir`: `last` (each job, before its submit), `first`, up to three `bad-N` and four `equal-N` with both pictures.
 //!
 //! A hang, a fault, or a poisoned device ends it for the process: no further submit, and the hook turns itself off.
@@ -831,7 +833,14 @@ struct Worker {
     lost: u32,
     bad_dumps: u32,
     good_dumps: u32,
+    /// With `SMELT_UI_FENCES=1`: passes that came out equal, for one that samples the picture of another, and the pairs drawn so.
+    drawn: std::collections::VecDeque<uisession::Drawn>,
+    chains: std::collections::BTreeSet<(String, String)>,
 }
+/// Passes kept so and their bytes; pairs of a run, and how often each is drawn by each way of waiting.
+const DRAWN_MOST: (usize, usize) = (12, 96 << 20);
+const CHAINS_MOST: usize = 16;
+const CHAIN_TIMES: usize = 6;
 
 /// Whether every pixel's first three bytes are the same.
 pub fn grey(picture: &[u8]) -> bool {
@@ -1069,6 +1078,8 @@ impl Worker {
             self.pipes.drop(&self.made[i]);
             self.used[i] = None;
         }
+        // Their programs may be gone.
+        self.drawn.clear();
         say!("the program areas are full: {} of {} pipelines make room", old.len(), self.made.len());
         self.ui.state().compiles.retain(|(_, c)| !matches!(c, Compile::Done(i) if old.iter().any(|o| o.1 == *i)));
     }
@@ -1277,6 +1288,13 @@ impl Worker {
                 }
             }
         }
+        if d.pixels == 0 && uisession::fences() {
+            let new = uisession::Drawn { submit: n, kicker: self.kicker.on(size, format), ui: pass.clone(), before: laid.clone().or(before.clone()), picture: ours.clone() };
+            if let Err(e) = self.chain(new) {
+                ui.state().end(format!("submit {n} (pass {}, {}), drawn in a chain: {e}", t.seq, p.shape), true);
+                return Ok(());
+            }
+        }
         if d.pixels == 0 && crate::uishared::wanted() && size == TARGET && !half {
             if let Err(Step::Refuse(e) | Step::Fault(e)) = crate::iosgpu::Kicker::set_format(&mut self.kicker, p.format) {
                 return Err(no_of(&e));
@@ -1284,6 +1302,27 @@ impl Worker {
             self.shared(t, &pass, &theirs, before.as_deref());
         }
         uisession::done(finished);
+        Ok(())
+    }
+
+    /// Draws `new` behind each kept pass whose picture it samples, and before each that samples its own ([`uisession::chain`]), then keeps it. An error: the kernel
+    /// said no, or a fence came late.
+    fn chain(&mut self, new: uisession::Drawn) -> Result<(), String> {
+        for k in 0..self.drawn.len() {
+            let old = &self.drawn[k];
+            for (a, b) in [(old, &new), (&new, old)] {
+                if self.chains.len() >= CHAINS_MOST || b.samples(a).is_none() { continue }
+                let shape = |d: &uisession::Drawn| format!("{}x{} {} {} {}", d.ui.width, d.ui.height, d.ui.format, d.ui.pipes.len(), d.ui.draws.len());
+                if !self.chains.insert((shape(a), shape(b))) { continue }
+                match uisession::chain(CHAIN_TIMES, &self.base, &self.pipes, a, b, self.reload.as_ref(), crate::iosgpu::UNWRITTEN) {
+                    Ok(l) => say!("submit {}: {l}", new.submit),
+                    Err(e) if e.starts_with("refused") => say!("submit {}: no chain of {} and {}: {e}", new.submit, a.submit, b.submit),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        self.drawn.push_back(new);
+        while self.drawn.len() > DRAWN_MOST.0 || self.drawn.iter().map(|d| d.bytes()).sum::<usize>() > DRAWN_MOST.1 { self.drawn.pop_front(); }
         Ok(())
     }
 
@@ -1452,7 +1491,7 @@ pub fn install() {
     let mut pipes = Pipes::default();
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, lost: 0, bad_dumps: 0, good_dumps: 0 };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, lost: 0, bad_dumps: 0, good_dumps: 0, drawn: Default::default(), chains: Default::default() };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -1574,7 +1613,7 @@ pub(crate) mod tests {
                 // Not of one colour, which would say nothing: so not ours, either.
                 if fd == 30 { b[0] = 0x5b }
                 b
-            }), lost: 0, bad_dumps: 0, good_dumps: 0 };
+            }), lost: 0, bad_dumps: 0, good_dumps: 0, drawn: Default::default(), chains: Default::default() };
         std::thread::spawn(move || w.run(from));
         (UiExec(ui.clone()), ui)
     }

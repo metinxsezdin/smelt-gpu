@@ -345,7 +345,11 @@ impl Session {
     }
 
     fn end<T>(&mut self, e: ExecError) -> Result<T, ExecError> {
-        self.over.get_or_insert_with(|| format!("{e:?}"));
+        if self.over.is_none() {
+            let sent = self.slots.iter().filter(|s| matches!(s.state, State::Flying(..))).count();
+            eprintln!("smelt-hybrid: ui session: OVER: {e:?}; {sent} jobs were with the kernel, all of them count as broken; nothing is freed and nothing more is sent");
+            self.over = Some(format!("{e:?}"));
+        }
         Err(e)
     }
 
@@ -908,7 +912,7 @@ fn pages(len: usize) -> Result<HostRegion, ExecError> {
 // ---- Jobs without what never changes ----
 
 #[cfg(feature = "hybrid")]
-pub use maker::{burst, bursts, done, make, whole, Made};
+pub use maker::{burst, bursts, chain, done, fences, make, whole, Drawn, Made};
 
 /// `uipass::build`, `ReplayKicker::finish` and `uipass::check` for the session. The first two copy 3.4 MB for each job that are the same in all of them: pm4's own
 /// memory, and the program areas, mostly empty. Here a job is built on the part of pm4 that a job's words lie in; the rest goes into a slot when that is
@@ -918,7 +922,7 @@ mod maker {
     use super::*;
     use crate::hybrid::Step;
     use crate::iosgpu::{IosBase, ReplayKicker};
-    use crate::uipass::{self, Checked, Outside, Pipes, Reload, Ui};
+    use crate::uipass::{self, Checked, Outside, Pipes, Reload, Span, Ui};
 
     /// The memory of pm4 that jobs write: the TA's state record; the pass's PDS code and data; its fixed USC programs; the stream; the 0xed entries; the texture states.
     /// A job that writes elsewhere is refused by `build` (`ui-memory`).
@@ -1006,10 +1010,16 @@ mod maker {
 
         /// The job of `ui` for `kicker`'s target. `base`: the one this was made of.
         pub fn make(&mut self, base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) -> Result<Made, String> {
+            self.make_beside(base, kicker, pipes, ui, reload, BTreeMap::new())
+        }
+
+        /// [`make`](Self::make) of a pass of whose textures these lie elsewhere (`Outside::textures`).
+        fn make_beside(&mut self, base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, textures: BTreeMap<usize, Span>) -> Result<Made, String> {
+            let outside = Outside { tight: true, textures, ..Outside::default() };
             let i = self.known(base, kicker, ui.load)?;
             let k = &self.known[i];
             let build = || -> Result<uipass::Job, String> {
-                let mut job = uipass::build_beside(&self.slim, pipes, ui, reload, &Outside { tight: true, ..Outside::default() })?;
+                let mut job = uipass::build_beside(&self.slim, pipes, ui, reload, &outside)?;
                 k.finish(&mut job)?;
                 Ok(job)
             };
@@ -1029,7 +1039,7 @@ mod maker {
             // Nothing of the job may lie where the slot has something else: the GPU-only buffers, and what the job was built without.
             let mut taken = crate::pvrexec::reserved(&desc);
             taken.extend(self.rest.iter().map(|b| (b.va, 4 * b.words.len() as u64)));
-            let checked = uipass::check(&self.slim, &job.snap, &job, ui, pipes, &desc, &taken)?;
+            let checked = uipass::check_beside(&self.slim, &job.snap, &job, ui, pipes, &desc, &taken, &outside)?;
             lap("check");
             Ok(Made { desc, job, checked })
         }
@@ -1039,13 +1049,17 @@ mod maker {
 
     /// [`Maker::make`] with this thread's, of the first `base` it is given; the executor learns what the jobs come without.
     pub fn make(base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) -> Result<Made, String> {
+        make_beside(base, kicker, pipes, ui, reload, BTreeMap::new())
+    }
+
+    fn make_beside(base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, textures: BTreeMap<usize, Span>) -> Result<Made, String> {
         MAKER.with_borrow_mut(|m| {
             let m = m.get_or_insert_with(|| {
                 let m = Maker::new(base);
                 kicker.exec.ui_rest(m.rest.clone());
                 m
             });
-            m.make(base, kicker, pipes, ui, reload)
+            m.make_beside(base, kicker, pipes, ui, reload, textures)
         })
     }
 
@@ -1068,16 +1082,17 @@ mod maker {
     pub fn burst(n: usize, base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, fill: u8, before: Option<(&[u8], usize, usize)>, ours: &[u8]) -> Result<String, String> {
         static MORE: AtomicU64 = AtomicU64::new(0);
         let (exec, e) = (&kicker.exec, |e: ExecError| format!("{e:?}"));
-        // Microseconds a job, and its steps.
-        type Round = (u64, Vec<(&'static str, u64)>, usize);
-        let round = |deep: usize, check: bool| -> Result<Round, String> {
-            let (mut wrong, mut flying) = (0, std::collections::VecDeque::new());
+        // Microseconds a job, its steps, how many pictures were wrong, and how many jobs the GPU was told to hold back. `row`: each job after the one before it.
+        type Round = (u64, Vec<(&'static str, u64)>, usize, usize);
+        let round = |deep: usize, check: bool, row: bool| -> Result<Round, String> {
+            let (mut wrong, mut held, mut last, mut flying) = (0, 0, None, std::collections::VecDeque::new());
             begin();
             mark();
             for i in 0..n + deep {
                 if flying.len() == deep || i >= n {
                     let Some(t) = flying.pop_front() else { break };
                     exec.ui_wait(t).map_err(e)?;
+                    held += exec.ui_ends(t).is_some_and(|e| e.waits > 0) as usize;
                     if check {
                         wrong += (exec.ui_picture(t, ours.len()).map_err(e)? != ours) as usize;
                     }
@@ -1085,8 +1100,9 @@ mod maker {
                 }
                 if i < n {
                     let j = make(base, kicker, pipes, ui, reload)?;
-                    let t = exec.ui_submit(&j.desc, &j.job.snap, check.then_some(fill), before.filter(|_| check), &[], !check).map_err(e)?;
+                    let t = exec.ui_submit(&j.desc, &j.job.snap, check.then_some(fill), before.filter(|_| check), last.as_slice(), !check).map_err(e)?;
                     flying.push_back(t);
+                    last = Some(t).filter(|_| row);
                     done(j.job.snap);
                     lap("free");
                 }
@@ -1099,23 +1115,132 @@ mod maker {
             // `wrote-bytes` comes with each job.
             let mut each: Vec<(&'static str, u64)> = s;
             for (k, x) in used { match each.iter_mut().find(|e| e.0 == k) { Some(e) => e.1 += x, None => each.push((k, x)) } }
-            Ok((all / n as u64, each.into_iter().map(|(k, x)| (k, x / n as u64)).collect(), wrong))
+            Ok((all / n as u64, each.into_iter().map(|(k, x)| (k, x / n as u64)).collect(), wrong, held))
         };
         let slots = exec.ui_slots();
-        let wrong = round(slots, true)?.2;
+        let wrong = round(slots, true, false)?.2;
         let pace = |r: &[Round]| {
             let all = (r.iter().map(|r| r.0).sum::<u64>() / r.len() as u64).max(1);
             let one = |r: &Round| format!("{} ({})", r.0, r.1.iter().map(|(k, us)| format!("{k}={us}")).collect::<Vec<_>>().join(" "));
             format!("{} a second, us each: {}", 1_000_000 / all, r.iter().map(one).collect::<Vec<_>>().join(", "))
         };
         let _ = exec.ui_kicks();
-        let first = round(1, false)?;
+        let first = round(1, false, false)?;
         let calls: Vec<String> = exec.ui_kicks().iter().map(|(idle, us)| format!("{idle}/{us}")).collect();
-        let many = if slots > 1 { vec![round(slots, false)?, round(slots, false)?] } else { vec![] };
-        let one = [first, round(1, false)?];
+        let many = if slots > 1 { vec![round(slots, false, false)?, round(slots, false, false)?] } else { vec![] };
+        let one = [first, round(1, false, false)?];
         let many = if many.is_empty() { String::new() } else { format!("; {slots} at once {}", pace(&many)) };
-        Ok(format!("burst: {n} times, {slots} at once: {}; for the time: one at a time {}{many}; idle before/time of the kick call, one at a time: {}; {} submits by bursts so far, not counted in SMELT_UI_MAX",
+        // The same as a chain, though none reads another's picture: what waiting costs, on the CPU and on the GPU.
+        let row = if slots > 1 && fences() {
+            let checked = round(slots, true, true)?;
+            let by = |gpu: bool| { exec.ui_fences(gpu); let r = round(slots, false, true); exec.ui_fences(true); r };
+            let (cpu, gpu) = ([by(false)?, by(true)?], [by(true)?, by(false)?]);
+            let (cpu, gpu) = ([cpu[0].clone(), gpu[1].clone()], [cpu[1].clone(), gpu[0].clone()]);
+            format!("; each after the one before, {slots} at once: {}, {} of {n} given a fence not done; the GPU waits ({} and {} of {n}) {}; the CPU waits {}",
+                if checked.2 == 0 { "ALL EQUAL".to_string() } else { format!("{} DIFFERENT", checked.2) }, checked.3, gpu[0].3, gpu[1].3, pace(&gpu), pace(&cpu))
+        } else { String::new() };
+        Ok(format!("burst: {n} times, {slots} at once: {}; for the time: one at a time {}{many}{row}; idle before/time of the kick call, one at a time: {}; {} submits by bursts so far, not counted in SMELT_UI_MAX",
             if wrong == 0 { "ALL EQUAL".to_string() } else { format!("{wrong} DIFFERENT") }, pace(&one), calls.join(" "), MORE.load(Relaxed)))
+    }
+
+    /// `SMELT_UI_FENCES=1`, with the settings that need it: what must come in order is held back by the GPU, and shadow mode draws chains ([`chain`]).
+    pub fn fences() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        slim() && *ON.get_or_init(|| Settings::from_env().fences)
+    }
+
+    /// A pass that came out equal, for a [`chain`].
+    pub struct Drawn {
+        pub submit: u32,
+        pub kicker: ReplayKicker,
+        pub ui: Ui,
+        /// The earlier picture where it loads, and its own: rows without gaps.
+        pub before: Option<Vec<u8>>,
+        pub picture: Vec<u8>,
+    }
+
+    impl Drawn {
+        /// Which of its textures is `other`'s picture, byte for byte. A picture of one colour is none.
+        pub fn samples(&self, other: &Drawn) -> Option<usize> {
+            let (o, bpp) = (&other.ui, uipass::texel_bytes(other.ui.format as u32)? as usize);
+            // Longer rows are known of these alone.
+            if ![70, 80, 115].contains(&o.format) || other.picture.chunks_exact(bpp).all(|p| *p == other.picture[..bpp]) { return None }
+            self.ui.textures.iter().position(|t| (t.format as u64, t.width, t.height, t.levels) == (o.format, o.width, o.height, 1) && *t.bytes == other.picture)
+        }
+
+        pub fn bytes(&self) -> usize {
+            self.picture.len() + self.before.as_ref().map_or(0, |b| b.len()) + self.ui.textures.iter().map(|t| t.bytes.len()).chain(self.ui.buffers.iter().map(|b| b.len())).sum::<usize>()
+        }
+    }
+
+    /// Two passes of iOS's as they hang together in a frame: `b` samples `a`'s picture, here not its copy but the memory `a` is drawn into, which holds `fill` until then.
+    /// Both are laid out, then sent one behind the other; `n` times with the GPU waiting and `n` times with the CPU waiting, in turn. What the log is to say; an error is
+    /// the end, as for any submit.
+    pub fn chain(n: usize, base: &IosBase, pipes: &Pipes, a: &Drawn, b: &Drawn, reload: Option<&Reload>, fill: u8) -> Result<String, String> {
+        const AT: u64 = smelt_kmd::import::GUEST_WINDOW.0;
+        let (exec, e) = (&a.kicker.exec, |e: ExecError| format!("{e:?}"));
+        let i = b.samples(a).ok_or("refused: ui-chain: the second samples no picture of the first's")?;
+        let bpp = |d: &Drawn| uipass::texel_bytes(d.ui.format as u32).unwrap_or(4) as usize;
+        let (row, rows) = (a.kicker.desc.target.row_pitch(), a.ui.height as u64);
+        let len = (row * rows).next_multiple_of(PAGE);
+        let ma = make(base, &a.kicker, pipes, &a.ui, reload)?;
+        let mb = make_beside(base, &b.kicker, pipes, &b.ui, reload, BTreeMap::from([(i, Span { va: AT, size: len, row: (row / bpp(a) as u64) as u32 })]))?;
+        if exec.ui_slots() < 2 { return Err("refused: ui-chain: one slot".into()) }
+        let lay = |m: &Made, d: &Drawn, after: &[u64], source: Option<Source>| {
+            let stride = d.kicker.desc.target.row_pitch() as usize;
+            exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: Some(fill), before: d.before.as_ref().map(|b| (&b[..], bpp(d) * d.ui.width as usize, stride)), after, anew: false, changes: None, source, unordered: false }).map_err(e)
+        };
+        // Whether the job's picture is the one that was equal to Vulkan's.
+        let right = |t: u64, d: &Drawn| -> Result<bool, String> {
+            let (stride, row) = (d.kicker.desc.target.row_pitch() as usize, bpp(d) * d.ui.width as usize);
+            Ok(exec.ui_picture(t, stride * d.ui.height as usize).map_err(e)?.chunks_exact(stride).zip(d.picture.chunks_exact(row)).all(|(x, y)| x[..row] == *y))
+        };
+        // First what the picture says: with a blank in the texture's place it must be another, or a job that did not wait would look right too.
+        let mut blank = b.ui.clone();
+        blank.textures[i].bytes = Arc::new(vec![fill; blank.textures[i].bytes.len()]);
+        let m = make(base, &b.kicker, pipes, &blank, reload)?;
+        let t = lay(&m, b, &[], None)?;
+        exec.ui_kick(t).map_err(e)?;
+        exec.ui_wait(t).map_err(e)?;
+        let tells = !right(t, b)?;
+        exec.ui_release(t);
+        done(m.job.snap);
+        // By who waits: wrong first and second pictures, jobs held back by the GPU, how long after a's 3D b's TA ended, and from the first kick to b's end.
+        let mut got: [(usize, usize, usize, Vec<i64>, Vec<i64>); 2] = Default::default();
+        let was = exec.ui_fences(true);
+        for k in 0..2 * n {
+            let gpu = k % 2 == 0;
+            exec.ui_fences(gpu);
+            let r = (|| {
+                let ta = lay(&ma, a, &[], None)?;
+                let tb = lay(&mb, b, &[ta], Some(Source { va: AT, len, job: ta }))?;
+                exec.ui_kick(ta).map_err(e)?;
+                exec.ui_kick(tb).map_err(e)?;
+                exec.ui_wait(tb).map_err(e)?;
+                let g = &mut got[gpu as usize];
+                g.0 += !right(ta, a)? as usize;
+                g.1 += !right(tb, b)? as usize;
+                if let (Some(x), Some(y)) = (exec.ui_ends(ta), exec.ui_ends(tb)) {
+                    g.2 += (y.waits > 0) as usize;
+                    g.3.push((y.ta as i64 - x.d3 as i64) / 1000);
+                    g.4.push((y.d3 as i64 - x.kicked as i64) / 1000);
+                }
+                exec.ui_release(ta);
+                exec.ui_release(tb);
+                Ok::<(), String>(())
+            })();
+            exec.ui_fences(was);
+            r?;
+        }
+        done(ma.job.snap);
+        done(mb.job.snap);
+        got.iter_mut().for_each(|g| { g.3.sort(); g.4.sort() });
+        let mid = |v: &[i64]| v.get(v.len() / 2).map_or("?".into(), |x| x.to_string());
+        let [cpu, gpu] = &got;
+        Ok(format!("CHAIN submit {} then {}, which samples its picture ({}x{}): {}; the GPU waits: {} of {n} given a fence not done, pictures wrong {} and {}, its TA ended {:?} us after the first's 3D, both in {} us; the CPU waits: wrong {} and {}, both in {} us; {} submits, not counted in SMELT_UI_MAX",
+            a.submit, b.submit, a.ui.width, a.ui.height,
+            match (tells, gpu.1 == 0, gpu.2) { (_, false, _) => "DIFFERENT", (false, ..) => "says nothing, a blank gives the same picture", (.., 0) => "says nothing, the first was always done", _ => "EQUAL" },
+            gpu.2, gpu.0, gpu.1, gpu.3, mid(&gpu.4), cpu.0, cpu.1, mid(&cpu.4), 4 * n + 1))
     }
 
     /// A job as the GPU has it, for a file: with what it was built without.
@@ -1588,17 +1713,65 @@ mod tests {
             let mut w = w.lock().unwrap();
             let (mut flying, mut most) = (0, 0);
             for (what, _) in &w.log { if *what == "kick" { flying += 1; most = flying.max(most) } else { flying -= 1 } }
-            assert_eq!((w.kicks.len(), w.connections, flying, most), (25, 3, 0, 3));
+            // With `SMELT_UI_FENCES=1` five rounds more.
+            let row = fences() as usize;
+            assert_eq!((w.kicks.len(), w.connections, flying, most), (25 + 25 * row, 3, 0, 3));
+            assert_eq!(w.kicks.iter().filter(|k| !k.after.is_empty()).count(), 12 * row, "all but the first of each round in which the GPU waits");
+            assert_eq!(l.contains("3 at once: ALL EQUAL, 4 of 5 given a fence not done; the GPU waits (4 and 4 of 5)"), row == 1, "{l}");
             println!("BURST {l}");
             // What is timed reads no slot back.
             let timed = l.split("for the time").nth(1).unwrap();
             assert!(timed.contains("before-kick=") && timed.contains("wrote-bytes="));
-            READ_BACK.with(|n| assert_eq!(n.get(), (4 * 3, 5), "every slot after each timed round, and the slots of the 5 checked jobs"));
+            READ_BACK.with(|n| assert_eq!(n.get(), ((4 + 4 * row) * 3, 5 + 5 * row), "every slot after each timed round, and the slots of the 5 checked jobs"));
             w.log.clear();
         }
         assert!(burst(5, &base, &k, &pipes, &ui, None, 0x5b, None, &all).unwrap().contains("5 DIFFERENT"));
         w.lock().unwrap().dead = true;
         assert!(burst(5, &base, &k, &pipes, &ui, None, 0x5a, None, &all).unwrap_err().contains("Hang") && k.exec.hung());
+        w.lock().unwrap().clear();
+    }
+
+    /// Two passes as they hang together in a frame: the second reads the first's memory, not a copy, and the fake GPU draws from there. A dead GPU is the end.
+    #[test]
+    fn a_chain_of_two_passes() {
+        let Some((dir, base)) = crate::uipass::tests::base() else { return println!("SKIP: no pm4") };
+        let Some((_, pipes, ui, ..)) = crate::uipass::tests::small(None) else { return println!("SKIP: no grabs") };
+        let (k, w) = kicker(&dir, &base);
+        w.lock().unwrap().source = smelt_kmd::import::GUEST_WINDOW.0;
+        let on = || k.on((780, 1740), smelt_cmd::desc::Format::Bgra8);
+        let n = 4 * ui.width as usize * ui.height as usize;
+        // What the fake draws: the first untouched; the second one more in the first byte than what it reads. Not of one colour, so a first byte the first pass loads.
+        let mut before = vec![0x5a; n];
+        before[0] = 0x20;
+        let mut first = ui.clone();
+        first.load = false;
+        let a = Drawn { submit: 1, kicker: on(), ui: first, before: Some(before.clone()), picture: before.clone() };
+        let mut second = ui.clone();
+        let t = &mut second.textures[1];
+        (t.format, t.width, t.height, t.levels, t.bytes) = (80, ui.width, ui.height, 1, Arc::new(before.clone()));
+        let mut picture = vec![0x5a; n];
+        picture[0] = 0x21;
+        let b = Drawn { submit: 2, kicker: on(), ui: second, before: None, picture: picture.clone() };
+        assert_eq!((b.samples(&a), a.samples(&b)), (Some(1), None));
+        let l = chain(3, &base, &pipes, &a, &b, None, 0x5a).unwrap();
+        println!("{l}");
+        assert!(l.contains("wrong 0 and 0, its TA") && l.contains("the CPU waits: wrong 0 and 0") && l.contains("13 submits"), "{l}");
+        {
+            let w = w.lock().unwrap();
+            // The blank one, then pairs: with a fence and without in turn.
+            assert_eq!(w.kicks.iter().map(|k| k.after.len()).collect::<Vec<_>>(), [0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0]);
+            // The picture is in the second's memory once, as the first's target, and its copy is not.
+            let at = smelt_kmd::import::GUEST_WINDOW.0;
+            assert!(w.kicks[2].maps.contains_key(&at) && !w.kicks[1].maps.contains_key(&at) && !w.kicks[0].maps.contains_key(&at));
+        }
+        // A picture that is another than it was is said.
+        let mut other = Drawn { picture, ..b };
+        other.picture[9] = 1;
+        assert!(chain(1, &base, &pipes, &a, &other, None, 0x5a).unwrap().contains("DIFFERENT"));
+        // A picture of one colour, or another one, is no chain.
+        assert_eq!(other.samples(&Drawn { picture: vec![0x5a; n], kicker: on(), ui: a.ui.clone(), before: None, submit: 3 }), None);
+        w.lock().unwrap().dead = true;
+        assert!(chain(1, &base, &pipes, &a, &other, None, 0x5a).unwrap_err().contains("Hang") && k.exec.hung());
         w.lock().unwrap().clear();
     }
 

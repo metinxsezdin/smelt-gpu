@@ -1633,6 +1633,11 @@ impl PvrExecutor {
         self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::with(limits, settings));
     }
 
+    /// From the next job on the GPU waits for what a job must come after, or the CPU does; it was the CPU before if the answer is false ([`Settings::fences`](crate::uisession::Settings::fences)).
+    pub fn ui_fences(&self, on: bool) -> bool {
+        self.state.lock().ui.as_mut().is_some_and(|ui| std::mem::replace(&mut ui.settings.fences, on))
+    }
+
     /// When a finished job was sent and ended. None: it is not here, or the kernel did not say.
     pub fn ui_ends(&self, t: u64) -> Option<crate::uisession::Ends> {
         self.state.lock().ui.as_ref()?.ends(t)
