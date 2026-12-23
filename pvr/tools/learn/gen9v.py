@@ -6,6 +6,7 @@ Uniforms: u at binding 3 (m: 16 words, so, b), u2 at binding 4 (16 words).
  v9_bl_*  a rectangle's corner by the mask, through a 2D affine matrix, with a colour (path blit)
  v9_rc_*  the same with both corners transformed first, grown, and the edge's ends in pixels (path rect), one step more per shader
  v9_cu_*  a cubic at two parameters, direction and its reciprocal (path cubic), in steps
+ v9_in_*  the blit with the rectangle and the colour per instance: the fetch, with 1 to 4 instances and a first one
  v9_op_*  one operation on temporaries, attributes, uniforms and constants, by operand place: two or three values stay live"""
 H = ('#version 450\nlayout(location = 0) in vec4 pos;\nlayout(location = 1) in vec4 q;\nlayout(location = 2) in vec4 c;\nlayout(set = 0, binding = 3) uniform U { mat4 m; vec4 so; vec4 b; } u;\n'
      'layout(set = 0, binding = 4) uniform U2 { vec4 a; vec4 b; vec4 c; vec4 d; } u2;\n')
@@ -21,11 +22,11 @@ PB = 'precise vec2 T = q.zw * u2.b.xy + u2.b.zw; uw = T;'
 C = 'col = c;'
 
 
-def shader(name, body, why, outs=None):
+def shader(name, body, why, outs=None, args=''):
     outs = outs or [x for x in TY if any(s.strip().startswith(x + ' =') or ' %s =' % x in s for s in body.replace('\n', ';').split(';'))]
     decl = ''.join('layout(location = %d) noperspective out %s %s;\n' % (k, TY[x], x) for k, x in enumerate(outs))
     frag = '#version 450\n' + decl.replace(' out ', ' in ') + 'layout(location = 0) out vec4 o;\nvoid main() { o = %s; }\n' % (' + '.join(WIDE[TY[x]] % x for x in outs) or 'vec4(0.25, 0.5, 0.75, 1.0)')
-    return dict(name='v9_' + name, vert=H + decl + 'void main() {\n  ' + body + '\n}\n', frag=frag, args=ARGS, why=why)
+    return dict(name='v9_' + name, vert=H + decl + 'void main() {\n  ' + body + '\n}\n', frag=frag, args=ARGS + args, why=why)
 
 
 def precise(body):
@@ -99,6 +100,10 @@ def vertex9():
             for x in ks:
                 use.append(KIND[x][at.get(x, 0)]); at[x] = at.get(x, 0) + 1
             add('op_%s_%s' % (n, ks), TMP + '\n  gl_Position = pos;\n  v = vec4(%s, e, r, t);' % (e % tuple(use)), 'operands ' + ks)
+    # The fetch side: a mask per vertex, the rest per instance (captri_stop.c, inst=N[,F]); the program must stay the one of v9_bl_*
+    for i in ('1', '2', '3', '4', '2,1', '3,1'):
+        add('in_c_' + i.replace(',', 'f'), BLIT + '\n  ' + C, 'a rectangle and a colour per instance, instances ' + i, args=' inst=' + i)
+    for n, b in (('n', BLIT), ('q', 'gl_Position = pos;\n  v = q;'), ('w', 'gl_Position = pos;\n  v = c;')): add('in_' + n, b, 'fewer attributes per instance', args=' inst=2')
     assert len({x['name'] for x in out}) == len(out)
     return out
 
