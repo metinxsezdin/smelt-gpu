@@ -59,10 +59,10 @@ pub fn target_format(mtl: u64) -> Option<Format> {
 }
 
 const GEN: u64 = 0x80_0000_0000;
-const PDS: u64 = 0xda_0000_0000;
+pub(crate) const PDS: u64 = 0xda_0000_0000;
 const USC: u64 = 0xe0_0000_0000;
 const IND: u64 = 0xed_0000_0000;
-const STREAM: u64 = 0xeb_0000_2000;
+pub(crate) const STREAM: u64 = 0xeb_0000_2000;
 const MASK40: u64 = 0xff_ffff_ffff;
 /// The images' array (metal2vulkan set 1, binding 0): 0x20 bytes an element. Ours are 2 to 127, in its first page: 0 and 1 are pm4's own
 /// entries, of its partial render.
@@ -376,7 +376,7 @@ pub fn texel_bytes(format: u32) -> Option<u32> {
 ///
 /// Formats with a linear entry seen in 3 or more captures: BGRA8, RGBA8, RGBA16F, R32F (capshare1), R8 and A8 (R8 with another swizzle), RG8
 /// (capst `a_rg8_lin`, capui1 `s_rg8_*`; nearest filter only, but the filter is the sampler's).
-fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
+pub(crate) fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
     if texel_bytes(t.format).is_none() {
         return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
     }
