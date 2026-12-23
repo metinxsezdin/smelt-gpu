@@ -1160,8 +1160,9 @@ impl Worker {
             s.counts.submitted += 1;
             s.counts.submitted
         };
-        say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners, {} addresses checked, {} of {} pipelines kept from an earlier run", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
-            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), checked.addresses,
+        let asks = uipass::Load::of(&pass.pipes, &pass.draws).unwrap_or_default();
+        say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners (at most {} of {} bytes, {} of {} tiles), {} addresses checked, {} of {} pipelines kept from an earlier run", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
+            p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), asks.corners, uipass::CORNERS_MOST, asks.tiles, uipass::TILES_MOST, checked.addresses,
             p.pipelines.iter().filter(|p| crate::uicache::has(p) == Some(true)).count(), p.pipelines.len());
         let kicked = kicker.kick_finished(&desc, &finished, laid.as_deref().or(before.as_deref()).map(|b| (b, row)));
         let kicked = match kicked {
@@ -1198,6 +1199,7 @@ impl Worker {
             // Buffers written between the end of the pass on the GPU and now.
             p.buffers.iter().zip(&buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
         };
+        let mut large = false;
         {
             let mut s = ui.state();
             if d.pixels == 0 {
@@ -1210,6 +1212,9 @@ impl Worker {
             } else {
                 s.counts.different += 1;
                 s.counts.worst = (s.counts.worst.0.max(d.pixels), s.counts.worst.1.max(d.most));
+                // A run with a rising limit: what is over its lower bound was never drawn before.
+                let (from, n) = (ui.settings.triangles.0, uipass::triangles(&p.draws));
+                large = from > 0 && n > from;
             }
         }
         if d.pixels == 0 {
@@ -1238,6 +1243,10 @@ impl Worker {
         if d.pixels > 0 && self.bad_dumps < 3 {
             self.bad_dumps += 1;
             self.dump(&format!("bad-{}", self.bad_dumps), t, Some(&finished), &pictures);
+        }
+        if large {
+            ui.state().end(format!("submit {n} (pass {}) is DIFFERENT, and larger than any pass drawn before this run", t.seq), true);
+            return Ok(());
         }
         if d.pixels == 0 && uisession::bursts() > 0 && ui.state().shapes.get(&p.shape) == Some(&1) {
             let all = kicker.picture(stride * p.height as usize).map_err(|e| No("ui-burst".into(), e))?;

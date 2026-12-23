@@ -25,6 +25,7 @@ use metal2vulkan::pipeline::{
 };
 use reims_vgpu_vulkan::offload::{self, PassRecord, PushFieldAt, PushFields, PushValue, RecAttachment, RecBuffer, RecCmd, RecFn, RecPipeline, RecSampler, RecTexture};
 use smelt_platform::uilive::{No, plan};
+use smelt_platform::uipass;
 
 /// A value of the recording (metal2vulkan docs/REPLAY-STREAM.md).
 #[derive(Clone, Debug)]
@@ -652,6 +653,25 @@ fn main() {
         row.first = row.detail.first().map(|x| x.0.clone());
         row
     }).collect();
+    {
+        // The large passes: what they ask of the parameter memory at 16 output words a corner (no compile is at hand), and which nothing else stops.
+        println!("== over 1000 triangles: step, passes, refused by nothing else, too much for uipass's bounds; most bytes of corners, most tiles");
+        let mut steps: BTreeMap<(u64, u64), [u64; 5]> = BTreeMap::new();
+        for (p, row) in used.iter().zip(&rows) {
+            let Ok(plan) = plan(&p.rec, sampled) else { continue };
+            let n = uipass::triangles(&plan.draws);
+            let tiles = plan.draws.iter().map(|d| d.instances as u64 * uipass::tiles_of(d.scissor)).sum::<u64>();
+            let step = [(0, 1000), (1000, 2000), (2000, 2500), (2500, 3000), (3000, 3300), (3300, u64::MAX)].into_iter().find(|s| n > s.0 && n <= s.1).unwrap_or_default();
+            let e = steps.entry(step).or_default();
+            let corners = n * 3 * 64;
+            e[0] += 1;
+            e[1] += row.all.iter().all(|x| x == "ui-limit: triangles") as u64;
+            e[2] += (corners > uipass::CORNERS_MOST || tiles > uipass::TILES_MOST) as u64;
+            e[3] = e[3].max(corners);
+            e[4] = e[4].max(tiles);
+        }
+        for (s, e) in &steps { println!("STEP {}-{}: {e:?}", s.0, s.1) }
+    }
     {
         // The passes whose colour 0 is RGBA16F: what lies behind it, how it begins and ends, and with what it is drawn.
         let mut n: BTreeMap<String, (usize, BTreeSet<(u64, u64)>)> = BTreeMap::new();
