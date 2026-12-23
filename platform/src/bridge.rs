@@ -331,7 +331,7 @@ mod tests {
             raster_sample_count: 1,
             depth_pixel_format: 0,
             stencil_pixel_format: 0,
-            #[cfg(feature = "ui")] write_masks: vec![], #[cfg(feature = "ui")] steps: vec![], #[cfg(feature = "ui")] push: None,
+            write_masks: vec![], steps: vec![], push: None,
         }));
         for (id, len) in [(20, 64), (21, 32)] {
             rec.buffers.insert(id, RecBuffer::new(len, move || Some(vec![0; len as usize])));
@@ -341,7 +341,7 @@ mod tests {
             RecCmd::VertexBuffer { buffer: 20, offset: 0, index: 0 },
             RecCmd::VertexBuffer { buffer: 21, offset: 0, index: 1 },
             RecCmd::FragmentTexture { texture: Some(5), index: 0 },
-            RecCmd::FragmentSampler { filters: Some([1, 1, 0]), index: 0, #[cfg(feature = "ui")] sampler: None },
+            RecCmd::FragmentSampler { filters: Some([1, 1, 0]), index: 0, sampler: None },
             RecCmd::Draw { primitive: 4, start: 0, count: 4 },
         ];
         let list = command_list(&rec).unwrap();

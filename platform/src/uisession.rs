@@ -1550,10 +1550,10 @@ mod maker {
     pub(crate) use Maker as TestMaker;
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hybrid"))]
 pub(crate) use maker::TestMaker;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hybrid"))]
 pub(crate) mod tests {
     use super::*;
 
