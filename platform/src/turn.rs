@@ -514,7 +514,9 @@ mod tests {
         };
         let s = side(&seen);
         assert_eq!(into(&c.maker(&k), &rec, &plan, &mut || make(&seen), true, &s, &CPU, false, &mut |_| Ok(())), End::Drawn);
-        assert_eq!(std::mem::take(&mut seen.lock().unwrap().order), ["take", "read", "still ours", "import 30", "import 40", "still ours", "kick", "end Drawn"]);
+        // A session brings the sources first, then the target.
+        let (one, two) = if crate::uisession::on() { ("import 40", "import 30") } else { ("import 30", "import 40") };
+        assert_eq!(std::mem::take(&mut seen.lock().unwrap().order), ["take", "read", "still ours", one, two, "still ours", "kick", "end Drawn"]);
         let s = Fake { in_time: false, ..side(&seen) };
         assert!(matches!(into(&c.maker(&k), &rec, &plan, &mut || make(&seen), true, &s, &CPU, false, &mut |_| Ok(())), End::Over(w) if w.contains("gone on")));
         // Vulkan never comes, and the time runs out as the job is built: nothing is imported or submitted, and the turn ends once.

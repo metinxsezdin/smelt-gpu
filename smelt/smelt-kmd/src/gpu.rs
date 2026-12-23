@@ -90,6 +90,10 @@ impl<'d> Fence<'d> {
     pub fn status(&self) -> Option<i32> {
         self.dev.transport().status(self.fd)
     }
+    /// Another descriptor of its sync file, for another driver to wait for: the caller's to close, or to give away. It says when the job ended, not that it drew.
+    pub fn share(&self) -> Result<i32> {
+        self.dev.transport().dup(self.fd).map_err(|errno| Error::Os { what: "dup a fence", errno })
+    }
     /// Ok when signalled within `timeout_ms`, without an error. Otherwise the device is poisoned (nothing is freed any more,
     /// the GPU may still use every buffer) and the error is returned.
     pub fn wait(&self, timeout_ms: i32) -> Result<()> {
@@ -119,6 +123,44 @@ impl<'d> Fence<'d> {
 impl Drop for Fence<'_> {
     fn drop(&mut self) {
         self.dev.transport().close(self.fd);
+    }
+}
+
+/// What a kick waits for on the GPU's side: fences of ours, open as long as this lives. Made by [`Fence::after`] alone, so no number of a closed or a foreign
+/// file can get into a kick.
+pub struct After<'f> {
+    fd: i32,
+    /// How many fences it stands for: those that were not done.
+    pub count: usize,
+    /// Merged here: closed at the end.
+    merged: Option<&'f Device>,
+}
+
+impl<'f> Fence<'f> {
+    /// `fences` for a kick to wait for: those not done yet, as one. None: all are done. An error: one of them ended with an error, or the kernel does not know it
+    /// for a fence; then nothing that needs it may be sent.
+    pub fn after(fences: &[&'f Fence<'f>]) -> Result<Option<After<'f>>> {
+        let mut all: Option<After<'f>> = None;
+        for f in fences {
+            match f.status() {
+                Some(0) => {}
+                Some(errno) if errno < 0 => return Err(Error::Fence { what: f.what, errno }),
+                Some(_) => continue,
+                None => return Err(Error::Input(format!("descriptor {} is no fence the kernel knows", f.fd))),
+            }
+            all = Some(match all {
+                None => After { fd: f.fd, count: 1, merged: None },
+                Some(a) => After { fd: f.dev.transport().merge(a.fd, f.fd).map_err(|errno| Error::Os { what: "merge fences", errno })?, count: a.count + 1, merged: Some(f.dev) },
+            });
+        }
+        Ok(all)
+    }
+}
+
+impl Drop for After<'_> {
+    fn drop(&mut self) {
+        // The kernel took its own hold in the kick.
+        if let Some(d) = self.merged { d.transport().close(self.fd) }
     }
 }
 
@@ -158,6 +200,11 @@ impl<'m> RenderContext<'m> {
     /// RGXKICKTA3D2: one TA and one 3D command (no partial render command), each with one sync update.
     /// Returns the TA and 3D fences.
     pub fn kick(&self, k: &RenderKick) -> Result<(Fence<'m>, Fence<'m>)> {
+        self.kick_after(k, None)
+    }
+
+    /// [`kick`](Self::kick), but the GPU starts the job, its TA first, when `after` is done (`hCheckFence`, pvr/GFX-NOTES.md "Making a kick wait").
+    pub fn kick_after(&self, k: &RenderKick, after: Option<&After>) -> Result<(Fence<'m>, Fence<'m>)> {
         let dev = self.mem.device();
         let blk = [k.sync.handle()];
         let (off3, val3) = ([k.update_3d.offset], [k.update_3d.value]);
@@ -174,7 +221,7 @@ impl<'m> RenderContext<'m> {
             cmd_3d: p(k.cmd_3d.as_ptr()), cmd_ta: p(k.cmd_ta.as_ptr()), name_ta: p(nta.as_ptr()), name_3d: p(n3d.as_ptr()),
             upd3d_blocks: p(blk.as_ptr().cast()), tafence_blocks: p(noblk.as_ptr().cast()),
             updta_blocks: p(blk.as_ptr().cast()), sync_pmrs: p(noblk.as_ptr().cast()),
-            check_ta: -1, check_3d: -1, tl_ta: k.ta_timeline.fd(), tl_3d: k.timeline_3d.fd(),
+            check_ta: after.map_or(-1, |a| a.fd), check_3d: -1, tl_ta: k.ta_timeline.fd(), tl_3d: k.timeline_3d.fd(),
             size_3d: k.cmd_3d.len() as u32, n_upd3d: 1, n_updta: 1, job_ref: k.job_ref,
             pr_off: k.update_pr.offset, pr_val: k.update_pr.value, size_ta: k.cmd_ta.len() as u32,
             kick_3d: 1, kick_pr: 1, kick_ta: 1,

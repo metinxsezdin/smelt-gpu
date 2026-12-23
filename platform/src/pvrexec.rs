@@ -386,6 +386,8 @@ pub(crate) mod draw {
             pub began: Instant,
             pub began_ns: u64,
             pub kick_us: u64,
+            /// How many fences the kernel was told to wait for: one that was done by then is not among them.
+            pub waits: usize,
         }
 
         fn lend<T>(x: T) -> &'static T {
@@ -452,8 +454,8 @@ pub(crate) mod draw {
             }
 
             /// Gives the job in this memory to the kernel. Nothing of the job before it may still run. `ta`: its TA command, if not
-            /// `build::ta(d)`.
-            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32) -> Result<Flight> {
+            /// `build::ta(d)`. `after`: jobs of other connections of ours that must be done first; the GPU waits for them.
+            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32, after: &[&smelt_kmd::Fence]) -> Result<Flight> {
                 let (_, rctx, sets, sync) = self.lists.as_ref().ok_or(Error::NoHandle("contexts"))?;
                 for k in 0..2 {
                     sync.set(4 + k, 0)?;
@@ -463,17 +465,27 @@ pub(crate) mod draw {
                 let mut ta = if ta.is_empty() { smelt_cmd::build::ta(d, 0).words } else { ta.to_vec() };
                 *ta.get_mut(0xa0 / 4).ok_or_else(|| input("TA command too short"))? = sync.fw_addr() + 0x10;
                 let (ta, d3) = (bytes(&ta), bytes(d3));
+                let after = smelt_kmd::Fence::after(after)?;
                 crate::uisession::lap("before-kick");
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
-                let (fta, f3d) = rctx.kick(&RenderKick { spill: None,
+                let (fta, f3d) = rctx.kick_after(&RenderKick { spill: None,
                     hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: tla, timeline_3d: tl3, job_ref: job,
-                })?;
-                Ok(Flight { ta: fta, d3: f3d, _timelines: own, began, began_ns, kick_us: began.elapsed().as_micros() as u64 })
+                }, after.as_ref())?;
+                Ok(Flight { ta: fta, d3: f3d, _timelines: own, began, began_ns, kick_us: began.elapsed().as_micros() as u64, waits: after.map_or(0, |a| a.count) })
             }
 
             pub(crate) fn new_timelines(&self) -> Result<(Timeline<'static>, Timeline<'static>)> {
                 Ok((Timeline::new(self.dev, "smelt-TA")?, Timeline::new(self.dev, "smelt-3D")?))
+            }
+
+            /// Memory of this process at `va`, for the GPU to read: another job's target.
+            ///
+            /// # Safety
+            /// As [`Ground::open`]'s target, until the buffer is dropped; for good after a hang.
+            pub(crate) unsafe fn wrap(&self, va: u64, ptr: *mut u8, len: u64) -> Result<Buffer<'static>> {
+                // SAFETY: the caller's contract.
+                unsafe { self.mem.wrap_host(Place::At(va), ptr, len, WRAP_FLAGS) }
             }
 
             /// Nothing is freed any more: a fence came too late.
@@ -797,6 +809,23 @@ pub(crate) mod draw {
                         eprintln!("smelt-hybrid: session: the GPU wrote {n} words of buffer {:#x} ({:#x} bytes): written anew each frame", k.va, 4 * k.words.len());
                     }
                 }
+            }
+
+            /// [`crate::kickopts::crowded`] for the memory as `changes` would leave it.
+            pub fn crowded(&self, d: &Desc, parts: &Snapshot, changes: &[(u64, Vec<u32>)]) -> Option<String> {
+                let rd = |a: u64, n: usize| {
+                    let k = self.kept.iter().find(|k| a >= k.va && a + 4 * n as u64 <= k.va + 4 * k.words.len() as u64)?;
+                    let at = ((a - k.va) / 4) as usize;
+                    let mut w = k.words[at..at + n].to_vec();
+                    for (va, new) in changes {
+                        for (i, x) in new.iter().enumerate() {
+                            let there = va + 4 * i as u64;
+                            if there >= a && there < a + 4 * n as u64 { w[((there - a) / 4) as usize] = *x }
+                        }
+                    }
+                    Some(w)
+                };
+                crate::kickopts::crowded(d, parts.parts.get("3D")?, &rd)
             }
 
             /// [`Session::frame`] for the very job of the frame before it but for `changes` (address, words): no compare of the
@@ -1671,10 +1700,33 @@ impl PvrExecutor {
     /// that read its target. Its number, for [`ui_wait`](Self::ui_wait). Refused before the first call: [`ExecError::Overlap`] and
     /// [`ExecError::Region`]; any other error ends the executor.
     pub fn ui_submit(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64], anew: bool) -> Result<u64, ExecError> {
-        self.ui_give(d, snap, fill, before, after, anew, crate::uisession::Beside::default())
+        self.ui_send(&crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap), source: None, onto: None, unordered: false, beside: crate::uisession::Beside::default() })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ui_give(&self, d: &Desc, snap: &Snapshot, fill: Option<u8>, before: Option<(&[u8], usize, usize)>, after: &[u64], anew: bool, beside: crate::uisession::Beside) -> Result<u64, ExecError> {
+        self.ui_send(&crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap), source: None, onto: None, unordered: false, beside })
+    }
+
+    /// [`ui_submit`](Self::ui_submit) of a job that may also read another's target ([`Job::source`](crate::uisession::Job::source)).
+    pub fn ui_send(&self, j: &crate::uisession::Job) -> Result<u64, ExecError> {
+        let t = self.ui_lay(j)?;
+        self.ui_kick(t, j.beside.ask)?;
+        Ok(t)
+    }
+
+    /// Gives the oldest job that is laid out to the kernel, if `ask` lets it go ([`Session::kick`](crate::uisession::Session::kick)).
+    pub fn ui_kick(&self, t: u64, ask: Option<&crate::uisession::Ask>) -> Result<(), ExecError> {
+        let mut st = self.state.lock();
+        let Some(ui) = st.ui.as_mut() else { return Err(ExecError::Hung) };
+        let r = ui.kick(t, ask);
+        Self::ui_ended(&mut st);
+        r
+    }
+
+    /// The first half of [`ui_send`](Self::ui_send): everything but the kick.
+    pub fn ui_lay(&self, j: &crate::uisession::Job) -> Result<u64, ExecError> {
+        let d = j.desc;
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
@@ -1691,7 +1743,7 @@ impl PvrExecutor {
         if let Some(t) = st.shown.take() {
             ui.release(t);
         }
-        let r = ui.submit(&self.transport, &crate::uisession::Job { desc: d, snap, fill, before, after, anew, changes: crate::uipool::changes(snap), beside });
+        let r = ui.lay(&self.transport, j);
         Self::ui_ended(st);
         r
     }
@@ -1708,6 +1760,27 @@ impl PvrExecutor {
     pub fn ui_rest(&self, rest: std::sync::Arc<Vec<smelt_cmd::snap::Buf>>) {
         let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
         self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::new(limits)).rest = rest;
+    }
+
+    /// A session with these settings and not the environment's, before the first job: for a tool that says itself what it runs.
+    pub fn ui_with(&self, settings: crate::uisession::Settings) {
+        let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
+        self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::with(limits, settings));
+    }
+
+    /// See [`Session::fence`](crate::uisession::Session::fence).
+    pub fn ui_fence(&self, t: u64) -> Result<i32, ExecError> {
+        self.state.lock().ui.as_ref().ok_or(ExecError::Hung)?.fence(t)
+    }
+
+    /// From the next job on the GPU waits for what a job must come after, or the CPU does; it was the CPU before if the answer is false ([`Settings::fences`](crate::uisession::Settings::fences)).
+    pub fn ui_fences(&self, on: bool) -> bool {
+        self.state.lock().ui.as_mut().is_some_and(|ui| std::mem::replace(&mut ui.settings.fences, on))
+    }
+
+    /// When a finished job was sent and ended. None: it is not here, or the kernel did not say.
+    pub fn ui_ends(&self, t: u64) -> Option<crate::uisession::Ends> {
+        self.state.lock().ui.as_ref()?.ends(t)
     }
 
     /// How many jobs the UI passes' session takes at once.
@@ -1809,6 +1882,9 @@ impl PvrExecutor {
         if let Some(why) = draw::job::lost(d, snap, &tex) {
             return Err(ExecError::Overlap(why));
         }
+        if let Some(why) = snap.parts.get("3D").and_then(|w| crate::kickopts::crowded(d, w, &|a, n| snap.find(a, n).map(|(i, k)| snap.bufs[i].words[k..k + n].to_vec()))) {
+            return Err(ExecError::Overlap(why));
+        }
         if !st.session.as_ref().is_some_and(|s| s.fits(d, snap)) {
             if st.sessions >= self.max_sessions {
                 return Err(ExecError::Region(format!("{} sessions made: the layout keeps changing", st.sessions)));
@@ -1907,6 +1983,9 @@ impl PvrExecutor {
         let mut st = self.state.lock();
         if st.hung {
             return Err(ExecError::Hung);
+        }
+        if let Some(why) = st.session.as_ref().and_then(|s| s.crowded(d, parts, changes)) {
+            return Err(ExecError::Overlap(why));
         }
         let tex: Vec<_> = textures.iter().map(|(va, h)| h.tex(*va)).collect();
         Self::bring(&mut st, &tex)?;

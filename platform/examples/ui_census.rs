@@ -805,18 +805,29 @@ fn frames(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
     let deps = |f: &[Job]| -> Vec<Vec<usize>> {
         (0..f.len()).map(|i| (0..i).filter(|&j| f[i].reads.contains(&f[j].writes) || f[j].writes == f[i].writes || f[j].reads.contains(&f[i].writes)).collect()).collect()
     };
-    // The frame's end: `fences`: the GPU waits for a dependency, and the CPU for a free slot alone; else the CPU waits before the kick.
-    let time = |f: &[Job], slots: usize, fences: bool, texels: bool| -> f64 {
-        let d = deps(f);
+    // The frame's end: `fences`: the GPU waits for a dependency, and the CPU for a free slot alone; else the CPU waits before the kick. `row`: every pass waits for the one
+    // before it. `cores`: threads that make jobs; the kicks stay in order, on one. The numbers (us) are the phone's with iOS on: making and the kick call from fen2's rows,
+    // three at once, the GPU waiting (12 rounds of passes that read little, 8 of others): the medians, with `slow` the upper quarter. The latency of a job alone: sess14's, `slow`:
+    // sess15's one at a time. How long the GPU is busy behind another job: a full-screen pass from fence2 (iOS off: 456 to 749); with smaller ones a guess near Vulkan's, 0.42 to
+    // 0.47 ms a pass over frames of 8 or 9 (gpu-host's own count, fps-safe, fps-half, all5).
+    let time = |f: &[Job], slots: usize, fences: bool, texels: bool, cores: usize, row: bool, slow: bool| -> f64 {
+        let d = if row { (0..f.len()).map(|i| i.checked_sub(1).into_iter().collect()).collect() } else { deps(f) };
         let (mut cpu, mut gpu) = (0.0f64, 0.0f64);
+        let mut makers = vec![0.0f64; cores];
         let mut end = vec![0.0f64; f.len()];
         for (i, j) in f.iter().enumerate() {
-            let (make, kick) = (if j.full { 700.0 } else { 550.0 } + if texels && j.big { 1300.0 } else { 0.0 }, 120.0);
-            let (busy, latency) = if j.full { (700.0, 1100.0) } else { (350.0, 750.0) };
-            if i >= slots { let mut e: Vec<f64> = end[..i].to_vec(); e.sort_by(f64::total_cmp); cpu = cpu.max(e[i - slots]) }
-            cpu += make;
+            let copies = texels && j.big;
+            let (make, kick) = match (copies, slow) { (false, false) => (445.0, 250.0), (false, true) => (580.0, 345.0), (true, false) => (1860.0, 385.0), (true, true) => (2155.0, 515.0) };
+            let (busy, latency) = if j.full { (590.0, if slow { 1400.0 } else { 1100.0 }) } else { (390.0, if slow { 1200.0 } else { 850.0 }) };
+            let m = (0..cores).min_by(|&a, &b| makers[a].total_cmp(&makers[b])).unwrap_or(0);
+            let mut from = makers[m];
+            if i >= slots { let mut e: Vec<f64> = end[..i].to_vec(); e.sort_by(f64::total_cmp); from = from.max(e[i - slots]) }
+            makers[m] = from + make;
+            cpu = cpu.max(makers[m]);
             if !fences { cpu = d[i].iter().map(|&k| end[k]).fold(cpu, f64::max) }
             cpu += kick;
+            // One thread does it all.
+            if cores == 1 { makers[m] = cpu }
             let ready = d[i].iter().map(|&k| end[k]).fold(cpu, f64::max);
             // Behind others the GPU goes on at once; alone, or after a wait for a dependency, it takes the latency.
             let start = ready.max(gpu);
@@ -825,18 +836,24 @@ fn frames(w: &World, used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
         }
         end.iter().copied().fold(0.0, f64::max)
     };
+    // The model held to what was measured: rows of 16 passes that read little, 3 slots.
+    let same: Vec<Job> = (0..16).map(|_| Job { reads: vec![], writes: 0, full: true, big: false, taken: true }).collect();
+    let pace = |fences, slow| 16e6 / time(&same, 3, fences, false, 1, true, slow);
+    println!("FRAMES check: a row of 16 full-screen passes: GPU waits {:.0} to {:.0} a second (fen2, six shapes of all sizes: 484 to 2659, median 974), CPU waits {:.0} to {:.0} (237 to 1600, 527)", pace(true, true), pace(true, false), pace(false, true), pace(false, false));
     println!("FRAMES {} with a pass; passes a frame -> frames, deps: passes that wait for another, chain: longest, then the model's ms a frame", all.len());
     for (lo, hi) in [(1, 5), (6, 9), (10, 12), (13, 20), (21, 27), (28, 33), (34, 60), (61, 1000)] {
         let v: Vec<&Vec<Job>> = all.values().filter(|f| (lo..=hi).contains(&f.len())).collect();
         if v.is_empty() { continue }
         let mut col = |f: &dyn Fn(&[Job]) -> f64| median(&mut v.iter().map(|x| f(x)).collect());
         let chain = |f: &[Job]| { let d = deps(f); let mut c = vec![1usize; f.len()]; for i in 0..f.len() { c[i] = 1 + d[i].iter().map(|&k| c[k]).max().unwrap_or(0) } c.into_iter().max().unwrap_or(0) as f64 };
-        println!("FRAMES {lo:3}-{hi:<4} {:5} frames; taken {:.0}%, full-screen {}, over 4 MB {}; deps {}, chain {}; one at a time {:.1}; 3 slots {:.1}; 3 slots, GPU waits {:.1}; without texel copies: one {:.1}, 3 {:.1}, 3 GPU waits {:.1}, 6 GPU waits {:.1}",
+        println!("FRAMES {lo:3}-{hi:<4} {:5} frames; taken {:.0}%, full-screen {}, over 4 MB {}; deps {}, chain {}",
             v.len(), 100.0 * v.iter().flat_map(|f| f.iter()).filter(|j| j.taken).count() as f64 / v.iter().map(|f| f.len()).sum::<usize>() as f64,
             col(&|f| f.iter().filter(|j| j.full).count() as f64), col(&|f| f.iter().filter(|j| j.big).count() as f64),
-            col(&|f| deps(f).iter().filter(|d| !d.is_empty()).count() as f64), col(&chain),
-            col(&|f| time(f, 1, false, true)) / 1e3, col(&|f| time(f, 3, false, true)) / 1e3, col(&|f| time(f, 3, true, true)) / 1e3,
-            col(&|f| time(f, 1, false, false)) / 1e3, col(&|f| time(f, 3, false, false)) / 1e3, col(&|f| time(f, 3, true, false)) / 1e3, col(&|f| time(f, 6, true, false)) / 1e3);
+            col(&|f| deps(f).iter().filter(|d| !d.is_empty()).count() as f64), col(&chain));
+        for (name, slots, fences, texels, cores, row) in [("one at a time", 1, false, true, 1, true), ("3 slots, CPU waits", 3, false, true, 1, false), ("3 slots, GPU waits", 3, true, true, 1, false), ("one chain, CPU waits", 3, false, true, 1, true),
+            ("one chain, GPU waits", 3, true, true, 1, true), ("one chain, CPU waits, no texel copies", 3, false, false, 1, true), ("one chain, GPU waits, no texel copies", 3, true, false, 1, true), ("the same, 6 slots, 2 cores", 6, true, false, 2, true)] {
+            println!("FRAMES     {name}: {:.1} to {:.1} ms", col(&|f| time(f, slots, fences, texels, cores, row, false)) / 1e3, col(&|f| time(f, slots, fences, texels, cores, row, true)) / 1e3);
+        }
     }
 }
 

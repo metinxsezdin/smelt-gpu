@@ -1299,7 +1299,12 @@ pub fn air_func(
     formats: &[(u32, u32)],
     live: Option<&[String]>,
 ) -> Result<(Func, Layout), Error> {
-    let (f, refused) = crate::lower::lower_collect(&crate::lower::specialize_with(blob, entry, consts)?);
+    let e = crate::lower::specialize_with(blob, entry, consts)?;
+    // Half2 25, Half4 27: a half that comes as one is only moved.
+    if let Some(k) = crate::lower::half_inputs(&e).into_iter().find(|k| formats.iter().any(|f| f.0 == *k && !matches!(f.1, 25 | 27))) {
+        return Err(unsup(format!("half-rounding: attribute {k} is a half in the shader and not in the vertex format")));
+    }
+    let (f, refused) = crate::lower::lower_collect(&e);
     let f = f?;
     if let Some(r) = refused.first() {
         return Err(unsup(r.clone()));

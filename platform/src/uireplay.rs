@@ -450,7 +450,13 @@ mod tests {
         assert_eq!(bytes(&b) - bytes(&s.job), PAGES);
         for x in &s.job.bufs { assert_eq!(held(&b, x.va, 4 * x.words.len()).unwrap(), x.words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>()) }
         one.kick_finished(&k.desc, &a, Some((&theirs, ROW))).map_err(|_| ()).unwrap();
-        show(&mut two, &s, one.exec.target_view(PAGES).unwrap()).map_err(|_| ()).unwrap();
+        let shown = show(&mut two, &s, one.exec.target_view(PAGES).unwrap());
+        if crate::uisession::on() {
+            // The first's picture lies in the session, not where the second would look: refused by name, and nothing sent.
+            assert!(matches!(shown, Err(Step::Refuse(e)) if e.starts_with("chain-session")) && lb.lock().unwrap().kicks == 0);
+            return;
+        }
+        shown.map_err(|_| ()).unwrap();
         let (la, lb) = (la.lock().unwrap(), lb.lock().unwrap());
         assert_eq!((la.kicks, lb.kicks), (1, 1));
         let target = la.wraps.iter().find(|w| w.1 == k.desc.layout.image).unwrap();
