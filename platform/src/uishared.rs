@@ -1420,7 +1420,9 @@ pub(crate) mod tests {
         // Whether the turn is still ours is asked last, however long the imports took.
         let (one, two) = if crate::uisession::on() { ("import 40", "import 30") } else { ("import 30", "import 40") };
         assert_eq!(order, ["wait", one, two, "wait", "kick", "done Drawn"]);
-        assert_eq!(seen.lock().unwrap().imported, [(TARGET_FD, RELOCATED_TARGET_VA, 0x55_0000), (SOURCE_FD, GUEST_WINDOW.0, 0x2000)]);
+        let mut imported = seen.lock().unwrap().imported.clone();
+        imported.sort();
+        assert_eq!(imported, [(TARGET_FD, RELOCATED_TARGET_VA, 0x55_0000), (SOURCE_FD, GUEST_WINDOW.0, 0x2000)]);
         assert!(k.exec.target_bytes(ROOM as usize).unwrap().iter().all(|&b| b == 0x11), "our own target is not touched");
         // Refused: nothing submitted, and the turn ends at once.
         let refused = |c: &Case, equal: bool, drew: bool, gives: Result<(), String>| {
