@@ -4,7 +4,7 @@
 //! - `SMELT_UI_VERT=1` to `4`: on. Anything else: this file does nothing.
 //!   `1`: position times the matrix, and a colour moved (the program HM1 ran on the GPU as ours). `2`: also one scaled coordinate alone.
 //!   `3`: every form a capture holds whole (`vertex::VertexProgram::doutu_hi`): the matrix alone, two coordinates, coordinates and colour, and
-//!   coordinates the fragment reads with perspective. `4`: also what our compiler makes group by group (`vgen::select`): path blit, path rect, sdf filter.
+//!   coordinates the fragment reads with perspective. `4`: also what our compiler makes group by group (`vgen::select`): path blit, sdf filter (path rect compiles, its instance record is no captured one).
 //!   Every multiply and add is rounded by itself where the shader states them so (`vgen::apart_of`), as iOS's shaders do through Vulkan: the same bits.
 //! - `SMELT_UI_AIR=dir`: iOS's metallibs, as for `uiown`.
 //!
@@ -132,6 +132,12 @@ impl Instances {
             words += a.words as u32;
         }
         (first.offset % 4 == 0 && first.stride % 4 == 0 && first.offset + 4 * words <= first.stride).then_some(Instances { slot: first.binding, stride: first.stride, offset: first.offset, words })
+    }
+
+    /// Whether captures show such a fetch: records of 24 bytes, 4 or 6 words of each (learn9 `v9_in_q`, `v9_in_n`, `v9_in_c_*`). path_rect's 5 words of 20 bytes are not among them.
+    fn captured(&self) -> Result<(), String> {
+        if self.stride == 24 && matches!(self.words, 4 | 6) { return Ok(()) }
+        Err(format!("vert-instances: {} words of each {}-byte record: captures show 4 and 6 of 24", self.words, self.stride))
     }
 
     /// The vertex PDS data but for the buffers and the start's address.
@@ -285,6 +291,7 @@ impl Vert {
                             Ok(q) => {
                                 q.check().map_err(|e| format!("vert-compile: {e}"))?;
                                 let Some(fetch) = vendors(&q.fetch).or_else(|| Instances::of(&q.fetch).map(Fetch::Instances)) else { why = "vert-fetch: attributes of another kind".into(); continue };
+                                if let Fetch::Instances(i) = &fetch { if let Err(e) = i.captured() { why = e; continue } }
                                 found.push(Candidate { words: q.words, hi: q.doutu_hi, outputs: q.outputs as u32, varyings: q.varyings.iter().map(|v| v.comps).collect(), registers: q.registers as u32,
                                     data: Data { block: q.block, reg: vgen::BLOCK_REG as u32 }, live, fetch, captured: false });
                             }
@@ -785,6 +792,42 @@ mod tests {
     }
 
     /// Each reason not to take a pipeline has a name, leaves the vendor's program, and places nothing.
+    /// The fetch with instances is the vendor's: code, data and the vertex block's size word of the captures that load a rectangle, or a rectangle and a colour, per instance. Addresses, sizes
+    /// and the stride of the per-vertex buffer are the draw's and left out.
+    #[test]
+    fn the_fetch_by_instances_is_the_vendors() {
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
+        let mut n = 0;
+        for (name, words) in [("n", 4), ("q", 4), ("c_1", 6), ("c_2", 6), ("c_3", 6), ("c_4", 6), ("c_2f1", 6), ("c_3f1", 6)] {
+            let Ok(d) = std::fs::read(std::path::Path::new(&sp).join(format!("learn9/out/v9_in_{name}.va.ta3d"))) else { println!("SKIP {name}"); continue };
+            let (mut o, mut b) = (0, vec![]);
+            while o + 24 <= d.len() {
+                let q = |i: usize| u64::from_le_bytes(d[o + i..o + i + 8].try_into().unwrap());
+                b.push((q(0), o + 24, q(8) as usize));
+                o += 24 + q(8) as usize;
+            }
+            let rd = |a: u64| b.iter().find(|x| x.0 <= a && a + 4 <= x.0 + x.2 as u64).map(|x| { let i = x.1 + (a - x.0) as usize; u32::from_le_bytes(d[i..i + 4].try_into().unwrap()) });
+            let s: Vec<u32> = (0..64).map_while(|i| rd(0xeb_0000_2000 + 4 * i)).collect();
+            let v = &s[s.windows(2).position(|w| w[0] >> 24 == 8 && w[0] & 0xff_0000 != 0 && w[1] & 0xffff_00ff == 0x0402_0000).unwrap()..][..6];
+            let code: Vec<u32> = (0..3).map(|k| rd(PDS + (v[2] as u64 & 0xff_ffff) * 16 + 4 * k).unwrap()).collect();
+            assert_eq!(code, TWO_FETCHES[..3], "{name}");
+            let i = Instances { slot: 1, stride: 24, offset: 0, words };
+            assert!(i.captured().is_ok());
+            let hi = rd(PDS + v[4] as u64 + 4 * 15).unwrap();
+            let want = i.data(hi);
+            assert_eq!(v[3], size(4 + words, want.len()), "{name}: size word");
+            let mut got: Vec<u32> = (0..want.len() as u64).map(|k| rd(PDS + v[4] as u64 + 4 * k).unwrap()).collect();
+            let mut mine = want.clone();
+            // Stride 0, {address, size} twice, the start.
+            for k in [0, 2, 3, 4, 8, 9, 10, 14] { (got[k], mine[k]) = (0, 0) }
+            assert_eq!(got, mine, "{name}");
+            // The start's control, zero, behind them.
+            assert_eq!(rd(PDS + v[4] as u64 + 4 * want.len() as u64), Some(0), "{name}");
+            n += 1;
+        }
+        println!("VERT {n} of 8 captures have our fetch by instances");
+    }
+
     #[test]
     fn what_we_do_not_take_is_named() {
         assert!(read(None, Some("x")).unwrap().is_none() && read(Some("0"), None).unwrap().is_none());
@@ -817,6 +860,13 @@ mod tests {
         let mut q = p.recs[i].clone();
         q.vertex_layout = None;
         assert!(v.compile(&q).err().unwrap().starts_with("vert-compile"));
+        // Without a vertex descriptor and a function by instances: the blit's record is a captured one, the rectangle's is not.
+        let mut general = vert("4").unwrap();
+        let mut path = |name: &str| { let mut r = q.clone(); let f = Arc::make_mut(&mut r.vertex); f.name = name.into(); f.constants.clear(); general.compile(&r).map(|c| c.len()) };
+        assert!(path("path_blit_vert_lph").is_ok_and(|n| n > 0));
+        let e = path("path_rect_vert_lph").unwrap_err();
+        println!("VERT refused: {e}");
+        assert!(e.starts_with("vert-instances: 5 words of each 20-byte"));
         let mut q = p.recs[i].clone();
         Arc::make_mut(&mut q.vertex).library_hash = Some([7; 32]);
         assert!(v.compile(&q).err().unwrap().starts_with("own-library: 0707"));

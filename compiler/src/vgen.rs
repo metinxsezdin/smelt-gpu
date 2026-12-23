@@ -331,7 +331,8 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
     })?
 }
 
-/// The start's high word for so many temporaries: they come in twos (0 to 3 temporaries in 411 captured vertex programs).
+/// The start's high word for so many temporaries: they come in twos (0 to 3 temporaries in the 411 captured vertex
+/// programs whose groups all read; iOS's live ones have 16, 17, 21 and 25 and the start says 16, 18, 22 and 26).
 pub fn high(temporaries: u8) -> u32 {
     2 * (temporaries as u32).div_ceil(2)
 }

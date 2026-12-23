@@ -547,11 +547,11 @@ Recording run1 (`compiler/tools/census.py RUN --vertex`, 135,490 binds) and the 
 | the same, none (colour alone) | 9.4 % | 66 | yes |
 | the same, 53 and 54 (two coordinates) | 4.5 % | 16 | yes (new) |
 | the same, constant 3 | 0.3 % | 0 | no: depth or point-size output |
-| `path_blit`, `path_cubic`, `path_rect` | 18.5 % | 0 | no: arithmetic on temporaries |
+| `path_blit`, `path_cubic`, `path_rect` | 18.5 % | 0 | then no; since `vgen` path_blit at level 4 (last section) |
 | `downsample_blur_vert_lph`, `std_vert1_lph` | 7.3 % | 57 | yes, the same forms |
 | `displayPresentVertex` | 1.4 % | 82 | no library in the recording; attribute-less |
 | `variable_blur_vert_lph` | 1.4 % | 13 | yes, the form with two coordinates |
-| `sdf_filter_vert_lph`, `std_vert0_lph` | 2.1 % | 16 | no |
+| `sdf_filter_vert_lph`, `std_vert0_lph` | 2.1 % | 16 | then no; since `vgen` sdf_filter at level 4 (last section) |
 
 ### The forms (`vertex.rs` `captured_start`, test `ios_shapes_are_whole_captures`)
 Position = matrix * R0-R3, stored first, then 0 to 2 scaled coordinates, then at most one half4. Six forms, each equal **word for word** to the vendor's compile of an
@@ -633,8 +633,11 @@ This explains what vertex.rs copied: M1's word 2, the bits 20-23 before a scaled
   additions for the matrix, 2 and 2 for a coordinate, no fused one), so `uivert` uses these now. The fused ones stay for a shader that states fused operations.
 - **Everything else** (`select`): results go to fetched registers nobody reads any more, then to temporaries; waits and marks by the rules of the table above; `check` holds the finished program to them
   once more. Against the shader's own IR in software: path blit and path rect on 200 inputs each, 2,167 random programs, the same bits. Not the vendor's words, and not run on the GPU yet.
-- **Start's high word**: temporaries in twos (0, 1, 2, 3 temporaries give 0, 2, 2, 4; 411 programs), not one by one as the table above says.
+- **Start's high word**: temporaries in twos (0, 1, 2, 3 temporaries give 0, 2, 2, 4; 411 programs), not one by one as the table above says. 60 more programs have integer groups the decoder does not
+  read; the temporaries that do show there never exceed the word. iOS's live programs agree higher up: 16, 17, 21, 25 give 16, 18, 22, 26.
 - **Instance rate** (`v9_in_*`): the second fetch word has bit 15, the data have both strides, {address, size} and control of each; the draw record has the instances in word 1 and the first instance in word
-  3. The data are the same for 2, 3 and 4 instances. `uivert` fetches a mask per vertex from a page of ours and the record per instance; more than 256 vertices are refused.
+  3. The data are the same for 1 to 4 instances and for a first instance. `uivert` fetches a mask per vertex from a page of ours and the record per instance; more than 256 vertices are refused.
+  Code, data and the block's size word equal 8 captures (test `the_fetch_by_instances_is_the_vendors`). They show 4 and 6 words of 24-byte records, which is path blit without and with its colour. path rect
+  loads 5 words of 20 bytes: refused as `vert-instances`; a capture with that record is wanted. It has been compiled and run in software only, never made into a job.
 - **Halves**: arithmetic in half in a vertex function is refused (`half-rounding`), a half from a float vertex format too. iOS's functions here only move halves.
-- Dumped passes (2026-12-23 05:50): 804 of 812 draws at level 4, all but `std_vert0` (6, not lowered) and two that keep the colour's alpha alone. path_rect is in one dump, which the test cannot make again.
+- Dumped passes (2026-12-23 05:50): 804 of 812 draws at level 4, all but `std_vert0` (6, not lowered) and two that keep the colour's alpha alone. These are draws. Of the recording's binds path blit has 9.4 %, path cubic 4.6 % and path rect 4.6 %; only the first is ours.
