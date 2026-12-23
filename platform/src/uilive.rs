@@ -2043,7 +2043,7 @@ pub(crate) mod tests {
                 assert_eq!(s.shapes.values().sum::<u32>(), n);
                 drop(s);
                 // A pixel off opens nothing; an equal one its own size alone.
-                assert!(ui.state().equal_in_place.len() == (n >= 3) as usize);
+                assert_eq!(ui.state().equal_in_place.len(), (writes && n >= 3) as usize);
                 if n == 2 {
                     let mut p = plan(&c.rec, sampled).unwrap();
                     // The picture that was off barred the shape.
@@ -2060,6 +2060,11 @@ pub(crate) mod tests {
                     assert_eq!(ui.turned(9000, &c.rec, aside), Some(After), "barred");
                     let mut s = ui.state();
                     (s.turn, s.barred) = (Turn::Idle, Default::default());
+                }
+                if !writes {
+                    let mut s = ui.state();
+                    s.equal_shapes.insert(plan(&c.rec, sampled).unwrap().shape);
+                    s.barred.clear();
                 }
             }
         }

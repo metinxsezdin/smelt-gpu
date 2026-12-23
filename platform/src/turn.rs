@@ -623,6 +623,18 @@ mod tests {
         assert!(matches!(end, End::Compared(d, Sources::Same, _) if d.pixels == 1), "{end:?}");
         assert_eq!(seen.lock().unwrap().order, ["take", "still ours", "import 50", "still ours", "kick", "end Untouched"]);
         assert_eq!(seen.lock().unwrap().imported.last().unwrap().2, 0x40_0000);
+        // A kept copy that iDroid found stale as the turn's commands went: no job, and Vulkan draws.
+        let stale = Late::default();
+        stale.recorded(reims_vgpu_vulkan::offload::LateBytes::new(bytes.as_ptr() as usize, bytes.len(), row, bytes.clone()).with_dmabuf(Some(dmabuf(0, 0x40_0000))));
+        stale.fail("the source changed");
+        let mut bad = (*rec).clone();
+        bad.textures.get_mut(&3).unwrap().late = Some(stale);
+        let bad = Arc::new(bad);
+        let s = Fake { drew: false, ..side(&seen) };
+        let kicks = seen.lock().unwrap().kicks.len();
+        let end = into(&c.maker(&k), &bad, &plan, &mut || Ok(Ui { textures: textures(&bad, &plan)?, ..ui.clone() }), true, &s, &CPU, false, &mut |_| panic!());
+        assert_eq!(class(end), "ui-copy");
+        assert_eq!((seen.lock().unwrap().kicks.len(), s.ends.borrow().as_slice()), (kicks, &[TurnEnd::Untouched][..]));
         // Not where a page of an address would be missing, or the memory ends: then it is read.
         for (offset, size) in [(0x800, 0x40_0000), (0x3f_f000, 0x40_0000), (0, 0x3f_ffff)] {
             assert_eq!(textures(&kept(offset, size), &plan).unwrap()[0].bytes, bytes, "{offset:#x} {size:#x}");
