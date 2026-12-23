@@ -160,7 +160,7 @@ impl Instances {
     /// The vertex PDS data but for the buffers and the start's address.
     fn data(&self, hi: u32) -> Vec<u32> {
         if self.stepped {
-            return vec![MASK_STRIDE, PARAM_STRIDE, 0, 0, 0, 0, 4, 7, 0, 0, 0, 0, 4 << 13 | 2, 0xd, passes::STEP, self.stride, 0, 0, 0, 0, 6 << 13 | 8, 0x15, 0x20, 0, 1 << 31 | 14 << 13 | 2, 0x15, 0, hi];
+            return vec![MASK_STRIDE, PARAM_STRIDE, 0, 0, 0, 0, 4, 7, 0, 0, 0, 0, 4 << 13 | 2, 0xd, passes::STEP, self.stride, 0, 0, 0, 0, 6 << 13 | 8, 0x15, 0x20, 0, 1 << 31 | 14 << 13 | self.words.saturating_sub(8), 0x15, 0, hi];
         }
         vec![MASK_STRIDE, self.stride, 0, 0, 0, 0, 4, 7, 0, 0, 0, 0, 1 << 31 | 4 << 13 | self.words, 0xd, 0, hi]
     }
@@ -545,6 +545,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
             continue;
         };
         if usc != o.program.0 || s[1] != o.hi { return no("the draw starts another") }
+        if d.instances != u.instances { return no("it draws another number of instances") }
         if code != o.shared.0 || p.shared[1] != ONE_DMA_SIZE || p.shared_usc.is_some() || p.shared_dma != [o.data.dma()] { return no("the vendor's shared program is still there") }
         let words = |(a, w): &(u64, Vec<u32>)| rd(*a, w.len()).filter(|x| x == w);
         let (Some(w), Some(c)) = (words(&o.program), words(&o.shared)) else { return no("its programs are not as placed") };
@@ -873,7 +874,7 @@ mod tests {
         let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
         let mut n = 0;
         let l9 = [("n", 4), ("q", 4), ("c_1", 6), ("c_2", 6), ("c_3", 6), ("c_4", 6), ("c_2f1", 6), ("c_3f1", 6)].map(|(n, w)| (format!("learn9/out/v9_in_{n}"), 24, w, false));
-        let cv = [("fr_20_5", 20, 5), ("pr_5", 20, 5), ("fr_24_6", 24, 6), ("fr_16_4", 16, 4), ("fr_32_8", 32, 8), ("fr_64_5", 64, 5), ("ft_8", 40, 10), ("pc_two_b", 40, 10), ("pc_two_s", 40, 10)].map(|(n, s, w)| (format!("capvin/out/{n}"), s, w, w == 10));
+        let cv = [("fr_20_5", 20, 5), ("pr_5", 20, 5), ("fr_24_6", 24, 6), ("fr_16_4", 16, 4), ("fr_32_8", 32, 8), ("fr_64_5", 64, 5), ("ft_8", 40, 10), ("pc_two_b", 40, 9), ("pc_two_s", 40, 9)].map(|(n, s, w)| (format!("capvin/out/{n}"), s, w, w > 8));
         for (name, stride, words, stepped) in l9.into_iter().chain(cv) {
             let Ok(d) = std::fs::read(std::path::Path::new(&sp).join(format!("{name}.va.ta3d"))) else { println!("SKIP {name}"); continue };
             let (mut o, mut b) = (0, vec![]);
@@ -886,7 +887,8 @@ mod tests {
             let s: Vec<u32> = (0..64).map_while(|i| rd(0xeb_0000_2000 + 4 * i)).collect();
             let v = &s[s.windows(2).position(|w| w[0] >> 24 == 8 && w[0] & 0xff_0000 != 0 && w[1] & 0xffff_00ff == 0x0402_0000).unwrap()..][..6];
             let i = Instances { slot: 1, stride, offset: 0, words, stepped };
-            assert!(i.captured().is_ok());
+            // Our own cubic reads one word less of its record than iOS's.
+            assert_eq!(i.captured().is_ok(), words != 9);
             let (ours, length) = i.code();
             let used = ours.iter().position(|x| x >> 28 == 0xf).unwrap() + 1;
             let code: Vec<u32> = (0..used as u64).map(|k| rd(PDS + (v[2] as u64 & 0xff_ffff) * 16 + 4 * k).unwrap()).collect();

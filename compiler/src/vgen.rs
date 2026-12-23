@@ -495,7 +495,13 @@ fn emit(steps: &[Step], outs: &[(u8, Val)], fixed: &BTreeMap<Val, Reg>, halves: 
             continue;
         }
         let read = s.d.is_some_and(|v| sources.contains(&v));
-        let m = (!mine.is_empty() || read).then(|| { mark ^= 1; mark ^ 1 });
+        // The marks in turn, but not one a reciprocal has still to take.
+        let m = if mine.is_empty() && !read { None } else {
+            if marks.values().any(|m| *m == mark) { mark ^= 1 }
+            if marks.values().any(|m| *m == mark) { return Err(no("both marks wait for reciprocals")) }
+            mark ^= 1;
+            Some(mark ^ 1)
+        };
         if let (true, Some(m)) = (read, m) { marks.insert(s.d.unwrap(), m); }
         items.push(Item::Group(Group { kind, a, b, c, neg_a, neg_c, abs_c: s.abs_c, d, mark: m, wait: None, hand_b: false }));
         for (k, o) in mine.iter().enumerate() { out(&mut items, &mut pending, turn(&mut slot, &busy)?, *o, d, m.filter(|_| k == 0)) }
