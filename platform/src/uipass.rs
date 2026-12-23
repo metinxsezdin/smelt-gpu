@@ -107,6 +107,9 @@ pub struct Pipe {
     pub vert: Option<Arc<crate::uivert::Placed>>,
 }
 
+/// See [`Pipes::print`].
+pub type Print = [u8; 32];
+
 /// Compiles kept for a session: their programs placed once.
 pub struct Pipes {
     pub(crate) programs: Programs,
@@ -135,6 +138,34 @@ impl Pipes {
         let compiled = self.programs.add(f)?;
         let places = compiled.places.clone();
         self.described(f, push, compiled).inspect_err(|_| self.programs.release(&places))
+    }
+
+    /// A name for what the GPU is given of `pipe` as it lies in memory now: every block of the vendor's and of ours by address and words, what the
+    /// pipeline loads and where to, and its constants (SHA-256). Two pipelines of the same functions have two, and so has one that was placed twice, or damaged as it was
+    /// placed. None: a block is not where it was placed, so nothing can be said of it.
+    pub fn print(&self, pipe: &Pipe) -> Option<Print> {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        let mut words = |va: u64, w: &[u32]| {
+            h.update(va.to_le_bytes());
+            h.update((w.len() as u64).to_le_bytes());
+            w.iter().for_each(|x| h.update(x.to_le_bytes()));
+        };
+        let mut at: Vec<u64> = pipe.compiled.places.clone();
+        if let Some(o) = &pipe.own {
+            at.extend([o.entry.0, o.start.0, o.iterators.0, o.program.0]);
+            at.extend(o.data.iter().map(|(_, d)| d.0));
+        }
+        if let Some(o) = &pipe.vert { at.extend(o.places()) }
+        for a in at {
+            let (va, w) = self.programs.blocks.iter().find(|(b, _)| *b == a)?;
+            words(*va, w);
+        }
+        words(0, &pipe.compiled.push);
+        pipe.needs.iter().for_each(|(va, w)| words(*va, w));
+        pipe.samplers.iter().for_each(|b| words(b.va, &b.words));
+        h.update(format!("{:?} {:?}", pipe.compiled.pipeline, pipe.colour0));
+        Some(h.finalize().into())
     }
 
     /// `pipe` is used no more: others may get its programs' room.
@@ -1316,6 +1347,35 @@ pub(crate) mod tests {
     fn written(program: &[u32]) -> Option<u32> {
         let w = *program.get(program.len().checked_sub(2)?)?;
         Some((w >> 18 & 1) << 1 | w >> 19 & 1)
+    }
+
+    /// A pipeline's print is of its words as placed: one word of any block changed, another print; a block gone, none; placed at another place, another.
+    #[test]
+    fn a_print_is_of_what_was_placed() {
+        let Some((p, found)) = crate::uilive::tests::fixed() else { return println!("SKIP: no grabs") };
+        let push = || crate::bridge::push(p.push.as_ref().unwrap());
+        let mut pipes = Pipes::default();
+        let one = pipes.add(&found, push()).unwrap();
+        let print = pipes.print(&one).unwrap();
+        assert_eq!(pipes.print(&one), Some(print));
+        for a in &one.compiled.places {
+            let k = pipes.programs.blocks.iter().position(|b| b.0 == *a).unwrap();
+            let last = pipes.programs.blocks[k].1.len() - 1;
+            for w in [0, last] {
+                pipes.programs.blocks[k].1[w] ^= 1;
+                assert_ne!(pipes.print(&one), Some(print), "{a:#x} word {w}");
+                pipes.programs.blocks[k].1[w] ^= 1;
+            }
+            let gone = pipes.programs.blocks.remove(k);
+            assert_eq!(pipes.print(&one), None, "{a:#x} is gone");
+            pipes.programs.blocks.insert(k, gone);
+        }
+        assert_eq!(pipes.print(&one), Some(print));
+        // The same compile where another one lies before it.
+        let further = Arena { usc: (ARENA.usc.0 + 0x1000, ARENA.usc.1), ..ARENA };
+        let mut later = Pipes { programs: Programs::new(further), ..Pipes::default() };
+        let two = later.add(&found, push()).unwrap();
+        assert_ne!(later.print(&two), Some(print));
     }
 
     /// Where the vendor keeps colour 0 in the tile, from two sides: the end-of-tile program of the scratch draw's pass, and the last write of the
