@@ -14,8 +14,9 @@ P = os.environ.get('PVRSP', ''); PDS, USC, STREAM = 0xda00000000, 0xe000000000, 
 BANK = {'A': ((11, 15, 30), {(15,): 'T', (15, 30): 'I', (11, 15): 'K', (): 'S', (11,): 'V'}), 'B': ((1, 34, 43), {(43,): 'T', (34, 43): 'I', (1, 43): 'K', (): 'S', (1,): 'V'}),
         'C': ((2, 35, 36), {(35,): 'T', (35, 36): 'I', (2, 35): 'K', (): 'S', (2,): 'V'})}
 SCHED = (23, 41, 64, 65, 66, 67, 68, 69)
+# (13, 17, 44, 48, 49) is the maximum a compare and a select became (v9_rc_swap); how it differs from the other at a NaN is not known.
 # what is left after banks, operands, destination and scheduling -> operation
-OPS = {(): 'fma', (7,): 'mul', (13,): 'add', (7, 13, 62): 'sel', (13, 17, 44, 48, 53): 'max', (13, 17, 44, 53): 'min', (17,): 'mov'}
+OPS = {(): 'fma', (7,): 'mul', (13,): 'add', (7, 13, 62): 'sel', (13, 17, 44, 48, 53): 'max', (13, 17, 44, 53): 'min', (13, 17, 44, 48, 49): 'max', (17,): 'mov'}
 
 
 def out_group(w):
@@ -41,7 +42,9 @@ def decode(g):
         if c not in fdec.COND: raise Open('condition %s' % (c,))
         r['op'], r['cond'], reads = 'cmp', fdec.COND[c], 'AC'; used |= {5, 7, 8, 17, 23, *c}
     else:
-        k = tuple(sorted(on & {7, 13, 17, 44, 45, 48, 49, 53, 57, 62}))
+        k = tuple(sorted(on & {7, 13, 17, 44, 45, 48, 49, 53, 57, 62})); c = tuple(sorted(set(k) & {44, 45, 48, 49}))
+        # A result that is also held against zero for the select behind it: learn9 v9_rc_deg (eq)
+        if k not in OPS and 45 in c and c in fdec.COND: r['test'] = fdec.COND[c]; used |= set(c); k = tuple(x for x in k if x not in c)
         if k not in OPS: raise Open('operation %s' % (k,))
         r['op'] = OPS[k]; used |= set(k); reads = {'fma': 'ABC', 'mul': 'AB', 'mov': 'C'}.get(r['op'], 'AC')
     idx = lambda x: sum((p in on) << i for i, p in enumerate(IDX[x]))
@@ -57,13 +60,17 @@ def decode(g):
         else:
             t = 'f32' if f and not h else 'x2' if f else 'hi' if h else 'lo'
             r[x] = (bank[x], idx(x), t, neg, ab)
-    if 54 not in on: raise Open('hands on as fragments do (54 clear)')
+    if 54 not in on:
+        # the value of an operand, or the result, is handed on too, as in fragments: bits 73 and 76 say which, 67 the place
+        r['hand'] = fdec.HAND[tuple(sorted(on & {73, 76}))]; r['place'] = int(67 in on); used |= {73, 76}
+        if r['hand'] in 'ABC' and r['hand'] not in reads: raise Open('hands on an operand it does not read')
     used |= {54, 3, 5, 8, 18, *IDX['D'], *SCHED, *norm.ENDBITS}
     if r['op'] != 'cmp':
         if 3 not in on: raise Open('a half result')
         k = tuple(sorted(on & {5, 8, 18})); d = idx('D')
-        r['D'] = {(5, 8, 18): ('I', d), (5,): ('V', d), (): ('T', d)}.get(k)
+        r['D'] = {(5, 8, 18): ('I', d), (5,): ('V', d), (): ('T', d), (5, 8): ('', 0) if 'test' in r else None}.get(k)      # 5 and 8: no result, as in a compare
         if r['D'] is None: raise Open('destination %s' % (k,))
+    if 'hand' in r and r.get('D', ('',))[0] == 'I': raise Open('hands on twice')
     left = sorted(on - used)
     if left: raise Open('bits %s of %s' % (left, r['op']))
     return r
@@ -81,11 +88,22 @@ class Machine(fdec.Machine):
     def group(self, r):
         a, b, c = (self.read(r[x]) if x in r else None for x in 'ABC'); op = r['op']
         if op == 'cmp':
-            self.P = {'lt': a < c, 'le': a <= c, 'gt': a > c, 'ge': a >= c, 'eq': a == c, 'ne': a != c}[r['cond']]; return
+            self.P = {'lt': a < c, 'le': a <= c, 'gt': a > c, 'ge': a >= c, 'eq': a == c, 'ne': a != c}[r['cond']]
+            if 'hand' in r: self.I[r['place']] = self.raw(r[r['hand']])
+            return
         if op == 'sel' and self.P is None: raise Open('select before a compare')
         # One rounding for a group (assumed; the comparison is within a few last bits)
         x = {'fma': lambda: a * b + c, 'mul': lambda: a * b, 'add': lambda: a + c, 'mov': lambda: c, 'sel': lambda: c if self.P else a, 'max': lambda: max(a, c), 'min': lambda: min(a, c)}[op]()
-        bank, d = r['D']; {'I': self.I, 'V': self.V, 'T': self.T}[bank][d] = struct.unpack('<I', struct.pack('<f', spvrun.f32(x)))[0]
+        x = spvrun.f32(x); bank, d = r['D']; bits = struct.unpack('<I', struct.pack('<f', x))[0]
+        if 'test' in r: self.P = {'lt': x < 0, 'le': x <= 0, 'gt': x > 0, 'ge': x >= 0, 'eq': x == 0, 'ne': x != 0}[r['test']]
+        # An operand is read before the result can take its register
+        kept = None if r.get('hand') in (None, 'D') else self.raw(r[r['hand']])
+        if bank: {'I': self.I, 'V': self.V, 'T': self.T}[bank][d] = bits
+        if 'hand' in r: self.I[r['place']] = bits if kept is None else kept
+
+    def raw(self, o):
+        if o[0] == 'K': raise Open('hands on a constant')
+        return self.S(o[1]) if o[0] == 'S' else {'I': self.I, 'V': self.V, 'T': self.T}[o[0]][o[1]]
 
 
 def words(B, a, n):
@@ -104,8 +122,8 @@ def program(B):
             if x & 7 == 1: raise Open('the vertex number')
             if x >> 26 & 1: usc = USC + (d[2 * (x >> 3 & 0x7f)] << 2); break
             continue
-        a, c = 2 * (x >> 7 & 15), 2 * (x & 15); at = d[a] | d[a + 1] << 32; q = 2 * (d[c + 1] >> 1); base = d[q] | d[q + 1] << 32
-        for k in range(d[c] & 0xfff): fetch[(d[c] >> 13 & 0xfff) + k] = at - base + 4 * k
+        a, c = 2 * (x >> 7 & 15), 2 * (x & 15); at = d[a] | d[a + 1] << 32; q = 2 * (d[c + 1] >> 1); b = d[q] | d[q + 1] << 32; base = b if base is None else min(base, b)
+        for k in range(d[c] & 0xfff): fetch[(d[c] >> 13 & 0xfff) + k] = at + 4 * k
     w = words(B, usc, 512); w = w[:w.index(0x8000031c)]; g, cur = [], []
     for x in w:
         cur.append(x)
@@ -119,7 +137,8 @@ def program(B):
             a, k = 2 * (x >> 3 & 0x7f), (x >> 10 & 0xff) // 2; at = d[a] | d[a + 1] << 32
             for j in range(d[k] & 0xfff): shared[(d[k] >> 13 & 0xfff) + j] = at + 4 * j
             if x >> 26 & 1: break
-    return g, fetch, shared
+    # A second binding (inst=) starts inside the first one's record
+    return g, {r: a - base for r, a in fetch.items()}, shared
 
 
 LAY = {'pos': (0, 4, 'f'), 'q': (16, 4, 'f'), 'c': (32, 4, 'h')}      # captri6 vcomp=4 a2=1 a3=1
@@ -161,7 +180,7 @@ def compare(path, src, n=24):
             return words(B, a, 1)[0]
         env.uniform(3, 0, 4); env.uniform(4, 0, 4); m = Machine(V, S, table()); got = {}
         for r in dec:
-            if isinstance(r, tuple): d, bank, i = r; got[d] = {'S': S, 'V': m.V.get, 'T': m.T.get}[bank](i if bank != 'T' else 0) if bank != 'S' else S(i)
+            if isinstance(r, tuple): d, bank, i = r; got[d] = {'S': S, 'V': m.V.get, 'T': m.T.get}[bank](i) if bank != 'S' else S(i)
             else: m.group(r)
         want = spvrun.run(mod, env); locs = sorted(k for k in want if k != 'builtin'); w = want['builtin'][0] + [x for k in locs for x in want[k]]
         for k, x in enumerate(w):
