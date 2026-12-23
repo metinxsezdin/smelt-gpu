@@ -183,11 +183,16 @@ fn run() -> Result<i32, (i32, String)> {
         kicker.exec.write_target(&b, ROW, desc.target.row_pitch() as usize).map_err(|e| (3, format!("{e:?}")))?;
         println!("dry: smelt.bgra stands in for the picture");
     }
-    let rows = kicker.picture(desc.target.row_pitch() as usize * TARGET.1 as usize).map_err(|e| (3, format!("no picture: {e}")))?;
+    let n = desc.target.row_pitch() as usize * TARGET.1 as usize;
+    let rows = match kicker.exec.late_picture(n) {
+        Some(b) => { println!("LATE: over the limit of 5 ms, but the fence came by itself: the picture is read all the same"); b }
+        None => kicker.picture(n).map_err(|e| (3, format!("no picture: {e}")))?,
+    };
     let left = rows.as_chunks::<4>().0.iter().filter(|p| **p == [0x5a; 4]).count();
     println!("picture: rows of {} bytes, {left} of {} pixels as before the pass", desc.target.row_pitch(), rows.len() / 4);
     std::fs::write(out, &rows).map_err(|e| (3, e.to_string()))?;
     if end != FenceWait::Signalled {
+        if let (Some(t), None) = (&theirs, &keep) { println!("COMPARE with vulkan.bgra: {}", uireplay::verdict(t, before.as_deref(), &rows).0) }
         // As `uilive` after a hang: nothing is freed by us.
         std::process::exit(4);
     }
