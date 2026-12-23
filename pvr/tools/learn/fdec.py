@@ -1,8 +1,8 @@
 """Reads the float groups of a fragment program field by field and runs them, so that a captured program can be compared with its own shader (spvrun.py).
 
 decode(words) -> dict(op, D, A, B, C, ...) or raises Open with the bits no rule here explains. Nothing is matched against whole captured groups: every bit must be
-part of a field. Operand banks: R registers (one file: iterated inputs, temporaries and results), S shared registers, K the constant table, I the value handed on by
-the group before, 0 not read. The scheduling bits 23, 41 and 68 are not read by the emulator: it cannot say anything about them."""
+part of a field. Operand banks: R registers (one file: iterated inputs, temporaries and results), S shared registers, K the constant table, V the
+attributes (vertex programs only), I the value handed on by the group before. Bank = two bits: A 11, 15; B 1, 43; C 2, 35; 00 S, 01 R, 10 V, 11 K. The scheduling bits 23, 41 and 68 are not read by the emulator: it cannot say anything about them."""
 import os, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import norm
@@ -14,9 +14,10 @@ HI = {'A': 81, 'B': 80, 'C': 79, 'D': 72}
 NEG = {'A': 47, 'C': 52}; ABS = {'A': 60, 'B': 77, 'C': 70}
 SCHED = (23, 41, 64, 65, 66, 67, 68, 69)                        # 67 is the place of a value handed on where bit 54 is clear
 COND = {(44, 45, 48, 49): 'lt', (44, 45, 49): 'le', (45, 49): 'gt', (45, 48, 49): 'ge', (45, 48): 'eq', (45,): 'ne'}
-# operation bits -> (name, operands read)
-OPS = {(): ('fma', 'ABC'), (2, 7): ('mul', 'AB'), (1, 13): ('add', 'AC'), (1, 11, 17): ('mov', 'C'), (1, 7, 13, 62): ('sel', 'AC'), (1, 13, 17, 44, 48, 53): ('max', 'AC'),
-       (1, 13, 17, 44, 53): ('min', 'AC'), (1, 2, 7, 13, 17): ('fract', 'A'), (1, 2, 7, 13): ('dy', 'A'), (1, 2, 62): ('dx', 'A')}
+# operation bits -> (name, operands it works on). Every group has all three operands; one that is not worked on is the constant 0, or is fetched only to be handed on
+OPS = {(): ('fma', 'ABC'), (7,): ('mul', 'AB'), (13,): ('add', 'AC'), (17,): ('mov', 'C'), (7, 13, 62): ('sel', 'AC'), (13, 17, 44, 48, 53): ('max', 'AC'),
+       (13, 17, 44, 53): ('min', 'AC'), (7, 13, 17): ('fract', 'A'), (7, 13): ('dy', 'A'), (62,): ('dx', 'A')}
+BANK = {'A': (11, 15, 30), 'B': (1, 43, 34), 'C': (2, 35, 36)}
 # bit 54 clear: the group hands a value on to the next one. Which: bits 73, 76
 HAND = {(): 'A', (73,): 'B', (76,): 'C', (73, 76): 'D'}
 
@@ -35,63 +36,52 @@ def decode(g, ignore=()):
     b = norm.norm(g)
     if b is None: raise Open('length')
     on = {p for p in range(96) if b >> p & 1}
-    if 0 not in on or 74 not in on: raise Open('no float group')
+    if 0 not in on: raise Open('no float group')
     used = {0, 74}; take = lambda *p: used.update(p)
     r = {}
+    # --- only if the predicate holds (59, 74) or does not hold (59 alone)
+    if 59 in on: r['ifp'] = 74 in on; take(59)
+    elif 74 not in on: raise Open('bit 74 clear without a predicate')
     # --- operation
     cmpb = tuple(sorted(on & {44, 45, 48, 49}))
-    if {7, 17, 45} <= on and 13 not in on:
+    if {7, 17, 45} <= on and not on & {13, 53, 62}:
         if cmpb not in COND: raise Open('condition %s' % (cmpb,))
-        r['op'], reads = 'cmp', 'AC'; r['cond'] = COND[cmpb]; take(1, 5, 7, 8, 17, *cmpb)
-        if not {1, 5, 8} <= on: raise Open('compare without its predicate %s' % sorted({1, 5, 8} - on))
+        r['op'], reads = 'cmp', 'AC'; r['cond'] = COND[cmpb]; take(3, 5, 7, 8, 17, *cmpb)
+        if not {5, 8} <= on: raise Open('compare without its predicate %s' % sorted({5, 8} - on))
     else:
-        fixed = on & {7, 11, 13, 17, 44, 45, 48, 53, 62}
-        cand = [(k, v) for k, v in OPS.items() if set(k) - {1, 2} in (fixed, fixed - {11})]     # 11 is also part of A's bank
-        if len({n for _, (n, _) in cand}) > 1: cand = [(k, v) for k, v in cand if set(k) - {1, 2} == fixed or 'A' in v[1] and set(k) - {1, 2} == fixed - {11}]
-        cand = [(k, v) for k, v in cand if set(k) <= on]
-        if len(cand) != 1: raise Open('operation %s' % sorted(fixed))
-        (k, (r['op'], reads)), = cand; take(*k)
-    # --- the round to an integer below
+        k = tuple(sorted(on & {7, 13, 17, 44, 45, 48, 49, 53, 61, 62}))
+        if k not in OPS: raise Open('operation %s' % (k,))
+        r['op'], reads = OPS[k]; take(*k)
     if 57 in on: r['floor'] = True; take(57)
     if 75 in on: r['sat'] = True; take(75)
     # --- operands
     def index(x): return sum((p in on) << i for i, p in enumerate(IDX[x]))
     def typ(x): f, h = F32[x] in on, HI[x] in on; return ('f32' if not h else 'x2') if f else ('hi' if h else 'lo')
-    def operand(x, bank):
-        take(*IDX[x], F32[x], HI[x])
-        if bank == 'K': take(*([NEG[x]] if x in NEG else []), 78 if x == 'A' else F32[x]); return ('K', (index(x), F32[x] in on, HI[x] in on), x in NEG and NEG[x] in on)
-        neg = x in NEG and NEG[x] in on; ab = ABS[x] in on; take(*([NEG[x]] if x in NEG else []), ABS[x])
+    for x in 'ABC':
+        b0, b1, i = BANK[x]; take(b0, b1, i, *IDX[x], F32[x], HI[x], ABS[x]); neg = x in NEG and NEG[x] in on; ab = ABS[x] in on
+        if x in NEG: take(NEG[x])
+        bank = {(0, 0): 'S', (0, 1): 'R', (1, 0): 'V', (1, 1): 'K'}[int(b0 in on), int(b1 in on)]
+        if i in on:
+            if bank != 'R': raise Open('bank of %s handed on' % x)
+            bank = 'I'
         if x == 'A' and typ('A') == 'x2':                         # a pair has a sign for each half
             if neg != (78 in on): raise Open('signs of a pair')
             take(78)
-        return (bank, index(x), typ(x), neg, ab)
-    if 'A' in reads:
-        bank = {(15,): 'R', (15, 30): 'I', (11, 15): 'K', (): 'S'}.get(tuple(sorted(on & {11, 15, 30}))); take(11, 15, 30)
-        if bank is None: raise Open('bank of A %s' % sorted(on & {11, 15, 30}))
-        r['A'] = operand('A', bank)
-    else: take(15, 9)                                             # not read: bank R, f32, register 0
-    if 'B' in reads:
-        bank = {(43,): 'R', (34, 43): 'I', (1, 43): 'K', (): 'S'}.get(tuple(sorted(on & {1, 34, 43}))); take(1, 34, 43)
-        if bank is None: raise Open('bank of B %s' % sorted(on & {1, 34, 43}))
-        r['B'] = operand('B', bank)
-    else: take(10, 43)
-    if 'C' in reads:
-        bank = {(35,): 'R', (35, 36): 'I', (2, 35): 'K', (): 'S'}.get(tuple(sorted(on & {2, 35, 36}))); take(2, 35, 36)
-        if bank is None: raise Open('bank of C %s' % sorted(on & {2, 35, 36}))
-        r['C'] = operand('C', bank)
-    else: take(26, 35)
+        o = ('K', (index(x), F32[x] in on, HI[x] in on), neg, ab) if bank == 'K' else (bank, index(x), typ(x), neg, ab)
+        if x in reads: r[x] = o
+        elif o != ('K', (0, True, False), False, False): r[x] = o; r['extra'] = r.get('extra', '') + x
+    # --- a value handed on beside the result
     if 54 in on: take(54)
     else:
         r['hand'] = HAND[tuple(sorted(on & {73, 76}))]; r['place'] = int(67 in on); take(73, 76)
-        if r['hand'] in 'ABC' and r['hand'] not in reads: raise Open('hands on an operand it does not read')
-    if 59 in on: r['ifp'] = True; take(59)
+        if r['hand'] != 'D' and r['hand'] not in r: raise Open('hands on constant 0')
+    if 'extra' in r and set(r['extra']) != {r.get('hand')}: raise Open('operand %s is neither worked on nor handed on' % r['extra'])
     # --- destination
     if r['op'] != 'cmp':
         take(*IDX['D'], F32['D'], HI['D']); r['D'] = (index('D'), typ('D'))
         if {5, 8, 18} & on:
             r['fwd'] = tuple(sorted(on & {5, 8, 18})); take(5, 8, 18)
             if 'hand' in r: raise Open('hands on twice')
-    else: take(3)
     take(*SCHED, *norm.ENDBITS)
     left = sorted(on - used - set(ignore))
     if left: raise Open('bits %s of %s' % (left, r['op']))
@@ -118,12 +108,13 @@ class Machine:
         if o[0] == 'K':
             v = self.K.get(o[1])
             if v is None: raise Open('constant %s' % (o[1],))
-            return -v if o[2] else v
+            v = abs(v) if o[3] else v; return -v if o[2] else v
         bank, i, t, neg, ab = o
         if bank == 'S': w = self.S(i)
         elif bank == 'I':
             w = self.I.get(i)
             if w is None: raise Open('nothing was handed on in place %d' % i)
+        elif bank == 'V': raise Open('attributes are not run here')
         else:
             if i not in self.R: raise Open('register %d is not written' % i)
             w = self.R[i]
@@ -135,14 +126,19 @@ class Machine:
         return v
 
     def group(self, r):
-        if r.get('ifp') and self.P is False: self.skipped = r; return self.hand(r)
-        a, b, c = (self.read(r[x]) if x in r else None for x in 'ABC'); op = r['op']
+        if 'ifp' in r and self.P is not None and self.P != r['ifp']: self.skipped = r; return self.hand(r)
+        op = r['op']
+        if self.P is None and (op == 'sel' or 'ifp' in r):         # which operand, or whether at all, is not known yet: nothing is read
+            if op != 'cmp': self.put(r, lambda t: 0x7fc00000 if t == 'f32' else 0x7e007e00)
+            return
+        if self.moves_bits(r): return
+        a, b, c = (self.read(r[x]) if x in r and x not in r.get('extra', '') else None for x in 'ABC')
         if op == 'cmp':
             if a != a or c != c: self.P = None; return self.hand(r)          # not known
             self.P = {'lt': a < c, 'le': a <= c, 'gt': a > c, 'ge': a >= c, 'eq': a == c, 'ne': a != c}[r['cond']]; return self.hand(r)
         import math
         def one(a, b, c):
-            if op == 'sel' and self.P is None or r.get('ifp') and self.P is None: return math.nan
+            if op == 'sel' and self.P is None or 'ifp' in r and self.P is None: return math.nan
             if op != 'sel' and any(x is not None and x != x for x in (a, b, c)): return math.nan
             x = {'fma': lambda: a * b + c, 'mul': lambda: a * b, 'add': lambda: a + c, 'mov': lambda: c, 'sel': lambda: c if self.P else a, 'max': lambda: max(a, c), 'min': lambda: min(a, c), 'fract': lambda: a - math.floor(a), 'dx': lambda: self.d(r, 0), 'dy': lambda: self.d(r, 1)}[op]()
             if r.get('floor'): x = math.floor(x)
@@ -158,10 +154,24 @@ class Machine:
             if t == 'f32': w = struct.unpack('<I', struct.pack('<f', f32(x)))[0]
             else:
                 old = (self.I if 'fwd' in r else self.R).get(d, 0); w = halves(H(x), t, old)
+        self.put(r, w)
+
+    def put(self, r, w):
+        d = r['D'][0]
         if 'fwd' in r: self.I[d] = w; return
         if r.get('hand') in ('A', 'B', 'C'): self.hand(r)
         self.R[d] = w
         if r.get('hand') == 'D': self.I[r['place']] = w
+
+    def moves_bits(self, r):
+        """a move or a selection of whole registers keeps all 32 bits, whatever they hold"""
+        x = {'mov': 'C', 'sel': None if self.P is None else 'C' if self.P else 'A'}.get(r['op'])
+        if x is None or r['D'][1] != 'f32' or r.get('sat') or r.get('floor') or 'ifp' in r and self.P is None: return False
+        o = r[x]
+        if o[0] == 'K' or o[2] != 'f32' or o[3] or o[4]: return False
+        w = self.S(o[1]) if o[0] == 'S' else self.I.get(o[1]) if o[0] == 'I' else self.R[o[1]]
+        self.put(r, w)
+        return True
 
     def d(self, r, k):
         """the pixels to the right and below run in step (`near`); each of the three gets the one difference"""
