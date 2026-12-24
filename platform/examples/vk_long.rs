@@ -1,0 +1,495 @@
+// vk_long: does a queue of Vulkan's bear a long wait for a fence of ours, and does our kick wait for a fence of Vulkan's? Run on the phone only with iOS shut down. After vk_wait (vkw3).
+//
+//   vk_long [--dry] PM4DIR DISPLAYDIR
+//
+// Three memories: S, which our recorded display job samples, and T, which it draws into, both dma-bufs made for this test, and one the CPU reads. Two pictures, `old` and `new`, differ in every
+// pixel. First our job is drawn from each while nothing else runs: what comes of `old` and of `new` is known then, and how long it takes. A round of N ms:
+//   S holds `old`, T one word. Vulkan's SECOND queue copies its own memory to and fro for N ms, in submits of a few ms each (a hang was reset after 58), and as its very last act copies `new` into S.
+//   Our job goes to the kernel to begin when that is done: the kick returns at once, the GPU does the waiting. It is step B's mechanism.
+//   Vulkan's FIRST queue gets a submit that waits for our job's fence and copies T for the CPU. So that queue stands for N ms: step A's question.
+//   Then each queue gets three ordinary submits.
+// The rule, fixed before the run. A round is good if all of it holds:
+//   a  our job began after the long work: its TA ended after that, though the work was still open for longer than our TA takes when the kick returned; and T was drawn from `new`, every pixel;
+//   b  the first queue's submit ended after our 3D, and copied T finished: every pixel as drawn from `new`;
+//   c  the ordinary submits on both queues end without an error, each in its usual time (three times that, or 2 ms more);
+//   d  no call of Vulkan's fails, and no fence ends with an error. The kernel's log is looked at from outside (vkl.sh); this program cannot vouch for it.
+// Rounds of about 5, 20 and 66 ms, each only after a good one, each as long as the speed of the one before says. How long the first queue really stood is measured, and a round counts only from
+// 3, 14 and 60 ms on: less says nothing about 60. The first that is not good ends the program, and nothing is freed. No retry.
+//
+// Exit: 0 all three good; 5 a round was not (its points are named); 6 says nothing: the long work was over too early, or the queue stood too short; 2 usage or refused (nothing sent); 3 refused or an error; 4 our job hung.
+
+use smelt_cmd::desc::{Desc, Format, Target, Tiling};
+use smelt_cmd::snap::Snapshot;
+use smelt_platform::iosgpu::{IosBase, ReplayKicker};
+use smelt_platform::uifence::{self, Wait};
+use smelt_platform::uipass::{ROOM, TARGET};
+use smelt_platform::uireplay;
+use smelt_platform::uisession::{Beside, Job, Settings};
+use smelt_platform::{ExecError, HostRegion, PvrExecutor};
+use std::path::Path;
+use std::sync::Arc;
+
+const USAGE: &str = "vk_long [--dry] PM4DIR DISPLAYDIR";
+/// What a round aims at, and how long the first queue must really have stood for it to count.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const ROUNDS_MS: [(i64, i64); 3] = [(5, 3), (20, 14), (66, 60)];
+/// So much longer than our TA takes the long work must have been open when our kick returned, in microseconds.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const OPEN_US: i64 = 300;
+
+/// What a round gave, times in microseconds.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+struct Round {
+    /// The long work's end after our kick returned; our TA's end after that end; the first queue's end after our 3D's.
+    open: i64,
+    began: i64,
+    after: i64,
+    /// How long the first queue stood: from its submit's return to that submit's end; and how long it had to.
+    stood: i64,
+    wanted: i64,
+    /// Pixels of the copy of T as drawn from `new`, from `old`, and neither.
+    new: usize,
+    old: usize,
+    other: usize,
+    /// The ordinary submits: how long each took, and its queue's usual time.
+    usual: Vec<(i64, i64)>,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Shown { Good, Not(Vec<&'static str>), Nothing }
+
+/// `ta`: how long our TA takes from the kick when it waits for nothing.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn verdict(ta: i64, r: &Round) -> Shown {
+    let mut bad = Vec::new();
+    // What is wrong is so whatever was open.
+    if r.began < 0 || r.old > 0 { bad.push("a: our job did not wait for Vulkan's work") }
+    if r.after < 0 || r.other > 0 || r.new == 0 && r.old == 0 { bad.push("b: Vulkan's first queue did not wait for our job") }
+    if r.usual.iter().any(|&(t, usual)| t > (3 * usual).max(usual + 2000)) { bad.push("c: an ordinary submit afterwards took too long") }
+    if !bad.is_empty() { return Shown::Not(bad) }
+    if r.open < ta + OPEN_US || r.stood < r.wanted { Shown::Nothing } else { Shown::Good }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_point_of_the_rule_counts_and_a_short_wait_says_nothing() {
+        let good = Round { open: 5000, began: 40, after: 300, stood: 61_000, wanted: 60_000, new: 100, old: 0, other: 0, usual: vec![(200, 150), (2100, 150)] };
+        let of = |f: &dyn Fn(&mut Round)| { let mut r = good.clone(); f(&mut r); match verdict(900, &r) { Shown::Not(v) => v.iter().map(|x| &x[..1]).collect::<String>(), x => format!("{x:?}") } };
+        assert_eq!(of(&|_| ()), "Good");
+        assert_eq!([of(&|r| r.began = -1), of(&|r| (r.new, r.old) = (99, 1))], ["a", "a"]);
+        assert_eq!([of(&|r| r.after = -1), of(&|r| (r.new, r.other) = (99, 1)), of(&|r| r.new = 0)], ["b", "b", "b"]);
+        assert_eq!([of(&|r| r.usual[1].0 = 2151), of(&|r| r.usual[0] = (9000, 3000)), of(&|r| r.usual[0] = (9001, 3000))], ["c", "Good", "c"]);
+        assert_eq!([of(&|r| r.open = 1200), of(&|r| r.open = 1199), of(&|r| (r.open, r.began) = (0, -1))], ["Good", "Nothing", "a"]);
+        assert_eq!([of(&|r| r.stood = 60_000), of(&|r| r.stood = 59_999), of(&|r| (r.stood, r.after) = (25_000, -1))], ["Good", "Nothing", "b"]);
+    }
+}
+
+#[cfg(target_os = "android")]
+mod vulkan {
+    use ash::{ext, khr, vk};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+
+    /// What T holds before our job.
+    pub const WORD: u32 = 0x1357_9bdf;
+
+    fn e(what: &'static str) -> impl Fn(vk::Result) -> String { move |r| format!("{what}: {r:?}") }
+
+    /// A submit made ready: nothing but the call is left.
+    pub struct Ready { queue: usize, command: vk::CommandBuffer, fence: vk::Fence, semaphore: vk::Semaphore }
+    /// A submit: when it returned, when its fence's file was there, and that; None: it was done by then.
+    pub struct Sent { pub at: u64, pub asked: u64, pub file: Option<OwnedFd> }
+
+    /// Memory of a test: made, bound, never freed.
+    pub struct Memory { buffer: vk::Buffer, map: *mut u32 }
+
+    pub struct Vulkan {
+        _entry: ash::Entry,
+        _instance: ash::Instance,
+        device: ash::Device,
+        /// Each with its family's pool.
+        queues: [(vk::Queue, vk::CommandPool); 2],
+        /// The family to hand memory from and to; IGNORED where the two queues are of two.
+        family: u32,
+        semaphore_fd: khr::external_semaphore_fd::Device,
+        fence_fd: khr::external_fence_fd::Device,
+        pub sampled: (Memory, OwnedFd),
+        pub target: (Memory, OwnedFd),
+        /// `old`, `new` and the copy of T, for the CPU.
+        seen: Memory,
+        /// What the long work copies between.
+        idle: [Memory; 2],
+        bytes: u64,
+    }
+
+    impl Vulkan {
+        /// Everything of `bytes`. Nothing is destroyed: the process ends after the test.
+        pub fn new(bytes: u64) -> Result<Vulkan, String> {
+            let dmabuf = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+            // SAFETY: the system's own loader; every object below is made of live ones, with the structures its call names.
+            unsafe {
+                let entry = ash::Entry::load().map_err(|x| format!("libvulkan: {x}"))?;
+                let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
+                let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None).map_err(e("vkCreateInstance"))?;
+                let physical = *instance.enumerate_physical_devices().map_err(e("devices"))?.first().ok_or("no device")?;
+                let families = instance.get_physical_device_queue_family_properties(physical);
+                println!("queue families: {:?}", families.iter().map(|f| (f.queue_count, format!("{:#x}", f.queue_flags.as_raw()))).collect::<Vec<_>>());
+                let copies = |f: &vk::QueueFamilyProperties| f.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER);
+                let first = families.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS)).ok_or("no graphics queue")? as u32;
+                let (second, index) = if families[first as usize].queue_count > 1 { (first, 1) } else {
+                    ((0..families.len()).find(|&i| i as u32 != first && families[i].queue_count > 0 && copies(&families[i])).ok_or("refused: Vulkan has one queue here")? as u32, 0)
+                };
+                println!("first queue: family {first}, 0; second: family {second}, {index}");
+                let both = [1.0, 1.0];
+                let infos: Vec<_> = if first == second { vec![vk::DeviceQueueCreateInfo::default().queue_family_index(first).queue_priorities(&both)] }
+                    else { [first, second].map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&both[..1])).into() };
+                let names = [khr::external_semaphore_fd::NAME, khr::external_fence_fd::NAME, khr::external_memory_fd::NAME, ext::external_memory_dma_buf::NAME, ext::queue_family_foreign::NAME].map(|n| n.as_ptr());
+                let device = instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&infos).enabled_extension_names(&names), None).map_err(e("vkCreateDevice"))?;
+                let types = instance.get_physical_device_memory_properties(physical);
+                let kind = |bits: u32, flags: vk::MemoryPropertyFlags| (0..types.memory_type_count).find(|&i| bits & 1 << i != 0 && types.memory_types[i as usize].property_flags.contains(flags)).ok_or(format!("no memory type of {bits:#x} with {:#x}", flags.as_raw()));
+                let fams = [first, second];
+                let shared = |i: vk::BufferCreateInfo<'static>| if first == second { i } else { i.sharing_mode(vk::SharingMode::CONCURRENT) };
+                let usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+                let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+                let fds = khr::external_memory_fd::Device::new(&instance, &device);
+                let exported = || -> Result<(Memory, OwnedFd), String> {
+                    let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(dmabuf);
+                    let mut info = shared(vk::BufferCreateInfo::default().size(bytes).usage(usage));
+                    if first != second { info = info.queue_family_indices(&fams) }
+                    let buffer = device.create_buffer(&info.push_next(&mut external), None).map_err(e("vkCreateBuffer, shared"))?;
+                    let needs = device.get_buffer_memory_requirements(buffer);
+                    let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(dmabuf);
+                    let mut own = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
+                    let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind(needs.memory_type_bits, local)?).push_next(&mut export).push_next(&mut own), None).map_err(e("vkAllocateMemory, shared"))?;
+                    device.bind_buffer_memory(buffer, memory, 0).map_err(e("vkBindBufferMemory, shared"))?;
+                    let fd = fds.get_memory_fd(&vk::MemoryGetFdInfoKHR::default().memory(memory).handle_type(dmabuf)).map_err(e("vkGetMemoryFdKHR"))?;
+                    Ok((Memory { buffer, map: std::ptr::null_mut() }, OwnedFd::from_raw_fd(fd)))
+                };
+                let plain = |size: u64, flags: vk::MemoryPropertyFlags, mapped: bool| -> Result<Memory, String> {
+                    let mut info = shared(vk::BufferCreateInfo::default().size(size).usage(usage));
+                    if first != second { info = info.queue_family_indices(&fams) }
+                    let buffer = device.create_buffer(&info, None).map_err(e("vkCreateBuffer"))?;
+                    let needs = device.get_buffer_memory_requirements(buffer);
+                    let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind(needs.memory_type_bits, flags)?), None).map_err(e("vkAllocateMemory"))?;
+                    device.bind_buffer_memory(buffer, memory, 0).map_err(e("vkBindBufferMemory"))?;
+                    let map = if mapped { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(e("vkMapMemory"))? as *mut u32 } else { std::ptr::null_mut() };
+                    Ok(Memory { buffer, map })
+                };
+                let pool = |family: u32| device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None).map_err(e("vkCreateCommandPool"));
+                let queues = [(device.get_device_queue(first, 0), pool(first)?), (device.get_device_queue(second, index), pool(second)?)];
+                let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let (sampled, target, seen, idle) = (exported()?, exported()?, plain(3 * bytes, coherent, true)?, [plain(bytes, local, false)?, plain(bytes, local, false)?]);
+                Ok(Vulkan {
+                    semaphore_fd: khr::external_semaphore_fd::Device::new(&instance, &device), fence_fd: khr::external_fence_fd::Device::new(&instance, &device),
+                    _entry: entry, _instance: instance, queues, family: if first == second { first } else { vk::QUEUE_FAMILY_IGNORED }, sampled, target, seen, idle, device, bytes,
+                })
+            }
+        }
+
+        /// Word `i` of place `k` of what the CPU sees.
+        pub fn word(&self, k: usize, i: usize) -> u32 {
+            assert!(k < 3 && i < self.bytes as usize / 4);
+            // SAFETY: inside the mapping, which stays.
+            unsafe { self.seen.map.add(k * self.bytes as usize / 4 + i).read_volatile() }
+        }
+        pub fn put(&self, k: usize, i: usize, w: u32) {
+            assert!(k < 3 && i < self.bytes as usize / 4);
+            // SAFETY: as above; no submission that reads it is on its way.
+            unsafe { self.seen.map.add(k * self.bytes as usize / 4 + i).write_volatile(w) }
+        }
+
+        /// A submit for `queue`, recorded by `record`, with a fence whose file can be had and a semaphore of its own.
+        fn ready(&self, queue: usize, record: impl FnOnce(&ash::Device, vk::CommandBuffer)) -> Result<Ready, String> {
+            // SAFETY: live objects; the command buffer is recorded here and sent once.
+            unsafe {
+                let command = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.queues[queue].1).command_buffer_count(1)).map_err(e("vkAllocateCommandBuffers"))?[0];
+                self.device.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(e("vkBeginCommandBuffer"))?;
+                record(&self.device, command);
+                self.device.end_command_buffer(command).map_err(e("vkEndCommandBuffer"))?;
+                let mut export = vk::ExportFenceCreateInfo::default().handle_types(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+                let fence = self.device.create_fence(&vk::FenceCreateInfo::default().push_next(&mut export), None).map_err(e("vkCreateFence"))?;
+                let semaphore = self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(e("vkCreateSemaphore"))?;
+                Ok(Ready { queue, command, fence, semaphore })
+            }
+        }
+
+        /// A picture's memory from the other driver, or back to it.
+        fn hand(&self, d: &ash::Device, c: vk::CommandBuffer, buffer: vk::Buffer, back: bool) {
+            let (all, none, every) = (vk::PipelineStageFlags::ALL_COMMANDS, vk::AccessFlags::empty(), vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
+            let (from, to, a, b) = if back { (self.family, vk::QUEUE_FAMILY_FOREIGN_EXT, every, none) } else { (vk::QUEUE_FAMILY_FOREIGN_EXT, self.family, none, every) };
+            let barrier = [vk::BufferMemoryBarrier::default().buffer(buffer).size(vk::WHOLE_SIZE).src_queue_family_index(from).dst_queue_family_index(to).src_access_mask(a).dst_access_mask(b)];
+            // SAFETY: recorded outside any rendering, on live objects.
+            unsafe { d.cmd_pipeline_barrier(c, all, all, vk::DependencyFlags::empty(), &[], &barrier, &[]) }
+        }
+
+        fn wall(d: &ash::Device, c: vk::CommandBuffer, host: bool) {
+            let every = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+            let (to, b) = if host { (vk::PipelineStageFlags::HOST, vk::AccessFlags::HOST_READ) } else { (vk::PipelineStageFlags::ALL_COMMANDS, every) };
+            // SAFETY: as above.
+            unsafe { d.cmd_pipeline_barrier(c, vk::PipelineStageFlags::ALL_COMMANDS, to, vk::DependencyFlags::empty(), &[vk::MemoryBarrier::default().src_access_mask(every).dst_access_mask(b)], &[], &[]) }
+        }
+
+        fn copy(&self, d: &ash::Device, c: vk::CommandBuffer, (a, from): (vk::Buffer, u64), (b, to): (vk::Buffer, u64)) {
+            // SAFETY: as above; both hold the bytes.
+            unsafe { d.cmd_copy_buffer(c, a, b, &[vk::BufferCopy::default().src_offset(from).dst_offset(to).size(self.bytes)]) }
+        }
+
+        /// Picture `k` into S, T all one word.
+        pub fn reset(&self, k: usize) -> Result<Ready, String> {
+            let (s, t) = (self.sampled.0.buffer, self.target.0.buffer);
+            self.ready(0, |d, c| {
+                for b in [s, t] { self.hand(d, c, b, false) }
+                self.copy(d, c, (self.seen.buffer, k as u64 * self.bytes), (s, 0));
+                // SAFETY: as in `copy`.
+                unsafe { d.cmd_fill_buffer(c, t, 0, vk::WHOLE_SIZE, WORD) };
+                for b in [s, t] { self.hand(d, c, b, true) }
+            })
+        }
+
+        /// T for the CPU, on the first queue.
+        pub fn take(&self) -> Result<Ready, String> {
+            self.ready(0, |d, c| {
+                self.hand(d, c, self.target.0.buffer, false);
+                self.copy(d, c, (self.target.0.buffer, 0), (self.seen.buffer, 2 * self.bytes));
+                Self::wall(d, c, true);
+                self.hand(d, c, self.target.0.buffer, true);
+            })
+        }
+
+        /// `n` copies on the second queue, one after the other; with `last`, picture `new` into S behind them.
+        pub fn busy(&self, n: usize, last: bool) -> Result<Ready, String> {
+            self.ready(1, |d, c| {
+                for i in 0..n {
+                    self.copy(d, c, (self.idle[i % 2].buffer, 0), (self.idle[(i + 1) % 2].buffer, 0));
+                    Self::wall(d, c, false);
+                }
+                if last {
+                    self.hand(d, c, self.sampled.0.buffer, false);
+                    self.copy(d, c, (self.seen.buffer, self.bytes), (self.sampled.0.buffer, 0));
+                    self.hand(d, c, self.sampled.0.buffer, true);
+                }
+            })
+        }
+
+        /// An ordinary small submit: one copy.
+        pub fn ordinary(&self, queue: usize) -> Result<Ready, String> {
+            self.ready(queue, |d, c| self.copy(d, c, (self.idle[queue].buffer, 0), (self.idle[1 - queue].buffer, 0)))
+        }
+
+        /// Sends it, behind `after` if there is one. Nothing is waited for.
+        pub fn send(&self, r: Ready, after: Option<OwnedFd>) -> Result<Sent, String> {
+            let (waits, stages, commands) = ([r.semaphore], [vk::PipelineStageFlags::ALL_COMMANDS], [r.command]);
+            let mut submit = vk::SubmitInfo::default().command_buffers(&commands);
+            // SAFETY: all of `r` is sent this once; a successful import owns the file; the semaphore's temporary payload is waited for once, by this submit; SYNC_FD's export takes the
+            // fence's payload.
+            unsafe {
+                if let Some(file) = after {
+                    let info = vk::ImportSemaphoreFdInfoKHR::default().semaphore(r.semaphore).flags(vk::SemaphoreImportFlags::TEMPORARY).handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD).fd(file.as_raw_fd());
+                    self.semaphore_fd.import_semaphore_fd(&info).map_err(e("vkImportSemaphoreFdKHR"))?;
+                    let _ = file.into_raw_fd();
+                    submit = submit.wait_semaphores(&waits).wait_dst_stage_mask(&stages);
+                }
+                self.device.queue_submit(self.queues[r.queue].0, &[submit], r.fence).map_err(e("vkQueueSubmit"))?;
+                let at = smelt_kmd::transport::monotonic_ns();
+                let fd = self.fence_fd.get_fence_fd(&vk::FenceGetFdInfoKHR::default().fence(r.fence).handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD)).map_err(e("vkGetFenceFdKHR"))?;
+                // -1 is the specification's word for "done already".
+                Ok(Sent { at, asked: smelt_kmd::transport::monotonic_ns(), file: (fd >= 0).then(|| OwnedFd::from_raw_fd(fd)) })
+            }
+        }
+
+        /// Until Vulkan itself says that all work of both queues is done.
+        pub fn idle(&self) -> Result<(), String> {
+            // SAFETY: the device is used by this thread alone.
+            unsafe { self.device.device_wait_idle() }.map_err(|r| format!("vkDeviceWaitIdle: {r:?}"))
+        }
+    }
+}
+
+/// When a submit of Vulkan's was done, by the kernel (CLOCK_MONOTONIC, ns), or the latest it can have been. It is waited for at most a second.
+#[cfg(target_os = "android")]
+fn done_at(kernel: &smelt_kmd::transport::Ioctl, sent: &vulkan::Sent) -> Result<u64, String> {
+    use smelt_kmd::Transport as _;
+    use std::os::fd::AsRawFd as _;
+    let Some(file) = &sent.file else { return Ok(sent.asked) };
+    match kernel.poll(file.as_raw_fd(), 1000) {
+        Ok(true) => {}
+        r => return Err(format!("Vulkan's fence: {r:?} after a second")),
+    }
+    match kernel.status(file.as_raw_fd()) {
+        Some(1) => kernel.signalled_at(file.as_raw_fd()).ok_or_else(|| "no time of Vulkan's fence".into()),
+        s => Err(format!("Vulkan's fence ended with {s:?}")),
+    }
+}
+
+/// Our job: the display's recorded one, sampling the dma-buf `from` at `va`, drawing into `into`.
+struct Ours<'a> { desc: &'a Desc, snap: &'a Snapshot, from: [(u64, Arc<HostRegion>); 1], into: i32 }
+
+impl Ours<'_> {
+    fn lay(&self, exec: &PvrExecutor) -> Result<u64, ExecError> {
+        exec.ui_lay(&Job { desc: self.desc, snap: self.snap, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false,
+            beside: Beside { textures: &self.from, into: Some(self.into), ..Default::default() } })
+    }
+}
+
+/// A picture in a dma-buf, whole, for the session to map.
+fn picture(id: u64, fd: i32, size: u64) -> Arc<HostRegion> {
+    Arc::new(HostRegion::of_dmabuf(reims_vgpu_vulkan::offload::LateDmaBuf { id, fd, offset: 0, size }, size as usize, ()))
+}
+
+fn session(exec: &PvrExecutor) -> Result<(), ExecError> {
+    exec.ui_with(Settings { slots: 2, ..uifence::settings(Wait::Gpu) });
+    exec.ui_let_kicks_wait_for_others()
+}
+
+/// A kicker with no GPU behind it, as in ui_fence.
+fn dry(dir: &Path, base: &IosBase) -> Result<ReplayKicker, String> {
+    let p = Box::leak(vec![0u64; ROOM / 8 + 1024].into_boxed_slice()).as_mut_ptr() as usize;
+    // SAFETY: leaked, so it lives as long as the process; ROOM bytes from the first page on lie in it.
+    let region = unsafe { HostRegion::new((p.next_multiple_of(4096)) as *mut u8, ROOM, None) };
+    let make = || Ok(Box::new(smelt_kmd::Recorder::new(false).ended_with(1)) as Box<dyn smelt_kmd::Transport>);
+    let mut exec = PvrExecutor::new(Box::new(make), dir.into(), Default::default(), region);
+    (exec.hang_us, exec.total_us) = (u64::MAX, u64::MAX);
+    let mut desc = Desc::new(Target { width: base.size.0, height: base.size.1, tiling: Tiling::Linear, format: Format::Bgra8 });
+    desc.layout.image = ReplayKicker::target_va_for(base);
+    ReplayKicker::new(Arc::new(exec), desc, Default::default(), base)
+}
+
+#[cfg(target_os = "android")]
+fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i32, (i32, String)> {
+    use smelt_kmd::Transport as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let v = |e: String| (3, e);
+    let ours = |e: ExecError| (if matches!(e, ExecError::Hang { .. }) { 4 } else { 3 }, format!("our job: {e:?}"));
+    let words = uireplay::BYTES / 4;
+    let kernel = smelt_kmd::transport::Ioctl::open().map_err(|e| (3, format!("the kernel driver: errno {e}")))?;
+    // Kept for good: the process ends after the test, and after an error nothing may be freed.
+    let vk = std::mem::ManuallyDrop::new(vulkan::Vulkan::new(uireplay::PAGES).map_err(v)?);
+    for f in [&vk.sampled.1, &vk.target.1] {
+        let size = std::io::Seek::seek(&mut std::fs::File::from(f.try_clone().map_err(|e| (3, e.to_string()))?), std::io::SeekFrom::End(0)).map_err(|e| (3, format!("the size of Vulkan's dma-buf: {e}")))?;
+        if size != uireplay::PAGES { return Err((3, format!("refused: Vulkan's dma-buf has {size:#x} bytes, the picture {:#x}", uireplay::PAGES))) }
+    }
+    // Two opaque pictures of which every pixel is another in every colour.
+    for i in 0..words {
+        let (x, y) = ((i % TARGET.0 as usize) as u32, (i / TARGET.0 as usize) as u32);
+        let old = 0xff00_0000 | (x * 37 & 0xff) << 16 | (y * 11 & 0xff) << 8 | (x ^ y) & 0xff;
+        vk.put(0, i, old);
+        vk.put(1, i, old ^ 0x0080_8080);
+    }
+    let sync = |r: vulkan::Ready| -> Result<i64, String> { let s = vk.send(r, None)?; let t = done_at(&kernel, &s)?; vk.idle()?; Ok((t as i64 - s.at as i64) / 1000) };
+    let job = Ours { desc, snap, from: [(va, picture(1, vk.sampled.1.as_raw_fd(), uireplay::PAGES))], into: vk.target.1.as_raw_fd() };
+
+    session(exec).map_err(ours)?;
+    let (mut drawn, mut ta) = (Vec::new(), 0);
+    for k in 0..2 {
+        sync(vk.reset(k).map_err(v)?).map_err(v)?;
+        let t = job.lay(exec).map_err(ours)?;
+        exec.ui_kick(t, None).map_err(ours)?;
+        exec.ui_wait(t).map_err(ours)?;
+        let e = exec.ui_ends(t).ok_or_else(|| (3, "the kernel gave no times of our job".to_string()))?;
+        exec.ui_release(t);
+        ta = (e.ta as i64 - e.kicked as i64) / 1000;
+        println!("alone, from {}: TA {ta} us after the kick, 3D {} us", ["old", "new"][k], (e.d3 as i64 - e.kicked as i64) / 1000);
+        sync(vk.take().map_err(v)?).map_err(v)?;
+        drawn.push((0..words).map(|i| vk.word(2, i)).collect::<Vec<u32>>());
+    }
+    let apart = drawn[0].iter().zip(&drawn[1]).filter(|(a, b)| a != b).count();
+    println!("{apart} of {words} pixels tell what our job was drawn from");
+    if apart < words / 100 * 99 || drawn.iter().any(|p| p.contains(&vulkan::WORD)) { return Err((3, "refused: the two pictures do not tell from which our job was drawn, or it drew nothing".into())) }
+
+    let mut usual = [0i64; 2];
+    for (q, u) in usual.iter_mut().enumerate() { for _ in 0..3 { *u = (*u).max(sync(vk.ordinary(q).map_err(v)?).map_err(v)?) } }
+    let eight = (0..3).map(|_| vk.busy(8, false).and_then(&sync)).collect::<Result<Vec<_>, _>>().map_err(v)?.into_iter().min().unwrap_or(0).max(1);
+    println!("usual: an ordinary submit {usual:?} us; eight copies {eight} us");
+    // Copies, and the microseconds they took: of the last round, for the next.
+    let mut speed = (8, eight);
+
+    let mut stood = Vec::new();
+    for (ms, least) in ROUNDS_MS {
+        // Submits of at most 4 ms.
+        let each = (speed.0 * 4000 / speed.1).clamp(1, 64) as usize;
+        println!("-- {ms} ms, {each} copies a submit");
+        sync(vk.reset(0).map_err(v)?).map_err(v)?;
+        let t = job.lay(exec).map_err(ours)?;
+        let n = (speed.0 * 1000 * ms / speed.1).max(1) as usize;
+        let mut long = (0..n.div_ceil(each)).map(|i| vk.busy(each.min(n - i * each), i + 1 == n.div_ceil(each))).collect::<Result<Vec<_>, _>>().map_err(v)?;
+        let (last, take) = (long.pop().ok_or_else(|| (3, "no work".to_string()))?, vk.take().map_err(v)?);
+        let mut sent = None;
+        for r in long { let s = vk.send(r, None).map_err(v)?; sent.get_or_insert(s.at); }
+        // The fence of the last covers all sent to the queue before it.
+        let work = vk.send(last, None).map_err(v)?;
+        let open = work.file.as_ref().filter(|f| kernel.status(f.as_raw_fd()) == Some(0));
+        let Some(file) = open else {
+            println!("RESULT: SAYS NOTHING: the long work was over before our kick");
+            return Ok(6);
+        };
+        let file = file.try_clone().map_err(|e| (3, e.to_string()))?;
+        exec.ui_kick_behind_another_driver(t, file).map_err(ours)?;
+        // Whatever comes of the rest, ours is waited for first: it is on its way.
+        let fence = exec.ui_fence(t);
+        // SAFETY: a dup made for the caller.
+        let first = fence.as_ref().map(|&f| vk.send(take, Some(unsafe { OwnedFd::from_raw_fd(f) })));
+        exec.ui_wait(t).map_err(ours)?;
+        let first = match first { Ok(s) => s.map_err(v)?, Err(e) => return Err((3, format!("our job's fence: {e:?}"))) };
+        let end = done_at(&kernel, &first).map_err(v)?;
+        let e = exec.ui_ends(t).ok_or_else(|| (3, "the kernel gave no times of our job".to_string()))?;
+        exec.ui_release(t);
+        let at = first.at;
+        let long = done_at(&kernel, &work).map_err(v)?;
+        vk.idle().map_err(v)?;
+        let mut r = Round { open: (long as i64 - e.returned as i64) / 1000, began: (e.ta as i64 - long as i64) / 1000, after: (end as i64 - e.d3 as i64) / 1000, stood: (end as i64 - at as i64) / 1000, wanted: 1000 * least, new: 0, old: 0, other: 0, usual: vec![] };
+        for i in 0..words {
+            match vk.word(2, i) { w if w == drawn[1][i] => r.new += 1, w if w == drawn[0][i] => r.old += 1, _ => r.other += 1 }
+        }
+        for q in [0, 1, 0, 1, 0, 1] { r.usual.push((sync(vk.ordinary(q).map_err(v)?).map_err(v)?, usual[q])) }
+        let begun = sent.unwrap_or(work.at);
+        speed = (n as i64, ((long as i64 - begun as i64) / 1000).max(1));
+        stood.push(r.stood);
+        let us = |t: u64| (t as i64 - begun as i64) / 1000;
+        println!("the long work sent at 0, {n} copies, done {} us; our kick {} to {} us, TA ended {} us, 3D {} us, fences not done {}; the first queue's submit returned {} us, done {} us",
+            us(long), us(e.kicked), us(e.returned), us(e.ta), us(e.d3), e.waits, us(at), us(end));
+        println!("{r:?}");
+        match verdict(ta, &r) {
+            Shown::Good => println!("good: our job waited for Vulkan, Vulkan's first queue stood {} us for our job, both queues go on as usual", r.stood),
+            Shown::Nothing => { println!("RESULT: SAYS NOTHING: the long work was open for {} us after our kick, our TA takes {ta}; the first queue stood {} us, wanted {}", r.open, r.stood, r.wanted); return Ok(6) }
+            Shown::Not(why) => { println!("RESULT: NOT GOOD at {ms} ms, after {stood:?} us: {}", why.join("; ")); return Ok(5) }
+        }
+    }
+    println!("RESULT: GOOD: the first queue stood {stood:?} us; a, b and c hold, and no call and no fence of Vulkan's failed; the kernel's log is still to be read");
+    Ok(0)
+}
+
+fn run() -> Result<i32, (i32, String)> {
+    let u = |e: String| (2, e);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (is_dry, paths): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--dry");
+    let [pm4, display] = paths[..] else { return Err(u(USAGE.into())) };
+    let pm4 = Path::new(pm4);
+    let mut base = IosBase::load_pm4(pm4).map_err(u)?;
+    base.size = TARGET;
+    let make = || if is_dry.is_empty() { ReplayKicker::for_pm4(pm4, &base) } else { dry(pm4, &base) }.map_err(u);
+    let shown = uireplay::second(&mut make()?, &Snapshot::load_tri(Path::new(display)).map_err(u)?, &mut |l| println!("{l}")).map_err(u)?;
+    if shown.desc.layout.image_size != uireplay::PAGES || shown.desc.target.row_pitch() as usize != uireplay::ROW { return Err(u("refused: the display's job has a target of another size".into())) }
+    let exec = std::mem::ManuallyDrop::new(make()?.exec);
+    if !is_dry.is_empty() {
+        // On the recorder, which says that each file has 1 MiB and that every fence is done: the job is laid out and sent, and a kick behind a file that is done is refused by name.
+        let mut desc = shown.desc.clone();
+        desc.layout.image_size = 0x10_0000;
+        let job = Ours { desc: &desc, snap: &shown.job, from: [(shown.va, picture(1, 98, 0x10_0000))], into: 99 };
+        let go = || { session(&exec)?; let t = job.lay(&exec)?; let r = exec.ui_kick_behind_another_driver(t, std::fs::File::open(pm4.join("tri.cmd")).map_err(|e| ExecError::Region(e.to_string()))?.into()); exec.ui_kick(t, None)?; exec.ui_wait(t)?; Ok::<_, ExecError>(r) };
+        println!("dry: nothing is sent; behind a file that is done: {:?}", go().map_err(|e| u(format!("{e:?}")))?);
+        return Ok(0);
+    }
+    #[cfg(not(target_os = "android"))]
+    return Err(u("only --dry works here".into()));
+    #[cfg(target_os = "android")]
+    rounds(&exec, &shown.desc, &shown.job, shown.va)
+}
+
+fn main() {
+    let code = run().unwrap_or_else(|(c, e)| { eprintln!("vk_long: {e}"); c });
+    // Not a return: nothing of the GPU's is freed on the way out.
+    std::process::exit(code);
+}
