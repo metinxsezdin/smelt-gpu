@@ -1409,14 +1409,16 @@ impl PvrExecutor {
     /// `transport` opens a connection per submit (the render node on the phone, a recorder in tests). `data_dir`
     /// holds tri.cmd and tri_va.bin. `region` is the render target memory.
     pub fn new(transport: TransportFactory, data_dir: PathBuf, shaders: KnownShaders, region: HostRegion) -> PvrExecutor {
+        // The user's limits stand once, in `sync`; every session of this executor takes them from here.
+        let limits = crate::sync::Limits::default();
         PvrExecutor {
             transport,
             data_dir,
             shaders,
             region: std::sync::Arc::new(region),
             wait_ms: 1000,
-            hang_us: 5000,
-            total_us: 20000,
+            hang_us: limits.after_kick.as_micros() as u64,
+            total_us: limits.total.as_micros() as u64,
             max_sessions: 1,
             state: Mutex::new(State { hung: false, runs: Vec::new(), kept: Vec::new(), session: None, sessions: 0, ui: None, shown: None, late: false }),
         }
@@ -2201,6 +2203,55 @@ pub fn band_corners(pos: &[[f32; 2]]) -> Result<[[f32; 2]; 3], ExecError> {
         }
     }
     Ok(corners)
+}
+
+#[cfg(test)]
+mod time_limit_tests {
+    use super::*;
+
+    fn new() -> PvrExecutor {
+        let make = || Ok(Box::new(smelt_kmd::Recorder::new(false)) as Box<dyn Transport>);
+        // SAFETY: nothing of the region is ever touched: no job is made.
+        PvrExecutor::new(Box::new(make), PathBuf::new(), Default::default(), unsafe { HostRegion::new(std::ptr::null_mut(), 0, None) })
+    }
+
+    /// The user's safety limits, in what really runs our jobs: 5 ms from the kick's return and 20 ms with the kick, in a new executor and in a session of the UI's made from it.
+    #[test]
+    fn a_new_executor_has_the_agreed_limits() {
+        let exec = new();
+        assert_eq!((exec.hang_us, exec.total_us), (5_000, 20_000));
+        #[cfg(feature = "hybrid")]
+        {
+            exec.ui_with(crate::uisession::Settings { slots: 1, tails: true, look: false, append: false, timelines: false, fences: false });
+            assert_eq!(exec.state.lock().ui.as_ref().unwrap().limits(), (5_000, 20_000));
+        }
+    }
+
+    /// The limits beside Vulkan (50 ms, or no fence for 300; over 5 only said in the log) are an executor's that was told so, and of its sessions; a new one has the others. And only the shadow mode tells
+    /// one: no tool for iOS off does, nor anything else of the library.
+    #[test]
+    #[cfg(feature = "hybrid")]
+    fn the_limits_beside_vulkan_are_the_shadow_modes_alone() {
+        let mut exec = new();
+        exec.beside_vulkan();
+        assert_eq!((exec.wait_ms, exec.hang_us, exec.total_us), (300, 50_000, u64::MAX));
+        assert_eq!(PvrExecutor::SCREEN_LATE_US, 5_000);
+        exec.ui_with(crate::uisession::Settings { slots: 1, tails: true, look: false, append: false, timelines: false, fences: false });
+        assert_eq!(exec.state.lock().ui.as_ref().unwrap().limits(), (50_000, u64::MAX));
+        let other = new();
+        assert_eq!((other.hang_us, other.total_us), (5_000, 20_000));
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let call = concat!(".beside_", "vulkan()");
+        let who = |dir: &str| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(here.join(dir)).unwrap().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "rs"))
+                .filter(|p| std::fs::read_to_string(p).unwrap().contains(call)).map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        assert!(who("examples").is_empty(), "a tool for iOS off has the limits beside Vulkan: {:?}", who("examples"));
+        // This file: the test above.
+        assert_eq!(who("src"), ["pvrexec.rs", "uilive.rs"]);
+    }
 }
 
 #[cfg(test)]
