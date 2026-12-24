@@ -223,6 +223,11 @@ pub(crate) fn lap(name: &'static str) {
     });
 }
 
+/// Whether that step of this thread's turn is over.
+fn lapped(name: &str) -> bool {
+    STEPS.with_borrow(|(_, steps)| steps.iter().any(|s| s.0 == name))
+}
+
 /// The steps of this thread's last turn in microseconds, for the log, and how long Vulkan waited: from the end of `comes` to that of `ends`.
 pub fn steps() -> (String, u64) {
     let (_, steps) = STEPS.take();
@@ -261,7 +266,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     ends.0 = None;
     let held = Held::new(side);
     let end = uishared::into(m, rec, plan, &ui, equal, Some(&held), cpu, dry, submit);
-    lap("ends");
+    lap(if lapped("ends") { "tidy" } else { "ends" });
     match end {
         End::Drawn | End::Dry(..) if held.late.load(Ordering::Relaxed) => End::Over("our job ended after Vulkan had gone on: iOS's image may hold both".into()),
         end => end,
