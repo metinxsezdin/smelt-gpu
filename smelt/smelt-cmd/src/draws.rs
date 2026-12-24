@@ -421,6 +421,8 @@ pub enum ConstSrc {
     Bits(u32),
     /// `set[0]` if a bit of `mask` is set in the 8-, 16- or 32-bit integer there, else `set[1]`.
     Flag { binding: u32, byte: u32, bits: u8, mask: u32, set: [u32; 2] },
+    /// An address: no word that a buffer holds, so it is refused here; whoever builds the job must write it.
+    Address { binding: u32 },
 }
 
 /// The compiler's description of the block: one entry per 32-bit word, in order.
@@ -541,6 +543,7 @@ pub fn commit_const_block<'a>(b: &ConstBlock, bound: &dyn Fn(u32) -> Option<Boun
                 out.push(x);
                 continue;
             }
+            ConstSrc::Address { binding } => return Err(format!("refused: word {i}: the address of fragment buffer {binding} is not known here")),
             ConstSrc::Flag { binding, byte, bits, .. } if [8, 16, 32].contains(&bits) => (binding, byte, bits as usize / 8),
             ConstSrc::Flag { bits, .. } => return Err(format!("refused: word {i}: a flag of {bits} bits")),
         };

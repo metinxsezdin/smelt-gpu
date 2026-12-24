@@ -103,6 +103,7 @@ pub fn const_src(w: BlockWord) -> ConstSrc {
         BlockWord::Made { binding, made } => ConstSrc::Made { binding, made: made_of(made) },
         BlockWord::Bits(x) => ConstSrc::Bits(x),
         BlockWord::Flag { binding, byte, bits, mask, set } => ConstSrc::Flag { binding, byte, bits, mask, set },
+        BlockWord::Address { binding, .. } => ConstSrc::Address { binding },
     }
 }
 
