@@ -67,7 +67,7 @@ fn for_the_two_functions_alone() {
         let mut t = targets([15, 0, 0]);
         t[0].1.tile_word = 0;
         assert!(rimfrag::select(&f, &t).is_err());
-        // Every byte of the buffer that the function reads is given to the program or is a condition, but for five it reads and does not need: the colours' red, green and blue.
+        // Every byte of the buffer that the function reads is given to the program or is a condition.
         let at = |v: u32| match &f.insts[v as usize].op { Op::Const(c) => c[0].unwrap(), o => panic!("{o:?}") };
         let reads: BTreeSet<u32> = f.insts.iter().flat_map(|i| match i.op { Op::LoadHalf { binding: 1, offset } => { let b = at(offset); b..b + 2 } Op::LoadBuf { binding: 1, offset } => { let b = at(offset); b..b + 4 } Op::LoadHalf { .. } | Op::LoadBuf { .. } => panic!("another buffer"), _ => 0..0 }).collect();
         let mut has: BTreeSet<u32> = conditions().iter().flat_map(|c| c.byte..c.byte + c.bits as u32 / 8).collect();

@@ -826,6 +826,7 @@ mod tests {
     #[test]
     fn a_product_of_halves_is_the_nearest_half() {
         let one = |h: u16| f32::from_bits(half_to_f32(h));
+        let all: Vec<f64> = (0u16..0x7c00).map(|h| one(h) as f64).collect();
         let mut n = 0;
         for a in (0u16..0x7c00).step_by(37) {
             for b in (0x0011u16..0x7c00).step_by(151) {
@@ -834,8 +835,9 @@ mod tests {
                 if x == 0.0 { assert_eq!(got, Some(0)); continue }
                 if x < 2f64.powi(-14) { assert_eq!(got, None, "{a:#x} {b:#x}"); continue }
                 // the two halves around it, by a search over all of them in order
-                let up = (0u16..0x7c00).collect::<Vec<_>>().partition_point(|&h| (one(h) as f64) < x) as u16;
-                if up >= 0x7c00 { assert_eq!(got, None, "{a:#x} {b:#x}"); continue }
+                let up = all.partition_point(|&h| h < x) as u16;
+                // beyond the largest half: from the middle to the next power of two on it is no number
+                if up >= 0x7c00 { assert_eq!(got, (x < 65520.0).then(|| 65504f32.to_bits()), "{a:#x} {b:#x}"); continue }
                 let (d, e) = (up - 1, up);
                 let (l, r) = (x - one(d) as f64, one(e) as f64 - x);
                 let want = if l < r || l == r && d & 1 == 0 { d } else { e };
@@ -854,7 +856,7 @@ mod tests {
         let bound = |i: u32| (i == 1).then(|| BoundBuf { bytes: &b1, gpu_writable: false });
         let c = |bytes| commit_const_block(&ConstBlock { words: vec![ConstSrc::Made { binding: 1, made: Made::Product(bytes) }] }, &bound);
         assert_eq!((c([4, 0]).unwrap(), c([4, 2]).unwrap()), (vec![0.7001953125f32.to_bits()], vec![1.400390625f32.to_bits()]));
-        assert!(c([6, 0]).unwrap_err().contains("no ordinary half") && c([5, 0]).unwrap_err().contains("aligned") && c([0, 8]).unwrap_err().contains("outside"));
+        assert!(c([6, 0]).unwrap_err().contains("no ordinary number") && c([5, 0]).unwrap_err().contains("aligned") && c([0, 8]).unwrap_err().contains("outside"));
     }
 
     #[test]
