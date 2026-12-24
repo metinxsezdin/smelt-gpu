@@ -166,7 +166,8 @@ mod tests {
             let turn = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
             let cpu = Hands { seen: Some(seen.clone()), looks: vec![1, 2, 3].into(), ..Hands::default() };
             let end = land(&c.maker(&k), &passes, &mut |_| Ok(ui.clone()), &turn, &cpu, &mut |k, _| if k == stops { no("told", "to stop") } else { Ok(()) });
-            drop((passes, landings));
+            drop(passes);
+            drop(landings);
             let free = buffers.iter_mut().filter_map(|b| b.next()).count();
             let mut log = seen.lock().unwrap();
             (end, std::mem::take(&mut log.order).join(" "), log.behind.clone(), log.imported.clone(), turn.ends.take(), free)
