@@ -327,6 +327,158 @@ different picture is out for the whole process; dropped pipelines take all proof
 - It is of the data it was drawn with. Other vertices, constants or texels can take another way through the same program.
 - It is of our list of placed words, which is written to the slots, not of the slots' memory.
 
+## Where the other passes land: iOS's images that are not shared (2026-12-24, on paper; nothing built or run)
+**Short answer.** These passes can leave Vulkan without sharing their images at all. Smelt draws into a buffer in rows that Vulkan exports, as today for its copies; Vulkan then copies that buffer into the level
+or the heap image ("the landing"). Vulkan's render pass is gone, one copy of Vulkan's stays. Sharing the images themselves is possible for few of them and costs more. The first proof needs no iOS.
+**What it is not:** one copy of Vulkan's for each pass stays. It is a step towards "no Vulkan drawing" (VULKAN-FREE-PLAN, goal 1), not towards "no Vulkan call" (goal 2): that needs iOS's images in memory of ours.
+**Rules stay:** our pixels then lie in iOS's image, though Vulkan writes them there. So it needs the user's yes as every step beyond shadow does, and the switches that are off with turns (matrix, copy and shape) stay off.
+
+Counts: [phone] the last `targets not shared` line of 12 runs; [rec] the recording run1 from frame 1245 on, read by a script of its own (`$PVRSP/landing/`); it is one older recording with all screens mixed.
+
+### 1. Why they are not shared
+`shared.rs` `unfit` asks for one level, 2D, one sample, three formats. A texture placed in a heap is never asked at all: a hardware buffer is memory of its own, and a heap texture has the heap's.
+| Kind | Of all passes [phone, step3 to step4e] | What stops it |
+|---|---|---|
+| BGRA8 with 4 levels, the blur chain | 27 to 46 % | `levels`, and [rec] the heap: 6,978 of the 7,352 passes into BGRA8 images with levels go into heap textures |
+| BGRA8 with 1 level | 16 to 28 % | [rec] the heap: 1,557 passes. The 780x1740 ones are textures of their own and are the shared ones |
+| RGBA8 with 1 level | 5 to 19 % | the display's own pass, not iOS's |
+
+- **Not known:** that the phone's home screen has them in heaps too. The logs so far give levels and format, not the memory. step3k's line `targets not shared, by memory` (`Texture::origin`) will say it.
+- **What they look like** [rec]: every one is made at an offset stated by iOS (`newTextureWithDescriptor:offset:`), in 2 heaps for the chains and 7 for the others. They are short-lived: 1,466 of 1,601 chain images are drawn in one frame alone. About half of the
+  heap targets (2,258 of 4,157) lie over bytes that another texture made in the same frame has as well (rough: sizes without the driver's rounding, and not a proof that both were in use at once).
+- **How they are drawn** [rec]: each level once, from 0 up, always cleared; no pass states a part of the level; nothing else is stored. Of the one-level BGRA8 ones 491 of 1,557 load.
+- **Which passes at home** [phone, sizes of the passes we drew]: a chain 68x72 with 34x36, 17x18, 8x9; 126x126; 178x208 and 146x208 (`glass_background_cr`); 224x336 and 224x112 with their levels.
+
+### 2. The image itself, exported: possible, but not for heap textures
+| Asked | Answer |
+|---|---|
+| The layout as a texture | Known: level behind level without gaps, Morton order (UICAP-NOTES section 7: 5 sizes, every texel) |
+| The layout as a target | Known: 5 levels of 3 images. The end-of-tile program names the level's address, the rest is a plain target of the level's size, uncompressed. **Refused until seen:** a level that begins off a multiple of 0x800, compressed images, other formats |
+| Does exporting change it | One size only, equal in all 152,880 texels. **Under three: a named refusal** |
+| Hardware buffers | Not with levels: the flag is `GPU_MIPMAP_COMPLETE`, a whole chain down to 1x1, and 4 levels of 68x72 are none. The phone made none either (`q_mips`) |
+| An exported ordinary image | Vulkan wants an allocation for it, so a heap texture would leave its heap. The driver backs only the pages that hold a texel; our import of such a memory has never been tried |
+| The whole heap exported | Every image in it must then be made for exported memory, sampled ones too. Not known: whether the driver takes that, and whether it changes their layout. No capture |
+
+**The price of it:** a make takes 0.6 to 1.8 ms on average [phone, `us a make`, hardware buffers]. Home has about 1.2 one-level passes and 0.6 chains a frame [phone], and [rec] most such images are new. Memory is no longer reused inside the heap. And a job of ours that hangs or comes late has already
+written into iOS's image.
+
+### 3. The landing
+| Segment of iOS's command buffer | Holds | Goes |
+|---|---|---|
+| hand-over | **new:** the copies of the sources that are not kept; then `done` | always |
+| taking back | waits for Smelt's word; the moves of heap textures the pass owes, as today | always |
+| **landing (new)** | a copy from the exported buffer into the target, at its level | **only if Smelt drew** |
+| the pass | Vulkan's | unless Smelt drew |
+
+- **iOS's image is never handed to us**, so it needs no release or acquire, and no copy of what the pass loads is taken back, and a hung, late or dropped job leaves no trace in it. What `shared-unchanged` looks for can be looked for in our own buffer.
+- **The heap stays as it is.** Vulkan's copy names iOS's own image; its memory, its overlaps and its layout stay the driver's business. The moves of overlapping heap textures already go with "taking back".
+- **No new words for Smelt.** Small passes are drawn into our 780x1740 target in rows of 3,120 bytes already, by copies, and those pictures are proved. The landing buffer is that target: 0x52e000 bytes, and Vulkan's copy names rows of 780 texels.
+  A buffer for each target and not pieces of one: Smelt refuses a target with an offset (`shared-offset`).
+- **One decision.** The landing reads the same word as the pass (`left_out`), the other way round, when it is staged. That is after the wait, and the word cannot change by then.
+- **The buffer changes hands by rt's own rule** [src, `handed.rs`]: every submission that uses an exported block takes it from the other driver at its head and gives it back at its end. The landing must only be noted for its own segment. In vk_wait, which has no rt, the barrier is written by hand.
+- **The buffer outlives the turn.** After a turn that ran into its limit our job may still write. The buffer is given again only after our own fence.
+
+**The sources are what blocks today** [src]. In Vulkan's stead a turn is given only if a kept copy of every source is there. A heap texture whose bytes others have too is never kept (`watch.rs`), and level n reads level n - 1, drawn just before. So a chain would never get a turn.
+Two ways, one after the other:
+1. The missing copies are recorded in the hand-over, ahead of `done`. Today they are refused only because they are recorded behind the pass. The place exists: what a loading pass loads is
+   copied in that very segment. Each copy needs a barrier against what wrote level n - 1 just before, and its mark, so that stale texels are noticed (a7648c1598bf253e4, by reading).
+2. **One turn for a run of passes.** A level that Smelt drew itself need not be copied at all: it is in our memory. [rec] For 1,346 of 1,601 chain images all passes lie next to each other in one command buffer; for 1,172 every reader of them is in it too. In all 1,741 command buffers with
+   heap targets there is nothing but render passes between the first and the last of them.
+   Not as the code is: rt's `must_run` allows exactly one encoder and four segments since `set_aside`, and `Turns::give` takes one pass. The word is then all or nothing: if our third job fails, the whole run goes back to Vulkan. That fits the landing, which writes nothing before the last job is known to be good.
+- **Between the two:** inside a chain Smelt can read level n - 1 as its own picture in rows (`SMELT_UI_CHAIN` does so by copies). Then only the first pass needs a source of Vulkan's. Whether the GPU answers a request for level 1 or more with the only level there is, is asked by the package lodpic.
+
+### 4. What it costs
+| | |
+|---|---|
+| Memory | 5.2 MiB for each target that is open at once. The heap's memory is not touched |
+| Copying | [rec] 614 KiB a frame at the median, 4.4 MiB at 95 %, in frames that have such BGRA8 passes. The home passes above copy 0.3 to 294 KiB each. The time is not measured |
+| **Waiting** | The real price. A turn holds Vulkan for 5 to 9 ms at the median [phone, step4b to step4e]. Home has about 3.6 of these passes a frame: turn by turn that is more than a frame at 60 Hz. **So single turns are for the proof, not for use** |
+| What cures it | One turn for the run (3.2), then Vulkan's queue waiting for our fence on the GPU instead of the CPU, which vkw3 showed (one run) |
+
+### 5. First proof, iOS off: RIGHT (land1 [phone], 2026-12-24)
+**All six cases as the frozen bar asked, not one texel off** (`vk_land`, package `$PVRSP/landing/run`): each of the 4 levels alone, a run of three of iOS's recorded passes with one group of four copies, and "not drawn", where Vulkan drew the level itself. Every other level kept its word each time.
+- **The copies' time is not resolved.** At 396 MHz sixteen timestamps around nothing gave 24 to 122 us, 42 at the median. The 68x72 chain 51 at the median, 126x126 107, 178x208 130, 224x336 with 4 levels 168, a whole screen 226. So a chain of 68x72 costs far less than the 300 us that would have
+  changed the plan; the other small sizes were above what was expected (under 40 to 100), and how much of that is the measuring cannot be told from this run.
+- **Not shown: our jobs of a run right behind each other.** Their kicks were 47 to 54 ms apart, all of it the CPU's: the session waits for the job before a kick into another driver's memory (`uisession.rs`, `foreign`), and reads back a slot's whole memory after its first jobs, here in a build without
+  optimisation. **A landing buffer is ours, so the wait has to go for it;** until then a run gains nothing.
+- **Near the limit:** a job's 3D was done 0.6 to 4.2 ms after its kick; the limit is 5 ms.
+
+What was asked:
+Half of it has been seen: in vkw3 our GPU drew into a buffer Vulkan had exported and Vulkan copied the finished picture out of it. New is only the copy into a level.
+- **`vk_wait` with one more step:** Vulkan makes a BGRA8 image with 4 levels and the usage iOS's have, fills every level with a word of its own, waits for our job, and copies its picture out of the buffer into level n. Then it copies all levels out.
+- **Right if** level n is our picture in every texel, every other level still has its word, and a control run without the copy shows the word in level n too.
+- **Cases:** 68x72 with 4 levels. Our jobs are iOS's own recorded passes of such a chain (68x72, 34x36, 8x9), whose Vulkan pictures we have; for level 2 a piece of 17x18 of one of them. Each level alone, then all in one group behind a run of our jobs. Then the same with the word "not
+  drawn": no copy, Vulkan draws the level itself. The time of the copies alone, at chain sizes and at the clock as it is.
+- It needs no export of an image and no layout. Images over the same bytes, as in iOS's heaps, are not in it: that is rt's own order, and rt's tests are the place for it.
+
+### 6. A run of passes in one turn, and the form it should end in
+| Segment | Holds | Goes |
+|---|---|---|
+| hand-over | the sources from outside the run that are not kept; `done` | always |
+| taking back | the wait; the moves of overlapping heap textures of the whole run | always |
+| landing | **all copies of the run, in the order of its passes** | if the word says drawn |
+| the passes | all of the run | if it does not |
+
+- **Smelt** draws the passes one after the other, each into a buffer of its own; a later one reads an earlier one's buffer. Kicks that follow each other take 11 to 40 us each (a7648c1598bf253e4).
+- **Only a part was drawn: all or nothing.** One word for the run; one job that fails, comes late or is refused gives the whole run back to Vulkan. That is always right, for nothing was written to iOS's images before the word, and Vulkan's passes find what they would have found.
+  Taking the finished beginning and letting Vulkan do the rest would be right too, if the copies keep the passes' order. It needs a word for each pass and saves work only when something fails. Not before the logs show that this happens often.
+- **Why the order of the copies matters:** images of one run may lie over the same bytes of a heap. Copied in the order of their passes they leave the bytes as Vulkan's passes would. The moves of such images must go in the same order, each ahead of its copy, not all at once: to be shown with rt's own tests.
+- **What ends a run:** a pass that cannot be ours, any encoder that is no render pass, an event, the end of the command buffer. rt learns only at the next encoder that the run goes on, so a run stays open until something ends it.
+- **With step A** (above: our kick, and Vulkan's queue waits for our last fence on the GPU) no thread is held and nobody waits: the landing waits for our last 3D as vkw3's copies did. That is the form it should end in. Then the word must be given at the kick, before anybody knows that the
+  jobs were drawn. A job the GPU drops would land an old buffer. The buffer is ours, so this can be seen afterwards and end the turns, but that one picture is wrong. So step A comes only after many runs with the look on, as its first risk says.
+
+### 7. The first dry run, written down before its code is done (2026-12-24)
+**The pass:** home's 126x126 (BGRA8, one level, not loaded, whole; `fixed_vert_lph_spc`+`fixed_frag_lph_cph`). It reads the 780x1740 screen image alone, which is shared, so no source has to be copied. Then, each in a run of its own: 34x36, then 68x72 to 8x9 as one run of four.
+**What happens for each pass:** Vulkan finishes what comes before and hands the screen image over; Smelt draws into the landing buffer and waits for its fence; the word is **always "not drawn"**; Vulkan takes the image back and draws its pass; its picture is copied out behind the pass, and the
+CPU compares it with the landing buffer. Nothing of ours is copied into iOS's image.
+| | |
+|---|---|
+| How many | At most 40 turns, one pass each, at least 0.25 s apart. Before them the shape must have been EQUAL by copies, as for every turn |
+| Right | Every compared pass has all 15,876 pixels equal, at least 20 of them are compared, and in at least 20 our job changed the buffer, which holds a word of its own before each job |
+| Says nothing | Under 20 compared; a picture of one colour; a buffer that still holds the word (a dropped job). It is said, and is not "right" |
+| Wrong | One pixel differs. No more turns in the process; the shape is barred |
+| Vulkan's wait | Said, not judged. Expected 5 to 10 ms, as the turns before |
+
+**If our picture comes later than 5 ms after the kick** (or 20 ms in all): it counts as a hang, as for every job of ours. No more submits in this process. The turn ends at once, and Vulkan draws its pass. It need not wait for the limit of 300 ms as with iOS's images: our late job writes into a buffer of
+ours, which is then never used again. iOS shows Vulkan's picture either way. The run is over, and the user is told before another one.
+**The same if nothing comes at all:** the limit of 300 ms ends the turn, with the same result.
+
+### 8. What step3k says (2026-12-24 [phone]: home, then Settings; 312,644 passes)
+**All of it is in heaps, as the recording had it:** of 234,149 passes into targets that are not shared 218,677 (93 %) lie in heaps, 154,135 of them (66 %) in bytes that other textures have too. The display's own (15,452) are the rest.
+| Settings, from its first chain of 6 levels on (13,468 frames, 21.6 passes each) | Passes a frame | Of all passes |
+|---|---|---|
+| 6 levels: 512x224, 256x112, 128x56, 64x28, 32x14, 16x7 | 5.8 (0.97 chains) | 27 % |
+| 4 levels: 68x72, 34x36, 17x18, 8x9 | 3.8 (0.94 chains) | 17 % |
+| 3 levels: 104x32, 52x16, 26x8 | 2.8 (0.94 chains) | 13 % |
+| 1 level: 178x208 and 126x126 (0.9 a frame each), then 164x164 | 2.9 | 13 % |
+
+24 of 371 kinds are 92 % of these passes. A landing for each would copy 0.8 MiB a frame.
+
+**How long the rows are the log does not say.** [rec] Settings in run1, 541 command buffers with that chain. The most frequent one (145 times) is, between two events:
+`screen, loads | 390x102 RGBA16F, loads | the 6 of 512x224 | 390x102 RGBA16F, loads | screen, loads | 92x20 RGBA16F, loads | the 3 of 104x32 | screen, loads`
+- So a row of our landings is 6, then 3: **two holds or more a command buffer, with passes between them that are no landings.** Some command buffers end in the middle of a chain.
+- **One turn for a chain is therefore not enough in Settings.** Its about 15 landings a frame would be some 6 holds of 8.1 ms on average (step3k), 50 ms a frame. What fits is one turn for the whole row from event to event. It needs, beside the landings: the screen's passes in the same turn (shared targets, known),
+  and RGBA16F passes that load, as landings (what they load is copied into the landing buffer ahead). [rec] In all 1,741 command buffers with heap targets nothing but render passes lies between the first and the last of them.
+- **The line that would say it on the phone:** `turn: rows: ...`, a count in the hook of the passes between two encoders or events that end a row, by length and by what the passes land in. To be added with the diff.
+
+**Does the landing depend on the number of levels or on the size?** No, by construction: a landing names one level and that level's sides, and Vulkan places the texels. Nothing in it counts levels or knows the layout. land1 had levels down to 72 texels; the smallest here has 112, though with a side of 7.
+**But one thing here was not in land1:** two thirds of these images share their bytes with others, and land1's had memory of its own. rt's order for it is tested on the Mac's driver alone. So a second small proof: 512x224 with 6 levels and other images over the same bytes, landed in one group.
+
+**Where a command buffer ends inside a chain** [rec: 255 of 1,601 chain images are drawn by more than one command buffer] the turn ends there and the next begins. That costs one more hold, and one more copy: the first pass of the next row reads the level before it, which our memory has but iOS's image
+got only by the landing. So either Smelt keeps that buffer for the next row, or the chain is copied once more ahead of the turn: 0.6 MiB for 512x224 with 6 levels. Kept is right only if nobody wrote the image between the two, which the hook knows only for images whose bytes are nobody else's.
+So first the copy.
+
+### 9. In this order
+Each piece goes in alone, behind a switch, off by default.
+| | What | It shows |
+|---|---|---|
+| **A** | The line `turn: rows:` (how long the rows are, their order, what ends them), and `SMELT_SHARED_AHEAD=1`: sources are copied right before the turn, in the hand-over's segment, where no kept copy can be relied on. In step3k 1,470 of 1,752 turns were given back because a source had been drawn anew | whether the recording's order holds on the phone; turns in Settings at all |
+| **B** | `SMELT_LANDING=dry` for single passes: 126x126, then one level of a chain (section 7) | our picture in the buffer is Vulkan's, in a turn |
+| **C** | The row from event to event: the screen's passes, the chains and the small RGBA16F passes in one turn, all or nothing, dry | the hold for a row against its budget |
+| then | The landing itself, for what was equal dry; then step A of the section above, without anybody waiting | |
+
+**Not covered:** format 542, targets over 780x1740 (4 passes [rec]), a row with a pass that cannot be ours: it is Vulkan's, whole.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).

@@ -1,6 +1,6 @@
 //! ui_census: every render pass of an iOS recording asked of `uilive::plan`, and why it says no.
 //!
-//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared] [--repeat] [--frames]
+//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared] [--repeat] [--frames] [--rare]
 //!
 //! RUN_DIR: a call recording with its metallibs (`m0/*.m2vr`, `blobs/`; ~/idroid-m0/run1). Guest data, never in git; this prints counts and
 //! names only. PROFILE.json: a device profile of metal2vulkan (`metal2vulkan-validation/profiles`), for the pipelines' push blocks.
@@ -834,6 +834,39 @@ fn repeat(used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
     for (k, x) in differ { println!("REPEAT   from the last of its layout: {k} differs in {x}") }
 }
 
+/// How the kinds come of which a run sees few (`--rare`): how many load colour 0, of which sizes, and before how many of those a pass that loads the same size and format came at
+/// most two seconds (120 frames) earlier. Only such a one makes the hook copy what the next one loads (`uilive::Ui::before`).
+fn rare(used: &[&Pass], sampled: smelt_platform::uilive::Sampled) {
+    let mut last: HashMap<(u64, u64, u64), u64> = HashMap::new();
+    #[derive(Default)]
+    struct Of { passes: usize, loads: usize, asked: usize, small: usize, frames: BTreeSet<u64>, sizes: BTreeMap<(u64, u64), usize> }
+    let mut kinds: BTreeMap<&str, Of> = BTreeMap::new();
+    for p in used.iter().filter(|p| p.hidden.is_none()) {
+        let Some(c) = p.rec.colors.iter().find(|c| c.index == 0) else { continue };
+        let t = &p.rec.textures[&c.texture];
+        let key = (t.width, t.height, t.pixel_format);
+        let before = last.get(&key).is_some_and(|f| p.frame.abs_diff(*f) <= 120);
+        if c.load == 1 && p.rec.level == 0 { last.insert(key, p.frame); }
+        let Ok(x) = plan(&p.rec, sampled) else { continue };
+        let all = [("depth", x.depth.is_some()), ("ASTC", x.astc), ("nothing drawn", x.draws.is_empty()), ("554", x.ten), ("part", x.part.is_some()), ("RGBA16F", x.format == 115), ("every pass", true)];
+        for (k, _) in all.iter().filter(|k| k.1) {
+            let o = kinds.entry(k).or_default();
+            o.passes += 1;
+            o.loads += x.load as usize;
+            o.asked += (x.load && before) as usize;
+            o.small += (x.load && t.width * t.height <= 512 * 512) as usize;
+            o.frames.insert(p.frame);
+            *o.sizes.entry((t.width, t.height)).or_default() += 1;
+        }
+    }
+    for (k, o) in kinds {
+        let mut s: Vec<_> = o.sizes.iter().map(|(s, n)| (*n, format!("{}x{} {n}", s.0, s.1))).collect();
+        s.sort_by(|a, b| b.0.cmp(&a.0));
+        println!("RARE {k}: {} passes that plan takes in {} frames ({:?} to {:?}); {} load, {} of them behind one of the same size, {} of at most 512x512 pixels; {} sizes: {}", o.passes, o.frames.len(),
+            o.frames.first(), o.frames.last(), o.loads, o.asked, o.small, s.len(), s.iter().take(14).map(|x| x.1.as_str()).collect::<Vec<_>>().join(", "));
+    }
+}
+
 /// What of a frame can overlap, by the recorded order, and what a frame would take (`--frames`). A pass waits for an earlier one that draws what it samples or loads,
 /// or that samples or draws what it draws. Colour 0 alone: the others are never stored. A view counts as its texture, and any level as all of it.
 /// The times are a model with the phone's numbers (sess12, sess13), in microseconds: the CPU makes one pass after the other; the GPU takes `busy` for a pass and
@@ -929,6 +962,9 @@ fn main() {
     // The host's own present pass is no pass of iOS's.
     let own = |p: &Pass| p.rec.pipelines.values().any(|x| x.vertex.name == "displayPresentVertex");
     let used: Vec<&Pass> = all.iter().filter(|p| p.frame >= since && !own(p)).collect();
+    if a.iter().any(|x| x == "--rare") {
+        return rare(&used, sampled);
+    }
     if a.iter().any(|x| x == "--frames") {
         return frames(&w, &used, sampled);
     }
