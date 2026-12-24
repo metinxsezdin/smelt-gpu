@@ -645,7 +645,7 @@ The expectation did not say whether the thread that kicks is one of those counte
 
 **Read from it:**
 1. **One thread is not enough for 120 in Settings, whenever it begins:** 10.2 ms of work do not fit into 8.3. I had written "if a row begun at the commit stays under 4 ms for 9 of 10 rows, threads are not needed for the first step". It does not (6.3), and by the work it would not have been enough if it had.
-2. **Two threads fit, with this split:** all kept passes and the kicks on one, everything that is made anew on the other. No template is needed twice, since kept passes never leave their thread. A third thread saves nothing.
+2. **Two threads fit, with this split:** all kept passes and the kicks on one, everything that is made anew on the other. No template is needed twice, since kept passes never leave their thread. A third thread takes 1 ms off the median row (2.6 to 1.6) and nothing off those with a large pass (3.3).
 3. **Where every row has a new large pass the second thread is full** (8.2 of 8.3). So that pass must also become cheaper: made with SMELT_UI_FAST (40 % less on the Mac), or its runs of draws kept.
 4. **Begin at the commit.** It costs no thread and takes 2 ms off every hold.
 
