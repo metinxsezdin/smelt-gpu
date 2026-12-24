@@ -38,7 +38,7 @@ use smelt_cmd::draws::BoundBuf;
 use smelt_cmd::multi::{self, Dma, Src, Topology};
 use smelt_shaderc::isel::{Blend, BlockWord, ColourState, CLAMP_BLOCK_REG, FIN_BLOCK_REG, PREMUL_BLOCK_REG, ROUNDED_PRODUCT_BLOCK_REG};
 use smelt_shaderc::lower::Condition;
-use smelt_shaderc::{captured, dither, inplacefrag, lower, matrixfrag, passes, pathfrag, varying};
+use smelt_shaderc::{captured, dither, inplacefrag, lower, matrixfrag, passes, pathfrag, rimfrag, varying};
 
 use crate::manydraws::Programs;
 use crate::pushbind::{Kind, Push, Stage, WINDOW};
@@ -101,6 +101,12 @@ const INPLACE: [(&str, &str, &str); 2] = [
     ("5c9fbe73", "1813f480ef874fe3eddd3a5fdc31a7e6d9e42208e7e7a4032a3c12c60e1c0144", "3006c86aed4e612e51076dc249a518f3f4d86ca9e9d31c665e6768df31e4a643"),
 ];
 
+/// iOS's four rims of light, along a box and along its rounded corner (`rimfrag`, 1.46 and 1.47 % of the fragment binds): by a switch of their own, `SMELT_UI_OWN_RIMS=1`. Right only under conditions of each draw, which
+/// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and no picture has shown them yet.
+const RIMS: [(&str, &str, &str); 2] = [
+    ("a36a4177", "953003421f184d4a4dfdce7bd5995be64aa9af136374d57b62079f1026a90c42", "daaa107edeba2ccb718624173f38bdde08359c92042fa0cbe40d7c1ce86ae40e"),
+    ("7ce1a09a", "d7ebecb31becf8f2fde5dd275fd1f29534fb6992720e17b8421309ec68beeb28", "f188b2ec6d5968b71939c948b8b8f257c2f91ac176446df055d9e4e7f0e06302"),
+];
 /// The lengths of the blocks of iOS's rims (`rimfrag`): the box's and the corner's, their own numbers at the end.
 const RIM_BLOCKS: [usize; 2] = [40, 54];
 
@@ -117,6 +123,8 @@ pub struct Own {
     matrix: bool,
     /// `SMELT_UI_OWN_INPLACE`, see [`INPLACE`].
     inplace: bool,
+    /// `SMELT_UI_OWN_RIMS`, see [`RIMS`].
+    rims: bool,
     dir: PathBuf,
     libraries: BTreeMap<[u8; 32], Result<Arc<Vec<u8>>, String>>,
 }
@@ -325,7 +333,8 @@ pub fn from_env() -> Option<Own> {
             say!("captured programs: {} of {} in that folder: {}", have.len(), captured::PROGRAMS.len(), have.join(", "));
             let var = |k: &str| std::env::var(k).ok();
             let turns = [var("SMELT_UI_TURN"), var("SMELT_SHARED_TURN")].iter().flatten().any(|v| !matches!(v.trim(), "" | "0"));
-            for (key, what, on) in [("SMELT_UI_OWN_MATRIX", "the colour matrix with a program of our own", &mut o.matrix), ("SMELT_UI_OWN_INPLACE", "the copy and the shape that work in place with programs of our own", &mut o.inplace)] {
+            for (key, what, on) in [("SMELT_UI_OWN_MATRIX", "the colour matrix with a program of our own", &mut o.matrix), ("SMELT_UI_OWN_INPLACE", "the copy and the shape that work in place with programs of our own", &mut o.inplace),
+                ("SMELT_UI_OWN_RIMS", "iOS's four rims with programs of our own", &mut o.rims)] {
                 match switch(key, var(key).as_deref(), turns) {
                     Ok(yes) => {
                         *on = yes;
@@ -378,7 +387,7 @@ pub(crate) fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, 
         Some(x) => x.parse().ok().filter(|l| (1..=5).contains(l)).ok_or_else(|| format!("SMELT_UI_OWN={x} is not known (1 to 5)"))?,
     };
     match air {
-        Some(d) if !d.is_empty() => Ok(Some(Own { level, paths: 0, matrix: false, inplace: false, dir: d.into(), libraries: BTreeMap::new() })),
+        Some(d) if !d.is_empty() => Ok(Some(Own { level, paths: 0, matrix: false, inplace: false, rims: false, dir: d.into(), libraries: BTreeMap::new() })),
         _ => Err("SMELT_UI_AIR is not set".into()),
     }
 }
@@ -412,7 +421,7 @@ impl Own {
         };
         let (blend, write_mask) = blending(p, 0)?;
         // iOS's colour matrix has the three colours, colour 0 where they put it.
-        let (three, matrix) = (targets(p).ok().filter(|t| t.len() == 3 && tile_word == 2), (self.matrix, self.inplace));
+        let (three, matrix, rims) = (targets(p).ok().filter(|t| t.len() == 3 && tile_word == 2), (self.matrix, self.inplace), self.rims);
         // A fault of the compiler must not end the thread that owns the GPU's work, nor a deep shader overrun its stack: one of its own.
         let job = || -> Result<Program, smelt_shaderc::Error> {
             let e = lower::specialize_with(&b, &f.name, &f.constants)?;
@@ -425,6 +434,10 @@ impl Own {
             if let Some(pixel) = three.as_ref().and_then(|t| matrixfrag::select(&g, t).ok()) {
                 if !matrix.0 { return Err(smelt_shaderc::Error::Unsupported("own-matrix: a program of our own that no picture has proved: SMELT_UI_OWN_MATRIX=1 takes it".into())) }
                 return Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near: false, other: None, conditions: vec![], path: true });
+            }
+            if let Some((pixel, conditions)) = three.as_ref().and_then(|t| rimfrag::select(&g, t).ok()) {
+                if !rims { return Err(smelt_shaderc::Error::Unsupported("own-rims: a program of our own that no picture has proved: SMELT_UI_OWN_RIMS=1 takes it".into())) }
+                return Ok(Program { pixel, slots: None, noise: None, near: false, other: None, conditions, path: true });
             }
             // It leaves roundings out too, as the live programs do.
             if let Some(r) = dither::select(&g, &c) {
@@ -694,7 +707,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
     }
     if o.path {
         let (id, theirs, ours) = (side(p), sha(until_end(theirs)), sha(&program));
-        if !PATHS.iter().map(|x| (x.1, x.2, x.3)).chain([MATRIX]).chain(INPLACE).any(|x| id.starts_with(x.0) && x.1 == theirs && x.2 == ours) {
+        if !PATHS.iter().map(|x| (x.1, x.2, x.3)).chain([MATRIX]).chain(INPLACE).chain(RIMS).any(|x| id.starts_with(x.0) && x.1 == theirs && x.2 == ours) {
             return Err(format!("own-path: pipeline {}, the vendor's program {} and ours {} are not the three that were read", &id[..ID], &theirs[..ID], &ours[..ID]));
         }
     } else if data.is_none() {
@@ -1365,7 +1378,7 @@ pub(crate) mod tests {
         assert_eq!([(None, true), (Some("0"), true), (Some("1"), false)].map(|(v, t)| switch("K", v, t)), [Ok(false), Ok(false), Ok(true)]);
         assert!(switch("K", Some("1"), true).is_err() && switch("K", Some("2"), false).is_err_and(|e| e.contains("K=2")));
         assert!(["1", "2", "3"].iter().all(|v| paths(Some(v), true).is_err()) && ["3", "x", "-1"].iter().all(|v| paths(Some(v), false).is_err()));
-        assert!(read(Some("5"), Some("/x")).unwrap().is_some_and(|o| o.paths == 0 && !o.matrix && !o.inplace), "no other level turns them on");
+        assert!(read(Some("5"), Some("/x")).unwrap().is_some_and(|o| o.paths == 0 && !o.matrix && !o.inplace && !o.rims), "no other level turns them on");
         let hex = |x: &str, n: usize| x.len() == n && x.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
         assert!(PATHS.iter().all(|x| hex(x.1, ID) && hex(x.2, 64) && hex(x.3, 64) && x.2 != x.3));
         // Each line is one pipeline of the cache, with the vendor's live program and what our compiler gives; at the level below there is none.
@@ -1618,6 +1631,68 @@ pub(crate) mod tests {
             std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
             println!("INPLACE {}: {} draws, programs {:?}, {} buffers", if ours { "ours" } else { "live" }, back.draws.len(), who.iter().map(|w| &w[..ID]).collect::<BTreeSet<_>>(), s.bufs.len());
         }
+    }
+
+    /// iOS's four rims in recorded passes: with their switch both pipelines have our programs, without it neither; their numbers come by a literal of the pipeline; the finished job is right by every check, and refused when
+    /// a word of that literal is another. A draw that breaks one of the conditions has the vendor's program back, and is refused where that was not done.
+    #[test]
+    fn the_rims_are_ours_under_their_conditions() {
+        let Ok(d) = std::env::var("PVRSP") else { return println!("SKIP: no PVRSP") };
+        let Some(reload) = Reload::read(&PathBuf::from(&d).join("hybrid/ui-refusals")) else { return println!("SKIP: no reload2.bin") };
+        let (mut passes, mut jobs, mut n) = (0, 0, 0);
+        for name in ["step3/smelt-ui/last", "step4c/smelt-ui/last", "tri4dry/smelt-ui/into-1", "tri4dry/smelt-ui/into-2", "own7/smelt-ui/last", "both4/smelt-ui/last", "fen1/smelt-ui/last"] {
+            let Some(p) = dumped(name) else { println!("SKIP: no {name}"); continue };
+            let order: Vec<usize> = (0..p.recs.len()).collect();
+            let made = |on: bool| { let mut own = library("4").unwrap(); own.rims = on; again(&p, Some(own), &order) };
+            let of = |ui: &Ui| RIMS.map(|x| ui.pipes.iter().position(|q| q.told.as_deref().is_some_and(|t| t.starts_with(x.0))));
+            let (_, off) = made(false);
+            for (k, x) in of(&off).into_iter().zip(RIMS) { assert_eq!(k.and_then(|k| off.pipes[k].told.clone()), Some(format!("{} vendor's:own-compile", x.0)), "{name}") }
+            let (pipes, mut ui) = made(true);
+            let both = of(&ui).map(Option::unwrap);
+            for ((k, x), (words, own)) in both.into_iter().zip(RIMS).zip([(34, 6), (39, 15)]) {
+                assert_eq!(ui.pipes[k].told.as_deref(), Some(&*format!("{} ours", x.0)), "{name}");
+                let o = ui.pipes[k].own.clone().unwrap();
+                let (data, pl) = (&o.data.as_ref().unwrap().0, &ui.pipes[k].compiled.pipeline);
+                assert_eq!((data.block.len(), data.numbers.len(), data.at, data.derives), (words, own, 24, true), "{name}");
+                assert_eq!((o.entry.1[2] & 0xff, o.entry.1[2] >> 8 & 3, o.entry.1[2] >> 27, o.opaque, o.conditions.len()), (1, 2, 2, false, rimfrag::conditions().len()), "{name}");
+                assert!(matches!(pl.frag_dma[..], [Dma { src: Src::Push(96), reg: 0, words: w }, Dma { src: Src::Lit(i), reg, words: m }] if w as usize == words && reg == w && m as usize == own && pl.lits[i] == data.numbers), "{name}: {:?}", pl.frag_dma);
+            }
+            // Every recorded draw keeps the conditions.
+            let back = settle(&mut ui);
+            assert!(both.iter().all(|k| !back.contains(k)), "{name}: {back:?}");
+            let mine = ui.draws.iter().filter(|d| both.contains(&d.pipe)).count();
+            assert!(mine > 0, "{name}");
+            (passes, n) = (passes + 1, n + mine);
+            // Each condition broken by itself in the first of them.
+            let k = ui.draws.iter().find(|d| both.contains(&d.pipe)).map(|d| (d.pipe, d.buffers[&(Stage::Fragment, 1)])).unwrap();
+            for c in rimfrag::conditions() {
+                let mut u = ui.clone();
+                Arc::make_mut(&mut u.buffers[k.1.buffer])[k.1.offset as usize + c.byte as usize] ^= 1;
+                let e = build(&p.base, &pipes, &u, Some(&reload)).err().unwrap_or_else(|| panic!("{name}: a job with byte {} changed", c.byte));
+                assert!(e.contains("own-condition"), "{name}: byte {}: {e}", c.byte);
+                assert!(settle(&mut u).contains(&k.0) && u.pipes[k.0].told.as_deref().is_some_and(|t| t.ends_with("vendor's:own-condition")), "{name}: byte {}", c.byte);
+                assert!(!u.pipes[k.0].compiled.pipeline.lits.contains(&ui.pipes[k.0].own.as_ref().unwrap().data.as_ref().unwrap().0.numbers), "{name}: our literal is left");
+            }
+            // The job, where this pass can be made on the Mac at all.
+            let job = match build(&p.base, &pipes, &ui, Some(&reload)) { Ok(j) => j, Err(e) => { println!("RIMS {name}: {mine} draws, no job here: {}", e.chars().take(120).collect::<String>()); continue } };
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+            let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            let right = |s: &Snapshot| pass_check(&p.base, s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc));
+            right(&s).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // Their numbers, as the literal has them: one bit of one word.
+            for k in both {
+                let numbers = ui.pipes[k].own.as_ref().unwrap().data.as_ref().unwrap().0.numbers.clone();
+                let at: Vec<(usize, usize)> = s.bufs.iter().enumerate().flat_map(|(b, x)| x.words.windows(numbers.len()).enumerate().filter(|(_, w)| *w == numbers).map(move |(i, _)| (b, i))).collect();
+                assert!(!at.is_empty(), "{name}: the numbers are nowhere in the job");
+                let mut t = s.clone();
+                for (b, i) in at { t.bufs[b].words[i + 1] ^= 1 }
+                assert!(right(&t).is_err(), "{name}: another number passes");
+            }
+            jobs += 1;
+            println!("RIMS {name}: {mine} draws of ours, the job right");
+        }
+        println!("RIMS: {n} draws in {passes} recorded passes, {jobs} jobs");
+        assert!(passes == 0 || jobs > 0, "no pass with rims can be made here");
     }
 
     /// A pass with a texture ours is not for keeps the vendor's program for that pipeline, whole: its job is then the vendor's in every draw and every word of state but for where blocks lie.
