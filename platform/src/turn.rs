@@ -633,7 +633,7 @@ mod tests {
         c.rec.textures.get_mut(&1).unwrap().shared = None;
         let (rec, plan, ui) = c.made();
         let source = c.rec.textures[&3].shared.unwrap();
-        let size = (780 * 4 * 1740u64).next_multiple_of(0x1000);
+        let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
         let at = Buffer { fd: 70, offset: 0, size, bytes_per_row: 780 * 4, rows: 1740, loaded: false };
         for (in_time, hangs, want, end) in [(true, false, "drawn", TurnEnd::Untouched), (false, false, "landing-late", TurnEnd::Untouched), (true, true, "over", TurnEnd::Broken)] {
             let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (70, size)], hangs);
