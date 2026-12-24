@@ -221,15 +221,13 @@ A frame has 8.3. **Passes in turns of their own cannot make 120 in Settings, wha
 
 **A fence can bring the gap back inside the row.** Our kick holds a dependent job's TA back until the 3D before it is over: just the taking of turns that costs 200 to 250 from an idle start. fence2 had 601 against 487 for large jobs. The chains are half of all passes, so a row needs the fence on the 3D alone.
 
-**What a run would have to show.** Iron rule as always: iOS off first, every picture equal.
-- *The row:* recorded jobs in the shape of Settings' row, 11 passes: two of full size with few draws, one with many, the levels of a chain, each reading the one before, and two small loading ones. Same jobs in every arm.
-- *The arms:* (a) each waited for; (b) together, no fences, the order alone (timing only: the pictures read must be ones written before); (c) together, dependent ones by the TA's fence as today; (d) the same by the 3D's fence alone. Nine rounds, turned about.
-- *The figure:* from the first call's return to the last 3D's end, over the passes; and for each job whether its call had returned before the job before it ended: if not, the queue ran dry and the row says so.
-- *Expected:* (a) 450 to 700 a pass; (b) 100 to 200, for the large passes are in it; (c) 40 to 190 a dependent pass more than (b); (d) within 30 of (b).
-- *Bars:* (b) or (d) up to half of (a): one turn for a row is worth its building. (d) under (c) by 50 a dependent pass and more, all pictures right: the kick gets the 3D's fence. (d) with one wrong picture: that way is dead until explained.
-- *Submits of ours:* 9 rounds of 4 arms of 11, 396. Two arms, (a) and (d), would do for the first answer: 198.
-- *Then, with iOS on:* one turn for a row, dry: how long Vulkan is held, against 11 turns of one pass.
-What stands in the way: jobs that read each other's targets in a row are shown for pairs only (fen1 to fen4), and the 3D's fence was never sent by us.
+**The runs, two packages** (drafts, programs by a7648c1598bf253e4; every number of submits is ours):
+- **`$PVRSP/row`, 198:** eleven recorded jobs in the shape of Settings' row, each waited for against all kicked together with today's fence. *Bar:* together at most half. *Expected:* 0.4 to 0.6 of it, for the large passes are in both.
+- **`$PVRSP/row3d`, 27 and then 198:** first one dependent pair, judged by its picture; then the row with the fence on the 3D alone. *Bar:* 50 a waiting pass.
+
+**Times cannot say whether the 3D's fence holds.** In vkrows' arm H, which used it alone between two devices, a pass is stamped as over before the one it waits for in 18 of 18 rows, by up to 358; one row of Z has it on one device with both fences. So stamps of different address spaces come late, or the fence does not hold. By the kernel's source it holds
+(GFX-NOTES). The pair is therefore set in a trap: its source is itself held back behind a long job, so that without a fence the reader must show the old picture.
+**That lateness is in every figure here that takes the end of a row from one stamp** (`plug`, `sizes`, vkrows): up to some 60 a job for a row of six. It can only make a row look longer, so it does not touch what `plug` withdrew.
 
 ## 8. The blur chain as one compute kick, on paper
 
