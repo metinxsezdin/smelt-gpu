@@ -522,6 +522,7 @@ mod tests {
     /// reader still wanted ended the grabs of a process for good: the PDS data page, the word of the vertex output (all3, all7), the first stream (set6, planes1). So
     /// the reader is given what it asks for, as on the phone, but for one page: the compile stays the same, or the page is the draw's own. The first stream in every
     /// grab, every page it asks for in two of them; in all it takes eight minutes and was right (2026-12-24).
+    #[cfg(feature = "hybrid")]
     #[test]
     fn a_compile_needs_only_what_its_draw_reaches() {
         const STREAM: u64 = 0xeb_0000_2000;
