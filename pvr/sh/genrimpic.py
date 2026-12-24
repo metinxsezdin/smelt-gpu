@@ -115,6 +115,7 @@ FOUR SUBMITS OF OURS, in this order, each once, each in a process of its own (ui
 WHAT THE FIRST TWO SAY ABOUT THE REASON, whatever comes behind them:
   the reading holds       if 1-live-one changes pixels and 2-ours-one, the same draw with 022e0f00, changes the same ones: then rimpic failed by the state. (Two things changed since: the state, and iOS's draw in front. The second is a job of its own.)
   the reading is wrong    if 1-live-one changes pixels and 2-ours-one none: then something else holds our pixels back.
+  ours draws, but other   if 2-ours-one changes pixels and any is more than 1 step from 1-live-one's: the pixels are let through, so the state was in the way, but the program or what it is given is not iOS's. The run ends there.
   nothing is learned      if 1-live-one changes nothing: the draw was chosen wrongly, or the job is wrong, and rimpic says nothing about the bit either.
 PROVEN for these draws only if 4-ours PASSED. The first that is not as it must be ends the run; so does a late or bad fence, a hang, a reboot, a lost phone. Nothing is run a second time.
 If 4-ours differs, that is the result: how many pixels, by how much, and whether they lie where iOS discards.

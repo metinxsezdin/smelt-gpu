@@ -81,7 +81,7 @@ README = """lumapic: iOS's luma_boost (4848f9, 1.38 %% of the fragment binds) by
 Written by pvr/sh/genlumapic.py; the jobs by the maker in platform/src/uiown.rs (%(commit)s).
 WHAT IT SUBMITS: FOUR GPU SUBMITS OF OURS by our own driver, none by the vendor's, each in a process of its own through ui_replay --draws, iOS off, no retry:
   1-live-one   ONE draw with iOS's own program: that this draw changes something, and what.
-  2-ours-one   the same draw with our program. It reads the picture in place and samples a texture: programs of ours have done each (matpic2, blurpic2), none both. Alone, so that a hang would show here.
+  2-ours-one   the same draw with our program. It reads the picture in place and samples a texture, as our colour matrix does (matpic2); new for ours is the texture's format, R8. Alone, so that a hang would show here.
   3-live       16 draws with iOS's own program: the reference.
   4-ours       the same 16 draws with ours.
 TIME LIMITS: a fence later than 5 ms after the kick, or later than 20 ms with the kick itself, counts as a hang; the program waits for it 1 s at most, and the process has 20 s. run.sh ends at the first late or bad fence, at any exit of the kicker but 0, and at the first picture that is not as
