@@ -368,3 +368,44 @@ Over Vulkan's picture (`SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`) needs no run of
 - **How many:** at least one EQUAL at every n the run shows, 20 in all, no DIFFERENT. Then the next step may be planned: the level before as a picture of our own.
 - **What it does not show:** that several levels in a row are right when each is ours (here every level read is Vulkan's), and nothing of time.
 - **Run with** `SMELT_UI_MIPS=1`, so that only such passes are drawn once a clearing pass came out equal, and with iDroid's hook that copies every level. All of them use one pipeline: if its grab is lost, the run shows none.
+
+## Where a turn's 8 ms go (2026-12-24, from the logs that are there)
+
+Read off step4d (100 real turns) and step4e (39), `hybrid/sources/cpusplit.py`. All are 780x1740 into slots used before; no real turn was the first job of its slot. Microseconds, median / 90th percentile. Vulkan is held from the end of `comes` to that of `ends`.
+
+| part | step4d, 16 draws, n = 100 | step4e, 3 draws, n = 39 | what it is |
+|---|---|---|---|
+| copies | 687 / 1,325 | 288 / 2,859 | the pass's buffers read out of iOS's pages |
+| prepare | 35 / 68 | 16 / 35 | |
+| build + finish | 962 / 1,848 | 198 / 864 | the job made |
+| check | 844 / 1,572 | 115 / 1,186 | every address and word of it looked at once more |
+| slot | 880 / 1,807 | 295 / 1,158 | **not explained**, see below |
+| write | 275 / 480 | 136 / 330 | the words that differ into the slot's memory |
+| bring + after | 177 / 283 | 89 / 183 | |
+| ask | 1,097 / 1,663 | 459 / 1,938 | iOS's image mapped, 21,681 words of it read, unmapped |
+| kick | 781 / 1,103 | 844 / 3,669 | of it 680 / 946 the kernel's call |
+| GPU | 554 / 829 | 1,960 / 3,974 | from the kick's return to our waking |
+| invalidate | 107 / 152 | 62 / 169 | |
+| look | 965 / 1,553 | 529 / 3,203 | the same words again |
+| ends | 351 / 776 | 333 / 6,027 | |
+| **held** | **8,693 / 14,421** | **8,868 / 19,354** | |
+
+- Medians of parts do not add up to the median of the whole. The sums of single rows do.
+- **The largest cause is not in the table: the thread is cold.** The same pass (same functions, 16 draws, 780x1740) ran 97 times dry in step3j, one turn every 11 ms, and 95 times for real in step4d, one every 99 ms. Same steps of the same code: build 569 against 953, check 279 against 858, ask 338 against 1,112, bring 80 against 172, copies 488 against 697 (medians; first warm, then cold). Within step4d one step of the same work differs 7 times from pass to pass (build 247 to 1,801 us).
+  Whether that is a slow core, a low clock or cold caches **the logs do not say**: a turn's line has neither the thread's own time nor its faults nor its core. Jobs by copies have them: there the thread was on all eight cores, 24 % (median, step3j) and 0 to 9 % (step4d, step4e) of the wall time off the CPU, 20 to 4,000 faults, but those are 9 to 16 jobs of a run, and more than half of them first jobs of a slot.
+- **First job of a slot:** not measured for a real turn (none was one). By copies: 11 to 14 ms more for the new slot, and 4 to 9 ms for writing it. Slots stay, so it is paid once for each.
+- **slot, 880 us:** by the times at which the turn was asked for, 804 of them lie between the first asking and the slot found. In jobs by copies the same lap is 2 to 22 us. In between are the counting, a line for the log, and the search for a slot that takes the job. Which one, the logs do not say.
+- **The lines that would say it:** `faults`, `cpu-us` and `core` in a turn's line, from the end of `comes` to that of `ends`; and a lap `counted` after the counting. Both are in now.
+
+**The three largest parts, what would remove them, and how much at most** (they overlap: warm, the second and third are smaller)
+
+1. **The cold thread: at most 2.8 ms.** The sum of what the warm run saves in the steps both have (2.1), and the same share of the look after (0.7; the dry runs' look does more, so it is not measured). Without `slot`, which cannot be compared. Remedy: the thread kept off the small cores and at a higher priority (`SMELT_UI_CPU=1` exists, but the turns' way never came to it: corrected now), or turns so frequent that it stays warm. When every pass is a turn it is warm by itself, so part of this is the test's, not the way's. Only the phone can show it.
+2. **The two looks at iOS's image: at most 2.1 ms** (both together 2,069 / 3,070 in step4d), some 0.7 warm (the first one measured, the second taken as equal). Each maps 5.4 MB, touches every page of it, and unmaps. Remedy: the map kept for as long as the image lives; what of it is mapping and what is reading the logs do not say. The look itself stays: it is what notices a dropped job.
+3. **Making and checking the job: at most 1.8 ms** (together 1,769 / 3,387), 0.9 warm. Remedy without building ahead: fewer copies on the way. This is what the Mac can prove, so it comes first.
+
+**`SMELT_UI_FAST=1`, off by default; expected before it was measured:** what is compared is compared where it lies instead of read into a vector first; what is written is not gathered first; the buffer for a word is found by its address instead of one after the other; two draws of the same two pipelines are compared once. Same job, same checks. **Expected on the Mac** (release, recorded passes of 8 draws and more, pictures outside the job): check 50 % shorter, build 30 %. **On the phone, if the same shares hold:** 0.7 ms of the 8.7 cold, 0.35 warm. That alone is not the way to 8.3 ms a frame.
+
+**Measured on the Mac** (release, 29 recorded passes of 12 to 43 draws, the two ways in turns of 4 s, last three of four rounds; medians): build 507 to 302 us, 40 % shorter; check 239 to 148, 38 %; both together 747 to 452, 40 %. So the build saved more than expected and the check less. 298 jobs as a session makes them and 298 whole ones are the same in every word, command and count, and in the list of what was written, by which a slot knows what to compare (`fewer_copies_make_the_same_jobs`).
+**For the phone, not measured there:** 40 % of making and checking would be 0.7 ms of a cold turn (1,769 us) and 0.35 of a warm one. The Mac's memory and caches are another's, so the share may be another too.
+
+**Seen on the way, not begun:** iOS binds rings of 128 and 256 KB, and a job brings them whole, 260 to 650 KB in the recorded jobs of these runs, of which some 65 KB are new to the slot. They are gone through three times: out of iOS's pages (`copies`, 687 us cold), into the job (part of `build`), against the slot's copy (`write`, 275). Going through them once would touch all three laps, some 1 ms cold at most. It changes what the check looks at, so it needs a design of its own first.

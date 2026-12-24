@@ -256,7 +256,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     begin();
     let mut ends = Ends(Some(side));
     let what = if side.vulkan_drew() { Use::Over } else { Use::Instead };
-    let made = wanted(rec, plan, what, false).and_then(|()| side.take(COMES).map_err(|e| No("shared-fence".into(), e))).and_then(|()| { lap("comes"); make() });
+    let made = wanted(rec, plan, what, false).and_then(|()| side.take(COMES).map_err(|e| No("shared-fence".into(), e))).and_then(|()| { lap("comes"); crate::uisession::mark(); make() });
     lap("copies");
     let ui = match made {
         Ok(ui) => ui,

@@ -1541,12 +1541,12 @@ impl Worker {
             let Some(at) = &mut self.used[i] else { return no("ui-room", "one of its pipelines made room for others since") };
             *at = Instant::now();
         }
+        // Where gpu-host has its frame threads, as our screen threads; to see what the core is worth.
+        if std::env::var("SMELT_UI_CPU").is_ok_and(|v| v == "1") { crate::cpu::place_this_thread("smelt-ui") }
         #[cfg(feature = "turn")]
         if let Some(turn) = t.record.turn.clone() {
             return self.in_turn(t, &turn);
         }
-        // Where gpu-host has its frame threads, as our screen threads; to see what the core is worth.
-        if std::env::var("SMELT_UI_CPU").is_ok_and(|v| v == "1") { crate::cpu::place_this_thread("smelt-ui") }
         uisession::begin();
         let buffers = t.buffers.clone()?;
         if let Some(one) = p.one { uichain::check(one, &p.draws, |i| fragment(&p.pipelines[i]), &buffers)? }
@@ -1847,6 +1847,7 @@ impl Worker {
             s.counts.submitted += 1;
             n = s.counts.submitted;
             say!("submit {n}: turn: pass {} {}x{} {}: {what}; {} draws, {} scissor changes", t.seq, p.width, p.height, p.shape, p.draws.len(), uipass::scissors(&p.draws));
+            uisession::lap("counted");
             Ok(())
         };
         // A vertex program of ours draws beside Vulkan's picture only, never into iOS's own image.

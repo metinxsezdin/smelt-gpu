@@ -425,7 +425,13 @@ impl Memory {
             let from = bytes.get(part as usize..).unwrap_or_default();
             let (whole, rest) = from[..from.len().min(n)].as_chunks::<4>();
             let mut words = uipool::room(n / 4);
-            words.extend(whole.iter().map(|c| u32::from_le_bytes(*c)));
+            // SAFETY: any four bytes are a u32, and these are the machine's own order (little endian).
+            let (before, aligned, after) = unsafe { whole.as_flattened().align_to::<u32>() };
+            if uipool::fast() && cfg!(target_endian = "little") && before.is_empty() && after.is_empty() {
+                words.extend_from_slice(aligned);
+            } else {
+                words.extend(whole.iter().map(|c| u32::from_le_bytes(*c)));
+            }
             if !rest.is_empty() {
                 let mut w = [0; 4];
                 w[..rest.len()].copy_from_slice(rest);
@@ -585,7 +591,13 @@ impl Load {
 
 /// Writes `words` at `va` in `s`.
 fn put(s: &mut Snapshot, va: u64, words: &[u32], what: &str) -> Result<(), String> {
-    let (i, at) = s.find(va, words.len()).ok_or_else(|| format!("refused: ui-memory: {what}: {} words at {va:#x} not in the job", words.len()))?;
+    // The job's buffers are in the order of their addresses, apart from each other: the last one that begins here or before is the only one that can hold it.
+    let near = || {
+        let b = s.bufs.partition_point(|b| b.va <= va).checked_sub(1)?;
+        let at = va - s.bufs[b].va;
+        (at.is_multiple_of(4) && at / 4 + words.len() as u64 <= s.bufs[b].words.len() as u64).then_some((b, (at / 4) as usize))
+    };
+    let (i, at) = uipool::fast().then(near).flatten().or_else(|| s.find(va, words.len())).ok_or_else(|| format!("refused: ui-memory: {what}: {} words at {va:#x} not in the job", words.len()))?;
     s.bufs[i].words[at..at + words.len()].copy_from_slice(words);
     uipool::wrote(va, words.len());
     Ok(())
@@ -828,8 +840,18 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if !(outside.tight && uipool::placed()) {
         uipool::placing(|| pipes.programs.blocks.iter().try_for_each(|(va, w)| put(&mut snap, *va, w, "program")))?;
     }
-    for (va, w) in manydraws::writes(&built) {
-        put(&mut snap, va, &w, "stream, constants or PDS data")?;
+    // A block lies in one buffer, or its words go one run after the other.
+    let whole = uipool::fast() && built.blocks.iter().all(|b| snap.bufs.partition_point(|x| x.va <= b.va).checked_sub(1).is_some_and(|i| b.va - snap.bufs[i].va + 4 * b.words.len() as u64 <= 4 * snap.bufs[i].words.len() as u64));
+    if whole {
+        for b in &built.blocks {
+            let i = snap.bufs.partition_point(|x| x.va <= b.va) - 1;
+            let there = &mut snap.bufs[i];
+            if !uipool::write_block(there.va, &mut there.words, b.va, &b.words) { return Err(format!("refused: ui-memory: stream, constants or PDS data at {:#x} not in the job", b.va)) }
+        }
+    } else {
+        for (va, w) in manydraws::writes(&built) {
+            put(&mut snap, va, &w, "stream, constants or PDS data")?;
+        }
     }
     let fixed = pass_words(base, &mut snap, &built, ui, target, c0, reload)?;
     Ok(Job { snap, pass, built, fixed, colour0: c0, ours: spans, buffers, textures })
@@ -1050,14 +1072,44 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         }
         Some(v)
     };
+    // `rd(a, w.len()) == w`.
+    let fast = uipool::fast();
+    let same = |a: u64, w: &[u32]| -> bool {
+        if !fast { return rd(a, w.len()).as_deref() == Some(w) }
+        if a % 4 != 0 || !map.holds(a, 4 * w.len() as u64) { return false }
+        let mut n = 0;
+        while n < w.len() {
+            let at = a + 4 * n as u64;
+            let Some(i) = kept.partition_point(|b| b.va <= at).checked_sub(1) else { return false };
+            let there = &kept[i].words[((at - kept[i].va) / 4) as usize..];
+            let k = there.len().min(w.len() - n);
+            if there[..k] != w[n..n + k] { return false }
+            n += k;
+        }
+        true
+    };
     let term_words = job.built.count_word as u64 + 2;
-    for (va, w) in manydraws::writes(&job.built) {
+    let laid = |va: u64, w: &[u32]| {
         // The pass's own words, behind the term block's, come after it.
         let n = if (job.built.term..CONSTS_END).contains(&va) { (job.built.term + 4 * term_words).saturating_sub(va) as usize / 4 } else { w.len() }.min(w.len());
-        if rd(va, n).as_deref() != Some(&w[..n]) {
-            return Err(no(format!("the words at {va:#x} are not as laid out")));
-        }
-    }
+        if same(va, &w[..n]) { Ok(()) } else { Err(no(format!("the words at {va:#x} are not as laid out"))) }
+    };
+    // The same of a block that lies in one buffer, word by word where it is.
+    let laid_block = |va: u64, words: &[Option<(u32, multi::Origin)>]| -> Option<bool> {
+        let b = kept[kept.partition_point(|b| b.va <= va).checked_sub(1)?];
+        let there = b.words.get(((va - b.va) / 4) as usize..)?.get(..words.len()).filter(|_| va % 4 == 0)?;
+        // Where the run a word belongs to begins: what of the term block's runs is looked at goes by that.
+        let (term, end, mut from) = (job.built.term..CONSTS_END, job.built.term + 4 * term_words, None);
+        Some(words.iter().zip(there).enumerate().all(|(i, (w, t))| {
+            let a = va + 4 * i as u64;
+            let Some((w, _)) = w else { from = None; return true };
+            let from = *from.get_or_insert(a);
+            w == t || term.contains(&from) && a >= end
+        }))
+    };
+    let one_by_one = || manydraws::writes(&job.built).iter().try_for_each(|(va, w)| laid(*va, w));
+    // What does not lie so, and what is not right, goes the old way, which has the words for it.
+    if !fast || !job.built.blocks.iter().all(|b| laid_block(b.va, &b.words) == Some(true)) { one_by_one()? }
     let mut out = Checked::default();
     let mut follow = |a: u64, n: u64, what: &dyn Fn() -> String| -> Result<(), String> {
         out.addresses += 1;
@@ -1067,7 +1119,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
 
     // The pass's own words, and those of the target: its end-of-tile program and its image states.
     for (va, w) in &job.fixed {
-        if rd(*va, w.len()).as_ref() != Some(w) {
+        if !same(*va, w) {
             return Err(no(format!("the pass's words at {va:#x} are not as laid out")));
         }
     }
@@ -1142,7 +1194,10 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         }
         p
     };
+    // Two draws of the same two pipelines say nothing twice.
+    let mut alike = std::collections::BTreeSet::new();
     for (k, d) in job.pass.draws.iter().enumerate() {
+        if fast && !alike.insert((back.pass.draws[k].pipe, d.pipe)) { continue }
         if back.pass.pipes.get(back.pass.draws[k].pipe).map(still) != job.pass.pipes.get(d.pipe).map(still) {
             return Err(no(format!("draw {k} reads back with another pipeline")));
         }
@@ -1167,7 +1222,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
     let block = |a: u64| pipes.programs.blocks.iter().find(|(b, _)| *b == a);
     let mut program = |a: u64, what: &dyn Fn() -> String| -> Result<(), String> {
         let (_, w) = block(a).ok_or_else(|| no(format!("{}: no program of ours starts at {a:#x}", what())))?;
-        if rd(a, w.len()).as_ref() != Some(w) {
+        if !same(a, w) {
             return Err(no(format!("{}: the program at {a:#x} is not in the job as placed", what())));
         }
         Ok(())

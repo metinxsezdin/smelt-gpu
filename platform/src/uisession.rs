@@ -1661,6 +1661,82 @@ pub(crate) mod tests {
         }
     }
 
+    /// Where the time of making a job goes, for a profiler and for a comparison: the recorded passes of 8 draws and more, each made again and again as in a session. `SMELT_BENCH=seconds`; a
+    /// release build says something. Silent otherwise.
+    #[test]
+    fn jobs_made_over_and_over() {
+        let Some(secs) = std::env::var("SMELT_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) else { return };
+        let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
+        let (k, _) = crate::hybrid::tests::kicker_into(&dir, crate::uipass::tests::region());
+        let mut maker = TestMaker::new(&base);
+        let large: Vec<_> = passes.iter().filter(|p| p.1.draws.len() >= 8).collect();
+        // As in a turn: the pictures are another driver's, so no texel goes through the job.
+        let outside: Vec<_> = large.iter().map(|(_, ui)| {
+            let (mut at, mut o) = (0x80_4000_0000, crate::uipass::Outside::default());
+            for (i, t) in ui.textures.iter().enumerate().filter(|t| t.1.levels == 1) {
+                let size = (t.bytes.len() as u64).next_multiple_of(PAGE);
+                o.textures.insert(i, crate::uipass::Span { va: at, size, row: t.width, placed: false });
+                at += size;
+            }
+            o
+        }).collect();
+        assert!(!large.is_empty());
+        let (until, mut laps): (_, BTreeMap<&'static str, Vec<u64>>) = (Instant::now() + Duration::from_secs(secs), BTreeMap::new());
+        while Instant::now() < until {
+            for ((name, ui), outside) in large.iter().zip(&outside) {
+                // The second time as the first: what a pass finds left of the one before is what a slot's next job finds.
+                for _ in 0..2 {
+                    begin();
+                    let began = Instant::now();
+                    let m = maker.make(&base, &k, &pipes, ui, None, outside).unwrap_or_else(|e| panic!("{name}: {e}"));
+                    let all = began.elapsed();
+                    maker.done(m.job.snap);
+                    laps.entry("all").or_default().push(all.as_nanos() as u64);
+                    LAPS.with_borrow(|l| for (n, d) in &l.as_ref().unwrap().steps { laps.entry(n).or_default().push(d.as_nanos() as u64) });
+                }
+            }
+        }
+        let draws: Vec<usize> = large.iter().map(|p| p.1.draws.len()).collect();
+        println!("BENCH {} passes of {:?} draws", large.len(), draws);
+        for (n, mut v) in laps { v.sort(); println!("BENCH {n:14} median {:7.1} us, 90 % {:7.1}, {} times", v[v.len() / 2] as f64 / 1000.0, v[v.len() * 9 / 10] as f64 / 1000.0, v.len()) }
+    }
+
+    /// `SMELT_UI_FAST` changes no job and no check: every recorded pass, made without and with it, as a session makes them (in the memory of the job before, each way in its own thread's) and
+    /// whole: the same memory, commands and what the check counted, and the same list of what was written, by which a slot knows what to compare.
+    #[test]
+    fn fewer_copies_make_the_same_jobs() {
+        let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
+        let made = |fast: bool| {
+            crate::uipool::FAST.set(Some(fast));
+            let (k, _) = crate::hybrid::tests::kicker_into(&dir, crate::uipass::tests::region());
+            let mut maker = TestMaker::new(&base);
+            let mut out = Vec::new();
+            for (name, ui) in passes.iter().chain(passes.iter().rev()) {
+                let hash = |s: &Snapshot| {
+                    use sha2::Digest;
+                    let mut h = sha2::Sha256::new();
+                    for b in &s.bufs { h.update(format!("{:x} {:x} {}", b.va, b.flags, b.words.len())); b.words.iter().for_each(|w| h.update(w.to_le_bytes())) }
+                    for (p, w) in s.parts.iter().collect::<BTreeMap<_, _>>() { h.update(format!("{p} {w:x?}")) }
+                    h.finalize().to_vec()
+                };
+                let m = maker.make(&base, &k, &pipes, ui, None, &crate::uipass::Outside::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let wrote = crate::uipool::changes(&m.job.snap).map(|c| (c.wrote, c.base));
+                let whole = crate::uipass::build(&base, &pipes, ui, None).unwrap();
+                out.push((name, hash(&m.job.snap), format!("{:?} {:?}", m.checked, m.job.built == whole.built), wrote, hash(&whole.snap)));
+                maker.done(m.job.snap);
+            }
+            crate::uipool::FAST.set(None);
+            out
+        };
+        std::thread::scope(|s| {
+            let (slow, fast) = (s.spawn(|| made(false)), s.spawn(|| made(true)));
+            let (slow, fast) = (slow.join().unwrap(), fast.join().unwrap());
+            assert!(slow.len() >= 200 && slow.iter().any(|x| x.3.is_some()));
+            for (i, (a, b)) in slow.iter().zip(&fast).enumerate() { assert!(a == b, "pass {i}, {}: {:?} {:?}", a.0, (a.1 == b.1, a.2 == b.2, a.3 == b.3, a.4 == b.4), (&a.2, &b.2)) }
+            println!("FAST {} jobs of a session and as many whole ones, the same", slow.len());
+        });
+    }
+
     use crate::iosgpu::{IosBase, ReplayKicker};
     use crate::pvrexec::PvrExecutor;
     use smelt_kmd::abi;

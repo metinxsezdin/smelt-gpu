@@ -730,6 +730,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
     drop(held);
     // Vulkan goes on; the rest is ours alone.
     crate::turn::lap("ends");
+    crate::uisession::mark_end();
     job.kicker.exec.ui_look_due();
     crate::uisession::done(job.snap);
     end
