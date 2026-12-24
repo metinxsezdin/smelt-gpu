@@ -1,8 +1,11 @@
 """Every word a job of ours writes that depends on the fragment program, against captures of our own shaders (2026-12-24).
 
-  wordcheck.py WORDS CAPTURES...
+  wordcheck.py WORDS [ID=FILE...] CAPTURES...
     WORDS      what platform's test every_program_of_ours_is_placed_for_its_live_pipeline writes with SMELT_OWN_WORDS
     CAPTURES   folders whose out/ has *.va.ta3d
+
+    ID=FILE    the program of pipeline ID is no compiler's: a captured one with groups changed, and FILE has that one's words. Only the words around ours are then held against its captures;
+               the program itself is for groupcheck.py, and a line says so
 
 For each program of ours: a capture with that very program (every word up to its end), and there
   start       12 words; the first is the program's address
@@ -65,6 +68,7 @@ def capture(f):
 
 
 def main(words, dirs):
+    base = {a.split('=')[0]: struct.unpack('<%dI' % (os.path.getsize(a.split('=')[1]) // 4), open(a.split('=')[1], 'rb').read()) for a in dirs if '=' in a}; dirs = [d for d in dirs if '=' not in d]
     files = [f for d in dirs for f in sorted(glob.glob(d + '/out/*.va.ta3d') + glob.glob(d + '/*.va.ta3d'))]; C = []
     for c in map(safe, files):
         if c: C.append(c)
@@ -78,7 +82,10 @@ def main(words, dirs):
         q = l.rstrip('\n').split('\t'); w = [[int(x, 16) for x in y.split(',') if x] for y in (q[2], q[3], q[4], q[5], q[6])]; entry, start, it, prog, code = w; dma = [tuple(map(int, x.split(':'))) for x in q[7].split(',') if x]; st = [int(x, 16) for x in q[8].split(',')]
         has = by.get(tuple(prog), []); say = []
         near = ''
-        if not has:                                            # the nearest one of its length: which bits differ, and the words around the program against that capture's
+        if not has and q[0] in base:
+            has = by.get(base[q[0]], []); near = ' [made from]'
+            say.append('program: ours, made from a captured one: see groupcheck.py' if has else 'NO CAPTURE of the program it is made from')
+        elif not has:                                          # the nearest one of its length: which bits differ, and the words around the program against that capture's
             bits = lambda a, b: sum(bin(x ^ y).count('1') for x, y in zip(a, b)); same = [k for k in by if len(k) == len(prog)]
             if same:
                 k = min(same, key=lambda k: bits(k, prog)); has = by[k]; near = ' [nearest]'
