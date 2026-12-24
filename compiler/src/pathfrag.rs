@@ -409,7 +409,9 @@ fn steps(f: &Func, root: V) -> Result<Vec<Step>, Error> {
         },
         _ => Ok(Src::V(v)),
     };
-    let product = |v: V| match *l.op(v) { Op::Bin(BinOp::FMul, a, b) if once(v) => Some((a, b)), _ => None };
+    // A constant stands in A, as in every capture.
+    let ab = |a: V, b: V| if matches!(l.op(b), Op::Const(_)) { (b, a) } else { (a, b) };
+    let product = |v: V| match *l.op(v) { Op::Bin(BinOp::FMul, a, b) if once(v) => Some(ab(a, b)), _ => None };
     // What is part of another value's group.
     let mut within = std::collections::BTreeSet::new();
     let mut made = Vec::new();
@@ -441,7 +443,7 @@ fn steps(f: &Func, root: V) -> Result<Vec<Step>, Error> {
             Op::Bin(BinOp::FMul, a, b) => {
                 s.kind = Kind::Mul;
                 let abs = |v: V| match *l.op(v) { Op::FAbs(x) if once(v) => Some(x), _ => None };
-                let (a, b) = if abs(a).is_some() { (b, a) } else { (a, b) };
+                let (a, b) = if abs(a).is_some() { (b, a) } else { ab(a, b) };
                 let inner = abs(b);
                 if inner.is_some() { within.insert(b); s.abs_b = true }
                 s.ops = [Some(src(a)?), Some(src(inner.unwrap_or(b))?), None];
