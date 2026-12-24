@@ -843,8 +843,8 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         let issues = if i.is_empty() && e[3] == 0 { Some(0) } else { issues };
         if issues.map(|n| (2 * n as u32).div_ceil(4)) != Some(e[2] >> 22 & 0x1f) { return no("its iterators are not as many as its entry says") }
         if [at[0], at[1], at[2], usc].iter().chain(&code).any(|a| o.vendors.contains(a)) { return no("a part of the vendor's is still named") }
-        // Two DMAs are eight words of data, and the level of a sample comes from derivatives.
-        if (e[2] & 1, e[2] >> 27, e[2] >> 8 & 3) != match o.data.as_ref().map(|d| (d.0.pair, d.0.derives)) { Some((Some(_), _)) => (1, 2, 2), Some((None, d)) => (1, 1, 1 + d as u32), None => (0, 0, 1) } { return no("its entry counts other data") }
+        // Two DMAs are eight words of data, and the level of a sample comes from derivatives, unless the program states it.
+        if (e[2] & 1, e[2] >> 27, e[2] >> 8 & 3) != match o.data.as_ref().map(|d| (d.0.pair, d.0.derives, d.0.stated)) { Some((Some(_), _, stated)) => (1, 2, 2 - stated as u32), Some((None, d, _)) => (1, 1, 1 + d as u32), None => (0, 0, 1) } { return no("its entry counts other data") }
         // Its conditions, out of the memory the GPU will read, by the address the push block has for the buffer.
         for c in &o.conditions {
             let at = ui.pipes[u.pipe].push.fields.iter().find(|f| f.stage == Stage::Fragment && matches!(f.kind, Kind::Buffer { slot, .. } if slot == c.binding)).map(|f| f.offset as usize / 4);
@@ -1402,7 +1402,8 @@ pub(crate) mod tests {
                     let t = u.draws.iter().find(|d| d.pipe == k).unwrap().textures[&(Stage::Fragment, slot)];
                     (u.textures[t].format, u.textures[t].word) = (format, format << 16);
                     let e = build(&p.base, &pipes, &u, None).err().unwrap_or_else(|| panic!("{name}: a job with format {format}"));
-                    assert!(e.contains("own-texture"), "{name}: {format}: {e}");
+                    // The job has no picture of most of them at all.
+                    assert!(e.contains("own-texture") || e.contains("ui-texture-format"), "{name}: {format}: {e}");
                     assert_eq!(settle(&mut u), [k], "{name}: {format}");
                     assert_eq!(u.pipes[k].told.as_deref(), Some("66842937 vendor's:own-texture"), "{name}: {format}");
                 }
