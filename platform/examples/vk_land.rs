@@ -132,10 +132,10 @@ mod over {
         ((w >> level).max(1) as usize, (h >> level).max(1) as usize)
     }
 
-    /// Where in the picture an image's level is taken from in a round: (x, y), each another.
+    /// Where in the picture an image's level is taken from in a round: (x, y), each another. Chosen for the recorded picture, so that also 16x7 texels have 16 colours.
     pub fn from(round: usize, image: usize, level: u32) -> (usize, usize) {
         let k = round * 10 + [0, 6, 7][image] + level as usize;
-        ((37 * k) % (ROW - 512), 90 + 67 * k)
+        ((97 * k + 140) % (ROW - 512), 300 + 73 * k)
     }
 
     pub fn piece(picture: &[u32], round: usize, image: usize, level: u32) -> Vec<u32> {
@@ -170,7 +170,7 @@ mod over {
             for (i, &(.., levels)) in IMAGES.iter().enumerate() {
                 for l in 0..levels {
                     let q = piece(&p, round, i, l);
-                    if q.iter().collect::<std::collections::BTreeSet<_>>().len() < 8 { return Err(format!("refused: the piece for image {i}, level {l} has under 8 colours")) }
+                    if q.iter().collect::<std::collections::BTreeSet<_>>().len() < 16 { return Err(format!("refused: the piece for image {i}, level {l} has under 16 colours")) }
                     if all.contains(&q) { return Err(format!("refused: two pieces are alike, image {i}, level {l}")) }
                     all.push(q);
                 }
