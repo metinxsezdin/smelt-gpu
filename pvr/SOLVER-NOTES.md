@@ -730,5 +730,5 @@ says, 8 % of the pixels would be one step off the live program; without any half
 - **bit 42: the 16 of the result register's number.** Ours: every register from 16 to 31, 103 such values, 99 of them read later.
 - **Reciprocal** (low byte `1a`/`9a`): result register in bits 7, 8, 16, 20, source in 9, 13, 19, 22; captures of ours have both the same and two different ones. A second word `80000220`: only if the
   last compare held [reading: live programs, and `e9_matrix`].
-- **A register pair in A and a half in C, result one half:** adds all three. Whether it rounds in between is not known: 2 to 6 % of the pixels depend on it, so only a program with the same groups is safe.
+- **A register pair in A and a half in C, result one half:** adds all three. Whether it rounds in between is not known: 2 to 3 % of the pixels depend on it, so only a program with the same groups is safe.
 - Two more, in live programs alone so far [readings]: bank bits 1 0 with the third set (A 30, B 34, C 36) is the value a testing move hands on; operation bits 17 and 49 is that move, asking > 0.

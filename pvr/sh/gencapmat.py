@@ -9,7 +9,7 @@ the colours over alpha held under it, all three scaled or each cut; over e; time
  *_x      the texel through the decoding of XR formats, chosen by a constant, as in iOS's module (twins4)
  *_none, *_scale, *_cut   one path of the limit alone      *_c   the matrix as 24 floats in place of packed halves      *_col  times the vertex colour's alpha (2a7a41)
  *_red    the texel's red for its alpha (ab60de)"""
-import concurrent.futures, hashlib, inspect, itertools, json, os, random, shutil, sys   # inspect first: the tools folder has a dis.py
+import concurrent.futures, hashlib, inspect, itertools, json, multiprocessing, os, random, shutil, sys   # inspect first: the tools folder has a dis.py
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, '..', 'tools', 'learn'), os.path.join(HERE, '..', 'tools')]
 import matrun as m
@@ -231,7 +231,7 @@ def score(a):
 def read(d, verbose):
     if open(d + '/pred.sha256').read().split()[0] != hashlib.sha256(open(d + '/pred.txt', 'rb').read()).hexdigest(): raise SystemExit('pred.txt is not the frozen one')
     good = []
-    with concurrent.futures.ProcessPoolExecutor(4) as ex:
+    with concurrent.futures.ProcessPoolExecutor(4, multiprocessing.get_context('fork')) as ex:
         for name, ok, why, G in ex.map(score, [(d, x) for x in json.load(open(d + '/spec.json'))]):
             print('%-8s %-18s %3d words, %s' % ('right' if ok else 'WRONG', name, sum(map(len, G)), why), flush=True); good += [name] if ok else []
             if verbose: print('\n'.join('    ' + ' '.join('%08x' % y for y in g) for g in G))
