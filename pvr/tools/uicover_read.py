@@ -17,7 +17,7 @@ STREAM = 0xeb00002000
 SETS = 0xf040010000                     # descriptor sets' arrays lie from here on; below are the driver's own copies of its image views
 CELLS = {'m': 'M levels: blocks under 8 texels, sides over 512, RGBA16F', 'p': 'P second plane (set 2)', 't': 'T textures in rows: A2R10G10B10, RGBA16', 'l': 'L lines without indices', 'd': 'D depth and stencil',
          'b': 'B 10-bit colour 0 in rows', 'f': 'F RGBA16F + RG32F + BGRA8 (five tile words)', 'a': 'A ASTC 4x4', 's': 'S several samples, resolved', 'x': 'X many triangles', 'v': 'V many corners with a varying and vertex constants, as iOS has them',
-         'o': 'O points', 'k': 'K line strips', 'q': 'Q lines with a varying', 'r': 'R triangles whose program writes a point size', 'j': 'J triangles, lines and points in one pass'}
+         'o': 'O points', 'k': 'K line strips', 'q': 'Q lines with a varying', 'r': 'R triangles whose program writes a point size', 'j': 'J triangles, lines and points in one pass', 'e': 'E no draw at all', 'g': 'G the same passes with a draw'}
 KIND = {'T': (0x00200080, 0x00fc0020, 0, 0, 1), 'S': (0x00280080, 0x00f80020, 0, 0, 1), 'L': (0x00080080, 0x01000020, 1, 1, 2), 'P': (0x00000080, 0x01000020, 4, 0, 1)}   # the draw's words; item 1 >> 28, item 21 bit 15, 0xed word 2 bits 8 and 9
 ASTC = 0x62; A2R10 = 0x0e               # texture format codes: ASTC [cap6, 2 sizes]; A2R10G10B10 as the 10-bit target's state has it [capfmt], a guess for a texture
 h = lambda w: ' '.join('%08x' % x for x in (w or []))
@@ -56,6 +56,13 @@ def predict(j):
     if k == 's': s = j.n('ms', 1); p['sample mask'] = (1 << s) - 1
     if k == 'v':
         p['TA'] = {0x5c: 0x10000}; p['spill'] = 0 if j.n('trans') else 1; p['3D bits'] = [0x10000001, 0] if j.n('trans') else [0x08000001, 0x80000]
+    if k in 'eg':   # tri r05_clear against r02_base, 32x32: the one such pass whose commands were captured
+        s = j.n('ms', 1); none = k == 'e'; load = j.n('load'); q = '?' if load or s > 1 else ''
+        if none: p['stream' + q] = [0x0100c020]
+        p['TA' + q] = dict.fromkeys((0x48, 0x4c, 0x50, 0x54, 0x5c), 0) if none else {0x48: 0x11f080, 0x4c: 0x80, 0x50: 0x11f100, 0x54: 0x80, 0x5c: 0x10000}
+        p['3D' + q] = {0x98: 0, 0x9c: 0, 0xa0: 0, 0xa4: 0, 0xa8: 0, 0xac: 0} if none else {0x98: 0x11f080, 0xa0: 0x11f100, 0xa8: 0x11f100}
+        if s == 1: p['3D' + q].update({0x44: 0x784000, 0x48: 0x784000} if none else {0x44: 0x787000, 0x48: 0x787000})
+        if s == 1 and not load: p['tile word'] = u.off_dyn(j.formats())[0]
     if k == 'x': p['no partial render?'] = 'the commands differ from x_1000 in nothing but places'
     return p
 
@@ -185,6 +192,12 @@ def score(j, p):
         if spill != p['spill']: bad.append('a spill buffer in the kick: %d, predicted %d' % (spill, p['spill']))
         have = [d3[0x1f0 // 4], d3[0x220 // 4] & 0x80000]
         if have != p['3D bits']: bad.append('3D +0x1f0, +0x220 bit 19: %08x %x, predicted %08x %x' % (*have, *p['3D bits']))
+    if k in 'eg':
+        if not d3: raise u.Unread('no 3D command')
+        w = vdm(j); term = 0x8000000000 + (w[0] << 2); say += ['stream ' + h(w[:6]), 'term ' + h(j.rd(term, 16)) if k == 'e' else '', '3D +0x44 %08x +0x48 %08x' % (d3[0x44 // 4], d3[0x48 // 4])]
+        if k == 'e' and w[1] != 0x0100c020: bad.append('the stream is not the end word alone')
+        for part in ('TA', '3D', 'TA?', '3D?'):
+            if part != '3D': bad += ['%s +%#x %08x, predicted %08x' % (part, o, j.cmd[part[:2]][o // 4], v) for o, v in p.get(part, {}).items() if j.cmd[part[:2]][o // 4] != v]
     if k == 's' and p['sample mask'] not in vdm(j)[:0x40]: bad.append('no sample mask %#x in the stream\'s first words' % p['sample mask'])
     if k == 'd' and '-v' in sys.argv: say += ['draw %s asks %s' % (d['n'], d) for d in drawn(j)]
     return bad, say

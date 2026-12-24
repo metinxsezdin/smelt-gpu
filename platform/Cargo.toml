@@ -82,6 +82,14 @@ name = "one_level"
 required-features = ["ui"]
 
 [[example]]
+name = "ui_inplace"
+required-features = ["ui"]
+
+[[example]]
+name = "ui_sizes"
+required-features = ["ui"]
+
+[[example]]
 name = "vk_long"
 required-features = ["ui"]
 

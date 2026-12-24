@@ -168,8 +168,9 @@ pub fn textures(rec: &PassRecord, plan: &Plan) -> Result<Vec<Texture>, No> {
             let bytes = Arc::new(bytes.map_err(|e| No("ui-copy".into(), format!("texture {id}: {e}")))?);
             return Ok(Texture { format, swizzle, width, height, word, levels, bytes });
         };
-        let bytes = Arc::new(vec![0; tight(&p).0 * p.height as usize]);
-        Ok(Texture { format: p.format as u32, swizzle, width: p.width, height: p.height, word, levels: 1, bytes })
+        // Mapped, not read. Nothing stands in for its texels: a picture of the full size is 5.4 MB, and an allocator that gives a block again fills it with zeros first. A job that were to take them from
+        // its own memory after all is refused for their number (`uipass::image`).
+        Ok(Texture { format: p.format as u32, swizzle, width: p.width, height: p.height, word, levels: 1, bytes: Arc::default() })
     }).collect()
 }
 
@@ -536,7 +537,7 @@ mod tests {
         let make = |seen: &Seen| {
             seen.lock().unwrap().order.push("read".into());
             let ui = Ui { textures: textures(&rec, &plan)?, buffers: buffers(&rec, &plan)?, ..ui.clone() };
-            assert!(ui.textures.iter().all(|t| t.bytes.iter().all(|&b| b == 0)));
+            assert!(ui.textures.iter().all(|t| t.bytes.is_empty()));
             Ok(ui)
         };
         let s = side(&seen);

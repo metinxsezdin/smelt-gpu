@@ -125,6 +125,69 @@ pub fn held(s: &Snapshot, va: u64, len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Where the pass's own buffers (vertices, indices, constants) lie in a job of `uipass`: from [`uipass::DATA`] to the first picture behind them, whole pages. Refused if the job has none, or not all of it.
+pub fn buffers(s: &Snapshot) -> Result<(u64, u64), String> {
+    let no = |e: &str| format!("refused: own-buffers: {e}");
+    let end = s.bufs.iter().filter(|b| (uipass::DATA..uipass::DATA + uipass::DATA_MOST).contains(&b.va)).map(|b| b.va + 4 * b.words.len() as u64).max().ok_or_else(|| no("the job has no such memory"))?;
+    let entries = held(s, IMAGES + 0x20 * IMAGE_FIRST as u64, 0x1000 - 0x20 * IMAGE_FIRST as usize).ok_or_else(|| no("no image entries"))?;
+    let word = |e: &[u8], i: usize| u32::from_le_bytes([e[4 * i], e[4 * i + 1], e[4 * i + 2], e[4 * i + 3]]);
+    let pictures = entries.chunks_exact(0x20).filter(|e| e.iter().any(|&b| b != 0)).map(|e| word(e, 2) as u64 | (word(e, 3) as u64 & 0xff) << 32);
+    let end = pictures.filter(|a| (uipass::DATA..end).contains(a)).min().unwrap_or(end);
+    if end == uipass::DATA || end % 0x1000 != 0 { return Err(no(&format!("they end at {end:#x}"))) }
+    held(s, uipass::DATA, (end - uipass::DATA) as usize).ok_or_else(|| no("a hole in them"))?;
+    Ok((uipass::DATA, end - uipass::DATA))
+}
+
+/// The pairs of words in `bytes` that could be an address of the job's own memory, as it is or as it is pushed (less 2^31): (byte, value). A job whose buffers are to be seen half old and half new
+/// must have none.
+pub fn addresses(bytes: &[u8], s: &Snapshot, d: &Desc) -> Vec<(usize, u64)> {
+    let reserved = crate::pvrexec::reserved(d);
+    let ours = |a: u64| s.bufs.iter().any(|b| b.va <= a && a < b.va + 4 * b.words.len() as u64) || reserved.iter().any(|r| r.0 <= a && a < r.0 + r.1);
+    let pair = |i: usize| u64::from_le_bytes(std::array::from_fn(|k| bytes[i + k]));
+    (0..bytes.len().saturating_sub(7)).step_by(4).map(|i| (i, pair(i))).filter(|&(_, v)| ours(v) || ours(v.wrapping_add(1 << 31))).collect()
+}
+
+/// A recorded job of `uipass` into the corner of 780x1740 (or into [`uipass::WIDE`]), finished, as the one into a target of its pass's own `size`, as `uishared` makes it for iOS's own image: its Desc, its
+/// memory and its TA command. What the size stands in is the term block, the partial render's program, the target's image state and the two commands; each is held to what it must be for the size the job has
+/// before it is written. `a_cut_job_is_the_one_made_at_that_size` holds the whole job against one built so.
+pub fn cut(base: &crate::iosgpu::IosBase, kicker: &ReplayKicker, s: &Snapshot, k: &Known, size: (u32, u32)) -> Result<(Desc, Snapshot, Vec<u32>), String> {
+    use smelt_cmd::{build, multi, passes};
+    let no = |e: String| format!("refused: replay-cut: {e}");
+    let was = (k.desc.target.width, k.desc.target.height);
+    let mut t = s.clone();
+    // `old` must lie there; `new` takes its place.
+    let swap = |t: &mut Snapshot, at: u64, old: &[u32], new: &[u32], what: &str| -> Result<(), String> {
+        let (i, j) = t.find(at, old.len()).ok_or_else(|| no(format!("{what}: {at:#x} is not in the job")))?;
+        let w = &mut t.bufs[i].words[j..j + old.len()];
+        if w != old || old.len() != new.len() { return Err(no(format!("{what} at {at:#x} is another"))) }
+        w.copy_from_slice(new);
+        Ok(())
+    };
+    let rd = |a: u64, n: usize| s.find(a, n).map(|(i, k)| s.bufs[i].words[k..k + n].to_vec());
+    let r = multi::read(&rd, uipass::STREAM).map_err(|e| no(format!("the stream does not read back: {e}")))?;
+    // The stream has the size in whole tiles.
+    if (r.pass.width, r.pass.height) != (was.0.next_multiple_of(32), was.1.next_multiple_of(32)) { return Err(no(format!("the stream says {}x{}", r.pass.width, r.pass.height))) }
+    let (full, small) = (multi::build(&r.pass, &r.at).map_err(no)?, multi::build(&multi::Pass { width: size.0, height: size.1, ..r.pass.clone() }, &r.at).map_err(no)?);
+    for (a, b) in full.blocks.iter().zip(&small.blocks) {
+        if (a.va, a.words.len()) != (b.va, b.words.len()) { return Err(no("another layout".into())) }
+        for (i, (x, y)) in a.words.iter().zip(&b.words).enumerate().filter(|(_, (x, y))| x != y) {
+            let (Some(x), Some(y)) = (x, y) else { return Err(no("another layout".into())) };
+            swap(&mut t, a.va + 4 * i as u64, &[x.0], &[y.0], "the term block")?;
+        }
+    }
+    let program = |(w, h): (u32, u32)| passes::pr_program(&passes::ios_attachments(0), w, h, uipass::spill_va()).map(|p| p.words).map_err(|e| no(e.to_string()));
+    swap(&mut t, base.places.pr_usc, &program(was)?, &program(size)?, "the partial render's program")?;
+    let kicker = kicker.on(size, k.desc.target.format);
+    let state = |d: &Desc| build::target_state(d).words;
+    let (old, new) = (state(&k.desc), state(&kicker.desc));
+    let places: Vec<u64> = t.bufs.iter().filter(|b| b.va >> 32 == 0xf0).flat_map(|b| b.words.windows(old.len()).enumerate().filter(|(_, w)| **w == old[..]).map(|(i, _)| b.va + 4 * i as u64).collect::<Vec<_>>()).collect();
+    if places.is_empty() { return Err(no("the target's image state is not in the job".into())) }
+    for at in places { swap(&mut t, at, &old, &new, "the target's image state")? }
+    let (desc, mut t) = kicker.finish_as(size, &t, k.load).map_err(|e| no(format!("{e:?}")))?;
+    let ta = crate::uishared::round_to_8(&desc, &mut t).map_err(|e| no(e.1))?;
+    Ok((desc, t, ta))
+}
+
 /// The second job of a chain, ready: nothing has been sent, and every refusal is behind it.
 pub struct Second {
     pub desc: Desc,
@@ -632,5 +695,35 @@ mod tests {
         let r = k.kick_finished(&d, &a, Some((&before, ROW))).map_err(|_| ()).unwrap();
         assert_ne!(r.fence.wait(std::time::Duration::ZERO), crate::sync::FenceWait::Signalled);
         assert!(k.exec.target_view(PAGES).is_err());
+    }
+
+    /// A recorded job cut to its pass's size is, in every word of memory, commands and Desc, the one that `uipass` and `uishared` build for a target of that size.
+    #[test]
+    fn a_cut_job_is_the_one_made_at_that_size() {
+        let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, crate::uipass::tests::region());
+        let (mut n, mut sizes, mut why) = (0, std::collections::BTreeSet::new(), std::collections::BTreeMap::<String, usize>::new());
+        for (name, ui) in passes.iter().filter(|p| p.1.format == BGRA8 && (p.1.width, p.1.height) != TARGET && p.1.width <= TARGET.0 && p.1.height <= TARGET.1) {
+            let make = |own: bool| {
+                let job = uipass::build_beside(&base, &pipes, ui, None, &uipass::Outside { own_size: own, ..Default::default() })?;
+                let size = if own { (ui.width, ui.height) } else { TARGET };
+                kicker.on(size, smelt_cmd::desc::Format::Bgra8).finish_as(size, &job.snap, ui.load).map_err(|e| format!("{e:?}"))
+            };
+            let (Ok((d, s)), Ok((e, mut own))) = (make(false), make(true)) else { *why.entry("not built at both sizes".into()).or_default() += 1; continue };
+            let ta = crate::uishared::round_to_8(&e, &mut own).map_err(|e| e.1).unwrap();
+            match cut(&base, &kicker, &s, &Known { desc: d, load: ui.load }, (ui.width, ui.height)) {
+                Err(e) => *why.entry(e).or_default() += 1,
+                Ok((f, c, cta)) => {
+                    for (a, b) in c.bufs.iter().zip(&own.bufs) {
+                        if let Some(i) = a.words.iter().zip(&b.words).position(|(x, y)| x != y) { panic!("{name}: {}x{}: {:#x} is {:08x}, made at that size {:08x}", ui.width, ui.height, a.va + 4 * i as u64, a.words[i], b.words[i]) }
+                    }
+                    assert!(c.bufs == own.bufs && c.parts == own.parts && cta == ta && format!("{:?}", (&f.target, f.layout.image, f.layout.image_size, f.layout.ta_buf_size)) == format!("{:?}", (&e.target, e.layout.image, e.layout.image_size, e.layout.ta_buf_size)), "{name}: commands or Desc");
+                    n += 1;
+                    sizes.insert((ui.width, ui.height));
+                }
+            }
+        }
+        println!("CUT {n} jobs of {} sizes are the ones made at that size: {sizes:?}; others: {why:?}", sizes.len());
+        assert!(n > 0);
     }
 }

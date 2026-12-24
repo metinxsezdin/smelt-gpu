@@ -410,7 +410,7 @@ mod gpu {
             }
             let (mut desc, s) = self.patch_for(snap, false);
             let mut s = s.ok_or_else(|| Step::Refuse("ui-target: nothing to patch".into()))?;
-            desc.layout.geom_b = crate::kickopts::table(&mut s).map_err(Step::Refuse)?;
+            [desc.layout.geom_a, desc.layout.geom_b] = crate::kickopts::table(&mut s).map_err(Step::Refuse)?;
             if load {
                 crate::uipass::load_state(&mut s, &smelt_cmd::build::target_state(&desc).words).map_err(Step::Refuse)?;
             }
@@ -469,7 +469,7 @@ mod gpu {
             if crate::uisession::on() {
                 let fill = into.is_none().then_some(UNWRITTEN);
                 let before = before.filter(|_| into.is_none()).map(|(rows, row)| (rows, row, 4 * desc.row_pixels() as usize));
-                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, texels, into, ask });
+                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, texels, into, ask, host: None });
                 return self.answer(unsent(r)?, start, Instant::now());
             }
             if !texels.is_empty() {
