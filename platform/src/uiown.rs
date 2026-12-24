@@ -102,11 +102,28 @@ const INPLACE: [(&str, &str, &str); 2] = [
 ];
 
 /// iOS's four rims of light, along a box and along its rounded corner (`rimfrag`, 1.46 and 1.47 % of the fragment binds): by a switch of their own, `SMELT_UI_OWN_RIMS=1`. Right only under conditions of each draw, which
-/// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and no picture has shown them yet.
+/// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and no picture has shown them yet: in the only one so far (rimpic, 2026-12-25) nothing was drawn, with iOS's state ([`FEEDBACK`]) around our program.
 const RIMS: [(&str, &str, &str); 2] = [
     ("a36a4177", "953003421f184d4a4dfdce7bd5995be64aa9af136374d57b62079f1026a90c42", "806e7426a8e26f564d2a58421550761ba09097d737870d781d58ff29ca080c96"),
     ("7ce1a09a", "d7ebecb31becf8f2fde5dd275fd1f29534fb6992720e17b8421309ec68beeb28", "d5ce73e65ea60cafb6b7ebb14a1c31f147d5a7a81857cd47af3d082451b90174"),
 ];
+/// The group by which a program says which of its pixels stay, and the bit of the state's item 1 that goes with it: of the 822 pipelines in the phone's cache 115 have the bit, and just those programs the group, once each.
+/// (Two captures of ours with a discard have the group and not the bit, so what the bit alone does is **not decoded**.) Without the group and with the bit nothing was drawn (rimpic). So a program of ours without the group gets
+/// the state the vendor gives programs without it: [`PLAIN`].
+const FEEDBACK: (u32, u32) = (0x8000_41dc, 1 << 26);
+/// Item 1 of the state of every such program that works in place: 693 pipelines of the cache, and the captures of our two rims themselves (caprims3 `b_s`, `c_s`). Item 1 of iOS's rims is [`HELD`], the rest of the state is the same.
+const PLAIN: u32 = 0x022e_0f00;
+const HELD: u32 = 0x042e_0f00;
+
+/// Item 1 of the state for `ours` in a pipeline whose vendor's program has `ispa`.
+fn state_for(ours: &[u32], ispa: u32) -> Result<u32, String> {
+    match (ours.contains(&FEEDBACK.0), ispa & FEEDBACK.1 != 0) {
+        (false, false) => Ok(ispa),
+        (false, true) if ispa == HELD => Ok(PLAIN),
+        (group, _) => Err(format!("own-feedback: state {ispa:08x} for a program {} the group that says which pixels stay", if group { "with" } else { "without" })),
+    }
+}
+
 /// The lengths of the blocks of iOS's rims (`rimfrag`): the box's and the corner's, their own numbers at the end.
 const RIM_BLOCKS: [usize; 2] = [38, 52];
 
@@ -168,6 +185,7 @@ pub struct Placed {
 #[derive(Clone, Debug, PartialEq)]
 struct Theirs {
     ed: u32,
+    ispa: u32,
     dmas: Vec<Dma>,
     usc: Option<[u32; 2]>,
     lits: Vec<Vec<u32>>,
@@ -749,6 +767,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
     if data.is_some() && !seen && !o.path && level < 5 {
         return Err(format!("own-unseen: the vendor's program ({} words) is not one that was read and rounds where ours does", until_end(theirs).len()));
     }
+    let ispa = state_for(&program, pl.state.ispa)?;
     let sizes = sizes(&o.pixel.state.issues, data.as_ref());
     // Whether a program takes derivatives, itself or for a sample's level, is the shader's: ours says of it what the vendor's says.
     if (sizes ^ e[2]) >> 8 & 3 != 0 {
@@ -802,12 +821,13 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
         vendors.push(usc);
         vendors.extend((e[1] != 0).then_some(code));
         let pl = &made.compiled.pipeline;
-        let theirs = Theirs { ed: pl.state.ed, dmas: pl.frag_dma.clone(), usc: pl.frag_usc, lits: pl.lits.clone() };
+        let theirs = Theirs { ed: pl.state.ed, ispa: pl.state.ispa, dmas: pl.frag_dma.clone(), usc: pl.frag_usc, lits: pl.lits.clone() };
         Ok(Placed { theirs, entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, near: o.near && !seen, other: o.other, conditions: o.conditions.clone(), returns: o.returns, position })
     };
     let r = all().inspect_err(|_| *programs = saved)?;
     let pl = &mut made.compiled.pipeline;
     pl.state.ed = pl.state.ed & !0xfff | ((r.entry.0 - IND) / 16) as u32;
+    pl.state.ispa = ispa;
     // A program without data takes the place of one with: nothing of the vendor's may stay.
     if r.data.is_some() || o.path {
         // The literals of the vendor's fragment side go with it.
@@ -849,6 +869,7 @@ pub fn settle(ui: &mut Ui) -> Vec<usize> {
         let Some(o) = p.own.take() else { continue };
         let pl = &mut p.compiled.pipeline;
         pl.state.ed = pl.state.ed & !0xfff | o.theirs.ed & 0xfff;
+        pl.state.ispa = o.theirs.ispa;
         (pl.frag_dma, pl.frag_usc) = (o.theirs.dmas.clone(), o.theirs.usc);
         // Its literal blocks went with it, and what is left is numbered anew. A literal of ours, which none but our DMA named, goes.
         let kept: Vec<usize> = (0..pl.lits.len()).filter(|i| pl.shared_dma.iter().any(|d| d.src == Src::Lit(*i))).collect();
@@ -915,6 +936,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         if usc != o.program.0 || s[2..] != START { return no("its start names another program") }
         let Some(w) = words(&o.program) else { return no("the program is not as placed") };
         if w.iter().position(|&x| x == END) != Some(w.len() - 1) { return no("no end word at its end") }
+        if w.contains(&FEEDBACK.0) || p.state.ispa & FEEDBACK.1 != 0 { return no("its state or the program has to do with a discard") }
         // One write, of the tile word the end-of-tile program stores; or of another colour's, and then not of that one.
         if o.other == Some(colour0) || tile_word(&w) != Some(o.other.unwrap_or(colour0)) { return no("it writes another tile word than the pass stores") }
         // The iterators the entry counts are those that are there.
@@ -1727,6 +1749,7 @@ pub(crate) mod tests {
                 let (data, pl) = (&o.data.as_ref().unwrap().0, &ui.pipes[k].compiled.pipeline);
                 assert_eq!((data.block.len(), data.numbers.len(), data.at, data.derives), (words, own, 24, true), "{name}");
                 assert_eq!((o.entry.1[2] & 0xff, o.entry.1[2] >> 8 & 3, o.entry.1[2] >> 27, o.opaque, o.conditions.len()), (1, 2, 2, false, rimfrag::conditions().len()), "{name}");
+                assert_eq!((pl.state.ispa, off.pipes[k].compiled.pipeline.state.ispa), (PLAIN, HELD), "{name}: item 1 of the state");
                 assert!(matches!(pl.frag_dma[..], [Dma { src: Src::Push(96), reg: 0, words: w }, Dma { src: Src::Lit(i), reg, words: m }] if w as usize == words && reg == w && m as usize == own && pl.lits[i] == data.numbers), "{name}: {:?}", pl.frag_dma);
             }
             // Every recorded draw keeps the conditions.
@@ -1743,6 +1766,7 @@ pub(crate) mod tests {
                 let e = build(&p.base, &pipes, &u, Some(&reload)).err().unwrap_or_else(|| panic!("{name}: a job with byte {} changed", c.byte));
                 assert!(e.contains("own-condition"), "{name}: byte {}: {e}", c.byte);
                 assert!(settle(&mut u).contains(&k.0) && u.pipes[k.0].told.as_deref().is_some_and(|t| t.ends_with("vendor's:own-condition")), "{name}: byte {}", c.byte);
+                assert_eq!(u.pipes[k.0].compiled.pipeline.state, off.pipes[k.0].compiled.pipeline.state, "{name}: the vendor's state is back");
                 assert!(!u.pipes[k.0].compiled.pipeline.lits.contains(&ui.pipes[k.0].own.as_ref().unwrap().data.as_ref().unwrap().0.numbers), "{name}: our literal is left");
             }
             // The scales: another pair that brings every value back stays ours, one that does not and a limit of 0 give way.
@@ -1762,6 +1786,14 @@ pub(crate) mod tests {
             let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
             let right = |s: &Snapshot| pass_check(&p.base, s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc));
             right(&s).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // With iOS's item 1 around our program the job is refused: that is how rimpic's went out.
+            let mut held = ui.clone();
+            for k in both { held.pipes[k].compiled.pipeline.state.ispa = HELD }
+            let wrong = build(&p.base, &pipes, &held, Some(&reload)).unwrap();
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+            let (d, h) = kicker.finish(&wrong.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            let e = pass_check(&p.base, &h, &wrong, &held, &pipes, &d, &crate::pvrexec::reserved(&d)).err().unwrap_or_else(|| panic!("{name}: a job with iOS's state around our program"));
+            assert!(e.contains("has to do with a discard"), "{name}: {e}");
             // Their numbers, as the literal has them: one bit of one word.
             for k in both {
                 let numbers = ui.pipes[k].own.as_ref().unwrap().data.as_ref().unwrap().0.numbers.clone();
@@ -1776,6 +1808,15 @@ pub(crate) mod tests {
         }
         println!("RIMS: {n} draws in {passes} recorded passes, {jobs} jobs");
         assert!(passes == 0 || jobs > 0, "no pass with rims can be made here");
+    }
+
+    /// Which state a program of ours may stand in.
+    #[test]
+    fn a_program_without_a_discard_has_no_state_of_one() {
+        let (plain, says) = ([0x8001_01dc, END], [0x8001_01dc, FEEDBACK.0, END]);
+        assert_eq!((state_for(&plain, PLAIN), state_for(&plain, HELD), state_for(&plain, 0x002e_0f00)), (Ok(PLAIN), Ok(PLAIN), Ok(0x002e_0f00)));
+        // Another word with the bit was not seen: what it would be without is not known.
+        for (w, x) in [(&plain[..], 0x062e_0f00), (&plain, 0x042c_0f00), (&says, HELD), (&says, PLAIN)] { assert!(state_for(w, x).unwrap_err().starts_with("own-feedback: "), "{x:08x}") }
     }
 
     /// iOS's luma_boost in recorded passes: with its switch the pipeline has our program, without it not; the finished job is right by every check. Its curve is R8 alone: any other format, the XR ones among them, has
@@ -1808,7 +1849,7 @@ pub(crate) mod tests {
                 let b = x.buffers[&(Stage::Fragment, 1)];
                 let half = |at: usize| f32::from_bits(smelt_cmd::draws::half_to_f32(u16::from_le_bytes(*ui.buffers[b.buffer][b.offset as usize + at..].first_chunk().unwrap())));
                 let t = &ui.textures[x.textures[&(Stage::Fragment, 3)]];
-                println!("LUMA {name}: draw {i} of {}, halves {} {} {}, scissor {:?}, curve {}x{} word {:#x}, its bytes {:?}", ui.draws.len(), half(0), half(2), half(4), x.scissor, t.width, t.height, t.word, &t.bytes[..128.min(t.bytes.len())]);
+                println!("LUMA {name}: draw {i} of {}, halves {} {} {}, scissor {:?}, curve {}x{} word {:#x}", ui.draws.len(), half(0), half(2), half(4), x.scissor, t.width, t.height, t.word);
             }
             // Another format of the curve: BGRA8, which others of ours sample; A8, whose bytes lie the same; an XR one.
             let t = ui.draws[draws[0]].textures[&(Stage::Fragment, 3)];
@@ -1835,8 +1876,8 @@ pub(crate) mod tests {
         assert!(passes == 0 || jobs > 0, "no pass with luma_boost can be made here");
     }
 
-    /// Three jobs for the phone, iOS off, out of a83ae635496fe01cf's table (`pvr/sh/genrimpic.py`): 16 draws of iOS's rims over noise, 8 along a box and 8 along a corner. `2-live` with iOS's own programs, `3-ours` with
-    /// ours, and before both `1-ours-one`, the first of them alone with our program: the first submit of a program without a discard in a pipeline that has one. The pipelines are the phone's (its cache), the vertex
+    /// Four jobs for the phone, iOS off, out of a83ae635496fe01cf's table (`pvr/sh/genrimpic.py`): 16 draws of iOS's rims over noise, 8 along a box and 8 along a corner. The first of them alone with iOS's program and
+    /// then with ours, then all of them with iOS's and with ours. (rimpic, 2026-12-25, began with ours alone, iOS's state around it: nothing was drawn, [`FEEDBACK`].) The pipelines are the phone's (its cache), the vertex
     /// program the vendor's. `SMELT_RIMPIC` names the folder.
     #[cfg(feature = "ui")]
     #[test]
@@ -1855,7 +1896,7 @@ pub(crate) mod tests {
         let lines: Vec<Vec<String>> = String::from_utf8(file("draws.txt")).unwrap().lines().map(|l| l.split_whitespace().map(String::from).collect()).collect();
         assert_eq!((blocks.len(), lines.len(), file("before.bgra").len()), (16 * 512, 16, 4 * 780 * 1740));
         let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
-        for (name, ours, many) in [("1-ours-one", true, 1), ("2-live", false, 16), ("3-ours", true, 16)] {
+        for (name, ours, many) in [("1-live-one", false, 1), ("2-ours-one", true, 1), ("3-live", false, 16), ("4-ours", true, 16)] {
             let mut pipes = Pipes::default();
             if ours { let mut o = library("4").unwrap(); o.rims = true; pipes.own = Some(o) }
             let kinds = [("box", RIMS[0]), ("corner", RIMS[1])];
@@ -1914,7 +1955,8 @@ pub(crate) mod tests {
                 let x = kinds.iter().find(|k| k.0 == l[0]).unwrap().1;
                 assert_eq!(started(&back.pipes[d.pipe]), if ours { x.2 } else { x.1 }, "{name}");
             }
-            // Beside the program and its data nothing of a draw's state is another: the pipelines of `2-live` and `3-ours` word for word.
+            // Beside the program and its data one word of a draw's state is another, item 1.
+            for q in &back.pipes { assert_eq!(q.state.ispa, if ours { PLAIN } else { HELD }, "{name}") }
             for q in &back.pipes { println!("RIMPIC {name}: state {:08x?}", (q.state.ispctl, q.state.ispa, q.state.stencil, q.state.ed & !0xfff, q.state.outputs, q.state.varyings, q.state.item21)) }
             let dir = to.join("jobs").join(name);
             std::fs::create_dir_all(&dir).unwrap();
@@ -1973,7 +2015,7 @@ pub(crate) mod tests {
         // own10's pass lends its base, a draw's form, its samplers and the curve's texture.
         let p = dumped("own10/smelt-ui/last").unwrap();
         let (_, from) = again(&p, None, &(0..p.recs.len()).collect::<Vec<_>>());
-        let like = from.draws.iter().find(|d| from.pipes[d.pipe].push.fields.iter().any(|f| f.kind == Kind::Texture { slot: 3 })).unwrap().clone();
+        let like = from.draws.iter().find(|d| d.textures.get(&(Stage::Fragment, 3)).is_some_and(|t| from.textures[*t].format == CURVE_FORMAT)).unwrap().clone();
         let curve = from.textures[like.textures[&(Stage::Fragment, 3)]].clone();
         assert_eq!((like.count, like.index.is_some(), curve.format, curve.width, curve.height, curve.bytes.len()), (6, true, 10, 128, 1, 128));
         let reload = Reload::read(&d.join("hybrid/ui-refusals")).expect("reload2.bin");
