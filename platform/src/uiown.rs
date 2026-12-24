@@ -1644,7 +1644,7 @@ pub(crate) mod tests {
 
     /// Three jobs for the phone, iOS off, for a83ae635496fe01cf's bar (`pvr/sh/genblurpic.py`): iOS's blur step of mips2 `equal-2`, 112x56 out of level 0 of 224x112, that level given as a picture of
     /// one level, and the shader asking for level 1. `1-ours-recorded` and `3-ours-noise` with our program, `2-live-noise` with iOS's; the noise is the table's. `SMELT_BLURPIC` names the folder, `SMELT_BLURPIC_LIKE` the job with
-    /// iOS's program and the recorded picture that came out EQUAL on the phone (lodpic2 `3-asks1`): what is made here with that program and picture must be that job, but for memory the pass does not name.
+    /// iOS's program and the recorded picture that came out EQUAL on the phone (lodpic2 `3-asks1`): what is made here with that program and picture must be that job in all that its addresses lead to.
     #[test]
     fn jobs_of_the_blur_step_for_the_phone() {
         let (Ok(to), Ok(like)) = (std::env::var("SMELT_BLURPIC"), std::env::var("SMELT_BLURPIC_LIKE")) else { return println!("SKIP: no SMELT_BLURPIC, SMELT_BLURPIC_LIKE") };
@@ -1685,7 +1685,7 @@ pub(crate) mod tests {
             // Where the only image of the job says that its rows begin.
             let entry = rd(&s, IMAGES + 0x20 * crate::uipass::IMAGE_FIRST as u64, 4).unwrap();
             let source = entry[2] as u64 | (entry[3] as u64 & 0xff) << 32;
-            println!("BLURPIC {name}: the source at {source:#x}; buffers {}", s.bufs.iter().map(|b| format!("{:#x}+{:#x}", b.va, 4 * b.words.len())).collect::<Vec<_>>().join(" "));
+            println!("BLURPIC {name}: the source at {source:#x}");
             let picture: Vec<u8> = (0..noise.len() as u64 / 4).map(|i| rd(&s, source + 4 * i, 1).unwrap()[0]).collect::<Vec<_>>().iter().flat_map(|w| w.to_le_bytes()).collect();
             assert_eq!(picture, first, "{name}: the source where the reader looks for it");
             if let Some((d, _)) = u.pipes[0].own.as_ref().and_then(|o| o.data.as_ref()) {
@@ -1733,7 +1733,8 @@ pub(crate) mod tests {
                     l
                 };
                 let (mine, theirs) = (said(&s), said(&like));
-                for ((what, a), (_, b)) in mine.iter().zip(&theirs) { println!("BLURPIC   {}: {what}, {} words", if a == b { "the same" } else { "OTHER" }, a.len()); if a != b { println!("BLURPIC     here {:x?} there {:x?}", &a[..a.len().min(24)], &b[..b.len().min(24)]) } }
+                for ((what, a), (_, b)) in mine.iter().zip(&theirs) { assert_eq!(a, b, "{what}: not the job that ran") }
+                println!("BLURPIC   the job that ran, in all {} parts: {}", mine.len(), mine.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join(", "));
                 assert_eq!(mine.len(), theirs.len());
                 continue;
             }
