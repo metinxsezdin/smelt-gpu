@@ -585,7 +585,8 @@ pub(crate) mod draw {
         /// `hidden(d)` without the target and, with texture-state pages in the snapshot, without that window (as `render`).
         fn gpu_only(d: &Desc, snap: &Snapshot) -> Vec<(u64, u64, u64, &'static str)> {
             let ts = snap.bufs.iter().any(is_ts);
-            hidden(d).into_iter().filter(|h| h.0 != d.layout.image && !(ts && h.0 >= TS.0 && h.0 < TS.0 + TS.1)).collect()
+            let depth = crate::pvrexec::depth_buffer().map(|(va, size)| (va, size, 0x3, "Depth"));
+            hidden(d).into_iter().filter(|h| h.0 != d.layout.image && !(ts && h.0 >= TS.0 && h.0 < TS.0 + TS.1)).chain(depth).collect()
         }
         /// A buffer of the job's that a session would not hold, or a texture's address would hide, and what lies there: its GPU
         /// would read zeros or another's bytes at the address. shadow125 hung on one, the draw's state block. A page the draw no
@@ -1156,13 +1157,30 @@ impl Drop for HostRegion {
     }
 }
 
+/// Where a UI pass's depth and stencil buffer lies, and its size: of both targets the same (capui2 `d_780x1740`, `d_832x1792`). The GPU keeps depth in its
+/// tiles and writes here only in a partial render, which no pass of ours has; it is mapped whole all the same.
+pub(crate) const DEPTH_AT: (u64, u64) = (0x80_0e00_0000, 0x100_0000);
+
+static DEPTH_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on a session maps [`DEPTH_AT`].
+#[cfg(feature = "ui")]
+pub(crate) fn map_depth() {
+    DEPTH_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The buffer a session maps for depth, where one is wanted.
+pub(crate) fn depth_buffer() -> Option<(u64, u64)> {
+    DEPTH_ON.load(std::sync::atomic::Ordering::Relaxed).then_some(DEPTH_AT)
+}
+
 /// Why a list was not run, or how its run ended. Every refusal is decided before the first bridge call.
 /// The addresses `render` keeps for itself: the GPU-only buffers and the spill buffer, without the colour target and the window of the
 /// texture-state heap (its pages come from the job).
 pub(crate) fn reserved(d: &Desc) -> Vec<(u64, u64)> {
     let ts = (0xf0_0001_0000, 0xf0_4001_0000);
     let own = draw::hidden_of(d).into_iter().map(|h| (h.0, h.1)).filter(|h| h.0 != d.layout.image && !(ts.0..ts.1).contains(&h.0));
-    own.chain([(draw::SPILL.0, draw::SPILL.1)]).collect()
+    own.chain([(draw::SPILL.0, draw::SPILL.1)]).chain(depth_buffer()).collect()
 }
 pub(crate) fn tri_hidden(d: &Desc) -> Vec<(u64, u64, u64, &'static str)> {
     draw::hidden_of(d)

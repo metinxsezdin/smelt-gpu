@@ -99,8 +99,8 @@ impl<'a> Reader<'a> {
 }
 
 /// A pipeline's push block as rt's `RenderPipelineState::push_fields` gives it on the phone, from metal2vulkan's own compile; and whether a
-/// sampler its shaders state themselves may read a texture's level 1 or higher.
-fn push_fields(dev: &Device, d: &V, libs: &mut HashMap<String, Library>, blobs: &Path, fns: [&RecFnOf; 2]) -> Result<(PushFields, bool), String> {
+/// sampler its shaders state themselves may read a texture's level 1 or higher; and whether its vertex function writes a point's size.
+fn push_fields(dev: &Device, d: &V, libs: &mut HashMap<String, Library>, blobs: &Path, fns: [&RecFnOf; 2]) -> Result<(PushFields, bool, bool), String> {
     let mut f = |f: &RecFnOf| -> Result<FunctionDescriptor, String> {
         if !libs.contains_key(&f.library) {
             let b = std::fs::read(blobs.join(&f.library)).map_err(|_| "no library".to_string())?;
@@ -142,6 +142,7 @@ fn push_fields(dev: &Device, d: &V, libs: &mut HashMap<String, Library>, blobs: 
         p.vertex_descriptor = Some(o);
     }
     let r = dev.compile_render_pipeline(&p, &Budget::standard()).map_err(|e| format!("{e:?}"))?;
+    let size = r.graphics.writes_point_size;
     let mut out = PushFields { bindings: r.vertex_input.bindings.iter().map(|b| (b.binding, b.buffer_index, match b.stride { VertexStride::Static(s) => Some(s), _ => None })).collect(), ..Default::default() };
     let mut levels = false;
     for q in &r.interface.push {
@@ -178,7 +179,20 @@ fn push_fields(dev: &Device, d: &V, libs: &mut HashMap<String, Library>, blobs: 
             out.fields.push(PushFieldAt { stage: at, offset, in_block, value });
         }
     }
-    Ok((out, levels))
+    Ok((out, levels, size))
+}
+
+/// The size of a point its vertex function states, read from the function by our own compiler, and its constants.
+fn size(library: &Path, q: &RecPipeline) -> String {
+    use smelt_shaderc::ir::{Op, Output};
+    let (f, none) = (&q.vertex, Vec::new());
+    let formats: Vec<(u32, u32)> = q.vertex_layout.as_ref().map_or(&none, |l| &l.1).iter().map(|a| (a.0 as u32, a.1 as u32)).collect();
+    let Ok(b) = std::fs::read(library) else { return " (no library)".into() };
+    let sizes: Vec<String> = match smelt_shaderc::vertex::air_func(&b, &f.name, &f.constants, &formats, None) {
+        Ok((g, _)) => g.insts.iter().filter_map(|i| match &i.op { Op::Output { output: Output::PointSize, val, .. } => Some(format!("{:x?}", g.insts[*val as usize].op)), _ => None }).collect(),
+        Err(_) => vec!["not read".into()],
+    };
+    format!(" {sizes:?}, constants {:?}", f.constants)
 }
 
 #[derive(Clone, Default)]
@@ -192,6 +206,8 @@ struct World {
     pipelines: HashMap<u64, Arc<RecPipeline>>,
     /// Those whose own samplers may read levels.
     levels: HashSet<u64>,
+    /// What a point drawn with it is.
+    points: HashMap<u64, String>,
     /// A view -> the texture it is of.
     views: HashMap<u64, u64>,
     /// Why metal2vulkan gave no push block, by pipeline.
@@ -268,7 +284,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
     let mut open: HashMap<u64, Pass> = HashMap::new();
     // The blocks written since the last commit, and the first pass encoded since.
     let (mut late, mut since): (Vec<u64>, usize) = (vec![], 0);
-    let (mut libs, mut made): (_, HashMap<String, Option<(PushFields, bool)>>) = (HashMap::new(), HashMap::new());
+    let (mut libs, mut made): (_, HashMap<String, Option<(PushFields, bool, bool)>>) = (HashMap::new(), HashMap::new());
     for f in files {
         let data = std::fs::read(&f).unwrap();
         assert_eq!(&data[..8], b"M2VRSTRM");
@@ -349,6 +365,8 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                             *w.without.entry(format!("{}+{}: {}", v.f.name, fr.f.name, e.chars().take(110).collect::<String>())).or_default() += 1;
                         }).ok());
                         if made.as_ref().is_some_and(|m| m.1) { w.levels.insert(made_id); }
+                        // Metal draws points without a size only under the point class (1); else nothing.
+                        w.points.insert(made_id, format!("topology class {}, {}", d.n("inputPrimitiveTopology", 0), made.as_ref().map_or("not compiled", |m| if m.2 { "writes a size" } else { "no size" }).to_string() + &size(&dir.join("blobs").join(&v.library), &q)));
                         q.push = made.as_ref().map(|m| m.0.clone());
                     }
                     w.pipelines.insert(made_id, Arc::new(q));
@@ -1004,7 +1022,7 @@ fn main() {
             let mut pipe = String::new();
             for c in &p.rec.cmds {
                 let (kind, primitive, count, instances) = match *c {
-                    RecCmd::Pipeline(id) => { pipe = id.map_or("nil".into(), |i| { let x = &p.rec.pipelines[&i]; format!("{}+{}", x.vertex.name, x.fragment.as_ref().map_or("-", |f| f.name.as_str())) }); continue }
+                    RecCmd::Pipeline(id) => { pipe = id.map_or("nil".into(), |i| { let x = &p.rec.pipelines[&i]; format!("{}+{} ({})", x.vertex.name, x.fragment.as_ref().map_or("-", |f| f.name.as_str()), w.points.get(&i).map_or("", |s| s.as_str())) }); continue }
                     RecCmd::Draw { primitive, count, .. } => ("draw", primitive, count, 1),
                     RecCmd::DrawIndexed { primitive, count, .. } => ("indexed", primitive, count, 1),
                     RecCmd::DrawInstanced { primitive, count, instances, .. } => ("draw", primitive, count, instances),
@@ -1017,6 +1035,27 @@ fn main() {
             }
         }
         for (k, n) in &lines { println!("{n:6} {k}") }
+        println!("== passes with lines or points: runs of draws (T triangles, S strips, L lines, P points: how many draws, and their corners), pipelines, colours, depth");
+        let (mut orders, mut whole): (BTreeMap<String, usize>, BTreeMap<String, usize>) = Default::default();
+        for p in &used {
+            let mut runs: Vec<(char, u64, u64)> = Vec::new();
+            for c in &p.rec.cmds {
+                let (primitive, corners) = match *c {
+                    RecCmd::Draw { primitive, count, .. } | RecCmd::DrawIndexed { primitive, count, .. } => (primitive, count),
+                    RecCmd::DrawInstanced { primitive, count, instances, .. } | RecCmd::DrawIndexedInstanced { primitive, count, instances, .. } => (primitive, count * instances),
+                    _ => continue,
+                };
+                let kind = "PLKTS".chars().nth(primitive as usize).unwrap_or('?');
+                match runs.last_mut() { Some(r) if r.0 == kind => (r.1, r.2) = (r.1 + 1, r.2 + corners), _ => runs.push((kind, 1, corners)) }
+            }
+            if !runs.iter().any(|r| "PLK".contains(r.0)) { continue }
+            let t = |i: u64| p.rec.textures.get(&i).map_or("?".into(), |t| format!("{} {}x{}", t.pixel_format, t.width, t.height));
+            let depth = p.rec.pipelines.values().any(|q| q.depth_pixel_format != 0);
+            let rest = format!("{} pipelines, colours {:?}, load {:?}, depth {depth}", p.rec.pipelines.len(), p.rec.colors.iter().map(|c| t(c.texture)).collect::<Vec<_>>(), p.rec.colors.iter().map(|c| c.load).collect::<Vec<_>>());
+            *orders.entry(format!("{}, {rest}", runs.iter().map(|r| r.0).collect::<String>())).or_default() += 1;
+            *whole.entry(runs.iter().map(|r| format!("{}{}:{}", r.0, r.1, r.2)).collect::<Vec<_>>().join(" ")).or_default() += 1;
+        }
+        for (k, n) in orders.iter().chain(&whole) { println!("{n:6} {k}") }
         println!("== passes into RGBA16F: (index, format, load action, store action, clear colour)");
         for (k, (n, s)) in n { println!("{n:6} {k} | {} sizes, {:?} to {:?}", s.len(), s.iter().min_by_key(|s| s.0 * s.1).unwrap(), s.iter().max_by_key(|s| s.0 * s.1).unwrap()) }
     }
