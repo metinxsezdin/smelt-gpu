@@ -469,7 +469,7 @@ mod gpu {
             if crate::uisession::on() {
                 let fill = into.is_none().then_some(UNWRITTEN);
                 let before = before.filter(|_| into.is_none()).map(|(rows, row)| (rows, row, 4 * desc.row_pixels() as usize));
-                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, texels, into, ask });
+                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, texels, into, landing: None, ask });
                 return self.answer(unsent(r)?, start, Instant::now());
             }
             if !texels.is_empty() {

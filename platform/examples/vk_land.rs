@@ -21,7 +21,7 @@ use smelt_cmd::snap::Snapshot;
 use smelt_platform::iosgpu::{IosBase, ReplayKicker};
 use smelt_platform::pvrexec::{ExecError, PvrExecutor};
 use smelt_platform::uipass::{BGRA8, ROOM, TARGET};
-use smelt_platform::uisession::{Beside, Job};
+use smelt_platform::uisession::{Beside, Job, Landing};
 use smelt_platform::{uifence, uireplay};
 use std::path::Path;
 
@@ -85,12 +85,12 @@ fn pictures(jobs: [&Path; 3]) -> Result<[Vec<u32>; 3], String> {
 }
 
 /// The jobs laid out and kicked, each behind the one before it on the GPU; `behind` gets the last one's number; then each is waited for.
-fn ours(exec: &PvrExecutor, jobs: &[(&Desc, &Snapshot, i32)], behind: &mut dyn FnMut(&PvrExecutor, u64) -> Result<(), ExecError>) -> Result<Vec<Option<smelt_platform::uisession::Ends>>, ExecError> {
+fn ours(exec: &PvrExecutor, jobs: &[(&Desc, &Snapshot, Landing)], behind: &mut dyn FnMut(&PvrExecutor, u64) -> Result<(), ExecError>) -> Result<Vec<Option<smelt_platform::uisession::Ends>>, ExecError> {
     exec.ui_with(uifence::settings(uifence::Wait::Gpu));
     let mut laid: Vec<u64> = vec![];
     for (desc, snap, into) in jobs {
         let after: Vec<u64> = laid.last().copied().into_iter().collect();
-        laid.push(exec.ui_lay(&Job { desc, snap, fill: None, before: None, after: &after, anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { into: Some(*into), ..Default::default() } })?);
+        laid.push(exec.ui_lay(&Job { desc, snap, fill: None, before: None, after: &after, anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { landing: Some(*into), ..Default::default() } })?);
     }
     for t in &laid { exec.ui_kick(*t, None)? }
     behind(exec, laid[laid.len() - 1])?;
@@ -454,7 +454,7 @@ fn run() -> Result<i32, (i32, String)> {
         let descs = whole([0x10_0000; 3]);
         let exec = std::mem::ManuallyDrop::new(make()?.exec);
         for case in CASES {
-            let of: Vec<_> = case.jobs().into_iter().map(|j| (&descs[j], &jobs[j].1, 90 + j as i32)).collect();
+            let of: Vec<_> = case.jobs().into_iter().map(|j| (&descs[j], &jobs[j].1, Landing::made(90 + j as i32))).collect();
             let ends = ours(&exec, &of, &mut |_, _| Ok(())).map_err(|e| u(format!("{case:?}: {e:?}")))?;
             println!("dry: {case:?}: {} jobs, then {} copies{}", ends.len(), case.lands().len(), if case.theirs().is_some() { ", Vulkan draws itself" } else { "" });
         }
@@ -482,7 +482,7 @@ fn run() -> Result<i32, (i32, String)> {
         println!("clock {}", clock());
         for case in CASES {
             vk.reset().map_err(v)?;
-            let of: Vec<_> = case.jobs().into_iter().map(|j| (&descs[j], &jobs[j].1, vk.targets[j].as_raw_fd())).collect();
+            let of: Vec<_> = case.jobs().into_iter().map(|j| (&descs[j], &jobs[j].1, Landing::made(vk.targets[j].as_raw_fd()))).collect();
             let mut sent = Err("Vulkan was not reached".to_string());
             let ends = ours(&exec, &of, &mut |exec, last| {
                 // SAFETY: a dup made for the caller.

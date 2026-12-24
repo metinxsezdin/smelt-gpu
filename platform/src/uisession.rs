@@ -256,6 +256,18 @@ pub struct Job<'a> {
 /// Asked right before a kick whether the job may go. An error: it is not sent.
 pub type Ask<'a> = dyn Fn() -> Result<(), String> + 'a;
 
+/// A buffer that was made for pictures of ours to land in (SHARED-TARGETS.md, "Where the other passes land"): another driver made its memory and copies out of it, but nobody else draws
+/// there, and nothing of iOS's is in it. So a job into one may be sent while an earlier one still runs, which a job into iOS's own image may not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Landing(i32);
+
+impl Landing {
+    /// The dma-buf `fd`. **Said by whoever made the memory for this, at the place where it is made, and by nobody else:** where a descriptor came from cannot be seen on it.
+    pub fn made(fd: i32) -> Landing {
+        Landing(fd)
+    }
+}
+
 /// What of a job is another driver's, handed over for as long as the job runs (`uishared`). Nothing, by default.
 #[derive(Clone, Copy, Default)]
 pub struct Beside<'a> {
@@ -267,6 +279,8 @@ pub struct Beside<'a> {
     pub texels: &'a [Texels],
     /// The target is this dma-buf, not the slot's own memory. The CPU touches neither.
     pub into: Option<i32>,
+    /// The target is this buffer. Not with `into`.
+    pub landing: Option<Landing>,
     pub ask: Option<&'a Ask<'a>>,
 }
 
@@ -338,6 +352,8 @@ struct Laid {
     read: bool,
     /// It is not sent unasked ([`Beside::ask`]).
     asks: bool,
+    /// Into a [`Landing`].
+    lands: bool,
 }
 
 /// One address space, and the job in it. Its memory changes only while it is [`State::Free`]: so never before the fence of the job that reads it.
@@ -480,10 +496,14 @@ impl Session {
             }
         };
         let onto = j.onto.map(|t| self.drawn(t, j.after, true, false)).transpose()?;
-        if onto.as_ref().is_some_and(|o| j.beside.into.is_some() || d.layout.image_size > o.len() as u64 || source.as_ref().is_some_and(|s| Arc::ptr_eq(&s.2, o))) {
+        if j.beside.into.is_some() && j.beside.landing.is_some() {
+            return Err(ExecError::Region("a job into another's image and into a landing".into()));
+        }
+        let into = j.beside.into.or(j.beside.landing.map(|l| l.0));
+        if onto.as_ref().is_some_and(|o| into.is_some() || d.layout.image_size > o.len() as u64 || source.as_ref().is_some_and(|s| Arc::ptr_eq(&s.2, o))) {
             return Err(ExecError::Region("another job's target is too small, is sampled too, or is not the only one".into()));
         }
-        let own = j.beside.into.is_none() && onto.is_none();
+        let own = into.is_none() && onto.is_none();
         if !own && (j.fill.is_some() || j.before.is_some()) {
             return Err(ExecError::Region("another's target is not this job's to fill".into()));
         }
@@ -608,7 +628,7 @@ impl Session {
         }
         lap("target");
         let named = self.tickets + 1;
-        if let Err(e) = self.slots[i].bring(&textures, j.beside.texels, j.beside.into, named) {
+        if let Err(e) = self.slots[i].bring(&textures, j.beside.texels, into, named) {
             return self.end(e);
         }
         if let Some(target) = onto.filter(|_| self.slots[i].onto.is_none()) {
@@ -625,7 +645,7 @@ impl Session {
             self.slots.iter_mut().filter(|s| s.target.as_ref().is_some_and(|x| Arc::ptr_eq(x, &target))).for_each(|s| s.drawn = t);
         }
         self.slots[i].used = t;
-        self.slots[i].state = State::Laid(t, Box::new(Laid { desc: d, d3: d3.clone(), ta: j.beside.ta.to_vec(), after: j.after.to_vec(), read: j.fill.is_some() || j.onto.is_some(), asks: j.beside.ask.is_some() }));
+        self.slots[i].state = State::Laid(t, Box::new(Laid { desc: d, d3: d3.clone(), ta: j.beside.ta.to_vec(), after: j.after.to_vec(), read: j.fill.is_some() || j.onto.is_some(), asks: j.beside.ask.is_some(), lands: j.beside.landing.is_some() }));
         Ok(t)
     }
 
@@ -671,8 +691,9 @@ impl Session {
             if status != Some(0) { return Err(ExecError::Region(format!("refused: others-fence: the file is not open but {status:?}"))) }
         }
         let State::Laid(_, job) = std::mem::replace(&mut self.slots[i].state, State::Free) else { return Err(ExecError::Hung) };
-        let Laid { desc: d, d3, ta, after, read, asks } = *job;
-        if let Some(&t) = after.iter().max().filter(|_| !self.settings.fences || asks || self.slots[i].foreign()) {
+        let Laid { desc: d, d3, ta, after, read, asks, lands } = *job;
+        // Into iOS's own image nothing goes before the job ahead of it was seen done. A landing is ours alone: the GPU's waiting is enough.
+        if let Some(&t) = after.iter().max().filter(|_| !self.settings.fences || asks || self.slots[i].foreign() && !lands) {
             self.land(t)?;
         }
         lap("after");
@@ -2678,6 +2699,44 @@ pub(crate) mod tests {
             let w = w.lock().unwrap();
             assert_eq!(w.kicks.last().unwrap().after, if fences { vec![w.kicks.len() - 2] } else { vec![] });
             drop(w);
+        }
+    }
+
+    /// A run of jobs into landings goes to the kernel at once, each behind the one before on the GPU. The same jobs into another driver's images, which is what iOS's are, never do: each is seen done
+    /// before the next is sent, whatever the settings say. So does one that is to be asked for.
+    #[test]
+    fn a_run_of_landings_is_sent_at_once_and_a_run_into_images_never() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        for (what, fences) in [("landings", true), ("landings", false), ("images", true), ("images", false), ("asked", true), ("image, landing, image", true)] {
+            let (w, open) = world();
+            let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 4, tails: true, look: true, append: false, timelines: false, fences });
+            let yes = || Ok(());
+            let ask: Option<&Ask> = (what == "asked").then_some(&yes);
+            let beside = |fd: i32| if what == "images" || what.starts_with("image,") && fd != 71 { Beside { into: Some(fd), ..Beside::default() } } else { Beside { landing: Some(Landing::made(fd)), ask, ..Beside::default() } };
+            let mut laid: Vec<u64> = vec![];
+            for k in 0..3 {
+                let after: Vec<u64> = laid.last().copied().into_iter().collect();
+                let job = Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: None, before: None, after: &after, anew: false, changes: None, source: None, onto: None, unordered: false, beside: beside(70 + k) };
+                laid.push(s.lay(&open, &job).unwrap());
+            }
+            for t in &laid { s.kick(*t, ask).unwrap() }
+            let log: Vec<_> = w.lock().unwrap().log.iter().map(|x| x.0).filter(|x| matches!(*x, "kick" | "done")).collect();
+            if what == "landings" && fences {
+                assert_eq!(log, ["kick"; 3]);
+                assert_eq!(w.lock().unwrap().kicks.iter().map(|k| k.after.len()).collect::<Vec<_>>(), [0, 1, 1], "the GPU waits for the one before");
+            } else if what.starts_with("image,") {
+                // Behind an image a landing need not wait; behind it the image waits for both.
+                assert_eq!(log, ["kick", "kick", "done", "done", "kick"]);
+            } else {
+                assert_eq!(log, ["kick", "done", "kick", "done", "kick"], "{what}, fences {fences}");
+            }
+            for t in laid { s.wait(t).unwrap(); s.release(t) }
+            // Not both, and refused before any call.
+            let calls = w.lock().unwrap().calls;
+            let both = Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false,
+                beside: Beside { into: Some(70), landing: Some(Landing::made(71)), ..Beside::default() } };
+            assert!(matches!(s.lay(&open, &both), Err(ExecError::Region(_))));
+            assert_eq!((w.lock().unwrap().calls, s.ended()), (calls, false));
         }
     }
 
