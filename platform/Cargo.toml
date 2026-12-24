@@ -99,6 +99,13 @@ required-features = ["ui"]
 name = "vk_long"
 required-features = ["ui"]
 
+# The library's tests ran 622 to 1,035 s a set at opt-level 0 and run 129 to 141 s at 1; compiling a set takes 84 to 123 s instead of 19 to 27 s. Both checks stay on: tests count on them.
+# `CARGO_PROFILE_TEST_OPT_LEVEL=0 cargo test ..` is the old way.
+[profile.test]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
 # The same working copy of metal2vulkan reims-vgpu itself patches in (its Cargo.toml).
 [patch."https://github.com/steelbrain/metal2vulkan"]
 metal2vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan" }
