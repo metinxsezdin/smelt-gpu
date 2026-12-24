@@ -427,7 +427,23 @@ Half of it has been seen: in vkw3 our GPU drew into a buffer Vulkan had exported
 - **With step A** (above: our kick, and Vulkan's queue waits for our last fence on the GPU) no thread is held and nobody waits: the landing waits for our last 3D as vkw3's copies did. That is the form it should end in. Then the word must be given at the kick, before anybody knows that the
   jobs were drawn. A job the GPU drops would land an old buffer. The buffer is ours, so this can be seen afterwards and end the turns, but that one picture is wrong. So step A comes only after many runs with the look on, as its first risk says.
 
-### 7. In this order
+### 7. The first dry run, written down before its code is done (2026-12-24)
+**The pass:** home's 126x126 (BGRA8, one level, not loaded, whole; `fixed_vert_lph_spc`+`fixed_frag_lph_cph`). It reads the 780x1740 screen image alone, which is shared, so no source has to be copied. Then, each in a run of its own: 34x36, then 68x72 to 8x9 as one run of four.
+**What happens for each pass:** Vulkan finishes what comes before and hands the screen image over; Smelt draws into the landing buffer and waits for its fence; the word is **always "not drawn"**; Vulkan takes the image back and draws its pass; its picture is copied out behind the pass, and the
+CPU compares it with the landing buffer. Nothing of ours is copied into iOS's image.
+| | |
+|---|---|
+| How many | At most 40 turns, one pass each, at least 0.25 s apart. Before them the shape must have been EQUAL by copies, as for every turn |
+| Right | Every compared pass has all 15,876 pixels equal, at least 20 of them are compared, and in at least 20 our job changed the buffer, which holds a word of its own before each job |
+| Says nothing | Under 20 compared; a picture of one colour; a buffer that still holds the word (a dropped job). It is said, and is not "right" |
+| Wrong | One pixel differs. No more turns in the process; the shape is barred |
+| Vulkan's wait | Said, not judged. Expected 5 to 10 ms, as the turns before |
+
+**If our picture comes later than 5 ms after the kick** (or 20 ms in all): it counts as a hang, as for every job of ours. No more submits in this process. The turn ends at once, and Vulkan draws its pass. It need not wait for the limit of 300 ms as with iOS's images: our late job writes into a buffer of
+ours, which is then never used again. iOS shows Vulkan's picture either way. The run is over, and the user is told before another one.
+**The same if nothing comes at all:** the limit of 300 ms ends the turn, with the same result.
+
+### 8. In this order
 1. The proof above.
 2. The landing in iDroid, off by default, for BGRA8 targets that do not load, single passes, the sources copied ahead. In shadow mode **dry**: the landing goes into an image of our own making, and is compared with what Vulkan's pass left.
 3. One turn for a run of passes. Only then does it pay.
