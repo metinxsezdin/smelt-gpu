@@ -105,8 +105,8 @@ pub fn program() -> Result<Vec<u32>, Error> {
     Ok(l.concat())
 }
 
-/// [`mark`] of iOS's function. 0 until the first build has said it: no function has it, so all are refused.
-const FUNCTION: u64 = 0;
+/// [`mark`] of iOS's function.
+const FUNCTION: u64 = 0x94b6_6626_999f_7214;
 
 /// The program of `f`, an optimised scalar function, if it is iOS's and in its state: colour 0 BGRA8 at the tile's word 2, all of it written, no blending; colour 1 not written.
 /// **The texture must not be XR:** that is the caller's to check, for every draw.

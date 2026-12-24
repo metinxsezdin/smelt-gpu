@@ -969,4 +969,6 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *Its texel groups:* image S8, sampler S9, level S15 (explicit), as the captured shader `textureLod` has them; bit 57 (a level, not a
   bias: SAMPLE-NOTES) is set in both, as in all 1,021 groups of ours with `textureLod` (and in 82 of 655 without it: not explained). The live
   program's have two words more, for a texture out of a table; what their bits say of waits is not decoded.
-
+- *Built (2026-12-24):* the words Rust makes are the prototype's in all 91 groups and the live expression by the reader, one map of places for the four channels, each place filled as the map asks (the size at
+  byte 4 for x, at byte 8 for y). Each new group has a form that captures of ours have, numbers of registers left out: `fma S, R, R` 149 times, the moves 194 and 533. The picture beside iOS's program
+  (`genblurpic.py`) is still to come; it cannot show whether a place is made in one step or the last step is one group: by the model no pixel changes for either.
