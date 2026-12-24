@@ -576,7 +576,8 @@ fn rev3(o: u32) -> u32 {
 /// The tile read word of the first in-place read in a program (INTR-NOTES 7, ATTACH-NOTES 8.2): `802008ac`
 /// | rev3(off) << 13 | 0x400 for 2 words | dest 1 = bit 12, dest 2 = bit 8, dest 3 = both. The format is not in the word.
 pub fn tile_read_word(off: u32, words: u32, dest: u32) -> Result<u32, Error> {
-    if off > 7 || !(1..=2).contains(&words) || (words == 2 && off & 1 == 1) {
+    // offsets 4 to 7 would set bit 13, which is the register's in other reads (the path programs, bits 12, 8, 13): no capture of a first read has them
+    if off > 3 || !(1..=2).contains(&words) || (words == 2 && off & 1 == 1) {
         return Err(unsup(format!(
             "tile read at offset {off} of {words} words: not captured"
         )));
@@ -2043,6 +2044,16 @@ pub fn colour_sample_program(alpha_only: bool, persp: bool, blend: bool) -> Resu
     }
     w.extend([0x8001_01dc, if blend { 0xf4b3_286a } else { 0x8013_686a }, 0x8000_031c]);
     Ok((w, if alpha_only { 10 } else { 12 }))
+}
+
+/// The program of [`crate::varying::select_pixel_for`]'s `factor * half(half(colour) * half(s))`: colour times sample rounded to half, then the factor, the texel not
+/// rounded by itself. Captured whole, with and without blending, at tile word 2 with two targets behind [twins4 cs_xr: in four pictures 0 of 4,096 pixels off
+/// that arithmetic, 117 to 438 off one rounding]. The factor is register 11. Register 17 is 0: the program then jumps over the decoding of XR formats that iOS's shader has
+/// and ours only for its effect on the compiler; what it would read lies in 22 to 25.
+pub const ROUNDED_PRODUCT_BLOCK_REG: u32 = 11;
+pub const ROUNDED_PRODUCT_LITERALS: [u32; 4] = [0x447f_c000, 0xc3c0_0000, 0x441f_c000, 0x3b00_807f];
+pub fn rounded_product_program(blend: bool) -> Result<(Vec<u32>, u32), Error> {
+    Ok((crate::captured::get(if blend { "rounded-product-blended" } else { "rounded-product" })?, 0xa))
 }
 
 #[cfg(test)]

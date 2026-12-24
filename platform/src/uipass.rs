@@ -167,7 +167,9 @@ impl Pipes {
         };
         let mut at: Vec<u64> = compiled.places.clone();
         if let Some(o) = own {
-            at.extend([o.entry.0, o.start.0, o.iterators.0, o.program.0]);
+            at.extend([o.entry.0, o.start.0, o.program.0]);
+            // One that iterates nothing has no such block: then there is none to look for, and it can be proved like any other.
+            at.extend((!o.iterators.1.is_empty()).then_some(o.iterators.0));
             at.extend(o.data.iter().map(|(_, d)| d.0));
         }
         if let Some(o) = vert { at.extend(o.places()) }

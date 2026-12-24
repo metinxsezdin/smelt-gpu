@@ -1243,6 +1243,7 @@ fn in_place_read_first_only() {
     assert_eq!(tile_read_word(1, 1, 2).unwrap(), 0x8020_89ac);
     assert_eq!(tile_read_word(1, 1, 3).unwrap(), 0x8020_99ac);
     assert!(tile_read_word(1, 2, 0).is_err() && tile_read_word(0, 1, 4).is_err());
+    assert!((4..8).all(|off| tile_read_word(off, 1, 0).is_err()), "bit 13 is the register's");
     let e = select_fragment_prog(&g, FragTarget::RAWTRI)
         .unwrap_err()
         .to_string();
@@ -1477,5 +1478,79 @@ fn fragment_dot_order_interpreted() {
         if v[0] == t {
             assert_eq!((f32::from_bits(got[0]), f32::from_bits(got[1])), (0.5, 0.0));
         }
+    }
+}
+
+/// iOS's colour x texel x factor with its roundings to half (8ff2dc). `leave` names one of them, or another change, that is not iOS's.
+fn rounded_product(factor: bool, leave: &str) -> Func {
+    use smelt_shaderc::ir::{BinOp, Input, Op, Output, Scalar, Soft, Stage, Ty};
+    let (f32_, i32_) = (Ty::scalar(Scalar::F32), Ty::scalar(Scalar::I32));
+    let mut f = Func { name: "rounded_product".into(), stage: Stage::Fragment, insts: vec![] };
+    let mut var = |f: &mut Func, key: &str, comp| f.push(f32_, Op::Input { input: Input::Varying { key: key.into(), flat: false, persp: leave == "perspective" }, comp });
+    let uv = [0, 1].map(|c| var(&mut f, "a_uv", c));
+    let col = [0, 1, 2, 3].map(|c| var(&mut f, "b_colour", c));
+    let at = f.push(i32_, Op::Const(vec![Some(0)]));
+    let bias = f.push(f32_, Op::LoadBuf { binding: 2, offset: at });
+    let at = f.push(i32_, Op::Const(vec![Some(148)]));
+    let h = f.push(f32_, Op::LoadHalf { binding: 1, offset: at });
+    let round = |f: &mut Func, v, what: &str| if leave == what { v } else { f.push(f32_, Op::Soft(Soft::RoundHalf, vec![v])) };
+    let mut out = vec![];
+    for k in 0..4 {
+        let from = if leave == "alpha" { 3 } else if leave == "order" { 2 - k.min(2) } else { k };
+        let s = f.push(f32_, Op::Sample { texture: 3, sampler: 0, coord: uv, lod: None, bias: Some(bias), offset: None, comp: from as _ });
+        let (s, c) = (round(&mut f, s, "texel"), round(&mut f, col[k], "colour"));
+        let p = f.push(f32_, Op::Bin(BinOp::FMul, c, s));
+        let v = if factor && (k < 3 || leave == "factor on alpha") && !(k == 1 && leave == "factor on green") {
+            let p = round(&mut f, p, "product");
+            f.push(f32_, Op::Bin(BinOp::FMul, h, p))
+        } else {
+            p
+        };
+        out.push(if leave == "output" { f.push(f32_, Op::Soft(Soft::RoundHalf, vec![v])) } else { v });
+    }
+    for (comp, &val) in out.iter().enumerate() {
+        f.push(Ty { s: Scalar::I32, lanes: 0 }, Op::Output { output: Output::Color { target: 0 }, comp: comp as _, val });
+    }
+    f
+}
+
+/// The program is the vendor's for a shader of ours that says the same (twins4), whole; any rounding less or elsewhere, and any other state, is refused.
+#[test]
+fn a_product_rounded_before_its_factor() {
+    if !smelt_shaderc::captured::for_tests() {
+        return eprintln!("SKIPPED: no $PVRSP/captured");
+    }
+    use smelt_shaderc::isel::{Blend, BlockWord, ColourState, ROUNDED_PRODUCT_BLOCK_REG as REG};
+    let over = Some(Blend { src_rgb: 1, dst_rgb: 5, op_rgb: 0, src_a: 1, dst_a: 5, op_a: 0 });
+    let state = |blend, tile_word| ColourState { format: "BGRA8Unorm", blend, write_mask: 0xf, tile_word };
+    let h = BlockWord::HalfToF32 { binding: 1, byte: 148 };
+    for (blend, name) in [(over, "plain_cs_xr_f_bl_h0921"), (None, "plain_cs_xr_f_h0921")] {
+        let p = varying::select_pixel_for(&rounded_product(true, ""), &state(blend, 2)).unwrap();
+        // the factor where the program multiplies by it, the flag of the XR decoding 0, the bias behind it
+        assert_eq!((p.block_reg, p.block.len(), p.block[0], p.block[6], p.block[7]), (REG, 15, h, BlockWord::Bits(0), BlockWord::F32 { binding: 2, byte: 0 }));
+        // the sample reads its bias where the block has it (bits of the register: SOLVER-NOTES, 181 captures)
+        let bias: u32 = [10, 8, 11, 6, 12, 13].iter().enumerate().map(|(i, b)| (p.words[4] >> b & 1) << i).sum();
+        assert_eq!((p.words[4], bias), (0xc040_1120, REG + 7));
+        let e = varying::select_pixel_for(&rounded_product(false, ""), &state(blend, 2)).unwrap_err().to_string();
+        assert!(e.contains("half-rounding"), "without a factor nothing was captured: {e}");
+        let Some(dump) = std::env::var("PVRSP").ok().map(|d| PathBuf::from(d).join(format!("twins4/out/{name}.va.ta3d"))).filter(|p| p.exists()) else {
+            eprintln!("SKIPPED the capture {name}");
+            continue;
+        };
+        let d = load_dump(&dump);
+        let e = words(&d, IE, 4);
+        let start = words(&d, 0xda_0000_0000 + ((e[0] as u64 & 0x7fff_ffff) << 4), 2);
+        assert_eq!(words(&d, 0xe0_0000_0000 + ((start[0] as u64) << 2), p.words.len()), p.words, "{name}");
+        let it = varying::douti_block(&p.state.issues).unwrap();
+        assert_eq!((start[1], &words(&d, 0xda_0000_0000 + e[3] as u64, it.len())), (p.doutu_hi, &it), "{name}: temporaries and iterators");
+        assert_eq!(p.block[11..], words(&d, 0x80_0040_3000, 4).into_iter().map(BlockWord::Bits).collect::<Vec<_>>()[..], "{name}: the literals");
+        eprintln!("{name}: the captured program, {} words", p.words.len());
+    }
+    for leave in ["texel", "colour", "product", "output", "alpha", "order", "perspective", "factor on alpha", "factor on green"] {
+        let e = varying::select_pixel_for(&rounded_product(true, leave), &state(over, 2)).unwrap_err().to_string();
+        assert!(e.contains("half-rounding"), "{leave}: {e}");
+    }
+    for (s, why) in [(state(over, 0), "tile word 0"), (ColourState { format: "RGBA8Unorm", ..state(over, 2) }, "RGBA8"), (ColourState { write_mask: 7, ..state(over, 2) }, "write mask 7"), (state(Some(Blend { dst_rgb: 1, ..over.unwrap() }), 2), "added")] {
+        assert!(varying::select_pixel_for(&rounded_product(true, ""), &s).is_err(), "{why}");
     }
 }

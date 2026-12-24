@@ -639,3 +639,17 @@ air.dot 2,886 / 8,413 (6.4 %); air.fast_sqrt 123 / 8,014 (6.1 %). Next: null str
 - 5,669 `downsample_blur_vert_lph`+`variable_blur_downsample_frag_lph`: fragment texture sampling.
 - 2,322 / 1,986 / 1,979 further `fixed` specialisations: intrinsics (fwidth, sqrt, rsqrt, dot), 16-bit memory, branch on a refused value.
 Full list: `census.py RUN --queue 33 --pipelines` (PIPE lines, 262 states).
+
+## Census by what was drawn equal on the phone (own7, 2026-12-23)
+Fragment programs only, 135,490 binds of run1. The censuses above say what the compiler accepts; this one says what is ours in iOS's passes. A program with data
+is used only where the vendor's live program for the pipeline was read and rounds where ours does (`platform/src/uiown-seen.txt`, 14 programs; how: pvr/SOLVER-NOTES.md).
+
+| | binds | share |
+|---|---|---|
+| drawn in own7, every picture EQUAL: s.a x factor, colour x factor, colour x s.a x factor | 29,192 | 21.5 % |
+| on the list, not shown to be drawn there (two of them, 97 binds, were EQUAL in earlier runs) | 1,350 | 1.0 % |
+| the moved colour, word for word the vendor's program | 395 | 0.3 % |
+| taken off the list: they read a constant of the draw and were never drawn by us (571d28, 9f531a, 5841a3) | 1,427 | 1.1 % |
+
+The largest ones missing: the colour matrix 89802d (12,338, 9.1 %), the dither fa28a3 (10,738, 7.9 %), four path shaders (24,712, 18.2 %; three of them do not write colour 0), the blur's
+downsample 8b2161 (5,675, 4.2 %).

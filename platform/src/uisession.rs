@@ -74,8 +74,9 @@ pub fn mark() {
 pub fn mark_end() {
     let Some(m) = LAPS.with_borrow(|l| l.as_ref().map(|l| l.mark)) else { return };
     let u = used();
-    say("faults", u.0 - m.0);
-    say("cpu-us", u.1 - m.1);
+    // The Mac counts the whole process and may count down; a small wrong number, not a panic.
+    say("faults", u.0.saturating_sub(m.0));
+    say("cpu-us", u.1.saturating_sub(m.1));
     say("core", u.2);
 }
 

@@ -1592,8 +1592,10 @@ impl Worker {
         }
         lap("copies");
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
-        let pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
+        let mut pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
+        // These have the vendor's fragment program in this pass: its picture says nothing of ours.
+        let gave_way = crate::uiown::settle(&mut pass);
         if crate::uivert::idle(&self.pipes, &pass, ui.state().equal_clears[0]) {
             return no("ui-own-none", "no program of ours in the pass");
         }
@@ -1676,7 +1678,7 @@ impl Worker {
             p.buffers.iter().zip(&buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
         };
         // What each pipeline had to do with it.
-        let shown = if d.pixels > 0 || half { vec![(false, false); p.pipelines.len()] } else {
+        let mut shown = if d.pixels > 0 || half { vec![(false, false); p.pipelines.len()] } else {
             let [r, g, b, a] = p.clear[0].to_le_bytes();
             let at = |x: &[u8], i: usize| x[i * 4..][..4].try_into().unwrap_or([0; 4]);
             match earlier {
@@ -1686,6 +1688,7 @@ impl Worker {
                 _ => shown(p, &|i| at(&theirs, i) != [b, g, r, a]),
             }
         };
+        gave_way.iter().for_each(|&k| shown[k] = (false, false));
         let mut large = false;
         {
             let mut s = ui.state();
@@ -1700,7 +1703,7 @@ impl Worker {
                     s.nothing_new(&t.pipes);
                 }
             } else {
-                s.bar(&p.shape, &t.pipes);
+                s.bar(&p.shape, &t.pipes.iter().enumerate().filter(|(k, _)| !gave_way.contains(k)).map(|(_, &i)| i).collect::<Vec<_>>());
                 s.counts.different += 1;
                 s.counts.worst = (s.counts.worst.0.max(d.pixels), s.counts.worst.1.max(d.most));
                 // A run with a rising limit: what is over its lower bound was never drawn before.
