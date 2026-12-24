@@ -2,8 +2,10 @@
 import sys,os,struct
 sys.path.insert(0,os.environ['W']+'/pvr/sh'); import gencaprims as r, fdec
 P=os.environ['PVRSP']; m=r.m; s=r.reader()
-# the same in every recorded draw and conditions of each draw, so they stand with the program's own numbers
-FIXED={'s150':1.0859375,'lim.0':1.0859375,'s148':0.92138671875,'h10':.75}
+# the same in every recorded draw and a condition of each draw, so it stands with the program's own numbers. (The scales and the limit were here too: run1 never changed them, step3 did.)
+FIXED={'h10':.75}
+# halves that go in as iOS's buffer has them, two in a register. Not the scale at 150: a group hands it on whole
+RAW=lambda n: n[0]=='m' or n in ('h12','h13','h14','h15','h16','h17')
 BITS=lambda v: ('Bits',struct.unpack('<I',struct.pack('<f',v))[0])
 def byte(x):
     """where iOS's buffer has a name: (byte, a half)"""
@@ -32,7 +34,7 @@ def pack(words,k,parted=False,first=0):
         if b=='s': used[n,t]=x
     raw,lits,block=[],[],[]; to={}
     for (n,t),x in sorted(used.items(),key=lambda z:z[0]):
-        if x[0]=='v' and x[1][0]=='m': b,_=byte(x); w=('F32',b&~3); part='hi' if b&2 else 'lo'; L=raw
+        if x[0]=='v' and RAW(x[1]): b,_=byte(x); w=('F32',b&~3); part='hi' if b&2 else 'lo'; L=raw
         elif x[0]=='n': w=('Bits',struct.unpack('<I',struct.pack('<f',x[1]))[0]); part='f32'; L=lits
         elif x==s.ONE: w=('Bits',0x3f800000); part='f32'; L=lits
         elif x[0]=='v' and x[1] in FIXED: w=BITS(FIXED[x[1]]); part='f32'; L=lits
