@@ -408,6 +408,14 @@ Read off step4d (100 real turns) and step4e (39), `hybrid/sources/cpusplit.py`. 
 **Measured on the Mac** (release, 29 recorded passes of 12 to 43 draws, the two ways in turns of 4 s, last three of four rounds; medians): build 507 to 302 us, 40 % shorter; check 239 to 148, 38 %; both together 747 to 452, 40 %. So the build saved more than expected and the check less. 298 jobs as a session makes them and 298 whole ones are the same in every word, command and count, and in the list of what was written, by which a slot knows what to compare (`fewer_copies_make_the_same_jobs`).
 **For the phone, not measured there:** 40 % of making and checking would be 0.7 ms of a cold turn (1,769 us) and 0.35 of a warm one. The Mac's memory and caches are another's, so the share may be another too.
 
+**joint4 against joint1, written before either ran.** Shadow, by copies: there `build` and `check` are the same code as in a turn, but `build` also carries every texture through the job, which a turn does not. So the runs can show that the switch gains on the phone and by what share, not how much a turn becomes shorter.
+- *What is compared* (`hybrid/sources/fastcmp.py joint1 joint4`): the thread's own time over making and checking (`cpu-us`), and the laps `build` and `check`; each pass against the same one of the other run (functions, size, number of draws), later jobs of a slot with under 100 faults, at least 4 jobs in each run; the median of the passes' ratios.
+- *How far two runs without a difference lie apart:* set6, set7 and planes2 against each other 0.98 to 1.06, planes3 against set7 1.06, with 7 to 16 such passes; planes3 against planes2 1.26 with only 3.
+- *Expected:* `cpu-us` 0.65, between 0.60 and 0.75; `build` 0.60, `check` 0.62, as on the Mac.
+- *No gain:* a median over 0.90. Between 0.75 and 0.90: a gain, but the Mac's share does not hold. **Says nothing** with fewer than 7 such passes, or if the phone was hotter or slower in one run (`SMELT_GPU_CLOCK` tells only the GPU's side).
+- All other laps should be as they were: `slot`, `write`, `kick`, `gpu`. If `write` grows, the list of what was written is not what it was, and that would be a fault.
+- The pictures decide first: one DIFFERENT in joint4 that joint1 does not have, and the switch stays off whatever it gains.
+
 **Seen on the way, not begun:** iOS binds rings of 128 and 256 KB, and a job brings them whole, 260 to 650 KB in the recorded jobs of these runs, of which some 65 KB are new to the slot. They are gone through three times: out of iOS's pages (`copies`, 687 us cold), into the job (part of `build`), against the slot's copy (`write`, 275). Going through them once would touch all three laps, some 1 ms cold at most. It changes what the check looks at, so it needs a design of its own first.
 
 ## The shape that fits a frame (2026-12-24, before any code)
