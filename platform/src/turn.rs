@@ -435,8 +435,15 @@ mod idroid {
             offload::set_committed(told);
         }
 
+        /// The commits told of, final and not: whether the ways that need the word are used at all shows in the log alone.
+        static COUNT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
         /// On iDroid's thread, whose turns wait for it: it only writes down what was said.
         pub(crate) fn told(passes: &[u64], bytes_final: bool) {
+            COUNT[usize::from(bytes_final)].fetch_add(1, Ordering::Relaxed);
+            let [not, last] = [&COUNT[0], &COUNT[1]].map(|n| n.load(Ordering::Relaxed));
+            // Seldom: at the first, the second, the fourth and so on.
+            if (not + last).is_power_of_two() { say!("{} commits with turns: the buffers' bytes final at {last}, not at {not}", not + last) }
             let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
             said.extend(passes.iter().map(|p| (*p, bytes_final)));
             while said.len() > MOST { said.pop_first(); }
