@@ -519,6 +519,7 @@ the phone folder /data/local/tmp/pvrfrag was deleted. Patch files: scratchpad `f
 
 ## The fences a kick is told to check: never used in any capture (2026-12-23, offline)
 Every IOCTL line of the logs under `$PVRSP` (307 files with a kick; `out/`-like folders, no build trees): 294 x 130.10, 320 x 137.4, 7 x 129.8, inputs whole.
+- **Seen used since** (vkrows, 2026-12-24, 23 kicks): a submit that waits at the pixel stages alone sets `hCheckFence3D` and leaves `hCheckFence` at -1 (12 of 12); one that waits at every stage sets both (11 of 11). GPU-TIME-NOTES, section 4.
 - `hCheckFence` and `hCheckFence3D` of 130.10 (+176, +180), the check fence of 137.4 and 129.8 (+72) and the export fence of both (+76): **-1 in all 621.**
 - That says nothing about whether they work. All 314 times two kicks follow each other in a log (274 a copy after a render, 40 a render after a copy), a `poll` between them had already seen the first
   one's fence signalled: our capture programs wait on the CPU, so the driver never had a kick to make wait. The two were on different timelines each time.

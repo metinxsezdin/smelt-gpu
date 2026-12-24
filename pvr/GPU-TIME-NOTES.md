@@ -9,9 +9,10 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
    which four in five are tiny.
 2. **The same pass, alone, at the same clock, costs him what it costs us** [M]: home's pass 542 against our 590, the display's pass 917 against our 854 (section 2). There is no gap of 1.9 in the drawing.
 3. **His 292 is mostly a fixed price for each pass, not drawing.** A pass of 1 tile and one of 130 tiles cost him the same 220 to 240, at 396 MHz nearly as at 1,094 [M]. The small passes have 5 % of the tiles and take 63 % of his time.
-4. **We have the same kind of fixed price** [M, `sizes`]: in a row an 8x9 pass in a target of its own size costs us **176** at the mean, one tile and all. So the 30 to 130 that this file first reckoned with for small passes was wrong.
-5. **The reckoning of 11.6 ms is still too high,** for it charges the front to each pass. In a row, with small targets, a Settings frame should cost us **4.7 to 7.6 ms against his 7.1** [I]: about level with him, not below. Both also have the display's pass (some 0.45). Ours is reckoned mostly at 396 MHz, his ran at a mean near 600.
-6. **To get below him the fixed price has to fall, or the number of kicks.** What it consists of nobody knows yet; section 5 has the run that separates it.
+4. **In a row our small pass costs 176 [M, `sizes`], his 62 to 78 [M, vkrows], both at 396 MHz.** But the two rows were not measured alike: his waited behind a long pass, ours began on an idle GPU. Neither the kick nor the job's words explain 100 us (section 5). A run without a submit of ours tells which it is (section 6).
+5. **The change of address space is not it, and iDroid's barrier costs him 52 a pass** [M, vkrows].
+6. **The reckoning of 11.6 ms is too high,** for it charges the front to each pass. In a row, with small targets, a Settings frame should cost us **4.7 to 7.6 ms against his 7.1** [I] at 176 a small pass. At his 62 to 78 it would be some 2 ms less.
+7. **The small levels of the blur chains as compute** would save 0.4 to 0.5 ms a frame at his price, 1.5 at ours (section 7) [I].
 
 **Expected before it was counted.** The first tables were looked at without an expectation written down: that rule was broken. For the matched pairs and the budget one was written first (`EXPECT.txt`), when the single medians had been seen:
 
@@ -114,7 +115,7 @@ His begins at the top of the pipe, ours at the kick's return, so they differ by 
 | tiles nobody touched | not stored, as far as the times show | the same (43 for a whole target without a triangle, hostbuf) | none |
 | attachments 1 and 2 | dropped in most passes; the log shows the chains' second one with a store | not stored | none for us |
 | programs | his | his or ours | ours are no slower where it can be seen: glass passes of 32 and 34 draws 377 and 418 (joint1 and joint3c, mostly ours, 23 jobs) against 476 and 512 (his, turns, 137 jobs). The turns' clock was not logged, so no gain can be claimed |
-| address spaces | one context, two data sets in turns | one for each slot | **not known**: it is in every row of ours. Against it: he has one and pays as much (section 5) |
+| address spaces | one context, two data sets in turns | one for each slot | **none** (vkrows: two devices in turn, a fence each, 20 *less* than one device) |
 
 ## 4. Ranked
 
@@ -124,44 +125,81 @@ Gains overlap; they are not to be added up.
 |---|---|---|---|---|---|
 | 1 | **Do not wait for each job:** kick in a row | some 370 for a cheap pass (545 to 176) | some 9 against waiting for each | M (vkw3, `sizes`), iOS off; S for a mixed row | a mixed row, when the landings have one |
 | 2 | **Target cut to the pass** | 216 | 3.2, for 14.9 clearing small passes | **M** for 8x9 (`sizes`); I for the others | done |
-| 3 | **The fixed price between two jobs,** some 150 to 170 of the 176 | that much | 3.7 to 4.2 if all of it went, which it will not | M that it is there; S what it is | **the run in section 5, Vulkan alone** |
-| 4 | **Fewer kicks:** a blur chain as one compute kick with a dispatch for each level | the fixed price for each level but the first | 1.4 to 1.6: 12.4 passes in 2.85 chains a frame | S. Several dispatches with barriers in one kick are decoded (COMPUTE-NOTES); that a level written so equals the pass's was never tried | the same run's last arm |
+| 3 | **The fixed price of a small pass,** ours 176 against his 62 to 78 | some 100, if it is our job and not the way it was measured | some 2 | M both; S why | **`$PVRSP/vkrows2`, Vulkan alone** (section 6), then our own series |
+| 4 | **Fewer kicks:** the small levels of a blur chain as one compute kick | the price of each level but one | 0.4 to 0.5 at his price, 1.5 at ours | M that dispatches are nearly free (10 a pass in a row of six, slope 0); S that a level comes out bit for bit | section 7 |
 | 5 | Less written for a full-size pass (compression) | part of the 480 of a full store | under 1 ms | S; it is off for him too | one full-size store with and without FBC through `ui_replay`; iOS's shared images could not use it |
 | 6 | Rows against twiddled | about 0 | under 0.3 ms | M, coarsely | none |
 
-**What a dependent row still needs.** Pairs where the second pass samples the first one's picture came out right with a fence in place of the CPU's wait: 24 of 24 (fen1 to fen4, iOS on). That fence (`hCheckFence`) holds the TA back too. The kick has a second place, `hCheckFence3D` (GFX-NOTES), which by its name holds the 3D alone; the
-vendor left both at -1 in every capture and we never set it. Longer dependent rows, and a second pass that LOADS the first one's target, were not run.
+**What a dependent row needs is seen now.** The kick has two places for a fence. When his submit waits at the pixel stages alone he sets the second, `hCheckFence3D` (+180), and leaves the first, `hCheckFence` (+176), at -1: 12 of 12 kicks. When it waits at every stage, or behind iDroid's barrier, he sets both: 11 of 11. Inside one
+submit with a barrier from colour output to pixels he sets neither: the order within the context is enough. So a job of ours that only samples the one before in its pixels can hold back its 3D alone. We have always set the first and never tried the second. That needs its own first run.
 
-## 5. What is in the fixed price, and what separates it
+## 5. Our small job against his, field by field (`vkrows/out/calls.log`, `sizes`' job)
 
-| suspect | what the logs say | |
+**What vkrows gave** (8x9, us a pass, medians of 8 rounds, 396 MHz): six passes in one submit 69; each reading the one before 78; with iDroid's barrier 130; six submits 62; from two devices in turn 55; six dispatches 10; a fence each 99, from two devices 74. At 224x112 10 to 30 more, the dispatches 68. *Expected and wrong:* A 130 to 180 (77 by
+its slope), E no less than D. *Says nothing:* waiting at every stage (the submits came too late); two devices without fences (2 changes of 5).
+
+| | his | ours | could cost |
+|---|---|---|---|
+| context, free lists, data set | the same calls with the same numbers | the same | nothing |
+| kick: flags, counts of updates, spill buffer | TA, 3D and partial render 1, one update each, none | the same | nothing |
+| data sets | two in turns, kept from job to job | one for each slot, kept | nothing in `sizes`, where each job had its slot; in a row through one slot each TA would wait for the 3D before |
+| TA timeline and TA fence | none inside one submit, both on six submits | both, always | nothing: his six submits have them too (62 against 69) |
+| check fences | none, or the 3D's alone | none in `sizes` | nothing there; 40 a pass for him where he has them |
+| TA command | +0xa4 counts up by two for each use of a data set; +0xa0 is that set's word | +0xa4 is 0, our word set back before each kick | nothing: the same wait, already over |
+| 3D command | +0x10 is 0, +0x1f0 08000001; twiddled | +0x10 is 1, +0x1f0 10000001: **three colours in the tile**; rows | three colours: unknown, arm T |
+| target's memory | GPU cache mode 3 (0x303) | our process's memory, mode 0 (0x1833), **not cached** | unknown for one tile; more for a full target |
+| all other memory | 0x333, 0x303, 0x103 | the same, from the captures | nothing |
+| the program | nine taps | iOS's, thirteen; larger | little for 72 pixels |
+| **the row** | **behind a long pass: all six wait in the queue** | **the first job on an idle GPU: the way to each job's start may lie between two ends** | **up to all of it** |
+
+By this the likeliest cause is the last line [S]. Against it: `sizes`' distances do not show three quick ones and then a gap, as four TAs ready together would. The kernel also reports ends in bunches: up to 200 apart, 40 a job over a row.
+
+## 6. Taking them off one by one
+
+1. **`$PVRSP/vkrows2`, built; no submit of ours.** His six submits with and without the long pass, with iOS's three colours, and into a target of 780x1740. If his row without the long pass costs 140 and more, measured as `sizes` did, our 176 says nothing against our job.
+2. **`$PVRSP/plug`** (a7648c1598bf253e4's, written): OUR six 8x9 jobs with and without a long job of ours before them, and the times of every kick, TA and 3D. **65 submits of ours:** 5 rounds of 6 plain, 1 long (hostbuf's job, 139 draws, 1.3 ms) and 6 behind it. Limits 5 and 20 ms. Not before 1 is read.
+3. **Only if ours stay over 110 behind the plug:** each arm the row of 2 with one thing changed, no new encoding. 5 rounds of 7 submits an arm: **35 each, 140 for the four,** and 35 for the row of 2 again beside them. The limits are the same, and the first picture that is not Vulkan's ends it.
+
+| arm | changed | field |
 |---|---|---|
-| setting up tiles | 0.16 a tile | **out** |
-| writing the target back | 8x9 has one page; what a flush of the whole cache costs, whatever is in it, is not known | open |
-| the context, written away and read back | in 110 jobs of one session the GPU wrote the fragment context's page once (sess2) | writing: unlikely; reading: open |
-| change of address space (page tables, TLB) | each of our jobs has its own. **Against it:** he has one, and his 8x9 is 256 at the median as logged, some 200 without the stamps | open, not likely all of it |
-| the firmware between two kicks | fits both drivers, and that his price hardly falls as the clock goes up | **most likely** [S] |
+| W | the target mapped with GPU cache mode 3, as his | mapping flags 0x1833 to 0x1b33 |
+| N | no TA fence, no TA timeline | `tl_ta` -1, as his kicks inside one submit |
+| K | the timelines kept from job to job | `SMELT_UI_TIMELINES=1`, there already |
+| O | one colour in the tile | a recorded pass of one colour, cut; only if vkrows2's T says the colours cost |
 
-Not comparable to the letter: his figure has his barriers in it, a mean clock near 600 and other work beside it; ours neither.
+With W the CPU has to see what the GPU's cache holds: the picture is compared only after an invalidate, and a difference there is W's own finding, not a dropped job.
 
-**The run: `$PVRSP/vkrows`, built, not run** (source `pvr/vkrows/`; proposed by a7648c1598bf253e4, arms added here). Vulkan alone, no submit of ours, iOS off, dark. Rows of six passes, 8x9 and 224x112, one draw each, sent while one long pass keeps the GPU busy; from that pass's end to the row's end by the fences, no stamps
-between. Nine rounds of all arms, forwards and backwards in turn. The README there has the expectations and the bars, frozen before the run.
+## 7. The blur chain as one compute kick, on paper
 
-| arm | against | tells |
-|---|---|---|
-| A. six passes in one submit, none reads another, no barrier | `sizes` cut (176, 315) | the price in one address space and one context |
-| B. each reads the one before, barrier from colour output to pixels | A | reading |
-| C. B with a barrier from all commands to all | B | iDroid's barrier: what he could save |
-| D. A as six submits | A | the submit |
-| E. D from two `VkDevice`s in turn | D | the change of address space and context, if the GPU keeps the order: nothing makes it |
-| F. B as six dispatches, one submit | A, by slopes | whether fewer kicks help (rank 4) |
-| G. D, each submit waiting for a fence of the one before; H. the same from two devices in turn | H against G | **the change of address space and context,** the order held |
-| Z. G, waiting at every stage | G | whether a wait at the pixels alone lets the vertices run ahead |
+**What the GPU needs.** vkrows: a dispatch in a row costs nothing beside its pixels, a pass 62 to 78. But for its pixels a dispatch costs more: at 224x112 66 for 25,088, **2.6 for each thousand; his pass some 0.5** (nine taps both). iOS's own program in our pass took 5.5 a thousand. So compute is taken at 2.6 to 5.5, and one kick of it at 70 (rows of one
+dispatch: 53 to 101). *Not explained:* a single dispatch of 224x112 cost only 10 more than one of 8x9 (75 against 65), so part of the 2.6 may be the barrier's where there is more to write. The large levels may then be cheaper than the table says.
 
-A second process logs the driver's calls for one row of each arm: whether two devices have two address spaces, whether passes are joined, and which of the kick's two fences he uses.
+| chain | pixels | as passes, his price | as passes, ours (176) | as one compute kick |
+|---|---|---|---|---|
+| 512x224, all six | 152,880 | 490 | 1,130 and more | 470 to 910: **no gain shown** |
+| its last four (128x56 and smaller) | 9,520 | 280 | 710 | **95 to 120** |
+| 68x72, four | 6,498 | 280 | 705 | **85 to 105** |
+| 104x32, three | 4,368 | 210 | 530 | **80 to 95** |
 
-## 6. Not checked
-- Whether the barriers or the firmware make his fixed price: read in the source, not tried. No capture of ours has iDroid's own rows of passes with times.
+**So the small levels, not the chain:** the two largest levels of 512x224 stay passes. Together 0.4 to 0.5 ms a frame at his price, 1.5 at our 176. If ours come down to his price, this is worth little for its work.
+
+**Which programs can go.**
+- `variable_blur_downsample` (5,708 recorded draws, all levels of the chains): yes, by reading. One draw, one level read by a nearest sampler, no derivatives, nothing blended, target cleared. To be held for every draw: the rectangle covers the whole target, for a dispatch has no clear.
+- `variable_blur_clamp_downsample` (305): could, its source has one level, so the derivatives choose nothing. But 224x112 is dearer as compute.
+- `narrow_blur_*` (808): not looked at for this; large targets, so no gain expected.
+- `variable_blur_frag_lph`: no, it blends into a target it loads. `filter_blur_fragment`: nobody has read it.
+
+**What we know of a compute kick** (COMPUTE-NOTES): our own stream, shared-data programs and command ran right on the phone (luma1, 8,192 of 8,192), with a picture read. Decoded: groups, threads, threadgroup memory, the barrier between dispatches, one to nine DMAs. **Missing:**
+1. *Writing a picture.* No capture has a storage image, nor a level of one, nor BGRA8. This decides everything: our target is iOS's own format.
+2. *More than three dispatches in a kick.* Refused by us; he sent six here, in one kick.
+3. *The program.* iOS's pixel program would have to be compiled as a kernel, with the coordinates computed. We have no compiler of our own for kernels.
+4. *Bit for bit.* The rounding of a storage write against that of the tile's store. If they differ, the way is dead under our bar.
+5. *Order with the passes around it.* A compute kick has a check fence of its own; the next pass would hold back its 3D for it.
+
+**The first step, no submit of ours:** one vendor capture with memory: six dispatches with barriers that write BGRA8 levels, beside the same six as passes, both pictures compared. It answers 1, 2 and 4 at once. It should wait for section 6: the gain is three times as large if our passes stay dear.
+
+## 8. Not checked
+- What makes up his 240 a small pass in iOS: 78 the pass and 52 the barrier in vkrows; the rest (timestamps, other work beside it, the interruptions) is not taken apart.
 - The clock during turns: the step runs did not log it. In joint1 and later it is one median a second, not the clock of a job.
 - What two more full-size passes of a Settings frame draw: run1 does not have that page's rows with 68x72 and 178x208, so the budget's full-size part rests on the kinds joint1, joint3c, kinds1 and joint4 drew.
 - Whether the timestamps' 1.25 falls evenly on small and large passes (section 1 has the bound).
