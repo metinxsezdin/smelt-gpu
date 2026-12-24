@@ -52,8 +52,10 @@ const IMGSTATE: u64 = 0xf0_4000_0000;
 const IND: u64 = 0xed_0000_0000;
 const TEXSTATE: u64 = 0xf0_0000_0000;
 const USC_END: u32 = 0x8000_031c;
-/// The last group of a vertex program, where zeros follow. All four words 0x8000031c with bits 10 and 11 end programs; 0x80000f1c, with both, ends two
-/// of the 61 vertex programs of iOS's passes in the recorded grabs (shadow103), and zeros follow it in all 167 places it is in.
+/// The other three: 0x8000031c with bits 10 and 11. Each ends a program whatever lies behind it: mostly zeros, but where the driver put the program into memory it
+/// used before, what is left of an older one. Of the 471 different programs in 860 kept compiles 30 were read past such a word, and all 30 end there: 28 stand whole
+/// elsewhere, word for word, and behind the other two lies the tail of an older program of the same length (2026-12-24). Read on, a shared program ran into the pixel
+/// program 0x100 behind its start (own8: "program blocks overlap", 944 passes).
 const USC_LAST: [u32; 3] = [0x8000_071c, 0x8000_0b1c, 0x8000_0f1c];
 const HI: [u64; 7] = [0x80, 0xda, 0xe0, 0xeb, 0xec, 0xed, 0xf0];
 const MASK40: u64 = 0xff_ffff_ffff;
@@ -263,7 +265,7 @@ impl<'a> Reach<'a> {
     fn usc_len(&self, a: u64) -> u64 {
         // The longest program seen is a glass background's, over 2 KiB.
         let ws = w(self.s, a, 0x4000).unwrap_or_default();
-        let end = |i: usize| ws[i] == USC_END || (USC_LAST.contains(&ws[i]) && (i + 1 == ws.len() || ws[i + 1] == 0));
+        let end = |i: usize| ws[i] == USC_END || USC_LAST.contains(&ws[i]);
         let gap = ws.windows(8).position(|w| *w == [0; 8]).unwrap_or(ws.len());
         4 * (0..gap).find(|&i| end(i)).map_or(ws.len().min(512), |i| i + 1) as u64
     }
@@ -1457,7 +1459,9 @@ mod tests {
         for (k, last) in [USC_END, USC_LAST[0], USC_LAST[1], USC_LAST[2]].into_iter().enumerate() {
             let mut words = vec![1; 0x400];
             words[0x3cd] = last;
-            words[0x3ce..].fill(0);
+            // Zeros behind it, or what is left of an older program, with an end word of its own.
+            words[0x3ce..].fill(if k % 2 == 0 { 0 } else { 0x5892_4c80 });
+            words[0x3f0] = USC_END;
             s.bufs.push(Buf { va: USC + 0x2000 * k as u64, flags: 0x333, words });
         }
         let len = |s: &Snapshot, a| Reach { s, hits: vec![], seen: HashSet::new(), links: vec![], holes: vec![] }.usc_len(a);

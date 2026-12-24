@@ -592,6 +592,39 @@ mod tests {
         assert!(bad.is_empty(), "{} pages: {bad:#?}", bad.len());
     }
 
+    /// What lies behind a program's end word is not looked at: with an older program's code there, up to the next block, every compile stays the same (own8).
+    #[test]
+    fn leftovers_behind_a_program_are_not_its_own() {
+        let g = grabs();
+        if g.is_empty() {
+            return println!("SKIP: no recorded grabs under $PVRSP");
+        }
+        let (mut filled, mut before) = (0, 0);
+        for d in &g {
+            let n = d.file_name().unwrap().to_string_lossy().into_owned();
+            let mut s = Snapshot::load_tri(d).unwrap();
+            let Ok(f) = vcown::find_programs(&s) else { continue };
+            let compile = |f: &VendorFound| { let mut p = Programs::new(ARENA); p.add(f).map(|c| (c, p.blocks)) };
+            let Ok(want) = compile(&f) else { continue };
+            let mut blocks: Vec<(u64, u64)> = f.links.iter().filter(|l| l.end > l.start && l.start >> 32 == USC >> 32).map(|l| (l.start, l.end)).collect();
+            blocks.sort();
+            blocks.dedup();
+            for (i, &(_, end)) in blocks.iter().enumerate() {
+                let next = blocks.get(i + 1).map_or(u64::MAX, |b| b.0);
+                for a in (end..end.next_multiple_of(0x100).min(next)).step_by(4) {
+                    let Some((b, k)) = s.find(a, 1) else { break };
+                    s.bufs[b].words[k] = 0x5892_4c80;
+                    filled += 1;
+                }
+                before += (next == end.next_multiple_of(0x100)) as u32;
+            }
+            let h = vcown::find_programs(&s).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert!(compile(&h).as_ref() == Ok(&want), "{n}: another compile with leftovers behind its programs");
+        }
+        println!("{filled} words of leftovers behind the programs of {} grabs; {before} programs with the next one right behind", g.len());
+        assert!(filled > 0 && before > 0);
+    }
+
     /// The driver's places of a compile's programs may lie where ours go: every block must still arrive whole (step3h, 2026-12-23: 66 pictures wrong).
     #[test]
     fn programs_arrive_whole_where_the_drivers_lie_in_the_arena() {
