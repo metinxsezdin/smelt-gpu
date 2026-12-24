@@ -47,9 +47,16 @@ impl Ring {
         (whole && len > 0 && offset.is_multiple_of(16) && end <= block.len() as u64).then_some(Ring { block, offset, len })
     }
 
-    /// `n` of its bytes from `from` on, as they are now.
+    /// Where it lies, without a hold of the memory: for who keeps the place and not the bytes, as a kept job does (`uipass::Kept`). iOS's release of its memory waits for every hold there is.
+    pub fn place(&self) -> Ring {
+        // SAFETY: no address is given; `read` and `clean` take it for none.
+        let block = self.block.block().map_or_else(|| Arc::clone(&self.block), |n| Arc::new(unsafe { HostRegion::of_block(std::ptr::null_mut(), self.block.len(), n, ()) }));
+        Ring { block, ..self.clone() }
+    }
+
+    /// `n` of its bytes from `from` on, as they are now. None: not in it, or its memory is not held ([`place`](Self::place)).
     pub fn read(&self, from: u64, n: u64) -> Option<Vec<u8>> {
-        if from.checked_add(n)? > self.len { return None }
+        if from.checked_add(n)? > self.len || self.block.ptr().is_null() { return None }
         let mut v = vec![0u8; n as usize];
         // SAFETY: within the block (`new`), which is mapped as long as `block` lives; iOS may write it meanwhile, so it is copied out by a plain copy and looked at only then, as the hook does.
         unsafe { std::ptr::copy_nonoverlapping(self.block.ptr().add((self.offset + from) as usize), v.as_mut_ptr(), n as usize) }
@@ -58,6 +65,7 @@ impl Ring {
 
     /// Writes the CPU's lines of it back to memory.
     pub fn clean(&self) {
+        if self.block.ptr().is_null() { return }
         // SAFETY: within the block, as above.
         clean(unsafe { self.block.ptr().add(self.offset as usize) }, self.len as usize)
     }
@@ -119,15 +127,21 @@ mod tests {
 
     #[test]
     fn a_buffer_at_the_end_of_its_block_is_copied() {
-        let (b, _) = block(7, 0x4000);
+        let (b, held) = block(7, 0x4000);
         let ok = |offset, len| Ring::new(b.clone(), offset, len).is_some();
         // A page of the block must follow; it begins at a multiple of 16; none is empty.
         assert!(ok(0x40, 0x100) && ok(0, 0x3000) && !ok(0, 0x3001) && !ok(0x3000, 0x10) && !ok(8, 0x100) && !ok(0, 0) && !ok(u64::MAX - 0x10, 0x100));
         // SAFETY: never read.
         assert!(Ring::new(Arc::new(unsafe { HostRegion::new(b.ptr(), 0x4000, None) }), 0, 16).is_none(), "no block");
         write(&b, 0x40, &[1, 2, 3, 4]);
-        let r = Ring::new(b, 0x40, 4).unwrap();
+        let r = Ring::new(b.clone(), 0x40, 4).unwrap();
         assert_eq!((r.read(1, 3), r.read(1, 4), r.read(u64::MAX, 2)), (Some(vec![2, 3, 4]), None, None));
+        // Its place alone: the same buffer, no bytes, and nobody is kept by it.
+        let place = r.place();
+        assert!(place == r && place.read(0, 4).is_none() && Ring::new(place.block.clone(), 0x40, 4).is_none());
+        place.clean();
+        drop((r, b));
+        assert_eq!(held.strong_count(), 0);
     }
 
     /// iOS's recorded passes with their buffers in two blocks of iOS's memory, changing places and bytes from job to job, made anew and out of kept jobs, through two slots: the job is the one with the

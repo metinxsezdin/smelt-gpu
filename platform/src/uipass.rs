@@ -523,6 +523,10 @@ impl Outside {
         v.dedup();
         v
     }
+    /// The same places, without a hold of iOS's memory.
+    fn places(&self) -> Outside {
+        Outside { buffers: self.buffers.iter().map(|(i, (va, r))| (*i, (*va, r.place()))).collect(), ..self.clone() }
+    }
     /// The bytes of the pass's buffer `i`.
     fn len(&self, ui: &Ui, i: usize) -> Option<u64> {
         self.buffers.get(&i).map(|b| b.1.len).or_else(|| ui.buffers.get(i).map(|b| b.len() as u64))

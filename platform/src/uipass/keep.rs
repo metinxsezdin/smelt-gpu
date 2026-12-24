@@ -45,7 +45,7 @@ impl Kept {
         let places = job.built.blocks.iter().map(|b| place(b.va, b.words.len())).collect::<Option<Vec<_>>>().ok_or_else(|| other("a block in two buffers"))?;
         let images = place(IMAGES + 0x20 * IMAGE_FIRST as u64, 8 * ui.textures.len()).ok_or_else(|| other("the images"))?;
         let Drawn { elements, zero_pages, .. } = drawn(ui, outside, &job.buffers, None, &which)?;
-        Ok(Kept { ui: ui.clone(), outside: outside.clone(), stamp: pipes.programs.stamp, which, places, images, elements, zero_pages, wrote: Vec::new(), job })
+        Ok(Kept { ui: ui.clone(), outside: outside.places(), stamp: pipes.programs.stamp, which, places, images, elements, zero_pages, wrote: Vec::new(), job })
     }
 
     /// Makes it the job of `ui`. After an error it is of no more use. `data`: also what the pass's buffers hold; without it they are as they were, and only their addresses count.
@@ -130,7 +130,7 @@ impl Kept {
         self.ui.buffers.clone_from(&ui.buffers);
         self.ui.textures.clone_from(&ui.textures);
         self.ui.samplers.clone_from(&ui.samplers);
-        self.outside.clone_from(outside);
+        self.outside = outside.places();
         Ok(())
     }
 
