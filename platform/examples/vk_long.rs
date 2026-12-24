@@ -1,6 +1,6 @@
 // vk_long: does a queue of Vulkan's bear a long wait for a fence of ours, and does our kick wait for a fence of Vulkan's? Run on the phone only with iOS shut down. After vk_wait (vkw3).
 //
-//   vk_long [--dry] PM4DIR DISPLAYDIR
+//   vk_long [--dry] [--30ms] PM4DIR DISPLAYDIR
 //
 // Three memories: S, which our recorded display job samples, and T, which it draws into, both dma-bufs made for this test, and one the CPU reads. Two pictures, `old` and `new`, differ in every
 // pixel. First our job is drawn from each while nothing else runs: what comes of `old` and of `new` is known then, and how long it takes. A round of N ms:
@@ -13,13 +13,14 @@
 //   b  the first queue's submit ended after our 3D, and copied T finished: every pixel as drawn from `new`;
 //   c  the ordinary submits on both queues end without an error, each in its usual time (three times that, or 2 ms more);
 //   d  no call of Vulkan's fails, and no fence ends with an error. The kernel's log is looked at from outside (vkl.sh); this program cannot vouch for it.
-// vkl1 (2026-12-24) ended in the first round: our 3D came 5.8 ms after our TA, not 0.3 to 0.5, past the executor's 5 ms. So here a job of ours has 30 ms from the end of what it waited for
-// (Vulkan shares the GPU; real hangs took 55 to 70), how long it took is always said, and the times of all of Vulkan's submits too, however a round ends. And the first round is done twice: first
+// vkl1 (2026-12-24) ended in the first round: our 3D came 5.8 ms after our TA, not 0.3 to 0.5, past the executor's 5 ms from the end of what it
+// waited for. That limit stays; `--30ms` makes it 30, for this tool alone and only on the user's word (Vulkan shares the GPU; real hangs took 55 to 70). A job past it ends the program and nothing
+// more is sent, but what is already there is read: the times of all submits, and the first queue's copy of T, which answer (a) and (b) for that round. And the first round is done twice: first
 // with the first queue's submit sent only when our job is over (a control: that queue does not stand), then as it is meant. If only the second is slow, that submit is what our 3D waits behind.
 // Rounds of about 5, 20 and 66 ms, each only after a good one, each as long as the speed of the one before says. How long the first queue really stood is measured, and a round counts only from
 // 3, 14 and 60 ms on: less says nothing about 60. The first that is not good ends the program, and nothing is freed. No retry.
 //
-// Exit: 0 all three good; 5 a round was not (its points are named); 6 says nothing: the long work was over too early, or the queue stood too short; 2 usage or refused (nothing sent); 3 refused or an error; 4 our job hung.
+// Exit: 0 all three good; 5 a round was not (its points are named); 6 says nothing: the long work was over too early, or the queue stood too short; 2 usage or refused (nothing sent); 3 refused or an error; 4 our job hung; 7 our job ended past our limit, (a) and (b) are said.
 
 use smelt_cmd::desc::{Desc, Format, Target, Tiling};
 use smelt_cmd::snap::Snapshot;
@@ -32,12 +33,11 @@ use smelt_platform::{ExecError, HostRegion, PvrExecutor};
 use std::path::Path;
 use std::sync::Arc;
 
-const USAGE: &str = "vk_long [--dry] PM4DIR DISPLAYDIR";
+const USAGE: &str = "vk_long [--dry] [--30ms] PM4DIR DISPLAYDIR";
 /// What a round aims at, and how long the first queue must really have stood for it to count; 0: the control, where it does not.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const ROUNDS_MS: [(i64, i64); 4] = [(5, 0), (5, 3), (20, 14), (66, 60)];
-/// How long a job of ours may take from the end of what it waited for, in microseconds. This tool's alone.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+/// `--30ms`: how long a job of ours may take from the end of what it waited for, in microseconds.
 const LIMIT_US: u64 = 30_000;
 /// So much longer than our TA takes the long work must have been open when our kick returned, in microseconds.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -445,6 +445,17 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
         println!("from the first submit of {n} copies: our kick at {} us, our 3D's fence {:?} us", us(kicked), mine.as_ref().and_then(|f| kernel.signalled_at(f.as_raw_fd())).map(us));
         for (i, s) in sent.iter().enumerate() { println!("  second queue's submit {}: sent {} us, done {:?} us", i + 1, us(s.at), done_at(&kernel, s).map(us)) }
         if let Some(s) = &first { println!("  first queue's submit: {:?}", s.as_ref().map(|s| (us(s.at), done_at(&kernel, s).map(us)))) }
+        if let Err(ExecError::Hang { timed_out: false, timing, .. }) = &waited {
+            // It ended, but late: nothing more is sent. The first queue's submit was on its way before, and what it copied is there.
+            if let Some(Ok(s)) = &first && let (Ok(end), Ok(long), Some(d3)) = (done_at(&kernel, s), done_at(&kernel, work), mine.as_ref().and_then(|f| kernel.signalled_at(f.as_raw_fd()))) {
+                let (mut new, mut old) = (0, 0);
+                for i in 0..words { let w = vk.word(2, i); if w == drawn[1][i] { new += 1 } else if w == drawn[0][i] { old += 1 } }
+                println!("a: our TA ended {} us after the long work's end; b: the first queue's submit ended {} us after our 3D; its copy: {new} pixels as drawn from new, {old} from old, {} neither",
+                    us(kicked + 1000 * timing.ta_us) - us(long), (end as i64 - d3 as i64) / 1000, words - new - old);
+            }
+            println!("RESULT: OUR LIMIT ended it at {ms} ms: our job took too long, but it ended");
+            return Ok(7);
+        }
         waited.map_err(ours)?;
         let first = match (first, take) { (Some(s), _) => s, (None, Some(r)) => vk.send(r, None), _ => Err("no submit for the first queue".into()) }.map_err(v)?;
         let end = done_at(&kernel, &first).map_err(v)?;
@@ -477,7 +488,8 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
 fn run() -> Result<i32, (i32, String)> {
     let u = |e: String| (2, e);
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (is_dry, paths): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--dry");
+    let (long, args): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--30ms");
+    let (is_dry, paths): (Vec<&String>, Vec<&String>) = args.into_iter().partition(|a| *a == "--dry");
     let [pm4, display] = paths[..] else { return Err(u(USAGE.into())) };
     let pm4 = Path::new(pm4);
     let mut base = IosBase::load_pm4(pm4).map_err(u)?;
@@ -486,7 +498,7 @@ fn run() -> Result<i32, (i32, String)> {
     let shown = uireplay::second(&mut make()?, &Snapshot::load_tri(Path::new(display)).map_err(u)?, &mut |l| println!("{l}")).map_err(u)?;
     if shown.desc.layout.image_size != uireplay::PAGES || shown.desc.target.row_pitch() as usize != uireplay::ROW { return Err(u("refused: the display's job has a target of another size".into())) }
     let mut exec = make()?.exec;
-    { let e = Arc::get_mut(&mut exec).ok_or_else(|| u("somebody else holds the executor".into()))?; (e.hang_us, e.total_us) = (LIMIT_US, LIMIT_US); }
+    if !long.is_empty() { let e = Arc::get_mut(&mut exec).ok_or_else(|| u("somebody else holds the executor".into()))?; (e.hang_us, e.total_us) = (LIMIT_US, LIMIT_US); }
     let exec = std::mem::ManuallyDrop::new(exec);
     if !is_dry.is_empty() {
         // On the recorder, which says that each file has 1 MiB and that every fence is done: the job is laid out and sent, and a kick behind a file that is done is refused by name.
