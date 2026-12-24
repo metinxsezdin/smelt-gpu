@@ -2,6 +2,9 @@
 // levels, behind our last fence (SHARED-TARGETS.md, "Where the other passes land"). Run on the phone only with iOS shut down.
 //
 //   vk_land [--dry] PM4DIR JOB0 JOB1 JOB3
+//   vk_land [--dry] --over PM4DIR JOB
+//
+// The second form is a proof of its own, of images that lie over the same bytes ([`over`]); all below is about the first.
 //
 // JOB0, JOB1, JOB3: recorded passes of iOS's blur chain, dumps of SMELT_UI_DUMP with Vulkan's picture: 68x72, 34x36 and 8x9, the sizes of levels 0, 1 and 3 of its image. No dump
 // has 17x18: level 2 gets that much of JOB1's picture.
@@ -25,7 +28,7 @@ use smelt_platform::uisession::{Beside, Job, Landing, LandingBuffer};
 use smelt_platform::{uifence, uireplay};
 use std::path::Path;
 
-const USAGE: &str = "vk_land [--dry] PM4DIR JOB0 JOB1 JOB3";
+const USAGE: &str = "vk_land [--dry] PM4DIR JOB0 JOB1 JOB3 | vk_land [--dry] --over PM4DIR JOB";
 const LEVELS: usize = 4;
 const SIZE: (usize, usize) = (68, 72);
 /// What each level holds before a case, and each buffer. No picture here has a pixel of any (checked).
@@ -103,9 +106,118 @@ fn ours(exec: &PvrExecutor, jobs: &[(&Desc, &Snapshot, &Landing)], behind: &mut 
     Ok(ends)
 }
 
+/// Two thirds of iOS's targets that are not shared lie in heaps, over bytes that other textures have too (step3k). Three images in one memory, as in iOS's Settings: A 512x224 with 6 levels, B 178x208 and
+/// C 104x32 with 3 levels, both inside A's bytes and not over each other; before, between and behind them bytes that are no image's. JOB is one recorded pass of iOS's into 780x1740, not loaded, with Vulkan's
+/// picture of it: every level of every image gets a piece of that picture from another place, so the landing's offset is tested too.
+///
+/// Twice, with other pieces the second time, for a heap is used again and again: first B and C land and then A over them; then A, C and B in one group, in the order of iOS's passes. After each group the images that
+/// were landed last must be their pieces, on every level. What lay there before is destroyed by rule, and is not looked at. **But no byte outside the bytes Vulkan says the group's images need may change:** the
+/// memory is read raw before and after each group.
+mod over {
+    use super::{Path, words};
+
+    /// (width, height, levels) of A, B and C.
+    pub const IMAGES: [(u32, u32, u32); 3] = [(512, 224, 6), (178, 208, 1), (104, 32, 3)];
+    /// The groups of a round, by image; the last of a group that overlaps an earlier one is what remains.
+    pub const GROUPS: [&[usize]; 3] = [&[1, 2], &[0], &[0, 2, 1]];
+    /// Those whose picture is there after a group.
+    pub const SEEN: [&[usize]; 3] = [&[1, 2], &[0], &[2, 1]];
+    pub const ROUNDS: usize = 2;
+    pub const ROW: usize = 780;
+    /// Bytes ahead of A and behind it that are no image's.
+    pub const GUARD: u64 = 0x1_0000;
+
+    pub fn side(image: usize, level: u32) -> (usize, usize) {
+        let (w, h, _) = IMAGES[image];
+        ((w >> level).max(1) as usize, (h >> level).max(1) as usize)
+    }
+
+    /// Where in the picture an image's level is taken from in a round: (x, y), each another.
+    pub fn from(round: usize, image: usize, level: u32) -> (usize, usize) {
+        let k = round * 10 + [0, 6, 7][image] + level as usize;
+        ((37 * k) % (ROW - 512), 90 + 67 * k)
+    }
+
+    pub fn piece(picture: &[u32], round: usize, image: usize, level: u32) -> Vec<u32> {
+        let ((x, y), (w, h)) = (from(round, image, level), side(image, level));
+        (y..y + h).flat_map(|y| picture[y * ROW + x..y * ROW + x + w].iter().copied()).collect()
+    }
+
+    /// Where the three lie: A behind the guard, B and C inside A's bytes, each at a multiple of what Vulkan asks. `needs`: (bytes, alignment). None: they do not fit so.
+    pub fn places(needs: [(u64, u64); 3]) -> Option<[u64; 3]> {
+        let up = |x: u64, a: u64| x.next_multiple_of(a.max(1));
+        let a = up(GUARD, needs[0].1);
+        // Not at its first byte, so that something of A's lies ahead of B too.
+        let b = up(a + 0x1000, needs[1].1);
+        let c = up(b + needs[1].0 + 0x1000, needs[2].1);
+        (c + needs[2].0 <= a + needs[0].0).then_some([a, b, c])
+    }
+
+    /// The bytes that differ outside of the images of `group`, and the first of them.
+    pub fn strayed(before: &[u8], after: &[u8], group: &[usize], at: [u64; 3], needs: [(u64, u64); 3]) -> (usize, Option<usize>) {
+        let its = |i: usize| group.iter().any(|&k| (at[k]..at[k] + needs[k].0).contains(&(i as u64)));
+        let mut bad = (0..before.len().max(after.len())).filter(|&i| !its(i) && before.get(i) != after.get(i));
+        let first = bad.next();
+        (first.is_some() as usize + bad.count(), first)
+    }
+
+    /// JOB's picture, or why it cannot show anything.
+    pub fn picture(job: &Path) -> Result<Vec<u32>, String> {
+        let p = words(&std::fs::read(job.join("vulkan.bgra")).map_err(|e| format!("{}/vulkan.bgra: {e}", job.display()))?);
+        if p.len() != ROW * 1740 { return Err(format!("refused: {} has {} pixels, not 780x1740", job.display(), p.len())) }
+        let mut all: Vec<Vec<u32>> = vec![];
+        for round in 0..ROUNDS {
+            for (i, &(.., levels)) in IMAGES.iter().enumerate() {
+                for l in 0..levels {
+                    let q = piece(&p, round, i, l);
+                    if q.iter().collect::<std::collections::BTreeSet<_>>().len() < 8 { return Err(format!("refused: the piece for image {i}, level {l} has under 8 colours")) }
+                    if all.contains(&q) { return Err(format!("refused: two pieces are alike, image {i}, level {l}")) }
+                    all.push(q);
+                }
+            }
+        }
+        Ok(p)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn images_over_the_same_bytes() {
+        use over::*;
+        // As large as their texels alone, padded to powers of two as the vendor's.
+        let needs = [(4 * (512 * 256 * 4 / 3 + 64), 0x1000), (4 * 256 * 256, 0x1000), (4 * (128 * 32 * 4 / 3 + 64), 0x1000)].map(|(n, a): (u64, u64)| (n.next_multiple_of(a), a));
+        let at = places(needs).unwrap();
+        assert!(at[0] >= GUARD && at[1] > at[0] && at[1] + needs[1].0 <= at[2] && at[2] + needs[2].0 <= at[0] + needs[0].0, "{at:x?}");
+        assert!(at.iter().zip(needs).all(|(a, n)| a % n.1 == 0));
+        assert_eq!(places([needs[0], (needs[0].0, 0x1000), needs[2]]), None);
+        // Every piece lies in the picture, and no two are alike in a picture without two equal pixels.
+        let p: Vec<u32> = (0..780 * 1740).collect();
+        let mut all = std::collections::BTreeSet::new();
+        for round in 0..ROUNDS {
+            for (i, &(.., levels)) in IMAGES.iter().enumerate() {
+                for l in 0..levels {
+                    let ((x, y), (w, h)) = (from(round, i, l), side(i, l));
+                    assert!(x + w <= ROW && y + h <= 1740, "round {round}, image {i}, level {l}: {x}, {y}");
+                    assert!(all.insert(piece(&p, round, i, l)));
+                }
+            }
+        }
+        // What remains of a group is no image that a later one of it lies over.
+        for (group, seen) in GROUPS.iter().zip(SEEN) {
+            for &i in seen { assert!(group.contains(&i) && (i != 0 || group.last() == Some(&0))) }
+        }
+        // One byte is seen on either side of an image's, and none of its own.
+        let len = (at[0] + needs[0].0 + GUARD) as usize;
+        let before = vec![7u8; len];
+        let one = |i: u64, group: &[usize]| { let mut b = before.clone(); b[i as usize] = 8; strayed(&before, &b, group, at, needs) };
+        for (i, group, bad) in [(at[1] - 1, &[1, 2][..], true), (at[1], &[1, 2], false), (at[1] + needs[1].0 - 1, &[1, 2], false), (at[1] + needs[1].0, &[1, 2], true), (at[0] - 1, &[0], true),
+            (at[1], &[0], false), (at[0] + needs[0].0, &[0, 2, 1], true), (len as u64 - 1, &[0], true)] {
+            assert_eq!(one(i, group), if bad { (1, Some(i as usize)) } else { (0, None) }, "byte {i:#x} of {group:?}");
+        }
+    }
 
     fn made() -> [Vec<u32>; 3] {
         [0, 1, 3].map(|l| { let (w, h) = side(l); (0..w * h).map(|i| (l as u32 + 1) << 24 | i as u32).collect() })
@@ -175,6 +287,19 @@ mod vulkan {
         /// Nanoseconds of a tick.
         period: f64,
         timed: Vec<vk::Image>,
+        types: vk::PhysicalDeviceMemoryProperties,
+    }
+
+    /// Three images in one memory (`super::over`), a buffer over all of it, and where it is read back to.
+    pub struct Heap {
+        images: [vk::Image; 3],
+        pub at: [u64; 3],
+        pub needs: [(u64, u64); 3],
+        raw: vk::Buffer,
+        out: vk::Buffer,
+        read: *const u8,
+        /// The memory's bytes; behind them in `out` lie the images' levels, rows without gaps.
+        pub len: u64,
     }
 
     fn e(what: &'static str) -> impl Fn(vk::Result) -> String { move |r| format!("{what}: {r:?}") }
@@ -260,7 +385,7 @@ mod vulkan {
                     semaphore: device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(e("vkCreateSemaphore"))?,
                     semaphore_fd: khr::external_semaphore_fd::Device::new(&instance, &device),
                     queries: device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * REPEATS), None).map_err(e("vkCreateQueryPool"))?,
-                    _entry: entry, _instance: instance, device, family, targets, shared, image, one, fill, out, read, period, timed,
+                    _entry: entry, _instance: instance, device, family, targets, shared, image, one, fill, out, read, period, timed, types,
                 })
             }
         }
@@ -374,6 +499,102 @@ mod vulkan {
             (at(l) / 4..at(l + 1) / 4).map(|i| unsafe { self.read.add(i as usize).read_volatile() }).collect()
         }
 
+        fn kind(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32, String> {
+            (0..self.types.memory_type_count).find(|&i| bits & 1 << i != 0 && self.types.memory_types[i as usize].property_flags.contains(flags)).ok_or(format!("no memory type of {bits:#x} with {:#x}", flags.as_raw()))
+        }
+
+        pub fn heap(&self) -> Result<Heap, String> {
+            use super::over::{GUARD, IMAGES, places};
+            // SAFETY: every object is made of live ones, with the structures its call names.
+            unsafe {
+                let views = [FORMAT, vk::Format::B8G8R8A8_SRGB];
+                let mut images = [vk::Image::null(); 3];
+                for (i, &(w, h, levels)) in images.iter_mut().zip(&IMAGES) {
+                    let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&views);
+                    let usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+                    *i = self.device.create_image(&vk::ImageCreateInfo::default().flags(vk::ImageCreateFlags::MUTABLE_FORMAT).image_type(vk::ImageType::TYPE_2D).format(FORMAT).extent(vk::Extent3D { width: w, height: h, depth: 1 })
+                        .mip_levels(levels).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(usage).push_next(&mut list), None).map_err(e("vkCreateImage, heap"))?;
+                }
+                let asked = images.map(|i| self.device.get_image_memory_requirements(i));
+                let needs = asked.map(|n| (n.size, n.alignment));
+                let at = places(needs).ok_or(format!("refused: three images that need {needs:x?} do not lie as this test wants them"))?;
+                let len = (at[0] + needs[0].0 + GUARD).next_multiple_of(0x1000);
+                let raw = self.device.create_buffer(&vk::BufferCreateInfo::default().size(len).usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST), None).map_err(e("vkCreateBuffer, heap"))?;
+                let whole = self.device.get_buffer_memory_requirements(raw);
+                let bits = asked.iter().fold(whole.memory_type_bits, |b, n| b & n.memory_type_bits);
+                let memory = self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(whole.size.max(len)).memory_type_index(self.kind(bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?), None).map_err(e("vkAllocateMemory, heap"))?;
+                self.device.bind_buffer_memory(raw, memory, 0).map_err(e("vkBindBufferMemory, heap"))?;
+                for (i, a) in images.iter().zip(at) { self.device.bind_image_memory(*i, memory, a).map_err(e("vkBindImageMemory, heap"))? }
+                let size = len + (0..3).map(|i| Self::bytes_of(i)).sum::<u64>();
+                let out = self.device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST), None).map_err(e("vkCreateBuffer"))?;
+                let n = self.device.get_buffer_memory_requirements(out);
+                let seen = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+                let index = self.kind(n.memory_type_bits, seen | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|_| self.kind(n.memory_type_bits, seen))?;
+                let memory = self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(n.size).memory_type_index(index), None).map_err(e("vkAllocateMemory"))?;
+                self.device.bind_buffer_memory(out, memory, 0).map_err(e("vkBindBufferMemory"))?;
+                let read = self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(e("vkMapMemory"))? as *const u8;
+                Ok(Heap { images, at, needs, raw, out, read, len })
+            }
+        }
+
+        fn bytes_of(image: usize) -> u64 { (0..super::over::IMAGES[image].2).map(|l| { let (w, h) = super::over::side(image, l); 4 * (w * h) as u64 }).sum() }
+
+        /// The images of `lands`, one after the other, all levels of each, their pieces for `round` out of the first of our targets. Behind `after`, if there is one.
+        pub fn group(&self, heap: &Heap, round: usize, lands: &[usize], after: Option<OwnedFd>) -> Result<(), String> {
+            use super::over::{IMAGES, from, side};
+            let into = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+            self.send(after, |c| {
+                self.hand(c, false);
+                for &i in lands {
+                    // As rt lands a level: what it held is not kept, so nothing is asked of its layout.
+                    self.barrier(c, heap.images[i], vk::ImageLayout::UNDEFINED, into);
+                    let regions: Vec<_> = (0..IMAGES[i].2).map(|l| { let ((x, y), (w, h)) = (from(round, i, l), side(i, l)); region(l, (w as u32, h as u32), 4 * (y * ROW as usize + x) as u64, ROW) }).collect();
+                    // SAFETY: the pieces lie in our target and the levels in the image, which is in the layout named.
+                    unsafe { self.device.cmd_copy_buffer_to_image(c, self.shared[0], heap.images[i], into, &regions) };
+                    self.barrier(c, heap.images[i], into, vk::ImageLayout::GENERAL);
+                }
+                self.hand(c, true);
+            })
+        }
+
+        /// Fills all of the heap's memory with bytes of no image.
+        pub fn fill(&self, heap: &Heap) -> Result<(), String> {
+            // SAFETY: the buffer is live, and nothing uses the memory now.
+            self.send(None, |c| unsafe { self.device.cmd_fill_buffer(c, heap.raw, 0, vk::WHOLE_SIZE, OLD) })?;
+            self.idle()
+        }
+
+        /// The heap's bytes, and every level of the images of `seen`, in their order.
+        pub fn look(&self, heap: &Heap, seen: &[usize]) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+            use super::over::{IMAGES, side};
+            let (home, out) = (vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            self.send(None, |c| {
+                let all = vk::PipelineStageFlags::ALL_COMMANDS;
+                let memory = |from, to| [vk::MemoryBarrier::default().src_access_mask(from).dst_access_mask(to)];
+                // SAFETY: as in `group`; the raw bytes are only read, so the images keep what they hold.
+                unsafe {
+                    self.device.cmd_pipeline_barrier(c, all, all, vk::DependencyFlags::empty(), &memory(vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::MEMORY_READ), &[], &[]);
+                    self.device.cmd_copy_buffer(c, heap.raw, heap.out, &[vk::BufferCopy::default().size(heap.len)]);
+                }
+                let mut offset = heap.len;
+                for &i in seen {
+                    self.barrier(c, heap.images[i], home, out);
+                    let regions: Vec<_> = (0..IMAGES[i].2).map(|l| { let (w, h) = side(i, l); let r = region(l, (w as u32, h as u32), offset, 0); offset += 4 * (w * h) as u64; r }).collect();
+                    // SAFETY: as above.
+                    unsafe { self.device.cmd_copy_image_to_buffer(c, heap.images[i], out, heap.out, &regions) };
+                    self.barrier(c, heap.images[i], out, home);
+                }
+                // SAFETY: as above.
+                unsafe { self.device.cmd_pipeline_barrier(c, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &memory(vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::HOST_READ), &[], &[]) };
+            })?;
+            self.idle()?;
+            // SAFETY: inside the mapping, which stays; the queue is idle.
+            let bytes = |at: u64, n: usize| unsafe { std::slice::from_raw_parts(heap.read.add(at as usize), n) }.to_vec();
+            let mut offset = heap.len;
+            let levels = seen.iter().flat_map(|&i| (0..IMAGES[i].2).map(move |l| side(i, l))).map(|(w, h)| { let b = bytes(offset, 4 * w * h); offset += b.len() as u64; b }).collect();
+            Ok((bytes(0, heap.len as usize), levels))
+        }
+
         /// The copies into image `k` of [`TIMED`] alone, all its levels in one group, sixteen times: microseconds, in order of size. None: nothing between the timestamps.
         pub fn time(&self, k: Option<usize>) -> Result<Vec<f64>, String> {
             let into = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
@@ -425,27 +646,107 @@ fn clock() -> String {
     std::fs::read_to_string("/sys/class/devfreq/34f00000.gpu0/cur_freq").ok().and_then(|s| s.trim().parse::<u64>().ok()).map_or("not readable".into(), |hz| format!("{} MHz", hz / 1_000_000))
 }
 
+/// A recorded job that this kicker finished: its Desc and words. One that loads its target is refused: it would need its earlier picture there.
+fn known(d: &Path, kicker: &mut ReplayKicker) -> Result<(Desc, Snapshot), String> {
+    let s = Snapshot::load_tri(d)?;
+    let known = uireplay::known(kicker, &s, BGRA8, &mut |l| println!("{l}")).ok_or_else(|| format!("refused: {}: not a job this kicker finished", d.display()))?;
+    if known.load { return Err(format!("refused: {} loads its target", d.display())) }
+    let bytes = known.desc.layout.image_size;
+    if bytes != uireplay::PAGES || known.desc.target.row_pitch() as usize != uireplay::ROW { return Err(format!("refused: {} has {bytes:#x} bytes in rows of {}", d.display(), known.desc.target.row_pitch())) }
+    Ok((known.desc, s))
+}
+
+/// The second form: [`over`].
+fn run_over(is_dry: bool, pm4: &Path, job: &Path) -> Result<i32, (i32, String)> {
+    let u = |e: String| (2, e);
+    let picture = over::picture(job).map_err(u)?;
+    let mut base = IosBase::load_pm4(pm4).map_err(u)?;
+    base.size = TARGET;
+    let make = || if is_dry { dry(pm4, &base) } else { ReplayKicker::for_pm4(pm4, &base) }.map_err(u);
+    let (desc, snap) = known(job, &mut make()?).map_err(u)?;
+    println!("{} submits of ours, one a round; {} groups of copies a round", over::ROUNDS, over::GROUPS.len());
+    if is_dry {
+        let mut d = desc.clone();
+        d.layout.image_size = 0x10_0000;
+        let exec = std::mem::ManuallyDrop::new(make()?.exec);
+        let mut buffer = LandingBuffer::made(90, std::sync::Arc::new(()));
+        for round in 0..over::ROUNDS {
+            let landing = buffer.next().ok_or_else(|| u("the buffer is still held".into()))?;
+            ours(&exec, &[(&d, &snap, &landing)], &mut |_, _| Ok(())).map_err(|e| u(format!("round {round}: {e:?}")))?;
+        }
+        println!("dry: nothing is sent");
+        return Ok(0);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (&picture, desc, snap);
+        Err(u("only --dry works here".into()))
+    }
+    #[cfg(target_os = "android")]
+    {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        let v = |e: String| (3, e);
+        // Kept for good: the process ends after the test, and after an error nothing may be freed.
+        let vk = std::mem::ManuallyDrop::new(vulkan::Vulkan::new(uireplay::PAGES).map_err(v)?);
+        let heap = std::mem::ManuallyDrop::new(vk.heap().map_err(v)?);
+        println!("clock {}; the images need {:x?} (bytes, alignment) and lie at {:x?} of {:#x}", clock(), heap.needs, heap.at, heap.len);
+        let mut d = desc.clone();
+        d.layout.image_size = std::io::Seek::seek(&mut std::fs::File::from(vk.targets[0].try_clone().map_err(|e| v(e.to_string()))?), std::io::SeekFrom::End(0)).map_err(|e| v(format!("the size of Vulkan's dma-buf: {e}")))?;
+        if d.layout.image_size < uireplay::PAGES || d.layout.image_size % 0x1000 != 0 { return Err(v("refused: Vulkan's dma-buf is not whole pages of at least the picture".into())) }
+        let exec = std::mem::ManuallyDrop::new(make()?.exec);
+        // The descriptor is `vk`'s, which stays for good.
+        let mut buffer = LandingBuffer::made(vk.targets[0].as_raw_fd(), std::sync::Arc::new(()));
+        vk.fill(&heap).map_err(v)?;
+        for round in 0..over::ROUNDS {
+            // Vulkan was waited for (`idle`) after its last copy out of it.
+            let landing = buffer.next().ok_or_else(|| v("the buffer is still held".into()))?;
+            let mut before = vk.look(&heap, &[]).map_err(v)?.0;
+            let mut sent = Err("Vulkan was not reached".to_string());
+            let ran = ours(&exec, &[(&d, &snap, &landing)], &mut |exec, last| {
+                // SAFETY: a dup made for the caller.
+                sent = vk.group(&heap, round, over::GROUPS[0], Some(unsafe { OwnedFd::from_raw_fd(exec.ui_fence(last)?) }));
+                Ok(())
+            });
+            ran.map_err(|e| (if matches!(e, ExecError::Hang { .. }) { 4 } else { 3 }, format!("round {round}: our job: {e:?}")))?;
+            sent.map_err(v)?;
+            for (g, (group, seen)) in over::GROUPS.iter().zip(over::SEEN).enumerate() {
+                if g > 0 { vk.group(&heap, round, group, None).map_err(v)? }
+                vk.idle().map_err(v)?;
+                let (after, levels) = vk.look(&heap, seen).map_err(v)?;
+                let mut bad = 0;
+                for ((i, l), got) in seen.iter().flat_map(|&i| (0..over::IMAGES[i].2).map(move |l| (i, l))).zip(&levels) {
+                    let (n, first) = wrong(&over::piece(&picture, round, i, l), &words(got));
+                    println!("  round {round}, group {group:?}: image {i}, level {l}: {n} texels wrong{}", first.map_or(String::new(), |(k, a, b)| format!("; the first is {k}: {b:#010x}, not {a:#010x}")));
+                    bad += n;
+                }
+                let (n, first) = over::strayed(&before, &after, group, heap.at, heap.needs);
+                println!("  round {round}, group {group:?}: {n} bytes changed outside the images of the group{}", first.map_or(String::new(), |i| format!("; the first at {i:#x}")));
+                if bad + n > 0 {
+                    println!("RESULT: WRONG in round {round}, group {group:?}: {bad} texels, {n} bytes outside");
+                    return Ok(5);
+                }
+                before = after;
+            }
+        }
+        println!("RESULT: RIGHT: what was landed last is there on every level, and no byte outside the images of a group changed");
+        println!("clock {}", clock());
+        Ok(0)
+    }
+}
+
 fn run() -> Result<i32, (i32, String)> {
     let u = |e: String| (2, e);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (is_dry, paths): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--dry");
+    if let [form, pm4, job] = paths[..] && form == "--over" { return run_over(!is_dry.is_empty(), Path::new(pm4), Path::new(job)) }
     let [pm4, a, b, c] = paths[..] else { return Err(u(USAGE.into())) };
     let (pm4, dirs) = (Path::new(pm4), [a, b, c].map(Path::new));
     let pictures = pictures(dirs).map_err(u)?;
     let mut base = IosBase::load_pm4(pm4).map_err(u)?;
     base.size = TARGET;
-    let mut say = |l: String| println!("{l}");
     let make = || if is_dry.is_empty() { ReplayKicker::for_pm4(pm4, &base) } else { dry(pm4, &base) }.map_err(u);
     let mut jobs = vec![];
-    for d in dirs {
-        let s = Snapshot::load_tri(d).map_err(u)?;
-        let known = uireplay::known(&mut make()?, &s, BGRA8, &mut say).ok_or_else(|| u(format!("refused: {}: not a job this kicker finished", d.display())))?;
-        // One that loads would need its earlier picture in the buffer; no level of iOS's is loaded.
-        if known.load { return Err(u(format!("refused: {} loads its target", d.display()))) }
-        let bytes = known.desc.layout.image_size;
-        if bytes != uireplay::PAGES || known.desc.target.row_pitch() as usize != uireplay::ROW { return Err(u(format!("refused: {} has {bytes:#x} bytes in rows of {}", d.display(), known.desc.target.row_pitch()))) }
-        jobs.push((known.desc, s));
-    }
+    for d in dirs { jobs.push(known(d, &mut make()?).map_err(u)?) }
     println!("{} submits of ours in {} cases", CASES.iter().map(|c| c.jobs().len()).sum::<usize>(), CASES.len());
     // The kernel maps a dma-buf whole or not at all, and Vulkan may have made it larger than asked.
     let whole = |sizes: [u64; 3]| -> Vec<Desc> { jobs.iter().zip(sizes).map(|((d, _), n)| { let mut d = d.clone(); d.layout.image_size = n; d }).collect() };
