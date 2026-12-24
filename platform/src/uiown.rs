@@ -1642,6 +1642,59 @@ pub(crate) mod tests {
         }
     }
 
+    /// Three jobs for the phone, iOS off, for a83ae635496fe01cf's bar (`pvr/sh/genblurpic.py`): iOS's blur step of mips2 `equal-2`, 112x56 out of level 0 of 224x112, that level given as a picture of
+    /// one level. `1-ours-recorded` and `3-ours-noise` with our program, `2-live-noise` with iOS's; the noise is the table's. `SMELT_BLURPIC` names the folder, `SMELT_BLURPIC_LIKE` the job with
+    /// iOS's program and the recorded picture that came out EQUAL on the phone (lodpic2 `3-asks1`): what is made here with that program and picture must be that job, but for memory the pass does not name.
+    #[test]
+    fn jobs_of_the_blur_step_for_the_phone() {
+        let (Ok(to), Ok(like)) = (std::env::var("SMELT_BLURPIC"), std::env::var("SMELT_BLURPIC_LIKE")) else { return println!("SKIP: no SMELT_BLURPIC, SMELT_BLURPIC_LIKE") };
+        let (to, like) = (PathBuf::from(to), Snapshot::load_tri(std::path::Path::new(&like)).unwrap());
+        let noise = std::fs::read(to.join("noise.bgra")).unwrap();
+        let p = dumped("mips2/smelt-ui/equal-2").unwrap();
+        let vulkan = std::fs::read(PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/shadow1/out/mips2/smelt-ui/equal-2/vulkan.bgra")).unwrap();
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+        const SOURCE: u64 = 0x80_1104_1000;
+        for (name, ours, noisy) in [("0-live-recorded", false, false), ("1-ours-recorded", true, false), ("2-live-noise", false, true), ("3-ours-noise", true, true)] {
+            let own = ours.then(|| { let mut o = library("4").unwrap(); o.blur = true; o });
+            let (pipes, mut u) = again(&p, own, &(0..p.recs.len()).collect::<Vec<_>>());
+            assert_eq!((u.draws.len(), u.pipes.len(), u.textures.len(), u.width, u.height), (1, 1, 1, 112, 56));
+            assert_eq!(u.pipes[0].told.as_deref(), ours.then_some("66842937 ours"), "{name}");
+            let t = &mut u.textures[0];
+            assert_eq!((t.format, t.width, t.height, noise.len()), (80, 224, 112, 224 * 112 * 4));
+            let first = t.bytes[..noise.len()].to_vec();
+            (t.levels, t.bytes) = (1, Arc::new(if noisy { noise.clone() } else { first }));
+            assert!(settle(&mut u).is_empty(), "{name}");
+            let job = build(&p.base, &pipes, &u, None).unwrap();
+            let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+            let read = |s: &Snapshot| multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
+            let back = read(&s);
+            // The level the shader asks for, by the buffer it reads.
+            let b = u.draws[0].buffers[&(Stage::Fragment, 1)];
+            assert_eq!(&u.buffers[b.buffer][b.offset as usize..][..4], 1f32.to_le_bytes(), "{name}: level 1");
+            let picture: Vec<u8> = rd(&s, SOURCE, noise.len() / 4).unwrap().iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(picture, **u.textures[0].bytes, "{name}: the source where the reader looks for it");
+            println!("BLURPIC {name}: {} buffers, {} draw", s.bufs.len(), back.draws.len());
+            if name.starts_with('0') {
+                let other = read(&like);
+                println!("BLURPIC   the pass read back is 3-asks1's: draws {}, pipelines {}", back.draws == other.draws, back.pipes == other.pipes);
+                let mut n = 0;
+                for b in &like.bufs {
+                    let mine: Vec<Option<u32>> = (0..b.words.len()).map(|i| rd(&s, b.va + 4 * i as u64, 1).map(|w| w[0])).collect();
+                    let d: Vec<usize> = mine.iter().zip(&b.words).enumerate().filter(|(_, (a, b))| **a != Some(**b)).map(|(i, _)| i).collect();
+                    if !d.is_empty() { n += 1; println!("BLURPIC   {:#x}: {} of {} words differ, first at {:#x}: {:x?} here, {:08x} there", b.va, d.len(), b.words.len(), b.va + 4 * d[0] as u64, mine[d[0]], b.words[d[0]]) }
+                }
+                println!("BLURPIC   {n} of {} buffers differ from 3-asks1", like.bufs.len());
+                continue;
+            }
+            let dir = to.join("jobs").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            s.save_tri(&dir).unwrap();
+            // Of the two with noise there is no picture of Vulkan's: the reader holds the third against the second.
+            if !noisy { std::fs::write(dir.join("vulkan.bgra"), &vulkan).unwrap() }
+        }
+    }
+
     /// A pass with a texture ours is not for keeps the vendor's program for that pipeline, whole: its job is then the vendor's in every draw and every word of state but for where blocks lie.
     #[test]
     fn a_draw_ours_does_not_fit_has_the_vendors_program() {
