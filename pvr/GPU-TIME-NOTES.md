@@ -11,7 +11,8 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
 3. **His 292 is mostly a fixed price for each pass, not drawing.** A pass of 1 tile and one of 130 tiles cost him the same 220 to 240, at 396 MHz nearly as at 1,094 [M]. The small passes have 5 % of the tiles and take 63 % of his time.
 4. **Our small pass is not dearer than his. That claim is withdrawn** [M, `plug`]. Behind a long job an 8x9 pass of ours costs **58** (43 to 68), his 81, both with three colours at 396 MHz; at the very worst reading of late stamps ours is 108, still short of "dearer" (section 6). The 176 of `sizes` was the price of a row that begins on an idle GPU.
 5. **What costs is the gap, not the pass** [M for 8x9]. The same job costs 58 in a busy queue, 200 to 250 in a row from an idle GPU, and 360 to 570 alone (three rows, one of them not counted), from its call's return to its end. **A row of passes has to be kicked together** (section 7).
-6. **A Settings frame of ours, in a queue that never runs dry: 2.2 to 5.5 ms against his 7.1** [I]. With every pass waited for: some 8 to 13 ms more.
+6. **A row of eleven passes kicked together takes 0.47 of the time it takes one by one** [M, `row`]: 355 against 749 a pass. The bar was one half: one turn for a whole row is worth building.
+   **A Settings frame of ours, with that row's prices: 7.1 to 7.9 ms at 396 MHz, 4.8 to 6.6 at iOS's mean clock of 587, against his 7.1 there** [I] (section 7). The 2.2 to 6.5 that stood here were too low: its large passes were taken from a faster clock.
 7. The change of address space and iOS's three colours cost nothing; iDroid's barrier costs him 52 a pass [M, vkrows, vkrows2].
 8. The small levels of the blur chains as compute would save some 0.4 ms a frame at most, and a kernel's write rounds otherwise than a pass does (section 8): closed.
 
@@ -97,7 +98,7 @@ His begins at the top of the pipe, ours at the kick's return, so they differ by 
 
 **Waiting for the pass before by a fence** (fence2, one run of six jobs each way): the row's sum is 599 a job with the fence and 628 without, or 477 without its last distance of 1,233. So it costs **between nothing and 120 a pass**; one run does not say more.
 
-**The frame, in a queue that never runs dry.** Per frame of Settings, 396 MHz:
+**The frame, in a queue that never runs dry, as reckoned BEFORE `row` ran; section 7 has the measured one.** Per frame of Settings:
 
 | | passes | each | ms |
 |---|---|---|---|
@@ -135,9 +136,9 @@ Gains overlap; they are not to be added up.
 
 | | difference | at most a pass | at most a Settings frame | how sure | smallest experiment |
 |---|---|---|---|---|---|
-| 1 | **No gaps:** a row of passes kicked together, never waited for one by one | 330 to 540 for each gap | 7 to 12 | M for 8x9 (`plug`); I for a frame | section 7: a mixed row, together against one by one |
+| 1 | **No gaps:** a row of passes kicked together, never waited for one by one | **424 for each gap** | 7 to 11 | **M** (`row`) | done; next one turn for a whole row, dry, beside iOS |
 | 2 | **Target cut to the pass** | 216 to 330 | 3.2 to 4.9, for 14.9 clearing small passes | M from an idle GPU for 8x9 (`sizes`); I for the rest | done |
-| 3 | **A dependent pass holds back its 3D alone** (`hCheckFence3D`), not its TA | 0 to 190 | up to 2.3 | I: fence2's 114, and `plug`'s rows from an idle GPU, where TA and 3D take turns by themselves and each job costs 200 to 250 | an arm of the same run |
+| 3 | **A dependent pass holds back its 3D alone** (`hCheckFence3D`), not its TA | 51 to 88 | 0.5 to 1.4 | I, from `row` | `$PVRSP/row3d`, frozen, not pressing |
 | 4 | **Fewer kicks:** the small levels of a blur chain as one compute kick | some 40 to 50 a level | 0.4 | M that dispatches are nearly free; S that a level comes out bit for bit | section 8 |
 | 5 | Less written for a full-size pass (compression) | part of the 480 of a full store | under 1 ms | S; it is off for him too | one full-size store with and without FBC through `ui_replay`; iOS's shared images could not use it |
 | 6 | Rows against twiddled | about 0 | under 0.3 ms | M, coarsely | none |
@@ -225,9 +226,48 @@ A frame has 8.3. **Passes in turns of their own cannot make 120 in Settings, wha
 
 **A fence can bring the gap back inside the row.** Our kick holds a dependent job's TA back until the 3D before it is over: just the taking of turns that costs 200 to 250 from an idle start. fence2 had 601 against 487 for large jobs. The chains are half of all passes, so a row needs the fence on the 3D alone.
 
-**The runs, two packages** (drafts, programs by a7648c1598bf253e4; every number of submits is ours):
-- **`$PVRSP/row`, 198:** eleven recorded jobs in the shape of Settings' row, each waited for against all kicked together with today's fence. *Bar:* together at most half. *Expected:* 0.4 to 0.6 of it, for the large passes are in both.
-- **`$PVRSP/row3d`, 27 and then 198:** first one dependent pair, judged by its picture; then the row with the fence on the 3D alone. *Bar:* 50 a waiting pass.
+**`$PVRSP/row`, ran 2026-12-25 01:55** (198 submits of ours, 198 pictures right, 396 MHz, eight counted rows an arm; `gputime/rowtimes.py`). Eleven recorded jobs in the shape of Settings' row.
+
+| | EACH, waited for | TOGETHER, today's fence |
+|---|---|---|
+| a pass | 749 (661 to 1,173) | **355** (345 to 388) |
+| the row | 8,120 | 3,882 |
+
+**0.47: confirmed by the bar.** *Expected* 550 to 850, 230 to 450 and 0.4 to 0.6: all three came. Two rows of EACH took 1,107 and 1,173; without them its median is 712 and the ratio 0.50. **A gap costs 424,** as `plug` had it (330 to 540): some 390 from a call's return to the end of a pass that draws next to nothing, and 115 until our next call.
+
+**Did a row run dry?** Not through us: in every row the last of the eleven calls had returned 317 to 1,488 before the FIRST job ended. But the GPU did stand still for the fence, see below.
+
+**What the 3,882 are:**
+
+| stretch | time | |
+|---|---|---|
+| from the first call's return to the first TA's end | 522 | once a row |
+| the large pass, 84 draws | 1,205 | alone 1,162 |
+| the six small ones: 224x112, 112x56, 68x72, 34x36 twice, 8x9 | 772 | **129 each**, their waiting in it |
+| 178x208, glass | 265 | alone 200 |
+| 780x1740, 2 draws | 680 | alone 492 |
+| 126x126 | 65 | |
+| 780x1740, 11 draws with glass | 344 | alone 276 |
+
+*Expected and wrong:* 60 to 110 for a small one. Stamps of a TA and its 3D often come together, so the table has stretches between jobs, not single 3Ds; medians of parts do not add up to the median of the whole.
+
+**The Settings frame with these prices,** two rows, 24.5 passes:
+
+| | 396 MHz | 587 MHz (land3, land4) |
+|---|---|---|
+| 15.3 passes up to 40 tiles, at 129 | 2.0 | |
+| 3.8 larger small ones, at 265 | 1.0 | |
+| 5.4 of full size: one or two like the large pass, one of 680, the rest at 344 | 3.1 to 3.9 | |
+| two fronts of 522 | 1.0 | |
+| **together** | **7.1 to 7.9** | **4.8 to 6.6** |
+| every pass waited for, 24.5 at 749 | 18.4 | 12 to 16 |
+
+*Measured:* the prices, at 396 MHz, iOS off. *Inferred:* which price each of Settings' passes has (its large pass has 135 draws, ours 84), and the fall with the clock: by the clock alone 0.67, by how the vendor's own passes fell from 396 to 900 MHz 0.87 for small and 0.78 for full-size ones (section 1). His 7.1 are at the same mean clock, with iDroid's barriers and as a sum that counts
+overlaps twice. **So by reckoning we are at or under him, and inside 8.3 with the display's pass (0.45). Not to be claimed before a whole row has run beside iOS.** One by one we are not inside it at any clock.
+
+**What the TA's fence costs, at most.** Eight of the eleven wait, and each one's TA ends right behind the 3D it waited for (3 to 84 at the median), so its 3D could not begin before. If no TA had waited, the ten jobs behind the first would take 1,444 to 1,744 in place of 2,151, for 58 to 108 a small one and the large ones as they are alone. **So `hCheckFence3D` can win 410 to 710 a row
+at most, 51 to 88 a waiting pass;** by the stamps no 3D can have run for 390 (75 to 542). In a frame at most 0.8 to 1.4 ms at 396 MHz, 0.5 to 1.2 at 587.
+**That does not press.** The frame fits without it by reckoning, the bar of its part B (50 a waiting pass) lies at the lower edge of what is possible at all, and it is a word we never sent. `row3d` stays frozen, for the day a whole row runs beside iOS and the GPU turns out to be what is short.
 
 **Times cannot say whether the 3D's fence holds.** In vkrows' arm H, which used it alone between two devices, a pass is stamped as over before the one it waits for in 18 of 18 rows, by up to 358; one row of Z has it on one device with both fences. So stamps of different address spaces come late, or the fence does not hold. By the kernel's source it holds
 (GFX-NOTES). The pair is therefore set in a trap: its source is itself held back behind a long job, so that without a fence the reader must show the old picture.
