@@ -950,3 +950,8 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *Where the blur stands:* `b_k_1` has all ten rounded sums of the live program; its end is D w3 + (B w2 + C) in two steps by f32 where the live program has one group of a pair, a pair and a half; that group
   stands in captures of ours (b_v_3, b_a_3 and others). By the reader's arithmetic no half differs in 20,000 random cases; that is no proof. And the live program makes a texel's place in one step, K L + uv;
   ours adds a product made before the draw: one rounding more.
+
+## 2026-12-24: the picture of the copy and the shape (inplace, 62e2e6db.. unchanged): three times PASSED
+- (1) The vendor's driver with our captured short forms: a REFERENCE; the model's pixel in all 1,349,736 without an edge; on an edge 7,397 of 7,464, the others 1 off (the model's coverage is not the GPU's
+  to the last bit). (2) iOS's live programs in our pass: byte for byte the same picture. (3) Ours: byte for byte the same.
+- So the GPU itself says that the short forms are iOS's functions for these inputs, the copy's alpha included, to 8 bits. Not shown: a draw with a flag of the gamma tables set (ours are never used there).

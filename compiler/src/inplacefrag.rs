@@ -6,7 +6,7 @@
 //!
 //! The programs are what the vendor makes of our own shaders (`capkeep`, `cp_k1` and `rr_k1`), built here group by group, with the constants in the registers our draws put them and
 //! nothing else changed: calculations from named fields; the marks, single reads and writes as captured words; what unpacks the tile's colours from files outside of git, without which both are refused. By `pvr/tools/learn/symrun.py` the shape's coverage and four channels, and the copy's three colours, are the live programs' expressions with every rounding
-//! (pvr/SOLVER-NOTES.md, 2026-12-24). Open: how the copy makes its alpha; pictures must show it.
+//! (pvr/SOLVER-NOTES.md, 2026-12-24). The picture package `inplace` drew both beside iOS's own live programs: the same picture byte for byte, the copy's alpha to 8 bits.
 
 use crate::ir::Func;
 use crate::captured;
