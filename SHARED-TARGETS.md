@@ -642,25 +642,38 @@ The copies are asked for by the small passes, and those wait as long without any
 | textures of the row's own that its passes read | 10 (15, 19) | these need no copy of Vulkan's |
 | landings that load what the row did not draw | 2 (3, 3) | copied ahead into the landing buffer |
 | shared pictures loaded before the row drew there | 1 (1, 1) | see 1 below |
-| rows in which a pass has several levels bound that the row drew | 476 of 512 | see 2 below |
+| rows in which a pass has several levels bound that the row drew | 476 of 512; 394 can read them all | see 2 below |
 
 **Two things that are more than "kick them together":**
 1. **All or nothing does not hold by itself for the screen.** A landing leaves no trace before the word, but the screen's passes are drawn straight into iOS's picture. If the eighth job fails after the first one drew there, Vulkan would draw a loading pass over our picture: wrong. So the hand-over must copy what the first loading pass finds, and the segment `restore` puts it
    back when the word is not "drawn". That form exists for one pass (`encode_turn_before`) and is needed once a row: never more than one such picture. The row's turn is both forms in one, which is aac's to say.
-2. **A chain read with several levels bound.** Inside the chain a pass reads the one level before it, and one picture in rows is enough (lodpic2 [phone], `SMELT_UI_CHAIN`). A later pass (glass) may take several levels in one sample, and landing buffers hold one level each. How many really do is not in the count: it sees what is bound, not which level the program asks for.
-   Known by captures: the vendor's layout of levels as a texture, and as a target for 5 levels of 3 images, not for a level that begins off a multiple of 0x800. So, without a guess: such a reader begins a second group in the same turn. The CPU waits once for the levels, places them as it does today (`uimips::place`), and goes on. Price: one gap, 250 us and more by `plug`.
-   Levels drawn straight into one image of ours are a later step, for the sizes that were captured.
+2. **A chain read with several levels bound.** Counted by program (`rowreaders.py`, the programs' own code, the 21 samplers iOS made in run1):
+   | program | rows of 512 | what it can sample of the row's chain |
+   |---|---|---|
+   | `variable_blur_downsample_frag_lph`, inside the chain | 501 | one level, named in its data: the one before. One picture in rows is enough (lodpic2 [phone]) |
+   | `fixed_frag_lph_cph` | 388 | by the sampler iOS binds, and none of the 21 blends or chooses levels (`mipFilter` none): level 0 alone |
+   | `variable_blur_frag_lph` | 394 | levels it reckons for each pixel from a mask, the logarithm and the number of levels: any of them |
+   | `glass_background_cr_lph` | 304 | the same, from its data and the width: any of them |
+
+   So **394 of the 512 rows** (77 %) have a reader that needs the whole chain at once, and no smaller answer than that was found. The vendor's layout of levels is known as a texture, and as a target for 5 levels of 3 images, not for a level that begins off a multiple of 0x800. So, without a guess: such a reader begins a second group in the same turn. The CPU waits once for the levels,
+   places them as it does today (`uimips::place`), and goes on. Price: one gap, 250 us and more by `plug`. Levels drawn straight into one image of ours are a later step, for the sizes that were captured. The first step below has no such reader.
 
 **What the session must learn**
 | | today | for a row |
 |---|---|---|
 | Address spaces | 3, at most 6; a slot's memory is written only when its job is done | one for each pass under way. All laid before the first kick needs 11 to 21; 6 in turns would do only while the CPU lays a job faster than the GPU draws the five ahead of it, and five small passes are 0.3 ms |
 | Making one | 7 to 12 ms (medians of four runs) | never inside a turn: made while nothing waits, or the row is refused (`row-slots`) |
-| A new program | the slot is given up and made anew: 150 and 220 times in fresh2 and step3k a slot refused a job for that | the same with 11 slots would be some 0.1 s for each new compile. `SMELT_UI_APPEND=1` lets a program into memory that held zeros; that the GPU sees it there is not proven. **To be asked of the phone first, iOS off** |
+| A new program | the slot is given up and made anew: 150 and 220 times in fresh2 and step3k a slot refused a job for that | the same with 11 slots would be some 0.1 s for each new compile. see "New programs" below. Until that is shown a new program costs a slot, as today |
 | A job into iOS's picture | the CPU waits for the job before it (`foreign`) | the GPU waits, but only for jobs of the same row; for any other the CPU as today |
 | Asking whether there is time | right before each kick | once before the first kick, with room for the whole row; before each later one only whether the turn is still ours, without waiting |
 | Limits of 5 and 20 ms | from the end of the job before | the same, for each job. The user's; not changed |
 | Memory of a slot | not counted | to be read in `row`'s run beside iOS's 11 connections |
+
+**New programs without a new slot: what is known** (2026-12-25, by reading; nothing is shown).
+- The driver's interface to the firmware (TI's `rgx_fwif_km.h`, the phone's build) has commands to clean and drop the GPU's second-level cache and its page tables' caches, and **none for the shaders' instruction cache.** Whether the firmware drops that at each kick it does not say. No capture of ours shows a program written where the GPU had read before and used after it.
+- So `SMELT_UI_APPEND=1` (a program where zeros were mapped) rests on a guess: the GPU may have fetched the zeros behind the program before it.
+- *A form that asks for less:* each program in pages of its own, mapped only when it first comes. An address that was never mapped cannot be in any cache, and a new mapping between two jobs is what every new texture of a session does already. Price: up to a page a program, of an area of 2 MiB.
+- *What is asked of the phone,* iOS off, a package of its own with its bar written before: job A in a slot; then a program A does not have, in pages newly mapped, in the same slot; its picture must be Vulkan's; A again after it. And once the form with zeros, to know whether the pages matter. **Not frozen; the user is asked for it by itself.**
 
 **When something fails:** nothing more is kicked; the CPU waits for what is under way, by the limits; then the word is "not drawn" for the whole row, and only then. A job that is late is a hang, as today: no more submits in this process. A dropped job shows in its fence's status and in the look at its landing buffer; into the screen's picture the look is as today, before the
 first and after the last of the row, so a drop in the middle is seen only by its fence. That is less than single turns have, so a row goes in Vulkan's stead only if each of its passes was proved alone.
@@ -677,11 +690,19 @@ first and after the last of the row, so a drop in the middle is seen only by its
 | It shows besides, not judged | how long one turn for four holds Vulkan against four single ones, and the four 3Ds by the kernel's clock. Expected: 3 to 5 ms against 20 to 35 |
 | Says nothing | under 20 turns, or a level of one colour |
 
-**The seam with iDroid** (proposed to aac35f24977905329, 2026-12-25; not agreed yet):
-1. *Who says what belongs to a row.* iDroid the ends: an encoder of another kind, an event, the command buffer's end. Smelt says of each pass, at its end as today, whether it can be ours.
-2. *One signal, one wait.* The signal goes behind the copies of what the row reads or loads from outside; the wait stands ahead of the first pass. One turn holds the records of all passes, in order.
-3. *A pass Smelt refuses.* The whole row is Vulkan's, decided before anything is signalled. In run1 all 512 rows are whole with 4,000 triangles; a cut row comes only if the logs show that single passes spoil many. A job that fails after the signal: the same, "not drawn" for all.
-4. *An earlier pass's picture as a source.* iDroid says at the recorded texture which pass of the row drew it last, level by level, for it knows which views share an image; it copies nothing then. Smelt reads its own buffer, and the order is our own fence (hCheckFence), the one that ran in `row`.
+**The seam with iDroid** (agreed with aac35f24977905329, 2026-12-25):
+1. iDroid says where a row ends: an encoder of another kind, an event, the command buffer's end. In the first step a row is a run of passes into the levels of one texture.
+2. When it has ended iDroid asks once, `set_rows(asked, given)`: `asked(&RowRecord)` on the guest's thread, quick, by names and records alone. No: the whole row is Vulkan's, and nothing was signalled.
+3. Yes: one signal, behind the copies of what the row reads from outside; one wait, ahead of the first pass; one `SharedTurn`, which counts as one. `given(RowRecord, SharedTurn)` on the hook's thread.
+4. `RowRecord.passes`, in order: `RowPass { seq, record, drawn }`. `drawn: Vec<RowSource { texture, levels }>` says for each texture, level by level, which pass of the row drew it last. iDroid copies nothing of those.
+5. Smelt reads its own landing buffer for them, and its own fence keeps the order (hCheckFence, the one that ran in `row`).
+6. All or nothing. A level that a draw reads and no pass drew, a job that fails or is late: "not drawn" for the whole row. In the first step the word is always that.
+7. The level a draw names is right only after the commit, so Smelt checks it once the turn is its own, before the first kick.
+8. The compare: all four levels are copied out behind the last pass, each into its own pass's `record.after`. (A copy between the passes would end the run.)
+9. A row with two targets over the same bytes is refused by iDroid, which alone sees it.
+10. Putting a loaded picture back *and* landing in one turn needs a fifth segment in rt. It is built when the screen's passes join a row, and no row draws into iOS's picture without it.
+
+**Conditions of the coordinator for the phone:** no row before land5 (126x126) is right, and before a chain's single levels have landed by themselves with fresh copies.
 
 **In this order,** each piece alone and off by default (`SMELT_UI_ROW`):
 0. The first step above.
