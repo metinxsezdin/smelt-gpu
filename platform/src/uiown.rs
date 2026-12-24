@@ -1706,6 +1706,7 @@ pub(crate) mod tests {
 
     /// iOS's four rims in recorded passes: with their switch both pipelines have our programs, without it neither; their numbers come by a literal of the pipeline; the finished job is right by every check, and refused when
     /// a word of that literal is another. A draw that breaks one of the conditions has the vendor's program back, and is refused where that was not done.
+    #[cfg(feature = "ui")] // the cache is, which passes recorded with our vertex programs need
     #[test]
     fn the_rims_are_ours_under_their_conditions() {
         let Ok(d) = std::env::var("PVRSP") else { return println!("SKIP: no PVRSP") };
@@ -1779,6 +1780,7 @@ pub(crate) mod tests {
 
     /// iOS's luma_boost in recorded passes: with its switch the pipeline has our program, without it not; the finished job is right by every check. Its curve is R8 alone: any other format, the XR ones among them, has
     /// the vendor's program back, and is refused where that was not done; and no other program of ours takes R8.
+    #[cfg(feature = "ui")] // the cache is, which passes recorded with our vertex programs need
     #[test]
     fn the_luma_boost_is_ours_with_an_r8_curve() {
         let Ok(d) = std::env::var("PVRSP") else { return println!("SKIP: no PVRSP") };
@@ -1924,6 +1926,7 @@ pub(crate) mod tests {
 
     /// A block with the two addresses that iOS's edr_scale needs, of its tables of 32,768 halves in buffer 7: each word is what the vendor's program is told, the second 64 KiB on; a longer load than the buffer has is refused, and so is
     /// a buffer that the pass does not describe. No program of ours reads such a block yet.
+    #[cfg(feature = "ui")] // the cache is, which passes recorded with our vertex programs need
     #[test]
     fn an_address_is_the_buffers_own() {
         let mut n = 0;
