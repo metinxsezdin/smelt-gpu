@@ -185,6 +185,12 @@ pub fn wanted(rec: &PassRecord, plan: &Plan, what: Use, copies: bool) -> Result<
 /// [`wanted`] for a pass with a landing buffer: no picture of iOS's is written, so what matters is the sources and what the buffer holds.
 #[cfg(feature = "landing")]
 pub fn wanted_landing(rec: &PassRecord, plan: &Plan) -> Result<(), No> {
+    wanted_landing_but(rec, plan, &Default::default())
+}
+
+/// The same of a pass in a row, some of whose textures the row draws itself ([`uishared::row`]).
+#[cfg(feature = "landing")]
+pub fn wanted_landing_but(rec: &PassRecord, plan: &Plan, drawn: &std::collections::BTreeMap<usize, usize>) -> Result<(), No> {
     if let Some((w, h)) = plan.part {
         return no("turn-part", format!("renders {w}x{h} of its target"));
     }
@@ -194,7 +200,7 @@ pub fn wanted_landing(rec: &PassRecord, plan: &Plan) -> Result<(), No> {
     if plan.load && !rec.landing.as_ref().is_some_and(|l| l.loaded) {
         return no("landing-load", "the pass loads, and nothing of it is in the buffer");
     }
-    let pics = uishared::pictures(rec, plan)?;
+    let pics = uishared::pictures_but(rec, plan, drawn)?;
     // In a turn before the pass a copy counts only if it was kept: iDroid gives the turn if it has every one.
     match (0..plan.textures.len()).find(|i| !pics.textures.contains_key(i) && !rec.textures.contains_key(&plan.textures[*i].0)) {
         Some(i) => no("ui-texture", format!("texture {i} is not recorded")),
@@ -233,8 +239,14 @@ fn ring(_: &reims_vgpu_vulkan::offload::RecBuffer) -> Option<crate::uirings::Rin
 /// The plan's textures, in a turn: those in shared memory without their texels, for a job that takes them from there, the others with those of
 /// the copy the turn brought.
 pub fn textures(rec: &PassRecord, plan: &Plan) -> Result<Vec<Texture>, No> {
-    plan.textures.iter().zip(&plan.levels).map(|(&(id, word, swizzle), &levels)| {
+    textures_but(rec, plan, &Default::default())
+}
+
+/// The same, but nothing of those that an earlier pass of its row drew: `uishared::row` says what they are.
+pub fn textures_but(rec: &PassRecord, plan: &Plan, drawn: &std::collections::BTreeMap<usize, usize>) -> Result<Vec<Texture>, No> {
+    plan.textures.iter().zip(&plan.levels).enumerate().map(|(i, (&(id, word, swizzle), &levels))| {
         let Some(t) = rec.textures.get(&id) else { return no("ui-texture", "not recorded") };
+        if drawn.contains_key(&i) { return Ok(Texture { format: t.pixel_format as u32, swizzle, width: 0, height: 0, word, levels: 1, bytes: Arc::default() }) }
         let Some(p) = Picture::of(t)? else {
             let Some(late) = &t.late else { return no("shared-copy", format!("texture {id} is not in shared memory")) };
             let (format, width, height) = (t.pixel_format as u32, t.width as u32, t.height as u32);
@@ -410,6 +422,17 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     }
 }
 
+/// [`uishared::row::land`] in iDroid's one turn for the whole row.
+pub fn land_row(m: &Maker, passes: &[uishared::row::Pass], make: &mut dyn FnMut(usize) -> Result<Ui, No>, side: &dyn Side, cpu: &dyn Cpu,
+    submit: &mut dyn FnMut(usize, &Prepared) -> Result<(), No>) -> uishared::row::Landed {
+    begin();
+    let t = Fresh { held: Held::new(side, true), came: AtomicBool::new(false) };
+    match uishared::row::land(m, passes, make, &t, cpu, submit) {
+        uishared::row::Landed::Drawn(_) if t.held.late.load(Ordering::Relaxed) => uishared::row::Landed::NotDrawn(No("landing-late".into(), "our jobs ended after Vulkan had gone on".into())),
+        end => end,
+    }
+}
+
 /// `make`'s pass from iOS's textures in place into memory of ours while Vulkan waits, compared with what it left in iOS's image. `submit` as
 /// [`uishared::beside`]'s.
 pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, look: &Look<'_>, side: &dyn Side,
@@ -424,6 +447,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>
         let pics = uishared::pictures(rec, plan)?;
         side.take(COMES).map_err(|e| No("shared-fence".into(), e))?;
         lap("comes");
+        crate::uisession::mark();
         let blind = || No("turn-look".into(), "the CPU cannot read iOS's memory".into());
         let theirs = texels(&pics.target?, look).ok_or_else(blind)?;
         // Equal to a picture of one colour shows nothing of ours, and an equal turn opens the way into iOS's image.
@@ -446,7 +470,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>
     })();
     match seen {
         Ok((theirs, ui, before)) => {
-            let end = uishared::beside(m, rec, plan, &ui, &theirs, before.as_deref(), look, submit, Some(&|| side.holds()), &mut || drop(ends.take()));
+            let end = uishared::beside(m, rec, plan, &ui, &theirs, before.as_deref(), look, submit, Some(&|| side.holds()), &mut || { drop(ends.take()); crate::uisession::mark_end() });
             lap("compare");
             end
         }

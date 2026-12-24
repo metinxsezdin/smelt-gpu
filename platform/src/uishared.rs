@@ -227,12 +227,17 @@ pub struct Pictures {
 
 /// What of `rec` lies in shared memory. A shared texture that does not fit what we know refuses the pass.
 pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
+    pictures_but(rec, plan, &BTreeMap::new())
+}
+
+/// The same without the textures that an earlier pass of its row drew ([`row`]): those are pictures of ours.
+pub fn pictures_but(rec: &PassRecord, plan: &Plan, drawn: &BTreeMap<usize, usize>) -> Result<Pictures, No> {
     // Its picture is a level cut out of a copy, and has no place in shared memory.
-    if plan.one.is_some() { return no("ui-chain-turn", "the level before of its own texture comes by copies alone") }
+    if plan.one.is_some_and(|o| !drawn.contains_key(&o.texture)) { return no("ui-chain-turn", "the level before of its own texture comes by copies alone") }
     let t0 = rec.colors.iter().find(|c| c.index == 0).and_then(|c| rec.textures.get(&c.texture));
     let Some(t0) = t0 else { return no("shared-none", "no colour 0") };
     let (mut textures, mut placed) = (BTreeMap::new(), BTreeMap::new());
-    for (i, (id, ..)) in plan.textures.iter().enumerate() {
+    for (i, (id, ..)) in plan.textures.iter().enumerate().filter(|x| !drawn.contains_key(&x.0)) {
         let Some(t) = rec.textures.get(id) else { return no("ui-texture", "not recorded") };
         let p = match Picture::of(t)? {
             Some(p) => p,

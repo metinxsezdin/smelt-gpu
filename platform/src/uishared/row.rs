@@ -68,7 +68,7 @@ pub fn land(m: &Maker, passes: &[Pass], make: &mut dyn FnMut(usize) -> Result<Ui
         for (k, p) in passes.iter().enumerate() {
             let kicker = m.kicker.beside(p.at.target(&m.kicker.desc)?);
             let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload, rings: false };
-            let mut pics = pictures(p.rec, p.plan)?;
+            let mut pics = pictures_but(p.rec, p.plan, &p.drawn)?;
             let mut ui = make(k)?;
             if ui.pipes.iter().any(|p| p.vert.is_some()) { return Err(No("shared-vert".into(), "a vertex program of ours draws beside Vulkan's picture only".into()).into()) }
             for (&i, &of) in &p.drawn {
@@ -76,7 +76,6 @@ pub fn land(m: &Maker, passes: &[Pass], make: &mut dyn FnMut(usize) -> Result<Ui
                 let bpp = uipass::texel_bytes(from.plan.format as u32).ok_or_else(|| No("ui-texture-format".into(), format!("{}", from.plan.format)))? as u64;
                 // One picture in rows, whichever level of iOS's it stands for: asked for a further level, the GPU gives the only one there is (lodpic2 [phone]).
                 (t.format, t.width, t.height, t.levels, t.bytes) = (from.plan.format as u32, from.plan.width, from.plan.height, 1, Arc::default());
-                pics.placed.remove(&i);
                 pics.textures.insert(i, Picture { id: COPIES | from.id, fd: from.at.fd, size: from.at.size, row: (from.at.bytes_per_row / bpp) as u32, width: t.width, height: t.height, format: from.plan.format, offset: 0 });
             }
             if let Some(i) = (0..p.plan.textures.len()).find(|i| !pics.textures.contains_key(i) && p.rec.textures[&p.plan.textures[*i].0].late.is_none()) {

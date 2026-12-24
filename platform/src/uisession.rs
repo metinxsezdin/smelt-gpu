@@ -231,6 +231,12 @@ impl Settings {
     }
 }
 
+/// How many jobs a session of this process takes at once.
+pub fn slots() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| Settings::from_env().slots)
+}
+
 /// A finished job (`ReplayKicker::finish`, checked by `uipass::check`).
 pub struct Job<'a> {
     pub desc: &'a Desc,

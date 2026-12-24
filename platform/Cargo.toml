@@ -49,6 +49,8 @@ commit = ["turn"]
 rings = ["commit"]
 # Passes into targets of Vulkan's alone, drawn in a turn into a buffer of iDroid's and compared (`SMELT_LANDING=dry`). Needs the iDroid change of `$PVRSP/landing` in the tree above.
 landing = ["turn", "half"]
+# Rows of passes in one turn (`SMELT_UI_ROW=1` with `SMELT_SHARED_ROWS=dry`). Needs the iDroid change of `$PVRSP/landing/rowcode` in the tree above.
+rows = ["landing", "levels"]
 
 [build-dependencies]
 # build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).
