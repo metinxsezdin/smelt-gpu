@@ -2231,7 +2231,8 @@ pub(crate) mod tests {
         // Lines alone: the pipeline for triangles stays unused. And no indices of 32 bits.
         ui.draws = vec![line];
         assert!(build(&base, &pipes, &ui, None).is_ok());
-        ui.draws = vec![Draw { index: indexed.index.map(|(b, _)| (b, 32)), count: 2, ..indexed }];
+        ui.buffers.push(Arc::new([0u32, 1].iter().flat_map(|i| i.to_le_bytes()).collect()));
+        ui.draws = vec![Draw { index: Some((Bind { buffer: ui.buffers.len() - 1, offset: 0 }, 32)), count: 2, ..indexed }];
         assert!(build(&base, &pipes, &ui, None).is_err_and(|e| e.contains("lines with 32-bit indices")));
     }
 
