@@ -1697,6 +1697,95 @@ pub(crate) mod tests {
         assert!(passes == 0 || jobs > 0, "no pass with rims can be made here");
     }
 
+    /// Three jobs for the phone, iOS off, out of a83ae635496fe01cf's table (`pvr/sh/genrimpic.py`): 16 draws of iOS's rims over noise, 8 along a box and 8 along a corner. `2-live` with iOS's own programs, `3-ours` with
+    /// ours, and before both `1-ours-one`, the first of them alone with our program: the first submit of a program without a discard in a pipeline that has one. The pipelines are the phone's (its cache), the vertex
+    /// program the vendor's. `SMELT_RIMPIC` names the folder.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn jobs_of_the_rims_for_the_phone() {
+        let Ok(to) = std::env::var("SMELT_RIMPIC") else { return println!("SKIP: no SMELT_RIMPIC") };
+        let to = PathBuf::from(to);
+        let file = |n: &str| std::fs::read(to.join(n)).unwrap_or_else(|e| panic!("{n}: {e}"));
+        let d = PathBuf::from(std::env::var("PVRSP").unwrap());
+        // step3's pass lends its base and a draw's form.
+        let p = dumped("step3/smelt-ui/into-2").unwrap();
+        let (_, from) = again(&p, None, &(0..p.recs.len()).collect::<Vec<_>>());
+        let like = from.draws.iter().find(|d| d.scissor == Rect { x: 0, y: 0, w: 780, h: 1740 } && d.index.is_some() && d.count == 6).unwrap().clone();
+        let reload = Reload::read(&d.join("hybrid/ui-refusals")).expect("reload2.bin");
+        let kept = crate::uicache::kept_compiles(&d.join("uicache3"));
+        let blocks = file("blocks.bin");
+        let lines: Vec<Vec<String>> = String::from_utf8(file("draws.txt")).unwrap().lines().map(|l| l.split_whitespace().map(String::from).collect()).collect();
+        assert_eq!((blocks.len(), lines.len(), file("before.bgra").len()), (16 * 512, 16, 4 * 780 * 1740));
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+        for (name, ours, many) in [("1-ours-one", true, 1), ("2-live", false, 16), ("3-ours", true, 16)] {
+            let mut pipes = Pipes::default();
+            if ours { let mut o = library("4").unwrap(); o.rims = true; pipes.own = Some(o) }
+            let kinds = [("box", RIMS[0]), ("corner", RIMS[1])];
+            let made: Vec<Pipe> = kinds.iter().map(|(kind, (id, ..))| {
+                let (rec, push, f) = kept.iter().find_map(|(key, f)| { let (r, p) = pipelines(&format!("pipelines {key}\ntextures ")).pop()?; side(&r).starts_with(id).then_some((r, p, f)) }).unwrap_or_else(|| panic!("{kind}: not in the cache"));
+                assert_eq!((rec.colors.clone(), rec.write_masks.clone(), rec.depth_pixel_format, rec.stencil_pixel_format), (vec![(0, 80), (1, 115), (2, 55)], vec![(0, 15), (1, 0), (2, 0)], 0, 0), "{kind}");
+                let mut pipe = pipes.add(f, push).unwrap();
+                if ours {
+                    replace(&mut pipes, &mut pipe, &rec);
+                    assert_eq!(pipe.told.as_deref(), Some(&*format!("{id} ours")), "{kind}");
+                }
+                assert_eq!((pipe.colour0, pipe.own.is_some()), (Some(2), ours), "{kind}");
+                pipe
+            }).collect();
+            let mut buffers: Vec<Arc<Vec<u8>>> = vec![];
+            let mut bind = |v: Vec<u8>| { buffers.push(Arc::new(v)); crate::uipass::Bind { buffer: buffers.len() - 1, offset: 0 } };
+            let floats = |x: &[f32], n: usize| { let mut v: Vec<u8> = x.iter().flat_map(|x| x.to_le_bytes()).collect(); v.resize(n.max(v.len()), 0); v };
+            let (one, straight) = (bind(floats(&[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.], 0x100)), bind(floats(&[1., 1., 0., 0.], 0x40)));
+            let index = bind([0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
+            let list: Vec<Draw> = lines[..many].iter().map(|l| {
+                let n = |i: usize| l[i].parse::<u32>().unwrap();
+                let uv: Vec<f32> = l[5..9].iter().map(|w| f32::from_bits(u32::from_str_radix(w, 16).unwrap())).collect();
+                let mut corners = vec![];
+                for c in 0..4usize {
+                    let (x, y) = (c & 1, c >> 1);
+                    corners.extend(floats(&[[-1., 1.][x], [1., -1.][y], 0., 1., uv[2 * x], uv[1 + 2 * y]], 48));
+                }
+                let k = kinds.iter().position(|k| k.0 == l[0]).unwrap();
+                let mut d = like.clone();
+                (d.pipe, d.index, d.scissor) = (k, Some((index, 16)), Rect { x: n(1), y: n(2), w: n(3), h: n(4) });
+                d.viewport = (780, 1740);
+                d.buffers = BTreeMap::from([((Stage::Vertex, 1), bind(corners)), ((Stage::Vertex, 2), one), ((Stage::Vertex, 3), straight), ((Stage::Fragment, 1), bind(blocks[512 * n(9) as usize..][..512].to_vec()))]);
+                assert!(made[k].push.fields.iter().all(|f| f.stage != Stage::Fragment || !matches!(f.kind, Kind::Buffer { slot, .. } if slot != 1) && !matches!(f.kind, Kind::Texture { .. } | Kind::Sampler { .. })), "{}: it wants more", l[0]);
+                (d.textures, d.samplers) = (BTreeMap::new(), BTreeMap::new());
+                d
+            }).collect();
+            let mut u = from.clone();
+            (u.pipes, u.draws, u.buffers, u.load, u.textures, u.samplers) = (made, list, buffers, true, vec![], vec![]);
+            if many == 1 { u.pipes.truncate(1) }
+            assert_eq!((u.width, u.height, u.format, u.undefined), (780, 1740, crate::uipass::BGRA8, false));
+            assert!(settle(&mut u).is_empty(), "{name}: every draw keeps the conditions");
+            assert_eq!((laid(&u), draws(&u)), (None, if ours { many } else { 0 }), "{name}");
+            let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
+            let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+            // Whose programs the draws start, read back out of the job.
+            let back = multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass;
+            let started = |q: &multi::Pipeline| {
+                let e = rd(&s, IND + 16 * (q.state.ed & 0xfff) as u64, 1).unwrap()[0];
+                let at = USC + ((rd(&s, PDS + (((e & !(1 << 31)) as u64) << 4), 1).unwrap()[0] as u64) << 2);
+                let w: Vec<u32> = (0..0x1000).map_while(|i| rd(&s, at + 4 * i, 1)).map(|w| w[0]).scan(false, |done, w| { let go = !*done; *done = w == END; go.then_some(w) }).collect();
+                sha(&w)
+            };
+            assert_eq!(back.draws.len(), many, "{name}");
+            for (l, d) in lines.iter().zip(&back.draws) {
+                let x = kinds.iter().find(|k| k.0 == l[0]).unwrap().1;
+                assert_eq!(started(&back.pipes[d.pipe]), if ours { x.2 } else { x.1 }, "{name}");
+            }
+            // Beside the program and its data nothing of a draw's state is another: the pipelines of `2-live` and `3-ours` word for word.
+            for q in &back.pipes { println!("RIMPIC {name}: state {:08x?}", (q.state.ispctl, q.state.ispa, q.state.stencil, q.state.ed & !0xfff, q.state.outputs, q.state.varyings, q.state.item21)) }
+            let dir = to.join("jobs").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            s.save_tri(&dir).unwrap();
+            std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
+            println!("RIMPIC {name}: {} draws, {} buffers", back.draws.len(), s.bufs.len());
+        }
+    }
+
     /// A pass with a texture ours is not for keeps the vendor's program for that pipeline, whole: its job is then the vendor's in every draw and every word of state but for where blocks lie.
     #[test]
     fn a_draw_ours_does_not_fit_has_the_vendors_program() {
