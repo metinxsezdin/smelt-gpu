@@ -2024,6 +2024,7 @@ impl Worker {
             crate::turn::beside(&m, &t.record, p, &mut || describe(), &self.look, turn, &mut |_: &Prepared, pics: &Pictures| count(&format!("beside, {} textures in place", pics.textures.len())))
         };
         let (steps, waited) = crate::turn::steps();
+        crate::cpu::hint::took(waited);
         // Vulkan has gone on: nobody waits for this.
         if let Some(b) = read.take().filter(|_| n > 0) { self.like(p, &b) }
         if n > 0 {
