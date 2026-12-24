@@ -174,7 +174,9 @@ pub struct Spill {
 /// Where the spill buffer goes. The place our jobs' store program names (`uipass::spill_va`, the vendor's rule) is not free: 32 MiB from there on run
 /// over the job's vertices and readback at 0x8003000000. Nothing of a job lies between those and its data at 0x8010000000.
 #[cfg(feature = "hybrid")]
-const PLACE: u64 = 0x80_0800_0000;
+pub const PLACE: u64 = 0x80_0800_0000;
+/// 3D +0x220: the job's kick hands a spill buffer over.
+pub const HAS_SPILL: u32 = 0x0008_0000;
 
 /// Only sizes and the pixel measured: capui2 `d_780x1740`, `d_832x1792`, `x_*`.
 #[cfg(not(feature = "hybrid"))]
@@ -198,10 +200,31 @@ pub fn spill(w: u32, h: u32) -> Result<Spill, String> {
     Ok(Spill { va, size: 1024 * 2048 * 16, state: (STATE, state), store: (smelt_cmd::fixed::U_SPM, store(crate::uipass::spill_va())?, store(va)?) })
 }
 
+/// Why a job must not go without a spill buffer: its commands say that there is one, at our place, where nobody but the UI session makes any. (A capture of the vendor's names its own place, and drew
+/// without.)
+#[cfg(feature = "hybrid")]
+pub fn homeless(s: &smelt_cmd::snap::Snapshot) -> Option<String> {
+    let says = s.parts.get("3D").and_then(|w| w.get(0x220 / 4)).is_some_and(|w| w & HAS_SPILL != 0);
+    let ours = || s.find(STATE + 8, 2).is_some_and(|(i, k)| s.bufs[i].words[k..k + 2] == [PLACE as u32, 0x4000_0000 | (PLACE >> 32) as u32]);
+    (says && ours()).then(|| "refused: ui-spill: the job names memory behind a partial render that only the UI session makes".into())
+}
+
 impl Spill {
+    /// A finished job of ours made without it, as the session makes it with `SMELT_UI_SPILL=1`: for tools that send recorded jobs.
+    pub fn lay(&self, s: &mut smelt_cmd::snap::Snapshot) -> Result<(), String> {
+        let no = |what: &str| format!("refused: ui-spill: {what}");
+        let (i, k) = s.find(self.store.0, 4).ok_or_else(|| no("no store program in the job"))?;
+        let (j, n) = s.find(self.state.0, 8).ok_or_else(|| no("no place for the image state in the job"))?;
+        if s.bufs[i].words[k..k + 4] != self.store.1 { return Err(no("the job's store program is not the one we know")) }
+        s.bufs[i].words[k..k + 4].copy_from_slice(&self.store.2);
+        s.bufs[j].words[n..n + 8].copy_from_slice(&self.state.1);
+        self.command(s.parts.get_mut("3D").filter(|w| w.len() > 0x220 / 4).ok_or_else(|| no("no 3D command"))?);
+        Ok(())
+    }
+
     /// The words of the 3D command that differ between the vendor's passes with a spill buffer (42 captures) and those without whose colours are transient (56).
     pub fn command(&self, d3: &mut [u32]) {
-        d3[0x220 / 4] |= 0x0008_0000;
+        d3[0x220 / 4] |= HAS_SPILL;
         d3[0x1f0 / 4] = 0x0800_0001;
     }
 }

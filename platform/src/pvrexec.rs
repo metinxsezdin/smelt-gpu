@@ -205,6 +205,8 @@ pub(crate) mod draw {
             let pm = BufferSet::new();
             let pm_global = pm.add(mem.alloc(Place::At(0xfa_4000_0000), 0x41000, PM_FLAGS, PM)?);
             let change = crate::kickopts::get().map_err(|e| JobError::Kmd(input(e)))?;
+            #[cfg(feature = "hybrid")]
+            if let Some(why) = crate::kickopts::homeless(snap) { return Err(JobError::Kmd(input(why))) }
             let fl_global = FreeList::new(&mem, pm_global, None, 0x100, 0xd, change.global, 0x10000)?;
             let mut sync: Option<SyncBlock> = None;
             let mut sets: Vec<HwrtSet> = Vec::new();
@@ -456,7 +458,7 @@ pub(crate) mod draw {
             /// Gives the job in this memory to the kernel. Nothing of the job before it may still run. `ta`: its TA command, if not
             /// `build::ta(d)`. `after`: jobs of other connections of ours that must be done first; the GPU waits for them.
             /// `file`: another driver's sync file instead (`uisession::Session::kick_behind_another_driver`).
-            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32, after: &[&smelt_kmd::Fence], file: Option<std::os::fd::BorrowedFd>) -> Result<Flight> {
+            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32, after: &[&smelt_kmd::Fence], file: Option<std::os::fd::BorrowedFd>, spill: Option<&smelt_kmd::SpillBuffer>) -> Result<Flight> {
                 let (_, rctx, sets, sync) = self.lists.as_ref().ok_or(Error::NoHandle("contexts"))?;
                 for k in 0..2 {
                     sync.set(4 + k, 0)?;
@@ -473,7 +475,7 @@ pub(crate) mod draw {
                 };
                 crate::uisession::lap("before-kick");
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
-                let (fta, f3d) = rctx.kick_after(&RenderKick { spill: None,
+                let (fta, f3d) = rctx.kick_after(&RenderKick { spill,
                     hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: tla, timeline_3d: tl3, job_ref: job,
                 }, after.as_ref())?;
@@ -1766,6 +1768,11 @@ impl PvrExecutor {
         r
     }
 
+    #[cfg(test)]
+    pub(crate) fn ui_trusted(&self) -> (bool, u32) {
+        self.state.lock().ui.as_ref().map_or((true, 0), |ui| ui.trusted())
+    }
+
     /// For a tool, before its first job ([`Session::let_kicks_wait_for_others`](crate::uisession::Session::let_kicks_wait_for_others)); after [`ui_with`](Self::ui_with).
     pub fn ui_let_kicks_wait_for_others(&self) -> Result<(), ExecError> {
         self.state.lock().ui.as_mut().ok_or(ExecError::Hung)?.let_kicks_wait_for_others()
@@ -1939,6 +1946,10 @@ impl PvrExecutor {
             return Err(ExecError::Overlap(why));
         }
         if let Some(why) = snap.parts.get("3D").and_then(|w| crate::kickopts::crowded(d, w, &|a, n| snap.find(a, n).map(|(i, k)| snap.bufs[i].words[k..k + n].to_vec()))) {
+            return Err(ExecError::Overlap(why));
+        }
+        #[cfg(feature = "hybrid")]
+        if let Some(why) = crate::kickopts::homeless(snap) {
             return Err(ExecError::Overlap(why));
         }
         if !st.session.as_ref().is_some_and(|s| s.fits(d, snap)) {

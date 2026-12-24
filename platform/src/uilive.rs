@@ -1817,13 +1817,12 @@ impl Worker {
             let Some(at) = &mut self.used[i] else { return no("ui-room", "one of its pipelines made room for others since") };
             *at = Instant::now();
         }
-        // Where gpu-host has its frame threads, as our screen threads; to see what the core is worth.
-        if std::env::var("SMELT_UI_CPU").is_ok_and(|v| v == "1") { crate::cpu::place_this_thread("smelt-ui") }
         #[cfg(feature = "turn")]
         if let Some(turn) = t.record.turn.clone() {
             return self.in_turn(t, &turn);
         }
         uisession::begin();
+        crate::cpu::place_as("smelt-ui", crate::ways::CPU.on());
         let buffers = t.buffers.clone()?;
         if let Some(one) = p.one { uichain::check(one, &p.draws, |i| fragment(&p.pipelines[i]), &buffers)? }
         let until = Instant::now() + COPY_FOR;
@@ -3457,7 +3456,8 @@ pub(crate) mod tests {
             found.colour0 = Some(0);
         }
         c.rec.textures.get_mut(&1).unwrap().shared = None;
-        let size = ((row * rows) as u64).next_multiple_of(0x1000);
+        // As the phone's Vulkan makes it.
+        let size = ((row * rows) as u64).next_multiple_of(0x10000);
         let source = c.rec.textures[&3].shared.unwrap();
         let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (LANDING_FD, size)], false);
         let settings = Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: true };

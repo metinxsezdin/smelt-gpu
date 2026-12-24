@@ -48,8 +48,13 @@ impl Kept {
         Ok(Kept { ui: ui.clone(), outside: outside.clone(), stamp: pipes.programs.stamp, which, places, images, elements, zero_pages, wrote: Vec::new(), job })
     }
 
-    /// Makes it the job of `ui`. `data`: also what the pass's buffers hold; without it they are as they were, and only their addresses count.
+    /// Makes it the job of `ui`. After an error it is of no more use. `data`: also what the pass's buffers hold; without it they are as they were, and only their addresses count.
     pub fn patch(&mut self, pipes: &Pipes, ui: &Ui, outside: &Outside, data: bool) -> Result<(), String> {
+        // What it writes is told by whoever keeps it (`uikeep`), not by the job that is being made on this thread.
+        uipool::copied(|| self.patched(pipes, ui, outside, data))
+    }
+
+    fn patched(&mut self, pipes: &Pipes, ui: &Ui, outside: &Outside, data: bool) -> Result<(), String> {
         let was = &self.ui;
         if self.stamp != pipes.programs.stamp { return Err(other("the programs")) }
         // The pass's own size is in no word of a job but by the target it takes.
@@ -98,7 +103,10 @@ impl Kept {
         let (i, at) = self.images;
         self.job.snap.bufs[i].words[at..at + images.len()].copy_from_slice(&images);
         for (a, (new, old)) in elements.iter().zip(&self.elements).enumerate() {
-            for (&e, w) in new.iter().filter(|(e, w)| old.get(e) != Some(w)) { put(&mut self.job.snap, SAMPLER_ARRAYS[a] + 0x10 * e as u64, w, "sampler entry")? }
+            for (&e, w) in new.iter().filter(|(e, w)| old.get(e) != Some(w)) {
+                if *w == [0; 4] { return Err(other("an empty sampler entry")) }
+                put(&mut self.job.snap, SAMPLER_ARRAYS[a] + 0x10 * e as u64, w, "sampler entry")?
+            }
         }
         if was.clear != ui.clear {
             // The clear values lie behind the term block (`pass_words`); a pass that loads, and one nobody clears, has none of its own.
@@ -121,6 +129,26 @@ impl Kept {
         self.ui.textures.clone_from(&ui.textures);
         self.ui.samplers.clone_from(&ui.samplers);
         self.outside.clone_from(outside);
+        Ok(())
+    }
+
+    /// Its memory, to be sent; the rest stays here. It must come back (`job.snap`) before the next patch.
+    pub fn lend(&mut self) -> Job {
+        Job { snap: std::mem::take(&mut self.job.snap), pass: multi::Pass { pipes: vec![], draws: vec![], width: 0, height: 0, samples: 1, pass_words: vec![], prologue: None }, built: Default::default(),
+            ours: vec![], fixed: vec![], colour0: self.job.colour0, buffers: vec![], textures: vec![] }
+    }
+
+    /// What of the whole check goes by where the pass's pictures lie: apart from each other, from the job's memory, and from what the GPU alone uses (`hidden`) and the target. `check_beside` asks the same.
+    pub fn apart(&self, desc: &Desc, hidden: &[(u64, u64)]) -> Result<(), String> {
+        let no = |e: String| format!("refused: ui-check: {e}");
+        let spans = self.outside.spans();
+        let target = (desc.layout.image, desc.layout.image_size);
+        let meets = |a: (u64, u64), b: (u64, u64)| a.0 < b.0 + b.1 && b.0 < a.0 + a.1;
+        if let Some(e) = crate::pvrexec::lost(desc, &self.job.snap, &spans) { return Err(no(e)) }
+        for (i, p) in spans.iter().enumerate() {
+            if hidden.iter().chain([&target]).chain(&spans[i + 1..]).chain(&self.job.ours).any(|h| meets(*p, *h)) { return Err(no(format!("the picture {:#x}+{:#x} lies over something else", p.0, p.1))) }
+        }
+        if let Some(o) = self.job.ours.iter().find(|o| hidden.iter().chain([&target]).any(|h| meets(**o, *h))) { return Err(no(format!("our buffer {:#x}+{:#x} lies over the GPU's", o.0, o.1))) }
         Ok(())
     }
 
@@ -180,14 +208,14 @@ fn fill(s: &mut Snapshot, va: u64, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::uipass::tests::recorded;
     use crate::uisession::TestMaker;
     use std::time::{Duration, Instant};
 
     /// Every texture of one level another driver's, as in a turn.
-    fn outside(ui: &Ui, first: u64) -> Outside {
+    pub(crate) fn outside(ui: &Ui, first: u64) -> Outside {
         let (mut at, mut o) = (first, Outside::default());
         for (i, t) in ui.textures.iter().enumerate().filter(|t| t.1.levels == 1 && t.1.format != ASTC) {
             let size = (t.width as u64 * t.height as u64 * texel_bytes(t.format).unwrap() as u64).next_multiple_of(0x1000);
@@ -198,9 +226,9 @@ mod tests {
     }
 
     /// Numbers that are the same in every run.
-    struct Dice(u64);
+    pub(crate) struct Dice(pub(crate) u64);
     impl Dice {
-        fn of(&mut self, n: u64) -> u64 {
+        pub(crate) fn of(&mut self, n: u64) -> u64 {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
@@ -209,7 +237,7 @@ mod tests {
     }
 
     /// The recorded passes, each buffer with room behind it as iOS's rings have: a grab ends where its pass stops reading.
-    fn roomy() -> Option<(std::path::PathBuf, IosBase, Pipes, Vec<(String, Ui)>)> {
+    pub(crate) fn roomy() -> Option<(std::path::PathBuf, IosBase, Pipes, Vec<(String, Ui)>)> {
         let (dir, base, pipes, mut passes) = recorded()?;
         for b in passes.iter_mut().flat_map(|p| &mut p.1.buffers) {
             let mut v = (**b).clone();
@@ -220,7 +248,7 @@ mod tests {
     }
 
     /// A pass of the same form, with other places in its buffers, other bytes in them, other textures, counts, scissors and viewports: `what` says which, a bit each.
-    fn like(ui: &Ui, what: u64, dice: &mut Dice) -> Ui {
+    pub(crate) fn like(ui: &Ui, what: u64, dice: &mut Dice) -> Ui {
         let mut n = ui.clone();
         if what & 1 != 0 {
             for b in &mut n.buffers {

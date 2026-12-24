@@ -34,6 +34,9 @@ pub mod uimips;
 pub mod uipass;
 pub mod uisession;
 pub mod uipool;
+pub mod ways;
+#[cfg(feature = "hybrid")]
+pub mod uikeep;
 #[cfg(feature = "hybrid")]
 pub mod uiown;
 #[cfg(feature = "hybrid")]

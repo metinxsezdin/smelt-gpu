@@ -745,7 +745,7 @@ pub(crate) fn last_vertex(d: &Draw, buffers: &[Arc<Vec<u8>>]) -> Result<u64, Str
     u64::try_from(most as i64 + d.base_vertex as i64).map_err(|_| "refused: ui-index: a negative vertex".into())
 }
 
-mod keep;
+pub(crate) mod keep;
 pub use keep::Kept;
 
 /// The draws of a pass as the stream has them, and what they need of the job's other memory.
@@ -1072,6 +1072,26 @@ pub(crate) fn spill_va() -> u64 {
     passes::pass_spm(&passes::ios_attachments(0), TARGET.0, TARGET.1, true)
 }
 
+/// `SMELT_UI_SPILL=1`: memory behind a partial render, as the vendor hands it over with every kick ([`crate::kickopts::spill`]). Without it a pass that filled the parameter memory would store its tiles
+/// to addresses with nothing behind them: a fault or a hang. In the session alone (`uisession`), whose slots make that memory. For every pass into BGRA8 of [`TARGET`]'s or [`WIDE`]'s size: the vendor does it
+/// in passes with a depth buffer (capui2 `d_780x1740`, `d_832x1792`) and in passes without a draw (capempty `e_780x1740`), too. Of other formats and sizes we do not know every word. No partial render of
+/// ours was seen yet, so nothing shows that these words are right when it comes to one, and no bound may rest on them.
+#[cfg(not(test))]
+pub fn spill_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SMELT_UI_SPILL").is_ok_and(|v| v == "1")) && crate::uisession::on()
+}
+#[cfg(test)]
+thread_local!(pub(crate) static SPILL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+#[cfg(test)]
+pub fn spill_on() -> bool {
+    SPILL.get().unwrap_or_else(|| std::env::var("SMELT_UI_SPILL").is_ok_and(|v| v == "1") && crate::uisession::on())
+}
+
+fn spills(ui: &Ui, target: (u32, u32)) -> bool {
+    spill_on() && ui.format == BGRA8 && (target == TARGET || target == WIDE)
+}
+
 /// The pass's own words: the state record, the background's sources, clear or load, and the fixed programs (`vcown::place` step 5 for one
 /// draw; its step 6 must not run here, see `manydraws::state_record`).
 fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui, target: (u32, u32), c0: u32, reload: Option<&Reload>) -> Result<Vec<(u64, Vec<u32>)>, String> {
@@ -1093,7 +1113,8 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
     let mut atts = passes::ios_attachments(0);
     let e = |e: smelt_cmd::Error| format!("refused: ui-pass: {e}");
     let inputs = base.inputs()?;
-    let spill = Some(spill_va());
+    let memory = if spills(ui, target) { Some(crate::kickopts::spill(target.0, target.1).map_err(|e| format!("refused: ui-spill: {e}"))?) } else { None };
+    let spill = Some(memory.as_ref().map_or_else(spill_va, |m| m.va));
     let mut blocks = if ui.load {
         // 3D +0x4c / +0x50 bit 6: some attachment is cleared in memory; here c0 is loaded and the others never reach memory.
         for w in snap.parts.get_mut("3D").and_then(|w| w.get_mut(0x4c / 4..0x54 / 4)).ok_or("refused: ui-base: no 3D +0x4c")? {
@@ -1134,6 +1155,10 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         let at = |word: u32| CLEAR_AT.get(word as usize).copied().ok_or_else(|| format!("refused: ui-tile: a clear at tile word {word}"));
         b.words[at(c0)?] = ui.clear[0];
         if ui.format == RGBA16F { b.words[at(c0 + 1)?] = ui.clear[1] }
+    }
+    if let Some(m) = &memory {
+        blocks.push(passes::IosBlock { va: m.state.0, words: m.state.1.to_vec(), origin: passes::IosOrigin::Ours, name: "the spill buffer's image state" });
+        m.command(snap.parts.get_mut("3D").filter(|w| w.len() > 0x220 / 4).ok_or("refused: ui-base: no 3D command")?);
     }
     assemble_in(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?;
     if lines_alone(ui) {
@@ -1343,6 +1368,10 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         if !same(*va, w) {
             return Err(no(format!("the pass's words at {va:#x} are not as laid out")));
         }
+    }
+    let spilled = spills(ui, outside.target(ui));
+    if (part("3D", 0x220)? & crate::kickopts::HAS_SPILL != 0) != spilled || spilled && part("3D", 0x1f0)? != 0x0800_0001 {
+        return Err(no("the 3D command does not say what is behind a partial render".into()));
     }
     let kind = if lines_alone(ui) { 0 } else { NOT_LINES };
     if [part("3D", 0x44)? & NOT_LINES, part("3D", 0x48)? & NOT_LINES] != [kind; 2] {
