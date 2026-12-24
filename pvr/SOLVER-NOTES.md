@@ -733,7 +733,9 @@ says, 8 % of the pixels would be one step off the live program; without any half
 - **A register pair in A and a half in C, result one half:** adds all three. Whether it rounds in between is not known: 2 to 3 % of the pixels depend on it, so only a program with the same groups is safe.
 - Two more, in live programs alone so far [readings]: bank bits 1 0 with the third set (A 30, B 34, C 36) is the value a testing move hands on; operation bits 17 and 49 is that move, asking > 0.
 
-**capmat, read (28 shaders, 2026-12-24, predictions d21e0e32.. unchanged).**
+**capmat, read (28 shaders, 2026-12-24, predictions d21e0e32.. unchanged).** The frozen bar was not met, because the first reader read nothing; a second reader, changed after the captures were seen,
+gives 180 of 180 for all, arith and live (one program, 182 words), and says no to f32 and to a matrix stored as floats, and to the changed bits. That is enough to put the program into the compiler, not
+to count it as shown: the shadow run is its proof.
 - *First reading, with the reader the predictions were frozen with:* 28 of 28 "not read". **By that reading no form met the bar**, and none was compared. The reader took the packed constants for what
   the program reads; the vendor makes f32 of them in a program per draw (scale, the four rows' 16 numbers, limit, last scale), and only the last row stays packed. `gencapmat.py read --first` repeats it.
 - *Second reading, with the reader changed after the captures were seen:* `all`, `arith` and `live` give the live program's bits in 180 of 180 cases on the three paths. They are one program, 182 words.
@@ -741,4 +743,8 @@ says, 8 % of the pixels would be one step off the live program; without any half
 - *That the changed reader does not say yes to everything:* one bit of an operand or a result changed in each of the 67 float groups: 27 do not run, 39 are told apart, one passes, rightly (it names the
   other copy of the same word). No other constant may stand in any register it takes.
 - **So what makes the vendor add halves here is that the matrix is stored in halves**, not how the roundings are written: with floats in the buffer it adds in f32, whatever the shader says.
-
+**The bar of its shadow run, written before any run (2026-12-24).** Our program in place of 89802d's, shadow mode, no other new program in the same run:
+- at least 100 draws with it, in at least 20 passes; every one of those passes EQUAL; no hang, no lost work;
+- at least one of those passes changes pixels where such a draw lies, and at least two different matrices occur (else only that one matrix is shown, and it is written so).
+- Of the three paths of the limit only those that occur count as shown: the halves at 136 and 138 of buffer 1 are to be written down for each draw. A path that does not occur stays "not shown".
+One pass that differs: the program goes back to refused, whatever the others say. Fewer draws or passes: not decided, neither way.
