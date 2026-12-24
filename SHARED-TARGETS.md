@@ -626,3 +626,28 @@ Begun at the commit: the makers have the time the signal takes after it, 1,958 u
 | 2 threads, begun at the commit | 1.8 (3.7) |
 
 **What would decide:** if two threads bring less than a fifth, they are not worth their locks, and beginning early is all. If a row begun at the commit on one thread stays under 4 ms for 9 of 10 rows, threads are not needed for the first step.
+
+**Counted, the same day** (`pvr/sh/rowthreads.py`; it stops if a count with more threads comes out worse than one with fewer). From Vulkan's signal to the last kick of a row, ms, median (90 %):
+| | begun at the signal | expected | begun at the commit | expected |
+|---|---|---|---|---|
+| everything on one thread | 4.6 (8.3) | 4.6 (8.3) | **2.6 (6.3)** | 2.8 (6.4) |
+| two threads: one patches the kept passes, asks and kicks, the other makes the rest | 4.6 (5.3) | 3.3 (5.6) | **2.6 (3.3)** | 1.8 (3.7) |
+| two makers beside a thread that kicks | 1.8 (5.2) | | 1.6 (3.3) | |
+| three makers beside a thread that kicks | 1.6 (5.2) | 3.1 (5.4) | 1.6 (3.3) | |
+
+The expectation did not say whether the thread that kicks is one of those counted, so for two and three threads it can be held against either line. 211 of the 512 rows have a large pass that no kept shape has; for them alone, begun at the commit: 6.3 (6.8) on one thread, 3.3 (3.4) on two.
+
+**What the hold does not say: the work.** To begin early shortens what iOS waits, not what a thread has to do. A picture of Settings is 1.9 such rows:
+| work for a picture, ms, mean | one thread | the thread with the kept passes and the kicks | the other |
+|---|---|---|---|
+| all rows | **10.2** | 6.7 | 3.5 |
+| rows with such a large pass alone | 14.4 | 6.2 | **8.2** |
+
+**Read from it:**
+1. **One thread is not enough for 120 in Settings, whenever it begins:** 10.2 ms of work do not fit into 8.3. I had written "if a row begun at the commit stays under 4 ms for 9 of 10 rows, threads are not needed for the first step". It does not (6.3), and by the work it would not have been enough if it had.
+2. **Two threads fit, with this split:** all kept passes and the kicks on one, everything that is made anew on the other. No template is needed twice, since kept passes never leave their thread. A third thread saves nothing.
+3. **Where every row has a new large pass the second thread is full** (8.2 of 8.3). So that pass must also become cheaper: made with SMELT_UI_FAST (40 % less on the Mac), or its runs of draws kept.
+4. **Begin at the commit.** It costs no thread and takes 2 ms off every hold.
+
+**In which order:** the kept job in the live way first (one thread, at the signal); then the making moved to the commit; then the second thread for what is not kept.
+**Not in it:** the wait for a slot, two threads slowing each other down (memory, clock, small cores), the GPU's time. The lead of 1,958 us is a median of turns behind Vulkan's passes; where Smelt draws whole rows the wait is for our own GPU work instead.
