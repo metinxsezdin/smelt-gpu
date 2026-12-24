@@ -12,7 +12,7 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
 4. **Our small pass is not dearer than his. That claim is withdrawn** [M, `plug`]. Behind a long job an 8x9 pass of ours costs **58** (43 to 68), his 81, both with three colours at 396 MHz; at the very worst reading of late stamps ours is 108, still short of "dearer" (section 6). The 176 of `sizes` was the price of a row that begins on an idle GPU.
 5. **What costs is the gap, not the pass** [M for 8x9]. The same job costs 58 in a busy queue, 200 to 250 in a row from an idle GPU, and 360 to 570 alone (three rows, one of them not counted), from its call's return to its end. **A row of passes has to be kicked together** (section 7).
 6. **A row of eleven passes kicked together takes 0.47 of the time it takes one by one** [M, `row`]: 355 against 749 a pass. The bar was one half: one turn for a whole row is worth building.
-   **A Settings frame of ours, with that row's prices: 7.1 to 7.9 ms at 396 MHz, 4.8 to 6.6 at iOS's mean clock of 587, against his 7.1 there** [I] (section 7). The 2.2 to 6.5 that stood here were too low: its large passes were taken from a faster clock.
+   **A Settings frame of ours, with that row's prices: 7.1 to 7.9 ms at 396 MHz, 4.8 to 6.6 at iOS's mean clock of 587, against his 7.1 there** [I] (section 7). That is for two rows a picture; live there are 3.2, which adds some 0.6 at 396 MHz. The 2.2 to 6.5 that stood here were too low: its large passes were taken from a faster clock.
 7. The change of address space and iOS's three colours cost nothing; iDroid's barrier costs him 52 a pass [M, vkrows, vkrows2].
 8. The small levels of the blur chains as compute would save some 0.4 ms a frame at most, and a kernel's write rounds otherwise than a pass does (section 8): closed.
 
@@ -261,6 +261,8 @@ A frame has 8.3. **Passes in turns of their own cannot make 120 in Settings, wha
 | two fronts of 522 | 1.0 | |
 | **together** | **7.1 to 7.9** | **4.8 to 6.6** |
 | every pass waited for, 24.5 at 749 | 18.4 | 12 to 16 |
+
+**Corrected 2026-12-25: a picture has 3.1 to 3.35 rows live, not two** (CPU-TIME-NOTES.md, section 2), for iDroid cuts iOS's command buffer. That is some 0.6 ms more of fronts at 396 MHz: **7.7 to 8.5, and with the display's pass over 8.3.** The figures here hold only if iDroid does not cut inside a row.
 
 *Measured:* the prices, at 396 MHz, iOS off. *Inferred:* which price each of Settings' passes has (its large pass has 135 draws, ours 84), and the fall with the clock: by the clock alone 0.67, by how the vendor's own passes fell from 396 to 900 MHz 0.87 for small and 0.78 for full-size ones (section 1). His 7.1 are at the same mean clock, with iDroid's barriers and as a sum that counts
 overlaps twice. **So by reckoning we are at or under him, and inside 8.3 with the display's pass (0.45). Not to be claimed before a whole row has run beside iOS.** One by one we are not inside it at any clock.
