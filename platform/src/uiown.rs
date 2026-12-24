@@ -1643,7 +1643,7 @@ pub(crate) mod tests {
     }
 
     /// Three jobs for the phone, iOS off, for a83ae635496fe01cf's bar (`pvr/sh/genblurpic.py`): iOS's blur step of mips2 `equal-2`, 112x56 out of level 0 of 224x112, that level given as a picture of
-    /// one level. `1-ours-recorded` and `3-ours-noise` with our program, `2-live-noise` with iOS's; the noise is the table's. `SMELT_BLURPIC` names the folder, `SMELT_BLURPIC_LIKE` the job with
+    /// one level, and the shader asking for level 1. `1-ours-recorded` and `3-ours-noise` with our program, `2-live-noise` with iOS's; the noise is the table's. `SMELT_BLURPIC` names the folder, `SMELT_BLURPIC_LIKE` the job with
     /// iOS's program and the recorded picture that came out EQUAL on the phone (lodpic2 `3-asks1`): what is made here with that program and picture must be that job, but for memory the pass does not name.
     #[test]
     fn jobs_of_the_blur_step_for_the_phone() {
@@ -1665,15 +1665,18 @@ pub(crate) mod tests {
             assert_eq!((t.format, t.width, t.height, noise.len()), (80, 224, 112, 224 * 112 * 4));
             let first = t.bytes[..noise.len()].to_vec();
             (t.levels, t.bytes) = (1, Arc::new(if noisy { noise.clone() } else { first }));
+            // The level the shader asks for: 0 as recorded, 1 in the job that ran, where the only level there is answers.
+            let b = u.draws[0].buffers[&(Stage::Fragment, 1)];
+            let bytes = Arc::make_mut(&mut u.buffers[b.buffer]);
+            let asks = &mut bytes[b.offset as usize..][..4];
+            assert_eq!(*asks, 0f32.to_le_bytes(), "{name}");
+            asks.copy_from_slice(&1f32.to_le_bytes());
             assert!(settle(&mut u).is_empty(), "{name}");
             let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
             let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
             pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
             let read = |s: &Snapshot| multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
             let back = read(&s);
-            // The level the shader asks for, by the buffer it reads.
-            let b = u.draws[0].buffers[&(Stage::Fragment, 1)];
-            assert_eq!(&u.buffers[b.buffer][b.offset as usize..][..4], 1f32.to_le_bytes(), "{name}: level 1");
             let picture: Vec<u8> = rd(&s, SOURCE, noise.len() / 4).unwrap().iter().flat_map(|w| w.to_le_bytes()).collect();
             assert_eq!(picture, **u.textures[0].bytes, "{name}: the source where the reader looks for it");
             println!("BLURPIC {name}: {} buffers, {} draw", s.bufs.len(), back.draws.len());
