@@ -938,7 +938,97 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *capblur2 (25 shaders, fac2a58f.. unchanged): control word for word, NO FORM GOOD.* The frozen reader read 9 of the 24 forms, all another expression; not read: the twelve `_x`, and `v`, `p`, `a`
   with end 2. A second reader, written after the captures were seen (the flag as a compare with 0), reads 18 of 24: all another expression as well; the 6 left (`v`, `p`, `a` with end 2) have a product
   of pairs that is not read. Nearest: `b_k_1`: every ring and C are the live program's, but D w3 + (B w2 + C) is made with a rounding to f32 in between, where the live program has one group.
-- **What keeps a rounding is the mark NoContraction on the conversion itself.** iOS's module (variable_blur_downsample) marks 58 of its 58 OpFConvert, and of its sums only those of the XR decoding (13 of
-  25), none of the rings'. Our `precise` marks the sums and products and none of the 32 OpFConvert (`b_p_3`, the same operations otherwise), and the vendor drops most of its roundings. GLSL cannot mark a
-  conversion; the SPIR-V can be marked after glslc. [reading of two modules; a package must show it]. It would explain capcopy, capfull and the roundings that only packHalf2x16 kept.
+- *A lead that was wrong:* iOS's module (variable_blur_downsample) marks 58 of its 58 OpFConvert NoContraction and none of the rings' sums; our `precise` marks the sums and no conversion. It looked like
+  the cause of our lost roundings. capblur3 and capmark (below) say it is not.
 
+## 2026-12-24: capblur3 and capmark read: the mark on a conversion keeps no rounding
+- *Controls word for word in both; capblur3 843de0f7.., capmark 91a2668e.. unchanged.* capmark: the copy and the shape, two forms each: with every conversion marked 0 of 3 roundings, without 0 of 3: NOT
+  SHOWN. capblur3: 1. false, 2. false (`m_r_3_c_x` and its counter-test `m_r_3_0_x` keep the same three), 3. `m_r_3_c_x` is not good. No form good.
+- *What does change something:* `m_r_3_a_x`, marks on conversions AND on sums and products, each texel rounded first: nine of nine, and 0.000000 from the module's formula: every rounding iOS wrote. It is not
+  the live program, which leaves the texels as they are. The same marks without rounded texels (`m_n_3_a`, `_x`): three of nine. So a rounded sum seems to stay where it is marked and both its terms are
+  halves already [reading, one pair of forms].
+- *Where the blur stands:* `b_k_1` has all ten rounded sums of the live program; its end is D w3 + (B w2 + C) in two steps by f32 where the live program has one group of a pair, a pair and a half; that group
+  stands in captures of ours (b_v_3, b_a_3 and others). By the reader's arithmetic no half differs in 20,000 random cases; that is no proof. And the live program makes a texel's place in one step, K L + uv;
+  ours adds a product made before the draw: one rounding more.
+
+## 2026-12-24: the picture of the copy and the shape (inplace, 62e2e6db.. unchanged): three times PASSED
+- (1) The vendor's driver with our captured short forms: a REFERENCE; the model's pixel in all 1,349,736 without an edge; on an edge 7,397 of 7,464, the others 1 off (the model's coverage is not the GPU's
+  to the last bit). (2) iOS's live programs in our pass: byte for byte the same picture. (3) Ours: byte for byte the same.
+- So the GPU itself says that the short forms are iOS's functions for these inputs, the copy's alpha included, to 8 bits. Not shown: a draw with a flag of the gamma tables set (ours are never used there).
+
+## 2026-12-24: capblur4 read, and a program of ours for variable_blur_downsample (8b2161)
+- *capblur4 (19 shaders, 49aa57fa.. unchanged): control word for word, NO FORM GOOD by its bar.* `fma()` in GLSL does not keep a texel's place in one step (0 of 8 in every form; the live program 8 of 8).
+- *But the calculation is there:* `e_p_w_s` (the same words as `e_p_w_d`, `e_f_w_s`, `e_f_w_d`) is the live program's expression in each of the four channels, with one map of places for all. The frozen reader
+  called it another one because the live program has the inner weight in two places (S55, both halves) and ours in one, and the reader allows one place for one place. In the live program's block both
+  halves are the same number, 0.0902. Told beside the frozen result, not instead of it.
+- *The program (`blurfrag.rs`): e_p_w_s with its eight groups `uv + step` made `K * size + uv`,* two moves in front that put the sizes into registers 10 and 11, and eight moves of the pixel's own place that
+  read its registers and not the places it was handed on in. `fma S, R, R` stands 198 times in captures of ours, 34 values in each operand, and is what the live program has there. By the reader it is the live
+  expression, every rounding, with the places in one step and each step's sign and size.
+- **It is a program that nobody's compiler made: a capture with groups of ours in it.** A capture of the whole does not exist to compare it with, so paper is all there is until the picture beside iOS's live
+  program says the same byte for byte. Until then it is not proven, and must not count.
+- *Its texel groups:* image S8, sampler S9, level S15 (explicit), as the captured shader `textureLod` has them; bit 57 (a level, not a
+  bias: SAMPLE-NOTES) is set in both, as in all 1,021 groups of ours with `textureLod` (and in 82 of 655 without it: not explained). The live
+  program's have two words more, for a texture out of a table; what their bits say of waits is not decoded.
+- *Built (2026-12-24):* the words Rust makes are the prototype's in all 91 groups and the live expression by the reader, one map of places for the four channels, each place filled as the map asks (the size at
+  byte 4 for x, at byte 8 for y). Each new group has a form that captures of ours have, numbers of registers left out: `fma S, R, R` 149 times, the moves 194 and 533. The picture beside iOS's program
+  (`genblurpic.py`) is still to come; it cannot show whether a place is made in one step or the last step is one group: by the model no pixel changes for either.
+
+## 2026-12-24: the next fragment programs by share: what they compute (iOS's modules read; textures from the dumped passes)
+| Program | Share | What it does | New for us |
+|---|---|---|---|
+| `luma_boost_lph` (4848f9, 95 words) | 1.38 % | the picture in place; its luma as a half times a half (byte 2) looks up a curve, R8 128x1, in all 66 dumped draws; that times two halves (4, 0) is added to r, g, b | a sum of three products of halves in a half; format R8 in uiown's list |
+| `edr_scale_lph` (e450fc, 337 words) | 1.38 % | the picture without its alpha, scaled, through two tables of 32,768 halves (buffer 7, always), scaled in between; noise from a 32x32 BGRA8 texture, half off, times a half of buffer 5, but not on black; times alpha | loads from memory for each pixel (capfull has them captured) |
+| `fixed_frag` b20a27 (585 words) and 80d4bb (726) | 1.46, 1.47 % | one function, one constant apart (47: 0x14, 0x15): the distance to a rounded box and its normal; four rims, each by distance, its own light's angle and a soft edge; two colours; over the picture through the colour matrix; discard where nothing is seen. 80d4bb has the corner with the polynomial, as 3f294e | discard, and what it does to a pass's state; about 15 roundings in halves a rim |
+
+- *Texel groups, the level's register* (2026-12-24): bits 42, 40, 43, 38, 44, 45, as the bias's: with `textureLod` it stood at 11, 14, 15, 30, 32, 34, 36, 38; in e_p_w_s it is 15, and that shader's loads put
+  three words from the start of its buffer to registers 15 to 17 (level, sizes). A control word of a load: words in bits 0 to 12, register from bit 13 on, bit 31 the last. In iOS's groups of four words the
+  level's register is not decoded.
+
+## 2026-12-24: the four rims (fixed_frag b20a27, 80d4bb; 1.46 and 1.47 %), iOS's modules read whole, and their discard
+- *What they compute.* p: the place in the box (varying texcoord0A); d: how far outside (b20a27 max of |p| - half size, each a half; 80d4bb the corner with the polynomial, as 3f294e, of radius |f10|, sides f8, f9);
+  n: the outline's normal, turned by the 2x2 at f4..f7 and made a unit. x = -d - inset. A rim of width w: soft edge at 0 and at w over fwidth(x), falling with x / w, times the light: sat((+-(l . n) - a) / (1 - a)).
+  Rims 1, 2: opposite lights, falling from 1 to `soft` of it; 3, 4: likewise, falling to 0. Each r / h(-c r + c + 1); 1 and 3 times colour A, 2 and 4 times colour B; the sum's alpha is the overlay's.
+  The overlay's colour: the picture without alpha through the matrix (halves from byte 96), held to -0.75 .. limit, times both alphas; out = overlay + (1 - its alpha) picture s(150); then rgb times s(148).
+  Halves from byte 208: w1 a1 c1, light x y, w2 a2 c2, soft (10), inset (11), w3 a3 c3, w4 a4 c4 (12 to 17), flag (18), A (20), B (24). Matrix 96, limits 136, scales 148 and 150.
+- *The discard:* where the four rims add up to under .0001, or x < -5. In the live programs it stands behind the four rims, but the picture is read before it (b20a27 group 47 of 249, the discard at 133).
+- *Can it be reached?* Said before the count: in practically every draw. Counted (run1, pixel by pixel by a model, inside the scissor): **1,860 of 1,860 draws of b20a27 and 1,848 of 1,849 of 80d4bb**; 87.9 and 79.8 % of the
+  pixels. (4,617 draws in all; 251 without their constants, 657 more without their corners.) So no form without it behind "it cannot happen".
+  The 908 draws that could not be counted need no count: the conditions below are asked of each draw's own bytes at the commit, so a draw that differs, counted or not, gets the vendor's program.
+- *But it does not change the picture:* with rims of 0 the program would write the picture times s(150) s(148), and those are 1.0859375 and 0.92138671875 in all 4,366 draws: 256 of 256 values come back. With a rim under .0001:
+  none of 9.4 million cases (every value, every overlay colour allowed) would be another 8-bit value, the furthest .300 of a step from its own (.5 would change it). `x < -5` alone never decided. So **a form without
+  the discard draws the same picture wherever the two scales are these**, on condition of these bytes in every draw. By arithmetic of a model; a picture beside iOS's program must show it.
+- *The same in all 4,366 draws,* so conditions may take their place: w1 = w2 = 1, c1 = c2 = 0, light (0, -1), soft .75, inset 0, flag 0, limits (1.0859375, 0), the mix to the round normal (f3) 0. Not the same: the angles,
+  w3 = w4 (8 in 4,314), c3 = c4 (11.34 in 4,316), the colours, 31 matrices, the box, the corner.
+- *Not read yet in the live programs:* values handed on twice in one group (4 to 6 a program), operations (13, 17, 49, 61), (13, 17, 49, 53, 61) and (13, 17, 44, 48, 49, 61), the discard's own groups. So which
+  roundings the live programs keep is not known yet.
+
+## 2026-12-24: capnext read: luma_boost (4848f9) and edr_scale (e450fc) in our own GLSL
+- *Ran at 14:42,* 11 of 11, control word for word. **By the frozen reader (commit 500e2e2) no form is good,** neither luma_boost nor edr_scale. That result stands.
+- *A second reader, written after the captures were seen* (gencapnext.py read2), says otherwise. The first one missed three things in OUR programs: the blue channel leaves by a move of a whole register; the tile's
+  colours come into R0 to R3 where a texel lay before; and h(c a) is made in the per-draw program and comes as one constant.
+  luma_boost: `l_k` (packHalf2x16 and back at each step) has iOS's expression in all three channels, with S1 for h(c a), S0 for b, and the four numbers at S14 to S17. l_v, l_a, l_m leave out the rounding of h(k t).
+  My decimals for the weights are one bit off iOS's (3f371fff for 3f372000, and so on): whoever builds the program must write iOS's numbers, and S1 as h(c a), into the constants.
+  edr_scale: all four forms have iOS's first stage in three channels; the second, h(b T1), is seen in one or two channels by the reader and in three by hand; the end is h(((noise - .5) m + T2) alpha) with iOS's roundings.
+  Not read: the group that chooses the amount m (black: 0), and all whole-number groups of the tables. So edr_scale is likely, not said.
+- *A discard* makes the small shader 10 words longer, and in the state one block grows by 16 bytes: everything behind it moves, so most of the 80 changed words are places. Not looked at further: the rims go without it.
+- *New field:* bit 61 with 13 and 17: 1.0 where the comparison holds, else 0.0. Which comparison: the same table as for a compare, without bit 45, which is the register's here. 90 groups in 2,064 programs of ours, with <, <=, >, >=
+  and != , each what the source asks for. Bit 53 turns it round (`step`; 4 captures, only with <; iOS's rims have it with >).
+
+## 2026-12-24: blurpic read: iOS's picture is right, the model was short
+- iOS's program with noise: in time, 6,272 pixels changed and no other. The model met 4,505 exactly, all others by 1; the bar asked for 80 %, so the run ended there and said nothing about our program.
+- *The layout is not at fault:* the noise read one row or texel off would be up to 22 off, and of 150 single texels of another colour 148 would show as more than 1. All pixels are within 1.
+- *The model is:* with the place between two texels cut off at 8 bits, not rounded, it meets 5,224 of the noise and 6,000 instead of 5,887 of Vulkan's recorded picture. Better on both, still not the GPU's arithmetic.
+- The 80 came from a smooth picture and was not needed: ours is held against iOS's picture bit for bit. blurpic2 (genblurpic2.py) takes that picture as the known reference and sends our two jobs alone.
+
+## 2026-12-24: blurpic2: our blur program draws iOS's picture, bit for bit
+- `1-ours-recorded` and `3-ours-noise`: PASSED, 0 of 6,272 pixels differ, none outside the pass, both fences in time. So blurfrag.rs, a program that no compiler made, is iOS's variable_blur_downsample for this pass:
+  112x56 out of 224x112, BGRA8. Not shown: other sizes and formats, a texture with several levels, a texel's place in one step or two (no pixel can tell).
+- Packages on the way: capblur2, capblur3, capmark, capblur4 (no form good by its bar), blurpic (no reference by its bar). Two wrong leads: the mark on a conversion, the 80 % asked of a model.
+
+## 2026-12-24: the four rims' live programs read from beginning to end; caprims prepared
+- *b20a27 and 80d4bb on numbers against their modules* (gencaprims.py tests): 400 random cases each, 242 and 192 with a rim: all four channels at most .00047 off, which is the last rounding. So the live roundings are known:
+  halves are b20a27's two distances, 80d4bb's largest distance, each product and sum of the matrix, the overlay's alpha, the sum the discard asks, and the four results. All else is f32.
+- *Five readings it takes, in no capture of ours* (3,484 programs looked at): R1 a group hands its result to the next one and an operand beside it; R2 a result without bit 18 goes to a third place, X, which operands of
+  bank (1, 0) with the third bit read; R3 a reciprocal takes its operand from X (bits 27, 29) and puts its result there (23, 26); R4 bit 30 is the 16 of its result register; R5 (13, 45, 49) a sum that asks whether it is
+  above 0. Another place, no second value or another operand in R1 spoils both programs. Readings until captures of our own show them: caprims asks.
+- *caprims:* 8 shaders and the control, compile only: each of the two in two forms without the discard for the common constants, b20a27 whole, one rim, four presses, comparisons that choose.
