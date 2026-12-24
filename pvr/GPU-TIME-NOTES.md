@@ -233,7 +233,7 @@ A frame has 8.3. **Passes in turns of their own cannot make 120 in Settings, wha
 | a pass | 749 (661 to 1,173) | **355** (345 to 388) |
 | the row | 8,120 | 3,882 |
 
-**0.47: confirmed by the bar.** *Expected* 550 to 850, 230 to 450 and 0.4 to 0.6: all three came. Two rows of EACH took 1,107 and 1,173; without them its median is 712 and the ratio 0.50. **A gap costs 424,** as `plug` had it (330 to 540): some 390 from a call's return to the end of a pass that draws next to nothing, and 115 until our next call.
+**0.47: confirmed by the bar.** *Expected* 550 to 850, 230 to 450 and 0.4 to 0.6: all three came. Two rows of EACH took 1,107 and 1,173; without them its median is 712 and the ratio 0.50. **A gap costs 424,** as `plug` had it (330 to 540): some 390 from a call's return to the end of a small pass and 115 until our next call, less the 60 to 130 the pass costs in a row anyway.
 
 **Did a row run dry?** Not through us: in every row the last of the eleven calls had returned 317 to 1,488 before the FIRST job ended. But the GPU did stand still for the fence, see below.
 
