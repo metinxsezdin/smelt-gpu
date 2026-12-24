@@ -740,5 +740,5 @@ step1'in sebebi bulundu (kod okunarak): iOS geçişin çizim boyunu açıkça s�
 **spill 15:03 (`$PVRSP/spill`, bizden 108 gönderim): HEPSİ DOĞRU.** Taşma belleği elde olan ve olmayan işlerimiz (224x112; 780x1740 yükleyen; 1.974 üçgenli) Vulkan'ın resmiyle aynı; süre oranı 0,99, 0,92, 1,02 (çıta 0,90-1,10). Yarım çizimi göstermez; `SMELT_UI_SPILL=1` gölgede denenebilir.
 **tri4dry okundu (a7648):** 235 kuru parçanın 48'i kesin olarak 1.924-3.238 üçgenli, 48'i de AYNI. İçine çizme (`into`) için kuru şart tuttu; 300-1.900 arası hiç gelmedi.
 **caprims 15:05 ve caprims2 15:13 (kullanıcının sözüyle, kilitli, yalnız derleme, tahminler önceden kilitli 86d2c100… ve 716e12c0…): 9 / 9 ve 8 / 8 derlendi.** caprims'in kilitli çıtasına göre tam biçimlerin hiçbiri iyi değil; eksikler yer yer biliniyor (a83), caprims2 onları soruyor.
-**capui10 15:13 (üreticinin sürücüsü, 9 iş): çalıştı.** RGBA16F arkasında RG32F ve RGBA16F olan parçalar (kinds1'de geri çevrilen 20 parça); sonuçları okunuyor.
+**capui10 15:13 (üreticinin sürücüsü, 9 iş): 6 PASS, 3 BAD.** BAD olanların üçü de derinliksiz yükleyenler (`h_*_plain`): resim beklenenden başka; sebep okunacak, o üçü ölçü sayılmaz. RGBA16F arkasında RG32F ve RGBA16F olan parçalar (kinds1'de geri çevrilen 20 parça); sonuçları okunuyor.
 
