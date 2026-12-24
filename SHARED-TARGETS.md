@@ -591,7 +591,7 @@ has is patched (Mac: 1/10 of making and checking), its buffers lie in place and 
 **Wrong in the expectation:** the push block breaks nothing. The census said it of 511 of the 512 rows, but that is the Mac's device profile (128 bytes of push constants, few formats). The phone drew 103 passes of iOS's blur into RGBA16F in kinds1, every one EQUAL, 31 of them of the very size this row has.
 
 **Read from it:**
-1. **The row can be taken whole.** One limit stands in the way, 1,000 triangles, and it is our own: 357 rows have one pass of 2,000 to 3,238 triangles, none has more. In shadow such passes were EQUAL up to 4,000 (tria1 to tria3, kinds1); in iOS's image or a landing row none was tried. So the plan stays: no rows with holes. **Decided 2026-12-24, about 14:40, as the coordinator passed it on:** the user wants the limit raised for iOS's own image too, so SMELT_UI_INTO_TRIANGLES may be 4,000 with `into`, after a dry run whose DRY lines for passes of 1,000 to 4,000 triangles are all EQUAL. The first run with SMELT_SHARED_FRESH=1 keeps step3k's limit.
+1. **The row can be taken whole.** One limit stands in the way, 1,000 triangles, and it is our own: 357 rows have one pass of 2,000 to 3,238 triangles, none has more. In shadow such passes were EQUAL up to 4,000 (tria1 to tria3, kinds1); in iOS's image or a landing row none was tried. So the plan stays: no rows with holes. **Decided 2026-12-24, in the afternoon, as the coordinator passed it on:** the user wants the limit raised for iOS's own image too, so SMELT_UI_INTO_TRIANGLES may be 4,000 with `into`, after a dry run whose DRY lines for passes of 1,000 to 4,000 triangles are all EQUAL. The first run with SMELT_SHARED_FRESH=1 keeps step3k's limit.
 2. **Today's making is out,** as expected, by a factor of 1.5 to 3 a row, and a picture has about two such rows (step3k: 21.6 passes a picture).
 3. **Kept jobs come to the edge and not under it.** Two rows of 4.6 ms are 9.2 of the 8.3 ms a picture has, on one thread, with a thread that sleeps between; warm, supposed, 8.2. Nothing would be left for the rest. Kept jobs alone do not make 120 in Settings.
 4. **What is left is one pass.** Kept shapes have 95 % of the passes and 51 % of the draws. The 5 % that are made anew take 44 % of the time: the screen's large pass, 80 draws and more, some 4 ms each. Three quarters of all passes have one draw and cost, kept, under 0.3 ms. So the next thing worth building for the pace is that pass made
@@ -654,3 +654,22 @@ The expectation did not say whether the thread that kicks is one of those counte
 
 **The large passes, a question of the coordinator's: how many have a row of draws that did not change? Expected before it was counted (2026-12-24).** So far a kept shape had to have the same counts of indices and instances; `Kept::patch` lets them change. Of the 211 large passes in Settings that no kept shape had, by the looser rule: **a third** kept, for iOS draws
 the same list while it scrolls and only the glyphs' counts differ; of the rest most have a draw put in or taken out. With SMELT_UI_FAST (making and checking 40 % less, Mac) and that third: the second thread's work where every row has a new large pass falls from 8.2 to about 4 ms, one thread's for all rows from 10.2 to about 8.5.
+
+**Counted** (`landing/row/rowskept2.py`, `large.py`): the 512 rows have 357 large passes (over 40 draws, 135 at the median).
+| kept by which rule | of 357 |
+|---|---|
+| strict, as counted above | 146 |
+| as `Kept::patch` takes it: counts of indices and instances may change | 158 |
+| the same pipelines and number of draws, whatever else changed | 182 |
+
+**Wrong again: not a third of the 211 but 12.** What changes is the list itself: only 161 have as many draws as the large pass before; 175 have 1 to 5 more or fewer, 20 differ by more.
+
+| work for a picture, ms, mean | one thread | the thread with the kept passes and the kicks | the other | the other, where every row has a new large pass |
+|---|---|---|---|---|
+| as counted above | 10.2 | 6.7 | 3.5 | 8.2 |
+| with SMELT_UI_FAST (40 % off making and checking, Mac) | 9.0 | 6.7 | 2.3 | **5.4** |
+| kept as the patch takes it | 10.0 | 6.7 | 3.3 | 7.7 |
+| both | 8.9 | 6.7 | 2.2 | 5.0 |
+
+**Read from it:** FAST is what helps the second thread, and it exists: 5.4 of 8.3 ms leaves room. The looser rule brings next to nothing. One thread stays over 8.3 ms with both. Half of the large passes are the one before but for a few draws; that is where more could be won, but laying such a row anew in a kept job was measured and gained nothing (a7648c1598bf253e4,
+"Runs of draws"), so it would take keeping the runs themselves, which nobody has built. Now the thread with the kept passes is the fuller one: 6.7 ms, of it 2.1 the ask, the wait and the first kick of each row.
