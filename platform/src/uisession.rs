@@ -21,7 +21,7 @@
 
 use std::cell::RefCell;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 thread_local!(static LAPS: RefCell<Option<Laps>> = const { RefCell::new(None) });
@@ -258,14 +258,48 @@ pub type Ask<'a> = dyn Fn() -> Result<(), String> + 'a;
 
 /// A buffer that was made for pictures of ours to land in (SHARED-TARGETS.md, "Where the other passes land"): another driver made its memory and copies out of it, but nobody else draws
 /// there, and nothing of iOS's is in it. So a job into one may be sent while an earlier one still runs, which a job into iOS's own image may not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Landing(i32);
+///
+/// It gives one [`Landing`] at a time, and the next only when nobody holds the last one: not the job, whose picture may not be drawn yet, and not whoever copies the picture out
+/// ([`Landing::reader`]). So no job can draw over a picture that is still wanted, and after a job that never ended the buffer gives nothing any more.
+pub struct LandingBuffer(Arc<Memory>);
+
+struct Memory {
+    fd: i32,
+    /// What holds the descriptor open and the memory there.
+    _keep: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl LandingBuffer {
+    /// The dma-buf `fd`, open while `keep` lives. **Said by whoever made the memory for this, at the place where it is made, and by nobody else:** where a descriptor came from cannot
+    /// be seen on it.
+    pub fn made(fd: i32, keep: Arc<dyn std::any::Any + Send + Sync>) -> LandingBuffer {
+        LandingBuffer(Arc::new(Memory { fd, _keep: keep }))
+    }
+
+    /// The buffer for one more job; None: the last one's picture is still drawn or read.
+    pub fn next(&mut self) -> Option<Landing> {
+        Arc::get_mut(&mut self.0)?;
+        Some(Landing { memory: self.0.clone(), used: AtomicBool::new(false) })
+    }
+}
+
+/// A [`LandingBuffer`] for one job.
+pub struct Landing {
+    memory: Arc<Memory>,
+    /// A job was laid out for it.
+    used: AtomicBool,
+}
 
 impl Landing {
-    /// The dma-buf `fd`. **Said by whoever made the memory for this, at the place where it is made, and by nobody else:** where a descriptor came from cannot be seen on it.
-    pub fn made(fd: i32) -> Landing {
-        Landing(fd)
+    /// Held by whoever reads the picture, another driver's command buffer say, until it is done.
+    pub fn reader(&self) -> LandingReader {
+        LandingReader { _memory: self.memory.clone() }
     }
+}
+
+/// While it lives the picture stays as it is.
+pub struct LandingReader {
+    _memory: Arc<Memory>,
 }
 
 /// What of a job is another driver's, handed over for as long as the job runs (`uishared`). Nothing, by default.
@@ -279,8 +313,8 @@ pub struct Beside<'a> {
     pub texels: &'a [Texels],
     /// The target is this dma-buf, not the slot's own memory. The CPU touches neither.
     pub into: Option<i32>,
-    /// The target is this buffer. Not with `into`.
-    pub landing: Option<Landing>,
+    /// The target is this buffer. Not with `into`, and one job for each [`Landing`].
+    pub landing: Option<&'a Landing>,
     pub ask: Option<&'a Ask<'a>>,
 }
 
@@ -368,6 +402,8 @@ struct Slot {
     /// Its own target. None: every job of it brings one ([`Beside::into`]), which is in the address space while that job runs.
     target: Option<Arc<HostRegion>>,
     into: Option<Buffer<'static>>,
+    /// The landing its job draws into, held until the job is done; for good if it never is.
+    landing: Option<Arc<Memory>>,
     brought: Vec<Brought>,
     tails: Option<&'static Buffer<'static>>,
     /// Pages the GPU was seen to write: written whole before each kick.
@@ -446,6 +482,8 @@ impl Session {
             let sent = self.slots.iter().filter(|s| matches!(s.state, State::Flying(..))).count();
             eprintln!("smelt-hybrid: ui session: OVER: {e:?}; {sent} jobs were with the kernel, all of them count as broken; nothing is freed and nothing more is sent");
             self.over = Some(format!("{e:?}"));
+            // Their jobs may write yet, whoever outlives this session: those buffers give no landing any more.
+            self.slots.iter().filter_map(|s| s.landing.clone()).for_each(std::mem::forget);
         }
         Err(e)
     }
@@ -499,7 +537,10 @@ impl Session {
         if j.beside.into.is_some() && j.beside.landing.is_some() {
             return Err(ExecError::Region("a job into another's image and into a landing".into()));
         }
-        let into = j.beside.into.or(j.beside.landing.map(|l| l.0));
+        if j.beside.landing.is_some_and(|l| l.used.load(Relaxed)) {
+            return Err(ExecError::Region("a second job into one landing".into()));
+        }
+        let into = j.beside.into.or(j.beside.landing.map(|l| l.memory.fd));
         if onto.as_ref().is_some_and(|o| into.is_some() || d.layout.image_size > o.len() as u64 || source.as_ref().is_some_and(|s| Arc::ptr_eq(&s.2, o))) {
             return Err(ExecError::Region("another job's target is too small, is sampled too, or is not the only one".into()));
         }
@@ -638,6 +679,7 @@ impl Session {
                 Err(e) => return self.end(kmd(e)),
             }
         }
+        self.slots[i].landing = j.beside.landing.map(|l| { l.used.store(true, Relaxed); l.memory.clone() });
         lap("bring");
         self.tickets += 1;
         let t = self.tickets;
@@ -702,7 +744,7 @@ impl Session {
             lap("ask");
             if let Err(why) = r {
                 // The slot is as it was, but for what it holds now: the next job writes over it.
-                (self.slots[i].into, self.slots[i].onto) = (None, None);
+                (self.slots[i].into, self.slots[i].onto, self.slots[i].landing) = (None, None, None);
                 return Err(ExecError::Late(why));
             }
         }
@@ -818,7 +860,7 @@ impl Slot {
         // (0x10000 bytes at 780x1740, right behind the TA's). `Layout::extra` is that buffer.
         let extra = (settings.tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
-        let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, into: None, brought: vec![], tails,
+        let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, into: None, landing: None, brought: vec![], tails,
             dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, rest: rest.clone(), last: None, trust: true, source: None, onto: None, drawn: 0, ends: None, unlooked: None, waited_for: false, behind: None, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let r = s.hold(rest, clear).and_then(|()| s.hold(&snap.bufs, clear)).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
@@ -1140,7 +1182,7 @@ impl Slot {
             }
         }
         // Another driver's target is its again: nothing of this address space may reach it any more.
-        if self.foreign() { self.into = None }
+        if self.foreign() { (self.into, self.landing) = (None, None) }
         lap("invalidate");
         // Of a job that is timed one page, whatever the settings: all of a slot takes 5 to 7 ms on the phone, and the burst's end reads it.
         // A job into another driver's image is no timed one, though it filled nothing.
@@ -2712,7 +2754,9 @@ pub(crate) mod tests {
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 4, tails: true, look: true, append: false, timelines: false, fences });
             let yes = || Ok(());
             let ask: Option<&Ask> = (what == "asked").then_some(&yes);
-            let beside = |fd: i32| if what == "images" || what.starts_with("image,") && fd != 71 { Beside { into: Some(fd), ..Beside::default() } } else { Beside { landing: Some(Landing::made(fd)), ask, ..Beside::default() } };
+            let mut buffers: Vec<LandingBuffer> = (70..73).map(|fd| LandingBuffer::made(fd, Arc::new(()))).collect();
+            let landings: Vec<Landing> = buffers.iter_mut().map(|b| b.next().unwrap()).collect();
+            let beside = |fd: i32| if what == "images" || what.starts_with("image,") && fd != 71 { Beside { into: Some(fd), ..Beside::default() } } else { Beside { landing: Some(&landings[fd as usize - 70]), ask, ..Beside::default() } };
             let mut laid: Vec<u64> = vec![];
             for k in 0..3 {
                 let after: Vec<u64> = laid.last().copied().into_iter().collect();
@@ -2731,12 +2775,53 @@ pub(crate) mod tests {
                 assert_eq!(log, ["kick", "done", "kick", "done", "kick"], "{what}, fences {fences}");
             }
             for t in laid { s.wait(t).unwrap(); s.release(t) }
-            // Not both, and refused before any call.
+            // Not both, nor a second job for one landing, and refused before any call.
             let calls = w.lock().unwrap().calls;
-            let both = Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false,
-                beside: Beside { into: Some(70), landing: Some(Landing::made(71)), ..Beside::default() } };
-            assert!(matches!(s.lay(&open, &both), Err(ExecError::Region(_))));
+            let fresh = LandingBuffer::made(80, Arc::new(())).next().unwrap();
+            let job = |into, landing| Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false,
+                beside: Beside { into, landing, ..Beside::default() } };
+            assert!(matches!(s.lay(&open, &job(Some(70), Some(&fresh))), Err(ExecError::Region(_))));
+            if what == "landings" { assert!(matches!(s.lay(&open, &job(None, Some(&landings[0]))), Err(ExecError::Region(_)))) }
             assert_eq!((w.lock().unwrap().calls, s.ended()), (calls, false));
+        }
+    }
+
+    /// A landing buffer is given again only when neither the job nor the reader of its picture holds it any more, whoever of them ends first; and never after a job that did not end.
+    #[test]
+    fn a_landing_buffer_is_not_drawn_into_while_its_picture_is_wanted() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        for reader_first in [true, false] {
+            let (w, open) = world();
+            let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 2, tails: true, look: true, append: false, timelines: false, fences: true });
+            let mut buffer = LandingBuffer::made(70, Arc::new(()));
+            let landing = buffer.next().unwrap();
+            assert!(buffer.next().is_none(), "one at a time");
+            let reader = landing.reader();
+            let job = |landing| Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false,
+                beside: Beside { landing: Some(landing), ..Beside::default() } };
+            let t = s.lay(&open, &job(&landing)).unwrap();
+            drop(landing);
+            s.kick(t, None).unwrap();
+            assert!(buffer.next().is_none(), "drawn into and read");
+            if reader_first {
+                drop(reader);
+                assert!(buffer.next().is_none(), "the job still draws");
+                s.wait(t).unwrap();
+            } else {
+                s.wait(t).unwrap();
+                assert!(buffer.next().is_none(), "the picture is still read");
+                drop(reader);
+            }
+            let again = buffer.next().expect("nobody holds it");
+            s.release(t);
+            // The job that never ends: the session is over, and the buffer gives nothing any more.
+            let t = s.lay(&open, &job(&again)).unwrap();
+            drop(again);
+            s.kick(t, None).unwrap();
+            w.lock().unwrap().dead = true;
+            assert!(matches!(s.wait(t), Err(ExecError::Hang { .. })) && s.ended());
+            drop(s);
+            assert!(buffer.next().is_none(), "a late job may still write");
         }
     }
 
