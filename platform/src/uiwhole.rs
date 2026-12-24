@@ -479,7 +479,7 @@ fn every_recorded_job_by_hash() {
     let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
     let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19]), ((BGRA8, 2), loader(&g).map_or(vec![2; 18], |l| l.0)), ((RGBA16F, 0), vec![3; 15])]));
     let (mut n, mut no, mut all, mut seen) = (0, BTreeMap::<String, usize>::new(), sha2::Sha256::new(), std::collections::BTreeSet::new());
-    for (name, s) in &g {
+    for (name, s) in g {
         for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
             for o in (0..b.words.len()).step_by(512) {
                 let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };

@@ -126,14 +126,30 @@ impl Drop for Fence<'_> {
     }
 }
 
-/// What a kick waits for on the GPU's side: fences of ours, open as long as this lives. Made by [`Fence::after`] alone, so no number of a closed or a foreign
-/// file can get into a kick.
+/// What a kick waits for on the GPU's side, open as long as this lives: fences of ours ([`Fence::after`]), so no number of a closed or a foreign file can get into a
+/// kick by mistake; or, by its own name alone, a file of another driver's ([`After::another_drivers_file`]).
 pub struct After<'f> {
     fd: i32,
     /// How many fences it stands for: those that were not done.
     pub count: usize,
     /// Merged here: closed at the end.
     merged: Option<&'f Device>,
+}
+
+#[cfg(unix)]
+impl<'f> After<'f> {
+    /// A sync file that is NOT ours, for a kick to wait for: another driver's word that its work is done. For a tool that asks whether the GPU does wait (examples/vk_long.rs), and nothing
+    /// else: whoever waits for another driver can be made to wait for ever, or in a circle. None: it is done. An error: it ended with one, or the kernel does not know it for a fence.
+    pub fn another_drivers_file(dev: &Device, file: std::os::fd::BorrowedFd<'f>) -> Result<Option<After<'f>>> {
+        use std::os::fd::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        match dev.transport().status(fd) {
+            Some(0) => Ok(Some(After { fd, count: 1, merged: None })),
+            Some(errno) if errno < 0 => Err(Error::Fence { what: "another driver's", errno }),
+            Some(_) => Ok(None),
+            None => Err(Error::Input(format!("descriptor {fd} is no fence the kernel knows"))),
+        }
+    }
 }
 
 impl<'f> Fence<'f> {

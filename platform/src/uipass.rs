@@ -82,6 +82,8 @@ const SAMPLERS_MOST: usize = 0xff;
 const CONSTS_VA: u64 = 0x80_1000_0000;
 const CONSTS_END: u64 = 0x80_1100_0000;
 pub(crate) const DATA_VA: u64 = 0x80_1100_0000;
+/// Where a job's first buffer lies.
+pub const DATA: u64 = DATA_VA;
 const DATA_END: u64 = 0x80_4000_0000;
 /// PDS data goes behind the base pass's own, in the same buffer.
 const PDS_DATA: (u64, u64) = (0xda_0002_1000, 0xda_0004_0000);
@@ -540,7 +542,13 @@ impl Memory {
             let from = bytes.get(part as usize..).unwrap_or_default();
             let (whole, rest) = from[..from.len().min(n)].as_chunks::<4>();
             let mut words = uipool::room(n / 4);
-            words.extend(whole.iter().map(|c| u32::from_le_bytes(*c)));
+            // SAFETY: any four bytes are a u32, and these are the machine's own order (little endian).
+            let (before, aligned, after) = unsafe { whole.as_flattened().align_to::<u32>() };
+            if uipool::fast() && cfg!(target_endian = "little") && before.is_empty() && after.is_empty() {
+                words.extend_from_slice(aligned);
+            } else {
+                words.extend(whole.iter().map(|c| u32::from_le_bytes(*c)));
+            }
             if !rest.is_empty() {
                 let mut w = [0; 4];
                 w[..rest.len()].copy_from_slice(rest);
@@ -712,7 +720,13 @@ impl Load {
 
 /// Writes `words` at `va` in `s`.
 fn put(s: &mut Snapshot, va: u64, words: &[u32], what: &str) -> Result<(), String> {
-    let (i, at) = s.find(va, words.len()).ok_or_else(|| format!("refused: ui-memory: {what}: {} words at {va:#x} not in the job", words.len()))?;
+    // The job's buffers are in the order of their addresses, apart from each other: the last one that begins here or before is the only one that can hold it.
+    let near = || {
+        let b = s.bufs.partition_point(|b| b.va <= va).checked_sub(1)?;
+        let at = va - s.bufs[b].va;
+        (at.is_multiple_of(4) && at / 4 + words.len() as u64 <= s.bufs[b].words.len() as u64).then_some((b, (at / 4) as usize))
+    };
+    let (i, at) = uipool::fast().then(near).flatten().or_else(|| s.find(va, words.len())).ok_or_else(|| format!("refused: ui-memory: {what}: {} words at {va:#x} not in the job", words.len()))?;
     s.bufs[i].words[at..at + words.len()].copy_from_slice(words);
     uipool::wrote(va, words.len());
     Ok(())
@@ -974,8 +988,18 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if !(outside.tight && uipool::placed()) {
         uipool::placing(|| pipes.programs.blocks.iter().try_for_each(|(va, w)| put(&mut snap, *va, w, "program")))?;
     }
-    for (va, w) in manydraws::writes(&built) {
-        put(&mut snap, va, &w, "stream, constants or PDS data")?;
+    // A block lies in one buffer, or its words go one run after the other.
+    let whole = uipool::fast() && built.blocks.iter().all(|b| snap.bufs.partition_point(|x| x.va <= b.va).checked_sub(1).is_some_and(|i| b.va - snap.bufs[i].va + 4 * b.words.len() as u64 <= 4 * snap.bufs[i].words.len() as u64));
+    if whole {
+        for b in &built.blocks {
+            let i = snap.bufs.partition_point(|x| x.va <= b.va) - 1;
+            let there = &mut snap.bufs[i];
+            if !uipool::write_block(there.va, &mut there.words, b.va, &b.words) { return Err(format!("refused: ui-memory: stream, constants or PDS data at {:#x} not in the job", b.va)) }
+        }
+    } else {
+        for (va, w) in manydraws::writes(&built) {
+            put(&mut snap, va, &w, "stream, constants or PDS data")?;
+        }
     }
     let fixed = pass_words(base, &mut snap, &built, ui, target, c0, reload)?;
     Ok(Job { snap, pass, built, fixed, colour0: c0, ours: spans, buffers, textures })
@@ -1246,14 +1270,44 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         }
         Some(v)
     };
+    // `rd(a, w.len()) == w`.
+    let fast = uipool::fast();
+    let same = |a: u64, w: &[u32]| -> bool {
+        if !fast { return rd(a, w.len()).as_deref() == Some(w) }
+        if a % 4 != 0 || !map.holds(a, 4 * w.len() as u64) { return false }
+        let mut n = 0;
+        while n < w.len() {
+            let at = a + 4 * n as u64;
+            let Some(i) = kept.partition_point(|b| b.va <= at).checked_sub(1) else { return false };
+            let there = &kept[i].words[((at - kept[i].va) / 4) as usize..];
+            let k = there.len().min(w.len() - n);
+            if there[..k] != w[n..n + k] { return false }
+            n += k;
+        }
+        true
+    };
     let term_words = job.built.count_word as u64 + 2;
-    for (va, w) in manydraws::writes(&job.built) {
+    let laid = |va: u64, w: &[u32]| {
         // The pass's own words, behind the term block's, come after it.
         let n = if (job.built.term..CONSTS_END).contains(&va) { (job.built.term + 4 * term_words).saturating_sub(va) as usize / 4 } else { w.len() }.min(w.len());
-        if rd(va, n).as_deref() != Some(&w[..n]) {
-            return Err(no(format!("the words at {va:#x} are not as laid out")));
-        }
-    }
+        if same(va, &w[..n]) { Ok(()) } else { Err(no(format!("the words at {va:#x} are not as laid out"))) }
+    };
+    // The same of a block that lies in one buffer, word by word where it is.
+    let laid_block = |va: u64, words: &[Option<(u32, multi::Origin)>]| -> Option<bool> {
+        let b = kept[kept.partition_point(|b| b.va <= va).checked_sub(1)?];
+        let there = b.words.get(((va - b.va) / 4) as usize..)?.get(..words.len()).filter(|_| va % 4 == 0)?;
+        // Where the run a word belongs to begins: what of the term block's runs is looked at goes by that.
+        let (term, end, mut from) = (job.built.term..CONSTS_END, job.built.term + 4 * term_words, None);
+        Some(words.iter().zip(there).enumerate().all(|(i, (w, t))| {
+            let a = va + 4 * i as u64;
+            let Some((w, _)) = w else { from = None; return true };
+            let from = *from.get_or_insert(a);
+            w == t || term.contains(&from) && a >= end
+        }))
+    };
+    let one_by_one = || manydraws::writes(&job.built).iter().try_for_each(|(va, w)| laid(*va, w));
+    // What does not lie so, and what is not right, goes the old way, which has the words for it.
+    if !fast || !job.built.blocks.iter().all(|b| laid_block(b.va, &b.words) == Some(true)) { one_by_one()? }
     let mut out = Checked::default();
     let mut follow = |a: u64, n: u64, what: &dyn Fn() -> String| -> Result<(), String> {
         out.addresses += 1;
@@ -1263,7 +1317,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
 
     // The pass's own words, and those of the target: its end-of-tile program and its image states.
     for (va, w) in &job.fixed {
-        if rd(*va, w.len()).as_ref() != Some(w) {
+        if !same(*va, w) {
             return Err(no(format!("the pass's words at {va:#x} are not as laid out")));
         }
     }
@@ -1354,7 +1408,10 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         }
         p
     };
+    // Two draws of the same two pipelines say nothing twice.
+    let mut alike = std::collections::BTreeSet::new();
     for (k, d) in job.pass.draws.iter().enumerate() {
+        if fast && !alike.insert((back.pass.draws[k].pipe, d.pipe)) { continue }
         if back.pass.pipes.get(back.pass.draws[k].pipe).map(still) != job.pass.pipes.get(d.pipe).map(still) {
             return Err(no(format!("draw {k} reads back with another pipeline")));
         }
@@ -1379,7 +1436,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
     let block = |a: u64| pipes.programs.blocks.iter().find(|(b, _)| *b == a);
     let mut program = |a: u64, what: &dyn Fn() -> String| -> Result<(), String> {
         let (_, w) = block(a).ok_or_else(|| no(format!("{}: no program of ours starts at {a:#x}", what())))?;
-        if rd(a, w.len()).as_ref() != Some(w) {
+        if !same(a, w) {
             return Err(no(format!("{}: the program at {a:#x} is not in the job as placed", what())));
         }
         Ok(())
@@ -1559,18 +1616,7 @@ pub(crate) mod tests {
     use crate::vcown;
     use std::path::PathBuf;
 
-    /// Every recorded grab (shadow101 to shadow104), by name.
-    pub(crate) fn grabs() -> Vec<(String, Snapshot)> {
-        let Ok(p) = std::env::var("PVRSP") else { return vec![] };
-        let mut v: Vec<PathBuf> = Vec::new();
-        for s in ["shadow101", "shadow102", "shadow103", "shadow104"] {
-            let d = PathBuf::from(&p).join("hybrid/shadow1/kick").join(s).join("smelt-grab");
-            v.extend(std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("tri_va.bin").exists()));
-        }
-        v.sort();
-        v.iter().map(|d| (d.components().rev().step_by(2).take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" "),
-            Snapshot::load_tri(d).unwrap())).collect()
-    }
+    pub(crate) use crate::pushbind::grabs::grabs;
 
     pub(crate) fn base() -> Option<(PathBuf, IosBase)> {
         let d = PathBuf::from(std::env::var("PVRSP").ok()?).join("ios3pm/pm4");
@@ -1749,7 +1795,7 @@ pub(crate) mod tests {
         let g = grabs();
         if g.is_empty() { return println!("SKIP: no recorded grabs") }
         let mut n = BTreeMap::new();
-        for (name, s) in &g {
+        for (name, s) in g {
             let f = vcown::find_programs(s).unwrap();
             let w = written(&f.fragment.1);
             assert!(f.colour0.is_none_or(|c| Some(c) == w), "{name}: stored {:?}, written {w:?}", f.colour0);
@@ -1793,7 +1839,7 @@ pub(crate) mod tests {
     fn a_program_may_leave_out_its_first_field() {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         let (mut n, mut seen) = (Compared::default(), std::collections::HashSet::new());
-        for (name, s) in &g {
+        for (name, s) in g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
                     let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
@@ -1843,7 +1889,7 @@ pub(crate) mod tests {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         let (mut n, mut seen, mut numbers) = (Compared::default(), std::collections::HashSet::new(), std::collections::BTreeSet::new());
         let mut not: BTreeMap<String, usize> = BTreeMap::new();
-        for (name, s) in &g {
+        for (name, s) in g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
                     let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
@@ -2094,14 +2140,14 @@ pub(crate) mod tests {
     fn recorded_passes_become_jobs_that_read_the_same() {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         if g.is_empty() { return println!("SKIP: no recorded grabs") }
-        let (pipes, kept) = compiles(&g);
+        let (pipes, kept) = compiles(g);
         let (mut kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
         let mut n = Compared::default();
         #[cfg(feature = "ui")]
         let mut shared = (Compared::default(), 0, 0);
         let mut not: BTreeMap<String, usize> = BTreeMap::new();
         let mut done = std::collections::HashSet::new();
-        for (name, s) in &g {
+        for (name, s) in g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
                     let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
@@ -2168,9 +2214,9 @@ pub(crate) mod tests {
     /// Every recorded pass that becomes a job, in the order recorded: (the grab, the pass).
     pub(crate) fn recorded() -> Option<(PathBuf, IosBase, Pipes, Vec<(String, Ui)>)> {
         let (g, (dir, base)) = (grabs(), base()?);
-        let (pipes, kept) = compiles(&g);
+        let (pipes, kept) = compiles(g);
         let (mut done, mut v) = (std::collections::HashSet::new(), Vec::new());
-        for (name, s) in &g {
+        for (name, s) in g {
             for (b, o) in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400).flat_map(|b| (0..b.words.len()).step_by(512).map(move |o| (b, o))) {
                 let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
                 if !done.insert((name.split(' ').next_back().map(str::to_owned), b.va + 4 * o as u64, b.words[o..o + r.stream_words].to_vec())) { continue }
@@ -2190,10 +2236,10 @@ pub(crate) mod tests {
     fn small_as(load: Option<u32>, format: u64, size: Option<(u32, u32)>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
         let (dir, base) = base()?;
         let g = grabs();
-        let (pipes, kept) = compiles(&g);
+        let (pipes, kept) = compiles(g);
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
-        let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19]), ((BGRA8, 2), loader(&g).map_or(vec![2; 18], |l| l.0)), ((RGBA16F, 0), vec![3; 15])]));
-        for (_, s) in &g {
+        let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19]), ((BGRA8, 2), loader(g).map_or(vec![2; 18], |l| l.0)), ((RGBA16F, 0), vec![3; 15])]));
+        for (_, s) in g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
                     let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
@@ -2254,7 +2300,7 @@ pub(crate) mod tests {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         let ran = PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/shadow1/kick/shadow110/smelt-kick/0");
         let (Ok(ran), false) = (Snapshot::load_tri(&ran), g.is_empty()) else { return println!("SKIP: no shadow110 or grabs") };
-        let (pipes, kept) = compiles(&g);
+        let (pipes, kept) = compiles(g);
         let pipe = kept.iter().find(|k| k.pipe.colour0 == Some(0)).unwrap().pipe.clone();
         let (mut buffers, mut textures) = (BTreeMap::new(), BTreeMap::new());
         for f in &pipe.push.fields {
@@ -2387,7 +2433,7 @@ pub(crate) mod tests {
     /// The larger targets lie over nothing the compiles need: the driver's constants, whose addresses are the process's.
     #[test]
     fn the_larger_targets_are_clear_of_the_compiles() {
-        let (_, kept) = compiles(&grabs());
+        let (_, kept) = compiles(grabs());
         let at = crate::iosgpu::RELOCATED_TARGET_VA;
         let pages: std::collections::BTreeSet<u64> = kept.iter().flat_map(|k| &k.pipe.needs).map(|n| n.0 >> 12 << 12).collect();
         println!("UI pages of the driver's constants: {pages:x?}");
@@ -2600,14 +2646,13 @@ pub(crate) mod tests {
     #[test]
     fn a_pass_loads_the_word_its_pipelines_have() {
         let g = grabs();
-        let Some((program, n)) = loader(&g) else { return println!("SKIP: no recorded grabs") };
+        let Some((program, n)) = loader(g) else { return println!("SKIP: no recorded grabs") };
         println!("UI iOS's loading program: {} words, in {n} grabs", program.len());
         assert!(n >= 3);
         assert_eq!(Reload::loads(&program), Some((BGRA8, 2)));
         let mut cut = program.clone();
         cut.pop();
         assert_eq!((Reload::loads(&cut), Reload::loads(&[0; 19]), Reload::loads(&[])), (None, None, None));
-        drop(g); // `small` reads them again: 1.2 GB
         // The captured loader of the other layout.
         let out = PathBuf::from(std::env::var("PVRSP").unwrap()).join("capshare1/out");
         if let Ok(c) = Snapshot::load_capture(&out, "p3_ld_780x1740") {
