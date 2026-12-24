@@ -679,8 +679,18 @@ impl Session {
                 matches!(o.state, State::Laid(..) | State::Flying(..)) && o.source.as_ref().is_some_and(|x| Arc::ptr_eq(&x.1, t)) || !matches!(o.state, State::Free) && o.onto.as_ref().is_some_and(|x| Arc::ptr_eq(x, t))
             }));
             let free = |s: &Slot| matches!(s.state, State::Free) && !lent(s);
-            if let Some(i) = self.slots.iter().position(|s| free(s) && fits(s)) {
-                break Some(i);
+            let fit = (0..self.slots.len()).filter(|&i| free(&self.slots[i]) && fits(&self.slots[i]));
+            let i = if crate::uikeep::on() {
+                // Where the same kept job was last, only its patches differ. Else where nothing was for longest: what the others hold may be asked for again.
+                let last = |s: &Slot| s.last.as_ref().zip(j.changes.as_ref()).is_some_and(|(a, b)| (a.stamp, &a.wrote) == (b.stamp, &b.wrote));
+                let fit: Vec<usize> = fit.collect();
+                fit.iter().copied().find(|&i| last(&self.slots[i])).or_else(|| fit.iter().copied().min_by_key(|&i| self.slots[i].used))
+            } else {
+                let mut fit = fit;
+                fit.next()
+            };
+            if i.is_some() {
+                break i;
             }
             for s in self.slots.iter().filter(|s| matches!(s.state, State::Free)) {
                 eprintln!("smelt-hybrid: ui session: slot {} does not take the job: {}", s.number, s.changes(j.snap).unwrap_or_else(|| "another target, or too much memory".into()));

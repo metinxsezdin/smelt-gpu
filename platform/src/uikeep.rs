@@ -255,6 +255,47 @@ mod tests {
         uipool::FAST.set(None);
     }
 
+    /// With several slots a kept job goes back into the one that had it last, in whatever order the passes come; so a row's jobs are not written into each other's memory every time.
+    #[test]
+    fn a_kept_job_goes_where_it_was_last() {
+        let Some((dir, base, pipes, passes)) = roomy() else { return println!("SKIP: no pm4 or grabs") };
+        ON.set(true);
+        let (k, _w) = kicker(&dir, &base);
+        k.exec.ui_with(Settings { slots: 2, tails: true, look: false, append: false, timelines: false, fences: false });
+        let mut maker = TestMaker::new(&base);
+        k.exec.ui_rest(maker.rest.clone());
+        let a = &passes.iter().find(|p| p.1.format == crate::uipass::BGRA8 && p.1.draws.len() > 1).unwrap().1;
+        let b = &passes.iter().find(|p| (p.1.format, p.1.load) == (a.format, a.load) && p.1.draws.len() != a.draws.len()).unwrap().1;
+        let o = [a, b].map(|ui| outside(ui, 0x80_4000_0000));
+        for _ in 0..3 { for (ui, o) in [a, b].iter().zip(&o) { let m = maker.make(&base, &k, &pipes, ui, None, o).unwrap(); maker.done(m.job.snap); } }
+        assert_eq!(maker.shelf.items.len(), 2);
+        let mut said = String::new();
+        // The job of pass `i`: its number, and the slot it is in.
+        let mut send = |i: usize| {
+            crate::uisession::begin();
+            let m = maker.make(&base, &k, &pipes, [a, b][i], None, &o[i]).unwrap();
+            let t = k.exec.ui_send(&crate::uisession::Job { desc: &m.desc, snap: &m.job.snap, fill: Some(0x5a), before: None, after: &[], anew: false, changes: uipool::changes(&m.job.snap), source: None, onto: None,
+                unordered: false, beside: Beside { ta: &m.ta, ..Beside::default() } }).unwrap();
+            maker.done(m.job.snap);
+            let line = crate::uisession::said();
+            let of = |name: &str| line.split_once(name).and_then(|x| x.1.split_whitespace().next()?.parse::<u64>().ok()).unwrap_or_else(|| panic!("{line}"));
+            said += &format!(" pass {i} slot {} wrote {};", of(" slot="), of(" wrote-bytes="));
+            (t, of(" slot="))
+        };
+        // Both at once: two slots.
+        let first = [send(0), send(1)];
+        assert_ne!(first[0].1, first[1].1);
+        for (t, _) in first { k.exec.ui_wait(t).unwrap(); k.exec.ui_release(t) }
+        for i in [1, 0, 0, 1, 0, 1, 1] {
+            let (t, slot) = send(i);
+            assert_eq!(slot, first[i].1, "pass {i}");
+            k.exec.ui_wait(t).unwrap();
+            k.exec.ui_release(t);
+        }
+        println!("KEEP where:{said}");
+        ON.set(false);
+    }
+
     /// A kept job in which a word is wrong that no patch writes: the first patch finds it, the job made anew is the one that is used, and nothing is kept any more.
     #[test]
     fn a_kept_job_that_is_wrong_ends_the_keeping() {
