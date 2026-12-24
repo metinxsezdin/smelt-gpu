@@ -17,10 +17,13 @@
 // waited for. That limit stays; `--30ms` makes it 30, for this tool alone and only on the user's word (Vulkan shares the GPU; real hangs took 55 to 70). A job past it ends the program and nothing
 // more is sent, but what is already there is read: the times of all submits, and the first queue's copy of T, which answer (a) and (b) for that round. And the first round is done twice: first
 // with the first queue's submit sent only when our job is over (a control: that queue does not stand), then as it is meant. If only the second is slow, that submit is what our 3D waits behind.
+// vkl2 (2026-12-24) ended before any round: a job of ours that waited for nothing had its 3D 6 ms after its TA, in the second in which the locked phone, just woken, looked for a face. So nothing
+// of ours is sent before the GPU was seen to be quiet: every half second five small copies of Vulkan's, one after the other, and the longest of them counts; eight times in a row it has to be
+// near the shortest such time there was. If that does not come in 30 s, the program says so and nothing of ours is sent.
 // Rounds of about 5, 20 and 66 ms, each only after a good one, each as long as the speed of the one before says. How long the first queue really stood is measured, and a round counts only from
 // 3, 14 and 60 ms on: less says nothing about 60. The first that is not good ends the program, and nothing is freed. No retry.
 //
-// Exit: 0 all three good; 5 a round was not (its points are named); 6 says nothing: the long work was over too early, or the queue stood too short; 2 usage or refused (nothing sent); 3 refused or an error; 4 our job hung; 7 our job ended past our limit, (a) and (b) are said.
+// Exit: 0 all three good; 5 a round was not (its points are named); 6 says nothing: the long work was over too early, or the queue stood too short; 2 usage or refused (nothing sent); 3 refused or an error; 4 our job hung; 7 our job ended past our limit, (a) and (b) are said; 8 the GPU was never quiet, nothing of ours was sent.
 
 use smelt_cmd::desc::{Desc, Format, Target, Tiling};
 use smelt_cmd::snap::Snapshot;
@@ -78,9 +81,25 @@ fn verdict(ta: i64, r: &Round) -> Shown {
     if r.open < ta + OPEN_US || r.stood < r.wanted { Shown::Nothing } else { Shown::Good }
 }
 
+/// Quiet: the last [`QUIET`] of the times, each the longest of a group of small submits, are near the shortest of all, in microseconds.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn quiet(longest: &[i64]) -> bool {
+    let near = longest.iter().min().map_or(0, |m| m + m / 2 + 300);
+    longest.last_chunk::<QUIET>().is_some_and(|l| l.iter().all(|&t| t <= near))
+}
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const QUIET: usize = 8;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quiet_is_eight_in_a_row_near_the_shortest() {
+        assert!(!quiet(&[]) && !quiet(&[700; 7]) && quiet(&[700; 8]));
+        assert!(!quiet(&[700, 700, 700, 5700, 700, 700, 700, 700, 700, 700]) && quiet(&[&[5700][..], &[700; 8]].concat()));
+        assert!(quiet(&[700, 700, 700, 700, 700, 700, 700, 1350]) && !quiet(&[700, 700, 700, 700, 700, 700, 700, 1351]));
+        assert!(!quiet(&[&[700][..], &[3000; 8]].concat()), "slow all the time is not quiet, once it was seen faster");
+    }
     #[test]
     fn every_point_of_the_rule_counts_and_a_short_wait_says_nothing() {
         let good = Round { open: 5000, began: 40, after: 300, stood: 61_000, wanted: 60_000, new: 100, old: 0, other: 0, usual: vec![(200, 150), (2100, 150)] };
@@ -386,6 +405,20 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
     }
     let sync = |r: vulkan::Ready| -> Result<i64, String> { let s = vk.send(r, None)?; let t = done_at(&kernel, &s)?; vk.idle()?; Ok((t as i64 - s.at as i64) / 1000) };
     let job = Ours { desc, snap, from: [(va, picture(1, vk.sampled.1.as_raw_fd(), uireplay::PAGES))], into: vk.target.1.as_raw_fd() };
+
+    let began = std::time::Instant::now();
+    let mut longest = Vec::new();
+    while !quiet(&longest) {
+        if began.elapsed().as_secs() >= 30 {
+            println!("RESULT: NOT QUIET: Vulkan's small copies took {longest:?} us; nothing of ours was sent");
+            return Ok(8);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut most = 0;
+        for _ in 0..5 { most = most.max(sync(vk.ordinary(0).map_err(v)?).map_err(v)?) }
+        longest.push(most);
+    }
+    println!("quiet after {} ms: the longest of five small copies, every half second: {longest:?} us", began.elapsed().as_millis());
 
     session(exec).map_err(ours)?;
     let (mut drawn, mut ta, mut d3) = (Vec::new(), 0, 0);
