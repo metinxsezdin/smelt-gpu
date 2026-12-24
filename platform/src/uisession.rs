@@ -299,7 +299,12 @@ struct Brought {
     /// The last job that named it.
     used: u64,
     _memory: Vec<Buffer<'static>>,
+    /// A block of iOS's buffers ([`crate::uirings`]), behind the wrap of it, and when a job last named it. As long as we have it iOS's own release of that memory waits, so it goes after [`BLOCK_FOR`].
+    block: Option<(Arc<HostRegion>, Instant)>,
 }
+const BLOCK_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+/// As `uishared::BLOCK`: a block's number is no dma-buf's.
+const BLOCK: u64 = 1 << 61;
 /// How much of it a slot keeps for later jobs. An import keeps the memory alive after its owner let go of it, so what no job named lately goes.
 const BROUGHT_MOST: (usize, u64) = (48, 0x600_0000);
 
@@ -512,6 +517,12 @@ impl Session {
         }
         let mut textures = Vec::new();
         for (va, r) in j.beside.textures {
+            if r.block().is_some() {
+                if r.is_empty() || r.len() as u64 % PAGE != 0 || va % PAGE != 0 || r.ptr() as u64 % PAGE != 0 { return Err(ExecError::Region(format!("the block at {va:#x} is no whole pages"))) }
+                // Neither a dma-buf nor texels: `bring` finds it by its address.
+                textures.push(job::Tex { va: *va, ptr: std::ptr::null_mut(), len: r.len() as u64, dmabuf: None });
+                continue;
+            }
             let Some(b) = r.dmabuf().filter(|b| b.offset == 0 && b.fd >= 0 && r.len() as u64 % PAGE == 0 && va % PAGE == 0) else {
                 return Err(ExecError::Region(format!("the picture at {va:#x} is no whole dma-buf")));
             };
@@ -657,7 +668,7 @@ impl Session {
         }
         lap("target");
         let named = self.tickets + 1;
-        if let Err(e) = self.slots[i].bring(&textures, j.beside.texels, j.beside.into, named) {
+        if let Err(e) = self.slots[i].bring(&textures, j.beside.texels, j.beside.textures, j.beside.into, named) {
             return self.end(e);
         }
         if let Some(target) = onto.filter(|_| self.slots[i].onto.is_none()) {
@@ -823,6 +834,11 @@ impl Session {
             Some(f) if self.over.is_none() => f.share().map_err(kmd),
             _ => Err(ExecError::Region(format!("job {t} is not on its way"))),
         }
+    }
+
+    /// For who has nothing to do: iOS's memory that no job of ours named lately is let go ([`BLOCK_FOR`]). None is touched after a hang.
+    pub fn idle(&mut self) {
+        if self.over.is_none() { self.slots.iter_mut().for_each(|s| s.let_go(BLOCK_FOR)) }
     }
 
     /// The slot of job `t`, which is done, may take another.
@@ -1071,14 +1087,17 @@ impl Slot {
     }
 
     /// The job's pictures into the address space: those there already stay. For what no job named lately, see [`BROUGHT_MOST`].
-    fn bring(&mut self, textures: &[job::Tex], texels: &[Texels], into: Option<i32>, job: u64) -> Result<(), ExecError> {
+    fn bring(&mut self, textures: &[job::Tex], texels: &[Texels], given: &[(u64, Arc<HostRegion>)], into: Option<i32>, job: u64) -> Result<(), ExecError> {
         debug_assert!(matches!(self.state, State::Free) && !self.foreign());
         let (mut new, mut wrote) = (0, 0);
         for t in textures {
             let ours = texels.iter().find(|x| x.va == t.va);
-            let Some(id) = t.dmabuf.map(|d| d.0).or(ours.map(|x| x.id)) else { continue };
+            let block = given.iter().find(|g| g.0 == t.va).and_then(|g| Some((&g.1, g.1.block()? | BLOCK)));
+            let Some(id) = t.dmabuf.map(|d| d.0).or(ours.map(|x| x.id)).or(block.map(|b| b.1)) else { continue };
             if let Some(b) = self.brought.iter_mut().find(|b| (b.va, b.id, b.len) == (t.va, id, t.len)) {
                 b.used = job;
+                // The same block, for it lives as long as we hold it, and its number with it.
+                if let Some(b) = &mut b.block { b.1 = Instant::now() }
                 continue;
             }
             // The address is another memory's now, whatever part of it that had.
@@ -1089,9 +1108,13 @@ impl Slot {
                     wrote += x.bytes.len() as u64;
                     self.texels(x)?
                 }
-                (None, None) => continue,
+                // SAFETY: the region is kept beside the buffer, which goes first; after an error both stay for good, as all of the slot does.
+                (None, None) => match block {
+                    Some((r, _)) => vec![unsafe { self.ground.wrap(t.va, r.ptr(), t.len) }.map_err(kmd)?],
+                    None => continue,
+                },
             };
-            self.brought.push(Brought { va: t.va, id, len: t.len, used: job, _memory: memory });
+            self.brought.push(Brought { va: t.va, id, len: t.len, used: job, _memory: memory, block: block.map(|b| (Arc::clone(b.0), Instant::now())) });
             new += 1;
         }
         self.brought.sort_by_key(|b| std::cmp::Reverse(b.used));
@@ -1107,6 +1130,11 @@ impl Slot {
             self.into = Some(self.ground.import(self.image.0, fd, self.image.1).map_err(kmd)?);
         }
         Ok(())
+    }
+
+    /// Lets go of iOS's blocks that no job named for so long.
+    fn let_go(&mut self, long: std::time::Duration) {
+        if matches!(self.state, State::Free) { self.brought.retain(|b| b.block.as_ref().is_none_or(|b| b.1.elapsed() < long)) }
     }
 
     /// The memory its job draws into, where that is a target of ours.
@@ -1875,6 +1903,8 @@ pub(crate) mod tests {
         memory: BTreeMap<usize, usize>,
     }
     impl World {
+        /// How many slots' address spaces have the memory at `p` now.
+        pub(crate) fn wraps(&self, p: usize) -> usize { self.ranges.iter().filter(|r| r.0 == p).count() }
         const ALIGN: usize = 0x4000;
         fn give_back(p: usize, n: usize) {
             // SAFETY: allocated in `Fake::map` with this layout, and taken out of `memory` by the caller.

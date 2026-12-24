@@ -48,6 +48,10 @@ pub trait Side {
     fn vulkan_drew(&self) -> bool;
     /// Waits for Vulkan and takes the pictures. An error: they are not ours.
     fn take(&self, most: Duration) -> Result<(), String>;
+    /// Waits at most so long for the commit of the pass's command buffer: whether the bytes of the buffers it reads are final then. None: nobody tells us, or not in time.
+    fn committed(&self, _: Duration) -> Option<bool> {
+        None
+    }
     /// Whether they are ours still, for long enough to begin a job.
     fn holds(&self) -> Result<(), String>;
     /// Vulkan goes on; false: it had gone on before, for the limit.
@@ -58,13 +62,32 @@ pub trait Side {
 struct Held<'a> {
     side: &'a dyn Side,
     late: AtomicBool,
-    since: std::time::Instant,
+    since: std::cell::Cell<std::time::Instant>,
+    /// Vulkan has come to the turn, and the pictures are ours. Not so while a job is made at the commit ([`early`]).
+    taken: std::cell::Cell<bool>,
 }
 
 impl<'a> Held<'a> {
-    fn new(side: &'a dyn Side) -> Held<'a> {
-        Held { side, late: AtomicBool::new(false), since: std::time::Instant::now() }
+    fn new(side: &'a dyn Side, taken: bool) -> Held<'a> {
+        Held { side, late: AtomicBool::new(false), since: std::cell::Cell::new(std::time::Instant::now()), taken: std::cell::Cell::new(taken) }
     }
+}
+
+/// `SMELT_UI_EARLY=1` (off by default): a job into iOS's own image is made when its command buffer was committed, not when Vulkan has come to the turn, so Vulkan does not wait for the making.
+/// SHARED-TARGETS.md, "The making off the one thread, and at the commit".
+#[cfg(not(test))]
+pub fn early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SMELT_UI_EARLY").is_ok_and(|v| v == "1"))
+}
+#[cfg(test)]
+thread_local!(static EARLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+#[cfg(test)]
+pub fn early() -> bool { EARLY.get() }
+
+/// Whether everything the making looks at is there before Vulkan comes: every picture lies in shared memory. A copy that the turn brings is known only then, where it lies as well as what it holds.
+fn all_there(rec: &PassRecord, plan: &Plan) -> bool {
+    plan.textures.iter().all(|t| rec.textures.get(&t.0).is_some_and(|t| matches!(Picture::of(t), Ok(Some(_)))))
 }
 
 impl Turn for Held<'_> {
@@ -73,7 +96,14 @@ impl Turn for Held<'_> {
     }
     /// The pictures are ours already. Asked before the submit, last right before the kick: is there time for it?
     fn wait(&self, _: Duration) -> Result<(), String> {
-        crate::uisession::say("asked-after-us", self.since.elapsed().as_micros() as u64);
+        if !self.taken.get() {
+            // The job is made; now for the pictures.
+            self.side.take(COMES)?;
+            self.taken.set(true);
+            self.since.set(std::time::Instant::now());
+            lap("comes");
+        }
+        crate::uisession::say("asked-after-us", self.since.get().elapsed().as_micros() as u64);
         self.side.holds()
     }
     fn done(&self, end: TurnEnd) {
@@ -138,12 +168,32 @@ pub fn wanted(rec: &PassRecord, plan: &Plan, what: Use, copies: bool) -> Result<
 }
 
 /// The bytes of the plan's buffers now: in a turn, after the commit that brought them up to date.
-pub fn buffers(rec: &PassRecord, plan: &Plan) -> Result<Vec<Arc<Vec<u8>>>, No> {
-    plan.buffers.iter().map(|id| match rec.buffers.get(id).and_then(|b| b.bytes().filter(|x| x.len() as u64 == b.len)) {
+/// `there`: without those that stay where they are ([`rings`]).
+pub fn buffers(rec: &PassRecord, plan: &Plan, there: bool) -> Result<Vec<Arc<Vec<u8>>>, No> {
+    let there = if there { rings(rec, plan) } else { Default::default() };
+    let none = Arc::new(Vec::new());
+    plan.buffers.iter().enumerate().map(|(i, id)| match rec.buffers.get(id).filter(|_| !there.contains_key(&i)).and_then(|b| b.bytes().filter(|x| x.len() as u64 == b.len)) {
+        _ if there.contains_key(&i) => Ok(Arc::clone(&none)),
         Some(b) => Ok(Arc::new(b)),
         None => no("ui-buffer", "the CPU cannot read it"),
     }).collect()
 }
+
+/// Which of the plan's buffers the GPU can read where iOS wrote them, by their index: those of which iDroid says where they lie, in a block with room behind them.
+pub fn rings(rec: &PassRecord, plan: &Plan) -> std::collections::BTreeMap<usize, crate::uirings::Ring> {
+    plan.buffers.iter().enumerate().filter_map(|(i, id)| Some((i, ring(rec.buffers.get(id)?)?))).collect()
+}
+
+/// iDroid tells it with the change that the feature `rings` stands for.
+#[cfg(feature = "rings")]
+fn ring(b: &reims_vgpu_vulkan::offload::RecBuffer) -> Option<crate::uirings::Ring> {
+    let p = b.pages()?;
+    // SAFETY: iDroid's word (`offload::RecPages`): the block's mapping stays as long as `keep`.
+    let block = unsafe { crate::pvrexec::HostRegion::of_block(p.address as *mut u8, usize::try_from(p.length).ok()?, p.block, p.keep.clone()) };
+    crate::uirings::Ring::new(Arc::new(block), p.offset, b.len)
+}
+#[cfg(not(feature = "rings"))]
+fn ring(_: &reims_vgpu_vulkan::offload::RecBuffer) -> Option<crate::uirings::Ring> { None }
 
 /// The plan's textures, in a turn: those in shared memory without their texels, for a job that takes them from there, the others with those of
 /// the copy the turn brought.
@@ -262,7 +312,18 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     begin();
     let mut ends = Ends(Some(side));
     let what = if side.vulkan_drew() { Use::Over } else { Use::Instead };
-    let made = wanted(rec, plan, what, false).and_then(|()| side.take(COMES).map_err(|e| No("shared-fence".into(), e))).and_then(|()| { lap("comes"); crate::uisession::mark(); make() });
+    let ahead = std::cell::Cell::new(false);
+    let made = wanted(rec, plan, what, false).and_then(|()| {
+        // Not beside a picture Vulkan drew: there is no commit to wait for any more.
+        if early() && what == Use::Instead && all_there(rec, plan) {
+            ahead.set(side.committed(COMES) == Some(true));
+            lap("committed");
+        }
+        if ahead.get() { return Ok(()) }
+        side.take(COMES).map_err(|e| No("shared-fence".into(), e))?;
+        lap("comes");
+        Ok(())
+    }).and_then(|()| { crate::uisession::mark(); make() });
     lap("copies");
     let ui = match made {
         Ok(ui) => ui,
@@ -270,7 +331,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     };
     // From here on `uishared` ends it.
     ends.0 = None;
-    let held = Held::new(side);
+    let held = Held::new(side, !ahead.get());
     let end = uishared::into(m, rec, plan, &ui, equal, Some(&held), cpu, dry, submit);
     lap(if lapped("ends") { "tidy" } else { "ends" });
     match end {
@@ -344,12 +405,50 @@ mod idroid {
         fn holds(&self) -> Result<(), String> {
             SharedTurn::holds(self)
         }
+        #[cfg(feature = "commit")]
+        fn committed(&self, most: Duration) -> Option<bool> {
+            commits::wait(self.seq(), most)
+        }
         fn end(&self, end: TurnEnd) -> bool {
             self.done(match end {
                 TurnEnd::Drawn => offload::TurnEnd::Drawn,
                 TurnEnd::Untouched => offload::TurnEnd::Untouched,
                 TurnEnd::Broken => offload::TurnEnd::Broken,
             })
+        }
+    }
+
+    /// What iDroid said of the commits (`offload::set_committed`), for the thread that makes the jobs.
+    #[cfg(feature = "commit")]
+    pub mod commits {
+        use super::*;
+        use std::collections::BTreeMap;
+        use std::sync::{Condvar, Mutex};
+
+        static SAID: Mutex<BTreeMap<u64, bool>> = Mutex::new(BTreeMap::new());
+        static NEW: Condvar = Condvar::new();
+        /// So many are remembered; a turn is over long before.
+        const MOST: usize = 256;
+
+        /// Asks for the word; to be called once, before the first turn.
+        pub fn hear() {
+            offload::set_committed(told);
+        }
+
+        /// On iDroid's thread, whose turns wait for it: it only writes down what was said.
+        pub(crate) fn told(passes: &[u64], bytes_final: bool) {
+            let mut said = SAID.lock().unwrap_or_else(|p| p.into_inner());
+            said.extend(passes.iter().map(|p| (*p, bytes_final)));
+            while said.len() > MOST { said.pop_first(); }
+            drop(said);
+            NEW.notify_all();
+        }
+
+        /// Asked again, it says the same.
+        pub fn wait(pass: u64, most: Duration) -> Option<bool> {
+            let said = SAID.lock().unwrap_or_else(|p| p.into_inner());
+            let (said, _) = NEW.wait_timeout_while(said, most, |s| !s.contains_key(&pass)).unwrap_or_else(|p| p.into_inner());
+            said.get(&pass).copied()
         }
     }
 
@@ -480,6 +579,8 @@ mod idroid {
     }
 }
 #[cfg(feature = "turn")]
+#[cfg(feature = "commit")]
+pub use idroid::commits;
 pub use idroid::{copies, install_probe, probe_wanted, Probe};
 
 #[cfg(test)]
@@ -498,9 +599,14 @@ mod tests {
         seen: Seen,
         ends: RefCell<Vec<TurnEnd>>,
         taken: Cell<bool>,
+        last: Option<bool>,
     }
 
     impl Side for Fake {
+        fn committed(&self, _: Duration) -> Option<bool> {
+            self.seen.lock().unwrap().order.push("commit".into());
+            self.last
+        }
         fn vulkan_drew(&self) -> bool {
             self.drew
         }
@@ -521,7 +627,7 @@ mod tests {
     }
 
     fn side(seen: &Seen) -> Fake {
-        Fake { drew: true, comes: Ok(()), in_time: true, time: Ok(()), seen: seen.clone(), ends: Default::default(), taken: Default::default() }
+        Fake { drew: true, comes: Ok(()), in_time: true, time: Ok(()), seen: seen.clone(), ends: Default::default(), taken: Default::default(), last: None }
     }
 
     fn class(e: End) -> String {
@@ -537,7 +643,7 @@ mod tests {
         let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
         let make = |seen: &Seen| {
             seen.lock().unwrap().order.push("read".into());
-            let ui = Ui { textures: textures(&rec, &plan)?, buffers: buffers(&rec, &plan)?, ..ui.clone() };
+            let ui = Ui { textures: textures(&rec, &plan)?, buffers: buffers(&rec, &plan, false)?, ..ui.clone() };
             assert!(ui.textures.iter().all(|t| t.bytes.is_empty()));
             Ok(ui)
         };
@@ -566,6 +672,52 @@ mod tests {
         let s = side(&seen);
         assert!(matches!(into(&c.maker(&k), &rec, &plan, &mut || make(&seen), true, &s, &CPU, false, &mut |_| Ok(())), End::Over(_)));
         assert_eq!(*s.ends.borrow(), [TurnEnd::Broken]);
+    }
+
+    /// `SMELT_UI_EARLY`: made at the commit, before Vulkan comes, where the bytes are final then and every picture lies in shared memory; and the pictures are taken before anything is imported or looked at.
+    #[test]
+    fn a_job_is_made_at_the_commit() {
+        let Some(c) = case(780, 1740, 800) else { return };
+        let (rec, plan, ui) = c.made();
+        let (k, seen) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        let make = || {
+            seen.lock().unwrap().order.push("read".into());
+            Ok(Ui { textures: textures(&rec, &plan)?, buffers: buffers(&rec, &plan, false)?, ..ui.clone() })
+        };
+        EARLY.set(true);
+        let go = |s: &Fake| {
+            seen.lock().unwrap().order.clear();
+            let end = into(&c.maker(&k), &rec, &plan, &mut || make(), true, s, &CPU, false, &mut |_| Ok(()));
+            (end, std::mem::take(&mut seen.lock().unwrap().order))
+        };
+        let new = |last| Fake { drew: false, last, ..side(&seen) };
+        let (one, two) = if crate::uisession::on() { ("import 40", "import 30") } else { ("import 30", "import 40") };
+        let rest = ["still ours", one, two, "still ours"];
+        let starts = |order: &[String], first: &[&str]| { let want: Vec<&str> = first.iter().chain(&rest).copied().collect(); assert_eq!(order[..want.len()], want, "{order:?}") };
+        let (end, order) = go(&new(Some(true)));
+        assert_eq!(end, End::Drawn);
+        starts(&order, &["commit", "read", "take"]);
+        // Not final, or nobody says so: when Vulkan has come, as ever.
+        for last in [Some(false), None] {
+            let (end, order) = go(&new(last));
+            assert_eq!(end, End::Drawn);
+            starts(&order, &["commit", "take", "read"]);
+        }
+        // Over Vulkan's picture, and without the switch, nobody asks for the commit.
+        starts(&go(&Fake { last: Some(true), ..side(&seen) }).1, &["take", "read"]);
+        EARLY.set(false);
+        starts(&go(&new(Some(true))).1, &["take", "read"]);
+        EARLY.set(true);
+        // Made, but Vulkan never comes: nothing is imported or sent, and the turn ends once.
+        let s = Fake { comes: Err("the turn has not come".into()), ..new(Some(true)) };
+        let (end, order) = go(&s);
+        assert_eq!((class(end), order), ("shared-fence".to_string(), ["commit", "read", "take", "end Untouched"].map(String::from).to_vec()));
+        assert_eq!(*s.ends.borrow(), [TurnEnd::Untouched]);
+        // A picture that comes as a copy is known only at the turn.
+        let mut bare = (*rec).clone();
+        bare.textures.get_mut(&3).unwrap().shared = None;
+        assert!(all_there(&rec, &plan) && !all_there(&bare, &plan));
+        EARLY.set(false);
     }
 
     /// What neither can use is said before a turn is asked for, and by a turn given all the same without waiting for it.

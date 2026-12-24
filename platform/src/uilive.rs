@@ -1558,7 +1558,10 @@ const DUMP_MOST: usize = 32 << 20;
 impl Worker {
     fn run(mut self, from: Receiver<Message>) {
         let mut held = Default::default();
-        while let Some(m) = uiqueue::next(&from, &mut held, |m| matches!(m, Message::Pass(_))) {
+        let exec = Arc::clone(&self.kicker.exec);
+        let idle = || exec.ui_idle();
+        let idle = crate::uirings::on().then_some((Duration::from_secs(1), &idle as &dyn Fn()));
+        while let Some(m) = uiqueue::next_or(&from, &mut held, |m| matches!(m, Message::Pass(_)), idle) {
             let ui = Arc::clone(&self.ui);
             match m {
                 Message::Compile(p) => {
@@ -2036,9 +2039,20 @@ impl Worker {
         let key = in_place(p, &t.record, &prints.into_iter().collect::<Vec<_>>());
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let made = &self.made;
+        // A vertex program of ours draws beside Vulkan's picture only, never into iOS's own image.
+        let vert = t.pipes.iter().any(|&i| self.made[i].vert.is_some());
+        let equal = !vert && { let s = ui.state(); !s.barred(p) && s.proved_by_copies(p) && s.equal_in_place.contains(&key) };
+        let instead = ui.settings.turn == Some(true) && equal && !turn.vulkan_drew();
+        // Of a job into iOS's own image alone, dry or not: what is held beside Vulkan's picture is the pass as it always was.
+        // And only where iDroid said at the commit that nothing under way writes a buffer: what the GPU writes reaches iOS's own pages late, and `buffers` reads iDroid's copy.
+        #[cfg(feature = "rings")]
+        let last = instead && crate::uirings::on() && crate::turn::commits::wait(turn.seq(), Duration::from_millis(100)) == Some(true);
+        #[cfg(not(feature = "rings"))]
+        let last = false;
+        let rings = instead && last && crate::uirings::on();
         // Read as Vulkan waits: the commit has brought the buffers up to date.
         let read = std::cell::RefCell::new(None);
-        let bytes = || crate::turn::buffers(&t.record, p).inspect(|b| { read.replace(Some(b.clone())); });
+        let bytes = || crate::turn::buffers(&t.record, p, rings).inspect(|b| { read.replace(Some(b.clone())); });
         // `copies` of old, in three: the buffers' bytes, the textures, and what is left, the pipelines and draws.
         let describe = || {
             let buffers = bytes()?;
@@ -2048,7 +2062,7 @@ impl Worker {
             Ok(uipass::Ui { depth: p.depth, width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
                 draws: p.draws.clone(), buffers, textures, samplers: samplers.clone() })
         };
-        let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
+        let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref(), rings };
         let mut count = |what: &str| {
             let mut s = ui.state();
             if s.over.is_some() || s.counts.submitted >= ui.settings.most {
@@ -2057,15 +2071,12 @@ impl Worker {
             *s.shapes.entry(p.shape.clone()).or_default() += 1;
             s.counts.submitted += 1;
             n = s.counts.submitted;
-            say!("submit {n}: turn: pass {} {}x{} {}: {what}; {} draws, {} scissor changes", t.seq, p.width, p.height, p.shape, p.draws.len(), uipass::scissors(&p.draws));
+            say!("submit {n}: turn: pass {} {}x{} {}: {what}; {} draws, {} triangles, {} scissor changes", t.seq, p.width, p.height, p.shape, p.draws.len(), uipass::triangles(&p.draws), uipass::scissors(&p.draws));
             uisession::lap("counted");
             Ok(())
         };
-        // A vertex program of ours draws beside Vulkan's picture only, never into iOS's own image.
-        let vert = t.pipes.iter().any(|&i| self.made[i].vert.is_some());
-        let equal = !vert && { let s = ui.state(); !s.barred(p) && s.proved_by_copies(p) && s.equal_in_place.contains(&key) };
         let mut kind = "beside";
-        let end = if ui.settings.turn == Some(true) && equal && !turn.vulkan_drew() {
+        let end = if instead {
             // In Vulkan's stead only what was right in iOS's image while Vulkan drew behind it.
             let dry = ui.settings.dry || self.drawn.get() >= ui.settings.into || !ui.state().equal_dry.contains(&key);
             if dry && !ui.settings.dry && self.drawn.get() < ui.settings.into {
@@ -2083,7 +2094,7 @@ impl Worker {
                 // disk, some 25 ms, and what is drawn in its stead was drawn dry before.
                 if dry && intos.get() < INTO_DUMPS {
                     intos.set(intos.get() + 1);
-                    self.dump(&format!("into-{}", intos.get()), t, Some(&job.snap), &[]);
+                    self.dump(&format!("into-{}", intos.get()), t, Some(&job.whole()), &[]);
                 }
                 Ok(())
             })
@@ -2093,7 +2104,7 @@ impl Worker {
         let (steps, waited) = crate::turn::steps();
         crate::cpu::hint::took(waited);
         // Vulkan has gone on: nobody waits for this.
-        if let Some(b) = read.take().filter(|_| n > 0) { self.like(p, &b) }
+        if let Some(b) = read.take().filter(|_| n > 0 && !rings) { self.like(p, &b) }
         if n > 0 {
             say!("submit {n}: turn: {steps}");
         }
@@ -2165,7 +2176,7 @@ impl Worker {
     fn shared(&mut self, t: &Taken, pass: &uipass::Ui, theirs: &[u8], before: Option<&[u8]>) {
         use crate::uishared::{beside, look, End, Maker, Sources};
         let (ui, mut n) = (Arc::clone(&self.ui), 0);
-        let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
+        let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref(), rings: false };
         let end = beside(&m, &t.record, &t.plan, pass, theirs, before, &look, &mut |job, pics| {
             self.dump("shared", t, Some(&job.snap), &[]);
             let mut s = ui.state();
@@ -2300,6 +2311,8 @@ pub fn install() {
     }
     #[cfg(feature = "turn")]
     offload::set_turns(|n, r, aside| UI.get().and_then(|u| u.turned(n, r, aside)));
+    #[cfg(feature = "commit")]
+    if crate::turn::early() || crate::uirings::on() { crate::turn::commits::hear() }
     #[cfg(feature = "levels")]
     offload::offer_levels();
     #[cfg(feature = "half")]

@@ -710,7 +710,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, found: &[Candidate], most: u32)
 /// Why draw `d` is not for our program `o`: a number out of its range, a buffer it does not have, more instances or vertices than its page. The same questions [`page`], [`buffers`] and [`fill`]
 /// ask, before the pass is built. A draw whose indices lie past their buffer fits nobody: it is refused as before.
 fn misfit(p: &Pipe, o: &Placed, d: &Draw, ui: &Ui) -> Option<String> {
-    let last = crate::uipass::last_vertex(d, &ui.buffers).ok()?;
+    let last = crate::uipass::last_vertex(d, &ui.buffers, &crate::uipass::Outside::default()).ok()?;
     let all = || -> Result<(), String> {
         o.data.words(d, ui)?;
         if let Fetch::Table { record, .. } = &o.fetch { records(record, d, ui)?; }

@@ -64,8 +64,21 @@ impl Queue {
 
 /// The next message: all that have come are taken in, and the first that is `urgent` goes before the others. None: the senders are gone.
 pub fn next<M>(from: &Receiver<M>, held: &mut VecDeque<M>, urgent: impl Fn(&M) -> bool) -> Option<M> {
-    if held.is_empty() {
-        held.push_back(from.recv().ok()?);
+    next_or(from, held, urgent, None)
+}
+
+/// [`next`]; whenever none has come for so long, the function is called.
+pub fn next_or<M>(from: &Receiver<M>, held: &mut VecDeque<M>, urgent: impl Fn(&M) -> bool, idle: Option<(std::time::Duration, &dyn Fn())>) -> Option<M> {
+    use std::sync::mpsc::RecvTimeoutError;
+    while held.is_empty() {
+        match idle {
+            None => held.push_back(from.recv().ok()?),
+            Some((long, idle)) => match from.recv_timeout(long) {
+                Ok(m) => held.push_back(m),
+                Err(RecvTimeoutError::Timeout) => idle(),
+                Err(RecvTimeoutError::Disconnected) => return None,
+            },
+        }
     }
     held.extend(from.try_iter());
     let i = held.iter().position(urgent).unwrap_or(0);

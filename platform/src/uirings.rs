@@ -1,0 +1,229 @@
+//! `SMELT_UI_RINGS=1` (off by default, in the session only): what a pass of iOS's reads as vertices, indices and constants stays where iOS wrote it, and the GPU reads it there, instead of three copies: out of
+//! iOS's memory, into the job, into the slot (SHARED-TARGETS.md, "Buffers in place"). iOS's buffers lie in a few blocks of memory of this process; each is mapped for the GPU once and stays mapped
+//! ([`crate::uisession`], `Brought`), and only the buffers of the pass are written back out of the CPU's caches before the kick: without that the GPU sees what was there before (hostbuf, 2026-12-24).
+//!
+//! **Only what iDroid calls final.** What the GPU writes into a buffer of iOS's goes to iDroid's copy of its pages, which `RecBuffer::bytes` reads, and reaches the pages themselves when the command buffer has
+//! completed. So a pass reads them in place only where the word at its commit was that nothing under way writes a buffer (`turn::commits`); else its buffers are copied as before.
+//!
+//! **In a turn only.** By Metal's rule the app does not write a buffer that a committed command buffer uses until that has completed, and in a turn Vulkan, and so the end of the command buffer, waits for
+//! our job. A pass drawn beside Vulkan by copies has no such order.
+//!
+//! **What is checked is not all of what the GPU reads.** An index is held to its vertex buffer's length when the job is made; iOS could write another one after that, though it must not. An index past the
+//! end then reads another part of the same block, or faults behind it. Vulkan's own driver stands there no better.
+
+use std::sync::Arc;
+
+use crate::pvrexec::HostRegion;
+
+const PAGE: u64 = 0x1000;
+
+/// A buffer of iOS's where it lies.
+#[derive(Clone)]
+pub struct Ring {
+    /// The memory it is in, whole ([`HostRegion::of_block`]).
+    pub block: Arc<HostRegion>,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl std::fmt::Debug for Ring {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ring({:?} {:#x}+{:#x})", self.block.block(), self.offset, self.len)
+    }
+}
+
+impl PartialEq for Ring {
+    fn eq(&self, o: &Ring) -> bool {
+        (self.block.block(), self.block.len(), self.offset, self.len) == (o.block.block(), o.block.len(), o.offset, o.len)
+    }
+}
+
+impl Ring {
+    /// None: it does not lie so that a job may read it there, and is copied. A load the vendor's compiler widened past a buffer's end must find memory, as it finds the page of zeros behind one in a job
+    /// (`uipass::Memory::put`); and we have seen addresses of such buffers only at multiples of 16.
+    pub fn new(block: Arc<HostRegion>, offset: u64, len: u64) -> Option<Ring> {
+        let end = offset.checked_add(len)?.checked_add(PAGE)?;
+        let whole = block.block().is_some() && !block.ptr().is_null() && (block.ptr() as u64).is_multiple_of(PAGE) && (block.len() as u64).is_multiple_of(PAGE);
+        (whole && len > 0 && offset.is_multiple_of(16) && end <= block.len() as u64).then_some(Ring { block, offset, len })
+    }
+
+    /// `n` of its bytes from `from` on, as they are now.
+    pub fn read(&self, from: u64, n: u64) -> Option<Vec<u8>> {
+        if from.checked_add(n)? > self.len { return None }
+        let mut v = vec![0u8; n as usize];
+        // SAFETY: within the block (`new`), which is mapped as long as `block` lives; iOS may write it meanwhile, so it is copied out by a plain copy and looked at only then, as the hook does.
+        unsafe { std::ptr::copy_nonoverlapping(self.block.ptr().add((self.offset + from) as usize), v.as_mut_ptr(), n as usize) }
+        Some(v)
+    }
+
+    /// Writes the CPU's lines of it back to memory.
+    pub fn clean(&self) {
+        // SAFETY: within the block, as above.
+        clean(unsafe { self.block.ptr().add(self.offset as usize) }, self.len as usize)
+    }
+}
+
+/// The CPU's lines of `len` bytes at `p`, a live mapping, written back to memory by the CPU's own instruction, which Linux lets every process use.
+pub fn clean(p: *const u8, len: usize) {
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    // SAFETY: a live mapping; the instructions change no byte.
+    unsafe {
+        let ctr: u64;
+        std::arch::asm!("mrs {}, ctr_el0", out(reg) ctr);
+        // The shortest line of any data cache: 4 bytes times a power of two.
+        let line = 4usize << (ctr >> 16 & 15);
+        let mut a = p as usize & !(line - 1);
+        while a < p as usize + len {
+            std::arch::asm!("dc cvac, {}", in(reg) a);
+            a += line;
+        }
+        std::arch::asm!("dsb sy");
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "android")))]
+    let _ = (p, len);
+}
+
+#[cfg(not(test))]
+pub fn on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SMELT_UI_RINGS").is_ok_and(|v| v == "1")) && crate::uisession::on()
+}
+#[cfg(test)]
+thread_local!(pub(crate) static ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+#[cfg(test)]
+pub fn on() -> bool { ON.get() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::uipass::keep::tests::{Dice, like, outside, roomy};
+    use crate::uipass::{self, Outside, Ui};
+    use crate::uipool;
+    use crate::uisession::tests::{at, kicker};
+    use crate::uisession::{Beside, Settings, TestMaker};
+
+    /// Memory of iOS's: whole pages, and who holds it.
+    fn block(number: u64, len: usize) -> (Arc<HostRegion>, std::sync::Weak<()>) {
+        let keep = Arc::new(());
+        let held = Arc::downgrade(&keep);
+        let p = Box::leak(vec![0u64; len / 8 + 2048].into_boxed_slice()).as_mut_ptr() as usize;
+        // SAFETY: leaked, so it stays; `len` bytes from the first page on lie in it.
+        (Arc::new(unsafe { HostRegion::of_block(p.next_multiple_of(0x4000) as *mut u8, len, number, keep) }), held)
+    }
+
+    fn write(b: &HostRegion, at: usize, bytes: &[u8]) {
+        assert!(at + bytes.len() <= b.len());
+        // SAFETY: within the block, and no job runs.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), b.ptr().add(at), bytes.len()) }
+    }
+
+    #[test]
+    fn a_buffer_at_the_end_of_its_block_is_copied() {
+        let (b, _) = block(7, 0x4000);
+        let ok = |offset, len| Ring::new(b.clone(), offset, len).is_some();
+        // A page of the block must follow; it begins at a multiple of 16; none is empty.
+        assert!(ok(0x40, 0x100) && ok(0, 0x3000) && !ok(0, 0x3001) && !ok(0x3000, 0x10) && !ok(8, 0x100) && !ok(0, 0) && !ok(u64::MAX - 0x10, 0x100));
+        // SAFETY: never read.
+        assert!(Ring::new(Arc::new(unsafe { HostRegion::new(b.ptr(), 0x4000, None) }), 0, 16).is_none(), "no block");
+        write(&b, 0x40, &[1, 2, 3, 4]);
+        let r = Ring::new(b, 0x40, 4).unwrap();
+        assert_eq!((r.read(1, 3), r.read(1, 4), r.read(u64::MAX, 2)), (Some(vec![2, 3, 4]), None, None));
+    }
+
+    /// iOS's recorded passes with their buffers in two blocks of iOS's memory, changing places and bytes from job to job, made anew and out of kept jobs, through two slots: the job is the one with the
+    /// buffers in it but for where they lie; at every kick the GPU finds at each draw's addresses the bytes iOS wrote; a block is mapped once a slot; and once no job names them the memory is let go.
+    #[test]
+    fn a_job_reads_the_buffers_where_they_are() {
+        let Some((dir, base, pipes, passes)) = roomy() else { return println!("SKIP: no pm4 or grabs") };
+        crate::uikeep::ON.set(true);
+        let (k, w) = kicker(&dir, &base);
+        k.exec.ui_with(Settings { slots: 2, tails: true, look: false, append: false, timelines: false, fences: false });
+        let (mut maker, mut other) = (TestMaker::new(&base), TestMaker::new(&base));
+        k.exec.ui_rest(maker.rest.clone());
+        let few: Vec<&Ui> = passes.iter().map(|p| &p.1).filter(|u| u.format == uipass::BGRA8 && u.draws.len() > 2).take(4).collect();
+        assert!(few.len() > 2);
+        let need = few.iter().map(|u| u.buffers.iter().map(|b| b.len().next_multiple_of(0x1000) + 0x3000).sum::<usize>()).max().unwrap();
+        let (blocks, held): (Vec<_>, Vec<_>) = [11, 12].map(|n| block(n, (need + 0x10_0000).next_multiple_of(0x4000))).into_iter().unzip();
+        const APART: u64 = 0x800_0000;
+        let (mut dice, mut jobs, mut smaller) = (Dice(0x5151_1234_9abc_def1), 0, 0);
+        for round in 0..12u64 {
+            for (i, ui) in few.iter().enumerate() {
+                let full = like(ui, dice.of(512), &mut dice);
+                let what = format!("round {round}, pass {i}");
+                let copied = outside(&full, 0x80_6000_0000);
+                // Buffer n goes to block n % 2, behind the one before it there, not at a page's start.
+                let (mut to, mut ui, mut o) = ([dice.of(8) * 0x1000; 2], full.clone(), copied.clone());
+                for (n, b) in full.buffers.iter().enumerate() {
+                    let at = to[n % 2] + 16 * dice.of(200);
+                    write(&blocks[n % 2], at as usize, b);
+                    to[n % 2] = (at + b.len() as u64).next_multiple_of(0x1000);
+                    let r = Ring::new(blocks[n % 2].clone(), at, b.len() as u64).unwrap();
+                    o.buffers.insert(n, (0x80_4000_0000 + APART * (n as u64 % 2) + at, r));
+                    ui.buffers[n] = Arc::new(vec![]);
+                }
+                let given: Vec<_> = (0..2u64).map(|n| (0x80_4000_0000 + APART * n, blocks[n as usize].clone())).collect();
+                let m = match maker.make(&base, &k, &pipes, &ui, None, &o) {
+                    Ok(m) => m,
+                    Err(e) => { assert!(uipool::copied(|| other.anew(&base, &k, &pipes, &full, None, &copied)).is_err(), "{what}: {e}"); continue }
+                };
+                let f = uipool::copied(|| other.anew(&base, &k, &pipes, &ui, None, &o)).unwrap();
+                assert!(m.job.snap.bufs == f.job.snap.bufs && m.job.snap.parts == f.job.snap.parts && m.desc == f.desc, "{what}: the kept job is another");
+                let c = uipool::copied(|| other.anew(&base, &k, &pipes, &full, None, &copied)).unwrap();
+                let bytes = |s: &smelt_cmd::snap::Snapshot| s.bufs.iter().map(|b| b.words.len()).sum::<usize>();
+                smaller += (bytes(&f.job.snap) < bytes(&c.job.snap)) as u32;
+                k.exec.run_ui_beside(&m.desc, &m.job.snap, Some(0x5a), None, Beside { ta: &m.ta, textures: &given, ..Beside::default() }).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                {
+                    let mut w = w.lock().unwrap();
+                    let kick = w.kicks.last_mut().unwrap();
+                    for (n, (x, y)) in f.job.pass.draws.iter().zip(&c.job.pass.draws).enumerate() {
+                        let vertices = x.buffers.iter().zip(&y.buffers).map(|(x, y)| { assert_eq!((x.stride, x.size), (y.stride, y.size)); (x.va, y.va, x.size as usize) });
+                        let indices = x.index.as_ref().zip(y.index.as_ref()).map(|(a, b)| (a.va, b.va, x.count as usize * a.bits as usize / 8));
+                        for (va, was, len) in vertices.chain(indices) {
+                            let there = at(&kick.memory, va, len).unwrap_or_else(|| panic!("{what}: draw {n}: {va:#x} is not mapped"));
+                            // What the other job would read, out of that job.
+                            let (i, k) = c.job.snap.find(was & !3, 1).unwrap();
+                            let words: Vec<u8> = c.job.snap.bufs[i..].iter().flat_map(|b| &b.words).skip(k).take((len + 3).div_ceil(4) + 1).flat_map(|w| w.to_le_bytes()).skip(was as usize & 3).take(len).collect();
+                            assert!(there == words, "{what}: draw {n}: {va:#x} holds other bytes");
+                        }
+                    }
+                    kick.memory.clear();
+                }
+                maker.done(m.job.snap);
+                jobs += 1;
+            }
+        }
+        let c = maker.shelf.counts.borrow();
+        println!("RINGS {jobs} jobs, {smaller} of them smaller than with their buffers in them; {}", maker.shelf.line());
+        assert!(jobs > 30 && smaller == jobs && c.patched > 20 && !maker.shelf.over);
+        // Two blocks, two slots.
+        let wraps: usize = blocks.iter().map(|b| w.lock().unwrap().wraps(b.ptr() as usize)).sum();
+        assert_eq!(wraps, 4);
+        drop((blocks, few));
+        k.exec.ui_idle();
+        assert!(held.iter().all(|h| h.strong_count() == 1), "let go while a job had just named it");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        k.exec.ui_idle();
+        assert!(held.iter().all(|h| h.strong_count() == 0), "iOS's memory is still held");
+        crate::uikeep::ON.set(false);
+        w.lock().unwrap().kicks.clear();
+    }
+
+    /// An index past its vertex buffer is refused as ever, wherever the indices lie.
+    #[test]
+    fn an_index_past_the_end_is_refused_where_it_lies() {
+        let Some((_, base, pipes, passes)) = roomy() else { return println!("SKIP: no pm4 or grabs") };
+        let Some((ui, d)) = passes.iter().filter(|p| !p.1.load).find_map(|(_, u)| Some((u, u.draws.iter().find(|d| d.index.is_some())?))) else { return println!("SKIP: no indexed draw") };
+        let (at, bits) = d.index.unwrap();
+        let bytes = ui.buffers[at.buffer].clone();
+        let (b, _) = block(3, bytes.len().next_multiple_of(0x4000) + 0x4000);
+        let mut o = Outside::default();
+        o.buffers.insert(at.buffer, (0x80_4000_0000, Ring::new(b.clone(), 0, bytes.len() as u64).unwrap()));
+        let mut u = ui.clone();
+        u.buffers[at.buffer] = Arc::new(vec![]);
+        write(&b, 0, &bytes);
+        let build = |o: &Outside| uipass::build_beside(&base, &pipes, &u, None, o).map(drop);
+        build(&o).unwrap();
+        write(&b, at.offset as usize, &vec![0xfe; bits as usize / 8]);
+        assert!(build(&o).unwrap_err().contains("ui-vertex"));
+    }
+}

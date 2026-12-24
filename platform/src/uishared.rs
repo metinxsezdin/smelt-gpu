@@ -77,6 +77,8 @@ pub struct Picture {
 const COPIES: u64 = 1 << 63;
 /// Texels of ours made of a kept copy: its number and this.
 const PLACED: u64 = 1 << 62;
+/// The same for blocks of memory that iOS's buffers lie in.
+const BLOCK: u64 = 1 << 61;
 /// The most of them this thread keeps, in bytes.
 const PLACED_MOST: usize = 24 << 20;
 
@@ -217,6 +219,8 @@ pub struct Pictures {
     pub textures: BTreeMap<usize, Picture>,
     /// Those with levels that a session keeps placed ([`placed`]): their number and bytes.
     pub placed: BTreeMap<usize, (u64, Arc<Vec<u8>>)>,
+    /// By index into `Plan::buffers`: those the GPU reads where iOS wrote them ([`crate::uirings`]).
+    pub rings: BTreeMap<usize, crate::uirings::Ring>,
 }
 
 /// What of `rec` lies in shared memory. A shared texture that does not fit what we know refuses the pass.
@@ -245,7 +249,7 @@ pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
         textures.insert(i, p);
     }
     let target = Picture::of(t0).and_then(|p| p.map_or_else(|| no("shared-none", "colour 0 is Vulkan's alone"), Ok)).and_then(|p| p.target().map(|_| p));
-    Ok(Pictures { target, textures, placed })
+    Ok(Pictures { target, textures, placed, rings: BTreeMap::new() })
 }
 
 /// The parts of `uilive`'s worker a job is made from.
@@ -254,6 +258,8 @@ pub struct Maker<'a> {
     pub base: &'a IosBase,
     pub pipes: &'a Pipes,
     pub reload: Option<&'a Reload>,
+    /// The passes' buffers stay where they are ([`crate::turn::rings`]), and `Ui::buffers` has none of their bytes.
+    pub rings: bool,
 }
 
 /// A checked job, ready to submit.
@@ -266,6 +272,8 @@ pub struct Prepared {
     pub textures: Vec<(u64, Arc<HostRegion>)>,
     /// Those of ours that a session keeps.
     pub texels: Vec<Texels>,
+    /// What it reads where iOS wrote it: cleaned before it goes.
+    pub rings: Vec<(u64, crate::uirings::Ring)>,
     pub checked: Checked,
 }
 
@@ -357,7 +365,7 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
         Ok(p) => Some(p.target()?),
         Err(_) => None,
     };
-    let mut outside = Outside { own_size: desc.is_some(), textures: BTreeMap::new(), tight: false };
+    let mut outside = Outside { own_size: desc.is_some(), ..Outside::default() };
     let mut places = Places::take();
     let mut mapped: BTreeMap<u64, (u64, Picture)> = BTreeMap::new();
     for (&i, p) in &pics.textures {
@@ -384,6 +392,20 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
         outside.textures.insert(*i, Span { va, size: (x.1.len() as u64).next_multiple_of(0x1000), row: 0, placed: true });
         texels.push(Texels { va, id: x.0, bytes: x.1.clone() });
     }
+    let mut blocks: BTreeMap<u64, (u64, Arc<HostRegion>)> = BTreeMap::new();
+    for (&i, r) in &pics.rings {
+        let Some(id) = r.block.block() else { return no("ui-rings", "a buffer in a block without a number") };
+        let va = match blocks.get(&id) {
+            Some((va, b)) if (b.ptr(), b.len()) == (r.block.ptr(), r.block.len()) => *va,
+            Some(_) => return no("ui-rings", format!("block {id} is told of in two ways")),
+            None => {
+                let va = places.of(BLOCK | id, r.block.len() as u64).ok_or_else(|| No("shared-address".into(), format!("no {:#x} bytes free for a block of buffers", r.block.len())))?;
+                blocks.insert(id, (va, Arc::clone(&r.block)));
+                va
+            }
+        };
+        outside.buffers.insert(i, (va + r.offset, r.clone()));
+    }
     let kicker = m.kicker.beside(desc.unwrap_or_else(|| m.kicker.desc.clone()));
     let size = (kicker.desc.target.width, kicker.desc.target.height);
     let s = spill(size.0, size.1);
@@ -391,7 +413,7 @@ pub(crate) fn lay(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -
     if let Some(o) = mapped.values().map(|(va, p)| (*va, p.size)).chain([target]).find(|o| o.0 < s.0 + s.1 && s.0 < o.0 + o.1) {
         return no("shared-address", format!("{:#x}+{:#x} lies where a partial render would store {:#x}+{:#x}", o.0, o.1, s.0, s.1));
     }
-    Ok(Laid { kicker, outside, textures: mapped.values().map(|(va, p)| (*va, p.region(keep))).collect(), texels })
+    Ok(Laid { kicker, outside, textures: mapped.values().map(|(va, p)| (*va, p.region(keep))).chain(blocks.into_values()).collect(), texels })
 }
 
 /// The job of `ui` with `pics` in place, checked. `keep` is held as long as the kernel may use the pictures.
@@ -401,11 +423,13 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     // What still goes through the job: the texels of what is not mapped.
     let copied = ui.textures.iter().enumerate().filter(|(i, _)| !outside.textures.contains_key(i)).map(|(_, t)| t.bytes.len() as u64).sum();
     crate::uisession::say("texel-bytes", copied);
+    let rings: Vec<_> = outside.buffers.values().cloned().collect();
+    crate::uisession::say("ring-bytes", rings.iter().map(|r| r.1.len).sum());
     lap("prepare");
     if crate::uisession::slim() {
         let m = crate::uisession::make_beside(m.base, &kicker, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
         lap("build");
-        return Ok(Prepared { kicker, desc: m.desc, snap: m.job.snap, ta: m.ta, textures, texels, checked: m.checked });
+        return Ok(Prepared { kicker, desc: m.desc, snap: m.job.snap, ta: m.ta, textures, texels, rings, checked: m.checked });
     }
     let job = uipass::build_beside(m.base, m.pipes, ui, m.reload, &outside).map_err(|e| refused(&e))?;
     lap("build");
@@ -415,13 +439,16 @@ pub fn prepare(m: &Maker, ui: &Ui, pics: &Pictures, keep: &Arc<PassRecord>) -> R
     let ta = if outside.own_size { round_to_8(&desc, &mut snap)? } else { vec![] };
     let checked = uipass::check_beside(m.base, &snap, &job, ui, m.pipes, &desc, &crate::pvrexec::reserved(&desc), &outside).map_err(|e| refused(&e))?;
     lap("check");
-    Ok(Prepared { kicker, desc, snap, ta, textures, texels, checked })
+    Ok(Prepared { kicker, desc, snap, ta, textures, texels, rings, checked })
 }
 
 impl Prepared {
     /// Submits it and waits for its fence; `ask` is asked right before the kick. [`Step::Refuse`]: nothing was sent. [`Step::Fault`] is the end of
     /// Smelt in this process, and `keep` then stays for good: the kernel or the GPU may still have the pictures.
     fn submit(&mut self, into: Option<i32>, before: Option<(&[u8], usize)>, ask: Option<&Ask>, keep: &Arc<PassRecord>) -> Result<(), Step> {
+        // The commit is behind us, so they are what they will be.
+        self.rings.iter().for_each(|r| r.1.clean());
+        if !self.rings.is_empty() { crate::uisession::lap("rings-clean") }
         let ended = match self.kicker.kick_beside(&self.desc, &self.snap, self.ta.clone(), &self.textures, &self.texels, into, before, ask) {
             Ok(Kicked { fence, .. }) => match fence.wait(Duration::ZERO) {
                 FenceWait::Signalled => return Ok(()),
@@ -433,6 +460,23 @@ impl Prepared {
         self.kicker.exec.poison_keep();
         std::mem::forget(Arc::clone(keep));
         Err(Step::Fault(ended))
+    }
+
+    /// The job with what it reads elsewhere in it, for a dump: so it can be sent again.
+    pub fn whole(&self) -> std::borrow::Cow<'_, Snapshot> {
+        if self.rings.is_empty() { return std::borrow::Cow::Borrowed(&self.snap) }
+        let mut s = self.snap.clone();
+        for (va, r) in &self.rings {
+            // Whole pages; two buffers may share one.
+            for page in (va & !0xfff..(va + r.len).next_multiple_of(0x1000)).step_by(0x1000) {
+                if s.bufs.iter().any(|b| b.va == page) { continue }
+                let block = va - r.offset;
+                let whole = crate::uirings::Ring { block: r.block.clone(), offset: page - block, len: 0x1000 };
+                let Some(b) = whole.read(0, 0x1000) else { continue };
+                s.bufs.push(smelt_cmd::snap::Buf { va: page, flags: 0x333, words: b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect() });
+            }
+        }
+        std::borrow::Cow::Owned(s)
     }
 
     /// Our picture in the executor's own memory: `h` rows of `w` pixels, without gaps.
@@ -622,7 +666,8 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, ui: &Ui, equal: bool,
     let mut held = Held(turn, TurnEnd::Untouched);
     let instead = !turn.vulkan_drew();
     let row = 4 * ui.width as usize;
-    let made = pictures(rec, plan).and_then(|pics| {
+    let made = pictures(rec, plan).and_then(|mut pics| {
+        if m.rings { pics.rings = crate::turn::rings(rec, plan) }
         let target = pics.target.clone()?;
         if ui.pipes.iter().any(|p| p.vert.is_some()) {
             return no("shared-vert", "a vertex program of ours never draws into iOS's image");
@@ -975,7 +1020,7 @@ pub(crate) mod tests {
             (rec, plan, ui)
         }
         pub(crate) fn maker<'a>(&'a self, kicker: &'a ReplayKicker) -> Maker<'a> {
-            Maker { kicker, base: &self.base, pipes: &self.pipes, reload: Some(&self.reload) }
+            Maker { kicker, base: &self.base, pipes: &self.pipes, reload: Some(&self.reload), rings: false }
         }
         pub(crate) fn sizes(&self) -> Vec<(i32, u64)> {
             [1, 3].iter().map(|t| self.rec.textures[t].shared.unwrap()).map(|s| (s.fd, s.size)).collect()
@@ -1193,7 +1238,7 @@ pub(crate) mod tests {
         assert!(matches!(k.kick_beside(&p.desc, &p.snap, p.ta.clone(), &bad, &[], None, None, None), Err(Step::Refuse(w)) if w.contains("lies under a texture")));
         assert_eq!((seen.lock().unwrap().opened, k.exec.hung()), (0, false));
         // The check says so too, and holds each entry to its picture.
-        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48, placed: false })].into(), tight: false };
+        let mut out = Outside { own_size: true, textures: [(0, Span { va: GUEST_WINDOW.0, size: 0x2000, row: 48, placed: false })].into(), ..Outside::default() };
         let job = uipass::build_beside(&c.base, &c.pipes, &ui, None, &out).unwrap();
         let hidden = crate::pvrexec::reserved(&p.desc);
         let check = |s: &Snapshot, out: &Outside| uipass::check_beside(&c.base, s, &job, &ui, &c.pipes, &p.desc, &hidden, out).map(|_| ()).err().unwrap_or_default();
@@ -1517,8 +1562,8 @@ pub(crate) mod tests {
         let textures: BTreeMap<_, _> = ui.textures.iter().enumerate().filter(|(_, t)| [70, 80, 115].contains(&t.format))
             .map(|(i, t)| (i, of(i as u64 + 1, t.format as u64, t.width, t.height))).collect();
         let t = of(0, BGRA8, ui.width, ui.height);
-        let pics = Pictures { target: t.target().map(|_| t), textures, placed: BTreeMap::new() };
-        let m = Maker { kicker, base, pipes, reload: None };
+        let pics = Pictures { target: t.target().map(|_| t), textures, placed: BTreeMap::new(), rings: BTreeMap::new() };
+        let m = Maker { kicker, base, pipes, reload: None, rings: false };
         let p = prepare(&m, ui, &pics, &Arc::new(PassRecord::default())).unwrap_or_else(|e| panic!("{e:?}"));
         (p.snap, p.textures.len(), pics.target.is_ok())
     }

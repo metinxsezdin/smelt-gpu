@@ -44,7 +44,7 @@ impl Kept {
         };
         let places = job.built.blocks.iter().map(|b| place(b.va, b.words.len())).collect::<Option<Vec<_>>>().ok_or_else(|| other("a block in two buffers"))?;
         let images = place(IMAGES + 0x20 * IMAGE_FIRST as u64, 8 * ui.textures.len()).ok_or_else(|| other("the images"))?;
-        let Drawn { elements, zero_pages, .. } = drawn(ui, &job.buffers, None, &which)?;
+        let Drawn { elements, zero_pages, .. } = drawn(ui, outside, &job.buffers, None, &which)?;
         Ok(Kept { ui: ui.clone(), outside: outside.clone(), stamp: pipes.programs.stamp, which, places, images, elements, zero_pages, wrote: Vec::new(), job })
     }
 
@@ -76,12 +76,14 @@ impl Kept {
 
         // Buffers of the same length lie where they lay. With others, all that goes through the job is laid anew, and what names it follows.
         let through = |i: usize, o: &Outside| !o.textures.contains_key(&i);
-        let moves = was.buffers.iter().zip(&ui.buffers).any(|(a, b)| a.len() != b.len())
+        let given = |i: usize, o: &Outside| !o.buffers.contains_key(&i);
+        let moves = (0..ui.buffers.len()).any(|i| given(i, outside) != given(i, &self.outside) || given(i, outside) && was.buffers[i].len() != ui.buffers[i].len())
             || (0..ui.textures.len()).any(|i| through(i, outside) != through(i, &self.outside) || through(i, outside) && (was.textures[i].bytes.len(), was.textures[i].levels) != (ui.textures[i].bytes.len(), ui.textures[i].levels));
         if moves {
             if !data { return Err(other("other lengths, and nothing to lay there")) }
             self.lay(ui, outside)?;
         }
+        for (&i, b) in &outside.buffers { self.job.buffers[i] = b.0 }
         let was = &self.ui;
 
         let mut images = Vec::with_capacity(8 * ui.textures.len());
@@ -90,7 +92,7 @@ impl Kept {
             if t.format == TWO_PLANES || t.format == ASTC || was.textures[i].format == ASTC { return Err(other("a texture of another kind")) }
             images.extend(image(t, o.map_or(self.job.textures[i], |o| o.va), o)?);
         }
-        let Drawn { draws, elements, zero_pages, .. } = drawn(ui, &self.job.buffers, None, &self.which)?;
+        let Drawn { draws, elements, zero_pages, .. } = drawn(ui, outside, &self.job.buffers, None, &self.which)?;
         if zero_pages != self.zero_pages || elements.iter().zip(&self.elements).any(|(a, b)| !a.keys().eq(b.keys())) { return Err(other("other samplers")) }
 
         self.wrote.clear();
@@ -116,7 +118,7 @@ impl Kept {
             put(&mut self.job.snap, va, &*w, "clear values")?;
         }
         if data && !moves {
-            let of = ui.buffers.iter().zip(&self.job.buffers).chain(ui.textures.iter().enumerate().filter(|(i, _)| !outside.textures.contains_key(i)).map(|(i, t)| (&t.bytes, &self.job.textures[i])));
+            let of = ui.buffers.iter().zip(&self.job.buffers).enumerate().filter(|(i, _)| given(*i, outside)).map(|x| x.1).chain(ui.textures.iter().enumerate().filter(|(i, _)| !outside.textures.contains_key(i)).map(|(i, t)| (&t.bytes, &self.job.textures[i])));
             for (bytes, &va) in of { fill(&mut self.job.snap, va, bytes)? }
         }
         self.elements = elements;
@@ -155,7 +157,7 @@ impl Kept {
     /// Lays what of `ui` goes through the job as `build_beside` does, in place of what lay there.
     fn lay(&mut self, ui: &Ui, outside: &Outside) -> Result<(), String> {
         let mut mem = Memory { at: DATA_VA, bufs: Vec::new() };
-        let buffers = ui.buffers.iter().map(|b| mem.put(b)).collect::<Result<Vec<_>, _>>()?;
+        let buffers = mem.buffers(ui, outside)?;
         let mut textures = Vec::new();
         for (i, t) in ui.textures.iter().enumerate() {
             textures.push(match outside.textures.get(&i) {

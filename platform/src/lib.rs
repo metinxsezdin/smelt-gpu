@@ -38,6 +38,8 @@ pub mod ways;
 #[cfg(feature = "hybrid")]
 pub mod uikeep;
 #[cfg(feature = "hybrid")]
+pub mod uirings;
+#[cfg(feature = "hybrid")]
 pub mod uiown;
 #[cfg(feature = "hybrid")]
 pub mod uivert;

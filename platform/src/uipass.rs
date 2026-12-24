@@ -506,6 +506,8 @@ pub struct Outside {
     pub own_size: bool,
     /// By index into [`Ui::textures`]; their `bytes` are not looked at.
     pub textures: BTreeMap<usize, Span>,
+    /// By index into [`Ui::buffers`], whose own bytes are then not looked at: where the GPU finds it, and where the CPU does.
+    pub buffers: BTreeMap<usize, (u64, crate::uirings::Ring)>,
     /// The program areas only as far as programs lie in them, and a page more (`uisession`).
     pub tight: bool,
 }
@@ -516,10 +518,27 @@ impl Outside {
     }
     /// The memories, each once: two textures may be one.
     fn spans(&self) -> Vec<(u64, u64)> {
-        let mut v: Vec<_> = self.textures.values().map(|s| (s.va, s.size)).collect();
+        let mut v: Vec<_> = self.textures.values().map(|s| (s.va, s.size)).chain(self.buffers.values().map(|(va, r)| (va - r.offset, r.block.len() as u64))).collect();
         v.sort_unstable();
         v.dedup();
         v
+    }
+    /// The bytes of the pass's buffer `i`.
+    fn len(&self, ui: &Ui, i: usize) -> Option<u64> {
+        self.buffers.get(&i).map(|b| b.1.len).or_else(|| ui.buffers.get(i).map(|b| b.len() as u64))
+    }
+    /// Whether these bytes are one buffer's of those that stay where they are. Only what a draw reads as data may lie there (`check_beside`), nothing else of the job.
+    fn holds(&self, a: u64, n: u64) -> bool {
+        self.buffers.values().any(|(va, r)| a >= *va && a.checked_add(n).is_some_and(|e| e <= va + r.len))
+    }
+    /// The words at `a` in the buffers that stay where they are.
+    fn read(&self, a: u64, n: usize) -> Option<Vec<u32>> {
+        let (va, r) = self.buffers.values().find(|(va, r)| *va <= a && a + 4 * n as u64 <= va + r.len.next_multiple_of(4))?;
+        // A last word that the buffer ends in: what is not its own is zero, as behind one in a job.
+        let from = a - va;
+        let mut b = r.read(from, (4 * n as u64).min(r.len - from))?;
+        b.resize(4 * n, 0);
+        Some(b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect())
     }
 }
 
@@ -530,6 +549,10 @@ struct Memory {
 }
 
 impl Memory {
+    /// The address of each of the pass's buffers: those that stay where they are take no room.
+    fn buffers(&mut self, ui: &Ui, outside: &Outside) -> Result<Vec<u64>, String> {
+        ui.buffers.iter().enumerate().map(|(i, b)| outside.buffers.get(&i).map_or_else(|| self.put(b), |b| Ok(b.0))).collect()
+    }
     /// `bytes`, then at least a page of zeros: a load the vendor's compiler widened past the end stays in the job.
     fn put(&mut self, bytes: &[u8]) -> Result<u64, String> {
         let len = (bytes.len() as u64).next_multiple_of(0x1000) + 0x1000;
@@ -733,12 +756,16 @@ fn put(s: &mut Snapshot, va: u64, words: &[u32], what: &str) -> Result<(), Strin
 }
 
 /// The highest vertex index a draw names, read from its index buffer (restart indices left out).
-pub(crate) fn last_vertex(d: &Draw, buffers: &[Arc<Vec<u8>>]) -> Result<u64, String> {
+pub(crate) fn last_vertex(d: &Draw, buffers: &[Arc<Vec<u8>>], outside: &Outside) -> Result<u64, String> {
     let Some((b, bits)) = d.index else { return Ok(d.first as u64 + d.count as u64 - 1) };
     let n = bits as usize / 8;
     let end = b.offset as usize + d.count as usize * n;
-    let ix = buffers[b.buffer].get(b.offset as usize..end)
-        .ok_or_else(|| format!("refused: ui-index: indices to byte {end} of a buffer of {}", buffers[b.buffer].len()))?;
+    let there = outside.buffers.get(&b.buffer).map(|(_, r)| (r.read(b.offset, d.count as u64 * n as u64), r.len));
+    let short = |len: u64| format!("refused: ui-index: indices to byte {end} of a buffer of {len}");
+    let ix = match &there {
+        Some((ix, len)) => ix.as_deref().ok_or_else(|| short(*len))?,
+        None => buffers[b.buffer].get(b.offset as usize..end).ok_or_else(|| short(buffers[b.buffer].len() as u64))?,
+    };
     let strip = d.topology == Topology::Strip;
     let of = |c: &[u8]| c.iter().rev().fold(0u64, |x, &b| x << 8 | b as u64);
     let most = ix.chunks_exact(n).map(of).filter(|&i| !(strip && i == (1u64 << bits) - 1)).max().unwrap_or(0);
@@ -759,7 +786,7 @@ struct Drawn {
 }
 
 /// `buffers`: the address of each of the pass's; `page`: that of the vertices' own ([`crate::uivert::page`]); `which`: each pipeline's number in the stream.
-fn drawn(ui: &Ui, buffers: &[u64], page: Option<(u64, Vec<(u64, u64)>)>, which: &[usize]) -> Result<Drawn, String> {
+fn drawn(ui: &Ui, outside: &Outside, buffers: &[u64], page: Option<(u64, Vec<(u64, u64)>)>, which: &[usize]) -> Result<Drawn, String> {
     // Sampler elements: the pass's own from 1 on; a shader's own where the compile has it.
     let mut elements: [BTreeMap<u32, [u32; 4]>; 3] = Default::default();
     let entry = |p: &Pipe, array: usize, element: u32| -> Result<[u32; 4], String> {
@@ -780,7 +807,7 @@ fn drawn(ui: &Ui, buffers: &[u64], page: Option<(u64, Vec<(u64, u64)>)>, which: 
         let no = |e: String| format!("{e} (draw {k})");
         let p = ui.pipes.get(d.pipe).ok_or_else(|| no("refused: ui-pipeline: no such pipeline".into()))?;
         let buffer = |b: Bind| -> Result<pushbind::Buffer, String> {
-            let length = ui.buffers.get(b.buffer).ok_or_else(|| no("refused: ui-buffer: no such buffer".into()))?.len() as u64;
+            let length = outside.len(ui, b.buffer).ok_or_else(|| no("refused: ui-buffer: no such buffer".into()))?;
             Ok(pushbind::Buffer { address: buffers[b.buffer] + b.offset, offset: b.offset, length })
         };
         let mut bound = Bound::default();
@@ -827,7 +854,7 @@ fn drawn(ui: &Ui, buffers: &[u64], page: Option<(u64, Vec<(u64, u64)>)>, which: 
             }
         }
         used[d.pipe] = true;
-        let last = last_vertex(d, &ui.buffers).map_err(no)?;
+        let last = last_vertex(d, &ui.buffers, outside).map_err(no)?;
         let mut order = p.push.bindings.clone();
         order.sort_by_key(|b| b.binding);
         let fetched = order.iter().map(|b| {
@@ -870,7 +897,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         return Err(format!("refused: ui-size: {} textures, {} samplers", ui.textures.len(), ui.samplers.len()));
     }
     let mut mem = Memory { at: DATA_VA, bufs: Vec::new() };
-    let buffers = ui.buffers.iter().map(|b| mem.put(b)).collect::<Result<Vec<_>, _>>()?;
+    let buffers = mem.buffers(ui, outside)?;
     let mut images = Vec::new();
     let mut textures = Vec::new();
     let mut seconds: Vec<(usize, [u32; 8])> = Vec::new();
@@ -918,7 +945,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         return Err("refused: ui-lines: beside other draws or with a depth buffer: `parts` was not asked".into());
     }
 
-    let Drawn { mut draws, elements, zero_pages, used } = drawn(ui, &buffers, page, &which)?;
+    let Drawn { mut draws, elements, zero_pages, used } = drawn(ui, outside, &buffers, page, &which)?;
     // Lines and points have states of their own; the runtime's scratch draw, which our compiles come from, draws a triangle.
     let mut all: Vec<multi::Pipeline> = unique.into_iter().cloned().collect();
     for (d, asked) in draws.iter_mut().zip(&ui.draws).filter(|(d, _)| matches!(d.topology, Topology::Lines | Topology::Points)) {
@@ -1475,7 +1502,8 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
     // The bytes of indices the GPU may read ahead.
     for b in job.built.blocks.iter().filter(|b| b.part == multi::Part::IndexRecord) {
         let w = rd(b.va, 3).ok_or_else(|| no("an index record".into()))?;
-        follow(w[0] as u64 | (w[1] as u64) << 32, w[2] as u64, &|| format!("draw {}: index bytes", b.draw))?;
+        let (a, n) = (w[0] as u64 | (w[1] as u64) << 32, w[2] as u64);
+        if !outside.holds(a, n) { follow(a, n, &|| format!("draw {}: index bytes", b.draw))? }
     }
     // The one pointer `read` does not follow: a draw's tail.
     for b in job.built.blocks.iter().filter(|b| b.part == multi::Part::StreamDraw) {
@@ -1536,14 +1564,16 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         let at = |x: &str| format!("draw {k}: {x}");
         out.draws += 1;
         for b in &d.buffers {
-            follow(b.va, b.size as u64, &|| at("vertex buffer"))?;
+            if !outside.holds(b.va, b.size as u64) { follow(b.va, b.size as u64, &|| at("vertex buffer"))? }
         }
         let mut last = d.first as u64 + d.count as u64 - 1;
         if let Some(i) = d.index {
             let n = i.bits as u64 / 8;
-            follow(i.va + d.first as u64 * n, d.count as u64 * n, &|| at("index buffer"))?;
+            let (a, bytes) = (i.va + d.first as u64 * n, d.count as u64 * n);
+            if !outside.holds(a, bytes) { follow(a, bytes, &|| at("index buffer"))? }
             let from = i.va & !3;
-            let words = rd(from, ((i.va + d.count as u64 * n - from).div_ceil(4)) as usize).ok_or_else(|| no(at("index buffer")))?;
+            let count = ((i.va + d.count as u64 * n - from).div_ceil(4)) as usize;
+            let words = rd(from, count).or_else(|| outside.read(from, count)).ok_or_else(|| no(at("index buffer")))?;
             let of = |j: u64| -> u64 {
                 let b = i.va - from + j * n;
                 let w = words[(b / 4) as usize] as u64;
@@ -1571,13 +1601,13 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         for f in &p.fields {
             let i = f.offset as usize / 4;
             let pair = || push[i] as u64 | (push[i + 1] as u64) << 32;
-            let bound = |slot: u32| u.buffers.get(&(f.stage, slot)).map(|b| (b.offset, ui.buffers[b.buffer].len() as u64)).ok_or_else(|| no(at("a slot without a buffer")));
+            let bound = |slot: u32| u.buffers.get(&(f.stage, slot)).and_then(|b| Some((b.offset, outside.len(ui, b.buffer)?))).ok_or_else(|| no(at("a slot without a buffer")));
             match f.kind {
                 Kind::Buffer { slot, .. } => {
                     // The whole buffer, also before the bind offset: a shader may reach back.
                     let (offset, length) = bound(slot)?;
                     let a = pair().wrapping_add(1 << 31).wrapping_sub(offset);
-                    follow(a, length, &|| at(&format!("{:?} buffer {slot}", f.stage)))?;
+                    if !outside.holds(a, length) { follow(a, length, &|| at(&format!("{:?} buffer {slot}", f.stage)))? }
                 }
                 Kind::Bounds { slot } => {
                     let (offset, length) = bound(slot)?;

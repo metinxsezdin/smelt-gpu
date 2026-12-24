@@ -1110,6 +1110,8 @@ pub struct HostRegion {
     late: Option<LateFill>,
     /// The memory is this one instead, not mapped here (`guest_tex::late_dmabufs`).
     dmabuf: Option<reims_vgpu_vulkan::offload::LateDmaBuf>,
+    /// It is a block of memory that iOS's buffers lie in, by this number (`uirings`).
+    block: Option<u64>,
 }
 
 /// A frame's pixels to come, `rows` rows of `row` bytes without gaps.
@@ -1133,11 +1135,21 @@ impl HostRegion {
     /// `release` runs (at the drop; never after a hang), and is not read or written by anyone else while the
     /// executor that holds it lives.
     pub unsafe fn new(ptr: *mut u8, len: usize, release: Option<Box<dyn FnOnce() + Send + Sync>>) -> HostRegion {
-        HostRegion { ptr, len, release, late: None, dmabuf: None }
+        HostRegion { ptr, len, release, late: None, dmabuf: None, block: None }
     }
     /// `len` bytes of `dmabuf`, kept as long as `keep`: for a session's textures alone.
     pub fn of_dmabuf(dmabuf: reims_vgpu_vulkan::offload::LateDmaBuf, len: usize, keep: impl Send + Sync + 'static) -> HostRegion {
-        HostRegion { ptr: std::ptr::null_mut(), len, release: Some(Box::new(move || drop(keep))), late: None, dmabuf: Some(dmabuf) }
+        HostRegion { ptr: std::ptr::null_mut(), len, release: Some(Box::new(move || drop(keep))), late: None, dmabuf: Some(dmabuf), block: None }
+    }
+    /// Memory that iOS's buffers lie in, of this number and no other's as long as `keep` lives: the GPU reads it, iOS writes it (`uirings`).
+    ///
+    /// # Safety
+    /// `ptr..ptr + len` is a page-aligned mapping of this process that stays as long as `keep`.
+    pub unsafe fn of_block(ptr: *mut u8, len: usize, number: u64, keep: impl Send + Sync + 'static) -> HostRegion {
+        HostRegion { ptr, len, release: Some(Box::new(move || drop(keep))), late: None, dmabuf: None, block: Some(number) }
+    }
+    pub fn block(&self) -> Option<u64> {
+        self.block
     }
     fn tex(&self, va: u64) -> draw::job::Tex {
         draw::job::Tex { va, ptr: self.ptr, len: self.len as u64, dmabuf: self.dmabuf.map(|d| (d.id, d.fd)) }
@@ -1809,6 +1821,11 @@ impl PvrExecutor {
         let r = ui.lay(&self.transport, j);
         Self::ui_ended(st);
         r
+    }
+
+    /// [`crate::uisession::Session::idle`].
+    pub fn ui_idle(&self) {
+        if let Some(ui) = &mut self.state.lock().ui { ui.idle() }
     }
 
     /// Looks for what the GPU wrote into the memory of the UI jobs that somebody waited for (`uisession::Beside::ask`): the slot's next job waits for
