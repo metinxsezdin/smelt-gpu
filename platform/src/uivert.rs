@@ -948,10 +948,13 @@ pub(crate) mod tests {
         let Ok(sp) = std::env::var("PVRSP") else { return vec![] };
         let out = std::path::PathBuf::from(sp).join("hybrid/shadow1/out");
         let list = |d: std::path::PathBuf| { let mut v: Vec<_> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect(); v.sort(); v };
+        // `VERT_DUMP`: only the dumps with this in their name.
+        let only = std::env::var("VERT_DUMP").ok();
         let (mut names, mut seen) = (vec![], BTreeSet::new());
         for run in list(out.clone()) {
             for p in list(out.join(&run).join("smelt-ui")) {
                 let name = format!("{run}/smelt-ui/{p}");
+                if only.as_ref().is_some_and(|o| !name.contains(o.as_str())) { continue }
                 let Ok(t) = std::fs::read_to_string(out.join(&name).join("pass.txt")) else { continue };
                 if !t.contains("vertex: RecFn") || !["fixed_vert_lph_spc", "displayPresentVertex"].iter().any(|n| t.contains(&format!("name: \"{n}\""))) || !out.join(&name).join("tri_va.bin").exists() { continue }
                 // `last` is a copy of another dump.
@@ -959,6 +962,18 @@ pub(crate) mod tests {
             }
         }
         names
+    }
+
+    /// The strides of the buffers a fetch of our own has, in their order, by its kind: masks or a table by vertices, what follows by instances or vertices. Said here once more, not asked of [`buffers`].
+    fn strides(f: &Fetch) -> Vec<u32> {
+        match f {
+            Fetch::Vendors(_) => panic!("no fetch of our own"),
+            Fetch::Instances(i) if i.stepped => vec![16, 8, i.stride],
+            Fetch::Instances(i) => vec![16, i.stride],
+            Fetch::Vertices(r) => r.iter().map(|r| r.stride).collect(),
+            Fetch::Table { record, .. } if record.is_empty() => vec![16],
+            Fetch::Table { record, .. } => vec![16, 4 * record.len() as u32],
+        }
     }
 
     fn reload() -> Reload {
@@ -1023,8 +1038,12 @@ pub(crate) mod tests {
                 (u.pipe, v.pipe) = (0, 0);
                 v.push.as_mut().unwrap()[from(q)..].fill(0);
                 let instances = q.vert.as_ref().is_some_and(|o| o.code.is_some());
-                if instances {
-                    assert!(u.buffers.is_empty() && v.buffers.len() == 2);
+                if let Some(o) = q.vert.as_ref().filter(|_| instances) {
+                    let function = &self.p.recs[self.ui.draws[k].pipe].vertex.name;
+                    // The vendor's programs of these load their vertices themselves.
+                    assert!(u.buffers.is_empty(), "{name}: draw {k}, {function}: the vendor's fetches {} buffers: {:x?}", u.buffers.len(), u.buffers);
+                    let (has, want) = (v.buffers.iter().map(|b| b.stride).collect::<Vec<_>>(), strides(&o.fetch));
+                    assert_eq!(has, want, "{name}: draw {k}, {function}: ours fetches {} buffers, its kind has {}: {:x?}", has.len(), want.len(), v.buffers);
                     v.buffers.clear();
                 }
                 assert_eq!(u, v, "{name}: draw {k}");
@@ -1056,12 +1075,16 @@ pub(crate) mod tests {
     #[test]
     fn recorded_passes_with_our_vertex_programs() {
         let mut count = BTreeMap::<(String, String), usize>::new();
+        let mut kinds = BTreeMap::<(String, Vec<u32>), (usize, String)>::new();
         let (mut passes_ours, mut n, mut skipped) = (0, 0, 0);
         for name in passes() {
             for own in [None, Some("4")] {
                 let Some(t) = two(&name, own, "7") else { skipped += 1; continue };
                 t.run(&t.ours, &t.ui).unwrap_or_else(|e| panic!("{name}: {e}"));
                 t.same_but_for_ours(&name);
+                for (k, d) in t.ui.draws.iter().enumerate() {
+                    if let Some(o) = t.ui.pipes[d.pipe].vert.as_ref().filter(|o| o.code.is_some()) { kinds.entry((t.p.recs[d.pipe].vertex.name.clone(), strides(&o.fetch))).or_insert((0, format!("{name} draw {k}"))).0 += 1 }
+                }
                 n += 1;
                 passes_ours += (draws(&t.ui) == t.ui.draws.len()) as usize;
                 for d in &t.ui.draws {
@@ -1075,6 +1098,7 @@ pub(crate) mod tests {
             }
         }
         for ((f, w), n) in &count { println!("VERT {n} draws {f}: {w}") }
+        for ((f, s), (n, first)) in &kinds { println!("VERT fetch of our own: {f}: strides {s:?}: {n} draws, the first {first}") }
         println!("VERT {n} jobs, {passes_ours} of them with our vertex program in every draw; {skipped} not made again");
     }
 
@@ -1409,6 +1433,7 @@ pub(crate) mod tests {
             let b = &back.draws[k].buffers;
             println!("VERT {function} with {instances} instances: a job in {name}, buffers {b:x?}, start {:?}, {} words", start(&back.pipes[back.draws[k].pipe]).unwrap(), ui.pipes[i].vert.as_ref().unwrap().program.1.len());
             assert_eq!(b.len(), if function.contains("cubic") { 3 } else { 2 });
+            assert_eq!(b.iter().map(|b| b.stride).collect::<Vec<_>>(), strides(&ui.pipes[i].vert.as_ref().unwrap().fetch), "{function}");
             // Each fetched word that is ours, changed: refused.
             for a in b[..b.len() - 1].iter().map(|b| b.va) {
                 let mut s = s.clone();
