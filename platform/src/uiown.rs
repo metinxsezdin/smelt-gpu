@@ -1653,6 +1653,8 @@ pub(crate) mod tests {
         let p = dumped("mips2/smelt-ui/equal-2").unwrap();
         let vulkan = std::fs::read(PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/shadow1/out/mips2/smelt-ui/equal-2/vulkan.bgra")).unwrap();
         let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+        // iOS's own program that loads colour 0 for its layouts of several colours.
+        let reload = Reload::read(&PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/ui-refusals")).expect("reload2.bin");
         const SOURCE: u64 = 0x80_1104_1000;
         for (name, ours, noisy) in [("0-live-recorded", false, false), ("1-ours-recorded", true, false), ("2-live-noise", false, true), ("3-ours-noise", true, true)] {
             let own = ours.then(|| { let mut o = library("4").unwrap(); o.blur = true; o });
@@ -1664,7 +1666,7 @@ pub(crate) mod tests {
             let first = t.bytes[..noise.len()].to_vec();
             (t.levels, t.bytes) = (1, Arc::new(if noisy { noise.clone() } else { first }));
             assert!(settle(&mut u).is_empty(), "{name}");
-            let job = build(&p.base, &pipes, &u, None).unwrap();
+            let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
             let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
             pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
             let read = |s: &Snapshot| multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
