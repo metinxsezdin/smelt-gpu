@@ -348,6 +348,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>
         let pics = uishared::pictures(rec, plan)?;
         side.take(COMES).map_err(|e| No("shared-fence".into(), e))?;
         lap("comes");
+        crate::uisession::mark();
         let blind = || No("turn-look".into(), "the CPU cannot read iOS's memory".into());
         let theirs = texels(&pics.target?, look).ok_or_else(blind)?;
         // Equal to a picture of one colour shows nothing of ours, and an equal turn opens the way into iOS's image.
@@ -370,7 +371,7 @@ pub fn beside(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>
     })();
     match seen {
         Ok((theirs, ui, before)) => {
-            let end = uishared::beside(m, rec, plan, &ui, &theirs, before.as_deref(), look, submit, Some(&|| side.holds()), &mut || drop(ends.take()));
+            let end = uishared::beside(m, rec, plan, &ui, &theirs, before.as_deref(), look, submit, Some(&|| side.holds()), &mut || { drop(ends.take()); crate::uisession::mark_end() });
             lap("compare");
             end
         }
