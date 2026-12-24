@@ -753,8 +753,9 @@ pub struct Buffer {
 }
 
 impl Buffer {
-    /// Whether a job for `desc` may have it as its target: nothing in the job's words says otherwise than its own target would.
-    fn fits(&self, desc: &Desc) -> Result<(), No> {
+    /// `desc` with the buffer as its target. Nothing in the job's words says otherwise than its own target would: the length alone is the buffer's, and what else the job has is held clear of it.
+    /// (Android's Vulkan makes exported memory longer than asked, in steps of 64 KiB as far as seen: land2, 0x530000 for 0x52e000.)
+    fn target(&self, desc: &Desc) -> Result<Desc, No> {
         let (row, h) = (desc.target.bytes_per_pixel() * desc.row_pixels() as u64, desc.target.height);
         if self.offset != 0 {
             return no("landing-offset", format!("a buffer {:#x} bytes into its memory", self.offset));
@@ -762,15 +763,17 @@ impl Buffer {
         if self.bytes_per_row != row {
             return no("landing-row", format!("rows of {} bytes, our target's have {row}", self.bytes_per_row));
         }
-        // Not longer, either: the kernel maps a dma-buf whole or not at all, and the job's own memory begins right behind its target. The import would be refused, which ends every submit.
-        let size = (row * h as u64).next_multiple_of(0x1000);
-        if self.rows < h || self.size != size {
-            return no("landing-length", format!("{} rows and {:#x} bytes for {h} rows of {row}, {size:#x} bytes", self.rows, self.size));
+        // The kernel maps a dma-buf whole or not at all, and an import of another length than the memory has ends every submit: `size` is what the memory has. At most what is mapped there
+        // for our own largest target.
+        if self.rows < h || self.size < row * h as u64 || self.size % 0x1000 != 0 || self.size > uipass::ROOM as u64 {
+            return no("landing-length", format!("{} rows and {:#x} bytes for {h} rows of {row}, at most {:#x}", self.rows, self.size, uipass::ROOM));
         }
         if self.fd < 0 {
             return no("shared-fd", format!("descriptor {}", self.fd));
         }
-        Ok(())
+        let mut d = desc.clone();
+        d.layout.image_size = self.size;
+        Ok(d)
     }
 
     /// The first `h` rows of `row` bytes.
@@ -806,6 +809,8 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut dyn FnMut(
         if let Some((w, h)) = plan.part {
             return no("turn-part", format!("renders {w}x{h} of its target"));
         }
+        let kicker = m.kicker.beside(at.target(&m.kicker.desc)?);
+        let m = &Maker { kicker: &kicker, base: m.base, pipes: m.pipes, reload: m.reload };
         let pics = pictures(rec, plan)?;
         // Before Vulkan waits: the buffer is nobody else's.
         if !at.loaded && !cpu.fill(at.fd, at.size, crate::iosgpu::UNWRITTEN) {
@@ -821,7 +826,9 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut dyn FnMut(
         }
         // The job is the one of a pass by copies: our own target's words, whose memory is the buffer.
         let job = prepare(m, &ui, &Pictures { target: no("shared-none", "it lands"), ..pics }, rec)?;
-        at.fits(&job.desc)?;
+        if job.desc.layout.image_size != at.size {
+            return no("landing-length", format!("the job was laid for a target of {:#x} bytes, the buffer has {:#x}", job.desc.layout.image_size, at.size));
+        }
         let row = (job.desc.target.bytes_per_pixel() * ui.width as u64) as usize;
         let read = || cpu.look(at.fd, at.size).map(|b| at.rows(&b, row, ui.height));
         let before = match at.loaded {
@@ -1581,11 +1588,14 @@ pub(crate) mod tests {
         if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_is_drawn_into_the_buffer_and_nowhere_else") { return }
         const BUFFER_FD: i32 = 70;
         for (format, bpp) in [(BGRA8, 4u64), (uipass::RGBA16F, 8)] {
+            // As long as our target, and as Android's Vulkan makes it: the job is the same word for word, and the kernel is asked for the memory's whole length.
+            let exact = (780 * bpp * 1740).next_multiple_of(0x1000);
+            let mut jobs = Vec::new();
+            for size in [exact, exact.next_multiple_of(0x10000)] {
             let Some(mut c) = case(100, 36, 128) else { return };
             c.rec.textures.get_mut(&1).unwrap().shared = None;
             c.rec.textures.get_mut(&1).unwrap().pixel_format = format;
             c.rec.pipelines.values_mut().for_each(|p| Arc::make_mut(p).colors[0].1 = format);
-            let size = (780 * bpp * 1740).next_multiple_of(0x1000);
             let good = Buffer { fd: BUFFER_FD, offset: 0, size, bytes_per_row: 780 * bpp, rows: 1740, loaded: false };
             let source = c.rec.textures[&3].shared.unwrap();
             for load in [false, true] {
@@ -1597,12 +1607,13 @@ pub(crate) mod tests {
                 let mut m = c.maker(&k);
                 let reload = Reload([((BGRA8, 0), vec![1; 19]), ((uipass::RGBA16F, 0), vec![3; 15])].into());
                 m.reload = Some(&reload);
+                let laid = RefCell::new(Vec::new());
                 let go = |at: Buffer, cpu: Hands, gives: Result<(), String>| {
                     let mut buffer = crate::uisession::LandingBuffer::made(BUFFER_FD, Arc::new(()));
                     let landing = buffer.next().unwrap();
                     seen.lock().unwrap().order.clear();
                     let t = Fake { drew: false, gives, seen: seen.clone(), ends: Default::default() };
-                    let end = land(&m, &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &Hands { seen: Some(seen.clone()), ..cpu }, &mut |_| Ok(()));
+                    let end = land(&m, &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &Hands { seen: Some(seen.clone()), ..cpu }, &mut |p| { laid.borrow_mut().push((load, p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone())); Ok(()) });
                     assert_eq!(t.ends.take(), [TurnEnd::Untouched]);
                     drop(landing);
                     (end, std::mem::take(&mut seen.lock().unwrap().order).join(" "), buffer.next().is_some())
@@ -1619,12 +1630,17 @@ pub(crate) mod tests {
                 assert_eq!(why(go(Buffer { bytes_per_row: at.bytes_per_row + 64, ..at }, Hands::default(), Ok(()))), "landing-row");
                 assert_eq!(why(go(Buffer { offset: 0x1000, ..at }, Hands::default(), Ok(()))), "landing-offset");
                 assert_eq!(why(go(Buffer { rows: 1739, ..at }, Hands::default(), Ok(()))), "landing-length");
-                assert_eq!(why(go(Buffer { size: size + 0x1000, ..at }, Hands::default(), Ok(()))), "landing-length");
+                for wrong in [exact - 0x1000, size + 0x800, uipass::ROOM as u64 + 0x1000] { assert_eq!(why(go(Buffer { size: wrong, ..at }, Hands::default(), Ok(()))), "landing-length", "{wrong:#x}") }
+                assert!(seen.lock().unwrap().imported.contains(&(BUFFER_FD, RELOCATED_TARGET_VA, size)), "mapped whole: {:x?}", seen.lock().unwrap().imported);
+                jobs.extend(laid.take().into_iter().take(1));
                 assert_eq!(why(go(Buffer { loaded: !load, ..at }, Hands::default(), Ok(()))), "landing-load");
                 assert_eq!(why(go(at, Hands::default(), Err("too late".into()))), "shared-fence");
                 if !load { assert_eq!(why(go(at, Hands { no_marks: true, ..Hands::default() }, Ok(()))), "landing-look") }
-                println!("KIND landing format {format} load {load}: {order}");
+                println!("KIND landing format {format} load {load}, {size:#x} bytes: {order}");
             }
+            }
+            let (short, long) = jobs.split_at(2);
+            assert!(long.len() == 2 && short == long, "{format}: a longer buffer makes another job");
         }
     }
 

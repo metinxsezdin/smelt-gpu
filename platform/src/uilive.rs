@@ -3457,7 +3457,8 @@ pub(crate) mod tests {
             found.colour0 = Some(0);
         }
         c.rec.textures.get_mut(&1).unwrap().shared = None;
-        let size = ((row * rows) as u64).next_multiple_of(0x1000);
+        // As the phone's Vulkan makes it.
+        let size = ((row * rows) as u64).next_multiple_of(0x10000);
         let source = c.rec.textures[&3].shared.unwrap();
         let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (LANDING_FD, size)], false);
         let settings = Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: true };
