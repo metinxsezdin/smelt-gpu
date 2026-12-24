@@ -625,6 +625,40 @@ The copies are asked for by the small passes, and those wait as long without any
 
 **Rows are longer than the recording's:** it had 21 passes at most; here 24 passes 982 times, 26 377 times, 31 280 times: both chains, the one of 512x224 and the one of 68x72, in one command buffer (996 times the same order).
 
+
+### 13. The landing's rows: 780 pixels or the pass's own, on paper (2026-12-25)
+**What it costs today.** Our job for a landing is the one of a shadow run: a target of 780x1740 in rows of 780, with the pass in its corner. It clears and stores all 1,375 tiles, whatever the pass's size.
+
+| pass (BGRA8) | tiles: today, own | bytes our end-of-tile program writes: today | own rows (width x 4 up to 128) | own bytes | memory asked in steps of 64 KiB |
+|---|---|---|---|---|---|
+| 512x224 | 1,375, 112 | 5,428,800 | 2,048 | 458,752 | 448 KiB |
+| 178x208 | 1,375, 42 | the same | 768 | 159,744 | 192 |
+| 164x164 | 1,375, 36 | the same | 768 | 125,952 | 128 |
+| 256x112 | 1,375, 32 | the same | 1,024 | 114,688 | 128 |
+| 126x126 | 1,375, 16 | the same | 512 | 64,512 | 64 |
+| 68x72 | 1,375, 9 | the same | 384 | 27,648 | 64 |
+| 104x32 | 1,375, 4 | the same | 512 | 16,384 | 64 |
+| 8x9 | 1,375, 1 | the same | 128 | 1,152 | 64 |
+
+**A picture of Settings** (step3k's rates, section 8: 14.5 such landings): 78.7 MB written today, 0.89 MB with own rows; 19,900 tiles against 235. RGBA16F is twice the bytes.
+**The GPU's time** [phone, `sizes`, 396 MHz]: 8x9 into the full target 395 us, into its own 185. So 210 us a landing are the size alone: 3.0 ms a picture of Settings at 396 MHz, 1.1 at 1,094 if it scales with the clock (not measured). What is left, 185 for 8x9
+and 324 for 224x112, is still more than the vendor's 60 to 80: own rows take the waste away, not the floor.
+**Vulkan's copy:** the same 0.86 MB of texels either way, for it copies the pass's pixels alone. With rows of 3,120 bytes they lie spread: 126x126 over 96 pages of 4 KiB, with its own over 16. What that is in time no run says (land1: 107 us for 126x126, 42 of them the measuring).
+**The CPU, in dry runs only:** each landing is filled before the job and read after it, whole: 5.4 MB twice, against 64 KB twice.
+
+**What my half needs** (behind the feature, `uishared.rs`):
+1. `Buffer::target` takes two kinds of rows and tells them apart by `bytes_per_row`: the full target's, as now, or the pass's own, width times bytes a pixel rounded up to 128. The target is then as large as the pass (`Desc::with_rows`). These are the jobs `into` makes for iOS's own images, and
+   `sizes` drew two of them (8x9, 224x112) right on the phone. Any other length stays refused by name.
+2. The list of captured sizes does not hold for landings: a landing is dry until it was equal, so a new size is asked of the phone and not claimed. In iOS's own images the list stays.
+3. **A session's slot belongs to a target's length, and a new slot costs 12.5 ms of the CPU at the median** (191 slots of land3, land4 and kinds1). So lengths must be few. The other thing that moves with the size is one buffer the vendor allocates for sides over 128 and no command names
+   (`size::extra_size`): for sides up to 128 there is none.
+**What iDroid's half needs:** `bytes_per_row` by the rule above for the size of the pass's level, `rows` its height, and **lengths of few classes**: 64 KiB holds 12 of the 16 sizes of Settings, 512 KiB the other four, and today's two for anything larger. `memory.size` may be longer than the rows need; my half takes
+the memory's own length. Its copy into the texture goes by `bytes_per_row` already. `LANDINGS_MOST` (3) would have to hold for each class.
+**What the reading side needs: nothing** (a7648c1598bf253e4): `Picture::row` and `Span::row` bear any row, so a later pass of a row can sample such a buffer.
+
+**Expected, before any run:** a landing of 126x126 with its own rows is equal in every pixel, and its 3D ends some 200 us earlier at 396 MHz than with full rows. **It is not worth it if** the difference is under 60 us in a row of landings, for the slots then cost more care than they save.
+**Order:** first land5 (full rows) must be right. Then the same 126x126 with own rows, dry, as a run of its own. Then the sizes of the chains.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
