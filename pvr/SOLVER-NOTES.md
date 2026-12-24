@@ -715,6 +715,7 @@ A shader that rounds a value to half and goes on in f32 (`OpFConvert` to half an
 |---|---|---|
 | Our shaders | cappath: 15 of 15 are, word for word, their twins without the roundings (inputs, sums, products, clamps, a tile read, a constant; **no texture in any of them**). twins1 and twins2: colour x texel with only the live program's roundings written down | twins3: colour x texel with every step rounded, the texel too: 8 of 8 pictures show them, one too many for the live program. twins4: the same with the decoding of the XR formats in it, `xr` 8 of 8 as the live program; its `one` and `zero` steps not |
 | iOS's live programs | `path_rect`, `path_blit` (VERTEX-NOTES); 0148e7 | 8ff2dc (colour x texel), the dithers (noise - 0.5): live1's pictures |
+| **both in one program** | the colour matrix 89802d: tile colour x scale, over alpha, times alpha and texel, the limit, over the target | the same program: the matrix's products, and their sums, are halves |
 
 - **It is not "dropped except with the XR step":** twins3 has no such step and keeps them. 8ff2dc and 0148e7 differ in one shuffle, and one keeps what the other drops: it is the compiler's own rewriting.
   Both texels go through the XR decoding, so that alone does not keep it either (8ff2dc: colour x texel; 0148e7: colour x the texel's alpha x a factor).
@@ -722,3 +723,12 @@ A shader that rounds a value to half and goes on in f32 (`OpFConvert` to half an
 - What the two columns have in common is not known. That every kept one has a texel or a noise in it, and no dropped one of cappath has, is an observation on few shapes, not a rule.
 - **So:** a program of ours follows the live program of that very pipeline, read or run on numbers; neither column may be carried over to another function. Where only our own shader was captured, whether
   iOS's rounds there is open.
+
+### The colour matrix 89802d (9.11 % of run1's binds), read whole (`pvr/tools/learn/matrun.py`)
+Its 282 live words run on numbers stay within one rounding of iOS's function on all three paths of the limit (none, scaled, cut), and so do those of 2a7a41 and ab60de. Rounded strictly as iOS's module
+says, 8 % of the pixels would be one step off the live program; without any half (as `e9_matrix`) it is off as well. Fields it needed beyond `fdec.py`:
+- **bit 42: the 16 of the result register's number.** Ours: every register from 16 to 31, 103 such values, 99 of them read later.
+- **Reciprocal** (low byte `1a`/`9a`): result register in bits 7, 8, 16, 20, source in 9, 13, 19, 22; captures of ours have both the same and two different ones. A second word `80000220`: only if the
+  last compare held [reading: live programs, and `e9_matrix`].
+- **A register pair in A and a half in C, result one half:** adds all three. Whether it rounds in between is not known: 2 to 6 % of the pixels depend on it, so only a program with the same groups is safe.
+- Two more, in live programs alone so far [readings]: bank bits 1 0 with the third set (A 30, B 34, C 36) is the value a testing move hands on; operation bits 17 and 49 is that move, asking > 0.
