@@ -164,7 +164,7 @@ pub fn needed_ops(f: &Func) -> Vec<GpuOp> {
             Op::Select(..) => add(Select),
             Op::Cast(..) => add(Convert),
             Op::Output {
-                output: Output::Position,
+                output: Output::Position | Output::PointSize,
                 ..
             } => add(PositionWrite),
             Op::Output {
