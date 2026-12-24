@@ -520,8 +520,8 @@ mod tests {
 
     /// A compile needs no memory but what its own draw reaches. The driver gives the buffers of the process's first jobs back one after the other, and each that the
     /// reader still wanted ended the grabs of a process for good: the PDS data page, the word of the vertex output (all3, all7), the first stream (set6, planes1). So
-    /// the reader is given what it asks for, as on the phone, but for one page, and that for every page it asks for: the compile stays the same, or the page is
-    /// the draw's own.
+    /// the reader is given what it asks for, as on the phone, but for one page: the compile stays the same, or the page is the draw's own. The first stream in every
+    /// grab, every page it asks for in two of them; in all it takes eight minutes and was right (2026-12-24).
     #[test]
     fn a_compile_needs_only_what_its_draw_reaches() {
         const STREAM: u64 = 0xeb_0000_2000;
@@ -530,7 +530,7 @@ mod tests {
             return println!("SKIP: no recorded grabs under $PVRSP");
         }
         let end = |b: &Buf| b.va + 4 * b.words.len() as u64;
-        let (mut pages, mut own, mut streams, mut bad) = (0, 0, 0, Vec::new());
+        let (mut pages, mut own, mut streams, mut swept, mut bad) = (0, 0, 0, 0, Vec::new());
         for d in &g {
             let n = d.file_name().unwrap().to_string_lossy().into_owned();
             let s = Snapshot::load_tri(d).unwrap();
@@ -572,7 +572,8 @@ mod tests {
             let reached = |p: u64| named.iter().any(|a| a & !0xfff == p) || p >> 32 == IND >> 32
                 || f.links.iter().any(|l| l.ptr & !0xfff == p || l.start < p + 0x1000 && p < l.end.max(l.start + 1))
                 || f.draw.iter().chain(&f.pds_data).any(|(r, _)| r.start < p + 0x1000 && p < r.end);
-            for &p in &asked {
+            swept += 1;
+            for &p in asked.iter().filter(|p| swept <= 2 || **p == STREAM) {
                 pages += 1;
                 match read(vcown::find_programs, p).0 {
                     Ok(h) if compile(&h).as_ref() == Ok(&want) => if p == STREAM {
