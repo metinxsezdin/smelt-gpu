@@ -561,3 +561,18 @@ Read off step4d (100 real turns) and step4e (39), `hybrid/sources/cpusplit.py`. 
 **For the phone, not measured there:** 40 % of making and checking would be 0.7 ms of a cold turn (1,769 us) and 0.35 of a warm one. The Mac's memory and caches are another's, so the share may be another too.
 
 **Seen on the way, not begun:** iOS binds rings of 128 and 256 KB, and a job brings them whole, 260 to 650 KB in the recorded jobs of these runs, of which some 65 KB are new to the slot. They are gone through three times: out of iOS's pages (`copies`, 687 us cold), into the job (part of `build`), against the slot's copy (`write`, 275). Going through them once would touch all three laps, some 1 ms cold at most. It changes what the check looks at, so it needs a design of its own first.
+
+### 10. The row on paper, by the recording: expected before it was counted (2026-12-24)
+**What is counted.** In run1, the command buffers with the chain of 512x224 from frame 1245 on (Settings, 541). A row: the render passes between two events, encoders of another kind, or a command buffer's ends. *Taken whole:* the planner a run uses (`ui_census`, `uilive::plan`)
+says yes to every pass of the row, wherever it lands. *Not seen here:* what only the phone's compile tells, the changed sources, and Vulkan's own time.
+
+**What a row costs our CPU** is a sum over its passes, by their number of draws, of times measured on the phone in turns and jobs by copies (steps `copies` to `kick`, without looks and compares, which are the test's). *Today:* every pass made anew. *Kept:* a pass that one of the last 32 shapes
+has is patched (Mac: 1/10 of making and checking), its buffers lie in place and are cleaned; every other pass is made as today. What a turn costs once (the ask, the wait, the first kick) is counted once a row.
+
+**Expected:**
+1. A row has 12 to 16 passes; a command buffer has 1.1 to 1.5 rows.
+2. Whole with today's limit of 1,000 triangles: **10 to 25 %** of the rows. The one large pass of the screen breaks most of them (step3k: 13,674 passes refused for it in 13,468 frames). With 4,000 triangles: 75 to 90 %.
+3. After the triangles the passes break rows that have no push block of the known kind, then format 542.
+4. CPU a row today: 20 to 40 ms on a warm thread. Kept: 3 to 7 ms.
+5. So today's making is out for 120 pictures by a factor of about 4. Kept jobs come near 8.3 ms and leave little beside them; whether they fit depends on the large passes, which are the ones that are not kept (63 % of the draws are).
+**What would change the plan:** under 60 % whole with 4,000 triangles: then rows with a hole in them (a pass of Vulkan's between two turns) are needed first. Kept above 8.3 ms a row: then Settings at 120 is out with one thread, and the making has to begin ahead of the turn or on a second thread.
