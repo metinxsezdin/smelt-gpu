@@ -1,6 +1,6 @@
 // ui_sizes: what does a job of ours cost the GPU by the size of its target? In a shadow run every pass goes into the corner of 780x1740, an 8x9 one too; into iOS's own image it has a target of its size.
 //
-//   ui_sizes [--dry] [--cut=JOBDIR | --spill | --plug=JOBDIR] PM4DIR JOBDIR...
+//   ui_sizes [--dry] [--cut=JOBDIR | --spill | --plug=JOBDIR | --row=WAITS] PM4DIR JOBDIR...
 //
 // JOBDIR: recorded passes of iOS's that came out equal (`SMELT_UI_DUMP`), into BGRA8, with vulkan.bgra (the pass's own size) and, if it loads its target, before.bgra. Each is sent as recorded (FULL) and, if it
 // is smaller than 780x1740, with the target cut to the pass (CUT, `uireplay::cut`): the same draws, the same programs, the same data.
@@ -17,6 +17,10 @@
 // arms once more in the other order. Every picture is compared with Vulkan's; the first that is not equal ends the program.
 //
 // Submits: 36 for each arm, no retry; the limits of 5 and 20 ms are the executor's, each job's time counts from the end of the one before. A hang: nothing is freed, exit 4.
+// `--row=`: a fourth: what does a row of passes save if it is given to the kernel at once? The JOBDIRs in order, each cut to its size, a slot for each; WAITS says for each which one it waits for (`-,1,2,-`: by
+// its place in the row, from 1). EACH: a job is given when the CPU has seen the end of the one before, and nothing else is done between them. TOGETHER: all one behind the other, and the GPU waits for the 3D
+// of the one named. Nine rounds of both, EACH first in the odd ones, the first not counted. The figure: from the return of the first call to the latest end of a 3D, over the number of jobs.
+//
 // Exit: 0 measured (the bars are in the package's README.txt), 2 refused, nothing sent, 3 refused or kernel error, 4 hang, 5 a picture is wrong.
 
 use smelt_cmd::desc::Desc;
@@ -36,7 +40,8 @@ const ROW: usize = 6;
 type End<T> = Result<T, (i32, String)>;
 
 /// One way to draw one pass, and what its counted rows gave: (block, distances in ns, the clock before and after).
-struct Arm { name: String, size: (u32, u32), desc: Desc, snap: Snapshot, ta: Vec<u32>, theirs: Arc<Vec<u8>>, before: Option<Arc<Vec<u8>>>, rows: Vec<(usize, Vec<u64>, [Option<u32>; 2])> }
+/// `undrawn`: nobody clears or loads its target, so what no draw touched holds our mark where Vulkan has zeros.
+struct Arm { name: String, undrawn: bool, size: (u32, u32), desc: Desc, snap: Snapshot, ta: Vec<u32>, theirs: Arc<Vec<u8>>, before: Option<Arc<Vec<u8>>>, rows: Vec<(usize, Vec<u64>, [Option<u32>; 2])> }
 
 fn mid(v: &[u64]) -> (u64, u64, u64) {
     let mut v = v.to_vec();
@@ -105,16 +110,90 @@ fn plugged(exec: &PvrExecutor, long: &Arm, a: &Arm, is_dry: bool) -> End<i32> {
     Ok(0)
 }
 
+/// Waits for the end of a job's 3D by its fence alone: the session is told later, and looks at nothing before.
+fn ended(exec: &PvrExecutor, t: u64) -> Result<(), String> {
+    #[repr(C)]
+    struct PollFd { fd: i32, events: i16, revents: i16 }
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, n: std::ffi::c_ulong, timeout: i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    let mut p = PollFd { fd: exec.ui_fence(t).map_err(|e| format!("{e:?}"))?, events: 1, revents: 0 };
+    // SAFETY: one descriptor of ours, closed here and nowhere else. Longer than the executor's own limits: whether they were kept is for it to say.
+    let r = unsafe { let r = poll(&mut p, 1, 100); close(p.fd); r };
+    if r == 1 { Ok(()) } else { Err(format!("job {t} did not end in 100 ms")) }
+}
+
+/// `--row`.
+fn in_a_row(exec: &PvrExecutor, arms: &[Arm], waits: &[Option<usize>], is_dry: bool) -> End<i32> {
+    // The GPU waits where a job names another (`fences`).
+    exec.ui_with(Settings { slots: arms.len(), tails: true, look: false, append: false, timelines: false, fences: true });
+    let n = arms.len();
+    let ours = |i: usize, e: ExecError| (if matches!(e, ExecError::Hang { .. }) { 4 } else { 3 }, format!("job {}, {}: {e:?}", i + 1, arms[i].name));
+    let (mut each, mut all, mut sent) = (vec![], vec![], 0);
+    for round in 1..=9 {
+        for together in if round % 2 == 1 { [false, true] } else { [true, false] } {
+            let mut t: Vec<u64> = Vec::new();
+            for (i, a) in arms.iter().enumerate() {
+                let after: Vec<u64> = waits[i].filter(|_| together).map(|w| t[w]).into_iter().collect();
+                let row = 4 * a.size.0 as usize;
+                let job = Job { desc: &a.desc, snap: &a.snap, fill: Some(0x5a), before: a.before.as_deref().map(|b| (&b[..], row, a.desc.target.row_pitch() as usize)), after: &after, anew: false, changes: None, source: None,
+                    onto: None, unordered: false, beside: Beside { ta: &a.ta, ..Default::default() } };
+                t.push(exec.ui_lay(&job).map_err(|e| ours(i, e))?);
+            }
+            let clock = uiclock::now();
+            for (i, &x) in t.iter().enumerate() {
+                exec.ui_kick(x, None).map_err(|e| ours(i, e))?;
+                // A job that does not end is the executor's to judge, below.
+                if !together && !is_dry && let Err(why) = ended(exec, x) { println!("{why}"); break }
+            }
+            let mut ends = Vec::new();
+            for (i, &x) in t.iter().enumerate() {
+                exec.ui_wait(x).map_err(|e| ours(i, e))?;
+                ends.push(match exec.ui_ends(x) { Some(e) => e, None if is_dry => Ends::default(), None => return Err((3, "the kernel gave no times of our job".into())) });
+            }
+            let clock = [clock, uiclock::now()];
+            sent += n;
+            let from = ends[0].kicked;
+            let us = |f: fn(&Ends) -> u64| ends.iter().map(|e| f(e).saturating_sub(from) / 1000).collect::<Vec<_>>();
+            let arm = if together { "TOGETHER" } else { "EACH" };
+            println!("times: {arm}: called {:?}, returned {:?}, TA {:?}, 3D {:?} us, waits {:?}", us(|e| e.kicked), us(|e| e.returned), us(|e| e.ta), us(|e| e.d3), ends.iter().map(|e| e.waits).collect::<Vec<_>>());
+            for (i, (&x, a)) in t.iter().zip(arms).enumerate() {
+                let (pitch, w, h) = (a.desc.target.row_pitch() as usize, 4 * a.size.0 as usize, a.size.1 as usize);
+                let p = exec.ui_picture(x, pitch * h).map_err(|e| ours(i, e))?;
+                let mut p: Vec<u8> = p.chunks(pitch).take(h).flat_map(|r| &r[..w]).copied().collect();
+                if a.undrawn { smelt_platform::uipass::unmark(&a.theirs, &mut p, 4); }
+                let bad = uireplay::apart(&p, &a.theirs);
+                if bad > 0 && !is_dry { return Err((5, format!("RESULT: {arm} round {round}: job {}, {}: {bad} of {} pixels are not Vulkan's", i + 1, a.name, w * h / 4))) }
+                exec.ui_release(x);
+            }
+            let last = ends.iter().map(|e| e.d3).max().unwrap_or(0);
+            let figure = last.saturating_sub(ends[0].returned) / 1000 / n as u64;
+            let not = if round == 1 { Some("the first round") } else if clock != [Some(396); 2] { Some("another clock") }
+                else if together && (2..n).any(|i| ends[i].returned > ends[i - 2].d3) { Some("the queue ran dry: a call returned after the job two places ahead had ended") } else { None };
+            println!("row: {arm} round {round}{}: {figure} us a job, clock {clock:?} MHz", not.map(|n| format!(", NOT COUNTED ({n})")).unwrap_or_default());
+            if not.is_none() { if together { &mut all } else { &mut each }.push(figure) }
+        }
+    }
+    for (arm, v) in [("EACH", &each), ("TOGETHER", &all)] {
+        let m = mid(v);
+        println!("ARM {arm} {} us a job at the median ({} to {}; {} rows)", m.1, m.0, m.2, v.len());
+    }
+    println!("RESULT: {sent} submits, every picture as Vulkan's");
+    Ok(0)
+}
+
 fn run() -> End<i32> {
     let u = |e: String| (2, e);
     let args: Vec<String> = std::env::args().skip(1).collect();
     let is_dry = args.first().is_some_and(|a| a == "--dry");
-    let usage = || u("ui_sizes [--dry] [--cut=JOBDIR | --spill | --plug=JOBDIR] PM4DIR JOBDIR...".into());
+    let usage = || u("ui_sizes [--dry] [--cut=JOBDIR | --spill | --plug=JOBDIR | --row=WAITS] PM4DIR JOBDIR...".into());
     let rest = &args[is_dry as usize..];
     let alone = rest.first().and_then(|a| a.strip_prefix("--cut="));
     let spill = rest.first().is_some_and(|a| a == "--spill");
     let plug = rest.first().and_then(|a| a.strip_prefix("--plug="));
-    let [pm4, jobs @ ..] = &rest[(alone.is_some() || spill || plug.is_some()) as usize..] else { return Err(usage()) };
+    let waits = rest.first().and_then(|a| a.strip_prefix("--row="));
+    let [pm4, jobs @ ..] = &rest[(alone.is_some() || spill || plug.is_some() || waits.is_some()) as usize..] else { return Err(usage()) };
     if jobs.is_empty() || alone.is_some_and(|a| jobs.iter().all(|j| j != a)) || plug.is_some() && jobs.len() != 1 { return Err(usage()) }
     let mut base = IosBase::load_pm4(Path::new(pm4)).map_err(u)?;
     base.size = TARGET;
@@ -129,6 +208,7 @@ fn run() -> End<i32> {
         // pass.txt: `pass N WxH functions ...`.
         let told = std::fs::read_to_string(dir.join("pass.txt")).map_err(|e| no(e.to_string()))?;
         let size = told.split(' ').nth(2).and_then(|s| { let (w, h) = s.split_once('x')?; Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)) }).ok_or_else(|| no("pass.txt says no size".into()))?;
+        let undrawn = told.lines().next().is_some_and(|l| l.split(' ').any(|w| w == "dontcare"));
         let bytes = 4 * size.0 as usize * size.1 as usize;
         let read = |n: &str| std::fs::read(dir.join(n)).map_err(|e| no(format!("{n}: {e}"))).and_then(|b| if b.len() == bytes { Ok(Arc::new(b)) } else { Err(no(format!("{n}: {} bytes, not {bytes}", b.len()))) });
         let theirs = read("vulkan.bgra")?;
@@ -141,18 +221,18 @@ fn run() -> End<i32> {
             let to = (k.desc.target.width, k.desc.target.height);
             let mut with = s.clone();
             smelt_platform::kickopts::spill(to.0, to.1).and_then(|m| m.lay(&mut with)).map_err(no)?;
-            arms.push(Arm { name: name(&format!("SPILL {}", arms.len() / 2 + 1)), size, desc: k.desc.clone(), snap: with, ta: vec![], theirs: theirs.clone(), before: before.clone(), rows: vec![] });
-            arms.push(Arm { name: name(&format!("FULL {}", arms.len() / 2 + 1)), size, desc: k.desc, snap: s, ta: vec![], theirs, before, rows: vec![] });
+            arms.push(Arm { undrawn, name: name(&format!("SPILL {}", arms.len() / 2 + 1)), size, desc: k.desc.clone(), snap: with, ta: vec![], theirs: theirs.clone(), before: before.clone(), rows: vec![] });
+            arms.push(Arm { undrawn, name: name(&format!("FULL {}", arms.len() / 2 + 1)), size, desc: k.desc, snap: s, ta: vec![], theirs, before, rows: vec![] });
             println!("job {job}: {}x{}, load {}", size.0, size.1, k.load);
             continue;
         }
         if size != TARGET {
             let (desc, snap, ta) = uireplay::cut(&base, &kicker, &s, &k, size).map_err(no)?;
-            arms.push(Arm { name: name("CUT"), size, desc, snap, ta, theirs: theirs.clone(), before: before.clone(), rows: vec![] });
+            arms.push(Arm { undrawn, name: name("CUT"), size, desc, snap, ta, theirs: theirs.clone(), before: before.clone(), rows: vec![] });
         }
         println!("job {job}: {}x{}, load {}, target {} bytes{}", size.0, size.1, k.load, k.desc.layout.image_size, arms.last().filter(|_| size != TARGET).map(|a| format!(", cut {}", a.desc.layout.image_size)).unwrap_or_default());
-        if (alone == Some(job.as_str()) || plug.is_some()) && size != TARGET { continue }
-        arms.push(Arm { name: name("FULL"), size, desc: k.desc, snap: s, ta: vec![], theirs, before, rows: vec![] });
+        if (alone == Some(job.as_str()) || plug.is_some() || waits.is_some()) && size != TARGET { continue }
+        arms.push(Arm { undrawn, name: name("FULL"), size, desc: k.desc, snap: s, ta: vec![], theirs, before, rows: vec![] });
     }
     if let Some(dir) = plug {
         let no = |e: String| u(format!("{dir}: {e}"));
@@ -163,8 +243,13 @@ fn run() -> End<i32> {
         if !k.load || arms.len() != 1 || arms[0].size == TARGET { return Err(no("refused: the plug is a pass that loads the full size, and the other job a smaller one".into())) }
         let (theirs, before) = (read("vulkan.bgra")?, read("before.bgra")?);
         if uireplay::apart(&theirs, &before) == 0 { return Err(no("refused: a job that draws nothing would look the same".into())) }
-        let long = Arm { name: "PLUG".into(), size: TARGET, desc: k.desc, snap: s, ta: vec![], theirs, before: Some(before), rows: vec![] };
+        let long = Arm { undrawn: false, name: "PLUG".into(), size: TARGET, desc: k.desc, snap: s, ta: vec![], theirs, before: Some(before), rows: vec![] };
         return plugged(&kicker.exec, &long, &arms[0], is_dry);
+    }
+    if let Some(waits) = waits {
+        let waits = waits.split(',').enumerate().map(|(i, w)| match w { "-" => Some(None), w => w.parse::<usize>().ok().filter(|w| (1..=i).contains(w)).map(|w| Some(w - 1)) }).collect::<Option<Vec<_>>>().ok_or_else(usage)?;
+        if waits.len() != arms.len() || arms.len() < 3 { return Err(u(format!("{} jobs and {} waits", arms.len(), waits.len()))) }
+        return in_a_row(&kicker.exec, &arms, &waits, is_dry);
     }
     let exec = &kicker.exec;
     exec.ui_with(Settings { slots: ROW, tails: true, look: false, append: false, timelines: false, fences: false });
