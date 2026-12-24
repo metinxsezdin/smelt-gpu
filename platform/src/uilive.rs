@@ -19,6 +19,7 @@
 //! - `SMELT_UI_CHAIN=1`: a pass into a level that reads the level before of the same texture gets that level alone, as a plain picture (`uichain`). With `SMELT_UI_MIPS=1` these count as
 //!   passes that read levels.
 //! - `SMELT_UI_ASTC=1` (feature `astc`): also passes that sample an ASTC 4x4 texture (204), compared by copies only.
+//! - `SMELT_UI_FIRST=1`: passes with depth, ASTC, 554, a part or nothing drawn go before all others until each kind had its first submits (kinds1: none of them had one).
 //! - `SMELT_UI_EMPTY=1`: also passes that clear and draw nothing, compared by copies only (capempty). One that loads needs nothing (`ui-nothing`).
 //! - `SMELT_UI_XR=1`: also passes that sample a texture of ten bits a channel (`MTLPixelFormatBGR10_XR`, 554), compared by copies only. Needs iDroid's hook to copy it
 //!   (`$PVRSP/hybrid/xr`).
@@ -609,6 +610,27 @@ fn proves(barred: bool, changed: Option<u64>, vert: bool) -> bool {
 static ASTC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `SMELT_UI_EMPTY=1`.
 static EMPTY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// So many submits show such a kind, and for so many passes after its first the others make way at most. (Runs joint1, joint3c, home then Settings: all 236 and 587 passes with depth and all
+/// 104 and 134 with an ASTC texture came among the first 20,000 of 290,000.)
+const FIRST: (u32, u64) = (5, 20_000);
+/// A picture of at most so many pixels is copied before a pass that loads it, without being asked for, while such a kind is to be shown: passes with depth come in bursts (iOS's recording:
+/// 416 in 26 of 3,000 frames, none larger than this), and the first of a burst would only ask.
+const FIRST_COPY: u64 = 512 * 512;
+
+/// The kind of which a run sees few that a pass is of, by the name in its shape.
+fn rare(p: &Plan) -> Option<&'static str> {
+    if p.depth.is_some() { Some("depth") } else if p.astc { Some("astc") } else if p.ten { Some("xr") } else if p.draws.is_empty() { Some("empty") } else if p.part.is_some() { Some("part") } else { None }
+}
+
+/// What became of the passes of one kind that came as far as asking for a turn.
+#[derive(Debug, Default)]
+struct OfKind {
+    /// The number of the first.
+    met: u64,
+    sent: u32,
+    /// Those that waited: for a compile, behind another pass, for a copy of what they load.
+    waited: [u64; 3],
+}
 /// `SMELT_UI_XR=1`.
 static TEN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `SMELT_UI_PART=1`.
@@ -769,6 +791,12 @@ impl TurnSums {
 
 struct State {
     turn: Turn,
+    /// `SMELT_UI_FIRST=1`: while a kind of which a run sees few is still to be shown ([`State::due`]), other passes make way for it.
+    first: bool,
+    /// By [`rare`]; "other": the rest.
+    kinds: BTreeMap<&'static str, OfKind>,
+    /// Passes that made way for a rare kind.
+    made_way: u64,
     compiles: Vec<(Arc<RecPipeline>, Compile)>,
     /// Those asked for, and what waits for them. A [`Message::Compile`] is a turn of whichever is next.
     queue: uiqueue::Queue,
@@ -847,7 +875,7 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
         let counts = Counts { seen: 0, submitted: 0, equal: 0, different: 0, worst: (0, 0), waiting: 0, enough: 0, refused: BTreeMap::new() };
-        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: BTreeMap::new(), since: (0, 0, 0, STANDS), taken_back: 0, ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), prints: vec![], equal_prints: Default::default(), extra: Default::default(), own_pixels: Default::default(), vain: Default::default(), barred_prints: Default::default(), turns: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
+        let state = State { turn: Turn::Idle, first: std::env::var("SMELT_UI_FIRST").is_ok_and(|v| v == "1"), kinds: Default::default(), made_way: 0, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: BTreeMap::new(), since: (0, 0, 0, STANDS), taken_back: 0, ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), prints: vec![], equal_prints: Default::default(), extra: Default::default(), own_pixels: Default::default(), vain: Default::default(), barred_prints: Default::default(), turns: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
         Ui { settings, sampled, state: Mutex::new(state), worker: Mutex::new(worker) }
     }
 
@@ -953,6 +981,14 @@ impl Ui {
             s.counts.enough += 1;
             return false;
         }
+        let kind = rare(p);
+        let seen = s.counts.seen;
+        s.kinds.entry(kind.unwrap_or("other")).or_insert_with(|| OfKind { met: seen, ..OfKind::default() });
+        // The first equal picture is anybody's: without one nothing that loads is drawn.
+        if kind.is_none() && s.equal_clears[0] > 0 && s.due() {
+            s.made_way += 1;
+            return false;
+        }
         // Of what came out different a few more pictures, to see how: nothing proves it any more, and it would use up the run.
         let each = if self.settings.turn.is_some() && s.barred(p) { self.settings.each.min(BARRED_EACH) } else { self.settings.each };
         if s.shapes.get(&p.shape).is_some_and(|&n| n >= each) && !s.wanted_beyond(p) {
@@ -1005,6 +1041,7 @@ impl Ui {
         // Without the earlier contents: no equal clearing pass yet, or it was not our turn as the pass began.
         if !ready || !free || (p.load && !before) {
             s.counts.waiting += 1;
+            s.kinds.entry(kind.unwrap_or("other")).or_default().waited[if !ready { 0 } else if !free { 1 } else { 2 }] += 1;
             // The runtime copies level 0 alone.
             if ready && free && p.level == 0 {
                 s.before.retain(|_, (_, last)| last.elapsed() < ASKED_FOR);
@@ -1076,7 +1113,7 @@ impl Ui {
     pub fn before(&self, width: u64, height: u64, format: u64) -> bool {
         let s = self.state();
         self.settings.load && s.over.is_none() && s.equal_clears[(format == RGBA16F) as usize] > 0 && s.turn == Turn::Idle
-            && s.before.get(&(width, height, format)).is_some_and(|(_, last)| last.elapsed() < ASKED_FOR)
+            && (s.before.get(&(width, height, format)).is_some_and(|(_, last)| last.elapsed() < ASKED_FOR) || width * height <= FIRST_COPY && s.due())
     }
 
     fn take(&self, pass: &PassView) -> Result<(), No> {
@@ -1165,6 +1202,17 @@ impl State {
             Some((_, Compile::Done(i))) => self.ours.as_ref().is_none_or(|o| o.contains(i))
                 && self.prints.get(*i).copied().flatten().is_some_and(|x| !self.equal_prints.contains(&x) && self.extra.get(&x).is_none_or(|&n| n < UNPROVED_EXTRA)),
         })
+    }
+
+    /// Whether a kind of which a run sees few was met and is not shown yet.
+    fn due(&self) -> bool {
+        self.first && self.kinds.iter().any(|(k, x)| *k != "other" && x.sent < FIRST.0 && self.counts.seen < x.met + FIRST.1)
+    }
+
+    /// The passes by kind, for the summary: what did not become of a pass without a refusal, a summary's sums do not say.
+    fn by_kind(&self) -> String {
+        let one = |(k, x): (&&str, &OfKind)| format!("{k} {} sent, {} waited for a compile, {} behind another pass, {} for a copy of what they load (first: pass {})", x.sent, x.waited[0], x.waited[1], x.waited[2], x.met);
+        format!("by kind: {}; {} others made way", self.kinds.iter().map(one).collect::<Vec<_>>().join("; "), self.made_way)
     }
 
     /// Counts a submit by copies: its number, and whether it is one beyond `each`.
@@ -1298,6 +1346,7 @@ impl State {
             c.seen, c.submitted, c.equal, c.different, c.worst.0, c.worst.1, c.waiting, c.enough, compiled.0, compiled.1, compiled.2,
             refused.iter().map(|(k, (n, d))| format!("{k} {n} [{}]", d.chars().take(100).collect::<String>())).collect::<Vec<_>>().join(", "));
         say!("{}; {} passes waited since the last submit, {} passes ago; turns taken back {}", self.requests(), c.waiting - self.since.2.min(c.waiting), c.seen - self.since.1.min(c.seen), self.taken_back);
+        if !self.kinds.is_empty() { say!("{}", self.by_kind()) }
         if let Some(l) = self.turns.line() { say!("{l}") }
         if !self.equal_prints.is_empty() { say!("{}", self.proofs()) }
         self.said = Some((Instant::now(), key));
@@ -1829,6 +1878,7 @@ impl Worker {
                     return no("ui-over", why);
                 }
                 // The shape's count is of passes, the run's of submits.
+                if k == 0 { s.kinds.entry(rare(p).unwrap_or("other")).or_default().sent += 1 }
                 if k == 0 { s.submitted(&p.shape, &t.pipes, ui.settings.each) } else {
                     s.counts.submitted += 1;
                     (s.counts.submitted, false)
@@ -2708,6 +2758,88 @@ pub(crate) mod tests {
             assert_eq!((s.counts.submitted, s.counts.equal, s.counts.different, s.counts.refused.len(), &s.over), (1, 1, 0, 0, &None), "{k}{name}: {:?}", s.counts);
             assert_eq!(kicks.lock().unwrap().len(), 1, "{k}{name}");
             println!("KIND {k} {shape}");
+        }
+    }
+
+    /// Few passes of a kind between many others, offered as the hook does: what a pass loads is there only if [`Ui::before`] said so as it began. In kinds1 no pass with depth or ASTC was
+    /// sent, and nothing said why: `every_kind_goes_the_whole_way` hands every pass its copy and offers it until it is taken. Here each has a size of its own, which is harder than iOS's
+    /// bursts of a few sizes. Without `SMELT_UI_FIRST` none is drawn, and the count by kind names the reason; with it they are, and then the others again.
+    #[cfg(all(feature = "astc", feature = "depth"))]
+    #[test]
+    fn a_kind_that_comes_rarely_is_drawn() {
+        const NAME: &str = "uilive::tests::a_kind_that_comes_rarely_is_drawn";
+        if std::env::var("SMELT_TEST_ALONE").is_err() { // the switches and the depth buffer are the process's
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME, "--nocapture"]).env("SMELT_TEST_ALONE", "1").output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            print!("{}", said.lines().filter(|l| l.starts_with("RARE") || l.starts_with("SKIP")).map(|l| format!("{l}\n")).collect::<String>());
+            return assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+        }
+        crate::pvrexec::map_depth();
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        for x in [&ASTC_ON, &PART_ON] { x.store(true, std::sync::atomic::Ordering::Relaxed) }
+        let deep = Arc::new(RecPipeline { colors: vec![(0, 80), (1, 105), (2, 80)], depth_pixel_format: 260, stencil_pixel_format: 260, ..(*p).clone() });
+        let of = |kind: &str, w: u64, h: u64| {
+            let mut r = record(if kind == "depth" { &deep } else { &p }, w, h, vec![0x5a; (w * h * 4) as usize]);
+            r.colors[0].load = LOAD;
+            match kind {
+                "depth" => {
+                    use reims_vgpu_vulkan::offload::RecDepth;
+                    r.textures.get_mut(&2).unwrap().pixel_format = 105;
+                    r.textures.insert(4, texture(80, w, h));
+                    r.textures.insert(5, texture(260, w, h));
+                    r.colors.push(RecAttachment { index: 2, texture: 4, load: 0, store: 0, clear: [0; 4] });
+                    let of = |load| Some(RecDepth { texture: 5, level: 0, slice: 0, load, store: 0, clear: 0 });
+                    (r.depth, r.stencil) = (of(CLEAR), of(DONTCARE));
+                }
+                "astc" => {
+                    let t = r.textures.get_mut(&3).unwrap();
+                    *t = texture(204, 40, 20);
+                    t.late = Some(late((0..40 * 20 * bytes_of(204)).map(|i| i as u8).collect(), 160));
+                }
+                "part" => r.part = Some((w - 4, h - 4)),
+                _ => {}
+            }
+            r
+        };
+        const RARE: u64 = 8;
+        for (kind, first) in ["depth", "astc", "part"].into_iter().flat_map(|k| [(k, false), (k, true)]) {
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+            let settings = Settings { most: 200, each: 100, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false };
+            let reload = Reload(BTreeMap::from([((80, 0), vec![1; 19]), ((80, 2), vec![2; 18])]));
+            let (mut exec, ui) = start_with(kicker, base.clone(), found.clone(), settings, Pipes::default(), Some(reload));
+            {
+                let mut s = ui.state();
+                (s.equal_clears, s.first) = ([1, 0], first);
+            }
+            for n in 0..RARE * 5 {
+                // Every fifth is of the kind.
+                let r = if n % 5 == 4 { of(kind, 40 + n, 30 + n) } else { of("", 64, 48) };
+                let (w, h) = (r.textures[&1].width, r.textures[&1].height);
+                let mut r = r;
+                r.before = ui.before(w, h, 80).then(|| late(vec![0x5a; (w * h * 4) as usize], 4 * w as usize));
+                if ui.after(n + 1, &r) { exec.try_pass(&PassView { record: Some(Arc::new(r)), seq: n + 1, width: w as u32, height: h as u32, format: 80, bytes_per_pixel: 4 }).unwrap(); }
+                // Our thread is done with everything before the next: what waits then does not wait for it.
+                let until = Instant::now() + Duration::from_secs(60);
+                while { let s = ui.state(); s.turn != Turn::Idle || s.compiles.iter().any(|(_, c)| matches!(c, Compile::Asked(_))) } {
+                    assert!(Instant::now() < until, "our thread");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            let s = ui.state();
+            let (k, o) = (&s.kinds[kind], &s.kinds["other"]);
+            println!("RARE first {first}: {}", s.by_kind());
+            assert!(s.counts.refused.is_empty() && s.over.is_none() && s.counts.different == 0, "{kind} {first}: {:?}", s.counts);
+            // Its first pass asks for the pipeline, if no other pass had it.
+            let asks = k.waited[0];
+            assert!(asks <= 1 && k.waited[1] == 0);
+            if first {
+                assert_eq!((k.sent, k.waited[2]), (FIRST.0, RARE - asks - FIRST.0 as u64), "{kind}");
+                assert!(s.made_way > 0 && o.sent > 4, "{kind}: the others before and after: {} {}", s.made_way, o.sent);
+            } else {
+                assert_eq!((k.sent, k.waited[2], s.made_way), (0, RARE - asks, 0), "{kind}");
+            }
+            let sums = s.counts.submitted as u64 + s.counts.waiting + s.counts.enough + s.made_way;
+            assert_eq!(s.counts.seen, sums, "{kind} {first}: every pass is in one of the sums");
         }
     }
 
