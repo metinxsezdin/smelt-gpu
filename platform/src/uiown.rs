@@ -104,11 +104,11 @@ const INPLACE: [(&str, &str, &str); 2] = [
 /// iOS's four rims of light, along a box and along its rounded corner (`rimfrag`, 1.46 and 1.47 % of the fragment binds): by a switch of their own, `SMELT_UI_OWN_RIMS=1`. Right only under conditions of each draw, which
 /// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and no picture has shown them yet.
 const RIMS: [(&str, &str, &str); 2] = [
-    ("a36a4177", "953003421f184d4a4dfdce7bd5995be64aa9af136374d57b62079f1026a90c42", "daaa107edeba2ccb718624173f38bdde08359c92042fa0cbe40d7c1ce86ae40e"),
-    ("7ce1a09a", "d7ebecb31becf8f2fde5dd275fd1f29534fb6992720e17b8421309ec68beeb28", "f188b2ec6d5968b71939c948b8b8f257c2f91ac176446df055d9e4e7f0e06302"),
+    ("a36a4177", "953003421f184d4a4dfdce7bd5995be64aa9af136374d57b62079f1026a90c42", "806e7426a8e26f564d2a58421550761ba09097d737870d781d58ff29ca080c96"),
+    ("7ce1a09a", "d7ebecb31becf8f2fde5dd275fd1f29534fb6992720e17b8421309ec68beeb28", "d5ce73e65ea60cafb6b7ebb14a1c31f147d5a7a81857cd47af3d082451b90174"),
 ];
 /// The lengths of the blocks of iOS's rims (`rimfrag`): the box's and the corner's, their own numbers at the end.
-const RIM_BLOCKS: [usize; 2] = [40, 54];
+const RIM_BLOCKS: [usize; 2] = [38, 52];
 
 /// What colour 0 holds before a pass whose first draw must cover all of it (BGRA8, no colour of iOS's boot).
 pub const MARK: u32 = 0xff35_c2e7;
@@ -151,6 +151,8 @@ pub struct Placed {
     pub other: Option<u32>,
     /// What each draw's buffers must hold for the program to be iOS's function (`lower::lower_when`): asked of every draw ([`unmet`]) and once more of the finished job ([`check`]).
     pub conditions: Vec<Condition>,
+    /// It leaves out a discard of iOS's: each draw's scales must bring every value of the picture back (`rimfrag::returns`). Asked where the conditions are.
+    pub returns: bool,
     /// The vertex shader's position: Metal buffer index, byte offset, stride (four floats), where the pipeline says so.
     position: Option<(u32, u64, u64)>,
 }
@@ -299,6 +301,8 @@ struct Program {
     other: Option<u32>,
     /// See [`Placed::conditions`].
     conditions: Vec<Condition>,
+    /// See [`Placed::returns`].
+    returns: bool,
     /// Its words are our own and no list of the judge's vouches for them: only as [`PATHS`], [`MATRIX`] and [`INPLACE`] say.
     path: bool,
 }
@@ -428,7 +432,7 @@ impl Own {
             // Ours leaves out the discard. That no state of the draw waits for one was seen without depth alone (SOLVER-NOTES), and iOS draws them so.
             if p.depth_pixel_format != 0 || p.stencil_pixel_format != 0 { return Err("own-rims: a pass with depth or stencil".into()) }
             let (pixel, conditions) = rimfrag::select(of, &three.ok_or("own-rims: other colours")?).map_err(|e| format!("own-rims: {e}"))?;
-            return Ok(Program { pixel, slots: None, noise: None, near: false, other: None, conditions, path: true });
+            return Ok(Program { pixel, slots: None, noise: None, near: false, other: None, conditions, returns: true, path: true });
         }
         // A fault of the compiler must not end the thread that owns the GPU's work, nor a deep shader overrun its stack: one of its own.
         let job = || -> Result<Program, smelt_shaderc::Error> {
@@ -441,20 +445,20 @@ impl Own {
             let c = ColourState { format, blend, write_mask, tile_word };
             if let Some(pixel) = three.as_ref().and_then(|t| matrixfrag::select(&g, t).ok()) {
                 if !matrix.0 { return Err(smelt_shaderc::Error::Unsupported("own-matrix: a program of our own that no picture has proved: SMELT_UI_OWN_MATRIX=1 takes it".into())) }
-                return Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near: false, other: None, conditions: vec![], path: true });
+                return Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near: false, other: None, conditions: vec![], returns: false, path: true });
             }
             // It leaves roundings out too, as the live programs do.
             if let Some(r) = dither::select(&g, &c) {
                 let d = r?;
                 let [texel, noise] = d.pairs.map(|(t, s)| lower::slots_of(&e, t, s));
-                return Ok(Program { pixel: d.pixel, slots: Some(texel?), noise: Some(noise?), near: true, other: None, conditions: vec![], path: false });
+                return Ok(Program { pixel: d.pixel, slots: Some(texel?), noise: Some(noise?), near: true, other: None, conditions: vec![], returns: false, path: false });
             }
             // One that leaves out roundings to half: `put` takes it only where the vendor's own program leaves them out too, or at level 5.
             let (pixel, near) = match varying::select_pixel_for(&g, &c) {
                 Err(e) if e.to_string().contains("half-rounding") => (varying::select_pixel_near(&g, &c)?, true),
                 r => (r?, false),
             };
-            Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near, other: None, conditions: vec![], path: false })
+            Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near, other: None, conditions: vec![], returns: false, path: false })
         };
         on_a_thread(job)
     }
@@ -490,7 +494,7 @@ fn inplace(e: &lower::Entry, t: &[(u32, ColourState)], other: Option<u32>, on: b
     let (conditions, g) = lower::lower_when(e).ok()?.and_then(|f| passes::optimise(&f)).ok()?.parts();
     let pixel = inplacefrag::select(&g, t).ok()?;
     if !on { return Some(Err(smelt_shaderc::Error::Unsupported("own-inplace: a program of our own that no picture has proved: SMELT_UI_OWN_INPLACE=1 takes it".into()))) }
-    Some(Ok(Program { pixel, slots: None, noise: None, near: false, other, conditions, path: true }))
+    Some(Ok(Program { pixel, slots: None, noise: None, near: false, other, conditions, returns: false, path: true }))
 }
 
 /// The program of a path shape. Of one that writes colour 1 or 2 alone and nothing of colour 0, `put` takes the vendor's words alone: so it may leave out the rounding that the
@@ -519,7 +523,7 @@ fn path(b: &[u8], p: &RecPipeline, colour0: u8, writes: Option<u32>, paths: u32,
         if level > paths {
             return Err(smelt_shaderc::Error::Unsupported(format!("path-fragment: a program of our own that no picture has proved: SMELT_UI_OWN_PATHS={level} takes it")));
         }
-        Ok(Program { pixel: o.pixel, slots: None, noise: None, near: false, other: Some(to), conditions: vec![], path: level > 0 })
+        Ok(Program { pixel: o.pixel, slots: None, noise: None, near: false, other: Some(to), conditions: vec![], returns: false, path: level > 0 })
     };
     on_a_thread(job)
 }
@@ -758,7 +762,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
         vendors.extend((e[1] != 0).then_some(code));
         let pl = &made.compiled.pipeline;
         let theirs = Theirs { ed: pl.state.ed, dmas: pl.frag_dma.clone(), usc: pl.frag_usc, lits: pl.lits.clone() };
-        Ok(Placed { theirs, entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, near: o.near && !seen, other: o.other, conditions: o.conditions.clone(), position })
+        Ok(Placed { theirs, entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, near: o.near && !seen, other: o.other, conditions: o.conditions.clone(), returns: o.returns, position })
     };
     let r = all().inspect_err(|_| *programs = saved)?;
     let pl = &mut made.compiled.pipeline;
@@ -777,12 +781,18 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
     Ok(r)
 }
 
+/// `rimfrag::returns` of the three halves of a draw's constants. A half that is not there: no.
+fn returns(half: impl Fn(u32) -> Option<u16>) -> bool {
+    let f = |byte| half(byte).map(|h| f32::from_bits(smelt_cmd::draws::half_to_f32(h)));
+    matches!((f(rimfrag::LIMIT), f(rimfrag::LAST_SCALE), f(rimfrag::FIRST_SCALE)), (Some(limit), Some(last), Some(first)) if rimfrag::returns(limit, last, first))
+}
+
 /// The first of a program's conditions that draw `d` does not keep. A buffer that is not there or ends too early keeps none.
 fn unmet(o: &Placed, d: &Draw, ui: &Ui) -> Option<String> {
-    o.conditions.iter().find(|c| {
-        let b = d.buffers.get(&(Stage::Fragment, c.binding)).and_then(|b| ui.buffers.get(b.buffer)?.get(b.offset as usize..));
-        b.and_then(|b| c.holds(b)) != Some(true)
-    }).map(|c| format!("own-condition: bits {:#x} at byte {} of buffer {} are not {:#x}", c.mask, c.byte, c.binding, c.value))
+    let from = |binding: u32| d.buffers.get(&(Stage::Fragment, binding)).and_then(|b| ui.buffers.get(b.buffer)?.get(b.offset as usize..));
+    let half = |byte: u32| from(rimfrag::BUFFER)?.get(byte as usize..)?.first_chunk::<2>().map(|b| u16::from_le_bytes(*b));
+    if o.returns && !returns(half) { return Some("own-condition: its two scales do not bring every value of the picture back".into()) }
+    o.conditions.iter().find(|c| from(c.binding).and_then(|b| c.holds(b)) != Some(true)).map(|c| format!("own-condition: bits {:#x} at byte {} of buffer {} are not {:#x}", c.mask, c.byte, c.binding, c.value))
 }
 
 /// In a pass with a draw whose texture or sampler ours does not fit, or that breaks a condition of our program, its pipeline has the vendor's program back, for all of the pass: else the whole pass were refused (own9 lost 663 that way,
@@ -881,6 +891,12 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
             let a = (*lo as u64 | (*hi as u64) << 32).wrapping_add(1 << 31) + c.byte as u64;
             let there = rd(a & !3, 1).map(|w| w[0] >> (8 * (a & 3)) & u32::MAX.checked_shr(32 - c.bits as u32).unwrap_or(0));
             if a % (c.bits as u64 / 8) != 0 || there.map(|v| v & c.mask) != Some(c.value) { return no("a condition of its function does not hold") }
+        }
+        if o.returns {
+            let at = ui.pipes[u.pipe].push.fields.iter().find(|f| f.stage == Stage::Fragment && matches!(f.kind, Kind::Buffer { slot, .. } if slot == rimfrag::BUFFER)).map(|f| f.offset as usize / 4);
+            let Some([lo, hi]) = at.and_then(|i| d.push.as_deref()?.get(i..i + 2)?.first_chunk::<2>()) else { return no("the buffer of its scales is not described") };
+            let a = (*lo as u64 | (*hi as u64) << 32).wrapping_add(1 << 31);
+            if !returns(|byte| { let a = a + byte as u64; rd(a & !3, 1).map(|w| (w[0] >> (8 * (a & 2))) as u16) }) { return no("its scales do not bring every value back") }
         }
         let Some((data, code)) = &o.data else { continue };
         if words(code).is_none_or(|w| w != data.code()) { return no("its DMA code is not as placed") }
@@ -1653,7 +1669,7 @@ pub(crate) mod tests {
             for (k, x) in of(&off).into_iter().zip(RIMS) { assert_eq!(k.and_then(|k| off.pipes[k].told.clone()), Some(format!("{} vendor's:own-rims", x.0)), "{name}") }
             let (pipes, mut ui) = made(true);
             let both = of(&ui).map(Option::unwrap);
-            for ((k, x), (words, own)) in both.into_iter().zip(RIMS).zip([(34, 6), (39, 15)]) {
+            for ((k, x), (words, own)) in both.into_iter().zip(RIMS).zip([(34, 4), (39, 13)]) {
                 assert_eq!(ui.pipes[k].told.as_deref(), Some(&*format!("{} ours", x.0)), "{name}");
                 let o = ui.pipes[k].own.clone().unwrap();
                 let (data, pl) = (&o.data.as_ref().unwrap().0, &ui.pipes[k].compiled.pipeline);
@@ -1676,6 +1692,17 @@ pub(crate) mod tests {
                 assert!(e.contains("own-condition"), "{name}: byte {}: {e}", c.byte);
                 assert!(settle(&mut u).contains(&k.0) && u.pipes[k.0].told.as_deref().is_some_and(|t| t.ends_with("vendor's:own-condition")), "{name}: byte {}", c.byte);
                 assert!(!u.pipes[k.0].compiled.pipeline.lits.contains(&ui.pipes[k.0].own.as_ref().unwrap().data.as_ref().unwrap().0.numbers), "{name}: our literal is left");
+            }
+            // The scales: another pair that brings every value back stays ours, one that does not and a limit of 0 give way.
+            let put = |at: u32, v: u16| { let mut u = ui.clone(); Arc::make_mut(&mut u.buffers[k.1.buffer])[k.1.offset as usize + at as usize..][..2].copy_from_slice(&v.to_le_bytes()); u };
+            let mut u = put(148, 0x3a6a);
+            Arc::make_mut(&mut u.buffers[k.1.buffer])[k.1.offset as usize + 150..][..2].copy_from_slice(&0x3cfdu16.to_le_bytes());
+            assert!(!settle(&mut u).contains(&k.0), "{name}: scales of 1.2471 and .80176");
+            for (at, v) in [(148, 0x3a6a), (150, 0x3cfd), (136, 0), (136, 0x7e00)] {
+                let mut u = put(at, v);
+                let e = build(&p.base, &pipes, &u, Some(&reload)).err().unwrap_or_else(|| panic!("{name}: a job with {v:#x} at {at}"));
+                assert!(e.contains("own-condition: its two scales"), "{name}: {at}: {e}");
+                assert!(settle(&mut u).contains(&k.0), "{name}: {at}");
             }
             // The job, where this pass can be made on the Mac at all.
             let job = match build(&p.base, &pipes, &ui, Some(&reload)) { Ok(j) => j, Err(e) => { println!("RIMS {name}: {mine} draws, no job here: {}", e.chars().take(120).collect::<String>()); continue } };
