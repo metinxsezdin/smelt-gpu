@@ -997,7 +997,7 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *But it does not change the picture:* with rims of 0 the program would write the picture times s(150) s(148), and those are 1.0859375 and 0.92138671875 in all 4,366 draws: 256 of 256 values come back. With a rim under .0001:
   none of 9.4 million cases (every value, every overlay colour allowed) would be another 8-bit value, the furthest .300 of a step from its own (.5 would change it). `x < -5` alone never decided. So **a form without
   the discard draws the same picture wherever the two scales are these**, on condition of these bytes in every draw. By arithmetic of a model; a picture beside iOS's program must show it.
-- *The same in all 4,366 draws,* so conditions may take their place: w1 = w2 = 1, c1 = c2 = 0, light (0, -1), soft .75, inset 0, flag 0, limits (1.0859375, 0), the mix to the round normal (f3) 0. Not the same: the angles,
+- *The same in all 4,366 draws of run1* (the limits and the scales NOT in other runs, see below, "iOS moves the rims' two scales"), so conditions may take their place: w1 = w2 = 1, c1 = c2 = 0, light (0, -1), soft .75, inset 0, flag 0, limits (1.0859375, 0), the mix to the round normal (f3) 0. Not the same: the angles,
   w3 = w4 (8 in 4,314), c3 = c4 (11.34 in 4,316), the colours, 31 matrices, the box, the corner.
 - *Not read yet in the live programs:* values handed on twice in one group (4 to 6 a program), operations (13, 17, 49, 61), (13, 17, 49, 53, 61) and (13, 17, 44, 48, 49, 61), the discard's own groups. So which
   roundings the live programs keep is not known yet.
@@ -1059,3 +1059,11 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
   (which the rims have anyway, for their derivatives), and places. One pair of captures, without depth: that is all it stands on.
 - *Entry word 2, bits 0 and 1:* not "a DMA program is there", but the shared registers the DMAs fill, in units of 64: 1 in 2,503 captures (up to register 63), 2 in 61 (65 to 127 registers), 3 in 6 (129 and 131), and 2 in five
   with just 64. All programs of ours stay below 64, so the 1 they have was right; more is refused by name now.
+
+## 2026-12-24: iOS moves the rims' two scales; the condition for leaving the discard out, by what it means
+- *Wrong before:* the halves at 148 and 150 of buffer 1 (.92139, 1.0859) and the limit at 136 were taken as fixed, for run1 never changes them in 4,366 draws. The test over other runs' recorded passes said otherwise: a draw of
+  step3 has .92090, and .80176 with 1.2471 lies in step3's memory (no draw was seen with it). They are each other's reciprocals, rounded to halves. That they follow the display's brightness is a guess.
+- *What the discard needs* is not these numbers but that every 8-bit value comes back through the two: |s148 s150 - 1| 255 <= .3, with a limit above 0 and up to 2 (`rimfrag::returns`, asked of each draw's own bytes). With a rim
+  under .0001 and the rounding to a half that is under half a step. All 2,049 scales from 1 to 4 with their rounded reciprocals pass.
+- *Counted, run1:* of 4,617 draws 4,366 keep every condition, none breaks one, 251 have no constants in the recording. (97 have -0 for the light's x: the same number, now taken.)
+- *Packed anew:* 34 and 39 words a draw, 4 and 13 numbers. The reader refused a first form, rightly: the scale at 150 is handed on whole to the next group, so it cannot be half of a register.
