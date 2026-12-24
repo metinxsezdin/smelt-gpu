@@ -2003,8 +2003,8 @@ pub(crate) mod tests {
         assert!(n > 0 || dumped("own10/smelt-ui/last").is_none());
     }
 
-    /// Three jobs for the phone, iOS off, out of a83ae635496fe01cf's table (`pvr/sh/genlumapic.py`): 16 draws of iOS's luma_boost over noise, each with constants and one of three curves. `2-live` with iOS's own program,
-    /// `3-ours` with ours, and before both `1-ours-one`, the first of them alone with our program. The pipeline is the phone's (its cache), the vertex program the vendor's. `SMELT_LUMAPIC` names the folder.
+    /// Four jobs for the phone, iOS off, out of a83ae635496fe01cf's table (`pvr/sh/genlumapic.py`): 16 draws of iOS's luma_boost over noise, each with constants and one of three curves. The first of them alone with iOS's
+    /// program and then with ours, then all of them with iOS's and with ours. The pipeline is the phone's (its cache), the vertex program the vendor's. `SMELT_LUMAPIC` names the folder.
     #[cfg(feature = "ui")]
     #[test]
     fn jobs_of_the_luma_boost_for_the_phone() {
@@ -2024,7 +2024,7 @@ pub(crate) mod tests {
         let lines: Vec<Vec<String>> = String::from_utf8(file("draws.txt")).unwrap().lines().map(|l| l.split_whitespace().map(String::from).collect()).collect();
         assert_eq!((blocks.len(), curves.len(), lines.len(), file("before.bgra").len()), (16 * 256, 3 * 128, 16, 4 * 780 * 1740));
         let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
-        for (name, ours, many) in [("1-ours-one", true, 1), ("2-live", false, 16), ("3-ours", true, 16)] {
+        for (name, ours, many) in [("1-live-one", false, 1), ("2-ours-one", true, 1), ("3-live", false, 16), ("4-ours", true, 16)] {
             let mut pipes = Pipes::default();
             if ours { let mut o = library("4").unwrap(); o.luma = true; pipes.own = Some(o) }
             let (rec, push, f) = kept.iter().find_map(|(key, f)| { let (r, p) = pipelines(&format!("pipelines {key}\ntextures ")).pop()?; side(&r).starts_with(LUMA.0).then_some((r, p, f)) }).expect("not in the cache");
@@ -2070,7 +2070,8 @@ pub(crate) mod tests {
             };
             assert_eq!(back.draws.len(), many, "{name}");
             for d in &back.draws { assert_eq!(started(&back.pipes[d.pipe]), if ours { LUMA.2 } else { LUMA.1 }, "{name}") }
-            // Beside the program and its data nothing of a draw's state is another: the pipelines of `2-live` and `3-ours` word for word.
+            // Beside the program and its data nothing of a draw's state is another: the state is the vendor's with both programs, that of programs without a discard.
+            assert!(back.pipes.iter().all(|q| q.state.ispa == PLAIN), "{name}");
             for q in &back.pipes { println!("LUMAPIC {name}: state {:08x?}", (q.state.ispctl, q.state.ispa, q.state.stencil, q.state.ed & !0xfff, q.state.outputs, q.state.varyings, q.state.item21)) }
             // The curve's own sampler, made in the shader, is the one that iOS's recorded pass had.
             let was = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;

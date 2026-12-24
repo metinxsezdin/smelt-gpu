@@ -1055,7 +1055,7 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
   block is 84 bytes there, so 40 words are free. The packed programs are read as iOS's once more, each register against what the block holds.
   Reciprocals of constants are made by the CPU, exactly rounded; the GPU's may differ in the last bit.
 - *compiler/src/rimfrag.rs:* both, with 14 conditions of each draw. The discard's scales and the limit are among them. No picture yet.
-- *A program without a discard in the pipeline of one that has it:* the state does not tell them apart. capnext's d_no and d_yes differ in the program, one literal of four words with its transfer, bits 8 and 9 of the entry's word 2
+- **(Wrong, see 2026-12-25: it does on the phone.)** *A program without a discard in the pipeline of one that has it:* the state does not tell them apart. capnext's d_no and d_yes differ in the program, one literal of four words with its transfer, bits 8 and 9 of the entry's word 2
   (which the rims have anyway, for their derivatives), and places. One pair of captures, without depth: that is all it stands on.
 - *Entry word 2, bits 0 and 1:* not "a DMA program is there", but the shared registers the DMAs fill, in units of 64: 1 in 2,503 captures (up to register 63), 2 in 61 (65 to 127 registers), 3 in 6 (129 and 131), and 2 in five
   with just 64. All programs of ours stay below 64, so the 1 they have was right; more is refused by name now.
@@ -1067,3 +1067,16 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
   under .0001 and the rounding to a half that is under half a step. All 2,049 scales from 1 to 4 with their rounded reciprocals pass.
 - *Counted, run1:* of 4,617 draws 4,366 keep every condition, none breaks one, 251 have no constants in the recording. (97 have -0 for the light's x: the same number, now taken.)
 - *Packed anew:* 34 and 39 words a draw, 4 and 13 numbers. The reader refused a first form, rightly: the scale at 150 is handed on whole to the next group, so it cannot be half of a register.
+
+## 2026-12-25: rimpic drew nothing: our rims stood in the state of a discard. They are NOT shown to be right
+- *What ran:* one submit, a box's rims with our program, iOS off. The fence came in time, no hang, and the picture is the one before, byte for byte. The model changes 4,505 pixels there. iOS's program was to come second and was not sent.
+- *What was read, no new run:* item 1 of the pipelines' state in the phone's cache. 693 have 022e0f00, 115 have 042e0f00, 14 have 002e0f00. Just the 115 programs with bit 26 have the group 800041dc, once each, none of the other 707. All are of
+  functions with a discard, iOS's four rims among them. Every program of ours that has drawn iOS's picture stands in 022e0f00. We had kept iOS's state for the rims and left the group out with the discard.
+- *What I had written was wrong:* "the state does not tell them apart" stood on one pair of captures, and I had looked at the state alone, not at the program. That pair (capnext d_yes) and caprims b_all are the only two of about 3,500 captures with the group,
+  and the only two with a discard; but both have 022e0f00. So by the rule **bit 26 is not decoded**: the group goes with a discard everywhere, the bit only on the phone. Why the captures lack it is not known.
+- *Likely, not shown:* the bit makes the GPU wait for the program to say which pixels stay; ours never says so, and all are dropped. Whether this draw changes anything with iOS's own program was never seen either.
+- *Not the earlier kind of dropped pass* (all3, 2026-12-23): that one began at 1,168 corners in a pass, by some memory that ran full; here it is one draw of two triangles.
+- *Changed:* `uiown::state_for`. A program of ours without the group gets the state the vendor gave the same program in caprims3 (022e0f00); a state with the bit that is not iOS's rims' is refused by name (own-feedback), a program with the group too, and the
+  check of a finished job refuses what rimpic had. A pass that goes back to the vendor's program gets the vendor's state back.
+- *Next:* rimpic2, iOS's program first. Until it has passed SMELT_UI_OWN_RIMS stays off, and nothing here says that our rims are right.
+- *luma_boost has no discard:* no such call in its function, no 800041dc in its live program, 022e0f00 in its state, in all 10 of its pipelines in the cache. The same for edr_scale's 10.
