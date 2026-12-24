@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Capture package capblur2: iOS's variable_blur_downsample (pipeline 8b2161, 4.19 % of run1's binds) in our own GLSL, written after what the live program computes. Compile only.
 usage: gencapblur2.py OUTDIR             writes the package (needs GLSLC, NDK; as learn.py; the control is capblur's vd_f32)
-       gencapblur2.py tests              the reader's four tests, on the live program and on capblur's vd_f32: it must pass them before the package runs
-       gencapblur2.py read OUTDIR [-v]   the bar of pred.txt; read2: with the second reader (tail), which must be told apart from it in every report
+       gencapblur2.py tests | tests2     the reader's four tests, on the live program and on capblur's vd_f32: it must pass them before the package runs
+       gencapblur2.py read OUTDIR [-v]   the bar of pred.txt; read2, tests2: with the second reader (tail), which must be told apart from it in every report
 What the live program computes, for a texture that is not XR (13 texels as f32, B the four corners, D the outer four, N the inner four, M the middle; every sum of a ring rounded to half):
   C = h(M w0 + h(N w1))     out = h(D w3 + B w2 + C)
 Names: b_ST_E[_x]  ST, how a sum is rounded: v vec4(f16vec4(..)), p the same with `precise`, k packHalf2x16 and back, a kept as f16vec4
@@ -256,6 +256,7 @@ def main(d):
 
 if __name__ == '__main__':
     A = sys.argv[1:]
+    if A == ['tests2']: SECOND = True; print('the second reader:'); sys.exit(tests())
     if A == ['tests']: sys.exit(tests())
     if len(A) > 1 and A[0] == 'read2': SECOND = True; A[0] = 'read'
     if len(A) > 1 and A[0] == 'read': sys.exit(read(os.path.abspath(A[1]), '-v' in A))
