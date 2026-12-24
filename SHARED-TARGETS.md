@@ -443,7 +443,28 @@ CPU compares it with the landing buffer. Nothing of ours is copied into iOS's im
 ours, which is then never used again. iOS shows Vulkan's picture either way. The run is over, and the user is told before another one.
 **The same if nothing comes at all:** the limit of 300 ms ends the turn, with the same result.
 
-### 8. In this order
+### 8. What step3k says (2026-12-24 [phone]: home, then Settings; 312,644 passes)
+**All of it is in heaps, as the recording had it:** of 234,149 passes into targets that are not shared 218,677 (93 %) lie in heaps, 154,135 of them (66 %) in bytes that other textures have too. The display's own (15,452) are the rest.
+| Settings, from its first chain of 6 levels on (13,468 frames, 21.6 passes each) | Passes a frame | Of all passes |
+|---|---|---|
+| 6 levels: 512x224, 256x112, 128x56, 64x28, 32x14, 16x7 | 5.8 (0.97 chains) | 27 % |
+| 4 levels: 68x72, 34x36, 17x18, 8x9 | 3.8 (0.94 chains) | 17 % |
+| 3 levels: 104x32, 52x16, 26x8 | 2.8 (0.94 chains) | 13 % |
+| 1 level: 178x208 and 126x126 (0.9 a frame each), then 164x164 | 2.9 | 13 % |
+
+24 of 371 kinds are 92 % of these passes. A landing for each would copy 0.8 MiB a frame.
+
+**How long the rows are the log does not say.** [rec] Settings in run1, 541 command buffers with that chain. The most frequent one (145 times) is, between two events:
+`screen, loads | 390x102 RGBA16F, loads | the 6 of 512x224 | 390x102 RGBA16F, loads | screen, loads | 92x20 RGBA16F, loads | the 3 of 104x32 | screen, loads`
+- So a row of our landings is 6, then 3: **two holds or more a command buffer, with passes between them that are no landings.** Some command buffers end in the middle of a chain.
+- **One turn for a chain is therefore not enough in Settings.** Its about 15 landings a frame would be some 6 holds of 8.1 ms on average (step3k), 50 ms a frame. What fits is one turn for the whole row from event to event. It needs, beside the landings: the screen's passes in the same turn (shared targets, known),
+  and RGBA16F passes that load, as landings (what they load is copied into the landing buffer ahead). [rec] In all 1,741 command buffers with heap targets nothing but render passes lies between the first and the last of them.
+- **The line that would say it on the phone:** `turn: rows: ...`, a count in the hook of the passes between two encoders or events that end a row, by length and by what the passes land in. To be added with the diff.
+
+**Does the landing depend on the number of levels or on the size?** No, by construction: a landing names one level and that level's sides, and Vulkan places the texels. Nothing in it counts levels or knows the layout. land1 had levels down to 72 texels; the smallest here has 112, though with a side of 7.
+**But one thing here was not in land1:** two thirds of these images share their bytes with others, and land1's had memory of its own. rt's order for it is tested on the Mac's driver alone. So a second small proof: 512x224 with 6 levels and other images over the same bytes, landed in one group.
+
+### 9. In this order
 1. The proof above.
 2. The landing in iDroid, off by default, for BGRA8 targets that do not load, single passes, the sources copied ahead. In shadow mode **dry**: the landing goes into an image of our own making, and is compared with what Vulkan's pass left.
 3. One turn for a run of passes. Only then does it pay.
