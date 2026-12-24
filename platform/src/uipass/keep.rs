@@ -30,6 +30,7 @@ fn other(what: &str) -> String { format!("another layout: {what}") }
 impl Kept {
     /// `job` is `build_beside`'s of `ui`.
     pub fn new(job: Job, pipes: &Pipes, ui: &Ui, outside: &Outside) -> Result<Kept, String> {
+        if ui.draws.is_empty() { return Err(other("no draw")) }
         if ui.depth.is_some() || ui.draws.iter().any(|d| matches!(d.topology, Topology::Lines | Topology::Points)) || ui.textures.iter().any(|t| t.format == TWO_PLANES) || crate::uivert::page(ui)?.is_some() {
             return Err(other("depth, lines, points, two planes or a page of the vertices' own"));
         }
@@ -346,12 +347,16 @@ mod tests {
                     time("patch", &mut || k.patch(&pipes, u, o, false).unwrap());
                     words.push(k.wrote());
                 }
+                time("pipes cloned", &mut || drop(std::hint::black_box(ui.pipes.clone())));
+                time("their samplers", &mut || drop(std::hint::black_box(ui.pipes.iter().map(|p| (*p.samplers).clone()).collect::<Vec<_>>())));
                 time("patch and bytes", &mut || k.patch(&pipes, ui, o, true).unwrap());
                 time("anew", &mut || { let m = maker.make(&base, &kicker, &pipes, ui, None, o).unwrap(); maker.done(m.job.snap) });
             }
         }
         words.sort();
         println!("BENCH {} passes of {:?} draws, words written: {} at the median, {} at most", all.len(), all.iter().map(|a| a.1.draws.len()).collect::<Vec<_>>(), words[words.len() / 2], words[words.len() - 1]);
+        let pipes_of = |f: &dyn Fn(&Pipe) -> usize| { let mut v: Vec<usize> = all.iter().map(|a| a.1.pipes.iter().map(f).sum()).collect(); v.sort(); v[v.len() / 2] };
+        println!("BENCH pipelines a pass {} at the median, their sampler arrays {} bytes", pipes_of(&|_| 1), pipes_of(&|p| p.samplers.iter().map(|b| 4 * b.words.len()).sum()));
         for (n, mut v) in laps { v.sort(); println!("BENCH {n:16} median {:7.1} us, 90 % {:7.1}, {} times", v[v.len() / 2] as f64 / 1000.0, v[v.len() * 9 / 10] as f64 / 1000.0, v.len()) }
     }
 }

@@ -107,8 +107,8 @@ pub struct Pipe {
     needs: Vec<(u64, Vec<u32>)>,
     /// Where among them the address of the second planes' array is, in a compile that reads one ([`second_array`]).
     planes: Option<u64>,
-    /// The process's sampler arrays when it was compiled.
-    samplers: Vec<Buf>,
+    /// The process's sampler arrays when it was compiled. Shared: a pass's description has its pipelines by value, and these are pages.
+    samplers: Arc<Vec<Buf>>,
     /// The tile word its pixel program has colour 0 in (`vcown::colour0`); None: not in the compile's dump.
     pub colour0: Option<u32>,
     /// Our program, where it took the place of the vendor's (`uiown`).
@@ -238,7 +238,7 @@ impl Pipes {
         if p.fetch.bindings.len() != push.bindings.len() {
             return Err(format!("refused: the vertex program fetches {} buffers, the pipeline describes {}", p.fetch.bindings.len(), push.bindings.len()));
         }
-        Ok(Pipe { push, compiled, needs, planes, samplers: f.samplers.clone(), colour0: f.colour0, own: None, told: None, vert: None, lines: None })
+        Ok(Pipe { push, compiled, needs, planes, samplers: Arc::new(f.samplers.clone()), colour0: f.colour0, own: None, told: None, vert: None, lines: None })
     }
 }
 
