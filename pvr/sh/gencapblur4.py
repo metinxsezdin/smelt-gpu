@@ -19,14 +19,13 @@ def form(place, pair, end, marks):
             t = 'uv + vec2(%s * u.sx, %s * u.sy)' % (a, b); assert f.count(t) == 1
             f = f.replace(t, 'vec2(%s, %s)' % tuple('uv.' + c if k.strip('-') == '0.0' else 'fma(%s, u.s%s, uv.%s)' % (k, c, c) for k, c in ((a, 'x'), (b, 'y'))))
     if end != 'k':
-        last = {k: '  %s = pk(vec4(%s) + T%d);\n' % (k, k, g2.RING[k][3]) for k in 'BD'}; i = f.index('  vec4 O = '); f = f[:i] + '  o = vec4(O);\n}\n'
-        if pair == 'w':
-            for l in last.values(): assert f.count(l) == 1; f = f.replace(l, '')
+        for k in 'BD' if pair == 'w' else '':
+            l = '  %s = pk(vec4(%s) + T%d);\n' % (k, k, g2.RING[k][3]); assert f.count(l) == 1; f = f.replace(l, '')
         b = '  vec4 O;\n'
         for c in 'xyzw':
             q = 'unpackHalf2x16(packHalf2x16(vec2(D.%s + T%d.%s, B.%s + T%d.%s)))' % (c, g2.RING['D'][3], c, c, g2.RING['B'][3], c) if pair == 'w' else 'vec2(D.%s, B.%s)' % (c, c)
             b += '  f16vec2 q%s = f16vec2(%s);\n  O.%s = float(%s + float16_t(C.%s));\n' % (c, q, c, 'q%s.x * %s + q%s.y * %s' % (c, w('D'), c, w('B')) if end == 's' else 'dot(q%s, f16vec2(%s, %s))' % (c, g2.W_['D'], g2.W_['B']), c)
-        f = f[:i] + b + '  o = O;\n}\n'
+        f = f[:f.index('  vec4 O = ')] + b + '  o = O;\n}\n'
     x.update(frag=f, name='e_%s_%s_%s%s' % (place, pair, end, '_a' if marks else ''), mark='a' if marks else '', why='the last step, and the places'); return x
 
 
