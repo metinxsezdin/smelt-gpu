@@ -576,3 +576,25 @@ has is patched (Mac: 1/10 of making and checking), its buffers lie in place and 
 4. CPU a row today: 20 to 40 ms on a warm thread. Kept: 3 to 7 ms.
 5. So today's making is out for 120 pictures by a factor of about 4. Kept jobs come near 8.3 ms and leave little beside them; whether they fit depends on the large passes, which are the ones that are not kept (63 % of the draws are).
 **What would change the plan:** under 60 % whole with 4,000 triangles: then rows with a hole in them (a pass of Vulkan's between two turns) are needed first. Kept above 8.3 ms a row: then Settings at 120 is out with one thread, and the making has to begin ahead of the turn or on a second thread.
+
+**Counted, the same day** (`pvr/sh/rows.py` over `ui_census --rows`; 512 command buffers of Settings, 5,839 passes; the costs' lines `landing/row/cost.py`, `turns.py`):
+| | expected | counted |
+|---|---|---|
+| passes in a row | 12 to 16 | 11 (median), 21 at most |
+| rows a command buffer | 1.1 to 1.5 | 1.00: nothing ever breaks into one |
+| whole with 1,000 triangles | 10 to 25 % | **30 %** (155 of 512) |
+| whole with 4,000 triangles | 75 to 90 % | **100 %** (512 of 512). In all of the UI part 93.8 %; what breaks the rest is depth with stencil, 542, 554 and 550 as targets |
+| what else breaks a Settings row | the push block, 542 | nothing |
+| CPU a row as step3k ran | 20 to 40 ms | 22 ms (90 %: 32); with a7648c1598bf253e4's short copies 13 (18) |
+| CPU a row with kept jobs | 3 to 7 ms | **4.6 ms** (90 %: 8.3); thread kept warm as well, supposed: 3.5 (5.6) |
+
+**Wrong in the expectation:** the push block breaks nothing. The census said it of 511 of the 512 rows, but that is the Mac's device profile (128 bytes of push constants, few formats). The phone drew 103 passes of iOS's blur into RGBA16F in kinds1, every one EQUAL, 31 of them of the very size this row has.
+
+**Read from it:**
+1. **The row can be taken whole.** One limit stands in the way, 1,000 triangles, and it is our own: 357 rows have one pass of 2,000 to 3,238 triangles, none has more. In shadow such passes were EQUAL up to 4,000 (tria1 to tria3, kinds1); in iOS's image or a landing row none was tried. So the plan stays: no rows with holes.
+2. **Today's making is out,** as expected, by a factor of 1.5 to 3 a row, and a picture has about two such rows (step3k: 21.6 passes a picture).
+3. **Kept jobs come to the edge and not under it.** Two rows of 4.6 ms are 9.2 of the 8.3 ms a picture has, on one thread, with a thread that sleeps between; warm, supposed, 7.0. Kept jobs alone do not make 120 in Settings.
+4. **What is left is one pass.** Kept shapes have 95 % of the passes and 51 % of the draws. The 5 % that are made anew take 44 % of the time: the screen's large pass, 80 draws and more, some 4 ms each. Three quarters of all passes have one draw and cost, kept, under 0.3 ms. So the next thing worth building for the pace is that pass made
+quicker, or made before the turn begins, not the small ones.
+
+**What the figures rest on:** the costs are medians of jobs by copies and of turns on the phone, by draws, on a thread that mostly had slept; patching is a ratio measured on the Mac (1/10), buffers in place are supposed; the share of kept shapes is of the calls alone. The GPU's own time is not in here, nor what a changed source costs. One recording, of 2026-12-17.
