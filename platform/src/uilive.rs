@@ -2136,8 +2136,8 @@ pub(crate) mod tests {
 
     /// A pipeline of the fixed pair, and what a scratch draw of it gave on the phone.
     pub(crate) fn fixed() -> Option<(Arc<RecPipeline>, VendorFound)> {
-        let f = grabs().into_iter().filter(|(n, _)| n.contains("fixed_vert_lph_spc")).find_map(|(_, s)| {
-            let f = crate::vcown::find_programs(&s).ok()?;
+        let f = grabs().iter().filter(|(n, _)| n.contains("fixed_vert_lph_spc")).find_map(|(_, s)| {
+            let f = crate::vcown::find_programs(s).ok()?;
             let mut push = crate::pushbind::grabs::describe(&Programs::new(uipass::ARENA).add(&f).ok()?)?;
             // One with a texture, and one fetched buffer: the most of the path.
             push.bindings = vec![Binding { binding: 0, slot: 1, stride: Some(48) }];

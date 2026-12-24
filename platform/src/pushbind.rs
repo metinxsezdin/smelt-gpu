@@ -637,14 +637,22 @@ pub(crate) mod grabs {
         Ok(w)
     }
 
-    /// Every grab under shadow103 and shadow104, by name; none where the data is absent.
-    fn dumps() -> Vec<(String, Snapshot)> {
-        let Ok(sp) = std::env::var("PVRSP") else { return Vec::new() };
-        let mut d: Vec<_> = ["shadow103", "shadow104"].iter()
-            .filter_map(|s| std::fs::read_dir(format!("{sp}/hybrid/shadow1/kick/{s}/smelt-grab")).ok()).flatten().flatten().map(|e| e.path()).collect();
-        d.sort();
-        d.into_iter().map(|d| (d.components().rev().step_by(2).take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" "),
-            Snapshot::load_tri(&d).unwrap())).collect()
+    /// Every recorded grab (shadow101 to shadow104), by name; none where the data is absent. Read once for all tests and never changed: they are 0.84 GB, and a
+    /// copy for each of eight tests side by side was most of the 10 GB the suite took.
+    pub(crate) fn grabs() -> &'static [(String, Snapshot)] {
+        static ALL: std::sync::OnceLock<Vec<(String, Snapshot)>> = std::sync::OnceLock::new();
+        ALL.get_or_init(|| {
+            let Ok(p) = std::env::var("PVRSP") else { return vec![] };
+            let mut v: Vec<_> = ["shadow101", "shadow102", "shadow103", "shadow104"].iter()
+                .filter_map(|s| std::fs::read_dir(format!("{p}/hybrid/shadow1/kick/{s}/smelt-grab")).ok()).flatten().flatten().map(|e| e.path()).filter(|d| d.join("tri_va.bin").exists()).collect();
+            v.sort();
+            v.iter().map(|d| (d.components().rev().step_by(2).take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" "), Snapshot::load_tri(d).unwrap())).collect()
+        })
+    }
+
+    /// Those of shadow103 and shadow104.
+    fn dumps() -> Vec<&'static (String, Snapshot)> {
+        grabs().iter().filter(|(n, _)| n.ends_with("shadow103") || n.ends_with("shadow104")).collect()
     }
 
     /// A description without its slots: the scratch draw binds the same buffer and sampler at every index, so its block cannot

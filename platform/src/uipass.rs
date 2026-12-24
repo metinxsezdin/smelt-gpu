@@ -1343,18 +1343,7 @@ pub(crate) mod tests {
     use crate::vcown;
     use std::path::PathBuf;
 
-    /// Every recorded grab (shadow101 to shadow104), by name.
-    pub(crate) fn grabs() -> Vec<(String, Snapshot)> {
-        let Ok(p) = std::env::var("PVRSP") else { return vec![] };
-        let mut v: Vec<PathBuf> = Vec::new();
-        for s in ["shadow101", "shadow102", "shadow103", "shadow104"] {
-            let d = PathBuf::from(&p).join("hybrid/shadow1/kick").join(s).join("smelt-grab");
-            v.extend(std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|d| d.join("tri_va.bin").exists()));
-        }
-        v.sort();
-        v.iter().map(|d| (d.components().rev().step_by(2).take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" "),
-            Snapshot::load_tri(d).unwrap())).collect()
-    }
+    pub(crate) use crate::pushbind::grabs::grabs;
 
     pub(crate) fn base() -> Option<(PathBuf, IosBase)> {
         let d = PathBuf::from(std::env::var("PVRSP").ok()?).join("ios3pm/pm4");
@@ -1493,7 +1482,7 @@ pub(crate) mod tests {
         let g = grabs();
         if g.is_empty() { return println!("SKIP: no recorded grabs") }
         let mut n = BTreeMap::new();
-        for (name, s) in &g {
+        for (name, s) in g {
             let f = vcown::find_programs(s).unwrap();
             let w = written(&f.fragment.1);
             assert!(f.colour0.is_none_or(|c| Some(c) == w), "{name}: stored {:?}, written {w:?}", f.colour0);
@@ -1537,7 +1526,7 @@ pub(crate) mod tests {
     fn a_program_may_leave_out_its_first_field() {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         let (mut n, mut seen) = (Compared::default(), std::collections::HashSet::new());
-        for (name, s) in &g {
+        for (name, s) in g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
                     let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
@@ -1587,7 +1576,7 @@ pub(crate) mod tests {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         let (mut n, mut seen, mut numbers) = (Compared::default(), std::collections::HashSet::new(), std::collections::BTreeSet::new());
         let mut not: BTreeMap<String, usize> = BTreeMap::new();
-        for (name, s) in &g {
+        for (name, s) in g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
                     let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
@@ -1838,14 +1827,14 @@ pub(crate) mod tests {
     fn recorded_passes_become_jobs_that_read_the_same() {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         if g.is_empty() { return println!("SKIP: no recorded grabs") }
-        let (pipes, kept) = compiles(&g);
+        let (pipes, kept) = compiles(g);
         let (mut kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
         let mut n = Compared::default();
         #[cfg(feature = "ui")]
         let mut shared = (Compared::default(), 0, 0);
         let mut not: BTreeMap<String, usize> = BTreeMap::new();
         let mut done = std::collections::HashSet::new();
-        for (name, s) in &g {
+        for (name, s) in g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
                     let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
@@ -1912,9 +1901,9 @@ pub(crate) mod tests {
     /// Every recorded pass that becomes a job, in the order recorded: (the grab, the pass).
     pub(crate) fn recorded() -> Option<(PathBuf, IosBase, Pipes, Vec<(String, Ui)>)> {
         let (g, (dir, base)) = (grabs(), base()?);
-        let (pipes, kept) = compiles(&g);
+        let (pipes, kept) = compiles(g);
         let (mut done, mut v) = (std::collections::HashSet::new(), Vec::new());
-        for (name, s) in &g {
+        for (name, s) in g {
             for (b, o) in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400).flat_map(|b| (0..b.words.len()).step_by(512).map(move |o| (b, o))) {
                 let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
                 if !done.insert((name.split(' ').next_back().map(str::to_owned), b.va + 4 * o as u64, b.words[o..o + r.stream_words].to_vec())) { continue }
@@ -1934,10 +1923,10 @@ pub(crate) mod tests {
     fn small_as(load: Option<u32>, format: u64, size: Option<(u32, u32)>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
         let (dir, base) = base()?;
         let g = grabs();
-        let (pipes, kept) = compiles(&g);
+        let (pipes, kept) = compiles(g);
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
-        let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19]), ((BGRA8, 2), loader(&g).map_or(vec![2; 18], |l| l.0)), ((RGBA16F, 0), vec![3; 15])]));
-        for (_, s) in &g {
+        let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19]), ((BGRA8, 2), loader(g).map_or(vec![2; 18], |l| l.0)), ((RGBA16F, 0), vec![3; 15])]));
+        for (_, s) in g {
             for b in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400) {
                 for o in (0..b.words.len()).step_by(512) {
                     let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
@@ -1998,7 +1987,7 @@ pub(crate) mod tests {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         let ran = PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/shadow1/kick/shadow110/smelt-kick/0");
         let (Ok(ran), false) = (Snapshot::load_tri(&ran), g.is_empty()) else { return println!("SKIP: no shadow110 or grabs") };
-        let (pipes, kept) = compiles(&g);
+        let (pipes, kept) = compiles(g);
         let pipe = kept.iter().find(|k| k.pipe.colour0 == Some(0)).unwrap().pipe.clone();
         let (mut buffers, mut textures) = (BTreeMap::new(), BTreeMap::new());
         for f in &pipe.push.fields {
@@ -2131,7 +2120,7 @@ pub(crate) mod tests {
     /// The larger targets lie over nothing the compiles need: the driver's constants, whose addresses are the process's.
     #[test]
     fn the_larger_targets_are_clear_of_the_compiles() {
-        let (_, kept) = compiles(&grabs());
+        let (_, kept) = compiles(grabs());
         let at = crate::iosgpu::RELOCATED_TARGET_VA;
         let pages: std::collections::BTreeSet<u64> = kept.iter().flat_map(|k| &k.pipe.needs).map(|n| n.0 >> 12 << 12).collect();
         println!("UI pages of the driver's constants: {pages:x?}");
@@ -2300,14 +2289,13 @@ pub(crate) mod tests {
     #[test]
     fn a_pass_loads_the_word_its_pipelines_have() {
         let g = grabs();
-        let Some((program, n)) = loader(&g) else { return println!("SKIP: no recorded grabs") };
+        let Some((program, n)) = loader(g) else { return println!("SKIP: no recorded grabs") };
         println!("UI iOS's loading program: {} words, in {n} grabs", program.len());
         assert!(n >= 3);
         assert_eq!(Reload::loads(&program), Some((BGRA8, 2)));
         let mut cut = program.clone();
         cut.pop();
         assert_eq!((Reload::loads(&cut), Reload::loads(&[0; 19]), Reload::loads(&[])), (None, None, None));
-        drop(g); // `small` reads them again: 1.2 GB
         // The captured loader of the other layout.
         let out = PathBuf::from(std::env::var("PVRSP").unwrap()).join("capshare1/out");
         if let Ok(c) = Snapshot::load_capture(&out, "p3_ld_780x1740") {
