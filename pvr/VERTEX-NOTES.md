@@ -715,8 +715,8 @@ path_rect 10, path_cubic 9, path_blit 9 and 1).
 | `attachment_clear` | 230 | 0.2 % | 5 | colour 1 written alone | the vendor's words |
 | `path_rect` | 6,166 | 4.6 % | 19 | pixel y, colour 2 added to | the vendor's words |
 | `path_cubic` | 6,182 | 4.6 % | 64 | the same with x and y, a select | a program of our own, 62 words |
-| `path_blit` into colour 0 | 6,182 | 4.6 % | 62 | halves, a value of the draw, two targets | refused; package `cappath` |
-| `path_blit` into colour 1 | 0 | - | 49 | the same without the value | refused; package `cappath` |
+| `path_blit` into colour 0 | 6,182 | 4.6 % | 62 | halves, a value of the draw, two targets | refused |
+| `path_blit` into colour 1 | 0 | - | 49 | the same without the value | refused |
 
 None discards, none has coverage of its own.
 
@@ -734,9 +734,21 @@ None discards, none has coverage of its own.
 **path_rect** rounds the clamped length to half in iOS's function, the vendor's live program does not (nor does ours: `unrounded`). Run on numbers the live words are the function without that rounding
 in 4,000 of 4,000 cases.
 
-**path_cubic**: the vendor's order of its 24 groups stands in iOS's program alone, so it was not copied. Ours is scheduled by the rules above, every value in a register: 24 groups, 10 temporaries, as
-the vendor. A product used once is one operation with its sum, as in the vendor's. Both programs decoded by `fdec.py` and run on 20,000 random cases give the same bits in all of them. That is
-arithmetic on this Mac, not the GPU: four of its operand combinations (a clamped sum of two registers, and three fused forms) stand in no capture, only each field of them. **Not drawn yet.**
+**path_cubic**: the vendor's order of its 24 groups stands in iOS's program alone, so it was not copied. Ours is scheduled by the rules above, every value in a register: 24 groups, 62 words (64), 10
+temporaries, as the vendor. A product used once is one operation with its sum, as in the vendor's. `pathfrag` gives this one program or refuses (`CUBIC`).
+- Both programs decoded by `fdec.py` and run on 20,000 random cases give the same bits in all of them. That is arithmetic on this Mac, not the GPU, and it runs the groups one after the other: it
+  cannot see a wait that is missing.
+- So every way a group follows another in it was looked for in 1,946 programs of ours and 262 of iOS's, with no scheduling bit on either: a compare right before its select 295 times in ours, a result
+  read by the next group in ours in 5 of 7 kinds. A clamped fused result read by the next group (3 places) stands in iOS's alone, 18 times.
+- Three operand combinations (a clamped difference of two registers, a clamped fused sum with C or A negative) stand in no capture of ours, only each field of them.
+- **Not drawn yet.** What would show it: a shadow run with this program switched on, for path blit carries colour 2 into colour 0. No capture package can.
+
+**path_blit** stays refused, and `cappath` (58 shaders of ours, compile only, predictions f7062ff4.., not run) does not finish it either. It asks for: the groups that round to half (`..ca 0000x8x0`),
+by register and number; the tile read into registers 4, 6 and 7; the writes of colour 0 and 2, and 1 and 2, at iOS's tile words. Unread behind it stay iOS's choice between two reads by a branch, its
+fetch for the other one, and the load of the scale through an address. Our program needs none of the three, but then its words are not the vendor's: it needs a drawn picture as the cubic does.
+
+**Relatives:** the only other one by name in uicache2 is `pathFragmentShader` (one target, a flat colour, 15 words): the general path's. `primitive_*`, `path_exterior` and `stroke_*` fragments are
+not in it, so there is no program of the vendor's to hold ours against.
 
 **Mistakes on the way:** `801276aa` was first called iOS's alone; 55 captures of ours have it (only learn8 had been searched). Bit 65 was first read as "keeps place 1": 2,640 live groups said no.
 `fdec.py` passes over bits 23, 41 and 64 to 69 without a word: "every group decodes" does not mean that every bit is explained.

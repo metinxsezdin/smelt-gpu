@@ -2,7 +2,8 @@
 //! 2 R32F. `path_blit_frag_lph` (a value of the draw, two reads of halves out of registers) is refused by name.
 //!
 //! The clears and [`Shape::Rect`] are meant to be the vendor's live words, bit for bit: whoever uses them compares (`uiown`). [`Shape::Cubic`] is scheduled here, by the rules below, every value in a
-//! register; it makes the vendor's operations and roundings in another order, so its words are its own and equal words cannot vouch for it: a picture must.
+//! register; it makes the vendor's operations and roundings in another order, so its words are its own and equal words cannot vouch for it: a picture must. It is the one program that was checked,
+//! or a refusal.
 //!
 //! Float groups are made from decoded fields (`pvr/tools/learn/fdec.py`). Encodings nobody has taken apart are used whole, each with a name and a shader of ours that shows it (learn8).
 //!
@@ -281,7 +282,8 @@ const P0: &str = "generated(2p0Dv2_f)";
 const DIVS: &str = "generated(4divsDv2_f)";
 
 /// `path_rect_frag_lph`: colour 2 + orientation * clamp(min(y + 1, p1y) - max(y, p0y)), if `out` is that. The function rounds the clamped length to half before the product; the vendor's live program
-/// does not, and neither does this one. The order and the places are those of our own `f_pa2_rect`.
+/// does not, and neither does this one. The order of the groups, their places and their waits are those of our own `f_pa2_rect`; which operand stands in A and which in C, and which side of the
+/// difference has the sign, is as in iOS's program, for the words are to be its.
 fn rect(f: &Func, out: V) -> Option<Result<PathProgram, Error>> {
     let l = Look(f);
     let (_, part) = l.either(out, BinOp::FMul, |x| l.input(x, ORIENTATION))?;
@@ -388,7 +390,18 @@ fn cubic(f: &Func, out: V) -> Result<PathProgram, Error> {
     let mut items = vec![Item::Start(6), Item::PixelYX(6)];
     items.extend(g.into_iter().map(Item::Float));
     items.extend([Item::Tile, Item::ReadColour2, Item::Float(sum), Item::WriteColour2Sum, Item::End]);
-    finish(Shape::Cubic, items, &CUBIC_INPUTS.map(|c| c.2), top as u32 + 1, false)
+    let p = finish(Shape::Cubic, items, &CUBIC_INPUTS.map(|c| c.2), top as u32 + 1, false)?;
+    // Nothing but the program that was held against the vendor's: another function, or a change in here, makes another one, and that one was not checked.
+    if mark(&p.pixel.words) != CUBIC { return Err(no("a program that was not held against the vendor's")) }
+    Ok(p)
+}
+
+/// [`mark`] of the 62 words that gave the vendor's live program's bits in 20,000 random cases (pvr/VERTEX-NOTES.md, 2026-12-24).
+const CUBIC: u64 = 0xe85f_9527_d993_c386;
+
+/// FNV-1a over the words, little endian.
+fn mark(words: &[u32]) -> u64 {
+    words.iter().flat_map(|w| w.to_le_bytes()).fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 /// The groups that make `root`, in the function's order. A product used once is one operation with the sum it goes into (the first of two), as in every program of the vendor's; a clamp is part of its sum.

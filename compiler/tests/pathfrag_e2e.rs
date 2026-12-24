@@ -77,6 +77,34 @@ fn cubic_is_ours() {
     if let Ok(o) = std::env::var("PATHFRAG_OUT") { std::fs::write(o, p.pixel.words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")).unwrap() }
 }
 
+/// The same shape with one operation changed is another program, and refused: a minimum turned into a maximum, a constant, the sign of the compare's operands.
+#[test]
+fn another_cubic_is_refused() {
+    use smelt_shaderc::ir::{BinOp, Op};
+    let Some(f) = function("path_cubic_frag_lph") else { return println!("SKIP: iOS's library is not here") };
+    let f = f.unwrap();
+    let mut t = ["BGRA8Unorm", "RGBA16Float", "R32Float"].map(|format| ColourState { format, blend: None, write_mask: 0, tile_word: 3 });
+    (t[2].write_mask, t[2].blend) = (8, Some(SUM));
+    let t: Vec<_> = (0..).zip(t).collect();
+    assert!(pathfrag::select(&f, &t).is_ok());
+    let mut n = 0;
+    for i in 0..f.insts.len() {
+        let mut g = f.clone();
+        match &mut g.insts[i].op {
+            Op::Bin(o @ BinOp::FMin, ..) => *o = BinOp::FMax,
+            Op::Bin(o @ BinOp::FAdd, ..) => *o = BinOp::FSub,
+            Op::Cmp(_, a, b) => std::mem::swap(a, b),
+            Op::Const(c) if c[0] == Some(2f32.to_bits()) => c[0] = Some(0.5f32.to_bits()),
+            _ => continue,
+        }
+        let e = pathfrag::select(&g, &t).expect_err("a changed function").to_string();
+        assert!(e.contains("path-fragment: "), "{e}");
+        n += 1;
+    }
+    println!("{n} changed functions, all refused");
+    assert!(n > 10);
+}
+
 /// What is not one of these is refused, by name.
 #[test]
 fn refusals() {
