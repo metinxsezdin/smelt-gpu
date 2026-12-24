@@ -34,6 +34,34 @@ It talks to the GPU's kernel driver itself. The goal is to draw all of iOS witho
 - Raw submits can hang or reset the GPU, or reboot the phone.
 - Captured vendor memory, iOS recordings and iOS shaders are not in the repository.
 
+## Contributing
+Read `HANDOVER.md` and `AGENTS.md` first, then the newest entries of `PHONE-RUNS.md`. `VULKAN-FREE-PLAN.md`, section 0, lists what is open.
+
+**What helps most without a phone**
+- `compiler/`: iOS fragment programs we have none for yet (`pvr/SOLVER-NOTES.md` names them by share).
+- `pvr/*-NOTES.md`: fields and groups of the instruction set and the command stream that are still undecoded.
+- `platform/`: CPU time of a pass, more kinds of passes, tests that would have caught a past mistake.
+
+**Build and test**
+- Toolchain: `nightly-2026-11-03`. Always `--offline`; no new dependency without asking.
+- `smelt/smelt-kmd` and `smelt/smelt-cmd` stand alone: `cargo test --offline` in each.
+- `compiler/` needs one crate of iDroid's source tree, `platform/` the whole tree with our patches, both at the paths in their `Cargo.toml`:
+  `cargo test --offline` and `cargo test --offline --features hybrid,ui,levels,turn,half,planes`.
+  Tests over captures and recordings say SKIP when those files are not there; they are not in the repository.
+- The phone's library: `platform/hybrid-lib`, see `AGENTS.md`.
+
+**A change is ready when**
+- it is off by default behind a switch if it changes what the GPU gets, and without the switch every recorded job stays the same word for word (`every_recorded_job_by_hash`);
+- a new encoding is backed by 3 or more values that every capture agrees on, and anything else is refused by name;
+- what it was expected to do was written down before it was measured, and both figures are kept, also when the expectation was wrong;
+- the suites are green with all features and with `hybrid` alone, and the text says plainly what was not checked.
+
+**Never into git:** the vendor's program listings or captured words in rows, iOS recordings, iOS shaders or SPIR-V, screenshots of a phone, keys and passwords.
+**On a phone:** GPU submits can hang it or make it restart. New work goes beside Vulkan first, one step at a time, and nobody's phone is used without their word.
+
+Commits: one subject line that says what is true now, a body with the reason. Branch from `main`, open a pull request; phone results go into `PHONE-RUNS.md` with the date, the library's sum and the figures.
+There is no license file yet, so please ask the owner before using the code elsewhere.
+
 ## Where to look
 - `HANDOVER.md`: start here (state, rules, next steps). `PHONE-RUNS.md`: every phone run. `AGENTS.md`: rules for coding agents.
 - `INTEGRATION-NOTES.md`: the hook in iDroid. `UI-PASSES-PLAN.md`: iOS's UI passes. `EXTERNAL-MEMORY.md`: memory shared with Vulkan and the screen.
