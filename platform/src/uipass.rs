@@ -81,6 +81,8 @@ const SAMPLERS_MOST: usize = 0xff;
 const CONSTS_VA: u64 = 0x80_1000_0000;
 const CONSTS_END: u64 = 0x80_1100_0000;
 pub(crate) const DATA_VA: u64 = 0x80_1100_0000;
+/// Where a job's first buffer lies.
+pub const DATA: u64 = DATA_VA;
 const DATA_END: u64 = 0x80_4000_0000;
 /// PDS data goes behind the base pass's own, in the same buffer.
 const PDS_DATA: (u64, u64) = (0xda_0002_1000, 0xda_0004_0000);

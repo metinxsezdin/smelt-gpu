@@ -74,6 +74,10 @@ name = "vk_wait"
 required-features = ["ui"]
 
 [[example]]
+name = "one_level"
+required-features = ["ui"]
+
+[[example]]
 name = "vk_long"
 required-features = ["ui"]
 
