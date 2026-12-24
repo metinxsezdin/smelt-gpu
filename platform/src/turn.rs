@@ -143,9 +143,7 @@ pub fn wanted_landing(rec: &PassRecord, plan: &Plan) -> Result<(), No> {
     if let Some((w, h)) = plan.part {
         return no("turn-part", format!("renders {w}x{h} of its target"));
     }
-    if plan.undefined {
-        return no("turn-undefined", "colour 0 is neither loaded nor cleared");
-    }
+    // Neither loaded nor cleared: `uishared::land` clears it.
     if plan.load && !rec.landing.as_ref().is_some_and(|l| l.loaded) {
         return no("landing-load", "the pass loads, and nothing of it is in the buffer");
     }

@@ -803,9 +803,6 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut dyn FnMut(
         if plan.load != at.loaded {
             return no("landing-load", if plan.load { "the pass loads, and nothing of it is in the buffer" } else { "the buffer holds something, and the pass clears" });
         }
-        if plan.undefined {
-            return no("turn-undefined", "colour 0 is neither loaded nor cleared");
-        }
         if let Some((w, h)) = plan.part {
             return no("turn-part", format!("renders {w}x{h} of its target"));
         }
@@ -817,7 +814,10 @@ pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut dyn FnMut(
             return no("landing-look", "the CPU cannot write the buffer");
         }
         turn.wait(TURN_WAIT).map_err(|e| No("shared-fence".into(), e))?;
-        let ui = make()?;
+        let mut ui = make()?;
+        // Contents nobody defined may be anything, so they are cleared to zero, with the words of any pass that clears. Then nothing of what the buffer held shows through, whatever the
+        // draws leave out. (By copies such a pass is cleared to a mark instead, which must not come into a picture that is to be used.)
+        if ui.undefined { (ui.undefined, ui.clear) = (false, [0; 2]) }
         if ui.pipes.iter().any(|p| p.vert.is_some()) {
             return no("shared-vert", "a vertex program of ours draws beside Vulkan's picture only");
         }
@@ -1641,6 +1641,48 @@ pub(crate) mod tests {
             }
             let (short, long) = jobs.split_at(2);
             assert!(long.len() == 2 && short == long, "{format}: a longer buffer makes another job");
+        }
+    }
+
+    /// A pass that neither loads nor clears (iOS's 126x126, in every run) lands as one that clears to zero: the same job word for word. And of what the buffer held before nothing is left, here
+    /// on a GPU that draws nothing at all.
+    #[test]
+    fn a_landing_of_undefined_contents_is_a_clear() {
+        if !crate::uisession::tests::as_on_the_phone("uishared::tests::a_landing_of_undefined_contents_is_a_clear") { return }
+        struct Memory(RefCell<Vec<u8>>);
+        impl Cpu for Memory {
+            fn look(&self, _: i32, size: u64) -> Option<Vec<u8>> { Some(self.0.borrow()[..size as usize].to_vec()) }
+            fn mark(&self, _: i32, _: u64, _: &[u64]) -> bool { panic!() }
+            fn fill(&self, _: i32, size: u64, byte: u8) -> bool { self.0.borrow_mut()[..size as usize].fill(byte); true }
+            fn words(&self, _: i32, _: u64, _: &[u64]) -> Option<Vec<[u8; 4]>> { panic!() }
+        }
+        const OLD: u8 = 0x77;
+        for (format, bpp, w, h) in [(BGRA8, 4u64, 126, 126), (BGRA8, 4, 164, 164), (uipass::RGBA16F, 8, 98, 98)] {
+            let size = (780 * bpp * 1740).next_multiple_of(0x10000);
+            let mut jobs = Vec::new();
+            for load in [0, 2] {
+                let Some(mut c) = case(w, h, w.next_multiple_of(32)) else { return };
+                c.rec.textures.get_mut(&1).unwrap().shared = None;
+                c.rec.textures.get_mut(&1).unwrap().pixel_format = format;
+                c.rec.pipelines.values_mut().for_each(|p| Arc::make_mut(p).colors[0].1 = format);
+                c.rec.colors[0].load = load;
+                let source = c.rec.textures[&3].shared.unwrap();
+                let (rec, plan, mut ui) = c.made();
+                ui.format = format;
+                assert_eq!((plan.undefined, plan.load, plan.clear), (load == 0, false, [0; 2]));
+                let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (70, size)], false);
+                let k = k.on((780, 1740), uipass::target_format(format).unwrap());
+                let mut buffer = crate::uisession::LandingBuffer::made(70, Arc::new(()));
+                let landing = buffer.next().unwrap();
+                let at = Buffer { fd: 70, offset: 0, size, bytes_per_row: 780 * bpp, rows: 1740, loaded: false };
+                let memory = Memory(vec![OLD; size as usize].into());
+                let t = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+                let end = land(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &t, &memory, &mut |p| { jobs.push((p.snap.bufs.clone(), p.snap.parts.clone(), p.ta.clone())); Ok(()) });
+                let Landed::Drawn { ours, before: None } = end else { panic!("{format} {w}x{h} load {load}: {end:?}") };
+                assert!(ours.len() as u64 == w as u64 * h as u64 * bpp && ours.iter().all(|&b| b == crate::iosgpu::UNWRITTEN) && !memory.0.borrow().contains(&OLD), "{format} {w}x{h}: something old is left");
+            }
+            assert!(jobs.len() == 2 && jobs[0] == jobs[1], "{format} {w}x{h}: not the job of a clear");
+            println!("KIND landing format {format} {w}x{h}, undefined contents: the job of a clear");
         }
     }
 
