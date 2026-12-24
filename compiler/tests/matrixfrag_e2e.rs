@@ -8,7 +8,7 @@ fn local(p: &str) -> std::path::PathBuf {
 }
 
 /// The function of a pipeline (`matrix.tsv`: id, function, constants, live words) and its live words.
-fn pipeline(id: &str) -> Option<(Func, Vec<u32>)> {
+fn entry(id: &str) -> Option<(metal2vulkan_air::Entry, Vec<u32>)> {
     let t = std::fs::read_to_string(local("hybrid/vert/livefrag/matrix.tsv")).ok()?;
     let b = std::fs::read(local("hybrid/own/air/255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad")).ok()?;
     let l: Vec<&str> = t.lines().find(|l| l.starts_with(id)).unwrap_or_else(|| panic!("{id} is not in the list")).split('\t').collect();
@@ -16,8 +16,11 @@ fn pipeline(id: &str) -> Option<(Func, Vec<u32>)> {
         let p: Vec<&str> = x.split(':').collect();
         (p[0].parse().unwrap(), p[1].parse().unwrap(), (0..p[2].len() / 2).map(|i| u8::from_str_radix(&p[2][2 * i..2 * i + 2], 16).unwrap()).collect())
     }).collect();
-    let f = lower::specialize_with(&b, l[1], &consts).and_then(|e| passes::optimise(&lower::lower(&e)?)).unwrap();
-    Some((f, l[3].split(' ').map(|w| u32::from_str_radix(w, 16).unwrap()).collect()))
+    Some((lower::specialize_with(&b, l[1], &consts).unwrap(), l[3].split(' ').map(|w| u32::from_str_radix(w, 16).unwrap()).collect()))
+}
+
+fn pipeline(id: &str) -> Option<(Func, Vec<u32>)> {
+    entry(id).map(|(e, w)| (lower::lower(&e).and_then(|f| passes::optimise(&f)).unwrap(), w))
 }
 
 #[test]
@@ -27,6 +30,18 @@ fn list() {
         let Some((f, w)) = pipeline(id) else { return println!("SKIP: no library") };
         println!("== {id}, {} live words", w.len());
         for (i, x) in f.insts.iter().enumerate() { println!("  {i}: {:?} {:?}", x.ty.s, x.op) }
+    }
+}
+
+/// iOS's module of a pipeline of the list, with its constants applied: `MATRIXFRAG_AIR=ids`, `MATRIXFRAG_AIR_OUT=folder` (never git).
+#[test]
+fn module() {
+    let (Ok(ids), Ok(out)) = (std::env::var("MATRIXFRAG_AIR"), std::env::var("MATRIXFRAG_AIR_OUT")) else { return };
+    for id in ids.split(',') {
+        let e = entry(id).unwrap().0;
+        std::fs::write(format!("{out}/{id}.air.txt"), metal2vulkan_air::ir::print::print(&e.module)).unwrap();
+        for p in &e.ep.params { println!("{id}: %a{}: {:?}", p.param, p.role) }
+        println!("{id}: outputs {:?}", e.ep.outputs.iter().map(|o| (o.field, &o.role)).collect::<Vec<_>>());
     }
 }
 
@@ -104,4 +119,49 @@ fn for_89802d_alone() {
     for l in [&mut reads, &mut block] { l.sort(); l.dedup() }
     assert_eq!(reads, block);
     println!("89802d: {} words, {} constants from {} places, as the function reads them", p.words.len(), p.block.len(), reads.len());
+}
+
+/// The samplers iOS's functions make themselves: `SAMPLERS=name,name`.
+#[test]
+fn own_samplers() {
+    let Ok(names) = std::env::var("SAMPLERS") else { return };
+    let Ok(b) = std::fs::read(local("hybrid/own/air/255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad")) else { return println!("SKIP: no library") };
+    for n in names.split(',') {
+        match lower::specialize_with(&b, n, &[]) {
+            Ok(e) => println!("== {n}: {:?}", e.static_samplers.iter().map(|s| s.1).collect::<Vec<_>>()),
+            Err(e) => println!("== {n}: {e}"),
+        }
+    }
+}
+
+/// 4d2ac5 and 3f294e: without conditions refused, with them free of the gamma tables, for byte 153 of buffer 1 clear.
+#[test]
+fn the_tables_are_left_out_under_a_condition() {
+    for (id, masks) in [("4d2ac5", vec![1]), ("3f294e", vec![1, 2])] {
+        let Some((e, _)) = entry(id) else { return println!("SKIP: no library") };
+        let refused = lower::lower(&e).unwrap_err().to_string();
+        assert!(refused.contains("a branch on a computed condition"), "{id}: {refused}");
+        let w = lower::lower_when(&e).and_then(|w| w.and_then(|f| passes::optimise(&f))).unwrap();
+        let want: Vec<_> = masks.iter().map(|&mask| lower::Condition { binding: 1, byte: 153, bits: 8, mask, value: 0 }).collect();
+        assert_eq!(w.conditions(), want, "{id}");
+        let (c, f) = w.parts();
+        // Nothing of the tables' buffer is left, nor of the byte itself.
+        assert!(f.insts.iter().all(|i| !matches!(i.op, Op::LoadBuf { binding: 7, .. } | Op::LoadHalf { binding: 7, .. } | Op::Soft(smelt_shaderc::ir::Soft::LoadInt { .. }, _))), "{id}");
+        let mut b = vec![0u8; 272];
+        for (byte, bits, holds) in [(153, 0u8, true), (153, 1, false), (153, 252, true), (152, 255, true), (154, 255, true)] {
+            b[byte] = bits;
+            assert_eq!(c[0].holds(&b), Some(holds), "{id}: byte {byte} is {bits}");
+            b[byte] = 0;
+        }
+        b[153] = 2;
+        assert_eq!(c.iter().all(|c| c.holds(&b) == Some(true)), id == "4d2ac5", "{id}: the second bit");
+        assert_eq!(c[0].holds(&b[..153]), None);
+        println!("{id}: {} operations for {c:?}, mark {:016x}", f.insts.len(), matrixfrag::mark(&f));
+        if std::env::var("MATRIXFRAG_WHEN").is_ok() { for (i, x) in f.insts.iter().enumerate() { println!("  {i}: {:?} {:?}", x.ty.s, x.op) } }
+    }
+    // A function without such a branch is lowered as before, without a condition.
+    let (e, _) = entry("89802d").unwrap();
+    let w = lower::lower_when(&e).unwrap();
+    assert!(w.conditions().is_empty());
+    assert_eq!(w.parts().1, lower::lower(&e).unwrap());
 }

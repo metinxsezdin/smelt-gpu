@@ -629,7 +629,67 @@ fn key(k: &[u8]) -> String {
 
 /// Lower a canonicalized entry point.
 pub fn lower(e: &Entry) -> Result<Func, Error> {
-    lower_inner(e, None)
+    lower_inner(e, None, None)
+}
+
+/// What must hold of a draw's buffers: the integer of `bits` bits at byte `byte` of buffer `binding`, and-ed with `mask`, is `value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Condition {
+    pub binding: u32,
+    pub byte: u32,
+    pub bits: u8,
+    pub mask: u32,
+    pub value: u32,
+}
+
+impl Condition {
+    /// Whether it holds for the buffer that is bound, from its first byte on. None: the buffer ends before it, which holds nothing.
+    pub fn holds(&self, buffer: &[u8]) -> Option<bool> {
+        let b = buffer.get(self.byte as usize..)?.get(..self.bits as usize / 8)?;
+        Some(b.iter().rev().fold(0u32, |x, &b| x << 8 | b as u32) & self.mask == self.value)
+    }
+}
+
+/// Something that is right only where conditions hold. It is had together with them or not at all.
+#[derive(Clone, Debug, PartialEq)]
+#[must_use]
+pub struct When<T> {
+    conditions: Vec<Condition>,
+    then: T,
+}
+
+impl<T> When<T> {
+    pub fn parts(self) -> (Vec<Condition>, T) {
+        (self.conditions, self.then)
+    }
+    pub fn conditions(&self) -> &[Condition] {
+        &self.conditions
+    }
+    pub fn and_then<U>(self, f: impl FnOnce(T) -> Result<U, Error>) -> Result<When<U>, Error> {
+        Ok(When { conditions: self.conditions, then: f(self.then)? })
+    }
+}
+
+/// [`lower`] for draws that leave a function's extras off: where a branch asks for bits of a uniform integer and its arm cannot be lowered, the way with those bits clear is taken, and the result
+/// says so. [`lower`] refuses such a function. With no condition in the result it is [`lower`]'s.
+pub fn lower_when(e: &Entry) -> Result<When<Func>, Error> {
+    let mut conditions = vec![];
+    let then = lower_inner(e, None, Some(&mut conditions))?;
+    conditions.sort();
+    conditions.dedup();
+    Ok(When { conditions, then })
+}
+
+/// The condition under which `v` is false, if `v` is the question whether bits of a uniform integer at a constant place are set.
+fn clear_bits(f: &Func, v: V) -> Option<Condition> {
+    let f = crate::passes::fold(f);
+    let op = |v: V| &f.insts[v as usize].op;
+    let k = |v: V| match op(v) { Op::Const(c) => c.first().copied().flatten(), _ => None };
+    let Op::Cmp(Cmp::INe, a, zero) = *op(v) else { return None };
+    let Op::Bin(BinOp::And, x, m) = *op(a) else { return None };
+    let Op::Soft(Soft::LoadInt { binding, bits }, at) = op(x) else { return None };
+    let (mask, byte) = (k(m)?, k(*at.first()?)?);
+    (k(zero)? == 0 && mask != 0 && mask >> *bits == 0).then_some(Condition { binding: *binding, byte, bits: *bits, mask, value: 0 })
 }
 
 /// Census mode: lower as far as possible, collecting every instruction-level refusal (each refused instruction's
@@ -637,7 +697,7 @@ pub fn lower(e: &Entry) -> Result<Func, Error> {
 /// a correct program when the list is not empty.
 pub fn lower_collect(e: &Entry) -> (Result<Func, Error>, Vec<String>) {
     let mut v = vec![];
-    let r = lower_inner(e, Some(&mut v));
+    let r = lower_inner(e, Some(&mut v), None);
     (r, v)
 }
 
@@ -653,7 +713,7 @@ pub fn half_inputs(e: &Entry) -> Vec<u32> {
     }).collect()
 }
 
-fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func, Error> {
+fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>, mut when: Option<&mut Vec<Condition>>) -> Result<Func, Error> {
     let m = &e.module;
     let func = m
         .func(e.func)
@@ -939,6 +999,14 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             }
                         }
                     }
+                    // The caller takes conditions: the way with the bits clear.
+                    let k = match (k, when.as_mut()) {
+                        (None, Some(l)) => {
+                            let v = cx.val(*c)?;
+                            clear_bits(&cx.f, v).map(|c| { l.push(c); 0 })
+                        }
+                        (k, _) => k,
+                    };
                     let Some(k) = k else {
                         let v = cx.val(*c)?;
                         let msg = if cx.depends_on_undef(v) {
