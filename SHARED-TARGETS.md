@@ -443,6 +443,8 @@ CPU compares it with the landing buffer. Nothing of ours is copied into iOS's im
 ours, which is then never used again. iOS shows Vulkan's picture either way. The run is over, and the user is told before another one.
 **The same if nothing comes at all:** the limit of 300 ms ends the turn, with the same result.
 
+**Run (land2 [phone], 2026-12-24 16:01): it says nothing, for reason 1 of its bar.** 147,535 passes were set aside for a landing and none got a buffer: "a landing buffer whose memory is not as long as asked". Asked 0x52e000, the driver made 0x530000; asked 0xa5b000, 0xa60000. Five sizes over all logs (0x400000, 0x410000, 0x530000 come as asked) fit a multiple of 64 KiB, or of 32. vk_land never met it, for it takes the length from the memory itself. The rest of the run is clean: 63 of 63 compared pictures EQUAL (12 with depth, 2 with ASTC), 101 turns beside, nothing different, no hang. Cure: iDroid asks for a multiple of 64 KiB (`landing/diff-b3`), and our job's target gets that length before its own memory is placed behind it (uishared.rs).
+
 ### 8. What step3k says (2026-12-24 [phone]: home, then Settings; 312,644 passes)
 **All of it is in heaps, as the recording had it:** of 234,149 passes into targets that are not shared 218,677 (93 %) lie in heaps, 154,135 of them (66 %) in bytes that other textures have too. The display's own (15,452) are the rest.
 | Settings, from its first chain of 6 levels on (13,468 frames, 21.6 passes each) | Passes a frame | Of all passes |
