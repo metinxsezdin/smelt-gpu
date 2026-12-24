@@ -1823,6 +1823,7 @@ pub(crate) mod tests {
 
     /// iOS's four rims in recorded passes: with their switch both pipelines have our programs, without it neither; their numbers come by a literal of the pipeline; the finished job is right by every check, and refused when
     /// a word of that literal is another. A draw that breaks one of the conditions has the vendor's program back, and is refused where that was not done.
+    #[cfg(feature = "ui")] // the cache is, which passes recorded with our vertex programs need
     #[test]
     fn the_rims_are_ours_under_their_conditions() {
         let Ok(d) = std::env::var("PVRSP") else { return println!("SKIP: no PVRSP") };
