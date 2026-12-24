@@ -13,6 +13,9 @@
 //   b  the first queue's submit ended after our 3D, and copied T finished: every pixel as drawn from `new`;
 //   c  the ordinary submits on both queues end without an error, each in its usual time (three times that, or 2 ms more);
 //   d  no call of Vulkan's fails, and no fence ends with an error. The kernel's log is looked at from outside (vkl.sh); this program cannot vouch for it.
+// vkl1 (2026-12-24) ended in the first round: our 3D came 5.8 ms after our TA, not 0.3 to 0.5, past the executor's 5 ms. So here a job of ours has 30 ms from the end of what it waited for
+// (Vulkan shares the GPU; real hangs took 55 to 70), how long it took is always said, and the times of all of Vulkan's submits too, however a round ends. And the first round is done twice: first
+// with the first queue's submit sent only when our job is over (a control: that queue does not stand), then as it is meant. If only the second is slow, that submit is what our 3D waits behind.
 // Rounds of about 5, 20 and 66 ms, each only after a good one, each as long as the speed of the one before says. How long the first queue really stood is measured, and a round counts only from
 // 3, 14 and 60 ms on: less says nothing about 60. The first that is not good ends the program, and nothing is freed. No retry.
 //
@@ -30,9 +33,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 const USAGE: &str = "vk_long [--dry] PM4DIR DISPLAYDIR";
-/// What a round aims at, and how long the first queue must really have stood for it to count.
+/// What a round aims at, and how long the first queue must really have stood for it to count; 0: the control, where it does not.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const ROUNDS_MS: [(i64, i64); 3] = [(5, 3), (20, 14), (66, 60)];
+const ROUNDS_MS: [(i64, i64); 4] = [(5, 0), (5, 3), (20, 14), (66, 60)];
+/// How long a job of ours may take from the end of what it waited for, in microseconds. This tool's alone.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const LIMIT_US: u64 = 30_000;
 /// So much longer than our TA takes the long work must have been open when our kick returned, in microseconds.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const OPEN_US: i64 = 300;
@@ -382,7 +388,7 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
     let job = Ours { desc, snap, from: [(va, picture(1, vk.sampled.1.as_raw_fd(), uireplay::PAGES))], into: vk.target.1.as_raw_fd() };
 
     session(exec).map_err(ours)?;
-    let (mut drawn, mut ta) = (Vec::new(), 0);
+    let (mut drawn, mut ta, mut d3) = (Vec::new(), 0, 0);
     for k in 0..2 {
         sync(vk.reset(k).map_err(v)?).map_err(v)?;
         let t = job.lay(exec).map_err(ours)?;
@@ -391,7 +397,8 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
         let e = exec.ui_ends(t).ok_or_else(|| (3, "the kernel gave no times of our job".to_string()))?;
         exec.ui_release(t);
         ta = (e.ta as i64 - e.kicked as i64) / 1000;
-        println!("alone, from {}: TA {ta} us after the kick, 3D {} us", ["old", "new"][k], (e.d3 as i64 - e.kicked as i64) / 1000);
+        d3 = (e.d3 as i64 - e.kicked as i64) / 1000;
+        println!("alone, from {}: TA {ta} us after the kick, 3D {d3} us", ["old", "new"][k]);
         sync(vk.take().map_err(v)?).map_err(v)?;
         drawn.push((0..words).map(|i| vk.word(2, i)).collect::<Vec<u32>>());
     }
@@ -410,48 +417,54 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
     for (ms, least) in ROUNDS_MS {
         // Submits of at most 4 ms.
         let each = (speed.0 * 4000 / speed.1).clamp(1, 64) as usize;
-        println!("-- {ms} ms, {each} copies a submit");
+        println!("-- {ms} ms, {each} copies a submit{}", if least == 0 { "; control: the first queue's submit comes after our job" } else { "" });
         sync(vk.reset(0).map_err(v)?).map_err(v)?;
         let t = job.lay(exec).map_err(ours)?;
         let n = (speed.0 * 1000 * ms / speed.1).max(1) as usize;
-        let mut long = (0..n.div_ceil(each)).map(|i| vk.busy(each.min(n - i * each), i + 1 == n.div_ceil(each))).collect::<Result<Vec<_>, _>>().map_err(v)?;
-        let (last, take) = (long.pop().ok_or_else(|| (3, "no work".to_string()))?, vk.take().map_err(v)?);
-        let mut sent = None;
-        for r in long { let s = vk.send(r, None).map_err(v)?; sent.get_or_insert(s.at); }
+        let ready = (0..n.div_ceil(each)).map(|i| vk.busy(each.min(n - i * each), i + 1 == n.div_ceil(each))).collect::<Result<Vec<_>, _>>().map_err(v)?;
+        let mut take = Some(vk.take().map_err(v)?);
+        let sent = ready.into_iter().map(|r| vk.send(r, None)).collect::<Result<Vec<_>, _>>().map_err(v)?;
         // The fence of the last covers all sent to the queue before it.
-        let work = vk.send(last, None).map_err(v)?;
+        let (Some(begun), Some(work)) = (sent.first().map(|s| s.at), sent.last()) else { return Err((3, "no work".into())) };
+        let us = |t: u64| (t as i64 - begun as i64) / 1000;
         let open = work.file.as_ref().filter(|f| kernel.status(f.as_raw_fd()) == Some(0));
         let Some(file) = open else {
             println!("RESULT: SAYS NOTHING: the long work was over before our kick");
             return Ok(6);
         };
         let file = file.try_clone().map_err(|e| (3, e.to_string()))?;
+        let kicked = smelt_kmd::transport::monotonic_ns();
         exec.ui_kick_behind_another_driver(t, file).map_err(ours)?;
         // Whatever comes of the rest, ours is waited for first: it is on its way.
-        let fence = exec.ui_fence(t);
         // SAFETY: a dup made for the caller.
-        let first = fence.as_ref().map(|&f| vk.send(take, Some(unsafe { OwnedFd::from_raw_fd(f) })));
-        exec.ui_wait(t).map_err(ours)?;
-        let first = match first { Ok(s) => s.map_err(v)?, Err(e) => return Err((3, format!("our job's fence: {e:?}"))) };
+        let fence = exec.ui_fence(t).map(|f| unsafe { OwnedFd::from_raw_fd(f) });
+        let mine = fence.as_ref().ok().and_then(|f| f.try_clone().ok());
+        let first = match fence { Ok(f) if least > 0 => take.take().map(|r| vk.send(r, Some(f))), _ => None };
+        let waited = exec.ui_wait(t);
+        // Said first of all, however it ended.
+        println!("from the first submit of {n} copies: our kick at {} us, our 3D's fence {:?} us", us(kicked), mine.as_ref().and_then(|f| kernel.signalled_at(f.as_raw_fd())).map(us));
+        for (i, s) in sent.iter().enumerate() { println!("  second queue's submit {}: sent {} us, done {:?} us", i + 1, us(s.at), done_at(&kernel, s).map(us)) }
+        if let Some(s) = &first { println!("  first queue's submit: {:?}", s.as_ref().map(|s| (us(s.at), done_at(&kernel, s).map(us)))) }
+        waited.map_err(ours)?;
+        let first = match (first, take) { (Some(s), _) => s, (None, Some(r)) => vk.send(r, None), _ => Err("no submit for the first queue".into()) }.map_err(v)?;
         let end = done_at(&kernel, &first).map_err(v)?;
         let e = exec.ui_ends(t).ok_or_else(|| (3, "the kernel gave no times of our job".to_string()))?;
         exec.ui_release(t);
         let at = first.at;
-        let long = done_at(&kernel, &work).map_err(v)?;
+        let long = done_at(&kernel, work).map_err(v)?;
         vk.idle().map_err(v)?;
         let mut r = Round { open: (long as i64 - e.returned as i64) / 1000, began: (e.ta as i64 - long as i64) / 1000, after: (end as i64 - e.d3 as i64) / 1000, stood: (end as i64 - at as i64) / 1000, wanted: 1000 * least, new: 0, old: 0, other: 0, usual: vec![] };
         for i in 0..words {
             match vk.word(2, i) { w if w == drawn[1][i] => r.new += 1, w if w == drawn[0][i] => r.old += 1, _ => r.other += 1 }
         }
         for q in [0, 1, 0, 1, 0, 1] { r.usual.push((sync(vk.ordinary(q).map_err(v)?).map_err(v)?, usual[q])) }
-        let begun = sent.unwrap_or(work.at);
-        speed = (n as i64, ((long as i64 - begun as i64) / 1000).max(1));
-        stood.push(r.stood);
-        let us = |t: u64| (t as i64 - begun as i64) / 1000;
-        println!("the long work sent at 0, {n} copies, done {} us; our kick {} to {} us, TA ended {} us, 3D {} us, fences not done {}; the first queue's submit returned {} us, done {} us",
-            us(long), us(e.kicked), us(e.returned), us(e.ta), us(e.d3), e.waits, us(at), us(end));
+        speed = (n as i64, us(long).max(1));
+        if least > 0 { stood.push(r.stood) }
+        println!("our kick {} to {} us, TA ended {} us, 3D {} us, fences not done {}; from the long work's end to our 3D's: {} us, alone from the kick {d3} us; the first queue's submit returned {} us, done {} us",
+            us(e.kicked), us(e.returned), us(e.ta), us(e.d3), e.waits, (e.d3 as i64 - long as i64) / 1000, us(at), us(end));
         println!("{r:?}");
         match verdict(ta, &r) {
+            Shown::Good if least == 0 => println!("good: our job waited for Vulkan, both queues go on as usual"),
             Shown::Good => println!("good: our job waited for Vulkan, Vulkan's first queue stood {} us for our job, both queues go on as usual", r.stood),
             Shown::Nothing => { println!("RESULT: SAYS NOTHING: the long work was open for {} us after our kick, our TA takes {ta}; the first queue stood {} us, wanted {}", r.open, r.stood, r.wanted); return Ok(6) }
             Shown::Not(why) => { println!("RESULT: NOT GOOD at {ms} ms, after {stood:?} us: {}", why.join("; ")); return Ok(5) }
@@ -472,7 +485,9 @@ fn run() -> Result<i32, (i32, String)> {
     let make = || if is_dry.is_empty() { ReplayKicker::for_pm4(pm4, &base) } else { dry(pm4, &base) }.map_err(u);
     let shown = uireplay::second(&mut make()?, &Snapshot::load_tri(Path::new(display)).map_err(u)?, &mut |l| println!("{l}")).map_err(u)?;
     if shown.desc.layout.image_size != uireplay::PAGES || shown.desc.target.row_pitch() as usize != uireplay::ROW { return Err(u("refused: the display's job has a target of another size".into())) }
-    let exec = std::mem::ManuallyDrop::new(make()?.exec);
+    let mut exec = make()?.exec;
+    { let e = Arc::get_mut(&mut exec).ok_or_else(|| u("somebody else holds the executor".into()))?; (e.hang_us, e.total_us) = (LIMIT_US, LIMIT_US); }
+    let exec = std::mem::ManuallyDrop::new(exec);
     if !is_dry.is_empty() {
         // On the recorder, which says that each file has 1 MiB and that every fence is done: the job is laid out and sent, and a kick behind a file that is done is refused by name.
         let mut desc = shown.desc.clone();
