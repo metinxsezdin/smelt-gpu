@@ -1057,3 +1057,5 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *compiler/src/rimfrag.rs:* both, with 14 conditions of each draw. The discard's scales and the limit are among them. No picture yet.
 - *A program without a discard in the pipeline of one that has it:* the state does not tell them apart. capnext's d_no and d_yes differ in the program, one literal of four words with its transfer, bits 8 and 9 of the entry's word 2
   (which the rims have anyway, for their derivatives), and places. One pair of captures, without depth: that is all it stands on.
+- *Entry word 2, bits 0 and 1:* not "a DMA program is there", but the shared registers the DMAs fill, in units of 64: 1 in 2,503 captures (up to register 63), 2 in 61 (65 to 127 registers), 3 in 6 (129 and 131), and 2 in five
+  with just 64. All programs of ours stay below 64, so the 1 they have was right; more is refused by name now.

@@ -91,7 +91,7 @@ pub fn douti_block(issues: &[Issue]) -> Result<Vec<u32>, Error> {
 /// captures of cap23 and learn3-5 whose level comes from derivatives; the 22 with an explicit level have bit 8). Only tests call this.
 /// The fragment entry of the PDS indirect-state heap (16 bytes at 0xed00000000 + 16 x the st+0x14 index):
 /// word 0 = the per-pixel DOUTU block >> 4; word 1 = the uniform DMA program's code >> 8 (0 if none); word 2 =
-/// bit 0 (DMA program present) | bit 8 (always) | ceil(iterated components / 4) << 10 | iterator data words / 4 << 22 |
+/// bits 0 and 1 (the shared registers its DMAs fill, in units of 64 begun: 1 in 2,503 captures up to register 63, 2 up to 127, 3 up to 131; 1 here, so never more than 64; 0 without a DMA) | bit 8 (always) | ceil(iterated components / 4) << 10 | iterator data words / 4 << 22 |
 /// DMA data words / 4 << 27; word 3 = the iterator block address (0 if none).
 /// [fit f00, b24, b28; held out f07, b25, b26, b27, b30, b31, b32]
 pub fn indirect_entry(
