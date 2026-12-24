@@ -558,7 +558,7 @@ pub const PUSHED_BYTES: u64 = 0x1_0000;
 
 /// A buffer of the general heap above this is a block that several draws share, not one of the draw's: the runtime's ring has 32 chunks in one of 2 MiB,
 /// each another command buffer's. Such a one is never taken whole, whichever range leads into it (there: `Reach`'s look at what a pushed pointer names). (ring1, 2026-12-24: taken so, the screen's session could not hold it, and no frame was
-/// drawn. Until 9eef24e a grab had no room to read it, and it came as the pages of [`PUSHED_BYTES`].) The draws' own were 0x20000 at most in every grab.
+/// drawn. Until 14b7022, which reads all of what `find` asks for, it came as the pages of [`PUSHED_BYTES`].) The draws' own were 0x20000 at most in every grab.
 const LONG_BUFFER: u64 = 0x4_0000;
 
 /// The buffer addresses the kick's draw is pushed: the 64-bit words between the state buffer's start and the state block that

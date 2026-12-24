@@ -204,12 +204,12 @@ R2's open points, to settle before its patch is written:
   Vulkan's swapchain stays alive throughout, so the next frame is simply its own.
 - The log each 100 frames: frames from the ring, frames without a free slot, buffers beside the window's (whose number we then know), out now and at most.
 - **R1 as built:** the table is `platform/src/ring.rs`, tested on the Mac against a fake platform (1,000 frames, releases out of order, twice and late, a reader deleted with buffers out, no free slot, another size or layout,
-  a fault). `hybrid-lib/src/reader.rs` answers five of the eight calls (new reader, acquire, buffer, delete image, delete reader); the other three need nothing. Not tested offline: whether `AHardwareBuffer_allocate` gives this process the
-  reader's layout (another one turns the ring off, by name), and how the app and the compositor take two families of buffers in turn.
+  a fault). `hybrid-lib/src/reader.rs` answers five of the eight calls (new reader, acquire, buffer, delete image, delete reader); the other three need nothing. `AHardwareBuffer_allocate` gives the reader's layout (ring1:
+  780x1740, rows of 800, format 1, usage 0xb03, as the window's). Still open: how many buffers the window has, and how the app and the compositor take two families of buffers in turn.
 - **ring1 (2026-12-24, 35 s): no fault of the ring's, and no frame.** The first kick ended the screen's session: `session: buffer 0x8002386000`, a buffer of 2 MiB where a session holds 1 MiB at most.
   It is a block of the runtime's ring, 32 chunks of 64 KiB of different command buffers; our draw is pushed the address of its first one, "the zero range", of which no load reads more than 16 bytes
-  [C metal2vulkan-runtime/src/ring.rs, module text and CHUNK, BLOCK]. In shadow131 and 132 it came as that chunk's 16 pages. Since 9eef24e (2026-12-22 21:32, after both) the grab can read the block, and `vcown` then took it whole.
-  `SMELT_SCREEN` without the ring failed the same way since then; nobody had run it. Cure: a buffer above 256 KiB in the general heap never comes whole, only the draw's own ranges and the pushed chunk; and what a session cannot hold is refused by
+  [C metal2vulkan-runtime/src/ring.rs, module text and CHUNK, BLOCK]. In shadow131 and 132 it came as that chunk's 16 pages. Since 14b7022 (2026-12-22 21:54, after both) the grab reads all of a long buffer that `vcown` asks for, and `vcown` then took the block whole.
+  `SMELT_SCREEN` without the ring would fail the same way since then; ring1 is the first screen run after it (of 94 with kept arguments). The placing notes agree: 130 in ring1, 145 in shadow131: 16 pages for one record. Cure: a buffer above 256 KiB in the general heap never comes whole, only the draw's own ranges and the pushed chunk; and what a session cannot hold is refused by
   name before there is a connection, so such a frame is Vulkan's and the ring stays on. The session's check itself is as strict as before.
 - **The first run:** `ALONE=0 MARK=1`, so that any frame the ring misses is a whole picture of Vulkan's. It must show:
   500 frames in a row from the ring, 0 unknown releases, 4 screenshots with iOS's picture and the green mark, crash 0; then the app closed and opened once with pictures out.

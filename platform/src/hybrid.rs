@@ -1943,8 +1943,9 @@ pub(crate) mod tests {
         let (mut side, mut plain) = (Side::new(&pm4, &Arc::new(found)), Side::new(&pm4, &Arc::new(without)));
         let (mut k, kicks) = kicker(&pm4);
         for i in 1..4 {
-            let list = Pass { ids: 1000 * i, offset: 16 * i, junk: i as u8, ..pass() }.list();
-            let (job, same) = (side.frame(&list), plain.frame(&list));
+            // A list each: a frame's bytes are taken out of it.
+            let list = || Pass { ids: 1000 * i, offset: 16 * i, junk: i as u8, ..pass() }.list();
+            let (job, same) = (side.frame(&list()), plain.frame(&list()));
             assert!(job.snap.bufs == same.snap.bufs && job.snap.parts == same.snap.parts && job.changes == same.changes, "frame {i}: the block changes the job");
             use crate::iosgpu::Kicker;
             k.set_format(job.format).unwrap();
