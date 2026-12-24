@@ -598,3 +598,31 @@ has is patched (Mac: 1/10 of making and checking), its buffers lie in place and 
 quicker, or made before the turn begins, not the small ones.
 
 **What the figures rest on:** the costs are medians of jobs by copies and of turns on the phone, by draws, on a thread that mostly had slept; patching is a ratio measured on the Mac (1/10), buffers in place are supposed; the share of kept shapes is of the calls alone. The GPU's own time is not in here, nor what a changed source costs. One recording, of 2026-12-17.
+
+**The row on more threads, and begun at the commit: expected before it was counted (2026-12-24).** The coordinator's two questions; paper alone, no code.
+
+*(a) Can the passes of a row be made at once?* By reading the code:
+- **Making is free of the others:** `uipass::build` takes the base, the pipelines and the pass by shared reference and gives a job of its own. Checking the same.
+- **A kept job is not:** `Kept::patch` changes its template in place, and a chain's levels are passes of one shape, one behind the other. So each thread needs templates of its own, or a shape's passes stay with one thread.
+- **Shared, and to be written by one alone:** the session (which slot, `lay`, `kick`), the pipelines' table when a pass brings a new pipeline (`Pipes::add` places programs in the GPU's memory), the kept copies of sources and the buffers' pages, which are caches of one thread today. A pass that needs a new pipeline breaks the row anyway.
+- **In order:** the kicks, by one thread, for a later pass samples what an earlier one drew, and the GPU runs them in the order they come. What a job *is* does not depend on that order: it names addresses. So a slot's address has to be given to each pass before the making begins, in the row's order, by one thread.
+
+*(b) What is not final at the commit?*
+- Final: the calls, the buffers' bytes (Metal's rule: the CPU leaves them alone from the commit until the command buffer completed), pipelines, samplers, sizes, addresses of textures in place.
+- Not final, and of no matter to the making: the texels of any texture, for the job names their address alone. Whether a kept copy of a source is stale: known only with the signal; it decides whether the row is kicked, not what it is.
+- Not final and it matters: which copy a source is read from, if it is copied ahead of the turn. Its place is chosen as the turn is encoded, before the commit, so it is known by then.
+- Before the commit, at a pass's end, the bytes may still change: no earlier than the commit.
+So all of a row can be made between its commit and Vulkan's signal; what is left after the signal is the ask, the first kick and the kicks.
+
+*How it is counted:* each pass costs what it cost above (kept, buffers in place). Makers take the passes by their cost, the largest first. One thread kicks in the row's order, 35 us each, a pass no sooner than it is made; the ask, the wait and the first kick (1.1 ms in all) stand before the first. Waking a second or third thread: 50 us each, supposed.
+Begun at the commit: the makers have the time the signal takes after it, 1,958 us (`comes`, median of step3k), ahead.
+
+| a row, ms: median (90 %) | expected |
+|---|---|
+| 1 thread | 4.6 (8.3), as above |
+| 2 threads | 3.3 (5.6) |
+| 3 threads | 3.1 (5.4): the large pass of 4.2 ms cannot be split, so the third hardly helps |
+| 1 thread, begun at the commit | 2.8 (6.4) |
+| 2 threads, begun at the commit | 1.8 (3.7) |
+
+**What would decide:** if two threads bring less than a fifth, they are not worth their locks, and beginning early is all. If a row begun at the commit on one thread stays under 4 ms for 9 of 10 rows, threads are not needed for the first step.
