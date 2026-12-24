@@ -263,7 +263,7 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
     let (mut fetch, mut at) = (Vec::new(), 0u16);
     for (&location, &m) in &most {
         let least = if half(location) { m / 2 + 1 } else { m + 1 };
-        let words = l.attr_words.iter().find(|a| a.0 == location).map_or(if location == crate::lower::MASK_LOCATION { 4 } else { least }, |a| a.1);
+        let words = l.attr_words.iter().find(|a| a.0 == location).map_or(if location == crate::lower::MASK_LOCATION || location == crate::passes::TABLE_LOCATION { 4 } else { least }, |a| a.1);
         if words < least || words > 4 { return Err(no(format!("attribute {location} of {words} words"))) }
         fetch.push(AttrFetch { location, ao: at, words });
         at += words as u16;
@@ -391,6 +391,31 @@ pub fn select(f: &Func, l: &Layout) -> Result<General, Error> {
         words.push(END);
         Ok(General { words, items, fetch: fetch.clone(), registers: at as u8, doutu_hi: high(temporaries), block: block.clone(), outputs: n, varyings: varyings.clone() })
     })?
+}
+
+/// Whether the program of `words` puts the high half of register V(`from`) into output `slot`, by the one group right before that output and nothing else: read by making each such pair of groups
+/// and comparing, so what is not exactly one is none.
+pub fn moves_high_half(words: &[u32], from: u8, slot: u8) -> bool {
+    let mut groups: Vec<&[u32]> = Vec::new();
+    let mut at = 0;
+    for (i, w) in words.iter().enumerate() { if w >> 31 == 1 { groups.push(&words[at..=i]); at = i + 1 } }
+    // An output's marks, waits and end say nothing of what it moves.
+    const REST: u32 = 0xff << 16 & !(1 << 18 | 1 << 19) | 3 << 24;
+    let mut found = 0;
+    for (i, g) in groups.iter().enumerate() {
+        let [w] = g else { continue };
+        for d in 0..=TOP {
+            for turn in 1..=3 {
+                let Ok(o) = crate::vertex::group(slot, crate::vertex::Src::R(d), turn, false) else { continue };
+                if (w ^ o) & !REST != 0 { continue }
+                let mark = match (w >> 16 & 1, w >> 17 & 1) { (1, 0) => 0, (0, 1) => 1, _ => return false };
+                let made = |wait| Group { kind: Kind::Half { high: true }, a: None, b: None, c: Some(Reg::V(from)), neg_a: false, neg_c: false, abs_c: false, d: Reg::V(d), mark: Some(mark), wait, hand_b: false }.words();
+                if i == 0 || ![None, Some(1), Some(2), Some(3)].into_iter().any(|x| made(x).is_ok_and(|m| m == groups[i - 1])) { return false }
+                found += 1;
+            }
+        }
+    }
+    found == 1
 }
 
 /// The start's high word for so many temporaries: they come in twos (0 to 3 temporaries in the 411 captured vertex

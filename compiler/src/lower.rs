@@ -832,6 +832,7 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
     for ob in &e.ep.outputs {
         let o = match &ob.role {
             OutputRole::Position { .. } => Output::Position,
+            OutputRole::PointSize => Output::PointSize,
             OutputRole::VertexOutput(k) => Output::Varying { key: key(&k.0) },
             OutputRole::RenderTarget {
                 attachment,
@@ -1426,10 +1427,16 @@ fn lower_inner(e: &Entry, mut collect: Option<&mut Vec<String>>) -> Result<Func,
                             let Some(o) = outs.get(&field).cloned() else {
                                 continue;
                             };
-                            let Some(LV::Val(x)) = x else {
-                                return Err(unsup(format!(
-                                    "output field {field} is undef or not a plain value"
-                                )));
+                            let x = match x {
+                                Some(LV::Val(x)) => x,
+                                // A field a vertex function leaves out: undefined components, which a selector refuses unless nobody reads them and they are dropped.
+                                None if cx.f.stage == Stage::Vertex => {
+                                    let Type::Function { ret, .. } = cx.ty(func.ty) else { return Err(Error::Invalid("entry type is not a function".into())) };
+                                    let ty = match cx.ty(*ret) { Type::Struct { fields, .. } => *fields.get(field as usize).ok_or_else(|| Error::Invalid("output field".into()))?, _ => *ret };
+                                    let ty = cx.our_ty(ty)?;
+                                    cx.f.push(ty, Op::Const(vec![None; ty.lanes.max(1) as usize]))
+                                }
+                                _ => return Err(unsup(format!("output field {field} is undef or not a plain value"))),
                             };
                             cx.f.push(
                                 Ty::NONE,

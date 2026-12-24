@@ -65,6 +65,8 @@ pub enum Input {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Output {
     Position,
+    /// `[[point_size]]`, a statement about points: no selector takes it, and a pass without points may drop it (`vertex::without_point_size`).
+    PointSize,
     Varying { key: String },
     Color { target: u32 },
 }
