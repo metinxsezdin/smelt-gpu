@@ -12,6 +12,8 @@ pub mod matrixfrag;
 pub mod pair;
 pub mod passes;
 pub mod blurfrag;
+pub mod lumafrag;
+pub mod rimfrag;
 pub mod captured;
 pub mod dither;
 pub mod pathfrag;

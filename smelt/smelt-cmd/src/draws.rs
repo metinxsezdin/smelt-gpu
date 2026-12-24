@@ -415,6 +415,8 @@ pub fn frag_job(j: &FragJob) -> Result<DrawProg, String> {
 pub enum ConstSrc {
     F32 { binding: u32, byte: u32 },
     HalfToF32 { binding: u32, byte: u32 },
+    /// Worked out of one buffer's constants: [`Made::of`].
+    Made { binding: u32, made: Made },
     /// A constant of the shader (f32 bits), no buffer read.
     Bits(u32),
     /// `set[0]` if a bit of `mask` is set in the 8-, 16- or 32-bit integer there, else `set[1]`.
@@ -433,6 +435,66 @@ pub struct BoundBuf<'a> {
     /// The GPU may write this buffer (compute / blit destination, render target, or a shader store through a writable
     /// argument): its contents at commit are not what the GPU would read.
     pub gpu_writable: bool,
+}
+
+/// Calculations with constants of a draw, by the bytes of their operands in one buffer. Each step is rounded to f32 as iOS's live programs do it (SOLVER-NOTES, 2026-12-24: luma_boost, the four rims), a reciprocal once and
+/// exactly: whether the GPU's own is the nearest f32 is not known, so there the last bit may be another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    /// The product of two halves, rounded to a half (ties to even).
+    Product([u32; 2]),
+    /// 1 / a of a half.
+    Over(u32),
+    /// 1 / max(1 - a, .0001) of a half.
+    OverRest(u32),
+    /// 1 + a of a half.
+    OneMore(u32),
+    /// iOS's rounded corner, of three floats there: its kind where x and where y is the larger, and its radius. How far it reaches: 1.5287 radii.
+    CornerReach(u32),
+    /// 1 over that.
+    OverCornerReach(u32),
+    /// How far the box is drawn in: between that and the radius, by the larger of the two kinds.
+    CornerInset(u32),
+}
+
+impl Made {
+    /// The value; None if it is not finite, or if a product to a half is not 0 and less than the least ordinary half: what the GPU makes of those is not known.
+    pub fn of<E>(&self, half: &dyn Fn(u32) -> Result<f32, E>, float: &dyn Fn(u32) -> Result<f32, E>) -> Result<Option<f32>, E> {
+        const TINY: f32 = f32::from_bits(0x38d1_c000); // the half .00010001659, as the programs have it
+        let reach = |at: u32| -> Result<f32, E> { Ok(float(at + 8)?.abs() * f32::from_bits(0x3fc3_ab4b)) };
+        let x = match *self {
+            Made::Product([a, b]) => return Ok(half_product(half(a)?.to_bits(), half(b)?.to_bits()).map(f32::from_bits)),
+            Made::Over(a) => 1.0 / half(a)?,
+            Made::OverRest(a) => {
+                let rest = 1.0 - half(a)?;
+                // max would hide a NaN
+                if rest.is_nan() { return Ok(None) }
+                1.0 / rest.max(TINY)
+            }
+            Made::OneMore(a) => half(a)? + 1.0,
+            Made::CornerReach(at) => reach(at)?,
+            Made::OverCornerReach(at) => 1.0 / reach(at)?,
+            Made::CornerInset(at) => {
+                let (x, y, radius) = (float(at)?, float(at + 4)?, float(at + 8)?.abs());
+                if x.is_nan() || y.is_nan() { return Ok(None) }
+                let kind = x.max(y);
+                kind.mul_add(radius, (1.0 - kind) * reach(at)?)
+            }
+        };
+        Ok(x.is_finite().then_some(x))
+    }
+}
+
+/// Two halves, as f32 bits: their product rounded once to a half, ties to even, as f32 bits. None for one that is not finite, or not 0 and less than the least ordinary half: what the GPU makes of
+/// those is not known.
+pub fn half_product(a: u32, b: u32) -> Option<u32> {
+    // 11 bits by 11 bits: exact in f32
+    let x = f32::from_bits(a) * f32::from_bits(b);
+    if x == 0.0 { return Some(x.to_bits()) }
+    let w = x.to_bits();
+    let (rest, low) = (w & 0x1fff, w & !0x1fff);
+    let r = f32::from_bits(low + if rest > 0x1000 || rest == 0x1000 && low & 0x2000 != 0 { 0x2000 } else { 0 });
+    (r.is_finite() && x.abs() >= f32::from_bits(0x3880_0000) && r.abs() <= 65504.0).then_some(r.to_bits())
 }
 
 /// IEEE half -> float, exact (every half is a float): zeros, subnormals (renormalised), infinities, NaNs (payload
@@ -468,6 +530,13 @@ pub fn commit_const_block<'a>(b: &ConstBlock, bound: &dyn Fn(u32) -> Option<Boun
         let (binding, byte, size) = match *w {
             ConstSrc::F32 { binding, byte } => (binding, byte, 4usize),
             ConstSrc::HalfToF32 { binding, byte } => (binding, byte, 2usize),
+            ConstSrc::Made { binding, made } => {
+                // each operand by the rules of a single one
+                let one = |src| commit_const_block(&ConstBlock { words: vec![src] }, bound).map(|w| f32::from_bits(w[0]));
+                let x = made.of(&|byte| one(ConstSrc::HalfToF32 { binding, byte }), &|byte| one(ConstSrc::F32 { binding, byte }))?;
+                out.push(x.ok_or_else(|| format!("refused: word {i}: {made:?} is no ordinary number"))?.to_bits());
+                continue;
+            }
             ConstSrc::Bits(x) => {
                 out.push(x);
                 continue;
@@ -754,6 +823,61 @@ pub fn layout_prog_opt(draws: &[DrawIn], ext: &[DrawExt], pipes: &[Pipe], p: &Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_product_of_halves_is_the_nearest_half() {
+        let one = |h: u16| f32::from_bits(half_to_f32(h));
+        let mut n = 0;
+        for a in (0u16..0x7c00).step_by(37) {
+            for b in (0x0011u16..0x7c00).step_by(151) {
+                let x = one(a) as f64 * one(b) as f64;
+                let got = half_product(half_to_f32(a), half_to_f32(b));
+                if x == 0.0 { assert_eq!(got, Some(0)); continue }
+                if x < 2f64.powi(-14) { assert_eq!(got, None, "{a:#x} {b:#x}"); continue }
+                // the two halves around it, by a search over all of them in order
+                let up = (0u16..0x7c00).collect::<Vec<_>>().partition_point(|&h| (one(h) as f64) < x) as u16;
+                if up >= 0x7c00 { assert_eq!(got, None, "{a:#x} {b:#x}"); continue }
+                let (d, e) = (up - 1, up);
+                let (l, r) = (x - one(d) as f64, one(e) as f64 - x);
+                let want = if l < r || l == r && d & 1 == 0 { d } else { e };
+                assert_eq!(got, Some(half_to_f32(want)), "{a:#x} {b:#x}");
+                assert_eq!(half_product(half_to_f32(a | 0x8000), half_to_f32(b)), Some(half_to_f32(want | 0x8000)));
+                n += 1;
+            }
+        }
+        assert!(n > 50_000, "{n}");
+        assert_eq!((half_product(half_to_f32(0x7c00), half_to_f32(0x3c00)), half_product(half_to_f32(0x7e00), half_to_f32(0x3c00))), (None, None));
+    }
+
+    #[test]
+    fn a_product_in_a_block() {
+        let b1 = [0x00u8, 0x3c, 0x00, 0x40, 0x9a, 0x39, 0x01, 0x00]; // 1, 2, 0.7001953125, the least half of all
+        let bound = |i: u32| (i == 1).then(|| BoundBuf { bytes: &b1, gpu_writable: false });
+        let c = |bytes| commit_const_block(&ConstBlock { words: vec![ConstSrc::Made { binding: 1, made: Made::Product(bytes) }] }, &bound);
+        assert_eq!((c([4, 0]).unwrap(), c([4, 2]).unwrap()), (vec![0.7001953125f32.to_bits()], vec![1.400390625f32.to_bits()]));
+        assert!(c([6, 0]).unwrap_err().contains("no ordinary half") && c([5, 0]).unwrap_err().contains("aligned") && c([0, 8]).unwrap_err().contains("outside"));
+    }
+
+    #[test]
+    fn what_a_corner_makes_of_its_constants() {
+        let mut b = vec![0u8; 24];
+        for (i, x) in [0.0f32, 1.0, -10.0].iter().enumerate() { b[4 * i..4 * i + 4].copy_from_slice(&x.to_le_bytes()) }
+        b[12..14].copy_from_slice(&0x4800u16.to_le_bytes()); // 8
+        b[14..16].copy_from_slice(&0x3800u16.to_le_bytes()); // .5
+        b[16..18].copy_from_slice(&0x3c00u16.to_le_bytes()); // 1
+        b[20..24].copy_from_slice(&f32::NAN.to_le_bytes());
+        let bound = |i: u32| (i == 1).then(|| BoundBuf { bytes: &b, gpu_writable: false });
+        let c = |made| commit_const_block(&ConstBlock { words: vec![ConstSrc::Made { binding: 1, made }] }, &bound).map(|w| f32::from_bits(w[0]));
+        assert_eq!((c(Made::Over(12)).unwrap(), c(Made::OneMore(12)).unwrap(), c(Made::OverRest(14)).unwrap()), (0.125, 9.0, 2.0));
+        // 1 - 1: held to the least the programs divide by
+        assert_eq!(c(Made::OverRest(16)).unwrap(), 1.0 / f32::from_bits(0x38d1_c000));
+        let reach = 10.0 * f32::from_bits(0x3fc3_ab4b);
+        assert_eq!((c(Made::CornerReach(0)).unwrap(), c(Made::OverCornerReach(0)).unwrap()), (reach, 1.0 / reach));
+        // of kind 1 the radius itself
+        assert_eq!(c(Made::CornerInset(0)).unwrap(), 10.0);
+        // the last of the three is no number; a half of 0; three floats of which one lies outside
+        assert!(c(Made::CornerReach(12)).unwrap_err().contains("no ordinary number") && c(Made::Over(18)).unwrap_err().contains("no ordinary number") && c(Made::CornerInset(16)).unwrap_err().contains("outside"));
+    }
+
     #[test]
     fn half_conversion() {
         for (h, f) in [(0u16, 0.0f32), (0x8000, -0.0), (0x3c00, 1.0), (0xc000, -2.0), (0x3555, 0.333251953125), (0x7bff, 65504.0),

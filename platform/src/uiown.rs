@@ -868,6 +868,14 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
             let (binding, byte, half) = match *b {
                 BlockWord::F32 { binding, byte } => (binding, byte, false),
                 BlockWord::HalfToF32 { binding, byte } => (binding, byte, true),
+                BlockWord::Made { binding, made } => {
+                    let Some(i) = field(&|k| matches!(k, Kind::Buffer { slot, .. } if slot == binding)) else { return no("the buffer of a constant that is worked out is not described") };
+                    let a = (push[i] as u64 | (push[i + 1] as u64) << 32).wrapping_add(1 << 31);
+                    let word = |byte: u32| rd((a + byte as u64) & !3, 1).map(|w| w[0]).ok_or(());
+                    let there = crate::pvrtex::made_of(made).of(&|b| word(b).map(|w| f32::from_bits(smelt_cmd::draws::half_to_f32((w >> (8 * ((a + b as u64) & 2))) as u16))), &|b| word(b).map(f32::from_bits));
+                    if there.ok().flatten().map(f32::to_bits) != Some(*x) { return no("a constant is not what its buffer's make") }
+                    continue;
+                }
                 BlockWord::Bits(b) => {
                     if *x != b { return no("a constant is not the shader's") }
                     continue;

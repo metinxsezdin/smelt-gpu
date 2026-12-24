@@ -1032,3 +1032,28 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
   bank (1, 0) with the third bit read; R3 a reciprocal takes its operand from X (bits 27, 29) and puts its result there (23, 26); R4 bit 30 is the 16 of its result register; R5 (13, 45, 49) a sum that asks whether it is
   above 0. Another place, no second value or another operand in R1 spoils both programs. Readings until captures of our own show them: caprims asks.
 - *caprims:* 8 shaders and the control, compile only: each of the two in two forms without the discard for the common constants, b20a27 whole, one rim, four presses, comparisons that choose.
+
+## 2026-12-24: caprims read; caprims2 prepared
+- *Ran at 15:05,* 9 of 9, control word for word. **By the frozen reader (a504168) no form of the rims is good;** `press` is. R1 to R4 stand in no program of ours but R2 and R5 once each in c_v and c_k: they stay readings.
+- *By a second reader, written after the captures were seen:* `b_all` is iOS's in all four channels around the overlay's strength; inside it the v form keeps halves iOS leaves out. `b_k`'s strength is iOS's but for the width written
+  as 1.0, which the vendor multiplies out; `c_k`'s distance, polynomial and all, is iOS's. Without the branch on the limit, y a + (1 - a) e becomes (y - e) a + e.
+- *Size:* ours has 304 to 461 words, iOS's b20a27 585: constants alone are worked out once a draw.
+- caprims2 (gencaprims.py second): 7 shaders and the control, these put together.
+
+## 2026-12-24: caprims2 read: one rounding is left; caprims3 prepared
+- *Ran at 15:13,* 8 of 8, control word for word. **By the frozen reader (0f832ab) no form is good.**
+- *By a reader that knows two things more* (the marks if .. join; bit 64, the 128 of operand A's shared register: nine groups, registers 128 and 130, where the block has the number): `b_if`, `b_two` and `c_if` are iOS's b20a27 and
+  80d4bb in all four channels but for one kind of place. In r3' + r1 and r4' + r2 iOS's program rounds the last product of r1 (r2) first, for there it is multiplied by a reciprocal that is 1; ours makes product and sum in one step.
+  With these two products rounded in the captured expressions `b_if` and `c_if` match: 58 and 72 places, every number found in the block, and what each constant register must hold is known.
+- *Size:* 315 and 447 words; iOS's b20a27 has 585. A quarter to a half of the work is gone, by what never changes and by what is worked out once a draw.
+- *caprims3* asks the vendor for these two roundings, by a mark on the products or on the sums. If neither works, the two steps are parted by hand. No further package.
+
+## 2026-12-24: caprims3 read: iOS's four rims in our own GLSL, GOOD by the frozen bar
+- *Ran at 15:36,* 5 of 5, control word for word (a first try at 15:33 lost its answer on the link and says nothing). **`b_s` is iOS's b20a27 and `c_s` iOS's 80d4bb,** by the frozen reader (ea54645): all four channels, every rounding,
+  58 and 72 places, all 2 and 11 numbers in the block; for draws with the common constants and without the discard. 316 words for iOS's 585, and 449 for 726. The mark NoContraction on the two sums did it; on the products (`_m`) not.
+- *Packed for our draws* (rimpack.py): 34 and 39 words a draw, and 6 and 15 numbers that never change, for which a condition holds the scales, the limit and the softness; the matrix as iOS's own halves. iOS's push
+  block is 84 bytes there, so 40 words are free. The packed programs are read as iOS's once more, each register against what the block holds.
+  Reciprocals of constants are made by the CPU, exactly rounded; the GPU's may differ in the last bit.
+- *compiler/src/rimfrag.rs:* both, with 14 conditions of each draw. The discard's scales and the limit are among them. No picture yet.
+- *A program without a discard in the pipeline of one that has it:* the state does not tell them apart. capnext's d_no and d_yes differ in the program, one literal of four words with its transfer, bits 8 and 9 of the entry's word 2
+  (which the rims have anyway, for their derivatives), and places. One pair of captures, without depth: that is all it stands on.

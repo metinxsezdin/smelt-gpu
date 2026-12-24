@@ -81,11 +81,26 @@ pub fn write_entries(heap: &smelt_kmd::TextureStateHeap<'_>, d: &TexturedDraw) -
     heap.write(d.sampler_va, &d.sampler).map_err(|e| e.to_string())
 }
 
+/// The compiler's names of what is worked out of a draw's constants, and the command side's.
+pub fn made_of(m: smelt_shaderc::isel::Made) -> draws::Made {
+    use smelt_shaderc::isel::Made as M;
+    match m {
+        M::Product(x) => draws::Made::Product(x),
+        M::Over(x) => draws::Made::Over(x),
+        M::OverRest(x) => draws::Made::OverRest(x),
+        M::OneMore(x) => draws::Made::OneMore(x),
+        M::CornerReach(x) => draws::Made::CornerReach(x),
+        M::OverCornerReach(x) => draws::Made::OverCornerReach(x),
+        M::CornerInset(x) => draws::Made::CornerInset(x),
+    }
+}
+
 /// Maps one compiler constant-block word (`isel::BlockWord`) to the command side's `draws::ConstSrc`.
 pub fn const_src(w: BlockWord) -> ConstSrc {
     match w {
         BlockWord::F32 { binding, byte } => ConstSrc::F32 { binding, byte },
         BlockWord::HalfToF32 { binding, byte } => ConstSrc::HalfToF32 { binding, byte },
+        BlockWord::Made { binding, made } => ConstSrc::Made { binding, made: made_of(made) },
         BlockWord::Bits(x) => ConstSrc::Bits(x),
         BlockWord::Flag { binding, byte, bits, mask, set } => ConstSrc::Flag { binding, byte, bits, mask, set },
     }
