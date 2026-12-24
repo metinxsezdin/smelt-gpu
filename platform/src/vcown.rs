@@ -52,8 +52,10 @@ const IMGSTATE: u64 = 0xf0_4000_0000;
 const IND: u64 = 0xed_0000_0000;
 const TEXSTATE: u64 = 0xf0_0000_0000;
 const USC_END: u32 = 0x8000_031c;
-/// The last group of a vertex program, where zeros follow. All four words 0x8000031c with bits 10 and 11 end programs; 0x80000f1c, with both, ends two
-/// of the 61 vertex programs of iOS's passes in the recorded grabs (shadow103), and zeros follow it in all 167 places it is in.
+/// The other three: 0x8000031c with bits 10 and 11. Each ends a program whatever lies behind it: mostly zeros, but where the driver put the program into memory it
+/// used before, what is left of an older one. Of the 471 different programs in 860 kept compiles 30 were read past such a word, and all 30 end there: 28 stand whole
+/// elsewhere, word for word, and behind the other two lies the tail of an older program of the same length (2026-12-24). Read on, a shared program ran into the pixel
+/// program 0x100 behind its start (own8: "program blocks overlap", 944 passes).
 const USC_LAST: [u32; 3] = [0x8000_071c, 0x8000_0b1c, 0x8000_0f1c];
 const HI: [u64; 7] = [0x80, 0xda, 0xe0, 0xeb, 0xec, 0xed, 0xf0];
 const MASK40: u64 = 0xff_ffff_ffff;
@@ -263,7 +265,7 @@ impl<'a> Reach<'a> {
     fn usc_len(&self, a: u64) -> u64 {
         // The longest program seen is a glass background's, over 2 KiB.
         let ws = w(self.s, a, 0x4000).unwrap_or_default();
-        let end = |i: usize| ws[i] == USC_END || (USC_LAST.contains(&ws[i]) && (i + 1 == ws.len() || ws[i + 1] == 0));
+        let end = |i: usize| ws[i] == USC_END || USC_LAST.contains(&ws[i]);
         let gap = ws.windows(8).position(|w| *w == [0; 8]).unwrap_or(ws.len());
         4 * (0..gap).find(|&i| end(i)).map_or(ws.len().min(512), |i| i + 1) as u64
     }
@@ -644,11 +646,16 @@ fn find_draw(v: &Snapshot, textures: bool) -> Result<VendorFound, String> {
     // The rest reads the stream at STREAM, where `place` also puts it.
     let words = rd(v, stream, 34)?;
     let mut v = v.clone();
-    let Some((i, at)) = v.find(STREAM, 34) else {
-        missed(STREAM, 34);
-        return Err("vendor: no buffer at 0xeb00002000".into());
-    };
-    v.bufs[i].words[at..at + 34].copy_from_slice(&words);
+    match v.find(STREAM, 34) {
+        Some((i, at)) => v.bufs[i].words[at..at + 34].copy_from_slice(&words),
+        // The process's first stream was there. The driver gives its buffer back at some point, and from then on no grab has it (set6, 2026-12-24: 17 grabs in a
+        // row, 16,045 passes refused). The programs' pointers are read from this draw's stream alone, so a page of our own will do.
+        None if !textures => v.bufs.push(Buf { va: STREAM, flags: ZERO_FLAGS, words: words.iter().copied().chain(std::iter::repeat(0)).take(0x400).collect() }),
+        None => {
+            missed(STREAM, 34);
+            return Err("vendor: no buffer at 0xeb00002000".into());
+        }
+    }
     let mut f = find_at_stream(&v)?;
     // `find_at_stream`'s texture address comes from a scan for the vcomp layout: not used here.
     f.tex_state_va = None;
@@ -730,7 +737,15 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
         .or_else(|| ranges.iter().find(|r| r.start == shared_at))
         .or_else(|| ranges.iter().find(|r| r.why == "VDM w0-6 shared PDS data"))
         .ok_or_else(|| format!("vendor: shared PDS data not reached (shared_at={shared_at:#x}, vdm4={:#x})", vdm[4]))?;
-    let pds_page = rd(v, PDS_PAGE, 0x200 / 4)?;
+    // The first page of PDS data and the word at 0xda0001f080 are those of the process's first jobs. The driver gives them back at some point, and from
+    // then on no grab has them (all3, all7; ui4 to ui8 lost their grabs so). A draw whose own data lies elsewhere needs neither: `find_programs` takes
+    // them only where they are there. What such a draw does not have is missing in the compile, not zero.
+    let programs = !LONG.with(|l| l.get());
+    let old = |a: u64, n: usize| match rd(v, a, n) {
+        Err(_) if programs && !ranges.iter().any(|r| r.start < a + 4 * n as u64 && a < r.end) => Ok(Vec::new()),
+        r => r,
+    };
+    let pds_page = old(PDS_PAGE, 0x200 / 4)?;
     let mut pds_data = Vec::new();
     if shared_at.checked_sub(PDS_PAGE).ok_or_else(|| format!("vendor: shared PDS data {shared_at:#x} below the PDS data page"))? >= 0x200 {
         for r in ranges.iter().filter(|r| (PDS_PAGE..PDS_PAGE + 0x20000).contains(&r.start)) {
@@ -765,7 +780,7 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
     } else {
         [state_block + 0xb0, state_block + 0xc0]
     };
-    let out_word = rd(v, VCOMP_OUT_WORD, 1)?[0];
+    let out_word = old(VCOMP_OUT_WORD, 1)?.first().copied().unwrap_or(0);
     let tex_state_va = ranges.iter().find(|r| r.why.contains("image-state")).map_or(VCOMP_TEX_STATE, |r| r.start);
     let tex = rd(v, tex_state_va + 8, 2).map(|t| (t[0] as u64 | ((t[1] & 0xff) as u64) << 32) & MASK40).unwrap_or(0);
     let ta_t = if rec[0] != 0 {
@@ -1462,7 +1477,9 @@ mod tests {
         for (k, last) in [USC_END, USC_LAST[0], USC_LAST[1], USC_LAST[2]].into_iter().enumerate() {
             let mut words = vec![1; 0x400];
             words[0x3cd] = last;
-            words[0x3ce..].fill(0);
+            // Zeros behind it, or what is left of an older program, with an end word of its own.
+            words[0x3ce..].fill(if k % 2 == 0 { 0 } else { 0x5892_4c80 });
+            words[0x3f0] = USC_END;
             s.bufs.push(Buf { va: USC + 0x2000 * k as u64, flags: 0x333, words });
         }
         let len = |s: &Snapshot, a| Reach { s, hits: vec![], seen: HashSet::new(), links: vec![], holes: vec![] }.usc_len(a);

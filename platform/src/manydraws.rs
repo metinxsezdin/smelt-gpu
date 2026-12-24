@@ -395,7 +395,7 @@ mod tests {
     use crate::vcown;
     use smelt_cmd::multi::{Draw, Index, Pass, Pipeline, Place, Topology, Viewport};
     use smelt_cmd::draws::Rect;
-    use smelt_cmd::snap::Snapshot;
+    use smelt_cmd::snap::{Buf, Snapshot};
     use smelt_cmd::vfetch::Buffer;
     use std::path::PathBuf;
 
@@ -476,6 +476,154 @@ mod tests {
         let (ua, ub) = (read(&both.blocks, &pa.pipeline), read(&both.blocks, &pb.pipeline));
         assert_eq!((ua[0] == ub[0], ua[1][0] ^ ub[1][0]), (true, 1 << 20), "the second runs its own pixel program");
         println!("{} compiles of four boots, {} blocks", found.len(), both.blocks.len());
+    }
+
+    /// The driver gives back the memory of the process's first jobs at some point (all3, all7). A compile whose own data lies elsewhere is the same without
+    /// those pages; one that has its data there is refused, as is the single draw's `find`, which takes the pages along.
+    #[test]
+    fn a_compile_does_not_need_the_first_jobs_pages() {
+        let g = grabs();
+        if g.is_empty() {
+            return println!("SKIP: no recorded grabs under $PVRSP");
+        }
+        let (mut same, mut there) = (0, 0);
+        for d in &g {
+            let n = d.file_name().unwrap().to_string_lossy().into_owned();
+            let s = Snapshot::load_tri(d).unwrap();
+            let Ok(f) = vcown::find_programs(&s) else { continue };
+            for gone in [vec![0xda_0001_f000u64], vec![PDS_PAGE], vec![0xda_0001_f000, PDS_PAGE]] {
+                let mut t = s.clone();
+                t.bufs = s.bufs.iter().flat_map(|b| {
+                    let page = |i: usize| b.va + 0x1000 * i as u64;
+                    if !gone.iter().any(|a| b.va <= *a && *a < b.va + 4 * b.words.len() as u64) { return vec![b.clone()] }
+                    b.words.chunks(0x400).enumerate().filter(|(i, _)| !gone.contains(&page(*i))).map(|(i, w)| Buf { va: page(i), flags: b.flags, words: w.to_vec() }).collect()
+                }).collect();
+                assert!(gone.iter().all(|a| t.find(*a, 1).is_none()), "{n}");
+                // Where the draw itself has something in the pages, nothing may stand in for it.
+                let own = f.draw.iter().chain(&f.pds_data).any(|(r, _)| gone.iter().any(|a| r.start < a + 0x1000 && *a < r.end)) || gone.contains(&PDS_PAGE) && f.shared.0 < 0x1000;
+                match vcown::find_programs(&t) {
+                    Ok(h) if !own => {
+                        assert_eq!(h.pds_page.is_empty(), gone.contains(&PDS_PAGE), "{n}");
+                        let add = |f: &VendorFound| { let mut p = Programs::new(ARENA); p.add(f).map(|c| (c, p.blocks)) };
+                        assert!(add(&f) == add(&h), "{n}: another compile without {gone:x?}");
+                        same += 1;
+                    }
+                    Err(e) if own => { assert!(e.contains("not mapped"), "{n}: {e}"); there += 1 }
+                    r => panic!("{n} without {gone:x?}: own {own}, {:?}", r.map(drop)),
+                }
+                assert!(vcown::find(&t).is_err(), "{n}: the single draw takes the pages along");
+            }
+        }
+        println!("{same} compiles without the first jobs' pages, {there} that have their data there");
+        assert!(same > 0);
+    }
+
+    /// A compile needs no memory but what its own draw reaches. The driver gives the buffers of the process's first jobs back one after the other, and each that the
+    /// reader still wanted ended the grabs of a process for good: the PDS data page, the word of the vertex output (all3, all7), the first stream (set6, planes1). So
+    /// the reader is given what it asks for, as on the phone, but for one page: the compile stays the same, or the page is the draw's own. The first stream in every
+    /// grab, every page it asks for in two of them; in all it takes eight minutes and was right (2026-12-24).
+    #[cfg(feature = "hybrid")]
+    #[test]
+    fn a_compile_needs_only_what_its_draw_reaches() {
+        const STREAM: u64 = 0xeb_0000_2000;
+        let g = grabs();
+        if g.is_empty() {
+            return println!("SKIP: no recorded grabs under $PVRSP");
+        }
+        let end = |b: &Buf| b.va + 4 * b.words.len() as u64;
+        let (mut pages, mut own, mut streams, mut swept, mut bad) = (0, 0, 0, 0, Vec::new());
+        for d in &g {
+            let n = d.file_name().unwrap().to_string_lossy().into_owned();
+            let s = Snapshot::load_tri(d).unwrap();
+            let compile = |f: &VendorFound| { let mut p = Programs::new(ARENA); p.add(f).map(|c| (c, p.blocks)) };
+            let Some(want) = vcown::find_programs(&s).ok().and_then(|f| compile(&f).ok()) else { continue };
+            // The streams and the kick's record are there from the start (`IoctlLog::read_for`).
+            let record = vcown::ta_record_va(&s).unwrap() & !0xfff;
+            let read = |find: crate::vendorgrab::Find, gone: u64| {
+                let mut asked = std::collections::BTreeSet::new();
+                let mut give = |b: &Buf, lo: u64, hi: u64| {
+                    asked.extend((lo & !0xfff..hi).step_by(0x1000));
+                    Buf { va: lo, flags: b.flags, words: b.words[((lo - b.va) / 4) as usize..((hi - b.va) / 4) as usize].to_vec() }
+                };
+                let mut t = Snapshot { parts: s.parts.clone(), ..Default::default() };
+                for b in &s.bufs {
+                    let whole = b.va >> 32 == STREAM >> 32;
+                    for p in (b.va..end(b)).step_by(0x1000).filter(|p| (whole || *p == record) && *p != gone) {
+                        t.bufs.push(give(b, p, (p + 0x1000).min(end(b))));
+                    }
+                }
+                let r = vcown::find_reading(&mut t, find, &mut |va, len, had| {
+                    let b = s.bufs.iter().find(|b| b.va <= va && va < end(b))?;
+                    let lo = had.map_or(va & !0xfff, |h| h.0.min(va & !0xfff)).max(b.va);
+                    let hi = va.saturating_add(len).next_multiple_of(0x1000).min(end(b));
+                    let hi = if (lo..hi).contains(&gone) { gone } else { hi };
+                    (hi > va && had.is_none_or(|h| hi > h.1)).then(|| give(b, lo, hi))
+                });
+                (r, asked)
+            };
+            let (f, asked) = read(vcown::find_programs, 0);
+            let f = f.unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert!(compile(&f).as_ref() == Ok(&want), "{n}: read as asked for, another compile");
+            // What the kick's own commands name: its state record, and the PDS data of its background and end-of-tile programs with these.
+            let mut named = vec![record, f.state_block, f.state_block + 0x90, f.state_block & !0xfff];
+            for a in s.parts.values().flatten().filter(|w| **w != 0).map(|w| PDS + *w as u64) {
+                named.push(a);
+                named.extend(rd(&s, a, 12).into_iter().flatten().filter(|w| *w != 0).map(|w| USC + ((w as u64) << 2)));
+            }
+            let reached = |p: u64| named.iter().any(|a| a & !0xfff == p) || p >> 32 == IND >> 32
+                || f.links.iter().any(|l| l.ptr & !0xfff == p || l.start < p + 0x1000 && p < l.end.max(l.start + 1))
+                || f.draw.iter().chain(&f.pds_data).any(|(r, _)| r.start < p + 0x1000 && p < r.end);
+            swept += 1;
+            for &p in asked.iter().filter(|p| swept <= 2 || **p == STREAM) {
+                pages += 1;
+                match read(vcown::find_programs, p).0 {
+                    Ok(h) if compile(&h).as_ref() == Ok(&want) => if p == STREAM {
+                        assert!(read(vcown::find, p).0.is_err_and(|e| e.contains("no buffer at 0xeb00002000")), "{n}: the single draw goes on without it");
+                        streams += 1;
+                    },
+                    _ if reached(p) => own += 1,
+                    // The page its own stream lies in.
+                    Err(e) if p >> 32 == STREAM >> 32 && e.contains("0 streams name") => own += 1,
+                    r => bad.push(format!("{n} {p:#x}: {}", r.map_or_else(|e| e, |_| "another compile".into()))),
+                }
+            }
+        }
+        println!("{} grabs, {pages} pages taken away, {own} of them the draw's own; {streams} compiles without the first stream", g.len());
+        assert!(streams > 0 && own > 0);
+        assert!(bad.is_empty(), "{} pages: {bad:#?}", bad.len());
+    }
+
+    /// What lies behind a program's end word is not looked at: with an older program's code there, up to the next block, every compile stays the same (own8).
+    #[test]
+    fn leftovers_behind_a_program_are_not_its_own() {
+        let g = grabs();
+        if g.is_empty() {
+            return println!("SKIP: no recorded grabs under $PVRSP");
+        }
+        let (mut filled, mut before) = (0, 0);
+        for d in &g {
+            let n = d.file_name().unwrap().to_string_lossy().into_owned();
+            let mut s = Snapshot::load_tri(d).unwrap();
+            let Ok(f) = vcown::find_programs(&s) else { continue };
+            let compile = |f: &VendorFound| { let mut p = Programs::new(ARENA); p.add(f).map(|c| (c, p.blocks)) };
+            let Ok(want) = compile(&f) else { continue };
+            let mut blocks: Vec<(u64, u64)> = f.links.iter().filter(|l| l.end > l.start && l.start >> 32 == USC >> 32).map(|l| (l.start, l.end)).collect();
+            blocks.sort();
+            blocks.dedup();
+            for (i, &(_, end)) in blocks.iter().enumerate() {
+                let next = blocks.get(i + 1).map_or(u64::MAX, |b| b.0);
+                for a in (end..end.next_multiple_of(0x100).min(next)).step_by(4) {
+                    let Some((b, k)) = s.find(a, 1) else { break };
+                    s.bufs[b].words[k] = 0x5892_4c80;
+                    filled += 1;
+                }
+                before += (next == end.next_multiple_of(0x100)) as u32;
+            }
+            let h = vcown::find_programs(&s).unwrap_or_else(|e| panic!("{n}: {e}"));
+            assert!(compile(&h).as_ref() == Ok(&want), "{n}: another compile with leftovers behind its programs");
+        }
+        println!("{filled} words of leftovers behind the programs of {} grabs; {before} programs with the next one right behind", g.len());
+        assert!(filled > 0 && before > 0);
     }
 
     /// The driver's places of a compile's programs may lie where ours go: every block must still arrive whole (step3h, 2026-12-23: 66 pictures wrong).
