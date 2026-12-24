@@ -96,7 +96,11 @@ def model(o, D, swap=0, light=1, press=1, box=0, rounds=1, turn=0, soft=None, li
 PRED = """Frozen before the run. What is asked: do OUR two programs of iOS's rims (compiler/src/rimfrag.rs) draw what iOS's OWN live programs (b20a27 and 80d4bb) draw, for draws whose constants keep the conditions of rimfrag::conditions and rimfrag::returns?
 WHAT HAPPENED BEFORE: rimpic, 2026-12-25 01:58. Its one submit was draw 0 with our program inside iOS's own state: the fence came in time, and no pixel changed. iOS's program was not sent, so that run does not say whether the draw changes anything at all.
 WHAT IS NEW: iOS's two pipelines have bit 26 in item 1 of the state (042e0f00), and their programs one group, 800041dc. In the phone's cache 115 pipelines have both and 707 neither. Our programs, which leave the discard out, have no such group. The vendor's
-  own compile of just these two programs (caprims3) stands in the state 022e0f00, as 693 pipelines of the cache; ours now does too. That this was the reason is LIKELY, NOT SHOWN: two captures with a discard have the group without the bit, so the bit is not decoded.
+  own compile of just these two programs (caprims3) stands in the state 022e0f00, as 693 pipelines of the cache; ours now does too. That this was the reason is LIKELY, NOT SHOWN: two captures with a discard (capnext d_yes, caprims b_all) have the group
+  without the bit, so the bit is not decoded. They are one sample, no depth, no early tests, all of colour 0 written, as here; but there the discard is OpKill and not a demotion, the pipeline has no depth state set per draw, and the pass is no render pass
+  with ordered reads. Which of the three takes the bit away is not known. It does not matter for ours: under the phone's own conditions no program without the group has the bit, 707 of 707.
+THE WORD WE SEND FOR THE FIRST TIME WITH THESE PROGRAMS: item 1 of the state, 022e0f00. It is the vendor's own for them, out of caprims3, where they were compiled with a vertex program of ours. Here they stand behind iOS's vertex program, whose state is kept in
+  every other word. The word itself is not new behind it: the colour matrix, the two that work in place and the blur drew iOS's pictures with it.
 WHAT THEY ARE: the vendor's compile of our own shader (caprims3 b_s and c_s, iOS's calculation by its frozen bar), with the constants in other registers. iOS's programs DISCARD a pixel where the rims add up to under .0001, ours write the picture's own
   value there, times the draw's two scales: on paper the same 8-bit value for every pair our condition takes. The three pairs seen so far are all here. Reciprocals of constants are made by the CPU, exactly rounded, where iOS's program asks the GPU: the last bit may differ.
 THE PASS: 780x1740 BGRA8, loaded with noise (before.bgra), 16 draws of 372x200 pixels that do not touch, 8 along a box and 8 along a corner: the same as rimpic's. 14 have constants iOS had in run1 but for the scales and the limit, which are put in from the
@@ -108,6 +112,10 @@ FOUR SUBMITS OF OURS, in this order, each once, each in a process of its own (ui
   2-ours-one   draw 0 alone, our program.        GOES ON if the fence came in time, no pixel is more than 1 step from 1-live-one's, and it changed something.
   3-live       iOS's programs, 16 draws.         REFERENCE under the conditions of the first over all cells, and its first cell is 1-live-one's.
   4-ours       our programs, the same 16 draws.  PASSED: every one of the 1,357,200 pixels is 3-live's, bit for bit; and the first cell of 2-ours-one is 3-live's too.
+WHAT THE FIRST TWO SAY ABOUT THE REASON, whatever comes behind them:
+  the reading holds       if 1-live-one changes pixels and 2-ours-one, the same draw with 022e0f00, changes the same ones: then rimpic failed by the state. (Two things changed since: the state, and iOS's draw in front. The second is a job of its own.)
+  the reading is wrong    if 1-live-one changes pixels and 2-ours-one none: then something else holds our pixels back.
+  nothing is learned      if 1-live-one changes nothing: the draw was chosen wrongly, or the job is wrong, and rimpic says nothing about the bit either.
 PROVEN for these draws only if 4-ours PASSED. The first that is not as it must be ends the run; so does a late or bad fence, a hang, a reboot, a lost phone. Nothing is run a second time.
 If 4-ours differs, that is the result: how many pixels, by how much, and whether they lie where iOS discards.
 
