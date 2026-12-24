@@ -464,13 +464,20 @@ ours, which is then never used again. iOS shows Vulkan's picture either way. The
 **Does the landing depend on the number of levels or on the size?** No, by construction: a landing names one level and that level's sides, and Vulkan places the texels. Nothing in it counts levels or knows the layout. land1 had levels down to 72 texels; the smallest here has 112, though with a side of 7.
 **But one thing here was not in land1:** two thirds of these images share their bytes with others, and land1's had memory of its own. rt's order for it is tested on the Mac's driver alone. So a second small proof: 512x224 with 6 levels and other images over the same bytes, landed in one group.
 
+**Where a command buffer ends inside a chain** [rec: 255 of 1,601 chain images are drawn by more than one command buffer] the turn ends there and the next begins. That costs one more hold, and one more copy: the first pass of the next row reads the level before it, which our memory has but iOS's image
+got only by the landing. So either Smelt keeps that buffer for the next row, or the chain is copied once more ahead of the turn: 0.6 MiB for 512x224 with 6 levels. Kept is right only if nobody wrote the image between the two, which the hook knows only for images whose bytes are nobody else's.
+So first the copy.
+
 ### 9. In this order
-1. The proof above.
-2. The landing in iDroid, off by default, for BGRA8 targets that do not load, single passes, the sources copied ahead. In shadow mode **dry**: the landing goes into an image of our own making, and is compared with what Vulkan's pass left.
-3. One turn for a run of passes. Only then does it pay.
-4. Passes that load: what the pass loads is copied into the landing buffer in the hand-over; Smelt draws over it.
-5. Later, where all readers of an image are ours too: no landing at all.
-**Not covered:** RGBA16F (as many heap passes as BGRA8 with one level [rec], loading for the most part), format 542, targets over 780x1740 (4 passes [rec]).
+Each piece goes in alone, behind a switch, off by default.
+| | What | It shows |
+|---|---|---|
+| **A** | The line `turn: rows:` (how long the rows are, their order, what ends them), and `SMELT_SHARED_AHEAD=1`: sources are copied right before the turn, in the hand-over's segment, where no kept copy can be relied on. In step3k 1,470 of 1,752 turns were given back because a source had been drawn anew | whether the recording's order holds on the phone; turns in Settings at all |
+| **B** | `SMELT_LANDING=dry` for single passes: 126x126, then one level of a chain (section 7) | our picture in the buffer is Vulkan's, in a turn |
+| **C** | The row from event to event: the screen's passes, the chains and the small RGBA16F passes in one turn, all or nothing, dry | the hold for a row against its budget |
+| then | The landing itself, for what was equal dry; then step A of the section above, without anybody waiting | |
+
+**Not covered:** format 542, targets over 780x1740 (4 passes [rec]), a row with a pass that cannot be ours: it is Vulkan's, whole.
 
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
