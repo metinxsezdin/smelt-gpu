@@ -50,8 +50,12 @@ impl Kept {
     /// Makes it the job of `ui`. `data`: also what the pass's buffers hold; without it they are as they were, and only their addresses count.
     pub fn patch(&mut self, pipes: &Pipes, ui: &Ui, outside: &Outside, data: bool) -> Result<(), String> {
         let was = &self.ui;
-        let form = |u: &Ui| (u.width, u.height, u.format, u.load, u.undefined, u.clear, u.pipes.len(), u.buffers.len(), u.textures.len(), u.samplers.len(), u.draws.len(), u.depth.is_some());
-        if self.stamp != pipes.programs.stamp || form(was) != form(ui) { return Err(other("the programs, the target, or how many of something")) }
+        if self.stamp != pipes.programs.stamp { return Err(other("the programs")) }
+        // The pass's own size is in no word of a job but by the target it takes.
+        let target = outside.target(ui);
+        if (self.outside.target(was), was.format, was.load, was.undefined, was.depth.is_some()) != (target, ui.format, ui.load, ui.undefined, ui.depth.is_some()) { return Err(other("another target, or what becomes of it")) }
+        let many = |u: &Ui| [u.pipes.len(), u.draws.len(), u.buffers.len(), u.textures.len(), u.samplers.len()];
+        if let Some(i) = many(was).iter().zip(many(ui)).position(|(a, b)| *a != b) { return Err(other(["pipelines", "draws", "buffers", "textures", "samplers"][i]) + ", another number of them") }
         // The same compile, or one that says the same.
         if was.pipes.iter().zip(&ui.pipes).any(|(a, b)| a.own.is_some() || b.own.is_some() || a.vert.is_some() || b.vert.is_some() || a.colour0 != b.colour0 || a.compiled.pipeline != b.compiled.pipeline || a.push != b.push) {
             return Err(other("another pipeline"));
@@ -59,19 +63,25 @@ impl Kept {
         for (a, b) in was.draws.iter().zip(&ui.draws) {
             if a.pipe != b.pipe || !a.textures.keys().eq(b.textures.keys()) || !a.buffers.keys().eq(b.buffers.keys()) || !a.samplers.keys().eq(b.samplers.keys()) { return Err(other("another draw")) }
         }
-        // Buffers of the same length lie where they lay.
-        if was.buffers.iter().zip(&ui.buffers).any(|(a, b)| a.len() != b.len()) { return Err(other("a buffer of another length")) }
         // A pass's limits, as they are for one built anew.
-        let target = outside.target(ui);
         let triangles = triangles(&ui.draws);
         if triangles > pipes.triangles.min(MAX_TRIANGLES_PER_PASS) { return Err(other("many triangles")) }
         if let Some((class, why)) = over(&ui.draws, scissors_most(target, ui.format)) { return Err(format!("refused: {class}: {why}")) }
 
+        // Buffers of the same length lie where they lay. With others, all that goes through the job is laid anew, and what names it follows.
+        let through = |i: usize, o: &Outside| !o.textures.contains_key(&i);
+        let moves = was.buffers.iter().zip(&ui.buffers).any(|(a, b)| a.len() != b.len())
+            || (0..ui.textures.len()).any(|i| through(i, outside) != through(i, &self.outside) || through(i, outside) && (was.textures[i].bytes.len(), was.textures[i].levels) != (ui.textures[i].bytes.len(), ui.textures[i].levels));
+        if moves {
+            if !data { return Err(other("other lengths, and nothing to lay there")) }
+            self.lay(ui, outside)?;
+        }
+        let was = &self.ui;
+
         let mut images = Vec::with_capacity(8 * ui.textures.len());
         for (i, t) in ui.textures.iter().enumerate() {
-            let (o, w) = (outside.textures.get(&i), self.outside.textures.get(&i));
-            // Texels that go through the job have their place there.
-            if t.format == TWO_PLANES || o.is_none() && (w.is_some() || t.bytes.len() != was.textures[i].bytes.len()) || o.is_some() != w.is_some() { return Err(other("a texture of another kind")) }
+            let o = outside.textures.get(&i);
+            if t.format == TWO_PLANES || t.format == ASTC || was.textures[i].format == ASTC { return Err(other("a texture of another kind")) }
             images.extend(image(t, o.map_or(self.job.textures[i], |o| o.va), o)?);
         }
         let Drawn { draws, elements, zero_pages, .. } = drawn(ui, &self.job.buffers, None, &self.which)?;
@@ -89,7 +99,14 @@ impl Kept {
         for (a, (new, old)) in elements.iter().zip(&self.elements).enumerate() {
             for (&e, w) in new.iter().filter(|(e, w)| old.get(e) != Some(w)) { put(&mut self.job.snap, SAMPLER_ARRAYS[a] + 0x10 * e as u64, w, "sampler entry")? }
         }
-        if data {
+        if was.clear != ui.clear {
+            // The clear values lie behind the term block (`pass_words`); a pass that loads, and one nobody clears, has none of its own.
+            let va = self.job.built.term + 4 * (self.job.built.count_word as u64 + 2);
+            let (_, w) = self.job.fixed.iter_mut().find(|f| f.0 == va && f.1.len() == 4 && !ui.load && !ui.undefined && ui.format != RGBA8).ok_or_else(|| other("another clear colour, and no place for it"))?;
+            for (i, x) in ui.clear.iter().take(if ui.format == RGBA16F { 2 } else { 1 }).enumerate() { w[*CLEAR_AT.get(self.job.colour0 as usize + i).ok_or_else(|| other("a clear at another tile word"))?] = *x }
+            put(&mut self.job.snap, va, &*w, "clear values")?;
+        }
+        if data && !moves {
             let of = ui.buffers.iter().zip(&self.job.buffers).chain(ui.textures.iter().enumerate().filter(|(i, _)| !outside.textures.contains_key(i)).map(|(i, t)| (&t.bytes, &self.job.textures[i])));
             for (bytes, &va) in of { fill(&mut self.job.snap, va, bytes)? }
         }
@@ -97,11 +114,43 @@ impl Kept {
         self.job.textures = ui.textures.iter().enumerate().map(|(i, _)| outside.textures.get(&i).map_or(self.job.textures[i], |o| o.va)).collect();
         self.job.pass.draws = draws;
         // The pipelines are the same: what is large of them is not copied.
+        (self.ui.width, self.ui.height, self.ui.clear) = (ui.width, ui.height, ui.clear);
         self.ui.draws.clone_from(&ui.draws);
         self.ui.buffers.clone_from(&ui.buffers);
         self.ui.textures.clone_from(&ui.textures);
         self.ui.samplers.clone_from(&ui.samplers);
         self.outside.clone_from(outside);
+        Ok(())
+    }
+
+    /// Lays what of `ui` goes through the job as `build_beside` does, in place of what lay there.
+    fn lay(&mut self, ui: &Ui, outside: &Outside) -> Result<(), String> {
+        let mut mem = Memory { at: DATA_VA, bufs: Vec::new() };
+        let buffers = ui.buffers.iter().map(|b| mem.put(b)).collect::<Result<Vec<_>, _>>()?;
+        let mut textures = Vec::new();
+        for (i, t) in ui.textures.iter().enumerate() {
+            textures.push(match outside.textures.get(&i) {
+                Some(o) => o.va,
+                None if t.format == TWO_PLANES || t.format == ASTC => return Err(other("a texture of another kind")),
+                None => {
+                    image(t, DATA_VA, None)?;
+                    if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0))?)? } else { mem.put(&t.bytes)? }
+                }
+            });
+        }
+        let there = |va: u64| (DATA_VA..DATA_END).contains(&va);
+        let bufs = &mut self.job.snap.bufs;
+        let (from, to) = (bufs.partition_point(|b| b.va < DATA_VA), bufs.partition_point(|b| b.va < DATA_END));
+        let (old, new) = (to - from, mem.bufs.len());
+        let spans: Vec<_> = mem.bufs.iter().map(|b| (b.va, 4 * b.words.len() as u64)).collect();
+        bufs.splice(from..to, mem.bufs).for_each(drop);
+        // The buffers behind them have other numbers now.
+        for i in self.places.iter_mut().chain([&mut self.images]).map(|p| &mut p.0).filter(|i| **i >= to) { *i = *i - old + new }
+        let ours = &mut self.job.ours;
+        let at = ours.partition_point(|o| o.0 < DATA_VA);
+        ours.retain(|o| !there(o.0));
+        ours.splice(at..at, spans).for_each(drop);
+        (self.job.buffers, self.job.textures) = (buffers, textures);
         Ok(())
     }
 
@@ -196,6 +245,14 @@ mod tests {
             }
             for d in &mut n.draws { for b in d.buffers.values_mut().chain(d.index.as_mut().map(|i| &mut i.0)) { b.offset += ON as u64 } }
         }
+        if what & 128 != 0 && !n.load && !n.undefined { n.clear = [dice.of(1 << 32) as u32, 0] }
+        if what & 256 != 0 {
+            for b in &mut n.buffers {
+                let mut v = (**b).clone();
+                v.resize(v.len() + 4 * dice.of(0x800) as usize, 0);
+                *b = Arc::new(v);
+            }
+        }
         let (cut, size, less) = (1 + dice.of(3) as u32, (n.width.max(9) - dice.of(8) as u32, n.height.max(9) - dice.of(8) as u32), dice.of(2) as u32);
         for d in &mut n.draws {
             if what & 2 != 0 { for (_, b) in d.buffers.iter_mut().filter(|b| b.0.0 == Stage::Fragment) { let l = ui.buffers[b.buffer].len() as u64; if b.offset + 0x400 < l { b.offset += 0x10 } } }
@@ -248,14 +305,15 @@ mod tests {
             let keep = |ui: &Ui, o: &Outside| anew(ui, o).and_then(|j| Kept::new(j, &pipes, ui, o));
             let Ok(mut k) = keep(ui, &o) else { continue };
             // One after the other into the same kept job: also from a patched one to the next, and back.
-            for what in [1, 2, 4, 8, 16, 32, 63, 0, 64, 127, 1 + dice.of(127), 1 + dice.of(127), 0] {
+            for what in [1, 2, 4, 8, 16, 32, 63, 0, 64, 128, 256, 511, 1 + dice.of(511), 1 + dice.of(511), 0] {
                 let l = like(ui, what, &mut dice);
                 let lo = outside(&l, 0x80_4000_0000 + (dice.of(16) << 16));
                 tried += 1;
                 if !same(name, &mut k, &l, &lo) { k = keep(ui, &o).unwrap() }
             }
             // The next recorded one like it.
-            if let Some((other, next)) = passes[i + 1..].iter().find(|p| p.1.draws.len() == ui.draws.len() && p.1.pipes.len() == ui.pipes.len() && p.1.draws.iter().zip(&ui.draws).all(|(a, b)| (a.pipe, a.topology) == (b.pipe, b.topology))) {
+            if let Some((other, next)) = passes[i + 1..].iter().find(|p| p.1.draws.len() == ui.draws.len() && p.1.pipes.len() == ui.pipes.len() && p.1.draws.iter().zip(&ui.draws).all(|(a, b)| (a.pipe, a.topology) == (b.pipe, b.topology))
+                && p.1.pipes.iter().zip(&ui.pipes).all(|(a, b)| a.compiled.pipeline == b.compiled.pipeline && a.push == b.push)) {
                 pairs.0 += 1;
                 pairs.1 += same(&format!("{name} to {other}"), &mut k, next, &outside(next, 0x80_4000_0000)) as u32;
             }

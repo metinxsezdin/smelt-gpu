@@ -504,6 +504,19 @@ On the phone nothing follows from these figures but that it is worth a run.
 **A patch takes 1/10**; 1/8 was expected, over 1/3 would have been the end. The copying is twice the patch: shape 1's part. 1,982 patched jobs are word for word the ones built anew, in memory, commands and all they say of themselves, and each passed today's full check: 1,937 of passes made alike on purpose and 45 of 138 recorded pairs. The other 93 pairs were refused, 53 for another target, clear colour or number of something, 38 for a buffer of another length (a grab's buffers end where the pass stops reading, a ring's do not), 2 for another pipeline.
 *Not shown:* the share caught in a live run (the 91.7 % are of the calls alone; a pass that clears to another colour is refused today, and `repeats.py` does not look at that); the writing into the GPU's memory; several kicks under way. Nothing calls it yet.
 
+**The refused ones looked at** (2026-12-24, second step). A clear colour is four words behind the term block, marked and written like a draw's own. A buffer of another length moves what lies behind it: all that goes through the job is then laid anew and every word that names it follows, by the same rule as before. The pass's own size is in no word but by the target's. Refused stay another target size, format or load action, another pipeline, another number of buffers, textures or samplers, depth, lines, points and texels in blocks. The first pairs also took passes of other pipelines for "like": with the same pipelines there are 128, and **123 are patched**; 5 have another number of buffers. 2,358 patched jobs, all word for word the ones built anew and through the full check.
+
+*The share again, as an estimate from run1's calls* (`hybrid/sources/kept3.py`; shapes now also differ by where scissor and viewport turn, load and store action, target size and format, number of textures and buffers):
+
+| shapes kept | 16 | 32 | 64 |
+|---|---|---|---|
+| passes, by the calls alone | 84.0 % | 91.7 | 92.9 |
+| and by where scissor and viewport turn, load and store | 79.2 | 90.8 | 92.2 |
+| **and by the target's size and format** | 60.3 | **80.6** | 83.9 |
+| draws, the last line | 46.8 | 60.4 | 62.5 |
+
+So over the 70 % for passes and under the 90 % I expected; by draws 60 %, for the passes with many draws repeat least. The numbers of textures and buffers cost nothing (the same calls bring the same numbers). The target's size costs 10 points: what of it is in the words is the next thing to look at, if the share turns out to matter. Whether the live passes behave like run1's calls is not shown.
+
 ### Buffers in place, on paper
 
 - **Who may write while the GPU reads.** By Metal's rule the app must not change a buffer's bytes that a command buffer uses until that has completed. iOS's rings follow that rule, or its own pictures would break. But "completed" is what iDroid tells iOS. So a job of ours that reads in place must be over before iDroid reports the command buffer as completed: today it is, for Vulkan waits for our turn; in step A it is, for Vulkan's own submit waits for our fence. A pass drawn BESIDE Vulkan (shadow, by copies) has no such order and may not read in place.
