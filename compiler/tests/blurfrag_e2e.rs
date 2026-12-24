@@ -21,6 +21,9 @@ fn ours_in_the_captured_one() {
     // the places, the moves of the pixel's own, the texels' pair, the weights
     let want: Vec<usize> = [1, 2, 3, 4, 6, 7, 9, 11, 12, 13, 15, 16, 17, 20, 23, 24].into_iter().chain(25..38).chain(67..75).chain([82, 83, 85]).collect();
     assert_eq!(other, want);
+    let mut named: Vec<usize> = blurfrag::changes().unwrap().into_iter().filter(|c| !matches!(c.1, blurfrag::Change::Before(_))).map(|c| c.0).collect();
+    named.sort();
+    assert_eq!(named, want, "the list names every place, each once");
     assert_eq!(ours.last(), Some(&0x8000_031c));
     if let Ok(d) = std::env::var("BLUR_OUT") { std::fs::write(format!("{d}/blur.words"), ours.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")).unwrap() }
 }

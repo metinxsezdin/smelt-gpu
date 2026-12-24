@@ -11,7 +11,7 @@
 use crate::captured;
 use crate::ir::Func;
 use crate::isel::{BlockWord, ColourState};
-use crate::matrixfrag::{g, mark, Group, Kind::*, NONE, R, S};
+use crate::matrixfrag::{g, mark, Kind::*, NONE, R, S};
 use crate::varying::{Issue, PixelProgram, Shade, State};
 use crate::Error;
 
@@ -58,29 +58,54 @@ fn renumber(group: &mut [u32], bits: &[u32], was: u8, to: u8) -> Result<(), Erro
     Ok(())
 }
 
-/// The captured program with our groups and registers in it.
+/// What becomes of a group of the captured program.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    /// This group stands there instead.
+    Instead(Vec<u32>),
+    /// The same group with other numbers: (bits of the number, as captured, ours).
+    Numbers(Vec<(&'static [u32], u8, u8)>),
+    /// The group stays, and these stand in front of it.
+    Before(Vec<Vec<u32>>),
+}
+
+/// Every place where our program is not the captured one, by the group's index there, each once. A check of the program goes by this list and the file, not by [`program`]: that is made from both.
+pub fn changes() -> Result<Vec<(usize, Change)>, Error> {
+    let mut l = vec![(1, Change::Before([0, 1].map(|i| g(Move, NONE, NONE, S(SIZE[i]), R(SIZES[i])).words()).into_iter().collect::<Result<_, _>>()?))];
+    // `K * size + place` for the captured `place + step`: group, step, along y, result
+    for (i, k, y, d) in [(1, 0, false, 0), (2, 0, true, 3), (3, 1, false, 8), (4, 1, true, 9), (7, 2, true, 17), (15, 3, true, 38), (17, 2, false, 41), (23, 3, false, 51)] {
+        l.push((i, Change::Instead(g(Fma, S(STEP + k), R(SIZES[y as usize]), R(if y { Y } else { X }), R(d)).words()?)));
+    }
+    // the pixel's place, out of its register
+    for (i, c, d) in [(6, Y, 13), (9, X, 25), (11, X, 29), (12, Y, 30), (13, X, 33), (16, X, 37), (20, Y, 46), (24, Y, 52)] {
+        l.push((i, Change::Instead(g(Move, NONE, NONE, R(c), R(d)).words()?)));
+    }
+    let mut number = |i: usize, n: Vec<(&'static [u32], u8, u8)>| l.push((i, Change::Numbers(n)));
+    for i in 25..38 { number(i, vec![(&IMAGE_BITS, 8, IMAGE), (&SAMPLER_BITS, 9, SAMPLER)]) }
+    for i in 67..71 { number(i, vec![(&A, 24, WEIGHTS[0])]) }
+    for i in 71..75 { number(i, vec![(&A, 25, WEIGHTS[1])]) }
+    // the third of the last four has it handed on by the second
+    for i in [82, 83, 85] { number(i, vec![(&B, 26, WEIGHTS[2])]) }
+    Ok(l)
+}
+
+/// The captured program with our groups and numbers in it. The file is known by its sum, so the groups stand where they were captured.
 pub fn program() -> Result<Vec<u32>, Error> {
     let whole = captured::get("blur-down")?;
     let mut l: Vec<Vec<u32>> = whole.split_inclusive(|w| w >> 31 == 1).map(<[u32]>::to_vec).collect();
-    // `K * size + place` for the captured `place + step`: group, step, along y, result. The file is known by its sum, so the groups stand where they were captured.
-    let mut own: Vec<(usize, Group)> = [(1, 0, false, 0), (2, 0, true, 3), (3, 1, false, 8), (4, 1, true, 9), (7, 2, true, 17), (15, 3, true, 38), (17, 2, false, 41), (23, 3, false, 51)]
-        .map(|(i, k, y, d)| (i, g(Fma, S(STEP + k), R(SIZES[y as usize]), R(if y { Y } else { X }), R(d)))).to_vec();
-    own.extend([(6, Y, 13), (9, X, 25), (11, X, 29), (12, Y, 30), (13, X, 33), (16, X, 37), (20, Y, 46), (24, Y, 52)].map(|(i, c, d)| (i, g(Move, NONE, NONE, R(c), R(d)))));
-    for (i, group) in own { l[i] = group.words()? }
-    for t in &mut l[25..38] {
-        renumber(t, &IMAGE_BITS, 8, IMAGE)?;
-        renumber(t, &SAMPLER_BITS, 9, SAMPLER)?;
+    let mut before = vec![];
+    for (i, c) in changes()? {
+        match c {
+            Change::Instead(w) => l[i] = w,
+            Change::Numbers(n) => for (bits, was, to) in n { renumber(&mut l[i], bits, was, to)? },
+            Change::Before(w) => before.push((i, w)),
+        }
     }
-    for t in &mut l[67..71] { renumber(t, &A, 24, WEIGHTS[0])? }
-    for t in &mut l[71..75] { renumber(t, &A, 25, WEIGHTS[1])? }
-    // the third of the last four has it handed on by the second
-    for i in [82, 83, 85] { renumber(&mut l[i], &B, 26, WEIGHTS[2])? }
-    let sizes = [0, 1].map(|i| g(Move, NONE, NONE, S(SIZE[i]), R(SIZES[i])).words());
-    for s in sizes.into_iter().rev() { l.insert(1, s?) }
+    for (i, w) in before.into_iter().rev() { l.splice(i..i, w); }
     Ok(l.concat())
 }
 
-/// [`mark`] of iOS's function.
+/// [`mark`] of iOS's function. 0 until the first build has said it: no function has it, so all are refused.
 const FUNCTION: u64 = 0;
 
 /// The program of `f`, an optimised scalar function, if it is iOS's and in its state: colour 0 BGRA8 at the tile's word 2, all of it written, no blending; colour 1 not written.
