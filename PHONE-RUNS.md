@@ -744,3 +744,4 @@ step1'in sebebi bulundu (kod okunarak): iOS geçişin çizim boyunu açıkça s�
 
 
 **caprims3 15:33 ("tel boş", yalnız derleme, tahmin önceden kilitli f0029418…): SONUÇ YOK.** Kablosuz adb'nin cevabı yolda kayboldu (çıktı ve çıkış kodu boş), runcap durdu. Telefon yeniden başlamadı (uptime 186278 → 186335), takılı süreç yok, telefondaki klasör silinmiş. Hemen ardından 30 küçük çağrının 30'u cevaplandı, ama yavaş: ortanca 286 ms, en uzunu 810 ms. GPU'ya iş gönderilmedi. Kural gereği kullanıcıya soruldu, ondan önce yeni koşu yok.
+**caprims3 15:36 (kullanıcının "Evet, başlat"ıyla ikinci kez, kablosuz): 5 / 5 derlendi, bad=0.** Tahmin aynı dosya; boş kalan ilk deneme `caprims3/lost-1533` içinde.
