@@ -156,7 +156,8 @@ By this the likeliest cause is the last line [S]. Against it: `sizes`' distances
 
 ## 6. Taking them off one by one
 
-1. **`$PVRSP/vkrows2`, built; no submit of ours.** His six submits with and without the long pass, with iOS's three colours, and into a target of 780x1740. If his row without the long pass costs 140 and more, measured as `sizes` did, our 176 says nothing against our job.
+1. **`$PVRSP/vkrows2`, built, not run; no submit of ours.** His passes from an idle GPU as `sizes` measured ours, and behind a long pass; each with one colour and with iOS's three; and into a target of 780x1740. "We are dearer" is said only of the same start and the same three colours: from an idle GPU ours is 176, so his at up to 117
+   confirms it and at 141 or more withdraws it. His submits cost the CPU some 300 each (vkrows' times of sending), so from an idle GPU the row is the first pass alone and then five in one submit.
 2. **`$PVRSP/plug`** (a7648c1598bf253e4's, written): OUR six 8x9 jobs with and without a long job of ours before them, and the times of every kick, TA and 3D. **65 submits of ours:** 5 rounds of 6 plain, 1 long (hostbuf's job, 139 draws, 1.3 ms) and 6 behind it. Limits 5 and 20 ms. Not before 1 is read.
 3. **Only if ours stay over 110 behind the plug:** each arm the row of 2 with one thing changed, no new encoding. 5 rounds of 7 submits an arm: **35 each, 140 for the four,** and 35 for the row of 2 again beside them. The limits are the same, and the first picture that is not Vulkan's ends it.
 
@@ -196,7 +197,8 @@ dispatch: 53 to 101). *Not explained:* a single dispatch of 224x112 cost only 10
 4. *Bit for bit.* The rounding of a storage write against that of the tile's store. If they differ, the way is dead under our bar.
 5. *Order with the passes around it.* A compute kick has a check fence of its own; the next pass would hold back its 3D for it.
 
-**The first step, no submit of ours:** one vendor capture with memory: six dispatches with barriers that write BGRA8 levels, beside the same six as passes, both pictures compared. It answers 1, 2 and 4 at once. It should wait for section 6: the gain is three times as large if our passes stay dear.
+**The first step, no submit of ours: `$PVRSP/capwrite`, built, not run** (source `pvr/capwrite/`). A kernel writes BGRA8 levels and a pass draws the same function; every byte is compared, among them all 16,384 half floats from 0 to 2 and the 255 places where a byte changes. In rows and in the driver's own layout, through a BGRA8 view and
+through an RGBA8 one, 1 to 6 dispatches. It answers 1, 2 and 4. The gain is three times as large if our passes stay dear, so its use waits for section 6.
 
 ## 8. Not checked
 - What makes up his 240 a small pass in iOS: 78 the pass and 52 the barrier in vkrows; the rest (timestamps, other work beside it, the interruptions) is not taken apart.
