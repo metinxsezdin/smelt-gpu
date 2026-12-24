@@ -569,6 +569,9 @@ pub fn grab(find: Find, name: &str, which: &dyn Fn(&reims_vgpu_vulkan::offload::
 }
 
 #[cfg(test)]
+pub(crate) use tests::read_recorded;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::hybrid::DumpCompiler;
@@ -581,6 +584,11 @@ mod tests {
             let b = self.0.bufs.get(pmr as usize)?;
             b.words.get((off / 4) as usize..((off + len) / 4) as usize).map(|w| w.to_vec())
         }
+    }
+
+    /// What a grab on the phone finds, with the driver's memory as recorded in `v`: read as `find` asks for it.
+    pub(crate) fn read_recorded(v: &Snapshot, find: Find) -> Result<VendorFound, String> {
+        replay(v).read_for(&DumpMem(v.clone()), v.parts.clone(), find).1
     }
 
     /// The bridge calls that would have mapped the dump's buffers (6.16 for plain ones, 6.8+6.31+6.33 for the
