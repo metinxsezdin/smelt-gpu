@@ -78,6 +78,8 @@ vertex without indices; more than 2 vertex bindings; buffers over 4 GiB; a pipel
 - *Restart with 32-bit indices*, only if a guest pass asks for it: 1 strip job, expected words 0xffa80080 0x06ffffff. *Base instance*: 3 jobs with 1, 2, 5 on a `gl_InstanceIndex` shader.
 
 ## What is refused, and what lifting it would give (2026-12-22, branch `ui-refusals`)
+**Out of date:** the list that counts is section 0 of VULKAN-FREE-PLAN.md.
+
 Counted by `platform/examples/ui_census.rs`: every pass of the recording `~/idroid-m0/run1` from frame 1245 is put to `uilive::plan`, each reason taken out in turn to see the next.
 `cargo run --offline --features hybrid,ui --example ui_census -- ~/idroid-m0/run1 PROFILE.json` (PROFILE: metal2vulkan's `amd-780m-radv.json`; its 256 push bytes are the phone's).
 **17,035 passes, 159,624 draws**, gpu-host's own present pass left out. An upper bound: what only the phone's compile tells, and what needs the buffers' bytes, is not in it.

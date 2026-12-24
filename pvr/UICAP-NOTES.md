@@ -125,6 +125,8 @@ target": it must compare the level as well as the texture. In shadow mode such a
 Refuse until seen: compressed images (+0xc bit 13), other formats' levels, sides over 512, and a level that begins off a multiple of 0x800 as target (address bit 11 was seen once, lower bits never).
 
 ## 12. What the live run still refuses, and what capui2 must capture (mips1, 2026-12-22)
+**Out of date:** the list that counts is section 0 of VULKAN-FREE-PLAN.md.
+
 | refused in mips1 | settled by captures we have | still to capture |
 |---|---|---|
 | texture format 542, 1,759 passes | It is **two images**, plane 0 R8 and plane 1 RG8, both 4:4:4 [src: `plane_formats`]; both entries in rows are settled (`uipass::image`; RG8: section 10) | The **second descriptor set**: the shader takes plane 1 from set 2, binding 0, the same index as in set 1 [src: `arrays.rs`]. No job of ours ever bound a third set; the grabs of iOS's runtime were not searched for one. Three indices, so that its address and stride are seen; then once more with set 2 bound and not read |
@@ -235,3 +237,38 @@ triangles, 1,000 lines behind two, with a depth buffer and without. iOS's record
 
 **Ours** (`uipass::parts`): as many jobs as the vendor has renders, each but the first loading colour 0, which is the form of any pass that loads. The rest of the tile is not carried, so
 a pass in parts is refused if a draw reads another attachment, if it has a depth buffer, or into RGBA8. `whole_jobs_are_the_vendors` holds each part against its render.
+
+## 18. The passes with 2 and 4 samples, and 554 as a texture (2026-12-24, offline)
+
+What iOS draws in the passes whose colour target has several samples, read from run1's own calls (all 6 there are). Refused by name, and still to be done if no pass is to go to Vulkan:
+
+- **The 3D wallpaper** (`celosia main`; 5 passes alike in run1; `ui-target-format:81`, 4 to 17 passes at a start on the phone). 780x1740, BGRA8 sRGB, 2 samples, memoryless, cleared, resolved;
+  6 indexed draws, 143,826 corners = 47,942 triangles. It needs, beside what `s2_*` (capui2) shows of the attachments:
+  - parameter memory for 48,000 triangles in one pass: `uipass::Load`'s bound does not admit it and no capture of ours describes it. This comes first, by a capture;
+  - a D16 depth buffer, cleared, less-or-equal, written, not stored (our depth is format 260), with cull mode 2 beside it;
+  - a program that fetches its own vertices (no vertex descriptor), with 6 textures;
+  - the resolve of 2 samples, and an sRGB target.
+- **An empty pass with 4 samples** (1 in run1; `ui-samples`, 1 or 2 a run on the phone): BGRA8, 396x396, memoryless, cleared, resolved, no draw. It needs a clear of the picture it resolves to.
+
+- **Not known, sRGB with 4 samples and sRGB with 1:** 2 passes each in 3 of the 12 long runs with turns (step3j, step4, step4c: `targets not shared`), none in run1. `ui-target-format:81` counts them
+  with the wallpaper, and the log keeps only that class's first detail. What they draw is not recorded.
+
+That the phone's passes of the first two kinds are the same as run1's is supposed: size, format, load and store agree, more the log does not say.
+
+**554 (`BGR10_XR`) as a texture:** in rows as A2R10G10B10 (capui2 `t10_*`, 780x1740, 195x435, 116x116): the entry's code 0x0e, channels as BGRA8's, word 4 0x100. metal2vulkan's view gives an
+alpha of one; the captures' entries, capcover's own view, have the texture's. The programs take a texel for a code of the extended range where the texture's word names the format, so a word
+that names another one is refused. Behind `SMELT_UI_XR=1`, by copies only; iDroid's hook has to copy it.
+
+## 19. Passes into a part of their target (2026-12-24, offline; `SMELT_UI_PART=1`)
+
+336 passes and 753 draws of run1; none in any phone log so far, so home and Settings do not have them. 294 load RGBA16F (686 draws: 370x802 of 384x832, 409x889 of 448x896, 799x1759 of 832x1792), 24 clear it (8 sizes),
+15 leave BGRA8 undefined (125x125 and 165x115 of 192x128, 165x165 of 192x192), 3 more clear it with a viewport that is not the part's and stay refused (`ui-viewport`).
+
+- **One that loads** is the job of the whole target with every draw's scissor cut to the part; the loading rectangle is not cut, so the rest is stored as it was loaded.
+- **One that does not load** is a job as large as the part, and is compared in the part only: what Vulkan leaves outside is not ours to say.
+- Neither goes into iOS's own image (`turn-part`): storing the untouched rest could meet another writer.
+- No recorded grab of a phone run has such a pass. In its place the test takes a recorded pass that loads, cuts it, and holds the job against the whole pass's: only the scissors differ. A draw that reaches beyond the part is cut,
+  one wholly outside draws nothing.
+
+**Bar of its run, written before it:** at least 10 passes with ` part` that load are EQUAL, from at least 2 sizes, and at least 3 that do not load; each changed the picture; none DIFFERENT. Only a run that opens screens with such
+passes can meet it. If the summary has none, the run says nothing about them.
