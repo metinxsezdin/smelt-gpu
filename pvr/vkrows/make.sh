@@ -1,9 +1,9 @@
 #!/bin/sh
-# make.sh: vkrows for this Mac (its look alone, on SwiftShader) and for the phone, into $PVRSP/vkrows. Nothing is sent. Run it through $PVRSP/onebuild.sh.
-. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/env.sh; R=$(cd "$(dirname "$0")" && pwd); D=$PVRSP/vkrows; N=~/Android/sdk/ndk/29.0.14206865; I=$N/toolchains/llvm/prebuilt/darwin-x86_64
+# make.sh: vkrows for this Mac (its look alone, on SwiftShader) and for the phone, into $OUT, or $PVRSP/vkrows. Nothing is sent. Run it through $PVRSP/onebuild.sh.
+. /Users/ecemnurerdem/idroid-build/pvr-scratchpad-2026-12-17/env.sh; R=$(cd "$(dirname "$0")" && pwd); D=${OUT:-$PVRSP/vkrows}; N=~/Android/sdk/ndk/29.0.14206865; I=$N/toolchains/llvm/prebuilt/darwin-x86_64
 [ ! -e $D/out ] || { echo "it ran already"; exit 1; }
 G=$(ls $N/shader-tools/*/glslc | head -1); V=$(ls $N/shader-tools/*/spirv-val | head -1); T=$(mktemp -d); trap 'rm -r "$T"' EXIT; : > $T/shaders.h
-for s in row.vert row.frag row.comp plug.frag; do
+for s in row.vert row.frag row3.frag row.comp plug.frag; do
   $G --target-env=vulkan1.3 -O -o $T/$s.spv $R/$s && $V --target-env vulkan1.3 $T/$s.spv && $G --target-env=vulkan1.3 -O -mfmt=c -o $T/$s.c $R/$s || exit 1
   { printf 'static const uint32_t %s[] = ' "$(echo $s | tr . _)"; cat $T/$s.c; echo ';'; } >> $T/shaders.h; done
 mkdir -p $T/inc && ln -s $I/sysroot/usr/include/vulkan $I/sysroot/usr/include/vk_video $T/inc/ || exit 1
