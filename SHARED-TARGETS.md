@@ -279,6 +279,7 @@ different picture is out for the whole process; dropped pipelines take all proof
 ## Where the other passes land: iOS's images that are not shared (2026-12-24, on paper; nothing built or run)
 **Short answer.** These passes can leave Vulkan without sharing their images at all. Smelt draws into a buffer in rows that Vulkan exports, as today for its copies; Vulkan then copies that buffer into the level
 or the heap image ("the landing"). Vulkan's render pass is gone, one copy of Vulkan's stays. Sharing the images themselves is possible for few of them and costs more. The first proof needs no iOS.
+**What it is not:** one copy of Vulkan's for each pass stays. It is a step towards "no Vulkan drawing" (VULKAN-FREE-PLAN, goal 1), not towards "no Vulkan call" (goal 2): that needs iOS's images in memory of ours.
 **Rules stay:** our pixels then lie in iOS's image, though Vulkan writes them there. So it needs the user's yes as every step beyond shadow does, and the switches that are off with turns (matrix, copy and shape) stay off.
 
 Counts: [phone] the last `targets not shared` line of 12 runs; [rec] the recording run1 from frame 1245 on, read by a script of its own (`$PVRSP/landing/`); it is one older recording with all screens mixed.
@@ -348,10 +349,27 @@ Two ways, one after the other:
 Half of it has been seen: in vkw3 our GPU drew into a buffer Vulkan had exported and Vulkan copied the finished picture out of it. New is only the copy into a level.
 - **`vk_wait` with one more step:** Vulkan makes a BGRA8 image with 4 levels and the usage iOS's have, fills every level with a word of its own, waits for our job, and copies its picture out of the buffer into level n. Then it copies all levels out.
 - **Right if** level n is our picture in every texel, every other level still has its word, and a control run without the copy shows the word in level n too.
-- **Cases:** 68x72 with 4 levels, n = 0, 1 and 2 (34x36 and 17x18: odd rows), and one level of an image placed over the same bytes as another, as in iOS's heaps. The time of the copy alone is taken along.
-- It needs no export of an image and no layout. It is one submit of ours and a few of Vulkan's for each case.
+- **Cases:** 68x72 with 4 levels. Our jobs are iOS's own recorded passes of such a chain (68x72, 34x36, 8x9), whose Vulkan pictures we have; for level 2 a piece of 17x18 of one of them. Each level alone, then all in one group behind a run of our jobs. Then the same with the word "not
+  drawn": no copy, Vulkan draws the level itself. The time of the copies alone, at chain sizes and at the clock as it is.
+- It needs no export of an image and no layout. Images over the same bytes, as in iOS's heaps, are not in it: that is rt's own order, and rt's tests are the place for it.
 
-### 6. In this order
+### 6. A run of passes in one turn, and the form it should end in
+| Segment | Holds | Goes |
+|---|---|---|
+| hand-over | the sources from outside the run that are not kept; `done` | always |
+| taking back | the wait; the moves of overlapping heap textures of the whole run | always |
+| landing | **all copies of the run, in the order of its passes** | if the word says drawn |
+| the passes | all of the run | if it does not |
+
+- **Smelt** draws the passes one after the other, each into a buffer of its own; a later one reads an earlier one's buffer. Kicks that follow each other take 11 to 40 us each (a7648c1598bf253e4).
+- **Only a part was drawn: all or nothing.** One word for the run; one job that fails, comes late or is refused gives the whole run back to Vulkan. That is always right, for nothing was written to iOS's images before the word, and Vulkan's passes find what they would have found.
+  Taking the finished beginning and letting Vulkan do the rest would be right too, if the copies keep the passes' order. It needs a word for each pass and saves work only when something fails. Not before the logs show that this happens often.
+- **Why the order of the copies matters:** images of one run may lie over the same bytes of a heap. Copied in the order of their passes they leave the bytes as Vulkan's passes would. The moves of such images must go in the same order, each ahead of its copy, not all at once: to be shown with rt's own tests.
+- **What ends a run:** a pass that cannot be ours, any encoder that is no render pass, an event, the end of the command buffer. rt learns only at the next encoder that the run goes on, so a run stays open until something ends it.
+- **With step A** (above: our kick, and Vulkan's queue waits for our last fence on the GPU) no thread is held and nobody waits: the landing waits for our last 3D as vkw3's copies did. That is the form it should end in. Then the word must be given at the kick, before anybody knows that the
+  jobs were drawn. A job the GPU drops would land an old buffer. The buffer is ours, so this can be seen afterwards and end the turns, but that one picture is wrong. So step A comes only after many runs with the look on, as its first risk says.
+
+### 7. In this order
 1. The proof above.
 2. The landing in iDroid, off by default, for BGRA8 targets that do not load, single passes, the sources copied ahead. In shadow mode **dry**: the landing goes into an image of our own making, and is compared with what Vulkan's pass left.
 3. One turn for a run of passes. Only then does it pay.
