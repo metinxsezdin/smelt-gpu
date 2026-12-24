@@ -997,7 +997,7 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *But it does not change the picture:* with rims of 0 the program would write the picture times s(150) s(148), and those are 1.0859375 and 0.92138671875 in all 4,366 draws: 256 of 256 values come back. With a rim under .0001:
   none of 9.4 million cases (every value, every overlay colour allowed) would be another 8-bit value, the furthest .300 of a step from its own (.5 would change it). `x < -5` alone never decided. So **a form without
   the discard draws the same picture wherever the two scales are these**, on condition of these bytes in every draw. By arithmetic of a model; a picture beside iOS's program must show it.
-- *The same in all 4,366 draws,* so conditions may take their place: w1 = w2 = 1, c1 = c2 = 0, light (0, -1), soft .75, inset 0, flag 0, limits (1.0859375, 0), the mix to the round normal (f3) 0. Not the same: the angles,
+- *The same in all 4,366 draws of run1* (the limits and the scales NOT in other runs, see below, "iOS moves the rims' two scales"), so conditions may take their place: w1 = w2 = 1, c1 = c2 = 0, light (0, -1), soft .75, inset 0, flag 0, limits (1.0859375, 0), the mix to the round normal (f3) 0. Not the same: the angles,
   w3 = w4 (8 in 4,314), c3 = c4 (11.34 in 4,316), the colours, 31 matrices, the box, the corner.
 - *Not read yet in the live programs:* values handed on twice in one group (4 to 6 a program), operations (13, 17, 49, 61), (13, 17, 49, 53, 61) and (13, 17, 44, 48, 49, 61), the discard's own groups. So which
   roundings the live programs keep is not known yet.
@@ -1032,3 +1032,38 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
   bank (1, 0) with the third bit read; R3 a reciprocal takes its operand from X (bits 27, 29) and puts its result there (23, 26); R4 bit 30 is the 16 of its result register; R5 (13, 45, 49) a sum that asks whether it is
   above 0. Another place, no second value or another operand in R1 spoils both programs. Readings until captures of our own show them: caprims asks.
 - *caprims:* 8 shaders and the control, compile only: each of the two in two forms without the discard for the common constants, b20a27 whole, one rim, four presses, comparisons that choose.
+
+## 2026-12-24: caprims read; caprims2 prepared
+- *Ran at 15:05,* 9 of 9, control word for word. **By the frozen reader (a504168) no form of the rims is good;** `press` is. R1 to R4 stand in no program of ours but R2 and R5 once each in c_v and c_k: they stay readings.
+- *By a second reader, written after the captures were seen:* `b_all` is iOS's in all four channels around the overlay's strength; inside it the v form keeps halves iOS leaves out. `b_k`'s strength is iOS's but for the width written
+  as 1.0, which the vendor multiplies out; `c_k`'s distance, polynomial and all, is iOS's. Without the branch on the limit, y a + (1 - a) e becomes (y - e) a + e.
+- *Size:* ours has 304 to 461 words, iOS's b20a27 585: constants alone are worked out once a draw.
+- caprims2 (gencaprims.py second): 7 shaders and the control, these put together.
+
+## 2026-12-24: caprims2 read: one rounding is left; caprims3 prepared
+- *Ran at 15:13,* 8 of 8, control word for word. **By the frozen reader (0f832ab) no form is good.**
+- *By a reader that knows two things more* (the marks if .. join; bit 64, the 128 of operand A's shared register: nine groups, registers 128 and 130, where the block has the number): `b_if`, `b_two` and `c_if` are iOS's b20a27 and
+  80d4bb in all four channels but for one kind of place. In r3' + r1 and r4' + r2 iOS's program rounds the last product of r1 (r2) first, for there it is multiplied by a reciprocal that is 1; ours makes product and sum in one step.
+  With these two products rounded in the captured expressions `b_if` and `c_if` match: 58 and 72 places, every number found in the block, and what each constant register must hold is known.
+- *Size:* 315 and 447 words; iOS's b20a27 has 585. A quarter to a half of the work is gone, by what never changes and by what is worked out once a draw.
+- *caprims3* asks the vendor for these two roundings, by a mark on the products or on the sums. If neither works, the two steps are parted by hand. No further package.
+
+## 2026-12-24: caprims3 read: iOS's four rims in our own GLSL, GOOD by the frozen bar
+- *Ran at 15:36,* 5 of 5, control word for word (a first try at 15:33 lost its answer on the link and says nothing). **`b_s` is iOS's b20a27 and `c_s` iOS's 80d4bb,** by the frozen reader (ea54645): all four channels, every rounding,
+  58 and 72 places, all 2 and 11 numbers in the block; for draws with the common constants and without the discard. 316 words for iOS's 585, and 449 for 726. The mark NoContraction on the two sums did it; on the products (`_m`) not.
+- *Packed for our draws* (rimpack.py): 34 and 39 words a draw, and 6 and 15 numbers that never change, for which a condition holds the scales, the limit and the softness; the matrix as iOS's own halves. iOS's push
+  block is 84 bytes there, so 40 words are free. The packed programs are read as iOS's once more, each register against what the block holds.
+  Reciprocals of constants are made by the CPU, exactly rounded; the GPU's may differ in the last bit.
+- *compiler/src/rimfrag.rs:* both, with 14 conditions of each draw. The discard's scales and the limit are among them. No picture yet.
+- *A program without a discard in the pipeline of one that has it:* the state does not tell them apart. capnext's d_no and d_yes differ in the program, one literal of four words with its transfer, bits 8 and 9 of the entry's word 2
+  (which the rims have anyway, for their derivatives), and places. One pair of captures, without depth: that is all it stands on.
+- *Entry word 2, bits 0 and 1:* not "a DMA program is there", but the shared registers the DMAs fill, in units of 64: 1 in 2,503 captures (up to register 63), 2 in 61 (65 to 127 registers), 3 in 6 (129 and 131), and 2 in five
+  with just 64. All programs of ours stay below 64, so the 1 they have was right; more is refused by name now.
+
+## 2026-12-24: iOS moves the rims' two scales; the condition for leaving the discard out, by what it means
+- *Wrong before:* the halves at 148 and 150 of buffer 1 (.92139, 1.0859) and the limit at 136 were taken as fixed, for run1 never changes them in 4,366 draws. The test over other runs' recorded passes said otherwise: a draw of
+  step3 has .92090, and .80176 with 1.2471 lies in step3's memory (no draw was seen with it). They are each other's reciprocals, rounded to halves. That they follow the display's brightness is a guess.
+- *What the discard needs* is not these numbers but that every 8-bit value comes back through the two: |s148 s150 - 1| 255 <= .3, with a limit above 0 and up to 2 (`rimfrag::returns`, asked of each draw's own bytes). With a rim
+  under .0001 and the rounding to a half that is under half a step. All 2,049 scales from 1 to 4 with their rounded reciprocals pass.
+- *Counted, run1:* of 4,617 draws 4,366 keep every condition, none breaks one, 251 have no constants in the recording. (97 have -0 for the light's x: the same number, now taken.)
+- *Packed anew:* 34 and 39 words a draw, 4 and 13 numbers. The reader refused a first form, rightly: the scale at 150 is handed on whole to the next group, so it cannot be half of a register.
