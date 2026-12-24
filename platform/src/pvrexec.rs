@@ -1766,6 +1766,11 @@ impl PvrExecutor {
         r
     }
 
+    #[cfg(test)]
+    pub(crate) fn ui_trusted(&self) -> (bool, u32) {
+        self.state.lock().ui.as_ref().map_or((true, 0), |ui| ui.trusted())
+    }
+
     /// For a tool, before its first job ([`Session::let_kicks_wait_for_others`](crate::uisession::Session::let_kicks_wait_for_others)); after [`ui_with`](Self::ui_with).
     pub fn ui_let_kicks_wait_for_others(&self) -> Result<(), ExecError> {
         self.state.lock().ui.as_mut().ok_or(ExecError::Hung)?.let_kicks_wait_for_others()

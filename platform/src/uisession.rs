@@ -84,6 +84,7 @@ pub fn mark_end() {
 pub fn begin() {
     let now = Instant::now();
     LAPS.set(Some(Laps { start: now, last: now, steps: Vec::with_capacity(32), said: Vec::new(), mark: (0, 0, 0) }));
+    crate::ways::next_job().for_each(|(name, on)| say(name, on as u64));
 }
 
 /// What the steps on this thread said so far (`turn`'s line has steps of its own): it is not said again.
@@ -432,6 +433,12 @@ impl Session {
     pub fn with(limits: Limits, settings: Settings) -> Session {
         eprintln!("smelt-hybrid: ui session: on, {settings:?}");
         Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false }
+    }
+
+    /// Whether every slot still believes what jobs say of where they wrote, and how many jobs the busiest had.
+    #[cfg(test)]
+    pub(crate) fn trusted(&self) -> (bool, u32) {
+        (self.slots.iter().all(|s| s.trust), self.slots.iter().map(|s| s.jobs as u32).max().unwrap_or(0))
     }
 
     /// It met an error after its first call for a job, or a hang. Nothing of it may be freed.
@@ -1255,7 +1262,7 @@ mod maker {
     use super::*;
     use crate::hybrid::Step;
     use crate::iosgpu::{IosBase, ReplayKicker};
-    use crate::uipass::{self, Checked, Outside, Pipes, Reload, Span, Ui};
+    use crate::uipass::{self, Outside, Pipes, Reload, Span, Ui};
 
     /// The TA command of a pass at its target's own size (`uishared::round_to_8`). Only the feature `ui` makes such passes.
     #[cfg(feature = "ui")]
@@ -1304,16 +1311,11 @@ mod maker {
         known: Vec<Known>,
         /// The programs' of the job made last.
         stamp: u64,
+        /// `SMELT_UI_KEEP=1`: jobs kept for the next pass like theirs.
+        pub(crate) shelf: crate::uikeep::Shelf,
     }
 
-    /// A finished and checked job; its memory is in `job.snap`.
-    pub struct Made {
-        pub desc: Desc,
-        pub job: uipass::Job,
-        pub checked: Checked,
-        /// Its TA command, if not `build::ta(desc)`.
-        pub ta: Vec<u32>,
-    }
+    pub use crate::uikeep::Lent as Made;
 
     fn said(e: Step) -> String {
         let (Step::Refuse(e) | Step::Fault(e)) = e;
@@ -1325,8 +1327,12 @@ mod maker {
             let mut slim = base.clone();
             let (ours, rest) = slim.snap.bufs.drain(..).partition(|b| OURS.iter().any(|r| r.contains(&b.va)));
             slim.snap.bufs = ours;
-            Maker { slim, rest: Arc::new(rest), known: Vec::new(), stamp: 0 }
+            Maker { slim, rest: Arc::new(rest), known: Vec::new(), stamp: 0, shelf: Default::default() }
         }
+
+        /// What a job is checked against.
+        #[cfg(test)]
+        pub(crate) fn base(&self) -> &IosBase { &self.slim }
 
         fn known(&mut self, base: &IosBase, kicker: &ReplayKicker, load: bool) -> Result<usize, String> {
             if let Some(i) = self.known.iter().position(|k| k.load == load && k.asked == kicker.desc) {
@@ -1350,13 +1356,35 @@ mod maker {
         }
 
         /// [`done`] for a job of this one.
-        pub fn done(&self, s: Snapshot) {
-            crate::uipool::give_as(s, Some((&self.slim.snap, self.stamp)));
+        pub fn done(&mut self, s: Snapshot) {
+            if let Some(s) = self.shelf.back(s) { crate::uipool::give_as(s, Some((&self.slim.snap, self.stamp))) }
         }
 
-        /// The job of `ui` for `kicker`'s target. `base`: the one this was made of.
-        /// `outside`: what of the pass is another driver's (`uishared`).
+        /// The job of `ui` for `kicker`'s target: a kept one with the words of this pass, or [`anew`](Self::anew).
         pub fn make(&mut self, base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Made, String> {
+            if !crate::uikeep::on() { return self.anew(base, kicker, pipes, ui, reload, outside) }
+            let (asked, rest) = (kicker.desc.clone(), self.rest.clone());
+            let mut shelf = std::mem::take(&mut self.shelf);
+            let taken = |d: &Desc| crate::pvrexec::reserved(d).into_iter().chain(rest.iter().map(|b| (b.va, 4 * b.words.len() as u64))).collect::<Vec<_>>();
+            // Both of the proof's jobs are there at once; the one made anew is given back when it was looked at.
+            let me = RefCell::new(&mut *self);
+            let made = shelf.job(&asked, pipes, ui, outside, &taken, &mut || me.borrow_mut().anew(base, kicker, pipes, ui, reload, outside), &mut |s| me.borrow_mut().done(s));
+            let r = match made {
+                Err(e) => Err(e),
+                Ok(Some(m)) => {
+                    lap("kept");
+                    if shelf.counts.borrow().patched.is_power_of_two() { eprintln!("smelt-hybrid: ui: keep: {}", shelf.line()) }
+                    Ok(m)
+                }
+                Ok(None) => self.anew(base, kicker, pipes, ui, reload, outside).inspect(|m| shelf.learn(&asked, pipes, ui, outside, m)),
+            };
+            self.shelf = shelf;
+            r
+        }
+
+        /// The job of `ui` for `kicker`'s target, built and checked. `base`: the one this was made of.
+        /// `outside`: what of the pass is another driver's (`uishared`).
+        pub fn anew(&mut self, base: &IosBase, kicker: &ReplayKicker, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Made, String> {
             let i = self.known(base, kicker, ui.load)?;
             let k = &self.known[i];
             let build = || -> Result<uipass::Job, String> {
@@ -1407,7 +1435,7 @@ mod maker {
 
     /// The memory of a job of [`make`] that is done with, for the next one.
     pub fn done(s: Snapshot) {
-        MAKER.with_borrow(|m| match m { Some(m) => m.done(s), None => crate::uipool::give(s) });
+        MAKER.with_borrow_mut(|m| match m { Some(m) => m.done(s), None => crate::uipool::give(s) });
     }
 
     /// `SMELT_UI_BURST=n` (at most 64): how often the first pass of each shape is drawn again if it came out equal ([`burst`]: 3 or, with several slots, 5 times `n` submits). These submits come on top of `SMELT_UI_MAX`. Only with `SMELT_UI_SLIM=1`.
@@ -1706,6 +1734,8 @@ pub(crate) mod tests {
         let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
         let (k, _) = crate::hybrid::tests::kicker_into(&dir, crate::uipass::tests::region());
         let mut maker = TestMaker::new(&base);
+        // `SMELT_UI_KEEP=1`: out of kept jobs. What is measured has the proofs of the first ones in it, so the median tells, not the mean.
+        crate::uikeep::ON.set(std::env::var("SMELT_UI_KEEP").is_ok_and(|v| v == "1"));
         let large: Vec<_> = passes.iter().filter(|p| p.1.draws.len() >= 8).collect();
         // As in a turn: the pictures are another driver's, so no texel goes through the job.
         let outside: Vec<_> = large.iter().map(|(_, ui)| {
@@ -1797,7 +1827,7 @@ pub(crate) mod tests {
         fail: Option<usize>,
         /// Fences never signal.
         dead: bool,
-        kicks: Vec<Kick>,
+        pub(crate) kicks: Vec<Kick>,
         /// Fence -> its kick.
         fences: BTreeMap<i32, usize>,
         /// The open descriptors of fences, each with the kicks it stands for.
@@ -1834,9 +1864,9 @@ pub(crate) mod tests {
             std::mem::take(&mut self.memory).into_iter().for_each(|(p, n)| World::give_back(p, n));
         }
     }
-    struct Kick {
+    pub(crate) struct Kick {
         connection: usize,
-        memory: BTreeMap<u64, Vec<u8>>,
+        pub(crate) memory: BTreeMap<u64, Vec<u8>>,
         maps: BTreeMap<u64, (usize, usize)>,
         ta: Vec<u8>,
         d3: Vec<u8>,

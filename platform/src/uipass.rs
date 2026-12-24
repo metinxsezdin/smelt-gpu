@@ -745,7 +745,7 @@ pub(crate) fn last_vertex(d: &Draw, buffers: &[Arc<Vec<u8>>]) -> Result<u64, Str
     u64::try_from(most as i64 + d.base_vertex as i64).map_err(|_| "refused: ui-index: a negative vertex".into())
 }
 
-mod keep;
+pub(crate) mod keep;
 pub use keep::Kept;
 
 /// The draws of a pass as the stream has them, and what they need of the job's other memory.

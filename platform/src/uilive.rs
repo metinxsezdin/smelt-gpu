@@ -1722,7 +1722,7 @@ impl Worker {
             *at = Instant::now();
         }
         // Where gpu-host has its frame threads, as our screen threads; to see what the core is worth.
-        if std::env::var("SMELT_UI_CPU").is_ok_and(|v| v == "1") { crate::cpu::place_this_thread("smelt-ui") }
+        crate::cpu::place_as("smelt-ui", crate::ways::CPU.on());
         #[cfg(feature = "turn")]
         if let Some(turn) = t.record.turn.clone() {
             return self.in_turn(t, &turn);
