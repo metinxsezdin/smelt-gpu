@@ -1441,6 +1441,7 @@ pub(crate) mod tests {
     }
 
     /// A pipeline's print is of its words as placed: one word of any block changed, another print; a block gone, none; placed at another place, another.
+    #[cfg(feature = "ui")]
     #[test]
     fn a_print_is_of_what_was_placed() {
         let Some((p, found)) = crate::uilive::tests::fixed() else { return println!("SKIP: no grabs") };
