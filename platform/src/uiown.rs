@@ -1645,6 +1645,7 @@ pub(crate) mod tests {
     /// Three jobs for the phone, iOS off, for a83ae635496fe01cf's bar (`pvr/sh/genblurpic.py`): iOS's blur step of mips2 `equal-2`, 112x56 out of level 0 of 224x112, that level given as a picture of
     /// one level, and the shader asking for level 1. `1-ours-recorded` and `3-ours-noise` with our program, `2-live-noise` with iOS's; the noise is the table's. `SMELT_BLURPIC` names the folder, `SMELT_BLURPIC_LIKE` the job with
     /// iOS's program and the recorded picture that came out EQUAL on the phone (lodpic2 `3-asks1`): what is made here with that program and picture must be that job in all that its addresses lead to.
+    #[cfg(feature = "ui")] // `uireplay` is
     #[test]
     fn jobs_of_the_blur_step_for_the_phone() {
         let (Ok(to), Ok(like)) = (std::env::var("SMELT_BLURPIC"), std::env::var("SMELT_BLURPIC_LIKE")) else { return println!("SKIP: no SMELT_BLURPIC, SMELT_BLURPIC_LIKE") };
