@@ -276,6 +276,89 @@ different picture is out for the whole process; dropped pipelines take all proof
 - It is of the data it was drawn with. Other vertices, constants or texels can take another way through the same program.
 - It is of our list of placed words, which is written to the slots, not of the slots' memory.
 
+## Where the other passes land: iOS's images that are not shared (2026-12-24, on paper; nothing built or run)
+**Short answer.** These passes can leave Vulkan without sharing their images at all. Smelt draws into a buffer in rows that Vulkan exports, as today for its copies; Vulkan then copies that buffer into the level
+or the heap image ("the landing"). Vulkan's render pass is gone, one copy of Vulkan's stays. Sharing the images themselves is possible for few of them and costs more. The first proof needs no iOS.
+**Rules stay:** our pixels then lie in iOS's image, though Vulkan writes them there. So it needs the user's yes as every step beyond shadow does, and the switches that are off with turns (matrix, copy and shape) stay off.
+
+Counts: [phone] the last `targets not shared` line of 12 runs; [rec] the recording run1 from frame 1245 on, read by a script of its own (`$PVRSP/landing/`); it is one older recording with all screens mixed.
+
+### 1. Why they are not shared
+`shared.rs` `unfit` asks for one level, 2D, one sample, three formats. A texture placed in a heap is never asked at all: a hardware buffer is memory of its own, and a heap texture has the heap's.
+| Kind | Of all passes [phone, step3 to step4e] | What stops it |
+|---|---|---|
+| BGRA8 with 4 levels, the blur chain | 27 to 46 % | `levels`, and [rec] the heap: 6,978 of the 7,352 passes into BGRA8 images with levels go into heap textures |
+| BGRA8 with 1 level | 16 to 28 % | [rec] the heap: 1,557 passes. The 780x1740 ones are textures of their own and are the shared ones |
+| RGBA8 with 1 level | 5 to 19 % | the display's own pass, not iOS's |
+
+- **Not known:** that the phone's home screen has them in heaps too. The logs so far give levels and format, not the memory. step3k's line `targets not shared, by memory` (`Texture::origin`) will say it.
+- **What they look like** [rec]: every one is made at an offset stated by iOS (`newTextureWithDescriptor:offset:`), in 2 heaps for the chains and 7 for the others. They are short-lived: 1,466 of 1,601 chain images are drawn in one frame alone. About half of the
+  heap targets (2,258 of 4,157) lie over bytes that another texture made in the same frame has as well (rough: sizes without the driver's rounding, and not a proof that both were in use at once).
+- **How they are drawn** [rec]: each level once, from 0 up, always cleared; no pass states a part of the level; nothing else is stored. Of the one-level BGRA8 ones 491 of 1,557 load.
+- **Which passes at home** [phone, sizes of the passes we drew]: a chain 68x72 with 34x36, 17x18, 8x9; 126x126; 178x208 and 146x208 (`glass_background_cr`); 224x336 and 224x112 with their levels.
+
+### 2. The image itself, exported: possible, but not for heap textures
+| Asked | Answer |
+|---|---|
+| The layout as a texture | Known: level behind level without gaps, Morton order (UICAP-NOTES section 7: 5 sizes, every texel) |
+| The layout as a target | Known: 5 levels of 3 images. The end-of-tile program names the level's address, the rest is a plain target of the level's size, uncompressed. **Refused until seen:** a level that begins off a multiple of 0x800, compressed images, other formats |
+| Does exporting change it | One size only, equal in all 152,880 texels. **Under three: a named refusal** |
+| Hardware buffers | Not with levels: the flag is `GPU_MIPMAP_COMPLETE`, a whole chain down to 1x1, and 4 levels of 68x72 are none. The phone made none either (`q_mips`) |
+| An exported ordinary image | Vulkan wants an allocation for it, so a heap texture would leave its heap. The driver backs only the pages that hold a texel; our import of such a memory has never been tried |
+| The whole heap exported | Every image in it must then be made for exported memory, sampled ones too. Not known: whether the driver takes that, and whether it changes their layout. No capture |
+
+**The price of it:** a make takes 0.6 to 1.8 ms on average [phone, `us a make`, hardware buffers]. Home has about 1.2 one-level passes and 0.6 chains a frame [phone], and [rec] most such images are new. Memory is no longer reused inside the heap. And a job of ours that hangs or comes late has already
+written into iOS's image.
+
+### 3. The landing
+| Segment of iOS's command buffer | Holds | Goes |
+|---|---|---|
+| hand-over | **new:** the copies of the sources that are not kept; then `done` | always |
+| taking back | waits for Smelt's word; the moves of heap textures the pass owes, as today | always |
+| **landing (new)** | a copy from the exported buffer into the target, at its level | **only if Smelt drew** |
+| the pass | Vulkan's | unless Smelt drew |
+
+- **iOS's image is never handed to us**, so it needs no release or acquire, and no copy of what the pass loads is taken back, and a hung, late or dropped job leaves no trace in it. What `shared-unchanged` looks for can be looked for in our own buffer.
+- **The heap stays as it is.** Vulkan's copy names iOS's own image; its memory, its overlaps and its layout stay the driver's business. The moves of overlapping heap textures already go with "taking back".
+- **No new words for Smelt.** Small passes are drawn into our 780x1740 target in rows of 3,120 bytes already, by copies, and those pictures are proved. The landing buffer is that target: 0x52e000 bytes, and Vulkan's copy names rows of 780 texels.
+  A buffer for each target and not pieces of one: Smelt refuses a target with an offset (`shared-offset`).
+- **One decision.** The landing reads the same word as the pass (`left_out`), the other way round, when it is staged. That is after the wait, and the word cannot change by then.
+- **The buffer needs a hand-over of its own** (a7648c1598bf253e4): rt's is for images alone. A buffer barrier from the foreign queue family to the runtime's goes into "taking back", ahead of the copy, and the opposite one before we write again.
+  vkw3 had such a barrier. Nobody has tried without; the specification asks for it.
+- **The buffer outlives the turn.** After a turn that ran into its limit our job may still write. The buffer is given again only after our own fence.
+
+**The sources are what blocks today** [src]. In Vulkan's stead a turn is given only if a kept copy of every source is there. A heap texture whose bytes others have too is never kept (`watch.rs`), and level n reads level n - 1, drawn just before. So a chain would never get a turn.
+Two ways, one after the other:
+1. The missing copies are recorded in the hand-over, ahead of `done`. Today they are refused only because they are recorded behind the pass. The place exists: what a loading pass loads is
+   copied in that very segment. Each copy needs a barrier against what wrote level n - 1 just before, and its mark, so that stale texels are noticed (a7648c1598bf253e4, by reading).
+2. **One turn for a run of passes.** A level that Smelt drew itself need not be copied at all: it is in our memory. [rec] For 1,346 of 1,601 chain images all passes lie next to each other in one command buffer; for 1,172 every reader of them is in it too. In all 1,741 command buffers with
+   heap targets there is nothing but render passes between the first and the last of them.
+   Not as the code is: rt's `must_run` allows exactly one encoder and four segments since `set_aside`, and `Turns::give` takes one pass. The word is then all or nothing: if our third job fails, the whole run goes back to Vulkan. That fits the landing, which writes nothing before the last job is known to be good.
+- **Between the two:** inside a chain Smelt can read level n - 1 as its own picture in rows (`SMELT_UI_CHAIN` does so by copies). Then only the first pass needs a source of Vulkan's. Whether the GPU answers a request for level 1 or more with the only level there is, is asked by the package lodpic.
+
+### 4. What it costs
+| | |
+|---|---|
+| Memory | 5.2 MiB for each target that is open at once. The heap's memory is not touched |
+| Copying | [rec] 614 KiB a frame at the median, 4.4 MiB at 95 %, in frames that have such BGRA8 passes. The home passes above copy 0.3 to 294 KiB each. The time is not measured |
+| **Waiting** | The real price. A turn holds Vulkan for 5 to 9 ms at the median [phone, step4b to step4e]. Home has about 3.6 of these passes a frame: turn by turn that is more than a frame at 60 Hz. **So single turns are for the proof, not for use** |
+| What cures it | One turn for the run (3.2), then Vulkan's queue waiting for our fence on the GPU instead of the CPU, which vkw3 showed (one run) |
+
+### 5. First proof, iOS off
+Half of it has been seen: in vkw3 our GPU drew into a buffer Vulkan had exported and Vulkan copied the finished picture out of it. New is only the copy into a level.
+- **`vk_wait` with one more step:** Vulkan makes a BGRA8 image with 4 levels and the usage iOS's have, fills every level with a word of its own, waits for our job, and copies its picture out of the buffer into level n. Then it copies all levels out.
+- **Right if** level n is our picture in every texel, every other level still has its word, and a control run without the copy shows the word in level n too.
+- **Cases:** 68x72 with 4 levels, n = 0, 1 and 2 (34x36 and 17x18: odd rows), and one level of an image placed over the same bytes as another, as in iOS's heaps. The time of the copy alone is taken along.
+- It needs no export of an image and no layout. It is one submit of ours and a few of Vulkan's for each case.
+
+### 6. In this order
+1. The proof above.
+2. The landing in iDroid, off by default, for BGRA8 targets that do not load, single passes, the sources copied ahead. In shadow mode **dry**: the landing goes into an image of our own making, and is compared with what Vulkan's pass left.
+3. One turn for a run of passes. Only then does it pay.
+4. Passes that load: what the pass loads is copied into the landing buffer in the hand-over; Smelt draws over it.
+5. Later, where all readers of an image are ours too: no landing at all.
+**Not covered:** RGBA16F (as many heap passes as BGRA8 with one level [rec], loading for the most part), format 542, targets over 780x1740 (4 passes [rec]).
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
