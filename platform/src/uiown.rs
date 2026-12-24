@@ -36,8 +36,8 @@ use sha2::{Digest, Sha256};
 use smelt_cmd::draws::Rect;
 use smelt_cmd::draws::BoundBuf;
 use smelt_cmd::multi::{self, Dma, Src, Topology};
-use smelt_shaderc::isel::{Blend, BlockWord, ColourState, CLAMP_BLOCK_REG, FIN_BLOCK_REG, PREMUL_BLOCK_REG};
-use smelt_shaderc::{lower, passes, varying};
+use smelt_shaderc::isel::{Blend, BlockWord, ColourState, CLAMP_BLOCK_REG, FIN_BLOCK_REG, PREMUL_BLOCK_REG, ROUNDED_PRODUCT_BLOCK_REG};
+use smelt_shaderc::{captured, dither, lower, matrixfrag, passes, pathfrag, varying};
 
 use crate::manydraws::Programs;
 use crate::pushbind::{Kind, Push, Stage, WINDOW};
@@ -65,13 +65,32 @@ const TWO_DMAS: [u32; 4] = [0xf000_1000, 0xf400_1810, 0, 0];
 const ONE_DMA: [u32; 4] = [varying::DMA_CODE, 0, 0, 0];
 /// The heap a descriptor pair's words are an address in, >> 4.
 const HEAP: u64 = 0xf0_0000_0000;
-/// Texture formats our programs may sample: BGRA8Unorm and A8Unorm. The vendor's program tests the word for the XR formats, whose texels it maps.
-const FORMATS: [u32; 2] = [80, 1];
+/// Texture formats our programs may sample: BGRA8Unorm, A8Unorm, RGBA8Unorm and RGBA16Float. metal2vulkan's program asks the word for the formats whose texels it
+/// makes itself (BGR10_XR, BGRA10_XR, two planes, 4:2:2: `lower::texture::{extended_unorm, planes, chroma}`) and keeps the sampler's value for every other, so these
+/// are one to it, and ours has no such test. iOS's lists in Settings sample 70 alone (86b6e6: own9 lost 663 passes to its refusal), 8ff2dc 115.
+const FORMATS: [u32; 4] = [80, 1, 70, 115];
 /// Sampler words our programs may sample with: normalized coordinates, clamped to the edge, isotropic, no comparison or reduction, all levels; nearest (0) or
 /// linear (6). metal2vulkan's program reads the word for samplers in pixels alone; the rest of the state is the entry's.
 const SAMPLER_WORDS: [u32; 2] = [0, 6];
 /// A compile that would fit no worker's stack must not take the process with it.
 const STACK: usize = 64 << 20;
+
+/// The path shapes whose programs are our own, not the vendor's words: the level of `SMELT_UI_OWN_PATHS` that takes each, its pipeline's id in the log, the vendor's program and ours (sha256).
+/// Nothing else is ever taken there, so neither a change of the compiler nor another driver slips through. **For shadow runs without turns alone** ([`paths`]): their proof is a picture.
+const PATHS: [(u32, &str, &str, &str); 3] = [
+    // path_cubic_frag_lph
+    (1, "02d2606d", "5c754337d7b0836e8222c9a951ced159f53a307f08e6f76dbe3d7766dbb50de7", "165c5afb2a89c559528a9726b35e8df146da209a914485c60508e4490b9a4917"),
+    // path_blit_frag_lph over colour 0, and over colour 1
+    (2, "b39b0aaa", "010b74b1ac25298d506996b2f033ca8149225b07ecafd742d1b3b47f32233793", "5e4a070b2d72ad97d9bcffe127f553f80706d16aecec91dde7442e484d4e2c0e"),
+    (2, "17c776ee", "76253fccc894b7c46d17da4d192b371e5b055a80b2c7def07ccd8818511d0d82", "4fb6a01d071b8277c171ed1084b8766af1fc0d6f1d5bc5a76579dc260d457a7b"),
+];
+
+/// The same for iOS's colour matrix (89802d, 9 % of the fragment binds): by a switch of its own, `SMELT_UI_OWN_MATRIX=1`, so that a difference names its program.
+const MATRIX: (&str, &str, &str) = ("cdf10832", "54d50fc2a51ee314bb42195645e57abf5d840bffddc90d7e81234751931eea6b", "d4550f2ee99ebb62644249fc5b22a093076642e72d0ae28e62dd6299deddb90b");
+/// **Before it may go beyond shadow runs:** a draw whose limit (the half at byte 136 of buffer 1) is not 0 must be refused there by name until such draws have come out EQUAL. The program has
+/// two ways of limiting the colours, and both are calculated only: every recorded pass has limit 0. Today no such step exists: with turns the switch is off ([`matrix`]).
+/// First register and words of its block (`matrixfrag`). One transfer of 25 words: learn9 `e9_matrix`.
+const MATRIX_BLOCK: (u32, usize) = (2, 25);
 
 /// What colour 0 holds before a pass whose first draw must cover all of it (BGRA8, no colour of iOS's boot).
 pub const MARK: u32 = 0xff35_c2e7;
@@ -80,6 +99,10 @@ pub const MARK: u32 = 0xff35_c2e7;
 pub struct Own {
     /// `SMELT_UI_OWN`.
     level: u32,
+    /// `SMELT_UI_OWN_PATHS`, see [`PATHS`].
+    paths: u32,
+    /// `SMELT_UI_OWN_MATRIX`, see [`MATRIX`].
+    matrix: bool,
     dir: PathBuf,
     libraries: BTreeMap<[u8; 32], Result<Arc<Vec<u8>>, String>>,
 }
@@ -94,14 +117,27 @@ pub struct Placed {
     pub program: (u64, Vec<u32>),
     /// What the program is given, and the PDS code that gives it.
     pub data: Option<(Data, (u64, Vec<u32>))>,
+    /// The vendor's fragment side as it was, for passes with a draw that ours does not fit ([`settle`]).
+    theirs: Theirs,
     /// Where the vendor's blocks are: nothing of the pipeline's fragment side may name them.
     pub vendors: Vec<u64>,
     /// The colour is written over what was there: no blending, all channels.
     pub opaque: bool,
     /// It leaves out roundings to half that iOS's shader has: off by up to one step. Level 5 alone.
     pub near: bool,
+    /// The tile word it writes, if that is another colour's than colour 0 (the path shapes').
+    pub other: Option<u32>,
     /// The vertex shader's position: Metal buffer index, byte offset, stride (four floats), where the pipeline says so.
     position: Option<(u32, u64, u64)>,
+}
+
+/// What of a compiled pipeline is its fragment program's: the 0xed entry, its DMAs and program, and all literal blocks as those DMAs number them. The blocks stay where they were placed.
+#[derive(Clone, Debug, PartialEq)]
+struct Theirs {
+    ed: u32,
+    dmas: Vec<Dma>,
+    usc: Option<[u32; 2]>,
+    lits: Vec<Vec<u32>>,
 }
 
 impl Placed {
@@ -122,6 +158,8 @@ pub struct Data {
     /// Metal's fragment slots of the texture and its sampler; None: constants alone, from register 0 on. A sampler of None is made in the shader:
     /// metal2vulkan's element of it is in the push block.
     pair: Option<(u32, Option<u32>)>,
+    /// The same of a second texture (the dither's noise), in the two registers behind the pair's.
+    noise: Option<(u32, Option<u32>)>,
 }
 
 impl Data {
@@ -141,6 +179,21 @@ impl Data {
         self.at + self.block.len() + self.reg as usize
     }
 
+    /// Why draw `d`'s textures or samplers are not for our program.
+    fn misfit(&self, d: &Draw, ui: &Ui) -> Option<String> {
+        for (texture, sampler) in self.pairs() {
+            let Some(tex) = d.textures.get(&(Stage::Fragment, texture)).and_then(|t| ui.textures.get(*t)) else { return Some("own-texture: none bound".into()) };
+            if !FORMATS.contains(&tex.format) || tex.word >> 16 != tex.format { return Some(format!("own-texture: format {} (word {:#x})", tex.format, tex.word)) }
+            let word = sampler.map(|slot| d.samplers.get(&(Stage::Fragment, slot)).and_then(|s| ui.samplers.get(*s)).map(|s| s.word));
+            if word.is_some_and(|w| w.is_none_or(|w| !SAMPLER_WORDS.contains(&w))) { return Some(format!("own-sampler: word {:x?}", word.flatten())) }
+        }
+        None
+    }
+
+    fn pairs(&self) -> impl Iterator<Item = (u32, Option<u32>)> {
+        self.pair.into_iter().chain(self.noise)
+    }
+
     /// The words for draw `d` with the described push block `push` of pipeline `p`: the constants out of its buffers, then the pair.
     fn words(&self, d: &Draw, ui: &Ui, p: &Push, push: &[u32]) -> Result<Vec<u32>, String> {
         let bound = |b: u32| {
@@ -148,8 +201,14 @@ impl Data {
             // Our copy, taken when the commit had completed: what the vendor's program reads too.
             Some(BoundBuf { bytes: ui.buffers.get(b.buffer)?.get(b.offset as usize..)?, gpu_writable: false })
         };
-        let mut w = smelt_cmd::draws::commit_const_block(&crate::pvrtex::const_block(&self.block), &bound).map_err(|e| format!("refused: own-block: {}", e.trim_start_matches("refused: ")))?;
-        let Some((texture, sampler)) = self.pair else { return Ok(w) };
+        // In pieces: that function goes by a job of another layout, whose DMA was seen with 7 words at most. This one's length is a field of the DMA's control word, seen with 17 values
+        // from 1 to 22 in captures of ours, those of every block here among them (15, 17, 21).
+        let mut w = vec![];
+        for part in self.block.chunks(smelt_cmd::draws::FRAG_JOB_MAX_UBO) {
+            w.extend(smelt_cmd::draws::commit_const_block(&crate::pvrtex::const_block(part), &bound).map_err(|e| format!("refused: own-block: {}", e.trim_start_matches("refused: ")))?);
+        }
+        if self.pair.is_none() { return Ok(w) }
+        for (texture, sampler) in self.pairs() {
         let t = *d.textures.get(&(Stage::Fragment, texture)).ok_or("refused: own-texture: none bound")?;
         let tex = ui.textures.get(t).ok_or("refused: own-texture: none")?;
         let sampler = match sampler {
@@ -168,6 +227,7 @@ impl Data {
             return Err(format!("refused: own-texture: format {} (word {:#x})", tex.format, tex.word));
         }
         w.extend([image_entry(t), sampler].map(|a| ((a - HEAP) >> 4) as u32));
+        }
         w.resize(self.end() - self.at, 0);
         Ok(w)
     }
@@ -194,8 +254,14 @@ struct Program {
     pixel: varying::PixelProgram,
     /// The Metal slots of its texture and sampler (None: made in the shader).
     slots: Option<(u32, Option<u32>)>,
+    /// See [`Data::noise`].
+    noise: Option<(u32, Option<u32>)>,
     /// See [`Placed::near`].
     near: bool,
+    /// See [`Placed::other`].
+    other: Option<u32>,
+    /// Its words are our own and no list of the judge's vouches for them: only as [`PATHS`] and [`MATRIX`] say.
+    path: bool,
 }
 
 impl Program {
@@ -221,8 +287,28 @@ pub fn from_env() -> Option<Own> {
     let own = read(std::env::var("SMELT_UI_OWN").ok().as_deref(), std::env::var("SMELT_UI_AIR").ok().as_deref());
     match own {
         Ok(None) => None,
-        Ok(Some(o)) => {
+        Ok(Some(mut o)) => {
             say!("on: level {}, libraries from {}", o.level, o.dir.display());
+            // Programs whose words are kept outside of git; each is refused by name if its file is missing.
+            let have = captured::read(&o.dir);
+            say!("captured programs: {} of {} in that folder: {}", have.len(), captured::PROGRAMS.len(), have.join(", "));
+            let var = |k: &str| std::env::var(k).ok();
+            let turns = [var("SMELT_UI_TURN"), var("SMELT_SHARED_TURN")].iter().flatten().any(|v| !matches!(v.trim(), "" | "0"));
+            match matrix(var("SMELT_UI_OWN_MATRIX").as_deref(), turns) {
+                Ok(on) => {
+                    o.matrix = on;
+                    if on { say!("the colour matrix with a program of our own: on, in shadow mode alone") }
+                }
+                Err(e) => say!("the colour matrix with a program of our own: off: {e}"),
+            }
+            match paths(var("SMELT_UI_OWN_PATHS").as_deref(), turns) {
+                Ok(0) => {}
+                Ok(n) => {
+                    o.paths = n;
+                    say!("path shapes with programs of our own: level {n}, in shadow mode alone");
+                }
+                Err(e) => say!("path shapes with programs of our own: off: {e}"),
+            }
             Some(o)
         }
         Err(e) => {
@@ -232,13 +318,34 @@ pub fn from_env() -> Option<Own> {
     }
 }
 
+/// `SMELT_UI_OWN_PATHS`: 1 path_cubic, 2 path_blit too. `turns`: the run has turns, or may have. Then never: a program that no picture has proved must have no way into iOS's image.
+fn paths(v: Option<&str>, turns: bool) -> Result<u32, String> {
+    match v.map(str::trim) {
+        None | Some("" | "0") => Ok(0),
+        Some(_) if turns => Err("SMELT_UI_TURN or SMELT_SHARED_TURN is set".into()),
+        Some("1") => Ok(1),
+        Some("2") => Ok(2),
+        Some(x) => Err(format!("SMELT_UI_OWN_PATHS={x} is not known (1 or 2)")),
+    }
+}
+
+/// `SMELT_UI_OWN_MATRIX`, with the same bar against turns.
+fn matrix(v: Option<&str>, turns: bool) -> Result<bool, String> {
+    match v.map(str::trim) {
+        None | Some("" | "0") => Ok(false),
+        Some(_) if turns => Err("SMELT_UI_TURN or SMELT_SHARED_TURN is set".into()),
+        Some("1") => Ok(true),
+        Some(x) => Err(format!("SMELT_UI_OWN_MATRIX={x} is not known (1)")),
+    }
+}
+
 pub(crate) fn read(own: Option<&str>, air: Option<&str>) -> Result<Option<Own>, String> {
     let level = match own {
         None | Some("" | "0") => return Ok(None),
         Some(x) => x.parse().ok().filter(|l| (1..=5).contains(l)).ok_or_else(|| format!("SMELT_UI_OWN={x} is not known (1 to 5)"))?,
     };
     match air {
-        Some(d) if !d.is_empty() => Ok(Some(Own { level, dir: d.into(), libraries: BTreeMap::new() })),
+        Some(d) if !d.is_empty() => Ok(Some(Own { level, paths: 0, matrix: false, dir: d.into(), libraries: BTreeMap::new() })),
         _ => Err("SMELT_UI_AIR is not set".into()),
     }
 }
@@ -256,39 +363,114 @@ impl Own {
     }
 
     /// The per-pixel program of `p`'s fragment function for `p`'s own colour state, with colour 0 at `tile_word`.
-    fn compile(&mut self, p: &RecPipeline, tile_word: Option<u32>) -> Result<Program, String> {
+    /// `writes`: the tile word the vendor's program writes, which is not colour 0's where a pass has several colours.
+    fn compile(&mut self, p: &RecPipeline, tile_word: Option<u32>, writes: Option<u32>) -> Result<Program, String> {
         let tile_word = tile_word.and_then(|t| u8::try_from(t).ok()).ok_or("own-tile: the compile does not show where colour 0 lies")?;
         let f = p.fragment.as_ref().ok_or("own-function: none")?;
         let b = self.library(&f.library_hash.ok_or("own-library: made before the hook was on")?)?;
+        // The path shapes draw into the colours behind colour 0: into red of colour 2, or nothing into colour 0.
+        if p.colors.len() > 1 && p.write_masks.iter().any(|m| matches!((m.0, m.1), (0, 0) | (2, 8))) {
+            return path(&b, p, tile_word, writes, self.paths);
+        }
         let format = match p.colors.first() {
             Some((0, 80)) => "BGRA8Unorm",
             Some((0, 70)) => "RGBA8Unorm",
             c => return Err(format!("own-colour: colour 0 is {c:?}")),
         };
-        let n = |x: u64| u8::try_from(x).map_err(|_| format!("own-colour: blend value {x}"));
-        let blend = match p.blends.iter().find(|b| b.0 == 0) {
-            Some((_, b)) => Some(Blend { src_rgb: n(b[0])?, dst_rgb: n(b[1])?, op_rgb: n(b[2])?, src_a: n(b[3])?, dst_a: n(b[4])?, op_a: n(b[5])? }),
-            None => None,
-        };
-        let write_mask = n(p.write_masks.iter().find(|m| m.0 == 0).ok_or("own-colour: no write mask")?.1)?;
+        let (blend, write_mask) = blending(p, 0)?;
+        // iOS's colour matrix has the three colours, colour 0 where they put it.
+        let (three, matrix) = (targets(p).ok().filter(|t| t.len() == 3 && tile_word == 2), self.matrix);
         // A fault of the compiler must not end the thread that owns the GPU's work, nor a deep shader overrun its stack: one of its own.
         let job = || -> Result<Program, smelt_shaderc::Error> {
             let e = lower::specialize_with(&b, &f.name, &f.constants)?;
             let g = passes::optimise(&lower::lower(&e)?)?;
             let c = ColourState { format, blend, write_mask, tile_word };
+            if let Some(pixel) = three.as_ref().and_then(|t| matrixfrag::select(&g, t).ok()) {
+                if !matrix { return Err(smelt_shaderc::Error::Unsupported("own-matrix: a program of our own that no picture has proved: SMELT_UI_OWN_MATRIX=1 takes it".into())) }
+                return Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near: false, other: None, path: true });
+            }
+            // It leaves roundings out too, as the live programs do.
+            if let Some(r) = dither::select(&g, &c) {
+                let d = r?;
+                let [texel, noise] = d.pairs.map(|(t, s)| lower::slots_of(&e, t, s));
+                return Ok(Program { pixel: d.pixel, slots: Some(texel?), noise: Some(noise?), near: true, other: None, path: false });
+            }
             // One that leaves out roundings to half: `put` takes it only where the vendor's own program leaves them out too, or at level 5.
             let (pixel, near) = match varying::select_pixel_for(&g, &c) {
                 Err(e) if e.to_string().contains("half-rounding") => (varying::select_pixel_near(&g, &c)?, true),
                 r => (r?, false),
             };
-            Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, near })
+            Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near, other: None, path: false })
         };
-        std::thread::scope(|s| std::thread::Builder::new().name("smelt-own".into()).stack_size(STACK).spawn_scoped(s, job).map(|t| t.join()))
+        on_a_thread(job)
+    }
+}
+
+/// Blending (None: off) and write mask of colour `k`.
+fn blending(p: &RecPipeline, k: u64) -> Result<(Option<Blend>, u8), String> {
+    let n = |x: u64| u8::try_from(x).map_err(|_| format!("own-colour: blend value {x}"));
+    let blend = match p.blends.iter().find(|b| b.0 as u64 == k) {
+        Some((_, b)) => Some(Blend { src_rgb: n(b[0])?, dst_rgb: n(b[1])?, op_rgb: n(b[2])?, src_a: n(b[3])?, dst_a: n(b[4])?, op_a: n(b[5])? }),
+        None => None,
+    };
+    Ok((blend, n(p.write_masks.iter().find(|m| m.0 as u64 == k).ok_or("own-colour: no write mask")?.1)?))
+}
+
+/// The states of the colours of iOS's layout of three.
+fn targets(p: &RecPipeline) -> Result<Vec<(u32, ColourState<'static>)>, String> {
+    p.colors.iter().map(|&(k, format)| {
+        // Where the three lie: every live program of this layout writes them there.
+        let (format, tile_word) = match (k, format) {
+            (0, 80) => ("BGRA8Unorm", 2),
+            (1, 115) => ("RGBA16Float", 0),
+            (2, 55) => ("R32Float", 3),
+            (_, f) => return Err(format!("own-colour: colour {k} is of format {f}")),
+        };
+        let (blend, write_mask) = blending(p, k)?;
+        Ok((k as u32, ColourState { format, blend, write_mask, tile_word }))
+    }).collect()
+}
+
+/// The program of a path shape. Of one that writes colour 1 or 2 alone and nothing of colour 0, `put` takes the vendor's words alone: so it may leave out the rounding that the
+/// vendor's leaves out (`pathfrag::PathProgram::unrounded`) and is not `near`. Those of our own go by [`PATHS`] up to level `paths`.
+fn path(b: &[u8], p: &RecPipeline, colour0: u8, writes: Option<u32>, paths: u32) -> Result<Program, String> {
+    let f = p.fragment.as_ref().ok_or("own-function: none")?;
+    let to = writes.filter(|&w| w != colour0 as u32).ok_or("own-tile: a program without colour 0 writes its tile word")?;
+    let targets = targets(p)?;
+    // The last write is of the last colour that is written.
+    let last = targets.iter().filter(|t| t.1.write_mask != 0).map(|t| t.1.tile_word as u32).next_back();
+    if colour0 != 2 || last != Some(to) {
+        return Err(format!("own-tile: colour 0 lies at {colour0}, and the vendor's last write goes to {to}, not {last:?}"));
+    }
+    let job = || -> Result<Program, smelt_shaderc::Error> {
+        let g = passes::optimise(&lower::lower(&lower::specialize_with(b, &f.name, &f.constants)?)?)?;
+        let o = pathfrag::select(&g, &targets)?;
+        let level = match o.shape {
+            pathfrag::Shape::Cubic => 1,
+            pathfrag::Shape::Blit => 2,
+            pathfrag::Shape::Clear | pathfrag::Shape::Rect => 0,
+        };
+        if level > paths {
+            return Err(smelt_shaderc::Error::Unsupported(format!("path-fragment: a program of our own that no picture has proved: SMELT_UI_OWN_PATHS={level} takes it")));
+        }
+        Ok(Program { pixel: o.pixel, slots: None, noise: None, near: false, other: Some(to), path: level > 0 })
+    };
+    on_a_thread(job)
+}
+
+fn on_a_thread(job: impl FnOnce() -> Result<Program, smelt_shaderc::Error> + Send) -> Result<Program, String> {
+    std::thread::scope(|s| std::thread::Builder::new().name("smelt-own".into()).stack_size(STACK).spawn_scoped(s, job).map(|t| t.join()))
             .map_err(|e| format!("own-compile: no thread: {e}"))?.map_err(|_| "own-compile: the compiler failed".to_string())?.map_err(|e| {
             // Without the piece of iOS's shader some refusals quote.
             format!("own-compile: {}", e.to_string().split('`').next().unwrap_or_default().trim_end_matches([':', ' ']))
         })
-    }
+}
+
+/// The program the vendor made for `made`, from where it was placed.
+fn theirs<'a>(programs: &'a Programs, made: &Pipe) -> Option<&'a [u32]> {
+    let e = block(programs, IND + 16 * (made.compiled.pipeline.state.ed & 0xfff) as u64)?;
+    let s = block(programs, PDS + (((*e.first()? & !(1 << 31)) as u64) << 4))?;
+    block(programs, USC + ((*s.first()? as u64) << 2))
 }
 
 fn tile_word(program: &[u32]) -> Option<u32> {
@@ -308,7 +490,7 @@ pub fn replace(pipes: &mut Pipes, made: &mut Pipe, p: &RecPipeline) {
     let name = format!("{id} {}", p.fragment.as_ref().map_or("-", |f| f.name.as_str()));
     let (level, began) = (own.level, std::time::Instant::now());
     // Without data asked for, only a program without data reaches our compiler.
-    let made_one = if level < 2 { dataless(&pipes.programs, made) } else { Ok(()) }.and_then(|()| own.compile(p, made.colour0)).and_then(|o| put(&mut pipes.programs, made, p, &o, level));
+    let made_one = if level < 2 { dataless(&pipes.programs, made) } else { Ok(()) }.and_then(|()| own.compile(p, made.colour0, theirs(&pipes.programs, made).and_then(tile_word))).and_then(|o| put(&mut pipes.programs, made, p, &o, level));
     match made_one {
         Ok(o) => {
             say!("{name}: OUR program, {} words at {:#x}, entry {:#x}, tile word {:?}{}{}, in {} ms", o.program.1.len(), o.program.0, (o.entry.0 - IND) / 16, tile_word(&o.program.1),
@@ -398,29 +580,36 @@ fn data(push: &Push, o: &Program) -> Result<Option<Data>, String> {
     let Some((texture, sampler)) = o.slots else {
         return match (&o.pixel.uniform, o.pixel.block.len(), o.pixel.block_reg) {
             (None, 0, _) => Ok(None),
-            (None, 4, 0) => fits(Data { at, block: o.pixel.block.clone(), reg: 0, pair: None }),
+            (None, 4, 0) => fits(Data { at, block: o.pixel.block.clone(), reg: 0, pair: None, noise: None }),
             (u, n, r) => Err(format!("own-data: {n} constants at register {r} without a texture{}: not built", if u.is_some() { ", or a plain run" } else { "" })),
         };
     };
     // The program reads its block's registers and the pair's two, none else: known for these blocks (first register, words).
-    if o.pixel.uniform.is_some() || ![(FIN_BLOCK_REG, 2), (CLAMP_BLOCK_REG, 5), (CLAMP_BLOCK_REG, 6), (PREMUL_BLOCK_REG, 4)].contains(&(o.pixel.block_reg, o.pixel.block.len())) {
+    if o.pixel.uniform.is_some() || ![(FIN_BLOCK_REG, 2), (CLAMP_BLOCK_REG, 5), (CLAMP_BLOCK_REG, 6), (PREMUL_BLOCK_REG, 4), (ROUNDED_PRODUCT_BLOCK_REG, 15)].contains(&(o.pixel.block_reg, o.pixel.block.len()))
+        && !(o.path && (o.pixel.block_reg, o.pixel.block.len()) == MATRIX_BLOCK)
+        && !(o.noise.is_some() && o.pixel.block_reg == dither::BLOCK_REG && dither::BLOCK_LEN.contains(&o.pixel.block.len())) {
         return Err(format!("own-data: a block of {} constants at register {}", o.pixel.block.len(), o.pixel.block_reg));
     }
     let has = |k: Kind| push.fields.iter().filter(|f| f.stage == Stage::Fragment && f.kind == k).count() == 1;
+    if let Some((t, s)) = o.noise.filter(|&(t, s)| t == texture || !has(Kind::Texture { slot: t }) || !has(s.map_or(Kind::ConstexprSampler, |slot| Kind::Sampler { slot }))) {
+        return Err(format!("own-slots: the noise's texture {t} and sampler {s:?} are not in the push block"));
+    }
     if !has(Kind::Texture { slot: texture }) || !has(sampler.map_or(Kind::ConstexprSampler, |slot| Kind::Sampler { slot })) {
         return Err(format!("own-slots: texture {texture} and sampler {sampler:?} are not in the push block"));
     }
-    fits(Data { at, block: o.pixel.block.clone(), reg: o.pixel.block_reg, pair: Some((texture, sampler)) })
+    fits(Data { at, block: o.pixel.block.clone(), reg: o.pixel.block_reg, pair: Some((texture, sampler)), noise: o.noise })
 }
 
 fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, level: u32) -> Result<Placed, String> {
-    let opaque = p.blends.iter().all(|b| b.0 != 0);
+    // Not one that leaves colour 0 alone: `laid` would mark what iOS has there.
+    // Nor the matrix, which reads what is there.
+    let opaque = o.other.is_none() && !o.path && p.blends.iter().all(|b| b.0 != 0);
     // What it takes if the vendor's program is one of the list.
     if o.level(!opaque, true) > level {
         return Err(format!("own-level: SMELT_UI_OWN={} takes it", o.level(!opaque, true)));
     }
     let data = data(&made.push, o)?;
-    if data.is_none() {
+    if data.is_none() && !o.path {
         dataless(programs, made)?;
     }
     let pl = &made.compiled.pipeline;
@@ -435,11 +624,16 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
     let theirs = block(programs, usc).ok_or_else(|| gone("program"))?;
     let program = o.pixel.words.clone();
     let seen = seen(p, theirs, &program);
-    if data.is_some() && !seen && level < 5 {
+    if data.is_some() && !seen && !o.path && level < 5 {
         return Err(format!("own-unseen: the vendor's program ({} words) is not one that was read and rounds where ours does", until_end(theirs).len()));
     }
     let sizes = sizes(&o.pixel.state.issues, data.as_ref());
-    if data.is_none() {
+    if o.path {
+        let (id, theirs, ours) = (side(p), sha(until_end(theirs)), sha(&program));
+        if !PATHS.iter().map(|x| (x.1, x.2, x.3)).chain([MATRIX]).any(|x| id.starts_with(x.0) && x.1 == theirs && x.2 == ours) {
+            return Err(format!("own-path: pipeline {}, the vendor's program {} and ours {} are not the three that were read", &id[..ID], &theirs[..ID], &ours[..ID]));
+        }
+    } else if data.is_none() {
         if program != theirs {
             let n = if program.len() == theirs.len() { format!(", {} words of them others", program.iter().zip(theirs).filter(|(a, b)| a != b).count()) } else { String::new() };
             return Err(format!("own-differs: our program has {} words, the vendor's {}{n}", program.len(), theirs.len()));
@@ -450,8 +644,11 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
     } else if e[1] == 0 {
         return Err("own-vendor: a sampling program without data".into());
     }
-    let mut iterators = (e[3] != 0).then(|| block(programs, iter)).flatten().and_then(|w| iterators(&o.pixel.state.issues, w))
-        .ok_or("own-iterators: the vendor iterates other varyings")?;
+    // Neither iterates anything: no block, and the entry names none.
+    let none = o.pixel.state.issues.is_empty() && e[3] == 0;
+    let mut iterators = if none { vec![] } else {
+        (e[3] != 0).then(|| block(programs, iter)).flatten().and_then(|w| iterators(&o.pixel.state.issues, w)).ok_or("own-iterators: the vendor iterates other varyings")?
+    };
     let position = p.vertex_layout.as_ref().and_then(|(layouts, attributes)| {
         let a = attributes.iter().find(|a| a.0 == 0 && a.1 == 31)?; // MTLVertexFormatFloat4
         Some((a.3 as u32, a.2, layouts.iter().find(|l| l.0 == a.3)?.1))
@@ -461,7 +658,7 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
     let saved = programs.clone();
     let mut all = || -> Result<Placed, String> {
         let u = programs.place(usc, program.clone())?;
-        let i = programs.place(iter, iterators.clone())?;
+        let i = if none { PDS } else { programs.place(iter, iterators.clone())? };
         let st: Vec<u32> = [((u - USC) >> 2) as u32, o.pixel.doutu_hi].into_iter().chain(START).collect();
         let d = programs.place(start, st.clone())?;
         let mut en = vec![((d - PDS) >> 4) as u32, 0, sizes, (i - PDS) as u32];
@@ -474,15 +671,20 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
                 Some((x, (c, words)))
             }
         };
-        let mut vendors = vec![at, start, iter, usc];
+        let mut vendors = vec![at, start];
+        vendors.extend((!none).then_some(iter));
+        vendors.push(usc);
         vendors.extend((e[1] != 0).then_some(code));
-        Ok(Placed { entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, near: o.near && !seen, position })
+        let pl = &made.compiled.pipeline;
+        let theirs = Theirs { ed: pl.state.ed, dmas: pl.frag_dma.clone(), usc: pl.frag_usc, lits: pl.lits.clone() };
+        Ok(Placed { theirs, entry: (programs.place_entry(en.clone().try_into().unwrap())?, en), start: (d, st), iterators: (i, iterators.clone()), program: (u, program.clone()), data, vendors, opaque, near: o.near && !seen, other: o.other, position })
     };
     let r = all().inspect_err(|_| *programs = saved)?;
     let pl = &mut made.compiled.pipeline;
     pl.state.ed = pl.state.ed & !0xfff | ((r.entry.0 - IND) / 16) as u32;
-    if let Some((d, _)) = &r.data {
-        (pl.frag_dma, pl.frag_usc) = (d.dmas(), None);
+    // A program without data takes the place of one with: nothing of the vendor's may stay.
+    if r.data.is_some() || o.path {
+        (pl.frag_dma, pl.frag_usc) = (r.data.as_ref().map_or(vec![], |d| d.0.dmas()), None);
         // The literals of the vendor's fragment side go with it.
         let kept: Vec<usize> = (0..pl.lits.len()).filter(|i| pl.shared_dma.iter().any(|d| d.src == Src::Lit(*i))).collect();
         for d in &mut pl.shared_dma {
@@ -491,6 +693,32 @@ fn put(programs: &mut Programs, made: &mut Pipe, p: &RecPipeline, o: &Program, l
         pl.lits = kept.iter().map(|&i| pl.lits[i].clone()).collect();
     }
     Ok(r)
+}
+
+/// In a pass with a draw whose texture or sampler ours does not fit, its pipeline has the vendor's program back, for all of the pass: else the whole pass were refused (own9 lost 663 that way,
+/// own20 others). Which pipelines: what the picture says of them it does not say of our programs. For passes by copies alone; in a turn such a pass stays refused.
+pub fn settle(ui: &mut Ui) -> Vec<usize> {
+    let mut back: BTreeMap<usize, String> = BTreeMap::new();
+    for d in &ui.draws {
+        let Some((data, _)) = ui.pipes[d.pipe].own.as_ref().and_then(|o| o.data.as_ref()) else { continue };
+        if let Some(why) = data.misfit(d, ui) { back.entry(d.pipe).or_insert(why); }
+    }
+    for (&k, why) in &back {
+        let p = &mut ui.pipes[k];
+        let Some(o) = p.own.take() else { continue };
+        let pl = &mut p.compiled.pipeline;
+        pl.state.ed = pl.state.ed & !0xfff | o.theirs.ed & 0xfff;
+        (pl.frag_dma, pl.frag_usc) = (o.theirs.dmas.clone(), o.theirs.usc);
+        // Its literal blocks went with it, and what is left is numbered anew.
+        let mut at: BTreeMap<usize, usize> = BTreeMap::new();
+        for d in &mut pl.frag_dma {
+            if let Src::Lit(i) = &mut d.src {
+                *i = *at.entry(*i).or_insert_with(|| { pl.lits.push(o.theirs.lits[*i].clone()); pl.lits.len() - 1 });
+            }
+        }
+        p.told = p.told.as_ref().map(|t| format!("{} vendor's:{}", t.split(' ').next().unwrap_or("?"), why.split(':').next().unwrap_or("own")));
+    }
+    back.into_keys().collect()
 }
 
 /// Puts the data of our program, if the draw's pipeline has one, into its finished push block.
@@ -529,7 +757,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         };
         if entry != o.entry.0 { return no("the draw starts another") }
         if p.frag_dma != o.data.as_ref().map_or(vec![], |d| d.0.dmas()) || p.frag_usc.is_some() { return no("the vendor's data or per-draw program is still there") }
-        let words = |(a, w): &(u64, Vec<u32>)| rd(*a, w.len()).filter(|x| x == w);
+        let words = |(a, w): &(u64, Vec<u32>)| if w.is_empty() { Some(vec![]) } else { rd(*a, w.len()).filter(|x| x == w) };
         let Some(e) = words(&o.entry) else { return no("its entry is not as placed") };
         let code = (e[1] != 0).then(|| PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80);
         let at = [entry, PDS + (((e[0] & !(1 << 31)) as u64) << 4), PDS + e[3] as u64];
@@ -539,10 +767,12 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         if usc != o.program.0 || s[2..] != START { return no("its start names another program") }
         let Some(w) = words(&o.program) else { return no("the program is not as placed") };
         if w.iter().position(|&x| x == END) != Some(w.len() - 1) { return no("no end word at its end") }
-        // One write, of the tile word the end-of-tile program stores.
-        if tile_word(&w) != Some(colour0) { return no("it writes another tile word than the pass stores") }
+        // One write, of the tile word the end-of-tile program stores; or of another colour's, and then not of that one.
+        if o.other == Some(colour0) || tile_word(&w) != Some(o.other.unwrap_or(colour0)) { return no("it writes another tile word than the pass stores") }
         // The iterators the entry counts are those that are there.
         let issues = i.iter().step_by(2).zip(i.iter().skip(1).step_by(2)).position(|(_, hi)| hi >> 31 == 1).map(|n| n + 1);
+        // None: then the entry names no block either.
+        let issues = if i.is_empty() && e[3] == 0 { Some(0) } else { issues };
         if issues.map(|n| (2 * n as u32).div_ceil(4)) != Some(e[2] >> 22 & 0x1f) { return no("its iterators are not as many as its entry says") }
         if [at[0], at[1], at[2], usc].iter().chain(&code).any(|a| o.vendors.contains(a)) { return no("a part of the vendor's is still named") }
         // Two DMAs are eight words of data, and the level of a sample comes from derivatives.
@@ -564,7 +794,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
         let pair = &now[data.block.len()..];
         let fields = &ui.pipes[u.pipe].push.fields;
         let field = |k: &dyn Fn(Kind) -> bool| fields.iter().find(|f| f.stage == Stage::Fragment && k(f.kind)).map(|f| f.offset as usize / 4);
-        if let Some((texture, sampler)) = data.pair {
+        for (pair, (texture, sampler)) in pair.chunks(2).zip(data.pairs()) {
             let t = u.textures[&(Stage::Fragment, texture)];
             let Some(s) = sampler.map_or_else(|| made_sampler(described, push), |s| Some(sampler_entry(u.samplers[&(Stage::Fragment, s)]))) else { return no("its sampler is not in the push block") };
             for (word, n, want) in [(pair[0], 8, image_entry(t)), (pair[1], 4, s)] {
@@ -597,7 +827,7 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
             if there != Some(*x) { return no("a constant is not what its buffer holds") }
         }
         // Behind the constants: the two words of the pair and zeros up to the constants' register; nothing without a texture.
-        if pair.len() != data.reg as usize || data.pair.is_some() && pair.len() < 2 || pair.iter().skip(2).any(|&x| x != 0) { return no("its pair is not as long as the registers before its constants") }
+        if pair.len() != data.reg as usize || pair.len() < 2 * data.pairs().count() || pair.iter().skip(2 * data.pairs().count()).any(|&x| x != 0) { return no("its pair is not as long as the registers before its constants") }
     }
     Ok(())
 }
@@ -649,6 +879,21 @@ fn factors(ui: &Ui) -> usize {
     }).count()
 }
 
+/// What tells the draws of iOS's colour matrix apart, ours or the vendor's program alike: the halves at bytes 136 and 138 of buffer 1 (the limit, and which of two ways it is kept to: above 0)
+/// and a hash of the matrix, bytes 96 to 135. None: the pass has none.
+fn matrices(ui: &Ui) -> Option<String> {
+    let mut n: Vec<(String, usize)> = Vec::new();
+    for d in ui.draws.iter().filter(|d| ui.pipes[d.pipe].told.as_deref().is_some_and(|t| t.starts_with(MATRIX.0))) {
+        let b = d.buffers.get(&(Stage::Fragment, 1)).and_then(|b| ui.buffers.get(b.buffer)?.get(b.offset as usize + 96..)?.get(..44));
+        let line = b.map_or("not readable".into(), |b| {
+            let half = |i: usize| f32::from_bits(smelt_cmd::draws::half_to_f32(u16::from_le_bytes([b[i], b[i + 1]])));
+            format!("limit {} way {} matrix {}", half(40), half(42), &hex(&Sha256::digest(&b[..40]).into())[..ID])
+        });
+        match n.iter_mut().find(|x| x.0 == line) { Some(x) => x.1 += 1, None => n.push((line, 1)) }
+    }
+    (!n.is_empty()).then(|| n.iter().map(|(l, k)| format!("{l} x{k}")).collect::<Vec<_>>().join("; "))
+}
+
 /// The draws of each pipeline: its id, whose program (and why, if the vendor's), how many.
 fn by_pipeline(ui: &Ui) -> String {
     let mut n: Vec<(usize, usize)> = Vec::new();
@@ -664,6 +909,7 @@ pub fn report(pipes: &Pipes, n: u32, ui: &Ui, laid: bool, ours: &[u8]) {
     let left = ours.as_chunks::<4>().0.iter().filter(|p| u32::from_le_bytes(**p) == MARK).count();
     say!("submit {n}: {} of {} draws with OUR program, {} of them with a factor other than 0 and 1; {}; {}", draws(ui), ui.draws.len(), factors(ui),
         if laid { format!("colour 0 was filled with the mark and not the earlier picture ({left} pixels of it left as they were)") } else { "no mark".into() }, by_pipeline(ui));
+    if let Some(m) = matrices(ui) { say!("submit {n}: colour matrix {}: {m}", MATRIX.0) }
 }
 
 #[cfg(test)]
@@ -737,21 +983,21 @@ pub(crate) mod tests {
         let draws = text.lines().filter_map(|l| l.strip_prefix("        pipe: ")?.strip_suffix(',')?.parse().ok()).collect();
         Some(Pass { base, dir, s: Snapshot::load_tri(&d).ok()?, recs, pushes, draws })
     }
-    /// Every pipeline of the kept cache ($PVRSP/uicache, vendor code: never in git) again: the list names what our compiler makes today beside the vendor's
+    /// Every pipeline of the kept cache ($PVRSP/uicache2 or uicache, vendor code: never in git) again: the list names what our compiler makes today beside the vendor's
     /// program, and nothing else. `SMELT_SEEN_OUT=file`: what `judge.py` reads to make the list.
     #[cfg(feature = "ui")] // `uicache` is
     #[test]
     fn the_list_of_seen_programs_is_of_the_cache_and_of_our_compiler() {
         let (Some(mut own), Ok(d)) = (library("5"), std::env::var("PVRSP")) else { return println!("SKIP: no PVRSP") };
-        let files = crate::uicache::kept_files(&std::path::Path::new(&d).join("uicache"));
-        if files.is_empty() { return println!("SKIP: no uicache") }
+        // The newest copy there is; each holds all of the one before.
+        let Some(files) = ["uicache3", "uicache2", "uicache"].iter().map(|c| crate::uicache::kept_files(&std::path::Path::new(&d).join(c))).find(|f| !f.is_empty()) else { return println!("SKIP: no uicache") };
         let (mut out, mut all, mut taken) = (String::new(), BTreeSet::new(), BTreeSet::new());
         let mut ids = BTreeSet::new();
         for (key, vendor, colour0) in &files {
             let Some((p, push)) = pipelines(&format!("pipelines {key}\ntextures ")).pop() else { panic!("{key}") };
             let f = p.fragment.as_ref().unwrap();
             ids.insert(format!("{} {} {:?} {:?} {:?} {:?}\n", &side(&p)[..ID], f.name, f.constants, p.colors, p.blends, p.write_masks));
-            let Ok(o) = own.compile(&p, *colour0) else { continue };
+            let Ok(o) = own.compile(&p, *colour0, tile_word(until_end(vendor))) else { continue };
             let line = format!("{} {} {}", side(&p), sha(until_end(vendor)), sha(&o.pixel.words));
             if !all.insert(line.clone()) { continue }
             if seen(&p, vendor, &o.pixel.words) { taken.insert(line.clone()); }
@@ -782,6 +1028,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn library(level: &str) -> Option<Own> {
+        captured::for_tests();
         let d = std::env::var("PVRSP").ok()? + "/hybrid/own/air";
         std::path::Path::new(&d).is_dir().then(|| read(Some(level), Some(&d)).unwrap().unwrap())
     }
@@ -957,7 +1204,8 @@ pub(crate) mod tests {
             let mut made = pipes.add(&f, p.pushes[i].clone()).unwrap();
             let (was, blocks) = (made.compiled.clone(), pipes.programs.blocks.clone());
             let level = own.level;
-            let e = own.compile(rec, c0).and_then(|o| put(&mut pipes.programs, &mut made, rec, &o, level)).unwrap_err();
+            let writes = theirs(&pipes.programs, &made).and_then(tile_word);
+            let e = own.compile(rec, c0, writes).and_then(|o| put(&mut pipes.programs, &mut made, rec, &o, level)).unwrap_err();
             assert!(made.compiled == was && pipes.programs.blocks == blocks);
             println!("OWN refused: {e}");
             e
@@ -984,6 +1232,220 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
+    /// The programs of our own for path shapes are off unless asked for, and never on in a run with turns; each line names one pipeline and two whole programs.
+    #[cfg(feature = "ui")] // `uicache` is
+    #[test]
+    fn the_path_shapes_of_our_own_are_for_shadow_runs_alone() {
+        assert_eq!([None, Some(""), Some("0"), Some("1"), Some(" 2 ")].map(|v| paths(v, false)), [Ok(0), Ok(0), Ok(0), Ok(1), Ok(2)]);
+        assert_eq!([None, Some("0")].map(|v| paths(v, true)), [Ok(0), Ok(0)]);
+        assert_eq!([(None, true), (Some("0"), true), (Some("1"), false)].map(|(v, t)| matrix(v, t)), [Ok(false), Ok(false), Ok(true)]);
+        assert!(matrix(Some("1"), true).is_err() && matrix(Some("2"), false).is_err());
+        assert!(["1", "2", "3"].iter().all(|v| paths(Some(v), true).is_err()) && ["3", "x", "-1"].iter().all(|v| paths(Some(v), false).is_err()));
+        assert!(read(Some("5"), Some("/x")).unwrap().is_some_and(|o| o.paths == 0 && !o.matrix), "no other level turns them on");
+        let hex = |x: &str, n: usize| x.len() == n && x.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        assert!(PATHS.iter().all(|x| hex(x.1, ID) && hex(x.2, 64) && hex(x.3, 64) && x.2 != x.3));
+        // Each line is one pipeline of the cache, with the vendor's live program and what our compiler gives; at the level below there is none.
+        let (Some(mut own), Ok(d)) = (library("4"), std::env::var("PVRSP")) else { return println!("SKIP: no PVRSP") };
+        let files = crate::uicache::kept_files(&std::path::Path::new(&d).join("uicache3"));
+        if files.is_empty() { return println!("SKIP: no uicache3") }
+        let mut found = BTreeSet::new();
+        for (key, vendor, colour0) in &files {
+            let Some((p, _)) = pipelines(&format!("pipelines {key}\ntextures ")).pop() else { panic!("{key}") };
+            if !p.fragment.as_ref().is_some_and(|f| f.name.starts_with("path_")) { continue }
+            let writes = tile_word(until_end(vendor));
+            for (level, id, theirs, ours) in PATHS {
+                if !side(&p).starts_with(id) { continue }
+                own.paths = level - 1;
+                assert!(own.compile(&p, *colour0, writes).err().is_some_and(|e| e.contains("SMELT_UI_OWN_PATHS")), "{id}");
+                own.paths = level;
+                let o = own.compile(&p, *colour0, writes).unwrap();
+                assert_eq!((o.path, sha(until_end(vendor)), sha(&o.pixel.words)), (true, theirs.into(), ours.into()), "{id}");
+                assert!(o.slots.is_none() && !o.near && o.other == writes);
+                found.insert(id);
+            }
+        }
+        assert_eq!(found.len(), PATHS.len(), "{found:?}");
+    }
+
+    /// Jobs for the phone, iOS off: one draw of iOS's colour matrix over the whole target with our program, one for each of its three paths, out of a83ae635496fe01cf's table
+    /// (`pvr/sh/genmatpic.py`). Made by the functions a run uses, from step3's recorded pass. `SMELT_MATPIC` names the table, `SMELT_MATPIC_OUT` the folder for path0 to path2, each as
+    /// `ui_replay --compare` reads it: tri.cmd, tri_va.bin, before.bgra (the earlier picture, which the program reads) and vulkan.bgra (here: the picture expected).
+    #[test]
+    fn matrix_jobs_for_the_phone() {
+        let (Ok(table), Ok(to)) = (std::env::var("SMELT_MATPIC"), std::env::var("SMELT_MATPIC_OUT")) else { return println!("SKIP: no SMELT_MATPIC, SMELT_MATPIC_OUT") };
+        let (table, to) = (PathBuf::from(table), PathBuf::from(to));
+        let file = |n: String| std::fs::read(table.join(&n)).unwrap_or_else(|e| panic!("{n}: {e}"));
+        let (p, mut own) = (dumped("step3/smelt-ui/into-2").unwrap(), library("4").unwrap());
+        own.matrix = true;
+        let (pipes, ui) = again(&p, Some(own), &(0..p.recs.len()).collect::<Vec<_>>());
+        let k = ui.pipes.iter().position(|q| q.told.as_deref() == Some(&format!("{} ours", MATRIX.0))).expect("our program");
+        let d = ui.draws.iter().find(|d| d.pipe == k).unwrap().clone();
+        let old = |b: &crate::uipass::Bind, n: usize| { let v = &ui.buffers[b.buffer][b.offset as usize..]; v[..n.min(v.len())].to_vec() };
+        let put = |v: &mut Vec<u8>, at: usize, x: &[f32]| x.iter().enumerate().for_each(|(i, x)| v[at + 4 * i..][..4].copy_from_slice(&x.to_le_bytes()));
+        // iOS's own program that loads colour 0 for this layout.
+        let reload = Reload::read(&PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/ui-refusals")).expect("reload2.bin");
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+        let layout = &p.recs[k].vertex_layout.as_ref().unwrap();
+        println!("MATPIC vertex layout {layout:?}, sampler words {:?}, texture formats {:?}", ui.samplers.iter().map(|s| s.word).collect::<Vec<_>>(), ui.textures.iter().map(|t| (t.format, t.word)).collect::<BTreeSet<_>>());
+        let (_, offset, stride) = ui.pipes[k].own.as_ref().unwrap().position.unwrap();
+        let uv = layout.1.iter().find(|a| a.0 == 1).unwrap();
+        assert_eq!((offset, stride, uv.1, uv.2), (0, 48, 29, 16), "position four floats at 0, uv two floats at 16, 48 bytes a corner");
+        for n in 0..3 {
+            let mut u = ui.clone();
+            let mut d = d.clone();
+            let mut buffers: Vec<Arc<Vec<u8>>> = vec![];
+            let mut bind = |v: Vec<u8>| { buffers.push(Arc::new(v)); crate::uipass::Bind { buffer: buffers.len() - 1, offset: 0 } };
+            for (slot, b) in &mut d.buffers {
+                *b = bind(match *slot {
+                    // Four corners in clip space: the first pixel is the picture's first, uv 0 there and 1 at the far edges.
+                    (Stage::Vertex, 1) => {
+                        let mut v = old(b, 4 * 48);
+                        assert_eq!(v.len(), 4 * 48);
+                        for (c, (x, y)) in [(0f32, 0f32), (1., 0.), (0., 1.), (1., 1.)].into_iter().enumerate() {
+                            put(&mut v, 48 * c, &[2. * x - 1., 1. - 2. * y, 0., 1.]);
+                            put(&mut v, 48 * c + 16, &[x, y]);
+                        }
+                        v
+                    }
+                    (Stage::Vertex, 2) => { let mut v = old(b, 0x100); (0..4).for_each(|c| put(&mut v, 16 * c, &[0, 1, 2, 3].map(|r| (r == c) as u8 as f32))); v }
+                    // uv times a scale plus an offset.
+                    (Stage::Vertex, 3) => { let mut v = old(b, 0x40); put(&mut v, 0, &[1., 1., 0., 0.]); v }
+                    (Stage::Fragment, 1) => { let mut v = old(b, 0x100); v[96..152].copy_from_slice(&file(format!("path{n}.b1"))); v }
+                    (Stage::Fragment, 2) => { let mut v = old(b, 0x40); put(&mut v, 0, &[0.]); v }
+                    s => panic!("{s:?}"),
+                });
+            }
+            d.index = Some((bind([0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect()), 16));
+            assert_eq!((d.count, d.instances, d.first, d.base_vertex, d.viewport, d.scissor), (6, 1, 0, 0, (780, 1740), Rect { x: 0, y: 0, w: 780, h: 1740 }));
+            // The mask as an A8 texture of the target's size, a texel for a pixel, by the nearest sampler if the pass has one.
+            let like = ui.textures.iter().find(|t| t.format == 1).expect("an A8 texture");
+            let mask = file("mask.a8".into());
+            assert_eq!(mask.len(), 780 * 1740);
+            u.textures = vec![crate::uipass::Texture { width: 780, height: 1740, levels: 1, bytes: Arc::new(mask), ..like.clone() }];
+            let nearest = ui.samplers.iter().position(|s| s.word == 0);
+            u.samplers = vec![ui.samplers[nearest.unwrap_or(d.samplers[&(Stage::Fragment, 0)])].clone()];
+            println!("MATPIC path {n}: sampler {}", if nearest.is_some() { "nearest" } else { "the draw's own, linear: a texel's middle for every pixel" });
+            d.textures.values_mut().for_each(|t| *t = 0);
+            d.samplers.values_mut().for_each(|t| *t = 0);
+            d.pipe = 0;
+            (u.pipes, u.draws, u.buffers, u.load) = (vec![ui.pipes[k].clone()], vec![d], buffers, true);
+            assert!(settle(&mut u).is_empty());
+            assert_eq!(covers(&u, u.pipes[0].own.as_ref().unwrap()), Some(true), "all of the target");
+            assert_eq!(laid(&u), None, "no mark under a program that reads what is there");
+            let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
+            let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+            // What the program is given, against the words the table expects for it.
+            let back = multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass;
+            let data = &u.pipes[0].own.as_ref().unwrap().data.as_ref().unwrap().0;
+            let given = back.draws[0].push.as_ref().unwrap()[data.at..data.at + data.block.len()].to_vec();
+            let want: Vec<u32> = String::from_utf8(file(format!("path{n}.words"))).unwrap().split_whitespace().map(|w| u32::from_str_radix(w.trim_start_matches("0x"), 16).unwrap()).collect();
+            assert_eq!((given.len(), &given), (25, &want), "path {n}: the 25 words of registers 2 to 26");
+            let dir = to.join(format!("path{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            s.save_tri(&dir).unwrap();
+            std::fs::write(dir.join("before.bgra"), file("before.bgra".into())).unwrap();
+            std::fs::write(dir.join("vulkan.bgra"), file(format!("path{n}.bgra"))).unwrap();
+            println!("MATPIC path {n}: {} draws, {}; {} buffers", back.draws.len(), matrices(&u).unwrap(), s.bufs.len());
+        }
+    }
+
+    /// A pass with a texture ours is not for keeps the vendor's program for that pipeline, whole: its job is then the vendor's in every draw and every word of state but for where blocks lie.
+    #[test]
+    fn a_draw_ours_does_not_fit_has_the_vendors_program() {
+        for (name, id) in [("fen2/smelt-ui/last", "d41429c4"), ("step3/smelt-ui/into-2", "35249862"), ("step3/smelt-ui/into-2", "8d5831af")] {
+            let (Some(p), Some(own)) = (dumped(name), library("4")) else { println!("SKIP: no {name}"); continue };
+            let order: Vec<usize> = (0..p.recs.len()).collect();
+            let ((vp, vu), (op, ou)) = (again(&p, None, &order), again(&p, Some(own), &order));
+            let k = ou.pipes.iter().position(|q| q.told.as_deref() == Some(&format!("{id} ours"))).unwrap();
+            let mut u = ou.clone();
+            assert!(settle(&mut u).is_empty() && u.pipes.iter().zip(&ou.pipes).all(|(a, b)| a.own == b.own), "{name}: all fit");
+            let d = u.draws.iter().rposition(|d| d.pipe == k).unwrap();
+            let Some((data, _)) = ou.pipes[k].own.as_ref().unwrap().data.clone() else { panic!("{id}") };
+            let Some((slot, _)) = data.pair else {
+                println!("OWN {name}: {id} has no texture: nothing can misfit");
+                continue;
+            };
+            let t = u.draws[d].textures[&(Stage::Fragment, slot)];
+            let was = (u.textures[t].format, u.textures[t].word);
+            (u.textures[t].format, u.textures[t].word) = (542, 542 << 16);
+            let left = settle(&mut u);
+            assert!(left.contains(&k) && u.pipes[k].own.is_none() && u.pipes[k].told.as_deref() == Some(&format!("{id} vendor's:own-texture")), "{name}: {left:?}");
+            assert!(ou.pipes.iter().enumerate().all(|(i, q)| left.contains(&i) || q.own == u.pipes[i].own), "the others keep theirs");
+            // With the texture as it was, the job builds and passes the check, and those draws are the vendor's.
+            (u.textures[t].format, u.textures[t].word) = was;
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+            let reload = Reload(BTreeMap::from([((80, 0), vec![2; 19]), ((80, 2), vec![2; 18])]));
+            let job = |pipes: &Pipes, ui: &Ui| {
+                let job = build(&p.base, pipes, ui, Some(&reload)).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+                pass_check(&p.base, &s, &job, ui, pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap_or_else(|e| panic!("{name}: {e}"));
+                (multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass, s)
+            };
+            let ((a, sa), (b, sb)) = (job(&vp, &vu), job(&op, &u));
+            // A program from its start on, up to its end word.
+            let program = |s: &Snapshot, w: u32| (0..0x1000).map_while(|i| rd(s, USC + ((w as u64) << 2) + 4 * i, 1)).map(|w| w[0]).scan(false, |done, w| { let go = !*done; *done = w == END; go.then_some(w) }).collect::<Vec<_>>();
+            for (n, (x, y)) in a.draws.iter().zip(&b.draws).enumerate().filter(|(n, _)| left.contains(&u.draws[*n].pipe)) {
+                let whole = |q: &multi::Pipeline| {
+                    let mut q = q.clone();
+                    let lits: Vec<_> = q.shared_dma.iter().chain(&q.frag_dma).map(|d| if let Src::Lit(i) = d.src { Some(q.lits[i].clone()) } else { None }).collect();
+                    for d in q.shared_dma.iter_mut().chain(&mut q.frag_dma) { if let Src::Lit(i) = &mut d.src { *i = 0 } }
+                    (q.state.ed, q.shared[0], q.vertex[2]) = (q.state.ed & !0xfff, 0, 0);
+                    for u in [&mut q.shared_usc, &mut q.frag_usc].into_iter().flatten() { u[0] = 0 }
+                    q.lits.clear();
+                    // The vertex program's start ends its data: its address, and a word that says how it runs.
+                    let n = q.vertex_data.len();
+                    q.vertex_data[n - 2] = 0;
+                    (q, lits)
+                };
+                let vertex = |q: &multi::Pipeline| q.vertex_data[q.vertex_data.len() - 2];
+                let (v, w) = (program(&sa, vertex(&a.pipes[x.pipe])), program(&sb, vertex(&b.pipes[y.pipe])));
+                assert!(v == w && v.last() == Some(&END) && v.len() > 20, "{name}: draw {n}: another vertex program");
+                let fragment = |s: &Snapshot, q: &multi::Pipeline| { let e = rd(s, IND + 16 * (q.state.ed & 0xfff) as u64, 1).unwrap()[0]; program(s, rd(s, PDS + (((e & !(1 << 31)) as u64) << 4), 1).unwrap()[0]) };
+                let (v, w) = (fragment(&sa, &a.pipes[x.pipe]), fragment(&sb, &b.pipes[y.pipe]));
+                assert!(v == w && v.last() == Some(&END) && v.len() > 20, "{name}: draw {n}: another fragment program");
+                assert_eq!((&x.push, whole(&a.pipes[x.pipe])), (&y.push, whole(&b.pipes[y.pipe])), "{name}: draw {n}");
+            }
+            println!("OWN {name}: {} pipelines of ours give way to the vendor's, {id} among them", left.len());
+        }
+    }
+
+    /// Every program of ours placed for its live pipeline of the cache, as a run does it. With SMELT_OWN_WORDS each word that depends on the fragment program goes to that file, for
+    /// `pvr/tools/learn/wordcheck.py`, which holds them against captures.
+    #[cfg(feature = "ui")] // `uicache` is
+    #[test]
+    fn every_program_of_ours_is_placed_for_its_live_pipeline() {
+        let (Some(mut own), Ok(d)) = (library("4"), std::env::var("PVRSP")) else { return println!("SKIP: no PVRSP") };
+        let files = crate::uicache::kept_compiles(&std::path::Path::new(&d).join("uicache3"));
+        if files.is_empty() { return println!("SKIP: no uicache3") }
+        (own.paths, own.matrix) = (2, true);
+        let (mut out, mut done, mut left) = (String::new(), BTreeSet::new(), Some(own));
+        for (key, found) in &files {
+            let Some((p, push)) = pipelines(&format!("pipelines {key}\ntextures ")).pop() else { panic!("{key}") };
+            let id = side(&p)[..ID].to_string();
+            if done.contains(&id) { continue }
+            // Each in memory of its own: a pass has never so many.
+            let mut pipes = Pipes::default();
+            pipes.own = left.take();
+            let made = pipes.add(found, push);
+            if let Ok(mut pipe) = made {
+                replace(&mut pipes, &mut pipe, &p);
+                if let Some(o) = &pipe.own {
+                    done.insert(id.clone());
+                    let w = |w: &[u32]| w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(",");
+                    let (t, l) = (&pipe.compiled.pipeline.state, &pipe.compiled.pipeline);
+                    assert!(l.frag_usc.is_none() && l.frag_dma == o.data.as_ref().map_or(vec![], |d| d.0.dmas()));
+                    out += &format!("{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", p.fragment.as_ref().unwrap().name, w(&o.entry.1), w(&o.start.1), w(&o.iterators.1), w(&o.program.1), o.data.as_ref().map_or(String::new(), |d| w(&d.1.1)),
+                        l.frag_dma.iter().map(|d| format!("{}:{}", d.reg, d.words)).collect::<Vec<_>>().join(","), w(&[t.ispctl, t.ispa, t.ed, t.outputs, t.varyings, t.item21]));
+                }
+            }
+            left = pipes.own.take();
+        }
+        println!("{} pipelines with a program of ours placed", done.len());
+        assert!(PATHS.iter().all(|x| done.contains(x.1)) && done.contains(MATRIX.0), "{done:?}");
+        if let Ok(f) = std::env::var("SMELT_OWN_WORDS") { std::fs::write(f, out).unwrap() }
+    }
+
     /// The command side of a sampling program against learn's captures of the vendor's: the entry's word 2, the DMA code and the DMAs' data words.
     #[test]
     fn data_is_given_as_the_captures_give_it() {
@@ -1007,7 +1469,7 @@ pub(crate) mod tests {
         // Constants alone: one DMA. (Its data words are those of `smelt_cmd::draws::frag_block`, against k24 to k31 in the compiler's tests.)
         if let Some(b) = load("learn3/out/f_mrt_v") {
             let rd = |a: u64, k: usize| b.iter().find(|(v, w)| *v <= a && a + 4 * k as u64 <= v + 4 * w.len() as u64).map(|(v, w)| w[((a - v) / 4) as usize..][..k].to_vec()).unwrap();
-            let (e, one) = (rd(IND + 0xd10, 4), Data { at: 0, block: vec![BlockWord::Bits(0); 4], reg: 0, pair: None });
+            let (e, one) = (rd(IND + 0xd10, 4), Data { at: 0, block: vec![BlockWord::Bits(0); 4], reg: 0, pair: None, noise: None });
             assert_eq!(e[2], sizes(&[i(0, 2, 4, false, true)], Some(&one)));
             assert_eq!(rd(PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80, 4), one.code());
             assert_eq!(one.dmas(), [Dma { src: Src::Push(0), reg: 0, words: 4 }]);
@@ -1017,13 +1479,13 @@ pub(crate) mod tests {
             let Some(b) = load(&if n.starts_with("f_") { format!("learn7/out/{n}") } else { format!("intrdec/captex2/{n}") }) else { println!("SKIP {n}"); continue };
             let rd = |a: u64, k: usize| b.iter().find(|(v, w)| *v <= a && a + 4 * k as u64 <= v + 4 * w.len() as u64).map(|(v, w)| w[((a - v) / 4) as usize..][..k].to_vec()).unwrap();
             let e = rd(IND + 0xd10, 4);
-            let some = Data { at: 0, block: vec![], reg: 11, pair: Some((0, Some(0))) };
+            let some = Data { at: 0, block: vec![], reg: 11, pair: Some((0, Some(0))), noise: None };
             assert_eq!(e[2] - ((dmas - 2) << 27), sizes(issues, Some(&some)), "{n}: {:08x}", e[2]);
             if dmas == 2 {
                 assert_eq!(rd(PDS + ((e[1] as u64) << 8) + ((e[0] >> 31) as u64) * 0x80, 4), TWO_DMAS, "{n}");
                 // Its DMAs: the bias (and, in x_rrr, h, as ours for s.rgba) to its register, then the set to register 0, up to that register.
                 let (reg, n_block, controls) = if n == "x_rrr" { (7, 2, [0x1000_e002, 0x9000_0007]) } else { (11, 1, [0x1001_6001, 0x9000_000b]) };
-                let d = Data { at: 0, block: vec![BlockWord::Bits(0); n_block], reg, pair: Some((0, Some(0))) }.dmas();
+                let d = Data { at: 0, block: vec![BlockWord::Bits(0); n_block], reg, pair: Some((0, Some(0))), noise: None }.dmas();
                 // Slots: the first address and its control, the second control, the second address.
                 let at = (0..0x100).map(|i| 0xda_0002_0000 + 8 * i).find(|&a| rd(a, 4)[2..] == controls).expect(n);
                 let w = rd(at, 6);
@@ -1056,11 +1518,17 @@ pub(crate) mod tests {
     #[test]
     fn sampling_programs_in_recorded_passes() {
         // Pass, level, draws with a program of ours at that level.
-        let passes = [("ui1/smelt-ui/bad-1", "2", 1), ("ui3/smelt-ui/equal-2", "2", 0), ("ui3/smelt-ui/equal-2", "3", 0), ("ui5/smelt-ui/equal-3", "3", 1), ("ui5/smelt-ui/equal-3", "4", 2),
-            ("ui7/smelt-ui/equal-3", "4", 0), ("ui7/smelt-ui/equal-3", "5", 0), ("own1/smelt-ui/last", "4", 5), ("step3/smelt-ui/into-1", "2", 4), ("step3/smelt-ui/into-2", "4", 10), ("step4b/smelt-ui/last", "4", 11), ("ui9/smelt-ui/last", "4", 19), ("ui9/smelt-ui/equal-1", "2", 1), ("mips2/smelt-ui/last", "4 premultiplied", 0), ("mips2/smelt-ui/last", "5 premultiplied", 0)];
+        // Not here: passes of runs with SMELT_UI_VERT, such as own7's. Our vertex programs are in their jobs, and `again` cannot take those apart.
+        // all3 has the path shapes, two clears and a rectangle (a part of its draws: `fewer`), step4 a clear; step3 and step4b five draws of the dither each, step4c the clamped one; fen2 colour x texel
+        // rounded before its factor (own20 refused every pass with that, and no pass here had it).
+        let passes = [("ui1/smelt-ui/bad-1", "2", 1), ("all3/smelt-ui/bad-1", "4", 19), ("all3/smelt-ui/bad-1", "4 paths", 20), ("step4/smelt-ui/equal-2", "4", 2), ("fen2/smelt-ui/last", "4", 1), ("step4c/smelt-ui/into-1", "4", 1), ("ui3/smelt-ui/equal-2", "2", 0), ("ui3/smelt-ui/equal-2", "3", 0), ("ui5/smelt-ui/equal-3", "3", 1), ("ui5/smelt-ui/equal-3", "4", 2),
+            ("ui7/smelt-ui/equal-3", "4", 0), ("ui7/smelt-ui/equal-3", "5", 0), ("own1/smelt-ui/last", "4", 5), ("step3/smelt-ui/into-1", "2", 4), ("step3/smelt-ui/into-2", "4", 15), ("step4b/smelt-ui/last", "4", 16), ("step3/smelt-ui/into-2", "4 matrix", 20), ("step4b/smelt-ui/last", "4 matrix", 28), ("ui9/smelt-ui/last", "4", 19), ("ui9/smelt-ui/equal-1", "2", 1), ("mips2/smelt-ui/last", "4 premultiplied", 0), ("mips2/smelt-ui/last", "5 premultiplied", 0)];
         let mut wrong = vec![];
         for (name, level, want) in passes {
-            let (Some(mut p), Some(own)) = (dumped(name), library(&level[..1])) else { println!("SKIP: no {name} or no library folder"); continue };
+            let (Some(mut p), Some(mut own)) = (dumped(name), library(&level[..1])) else { println!("SKIP: no {name} or no library folder"); continue };
+            // One draw more: path_blit over colour 1, whose program is our own and stands in the place of one with data.
+            if level.ends_with("paths") { own.paths = 2 }
+            if level.ends_with("matrix") { own.matrix = true }
             // No recorded pass has iOS's shader that premultiplies by a flag of the draw: here its function constant is turned on in one that has not.
             if level.ends_with("premultiplied") {
                 for f in p.recs.iter_mut().filter_map(|r| r.fragment.as_mut()).filter(|f| f.name == "fixed_frag_lph_cph") {
@@ -1075,12 +1543,38 @@ pub(crate) mod tests {
                 let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
                 (job, desc, s)
             };
+            // Read back, equal textures are many: more than a job takes.
+            let fewer = |mut ui: Ui| {
+                if !name.starts_with("all3") { return ui }
+                let path = |d: &Draw| p.recs[d.pipe].fragment.as_ref().is_some_and(|f| f.name.starts_with("path_") || f.name.starts_with("attachment_clear"));
+                let mut n = 0;
+                ui.draws.retain(|d| { n += 1; n <= 60 || path(d) });
+                let used = |of: &dyn Fn(&Draw) -> Vec<usize>| ui.draws.iter().flat_map(of).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+                let (t, s) = (used(&|d| d.textures.values().copied().collect()), used(&|d| d.samplers.values().copied().collect()));
+                for d in &mut ui.draws {
+                    d.textures.values_mut().for_each(|x| *x = t.binary_search(x).unwrap());
+                    d.samplers.values_mut().for_each(|x| *x = s.binary_search(x).unwrap());
+                }
+                // The stream, read back, numbers its pipelines by their first draw: one without any must not be there.
+                let q = ui.draws.iter().map(|d| d.pipe).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+                ui.draws.iter_mut().for_each(|d| d.pipe = q.binary_search(&d.pipe).unwrap());
+                ui.pipes = q.iter().map(|&i| ui.pipes[i].clone()).collect();
+                (ui.textures, ui.samplers) = (t.iter().map(|&i| ui.textures[i].clone()).collect(), s.iter().map(|&i| ui.samplers[i].clone()).collect());
+                ui
+            };
             let (vp, vu) = again(&p, None, &order);
+            let vu = fewer(vu);
             let (_, _, theirs) = job(&vp, &vu);
             let (op, ou) = again(&p, Some(own), &order);
+            let ou = fewer(ou);
             let (ojob, desc, ours) = job(&op, &ou);
             // Those that are off by at most one are level 5's alone, on top of the others.
             let near = ou.draws.iter().filter(|d| ou.pipes[d.pipe].own.as_ref().is_some_and(|o| o.near)).count();
+            // The matrix reads colour 0: no mark may be laid under it.
+            assert!(ou.pipes.iter().filter(|q| q.told.as_deref() == Some(&format!("{} ours", MATRIX.0))).all(|q| !q.own.as_ref().unwrap().opaque), "{name}");
+            if let Some(m) = matrices(&ou) { println!("MATRIX {name}: {m}"); assert!(!m.contains("not readable")) }
+            // One that writes another colour covers nothing of colour 0, has no data, and is the vendor's words.
+            for o in ou.pipes.iter().filter_map(|q| q.own.as_ref()).filter(|o| o.other.is_some()) { assert!(!o.opaque && !o.near && o.data.is_none(), "{name}"); println!("PATH {name}: {} words at tile word {:?}, {} iterator words", o.program.1.len(), o.other, o.iterators.1.len()) }
             // The log's line by pipelines: every draw in it once, those of our programs as ours, no id twice.
             let line = by_pipeline(&ou);
             let told: Vec<(&str, &str, usize)> = line.split(", ").map(|x| { let (w, n) = x.rsplit_once(" x").unwrap(); let (id, whose) = w.split_once(' ').unwrap(); (id, whose, n.parse().unwrap()) }).collect();
@@ -1094,7 +1588,11 @@ pub(crate) mod tests {
             if (draws(&ou) - near, near > 0) != (want, level.starts_with('5')) { wrong.push(format!("{name} at {level}: {} equal and {near} near ones, {want} equal ones expected", draws(&ou) - near)) }
             let hidden = crate::pvrexec::reserved(&desc);
             let run = |s: &Snapshot| pass_check(&p.base, s, &ojob, &ou, &op, &desc, &hidden).map(|_| ());
-            run(&ours).unwrap_or_else(|e| panic!("{name}: {e}"));
+            run(&ours).unwrap_or_else(|e| {
+                let back = multi::read(&|a, n| rd(&ours, a, n), STREAM).unwrap().pass;
+                for (k, (a, b)) in back.draws.iter().zip(&ojob.pass.draws).enumerate().filter(|(_, (a, b))| a != b).take(2) { println!("DRAW {name} {k}: read back {a:?}\nDRAW {name} {k}: written {b:?}") }
+                panic!("{name}: {e}")
+            });
             // Draw by draw, as the two streams read back: the same but for our push words, the pipeline's state but for the entry.
             let read = |s: &Snapshot| multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
             let (a, b) = (read(&theirs), read(&ours));

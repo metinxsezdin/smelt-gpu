@@ -379,6 +379,9 @@ pub const SAMPLE_REFUSAL: &str = "texture sample (Op::Sample): the sample destin
 
 /// The per-pixel program for a colour target 0 in state `c` (format, blending, write mask). Use this one for a pipeline.
 pub fn select_pixel_for(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Error> {
+    if let Some(r) = rounded_product(f, c) {
+        return r;
+    }
     // before anything else, so that its name is said: what our arithmetic would get wrong
     if f.insts.iter().any(|i| matches!(i.op, Op::Soft(crate::ir::Soft::RoundHalf, _))) {
         return Err(Error::Unsupported(crate::ir::Soft::RoundHalf.refusal().into()));
@@ -420,6 +423,75 @@ fn at_word_0(f: &Func, c: &crate::isel::ColourState) -> Result<PixelProgram, Err
         return Ok(PixelProgram { words, doutu_hi, state, uniform: None, block, block_reg: crate::isel::COLOUR_SAMPLE_BLOCK_REG });
     }
     pixel(f, c, blend)
+}
+
+/// `factor * half(half(colour) * half(s))` for r, g, b and `half(colour) * half(s)` for a, every rounding where iOS's shader has it. The vendor
+/// makes of iOS's module the product rounded and the texel not (live1), and so does the captured program. None: another shape; its roundings are refused as ever.
+fn rounded_product(f: &Func, c: &crate::isel::ColourState) -> Option<Result<PixelProgram, Error>> {
+    let op = |v: u32| &f.insts[v as usize].op;
+    let half = |v: u32| match op(v) {
+        Op::Soft(crate::ir::Soft::RoundHalf, a) => Some(a[0]),
+        _ => None,
+    };
+    let product = |v: u32| match op(v) {
+        Op::Bin(BinOp::FMul, a, b) => Some((*a, *b)),
+        _ => None,
+    };
+    // colour and texel, each rounded, in either order
+    let inner = |v: u32| {
+        let (a, b) = product(v)?;
+        let (a, b) = (half(a)?, half(b)?);
+        let varying = |v: u32| matches!(op(v), Op::Input { .. });
+        let sample = |v: u32| matches!(op(v), Op::Sample { .. });
+        (varying(a) && sample(b) || varying(b) && sample(a)).then_some(())
+    };
+    let mut out = [None; 4];
+    for i in &f.insts {
+        if let Op::Output { output: Output::Color { target: 0 }, comp, val } = &i.op {
+            *out.get_mut(*comp as usize)? = Some(*val);
+        }
+    }
+    let mut factors = 0;
+    for (k, v) in out.into_iter().enumerate() {
+        let v = v?;
+        if inner(v).is_some() {
+            continue;
+        }
+        let (a, b) = product(v)?;
+        let load = |v: u32| matches!(op(v), Op::LoadHalf { .. });
+        let p = if load(a) { b } else if load(b) { a } else { return None };
+        inner(half(p)?)?;
+        factors |= 1 << k;
+    }
+    // one factor for r, g and b; which one, and all else, is what the shape without roundings says. Without a factor it is another program of iOS's (0148e7),
+    // whose words ours already are: not captured in this form
+    if factors != 0b0111 {
+        return None;
+    }
+    let g = crate::passes::unrounded(f).ok()?;
+    let (alpha_only, persp, state, block) = match colour_sample(&g)? {
+        Ok(x) => x,
+        Err(e) => return Some(Err(e)),
+    };
+    if alpha_only || persp || block[0] != block[1] || block[0] != block[2] || block[3] != BlockWord::Bits(1f32.to_bits()) {
+        return None;
+    }
+    let unsup = |s: &str| Some(Err(Error::Unsupported(s.into())));
+    let blend = match c.check() {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    if c.format != "BGRA8Unorm" || c.tile_word != 2 {
+        return unsup("half-rounding: colour x sample rounded, then the factor: captured on BGRA8 at tile word 2 only");
+    }
+    let (words, doutu_hi) = match crate::isel::rounded_product_program(blend) {
+        Ok(x) => x,
+        Err(e) => return Some(Err(e)),
+    };
+    let bits = BlockWord::Bits;
+    let mut b = vec![block[0], bits(0), bits(0), bits(0), bits(1f32.to_bits()), bits(0), bits(0), block[4], bits(0), bits(0), bits(0)];
+    b.extend(crate::isel::ROUNDED_PRODUCT_LITERALS.map(bits));
+    Some(Ok(PixelProgram { words, doutu_hi, state, uniform: None, block: b, block_reg: crate::isel::ROUNDED_PRODUCT_BLOCK_REG }))
 }
 
 /// `out.k = factor.k * (colour.k * s.k)`, or with s.a for every k: colour one varying of four components, s one biased sample at

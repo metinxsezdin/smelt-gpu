@@ -49,7 +49,8 @@ def decode(g, ignore=()):
         r['op'], reads = 'cmp', 'AC'; r['cond'] = COND[cmpb]; take(3, 5, 7, 8, 17, *cmpb)
         if not {5, 8} <= on: raise Open('compare without its predicate %s' % sorted({5, 8} - on))
     else:
-        k = tuple(sorted(on & {7, 13, 17, 44, 45, 48, 49, 53, 61, 62}))
+        k = tuple(sorted(on & {7, 13, 17, 44, 48, 49, 53, 61, 62}))                            # 45 is the result register's here, below
+        if k == (17, 49): raise Open('operation (17, 49): a move with a test, by live programs alone')
         if k not in OPS: raise Open('operation %s' % (k,))
         r['op'], reads = OPS[k]; take(*k)
     if 57 in on: r['floor'] = True; take(57)
@@ -64,7 +65,10 @@ def decode(g, ignore=()):
         if i in on:
             if bank != 'R': raise Open('bank of %s handed on' % x)
             bank = 'I'
-        if x == 'A' and typ('A') == 'x2':                         # a pair has a sign for each half
+        if x == 'A' and r['op'] != 'cmp' and typ('D') == 'x2':    # two halves are made: A has a sign for each, whatever A itself is
+            take(78)
+            if neg != (78 in on): r['signs'] = (neg, 78 in on); neg = True
+        elif x == 'A' and typ('A') == 'x2':
             if neg != (78 in on): raise Open('signs of a pair')
             take(78)
         o = ('K', (index(x), F32[x] in on, HI[x] in on), neg, ab) if bank == 'K' else (bank, index(x), typ(x), neg, ab)
@@ -78,9 +82,11 @@ def decode(g, ignore=()):
     if 'extra' in r and set(r['extra']) != {r.get('hand')}: raise Open('operand %s is neither worked on nor handed on' % r['extra'])
     # --- destination
     if r['op'] != 'cmp':
-        take(*IDX['D'], F32['D'], HI['D']); r['D'] = (index('D'), typ('D'))
+        take(*IDX['D'], 42, 45, F32['D'], HI['D']); r['D'] = (index('D') + 16 * (42 in on) + 32 * (45 in on), typ('D'))
+        # bits 42 and 45: the 16 and the 32 of the register (captures of ours: 8 registers from 16 to 29, 21 from 32 to 52, nearly all read later under that number)
         if {5, 8, 18} & on:
             r['fwd'] = tuple(sorted(on & {5, 8, 18})); take(5, 8, 18)
+            if on & {42, 45}: raise Open('bits 42, 45 with a value handed on')
             if 'hand' in r: raise Open('hands on twice')
     take(*SCHED, *norm.ENDBITS)
     left = sorted(on - used - set(ignore))
@@ -133,6 +139,8 @@ class Machine:
             return
         if self.moves_bits(r): return
         a, b, c = (self.read(r[x]) if x in r and x not in r.get('extra', '') else None for x in 'ABC')
+        if 'signs' in r and a is not None:                          # read with both signs: the half that has none gets its own back
+            a = a if isinstance(a, tuple) else (a, a); a = tuple(v if n else -v for v, n in zip(a, r['signs']))
         if op == 'cmp':
             if a != a or c != c: self.P = None; return self.hand(r)          # not known
             self.P = {'lt': a < c, 'le': a <= c, 'gt': a > c, 'ge': a >= c, 'eq': a == c, 'ne': a != c}[r['cond']]; return self.hand(r)
@@ -140,8 +148,8 @@ class Machine:
         def one(a, b, c):
             if op == 'sel' and self.P is None or 'ifp' in r and self.P is None: return math.nan
             if op != 'sel' and any(x is not None and x != x for x in (a, b, c)): return math.nan
+            if r.get('floor') and c is not None and c == c and abs(c) != math.inf: c = math.floor(c)      # of operand C, behind its sign: f_at_floor, r9f_077, r9f_149, r9s_039
             x = {'fma': lambda: a * b + c, 'mul': lambda: a * b, 'add': lambda: a + c, 'mov': lambda: c, 'sel': lambda: c if self.P else a, 'max': lambda: max(a, c), 'min': lambda: min(a, c), 'fract': lambda: a - math.floor(a), 'dx': lambda: self.d(r, 0), 'dy': lambda: self.d(r, 1)}[op]()
-            if r.get('floor'): x = math.floor(x)
             if r.get('sat'): x = min(max(x, 0.0), 1.0)
             return x
         d, t = r['D']; H = lambda x: struct.unpack('<H', struct.pack('<e', f16(x)))[0]

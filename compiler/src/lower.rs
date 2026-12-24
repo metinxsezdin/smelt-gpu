@@ -58,15 +58,19 @@ pub fn sample_slots(e: &Entry, f: &Func) -> Result<Option<(u32, Option<u32>)>, E
             }
         }
     }
-    let Some((t, s)) = one else { return Ok(None) };
+    one.map(|(t, s)| slots_of(e, t, s)).transpose()
+}
+
+/// The same for one pair of entry parameters.
+pub fn slots_of(e: &Entry, t: u32, s: u32) -> Result<(u32, Option<u32>), Error> {
     let role = |n: u32| e.ep.params.iter().find(|p| p.param == n).map(|p| &p.role);
     let slot = |l: &metal2vulkan_air::abi::Slot| match (&l.index, &l.count) {
         (metal2vulkan_air::abi::AbiInt::Const(i), metal2vulkan_air::abi::AbiInt::Const(1)) => Ok(*i),
         _ => Err(unsup("a texture or sampler slot that is an array or from a function constant")),
     };
     match (role(t), role(s)) {
-        (Some(ParamRole::Texture(t)), None) if s == u32::MAX => Ok(Some((slot(&t.location)?, None))),
-        (Some(ParamRole::Texture(t)), Some(ParamRole::Sampler { location })) => Ok(Some((slot(&t.location)?, Some(slot(location)?)))),
+        (Some(ParamRole::Texture(t)), None) if s == u32::MAX => Ok((slot(&t.location)?, None)),
+        (Some(ParamRole::Texture(t)), Some(ParamRole::Sampler { location })) => Ok((slot(&t.location)?, Some(slot(location)?))),
         _ => Err(unsup("a sample through something else than a texture and a sampler parameter")),
     }
 }

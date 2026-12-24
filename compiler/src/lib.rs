@@ -10,6 +10,8 @@ pub mod lower;
 pub mod matrixfrag;
 pub mod pair;
 pub mod passes;
+pub mod captured;
+pub mod dither;
 pub mod pathfrag;
 pub mod regalloc;
 pub mod sample;

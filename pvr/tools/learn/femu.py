@@ -39,17 +39,36 @@ def ubos(B,frag):
     bs=sorted(int(m) for m in re.findall(r'binding\s*=\s*(\d+)\)\s*uniform\s+\w+\s*\{',frag))
     if len(out)>2 or not set(bs)<={3,4}: raise Open('descriptor set')
     return dict(zip((3,4),out))
+def fold(b):
+    """comparisons of a value with itself, as the vendor's compiler folds them, and what follows from them"""
+    G=r'(?:\((?:[^()]|\([^()]*\))*\)|!\([^()]*\)|true|false|[\w.]+ [<>]=? [\w.]+)'
+    R=[(r'(?<![\w.])([\w.]+) (?:<=|>=) \1(?![\w.])','true'),(r'(?<![\w.])([\w.]+) [<>] \1(?![\w.])','false'),(r'\((true|false)\)',r'\1'),(r'!\s*true','false'),(r'!\s*false','true'),
+       (G+r' \|\| true|true \|\| '+G,'true'),(G+r' && false|false && '+G,'false'),('(%s) (?:\\|\\| false|&& true)'%G,r'\1'),('(?:false \\|\\||true &&) (%s)'%G,r'\1'),
+       (r'true \? ([^?:;]+) : [^?:;]+',r'\1'),(r'false \? [^?:;]+ : ([^?:;]+)',r'\1'),(r'= [^=?;]*(?:[<>]=?[^?;]*)\? ([^?:;]+) : \1;',r'= \1;')]
+    while 1:
+        c=b
+        for x,y in R: b=re.sub(x,y,b)
+        if b==c: return b
 def varyings(p,frag):
     """register -> (location, component), from the iteration words: 24-25 shading, 18-19 components - 1, 0-7 the place among the vertex outputs (2 + 2 per component),
     register in bits 22-29 of the second word. The components the shader uses stand in a row, uv before col, and are iterated in fours"""
     b=frag[frag.index('void main'):]; use=[]
+    b=fold(b)
+    while 1:                                                       # a value nobody reads is not computed: its inputs are not iterated
+        d=next((m for m in re.finditer(r'[ \t]*\b(?:float|float16_t|(?:f16)?vec\d|bool)\s+(\w+)\s*=[^;]*;',b) if len(re.findall(r'\b%s\b'%m.group(1),b))==1),None)
+        if not d: break
+        b=b.replace(d.group(0),'')
     # l, q and other local copies: a name set to col or uv counts as it
     for v,loc in (('uv',0),('col',1)):
         k=set()
-        for m in re.finditer(r'\b%s\b(\.([xyzwrgba]+))?'%v,b):
+        c=b
+        # a local copy of the whole varying: what counts is which of its components are used
+        for m in re.finditer(r'\b(?:f16)?vec\d\s+(\w+)\s*=\s*(?:(?:f16)?vec\d\s*\(\s*%s\s*\)|%s)\s*;'%(v,v),b): c=re.sub(r'(?<![.\w])%s\b'%m.group(1),v,c.replace(m.group(0),''))      # not the component of that name
+        for m in re.finditer(r'\b%s\b(\.([xyzwrgba]+))?'%v,c):
             k|=set('xyzw'.index(c) if c in 'xyzw' else 'rgba'.index(c) for c in m.group(2)) if m.group(2) else set(range(4 if v=='col' else 2))
         use+=[(loc,c) for c in sorted(k)]
     st=learn.usc_state(p); w=[x for x in st[2:]]; out={}
+    varyings.used=use
     for i in range(0,len(w)-1,2):
         lo,hi=w[i],w[i+1]; persp=lo>>16&1                          # the start words divide by w and store from the register below
         if lo==0 and hi==0: continue
@@ -150,7 +169,7 @@ def value(c,env):
     ('bit', binding, byte, bits) its lowest bit, ('lit', x)"""
     if c[0]=='lit': return c[1]
     if c[0]=='u':
-        x=struct.unpack('<e' if c[3]=='h' else '<f',env.uniform(c[1],c[2],2 if c[3]=='h' else 4))[0]; return spvrun.f32(spvrun.sdiv(1.0,x)) if c[4] else x
+        x=struct.unpack('<e' if c[3]=='h' else '<f',env.uniform(c[1],c[2],2 if c[3]=='h' else 4))[0]; return spvrun.f32(spvrun.sdiv(1.0,x)) if c[4]=='rcp' else -x if c[4] else x
     n=int.from_bytes(env.uniform(c[1],c[2],c[3]//8),'little'); return n&1 if c[0]=='bit' else n/c[4]
 KEY=None; SEARCH=[0]; PLACED=[]
 def emulate(g,inputs,S,env):
@@ -252,9 +271,10 @@ if __name__=='__main__':
             B=FF.load_dump(p); u=ubos(B,f)
             if u is None: raise Open('uniform buffers')
             KEY='learn%d/out/%s.va.ta3d'%(n,s['name']); S=loads(B,u); order=varyings(p,f)
+            if not PACK[0] and len(set(order.values()))!=len(varyings.used): raise Open('fewer inputs iterated than the text uses')
             m=spvrun.Module(spv); bad=None; w=outputs(g)
             # a register the program of the draw fills (no load): the one uniform of the shader, read as a half or a float, with which all pixels agree
-            cand=[('u',b,int(o)+j*(2 if t=='h' else 4),t,k) for b,o,t,cnt in members(f) for k in ('','rcp') for j in range(cnt)]
+            cand=[('u',b,int(o)+j*(2 if t=='h' else 4),t,k) for b,o,t,cnt in members(f) for k in ('','rcp')+(('neg',) if re.search(r'-\s*(?:float\()?u\.',f) else ()) for j in range(cnt)]
             def pixels(S,way='halves0'):
               for k in range(24):
                   e=SEnv(random.Random(k)); e.sampled=[]
@@ -287,7 +307,7 @@ if __name__=='__main__':
             ints=[('i',b,o,z,q) for b,o,z in uints(f) for q in (1.,2.**z-1)]+[('bit',b,o,z) for b,o,z in uints(f) if '& 1u' in f]
             full=[]; last=[None]; steps=[0]
             def dom(i,way):
-                if i[0]=='S': return (cand+ints if i[2]=='f' else [c for c in cand if not c[4]])+[('lit',x) for x in (lits if WIDE[0] else base_lits)]
+                if i[0]=='S': return (cand+ints if i[2]=='f' else [c for c in cand if c[4]!='rcp'])+[('lit',x) for x in (lits if WIDE[0] else base_lits)]
                 if i[0]=='K': return lits if WIDE[0] else [z for x in base_lits for z in ((x,-x) if x else (x,))]
                 if i[1][:2]=='in': return ([order[i[0]]] if i[1]=='in f' and i[0] in order else [])+[c for r_,c in order.items() if not(i[1]=='in f' and r_==i[0])]
                 return (['input'] if i[0] in order else [])+[('in',c) for r_,c in order.items() if WIDE[0] and r_!=i[0]]+[(q,c) for q in range(SAMPLES[0]) for c in range(4)]
