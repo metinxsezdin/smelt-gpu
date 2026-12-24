@@ -569,9 +569,12 @@ fn swizzle(s: [u32; 4]) -> Result<String, String> {
 /// MTLPixelFormatASTC_4x4_LDR: blocks of 4 by 4 texels, placed ([`uimips::place_blocks`]). It has no bytes a texel and no rows, so nothing else takes it.
 pub const ASTC: u32 = 204;
 
+/// MTLPixelFormatBGR10_XR.
+pub const TEN_BITS: u32 = 554;
+
 /// Bytes of a texel of the formats [`image`] has an entry for (`MTLPixelFormat`): the one list of them.
 pub fn texel_bytes(format: u32) -> Option<u32> {
-    Some(match format { 1 | 10 => 1, 30 => 2, 55 | 70 | 80 => 4, 115 => 8, _ => return None })
+    Some(match format { 1 | 10 => 1, 30 => 2, 55 | 70 | 80 | TEN_BITS => 4, 115 => 8, _ => return None })
 }
 
 /// The image entry of `t` at `va`, rows without gaps, or of the picture `outside`.
@@ -789,6 +792,10 @@ fn drawn(ui: &Ui, buffers: &[u64], page: Option<(u64, Vec<(u64, u64)>)>, which: 
             // The runtime lowers a function apart for such a texture; any other program of it would read the first plane as the colour.
             if of.format == TWO_PLANES && (p.planes.is_none() || at.0 != Stage::Fragment || p.own.is_some() || p.vert.is_some()) {
                 return Err(no("refused: ui-planes: the pipeline is not compiled for a texture of two planes".into()));
+            }
+            // The programs learn from the word that such a texel is a code of an extended range (metal2vulkan's `lower::texture::extended_unorm`).
+            if of.format == TEN_BITS && of.word >> 16 != TEN_BITS {
+                return Err(no(format!("refused: ui-texture-format:{TEN_BITS}: the texture's word is {:#x}", of.word)));
             }
             let word = of.word;
             bound.textures.insert(at, Handle { element: (t + IMAGE_FIRST) as u32, word });

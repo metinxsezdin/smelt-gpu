@@ -397,6 +397,76 @@ fn an_astc_texture_changes_its_entry_and_its_texels_alone() {
     assert_eq!(n, 3);
 }
 
+/// BGR10_XR in rows: the entry is the captured one at the three sizes, but for its address and the alpha, which metal2vulkan's view of it gives as one where capcover's
+/// reads the texture's; and our job that samples it differs from the one with BGRA8 in that entry and the texels alone. The vendor's pixel program is the same for
+/// A2R10G10B10 and other formats (`t10_780x1740` and `a_780x1740`, hybrid/cover/vendordiff.py).
+#[test]
+fn a_ten_bit_texture_has_the_captured_entry() {
+    let Some((base, pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+    let (dir, _) = super::tests::base().unwrap();
+    for (name, w, h) in [("t10_780x1740", 780u32, 1740u32), ("t10_195x435", 195, 435), ("t10_116x116", 116, 116)] {
+        let Some(cap) = captured("capui2", name) else { return println!("SKIP: no {name}") };
+        let theirs = rd(&cap, 0xf0_4001_00a0, 8).unwrap();
+        let mut finish = |format: u32| {
+            let last = ui.textures.last_mut().unwrap();
+            *last = Texture { format, swizzle: [2, 3, 4, 5], width: w, height: h, word: TEN_BITS << 16 | last.word & 0xffff, levels: 1, bytes: Arc::new((0..w * h * 4).map(|i| (i * 7) as u8).collect()) };
+            let at = IMAGES + 0x20 * (IMAGE_FIRST + ui.textures.len() - 1) as u64;
+            let job = build(&base, &pipes, &ui, None).unwrap();
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+            (kicker.on(TARGET, target_format(BGRA8).unwrap()).finish_as(TARGET, &job.snap, false).map_err(|e| format!("{e:?}")).unwrap().1, at)
+        };
+        let ((a, at), (b, _)) = (finish(TEN_BITS), finish(BGRA8 as u32));
+        let ours = rd(&a, at, 8).unwrap();
+        // Bits 3 to 5 of the first word choose the alpha: 3 is the texture's, 4 one.
+        assert_eq!((theirs[0] >> 3 & 7, ours[0] >> 3 & 7), (3, 4), "{name}");
+        let rest = |e: &[u32]| [e[0] & !0x38, e[1], e[3] & !0xff, e[4], e[5], e[6], e[7]];
+        assert_eq!(rest(&ours), rest(&theirs), "{name}");
+        assert_eq!((differences(&commands(&a), &commands(&b)), differences(&stream(&a), &stream(&b))), (vec![], vec![]), "{name}");
+        for x in &a.bufs {
+            let y = b.bufs.iter().find(|y| y.va == x.va).unwrap();
+            let other: Vec<u64> = x.words.iter().zip(&y.words).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| x.va + 4 * i as u64).filter(|va| !(at..at + 0x20).contains(va)).collect();
+            assert!(other.is_empty(), "{name}: {:x?}", other.first());
+        }
+    }
+    let last = ui.textures.last_mut().unwrap();
+    (last.format, last.word) = (TEN_BITS, 80 << 16);
+    assert!(build(&base, &pipes, &ui, None).err().unwrap().contains("ui-texture-format:554: the texture's word"));
+}
+
+/// A pass that loads into a part of its target is the job of the whole pass with its draws cut (`uilive::plan`): the loader still covers the whole target, both
+/// commands and all they name are the same, and of the stream only the rectangles and the tiles they touch are others.
+#[test]
+fn a_part_that_loads_cuts_the_draws_and_not_the_loader() {
+    let Some((base, pipes, mut ui, _, _, whole)) = small(Some(0)) else { return println!("SKIP: no recorded grabs") };
+    let (dir, _) = super::tests::base().unwrap();
+    assert!(ui.load && ui.draws.iter().all(|d| d.scissor.w > 0 && d.scissor.h > 0));
+    let reach = |d: &Draw| (d.scissor.x + d.scissor.w, d.scissor.y + d.scissor.h);
+    // Through the middle of what the draws reach, so that each is cut or left whole.
+    let part = ui.draws.iter().map(reach).fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+    let part = (part.0.div_ceil(2) + 1, part.1.div_ceil(2) + 1);
+    let mut cut = 0;
+    ui.draws.retain_mut(|d| {
+        let s = &mut d.scissor;
+        let was = *s;
+        (s.x, s.y) = (s.x.min(part.0), s.y.min(part.1));
+        (s.w, s.h) = (s.w.min(part.0 - s.x), s.h.min(part.1 - s.y));
+        cut += (*s != was) as usize;
+        s.w > 0 && s.h > 0
+    });
+    assert!(cut > 0 && !ui.draws.is_empty(), "{part:?}");
+    let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19])]));
+    let job = build(&base, &pipes, &ui, Some(&reload)).unwrap();
+    let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+    let to = target_for(ui.width, ui.height);
+    let (desc, s) = kicker.on(to, target_format(BGRA8).unwrap()).finish_as(to, &job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+    check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+    let differ: Vec<_> = differences(&commands(&s), &commands(&whole)).into_iter().filter(|(n, ..)| !matches!(n.as_str(), "TA record" | "background data")).collect();
+    assert_eq!(differ, [], "but for where the constants lie, which fewer draws move");
+    for (n, o, a, b) in differences(&stream(&s), &stream(&whole)).iter().filter(|(n, ..)| n.starts_with("draw 0: ")) {
+        assert!(matches!(n.as_str(), "draw 0: stream, between" | "draw 0: item 10"), "{n} +{o:#x}: {a:08x}, {b:08x}");
+    }
+}
+
 /// Every pass of iOS's in the recorded grabs as a finished, checked job, cleared and loaded, one line with its hash: all memory it brings, and both commands. That a
 /// branch changes nothing while its switches are off shows by the same lines from the tree it goes into:
 /// `cargo test --offline --features .. --lib -- every_recorded_job --nocapture | grep '^JOB '`, sorted, from both.
