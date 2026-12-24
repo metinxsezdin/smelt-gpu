@@ -142,7 +142,7 @@ fn run() -> Result<i32, (i32, String)> {
     // A recording from before 2026-12-23 may have the table of its scissors too short: it is submitted with the right one.
     let mut recorded = recorded;
     let was = recorded.parts["3D"].clone();
-    let end = smelt_platform::kickopts::table(&mut recorded).map_err(u)?;
+    let [_, end] = smelt_platform::kickopts::table(&mut recorded).map_err(u)?;
     if recorded.parts["3D"] != was { println!("the table of its scissors was too short, and ends at {end:#x} now") }
     let recorded = recorded;
     // The recorded job is finished already: finishing it again gives its Desc, and must change no word.

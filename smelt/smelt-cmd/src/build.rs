@@ -149,7 +149,7 @@ pub fn ta(d: &Desc, sync_fw_addr: u32) -> Block {
     b.unknowns(&[UNKNOWN_TA_020, UNKNOWN_TA_038, UNKNOWN_TA_03C, UNKNOWN_TA_040, UNKNOWN_TA_044]);
     b.set64(0x48, l.geom_a, Measured, "GPU-only address A (0 without geometry)");
     b.set64(0x50, l.geom_b, Measured, "GPU-only address B (0 without geometry)");
-    b.set(0x5c, 0x10000, Guess, "has geometry (0 with clear only)");
+    b.set(0x5c, if l.geom_a == 0 { 0 } else { 0x10000 }, Guess, "0 without a draw (capempty, 8 of 8), and where the vertex program gives the position alone (capui4)");
     b.unknowns(&[UNKNOWN_TA_068, UNKNOWN_TA_070, UNKNOWN_TA_074, UNKNOWN_TA_078]);
     b.set(0x84, size_word(d), Measured, "(W8-1) | (H8-1) << 16");
     b.unknown(UNKNOWN_TA_090);

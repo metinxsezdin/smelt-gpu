@@ -43,6 +43,12 @@ def dec(g):
         if b >> h & 1 and b >> p & 1 and not b >> q & 1: extra.append(k); b &= ~(1 << h | 1 << p)
     test = {p for p in (7, 13, 17, 44, 45, 48, 49, 53, 61, 62) if b >> p & 1} == {17, 49}
     if test: b &= ~(1 << 49)
+    # bit 61: 1.0 where the comparison holds, else 0.0; which one: fdec's table without bit 45, the register's here; bit 53: the other way round (`step`: 4 captures, only with <)
+    made = None
+    if all(b >> p & 1 for p in (13, 17, 61)) and not b >> 7 & 1 and not b >> 62 & 1:
+        made = SET.get(tuple(p for p in (44, 48, 49) if b >> p & 1))
+        if made is None: raise No('a comparison made into a number, of another kind')
+        made = (made, bool(b >> 53 & 1)); b = b & ~(1 << 61 | 1 << 49) | 1 << 44 | 1 << 48 | 1 << 53           # read as a maximum of the same two
     try: d = fdec.decode(tuple(b >> 32 * i & 0xffffffff for i in range(3)), (55, 56))
     except fdec.Open as e: raise No(str(e))
     if up:
@@ -51,9 +57,12 @@ def dec(g):
     for k in extra:
         if k in d: d[k] = ('X',) + d[k][1:]
     if test: d['test'] = True
+    if made: d['op'] = 'set'; d['cond'], d['inv'] = made
     return d
 
 
+# 2,064 programs of ours have 90 such groups, their sources ask for just these
+SET = {(44, 48, 49): 'lt', (44, 49): 'le', (49,): 'gt', (48, 49): 'ge', (): 'ne'}
 def r32(x): return exact(F(x), 24, -126)
 def exact(x, bits, least):
     """an exact number rounded once"""
@@ -152,7 +161,7 @@ def run(P, R, S, begin=0, twice=True, rcp='exact'):
                 if op != 'add': raise No('a pair in %s' % op)
                 x = rnd(F(rnd(F(a[1]) + F(a[0]))) + F(c)) if twice else rnd(F(a[0]) + F(a[1]) + F(c))
             else:
-                x = {'fma': lambda: rnd(F(a) * F(b) + F(c)), 'mul': lambda: fast(a * b, half), 'add': lambda: rnd(F(a) + F(c)), 'mov': lambda: fast(c, half), 'sel': lambda: fast(c if pred else a, half), 'max': lambda: fast(max(a, c), half), 'min': lambda: fast(min(a, c), half)}[op]()
+                x = {'fma': lambda: rnd(F(a) * F(b) + F(c)), 'mul': lambda: fast(a * b, half), 'add': lambda: rnd(F(a) + F(c)), 'mov': lambda: fast(c, half), 'sel': lambda: fast(c if pred else a, half), 'set': lambda: float({'lt': a < c, 'le': a <= c, 'gt': a > c, 'ge': a >= c, 'ne': a != c}[d['cond']] != d['inv']), 'max': lambda: fast(max(a, c), half), 'min': lambda: fast(min(a, c), half)}[op]()
             if d.get('sat'): x = min(max(x, 0.0), 1.0)
             # Without bit 18 a value goes to another place than the next calculation's: an operand of a texture or memory group (five captures of ours read the older value behind such a move)
             if d.get('fwd') == (5, 8): X.pop(n, None)          # one capture (caphome1 m2v_h_luma) looks as if X were that other place [open]: so nothing older may be read there

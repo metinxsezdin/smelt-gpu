@@ -137,6 +137,26 @@ pub fn wanted(rec: &PassRecord, plan: &Plan, what: Use, copies: bool) -> Result<
     Ok(())
 }
 
+/// [`wanted`] for a pass with a landing buffer: no picture of iOS's is written, so what matters is the sources and what the buffer holds.
+#[cfg(feature = "landing")]
+pub fn wanted_landing(rec: &PassRecord, plan: &Plan) -> Result<(), No> {
+    if let Some((w, h)) = plan.part {
+        return no("turn-part", format!("renders {w}x{h} of its target"));
+    }
+    if plan.undefined {
+        return no("turn-undefined", "colour 0 is neither loaded nor cleared");
+    }
+    if plan.load && !rec.landing.as_ref().is_some_and(|l| l.loaded) {
+        return no("landing-load", "the pass loads, and nothing of it is in the buffer");
+    }
+    let pics = uishared::pictures(rec, plan)?;
+    // In a turn before the pass a copy counts only if it was kept: iDroid gives the turn if it has every one.
+    match (0..plan.textures.len()).find(|i| !pics.textures.contains_key(i) && !rec.textures.contains_key(&plan.textures[*i].0)) {
+        Some(i) => no("ui-texture", format!("texture {i} is not recorded")),
+        None => Ok(()),
+    }
+}
+
 /// The bytes of the plan's buffers now: in a turn, after the commit that brought them up to date.
 pub fn buffers(rec: &PassRecord, plan: &Plan) -> Result<Vec<Arc<Vec<u8>>>, No> {
     plan.buffers.iter().map(|id| match rec.buffers.get(id).and_then(|b| b.bytes().filter(|x| x.len() as u64 == b.len)) {
@@ -168,8 +188,9 @@ pub fn textures(rec: &PassRecord, plan: &Plan) -> Result<Vec<Texture>, No> {
             let bytes = Arc::new(bytes.map_err(|e| No("ui-copy".into(), format!("texture {id}: {e}")))?);
             return Ok(Texture { format, swizzle, width, height, word, levels, bytes });
         };
-        let bytes = Arc::new(vec![0; tight(&p).0 * p.height as usize]);
-        Ok(Texture { format: p.format as u32, swizzle, width: p.width, height: p.height, word, levels: 1, bytes })
+        // Mapped, not read. Nothing stands in for its texels: a picture of the full size is 5.4 MB, and an allocator that gives a block again fills it with zeros first. A job that were to take them from
+        // its own memory after all is refused for their number (`uipass::image`).
+        Ok(Texture { format: p.format as u32, swizzle, width: p.width, height: p.height, word, levels: 1, bytes: Arc::default() })
     }).collect()
 }
 
@@ -273,6 +294,41 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     lap(if lapped("ends") { "tidy" } else { "ends" });
     match end {
         End::Drawn | End::Dry(..) if held.late.load(Ordering::Relaxed) => End::Over("our job ended after Vulkan had gone on: iOS's image may hold both".into()),
+        end => end,
+    }
+}
+
+/// The turn of a landing: Vulkan is waited for when the pass is first ready for it, not before the buffer is filled.
+struct Fresh<'a> {
+    held: Held<'a>,
+    came: AtomicBool,
+}
+
+impl Turn for Fresh<'_> {
+    fn vulkan_drew(&self) -> bool {
+        self.held.vulkan_drew()
+    }
+    fn wait(&self, most: Duration) -> Result<(), String> {
+        if self.came.swap(true, Ordering::Relaxed) { return self.held.wait(most) }
+        self.held.side.take(COMES)?;
+        lap("comes");
+        crate::uisession::mark();
+        Ok(())
+    }
+    fn done(&self, end: TurnEnd) {
+        self.held.done(end)
+    }
+}
+
+/// [`uishared::land`] in iDroid's turn before a pass whose target is Vulkan's alone.
+#[allow(clippy::too_many_arguments)]
+pub fn land(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, at: &uishared::Buffer, landing: &crate::uisession::Landing, side: &dyn Side, cpu: &dyn Cpu,
+    submit: &mut dyn FnMut(&Prepared) -> Result<(), No>) -> uishared::Landed {
+    begin();
+    let t = Fresh { held: Held::new(side), came: AtomicBool::new(false) };
+    match uishared::land(m, rec, plan, make, at, landing, &t, cpu, submit) {
+        // What it read may be Vulkan's next picture already.
+        uishared::Landed::Drawn { .. } if t.held.late.load(Ordering::Relaxed) => uishared::Landed::NotDrawn(No("landing-late".into(), "our job ended after Vulkan had gone on: its picture says nothing".into())),
         end => end,
     }
 }
@@ -536,7 +592,7 @@ mod tests {
         let make = |seen: &Seen| {
             seen.lock().unwrap().order.push("read".into());
             let ui = Ui { textures: textures(&rec, &plan)?, buffers: buffers(&rec, &plan)?, ..ui.clone() };
-            assert!(ui.textures.iter().all(|t| t.bytes.iter().all(|&b| b == 0)));
+            assert!(ui.textures.iter().all(|t| t.bytes.is_empty()));
             Ok(ui)
         };
         let s = side(&seen);
@@ -564,6 +620,31 @@ mod tests {
         let s = side(&seen);
         assert!(matches!(into(&c.maker(&k), &rec, &plan, &mut || make(&seen), true, &s, &CPU, false, &mut |_| Ok(())), End::Over(_)));
         assert_eq!(*s.ends.borrow(), [TurnEnd::Broken]);
+    }
+
+    /// Into a landing buffer: only a job that ended while the turn was ours has a picture to compare. Late, it is not looked at, and the next one may be sent; a hang is Broken, and nothing is
+    /// sent after it.
+    #[test]
+    fn a_landing_that_ends_late_is_not_compared() {
+        use crate::uishared::{Buffer, Landed};
+        if !crate::uisession::tests::as_on_the_phone("turn::tests::a_landing_that_ends_late_is_not_compared") { return }
+        let Some(mut c) = case(100, 36, 128) else { return };
+        c.rec.textures.get_mut(&1).unwrap().shared = None;
+        let (rec, plan, ui) = c.made();
+        let source = c.rec.textures[&3].shared.unwrap();
+        let size = (780 * 4 * 1740u64).next_multiple_of(0x1000);
+        let at = Buffer { fd: 70, offset: 0, size, bytes_per_row: 780 * 4, rows: 1740, loaded: false };
+        for (in_time, hangs, want, end) in [(true, false, "drawn", TurnEnd::Untouched), (false, false, "landing-late", TurnEnd::Untouched), (true, true, "over", TurnEnd::Broken)] {
+            let (k, seen) = kicker(&c.dir, &c.base, &[(source.fd, source.size), (70, size)], hangs);
+            let mut buffer = crate::uisession::LandingBuffer::made(70, Arc::new(()));
+            let landing = buffer.next().unwrap();
+            let s = Fake { drew: false, in_time, ..side(&seen) };
+            let got = match land(&c.maker(&k), &rec, &plan, &mut || Ok(ui.clone()), &at, &landing, &s, &CPU, &mut |_| Ok(())) { Landed::Drawn { .. } => "drawn".into(), Landed::NotDrawn(n) => n.0, Landed::Over(_) => "over".to_string() };
+            assert_eq!((got.as_str(), s.ends.borrow().as_slice()), (want, &[end][..]));
+            drop(landing);
+            assert_eq!(buffer.next().is_some(), !hangs, "a job that hangs keeps the buffer");
+            println!("KIND a landing's end, in time {in_time}, hangs {hangs}: {got}");
+        }
     }
 
     /// What neither can use is said before a turn is asked for, and by a turn given all the same without waiting for it.

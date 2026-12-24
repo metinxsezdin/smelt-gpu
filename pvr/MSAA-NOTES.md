@@ -32,5 +32,29 @@ The MSAA image grows with samples, so later allocations move: 0x8000020d80/+0x88
   first (resolve) A `80000404` C `80004422` D `0000419c`, second (MSAA store) A `80000400` C `80004420` D `0000619c`.
   Resolve + dontcare: one group A `80000404` C `80004422` (a3: A `80000406`). Same for s2/s4/s8 (no per-sample bits).
 - 0xe000246000 PDS/USC blocks: 138-733 words change (rebuilt programs), not analysed here.
-## 4. Open
-TA/3D/ISP/PBE kick-command words with samples need a fulllog_gfx capture (vadump has no command); one s1/s2/s4 trio is enough.
+## 4. The commands (2026-12-24, offline: capui2 `s2_*`, `s4_*`, capempty `e_s2`, `e_s4`, `g_s4`; beside them one sample: capempty `e_64x64`, `g_780x1740`, capshare1 `t_srgb_*`)
+Nine jobs with commands, all resolved into an optimal picture of one sample, the picture with samples not kept. 2 samples: 64x64, 390x870, 780x1740 (BGRA8 sRGB, D16 cleared to 1), 396x396 (BGRA8, no depth, no draw). 4 samples: the same sizes, BGRA8, no depth.
+
+| Word | Rule | Seen |
+|---|---|---|
+| 3D +0x3c, +0x40 | log2(samples) | 0, 1, 2 [rule] |
+| TA +0x68, 3D +0x210 | the samples' places, a byte each, sample 0 lowest: y in sixteenths << 4, x in sixteenths. They are Vulkan's standard places | 00000088, 000044cc, eaa26e26 [rule: 7 places] |
+| TA +0x8c | 0, 1, 5 | [lookup]: one bit for each doubling perhaps, 8 samples not seen with a command |
+| stream, first rectangle | (1 << samples) - 1, as in 1. | 1, 3, 0xf |
+| end-of-tile program, words 0 and 1 | **the resolved picture's address, by the rule for a target in rows** (`size::usc_addr_words`) | right for 8 of 8 addresses [rule] |
+| end-of-tile program, word 3 (C), bit 1 | 1: resolve | 0 and 1; capmsaa1 has it alone (`4420`, `4422`), here `4482` against `4480` [rule for a bit] |
+| end-of-tile program, word 4 (D), bit 14 | 0: BGRA8 sRGB, 1: BGRA8, with one sample as with two | [t_srgb_* against e_64x64 with one sample; s2_* against e_s2 with two] |
+| the picture with samples | nothing of the commands or of that program names it. Only its entry in the FBC table does (section 1); D16 has one beside it, `2a000900` | 9 of 9 |
+| background | as with one sample: one packed colour for BGRA8 (`e_s2`: ff996633), two words of halves for sRGB | |
+| spill object | padded width * padded height * 8 bytes * samples (one colour behind nothing) | 0x8000, 0x10000, 0x20000, 0x400000, 0x800000, 0x1000000, 0x2000000, 0x4000000 [rule] |
+| spill picture's state, +0x10 | 0x200 or log2(samples) << 6 | 0x200, 0x240, 0x280 [rule] |
+| store program of a partial render | its descriptor's second word 00010007, 0001000d (3 * samples + 1, as section 3 has it); the program is another than with one sample and was not taken apart | |
+| free lists, data sets (130.11), kick (130.10) | no number in the calls differs with the samples | 1, 2, 4 at 780x1740 |
+
+**The resolved picture** is optimal without compression: whole tiles of 32x32 (0x4000, 0xa9000, 0x16c000, 0x55f000 bytes). 3D +0xf8, +0xfc, +0x100, +0x104, +0x10c are those of such a target with one sample: padded sides as powers of two, exact sides less one.
+**D16** (three sizes, always cleared to 1): 3D +0x34 0000ffff, +0x60 00440000, +0xb8 and +0xc0 10000000, +0xbc and +0xc4 00008000, +0xe0 as D32S8's with bit 3, +0x220 with bit 7, +0x224 and +0x228 padded width * padded height * 4 (2 samples of 2 bytes, supposed).
+
+## 5. Open
+- **A resolve into a picture in rows:** never captured. Its words should be those of a target in rows (the end-of-tile program has them already) with bit 1 of C: each part is known, the whole is a guess until one capture says so.
+- **3D +0x44 and +0x48, bit 11:** 1 with 2 samples, D16 and a draw; 0 with 4 samples without depth, with D32S8 and one sample, with sRGB and one sample. So it is D16's or that of 2 samples: a pass with 2 samples and a draw, without depth, tells.
+- D16 cleared to another value than 1, and draws that test or write it. The store program at 2 and 4 samples.

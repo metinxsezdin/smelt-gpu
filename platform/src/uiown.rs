@@ -101,7 +101,7 @@ const INPLACE: [(&str, &str, &str); 2] = [
     ("5c9fbe73", "1813f480ef874fe3eddd3a5fdc31a7e6d9e42208e7e7a4032a3c12c60e1c0144", "3006c86aed4e612e51076dc249a518f3f4d86ca9e9d31c665e6768df31e4a643"),
 ];
 
-/// The same for iOS's blur step (`blurfrag`: 13 texels at a level it states), by a switch of its own, `SMELT_UI_OWN_BLUR=1`. **No compiler made this program, and no picture has shown it yet.** It never decodes
+/// The same for iOS's blur step (`blurfrag`: 13 texels at a level it states), by a switch of its own, `SMELT_UI_OWN_BLUR=1`. **No compiler made this program.** One picture has shown it: a pass of 112x56 out of a BGRA8 of 224x112, bit for bit beside iOS's (blurpic2); other sizes and more levels not yet, so it has no way into a turn. It never decodes
 /// an XR texel, which iOS's program does by a word of each draw: [`FORMATS`] has no such format, and that is asked of every draw ([`Data::misfit`]).
 const BLUR: (&str, &str, &str) = ("66842937", "3541f89d2cfeac554530efc26bab191d2454f302e669b8837fc5eb1f4325c234", "6327bb34b7c6f7fd0aa67e2eaa2e3ee295aa8651f54ed60dae7e258e58d91b56");
 
@@ -424,7 +424,7 @@ impl Own {
                 return Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near: false, other: None, conditions: vec![], path: true });
             }
             if let Some(pixel) = two.as_ref().and_then(|t| blurfrag::select(&g, t).ok()) {
-                if !blur { return Err(smelt_shaderc::Error::Unsupported("own-blur: a program of our own that no picture has proved: SMELT_UI_OWN_BLUR=1 takes it".into())) }
+                if !blur { return Err(smelt_shaderc::Error::Unsupported("own-blur: a program of our own that one picture alone has proved: SMELT_UI_OWN_BLUR=1 takes it".into())) }
                 return Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near: false, other: None, conditions: vec![], path: true });
             }
             // It leaves roundings out too, as the live programs do.

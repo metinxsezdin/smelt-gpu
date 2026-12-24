@@ -19,7 +19,8 @@ Paths: `rt/` = metal2vulkan `crates/metal2vulkan-runtime/src/`, `reims/` = reims
 ## 0. The list: everything between us and "no pass of iOS's goes to Vulkan" (2026-12-24, main 023d652)
 **This table replaces the older ones:** section 1b's and 3's words on render passes, section 7's counts, "What is refused" in UI-PASSES-PLAN.md, and section 12 of pvr/UICAP-NOTES.md.
 
-**Numbers are passes (or calls) for each displayed frame**, home / Settings. Home is about 7.2 passes a frame (planes2: 58,026 in 8,081 frames), Settings 18 to 21. Sources: [P] our log on the phone, a class's count over the
+**Numbers are passes (or calls) for each displayed frame**, home / Settings. **Corrected after the first counts of 2026-12-24** (joint1: home, then Settings, 344,767 passes in 15,049 frames; joint2: home alone, 59,151 in 7,138): the logs before saw only what the hook offers, and it offers RGBA16F only with `SMELT_UI_HALF`.
+In all, home has about 8.3 passes a frame (7.5 offered) and joint1's mixture 22.9 (19.5 offered); Settings alone was not counted. Sources: [P] our log on the phone, a class's count over the
 frames of the run's `perf:` lines; [R] run1's UI part, 17,035 passes in 1,876 frames, all screens mixed, so neither home nor Settings; [S] supposed. A class counts passes by their FIRST reason only.
 **State:** *shown* = on the phone, equal to Vulkan's picture; *code done* = built and tested on the Mac, not run; *code open*; *capture open*; *not offered* = iDroid's hook does not hand it to us.
 Shown "in ours" = drawn beside Vulkan into our own memory. Only "in iOS's image" takes the pass away from Vulkan, and that is the larger half of the way.
@@ -31,20 +32,26 @@ Shown "in ours" = drawn beside Vulkan into our own memory. Only "in iOS's image"
 | Into a shared image: the screen's targets | 2.4 (34 %) | **shown in iOS's image**: 567 of 567 dry (step3j), 100 and 39 in Vulkan's stead (step4d, step4e) | step4e stopped at a turn that was lost; the cure is in main (e1d35fb), **code done**. Then more than 500 in a row |
 | Into a one-level BGRA8 image that is not shared | 1.2 (16 %) | shown in ours; in iOS's image **code open** | the same as the blur chain; which images these are nobody has looked up |
 | The display's own pass (RGBA8), the host's and not iOS's | 1.0 (16 %) | **shown** in the display's buffer (shadow131, 132); out of a ring of ours: **code done**, ring1 showed no frame, cure 0f56b20 | a run with the user's yes (replace mode); see "Present" below |
-| **B. Kinds of passes** (each is also one of A's) | | | |
+| **B. Kinds of passes** (each is also one of A's; RGBA16F and what is not offered are not in A's shares) | | | |
+| **Into RGBA16F (the blurs): the largest kind missing** | 0.71 [P joint2] / 3.4 [P joint1, mixed]: 9 and 15 % of all passes | **code done** (`SMELT_UI_HALF=also`); **shown by copies** (kinds1: 216 passes equal, 79 clearing, 137 loading, 32 sizes, 3 blur programs) | a run with `also`; then turns: `uishared` takes only BGRA8 as a shared target, and a turn compares 4 bytes a pixel (**code open**) |
 | Over 1,000 triangles | none seen / 0.80 [P set7] | shown in ours up to 4,000 (tria1 to tria3, 42 of 42); in iOS's image refused by our own order (`turn-triangles`) | the runs of 1,000 to 4,000 dry; a partial render has never been seen |
 | Format 542 (two planes) as a texture | 0.50 [P home1] / 0.12 [P set7] | shown in ours (planes1 to planes3, 17 of 17) | nothing but A |
 | Into a part of the target (blur in RGBA16F, 3 sizes, loads) | 0 / 0 in every log [P]; 0.18 [R: 336 passes, 753 draws] | **code done** (`SMELT_UI_PART`), by copies only | a run on the screen that has them; which one is not known, Control or Notification Center [S]. Clearing ones are not for iOS's image yet |
-| Colour 0 of format 542 | 0.09 [R: 167 passes, 1,445 draws; the 111 that clear have a depth buffer too] | **not offered**; the count is in iDroid (a line beside `perf:`), its first run is in the row | capui9 (clears) in the row; then a picture of ours in RGBA16F and its split into planes. The runtime owns the RGBA16F picture, so it needs changes there |
-| With a depth and stencil buffer (format 260) | 0.04 [P planes2] / 0.02 [P planes3]; once 0.29 (tria2) | **code done** (`SMELT_UI_DEPTH`), library 55d74208 in the row | its run; then iOS's image |
-| ASTC texture | 0.04 [P planes2] / 0.01 [P planes3] | **code done** (`SMELT_UI_ASTC`), the same library | its run; then iOS's image |
-| Lines and points | none seen / 0.02 [P planes3], once 0.07 (tria2) | **code done** (`SMELT_UI_LINES`), library 3c197172 in the row | its run; then iOS's image |
+| Colour 0 of format 542 | 0.024 [P joint2], 0.005 [P joint1]; 0.09 [R] | **not offered**; 171 and 80 a run | no code now. capui9 settled the clears; the runtime owns the RGBA16F picture it is drawn as, so it needs changes there |
+| With a depth and stencil buffer (format 260) | 0.045 [P joint2] / 0.016 [P joint1]; once 0.29 (tria2) | **code done** (`SMELT_UI_DEPTH`), changed after joint2: it asked for a cleared stencil, iOS leaves it undefined | its run; then iOS's image |
+| ASTC texture | 0.04 [P planes2] / 0.01 [P planes3] | **code done** (`SMELT_UI_ASTC`), changed after joint2: the check before the kick knew no ASTC and refused every job | its run; then iOS's image |
+| Lines and points | none seen / 0.02 [P planes3], once 0.07 (tria2) | **shown in ours** (joint1, 10 of 10; all clearing, 170 to 188 by 292) | a loading one; then iOS's image |
 | Format 554 as a texture | 1 pass in some Settings runs [P]; 0.013 [R: 24 passes, 267 draws] | **code done** (`SMELT_UI_XR`), needs one line in iDroid | a run that meets one |
-| Colour 0 of format 554 or 550 | 0.010 [R: 20 passes, 437 draws] | **not offered** | capui9; then as BGRA8 with another store. Only if the count says so |
-| The 3D wallpaper (sRGB, 2 samples) | 4 to 17 passes a start, none later as far as the logs show | **capture open** | parameter memory for 48,000 triangles, D16, culling, own vertex fetch, resolve: pvr/UICAP-NOTES.md section 18 |
+| Colour 0 of format 65 (RG16Float) | 86 a run, the same in joint1 and joint2, so at the start [S] | **not offered** | no code now |
+| Colour 0 of format 550 | 30 a run, the same in both | **not offered** | no code now; capui9 settled the clears |
+| Colour 0 of format 90 (RGB10A2) | 10 a run, the same in both | **not offered** | no code now |
+| Colour 0 of format 10 (R8) | 6 a run, the same in both | **not offered** | no code now |
+| Colour 0 of format 554 | 2 and 0 a run | **not offered** | no code now; capui9 settled the clears |
+| Into RGBA16F with RG32F and RGBA16F behind it | 20 passes in kinds1 (194x194, loading), none in the recording | **code open** | captured (capui10): 542's layout with a sixth tile word: pvr/UICAP-NOTES.md section 23 |
+| The 3D wallpaper (sRGB, 2 samples) | 4 to 17 passes a start, none later as far as the logs show | **capture open** | our kick carries 64,082 triangles of 4 words a corner (many64b); the resolve is read (pvr/MSAA-NOTES.md section 4); in order: a resolve into rows, D16 with tests and culling, 48,000 triangles of 14 words, own vertex fetch, the bound: pvr/UICAP-NOTES.md section 22 |
 | Empty pass, 4 samples, resolved | 1 or 2 passes a run | **code open** | a clear of the picture it resolves to |
 | sRGB with 4 samples or with 1 | 2 each in 3 of 12 long runs | not known what they draw | a log line that keeps every form of `ui-target-format:81`, not only the first |
-| No draw that draws | 4 passes [R]; 80 and 32 in two runs (tria1, own10) [P] | **code open** | the clear alone, as a job; a loading one needs nothing |
+| No draw that draws | 4 passes [R]; 80 and 32 in two runs (tria1, own10) [P] | **code done** (`SMELT_UI_EMPTY`, commands from capempty) for those that clear; one that loads needs nothing | its run |
 | A viewport that is not the part's | 3 passes [R] | refused | nothing urgent |
 | **C. What every pass stands on** | | | |
 | Programs: every one of iOS's programs we send is read back from Vulkan's compile | all; 845 new pipelines in all2's 240 s | kept on disk: **shown**. Our own: vertex **shown** (home1, set7: every draw), fragment 22.5 % of run1's binds **shown** (own10), 22 programs written | the other fragment programs; without them no new pipeline without Vulkan |
@@ -62,10 +69,10 @@ Shown "in ours" = drawn beside Vulkan into our own memory. Only "in iOS's image"
 | Fills, indirect, tile, mesh | none in run1 | - | nothing known |
 | Video, games, other apps with Metal | never recorded | not known | a recording |
 
-**Read from it.** (1) By kinds of passes little is left: at home about 0.1 of 7.2 a frame, in Settings about 0.05 of 19, wait for a run or for code, beside the triangles, which are shown but not in iOS's image, and what the hook does not offer (0.10 [R]).
+**Read from it.** (1) By kinds one large thing is left: RGBA16F, 9 % of home's passes and 15 % of joint1's, written and hardly shown. What else waits for a run is about 0.1 a frame; what the hook does not offer beside RGBA16F was 214 of 344,767 in joint1.
 (2) By where they land nearly everything is left: two thirds of home's passes go into images that are not shared, 34 % of all being the blur chain. That is the next large piece, and it is iDroid's side first.
 (3) No kind in B makes a frame free of Vulkan by itself: C and D stay under every one.
-**Not known, and which run would say it:** the count's numbers for what is not offered (the next run with library run-64470a6); the shares of A in Settings (a `dry` run there); Control and Notification Center, App Library, the lock screen (no run with a summary of their own).
+**Not known, and which run would say it:** the shares of A in Settings (a `dry` run there); Control and Notification Center, App Library, the lock screen (no run with a summary of their own).
 
 ## 1. What goes through Vulkan
 

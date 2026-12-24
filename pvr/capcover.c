@@ -26,6 +26,7 @@
 //              lstrip / ilstrip: a line strip of seg corners, without / with 16-bit indices; restart=1: primitive restart is on; cut=N: every Nth index is 0xffff
 //   scene      mix: the draws of mix=T2,L63,P136: triangles, S a triangle strip, line lists, points of size 1, and how many of them in each draw; every draw in a
 //              band of rows of its own, one pipeline for each kind as the runtime makes them; mdc mdw  every draw's depth comparison (7) and write (0)
+//   scene      none: the pass is begun and ended, nothing is bound and nothing drawn
 //   trans      1: the formats behind colour 0 are TRANSIENT (metal2vulkan's are not; captri's were)
 //   dir        folder with tri.vert.spv, tri.frag.spv
 // Prints DRAW lines (every state of every draw), then RESULT PASS / FAIL (each pixel against the draws done again on the CPU) or RESULT SKIP.
@@ -63,7 +64,7 @@ static int scene(void) {
       add(0.5f, MDC, MDW); M[ND - 1].kind = k; M[ND - 1].n = n; q = *e ? e + 1 : e; }
     for (uint32_t k = 0; k < ND; k++) band(&D[k], k, ND);
     return ND > 0; }
-  if (!strcmp(SCENE, "one")) { Draw *d = add(0.5f, 7, 0); d->x0 = W / 4; d->x1 = W - W / 4; d->y0 = H / 4; d->y1 = H - H / 4; }
+  if (!strcmp(SCENE, "one") || !strcmp(SCENE, "none")) { Draw *d = add(0.5f, 7, 0); d->x0 = W / 4; d->x1 = W - W / 4; d->y0 = H / 4; d->y1 = H - H / 4; }
   else if (!strcmp(SCENE, "tex") || !strcmp(SCENE, "lines") || !strcmp(SCENE, "ilines") || !strcmp(SCENE, "tris") || !strcmp(SCENE, "points") || !strcmp(SCENE, "lstrip") || !strcmp(SCENE, "ilstrip")) add(0.5f, 7, 0);
   else if (!strcmp(SCENE, "ios")) { // the nine states of iOS's recorded passes, each where it decides something
     add(0.25f, 6, 1); add(0.5f, 6, 0)->x1 = W / 2; add(0.125f, 6, 0); add(0.375f, 4, 1)->x0 = W / 3; add(0.5f, 7, 0)->y1 = H / 8;
@@ -344,7 +345,7 @@ int main(int argc, char **argv) {
   const VkRenderingAttachmentInfo rd = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = ds.v, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = DLOAD ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
     .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .clearValue.depthStencil = {DVAL, SVAL}};
   const VkRect2D whole = {{0, 0}, {W, H}}; const VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = whole, .layerCount = 1, .colorAttachmentCount = na, .pColorAttachments = ra, .pDepthAttachment = df ? &rd : 0, .pStencilAttachment = sf ? &rd : 0};
-  const VkCommandBuffer b = cb[1]; vkBeginCommandBuffer(b, &bg); vkCmdBeginRendering(b, &ri); if (!mix) vkCmdBindPipeline(b, VK_PIPELINE_BIND_POINT_GRAPHICS, pi); vkCmdBindDescriptorSets(b, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, SETS, set, 0, 0);
+  const VkCommandBuffer b = cb[1]; vkBeginCommandBuffer(b, &bg); vkCmdBeginRendering(b, &ri); if (!strcmp(SCENE, "none")) ND = 0; if (!mix && ND) vkCmdBindPipeline(b, VK_PIPELINE_BIND_POINT_GRAPHICS, pi); vkCmdBindDescriptorSets(b, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, SETS, set, 0, 0);
   const VkViewport vp = {0, 0, (float)W, (float)H, 0, 1}; const float bk[4] = {0, 0, 0, 0}; vkCmdSetViewportWithCount(b, 1, &vp); vkCmdSetScissorWithCount(b, 1, &whole); vkCmdSetCullMode(b, VK_CULL_MODE_NONE); vkCmdSetFrontFace(b, VK_FRONT_FACE_COUNTER_CLOCKWISE);
   vkCmdSetPrimitiveTopology(b, topo); vkCmdSetPrimitiveRestartEnable(b, RESTART); vkCmdSetDepthBias(b, 0, 0, 0); vkCmdSetDepthBiasEnable(b, VK_FALSE); vkCmdSetBlendConstants(b, bk); const VkDeviceSize zero = 0; vkCmdBindVertexBuffers(b, 0, 1, &vbuf, &zero);
   if (ilines || istrip) vkCmdBindIndexBuffer(b, ibuf, 0, VK_INDEX_TYPE_UINT16);

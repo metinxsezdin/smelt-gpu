@@ -3,8 +3,9 @@
 //! **This program has not come out of any compiler.** It is a captured program of our own shader (capblur4 `e_p_w_s`, whole, out of a file: [`crate::captured`]) with groups of ours in it: that
 //! shader adds `K * size`, made before the draw, to the pixel's place, and iOS's program makes `K * size + place` in one step. So the eight additions are such steps here, two moves in front bring the
 //! sizes into registers 10 and 11, which nothing else has before the texels come, and eight moves of the pixel's place read its own register and not the place it was handed on in. All of these groups
-//! are from decoded fields. By `pvr/tools/learn/symrun.py` the whole is the live program's expression, every rounding (SOLVER-NOTES, 2026-12-24). That is paper: only a picture beside iOS's own live
-//! program can show it, and until one has, it is not proven.
+//! are from decoded fields. By `pvr/tools/learn/symrun.py` the whole is the live program's expression, every rounding (SOLVER-NOTES, 2026-12-24).
+//! And by the picture (blurpic, blurpic2, 2026-12-24): one recorded pass, 112x56 out of 224x112 BGRA8, comes out bit for bit as Vulkan's recorded picture, and of noise bit for bit as iOS's own live
+//! program draws it. No picture can show whether a texel's place is made in one step or two, nor whether the level is right, for that texture had one level; other sizes and formats were not run.
 //!
 //! The texture must not be XR: iOS's program chooses by a flag of the draw whether it decodes a texel, and this one never does. The caller knows the texture; this module cannot.
 
