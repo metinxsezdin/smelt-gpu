@@ -2710,10 +2710,12 @@ pub(crate) mod tests {
         w.lock().unwrap().kicks.clear();
     }
 
-    /// What the CPU does for a pass that reads little (under 0.7 MB), on this machine: each such recorded pass 12 times, its memory given back or not.
+    /// What the CPU does for a pass that reads little (under 0.7 MB), on this machine: each such recorded pass 3 times, its memory given back or not (what is given back is used from the
+    /// second time on). With `SMELT_BENCH` set 12 times: the figures of three, of which the last alone counts, say little.
     #[test]
     fn the_making_of_small_passes() {
         let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
+        let rounds = if std::env::var_os("SMELT_BENCH").is_some() { 12 } else { 3 };
         for kept in [false, true] {
             let (k, w) = kicker(&dir, &base);
             let mut maker = maker::TestMaker::new(&base);
@@ -2723,7 +2725,7 @@ pub(crate) mod tests {
             for (_, ui) in &passes {
                 if ui.buffers.iter().map(|b| b.len()).sum::<usize>() + ui.textures.iter().map(|t| t.bytes.len()).sum::<usize>() > 700_000 { continue }
                 n += 1;
-                for i in 0..12 {
+                for i in 0..rounds {
                     begin();
                     mark();
                     let m = maker.make(&base, &k, &pipes, ui, None, &crate::uipass::Outside::default()).unwrap();

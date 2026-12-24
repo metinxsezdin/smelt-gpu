@@ -1745,8 +1745,19 @@ pub(crate) mod tests {
 
     pub(crate) struct Kept { pub(crate) pipe: Pipe, pub(crate) usc: [Vec<u32>; 2] }
 
-    /// The compiles of all grabs that have a description, in one session.
-    fn compiles(g: &[(String, Snapshot)]) -> (Pipes, Vec<Kept>) {
+    /// The compiles of all grabs that have a description, in one session. Made once for all tests: each gets a copy of its own to place more in.
+    fn compiles() -> (Pipes, &'static [Kept]) {
+        static ALL: std::sync::OnceLock<(Programs, u64, Vec<Kept>)> = std::sync::OnceLock::new();
+        let (p, triangles, kept) = ALL.get_or_init(|| for_all(|| { let (p, kept) = compile_all(grabs()); (p.programs, p.triangles, kept) }));
+        (Pipes { programs: p.clone(), own: None, vert: None, triangles: *triangles }, kept)
+    }
+
+    /// `f` on a thread of its own: what is made once for all tests has nothing of the switches ([`SPILL`], `uipool::FAST`) of the test that asks first.
+    fn for_all<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|s| s.spawn(f).join()).unwrap_or_else(|e| std::panic::resume_unwind(e))
+    }
+
+    fn compile_all(g: &[(String, Snapshot)]) -> (Pipes, Vec<Kept>) {
         let (mut pipes, mut kept) = (Pipes::default(), Vec::new());
         for (n, s) in g {
             let mut f = vcown::find_programs(s).unwrap();
@@ -2205,7 +2216,7 @@ pub(crate) mod tests {
     fn recorded_passes_become_jobs_that_read_the_same() {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         if g.is_empty() { return println!("SKIP: no recorded grabs") }
-        let (pipes, kept) = compiles(g);
+        let (pipes, kept) = compiles();
         let (mut kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
         let mut n = Compared::default();
         #[cfg(feature = "ui")]
@@ -2278,18 +2289,25 @@ pub(crate) mod tests {
 
     /// Every recorded pass that becomes a job, in the order recorded: (the grab, the pass).
     pub(crate) fn recorded() -> Option<(PathBuf, IosBase, Pipes, Vec<(String, Ui)>)> {
-        let (g, (dir, base)) = (grabs(), base()?);
-        let (pipes, kept) = compiles(g);
+        // Made once for all tests; the passes' bytes are behind `Arc`s.
+        static ALL: std::sync::OnceLock<Vec<(String, Ui)>> = std::sync::OnceLock::new();
+        let (dir, base) = base()?;
+        let v = ALL.get_or_init(|| for_all(|| recorded_passes(&base))).clone();
+        (!v.is_empty()).then(|| (dir, base, compiles().0, v))
+    }
+
+    fn recorded_passes(base: &IosBase) -> Vec<(String, Ui)> {
+        let (g, (pipes, kept)) = (grabs(), compiles());
         let (mut done, mut v) = (std::collections::HashSet::new(), Vec::new());
         for (name, s) in g {
             for (b, o) in s.bufs.iter().filter(|b| b.va >> 32 == 0xeb && b.words.len() > 0x400).flat_map(|b| (0..b.words.len()).step_by(512).map(move |o| (b, o))) {
                 let Ok(r) = multi::read(&|a, k| rd(s, a, k), b.va + 4 * o as u64) else { continue };
                 if !done.insert((name.split(' ').next_back().map(str::to_owned), b.va + 4 * o as u64, b.words[o..o + r.stream_words].to_vec())) { continue }
                 let Ok((ui, _)) = translate(&Recording { s, index: Default::default() }, &r.pass, &kept) else { continue };
-                if build(&base, &pipes, &ui, None).is_ok() { v.push((name.clone(), ui)) }
+                if build(base, &pipes, &ui, None).is_ok() { v.push((name.clone(), ui)) }
             }
         }
-        (!v.is_empty()).then_some((dir, base, pipes, v))
+        v
     }
 
     /// A small recorded pass, finished: what the check is tried on. `load`: it loads colour 0, at this tile word.
@@ -2301,7 +2319,7 @@ pub(crate) mod tests {
     fn small_as(load: Option<u32>, format: u64, size: Option<(u32, u32)>) -> Option<(IosBase, Pipes, Ui, Job, smelt_cmd::Desc, Snapshot)> {
         let (dir, base) = base()?;
         let g = grabs();
-        let (pipes, kept) = compiles(g);
+        let (pipes, kept) = compiles();
         let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19]), ((BGRA8, 2), loader(g).map_or(vec![2; 18], |l| l.0)), ((RGBA16F, 0), vec![3; 15])]));
         for (_, s) in g {
@@ -2365,7 +2383,7 @@ pub(crate) mod tests {
         let (g, Some((dir, base))) = (grabs(), base()) else { return println!("SKIP: no pm4") };
         let ran = PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/shadow1/kick/shadow110/smelt-kick/0");
         let (Ok(ran), false) = (Snapshot::load_tri(&ran), g.is_empty()) else { return println!("SKIP: no shadow110 or grabs") };
-        let (pipes, kept) = compiles(g);
+        let (pipes, kept) = compiles();
         let pipe = kept.iter().find(|k| k.pipe.colour0 == Some(0)).unwrap().pipe.clone();
         let (mut buffers, mut textures) = (BTreeMap::new(), BTreeMap::new());
         for f in &pipe.push.fields {
@@ -2498,7 +2516,7 @@ pub(crate) mod tests {
     /// The larger targets lie over nothing the compiles need: the driver's constants, whose addresses are the process's.
     #[test]
     fn the_larger_targets_are_clear_of_the_compiles() {
-        let (_, kept) = compiles(grabs());
+        let (_, kept) = compiles();
         let at = crate::iosgpu::RELOCATED_TARGET_VA;
         let pages: std::collections::BTreeSet<u64> = kept.iter().flat_map(|k| &k.pipe.needs).map(|n| n.0 >> 12 << 12).collect();
         println!("UI pages of the driver's constants: {pages:x?}");
@@ -2525,16 +2543,22 @@ pub(crate) mod tests {
     /// The most tiles, and changes of the scissor, of a pass that ran and came out equal, among the dumped jobs of all runs.
     #[test]
     fn most_tiles_drawn() {
-        let Ok(d) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
-        let Ok(runs) = std::fs::read_dir(PathBuf::from(d).join("hybrid/shadow1/out")) else { return println!("SKIP: no runs") };
+        use crate::testdumps;
+        let Some(out) = testdumps::out() else { return println!("SKIP: no runs") };
+        let (list, mut new) = (testdumps::listed("tiles", &out), Vec::new());
         let mut seen: Vec<(u64, u64, u64, usize, String)> = Vec::new();
-        for run in runs.flatten().map(|r| r.path()) {
+        for run in std::fs::read_dir(&out).unwrap().flatten().map(|r| r.path()) {
             let Ok(log) = std::fs::read(run.join("log.txt")) else { continue };
             let log = String::from_utf8_lossy(&log);
             let clean = log.contains(": EQUAL") && !log.contains(": DIFFERENT") && !log.contains("ui: STOP");
             for job in std::fs::read_dir(run.join("smelt-ui")).into_iter().flatten().flatten().map(|j| j.path()) {
                 let name = job.file_name().unwrap().to_string_lossy().into_owned();
-                if !(name.starts_with("equal") || clean && name == "last") { continue }
+                let counts = name.starts_with("equal") || clean && name == "last";
+                let id = job.strip_prefix(&out).unwrap().to_string_lossy().into_owned();
+                let is_listed = list.contains(&id);
+                assert!(counts || !is_listed, "{id}: listed, and not of a pass that ran and came out equal");
+                if !counts { continue }
+                if !is_listed { new.push(id.clone()); if !testdumps::whole() { continue } }
                 let Ok(s) = Snapshot::load_tri(&job) else { continue };
                 let Ok(r) = multi::read(&|a, k| rd(&s, a, k), STREAM) else { continue };
                 let p = r.pass;
@@ -2542,6 +2566,8 @@ pub(crate) mod tests {
                 seen.push((l.tiles, l.corners, p.draws.iter().map(|d| d.instances as u64 * per_instance(d.topology, d.count)).sum(), p.draws.len(), job.display().to_string()));
             }
         }
+        new.sort();
+        testdumps::not_listed("tiles", &new);
         seen.sort();
         for x in seen.iter().rev().take(6) { println!("LOAD {} tiles, {} bytes of corners, {} triangles, {} draws: {}", x.0, x.1, x.2, x.3, x.4) }
         let Some(most) = seen.last() else { return println!("SKIP: no dumped jobs") };
