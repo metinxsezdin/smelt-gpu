@@ -64,6 +64,7 @@ def judge(words):
         try: d=fdec.decode(g,(55,56))
         except fdec.Open as e: raise No('a group of the tail: '+str(e)[:30])
         if 'ifp' in d or d.get('floor'): raise No('a condition or floor')
+        if d.get('fwd')==(5,8): raise No('handed on without bit 18')
         n,t=d['D'] if 'D' in d else (None,None); s=I if 'fwd' in d else R
         if d['op']=='mov' and t=='f32' and d['C'][0] in 'RI' and d['C'][2]=='f32' and not d['C'][3] and not d['C'][4] and not d.get('sat'):
             q=I if d['C'][0]=='I' else R; n0=d['C'][1]                                     # an f32 move copies the bits: also two halves
@@ -165,7 +166,9 @@ def samples(words): return [g for g in groups(words) if g[0]&0x7f==0x3e]
 
 
 def base(g):
-    """the register of a sample's channel 0: bits 32, 22 and 26, each the only one that fits (162 programs of learn3 to 6, registers 0, 2, 5, 6, 7)"""
+    """the register of a sample's channel 0: bits 32, 22 and 26, each the only one that fits (162 programs of learn3 to 6, registers 0, 2, 5, 6, 7).
+    Bits 36, 49 and 58 are its 8, 16 and 32 (a83ae635496fe01cf, symrun.py): not read here, so refused"""
+    if g[1]&(1<<4|1<<17|1<<26): raise No('a sample into a register above 7')
     return (g[1]&1)|(g[0]>>22&1)<<1|(g[0]>>26&1)<<2
 
 

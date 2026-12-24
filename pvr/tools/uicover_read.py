@@ -16,7 +16,9 @@ import attach, uicap_read as u
 STREAM = 0xeb00002000
 SETS = 0xf040010000                     # descriptor sets' arrays lie from here on; below are the driver's own copies of its image views
 CELLS = {'m': 'M levels: blocks under 8 texels, sides over 512, RGBA16F', 'p': 'P second plane (set 2)', 't': 'T textures in rows: A2R10G10B10, RGBA16', 'l': 'L lines without indices', 'd': 'D depth and stencil',
-         'b': 'B 10-bit colour 0 in rows', 'f': 'F RGBA16F + RG32F + BGRA8 (five tile words)', 'a': 'A ASTC 4x4', 's': 'S several samples, resolved', 'x': 'X many triangles', 'v': 'V many corners with a varying and vertex constants, as iOS has them'}
+         'b': 'B 10-bit colour 0 in rows', 'f': 'F RGBA16F + RG32F + BGRA8 (five tile words)', 'a': 'A ASTC 4x4', 's': 'S several samples, resolved', 'x': 'X many triangles', 'v': 'V many corners with a varying and vertex constants, as iOS has them',
+         'o': 'O points', 'k': 'K line strips', 'q': 'Q lines with a varying', 'r': 'R triangles whose program writes a point size', 'j': 'J triangles, lines and points in one pass'}
+KIND = {'T': (0x00200080, 0x00fc0020, 0, 0, 1), 'S': (0x00280080, 0x00f80020, 0, 0, 1), 'L': (0x00080080, 0x01000020, 1, 1, 2), 'P': (0x00000080, 0x01000020, 4, 0, 1)}   # the draw's words; item 1 >> 28, item 21 bit 15, 0xed word 2 bits 8 and 9
 ASTC = 0x62; A2R10 = 0x0e               # texture format codes: ASTC [cap6, 2 sizes]; A2R10G10B10 as the 10-bit target's state has it [capfmt], a guess for a texture
 h = lambda w: ' '.join('%08x' % x for x in (w or []))
 
@@ -42,10 +44,15 @@ def predict(j):
     if k == 't' and j.kv['tex'] == 'a2r10': p['entry?'] = u.entry(tw, th, 0, A2R10, u.swz(2, 1, 0, 3), 0x100, tw)
     if k == 'p' and j.n('sets', 3) == 3 and j.n('read2', 1): p['plane 1 at?'] = 'set 2 + 0x20 * %d, an RG8 entry in rows, set 2 named to the shader as set 1 is' % j.n('idx', 5)
     if k == 'l': p['draw'] = [0x00080080, 0x06000000, 0x01000020]; p['count'] = 2 * j.n('seg', 38)
+    if k == 'q': p['draw'] = [0x00080080, 0x06000000, 0x01000020]; p['state'] = {1: (1 << 28, 1 << 28), 21: (1 << 15, 1 << 15)}
+    if k == 'o': p['draw?'] = [0x00000080, 0x06000000, 0x01000020]; p['state?'] = {1: (0xf << 28, 4 << 28), 17: (1 << 18, 1 << 18)}
+    if k == 'k': p['draw?'] = [0xff900080 if j.n('restart') else 0x00100080, 0x060000ff if j.n('restart') else 0x06000000]; p['state'] = {1: (1 << 28, 1 << 28), 21: (1 << 15, 1 << 15)}
+    if k == 'j': p['draws'] = ' '.join('%s: %08x %08x item 1 %x item 21 %x entry %x' % ((x[0],) + KIND[x[0]]) for x in j.kv['mix'].split(',')); p['3D +0x44 and +0x48?'] = 'open'
+    if k == 'r': p['draw'] = [0x00200080, 0x06000000, 0x00fc0020]; p['state'] = {1: (1 << 28, 0), 21: (1 << 15, 0)}
     if k in 'df':
         wp, hp = u.pow2(w), u.pow2(hh); c = lambda x: x.bit_length() - 1
         p['3D'] = {0x34: bits(j.float('dval')), 0x60: 0x460000, 0xe0: (c(wp) << 24 | c(hp) << 29) & 0xffffffff | 0x400000, 0xe4: c(hp) >> 3, 0xe8: hh - 1, 0xec: w - 1, 0x224: wp * hp * 8, 0x228: wp * hp * 8}
-    if k in 'bf' or (k in 'dl' and j.kv.get('att')): p['tile word'] = u.off_dyn(j.formats())[0]
+    if k in 'bf' or (k in 'dlqokrj' and j.kv.get('att')): p['tile word'] = u.off_dyn(j.formats())[0]
     if k == 's': s = j.n('ms', 1); p['sample mask'] = (1 << s) - 1
     if k == 'v':
         p['TA'] = {0x5c: 0x10000}; p['spill'] = 0 if j.n('trans') else 1; p['3D bits'] = [0x10000001, 0] if j.n('trans') else [0x08000001, 0x80000]
@@ -55,7 +62,8 @@ def predict(j):
 
 def text(p):
     x = lambda v: 'none' if v is None else '%08x' % v
-    return '; '.join('%s %s' % (k, ' '.join('+%#x=%08x' % i for i in v.items()) if isinstance(v, dict) else ' '.join(x(i) if k[:5] == 'entry' or k == 'draw' else hex(i) for i in v) if isinstance(v, list) else hex(v) if k in ('sample mask', 'spill') else v)
+    mask = lambda v: ' '.join('item %d: %08x of %08x' % (i, w, m) for i, (m, w) in v.items())
+    return '; '.join('%s %s' % (k, mask(v) if k[:5] == 'state' else ' '.join('+%#x=%08x' % i for i in v.items()) if isinstance(v, dict) else ' '.join(x(i) if k[:5] == 'entry' or k[:4] == 'draw' else hex(i) for i in v) if isinstance(v, list) else hex(v) if k in ('sample mask', 'spill') else v)
                      for k, v in p.items()) or 'nothing (a question)'
 
 
@@ -155,6 +163,22 @@ def score(j, p):
         w = vdm(j); at = [i for i in range(len(w)) if w[i] == p['draw'][0]]
         for i in at: say.append('draw words from %#x: %s' % (STREAM + 4 * i, h(w[max(i - 2, 0):i + 8])))
         if not any(w[i + 1] == p['draw'][1] and p['draw'][2] in w[i + 2:i + 6] for i in at): bad.append('no draw with the words of indexed lines')
+    if k == 'j':
+        w = vdm(j); at = [i for i in range(len(w) - 5) if w[i + 1] & 0xffffff00 == 0x06000000 and w[i] & 0xff == 0x80]; st = states(j); want = [KIND[x[0]] for x in j.kv['mix'].split(',')]; now = {}
+        if len(at) != len(want) or len(st) != len(want): raise u.Unread('%d draws and %d states for %d' % (len(at), len(st), len(want)))
+        for n, (i, x, y) in enumerate(zip(at, st, want)):
+            now.update({b: v[0] for b, v in x.items()}); e = j.rd(0xed00000000 + 16 * (now[8] & 0xfff), 4)
+            have = (w[i], w[i + 5], now[1] >> 28, now[21] >> 15 & 1, e[2] >> 8 & 3); say.append('draw %d %s: items %s, entry %#x %s' % (n, 'as predicted' if have == y else 'NOT', ' '.join('%d=%s' % (b, h(v)) for b, v in x.items() if b not in (10, 11)), now[8] & 0xfff, h(e)))
+            if have != y: bad.append('draw %d: %08x %08x %x %x %x, predicted %08x %08x %x %x %x' % (n, *have, *y))
+        say.append('3D +0x44 %08x, +0x48 %08x' % (d3[0x44 // 4], d3[0x48 // 4])); print('   ', j.kv['mix'][:60], 'ds' if 'ds' in j.kv else '', '->', say[-1])
+    if k in 'qokr':   # the whole draw and every state item, for the questions
+        w = vdm(j); d = p.get('draw') or p['draw?']; at = [i for i in range(len(w) - 1) if w[i + 1] & 0xffffff00 == 0x06000000 and w[i] & 0xff == 0x80]
+        for i in at: say.append('draw words from %#x: %s' % (STREAM + 4 * i, h(w[max(i - 4, 0):i + 10])))
+        if not any(w[i:i + 2] == d[:2] and (len(d) < 3 or d[2] in w[i + 2:i + 6]) for i in at): bad.append('no draw with the words %s' % h(d))
+        st = states(j)
+        for i, x in enumerate(st): say.append('state %d: %s' % (i, ' '.join('%d=%s' % (b, ','.join('%08x' % y for y in v)) for b, v in x.items())))
+        for b, (m, v) in (p.get('state') or p['state?']).items():
+            if not any(b in x and x[b][0] & m == v for x in st): bad.append('no state with item %d %08x of %08x' % (b, v, m))
     if k == 'v':
         m = re.findall(r'BR 130\.10 in=256 out=12 IN=(\w+)', open(j.p + '.log', errors='replace').read())[-1]; spill = int(struct.unpack_from('<Q', bytes.fromhex(m[:64]), 16)[0] != 0); ta = j.cmd['TA']
         bad += ['TA +%#x %08x, predicted %08x' % (o, ta[o // 4], v) for o, v in p['TA'].items() if ta[o // 4] != v]

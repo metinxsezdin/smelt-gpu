@@ -39,6 +39,10 @@ levels = ["ui"]
 half = ["ui"]
 # UI passes that sample a texture held as two planes (MTLPixelFormatRGB8_444_2P, 542). Needs the iDroid change `$PVRSP/hybrid/planes/planes-reims-vgpu.diff` above.
 planes = ["ui"]
+# UI passes with a depth and stencil buffer (`SMELT_UI_DEPTH=1`). Needs the iDroid change of `$PVRSP/hybrid/depth` in the tree above.
+depth = ["ui"]
+# UI passes that sample an ASTC texture (MTLPixelFormatASTC_4x4_LDR, 204). Needs the iDroid change of `$PVRSP/hybrid/astc` in the tree above.
+astc = ["ui"]
 
 [build-dependencies]
 # build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).

@@ -848,3 +848,97 @@ nothing else differs: a test compares group by group, and any other difference f
 in 180 of 180. The function is held to 89802d's by the mark of its operations, and the 25 places it reads are the block's, by test.
 Two fields this needed, both in the sample group: the bias's shared register (word 1, bits 10, 8, 11, 6, 12, 13: 345 captures, 18 registers), and the pair's (word 0: image 20, 11, 7, 9, sampler 19, 14, 8,
 10, and 27 with 30 for 16 of both: 404 captures, seven places).
+
+## 2026-12-24: the blur family: what each function reads, and its package (`pvr/sh/gencapblur.py`, capblur, prepared)
+From run1 (all frames), iOS's functions, and the samplers they make themselves:
+| Function | Draws | Level read | Mip filter | Source |
+|---|---|---|---|---|
+| `variable_blur_downsample` (4.19 % of the binds) | 5,708 | stated, buffer 1 byte 0, f32; the target's level less 1 in 5,708 of 5,708, read at the commit | nearest | the texture it draws into, the level drawn just before (5,366 draws) |
+| `variable_blur_clamp_downsample` | 305 | by the derivatives, bias 0; the source has one level | nearest | another texture |
+| `downsample_4`, `downsample_8` | 720, 560 | stated: 0 | none | another, one level |
+| `narrow_blur_7` to `_27` | 808 | the source has one level | none | another |
+| `variable_blur` | 435 | **computed for each pixel**, max(0, log2 ..), 5 reads | **linear** | another, 6 levels |
+
+Over 90 % of these passes read what was drawn earlier in the same command buffer. The two `variable_blur_*downsample` read zero outside the texture (clamp to zero). A buffer's contents stand in the
+recording at the commit, not at the draw: read at the draw, a third of the levels were nonsense.
+*Of these functions `variable_blur` alone asks its texture for its size and its number of levels*; the others ask nothing (their modules' calls, read 2026-12-24).
+The formulas (13, 4 and 16 texels, a rounding at every step) are in the package's shaders. It has no reader yet; pred.txt states the bar and four tests a reader must pass first.
+
+
+**capblur, read (36 shaders, 2026-12-24, predictions cd95ae17.. unchanged).** There is no reader that passed the four tests, so nothing is called good. What was read by hand:
+- *variable_blur_downsample: no style meets the bar.* iOS's live program takes the texels as f32, rounds each sum of a ring to half, and ends with h(r2 w2 + r3 w3 + h(t7 w1 + h(r0 w0))), the two outer
+  rings in one group. `vd_all_x` has the same rings, but h(r3 w3 + h(r0 w0 + r2 w2 + h(t7 w1))): on 20,000 random cases 25 % of the halves and 2.3 % of the pixels differ. Without the XR step (`vd_all`,
+  `vd_arith`) the sampler hands over halves, so the rings differ already. `vd_arith_x` has the order of `vd_all_x`; `vd_f32_x` rounds nothing before the end (23 % of the halves differ).
+  What is missing is the order of the last three steps, nothing else: a second package can ask for it.
+- *vc, d4, d8:* captured, not compared. `d4_all` = `d4_f32` and `d8_all` = `d8_f32`: without the XR step the roundings are dropped there; with it `d4_all_x` = `d4_f32_x`.
+- *Probes:* none of the 16 has the testing move or the value it hands on. Both stay refused.
+- **Bit 45 is the 32 of the result register's number**, as bit 42 is its 16 (a compare uses bit 45 for its condition). Ours: 202 groups in 15 captures, every register from 32 to 57, 168 of 184 such
+  values read later by a group that is read. It explains fdec's refusals "operation (17, 45)", "(7, 45)", "(13, 45)", "(45,)" and "(13, 17, 44, 45, 53)".
+
+## 2026-12-24: 4d2ac5 and 3f294e, which read the picture in place (capcopy, capkeep: `pvr/sh/gencapcopy.py`)
+- *What they are.* 4d2ac5 (2.68 % of the binds) copies colour 0 into colour 1: h(t h(s d)), s = 1.0859375 and t = 0.92138671875 in every recorded draw. 3f294e (1.71 %) puts colour 0 over colour 1 by
+  the coverage g of a rounded rectangle: h(t (y + (x - y) g)), y = h(s1 c1) rounded, x = s0 c0 not. Their 93 and 139 blocks are empty but for the gamma tables, which byte 153 of buffer 1 turns on: 0 in
+  all 3,948 and 2,322 draws of run1. A program made for that byte clear must have it checked for every draw.
+- *capcopy (14 shaders).* Control: the older tool's program word for word. No form is iOS's: without a table, which needs a half, the vendor leaves out the rounding of h(s d) and of y.
+- *capkeep (11 shaders), predictions 87930a16.. unchanged.* Asked for through packHalf2x16 and back (`cp_k1`, `rr_k1`) the rounding stays; through half arithmetic or the half's bits it does not.
+  `rr_k1`: coverage and all four channels are the live program's expressions, with one map of places (`pvr/tools/learn/symrun.py`). `cp_k1`: the colours are the live program's expression; its alpha goes
+  through a group no reader of ours knows.
+- *Open.* In the live 3f294e the coverage lies in a hand-over place that is written again before it is used, as far as it can be read. That it survives is an assumption.
+
+## 2026-12-24: the GPU's arithmetic, measured on a picture (matpic, path 0: 37,700 cases of the colour matrix)
+The first model was wrong in 282 of 37,700 cases; with these three it is wrong in none. They were fitted on this picture: until paths 1 and 2 are predicted with them, they are a good guess.
+1. A mask of 8 bits comes out of the *linear* filter as (t << 4 | t >> 4) / 4095: 8 bits widened to 12 by repeating the upper ones. Measured for each of the 256 values: t/255 lies outside what is allowed
+   for 107 of them. (Nearest was not measured.)
+2. A half that one operation makes is rounded to f32 first and to half then: four cases, all ties.
+3. A half made of a pair and a third is rounded once: with two roundings 119 cases are wrong. (In matrun.py: `twice` is false.)
+And the texel is used as f32, though iOS's module rounds it to half: the vendor leaves that out.
+
+## 2026-12-24: matpic2: our program of iOS's colour matrix draws the vendor's picture, on all three ways (`pvr/sh/genmatpic2.py`, d3a1d1cc..)
+- *(a)* near0, near1, near2 are references by the bar: cells of one colour, the compiled program is capmat's `all` word for word.
+- *(b)* our jobs, path 0, 1, 2: EQUAL and byte for byte the reference, 1,357,200 pixels each. With `pvr/sh/symmatrix.py` (our program, the captured form and iOS's live program are the same expressions)
+  that is iOS's arithmetic. Not shown by it: other draws in the pass, a linear filter, several levels. In shadow a limit other than 0 may count from now on, by EQUAL in iOS (the coordinator's word).
+- *The model's blind try.* lin1 and lin2: right in 37,700 of 37,700 cells each, as written down before. So the three changes hold: the linear filter's 12 bits, a half by way of f32, one rounding for a
+  pair and a third. Nearest: t / 255 (`plain`) is right in 37,699, 37,700 and 37,700 cells. **Predicted were all: missed by one cell of 113,100.**
+- *That cell*, looked at afterwards: alpha 14, and 1 / (14/255). With the correctly rounded reciprocal the result's alpha is 151.53, with the next larger f32 it is 151.41, which is what was drawn. Over
+  762 looks at cells of alpha 14 in all six pictures the larger one is never wrong. So the GPU's reciprocal is not always the correctly rounded one: known for this one number. For 251 of the 255
+  alphas the pictures bear the exact one, one step more and one step less; none but 14 contradicts the exact one.
+
+## 2026-12-24: the copy and the shape (4d2ac5, 3f294e): programs, capfull, and what counts as shown
+- *Programs.* `compiler/src/inplacefrag.rs`: 25 and 142 words from named fields, word for word capkeep's `cp_k1` and `rr_k1`; `lower::lower_when` gives the functions with their conditions (byte 153 of
+  buffer 1: bit 0; bits 0 and 1).
+- *The shape* is the live program's expression, coverage and four channels, with 29 places held against what lies there (`pvr/sh/symshape.py`). The reservation above is gone: a value handed on *without
+  bit 18* (operation bits 5 and 8 alone) goes to another place than the next calculation's, an operand of texture and memory groups. Five captures of ours show it, each in the
+  next group (capfac2 `i_rgb1c_0921`; capfac3 `k_ditherc`, `k_rgb1c`, `n_ditherc`, `n_rgb1c`): the bias is moved, and what is read is the clamped coordinate. So the coverage is not written over. The comparison's test: 1,515 programs with one bit changed, 374 no program any more, 1,140 told apart, one the same (the absolute value of a ratio that is
+  never negative).
+  (First written here as eight. In capcopy `cp_arith_g`, caphome2 `m2v_h_pblit` undecoded groups lie in between, and they show nothing. In caphome1 `m2v_h_luma` a *product* goes there and the next group
+  reads X0, the place of a testing move's value: perhaps the same place [open]. symrun and matrun let nothing older be read from X behind such a write.)
+- *The copy*: its two products are the live program's; not shown by a reader: the guard against infinities in the live program (whole numbers; it cannot act on a BGRA8 colour with factors near 1), and
+  how alpha is made.
+- *capfull (5 shaders, f34e4b8f.. unchanged): NOT GOOD, by its bar.* Written whole, with the gamma tables behind their flags, both functions still lose the one rounding (h(s d) of the copy, y of the
+  shape) on the way without the tables: the vendor rounds where the table is read and nowhere else. The rest is the live program's. So a reference of iOS's function cannot be drawn from our GLSL without
+  asking for that rounding. Better: iOS's own live programs in our own pass, as aac35f24977905329 proposes.
+- *What counts.* (1) iOS does not keep colour 1 after the pass (store action DontCare; a846dece5ad5ac379), so a copy that nothing reads later in the pass has no right picture: 804 of run1's 1,273 passes
+  with either. They count neither for nor against. 4d2ac5's 2.68 % stay out of the proven number until passes with the shape behind the copy have shown it. (2) Such a copy must still do no harm: EQUAL
+  of colour 0 says that much. (3) The shape never scales alpha, so the copy's alpha is shown to 8 bits only.
+
+## 2026-12-24: iOS's variable_blur_downsample (8b2161) read whole; texel groups and the choice by a draw's flag
+- *What the live program computes* for a texture that is not XR (4 channels alike up to the order of a sum): 13 texels, taken as f32; N the inner four, M the middle, B the four corners, D the outer four,
+  the sum of each four rounded to half after every step; C = h(M w0 + h(N w1)); out = h(D w3 + B w2 + C). iOS's module rounds after every step at the end too; the vendor has made one step of the last two
+  sums and dropped the rounding of three products. Within 0.000977 of the module's formula in 200 random cases. Reader: `pvr/tools/learn/symrun.py`, `pvr/sh/gencapblur2.py`.
+- *The choice* (three words, low bits 0 to 3 and 7 of the first clear): result = the draw's flag ? the decoded texel, handed on in I0 or I1 (bit 89) : the raw texel in a register. The module has 13 x 4
+  such choices, the program 52 such groups, and each has one decoded value ready and one raw one in a register, channel for channel. Raw register, 1 to 32: bits 42, 61, 57, 74, 69, 22, each the only bit
+  that fits all 52. Result: bits 19, 41, 53, 59, 70, 46 [reading: of all choices of six bits the only one with which no value is lost or written over unread]; bits 4, 9 and 43 together: handed on.
+  The flag stands in one of two places (bits 29, 39): not decoded, symrun is told its value.
+- *Texel groups* (low byte 3e; of two words, and of four with the last two `0d8c0100 8004003c`). First result register, 1 to 32: bits 32, 22, 26 (judge.py's), 36, 49, 58 [the 52 choices find every channel there]. First of the coordinate's two registers:
+  bits 34, 16, 18, 33, 48, 61 [with them every register that was written for a coordinate is read, in the live program; `vd_all`, `vd_arith` fit]. Bit 35: the texel comes in halves, two a register: 838 of
+  841 texels of ours; the other three move a pair whole. Not decoded: the coordinate's perspective, texture, sampler, level and waits stay in the other bits, which symrun hands out and does not judge.
+- *capblur's forms failed for the last steps alone*; without the XR choice the sampler hands over halves, which the live program does not have.
+
+## 2026-12-24: capblur2 read, and why our roundings were lost
+- *capblur2 (25 shaders, fac2a58f.. unchanged): control word for word, NO FORM GOOD.* The frozen reader read 9 of the 24 forms, all another expression; not read: the twelve `_x`, and `v`, `p`, `a`
+  with end 2. A second reader, written after the captures were seen (the flag as a compare with 0), reads 18 of 24: all another expression as well; the 6 left (`v`, `p`, `a` with end 2) have a product
+  of pairs that is not read. Nearest: `b_k_1`: every ring and C are the live program's, but D w3 + (B w2 + C) is made with a rounding to f32 in between, where the live program has one group.
+- **What keeps a rounding is the mark NoContraction on the conversion itself.** iOS's module (variable_blur_downsample) marks 58 of its 58 OpFConvert, and of its sums only those of the XR decoding (13 of
+  25), none of the rings'. Our `precise` marks the sums and products and none of the 32 OpFConvert (`b_p_3`, the same operations otherwise), and the vendor drops most of its roundings. GLSL cannot mark a
+  conversion; the SPIR-V can be marked after glslc. [reading of two modules; a package must show it]. It would explain capcopy, capfull and the roundings that only packHalf2x16 kept.
+

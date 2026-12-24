@@ -24,7 +24,8 @@ int ioctl(int fd, int req, ...) {
 void pvr_dump(void) {
   char p[600]; snprintf(p, sizeof p, "%s.ta3d", getenv("VADUMP") ? getenv("VADUMP") : "o/none"); static uint32_t pg[1024];
   int o = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (o < 0) return;
-  for (int i = 0; i < n; i++) { if (!(M[i].fl & 0x10)) continue;
+  const char *most = getenv("VASTOP_MOST");           // larger buffers are left out
+  for (int i = 0; i < n; i++) { if (!(M[i].fl & 0x10) || (most && M[i].len > strtoull(most, 0, 0))) continue;
     volatile uint32_t *q = mmap(0, M[i].len, PROT_READ, MAP_SHARED, dfd, (off_t)(M[i].pmr << 12)); if (q == MAP_FAILED) continue;
     uint64_t np = M[i].len / 4096, k = 0;
     while (k < np) { // [k, e): a piece without 4 zero pages in a row

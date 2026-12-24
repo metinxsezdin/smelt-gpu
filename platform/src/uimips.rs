@@ -110,6 +110,16 @@ fn placed<const N: usize>(rows: &[u8], w: u32, h: u32, levels: u32) -> Vec<u8> {
     out
 }
 
+/// The blocks of an ASTC 4x4 texture of `w` by `h` texels, a row of blocks behind the other, placed: 16 bytes each, in the order of the texels of an image of one
+/// level with as many texels as it has blocks (capui2 `a_*`: 780x1740, 162x162, 342x162, every block).
+pub fn place_blocks(rows: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
+    if rows.len() as u64 != 16 * bw as u64 * bh as u64 {
+        return Err(format!("refused: ui-texture: {} bytes of a {w}x{h} ASTC texture", rows.len()));
+    }
+    Ok(placed::<16>(rows, bw, bh, 1))
+}
+
 /// The image entry of a placed image at `va`, for a view of `count` of its levels from `first` on. Width and height are the image's in every case.
 pub fn entry(format: u32, va: u64, w: u32, h: u32, swizzle: &str, levels: u32, first: u32, count: u32) -> Result<[u32; 8], String> {
     if va & 0xfff != 0 || va >> 40 != 0 || count == 0 || first + count > levels {
@@ -130,6 +140,22 @@ mod tests {
     use super::*;
     use smelt_cmd::snap::Snapshot;
     use std::path::PathBuf;
+
+    /// A block lies where a texel of its place would, four times as far.
+    #[test]
+    fn blocks_are_placed_like_texels() {
+        for (w, h) in [(162u32, 162u32), (342, 162), (780, 1740), (13, 5), (4, 4)] {
+            let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
+            let texels: Vec<u8> = (0..bw * bh).flat_map(|i| (i + 1).to_le_bytes()).collect();
+            let blocks: Vec<u8> = (0..bw * bh).flat_map(|i| [i + 1, 7, 7, i + 1]).flat_map(u32::to_le_bytes).collect();
+            let (t, b) = (place(&texels, bw, bh, 1, 4).unwrap(), place_blocks(&blocks, w, h).unwrap());
+            assert_eq!((b.len(), b.len()), (4 * t.len(), 16 * (bw.next_power_of_two() * bh.next_power_of_two()) as usize));
+            for (t, b) in t.chunks_exact(4).zip(b.chunks_exact(16)) {
+                assert!(b[..4] == *t && b[12..] == *t, "{w}x{h}");
+            }
+            assert!(place_blocks(&blocks[16..], w, h).is_err());
+        }
+    }
 
     /// captri20's pattern `lvl` as BGRA8 bytes: every texel names its place and its level.
     fn texel(x: u32, y: u32, l: u32) -> [u8; 4] {

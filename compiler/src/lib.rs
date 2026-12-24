@@ -5,6 +5,7 @@ pub mod backend;
 pub mod fixedfrag;
 pub mod interp;
 pub mod ir;
+pub mod inplacefrag;
 pub mod isel;
 pub mod lower;
 pub mod matrixfrag;

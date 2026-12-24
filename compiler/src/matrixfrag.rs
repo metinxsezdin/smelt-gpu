@@ -18,25 +18,26 @@ fn no(s: impl Into<String>) -> Error {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bank { R, S, I, K, None }
+pub(crate) enum Bank { R, S, I, K, None }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part { Whole, Low, High, Both }
+pub(crate) enum Part { Whole, Low, High, Both }
 
 /// A register, or what is in half of it; a shared register; a value handed on; an entry of the constant table (0: 0.0, 1: 1.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Arg { bank: Bank, n: u8, part: Part, neg: bool }
-const NONE: Arg = Arg { bank: Bank::None, n: 0, part: Part::Whole, neg: false };
+pub(crate) struct Arg { bank: Bank, n: u8, part: Part, neg: bool, abs: bool }
+pub(crate) const NONE: Arg = Arg { bank: Bank::None, n: 0, part: Part::Whole, neg: false, abs: false };
 #[allow(non_snake_case)]
-const fn R(n: u8) -> Arg { Arg { bank: Bank::R, n, ..NONE } }
+pub(crate) const fn R(n: u8) -> Arg { Arg { bank: Bank::R, n, ..NONE } }
 #[allow(non_snake_case)]
-const fn S(n: u8) -> Arg { Arg { bank: Bank::S, n, ..NONE } }
+pub(crate) const fn S(n: u8) -> Arg { Arg { bank: Bank::S, n, ..NONE } }
 #[allow(non_snake_case)]
-const fn I(n: u8) -> Arg { Arg { bank: Bank::I, n, ..NONE } }
+pub(crate) const fn I(n: u8) -> Arg { Arg { bank: Bank::I, n, ..NONE } }
 #[allow(non_snake_case)]
-const fn K(n: u8) -> Arg { Arg { bank: Bank::K, n, ..NONE } }
+pub(crate) const fn K(n: u8) -> Arg { Arg { bank: Bank::K, n, ..NONE } }
 impl Arg {
-    const fn lo(self) -> Arg { Arg { part: Part::Low, ..self } }
-    const fn hi(self) -> Arg { Arg { part: Part::High, ..self } }
+    pub(crate) const fn lo(self) -> Arg { Arg { part: Part::Low, ..self } }
+    pub(crate) const fn hi(self) -> Arg { Arg { part: Part::High, ..self } }
+    pub(crate) const fn abs(self) -> Arg { Arg { abs: true, ..self } }
     /// Both halves of the register: an addition adds them and C.
     const fn both(self) -> Arg { Arg { part: Part::Both, ..self } }
 }
@@ -46,25 +47,40 @@ impl std::ops::Neg for Arg {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind { Fma, Mul, Add, Min, Max, Greater }
+pub(crate) enum Kind {
+    Fma,
+    Mul,
+    Add,
+    Min,
+    Max,
+    /// C as it is.
+    Move,
+    /// C if the last compare held, else A.
+    Select,
+    /// The difference to the neighbouring pixel, along x and along y.
+    Dx,
+    Dy,
+    Greater,
+    Equal,
+}
 use Kind::*;
 
 /// Which of a group's values goes on to the next one besides its result: an operand, or the result itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum From { A, B, C, D }
+pub(crate) enum From { A, B, C, D }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Group { kind: Kind, a: Arg, b: Arg, c: Arg, d: Arg, sat: bool, held: bool, hand: Option<(From, u8)>, waits: &'static [u32] }
-const fn g(kind: Kind, a: Arg, b: Arg, c: Arg, d: Arg) -> Group { Group { kind, a, b, c, d, sat: false, held: false, hand: None, waits: &[] } }
+pub(crate) struct Group { kind: Kind, a: Arg, b: Arg, c: Arg, d: Arg, sat: bool, held: bool, hand: Option<(From, u8)>, waits: &'static [u32] }
+pub(crate) const fn g(kind: Kind, a: Arg, b: Arg, c: Arg, d: Arg) -> Group { Group { kind, a, b, c, d, sat: false, held: false, hand: None, waits: &[] } }
 impl Group {
-    const fn sat(self) -> Group { Group { sat: true, ..self } }
+    pub(crate) const fn sat(self) -> Group { Group { sat: true, ..self } }
     /// Only if the last compare held.
-    const fn if_held(self) -> Group { Group { held: true, ..self } }
-    const fn hand(self, from: From, place: u8) -> Group { Group { hand: Some((from, place)), ..self } }
+    pub(crate) const fn if_held(self) -> Group { Group { held: true, ..self } }
+    pub(crate) const fn hand(self, from: From, place: u8) -> Group { Group { hand: Some((from, place)), ..self } }
     /// Scheduling bits (23, 41, 55, 56, 64 to 69) as the captured program has them: not explained outside the path shapes, so neither moved nor added.
-    const fn bits(self, waits: &'static [u32]) -> Group { Group { waits, ..self } }
+    pub(crate) const fn bits(self, waits: &'static [u32]) -> Group { Group { waits, ..self } }
 
-    fn words(&self) -> Result<Vec<u32>, Error> {
+    pub(crate) fn words(&self) -> Result<Vec<u32>, Error> {
         let bad = |what: &str| Err(Error::Encode(format!("{what} of {self:?}")));
         let bits = |l: &[u32]| l.iter().fold(0u128, |a, b| a | 1 << b);
         let on = |x: bool, b: u32| (x as u128) << b;
@@ -74,7 +90,12 @@ impl Group {
             Add => (bits(&[13]), [true, false, true]),
             Min => (bits(&[13, 17, 44, 53]), [true, false, true]),
             Max => (bits(&[13, 17, 44, 48, 53]), [true, false, true]),
+            Move => (bits(&[17]), [false, false, true]),
+            Select => (bits(&[7, 13, 62]), [true, false, true]),
+            Dx => (bits(&[62]), [true, false, false]),
+            Dy => (bits(&[7, 13]), [true, false, false]),
             Greater => (bits(&[3, 5, 7, 8, 17, 45, 49]), [true, false, true]),
+            Equal => (bits(&[3, 5, 7, 8, 17, 45, 48]), [true, false, true]),
         };
         if [self.a, self.b, self.c].map(|x| x.bank != Bank::None) != reads { return bad("operands") }
         let mut w = bits(&[0, 74]) | op | on(self.sat, 75) | on(self.held, 59) | self.waits.iter().fold(0, |a, b| a | 1 << b);
@@ -84,19 +105,21 @@ impl Group {
                 Bank::R if x.n < 32 => bits(&[two]),
                 Bank::S if x.n < 64 => 0,
                 Bank::I if x.n < 2 => bits(&[two, handed]),
-                Bank::K if x.n < 2 => bits(&[one, two]),
+                // 0: 0.0, 1: 1.0, 38: 0.0001, 42: 0.5, 58: -1.0
+                Bank::K if matches!(x.n, 0 | 1 | 38 | 42 | 58) => bits(&[one, two]),
                 _ => return bad("an operand"),
             };
             w |= idx.iter().enumerate().fold(0, |a, (i, b)| a | on(x.n >> i & 1 == 1, *b));
             w |= on(matches!(x.part, Part::Whole | Part::Both), f32) | on(matches!(x.part, Part::High | Part::Both), high);
         }
-        // A pair only where three halves are added; a sign only in an addition's C.
+        // A pair only where three halves are added; a sign only in a sum's A or an addition's C; an absolute value only where captures have it.
         if self.a.part == Part::Both && self.kind != Add || self.b.part == Part::Both || self.c.part == Part::Both { return bad("a pair") }
-        if self.a.neg || self.b.neg || self.c.neg && self.kind != Add { return bad("a sign") }
-        w |= on(self.c.neg, 52);
+        if self.a.neg && !matches!(self.kind, Add | Fma) || self.b.neg || self.c.neg && self.kind != Add { return bad("a sign") }
+        if self.a.abs && !matches!(self.kind, Mul | Fma | Add | Min | Max | Greater) || self.b.abs && !matches!(self.kind, Mul | Fma) || self.c.abs && !matches!(self.kind, Add | Min | Max | Greater) { return bad("an absolute value") }
+        w |= on(self.a.neg, 47) | on(self.c.neg, 52) | on(self.a.abs, 60) | on(self.b.abs, 77) | on(self.c.abs, 70);
         match (self.kind, self.d.bank) {
-            (Greater, Bank::None) => {}
-            (Greater, _) => return bad("the result"),
+            (Greater | Equal, Bank::None) => {}
+            (Greater | Equal, _) => return bad("the result"),
             (_, bank @ (Bank::R | Bank::I)) if self.d.n < if bank == Bank::R { 16 } else { 2 } && self.d.part != Part::Both => {
                 w |= D.iter().enumerate().fold(0, |a, (i, b)| a | on(self.d.n >> i & 1 == 1, *b));
                 w |= on(self.d.part == Part::Whole, 3) | on(self.d.part == Part::High, 72) | if bank == Bank::I { bits(&[5, 8, 18]) } else { 0 };

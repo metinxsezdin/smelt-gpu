@@ -27,12 +27,13 @@
 //!
 //! The matrix and the coordinates' factors lie near the end of the draw's push block ([`LAST`]), behind the described bytes and behind what `uiown` puts there.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use reims_vgpu_vulkan::offload::RecPipeline;
 use smelt_cmd::draws::vertex_header;
 use smelt_cmd::multi::{self, Dma, Src};
+use smelt_cmd::pds::{Dst, Op as Pds};
 use smelt_shaderc::ir::{Input, Op, Output};
 use smelt_shaderc::isel::BlockWord;
 use smelt_shaderc::vertex::{self, AttrFetch};
@@ -59,16 +60,33 @@ const BLOCK: u32 = 0x0402_7e00;
 /// State item 17: outputs in the top byte, bit 16 always, bit 18 a point size (pvr/VERTEX-NOTES 7.3; captures with and without).
 const OUTPUTS: u32 = 1 << 16;
 const POINT_SIZE: u32 = 1 << 18;
-/// Vertex PDS code of two fetches, the second one step per instance, and the start (learn9 `v9_in_c_*`, `v9_in_n`): the data are the two strides, {address, size}, control, {address,
-/// size}, control, start.
-const TWO_FETCHES: [u32; 4] = [0x0040_0195, 0x0050_8318, 0xfc00_a04a, 0];
-/// Two fetches of a buffer each, both by vertices (cap4 `v12_bind2`, cap5 `o14_v4b2`, `o15_v4b2dir`, `o16_v3b2`); the data are those of [`TWO_FETCHES`].
-const VERTEX_FETCHES: [u32; 4] = [0x0040_0195, 0x0050_0318, 0xfc00_a04a, 0];
+/// A fetch of the vertex PDS code: its stride, its {address, size} and its control lie in the data at word `stride` and at pairs `base` and `control`; a step per vertex or, `inst`, per instance.
+fn fetch(stride: u8, base: u8, ctrl: u8, inst: bool) -> u32 {
+    Pds::Fetch { stride_word: stride, base, ctrl, inst }.encode()
+}
+/// The end of a vertex PDS code: the start of the program, whose address lies at pair `at` and its control at `word`.
+fn starts(at: u8, word: u8) -> u32 {
+    Pds::Dout { dst: Dst::U, src0: at, word, end: true, cc: true }.encode()
+}
+/// Two fetches and the start, the second one step per instance or per vertex (learn9 `v9_in_c_*`, `v9_in_n`; cap4 `v12_bind2`, cap5 `o14_v4b2`, `o15_v4b2dir`, `o16_v3b2`): the data are the two
+/// strides, {address, size}, control, {address, size}, control, start.
+fn two_fetches(inst: bool) -> Vec<u32> {
+    vec![fetch(4, 3, 5, false), fetch(5, 6, 8, inst), starts(9, 20), 0]
+}
 /// One fetch by vertices (every capture with one buffer and one attribute).
-const ONE_FETCH: [u32; 4] = [0x0040_0195, 0xfc00_2832, 0, 0];
-/// The same with three: the second by instances, then the instance number divided by a data word, and two fetches of the record it gives (capvin `ft_2` to `ft_16`, `pc_two_*`: 40-byte records,
-/// ten words).
-const STEPPED_FETCHES: [u32; 8] = [0x0040_0195, 0x0050_8318, 0xc160_8042, 0xd3b0_8242, 0xc061_0042, 0x0131_051c, 0x0131_069e, 0xfc01_007a];
+fn one_fetch() -> Vec<u32> {
+    vec![fetch(4, 3, 5, false), starts(6, 5), 0, 0]
+}
+/// The instance number divided by a data word, three instructions [capvin `ft_2` to `ft_16`: seen in this form alone], and the two fetches of the record that gives.
+const DIVIDED: [u32; 3] = [0xc160_8042, 0xd3b0_8242, 0xc061_0042];
+const OF_RECORD: [u32; 2] = [0x0131_051c, 0x0131_069e];
+/// As [`two_fetches`] with a third: the second by instances, then the divided number, and two fetches of the record it gives (capvin, `pc_two_*`: 40-byte records, ten words).
+fn stepped_fetches() -> Vec<u32> {
+    let mut v = two_fetches(true)[..2].to_vec();
+    v.extend(DIVIDED.into_iter().chain(OF_RECORD));
+    v.push(starts(15, 32));
+    v
+}
 /// Bytes of an instance's parameters.
 const PARAM_STRIDE: u32 = 8;
 /// Vertices a page of masks has.
@@ -104,6 +122,22 @@ pub struct Placed {
     pub code: Option<(u64, Vec<u32>)>,
     /// Where the vendor's blocks are: nothing of the pipeline's vertex side may name them.
     pub vendors: Vec<u64>,
+    /// The vendor's vertex side as it was, for passes with a draw that ours does not fit ([`settle`]).
+    theirs: Theirs,
+}
+
+/// What of a compiled pipeline is its vertex program's: the block that names it, its data and fetch, the outputs, and the shared program with its loads and all literal blocks as those number them.
+/// The programs stay where they were placed.
+#[derive(Clone, Debug, PartialEq)]
+struct Theirs {
+    vertex: [u32; 4],
+    vertex_data: Vec<u32>,
+    fetch: smelt_cmd::vfetch::Layout,
+    outputs: u32,
+    shared: [u32; 2],
+    dmas: Vec<Dma>,
+    usc: Option<[u32; 2]>,
+    lits: Vec<Vec<u32>>,
 }
 
 impl Placed {
@@ -149,9 +183,9 @@ impl Fetch {
         match self {
             Fetch::Vendors(_) => None,
             Fetch::Instances(i) => i.own(hi),
-            Fetch::Table { record, .. } if record.is_empty() => Some(OwnFetch { code: ONE_FETCH.to_vec(), length: 0x1000_0000, data: vec![MASK_STRIDE, 0, 0, 0, 0, 0, 1 << 31 | 4, 7, 0, hi] }),
+            Fetch::Table { record, .. } if record.is_empty() => Some(OwnFetch { code: one_fetch(), length: 0x1000_0000, data: vec![MASK_STRIDE, 0, 0, 0, 0, 0, 1 << 31 | 4, 7, 0, hi] }),
             Fetch::Table { record, .. } => Instances { slot: 0, stride: 4 * record.len() as u32, offset: 0, words: record.len() as u32, stepped: false }.own(hi),
-            Fetch::Vertices([a, b]) => Some(OwnFetch { code: VERTEX_FETCHES.to_vec(), length: 0x1000_0000, data: vec![a.stride, b.stride, 0, 0, 0, 0, a.words, 7, 0, 0, 0, 0, 1 << 31 | a.words << 13 | b.words, 0xd, 0, hi] }),
+            Fetch::Vertices([a, b]) => Some(OwnFetch { code: two_fetches(false), length: 0x1000_0000, data: vec![a.stride, b.stride, 0, 0, 0, 0, a.words, 7, 0, 0, 0, 0, 1 << 31 | a.words << 13 | b.words, 0xd, 0, hi] }),
         }
     }
 
@@ -239,7 +273,7 @@ impl Instances {
 
     /// The vertex PDS code, and the top byte of the block's word that names it: 1 up to 5 words, 2 from 6 to 8, in every capture.
     fn code(&self) -> (Vec<u32>, u32) {
-        if self.stepped { (STEPPED_FETCHES.to_vec(), 0x2000_0000) } else { (TWO_FETCHES.to_vec(), 0x1000_0000) }
+        if self.stepped { (stepped_fetches(), 0x2000_0000) } else { (two_fetches(true), 0x1000_0000) }
     }
 
     fn own(&self, hi: u32) -> Option<OwnFetch> {
@@ -294,7 +328,7 @@ pub fn page(ui: &Ui) -> Result<Option<Page>, String> {
         bytes = masks();
         bytes.extend((0..parameters(ui)).flat_map(passes::path_params).flat_map(f32::to_le_bytes));
     }
-    let mut tables = std::collections::BTreeMap::new();
+    let mut tables = BTreeMap::new();
     let mut at = Vec::with_capacity(ui.draws.len());
     for (k, d) in ui.draws.iter().enumerate() {
         let Some(Fetch::Table { table, record }) = ui.pipes[d.pipe].vert.as_ref().map(|v| &v.fetch) else { at.push((0, MASK_BYTES)); continue };
@@ -648,7 +682,8 @@ fn put(programs: &mut Programs, made: &mut Pipe, found: &[Candidate], most: u32)
         Ok((programs.place(usc, c.words.clone())?, programs.place(code, ONE_DMA.to_vec())?, own.as_ref().map(|o| programs.place(theirs, o.code.clone())).transpose()?))
     };
     let (program, shared, fetch_code) = all().inspect_err(|_| *programs = saved)?;
-    let o = Placed { program: (program, c.words.clone()), shared: (shared, ONE_DMA.to_vec()), hi, header, outputs: c.outputs << 24 | OUTPUTS, fetch: c.fetch.clone(), registers: c.registers, data,
+    let theirs = Theirs { vertex: v, vertex_data: pl.vertex_data.clone(), fetch: pl.fetch.clone(), outputs: pl.state.outputs, shared: pl.shared, dmas: pl.shared_dma.clone(), usc: pl.shared_usc, lits: pl.lits.clone() };
+    let o = Placed { theirs, program: (program, c.words.clone()), shared: (shared, ONE_DMA.to_vec()), hi, header, outputs: c.outputs << 24 | OUTPUTS, fetch: c.fetch.clone(), registers: c.registers, data,
         code: fetch_code.map(|a| (a, own.as_ref().unwrap().code.clone())), vendors };
     let pl = &mut made.compiled.pipeline;
     if let (Some(f), Some(a)) = (own, fetch_code) {
@@ -672,6 +707,46 @@ fn put(programs: &mut Programs, made: &mut Pipe, found: &[Candidate], most: u32)
     Ok((o, c.live.clone()))
 }
 
+/// Why draw `d` is not for our program `o`: a number out of its range, a buffer it does not have, more instances or vertices than its page. The same questions [`page`], [`buffers`] and [`fill`]
+/// ask, before the pass is built. A draw whose indices lie past their buffer fits nobody: it is refused as before.
+fn misfit(p: &Pipe, o: &Placed, d: &Draw, ui: &Ui) -> Option<String> {
+    let last = crate::uipass::last_vertex(d, &ui.buffers).ok()?;
+    let all = || -> Result<(), String> {
+        o.data.words(d, ui)?;
+        if let Fetch::Table { record, .. } = &o.fetch { records(record, d, ui)?; }
+        // Addresses do not matter here.
+        buffers(p, d, ui, &vec![0; ui.buffers.len()], Some((0, (0, 0))), last).map(|_| ())
+    };
+    all().err()
+}
+
+/// In a pass with a draw our vertex program does not fit, its pipeline has the vendor's back, for all of the pass: else the whole pass were refused. Which pipelines, and why: what the picture
+/// says of them it does not say of our programs. For passes by copies alone; in a turn such a pass stays refused. After `uiown::settle`, whose literal blocks stay as they are.
+pub fn settle(ui: &mut Ui) -> Vec<(usize, String)> {
+    let mut back: BTreeMap<usize, String> = BTreeMap::new();
+    for d in &ui.draws {
+        let p = &ui.pipes[d.pipe];
+        let Some(o) = &p.vert else { continue };
+        if back.contains_key(&d.pipe) { continue }
+        if let Some(why) = misfit(p, o, d, ui) { back.insert(d.pipe, why); }
+    }
+    for &k in back.keys() {
+        let p = &mut ui.pipes[k];
+        let Some(o) = p.vert.take() else { continue };
+        let (t, pl) = (&o.theirs, &mut p.compiled.pipeline);
+        (pl.vertex, pl.vertex_data, pl.fetch, pl.state.outputs) = (t.vertex, t.vertex_data.clone(), t.fetch.clone(), t.outputs);
+        (pl.shared, pl.shared_dma, pl.shared_usc) = (t.shared, t.dmas.clone(), t.usc);
+        // Its literal blocks went with it; they come behind those that are there.
+        let mut at: BTreeMap<usize, usize> = BTreeMap::new();
+        for d in &mut pl.shared_dma {
+            if let Src::Lit(i) = &mut d.src {
+                *i = *at.entry(*i).or_insert_with(|| { pl.lits.push(t.lits[*i].clone()); pl.lits.len() - 1 });
+            }
+        }
+    }
+    back.into_iter().collect()
+}
+
 /// The vertex block's size word: the registers in twos, and the PDS data with the 4 words the hardware puts before them, in fours; the captures leave one more word, zero, for the start's control.
 fn size(registers: u32, words: usize) -> u32 {
     registers.div_ceil(2) << 22 | ((words as u32 + 4 + 1).div_ceil(4)) << 1
@@ -686,7 +761,10 @@ pub fn from(p: &Pipe) -> usize {
 pub fn fill(p: &Pipe, d: &Draw, ui: &Ui, push: &mut [u32]) -> Result<(), String> {
     let Some(o) = &p.vert else { return Ok(()) };
     // Our programs write no point size, the vendor's do. Another topology must be thought of here before it draws.
-    match d.topology { multi::Topology::Triangles | multi::Topology::Strip | multi::Topology::Lines => {} }
+    match d.topology {
+        multi::Topology::Triangles | multi::Topology::Strip | multi::Topology::Lines => {}
+        multi::Topology::Points => return Err("refused: ui-points: the vertex program is ours, and says no size".into()),
+    }
     if push.len() != WORDS || 4 * o.data.at() < p.push.len as usize || push[o.data.at()..].iter().any(|&x| x != 0) {
         return Err("refused: vert-room: the push block is not free there".into());
     }
@@ -890,6 +968,20 @@ pub(crate) mod tests {
     /// The pass with the vendor's vertex programs and with ours, both as jobs.
     struct Two { p: Pass, theirs: Snapshot, ours: Snapshot, job: crate::uipass::Job, pipes: Pipes, vendors: Ui, ui: Ui, desc: smelt_cmd::Desc }
 
+    /// `f`'s result, or what it panicked with, without the panic's message. This thread alone is silent: a hook belongs to the whole process, and other tests fail beside this one.
+    fn quietly<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> std::thread::Result<T> {
+        thread_local! { static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) } }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let old = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |i| if !QUIET.with(|q| q.get()) { old(i) }));
+        });
+        QUIET.with(|q| q.set(true));
+        let r = std::panic::catch_unwind(f);
+        QUIET.with(|q| q.set(false));
+        r
+    }
+
     fn two(name: &str, own: Option<&str>, level: &str) -> Option<Two> {
         let (p, v) = (dumped(name)?, vert(level)?);
         let order: Vec<usize> = (0..p.recs.len()).collect();
@@ -902,10 +994,7 @@ pub(crate) mod tests {
         };
         let own = |()| own.and_then(library);
         // Some dumps are of jobs with our fragment programs in them, or too large for the test's way to make the pass again: no vendor's side then.
-        let quiet = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
-        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let (vp, vendors) = again_with(&p, own(()), None, &order); let (_, _, theirs) = job(&vp, &vendors); (vendors, theirs) }));
-        std::panic::set_hook(quiet);
+        let first = quietly(std::panic::AssertUnwindSafe(|| { let (vp, vendors) = again_with(&p, own(()), None, &order); let (_, _, theirs) = job(&vp, &vendors); (vendors, theirs) }));
         let (vendors, theirs) = match first {
             Ok(x) => x,
             Err(e) => {
@@ -1342,6 +1431,72 @@ pub(crate) mod tests {
         }
     }
 
+    /// Where one draw does not fit our program, its pipeline has the vendor's again for the pass, whole: every draw of it is then the vendor's in every word but for where blocks lie. The other
+    /// programs of ours stay, and the pass builds and passes the check.
+    #[test]
+    fn a_draw_ours_does_not_fit_has_the_vendors_program() {
+        for (name, level) in [("ui9/smelt-ui/last", "3"), ("step3/smelt-ui/into-2", "7")] {
+            let Some(t) = two(name, None, level) else { println!("SKIP: no {name}"); continue };
+            let mut u = t.ui.clone();
+            assert!(settle(&mut u).is_empty() && u.pipes.iter().zip(&t.ui.pipes).all(|(a, b)| a.vert == b.vert && a.compiled == b.compiled), "{name}: all fit");
+            for k in (0..t.ui.pipes.len()).filter(|&k| t.ui.pipes[k].vert.is_some()) {
+                // A buffer of the last draw of it that ends inside our program's constants.
+                let d = t.ui.draws.iter().rposition(|d| d.pipe == k).unwrap();
+                let slot = t.ui.pipes[k].vert.as_ref().unwrap().data.block.iter().find_map(|w| match w { BlockWord::F32 { binding, .. } => Some(*binding), _ => None }).unwrap();
+                let mut u = t.ui.clone();
+                let b = u.draws[d].buffers[&(Stage::Vertex, slot)];
+                u.buffers.push(Arc::new(u.buffers[b.buffer][..b.offset as usize + 4].to_vec()));
+                let n = u.buffers.len() - 1;
+                u.draws[d].buffers.get_mut(&(Stage::Vertex, slot)).unwrap().buffer = n;
+                let e = build(&t.p.base, &t.pipes, &u, Some(&reload())).err().unwrap();
+                let left = settle(&mut u);
+                assert!(matches!(&left[..], [(i, why)] if *i == k && why.starts_with("refused: vert-block") && e.starts_with(why.as_str())), "{name}: {k}: {e}, {left:?}");
+                assert!(u.pipes.iter().enumerate().all(|(i, q)| if i == k { q.vert.is_none() } else { q.vert == t.ui.pipes[i].vert && q.compiled == t.ui.pipes[i].compiled }), "the others keep theirs");
+                // With the buffer whole again: the job builds, passes the check, and those draws are the vendor's.
+                u.buffers.pop();
+                u.draws[d].buffers.get_mut(&(Stage::Vertex, slot)).unwrap().buffer = b.buffer;
+                let (kicker, _) = crate::hybrid::tests::kicker_into(&t.p.dir, region());
+                let size = crate::uipass::target_for(u.width, u.height);
+                let job = build(&t.p.base, &t.pipes, &u, Some(&reload())).unwrap_or_else(|e| panic!("{name}: {k}: {e}"));
+                let (desc, s) = kicker.on(size, smelt_cmd::desc::Format::Bgra8).finish_as(size, &job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+                pass_check(&t.p.base, &s, &job, &u, &t.pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap_or_else(|e| panic!("{name}: {k}: {e}"));
+                let read = |s: &Snapshot| multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
+                let (a, b) = (read(&t.theirs), read(&s));
+                let mut same = 0;
+                // Where the blocks lie differs; what lies there does not: the vertex program, the code that starts it and the shared program's.
+                let there = |s: &Snapshot, q: &multi::Pipeline| {
+                    let start = q.vertex_data[q.vertex_data.len() - 2] as u64;
+                    let at = [USC + (start << 2), PDS + (q.vertex[2] & 0xff_ffff) as u64 * 16, PDS + q.shared[0] as u64 * 16];
+                    // As long as the block is that was placed there.
+                    at.map(|a| { let n = t.pipes.programs.blocks.iter().find(|b| b.0 == a).map_or(4, |b| b.1.len()); (a >= USC, rd(s, a, n).unwrap()) })
+                };
+                for (n, (x, y)) in a.draws.iter().zip(&b.draws).enumerate().filter(|(n, _)| u.draws[*n].pipe == k) {
+                    let whole = |q: &multi::Pipeline| {
+                        let mut q = q.clone();
+                        let lits: Vec<_> = q.shared_dma.iter().chain(&q.frag_dma).map(|d| if let Src::Lit(i) = d.src { Some(q.lits[i].clone()) } else { None }).collect();
+                        for d in q.shared_dma.iter_mut().chain(&mut q.frag_dma) { if let Src::Lit(i) = &mut d.src { *i = 0 } }
+                        // Where the two sessions placed their blocks.
+                        (q.state.ed, q.shared[0], q.vertex[2]) = (q.state.ed & !0xfff, 0, q.vertex[2] & 0xff00_0000);
+                        let start = q.vertex_data.len() - 2;
+                        q.vertex_data[start] = 0;
+                        for (i, _) in q.fetch.written() { q.vertex_data[i] = 0 }
+                        for u in [&mut q.shared_usc, &mut q.frag_usc].into_iter().flatten() { u[0] = 0 }
+                        q.lits.clear();
+                        (q, lits)
+                    };
+                    assert_eq!((&x.push, &x.buffers, whole(&a.pipes[x.pipe])), (&y.push, &y.buffers, whole(&b.pipes[y.pipe])), "{name}: draw {n}");
+                    // Compared as far as the shorter of the two is known.
+                    for ((i, u), (_, v)) in there(&t.theirs, &a.pipes[x.pipe]).into_iter().enumerate().zip(there(&s, &b.pipes[y.pipe]).into_iter().enumerate()) {
+                        let n = u.1.len().min(v.1.len());
+                        assert_eq!(u.1[..n], v.1[..n], "{name}: draw {n}: block {i}");
+                    }
+                    same += 1;
+                }
+                println!("VERT {name}: pipeline {k} ({}) gives way: its {same} draws are the vendor's, {} others ours", t.p.recs[k].vertex.name, draws(&u));
+            }
+        }
+    }
+
     /// Each reason not to take a pipeline has a name, leaves the vendor's program, and places nothing.
     #[test]
     fn what_we_do_not_take_is_named() {
@@ -1392,5 +1547,12 @@ pub(crate) mod tests {
         let b = d.buffers[&(Stage::Vertex, 2)];
         Arc::make_mut(&mut ui.buffers[b.buffer]).truncate(b.offset as usize + 60);
         println!("VERT refused: {}", build(&p.base, &pipes, &ui, Some(&reload())).err().unwrap());
+    }
+
+    /// The fetch codes, as they were captured: the words themselves stand in the captures' notes (pvr/VERTEX-NOTES.md 10.3 and the learn9 and capvin packages).
+    #[test]
+    fn the_fetch_codes_are_the_captured_ones() {
+        let h = |v: Vec<u32>| v.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, w| w.to_le_bytes().iter().fold(h, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)));
+        assert_eq!([two_fetches(true), two_fetches(false), one_fetch(), stepped_fetches()].map(h), [0x6d45fe2df3075cf0, 0x6cfca248d97ddf70, 0x7cfb8060e6a27385, 0xa3ce924667254bf1]);
     }
 }

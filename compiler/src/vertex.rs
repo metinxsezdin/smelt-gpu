@@ -1565,27 +1565,17 @@ mod tests {
     }
 
     /// valu4 captures (2026-12-18), whole vertex programs byte for byte: fmin/fmax(pos.z = R2, u.a.y = S3) to v.k,
-    /// 0.25 (S6) elsewhere.
+    /// 0.25 (S6) elsewhere. The captures are never in git.
     #[test]
     fn valu4_minmax_programs() {
-        let head = [0x814475ba, 0x8144693a, 0x81445cba, 0x8164443a];
-        let cases: [(bool, usize, [u32; 4]); 5] = [
-            (false, 4, [0x81454a3a, 0x8140afba, 0x8140a73a, 0x8210aaba]),
-            (true, 4, [0x81454a3a, 0x8140afba, 0x8140a73a, 0x8210aaba]),
-            (false, 5, [0x81454aba, 0x8140afba, 0x8140a73a, 0x8210aa3a]),
-            (false, 6, [0x81454b3a, 0x8140afba, 0x8140a6ba, 0x8210aa3a]),
-            (false, 7, [0x81454bba, 0x8140af3a, 0x8140a6ba, 0x8210aa3a]),
-        ];
-        for (max, k, tail) in cases {
+        for (max, k, name) in [(false, 4, "w_min"), (true, 4, "w_max"), (false, 5, "w_miny"), (false, 6, "w_minzc"), (false, 7, "w_minwc")] {
+            let Some(want) = crate::tileread_f32::captured(&format!("valu4/out/{name}"), 0xe0_0024_9480) else { return println!("SKIP: no valu4") };
             let g = minmax_group(max, 3, 2, 0).unwrap();
             assert_eq!(g, [0x04a2366f, if max { 0x80611800 } else { 0x80601800 }]);
+            assert_eq!(want.len(), 11);
             let mut slots: Vec<Src> = (0..4).map(Src::R).collect();
             slots.extend([Src::S(6); 4]);
             slots[k] = Src::R(0);
-            let mut want = head.to_vec();
-            want.extend(&g);
-            want.extend(tail);
-            want.push(END);
             assert_eq!(program_minmax(&slots, k, &g).unwrap(), want, "k {k} max {max}");
         }
     }

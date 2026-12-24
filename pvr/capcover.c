@@ -22,6 +22,10 @@
 //   sciss      scene tris: every draw gets a scissor unlike the one before it, which cuts nothing off: 1 the rows its triangles are in; 2 every second draw the
 //              whole target instead; 3 no scissor, but another range of depth for every draw's viewport, which nothing here reads. 4 the first draw is all
 //              triangles; each later one the first cell again under a viewport of its own; 5 as 4, and a scissor of its own too
+//   scene      points: seg points, psize wide (1), by the vertex program's own constant or p.z (dir says which); out=1: every third one's middle lies outside
+//              lstrip / ilstrip: a line strip of seg corners, without / with 16-bit indices; restart=1: primitive restart is on; cut=N: every Nth index is 0xffff
+//   scene      mix: the draws of mix=T2,L63,P136: triangles, S a triangle strip, line lists, points of size 1, and how many of them in each draw; every draw in a
+//              band of rows of its own, one pipeline for each kind as the runtime makes them; mdc mdw  every draw's depth comparison (7) and write (0)
 //   trans      1: the formats behind colour 0 are TRANSIENT (metal2vulkan's are not; captri's were)
 //   dir        folder with tri.vert.spv, tri.frag.spv
 // Prints DRAW lines (every state of every draw), then RESULT PASS / FAIL (each pixel against the draws done again on the CPU) or RESULT SKIP.
@@ -36,7 +40,9 @@
 enum { MOST = 48, HOSTMEM = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT };
 static uint32_t W = 64, H = 64, ROWS = 1, LOAD = 0, MS = 1, SVAL = 0, DLOAD = 1, TRIS = 4000, SEG = 38, IDX = 5, FULL = 0, TW = 64, TH = 64, LEVELS = 1, SETS = 0, READ2 = 1, PAD = 0, SPLIT = 1, TRANS = 0, VPUSH = 0, SCISS = 0;
 static const char *C0 = "bgra8", *ATT = "", *DS = "", *SCENE = "one", *TEX = "", *TFMT = "bgra8", *DIR = ".";
-static float CLR[4] = {0, 0, 0, 0}, DVAL = 0;
+static uint32_t OUT = 0, RESTART = 0, CUT = 0, MDC = 7, MDW = 0;
+static const char *MIX = ""; static struct { char kind; uint32_t n, first, count; } M[MOST];
+static float CLR[4] = {0, 0, 0, 0}, DVAL = 0, PSIZE = 1;
 
 // A draw: a rectangle in whole pixels at one depth, its colour, and Metal's numbers of its state (Vulkan's are the same).
 typedef struct { uint32_t x0, y0, x1, y1; float z; uint32_t col, dc, dw, sten, sc, sp, sf, sz, ref, rm, wm; } Draw;
@@ -52,8 +58,13 @@ static Draw *sten(float z, uint32_t dc, uint32_t dw, uint32_t sc, uint32_t sp, u
 static void band(Draw *d, uint32_t k, uint32_t n) { d->y0 = H * k / n; d->y1 = H * (k + 1) / n; }
 static void cols(Draw *d, uint32_t k, uint32_t n) { d->x0 = W * k / n; d->x1 = W * (k + 1) / n; }
 static int scene(void) {
+  if (!strcmp(SCENE, "mix")) {
+    for (const char *q = MIX; *q;) { char *e; const char k = *q; const uint32_t n = (uint32_t)strtoul(q + 1, &e, 10); if (!strchr("TSLP", k) || !n || n > 1024 || (k != 'L' && k != 'P' && n % 2) || (*e && *e != ',')) return 0;
+      add(0.5f, MDC, MDW); M[ND - 1].kind = k; M[ND - 1].n = n; q = *e ? e + 1 : e; }
+    for (uint32_t k = 0; k < ND; k++) band(&D[k], k, ND);
+    return ND > 0; }
   if (!strcmp(SCENE, "one")) { Draw *d = add(0.5f, 7, 0); d->x0 = W / 4; d->x1 = W - W / 4; d->y0 = H / 4; d->y1 = H - H / 4; }
-  else if (!strcmp(SCENE, "tex") || !strcmp(SCENE, "lines") || !strcmp(SCENE, "ilines") || !strcmp(SCENE, "tris")) add(0.5f, 7, 0);
+  else if (!strcmp(SCENE, "tex") || !strcmp(SCENE, "lines") || !strcmp(SCENE, "ilines") || !strcmp(SCENE, "tris") || !strcmp(SCENE, "points") || !strcmp(SCENE, "lstrip") || !strcmp(SCENE, "ilstrip")) add(0.5f, 7, 0);
   else if (!strcmp(SCENE, "ios")) { // the nine states of iOS's recorded passes, each where it decides something
     add(0.25f, 6, 1); add(0.5f, 6, 0)->x1 = W / 2; add(0.125f, 6, 0); add(0.375f, 4, 1)->x0 = W / 3; add(0.5f, 7, 0)->y1 = H / 8;
     sten(0.5f, 6, 0, 7, 2, 0, 0, 1, 0xff, 0xff)->x1 = W / 2; sten(0.5f, 6, 0, 5, 1, 0, 0, 0, 0xff, 0xff)->y0 = H / 2; sten(0.5f, 6, 0, 7, 2, 0, 0, 255, 0xff, 0xff)->x0 = W * 3 / 4;
@@ -141,17 +152,19 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     char *e = strchr(argv[i], '='); if (!e) { printf("usage: see capcover.c\n"); return 2; } *e++ = 0; const char *o = argv[i];
     static const struct { const char *n; uint32_t *p; } U[] = {{"w", &W}, {"h", &H}, {"rows", &ROWS}, {"load", &LOAD}, {"ms", &MS}, {"sval", &SVAL}, {"dload", &DLOAD}, {"tris", &TRIS}, {"seg", &SEG}, {"idx", &IDX}, {"full", &FULL}, {"tw", &TW},
-      {"th", &TH}, {"levels", &LEVELS}, {"sets", &SETS}, {"read2", &READ2}, {"pad", &PAD}, {"split", &SPLIT}, {"sciss", &SCISS}, {"trans", &TRANS}, {"vpush", &VPUSH}};
-    static const struct { const char *n; const char **p; } S[] = {{"c0", &C0}, {"att", &ATT}, {"ds", &DS}, {"scene", &SCENE}, {"tex", &TEX}, {"tfmt", &TFMT}, {"dir", &DIR}};
+      {"th", &TH}, {"levels", &LEVELS}, {"sets", &SETS}, {"read2", &READ2}, {"pad", &PAD}, {"split", &SPLIT}, {"sciss", &SCISS}, {"trans", &TRANS}, {"vpush", &VPUSH}, {"out", &OUT}, {"restart", &RESTART}, {"cut", &CUT}, {"mdc", &MDC}, {"mdw", &MDW}};
+    static const struct { const char *n; const char **p; } S[] = {{"c0", &C0}, {"att", &ATT}, {"ds", &DS}, {"scene", &SCENE}, {"mix", &MIX}, {"tex", &TEX}, {"tfmt", &TFMT}, {"dir", &DIR}};
     int ok = 0; for (size_t k = 0; k < sizeof U / sizeof *U; k++) if (!strcmp(o, U[k].n)) { *U[k].p = (uint32_t)strtoul(e, 0, 0); ok = 1; }
     for (size_t k = 0; k < sizeof S / sizeof *S; k++) if (!strcmp(o, S[k].n)) { *S[k].p = e; ok = 1; }
     if (!strcmp(o, "dval")) { DVAL = strtof(e, 0); ok = 1; }
+    if (!strcmp(o, "psize")) { PSIZE = strtof(e, 0); ok = 1; }
     if (!strcmp(o, "clr")) ok = sscanf(e, "%f,%f,%f,%f", &CLR[0], &CLR[1], &CLR[2], &CLR[3]) == 4;
     if (!ok) { printf("unknown option %s\n", o); return 2; }
   }
   const int tex = *TEX != 0, planes = !strcmp(TEX, "planes"), mips = !strcmp(TEX, "mips"), astc = !strcmp(TEX, "astc"), a2r10 = !strcmp(TEX, "a2r10"), rgba16 = !strcmp(TEX, "rgba16"), inrows = planes || a2r10 || rgba16;
   if (tex) SCENE = "tex";
-  const int lines = !strcmp(SCENE, "lines") || !strcmp(SCENE, "ilines"), ilines = !strcmp(SCENE, "ilines"), tris = !strcmp(SCENE, "tris");
+  const int lines = !strcmp(SCENE, "lines") || !strcmp(SCENE, "ilines"), ilines = !strcmp(SCENE, "ilines"), tris = !strcmp(SCENE, "tris"), pts = !strcmp(SCENE, "points"), istrip = !strcmp(SCENE, "ilstrip"), strip = istrip || !strcmp(SCENE, "lstrip"), mix = !strcmp(SCENE, "mix"), mixl = mix && strchr(MIX, 'L') != 0;
+  if (((pts || strip) && W < 48) || (strip && H < SEG + 2) || !(PSIZE >= 1 && PSIZE <= 511) || (CUT && (!istrip || !RESTART || CUT < 3)) || (RESTART && !istrip)) { printf("bad option value\n"); return 2; }
   if (!SETS) SETS = planes ? 3 : 2;
   const uint32_t SAMPLED = FULL ? 131072 : 64, PLANES = FULL ? 65536 : 64, SAMPLERS = FULL ? 8000 : 64, TEXELS = FULL ? 65536 : 64;
   if (!W || !H || W > 4096 || H > 4096 || (MS != 1 && MS != 2 && MS != 4) || (MS > 1 && (ROWS || LOAD)) || (LOAD && !ROWS) || (tex && !(inrows || mips || astc)) || SETS < 2 || SETS > 3 || PAD > 4 || !IDX || IDX >= PLANES
@@ -160,8 +173,8 @@ int main(int argc, char **argv) {
   for (const char *a = ATT; *a;) { const char *e = strchr(a, ','); const size_t n = e ? (size_t)(e - a) : strlen(a); if (na == 4 || !(af[na++] = fmt(a, n))) { printf("bad att\n"); return 2; } a += n + (e != 0); }
   if (!cf || (*DS && !df)) { printf("bad format\n"); return 2; }
   const int f16 = cf == VK_FORMAT_R16G16B16A16_SFLOAT, ten = cf == VK_FORMAT_A2R10G10B10_UNORM_PACK32; const uint32_t cb0 = f16 ? 8 : 4;
-  printf("CONFIG w=%u h=%u c0=%s att=%s rows=%u load=%u clr=%g,%g,%g,%g ms=%u ds=%s dload=%u dval=%g sval=%u scene=%s draws=%u tex=%s tfmt=%s tw=%u th=%u levels=%u idx=%u full=%u sets=%u read2=%u pad=%u split=%u trans=%u vpush=%u dir=%s\n", W, H, C0, ATT, ROWS, LOAD,
-    CLR[0], CLR[1], CLR[2], CLR[3], MS, DS, DLOAD, DVAL, SVAL, SCENE, ND, TEX, TFMT, TW, TH, LEVELS, IDX, FULL, SETS, READ2, PAD, SPLIT, TRANS, VPUSH, DIR);
+  printf("CONFIG w=%u h=%u c0=%s att=%s rows=%u load=%u clr=%g,%g,%g,%g ms=%u ds=%s dload=%u dval=%g sval=%u scene=%s draws=%u tex=%s tfmt=%s tw=%u th=%u levels=%u idx=%u full=%u sets=%u read2=%u pad=%u split=%u trans=%u vpush=%u seg=%u psize=%g out=%u restart=%u cut=%u mix=%s mdc=%u mdw=%u dir=%s\n", W, H, C0, ATT, ROWS, LOAD,
+    CLR[0], CLR[1], CLR[2], CLR[3], MS, DS, DLOAD, DVAL, SVAL, SCENE, ND, TEX, TFMT, TW, TH, LEVELS, IDX, FULL, SETS, READ2, PAD, SPLIT, TRANS, VPUSH, SEG, PSIZE, OUT, RESTART, CUT, MIX, MDC, MDW, DIR);
 
   VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3}; VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
   VkInstance in; CK(vkCreateInstance(&ic, 0, &in)); uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(in, &n, &pd); if (!n) SKIP("no device");
@@ -181,12 +194,15 @@ int main(int argc, char **argv) {
     && f12.descriptorBindingUniformTexelBufferUpdateAfterBind && f12.descriptorBindingStorageTexelBufferUpdateAfterBind;
   printf("FEATURES dynamic %u arrays %d loop %d bresenham %d compression-control %d astc %u\n", f13.dynamicRendering, arrays, has[0], has[1], has[2], f2.features.textureCompressionASTC_LDR);
   if (!f13.dynamicRendering || !arrays) SKIP("a feature is not there");
-  if (lines && !has[1]) SKIP("no Bresenham lines");
+  if ((lines || strip || mixl) && !has[1]) SKIP("no Bresenham lines");
+  VkPhysicalDevicePointClippingProperties pcl = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES}; VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pcl}; vkGetPhysicalDeviceProperties2(pd, &p2);
+  if (pts) printf("POINTS large %u sizes %g..%g step %g clipped by %s\n", f2.features.largePoints, pp.limits.pointSizeRange[0], pp.limits.pointSizeRange[1], pp.limits.pointSizeGranularity, pcl.pointClippingBehavior ? "user planes only" : "all planes");
+  if (pts && PSIZE != 1 && (!f2.features.largePoints || PSIZE > pp.limits.pointSizeRange[1])) SKIP("no points of this size");
   if (mips && !has[2]) SKIP("no compression control");
   if (astc && !f2.features.textureCompressionASTC_LDR) SKIP("no ASTC");
   for (int k = 0; k < 3; k++) if (has[k]) use[nx++] = ex[k];
   // Only what is used is asked for.
-  const VkPhysicalDeviceFeatures fe0 = {.textureCompressionASTC_LDR = (VkBool32)astc}; f2.features = fe0; fli.rectangularLines = fli.smoothLines = fli.stippledRectangularLines = fli.stippledBresenhamLines = fli.stippledSmoothLines = VK_FALSE;
+  const VkPhysicalDeviceFeatures fe0 = {.textureCompressionASTC_LDR = (VkBool32)astc, .largePoints = (VkBool32)(pts && PSIZE != 1)}; f2.features = fe0; fli.rectangularLines = fli.smoothLines = fli.stippledRectangularLines = fli.stippledBresenhamLines = fli.stippledSmoothLines = VK_FALSE;
   VkPhysicalDeviceVulkan13Features w13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE};
   VkPhysicalDeviceVulkan12Features w12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &w13, .descriptorIndexing = f12.descriptorIndexing, .runtimeDescriptorArray = VK_TRUE, .descriptorBindingPartiallyBound = VK_TRUE,
     .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE, .descriptorBindingUpdateUnusedWhilePending = VK_TRUE, .descriptorBindingStorageImageUpdateAfterBind = VK_TRUE, .descriptorBindingUniformTexelBufferUpdateAfterBind = VK_TRUE,
@@ -239,10 +255,10 @@ int main(int argc, char **argv) {
   const VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vm, .pName = "main"}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fm, .pName = "main"}};
   const VkVertexInputBindingDescription vb = {0, 16, VK_VERTEX_INPUT_RATE_VERTEX}; const VkVertexInputAttributeDescription va = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
   const VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &vb, .vertexAttributeDescriptionCount = 1, .pVertexAttributeDescriptions = &va};
-  const VkPrimitiveTopology topo = lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; const VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topo};
+  const VkPrimitiveTopology topo = lines ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : strip ? VK_PRIMITIVE_TOPOLOGY_LINE_STRIP : pts ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; const VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = topo, .primitiveRestartEnable = RESTART};
   const VkPipelineViewportStateCreateInfo vp0 = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
   const VkPipelineRasterizationLineStateCreateInfoEXT rl = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT, .lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT};
-  const VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .pNext = lines ? &rl : 0, .lineWidth = 1};
+  const VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .pNext = lines || strip ? &rl : 0, .lineWidth = 1};
   const VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = (VkSampleCountFlagBits)MS};
   const VkPipelineDepthStencilStateCreateInfo dz = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO}; const VkPipelineColorBlendAttachmentState ba[4] = {{.colorWriteMask = 0xf}};
   const VkPipelineColorBlendStateCreateInfo bs = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = na, .pAttachments = ba};
@@ -253,12 +269,18 @@ int main(int argc, char **argv) {
   const VkFormat sf = df == VK_FORMAT_D32_SFLOAT_S8_UINT ? df : VK_FORMAT_UNDEFINED;
   const VkPipelineRenderingCreateInfo pri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = na, .pColorAttachmentFormats = af, .depthAttachmentFormat = df, .stencilAttachmentFormat = sf};
   const VkGraphicsPipelineCreateInfo gp = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &pri, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp0, .pRasterizationState = &rs,
-    .pMultisampleState = &ms, .pDepthStencilState = &dz, .pColorBlendState = &bs, .pDynamicState = &dyi, .layout = pl}; VkPipeline pi; CK(vkCreateGraphicsPipelines(d, 0, 1, &gp, 0, &pi)); printf("PIPELINE ok\n"); fflush(stdout);
+    .pMultisampleState = &ms, .pDepthStencilState = &dz, .pColorBlendState = &bs, .pDynamicState = &dyi, .layout = pl}; VkPipeline pi = 0; if (!mix) CK(vkCreateGraphicsPipelines(d, 0, 1, &gp, 0, &pi));
+  VkPipeline kinds[3] = {0, 0, 0}; // triangles, lines, points: a kind's is made at its first draw, as the runtime's
+  for (uint32_t k = 0; mix && k < ND; k++) { const int c = M[k].kind == 'L' ? 1 : M[k].kind == 'P' ? 2 : 0; if (kinds[c]) continue;
+    VkPipelineInputAssemblyStateCreateInfo ia_ = ia; ia_.topology = c == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : c == 2 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineRasterizationStateCreateInfo rs_ = rs; rs_.pNext = c == 1 ? &rl : 0; VkGraphicsPipelineCreateInfo gp_ = gp; gp_.pInputAssemblyState = &ia_; gp_.pRasterizationState = &rs_; CK(vkCreateGraphicsPipelines(d, 0, 1, &gp_, 0, &kinds[c])); }
+  printf("PIPELINE ok\n"); fflush(stdout);
 
   // Vertices; lines are horizontal, through the middle of their pixels.
   uint32_t grid = 1; while (grid * grid * 2 < TRIS) grid++;
   TRIS = 2 * grid * grid; // the grid is full
-  const uint32_t nv = lines ? 2 * SEG : tris ? 3 * TRIS : 6 * ND; if (tris) printf("TRIANGLES %u\n", TRIS);
+  uint32_t mv = 0; for (uint32_t k = 0; mix && k < ND; k++) { M[k].first = mv; M[k].count = M[k].kind == 'T' ? 3 * M[k].n : M[k].kind == 'S' ? M[k].n + 2 : M[k].kind == 'L' ? 2 * M[k].n : M[k].n; mv += M[k].count; }
+  const uint32_t nv = mix ? mv : lines ? 2 * SEG : pts || strip ? SEG : tris ? 3 * TRIS : 6 * ND; if (tris) printf("TRIANGLES %u\n", TRIS);
   VkBuffer vbuf, ibuf, rb, ub = 0; void *vp_, *ip, *rp, *up; if (mkbuf(pd, d, (VkDeviceSize)nv * 16, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vbuf, &vp_)
       || mkbuf(pd, d, (VkDeviceSize)nv * 2, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &ibuf, &ip) || mkbuf(pd, d, (VkDeviceSize)W * H * 8, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb, &rp)) return 1;
   float *vx = vp_; uint16_t *ix = ip; const uint8_t *px = rp;
@@ -266,8 +288,24 @@ int main(int argc, char **argv) {
   for (uint32_t s = 0; lines && s < SEG; s++) { const float y = (float)(s % H) + 0.5f; P(2 * s, (float)(s % 5) + 0.5f, y, 0.5f); P(2 * s + 1, (float)W - 3.5f, y, 0.5f); }
   for (uint32_t k = 0; tris && k < TRIS; k++) { const float x = (float)(k / 2 % grid), y = (float)(k / 2 / grid), u = (float)(k & 1), sx = (float)W / (float)grid, sy = (float)H / (float)grid; // two a cell, the cells over the whole target
     P(3 * k, (x + u) * sx, (y + u) * sy, 0.5f); P(3 * k + 1, (x + 1) * sx, y * sy, 0.5f); P(3 * k + 2, x * sx, (y + 1) * sy, 0.5f); }
-  for (uint32_t k = 0; !lines && !tris && k < ND; k++) { const Draw *w = &D[k]; const uint32_t X[6] = {w->x0, w->x1, w->x0, w->x1, w->x1, w->x0}, Y[6] = {w->y0, w->y0, w->y1, w->y0, w->y1, w->y1}; for (uint32_t j = 0; j < 6; j++) P(6 * k + j, (float)X[j], (float)Y[j], w->z); }
-  for (uint32_t k = 0; k < nv; k++) ix[k] = (uint16_t)(k ^ 1);
+  // The pixels of points and strips. A strip goes 40 to the right, 2 down, 40 back, 2 down, from middle to middle of pixels; the end of each piece is left out.
+  uint8_t *on = pts || strip || mix ? calloc(W, H) : 0; const int whole_in = pcl.pointClippingBehavior == VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+  for (uint32_t k = 0; pts && k < SEG; k++) { const float half_ = (float)((uint32_t)PSIZE % 2) / 2; float x = (float)(k * 7 % (W - 2) + 1) + half_, y = (float)(2 * k + 1 < H ? 2 * k + 1 : k % H) + half_; // an even size's edges are between pixels
+    if (OUT && k % 3 == 1) { x = k % 2 ? -1 - half_ : (float)W + 1 + half_; } P(k, x, y, 0.5f); if (whole_in && (x < 0 || x > (float)W)) continue;
+    for (uint32_t j = 0; j < H; j++) if (fabsf((float)j + 0.5f - y) < PSIZE / 2) for (uint32_t i = 0; i < W; i++) if (fabsf((float)i + 0.5f - x) < PSIZE / 2) on[j * W + i] = 1; }
+  for (uint32_t k = 0; mix && k < ND; k++) { const uint32_t y0 = D[k].y0, bh = D[k].y1 - y0, n = M[k].n, f = M[k].first; const float ya = (float)y0, yb = (float)D[k].y1;
+    for (uint32_t i = 0; i < (uint32_t)W * bh && (M[k].kind == 'T' || M[k].kind == 'S'); i++) on[y0 * W + i] = 1;
+#define AT_(i, c) ((float)(i) * (float)W / (float)(c))
+    for (uint32_t i = 0; M[k].kind == 'T' && i < n / 2; i++) { const float a = AT_(i, n / 2), b_ = AT_(i + 1, n / 2); P(f + 6 * i, a, ya, 0.5f); P(f + 6 * i + 1, b_, ya, 0.5f); P(f + 6 * i + 2, a, yb, 0.5f); P(f + 6 * i + 3, b_, yb, 0.5f); P(f + 6 * i + 4, b_, ya, 0.5f); P(f + 6 * i + 5, a, yb, 0.5f); }
+    for (uint32_t i = 0; M[k].kind == 'S' && i < n + 2; i++) { P(f + i, AT_(i / 2, n / 2), i % 2 ? yb : ya, 0.5f); }
+    for (uint32_t i = 0; M[k].kind == 'L' && i < n; i++) { const uint32_t y = y0 + i % bh, a = i % 5; P(f + 2 * i, (float)a + 0.5f, (float)y + 0.5f, 0.5f); P(f + 2 * i + 1, (float)W - 3.5f, (float)y + 0.5f, 0.5f); for (uint32_t x = a; x + 4 < W; x++) on[y * W + x] = 1; }
+    for (uint32_t i = 0; M[k].kind == 'P' && i < n; i++) { const uint32_t x = i * 7 % (W - 2) + 1, y = y0 + i % bh; P(f + i, (float)x + 0.5f, (float)y + 0.5f, 0.5f); on[y * W + x] = 1; } }
+#define SX(k) (((k) + 1) / 2 % 2 ? 42u : 2u)
+#define SY(k) ((k) / 2 * 2 + 1)
+  for (uint32_t k = 0; strip && k < SEG; k++) { P(k, (float)SX(k) + 0.5f, (float)SY(k) + 0.5f, 0.5f); if (k + 1 == SEG || (CUT && ((k + 1) % CUT == 0 || (k + 2) % CUT == 0))) continue;
+    for (uint32_t x = SX(k), y = SY(k); x != SX(k + 1) || y != SY(k + 1);) { on[y * W + x] = 1; if (x < SX(k + 1)) x++; else if (x > SX(k + 1)) x--; else y++; } }
+  for (uint32_t k = 0; !lines && !tris && !pts && !strip && !mix && k < ND; k++) { const Draw *w = &D[k]; const uint32_t X[6] = {w->x0, w->x1, w->x0, w->x1, w->x1, w->x0}, Y[6] = {w->y0, w->y0, w->y1, w->y0, w->y1, w->y1}; for (uint32_t j = 0; j < 6; j++) P(6 * k + j, (float)X[j], (float)Y[j], w->z); }
+  for (uint32_t k = 0; k < nv; k++) ix[k] = istrip ? CUT && (k + 1) % CUT == 0 ? 0xffff : (uint16_t)k : (uint16_t)(k ^ 1);
 
   VkCommandPoolCreateInfo cp0 = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; VkCommandPool cp; CK(vkCreateCommandPool(d, &cp0, 0, &cp)); VkCommandBufferAllocateInfo ca = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .commandBufferCount = 3};
   VkCommandBuffer cb[3]; CK(vkAllocateCommandBuffers(d, &ca, cb)); const VkCommandBufferBeginInfo bg = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -306,22 +344,24 @@ int main(int argc, char **argv) {
   const VkRenderingAttachmentInfo rd = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = ds.v, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = DLOAD ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
     .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .clearValue.depthStencil = {DVAL, SVAL}};
   const VkRect2D whole = {{0, 0}, {W, H}}; const VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = whole, .layerCount = 1, .colorAttachmentCount = na, .pColorAttachments = ra, .pDepthAttachment = df ? &rd : 0, .pStencilAttachment = sf ? &rd : 0};
-  const VkCommandBuffer b = cb[1]; vkBeginCommandBuffer(b, &bg); vkCmdBeginRendering(b, &ri); vkCmdBindPipeline(b, VK_PIPELINE_BIND_POINT_GRAPHICS, pi); vkCmdBindDescriptorSets(b, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, SETS, set, 0, 0);
+  const VkCommandBuffer b = cb[1]; vkBeginCommandBuffer(b, &bg); vkCmdBeginRendering(b, &ri); if (!mix) vkCmdBindPipeline(b, VK_PIPELINE_BIND_POINT_GRAPHICS, pi); vkCmdBindDescriptorSets(b, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, SETS, set, 0, 0);
   const VkViewport vp = {0, 0, (float)W, (float)H, 0, 1}; const float bk[4] = {0, 0, 0, 0}; vkCmdSetViewportWithCount(b, 1, &vp); vkCmdSetScissorWithCount(b, 1, &whole); vkCmdSetCullMode(b, VK_CULL_MODE_NONE); vkCmdSetFrontFace(b, VK_FRONT_FACE_COUNTER_CLOCKWISE);
-  vkCmdSetPrimitiveTopology(b, topo); vkCmdSetPrimitiveRestartEnable(b, VK_FALSE); vkCmdSetDepthBias(b, 0, 0, 0); vkCmdSetDepthBiasEnable(b, VK_FALSE); vkCmdSetBlendConstants(b, bk); const VkDeviceSize zero = 0; vkCmdBindVertexBuffers(b, 0, 1, &vbuf, &zero);
-  if (ilines) vkCmdBindIndexBuffer(b, ibuf, 0, VK_INDEX_TYPE_UINT16);
+  vkCmdSetPrimitiveTopology(b, topo); vkCmdSetPrimitiveRestartEnable(b, RESTART); vkCmdSetDepthBias(b, 0, 0, 0); vkCmdSetDepthBiasEnable(b, VK_FALSE); vkCmdSetBlendConstants(b, bk); const VkDeviceSize zero = 0; vkCmdBindVertexBuffers(b, 0, 1, &vbuf, &zero);
+  if (ilines || istrip) vkCmdBindIndexBuffer(b, ibuf, 0, VK_INDEX_TYPE_UINT16);
   for (uint32_t k = 0; k < ND; k++) { const Draw *w = &D[k]; const VkStencilFaceFlags both = VK_STENCIL_FACE_FRONT_AND_BACK;
     printf("DRAW %u rect %u,%u,%u,%u z %g colour %08x depth compare %u write %u stencil %u compare %u pass %u fail %u depth-fail %u ref %u read %02x write %02x\n", k, w->x0, w->y0, w->x1, w->y1, w->z, w->col, w->dc, w->dw, w->sten, w->sc, w->sp, w->sf, w->sz, w->ref, w->rm, w->wm);
     vkCmdSetDepthTestEnable(b, df && (w->dc != 7 || w->dw)); vkCmdSetDepthWriteEnable(b, w->dw); vkCmdSetDepthCompareOp(b, (VkCompareOp)w->dc); vkCmdSetStencilTestEnable(b, w->sten);
     vkCmdSetStencilOp(b, both, (VkStencilOp)w->sf, (VkStencilOp)w->sp, (VkStencilOp)w->sz, (VkCompareOp)w->sc); vkCmdSetStencilCompareMask(b, both, w->rm); vkCmdSetStencilWriteMask(b, both, w->wm); vkCmdSetStencilReference(b, both, w->ref);
-    Push pc = {{0}, IDX, 3, LEVELS, w->z, TW, TH, {0, 0}}; parts(pc.c, w->col); vkCmdPushConstants(b, pl, pst, 0, sizeof pc, &pc);
-    if (ilines) vkCmdDrawIndexed(b, nv, 1, 0, 0, 0); else if (tris) for (uint32_t i = 0; i < SPLIT; i++) { const uint32_t f = SCISS > 3 ? 0 : TRIS * i / SPLIT, t_ = SCISS > 3 ? i ? 2 : TRIS : TRIS * (i + 1) / SPLIT; if (t_ <= f) continue;
+    Push pc = {{0}, IDX, 3, LEVELS, pts || mix ? PSIZE : w->z, TW, TH, {0, 0}}; parts(pc.c, w->col); vkCmdPushConstants(b, pl, pst, 0, sizeof pc, &pc);
+    if (mix) { const char c = M[k].kind; vkCmdBindPipeline(b, VK_PIPELINE_BIND_POINT_GRAPHICS, kinds[c == 'L' ? 1 : c == 'P' ? 2 : 0]);
+      vkCmdSetPrimitiveTopology(b, c == 'L' ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : c == 'P' ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : c == 'S' ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST); vkCmdDraw(b, M[k].count, 1, M[k].first, 0); }
+    else if (ilines || istrip) vkCmdDrawIndexed(b, nv, 1, 0, 0, 0); else if (tris) for (uint32_t i = 0; i < SPLIT; i++) { const uint32_t f = SCISS > 3 ? 0 : TRIS * i / SPLIT, t_ = SCISS > 3 ? i ? 2 : TRIS : TRIS * (i + 1) / SPLIT; if (t_ <= f) continue;
       if (SCISS > 2 && (i || SCISS == 3)) { VkViewport vq = vp; if (SCISS == 3) vq.maxDepth = i & 1 ? 0.75f : 1; else { vq.x = (float)i; vq.width -= (float)(2 * i); } vkCmdSetViewportWithCount(b, 1, &vq); printf("VIEWPORT %u: x %g width %g depth to %g\n", i, vq.x, vq.width, vq.maxDepth); }
       if (SCISS == 5 && i) { const VkRect2D sc = {{0, 0}, {W, H - i}}; vkCmdSetScissorWithCount(b, 1, &sc); printf("SCISSOR %u: 0..%u\n", i, sc.extent.height); }
       if (SCISS == 1 || SCISS == 2) { const uint32_t r0 = f / 2 / grid, r1 = (t_ - 1) / 2 / grid + 1, o = i & 1; uint32_t y0 = r0 * H / grid, y1 = (r1 * H + grid - 1) / grid; y0 = y0 > 1 + o ? y0 - 1 - o : 0; y1 = y1 + 1 + o < H ? y1 + 1 + o : H; // a pixel or two more: distinct
         const VkRect2D sc = SCISS == 2 && !o ? whole : (VkRect2D){{0, (int32_t)y0}, {W, y1 - y0}}; vkCmdSetScissorWithCount(b, 1, &sc); printf("SCISSOR %u: %d..%u\n", i, sc.offset.y, (uint32_t)sc.offset.y + sc.extent.height); }
       vkCmdDraw(b, 3 * (t_ - f), 1, 3 * f, 0); }
-    else if (lines) vkCmdDraw(b, nv, 1, 0, 0); else vkCmdDraw(b, 6, 1, 6 * k, 0); }
+    else if (lines || pts || strip) vkCmdDraw(b, nv, 1, 0, 0); else vkCmdDraw(b, 6, 1, 6 * k, 0); }
   vkCmdEndRendering(b); GO(1, "render");
 
   vkBeginCommandBuffer(cb[2], &bg); vkCmdPipelineBarrier(cb[2], VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, 0, 0, 0);
@@ -333,9 +373,10 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < W * H; i++) { z[i] = DLOAD ? DVAL : 0; s[i] = (uint8_t)SVAL; const float hh[4] = {(float)(i % W), (float)(i / W), -0.5f, 1}; if (!LOAD) memcpy(&want[4 * i], CLR, 16); else if (f16) memcpy(&want[4 * i], hh, 16); else parts(&want[4 * i], swap(names(i % W, i / W, 0))); }
   for (uint32_t k = 0; k < ND; k++) { const Draw *w = &D[k]; const double dep = df == VK_FORMAT_D16_UNORM ? round((double)w->z * 65535) / 65535 : (double)w->z; float col_[4]; parts(col_, w->col);
     for (uint32_t y = w->y0; y < w->y1; y++) for (uint32_t x = w->x0; x < w->x1; x++) { const uint32_t i = y * W + x;
-      if (lines) { int on = 0; for (uint32_t g = y; g < SEG; g += H)
-          on |= ilines ? x > g % 5 && x + 4 <= W : x >= g % 5 && x + 4 < W; // the end is left out: ilines go from right to left
-        if (!on) continue; }
+      if (lines) { int hit = 0; for (uint32_t g = y; g < SEG; g += H)
+          hit |= ilines ? x > g % 5 && x + 4 <= W : x >= g % 5 && x + 4 < W; // the end is left out: ilines go from right to left
+        if (!hit) continue; }
+      if (on && !on[i]) continue;
 #define STEN(op) do { if (w->sten) s[i] = (uint8_t)((s[i] & ~w->wm) | (sop(op, s[i], w->ref) & w->wm)); } while (0)
       if (w->sten && !cmp(w->sc, (double)(w->ref & w->rm), (double)(s[i] & w->rm))) { STEN(w->sf); continue; }
       if (df && !cmp(w->dc, dep, z[i])) { STEN(w->sz); continue; }

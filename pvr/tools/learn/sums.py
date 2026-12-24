@@ -58,6 +58,7 @@ def graph(words):
             else: P = ('and' if d['ifp'] else 'or', P, q)      # done only where it holds (does not hold): else it stays what it is
             continue
         if 'ifp' in d: raise No('a result only where the predicate holds')
+        if d.get('fwd') == (5, 8): raise No('handed on without bit 18')
         if op == 'mov': x = read(d['C'])
         elif op == 'mul': x = ('mul', read(d['A']), read(d['B']))
         elif op == 'fma': x = ('fma', read(d['A']), read(d['B']), read(d['C']))
