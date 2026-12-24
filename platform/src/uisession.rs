@@ -256,6 +256,15 @@ pub struct Job<'a> {
 /// Asked right before a kick whether the job may go. An error: it is not sent.
 pub type Ask<'a> = dyn Fn() -> Result<(), String> + 'a;
 
+/// Memory of this process, whole pages, at `va` of a job: mapped at the first job that names it, and left there while the slot's next ones do. Nobody writes to it while such a job runs.
+#[derive(Clone, Copy)]
+pub struct Host<'a> {
+    pub va: u64,
+    pub memory: &'a Arc<HostRegion>,
+    /// The kernel writes the CPU's lines of it back, after [`Beside::ask`] and before the kick.
+    pub clean: bool,
+}
+
 /// What of a job is another driver's, handed over for as long as the job runs (`uishared`). Nothing, by default.
 #[derive(Clone, Copy, Default)]
 pub struct Beside<'a> {
@@ -268,6 +277,8 @@ pub struct Beside<'a> {
     /// The target is this dma-buf, not the slot's own memory. The CPU touches neither.
     pub into: Option<i32>,
     pub ask: Option<&'a Ask<'a>>,
+    /// Memory of this process that the job reads where it lies. For a tool (examples/ui_inplace.rs): no pass of iOS's has any.
+    pub host: Option<Host<'a>>,
 }
 
 /// Texels that never change, by a number that stands for them alone (`uishared::PLACED`).
@@ -368,6 +379,9 @@ struct Slot {
     trust: bool,
     /// Another slot's target, mapped for this one's last job to read.
     source: Option<(Buffer<'static>, Arc<HostRegion>)>,
+    /// Memory of the process's own, mapped for its last job to read ([`Beside::host`]); and whether the next kick cleans it.
+    host: Option<(Buffer<'static>, Arc<HostRegion>)>,
+    clean: bool,
     /// Another slot's target, into which its last job drew; `into` maps it.
     onto: Option<Arc<HostRegion>>,
     /// The last job that drew into its own target, of whichever slot.
@@ -502,6 +516,12 @@ impl Session {
         }
         // Neither a dma-buf nor texels: `bring` passes it over.
         textures.extend(source.iter().map(|(va, len, _)| job::Tex { va: *va, ptr: std::ptr::null_mut(), len: *len, dmabuf: None }));
+        if let Some(h) = &j.beside.host {
+            if h.va % PAGE != 0 || h.memory.is_empty() || h.memory.len() as u64 % PAGE != 0 || h.memory.dmabuf().is_some() || textures.iter().any(|t| t.va < h.va + h.memory.len() as u64 && h.va < t.va + t.len) {
+                return Err(ExecError::Region(format!("{:#x} bytes of the process's own at {:#x}", h.memory.len(), h.va)));
+            }
+            textures.push(job::Tex { va: h.va, ptr: std::ptr::null_mut(), len: h.memory.len() as u64, dmabuf: None });
+        }
         if let Some(why) = job::lost(&d, j.snap, &textures) {
             return Err(ExecError::Overlap(why));
         }
@@ -590,6 +610,7 @@ impl Session {
         let s = &mut self.slots[i];
         let same = |a: Option<&Arc<HostRegion>>, b: Option<&Arc<HostRegion>>| match (a, b) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), _ => false };
         if !s.source.as_ref().zip(source.as_ref()).is_some_and(|(h, n)| (h.0.va(), h.0.size()) == (n.0, n.1) && Arc::ptr_eq(&h.1, &n.2)) { s.source = None }
+        if !s.host.as_ref().zip(j.beside.host.as_ref()).is_some_and(|(h, n)| h.0.va() == n.va && Arc::ptr_eq(&h.1, n.memory)) { s.host = None }
         if !same(s.onto.as_ref(), onto.as_ref()) { (s.into, s.onto) = (None, None) }
         if let Err(e) = self.slots[i].prepare(j.snap, j.anew, j.changes.as_ref(), &clear) {
             return self.end(e);
@@ -603,6 +624,17 @@ impl Session {
             }
         }
         lap("write");
+        self.slots[i].clean = j.beside.host.is_some_and(|h| h.clean);
+        if let Some(h) = j.beside.host.filter(|_| self.slots[i].host.is_none()) {
+            let len = h.memory.len() as u64;
+            self.slots[i].brought.retain(|b| b.va + b.len <= h.va || h.va + len <= b.va);
+            // SAFETY: the region is kept beside the buffer, which goes first (`Slot::close`); after an error both stay for good.
+            match unsafe { self.slots[i].ground.wrap(h.va, h.memory.ptr(), len) } {
+                Ok(b) => self.slots[i].host = Some((b, h.memory.clone())),
+                Err(e) => return self.end(kmd(e)),
+            }
+            lap("wrap");
+        }
         if let Err(e) = self.slots[i].target(j.fill, j.before) {
             return self.end(e);
         }
@@ -684,6 +716,10 @@ impl Session {
                 (self.slots[i].into, self.slots[i].onto) = (None, None);
                 return Err(ExecError::Late(why));
             }
+        }
+        if let Some((b, h)) = self.slots[i].host.as_ref().filter(|_| self.slots[i].clean) {
+            if let Err(e) = b.cache_op(smelt_kmd::CacheOp::Clean, h.ptr(), 0, b.size()) { return self.end(kmd(e)) }
+            lap("clean");
         }
         let busy = self.slots.iter().any(|s| matches!(s.state, State::Flying(..)));
         // Those still on their way; the others are done.
@@ -798,7 +834,7 @@ impl Slot {
         let extra = (settings.tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
         let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, into: None, brought: vec![], tails,
-            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, rest: rest.clone(), last: None, trust: true, source: None, onto: None, drawn: 0, ends: None, unlooked: None, waited_for: false, behind: None, state: State::Free };
+            dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, rest: rest.clone(), last: None, trust: true, source: None, host: None, clean: false, onto: None, drawn: 0, ends: None, unlooked: None, waited_for: false, behind: None, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let r = s.hold(rest, clear).and_then(|()| s.hold(&snap.bufs, clear)).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
             if rest.iter().chain(&snap.bufs).any(is_ts) {
@@ -1172,8 +1208,9 @@ impl Slot {
 
     fn close(self) -> smelt_kmd::Result<()> {
         debug_assert!(matches!(self.state, State::Free));
-        let Slot { ground, held, target, source, into, onto, brought, .. } = self;
-        drop((held, source, into, brought));
+        let Slot { ground, held, target, source, host, into, onto, brought, .. } = self;
+        // The buffer before the memory it maps.
+        drop((held, source, host, into, brought));
         // SAFETY: the slot is free, so its last job is done, and `held` and `tails`, the borrowers, are gone.
         let r = unsafe { ground.close() };
         if r.is_err() {
@@ -2679,6 +2716,39 @@ pub(crate) mod tests {
             assert_eq!(w.kicks.last().unwrap().after, if fences { vec![w.kicks.len() - 2] } else { vec![] });
             drop(w);
         }
+    }
+
+    /// Memory of the process's own under a job that was cut out of it: at the kick the job reads there what the process wrote last, in `ask` too; it is mapped once for all jobs that name it, and
+    /// anew where other memory takes the place.
+    #[test]
+    fn a_job_reads_the_processs_own_memory() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        const AT: u64 = crate::uipass::DATA;
+        let (d, whole) = &jobs[0];
+        let len = whole.bufs.iter().filter(|b| b.va >= AT && b.va < AT + 0x100_0000).map(|b| b.va + 4 * b.words.len() as u64 - AT).max().unwrap();
+        let cut = crate::uireplay::without(whole, AT, len).unwrap();
+        let bytes = crate::uireplay::held(whole, AT, len as usize).unwrap();
+        let (w, open) = world();
+        let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 1, tails: true, look: true, append: false, timelines: false, fences: false });
+        let (a, b) = (Arc::new(pages(len as usize).unwrap()), Arc::new(pages(len as usize).unwrap()));
+        // SAFETY: `len` bytes of their own, and no job runs.
+        let fill = |r: &HostRegion, x: &[u8]| unsafe { std::ptr::copy_nonoverlapping(x.as_ptr(), r.ptr(), x.len()) };
+        let zeros = vec![0; len as usize];
+        let wraps = || w.lock().unwrap().kinds.iter().filter(|k| **k == (22, 0)).count();
+        let mut go = |r: &Arc<HostRegion>, x: &[u8], clean: bool| {
+            let ask = || { fill(r, x); Ok(()) };
+            let t = s.submit(&open, &Job { desc: d, snap: &cut, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false,
+                beside: Beside { host: Some(Host { va: AT, memory: r, clean }), ask: Some(&ask), ..Beside::default() } }).unwrap();
+            assert!(at(&w.lock().unwrap().kicks.last().unwrap().memory, AT, len as usize).unwrap() == x);
+            s.wait(t).unwrap();
+            s.release(t);
+        };
+        for (r, x, clean) in [(&a, &zeros, true), (&a, &bytes, false), (&a, &zeros, false), (&b, &bytes, true), (&a, &bytes, true)] { go(r, x, clean) }
+        assert_eq!(wraps(), 4, "the target; and a, b, a");
+        // The job that has all of its memory itself takes the place back.
+        let t = s.submit(&open, &Job { desc: d, snap: whole, fill: Some(0x5a), before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside::default() }).unwrap();
+        assert!(at(&w.lock().unwrap().kicks.last().unwrap().memory, AT, len as usize).unwrap() == bytes);
+        s.wait(t).unwrap();
     }
 
     /// Jobs that draw into the target of the one before, over what it drew: a row of three in one memory, given to the kernel at once or one by one. What would break the

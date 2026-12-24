@@ -125,6 +125,28 @@ pub fn held(s: &Snapshot, va: u64, len: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Where the pass's own buffers (vertices, indices, constants) lie in a job of `uipass`: from [`uipass::DATA`] to the first picture behind them, whole pages. Refused if the job has none, or not all of it.
+pub fn buffers(s: &Snapshot) -> Result<(u64, u64), String> {
+    let no = |e: &str| format!("refused: own-buffers: {e}");
+    let end = s.bufs.iter().filter(|b| (uipass::DATA..uipass::DATA + uipass::DATA_MOST).contains(&b.va)).map(|b| b.va + 4 * b.words.len() as u64).max().ok_or_else(|| no("the job has no such memory"))?;
+    let entries = held(s, IMAGES + 0x20 * IMAGE_FIRST as u64, 0x1000 - 0x20 * IMAGE_FIRST as usize).ok_or_else(|| no("no image entries"))?;
+    let word = |e: &[u8], i: usize| u32::from_le_bytes([e[4 * i], e[4 * i + 1], e[4 * i + 2], e[4 * i + 3]]);
+    let pictures = entries.chunks_exact(0x20).filter(|e| e.iter().any(|&b| b != 0)).map(|e| word(e, 2) as u64 | (word(e, 3) as u64 & 0xff) << 32);
+    let end = pictures.filter(|a| (uipass::DATA..end).contains(a)).min().unwrap_or(end);
+    if end == uipass::DATA || end % 0x1000 != 0 { return Err(no(&format!("they end at {end:#x}"))) }
+    held(s, uipass::DATA, (end - uipass::DATA) as usize).ok_or_else(|| no("a hole in them"))?;
+    Ok((uipass::DATA, end - uipass::DATA))
+}
+
+/// The pairs of words in `bytes` that could be an address of the job's own memory, as it is or as it is pushed (less 2^31): (byte, value). A job whose buffers are to be seen half old and half new
+/// must have none.
+pub fn addresses(bytes: &[u8], s: &Snapshot, d: &Desc) -> Vec<(usize, u64)> {
+    let reserved = crate::pvrexec::reserved(d);
+    let ours = |a: u64| s.bufs.iter().any(|b| b.va <= a && a < b.va + 4 * b.words.len() as u64) || reserved.iter().any(|r| r.0 <= a && a < r.0 + r.1);
+    let pair = |i: usize| u64::from_le_bytes(std::array::from_fn(|k| bytes[i + k]));
+    (0..bytes.len().saturating_sub(7)).step_by(4).map(|i| (i, pair(i))).filter(|&(_, v)| ours(v) || ours(v.wrapping_add(1 << 31))).collect()
+}
+
 /// The second job of a chain, ready: nothing has been sent, and every refusal is behind it.
 pub struct Second {
     pub desc: Desc,

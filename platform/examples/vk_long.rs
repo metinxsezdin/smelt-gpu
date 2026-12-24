@@ -27,6 +27,9 @@
 // our limit: a job of ours has 5 ms and takes 1.3 alone, so what keeps the GPU for less does it no harm. After 30 s without such two seconds the program says so, and nothing of ours is sent.
 // It shows what was, not what comes. Two quiet seconds say nothing of somebody who holds the GPU every five or ten: the late passes are listed with their moments and the times between them. And
 // a job of ours that is late after a quiet gauge shows that this gauge is not the right one either; that is then what the run found.
+// vkl4 (2026-12-24): NOT QUIET, by the gauge's own fault: it counted from the return of the call, one pass came out as -2,589 us, and against that shortest one every other was late. Read with that in
+// mind its list says: 88 passes of 2 to 10 ms in the first 5.3 s, while the lock screen that the run's own preparation had woken was lit, and none in the 24 s after. It counts from before the call
+// now, and the run waits for a dark screen first (dark.sh).
 // Rounds of about 5, 20 and 66 ms, each only after a good one, each as long as the speed of the one before says. How long the first queue really stood is measured, and a round counts only from
 // 3, 14 and 60 ms on: less says nothing about 60. The first that is not good ends the program, and nothing is freed. No retry.
 //
@@ -179,7 +182,7 @@ mod vulkan {
     #[derive(Clone, Copy)]
     pub struct Ready { queue: usize, command: vk::CommandBuffer, fence: vk::Fence, semaphore: vk::Semaphore }
     /// A submit: when it returned, when its fence's file was there, and that; None: it was done by then.
-    pub struct Sent { pub at: u64, pub asked: u64, pub file: Option<OwnedFd>, of: Ready }
+    pub struct Sent { pub from: u64, pub at: u64, pub asked: u64, pub file: Option<OwnedFd>, of: Ready }
 
     /// Memory of a test: made, bound, never freed.
     pub struct Memory { buffer: vk::Buffer, map: *mut u32 }
@@ -399,6 +402,7 @@ mod vulkan {
         }
 
         /// Sends it, behind `after` if there is one. Nothing is waited for.
+        /// `from` and `at`: just before the call that sends it, and after it. What a submit took counts from `from`: the call may take milliseconds, and the GPU be done before it returns (vkl4: -2,589 us).
         pub fn send(&self, r: Ready, after: Option<OwnedFd>) -> Result<Sent, String> {
             let (waits, stages, commands) = ([r.semaphore], [vk::PipelineStageFlags::ALL_COMMANDS], [r.command]);
             let mut submit = vk::SubmitInfo::default().command_buffers(&commands);
@@ -411,11 +415,12 @@ mod vulkan {
                     let _ = file.into_raw_fd();
                     submit = submit.wait_semaphores(&waits).wait_dst_stage_mask(&stages);
                 }
+                let from = smelt_kmd::transport::monotonic_ns();
                 self.device.queue_submit(self.queues[r.queue].0, &[submit], r.fence).map_err(e("vkQueueSubmit"))?;
                 let at = smelt_kmd::transport::monotonic_ns();
                 let fd = self.fence_fd.get_fence_fd(&vk::FenceGetFdInfoKHR::default().fence(r.fence).handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD)).map_err(e("vkGetFenceFdKHR"))?;
                 // -1 is the specification's word for "done already".
-                Ok(Sent { at, asked: smelt_kmd::transport::monotonic_ns(), file: (fd >= 0).then(|| OwnedFd::from_raw_fd(fd)), of: r })
+                Ok(Sent { from, at, asked: smelt_kmd::transport::monotonic_ns(), file: (fd >= 0).then(|| OwnedFd::from_raw_fd(fd)), of: r })
             }
         }
 
@@ -488,7 +493,7 @@ fn look_at_the_clock() -> Result<i32, (i32, String)> {
         std::thread::sleep(std::time::Duration::from_millis(pause));
         let before = uiclock::now();
         let s = vk.send(if copies == 1 { vk.ordinary(0)? } else { vk.busy(copies, false)? }, None)?;
-        let us = (done_at(&kernel, &s)? as i64 - s.at as i64) / 1000;
+        let us = (done_at(&kernel, &s)? as i64 - s.from as i64) / 1000;
         let c = (pause, copies, us, before, uiclock::now());
         vk.idle()?;
         all.push(c);
@@ -534,7 +539,7 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
         vk.put(0, i, old);
         vk.put(1, i, old ^ 0x0080_8080);
     }
-    let sync = |r: vulkan::Ready| -> Result<i64, String> { let s = vk.send(r, None)?; let t = done_at(&kernel, &s)?; vk.idle()?; let us = (t as i64 - s.at as i64) / 1000; vk.free(s); Ok(us) };
+    let sync = |r: vulkan::Ready| -> Result<i64, String> { let s = vk.send(r, None)?; let t = done_at(&kernel, &s)?; vk.idle()?; let us = (t as i64 - s.from as i64) / 1000; vk.free(s); Ok(us) };
     let job = Ours { desc, snap, from: [(va, picture(1, vk.sampled.1.as_raw_fd(), uireplay::PAGES))], into: vk.target.1.as_raw_fd() };
 
     let (began, mut passes) = (std::time::Instant::now(), Vec::new());
