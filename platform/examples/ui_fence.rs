@@ -68,8 +68,8 @@ fn run() -> Result<i32, (i32, String)> {
         return Err(u("refused: fence-nothing: Vulkan's pass changed no pixel, so an earlier picture would look like a drawn one".into()));
     }
     let shown = uireplay::second(&mut make()?, &Snapshot::load_tri(Path::new(display)).map_err(u)?, &mut say).map_err(u)?;
-    let mut chain = vec![Link { desc: &known.desc, job: &first, source: None, before: before.as_deref() }];
-    chain.extend((1..links).map(|_| Link { desc: &shown.desc, job: &shown.job, source: Some(shown.va), before: None }));
+    let mut chain = vec![Link { desc: &known.desc, job: &first, source: None, before: before.as_deref(), into: None }];
+    chain.extend((1..links).map(|_| Link { desc: &shown.desc, job: &shown.job, source: Some(shown.va), before: None, into: None }));
     std::fs::create_dir_all(out).map_err(|e| u(e.to_string()))?;
 
     let ways: &[Wait] = if control { &[Wait::Cpu, Wait::None, Wait::Gpu] } else { &[Wait::Cpu, Wait::Gpu] };

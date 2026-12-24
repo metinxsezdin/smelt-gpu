@@ -11,7 +11,7 @@ use smelt_cmd::snap::Snapshot;
 use crate::iosgpu::UNWRITTEN;
 use crate::pvrexec::{ExecError, PvrExecutor};
 use crate::uireplay::{BYTES, PAGES, ROW};
-use crate::uisession::{Ends, Job, Settings, Source};
+use crate::uisession::{Beside, Ends, Job, Settings, Source};
 
 /// One job of the chain. `source`: where the target of the one before it goes; None for the first.
 pub struct Link<'a> {
@@ -20,6 +20,8 @@ pub struct Link<'a> {
     pub source: Option<u64>,
     /// The earlier picture of a pass that loads: rows of 3120 bytes.
     pub before: Option<&'a [u8]>,
+    /// It draws into this dma-buf, whole and as large as the target, not into the session's memory: for another driver to read. Its picture is not among [`Ran::pictures`] (empty).
+    pub into: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,12 +71,13 @@ pub fn run_with(exec: &PvrExecutor, links: &[Link], wait: Wait, behind: &mut dyn
     exec.ui_with(settings(wait));
     let lay = |l: &Link, last: Option<u64>, wait: Wait| -> Result<u64, ExecError> {
         let after: Vec<u64> = last.into_iter().filter(|_| wait != Wait::None).collect();
-        exec.ui_lay(&Job { desc: l.desc, snap: l.job, fill: Some(UNWRITTEN), before: l.before.map(|b| (b, ROW, l.desc.target.row_pitch() as usize)), after: &after, anew: false,
-            changes: None, source: l.source.zip(last).map(|(va, job)| Source { va, len: PAGES, job }), onto: None, unordered: wait == Wait::None, beside: Default::default() })
+        exec.ui_lay(&Job { desc: l.desc, snap: l.job, fill: l.into.is_none().then_some(UNWRITTEN), before: l.before.map(|b| (b, ROW, l.desc.target.row_pitch() as usize)), after: &after, anew: false,
+            changes: None, source: l.source.zip(last).map(|(va, job)| Source { va, len: PAGES, job }), onto: None, unordered: wait == Wait::None, beside: Beside { into: l.into, ..Default::default() } })
     };
     if wait != Wait::Cpu {
         let mut held: Vec<u64> = Vec::new();
-        for l in links.iter().take(SLOTS) {
+        // One with a target of another's has a slot of its own kind, made as it is laid out, before the first kick.
+        for l in links.iter().take(SLOTS).filter(|l| l.into.is_none()) {
             let t = lay(l, held.last().copied(), Wait::Cpu)?;
             exec.ui_kick(t, None)?;
             exec.ui_wait(t)?;
@@ -84,10 +87,11 @@ pub fn run_with(exec: &PvrExecutor, links: &[Link], wait: Wait, behind: &mut dyn
     }
     let mut ran = Ran::default();
     let mut flying: std::collections::VecDeque<u64> = Default::default();
+    let mut foreign = links.iter().map(|l| l.into.is_some());
     let mut take = |flying: &mut std::collections::VecDeque<u64>| -> Result<(), ExecError> {
         let Some(t) = flying.pop_front() else { return Ok(()) };
         exec.ui_wait(t)?;
-        ran.pictures.push(exec.ui_picture(t, BYTES)?);
+        ran.pictures.push(if foreign.next() == Some(true) { Vec::new() } else { exec.ui_picture(t, BYTES)? });
         ran.ends.push(exec.ui_ends(t));
         exec.ui_release(t);
         Ok(())
