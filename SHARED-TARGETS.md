@@ -449,6 +449,19 @@ ours, which is then never used again. iOS shows Vulkan's picture either way. The
 
 *What Metal's rule allows:* a pixel such a pass does not draw is undefined, so any value is right there. What it does not make right is a picture of another app's, left in the buffer from the landing before. So: a landing of such a pass only where a picture by copies has shown that it writes every pixel, or into a buffer cleared first. Sizes that iOS clears (all logs): 178x208 689 times, 68x72 567, 34x36 373, 224x336 249; most of them read a level or an RGBA16F picture that is not shared and was drawn just before, so they need `SMELT_SHARED_FRESH=1` too.
 
+**The next sizes, by counting** (`pvr/sh/landsizes.py fresh2`; the runs with landings leave the passes they set aside out of that list, so fresh2, the same way without landings, is the count; 24 of 412 kinds are named, 89 % of the passes). Of 132,821 passes that load nothing, into BGRA8 images that are neither shared nor drawables: 84 % cleared, 10 % DontCare, 6 % of a size we never submitted (16x7).
+| size | passes | load | reads (by our dumps; for the levels of 512x224 and 104x32 inferred from the 68x72 chain) |
+|---|---|---|---|
+| 178x208 | 9,686 | cleared | the chain of 68x72, drawn just before |
+| 126x126 | 9,629 | DontCare | the 780x1740 screen alone, which is shared |
+| the levels of 512x224, 6 of them | 7,806 each | cleared | the level before, or an RGBA16F picture |
+| the levels of 68x72, 4 of them | about 9,100 each | cleared | the same; level 0 a 42x46 of RGBA16F or BGRA8 |
+| the levels of 104x32, 3 of them | about 8,800 each | cleared | the same |
+| 164x164 | 3,494 | DontCare | not dumped; its neighbour 174x174, with the same programs, the screen alone |
+**So the two that read nothing but the shared screen are the two that say DontCare.** Every cleared one reads something Vulkan drew just before it and needs a copy ahead (`SMELT_SHARED_FRESH=1`). Order: 126x126, 164x164, then 68x72 with fresh copies.
+
+*The coordinator's form for DontCare:* for a landing the target is drawn as one that clears to zero. iDroid's half needs nothing for it, by reading: `lands` asks for "not loaded", the record tells Smelt the load action, a landing takes the level from undefined and covers all of it, and passes that render a part are refused. One thing for the compare: a pixel the pass leaves out is anything in Vulkan's picture and zero in ours.
+
 ### 8. What step3k says (2026-12-24 [phone]: home, then Settings; 312,644 passes)
 **All of it is in heaps, as the recording had it:** of 234,149 passes into targets that are not shared 218,677 (93 %) lie in heaps, 154,135 of them (66 %) in bytes that other textures have too. The display's own (15,452) are the rest.
 | Settings, from its first chain of 6 levels on (13,468 frames, 21.6 passes each) | Passes a frame | Of all passes |
