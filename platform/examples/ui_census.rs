@@ -1,6 +1,6 @@
 //! ui_census: every render pass of an iOS recording asked of `uilive::plan`, and why it says no.
 //!
-//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared] [--repeat] [--frames]
+//!   cargo run --release --offline --features hybrid,ui --example ui_census -- RUN_DIR PROFILE.json [--since-frame 1245] [--shared] [--repeat] [--frames] [--rows]
 //!
 //! RUN_DIR: a call recording with its metallibs (`m0/*.m2vr`, `blobs/`; ~/idroid-m0/run1). Guest data, never in git; this prints counts and
 //! names only. PROFILE.json: a device profile of metal2vulkan (`metal2vulkan-validation/profiles`), for the pipelines' push blocks.
@@ -9,6 +9,7 @@
 //! again, until it says yes: that gives the whole set of reasons of a pass. "alone": the passes whose set is that reason only.
 //! With `--features levels` passes that draw into a mip level are asked of `plan` too, as iDroid with `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` offers them.
 //! With `--features half` those into RGBA16F too (`$PVRSP/hybrid/half/half-reims-vgpu.diff`).
+//! `--rows`: no sums, but a line for each command buffer with the order of its passes and what lies between them, and one for each pass: `pvr/sh/rows.py` reads them.
 //! Not seen here: what only the phone's compile of a pipeline tells (`vcown::find_programs`, `Pipes::add`), and what needs the buffers' bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -201,6 +202,9 @@ struct RecFnOf { library: String, f: Arc<RecFn> }
 /// The recording's objects, as far as a pass names them.
 #[derive(Default)]
 struct World {
+    /// By command buffer, in the order they began: `p7` a render pass (by [`Pass::began`]), `event`, `blit`, `compute`.
+    order: Vec<(u64, Vec<String>)>,
+    encoders: usize,
     libraries: HashMap<u64, String>,
     functions: HashMap<u64, RecFnOf>,
     pipelines: HashMap<u64, Arc<RecPipeline>>,
@@ -273,6 +277,8 @@ struct Pass {
     hidden: Option<&'static str>,
     /// Each texture's writes before the pass ([`World::writes`]).
     writes: HashMap<u64, (u64, &'static str)>,
+    /// Its number among all encoders of the recording, in the order they began.
+    began: usize,
 }
 
 /// Every render pass of the recording, as the offload hook records one.
@@ -322,6 +328,16 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     fresh.into_iter().for_each(|t| { e.writes.insert(t, w.content(t)); });
                 }
                 (late, since) = (vec![], out.len());
+            }
+            let what = match sel.as_str() {
+                "renderCommandEncoderWithDescriptor:" => { w.encoders += 1; Some(format!("p{}", w.encoders - 1)) }
+                s if s.starts_with("encodeWaitForEvent") || s.starts_with("encodeSignalEvent") => Some("event".into()),
+                s if s.starts_with("blitCommandEncoder") => Some("blit".into()),
+                s if s.starts_with("computeCommandEncoder") => Some("compute".into()),
+                _ => None,
+            };
+            if let Some(what) = what {
+                match w.order.iter_mut().rev().take(64).find(|x| x.0 == on) { Some(x) => x.1.push(what), None => w.order.push((on, vec![what])) }
             }
             match sel.as_str() {
                 "m2v.present" => frame += 1,
@@ -471,7 +487,7 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     if let Some(c) = rec.colors.iter().find(|c| c.index == 0) && !rec.textures.get(&c.texture).is_some_and(|t| offload::bytes_per_pixel(t.pixel_format).is_some() || cfg!(feature = "half") && t.pixel_format == 115) {
                         hidden = hidden.or(Some("a format"));
                     }
-                    open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden, writes: HashMap::new() });
+                    open.insert(made_id, Pass { frame, rec, depth: d.iter().any(|c| c.0 == 99), hidden, writes: HashMap::new(), began: w.encoders - 1 });
                 }
                 s if s.starts_with("copyFrom") && s.contains(":toTexture:") => {
                     let at = s.split(':').position(|x| x == "toTexture").unwrap();
@@ -913,6 +929,9 @@ fn main() {
     if a.iter().any(|x| x == "--sources") {
         return copied(&w, &used, sampled);
     }
+    let by_rows = a.iter().any(|x| x == "--rows");
+    // Of every pass of the recording: the row's reader says itself which it wants. The host's own is named.
+    let used = if by_rows { all.iter().collect() } else { used };
     struct Row { sort: usize, draws: u64, first: Option<String>, all: BTreeSet<String>, detail: Vec<(String, String)> }
     let rows: Vec<Row> = used.iter().map(|p| {
         let c0 = p.rec.colors.iter().find(|c| c.index == 0);
@@ -965,8 +984,17 @@ fn main() {
         if let Some(what) = p.hidden { row.all.insert(format!("hook: not offered, colour 0 is {what}")); }
         if p.depth { row.all.insert("(has a depth attachment)".into()); }
         row.first = row.detail.first().map(|x| x.0.clone());
+        if by_rows {
+            let t0 = c0.and_then(|c| p.rec.textures.get(&c.texture).map(|t| (c.texture & 0xffff_ffff, t)));
+            println!("PASS\t{}\t{}\t{}\t{t}\t{}\t{load}\t{}\t{}", p.began, p.frame, row.draws, t0.map_or("-".into(), |(id, t)| format!("{id} {}x{} f{} L{} l{} s{}", t.width, t.height, t.pixel_format, t.mipmap_level_count, p.rec.level, t.sample_count)),
+                if own(p) { "host" } else { "ios" }, row.all.iter().cloned().collect::<Vec<_>>().join("|"));
+        }
         row
     }).collect();
+    if by_rows {
+        for (b, o) in &w.order { println!("BUFFER\t{b}\t{}", o.join(" ")) }
+        return;
+    }
     {
         // The large passes: what they ask of the parameter memory at 16 output words a corner (no compile is at hand), and which nothing else stops.
         println!("== over 1000 triangles: step, passes, refused by nothing else, too much for uipass's bounds; most bytes of corners, most tiles");
