@@ -223,7 +223,7 @@ pub fn show(kicker: &mut ReplayKicker, s: &Second, picture: Arc<HostRegion>) -> 
     if picture.len() as u64 != PAGES {
         return Err(Step::Refuse(format!("chain-source: a picture of {:#x} bytes", picture.len())));
     }
-    kicker.kick_beside(&s.desc, &s.job, Vec::new(), &[(s.va, picture)], &[], None, None, None)
+    kicker.kick_beside(&s.desc, &s.job, Vec::new(), &[(s.va, picture)], &[], None, None, None, None)
 }
 
 /// How many pixels two pictures differ in.

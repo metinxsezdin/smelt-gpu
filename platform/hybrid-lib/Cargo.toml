@@ -23,6 +23,7 @@ half = ["ui", "smelt-platform/half"]
 planes = ["ui", "smelt-platform/planes"]
 depth = ["ui", "smelt-platform/depth"]
 astc = ["ui", "smelt-platform/astc"]
+landing = ["turn", "half", "smelt-platform/landing"]
 
 [dependencies]
 reims-vgpu-c = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/reims-vgpu/crates/reims-vgpu-c", default-features = false }
