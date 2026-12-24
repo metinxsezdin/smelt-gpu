@@ -1,0 +1,12 @@
+#version 450
+// row.frag as a dispatch.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D dst;
+layout(push_constant) uniform P { vec2 size; } p;
+void main() {
+  if (any(greaterThanEqual(gl_GlobalInvocationID.xy, uvec2(p.size)))) return;
+  vec2 at = (vec2(gl_GlobalInvocationID.xy) + 0.5) / p.size; vec4 s = vec4(0);
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) s += textureLod(src, at + vec2(x, y) * 1.5 / p.size, 0.0);
+  imageStore(dst, ivec2(gl_GlobalInvocationID.xy), s / 9.0 + vec4(1, 1, 1, 0) / 255.0);
+}
