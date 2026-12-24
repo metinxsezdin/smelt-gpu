@@ -16,12 +16,17 @@
 //! - `SMELT_UI_FROM` (0): no pass is drawn before this many were seen. The first ones are the boot logo's, all grey.
 //! - `SMELT_UI_MIPS=1`: once a clearing pass came out equal, only passes whose samplers read a texture's levels are drawn (`uimips`). They are drawn
 //!   without it too, among all others. Needs iDroid's hook to copy every level (`$PVRSP/hybrid/mips`); else the first is refused and no other asked for.
+//! - `SMELT_UI_CHAIN=1`: a pass into a level that reads the level before of the same texture gets that level alone, as a plain picture (`uichain`). With `SMELT_UI_MIPS=1` these count as
+//!   passes that read levels.
 //! - `SMELT_UI_ASTC=1` (feature `astc`): also passes that sample an ASTC 4x4 texture (204), compared by copies only.
+//! - `SMELT_UI_XR=1`: also passes that sample a texture of ten bits a channel (`MTLPixelFormatBGR10_XR`, 554), compared by copies only. Needs iDroid's hook to copy it
+//!   (`$PVRSP/hybrid/xr`).
 //! - `SMELT_UI_LINES=1`: also passes with lists of lines and points, by the one function iOS draws them with, compared by copies only. A pass is cut where lines begin or
 //!   end ([`uipass::parts`]), and each part is a submit.
 //! - `SMELT_UI_DEPTH=1` (feature `depth`): also passes with a depth and stencil buffer that is cleared and not stored, compared by copies only.
 //! - `SMELT_UI_HALF=1` (feature `half`): also passes into RGBA16F, and once a clearing pass came out equal only those. One that loads waits for an
-//!   equal one that clears, and needs `reload0_rgba16f.bin` beside pm4's files. Compared bit for bit ([`difference_half`]).
+//!   equal one that clears, and needs `reload0_rgba16f.bin` beside pm4's files. Compared bit for bit ([`difference_half`]). `also`: beside all others, not only those.
+//! - `SMELT_UI_PART=1` (feature `turn`): also passes that state a size smaller than their target's ([`PassRecord::part`]), compared by copies only.
 //! - `SMELT_UI_SHARED=1`: a pass that came out equal once more with iOS's own textures in place (`uishared`).
 //! - `SMELT_UI_TURN=beside|into` (feature `turn`, with `SMELT_SHARED_TURN=1|instead`): a pass whose shape came out equal by copies gets a turn
 //!   with iOS's own pictures while Vulkan waits (`turn`): compared in memory of ours; `into`: once that was equal too, drawn into iOS's image,
@@ -54,7 +59,7 @@ use crate::hybrid::Step;
 use crate::iosgpu::{IosBase, ReplayKicker};
 use crate::pushbind::{Kind, Push, Stage};
 use crate::sync::FenceWait;
-use crate::uimips;
+use crate::{uichain, uimips};
 use crate::uisession::{self, lap};
 use crate::uiqueue;
 use crate::uipass::{self, Bind, Pipe, Pipes, Reload, Sampler, Texture, BGRA8, RGBA16F, RGBA8, TARGET, WIDE};
@@ -100,11 +105,18 @@ pub struct Plan {
     pub tests: Vec<uipass::Test>,
     /// It samples an ASTC texture.
     pub astc: bool,
+    /// It samples one of ten bits a channel.
+    pub ten: bool,
+    /// It renders this much of its target alone, from the first pixel on. One that loads is planned at the target's size, its draws cut to the part: the rest is
+    /// loaded and stored as it was. One that clears is planned at the part's size, for its clear reaches no further.
+    pub part: Option<(u32, u32)>,
     pub buffers: Vec<u64>,
     /// The texture, its word, its swizzle.
     pub textures: Vec<(u64, u32, [u32; 4])>,
     /// The levels of each that the pass's samplers may read: 1, or all it has.
     pub levels: Vec<u32>,
+    /// What it reads of its own texture is one level, given to it as a plain picture (`uichain`).
+    pub one: Option<uichain::One>,
     pub samplers: Vec<(RecSampler, [u64; 3])>,
     /// What the run counts as the same pass again.
     pub shape: String,
@@ -215,7 +227,10 @@ fn target_level(rec: &PassRecord) -> u32 {
 }
 
 /// Whether we can draw `rec`, and as what. No bytes are read.
-pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
+pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> { plan_with(rec, sampled, uichain::wanted()) }
+
+/// `chain`: of its own texture a pass into a level gets the level before alone (`uichain`).
+fn plan_with(rec: &PassRecord, sampled: Sampled, chain: bool) -> Result<Plan, No> {
     let mut colors = rec.colors.clone();
     colors.sort_by_key(|c| c.index);
     let formats: Vec<(u64, u64)> = colors.iter().map(|c| (c.index, rec.textures.get(&c.texture).map_or(0, |t| t.pixel_format))).collect();
@@ -250,12 +265,22 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     if width == 0 || height == 0 || width > WIDE.0 as u64 || height > WIDE.1 as u64 {
         return no("ui-size", format!("{width}x{height}"));
     }
-    let (width, height) = (width as u32, height as u32);
-    // It neither clears nor draws outside that. We would: `uipass` knows the target's own size alone. Told by iDroid with the changes the feature `turn` stands for.
+    let (mut width, mut height) = (width as u32, height as u32);
+    // It neither clears nor draws outside that. Told by iDroid with the changes the feature `turn` stands for.
     #[cfg(feature = "turn")]
-    if let Some((w, h)) = rec.part {
-        return no("ui-part", format!("renders {w}x{h} of {width}x{height}, load action {}", c0.load));
+    let part = rec.part.map(|(w, h)| (u32::try_from(w).unwrap_or(u32::MAX), u32::try_from(h).unwrap_or(u32::MAX)));
+    #[cfg(not(feature = "turn"))]
+    let part: Option<(u32, u32)> = None;
+    if let Some((w, h)) = part {
+        let what = format!("renders {w}x{h} of {width}x{height}, load action {}", c0.load);
+        if w == 0 || h == 0 || w > width || h > height { return no("ui-part", what) }
+        if level > 0 { return no("ui-part", format!("{what}, of a level")) }
+        #[cfg(feature = "depth")]
+        if rec.depth.is_some() || rec.stencil.is_some() { return no("ui-part", format!("{what}, with a depth buffer")) }
+        if c0.load != LOAD { (width, height) = (w, h) }
     }
+    // What a draw can reach.
+    let (right, bottom) = part.unwrap_or((width, height));
     if c0.store != 1 || colors[1..].iter().any(|c| c.store != 0) {
         return no("ui-store", format!("store actions {:?}", colors.iter().map(|c| c.store).collect::<Vec<_>>()));
     }
@@ -267,7 +292,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         return no("ui-clear-colour", format!("{:?}", colors.iter().map(|c| c.clear.map(f64::from_bits)).collect::<Vec<_>>()));
     };
 
-    let mut out = Plan { width, height, level, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, clear, pipelines: vec![], draws: vec![], depth: None, tests: vec![], astc: false, buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
+    let mut out = Plan { width, height, level, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, clear, pipelines: vec![], draws: vec![], depth: None, tests: vec![], astc: false, ten: false, part, buffers: vec![], textures: vec![], levels: vec![], one: None, samplers: vec![], shape: String::new() };
     #[cfg(feature = "depth")]
     { out.depth = depth(rec, (width as u64, height as u64))?; }
     #[cfg(feature = "depth")]
@@ -277,7 +302,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let mut buffers: HashMap<(Stage, u64), (u64, u64)> = HashMap::new();
     let mut textures: HashMap<u64, u64> = HashMap::new();
     let mut samplers: HashMap<u64, (RecSampler, [u64; 3])> = HashMap::new();
-    let mut scissor = Rect { x: 0, y: 0, w: width, h: height };
+    let mut scissor = Rect { x: 0, y: 0, w: right, h: bottom };
     let mut viewport = Ok((width, height));
     let target = uipass::target_for(width, height);
     let (mut cull, mut front) = (0, 0);
@@ -329,8 +354,8 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
                 continue;
             }
             RecCmd::Scissor([x, y, w, h]) => {
-                let (x, y) = ((*x).min(width as u64), (*y).min(height as u64));
-                scissor = Rect { x: x as u32, y: y as u32, w: (*w).min(width as u64 - x) as u32, h: (*h).min(height as u64 - y) as u32 };
+                let (x, y) = ((*x).min(right as u64), (*y).min(bottom as u64));
+                scissor = Rect { x: x as u32, y: y as u32, w: (*w).min(right as u64 - x) as u32, h: (*h).min(bottom as u64 - y) as u32 };
                 continue;
             }
             RecCmd::CullMode(m) => { cull = *m; continue }
@@ -441,6 +466,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         }
         // Which sampler goes with which texture the description does not say.
         for i in mips.into_iter().filter(|_| mipmapped) {
+            if chain && level > 0 && out.textures[i].0 == c0.texture { continue }
             let t = &rec.textures[&out.textures[i].0];
             let n = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);
             if let Some(why) = uimips::refusal(n(t.pixel_format), n(t.width), n(t.height), n(t.mipmap_level_count)) {
@@ -479,10 +505,14 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         out.pipelines = kept.iter().map(|&i| Arc::clone(&out.pipelines[i])).collect();
         for d in &mut out.draws { d.pipe = kept.iter().position(|&i| i == d.pipe).unwrap_or(d.pipe) }
     }
+    if chain && level > 0 && let Some(i) = out.textures.iter().position(|t| t.0 == c0.texture) {
+        if uipass::split(&out.draws) { return no("ui-chain-parts", "a pass of the chain in several parts") }
+        out.one = Some(uichain::one(level, i, &out.draws, |p| fragment(&out.pipelines[p]))?);
+    }
     let mut names: Vec<String> = out.pipelines.iter().map(|p| format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()))).collect();
     names.sort();
     names.dedup();
-    let levels = if out.levels.iter().any(|&l| l > 1) { " levels" } else { "" };
+    let levels = if out.levels.iter().any(|&l| l > 1) { " levels" } else if out.one.is_some() { " one level" } else { "" };
     let drawn = if level > 0 { " into a level" } else { "" };
     let half = if t0.pixel_format == RGBA16F { " half" } else { "" };
     let wide = if target == WIDE { " wide" } else { "" };
@@ -491,10 +521,13 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let kind = |t: Topology, name: &'static str| if out.draws.iter().any(|d| d.topology == t) { name } else { "" };
     let (lines, points) = (kind(Topology::Lines, " lines"), kind(Topology::Points, " points"));
     let deep = if out.depth.is_some() { " depth" } else { "" };
+    let some = if out.part.is_some() { " part" } else { "" };
     out.astc = out.textures.iter().any(|t| rec.textures[&t.0].pixel_format == uipass::ASTC as u64);
     let blocks = if out.astc { " astc" } else { "" };
-    out.shape = format!("{} {} atts={}{levels}{two}{lines}{points}{drawn}{half}{wide}{deep}{blocks}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
-    // The read comes at once, so its size is limited before it.
+    out.ten = out.textures.iter().any(|t| rec.textures[&t.0].pixel_format == uipass::TEN_BITS as u64);
+    let xr = if out.ten { " xr" } else { "" };
+    out.shape = format!("{} {} atts={}{levels}{two}{lines}{points}{drawn}{half}{wide}{deep}{blocks}{xr}{some}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
+    // The read comes at once, so its size is limited before it. A single level counts as the first, which is larger.
     let texels = |t: &RecTexture, levels: u32| if t.pixel_format == uipass::ASTC as u64 { 16 * t.width.div_ceil(4).next_power_of_two() * t.height.div_ceil(4).next_power_of_two() } else if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels, bytes_of(t.pixel_format) as u32)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
     let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().zip(&out.levels).map(|(t, l)| texels(&rec.textures[&t.0], *l)).sum::<u64>();
     if bytes > uipass::DATA_MOST {
@@ -502,6 +535,8 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     }
     Ok(out)
 }
+
+fn fragment(p: &RecPipeline) -> &str { p.fragment.as_ref().map_or("", |f| f.name.as_str()) }
 
 /// Whether this is the function iOS draws lines and points with: all 249 line lists and 235 point draws of the recording, none of its triangles (`ui_census`).
 /// It states a point's size, 1.0. That is asked by name and constants, because nothing the GPU is given tells: metal2vulkan writes a size of 1.0 for a function
@@ -558,6 +593,22 @@ fn proves(barred: bool, changed: Option<u64>, vert: bool) -> bool {
 
 /// `SMELT_UI_ASTC=1`.
 static ASTC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `SMELT_UI_XR=1`.
+static TEN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `SMELT_UI_PART=1`.
+static PART_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Not `SMELT_UI_HALF=also`: once a clearing pass into RGBA16F came out equal, the run is for those alone.
+static HALF_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether a run does without this pass once a clearing pass came out equal: it is for passes with levels (`mips`) or into RGBA16F (`half`) alone, and this is neither.
+fn beside_the_run(levels: bool, half: bool, mips: bool, halves: bool) -> bool {
+    (mips || halves) && !(mips && levels || halves && half)
+}
+
+/// Why a pass into a part of its target is not drawn while they are off.
+fn without_parts(p: &Plan, on: bool) -> Result<(), No> {
+    p.part.filter(|_| !on).map_or(Ok(()), |(w, h)| no("ui-part", format!("renders {w}x{h} of its target, and SMELT_UI_PART is not 1")))
+}
 /// `SMELT_UI_LINES=1`.
 static LINES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -611,7 +662,7 @@ impl Settings {
             triangles: triangle_range(var("SMELT_UI_TRIANGLES").as_deref()),
             from: var("SMELT_UI_FROM").and_then(|v| v.parse().ok()).unwrap_or(0), mips: var("SMELT_UI_MIPS").as_deref() == Some("1"),
             turn: match var("SMELT_UI_TURN").as_deref() { Some("beside") => Some(false), Some("into" | "dry") => Some(true), _ => None }, dry: var("SMELT_UI_TURN").as_deref() == Some("dry"), into: n("SMELT_UI_INTO", 5),
-            half: cfg!(feature = "half") && var("SMELT_UI_HALF").as_deref() == Some("1") }
+            half: cfg!(feature = "half") && var("SMELT_UI_HALF").is_some_and(|v| v == "1" || v == "also") }
     }
 }
 
@@ -834,8 +885,12 @@ impl Ui {
             return false;
         }
         let half = p.format == RGBA16F;
-        if let Err(why) = without_lines(p, lines_on()) {
+        if let Err(why) = without_lines(p, lines_on()).and_then(|()| without_parts(p, PART_ON.load(std::sync::atomic::Ordering::Relaxed))) {
             s.refuse(why);
+            return false;
+        }
+        if p.ten && !TEN_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            s.refuse(No(format!("ui-texture-format:{}", uipass::TEN_BITS), "SMELT_UI_XR is not 1".into()));
             return false;
         }
         if p.astc && !ASTC_ON.load(std::sync::atomic::Ordering::Relaxed) {
@@ -863,7 +918,7 @@ impl Ui {
             s.refuse(No(class.into(), why));
             return false;
         }
-        let levels = p.levels.iter().any(|&l| l > 1);
+        let levels = p.levels.iter().any(|&l| l > 1) || p.one.is_some();
         if (levels || p.level > 0) && s.one_level {
             s.refuse(No("ui-mipmaps".into(), ONE_LEVEL.into()));
             return false;
@@ -873,8 +928,8 @@ impl Ui {
             return false;
         }
         // Some clearing pass has to come out equal before those that load are drawn; then only what the run is for.
-        let what = self.settings.mips || self.settings.half;
-        if s.equal_clears != [0; 2] && (from > 0 && n <= from || what && !(self.settings.mips && levels || self.settings.half && half)) {
+        let halves = self.settings.half && HALF_ALONE.load(std::sync::atomic::Ordering::Relaxed);
+        if s.equal_clears != [0; 2] && (from > 0 && n <= from || beside_the_run(levels, half, self.settings.mips, halves)) {
             s.counts.enough += 1;
             return false;
         }
@@ -954,7 +1009,7 @@ impl Ui {
         let p = plan(rec, self.sampled).ok()?; // `after` counts why
         let mut s = self.state();
         let thin = p.draws.iter().any(|d| matches!(d.topology, Topology::Lines | Topology::Points));
-        if !s.equal_shapes.contains(&p.shape) || p.depth.is_some() || p.astc || thin { // by copies only, so far
+        if !s.equal_shapes.contains(&p.shape) || p.depth.is_some() || p.astc || p.ten || thin { // by copies only, so far
             return None;
         }
         // Whether nothing but a proof keeps this pass from being ours, for the sums.
@@ -1646,14 +1701,15 @@ impl Worker {
             let Some(at) = &mut self.used[i] else { return no("ui-room", "one of its pipelines made room for others since") };
             *at = Instant::now();
         }
+        // Where gpu-host has its frame threads, as our screen threads; to see what the core is worth.
+        if std::env::var("SMELT_UI_CPU").is_ok_and(|v| v == "1") { crate::cpu::place_this_thread("smelt-ui") }
         #[cfg(feature = "turn")]
         if let Some(turn) = t.record.turn.clone() {
             return self.in_turn(t, &turn);
         }
-        // Where gpu-host has its frame threads, as our screen threads; to see what the core is worth.
-        if std::env::var("SMELT_UI_CPU").is_ok_and(|v| v == "1") { crate::cpu::place_this_thread("smelt-ui") }
         uisession::begin();
         let buffers = t.buffers.clone()?;
+        if let Some(one) = p.one { uichain::check(one, &p.draws, |i| fragment(&p.pipelines[i]), &buffers)? }
         let until = Instant::now() + COPY_FOR;
         let copy = |l: Option<&Late>, row: usize, rows: usize, what: &str| -> Result<Vec<u8>, No> {
             let Some(l) = l else { return no("ui-copy", format!("{what}: none asked for")) };
@@ -1672,8 +1728,15 @@ impl Worker {
         };
         let before = if p.load { Some(copy(t.record.before.as_ref(), row, p.height as usize, "colour 0 before the pass")?) } else { None };
         let mut textures = Vec::new();
-        for (&(id, word, swizzle), &levels) in p.textures.iter().zip(&p.levels) {
+        for (i, (&(id, word, swizzle), &levels)) in p.textures.iter().zip(&p.levels).enumerate() {
             let r = &t.record.textures[&id];
+            if let Some(one) = p.one.filter(|o| o.texture == i) {
+                let (Some(l), w, h, bpp) = (r.late.as_ref(), r.width as u32, r.height as u32, bytes_of(r.pixel_format) as u32) else { return no("ui-copy", "its own texture: none asked for") };
+                let all = self.levels(l, (w, h, r.mipmap_level_count as u32, bpp), until)?;
+                let bytes = uimips::level_rows(&all, w, h, one.level, bpp).ok_or_else(|| No("ui-copy".into(), "no such level in the copy".into()))?.to_vec();
+                textures.push(Texture { format: r.pixel_format as u32, swizzle, width: uimips::extent(w, one.level), height: uimips::extent(h, one.level), word, levels, bytes: Arc::new(bytes) });
+                continue;
+            }
             #[cfg(feature = "planes")]
             if r.pixel_format == uipass::TWO_PLANES as u64 {
                 let Some(l) = r.late.as_ref() else { return no("ui-copy", "a texture of two planes: none asked for") };
@@ -1889,7 +1952,7 @@ impl Worker {
                 return Ok(());
             }
         }
-        if d.pixels == 0 && cut.is_none() && crate::uishared::wanted() && size == TARGET && !half {
+        if d.pixels == 0 && cut.is_none() && p.part.is_none() && crate::uishared::wanted() && size == TARGET && !half {
             if let Err(Step::Refuse(e) | Step::Fault(e)) = crate::iosgpu::Kicker::set_format(&mut self.kicker, p.format) {
                 return Err(no_of(&e));
             }
@@ -1969,6 +2032,7 @@ impl Worker {
             s.counts.submitted += 1;
             n = s.counts.submitted;
             say!("submit {n}: turn: pass {} {}x{} {}: {what}; {} draws, {} scissor changes", t.seq, p.width, p.height, p.shape, p.draws.len(), uipass::scissors(&p.draws));
+            uisession::lap("counted");
             Ok(())
         };
         // A vertex program of ours draws beside Vulkan's picture only, never into iOS's own image.
@@ -2149,7 +2213,11 @@ pub fn wanted(mode: offload::Mode) -> bool {
 
 /// Installs it in place of every other executor of the hook. Whatever is missing leaves the hook off: Vulkan alone.
 pub fn install() {
+    crate::uiclock::report();
     let settings = Settings::from_env();
+    TEN_ON.store(std::env::var("SMELT_UI_XR").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
+    PART_ON.store(std::env::var("SMELT_UI_PART").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
+    HALF_ALONE.store(std::env::var("SMELT_UI_HALF").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
     LINES_ON.store(std::env::var("SMELT_UI_LINES").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
     ASTC_ON.store(cfg!(feature = "astc") && std::env::var("SMELT_UI_ASTC").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
     // Only a kept session maps the depth buffer; without one the passes stay refused.
@@ -2296,14 +2364,17 @@ pub(crate) mod tests {
     pub(crate) fn fixed() -> Option<(Arc<RecPipeline>, VendorFound)> { fixed_with(true) }
 
     /// [`fixed`], or one without a texture.
-    fn fixed_with(texture: bool) -> Option<(Arc<RecPipeline>, VendorFound)> {
-        let f = grabs().into_iter().filter(|(n, _)| n.contains("fixed_vert_lph_spc")).find_map(|(_, s)| {
-            let f = crate::vcown::find_programs(&s).ok()?;
+    fn fixed_with(texture: bool) -> Option<(Arc<RecPipeline>, VendorFound)> { fixed_which(texture, |_| true) }
+
+    /// The first whose fields are `right`.
+    fn fixed_which(texture: bool, right: impl Fn(&Push) -> bool) -> Option<(Arc<RecPipeline>, VendorFound)> {
+        let f = grabs().iter().filter(|(n, _)| n.contains("fixed_vert_lph_spc")).find_map(|(_, s)| {
+            let f = crate::vcown::find_programs(s).ok()?;
             let mut push = crate::pushbind::grabs::describe(&Programs::new(uipass::ARENA).add(&f).ok()?)?;
             // One with a texture, and one fetched buffer: the most of the path.
             push.bindings = vec![Binding { binding: 0, slot: 1, stride: Some(48) }];
             let textured = push.fields.iter().any(|x| matches!(x.kind, Kind::Texture { .. }));
-            (textured == texture && Pipes::default().add(&f, push.clone()).is_ok()).then_some((push, f))
+            (textured == texture && right(&push) && Pipes::default().add(&f, push.clone()).is_ok()).then_some((push, f))
         })?;
         let name = |n: &str| Arc::new(RecFn { name: n.into(), ..Default::default() });
         let p = RecPipeline { vertex: name("fixed_vert_lph_spc"), fragment: Some(name("fixed_frag_lph_cph")), colors: vec![(0, 80), (1, 115)], push: Some(fields(&f.0)),
@@ -2371,12 +2442,15 @@ pub(crate) mod tests {
         r.textures.get_mut(&3).unwrap().pixel_format = 204;
         let plan = plan(&r, sampled).unwrap();
         assert!(plan.astc && plan.shape.ends_with(" astc") && plan.depth.is_none(), "{}", plan.shape);
+        r.textures.get_mut(&3).unwrap().pixel_format = 554;
+        let ten = super::plan(&r, sampled).unwrap();
+        assert!(ten.ten && !ten.astc && ten.shape.ends_with(" xr"), "{}", ten.shape);
         let deep = Plan { astc: false, depth: Some(uipass::Depth { clear: 0, stencil: 0 }), ..plan.clone() };
         let (to, _from) = std::sync::mpsc::channel();
         let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false }, sampled, to);
         let mut s = ui.state();
-        assert!(!ui.turn(&mut s, 1, &plan, true) && !ui.turn(&mut s, 2, &deep, true));
-        assert_eq!(["ui-texture-format:204", "ui-depth"].map(|k| s.counts.refused[k].1.clone()), ["SMELT_UI_ASTC is not 1", "SMELT_UI_DEPTH is not 1"]);
+        assert!(!ui.turn(&mut s, 1, &plan, true) && !ui.turn(&mut s, 2, &deep, true) && !ui.turn(&mut s, 3, &ten, true));
+        assert_eq!(["ui-texture-format:204", "ui-depth", "ui-texture-format:554"].map(|k| s.counts.refused[k].1.clone()), ["SMELT_UI_ASTC is not 1", "SMELT_UI_DEPTH is not 1", "SMELT_UI_XR is not 1"]);
         assert!(s.compiles.is_empty(), "nothing is asked for");
     }
 
@@ -3015,16 +3089,91 @@ pub(crate) mod tests {
         }
     }
 
-    /// A pass that states a size smaller than its target neither clears nor draws the rest. We would, so it is refused by name, by copies and in turns.
+    /// A pass that states a size smaller than its target neither clears nor draws the rest. One that loads is a pass of the whole target whose draws are cut to the
+    /// part; one that clears is a pass as large as the part. By copies only, and only with the switch; of a level, or larger than its target, never.
     #[cfg(feature = "turn")]
     #[test]
-    fn a_pass_into_a_part_of_its_target_is_refused() {
+    fn a_pass_into_a_part_of_its_target_is_cut_to_it() {
         let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
         let mut rec = record(&p, 100, 36, vec![0x5a; 100 * 36 * 4]);
-        assert!(plan(&rec, sampled).is_ok());
-        rec.part = Some((100, 20));
-        let no = plan(&rec, sampled).err().unwrap();
-        assert_eq!((no.0.as_str(), no.1.starts_with("renders 100x20 of 100x36")), ("ui-part", true));
+        // Its two draws reach 24 wide and 16 high; one more lies wholly outside, one reaches beyond the part on both sides.
+        for scissor in [[20, 0, 16, 16], [0, 11, 100, 25], [8, 4, 50, 50]] {
+            let draw = rec.cmds.last().unwrap().clone();
+            rec.cmds.extend([RecCmd::Scissor(scissor), draw]);
+        }
+        let whole = plan(&rec, sampled).unwrap();
+        assert!(whole.part.is_none() && whole.draws.len() == 5);
+        rec.part = Some((12, 10));
+        let of = |r: &PassRecord| plan(r, sampled).unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        let rects = |p: &Plan| p.draws.iter().map(|d| (d.scissor.x, d.scissor.y, d.scissor.w, d.scissor.h)).collect::<Vec<_>>();
+        let cut = [(0, 0, 12, 10), (8, 0, 4, 10), (8, 4, 4, 6)];
+        for (load, size) in [(LOAD, (100, 36)), (CLEAR, (12, 10)), (0, (12, 10))] {
+            rec.colors[0].load = load;
+            let q = of(&rec);
+            assert_eq!(((q.width, q.height), q.part, rects(&q)), (size, Some((12, 10)), cut.to_vec()), "load action {load}");
+            // Where a draw lies does not move: only what it may reach.
+            assert!(q.draws.iter().all(|d| d.viewport == (100, 36)) && q.shape.ends_with(" part"), "{}", q.shape);
+            assert_eq!(without_parts(&q, false).map_err(|n| n.0), Err("ui-part".into()));
+            assert!(without_parts(&q, true).is_ok() && without_parts(&whole, false).is_ok());
+            for (what, copies) in [(crate::turn::Use::Compare, true), (crate::turn::Use::Over, true), (crate::turn::Use::Instead, false)] {
+                assert_eq!(crate::turn::wanted(&rec, &q, what, copies).map_err(|n| n.0), Err("turn-part".into()));
+            }
+        }
+        // Without a scissor a draw reaches as far as the part.
+        rec.colors[0].load = LOAD;
+        let mut bare = rec.clone();
+        bare.cmds.retain(|c| !matches!(c, RecCmd::Scissor(_)));
+        assert_eq!(rects(&of(&bare)), [(0, 0, 12, 10); 5]);
+        let class = |change: &dyn Fn(&mut PassRecord)| { let mut r = rec.clone(); change(&mut r); plan(&r, sampled).map_err(|n| n.0).err().unwrap_or_default() };
+        assert_eq!(class(&|r| r.part = Some((101, 10))), "ui-part");
+        assert_eq!(class(&|r| r.part = Some((12, 0))), "ui-part");
+        assert_eq!(class(&|r| { r.level = 1; r.colors[0].load = CLEAR; r.textures.get_mut(&1).unwrap().mipmap_level_count = 2 }), if cfg!(feature = "levels") { "ui-part" } else { "" });
+        #[cfg(feature = "depth")]
+        assert_eq!(class(&|r| r.depth = Some(offload::RecDepth { texture: 2, level: 0, slice: 0, load: CLEAR, store: 0, clear: 0 })), "ui-part");
+        // With `SMELT_UI_HALF=also` the run is for all; else for what it names.
+        assert_eq!([(false, false, false, false), (false, false, false, true), (false, true, false, true), (true, false, true, false), (false, true, true, false)].map(|(l, h, m, a)| beside_the_run(l, h, m, a)),
+            [false, true, false, false, true]);
+    }
+
+    /// Both kinds through the worker, on a GPU that draws nothing: of a part that loads the whole target is compared, the rest too; of one that clears the part alone.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_part_that_loads_is_compared_whole_and_one_that_clears_in_its_part() {
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        PART_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        let p = Arc::new(RecPipeline { colors: vec![(0, 80), (1, 115), (2, 55)], ..(*p).clone() });
+        let (w, h) = (64u64, 48u64);
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let settings = Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false };
+        let (mut exec, ui) = start_with(kicker, base, found, settings, Pipes::default(), Some(Reload(BTreeMap::from([((80, 2), vec![2; 18])]))));
+        ui.state().equal_clears = [1, 0];
+        let pass = |load: u64, after: Vec<u8>, before: Option<&[u8]>| {
+            let mut r = record(&p, w, h, after);
+            r.textures.insert(4, texture(55, w, h));
+            r.colors = [(0, 1, load, 1), (1, 2, 0, 0), (2, 4, 0, 0)].map(|(index, texture, load, store)| RecAttachment { index, texture, load, store, clear: [0; 4] }).to_vec();
+            r.before = before.map(|b| late(b.to_vec(), 4 * w as usize));
+            r.part = Some((20, 10));
+            r
+        };
+        let mut seq = 0;
+        let counts = |ui: &Ui| { let s = ui.state(); (s.counts.submitted, s.counts.equal, s.counts.different, s.over.clone()) };
+        let earlier: Vec<u8> = (0..4 * w * h).map(|i| (i % 251) as u8).collect();
+        assert_eq!(offer(&mut exec, &mut seq, &pass(LOAD, earlier.clone(), Some(&earlier))), Ok(None));
+        assert_eq!(counts(&ui), (1, 1, 0, None));
+        // The last pixel, far outside the part.
+        let mut other = earlier.clone();
+        *other.last_mut().unwrap() ^= 1;
+        assert_eq!(offer(&mut exec, &mut seq, &pass(LOAD, other, Some(&earlier))), Ok(None));
+        assert_eq!(counts(&ui), (2, 1, 1, None));
+        // The fill in the part, anything else around it.
+        let at = |x: u64, y: u64| ((y * w + x) * 4) as usize;
+        let mut after = earlier.clone();
+        for y in 0..10 { after[at(0, y)..at(20, y)].fill(crate::iosgpu::UNWRITTEN) }
+        assert_eq!(offer(&mut exec, &mut seq, &pass(CLEAR, after.clone(), None)), Ok(None));
+        assert_eq!(counts(&ui), (3, 2, 1, None));
+        after[at(19, 9)] ^= 1;
+        assert_eq!(offer(&mut exec, &mut seq, &pass(CLEAR, after, None)), Ok(None));
+        assert_eq!(counts(&ui), (4, 2, 2, None));
     }
 
     /// A proof is of the pass's very pipelines: a sibling of the same names has none by it, nor a pass of which one pipeline alone was equal, nor one that is
@@ -3662,6 +3811,75 @@ pub(crate) mod tests {
             assert_eq!(offer(&mut exec, &mut seq, &r), Ok(None));
             assert_eq!(ui.state().counts.equal, equal + 1, "{lw}x{lh}: {:?}", ui.state().counts.refused);
         }
+    }
+
+    /// With `SMELT_UI_CHAIN` the level before is a plain picture: the job is, word for word and byte for byte, that of a pass that samples a texture with one level and these texels. A
+    /// function nobody read, a level that is not the one before, and a turn are refused by name; without the switch nothing changes.
+    #[cfg(feature = "levels")]
+    #[test]
+    fn a_pass_reads_the_level_before_alone() {
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed_which(true, |p| p.fields.iter().any(|f| f.stage == Stage::Fragment && matches!(f.kind, Kind::Buffer { slot: 1, .. })))) else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
+        let (mut exec, ui) = start(kicker, base, found, Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false });
+        const NAME: &str = "variable_blur_downsample_frag_lph";
+        let named = |n: &str| Arc::new(RecPipeline { fragment: Some(Arc::new(RecFn { name: n.into(), ..Default::default() })), ..(*p).clone() });
+        // 39x120 with 4 levels; drawn at level `n`. Every texel of the level before is another.
+        let (w, h, levels) = (39u64, 120u64, 4u32);
+        let texel = |l: u32, i: u64| if l == 0 { [0x11; 4] } else { ((l as u64) << 24 | i * 7).to_le_bytes()[..4].try_into().unwrap() };
+        let rows = |n: u32| -> Vec<u8> { (0..levels).flat_map(|l| (0..(w >> l) * (h >> l)).flat_map(move |i| if l == n { [0x5a; 4] } else { texel(l, i) })).collect() };
+        let pass = |n: u32, asked: f32, name: &str, own: bool| {
+            let mut r = record(&named(name), w >> n, h >> n, vec![]);
+            let t = r.textures.get_mut(&1).unwrap();
+            (*t, t.mipmap_level_count) = (texture(80, w, h), levels as u64);
+            t.late = Some(late(rows(n), 4 * w as usize));
+            (r.after, r.level) = (t.late.clone(), n);
+            // The same level as a texture of its own.
+            let (lw, lh) = (w >> (n - 1), h >> (n - 1));
+            let mut alone = texture(80, lw, lh);
+            alone.late = Some(late((0..lw * lh).flat_map(|i| texel(n - 1, i)).collect(), 4 * lw as usize));
+            r.textures.insert(4, alone);
+            let mut data = vec![1u8; 0x3000];
+            data[0x800..0x804].copy_from_slice(&asked.to_le_bytes());
+            r.buffers.insert(20, RecBuffer::new(0x3000, move || Some(data.clone())));
+            for c in &mut r.cmds {
+                match c {
+                    RecCmd::FragmentTexture { texture, .. } => *texture = Some(if own { 1 } else { 4 }),
+                    RecCmd::FragmentSampler { filters, .. } => *filters = Some([1, 1, 2]),
+                    RecCmd::Scissor(s) => *s = [0, 0, w >> n, h >> n],
+                    _ => {}
+                }
+            }
+            r
+        };
+        let class = |r: &PassRecord, chain: bool| plan_with(r, sampled, chain).map(|p| p.one).map_err(|n| n.0);
+        assert_eq!(class(&pass(2, 1.0, NAME, true), true), Ok(Some(uichain::One { texture: 0, level: 1 })));
+        assert_eq!(class(&pass(2, 1.0, NAME, false), true), Ok(None));
+        assert_eq!(class(&pass(2, 1.0, "variable_blur_frag_lph", true), true), Err("ui-chain-function:variable_blur_frag_lph".into()));
+        let q = plan_with(&pass(2, 1.0, NAME, true), sampled, false).unwrap();
+        assert_eq!((q.one, q.levels), (None, vec![4]), "without the switch the whole chain, as before");
+        let q = plan_with(&pass(2, 1.0, NAME, true), sampled, true).unwrap();
+        assert!(q.shape.contains(" one level") && q.levels == [1]);
+        assert_eq!(crate::uishared::pictures(&pass(2, 1.0, NAME, true), &q).map(|_| ()).unwrap_err().0, "ui-chain-turn");
+
+        uichain::ON.set(true);
+        let mut seq = 0;
+        for n in [1, 2, 3] {
+            for own in [true, false] { assert_eq!(offer(&mut exec, &mut seq, &pass(n, (n - 1) as f32, NAME, own)), Ok(None)) }
+            {
+                let s = ui.state();
+                assert_eq!((s.counts.equal, s.counts.submitted), (2 * n, 2 * n), "{:?}", s.counts.refused);
+            }
+            let k = kicks.lock().unwrap();
+            let [a, b] = k.last_chunk().unwrap();
+            assert!(a.1 == b.1 && a.2 == b.2, "level {n}: commands");
+            assert!(a.0.keys().eq(b.0.keys()), "level {n}: places");
+            for (va, m) in &a.0 { if let Some(i) = m.iter().zip(&b.0[va]).position(|(x, y)| x != y) { panic!("level {n}: {:#x} differs", va + i as u64) } }
+        }
+        // The data says another level: no job.
+        assert_eq!(offer(&mut exec, &mut seq, &pass(2, 0.0, NAME, true)), Ok(None));
+        let s = ui.state();
+        assert!(s.counts.submitted == 6 && s.counts.refused.contains_key("ui-chain-level"), "{:?}", s.counts.refused);
+        uichain::ON.set(false);
     }
 
     /// A copy that is neither level 0 nor all levels is a copy's fault, not the hook's age.

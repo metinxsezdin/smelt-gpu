@@ -455,7 +455,8 @@ pub(crate) mod draw {
 
             /// Gives the job in this memory to the kernel. Nothing of the job before it may still run. `ta`: its TA command, if not
             /// `build::ta(d)`. `after`: jobs of other connections of ours that must be done first; the GPU waits for them.
-            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32, after: &[&smelt_kmd::Fence]) -> Result<Flight> {
+            /// `file`: another driver's sync file instead (`uisession::Session::kick_behind_another_driver`).
+            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32, after: &[&smelt_kmd::Fence], file: Option<std::os::fd::BorrowedFd>) -> Result<Flight> {
                 let (_, rctx, sets, sync) = self.lists.as_ref().ok_or(Error::NoHandle("contexts"))?;
                 for k in 0..2 {
                     sync.set(4 + k, 0)?;
@@ -465,7 +466,11 @@ pub(crate) mod draw {
                 let mut ta = if ta.is_empty() { smelt_cmd::build::ta(d, 0).words } else { ta.to_vec() };
                 *ta.get_mut(0xa0 / 4).ok_or_else(|| input("TA command too short"))? = sync.fw_addr() + 0x10;
                 let (ta, d3) = (bytes(&ta), bytes(d3));
-                let after = smelt_kmd::Fence::after(after)?;
+                let after = match file {
+                    None => smelt_kmd::Fence::after(after)?,
+                    Some(f) if after.is_empty() => smelt_kmd::After::another_drivers_file(self.dev, f)?,
+                    Some(_) => return Err(input("a kick behind jobs of ours and another driver's")),
+                };
                 crate::uisession::lap("before-kick");
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
                 let (fta, f3d) = rctx.kick_after(&RenderKick { spill: None,
@@ -473,6 +478,14 @@ pub(crate) mod draw {
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: tla, timeline_3d: tl3, job_ref: job,
                 }, after.as_ref())?;
                 Ok(Flight { ta: fta, d3: f3d, _timelines: own, began, began_ns, kick_us: began.elapsed().as_micros() as u64, waits: after.map_or(0, |a| a.count) })
+            }
+
+            /// What the kernel says of a sync file, whosever it is, and when it was done.
+            pub(crate) fn status(&self, file: std::os::fd::BorrowedFd) -> Option<i32> {
+                self.dev.transport().status(std::os::fd::AsRawFd::as_raw_fd(&file))
+            }
+            pub(crate) fn signalled_at(&self, file: std::os::fd::BorrowedFd) -> Option<u64> {
+                self.dev.transport().signalled_at(std::os::fd::AsRawFd::as_raw_fd(&file))
             }
 
             pub(crate) fn new_timelines(&self) -> Result<(Timeline<'static>, Timeline<'static>)> {
@@ -1749,6 +1762,20 @@ impl PvrExecutor {
         let mut st = self.state.lock();
         let Some(ui) = st.ui.as_mut() else { return Err(ExecError::Hung) };
         let r = ui.kick(t, ask);
+        Self::ui_ended(&mut st);
+        r
+    }
+
+    /// For a tool, before its first job ([`Session::let_kicks_wait_for_others`](crate::uisession::Session::let_kicks_wait_for_others)); after [`ui_with`](Self::ui_with).
+    pub fn ui_let_kicks_wait_for_others(&self) -> Result<(), ExecError> {
+        self.state.lock().ui.as_mut().ok_or(ExecError::Hung)?.let_kicks_wait_for_others()
+    }
+
+    /// See [`Session::kick_behind_another_driver`](crate::uisession::Session::kick_behind_another_driver).
+    pub fn ui_kick_behind_another_driver(&self, t: u64, file: std::os::fd::OwnedFd) -> Result<(), ExecError> {
+        let mut st = self.state.lock();
+        let Some(ui) = st.ui.as_mut() else { return Err(ExecError::Hung) };
+        let r = ui.kick_behind_another_driver(t, file);
         Self::ui_ended(&mut st);
         r
     }

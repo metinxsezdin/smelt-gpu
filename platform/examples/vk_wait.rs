@@ -1,34 +1,40 @@
-// vk_wait: does Vulkan's queue wait on the GPU for a fence of ours? A chain of recorded jobs on our own kick (`smelt_platform::uifence`), whose last one draws into a dma-buf made
-// for this test, and right behind the last kick a Vulkan submit in the same process that copies that picture four times. Run on the phone only with iOS shut down.
+// vk_wait: does Vulkan's queue wait on the GPU for a fence of ours? Our last job draws into a dma-buf made for this test, and right behind its kick a Vulkan submit in the same process copies
+// that picture twice. Run on the phone only with iOS shut down.
 //
 //   vk_wait [--dry] PM4DIR JOBDIR DISPLAYDIR
 //
-// Twice the same: first the control, without telling Vulkan of the fence, then with a dup of the last job's 3D fence imported into a binary semaphore (SYNC_FD, temporary) that
-// the submit waits for. Before each chain Vulkan fills the picture's memory with one word, OLD. The first run (vkw1) compared times alone, and Vulkan's submit ended in
-// the very microsecond of our 3D: that may be our own fence handed on, not the end of Vulkan's work. So the rule, fixed before the run, asks for the content first:
-//   control: the copies still have OLD somewhere: without the fence Vulkan is too early, so the content would show it;
-//   fence:   every pixel of the four copies is our finished picture (read by Vulkan once more after everything, no OLD in it), though the submit came back so long before our
-//            last 3D that the copies would have been done, by the time they take alone;
-//   time:    on its own: the submit's file says it ended after our 3D by at least half of what the copies take alone. If the content is right and this is not, the GPU waits, but
-//            the file is not the end of Vulkan's work, which who waits for it has to know.
+// A round: Vulkan fills the picture's memory with one word, OLD. A recorded composite is drawn and waited for. Then BUSY recorded jobs that sample it go to the GPU at once, and right behind them
+// the last job, which samples it too. None of them waits for another, so none is held back by our CPU (it was in vkw2), and the last one ends when the GPU is through with those before it, some
+// milliseconds after its kick. Then the kernel is asked whether its fence is still open; if it is not, nothing of Vulkan's is sent and the run says nothing. Two rounds: first the control,
+// in which Vulkan is not told of the fence, then with a dup of the last job's 3D fence imported into a binary semaphore (SYNC_FD, temporary) that the submit waits for.
+//
+// The rule, fixed before the run:
+//   control: the copies have OLD somewhere: without the fence Vulkan is too early, so the content would show it;
+//   fence:   every pixel of the copies is our finished picture (read by Vulkan once more after everything, no OLD in it), though the submit came back so long before our last 3D that the
+//            copies would have been done, by the time they take alone and OVERLAP_US;
+//   time:    on its own: the submit's file says it ended after our 3D by at least half of what the copies take alone. If the content is right and this is not, the GPU waits, but the file is
+//            not the end of Vulkan's work, which who waits for it has to know.
 // With the fence the copies are also looked at in a few places the moment their file is done.
-// Submits: 22 of ours (6 jobs a chain, the first five's slots made before), 10 of Vulkan's. Nothing of iOS's is touched. No retry; the first late or bad fence is the end. --dry: no GPU at all.
+// vkw1 compared times alone; in vkw2 the last job was kicked after the others were done, so the fence was open too short.
+// Submits: 24 of ours (a round: the composite, BUSY jobs one by one to have their slots made, BUSY and the last), 10 of Vulkan's. Nothing of iOS's is touched. No retry; the first late or bad
+// fence is the end. --dry: no GPU at all.
 //
 // Exit: 0 waits, content and time; 7 waits by content, the time does not say so; 5 it did not wait; 6 says nothing; 2 usage or refused (nothing sent); 3 refused or an error; 4 hang
 // (nothing is freed).
 
 use smelt_cmd::desc::{Desc, Format, Target, Tiling};
 use smelt_cmd::snap::Snapshot;
-#[cfg(target_os = "android")]
-use smelt_platform::ExecError;
 use smelt_platform::iosgpu::{IosBase, ReplayKicker};
-use smelt_platform::uifence::{self, Link, Wait};
+use smelt_platform::uifence::{self, Wait};
 use smelt_platform::uipass::{BGRA8, ROOM, TARGET};
 use smelt_platform::uireplay;
+use smelt_platform::uisession::{Beside, Ends, Job, Settings, Source};
+use smelt_platform::{ExecError, PvrExecutor};
 use std::path::Path;
 
 const USAGE: &str = "vk_wait [--dry] PM4DIR JOBDIR DISPLAYDIR";
-const LINKS: usize = 6;
+/// Jobs that keep the GPU busy before the last one.
+const BUSY: usize = 5;
 /// So much longer than the copies take alone the fence must have been open when Vulkan's submit came back, in microseconds.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const OVERLAP_US: i64 = 300;
@@ -87,7 +93,7 @@ mod vulkan {
     pub const OLD: u32 = 0x1357_9bdf;
     const BLANK: u32 = 0x2468_ace0;
     /// Copies of a submit; one more place is for the finished picture.
-    pub const COPIES: usize = 4;
+    pub const COPIES: usize = 2;
 
     /// A submit: when it returned, when its fence's file was there, and that; None: it was done by then.
     pub struct Sent {
@@ -253,37 +259,91 @@ fn done_at(sent: &vulkan::Sent) -> Result<u64, String> {
     }
 }
 
-/// One chain, and Vulkan's copies right behind its last kick.
+/// The recorded jobs of a round: the composite with what it loads, and the display's, which samples a picture at `va`; the last one is that, too, with a target of the dma-buf's size.
+struct Jobs<'a> {
+    first: (&'a Desc, &'a Snapshot, Option<&'a [u8]>),
+    shown: (&'a Desc, &'a Snapshot, u64),
+    last: &'a Desc,
+}
+
+/// Sends a round. `behind` is called right after the last kick with the last job's number. The busy jobs' times and the last one's.
+fn round(exec: &PvrExecutor, j: &Jobs, picture: i32, behind: &mut dyn FnMut(&PvrExecutor, u64) -> Result<(), ExecError>) -> Result<Vec<Option<Ends>>, ExecError> {
+    // The composite's slot, one for each busy job, and the last one's.
+    exec.ui_with(Settings { slots: BUSY + 2, ..uifence::settings(Wait::Gpu) });
+    fn job<'a>(desc: &'a Desc, snap: &'a Snapshot, before: Option<(&'a [u8], usize, usize)>, source: Option<Source>, into: Option<i32>) -> Job<'a> {
+        Job { desc, snap, fill: into.is_none().then_some(0x5a), before, after: &[], anew: false, changes: None, source, onto: None, unordered: false, beside: Beside { into, ..Default::default() } }
+    }
+    let (d, s, before) = j.first;
+    let drawn = exec.ui_lay(&job(d, s, before.map(|b| (b, uireplay::ROW, d.target.row_pitch() as usize)), None, None))?;
+    exec.ui_kick(drawn, None)?;
+    exec.ui_wait(drawn)?;
+    let (d, s, va) = j.shown;
+    let source = || Some(Source { va, len: uireplay::PAGES, job: drawn });
+    // Once each before, so that their slots are made and written.
+    let mut held = Vec::new();
+    for _ in 0..BUSY {
+        let t = exec.ui_lay(&job(d, s, None, source(), None))?;
+        exec.ui_kick(t, None)?;
+        exec.ui_wait(t)?;
+        held.push(t);
+    }
+    held.into_iter().for_each(|t| exec.ui_release(t));
+    let mut all = Vec::new();
+    for _ in 0..BUSY { all.push(exec.ui_lay(&job(d, s, None, source(), None))?) }
+    let last = exec.ui_lay(&job(j.last, s, None, source(), Some(picture)))?;
+    all.push(last);
+    for &t in &all { exec.ui_kick(t, None)? }
+    behind(exec, last)?;
+    exec.ui_wait(last)?;
+    Ok(all.iter().map(|&t| exec.ui_ends(t)).collect())
+}
+
+/// One round, and Vulkan's copies right behind its last kick. None: our last fence was not open any more, so nothing was sent.
 #[cfg(target_os = "android")]
-fn chain(exec: &smelt_platform::PvrExecutor, links: &[Link], vk: &vulkan::Vulkan, fenced: bool) -> Result<Seen, (i32, String)> {
-    use std::os::fd::{FromRawFd as _, OwnedFd};
+fn chain(exec: &PvrExecutor, jobs: &Jobs, vk: &vulkan::Vulkan, fenced: bool) -> Result<Option<Seen>, (i32, String)> {
+    use smelt_kmd::Transport as _;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use vulkan::{Work, COPIES, OLD};
     let v = |e: String| (3, e);
     done_at(&vk.send(Work::Old, None).map_err(v)?).map_err(v)?;
     vk.idle().map_err(v)?;
-    let mut sent = Err("Vulkan was not reached".to_string());
+    let kernel = smelt_kmd::transport::Ioctl::open().map_err(|e| (3, format!("the kernel driver: errno {e}")))?;
+    let mut sent = None;
     // A few places of every copy, taken the moment the file is done.
-    let places: Vec<(usize, usize)> = (0..COPIES).flat_map(|k| (0..128).map(move |i| (k, i))).map(|(k, i)| (k, (2 * i + 1) * vk.words() / 256)).collect();
+    let places: Vec<(usize, usize)> = (0..COPIES).flat_map(|k| (0..256).map(move |i| (k, i))).map(|(k, i)| (k, (2 * i + 1) * vk.words() / 512)).collect();
     let mut first: Vec<u32> = Vec::new();
-    let ran = uifence::run_with(exec, links, Wait::Gpu, &mut |exec, last| {
+    let ran = round(exec, jobs, vk.picture.as_raw_fd(), &mut |exec, last| {
         // SAFETY: a dup made for the caller.
-        let after = if fenced { Some(unsafe { OwnedFd::from_raw_fd(exec.ui_fence(last)?) }) } else { None };
-        sent = vk.send(Work::Copies, after);
-        if let Ok(s) = &sent && fenced && done_at(s).is_ok() {
+        let fence = unsafe { OwnedFd::from_raw_fd(exec.ui_fence(last)?) };
+        // 0: not yet. Anything else, an error among it, and Vulkan gets nothing to do.
+        if kernel.status(fence.as_raw_fd()) != Some(0) { return Ok(()) }
+        let s = vk.send(Work::Copies, fenced.then_some(fence));
+        if let Ok(s) = &s && fenced && done_at(s).is_ok() {
             first = places.iter().map(|&(k, i)| vk.pixel(k, i)).collect();
         }
-        // Our chain is waited for in any case; what went wrong in Vulkan is said after it.
+        // Our jobs are waited for in any case; what went wrong in Vulkan is said after them.
+        sent = Some(s);
         Ok(())
     });
-    let ran = ran.map_err(|e| (if matches!(e, ExecError::Hang { .. }) { 4 } else { 3 }, format!("our chain: {e:?}")))?;
-    uifence::times(&ran).into_iter().for_each(|l| println!("{l}"));
+    let ran = ran.map_err(|e| (if matches!(e, ExecError::Hang { .. }) { 4 } else { 3 }, format!("our jobs: {e:?}")))?;
+    let start = ran.iter().flatten().map(|e| e.kicked).min().unwrap_or(0);
+    let us = |t: u64| (t as i64 - start as i64) / 1000;
+    for (i, e) in ran.iter().enumerate() {
+        match e {
+            Some(e) => println!("job {}{}: kick {} to {} us, TA ended {} us, 3D ended {} us", i + 1, if i == BUSY { ", the last" } else { "" }, us(e.kicked), us(e.returned), us(e.ta), us(e.d3)),
+            None => println!("job {}: the kernel gave no times", i + 1),
+        }
+    }
+    let Some(sent) = sent else {
+        println!("our last fence was done before Vulkan's submit: nothing of Vulkan's was sent");
+        return Ok(None);
+    };
     let (at, theirs) = sent.and_then(|f| Ok((f.at, done_at(&f)?))).map_err(v)?;
-    let ours = ran.ends.last().copied().flatten().ok_or_else(|| (3, "the kernel gave no time of our last job".to_string()))?;
+    let ours = ran.last().copied().flatten().ok_or_else(|| (3, "the kernel gave no time of our last job".to_string()))?;
     vk.idle().map_err(v)?;
     done_at(&vk.send(Work::Finished, None).map_err(v)?).map_err(v)?;
     vk.idle().map_err(v)?;
-    let us = |t: u64| (t as i64 - ours.kicked as i64) / 1000;
-    println!("last job kicked at 0, 3D ended {} us; Vulkan's submit returned {} us, its file was done {} us", us(ours.d3), us(at), us(theirs));
+    println!("Vulkan's submit returned {} us, its file was done {} us", us(at), us(theirs));
     let finished: Vec<u32> = (0..vk.words()).map(|i| vk.pixel(COPIES, i)).collect();
     if let Some(i) = finished.iter().position(|&p| p == OLD) { return Err((3, format!("our finished picture has the old word at pixel {i}: it was not drawn, or holds that colour"))) }
     if finished.iter().all(|p| *p == finished[0]) { return Err((3, format!("our finished picture is {:#010x} everywhere", finished[0]))) }
@@ -298,7 +358,7 @@ fn chain(exec: &smelt_platform::PvrExecutor, links: &[Link], vk: &vulkan::Vulkan
         }
     }
     println!("{seen:?}");
-    Ok(seen)
+    Ok(Some(seen))
 }
 
 /// A kicker with no GPU behind it, as in ui_fence.
@@ -330,21 +390,19 @@ fn run() -> Result<i32, (i32, String)> {
     let shown = uireplay::second(&mut make()?, &Snapshot::load_tri(Path::new(display)).map_err(u)?, &mut say).map_err(u)?;
     let bytes = shown.desc.layout.image_size;
     if bytes != uireplay::PAGES || shown.desc.target.row_pitch() as usize != uireplay::ROW { return Err(u(format!("refused: the last picture has {bytes:#x} bytes in rows of {}", shown.desc.target.row_pitch()))) }
-    // The last draws into `picture`, whose memory has `size` bytes: the kernel maps a dma-buf whole or not at all, and Vulkan may have made it larger than asked.
+    // The last one's target has the size of the dma-buf: the kernel maps one whole or not at all, and Vulkan may have made it larger than asked.
     let whole = |size: u64| { let mut d = shown.desc.clone(); d.layout.image_size = size; d };
-    fn chained<'a>(known: &'a uireplay::Known, first: &'a Snapshot, before: Option<&'a [u8]>, shown: &'a uireplay::Second, last: &'a Desc, picture: i32) -> Vec<Link<'a>> {
-        let mut links = vec![Link { desc: &known.desc, job: first, source: None, before, into: None }];
-        links.extend((2..LINKS).map(|_| Link { desc: &shown.desc, job: &shown.job, source: Some(shown.va), before: None, into: None }));
-        links.push(Link { desc: last, job: &shown.job, source: Some(shown.va), before: None, into: Some(picture) });
-        links
+    fn jobs<'a>(known: &'a uireplay::Known, first: &'a Snapshot, before: Option<&'a [u8]>, shown: &'a uireplay::Second, last: &'a Desc) -> Jobs<'a> {
+        Jobs { first: (&known.desc, first, before), shown: (&shown.desc, &shown.job, shown.va), last }
     }
-    println!("{LINKS} jobs a chain, 2 chains: {} submits of ours, 10 of Vulkan's", 2 * (uifence::submits(LINKS, Wait::Gpu) - 1));
+    println!("{BUSY} jobs before the last, 2 rounds: {} submits of ours, 10 of Vulkan's", 2 * (2 * BUSY + 2));
     if !is_dry.is_empty() {
-        // The chain itself, on the recorder: what can be refused is refused here. It takes any number for a file, and says that each has 1 MiB.
+        // The round itself, on the recorder: what can be refused is refused here. It takes any number for a file, and says that each has 1 MiB.
         let last = whole(0x10_0000);
         let exec = std::mem::ManuallyDrop::new(make()?.exec);
-        let ran = uifence::run_with(&exec, &chained(&known, &first, before.as_deref(), &shown, &last, 99), Wait::Gpu, &mut |_, _| Ok(())).map_err(|e| u(format!("{e:?}")))?;
-        println!("dry: nothing is sent; pictures of {:?} bytes", ran.pictures.iter().map(Vec::len).collect::<Vec<_>>());
+        let mut asked = 0;
+        let ran = round(&exec, &jobs(&known, &first, before.as_deref(), &shown, &last), 99, &mut |exec, last| { asked += exec.ui_fence(last).is_ok() as u32; Ok(()) }).map_err(|e| u(format!("{e:?}")))?;
+        println!("dry: nothing is sent; {} jobs at once, the last one's fence was there {asked} times", ran.len());
         return Ok(0);
     }
     #[cfg(not(target_os = "android"))]
@@ -360,7 +418,8 @@ fn run() -> Result<i32, (i32, String)> {
         println!("the picture has {bytes:#x} bytes, Vulkan's dma-buf {size:#x}");
         if size < bytes || size % 0x1000 != 0 { return Err((3, "refused: that is not whole pages of at least the picture".into())) }
         let last = whole(size);
-        let links = || chained(&known, &first, before.as_deref(), &shown, &last, vk.picture.as_raw_fd());
+        let jobs = jobs(&known, &first, before.as_deref(), &shown, &last);
+        let nothing = "RESULT: SAYS NOTHING: our last job was done before Vulkan could be asked";
         done_at(&vk.send(Work::Old, None).map_err(v)?).map_err(v)?;
         vk.idle().map_err(v)?;
         let mut alone = Vec::new();
@@ -374,10 +433,10 @@ fn run() -> Result<i32, (i32, String)> {
         let alone = alone.into_iter().min().unwrap_or(0);
         println!("-- control: Vulkan is not told of our fence");
         let exec = std::mem::ManuallyDrop::new(make()?.exec);
-        let control = chain(&exec, &links(), &vk, false)?;
+        let Some(control) = chain(&exec, &jobs, &vk, false)? else { println!("{nothing}"); return Ok(6) };
         println!("-- fence: Vulkan's submit waits for our last 3D");
         let exec = std::mem::ManuallyDrop::new(make()?.exec);
-        let fenced = chain(&exec, &links(), &vk, true)?;
+        let Some(fenced) = chain(&exec, &jobs, &vk, true)? else { println!("{nothing}"); return Ok(6) };
         println!("alone {alone} us; Vulkan's file {} us after our last 3D without the fence, {} us with it", control.behind, fenced.behind);
         let (line, code) = match verdict(alone, control, fenced) {
             Shown::Waits => ("WAITS: the copies are our finished picture, and end after it by the time they take", 0),

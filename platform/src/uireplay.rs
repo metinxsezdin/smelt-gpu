@@ -31,6 +31,7 @@ use crate::hybrid::{Kicked, Step};
 use crate::iosgpu::{Kicker, ReplayKicker};
 use crate::pvrexec::HostRegion;
 use crate::uilive::{Difference, content, difference, grey};
+use crate::uimips;
 use crate::uipass::{self, BGRA8, IMAGE_FIRST, IMAGES, RGBA8, Span, TARGET, Texture};
 
 /// Bytes a row and bytes of a whole picture.
@@ -183,6 +184,52 @@ pub fn verdict(theirs: &[u8], was: Option<&[u8]>, ours: &[u8]) -> (String, bool)
         };
     }
     (line, equal)
+}
+
+/// A recorded pass into level `level` + 1 of a `width` x `height` BGRA8 texture with `levels` levels, which it samples at `level` alone; `at`: where in the job the shader reads which
+/// level it is to sample, a float.
+#[derive(Clone, Copy, Debug)]
+pub struct Chain { pub width: u32, pub height: u32, pub levels: u32, pub level: u32, pub at: u64 }
+
+/// The job with that one level as a picture of its own, in rows and without levels, in place of the whole chain, as `uichain` gives it to a pass; and with `asks` for the level the shader
+/// asks for. Nothing else changes: the image entry, the texels where the chain was, that float. Refused if the job is not as `c` says.
+pub fn one_level(s: &Snapshot, c: &Chain, asks: f32) -> Result<Snapshot, String> {
+    let no = |e: &str| format!("refused: one-level: {e}");
+    let mut s = s.clone();
+    let read = |s: &Snapshot, a: u64, n: usize| -> Option<Vec<u32>> {
+        (0..n as u64).map(|i| s.bufs.iter().find(|b| b.va <= a + 4 * i && a + 4 * i < b.va + 4 * b.words.len() as u64).map(|b| b.words[((a + 4 * i - b.va) / 4) as usize])).collect()
+    };
+    let first = IMAGES + 0x20 * IMAGE_FIRST as u64;
+    let entries = read(&s, first, 16).ok_or_else(|| no("the job has no image entries"))?;
+    if entries[8..].iter().any(|&w| w != 0) { return Err(no("the job samples more than one picture")) }
+    let va = entries[2] as u64 | (entries[3] as u64 & 0xff) << 32;
+    let whole = Texture { format: BGRA8 as u32, swizzle: [2, 3, 4, 5], width: c.width, height: c.height, word: 0, levels: c.levels, bytes: Arc::default() };
+    if c.level >= c.levels || uipass::image(&whole, va, None)? != entries[..8] { return Err(no("its picture is another")) }
+    if read(&s, c.at, 1) != Some(vec![(c.level as f32).to_bits()]) { return Err(no("the shader does not ask for that level there")) }
+    // A pushed address is the address less 2^31 (`pushbind`).
+    let names = |b: &Buf| b.words.windows(2).any(|w| w[0] as u64 | (w[1] as u64) << 32 == c.at - 0x8000_0000);
+    if !s.bufs.iter().any(names) { return Err(no("nothing in the job points there")) }
+    // Every texel's place, by placing its number.
+    let numbers: Vec<u8> = (1..=uimips::rows_bytes(c.width, c.height, c.levels, 4) as u32 / 4).flat_map(u32::to_le_bytes).collect();
+    let placed = uimips::place(&numbers, c.width, c.height, c.levels, 4)?;
+    let chain = read(&s, va, placed.len() / 4).ok_or_else(|| no("the job does not hold its picture"))?;
+    let mut texels = vec![0; numbers.len() / 4];
+    for (n, t) in placed.as_chunks::<4>().0.iter().zip(&chain) {
+        match u32::from_le_bytes(*n) { 0 => {} n => texels[n as usize - 1] = *t }
+    }
+    let rows: Vec<u8> = texels.into_iter().flat_map(u32::to_le_bytes).collect();
+    let bytes = uimips::level_rows(&rows, c.width, c.height, c.level, 4).ok_or_else(|| no("no such level"))?.to_vec();
+    let (width, height) = (uimips::extent(c.width, c.level), uimips::extent(c.height, c.level));
+    let entry = uipass::image(&Texture { levels: 1, width, height, bytes: Arc::new(bytes.clone()), ..whole }, va, None)?;
+    let mut put = |a: u64, w: &[u32]| for (i, w) in w.iter().enumerate() {
+        let a = a + 4 * i as u64;
+        if let Some(b) = s.bufs.iter_mut().find(|b| b.va <= a && a < b.va + 4 * b.words.len() as u64) { b.words[((a - b.va) / 4) as usize] = *w }
+    };
+    put(va, &vec![0; chain.len()]);
+    put(va, &bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect::<Vec<_>>());
+    put(first, &entry);
+    put(c.at, &[asks.to_bits()]);
+    Ok(s)
 }
 
 /// The recorded job with its draws `keep` alone, and how many it had. The stream, constants, PDS data, and what names them (the TA record, the background's
@@ -384,6 +431,40 @@ mod tests {
     const COMPOSITES: [&str; 4] = ["turn4/smelt-ui/equal-3", "ui7/smelt-ui/equal-3", "own4/smelt-ui/equal-2", "ui9/smelt-ui/equal-3"];
     const DROPPED: &str = "all3/smelt-ui/bad-1";
     const DISPLAY: &str = "own4/smelt-ui/equal-1";
+
+    /// A pass of iOS's blur chain, recorded, gets the level it reads alone. Its texels are the chain's, texel by texel, by the shape `uimips` measured; the entry is that of a picture without
+    /// levels; of all other words only the level asked for changes, and it is still a job this kicker finished.
+    #[test]
+    fn a_recorded_pass_of_the_chain_gets_one_level() {
+        let Some((mut k, _)) = kicker(false) else { return println!("SKIP: no pm4") };
+        for (run, c) in [("turn6/smelt-ui/equal-4", Chain { width: 68, height: 72, levels: 4, level: 2, at: 0x80_1100_0000 + 52032 }),
+            ("mips2/smelt-ui/equal-2", Chain { width: 224, height: 112, levels: 4, level: 0, at: 0x80_1100_0000 + 5824 })] {
+            let Some((s, _)) = job(run, "vulkan.bgra") else { return println!("SKIP: no {run}") };
+            let one = one_level(&s, &c, 5.0).unwrap();
+            assert!(known(&mut k, &one, BGRA8, &mut |_| {}).is_some_and(|k| !k.load), "{run}");
+            let word = |s: &Snapshot, a: u64| s.bufs.iter().find(|b| b.va <= a && a < b.va + 4 * b.words.len() as u64).map(|b| b.words[((a - b.va) / 4) as usize]).unwrap();
+            let (entry, va) = (IMAGES + 0x20 * IMAGE_FIRST as u64, 0x80_1104_1000);
+            assert_eq!(word(&s, entry + 8) as u64 | 0x80 << 32, va);
+            // Morton order inside the level's block, whose sides are its own rounded up (the longer side's rest above).
+            let (w, h) = (c.width >> c.level, c.height >> c.level);
+            let at = va + uimips::offsets(c.width, c.height, c.levels, 4)[c.level as usize];
+            let m = w.next_power_of_two().min(h.next_power_of_two()).ilog2();
+            let mut seen = std::collections::BTreeSet::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (0..m).fold(0, |i, k| i | (x >> k & 1) << (2 * k) | (y >> k & 1) << (2 * k + 1)) | (x >> m | y >> m) << (2 * m);
+                    assert_eq!(word(&one, va + 4 * (y * w + x) as u64), word(&s, at + 4 * i as u64), "{run} {x} {y}");
+                    seen.insert(word(&one, va + 4 * (y * w + x) as u64));
+                }
+            }
+            assert!(seen.len() > 50, "{run}: {} colours", seen.len());
+            let changed: Vec<u64> = s.bufs.iter().zip(&one.bufs).flat_map(|(a, b)| a.words.iter().zip(&b.words).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| a.va + 4 * i as u64)).collect();
+            let size = uimips::offsets(c.width, c.height, c.levels, 4)[c.levels as usize];
+            assert!(changed.iter().all(|&a| a == c.at || a >= entry && a < entry + 0x20 || a >= va && a < va + size), "{run}");
+            assert!(changed.contains(&c.at) && s.parts == one.parts);
+            for bad in [Chain { level: c.level + 1, ..c }, Chain { width: c.width - 1, ..c }, Chain { at: c.at + 4, ..c }] { assert!(one_level(&s, &bad, 0.0).is_err_and(|e| e.contains("one-level"))) }
+        }
+    }
 
     /// The two recorded composites are BGRA8 passes that load, the display's an RGBA8 one that does not, and neither is the other.
     #[test]
