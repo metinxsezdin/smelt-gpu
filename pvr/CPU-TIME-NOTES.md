@@ -65,6 +65,12 @@ Prices: section 10 (medians of the phone by draws, mostly on a cold thread), for
 **Making at the commit takes no work away.** It shortens what Vulkan waits: section 10 has 4.6 to 2.6 ms for a median row, 1.1 to 1.2 expected for a single cold turn. It matters for the picture's age, not for these sums.
 **Left out:** the look after the job and the end of a turn (1.3 ms a turn, cold), copies of what a row loads, the wait for a slot, two threads slowing each other down.
 
+**Too low as it stands, by a7648c1598bf253e4's reading (2026-12-25):**
+- *A kept pass is cheap only in the slot that had it last.* Today the first free slot that fits is taken, so in a row the jobs move on and everything that differs is written: `write` is 128 to 131 us (land3, land4) or 448 (fresh2) at the median, against the 36 to 76 reckoned with. For 23 passes that is **2 to 9 ms more, so "all, one row" is 11 to 18 until a slot is chosen by its last job.** That choice is built with the row.
+- *The counting and the log's line of every job* (`counted`) are not in the table: 68 to 99 us at the median, 149 to 271 at 90 %, so 1.7 to 2.4 ms a picture if every pass had one.
+- *A new slot* costs 7 to 10 ms and comes with new programs: nothing in steady scrolling, a stutter where something new appears.
+- `target` and `invalidate` (1.2 to 1.6 and 0.3 to 0.5 ms) belong to the test. They are not in the 60 either.
+
 | lever | what of it is measured | what is not |
 |---|---|---|
 | kept jobs | M: 21 to 24 % of making and checking, 202 jobs right. R: 95 % of Settings' passes by the recording's calls | the phone; the share live (80 % over the whole recording, if size and format count) |
@@ -86,6 +92,7 @@ Prices: section 10 (medians of the phone by draws, mostly on a cold thread), for
 6. Vulkan's recording for passes that are surely ours: only if step 1 shows that it is large.
 
 **What the first run must measure:**
+(Written: `$PVRSP/hybrid/shadow1/tools/run/threads.sh` and `threads.py`, tried on made-up text alone; the expectation and the bar in `threads.BAR.txt`, frozen before any reading.)
 - **CPU by thread while Settings scrolls:** two readings, some 20 s apart, of `comm` and `schedstat` (time on a core, time waiting for one) of every `/proc/PID/task/*`, for gpu-host, backboardd, the app and SpringBoard, **with swipes going on between them**, and the pictures between the two from the log. The app's own user can read them. Any iOS run can carry it. (iDroid has such a count too, `pacing::write_at_ask`, but nobody calls it on the phone, and it puts our threads and `gpu-client` under "rest".)
 - **The same without Smelt's hook,** or the hook's part stays hidden in iDroid's.
 - **For our thread:** `cpu-us` and `core` in every turn's line; land3's and land4's turns beside Vulkan have neither.
