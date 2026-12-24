@@ -484,6 +484,10 @@ impl Session {
         Session::with(limits, Settings::from_env())
     }
 
+    /// (from the kick's return, with the kick), us.
+    #[cfg(test)]
+    pub(crate) fn limits(&self) -> (u64, u64) { (self.limits.hang_us, self.limits.total_us) }
+
     pub fn with(limits: Limits, settings: Settings) -> Session {
         eprintln!("smelt-hybrid: ui session: on, {settings:?}");
         Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false }
