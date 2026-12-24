@@ -955,3 +955,18 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - (1) The vendor's driver with our captured short forms: a REFERENCE; the model's pixel in all 1,349,736 without an edge; on an edge 7,397 of 7,464, the others 1 off (the model's coverage is not the GPU's
   to the last bit). (2) iOS's live programs in our pass: byte for byte the same picture. (3) Ours: byte for byte the same.
 - So the GPU itself says that the short forms are iOS's functions for these inputs, the copy's alpha included, to 8 bits. Not shown: a draw with a flag of the gamma tables set (ours are never used there).
+
+## 2026-12-24: capblur4 read, and a program of ours for variable_blur_downsample (8b2161)
+- *capblur4 (19 shaders, 49aa57fa.. unchanged): control word for word, NO FORM GOOD by its bar.* `fma()` in GLSL does not keep a texel's place in one step (0 of 8 in every form; the live program 8 of 8).
+- *But the calculation is there:* `e_p_w_s` (the same words as `e_p_w_d`, `e_f_w_s`, `e_f_w_d`) is the live program's expression in each of the four channels, with one map of places for all. The frozen reader
+  called it another one because the live program has the inner weight in two places (S55, both halves) and ours in one, and the reader allows one place for one place. In the live program's block both
+  halves are the same number, 0.0902. Told beside the frozen result, not instead of it.
+- *The program (`blurfrag.rs`): e_p_w_s with its eight groups `uv + step` made `K * size + uv`,* two moves in front that put the sizes into registers 10 and 11, and eight moves of the pixel's own place that
+  read its registers and not the places it was handed on in. `fma S, R, R` stands 198 times in captures of ours, 34 values in each operand, and is what the live program has there. By the reader it is the live
+  expression, every rounding, with the places in one step and each step's sign and size.
+- **It is a program that nobody's compiler made: a capture with groups of ours in it.** A capture of the whole does not exist to compare it with, so paper is all there is until the picture beside iOS's live
+  program says the same byte for byte. Until then it is not proven, and must not count.
+- *Its texel groups:* image S8, sampler S9, level S15 (explicit), as the captured shader `textureLod` has them; bit 57 (a level, not a
+  bias: SAMPLE-NOTES) is set in both, as in all 1,021 groups of ours with `textureLod` (and in 82 of 655 without it: not explained). The live
+  program's have two words more, for a texture out of a table; what their bits say of waits is not decoded.
+
