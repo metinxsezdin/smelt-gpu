@@ -98,12 +98,12 @@ WHAT THEY ARE: the vendor's compile of our own shader (caprims3 b_s and c_s, iOS
     the pair; the three seen so far are all here, also the one that no draw was seen with (1.2471, .8018: it lay in step3's memory).
   - Our programs stand in pipelines whose vendor program has a discard. By one pair of captures no word of the draw's or the pass's state says so; if the GPU waits for something all the same, the first submit hangs.
   Besides: reciprocals of constants are made by the CPU, exactly rounded, where iOS's program asks the GPU: the last bit may differ, and with it a pixel by one step.
-THE PASS: 780x1740 BGRA8, loaded with noise (before.bgra), 16 draws of 372x200 pixels that do not touch, 8 along a box and 8 along a corner. 14 have constants iOS had in run1, two are made here (the normal turned, other
-colours). No depth, no stencil: iOS never drew the rims with either (4,617 of 4,617 draws in run1), and the code refuses such a pipeline.
+THE PASS: 780x1740 BGRA8, loaded with noise (before.bgra), 16 draws of 372x200 pixels that do not touch, 8 along a box and 8 along a corner. 14 have constants iOS had in run1 but for the scales and the limit, which are put in from the pairs seen (below); two
+are made here (the normal turned, other colours). One has -0 for the light's x, as 97 of run1's draws. No depth, no stencil: iOS never drew the rims with either (4,617 of 4,617 draws in run1), and the code refuses such a pipeline.
 
 THREE SUBMITS OF OURS, in this order, each once, each in a process of its own (ui_replay --draws, which loads the noise):
   1-ours-one   the first draw alone, our program.   GOES ON if the fence came in time, no pixel outside of its cell changed, in the cell no pixel that the model leaves alone is more than 1 step from what it was, and of those the model
-               changes at least 99 % are within 2 steps of it. This submit is here for the fence: a program without a discard in a pipeline that had one, alone, once.
+               changes at least 99 %% are within 2 steps of it. This submit is here for the fence: a program without a discard in a pipeline that had one, alone, once.
   2-live       iOS's programs, 16 draws.            THE REFERENCE under the same conditions over all cells. The model only says that the draws and constants lay where the programs read; it decides nothing about ours.
   3-ours       our programs, the same 16 draws.     PASSED: every one of the 1,357,200 pixels is 2-live's, bit for bit; and the first cell of 1-ours-one is 2-live's too.
 PROVEN for these draws only if 3-ours PASSED. The first that is not as it must be ends the run; so does a late or bad fence, a hang, a reboot, a lost phone. Nothing is run a second time.
