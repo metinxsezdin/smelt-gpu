@@ -1979,8 +1979,15 @@ impl Worker {
         // Read as Vulkan waits: the commit has brought the buffers up to date.
         let read = std::cell::RefCell::new(None);
         let bytes = || crate::turn::buffers(&t.record, p).inspect(|b| { read.replace(Some(b.clone())); });
-        let describe = || Ok(uipass::Ui { depth: p.depth, width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
-            draws: p.draws.clone(), buffers: bytes()?, textures: crate::turn::textures(&t.record, p)?, samplers: samplers.clone() });
+        // `copies` of old, in three: the buffers' bytes, the textures, and what is left, the pipelines and draws.
+        let describe = || {
+            let buffers = bytes()?;
+            crate::turn::lap("buffers");
+            let textures = crate::turn::textures(&t.record, p)?;
+            crate::turn::lap("textures");
+            Ok(uipass::Ui { depth: p.depth, width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
+                draws: p.draws.clone(), buffers, textures, samplers: samplers.clone() })
+        };
         let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
         let mut count = |what: &str| {
             let mut s = ui.state();
