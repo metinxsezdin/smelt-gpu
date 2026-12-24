@@ -1,6 +1,9 @@
 // vk_long: does a queue of Vulkan's bear a long wait for a fence of ours, and does our kick wait for a fence of Vulkan's? Run on the phone only with iOS shut down. After vk_wait (vkw3).
 //
 //   vk_long [--dry] [--30ms] PM4DIR DISPLAYDIR
+//   vk_long --clock
+//
+// `--clock`: a look at the GPU's clock (`uiclock`) and how long Vulkan's copies take at it, about ten seconds. NOTHING of ours is sent, no job of ours is even made.
 //
 // Three memories: S, which our recorded display job samples, and T, which it draws into, both dma-bufs made for this test, and one the CPU reads. Two pictures, `old` and `new`, differ in every
 // pixel. First our job is drawn from each while nothing else runs: what comes of `old` and of `new` is known then, and how long it takes. A round of N ms:
@@ -17,9 +20,12 @@
 // waited for. That limit stays; `--30ms` makes it 30, for this tool alone and only on the user's word (Vulkan shares the GPU; real hangs took 55 to 70). A job past it ends the program and nothing
 // more is sent, but what is already there is read: the times of all submits, and the first queue's copy of T, which answer (a) and (b) for that round. And the first round is done twice: first
 // with the first queue's submit sent only when our job is over (a control: that queue does not stand), then as it is meant. If only the second is slow, that submit is what our 3D waits behind.
-// vkl2 (2026-12-24) ended before any round: a job of ours that waited for nothing had its 3D 6 ms after its TA, in the second in which the locked phone, just woken, looked for a face. So nothing
-// of ours is sent before the GPU was seen to be quiet: every half second five small copies of Vulkan's, one after the other, and the longest of them counts; eight times in a row it has to be
-// near the shortest such time there was. If that does not come in 30 s, the program says so and nothing of ours is sent.
+// vkl2 (2026-12-24) ended before any round: a job of ours that waited for nothing had its 3D 6 ms after its TA. Why is not known. vkl3 waited for Vulkan's copies to be as short as their shortest
+// and waited in vain; clock1: at one and the same clock (396 MHz, which never moved) copies take 351 to 2,050 us, so they are no gauge of anything.
+// The bar, written before the run that uses it. The gauge is a PASS of Vulkan's into 780x1740 (a clear and a rectangle over half of it): it needs the same part of the GPU as our 3D. One every 5 ms.
+// Nothing of ours is sent before two seconds in a row have gone by in which no such pass took 2 ms longer than the shortest there was. The 2 ms are not from any measured spread but from
+// our limit: a job of ours has 5 ms and takes 1.3 alone, so what keeps the GPU for less does it no harm. After 30 s without such two seconds the program says so, and nothing of ours is sent.
+// It shows what was, not what comes: a job of ours can still be late, and then the program ends as said above.
 // Rounds of about 5, 20 and 66 ms, each only after a good one, each as long as the speed of the one before says. How long the first queue really stood is measured, and a round counts only from
 // 3, 14 and 60 ms on: less says nothing about 60. The first that is not good ends the program, and nothing is freed. No retry.
 //
@@ -28,6 +34,7 @@
 use smelt_cmd::desc::{Desc, Format, Target, Tiling};
 use smelt_cmd::snap::Snapshot;
 use smelt_platform::iosgpu::{IosBase, ReplayKicker};
+use smelt_platform::uiclock;
 use smelt_platform::uifence::{self, Wait};
 use smelt_platform::uipass::{ROOM, TARGET};
 use smelt_platform::uireplay;
@@ -36,7 +43,7 @@ use smelt_platform::{ExecError, HostRegion, PvrExecutor};
 use std::path::Path;
 use std::sync::Arc;
 
-const USAGE: &str = "vk_long [--dry] [--30ms] PM4DIR DISPLAYDIR";
+const USAGE: &str = "vk_long [--dry] [--30ms] PM4DIR DISPLAYDIR, or vk_long --clock";
 /// What a round aims at, and how long the first queue must really have stood for it to count; 0: the control, where it does not.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const ROUNDS_MS: [(i64, i64); 4] = [(5, 0), (5, 3), (20, 14), (66, 60)];
@@ -81,24 +88,54 @@ fn verdict(ta: i64, r: &Round) -> Shown {
     if r.open < ta + OPEN_US || r.stood < r.wanted { Shown::Nothing } else { Shown::Good }
 }
 
-/// Quiet: the last [`QUIET`] of the times, each the longest of a group of small submits, are near the shortest of all, in microseconds.
+/// One copy or group of copies: the pause before it in milliseconds, how many copies, how long they took in microseconds, and the clock in MHz read before and after.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn quiet(longest: &[i64]) -> bool {
-    let near = longest.iter().min().map_or(0, |m| m + m / 2 + 300);
-    longest.last_chunk::<QUIET>().is_some_and(|l| l.iter().all(|&t| t <= near))
+type Copied = (u64, usize, i64, Option<u32>, Option<u32>);
+
+/// The times of each (copies, pause, clock), where the clock was the same before and after: how many, the shortest, the middle, the longest. The others stand under no clock.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn by_clock(all: &[Copied]) -> Vec<String> {
+    let mut of: std::collections::BTreeMap<(usize, u64, Option<u32>), Vec<i64>> = Default::default();
+    for c in all { of.entry((c.1, c.0, if c.3 == c.4 { c.3 } else { None })).or_default().push(c.2) }
+    of.into_iter().map(|((copies, pause, mhz), mut t)| {
+        t.sort();
+        format!("{copies} copies after {pause} ms at {}: {} times, {} / {} / {} us", mhz.map_or("a changing clock".into(), |m| format!("{m} MHz")), t.len(), t[0], t[t.len() / 2], t[t.len() - 1])
+    }).collect()
+}
+
+/// What Vulkan's passes took: (when it was over, in ms, how long it took in us). Quiet: two seconds in a row up to the last, none of them [`LATE_US`] longer than the shortest of all.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn quiet(all: &[(u64, i64)]) -> bool {
+    let (Some(first), Some(last), Some(least)) = (all.first(), all.last(), all.iter().map(|a| a.1).min()) else { return false };
+    let since = all.iter().rev().find(|a| a.1 >= least + LATE_US).map_or(first.0, |a| a.0);
+    last.0 >= since + QUIET_MS
 }
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-const QUIET: usize = 8;
+const LATE_US: i64 = 2000;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const QUIET_MS: u64 = 2000;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn quiet_is_eight_in_a_row_near_the_shortest() {
-        assert!(!quiet(&[]) && !quiet(&[700; 7]) && quiet(&[700; 8]));
-        assert!(!quiet(&[700, 700, 700, 5700, 700, 700, 700, 700, 700, 700]) && quiet(&[&[5700][..], &[700; 8]].concat()));
-        assert!(quiet(&[700, 700, 700, 700, 700, 700, 700, 1350]) && !quiet(&[700, 700, 700, 700, 700, 700, 700, 1351]));
-        assert!(!quiet(&[&[700][..], &[3000; 8]].concat()), "slow all the time is not quiet, once it was seen faster");
+    fn times_stand_under_the_clock_they_were_taken_at() {
+        let all = [(500, 1, 1500, Some(396), Some(396)), (0, 1, 600, Some(1094), Some(1094)), (500, 1, 1100, Some(396), Some(396)), (500, 1, 900, Some(396), Some(640)), (500, 1, 1300, Some(396), Some(396))];
+        assert_eq!(by_clock(&all), ["1 copies after 0 ms at 1094 MHz: 1 times, 600 / 600 / 600 us", "1 copies after 500 ms at a changing clock: 1 times, 900 / 900 / 900 us",
+            "1 copies after 500 ms at 396 MHz: 3 times, 1100 / 1300 / 1500 us"]);
+    }
+    #[test]
+    fn quiet_is_two_seconds_without_a_late_pass() {
+        let every = |n: u64, t: i64| (0..=n).map(|i| (100 + 10 * i, t)).collect::<Vec<_>>();
+        assert!(!quiet(&[]) && !quiet(&every(199, 700)) && quiet(&every(200, 700)));
+        let with = |at: usize, t: i64| { let mut v = every(200, 700); v[at].1 = t; quiet(&v) };
+        assert!(with(100, 2699) && !with(100, 2700) && !with(200, 2700) && with(0, 2700));
+        // One that is short makes the ones before it late.
+        assert!(!quiet(&[every(200, 2700), vec![(2110, 700)]].concat()));
+        // Seen two seconds after the last late one.
+        let mut v = every(400, 700);
+        v[200].1 = 9000;
+        assert!(quiet(&v) && !quiet(&v[..400]));
     }
     #[test]
     fn every_point_of_the_rule_counts_and_a_short_wait_says_nothing() {
@@ -123,10 +160,14 @@ mod vulkan {
 
     fn e(what: &'static str) -> impl Fn(vk::Result) -> String { move |r| format!("{what}: {r:?}") }
 
+    const SIDES: (u32, u32) = (780, 1740);
+    const COLOUR: vk::ImageSubresourceRange = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+
     /// A submit made ready: nothing but the call is left.
+    #[derive(Clone, Copy)]
     pub struct Ready { queue: usize, command: vk::CommandBuffer, fence: vk::Fence, semaphore: vk::Semaphore }
     /// A submit: when it returned, when its fence's file was there, and that; None: it was done by then.
-    pub struct Sent { pub at: u64, pub asked: u64, pub file: Option<OwnedFd> }
+    pub struct Sent { pub at: u64, pub asked: u64, pub file: Option<OwnedFd>, of: Ready }
 
     /// Memory of a test: made, bound, never freed.
     pub struct Memory { buffer: vk::Buffer, map: *mut u32 }
@@ -147,6 +188,8 @@ mod vulkan {
         seen: Memory,
         /// What the long work copies between.
         idle: [Memory; 2],
+        /// What the gauge draws into.
+        image: (vk::Image, vk::ImageView),
         bytes: u64,
     }
 
@@ -172,7 +215,7 @@ mod vulkan {
                 let infos: Vec<_> = if first == second { vec![vk::DeviceQueueCreateInfo::default().queue_family_index(first).queue_priorities(&both)] }
                     else { [first, second].map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&both[..1])).into() };
                 let names = [khr::external_semaphore_fd::NAME, khr::external_fence_fd::NAME, khr::external_memory_fd::NAME, ext::external_memory_dma_buf::NAME, ext::queue_family_foreign::NAME].map(|n| n.as_ptr());
-                let device = instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&infos).enabled_extension_names(&names), None).map_err(e("vkCreateDevice"))?;
+                let device = instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&infos).enabled_extension_names(&names).push_next(&mut vk::PhysicalDeviceDynamicRenderingFeatures::default().dynamic_rendering(true)), None).map_err(e("vkCreateDevice"))?;
                 let types = instance.get_physical_device_memory_properties(physical);
                 let kind = |bits: u32, flags: vk::MemoryPropertyFlags| (0..types.memory_type_count).find(|&i| bits & 1 << i != 0 && types.memory_types[i as usize].property_flags.contains(flags)).ok_or(format!("no memory type of {bits:#x} with {:#x}", flags.as_raw()));
                 let fams = [first, second];
@@ -207,7 +250,14 @@ mod vulkan {
                 let queues = [(device.get_device_queue(first, 0), pool(first)?), (device.get_device_queue(second, index), pool(second)?)];
                 let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
                 let (sampled, target, seen, idle) = (exported()?, exported()?, plain(3 * bytes, coherent, true)?, [plain(bytes, local, false)?, plain(bytes, local, false)?]);
+                let image = device.create_image(&vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::B8G8R8A8_UNORM).extent(vk::Extent3D { width: SIDES.0, height: SIDES.1, depth: 1 })
+                    .mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).usage(vk::ImageUsageFlags::COLOR_ATTACHMENT), None).map_err(e("vkCreateImage"))?;
+                let needs = device.get_image_memory_requirements(image);
+                let memory = device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(needs.size).memory_type_index(kind(needs.memory_type_bits, local)?), None).map_err(e("vkAllocateMemory, image"))?;
+                device.bind_image_memory(image, memory, 0).map_err(e("vkBindImageMemory"))?;
+                let view = device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(vk::Format::B8G8R8A8_UNORM).subresource_range(COLOUR), None).map_err(e("vkCreateImageView"))?;
                 Ok(Vulkan {
+                    image: (image, view),
                     semaphore_fd: khr::external_semaphore_fd::Device::new(&instance, &device), fence_fd: khr::external_fence_fd::Device::new(&instance, &device),
                     _entry: entry, _instance: instance, queues, family: if first == second { first } else { vk::QUEUE_FAMILY_IGNORED }, sampled, target, seen, idle, device, bytes,
                 })
@@ -304,6 +354,38 @@ mod vulkan {
             self.ready(queue, |d, c| self.copy(d, c, (self.idle[queue].buffer, 0), (self.idle[1 - queue].buffer, 0)))
         }
 
+        /// The gauge: a pass on the first queue, cleared, stored, and a rectangle over its upper half.
+        pub fn pass(&self) -> Result<Ready, String> {
+            self.ready(0, |d, c| {
+                let whole = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: SIDES.0, height: SIDES.1 } };
+                let half = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: SIDES.0, height: SIDES.1 / 2 } };
+                let colour = |x: f32| vk::ClearValue { color: vk::ClearColorValue { float32: [x; 4] } };
+                let to = [vk::ImageMemoryBarrier::default().image(self.image.0).subresource_range(COLOUR).new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)];
+                let into = [vk::RenderingAttachmentInfo::default().image_view(self.image.1).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE).clear_value(colour(0.25))];
+                let stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+                // SAFETY: recorded on live objects; what the image had is not kept.
+                unsafe {
+                    d.cmd_pipeline_barrier(c, stage, stage, vk::DependencyFlags::empty(), &[], &[], &to);
+                    d.cmd_begin_rendering(c, &vk::RenderingInfo::default().render_area(whole).layer_count(1).color_attachments(&into));
+                    d.cmd_clear_attachments(c, &[vk::ClearAttachment { aspect_mask: vk::ImageAspectFlags::COLOR, color_attachment: 0, clear_value: colour(0.75) }],
+                        &[vk::ClearRect { rect: half, base_array_layer: 0, layer_count: 1 }]);
+                    d.cmd_end_rendering(c);
+                }
+            })
+        }
+
+        /// After [`idle`](Self::idle): what `s` was made of goes.
+        pub fn free(&self, s: Sent) {
+            // SAFETY: the queues are idle, so nothing uses these any more, and `s` is the last to name them.
+            unsafe {
+                self.device.free_command_buffers(self.queues[s.of.queue].1, &[s.of.command]);
+                self.device.destroy_fence(s.of.fence, None);
+                self.device.destroy_semaphore(s.of.semaphore, None);
+            }
+        }
+
         /// Sends it, behind `after` if there is one. Nothing is waited for.
         pub fn send(&self, r: Ready, after: Option<OwnedFd>) -> Result<Sent, String> {
             let (waits, stages, commands) = ([r.semaphore], [vk::PipelineStageFlags::ALL_COMMANDS], [r.command]);
@@ -321,7 +403,7 @@ mod vulkan {
                 let at = smelt_kmd::transport::monotonic_ns();
                 let fd = self.fence_fd.get_fence_fd(&vk::FenceGetFdInfoKHR::default().fence(r.fence).handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD)).map_err(e("vkGetFenceFdKHR"))?;
                 // -1 is the specification's word for "done already".
-                Ok(Sent { at, asked: smelt_kmd::transport::monotonic_ns(), file: (fd >= 0).then(|| OwnedFd::from_raw_fd(fd)) })
+                Ok(Sent { at, asked: smelt_kmd::transport::monotonic_ns(), file: (fd >= 0).then(|| OwnedFd::from_raw_fd(fd)), of: r })
             }
         }
 
@@ -382,6 +464,43 @@ fn dry(dir: &Path, base: &IosBase) -> Result<ReplayKicker, String> {
     ReplayKicker::new(Arc::new(exec), desc, Default::default(), base)
 }
 
+/// `--clock`: Vulkan's copies alone, with the clock. Nothing of ours.
+#[cfg(target_os = "android")]
+fn look_at_the_clock() -> Result<i32, (i32, String)> {
+    let v = |e: String| (3, e);
+    let kernel = smelt_kmd::transport::Ioctl::open().map_err(|e| (3, format!("the kernel driver: errno {e}")))?;
+    let vk = std::mem::ManuallyDrop::new(vulkan::Vulkan::new(uireplay::PAGES).map_err(v)?);
+    let (mut all, began) = (Vec::<Copied>::new(), std::time::Instant::now());
+    // The clock is read outside what is timed: before the submit is even made, and after its end is known.
+    let mut copied = |pause: u64, copies: usize| -> Result<Copied, String> {
+        std::thread::sleep(std::time::Duration::from_millis(pause));
+        let before = uiclock::now();
+        let s = vk.send(if copies == 1 { vk.ordinary(0)? } else { vk.busy(copies, false)? }, None)?;
+        let us = (done_at(&kernel, &s)? as i64 - s.at as i64) / 1000;
+        let c = (pause, copies, us, before, uiclock::now());
+        vk.idle()?;
+        all.push(c);
+        Ok(c)
+    };
+    let say = |what: &str, c: &[Copied]| println!("{} ms, {what}: {:?}", began.elapsed().as_millis(), c.iter().map(|c| (c.2, c.3.unwrap_or(0), c.4.unwrap_or(0))).collect::<Vec<_>>());
+    println!("the clock at the start: {:?} MHz; below: (time in us, MHz before, MHz after)", uiclock::now());
+    let c = (0..10).map(|_| copied(500, 1)).collect::<Result<Vec<_>, _>>().map_err(v)?;
+    say("one copy every half second", &c);
+    for (copies, ms) in [(1, 1500), (8, 1500)] {
+        let (from, mut c) = (std::time::Instant::now(), Vec::new());
+        while from.elapsed().as_millis() < ms { c.push(copied(0, copies).map_err(v)?) }
+        // The first ones, then every so many: how the clock rises.
+        let every = (c.len() / 30).max(1);
+        say(&format!("{copies} copies at a time, back to back, {} times, the first 20", c.len()), &c[..c.len().min(20)]);
+        say(&format!("and every {every}th"), &c.iter().step_by(every).copied().collect::<Vec<_>>());
+        let falls = [1, 2, 5, 10, 20, 50, 100, 200, 500].map(|p| copied(p, 1));
+        say("one copy after 1, 2, 5, 10, 20, 50, 100, 200, 500 ms", &falls.into_iter().collect::<Result<Vec<_>, _>>().map_err(v)?);
+    }
+    by_clock(&all).iter().for_each(|l| println!("{l}"));
+    println!("RESULT: LOOKED at the clock: {} submits of Vulkan's, none of ours", all.len());
+    Ok(0)
+}
+
 #[cfg(target_os = "android")]
 fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i32, (i32, String)> {
     use smelt_kmd::Transport as _;
@@ -403,30 +522,38 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
         vk.put(0, i, old);
         vk.put(1, i, old ^ 0x0080_8080);
     }
-    let sync = |r: vulkan::Ready| -> Result<i64, String> { let s = vk.send(r, None)?; let t = done_at(&kernel, &s)?; vk.idle()?; Ok((t as i64 - s.at as i64) / 1000) };
+    let sync = |r: vulkan::Ready| -> Result<i64, String> { let s = vk.send(r, None)?; let t = done_at(&kernel, &s)?; vk.idle()?; let us = (t as i64 - s.at as i64) / 1000; vk.free(s); Ok(us) };
     let job = Ours { desc, snap, from: [(va, picture(1, vk.sampled.1.as_raw_fd(), uireplay::PAGES))], into: vk.target.1.as_raw_fd() };
 
-    let began = std::time::Instant::now();
-    let mut longest = Vec::new();
-    while !quiet(&longest) {
+    let (began, mut passes) = (std::time::Instant::now(), Vec::new());
+    let told = |p: &[(u64, i64)]| {
+        let mut t: Vec<i64> = p.iter().map(|x| x.1).collect();
+        t.sort();
+        let least = t.first().copied().unwrap_or(0);
+        format!("{} passes of Vulkan's, {least} / {} / {} us, now {:?} MHz; late (ms, us): {:?}", t.len(), t.get(t.len() / 2).copied().unwrap_or(0), t.last().copied().unwrap_or(0), uiclock::now(),
+            p.iter().filter(|x| x.1 >= least + LATE_US).collect::<Vec<_>>())
+    };
+    while !quiet(&passes) {
         if began.elapsed().as_secs() >= 30 {
-            println!("RESULT: NOT QUIET: Vulkan's small copies took {longest:?} us; nothing of ours was sent");
+            println!("RESULT: NOT QUIET for {QUIET_MS} ms in 30 s: {}; nothing of ours was sent", told(&passes));
             return Ok(8);
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let mut most = 0;
-        for _ in 0..5 { most = most.max(sync(vk.ordinary(0).map_err(v)?).map_err(v)?) }
-        longest.push(most);
+        let us = sync(vk.pass().map_err(v)?).map_err(v)?;
+        passes.push((began.elapsed().as_millis() as u64, us));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    println!("quiet after {} ms: the longest of five small copies, every half second: {longest:?} us", began.elapsed().as_millis());
+    println!("quiet after {} ms: {}", began.elapsed().as_millis(), told(&passes));
 
     session(exec).map_err(ours)?;
     let (mut drawn, mut ta, mut d3) = (Vec::new(), 0, 0);
     for k in 0..2 {
         sync(vk.reset(k).map_err(v)?).map_err(v)?;
         let t = job.lay(exec).map_err(ours)?;
+        let before = uiclock::now();
         exec.ui_kick(t, None).map_err(ours)?;
-        exec.ui_wait(t).map_err(ours)?;
+        let waited = exec.ui_wait(t);
+        println!("the clock before and after our job: {before:?} to {:?} MHz", uiclock::now());
+        waited.map_err(ours)?;
         let e = exec.ui_ends(t).ok_or_else(|| (3, "the kernel gave no times of our job".to_string()))?;
         exec.ui_release(t);
         ta = (e.ta as i64 - e.kicked as i64) / 1000;
@@ -442,7 +569,7 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
     let mut usual = [0i64; 2];
     for (q, u) in usual.iter_mut().enumerate() { for _ in 0..3 { *u = (*u).max(sync(vk.ordinary(q).map_err(v)?).map_err(v)?) } }
     let eight = (0..3).map(|_| vk.busy(8, false).and_then(&sync)).collect::<Result<Vec<_>, _>>().map_err(v)?.into_iter().min().unwrap_or(0).max(1);
-    println!("usual: an ordinary submit {usual:?} us; eight copies {eight} us");
+    println!("usual: an ordinary submit {usual:?} us; eight copies {eight} us; now {:?} MHz", uiclock::now());
     // Copies, and the microseconds they took: of the last round, for the next.
     let mut speed = (8, eight);
 
@@ -466,6 +593,7 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
             return Ok(6);
         };
         let file = file.try_clone().map_err(|e| (3, e.to_string()))?;
+        let clock = uiclock::now();
         let kicked = smelt_kmd::transport::monotonic_ns();
         exec.ui_kick_behind_another_driver(t, file).map_err(ours)?;
         // Whatever comes of the rest, ours is waited for first: it is on its way.
@@ -474,6 +602,7 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
         let mine = fence.as_ref().ok().and_then(|f| f.try_clone().ok());
         let first = match fence { Ok(f) if least > 0 => take.take().map(|r| vk.send(r, Some(f))), _ => None };
         let waited = exec.ui_wait(t);
+        println!("the clock before our kick and after our job: {clock:?} to {:?} MHz", uiclock::now());
         // Said first of all, however it ended.
         println!("from the first submit of {n} copies: our kick at {} us, our 3D's fence {:?} us", us(kicked), mine.as_ref().and_then(|f| kernel.signalled_at(f.as_raw_fd())).map(us));
         for (i, s) in sent.iter().enumerate() { println!("  second queue's submit {}: sent {} us, done {:?} us", i + 1, us(s.at), done_at(&kernel, s).map(us)) }
@@ -521,6 +650,8 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
 fn run() -> Result<i32, (i32, String)> {
     let u = |e: String| (2, e);
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "android")]
+    if args == ["--clock"] { return look_at_the_clock() }
     let (long, args): (Vec<&String>, Vec<&String>) = args.iter().partition(|a| *a == "--30ms");
     let (is_dry, paths): (Vec<&String>, Vec<&String>) = args.into_iter().partition(|a| *a == "--dry");
     let [pm4, display] = paths[..] else { return Err(u(USAGE.into())) };
