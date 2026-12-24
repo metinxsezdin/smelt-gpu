@@ -228,7 +228,7 @@ Today iDroid's submit thread waits on the CPU for Smelt's word, and Smelt for it
 2. **No way back.** After Vulkan's next work is submitted, neither the last look at the turn nor the limit of 300 ms can take the image back. If our job hangs, Vulkan's queue stands with it until the kernel ends the job (one hang measured: 59 ms). Whether the fence then signals and with what status is not known.
 3. **The kick can fail.** The pass may be left out only after the kick returned with a fence. Any failure before it: no semaphore, Vulkan draws.
 4. **Lifetime.** iOS's image and the copies stay mapped and referenced until the fence, though the turn is over on the CPU. Today the end of the turn and the end of the job are one moment; the record must then be held by the job.
-5. **Not known on this phone:** that our kick waits for a fence of *Vulkan's* (only for our own: fence2). That an imported file makes the vendor's queue wait (memq1 only asked whether it can be given and taken). Each needs a first run of its own without an iOS image.
+5. **Not known on this phone:** that our kick waits for a fence of *Vulkan's* (only for our own: fence2). That an imported file makes the vendor's queue wait is shown by now (vkw3, below).
 
 **Step A: Vulkan's queue waits for our fence** (saves the wait for the GPU and the look, 1.6 ms of the fastest turn, more where the thread wakes late).
 | Where | What |
@@ -239,12 +239,56 @@ Today iDroid's submit thread waits on the CPU for Smelt's word, and Smelt for it
 | reims `SharedTurn` | a new end, `Drawn` with a file: stores the file, sets the word that leaves the pass out, then lets go; an import that fails before the submit puts the pass back |
 | Smelt | `uishared::into` ends the turn right after the kick with a dup of the 3D fence, and waits for the fence afterwards, for the session and for the log |
 
+#### Step A, before the code (2026-12-24)
+**What it rests on. vkw3 [phone, iOS off], by a rule fixed before the run:** six jobs of ours on their way, a Vulkan submit behind the last one's kick that copies its picture out of a dma-buf. Without our fence: both copies the old picture in every pixel, done 1.8 ms before our 3D. With it (SYNC_FD into a temporary binary
+semaphore): both copies our finished picture in every pixel, the file done 755 us after our 3D (the copies take 904 alone), and right in 512 of 512 places the moment the file was done. So Vulkan's queue waits on the GPU, and its exported file is the end of its own work. One driver, one process, one submit.
+
+**1. Our job fails after Vulkan's submit is on its way with our fence.**
+| What happens | The fence | Vulkan's queue | Who draws the pass |
+|---|---|---|---|
+| The kick is refused, or anything before it fails | there is none | nothing was given to it: the turn ends as today | Vulkan |
+| The GPU drops the job (all3) | signals in time, status 1 | goes on, right away | **nobody.** The image is as before the pass until iOS draws there again |
+| The GPU hangs in it and the firmware resets it | signalled after 57.7, 59.0 and 59.6 ms in the three cases there are (u14, bisect_2, h2; that they were hangs is [inf]), with status 1 in h2, not noted for the others | stands for that long, then goes on [inf: Vulkan was not waiting in any of them] | **nobody**, or a part |
+| The kernel never ends it | never | never goes on | nobody: the device is lost, as when a job of Vulkan's own does that. The 300 ms limit helps no more |
+
+So iOS's queue cannot hang by our waiting as long as the kernel ends every job it took, and it did each time. Three rules keep it so:
+- **A job whose fence Vulkan gets waits for nothing itself.** Everything before it is over: our CPU sees to that today for every job into another driver's image (`foreign`), and it stays. So nothing can wait in a circle. Step B breaks this rule and needs its own answer.
+- **Only the fence of a job the kernel has already taken is given away,** never one of a job that is only laid out.
+- **The first fence that is late (over 5 ms after its turn came on the GPU) or ends with an error is the end of turns in this process.** That limits the damage to one pass; it does not repair it.
+
+*A small run for this, iOS off, no hang made on purpose:* vk_wait with a fence that stays open for about 60 ms (as many jobs before the last as that takes), to see that Vulkan's queue bears such a wait and does not call its device lost. A real hang can end in a reboot (`--kick`: page fault); I would not make one.
+An error status cannot be made without one, so what Vulkan does with it stays unknown.
+
+**2. Nobody can look before Vulkan goes on.** What stands in for the look:
+- *Before the pass:* today's three proofs of the very pipelines (by copies, in a turn, dry), and in front of step A a fourth: at least 20 passes of the set drawn in Vulkan's stead with the look, every one changed, none dropped. The set loses it with whatever makes it lose the others.
+- *After the pass, late:* Vulkan copies the image for us, once before our job and once behind our fence, in the segments that hand it over and take it back. The runtime already copies the target before a turn. We compare the two when the command buffer is over: nobody waits. Changed nothing at all: dropped. It costs two copies of the image on
+  the GPU, some 0.45 ms each for a whole screen (vkw3: 904 us for two), so not for every pass: for each of a set's first 20 under step A, then one in 16, and all again after anything unusual.
+- **It notices a drop, and does not mend it.** By then the picture was shown. One noticed drop ends step A in this process: turns go on as today, with the look.
+- What it cannot see is what today's look cannot either: a pass of which only a part was drawn, and a wrong colour. That is what the comparisons before are for.
+
+**3. Which submits must carry the semaphore.** A binary semaphore is waited for once, by one submit.
+- *The same queue:* the segment that takes the image back waits for it, at all stages, and begins with the barrier that acquires the image from the other driver. Everything recorded or submitted later on this queue comes behind that barrier. So this one segment is enough, and it must be there even if nothing follows in the command buffer:
+  its end is what the buffer's completion, a CPU read or a present waits for.
+- *Other queues:* today nothing of any queue goes to the driver while a turn is on, because the guest orders what its queues share by the order it commits in and knows of no wait of ours. With step A the turn is over sooner than our job. So until our fence is done, the first submit of every other queue waits for a dup of the same file, too
+  (one sync file may be imported many times, each dup is its own). Not only those that name the image: rt does not know at that place what a buffer reads.
+- *The other direction:* our next job into or out of the same image comes after Vulkan's work on it by the next turn's own hand-over, as today.
+- *What we hold:* the image, the copies the job samples and the record live until our fence is done, not until the turn ends.
+
+**4. The switch.** `SMELT_SHARED_AHEAD=1`, off by default; without `SMELT_SHARED_TURN=instead` it is refused by name, and so is a device without the extension.
+1. *Dry first.* Our job into iOS's image, the fence to Vulkan, and Vulkan's own pass behind it, which draws over it. For a dry job the late look compares whole pictures: the copy behind our fence against what the same job drew into memory of ours. So a dry run proves the order and the picture without anybody waiting.
+2. *Then real ones,* first 100, with the late look on every one.
+3. The log says for each: how long Vulkan's thread was held, when our fence was done, what the late look saw; and for the run how many were looked at and how many changed nothing.
+
+**What it saves** (step4d's shape, 8.1 ms): the GPU 0.55, its read-back 0.1, the look after 1.0, the waking and the end 0.3; and the look before, 1.1, as Vulkan's copy takes its place. About 3 ms of 8. The rest is our CPU before the kick: building ahead or keeping the last job.
+
+**Size:** the runtime's and the hook's half was written as "stepA" on 2026-12-23 against an older tree (144 new lines in the runtime, 64 in the hook; compiled, its tests passed, never run on a GPU) [src]; the other queues' waits and the late look are new.
+
 **Step B: our kick waits for Vulkan** (saves waking us as Vulkan arrives, `comes`): the hand-over segment signals an exportable binary semaphore, its file goes to our kick as the check fence. rt can signal a binary semaphore already (`Segment::binary`, for presents). Needs the coordinator's yes and a run of its own.
 
 **Before both: build ahead.** What does not need the commit (pictures, layout, programs, checks) while Vulkan still works; only the pass's buffers are read after it. No new risk: `ask` stays the last thing before the kick.
 
 **A loading pass of which only a part was drawn.** Not one was seen: every dropped job left every pixel alone. An exact check from the geometry is not possible: an opaque draw may write the colour that is there. What can be had cheaply:
-- *Was it dropped whole?* The kernel's times of the two fences: a dropped job's 3D fence came 42 us after its TA fence (all3), a drawn one's takes hundreds. No memory is read. To be counted over many jobs before it decides anything.
+- *Was it dropped whole?* **The kernel's times do not tell.** A dropped job's 3D fence came 42 us after its TA fence (all3), but of 6,941 drawn passes of 780x1740 one in a hundred has less than 18 us, the least 2 (all logs to step4e, 2026-12-24) [phone].
 - *Is a part missing?* A few places inside each draw's rectangle instead of a fixed grid, and a note in the log when a large draw changed none of them. It can only be a hint. How often it is wrong can be counted offline on the equal dumps that have the earlier picture.
 
 **step4c [phone], the widgets page, `SMELT_UI_INTO=500`:** 500 of 500 drawn by us, none unchanged; Vulkan waited 5.3 ms at the median, 10.1 at 95 %, 16.3 at most.
