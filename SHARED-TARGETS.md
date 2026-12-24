@@ -679,3 +679,14 @@ the same list while it scrolls and only the glyphs' counts differ; of the rest m
 - Not while the command buffer waits for an event the CPU may signal: until then the app may write. 1,449 wait for an event, 43 (1.1 %) for a value that is not there yet at their commit.
 In both cases, and in doubt, the passes are made at the signal as today. Programs may also be moved between the making and the kick (`make_room`), so their stamp is looked at again.
 **Who:** the making at the commit and the second thread are a7648c1598bf253e4's, after the kept job; the call from iDroid's hook at the commit, with a word whether the bytes are final, is this branch's, after diff B.
+
+### 11. Before a landing that is not dry: what must be closed (2026-12-24)
+`SMELT_LANDING=dry` stays the only value the code takes until every line here is done, a dry run on the phone was read, and the user has said yes.
+1. **The withdrawal.** The landing's segment was submitted, the passes' is withdrawn for want of memory: rt records the passes' moves in their stead, from undefined, over the landed picture. Must not happen for a run whose landing went (`only_drawn`). Dry it does no harm. (a7648c1598bf253e4, second reading of diff B)
+2. **rt's own tests of heaps:** 7 are skipped on this Mac for want of llvm-as. They have to run somewhere with the changed order of the moves.
+3. **HOLE:** a pass whose draws were kept from Vulkan and that got no turn.
+4. **The reset ahead of the landing on the phone:** over1 had none. A case set for vk_land: a target whose memory another image wrote before, reset, then landed.
+5. **A pass that loads:** rt takes one into a run, and only the hook keeps it out. When loading passes land, the buffer must hold what they load, or rt refuses.
+6. **After `Broken`** Smelt compares nothing (a846dece5ad5ac379: done, not run yet).
+**The GPU's side:** at 396 MHz a job cut to 8x9 costs 185 us in a row, one of 224x112 324; the full size 395 (`sizes`). A chain of six, cut, is 1.1 to 1.9 ms against the vendor's 1.4. So landing whole rows is for the order of things, not for the GPU's time.
+**The landing's rows** are the full 780 for the first dry run. After it a846dece5ad5ac379 takes rows of the pass's own width as well, width times bytes a pixel rounded up to 128, for the sizes that were captured first.
