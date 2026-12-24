@@ -166,6 +166,7 @@ class Machine:
 
     def put(self, r, w):
         d = r['D'][0]
+        if r.get('fwd') == (5, 8): self.I.pop(d, None); return    # without bit 18 it does not reach the place the next calculation reads (6 captures of ours, the read in the very next group): whoever reads there is refused
         if 'fwd' in r: self.I[d] = w; return
         if r.get('hand') in ('A', 'B', 'C'): self.hand(r)
         self.R[d] = w

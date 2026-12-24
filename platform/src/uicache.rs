@@ -256,17 +256,7 @@ impl Cache {
         self.files.get(&file)?;
         let got = self.read(&file, &key).and_then(|mut k| {
             let push = crate::bridge::push(p.push.as_ref().unwrap());
-            let mut own = Vec::new();
-            for (at, e) in &k.own {
-                let next = OWN.start + self.own.len() as u32;
-                let element = *self.own.entry(*e).or_insert(next);
-                if element >= OWN.end {
-                    return Err("no element left for its sampler".into());
-                }
-                k.found.set_push(*at, element)?;
-                own.push((element, *e));
-            }
-            k.found.samplers = arrays(&own);
+            k.number(&mut self.own)?;
             Pipes::default().add(&k.found, push).map(|_| k.found)
         });
         got.map_err(|e| say!("ignored {file}: {e}")).ok()
@@ -615,18 +605,38 @@ pub(crate) fn kept_files(dir: &Path) -> Vec<(String, Vec<u32>, Option<u32>)> {
     kept_compiles(dir).into_iter().map(|(key, f)| (key, f.fragment.1, f.colour0)).collect()
 }
 
-/// The whole compiles.
+impl Kept {
+    /// The shader's own samplers get their elements: the same for the same sampler, `own` having those given so far.
+    fn number(&mut self, given: &mut HashMap<Entries, u32>) -> Result<(), String> {
+        let mut own = Vec::new();
+        for (at, e) in &self.own {
+            let next = OWN.start + given.len() as u32;
+            let element = *given.entry(*e).or_insert(next);
+            if element >= OWN.end {
+                return Err("no element left for its sampler".into());
+            }
+            self.found.set_push(*at, element)?;
+            own.push((element, *e));
+        }
+        self.found.samplers = arrays(&own);
+        Ok(())
+    }
+}
+
+/// The whole compiles, as [`Cache::get`] gives them.
 #[cfg(test)]
 pub(crate) fn kept_compiles(dir: &Path) -> Vec<(String, VendorFound)> {
     let mut names: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(END)).collect();
     names.sort();
+    let mut given = HashMap::new();
     names.iter().map(|p| {
         let b = std::fs::read(p).unwrap();
         let (body, sum) = b.strip_prefix(MAGIC).unwrap().split_last_chunk::<32>().unwrap();
         assert_eq!(Sha256::digest(body)[..], sum[..], "{}", p.display());
         let mut r = Reader(body);
         let (_, key) = (r.text().unwrap(), r.text().unwrap());
-        let k = r.kept().unwrap();
+        let mut k = r.kept().unwrap();
+        k.number(&mut given).unwrap();
         (key, k.found)
     }).collect()
 }
