@@ -742,3 +742,5 @@ step1'in sebebi bulundu (kod okunarak): iOS geçişin çizim boyunu açıkça s�
 **caprims 15:05 ve caprims2 15:13 (kullanıcının sözüyle, kilitli, yalnız derleme, tahminler önceden kilitli 86d2c100… ve 716e12c0…): 9 / 9 ve 8 / 8 derlendi.** caprims'in kilitli çıtasına göre tam biçimlerin hiçbiri iyi değil; eksikler yer yer biliniyor (a83), caprims2 onları soruyor.
 **capui10 15:13 (üreticinin sürücüsü, 9 iş): 6 PASS, 3 BAD.** BAD olanların üçü de derinliksiz yükleyenler (`h_*_plain`): resim beklenenden başka; sebep okunacak, o üçü ölçü sayılmaz. RGBA16F arkasında RG32F ve RGBA16F olan parçalar (kinds1'de geri çevrilen 20 parça); sonuçları okunuyor.
 
+
+**caprims3 15:33 ("tel boş", yalnız derleme, tahmin önceden kilitli f0029418…): SONUÇ YOK.** Kablosuz adb'nin cevabı yolda kayboldu (çıktı ve çıkış kodu boş), runcap durdu. Telefon yeniden başlamadı (uptime 186278 → 186335), takılı süreç yok, telefondaki klasör silinmiş. Hemen ardından 30 küçük çağrının 30'u cevaplandı, ama yavaş: ortanca 286 ms, en uzunu 810 ms. GPU'ya iş gönderilmedi. Kural gereği kullanıcıya soruldu, ondan önce yeni koşu yok.
