@@ -11,7 +11,8 @@ use metal2vulkan_air::ir::{self as air, Const, ConstId, Module, Type, TypeId, Va
 use metal2vulkan_air::ir::{
     BinOp as ABin, CastOp as ACast, FloatPredicate as FP, InstKind, IntPredicate as IP,
 };
-use metal2vulkan_air::{container, Entry, SpecRequest};
+pub use metal2vulkan_air::Entry;
+use metal2vulkan_air::{container, SpecRequest};
 use std::collections::HashMap;
 
 fn unsup(s: impl Into<String>) -> Error {
