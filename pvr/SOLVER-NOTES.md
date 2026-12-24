@@ -1070,10 +1070,11 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 
 ## 2026-12-25: rimpic drew nothing: our rims stood in the state of a discard. They are NOT shown to be right
 - *What ran:* one submit, a box's rims with our program, iOS off. The fence came in time, no hang, and the picture is the one before, byte for byte. The model changes 4,505 pixels there. iOS's program was to come second and was not sent.
-- *What was read, no new run:* item 1 of the pipelines' state in the phone's cache. 693 have 022e0f00, 115 have 042e0f00, 14 have 002e0f00. Just the 115 programs with bit 26 have the group 800041dc, once each, none of the other 707. All are of
-  functions with a discard, iOS's four rims among them. Every program of ours that has drawn iOS's picture stands in 022e0f00. We had kept iOS's state for the rims and left the group out with the discard.
+- *What was read, no new run:* item 1 of the pipelines' state in the phone's cache. 693 have 022e0f00, 115 have 042e0f00, 14 have 002e0f00. Just the 115 programs with bit 26 have the group 800041dc, once each, none of the other 707. The 115 are
+  30 different pipelines: 17 of them are all those that our compiler refuses for their discard, iOS's four rims among them; the other 13 it refuses for something that comes earlier, so whether they have one was not looked at. Of the 23
+  programs in uiown-seen.txt 21 stand in 022e0f00, one in 002e0f00, one is not in the cache. We had kept iOS's state for the rims and left the group out with the discard.
 - *What I had written was wrong:* "the state does not tell them apart" stood on one pair of captures, and I had looked at the state alone, not at the program. That pair (capnext d_yes) and caprims b_all are the only two of about 3,500 captures with the group,
-  and the only two with a discard; but both have 022e0f00. So by the rule **bit 26 is not decoded**: the group goes with a discard everywhere, the bit only on the phone. Why the captures lack it is not known.
+  and the only two whose source has a discard, where the source is kept beside the capture; but both have 022e0f00. So by the rule **bit 26 is not decoded**: the group goes with a discard everywhere, the bit only on the phone. Why the captures lack it is not known.
 - *Likely, not shown:* the bit makes the GPU wait for the program to say which pixels stay; ours never says so, and all are dropped. Whether this draw changes anything with iOS's own program was never seen either.
 - *Not the earlier kind of dropped pass* (all3, 2026-12-23): that one began at 1,168 corners in a pass, by some memory that ran full; here it is one draw of two triangles.
 - *Changed:* `uiown::state_for`. A program of ours without the group gets the state the vendor gave the same program in caprims3 (022e0f00); a state with the bit that is not iOS's rims' is refused by name (own-feedback), a program with the group too, and the
