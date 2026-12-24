@@ -459,6 +459,12 @@ fn passes(dir: &Path, dev: &Device) -> (World, Vec<Pass>) {
                     }
                     if let (Some(c), Some(&(sw, sh))) = (rec.colors.iter().find(|c| c.index == 0), w.stated.get(&a[0].obj().unwrap())) && let Some(t) = rec.textures.get(&c.texture) {
                         let (tw, th) = ((t.width >> rec.level).max(1), (t.height >> rec.level).max(1));
+                        #[cfg(feature = "turn")]
+                        if (sw != 0 && sw < tw) || (sh != 0 && sh < th) {
+                            // As iDroid's `offload::part` tells it.
+                            let of = |stated: u64, whole: u64| if stated == 0 { whole } else { stated.min(whole) };
+                            rec.part = Some((of(sw, tw), of(sh, th)));
+                        }
                         if (sw != 0 && sw < tw) || (sh != 0 && sh < th) { *w.notes.borrow_mut().entry(format!("renders a part of its target: format {} load {} levels {}", t.pixel_format, c.load, t.mipmap_level_count)).or_default() += 1 }
                     }
                     // rt_platform/command.rs `offer_pass`: colour 0 at level 0, slice 0, of a format `offload::bytes_per_pixel` knows.
@@ -1056,6 +1062,21 @@ fn main() {
             *whole.entry(runs.iter().map(|r| format!("{}{}:{}", r.0, r.1, r.2)).collect::<Vec<_>>().join(" ")).or_default() += 1;
         }
         for (k, n) in orders.iter().chain(&whole) { println!("{n:6} {k}") }
+        #[cfg(feature = "turn")]
+        {
+            println!("== passes into a part of their target: passes, draws; colour 0's format and load action; what else refuses them");
+            let mut n: BTreeMap<String, (usize, usize, BTreeSet<String>)> = BTreeMap::new();
+            for (p, r) in used.iter().zip(&rows).filter(|(p, _)| p.rec.part.is_some()) {
+                let c = p.rec.colors.iter().find(|c| c.index == 0).unwrap();
+                let t = &p.rec.textures[&c.texture];
+                let e = n.entry(format!("format {} load {}, {:?}", t.pixel_format, c.load, r.all)).or_default();
+                let (w, h) = p.rec.part.unwrap();
+                e.0 += 1;
+                e.1 += p.rec.cmds.iter().filter(|c| matches!(c, RecCmd::Draw { .. } | RecCmd::DrawIndexed { .. } | RecCmd::DrawInstanced { .. } | RecCmd::DrawIndexedInstanced { .. })).count();
+                e.2.insert(format!("{w}x{h} of {}x{}", t.width, t.height));
+            }
+            for (k, (p, d, s)) in &n { println!("{p:6} {d:6} {k}; {} sizes, {}", s.len(), s.iter().take(4).cloned().collect::<Vec<_>>().join(", ")) }
+        }
         println!("== passes into RGBA16F: (index, format, load action, store action, clear colour)");
         for (k, (n, s)) in n { println!("{n:6} {k} | {} sizes, {:?} to {:?}", s.len(), s.iter().min_by_key(|s| s.0 * s.1).unwrap(), s.iter().max_by_key(|s| s.0 * s.1).unwrap()) }
     }

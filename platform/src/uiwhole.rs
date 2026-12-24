@@ -397,6 +397,40 @@ fn an_astc_texture_changes_its_entry_and_its_texels_alone() {
     assert_eq!(n, 3);
 }
 
+/// A pass that loads into a part of its target is the job of the whole pass with its draws cut (`uilive::plan`): the loader still covers the whole target, both
+/// commands and all they name are the same, and of the stream only the rectangles and the tiles they touch are others.
+#[test]
+fn a_part_that_loads_cuts_the_draws_and_not_the_loader() {
+    let Some((base, pipes, mut ui, _, _, whole)) = small(Some(0)) else { return println!("SKIP: no recorded grabs") };
+    let (dir, _) = super::tests::base().unwrap();
+    assert!(ui.load && ui.draws.iter().all(|d| d.scissor.w > 0 && d.scissor.h > 0));
+    let reach = |d: &Draw| (d.scissor.x + d.scissor.w, d.scissor.y + d.scissor.h);
+    // Through the middle of what the draws reach, so that each is cut or left whole.
+    let part = ui.draws.iter().map(reach).fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+    let part = (part.0.div_ceil(2) + 1, part.1.div_ceil(2) + 1);
+    let mut cut = 0;
+    ui.draws.retain_mut(|d| {
+        let s = &mut d.scissor;
+        let was = *s;
+        (s.x, s.y) = (s.x.min(part.0), s.y.min(part.1));
+        (s.w, s.h) = (s.w.min(part.0 - s.x), s.h.min(part.1 - s.y));
+        cut += (*s != was) as usize;
+        s.w > 0 && s.h > 0
+    });
+    assert!(cut > 0 && !ui.draws.is_empty(), "{part:?}");
+    let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19])]));
+    let job = build(&base, &pipes, &ui, Some(&reload)).unwrap();
+    let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+    let to = target_for(ui.width, ui.height);
+    let (desc, s) = kicker.on(to, target_format(BGRA8).unwrap()).finish_as(to, &job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+    check(&base, &s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+    let differ: Vec<_> = differences(&commands(&s), &commands(&whole)).into_iter().filter(|(n, ..)| !matches!(n.as_str(), "TA record" | "background data")).collect();
+    assert_eq!(differ, [], "but for where the constants lie, which fewer draws move");
+    for (n, o, a, b) in differences(&stream(&s), &stream(&whole)).iter().filter(|(n, ..)| n.starts_with("draw 0: ")) {
+        assert!(matches!(n.as_str(), "draw 0: stream, between" | "draw 0: item 10"), "{n} +{o:#x}: {a:08x}, {b:08x}");
+    }
+}
+
 /// Every pass of iOS's in the recorded grabs as a finished, checked job, cleared and loaded, one line with its hash: all memory it brings, and both commands. That a
 /// branch changes nothing while its switches are off shows by the same lines from the tree it goes into:
 /// `cargo test --offline --features .. --lib -- every_recorded_job --nocapture | grep '^JOB '`, sorted, from both.
