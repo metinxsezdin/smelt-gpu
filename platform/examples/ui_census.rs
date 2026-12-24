@@ -9,7 +9,7 @@
 //! again, until it says yes: that gives the whole set of reasons of a pass. "alone": the passes whose set is that reason only.
 //! With `--features levels` passes that draw into a mip level are asked of `plan` too, as iDroid with `$PVRSP/hybrid/mips/levels-reims-vgpu.diff` offers them.
 //! With `--features half` those into RGBA16F too (`$PVRSP/hybrid/half/half-reims-vgpu.diff`).
-//! `--rows`: no sums, but a line for each command buffer with the order of its passes and what lies between them, and one for each pass: `pvr/sh/rows.py` reads them.
+//! `--rows`: no sums, but a line for each command buffer with the order of its passes and what lies between them, and one for each pass: `pvr/sh/rows.py` reads them. For a pass into a level of a chain one more: what it samples, and under which id.
 //! Not seen here: what only the phone's compile of a pipeline tells (`vcown::find_programs`, `Pipes::add`), and what needs the buffers' bytes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1052,6 +1052,16 @@ fn main() {
             let t0 = c0.and_then(|c| p.rec.textures.get(&c.texture).map(|t| (c.texture & 0xffff_ffff, t)));
             println!("PASS\t{}\t{}\t{}\t{t}\t{}\t{load}\t{}\t{}", p.began, p.frame, row.draws, t0.map_or("-".into(), |(id, t)| format!("{id} {}x{} f{} L{} l{} s{}", t.width, t.height, t.pixel_format, t.mipmap_level_count, p.rec.level, t.sample_count)),
                 if own(p) { "host" } else { "ios" }, row.all.iter().cloned().collect::<Vec<_>>().join("|"));
+            // Into a picture of several levels: what the pass samples, and whether of its own picture under the target's id or by a view of another.
+            if let Some((c, t)) = c0.and_then(|c| p.rec.textures.get(&c.texture).map(|t| (c.texture, t))).filter(|(_, t)| t.mipmap_level_count > 1) {
+                let root = |id: u64| *w.views.get(&id).unwrap_or(&id);
+                let read: BTreeSet<u64> = p.rec.cmds.iter().filter_map(|x| if let RecCmd::FragmentTexture { texture, .. } = x { *texture } else { None }).collect();
+                let of: Vec<_> = read.iter().filter_map(|id| p.rec.textures.get(id).map(|t| (id, t))).map(|(&id, x)| {
+                    let whose = if id == c { "its own id" } else if root(id) == root(c) { "its own picture by another id" } else { "another" };
+                    format!("{whose} {}x{} f{} L{}", x.width, x.height, x.pixel_format, x.mipmap_level_count)
+                }).collect();
+                println!("CHAIN\t{}\t{}x{} of {} levels, level {}\t{}", p.began, t.width, t.height, t.mipmap_level_count, p.rec.level, of.join(" + "));
+            }
         }
         row
     }).collect();
