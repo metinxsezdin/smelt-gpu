@@ -1,5 +1,7 @@
 //! iOS's colour matrix programs from the recorded library. Library and live programs stay on this Mac; without them these tests say SKIP.
-use smelt_shaderc::{ir::Func, lower, passes};
+use smelt_shaderc::ir::{Func, Op};
+use smelt_shaderc::isel::{Blend, BlockWord, ColourState};
+use smelt_shaderc::{lower, matrixfrag, passes};
 
 fn local(p: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("idroid-build/pvr-scratchpad-2026-12-17").join(p)
@@ -26,4 +28,80 @@ fn list() {
         println!("== {id}, {} live words", w.len());
         for (i, x) in f.insts.iter().enumerate() { println!("  {i}: {:?} {:?}", x.ty.s, x.op) }
     }
+}
+
+/// What the vendor made of our own shader (`programs.tsv`, from capmat's `all`).
+fn captured() -> Option<Vec<u32>> {
+    let t = std::fs::read_to_string(local("hybrid/vert/livefrag/programs.tsv")).ok()?;
+    Some(t.lines().find_map(|l| l.strip_prefix("matrix_all\t")).expect("capmat's program is not in the list").split(' ').map(|w| u32::from_str_radix(w, 16).unwrap()).collect())
+}
+
+fn groups(w: &[u32]) -> Vec<&[u32]> {
+    w.split_inclusive(|x| x >> 31 == 1).collect()
+}
+
+/// With the constants where the vendor put them the program is the captured one, every bit. With them where our draws put them each group differs in the numbers of those registers alone.
+#[test]
+fn moved_and_nothing_else() {
+    let Some(want) = captured() else { return println!("SKIP: capmat's program is not here") };
+    let same = matrixfrag::program(&matrixfrag::CAPTURED).unwrap();
+    assert_eq!(same.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>(), want.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>());
+    let ours = matrixfrag::program(&matrixfrag::DRAW).unwrap();
+    let (a, b) = (groups(&want), groups(&ours));
+    assert_eq!(a.len(), b.len(), "other groups");
+    // An operand's register bits, and the two bits that say shared register when both are clear.
+    let slots: [([u32; 7], [u32; 2]); 3] = [([6, 12, 20, 19, 29, 28, 46], [11, 15]), ([22, 32, 38, 40, 50, 58, 71], [1, 43]), ([14, 21, 25, 27, 37, 39, 51], [2, 35])];
+    let (mut moved, mut texel) = (0, 0);
+    for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+        assert_eq!(x.len(), y.len(), "group {i} has another length: the jumps would miss");
+        let wide = |g: &[u32]| (0..3).fold(0u128, |a, k| a | (g.get(k).copied().unwrap_or([0, 0x40_0808, 0x400][k]) as u128 & if k + 1 == g.len() { 0x7fff_ffff } else { 0xffff_ffff }) << (32 * k));
+        let (p, q) = (wide(x), wide(y));
+        if p == q { continue }
+        let on = |w: u128, b: u32| w >> b & 1 == 1;
+        let allowed: u128 = if x[0] & 0x3f == 0x3e {
+            texel += 1;
+            [7, 8, 9, 10, 11, 14, 19, 20, 27, 30, 38, 40, 42, 43, 44, 45].iter().fold(0, |a, b| a | 1 << b)
+        } else {
+            assert_eq!(x[0] & 1, 1, "group {i} is no float group and differs");
+            moved += 1;
+            slots.iter().filter(|(_, s)| s.iter().all(|b| !on(p, *b) && !on(q, *b))).flat_map(|(r, _)| r).fold(0, |a, b| a | 1 << b)
+        };
+        assert_eq!((p ^ q) & !allowed, 0, "group {i}: {x:08x?} and {y:08x?} differ in more than a constant's register");
+    }
+    println!("{} groups, {moved} with a constant in another register, {texel} texel; nothing else differs", a.len());
+    assert_eq!(texel, 1);
+    if let Ok(o) = std::env::var("MATRIXFRAG_OUT") { std::fs::write(o, ours.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")).unwrap() }
+}
+
+fn state(tile_word: u8) -> Vec<(u32, ColourState<'static>)> {
+    ["BGRA8Unorm", "RGBA16Float", "R32Float"].iter().zip(0..).map(|(f, i)| (i, ColourState { format: f, blend: None, write_mask: if i == 0 { 15 } else { 0 }, tile_word })).collect()
+}
+
+/// iOS's function of 89802d has it, its two relatives and another function have not; nor has it in another state.
+#[test]
+fn for_89802d_alone() {
+    let Some((f, _)) = pipeline("89802d") else { return println!("SKIP: no library") };
+    let p = matrixfrag::select(&f, &state(2)).unwrap_or_else(|e| panic!("{e}; its mark is {:016x}", matrixfrag::mark(&f)));
+    assert_eq!((p.words.len(), p.doutu_hi, p.block.len(), p.block_reg), (182, 12, 25, 2));
+    for id in ["2a7a41", "ab60de", "8b2161"] {
+        let e = matrixfrag::select(&pipeline(id).unwrap().0, &state(2)).unwrap_err().to_string();
+        assert!(e.contains("matrix-fragment: "), "{id}: {e}");
+    }
+    assert!(matrixfrag::select(&f, &state(0)).is_err());
+    let mut s = state(2);
+    s[0].1.blend = Some(Blend::PREMUL_OVER);
+    assert!(matrixfrag::select(&f, &s).is_err());
+    // The constants are the function's own: every place it reads, and no other.
+    let at = |v: u32| match &f.insts[v as usize].op { Op::Const(c) => c[0].unwrap(), o => panic!("{o:?}") };
+    let mut reads: Vec<(u32, u32, bool)> = f.insts.iter().filter_map(|i| match i.op { Op::LoadHalf { binding, offset } => Some((binding, at(offset), true)), Op::LoadBuf { binding, offset } => Some((binding, at(offset), false)), _ => None }).collect();
+    let mut block: Vec<(u32, u32, bool)> = p.block.iter().flat_map(|w| match *w {
+        BlockWord::HalfToF32 { binding, byte } => vec![(binding, byte, true)],
+        // Words as they are hold two halves; the bias is one float.
+        BlockWord::F32 { binding: 1, byte } => vec![(1, byte, true), (1, byte + 2, true)],
+        BlockWord::F32 { binding, byte } => vec![(binding, byte, false)],
+        _ => vec![],
+    }).collect();
+    for l in [&mut reads, &mut block] { l.sort(); l.dedup() }
+    assert_eq!(reads, block);
+    println!("89802d: {} words, {} constants from {} places, as the function reads them", p.words.len(), p.block.len(), reads.len());
 }

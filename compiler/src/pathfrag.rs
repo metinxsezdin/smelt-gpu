@@ -93,10 +93,10 @@ pub struct Waits {
     pub before_write: bool,
 }
 
-const A: ([u32; 7], [u32; 3], u32) = ([6, 12, 20, 19, 29, 28, 46], [11, 15, 30], 9);
-const B: ([u32; 7], [u32; 3], u32) = ([22, 32, 38, 40, 50, 58, 71], [1, 43, 34], 10);
-const C: ([u32; 7], [u32; 3], u32) = ([14, 21, 25, 27, 37, 39, 51], [2, 35, 36], 26);
-const D: [u32; 4] = [4, 16, 24, 33];
+pub(crate) const A: ([u32; 7], [u32; 3], u32) = ([6, 12, 20, 19, 29, 28, 46], [11, 15, 30], 9);
+pub(crate) const B: ([u32; 7], [u32; 3], u32) = ([22, 32, 38, 40, 50, 58, 71], [1, 43, 34], 10);
+pub(crate) const C: ([u32; 7], [u32; 3], u32) = ([14, 21, 25, 27, 37, 39, 51], [2, 35, 36], 26);
+pub(crate) const D: [u32; 4] = [4, 16, 24, 33];
 
 impl Float {
     pub fn new(kind: Kind, a: Option<Arg>, b: Option<Arg>, c: Option<Arg>, d: Arg) -> Float {

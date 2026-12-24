@@ -748,3 +748,10 @@ to count it as shown: the shadow run is its proof.
 - at least one of those passes changes pixels where such a draw lies, and at least two different matrices occur (else only that one matrix is shown, and it is written so).
 - Of the three paths of the limit only those that occur count as shown: the halves at 136 and 138 of buffer 1 are to be written down for each draw. A path that does not occur stays "not shown".
 One pass that differs: the program goes back to refused, whatever the others say. Fewer draws or passes: not decided, neither way.
+
+**In the compiler (`compiler/src/matrixfrag.rs`, not called, not drawn).** The captured program from named fields, its constants in a parameter. With the vendor's places every bit is the captured one;
+with our draws' (the texture's pair in registers 0 and 1, one block of 25 words from register 2 on) 33 of the 83 groups name another register for a constant and the texel its pair and its bias, and
+nothing else differs: a test compares group by group, and any other difference fails it by the group's number. Run on the 180 cases with the block made from the buffer's bytes: the live program's bits
+in 180 of 180. The function is held to 89802d's by the mark of its operations, and the 25 places it reads are the block's, by test.
+Two fields this needed, both in the sample group: the bias's shared register (word 1, bits 10, 8, 11, 6, 12, 13: 345 captures, 18 registers), and the pair's (word 0: image 20, 11, 7, 9, sampler 19, 14, 8,
+10, and 27 with 30 for 16 of both: 404 captures, seven places).
