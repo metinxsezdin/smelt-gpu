@@ -11,7 +11,7 @@
 //! - `SMELT_UI_MAX` (40): submits in this run; then quiet. `SMELT_UI_EACH` (3): submits of one shape (its functions, load, attachments).
 //! - `SMELT_UI_LOAD=1`: also passes that load colour 0, once a pass that clears it came out equal; needs `reload2.bin` beside pm4's files
 //!   (colour 0 with others behind it: all of iOS's), `reload3.bin` for colour 0 alone.
-//! - `SMELT_UI_TRIANGLES` (1000): the most triangles of a pass, at most 4000. `1500-2000`: besides, once a clearing pass came out equal, only
+//! - `SMELT_UI_TRIANGLES` (4000, which is also the most it can be): the most triangles of a pass. In iOS's own image: `SMELT_UI_INTO_TRIANGLES` ([`crate::turn`]). `1500-2000`: besides, once a clearing pass came out equal, only
 //!   passes with more than 1500 are drawn, so a short run reaches them (UI-PASSES-PLAN, "Over 1000 triangles").
 //! - `SMELT_UI_FROM` (0): no pass is drawn before this many were seen. The first ones are the boot logo's, all grey.
 //! - `SMELT_UI_MIPS=1`: once a clearing pass came out equal, only passes whose samplers read a texture's levels are drawn (`uimips`). They are drawn
@@ -104,6 +104,20 @@ pub type Sampled = fn(&RecTexture) -> Option<(u32, [u32; 4])>;
 
 const LOAD: u64 = 1;
 const CLEAR: u64 = 2;
+
+/// The pipeline `p` as the runtime runs it with a texture of two planes at `slots`, (1 fragment, slot): its functions are lowered once more for them, so it
+/// is another pipeline, with a compile of its own. One for each `p` that lives.
+#[cfg(feature = "planes")]
+fn with_planes(p: &Arc<RecPipeline>, slots: &[(u32, u32)]) -> Arc<RecPipeline> {
+    type Made = (std::sync::Weak<RecPipeline>, Arc<RecPipeline>);
+    static MADE: Mutex<Vec<Made>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    made.retain(|m| m.0.strong_count() > 0);
+    if let Some(m) = made.iter().find(|m| std::ptr::eq(m.0.as_ptr(), Arc::as_ptr(p)) && m.1.planes == slots) { return Arc::clone(&m.1) }
+    let v = Arc::new(RecPipeline { planes: slots.to_vec(), ..(**p).clone() });
+    made.push((Arc::downgrade(p), Arc::clone(&v)));
+    v
+}
 
 fn pipeline(p: &RecPipeline, colors: &[(u64, u64)]) -> Result<Push, No> {
     let name = || format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("-", |f| f.name.as_str()));
@@ -274,16 +288,20 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         let topology = match primitive {
             3 => Topology::Triangles,
             4 => Topology::Strip,
-            p => return no("ui-primitive", format!("primitive {p}")),
+            // Lines (1): the vendor's have a 0xed entry of their own (word 2, bits 8 and 9: 2, for a triangle's 1; capui2 and capui7, 20 captures), ours not yet.
+            // Points and line strips: not built. Each has a count of its own.
+            p => return no(&format!("ui-primitive:{p}"), format!("{count} vertices, {instances} times")),
         };
         if cull != 0 || front != 0 {
             return no("ui-cull", format!("cull mode {cull}, front facing {front}"));
         }
-        if *count < 3 || instances == 0 || scissor.w == 0 || scissor.h == 0 {
+        // A vertex over is left out, as Metal does.
+        let count = if topology == Topology::Lines { count & !1 } else { *count };
+        if count < if topology == Topology::Lines { 2 } else { 3 } || instances == 0 || scissor.w == 0 || scissor.h == 0 {
             continue; // draws nothing
         }
         let viewport = match &viewport { Ok(v) => *v, Err(v) => return no("ui-viewport", v.clone()) };
-        let (Ok(count), Ok(first), Ok(instances)) = (u32::try_from(*count), u32::try_from(first), u32::try_from(instances)) else {
+        let (Ok(count), Ok(first), Ok(instances)) = (u32::try_from(count), u32::try_from(first), u32::try_from(instances)) else {
             return no("ui-size", format!("{count} vertices from {first}, {instances} times"));
         };
         let Some(pi) = pipe else { return no("ui-pipeline", "a draw without one") };
@@ -307,6 +325,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
             buffer(Stage::Vertex, b.slot)?;
         }
         let (mut mips, mut mipmapped, mut own) = (vec![], false, false);
+        let mut planes: Vec<(u32, u32)> = Vec::new();
         for f in &pushes[pi].fields {
             match f.kind {
                 Kind::Buffer { slot, .. } | Kind::Bounds { slot } => buffer(f.stage, slot)?,
@@ -316,7 +335,11 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
                     if t.texture_type != 2 || t.sample_count > 1 || t.depth > 1 || t.array_length > 1 {
                         return no("ui-texture-type", format!("type {}, {} samples, depth {}, {} slices", t.texture_type, t.sample_count, t.depth, t.array_length));
                     }
-                    if u32::try_from(t.pixel_format).ok().and_then(uipass::texel_bytes).is_none() {
+                    let two = t.pixel_format == uipass::TWO_PLANES as u64;
+                    if two && cfg!(feature = "planes") {
+                        if f.stage != Stage::Fragment || t.mipmap_level_count > 1 { return no("ui-planes", format!("{:?} texture {slot}, {} levels", f.stage, t.mipmap_level_count)) }
+                        planes.push((1, slot));
+                    } else if u32::try_from(t.pixel_format).ok().and_then(uipass::texel_bytes).is_none() {
                         return no(&format!("ui-texture-format:{}", t.pixel_format), format!("{}x{}", t.width, t.height));
                     }
                     // Another level of the target's own texture may be read: iOS's blur draws each level from the one before.
@@ -360,13 +383,33 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
             out.levels[i] = t.mipmap_level_count as u32;
         }
         if let Some((id, ty, offset)) = index {
-            let bits = match ty { 0 => 16, 1 => 32, t => return no("ui-index", format!("index type {t}")) };
+            let bits = match ty { 0 => 16, 1 if topology != Topology::Lines => 32, t => return no("ui-index", format!("index type {t}, primitive {primitive}")) };
             d.index = Some((bind(id, offset)?, bits));
+        }
+        #[cfg(feature = "planes")]
+        if !planes.is_empty() {
+            planes.sort();
+            planes.dedup();
+            let v = with_planes(&out.pipelines[pi], &planes);
+            d.pipe = match out.pipelines.iter().position(|q| Arc::ptr_eq(&v, q) || v == *q) {
+                Some(i) => i,
+                None => {
+                    pushes.push(pushes[pi].clone());
+                    out.pipelines.push(v);
+                    pushes.len() - 1
+                }
+            };
         }
         out.draws.push(d);
     }
     if out.draws.is_empty() {
         return no("ui-empty", "no draw that draws");
+    }
+    // A pipeline of which only the other lowering draws is not asked for.
+    if cfg!(feature = "planes") && !(0..out.pipelines.len()).all(|i| out.draws.iter().any(|d| d.pipe == i)) {
+        let kept: Vec<usize> = (0..out.pipelines.len()).filter(|i| out.draws.iter().any(|d| d.pipe == *i)).collect();
+        out.pipelines = kept.iter().map(|&i| Arc::clone(&out.pipelines[i])).collect();
+        for d in &mut out.draws { d.pipe = kept.iter().position(|&i| i == d.pipe).unwrap_or(d.pipe) }
     }
     let mut names: Vec<String> = out.pipelines.iter().map(|p| format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()))).collect();
     names.sort();
@@ -375,7 +418,8 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let drawn = if level > 0 { " into a level" } else { "" };
     let half = if t0.pixel_format == RGBA16F { " half" } else { "" };
     let wide = if target == WIDE { " wide" } else { "" };
-    out.shape = format!("{} {} atts={}{levels}{drawn}{half}{wide}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
+    let two = if out.textures.iter().any(|t| rec.textures[&t.0].pixel_format == uipass::TWO_PLANES as u64) { " planes" } else { "" };
+    out.shape = format!("{} {} atts={}{levels}{two}{drawn}{half}{wide}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
     // The read comes at once, so its size is limited before it.
     let texels = |t: &RecTexture, levels: u32| if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels, bytes_of(t.pixel_format) as u32)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
     let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().zip(&out.levels).map(|(t, l)| texels(&rec.textures[&t.0], *l)).sum::<u64>();
@@ -387,24 +431,34 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
 
 /// Bytes a texel of the sampled formats.
 fn bytes_of(format: u64) -> u64 {
+    if format == uipass::TWO_PLANES as u64 { return 3 }
     u32::try_from(format).ok().and_then(uipass::texel_bytes).unwrap_or(4) as u64
 }
 
-/// What an equal turn proves: the pass's shape at its size, whose words are its own, with these pipelines (their blending and write masks, too), clear
-/// colour, and formats and levels of textures.
+/// What an equal turn proves: the pass's shape at its size, whose words are its own, with these pipelines (their blending and write masks, too), whose
+/// programs lie in memory as they did then (`prints`, [`State::prints_of`]), clear colour, and formats and levels of textures.
 #[cfg(feature = "turn")]
-fn in_place(p: &Plan, rec: &PassRecord) -> String {
+fn in_place(p: &Plan, rec: &PassRecord, prints: &[uipass::Print]) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::hash::DefaultHasher::new();
     let mut pipes: Vec<String> = p.pipelines.iter().map(|q| format!("{q:?}")).collect();
     pipes.sort();
     pipes.hash(&mut h);
+    let prints: String = prints.iter().flatten().map(|b| format!("{b:02x}")).collect();
     // The kinds, not how many of each: a pass with one icon more has the same words.
     let textures: std::collections::BTreeSet<_> = p.textures.iter().zip(&p.levels).map(|(t, l)| (rec.textures.get(&t.0).map_or(0, |t| t.pixel_format), *l)).collect();
-    format!("{} {}x{} clear {:x?} textures {textures:?} pipelines {:016x}", p.shape, p.width, p.height, p.clear, h.finish())
+    format!("{} {}x{} format {} clear {:x?} textures {textures:?} pipelines {:016x} {prints}", p.shape, p.width, p.height, p.format, p.clear, h.finish())
 }
 
-/// Whether an equal turn proves its pass for iOS's own image: not a barred shape, not one where Vulkan changed nothing of what it loaded (a dropped job comes out equal there, too: all3), and
+/// Submits of a shape in a run with turns once something of it came out different, if `SMELT_UI_EACH` is more.
+const BARRED_EACH: u32 = 10;
+/// For how many passes the same pipelines rest after an equal picture by copies that proved none of them anew, in a run with turns: twice as many each time, and at most so
+/// many. Never for good: a screen of one colour says nothing, and the next picture may.
+const REST: (u64, u64) = (8, 512);
+/// So many passes without a submit though some wait: said by name, and again after as many.
+const STANDS: u64 = 2000;
+
+/// Whether an equal turn proves its pass for iOS's own image: not one that is barred by its shape or a pipeline, not one where Vulkan changed nothing of what it loaded (a dropped job comes out equal there, too: all3), and
 /// not one with a vertex program of ours, which never goes there (`uishared::into`).
 #[cfg(feature = "turn")]
 fn proves(barred: bool, changed: Option<u64>, vert: bool) -> bool {
@@ -436,7 +490,7 @@ pub struct Settings {
 
 /// "2000" or "1500-2000"; anything else is the usual limit.
 fn triangle_range(v: Option<&str>) -> (u64, u64) {
-    let usual = (0, crate::pvrexec::MAX_TRIANGLES_PER_PASS);
+    let usual = (0, uipass::TRIANGLES_MOST);
     let Some(v) = v else { return usual };
     let (from, to) = v.split_once('-').unwrap_or(("0", v));
     match (from.trim().parse(), to.trim().parse()) {
@@ -465,17 +519,19 @@ enum Compile {
     Done(usize),
     Refused(No),
     /// Every try of these many rounds gave a snapshot without the draw, the last then: asked for again after [`GRAB_AGAIN`].
-    Later(No, u32, Instant),
+    /// Why, how many rounds it had, and how many passes were seen then.
+    Later(No, u32, u64),
 }
 
 /// The class of a compile whose tries all failed for a reason that passes (`vendorgrab::may_pass`).
 const BUSY: &str = "ui-grab";
-/// How long such a pipeline rests, and how many rounds it gets. One: in ui4, ui7 and ui8 grabs stopped working for good at some point (23 of 23, then
-/// 1 of 70), and each try cost iOS about 0.7 s, so ui8's six rounds took it from 45 to 14 frames a second.
-const GRAB_AGAIN: Duration = Duration::from_secs(3);
-const GRAB_ROUNDS: u32 = 1;
-/// This many pipelines lost in a row: no more grabs in this process.
+/// For how many passes such a pipeline rests, and how many rounds of grabs it gets. Each try costs iOS about 0.7 s where all of a round are lost: six
+/// rounds one after the other took ui8 from 45 to 14 frames a second. So a round after the first is one try.
+const GRAB_AGAIN: u64 = 300;
+const GRAB_ROUNDS: u32 = 4;
+/// This many pipelines lost in a row: then one try of one pipeline in [`GRAB_AGAIN`] passes, for all of them together, until one works; this many at most.
 const GRAB_LOST: u32 = 3;
+const GRAB_PROBES: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turn {
@@ -485,11 +541,14 @@ enum Turn {
     Taken,
 }
 
-/// A pass whose copies never came this far gives its turn back after this long (its hand-over was dropped).
-const GIVEN_FOR: Duration = Duration::from_secs(2);
+/// A turn whose pass never came to our thread is taken back after this long: the hook drops a pass where the executor's queue is full, and tells nobody. If it comes after all,
+/// it is let go, and Vulkan with it.
+const GIVEN_FOR: Duration = Duration::from_secs(1);
+/// So long a request for what a pass loads stands.
+const ASKED_FOR: Duration = Duration::from_secs(2);
 /// The longest wait for a pass's copies.
 const COPY_FOR: Duration = Duration::from_secs(2);
-/// Jobs into iOS's own image that are dumped before they go.
+/// Dry jobs into iOS's own image that are dumped before they go.
 #[cfg(feature = "turn")]
 const INTO_DUMPS: u32 = 3;
 /// Pictures that came out equal kept in the dump.
@@ -515,6 +574,11 @@ struct TurnSums {
     drawn: BTreeMap<String, u32>,
     /// Nothing had changed at the places looked at.
     unchanged: BTreeMap<&'static str, u32>,
+    /// Passes that nothing but a missing proof kept from being ours, by the first that is missing: "by copies" (others of its
+    /// name were equal, not its own pipelines; a name never seen equal is not counted), "in a turn", "dry".
+    unproved: BTreeMap<&'static str, u64>,
+    /// How often all proofs were forgotten.
+    forgotten: u32,
 }
 
 impl TurnSums {
@@ -527,7 +591,8 @@ impl TurnSums {
             format!("{} (median {}, 95 % {}, most {})", v.len(), at(50), at(95), v[v.len() - 1])
         };
         let waits: Vec<String> = self.waits.iter().map(|(k, v)| format!("{k} {}", of(v))).collect();
-        (!waits.is_empty()).then(|| format!("turns, and how many us Vulkan waited: {}; nothing changed {:?}; DRAWN by shape {:?}", waits.join(", "), self.unchanged, self.drawn))
+        (!waits.is_empty() || !self.unproved.is_empty()).then(|| format!("turns, and how many us Vulkan waited: {}; nothing changed {:?}; turn-unproved, waited for a proof {:?}, all proofs forgotten {} times; DRAWN by shape {:?}",
+            waits.join(", "), self.unchanged, self.unproved, self.forgotten, self.drawn))
     }
 }
 
@@ -547,6 +612,17 @@ struct State {
     /// Those of them whose job into iOS's image left there what it left in our memory ([`crate::uishared::End::Dry`]), and changed something: what may be
     /// drawn in Vulkan's stead.
     equal_dry: std::collections::BTreeSet<String>,
+    /// Of each pipeline the worker made: what was placed of it ([`Pipes::print`]).
+    prints: Vec<Option<uipass::Print>>,
+    /// Those of the pipelines that were in an equal picture by copies.
+    equal_prints: std::collections::BTreeSet<uipass::Print>,
+    /// Those of them that had a changed pixel no other pipeline's draws could reach ([`shown`]): proved by a pixel of their own, not by the whole picture alone.
+    own_pixels: std::collections::BTreeSet<uipass::Print>,
+    /// Equal pictures by copies in a row that proved nothing new, for each set of pipelines, and the pass from which they are drawn again ([`REST`]).
+    vain: BTreeMap<Vec<uipass::Print>, (u32, u64)>,
+    /// Those of the pipelines that were in a picture that came out different, whichever of them it was: never proved again in this process. One that is
+    /// covered, or draws nothing, in some other shape would be "equal" there.
+    barred_prints: std::collections::BTreeSet<uipass::Print>,
     /// What came of the turns ([`TurnSums`]).
     turns: TurnSums,
     /// Shapes of which any picture came out different, by copies or in a turn: no turn into iOS's image, for the whole process.
@@ -555,8 +631,13 @@ struct State {
     ours: Option<std::collections::BTreeSet<usize>>,
     /// Clearing passes that came out equal: into 8-bit formats, and into RGBA16F.
     equal_clears: [u32; 2],
-    /// Colour 0's width, height and format of a pass that loads and lacked nothing but its earlier contents: the next such one is copied before it.
-    before: Option<((u64, u64, u64), Instant)>,
+    /// Colour 0's width, height and format of the passes that load and lacked nothing but their earlier contents, and when one first and last asked: the next such ones are
+    /// copied before they begin. A place for each: with a single one, two passes of different sizes in every frame took it from each other for good (step3i).
+    before: BTreeMap<(u64, u64, u64), (Instant, Instant)>,
+    /// The counts at the last submit: submits, passes seen, passes that waited; and from which pass on a standstill is named ([`State::stands`]).
+    since: (u32, u64, u64, u64),
+    /// Turns nobody took ([`Ui::state`]).
+    taken_back: u64,
     /// Why there is no submit any more; the first wins.
     over: Option<String>,
     /// It was a hang or a fault: the hook is to turn itself off.
@@ -593,12 +674,19 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
         let counts = Counts { seen: 0, submitted: 0, equal: 0, different: 0, worst: (0, 0), waiting: 0, enough: 0, refused: BTreeMap::new() };
-        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: None, ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), turns: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
+        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: BTreeMap::new(), since: (0, 0, 0, STANDS), taken_back: 0, ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), prints: vec![], equal_prints: Default::default(), own_pixels: Default::default(), vain: Default::default(), barred_prints: Default::default(), turns: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
         Ui { settings, sampled, state: Mutex::new(state), worker: Mutex::new(worker) }
     }
 
+    /// Our state. A turn that was given and that nobody took within [`GIVEN_FOR`] is taken back here, where whoever wants to know anything comes by.
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Turn::Given(seq, at) = s.turn && at.elapsed() > GIVEN_FOR {
+            (s.turn, s.vulkan_waits) = (Turn::Idle, false);
+            s.taken_back += 1;
+            say!("the turn of pass {seq} is taken back: nothing of it came to our thread for {:.1} s ({} times)", at.elapsed().as_secs_f32(), s.taken_back);
+        }
+        s
     }
 
     fn send(&self, m: Message) -> bool {
@@ -624,12 +712,13 @@ impl Ui {
                 false
             }
             // Equal by copies already: the submits left are for its turns.
-            Ok(p) if self.settings.turn.is_some() && s.equal_shapes.contains(&p.shape) => {
+            Ok(p) if self.settings.turn.is_some() && (s.proved_by_copies(&p) || s.rests(&p)) => {
                 s.counts.enough += 1;
                 false
             }
             Ok(p) => self.turn(&mut s, seq, &p, rec.before.is_some()),
         };
+        if let Some(l) = s.stands() { say!("{l}") }
         s.summary(false);
         ours
     }
@@ -671,16 +760,14 @@ impl Ui {
             s.counts.enough += 1;
             return false;
         }
-        if s.shapes.get(&p.shape).is_some_and(|&n| n >= self.settings.each) {
+        // Of what came out different a few more pictures, to see how: nothing proves it any more, and it would use up the run.
+        let each = if self.settings.turn.is_some() && s.barred(p) { self.settings.each.min(BARRED_EACH) } else { self.settings.each };
+        if s.shapes.get(&p.shape).is_some_and(|&n| n >= each) {
             s.counts.enough += 1;
             return false;
         }
         let mut ready = true;
-        let free = match s.turn {
-            Turn::Idle => true,
-            Turn::Given(_, at) => at.elapsed() > GIVEN_FOR,
-            Turn::Taken => false,
-        };
+        let free = s.turn == Turn::Idle;
         // Our thread would compile first, with draws of Vulkan's own, while Vulkan waits for our thread.
         let later = s.vulkan_waits && !free;
         for q in &p.pipelines {
@@ -688,7 +775,7 @@ impl Ui {
                 Some(Compile::Done(_)) => {}
                 Some(Compile::Asked(_)) => ready = false,
                 Some(Compile::Later(why, rounds, at)) => {
-                    if at.elapsed() < GRAB_AGAIN {
+                    if s.counts.seen < at + GRAB_AGAIN {
                         s.refuse(why);
                         return false;
                     }
@@ -725,12 +812,15 @@ impl Ui {
         // Without the earlier contents: no equal clearing pass yet, or it was not our turn as the pass began.
         if !ready || !free || (p.load && !before) {
             s.counts.waiting += 1;
-            if ready && free {
-                s.before = Some(((p.width as u64, p.height as u64, p.format), Instant::now()));
+            // The runtime copies level 0 alone.
+            if ready && free && p.level == 0 {
+                s.before.retain(|_, (_, last)| last.elapsed() < ASKED_FOR);
+                let now = Instant::now();
+                s.before.entry((p.width as u64, p.height as u64, p.format)).or_insert((now, now)).1 = now;
             }
             return false;
         }
-        s.before = None;
+        s.before.remove(&(p.width as u64, p.height as u64, p.format));
         s.turn = Turn::Given(seq, Instant::now());
         s.vulkan_waits = false;
         true
@@ -748,7 +838,20 @@ impl Ui {
         if !s.equal_shapes.contains(&p.shape) {
             return None;
         }
-        let (kind, what) = match writes && !s.barred.contains(&p.shape) && s.equal_in_place.contains(&in_place(&p, rec)) {
+        // Whether nothing but a proof keeps this pass from being ours, for the sums.
+        let could = writes && aside && !s.barred(&p) && crate::turn::wanted(rec, &p, Use::Instead, crate::turn::copies()).is_ok();
+        // A sibling of the same name was equal: that says nothing of this one's programs. `after` asks for its copies.
+        if !s.proved_by_copies(&p) {
+            if could {
+                s.unproved("by copies");
+            }
+            return None;
+        }
+        let proved = s.prints_of(&p).is_some_and(|x| s.equal_in_place.contains(&in_place(&p, rec, &x)));
+        if could && !proved {
+            s.unproved("in a turn");
+        }
+        let (kind, what) = match writes && !s.barred(&p) && proved {
             true if aside => (TurnKind::Instead, Use::Instead),
             // Over Vulkan's finished picture nothing would repair a job that breaks off, and nothing looks at what it left.
             true => return None,
@@ -779,7 +882,7 @@ impl Ui {
     pub fn before(&self, width: u64, height: u64, format: u64) -> bool {
         let s = self.state();
         self.settings.load && s.over.is_none() && s.equal_clears[(format == RGBA16F) as usize] > 0 && s.turn == Turn::Idle
-            && s.before.is_some_and(|(of, at)| of == (width, height, format) && at.elapsed() < GIVEN_FOR)
+            && s.before.get(&(width, height, format)).is_some_and(|(_, last)| last.elapsed() < ASKED_FOR)
     }
 
     fn take(&self, pass: &PassView) -> Result<(), No> {
@@ -838,9 +941,110 @@ impl State {
         e.0 += 1;
     }
 
-    /// A picture of this shape came out different: what others of it proved counts no more.
-    fn bar(&mut self, shape: &str) {
+    /// What was placed of the pass's pipelines, each once. None: one of them is not made yet, or made room for others, or a block of it is not where it was
+    /// placed.
+    fn prints_of(&self, p: &Plan) -> Option<Vec<uipass::Print>> {
+        let v = p.pipelines.iter().map(|q| match self.compiles.iter().find(|(x, _)| Arc::ptr_eq(x, q) || x == q) {
+            Some((_, Compile::Done(i))) => self.prints.get(*i).copied().flatten(),
+            _ => None,
+        }).collect::<Option<std::collections::BTreeSet<_>>>()?;
+        Some(v.into_iter().collect())
+    }
+
+    /// Whether a pass of this shape, and each of the pass's very pipelines, was in an equal picture by copies.
+    fn proved_by_copies(&self, p: &Plan) -> bool {
+        self.equal_shapes.contains(&p.shape) && self.prints_of(p).is_some_and(|v| v.iter().all(|x| self.equal_prints.contains(x) && !self.barred_prints.contains(x)))
+    }
+
+    /// Whether a pass of this shape, or with one of these pipelines, came out different before.
+    fn barred(&self, p: &Plan) -> bool {
+        self.barred.contains(&p.shape) || self.prints_of(p).is_some_and(|v| v.iter().any(|x| self.barred_prints.contains(x)))
+    }
+
+    /// Of how many pipelines the proof by copies stands, and of how many of them by a pixel of their own.
+    fn proofs(&self) -> String {
+        let good = |s: &std::collections::BTreeSet<uipass::Print>| s.difference(&self.barred_prints).count();
+        format!("pipelines proved by copies {}, {} of them by a pixel no other's draws reach; barred {}", good(&self.equal_prints), good(&self.own_pixels), self.barred_prints.len())
+    }
+
+    #[cfg(feature = "turn")]
+    fn unproved(&mut self, what: &'static str) {
+        *self.turns.unproved.entry(what).or_default() += 1;
+    }
+
+    /// Pipelines made room for others, and are placed again when they come back: nothing proved before counts any more, and each shape
+    /// gets its submits again. What came out different stays so.
+    fn forget(&mut self) {
+        self.equal_shapes.clear();
+        self.equal_prints.clear();
+        self.own_pixels.clear();
+        self.vain.clear();
+        self.equal_in_place.clear();
+        self.equal_dry.clear();
+        self.shapes.clear();
+        self.turns.forgotten += 1;
+    }
+
+    /// What was placed of the worker's pipelines `pipes`, where anything can be said of it.
+    fn placed(&self, pipes: &[usize]) -> Vec<uipass::Print> {
+        pipes.iter().filter_map(|&i| self.prints.get(i).copied().flatten()).collect()
+    }
+
+    /// A picture of this shape with these pipelines came out equal by copies, and its pass had changed pixels, in reach of each pipeline as [`shown`] says. One that
+    /// had none in its reach is not proved.
+    fn equal(&mut self, shape: &str, pipes: &[usize], shown: &[(bool, bool)]) {
+        self.equal_shapes.insert(shape.to_owned());
+        let those = |of: fn(&(bool, bool)) -> bool| pipes.iter().zip(shown).filter(|x| of(x.1)).map(|x| *x.0).collect::<Vec<_>>();
+        let (n, reached, own) = (self.equal_prints.len(), self.placed(&those(|x| x.0)), self.placed(&those(|x| x.1)));
+        self.equal_prints.extend(reached);
+        self.own_pixels.extend(own);
+        if self.equal_prints.len() > n { self.vain.remove(&self.each(pipes)); } else { self.nothing_new(pipes) }
+    }
+
+    /// What was placed of `pipes`, each once and in order, as [`State::prints_of`] gives it.
+    fn each(&self, pipes: &[usize]) -> Vec<uipass::Print> {
+        let mut all = self.placed(pipes);
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// An equal picture by copies with these pipelines proved none of them anew: they rest, longer each time.
+    fn nothing_new(&mut self, pipes: &[usize]) {
+        let (all, seen) = (self.each(pipes), self.counts.seen);
+        let v = self.vain.entry(all).or_default();
+        v.0 += 1;
+        v.1 = seen + (REST.0 << (v.0 - 1).min(16)).min(REST.1);
+    }
+
+    /// Whether the pass's pipelines rest now.
+    fn rests(&self, p: &Plan) -> bool {
+        self.prints_of(p).is_some_and(|v| self.vain.get(&v).is_some_and(|x| self.counts.seen < x.1))
+    }
+
+    /// The copies asked for, by size, and since when.
+    fn requests(&self) -> String {
+        let mut v: Vec<_> = self.before.iter().map(|((w, h, f), (first, _))| (first.elapsed(), format!("{w}x{h} format {f}"))).collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.0));
+        format!("copies asked for {}{}", v.len(), v.iter().map(|(t, what)| format!(", {what} for {:.1} s", t.as_secs_f32())).collect::<String>())
+    }
+
+    /// At every pass: the line that names a standstill, if this is one. Whatever the cause, a run that draws nothing more says so.
+    fn stands(&mut self) -> Option<String> {
+        let c = &self.counts;
+        if c.submitted != self.since.0 {
+            self.since = (c.submitted, c.seen, c.waiting, c.seen + STANDS);
+        }
+        if self.over.is_some() || c.seen < self.since.3 || c.waiting == self.since.2 { return None }
+        self.since.3 = c.seen + STANDS;
+        Some(format!("STANDSTILL: no submit for {} passes, {} of them waited; {}; turn {:?}, {} pipelines asked for, {} sets of pipelines rest", c.seen - self.since.1, c.waiting - self.since.2, self.requests(), self.turn,
+            self.compiles.iter().filter(|(_, x)| matches!(x, Compile::Asked(_))).count(), self.vain.values().filter(|x| c.seen < x.1).count()))
+    }
+
+    /// A picture of this shape came out different: what others of it proved counts no more, and its pipelines are proved in no shape from now on.
+    fn bar(&mut self, shape: &str, pipes: &[usize]) {
         self.equal_shapes.remove(shape);
+        self.barred_prints.extend(self.placed(pipes));
         let other = |x: &String| !x.strip_prefix(shape).is_some_and(|x| x.starts_with(' '));
         self.equal_in_place.retain(other);
         self.equal_dry.retain(other);
@@ -872,7 +1076,9 @@ impl State {
         say!("summary: seen {} submitted {} equal {} different {} (worst {} pixels, off by {}); waiting {} enough {}; pipelines {} compiled {} refused {} asked; refused {}",
             c.seen, c.submitted, c.equal, c.different, c.worst.0, c.worst.1, c.waiting, c.enough, compiled.0, compiled.1, compiled.2,
             refused.iter().map(|(k, (n, d))| format!("{k} {n} [{}]", d.chars().take(100).collect::<String>())).collect::<Vec<_>>().join(", "));
+        say!("{}; {} passes waited since the last submit, {} passes ago; turns taken back {}", self.requests(), c.waiting - self.since.2.min(c.waiting), c.seen - self.since.1.min(c.seen), self.taken_back);
         if let Some(l) = self.turns.line() { say!("{l}") }
+        if !self.equal_prints.is_empty() { say!("{}", self.proofs()) }
         self.said = Some((Instant::now(), key));
     }
 }
@@ -890,7 +1096,7 @@ impl OffloadExecutor for UiExec {
         }
         if let Err(why) = self.0.take(pass) {
             let mut s = self.0.state();
-            s.turn = Turn::Idle;
+            (s.turn, s.vulkan_waits) = (Turn::Idle, false);
             s.refuse(why);
         }
         Ok(None)
@@ -918,14 +1124,25 @@ struct Worker {
     look: fn(i32, u64) -> Option<Vec<u8>>,
     #[cfg(feature = "turn")]
     cpu: &'static (dyn crate::uishared::Cpu + Sync),
+    /// The pipelines found as they were placed, with this stamp of the placed programs ([`Programs::stamp`](crate::manydraws::Programs::stamp)): it is another whenever a
+    /// block comes or goes, and none is ever written again, so until then they are.
+    #[cfg(feature = "turn")]
+    as_placed: (u64, std::collections::BTreeSet<usize>),
     /// Passes drawn in Vulkan's stead, or that may have been.
     #[cfg(feature = "turn")]
     drawn: std::cell::Cell<u32>,
     /// Jobs into iOS's own image that were dumped.
     #[cfg(feature = "turn")]
     intos: std::cell::Cell<u32>,
+    /// How the passes drawn are like the ones before.
+    likes: crate::uilike::Likes,
+    likes_said: Option<Instant>,
     /// Pipelines in a row whose every grab was lost.
     lost: u32,
+    /// Since then: grabs asked for all the same, and the pass from which the next may be. `grabbed`: the compile asked for last had a grab.
+    probes: u32,
+    probe_at: u64,
+    grabbed: bool,
     bad_dumps: u32,
     good_dumps: u32,
     /// With `SMELT_UI_FENCES=1`: passes that came out equal, for one that samples the picture of another, and the pairs drawn so.
@@ -951,6 +1168,32 @@ pub fn content(picture: &[u8], bytes: usize) -> (usize, usize) {
 /// How many pixels of `bytes` bytes each differ between two pictures of one size.
 pub fn changed(before: &[u8], after: &[u8], bytes: usize) -> usize {
     before.chunks_exact(bytes).zip(after.chunks_exact(bytes)).filter(|(a, b)| a != b).count()
+}
+
+/// What a picture shows of each pipeline of the pass, by the pixels the pass changed (`changed`, by their number): whether one lies in a scissor of its draws, and whether
+/// one lies there that no other pipeline's scissors reach. Only the second is certainly its own; most scissors of iOS's are the whole target.
+fn shown(p: &Plan, changed: &dyn Fn(usize) -> bool) -> Vec<(bool, bool)> {
+    let (w, h) = (p.width as usize, p.height as usize);
+    let mut out = vec![(false, false); p.pipelines.len()];
+    let mut spans: Vec<(usize, [usize; 4])> = p.draws.iter().filter(|d| d.count > 0 && d.instances > 0).map(|d| {
+        let (s, end) = (d.scissor, |at: u32, len: u32, most: usize| (at as usize + len as usize).min(most));
+        (d.pipe, [s.x as usize, end(s.x, s.w, w), s.y as usize, end(s.y, s.h, h)])
+    }).collect();
+    spans.sort_unstable();
+    spans.dedup();
+    for y in 0..h {
+        let row: Vec<_> = spans.iter().filter(|(_, r)| (r[2]..r[3]).contains(&y)).collect();
+        if row.iter().all(|(k, _)| out[*k] == (true, true)) { continue }
+        for x in (0..w).filter(|x| changed(y * w + x)) {
+            // Sorted by pipeline, so the first and the last that reach the pixel tell whether there are two.
+            let mut here = row.iter().filter(|(_, r)| (r[0]..r[1]).contains(&x)).map(|(k, _)| *k);
+            let Some(first) = here.next() else { continue };
+            out[first].0 = true;
+            let last = here.inspect(|k| out[*k].0 = true).last();
+            if last.is_none_or(|k| k == first) { out[first].1 = true }
+        }
+    }
+    out
 }
 
 /// Two pictures of `w` pixels a row, tight.
@@ -1024,6 +1267,22 @@ fn number(h: u16) -> f32 {
     s * match e { 0 => m * 2f32.powi(-24), 31 if m == 0.0 => f32::INFINITY, 31 => f32::NAN, _ => (1.0 + m / 1024.0) * 2f32.powi(e - 15) }
 }
 
+/// The two planes of a texture of [`uipass::TWO_PLANES`], without gaps, one behind the other: a byte a texel, then two.
+#[cfg(feature = "planes")]
+fn wait_planes(late: &Late, width: usize, height: usize, until: Instant) -> Result<Vec<u8>, String> {
+    let b = late.wait(until.saturating_duration_since(Instant::now()))?;
+    let Some(planes) = b.planes else { return Err("a copy without planes".into()) };
+    let mut out = Vec::with_capacity(3 * width * height);
+    for (k, (at, apart)) in planes.into_iter().enumerate() {
+        let row = width * (k + 1);
+        if height == 0 || apart < row || at + apart * (height - 1) + row > b.len { return Err(format!("{} bytes, plane {k} at {at}, rows of {apart}, for {height} of {row}", b.len)) }
+        // SAFETY: `len` bytes from `address`, valid and not written while `b` lives (`LateBytes`).
+        let all = unsafe { std::slice::from_raw_parts(b.address as *const u8, b.len) };
+        for y in 0..height { out.extend_from_slice(&all[at + y * apart..][..row]) }
+    }
+    Ok(out)
+}
+
 /// A copy's bytes, rows without gaps.
 fn wait(late: &Late, row: usize, rows: usize, until: Instant) -> Result<Vec<u8>, String> {
     let b = late.wait(until.saturating_duration_since(Instant::now()))?;
@@ -1089,17 +1348,21 @@ impl Worker {
                     let known = unknown.into_iter().map(|p| { let k = crate::uicache::has(&p); (p, k) }).collect();
                     let p = { let mut s = ui.state(); s.queue.known(known); s.queue.next().unwrap_or(p) };
                     let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile(&p))).unwrap_or_else(|_| no("ui-compile", "panicked"));
-                    if let Err(No(class, why)) = &got {
+                    // A pipeline that only waits for its turn at the grab is in the summary alone.
+                    if let Err(No(class, why)) = &got && (self.grabbed || class != BUSY) {
                         // Each in full: the summary has the first of a class, cut short.
                         say!("not compiled {}+{} {:?}: {class}: {why}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()), p.colors);
                     }
+                    let grabbed = std::mem::take(&mut self.grabbed);
                     let mut s = ui.state();
                     s.ours = crate::uivert::ours(&self.pipes, &self.made);
+                    let seen = s.counts.seen;
                     if let Some(x) = s.compiles.iter_mut().find(|(x, _)| Arc::ptr_eq(x, &p)) {
-                        let rounds = match x.1 { Compile::Asked(n) => n + 1, _ => 1 };
+                        // A round counts only if it had a grab.
+                        let rounds = match x.1 { Compile::Asked(n) => n, _ => 0 } + grabbed as u32;
                         x.1 = match got {
                             Ok(i) => Compile::Done(i),
-                            Err(e) if e.0 == BUSY && rounds < GRAB_ROUNDS => Compile::Later(e, rounds, Instant::now()),
+                            Err(e) if e.0 == BUSY && rounds < GRAB_ROUNDS => Compile::Later(e, rounds, seen),
                             Err(e) => Compile::Refused(e),
                         };
                     }
@@ -1107,7 +1370,7 @@ impl Worker {
                 Message::Pass(t) => {
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pass(&t)));
                     let mut s = ui.state();
-                    s.turn = Turn::Idle;
+                    (s.turn, s.vulkan_waits) = (Turn::Idle, false);
                     match r {
                         Ok(Ok(())) => {}
                         Ok(Err(why)) => {
@@ -1127,11 +1390,24 @@ impl Worker {
 
     fn compile(&mut self, p: &Arc<RecPipeline>) -> Result<usize, No> {
         let name = format!("{}+{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
-        if self.lost >= GRAB_LOST && crate::uicache::has(p) != Some(true) {
-            return no(BUSY, format!("{name}: no more grabs in this process, the last {GRAB_LOST} were lost"));
+        let mut tries = crate::vendorgrab::MAX_RETRIES;
+        if crate::uicache::has(p) != Some(true) {
+            let (seen, rounds) = { let s = self.ui.state(); (s.counts.seen, s.compiles.iter().find(|(x, _)| Arc::ptr_eq(x, p)).map_or(0, |x| match x.1 { Compile::Asked(n) => n, _ => 0 })) };
+            if self.lost >= GRAB_LOST {
+                if self.probes >= GRAB_PROBES {
+                    return no(BUSY, format!("{name}: no more grabs in this process, {} in a row were lost", self.lost));
+                }
+                if seen < self.probe_at {
+                    return no(BUSY, format!("{name}: the last {} grabs were lost, one more at pass {}", self.lost, self.probe_at));
+                }
+                self.probes += 1;
+                self.probe_at = seen + GRAB_AGAIN;
+            }
+            if rounds > 0 || self.lost >= GRAB_LOST { tries = 1 }
+            self.grabbed = true;
         }
         let mut last = String::new();
-        for t in 0..crate::vendorgrab::MAX_RETRIES {
+        for t in 0..tries {
             if t > 0 {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -1144,14 +1420,23 @@ impl Worker {
                         made = self.pipes.add(&f, crate::bridge::push(push));
                     }
                     let mut made = made.map_err(|e| No("ui-compile".into(), format!("{name}: {e}")))?;
-                    if made.colour0.is_none() && t + 1 < crate::vendorgrab::MAX_RETRIES {
+                    if made.colour0.is_none() && t + 1 < tries {
                         last = "its pass's end-of-tile program is not in the dump".into();
                         continue;
                     }
                     say!("compiled {name} {:?} (try {}), colour 0 at tile word {:?}", p.colors, t + 1, made.colour0);
                     self.lost = 0;
-                    crate::uiown::replace(&mut self.pipes, &mut made, p);
-                    crate::uivert::replace(&mut self.pipes, &mut made, p);
+                    // Our own programs know no second plane.
+                    #[cfg(feature = "planes")]
+                    let plain = p.planes.is_empty();
+                    #[cfg(not(feature = "planes"))]
+                    let plain = true;
+                    if plain {
+                        crate::uiown::replace(&mut self.pipes, &mut made, p);
+                        crate::uivert::replace(&mut self.pipes, &mut made, p);
+                    }
+                    let print = self.pipes.print(&made);
+                    self.ui.state().prints.push(print);
                     self.made.push(made);
                     self.used.push(Some(Instant::now()));
                     return Ok(self.made.len() - 1);
@@ -1161,6 +1446,7 @@ impl Worker {
             }
         }
         self.lost += 1;
+        if self.lost == GRAB_LOST { self.probe_at = self.ui.state().counts.seen + GRAB_AGAIN }
         no(BUSY, format!("{name}: {last}"))
     }
 
@@ -1177,7 +1463,19 @@ impl Worker {
         // Their programs may be gone.
         self.equals.clear();
         say!("the program areas are full: {} of {} pipelines make room", old.len(), self.made.len());
-        self.ui.state().compiles.retain(|(_, c)| !matches!(c, Compile::Done(i) if old.iter().any(|o| o.1 == *i)));
+        let mut s = self.ui.state();
+        s.compiles.retain(|(_, c)| !matches!(c, Compile::Done(i) if old.iter().any(|o| o.1 == *i)));
+        old.iter().for_each(|o| s.prints[o.1] = None);
+        s.forget();
+    }
+
+    /// Counts how the pass is like the ones before, and says so now and then.
+    fn like(&mut self, p: &Plan, buffers: &[Arc<Vec<u8>>]) {
+        self.likes.see(p, buffers);
+        if self.likes_said.is_none_or(|at| at.elapsed() > Duration::from_secs(10)) {
+            self.likes_said = Some(Instant::now());
+            for l in self.likes.lines() { say!("{l}") }
+        }
     }
 
     /// [`wait_levels`], and what a copy of level 0 alone tells of the hook: no pass with levels is asked for again.
@@ -1227,6 +1525,13 @@ impl Worker {
         let mut textures = Vec::new();
         for (&(id, word, swizzle), &levels) in p.textures.iter().zip(&p.levels) {
             let r = &t.record.textures[&id];
+            #[cfg(feature = "planes")]
+            if r.pixel_format == uipass::TWO_PLANES as u64 {
+                let Some(l) = r.late.as_ref() else { return no("ui-copy", "a texture of two planes: none asked for") };
+                let bytes = wait_planes(l, r.width as usize, r.height as usize, until).map_err(|e| No("ui-copy".into(), format!("a texture of two planes: {e}")))?;
+                textures.push(Texture { format: uipass::TWO_PLANES, swizzle, width: r.width as u32, height: r.height as u32, word, levels, bytes: Arc::new(bytes) });
+                continue;
+            }
             let bytes = if levels > 1 {
                 let Some(l) = r.late.as_ref() else { return no("ui-copy", "a texture: none asked for") };
                 self.levels(l, (r.width as u32, r.height as u32, levels, bytes_of(r.pixel_format) as u32), until)?
@@ -1319,6 +1624,17 @@ impl Worker {
             // Buffers written between the end of the pass on the GPU and now.
             p.buffers.iter().zip(&buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
         };
+        // What each pipeline had to do with it.
+        let shown = if d.pixels > 0 || half || ui.settings.turn.is_none() { vec![(false, false); p.pipelines.len()] } else {
+            let [r, g, b, a] = p.clear[0].to_le_bytes();
+            let at = |x: &[u8], i: usize| x[i * 4..][..4].try_into().unwrap_or([0; 4]);
+            match earlier {
+                _ if p.undefined => shown(p, &|i| at(&ours, i) != uipass::UNDRAWN.to_le_bytes()),
+                Some(e) if p.load => shown(p, &|i| at(e, i) != at(&theirs, i)),
+                None if p.load => vec![(false, false); p.pipelines.len()],
+                _ => shown(p, &|i| at(&theirs, i) != [b, g, r, a]),
+            }
+        };
         let mut large = false;
         {
             let mut s = ui.state();
@@ -1327,10 +1643,13 @@ impl Worker {
                 // A picture of one colour does not show that we draw.
                 s.equal_clears[half as usize] += (!p.load && colours > 1) as u32;
                 if colours > 1 && touched != Some(0) && !half { // no turn for RGBA16F: `turn` compares four bytes a pixel
-                    s.equal_shapes.insert(p.shape.clone());
+                    s.equal(&p.shape, &t.pipes, &shown);
+                } else if !half {
+                    // It says nothing, as a black screen does. The next one may.
+                    s.nothing_new(&t.pipes);
                 }
             } else {
-                s.bar(&p.shape);
+                s.bar(&p.shape, &t.pipes);
                 s.counts.different += 1;
                 s.counts.worst = (s.counts.worst.0.max(d.pixels), s.counts.worst.1.max(d.most));
                 // A run with a rising limit: what is over its lower bound was never drawn before.
@@ -1338,6 +1657,7 @@ impl Worker {
                 large = from > 0 && n > from;
             }
         }
+        self.like(p, &buffers);
         if d.pixels > 0 && earlier.is_some_and(|b| changed(b, &ours, pixel) == 0) {
             say!("submit {n}: DROPPED: smelt's picture is the earlier one in every pixel, though the fence came: the GPU drew nothing (REVIEW-INTO.md, A1)");
         }
@@ -1426,6 +1746,17 @@ impl Worker {
         Ok(())
     }
 
+    /// Whether pipeline `i` lies in our list as when it got this print. Once found so it is asked again only when a program was placed or went: nothing else writes a
+    /// block. Vulkan may be waiting already, and a few hundred microseconds for each pipeline are much of a turn (step4d).
+    #[cfg(feature = "turn")]
+    fn still_placed(&mut self, i: usize, placed: uipass::Print) -> bool {
+        let stamp = self.pipes.programs.stamp;
+        if self.as_placed.0 != stamp { self.as_placed = (stamp, Default::default()) }
+        let good = self.as_placed.1.contains(&i) || self.pipes.print(&self.made[i]) == Some(placed);
+        if good { self.as_placed.1.insert(i); }
+        good
+    }
+
     /// A pass with a turn: Vulkan waits behind it, or before it, so nothing of it is copied.
     #[cfg(feature = "turn")]
     fn in_turn(&mut self, t: &Taken, turn: &offload::SharedTurn) -> Result<(), No> {
@@ -1434,11 +1765,24 @@ impl Worker {
         if let Err(Step::Refuse(e) | Step::Fault(e)) = crate::iosgpu::Kicker::set_format(&mut self.kicker, p.format) {
             return Err(no_of(&e));
         }
+        // What the proofs are of must still be in our list, word for word (not: in the slots' memory). Asked before Vulkan comes.
+        let mut prints = std::collections::BTreeSet::new();
+        for (k, &i) in t.pipes.iter().enumerate() {
+            let Some(placed) = ui.state().prints.get(i).copied().flatten() else { return no("turn-unproved", format!("pipeline {k} is not where it was placed")) };
+            if !self.still_placed(i, placed) {
+                ui.state().end(format!("pass {} {}: the programs of its pipeline {k} are not as they were placed", t.seq, p.shape), true);
+                return no("turn-changed", "a placed program changed");
+            }
+            prints.insert(placed);
+        }
+        let key = in_place(p, &t.record, &prints.into_iter().collect::<Vec<_>>());
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let made = &self.made;
         // Read as Vulkan waits: the commit has brought the buffers up to date.
+        let read = std::cell::RefCell::new(None);
+        let bytes = || crate::turn::buffers(&t.record, p).inspect(|b| { read.replace(Some(b.clone())); });
         let describe = || Ok(uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
-            draws: p.draws.clone(), buffers: crate::turn::buffers(&t.record, p)?, textures: crate::turn::textures(&t.record, p)?, samplers: samplers.clone() });
+            draws: p.draws.clone(), buffers: bytes()?, textures: crate::turn::textures(&t.record, p)?, samplers: samplers.clone() });
         let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
         let mut count = |what: &str| {
             let mut s = ui.state();
@@ -1453,11 +1797,14 @@ impl Worker {
         };
         // A vertex program of ours draws beside Vulkan's picture only, never into iOS's own image.
         let vert = t.pipes.iter().any(|&i| self.made[i].vert.is_some());
-        let equal = !vert && { let s = ui.state(); !s.barred.contains(&p.shape) && s.equal_in_place.contains(&in_place(p, &t.record)) };
+        let equal = !vert && { let s = ui.state(); !s.barred(p) && s.proved_by_copies(p) && s.equal_in_place.contains(&key) };
         let mut kind = "beside";
         let end = if ui.settings.turn == Some(true) && equal && !turn.vulkan_drew() {
             // In Vulkan's stead only what was right in iOS's image while Vulkan drew behind it.
-            let dry = ui.settings.dry || self.drawn.get() >= ui.settings.into || !ui.state().equal_dry.contains(&in_place(p, &t.record));
+            let dry = ui.settings.dry || self.drawn.get() >= ui.settings.into || !ui.state().equal_dry.contains(&key);
+            if dry && !ui.settings.dry && self.drawn.get() < ui.settings.into {
+                ui.state().unproved("dry");
+            }
             kind = if dry { "dry" } else { "real" };
             let what = format!("into iOS's own image, {:?} Vulkan's pass{}", turn.kind(), if dry { ", dry" } else { "" });
             let intos = &self.intos;
@@ -1466,8 +1813,9 @@ impl Worker {
                 if !dry {
                     self.drawn.set(self.drawn.get() + 1);
                 }
-                // On disk before the first ones go: a hang may take the phone down. Whether there is time left is asked once more after it.
-                if intos.get() < INTO_DUMPS {
+                // On disk before the first ones go: a hang may take the phone down. Whether there is time left is asked once more after it. Dry ones alone: Vulkan waits for the
+                // disk, some 25 ms, and what is drawn in its stead was drawn dry before.
+                if dry && intos.get() < INTO_DUMPS {
                     intos.set(intos.get() + 1);
                     self.dump(&format!("into-{}", intos.get()), t, Some(&job.snap), &[]);
                 }
@@ -1477,6 +1825,8 @@ impl Worker {
             crate::turn::beside(&m, &t.record, p, &mut || describe(), &self.look, turn, &mut |_: &Prepared, pics: &Pictures| count(&format!("beside, {} textures in place", pics.textures.len())))
         };
         let (steps, waited) = crate::turn::steps();
+        // Vulkan has gone on: nobody waits for this.
+        if let Some(b) = read.take().filter(|_| n > 0) { self.like(p, &b) }
         if n > 0 {
             say!("submit {n}: turn: {steps}");
         }
@@ -1504,14 +1854,14 @@ impl Worker {
             End::Compared(d, _, loaded) if d.pixels == 0 => {
                 s.counts.equal += 1;
                 let changed = match loaded { Some(l) => format!("the pass changed {} pixels of what it loaded{}", l.changed, if l.changed == 0 { " (says nothing)" } else { "" }), None => "a clearing pass".into() };
-                if proves(s.barred.contains(&p.shape), loaded.map(|l| l.changed), vert) {
-                    s.equal_in_place.insert(in_place(p, &t.record));
+                if proves(s.barred(p), loaded.map(|l| l.changed), vert) {
+                    s.equal_in_place.insert(key);
                 }
                 say!("submit {n}: turn: EQUAL, {} pixels; {changed}", p.width * p.height);
             }
             End::Compared(d, _, loaded) => {
                 s.counts.different += 1;
-                s.bar(&p.shape);
+                s.bar(&p.shape, &t.pipes);
                 match loaded {
                     Some(l) if l.dropped => say!("submit {n}: turn: DROPPED: the fence came, and our picture is what the pass loaded; Vulkan changed {} pixels", l.changed),
                     _ => say!("submit {n}: turn: DIFFERENT, {d:?}, {loaded:?}"),
@@ -1519,20 +1869,20 @@ impl Worker {
             }
             End::Dry(d, loaded) if d.pixels == 0 => {
                 s.counts.equal += 1;
-                if proves(s.barred.contains(&p.shape), loaded.map(|l| l.changed), vert) {
-                    s.equal_dry.insert(in_place(p, &t.record));
+                if proves(s.barred(p), loaded.map(|l| l.changed), vert) {
+                    s.equal_dry.insert(key);
                 }
                 let changed = loaded.map_or("a clearing pass".into(), |l| format!("the job changed {} pixels of what it loaded", l.changed));
                 say!("submit {n}: turn: DRY: iOS's image held what our own memory did, EQUAL, {} pixels; {changed}; Vulkan draws the pass", p.width * p.height);
             }
             End::Dry(d, Some(l)) if l.dropped => {
                 s.counts.different += 1;
-                s.bar(&p.shape);
+                s.bar(&p.shape, &t.pipes);
                 say!("submit {n}: turn: DRY: DROPPED: the fence came, and iOS's image is what the pass loaded; in our own memory the same job changed {} pixels ({} differ); Vulkan draws the pass", l.changed, d.pixels);
             }
             End::Dry(d, _) => {
                 s.counts.different += 1;
-                s.bar(&p.shape);
+                s.bar(&p.shape, &t.pipes);
                 s.end(format!("submit {n} (pass {}, turn), dry: DIFFERENT: iOS's image did not hold what our own memory did: {d:?}", t.seq), true);
             }
             End::Drawn => {
@@ -1649,6 +1999,11 @@ pub fn install() {
     let grab: Grab = Box::new(|p| {
         let name = format!("{}-{}", p.vertex.name, p.fragment.as_ref().map_or("", |f| f.name.as_str()));
         let find = crate::vcown::find_programs;
+        #[cfg(feature = "planes")]
+        if !p.planes.is_empty() {
+            let plain = RecPipeline { planes: vec![], ..(**p).clone() };
+            return find(&crate::vendorgrab::grab_planes(find, &format!("{name}-planes"), &|q| *q == plain, &p.planes)?);
+        }
         // This very pipeline: two that differ in a write mask alone are compiled differently.
         find(&crate::vendorgrab::grab(find, &name, &|q| std::ptr::eq(q, &**p) || q == &**p)?)
     });
@@ -1657,7 +2012,7 @@ pub fn install() {
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
     pipes.vert = crate::uivert::from_env();
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, #[cfg(feature = "turn")] cpu: &crate::uishared::Phone, #[cfg(feature = "turn")] drawn: Default::default(), #[cfg(feature = "turn")] intos: Default::default(), lost: 0, bad_dumps: 0, good_dumps: 0, equals: Default::default(), chains: Default::default() };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, #[cfg(feature = "turn")] cpu: &crate::uishared::Phone, #[cfg(feature = "turn")] as_placed: Default::default(), #[cfg(feature = "turn")] drawn: Default::default(), #[cfg(feature = "turn")] intos: Default::default(), likes: Default::default(), likes_said: None, lost: 0, probes: 0, probe_at: 0, grabbed: false, bad_dumps: 0, good_dumps: 0, equals: Default::default(), chains: Default::default() };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -1780,10 +2135,23 @@ pub(crate) mod tests {
         start_with(kicker, base, found, settings, Pipes::default(), None)
     }
 
+    /// What a picture says of a pipeline whose own pixels changed.
+    const SHOWN: (bool, bool) = (true, true);
+
     fn start_with(kicker: ReplayKicker, base: IosBase, found: VendorFound, settings: Settings, pipes: Pipes, reload: Option<Reload>) -> (UiExec, Arc<Ui>) {
+        start_grabbing(kicker, base, settings, pipes, reload, Box::new(move |_| Ok(found.clone())))
+    }
+
+    fn start_grabbing(kicker: ReplayKicker, base: IosBase, settings: Settings, pipes: Pipes, reload: Option<Reload>, grab: Grab) -> (UiExec, Arc<Ui>) {
+        let (w, ui, from) = worker(kicker, base, settings, pipes, reload, grab);
+        std::thread::spawn(move || w.run(from));
+        (UiExec(ui.clone()), ui)
+    }
+
+    fn worker(kicker: ReplayKicker, base: IosBase, settings: Settings, pipes: Pipes, reload: Option<Reload>, grab: Grab) -> (Worker, Arc<Ui>, Receiver<Message>) {
         let (to, from) = std::sync::mpsc::channel();
         let ui = Arc::new(Ui::new(settings, sampled, to));
-        let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], used: vec![], grab: Box::new(move |_| Ok(found.clone())),
+        let w = Worker { ui: ui.clone(), base, kicker, reload, pipes, made: vec![], used: vec![], grab,
             words: |_, n| Some(vec![0x8000_0fff, 0x0012_4500, 0, 0][..n].to_vec()),
             look: |fd, n| (fd == 30 || fd == 40).then(|| {
                 let mut b = vec![if fd == 30 { 0x5a } else { 7 }; n as usize];
@@ -1794,12 +2162,13 @@ pub(crate) mod tests {
             #[cfg(feature = "turn")]
             cpu: &Sees,
             #[cfg(feature = "turn")]
+            as_placed: Default::default(),
+            #[cfg(feature = "turn")]
             drawn: Default::default(),
             #[cfg(feature = "turn")]
             intos: Default::default(),
-            lost: 0, bad_dumps: 0, good_dumps: 0, equals: Default::default(), chains: Default::default() };
-        std::thread::spawn(move || w.run(from));
-        (UiExec(ui.clone()), ui)
+            likes: Default::default(), likes_said: None, lost: 0, probes: 0, probe_at: 0, grabbed: false, bad_dumps: 0, good_dumps: 0, equals: Default::default(), chains: Default::default() };
+        (w, ui, from)
     }
 
     /// As the hook does it: the question at the pass's end, again until it is yes, then the pass; and waits for our thread.
@@ -1839,9 +2208,9 @@ pub(crate) mod tests {
         ui.state().equal_clears = [1, 0];
         // Nor is anything copied unless a pass of that size was passed over for want of it.
         assert!(!ui.before(780, 1740, 80));
-        ui.state().before = Some(((780, 1740, 80), Instant::now()));
+        ui.state().before = [((780, 1740, 80), (Instant::now(), Instant::now()))].into();
         assert!(ui.before(780, 1740, 80) && !ui.before(780, 1741, 80));
-        ui.state().before = Some(((64, 64, 115), Instant::now()));
+        ui.state().before = [((64, 64, 115), (Instant::now(), Instant::now()))].into();
         assert!(!ui.before(64, 64, 115), "no equal pass into RGBA16F yet");
         ui.state().equal_clears = [0, 1];
         assert!(ui.before(64, 64, 115) && !ui.before(780, 1740, 80));
@@ -2035,8 +2404,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_triangle_switch_is_read_strictly() {
-        let usual = (0, 1000);
-        for (v, want) in [(None, usual), (Some("2000"), (0, 2000)), (Some("1500-2000"), (1500, 2000)), (Some(" 1500 - 2000 "), (1500, 2000)), (Some("4000"), (0, 4000)),
+        let usual = (0, 4000);
+        for (v, want) in [(None, usual), (Some("1000"), (0, 1000)), (Some("2000"), (0, 2000)), (Some("1500-2000"), (1500, 2000)), (Some(" 1500 - 2000 "), (1500, 2000)), (Some("4000"), (0, 4000)),
             (Some("4001"), usual), (Some("2000-1500"), usual), (Some("many"), usual), (Some(""), usual), (Some("-5"), usual)] {
             assert_eq!(triangle_range(v), want, "{v:?}");
         }
@@ -2056,11 +2425,59 @@ pub(crate) mod tests {
         let mut s = ui.state();
         let plan = plan(&record(&p, 64, 48, vec![]), sampled).unwrap();
         let busy = No(BUSY.into(), "lost".into());
-        s.compiles.push((Arc::clone(&p), Compile::Later(busy.clone(), 2, Instant::now())));
+        s.counts.seen = 1000;
+        s.compiles.push((Arc::clone(&p), Compile::Later(busy.clone(), 2, 1000 - GRAB_AGAIN + 1)));
         assert!(!ui.turn(&mut s, 1, &plan, false) && s.counts.refused.contains_key(BUSY) && from.try_recv().is_err());
-        s.compiles[0].1 = Compile::Later(busy, 2, Instant::now().checked_sub(GRAB_AGAIN).unwrap());
+        s.compiles[0].1 = Compile::Later(busy, 2, 1000 - GRAB_AGAIN);
         assert!(!ui.turn(&mut s, 2, &plan, false));
         assert!(matches!(from.try_recv(), Ok(Message::Compile(_))) && s.compiles[0].1 == Compile::Asked(2));
+    }
+
+    /// After three pipelines lost in a row the others wait together for one try in 300 passes; the first that works ends that. No pipeline is asked for
+    /// more than four rounds.
+    #[test]
+    fn lost_grabs_do_not_end_them_for_good() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let (calls, good) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
+        let (c, g) = (Arc::clone(&calls), Arc::clone(&good));
+        let grab: Grab = Box::new(move |_| { c.fetch_add(1, SeqCst); if g.load(SeqCst) { Ok(found.clone()) } else { Err("1 words at 0x8000123000 not mapped".into()) } });
+        let settings = Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false };
+        let (_exec, ui) = start_grabbing(kicker, base, settings, Pipes::default(), None, grab);
+        // Pipelines apart by a write mask alone.
+        let recs: Vec<PassRecord> = (0..5).map(|k| record(&Arc::new(RecPipeline { write_masks: vec![(0, k)], ..(*p).clone() }), 64, 48, vec![])).collect();
+        let state = |k: usize| ui.state().compiles.iter().find(|(x, _)| x.write_masks == [(0, k as u64)]).map(|x| x.1.clone());
+        let mut seq = 0;
+        let mut ask = |k: usize| {
+            seq += 1;
+            ui.after(seq, &recs[k]);
+            let until = Instant::now() + Duration::from_secs(60);
+            while matches!(state(k), Some(Compile::Asked(_))) { assert!(Instant::now() < until); std::thread::sleep(Duration::from_millis(2)); }
+            state(k).unwrap()
+        };
+        let tries = crate::vendorgrab::MAX_RETRIES;
+        for k in 0..3 { assert!(matches!(ask(k), Compile::Later(No(c, _), 1, _) if c == BUSY), "{k}"); }
+        assert_eq!(calls.load(SeqCst), 3 * tries);
+        // The next has no grab, and that is no round of its own.
+        assert!(matches!(ask(3), Compile::Later(No(_, w), 0, _) if w.contains("the last 3 grabs were lost, one more at pass")));
+        ui.state().counts.seen += GRAB_AGAIN;
+        // One try, lost; the one after it waits again, though its own time has come.
+        assert!(matches!(ask(3), Compile::Later(_, 1, _)));
+        assert!(matches!(ask(0), Compile::Later(_, 1, _)));
+        assert_eq!(calls.load(SeqCst), 3 * tries + 1);
+        // Never more than four rounds for one.
+        for round in 2..=GRAB_ROUNDS {
+            ui.state().counts.seen += GRAB_AGAIN;
+            let got = ask(0);
+            assert!(if round < GRAB_ROUNDS { matches!(got, Compile::Later(_, r, _) if r == round) } else { matches!(got, Compile::Refused(_)) }, "{round}: {got:?}");
+        }
+        assert_eq!(calls.load(SeqCst), 3 * tries + GRAB_ROUNDS);
+        // One that works, and the rest need not wait for each other any more.
+        good.store(true, SeqCst);
+        ui.state().counts.seen += GRAB_AGAIN;
+        assert!([3, 1, 2, 4].into_iter().all(|k| matches!(ask(k), Compile::Done(_))));
+        assert_eq!(calls.load(SeqCst), 3 * tries + GRAB_ROUNDS + 4);
     }
 
     /// Passes over the limit are refused before they cost a turn, and a run for large passes draws only those once a clear came out equal.
@@ -2117,7 +2534,18 @@ pub(crate) mod tests {
             assert_eq!(offer(&mut exec, &mut seq, &c.rec), Ok(None));
             assert_eq!(ui.state().counts.equal, 1, "{:?}", ui.state().counts);
             assert_eq!(ui.turned(9000, &c.rec, aside), None, "a picture of one colour");
-            ui.state().equal_shapes.insert(plan(&c.rec, sampled).unwrap().shape);
+            let shape = plan(&c.rec, sampled).unwrap().shape;
+            ui.state().equal(&shape, &[], &[]);
+            assert_eq!(ui.turned(9000, &c.rec, aside), None, "an equal sibling, not this pipeline");
+            let print = {
+                let mut s = ui.state();
+                assert!(s.prints.len() == 1 && !s.counts.refused.contains_key("turn-unproved"));
+                // Where Vulkan's pass cannot be left out, it did not wait for the proof.
+                assert_eq!(s.turns.unproved.get("by copies").copied(), (writes && aside).then_some(1));
+                // As an equal picture of more colours would.
+                s.equal(&shape, &[0], &[SHOWN]);
+                s.prints[0].unwrap()
+            };
             let (submitted, enough) = { let s = ui.state(); (s.counts.submitted, s.counts.enough) };
             assert!(!ui.after(9000, &c.rec), "no more copies of it");
             assert_eq!({ let s = ui.state(); (s.counts.submitted, s.counts.enough) }, (submitted, enough + 1));
@@ -2140,7 +2568,8 @@ pub(crate) mod tests {
                 }
                 let want = if n == 2 { After } else { kind };
                 seen.lock().unwrap().order.clear();
-                let (turns, events) = (offload::Turns::new(Duration::from_secs(1), true), Arc::new(Events::default()));
+                // A minute: on a busy Mac one second was over before the job was laid out. What happens then has tests of its own (`turn`, `uishared`).
+                let (turns, events) = (offload::Turns::new(Duration::from_secs(60), true), Arc::new(Events::default()));
                 let mut rec = c.rec.clone();
                 (rec.after, rec.before) = (None, None);
                 rec.textures.values_mut().for_each(|t| t.late = None);
@@ -2176,15 +2605,33 @@ pub(crate) mod tests {
                 if n == 2 {
                     let mut p = plan(&c.rec, sampled).unwrap();
                     // The picture that was off barred the shape.
-                    assert!(!ui.state().equal_shapes.contains(&p.shape));
-                    ui.state().equal_shapes.insert(p.shape.clone());
+                    {
+                        let mut s = ui.state();
+                        // And its pipeline, in every shape.
+                        assert!(s.equal_shapes.is_empty() && s.barred_prints == [print].into());
+                        s.equal(&p.shape, &[0], &[SHOWN]);
+                        s.barred.clear();
+                    }
+                    assert_eq!(ui.turned(9000, &c.rec, aside), None, "a barred pipeline is not proved by another equal picture");
+                    {
+                        let mut s = ui.state();
+                        s.barred_prints.clear();
+                        s.barred.insert(p.shape.clone());
+                    }
                     p.width = 780;
-                    ui.state().equal_in_place.insert(in_place(&p, &c.rec));
+                    ui.state().equal_in_place.insert(in_place(&p, &c.rec, &[print]));
                     assert_eq!(ui.turned(9000, &c.rec, aside), Some(After), "another size");
                     ui.state().turn = Turn::Idle;
                     p.width = 100;
                     let mut s = ui.state();
-                    s.equal_in_place = [in_place(&p, &c.rec)].into();
+                    s.equal_in_place = [in_place(&p, &c.rec, &[[0; 32]])].into();
+                    s.barred.clear();
+                    drop(s);
+                    assert_eq!(ui.turned(9000, &c.rec, aside), Some(After), "the same names and size, other programs");
+                    let mut s = ui.state();
+                    (s.turn, s.vulkan_waits) = (Turn::Idle, false);
+                    s.barred.insert(p.shape.clone());
+                    s.equal_in_place = [in_place(&p, &c.rec, &[print])].into();
                     drop(s);
                     assert_eq!(ui.turned(9000, &c.rec, aside), Some(After), "barred");
                     let mut s = ui.state();
@@ -2192,8 +2639,8 @@ pub(crate) mod tests {
                 }
                 if !writes {
                     let mut s = ui.state();
-                    s.equal_shapes.insert(plan(&c.rec, sampled).unwrap().shape);
-                    s.barred.clear();
+                    s.equal(&shape, &[0], &[SHOWN]);
+                    (s.barred, s.barred_prints) = Default::default();
                 }
             }
         }
@@ -2228,13 +2675,14 @@ pub(crate) mod tests {
             let plan = plan(&c.rec, sampled).unwrap();
             for proved in [false, true] {
                 let mut s = ui.state();
-                s.equal_shapes.insert(plan.shape.clone());
-                s.barred.clear();
+                s.equal(&plan.shape, &[0], &[SHOWN]);
+                (s.barred, s.barred_prints) = Default::default();
                 // As if it had been proved, in place and dry.
-                if proved { (s.equal_in_place, s.equal_dry) = ([in_place(&plan, &c.rec)].into(), [in_place(&plan, &c.rec)].into()) }
+                let key = in_place(&plan, &c.rec, &s.prints_of(&plan).unwrap());
+                if proved { (s.equal_in_place, s.equal_dry) = ([key.clone()].into(), [key].into()) }
                 drop(s);
                 seen.lock().unwrap().order.clear();
-                let turns = offload::Turns::new(Duration::from_secs(1), true);
+                let turns = offload::Turns::new(Duration::from_secs(60), true);
                 let mut rec = c.rec.clone();
                 (rec.after, rec.before) = (None, None);
                 rec.textures.values_mut().for_each(|t| t.late = None);
@@ -2267,6 +2715,160 @@ pub(crate) mod tests {
         assert_eq!((no.0.as_str(), no.1.starts_with("renders 100x20 of 100x36")), ("ui-part", true));
     }
 
+    /// A proof is of the pass's very pipelines: a sibling of the same names has none by it, nor a pass of which one pipeline alone was equal, nor one that is
+    /// placed anew or was never whole. Dropped pipelines take every proof with them; what came out different stays barred.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_proof_is_of_the_very_pipelines() {
+        let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
+        let rec = record(&p, 100, 36, vec![0x5a; 100 * 36 * 4]);
+        let one = plan(&rec, sampled).unwrap();
+        // The same functions by name, with another constant.
+        let mut q = (*p).clone();
+        q.vertex = Arc::new(RecFn { constants: vec![(9, 1, vec![1])], ..(*p.vertex).clone() });
+        let q = Arc::new(q);
+        let sibling = Plan { pipelines: vec![q.clone()], ..one.clone() };
+        let both = Plan { pipelines: vec![p.clone(), q.clone(), p.clone()], ..one.clone() };
+        assert_eq!(one.shape, sibling.shape);
+        let (to, _from) = std::sync::mpsc::channel();
+        let ui = Ui::new(Settings { most: 9, each: 99, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: false, into: 9, half: false }, sampled, to);
+        let mut s = ui.state();
+        let (a, b) = ([1; 32], [2; 32]);
+        s.compiles = vec![(p.clone(), Compile::Done(0)), (q.clone(), Compile::Done(1))];
+        s.prints = vec![Some(a), Some(b)];
+        s.equal(&one.shape, &[0], &[SHOWN]);
+        assert_eq!([&one, &sibling, &both].map(|p| s.proved_by_copies(p)), [true, false, false]);
+        // Different in another shape: whatever comes out equal after that, the pipeline is proved no more.
+        s.bar("some other shape", &[0]);
+        s.equal(&one.shape, &[0], &[SHOWN]);
+        assert!(!s.proved_by_copies(&one) && s.barred(&one) && s.barred(&both) && !s.barred(&sibling));
+        // It gets no more than a few submits then.
+        s.shapes.insert(one.shape.clone(), BARRED_EACH);
+        assert!(!ui.turn(&mut s, 1, &one, true));
+        assert_eq!((s.counts.enough, s.turn == Turn::Idle), (1, true));
+        assert!(ui.turn(&mut s, 1, &sibling, true));
+        s.turn = Turn::Idle;
+        s.barred_prints.clear();
+        assert!(s.proved_by_copies(&one) && !s.barred(&one));
+        assert_eq!(s.prints_of(&both), Some(vec![a, b]), "each once");
+        let keys = [&one, &sibling, &both].map(|p| in_place(p, &rec, &s.prints_of(p).unwrap()));
+        assert!(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2]);
+        assert_ne!(in_place(&one, &rec, &[a]), in_place(&one, &rec, &[b]), "the same pipeline, placed otherwise");
+        // A block that is not where it was placed, and one that is being made.
+        s.prints[0] = None;
+        assert!(!s.proved_by_copies(&one) && s.prints_of(&one).is_none());
+        (s.prints[0], s.compiles[0].1) = (Some(a), Compile::Asked(0));
+        assert!(!s.proved_by_copies(&one));
+        s.compiles[0].1 = Compile::Done(0);
+        assert!(s.proved_by_copies(&one));
+        (s.equal_in_place, s.equal_dry) = ([keys[0].clone()].into(), [keys[0].clone()].into());
+        s.bar("another clear", &[1]);
+        s.shapes.insert(one.shape.clone(), 9);
+        s.forget();
+        assert!(s.shapes.is_empty() && s.barred_prints == [b].into());
+        assert!(!s.proved_by_copies(&one) && s.equal_in_place.is_empty() && s.equal_dry.is_empty());
+        assert_eq!((s.barred.len(), s.turns.forgotten), (2, 1));
+    }
+
+    /// A pipeline is proved by a picture only if a pixel changed where its draws reach, and by a pixel of its own only where no other's do. Pictures that prove
+    /// nothing new are not asked for without end.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_pipeline_that_shows_nothing_is_not_proved() {
+        let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
+        let mut one = plan(&record(&p, 100, 36, vec![]), sampled).unwrap();
+        let q = Arc::new(RecPipeline { write_masks: vec![(0, 7)], ..(*p).clone() });
+        one.pipelines = vec![p.clone(), q.clone()];
+        let first = one.draws[0].clone();
+        let draw = |pipe: usize, x: u32, y: u32, w: u32, h: u32| { let mut d = first.clone(); (d.pipe, d.scissor) = (pipe, Rect { x, y, w, h }); d };
+        // The first everywhere, the second (its scissor past the edge) in the last ten columns of rows 30 to 35.
+        one.draws = vec![draw(0, 0, 0, 100, 36), draw(1, 90, 30, 50, 6)];
+        let pixels = |of: Vec<(usize, usize)>| move |i: usize| of.contains(&(i % 100, i / 100));
+        assert_eq!(shown(&one, &pixels(vec![])), [(false, false); 2]);
+        assert_eq!(shown(&one, &pixels(vec![(89, 30), (90, 29)])), [(true, true), (false, false)]);
+        assert_eq!(shown(&one, &pixels(vec![(99, 35)])), [(true, false), (true, false)]);
+        assert_eq!(shown(&one, &pixels(vec![(0, 0), (90, 30)])), [(true, true), (true, false)]);
+        // Two draws of one pipeline over each other are one pipeline's; a draw of nothing reaches nothing.
+        one.draws = vec![draw(0, 0, 0, 100, 36), draw(0, 0, 0, 50, 36), draw(1, 0, 0, 100, 36)];
+        one.draws[2].instances = 0;
+        assert_eq!(shown(&one, &pixels(vec![(3, 3)])), [(true, true), (false, false)]);
+
+        let (to, _from) = std::sync::mpsc::channel();
+        let ui = Ui::new(Settings { most: 99, each: 99, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: false, into: 9, half: false }, sampled, to);
+        let mut s = ui.state();
+        s.compiles = vec![(p, Compile::Done(0)), (q, Compile::Done(1))];
+        s.prints = vec![Some([1; 32]), Some([2; 32])];
+        s.equal(&one.shape, &[0, 1], &[(true, true), (false, false)]);
+        assert!(!s.proved_by_copies(&one) && !s.rests(&one), "it proved the first");
+        for rest in [8, 16, 32, 64, 128, 256, 512, 512, 512] {
+            s.equal(&one.shape, &[0, 1], &[(true, true), (false, false)]);
+            assert!(!s.proved_by_copies(&one));
+            s.counts.seen += rest - 1;
+            assert!(s.rests(&one), "{rest}");
+            s.counts.seen += 1;
+            assert!(!s.rests(&one), "never for good");
+        }
+        s.nothing_new(&[0, 1]);
+        assert!(s.rests(&one));
+        assert_eq!(s.proofs(), "pipelines proved by copies 1, 1 of them by a pixel no other's draws reach; barred 0");
+        s.equal(&one.shape, &[0, 1], &[(true, false), (true, false)]);
+        assert!(s.proved_by_copies(&one) && !s.rests(&one));
+        assert_eq!(s.proofs(), "pipelines proved by copies 2, 1 of them by a pixel no other's draws reach; barred 0");
+    }
+
+    /// The pipelines that make room are placed anew when they come back, maybe at the same address with the same words: only a new equal picture proves them.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn what_made_room_has_to_be_equal_again() {
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let settings = Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: false, into: 9, half: false };
+        let (mut w, ui, _from) = worker(kicker, base, settings, Pipes::default(), None, Box::new(move |_| Ok(found.clone())));
+        let one = plan(&record(&p, 100, 36, vec![]), sampled).unwrap();
+        // As the worker's loop does.
+        let compile = |w: &mut Worker| {
+            let i = w.compile(&p).unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+            ui.state().compiles.push((p.clone(), Compile::Done(i)));
+            i
+        };
+        assert_eq!(compile(&mut w), 0);
+        assert_eq!(w.pipes.print(&w.made[0]), ui.state().prints[0]);
+        assert!(ui.state().prints[0].is_some() && !ui.state().proved_by_copies(&one));
+        {
+            // A program that is not as it was placed is noticed the first time, and later as soon as any program was placed: placing is what once damaged one (step3h).
+            let print = ui.state().prints[0].unwrap();
+            let spoil = |w: &mut Worker| w.pipes.programs.blocks[0].1[0] ^= 1;
+            spoil(&mut w);
+            assert!(!w.still_placed(0, print) && !w.still_placed(0, print), "a no is not kept");
+            spoil(&mut w);
+            assert!(w.still_placed(0, print) && w.still_placed(0, print));
+            let place = |w: &mut Worker| { let like = w.made[0].compiled.places[0]; w.pipes.programs.place(like, vec![1, 2, 3, 4]).unwrap() };
+            let stamp = w.pipes.programs.stamp;
+            place(&mut w);
+            assert!(w.pipes.programs.stamp != stamp && w.still_placed(0, print));
+            spoil(&mut w);
+            place(&mut w);
+            assert!(!w.still_placed(0, print), "noticed with the next program that is placed");
+            spoil(&mut w);
+            assert!(w.still_placed(0, print));
+        }
+        ui.state().equal(&one.shape, &[0], &[SHOWN]);
+        ui.state().equal_in_place.insert("x".into());
+        assert!(ui.state().proved_by_copies(&one));
+        w.make_room();
+        {
+            let mut s = ui.state();
+            assert!(s.prints == [None] && s.compiles.is_empty() && s.equal_prints.is_empty() && s.equal_in_place.is_empty() && s.turns.forgotten == 1);
+            // A picture that is compared only now says nothing of what comes next.
+            s.equal(&one.shape, &[0], &[SHOWN]);
+            assert!(s.equal_prints.is_empty());
+        }
+        assert_eq!(compile(&mut w), 1);
+        assert!(ui.state().prints[1].is_some() && !ui.state().proved_by_copies(&one));
+        ui.state().equal(&one.shape, &[1], &[SHOWN]);
+        assert!(ui.state().proved_by_copies(&one));
+    }
+
     /// A turn to compare a pass that loads needs a copy of what it loads, made as it begins: the first such pass asks for it, so that the next of
     /// its size gets the turn; and only while the shape has submits left.
     #[cfg(feature = "turn")]
@@ -2281,7 +2883,7 @@ pub(crate) mod tests {
         assert_eq!(offer(&mut exec, &mut seq, &c.rec), Ok(None));
         c.load();
         let shape = plan(&c.rec, sampled).unwrap().shape;
-        ui.state().equal_shapes.insert(shape.clone());
+        ui.state().equal(&shape, &[0], &[SHOWN]);
         ui.state().equal_clears[0] = 1;
         c.rec.before = None;
         assert!(!ui.before(100, 36, 80));
@@ -2299,6 +2901,259 @@ pub(crate) mod tests {
         c.rec.before = None;
         assert_eq!(ui.turned(9002, &c.rec, false), None);
         assert!(!ui.before(100, 36, 80), "nothing is left to compare");
+    }
+
+    /// Passes of different sizes that load, in turn in every frame, as iOS's screens have them: each asks for a copy of what it loads, and none takes another's place. In
+    /// step3i two did, and of 13,000 passes that waited not one was drawn. By copies, and once their shape is proved, in turns.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn passes_that_load_do_not_starve_each_other() {
+        use crate::uishared::tests::case;
+        let mut passes = Vec::new();
+        for (w, h, row) in [(100, 36, 128), (300, 300, 320), (780, 1740, 800)] {
+            let Some(mut c) = case(w, h, row) else { return println!("SKIP: no pm4 or grabs") };
+            c.load();
+            passes.push(c.rec);
+        }
+        for proved in [false, true] {
+            let (to, _from) = std::sync::mpsc::channel();
+            let ui = Ui::new(Settings { most: 99, each: 99, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false }, sampled, to);
+            {
+                let mut s = ui.state();
+                s.compiles = vec![(passes[0].pipelines[&9].clone(), Compile::Done(0))];
+                s.prints = vec![Some([1; 32])];
+                s.equal_clears[0] = 1;
+                if proved {
+                    s.equal_shapes.insert(plan(&passes[0], sampled).unwrap().shape);
+                    s.equal_prints.insert([1; 32]);
+                }
+            }
+            let (mut seq, mut drawn) = (0, [0; 3]);
+            for _ in 0..8 {
+                for (k, r) in passes.iter_mut().enumerate() {
+                    seq += 1;
+                    // As the runtime does it: asked as the pass begins, and at its end.
+                    let (w, h) = (r.textures[&1].width, r.textures[&1].height);
+                    r.before = if ui.before(w, h, 80) { r.after.clone() } else { None };
+                    if ui.turned(seq, r, false).is_some() || ui.after(seq, r) {
+                        drawn[k] += 1;
+                        // Its work is done by the time the next one comes.
+                        ui.state().turn = Turn::Idle;
+                    }
+                }
+            }
+            assert!(drawn.iter().all(|&n| n >= 2), "proved {proved}: {drawn:?}, {:?}", ui.state().counts);
+        }
+    }
+
+    /// A pass that had its turn and never came to our thread (step4e: the executor's queue was full) takes nobody else's: what a pass loads is copied for the next one, which is drawn.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_turn_nobody_took_is_given_back() {
+        use crate::uishared::tests::case;
+        let Some(mut c) = case(100, 36, 128) else { return println!("SKIP: no pm4 or grabs") };
+        c.load();
+        let (to, _from) = std::sync::mpsc::channel();
+        let ui = Ui::new(Settings { most: 99, each: 99, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false }, sampled, to);
+        {
+            let mut s = ui.state();
+            s.compiles = vec![(c.rec.pipelines[&9].clone(), Compile::Done(0))];
+            s.prints = vec![Some([1; 32])];
+            s.equal_clears[0] = 1;
+        }
+        let after = c.rec.after.clone();
+        let mut pass = |seq: u64| { c.rec.before = if ui.before(100, 36, 80) { after.clone() } else { None }; ui.turned(seq, &c.rec, false).is_some() || ui.after(seq, &c.rec) };
+        assert!(!pass(1) && pass(2), "the first asks, the second is copied");
+        // Its record is lost on the way. While it may still come, nothing else goes.
+        assert!(!pass(3) && !pass(4));
+        ui.state().turn = Turn::Given(2, Instant::now().checked_sub(Duration::from_secs(3)).unwrap());
+        assert!((5..=8).any(&mut pass), "{:?}", ui.state().turn);
+    }
+
+    /// However a turn ends, before our thread took it or after, our state is free again, and Vulkan goes on. Through the real thread, with iDroid's own turns.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn every_end_of_a_turn_gives_it_back() {
+        use crate::uishared::tests::{case, kicker};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// How long Vulkan takes to come: at once, never, or not at all, for the device is gone.
+        struct Events(Result<bool, String>, AtomicBool);
+        impl offload::TurnEvents for Events {
+            fn wait_done(&self, most: Duration) -> Result<bool, String> {
+                if self.0 == Ok(false) { std::thread::sleep(most.min(Duration::from_millis(20))) }
+                self.0.clone()
+            }
+            fn leave_out(&self) {}
+            fn go_on(&self) { self.1.store(true, Ordering::SeqCst) }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+        let (Some(c), Some((_, found))) = (case(100, 36, 128), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (k, _) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        let settings = Settings { most: 99, each: 99, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
+        let (mut exec, ui) = start(k, base().unwrap().1, found, settings);
+        let mut seq = 0;
+        assert_eq!(offer(&mut exec, &mut seq, &c.rec), Ok(None));
+        let shape = plan(&c.rec, sampled).unwrap().shape;
+        let old = || Instant::now().checked_sub(GIVEN_FOR + Duration::from_millis(10)).unwrap();
+        let idle = |what: &str| {
+            let until = Instant::now() + Duration::from_secs(30);
+            while ui.state().turn != Turn::Idle { assert!(Instant::now() < until, "{what}: {:?}", ui.state().turn); std::thread::sleep(Duration::from_millis(2)); }
+            assert!(!ui.state().vulkan_waits && ui.state().over.is_none(), "{what}: {:?}", ui.state().over);
+        };
+        for (round, what) in ["comes", "never comes", "fails", "its buffer ends", "refused by the hook", "never handed over", "comes too late", "taken twice"].into_iter().cycle().take(16).enumerate() {
+            {
+                let mut s = ui.state();
+                (s.barred, s.barred_prints) = Default::default();
+                s.equal(&shape, &[0], &[SHOWN]);
+            }
+            seq += 1;
+            let events = Arc::new(Events(match what { "never comes" => Ok(false), "fails" => Err("gone".into()), _ => Ok(true) }, AtomicBool::new(false)));
+            let turns = offload::Turns::new(Duration::from_millis(if what == "never comes" { 300 } else { 60_000 }), true);
+            let mut rec = c.rec.clone();
+            (rec.after, rec.before) = (None, None);
+            rec.textures.values_mut().for_each(|t| t.late = None);
+            let id: offload::TurnBufferId = Arc::new(0u8);
+            let turn = turns.give(seq, &rec, (true, true), &id, &|| Ok(events.clone() as _), &|n, r, a| ui.turned(n, r, a)).unwrap_or_else(|| panic!("round {round}, {what}: no turn, {:?}", ui.state().turn));
+            assert!(matches!(ui.state().turn, Turn::Given(n, _) if n == seq));
+            let view = |rec: PassRecord| PassView { record: Some(Arc::new(rec)), seq, width: 100, height: 36, format: 80, bytes_per_pixel: 4 };
+            let back = ui.state().taken_back;
+            match what {
+                // iDroid asked, and then had none to give: it comes back with the same pass.
+                "refused by the hook" => { drop(turn); ui.after(seq, &c.rec); }
+                "never handed over" | "comes too late" => {
+                    turn.cell().encoded();
+                    ui.state().turn = Turn::Given(seq, old());
+                    assert!(ui.state().turn == Turn::Idle && ui.state().taken_back == back + 1, "{what}");
+                    if what == "comes too late" {
+                        rec.turn = Some(turn);
+                        exec.try_pass(&view(rec)).unwrap();
+                        assert!(ui.state().turn == Turn::Idle);
+                    } else { drop(turn) }
+                }
+                _ => {
+                    turn.cell().encoded();
+                    if what == "its buffer ends" { turn.cell().fail("its command buffer ended") }
+                    rec.turn = Some(turn);
+                    let view = view(rec);
+                    exec.try_pass(&view).unwrap();
+                    if what == "taken twice" { exec.try_pass(&view).unwrap(); }
+                }
+            }
+            idle(what);
+            if what != "refused by the hook" {
+                let until = Instant::now() + Duration::from_secs(30);
+                while !events.1.load(Ordering::SeqCst) { assert!(Instant::now() < until, "{what}: Vulkan still waits"); std::thread::sleep(Duration::from_millis(2)); }
+            }
+        }
+    }
+
+    /// Passes that end, are handed over, lost, finished and come too late in any order: a turn is never out for longer than its time, and every pass is drawn again and again.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn no_order_of_events_keeps_a_turn() {
+        use crate::uishared::tests::case;
+        let mut passes = Vec::new();
+        for (w, h, row, load) in [(100, 36, 128, true), (300, 300, 320, true), (100, 36, 128, false)] {
+            let Some(mut c) = case(w, h, row) else { return println!("SKIP: no pm4 or grabs") };
+            if load { c.load() }
+            passes.push(c.rec);
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut any = |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x % n };
+        for run in 0..20 {
+            let (to, from) = std::sync::mpsc::channel();
+            let ui = Arc::new(Ui::new(Settings { most: 9999, each: 9999, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false }, sampled, to));
+            let mut exec = UiExec(ui.clone());
+            {
+                let mut s = ui.state();
+                s.compiles = vec![(passes[0].pipelines[&9].clone(), Compile::Done(0))];
+                s.prints = vec![Some([1; 32])];
+                s.equal_clears[0] = 1;
+            }
+            // What was given and is still on its way, and whether our thread has one.
+            let (mut out, mut working, mut drawn): (Vec<(u64, usize)>, bool, [u32; 3]) = (vec![], false, [0; 3]);
+            for step in 0..600u64 {
+                match any(8) {
+                    0..4 => {
+                        let k = any(3) as usize;
+                        let r = &mut passes[k];
+                        let (w, h) = (r.textures[&1].width, r.textures[&1].height);
+                        r.before = if r.colors[0].load == LOAD && ui.before(w, h, 80) { r.after.clone() } else { None };
+                        if ui.after(step, r) {
+                            assert!(!working, "run {run}, step {step}: two at once");
+                            out.push((step, k));
+                        }
+                    }
+                    // Handed over: maybe one that was taken back meanwhile.
+                    4 | 5 if !out.is_empty() => {
+                        let (seq, k) = out.remove(any(out.len() as u64) as usize);
+                        let mine = matches!(ui.state().turn, Turn::Given(n, _) if n == seq);
+                        exec.try_pass(&PassView { record: Some(Arc::new(passes[k].clone())), seq, width: 100, height: 36, format: 80, bytes_per_pixel: 4 }).unwrap();
+                        if mine {
+                            assert!(ui.state().turn == Turn::Taken && matches!(from.recv_timeout(Duration::from_secs(30)), Ok(Message::Pass(_))));
+                            (working, drawn[k]) = (true, drawn[k] + 1);
+                        }
+                    }
+                    // Our thread is done with it, as `Worker::run`.
+                    6 if working => { ui.state().turn = Turn::Idle; working = false; }
+                    // Time goes by; or a pass is lost.
+                    7 => {
+                        let mut s = ui.state();
+                        if let Turn::Given(n, at) = s.turn { s.turn = Turn::Given(n, at.checked_sub(GIVEN_FOR * 2).unwrap()) }
+                        drop(s);
+                        assert!(!matches!(ui.state().turn, Turn::Given(..)), "run {run}, step {step}");
+                        if any(2) == 0 { out.clear() }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(drawn.iter().all(|&n| n >= 3), "run {run}: {drawn:?}, {:?}", ui.state().counts);
+        }
+    }
+
+    /// Pictures of one colour prove nothing (step3i's first screen), so the pass is drawn again until one says something: soon at first, then more rarely, and never not at all.
+    /// Through the thread, as they come.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_picture_that_says_nothing_is_asked_for_again() {
+        use crate::uishared::tests::{case, kicker};
+        let (Some(c), Some((_, found))) = (case(100, 36, 128), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (k, _) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        let settings = Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
+        let (mut exec, ui) = start(k, base().unwrap().1, found, settings);
+        let (mut seq, mut at) = (0, Vec::new());
+        for n in 1..=4 {
+            assert_eq!(offer(&mut exec, &mut seq, &c.rec), Ok(None));
+            let s = ui.state();
+            assert_eq!((s.counts.equal, s.equal_shapes.len(), s.equal_prints.len()), (n, 0, 0), "one colour");
+            at.push(s.counts.seen);
+        }
+        assert_eq!(at.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>(), [8, 16, 32], "passes from one to the next");
+    }
+
+    /// A run in which passes wait and none is drawn says so after 2,000, and again after as many; a submit begins the count anew. Nothing is asked for of a pass into a deeper
+    /// level, of which the runtime copies nothing.
+    #[test]
+    fn a_standstill_has_a_name() {
+        let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
+        let (to, _from) = std::sync::mpsc::channel();
+        let ui = Ui::new(Settings { most: 99, each: 99, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 0, half: false }, sampled, to);
+        let load = Plan { load: true, ..plan(&record(&p, 100, 36, vec![]), sampled).unwrap() };
+        let mut s = ui.state();
+        (s.compiles, s.equal_clears[0]) = (vec![(p.clone(), Compile::Done(0))], 1);
+        assert!(!ui.turn(&mut s, 1, &Plan { level: 1, ..load.clone() }, false) && s.before.is_empty() && s.counts.waiting == 1);
+        let mut pass = |s: &mut State| { s.counts.seen += 1; assert!(!ui.turn(s, 1, &load, false)); s.stands() };
+        for round in 1..=2 {
+            assert!((1..STANDS).all(|_| pass(&mut s).is_none()));
+            let l = pass(&mut s).unwrap();
+            assert!(l.starts_with(&format!("STANDSTILL: no submit for {} passes, {} of them waited; copies asked for 1, 100x36 format 80 for ", round * STANDS, round * STANDS + 1)), "{l}");
+        }
+        s.counts.submitted += 1;
+        assert!((0..STANDS).all(|_| pass(&mut s).is_none()));
+        assert!(pass(&mut s).unwrap().starts_with("STANDSTILL: no submit for 2000 passes, 2000 of them waited"));
+        // Nobody waits: nothing stands still.
+        s.counts.submitted += 1;
+        assert!((0..3 * STANDS).all(|_| { s.counts.seen += 1; s.stands().is_none() }));
     }
 
     /// A device that fails ends it: no second submit, and the hook hears of it.
@@ -2492,7 +3347,9 @@ pub(crate) mod tests {
             ("", class(&|r| r.colors[0].clear[3] = 1f64.to_bits())),
             ("ui-clear-colour", class(&|r| r.colors[0].clear[3] = 0.1f64.to_bits())),
             ("ui-clear-colour", class(&|r| (r.colors[1].load, r.colors[1].clear[3]) = (2, 1f64.to_bits()))),
-            ("ui-texture-format:542", class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
+            // With `planes` such a texture is taken, but not with levels.
+            (if cfg!(feature = "planes") { "" } else { "ui-texture-format:542" }, class(&|r| r.textures.get_mut(&3).unwrap().pixel_format = 542)),
+            (if cfg!(feature = "planes") { "ui-planes" } else { "ui-texture-format:542" }, class(&|r| { let t = r.textures.get_mut(&3).unwrap(); (t.pixel_format, t.mipmap_level_count) = (542, 2) })),
             ("", class(&|r| { with_levels(r, true); })),
             ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().pixel_format = 70 })),
             ("ui-mipmaps", class(&|r| { with_levels(r, true); r.textures.get_mut(&3).unwrap().height = 961 })),
@@ -2504,7 +3361,9 @@ pub(crate) mod tests {
             ("ui-pipeline", class(&|r| r.cmds.insert(2, RecCmd::Pipeline(None)))),
             ("ui-cull", class(&|r| r.cmds.insert(2, RecCmd::CullMode(2)))),
             ("ui-viewport", class(&|r| r.cmds.insert(3, RecCmd::Viewport([1.0, 0.0, 64.0, 48.0, 0.0, 1.0].map(f64::to_bits))))),
-            ("ui-primitive", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 1, start: 0, count: 3 }))),
+            ("ui-primitive:0", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 0, start: 0, count: 3 }))),
+            ("ui-primitive:2", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 2, start: 0, count: 3 }))),
+            ("ui-primitive:1", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 1, start: 0, count: 3 }))),
             ("ui-buffer", class(&|r| r.cmds.push(RecCmd::DrawIndexed { primitive: 3, count: 3, index_type: 0, buffer: 77, offset: 0 }))),
             ("ui-empty", class(&|r| r.cmds.truncate(3))),
             ("ui-size", class(&|r| { r.buffers.insert(20, RecBuffer::new(uipass::DATA_MOST, || None)); })),

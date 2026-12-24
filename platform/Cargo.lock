@@ -600,6 +600,7 @@ version = "0.1.0"
 name = "smelt-platform"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "log",
  "metal2vulkan",
  "parking_lot",

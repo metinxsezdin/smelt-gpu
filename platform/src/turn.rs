@@ -26,6 +26,15 @@ use crate::uilive::{No, Plan};
 use crate::uipass::{Texture, Ui};
 use crate::uishared::{self, Cpu, End, Look, Maker, Picture, Pictures, Prepared, Turn, TurnEnd};
 
+/// The most triangles of a pass that may go into iOS's own image, dry or not. Larger ones were equal beside Vulkan (`uipass::TRIANGLES_MOST`); in iOS's image none
+/// was seen yet, and a job that breaks off there is seen on the screen.
+const INTO_TRIANGLES: u64 = 1000;
+
+/// `SMELT_UI_INTO_TRIANGLES`: [`INTO_TRIANGLES`], or up to `uipass::TRIANGLES_MOST` for the run that shows one (`SMELT_UI_TURN=dry` first). Anything else is the usual.
+fn into_triangles(v: Option<&str>) -> u64 {
+    v.and_then(|v| v.trim().parse().ok()).filter(|n| (1..=crate::uipass::TRIANGLES_MOST).contains(n)).unwrap_or(INTO_TRIANGLES)
+}
+
 /// The longest wait for Vulkan to come to the turn: its command buffer may not be committed yet.
 const COMES: Duration = Duration::from_millis(100);
 
@@ -89,6 +98,15 @@ pub enum Use {
 /// `copies` says that the turn brings one (`SMELT_SHARED_SOURCES=1`), a source we can take a copy of; and the target is one we have words
 /// for. A turn in Vulkan's stead brings only copies that were kept: iDroid gives it if it has every one.
 pub fn wanted(rec: &PassRecord, plan: &Plan, what: Use, copies: bool) -> Result<(), No> {
+    // [`into`] asks this too, right before it draws.
+    if what != Use::Compare {
+        static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let most = *MOST.get_or_init(|| into_triangles(std::env::var("SMELT_UI_INTO_TRIANGLES").ok().as_deref()));
+        let n = crate::uipass::triangles(&plan.draws);
+        if n > most {
+            return no("turn-triangles", format!("{n} triangles (at most {most} in iOS's image)"));
+        }
+    }
     let pics = uishared::pictures(rec, plan)?;
     pics.target?;
     for i in (0..plan.textures.len()).filter(|i| !pics.textures.contains_key(i)) {
@@ -205,6 +223,11 @@ pub(crate) fn lap(name: &'static str) {
     });
 }
 
+/// Whether that step of this thread's turn is over.
+fn lapped(name: &str) -> bool {
+    STEPS.with_borrow(|(_, steps)| steps.iter().any(|s| s.0 == name))
+}
+
 /// The steps of this thread's last turn in microseconds, for the log, and how long Vulkan waited: from the end of `comes` to that of `ends`.
 pub fn steps() -> (String, u64) {
     let (_, steps) = STEPS.take();
@@ -243,7 +266,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     ends.0 = None;
     let held = Held::new(side);
     let end = uishared::into(m, rec, plan, &ui, equal, Some(&held), cpu, dry, submit);
-    lap("ends");
+    lap(if lapped("ends") { "tidy" } else { "ends" });
     match end {
         End::Drawn | End::Dry(..) if held.late.load(Ordering::Relaxed) => End::Over("our job ended after Vulkan had gone on: iOS's image may hold both".into()),
         end => end,
@@ -570,6 +593,17 @@ mod tests {
         // A copy of it to come will do, but not of what we have no words for.
         let with = |rec: &PassRecord, plan: &Plan, u| wanted(rec, plan, u, true).map_err(|n| n.0);
         assert_eq!([Use::Compare, Use::Instead].map(|u| with(&rec, &plan, u).err().unwrap_or_default()), ["", ""]);
+        // Over 1000 triangles: beside Vulkan's picture, not in iOS's.
+        let mut large = plan.clone();
+        let one = crate::uipass::triangles(&large.draws[..1]);
+        large.draws.truncate(1);
+        for (n, over, into) in [(1000 / one, "turn-load", ""), (1000 / one + 1, "turn-triangles", "turn-triangles")] {
+            large.draws[0].instances = n as u32;
+            assert_eq!([Use::Compare, Use::Over, Use::Instead].map(|u| with(&rec, &large, u).err().unwrap_or_default()), ["", over, into], "{n} times {one}");
+        }
+        for (v, n) in [(None, 1000), (Some("3300"), 3300), (Some(" 4000 "), 4000), (Some("4001"), 1000), (Some("0"), 1000), (Some("many"), 1000)] {
+            assert_eq!(into_triangles(v), n, "{v:?}");
+        }
         let mut other = plan.clone();
         other.levels[0] = 9;
         assert_eq!(with(&rec, &other, Use::Compare).unwrap_err(), "ui-mipmaps");

@@ -532,6 +532,16 @@ fn gap_after(held: std::time::Duration, least: std::time::Duration) -> std::time
 /// asks for. The scratch target is 16x16 (reims `render_pipeline::scratch_draw`), and only a kick of that size is read. Waits for its turn
 /// ([`GAP`]).
 pub fn grab(find: Find, name: &str, which: &dyn Fn(&reims_vgpu_vulkan::offload::RecPipeline) -> bool) -> Result<Snapshot, String> {
+    grab_by(find, name, &|| reims_vgpu_vulkan::offload::scratch_draw(which))
+}
+
+/// [`grab`] with a texture of two planes at each of these slots, (1 fragment, slot): the runtime then draws with the functions it lowers for them.
+#[cfg(feature = "planes")]
+pub fn grab_planes(find: Find, name: &str, which: &dyn Fn(&reims_vgpu_vulkan::offload::RecPipeline) -> bool, planes: &[(u32, u32)]) -> Result<Snapshot, String> {
+    grab_by(find, name, &|| reims_vgpu_vulkan::offload::scratch_draw_with(which, planes))
+}
+
+fn grab_by(find: Find, name: &str, draw: &dyn Fn() -> Option<Result<(), String>>) -> Result<Snapshot, String> {
     use crate::vgrab_phone as ph;
     use std::sync::atomic::Ordering::Relaxed;
     if ph::patched() == 0 {
@@ -541,7 +551,7 @@ pub fn grab(find: Find, name: &str, which: &dyn Fn(&reims_vgpu_vulkan::offload::
     let dump = std::env::var_os("SMELT_GRAB_DUMP").filter(|d| !d.is_empty() && DUMPED.load(Relaxed) < DUMPS);
     let start = std::time::Instant::now();
     ph::arm(find, dump.is_some());
-    let r = reims_vgpu_vulkan::offload::scratch_draw(which);
+    let r = draw();
     let a = ph::disarm();
     let took = start.elapsed();
     let held = a.ours.as_ref().map_or(Default::default(), |g| g.took);
@@ -923,7 +933,7 @@ mod tests {
         let f = Arc::new(RecFn { library_hash: Some([0; 32]), name: "m2v_fixed".into(), constants: vec![] });
         let p = |blends: Vec<(u64, [u64; 7])>, vertex_layout| RecPipeline { vertex: f.clone(), fragment: Some(f.clone()), colors: vec![(0, 80)], blends,
             vertex_layout, raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0,
-            write_masks: vec![], steps: vec![], push: None };
+            write_masks: vec![], steps: vec![], push: None, ..Default::default() };
         let premul = |mask| vec![(0, [1, 5, 0, 1, 5, 0, mask])];
         let (layouts, attributes) = (vec![(1, 48)], vec![(0, 31, 0, 1)]);
         assert!(same_pipeline(&key(), &p(vec![], None)));
