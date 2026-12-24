@@ -9,7 +9,7 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
    which four in five are tiny.
 2. **The same pass, alone, at the same clock, costs him what it costs us** [M]: home's pass 542 against our 590, the display's pass 917 against our 854 (section 2). There is no gap of 1.9 in the drawing.
 3. **His 292 is mostly a fixed price for each pass, not drawing.** A pass of 1 tile and one of 130 tiles cost him the same 220 to 240, at 396 MHz nearly as at 1,094 [M]. The small passes have 5 % of the tiles and take 63 % of his time.
-4. **Our small pass is not dearer than his. That claim is withdrawn** [M, `plug`]. Behind a long job an 8x9 pass of ours costs **58** (43 to 68), his 81, both with three colours at 396 MHz. The 176 of `sizes` was the price of a row that begins on an idle GPU.
+4. **Our small pass is not dearer than his. That claim is withdrawn** [M, `plug`]. Behind a long job an 8x9 pass of ours costs **58** (43 to 68), his 81, both with three colours at 396 MHz; at the very worst reading of late stamps ours is 108, still short of "dearer" (section 6). The 176 of `sizes` was the price of a row that begins on an idle GPU.
 5. **What costs is the gap, not the pass** [M for 8x9]. The same job costs 58 in a busy queue, 200 to 250 in a row from an idle GPU, and 360 to 570 alone (three rows, one of them not counted), from its call's return to its end. **A row of passes has to be kicked together** (section 7).
 6. **A Settings frame of ours, in a queue that never runs dry: 2.2 to 5.5 ms against his 7.1** [I]. With every pass waited for: some 8 to 13 ms more.
 7. The change of address space and iOS's three colours cost nothing; iDroid's barrier costs him 52 a pass [M, vkrows, vkrows2].
@@ -107,7 +107,7 @@ His begins at the top of the pipe, ours at the kick's return, so they differ by 
 | full size | 5.4 | cheap ones 60, the others by kind: alone or the best tenth (low), beside iOS (high) | 1.0 to 2.7 |
 | **together** | **24.5** | | **2.2 to 5.5** (4.7 to 7.6 before) |
 
-*Measured:* 58 for 8x9 alone. *Supposed:* that every small pass has that floor; the price of its pixels (0.5 is his nine taps, 5.4 iOS's own program in `sizes`, from an idle GPU); that nothing waits. A pass that samples the one before it has to wait for it: 0 to 120 each (fence2), up to 2.3 ms a frame. The display's pass comes on top, some 0.45, for both.
+*Measured:* 58 for 8x9 alone. If that is 108 (section 6), a frame has 1.0 more: 3.2 to 6.5. *Supposed:* that every small pass has that floor; the price of its pixels (0.5 is his nine taps, 5.4 iOS's own program in `sizes`, from an idle GPU); that nothing waits. A pass that samples the one before it has to wait for it: 0 to 120 each (fence2), up to 2.3 ms a frame. The display's pass comes on top, some 0.45, for both.
 **Not claimed: that we are cheaper than he is.** His rows run from 68 to 137, went through Vulkan's submits, and were taken half an hour earlier; the bar had no line for it. Nor is 7.1 his price for an unhurried queue: it holds iDroid's barriers.
 
 ## 3. What our job does that his does not
@@ -189,7 +189,11 @@ its slope), E no less than D. *Says nothing:* waiting at every stage (the submit
    | from the long job's end, over 6 | **58** (43 to 68) | 81 | 122 | 101 |
    | last end less first, over 5 | **62** (3 to 74) | 96 | 144 | 120 |
 
-   **Both withdraw it.** All six TAs were over before the long job's 3D ended, by 349 at the least, in all nine rows. (So more than four can run ahead; what I took from vkw3 and fence2 is no limit.)
+   **Both withdraw it, by the bar as it was frozen. One reservation, found afterwards** (`gputime/pluglate.py`): the start is the long job's own end, and that stamp may be late. Its 3D took 1,640 behind its TA here (1,386 to 2,243) against 1,310 alone in hostbuf: because six TAs run beside it, or because the stamp came late. Charged wholly to the
+   six small jobs, they cost **108** each at the median (77 to 200) and not 58. That is under the 122 of "dearer" and over the 101 of "withdrawn". So: nothing here says that we are dearer; the exact price lies between 58 and 108. His figure may have the same fault, which his log does not show. For all nine rows no small job is stamped before the
+   long one, which speaks for the 58.
+
+   All six TAs were over before the long job's 3D ended, by 349 at the least, in all nine rows. (So more than four can run ahead; what I took from vkw3 and fence2 is no limit.)
 
 **What the 176 was made of,** from the rows without the long job (two counted, one not: 198, 249, 326):
 - *Not our calls:* in both counted rows all six had returned 100 to 200 before the first 3D ended. A call takes 40 (20 to 943) behind another, the first of a row 1,028 (91 to 3,643).
@@ -227,7 +231,7 @@ A frame has 8.3. **Passes in turns of their own cannot make 120 in Settings, wha
 
 **Times cannot say whether the 3D's fence holds.** In vkrows' arm H, which used it alone between two devices, a pass is stamped as over before the one it waits for in 18 of 18 rows, by up to 358; one row of Z has it on one device with both fences. So stamps of different address spaces come late, or the fence does not hold. By the kernel's source it holds
 (GFX-NOTES). The pair is therefore set in a trap: its source is itself held back behind a long job, so that without a fence the reader must show the old picture.
-**That lateness is in every figure here that takes the end of a row from one stamp** (`plug`, `sizes`, vkrows): up to some 60 a job for a row of six. It can only make a row look longer, so it does not touch what `plug` withdrew.
+**That lateness is in every figure here that rests on two stamps** (`plug`, `sizes`, vkrows), up to some 60 a job for a row of six, **in either direction:** a late last stamp makes a row look longer, a late first one shorter (section 6, `plug`).
 
 ## 8. The blur chain as one compute kick, on paper
 
