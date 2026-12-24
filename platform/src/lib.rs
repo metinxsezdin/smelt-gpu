@@ -45,6 +45,10 @@ pub mod uilive;
 #[cfg(feature = "ui")]
 pub mod uiqueue;
 #[cfg(feature = "ui")]
+pub mod uichain;
+#[cfg(feature = "ui")]
+pub mod uiclock;
+#[cfg(feature = "ui")]
 pub mod uilike;
 #[cfg(feature = "ui")]
 pub mod uireplay;

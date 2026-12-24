@@ -228,7 +228,7 @@ Today iDroid's submit thread waits on the CPU for Smelt's word, and Smelt for it
 2. **No way back.** After Vulkan's next work is submitted, neither the last look at the turn nor the limit of 300 ms can take the image back. If our job hangs, Vulkan's queue stands with it until the kernel ends the job (one hang measured: 59 ms). Whether the fence then signals and with what status is not known.
 3. **The kick can fail.** The pass may be left out only after the kick returned with a fence. Any failure before it: no semaphore, Vulkan draws.
 4. **Lifetime.** iOS's image and the copies stay mapped and referenced until the fence, though the turn is over on the CPU. Today the end of the turn and the end of the job are one moment; the record must then be held by the job.
-5. **Not known on this phone:** that our kick waits for a fence of *Vulkan's* (only for our own: fence2). That an imported file makes the vendor's queue wait (memq1 only asked whether it can be given and taken). Each needs a first run of its own without an iOS image.
+5. **Not known on this phone:** that our kick waits for a fence of *Vulkan's* (only for our own: fence2). That an imported file makes the vendor's queue wait is shown by now (vkw3, below).
 
 **Step A: Vulkan's queue waits for our fence** (saves the wait for the GPU and the look, 1.6 ms of the fastest turn, more where the thread wakes late).
 | Where | What |
@@ -239,12 +239,63 @@ Today iDroid's submit thread waits on the CPU for Smelt's word, and Smelt for it
 | reims `SharedTurn` | a new end, `Drawn` with a file: stores the file, sets the word that leaves the pass out, then lets go; an import that fails before the submit puts the pass back |
 | Smelt | `uishared::into` ends the turn right after the kick with a dup of the 3D fence, and waits for the fence afterwards, for the session and for the log |
 
+#### Step A, before the code (2026-12-24)
+**What it rests on. vkw3 [phone, iOS off], by a rule fixed before the run:** six jobs of ours on their way, a Vulkan submit behind the last one's kick that copies its picture out of a dma-buf. Without our fence: both copies the old picture in every pixel, done 1.8 ms before our 3D. With it (SYNC_FD into a temporary binary
+semaphore): both copies our finished picture in every pixel, the file done 755 us after our 3D (the copies take 904 alone), and right in 512 of 512 places the moment the file was done. So Vulkan's queue waits on the GPU, and its exported file is the end of its own work. One driver, one process, one submit.
+
+**1. Our job fails after Vulkan's submit is on its way with our fence.**
+| What happens | The fence | Vulkan's queue | Who draws the pass |
+|---|---|---|---|
+| The kick is refused, or anything before it fails | there is none | nothing was given to it: the turn ends as today | Vulkan |
+| The GPU drops the job (all3) | signals in time, status 1 | goes on, right away | **nobody.** The image is as before the pass until iOS draws there again |
+| The GPU hangs in it and the firmware resets it | signalled after 57.7, 59.0 and 59.6 ms in the three cases there are (u14, bisect_2, h2; that they were hangs is [inf]), with status 1 in h2, not noted for the others | stands for that long, then goes on [inf: Vulkan was not waiting in any of them] | **nobody**, or a part |
+| The kernel never ends it | never | never goes on | nobody: the device is lost, as when a job of Vulkan's own does that. The 300 ms limit helps no more |
+
+So iOS's queue cannot hang by our waiting as long as the kernel ends every job it took, and it did each time. Three rules keep it so:
+- **A job whose fence Vulkan gets waits for nothing itself.** Everything before it is over: our CPU sees to that today for every job into another driver's image (`foreign`), and it stays. So nothing can wait in a circle. Step B breaks this rule and needs its own answer.
+- **Only the fence of a job the kernel has already taken is given away,** never one of a job that is only laid out.
+- **The first fence that is late (over 5 ms after its turn came on the GPU) or ends with an error is the end of turns in this process.** That limits the damage to one pass; it does not repair it.
+
+*Is the context healthy at the kick?* The kernel has no answer to that which we could trust: after the hang of h2 the fence said status 1 and the device status stayed ok. So it is told by what the slot did: its last job ended in time with status 1 and was looked at and found drawn; nothing was placed, moved or mapped anew in it since
+but this job's own words; no job of the session is late. A slot's first job therefore never gives its fence away, nor the first after a new program or a new picture was brought in. This keeps a *known* trouble away from Vulkan. That this very job may end with an error can never be excluded, and what Vulkan does then is unknown.
+
+*A small run for this, iOS off, no hang made on purpose:* a fence of ours that stays open for about 60 ms while a submit of Vulkan's waits for it, to see that its queue bears that, does not call the device lost, and that later submits on this queue and another end normally. A real hang can end in a reboot (`--kick`: page fault); I would not make one.
+Our own jobs do not reach that: the longest recorded ones take 3 to 5 ms, and only as many can wait at once as there are slots. A kick of ours that waits for long work of Vulkan's on another queue does, and it shows on the way whether our kick waits for a fence of Vulkan's (step B's question).
+An error status cannot be made without one, so what Vulkan does with it stays unknown.
+
+**2. Nobody can look before Vulkan goes on.** What stands in for the look:
+- *Before the pass:* today's three proofs of the very pipelines (by copies, in a turn, dry), and in front of step A a fourth: at least 20 passes of the set drawn in Vulkan's stead with the look, every one changed, none dropped. The set loses it with whatever makes it lose the others.
+- *After the pass, late:* Vulkan copies the image for us, once before our job and once behind our fence, in the segments that hand it over and take it back. The runtime already copies the target before a turn. We compare the two when the command buffer is over: nobody waits. Changed nothing at all: dropped. It costs two copies of the image on
+  the GPU, some 0.45 ms each for a whole screen (vkw3: 904 us for two), so not for every pass: for each of a set's first 20 under step A, then one in 16, and all again after anything unusual.
+- **It notices a drop, and does not mend it.** By then the picture was shown. One noticed drop ends step A in this process: turns go on as today, with the look; the pass is named, and its whole job with both copies is written down.
+- *In the first runs every pass is looked at so, none is left out.* The two copies come on top of Vulkan's queue: some 0.9 ms of GPU time for a whole screen, against 0.55 of the pass itself. With two such passes in a frame that is 1.8 ms of its 16.7. So it is a price for the test runs, and one more reason for a sample later.
+- *Only passes that load, at first the shapes drawn in step4d and 4e.* A dropped pass that clears would leave the old picture where a new one belongs, and the marks that show it today are written and read by the CPU, before and after: neither is possible here.
+- **How much is allowed** (the coordinator, 2026-12-24): in test runs behind the switch, one missing pass in a process. The default is the user's word, asked for with numbers of several long runs, and not before none was missing in 10,000 passes.
+- What it cannot see is what today's look cannot either: a pass of which only a part was drawn, and a wrong colour. That is what the comparisons before are for.
+
+**3. Which submits must carry the semaphore.** A binary semaphore is waited for once, by one submit.
+- *The same queue:* the segment that takes the image back waits for it, at all stages, and begins with the barrier that acquires the image from the other driver. Everything recorded or submitted later on this queue comes behind that barrier. So this one segment is enough, and it must be there even if nothing follows in the command buffer:
+  its end is what the buffer's completion, a CPU read or a present waits for.
+- *Other queues:* today nothing of any queue goes to the driver while a turn is on, because the guest orders what its queues share by the order it commits in and knows of no wait of ours. With step A the turn is over sooner than our job. So until our fence is done, the first submit of every other queue waits for a dup of the same file, too
+  (one sync file may be imported many times, each dup is its own). Not only those that name the image: rt does not know at that place what a buffer reads.
+- *The other direction:* our next job into or out of the same image comes after Vulkan's work on it by the next turn's own hand-over, as today.
+- *What we hold:* the image, the copies the job samples and the record live until our fence is done, not until the turn ends.
+
+**4. The switch.** `SMELT_SHARED_AHEAD=1`, off by default; without `SMELT_SHARED_TURN=instead` it is refused by name, and so is a device without the extension.
+1. *Dry first.* Our job into iOS's image, the fence to Vulkan, and Vulkan's own pass behind it, which draws over it. For a dry job the late look compares whole pictures: the copy behind our fence against what the same job drew into memory of ours. So a dry run proves the order and the picture without anybody waiting.
+2. *Then real ones,* first 100, with the late look on every one.
+3. The log says for each: how long Vulkan's thread was held, when our fence was done, what the late look saw; and for the run how many were looked at and how many changed nothing.
+
+**What it saves** (step4d's shape, 8.1 ms): the GPU 0.55, its read-back 0.1, the look after 1.0, the waking and the end 0.3; and the look before, 1.1, as Vulkan's copy takes its place. About 3 ms of 8. The rest is our CPU before the kick: building ahead or keeping the last job.
+
+**Size:** the runtime's and the hook's half was written as "stepA" on 2026-12-23 against an older tree (144 new lines in the runtime, 64 in the hook; compiled, its tests passed, never run on a GPU) [src]; the other queues' waits and the late look are new.
+
 **Step B: our kick waits for Vulkan** (saves waking us as Vulkan arrives, `comes`): the hand-over segment signals an exportable binary semaphore, its file goes to our kick as the check fence. rt can signal a binary semaphore already (`Segment::binary`, for presents). Needs the coordinator's yes and a run of its own.
 
 **Before both: build ahead.** What does not need the commit (pictures, layout, programs, checks) while Vulkan still works; only the pass's buffers are read after it. No new risk: `ask` stays the last thing before the kick.
 
 **A loading pass of which only a part was drawn.** Not one was seen: every dropped job left every pixel alone. An exact check from the geometry is not possible: an opaque draw may write the colour that is there. What can be had cheaply:
-- *Was it dropped whole?* The kernel's times of the two fences: a dropped job's 3D fence came 42 us after its TA fence (all3), a drawn one's takes hundreds. No memory is read. To be counted over many jobs before it decides anything.
+- *Was it dropped whole?* **The kernel's times do not tell.** A dropped job's 3D fence came 42 us after its TA fence (all3), but of 6,941 drawn passes of 780x1740 one in a hundred has less than 18 us, the least 2 (all logs to step4e, 2026-12-24) [phone].
 - *Is a part missing?* A few places inside each draw's rectangle instead of a fixed grid, and a note in the log when a large draw changed none of them. It can only be a hint. How often it is wrong can be counted offline on the equal dumps that have the earlier picture.
 
 **step4c [phone], the widgets page, `SMELT_UI_INTO=500`:** 500 of 500 drawn by us, none unchanged; Vulkan waited 5.3 ms at the median, 10.1 at 95 %, 16.3 at most.
@@ -414,3 +465,55 @@ Half of it has been seen: in vkw3 our GPU drew into a buffer Vulkan had exported
 9. **In Vulkan's stead:** as 8 with `SMELT_UI_TURN=into`, with **a yes of its own**. Each shape goes dry first in this process, too. At most `SMELT_UI_INTO` (5) passes are really left out; after them they go dry again. Then `DRAWN into iOS's image, Instead`, for each `pass P over: Smelt(Drawn)`, and as many `passes left out of Vulkan's work`.
 
 Over Vulkan's picture (`SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`) needs no run of its own: it proves less than 8, and a job that breaks off leaves a mixture there that nothing repairs.
+
+## The blur chain by copies (`SMELT_UI_CHAIN=1`), written before the code ran (2026-12-24)
+
+- **What:** a pass into level n of a texture that reads level n - 1 of the same one gets that level as a plain picture without levels, cut out of the runtime's copy. No turn, nothing written into iOS's image, off by default. `platform/src/uichain.rs`.
+- **Whom:** only draws by `variable_blur_downsample_frag_lph`. It reads its texture (slot 3) at one level, the first float of buffer 1, and asks for no size and no number of levels; in all 5,708 recorded draws that level is the target's less one, and 5,366 of them read the texture they draw into. The word is checked for every draw, in the data as it is after the commit (before it, 2,596 of the 5,708 were still wrong).
+- **Refused by name:** `ui-chain-function:NAME` (any other function reading the pass's own texture: `variable_blur_frag_lph` blends levels and asks for their number, `filter_blur_fragment` nobody read), `ui-chain-slot`, `ui-chain-level`, `ui-chain-turn`.
+- **Zero outside the picture** is in the function's own sampler (clamp to zero, nearest level), which stays as it is.
+- **The bar: EQUAL in shadow, bit for bit against Vulkan's level.** It counts only for n of 2 or more, and only if the pass changed the level: at n = 1 the function asks for level 0 of a picture that has only that, which shows nothing new. At n = 2 it asks for level 1 of a picture with one level and has to get the last there is; the API says so, nobody measured it here. One DIFFERENT at n of 2 or more ends the way by plain pictures until it is explained.
+- **How many:** at least one EQUAL at every n the run shows, 20 in all, no DIFFERENT. Then the next step may be planned: the level before as a picture of our own.
+- **What it does not show:** that several levels in a row are right when each is ours (here every level read is Vulkan's), and nothing of time.
+- **Run with** `SMELT_UI_MIPS=1`, so that only such passes are drawn once a clearing pass came out equal, and with iDroid's hook that copies every level. All of them use one pipeline: if its grab is lost, the run shows none.
+
+## Where a turn's 8 ms go (2026-12-24, from the logs that are there)
+
+Read off step4d (100 real turns) and step4e (39), `hybrid/sources/cpusplit.py`. All are 780x1740 into slots used before; no real turn was the first job of its slot. Microseconds, median / 90th percentile. Vulkan is held from the end of `comes` to that of `ends`.
+
+| part | step4d, 16 draws, n = 100 | step4e, 3 draws, n = 39 | what it is |
+|---|---|---|---|
+| copies | 687 / 1,325 | 288 / 2,859 | the pass's buffers read out of iOS's pages |
+| prepare | 35 / 68 | 16 / 35 | |
+| build + finish | 962 / 1,848 | 198 / 864 | the job made |
+| check | 844 / 1,572 | 115 / 1,186 | every address and word of it looked at once more |
+| slot | 880 / 1,807 | 295 / 1,158 | **not explained**, see below |
+| write | 275 / 480 | 136 / 330 | the words that differ into the slot's memory |
+| bring + after | 177 / 283 | 89 / 183 | |
+| ask | 1,097 / 1,663 | 459 / 1,938 | iOS's image mapped, 21,681 words of it read, unmapped |
+| kick | 781 / 1,103 | 844 / 3,669 | of it 680 / 946 the kernel's call |
+| GPU | 554 / 829 | 1,960 / 3,974 | from the kick's return to our waking |
+| invalidate | 107 / 152 | 62 / 169 | |
+| look | 965 / 1,553 | 529 / 3,203 | the same words again |
+| ends | 351 / 776 | 333 / 6,027 | |
+| **held** | **8,693 / 14,421** | **8,868 / 19,354** | |
+
+- Medians of parts do not add up to the median of the whole. The sums of single rows do.
+- **The largest cause is not in the table: the thread is cold.** The same pass (same functions, 16 draws, 780x1740) ran 97 times dry in step3j, one turn every 11 ms, and 95 times for real in step4d, one every 99 ms. Same steps of the same code: build 569 against 953, check 279 against 858, ask 338 against 1,112, bring 80 against 172, copies 488 against 697 (medians; first warm, then cold). Within step4d one step of the same work differs 7 times from pass to pass (build 247 to 1,801 us).
+  Whether that is a slow core, a low clock or cold caches **the logs do not say**: a turn's line has neither the thread's own time nor its faults nor its core. Jobs by copies have them: there the thread was on all eight cores, 24 % (median, step3j) and 0 to 9 % (step4d, step4e) of the wall time off the CPU, 20 to 4,000 faults, but those are 9 to 16 jobs of a run, and more than half of them first jobs of a slot.
+- **First job of a slot:** not measured for a real turn (none was one). By copies: 11 to 14 ms more for the new slot, and 4 to 9 ms for writing it. Slots stay, so it is paid once for each.
+- **slot, 880 us:** by the times at which the turn was asked for, 804 of them lie between the first asking and the slot found. In jobs by copies the same lap is 2 to 22 us. In between are the counting, a line for the log, and the search for a slot that takes the job. Which one, the logs do not say.
+- **The lines that would say it:** `faults`, `cpu-us` and `core` in a turn's line, from the end of `comes` to that of `ends`; and a lap `counted` after the counting. Both are in now.
+
+**The three largest parts, what would remove them, and how much at most** (they overlap: warm, the second and third are smaller)
+
+1. **The cold thread: at most 2.8 ms.** The sum of what the warm run saves in the steps both have (2.1), and the same share of the look after (0.7; the dry runs' look does more, so it is not measured). Without `slot`, which cannot be compared. Remedy: the thread kept off the small cores and at a higher priority (`SMELT_UI_CPU=1` exists, but the turns' way never came to it: corrected now), or turns so frequent that it stays warm. When every pass is a turn it is warm by itself, so part of this is the test's, not the way's. Only the phone can show it.
+2. **The two looks at iOS's image: at most 2.1 ms** (both together 2,069 / 3,070 in step4d), some 0.7 warm (the first one measured, the second taken as equal). Each maps 5.4 MB, touches every page of it, and unmaps. Remedy: the map kept for as long as the image lives; what of it is mapping and what is reading the logs do not say. The look itself stays: it is what notices a dropped job.
+3. **Making and checking the job: at most 1.8 ms** (together 1,769 / 3,387), 0.9 warm. Remedy without building ahead: fewer copies on the way. This is what the Mac can prove, so it comes first.
+
+**`SMELT_UI_FAST=1`, off by default; expected before it was measured:** what is compared is compared where it lies instead of read into a vector first; what is written is not gathered first; the buffer for a word is found by its address instead of one after the other; two draws of the same two pipelines are compared once. Same job, same checks. **Expected on the Mac** (release, recorded passes of 8 draws and more, pictures outside the job): check 50 % shorter, build 30 %. **On the phone, if the same shares hold:** 0.7 ms of the 8.7 cold, 0.35 warm. That alone is not the way to 8.3 ms a frame.
+
+**Measured on the Mac** (release, 29 recorded passes of 12 to 43 draws, the two ways in turns of 4 s, last three of four rounds; medians): build 507 to 302 us, 40 % shorter; check 239 to 148, 38 %; both together 747 to 452, 40 %. So the build saved more than expected and the check less. 298 jobs as a session makes them and 298 whole ones are the same in every word, command and count, and in the list of what was written, by which a slot knows what to compare (`fewer_copies_make_the_same_jobs`).
+**For the phone, not measured there:** 40 % of making and checking would be 0.7 ms of a cold turn (1,769 us) and 0.35 of a warm one. The Mac's memory and caches are another's, so the share may be another too.
+
+**Seen on the way, not begun:** iOS binds rings of 128 and 256 KB, and a job brings them whole, 260 to 650 KB in the recorded jobs of these runs, of which some 65 KB are new to the slot. They are gone through three times: out of iOS's pages (`copies`, 687 us cold), into the job (part of `build`), against the slot's copy (`write`, 275). Going through them once would touch all three laps, some 1 ms cold at most. It changes what the check looks at, so it needs a design of its own first.

@@ -98,6 +98,10 @@ pub enum Use {
 /// `copies` says that the turn brings one (`SMELT_SHARED_SOURCES=1`), a source we can take a copy of; and the target is one we have words
 /// for. A turn in Vulkan's stead brings only copies that were kept: iDroid gives it if it has every one.
 pub fn wanted(rec: &PassRecord, plan: &Plan, what: Use, copies: bool) -> Result<(), No> {
+    // Nobody has shown yet that what we store again outside its part cannot meet another writer; and our clear would reach there.
+    if let Some((w, h)) = plan.part {
+        return no("turn-part", format!("renders {w}x{h} of its target"));
+    }
     // [`into`] asks this too, right before it draws.
     if what != Use::Compare {
         static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -256,7 +260,7 @@ pub fn into(m: &Maker, rec: &Arc<PassRecord>, plan: &Plan, make: &mut Make<'_>, 
     begin();
     let mut ends = Ends(Some(side));
     let what = if side.vulkan_drew() { Use::Over } else { Use::Instead };
-    let made = wanted(rec, plan, what, false).and_then(|()| side.take(COMES).map_err(|e| No("shared-fence".into(), e))).and_then(|()| { lap("comes"); make() });
+    let made = wanted(rec, plan, what, false).and_then(|()| side.take(COMES).map_err(|e| No("shared-fence".into(), e))).and_then(|()| { lap("comes"); crate::uisession::mark(); make() });
     lap("copies");
     let ui = match made {
         Ok(ui) => ui,

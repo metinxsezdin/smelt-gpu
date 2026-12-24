@@ -1777,7 +1777,7 @@ pub(crate) mod tests {
                 if (call.group, call.func) == (130, 10) {
                     let t = Instant::now();
                     let maps = self.maps.borrow();
-                    let mem = maps.iter().map(|(va, &(p, n))| (*va, std::slice::from_raw_parts(p as *const u8, n).to_vec())).collect();
+                    let mem = maps.iter().map(|(va, &(p, n))| (*va, crate::pushbind::grabs::thin(std::slice::from_raw_parts(p as *const u8, n)))).collect();
                     let cmd = |p, n| std::slice::from_raw_parts(u64_at(p) as *const u8, u32_at(n) as usize).to_vec();
                     self.kicks.lock().unwrap().push((mem, cmd(offset_of!(InRender, cmd_ta), offset_of!(InRender, size_ta)),
                         cmd(offset_of!(InRender, cmd_3d), offset_of!(InRender, size_3d))));

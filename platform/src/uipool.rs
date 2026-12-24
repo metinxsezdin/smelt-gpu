@@ -29,6 +29,20 @@ struct Pool {
 
 thread_local!(static POOL: RefCell<Pool> = RefCell::default());
 
+/// `SMELT_UI_FAST=1`: the same jobs and the same checks, with fewer copies on the way (`uipass`): what is compared is compared where it lies, and what is written is not gathered first.
+#[cfg(not(test))]
+pub fn fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SMELT_UI_FAST").is_ok_and(|v| v == "1"))
+}
+#[cfg(test)]
+thread_local!(pub(crate) static FAST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+/// In tests also by thread, over what the environment says.
+#[cfg(test)]
+pub fn fast() -> bool {
+    FAST.get().unwrap_or_else(|| std::env::var("SMELT_UI_FAST").is_ok_and(|v| v == "1"))
+}
+
 /// An empty vector with room for `n` words: the smallest kept one that has it, but none that wastes more than it holds.
 pub fn room(n: usize) -> Vec<u32> {
     let kept = POOL.with_borrow_mut(|p| {
@@ -157,6 +171,24 @@ pub fn placing<T>(f: impl FnOnce() -> T) -> T {
     let r = f();
     WORK.with_borrow_mut(|w| w.log.truncate(n));
     r
+}
+
+/// The words of `blocks` (each: its address, and each word or none), written into `there`, a piece of the job at `at`, and told as [`wrote`] would be told of each run of them. False, and nothing
+/// was written, if the block does not lie in it whole.
+pub fn write_block<X>(at: u64, there: &mut [u32], va: u64, words: &[Option<(u32, X)>]) -> bool {
+    let Some(from) = va.checked_sub(at).filter(|x| x % 4 == 0).map(|x| (x / 4) as usize) else { return false };
+    let Some(there) = there.get_mut(from..).and_then(|t| t.get_mut(..words.len())) else { return false };
+    WORK.with_borrow_mut(|w| {
+        let (tell, mut run) = (w.job != 0 && !w.aside, 0);
+        for (i, (to, x)) in there.iter_mut().zip(words).enumerate() {
+            match x {
+                Some((x, _)) => { *to = *x; run += 1 }
+                None => { if run > 0 && tell { w.log.push((va + 4 * (i - run) as u64, run as u32)) } run = 0 }
+            }
+        }
+        if run > 0 && tell { w.log.push((va + 4 * (words.len() - run) as u64, run as u32)) }
+    });
+    true
 }
 
 /// `n` words at `va` were written into the job being made.

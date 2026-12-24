@@ -81,6 +81,14 @@ required-features = ["ui"]
 name = "vk_land"
 required-features = ["ui"]
 
+[[example]]
+name = "one_level"
+required-features = ["ui"]
+
+[[example]]
+name = "vk_long"
+required-features = ["ui"]
+
 # The same working copy of metal2vulkan reims-vgpu itself patches in (its Cargo.toml).
 [patch."https://github.com/steelbrain/metal2vulkan"]
 metal2vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan" }

@@ -174,6 +174,8 @@ pub fn texture_from_metal(pixel_format: u32, swizzle: &str) -> Result<(crate::te
     if swizzle.len() != 4 || !swizzle.chars().all(|c| "rgba01".contains(c)) { return Err(format!("swizzle {swizzle}")); }
     let f = match pixel_format {
         1 => return Ok((Format::R8, swizzle.chars().map(|c| match c { 'a' => 'r', 'r' | 'g' | 'b' => '0', x => x }).collect())),
+        // BGR10_XR: metal2vulkan holds it as the UNORM codes of its bits, with an alpha of one; the shader makes Metal's values of them.
+        554 => return Ok((Format::Bgr10a2, swizzle.replace('a', "1"))),
         10 => Format::R8, 30 => Format::Rg8, 55 => Format::R32f, 70 => Format::Rgba8, 80 => Format::Bgra8,
         81 => Format::Bgra8Srgb, 115 => Format::Rgba16f,
         p => return Err(format!("Metal pixel format {p} not captured")),

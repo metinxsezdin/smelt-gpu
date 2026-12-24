@@ -1,6 +1,6 @@
 //! Behaviour on the recording transport (no driver, no vendor data).
 
-use smelt_kmd::{Device, Error, MemContext, Place, Recorder, SpillBuffer, Timeline, TransferContext};
+use smelt_kmd::{After, Device, Error, MemContext, Place, Recorder, SpillBuffer, Timeline, TransferContext};
 
 fn ids(r: &std::rc::Rc<std::cell::RefCell<Vec<smelt_kmd::Packet>>>) -> Vec<(u32, u32)> {
     r.borrow().iter().map(|p| (p.group, p.func)).collect()
@@ -46,6 +46,18 @@ fn a_fence_that_ended_with_an_error_is_no_signal() {
         assert_eq!(f.wait(10), if good { Ok(()) } else { Err(Error::Fence { what: "TDM", errno: status }) });
         assert_eq!((dev.is_poisoned(), f.status()), (!good, Some(status)));
     }
+}
+
+/// A file of another driver's is waited for by its number, and only while it is open: one that is done is none, one that ended with an error or is no fence an error.
+#[test]
+fn another_drivers_file_is_waited_for_while_it_is_open() {
+    use std::os::fd::{AsFd, AsRawFd};
+    let file = std::fs::File::open("/dev/null").unwrap();
+    let of = |r: Recorder| { let dev = Device::connect(Box::new(r)).unwrap(); After::another_drivers_file(&dev, file.as_fd()).map(|a| a.map(|a| a.count)) };
+    assert_eq!(of(Recorder::new(false).ended_with(0)), Ok(Some(1)));
+    assert_eq!(of(Recorder::new(false).ended_with(1)), Ok(None));
+    assert_eq!(of(Recorder::new(false).ended_with(-5)), Err(Error::Fence { what: "another driver's", errno: -5 }));
+    assert!(matches!(of(Recorder::new(false)), Err(Error::Input(e)) if e.contains(&file.as_raw_fd().to_string())));
 }
 
 #[test]
