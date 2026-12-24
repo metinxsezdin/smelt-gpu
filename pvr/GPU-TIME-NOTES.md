@@ -9,7 +9,7 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
    which four in five are tiny.
 2. **The same pass, alone, at the same clock, costs him what it costs us** [M]: home's pass 542 against our 590, the display's pass 917 against our 854 (section 2). There is no gap of 1.9 in the drawing.
 3. **His 292 is mostly a fixed price for each pass, not drawing.** A pass of 1 tile and one of 130 tiles cost him the same 220 to 240, at 396 MHz nearly as at 1,094 [M]. The small passes have 5 % of the tiles and take 63 % of his time.
-4. **In a row our small pass costs 176 [M, `sizes`], his 62 to 78 [M, vkrows], both at 396 MHz.** But the two rows were not measured alike: his waited behind a long pass, ours began on an idle GPU. Neither the kick nor the job's words explain 100 us (section 5). A run without a submit of ours tells which it is (section 6).
+4. **In a row our small pass costs 176 [M, `sizes`], his 62 to 78 [M, vkrows], both at 396 MHz.** But the two rows were not measured alike: his waited behind a long pass, ours began on an idle GPU. Neither the kick nor the job's words explain 100 us (section 5), and iOS's three colours are not it. **So "we are dearer for each small pass" is not shown;** one run of ours behind a long job decides it (section 6).
 5. **The change of address space is not it, and iDroid's barrier costs him 52 a pass** [M, vkrows].
 6. **The reckoning of 11.6 ms is too high,** for it charges the front to each pass. In a row, with small targets, a Settings frame should cost us **4.7 to 7.6 ms against his 7.1** [I] at 176 a small pass. At his 62 to 78 it would be some 2 ms less.
 7. **The small levels of the blur chains as compute** would save 0.4 to 0.5 ms a frame at his price, 1.5 at ours (section 7) [I].
@@ -125,7 +125,7 @@ Gains overlap; they are not to be added up.
 |---|---|---|---|---|---|
 | 1 | **Do not wait for each job:** kick in a row | some 370 for a cheap pass (545 to 176) | some 9 against waiting for each | M (vkw3, `sizes`), iOS off; S for a mixed row | a mixed row, when the landings have one |
 | 2 | **Target cut to the pass** | 216 | 3.2, for 14.9 clearing small passes | **M** for 8x9 (`sizes`); I for the others | done |
-| 3 | **The fixed price of a small pass,** ours 176 against his 62 to 78 | some 100, if it is our job and not the way it was measured | some 2 | M both; S why | **`$PVRSP/vkrows2`, Vulkan alone** (section 6), then our own series |
+| 3 | **The fixed price of a small pass,** ours 176 against his 62 to 78 | some 100, if it is our job and not the way it was measured | some 2 | M both; S why | **`$PVRSP/plug`** (section 6), then our own series |
 | 4 | **Fewer kicks:** the small levels of a blur chain as one compute kick | the price of each level but one | 0.4 to 0.5 at his price, 1.5 at ours | M that dispatches are nearly free (10 a pass in a row of six, slope 0); S that a level comes out bit for bit | section 7 |
 | 5 | Less written for a full-size pass (compression) | part of the 480 of a full store | under 1 ms | S; it is off for him too | one full-size store with and without FBC through `ui_replay`; iOS's shared images could not use it |
 | 6 | Rows against twiddled | about 0 | under 0.3 ms | M, coarsely | none |
@@ -146,7 +146,7 @@ its slope), E no less than D. *Says nothing:* waiting at every stage (the submit
 | TA timeline and TA fence | none inside one submit, both on six submits | both, always | nothing: his six submits have them too (62 against 69) |
 | check fences | none, or the 3D's alone | none in `sizes` | nothing there; 40 a pass for him where he has them |
 | TA command | +0xa4 counts up by two for each use of a data set; +0xa0 is that set's word | +0xa4 is 0, our word set back before each kick | nothing: the same wait, already over |
-| 3D command | +0x10 is 0, +0x1f0 08000001; twiddled | +0x10 is 1, +0x1f0 10000001: **three colours in the tile**; rows | three colours: unknown, arm T |
+| 3D command | +0x10 is 0, +0x1f0 08000001; twiddled | +0x10 is 1, +0x1f0 10000001: **three colours in the tile**; rows | three colours: nothing (vkrows2) |
 | target's memory | GPU cache mode 3 (0x303) | our process's memory, mode 0 (0x1833), **not cached** | unknown for one tile; more for a full target |
 | all other memory | 0x333, 0x303, 0x103 | the same, from the captures | nothing |
 | the program | nine taps | iOS's, thirteen; larger | little for 72 pixels |
@@ -156,17 +156,29 @@ By this the likeliest cause is the last line [S]. Against it: `sizes`' distances
 
 ## 6. Taking them off one by one
 
-1. **`$PVRSP/vkrows2`, built, not run; no submit of ours.** His passes from an idle GPU as `sizes` measured ours, and behind a long pass; each with one colour and with iOS's three; and into a target of 780x1740. "We are dearer" is said only of the same start and the same three colours: from an idle GPU ours is 176, so his at up to 117
-   confirms it and at 141 or more withdraws it. His submits cost the CPU some 300 each (vkrows' times of sending), so from an idle GPU the row is the first pass alone and then five in one submit.
-2. **`$PVRSP/plug`** (a7648c1598bf253e4's, written): OUR six 8x9 jobs with and without a long job of ours before them, and the times of every kick, TA and 3D. **65 submits of ours:** 5 rounds of 6 plain, 1 long (hostbuf's job, 139 draws, 1.3 ms) and 6 behind it. Limits 5 and 20 ms. Not before 1 is read.
-3. **Only if ours stay over 110 behind the plug:** each arm the row of 2 with one thing changed, no new encoding. 5 rounds of 7 submits an arm: **35 each, 140 for the four,** and 35 for the row of 2 again beside them. The limits are the same, and the first picture that is not Vulkan's ends it.
+1. **`$PVRSP/vkrows2`, ran 2026-12-24 15:38** (Vulkan alone, 396 MHz, 8 rounds). 8x9, us a pass:
+
+   | | behind a long pass: from its end, over 6 | last end less first, over 5 | from an idle GPU, last less first |
+   |---|---|---|---|
+   | D, six submits | 73 (62 in vkrows) | 83 (73) | |
+   | S, two submits | 84 | 99 | **says nothing:** 4 of 8 rounds |
+   | T, with iOS's three colours | **81** | 96 | **says nothing:** 3 of 8 |
+   | L, into 780x1740 cleared whole | 500 | 498 | 533 (7 of 8) |
+
+   - **The three colours are not it:** 1 us (-11 to 25). Expected 0 to 20.
+   - **The idle start is not decided.** His second submit often returned after the first pass had ended.
+   - **Ends come in bunches:** in all 8 rows of T the first small pass is stamped 3 to 9 after the long one. So "last less first" holds six passes and divides by five. The figure from the long pass's end is the one to compare.
+   - **Into a full-size target ours is the cheaper one: 392 (`sizes`) against 533,** both from an idle GPU, both last less first. *It may carry:* our job has no overhead of 100 us that every job pays, unless our clear is cheaper by that much more. *It may not carry:* that rows beat his twiddled layout, or that our small passes are as cheap. The two differ in
+     layout, in the target's caching, in the number of colours (ours three, his one), in the program, and in the hour. I had expected L - S to be 150 to 250; it is 419, so I do not understand his price of a tile (0.3, ours 0.16).
+2. **`$PVRSP/plug`** (a7648c1598bf253e4's, not built yet): OUR six 8x9 jobs behind a long job of ours. **The bar:** from the long job's end, over six, 122 and more confirms that we are dearer (1.5 times his 81), 101 and less withdraws it (1.25 times); last less first over five, 144 and 120 against his 96. Both must agree. Eight counted rows, for his own
+   rows run from 81 to 163 and four of them would give any median between.
+3. **Only if that confirms it:** each arm the row of 2 with one thing changed, no new encoding. 9 rounds of 7 submits an arm: **63 each, 189 for the three,** and 63 for the row of 2 again beside them. The limits are the same, and the first picture that is not Vulkan's ends it.
 
 | arm | changed | field |
 |---|---|---|
 | W | the target mapped with GPU cache mode 3, as his | mapping flags 0x1833 to 0x1b33 |
 | N | no TA fence, no TA timeline | `tl_ta` -1, as his kicks inside one submit |
 | K | the timelines kept from job to job | `SMELT_UI_TIMELINES=1`, there already |
-| O | one colour in the tile | a recorded pass of one colour, cut; only if vkrows2's T says the colours cost |
 
 With W the CPU has to see what the GPU's cache holds: the picture is compared only after an invalidate, and a difference there is W's own finding, not a dropped job.
 
