@@ -6,6 +6,99 @@ every record set, prints the field table and compares it with the hand-decoded f
 table values, goes to `$PVRSP/solver/fields.json`. Record caches are `$PVRSP/solver/{alu,tex}.json` (about 200 KB). The run
 takes about 1.5 s; building the caches from the dumps the first time takes a few seconds.
 
+## iOS's arithmetic from our own shaders: live1, twins2b, twins3, twins4 (2026-12-24)
+
+**Shown by EQUAL passes: 30,466 of 135,490 fragment binds = 22.5 %** (own7 to own9; since own7 new: a5df0b 977, 4859fa 297).
+
+**Question:** which GLSL makes the vendor's compiler round where its live programs do? **live1** ran 19 live programs in our harness (fixed_frag_lph_cph alone): 19 of 19 word for word, 18 of
+18 pictures equal to the models (8ff2dc: the product rounded before its factor; the dither: noise - 0.5 rounded; the others: once). Each package below has its bar frozen before its run and is
+scored once: all pictures of a form equal the live model in all 4,096 pixels, and the program has the live one's roundings.
+
+| Package | Form | Result |
+|---|---|---|
+| twins2b | NoContraction, on some or on all operations | not met: folded, one rounding |
+| twins2b | OpQuantizeToF16 | pictures exact in 7 of 7, but 192 to 237 words that judge.py cannot read: not met |
+| twins3 | 16-bit types, texel and factor in several forms | not met in 8 of 8 groups. Seen afterwards, not part of the bar: the colour pictures are "every step rounded, the texel too" |
+| twins4 `one`, `zero` | one more f32 step (x 1, + 0) between sampler and rounding | not met |
+| **twins4 `xr`** | the decoding of XR formats behind a flag, as metal2vulkan writes it into iOS's shaders | **met, 8 of 8** (colour x texel x factor 4, dither 4) |
+
+The `xr` programs are 62 to 72 words for colour x texel x factor (live: 122) and 158 to 170 for the dither (live: 300 to 314).
+
+**In the compiler:** `varying::rounded_product` takes factor x half(half(colour) x half(texel)), alpha without the factor, on BGRA8 at tile word 2, with the program of twins4 whole
+(`isel::rounded_product_program`). Register 11 is the factor, 18 the bias, 17 the XR flag: 0, because `uiown` lets our programs sample BGRA8 and A8 alone. Every rounding less or elsewhere
+stays refused. The colour is a half in iOS's program too.
+
+**judge.py** has a second way for such a program (`exact`): the vendor's tree against the tree of our words, halves of the inputs included, and our words against our form. It does not see which
+channel of texel or colour a register holds: swapping red and blue of the texel in the form still passes. The compiler answers for ours (it takes the order r, g, b, a alone), the picture of the
+drawn function for the vendor's.
+
+**sums.py** reads the dithers' tails as graphs of values with their predicates. iOS's alpha: sat(a + (0 < a < 1 ? half(noise - 0.5) q : 0)); a colour: factor x min(limit, half(noise - 0.5) q a + c),
+the limit infinite where a colour lies above its alpha. twins4's `xr` has the live graph (blended: fa28a3 and 09f436; not blended: bcb279). Blind test: see the file; it shows no wrong yes, and had no
+case for a right one. 50ca5c is refused (an operation not decoded: bits 7 and 49). Not compared by it: what stands before the tail, and the numbers behind shared registers.
+
+**The list has 22 programs** (own21): 8ff2dc and the dithers fa28a3 and 09f436 came last. Not on it, each by a switch of its own and three hashes, in shadow runs without turns alone:
+path_cubic and path_blit (`SMELT_UI_OWN_PATHS`), the colour matrix 89802d (`SMELT_UI_OWN_MATRIX`).
+
+**What counts as shown for the matrix is told by path:** limit 0 first. Its two ways of limiting colours are calculated, not drawn, until a pass has a limit above 0; every recorded pass has limit 0 and one
+matrix (7c0241b1).
+
+**wordcheck.py** holds every word a job of ours writes that depends on the fragment program against captures: start, iterators, entry, program, transfer code and lengths, state. 33 programs, 2,232
+captures: no wrong word (own21, own22: WORDS-OK in their folders). 16 are in no capture whole; what differs there are decoded fields.
+
+**Mistakes on the way:** own19 refused every pass with an RGBA8 texture, own20 every pass with 8ff2dc (15 constants, a limit of 7 in another module). Both times uiown's tests were green, because no
+recorded pass in them had the case. A program goes to the phone only when a recorded pass with it is in the test, or its absence is said.
+
+**The list had 19 programs** at f531d5e. New: 86b6e6 (5,763 binds), 4502df (742), f7c71e (142), c9b758 (112), dceb0e (0): 6,759 binds, 5.0 %. **None of the five has been seen drawn EQUAL yet** (own8 to own10: `uiown` refused every pass with an RGBA8 texture, and 86b6e6, 4502df and f7c71e sample nothing else; allowed since), and no
+recorded pass has 86b6e6, 4502df or c9b758 in a job of ours. Bit 13 of a sample's first word: a fourth channel is written (clear in 36 of 215 captures, none of which uses channel 3; set in all 177 that
+do; seven pairs of captures differ in it alone).
+
+## Where the vendor's live programs round, and learn9's fragments (2026-12-23)
+
+**The reference is the live program.** The UI cache on the phone keeps the vendor's compile of every pipeline iOS used (`uicache.rs`; $PVRSP/uicache, never in
+git): 433 files, 250 pipelines, 243 different fragment programs. No translation of iOS's modules gave them: capfac3 had both forms metal2vulkan knows for
+a device with 16-bit arithmetic, and neither was the live program in any of nine shaders. Read off the live programs:
+- factor x s.a, factor x colour, colour x s.a, factor x colour x s.a: one rounding, at the output. As ours.
+- factor x colour x s.rgb: half(factor x half(half(colour) x texel)). Not ours. The live pass both4 bad-1: this fits 663 or 664 of 692 differing pixels, one
+  rounding none; the other 28 or 29 are not explained, and the pass's second draw covers all of them.
+- the dither: half(noise - 0.5), all else in f32.
+
+**Share in use: 29,192 of 135,490 fragment binds = 21.5 %** (own7: 199 of 199 submits EQUAL, 660 of 2,296 fragment draws ours, 638 with a factor other than 0 and 1). It
+counts only what was seen drawn there: 75c2cb s.a x factor (18,225), f97c01 colour x factor (9,066), 0148e7 colour x s.a x factor (1,901). 9baacf and 26ab8d (97 binds) had
+equal pictures in earlier runs and are not counted. On the list but not shown to be drawn: a5df0b (977; placed in own7, no draw can be tied to it), ceeeb0, 58a1c3, 40ff82, 6c95c2,
+47cdd4, 9eb3a8, d44aee (276 together). An id is `learn4work/pipes.py`'s: the first 6 digits of sha256 of function, constants and colour 0's state.
+
+**judge.py** says so for a program: trees of products and roundings, compared with our compiler's form, then the same function (resources, samples, channels,
+input registers, the write). Blind on capfac3's 40 programs of known pictures: 18 called equal, none wrongly. Its result is `platform/src/uiown-seen.txt`,
+14 lines of hashes. What it does not see: which byte of a buffer the vendor reads (such a function must have been drawn with an equal picture), a clamp,
+and bits 55 and 56, which are not explained.
+
+**Decoded since round 8**, each from learn3 to 6, 8 and the seen half of learn9:
+- a sample's register: bit 32 + 2 x bit 22 + 4 x bit 26 of its words (162 programs; registers 0, 2, 5, 6, 7; no other bit fits).
+- bit 57, floor: of operand C behind its sign, not of the result. A move cannot tell the two apart; add, select and fma can (r9f_077, r9f_149, r9s_039).
+- a paired operation: operand A has a sign for each half, bit 47 the low one, bit 78 the high one.
+
+**twins1 (2026-12-23 20:06): the bar is not met.** Shaders of our own that round where the live programs do, by converting to 16 bits and back: the vendor's compiler
+folds every inner pair away, in the products and in the dither, and only the output's rounding is left (both controls were word for word learn8's). capfac3's
+converted form was folded too although metal2vulkan decorates it NoContraction, so that decoration does not keep a rounding. capfac3's 16-bit form keeps all
+of them, the texel's too, and works on pairs; the live program does neither. That form was made for a device with every float control, and its programs
+have a guard for missing textures that the live ones lack: the phone's description differs from mine in more than the halves. The live modules
+themselves can be had: `M2V_DUMP_SPIRV=folder` in the running iDroid writes each module handed to the driver (metal2vulkan-runtime render.rs, stage_module).
+
+**The live modules (own7, 2026-12-23 20:40, 513 files, never in git)** hold halves by converting to 16 bits and back, NoContraction, with products in 32 bits and next to no
+float controls: the form of capfac3's `n`, not 16-bit arithmetic. What capfac2 and capfac3 lacked was the device's `nullDescriptor`: with shaderFloat16 and it,
+our copy of metal2vulkan writes 24 of 24 vertex and 20 of 24 fragment modules byte for byte as in the dump; the other four were not in that run. Why the
+driver keeps the inner rounding of colour x texel in such a module and not in ours is open: live1 (`genfac.py --live`) asks it.
+
+**learn9, blind, once, frozen at 01893c7: 325 equal, 484 open, 124 misread of 933.** The bar (no misread) is missed, so nothing general is emitted. Of the 66 in
+the seen half, 56 were the scorer's: it took a copied varying for four used channels, and counted inputs of values nobody reads. The last ten gave the two
+corrections above, and folded comparisons and negated uniforms in the scorer. After them the seen half has no misread, which proves nothing: it was fitted
+to it. The held half had 58 misread then.
+
+**The held half again, blind, with the corrected version (freeze11, 21:32): 220 equal, 235 open, 4 misread of 459.** The bar is missed once more; the general path stays closed.
+Read afterwards, none of the four has a misread group: two (r9f_050, r9x_019) use constants which the program of the draw calculates and the scorer has no candidate for, two (r9h_106,
+r9x_030) are equal at a tolerance of 0.004 and 0.016 in place of 0.0011: roundings in chains of halves. learn9 is used up as a blind test. The next one needs new shaders, and before it:
+calculated constants, the order of roundings in halves, and more of what is open (half of the programs: square roots and reciprocals, reads in place, `min`/`max` of comparisons).
+
 ## Method (core.py)
 1. Constant bits. Noise bits are bits that differ between records whose variables are all equal (operands,
    allocations); they are excluded.
@@ -123,7 +216,7 @@ own1 to own6 were EQUAL with programs of ours for shaders with the factor off, o
 and rounded once, at the output, and the lowering left no trace of it. Now every rounding of a fragment function is an operation (`Soft::RoundHalf`), `passes::rounding` drops the one in front of the
 output, and any other refuses the shader by the name **half-rounding**. `SMELT_UI_OWN=5` alone still takes such programs, for measuring, and says so.
 
-Honest share: **2,173 of 135,490 binds = 1.6 %** (before 31.1 %): samples as they are, clamped or in another order, and moved colours. Out went 39,930 binds with the factor and 24 of colour x sample.
+(Superseded: 21.5 %, see the newest section.) Honest share: **2,173 of 135,490 binds = 1.6 %** (before 31.1 %): samples as they are, clamped or in another order, and moved colours. Out went 39,930 binds with the factor and 24 of colour x sample.
 What is left computes nothing in half; the moved colour is used only where it is the vendor's program word for word (`uiown`, own-differs).
 
 Evidence: capfac2 (236 of 236 PASS, `genfac.py --score`), predictions frozen before the run. iOS's modules through the vendor's driver give the picture of "every step rounded" in 0 of 4,096

@@ -7,6 +7,10 @@
 //   push: fields of the push block. v / f: address of the vertex / fragment stage's buffer slot N, less 2^31 (as iDroid's runtime gives it); t: image N and the
 //     word of Metal's format 80; s: sampler N, its word 0; c: sampler N of the shader's own. vpe, fpb, fpe: the two ranges
 //   mem: bytes in a fragment buffer slot
+//   set0=1: another layout, that of the learn rounds' shaders (tools/learn/gen10f.py), and no push block: set 0 binding 0 the texture and binding 1 the noise, each with
+//     its sampler, binding 3 the uniform buffer in fragment slot 1, binding 4 that in slot 2. Shaders may use 16-bit arithmetic
+//   live=1: the device features iDroid's runtime enables where they are there (metal2vulkan-runtime floor.rs; nullDescriptor among them), and dynamic rendering in place of a
+//     render pass, which puts colour 0 at the tile word iOS's passes have. Prints what is there
 // The picture: row y is a quad of its own over the texture's row y, so pixel x shows texel x, all 256 values. Texture: row 0 (x,x,x,x), 1 (x,x,x,255),
 //   2 (x,255-x,x^5a,255), 3 (3x,5x,7x,x), else a fixed pseudo-random row; rows 16-31 as 0-15. Colour: rows 0-15 one of 8 colours whose halves are exact or
 //   rounded, rows 16-31 from one of them to another. Image 2 is 32x32 noise. RESULT PASS: the draw went through; what it shows is judged offline.
@@ -21,7 +25,7 @@
 #define BIAS 0x80000000ull
 #define SLOT 1024u         // bytes of a buffer slot: vertex slots from 0, fragment slots from 8 on
 static const char *DIR = ".", *NAME = 0, *VA = "", *PUSH = "", *MEM = "";
-static uint32_t ATT = 3, BLEND = 0, CLR = 0, VPE = 0, FPB = 0, FPE = 0;
+static uint32_t ATT = 3, BLEND = 0, CLR = 0, VPE = 0, FPB = 0, FPE = 0, SET0 = 0, LIVE = 0;
 static int load(const char *name, uint32_t **code, size_t *len) {
   char p[512]; snprintf(p, sizeof p, "%s/%s", DIR, name); FILE *f = fopen(p, "rb"); if (!f) { printf("FAIL cannot open %s\n", p); return 1; }
   *code = malloc(1 << 20); *len = fread(*code, 1, 1 << 20, f); fclose(f); return *len == 0;
@@ -71,12 +75,12 @@ int main(int argc, char **argv) {
     char *e = strchr(argv[i], '='); if (!e) { printf("usage: see capfac.c\n"); return 2; } *e++ = 0; const char *o = argv[i]; uint32_t v = strtoul(e, 0, 0);
     if (!strcmp(o, "dir")) DIR = e; else if (!strcmp(o, "name")) NAME = e; else if (!strcmp(o, "va")) VA = e; else if (!strcmp(o, "push")) PUSH = e; else if (!strcmp(o, "mem")) MEM = e;
     else if (!strcmp(o, "att")) ATT = v; else if (!strcmp(o, "blend")) BLEND = v; else if (!strcmp(o, "clr")) CLR = strtoul(e, 0, 16);
-    else if (!strcmp(o, "vpe")) VPE = v; else if (!strcmp(o, "fpb")) FPB = v; else if (!strcmp(o, "fpe")) FPE = v; else { printf("unknown option %s\n", o); return 2; }
+    else if (!strcmp(o, "vpe")) VPE = v; else if (!strcmp(o, "fpb")) FPB = v; else if (!strcmp(o, "fpe")) FPE = v; else if (!strcmp(o, "set0")) SET0 = v; else if (!strcmp(o, "live")) LIVE = v; else { printf("unknown option %s\n", o); return 2; }
   }
-  if (!NAME || !*NAME || strchr(NAME, '/') || !ATT || ATT > 3 || BLEND > 1 || !VPE || VPE > 256 || FPB > FPE || FPE > 256 || (VPE | FPB | FPE) & 3) { printf("bad option value\n"); return 2; }
+  if (!NAME || !*NAME || strchr(NAME, '/') || !ATT || ATT > 3 || BLEND > 1 || SET0 > 1 || LIVE > 1 || (SET0 ? (VPE | FPB | FPE) != 0 || *PUSH : !VPE) || VPE > 256 || FPB > FPE || FPE > 256 || (VPE | FPB | FPE) & 3) { printf("bad option value\n"); return 2; }
   printf("CONFIGFAC name=%s va=%s push=%s mem=%s att=%u blend=%u clr=%08x vertex 0..%u fragment %u..%u\n", NAME, VA, PUSH, MEM, ATT, BLEND, CLR, VPE, FPB, FPE);
 
-  VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2};
+  VkApplicationInfo ai = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = LIVE ? VK_API_VERSION_1_3 : VK_API_VERSION_1_2};
   VkInstanceCreateInfo ic = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
   VkInstance in; CK(vkCreateInstance(&ic, 0, &in)); uint32_t n = 1; VkPhysicalDevice pd; vkEnumeratePhysicalDevices(in, &n, &pd); if (!n) { printf("FAIL no device\n"); return 1; }
   VkPhysicalDeviceVulkan12Features h12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -84,10 +88,37 @@ int main(int argc, char **argv) {
   VkPhysicalDeviceVulkan12Features e12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .bufferDeviceAddress = VK_TRUE, .runtimeDescriptorArray = VK_TRUE,
     .descriptorBindingPartiallyBound = VK_TRUE, .descriptorBindingUpdateUnusedWhilePending = VK_TRUE, .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
     .descriptorBindingStorageImageUpdateAfterBind = VK_TRUE, .descriptorBindingUniformTexelBufferUpdateAfterBind = VK_TRUE, .descriptorBindingStorageTexelBufferUpdateAfterBind = VK_TRUE,
-    .descriptorIndexing = h12.descriptorIndexing};
+    .descriptorIndexing = h12.descriptorIndexing, .shaderFloat16 = SET0 ? h12.shaderFloat16 : VK_FALSE};
+  if (SET0 && !h12.shaderFloat16) { printf("FAIL no shaderFloat16\n"); return 1; }
   VkPhysicalDeviceFeatures2 ef = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &e12}; ef.features.shaderInt64 = VK_TRUE;
   float pr = 1; VkDeviceQueueCreateInfo qc = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &pr};
   VkDeviceCreateInfo dc = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &ef, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc};
+  // live: what the runtime asks of a device, each if it is there
+  VkPhysicalDeviceRobustness2FeaturesEXT hr = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT}, er = hr; VkPhysicalDeviceVulkan13Features h13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES}, e13 = h13;
+  VkPhysicalDeviceVulkan11Features h11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &h13}, e11 = h11; const char *ext = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME; int rob = 0;
+  if (LIVE) {
+    static VkExtensionProperties xp[512]; uint32_t nx = 512; vkEnumerateDeviceExtensionProperties(pd, 0, &nx, xp); for (uint32_t i = 0; i < nx; i++) rob |= !strcmp(xp[i].extensionName, ext);
+    h12.pNext = &h11; h13.pNext = rob ? &hr : 0; vkGetPhysicalDeviceFeatures2(pd, &hf); e12 = (VkPhysicalDeviceVulkan12Features){.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &e11};
+#define TAKE(e, h, f) (e).f = (h).f
+    TAKE(ef.features, hf.features, shaderInt64); TAKE(ef.features, hf.features, shaderInt16); TAKE(ef.features, hf.features, shaderSampledImageArrayDynamicIndexing); TAKE(ef.features,
+    hf.features, shaderStorageImageArrayDynamicIndexing); TAKE(ef.features, hf.features, shaderStorageImageWriteWithoutFormat); TAKE(ef.features, hf.features, shaderStorageImageExtendedFormats);
+    TAKE(ef.features, hf.features, samplerAnisotropy); TAKE(ef.features, hf.features, shaderImageGatherExtended); TAKE(ef.features, hf.features, independentBlend); TAKE(ef.features, hf.features,
+    fragmentStoresAndAtomics); TAKE(ef.features, hf.features, fullDrawIndexUint32); TAKE(ef.features, hf.features, imageCubeArray); TAKE(ef.features, hf.features, depthClamp); TAKE(ef.features,
+    hf.features, sampleRateShading); TAKE(e11, h11, storageBuffer16BitAccess); TAKE(e11, h11, multiview); TAKE(e11, h11, shaderDrawParameters); TAKE(e12, h12, bufferDeviceAddress); TAKE(e12,
+    h12, descriptorIndexing); TAKE(e12, h12, runtimeDescriptorArray); TAKE(e12, h12, descriptorBindingPartiallyBound); TAKE(e12, h12, descriptorBindingUpdateUnusedWhilePending); TAKE(e12, h12,
+    descriptorBindingSampledImageUpdateAfterBind); TAKE(e12, h12, descriptorBindingStorageImageUpdateAfterBind); TAKE(e12, h12, descriptorBindingUniformTexelBufferUpdateAfterBind); TAKE(e12,
+    h12, descriptorBindingStorageTexelBufferUpdateAfterBind); TAKE(e12, h12, shaderSampledImageArrayNonUniformIndexing); TAKE(e12, h12, shaderStorageImageArrayNonUniformIndexing); TAKE(e12, h12,
+    shaderUniformTexelBufferArrayDynamicIndexing); TAKE(e12, h12, shaderStorageTexelBufferArrayDynamicIndexing); TAKE(e12, h12, shaderUniformTexelBufferArrayNonUniformIndexing); TAKE(e12, h12,
+    shaderStorageTexelBufferArrayNonUniformIndexing); TAKE(e12, h12, shaderFloat16); TAKE(e12, h12, shaderInt8); TAKE(e12, h12, scalarBlockLayout); TAKE(e12, h12, uniformBufferStandardLayout);
+    TAKE(e12, h12, vulkanMemoryModel); TAKE(e12, h12, vulkanMemoryModelDeviceScope); TAKE(e12, h12, shaderSubgroupExtendedTypes); TAKE(e12, h12, timelineSemaphore); TAKE(e12, h12,
+    hostQueryReset); TAKE(e13, h13, subgroupSizeControl); TAKE(e13, h13, computeFullSubgroups); TAKE(e13, h13, robustImageAccess); TAKE(e13, h13, shaderDemoteToHelperInvocation); TAKE(e13, h13,
+    shaderTerminateInvocation); TAKE(e13, h13, shaderZeroInitializeWorkgroupMemory); TAKE(e13, h13, synchronization2); TAKE(e13, h13, dynamicRendering); TAKE(e13, h13,
+    pipelineCreationCacheControl); TAKE(e13, h13, maintenance4); TAKE(er, hr, nullDescriptor); TAKE(er, hr, robustImageAccess2);
+    e11.pNext = &e13; e13.pNext = rob ? &er : 0; dc.enabledExtensionCount = rob ? 1 : 0; dc.ppEnabledExtensionNames = &ext;
+    printf("LIVE features: float16 %u nullDescriptor %u robustImageAccess %u robustImageAccess2 %u dynamicRendering %u storageBuffer16 %u int8 %u\n", e12.shaderFloat16, er.nullDescriptor, e13.robustImageAccess, er.robustImageAccess2, e13.dynamicRendering,
+      e11.storageBuffer16BitAccess, e12.shaderInt8);
+    if (!e13.dynamicRendering || !e12.shaderFloat16 || !er.nullDescriptor) { printf("FAIL the live features are not all there\n"); return 1; }
+  }
   VkDevice d; CK(vkCreateDevice(pd, &dc, 0, &d)); VkQueue q; vkGetDeviceQueue(d, 0, 0, &q);
 
   VkFormat fmt[3] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32_SFLOAT}; VkImage img[3]; VkImageView view[3];
@@ -116,6 +147,11 @@ int main(int argc, char **argv) {
   VkDescriptorSetLayout sl[2]; CK(vkCreateDescriptorSetLayout(d, &lc0, 0, &sl[0])); CK(vkCreateDescriptorSetLayout(d, &lc1, 0, &sl[1]));
   VkPushConstantRange pcr[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, VPE}, {VK_SHADER_STAGE_FRAGMENT_BIT, FPB, FPE - FPB}};
   VkPipelineLayoutCreateInfo plc = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 2, .pSetLayouts = sl, .pushConstantRangeCount = FPE > FPB ? 2 : 1, .pPushConstantRanges = pcr};
+  // set0: the learn rounds' layout
+  VkDescriptorSetLayoutBinding lu[4] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0},
+    {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}, {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0}};
+  VkDescriptorSetLayoutCreateInfo lcu = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = lu}; VkDescriptorSetLayout slu; CK(vkCreateDescriptorSetLayout(d, &lcu, 0, &slu));
+  if (SET0) plc = (VkPipelineLayoutCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &slu};
   VkPipelineLayout pl; CK(vkCreatePipelineLayout(d, &plc, 0, &pl));
 
   uint32_t *vs, *fs; size_t vl, fl; if (load("tri.vert.spv", &vs, &vl) || load("tri.frag.spv", &fs, &fl)) return 1;
@@ -137,10 +173,11 @@ int main(int argc, char **argv) {
   VkPipelineColorBlendStateCreateInfo cbs = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = ATT, .pAttachments = cba};
   VkGraphicsPipelineCreateInfo gpc = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = st, .pVertexInputState = &vis, .pInputAssemblyState = &ias, .pViewportState = &vps,
     .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cbs, .layout = pl, .renderPass = rp};
+  VkPipelineRenderingCreateInfo pri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = ATT, .pColorAttachmentFormats = fmt}; if (LIVE) { gpc.renderPass = VK_NULL_HANDLE; gpc.pNext = &pri; }
   VkPipeline pi; CK(vkCreateGraphicsPipelines(d, 0, 1, &gpc, 0, &pi)); printf("PIPELINE ok\n"); fflush(stdout);
 
   VkBuffer db, sb, vb, rb, ub; void *dp, *sp_, *vp_, *rp_, *up;
-  if (mkbuf(pd, d, 24 * SLOT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, &db, &dp)) return 1;
+  if (mkbuf(pd, d, 24 * SLOT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | (SET0 ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : 0), &db, &dp)) return 1;
   float *mx = (float *)((char *)dp + 2 * SLOT); mx[0] = mx[5] = mx[10] = mx[15] = 1; float *tr = (float *)((char *)dp + 3 * SLOT); tr[0] = tr[1] = 1; // vertex slot 2: the matrix; 3: scale, offset
   char *me = strdup(MEM);
   while ((t = next(&me, ','))) {
@@ -175,6 +212,15 @@ int main(int argc, char **argv) {
     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds[1], .dstBinding = 2, .dstArrayElement = 1, .descriptorCount = 2, .descriptorType = ty[2], .pImageInfo = dsi},
     {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds[1], .dstBinding = 7, .descriptorCount = 1, .descriptorType = ty[7], .pBufferInfo = &dbi}};
   vkUpdateDescriptorSets(d, 3, wr, 0, 0);
+  if (SET0) {
+    VkDescriptorPoolSize pu_[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
+    VkDescriptorPoolCreateInfo dpu = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = pu_}; VkDescriptorPool poolu; CK(vkCreateDescriptorPool(d, &dpu, 0, &poolu));
+    VkDescriptorSetAllocateInfo dsu = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = poolu, .descriptorSetCount = 1, .pSetLayouts = &slu}; CK(vkAllocateDescriptorSets(d, &dsu, &ds[0]));
+    VkDescriptorImageInfo ci[2] = {{smp[0], tv[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {smp[1], tv[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}}; VkDescriptorBufferInfo ubi[2] = {{db, 9 * SLOT, SLOT}, {db, 10 * SLOT, SLOT}};
+    VkWriteDescriptorSet wu[4]; for (uint32_t k = 0; k < 4; k++) wu[k] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds[0], .dstBinding = lu[k].binding, .descriptorCount = 1,
+      .descriptorType = lu[k].descriptorType, .pImageInfo = k < 2 ? &ci[k] : 0, .pBufferInfo = k < 2 ? 0 : &ubi[k - 2]};
+    vkUpdateDescriptorSets(d, 4, wu, 0, 0);
+  }
 
   uint8_t pc[256]; memset(pc, 0, sizeof pc); char *pu = strdup(PUSH);
   while ((t = next(&pu, ','))) {
@@ -197,10 +243,25 @@ int main(int argc, char **argv) {
 
   VkClearValue cv[3]; memset(cv, 0, sizeof cv); for (int k = 0; k < 4; k++) cv[0].color.float32[k] = (float)(CLR >> (24 - 8 * k) & 255) / 255.0f;
   VkRenderPassBeginInfo rbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = rp, .framebuffer = fb, .renderArea = {{0, 0}, {W, H}}, .clearValueCount = ATT, .pClearValues = cv};
-  vkBeginCommandBuffer(cb[0], &bg); vkCmdBeginRenderPass(cb[0], &rbi, VK_SUBPASS_CONTENTS_INLINE); vkCmdBindPipeline(cb[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pi);
-  vkCmdBindDescriptorSets(cb[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 2, ds, 0, 0); vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_VERTEX_BIT, 0, VPE, pc);
+  vkBeginCommandBuffer(cb[0], &bg);
+  if (LIVE) {
+    VkRenderingAttachmentInfo ra[3]; for (uint32_t k = 0; k < ATT; k++) {
+      barrier(cb[0], img[k], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+      ra[k] = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view[k], .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = k ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE, .clearValue = cv[k]};
+    }
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {W, H}}, .layerCount = 1, .colorAttachmentCount = ATT, .pColorAttachments = ra}; vkCmdBeginRendering(cb[0], &ri);
+  } else vkCmdBeginRenderPass(cb[0], &rbi, VK_SUBPASS_CONTENTS_INLINE);
+  vkCmdBindPipeline(cb[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pi);
+  vkCmdBindDescriptorSets(cb[0], VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, SET0 ? 1 : 2, ds, 0, 0); if (VPE) vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_VERTEX_BIT, 0, VPE, pc);
   if (FPE > FPB) vkCmdPushConstants(cb[0], pl, VK_SHADER_STAGE_FRAGMENT_BIT, FPB, FPE - FPB, pc + FPB);
-  VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb[0], 0, 1, &vb, &off); vkCmdDraw(cb[0], 6 * H, 1, 0, 0); vkCmdEndRenderPass(cb[0]); CK(vkEndCommandBuffer(cb[0])); si.pCommandBuffers = &cb[0];
+  VkDeviceSize off = 0; vkCmdBindVertexBuffers(cb[0], 0, 1, &vb, &off); vkCmdDraw(cb[0], 6 * H, 1, 0, 0);
+  if (!LIVE) vkCmdEndRenderPass(cb[0]);
+  else {
+    vkCmdEndRendering(cb[0]);
+    barrier(cb[0], img[0], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+  }
+  CK(vkEndCommandBuffer(cb[0])); si.pCommandBuffers = &cb[0];
   printf("SUBMIT render\n"); fflush(stdout);
   CK(vkQueueSubmit(q, 1, &si, fe)); CK(vkWaitForFences(d, 1, &fe, VK_TRUE, 2000000000ull)); CK(vkResetFences(d, 1, &fe));
   vkBeginCommandBuffer(cb[1], &bg); VkBufferImageCopy bic = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {W, H, 1}}; vkCmdCopyImageToBuffer(cb[1], img[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &bic);
