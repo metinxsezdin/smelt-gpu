@@ -300,6 +300,81 @@ pub fn tiles(r: Rect) -> [u32; 2] {
     [1 << 31 | (r.x / 32) << 16 | (r.x + r.w - 1) / 32, (r.y / 32) << 16 | (r.y + r.h - 1) / 32]
 }
 
+/// `new` in the place of the draws `b` was built from (`old`, a pass whose words [`build`] laid out): the words of `b` that say something of a draw's own are written anew where they stand, and
+/// `wrote` gets the block and the word of each that is another now. It is what [`build`] gives for a pass with these draws, or an error, after which `b` is of no more use: another layout was needed.
+///
+/// What moves nothing: push blocks, vertex and index buffers, counts, instances, and scissors and viewports as long as they change at the same draws as before (S2, S3: a state block holds what changed,
+/// and the stream a rectangle only where there is another).
+pub fn patch(b: &mut Built, old: &Pass, new: &[Draw], wrote: &mut Vec<(usize, usize)>) -> Result<(), String> {
+    let no = |k: usize, e: &str| format!("another layout: draw {k}: {e}");
+    if new.len() != old.draws.len() || old.prologue.is_some() || old.samples != 1 { return Err("another layout: the number of draws".into()) }
+    let bits = |d: &Draw| d.index.map(|i| i.bits);
+    // What is another than at the draw before: scissor, its tiles, viewport, its item.
+    let turns = |d: &[Draw], k: usize| match k.checked_sub(1) {
+        None => [true; 4],
+        Some(q) => [d[q].scissor != d[k].scissor, tiles(d[q].scissor) != tiles(d[k].scissor), d[q].viewport != d[k].viewport, d[q].viewport.item != d[k].viewport.item],
+    };
+    for (k, (o, n)) in old.draws.iter().zip(new).enumerate() {
+        if (o.pipe, o.topology, bits(o), o.buffers.len(), o.push.as_ref().map(Vec::len)) != (n.pipe, n.topology, bits(n), n.buffers.len(), n.push.as_ref().map(Vec::len)) { return Err(no(k, "another pipeline or form")) }
+        if turns(&old.draws, k) != turns(new, k) { return Err(no(k, "scissor or viewport change elsewhere")) }
+        // As `build` has it.
+        let r = n.scissor;
+        if n.count == 0 || n.instances == 0 || r.w == 0 || r.h == 0 || r.x.max(r.w).max(r.y).max(r.h) > 0x7fff || r.x + r.w > old.width || r.y + r.h > old.height {
+            return Err(format!("refused: draw {k}: nothing to draw, or scissor {r:?} outside the {}x{} target", old.width, old.height));
+        }
+        if n.index.is_none() && n.base_vertex != 0 { return Err(format!("refused: draw {k}: a base vertex without indices")) }
+    }
+    for (i, bl) in b.blocks.iter_mut().enumerate() {
+        let Some(n) = new.get(bl.draw) else { continue };
+        let words = &mut bl.words;
+        let mut put = |at: usize, x: u32| -> Result<(), String> {
+            let w = words.get_mut(at).and_then(|w| w.as_mut()).ok_or_else(|| no(n.pipe, "a word is not there"))?;
+            if w.0 != x { w.0 = x; wrote.push((i, at)) }
+            Ok(())
+        };
+        match bl.part {
+            Part::VertexData => {
+                let f = &old.pipes[n.pipe].fetch;
+                let mut w = old.pipes[n.pipe].vertex_data.clone();
+                vfetch::bind(f, &mut w, &n.buffers).map_err(|e| format!("{e} (draw {})", bl.draw))?;
+                for (at, _) in f.written() { put(at, w[at])? }
+            }
+            Part::Push => for (at, &x) in n.push.iter().flatten().enumerate() { put(at, x)? },
+            Part::State => {
+                let header = words_at(words, 0)?;
+                let mut at = 1;
+                for item in (0..NITEMS).filter(|i| header >> i & 1 == 1) {
+                    let new: &[u32] = match item { 10 => &tiles(n.scissor), 11 => &n.viewport.item, _ => &[] };
+                    for (j, &x) in new.iter().enumerate() {
+                        let w = words.get_mut(at + j).and_then(|w| w.as_mut()).ok_or_else(|| no(bl.draw, "a state word is not there"))?;
+                        if w.0 != x { w.0 = x; wrote.push((i, at + j)) }
+                    }
+                    at += item_words(item).ok_or_else(|| no(bl.draw, "an unknown state item"))?;
+                }
+            }
+            Part::IndexRecord => {
+                let ix = n.index.ok_or_else(|| no(bl.draw, "no index buffer"))?;
+                let size = ix.bits as u64 / 8;
+                if ix.va % size != 0 { return Err(format!("refused: draw {}: index buffer address {:#x} is not on an index", bl.draw, ix.va)) }
+                let used = u32::try_from((n.first as u64 + n.count as u64) * size).map_err(|_| no(bl.draw, "index range over 4 GiB"))?;
+                for (at, x) in [ix.va as u32, (ix.va >> 32) as u32, used].into_iter().enumerate() { put(at, x)? }
+            }
+            Part::DrawRecord => for (at, x) in [n.count, n.instances, n.first, n.base_vertex as u32].into_iter().enumerate() { put(at, x)? },
+            Part::StreamState => {
+                let [sc, _, vp, _] = turns(new, bl.draw);
+                let rects = [(sc, rect_words(n.scissor)), (vp, n.viewport.rect)];
+                for (j, (_, r)) in rects.iter().filter(|r| r.0).enumerate() { for (o, &x) in r.iter().enumerate() { put(1 + 4 * j + 1 + o, x)? } }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn words_at(w: &[Option<(u32, Origin)>], at: usize) -> Result<u32, String> {
+    w.get(at).copied().flatten().map(|w| w.0).ok_or_else(|| "another layout: a block without its header".into())
+}
+
 /// A PDS data block: the DMAs and the USC start in first-fit slots (`draws::frag_block`), padding unwritten.
 fn dma_block(dmas: &[FragDma], usc: Option<[u32; 2]>) -> Vec<Option<(u32, Origin)>> {
     let w = frag_block(dmas, usc.map(|u| (USC + ((u[0] as u64) << 2), u[1])));

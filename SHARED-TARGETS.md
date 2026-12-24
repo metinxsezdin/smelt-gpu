@@ -485,6 +485,17 @@ Whether the GPU's working memory (parameter lists, render data sets) can be one 
 - the copying of iOS's buffers is timed apart: it is shape 1's, not this one's.
 On the phone nothing follows from these figures but that it is worth a run.
 
+**Measured** (2026-12-24, Mac, release, both with SMELT_UI_FAST; 29 recorded passes of 12 to 43 draws, with every place in every buffer moved on, half the scissors and viewports, the counts and all textures changed, 96 words written at the median, 463 at most; `platform/src/uipass/keep.rs`, three rounds of 5 s):
+
+| | median, by round | 90 % |
+|---|---|---|
+| made and checked anew | 487, 609, 609 us | 663 to 737 |
+| patched, with the patch's own checks | 47, 57, 58 us | 65 to 73 |
+| patched, and the bytes of the pass's buffers copied | 160, 182, 186 us | 190 to 219 |
+
+**A patch takes 1/10**; 1/8 was expected, over 1/3 would have been the end. The copying is twice the patch: shape 1's part. 1,982 patched jobs are word for word the ones built anew, in memory, commands and all they say of themselves, and each passed today's full check: 1,937 of passes made alike on purpose and 45 of 138 recorded pairs. The other 93 pairs were refused, 53 for another target, clear colour or number of something, 38 for a buffer of another length (a grab's buffers end where the pass stops reading, a ring's do not), 2 for another pipeline.
+*Not shown:* the share caught in a live run (the 91.7 % are of the calls alone; a pass that clears to another colour is refused today, and `repeats.py` does not look at that); the writing into the GPU's memory; several kicks under way. Nothing calls it yet.
+
 ### Buffers in place, on paper
 
 - **Who may write while the GPU reads.** By Metal's rule the app must not change a buffer's bytes that a command buffer uses until that has completed. iOS's rings follow that rule, or its own pictures would break. But "completed" is what iDroid tells iOS. So a job of ours that reads in place must be over before iDroid reports the command buffer as completed: today it is, for Vulkan waits for our turn; in step A it is, for Vulkan's own submit waits for our fence. A pass drawn BESIDE Vulkan (shadow, by copies) has no such order and may not read in place.

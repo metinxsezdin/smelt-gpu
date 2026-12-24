@@ -742,45 +742,21 @@ pub(crate) fn last_vertex(d: &Draw, buffers: &[Arc<Vec<u8>>]) -> Result<u64, Str
     u64::try_from(most as i64 + d.base_vertex as i64).map_err(|_| "refused: ui-index: a negative vertex".into())
 }
 
-/// `ui` as a job on `base` (pm4). Errors start with "refused: " and a class.
-pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) -> Result<Job, String> {
-    build_beside(base, pipes, ui, reload, &Outside::default())
+mod keep;
+pub use keep::Kept;
+
+/// The draws of a pass as the stream has them, and what they need of the job's other memory.
+struct Drawn {
+    draws: Vec<multi::Draw>,
+    /// By sampler array: element, entry.
+    elements: [BTreeMap<u32, [u32; 4]>; 3],
+    zero_pages: Vec<u64>,
+    /// Which of the pass's pipelines draw.
+    used: Vec<bool>,
 }
 
-/// [`build`] with some of the pass's pictures in memory of their own.
-pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Job, String> {
-    let target = outside.target(ui);
-    if ui.width == 0 || ui.height == 0 || ui.width > WIDE.0 || ui.height > WIDE.1 {
-        return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, WIDE.0, WIDE.1));
-    }
-    if !match ui.format { BGRA8 => true, RGBA8 => !ui.load && ui.undefined, RGBA16F => true, _ => false } {
-        return Err(format!("refused: ui-target-format: MTLPixelFormat {}", ui.format));
-    }
-    if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
-        return Err(format!("refused: ui-size: {} textures, {} samplers", ui.textures.len(), ui.samplers.len()));
-    }
-    let mut mem = Memory { at: DATA_VA, bufs: Vec::new() };
-    let buffers = ui.buffers.iter().map(|b| mem.put(b)).collect::<Result<Vec<_>, _>>()?;
-    let mut images = Vec::new();
-    let mut textures = Vec::new();
-    let mut seconds: Vec<(usize, [u32; 8])> = Vec::new();
-    for (i, t) in ui.textures.iter().enumerate() {
-        let out = outside.textures.get(&i);
-        let va = match out {
-            Some(o) => o.va,
-            None => {
-                // The entry first: a refused format costs no copy.
-                image(t, DATA_VA, None)?;
-                if t.format == ASTC { mem.put(&uimips::place_blocks(&t.bytes, t.width, t.height)?)? } else if t.format == TWO_PLANES { mem.put(&laid_planes(t))? } else if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0))?)? } else { mem.put(&t.bytes)? }
-            }
-        };
-        images.extend(image(t, va, out)?);
-        if t.format == TWO_PLANES { seconds.push((i, planes(t, va, out)?[1])) }
-        textures.push(va);
-    }
-
-    let page = crate::uivert::page(ui)?.map(|p| Ok::<_, String>((mem.put(&p.bytes)?, p.at))).transpose()?;
-
+/// `buffers`: the address of each of the pass's; `page`: that of the vertices' own ([`crate::uivert::page`]); `which`: each pipeline's number in the stream.
+fn drawn(ui: &Ui, buffers: &[u64], page: Option<(u64, Vec<(u64, u64)>)>, which: &[usize]) -> Result<Drawn, String> {
     // Sampler elements: the pass's own from 1 on; a shader's own where the compile has it.
     let mut elements: [BTreeMap<u32, [u32; 4]>; 3] = Default::default();
     let entry = |p: &Pipe, array: usize, element: u32| -> Result<[u32; 4], String> {
@@ -793,32 +769,6 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         Some(old) if old != e => Err(format!("refused: ui-sampler: element {element} is two samplers ({old:08x?}, {e:08x?})")),
         _ => Ok(()),
     };
-
-    // The pipelines, each once: the stream names no pipeline, so two equal ones are one.
-    let mut unique: Vec<&multi::Pipeline> = Vec::new();
-    let which: Vec<usize> = ui.pipes.iter().map(|p| {
-        let p = &p.compiled.pipeline;
-        unique.iter().position(|q| *q == p).unwrap_or_else(|| {
-            unique.push(p);
-            unique.len() - 1
-        })
-    }).collect();
-
-    // The limits of the other iOS passes (no repeated full-screen count there either).
-    let triangles = triangles(&ui.draws);
-    let most = pipes.triangles.min(TRIANGLES_MOST);
-    if triangles > most {
-        return Err(format!("refused: ui-limit: {triangles} triangles in one pass (at most {most})"));
-    }
-    if let Some((class, why)) = over(&ui.draws, scissors_most(target, ui.format)) { return Err(format!("refused: {class}: {why}")) }
-    if triangles > MAX_TRIANGLES_PER_PASS { Load::of(&ui.pipes, &ui.draws)?.fits()? }
-    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
-    if ui.draws.is_empty() {
-        return Err("refused: ui-empty: no draw".into());
-    }
-    if ui.draws.iter().any(|d| d.topology == Topology::Lines) && (ui.depth.is_some() || !lines_alone(ui)) {
-        return Err("refused: ui-lines: beside other draws or with a depth buffer: `parts` was not asked".into());
-    }
 
     let mut draws = Vec::new();
     let mut zero_pages: Vec<u64> = Vec::new();
@@ -892,6 +842,75 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         draws.push(multi::Draw { pipe: which[d.pipe], push: Some(push), buffers: fetched, topology: d.topology, index, count: d.count, instances: d.instances,
             first: if d.index.is_some() { 0 } else { d.first }, base_vertex: d.base_vertex, scissor: d.scissor, viewport: Viewport::flipped(d.viewport.0, d.viewport.1) });
     }
+    Ok(Drawn { draws, elements, zero_pages, used })
+}
+
+/// `ui` as a job on `base` (pm4). Errors start with "refused: " and a class.
+pub fn build(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>) -> Result<Job, String> {
+    build_beside(base, pipes, ui, reload, &Outside::default())
+}
+
+/// [`build`] with some of the pass's pictures in memory of their own.
+pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Reload>, outside: &Outside) -> Result<Job, String> {
+    let target = outside.target(ui);
+    if ui.width == 0 || ui.height == 0 || ui.width > WIDE.0 || ui.height > WIDE.1 {
+        return Err(format!("refused: ui-size: a target of {}x{} (at most {}x{})", ui.width, ui.height, WIDE.0, WIDE.1));
+    }
+    if !match ui.format { BGRA8 => true, RGBA8 => !ui.load && ui.undefined, RGBA16F => true, _ => false } {
+        return Err(format!("refused: ui-target-format: MTLPixelFormat {}", ui.format));
+    }
+    if ui.textures.len() > IMAGES_MOST || ui.samplers.len() > SAMPLERS_MOST {
+        return Err(format!("refused: ui-size: {} textures, {} samplers", ui.textures.len(), ui.samplers.len()));
+    }
+    let mut mem = Memory { at: DATA_VA, bufs: Vec::new() };
+    let buffers = ui.buffers.iter().map(|b| mem.put(b)).collect::<Result<Vec<_>, _>>()?;
+    let mut images = Vec::new();
+    let mut textures = Vec::new();
+    let mut seconds: Vec<(usize, [u32; 8])> = Vec::new();
+    for (i, t) in ui.textures.iter().enumerate() {
+        let out = outside.textures.get(&i);
+        let va = match out {
+            Some(o) => o.va,
+            None => {
+                // The entry first: a refused format costs no copy.
+                image(t, DATA_VA, None)?;
+                if t.format == ASTC { mem.put(&uimips::place_blocks(&t.bytes, t.width, t.height)?)? } else if t.format == TWO_PLANES { mem.put(&laid_planes(t))? } else if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0))?)? } else { mem.put(&t.bytes)? }
+            }
+        };
+        images.extend(image(t, va, out)?);
+        if t.format == TWO_PLANES { seconds.push((i, planes(t, va, out)?[1])) }
+        textures.push(va);
+    }
+
+    let page = crate::uivert::page(ui)?.map(|p| Ok::<_, String>((mem.put(&p.bytes)?, p.at))).transpose()?;
+
+    // The pipelines, each once: the stream names no pipeline, so two equal ones are one.
+    let mut unique: Vec<&multi::Pipeline> = Vec::new();
+    let which: Vec<usize> = ui.pipes.iter().map(|p| {
+        let p = &p.compiled.pipeline;
+        unique.iter().position(|q| *q == p).unwrap_or_else(|| {
+            unique.push(p);
+            unique.len() - 1
+        })
+    }).collect();
+
+    // The limits of the other iOS passes (no repeated full-screen count there either).
+    let triangles = triangles(&ui.draws);
+    let most = pipes.triangles.min(TRIANGLES_MOST);
+    if triangles > most {
+        return Err(format!("refused: ui-limit: {triangles} triangles in one pass (at most {most})"));
+    }
+    if let Some((class, why)) = over(&ui.draws, scissors_most(target, ui.format)) { return Err(format!("refused: {class}: {why}")) }
+    if triangles > MAX_TRIANGLES_PER_PASS { Load::of(&ui.pipes, &ui.draws)?.fits()? }
+    pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
+    if ui.draws.is_empty() {
+        return Err("refused: ui-empty: no draw".into());
+    }
+    if ui.draws.iter().any(|d| d.topology == Topology::Lines) && (ui.depth.is_some() || !lines_alone(ui)) {
+        return Err("refused: ui-lines: beside other draws or with a depth buffer: `parts` was not asked".into());
+    }
+
+    let Drawn { mut draws, elements, zero_pages, used } = drawn(ui, &buffers, page, &which)?;
     // Lines and points have states of their own; the runtime's scratch draw, which our compiles come from, draws a triangle.
     let mut all: Vec<multi::Pipeline> = unique.into_iter().cloned().collect();
     for (d, asked) in draws.iter_mut().zip(&ui.draws).filter(|(d, _)| matches!(d.topology, Topology::Lines | Topology::Points)) {
