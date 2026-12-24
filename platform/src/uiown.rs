@@ -1655,7 +1655,6 @@ pub(crate) mod tests {
         let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
         // iOS's own program that loads colour 0 for its layouts of several colours.
         let reload = Reload::read(&PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/ui-refusals")).expect("reload2.bin");
-        const SOURCE: u64 = 0x80_1104_1000;
         for (name, ours, noisy) in [("0-live-recorded", false, false), ("1-ours-recorded", true, false), ("2-live-noise", false, true), ("3-ours-noise", true, true)] {
             let own = ours.then(|| { let mut o = library("4").unwrap(); o.blur = true; o });
             let (pipes, mut u) = again(&p, own, &(0..p.recs.len()).collect::<Vec<_>>());
@@ -1683,7 +1682,11 @@ pub(crate) mod tests {
             let s = crate::uireplay::one_level(&s, &crate::uireplay::Chain { width: 224, height: 112, levels: 4, level: 0, at }, 1.0).unwrap();
             let read = |s: &Snapshot| multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
             let back = read(&s);
-            let picture: Vec<u8> = rd(&s, SOURCE, noise.len() / 4).unwrap().iter().flat_map(|w| w.to_le_bytes()).collect();
+            // Where the only image of the job says that its rows begin.
+            let entry = rd(&s, IMAGES + 0x20 * crate::uipass::IMAGE_FIRST as u64, 4).unwrap();
+            let source = entry[2] as u64 | (entry[3] as u64 & 0xff) << 32;
+            println!("BLURPIC {name}: the source at {source:#x}; buffers {}", s.bufs.iter().map(|b| format!("{:#x}+{:#x}", b.va, 4 * b.words.len())).collect::<Vec<_>>().join(" "));
+            let picture: Vec<u8> = (0..noise.len() as u64 / 4).map(|i| rd(&s, source + 4 * i, 1).unwrap()[0]).collect::<Vec<_>>().iter().flat_map(|w| w.to_le_bytes()).collect();
             assert_eq!(picture, first, "{name}: the source where the reader looks for it");
             if let Some((d, _)) = u.pipes[0].own.as_ref().and_then(|o| o.data.as_ref()) {
                 let block = &back.draws[0].push.as_ref().unwrap()[d.at..d.at + d.block.len()];
