@@ -74,7 +74,101 @@ def model(o, D, swap=0, light=1, press=1, box=0, rounds=1, turn=0, soft=None, li
     return out, none
 
 
+PRED = """Frozen before the run. What is asked: do OUR two programs of iOS's rims (compiler/src/rimfrag.rs) draw what iOS's OWN live programs (b20a27 and 80d4bb) draw, for draws with the constants every recorded draw had?
+WHAT THEY ARE: the vendor's compile of our own shader (caprims3 b_s and c_s, iOS's calculation by its frozen bar), with the constants in other registers. TWO THINGS NO PICTURE HAS SHOWN:
+  - iOS's programs DISCARD a pixel where the rims add up to under .0001, ours write the picture's own value there. On paper the 8-bit value is the same.
+  - Our programs stand in pipelines whose vendor program has a discard. By one pair of captures no word of the draw's or the pass's state says so; if the GPU waits for something all the same, the first submit hangs.
+  Besides: reciprocals of constants are made by the CPU, exactly rounded, where iOS's program asks the GPU: the last bit may differ, and with it a pixel by one step.
+THE PASS: 780x1740 BGRA8, loaded with noise (before.bgra), 16 draws of 372x200 pixels that do not touch, 8 along a box and 8 along a corner. 14 have constants iOS had in run1, two are made here (the normal turned, other
+colours). No depth, no stencil: iOS never drew the rims with either (4,617 of 4,617 draws in run1), and the code refuses such a pipeline.
+
+THREE SUBMITS OF OURS, in this order, each once, each in a process of its own (ui_replay --draws, which loads the noise):
+  1-ours-one   the first draw alone, our program.   GOES ON if the fence came in time, no pixel outside of its cell changed, in the cell no pixel that the model leaves alone is more than 1 step from what it was, and of those the model
+               changes at least 99 % are within 2 steps of it. This submit is here for the fence: a program without a discard in a pipeline that had one, alone, once.
+  2-live       iOS's programs, 16 draws.            THE REFERENCE under the same conditions over all cells. The model only says that the draws and constants lay where the programs read; it decides nothing about ours.
+  3-ours       our programs, the same 16 draws.     PASSED: every one of the 1,357,200 pixels is 2-live's, bit for bit; and the first cell of 1-ours-one is 2-live's too.
+PROVEN for these draws only if 3-ours PASSED. The first that is not as it must be ends the run; so does a late or bad fence, a hang, a reboot, a lost phone. Nothing is run a second time.
+If 3-ours differs, that is the result: how many pixels, by how much, and whether they lie where iOS discards.
+
+HOW SHARP IT IS, by the model:
+%(table)s
+WHAT THE JOBS ARE: made from the phone's own cache of iOS's pipelines by the maker in platform/src/uiown.rs (%(commit)s), each through every check a job of ours passes before a kick, and read back: each draw starts the program it
+should (by its sum), and the draws' state is the same in 2-live and 3-ours, word for word:
+%(state)s
+EXPECTED: all three as they should be; perhaps a few pixels of 3-ours one step off, for the reciprocals. Then it is NOT PASSED.
+
+WHAT IS RUN:
+%(files)s
+The reader that decides is genrimpic.py in this folder.
+"""
+README = """rimpic: iOS's four rims (fixed_frag b20a27 and 80d4bb, 1.46 and 1.47 %% of the fragment binds) by OUR programs beside iOS's live ones. NOT run. The bar is pred.txt; read it first.
+Written by pvr/sh/genrimpic.py; the jobs by the maker in platform/src/uiown.rs (%(commit)s).
+WHAT IT SUBMITS: THREE GPU SUBMITS OF OURS by our own driver, none by the vendor's, each in a process of its own through ui_replay --draws, iOS off, no retry:
+  1-ours-one   ONE draw with our program. A NEW KIND: a program without a discard in a pipeline whose vendor program has one. Alone and first, so that a hang would show here.
+  2-live       16 draws with iOS's own programs: the reference.
+  3-ours       the same 16 draws with ours.
+TIME LIMITS: a fence later than 5 ms is reported late, at 20 ms the kick is given up; the process has 20 s; run.sh ends at the first late or bad fence, at any exit of the kicker but 0, and at the first picture that is not as
+the bar says. About half a minute in all.
+IT NEEDS THE USER'S YES before it runs. run.sh looks for a dark screen before each job (hybrid/sources/dark.sh). Recordings and iOS's programs are in the jobs: this folder never goes into git.
+RUN (coordinator only, iOS off, the phone LOCKED):  sh $PVRSP/rimpic/run.sh     it takes the phone's lock itself, moves PHONE-STOP aside and back.
+THE BAR, any time after:  python3 $PVRSP/rimpic/genrimpic.py read $PVRSP/rimpic
+"""
+
+
+def bar(o):
+    if os.path.exists(o + '/out'): raise SystemExit(o + '/out exists: already run')
+    D = load(o); r = open(P + '/blurpic/run.sh').read(); x = 'one 2-live-noise && one 1-ours-recorded && one 3-ours-noise && echo "ALL THREE"'
+    for a, c in ((x, 'one 1-ours-one 0..1 && one 2-live 0..16 && one 3-ours 0..16 && echo "ALL THREE"'), ('$D/genblurpic.py read', '$D/genrimpic.py read'), ('D=$PVRSP/blurpic;', 'D=$PVRSP/rimpic;'), ('(PASSED|REFERENCE)', '(PASSED|REFERENCE|GOES ON)'), ('# run.sh: blurpic once', '# run.sh: rimpic once'), ('one() { # JOB', 'one() { # JOB DRAWS'), ('$O/$1 $D/jobs/$1 >', '$O/$1 $D/jobs/$1 --draws $2 >')):
+        if r.count(a) != 1: raise SystemExit('run.sh: ' + a)
+        r = r.replace(a, c)
+    open(o + '/run.sh', 'w').write(r); shutil.copy2(os.path.abspath(__file__), o); commit = open(o + '/COMMIT').read().strip(); st = open(o + '/STATE.txt').read().strip()
+    out = [P + x for x in ('/ios3pm/pm4/tri.cmd', '/ios3pm/pm4/tri_va.bin', '/hybrid/sources/dark.sh')]; names = out + sorted(os.path.join(a, x) for a, _, l in os.walk(o) for x in l if x not in ('pred.txt', 'pred.sha256', 'README.txt') and '__pycache__' not in a); open(o + '/README.txt', 'w').write(README % {'commit': commit})
+    open(o + '/pred.txt', 'w').write(PRED % {'table': ''.join('  ' + l for l in open(o + '/table.txt')).rstrip('\n'), 'commit': commit, 'state': '\n'.join('  ' + l for l in st.split('\n')), 'files': '\n'.join('%s  %s' % (sha(x), os.path.relpath(x, o)) for x in names)}); open(o + '/pred.sha256', 'w').write('%s  pred.txt\n' % sha(o + '/pred.txt')); print(open(o + '/pred.sha256').read().strip())
+
+
+def read(o):
+    if open(o + '/pred.sha256').read().split()[0] != sha(o + '/pred.txt'): raise SystemExit('pred.txt is not the frozen one')
+    D = load(o); before = np.frombuffer(open(o + '/before.bgra', 'rb').read(), np.uint8).reshape(H, W, 4); X, Y, w, h = D[0][1:5]; cell = np.s_[Y:Y + h, X:X + w]; whole = model(o, D)[0]; one = before.copy(); one[cell] = whole[cell]; got = {}
+    for j in JOBS:
+        p = '%s/out/%s/' % (o, j)
+        if not os.path.exists(p + 'picture.bgra'): print('%s: %s' % (j, 'NO PICTURE' if os.path.exists(p + 'log.txt') else 'not run')); return 1
+        a = np.frombuffer(open(p + 'picture.bgra', 'rb').read(), np.uint8).reshape(H, W, 4); got[j] = a; fence = 'RESULT fence Signalled' in open(p + 'log.txt').read()
+        if j != '3-ours':
+            m = one if j == JOBS[0] else whole; must = (m != before).any(-1); near = np.abs(a.astype(int) - m.astype(int)).max(-1); cells = np.zeros((H, W), bool)
+            for d in D[:1] if j == JOBS[0] else D: cells[d[2]:d[2] + d[4], d[1]:d[1] + d[3]] = True
+            out = int((near[~cells] > 0).sum()); stray = int((near[cells & ~must] > 1).sum()); one_off = int((near[cells & ~must] == 1).sum()); share = (near[must] <= 2).mean(); ok = fence and out == 0 and stray == 0 and share >= .99
+            print('%s: %s: fence %s, %d pixels changed outside of the cells; where the model changes nothing %d are 1 off and %d more; of the %d it changes %.2f %% are within 2, at most %d off' % (j, ('GOES ON' if j == JOBS[0] else 'REFERENCE') if ok else 'ENDS HERE', fence, out, one_off, stray, must.sum(), 100 * share, near[must].max()))
+        else:
+            x = np.abs(a.astype(int) - got['2-live'].astype(int)).max(-1); still = (got['2-live'] == before).all(-1); first = int((got[JOBS[0]][cell] != got['2-live'][cell]).any(-1).sum()); ok = fence and not x.any() and first == 0
+            print("%s: %s: fence %s, %d pixels differ from iOS's, by at most %d; %d of them where iOS's changed nothing; in the first cell of %s %d" % (j, 'PASSED' if ok else 'FAILED', fence, (x > 0).sum(), x.max(), ((x > 0) & still).sum(), JOBS[0], first))
+        if not ok: print('what follows must not run'); return 1
+    print('PROVEN for these draws'); return 0
+
+
+def test(o):
+    """the reader must say what is so, for results made up here"""
+    import contextlib, io, tempfile
+    t = tempfile.mkdtemp(); [shutil.copy2(os.path.join(o, x), t) for x in ('pred.txt', 'pred.sha256', 'before.bgra', 'blocks.bin', 'draws.txt')]; D = load(o); before = np.frombuffer(open(o + '/before.bgra', 'rb').read(), np.uint8).reshape(H, W, 4); live = model(o, D)[0]; X, Y, w, h = D[0][1:5]; one = before.copy(); one[Y:Y + h, X:X + w] = live[Y:Y + h, X:X + w]; ok = []; stop = 'what follows must not run'
+    rim = np.argwhere((live != before).any(-1)); shut = np.argwhere((live == before).all(-1)); rnd = np.random.RandomState(2)
+    def bit(a, at, c=0): b = a.copy(); b[tuple(at)][c] ^= 1; return b
+    near = live.copy(); s = rim[rnd.rand(len(rim)) < .2]; near[s[:, 0], s[:, 1], 0] ^= 1; bad = model(o, D, swap=1)[0]; badone = before.copy(); badone[Y:Y + h, X:X + w] = model(o, D, turn=1)[0][Y:Y + h, X:X + w]
+    in_ = shut[(shut[:, 0] > 10) & (shut[:, 0] < 200) & (shut[:, 1] > 400) & (shut[:, 1] < 760)]; few = live.copy(); z = in_[::max(1, len(in_) // 100)][:100]; few[z[:, 0], z[:, 1], 1] ^= 1; four = live.copy(); four[z[0][0], z[0][1], 1] ^= 4
+    def case(name, want, pics, fence='RESULT fence Signalled'):
+        shutil.rmtree(t + '/out', ignore_errors=True)
+        for j, a in zip(JOBS, pics):
+            os.makedirs('%s/out/%s' % (t, j)); open('%s/out/%s/log.txt' % (t, j), 'w').write(fence + '\n')
+            if a is not None: open('%s/out/%s/picture.bgra' % (t, j), 'wb').write(a.tobytes())
+        s = io.StringIO()
+        with contextlib.redirect_stdout(s): e = read(t)
+        l = s.getvalue().strip().split('\n'); good = l[-1].startswith(want) and (e == 0) == want.startswith('PROVEN'); ok.append(good); print('%-86s %s: %s' % (name, 'as it must be' if good else 'WRONG', ' | '.join(l)[-110:]))
+    nearone = before.copy(); nearone[Y:Y + h, X:X + w] = near[Y:Y + h, X:X + w]
+    case('all as the model', 'PROVEN', (one, live, live)); case('nothing run', JOBS[0] + ': not run', ()); case('iOS one step off the model in a fifth, ours the same', 'PROVEN', (nearone, near, near)); case('one bit in ours, in a rim', stop, (one, live, bit(live, rim[len(rim) // 2])))
+    case('one bit in ours where iOS discards', stop, (one, live, bit(live, shut[len(shut) // 2], 2))); case('a hundred pixels of iOS one step off where the model leaves them alone, ours the same', 'PROVEN', (one, few, few)); case('one bit in iOS outside of the cells', stop, (one, bit(live, (0, 0)), live)); case('iOS four steps off where the model leaves it alone', stop, (one, four, four)); case('the first draw with its normal turned', stop, (badone, live, live)); case('iOS with colours A and B exchanged', stop, (one, bad, bad))
+    case('the first draw drew nothing', stop, (before, live, live)); case('no fence', stop, (one, live, live), 'RESULT fence TimedOut'); case('the last missing', JOBS[2] + ': NO PICTURE', (one, live, None)); case('the first cell of the first job another', stop, (nearone, live, live)); shutil.rmtree(t)
+    print('ALL %d AS THEY MUST BE' % len(ok) if all(ok) else 'THE READER IS WRONG'); return not all(ok)
+
+
 if __name__ == '__main__':
-    A = sys.argv[1:]; F = dict(table=table)
+    A = sys.argv[1:]; F = dict(table=table, bar=bar, read=read, test=test)
     if len(A) != 2 or A[0] not in F: raise SystemExit(__doc__)
     sys.exit(F[A[0]](os.path.abspath(A[1])))
