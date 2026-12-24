@@ -421,7 +421,15 @@ impl Own {
         };
         let (blend, write_mask) = blending(p, 0)?;
         // iOS's colour matrix has the three colours, colour 0 where they put it.
-        let (three, matrix, rims) = (targets(p).ok().filter(|t| t.len() == 3 && tile_word == 2), (self.matrix, self.inplace), self.rims);
+        let (three, matrix) = (targets(p).ok().filter(|t| t.len() == 3 && tile_word == 2), (self.matrix, self.inplace));
+        // iOS's rims, by the pipeline: our compiler refuses their functions, which discard. `put` asks for the vendor's program as well.
+        if let Some(of) = RIMS.iter().zip([rimfrag::Outline::Box, rimfrag::Outline::Corner]).find(|(x, _)| side(p).starts_with(x.0)).map(|x| x.1) {
+            if !self.rims { return Err("own-rims: a program of our own that no picture has proved: SMELT_UI_OWN_RIMS=1 takes it".into()) }
+            // Ours leaves out the discard. That no state of the draw waits for one was seen without depth alone (SOLVER-NOTES), and iOS draws them so.
+            if p.depth_pixel_format != 0 || p.stencil_pixel_format != 0 { return Err("own-rims: a pass with depth or stencil".into()) }
+            let (pixel, conditions) = rimfrag::select(of, &three.ok_or("own-rims: other colours")?).map_err(|e| format!("own-rims: {e}"))?;
+            return Ok(Program { pixel, slots: None, noise: None, near: false, other: None, conditions, path: true });
+        }
         // A fault of the compiler must not end the thread that owns the GPU's work, nor a deep shader overrun its stack: one of its own.
         let job = || -> Result<Program, smelt_shaderc::Error> {
             let e = lower::specialize_with(&b, &f.name, &f.constants)?;
@@ -434,12 +442,6 @@ impl Own {
             if let Some(pixel) = three.as_ref().and_then(|t| matrixfrag::select(&g, t).ok()) {
                 if !matrix.0 { return Err(smelt_shaderc::Error::Unsupported("own-matrix: a program of our own that no picture has proved: SMELT_UI_OWN_MATRIX=1 takes it".into())) }
                 return Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near: false, other: None, conditions: vec![], path: true });
-            }
-            if let Some((pixel, conditions)) = three.as_ref().and_then(|t| rimfrag::select(&g, t).ok()) {
-                // Ours leaves out a discard. That no state of the draw waits for one was seen without depth alone (SOLVER-NOTES), and iOS draws them so.
-                if p.depth_pixel_format != 0 || p.stencil_pixel_format != 0 { return Err(smelt_shaderc::Error::Unsupported("own-rims: a pass with depth or stencil".into())) }
-                if !rims { return Err(smelt_shaderc::Error::Unsupported("own-rims: a program of our own that no picture has proved: SMELT_UI_OWN_RIMS=1 takes it".into())) }
-                return Ok(Program { pixel, slots: None, noise: None, near: false, other: None, conditions, path: true });
             }
             // It leaves roundings out too, as the live programs do.
             if let Some(r) = dither::select(&g, &c) {
@@ -1648,7 +1650,7 @@ pub(crate) mod tests {
             let made = |on: bool| { let mut own = library("4").unwrap(); own.rims = on; again(&p, Some(own), &order) };
             let of = |ui: &Ui| RIMS.map(|x| ui.pipes.iter().position(|q| q.told.as_deref().is_some_and(|t| t.starts_with(x.0))));
             let (_, off) = made(false);
-            for (k, x) in of(&off).into_iter().zip(RIMS) { assert_eq!(k.and_then(|k| off.pipes[k].told.clone()), Some(format!("{} vendor's:own-compile", x.0)), "{name}") }
+            for (k, x) in of(&off).into_iter().zip(RIMS) { assert_eq!(k.and_then(|k| off.pipes[k].told.clone()), Some(format!("{} vendor's:own-rims", x.0)), "{name}") }
             let (pipes, mut ui) = made(true);
             let both = of(&ui).map(Option::unwrap);
             for ((k, x), (words, own)) in both.into_iter().zip(RIMS).zip([(34, 6), (39, 15)]) {

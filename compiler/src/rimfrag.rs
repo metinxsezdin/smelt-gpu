@@ -11,10 +11,8 @@
 
 use crate::blurfrag::{A, B};
 use crate::captured;
-use crate::ir::Func;
 use crate::isel::{BlockWord, ColourState, Made};
 use crate::lower::Condition;
-use crate::matrixfrag::mark;
 use crate::varying::{Issue, PixelProgram, Shade, State};
 use crate::Error;
 
@@ -167,13 +165,12 @@ pub fn conditions() -> Vec<Condition> {
     l
 }
 
-/// [`mark`] of iOS's two functions.
-const FUNCTIONS: [(u64, Outline); 2] = [(0, Outline::Box), (1, Outline::Corner)];
-
-/// The program of `f`, an optimised scalar function, if it is one of the two in its state: colour 0 BGRA8 at the tile's word 2, all of it written, no blending, nothing into the other two; with the conditions under
-/// which it is iOS's. It reads the picture in place: what is below it must be the picture, no mark.
-pub fn select(f: &Func, targets: &[(u32, ColourState)]) -> Result<(PixelProgram, Vec<Condition>), Error> {
-    let of = FUNCTIONS.iter().find(|x| x.0 == mark(f)).ok_or_else(|| no(format!("neither the box nor the corner: {:016x}", mark(f))))?.1;
+/// The program in iOS's state: colour 0 BGRA8 at the tile's word 2, all of it written, no blending, nothing into the other two; with the conditions under which it is iOS's. It reads the picture in place: what is below it
+/// must be the picture, no mark.
+///
+/// **Which function a pipeline has is the caller's to know:** this compiler refuses iOS's two (they discard), so nothing here looks at them. The pipeline's identity (library, function, constants) and the vendor's program for
+/// it must both be the ones that were read.
+pub fn select(of: Outline, targets: &[(u32, ColourState)]) -> Result<(PixelProgram, Vec<Condition>), Error> {
     if targets.iter().map(|t| (t.0, t.1.format, t.1.tile_word)).ne([(0, "BGRA8Unorm", 2), (1, "RGBA16Float", 0), (2, "R32Float", 3)]) { return Err(no("other colours than iOS's three")) }
     if targets.iter().zip([15, 0, 0]).any(|(t, m)| t.1.write_mask != m || m != 0 && t.1.blend.is_some()) { return Err(no("another state of the colours")) }
     let issues = vec![Issue { dest: 0, offset: 0, comps: 2, shade: Shade::Gouraud, perspective: false, last: true }];

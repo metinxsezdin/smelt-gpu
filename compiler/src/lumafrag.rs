@@ -50,7 +50,7 @@ pub fn program() -> Result<Vec<u32>, Error> {
 }
 
 /// [`mark`] of iOS's function.
-const FUNCTION: u64 = 0;
+const FUNCTION: u64 = 0x7a83_dc25_ca6f_fb2c;
 
 /// The program of `f`, an optimised scalar function, if it is iOS's and in its state: colour 0 BGRA8 at the tile's word 2, all of it written, no blending, and nothing into the others. It reads the picture in
 /// place: what is below it must be the picture, no mark. **The curve must not be XR:** that is the caller's to check, for every draw.

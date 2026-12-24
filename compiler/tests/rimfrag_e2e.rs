@@ -1,9 +1,8 @@
-//! Our programs of iOS's four rims: that they differ from the captured ones in the registers of the constants alone, and that they are given to iOS's two functions in their state alone, with every condition. Without
+//! Our programs of iOS's four rims: that they differ from the captured ones in the registers of the constants alone, and that they are given in iOS's state alone, with every constant that iOS's functions need. Without
 //! the files these tests say SKIP.
-use smelt_shaderc::ir::{Func, Op};
 use smelt_shaderc::isel::{Blend, BlockWord, ColourState, Made};
 use smelt_shaderc::rimfrag::{self, conditions, Outline, Part};
-use smelt_shaderc::{captured, lower, matrixfrag, passes};
+use smelt_shaderc::captured;
 use std::collections::BTreeSet;
 
 fn local(p: &str) -> std::path::PathBuf {
@@ -38,38 +37,33 @@ fn the_captured_ones_but_for_the_constants() {
     }
 }
 
-/// The function of a pipeline of the list.
-fn function(id: &str) -> Option<Func> {
-    let t = std::fs::read_to_string(local("hybrid/vert/livefrag/matrix.tsv")).ok()?;
-    let b = std::fs::read(local("hybrid/own/air/255d0ba5d72bfedaf4e0e2b4cb80c95c30355cd409dfa9b0ebb7824decb988ad")).ok()?;
-    let l: Vec<&str> = t.lines().find(|l| l.starts_with(id))?.split('\t').collect();
-    let consts: Vec<(u32, u32, Vec<u8>)> = l[2].split(',').filter(|x| !x.is_empty()).map(|x| { let p: Vec<&str> = x.split(':').collect(); (p[0].parse().unwrap(), p[1].parse().unwrap(), (0..p[2].len() / 2).map(|i| u8::from_str_radix(&p[2][2 * i..2 * i + 2], 16).unwrap()).collect()) }).collect();
-    Some(lower::specialize_with(&b, l[1], &consts).and_then(|e| lower::lower(&e)).and_then(|f| passes::optimise(&f)).unwrap())
-}
-
 fn targets(masks: [u8; 3]) -> Vec<(u32, ColourState<'static>)> {
     [("BGRA8Unorm", 2), ("RGBA16Float", 0), ("R32Float", 3)].iter().zip(masks).zip(0..).map(|((&(format, tile_word), write_mask), i)| (i, ColourState { format, blend: None, write_mask, tile_word })).collect()
 }
 
+/// The bytes of buffer 1 that iOS's two modules read and need, as they were read (SOLVER-NOTES: "the four rims"): the floats at 0, 4, 12 and 16 to 31, of the corner those at 32 to 43 too; the matrix; both limits; the
+/// scales; the rims' halves with light, softness, inset and flag; of the two colours their alpha.
+fn needed(of: Outline) -> BTreeSet<u32> {
+    let mut l: BTreeSet<u32> = [0..8, 12..32, 96..140, 148..152, 208..224, 228..246, 254..256, 262..264].into_iter().flatten().collect();
+    if of == Outline::Corner { l.extend(32..44) }
+    l
+}
+
 #[test]
-fn for_the_two_functions_alone() {
-    let (Some(a), Some(b), Some(other), true) = (function("b20a27"), function("80d4bb"), function("89802d"), captured::for_tests()) else { return println!("SKIP: no library, or no $PVRSP/captured") };
-    // both marks at once, for whoever must write them down
-    println!("marks {:016x} {:016x}", matrixfrag::mark(&a), matrixfrag::mark(&b));
-    assert!(rimfrag::select(&other, &targets([15, 0, 0])).is_err());
-    for (f, of) in [(a, Outline::Box), (b, Outline::Corner)] {
-        let (p, c) = rimfrag::select(&f, &targets([15, 0, 0])).unwrap_or_else(|e| panic!("{e}"));
+fn in_their_state_alone_and_with_every_constant() {
+    if !captured::for_tests() { return println!("SKIP: no $PVRSP/captured") }
+    for of in [Outline::Box, Outline::Corner] {
+        let (p, c) = rimfrag::select(of, &targets([15, 0, 0])).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((p.words, p.block.as_slice(), c), (rimfrag::program(of).unwrap(), of.block(), conditions()));
-        for masks in [[0, 15, 0], [15, 15, 0], [7, 0, 0]] { assert!(rimfrag::select(&f, &targets(masks)).is_err()) }
+        for masks in [[0, 15, 0], [15, 15, 0], [7, 0, 0]] { assert!(rimfrag::select(of, &targets(masks)).is_err()) }
         let mut t = targets([15, 0, 0]);
         t[0].1.blend = Some(Blend::PREMUL_OVER);
-        assert!(rimfrag::select(&f, &t).is_err());
+        assert!(rimfrag::select(of, &t).is_err());
         let mut t = targets([15, 0, 0]);
         t[0].1.tile_word = 0;
-        assert!(rimfrag::select(&f, &t).is_err());
-        // Every byte of the buffer that the function reads is given to the program or is a condition.
-        let at = |v: u32| match &f.insts[v as usize].op { Op::Const(c) => c[0].unwrap(), o => panic!("{o:?}") };
-        let reads: BTreeSet<u32> = f.insts.iter().flat_map(|i| match i.op { Op::LoadHalf { binding: 1, offset } => { let b = at(offset); b..b + 2 } Op::LoadBuf { binding: 1, offset } => { let b = at(offset); b..b + 4 } Op::LoadHalf { .. } | Op::LoadBuf { .. } => panic!("another buffer"), _ => 0..0 }).collect();
+        assert!(rimfrag::select(of, &t).is_err());
+        assert!(rimfrag::select(of, &targets([15, 0, 0])[..2]).is_err());
+        // Every byte that iOS's function needs is given to the program or is a condition, and nothing else is either.
         let mut has: BTreeSet<u32> = conditions().iter().flat_map(|c| c.byte..c.byte + c.bits as u32 / 8).collect();
         for w in of.block() {
             has.extend(match *w {
@@ -79,7 +73,6 @@ fn for_the_two_functions_alone() {
                 _ => 0..0,
             });
         }
-        assert_eq!(reads.difference(&has).collect::<Vec<_>>(), Vec::<&u32>::new(), "{of:?}: read by the function, unknown to us");
-        println!("{of:?}: ours alone has the bytes {:?}", has.difference(&reads).collect::<Vec<_>>());
+        assert_eq!(has, needed(of), "{of:?}");
     }
 }
