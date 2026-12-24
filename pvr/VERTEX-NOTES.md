@@ -683,7 +683,7 @@ Shares of the 161,501 draws of run1's UI part. The list is `compiler/examples/vl
 | `primitive_*`, `path_exterior`, `stroke_*` | under 0.1 % each | branches with loads in them, arrays, a switch | open: our lowering refuses them, so whether an encoding is missing as well is not known |
 
 - **A constant times a uniform** takes the constant from the table: no group reads two shared registers in A and B.
-- **Not on the GPU yet:** all of levels 6 and 7.
+- **On the GPU (2026-12-24):** level 6, see the last section. What level 7 adds is not: none of its functions was drawn.
 
 ## 2026-12-24: set4, path blit, path rect and path cubic with our programs on the GPU
 Shadow run, library 678bb734 (own-vert 9b4741c), `SMELT_UI_VERT=5`, session, at most 1000 triangles, iOS's Settings scrolled: 332 of 332 passes EQUAL, 1,444 of 1,502 draws ours.
@@ -740,6 +740,7 @@ temporaries, as the vendor. A product used once is one operation with its sum, a
   cannot see a wait that is missing.
 - So every way a group follows another in it was looked for in 1,946 programs of ours and 262 of iOS's, with no scheduling bit on either: a compare right before its select 295 times in ours, a result
   read by the next group in ours in 5 of 7 kinds. A clamped fused result read by the next group (3 places) stands in iOS's alone, 18 times.
+- `cappath2` (`pvr/sh/gencapcub.py`, 51 shaders of ours, compile only, predictions 4cdd741c.., not run) asks for the three combinations named next.
 - Three operand combinations (a clamped difference of two registers, a clamped fused sum with C or A negative) stand in no capture of ours, only each field of them.
 - **Not drawn yet.** What would show it: a shadow run with this program switched on, for path blit carries colour 2 into colour 0. No capture package can.
 
@@ -752,3 +753,13 @@ not in it, so there is no program of the vendor's to hold ours against.
 
 **Mistakes on the way:** `801276aa` was first called iOS's alone; 55 captures of ours have it (only learn8 had been searched). Bit 65 was first read as "keeps place 1": 2,640 live groups said no.
 `fdec.py` passes over bits 23, 41 and 64 to 69 without a word: "every group decodes" does not mean that every bit is explained.
+
+## 2026-12-24: levels 6 and 7 on the GPU, and why `plane__vertex` and `mask__vertex` never come
+Shadow runs, library 2324aa6c: set6 (level 6) 187 of 187 passes EQUAL, 1,034 of 1,034 draws ours; set7 (level 7) 342 of 342, 1,950 of 1,950; home1 (level 7, page drags) 172 of 172, 972 of 972.
+- **Shown:** level 6's `displayPresentVertex`, in 20 passes of set6.
+- **Not shown:** all that level 7 adds (the table by vertex, integers by instance). Its functions were not drawn, so set7 and home1 say of level 7 only that it does no harm.
+- **It is not the screen.** The functions are RenderBox's (`RB::`, what SwiftUI draws pictures with; library 88b0364a). In run1 it draws in frames 0 to 250 (the start and the first home screen) and 1600 to
+  2100 (page drags and the folder), 20 to 484 draws in 100 frames, and nothing while the screen rests. home1 dragged pages.
+- **It is the attachments.** In run1 every pipeline of RenderBox has MTLPixelFormat 105 as colour 1 (colour 0: 542, 80, 115, 65, 550), and nobody else has it. Our UI passes know (80), and (80, 115, 55):
+  the logs refuse the rest as `ui-attachments`, with [(80), (105), (80)] as the example, 224 times in set7 and 323 in home1. `mask__vertex` comes with 542 as colour 0 alone.
+- So no screen can show level 7 until such passes are taken. More passes wait for format 542 as a texture (`ui-texture-format:542`): 3,904 in home1, 1,234 in set7.
