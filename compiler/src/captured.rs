@@ -8,13 +8,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Name, words, [`sum`]. The captures: twins4 `plain_cs_xr_f_bl`, `plain_cs_xr_f`, `plain_dither_xr_f_bl`, `plain_dither_xr_f`, `plain_dither_cl_xr_f_bl`; the pieces: capkeep `cp_k1`, `rr_k1`.
-pub const PROGRAMS: [(&str, usize, u64); 7] = [
+/// Name, words, [`sum`]. The captures: twins4 `plain_cs_xr_f_bl`, `plain_cs_xr_f`, `plain_dither_xr_f_bl`, `plain_dither_xr_f`, `plain_dither_cl_xr_f_bl`; capblur4 `e_p_w_s`; the pieces: capkeep `cp_k1`, `rr_k1`.
+pub const PROGRAMS: [(&str, usize, u64); 8] = [
     ("rounded-product-blended", 63, 0x2599_c5e2_1e7a_9dda),
     ("rounded-product", 62, 0xc117_d0db_24d3_bd62),
     ("dither-blended", 161, 0xb6b8_0862_f9a0_c8ac),
     ("dither", 158, 0x2e52_1d7e_61b4_3be8),
     ("dither-clamped-blended", 170, 0x457d_ae84_dab1_e2ce),
+    ("blur-down", 199, 0xed92_71ac_f993_99d5),
     ("copy-unpack", 6, 0xcee5_414d_724f_ed1a),
     ("shape-unpack", 2, 0x4bc4_a4b1_31c5_d094),
 ];

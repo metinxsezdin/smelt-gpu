@@ -460,17 +460,22 @@ mod gpu {
         /// sent, and the next job may be; anything else is the end.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn kick_beside(&mut self, desc: &Desc, job: &Snapshot, ta: Vec<u32>, textures: &[(u64, Arc<crate::pvrexec::HostRegion>)],
-            texels: &[crate::uisession::Texels], into: Option<i32>, before: Option<(&[u8], usize)>, ask: Option<&crate::uisession::Ask>) -> Result<Kicked, Step> {
+            texels: &[crate::uisession::Texels], into: Option<i32>, landing: Option<&crate::uisession::Landing>, before: Option<(&[u8], usize)>, ask: Option<&crate::uisession::Ask>) -> Result<Kicked, Step> {
             let start = Instant::now();
             let unsent = |r: Result<crate::pvrexec::Timing, ExecError>| match r {
                 Err(e) if e.unsent() => Err(Step::Refuse(match e { ExecError::Late(why) | ExecError::Overlap(why) => why, e => format!("{e:?}") })),
                 r => Ok(r),
             };
             if crate::uisession::on() {
-                let fill = into.is_none().then_some(UNWRITTEN);
-                let before = before.filter(|_| into.is_none()).map(|(rows, row)| (rows, row, 4 * desc.row_pixels() as usize));
-                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, texels, into, ask, pixels: false, host: None });
+                // What another driver's memory holds before the job is its maker's affair.
+                let own = into.is_none() && landing.is_none();
+                let fill = own.then_some(UNWRITTEN);
+                let before = before.filter(|_| own).map(|(rows, row)| (rows, row, desc.target.bytes_per_pixel() as usize * desc.row_pixels() as usize));
+                let r = self.exec.run_ui_beside(desc, job, fill, before, crate::uisession::Beside { ta: &ta, textures, texels, into, landing, ask, pixels: false, host: None });
                 return self.answer(unsent(r)?, start, Instant::now());
+            }
+            if landing.is_some() {
+                return Err(Step::Refuse("ui-session: a landing, and no session".into()));
             }
             if !texels.is_empty() {
                 return Err(Step::Refuse("ui-session: texels to keep, and no session".into()));
@@ -478,7 +483,7 @@ mod gpu {
             if into.is_none() {
                 self.exec.fill_target(UNWRITTEN).map_err(|e| Step::Fault(format!("{e:?}")))?;
                 if let Some((rows, row)) = before {
-                    self.exec.write_target(rows, row, 4 * desc.row_pixels() as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
+                    self.exec.write_target(rows, row, desc.target.bytes_per_pixel() as usize * desc.row_pixels() as usize).map_err(|e| Step::Refuse(format!("ui-load: {e:?}")))?;
                 }
             }
             let r = self.exec.run_replay_to(desc, job, &Replay { ta, ..self.replay.clone() }, textures, into, ask);
