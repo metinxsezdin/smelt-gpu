@@ -1721,13 +1721,12 @@ impl Worker {
             let Some(at) = &mut self.used[i] else { return no("ui-room", "one of its pipelines made room for others since") };
             *at = Instant::now();
         }
-        // Where gpu-host has its frame threads, as our screen threads; to see what the core is worth.
-        crate::cpu::place_as("smelt-ui", crate::ways::CPU.on());
         #[cfg(feature = "turn")]
         if let Some(turn) = t.record.turn.clone() {
             return self.in_turn(t, &turn);
         }
         uisession::begin();
+        crate::cpu::place_as("smelt-ui", crate::ways::CPU.on());
         let buffers = t.buffers.clone()?;
         if let Some(one) = p.one { uichain::check(one, &p.draws, |i| fragment(&p.pipelines[i]), &buffers)? }
         let until = Instant::now() + COPY_FOR;

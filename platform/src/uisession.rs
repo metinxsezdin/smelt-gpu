@@ -361,6 +361,8 @@ struct Slot {
     held: BTreeMap<u64, Held>,
     contexts: (Vec<u32>, Vec<u32>),
     image: (u64, u64),
+    /// Memory behind a partial render, for the jobs that name it (3D +0x220): address, bytes and the kernel's object. It goes with the connection.
+    spill: Option<(u64, u64, smelt_kmd::SpillBuffer<'static>)>,
     /// Its own target. None: every job of it brings one ([`Beside::into`]), which is in the address space while that job runs.
     target: Option<Arc<HostRegion>>,
     into: Option<Buffer<'static>>,
@@ -569,9 +571,17 @@ impl Session {
             return Err(ExecError::Region(format!("a job of {bytes:#x} bytes (at most {JOB_MOST:#x})")));
         }
 
+        let spills = spill(&d, j.snap)?;
+        if let Some((va, len)) = spills
+            && let Some(at) = j.snap.bufs.iter().chain(self.rest.iter()).map(|b| (b.va, 4 * b.words.len() as u64)).chain(textures.iter().map(|t| (t.va, t.len))).chain([(d.layout.image, d.layout.image_size)])
+                .find(|b| b.0 < va + len && va < b.0 + b.1)
+        {
+            return Err(ExecError::Overlap(format!("{:#x}+{:#x} lies over the memory behind a partial render", at.0, at.1)));
+        }
+
         let places = job::places(&d, j.snap);
         let i = loop {
-            let fits = |s: &Slot| Arc::ptr_eq(&s.rest, &self.rest) && s.target.is_some() == own && !s.held.iter().any(|(a, h)| under(*a, 4 * h.words.len() as u64).is_some()) && s.contexts.0 == *frag && s.contexts.1 == *geom && s.image == (d.layout.image, d.layout.image_size) && s.ground.hidden == places && s.takes(j.snap, j.changes.as_ref());
+            let fits = |s: &Slot| Arc::ptr_eq(&s.rest, &self.rest) && s.spill.as_ref().map(|m| (m.0, m.1)) == spills && s.target.is_some() == own && !s.held.iter().any(|(a, h)| under(*a, 4 * h.words.len() as u64).is_some()) && s.contexts.0 == *frag && s.contexts.1 == *geom && s.image == (d.layout.image, d.layout.image_size) && s.ground.hidden == places && s.takes(j.snap, j.changes.as_ref());
             // Its target is sampled by a job on its way, or holds another's picture that is still wanted: it cannot be drawn into, nor go.
             let lent = |s: &Slot| s.target.as_ref().is_some_and(|t| self.slots.iter().any(|o| {
                 matches!(o.state, State::Laid(..) | State::Flying(..)) && o.source.as_ref().is_some_and(|x| Arc::ptr_eq(&x.1, t)) || !matches!(o.state, State::Free) && o.onto.as_ref().is_some_and(|x| Arc::ptr_eq(x, t))
@@ -731,7 +741,7 @@ impl Session {
         let busy = self.slots.iter().any(|s| matches!(s.state, State::Flying(..)));
         // Those still on their way; the others are done.
         let wait: Vec<&smelt_kmd::Fence> = self.slots.iter().filter_map(|s| match &s.state { State::Flying(n, f, _) if after.contains(n) => Some(&f.d3), _ => None }).collect();
-        let r = self.slots[i].ground.kick(&d, &d3, &ta, self.slots[i].jobs + 1, &wait, file.as_ref().map(|f| f.as_fd()));
+        let r = self.slots[i].ground.kick(&d, &d3, &ta, self.slots[i].jobs + 1, &wait, file.as_ref().map(|f| f.as_fd()), self.slots[i].spill.as_ref().map(|m| &m.2));
         let s = &mut self.slots[i];
         match r {
             Ok(f) => {
@@ -840,9 +850,15 @@ impl Slot {
         // (0x10000 bytes at 780x1740, right behind the TA's). `Layout::extra` is that buffer.
         let extra = (settings.tails && d.layout.extra_size != 0).then_some(d.layout.extra);
         let tails = extra.and_then(|a| ground.bufs.iter().find(|b| b.va() == a));
-        let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), target, into: None, brought: vec![], tails,
+        let mut s = Slot { number, settings, ground, held: BTreeMap::new(), contexts: (frag.to_vec(), geom.to_vec()), image: (d.layout.image, d.layout.image_size), spill: None, target, into: None, brought: vec![], tails,
             dirty: CONTEXT_PAGES.into_iter().chain(OLD_TAIL_PAGES.into_iter().filter(|_| tails.is_none())).collect(), next: 0, jobs: 0, used: 0, rest: rest.clone(), last: None, trust: true, source: None, host: None, clean: false, onto: None, drawn: 0, ends: None, unlooked: None, waited_for: false, behind: None, state: State::Free };
         let le = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        if let Some(m) = spill(d, snap)? {
+            match smelt_kmd::SpillBuffer::new(s.ground.mem, m.0, m.1) {
+                Ok(b) => s.spill = Some((m.0, m.1, b)),
+                Err(e) => { std::mem::forget(s); return Err(kmd(e)) }
+            }
+        }
         let r = s.hold(rest, clear).and_then(|()| s.hold(&snap.bufs, clear)).and_then(|()| s.ground.contexts(&le(frag), &le(geom), tails.map_or(Ground::OLD_TAILS, |b| b.va())).map_err(kmd)).and_then(|()| {
             if rest.iter().chain(&snap.bufs).any(is_ts) {
                 s.ground.heap = Some(smelt_kmd::TextureStateHeap::new(s.ground.mem).map_err(kmd)?);
@@ -1225,6 +1241,13 @@ impl Slot {
         }
         r
     }
+}
+
+/// The memory behind a partial render that a job's 3D command says it has: address and bytes.
+fn spill(d: &Desc, snap: &Snapshot) -> Result<Option<(u64, u64)>, ExecError> {
+    if snap.parts.get("3D").and_then(|w| w.get(0x220 / 4)).is_none_or(|w| w & crate::kickopts::HAS_SPILL == 0) { return Ok(None) }
+    let m = crate::kickopts::spill(d.target.width, d.target.height).map_err(ExecError::VendorData)?;
+    Ok(Some((m.va, m.size)))
 }
 
 /// `len` bytes of pages of our own for a target.
@@ -1869,7 +1892,9 @@ pub(crate) mod tests {
         pub(crate) memory: BTreeMap<u64, Vec<u8>>,
         maps: BTreeMap<u64, (usize, usize)>,
         ta: Vec<u8>,
-        d3: Vec<u8>,
+        pub(crate) d3: Vec<u8>,
+        /// The memory behind a partial render: its object, 0 for none.
+        pub(crate) spill: u64,
         /// The kicks the kernel was told to wait for.
         after: Vec<usize>,
         done: bool,
@@ -1953,7 +1978,7 @@ pub(crate) mod tests {
                     let (maps, n) = (self.maps(), w.kicks.len());
                     assert_eq!((offset_of!(abi::InRender, check_ta), i32(offset_of!(abi::InRender, check_3d))), (176, u32::MAX));
                     let after = match i32(offset_of!(abi::InRender, check_ta)) as i32 { -1 => vec![], fd => w.open.get(&fd).expect("an open fence").clone() };
-                    w.kicks.push(Kick { connection: self.me, memory: maps.iter().map(|(va, m)| (*va, copy(*m))).collect(), maps, done: false, after,
+                    w.kicks.push(Kick { connection: self.me, memory: maps.iter().map(|(va, m)| (*va, copy(*m))).collect(), maps, done: false, after, spill: i(offset_of!(abi::InRender, msaa)),
                         ta: cmd(offset_of!(abi::InRender, cmd_ta), offset_of!(abi::InRender, size_ta)),
                         d3: cmd(offset_of!(abi::InRender, cmd_3d), offset_of!(abi::InRender, size_3d)) });
                     w.log.push(("kick", n));
@@ -2171,7 +2196,7 @@ pub(crate) mod tests {
                     kept.exec.run_ui_beside(&slim.desc, &slim.job.snap, (!into).then_some(0x5a), before, Beside { ta: &slim.ta, textures: &textures, into: fd, ..Beside::default() }).unwrap();
                 }
                 let (a, b) = (a.lock().unwrap(), b.lock().unwrap());
-                let empty = |k: &Kick| Kick { memory: k.memory.iter().map(|(va, m)| {
+                let empty = |k: &Kick| Kick { spill: k.spill, memory: k.memory.iter().map(|(va, m)| {
                     // The ends of the program areas, which a slim job leaves out, are zeros.
                     let n = if code(*va) { m.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1) } else { m.len() };
                     (*va, m[..n].to_vec())
@@ -2542,6 +2567,66 @@ pub(crate) mod tests {
         w.lock().unwrap().dead = true;
         assert!(chain(1, &base, &pipes, &a, &other, Link::Samples(1), None, 0x5a).unwrap_err().contains("Hang") && k.exec.hung());
         w.lock().unwrap().clear();
+    }
+
+    /// `SMELT_UI_SPILL`: a job has the memory behind a partial render as the vendor's has it, in two words of the 3D command, its image state and its store program, and is otherwise the same job; its
+    /// kick hands the memory over, whether the job was made anew or kept; and a job without it never goes into a slot that has it, nor the other way round.
+    #[test]
+    fn a_partial_render_has_memory_behind_it() {
+        let Some((dir, base, pipes, passes)) = crate::uipass::tests::recorded() else { return println!("SKIP: no pm4 or grabs") };
+        let (k, w) = kicker(&dir, &base);
+        k.exec.ui_with(Settings { slots: 2, tails: true, look: false, append: false, timelines: false, fences: false });
+        let mut maker = maker::TestMaker::new(&base);
+        k.exec.ui_rest(maker.rest.clone());
+        // One that loads among them, and one with nothing to draw.
+        let is = |load: bool| passes.iter().filter(move |p| p.1.format == crate::uipass::BGRA8 && p.1.load == load);
+        let none = is(false).next().map(|p| ("no draw".to_string(), crate::uipass::Ui { draws: vec![], pipes: vec![], buffers: vec![], textures: vec![], samplers: vec![], undefined: false, ..p.1.clone() }));
+        let few: Vec<_> = is(false).take(2).chain(is(true).take(1)).cloned().chain(none).collect();
+        assert!(few.len() > 2);
+        let want = crate::kickopts::spill(780, 1740).unwrap();
+        crate::uikeep::ON.set(true);
+        for (name, ui) in &few {
+            let mut both = Vec::new();
+            for on in [false, true, false, true, true] {
+                crate::uipass::SPILL.set(Some(on));
+                let m = maker.make(&base, &k, &pipes, ui, None, &crate::uipass::Outside::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+                k.exec.run_ui_beside(&m.desc, &m.job.snap, Some(0x5a), None, Beside { ta: &m.ta, ..Beside::default() }).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                let mut w = w.lock().unwrap();
+                let kick = w.kicks.last_mut().unwrap();
+                assert_eq!(kick.spill != 0, on, "{name}");
+                let word = |b: Vec<u8>| b.chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect::<Vec<_>>();
+                let there = |va: u64, n: usize| word(at(&kick.memory, va, 4 * n).unwrap());
+                let (state, store) = (there(want.state.0, 8), there(want.store.0, 4));
+                assert_eq!((state == want.state.1, store == want.store.2, store == want.store.1), (on, on, !on), "{name}");
+                kick.memory.clear();
+                drop(w);
+                both.push((on, m.job.snap.clone()));
+                maker.done(m.job.snap);
+            }
+            // Where nobody makes that memory such a job is refused.
+            assert_eq!([&both[0], &both[1]].map(|b| crate::kickopts::homeless(&b.1).is_some()), [false, true], "{name}");
+            // The same way twice is the same job; the other way it is another in those words alone.
+            assert!(both[0].1.bufs == both[2].1.bufs && both[1].1.bufs == both[3].1.bufs && both[3].1.bufs == both[4].1.bufs, "{name}");
+            let (a, b) = (&both[0].1, &both[1].1);
+            let mut other = BTreeSet::new();
+            for (x, y) in a.bufs.iter().zip(&b.bufs) {
+                assert_eq!((x.va, x.words.len()), (y.va, y.words.len()));
+                other.extend(x.words.iter().zip(&y.words).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| x.va + 4 * i as u64));
+            }
+            let within = |v: u64| (want.state.0..want.state.0 + 32).contains(&v) || (want.store.0..want.store.0 + 16).contains(&v);
+            assert!(!other.is_empty() && other.iter().all(|v| within(*v)), "{name}: {other:x?}");
+            let d3: Vec<usize> = a.parts["3D"].iter().zip(&b.parts["3D"]).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| 4 * i).collect();
+            assert!(d3.iter().all(|o| [0x1f0, 0x220].contains(o)) && d3.contains(&0x220), "{name}: {d3:x?}");
+            // What a tool makes of a recorded job is that job.
+            let mut laid = a.clone();
+            want.lay(&mut laid).unwrap();
+            assert!(laid.bufs == b.bufs && laid.parts == b.parts && want.lay(&mut laid).is_err(), "{name}");
+        }
+        crate::uikeep::ON.set(false);
+        crate::uipass::SPILL.set(None);
+        let c = maker.shelf.counts.borrow();
+        assert!(c.patched > 0 && !maker.shelf.over, "{}", maker.shelf.line());
+        w.lock().unwrap().kicks.clear();
     }
 
     /// What the CPU does for a pass that reads little (under 0.7 MB), on this machine: each such recorded pass 12 times, its memory given back or not.

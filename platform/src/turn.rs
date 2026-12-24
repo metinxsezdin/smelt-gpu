@@ -213,6 +213,7 @@ thread_local! {
 fn begin() {
     STEPS.set((Some(std::time::Instant::now()), vec![]));
     crate::uisession::begin();
+    crate::cpu::place_as("smelt-ui", crate::ways::CPU.on());
 }
 
 /// The step `name` of this thread's turn ends here.

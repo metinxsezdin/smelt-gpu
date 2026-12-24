@@ -611,6 +611,12 @@ In a turn it holds three things: each buffer of the pass, whole, into memory of 
 **The description was no small part either** (measured on the Mac, 29 recorded passes, 6 pipelines at the median): each pipeline brought the process's three sampler arrays along by value, 192 KB each, so 1.15 MB a pass, 92 to 95 us of copying there. They are shared since; the pipelines' clones cost 4 us now. A pass of Settings has up to 16 pipelines, 3 MB. That, too, fits what the logs show.
 **Changed:** such a texture has no texels at all now, as the kept copies have had none before. If a job were to take them from its own memory after all, `uipass::image` refuses it for their number; until now it would have drawn zeros. The lap is three now: `buffers`, `textures`, and `copies` for what is left. *Expected on the phone:* `buffers` 50 to 120 us, `textures` under 10, `copies` 20 to 100. (Written before the sampler arrays were found; with them shared `copies` should be under 30.) If the sum stays over 300, the zeros were not it.
 
+**On the phone** (fresh1, 2026-12-24, 172 dry turns with a job, passes far apart; 10 %, median, 90 %): `buffers` 160, **307**, 501 us; `textures` 4, 18, 84; `copies` 17, 52, 2,117. Together some 380 against step3k's 1,188 (not the same passes), so the zeros and the sampler arrays were the larger part. `buffers` is three to six times what I expected. Hostbuf copied 393 KB in 65 us, warm and into memory that was there; here each buffer goes into fresh memory, whose page faults are my guess. The 2 ms of `copies` at 90 % are not explained.
+
+### Buffers in place, before the code (2026-12-24)
+
+By the rule set beforehand (not worth it under 60 us) it is worth building. *Expected,* on a thread as cold as fresh1's: `buffers` under 60 us (the clean by hand, reading the indices); `build` some 100 less and `write` some 150 less, for the same bytes are copied once more into the job and once more into the slot. 450 to 500 us a pass in all. **Dead** if the three together save less than 200.
+
 ### What a job costs in front of its 3D, and what its 3D costs (from logs, 2026-12-24)
 
 - **Alone,** some 350 us go from the kick's return to the TA's end, whatever the pass. **In a row** they go beside the 3D of the one before: in vkw3 the TAs of four jobs kicked together ended within 16 us of each other, the 3Ds 430 to 490 us apart.
@@ -618,32 +624,18 @@ In a turn it holds three things: each buffer of the pass, whole, into memory of 
 
 - **The vendor's small passes** (vtimes1, 2026-12-24, `hybrid/sources/chains.py`; 2,303 command buffers with a time for each pass). A small pass costs 226 to 254 us in a row of two to eight, whatever its size: 256 for 8x9, 268 for 64x28, 168 for 512x224. In a command buffer the passes lie end to end (the whole is 1.16 times their sum), so this is time that goes by, and nearly none of it is pixels. The same 8x9 took 12 us at the least, 64 at 10 %, 256 at the median; the clock explains a factor of 2.8 at most (396 to 1,094 MHz), so part of it is waiting: how much, these figures do not say. At 90 pictures a second and more: 24.5 passes, 7.11 ms of the GPU a picture, 292 us a pass.
 
-**For the landing,** where the target is ours to size: cut to the pass, a level of a blur chain would clear and store its own tiles alone, 1 to 28 of them against 1,375 for 8x9 to 224x112. If the package `sizes` shows what is expected (30 to 130 us a job in a row, against 270 to 450), a chain of six levels would cost the GPU some 0.2 to 0.8 ms and not 1.6 to 2.7. Supposed until it ran; Vulkan's copy out of the landing comes on top.
+**`sizes` ran** (2026-12-24 14:43, iOS off, 396 MHz throughout, 108 submits, every picture right). A job in a row, each in an address space of its own, medians: 8x9 FULL **395 us** (270 to 450 expected), 8x9 CUT **185** (30 to 100 expected), 224x112 CUT **324** (40 to 130 expected). CUT over FULL 0.47: what is cleared and stored is what a small pass pays for in a shadow run, some 210 us for 1,375 tiles. **My expectation for the cut jobs was wrong:** I had taken the 3D alone, 43 us, for the price in a row.
+- **There is a floor of some 150 us a job.** 8x9 is one tile. What it is made of is not measured. (hostbuf's 43 us from a TA's end to its 3D's say nothing here: each of those jobs was waited for, so what lies between two hides in front of the TA; pointed out by the agent for the GPU's time.) Against the change of address space speaks that the vendor, in ONE address space, pays about as much: 64 us for 8x9 at 10 % and 256 at the median, at clocks up to 2.8 times ours.
+- **224x112 costs 139 us more, and that is not its tiles:** 28 tiles against one, when 1,375 cost 210. Its pixels do: 25,088 of a blur, some 5.5 ns each.
+- The single distances jump (2 to 515 us): two ends often come in one go. A row's sum over five is steadier: 152 to 226 us for 8x9 CUT.
 
-**After vtimes1** the 30 to 130 us stay what I expect of the 3D of a cut target, but they are not a price in a row that anyone has shown for such a chain: the vendor does not come near it (240). Ours can only where the geometry of the next pass goes beside the 3D of the one before, as in vkw3, whose passes did not read each other. `sizes` tells the 3D alone and in a row. **Bar for the landing:** at 130 or less in a row a chain of six takes under 0.8 ms against the vendor's 1.4; at 240 it saves the GPU nothing, and the copy out comes on top.
+**For the landing** (the bar was: up to 130 a pass it saves, at 240 nothing): a chain of six levels costs us 185 to 324 a pass, 1.1 to 1.9 ms, against the vendor's 1.4 and our 2.4 into the full size. So by the GPU's time the cut landing is worth it against our own full-size one, and no gain against the vendor. A gain needs the floor to go. **The question that decides** is what of the floor is the address space. A slot has one job at a time, for all jobs lie at the same addresses; two in one address space would need a second set of places for everything a job has. Before that is built, the vendor's driver is asked without a job of ours: rows of six passes, from one device and from two in turn, iOS off, at 396 MHz (`pvr/GPU-TIME-NOTES.md` section 5 on that agent's branch has the arms). **Bars:** two devices 80 us a pass over one: the second set of places is worth building. Within 30: it is the price of a pass, and only fewer passes help. Nothing is built before that run.
 
-### The making off the one thread, and at the commit (by reading, 2026-12-24)
+### Memory behind a partial render: `SMELT_UI_SPILL=1` (2026-12-24, asked for by the coordinator, not on the phone)
 
-What the row on threads needs (section 10 on branch `landing`: two threads, the kept passes, asks and kicks on one, what is made anew on the other).
-
-| bound to one thread today | by nature? |
-|---|---|
-| the order of the kicks, which job a slot has, what a slot holds (`uisession::Session`, under the executor's lock) | yes: one thread lays and kicks. A maker needs none of it |
-| one turn at a time (`uilive`'s `Turn`, iDroid's `another-open`) | iDroid's is: two command buffers' turns could wait for each other. Ours, one pass at a time, is habit: up to four turns may be open in ONE command buffer |
-| the pipelines' table and the placed programs (`Worker::made`, `Pipes`) | their addresses are the session's: one table. Making only reads it; compiling and `make_room` write. A lock for reading, and `Programs::stamp` looked at again before the kick, since a pipeline may have made room meanwhile |
-| where iOS's pictures lie (`uishared`'s `PLACES`) | the place is every slot's (`Brought`: another picture at an address takes the old one's place). Two tables would be right, but would map anew all the time: one behind a lock, or two windows |
-| what a job wrote (`uipool`'s `WORK`, `LENT`) | the list belongs to the thread that made the job; `changes()` must be asked there and go with the job. **Asked on another thread it knows nothing of the job** |
-| the pools (`POOL`), the maker (`MAKER`), the shelf of kept jobs | habit. Memory must go back to the thread it came from (`done`), or the one pool grows and the other is empty. The shelf stays with the thread that patches |
-| the steps (`LAPS`, `STEPS`), `ways` | habit; they must go with the job, or the line lacks the maker's part |
-
-**What is not final at the commit:**
-1. *Buffers that the GPU writes* (a compute pass or a blit of iOS's before the pass; vtimes1 has 70 compute passes among 12,965). `RecBuffer::bytes` reads what is there now. Such a pass must wait for the signal; whether a buffer has work on its way that writes it only iDroid knows, and it does not tell us today.
-2. *A command buffer that waits for an event the app signals from the CPU:* until then the app may still write, by Metal's rules. Refused at the commit, made at the signal.
-3. *Copies of sources* (`Late`): the turn's own copy comes with the signal. Only passes whose pictures are all in place or kept.
-4. *Whether the turn holds.* It is asked right before the kick, as now. A job that is laid and not kicked must give its slot back, and the oldest laid job is the next one kicked.
-5. The pictures' contents are not read in the making, and may change until the signal.
-
-So the making needs of iDroid: a call at the commit, and with it a word for 1 and 2. **Order:** the kept job on the one thread; the making at the commit on the same thread; then the second thread.
+The session's jobs named an address with nothing behind it. With the switch each slot makes the vendor's buffer when it is made (its own: an address space of one connection is not another's): 32 MiB of addresses, which the kernel backs only when the firmware asks, three calls to the kernel, once. A job differs in two words of the 3D command, its image state and its store program; its kick hands the buffer over. For every pass into BGRA8 of 780x1740 or 832x1792; the vendor does it with a depth buffer (capui2 `d_780x1740`, `d_832x1792`) and without a draw (capempty `e_780x1740`), too. A job that names this memory is refused on any other path (`kickopts::homeless`).
+**What nothing shows yet:** no job of ours with this buffer has drawn. The kick series of 2026-12-23 was dropped with it as without (the scissors' table was the reason), and what drew with one were the vendor's own jobs. So first with iOS off: recorded passes of ours, clearing and loading, EQUAL. And no partial render was ever seen, so no bound rests on it: 4,000 triangles stand on `Load::fits` alone.
+`uireplay::cut` refuses jobs dumped with the switch on: it looks for the old address in the store program.
 
 ### vkl5, and an end to the gauge
 
