@@ -31,6 +31,7 @@ use crate::iosgpu::{assemble_in, IosBase};
 use crate::manydraws::{self, Arena, Compiled, Programs};
 use crate::{uimips, uipool};
 use crate::pvrexec::{pass_limit_n, MAX_IOS_DRAWS_PER_PASS, MAX_TRIANGLES_PER_PASS};
+use crate::pvrexec::DEPTH_AT;
 use crate::pushbind::{self, Bound, Handle, Kind, Push, Stage};
 use crate::vcown::{VendorFound, SAMPLER_ARRAYS};
 
@@ -114,6 +115,8 @@ pub struct Pipe {
     pub told: Option<String>,
     /// Our vertex program, likewise (`uivert`).
     pub vert: Option<Arc<crate::uivert::Placed>>,
+    /// The 0xed entry its lines use, if they have one ([`Pipes::lines`]).
+    pub lines: Option<u32>,
 }
 
 /// See [`Pipes::print`].
@@ -158,7 +161,7 @@ impl Pipes {
     pub fn print(&self, pipe: &Pipe) -> Option<Print> {
         use sha2::Digest;
         // No `..`: a new field has to be put in here, too. `told` is a name for the log alone.
-        let Pipe { push, compiled, needs, planes, samplers, colour0, own, told: _, vert } = pipe;
+        let Pipe { push, compiled, needs, planes, samplers, colour0, own, told: _, vert, lines } = pipe;
         let mut h = sha2::Sha256::new();
         let mut words = |va: u64, w: &[u32]| {
             h.update(va.to_le_bytes());
@@ -179,8 +182,26 @@ impl Pipes {
         }
         needs.iter().for_each(|(va, w)| words(*va, w));
         samplers.iter().for_each(|b| words(b.va, &b.words));
-        h.update(format!("{push:?} {compiled:?} {planes:?} {colour0:?} {own:?} {vert:?}"));
+        h.update(format!("{push:?} {compiled:?} {planes:?} {colour0:?} {own:?} {vert:?} {lines:?}"));
         Some(h.finalize().into())
+    }
+
+    /// Gives `pipe` an entry of the 0xed table for its lines, beside the one its triangles use: bits 8 and 9 of word 2 are 2 there, where a triangle's are 1
+    /// (capui2 and capui7: 20 captures of lines, with 3 programs; everything else in it is the same). Programs whose triangles have another value there, those
+    /// that sample with a bias, were not captured with lines.
+    pub fn lines(&mut self, pipe: &mut Pipe) -> Result<(), String> {
+        if pipe.own.is_some() {
+            return Err("refused: ui-lines: the pixel program is ours, and has no such entry".into());
+        }
+        let at = IND + 16 * (pipe.compiled.pipeline.state.ed & 0xfff) as u64;
+        let e = self.programs.blocks.iter().find(|b| b.0 == at).and_then(|b| b.1.first_chunk::<4>()).ok_or("refused: ui-lines: the entry is not placed")?;
+        if e[2] >> 8 & 3 != 1 {
+            return Err(format!("refused: ui-lines: no lines were captured with an entry of {:08x}", e[2]));
+        }
+        let to = self.programs.place_entry([e[0], e[1], e[2] ^ 0x300, e[3]])?;
+        pipe.compiled.places.push(to);
+        pipe.lines = Some(((to - IND) / 16) as u32);
+        Ok(())
     }
 
     /// `pipe` is used no more: others may get its programs' room.
@@ -215,7 +236,7 @@ impl Pipes {
         if p.fetch.bindings.len() != push.bindings.len() {
             return Err(format!("refused: the vertex program fetches {} buffers, the pipeline describes {}", p.fetch.bindings.len(), push.bindings.len()));
         }
-        Ok(Pipe { push, compiled, needs, planes, samplers: f.samplers.clone(), colour0: f.colour0, own: None, told: None, vert: None })
+        Ok(Pipe { push, compiled, needs, planes, samplers: f.samplers.clone(), colour0: f.colour0, own: None, told: None, vert: None, lines: None })
     }
 }
 
@@ -331,11 +352,107 @@ impl Reload {
     }
 }
 
+/// Depth32Float_Stencil8, the one format of a depth and stencil buffer that was captured with colours behind colour 0.
+pub const DEPTH_STENCIL: u64 = 260;
+
+/// The depth and stencil buffer of a pass, cleared and not stored: the clear depth's bits and the clear stencil value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Depth {
+    pub clear: u32,
+    pub stencil: u8,
+}
+
+/// The 3D command's words of a depth and stencil buffer: (offset, the bits they are, the words). capui1 `z_*`, capui2 `d_*`, `f_*`: 11 sizes; +0x34 of
+/// 0, 0.25, 0.5 and 1.0, +0x38 of 0, 1, 90 and 255.
+fn depth_words(target: (u32, u32), d: Depth) -> Vec<(usize, u32, u32)> {
+    let (wp, hp) = (target.0.next_power_of_two(), target.1.next_power_of_two());
+    let sides = (wp.trailing_zeros() as u64) << 24 | (hp.trailing_zeros() as u64) << 29 | 0x40_0000;
+    let (lo, hi, bytes) = (DEPTH_AT.0 as u32, (DEPTH_AT.0 >> 32) as u32, wp * hp * 8);
+    let mut v = vec![(0x34, !0, d.clear), (0x38, 0xff, d.stencil as u32), (0x60, !0, 0x46_0000)];
+    v.extend([0xb8, 0xc0, 0xc8, 0xd0].into_iter().flat_map(|o| [(o, !0, lo), (o + 4, !0, hi)]));
+    v.extend([(0xe0, !0, sides as u32), (0xe4, !0, (sides >> 32) as u32), (0xe8, !0, target.1 - 1), (0xec, !0, target.0 - 1)]);
+    v.extend([(0x220, 0x180, 0x180), (0x224, !0, bytes), (0x228, !0, bytes)]);
+    v
+}
+
+/// What a draw asks of depth and stencil, as its state items have it (capui2 `d_*`, 215 of 215 draws): the bits [`Test::ITEM1`] of item 1, and
+/// items 2 and 4, which are the same, with the stencil test on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Test {
+    pub item1: u32,
+    pub stencil: Option<u32>,
+}
+
+impl Test {
+    /// The reference, the depth comparison, and "depth is not written".
+    const ITEM1: u32 = 0x002e_00ff;
+    /// No test, nothing written: what every pipeline is compiled with.
+    pub const NONE: Test = Test { item1: 0x002e_0000, stencil: None };
+    /// The stencil test that lets all through and changes nothing.
+    const ALWAYS: u32 = 7 << 25 | 0xffff;
+
+    /// Metal's numbers, which are the hardware's. `stencil`: comparison, stencil failure, depth failure and pass operation, read and write mask.
+    pub fn new(compare: u32, write: bool, stencil: Option<[u32; 6]>, reference: u32) -> Option<Test> {
+        let small = |x: u32| x < 8;
+        if !small(compare) || stencil.is_some_and(|s| !s[..4].iter().all(|&x| small(x))) {
+            return None;
+        }
+        let item = stencil.map(|[c, sf, df, p, read, write]| write & 0xff | (read & 0xff) << 8 | p << 16 | df << 19 | sf << 22 | c << 25);
+        let item1 = compare << 17 | (!write as u32) << 21 | if item.is_some() { reference & 0xff } else { 0 };
+        Some(Test { item1, stencil: item })
+    }
+}
+
+/// `ui` with a pipeline of its own for every state its draws have, `tests` by draw. How the vendor goes from a draw with the stencil test to one without
+/// was not captured: a draw behind one that has it gets the one that does nothing. One before the first is as the vendor's (capui2 `d_ios`).
+pub fn with_tests(mut ui: Ui, tests: &[Test]) -> Result<Ui, String> {
+    if tests.is_empty() && ui.depth.is_none() {
+        return Ok(ui);
+    }
+    if tests.len() != ui.draws.len() || ui.depth.is_none() {
+        return Err(format!("refused: ui-depth: {} states for {} draws", tests.len(), ui.draws.len()));
+    }
+    let mut before = false;
+    let mut made: Vec<(usize, Test)> = Vec::new();
+    let mut pipes = Vec::new();
+    for (d, t) in ui.draws.iter_mut().zip(tests) {
+        let t = Test { stencil: t.stencil.or(before.then_some(Test::ALWAYS)), ..*t };
+        before |= t.stencil.is_some();
+        let i = match made.iter().position(|m| *m == (d.pipe, t)) {
+            Some(i) => i,
+            None => {
+                let mut p = ui.pipes.get(d.pipe).ok_or("refused: ui-pipeline: no such pipeline")?.clone();
+                let s = &mut p.compiled.pipeline.state;
+                if s.ispctl >> 18 & 1 == 1 || s.stencil.is_some() || s.ispa & Test::ITEM1 != Test::NONE.item1 {
+                    return Err(format!("refused: ui-depth: a compile with a test of its own ({:08x} {:08x})", s.ispctl, s.ispa));
+                }
+                // capui2 `d_frag`: a program that writes depth itself.
+                if s.ispa >> 27 & 1 == 1 {
+                    return Err("refused: ui-depth-output: the pixel program writes depth".into());
+                }
+                s.ispa = s.ispa & !Test::ITEM1 | t.item1;
+                if let Some(x) = t.stencil {
+                    s.ispctl |= 1 << 18;
+                    s.stencil = Some([x; 2]);
+                }
+                pipes.push(p);
+                made.push((d.pipe, t));
+                made.len() - 1
+            }
+        };
+        d.pipe = i;
+    }
+    ui.pipes = pipes;
+    Ok(ui)
+}
+
 /// A pass, everything it reads included.
 #[derive(Clone, Debug)]
 pub struct Ui {
     pub width: u32,
     pub height: u32,
+    /// Its depth and stencil buffer, where it has one ([`with_tests`] gives the draws their states).
+    pub depth: Option<Depth>,
     /// Colour attachment 0: `MTLPixelFormat`.
     pub format: u64,
     /// It is loaded: the target holds its earlier contents before the submit.
@@ -441,6 +558,9 @@ fn swizzle(s: [u32; 4]) -> Result<String, String> {
     s.iter().map(|&c| "01rgba".chars().nth(c as usize).ok_or_else(|| format!("refused: ui-texture: swizzle {s:?}"))).collect()
 }
 
+/// MTLPixelFormatASTC_4x4_LDR: blocks of 4 by 4 texels, placed ([`uimips::place_blocks`]). It has no bytes a texel and no rows, so nothing else takes it.
+pub const ASTC: u32 = 204;
+
 /// Bytes of a texel of the formats [`image`] has an entry for (`MTLPixelFormat`): the one list of them.
 pub fn texel_bytes(format: u32) -> Option<u32> {
     Some(match format { 1 | 10 => 1, 30 => 2, 55 | 70 | 80 => 4, 115 => 8, _ => return None })
@@ -480,6 +600,12 @@ fn laid_planes(t: &Texture) -> Vec<u8> {
 
 pub(crate) fn image(t: &Texture, va: u64, outside: Option<&Span>) -> Result<[u32; 8], String> {
     if t.format == TWO_PLANES { return Ok(planes(t, va, outside)?[0]) }
+    if t.format == ASTC {
+        if t.levels > 1 || outside.is_some() {
+            return Err(format!("refused: ui-astc: {} levels{}", t.levels, if outside.is_some() { ", in a picture of another driver's" } else { "" }));
+        }
+        return texstate::sampled_image(t.width, t.height, va, texstate::Format::Astc4x4, &swizzle(t.swizzle)?, None).map_err(|e| format!("refused: ui-astc: {e}"));
+    }
     if texel_bytes(t.format).is_none() {
         return Err(format!("refused: ui-texture-format: MTLPixelFormat {} has no linear entry", t.format));
     }
@@ -566,8 +692,8 @@ pub fn tiles_of(r: Rect) -> u64 {
 }
 
 fn per_instance(topology: Topology, count: u32) -> u64 {
-    // A line counts as a triangle: it has fewer corners.
-    match topology { Topology::Strip => (count as u64).saturating_sub(2), Topology::Triangles => count as u64 / 3, Topology::Lines => count as u64 / 2 }
+    // A line or a point counts as a triangle: it has fewer corners.
+    match topology { Topology::Strip => (count as u64).saturating_sub(2), Topology::Triangles => count as u64 / 3, Topology::Lines => count as u64 / 2, Topology::Points => count as u64 }
 }
 
 impl Load {
@@ -631,7 +757,7 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
             None => {
                 // The entry first: a refused format costs no copy.
                 image(t, DATA_VA, None)?;
-                if t.format == TWO_PLANES { mem.put(&laid_planes(t))? } else if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0))?)? } else { mem.put(&t.bytes)? }
+                if t.format == ASTC { mem.put(&uimips::place_blocks(&t.bytes, t.width, t.height)?)? } else if t.format == TWO_PLANES { mem.put(&laid_planes(t))? } else if t.levels > 1 { mem.put(&uimips::place(&t.bytes, t.width, t.height, t.levels, texel_bytes(t.format).unwrap_or(0))?)? } else { mem.put(&t.bytes)? }
             }
         };
         images.extend(image(t, va, out)?);
@@ -675,6 +801,9 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
     if ui.draws.is_empty() {
         return Err("refused: ui-empty: no draw".into());
+    }
+    if ui.draws.iter().any(|d| d.topology == Topology::Lines) && (ui.depth.is_some() || !lines_alone(ui)) {
+        return Err("refused: ui-lines: beside other draws or with a depth buffer: `parts` was not asked".into());
     }
 
     let mut draws = Vec::new();
@@ -749,12 +878,24 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
         draws.push(multi::Draw { pipe: which[d.pipe], push: Some(push), buffers: fetched, topology: d.topology, index, count: d.count, instances: d.instances,
             first: if d.index.is_some() { 0 } else { d.first }, base_vertex: d.base_vertex, scissor: d.scissor, viewport: Viewport::flipped(d.viewport.0, d.viewport.1) });
     }
-    // Lines have a state of their own; the runtime's scratch draw, which our compiles come from, draws a triangle.
+    // Lines and points have states of their own; the runtime's scratch draw, which our compiles come from, draws a triangle.
     let mut all: Vec<multi::Pipeline> = unique.into_iter().cloned().collect();
-    for d in draws.iter_mut().filter(|d| d.topology == Topology::Lines) {
+    for (d, asked) in draws.iter_mut().zip(&ui.draws).filter(|(d, _)| matches!(d.topology, Topology::Lines | Topology::Points)) {
         let p = &all[d.pipe];
-        let lines = multi::Pipeline { state: p.state.for_lines().ok_or("refused: ui-lines: the pipeline is not compiled for triangles")?, ..p.clone() };
-        d.pipe = all.iter().position(|q| *q == lines).unwrap_or_else(|| { all.push(lines); all.len() - 1 });
+        let mut state = p.state.for_topology(d.topology).ok_or("refused: ui-lines: the pipeline is not compiled for triangles")?;
+        if d.topology == Topology::Lines {
+            state.ed = state.ed & !0xfff | ui.pipes[asked.pipe].lines.ok_or("refused: ui-lines: the pipeline has no 0xed entry for them")?;
+        }
+        let own = multi::Pipeline { state, ..p.clone() };
+        d.pipe = all.iter().position(|q| *q == own).unwrap_or_else(|| { all.push(own); all.len() - 1 });
+    }
+    if draws.iter().any(|d| matches!(d.topology, Topology::Lines | Topology::Points)) {
+        // In the order of their first draw, and none without one, as the stream reads back (`check`).
+        let mut order: Vec<usize> = Vec::new();
+        for d in &mut draws {
+            d.pipe = order.iter().position(|&i| i == d.pipe).unwrap_or_else(|| { order.push(d.pipe); order.len() - 1 });
+        }
+        all = order.into_iter().map(|i| all[i].clone()).collect();
     }
     let pass = multi::Pass { pipes: all, draws, width: target.0, height: target.1, samples: 1, pass_words: vec![0; 5], prologue: None };
     let built = multi::build(&pass, &Place { stream: STREAM, consts: CONSTS_VA, pds_data: PDS_DATA.0 })?;
@@ -833,6 +974,44 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     Ok(Job { snap, pass, built, fixed, colour0: c0, ours: spans, buffers, textures })
 }
 
+/// Whether the pass goes to the GPU as more than one ([`parts`]).
+pub fn split(draws: &[Draw]) -> bool {
+    draws.windows(2).any(|d| (d[0].topology == Topology::Lines) != (d[1].topology == Topology::Lines))
+}
+
+/// A pass cut where lines begin and end; None: it is one. The vendor's driver never draws lines beside anything else in one render: each run of them gets one of its
+/// own (capui8, 19 passes in 37 renders, iOS's four shapes among them). It carries the whole tile from one to the next; here each part but the first loads colour 0,
+/// as any pass that loads it. That is the same picture unless a draw reads another attachment, or there is a depth buffer.
+pub fn parts(ui: &Ui) -> Result<Option<Vec<Ui>>, String> {
+    if !split(&ui.draws) { return Ok(None) }
+    if ui.depth.is_some() {
+        return Err("refused: ui-lines: a pass in parts with a depth buffer, which is not carried over".into());
+    }
+    if ui.format == RGBA8 {
+        return Err("refused: ui-lines: a pass in parts into RGBA8, which none of ours loads".into());
+    }
+    if ui.draws.iter().any(|d| ui.pipes.get(d.pipe).is_none_or(|p| p.push.fields.iter().any(|f| matches!(f.kind, Kind::FetchedColor { color } if color > 0)))) {
+        return Err("refused: ui-lines: a pass in parts that reads an attachment behind colour 0, which is not carried over".into());
+    }
+    // What would refuse a later part is asked before the first is drawn.
+    if ui.draws.iter().any(|d| d.topology == Topology::Lines && ui.pipes[d.pipe].lines.is_none()) {
+        return Err("refused: ui-lines: the pipeline has no 0xed entry for them".into());
+    }
+    let runs = ui.draws.chunk_by(|a, b| (a.topology == Topology::Lines) == (b.topology == Topology::Lines));
+    Ok(Some(runs.enumerate().map(|(k, draws)| {
+        let mut part = Ui { draws: draws.to_vec(), ..ui.clone() };
+        if k > 0 { (part.load, part.undefined, part.clear) = (true, false, [0; 2]) }
+        part
+    }).collect()))
+}
+
+/// Bits of 3D +0x44 and +0x48: off in every render of lines the vendor made (capui2, capui7, capui8), on in every other of one sample that draws. It makes none of both.
+const NOT_LINES: u32 = 0x3000;
+
+fn lines_alone(ui: &Ui) -> bool {
+    ui.draws.iter().all(|d| d.topology == Topology::Lines)
+}
+
 /// Where a partial render would store its tiles; nothing is allocated there. [`TARGET`]'s place by the vendor's rule for every size: the
 /// rule's place for a smaller one lies under our target.
 pub(crate) fn spill_va() -> u64 {
@@ -903,6 +1082,18 @@ fn pass_words(base: &IosBase, snap: &mut Snapshot, built: &multi::Built, ui: &Ui
         if ui.format == RGBA16F { b.words[at(c0 + 1)?] = ui.clear[1] }
     }
     assemble_in(snap, &blocks).map_err(|e| format!("refused: ui-pass: {e}"))?;
+    if lines_alone(ui) {
+        for w in snap.parts.get_mut("3D").and_then(|w| w.get_mut(0x44 / 4..0x4c / 4)).ok_or("refused: ui-base: no 3D +0x44")? {
+            *w &= !NOT_LINES;
+        }
+    }
+    if let Some(d) = ui.depth {
+        let d3 = snap.parts.get_mut("3D").ok_or("refused: ui-base: no 3D")?;
+        for (o, mask, w) in depth_words(target, d) {
+            let x = d3.get_mut(o / 4).ok_or_else(|| format!("refused: ui-base: no 3D +{o:#x}"))?;
+            *x = *x & !mask | w;
+        }
+    }
     // The end-of-tile program names the target, which `ReplayKicker::finish` writes; `check` reads that one itself.
     Ok(blocks.into_iter().filter(|b| b.va != smelt_cmd::fixed::U_EOR).map(|b| (b.va, b.words)).collect())
 }
@@ -1068,6 +1259,22 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         if rd(*va, w.len()).as_ref() != Some(w) {
             return Err(no(format!("the pass's words at {va:#x} are not as laid out")));
         }
+    }
+    let kind = if lines_alone(ui) { 0 } else { NOT_LINES };
+    if [part("3D", 0x44)? & NOT_LINES, part("3D", 0x48)? & NOT_LINES] != [kind; 2] {
+        return Err(no("the pass's words are not those of what it draws, lines or others".into()));
+    }
+    if let Some(d) = ui.depth {
+        if !hidden.contains(&DEPTH_AT) {
+            return Err(no("the session maps no depth buffer".into()));
+        }
+        for (o, mask, w) in depth_words(outside.target(ui), d) {
+            if part("3D", o)? & mask != w {
+                return Err(no(format!("3D +{o:#x} is not the depth buffer's {w:#x}")));
+            }
+        }
+    } else if part("3D", 0x60)? != 0 || part("3D", 0x220)? & 0x180 != 0 || ui.pipes.iter().any(|p| p.compiled.pipeline.state.stencil.is_some()) {
+        return Err(no("a depth buffer or a stencil test in a pass without".into()));
     }
     if rd(smelt_cmd::fixed::U_EOR, 2).as_deref() != Some(&smelt_cmd::size::usc_addr_words(target.0)[..]) {
         return Err(no("the end-of-tile program does not name the target".into()));
@@ -1341,7 +1548,7 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::pushbind::Binding;
+    use crate::pushbind::{Binding, Field};
     use crate::vcown;
     use std::path::PathBuf;
 
@@ -1486,6 +1693,46 @@ pub(crate) mod tests {
         let mut later = Pipes { programs: Programs::new(further), ..Pipes::default() };
         let two = later.add(&found, push()).unwrap();
         assert_ne!(later.print(&two), Some(print));
+    }
+
+    /// The depth buffer's words of the 3D command are the vendor's but for its address, at 9 sizes; and what a draw asks for makes the items the vendor's
+    /// draws have (`d_ios`, `d_depth`, `d_stencil`, `d_masks`: 16 of the 67 states; all 215 draws are checked in `tools/uicover_read.py`'s notes).
+    #[test]
+    fn depth_is_as_the_vendor_has_it() {
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: no $PVRSP") };
+        let mut sizes = std::collections::BTreeSet::new();
+        for (job, w, h, clear, stencil) in [("1/out/z_478x243_ds", 478, 243, 0.0f32, 0), ("1/out/z_478x243_dsclr", 478, 243, 1.0, 0), ("1/out/z_74x44_ds", 74, 44, 0.0, 0), ("1/out/z_698x338_ds", 698, 338, 0.0, 0),
+            ("2/out/d_ios", 64, 64, 0.0, 0), ("2/out/d_clr1", 64, 64, 1.0, 1), ("2/out/d_clr2", 64, 64, 0.5, 90), ("2/out/d_clr3", 64, 64, 0.25, 255), ("2/out/d_780x1740", 780, 1740, 0.0, 0),
+            ("2/out/d_832x1792", 832, 1792, 0.0, 0), ("2/out/d_200x440", 200, 440, 0.0, 0), ("2/out/f_352x352_ld", 352, 352, 0.0, 0), ("2/out/f_704x352_ld", 704, 352, 0.0, 0)] {
+            let Ok(log) = std::fs::read(format!("{sp}/capui{job}.log")) else { return println!("SKIP: no {job}") };
+            let log = String::from_utf8_lossy(&log);
+            let x = log.lines().rfind(|l| l.starts_with("CMD 130.10 3D ")).unwrap().split(' ').nth(4).unwrap();
+            let d3: Vec<u32> = (0..x.len() / 8).map(|i| u32::from_str_radix(&x[8 * i..8 * i + 8], 16).unwrap().swap_bytes()).collect();
+            let place = [d3[0xb8 / 4], d3[0xbc / 4]];
+            for (o, mask, want) in depth_words((w, h), Depth { clear: clear.to_bits(), stencil }) {
+                let want = if (0xb8..0xd8).contains(&o) { place[o / 4 % 2] } else { want };
+                assert_eq!(d3[o / 4] & mask, want, "{job} +{o:#x}");
+            }
+            sizes.insert((w, h));
+        }
+        assert_eq!(sizes.len(), 9);
+        for size in [TARGET, WIDE] {
+            assert!(depth_words(size, Depth { clear: 0, stencil: 0 }).contains(&(0x224, !0, DEPTH_AT.1 as u32)));
+        }
+        // Depth comparison, depth written, test on, comparison, stencil failure, depth failure, pass, read and write mask, reference: items 1 and 2.
+        for (c, w, on, sc, sf, df, sp, read, write, r, item1, item2) in [
+            (0, 0, 0, 7, 0, 0, 0, 255, 255, 0, 0x20_0000, 0), (0, 0, 1, 7, 0, 4, 0, 255, 255, 2, 0x20_0002, 0x0e20_ffff), (0, 1, 0, 7, 0, 0, 0, 255, 255, 0, 0, 0),
+            (2, 1, 0, 7, 0, 0, 0, 255, 255, 0, 0x4_0000, 0), (4, 1, 0, 7, 0, 0, 0, 255, 255, 0, 0x8_0000, 0), (6, 0, 1, 2, 0, 0, 2, 1, 2, 2, 2883586, 67240194),
+            (6, 0, 1, 7, 0, 0, 2, 255, 255, 255, 2883839, 235077631), (7, 0, 1, 0, 0, 0, 0, 255, 255, 2, 3014658, 65535), (7, 0, 1, 2, 0, 0, 0, 255, 255, 2, 3014658, 67174399),
+            (7, 0, 1, 2, 3, 0, 0, 255, 255, 2, 3014658, 79757311), (7, 0, 1, 2, 5, 0, 2, 15, 240, 3, 3014659, 88215536), (7, 0, 1, 2, 5, 0, 2, 255, 255, 1, 3014657, 88276991),
+            (7, 0, 1, 4, 0, 0, 0, 255, 255, 2, 3014658, 134283263), (7, 0, 1, 7, 0, 0, 1, 255, 255, 2, 3014658, 235012095), (7, 0, 1, 7, 0, 0, 2, 128, 255, 170, 3014826, 235045119),
+            (7, 0, 1, 7, 0, 0, 2, 255, 255, 3, 3014659, 235077631)] {
+            let t = Test::new(c, w == 1, (on == 1).then_some([sc, sf, df, sp, read, write]), r).unwrap();
+            assert_eq!((t.item1, t.stencil.unwrap_or(0)), (item1, item2));
+        }
+        assert_eq!(Test::new(7, false, None, 9), Some(Test::NONE));
+        assert_eq!(Test::new(8, false, None, 0), None);
+        assert_eq!(Test::new(7, false, Some([7, 0, 0, 0, !0, !0]), 0).unwrap().stencil, Some(Test::ALWAYS));
     }
 
     /// Where the vendor keeps colour 0 in the tile, from two sides: the end-of-tile program of the scratch draw's pass, and the last write of the
@@ -1677,7 +1924,7 @@ pub(crate) mod tests {
         }
         let known: Vec<usize> = which.iter().flatten().copied().collect();
         if known.is_empty() { return Err("no pipeline with a recorded compile") }
-        let mut ui = Ui { width: 0, height: 0, format: BGRA8, load: false, undefined: false, clear: [0; 2], pipes: known.iter().map(|&k| kept[k].pipe.clone()).collect(), draws: vec![],
+        let mut ui = Ui { depth: None, width: 0, height: 0, format: BGRA8, load: false, undefined: false, clear: [0; 2], pipes: known.iter().map(|&k| kept[k].pipe.clone()).collect(), draws: vec![],
             buffers: vec![], textures: vec![], samplers: vec![] };
         // First, as the buffers of one draw may lie next to the indices of another.
         let vertices = r.draws.iter().flat_map(|d| &d.buffers).map(|b| (b.size as u64).min(0x1000) / b.stride.max(1) as u64).min().unwrap_or(16);
@@ -2013,7 +2260,7 @@ pub(crate) mod tests {
         let draw = Draw { pipe: 0, buffers, textures, samplers: BTreeMap::new(), topology: Topology::Strip, index: None, count: 4, instances: 1, first: 0, base_vertex: 0,
             scissor: Rect { x: 0, y: 0, w: 780, h: 1740 }, viewport: TARGET };
         let texture = Texture { format: 80, swizzle: [2, 3, 4, 5], width: 780, height: 1740, word: 0x0050_0d24, levels: 1, bytes: Arc::new(vec![7; 780 * 1740 * 4]) };
-        let mut ui = Ui { width: 780, height: 1740, format: RGBA8, load: false, undefined: true, clear: [0; 2], pipes: vec![pipe], draws: vec![draw], buffers: vec![Arc::new(vec![0; 0x1000])],
+        let mut ui = Ui { depth: None, width: 780, height: 1740, format: RGBA8, load: false, undefined: true, clear: [0; 2], pipes: vec![pipe], draws: vec![draw], buffers: vec![Arc::new(vec![0; 0x1000])],
             textures: vec![texture], samplers: vec![] };
         let (mut kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
         crate::iosgpu::Kicker::set_format(&mut kicker, RGBA8).unwrap();
@@ -2215,36 +2462,80 @@ pub(crate) mod tests {
         assert_eq!(of(&pipes, turns(131)), Err("ui-scissors".into()));
     }
 
-    /// Lines draw with the state the vendor's have, beside triangles of the same pipeline, with indices and without; the stream's words are those of capui2 `l_76` and
-    /// `l_76_indexed`.
+    /// The entries of iOS's two ASTC sizes and a third are the vendor's but for the address (capui2 `a_*`).
     #[test]
-    fn lines_have_a_state_of_their_own() {
-        let Some((base, pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+    fn astc_entries_are_the_vendors() {
+        let t = |width: u32, height: u32| Texture { format: ASTC, swizzle: [2, 3, 4, 5], width, height, word: 0, levels: 1, bytes: Arc::new(vec![]) };
+        for (w, h, one, two) in [(780, 1740, 0x5831_0299, 0x001b_2c18), (162, 162, 0x0831_0299, 0x0002_8405), (342, 162, 0xa831_0299, 0x0002_840a)] {
+            assert_eq!(image(&t(w, h), 0x80_0037_3000, None), Ok([one, two, 0x0037_3000, 0x4000_0080, 0, 0, 0, 0x1_0000]));
+        }
+        assert!(image(&Texture { levels: 2, ..t(162, 162) }, 0x80_0037_3000, None).unwrap_err().starts_with("refused: ui-astc: 2 levels"));
+    }
+
+    /// Lines and points draw with the state the vendor's have, beside triangles of the same pipeline, lines with indices and without; the stream's words are those of
+    /// capui2 `l_76` and `l_76_indexed`, and of capui7 `o_*`. `whole_jobs_are_the_vendors` has the rest.
+    #[test]
+    fn lines_and_points_have_states_of_their_own() {
+        let Some((base, mut pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
         let mut d = ui.draws[0].clone();
         (d.index, d.first, d.base_vertex, d.instances, d.topology, d.count) = (None, 0, 0, 1, Topology::Triangles, 6);
         let line = Draw { topology: Topology::Lines, count: 4, ..d.clone() };
+        let point = Draw { topology: Topology::Points, count: 5, ..d.clone() };
         ui.buffers.push(Arc::new([0u16, 1, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect()));
-        let indexed = Draw { index: Some((Bind { buffer: ui.buffers.len() - 1, offset: 0 }, 16)), ..line.clone() };
-        ui.draws = vec![d, line.clone(), indexed.clone()];
-        assert_eq!(triangles(&ui.draws), 2 + 2 + 2);
-        let job = build(&base, &pipes, &ui, None).unwrap();
-        let state = |k: usize| job.pass.pipes[job.pass.draws[k].pipe].state;
-        let (t, l) = (state(0), state(1));
-        assert_eq!((t.ispa >> 28 & 1, t.item21 >> 15 & 1, l), (0, 0, multi::State { ispa: t.ispa | 1 << 28, item21: t.item21 | 1 << 15, ..t }));
-        assert_eq!((state(2), l.for_lines()), (l, None));
-        let w = rd(&job.snap, STREAM, 0x400).unwrap();
-        // The draw's two words, the tail and record pointers, and the word behind them.
-        let draws: Vec<_> = w.windows(6).filter(|w| w[1] == 0x0600_0000).map(|w| (w[0], w[5])).collect();
-        assert_eq!(draws, [(0x0020_0080, 0x00fc_0020), (0x0008_0080, 0x0100_0020), (0x0008_0080, 0x0100_0020)]);
-        let back = multi::read(&|a, n| rd(&job.snap, a, n), STREAM).unwrap();
-        assert_eq!(back.pass.draws.iter().map(|d| (d.topology, d.count)).collect::<Vec<_>>(), [(Topology::Triangles, 6), (Topology::Lines, 4), (Topology::Lines, 4)]);
-        assert_eq!(back.pass.draws.iter().map(|d| back.pass.pipes[d.pipe].state).collect::<Vec<_>>(), [t, l, l]);
-        // Lines alone: the pipeline for triangles stays unused. And no indices of 32 bits.
+        let index = |ui: &Ui, bits| Some((Bind { buffer: ui.buffers.len() - 1, offset: 0 }, bits));
+        let indexed = Draw { index: index(&ui, 16), ..line.clone() };
+        assert_eq!(triangles(&[d.clone(), line.clone(), indexed.clone(), point.clone()]), 2 + 2 + 2 + 5);
+        // Without the entry no line is drawn; with one the print is another, and it goes when the pipeline goes.
+        ui.draws = vec![line.clone(), indexed.clone()];
+        assert!(build(&base, &pipes, &ui, None).is_err_and(|e| e.contains("no 0xed entry")));
+        let (before, used) = (pipes.print(&ui.pipes[d.pipe]).unwrap(), pipes.programs.used());
+        pipes.lines(&mut ui.pipes[d.pipe]).unwrap();
+        assert_ne!(pipes.print(&ui.pipes[d.pipe]).unwrap(), before);
+        let to = IND + 16 * ui.pipes[d.pipe].lines.unwrap() as u64;
+        assert!(!used.contains(&to) && pipes.programs.used().contains(&to));
+        // The draws' states, the words of the draws, those of the pass, and the entry each state names.
+        let words = |ui: &Ui| {
+            let job = build(&base, &pipes, ui, None).unwrap();
+            let states: Vec<_> = job.pass.draws.iter().map(|d| job.pass.pipes[d.pipe].state).collect();
+            // The draw's two words, the tail and record pointers, and the word behind them.
+            let w = rd(&job.snap, STREAM, 0x400).unwrap();
+            let draws: Vec<_> = w.windows(6).filter(|w| w[1] == 0x0600_0000).map(|w| (w[0], w[5])).collect();
+            let back = multi::read(&|a, n| rd(&job.snap, a, n), STREAM).unwrap().pass;
+            assert_eq!(back.draws.iter().map(|d| (d.topology, d.count, back.pipes[d.pipe].state)).collect::<Vec<_>>(), ui.draws.iter().zip(&states).map(|(d, s)| (d.topology, d.count, *s)).collect::<Vec<_>>());
+            let entries: Vec<_> = states.iter().map(|s| rd(&job.snap, IND + 16 * (s.ed & 0xfff) as u64, 4).unwrap()).collect();
+            (states, draws, [0x44, 0x48].map(|o| job.snap.parts["3D"][o / 4]), entries)
+        };
+        let (l, draws, pass, b) = words(&ui);
+        assert_eq!((draws, pass), (vec![(0x0008_0080, 0x0100_0020); 2], [0x78_4000; 2]));
+        ui.draws = vec![d.clone(), point.clone()];
+        let (t, draws, pass, a) = words(&ui);
+        assert_eq!((draws, pass), (vec![(0x0020_0080, 0x00fc_0020), (0x0000_0080, 0x0100_0020)], [0x78_7000; 2]));
+        assert_eq!((t[0].ispa >> 28, t[0].item21 >> 15 & 1), (0, 0));
+        assert_eq!(t[1], multi::State { ispa: t[0].ispa | 4 << 28, ..t[0] });
+        assert_eq!(l, [multi::State { ispa: t[0].ispa | 1 << 28, item21: t[0].item21 | 1 << 15, ed: l[0].ed, ..t[0] }; 2]);
+        assert_eq!([l[0].for_topology(Topology::Lines), t[1].for_topology(Topology::Points)], [None, None]);
+        assert_eq!((a[0][2] >> 8 & 3, b[0][2] >> 8 & 3, a[0][2] ^ b[0][2]), (1, 2, 0x300));
+        assert_eq!((a[0][0], a[0][1], a[0][3], t[0].ed >> 12), (b[0][0], b[0][1], b[0][3], l[0].ed >> 12));
+        // Lines beside others are no job, but parts of a pass: the later ones load.
+        for other in [&d, &point] {
+            ui.draws = vec![line.clone(), other.clone()];
+            assert!(build(&base, &pipes, &ui, None).is_err_and(|e| e.starts_with("refused: ui-lines: beside other draws")));
+        }
+        // Lines alone: the pipeline for triangles stays unused. No lines with indices of 32 bits, no points with any.
         ui.draws = vec![line];
         assert!(build(&base, &pipes, &ui, None).is_ok());
+        ui.draws = vec![Draw { index: index(&ui, 16), count: 2, ..point }];
+        assert!(build(&base, &pipes, &ui, None).is_err_and(|e| e.contains("points with indices")));
         ui.buffers.push(Arc::new([0u32, 1].iter().flat_map(|i| i.to_le_bytes()).collect()));
-        ui.draws = vec![Draw { index: Some((Bind { buffer: ui.buffers.len() - 1, offset: 0 }, 32)), count: 2, ..indexed }];
+        ui.draws = vec![Draw { index: index(&ui, 32), count: 2, ..indexed }];
         assert!(build(&base, &pipes, &ui, None).is_err_and(|e| e.contains("lines with 32-bit indices")));
+        let mut p = ui.pipes[d.pipe].clone();
+        pipes.drop(&p);
+        assert!(!pipes.programs.used().contains(&to));
+        // One that samples with a bias was not captured with lines.
+        let at = IND + 16 * (p.compiled.pipeline.state.ed & 0xfff) as u64;
+        pipes.programs.blocks.iter_mut().find(|b| b.0 == at).unwrap().1[2] ^= 0x300;
+        assert!(pipes.lines(&mut p).is_err_and(|e| e.contains("no lines were captured")));
     }
 
     /// Over 1000 triangles a pass must also fit the parameter memory, by its own words.
@@ -2513,4 +2804,6 @@ pub(crate) mod tests {
         let one = Snapshot::load_capture(&out, "t_bgra8_780x1740").unwrap();
         assert_eq!(ours[0x68 / 4..0x8c / 4], one.parts["3D"][0x68 / 4..0x8c / 4]);
     }
+
+    include!("uiwhole.rs");
 }

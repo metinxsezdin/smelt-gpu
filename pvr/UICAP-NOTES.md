@@ -161,7 +161,7 @@ Comparisons and operations are Metal's (and Vulkan's) numbers: all 8 comparisons
 
 **Lines (5):** without indices the draw is an indexed line list's (`00080080 06000000`) with a record of 0x10 bytes for 0x20 (`00800010 ... 01000020`); 76, 126 and 314 corners.
 Their state differs from a triangle draw's of the same program in two bits: bit 28 of item 1 and bit 15 of item 21 (`tex/flat`: all 226 states of triangle draws have both off, all 5 of line draws both
-on, nothing else differs). `multi::State::for_lines` sets them. Not captured: lines with varyings, with 32-bit indices, line strips, points.
+on). That is not all: see capui7 below for the word of the 0xed entry, which the comparison of the state items did not show. Not captured: lines with 32-bit indices.
 
 **Textures (9):** A2R10G10B10 in rows (554): code 0x0e, swizzle as BGRA8, word 4 0x100. RGBA16Unorm in rows (110): code 0x1d, swizzle as RGBA8, word 4 0. ASTC 4x4: code 0x62, sizes in texels, word 7 0x10000, blocks of 16 bytes twiddled
 in ceil(w/4) x ceil(h/4) rounded up to powers of two. Three sizes each.
@@ -196,3 +196,42 @@ draw or 130, only addresses change, as in capui2. All ten have the spill buffer 
 - **A change is a draw with `0a000000` in the stream**, the first draw included. A viewport's rectangle is one like a scissor's (`view_N`), and both at one draw are one (`both_17` ends where 17 do). A range of depth alone puts no rectangle into the
   stream and takes no room (`depth_33` ends where 1 does).
 - The table lies in GPU-only memory: what is written there was not seen. Nothing else in the two commands follows the number of changes but where the pass's own program data lies (3D +0x54, +0x1d0), behind the draws'.
+
+## 16. capui7, 30 jobs (2026-12-24): points, line strips, lines with a varying (30 of 30 pictures right, every prediction held, guesses included)
+
+iOS's recording (`ui_census`): 235 draws of points, 249 of line lists, all without indices, one instance, one vertex function (`fixed_vert_lph_spc` with constant 3), which
+states a point's size of 1.0. No line strip.
+
+One program drawn as triangles (2 captures), lines (3) and points (4) differs in these words and no other of the memory but addresses:
+
+| Word | triangles | lines | points |
+|---|---|---|---|
+| stream, primitive in bits 19 to 21 | 4 (`00200080`) | 1 (`00080080`) | 0 (`00000080`) |
+| stream, behind the record | `00fc0020` | `01000020` | `01000020` |
+| item 1, bits 28 to 31 | 0 | 1 | 4 |
+| item 21, bit 15 | 0 | 1 | 0 |
+| 0xed entry, word 2, bits 8 and 9 | 1 | **2** | 1 |
+
+- The entry's field over all captures up to here: 2 in 20 of lines and strips (3 programs), 1 in triangles and points of one sample, 0 in 6 passes of 2 and 4 samples; our own compiler's notes
+  have 2 for programs that sample with a bias. So a line's is known where the triangle's is 1, and nowhere else.
+- **A point's size** (1, 2, 3.5, 8, 64, 511) is in no word of the state or the stream: it is an output of the vertex program (item 17 bit 18). The state is the same for points whose
+  middle is outside the target; the part that is inside is drawn (the driver clips by user planes only).
+- **Line strips** (12): `00100080 06000000 .. 00fc0020`, with 16-bit indices the same with the longer record; restart on: `ff900080 060000ff`, whether an index 0xffff occurs or
+  not. The state is the lines'.
+- How this is checked: `hybrid/cover/vendordiff.py` compares two of the vendor's jobs word for word, `platform/src/uiwhole.rs` a job of ours with the vendor's.
+
+## 17. capui8, 19 jobs (2026-12-24): triangles, lines and points in one pass (19 of 19 pictures right)
+
+**The vendor's driver splits a pass where lines begin or end.** Each run of lines is a render of its own, with its own TA and 3D command and its own stream (the next 2 KiB of the
+same buffer); triangles, strips and points stay together. 19 passes, 37 renders, no exception: iOS's four shapes (3, 3, 5 and 2 renders), two kinds in each order, one line behind 300
+triangles, 1,000 lines behind two, with a depth buffer and without. iOS's recording has no pass of lines alone: triangles stand before them, mostly points and triangles behind.
+
+- **3D +0x44 and +0x48** say what the render draws: `00784000` lines, `00787000` all else (capui2, capui7: the same). A render with both does not exist. (Older jobs that only clear
+  have `00784000` too, and D16 or 2 samples `00787800`.)
+- **Between the renders** the vendor stores and loads the whole tile, all attachments, through its buffer for partial renders: 3D +0x4c and +0x50 bit 6, +0xf8, +0xfc, +0x10c, the store
+  program, and from the second on the loader (start word `00010004`, 11 words of data). Of depth, 3D +0x60 differs (`00063000`, `00460300`). Not decoded: ours are passes of their own.
+- **Each render** has a table of scissors of its own (+0x100 for each), and TA +0xa4 counts them in twos (0, 0, 2, 2, 4); 0 in every pass of one render (153 captures).
+- **From triangles to points and back** items 0, 1 and 8 come again, as with any change of pipeline; item 0 at every bind of a pipeline.
+
+**Ours** (`uipass::parts`): as many jobs as the vendor has renders, each but the first loading colour 0, which is the form of any pass that loads. The rest of the tile is not carried, so
+a pass in parts is refused if a draw reads another attachment, if it has a depth buffer, or into RGBA8. `whole_jobs_are_the_vendors` holds each part against its render.

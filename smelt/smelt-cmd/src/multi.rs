@@ -29,6 +29,8 @@ pub enum Topology {
     /// Indexed strips always come with 16-bit restart (0xffff), as Metal's do.
     Strip,
     Lines,
+    /// As large as the vertex program says; the size is in no word of ours.
+    Points,
 }
 
 /// The two words before the tail pointer and the one after the record pointer.
@@ -41,6 +43,9 @@ fn topology_words(t: Topology, index: Option<Index>) -> Result<[u32; 3], String>
         // With 16-bit indices or none (capui2 `l_*`: 76, 126 and 314 corners).
         (Topology::Lines, None | Some(16)) => Ok([0x0008_0080, 0x0600_0000, 0x0100_0020]),
         (Topology::Lines, Some(b)) => Err(format!("refused: lines with {b}-bit indices (not captured)")),
+        // capui7 `o_*`: 13 captures, 40 to 676 points of 1 to 511 pixels.
+        (Topology::Points, None) => Ok([0x0000_0080, 0x0600_0000, 0x0100_0020]),
+        (Topology::Points, Some(_)) => Err("refused: points with indices (not captured)".into()),
     }
 }
 
@@ -90,13 +95,16 @@ pub struct State {
 impl State {
     /// What of the state says that lines are drawn: a bit of item 1 and one of item 21. With the same program all 226 states of triangle draws have both off,
     /// all 5 of line draws both on (capui2 to capui6, `tex/flat`; lines by Bresenham's rule, as iOS's runtime has them). Not all of it: a line draw's 0xed entry
-    /// has 2 in bits 8 and 9 of word 2, a triangle's 1 (capui7), so `uilive` refuses lines until ours have it.
+    /// has 2 in bits 8 and 9 of word 2, a triangle's 1 (capui7); `uipass::Pipes::lines` makes it.
     pub const LINES: (u32, u32) = (1 << 28, 1 << 15);
+    /// The same for points: the top four bits of item 1 say what is drawn, 0 triangles, 1 lines, 4 points (capui7, one program: 2, 3 and 4 captures; 9 more of points
+    /// with another). Of 1 to 511 pixels, with their middles inside the target or outside, the state is the same.
+    pub const POINTS: (u32, u32) = (4 << 28, 0);
 
-    /// The state for lines of a pipeline compiled for triangles; None: it is not such a one.
-    pub fn for_lines(self) -> Option<State> {
-        let (a, b) = State::LINES;
-        (self.ispa & a == 0 && self.item21 & b == 0).then_some(State { ispa: self.ispa | a, item21: self.item21 | b, ..self })
+    /// The state for `t` of a pipeline compiled for triangles; None: it is not such a one.
+    pub fn for_topology(self, t: Topology) -> Option<State> {
+        let (a, b) = match t { Topology::Triangles | Topology::Strip => (0, 0), Topology::Lines => State::LINES, Topology::Points => State::POINTS };
+        (self.ispa >> 28 == 0 && self.item21 & State::LINES.1 == 0).then_some(State { ispa: self.ispa | a, item21: self.item21 | b, ..self })
     }
 }
 
@@ -614,7 +622,8 @@ fn is_vertex(w: &[u32]) -> bool {
     w[0] >> 24 == 8 && w[0] & 0xff_0000 != 0 && w[1] & 0xffff_00ff == 0x0402_0000
 }
 fn is_draw(w: &[u32]) -> bool {
-    w[0] & 0xff == 0x80 && w[0] & 0xff_0000 != 0 && w[1] >> 16 == 0x0600 && w[3] & 0x7f_ffff == 0x10 && w[5] & 0xffff == 0x20
+    // The primitive, bits 19 to 21, is 0 for points.
+    w[0] & 0xff == 0x80 && w[1] >> 16 == 0x0600 && w[3] & 0x7f_ffff == 0x10 && w[5] & 0xffff == 0x20
 }
 
 /// The state items at `st` (`bytes` long), by header bit.
@@ -851,7 +860,7 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
             2 => (Some(Index { va: rec[0] as u64 | (rec[1] as u64) << 32, bits: match rec[3] { 0 => 16, 1 => 32, x => return Err(mem(format!("index record size {x}"))) } }), &rec[4..]),
             x => return Err(format!("{x} records")),
         };
-        let topology = [Topology::Triangles, Topology::Strip, Topology::Lines].into_iter()
+        let topology = [Topology::Triangles, Topology::Strip, Topology::Lines, Topology::Points].into_iter()
             .find(|&t| topology_words(t, index).is_ok_and(|w| w == [d[0], d[1], d[5]]))
             .ok_or_else(|| format!("draw words {:08x} {:08x} {:08x}", d[0], d[1], d[5]))?;
         let e = GEN + ((d[2] as u64) << 3) + 0x10;

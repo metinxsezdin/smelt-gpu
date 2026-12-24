@@ -761,7 +761,10 @@ pub fn from(p: &Pipe) -> usize {
 pub fn fill(p: &Pipe, d: &Draw, ui: &Ui, push: &mut [u32]) -> Result<(), String> {
     let Some(o) = &p.vert else { return Ok(()) };
     // Our programs write no point size, the vendor's do. Another topology must be thought of here before it draws.
-    match d.topology { multi::Topology::Triangles | multi::Topology::Strip | multi::Topology::Lines => {} }
+    match d.topology {
+        multi::Topology::Triangles | multi::Topology::Strip | multi::Topology::Lines => {}
+        multi::Topology::Points => return Err("refused: ui-points: the vertex program is ours, and says no size".into()),
+    }
     if push.len() != WORDS || 4 * o.data.at() < p.push.len as usize || push[o.data.at()..].iter().any(|&x| x != 0) {
         return Err("refused: vert-room: the push block is not free there".into());
     }
