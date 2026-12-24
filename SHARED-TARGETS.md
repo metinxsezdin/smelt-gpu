@@ -610,6 +610,21 @@ In both cases, and in doubt, the passes are made at the signal as today. Program
 **The GPU's side:** at 396 MHz a job cut to 8x9 costs 185 us in a row, one of 224x112 324; the full size 395 (`sizes`). A chain of six, cut, is 1.1 to 1.9 ms against the vendor's 1.4. So landing whole rows is for the order of things, not for the GPU's time.
 **The landing's rows** are the full 780 for the first dry run. After it a846dece5ad5ac379 takes rows of the pass's own width as well, width times bytes a pixel rounded up to 128, for the sizes that were captured first.
 
+### 12. fresh2 [phone]: the kept copies' cure costs nothing, and the wait is not theirs (2026-12-24)
+**Good by its frozen bar** (`landing/next-run/BAR.txt`): 270 of 270 DRY pictures EQUAL (home 161, Settings 109), 49 of them with more than 60 draws, 1 of 275 turns lost to a source (fresh1: 132 of 288). As the bar said beforehand, this does not show that the cure was needed in this run: tri4dry lost none with the old rule.
+
+**`comes`, 6.7 ms with copies ahead against 1.9 without, is not the copies.** It goes with the pass (`landing/next-run/comes.py`):
+| draws of the pass | with copies ahead | without | tri4dry, which copies nothing ahead |
+|---|---|---|---|
+| 0 to 10 | 7.0 ms (113 turns) | 5.9 (10) | 6.7 (129) |
+| 11 to 29 | 6.7 (6) | 1.7 (75) | 1.6 (64) |
+| 61 and more | none | 4.0 (52) | 2.9 (54) |
+The copies are asked for by the small passes, and those wait as long without any. Nor does it grow with the bytes: 6.4 ms up to 33 KiB, 6.7 for 100 to 400. The one row that says otherwise has 6 turns. Supposed, not measured: the small passes stand late in a long row, and the turn waits for all that Vulkan draws ahead of it. The whole row in one turn takes that wait once.
+
+**Flushes and invalidates: 0.39 to 0.60 ms of CPU a picture** (three minutes of the run, 854, 2,519 and 3,073 pictures; 3.8 to 5.2 flushes of 2 to 3 MB each), not the 3 ms that were feared. Bytes: 48 % for commands that reach a buffer, 29 % for events, 23 % at retirement. A dry run shows fewer pictures than a free one; work that comes once a picture is right in these figures, work that comes by time is too high.
+
+**Rows are longer than the recording's:** it had 21 passes at most; here 24 passes 982 times, 26 377 times, 31 280 times: both chains, the one of 512x224 and the one of 68x72, in one command buffer (996 times the same order).
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
