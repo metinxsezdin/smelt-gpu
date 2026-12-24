@@ -1696,15 +1696,45 @@ pub(crate) mod tests {
             }
             println!("BLURPIC {name}: {} buffers, {} draw", s.bufs.len(), back.draws.len());
             if name.starts_with('0') {
-                let other = read(&like);
-                println!("BLURPIC   the pass read back is 3-asks1's: draws {}, pipelines {}", back.draws == other.draws, back.pipes == other.pipes);
-                let mut n = 0;
-                for b in &like.bufs {
-                    let mine: Vec<Option<u32>> = (0..b.words.len()).map(|i| rd(&s, b.va + 4 * i as u64, 1).map(|w| w[0])).collect();
-                    let d: Vec<usize> = mine.iter().zip(&b.words).enumerate().filter(|(_, (a, b))| **a != Some(**b)).map(|(i, _)| i).collect();
-                    if !d.is_empty() { n += 1; println!("BLURPIC   {:#x}: {} of {} words differ, first at {:#x}: {:x?} here, {:08x} there", b.va, d.len(), b.words.len(), b.va + 4 * d[0] as u64, mine[d[0]], b.words[d[0]]) }
-                }
-                println!("BLURPIC   {n} of {} buffers differ from 3-asks1", like.bufs.len());
+                // The two lie in memory each in its way (today's builder packs closer), so what every address leads to is held against each other, not the address.
+                let said = |s: &Snapshot| -> Vec<(String, Vec<u32>)> {
+                    let (pass, words) = (read(s), |a: u64, n: usize| (0..n as u64).map(|i| rd(s, a + 4 * i, 1).map_or(0xdead_dead, |w| w[0])).collect::<Vec<u32>>());
+                    let (d, q) = (&pass.draws[0], &pass.pipes[0]);
+                    let program = |usc: u64| { let mut w = vec![]; while w.last() != Some(&END) && w.len() < 4000 { w.extend(words(usc + 4 * w.len() as u64, 1)) } w };
+                    let mut l = vec![
+                        ("draw".to_string(), format!("{:?}", (d.topology, d.index.map(|i| i.bits), d.count, d.instances, d.first, d.base_vertex, d.scissor, d.viewport)).bytes().map(u32::from).collect()),
+                        ("pass".into(), [vec![pass.pipes.len() as u32, pass.draws.len() as u32, pass.width, pass.height, pass.samples], pass.pass_words.clone()].concat()),
+                    ];
+                    let i = d.index.unwrap();
+                    l.push(("indices".into(), words(i.va, (d.count * i.bits / 8).div_ceil(4) as usize)));
+                    for (k, b) in d.buffers.iter().enumerate() { l.push((format!("vertices {k}"), words(b.va, 4 * 12))) }
+                    let push = d.push.as_ref().unwrap();
+                    let mut plain = push.clone();
+                    for f in &u.pipes[0].push.fields {
+                        let k = f.offset as usize / 4;
+                        match f.kind {
+                            Kind::Buffer { slot, .. } => { l.push((format!("{:?} buffer {slot}", f.stage), words((push[k] as u64 | (push[k + 1] as u64) << 32) + 0x8000_0000, 64))); (plain[k], plain[k + 1]) = (0, 0) }
+                            Kind::ZeroAddress => { l.push(("the zero bytes".into(), words(push[k] as u64 | (push[k + 1] as u64) << 32, 4))); (plain[k], plain[k + 1]) = (0, 0) }
+                            Kind::Texture { slot } => { let mut e = words(IMAGES + 0x20 * push[k] as u64, 8); (e[2], e[3]) = (0, e[3] & !0xff); l.push((format!("image {slot}"), e)); plain[k] = 0 }
+                            Kind::Sampler { .. } | Kind::ConstexprSampler => { l.push(("sampler".into(), vcown::SAMPLER_ARRAYS.iter().flat_map(|a| words(a + 0x10 * push[k] as u64, 4)).collect())); plain[k] = 0 }
+                            _ => {}
+                        }
+                    }
+                    l.push(("the rest of the push block".into(), plain));
+                    let e = words(IND + 16 * (q.state.ed & 0xfff) as u64, 4);
+                    let start = words(PDS + (((e[0] & !(1 << 31)) as u64) << 4), 12);
+                    l.push(("fragment program".into(), program(USC + ((start[0] as u64) << 2))));
+                    l.push(("its start".into(), start[1..].to_vec()));
+                    l.push(("its entry".into(), vec![e[2]]));
+                    l.push(("its iterators".into(), words(PDS + e[3] as u64, 4 * (e[2] >> 22 & 0x1f) as usize)));
+                    l.push(("vertex program".into(), program(USC + ((q.vertex_data[q.vertex_data.len() - 2] as u64) << 2))));
+                    let state = multi::State { ed: q.state.ed & !0xfff, ..q.state };
+                    l.push(("state and DMAs".into(), format!("{:?}", (state, &q.shared_dma, &q.frag_dma, &q.lits, q.fetch.clone())).bytes().map(u32::from).collect()));
+                    l
+                };
+                let (mine, theirs) = (said(&s), said(&like));
+                for ((what, a), (_, b)) in mine.iter().zip(&theirs) { println!("BLURPIC   {}: {what}, {} words", if a == b { "the same" } else { "OTHER" }, a.len()); if a != b { println!("BLURPIC     here {:x?} there {:x?}", &a[..a.len().min(24)], &b[..b.len().min(24)]) } }
+                assert_eq!(mine.len(), theirs.len());
                 continue;
             }
             let dir = to.join("jobs").join(name);
