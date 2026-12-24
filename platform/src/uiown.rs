@@ -1655,6 +1655,13 @@ pub(crate) mod tests {
         let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
         // iOS's own program that loads colour 0 for its layouts of several colours.
         let reload = Reload::read(&PathBuf::from(std::env::var("PVRSP").unwrap()).join("hybrid/ui-refusals")).expect("reload2.bin");
+        // The rows of a job's only picture, by its image entry.
+        let source = |s: &Snapshot| -> (u64, Vec<u8>) {
+            let e = rd(s, IMAGES + 0x20 * crate::uipass::IMAGE_FIRST as u64, 4).unwrap();
+            let at = e[2] as u64 | (e[3] as u64 & 0xff) << 32;
+            (at, (0..noise.len() as u64 / 4).flat_map(|i| rd(s, at + 4 * i, 1).unwrap()[0].to_le_bytes()).collect())
+        };
+        let recorded = source(&like).1;
         for (name, ours, noisy) in [("0-live-recorded", false, false), ("1-ours-recorded", true, false), ("2-live-noise", false, true), ("3-ours-noise", true, true)] {
             let own = ours.then(|| { let mut o = library("4").unwrap(); o.blur = true; o });
             let (pipes, mut u) = again(&p, own, &(0..p.recs.len()).collect::<Vec<_>>());
@@ -1662,7 +1669,8 @@ pub(crate) mod tests {
             assert_eq!(u.pipes[0].told.as_deref(), ours.then_some("66842937 ours"), "{name}");
             let t = &mut u.textures[0];
             assert_eq!((t.format, t.width, t.height, t.levels, noise.len()), (80, 224, 112, 4, 224 * 112 * 4));
-            if noisy { Arc::make_mut(&mut t.bytes)[..noise.len()].copy_from_slice(&noise) }
+            // `again` has made-up texels: those of the recording are in the job that ran, whose only level is this one.
+            Arc::make_mut(&mut t.bytes)[..noise.len()].copy_from_slice(if noisy { &noise } else { &recorded });
             let first = t.bytes[..noise.len()].to_vec();
             // The shader asks for level 1, where 0 was recorded, as in the job that ran. Before the job is made: our program is given the level in its block.
             let b = u.draws[0].buffers[&(Stage::Fragment, 1)];
@@ -1682,12 +1690,9 @@ pub(crate) mod tests {
             let s = crate::uireplay::one_level(&s, &crate::uireplay::Chain { width: 224, height: 112, levels: 4, level: 0, at }, 1.0).unwrap();
             let read = |s: &Snapshot| multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
             let back = read(&s);
-            // Where the only image of the job says that its rows begin.
-            let entry = rd(&s, IMAGES + 0x20 * crate::uipass::IMAGE_FIRST as u64, 4).unwrap();
-            let source = entry[2] as u64 | (entry[3] as u64 & 0xff) << 32;
-            println!("BLURPIC {name}: the source at {source:#x}");
-            let picture: Vec<u8> = (0..noise.len() as u64 / 4).map(|i| rd(&s, source + 4 * i, 1).unwrap()[0]).collect::<Vec<_>>().iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(picture, first, "{name}: the source where the reader looks for it");
+            let (at, picture) = source(&s);
+            println!("BLURPIC {name}: the source at {at:#x}");
+            assert!(picture == first && picture == if noisy { &noise[..] } else { &recorded[..] }, "{name}: another source");
             if let Some((d, _)) = u.pipes[0].own.as_ref().and_then(|o| o.data.as_ref()) {
                 let block = &back.draws[0].push.as_ref().unwrap()[d.at..d.at + d.block.len()];
                 let level = d.block.iter().position(|w| matches!(w, BlockWord::F32 { binding: 1, byte: 0 })).unwrap();
@@ -1728,12 +1733,13 @@ pub(crate) mod tests {
                     l.push(("its entry".into(), vec![e[2]]));
                     l.push(("its iterators".into(), words(PDS + e[3] as u64, 4 * (e[2] >> 22 & 0x1f) as usize)));
                     l.push(("vertex program".into(), program(USC + ((q.vertex_data[q.vertex_data.len() - 2] as u64) << 2))));
+                    l.push(("the picture's texels".into(), source(s).1.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()));
                     let state = multi::State { ed: q.state.ed & !0xfff, ..q.state };
                     l.push(("state and DMAs".into(), format!("{:?}", (state, &q.shared_dma, &q.frag_dma, &q.lits, q.fetch.clone())).bytes().map(u32::from).collect()));
                     l
                 };
                 let (mine, theirs) = (said(&s), said(&like));
-                for ((what, a), (_, b)) in mine.iter().zip(&theirs) { assert_eq!(a, b, "{what}: not the job that ran") }
+                for ((what, a), (_, b)) in mine.iter().zip(&theirs) { assert!(a == b, "{what}: not the job that ran") }
                 println!("BLURPIC   the job that ran, in all {} parts: {}", mine.len(), mine.iter().map(|m| m.0.as_str()).collect::<Vec<_>>().join(", "));
                 assert_eq!(mine.len(), theirs.len());
                 continue;
