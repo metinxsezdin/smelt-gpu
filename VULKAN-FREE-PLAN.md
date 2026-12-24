@@ -47,7 +47,7 @@ Shown "in ours" = drawn beside Vulkan into our own memory. Only "in iOS's image"
 | Colour 0 of format 90 (RGB10A2) | 10 a run, the same in both | **not offered** | no code now |
 | Colour 0 of format 10 (R8) | 6 a run, the same in both | **not offered** | no code now |
 | Colour 0 of format 554 | 2 and 0 a run | **not offered** | no code now; capui9 settled the clears |
-| The 3D wallpaper (sRGB, 2 samples) | 4 to 17 passes a start, none later as far as the logs show | **capture open** | parameter memory for 48,000 triangles, D16, culling, own vertex fetch, resolve: pvr/UICAP-NOTES.md section 18 |
+| The 3D wallpaper (sRGB, 2 samples) | 4 to 17 passes a start, none later as far as the logs show | **capture open** | our kick carries 64,082 triangles of 4 words a corner (many64b); in order: the resolve and D16 read out of `s2_*`, a resolve into rows, D16 with tests and culling, 48,000 triangles of 14 words, own vertex fetch, the bound: pvr/UICAP-NOTES.md section 22 |
 | Empty pass, 4 samples, resolved | 1 or 2 passes a run | **code open** | a clear of the picture it resolves to |
 | sRGB with 4 samples or with 1 | 2 each in 3 of 12 long runs | not known what they draw | a log line that keeps every form of `ui-target-format:81`, not only the first |
 | No draw that draws | 4 passes [R]; 80 and 32 in two runs (tria1, own10) [P] | **code done** (`SMELT_UI_EMPTY`, commands from capempty) for those that clear; one that loads needs nothing | its run |

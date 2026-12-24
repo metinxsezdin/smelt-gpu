@@ -244,7 +244,7 @@ What iOS draws in the passes whose colour target has several samples, read from 
 
 - **The 3D wallpaper** (`celosia main`; 5 passes alike in run1; `ui-target-format:81`, 4 to 17 passes at a start on the phone). 780x1740, BGRA8 sRGB, 2 samples, memoryless, cleared, resolved;
   6 indexed draws, 143,826 corners = 47,942 triangles. It needs, beside what `s2_*` (capui2) shows of the attachments:
-  - parameter memory for 48,000 triangles in one pass: `uipass::Load`'s bound does not admit it and no capture of ours describes it. This comes first, by a capture;
+  - parameter memory for 48,000 triangles in one pass: `uipass::Load`'s bound does not admit it. Our kick has carried 64,000 triangles since (section 22, with the order of what is left);
   - a D16 depth buffer, cleared, less-or-equal, written, not stored (our depth is format 260), with cull mode 2 beside it;
   - a program that fetches its own vertices (no vertex descriptor), with 6 textures;
   - the resolve of 2 samples, and an sRGB target.
@@ -334,12 +334,33 @@ the signalled fence it takes 6.0 ms against 4.0 to 5.4 of the smaller three. So 
 **For us 1 and 3 need nothing:** our lists are made with the vendor's numbers (0x100, 13, 0x200, 0x10000) and the growth is the kernel's. **2 would be a fault:** in the session's jobs there is no memory behind the address the partial-render program stores to. The
 vendor's spill buffer is written (`kickopts::spill`, tried in the kick series of 2026-12-23) for 780x1740 with one sample, not in the sessions; 2 samples need twice the bytes and the words of `s2_*`.
 
-**What would decide it, smallest first** (nothing prepared):
-1. Two of the vendor's own jobs, `x_16000` and `x_64000`, through OUR kick with iOS off, as `half1` did with capui4's (up to 12,150 corners, with and without the spill buffer; all drew). First with the spill buffer, so that a partial render has its memory. No new code but the
-   conversion. If they draw, our kernel objects carry 64,000 triangles; without the spill buffer afterwards, or with a filled pattern in it, says whether it was used.
-2. A capture with 14 words a corner and 48,000 triangles with depth D16, 2 samples and culling (capcover has all but the culling): then the job's words are known too.
-3. Only then the bound: from corners to the size of the list at its most, and the spill buffer in every session job over the old bound.
-**Run (`many`, 2026-12-24 12:29, iOS off, our kick with the spill buffer):** `x_4000` (4,050 triangles) and `x_16000` (16,200) both drew the right picture; TA 370 and 511 us, 3D 913 and 939 us after the kick. `x_64000` is prepared as `many64`, a run of its own with
-`x_4000` before it as the zero line (`SMELT_KICK=stats`, branch param-stats: the kernel's counts of the process by call 1.14 before the kick and after the last fence; their order is in no header we have, so only places that moved are printed).
+**Run: our kick carries 64,082 triangles** (2026-12-24, iOS off, the vendor's own jobs through our kick with the vendor's kind of spill buffer, one submit each):
+| job | triangles | corners | bytes at 16 a corner | picture | us after the kick's return: TA, 3D |
+|---|---|---|---|---|---|
+| `x_4000` (many, 12:29; again in many64, 14:44) | 4,050 | 12,150 | 0.19 million | right, twice | 370, 913; 530, 931 |
+| `x_16000` (many) | 16,200 | 48,600 | 0.78 million | right | 511, 939 |
+| `x_64000` (many64b, 15:00) | 64,082 | 192,246 | 3.08 million | right, 1,357,200 of 1,357,200 pixels | 1,067, 1,708 |
 
-**Beside the memory** (section 18): D16, 2 samples with resolve, sRGB, vertices fetched by the program, cull mode with depth. The memory is the one question that could have ended it, and nothing found here does.
+many64 did not send `x_64000`: pvrexec.rs makes no prepared buffer over 1 MiB, and its vertices are 2.9; many64b has them in three. (The library's own jobs are held to the same 1 MiB a buffer; the wallpaper's 24,810 vertices will have to be
+read where iOS has them, or in pieces.)
+
+**What it shows:** the free lists, sets and contexts we make hold a pass with more corners than the wallpaper has (143,826), and with more bytes than the list holds at the start (1.82 million) as long as a corner takes 16. So our bound of 912,261 bytes is not where
+anything ends.
+**What it does not show:**
+- **How.** The kernel gives 28 counts for the process (bridge call 1.14, `SMELT_KICK=stats`, branch param-stats); none moved between the kick and 5 ms after the last fence, with 4,050 triangles or with 64,082. Whether the list grew, something was rendered in part, or the
+  corners are kept smaller than 16 bytes stays open: this kernel might not count any of it.
+- **That it goes without the spill buffer.** All four submits had one. The session's jobs have none.
+- **The wallpaper's bytes.** Its corners have 14 words, not 4: up to 8.05 million bytes if none are shared, 2.6 times what ran here; 1.39 million if every vertex is kept once. Which of the two it is, is not known.
+
+**What is left for the wallpaper, in order.** The first needs no phone, 2 to 4 are one package, the last two are code. Nothing of it is begun.
+1. **Read `s2_*` to the end** (capui2, 3 sizes, 780x1740 among them): sRGB, 2 samples, D16 cleared to 1 and not kept, resolved. That is the wallpaper's set of attachments, and only some of its words are read (section 13: 3D +0x60, +0xe0, +0x220, the first
+   rectangle). Open: the end-of-tile program with the resolve, the background, the sample positions, the partial render's program and the spill buffer at 2 samples (twice the bytes).
+2. **The resolve into a picture in rows.** `s2_*` resolve into an optimal picture; the memory of iOS's target that we can reach has rows. capcover makes an optimal one only: a small change to it.
+3. **D16 with draws that test and write, and culling.** The three D16 captures have one draw without a test. Less-or-equal and writing are decoded for format 260 only. Cull mode was never captured with another value than none, nor the front face: capcover has no option for
+   them. Each takes both of its values, beside a pass that differs in nothing else.
+4. **The size:** 48,000 triangles in 6 indexed draws, 24,810 vertices of 14 words, with 1 to 3 together, with and without shared vertices. Then the same job through our kick, as here, with the spill buffer and once without: this alone answers the bytes.
+5. **The vertices the program fetches itself.** No vertex descriptor, so no fetch of ours beside the program: the vendor's compile of iOS's own pipeline should show buffers read by address, as pixel programs read theirs. Not looked at; if so, it is a rule in `pushbind` and `uilive::plan`
+   and no capture.
+6. **The bound, and the spill buffer for sessions:** from corners to the list at its most, as measured in 4, and a spill buffer in every job over the old bound.
+
+What it is worth: 4 to 17 passes at a start of iOS, none later as far as the logs show. It is needed for a phone without Vulkan, not for speed.
