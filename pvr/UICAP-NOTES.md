@@ -272,3 +272,74 @@ that names another one is refused. Behind `SMELT_UI_XR=1`, by copies only; iDroi
 
 **Bar of its run, written before it:** at least 10 passes with ` part` that load are EQUAL, from at least 2 sizes, and at least 3 that do not load; each changed the picture; none DIFFERENT. Only a run that opens screens with such
 passes can meet it. If the summary has none, the run says nothing about them.
+
+## 20. capui9, 11 jobs (2026-12-24 10:30): clears into what 542, 554 and 550 are drawn as (11 of 11 pictures right, bad=0, near=0)
+
+Predictions frozen before (pred.txt 3a3e8fd5...). **None was wrong**, the guesses from one capture included; the open question (which word holds which channel) is answered by `f_mixed`, `f_small`, `b_mixed`.
+With capui2's three clears there are 14, counted by layout below.
+
+| | 542 (RGBA16F, RG32F, BGRA8, depth) | 554 (A2R10G10B10, RGBA16F, R32F) | 550 (A2R10G10B10, RGBA16F) |
+|---|---|---|---|
+| clears seen | 6, sizes 64x64, 352x352, 704x352; 5 colours | 4, sizes 195x435, 780x1740; 4 colours | 4, sizes 116x116, 164x164, 294x294, 782x1742; 4 colours |
+| values fetched (count in the background's data) | 5 | 5 | 4 |
+| background descriptor | 00092560 001f0006 | the same | 00092540 000f0004 |
+| background program | one for 542 and 554 | the same | another, one word fewer |
+| 3D +0x4c, +0x50 | 00037540 | 00037540 | 00047540 |
+
+- **The clear colour is the first two values, in all three layouts:** value 0 = red in the low half, green in the high half; value 1 = blue low, alpha high; each a 16-bit float. A ten-bit target gets the same two halves
+  as RGBA16F, not a packed word: the end-of-tile program makes the ten bits of them. (0.25, -1, 2, 0.5) is bc003400 38004000; (0.75, 0, 0.25, 1) is 00003a00 3c003400.
+- **The colour is in nothing else:** at one size `f_ones`, `f_mixed` and `f_zero2` differ in these two words of all commands and memory, and so do `b_ones` and `b_mixed`.
+- **The values of the attachments behind colour 0 were 0 in every one of the 14,** as capcover clears them to 0. That values 2 to 4 are theirs, in the order of the slots, is supposed (RG32F two, BGRA8 one; RGBA16F two,
+  R32F one; the counts fit) and not shown. iOS does not keep them and leaves them undefined, so a job of ours may write 0.
+- **A load** (capui2, six): descriptor ...0004 / ...0002, one value fewer, value 0 is the target's state 04001300, 3D bit 6 of +0x4c off.
+- **Not seen:** a ten-bit clear of a colour that a half does not hold exactly. By arithmetic a colour that is a ten-bit code comes back as that code (the half is off by a quarter of a step at most); one between two codes is
+  rounded twice and can end a code beside Vulkan's direct rounding, if the vendor rounds differently from us. A job of ours that takes the vendor's halves has no such question.
+
+## 21. A pass that draws nothing (2026-12-24; `SMELT_UI_EMPTY=1`; capempty, 12 jobs, 12 of 12 pictures right)
+
+iOS has such passes: 4 in run1's UI part (all clear BGRA8 to 0: 780x1740 with three colours, 812x164 and 758x110 with two), and up to a few hundred in some phone runs (all2 274, ui8 127, tria1 80). One that loads
+or leaves its target undefined has nothing to do; `uilive` says `ui-nothing`. One that clears becomes a job.
+
+**Decoded, 13 captures:** capempty's eight `e_*` (780x1740 cleared to 0 and to a colour, 812x164, 64x64, RGBA16F 832x1792, 4 and 2 samples resolved at 396x396, one that loads), all as predicted, the guesses for several samples and for the load
+included; tri `r05_clear`; and for the stream alone cap27h1 `h1_clr`, cap28 `s2_92x20_clr`, `s4_832x1792_clr`, cap29 `f1_102x222_clr`.
+- The stream is the end word alone, `term >> 2, 0100c020`; the term block is as always, with one chunk of 8 bytes. The clear colour lies behind it as in every pass.
+- No table of scissors: TA +0x48, +0x50 and 3D +0x98, +0xa0, +0xa8 are 0 (both words). TA +0x5c is 0. 3D +0x44 and +0x48 are 00784000, as for lines, also with 2 and 4 samples (with a draw 00787000, 4 samples too).
+- Beside the same pass with a draw (four pairs) nothing else in the commands differs but where the data of the end of tile, the background and the partial render lie (3D +0x54, +0x1d0, +0x1e8).
+- **The vendor sends a pass that loads and draws nothing, too.** It need not be sent: the picture stays as it is.
+
+**Predicted wrong, by me, about the passes WITH a draw** (`g_*`, 4 of 4): TA +0x5c is 0 there as well, not 00010000. capui4 had said it already: the word is 0 where the vertex program gives the position alone, as capcover's `flat` does,
+and 00010000 with constants and a varying. So it is no "has geometry". Our jobs with draws keep 00010000, as iOS's programs all have varyings.
+
+- **The empty pass with 4 samples** still goes to Vulkan: iDroid's record has the memoryless picture of 4 samples and not the one it is resolved into. A pass without a draw could be offered as a clear of that one; it is a change in
+  the hook (`color0`, `offload_colors`) and waits for the count of such passes.
+
+## 22. The wallpaper's parameter memory, on paper (2026-12-24)
+
+**Where our bound comes from.** `uipass::CORNERS_MOST` = 912,261 bytes = 0x200 pages x 4096 x 0.87 / 2: half of what the common free list holds at the start, less the 13 % the firmware keeps ready. It is ours, chosen so that no
+growth and no partial render is needed; no capture says that anything ends there. The page of 4 KiB is inferred (0x41000 bytes of list for 0x10000 pages of 4 bytes).
+
+**What the wallpaper asks.** 6 draws, 47,942 triangles, 143,826 indices over 24,810 vertices. Its vertex function gives 14 words (position 4, three outputs of 3 floats, one half) [read from the library's names; the vendor's count may differ].
+| how the corners are kept | bytes |
+|---|---|
+| none shared (our bound's way of counting) | 8.05 million = 8.8 times our bound, 4.4 times what the list holds at the start |
+| every vertex once | 1.39 million: fits the start, not our bound |
+Behind the camera, outside the screen and turned away (cull mode 2, about half of a closed body) nothing need be kept. The lists of the tiles come on top; their size is not known.
+
+**What the vendor allocates for that many: nothing more.** capui2's `x_1000` to `x_64000` (1,058, 4,050, 16,200, 64,082 triangles, none shared, position alone) make the same four free lists, the same sets, the same spill object, with the same
+numbers, and never fill the spill object by themselves (130.3). `x_64000` has 192,246 corners, more than the wallpaper; at 16 bytes each that is 3.08 million, 1.7 times what the list holds at the start. Its picture is right, and from the kick to
+the signalled fence it takes 6.0 ms against 4.0 to 5.4 of the smaller three. So one of three things happens under the driver, and nothing we captured tells them apart:
+1. the list grows: the firmware asks the kernel (`RGXFWIF_FWCCB_CMD_FREELIST_GROW` [src]), 0x100 pages at a time up to 0x10000 = 256 MiB. For 8.05 million bytes that would be about seven times;
+2. partial renders, into the spill memory the vendor always hands over (kick +16, backed on demand);
+3. the corners are kept smaller than we count.
+**For us 1 and 3 need nothing:** our lists are made with the vendor's numbers (0x100, 13, 0x200, 0x10000) and the growth is the kernel's. **2 would be a fault:** in the session's jobs there is no memory behind the address the partial-render program stores to. The
+vendor's spill buffer is written (`kickopts::spill`, tried in the kick series of 2026-12-23) for 780x1740 with one sample, not in the sessions; 2 samples need twice the bytes and the words of `s2_*`.
+
+**What would decide it, smallest first** (nothing prepared):
+1. Two of the vendor's own jobs, `x_16000` and `x_64000`, through OUR kick with iOS off, as `half1` did with capui4's (up to 12,150 corners, with and without the spill buffer; all drew). First with the spill buffer, so that a partial render has its memory. No new code but the
+   conversion. If they draw, our kernel objects carry 64,000 triangles; without the spill buffer afterwards, or with a filled pattern in it, says whether it was used.
+2. A capture with 14 words a corner and 48,000 triangles with depth D16, 2 samples and culling (capcover has all but the culling): then the job's words are known too.
+3. Only then the bound: from corners to the size of the list at its most, and the spill buffer in every session job over the old bound.
+**Run (`many`, 2026-12-24 12:29, iOS off, our kick with the spill buffer):** `x_4000` (4,050 triangles) and `x_16000` (16,200) both drew the right picture; TA 370 and 511 us, 3D 913 and 939 us after the kick. `x_64000` is prepared as `many64`, a run of its own with
+`x_4000` before it as the zero line (`SMELT_KICK=stats`, branch param-stats: the kernel's counts of the process by call 1.14 before the kick and after the last fence; their order is in no header we have, so only places that moved are printed).
+
+**Beside the memory** (section 18): D16, 2 samples with resolve, sRGB, vertices fetched by the program, cull mode with depth. The memory is the one question that could have ended it, and nothing found here does.

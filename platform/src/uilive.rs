@@ -19,6 +19,7 @@
 //! - `SMELT_UI_CHAIN=1`: a pass into a level that reads the level before of the same texture gets that level alone, as a plain picture (`uichain`). With `SMELT_UI_MIPS=1` these count as
 //!   passes that read levels.
 //! - `SMELT_UI_ASTC=1` (feature `astc`): also passes that sample an ASTC 4x4 texture (204), compared by copies only.
+//! - `SMELT_UI_EMPTY=1`: also passes that clear and draw nothing, compared by copies only (capempty). One that loads needs nothing (`ui-nothing`).
 //! - `SMELT_UI_XR=1`: also passes that sample a texture of ten bits a channel (`MTLPixelFormatBGR10_XR`, 554), compared by copies only. Needs iDroid's hook to copy it
 //!   (`$PVRSP/hybrid/xr`).
 //! - `SMELT_UI_LINES=1`: also passes with lists of lines and points, by the one function iOS draws them with, compared by copies only. A pass is cut where lines begin or
@@ -127,6 +128,8 @@ pub type Sampled = fn(&RecTexture) -> Option<(u32, [u32; 4])>;
 
 const LOAD: u64 = 1;
 const CLEAR: u64 = 2;
+#[cfg(feature = "depth")]
+const DONTCARE: u64 = 0;
 
 /// The pipeline `p` as the runtime runs it with a texture of two planes at `slots`, (1 fragment, slot): its functions are lowered once more for them, so it
 /// is another pipeline, with a compile of its own. One for each `p` that lives.
@@ -155,14 +158,17 @@ fn depth(rec: &PassRecord, size: (u64, u64)) -> Result<Option<uipass::Depth>, No
     if z.texture != s.texture || format != uipass::DEPTH_STENCIL || t.is_none_or(|t| t.texture_type != 2 || t.sample_count > 1 || t.width < size.0 || t.height < size.1) || (z.level, z.slice, s.level, s.slice) != (0, 0, 0, 0) {
         return no("ui-depth", format!("format {format}, {z:?}, {s:?}, {:?}", t.map(|t| (t.texture_type, t.sample_count, t.width, t.height))));
     }
-    if (z.load, z.store, s.load, s.store) != (CLEAR, 0, CLEAR, 0) {
+    // iOS leaves the stencil undefined in every depth pass into BGRA8 of run1 (360) and clears it in those into 542 alone. An undefined one is cleared to 0 by us, as good as any other
+    // content; `plan` refuses a draw that would look at it.
+    if (z.load, z.store, s.store) != (CLEAR, 0, 0) || ![CLEAR, DONTCARE].contains(&s.load) {
         return no("ui-depth-store", format!("depth load {} store {}, stencil load {} store {}", z.load, z.store, s.load, s.store));
     }
     let clear = f64::from_bits(z.clear) as f32;
-    if !(0.0..=1.0).contains(&clear) || s.clear > 255 {
-        return no("ui-depth", format!("cleared to {clear} and {}", s.clear));
+    let stencil = if s.load == CLEAR { s.clear } else { 0 };
+    if !(0.0..=1.0).contains(&clear) || stencil > 255 {
+        return no("ui-depth", format!("cleared to {clear} and {stencil}"));
     }
-    Ok(Some(uipass::Depth { clear: clear.to_bits(), stencil: s.clear as u8 }))
+    Ok(Some(uipass::Depth { clear: clear.to_bits(), stencil: stencil as u8 }))
 }
 
 /// What a draw asks of depth and stencil with state `d` and the reference values `reference`.
@@ -493,11 +499,19 @@ fn plan_with(rec: &PassRecord, sampled: Sampled, chain: bool) -> Result<Plan, No
             };
         }
         #[cfg(feature = "depth")]
-        if out.depth.is_some() { out.tests.push(test(state, reference)?) }
+        if out.depth.is_some() {
+            let t = test(state, reference)?;
+            if t.stencil.is_some() && rec.stencil.as_ref().is_some_and(|s| s.load != CLEAR) { return no("ui-stencil-undefined", "a draw tests or writes a stencil that was not cleared") }
+            out.tests.push(t);
+        }
         out.draws.push(d);
     }
     if out.draws.is_empty() {
-        return no("ui-empty", "no draw that draws");
+        // Its picture stays as it is, or stays undefined: there is nothing to do, for Vulkan neither.
+        if c0.load != CLEAR { return no("ui-nothing", "neither a draw nor a clear") }
+        // A clear alone. What was bound for no draw is nobody's; a depth buffer is not kept (`depth`).
+        (out.pipelines, out.buffers, out.textures, out.levels, out.samplers, out.depth) = (vec![], vec![], vec![], vec![], vec![], None);
+        pushes.clear();
     }
     // A pipeline of which only the other lowering draws is not asked for.
     if cfg!(feature = "planes") && !(0..out.pipelines.len()).all(|i| out.draws.iter().any(|d| d.pipe == i)) {
@@ -526,7 +540,7 @@ fn plan_with(rec: &PassRecord, sampled: Sampled, chain: bool) -> Result<Plan, No
     let blocks = if out.astc { " astc" } else { "" };
     out.ten = out.textures.iter().any(|t| rec.textures[&t.0].pixel_format == uipass::TEN_BITS as u64);
     let xr = if out.ten { " xr" } else { "" };
-    out.shape = format!("{} {} atts={}{levels}{two}{lines}{points}{drawn}{half}{wide}{deep}{blocks}{xr}{some}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
+    out.shape = format!("{} {} atts={}{levels}{two}{lines}{points}{drawn}{half}{wide}{deep}{blocks}{xr}{some}", if names.is_empty() { "nothing".into() } else { names.join(",") }, ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
     // The read comes at once, so its size is limited before it. A single level counts as the first, which is larger.
     let texels = |t: &RecTexture, levels: u32| if t.pixel_format == uipass::ASTC as u64 { 16 * t.width.div_ceil(4).next_power_of_two() * t.height.div_ceil(4).next_power_of_two() } else if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels, bytes_of(t.pixel_format) as u32)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
     let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().zip(&out.levels).map(|(t, l)| texels(&rec.textures[&t.0], *l)).sum::<u64>();
@@ -593,6 +607,8 @@ fn proves(barred: bool, changed: Option<u64>, vert: bool) -> bool {
 
 /// `SMELT_UI_ASTC=1`.
 static ASTC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `SMELT_UI_EMPTY=1`.
+static EMPTY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `SMELT_UI_XR=1`.
 static TEN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `SMELT_UI_PART=1`.
@@ -889,6 +905,10 @@ impl Ui {
             s.refuse(why);
             return false;
         }
+        if p.draws.is_empty() && !EMPTY_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            s.refuse(No("ui-empty".into(), "a clear without a draw, and SMELT_UI_EMPTY is not 1".into()));
+            return false;
+        }
         if p.ten && !TEN_ON.load(std::sync::atomic::Ordering::Relaxed) {
             s.refuse(No(format!("ui-texture-format:{}", uipass::TEN_BITS), "SMELT_UI_XR is not 1".into()));
             return false;
@@ -1009,7 +1029,7 @@ impl Ui {
         let p = plan(rec, self.sampled).ok()?; // `after` counts why
         let mut s = self.state();
         let thin = p.draws.iter().any(|d| matches!(d.topology, Topology::Lines | Topology::Points));
-        if !s.equal_shapes.contains(&p.shape) || p.depth.is_some() || p.astc || p.ten || thin { // by copies only, so far
+        if !s.equal_shapes.contains(&p.shape) || p.depth.is_some() || p.astc || p.ten || thin || p.draws.is_empty() { // by copies only, so far
             return None;
         }
         // Whether nothing but a proof keeps this pass from being ours, for the sums.
@@ -1904,7 +1924,7 @@ impl Worker {
             say!("submit {n}: the pass changed {t} pixels{}", if t == 0 { ": equal says nothing" } else { "" });
         }
         if d.pixels == 0 {
-            say!("submit {n}: EQUAL, {} pixels: {colours} colours, {filled} pixels not zero{}", count, if colours < 2 { " (says nothing)" } else if !half && grey(&theirs) { " (all grey: red and blue may be exchanged)" } else { "" });
+            say!("submit {n}: EQUAL, {} pixels: {colours} colours, {filled} pixels not zero{}", count, if p.draws.is_empty() { " (a clear alone)" } else if colours < 2 { " (says nothing)" } else if !half && grey(&theirs) { " (all grey: red and blue may be exchanged)" } else { "" });
         } else {
             let at = d.first.map_or(0, |(x, y)| (y as usize * p.width as usize + x as usize) * pixel);
             say!("submit {n}: DIFFERENT, {} of {} pixels ({} by one), at most by {}, first {:?} vulkan {:02x?} smelt {:02x?}, within {:?}; {moved} of {} buffers written since",
@@ -2223,6 +2243,7 @@ pub fn wanted(mode: offload::Mode) -> bool {
 pub fn install() {
     crate::uiclock::report();
     let settings = Settings::from_env();
+    EMPTY_ON.store(std::env::var("SMELT_UI_EMPTY").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
     TEN_ON.store(std::env::var("SMELT_UI_XR").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
     PART_ON.store(std::env::var("SMELT_UI_PART").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
     HALF_ALONE.store(std::env::var("SMELT_UI_HALF").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
@@ -2516,6 +2537,14 @@ pub(crate) mod tests {
         assert_eq!(class(&|_| ()), "");
         assert_eq!(class(&|r| r.depth.as_mut().unwrap().store = 1), "ui-depth-store");
         assert_eq!(class(&|r| r.stencil.as_mut().unwrap().load = LOAD), "ui-depth-store");
+        assert_eq!(class(&|r| r.depth.as_mut().unwrap().load = DONTCARE), "ui-depth-store");
+        // As iOS has it: undefined, and no draw looks at it. This record's second draw does.
+        assert_eq!(class(&|r| r.stencil.as_mut().unwrap().load = DONTCARE), "ui-stencil-undefined");
+        let mut idle = r.clone();
+        idle.stencil.as_mut().unwrap().load = DONTCARE;
+        idle.depth_states.values_mut().for_each(|s| s.faces = [keep; 2]);
+        let idle = super::plan(&idle, sampled).unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(idle.depth, Some(uipass::Depth { clear: 0x3f80_0000, stencil: 0 }));
         assert_eq!(class(&|r| r.stencil = None), "ui-depth");
         assert_eq!(class(&|r| r.depth.as_mut().unwrap().level = 1), "ui-depth");
         assert_eq!(class(&|r| r.textures.get_mut(&5).unwrap().pixel_format = 252), "ui-depth");
@@ -2588,6 +2617,98 @@ pub(crate) mod tests {
         assert_eq!(back.draws.iter().map(|d| (d.count, d.scissor.x, d.index.unwrap().bits)).collect::<Vec<_>>(), [(6, 0, 16), (6, 8, 16)]);
         assert_eq!(kicks.lock().unwrap().len(), 2);
         std::fs::remove_dir_all(&dump).unwrap();
+    }
+
+    /// Every kind of pass behind a switch of its own goes the phone's way: from the record to the comparison, through [`uipass::check`], in a session with slim jobs. joint2 (2026-12-24) had ASTC and
+    /// depth on, both green in tests of their own, and drew neither: the check knew no ASTC, and iOS's stencil is undefined where the test's was cleared. So here the records are as iOS's.
+    /// The session is chosen by the process's environment: this test starts itself again with the phone's.
+    #[cfg(all(feature = "astc", feature = "depth", feature = "turn", feature = "half"))]
+    #[test]
+    fn every_kind_goes_the_whole_way() {
+        const PHONE: [(&str, &str); 5] = [("SMELT_UI_SESSION", "1"), ("SMELT_UI_SLIM", "1"), ("SMELT_UI_SLOTS", "3"), ("SMELT_UI_TAILS", "1"), ("SMELT_UI_LOAD", "1")];
+        if !PHONE.iter().all(|(k, v)| std::env::var(k).is_ok_and(|x| x == *v)) {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+            let out = c.args(["--exact", "uilive::tests::every_kind_goes_the_whole_way", "--nocapture"]).envs(PHONE).output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            print!("{}", said.lines().filter(|l| l.starts_with("KIND") || l.starts_with("SKIP")).map(|l| format!("{l}\n")).collect::<String>());
+            assert!(out.status.success() && said.contains("1 passed"), "{said}\n{}", String::from_utf8_lossy(&out.stderr).lines().filter(|l| !l.starts_with("smelt-hybrid: replay-kick") && !l.starts_with("smelt-hybrid: kick-")).collect::<Vec<_>>().join("\n"));
+            return;
+        }
+        crate::pvrexec::map_depth();
+        assert!(uisession::on() && uisession::slim() && crate::pvrexec::depth_buffer().is_some(), "not the phone's configuration");
+        let (Some((dir, base)), Some((p, found))) = (base(), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        for x in [&ASTC_ON, &TEN_ON, &PART_ON, &EMPTY_ON] { x.store(true, std::sync::atomic::Ordering::Relaxed) }
+        HALF_ALONE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (w, h) = (64u64, 48u64);
+        let fill = |bytes: u64| vec![0x5a; (w * h * bytes) as usize];
+        let plain = record(&p, w, h, fill(4));
+        let loads = |r: &mut PassRecord, bytes: u64| {
+            r.colors[0].load = LOAD;
+            r.before = Some(late(fill(bytes), (bytes * w) as usize));
+        };
+        let halves = || {
+            let mut r = record(&Arc::new(RecPipeline { colors: vec![(0, 115), (1, 115)], ..(*p).clone() }), w, h, vec![]);
+            r.textures.insert(1, texture(115, w, h));
+            r.after = Some(late(fill(8), 8 * w as usize));
+            r
+        };
+        let samples = |format: u64, row: usize| {
+            let mut r = plain.clone();
+            let t = r.textures.get_mut(&3).unwrap();
+            *t = texture(format, 40, 20);
+            t.late = Some(late((0..40 * 20 * bytes_of(format)).map(|i| i as u8).collect(), row));
+            r
+        };
+        // iOS's into BGRA8: depth cleared to 0, stencil undefined, neither kept; the three states its draws have.
+        let deep = || {
+            use reims_vgpu_vulkan::offload::RecDepth;
+            let mut r = record(&Arc::new(RecPipeline { colors: vec![(0, 80), (1, 105), (2, 80)], depth_pixel_format: 260, stencil_pixel_format: 260, ..(*p).clone() }), w, h, fill(4));
+            r.textures.get_mut(&2).unwrap().pixel_format = 105;
+            r.textures.insert(4, texture(80, w, h));
+            r.textures.insert(5, texture(260, w, h));
+            r.colors.push(RecAttachment { index: 2, texture: 4, load: 0, store: 0, clear: [0; 4] });
+            let of = |load| Some(RecDepth { texture: 5, level: 0, slice: 0, load, store: 0, clear: 0 });
+            (r.depth, r.stencil) = (of(CLEAR), of(DONTCARE));
+            for (compare, write) in [(6, false), (6, true), (7, false)] {
+                r.depth_states.insert(r.cmds.len(), RecDepthState { compare, write, faces: [[7, 0, 0, 0, !0, !0]; 2] });
+                r.cmds.push(RecCmd::DepthStencil { disabled: compare == 7 });
+                r.cmds.push(RecCmd::DrawIndexed { primitive: 3, count: 6, index_type: 0, buffer: 21, offset: 0 });
+            }
+            r
+        };
+        let with = |mut r: PassRecord, change: &dyn Fn(&mut PassRecord)| { change(&mut r); r };
+        let kinds: Vec<(&str, PassRecord)> = vec![
+            ("as before", plain.clone()),
+            (" astc", samples(204, 160)),
+            (" xr", samples(554, 160)),
+            (" depth", deep()),
+            (" depth", with(deep(), &|r| loads(r, 4))),
+            (" part", with(plain.clone(), &|r| r.part = Some((40, 30)))),
+            (" part", with(plain.clone(), &|r| { r.part = Some((40, 30)); loads(r, 4) })),
+            (" half", halves()),
+            (" half", with(halves(), &|r| loads(r, 8))),
+            (" half part", with(halves(), &|r| { r.part = Some((40, 30)); loads(r, 8) })),
+            ("nothing clear", with(plain.clone(), &|r| r.cmds.truncate(3))),
+            ("nothing clear", with(halves(), &|r| r.cmds.truncate(3))),
+        ];
+        let settings = || Settings { most: 9, each: 9, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: true };
+        for (k, (name, r)) in kinds.iter().enumerate() {
+            let shape = plan(r, sampled).unwrap_or_else(|e| panic!("{k}{name}: {}: {}", e.0, e.1)).shape;
+            assert!(*name == "as before" || shape.contains(name), "{k}{name}: {shape}");
+            // Where the runtime's scratch draw shows colour 0: in the first word where it is RGBA16F.
+            let mut found = found.clone();
+            if shape.contains(" half") { found.colour0 = Some(0) }
+            let (kicker, kicks) = crate::hybrid::tests::kicker_into(&dir, region());
+            let reload = Reload(BTreeMap::from([((80, 0), vec![1; 19]), ((80, 2), vec![2; 18]), ((115, 0), vec![3; 15])]));
+            let (mut exec, ui) = start_with(kicker, base.clone(), found, settings(), Pipes::default(), Some(reload));
+            ui.state().equal_clears = [1; 2];
+            let mut seq = 0;
+            assert_eq!(offer(&mut exec, &mut seq, r), Ok(None), "{k}{name}");
+            let s = ui.state();
+            assert_eq!((s.counts.submitted, s.counts.equal, s.counts.different, s.counts.refused.len(), &s.over), (1, 1, 0, 0, &None), "{k}{name}: {:?}", s.counts);
+            assert_eq!(kicks.lock().unwrap().len(), 1, "{k}{name}");
+            println!("KIND {k} {shape}");
+        }
     }
 
     /// iOS's shape with lines (capui8 `j_ios1`): triangles, lines, points and triangles are three jobs, each on the picture of the one before, on a GPU that draws nothing:
@@ -3967,7 +4088,10 @@ pub(crate) mod tests {
             ("ui-primitive:2", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 2, start: 0, count: 3 }))),
             ("ui-lines", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 1, start: 0, count: 3 }))),
             ("ui-buffer", class(&|r| r.cmds.push(RecCmd::DrawIndexed { primitive: 3, count: 3, index_type: 0, buffer: 77, offset: 0 }))),
-            ("ui-empty", class(&|r| r.cmds.truncate(3))),
+            // A clear alone is planned with nothing bound; nothing at all is not.
+            ("", class(&|r| (r.colors[0].load, _) = (CLEAR, r.cmds.truncate(3)))),
+            ("ui-nothing", class(&|r| (r.colors[0].load, _) = (LOAD, r.cmds.truncate(3)))),
+            ("ui-nothing", class(&|r| (r.colors[0].load, _) = (0, r.cmds.truncate(3)))),
             ("ui-size", class(&|r| { r.buffers.insert(20, RecBuffer::new(uipass::DATA_MOST, || None)); })),
             ("ui-depth", class(&|r| { r.pipelines.insert(9, of(&|p| p.depth_pixel_format = 252)); })),
             ("ui-vertex-step", class(&|r| { r.pipelines.insert(9, of(&|p| p.steps[0].1 = 2)); })),

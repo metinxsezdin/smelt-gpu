@@ -108,15 +108,27 @@ pub fn crowded(d: &smelt_cmd::Desc, d3: &[u32], rd: &dyn Fn(u64, usize) -> Optio
     (n > room).then(|| format!("refused: ui-scissors: {n} changes of the scissor, a table for {room}"))
 }
 
-/// Ends a job's table of scissors where the vendor would, in its 3D command; the address is for `Layout::geom_b`, of which the TA command is built.
-pub fn table(s: &mut smelt_cmd::snap::Snapshot) -> Result<u64, String> {
-    let end = scissors_end(changes(s)?)?;
+/// Where a job's table of scissors begins and ends. A pass without a draw has none, and its commands say 0 for both (capempty, 8 of 8, and
+/// `$PVRSP/tri` `r05_clear`).
+pub fn ends(s: &smelt_cmd::snap::Snapshot) -> Result<[u64; 2], String> {
+    if s.find(0xeb_0000_2000, 2).is_some_and(|(i, k)| s.bufs[i].words[k + 1] == 0x0100_c020) { return Ok([0; 2]) }
+    Ok([SCISSORS_AT, scissors_end(changes(s)?)?])
+}
+
+/// Ends a job's table of scissors where the vendor would, in its 3D command; the addresses are for `Layout::geom_a` and `geom_b`, of which the TA command
+/// is built.
+pub fn table(s: &mut smelt_cmd::snap::Snapshot) -> Result<[u64; 2], String> {
+    let [from, end] = ends(s)?;
     let d3 = s.parts.get_mut("3D").filter(|w| w.len() > 0xac / 4).ok_or("refused: ui-scissors: no 3D command")?;
     if [d3[0x98 / 4], d3[0x9c / 4], d3[0xa4 / 4], d3[0xac / 4]] != [SCISSORS_AT as u32, 0x80, 0x80, 0x80] || d3[0xa0 / 4] != d3[0xa8 / 4] {
         return Err(format!("refused: ui-scissors: the 3D command names another table: {:08x?}", &d3[0x98 / 4..0xb0 / 4]));
     }
-    (d3[0xa0 / 4], d3[0xa8 / 4]) = (end as u32, end as u32);
-    Ok(end)
+    if from == 0 {
+        d3[0x98 / 4..0xb0 / 4].fill(0);
+    } else {
+        (d3[0xa0 / 4], d3[0xa8 / 4]) = (end as u32, end as u32);
+    }
+    Ok([from, end])
 }
 
 /// `scissors`: the end of the job's table in both commands. Returns the changes and the end.
@@ -267,7 +279,7 @@ mod tests {
         assert_eq!(said(&d, &d3), "");
         assert!(crowded(&d, &d3, &|a, n| if a >> 32 == 0xeb { rd(a, n) } else { None }).unwrap().contains("no TA record"));
         assert_eq!(crowded(&d, &d3, &|_, _| None), None);
-        assert_eq!((table(&mut t), t.parts["3D"] == d3, t.bufs == same.bufs), (Ok(0x80_0011_f180), true, true));
+        assert_eq!((table(&mut t), t.parts["3D"] == d3, t.bufs == same.bufs), (Ok([SCISSORS_AT, 0x80_0011_f180]), true, true));
     }
 
     /// Size, image state and the two bits of the 3D command are the vendor's, in every capture of these sizes with three colours like iOS's.
