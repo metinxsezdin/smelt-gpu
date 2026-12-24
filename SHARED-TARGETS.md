@@ -256,14 +256,21 @@ So iOS's queue cannot hang by our waiting as long as the kernel ends every job i
 - **Only the fence of a job the kernel has already taken is given away,** never one of a job that is only laid out.
 - **The first fence that is late (over 5 ms after its turn came on the GPU) or ends with an error is the end of turns in this process.** That limits the damage to one pass; it does not repair it.
 
-*A small run for this, iOS off, no hang made on purpose:* vk_wait with a fence that stays open for about 60 ms (as many jobs before the last as that takes), to see that Vulkan's queue bears such a wait and does not call its device lost. A real hang can end in a reboot (`--kick`: page fault); I would not make one.
+*Is the context healthy at the kick?* The kernel has no answer to that which we could trust: after the hang of h2 the fence said status 1 and the device status stayed ok. So it is told by what the slot did: its last job ended in time with status 1 and was looked at and found drawn; nothing was placed, moved or mapped anew in it since
+but this job's own words; no job of the session is late. A slot's first job therefore never gives its fence away, nor the first after a new program or a new picture was brought in. This keeps a *known* trouble away from Vulkan. That this very job may end with an error can never be excluded, and what Vulkan does then is unknown.
+
+*A small run for this, iOS off, no hang made on purpose:* a fence of ours that stays open for about 60 ms while a submit of Vulkan's waits for it, to see that its queue bears that, does not call the device lost, and that later submits on this queue and another end normally. A real hang can end in a reboot (`--kick`: page fault); I would not make one.
+Our own jobs do not reach that: the longest recorded ones take 3 to 5 ms, and only as many can wait at once as there are slots. A kick of ours that waits for long work of Vulkan's on another queue does, and it shows on the way whether our kick waits for a fence of Vulkan's (step B's question).
 An error status cannot be made without one, so what Vulkan does with it stays unknown.
 
 **2. Nobody can look before Vulkan goes on.** What stands in for the look:
 - *Before the pass:* today's three proofs of the very pipelines (by copies, in a turn, dry), and in front of step A a fourth: at least 20 passes of the set drawn in Vulkan's stead with the look, every one changed, none dropped. The set loses it with whatever makes it lose the others.
 - *After the pass, late:* Vulkan copies the image for us, once before our job and once behind our fence, in the segments that hand it over and take it back. The runtime already copies the target before a turn. We compare the two when the command buffer is over: nobody waits. Changed nothing at all: dropped. It costs two copies of the image on
   the GPU, some 0.45 ms each for a whole screen (vkw3: 904 us for two), so not for every pass: for each of a set's first 20 under step A, then one in 16, and all again after anything unusual.
-- **It notices a drop, and does not mend it.** By then the picture was shown. One noticed drop ends step A in this process: turns go on as today, with the look.
+- **It notices a drop, and does not mend it.** By then the picture was shown. One noticed drop ends step A in this process: turns go on as today, with the look; the pass is named, and its whole job with both copies is written down.
+- *In the first runs every pass is looked at so, none is left out.* The two copies come on top of Vulkan's queue: some 0.9 ms of GPU time for a whole screen, against 0.55 of the pass itself. With two such passes in a frame that is 1.8 ms of its 16.7. So it is a price for the test runs, and one more reason for a sample later.
+- *Only passes that load, at first the shapes drawn in step4d and 4e.* A dropped pass that clears would leave the old picture where a new one belongs, and the marks that show it today are written and read by the CPU, before and after: neither is possible here.
+- **How much is allowed** (the coordinator, 2026-12-24): in test runs behind the switch, one missing pass in a process. The default is the user's word, asked for with numbers of several long runs, and not before none was missing in 10,000 passes.
 - What it cannot see is what today's look cannot either: a pass of which only a part was drawn, and a wrong colour. That is what the comparisons before are for.
 
 **3. Which submits must carry the semaphore.** A binary semaphore is waited for once, by one submit.
