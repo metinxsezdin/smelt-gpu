@@ -436,6 +436,8 @@ impl Own {
                 return Ok(Program { pixel, slots: lower::sample_slots(&e, &g)?, noise: None, near: false, other: None, conditions: vec![], path: true });
             }
             if let Some((pixel, conditions)) = three.as_ref().and_then(|t| rimfrag::select(&g, t).ok()) {
+                // Ours leaves out a discard. That no state of the draw waits for one was seen without depth alone (SOLVER-NOTES), and iOS draws them so.
+                if p.depth_pixel_format != 0 || p.stencil_pixel_format != 0 { return Err(smelt_shaderc::Error::Unsupported("own-rims: a pass with depth or stencil".into())) }
                 if !rims { return Err(smelt_shaderc::Error::Unsupported("own-rims: a program of our own that no picture has proved: SMELT_UI_OWN_RIMS=1 takes it".into())) }
                 return Ok(Program { pixel, slots: None, noise: None, near: false, other: None, conditions, path: true });
             }
