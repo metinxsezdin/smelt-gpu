@@ -706,3 +706,18 @@ bounds: refusals hidden behind these are not visible, and compute fields must al
 | + fwidth, dot, sqrt, rsqrt | 24.5 |
 | + 8/16-bit integer loads (learn1 has 16-bit loads only; the census does not say how many need 8-bit) | 29.8 |
 Texture sampling is not in learn1: alone it is +19.1 %, the largest single blocker.
+
+## 2026-12-24: roundings to half between operations: sometimes dropped, sometimes kept. The live program decides, nothing else
+
+A shader that rounds a value to half and goes on in f32 (`OpFConvert` to half and back; metal2vulkan writes iOS's shaders so). Whether the vendor's program rounds there:
+
+| | Dropped | Kept |
+|---|---|---|
+| Our shaders | cappath: 15 of 15 are, word for word, their twins without the roundings (inputs, sums, products, clamps, a tile read, a constant; **no texture in any of them**). twins1 and twins2: colour x texel with only the live program's roundings written down | twins3: colour x texel with every step rounded, the texel too: 8 of 8 pictures show them, one too many for the live program. twins4: the same with the decoding of the XR formats in it, `xr` 8 of 8 as the live program; its `one` and `zero` steps not |
+| iOS's live programs | `path_rect`, `path_blit` (VERTEX-NOTES); 0148e7 | 8ff2dc (colour x texel), the dithers (noise - 0.5): live1's pictures |
+
+- **It is not "dropped except with the XR step":** twins3 has no such step and keeps them. 8ff2dc and 0148e7 differ in one shuffle, and one keeps what the other drops: it is the compiler's own rewriting.
+- `NoContraction` on the conversions does not keep them (twins2b). `OpQuantizeToF16` does, by a long program with branches.
+- What the two columns have in common is not known. That every kept one has a texel or a noise in it, and no dropped one of cappath has, is an observation on few shapes, not a rule.
+- **So:** a program of ours follows the live program of that very pipeline, read or run on numbers; neither column may be carried over to another function. Where only our own shader was captured, whether
+  iOS's rounds there is open.
