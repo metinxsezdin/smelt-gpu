@@ -25,7 +25,8 @@
 // The bar, written before the run that uses it. The gauge is a PASS of Vulkan's into 780x1740 (a clear and a rectangle over half of it): it needs the same part of the GPU as our 3D. One every 5 ms.
 // Nothing of ours is sent before two seconds in a row have gone by in which no such pass took 2 ms longer than the shortest there was. The 2 ms are not from any measured spread but from
 // our limit: a job of ours has 5 ms and takes 1.3 alone, so what keeps the GPU for less does it no harm. After 30 s without such two seconds the program says so, and nothing of ours is sent.
-// It shows what was, not what comes: a job of ours can still be late, and then the program ends as said above.
+// It shows what was, not what comes. Two quiet seconds say nothing of somebody who holds the GPU every five or ten: the late passes are listed with their moments and the times between them. And
+// a job of ours that is late after a quiet gauge shows that this gauge is not the right one either; that is then what the run found.
 // Rounds of about 5, 20 and 66 ms, each only after a good one, each as long as the speed of the one before says. How long the first queue really stood is measured, and a round counts only from
 // 3, 14 and 60 ms on: less says nothing about 60. The first that is not good ends the program, and nothing is freed. No retry.
 //
@@ -103,6 +104,15 @@ fn by_clock(all: &[Copied]) -> Vec<String> {
     }).collect()
 }
 
+/// The passes that were late against the shortest of all, and the milliseconds from each to the next.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn late(all: &[(u64, i64)]) -> (Vec<(u64, i64)>, Vec<u64>) {
+    let least = all.iter().map(|a| a.1).min().unwrap_or(0);
+    let v: Vec<_> = all.iter().filter(|a| a.1 >= least + LATE_US).copied().collect();
+    let between = v.windows(2).map(|w| w[1].0 - w[0].0).collect();
+    (v, between)
+}
+
 /// What Vulkan's passes took: (when it was over, in ms, how long it took in us). Quiet: two seconds in a row up to the last, none of them [`LATE_US`] longer than the shortest of all.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn quiet(all: &[(u64, i64)]) -> bool {
@@ -132,6 +142,8 @@ mod tests {
         assert!(with(100, 2699) && !with(100, 2700) && !with(200, 2700) && with(0, 2700));
         // One that is short makes the ones before it late.
         assert!(!quiet(&[every(200, 2700), vec![(2110, 700)]].concat()));
+        assert_eq!(late(&[(5, 700), (10, 2700), (20, 2699), (1010, 9000), (1020, 700), (2510, 3000)]), (vec![(10, 2700), (1010, 9000), (2510, 3000)], vec![1000, 1500]));
+        assert_eq!(late(&[]), (vec![], vec![]));
         // Seen two seconds after the last late one.
         let mut v = every(400, 700);
         v[200].1 = 9000;
@@ -530,8 +542,8 @@ fn rounds(exec: &PvrExecutor, desc: &Desc, snap: &Snapshot, va: u64) -> Result<i
         let mut t: Vec<i64> = p.iter().map(|x| x.1).collect();
         t.sort();
         let least = t.first().copied().unwrap_or(0);
-        format!("{} passes of Vulkan's, {least} / {} / {} us, now {:?} MHz; late (ms, us): {:?}", t.len(), t.get(t.len() / 2).copied().unwrap_or(0), t.last().copied().unwrap_or(0), uiclock::now(),
-            p.iter().filter(|x| x.1 >= least + LATE_US).collect::<Vec<_>>())
+        format!("{} passes of Vulkan's, {least} / {} / {} us, now {:?} MHz; late (ms, us) and the ms between them: {:?}", t.len(), t.get(t.len() / 2).copied().unwrap_or(0), t.last().copied().unwrap_or(0), uiclock::now(),
+            late(p))
     };
     while !quiet(&passes) {
         if began.elapsed().as_secs() >= 30 {
