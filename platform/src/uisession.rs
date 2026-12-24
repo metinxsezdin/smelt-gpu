@@ -2790,6 +2790,10 @@ pub(crate) mod tests {
     #[test]
     fn a_landing_buffer_is_not_drawn_into_while_its_picture_is_wanted() {
         let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        fn job<'a>((desc, snap): (&'a Desc, &'a Snapshot), landing: &'a Landing) -> Job<'a> {
+            Job { desc, snap, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { landing: Some(landing), ..Beside::default() } }
+        }
+        let of = (&jobs[0].0, &jobs[0].1);
         for reader_first in [true, false] {
             let (w, open) = world();
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 2, tails: true, look: true, append: false, timelines: false, fences: true });
@@ -2797,9 +2801,7 @@ pub(crate) mod tests {
             let landing = buffer.next().unwrap();
             assert!(buffer.next().is_none(), "one at a time");
             let reader = landing.reader();
-            let job = |landing| Job { desc: &jobs[0].0, snap: &jobs[0].1, fill: None, before: None, after: &[], anew: false, changes: None, source: None, onto: None, unordered: false,
-                beside: Beside { landing: Some(landing), ..Beside::default() } };
-            let t = s.lay(&open, &job(&landing)).unwrap();
+            let t = s.lay(&open, &job(of, &landing)).unwrap();
             drop(landing);
             s.kick(t, None).unwrap();
             assert!(buffer.next().is_none(), "drawn into and read");
@@ -2815,7 +2817,7 @@ pub(crate) mod tests {
             let again = buffer.next().expect("nobody holds it");
             s.release(t);
             // The job that never ends: the session is over, and the buffer gives nothing any more.
-            let t = s.lay(&open, &job(&again)).unwrap();
+            let t = s.lay(&open, &job(of, &again)).unwrap();
             drop(again);
             s.kick(t, None).unwrap();
             w.lock().unwrap().dead = true;
