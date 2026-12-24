@@ -120,7 +120,9 @@ impl Group {
         match (self.kind, self.d.bank) {
             (Greater | Equal, Bank::None) => {}
             (Greater | Equal, _) => return bad("the result"),
-            (_, bank @ (Bank::R | Bank::I)) if self.d.n < if bank == Bank::R { 16 } else { 2 } && self.d.part != Part::Both => {
+            (_, bank @ (Bank::R | Bank::I)) if self.d.n < if bank == Bank::R { 58 } else { 2 } && self.d.part != Part::Both => {
+                // 16 and 32 of a register's number (SOLVER-NOTES: every one from 16 to 57, 305 values of ours)
+                w |= on(self.d.n >> 4 & 1 == 1, 42) | on(self.d.n >> 5 & 1 == 1, 45);
                 w |= D.iter().enumerate().fold(0, |a, (i, b)| a | on(self.d.n >> i & 1 == 1, *b));
                 w |= on(self.d.part == Part::Whole, 3) | on(self.d.part == Part::High, 72) | if bank == Bank::I { bits(&[5, 8, 18]) } else { 0 };
             }

@@ -139,6 +139,9 @@ iOS's OWN live programs draw?
 THE PASS is the same in all three parts: 780x1740, colours BGRA8, RGBA16F, R32F as iOS has them, colour 0 loaded with one picture; two copies (left and right half, different scales), a quad with a new
 picture, twelve shapes, one for each region of 260 x 435. Every draw is the same quad of six indices over the whole target, corners at exactly -1 and 1, cut by its scissor. Outside the shapes colour 1
 comes back into colour 0, scaled in twelve ways. %(pass)s
+Checked once more by the package's writer, with a reader of his own, not the maker's: both jobs hold the table's pictures, all 15 blocks and the tables whole. The draws' state names entry d2 for the copies
+and d4 for the shapes in `live`, which start iOS's two programs; d3 and d6 in `ours`, which start ours; the entries of iOS's two in `ours` (d2, d5) are named by no draw. The shape's entry says "takes
+derivatives", its iterators are those of capkeep's rr_k1, the copy has none, as cp_k1.
 
 (1) THE VENDOR'S DRIVER, one submit, with our own shaders' captured forms (capkeep cp_k1, rr_k1). It is a REFERENCE only if: the fence came in time (RESULT PASS); the programs that were compiled are
     those of capkeep, all their words, in the dump taken before the submit; and where the model has no edge (coverage 0 or 1: %(flat)d pixels) the picture is the model's in at least 99.9 %% of them.
@@ -167,7 +170,8 @@ THREE GPU SUBMITS, each in a process of its own, no retry:
       The vertex program and the quad's program are the vendor's from iOS's pipelines. Both jobs passed the check that every job of ours passes before a kick, on the Mac.
   WHAT LIES WHERE THE TABLES ARE: iOS's gamma tables (buffer 7, 128 KiB) are bound and mapped in both jobs, though every draw's flag is 0: tables.bin, 10.0 in every entry, so that a program that read
   them would paint white, and none can read an address that is not there.
-The live programs come from the shader cache on this Mac. They lie in jobs/live/tri_va.bin and nowhere else; that folder never goes into git, nor its words into notes or logs.
+The live programs come from the shader cache on this Mac. They lie in jobs/live/tri_va.bin, and in
+jobs/ours/tri_va.bin as well, unused there: neither inplace nor inplace-own ever goes into git, nor their words into notes or logs.
 Needs in (1): dynamicRenderingLocalRead, dynamicRendering, shaderFloat16, uniform 16-bit storage, independentBlend (matpic2 had them), and uniform offsets of 512 or a part of it.
 
 RUN (coordinator only: iOS off; PHONE-STOP moved aside and put back as in AGENTS.md):
