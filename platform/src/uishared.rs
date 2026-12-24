@@ -1409,8 +1409,8 @@ pub(crate) mod tests {
     pub(crate) struct Hands {
         pub(crate) seen: Option<Seen>,
         /// Marks a job leaves; the marks cannot be put.
-        left: usize,
-        no_marks: bool,
+        pub(crate) left: usize,
+        pub(crate) no_marks: bool,
         /// What the target holds at each look: the last stays.
         pub(crate) looks: RefCell<Vec<u8>>,
     }
