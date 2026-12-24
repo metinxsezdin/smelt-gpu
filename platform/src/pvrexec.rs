@@ -615,8 +615,22 @@ pub(crate) mod draw {
             }).collect()
         }
 
+        /// A buffer of the job's that a session cannot hold: no whole pages, over 1 MiB, or not for the CPU. To be asked before there is a connection, so that
+        /// the job is refused and the executor goes on.
+        pub fn unheld(d: &Desc, snap: &Snapshot) -> Option<String> {
+            let hid = gpu_only(d, snap);
+            wanted(d, snap, &hid).into_iter().filter(|b| !is_ts(b)).find_map(|b| {
+                let size = 4 * b.words.len() as u64;
+                (size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30)
+                    .then(|| format!("the job's buffer {:#x} ({size:#x} bytes, flags {:#x}) is none a session can hold", b.va, b.flags))
+            })
+        }
+
         impl Session {
             pub fn new(dev: Device, d: &Desc, snap: &Snapshot) -> std::result::Result<Session, JobError> {
+                if let Some(why) = unheld(d, snap) {
+                    return Err(input(why).into());
+                }
                 let dev: &'static Device = Box::leak(Box::new(dev));
                 let mem: &'static MemContext<'static> = Box::leak(Box::new(MemContext::new(dev)?));
                 for i in 0..16u32 {
@@ -638,9 +652,6 @@ pub(crate) mod draw {
                     let buf = if is_ts(b) {
                         None
                     } else {
-                        if size & 0xfff != 0 || size > 0x10_0000 || b.flags & 0x30 != 0x30 {
-                            return Err(input(format!("session: buffer {:#x}", b.va)).into());
-                        }
                         let flags = if b.flags >> 32 != 0 { 0x333 } else { b.flags };
                         let g = bufs.add(mem.alloc(Place::At(b.va), size, flags, SUB)?);
                         if !g.write_bytes(0, &bytes(&b.words)) || g.read(b.words.len() - 1) != b.words.last().copied() {
@@ -1888,6 +1899,9 @@ impl PvrExecutor {
         if !st.session.as_ref().is_some_and(|s| s.fits(d, snap)) {
             if st.sessions >= self.max_sessions {
                 return Err(ExecError::Region(format!("{} sessions made: the layout keeps changing", st.sessions)));
+            }
+            if let Some(why) = draw::job::unheld(d, snap) {
+                return Err(ExecError::Overlap(why));
             }
             let t = (self.transport)().map_err(ExecError::Kmd)?;
             let dev = Device::connect(t).map_err(|e| ExecError::Kmd(e.to_string()))?;

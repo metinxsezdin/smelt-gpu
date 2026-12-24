@@ -550,8 +550,14 @@ fn stream_of(v: &Snapshot) -> Result<u64, String> {
     }
 }
 
-/// Bytes of each pushed pointer's buffer that are read and mapped (from its page on).
+/// Bytes of each pushed pointer's buffer that are read and mapped (from its page on). For the runtime's own zeros, which every draw that checks its loads is
+/// pushed, that is all of them: a chunk of 64 KiB, of which no load reads more than 16 bytes (metal2vulkan-runtime `ring.rs`, "the zero range").
 pub const PUSHED_BYTES: u64 = 0x1_0000;
+
+/// A buffer of the general heap above this is a block that several draws share, not one of the draw's: the runtime's ring has 32 chunks in one of 2 MiB,
+/// each another command buffer's. Such a one is never taken whole, whichever range leads into it (there: `Reach`'s look at what a pushed pointer names). (ring1, 2026-12-24: taken so, the screen's session could not hold it, and no frame was
+/// drawn. Until 9eef24e a grab had no room to read it, and it came as the pages of [`PUSHED_BYTES`].) The draws' own were 0x20000 at most in every grab.
+const LONG_BUFFER: u64 = 0x4_0000;
 
 /// The buffer addresses the kick's draw is pushed: the 64-bit words between the state buffer's start and the state block that
 /// are 0x7f'8....... (address - 0x80000000, `find_at_stream`'s device-address rule) or a 0x80 address.
@@ -809,7 +815,19 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
     if buf_of(data) == Some(data) {
         take.push(data);
     }
-    let bufs: Vec<Buf> = v.bufs.iter().filter(|b| take.contains(&b.va) || VCOMP_TAKE_FIXED.contains(&b.va)).cloned().collect();
+    let mut bufs: Vec<Buf> = v.bufs.iter().filter(|b| take.contains(&b.va) || VCOMP_TAKE_FIXED.contains(&b.va)).cloned().collect();
+    // Of a long one only the pages of the draw's own ranges ([`LONG_BUFFER`]); `find_draw` adds those the draw is pushed a pointer to.
+    for b in bufs.extract_if(.., |b| b.va >> 32 == 0x80 && b.va != sb && 4 * b.words.len() as u64 > LONG_BUFFER) {
+        let end = b.va + 4 * b.words.len() as u64;
+        for r in ranges.iter().filter(|r| b.va <= r.start && r.start < end) {
+            for va in (r.start & !0xfff..r.end.min(end)).step_by(0x1000) {
+                let at = ((va - b.va) / 4) as usize;
+                if let Some(w) = b.words.get(at..at + 0x400).filter(|_| !pages.iter().any(|p| p.va == va)) {
+                    pages.push(Buf { va, flags: ZERO_FLAGS, words: w.to_vec() });
+                }
+            }
+        }
+    }
     let tex_state_va = ranges.iter().find(|r| r.why.contains("image-state") || r.why.contains("image entry")).map(|r| r.start)
         .or_else(|| {
             // Fallback for live displayPresent snapshots where the texture descriptor is in

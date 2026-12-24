@@ -1922,6 +1922,69 @@ pub(crate) mod tests {
         assert_eq!(kept, 13, "every frame after the first is the job before it");
     }
 
+    /// ring1's fault (2026-12-24): the draw is pushed the address of 16 zero bytes, which lie at the start of a block of 2 MiB of the runtime's (`ring.rs`). The grab
+    /// of shadow103 could not read that block (it had a limit then), so the job had 16 pages of zeros there; the grab of today reads it. With the block put
+    /// back into that recording the job must still have those pages alone, and the screen's session must take it.
+    #[test]
+    fn a_long_buffer_the_draw_is_pushed_comes_as_its_first_pages() {
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let (pm4, grab) = (PathBuf::from(&sp).join("ios3pm/pm4"), PathBuf::from(&sp).join("hybrid/shadow1/kick/shadow103/smelt-grab/1-displayPresentVertex-displayPresentFragment-0"));
+        if !pm4.join("tri.cmd").exists() || !grab.join("tri_va.bin").exists() { return println!("SKIP: no pm4 or shadow103") }
+        const BLOCK: u64 = 0x80_0238_6000;
+        let mut v = Snapshot::load_tri(&grab).unwrap();
+        assert!(crate::vcown::pushed_pointers(&v).unwrap().contains(&BLOCK) && v.find(BLOCK, 1).is_none(), "the recording has not the block");
+        // Zeros where the pointer points, other draws' data behind.
+        let words = (0..0x8_0000u32).map(|i| if i < 0x4000 { 0 } else { i | 0x5000_0000 }).collect();
+        v.bufs.push(smelt_cmd::snap::Buf { va: BLOCK, flags: 0xa900_0000_0000_0033, words });
+        let found = crate::vendorgrab::read_recorded(&v, crate::vcown::find).unwrap();
+        assert!(found.bufs.iter().all(|b| b.va != BLOCK));
+        // All else is as in the recording without the block, whose pages were zeros too.
+        let without = crate::vendorgrab::read_recorded(&Snapshot::load_tri(&grab).unwrap(), crate::vcown::find).unwrap();
+        let (mut side, mut plain) = (Side::new(&pm4, &Arc::new(found)), Side::new(&pm4, &Arc::new(without)));
+        let (mut k, kicks) = kicker(&pm4);
+        for i in 1..4 {
+            let list = Pass { ids: 1000 * i, offset: 16 * i, junk: i as u8, ..pass() }.list();
+            let (job, same) = (side.frame(&list), plain.frame(&list));
+            assert!(job.snap.bufs == same.snap.bufs && job.snap.parts == same.snap.parts && job.changes == same.changes, "frame {i}: the block changes the job");
+            use crate::iosgpu::Kicker;
+            k.set_format(job.format).unwrap();
+            k.set_screen(800, (780, 1740), 800).unwrap();
+            let r = k.kick_screen(&job).map(|x| x.fence.wait(Duration::ZERO));
+            assert_eq!(r.unwrap(), crate::sync::FenceWait::Signalled, "frame {i}");
+            let at: Vec<(u64, usize)> = job.snap.bufs.iter().filter(|b| (BLOCK..BLOCK + 0x20_0000).contains(&b.va)).map(|b| (b.va, 4 * b.words.len())).collect();
+            assert_eq!(at, (0..16).map(|p| (BLOCK + 0x1000 * p, 0x1000)).collect::<Vec<_>>(), "the pages the pointer is known to need, no more");
+        }
+        assert_eq!(kicks.lock().unwrap().len(), 3);
+    }
+
+    /// A job with a buffer no session can hold is refused by name before there is a connection: the frame is Vulkan's, and the next job is drawn. (In ring1
+    /// it was a fault, which ended the screen and the ring for good.)
+    #[test]
+    fn a_buffer_no_session_holds_is_a_refusal_and_no_fault() {
+        use crate::iosgpu::Kicker;
+        let Ok(sp) = std::env::var("PVRSP") else { return println!("SKIP: PVRSP unset") };
+        let (pm4, grab) = (PathBuf::from(&sp).join("ios3pm/pm4"), PathBuf::from(&sp).join("hybrid/shadow1/kick/shadow103/smelt-grab/1-displayPresentVertex-displayPresentFragment-0"));
+        if !pm4.join("tri.cmd").exists() || !grab.join("tri_va.bin").exists() { return println!("SKIP: no pm4 or shadow103") }
+        let mut side = Side::new(&pm4, &Arc::new(crate::vcown::find(&Snapshot::load_tri(&grab).unwrap()).unwrap()));
+        let (mut k, kicks) = kicker(&pm4);
+        let good = side.frame(&pass().list());
+        let mut go = |j: &crate::screen::Job| {
+            k.set_format(j.format).unwrap();
+            k.set_screen(800, (780, 1740), 800).unwrap();
+            k.kick_screen(j).map(|x| x.fence.wait(Duration::ZERO))
+        };
+        for (len, flags) in [(0x20_0000usize, 0xa900_0000_0000_0033u64), (0x1800, 0x333), (0x1000, 0x303)] {
+            let mut snap = (*good.snap).clone();
+            snap.bufs.push(smelt_cmd::snap::Buf { va: 0x80_0238_6000 + 0x100_0000, flags, words: vec![0; len / 4] });
+            let bad = crate::screen::Job { snap: Arc::new(snap), changes: good.changes.clone(), textures: good.textures.clone(), format: good.format };
+            let Err(Step::Refuse(why)) = go(&bad) else { panic!("{len:#x} {flags:#x}: not a refusal") };
+            assert!(why.contains("0x8003386000") && why.contains(&format!("{len:#x} bytes")), "{why}");
+        }
+        assert_eq!(kicks.lock().unwrap().len(), 0);
+        assert_eq!(go(&good).unwrap(), crate::sync::FenceWait::Signalled);
+        assert_eq!(kicks.lock().unwrap().len(), 1);
+    }
+
     struct One(Arc<crate::vcown::VendorFound>);
     impl VendorCompiler for One {
         fn programs(&mut self, _: &ProgKey) -> Result<VendorPrograms, Step> {
