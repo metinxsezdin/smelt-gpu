@@ -625,6 +625,54 @@ The copies are asked for by the small passes, and those wait as long without any
 
 **Rows are longer than the recording's:** it had 21 passes at most; here 24 passes 982 times, 26 377 times, 31 280 times: both chains, the one of 512x224 and the one of 68x72, in one command buffer (996 times the same order).
 
+### 13. The whole row in one turn: our side, on paper (2026-12-25, nothing of it is built)
+**Decided by the run `row`:** TOGETHER over EACH up to 0.50, and it is built; 0.80 and more, and it is not. iDroid's half (one word for a run of passes, `encode_landing_before`) is there for landings alone.
+
+**What Settings' rows need, counted in run1** (512 rows, the chain of 512x224, frame 1245 on; `$PVRSP/hybrid/sources/rowneeds.py`; median, 90 %, most):
+| in a row | | |
+|---|---|---|
+| passes | 11 (16, 21) | |
+| into shared pictures / into heap textures, which land | 2 (3, 5) / 9 (13, 16) | |
+| passes that must wait for an earlier one of the row | 10 (15, 19) | nearly all: a row is a chain, not a heap of loose jobs |
+| how far back the oldest one waited for lies | 8 (9, 13) places | |
+| passes that draw where an earlier one of the row read | 5 (8, 9) | this order must be kept too, not only write before read |
+| textures of the row's own that its passes read | 10 (15, 19) | these need no copy of Vulkan's |
+| landings that load what the row did not draw | 2 (3, 3) | copied ahead into the landing buffer |
+| shared pictures loaded before the row drew there | 1 (1, 1) | see 1 below |
+| rows in which a pass has several levels bound that the row drew | 476 of 512 | see 2 below |
+
+**Two things that are more than "kick them together":**
+1. **All or nothing does not hold by itself for the screen.** A landing leaves no trace before the word, but the screen's passes are drawn straight into iOS's picture. If the eighth job fails after the first one drew there, Vulkan would draw a loading pass over our picture: wrong. So the hand-over must copy what the first loading pass finds, and the segment `restore` puts it
+   back when the word is not "drawn". That form exists for one pass (`encode_turn_before`) and is needed once a row: never more than one such picture. The row's turn is both forms in one, which is aac's to say.
+2. **A chain read with several levels bound.** Inside the chain a pass reads the one level before it, and one picture in rows is enough (lodpic2 [phone], `SMELT_UI_CHAIN`). A later pass (glass) may take several levels in one sample, and landing buffers hold one level each. How many really do is not in the count: it sees what is bound, not which level the program asks for.
+   Known by captures: the vendor's layout of levels as a texture, and as a target for 5 levels of 3 images, not for a level that begins off a multiple of 0x800. So, without a guess: such a reader begins a second group in the same turn. The CPU waits once for the levels, places them as it does today (`uimips::place`), and goes on. Price: one gap, 250 us and more by `plug`.
+   Levels drawn straight into one image of ours are a later step, for the sizes that were captured.
+
+**What the session must learn**
+| | today | for a row |
+|---|---|---|
+| Address spaces | 3, at most 6; a slot's memory is written only when its job is done | one for each pass under way. All laid before the first kick needs 11 to 21; 6 in turns would do only while the CPU lays a job faster than the GPU draws the five ahead of it, and five small passes are 0.3 ms |
+| Making one | 7 to 12 ms (medians of four runs) | never inside a turn: made while nothing waits, or the row is refused (`row-slots`) |
+| A new program | the slot is given up and made anew: 150 and 220 times in fresh2 and step3k a slot refused a job for that | the same with 11 slots would be some 0.1 s for each new compile. `SMELT_UI_APPEND=1` lets a program into memory that held zeros; that the GPU sees it there is not proven. **To be asked of the phone first, iOS off** |
+| A job into iOS's picture | the CPU waits for the job before it (`foreign`) | the GPU waits, but only for jobs of the same row; for any other the CPU as today |
+| Asking whether there is time | right before each kick | once before the first kick, with room for the whole row; before each later one only whether the turn is still ours, without waiting |
+| Limits of 5 and 20 ms | from the end of the job before | the same, for each job. The user's; not changed |
+| Memory of a slot | not counted | to be read in `row`'s run beside iOS's 11 connections |
+
+**When something fails:** nothing more is kicked; the CPU waits for what is under way, by the limits; then the word is "not drawn" for the whole row, and only then. A job that is late is a hang, as today: no more submits in this process. A dropped job shows in its fence's status and in the look at its landing buffer; into the screen's picture the look is as today, before the
+first and after the last of the row, so a drop in the middle is seen only by its fence. That is less than single turns have, so a row goes in Vulkan's stead only if each of its passes was proved alone.
+
+**Named refusals, each for the whole row:** `row-pass` (a pass that cannot be ours), `row-slots`, `row-levels` (a reader of several levels whose placing is not known), `row-order` (a pass draws where a job of another turn still reads), `row-restore` (more than one shared picture to put back).
+
+**In this order,** each piece alone and off by default (`SMELT_UI_ROW`):
+1. The plan of a row, without any GPU: from the passes' records to jobs, waits, groups, what is put back, or a refusal by name. Held on the Mac against run1's 512 rows and against the table above.
+2. The session with up to 24 slots and GPU waits inside one row, on the Mac's fake kernel: a failure at each place of a row of 11; nothing kicked after it; no memory written before its reader is done.
+3. iOS off: a row whose passes really read each other, each picture against Vulkan's. `row` has their own recorded sources and does not show this.
+4. In a turn, dry; then with the user's yes.
+
+**Expected, before anything is measured:** a row of 11 holds Vulkan for 5 to 7 ms at the signal, 3 to 4.5 if it was made at the commit (CPU by section 10: 4.6 and 2.6, the GPU's 2.0 to 3.5 beside it, one more gap for the levels); eleven single turns are some 50 to 90. Two rows a picture do not fit into 8.3 ms with the first and just may with the second, so making at the commit is part of the goal, not an extra.
+**Would end it:** `row` at 0.80 or more; the GPU not seeing programs in memory that held zeros, for then every compile costs 11 slots; or more than 12 MiB a slot that is not shared, beside iOS.
+
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
   (the screen's target is made as wide as its row instead).
