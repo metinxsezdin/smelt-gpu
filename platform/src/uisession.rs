@@ -2720,6 +2720,7 @@ pub(crate) mod tests {
 
     /// Memory of the process's own under a job that was cut out of it: at the kick the job reads there what the process wrote last, in `ask` too; it is mapped once for all jobs that name it, and
     /// anew where other memory takes the place.
+    #[cfg(feature = "ui")]
     #[test]
     fn a_job_reads_the_processs_own_memory() {
         let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
