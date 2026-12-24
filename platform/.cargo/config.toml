@@ -2,3 +2,7 @@
 [env]
 RVG_COMMITTED_METALLIBS = "1"
 enable_zone_allocator = "no"
+# For the tests: macOS's allocator else keeps large blocks that were freed, and clears them itself when it gives them out again, so a job's zero pages (nearly all of it) are real memory.
+MallocLargeCache = "0"
+# Four tests at a time: with eight the suite took no less time and 1 GB more.
+RUST_TEST_THREADS = "4"

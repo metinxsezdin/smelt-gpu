@@ -646,8 +646,33 @@ pub(crate) mod grabs {
             let mut v: Vec<_> = ["shadow101", "shadow102", "shadow103", "shadow104"].iter()
                 .filter_map(|s| std::fs::read_dir(format!("{p}/hybrid/shadow1/kick/{s}/smelt-grab")).ok()).flatten().flatten().map(|e| e.path()).filter(|d| d.join("tri_va.bin").exists()).collect();
             v.sort();
-            v.iter().map(|d| (d.components().rev().step_by(2).take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" "), Snapshot::load_tri(d).unwrap())).collect()
+            v.iter().map(|d| (d.components().rev().step_by(2).take(2).map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(" "), thin_grab(Snapshot::load_tri(d).unwrap()))).collect()
         })
+    }
+
+    fn thin_grab(mut s: Snapshot) -> Snapshot {
+        for b in &mut s.bufs { b.words = thin(&b.words) }
+        s
+    }
+
+    /// `v` again, in new memory whose zero pages stay the kernel's until somebody reads them: the recorded grabs and the jobs' memory are nearly all zeros.
+    pub(crate) fn thin<T: Copy + Default + PartialEq>(v: &[T]) -> Vec<T> {
+        let page = 0x4000 / size_of::<T>();
+        let (zero, mut new) = (vec![T::default(); page], vec![T::default(); v.len()]);
+        for (n, v) in new.chunks_mut(page).zip(v.chunks(page)) {
+            if *v != zero[..v.len()] { n.copy_from_slice(v) }
+        }
+        new
+    }
+
+    #[test]
+    fn a_thin_copy_is_the_same() {
+        for n in [0, 1, 0x1000, 0x1001, 0x5003] {
+            let mut v = vec![0u32; n];
+            assert_eq!(thin(&v), v);
+            for i in [0, 0xfff, 0x1000, 0x5002] { if i < n { v[i] = 7 + i as u32 } }
+            assert_eq!(thin(&v), v);
+        }
     }
 
     /// Those of shadow103 and shadow104.

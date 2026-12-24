@@ -1742,7 +1742,7 @@ pub(crate) mod tests {
 
     fn copy((p, n): (usize, usize)) -> Vec<u8> {
         // SAFETY: a live mapping of the fake's.
-        unsafe { std::slice::from_raw_parts(p as *const u8, n).to_vec() }
+        crate::pushbind::grabs::thin(unsafe { std::slice::from_raw_parts(p as *const u8, n) })
     }
 
     impl Fake {
