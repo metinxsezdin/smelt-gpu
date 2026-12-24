@@ -933,7 +933,7 @@ mod tests {
         let f = Arc::new(RecFn { library_hash: Some([0; 32]), name: "m2v_fixed".into(), constants: vec![] });
         let p = |blends: Vec<(u64, [u64; 7])>, vertex_layout| RecPipeline { vertex: f.clone(), fragment: Some(f.clone()), colors: vec![(0, 80)], blends,
             vertex_layout, raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0,
-            write_masks: vec![], steps: vec![], push: None, #[cfg(feature = "planes")] planes: vec![] };
+            write_masks: vec![], steps: vec![], push: None, ..Default::default() };
         let premul = |mask| vec![(0, [1, 5, 0, 1, 5, 0, mask])];
         let (layouts, attributes) = (vec![(1, 48)], vec![(0, 31, 0, 1)]);
         assert!(same_pipeline(&key(), &p(vec![], None)));

@@ -684,7 +684,7 @@ mod tests {
     fn pipeline(name: &str, k: u8, push: &Push) -> RecPipeline {
         RecPipeline { vertex: function(name, k), fragment: Some(function("pixels", k)), colors: vec![(0, 80), (1, 115)], blends: vec![(0, [1, 5, 0, 1, 5, 0, 15])],
             vertex_layout: Some((vec![(1, 48)], vec![(0, 31, 0, 1), (1, 29, 16, 1)])), raster_sample_count: 1, depth_pixel_format: 0, stencil_pixel_format: 0,
-            write_masks: vec![(0, 15), (1, 15)], steps: vec![(1, 1, 1)], push: Some(fields(push)), #[cfg(feature = "planes")] planes: vec![] }
+            write_masks: vec![(0, 15), (1, 15)], steps: vec![(1, 1, 1)], push: Some(fields(push)), ..Default::default() }
     }
 
     /// The scratch compiles of four boots that have a description: boot, name, compile, push block.
