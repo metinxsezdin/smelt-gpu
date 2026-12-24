@@ -332,7 +332,7 @@ the signalled fence it takes 6.0 ms against 4.0 to 5.4 of the smaller three. So 
 2. partial renders, into the spill memory the vendor always hands over (kick +16, backed on demand);
 3. the corners are kept smaller than we count.
 **For us 1 and 3 need nothing:** our lists are made with the vendor's numbers (0x100, 13, 0x200, 0x10000) and the growth is the kernel's. **2 would be a fault:** in the session's jobs there is no memory behind the address the partial-render program stores to. The
-vendor's spill buffer is written (`kickopts::spill`, tried in the kick series of 2026-12-23) for 780x1740 with one sample, not in the sessions; 2 samples need twice the bytes and the words of `s2_*`.
+vendor's spill buffer is written (`kickopts::spill`, tried in the kick series of 2026-12-23) for 780x1740 with one sample, not in the sessions. [Corrected: the wallpaper's is as large, 0x2000000 bytes: it has one colour, 8 bytes a pixel and sample, where iOS's three-target passes have 16 a pixel. The store program is another.]
 
 **Run: our kick carries 64,082 triangles** (2026-12-24, iOS off, the vendor's own jobs through our kick with the vendor's kind of spill buffer, one submit each):
 | job | triangles | corners | bytes at 16 a corner | picture | us after the kick's return: TA, 3D |
@@ -352,10 +352,11 @@ anything ends.
 - **That it goes without the spill buffer.** All four submits had one. The session's jobs have none.
 - **The wallpaper's bytes.** Its corners have 14 words, not 4: up to 8.05 million bytes if none are shared, 2.6 times what ran here; 1.39 million if every vertex is kept once. Which of the two it is, is not known.
 
-**What is left for the wallpaper, in order.** The first needs no phone, 2 to 4 are one package, the last two are code. Nothing of it is begun.
-1. **Read `s2_*` to the end** (capui2, 3 sizes, 780x1740 among them): sRGB, 2 samples, D16 cleared to 1 and not kept, resolved. That is the wallpaper's set of attachments, and only some of its words are read (section 13: 3D +0x60, +0xe0, +0x220, the first
-   rectangle). Open: the end-of-tile program with the resolve, the background, the sample positions, the partial render's program and the spill buffer at 2 samples (twice the bytes).
-2. **The resolve into a picture in rows.** `s2_*` resolve into an optimal picture; the memory of iOS's target that we can reach has rows. capcover makes an optimal one only: a small change to it.
+**What is left for the wallpaper, in order.** The first needed no phone, 2 to 4 are one package, the last two are code.
+1. **Read `s2_*` to the end: done** (2026-12-24, MSAA-NOTES section 4). The resolve, the samples' places, sRGB's background and the spill buffer's size are read, with nine jobs; most of it follows rules we have. Left over: one bit of 3D +0x44 (D16's or the 2 samples') and
+   the store program of a partial render at 2 samples.
+2. **The resolve into a picture in rows.** `s2_*` resolve into an optimal picture; the memory of iOS's target that we can reach has rows. The end-of-tile program already names the resolved picture as it does a target in rows, so
+   one capture should confirm words we can predict. capcover makes an optimal one only: a small change to it. The same job without depth settles the bit of +0x44.
 3. **D16 with draws that test and write, and culling.** The three D16 captures have one draw without a test. Less-or-equal and writing are decoded for format 260 only. Cull mode was never captured with another value than none, nor the front face: capcover has no option for
    them. Each takes both of its values, beside a pass that differs in nothing else.
 4. **The size:** 48,000 triangles in 6 indexed draws, 24,810 vertices of 14 words, with 1 to 3 together, with and without shared vertices. Then the same job through our kick, as here, with the spill buffer and once without: this alone answers the bytes.
