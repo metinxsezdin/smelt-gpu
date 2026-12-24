@@ -938,7 +938,15 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *capblur2 (25 shaders, fac2a58f.. unchanged): control word for word, NO FORM GOOD.* The frozen reader read 9 of the 24 forms, all another expression; not read: the twelve `_x`, and `v`, `p`, `a`
   with end 2. A second reader, written after the captures were seen (the flag as a compare with 0), reads 18 of 24: all another expression as well; the 6 left (`v`, `p`, `a` with end 2) have a product
   of pairs that is not read. Nearest: `b_k_1`: every ring and C are the live program's, but D w3 + (B w2 + C) is made with a rounding to f32 in between, where the live program has one group.
-- **What keeps a rounding is the mark NoContraction on the conversion itself.** iOS's module (variable_blur_downsample) marks 58 of its 58 OpFConvert, and of its sums only those of the XR decoding (13 of
-  25), none of the rings'. Our `precise` marks the sums and products and none of the 32 OpFConvert (`b_p_3`, the same operations otherwise), and the vendor drops most of its roundings. GLSL cannot mark a
-  conversion; the SPIR-V can be marked after glslc. [reading of two modules; a package must show it]. It would explain capcopy, capfull and the roundings that only packHalf2x16 kept.
+- *A lead that was wrong:* iOS's module (variable_blur_downsample) marks 58 of its 58 OpFConvert NoContraction and none of the rings' sums; our `precise` marks the sums and no conversion. It looked like
+  the cause of our lost roundings. capblur3 and capmark (below) say it is not.
 
+## 2026-12-24: capblur3 and capmark read: the mark on a conversion keeps no rounding
+- *Controls word for word in both; capblur3 843de0f7.., capmark 91a2668e.. unchanged.* capmark: the copy and the shape, two forms each: with every conversion marked 0 of 3 roundings, without 0 of 3: NOT
+  SHOWN. capblur3: 1. false, 2. false (`m_r_3_c_x` and its counter-test `m_r_3_0_x` keep the same three), 3. `m_r_3_c_x` is not good. No form good.
+- *What does change something:* `m_r_3_a_x`, marks on conversions AND on sums and products, each texel rounded first: nine of nine, and 0.000000 from the module's formula: every rounding iOS wrote. It is not
+  the live program, which leaves the texels as they are. The same marks without rounded texels (`m_n_3_a`, `_x`): three of nine. So a rounded sum seems to stay where it is marked and both its terms are
+  halves already [reading, one pair of forms].
+- *Where the blur stands:* `b_k_1` has all ten rounded sums of the live program; its end is D w3 + (B w2 + C) in two steps by f32 where the live program has one group of a pair, a pair and a half; that group
+  stands in captures of ours (b_v_3, b_a_3 and others). By the reader's arithmetic no half differs in 20,000 random cases; that is no proof. And the live program makes a texel's place in one step, K L + uv;
+  ours adds a product made before the draw: one rounding more.
