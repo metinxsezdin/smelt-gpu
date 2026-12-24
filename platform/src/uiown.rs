@@ -1402,8 +1402,8 @@ pub(crate) mod tests {
                     let t = u.draws.iter().find(|d| d.pipe == k).unwrap().textures[&(Stage::Fragment, slot)];
                     (u.textures[t].format, u.textures[t].word) = (format, format << 16);
                     let e = build(&p.base, &pipes, &u, None).err().unwrap_or_else(|| panic!("{name}: a job with format {format}"));
-                    // The job has no picture of most of them at all.
-                    assert!(e.contains("own-texture") || e.contains("ui-texture-format"), "{name}: {format}: {e}");
+                    // By whichever rule comes first: the job takes no picture of most of them, or none with levels.
+                    assert!(e.starts_with("refused: "), "{name}: {format}: {e}");
                     assert_eq!(settle(&mut u), [k], "{name}: {format}");
                     assert_eq!(u.pipes[k].told.as_deref(), Some("66842937 vendor's:own-texture"), "{name}: {format}");
                 }
