@@ -63,8 +63,10 @@ def exact(x, bits, least):
     e = max(e, least); q = a / F(2) ** (e - bits + 1); n = q.numerator // q.denominator; d = q - n
     if d > F(1, 2) or d == F(1, 2) and n & 1: n += 1
     return s * float(n * F(2) ** (e - bits + 1))
-def h16(x): return exact(F(x), 11, -14)
-def fast(x, half): return struct.unpack('<e', struct.pack('<e', x))[0] if half else struct.unpack('<f', struct.pack('<f', x))[0]   # x: an exact double
+# A half of one operation is rounded to f32 first [matpic path 0: four ties of 37,700 cases]. Off by default: the packages up to matpic were made without it.
+BY_F32 = False
+def h16(x): return exact(F(exact(F(x), 24, -126)) if BY_F32 else F(x), 11, -14)
+def fast(x, half): return struct.unpack('<e', struct.pack('<e', struct.unpack('<f', struct.pack('<f', x))[0] if BY_F32 else x))[0] if half else struct.unpack('<f', struct.pack('<f', x))[0]   # x: an exact double
 def fb(x): return struct.unpack('<I', struct.pack('<f', x))[0]
 def hb(x): return struct.unpack('<H', struct.pack('<e', x))[0]
 def bf(w): return struct.unpack('<f', struct.pack('<I', w))[0]
@@ -152,7 +154,9 @@ def run(P, R, S, begin=0, twice=True, rcp='exact'):
             else:
                 x = {'fma': lambda: rnd(F(a) * F(b) + F(c)), 'mul': lambda: fast(a * b, half), 'add': lambda: rnd(F(a) + F(c)), 'mov': lambda: fast(c, half), 'sel': lambda: fast(c if pred else a, half), 'max': lambda: fast(max(a, c), half), 'min': lambda: fast(min(a, c), half)}[op]()
             if d.get('sat'): x = min(max(x, 0.0), 1.0)
-            to = I if 'fwd' in d else R; old = to.get(n, 0)
+            # Without bit 18 a value goes to another place than the next calculation's: an operand of a texture or memory group (five captures of ours read the older value behind such a move)
+            if d.get('fwd') == (5, 8): X.pop(n, None)          # one capture (caphome1 m2v_h_luma) looks as if X were that other place [open]: so nothing older may be read there
+            to = {} if d.get('fwd') == (5, 8) else I if 'fwd' in d else R; old = to.get(n, 0)
             w = fb(x) if t == 'f32' else old & 0xffff0000 | hb(x) if t == 'lo' else old & 0xffff | hb(x) << 16
             to[n] = w
             if d.get('test'): pred = x > 0; X[n] = w

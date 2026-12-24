@@ -590,7 +590,7 @@ fn put(s: &mut Snapshot, va: u64, words: &[u32], what: &str) -> Result<(), Strin
 }
 
 /// The highest vertex index a draw names, read from its index buffer (restart indices left out).
-fn last_vertex(d: &Draw, buffers: &[Arc<Vec<u8>>]) -> Result<u64, String> {
+pub(crate) fn last_vertex(d: &Draw, buffers: &[Arc<Vec<u8>>]) -> Result<u64, String> {
     let Some((b, bits)) = d.index else { return Ok(d.first as u64 + d.count as u64 - 1) };
     let n = bits as usize / 8;
     let end = b.offset as usize + d.count as usize * n;

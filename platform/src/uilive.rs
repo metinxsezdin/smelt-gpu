@@ -1573,8 +1573,12 @@ impl Worker {
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let mut pass = uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| self.made[i].clone()).collect(), draws: p.draws.clone(),
             buffers: buffers.clone(), textures, samplers };
-        // These have the vendor's fragment program in this pass: its picture says nothing of ours.
-        let gave_way = crate::uiown::settle(&mut pass);
+        // These have a program of the vendor's back in this pass, the fragment's or the vertices': its picture says nothing of ours.
+        let mut gave_way = crate::uiown::settle(&mut pass);
+        for (k, why) in crate::uivert::settle(&mut pass) {
+            say!("ui: vert: {}: the vendor's vertex program in this pass: {why}", p.pipelines[k].vertex.name);
+            gave_way.push(k);
+        }
         if crate::uivert::idle(&self.pipes, &pass, ui.state().equal_clears[0]) {
             return no("ui-own-none", "no program of ours in the pass");
         }

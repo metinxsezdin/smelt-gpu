@@ -1,5 +1,6 @@
 //! Programs the vendor's compiler made of our own shaders and we use whole. **Their words are not in this repository** (AGENTS.md: no vendor program listings in git, whoever's the shader was):
 //! they are read at run time out of files next to iOS's libraries, as iOS's program that loads a picture is. Here stand their names, lengths and a sum over the words, so that no other file passes for one.
+//! Two are no programs but pieces of one: the groups behind a read of the tile that unpack it, whose fields are not decoded (`inplacefrag`).
 //! Without its file a program is refused by name. `pvr/tools/learn/captured.py` writes the files from the captures.
 
 use crate::Error;
@@ -7,13 +8,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Name, words, [`sum`]. The captures: twins4 `plain_cs_xr_f_bl`, `plain_cs_xr_f`, `plain_dither_xr_f_bl`, `plain_dither_xr_f`, `plain_dither_cl_xr_f_bl`.
-pub const PROGRAMS: [(&str, usize, u64); 5] = [
+/// Name, words, [`sum`]. The captures: twins4 `plain_cs_xr_f_bl`, `plain_cs_xr_f`, `plain_dither_xr_f_bl`, `plain_dither_xr_f`, `plain_dither_cl_xr_f_bl`; the pieces: capkeep `cp_k1`, `rr_k1`.
+pub const PROGRAMS: [(&str, usize, u64); 7] = [
     ("rounded-product-blended", 63, 0x2599_c5e2_1e7a_9dda),
     ("rounded-product", 62, 0xc117_d0db_24d3_bd62),
     ("dither-blended", 161, 0xb6b8_0862_f9a0_c8ac),
     ("dither", 158, 0x2e52_1d7e_61b4_3be8),
     ("dither-clamped-blended", 170, 0x457d_ae84_dab1_e2ce),
+    ("copy-unpack", 6, 0xcee5_414d_724f_ed1a),
+    ("shape-unpack", 2, 0x4bc4_a4b1_31c5_d094),
 ];
 
 static READ: OnceLock<BTreeMap<&'static str, Vec<u32>>> = OnceLock::new();
@@ -62,7 +65,10 @@ mod tests {
         if !for_tests() { return println!("SKIP: no $PVRSP/captured") }
         for (name, n, want) in PROGRAMS {
             let mut w = get(name).unwrap();
-            assert_eq!((w.len(), sum(&w), w.last()), (n, want, Some(&0x8000_031c)), "{name}");
+            assert_eq!((w.len(), sum(&w)), (n, want), "{name}");
+            // a program ends with the end group, a piece with the end of a group and no program's
+            assert_eq!(w.last() == Some(&0x8000_031c), !name.ends_with("-unpack"), "{name}");
+            assert_eq!(w[n - 1] >> 31, 1, "{name}");
             w[n / 2] ^= 1;
             assert_ne!(sum(&w), want, "{name}: one bit");
         }

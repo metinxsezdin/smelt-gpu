@@ -217,6 +217,27 @@ pub fn encode(f: &Func, formats: &[&str]) -> Result<Vec<Vec<u32>>, Error> {
     ))
 }
 
+/// The words of a captured program from `va` to its end group, out of `$PVRSP/{name}.va.ta3d`. None: that capture is not on this machine.
+#[cfg(test)]
+pub(crate) fn captured(name: &str, va: u64) -> Option<Vec<u32>> {
+    let b = std::fs::read(std::path::Path::new(&std::env::var("PVRSP").ok()?).join(format!("{name}.va.ta3d"))).ok()?;
+    let n = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let mut i = 0;
+    while i + 24 <= b.len() {
+        let (at, len) = (n(i), n(i + 8) as usize);
+        if (at..at + len as u64).contains(&va) {
+            let w = b[i + 24 + (va - at) as usize..i + 24 + len].chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+            let mut out = vec![];
+            for x in w {
+                out.push(x);
+                if x == 0x8000_031c { return Some(out) }
+            }
+        }
+        i += 24 + len;
+    }
+    panic!("{name}: no program at {va:#x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,13 +273,13 @@ mod tests {
         f
     }
 
-    /// caprf per-pixel programs (intr.load perpixel), compared group by group where this module generates.
-    const RF2: [&[u32]; 15] = [
-        &[0x84038e0f], &[0x800101dc], &[0x802088ac], &[0x04068f2b, 0x00400808, 0x80000c40],
-        &[0x0404af6b, 0x80500818], &[0x04001685, 0x8040080c], &[0x040016c5, 0x0040080c, 0x80000500],
-        &[0x04100695, 0x8040080c], &[0x0682ce13, 0x00400800, 0x80000500], &[0x80124c6a],
-        &[0x04028e0b, 0x80400800], &[0x0482ce1b, 0x80400a00], &[0x8008c22a], &[0x805762ea], &[0x8000031c],
-    ];
+    /// caprf's per-pixel program `rf2_rgb`, group by group, compared where this module generates. None: the capture is not on this machine (it is never in git).
+    fn rf2() -> Option<Vec<Vec<u32>>> {
+        let w = super::captured("caprf/out/rf2_rgb", 0xe0_0024_9680)?;
+        let g: Vec<Vec<u32>> = w.split_inclusive(|x| x >> 31 == 1).map(<[u32]>::to_vec).collect();
+        assert_eq!((g.len(), w.len()), (15, 26));
+        Some(g)
+    }
     const RF1_READ: u32 = 0x802099ac;
 
     #[test]
@@ -271,16 +292,17 @@ mod tests {
 
     #[test]
     fn field_encoded_path_blit_groups() {
+        let Some(rf2) = rf2() else { return println!("SKIP: no caprf") };
         assert_eq!(zero_move_word(2).unwrap(), PRE0);
         assert_eq!(zero_move_word(4).unwrap(), 0x8502_8e0f);
-        assert_eq!(&sat_abs_group(0).unwrap()[..], RF2[3]);
+        assert_eq!(&sat_abs_group(0).unwrap()[..], rf2[3]);
         assert_eq!(sat_abs_group(3).unwrap(), [0x0426_cf2b, 0x0040_0808, 0x8000_0c40]);
         assert_eq!(sat_abs_group(5).unwrap(), [0x0606_cf2b, 0x0040_0808, 0x8000_0c42]);
         assert!(sat_abs_group(4).is_err());
         assert!(sat_abs_group(6).is_err());
-        assert_eq!(mul_s_group(2, 0, false, false).unwrap(), RF2[5]);
-        assert_eq!(mul_s_group(3, 0, true, false).unwrap(), RF2[6]);
-        assert_eq!(mul_s_group(4, 1, false, false).unwrap(), RF2[7]);
+        assert_eq!(mul_s_group(2, 0, false, false).unwrap(), rf2[5]);
+        assert_eq!(mul_s_group(3, 0, true, false).unwrap(), rf2[6]);
+        assert_eq!(mul_s_group(4, 1, false, false).unwrap(), rf2[7]);
         assert!(mul_s_group(5, 1, true, false).is_err());
         let vs = mul_varying_s_groups().unwrap();
         assert_eq!(
@@ -296,14 +318,15 @@ mod tests {
 
     #[test]
     fn known_groups_match_capture() {
+        let Some(rf2) = rf2() else { return println!("SKIP: no caprf") };
         let (head, tail) = known_groups().unwrap();
         for (i, g) in head.iter().enumerate() {
-            assert_eq!(&g[..], RF2[i], "group {i}");
+            assert_eq!(&g[..], rf2[i], "group {i}");
         }
         // c0 write: one group before the two packing groups, then c1/c2 writes and the end
-        assert_eq!(&tail[0][..], RF2[9]);
+        assert_eq!(&tail[0][..], rf2[9]);
         for (j, g) in tail[1..].iter().enumerate() {
-            assert_eq!(&g[..], RF2[12 + j], "tail group {j}");
+            assert_eq!(&g[..], rf2[12 + j], "tail group {j}");
         }
         // the c0 write's form is in the write-word table; the word differs only in open bits
         assert_eq!(C0_WRITE & !crate::isel::WRITE_OPEN_BITS, 0x8002006a);
