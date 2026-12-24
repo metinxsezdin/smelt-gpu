@@ -3486,8 +3486,9 @@ pub(crate) mod tests {
         }
         HALF_ALONE.store(false, Ordering::Relaxed);
         // iOS's 126x126 neither loads nor clears: so in every run, and land3 gave it no landing.
-        for (format, bpp, w, h, load) in [(BGRA8, 4usize, 100usize, 36usize, CLEAR), (RGBA16F, 8, 100, 36, CLEAR), (BGRA8, 4, 126, 126, DONTCARE), (RGBA16F, 8, 98, 98, DONTCARE)] {
-        let (row, rows) = (780 * bpp, 1740);
+        for (format, bpp, w, h, load, own) in [(BGRA8, 4usize, 100usize, 36usize, CLEAR, false), (RGBA16F, 8, 100, 36, CLEAR, false), (BGRA8, 4, 126, 126, DONTCARE, false), (RGBA16F, 8, 98, 98, DONTCARE, false),
+            (BGRA8, 4, 126, 126, DONTCARE, true), (RGBA16F, 8, 98, 98, CLEAR, true)] {
+        let (row, rows) = if own { ((w * bpp).next_multiple_of(128), h) } else { (780 * bpp, 1740) };
         let (Some(mut c), Some((_, mut found))) = (case(w as u32, h as u32, w.next_multiple_of(32) as u32), fixed()) else { return println!("SKIP: no pm4 or grabs") };
         if format == RGBA16F {
             // Its own pipeline, whose programs write the tile's first word, and its own copies.
@@ -3552,7 +3553,7 @@ pub(crate) mod tests {
             let s = ui.state();
             assert_eq!(([s.landings.good, s.landings.nothing, s.landings.different], s.landings.sent, s.over.is_none()), (want, n, true), "{n}");
             assert_eq!(s.barred.contains(&shape), n == 3);
-            println!("KIND a landing the whole way, format {format} {w}x{h} load {load}, {n}: {did}");
+            println!("KIND a landing the whole way, format {format} {w}x{h} load {load}{}, {n}: {did}", if own { ", own rows" } else { "" });
         }
         // Of undefined contents a landing needs an equal copy of just these draws that left no pixel out. The one above did not.
         if load == DONTCARE {

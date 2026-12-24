@@ -647,7 +647,7 @@ and 324 for 224x112, is still more than the vendor's 60 to 80: own rows take the
 **The CPU, in dry runs only:** each landing is filled before the job and read after it, whole: 5.4 MB twice, against 64 KB twice.
 
 **What my half needs** (behind the feature, `uishared.rs`):
-1. `Buffer::target` takes two kinds of rows and tells them apart by `bytes_per_row`: the full target's, as now, or the pass's own, width times bytes a pixel rounded up to 128. The target is then as large as the pass (`Desc::with_rows`). These are the jobs `into` makes for iOS's own images, and
+1. `Buffer::target` takes two kinds of rows and tells them apart by `bytes_per_row`: the full target's, as now, or the pass's own, width times bytes a pixel rounded up to 128, where these are shorter (not for widths of 769 to 780: 3,200 bytes against 3,120, and 1,740 of them do not fit into the full target's memory). The target is then as large as the pass (`Desc::with_rows`). These are the jobs `into` makes for iOS's own images, and
    `sizes` drew two of them (8x9, 224x112) right on the phone. Any other length stays refused by name.
 2. The list of captured sizes does not hold for landings: a landing is dry until it was equal, so a new size is asked of the phone and not claimed. In iOS's own images the list stays.
 3. **A session's slot belongs to a target's length, and a new slot costs 12.5 ms of the CPU at the median** (191 slots of land3, land4 and kinds1). So lengths must be few. The other thing that moves with the size is one buffer the vendor allocates for sides over 128 and no command names
