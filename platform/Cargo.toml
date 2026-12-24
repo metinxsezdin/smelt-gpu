@@ -94,6 +94,10 @@ name = "ui_sizes"
 required-features = ["ui"]
 
 [[example]]
+name = "ui_trap"
+required-features = ["ui"]
+
+[[example]]
 name = "vk_long"
 required-features = ["ui"]
 

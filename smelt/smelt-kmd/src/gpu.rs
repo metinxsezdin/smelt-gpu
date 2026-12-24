@@ -134,6 +134,8 @@ pub struct After<'f> {
     pub count: usize,
     /// Merged here: closed at the end.
     merged: Option<&'f Device>,
+    /// Another driver's.
+    another: bool,
 }
 
 #[cfg(unix)]
@@ -144,7 +146,7 @@ impl<'f> After<'f> {
         use std::os::fd::AsRawFd as _;
         let fd = file.as_raw_fd();
         match dev.transport().status(fd) {
-            Some(0) => Ok(Some(After { fd, count: 1, merged: None })),
+            Some(0) => Ok(Some(After { fd, count: 1, merged: None, another: true })),
             Some(errno) if errno < 0 => Err(Error::Fence { what: "another driver's", errno }),
             Some(_) => Ok(None),
             None => Err(Error::Input(format!("descriptor {fd} is no fence the kernel knows"))),
@@ -165,8 +167,8 @@ impl<'f> Fence<'f> {
                 None => return Err(Error::Input(format!("descriptor {} is no fence the kernel knows", f.fd))),
             }
             all = Some(match all {
-                None => After { fd: f.fd, count: 1, merged: None },
-                Some(a) => After { fd: f.dev.transport().merge(a.fd, f.fd).map_err(|errno| Error::Os { what: "merge fences", errno })?, count: a.count + 1, merged: Some(f.dev) },
+                None => After { fd: f.fd, count: 1, merged: None, another: false },
+                Some(a) => After { fd: f.dev.transport().merge(a.fd, f.fd).map_err(|errno| Error::Os { what: "merge fences", errno })?, count: a.count + 1, merged: Some(f.dev), another: false },
             });
         }
         Ok(all)
@@ -221,6 +223,19 @@ impl<'m> RenderContext<'m> {
 
     /// [`kick`](Self::kick), but the GPU starts the job, its TA first, when `after` is done (`hCheckFence`, pvr/GFX-NOTES.md "Making a kick wait").
     pub fn kick_after(&self, k: &RenderKick, after: Option<&After>) -> Result<(Fence<'m>, Fence<'m>)> {
+        self.give(k, after, None)
+    }
+
+    /// [`kick`](Self::kick), but the job's 3D alone starts when `after` is done; its TA does not wait (`hCheckFence3D`, as the vendor's driver does it where a submit waits at the pixel stages: 12 kicks of
+    /// `vkrows`). Right only where the vertex stage reads nothing of what `after` stands for, and that is the caller's to know. NOT SHOWN on the phone when this was written: `row3d`, part A, asks.
+    ///
+    /// By the kernel's source (rgxta3d.c of the phone's own number) the fence goes in front of the partial render, so it holds only in a kick that asks for one. Ours always does.
+    pub fn kick_pixels_after(&self, k: &RenderKick, after: &After) -> Result<(Fence<'m>, Fence<'m>)> {
+        if after.another { return Err(Error::Input("refused: kick-3d-fence: a file of another driver's".into())) }
+        self.give(k, None, Some(after))
+    }
+
+    fn give(&self, k: &RenderKick, ta: Option<&After>, d3: Option<&After>) -> Result<(Fence<'m>, Fence<'m>)> {
         let dev = self.mem.device();
         let blk = [k.sync.handle()];
         let (off3, val3) = ([k.update_3d.offset], [k.update_3d.value]);
@@ -237,12 +252,14 @@ impl<'m> RenderContext<'m> {
             cmd_3d: p(k.cmd_3d.as_ptr()), cmd_ta: p(k.cmd_ta.as_ptr()), name_ta: p(nta.as_ptr()), name_3d: p(n3d.as_ptr()),
             upd3d_blocks: p(blk.as_ptr().cast()), tafence_blocks: p(noblk.as_ptr().cast()),
             updta_blocks: p(blk.as_ptr().cast()), sync_pmrs: p(noblk.as_ptr().cast()),
-            check_ta: after.map_or(-1, |a| a.fd), check_3d: -1, tl_ta: k.ta_timeline.fd(), tl_3d: k.timeline_3d.fd(),
+            check_ta: ta.map_or(-1, |a| a.fd), check_3d: d3.map_or(-1, |a| a.fd), tl_ta: k.ta_timeline.fd(), tl_3d: k.timeline_3d.fd(),
             size_3d: k.cmd_3d.len() as u32, n_upd3d: 1, n_updta: 1, job_ref: k.job_ref,
             pr_off: k.update_pr.offset, pr_val: k.update_pr.value, size_ta: k.cmd_ta.len() as u32,
             kick_3d: 1, kick_pr: 1, kick_ta: 1,
             ..Default::default()
         };
+        // The kernel would drop the fence and say nothing.
+        if i.check_3d != -1 && (i.kick_pr, i.kick_ta) != (1, 1) { return Err(Error::Input("refused: kick-3d-fence-without-pr".into())) }
         let mut o = abi::OutRender { err: 0, fence_ta: -1, fence_3d: -1 };
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         dev.call(&abi::KICK_TA3D, &i, &mut o)?;

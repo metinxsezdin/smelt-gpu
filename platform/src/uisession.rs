@@ -278,6 +278,9 @@ pub struct Beside<'a> {
     /// The target is this dma-buf, not the slot's own memory. The CPU touches neither.
     pub into: Option<i32>,
     pub ask: Option<&'a Ask<'a>>,
+    /// What the job must come after holds back its 3D alone; its TA runs at once. Only for a job whose vertices read nothing of those jobs: `kick-3d-fence-vertex-reads` is the caller's to refuse, who knows
+    /// the pass. Refused as `kick-3d-fence-unproven` unless a tool said [`Session::let_pixels_wait`]: no job of ours has shown yet that the GPU keeps to it.
+    pub pixels: bool,
     /// Memory of this process that the job reads where it lies. For a tool (examples/ui_inplace.rs): no pass of iOS's has any.
     pub host: Option<Host<'a>>,
 }
@@ -355,6 +358,8 @@ struct Laid {
     read: bool,
     /// It is not sent unasked ([`Beside::ask`]).
     asks: bool,
+    /// [`Beside::pixels`].
+    pixels: bool,
 }
 
 /// One address space, and the job in it. Its memory changes only while it is [`State::Free`]: so never before the fence of the job that reads it.
@@ -421,6 +426,8 @@ pub struct Session {
     kicks: std::collections::VecDeque<(u64, u64)>,
     /// A tool said that its kicks may wait for another driver ([`Session::let_kicks_wait_for_others`]).
     others: bool,
+    /// [`Session::let_pixels_wait`].
+    pixels: bool,
 }
 
 // SAFETY: as `job::Session`: the raw pointers inside belong to the session alone, which is used under the executor's lock.
@@ -439,7 +446,7 @@ impl Session {
 
     pub fn with(limits: Limits, settings: Settings) -> Session {
         eprintln!("smelt-hybrid: ui session: on, {settings:?}");
-        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false }
+        Session { slots: Vec::new(), limits, settings, rest: Arc::default(), tickets: 0, ended_ns: 0, over: None, made: 0, kicks: Default::default(), others: false, pixels: false }
     }
 
     /// Whether every slot still believes what jobs say of where they wrote, and how many jobs the busiest had.
@@ -490,6 +497,9 @@ impl Session {
     pub fn lay(&mut self, open: &Open, j: &Job) -> Result<u64, ExecError> {
         if self.over.is_some() {
             return Err(ExecError::Hung);
+        }
+        if j.beside.pixels && !self.pixels {
+            return Err(ExecError::Region("refused: kick-3d-fence-unproven: no job of ours has shown that the GPU holds back a 3D alone".into()));
         }
         // Everything that can be refused comes before the first call. The unused buffers are the slot's, wherever this job's Desc has them.
         let mut d = j.desc.clone();
@@ -685,7 +695,7 @@ impl Session {
             self.slots.iter_mut().filter(|s| s.target.as_ref().is_some_and(|x| Arc::ptr_eq(x, &target))).for_each(|s| s.drawn = t);
         }
         self.slots[i].used = t;
-        self.slots[i].state = State::Laid(t, Box::new(Laid { desc: d, d3: d3.clone(), ta: j.beside.ta.to_vec(), after: j.after.to_vec(), read: j.fill.is_some() || j.onto.is_some(), asks: j.beside.ask.is_some() }));
+        self.slots[i].state = State::Laid(t, Box::new(Laid { desc: d, d3: d3.clone(), ta: j.beside.ta.to_vec(), after: j.after.to_vec(), read: j.fill.is_some() || j.onto.is_some(), asks: j.beside.ask.is_some(), pixels: j.beside.pixels }));
         Ok(t)
     }
 
@@ -700,6 +710,13 @@ impl Session {
     pub fn let_kicks_wait_for_others(&mut self) -> Result<(), ExecError> {
         if self.made > 0 || self.over.is_some() { return Err(ExecError::Region("refused: others-fence: only before the first job".into())) }
         self.others = true;
+        Ok(())
+    }
+
+    /// Before the first job, for the tool that asks whether it holds (`ui_trap`), and never while iOS runs: jobs may hold back their 3D alone ([`Beside::pixels`]). No switch turns it on.
+    pub fn let_pixels_wait(&mut self) -> Result<(), ExecError> {
+        if self.made > 0 || self.over.is_some() || !self.settings.fences { return Err(ExecError::Region("refused: kick-3d-fence: before the first job, in a session whose GPU waits".into())) }
+        self.pixels = true;
         Ok(())
     }
 
@@ -731,7 +748,7 @@ impl Session {
             if status != Some(0) { return Err(ExecError::Region(format!("refused: others-fence: the file is not open but {status:?}"))) }
         }
         let State::Laid(_, job) = std::mem::replace(&mut self.slots[i].state, State::Free) else { return Err(ExecError::Hung) };
-        let Laid { desc: d, d3, ta, after, read, asks } = *job;
+        let Laid { desc: d, d3, ta, after, read, asks, pixels } = *job;
         if let Some(&t) = after.iter().max().filter(|_| !self.settings.fences || asks || self.slots[i].foreign()) {
             self.land(t)?;
         }
@@ -752,7 +769,7 @@ impl Session {
         let busy = self.slots.iter().any(|s| matches!(s.state, State::Flying(..)));
         // Those still on their way; the others are done.
         let wait: Vec<&smelt_kmd::Fence> = self.slots.iter().filter_map(|s| match &s.state { State::Flying(n, f, _) if after.contains(n) => Some(&f.d3), _ => None }).collect();
-        let r = self.slots[i].ground.kick(&d, &d3, &ta, self.slots[i].jobs + 1, &wait, file.as_ref().map(|f| f.as_fd()), self.slots[i].spill.as_ref().map(|m| &m.2));
+        let r = self.slots[i].ground.kick(&d, &d3, &ta, self.slots[i].jobs + 1, &wait, file.as_ref().map(|f| f.as_fd()), self.slots[i].spill.as_ref().map(|m| &m.2), pixels);
         let s = &mut self.slots[i];
         match r {
             Ok(f) => {
@@ -1929,6 +1946,8 @@ pub(crate) mod tests {
         pub(crate) spill: u64,
         /// The kicks the kernel was told to wait for.
         after: Vec<usize>,
+        /// By its 3D alone.
+        pixels: bool,
         done: bool,
     }
     struct Fake {
@@ -2008,9 +2027,13 @@ pub(crate) mod tests {
                     let mut w = self.world.lock().unwrap();
                     assert!(!w.kicks.iter().any(|k| k.connection == self.me && !k.done), "two jobs in one address space");
                     let (maps, n) = (self.maps(), w.kicks.len());
-                    assert_eq!((offset_of!(abi::InRender, check_ta), i32(offset_of!(abi::InRender, check_3d))), (176, u32::MAX));
-                    let after = match i32(offset_of!(abi::InRender, check_ta)) as i32 { -1 => vec![], fd => w.open.get(&fd).expect("an open fence").clone() };
-                    w.kicks.push(Kick { connection: self.me, memory: maps.iter().map(|(va, m)| (*va, copy(*m))).collect(), maps, done: false, after, spill: i(offset_of!(abi::InRender, msaa)),
+                    // As in the vendor's kicks: one place or the other, never a word in both (`vkrows/out/calls.log`, 12 kicks with the second alone).
+                    assert_eq!([offset_of!(abi::InRender, check_ta), offset_of!(abi::InRender, check_3d)], [176, 180]);
+                    let [all, pixels] = [i32(176) as i32, i32(180) as i32];
+                    assert!(all == -1 || pixels == -1);
+                    assert!(pixels == -1 || input[offset_of!(abi::InRender, kick_pr)] == 1);
+                    let after = match all.max(pixels) { -1 => vec![], fd => w.open.get(&fd).expect("an open fence").clone() };
+                    w.kicks.push(Kick { connection: self.me, memory: maps.iter().map(|(va, m)| (*va, copy(*m))).collect(), maps, done: false, after, pixels: pixels != -1, spill: i(offset_of!(abi::InRender, msaa)),
                         ta: cmd(offset_of!(abi::InRender, cmd_ta), offset_of!(abi::InRender, size_ta)),
                         d3: cmd(offset_of!(abi::InRender, cmd_3d), offset_of!(abi::InRender, size_3d)) });
                     w.log.push(("kick", n));
@@ -2228,7 +2251,7 @@ pub(crate) mod tests {
                     kept.exec.run_ui_beside(&slim.desc, &slim.job.snap, (!into).then_some(0x5a), before, Beside { ta: &slim.ta, textures: &textures, into: fd, ..Beside::default() }).unwrap();
                 }
                 let (a, b) = (a.lock().unwrap(), b.lock().unwrap());
-                let empty = |k: &Kick| Kick { spill: k.spill, memory: k.memory.iter().map(|(va, m)| {
+                let empty = |k: &Kick| Kick { spill: k.spill, pixels: k.pixels, memory: k.memory.iter().map(|(va, m)| {
                     // The ends of the program areas, which a slim job leaves out, are zeros.
                     let n = if code(*va) { m.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1) } else { m.len() };
                     (*va, m[..n].to_vec())
@@ -2761,6 +2784,42 @@ pub(crate) mod tests {
         s.wait(d).unwrap();
         assert_eq!(w.lock().unwrap().log[6..], [("done", 2), ("done", 3)]);
         assert_eq!([b, c, d].map(|t| s.picture(t, 1).unwrap()[0]), [2, 3, 4]);
+    }
+
+    /// A job that holds back its 3D alone is refused by name unless a tool opened the session for it before its first job; then the kernel gets the fence at the 3D's place, and at no other; one that waits as
+    /// ever gets it at the TA's.
+    #[test]
+    fn a_3d_waits_alone_only_for_a_tool() {
+        let Some((_, _, jobs)) = two() else { return println!("SKIP: no pm4 or grabs") };
+        let (w, open) = world();
+        let settings = |fences| Settings { slots: 3, tails: true, look: false, append: false, timelines: false, fences };
+        let limits = || Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX };
+        let named = |e: ExecError, n: &str| matches!(&e, ExecError::Region(e) if e.starts_with(n));
+        fn job<'a>(j: &'a (Desc, Snapshot), after: &'a [u64], pixels: bool) -> Job<'a> {
+            Job { desc: &j.0, snap: &j.1, fill: Some(1), before: None, after, anew: false, changes: None, source: None, onto: None, unordered: false, beside: Beside { pixels, ..Beside::default() } }
+        }
+        let mut s = Session::with(limits(), settings(true));
+        assert!(named(s.lay(&open, &job(&jobs[0], &[], true)).unwrap_err(), "refused: kick-3d-fence-unproven"));
+        let t = s.submit(&open, &job(&jobs[0], &[], false)).unwrap();
+        assert!(named(s.let_pixels_wait().unwrap_err(), "refused: kick-3d-fence") && !s.ended(), "too late");
+        s.wait(t).unwrap();
+        assert!(named(Session::with(limits(), settings(false)).let_pixels_wait().unwrap_err(), "refused: kick-3d-fence"), "there the CPU waits");
+        w.lock().unwrap().kicks.clear();
+        let mut s = Session::with(limits(), settings(true));
+        s.let_pixels_wait().unwrap();
+        // The first; one behind it as ever; one behind that by its 3D; and one that waits for nothing, though it may.
+        let mut t: Vec<u64> = Vec::new();
+        for (wait, pixels) in [(false, false), (true, false), (true, true)] {
+            let after: Vec<u64> = if wait { vec![t[t.len() - 1]] } else { vec![] };
+            t.push(s.lay(&open, &job(&jobs[0], &after, pixels)).unwrap());
+        }
+        for &x in &t { s.kick(x, None).unwrap() }
+        for &x in &t { s.wait(x).unwrap(); s.release(x) }
+        let last = s.submit(&open, &job(&jobs[0], &[], true)).unwrap();
+        s.wait(last).unwrap();
+        let w = w.lock().unwrap();
+        assert_eq!(w.kicks.iter().map(|k| (k.after.clone(), k.pixels)).collect::<Vec<_>>(), [(vec![], false), (vec![0], false), (vec![1], true), (vec![], false)]);
+        assert!(!s.ended());
     }
 
     /// A kick waits for another driver's file only in a session that a tool opened for it before its first job; and not behind other jobs of ours, nor for a file that is done or that ended

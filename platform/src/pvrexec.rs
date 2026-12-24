@@ -458,7 +458,7 @@ pub(crate) mod draw {
             /// Gives the job in this memory to the kernel. Nothing of the job before it may still run. `ta`: its TA command, if not
             /// `build::ta(d)`. `after`: jobs of other connections of ours that must be done first; the GPU waits for them.
             /// `file`: another driver's sync file instead (`uisession::Session::kick_behind_another_driver`).
-            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32, after: &[&smelt_kmd::Fence], file: Option<std::os::fd::BorrowedFd>, spill: Option<&smelt_kmd::SpillBuffer>) -> Result<Flight> {
+            pub(crate) fn kick(&self, d: &Desc, d3: &[u32], ta: &[u32], job: u32, after: &[&smelt_kmd::Fence], file: Option<std::os::fd::BorrowedFd>, spill: Option<&smelt_kmd::SpillBuffer>, pixels: bool) -> Result<Flight> {
                 let (_, rctx, sets, sync) = self.lists.as_ref().ok_or(Error::NoHandle("contexts"))?;
                 for k in 0..2 {
                     sync.set(4 + k, 0)?;
@@ -475,10 +475,14 @@ pub(crate) mod draw {
                 };
                 crate::uisession::lap("before-kick");
                 let (began, began_ns) = (Instant::now(), smelt_kmd::transport::monotonic_ns());
-                let (fta, f3d) = rctx.kick_after(&RenderKick { spill,
+                let kick = RenderKick { spill,
                     hwrt: &sets[2], sync, update_ta: Update { offset: 0x10, value: 1 }, update_3d: Update { offset: 0x10, value: 2 },
                     update_pr: Update { offset: 0x10, value: 1 }, cmd_ta: &ta, cmd_3d: &d3, ta_timeline: tla, timeline_3d: tl3, job_ref: job,
-                }, after.as_ref())?;
+                };
+                let (fta, f3d) = match &after {
+                    Some(a) if pixels => rctx.kick_pixels_after(&kick, a)?,
+                    a => rctx.kick_after(&kick, a.as_ref())?,
+                };
                 Ok(Flight { ta: fta, d3: f3d, _timelines: own, began, began_ns, kick_us: began.elapsed().as_micros() as u64, waits: after.map_or(0, |a| a.count) })
             }
 
@@ -1846,6 +1850,11 @@ impl PvrExecutor {
     pub fn ui_with(&self, settings: crate::uisession::Settings) {
         let limits = crate::uisession::Limits { wait_ms: self.wait_ms, hang_us: self.hang_us, total_us: self.total_us };
         self.state.lock().ui.get_or_insert_with(|| crate::uisession::Session::with(limits, settings));
+    }
+
+    /// See [`Session::let_pixels_wait`](crate::uisession::Session::let_pixels_wait).
+    pub fn ui_let_pixels_wait(&self) -> Result<(), ExecError> {
+        self.state.lock().ui.as_mut().ok_or(ExecError::Hung)?.let_pixels_wait()
     }
 
     /// See [`Session::fence`](crate::uisession::Session::fence).
