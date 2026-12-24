@@ -86,16 +86,35 @@ def parse(words):
             if len(g) > 1 and g[1:] != (0x80000220,): raise No('a reciprocal of another form')
             two = [sum((x >> b & 1) << k for k, b in enumerate(l)) for l in ((7, 8, 16, 20), (9, 13, 19, 22))]
             out.append(('rcp', (*two, len(g) > 1), i))
-        elif x & 0xffff == 0x481c: out.append(('else', None, i))
-        elif x & 0x7f == 0x1c and len(g) == 2 and g[1] == 0x80008400: out.append(('if', None, i))
+        elif x & 0x3ff == 0x1c and len(g) == 2 and g[1] == 0x80008400: out.append(('if', None, i))
+        elif x & 0x3ff == 0x1c and len(g) == 2 and g[1] == 0x80001bff: out.append(('back', None, i))
+        elif x & 0xfff == 0x81c and len(g) == 1: out.append(('else', None, i))
+        elif x & 0xfff == 0x41c and len(g) == 1: out.append(('skip', None, i))
         elif x & 0x7fffffff == 0x69c: out.append(('end', None, i))
+        elif x & 0x7fffffff == 0xa9c: out.append(('join', None, i))
         else: out.append(('other', ' '.join('%08x' % y for y in g), i))
     return out
 
 
+def blocks(P):
+    """place -> where it goes on, for a test that fails and for the ends of the arms. How far a jump goes stands in it, but is not decoded; three orders of the blocks are known:
+    if .. end;  if .. if .. else .. end (iOS's own);  if .. if .. join .. skip .. back: the second arm stands behind, and comes back to the join (capmat)"""
+    F = [(k, n) for n, (k, _, _) in enumerate(P) if k in ('if', 'else', 'end', 'skip', 'back', 'join')]; k = [x[0] for x in F]; n = [x[1] for x in F]
+    if not k: return {}
+    if k == ['if', 'end']: return {n[0]: n[1]}
+    if k == ['if', 'if', 'else', 'end']: return {n[0]: n[3], n[1]: n[2] + 1, n[2]: n[3]}
+    if k == ['if', 'if', 'join', 'skip', 'back']: return {n[0]: n[4] + 1, n[1]: n[3] + 1, n[3]: n[4] + 1, n[4]: n[2] + 1}
+    raise No('blocks %s' % k)
+
+
+def ready(d, S):
+    """a compare in front of the tile's mark that asks the draw's constants alone"""
+    return all(d[q][0] == 'K' or d[q][0] == 'S' and d[q][1] in S for q in 'AC')
+
+
 def run(P, R, S, begin=0, twice=True, rcp='exact'):
     """P: parse(); R: registers {n: bits}; S: shared {n: bits}; from group `begin` on -> registers"""
-    R, I, X, pred, skip, stack = dict(R), {}, {}, None, 0, []
+    R, I, X, pred = dict(R), {}, {}, None; go_on = blocks(P); at = -1
     def read(o):
         if o[0] == 'K':
             i, f32, hi = o[1]
@@ -109,13 +128,11 @@ def run(P, R, S, begin=0, twice=True, rcp='exact'):
         w = w[n]; v = bf(w) if t == 'f32' else bh(w) if t == 'lo' else bh(w >> 16) if t == 'hi' else (bh(w), bh(w >> 16))
         f = lambda v: -abs(v) if neg and ab else abs(v) if ab else -v if neg else v
         return tuple(map(f, v)) if isinstance(v, tuple) else f(v)
-    for kind, d, i in P:
-        if i < begin or kind in ('tile', 'other'): continue
-        if kind == 'if':
-            stack.append(pred is True); continue
-        if kind == 'else': stack[-1] = not stack[-1]; continue
-        if kind == 'end': stack.clear(); continue
-        if not all(stack): continue
+    while at + 1 < len(P):
+        at += 1; kind, d, i = P[at]
+        if i < begin and not (kind == 'f' and d['op'] == 'cmp' and ready(d, S)) or kind in ('tile', 'other', 'end', 'join'): continue
+        if kind in ('else', 'skip', 'back') or kind == 'if' and not pred: at = go_on[at] - 1; continue
+        if kind == 'if': continue
         if kind == 'rcp':
             if not d[2] or pred: R[d[0]] = fb(RCP[rcp](bf(R[d[1]])))
             continue

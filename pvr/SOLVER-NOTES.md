@@ -732,3 +732,13 @@ says, 8 % of the pixels would be one step off the live program; without any half
   last compare held [reading: live programs, and `e9_matrix`].
 - **A register pair in A and a half in C, result one half:** adds all three. Whether it rounds in between is not known: 2 to 3 % of the pixels depend on it, so only a program with the same groups is safe.
 - Two more, in live programs alone so far [readings]: bank bits 1 0 with the third set (A 30, B 34, C 36) is the value a testing move hands on; operation bits 17 and 49 is that move, asking > 0.
+
+**capmat, read (28 shaders, 2026-12-24, predictions d21e0e32.. unchanged).**
+- *First reading, with the reader the predictions were frozen with:* 28 of 28 "not read". **By that reading no form met the bar**, and none was compared. The reader took the packed constants for what
+  the program reads; the vendor makes f32 of them in a program per draw (scale, the four rows' 16 numbers, limit, last scale), and only the last row stays packed. `gencapmat.py read --first` repeats it.
+- *Second reading, with the reader changed after the captures were seen:* `all`, `arith` and `live` give the live program's bits in 180 of 180 cases on the three paths. They are one program, 182 words.
+  Their parts too (none, scale, cut: 60 of 60), and `_red` (ab60de's channel, 180 of 180). `f32`: 69 of 180. `_c`, the matrix as 20 floats: 83 of 180. Not read still: every `_x`, `_col`, `all_none`.
+- *That the changed reader does not say yes to everything:* one bit of an operand or a result changed in each of the 67 float groups: 27 do not run, 39 are told apart, one passes, rightly (it names the
+  other copy of the same word). No other constant may stand in any register it takes.
+- **So what makes the vendor add halves here is that the matrix is stored in halves**, not how the roundings are written: with floats in the buffer it adds in f32, whatever the shader says.
+

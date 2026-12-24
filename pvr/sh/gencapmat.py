@@ -163,6 +163,71 @@ class Ours:
         return out(m.run(self.P, R, {**{base + i: w for i, w in enumerate(W + [0])}, **{k: m.fb(x) for k, x in lit.items()}}, self.b, twice, rcp))
 
 
+class Placed(Ours):
+    """The reader after the first reading, which could place no program (2026-12-24): the vendor makes f32 of the packed halves in a program per draw (read in live_none: scale S0, matrix S1 to
+    S16), and only the last row stays packed. So the shared registers are
+      scale q.y; the four rows' 16 numbers; the limit, where it is asked for; q.x; the last row's two words, twice; the word of limit and mode, where the mode is asked for;
+    and all of the uniforms' words once more as they are loaded. f32_*: the last row as four floats.
+    That order is a statement about the vendor's program: it counts only if the program then fits the function on every path, for one placing of the inputs alone, and if no other word of the
+    constants does in any of these registers. With floats for constants they stand as they are loaded: the place is tried. The shader's own numbers are read from the capture's memory."""
+    def __init__(self, words, how, dump):
+        self.P = m.parse(words); self.b = next(i for k, _, i in self.P if k == 'tile'); self.how = how; regs = sorted({n for n, _ in m.unwritten(self.P, self.b)}); self.swap = {}
+        used = {o[1] for k, d, i in self.P if k == 'f' and (i > self.b or d['op'] == 'cmp') for o in (d.get(q) for q in 'ABC') if o and o[0] == 'S'}
+        if len(regs) != (6 if how['col'] else 5): raise m.No('inputs in registers %s' % regs)
+        kinds = {'full': (0, 1, 2), 'none': (0,), 'scale': (1,), 'cut': (2,)}[how['limit']]; rnd = random.Random(1); self.kinds = kinds; C = [case(rnd, k) for k in kinds for _ in range(6)]; found = []
+        lit, self.raw = self.numbers_of(dump)
+        if how['floats']: self.raw = None
+        for base in range(24) if how['floats'] else (0,):
+            self.base = base; behind = sorted(used - set(self.shared(C[0])))
+            if any(r not in lit for r in behind): continue
+            for p in itertools.permutations(regs):
+                self.at = (base, p, {r: lit[r] for r in behind})
+                if self.fits(C): found.append(self.at)
+        if len(found) != 1: raise m.No('%d ways to place the inputs' % len(found))
+        self.at = found[0]; self.base = found[0][0]; have = self.shared(C[0]); same = []; C = C + [case(rnd, k) for k in kinds for _ in range(60)]
+        for r in sorted(used & set(have)):
+            for o in sorted(set(have) - {r}):
+                self.swap = {r: o}
+                if have[r] != have[o] and self.fits(C): same.append((r, o))
+        self.swap = {}
+        if same: raise m.No('another word would do in shared registers %s' % same[:4])
+    @staticmethod
+    def numbers_of(dump):
+        """shared register -> f32, from the draw's loads of one to four words (PDS data: address, 0x80, control: words, register << 13) that are not of the uniform buffers"""
+        import struct, frag_fields as FF
+        B = FF.load_dump(dump); out = {}; raw = None
+        for va, x in B:
+            if va >> 32 != 0xda: continue
+            w = struct.unpack('<%dI' % (len(x) // 4), x)
+            for i in range(1, len(w) - 1):
+                if w[i] != 0x80: continue
+                for c in (w[i + 1], w[i - 2] if i > 1 else 0):          # its control word stands behind it, or before a second address
+                    n, r = c & 0xfff, c >> 13 & 0x3fff
+                    if c >> 28 in (1, 9) and n in (12, 13) and r >= 32: raw = r
+                    if c >> 28 in (1, 9) and 1 <= n <= 4 and r >= 32:
+                        v = FF.words(B, w[i - 1] | 0x80 << 32, n)
+                        if v:
+                            for k, y in enumerate(v): out.setdefault(r + k, m.bf(y))
+                        break
+        return out, raw
+    def fits(self, C):
+        for v in C:
+            try: x = self.numbers(v)
+            except (m.No, ArithmeticError, ValueError): return False
+            if max(abs(a - b) for a, b in zip(x, function(v, lambda y: y))) > 0.01: return False
+        return True
+    def shared(self, v):
+        if self.how['floats']: W = [m.fb(x) for r in v['M'] for x in r] + [m.fb(v[k]) for k in ('lim', 'mode', 'qw', 'qr')]; S = {self.base + i: w for i, w in enumerate(W)}
+        else:
+            w = matrix(v); packed = self.how['style'] != 'f32'; W = [m.fb(v['qr'])] + [m.fb(x) for r in v['M'][:4 if packed else 5] for x in r] + ([] if self.how['limit'] == 'none' else [m.fb(v['lim'])]) + [m.fb(v['qw'])] + (w[8:10] * 2 if packed else []) + [pair(v['lim'], v['mode'])]
+            S = dict(enumerate(W))
+            if self.raw is not None: S.update({self.raw + k: x for k, x in enumerate(w + [pair(v['lim'], v['mode']), pair(v['qw'], v['qr']), 0])})
+        return {**S, **{r: S[o] for r, o in self.swap.items()}}
+    def __call__(self, v, twice, rcp):
+        _, p, lit = self.at; R = {r: m.fb(x) for r, x in zip(p, v['d'] + [v['s']] + [1.0])}
+        return out(m.run(self.P, R, {**self.shared(v), **{k: m.fb(x) for k, x in lit.items()}}, self.b, twice, rcp))
+
+
 def compare(live, ours, n=60):
     """cases in which all four halves are the same, for both ways of adding three and three reciprocals"""
     rnd = random.Random(9); ok = 0
@@ -219,12 +284,15 @@ def main(d):
     print('%s: %d shaders in %d jobs' % (d, len(S), jobs)); return 0
 
 
+PLACED = '--first' not in sys.argv                            # --first: the reader the predictions were frozen with
+
+
 def score(a):
     d, x = a; import learn
     p = '%s/out/%s.va.ta3d' % (d, x['name'])
     if not os.path.exists(p): return x['name'], None, 'no dump', []
     G = [tuple(g) for g in learn.program(p)]; w = [y for g in G for y in g]
-    try: o = Ours(w, x['how']); ok, n = compare(Live(live_words()), o); return x['name'], ok == n, '%d of %d; inputs %s' % (ok, n, o.at), G
+    try: o = Placed(w, dict(x['how'], style=x['fam']), p) if PLACED else Ours(w, x['how']); ok, n = compare(Live(live_words()), o); return x['name'], ok == n, '%d of %d; inputs %s' % (ok, n, o.at), G
     except (m.No, ArithmeticError, ValueError) as e: return x["name"], False, "not read: %r" % e, G
 
 
