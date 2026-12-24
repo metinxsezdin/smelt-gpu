@@ -938,7 +938,37 @@ And the texel is used as f32, though iOS's module rounds it to half: the vendor 
 - *capblur2 (25 shaders, fac2a58f.. unchanged): control word for word, NO FORM GOOD.* The frozen reader read 9 of the 24 forms, all another expression; not read: the twelve `_x`, and `v`, `p`, `a`
   with end 2. A second reader, written after the captures were seen (the flag as a compare with 0), reads 18 of 24: all another expression as well; the 6 left (`v`, `p`, `a` with end 2) have a product
   of pairs that is not read. Nearest: `b_k_1`: every ring and C are the live program's, but D w3 + (B w2 + C) is made with a rounding to f32 in between, where the live program has one group.
-- **What keeps a rounding is the mark NoContraction on the conversion itself.** iOS's module (variable_blur_downsample) marks 58 of its 58 OpFConvert, and of its sums only those of the XR decoding (13 of
-  25), none of the rings'. Our `precise` marks the sums and products and none of the 32 OpFConvert (`b_p_3`, the same operations otherwise), and the vendor drops most of its roundings. GLSL cannot mark a
-  conversion; the SPIR-V can be marked after glslc. [reading of two modules; a package must show it]. It would explain capcopy, capfull and the roundings that only packHalf2x16 kept.
+- *A lead that was wrong:* iOS's module (variable_blur_downsample) marks 58 of its 58 OpFConvert NoContraction and none of the rings' sums; our `precise` marks the sums and no conversion. It looked like
+  the cause of our lost roundings. capblur3 and capmark (below) say it is not.
 
+## 2026-12-24: capblur3 and capmark read: the mark on a conversion keeps no rounding
+- *Controls word for word in both; capblur3 843de0f7.., capmark 91a2668e.. unchanged.* capmark: the copy and the shape, two forms each: with every conversion marked 0 of 3 roundings, without 0 of 3: NOT
+  SHOWN. capblur3: 1. false, 2. false (`m_r_3_c_x` and its counter-test `m_r_3_0_x` keep the same three), 3. `m_r_3_c_x` is not good. No form good.
+- *What does change something:* `m_r_3_a_x`, marks on conversions AND on sums and products, each texel rounded first: nine of nine, and 0.000000 from the module's formula: every rounding iOS wrote. It is not
+  the live program, which leaves the texels as they are. The same marks without rounded texels (`m_n_3_a`, `_x`): three of nine. So a rounded sum seems to stay where it is marked and both its terms are
+  halves already [reading, one pair of forms].
+- *Where the blur stands:* `b_k_1` has all ten rounded sums of the live program; its end is D w3 + (B w2 + C) in two steps by f32 where the live program has one group of a pair, a pair and a half; that group
+  stands in captures of ours (b_v_3, b_a_3 and others). By the reader's arithmetic no half differs in 20,000 random cases; that is no proof. And the live program makes a texel's place in one step, K L + uv;
+  ours adds a product made before the draw: one rounding more.
+
+## 2026-12-24: the picture of the copy and the shape (inplace, 62e2e6db.. unchanged): three times PASSED
+- (1) The vendor's driver with our captured short forms: a REFERENCE; the model's pixel in all 1,349,736 without an edge; on an edge 7,397 of 7,464, the others 1 off (the model's coverage is not the GPU's
+  to the last bit). (2) iOS's live programs in our pass: byte for byte the same picture. (3) Ours: byte for byte the same.
+- So the GPU itself says that the short forms are iOS's functions for these inputs, the copy's alpha included, to 8 bits. Not shown: a draw with a flag of the gamma tables set (ours are never used there).
+
+## 2026-12-24: capblur4 read, and a program of ours for variable_blur_downsample (8b2161)
+- *capblur4 (19 shaders, 49aa57fa.. unchanged): control word for word, NO FORM GOOD by its bar.* `fma()` in GLSL does not keep a texel's place in one step (0 of 8 in every form; the live program 8 of 8).
+- *But the calculation is there:* `e_p_w_s` (the same words as `e_p_w_d`, `e_f_w_s`, `e_f_w_d`) is the live program's expression in each of the four channels, with one map of places for all. The frozen reader
+  called it another one because the live program has the inner weight in two places (S55, both halves) and ours in one, and the reader allows one place for one place. In the live program's block both
+  halves are the same number, 0.0902. Told beside the frozen result, not instead of it.
+- *The program (`blurfrag.rs`): e_p_w_s with its eight groups `uv + step` made `K * size + uv`,* two moves in front that put the sizes into registers 10 and 11, and eight moves of the pixel's own place that
+  read its registers and not the places it was handed on in. `fma S, R, R` stands 198 times in captures of ours, 34 values in each operand, and is what the live program has there. By the reader it is the live
+  expression, every rounding, with the places in one step and each step's sign and size.
+- **It is a program that nobody's compiler made: a capture with groups of ours in it.** A capture of the whole does not exist to compare it with, so paper is all there is until the picture beside iOS's live
+  program says the same byte for byte. Until then it is not proven, and must not count.
+- *Its texel groups:* image S8, sampler S9, level S15 (explicit), as the captured shader `textureLod` has them; bit 57 (a level, not a
+  bias: SAMPLE-NOTES) is set in both, as in all 1,021 groups of ours with `textureLod` (and in 82 of 655 without it: not explained). The live
+  program's have two words more, for a texture out of a table; what their bits say of waits is not decoded.
+- *Built (2026-12-24):* the words Rust makes are the prototype's in all 91 groups and the live expression by the reader, one map of places for the four channels, each place filled as the map asks (the size at
+  byte 4 for x, at byte 8 for y). Each new group has a form that captures of ours have, numbers of registers left out: `fma S, R, R` 149 times, the moves 194 and 533. The picture beside iOS's program
+  (`genblurpic.py`) is still to come; it cannot show whether a place is made in one step or the last step is one group: by the model no pixel changes for either.
