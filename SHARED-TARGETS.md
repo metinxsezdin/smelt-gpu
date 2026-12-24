@@ -517,6 +517,41 @@ On the phone nothing follows from these figures but that it is worth a run.
 
 So over the 70 % for passes and under the 90 % I expected; by draws 60 %, for the passes with many draws repeat least. The numbers of textures and buffers cost nothing (the same calls bring the same numbers). The target's size costs 10 points: what of it is in the words is the next thing to look at, if the share turns out to matter. Whether the live passes behave like run1's calls is not shown.
 
+**The draws outside the kept shapes** (run1, `hybrid/sources/parts.py`; a shape here also lets the counts of indices and instances change, as the patch does; 32 kept: 85.8 % of passes, 63.1 % of draws):
+
+| passes of | all | draws in them | missed passes | missed draws | of the size's draws |
+|---|---|---|---|---|---|
+| 1 to 3 draws | 16,054 | 20,026 | 1,874 | 2,837 | 14 % |
+| 4 to 15 | 2,557 | 20,603 | 420 | 3,429 | 17 % |
+| 16 to 63 | 1,779 | 35,095 | 198 | 6,005 | 17 % |
+| **64 to 255** | 1,173 | 116,341 | **561** | **58,676** | **50 %** |
+
+So it is as supposed: every second of the large passes, 561 of them, holds 83 % of the missed draws. They are not new, though: of the draws in passes whose row of draws no kept shape has, **82 % lie in runs of 8 or more that one of the kept shapes has too** (87 % for runs of 4, 73 % for 16, 64 % for 32), and 58 % are the beginning and the end of the nearest one alone, with something put in or taken out between. 64 kept shapes change little (86 and 62 %).
+*What it is worth at most:* with runs of 8 some 93 % of all draws would be kept ones, with beginning and end alone some 84 %, against 63 % now. *What it costs, not known:* behind the place where a draw was put in or taken out everything stands elsewhere, so each later draw also gets its pointers anew (state, record, PDS data, constants: about ten words a draw, by reading `multi::build`), and where a run begins, the state block must be built, because it says what changed since the draw before. It is therefore dearer than a patch; whether it is under half of making anew must be measured first.
+
+### One frame: where we stand (2026-12-24)
+
+A pass of ours in Vulkan's stead, microseconds. **P** measured on the phone, **M** measured on the Mac as a ratio and laid on the phone's figure, **S** supposed.
+
+| part | as step4d ran (P, median of 100) | thread kept warm (P, passes 11 ms apart) | as the shapes hope |
+|---|---|---|---|
+| make and check | 1,806 | 848 | 510 with FAST (M), 235 with kept jobs (S: 46 % of it) |
+| copy iOS's buffers and what else is copied | 687 | 488 | 40, a clean instead (S) |
+| slot, write | 1,155 | not told apart | 60 (S) |
+| bring, wait for the one before | 177 | 80 | 80 |
+| ask | 1,097 | 338 | 0, built ahead (S) |
+| kick | 781 | 30 to 40, if the GPU is awake (P); the first of a frame 470 to 610 (P) | 35 |
+| looks and end | 1,316 | not told apart | 0 on most passes (S) |
+| **the CPU's, a pass** | **about 7,000** | | **about 450** |
+| the GPU's, a pass | 554 | | 554 |
+
+| a frame at 120 Hz has 8,300 | passes | as step4d ran | the CPU as hoped, with one first kick of 550 | the GPU at 554 a pass |
+|---|---|---|---|---|
+| home | 7.2 | 63 ms (8.7 a pass held) | 3.8 ms | 4.0 ms |
+| Settings | 21 | 183 ms | **10.0 ms** | **11.6 ms** |
+
+Home would fit, if everything supposed comes true and the GPU works while the CPU makes the next pass. Settings would not, by either column (but see step3k below: the vendor's own 6.8 ms there). The GPU's 554 is the median of turns, not of the passes of Settings, and at whatever clock the phone had: what the vendor's driver needs for the same passes has to be measured before anything is said about Settings. These sums leave out what stays with Vulkan.
+
 ### Buffers in place, on paper
 
 - **Who may write while the GPU reads.** By Metal's rule the app must not change a buffer's bytes that a command buffer uses until that has completed. iOS's rings follow that rule, or its own pictures would break. But "completed" is what iDroid tells iOS. So a job of ours that reads in place must be over before iDroid reports the command buffer as completed: today it is, for Vulkan waits for our turn; in step A it is, for Vulkan's own submit waits for our fence. A pass drawn BESIDE Vulkan (shadow, by copies) has no such order and may not read in place.
@@ -525,3 +560,29 @@ So over the 70 % for passes and under the 90 % I expected; by draws 60 %, for th
 - **What a wrap costs and how long it lives.** Pages are pinned when wrapped. 200 wraps of 11 MiB one after the other worked without a leak (PX4), and a fill into 64 KiB; what one takes is not written down. It would be made once for each block of memory iOS's buffers come from, and ended when iDroid lets the memory go; iDroid would have to tell us that, which today it does for textures only.
 - **Order of experiments, all with iOS off:** (1) time and success of wrapping 256 KB and 4 MB; (2) one recorded job with its data in wrapped memory instead of the job's, EQUAL with and without a clean before the kick; (3) the same job twice, the CPU having written the ring anew in between.
 
+### step3k: which targets are not shared, in Settings (2026-12-24, dry, home and then 160 s of Settings; 312,644 passes seen, 15,452 pictures for the display)
+
+| target of the pass | passes | share | for each picture | pixels |
+|---|---|---|---|---|
+| shared today (an IOSurface or the like) | 78,489 | 25 % | 5.1 | not counted |
+| the display's drawable (RGBA8, 780x1740) | 15,452 | 5 % | 1.0 | 20,971 M |
+| a texture of a heap, alone at its bytes | 64,542 | 21 % | 4.2 | 117 M |
+| **a texture of a heap whose bytes other textures have too** | **154,135** | **49 %** | **10.0** | 3,000 M |
+| others | 26 | | | 9 M |
+
+So 70 % of the passes draw into heaps, and they are small: together 15 % of the drawables' pixels. The 24 commonest kinds of 371 are blur chains (levels 512x224 to 16x7, 104x32 to 26x8, 68x72 to 8x9), 178x208 and 126x126; into a level after the first go at least 41 % of all passes. Sharing the plain heap textures would reach 21 % more; for the 49 % the memory itself has to be shared, with all textures that lie in it.
+
+**The vendor's driver on the same page** (iDroid's own line a second, `hybrid/sources/gpushare.py step3k`; Vulkan drew every pass): in the 112 seconds at 90 pictures or more 24.5 render passes and 176 draws a picture, **6.8 ms of the GPU a picture** (90 %: 7.8), 284 us a pass (262 to 311). The clock went from 396 to 1,094 MHz, 640 at the mean. So the GPU has some 1.5 ms left of 8.3 even without us. The figure is the length of the command buffers: one that waits is counted as busy, and passes are not told apart. Our 554 us are of passes of the full size only.
+
+**Why Settings stood still** (139 lines STANDSTILL, all but a few from pass 20,000 on, which is Settings; the longest 104,488 passes without a submit). In the first 20,000 passes, home, 249 were drawn in turns. In the 290,000 after that 34 were:
+- 1,470 turns were given back at once because a source had changed since its copy was kept, 1,137 of them for one and the same texture. iOS draws that picture anew for every frame, so a copy kept from the frame before is always stale. Held: 0.4 ms at the median. *What would help:* the copy recorded in the hand-over's own segment, ahead of the turn's signal (`encode_turn_before` refuses a copy recorded behind the pass; by reading, nothing speaks against the other place).
+- 13,674 passes, almost one for each picture, have 2,210 triangles; the switch allows 1,000.
+- 12,442 passes waited for a proof by copies, which the two reasons above keep them from.
+
+**Repeated passes** (294 that we drew, all of the full size, most of them at home): 44 % are the last one of their kind again, 47 % one of the last four, and of those the buffers are as long. Of the other 156 some 76 differ by where in a buffer, texture or scissor alone, which a kept job takes; 80 by pipelines or the number of draws. That makes about 73 %, of few passes and only of those that got a turn.
+
+**For `into` 500:** 245 of 245 dry ones and 315 of 315 submits EQUAL, no hole, no fault. The longest hold, 131 ms, was a dry one, which draws each pass twice and compares; less the first of the two the dry holds are 34 ms, against 8.7 in step4d's `into`, at the median. 500 will not come together in Settings.
+
+### A run on the locked phone waits for the dark
+
+The run's own preparation wakes the phone, and the GPU then draws the lock screen for some ten seconds. vkl4's list (2026-12-24): 88 passes of Vulkan's held up for 2.7 to 10.4 ms in the first 5.3 s, none of 2,767 in the 24 s after, all at 396 MHz. lodpic, sent in the light: 3D 4.3 and 5.7 ms behind the TA. lodpic2, the same program in the dark: 0.58 and 0.39 ms, but the kick call itself 5.6 and 3.3 ms, for the GPU slept. So: **every run of ours on a locked phone goes through `hybrid/sources/dark.sh` right before its first submit**; it presses no key. What is timed in the dark needs a submit before it that wakes the GPU.
