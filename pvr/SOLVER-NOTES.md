@@ -717,6 +717,7 @@ A shader that rounds a value to half and goes on in f32 (`OpFConvert` to half an
 | iOS's live programs | `path_rect`, `path_blit` (VERTEX-NOTES); 0148e7 | 8ff2dc (colour x texel), the dithers (noise - 0.5): live1's pictures |
 
 - **It is not "dropped except with the XR step":** twins3 has no such step and keeps them. 8ff2dc and 0148e7 differ in one shuffle, and one keeps what the other drops: it is the compiler's own rewriting.
+  Both texels go through the XR decoding, so that alone does not keep it either (8ff2dc: colour x texel; 0148e7: colour x the texel's alpha x a factor).
 - `NoContraction` on the conversions does not keep them (twins2b). `OpQuantizeToF16` does, by a long program with branches.
 - What the two columns have in common is not known. That every kept one has a texel or a noise in it, and no dropped one of cappath has, is an observation on few shapes, not a rule.
 - **So:** a program of ours follows the live program of that very pipeline, read or run on numbers; neither column may be carried over to another function. Where only our own shader was captured, whether
