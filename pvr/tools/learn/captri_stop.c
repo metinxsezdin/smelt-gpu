@@ -130,16 +130,16 @@ static VkResult learn_pipes_(VkDevice d, VkPipelineCache c, uint32_t n, const Vk
   VkGraphicsPipelineCreateInfo gd; VkPipelineRenderingCreateInfo pr = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = LD.n, .pColorAttachmentFormats = LD.f};
   if (getenv("LEARN_DYN") && n == 1) { gd = *ci; pr.pNext = gd.pNext; gd.pNext = &pr; gd.renderPass = VK_NULL_HANDLE; ci = &gd; }
   // tgt=N (LEARN_TGT): iOS's state of three targets. 1: colour 2 (red) alone written; 2: the same, added; 3: colour 0 premultiplied over and colour 2 written;
-  // 4: colour 1 alone written; 5: the same, premultiplied over. The others have write mask 0
+  // 4: colour 1 alone written; 5: the same, premultiplied over; 6: that and colour 2 written. The others have write mask 0
   if (getenv("LEARN_TGT") && n == 1 && ci->pColorBlendState && ci->pColorBlendState->attachmentCount <= 4) {
     int k = atoi(getenv("LEARN_TGT")); VkPipelineColorBlendAttachmentState t[4] = {0}; VkPipelineColorBlendStateCreateInfo b = *ci->pColorBlendState; VkGraphicsPipelineCreateInfo g = *ci;
     VkPipelineColorBlendAttachmentState over = {VK_TRUE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD, 15};
-    if (k < 1 || k > 5 || b.attachmentCount < (k <= 3 ? 3u : 2u)) { printf("FAIL tgt=%d -8\n", k); fflush(stdout); _exit(7); }
-    if (k <= 3) t[2].colorWriteMask = 1;
+    if (k < 1 || k > 6 || b.attachmentCount < (k <= 3 || k == 6 ? 3u : 2u)) { printf("FAIL tgt=%d -8\n", k); fflush(stdout); _exit(7); }
+    if (k <= 3 || k == 6) t[2].colorWriteMask = 1;
     if (k == 2) t[2] = (VkPipelineColorBlendAttachmentState){VK_TRUE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 1};
     if (k == 3) t[0] = over;
     if (k == 4) t[1].colorWriteMask = 15;
-    if (k == 5) t[1] = over;
+    if (k >= 5) t[1] = over;
     b.pAttachments = t; g.pColorBlendState = &b; printf("TGT %d of %u targets\n", k, b.attachmentCount); return vkCreateGraphicsPipelines(d, c, 1, &g, a, p); }
   if (!getenv("LEARN_C0") || n != 1 || !ci->pColorBlendState || ci->pColorBlendState->attachmentCount > 4) return vkCreateGraphicsPipelines(d, c, n, ci, a, p);
   VkPipelineColorBlendAttachmentState t[4]; VkPipelineColorBlendStateCreateInfo b = *ci->pColorBlendState; VkGraphicsPipelineCreateInfo g = *ci;

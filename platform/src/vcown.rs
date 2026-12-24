@@ -52,8 +52,10 @@ const IMGSTATE: u64 = 0xf0_4000_0000;
 const IND: u64 = 0xed_0000_0000;
 const TEXSTATE: u64 = 0xf0_0000_0000;
 const USC_END: u32 = 0x8000_031c;
-/// The last group of a vertex program, where zeros follow. All four words 0x8000031c with bits 10 and 11 end programs; 0x80000f1c, with both, ends two
-/// of the 61 vertex programs of iOS's passes in the recorded grabs (shadow103), and zeros follow it in all 167 places it is in.
+/// The other three: 0x8000031c with bits 10 and 11. Each ends a program whatever lies behind it: mostly zeros, but where the driver put the program into memory it
+/// used before, what is left of an older one. Of the 471 different programs in 860 kept compiles 30 were read past such a word, and all 30 end there: 28 stand whole
+/// elsewhere, word for word, and behind the other two lies the tail of an older program of the same length (2026-12-24). Read on, a shared program ran into the pixel
+/// program 0x100 behind its start (own8: "program blocks overlap", 944 passes).
 const USC_LAST: [u32; 3] = [0x8000_071c, 0x8000_0b1c, 0x8000_0f1c];
 const HI: [u64; 7] = [0x80, 0xda, 0xe0, 0xeb, 0xec, 0xed, 0xf0];
 const MASK40: u64 = 0xff_ffff_ffff;
@@ -263,7 +265,7 @@ impl<'a> Reach<'a> {
     fn usc_len(&self, a: u64) -> u64 {
         // The longest program seen is a glass background's, over 2 KiB.
         let ws = w(self.s, a, 0x4000).unwrap_or_default();
-        let end = |i: usize| ws[i] == USC_END || (USC_LAST.contains(&ws[i]) && (i + 1 == ws.len() || ws[i + 1] == 0));
+        let end = |i: usize| ws[i] == USC_END || USC_LAST.contains(&ws[i]);
         let gap = ws.windows(8).position(|w| *w == [0; 8]).unwrap_or(ws.len());
         4 * (0..gap).find(|&i| end(i)).map_or(ws.len().min(512), |i| i + 1) as u64
     }
@@ -550,8 +552,14 @@ fn stream_of(v: &Snapshot) -> Result<u64, String> {
     }
 }
 
-/// Bytes of each pushed pointer's buffer that are read and mapped (from its page on).
+/// Bytes of each pushed pointer's buffer that are read and mapped (from its page on). For the runtime's own zeros, which every draw that checks its loads is
+/// pushed, that is all of them: a chunk of 64 KiB, of which no load reads more than 16 bytes (metal2vulkan-runtime `ring.rs`, "the zero range").
 pub const PUSHED_BYTES: u64 = 0x1_0000;
+
+/// A buffer of the general heap above this is a block that several draws share, not one of the draw's: the runtime's ring has 32 chunks in one of 2 MiB,
+/// each another command buffer's. Such a one is never taken whole, whichever range leads into it (there: `Reach`'s look at what a pushed pointer names). (ring1, 2026-12-24: taken so, the screen's session could not hold it, and no frame was
+/// drawn. Until 14b7022, which reads all of what `find` asks for, it came as the pages of [`PUSHED_BYTES`].) The draws' own were 0x20000 at most in every grab.
+const LONG_BUFFER: u64 = 0x4_0000;
 
 /// The buffer addresses the kick's draw is pushed: the 64-bit words between the state buffer's start and the state block that
 /// are 0x7f'8....... (address - 0x80000000, `find_at_stream`'s device-address rule) or a 0x80 address.
@@ -638,11 +646,16 @@ fn find_draw(v: &Snapshot, textures: bool) -> Result<VendorFound, String> {
     // The rest reads the stream at STREAM, where `place` also puts it.
     let words = rd(v, stream, 34)?;
     let mut v = v.clone();
-    let Some((i, at)) = v.find(STREAM, 34) else {
-        missed(STREAM, 34);
-        return Err("vendor: no buffer at 0xeb00002000".into());
-    };
-    v.bufs[i].words[at..at + 34].copy_from_slice(&words);
+    match v.find(STREAM, 34) {
+        Some((i, at)) => v.bufs[i].words[at..at + 34].copy_from_slice(&words),
+        // The process's first stream was there. The driver gives its buffer back at some point, and from then on no grab has it (set6, 2026-12-24: 17 grabs in a
+        // row, 16,045 passes refused). The programs' pointers are read from this draw's stream alone, so a page of our own will do.
+        None if !textures => v.bufs.push(Buf { va: STREAM, flags: ZERO_FLAGS, words: words.iter().copied().chain(std::iter::repeat(0)).take(0x400).collect() }),
+        None => {
+            missed(STREAM, 34);
+            return Err("vendor: no buffer at 0xeb00002000".into());
+        }
+    }
     let mut f = find_at_stream(&v)?;
     // `find_at_stream`'s texture address comes from a scan for the vcomp layout: not used here.
     f.tex_state_va = None;
@@ -817,7 +830,19 @@ fn find_at_stream(v: &Snapshot) -> Result<VendorFound, String> {
     if buf_of(data) == Some(data) {
         take.push(data);
     }
-    let bufs: Vec<Buf> = v.bufs.iter().filter(|b| take.contains(&b.va) || VCOMP_TAKE_FIXED.contains(&b.va)).cloned().collect();
+    let mut bufs: Vec<Buf> = v.bufs.iter().filter(|b| take.contains(&b.va) || VCOMP_TAKE_FIXED.contains(&b.va)).cloned().collect();
+    // Of a long one only the pages of the draw's own ranges ([`LONG_BUFFER`]); `find_draw` adds those the draw is pushed a pointer to.
+    for b in bufs.extract_if(.., |b| b.va >> 32 == 0x80 && b.va != sb && 4 * b.words.len() as u64 > LONG_BUFFER) {
+        let end = b.va + 4 * b.words.len() as u64;
+        for r in ranges.iter().filter(|r| b.va <= r.start && r.start < end) {
+            for va in (r.start & !0xfff..r.end.min(end)).step_by(0x1000) {
+                let at = ((va - b.va) / 4) as usize;
+                if let Some(w) = b.words.get(at..at + 0x400).filter(|_| !pages.iter().any(|p| p.va == va)) {
+                    pages.push(Buf { va, flags: ZERO_FLAGS, words: w.to_vec() });
+                }
+            }
+        }
+    }
     let tex_state_va = ranges.iter().find(|r| r.why.contains("image-state") || r.why.contains("image entry")).map(|r| r.start)
         .or_else(|| {
             // Fallback for live displayPresent snapshots where the texture descriptor is in
@@ -1452,7 +1477,9 @@ mod tests {
         for (k, last) in [USC_END, USC_LAST[0], USC_LAST[1], USC_LAST[2]].into_iter().enumerate() {
             let mut words = vec![1; 0x400];
             words[0x3cd] = last;
-            words[0x3ce..].fill(0);
+            // Zeros behind it, or what is left of an older program, with an end word of its own.
+            words[0x3ce..].fill(if k % 2 == 0 { 0 } else { 0x5892_4c80 });
+            words[0x3f0] = USC_END;
             s.bufs.push(Buf { va: USC + 0x2000 * k as u64, flags: 0x333, words });
         }
         let len = |s: &Snapshot, a| Reach { s, hits: vec![], seen: HashSet::new(), links: vec![], holes: vec![] }.usc_len(a);

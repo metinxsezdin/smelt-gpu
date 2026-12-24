@@ -9,6 +9,7 @@ pub mod isel;
 pub mod lower;
 pub mod pair;
 pub mod passes;
+pub mod pathfrag;
 pub mod regalloc;
 pub mod sample;
 pub mod tileread_f32;

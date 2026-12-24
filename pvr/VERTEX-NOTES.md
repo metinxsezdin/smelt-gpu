@@ -683,7 +683,7 @@ Shares of the 161,501 draws of run1's UI part. The list is `compiler/examples/vl
 | `primitive_*`, `path_exterior`, `stroke_*` | under 0.1 % each | branches with loads in them, arrays, a switch | open: our lowering refuses them, so whether an encoding is missing as well is not known |
 
 - **A constant times a uniform** takes the constant from the table: no group reads two shared registers in A and B.
-- **Not on the GPU yet:** all of levels 6 and 7.
+- **On the GPU (2026-12-24):** level 6, see the last section. What level 7 adds is not: none of its functions was drawn.
 
 ## 2026-12-24: set4, path blit, path rect and path cubic with our programs on the GPU
 Shadow run, library 678bb734 (own-vert 9b4741c), `SMELT_UI_VERT=5`, session, at most 1000 triangles, iOS's Settings scrolled: 332 of 332 passes EQUAL, 1,444 of 1,502 draws ours.
@@ -703,3 +703,87 @@ Shadow run, library 678bb734 (own-vert 9b4741c), `SMELT_UI_VERT=5`, session, at 
 3. I had put path rect's and path cubic's varyings down as without perspective in my test; live they are plain smooth ones (`00000003`, `00000006`). The code took both kinds, so nothing came of it.
 4. pred6b's "path_blit alone could be proven today" (said to the coordinator beside it, not in the file) was wrong for the same reason as 2.
 5. Q1 to Q3 name runs at levels 3, 4 and 5; with this library only level 5 was run.
+
+## 2026-12-24: the fragment programs of the path shapes (`compiler/src/pathfrag.rs`)
+
+Attachments: colour 0 BGRA8, 1 RGBA16F, 2 R32F. Shares are of run1's 135,490 binds. Live programs: uicache2; the draws in our dumped passes have the same words (path_clear 10, attachment_clear 13,
+path_rect 10, path_cubic 9, path_blit 9 and 1).
+
+| Function | Binds | Share | Live words | What it needs | Now |
+|---|---|---|---|---|---|
+| `path_clear` | 6,182 | 4.6 % | 4 | colour 2 written alone | the vendor's words |
+| `attachment_clear` | 230 | 0.2 % | 5 | colour 1 written alone | the vendor's words |
+| `path_rect` | 6,166 | 4.6 % | 19 | pixel y, colour 2 added to | the vendor's words |
+| `path_cubic` | 6,182 | 4.6 % | 64 | the same with x and y, a select | a program of our own, 62 words |
+| `path_blit` into colour 0 | 6,182 | 4.6 % | 62 | halves, a value of the draw, two targets | ours, 39 words (section below) |
+| `path_blit` into colour 1 | 0 | - | 49 | the same without the value | ours, 31 words |
+
+None discards, none has coverage of its own.
+
+**Read, from captures of ours, and right for iOS's programs too:**
+- The pair group (y and x of the pixel, or x and y) `43xxe1e0 xxxxxx3a/5a`: first register in bits 19, 41, 53, 18 (1, 2, 4, 8). Ours show 0, 2, 4, 5, 7, 14; iOS's cubic has 6. x first: bits 16 and 37;
+  y first: 17 and 38.
+- The start word of perspective inputs: their number in bits 10, 6, 11 (ours: 1, 2, 3, 4, 6; iOS: 3, 6).
+- The tile read's register: bits 12, 8, 13 (ours: 0, 1, 2, 3, 5; iOS: 6, 7). `isel::tile_read_word` takes bit 13 for the tile word's bit 2 instead. In the reads looked at (tile words 0 to 3) bit 13 goes with the
+  register alone; where the tile word's bit 2 stands is not known, so its words 4 to 7 should be refused.
+- Temporaries (second start word): registers in use, rounded up to an even number, at least 2 (54 of 54).
+- Scheduling, in the 56 programs of this shape (start, position, float groups, tile, write): bit 55 on the first float group, always; bit 65 on the group right before the first reader of an iterated
+  input (25 of 25; two more have no group there); bits 23 and 41 on the last group that touches register 0 before the tile is read into it (12 of 12); bit 23 besides on the last group before the write.
+  Outside this shape these bits say more, and are not explained.
+
+**path_rect** rounds the clamped length to half in iOS's function, the vendor's live program does not (nor does ours: `unrounded`). Run on numbers the live words are the function without that rounding
+in 4,000 of 4,000 cases.
+
+**path_cubic**: the vendor's order of its 24 groups stands in iOS's program alone, so it was not copied. Ours is scheduled by the rules above, every value in a register: 24 groups, 62 words (64), 10
+temporaries, as the vendor. A product used once is one operation with its sum, as in the vendor's. `pathfrag` gives this one program or refuses (`CUBIC`).
+- Both programs decoded by `fdec.py` and run on 20,000 random cases give the same bits in all of them. That is arithmetic on this Mac, not the GPU, and it runs the groups one after the other: it
+  cannot see a wait that is missing.
+- So every way a group follows another in it was looked for in 1,946 programs of ours and 262 of iOS's, with no scheduling bit on either: a compare right before its select 295 times in ours, a result
+  read by the next group in ours in 5 of 7 kinds. A clamped fused result read by the next group (3 places) stands in iOS's alone, 18 times.
+- Three operand combinations stood in no capture of ours, only each field of them: read since, by `cappath2` (section below).
+- **Not drawn yet.** What would show it: a shadow run with this program switched on, for path blit carries colour 2 into colour 0. No capture package can.
+
+**Relatives:** the only other one by name in uicache2 is `pathFragmentShader` (one target, a flat colour, 15 words): the general path's. `primitive_*`, `path_exterior` and `stroke_*` fragments are
+not in it, so there is no program of the vendor's to hold ours against.
+
+**Mistakes on the way:** `801276aa` was first called iOS's alone; 55 captures of ours have it (only learn8 had been searched). Bit 65 was first read as "keeps place 1": 2,640 live groups said no.
+`fdec.py` passes over bits 23, 41 and 64 to 69 without a word: "every group decodes" does not mean that every bit is explained.
+
+## 2026-12-24: levels 6 and 7 on the GPU, and why `plane__vertex` and `mask__vertex` never come
+Shadow runs, library 2324aa6c: set6 (level 6) 187 of 187 passes EQUAL, 1,034 of 1,034 draws ours; set7 (level 7) 342 of 342, 1,950 of 1,950; home1 (level 7, page drags) 172 of 172, 972 of 972.
+- **Shown:** level 6's `displayPresentVertex`, in 20 passes of set6.
+- **Not shown:** all that level 7 adds (the table by vertex, integers by instance). Its functions were not drawn, so set7 and home1 say of level 7 only that it does no harm.
+- **It is not the screen.** The functions are RenderBox's (`RB::`, what SwiftUI draws pictures with; library 88b0364a). In run1 it draws in frames 0 to 250 (the start and the first home screen) and 1600 to
+  2100 (page drags and the folder), 20 to 484 draws in 100 frames, and nothing while the screen rests. home1 dragged pages.
+- **It is the attachments.** In run1 every pipeline of RenderBox has MTLPixelFormat 105 as colour 1 (colour 0: 542, 80, 115, 65, 550), and nobody else has it. Our UI passes know (80), and (80, 115, 55):
+  the logs refuse the rest as `ui-attachments`, with [(80), (105), (80)] as the example, 224 times in set7 and 323 in home1. `mask__vertex` comes with 542 as colour 0 alone.
+- So no screen can show level 7 until such passes are taken. More passes wait for format 542 as a texture (`ui-texture-format:542`): 3,904 in home1, 1,234 in set7.
+
+## 2026-12-24: cappath and cappath2 read; path_blit written
+Both ran on the phone, compile only, all shaders with bad=0, predictions unchanged (f7062ff4.., 4cdd741c..).
+
+**cappath (58), against its predictions**
+- WORDS, 3 of 4 right: of our own GLSL the vendor makes iOS's live `path_clear`, `attachment_clear` and `path_rect`, word for word. `path_cubic`: another order (62 words).
+- READ, 1 of 9 right: **the bar is missed.** The reader looked for one value multiplied by itself in registers, and the vendor hands one side on; so it saw nothing in 8. Read by hand the words name the
+  right register each time, but `tr_*` gave only registers 0 and 1. The blits read into 2, 4 and 5. `pathfrag` allows 0 to 5, and uses 5.
+- **The vendor drops every rounding to half between operations.** Each of 15 shaders with such roundings has its twin's words without them, in products, sums, clamps, inputs, tile reads and constants.
+  So "half-rounding" as a refusal for the live program's sake is a question of what the vendor really makes, as `path_rect` showed.
+- **The groups `..ca 00000800 80400034` are no roundings, as I had written, but reads of flat inputs.** Source register: bits 18, 22, 21; result: 9, 10, 23, 24; bit 11: a mark. The first group that reads a
+  result of mark 0 has bit 55, of mark 1 bit 56. 36 reads in `tr_1` to `tr_8` (sources 0 to 7, results 0 to 10); in iOS's two blits the fields put red, green, blue and alpha where they are packed.
+
+**path_blit** (`Shape::Blit`): s = |colour 2| held to 0..1, q = colour * s, colour 0 takes (q.rgb * g, q.a) or colour 1 takes q, colour 2 takes 0.
+- Made from fields, and meant to be the vendor's words for our own shader (`b0_ios` 39, `b1_ios` 31). Two pairs of write words are used whole.
+- The live programs are longer: they choose between two reads by a branch and load g through an address. Those groups stay unread, and are not needed. On 20,000 random cases each, run as decoded, the live
+  programs and ours pack the same four halves.
+- **Not drawn.** g comes from our own block here. Equal pictures in a shadow run have to show it, as for the cubic.
+
+**cappath2 (51), against its predictions:** VALUE 48 of 48 right: decoded and run on numbers each program is its GLSL, bit for bit. FORM, by combination, all on plain registers, all clamped:
+
+| Combination | Bar: 3 shaders, 3 sets of registers | |
+|---|---|---|
+| a*b - c, C negative | 16, 8 | right |
+| c - a*b, A negative | 16, 8 | right |
+| a - b, C negative | 4, 2 | **wrong** |
+
+The vendor writes a clamped difference mostly with the subtracted register in A, negative (12 shaders, 6 pairs). `path_cubic` had the other form once; it has the vendor's now, and `pathfrag` refuses
+the other. The program is another one by that: 62 words, sha256 165c5afb.., again the live program's bits in 20,000 of 20,000 cases.
