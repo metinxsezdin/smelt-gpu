@@ -258,7 +258,12 @@ impl Data {
         // In pieces: that function goes by a job of another layout, whose DMA was seen with 7 words at most. This one's length is a field of the DMA's control word, seen with 17 values
         // from 1 to 22 in captures of ours, those of every block here among them (15, 17, 21).
         let mut w = vec![];
-        for part in self.block.chunks(smelt_cmd::draws::FRAG_JOB_MAX_UBO) {
+        let is_address = |b: &BlockWord| matches!(b, BlockWord::Address { .. });
+        for part in self.block.chunk_by(|a, b| is_address(a) == is_address(b)).flat_map(|x| x.chunks(smelt_cmd::draws::FRAG_JOB_MAX_UBO)) {
+            if is_address(&part[0]) {
+                for &b in part { w.push(address(b, d, ui, p, push)?) }
+                continue;
+            }
             w.extend(smelt_cmd::draws::commit_const_block(&crate::pvrtex::const_block(part), &bound).map_err(|e| format!("refused: own-block: {}", e.trim_start_matches("refused: ")))?);
         }
         if self.pair.is_none() { return Ok(w) }
@@ -283,6 +288,22 @@ impl Data {
         w.resize(self.end() - self.at, 0);
         Ok(w)
     }
+}
+
+/// The place in the push block of the fragment side's buffer `slot`: its address, less 2 GiB, which the vendor's program is given there.
+fn described(p: &Push, slot: u32) -> Option<usize> {
+    p.fields.iter().find(|f| f.stage == Stage::Fragment && matches!(f.kind, Kind::Buffer { slot: s, .. } if s == slot)).map(|f| f.offset as usize / 4)
+}
+
+/// The word of an address ([`BlockWord::Address`]), out of the finished push block. Refused where the buffer ends before what the program may load.
+fn address(b: BlockWord, d: &Draw, ui: &Ui, p: &Push, push: &[u32]) -> Result<u32, String> {
+    let BlockWord::Address { binding, byte, len, high } = b else { return Err("refused: own-address: no address".into()) };
+    let bound = d.buffers.get(&(Stage::Fragment, binding)).ok_or("refused: own-address: nothing bound")?;
+    let there = (ui.buffers.get(bound.buffer).map_or(0, |x| x.len() as u64)).saturating_sub(bound.offset);
+    if (byte as u64 + len as u64) > there { return Err(format!("refused: own-address: bytes {byte} to {} of fragment buffer {binding}, which has {there}", byte as u64 + len as u64)) }
+    let Some([lo, hi]) = described(p, binding).and_then(|i| push.get(i..i + 2)?.first_chunk::<2>()) else { return Err(format!("refused: own-address: fragment buffer {binding} is not in the push block")) };
+    let a = (*lo as u64 | (*hi as u64) << 32).wrapping_add(1 << 31).wrapping_add(byte as u64);
+    Ok(if high { a >> 32 } else { a & 0xffff_ffff } as u32)
 }
 
 /// Where `uipass::build` puts the pass's image and sampler of these numbers.
@@ -956,6 +977,16 @@ pub fn check(rd: &dyn Fn(u64, usize) -> Option<Vec<u32>>, back: &multi::Pass, ui
                     let word = |byte: u32| rd((a + byte as u64) & !3, 1).map(|w| w[0]).ok_or(());
                     let there = crate::pvrtex::made_of(made).of(&|b| word(b).map(|w| f32::from_bits(smelt_cmd::draws::half_to_f32((w >> (8 * ((a + b as u64) & 2))) as u16))), &|b| word(b).map(f32::from_bits));
                     if there.ok().flatten().map(f32::to_bits) != Some(*x) { return no("a constant is not what its buffer's make") }
+                    continue;
+                }
+                BlockWord::Address { binding, byte, len, high } => {
+                    // The buffer's own bytes must lie there, the first and the last that the program may load.
+                    let Some(i) = field(&|k| matches!(k, Kind::Buffer { slot, .. } if slot == binding)) else { return no("the buffer of an address is not described") };
+                    let a = (push[i] as u64 | (push[i + 1] as u64) << 32).wrapping_add(1 << 31) + byte as u64;
+                    if *x != if high { (a >> 32) as u32 } else { a as u32 } { return no("an address is not its buffer's") }
+                    let b = u.buffers[&(Stage::Fragment, binding)];
+                    let holds = |at: u32| { let from = (b.offset + (byte + at) as u64) as usize; rd(a + at as u64, 1).is_some_and(|w| ui.buffers[b.buffer].get(from..from + 4) == Some(&w[0].to_le_bytes()[..])) };
+                    if len < 4 || a % 4 != 0 || len % 4 != 0 || !holds(0) || !holds(len - 4) { return no("an address does not lead to its buffer") }
                     continue;
                 }
                 BlockWord::Bits(b) => {
@@ -1889,6 +1920,42 @@ pub(crate) mod tests {
             std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
             println!("RIMPIC {name}: {} draws, {} buffers", back.draws.len(), s.bufs.len());
         }
+    }
+
+    /// A block with the two addresses that iOS's edr_scale needs, of its tables of 32,768 halves in buffer 7: each word is what the vendor's program is told, the second 64 KiB on; a longer load than the buffer has is refused, and so is
+    /// a buffer that the pass does not describe. No program of ours reads such a block yet.
+    #[test]
+    fn an_address_is_the_buffers_own() {
+        let mut n = 0;
+        for name in ["own10/smelt-ui/last", "kinds1/smelt-ui/last", "fen3/smelt-ui/last", "joint1/smelt-ui/last"] {
+            let Some(p) = dumped(name) else { println!("SKIP: no {name}"); continue };
+            let (_, ui) = again(&p, None, &(0..p.recs.len()).collect::<Vec<_>>());
+            let was = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
+            for (d, r) in ui.draws.iter().zip(&was.draws).filter(|(d, _)| p.recs[d.pipe].fragment.as_ref().is_some_and(|f| f.name == "edr_scale_lph")) {
+                let (described, push) = (&ui.pipes[d.pipe].push, r.push.as_ref().unwrap());
+                let word = |binding, byte, len, high| BlockWord::Address { binding, byte, len, high };
+                let two = |byte| [word(7, byte, 65536, false), word(7, byte, 65536, true)];
+                let data = |block: Vec<BlockWord>| Data { at: 0, block, reg: 0, pair: None, noise: None, derives: false, numbers: vec![], format: None };
+                let block = [&[BlockWord::Bits(5)][..], &two(0), &[BlockWord::Bits(6)], &two(65536)].concat();
+                let w = data(block).words(d, &ui, described, push).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!((w.len(), w[0], w[3]), (6, 5, 6));
+                let b = d.buffers[&(Stage::Fragment, 7)];
+                for (at, byte) in [(1, 0), (4, 65536)] {
+                    let a = w[at] as u64 | (w[at + 1] as u64) << 32;
+                    let there: Vec<u8> = (0..16).flat_map(|k| rd(&p.s, a + 0x1000 * k, 0x400).unwrap()).flat_map(|w| w.to_le_bytes()).collect();
+                    assert!(there[..] == ui.buffers[b.buffer][b.offset as usize + byte..][..65536], "{name}: the table at {byte}");
+                }
+                let end = (ui.buffers[b.buffer].len() as u64 - b.offset) as u32;
+                for (block, why) in [(word(7, end - 65532, 65536, false), "own-address: bytes"), (word(6, 0, 4, false), "own-address: nothing bound")] {
+                    let e = data(vec![block]).words(d, &ui, described, push).unwrap_err();
+                    assert!(e.contains(why), "{name}: {e}");
+                }
+                assert!(smelt_cmd::draws::commit_const_block(&crate::pvrtex::const_block(&two(0)), &|_| None).unwrap_err().contains("not known here"));
+                n += 1;
+            }
+        }
+        println!("ADDRESS: {n} draws");
+        assert!(n > 0 || dumped("own10/smelt-ui/last").is_none());
     }
 
     /// Three jobs for the phone, iOS off, out of a83ae635496fe01cf's table (`pvr/sh/genlumapic.py`): 16 draws of iOS's luma_boost over noise, each with constants and one of three curves. `2-live` with iOS's own program,

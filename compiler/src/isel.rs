@@ -920,6 +920,8 @@ pub enum BlockWord {
     Bits(u32),
     /// One of two constants, by a flag of the draw: the first if any bit of `mask` is set in the `bits`-bit integer there.
     Flag { binding: u32, byte: u32, bits: u8, mask: u32, set: [u32; 2] },
+    /// The GPU's address of byte `byte` of a buffer, its low or its high word: for a program that loads from memory by itself, up to `len` bytes from there on. Known to whoever builds the job alone.
+    Address { binding: u32, byte: u32, len: u32, high: bool },
 }
 
 /// Per-pixel program of `s.rgb * (s.a * x + y) * z, s.a` without perspective, x y z and the bias in registers 12 to 15 [learn4 pm_mad, pm_mad_bl;
