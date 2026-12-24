@@ -1,5 +1,5 @@
 //! iOS's path fragment functions from the recorded library. The library stays on this Mac; without it these tests say SKIP.
-use smelt_shaderc::isel::ColourState;
+use smelt_shaderc::isel::{Blend, BlockWord, ColourState};
 use smelt_shaderc::pathfrag::{self, PathProgram, Shape, SUM};
 use smelt_shaderc::{ir::Func, lower, passes};
 
@@ -38,6 +38,62 @@ fn live(name: &str) -> Option<Vec<u32>> {
     let t = std::fs::read_to_string(local("hybrid/vert/livefrag/programs.tsv")).ok()?;
     let l = t.lines().find(|l| l.split('\t').next() == Some(name)).unwrap_or_else(|| panic!("{name} is not among the live programs"));
     Some(l.split('\t').nth(1).unwrap().split(' ').map(|w| u32::from_str_radix(w, 16).unwrap()).collect())
+}
+
+/// path_blit in iOS's two states: over colour 0 or 1, colour 2 written.
+fn blit(over: usize) -> Option<Result<PathProgram, String>> {
+    let f = function("path_blit_frag_lph")?.unwrap();
+    let mut t = ["BGRA8Unorm", "RGBA16Float", "R32Float"].map(|format| ColourState { format, blend: None, write_mask: 0, tile_word: 3 });
+    (t[over].write_mask, t[over].blend, t[2].write_mask) = (15, Some(Blend::PREMUL_OVER), 8);
+    let t: Vec<_> = (0..).zip(t).collect();
+    Some(pathfrag::select(&f, &t).map_err(|e| e.to_string()))
+}
+
+/// path_blit is, word for word, what the vendor makes of our own shader of it (`cappath`: b0_ios, b1_ios), with the captured number of temporaries, iterators and place of the constant.
+#[test]
+fn blit_is_the_vendors_for_our_shader() {
+    for (over, n, len) in [(0, "b0_ios", 39), (1, "b1_ios", 31)] {
+        let (Some(p), Some(want)) = (blit(over), live(n)) else { println!("SKIP {n}: iOS's library or the captures are not here"); continue };
+        let p = p.unwrap();
+        assert_eq!(p.pixel.words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>(), want.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>(), "{n}");
+        assert_eq!((p.shape, p.pixel.doutu_hi, p.unrounded, want.len()), (Shape::Blit, 6, true, len), "{n}");
+        assert_eq!(iterators(&p), [[0x000c_0000, 0x8000_0000]], "{n}");
+        assert_eq!(p.pixel.block, if over == 0 { vec![BlockWord::Bits(0), BlockWord::Bits(0), BlockWord::Bits(0), BlockWord::F32 { binding: 1, byte: 0 }] } else { vec![] }, "{n}");
+        println!("path_blit over colour {over}: {len} words, the vendor's for our shader");
+    }
+}
+
+/// path_blit with one operation or input changed is refused.
+#[test]
+fn another_blit_is_refused() {
+    use smelt_shaderc::ir::{BinOp, Input, Op};
+    let Some(f) = function("path_blit_frag_lph") else { return println!("SKIP: iOS's library is not here") };
+    let f = f.unwrap();
+    for over in [0, 1] {
+        let mut t = ["BGRA8Unorm", "RGBA16Float", "R32Float"].map(|format| ColourState { format, blend: None, write_mask: 0, tile_word: 3 });
+        (t[over].write_mask, t[over].blend, t[2].write_mask) = (15, Some(Blend::PREMUL_OVER), 8);
+        let t: Vec<_> = (0..).zip(t).collect();
+        // What only the other colour uses may change: count both.
+        let (mut refused, mut same) = (0, 0);
+        for i in 0..f.insts.len() {
+            let mut g = f.clone();
+            match &mut g.insts[i].op {
+                Op::Bin(o @ BinOp::FMul, ..) => *o = BinOp::FAdd,
+                Op::Bin(o @ BinOp::FMin, ..) => *o = BinOp::FMax,
+                Op::Input { input: Input::Varying { .. }, comp } => *comp = (*comp + 1) % 4,
+                Op::Input { input: Input::ColorIn { target }, .. } => *target = 1,
+                Op::LoadBuf { binding, .. } => *binding += 0x100,
+                Op::Const(c) if c[0] == Some(1f32.to_bits()) => c[0] = Some(2f32.to_bits()),
+                _ => continue,
+            }
+            match pathfrag::select(&g, &t) {
+                Err(e) => { assert!(e.to_string().contains("path-fragment: "), "{e}"); refused += 1 }
+                Ok(p) => { assert!(p.pixel.block != blit(over).unwrap().unwrap().pixel.block || over == 1, "inst {i} changed and nothing else did"); same += 1 }
+            }
+        }
+        println!("over colour {over}: {refused} changes refused, {same} that this colour does not use or that go into its block");
+        assert!(refused >= 10);
+    }
 }
 
 /// Iterator words without the offsets, which the pass's vertex layout gives.

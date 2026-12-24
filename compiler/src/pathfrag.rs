@@ -1,9 +1,9 @@
-//! The fragment programs of iOS's path shapes that have no data (pvr/VERTEX-NOTES.md, 2026-12-24): the two clears, `path_rect_frag_lph`, `path_cubic_frag_lph`. Attachments: colour 0 BGRA8, 1 RGBA16F,
-//! 2 R32F. `path_blit_frag_lph` (a value of the draw, two reads of halves out of registers) is refused by name.
+//! The fragment programs of iOS's path shapes (pvr/VERTEX-NOTES.md, 2026-12-24): the two clears, `path_rect_frag_lph`, `path_cubic_frag_lph`. Attachments: colour 0 BGRA8, 1 RGBA16F,
+//! 2 R32F. And `path_blit_frag_lph`, over colour 0 with a value of the draw, or over colour 1.
 //!
 //! The clears and [`Shape::Rect`] are meant to be the vendor's live words, bit for bit: whoever uses them compares (`uiown`). [`Shape::Cubic`] is scheduled here, by the rules below, every value in a
 //! register; it makes the vendor's operations and roundings in another order, so its words are its own and equal words cannot vouch for it: a picture must. It is the one program that was checked,
-//! or a refusal.
+//! or a refusal. [`Shape::Blit`] needs a picture too.
 //!
 //! Float groups are made from decoded fields (`pvr/tools/learn/fdec.py`). Encodings nobody has taken apart are used whole, each with a name and a shader of ours that shows it (learn8).
 //!
@@ -11,7 +11,7 @@
 //! iterated input waits for the start words (65); the last group that touches the register the tile is read into, before it is, carries bits 23 and 41; the last group before the write carries bit 23.
 
 use crate::ir::{BinOp, Cmp, Func, Input, Op, Output, Soft, V};
-use crate::isel::{Blend, ColourState};
+use crate::isel::{BlockWord, Blend, ColourState};
 use crate::varying::{Issue, PixelProgram, Shade, State};
 use crate::Error;
 
@@ -28,6 +28,16 @@ pub enum Arg {
     K(u8),
     /// The value handed on in place 0 or 1.
     I(u8),
+    /// A shared register: the draw's constants.
+    S(u8),
+}
+
+/// What of the result's register is written: all 32 bits, or a half in its lower or upper part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Whole,
+    Low,
+    High,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,20 +67,24 @@ pub struct Float {
     pub c: Option<Arg>,
     pub neg_a: bool,
     pub neg_c: bool,
-    /// The absolute value of B.
+    /// The absolute value of B, of C.
     pub abs_b: bool,
+    pub abs_c: bool,
     /// Held to 0..1.
     pub sat: bool,
     /// R or I.
     pub d: Arg,
+    pub part: Part,
     pub waits: Waits,
 }
 
 /// The scheduling bits, by what the captures of this shape have in common (above). In a program of another shape they may say more.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Waits {
-    /// Bit 55.
+    /// Bit 55: the first group that reads the pixel's position, or the first that reads a flat input of mark 0.
     pub position: bool,
+    /// Bit 56: the first that reads a flat input of mark 1.
+    pub second: bool,
     /// Bit 65.
     pub inputs: bool,
     /// Bits 23 and 41.
@@ -86,7 +100,7 @@ const D: [u32; 4] = [4, 16, 24, 33];
 
 impl Float {
     pub fn new(kind: Kind, a: Option<Arg>, b: Option<Arg>, c: Option<Arg>, d: Arg) -> Float {
-        Float { kind, a, b, c, neg_a: false, neg_c: false, abs_b: false, sat: false, d, waits: Waits::default() }
+        Float { kind, a, b, c, neg_a: false, neg_c: false, abs_b: false, abs_c: false, sat: false, d, part: Part::Whole, waits: Waits::default() }
     }
 
     pub fn words(&self) -> Result<Vec<u32>, Error> {
@@ -103,16 +117,20 @@ impl Float {
             Kind::Select => (bits(&[7, 13, 62]), [true, false, true]),
         };
         if [self.a, self.b, self.c].map(|x| x.is_some()) != reads { return bad("operands") }
-        // What no capture of ours shows: a sign or a clamp elsewhere than on sums.
+        // Signs, clamps and halves only where a capture has them: signs on sums, halves from products, an absolute value in a product's B or in a move.
         let sum = matches!(self.kind, Kind::Add | Kind::Fma);
-        if (self.neg_a || self.neg_c || self.sat) && !sum || self.abs_b && self.kind != Kind::Mul { return bad("a sign") }
-        let mut w = bits(&[0, 3, 54, 74]) | op;
+        if (self.neg_a || self.neg_c) && !sum || self.abs_b && self.kind != Kind::Mul || self.abs_c && self.kind != Kind::Move { return bad("a sign") }
+        if self.sat && !(sum || self.kind == Kind::Move || self.kind == Kind::Mul && self.part != Part::Whole) { return bad("a clamp") }
+        if self.part != Part::Whole && (self.kind != Kind::Mul || !matches!(self.d, Arg::R(_))) { return bad("a half") }
+        if self.sat && self.kind == Kind::Add && self.neg_c && matches!((self.a, self.c), (Some(Arg::R(_)), Some(Arg::R(_)))) { return bad("a clamped difference with its sign in C") }
+        let mut w = bits(&[0, 54, 74]) | op | match self.part { Part::Whole => bits(&[3]), Part::Low => 0, Part::High => bits(&[72]) };
         for (x, (idx, [one, two, handed], f32)) in [(self.a, A), (self.b, B), (self.c, C)] {
             // An operand that is not worked on is the constant 0.
             let (bank, n) = match x.unwrap_or(Arg::K(0)) {
                 Arg::R(n) if n < 16 => (bits(&[two]), n),
                 Arg::K(n) if matches!(n, 0 | 1 | 40 | 42) => (bits(&[one, two]), n),
                 Arg::I(n) if n < 2 => (bits(&[two, handed]), n),
+                Arg::S(n) if n < 16 && one == A.1[0] && self.kind == Kind::Mul => (0, n),
                 _ => return bad("an operand"),
             };
             w |= bank | 1 << f32 | idx.iter().enumerate().fold(0, |a, (i, b)| a | ((n as u128 >> i) & 1) << b);
@@ -126,8 +144,8 @@ impl Float {
         };
         w |= bank | D.iter().enumerate().fold(0, |a, (i, b)| a | ((n as u128 >> i) & 1) << b);
         let one = |on: bool, b: u32| (on as u128) << b;
-        w |= one(self.neg_a, 47) | one(self.neg_c, 52) | one(self.abs_b, 77) | one(self.sat, 75);
-        w |= one(self.waits.position, 55) | one(self.waits.inputs, 65) | one(self.waits.before_tile || self.waits.before_write, 23) | one(self.waits.before_tile, 41);
+        w |= one(self.neg_a, 47) | one(self.neg_c, 52) | one(self.abs_b, 77) | one(self.abs_c, 70) | one(self.sat, 75);
+        w |= one(self.waits.position, 55) | one(self.waits.second, 56) | one(self.waits.inputs, 65) | one(self.waits.before_tile || self.waits.before_write, 23) | one(self.waits.before_tile, 41);
         let mut v: Vec<u32> = (0..3).map(|i| (w >> (32 * i)) as u32).collect();
         for d in [0x0000_0400, 0x0040_0808] { if *v.last().unwrap() != d { break } v.pop(); }
         *v.last_mut().unwrap() |= 1 << 31;
@@ -147,6 +165,15 @@ pub enum Item {
     PixelYX(u8),
     /// The end of what may run before the tile is ready (every program).
     Tile,
+    /// The flat input in register `from` into register `to`; what reads it first waits for mark 0 (bit 55) or 1 (bit 56). Source in bits 18, 22, 21, result in 9, 10, 23, 24, the mark in 11
+    /// (cappath `tr_1` to `tr_8`: 36 of them, sources 0 to 7, results 0 to 10).
+    Flat { from: u8, to: u8, mark: u8 },
+    /// Colour 2 out of the tile's word 3 into this register, in a program that does not add to it. The register's number stands in bits 12, 8, 13 (cappath: 0, 1, 2, 4, 5).
+    ReadColour2Into(u8),
+    /// Registers 0 and 1 (red, green; blue, alpha: halves) over colour 0 at the tile's word 2, premultiplied, and register 4 into colour 2 (cappath `b0_*`, 7 programs).
+    WriteOverColour0,
+    /// The same over colour 1 at the tile's word 0 (cappath `b1_*`).
+    WriteOverColour1,
     /// Colour 2 out of the tile's word 3 into register 0 (learn8 `f_pa2_*`: colour 0 BGRA8, 1 RGBA16F, 2 R32F).
     ReadColour2,
     /// Register 0 into colour 2, the sum that a target added to has made (learn8 `f_pa2_*`).
@@ -165,7 +192,13 @@ impl Item {
             Item::Float(f) => return f.words(),
             Item::Start(n) if matches!(n, 1..=4 | 6) => vec![0xa011_100c | bit(n, 0) << 10 | bit(n, 1) << 6 | bit(n, 2) << 11],
             Item::PixelYX(n) if n < 15 => vec![0x4302_e1e0 | bit(n, 0) << 19 | bit(n, 3) << 18, 0xd091_a15a | bit(n, 1) << 9 | bit(n, 2) << 21],
-            Item::Start(_) | Item::PixelYX(_) => return Err(Error::Encode(format!("{self:?}"))),
+            Item::Flat { from, to, mark } if from < 8 && to < 11 && mark < 2 => {
+                vec![0x400b_a0ca | bit(from, 0) << 18 | bit(from, 1) << 22 | bit(from, 2) << 21 | bit(to, 0) << 9 | bit(to, 1) << 10 | bit(to, 2) << 23 | bit(to, 3) << 24 | bit(mark, 0) << 11, 0x800, 0x8040_0034]
+            }
+            Item::ReadColour2Into(n) if n < 6 => vec![0x8020_c8ac | bit(n, 0) << 12 | bit(n, 1) << 8 | bit(n, 2) << 13],
+            Item::WriteOverColour0 => vec![0xf4b6_042a, 0x820c_6a6a],
+            Item::WriteOverColour1 => vec![0xf4b2_062a, 0x820c_6a6a],
+            Item::Start(_) | Item::PixelYX(_) | Item::Flat { .. } | Item::ReadColour2Into(_) => return Err(Error::Encode(format!("{self:?}"))),
             Item::PixelY => vec![0x34f1_a3f8, 0xa5a6_090c],
             Item::Tile => vec![0x8001_01dc],
             Item::ReadColour2 => vec![0x8028_c26c],
@@ -184,6 +217,9 @@ pub enum Shape {
     Rect,
     /// Its words are not the vendor's.
     Cubic,
+    /// Over colour 0 with a value of the draw, or over colour 1. Its words are the vendor's for our own shader of the same function, not its live ones: those also choose between two reads by a
+    /// branch and load the value through an address.
+    Blit,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -191,7 +227,7 @@ pub struct PathProgram {
     pub shape: Shape,
     pub items: Vec<Item>,
     pub pixel: PixelProgram,
-    /// The function rounds a value to half that this program, like the vendor's live one, does not round.
+    /// The function rounds values to half that this program, like the vendor's live one, does not round (cappath: each of 15 shaders with such roundings is, word for word, its twin without them).
     pub unrounded: bool,
 }
 
@@ -203,6 +239,7 @@ const RED: u8 = 8;
 /// The program of `f`, an optimised scalar fragment function, in a pipeline with these colour targets (index and state; a tile word counts for the one written), or why there is none.
 pub fn select(f: &Func, targets: &[(u32, ColourState)]) -> Result<PathProgram, Error> {
     if targets.iter().map(|t| (t.0, t.1.format)).ne([(0, "BGRA8Unorm"), (1, "RGBA16Float"), (2, "R32Float")]) { return Err(no("other colour targets")) }
+    if targets[2].1.write_mask == RED && targets[..2].iter().any(|t| t.1.write_mask != 0) { return blit(f, targets) }
     let mut written = targets.iter().filter(|t| t.1.write_mask != 0);
     let (Some(&(target, to)), None) = (written.next(), written.next()) else { return Err(no("not one colour alone that is written")) };
     let outs: Vec<(u8, V)> = f.insts.iter().filter_map(|i| match &i.op { Op::Output { output: Output::Color { target: t }, comp, val } if *t == target => Some((*comp, *val)), _ => None }).collect();
@@ -245,9 +282,13 @@ fn finish(shape: Shape, items: Vec<Item>, inputs: &[u8], registers: u32, unround
         }
     }
     if let Some(l) = issues.last_mut() { l.last = true }
+    finish_with(shape, items, issues, registers, unrounded, vec![], words)
+}
+
+fn finish_with(shape: Shape, items: Vec<Item>, issues: Vec<Issue>, registers: u32, unrounded: bool, block: Vec<BlockWord>, words: Vec<u32>) -> Result<PathProgram, Error> {
     let state = State { st14_bit31: !issues.is_empty(), issues };
     let doutu_hi = registers.next_multiple_of(2).max(2);
-    Ok(PathProgram { shape, items, pixel: PixelProgram { words, doutu_hi, state, uniform: None, block: vec![], block_reg: 0 }, unrounded })
+    Ok(PathProgram { shape, items, pixel: PixelProgram { words, doutu_hi, state, uniform: None, block, block_reg: 0 }, unrounded })
 }
 
 struct Look<'a>(&'a Func);
@@ -312,6 +353,83 @@ fn rect(f: &Func, out: V) -> Option<Result<PathProgram, Error>> {
         Item::End,
     ];
     Some(finish(Shape::Rect, items, &[0, 1, 2], 3, unrounded))
+}
+
+/// `path_blit_frag_lph`: s = |colour 2| held to 0..1, q = colour * s; colour 0 takes (q.rgb * g, q.a), with g the float at byte 0 of buffer 1, or colour 1 takes q; colour 2 takes 0. The function
+/// rounds the colour, colour 2, q, g and q.rgb * g to half; no program of the vendor's does.
+fn blit(f: &Func, targets: &[(u32, ColourState)]) -> Result<PathProgram, Error> {
+    let l = Look(f);
+    let over = |t: &ColourState| t.write_mask == 0xf && t.blend == Some(Blend::PREMUL_OVER);
+    let first = match (&targets[0].1, &targets[1].1) {
+        (a, b) if over(a) && b.write_mask == 0 => 0,
+        (a, b) if a.write_mask == 0 && over(b) => 1,
+        _ => return Err(no("path_blit: not premultiplied over colour 0 or 1 alone")),
+    };
+    if targets[2].1.blend.is_some() || targets[2].1.tile_word != 3 { return Err(no(format!("path_blit: colour 2 {:?}", targets[2].1))) }
+    let other = || no("not path_blit's function");
+    // Rounded or not: the same program.
+    let plain = |v: V| match l.op(v) { Op::Soft(Soft::RoundHalf, x) => x[0], _ => v };
+    let out = |t: u32, c: u8| {
+        let mut o = f.insts.iter().filter_map(|i| match &i.op { Op::Output { output: Output::Color { target }, comp, val } if (*target, *comp) == (t, c) => Some(*val), _ => None });
+        match (o.next(), o.next()) { (Some(v), None) => Ok(v), _ => Err(other()) }
+    };
+    if f.insts.iter().any(|i| matches!(&i.op, Op::StoreBuf { .. }) || matches!(&i.op, Op::Output { output, .. } if !matches!(output, Output::Color { .. }))) { return Err(other()) }
+    if !l.is(out(2, 0)?, 0.0) { return Err(other()) }
+    let colour = |v: V, c: u8| matches!(l.op(plain(v)), Op::Input { input: Input::Varying { flat: true, .. }, comp } if *comp == c).then_some(());
+    let mask = |v: V| {
+        let Op::FAbs(x) = *l.op(l.clamped(v)?) else { return None };
+        matches!(l.op(plain(x)), Op::Input { input: Input::ColorIn { target: 2 }, comp: 0 }).then_some(())
+    };
+    let scale = |v: V| match l.op(plain(v)) { Op::LoadBuf { binding, offset } => match l.op(*offset) { Op::Const(c) if c[..] == [Some(0)] => Some(*binding), _ => None }, _ => None };
+    let product = |v: V, c: u8| l.either(plain(v), BinOp::FMul, |x| colour(x, c)).and_then(|(_, m)| mask(m)).ok_or_else(other);
+    // Every scalar of the colour is of the one varying.
+    let mut keys = f.insts.iter().filter_map(|i| match &i.op { Op::Input { input: Input::Varying { key, .. }, .. } => Some(key), _ => None });
+    let key = keys.next().ok_or_else(other)?;
+    if keys.any(|k| k != key) { return Err(other()) }
+    use Arg::{I, K, R, S};
+    let w = Waits::default();
+    let flat = |from, to, mark| Item::Flat { from, to, mark };
+    let times = |a, b, d, part, sat, waits| Item::Float(Float { part, sat, waits, ..Float::new(Kind::Mul, Some(a), Some(b), None, d) });
+    let zero = Item::Float(Float::new(Kind::Move, None, None, Some(K(0)), R(4)));
+    let held = Item::Float(Float { sat: true, abs_c: true, ..Float::new(Kind::Move, None, None, Some(R(5)), I(0)) });
+    let (one, two, last) = (Waits { position: true, ..w }, Waits { second: true, ..w }, Waits { before_write: true, ..w });
+    let (items, block) = if first == 0 {
+        let mut from = None;
+        for c in 0..3 {
+            let (b, q) = l.either(plain(out(0, c)?), BinOp::FMul, scale).ok_or_else(other)?;
+            product(q, c)?;
+            if from.replace(b).is_some_and(|x| x != b) { return Err(other()) }
+        }
+        product(out(0, 3)?, 3)?;
+        let items = vec![
+            flat(2, 1, 0), flat(3, 0, 0), flat(0, 2, 1), flat(1, 3, 1), zero, Item::Tile, Item::ReadColour2Into(5), held,
+            times(R(1), I(0), I(1), Part::Whole, false, one),
+            times(S(3), I(1), R(1), Part::Low, true, w),
+            times(R(0), I(0), R(1), Part::High, true, w),
+            times(R(2), I(0), I(1), Part::Whole, false, two),
+            times(R(3), I(0), I(0), Part::Whole, false, w),
+            times(S(3), I(1), R(0), Part::Low, true, w),
+            times(S(3), I(0), R(0), Part::High, true, last),
+            Item::WriteOverColour0, Item::End,
+        ];
+        // Four words from shared register 0 on; the program reads the fourth.
+        (items, vec![BlockWord::Bits(0), BlockWord::Bits(0), BlockWord::Bits(0), BlockWord::F32 { binding: from.ok_or_else(other)?, byte: 0 }])
+    } else {
+        for c in 0..4 { product(out(1, c)?, c)? }
+        let items = vec![
+            flat(0, 0, 0), flat(1, 1, 0), flat(2, 3, 1), flat(3, 2, 1), zero, Item::Tile, Item::ReadColour2Into(5), held,
+            times(R(0), I(0), R(0), Part::Low, false, one),
+            times(R(1), I(0), R(0), Part::High, false, w),
+            times(R(3), I(0), R(1), Part::Low, false, two),
+            times(R(2), I(0), R(1), Part::High, false, last),
+            Item::WriteOverColour1, Item::End,
+        ];
+        (items, vec![])
+    };
+    let mut words = Vec::new();
+    for i in &items { words.extend(i.words()?) }
+    let unrounded = f.insts.iter().any(|i| matches!(i.op, Op::Soft(Soft::RoundHalf, _)));
+    finish_with(Shape::Blit, items, vec![Issue { dest: 0, offset: 0, comps: 4, shade: Shade::FlatVertex0, perspective: false, last: true }], 6, unrounded, block, words)
 }
 
 /// `path_cubic_frag_lph`'s inputs in the order the vendor iterates them, each with its place among the varyings (p0, divs, p1y, orientation).
@@ -397,7 +515,7 @@ fn cubic(f: &Func, out: V) -> Result<PathProgram, Error> {
 }
 
 /// [`mark`] of the 62 words that gave the vendor's live program's bits in 20,000 random cases (pvr/VERTEX-NOTES.md, 2026-12-24).
-const CUBIC: u64 = 0xe85f_9527_d993_c386;
+const CUBIC: u64 = 0x2f24_b2bd_7819_8c8c;
 
 /// FNV-1a over the words, little endian.
 fn mark(words: &[u32]) -> u64 {
@@ -449,6 +567,9 @@ fn steps(f: &Func, root: V) -> Result<Vec<Step>, Error> {
                 } else if let Some((x, y)) = product(b) {
                     within.insert(b);
                     (s.kind, s.ops, s.neg) = (Kind::Fma, [Some(src(x)?), Some(src(y)?), Some(src(a)?)], [minus, false]);
+                } else if minus && sat {
+                    // A clamped difference as the vendor mostly writes it, the negative one in A (cappath2: 12 shaders, 6 pairs of registers; the other way round only 2 pairs in the 16 that ask).
+                    (s.ops, s.neg) = ([Some(src(b)?), None, Some(src(a)?)], [true, false]);
                 } else {
                     (s.ops, s.neg) = ([Some(src(a)?), None, Some(src(b)?)], [false, minus]);
                 }
