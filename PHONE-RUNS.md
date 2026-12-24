@@ -762,3 +762,6 @@ step1'in sebebi bulundu (kod okunarak): iOS geçişin çizim boyunu açıkça s�
 - Karşılaştırılan: land3 78 / 78, land4 51 / 51 EQUAL; derinlik 17 / 17 ve 8 / 8; ASTC 0 ve 2 (çıta 5: YETMEDİ). Saklanan derlemeler land4'te kullanıldı. Farklı 0, takılma 0. Ortalama 69 ve 65 kare/sn.
 - 512x224 için düşünülen land5 koşturulmadı: kaynağı ekran değil, az önce çizilmiş bir resim.
 **row 01:53: KOŞMADI, hiçbir şey gönderilmedi.** land4 bittiği saniyede telefonda iOS yeniden açılmış (betik açmadı); hazırlık denetimi iOS açık diye durdurdu. rimpic de bu yüzden başlamadı.
+
+**row 01:55, 2026-12-25 ("Baslat" + "Kapattim", kablosuz, iOS kapalı, kilitli; BİZİM 198 gönderimimiz; çıta önceden kilitli a7158fa0…): ÇITA GEÇTİ, bütün sırayı bir kerede göndermek yapmaya değer.** Ayarlar'ın sırası gibi 11 kayıtlı parça, 396 MHz, iki koldan 8'er sayılan satır: her işi bekleyerek iş başına 749 us (661–1173), hepsini arka arkaya 355 us (345–388); oran 0,47 (çıta en çok 0,50). 11 parçalık sıra 8,2 ms yerine 3,9 ms. 198 / 198 resim Vulkan'ınkiyle aynı, geç kalan yok, uptime 3632 → 3639. On bir bağlantıyı çekirdek kabul etti.
+**rimpic 01:56: KOŞMADI, hiçbir iş gönderilmedi.** Kullanıcı telefonun kilidini açmıştı, ekran sönmedi.
