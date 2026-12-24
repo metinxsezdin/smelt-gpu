@@ -127,7 +127,7 @@ WHAT IT SUBMITS: THREE GPU SUBMITS OF OURS by our own driver, none by the vendor
   1-ours-one   ONE draw with our program. A NEW KIND: a program without a discard in a pipeline whose vendor program has one. Alone and first, so that a hang would show here.
   2-live       16 draws with iOS's own programs: the reference.
   3-ours       the same 16 draws with ours.
-TIME LIMITS: a fence later than 5 ms is reported late, at 20 ms the kick is given up; the process has 20 s; run.sh ends at the first late or bad fence, at any exit of the kicker but 0, and at the first picture that is not as
+TIME LIMITS: a fence later than 5 ms after the kick, or later than 20 ms with the kick itself, counts as a hang; the program waits for it 1 s at most, and the process has 20 s. run.sh ends at the first late or bad fence, at any exit of the kicker but 0, and at the first picture that is not as
 the bar says. About half a minute in all.
 IT NEEDS THE USER'S YES before it runs. run.sh looks for a dark screen before each job (hybrid/sources/dark.sh). Recordings and iOS's programs are in the jobs: this folder never goes into git.
 RUN (coordinator only, iOS off, the phone LOCKED):  sh $PVRSP/rimpic/run.sh     it takes the phone's lock itself, moves PHONE-STOP aside and back.
