@@ -1094,7 +1094,9 @@ impl Slot {
             let ours = texels.iter().find(|x| x.va == t.va);
             let block = given.iter().find(|g| g.0 == t.va).and_then(|g| Some((&g.1, g.1.block()? | BLOCK)));
             let Some(id) = t.dmabuf.map(|d| d.0).or(ours.map(|x| x.id)).or(block.map(|b| b.1)) else { continue };
-            if let Some(b) = self.brought.iter_mut().find(|b| (b.va, b.id, b.len) == (t.va, id, t.len)) {
+            // A block's number is one device's of iDroid's: the memory must be the same, too.
+            let same = |b: &Brought| match (&b.block, &block) { (Some(b), Some(n)) => b.0.ptr() == n.0.ptr(), _ => true };
+            if let Some(b) = self.brought.iter_mut().find(|b| (b.va, b.id, b.len) == (t.va, id, t.len) && same(b)) {
                 b.used = job;
                 // The same block, for it lives as long as we hold it, and its number with it.
                 if let Some(b) = &mut b.block { b.1 = Instant::now() }

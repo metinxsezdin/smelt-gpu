@@ -8,7 +8,9 @@
 // `--spill`: another question. Each job as recorded (FULL) and with the memory behind a partial render (SPILL, `SMELT_UI_SPILL`), nothing cut, in one block of three rows: does it draw the same picture, and
 // in the same time? 18 submits for each arm. Jobs of a shadow run, whose target is 780x1740 whatever the pass's size.
 // `--plug=`: a third one: is the first job's start on a GPU with nothing to do in the distances? One JOBDIR, cut to its size: rows of six of it alone (PLAIN), and behind one long job (PLUGGED: this JOBDIR, a
-// full-size pass, in a slot of its own), so that all six wait in the queue when the first of them can begin. Five rounds of both, PLAIN first in the odd ones: 65 submits. The first round is not counted.
+// full-size pass, in a slot of its own), so that all six wait in the queue when the first of them can begin. Nine rounds of PLUGGED, the first not counted, and PLAIN in rounds 1, 5 and 9: 81 submits. A
+// PLUGGED row counts only if the sixth kick call had returned 50 us before the plug's 3D ended, and the clock was 396 MHz before and after it. The figure is from the plug's end to the last, over six: ends
+// come in bunches, so the first of the six may be stamped with the plug's.
 //
 // Rows of six jobs, laid into six address spaces first and then given to the kernel one behind the other, so the GPU has the next one while it draws. What is measured is the distance between the ends of the
 // 3D of two in a row, by the kernel's times of their fences: what one more job costs. An arm's block is a row that is not counted (it makes the slots and wakes the GPU) and two that are. All arms once, then all
@@ -24,7 +26,7 @@ use smelt_platform::iosgpu::{IosBase, ReplayKicker};
 use smelt_platform::pvrexec::ExecError;
 use smelt_platform::uipass::{BGRA8, TARGET};
 use smelt_platform::uireplay;
-use smelt_platform::uisession::{Beside, Job, Settings};
+use smelt_platform::uisession::{Beside, Ends, Job, Settings};
 use smelt_platform::{HostRegion, PvrExecutor, uiclock};
 use std::path::Path;
 use std::sync::Arc;
@@ -44,7 +46,7 @@ fn mid(v: &[u64]) -> (u64, u64, u64) {
 }
 
 /// A row of the arm, behind `plug` if there is one: the ends of the 3Ds, in order, the plug's first.
-fn row(exec: &PvrExecutor, plug: Option<&Arm>, a: &Arm, is_dry: bool) -> End<Vec<u64>> {
+fn row(exec: &PvrExecutor, plug: Option<&Arm>, a: &Arm, is_dry: bool) -> End<Vec<Ends>> {
     let ours = |e: ExecError| (if matches!(e, ExecError::Hang { .. }) { 4 } else { 3 }, format!("{}: {e:?}", a.name));
     let arms: Vec<&Arm> = plug.into_iter().chain(std::iter::repeat_n(a, ROW)).collect();
     let pitch = |a: &Arm| a.desc.target.row_pitch() as usize;
@@ -60,9 +62,8 @@ fn row(exec: &PvrExecutor, plug: Option<&Arm>, a: &Arm, is_dry: bool) -> End<Vec
     }
     // Whether the GPU had the next job while it drew one, or waited for our calls: from the first call on, each call's begin and return, and the ends of the TAs and 3Ds.
     let from = ends[0].kicked;
-    let us = |f: fn(&smelt_platform::uisession::Ends) -> u64| ends.iter().map(|e| f(e).saturating_sub(from) / 1000).collect::<Vec<_>>();
+    let us = |f: fn(&Ends) -> u64| ends.iter().map(|e| f(e).saturating_sub(from) / 1000).collect::<Vec<_>>();
     println!("times: {}: called {:?}, returned {:?}, TA {:?}, 3D {:?} us", a.name, us(|e| e.kicked), us(|e| e.returned), us(|e| e.ta), us(|e| e.d3));
-    let ends: Vec<u64> = ends.iter().map(|e| e.d3).collect();
     for (i, (&t, a)) in t.iter().zip(&arms).enumerate() {
         let (pitch, (w, h)) = (pitch(a), of(a));
         let p = exec.ui_picture(t, pitch * h).map_err(ours)?;
@@ -76,23 +77,30 @@ fn row(exec: &PvrExecutor, plug: Option<&Arm>, a: &Arm, is_dry: bool) -> End<Vec
 /// `--plug`: rows of `a` alone and behind `long`.
 fn plugged(exec: &PvrExecutor, long: &Arm, a: &Arm, is_dry: bool) -> End<i32> {
     exec.ui_with(Settings { slots: ROW + 1, tails: true, look: false, append: false, timelines: false, fences: false });
-    // The last end less the first, over the distances between the six; behind the plug also from its own end on.
-    let (mut each, mut behind, mut sent) = ([vec![], vec![]], vec![], 0);
-    for round in 1..=5 {
-        for with in if round % 2 == 1 { [false, true] } else { [true, false] } {
+    let (mut six_from_plug, mut five, mut plain, mut sent) = (vec![], vec![], vec![], 0);
+    for round in 1..=9 {
+        let both: &[bool] = match round { 1 | 9 => &[false, true], 5 => &[true, false], _ => &[true] };
+        for &with in both {
             let before = uiclock::now();
             let ends = row(exec, with.then_some(long), a, is_dry)?;
+            let clock = [before, uiclock::now()];
             sent += ends.len();
             let six = &ends[ends.len() - ROW..];
-            let us = six[ROW - 1].saturating_sub(six[0]) / 1000 / (ROW as u64 - 1);
-            println!("row: {} {} round {round}{}: {us} us a job, clock {before:?} to {:?} MHz", a.name, if with { "PLUGGED" } else { "PLAIN" }, if round == 1 { ", not counted" } else { "" }, uiclock::now());
-            if round == 1 { continue }
-            each[with as usize].push(us);
-            if with { behind.push(six[ROW - 1].saturating_sub(ends[0]) / 1000 / ROW as u64) }
+            let us = |from: u64, over: u64| six[ROW - 1].d3.saturating_sub(from) / 1000 / over;
+            let (of_five, of_six) = (us(six[0].d3, ROW as u64 - 1), us(ends[0].d3, ROW as u64));
+            // Not counted, and why.
+            let not = if round == 1 { Some("the first round") } else if clock != [Some(396); 2] { Some("another clock") }
+                else if with && six[ROW - 1].returned + 50_000 > ends[0].d3 { Some("the plug had ended, or nearly, when the sixth call returned") } else { None };
+            println!("row: {} {} round {round}{}: {}last less first {of_five} us a job, clock {clock:?} MHz", a.name, if with { "PLUGGED" } else { "PLAIN" }, not.map(|n| format!(", NOT COUNTED ({n})")).unwrap_or_default(),
+                if with { format!("from the plug's end {of_six} us a job; ") } else { String::new() });
+            if not.is_some() { continue }
+            if with { six_from_plug.push(of_six); five.push(of_five) } else { plain.push(of_five) }
         }
     }
-    let [plain, plug] = each.map(|v| mid(&v));
-    println!("ARM {} PLAIN {} us a job at the median ({} to {}); PLUGGED {} ({} to {}), from the plug's end on {}", a.name, plain.1, plain.0, plain.2, plug.1, plug.0, plug.2, mid(&behind).1);
+    let line = |v: &[u64]| { let m = mid(v); format!("{} us a job at the median ({} to {}; {} rows)", m.1, m.0, m.2, v.len()) };
+    println!("ARM {} PLUGGED, from the plug's end over six: {}", a.name, line(&six_from_plug));
+    println!("ARM {} PLUGGED, last end less first over five: {}", a.name, line(&five));
+    println!("ARM {} PLAIN, last end less first over five: {}", a.name, line(&plain));
     println!("RESULT: {sent} submits, every picture as Vulkan's");
     Ok(0)
 }
@@ -165,7 +173,7 @@ fn run() -> End<i32> {
     for (block, i) in (0..n).map(|i| (0, i)).chain((0..n).rev().map(|i| (1, i))).filter(|b| !spill || b.0 == 0) {
         for counted in [false, true, true] {
             let before = uiclock::now();
-            let ends = row(exec, None, &arms[i], is_dry)?;
+            let ends: Vec<u64> = row(exec, None, &arms[i], is_dry)?.iter().map(|e| e.d3).collect();
             sent += ROW;
             let d: Vec<u64> = ends.windows(2).map(|w| w[1].saturating_sub(w[0])).collect();
             println!("row: {} block {block}{}: ends {:?} us apart, clock {before:?} to {:?} MHz", arms[i].name, if counted { "" } else { ", not counted" }, d.iter().map(|x| x / 1000).collect::<Vec<_>>(), uiclock::now());
