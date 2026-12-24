@@ -673,3 +673,9 @@ the same list while it scrolls and only the glyphs' counts differ; of the rest m
 
 **Read from it:** FAST is what helps the second thread, and it exists: 5.4 of 8.3 ms leaves room. The looser rule brings next to nothing. One thread stays over 8.3 ms with both. Half of the large passes are the one before but for a few draws; that is where more could be won, but laying such a row anew in a kept job was measured and gained nothing (a7648c1598bf253e4,
 "Runs of draws"), so it would take keeping the runs themselves, which nobody has built. Now the thread with the kept passes is the fuller one: 6.7 ms, of it 2.1 the ask, the wait and the first kick of each row.
+
+**What may still change at the commit, corrected** (a7648c1598bf253e4, by reading; the figures from run1's UI part, `landing/row/final.py`, 3,906 command buffers with render passes). "Buffers' bytes are final" above was too simple:
+- Not while the GPU itself writes one. rt does not know that for a single buffer. Coarsely: while a command buffer with a compute encoder, a blit into a buffer or a draw that writes memory is under way. 9 have a compute encoder of their own, none a blit; how often one is still under way at a later commit is not counted.
+- Not while the command buffer waits for an event the CPU may signal: until then the app may write. 1,449 wait for an event, 43 (1.1 %) for a value that is not there yet at their commit.
+In both cases, and in doubt, the passes are made at the signal as today. Programs may also be moved between the making and the kick (`make_room`), so their stamp is looked at again.
+**Who:** the making at the commit and the second thread are a7648c1598bf253e4's, after the kept job; the call from iDroid's hook at the commit, with a word whether the bytes are final, is this branch's, after diff B.
