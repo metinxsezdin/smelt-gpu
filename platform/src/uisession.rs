@@ -2744,6 +2744,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// Memory of another driver's for a job of `d` under the descriptors `fds`: the fake kernel refuses an import of any other.
+    fn lend(w: &Arc<Mutex<World>>, d: &Desc, fds: std::ops::Range<i32>) {
+        let n = d.layout.image_size.next_multiple_of(PAGE) as usize;
+        for fd in fds {
+            let b = Box::leak(vec![0u8; n + PAGE as usize].into_boxed_slice());
+            w.lock().unwrap().dmabufs.insert(fd, ((b.as_ptr() as usize).next_multiple_of(PAGE as usize), n));
+        }
+    }
+
     /// A run of jobs into landings goes to the kernel at once, each behind the one before on the GPU. The same jobs into another driver's images, which is what iOS's are, never do: each is seen done
     /// before the next is sent, whatever the settings say. So does one that is to be asked for.
     #[test]
@@ -2752,6 +2761,7 @@ pub(crate) mod tests {
         for (what, fences) in [("landings", true), ("landings", false), ("images", true), ("images", false), ("asked", true), ("image, landing, image", true)] {
             let (w, open) = world();
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 4, tails: true, look: true, append: false, timelines: false, fences });
+            lend(&w, &jobs[0].0, 70..73);
             let yes = || Ok(());
             let ask: Option<&Ask> = (what == "asked").then_some(&yes);
             let mut buffers: Vec<LandingBuffer> = (70..73).map(|fd| LandingBuffer::made(fd, Arc::new(()))).collect();
@@ -2797,6 +2807,7 @@ pub(crate) mod tests {
         for reader_first in [true, false] {
             let (w, open) = world();
             let mut s = Session::with(Limits { wait_ms: 10, hang_us: u64::MAX, total_us: u64::MAX }, Settings { slots: 2, tails: true, look: true, append: false, timelines: false, fences: true });
+            lend(&w, &jobs[0].0, 70..71);
             let mut buffer = LandingBuffer::made(70, Arc::new(()));
             let landing = buffer.next().unwrap();
             assert!(buffer.next().is_none(), "one at a time");
