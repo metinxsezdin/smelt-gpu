@@ -1,6 +1,6 @@
 # Where the GPU's time goes: our passes against the vendor's (2026-12-24)
 
-By reading logs and source alone: no phone, no build, no test run. Scripts: `$PVRSP/hybrid/sources/gputime/`. Runs: joint1, joint3c, kinds1, joint4, step3j, step3k, step4d, vtimes1, vkw3, fence2, and `sizes`, which ran while this was being written.
+By reading logs and source alone: no phone, no build, no test run. Scripts: `$PVRSP/hybrid/sources/gputime/`. Runs: joint1, joint3c, kinds1, joint4, step3j, step3k, step4d, vtimes1, vkw3, fence2, and those that ran while this was being written: `sizes`, vkrows, vkrows2, `plug`.
 **[M]** measured, **[I]** inferred from measurements or source, **[S]** supposed. Times in us unless said otherwise; "3D" is the kernel's 3D end less its TA end; "front" is the TA's end less the kick's return.
 
 ## 0. In short
@@ -9,10 +9,11 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
    which four in five are tiny.
 2. **The same pass, alone, at the same clock, costs him what it costs us** [M]: home's pass 542 against our 590, the display's pass 917 against our 854 (section 2). There is no gap of 1.9 in the drawing.
 3. **His 292 is mostly a fixed price for each pass, not drawing.** A pass of 1 tile and one of 130 tiles cost him the same 220 to 240, at 396 MHz nearly as at 1,094 [M]. The small passes have 5 % of the tiles and take 63 % of his time.
-4. **In a row our small pass costs 176 [M, `sizes`], his 62 to 78 [M, vkrows], both at 396 MHz.** But the two rows were not measured alike: his waited behind a long pass, ours began on an idle GPU. Neither the kick nor the job's words explain 100 us (section 5), and iOS's three colours are not it. **So "we are dearer for each small pass" is not shown;** one run of ours behind a long job decides it (section 6).
-5. **The change of address space is not it, and iDroid's barrier costs him 52 a pass** [M, vkrows].
-6. **The reckoning of 11.6 ms is too high,** for it charges the front to each pass. In a row, with small targets, a Settings frame should cost us **4.7 to 7.6 ms against his 7.1** [I] at 176 a small pass. At his 62 to 78 it would be some 2 ms less.
-7. **The small levels of the blur chains as compute** would save 0.4 to 0.5 ms a frame at his price, 1.5 at ours (section 7) [I].
+4. **Our small pass is not dearer than his. That claim is withdrawn** [M, `plug`]. Behind a long job an 8x9 pass of ours costs **58** (43 to 68), his 81, both with three colours at 396 MHz. The 176 of `sizes` was the price of a row that begins on an idle GPU.
+5. **What costs is the gap, not the pass** [M for 8x9]. The same job costs 58 in a busy queue, 200 to 250 in a row from an idle GPU, and 360 to 570 alone (three rows, one of them not counted), from its call's return to its end. **A row of passes has to be kicked together** (section 7).
+6. **A Settings frame of ours, in a queue that never runs dry: 2.2 to 5.5 ms against his 7.1** [I]. With every pass waited for: some 8 to 13 ms more.
+7. The change of address space and iOS's three colours cost nothing; iDroid's barrier costs him 52 a pass [M, vkrows, vkrows2].
+8. The small levels of the blur chains as compute would save some 0.4 ms a frame at most (section 8) [I]: no longer pressing.
 
 **Expected before it was counted.** The first tables were looked at without an expectation written down: that rule was broken. For the matched pairs and the budget one was written first (`EXPECT.txt`), when the single medians had been seen:
 
@@ -21,7 +22,7 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
 | home's pass, ours over his | 0.9 to 1.2 | 1.09 |
 | the display's pass | 0.8 to 1.1 | 0.93 |
 | Settings' pass of some 135 draws, both on a busy phone | 0.8 to 1.3 | 1.02 as logged, 1.28 with his timestamps' cost taken off |
-| a Settings frame of ours in a row, without the display's pass | 3 to 5 ms | 1.5 to 5.2 with small passes at 30 to 130, as `sizes` expected; **4.7 to 7.6 with what `sizes` then measured** |
+| a Settings frame of ours in a row, without the display's pass | 3 to 5 ms | 1.5 to 5.2 with small passes at 30 to 130, as `sizes` expected; 4.7 to 7.6 with what `sizes` then measured. For the 58 of `plug` I expected 2.5 to 5.4; it came to **2.2 to 5.5** |
 | small passes | under 5 % of the tiles, over half of his time | 4.9 %, 63 % |
 
 ## 1. The vendor's price
@@ -82,7 +83,7 @@ ours, from those same seconds, are if anything too high.
 
 His begins at the top of the pipe, ours at the kick's return, so they differ by what lies between those two. The third pair is matched by place in the row and size, not by name: his log has no names. In the recording run1 that pass has 135 draws.
 
-**In a row, `sizes`** (iOS off, 396 MHz throughout, six jobs a row, each in an address space of its own, four counted rows an arm). A row's sum over its five distances is used, for two fences often end together and single distances run from 3 to 515:
+**In a row from an idle GPU, `sizes`** (iOS off, 396 MHz throughout, six jobs a row, each in an address space of its own, four counted rows an arm). A row's sum over its five distances is used, for two fences often end together and single distances run from 3 to 515:
 
 | | mean a job | the four rows |
 |---|---|---|
@@ -90,13 +91,24 @@ His begins at the top of the pipe, ours at the kick's return, so they differ by 
 | 8x9 in a target of 8x9 | **176** | 152 to 226 |
 | 224x112 in its own | 315 | 291 to 342 |
 
+- *These hold for a row that begins on an idle GPU* (section 6). Its long jobs keep the queue busy by themselves, its short ones do not. So the 392 may stand for a busy queue as well, the 176 does not, and a cut target may save up to 330 there, not 216 [I].
 - 1,374 more tiles cost 216: **0.16 a tile.** So 224x112's 28 tiles are 4 of its 139 more, and the rest is its 25,088 blurred pixels, some 5.4 for each thousand.
 - **Correction:** the 43 to 90 of 3D that a cheap job shows alone is not its price in a row. What lies between two jobs hides in the front when a job is alone. The same holds for hostbuf's 43: it is one address space, but no row.
 
 **Waiting for the pass before by a fence** (fence2, one run of six jobs each way): the row's sum is 599 a job with the fence and 628 without, or 477 without its last distance of 1,233. So it costs **between nothing and 120 a pass**; one run does not say more.
 
-**The frame, anew.** Small passes: 10.6 of up to 4 tiles at 176, 4.7 of 5 to 40 at 176 to 315, 3.8 larger ones at 176 to 420 (for their pixels, supposed): 3.4 to 4.9 ms. Full-size ones: the cheap ones at the fixed price, the others by what their kinds cost alone or in the best tenth (low) or at the median beside iOS (high): 1.3 to 2.7 ms.
-**Together 4.7 to 7.6**, and up to 2.3 more if every small pass waits by a fence.
+**The frame, in a queue that never runs dry.** Per frame of Settings, 396 MHz:
+
+| | passes | each | ms |
+|---|---|---|---|
+| up to 4 tiles | 10.6 | 58 | 0.6 |
+| 5 to 40 tiles, 81,000 pixels together | 4.7 | 58, and 0.5 to 5.4 for a thousand pixels | 0.3 to 0.7 |
+| 41 to 130 tiles, 223,000 pixels | 3.8 | the same | 0.3 to 1.4 |
+| full size | 5.4 | cheap ones 60, the others by kind: alone or the best tenth (low), beside iOS (high) | 1.0 to 2.7 |
+| **together** | **24.5** | | **2.2 to 5.5** (4.7 to 7.6 before) |
+
+*Measured:* 58 for 8x9 alone. *Supposed:* that every small pass has that floor; the price of its pixels (0.5 is his nine taps, 5.4 iOS's own program in `sizes`, from an idle GPU); that nothing waits. A pass that samples the one before it has to wait for it: 0 to 120 each (fence2), up to 2.3 ms a frame. The display's pass comes on top, some 0.45, for both.
+**Not claimed: that we are cheaper than he is.** His rows run from 68 to 137, went through Vulkan's submits, and were taken half an hour earlier; the bar had no line for it. Nor is 7.1 his price for an unhurried queue: it holds iDroid's barriers.
 
 ## 3. What our job does that his does not
 
@@ -106,7 +118,7 @@ His begins at the top of the pipe, ours at the kick's return, so they differ by 
 |---|---|---|---|
 | kicks | one for each render | the same | none |
 | TA and 3D of neighbours | may overlap; his small passes look as if they do not | waited for one by one today; overlapping in vkw3 | **the front, some 460** |
-| target | as large as the pass | in shadow runs always 780x1740, and a clear fills all of it | **216 for a small clearing pass** (`sizes`) |
+| target | as large as the pass | in shadow runs always 780x1740, and a clear fills all of it | **216 for a small clearing pass** from an idle GPU (`sizes`), up to 330 in a busy queue [I] |
 | compression (FBC) | off for iOS's targets, for they have the feedback loop's usage (UICAP-NOTES 7) | off | no difference |
 | layout | twiddled; in rows where the image is shared | rows | none seen: his frame took 6.81 ms with shared images in rows (step3k), 6.85, 6.73 and 7.11 without (joint1, joint3c, vtimes1) |
 | size of the render | rounded up to 8: 784x1744 | exact | none to speak of |
@@ -123,15 +135,15 @@ Gains overlap; they are not to be added up.
 
 | | difference | at most a pass | at most a Settings frame | how sure | smallest experiment |
 |---|---|---|---|---|---|
-| 1 | **Do not wait for each job:** kick in a row | some 370 for a cheap pass (545 to 176) | some 9 against waiting for each | M (vkw3, `sizes`), iOS off; S for a mixed row | a mixed row, when the landings have one |
-| 2 | **Target cut to the pass** | 216 | 3.2, for 14.9 clearing small passes | **M** for 8x9 (`sizes`); I for the others | done |
-| 3 | **The fixed price of a small pass,** ours 176 against his 62 to 78 | some 100, if it is our job and not the way it was measured | some 2 | M both; S why | **`$PVRSP/plug`** (section 6), then our own series |
-| 4 | **Fewer kicks:** the small levels of a blur chain as one compute kick | the price of each level but one | 0.4 to 0.5 at his price, 1.5 at ours | M that dispatches are nearly free (10 a pass in a row of six, slope 0); S that a level comes out bit for bit | section 7 |
+| 1 | **No gaps:** a row of passes kicked together, never waited for one by one | 330 to 540 for each gap | 7 to 12 | M for 8x9 (`plug`); I for a frame | section 7: a mixed row, together against one by one |
+| 2 | **Target cut to the pass** | 216 to 330 | 3.2 to 4.9, for 14.9 clearing small passes | M from an idle GPU for 8x9 (`sizes`); I for the rest | done |
+| 3 | **A dependent pass holds back its 3D alone** (`hCheckFence3D`), not its TA | 0 to 190 | up to 2.3 | I: fence2's 114, and `plug`'s rows from an idle GPU, where TA and 3D take turns by themselves and each job costs 200 to 250 | an arm of the same run |
+| 4 | **Fewer kicks:** the small levels of a blur chain as one compute kick | some 40 to 50 a level | 0.4 | M that dispatches are nearly free; S that a level comes out bit for bit | section 8 |
 | 5 | Less written for a full-size pass (compression) | part of the 480 of a full store | under 1 ms | S; it is off for him too | one full-size store with and without FBC through `ui_replay`; iOS's shared images could not use it |
 | 6 | Rows against twiddled | about 0 | under 0.3 ms | M, coarsely | none |
 
 **What a dependent row needs is seen now.** The kick has two places for a fence. When his submit waits at the pixel stages alone he sets the second, `hCheckFence3D` (+180), and leaves the first, `hCheckFence` (+176), at -1: 12 of 12 kicks. When it waits at every stage, or behind iDroid's barrier, he sets both: 11 of 11. Inside one
-submit with a barrier from colour output to pixels he sets neither: the order within the context is enough. So a job of ours that only samples the one before in its pixels can hold back its 3D alone. We have always set the first and never tried the second. That needs its own first run.
+submit with a barrier from colour output to pixels he sets neither: the order within the context is enough. So a job of ours that only samples the one before in its pixels can hold back its 3D alone. We have always set the first and never tried the second. That needs its own first run (section 7).
 
 ## 5. Our small job against his, field by field (`vkrows/out/calls.log`, `sizes`' job)
 
@@ -152,9 +164,9 @@ its slope), E no less than D. *Says nothing:* waiting at every stage (the submit
 | the program | nine taps | iOS's, thirteen; larger | little for 72 pixels |
 | **the row** | **behind a long pass: all six wait in the queue** | **the first job on an idle GPU: the way to each job's start may lie between two ends** | **up to all of it** |
 
-By this the likeliest cause is the last line [S]. Against it: `sizes`' distances do not show three quick ones and then a gap, as four TAs ready together would. The kernel also reports ends in bunches: up to 200 apart, 40 a job over a row.
+**It was the last line** (section 6). The other differences stay as they are listed: real, and without a price that anybody has seen.
 
-## 6. Taking them off one by one
+## 6. Is our small pass dearer? No
 
 1. **`$PVRSP/vkrows2`, ran 2026-12-24 15:38** (Vulkan alone, 396 MHz, 8 rounds). 8x9, us a pass:
 
@@ -170,31 +182,68 @@ By this the likeliest cause is the last line [S]. Against it: `sizes`' distances
    - **Ends come in bunches:** in all 8 rows of T the first small pass is stamped 3 to 9 after the long one. So "last less first" holds six passes and divides by five. The figure from the long pass's end is the one to compare.
    - **Into a full-size target ours is the cheaper one: 392 (`sizes`) against 533,** both from an idle GPU, both last less first. *It may carry:* our job has no overhead of 100 us that every job pays, unless our clear is cheaper by that much more. *It may not carry:* that rows beat his twiddled layout, or that our small passes are as cheap. The two differ in
      layout, in the target's caching, in the number of colours (ours three, his one), in the program, and in the hour. I had expected L - S to be 150 to 250; it is 419, so I do not understand his price of a tile (0.3, ours 0.16).
-2. **`$PVRSP/plug`** (a7648c1598bf253e4's, not built yet): OUR six 8x9 jobs behind a long job of ours. **The bar:** from the long job's end, over six, 122 and more confirms that we are dearer (1.5 times his 81), 101 and less withdraws it (1.25 times); last less first over five, 144 and 120 against his 96. Both must agree. Eight counted rows, for his own
-   rows run from 81 to 163 and four of them would give any median between.
-3. **Only if that confirms it:** each arm the row of 2 with one thing changed, no new encoding. 9 rounds of 7 submits an arm: **63 each, 189 for the three,** and 63 for the row of 2 again beside them. The limits are the same, and the first picture that is not Vulkan's ends it.
+2. **`$PVRSP/plug`, ran 2026-12-24 16:11** (a7648c1598bf253e4's; 81 submits of ours, 81 pictures right, 396 MHz). OUR six 8x9 jobs behind a long job of ours, eight counted rows. The bar was frozen before:
 
-| arm | changed | field |
+   | | ours | his T | dearer from | withdrawn up to |
+   |---|---|---|---|---|
+   | from the long job's end, over 6 | **58** (43 to 68) | 81 | 122 | 101 |
+   | last end less first, over 5 | **62** (3 to 74) | 96 | 144 | 120 |
+
+   **Both withdraw it.** All six TAs were over before the long job's 3D ended, by 349 at the least, in all nine rows. (So more than four can run ahead; what I took from vkw3 and fence2 is no limit.)
+
+**What the 176 was made of,** from the rows without the long job (two counted, one not: 198, 249, 326):
+- *Not our calls:* in both counted rows all six had returned 100 to 200 before the first 3D ended. A call takes 40 (20 to 943) behind another, the first of a row 1,028 (91 to 3,643).
+- *TA and 3D take turns:* a TA ends within some 45 of the end of the 3D before it in 9 of 10 cases, and its own 3D ends some 220 later. Behind the long job the TAs are all done early and the 3Ds follow each other at 58. Nothing in our jobs asks for that order; why the GPU keeps it from an idle start is not known.
+
+**What falls away.** The series of our own jobs was to explain 100 us that are not there: arms W (the target cached), N (no TA fence), K (timelines kept) and O (one colour) are off. W may come back for a question of its own, full-size targets in a turn; K saves our CPU's time, not the GPU's.
+
+## 7. One row, one kick after the other: what gaps cost
+
+**The same 8x9 job, by what is around it** [M, `plug`]:
+
+| | a job |
+|---|---|
+| in a queue that is busy | **58** |
+| six kicked together on an idle GPU | 198 to 249 |
+| alone, from its call's return to its 3D's end | **360 to 572** |
+| and waking us (step4d) | 25 more |
+| and its call, if the GPU has slept | some 1,000 in place of 40 |
+
+**So a gap costs 330 to 540,** and up to 1,000 more if the GPU goes to sleep in it. By reckoning alone:
+
+| | Settings, 24.5 passes a frame | home, 7.2 |
 |---|---|---|
-| W | the target mapped with GPU cache mode 3, as his | mapping flags 0x1833 to 0x1b33 |
-| N | no TA fence, no TA timeline | `tl_ta` -1, as his kicks inside one submit |
-| K | the timelines kept from job to job | `SMELT_UI_TIMELINES=1`, there already |
+| every pass waited for: that many gaps | 8.1 to 13.2 ms | 2.4 to 3.9 |
+| two rows a frame (SHARED-TARGETS 10): two gaps | 0.7 to 1.1 | 0.7 to 1.1 |
+| **saved** | **7 to 12 ms** | **1.7 to 2.8** |
 
-With W the CPU has to see what the GPU's cache holds: the picture is compared only after an invalidate, and a difference there is W's own finding, not a dropped job.
+A frame has 8.3. **Passes in turns of their own cannot make 120 in Settings, whatever the CPU does; one turn for a whole row can.** Not in these figures: what a turn costs besides (Vulkan's end, our looks), and that iOS's own work may keep the GPU awake in a gap, which makes the gap cheaper. While Vulkan is held for a turn nothing of iOS's does.
 
-## 7. The blur chain as one compute kick, on paper
+**A fence can bring the gap back inside the row.** Our kick holds a dependent job's TA back until the 3D before it is over: just the taking of turns that costs 200 to 250 from an idle start. fence2 had 601 against 487 for large jobs. The chains are half of all passes, so a row needs the fence on the 3D alone.
+
+**What a run would have to show.** Iron rule as always: iOS off first, every picture equal.
+- *The row:* recorded jobs in the shape of Settings' row, 11 passes: two of full size with few draws, one with many, the levels of a chain, each reading the one before, and two small loading ones. Same jobs in every arm.
+- *The arms:* (a) each waited for; (b) together, no fences, the order alone (timing only: the pictures read must be ones written before); (c) together, dependent ones by the TA's fence as today; (d) the same by the 3D's fence alone. Nine rounds, turned about.
+- *The figure:* from the first call's return to the last 3D's end, over the passes; and for each job whether its call had returned before the job before it ended: if not, the queue ran dry and the row says so.
+- *Expected:* (a) 450 to 700 a pass; (b) 100 to 200, for the large passes are in it; (c) 40 to 190 a dependent pass more than (b); (d) within 30 of (b).
+- *Bars:* (b) or (d) up to half of (a): one turn for a row is worth its building. (d) under (c) by 50 a dependent pass and more, all pictures right: the kick gets the 3D's fence. (d) with one wrong picture: that way is dead until explained.
+- *Submits of ours:* 9 rounds of 4 arms of 11, 396. Two arms, (a) and (d), would do for the first answer: 198.
+- *Then, with iOS on:* one turn for a row, dry: how long Vulkan is held, against 11 turns of one pass.
+What stands in the way: jobs that read each other's targets in a row are shown for pairs only (fen1 to fen4), and the 3D's fence was never sent by us.
+
+## 8. The blur chain as one compute kick, on paper
 
 **What the GPU needs.** vkrows: a dispatch in a row costs nothing beside its pixels, a pass 62 to 78. But for its pixels a dispatch costs more: at 224x112 66 for 25,088, **2.6 for each thousand; his pass some 0.5** (nine taps both). iOS's own program in our pass took 5.5 a thousand. So compute is taken at 2.6 to 5.5, and one kick of it at 70 (rows of one
 dispatch: 53 to 101). *Not explained:* a single dispatch of 224x112 cost only 10 more than one of 8x9 (75 against 65), so part of the 2.6 may be the barrier's where there is more to write. The large levels may then be cheaper than the table says.
 
-| chain | pixels | as passes, his price | as passes, ours (176) | as one compute kick |
+| chain | pixels | as passes, his price | as passes, ours in a busy queue (58) | as one compute kick |
 |---|---|---|---|---|
-| 512x224, all six | 152,880 | 490 | 1,130 and more | 470 to 910: **no gain shown** |
-| its last four (128x56 and smaller) | 9,520 | 280 | 710 | **95 to 120** |
-| 68x72, four | 6,498 | 280 | 705 | **85 to 105** |
-| 104x32, three | 4,368 | 210 | 530 | **80 to 95** |
+| 512x224, all six | 152,880 | 490 | 420 to 1,170 | 470 to 910: **no gain shown** |
+| its last four (128x56 and smaller) | 9,520 | 280 | 235 to 285 | **95 to 120** |
+| 68x72, four | 6,498 | 280 | 235 to 265 | **85 to 105** |
+| 104x32, three | 4,368 | 210 | 175 to 200 | **80 to 95** |
 
-**So the small levels, not the chain:** the two largest levels of 512x224 stay passes. Together 0.4 to 0.5 ms a frame at his price, 1.5 at our 176. If ours come down to his price, this is worth little for its work.
+**So the small levels, not the chain:** the two largest levels of 512x224 stay passes. Together some 0.4 ms a frame [I]. The 1.5 that stood here rested on 176 a pass. **So it is worth little for its work, as long as the passes are kicked in a row.**
 
 **Which programs can go.**
 - `variable_blur_downsample` (5,708 recorded draws, all levels of the chains): yes, by reading. One draw, one level read by a nearest sampler, no derivatives, nothing blended, target cleared. To be held for every draw: the rectangle covers the whole target, for a dispatch has no clear.
@@ -210,9 +259,9 @@ dispatch: 53 to 101). *Not explained:* a single dispatch of 224x112 cost only 10
 5. *Order with the passes around it.* A compute kick has a check fence of its own; the next pass would hold back its 3D for it.
 
 **The first step, no submit of ours: `$PVRSP/capwrite`, built, not run** (source `pvr/capwrite/`). A kernel writes BGRA8 levels and a pass draws the same function; every byte is compared, among them all 16,384 half floats from 0 to 2 and the 255 places where a byte changes. In rows and in the driver's own layout, through a BGRA8 view and
-through an RGBA8 one, 1 to 6 dispatches. It answers 1, 2 and 4. The gain is three times as large if our passes stay dear, so its use waits for section 6.
+through an RGBA8 one, 1 to 6 dispatches. It answers 1, 2 and 4. With 0.4 ms at stake it is not pressing.
 
-## 8. Not checked
+## 9. Not checked
 - What makes up his 240 a small pass in iOS: 78 the pass and 52 the barrier in vkrows; the rest (timestamps, other work beside it, the interruptions) is not taken apart.
 - The clock during turns: the step runs did not log it. In joint1 and later it is one median a second, not the clock of a job.
 - What two more full-size passes of a Settings frame draw: run1 does not have that page's rows with 68x72 and 178x208, so the budget's full-size part rests on the kinds joint1, joint3c, kinds1 and joint4 drew.
