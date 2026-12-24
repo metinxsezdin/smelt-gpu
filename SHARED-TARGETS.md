@@ -626,7 +626,10 @@ The copies are asked for by the small passes, and those wait as long without any
 **Rows are longer than the recording's:** it had 21 passes at most; here 24 passes 982 times, 26 377 times, 31 280 times: both chains, the one of 512x224 and the one of 68x72, in one command buffer (996 times the same order).
 
 ### 13. The whole row in one turn: our side, on paper (2026-12-25, nothing of it is built)
-**Decided by the run `row`:** TOGETHER over EACH up to 0.50, and it is built; 0.80 and more, and it is not. iDroid's half (one word for a run of passes, `encode_landing_before`) is there for landings alone.
+**Decided by the run `row`** [phone, iOS off, 2026-12-25 01:55]: 198 of 198 pictures right, eleven connections taken; a job costs 749 us (661 to 1,173) when each waits for the one before on the CPU, 355 (345 to 388) when all are kicked together: 0.47, the bar was 0.50. So it is built. iDroid's half (one word for a run of passes, `encode_landing_before`) is there for landings alone.
+
+**What the row's time is made of** (the same log, `$PVRSP/hybrid/sources/rowlog.py`, medians of eight rows): some 3.9 ms from the return of the first call to the last 3D's end; 3.0 of it 3Ds, 0.6 the first job's TA, and **0.39 in which no 3D ran because the next TA was not over.** Calls after the first take 25 us; the first takes 2.3 to 4.0 ms with the GPU asleep and is not in the row's time.
+- *So what `hCheckFence3D` can win is at most those 0.39 ms, a tenth of a row,* and for a risk no other step has: a waiting job whose TA needs its partial render locks up with the one it waits for. Not now. It is taken up again when a row in iOS misses its budget by less than that.
 
 **What Settings' rows need, counted in run1** (512 rows, the chain of 512x224, frame 1245 on; `$PVRSP/hybrid/sources/rowneeds.py`; median, 90 %, most):
 | in a row | | |
@@ -664,14 +667,31 @@ first and after the last of the row, so a drop in the middle is seen only by its
 
 **Named refusals, each for the whole row:** `row-pass` (a pass that cannot be ours), `row-slots`, `row-levels` (a reader of several levels whose placing is not known), `row-order` (a pass draws where a job of another turn still reads), `row-restore` (more than one shared picture to put back).
 
+**The smallest first step that a run can judge: the four passes of home's small chain** (68x72, 34x36, 17x18, 8x9) in one turn, dry. All clear, all land, only the first reads something from outside; each of the others reads the one level before it. So it needs none of the hard parts: no picture of iOS's is drawn into, nothing is put back, no reader of several levels, 4 slots of the 6 there are.
+| | |
+|---|---|
+| New for us | jobs of one row wait for each other on the GPU; a job reads the landing buffer of the one before; one turn with four records |
+| New for iDroid | a row is held open until something ends it; one signal and one wait; four landings (`encode_landing_before` takes them already) |
+| The word | always "not drawn": Vulkan draws all four, and nothing of ours reaches iOS's image |
+| Right | all four pictures equal to Vulkan's in at least 20 turns, each changed by our job; not one different. *One wrong picture ends rows in the process* |
+| It shows besides, not judged | how long one turn for four holds Vulkan against four single ones, and the four 3Ds by the kernel's clock. Expected: 3 to 5 ms against 20 to 35 |
+| Says nothing | under 20 turns, or a level of one colour |
+
+**The seam with iDroid** (proposed to aac35f24977905329, 2026-12-25; not agreed yet):
+1. *Who says what belongs to a row.* iDroid the ends: an encoder of another kind, an event, the command buffer's end. Smelt says of each pass, at its end as today, whether it can be ours.
+2. *One signal, one wait.* The signal goes behind the copies of what the row reads or loads from outside; the wait stands ahead of the first pass. One turn holds the records of all passes, in order.
+3. *A pass Smelt refuses.* The whole row is Vulkan's, decided before anything is signalled. In run1 all 512 rows are whole with 4,000 triangles; a cut row comes only if the logs show that single passes spoil many. A job that fails after the signal: the same, "not drawn" for all.
+4. *An earlier pass's picture as a source.* iDroid says at the recorded texture which pass of the row drew it last, level by level, for it knows which views share an image; it copies nothing then. Smelt reads its own buffer, and the order is our own fence (hCheckFence), the one that ran in `row`.
+
 **In this order,** each piece alone and off by default (`SMELT_UI_ROW`):
+0. The first step above.
 1. The plan of a row, without any GPU: from the passes' records to jobs, waits, groups, what is put back, or a refusal by name. Held on the Mac against run1's 512 rows and against the table above.
 2. The session with up to 24 slots and GPU waits inside one row, on the Mac's fake kernel: a failure at each place of a row of 11; nothing kicked after it; no memory written before its reader is done.
-3. iOS off: a row whose passes really read each other, each picture against Vulkan's. `row` has their own recorded sources and does not show this.
+3. iOS off, a full row whose passes really read each other, each picture against Vulkan's: `row` had each pass's own recorded sources and does not show this. (The first step shows it for four.)
 4. In a turn, dry; then with the user's yes.
 
 **Expected, before anything is measured:** a row of 11 holds Vulkan for 5 to 7 ms at the signal, 3 to 4.5 if it was made at the commit (CPU by section 10: 4.6 and 2.6, the GPU's 2.0 to 3.5 beside it, one more gap for the levels); eleven single turns are some 50 to 90. Two rows a picture do not fit into 8.3 ms with the first and just may with the second, so making at the commit is part of the goal, not an extra.
-**Would end it:** `row` at 0.80 or more; the GPU not seeing programs in memory that held zeros, for then every compile costs 11 slots; or more than 12 MiB a slot that is not shared, beside iOS.
+**Would end it:** the GPU not seeing programs in memory that held zeros, for then every compile costs 11 slots; or more than 12 MiB a slot that is not shared, beside iOS (a choice: some 130 MiB for 11).
 
 ## Not proven
 - On the phone only shared images (shimg1) and turns without a job of ours (turn1) ran: not sampling an AHardwareBuffer's memory through a mapping of ours (0x303 is shown for an exported `opaque_fd` buffer, shadow131), nor sampling at 0x80_4000_0000, nor a target with rows longer than its width as built here
