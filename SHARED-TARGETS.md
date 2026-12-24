@@ -324,8 +324,7 @@ written into iOS's image.
 - **No new words for Smelt.** Small passes are drawn into our 780x1740 target in rows of 3,120 bytes already, by copies, and those pictures are proved. The landing buffer is that target: 0x52e000 bytes, and Vulkan's copy names rows of 780 texels.
   A buffer for each target and not pieces of one: Smelt refuses a target with an offset (`shared-offset`).
 - **One decision.** The landing reads the same word as the pass (`left_out`), the other way round, when it is staged. That is after the wait, and the word cannot change by then.
-- **The buffer needs a hand-over of its own** (a7648c1598bf253e4): rt's is for images alone. A buffer barrier from the foreign queue family to the runtime's goes into "taking back", ahead of the copy, and the opposite one before we write again.
-  vkw3 had such a barrier. Nobody has tried without; the specification asks for it.
+- **The buffer changes hands by rt's own rule** [src, `handed.rs`]: every submission that uses an exported block takes it from the other driver at its head and gives it back at its end. The landing must only be noted for its own segment. In vk_wait, which has no rt, the barrier is written by hand.
 - **The buffer outlives the turn.** After a turn that ran into its limit our job may still write. The buffer is given again only after our own fence.
 
 **The sources are what blocks today** [src]. In Vulkan's stead a turn is given only if a kept copy of every source is there. A heap texture whose bytes others have too is never kept (`watch.rs`), and level n reads level n - 1, drawn just before. So a chain would never get a turn.

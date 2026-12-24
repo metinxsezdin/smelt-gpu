@@ -209,7 +209,7 @@ mod vulkan {
                 let mut newer = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
                 let device = instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&names).push_next(&mut newer).push_next(&mut loops), None).map_err(e("vkCreateDevice"))?;
                 let types = instance.get_physical_device_memory_properties(physical);
-                let kind = |bits: u32, flags: vk::MemoryPropertyFlags| (0..types.memory_type_count).find(|&i| bits & 1 << i != 0 && types.memory_types[i as usize].property_flags.contains(flags)).ok_or(format!("no memory type of {bits:#x} with {flags:?}"));
+                let kind = |bits: u32, flags: vk::MemoryPropertyFlags| (0..types.memory_type_count).find(|&i| bits & 1 << i != 0 && types.memory_types[i as usize].property_flags.contains(flags)).ok_or(format!("no memory type of {bits:#x} with {:#x}", flags.as_raw()));
                 let fds = khr::external_memory_fd::Device::new(&instance, &device);
 
                 // What our jobs draw into: exported, each an allocation of its own, as in vk_wait.
