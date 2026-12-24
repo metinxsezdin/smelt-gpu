@@ -8,7 +8,7 @@
 //!
 //! Switches (all read once, at the start):
 //! - `SMELT_UI=1`: on. Anything else: this file does nothing.
-//! - `SMELT_UI_MAX` (40): submits in this run; then quiet. `SMELT_UI_EACH` (3): submits of one shape (its functions, load, attachments).
+//! - `SMELT_UI_MAX` (40): submits in this run; then quiet. `SMELT_UI_EACH` (3): submits of one shape (its functions, load, attachments). A few more for a pipeline that no equal picture has shown yet.
 //! - `SMELT_UI_LOAD=1`: also passes that load colour 0, once a pass that clears it came out equal; needs `reload2.bin` beside pm4's files
 //!   (colour 0 with others behind it: all of iOS's), `reload3.bin` for colour 0 alone.
 //! - `SMELT_UI_TRIANGLES` (4000, which is also the most it can be): the most triangles of a pass. In iOS's own image: `SMELT_UI_INTO_TRIANGLES` ([`crate::turn`]). `1500-2000`: besides, once a clearing pass came out equal, only
@@ -452,6 +452,8 @@ fn in_place(p: &Plan, rec: &PassRecord, prints: &[uipass::Print]) -> String {
 
 /// Submits of a shape in a run with turns once something of it came out different, if `SMELT_UI_EACH` is more.
 const BARRED_EACH: u32 = 10;
+/// Submits beyond `SMELT_UI_EACH` that a pipeline gets which no equal picture has shown yet: many passes have one shape's name, and others may have used it up.
+const UNPROVED_EXTRA: u32 = 3;
 /// For how many passes the same pipelines rest after an equal picture by copies that proved none of them anew, in a run with turns: twice as many each time, and at most so
 /// many. Never for good: a screen of one colour says nothing, and the next picture may.
 const REST: (u64, u64) = (8, 512);
@@ -616,6 +618,8 @@ struct State {
     prints: Vec<Option<uipass::Print>>,
     /// Those of the pipelines that were in an equal picture by copies.
     equal_prints: std::collections::BTreeSet<uipass::Print>,
+    /// Submits beyond `SMELT_UI_EACH` with a pipeline that was not among `equal_prints` then ([`UNPROVED_EXTRA`]).
+    extra: BTreeMap<uipass::Print, u32>,
     /// Those of them that had a changed pixel no other pipeline's draws could reach ([`shown`]): proved by a pixel of their own, not by the whole picture alone.
     own_pixels: std::collections::BTreeSet<uipass::Print>,
     /// Equal pictures by copies in a row that proved nothing new, for each set of pipelines, and the pass from which they are drawn again ([`REST`]).
@@ -674,7 +678,7 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
         let counts = Counts { seen: 0, submitted: 0, equal: 0, different: 0, worst: (0, 0), waiting: 0, enough: 0, refused: BTreeMap::new() };
-        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: BTreeMap::new(), since: (0, 0, 0, STANDS), taken_back: 0, ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), prints: vec![], equal_prints: Default::default(), own_pixels: Default::default(), vain: Default::default(), barred_prints: Default::default(), turns: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
+        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: BTreeMap::new(), since: (0, 0, 0, STANDS), taken_back: 0, ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), prints: vec![], equal_prints: Default::default(), extra: Default::default(), own_pixels: Default::default(), vain: Default::default(), barred_prints: Default::default(), turns: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
         Ui { settings, sampled, state: Mutex::new(state), worker: Mutex::new(worker) }
     }
 
@@ -762,7 +766,7 @@ impl Ui {
         }
         // Of what came out different a few more pictures, to see how: nothing proves it any more, and it would use up the run.
         let each = if self.settings.turn.is_some() && s.barred(p) { self.settings.each.min(BARRED_EACH) } else { self.settings.each };
-        if s.shapes.get(&p.shape).is_some_and(|&n| n >= each) {
+        if s.shapes.get(&p.shape).is_some_and(|&n| n >= each) && !s.wanted_beyond(p) {
             s.counts.enough += 1;
             return false;
         }
@@ -961,6 +965,32 @@ impl State {
         self.barred.contains(&p.shape) || self.prints_of(p).is_some_and(|v| v.iter().any(|x| self.barred_prints.contains(x)))
     }
 
+    /// Whether a pass of a shape that had its submits is still compared, by copies: for a pipeline that no equal picture has shown yet (one with a program of
+    /// ours, if `SMELT_UI_OWN` is on). Not one that is barred or rests, nor beyond [`UNPROVED_EXTRA`]. One that is not made yet is to be made; that leads to no
+    /// submit, so it needs no count.
+    fn wanted_beyond(&self, p: &Plan) -> bool {
+        !self.barred(p) && !self.rests(p) && p.pipelines.iter().any(|q| match self.compiles.iter().find(|(x, _)| Arc::ptr_eq(x, q) || x == q) {
+            None | Some((_, Compile::Asked(_) | Compile::Later(..))) => true,
+            Some((_, Compile::Refused(_))) => false,
+            Some((_, Compile::Done(i))) => self.ours.as_ref().is_none_or(|o| o.contains(i))
+                && self.prints.get(*i).copied().flatten().is_some_and(|x| !self.equal_prints.contains(&x) && self.extra.get(&x).is_none_or(|&n| n < UNPROVED_EXTRA)),
+        })
+    }
+
+    /// Counts a submit by copies: its number, and whether it is one beyond `each`.
+    fn submitted(&mut self, shape: &str, pipes: &[usize], each: u32) -> (u32, bool) {
+        let n = self.shapes.entry(shape.to_owned()).or_default();
+        *n += 1;
+        let beyond = *n > each;
+        if beyond {
+            for x in self.each(pipes) {
+                if !self.equal_prints.contains(&x) { *self.extra.entry(x).or_default() += 1 }
+            }
+        }
+        self.counts.submitted += 1;
+        (self.counts.submitted, beyond)
+    }
+
     /// Of how many pipelines the proof by copies stands, and of how many of them by a pixel of their own.
     fn proofs(&self) -> String {
         let good = |s: &std::collections::BTreeSet<uipass::Print>| s.difference(&self.barred_prints).count();
@@ -977,6 +1007,7 @@ impl State {
     fn forget(&mut self) {
         self.equal_shapes.clear();
         self.equal_prints.clear();
+        self.extra.clear();
         self.own_pixels.clear();
         self.vain.clear();
         self.equal_in_place.clear();
@@ -1572,15 +1603,14 @@ impl Worker {
         self.dump("last", t, Some(&finished), &[]);
         lap("dump");
 
-        let n = {
+        let (n, beyond) = {
             let mut s = ui.state();
             if let Some(why) = s.over.clone() {
                 return no("ui-over", why);
             }
-            *s.shapes.entry(p.shape.clone()).or_default() += 1;
-            s.counts.submitted += 1;
-            s.counts.submitted
+            s.submitted(&p.shape, &t.pipes, ui.settings.each)
         };
+        if beyond { say!("submit {n}: beyond SMELT_UI_EACH, for a pipeline that no equal picture has shown yet") }
         let asks = uipass::Load::of(&pass.pipes, &pass.draws).unwrap_or_default();
         say!("submit {n}: pass {} {}x{} {}; {} draws, {} triangles, {} corners (at most {} of {} bytes, {} tiles), {} of {} scissors, {} addresses checked, {} of {} pipelines kept from an earlier run", t.seq, p.width, p.height, p.shape, checked.draws, uipass::triangles(&p.draws),
             p.draws.iter().map(|d| d.count as u64 * d.instances as u64).sum::<u64>(), asks.corners, uipass::CORNERS_MOST, asks.tiles, uipass::scissors(&p.draws), uipass::scissors_most(size, p.format), checked.addresses,
@@ -1625,7 +1655,7 @@ impl Worker {
             p.buffers.iter().zip(&buffers).filter(|(id, b)| rec_bytes(&t.record, **id).as_ref() != Some(&***b)).count()
         };
         // What each pipeline had to do with it.
-        let shown = if d.pixels > 0 || half || ui.settings.turn.is_none() { vec![(false, false); p.pipelines.len()] } else {
+        let shown = if d.pixels > 0 || half { vec![(false, false); p.pipelines.len()] } else {
             let [r, g, b, a] = p.clear[0].to_le_bytes();
             let at = |x: &[u8], i: usize| x[i * 4..][..4].try_into().unwrap_or([0; 4]);
             match earlier {
@@ -2768,6 +2798,63 @@ pub(crate) mod tests {
         assert!(s.shapes.is_empty() && s.barred_prints == [b].into());
         assert!(!s.proved_by_copies(&one) && s.equal_in_place.is_empty() && s.equal_dry.is_empty());
         assert_eq!((s.barred.len(), s.turns.forgotten), (2, 1));
+    }
+
+    /// A shape that had its submits is still drawn for a pipeline no equal picture has shown, a few times, by copies alone; not for one that is barred, rests, was
+    /// refused, or is the vendor's where the run is for ours. With turns and without.
+    #[test]
+    fn a_full_shape_is_drawn_for_a_pipeline_not_shown_yet() {
+        let Some((p, _)) = fixed() else { return println!("SKIP: no grabs") };
+        let one = plan(&record(&p, 100, 36, vec![0x5a; 100 * 36 * 4]), sampled).unwrap();
+        let other = |n: u8| { let mut q = (*p).clone(); q.vertex = Arc::new(RecFn { constants: vec![(9, 1, vec![n])], ..(*p.vertex).clone() }); Arc::new(q) };
+        let (q, r) = (other(1), other(2));
+        let [sibling, third] = [&q, &r].map(|q| Plan { pipelines: vec![q.clone()], ..one.clone() });
+        for turns in [None, Some(true)] {
+            let (to, from) = std::sync::mpsc::channel();
+            let ui = Ui::new(Settings { most: 99, each: 1, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: turns, dry: false, into: 9, half: false }, sampled, to);
+            let mut s = ui.state();
+            s.compiles = vec![(p.clone(), Compile::Done(0)), (q.clone(), Compile::Done(1))];
+            s.prints = vec![Some([1; 32]), Some([2; 32])];
+            let asks = |s: &mut State, p: &Plan| { let yes = ui.turn(s, 1, p, true); s.turn = Turn::Idle; yes };
+            assert!(asks(&mut s, &one));
+            assert_eq!(s.submitted(&one.shape, &[0], 1), (1, false));
+            s.equal(&one.shape, &[0], &[(true, true)]);
+            assert!(!asks(&mut s, &one) && s.counts.enough == 1, "it was shown");
+            // One that others kept from being drawn; what one run is for; barred; resting.
+            assert!(asks(&mut s, &sibling));
+            s.ours = Some([0].into());
+            assert!(!asks(&mut s, &sibling), "the vendor's");
+            s.ours = Some([1].into());
+            assert!(asks(&mut s, &sibling));
+            s.ours = None;
+            s.barred_prints = [[2; 32]].into();
+            assert!(!asks(&mut s, &sibling), "barred");
+            s.barred_prints.clear();
+            s.nothing_new(&[1]);
+            assert!(!asks(&mut s, &sibling), "it rests");
+            s.vain.clear();
+            // A pass asked for that is never submitted uses up nothing; a submit does.
+            for n in 0..UNPROVED_EXTRA {
+                assert!(asks(&mut s, &sibling) && asks(&mut s, &sibling));
+                assert_eq!(s.submitted(&one.shape, &[1], 1), (2 + n, true));
+            }
+            assert!(!asks(&mut s, &sibling), "no more than {UNPROVED_EXTRA}");
+            // One not made yet is asked for once, and leads to no submit; one that cannot be made is not.
+            let waiting = s.counts.waiting;
+            assert!(!asks(&mut s, &third) && !asks(&mut s, &third));
+            assert_eq!((s.counts.waiting, from.try_iter().filter(|m| matches!(m, Message::Compile(_))).count()), (waiting + 2, 1));
+            let enough = s.counts.enough;
+            s.compiles[2].1 = Compile::Refused(No("ui-compile".into(), "no".into()));
+            assert!(!asks(&mut s, &third) && s.counts.enough == enough + 1 && s.counts.refused.is_empty());
+            // An equal picture ends it before that; pipelines placed anew begin again.
+            s.extra.clear();
+            assert!(asks(&mut s, &sibling));
+            s.equal(&one.shape, &[1], &[(true, false)]);
+            assert!(!asks(&mut s, &sibling), "it was shown");
+            s.extra.insert([2; 32], UNPROVED_EXTRA);
+            s.forget();
+            assert!(s.extra.is_empty() && s.shapes.is_empty());
+        }
     }
 
     /// A pipeline is proved by a picture only if a pixel changed where its draws reach, and by a pixel of its own only where no other's do. Pictures that prove
