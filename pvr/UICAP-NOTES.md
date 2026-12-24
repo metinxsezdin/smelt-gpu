@@ -365,3 +365,29 @@ anything ends.
 6. **The bound, and the spill buffer for sessions:** from corners to the list at its most, as measured in 4, and a spill buffer in every job over the old bound.
 
 What it is worth: 4 to 17 passes at a start of iOS, none later as far as the logs show. It is needed for a phone without Vulkan, not for speed.
+
+## 23. capui10, 9 jobs (2026-12-24 15:13): RGBA16F with RG32F and RGBA16F behind it, 24 bytes a pixel
+
+Why: 20 passes of kinds1, 194x194, all loading, refused as `ui-target-format:115`. The recording has none. Predictions frozen before (pred.txt 6466377c...).
+
+**Pictures: 6 right, 3 "FAIL", and those three are the checker's fault, not the driver's.** The three are the jobs without a depth buffer (`h_*_plain`); the three that load with depth and the three that clear are right. capcover's scene `ios` tests stencil, and its
+check goes on testing stencil where the pass has no depth buffer; Vulkan then lets every draw through. Calculated: the pixels in which "stencil alone" and "no test" give the same draw are 21,049, 69,696 and 1,728, exactly the counts of right pixels in the three captures, and the
+pixels printed have the colour of the last draw. My prediction "every job: PASS" was wrong for them; a job without `ds` must not take `scene=ios`. Their words are read below all the same: they are the pass's, not the scene's.
+
+| | this set | 542's (RGBA16F, RG32F, BGRA8: capui2, capui9) |
+|---|---|---|
+| background's second word, load / clear | 003f0004 / 003f0006 | 001f0004 / 001f0006 |
+| so the tile words | six (mask 0x3f), 3 sizes | five (0x1f) |
+| values fetched, load / clear | 5 / 6 | 4 / 5 |
+| clear colour | the first two values, as halves (bc003400 38004000 for 0.25, -1, 2, 0.5), 3 colours | the same |
+| value 0 of a load | 04001300 | 04001300 |
+| end-of-tile program | word for word the same: colour 0 alone is stored, at tile word 0 | |
+| background and partial render, first words of the descriptors | 00092560; 00091860 00110008 | the same |
+| 3D +0x10, +0x4c and +0x50 | 2; 00037500 load, 00037540 clear | the same |
+
+- **With and without depth:** end-of-tile, background and partial render are the same (3 pairs). What differs are the words of the depth buffer: 3D +0x60, +0xb8 to +0xd4, +0xe0 to +0xec, +0x220, +0x224, +0x228, all by the rules of section 13.
+- **Right of the predictions:** colour 0 at tile word 0, six clear values with the colour in the first two, one end-of-tile program with and without depth. The tile does not shrink: no other word says so.
+- **Not shown:** that RG32F lies in the words 2 and 3 and the second RGBA16F in 4 and 5. Only the number is; neither is stored, and both were cleared to 0. A job that keeps neither does not need it, as long as the pixel program is the vendor's compile for this set.
+- The background's program is another than 542's, for loads and for clears; not taken apart.
+
+**For us:** a pass into this set needs the layout above (`uilive::plan`, `passes`) and nothing that is not known. 20 of 298,645 passes; no code yet. Whether iOS's 20 have a depth buffer the refusal does not say; both are captured.
