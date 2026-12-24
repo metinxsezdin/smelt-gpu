@@ -17,6 +17,8 @@
 //! - `SMELT_UI_MIPS=1`: once a clearing pass came out equal, only passes whose samplers read a texture's levels are drawn (`uimips`). They are drawn
 //!   without it too, among all others. Needs iDroid's hook to copy every level (`$PVRSP/hybrid/mips`); else the first is refused and no other asked for.
 //! - `SMELT_UI_ASTC=1` (feature `astc`): also passes that sample an ASTC 4x4 texture (204), compared by copies only.
+//! - `SMELT_UI_XR=1`: also passes that sample a texture of ten bits a channel (`MTLPixelFormatBGR10_XR`, 554), compared by copies only. Needs iDroid's hook to copy it
+//!   (`$PVRSP/hybrid/xr`).
 //! - `SMELT_UI_LINES=1`: also passes with lists of lines and points, by the one function iOS draws them with, compared by copies only. A pass is cut where lines begin or
 //!   end ([`uipass::parts`]), and each part is a submit.
 //! - `SMELT_UI_DEPTH=1` (feature `depth`): also passes with a depth and stencil buffer that is cleared and not stored, compared by copies only.
@@ -101,6 +103,8 @@ pub struct Plan {
     pub tests: Vec<uipass::Test>,
     /// It samples an ASTC texture.
     pub astc: bool,
+    /// It samples one of ten bits a channel.
+    pub ten: bool,
     /// It renders this much of its target alone, from the first pixel on. One that loads is planned at the target's size, its draws cut to the part: the rest is
     /// loaded and stored as it was. One that clears is planned at the part's size, for its clear reaches no further.
     pub part: Option<(u32, u32)>,
@@ -281,7 +285,7 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
         return no("ui-clear-colour", format!("{:?}", colors.iter().map(|c| c.clear.map(f64::from_bits)).collect::<Vec<_>>()));
     };
 
-    let mut out = Plan { width, height, level, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, clear, pipelines: vec![], draws: vec![], depth: None, tests: vec![], astc: false, part, buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
+    let mut out = Plan { width, height, level, format: t0.pixel_format, load: c0.load == LOAD, undefined: c0.load != LOAD && c0.load != CLEAR, clear, pipelines: vec![], draws: vec![], depth: None, tests: vec![], astc: false, ten: false, part, buffers: vec![], textures: vec![], levels: vec![], samplers: vec![], shape: String::new() };
     #[cfg(feature = "depth")]
     { out.depth = depth(rec, (width as u64, height as u64))?; }
     #[cfg(feature = "depth")]
@@ -508,7 +512,9 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
     let some = if out.part.is_some() { " part" } else { "" };
     out.astc = out.textures.iter().any(|t| rec.textures[&t.0].pixel_format == uipass::ASTC as u64);
     let blocks = if out.astc { " astc" } else { "" };
-    out.shape = format!("{} {} atts={}{levels}{two}{lines}{points}{drawn}{half}{wide}{deep}{blocks}{some}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
+    out.ten = out.textures.iter().any(|t| rec.textures[&t.0].pixel_format == uipass::TEN_BITS as u64);
+    let xr = if out.ten { " xr" } else { "" };
+    out.shape = format!("{} {} atts={}{levels}{two}{lines}{points}{drawn}{half}{wide}{deep}{blocks}{xr}{some}", names.join(","), ["dontcare", "load", "clear"].get(c0.load as usize).unwrap_or(&"?"), colors.len());
     // The read comes at once, so its size is limited before it.
     let texels = |t: &RecTexture, levels: u32| if t.pixel_format == uipass::ASTC as u64 { 16 * t.width.div_ceil(4).next_power_of_two() * t.height.div_ceil(4).next_power_of_two() } else if levels > 1 { uimips::offsets(t.width as u32, t.height as u32, levels, bytes_of(t.pixel_format) as u32)[levels as usize] } else { t.width * t.height * bytes_of(t.pixel_format) };
     let bytes: u64 = out.buffers.iter().map(|b| rec.buffers[b].len).sum::<u64>() + out.textures.iter().zip(&out.levels).map(|(t, l)| texels(&rec.textures[&t.0], *l)).sum::<u64>();
@@ -573,6 +579,8 @@ fn proves(barred: bool, changed: Option<u64>, vert: bool) -> bool {
 
 /// `SMELT_UI_ASTC=1`.
 static ASTC_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `SMELT_UI_XR=1`.
+static TEN_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// `SMELT_UI_PART=1`.
 static PART_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Not `SMELT_UI_HALF=also`: once a clearing pass into RGBA16F came out equal, the run is for those alone.
@@ -867,6 +875,10 @@ impl Ui {
             s.refuse(why);
             return false;
         }
+        if p.ten && !TEN_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            s.refuse(No(format!("ui-texture-format:{}", uipass::TEN_BITS), "SMELT_UI_XR is not 1".into()));
+            return false;
+        }
         if p.astc && !ASTC_ON.load(std::sync::atomic::Ordering::Relaxed) {
             s.refuse(No(format!("ui-texture-format:{}", uipass::ASTC), "SMELT_UI_ASTC is not 1".into()));
             return false;
@@ -983,7 +995,7 @@ impl Ui {
         let p = plan(rec, self.sampled).ok()?; // `after` counts why
         let mut s = self.state();
         let thin = p.draws.iter().any(|d| matches!(d.topology, Topology::Lines | Topology::Points));
-        if !s.equal_shapes.contains(&p.shape) || p.depth.is_some() || p.astc || thin { // by copies only, so far
+        if !s.equal_shapes.contains(&p.shape) || p.depth.is_some() || p.astc || p.ten || thin { // by copies only, so far
             return None;
         }
         // Whether nothing but a proof keeps this pass from being ours, for the sums.
@@ -2179,6 +2191,7 @@ pub fn wanted(mode: offload::Mode) -> bool {
 /// Installs it in place of every other executor of the hook. Whatever is missing leaves the hook off: Vulkan alone.
 pub fn install() {
     let settings = Settings::from_env();
+    TEN_ON.store(std::env::var("SMELT_UI_XR").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
     PART_ON.store(std::env::var("SMELT_UI_PART").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
     HALF_ALONE.store(std::env::var("SMELT_UI_HALF").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
     LINES_ON.store(std::env::var("SMELT_UI_LINES").is_ok_and(|v| v == "1"), std::sync::atomic::Ordering::Relaxed);
@@ -2402,12 +2415,15 @@ pub(crate) mod tests {
         r.textures.get_mut(&3).unwrap().pixel_format = 204;
         let plan = plan(&r, sampled).unwrap();
         assert!(plan.astc && plan.shape.ends_with(" astc") && plan.depth.is_none(), "{}", plan.shape);
+        r.textures.get_mut(&3).unwrap().pixel_format = 554;
+        let ten = super::plan(&r, sampled).unwrap();
+        assert!(ten.ten && !ten.astc && ten.shape.ends_with(" xr"), "{}", ten.shape);
         let deep = Plan { astc: false, depth: Some(uipass::Depth { clear: 0, stencil: 0 }), ..plan.clone() };
         let (to, _from) = std::sync::mpsc::channel();
         let ui = Ui::new(Settings { most: 9, each: 9, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: None, dry: false, into: 9, half: false }, sampled, to);
         let mut s = ui.state();
-        assert!(!ui.turn(&mut s, 1, &plan, true) && !ui.turn(&mut s, 2, &deep, true));
-        assert_eq!(["ui-texture-format:204", "ui-depth"].map(|k| s.counts.refused[k].1.clone()), ["SMELT_UI_ASTC is not 1", "SMELT_UI_DEPTH is not 1"]);
+        assert!(!ui.turn(&mut s, 1, &plan, true) && !ui.turn(&mut s, 2, &deep, true) && !ui.turn(&mut s, 3, &ten, true));
+        assert_eq!(["ui-texture-format:204", "ui-depth", "ui-texture-format:554"].map(|k| s.counts.refused[k].1.clone()), ["SMELT_UI_ASTC is not 1", "SMELT_UI_DEPTH is not 1", "SMELT_UI_XR is not 1"]);
         assert!(s.compiles.is_empty(), "nothing is asked for");
     }
 

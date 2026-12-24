@@ -397,6 +397,42 @@ fn an_astc_texture_changes_its_entry_and_its_texels_alone() {
     assert_eq!(n, 3);
 }
 
+/// BGR10_XR in rows: the entry is the captured one at the three sizes, but for its address and the alpha, which metal2vulkan's view of it gives as one where capcover's
+/// reads the texture's; and our job that samples it differs from the one with BGRA8 in that entry and the texels alone. The vendor's pixel program is the same for
+/// A2R10G10B10 and other formats (`t10_780x1740` and `a_780x1740`, hybrid/cover/vendordiff.py).
+#[test]
+fn a_ten_bit_texture_has_the_captured_entry() {
+    let Some((base, pipes, mut ui, ..)) = small(None) else { return println!("SKIP: no recorded grabs") };
+    let (dir, _) = super::tests::base().unwrap();
+    for (name, w, h) in [("t10_780x1740", 780u32, 1740u32), ("t10_195x435", 195, 435), ("t10_116x116", 116, 116)] {
+        let Some(cap) = captured("capui2", name) else { return println!("SKIP: no {name}") };
+        let theirs = rd(&cap, 0xf0_4001_00a0, 8).unwrap();
+        let mut finish = |format: u32| {
+            let last = ui.textures.last_mut().unwrap();
+            *last = Texture { format, swizzle: [2, 3, 4, 5], width: w, height: h, word: TEN_BITS << 16 | last.word & 0xffff, levels: 1, bytes: Arc::new((0..w * h * 4).map(|i| (i * 7) as u8).collect()) };
+            let at = IMAGES + 0x20 * (IMAGE_FIRST + ui.textures.len() - 1) as u64;
+            let job = build(&base, &pipes, &ui, None).unwrap();
+            let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+            (kicker.on(TARGET, target_format(BGRA8).unwrap()).finish_as(TARGET, &job.snap, false).map_err(|e| format!("{e:?}")).unwrap().1, at)
+        };
+        let ((a, at), (b, _)) = (finish(TEN_BITS), finish(BGRA8 as u32));
+        let ours = rd(&a, at, 8).unwrap();
+        // Bits 3 to 5 of the first word choose the alpha: 3 is the texture's, 4 one.
+        assert_eq!((theirs[0] >> 3 & 7, ours[0] >> 3 & 7), (3, 4), "{name}");
+        let rest = |e: &[u32]| [e[0] & !0x38, e[1], e[3] & !0xff, e[4], e[5], e[6], e[7]];
+        assert_eq!(rest(&ours), rest(&theirs), "{name}");
+        assert_eq!((differences(&commands(&a), &commands(&b)), differences(&stream(&a), &stream(&b))), (vec![], vec![]), "{name}");
+        for x in &a.bufs {
+            let y = b.bufs.iter().find(|y| y.va == x.va).unwrap();
+            let other: Vec<u64> = x.words.iter().zip(&y.words).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| x.va + 4 * i as u64).filter(|va| !(at..at + 0x20).contains(va)).collect();
+            assert!(other.is_empty(), "{name}: {:x?}", other.first());
+        }
+    }
+    let last = ui.textures.last_mut().unwrap();
+    (last.format, last.word) = (TEN_BITS, 80 << 16);
+    assert!(build(&base, &pipes, &ui, None).err().unwrap().contains("ui-texture-format:554: the texture's word"));
+}
+
 /// A pass that loads into a part of its target is the job of the whole pass with its draws cut (`uilive::plan`): the loader still covers the whole target, both
 /// commands and all they name are the same, and of the stream only the rectangles and the tiles they touch are others.
 #[test]
