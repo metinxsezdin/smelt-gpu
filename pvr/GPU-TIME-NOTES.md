@@ -144,20 +144,21 @@ vendor left both at -1 in every capture and we never set it. Longer dependent ro
 
 Not comparable to the letter: his figure has his barriers in it, a mean clock near 600 and other work beside it; ours neither.
 
-**The run** (proposed by a7648c1598bf253e4, with arms added here): Vulkan alone, no submit of ours, iOS off, dark, 396 MHz. Rows of six passes, 8x9 and 224x112, clear and one draw; the last fence less the first over five, rows counted as in `sizes`. The arms take turns.
+**The run: `$PVRSP/vkrows`, built, not run** (source `pvr/vkrows/`; proposed by a7648c1598bf253e4, arms added here). Vulkan alone, no submit of ours, iOS off, dark. Rows of six passes, 8x9 and 224x112, one draw each, sent while one long pass keeps the GPU busy; from that pass's end to the row's end by the fences, no stamps
+between. Nine rounds of all arms, forwards and backwards in turn. The README there has the expectations and the bars, frozen before the run.
 
 | arm | against | tells |
 |---|---|---|
 | A. six passes in one submit, none reads another, no barrier | `sizes` cut (176, 315) | the price in one address space and one context |
-| B. the same, each reads the one before, barrier from pixels to pixels | A | reading |
-| C. B with a barrier from all commands to all | B | iDroid's barriers: what he could save |
+| B. each reads the one before, barrier from colour output to pixels | A | reading |
+| C. B with a barrier from all commands to all | B | iDroid's barrier: what he could save |
 | D. A as six submits | A | the submit |
-| E. D from two `VkDevice`s in turn | D | **the change of address space and context,** without a line of ours |
-| F. six dispatches with barriers in one submit, the same sizes | B | whether fewer kicks help (rank 4) |
+| E. D from two `VkDevice`s in turn | D | the change of address space and context, if the GPU keeps the order: nothing makes it |
+| F. B as six dispatches, one submit | A, by slopes | whether fewer kicks help (rank 4) |
+| G. D, each submit waiting for a fence of the one before; H. the same from two devices in turn | H against G | **the change of address space and context,** the order held |
+| Z. G, waiting at every stage | G | whether a wait at the pixels alone lets the vertices run ahead |
 
-A, B, C and F need a stamp at both ends of the row and none between; D and E have their fences. **Bars, before any run:** E over D by 80 or more: the address space or the context is most of it, and a second set of places in one address space is worth building. E within 30 of D, and A at 130 or more: it is the price of a pass, and only F or fewer passes help. Between: both.
-A under 80 while E is within 30 of D: it is something of *our* job, and then the words are to be compared again. F under half of B: rank 4 is worth a design. **Expected:** A 130 to 180, B as A, C 30 to 100 more, D as A, E 0 to 50 more, F under 60.
-To be checked first: that two `VkDevice`s really get two address spaces (one capture of the calls says it), and that the driver does not join passes of arm A. It needs a program built and a run: neither was begun.
+A second process logs the driver's calls for one row of each arm: whether two devices have two address spaces, whether passes are joined, and which of the kick's two fences he uses.
 
 ## 6. Not checked
 - Whether the barriers or the firmware make his fixed price: read in the source, not tried. No capture of ours has iDroid's own rows of passes with times.
