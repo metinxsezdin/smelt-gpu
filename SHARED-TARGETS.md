@@ -357,3 +357,14 @@ different picture is out for the whole process; dropped pipelines take all proof
 9. **In Vulkan's stead:** as 8 with `SMELT_UI_TURN=into`, with **a yes of its own**. Each shape goes dry first in this process, too. At most `SMELT_UI_INTO` (5) passes are really left out; after them they go dry again. Then `DRAWN into iOS's image, Instead`, for each `pass P over: Smelt(Drawn)`, and as many `passes left out of Vulkan's work`.
 
 Over Vulkan's picture (`SMELT_SHARED_TURN=1 SMELT_UI_TURN=into`) needs no run of its own: it proves less than 8, and a job that breaks off leaves a mixture there that nothing repairs.
+
+## The blur chain by copies (`SMELT_UI_CHAIN=1`), written before the code ran (2026-12-24)
+
+- **What:** a pass into level n of a texture that reads level n - 1 of the same one gets that level as a plain picture without levels, cut out of the runtime's copy. No turn, nothing written into iOS's image, off by default. `platform/src/uichain.rs`.
+- **Whom:** only draws by `variable_blur_downsample_frag_lph`. It reads its texture (slot 3) at one level, the first float of buffer 1, and asks for no size and no number of levels; in all 5,708 recorded draws that level is the target's less one, and 5,366 of them read the texture they draw into. The word is checked for every draw, in the data as it is after the commit (before it, 2,596 of the 5,708 were still wrong).
+- **Refused by name:** `ui-chain-function:NAME` (any other function reading the pass's own texture: `variable_blur_frag_lph` blends levels and asks for their number, `filter_blur_fragment` nobody read), `ui-chain-slot`, `ui-chain-level`, `ui-chain-turn`.
+- **Zero outside the picture** is in the function's own sampler (clamp to zero, nearest level), which stays as it is.
+- **The bar: EQUAL in shadow, bit for bit against Vulkan's level.** It counts only for n of 2 or more, and only if the pass changed the level: at n = 1 the function asks for level 0 of a picture that has only that, which shows nothing new. At n = 2 it asks for level 1 of a picture with one level and has to get the last there is; the API says so, nobody measured it here. One DIFFERENT at n of 2 or more ends the way by plain pictures until it is explained.
+- **How many:** at least one EQUAL at every n the run shows, 20 in all, no DIFFERENT. Then the next step may be planned: the level before as a picture of our own.
+- **What it does not show:** that several levels in a row are right when each is ours (here every level read is Vulkan's), and nothing of time.
+- **Run with** `SMELT_UI_MIPS=1`, so that only such passes are drawn once a clearing pass came out equal, and with iDroid's hook that copies every level. All of them use one pipeline: if its grab is lost, the run shows none.

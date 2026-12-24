@@ -221,6 +221,8 @@ pub struct Pictures {
 
 /// What of `rec` lies in shared memory. A shared texture that does not fit what we know refuses the pass.
 pub fn pictures(rec: &PassRecord, plan: &Plan) -> Result<Pictures, No> {
+    // Its picture is a level cut out of a copy, and has no place in shared memory.
+    if plan.one.is_some() { return no("ui-chain-turn", "the level before of its own texture comes by copies alone") }
     let t0 = rec.colors.iter().find(|c| c.index == 0).and_then(|c| rec.textures.get(&c.texture));
     let Some(t0) = t0 else { return no("shared-none", "no colour 0") };
     let (mut textures, mut placed) = (BTreeMap::new(), BTreeMap::new());
