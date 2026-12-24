@@ -112,7 +112,8 @@ If 3-ours differs, that is the result: how many pixels, by how much, and whether
 HOW SHARP IT IS, by the model:
 %(table)s
 WHAT THE JOBS ARE: made from the phone's own cache of iOS's pipelines by the maker in platform/src/uiown.rs (%(commit)s), each through every check a job of ours passes before a kick, and read back: each draw starts the program it
-should (by its sum), and the draws' state is the same in 2-live and 3-ours, word for word:
+should (by its sum), and the draws' state is the same in 2-live and 3-ours, word for word. Read once more by a reader of its own: 16 of 16 draws have the table's constants, and the 16 blocks our programs are given are those
+worked out apart from the maker. ui_replay --dry took all three on the Mac. The folder jobs-old-DO-NOT-SEND has an earlier packing and is no part of this.
 %(state)s
 EXPECTED: all three as they should be; perhaps a few pixels of 3-ours one step off, for the reciprocals. Then it is NOT PASSED.
 
@@ -141,7 +142,7 @@ def bar(o):
         if r.count(a) != 1: raise SystemExit('run.sh: ' + a)
         r = r.replace(a, c)
     open(o + '/run.sh', 'w').write(r); shutil.copy2(os.path.abspath(__file__), o); commit = open(o + '/COMMIT').read().strip(); st = open(o + '/STATE.txt').read().strip()
-    out = [P + x for x in ('/ios3pm/pm4/tri.cmd', '/ios3pm/pm4/tri_va.bin', '/hybrid/sources/dark.sh')]; names = out + sorted(os.path.join(a, x) for a, _, l in os.walk(o) for x in l if x not in ('pred.txt', 'pred.sha256', 'README.txt') and '__pycache__' not in a); open(o + '/README.txt', 'w').write(README % {'commit': commit})
+    out = [P + x for x in ('/ios3pm/pm4/tri.cmd', '/ios3pm/pm4/tri_va.bin', '/hybrid/sources/dark.sh')]; names = out + sorted(os.path.join(a, x) for a, _, l in os.walk(o) for x in l if x not in ('pred.txt', 'pred.sha256', 'README.txt') and '__pycache__' not in a and 'jobs-old' not in a); open(o + '/README.txt', 'w').write(README % {'commit': commit})
     open(o + '/pred.txt', 'w').write(PRED % {'table': ''.join('  ' + l for l in open(o + '/table.txt')).rstrip('\n'), 'commit': commit, 'state': '\n'.join('  ' + l for l in st.split('\n')), 'files': '\n'.join('%s  %s' % (sha(x), os.path.relpath(x, o)) for x in names)}); open(o + '/pred.sha256', 'w').write('%s  pred.txt\n' % sha(o + '/pred.txt')); print(open(o + '/pred.sha256').read().strip())
 
 
