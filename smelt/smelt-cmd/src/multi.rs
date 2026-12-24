@@ -89,7 +89,8 @@ pub struct State {
 
 impl State {
     /// What of the state says that lines are drawn: a bit of item 1 and one of item 21. With the same program all 226 states of triangle draws have both off,
-    /// all 5 of line draws both on, and nothing else differs (capui2 to capui6, `tex/flat`; lines by Bresenham's rule, as iOS's runtime has them).
+    /// all 5 of line draws both on (capui2 to capui6, `tex/flat`; lines by Bresenham's rule, as iOS's runtime has them). Not all of it: a line draw's 0xed entry
+    /// has 2 in bits 8 and 9 of word 2, a triangle's 1 (capui7), so `uilive` refuses lines until ours have it.
     pub const LINES: (u32, u32) = (1 << 28, 1 << 15);
 
     /// The state for lines of a pipeline compiled for triangles; None: it is not such a one.

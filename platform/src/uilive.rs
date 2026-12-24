@@ -286,10 +286,10 @@ pub fn plan(rec: &PassRecord, sampled: Sampled) -> Result<Plan, No> {
             RecCmd::DrawIndexedInstanced { primitive, count, index_type, buffer, offset, instances } => (primitive, count, Some((*buffer, *index_type, *offset)), 0, *instances),
         };
         let topology = match primitive {
-            1 => Topology::Lines,
             3 => Topology::Triangles,
             4 => Topology::Strip,
-            // Points and line strips: no capture of either. Each has a count of its own.
+            // Lines (1): the vendor's have a 0xed entry of their own (word 2, bits 8 and 9: 2, for a triangle's 1; capui2 and capui7, 20 captures), ours not yet.
+            // Points and line strips: not built. Each has a count of its own.
             p => return no(&format!("ui-primitive:{p}"), format!("{count} vertices, {instances} times")),
         };
         if cull != 0 || front != 0 {
@@ -3363,8 +3363,7 @@ pub(crate) mod tests {
             ("ui-viewport", class(&|r| r.cmds.insert(3, RecCmd::Viewport([1.0, 0.0, 64.0, 48.0, 0.0, 1.0].map(f64::to_bits))))),
             ("ui-primitive:0", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 0, start: 0, count: 3 }))),
             ("ui-primitive:2", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 2, start: 0, count: 3 }))),
-            ("", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 1, start: 0, count: 3 }))),
-            ("ui-index", class(&|r| r.cmds.push(RecCmd::DrawIndexed { primitive: 1, count: 2, index_type: 1, buffer: 21, offset: 0 }))),
+            ("ui-primitive:1", class(&|r| r.cmds.push(RecCmd::Draw { primitive: 1, start: 0, count: 3 }))),
             ("ui-buffer", class(&|r| r.cmds.push(RecCmd::DrawIndexed { primitive: 3, count: 3, index_type: 0, buffer: 77, offset: 0 }))),
             ("ui-empty", class(&|r| r.cmds.truncate(3))),
             ("ui-size", class(&|r| { r.buffers.insert(20, RecBuffer::new(uipass::DATA_MOST, || None)); })),
