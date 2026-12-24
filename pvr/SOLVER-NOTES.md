@@ -706,3 +706,52 @@ bounds: refusals hidden behind these are not visible, and compute fields must al
 | + fwidth, dot, sqrt, rsqrt | 24.5 |
 | + 8/16-bit integer loads (learn1 has 16-bit loads only; the census does not say how many need 8-bit) | 29.8 |
 Texture sampling is not in learn1: alone it is +19.1 %, the largest single blocker.
+
+## 2026-12-24: roundings to half between operations: sometimes dropped, sometimes kept. The live program decides, nothing else
+
+A shader that rounds a value to half and goes on in f32 (`OpFConvert` to half and back; metal2vulkan writes iOS's shaders so). Whether the vendor's program rounds there:
+
+| | Dropped | Kept |
+|---|---|---|
+| Our shaders | cappath: 15 of 15 are, word for word, their twins without the roundings (inputs, sums, products, clamps, a tile read, a constant; **no texture in any of them**). twins1 and twins2: colour x texel with only the live program's roundings written down | twins3: colour x texel with every step rounded, the texel too: 8 of 8 pictures show them, one too many for the live program. twins4: the same with the decoding of the XR formats in it, `xr` 8 of 8 as the live program; its `one` and `zero` steps not |
+| iOS's live programs | `path_rect`, `path_blit` (VERTEX-NOTES); 0148e7 | 8ff2dc (colour x texel), the dithers (noise - 0.5): live1's pictures |
+| **both in one program** | the colour matrix 89802d: tile colour x scale, over alpha, times alpha and texel, the limit, over the target | the same program: the matrix's products, and their sums, are halves |
+
+- **It is not "dropped except with the XR step":** twins3 has no such step and keeps them. 8ff2dc and 0148e7 differ in one shuffle, and one keeps what the other drops: it is the compiler's own rewriting.
+  Both texels go through the XR decoding, so that alone does not keep it either (8ff2dc: colour x texel; 0148e7: colour x the texel's alpha x a factor).
+- `NoContraction` on the conversions does not keep them (twins2b). `OpQuantizeToF16` does, by a long program with branches.
+- What the two columns have in common is not known. That every kept one has a texel or a noise in it, and no dropped one of cappath has, is an observation on few shapes, not a rule.
+- **So:** a program of ours follows the live program of that very pipeline, read or run on numbers; neither column may be carried over to another function. Where only our own shader was captured, whether
+  iOS's rounds there is open.
+
+### The colour matrix 89802d (9.11 % of run1's binds), read whole (`pvr/tools/learn/matrun.py`)
+Its 282 live words run on numbers stay within one rounding of iOS's function on all three paths of the limit (none, scaled, cut), and so do those of 2a7a41 and ab60de. Rounded strictly as iOS's module
+says, 8 % of the pixels would be one step off the live program; without any half (as `e9_matrix`) it is off as well. Fields it needed beyond `fdec.py`:
+- **bit 42: the 16 of the result register's number.** Ours: every register from 16 to 31, 103 such values, 99 of them read later.
+- **Reciprocal** (low byte `1a`/`9a`): result register in bits 7, 8, 16, 20, source in 9, 13, 19, 22; captures of ours have both the same and two different ones. A second word `80000220`: only if the
+  last compare held [reading: live programs, and `e9_matrix`].
+- **A register pair in A and a half in C, result one half:** adds all three. Whether it rounds in between is not known: 2 to 3 % of the pixels depend on it, so only a program with the same groups is safe.
+- Two more, in live programs alone so far [readings]: bank bits 1 0 with the third set (A 30, B 34, C 36) is the value a testing move hands on; operation bits 17 and 49 is that move, asking > 0.
+
+**capmat, read (28 shaders, 2026-12-24, predictions d21e0e32.. unchanged).** The frozen bar was not met, because the first reader read nothing; a second reader, changed after the captures were seen,
+gives 180 of 180 for all, arith and live (one program, 182 words), and says no to f32 and to a matrix stored as floats, and to the changed bits. That is enough to put the program into the compiler, not
+to count it as shown: the shadow run is its proof.
+- *First reading, with the reader the predictions were frozen with:* 28 of 28 "not read". **By that reading no form met the bar**, and none was compared. The reader took the packed constants for what
+  the program reads; the vendor makes f32 of them in a program per draw (scale, the four rows' 16 numbers, limit, last scale), and only the last row stays packed. `gencapmat.py read --first` repeats it.
+- *Second reading, with the reader changed after the captures were seen:* `all`, `arith` and `live` give the live program's bits in 180 of 180 cases on the three paths. They are one program, 182 words.
+  Their parts too (none, scale, cut: 60 of 60), and `_red` (ab60de's channel, 180 of 180). `f32`: 69 of 180. `_c`, the matrix as 20 floats: 83 of 180. Not read still: every `_x`, `_col`, `all_none`.
+- *That the changed reader does not say yes to everything:* one bit of an operand or a result changed in each of the 67 float groups: 27 do not run, 39 are told apart, one passes, rightly (it names the
+  other copy of the same word). No other constant may stand in any register it takes.
+- **So what makes the vendor add halves here is that the matrix is stored in halves**, not how the roundings are written: with floats in the buffer it adds in f32, whatever the shader says.
+**The bar of its shadow run, written before any run (2026-12-24).** Our program in place of 89802d's, shadow mode, no other new program in the same run:
+- at least 100 draws with it, in at least 20 passes; every one of those passes EQUAL; no hang, no lost work;
+- at least one of those passes changes pixels where such a draw lies, and at least two different matrices occur (else only that one matrix is shown, and it is written so).
+- Of the three paths of the limit only those that occur count as shown: the halves at 136 and 138 of buffer 1 are to be written down for each draw. A path that does not occur stays "not shown".
+One pass that differs: the program goes back to refused, whatever the others say. Fewer draws or passes: not decided, neither way.
+
+**In the compiler (`compiler/src/matrixfrag.rs`, not called, not drawn).** The captured program from named fields, its constants in a parameter. With the vendor's places every bit is the captured one;
+with our draws' (the texture's pair in registers 0 and 1, one block of 25 words from register 2 on) 33 of the 83 groups name another register for a constant and the texel its pair and its bias, and
+nothing else differs: a test compares group by group, and any other difference fails it by the group's number. Run on the 180 cases with the block made from the buffer's bytes: the live program's bits
+in 180 of 180. The function is held to 89802d's by the mark of its operations, and the 25 places it reads are the block's, by test.
+Two fields this needed, both in the sample group: the bias's shared register (word 1, bits 10, 8, 11, 6, 12, 13: 345 captures, 18 registers), and the pair's (word 0: image 20, 11, 7, 9, sampler 19, 14, 8,
+10, and 27 with 30 for 16 of both: 404 captures, seven places).
