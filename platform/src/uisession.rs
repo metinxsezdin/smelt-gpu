@@ -1924,6 +1924,8 @@ pub(crate) mod tests {
     impl World {
         /// How many slots' address spaces have the memory at `p` now.
         pub(crate) fn wraps(&self, p: usize) -> usize { self.ranges.iter().filter(|r| r.0 == p).count() }
+        /// How often the kernel was asked for this.
+        pub(crate) fn made(&self, group: u32, func: u32) -> usize { self.kinds.iter().filter(|k| **k == (group, func)).count() }
         const ALIGN: usize = 0x4000;
         fn give_back(p: usize, n: usize) {
             // SAFETY: allocated in `Fake::map` with this layout, and taken out of `memory` by the caller.

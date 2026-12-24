@@ -100,7 +100,7 @@ mod tests {
     use crate::uipass::{self, Outside, Ui};
     use crate::uipool;
     use crate::uisession::tests::{at, kicker};
-    use crate::uisession::{Beside, Settings, TestMaker};
+    use crate::uisession::{Beside, Job, Settings, TestMaker};
 
     /// Memory of iOS's: whole pages, and who holds it.
     fn block(number: u64, len: usize) -> (Arc<HostRegion>, std::sync::Weak<()>) {
@@ -145,7 +145,7 @@ mod tests {
         let need = few.iter().map(|u| u.buffers.iter().map(|b| b.len().next_multiple_of(0x1000) + 0x3000).sum::<usize>()).max().unwrap();
         let (blocks, held): (Vec<_>, Vec<_>) = [11, 12].map(|n| block(n, (need + 0x10_0000).next_multiple_of(0x4000))).into_iter().unzip();
         const APART: u64 = 0x800_0000;
-        let (mut dice, mut jobs, mut smaller) = (Dice(0x5151_1234_9abc_def1), 0, 0);
+        let (mut dice, mut jobs, mut smaller, mut last) = (Dice(0x5151_1234_9abc_def1), 0, 0, None);
         for round in 0..12u64 {
             for (i, ui) in few.iter().enumerate() {
                 let full = like(ui, dice.of(512), &mut dice);
@@ -171,7 +171,12 @@ mod tests {
                 let c = uipool::copied(|| other.anew(&base, &k, &pipes, &full, None, &copied)).unwrap();
                 let bytes = |s: &smelt_cmd::snap::Snapshot| s.bufs.iter().map(|b| b.words.len()).sum::<usize>();
                 smaller += (bytes(&f.job.snap) < bytes(&c.job.snap)) as u32;
-                k.exec.run_ui_beside(&m.desc, &m.job.snap, Some(0x5a), None, Beside { ta: &m.ta, textures: &given, ..Beside::default() }).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let t = k.exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: Some(0x5a), before: None, after: &[], anew: false, changes: uipool::changes(&m.job.snap), source: None, onto: None, unordered: false,
+                    beside: Beside { ta: &m.ta, textures: &given, ..Beside::default() } }).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                k.exec.ui_kick(t, None).unwrap();
+                k.exec.ui_wait(t).unwrap();
+                // The one before keeps its slot until now, so that the two take turns.
+                if let Some(t) = last.replace(t) { k.exec.ui_release(t) }
                 {
                     let mut w = w.lock().unwrap();
                     let kick = w.kicks.last_mut().unwrap();
@@ -195,7 +200,9 @@ mod tests {
         let c = maker.shelf.counts.borrow();
         println!("RINGS {jobs} jobs, {smaller} of them smaller than with their buffers in them; {}", maker.shelf.line());
         assert!(jobs > 30 && smaller == jobs && c.patched > 20 && !maker.shelf.over);
-        // Two blocks, two slots.
+        if let Some(t) = last { k.exec.ui_release(t) }
+        // Two blocks, two slots; and none was mapped a second time.
+        assert_eq!(w.lock().unwrap().made(22, 0), 4 + 2, "besides each slot's own target");
         let wraps: usize = blocks.iter().map(|b| w.lock().unwrap().wraps(b.ptr() as usize)).sum();
         assert_eq!(wraps, 4);
         drop((blocks, few));

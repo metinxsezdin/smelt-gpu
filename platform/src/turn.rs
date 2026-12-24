@@ -691,9 +691,13 @@ mod tests {
             (end, std::mem::take(&mut seen.lock().unwrap().order))
         };
         let new = |last| Fake { drew: false, last, ..side(&seen) };
-        let (one, two) = if crate::uisession::on() { ("import 40", "import 30") } else { ("import 30", "import 40") };
-        let rest = ["still ours", one, two, "still ours"];
-        let starts = |order: &[String], first: &[&str]| { let want: Vec<&str> = first.iter().chain(&rest).copied().collect(); assert_eq!(order[..want.len()], want, "{order:?}") };
+        // A session keeps a source mapped, so only the first job imports it; the target every time. Nothing is imported before the pictures were asked for once.
+        let starts = |order: &[String], first: &[&str]| {
+            assert!(order.iter().position(|o| o.starts_with("import")) > order.iter().position(|o| o == "still ours") && order.contains(&"kick".to_string()), "{order:?}");
+            let order: Vec<&str> = order.iter().map(|o| &**o).filter(|o| !o.starts_with("import")).collect();
+            let want: Vec<&str> = first.iter().chain(&["still ours", "still ours"]).copied().collect();
+            assert_eq!(order[..want.len()], want, "{order:?}")
+        };
         let (end, order) = go(&new(Some(true)));
         assert_eq!(end, End::Drawn);
         starts(&order, &["commit", "read", "take"]);
