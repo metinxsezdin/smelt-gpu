@@ -703,3 +703,40 @@ Shadow run, library 678bb734 (own-vert 9b4741c), `SMELT_UI_VERT=5`, session, at 
 3. I had put path rect's and path cubic's varyings down as without perspective in my test; live they are plain smooth ones (`00000003`, `00000006`). The code took both kinds, so nothing came of it.
 4. pred6b's "path_blit alone could be proven today" (said to the coordinator beside it, not in the file) was wrong for the same reason as 2.
 5. Q1 to Q3 name runs at levels 3, 4 and 5; with this library only level 5 was run.
+
+## 2026-12-24: the fragment programs of the path shapes (`compiler/src/pathfrag.rs`)
+
+Attachments: colour 0 BGRA8, 1 RGBA16F, 2 R32F. Shares are of run1's 135,490 binds. Live programs: uicache2; the draws in our dumped passes have the same words (path_clear 10, attachment_clear 13,
+path_rect 10, path_cubic 9, path_blit 9 and 1).
+
+| Function | Binds | Share | Live words | What it needs | Now |
+|---|---|---|---|---|---|
+| `path_clear` | 6,182 | 4.6 % | 4 | colour 2 written alone | the vendor's words |
+| `attachment_clear` | 230 | 0.2 % | 5 | colour 1 written alone | the vendor's words |
+| `path_rect` | 6,166 | 4.6 % | 19 | pixel y, colour 2 added to | the vendor's words |
+| `path_cubic` | 6,182 | 4.6 % | 64 | the same with x and y, a select | a program of our own, 62 words |
+| `path_blit` into colour 0 | 6,182 | 4.6 % | 62 | halves, a value of the draw, two targets | refused; package `cappath` |
+| `path_blit` into colour 1 | 0 | - | 49 | the same without the value | refused; package `cappath` |
+
+None discards, none has coverage of its own.
+
+**Read, from captures of ours, and right for iOS's programs too:**
+- The pair group (y and x of the pixel, or x and y) `43xxe1e0 xxxxxx3a/5a`: first register in bits 19, 41, 53, 18 (1, 2, 4, 8). Ours show 0, 2, 4, 5, 7, 14; iOS's cubic has 6. x first: bits 16 and 37;
+  y first: 17 and 38.
+- The start word of perspective inputs: their number in bits 10, 6, 11 (ours: 1, 2, 3, 4, 6; iOS: 3, 6).
+- The tile read's register: bits 12, 8, 13 (ours: 0, 1, 2, 3, 5; iOS: 6, 7). `isel::tile_read_word` takes bit 13 for the tile word's bit 2 instead. In the reads looked at (tile words 0 to 3) bit 13 goes with the
+  register alone; where the tile word's bit 2 stands is not known, so its words 4 to 7 should be refused.
+- Temporaries (second start word): registers in use, rounded up to an even number, at least 2 (54 of 54).
+- Scheduling, in the 56 programs of this shape (start, position, float groups, tile, write): bit 55 on the first float group, always; bit 65 on the group right before the first reader of an iterated
+  input (25 of 25; two more have no group there); bits 23 and 41 on the last group that touches register 0 before the tile is read into it (12 of 12); bit 23 besides on the last group before the write.
+  Outside this shape these bits say more, and are not explained.
+
+**path_rect** rounds the clamped length to half in iOS's function, the vendor's live program does not (nor does ours: `unrounded`). Run on numbers the live words are the function without that rounding
+in 4,000 of 4,000 cases.
+
+**path_cubic**: the vendor's order of its 24 groups stands in iOS's program alone, so it was not copied. Ours is scheduled by the rules above, every value in a register: 24 groups, 10 temporaries, as
+the vendor. A product used once is one operation with its sum, as in the vendor's. Both programs decoded by `fdec.py` and run on 20,000 random cases give the same bits in all of them. That is
+arithmetic on this Mac, not the GPU: four of its operand combinations (a clamped sum of two registers, and three fused forms) stand in no capture, only each field of them. **Not drawn yet.**
+
+**Mistakes on the way:** `801276aa` was first called iOS's alone; 55 captures of ours have it (only learn8 had been searched). Bit 65 was first read as "keeps place 1": 2,640 live groups said no.
+`fdec.py` passes over bits 23, 41 and 64 to 69 without a word: "every group decodes" does not mean that every bit is explained.
