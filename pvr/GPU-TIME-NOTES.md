@@ -13,7 +13,7 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
 5. **What costs is the gap, not the pass** [M for 8x9]. The same job costs 58 in a busy queue, 200 to 250 in a row from an idle GPU, and 360 to 570 alone (three rows, one of them not counted), from its call's return to its end. **A row of passes has to be kicked together** (section 7).
 6. **A Settings frame of ours, in a queue that never runs dry: 2.2 to 5.5 ms against his 7.1** [I]. With every pass waited for: some 8 to 13 ms more.
 7. The change of address space and iOS's three colours cost nothing; iDroid's barrier costs him 52 a pass [M, vkrows, vkrows2].
-8. The small levels of the blur chains as compute would save some 0.4 ms a frame at most (section 8) [I]: no longer pressing.
+8. The small levels of the blur chains as compute would save some 0.4 ms a frame at most, and a kernel's write rounds otherwise than a pass does (section 8): closed.
 
 **Expected before it was counted.** The first tables were looked at without an expectation written down: that rule was broken. For the matched pairs and the budget one was written first (`EXPECT.txt`), when the single medians had been seen:
 
@@ -260,8 +260,14 @@ dispatch: 53 to 101). *Not explained:* a single dispatch of 224x112 cost only 10
 4. *Bit for bit.* The rounding of a storage write against that of the tile's store. If they differ, the way is dead under our bar.
 5. *Order with the passes around it.* A compute kick has a check fence of its own; the next pass would hold back its 3D for it.
 
-**The first step, no submit of ours: `$PVRSP/capwrite`, built, not run** (source `pvr/capwrite/`). A kernel writes BGRA8 levels and a pass draws the same function; every byte is compared, among them all 16,384 half floats from 0 to 2 and the 255 places where a byte changes. In rows and in the driver's own layout, through a BGRA8 view and
-through an RGBA8 one, 1 to 6 dispatches. It answers 1, 2 and 4. With 0.4 ms at stake it is not pressing.
+**`$PVRSP/capwrite`, ran 2026-12-24** (source `pvr/capwrite/`; the vendor's driver, no submit of ours; 49 jobs: 6 PASS, the query among them, 12 DIFFERENT, 31 SKIP). A kernel and a pass write the same function, every byte compared.
+- **Where a kernel may write:** only through an RGBA8 view, only in the driver's own layout. Not through a BGRA8 view, and not into rows: so never into a shared target of iOS's, only into the chains in its heaps.
+- **The bytes:** the plain slopes are the same at all four sizes. The rest differs by 1 at most: 383 of 16,384 pixels (all half floats), 12,115 (the places where a byte changes), 517 to 821 in the chains of 512x224, 21 in 68x72's.
+- **By the bar the way is dead for bit for bit, unless the kernel rounds itself.** What the difference is, reckoned afterwards on paper: **the pass rounds its colour to half first, to the nearest, and then to the byte; the kernel's write goes from the full float to the byte.** That gives 383 of 383, and 8,128 of 8,128 in the one channel that was counted by itself; for all of the second picture 12,127
+  against 12,115, so 12 pixels are not explained. A kernel that rounds to half before it writes should then agree, and iOS's own program ends in halves anyway [S]. Not tried.
+- Six dispatches in one kick ran, and drew what two to five did but for that rounding.
+
+**Closed here.** Some 0.4 ms a frame does not pay for it as long as a row is kicked together. If somebody takes it up: the rounding first, by the same package with one line more in the kernel.
 
 ## 9. Not checked
 - What makes up his 240 a small pass in iOS: 78 the pass and 52 the barrier in vkrows; the rest (timestamps, other work beside it, the interruptions) is not taken apart.
