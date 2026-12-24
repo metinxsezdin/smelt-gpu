@@ -847,7 +847,7 @@ impl Session {
                 if self.kicks.len() == 64 { self.kicks.pop_front(); }
                 self.kicks.push_back((idle, f.kick_us));
                 s.state = State::Flying(t, f, read);
-                (s.waited_for, s.behind) = (asks, file);
+                (s.waited_for, s.behind) = (asks || ask.is_some(), file);
                 (s.jobs, s.used) = (s.jobs + 1, t);
             }
             Err(e) => return self.end(kmd(e)),

@@ -12,6 +12,8 @@
 //! An import lives as long as its job: `PvrExecutor::run_replay_to` maps each picture whole, waits for the job and unmaps it. A refused
 //! import, a hang or a late fence ends the executor for the process.
 
+pub mod row;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -1012,6 +1014,9 @@ pub(crate) mod tests {
         pub(crate) kicks: Vec<(Vec<u32>, Vec<u32>)>,
         /// In order: "wait", "import FD", "kick", "done END".
         pub(crate) order: Vec<String>,
+        /// If given: a fence is open until it was waited for (its descriptor is here then), and each submit says in `behind` whether the kernel was told of another's.
+        pub(crate) open: Option<std::collections::HashSet<i32>>,
+        pub(crate) behind: Vec<bool>,
         /// Descriptor whose mapping was taken down, and what had happened last in `order`.
         gone: Vec<(i32, String)>,
     }
@@ -1055,6 +1060,7 @@ pub(crate) mod tests {
                     };
                     log.kicks.push((cmd(offset_of!(InRender, cmd_ta), offset_of!(InRender, size_ta)), cmd(offset_of!(InRender, cmd_3d), offset_of!(InRender, size_3d))));
                     log.order.push("kick".into());
+                    log.behind.push(i32_at(offset_of!(InRender, check_fence)) != -1);
                 }
                 _ => {}
             }
@@ -1064,7 +1070,12 @@ pub(crate) mod tests {
         // SAFETY: the caller's contract.
         unsafe fn unmap(&self, ptr: *mut u8, size: usize) { unsafe { self.0.unmap(ptr, size) } }
         fn open_timeline(&self, name: &[u8; 32]) -> Result<i32, i32> { self.0.open_timeline(name) }
-        fn poll(&self, fd: i32, timeout_ms: i32) -> Result<bool, i32> { self.0.poll(fd, timeout_ms) }
+        fn poll(&self, fd: i32, timeout_ms: i32) -> Result<bool, i32> {
+            let r = self.0.poll(fd, timeout_ms);
+            if let (Some(open), Ok(true)) = (&mut self.2.lock().unwrap().open, &r) { open.insert(fd); }
+            r
+        }
+        fn status(&self, fd: i32) -> Option<i32> { self.2.lock().unwrap().open.as_ref().map(|o| o.contains(&fd) as i32) }
         fn close(&self, fd: i32) { self.0.close(fd) }
     }
 
@@ -1390,12 +1401,12 @@ pub(crate) mod tests {
     /// The CPU's hands on a target that a fake GPU draws into, or does not.
     #[derive(Default)]
     pub(crate) struct Hands {
-        seen: Option<Seen>,
+        pub(crate) seen: Option<Seen>,
         /// Marks a job leaves; the marks cannot be put.
         left: usize,
         no_marks: bool,
         /// What the target holds at each look: the last stays.
-        looks: RefCell<Vec<u8>>,
+        pub(crate) looks: RefCell<Vec<u8>>,
     }
     /// Everything of ours arrives.
     pub(crate) const CPU: Hands = Hands { seen: None, left: 0, no_marks: false, looks: RefCell::new(Vec::new()) };
@@ -1619,7 +1630,7 @@ pub(crate) mod tests {
         assert_eq!(go(&theirs), (2, Loaded { changed: 2, dropped: true }));
     }
 
-    struct Fake { drew: bool, gives: Result<(), String>, seen: Seen, ends: RefCell<Vec<TurnEnd>> }
+    pub(crate) struct Fake { pub drew: bool, pub gives: Result<(), String>, pub seen: Seen, pub ends: RefCell<Vec<TurnEnd>> }
     impl Turn for Fake {
         fn vulkan_drew(&self) -> bool { self.drew }
         fn wait(&self, _: Duration) -> Result<(), String> { self.seen.lock().unwrap().order.push("wait".into()); self.gives.clone() }
