@@ -43,6 +43,8 @@ planes = ["ui"]
 depth = ["ui"]
 # UI passes that sample an ASTC texture (MTLPixelFormatASTC_4x4_LDR, 204). Needs the iDroid change of `$PVRSP/hybrid/astc` in the tree above.
 astc = ["ui"]
+# Passes into targets of Vulkan's alone, drawn in a turn into a buffer of iDroid's and compared (`SMELT_LANDING=dry`). Needs the iDroid change of `$PVRSP/landing` in the tree above.
+landing = ["turn", "half"]
 
 [build-dependencies]
 # build.rs: the translator's name for the compiles kept on disk (src/uicache.rs).
@@ -57,7 +59,7 @@ reims-vgpu-vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/r
 # The pipelines' push blocks on the Mac (examples/ui_census.rs).
 metal2vulkan = { path = "/Users/ecemnurerdem/idroid-build/iDroid/work/src/metal2vulkan/crates/metal2vulkan" }
 
-# The system's Vulkan beside us, for examples/vk_wait.rs. The version iDroid's crates take.
+# The system's Vulkan beside us, for examples/vk_wait.rs and vk_land.rs. The version iDroid's crates take.
 [target.'cfg(target_os = "android")'.dev-dependencies]
 ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
 
@@ -75,6 +77,10 @@ required-features = ["ui"]
 
 [[example]]
 name = "vk_wait"
+required-features = ["ui"]
+
+[[example]]
+name = "vk_land"
 required-features = ["ui"]
 
 [[example]]
