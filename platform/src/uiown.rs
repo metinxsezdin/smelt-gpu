@@ -2149,7 +2149,7 @@ pub(crate) mod tests {
                 let (described, push) = (&ui.pipes[d.pipe].push, r.push.as_ref().unwrap());
                 let word = |binding, byte, len, high| BlockWord::Address { binding, byte, len, high };
                 let two = |byte| [word(7, byte, 65536, false), word(7, byte, 65536, true)];
-                let data = |block: Vec<BlockWord>| Data { at: 0, block, reg: 0, pair: None, noise: None, derives: false, numbers: vec![], format: None };
+                let data = |block: Vec<BlockWord>| Data { at: 0, block, reg: 0, pair: None, noise: None, derives: false, numbers: vec![], format: None, stated: false };
                 let block = [&[BlockWord::Bits(5)][..], &two(0), &[BlockWord::Bits(6)], &two(65536)].concat();
                 let w = data(block).words(d, &ui, described, push).unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!((w.len(), w[0], w[3]), (6, 5, 6));
