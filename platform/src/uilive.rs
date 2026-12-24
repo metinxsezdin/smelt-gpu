@@ -496,11 +496,14 @@ enum Turn {
     Taken,
 }
 
-/// A pass whose copies never came this far gives its turn back after this long (its hand-over was dropped).
-const GIVEN_FOR: Duration = Duration::from_secs(2);
+/// A turn whose pass never came to our thread is taken back after this long: the hook drops a pass where the executor's queue is full, and tells nobody. If it comes after all,
+/// it is let go, and Vulkan with it.
+const GIVEN_FOR: Duration = Duration::from_secs(1);
+/// So long a request for what a pass loads stands.
+const ASKED_FOR: Duration = Duration::from_secs(2);
 /// The longest wait for a pass's copies.
 const COPY_FOR: Duration = Duration::from_secs(2);
-/// Jobs into iOS's own image that are dumped before they go.
+/// Dry jobs into iOS's own image that are dumped before they go.
 #[cfg(feature = "turn")]
 const INTO_DUMPS: u32 = 3;
 /// Pictures that came out equal kept in the dump.
@@ -588,6 +591,8 @@ struct State {
     before: BTreeMap<(u64, u64, u64), (Instant, Instant)>,
     /// The counts at the last submit: submits, passes seen, passes that waited; and from which pass on a standstill is named ([`State::stands`]).
     since: (u32, u64, u64, u64),
+    /// Turns nobody took ([`Ui::state`]).
+    taken_back: u64,
     /// Why there is no submit any more; the first wins.
     over: Option<String>,
     /// It was a hang or a fault: the hook is to turn itself off.
@@ -624,12 +629,19 @@ macro_rules! say { ($($t:tt)*) => { eprintln!("smelt-hybrid: ui: {}", format_arg
 impl Ui {
     fn new(settings: Settings, sampled: Sampled, worker: Sender<Message>) -> Ui {
         let counts = Counts { seen: 0, submitted: 0, equal: 0, different: 0, worst: (0, 0), waiting: 0, enough: 0, refused: BTreeMap::new() };
-        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: BTreeMap::new(), since: (0, 0, 0, STANDS), ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), prints: vec![], equal_prints: Default::default(), own_pixels: Default::default(), vain: Default::default(), barred_prints: Default::default(), turns: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
+        let state = State { turn: Turn::Idle, compiles: vec![], queue: Default::default(), shapes: BTreeMap::new(), counts, equal_clears: [0; 2], before: BTreeMap::new(), since: (0, 0, 0, STANDS), taken_back: 0, ours: None, vulkan_waits: false, equal_shapes: Default::default(), equal_in_place: Default::default(), equal_dry: Default::default(), prints: vec![], equal_prints: Default::default(), own_pixels: Default::default(), vain: Default::default(), barred_prints: Default::default(), turns: Default::default(), barred: Default::default(), over: None, fault: false, one_level: false, said: None };
         Ui { settings, sampled, state: Mutex::new(state), worker: Mutex::new(worker) }
     }
 
+    /// Our state. A turn that was given and that nobody took within [`GIVEN_FOR`] is taken back here, where whoever wants to know anything comes by.
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        let mut s = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Turn::Given(seq, at) = s.turn && at.elapsed() > GIVEN_FOR {
+            (s.turn, s.vulkan_waits) = (Turn::Idle, false);
+            s.taken_back += 1;
+            say!("the turn of pass {seq} is taken back: nothing of it came to our thread for {:.1} s ({} times)", at.elapsed().as_secs_f32(), s.taken_back);
+        }
+        s
     }
 
     fn send(&self, m: Message) -> bool {
@@ -710,11 +722,7 @@ impl Ui {
             return false;
         }
         let mut ready = true;
-        let free = match s.turn {
-            Turn::Idle => true,
-            Turn::Given(_, at) => at.elapsed() > GIVEN_FOR,
-            Turn::Taken => false,
-        };
+        let free = s.turn == Turn::Idle;
         // Our thread would compile first, with draws of Vulkan's own, while Vulkan waits for our thread.
         let later = s.vulkan_waits && !free;
         for q in &p.pipelines {
@@ -761,7 +769,7 @@ impl Ui {
             s.counts.waiting += 1;
             // The runtime copies level 0 alone.
             if ready && free && p.level == 0 {
-                s.before.retain(|_, (_, last)| last.elapsed() < GIVEN_FOR);
+                s.before.retain(|_, (_, last)| last.elapsed() < ASKED_FOR);
                 let now = Instant::now();
                 s.before.entry((p.width as u64, p.height as u64, p.format)).or_insert((now, now)).1 = now;
             }
@@ -829,7 +837,7 @@ impl Ui {
     pub fn before(&self, width: u64, height: u64, format: u64) -> bool {
         let s = self.state();
         self.settings.load && s.over.is_none() && s.equal_clears[(format == RGBA16F) as usize] > 0 && s.turn == Turn::Idle
-            && s.before.get(&(width, height, format)).is_some_and(|(_, last)| last.elapsed() < GIVEN_FOR)
+            && s.before.get(&(width, height, format)).is_some_and(|(_, last)| last.elapsed() < ASKED_FOR)
     }
 
     fn take(&self, pass: &PassView) -> Result<(), No> {
@@ -1023,7 +1031,7 @@ impl State {
         say!("summary: seen {} submitted {} equal {} different {} (worst {} pixels, off by {}); waiting {} enough {}; pipelines {} compiled {} refused {} asked; refused {}",
             c.seen, c.submitted, c.equal, c.different, c.worst.0, c.worst.1, c.waiting, c.enough, compiled.0, compiled.1, compiled.2,
             refused.iter().map(|(k, (n, d))| format!("{k} {n} [{}]", d.chars().take(100).collect::<String>())).collect::<Vec<_>>().join(", "));
-        say!("{}; {} passes waited since the last submit, {} passes ago", self.requests(), c.waiting - self.since.2.min(c.waiting), c.seen - self.since.1.min(c.seen));
+        say!("{}; {} passes waited since the last submit, {} passes ago; turns taken back {}", self.requests(), c.waiting - self.since.2.min(c.waiting), c.seen - self.since.1.min(c.seen), self.taken_back);
         if let Some(l) = self.turns.line() { say!("{l}") }
         if !self.equal_prints.is_empty() { say!("{}", self.proofs()) }
         self.said = Some((Instant::now(), key));
@@ -1043,7 +1051,7 @@ impl OffloadExecutor for UiExec {
         }
         if let Err(why) = self.0.take(pass) {
             let mut s = self.0.state();
-            s.turn = Turn::Idle;
+            (s.turn, s.vulkan_waits) = (Turn::Idle, false);
             s.refuse(why);
         }
         Ok(None)
@@ -1071,12 +1079,19 @@ struct Worker {
     look: fn(i32, u64) -> Option<Vec<u8>>,
     #[cfg(feature = "turn")]
     cpu: &'static (dyn crate::uishared::Cpu + Sync),
+    /// The pipelines found as they were placed, with this stamp of the placed programs ([`Programs::stamp`](crate::manydraws::Programs::stamp)): it is another whenever a
+    /// block comes or goes, and none is ever written again, so until then they are.
+    #[cfg(feature = "turn")]
+    as_placed: (u64, std::collections::BTreeSet<usize>),
     /// Passes drawn in Vulkan's stead, or that may have been.
     #[cfg(feature = "turn")]
     drawn: std::cell::Cell<u32>,
     /// Jobs into iOS's own image that were dumped.
     #[cfg(feature = "turn")]
     intos: std::cell::Cell<u32>,
+    /// How the passes drawn are like the ones before.
+    likes: crate::uilike::Likes,
+    likes_said: Option<Instant>,
     /// Pipelines in a row whose every grab was lost.
     lost: u32,
     /// Since then: grabs asked for all the same, and the pass from which the next may be. `grabbed`: the compile asked for last had a grab.
@@ -1294,7 +1309,7 @@ impl Worker {
                 Message::Pass(t) => {
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pass(&t)));
                     let mut s = ui.state();
-                    s.turn = Turn::Idle;
+                    (s.turn, s.vulkan_waits) = (Turn::Idle, false);
                     match r {
                         Ok(Ok(())) => {}
                         Ok(Err(why)) => {
@@ -1384,6 +1399,15 @@ impl Worker {
         s.compiles.retain(|(_, c)| !matches!(c, Compile::Done(i) if old.iter().any(|o| o.1 == *i)));
         old.iter().for_each(|o| s.prints[o.1] = None);
         s.forget();
+    }
+
+    /// Counts how the pass is like the ones before, and says so now and then.
+    fn like(&mut self, p: &Plan, buffers: &[Arc<Vec<u8>>]) {
+        self.likes.see(p, buffers);
+        if self.likes_said.is_none_or(|at| at.elapsed() > Duration::from_secs(10)) {
+            self.likes_said = Some(Instant::now());
+            for l in self.likes.lines() { say!("{l}") }
+        }
     }
 
     /// [`wait_levels`], and what a copy of level 0 alone tells of the hook: no pass with levels is asked for again.
@@ -1558,6 +1582,7 @@ impl Worker {
                 large = from > 0 && n > from;
             }
         }
+        self.like(p, &buffers);
         if d.pixels > 0 && earlier.is_some_and(|b| changed(b, &ours, pixel) == 0) {
             say!("submit {n}: DROPPED: smelt's picture is the earlier one in every pixel, though the fence came: the GPU drew nothing (REVIEW-INTO.md, A1)");
         }
@@ -1646,6 +1671,17 @@ impl Worker {
         Ok(())
     }
 
+    /// Whether pipeline `i` lies in our list as when it got this print. Once found so it is asked again only when a program was placed or went: nothing else writes a
+    /// block. Vulkan may be waiting already, and a few hundred microseconds for each pipeline are much of a turn (step4d).
+    #[cfg(feature = "turn")]
+    fn still_placed(&mut self, i: usize, placed: uipass::Print) -> bool {
+        let stamp = self.pipes.programs.stamp;
+        if self.as_placed.0 != stamp { self.as_placed = (stamp, Default::default()) }
+        let good = self.as_placed.1.contains(&i) || self.pipes.print(&self.made[i]) == Some(placed);
+        if good { self.as_placed.1.insert(i); }
+        good
+    }
+
     /// A pass with a turn: Vulkan waits behind it, or before it, so nothing of it is copied.
     #[cfg(feature = "turn")]
     fn in_turn(&mut self, t: &Taken, turn: &offload::SharedTurn) -> Result<(), No> {
@@ -1657,11 +1693,9 @@ impl Worker {
         // What the proofs are of must still be in our list, word for word (not: in the slots' memory). Asked before Vulkan comes.
         let mut prints = std::collections::BTreeSet::new();
         for (k, &i) in t.pipes.iter().enumerate() {
-            let now = self.pipes.print(&self.made[i]);
-            let mut s = ui.state();
-            let Some(placed) = s.prints.get(i).copied().flatten() else { return no("turn-unproved", format!("pipeline {k} is not where it was placed")) };
-            if now != Some(placed) {
-                s.end(format!("pass {} {}: the programs of its pipeline {k} are not as they were placed", t.seq, p.shape), true);
+            let Some(placed) = ui.state().prints.get(i).copied().flatten() else { return no("turn-unproved", format!("pipeline {k} is not where it was placed")) };
+            if !self.still_placed(i, placed) {
+                ui.state().end(format!("pass {} {}: the programs of its pipeline {k} are not as they were placed", t.seq, p.shape), true);
                 return no("turn-changed", "a placed program changed");
             }
             prints.insert(placed);
@@ -1670,8 +1704,10 @@ impl Worker {
         let samplers = p.samplers.iter().map(|(s, f)| sampler(self.words, s, *f)).collect::<Result<Vec<_>, _>>()?;
         let made = &self.made;
         // Read as Vulkan waits: the commit has brought the buffers up to date.
+        let read = std::cell::RefCell::new(None);
+        let bytes = || crate::turn::buffers(&t.record, p).inspect(|b| { read.replace(Some(b.clone())); });
         let describe = || Ok(uipass::Ui { width: p.width, height: p.height, format: p.format, load: p.load, undefined: p.undefined, clear: p.clear, pipes: t.pipes.iter().map(|&i| made[i].clone()).collect(),
-            draws: p.draws.clone(), buffers: crate::turn::buffers(&t.record, p)?, textures: crate::turn::textures(&t.record, p)?, samplers: samplers.clone() });
+            draws: p.draws.clone(), buffers: bytes()?, textures: crate::turn::textures(&t.record, p)?, samplers: samplers.clone() });
         let m = Maker { kicker: &self.kicker, base: &self.base, pipes: &self.pipes, reload: self.reload.as_ref() };
         let mut count = |what: &str| {
             let mut s = ui.state();
@@ -1702,8 +1738,9 @@ impl Worker {
                 if !dry {
                     self.drawn.set(self.drawn.get() + 1);
                 }
-                // On disk before the first ones go: a hang may take the phone down. Whether there is time left is asked once more after it.
-                if intos.get() < INTO_DUMPS {
+                // On disk before the first ones go: a hang may take the phone down. Whether there is time left is asked once more after it. Dry ones alone: Vulkan waits for the
+                // disk, some 25 ms, and what is drawn in its stead was drawn dry before.
+                if dry && intos.get() < INTO_DUMPS {
                     intos.set(intos.get() + 1);
                     self.dump(&format!("into-{}", intos.get()), t, Some(&job.snap), &[]);
                 }
@@ -1713,6 +1750,8 @@ impl Worker {
             crate::turn::beside(&m, &t.record, p, &mut || describe(), &self.look, turn, &mut |_: &Prepared, pics: &Pictures| count(&format!("beside, {} textures in place", pics.textures.len())))
         };
         let (steps, waited) = crate::turn::steps();
+        // Vulkan has gone on: nobody waits for this.
+        if let Some(b) = read.take().filter(|_| n > 0) { self.like(p, &b) }
         if n > 0 {
             say!("submit {n}: turn: {steps}");
         }
@@ -1893,7 +1932,7 @@ pub fn install() {
     pipes.triangles = ui.settings.triangles.1;
     pipes.own = crate::uiown::from_env();
     pipes.vert = crate::uivert::from_env();
-    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, #[cfg(feature = "turn")] cpu: &crate::uishared::Phone, #[cfg(feature = "turn")] drawn: Default::default(), #[cfg(feature = "turn")] intos: Default::default(), lost: 0, probes: 0, probe_at: 0, grabbed: false, bad_dumps: 0, good_dumps: 0, equals: Default::default(), chains: Default::default() };
+    let worker = Worker { ui: Arc::clone(&ui), base, kicker, reload, pipes, made: vec![], used: vec![], grab, words: crate::vgrab_phone::read_words, look: crate::uishared::look, #[cfg(feature = "turn")] cpu: &crate::uishared::Phone, #[cfg(feature = "turn")] as_placed: Default::default(), #[cfg(feature = "turn")] drawn: Default::default(), #[cfg(feature = "turn")] intos: Default::default(), likes: Default::default(), likes_said: None, lost: 0, probes: 0, probe_at: 0, grabbed: false, bad_dumps: 0, good_dumps: 0, equals: Default::default(), chains: Default::default() };
     if let Err(e) = std::thread::Builder::new().name("smelt-ui".into()).spawn(move || worker.run(from)) {
         return say!("off: no thread ({e})");
     }
@@ -2043,10 +2082,12 @@ pub(crate) mod tests {
             #[cfg(feature = "turn")]
             cpu: &Sees,
             #[cfg(feature = "turn")]
+            as_placed: Default::default(),
+            #[cfg(feature = "turn")]
             drawn: Default::default(),
             #[cfg(feature = "turn")]
             intos: Default::default(),
-            lost: 0, probes: 0, probe_at: 0, grabbed: false, bad_dumps: 0, good_dumps: 0, equals: Default::default(), chains: Default::default() };
+            likes: Default::default(), likes_said: None, lost: 0, probes: 0, probe_at: 0, grabbed: false, bad_dumps: 0, good_dumps: 0, equals: Default::default(), chains: Default::default() };
         (w, ui, from)
     }
 
@@ -2713,6 +2754,24 @@ pub(crate) mod tests {
         assert_eq!(compile(&mut w), 0);
         assert_eq!(w.pipes.print(&w.made[0]), ui.state().prints[0]);
         assert!(ui.state().prints[0].is_some() && !ui.state().proved_by_copies(&one));
+        {
+            // A program that is not as it was placed is noticed the first time, and later as soon as any program was placed: placing is what once damaged one (step3h).
+            let print = ui.state().prints[0].unwrap();
+            let spoil = |w: &mut Worker| w.pipes.programs.blocks[0].1[0] ^= 1;
+            spoil(&mut w);
+            assert!(!w.still_placed(0, print) && !w.still_placed(0, print), "a no is not kept");
+            spoil(&mut w);
+            assert!(w.still_placed(0, print) && w.still_placed(0, print));
+            let place = |w: &mut Worker| { let like = w.made[0].compiled.places[0]; w.pipes.programs.place(like, vec![1, 2, 3, 4]).unwrap() };
+            let stamp = w.pipes.programs.stamp;
+            place(&mut w);
+            assert!(w.pipes.programs.stamp != stamp && w.still_placed(0, print));
+            spoil(&mut w);
+            place(&mut w);
+            assert!(!w.still_placed(0, print), "noticed with the next program that is placed");
+            spoil(&mut w);
+            assert!(w.still_placed(0, print));
+        }
         ui.state().equal(&one.shape, &[0], &[SHOWN]);
         ui.state().equal_in_place.insert("x".into());
         assert!(ui.state().proved_by_copies(&one));
@@ -2804,6 +2863,171 @@ pub(crate) mod tests {
                 }
             }
             assert!(drawn.iter().all(|&n| n >= 2), "proved {proved}: {drawn:?}, {:?}", ui.state().counts);
+        }
+    }
+
+    /// A pass that had its turn and never came to our thread (step4e: the executor's queue was full) takes nobody else's: what a pass loads is copied for the next one, which is drawn.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_turn_nobody_took_is_given_back() {
+        use crate::uishared::tests::case;
+        let Some(mut c) = case(100, 36, 128) else { return println!("SKIP: no pm4 or grabs") };
+        c.load();
+        let (to, _from) = std::sync::mpsc::channel();
+        let ui = Ui::new(Settings { most: 99, each: 99, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false }, sampled, to);
+        {
+            let mut s = ui.state();
+            s.compiles = vec![(c.rec.pipelines[&9].clone(), Compile::Done(0))];
+            s.prints = vec![Some([1; 32])];
+            s.equal_clears[0] = 1;
+        }
+        let after = c.rec.after.clone();
+        let mut pass = |seq: u64| { c.rec.before = if ui.before(100, 36, 80) { after.clone() } else { None }; ui.turned(seq, &c.rec, false).is_some() || ui.after(seq, &c.rec) };
+        assert!(!pass(1) && pass(2), "the first asks, the second is copied");
+        // Its record is lost on the way. While it may still come, nothing else goes.
+        assert!(!pass(3) && !pass(4));
+        ui.state().turn = Turn::Given(2, Instant::now().checked_sub(Duration::from_secs(3)).unwrap());
+        assert!((5..=8).any(&mut pass), "{:?}", ui.state().turn);
+    }
+
+    /// However a turn ends, before our thread took it or after, our state is free again, and Vulkan goes on. Through the real thread, with iDroid's own turns.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn every_end_of_a_turn_gives_it_back() {
+        use crate::uishared::tests::{case, kicker};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        /// How long Vulkan takes to come: at once, never, or not at all, for the device is gone.
+        struct Events(Result<bool, String>, AtomicBool);
+        impl offload::TurnEvents for Events {
+            fn wait_done(&self, most: Duration) -> Result<bool, String> {
+                if self.0 == Ok(false) { std::thread::sleep(most.min(Duration::from_millis(20))) }
+                self.0.clone()
+            }
+            fn leave_out(&self) {}
+            fn go_on(&self) { self.1.store(true, Ordering::SeqCst) }
+            fn as_any(&self) -> &dyn std::any::Any { self }
+        }
+        let (Some(c), Some((_, found))) = (case(100, 36, 128), fixed()) else { return println!("SKIP: no pm4 or grabs") };
+        let (k, _) = kicker(&c.dir, &c.base, &c.sizes(), false);
+        let settings = Settings { most: 99, each: 99, load: false, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false };
+        let (mut exec, ui) = start(k, base().unwrap().1, found, settings);
+        let mut seq = 0;
+        assert_eq!(offer(&mut exec, &mut seq, &c.rec), Ok(None));
+        let shape = plan(&c.rec, sampled).unwrap().shape;
+        let old = || Instant::now().checked_sub(GIVEN_FOR + Duration::from_millis(10)).unwrap();
+        let idle = |what: &str| {
+            let until = Instant::now() + Duration::from_secs(30);
+            while ui.state().turn != Turn::Idle { assert!(Instant::now() < until, "{what}: {:?}", ui.state().turn); std::thread::sleep(Duration::from_millis(2)); }
+            assert!(!ui.state().vulkan_waits && ui.state().over.is_none(), "{what}: {:?}", ui.state().over);
+        };
+        for (round, what) in ["comes", "never comes", "fails", "its buffer ends", "refused by the hook", "never handed over", "comes too late", "taken twice"].into_iter().cycle().take(16).enumerate() {
+            {
+                let mut s = ui.state();
+                (s.barred, s.barred_prints) = Default::default();
+                s.equal(&shape, &[0], &[SHOWN]);
+            }
+            seq += 1;
+            let events = Arc::new(Events(match what { "never comes" => Ok(false), "fails" => Err("gone".into()), _ => Ok(true) }, AtomicBool::new(false)));
+            let turns = offload::Turns::new(Duration::from_millis(if what == "never comes" { 300 } else { 60_000 }), true);
+            let mut rec = c.rec.clone();
+            (rec.after, rec.before) = (None, None);
+            rec.textures.values_mut().for_each(|t| t.late = None);
+            let id: offload::TurnBufferId = Arc::new(0u8);
+            let turn = turns.give(seq, &rec, (true, true), &id, &|| Ok(events.clone() as _), &|n, r, a| ui.turned(n, r, a)).unwrap_or_else(|| panic!("round {round}, {what}: no turn, {:?}", ui.state().turn));
+            assert!(matches!(ui.state().turn, Turn::Given(n, _) if n == seq));
+            let view = |rec: PassRecord| PassView { record: Some(Arc::new(rec)), seq, width: 100, height: 36, format: 80, bytes_per_pixel: 4 };
+            let back = ui.state().taken_back;
+            match what {
+                // iDroid asked, and then had none to give: it comes back with the same pass.
+                "refused by the hook" => { drop(turn); ui.after(seq, &c.rec); }
+                "never handed over" | "comes too late" => {
+                    turn.cell().encoded();
+                    ui.state().turn = Turn::Given(seq, old());
+                    assert!(ui.state().turn == Turn::Idle && ui.state().taken_back == back + 1, "{what}");
+                    if what == "comes too late" {
+                        rec.turn = Some(turn);
+                        exec.try_pass(&view(rec)).unwrap();
+                        assert!(ui.state().turn == Turn::Idle);
+                    } else { drop(turn) }
+                }
+                _ => {
+                    turn.cell().encoded();
+                    if what == "its buffer ends" { turn.cell().fail("its command buffer ended") }
+                    rec.turn = Some(turn);
+                    let view = view(rec);
+                    exec.try_pass(&view).unwrap();
+                    if what == "taken twice" { exec.try_pass(&view).unwrap(); }
+                }
+            }
+            idle(what);
+            if what != "refused by the hook" {
+                let until = Instant::now() + Duration::from_secs(30);
+                while !events.1.load(Ordering::SeqCst) { assert!(Instant::now() < until, "{what}: Vulkan still waits"); std::thread::sleep(Duration::from_millis(2)); }
+            }
+        }
+    }
+
+    /// Passes that end, are handed over, lost, finished and come too late in any order: a turn is never out for longer than its time, and every pass is drawn again and again.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn no_order_of_events_keeps_a_turn() {
+        use crate::uishared::tests::case;
+        let mut passes = Vec::new();
+        for (w, h, row, load) in [(100, 36, 128, true), (300, 300, 320, true), (100, 36, 128, false)] {
+            let Some(mut c) = case(w, h, row) else { return println!("SKIP: no pm4 or grabs") };
+            if load { c.load() }
+            passes.push(c.rec);
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut any = |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x % n };
+        for run in 0..20 {
+            let (to, from) = std::sync::mpsc::channel();
+            let ui = Arc::new(Ui::new(Settings { most: 9999, each: 9999, load: true, dump: None, triangles: (0, 1000), from: 0, mips: false, turn: Some(true), dry: true, into: 0, half: false }, sampled, to));
+            let mut exec = UiExec(ui.clone());
+            {
+                let mut s = ui.state();
+                s.compiles = vec![(passes[0].pipelines[&9].clone(), Compile::Done(0))];
+                s.prints = vec![Some([1; 32])];
+                s.equal_clears[0] = 1;
+            }
+            // What was given and is still on its way, and whether our thread has one.
+            let (mut out, mut working, mut drawn): (Vec<(u64, usize)>, bool, [u32; 3]) = (vec![], false, [0; 3]);
+            for step in 0..600u64 {
+                match any(8) {
+                    0..4 => {
+                        let k = any(3) as usize;
+                        let r = &mut passes[k];
+                        let (w, h) = (r.textures[&1].width, r.textures[&1].height);
+                        r.before = if r.colors[0].load == LOAD && ui.before(w, h, 80) { r.after.clone() } else { None };
+                        if ui.after(step, r) {
+                            assert!(!working, "run {run}, step {step}: two at once");
+                            out.push((step, k));
+                        }
+                    }
+                    // Handed over: maybe one that was taken back meanwhile.
+                    4 | 5 if !out.is_empty() => {
+                        let (seq, k) = out.remove(any(out.len() as u64) as usize);
+                        let mine = matches!(ui.state().turn, Turn::Given(n, _) if n == seq);
+                        exec.try_pass(&PassView { record: Some(Arc::new(passes[k].clone())), seq, width: 100, height: 36, format: 80, bytes_per_pixel: 4 }).unwrap();
+                        if mine {
+                            assert!(ui.state().turn == Turn::Taken && matches!(from.recv_timeout(Duration::from_secs(30)), Ok(Message::Pass(_))));
+                            (working, drawn[k]) = (true, drawn[k] + 1);
+                        }
+                    }
+                    // Our thread is done with it, as `Worker::run`.
+                    6 if working => { ui.state().turn = Turn::Idle; working = false; }
+                    // Time goes by; or a pass is lost.
+                    7 => {
+                        let mut s = ui.state();
+                        if let Turn::Given(n, at) = s.turn { s.turn = Turn::Given(n, at.checked_sub(GIVEN_FOR * 2).unwrap()) }
+                        drop(s);
+                        assert!(!matches!(ui.state().turn, Turn::Given(..)), "run {run}, step {step}");
+                        if any(2) == 0 { out.clear() }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(drawn.iter().all(|&n| n >= 3), "run {run}: {drawn:?}, {:?}", ui.state().counts);
         }
     }
 
