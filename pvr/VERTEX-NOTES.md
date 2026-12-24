@@ -715,8 +715,8 @@ path_rect 10, path_cubic 9, path_blit 9 and 1).
 | `attachment_clear` | 230 | 0.2 % | 5 | colour 1 written alone | the vendor's words |
 | `path_rect` | 6,166 | 4.6 % | 19 | pixel y, colour 2 added to | the vendor's words |
 | `path_cubic` | 6,182 | 4.6 % | 64 | the same with x and y, a select | a program of our own, 62 words |
-| `path_blit` into colour 0 | 6,182 | 4.6 % | 62 | halves, a value of the draw, two targets | refused |
-| `path_blit` into colour 1 | 0 | - | 49 | the same without the value | refused |
+| `path_blit` into colour 0 | 6,182 | 4.6 % | 62 | halves, a value of the draw, two targets | ours, 39 words (section below) |
+| `path_blit` into colour 1 | 0 | - | 49 | the same without the value | ours, 31 words |
 
 None discards, none has coverage of its own.
 
@@ -740,13 +740,8 @@ temporaries, as the vendor. A product used once is one operation with its sum, a
   cannot see a wait that is missing.
 - So every way a group follows another in it was looked for in 1,946 programs of ours and 262 of iOS's, with no scheduling bit on either: a compare right before its select 295 times in ours, a result
   read by the next group in ours in 5 of 7 kinds. A clamped fused result read by the next group (3 places) stands in iOS's alone, 18 times.
-- `cappath2` (`pvr/sh/gencapcub.py`, 51 shaders of ours, compile only, predictions 4cdd741c.., not run) asks for the three combinations named next.
-- Three operand combinations (a clamped difference of two registers, a clamped fused sum with C or A negative) stand in no capture of ours, only each field of them.
+- Three operand combinations stood in no capture of ours, only each field of them: read since, by `cappath2` (section below).
 - **Not drawn yet.** What would show it: a shadow run with this program switched on, for path blit carries colour 2 into colour 0. No capture package can.
-
-**path_blit** stays refused, and `cappath` (58 shaders of ours, compile only, predictions f7062ff4.., not run) does not finish it either. It asks for: the groups that round to half (`..ca 0000x8x0`),
-by register and number; the tile read into registers 4, 6 and 7; the writes of colour 0 and 2, and 1 and 2, at iOS's tile words. Unread behind it stay iOS's choice between two reads by a branch, its
-fetch for the other one, and the load of the scale through an address. Our program needs none of the three, but then its words are not the vendor's: it needs a drawn picture as the cubic does.
 
 **Relatives:** the only other one by name in uicache2 is `pathFragmentShader` (one target, a flat colour, 15 words): the general path's. `primitive_*`, `path_exterior` and `stroke_*` fragments are
 not in it, so there is no program of the vendor's to hold ours against.
@@ -763,3 +758,32 @@ Shadow runs, library 2324aa6c: set6 (level 6) 187 of 187 passes EQUAL, 1,034 of 
 - **It is the attachments.** In run1 every pipeline of RenderBox has MTLPixelFormat 105 as colour 1 (colour 0: 542, 80, 115, 65, 550), and nobody else has it. Our UI passes know (80), and (80, 115, 55):
   the logs refuse the rest as `ui-attachments`, with [(80), (105), (80)] as the example, 224 times in set7 and 323 in home1. `mask__vertex` comes with 542 as colour 0 alone.
 - So no screen can show level 7 until such passes are taken. More passes wait for format 542 as a texture (`ui-texture-format:542`): 3,904 in home1, 1,234 in set7.
+
+## 2026-12-24: cappath and cappath2 read; path_blit written
+Both ran on the phone, compile only, all shaders with bad=0, predictions unchanged (f7062ff4.., 4cdd741c..).
+
+**cappath (58), against its predictions**
+- WORDS, 3 of 4 right: of our own GLSL the vendor makes iOS's live `path_clear`, `attachment_clear` and `path_rect`, word for word. `path_cubic`: another order (62 words).
+- READ, 1 of 9 right: **the bar is missed.** The reader looked for one value multiplied by itself in registers, and the vendor hands one side on; so it saw nothing in 8. Read by hand the words name the
+  right register each time, but `tr_*` gave only registers 0 and 1. The blits read into 2, 4 and 5. `pathfrag` allows 0 to 5, and uses 5.
+- **The vendor drops every rounding to half between operations.** Each of 15 shaders with such roundings has its twin's words without them, in products, sums, clamps, inputs, tile reads and constants.
+  So "half-rounding" as a refusal for the live program's sake is a question of what the vendor really makes, as `path_rect` showed.
+- **The groups `..ca 00000800 80400034` are no roundings, as I had written, but reads of flat inputs.** Source register: bits 18, 22, 21; result: 9, 10, 23, 24; bit 11: a mark. The first group that reads a
+  result of mark 0 has bit 55, of mark 1 bit 56. 36 reads in `tr_1` to `tr_8` (sources 0 to 7, results 0 to 10); in iOS's two blits the fields put red, green, blue and alpha where they are packed.
+
+**path_blit** (`Shape::Blit`): s = |colour 2| held to 0..1, q = colour * s, colour 0 takes (q.rgb * g, q.a) or colour 1 takes q, colour 2 takes 0.
+- Made from fields, and meant to be the vendor's words for our own shader (`b0_ios` 39, `b1_ios` 31). Two pairs of write words are used whole.
+- The live programs are longer: they choose between two reads by a branch and load g through an address. Those groups stay unread, and are not needed. On 20,000 random cases each, run as decoded, the live
+  programs and ours pack the same four halves.
+- **Not drawn.** g comes from our own block here. Equal pictures in a shadow run have to show it, as for the cubic.
+
+**cappath2 (51), against its predictions:** VALUE 48 of 48 right: decoded and run on numbers each program is its GLSL, bit for bit. FORM, by combination, all on plain registers, all clamped:
+
+| Combination | Bar: 3 shaders, 3 sets of registers | |
+|---|---|---|
+| a*b - c, C negative | 16, 8 | right |
+| c - a*b, A negative | 16, 8 | right |
+| a - b, C negative | 4, 2 | **wrong** |
+
+The vendor writes a clamped difference mostly with the subtracted register in A, negative (12 shaders, 6 pairs). `path_cubic` had the other form once; it has the vendor's now, and `pathfrag` refuses
+the other. The program is another one by that: 62 words, sha256 165c5afb.., again the live program's bits in 20,000 of 20,000 cases.
