@@ -122,6 +122,8 @@ fn run() -> End<i32> {
         }
         let shows = shows(&pr);
         println!("trial: {kind:?}: R shows {shows:?}; against the new picture: {}", uireplay::shown(&new, &pr).0);
+        // Nothing orders S and R there: a half-drawn S says only that the two were drawn at once.
+        if shows == Shows::Neither && kind == Kind::None { return Err((6, "RESULT: SAYS NOTHING: NONE overlapped: R shows S half drawn; nothing more is sent".into())) }
         if shows == Shows::Neither || kind == Kind::Cpu && shows != Shows::New { return Err((5, format!("RESULT: {kind:?} shows {shows:?}: nothing more is sent"))) }
         Ok(shows)
     };
