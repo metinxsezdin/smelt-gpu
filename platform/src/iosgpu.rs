@@ -410,7 +410,7 @@ mod gpu {
             }
             let (mut desc, s) = self.patch_for(snap, false);
             let mut s = s.ok_or_else(|| Step::Refuse("ui-target: nothing to patch".into()))?;
-            desc.layout.geom_b = crate::kickopts::table(&mut s).map_err(Step::Refuse)?;
+            [desc.layout.geom_a, desc.layout.geom_b] = crate::kickopts::table(&mut s).map_err(Step::Refuse)?;
             if load {
                 crate::uipass::load_state(&mut s, &smelt_cmd::build::target_state(&desc).words).map_err(Step::Refuse)?;
             }

@@ -816,8 +816,9 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
     if let Some((class, why)) = over(&ui.draws, scissors_most(target, ui.format)) { return Err(format!("refused: {class}: {why}")) }
     if triangles > MAX_TRIANGLES_PER_PASS { Load::of(&ui.pipes, &ui.draws)?.fits()? }
     pass_limit_n(MAX_IOS_DRAWS_PER_PASS, ui.draws.len(), triangles.min(MAX_TRIANGLES_PER_PASS), target.0 as u64, target.1 as u64, 0).map_err(|e| format!("refused: ui-limit: {e:?}"))?;
-    if ui.draws.is_empty() {
-        return Err("refused: ui-empty: no draw".into());
+    // A clear alone. What it would load it would store again, and what nobody defined stays so: no job is made for those.
+    if ui.draws.is_empty() && (ui.load || ui.undefined || ui.depth.is_some() || !(ui.pipes.is_empty() && ui.buffers.is_empty() && ui.textures.is_empty() && ui.samplers.is_empty())) {
+        return Err("refused: ui-empty: no draw in a pass that does more than clear".into());
     }
     if ui.draws.iter().any(|d| d.topology == Topology::Lines) && (ui.depth.is_some() || !lines_alone(ui)) {
         return Err("refused: ui-lines: beside other draws or with a depth buffer: `parts` was not asked".into());
@@ -926,7 +927,8 @@ pub fn build_beside(base: &IosBase, pipes: &Pipes, ui: &Ui, reload: Option<&Relo
 
     // One end-of-tile program for the pass: all its pipelines must have colour 0 in the same word.
     let mut colour0 = ui.pipes.iter().zip(&used).filter(|(_, u)| **u).filter_map(|(p, _)| p.colour0);
-    let c0 = colour0.next().ok_or("refused: ui-tile: no compile shows where colour 0 lies in the tile")?;
+    // Without a pipeline nothing else says a word of the tile: the first, as in pm4.
+    let c0 = if ui.draws.is_empty() { 0 } else { colour0.next().ok_or("refused: ui-tile: no compile shows where colour 0 lies in the tile")? };
     if ui.format == RGBA8 && c0 != 0 {
         return Err("refused: ui-target-format: RGBA8 with other colours behind it".into());
     }
@@ -1036,9 +1038,11 @@ pub fn parts(ui: &Ui) -> Result<Option<Vec<Ui>>, String> {
     }).collect()))
 }
 
-/// Bits of 3D +0x44 and +0x48: off in every render of lines the vendor made (capui2, capui7, capui8), on in every other of one sample that draws. It makes none of both.
+/// Bits of 3D +0x44 and +0x48: off in every render of lines the vendor made (capui2, capui7, capui8) and without a draw (capempty), on in every other
+/// of one sample. It makes none of both.
 const NOT_LINES: u32 = 0x3000;
 
+/// Also of a pass without a draw.
 fn lines_alone(ui: &Ui) -> bool {
     ui.draws.iter().all(|d| d.topology == Topology::Lines)
 }
@@ -1363,9 +1367,9 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
         return Err(no(format!("the TA command names the record {rec:#x}, the job's is another")));
     }
     // The table of the scissors, which the GPU writes: as long as the vendor's for as many. A short one ran over what is behind it, and the pass was dropped.
-    let end = crate::kickopts::scissors_end(scissors(&ui.draws))? as u32;
+    let [from, end] = if ui.draws.is_empty() { [0; 2] } else { [crate::kickopts::SCISSORS_AT as u32, crate::kickopts::scissors_end(scissors(&ui.draws))? as u32] };
     let names = [ta[0x48 / 4], part("3D", 0x98)?, ta[0x50 / 4], part("3D", 0xa0)?, part("3D", 0xa8)?];
-    if names != [crate::kickopts::SCISSORS_AT as u32, crate::kickopts::SCISSORS_AT as u32, end, end, end] {
+    if names != [from, from, end, end, end] {
         return Err(no(format!("the table of {} scissors must end at {end:#x}: {names:08x?}", scissors(&ui.draws))));
     }
     let r = rd(rec, 4).ok_or_else(|| no(format!("the TA record {rec:#x} is not mapped")))?;
@@ -1388,14 +1392,18 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
     }
     // The last chunk ends with the end word.
     let end = STREAM + 0x800 * (count as u64 - 1) + 8 * chunks[2 * count - 1] as u64;
-    let tail = rd(end - 16, 4).unwrap_or_default();
+    // Of a pass without a draw the end word is all there is.
+    let from = (end - 16).max(STREAM);
+    let tail = rd(from, ((end - from) / 4) as usize).unwrap_or_default();
     if !tail.contains(&0x0100_c020) {
         return Err(no(format!("the stream's last chunk, to {end:#x}, has no end word")));
     }
 
     // The stream, read back. `read` follows its pointers through `rd`, so an unmapped one ends here.
-    let back = multi::read(&|a, n| rd(a, n), STREAM).map_err(|e| no(format!("the stream does not read back: {e}")))?;
-    if back.pass.draws != job.pass.draws || back.at != (Place { stream: STREAM, consts: CONSTS_VA, pds_data: PDS_DATA.0 }) {
+    let read = if ui.draws.is_empty() { multi::read_any } else { multi::read };
+    let back = read(&|a, n| rd(a, n), STREAM).map_err(|e| no(format!("the stream does not read back: {e}")))?;
+    let pds_data = if ui.draws.is_empty() { 0 } else { PDS_DATA.0 };
+    if back.pass.draws != job.pass.draws || back.at != (Place { stream: STREAM, consts: CONSTS_VA, pds_data }) {
         let k = back.pass.draws.iter().zip(&job.pass.draws).position(|(a, b)| a != b).unwrap_or(back.pass.draws.len().min(job.pass.draws.len()));
         return Err(no(format!("the stream reads back as other draws, from draw {k} of {}", job.pass.draws.len())));
     }
@@ -1552,6 +1560,15 @@ pub fn check_beside(base: &IosBase, s: &Snapshot, job: &Job, ui: &Ui, pipes: &Pi
                         let word = ui.pipes[u.pipe].planes.and_then(|a| rd(a, 1));
                         if va % 0x1000 != 0 || e != first || rd(there, 8).as_deref() != Some(&second[..]) || word != Some(vec![(PLANES >> 4) as u32]) {
                             return Err(no(at(&format!("texture {slot}'s planes: {e:08x?}, array {word:08x?}"))));
+                        }
+                        continue;
+                    }
+                    if t.format == ASTC {
+                        // Blocks and no rows: as many bytes as `place_blocks` makes, and the entry of just this picture.
+                        let blocks = t.width.div_ceil(4).next_power_of_two() as u64 * t.height.div_ceil(4).next_power_of_two() as u64;
+                        follow(va, 16 * blocks, &|| at(&format!("texture {slot}'s blocks")))?;
+                        if va % 0x1000 != 0 || image(t, va, o).as_ref() != Ok(&e) {
+                            return Err(no(at(&format!("texture {slot}'s entry {e:08x?} is not its own"))));
                         }
                         continue;
                     }

@@ -433,6 +433,87 @@ fn a_ten_bit_texture_has_the_captured_entry() {
     assert!(build(&base, &pipes, &ui, None).err().unwrap().contains("ui-texture-format:554: the texture's word"));
 }
 
+/// A pass that clears and draws nothing: stream and term block are the vendor's (four of its passes, sizes from 92x20 to 832x1792, and the one below), and the commands
+/// differ from those of a pass that draws where the vendor's do (capempty: five such passes of one sample, three beside the same pass with a draw, and `$PVRSP/tri` `r05_clear`).
+#[test]
+fn a_clear_without_a_draw_is_the_vendors() {
+    let Some((dir, base)) = base() else { return println!("SKIP: no pm4 files") };
+    let pipes = Pipes::default();
+    let clear = |width: u32, height: u32, format: u64| Ui { depth: None, width, height, format, load: false, undefined: false, clear: [0xff33_6699, 0], pipes: vec![], draws: vec![], buffers: vec![], textures: vec![], samplers: vec![] };
+    let finish = |ui: &Ui| {
+        let job = build(&base, &pipes, ui, None).unwrap();
+        let size = target_for(ui.width, ui.height);
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
+        let kicker = kicker.on(size, target_format(ui.format).unwrap());
+        let (desc, s) = kicker.finish_as(size, &job.snap, false).map_err(|e| format!("{e:?}")).unwrap();
+        check(&base, &s, &job, ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+        (desc, s, job)
+    };
+    // The end word alone, and the term block it names: 12 words, one chunk of 8 bytes, one chunk. The size is the capture's, not our target's.
+    let ends = |s: &Snapshot| {
+        let w = rd(s, STREAM, 2).unwrap();
+        (w[1], rd(s, GEN + ((w[0] as u64) << 2), 12).unwrap())
+    };
+    let mut seen = 0;
+    for (batch, name, w, h) in [("cap27h1", "h1_clr", 32u32, 32u32), ("cap28", "s2_92x20_clr", 92, 20), ("cap28", "s4_832x1792_clr", 832, 1792), ("cap29", "f1_102x222_clr", 102, 222)] {
+        let Some(cap) = captured(batch, name) else { continue };
+        let ui = clear(w, h, RGBA16F);
+        let (theirs, mut ours) = (ends(&cap), ends(&finish(&ui).1));
+        if target_for(w, h) != (w, h) { ours.1[1] = smelt_cmd::draws::term_extent(w, h) }
+        assert_eq!(ours, theirs, "{name}");
+        seen += 1;
+    }
+    println!("CLEAR {seen} of 4 streams compared");
+
+    const TA_ZERO: [usize; 5] = [0x48, 0x4c, 0x50, 0x54, 0x5c];
+    const D3: [(usize, u32); 8] = [(0x44, 0x0078_4000), (0x48, 0x0078_4000), (0x98, 0), (0x9c, 0), (0xa0, 0), (0xa4, 0), (0xa8, 0), (0xac, 0)];
+    let as_known = |ta: &[u32], d3: &[u32], what: &str| {
+        for o in TA_ZERO { assert_eq!(ta[o / 4], 0, "{what}: TA +{o:#x}") }
+        for (o, w) in D3 { assert_eq!(d3[o / 4], w, "{what}: 3D +{o:#x}") }
+    };
+    let mut seen = 0;
+    for name in ["e_780x1740", "e_812x164", "e_colour", "e_64x64", "e_half", "e_s4", "e_s2", "e_load"] {
+        let Some(cap) = captured("capempty", name) else { continue };
+        as_known(&cap.parts["TA"], &cap.parts["3D"], name);
+        assert_eq!(ends(&cap).0, 0x0100_c020, "{name}");
+        seen += 1;
+    }
+    println!("CLEAR {seen} of 8 commands compared");
+    // All else that differs from the same pass with a draw is where the data of the end of tile and the background lie, and the kernel's own word (TA +0xa0). TA +0x5c is 0 with these draws too: their vertex program gives
+    // the position alone (capui4).
+    for name in ["780x1740", "colour", "half", "s4"] {
+        let (Some(a), Some(b)) = (captured("capempty", &format!("e_{name}")), captured("capempty", &format!("g_{name}"))) else { continue };
+        let differ = |part: &str| (0..a.parts[part].len()).filter(|&i| a.parts[part][i] != b.parts[part][i]).map(|i| 4 * i).collect::<Vec<_>>();
+        let (ta, d3) = (differ("TA"), differ("3D"));
+        println!("CLEAR {name}: TA {ta:x?} 3D {d3:x?}");
+        assert!(ta.iter().all(|o| TA_ZERO.contains(o) || *o == 0xa0) && d3.iter().all(|o| D3.iter().any(|x| x.0 == *o) || [0x54, 0x1d0, 0x1e8].contains(o)), "{name}: TA {ta:x?} 3D {d3:x?}");
+    }
+
+    let words = |name: &str, at: u32| -> Option<Vec<u32>> {
+        let log = std::fs::read(PathBuf::from(std::env::var("PVRSP").ok()?).join(format!("tri/{name}.log"))).ok()?;
+        let log = String::from_utf8_lossy(&log);
+        let x = log.lines().rfind(|l| l.starts_with(&format!("PTR 130.10 +{at} ")))?.split(' ').nth(4)?;
+        Some((0..x.len() / 8).map(|i| u32::from_str_radix(&x[8 * i..8 * i + 8], 16).unwrap().swap_bytes()).collect())
+    };
+    let (Some(ta), Some(d3), Some(ta1), Some(d31)) = (words("r05_clear", 120), words("r05_clear", 104), words("r02_base", 120), words("r02_base", 104)) else { return println!("SKIP: no r05_clear") };
+    // The TA command is 176 bytes; what the log has behind it is not its own. +0xa0 is the kernel's, 3D +0x54 names the end-of-tile data, which lies in front of the draws' with us.
+    let differ = |a: &[u32], b: &[u32], n: usize, but: usize| (0..n).filter(|&i| a[i] != b[i] && i != but / 4).map(|i| 4 * i).collect::<Vec<_>>();
+    assert_eq!((differ(&ta, &ta1, 44, 0xa0), differ(&d3, &d31, 64, 0x54)), (vec![0x48, 0x4c, 0x50, 0x54, 0x5c], vec![0x44, 0x48, 0x98, 0x9c, 0xa0, 0xa4, 0xa8, 0xac]));
+    for (w, h) in [(780, 1740), (812, 164), (396, 396)] {
+        let ui = clear(w, h, BGRA8);
+        let (desc, s, job) = finish(&ui);
+        let ours = smelt_cmd::build::ta(&desc, 0).words;
+        as_known(&ours, &s.parts["3D"], &format!("{w}x{h}"));
+        // A table of scissors, or its absence, is asked of every job.
+        let mut t = s.clone();
+        t.parts.get_mut("3D").unwrap()[0xa0 / 4] = 0x11_f100;
+        assert!(check(&base, &t, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc)).is_err());
+    }
+    for bad in [Ui { load: true, ..clear(64, 64, BGRA8) }, Ui { undefined: true, ..clear(64, 64, BGRA8) }] {
+        assert!(build(&base, &pipes, &bad, None).err().unwrap().starts_with("refused: ui-empty"));
+    }
+}
+
 /// A pass that loads into a part of its target is the job of the whole pass with its draws cut (`uilive::plan`): the loader still covers the whole target, both
 /// commands and all they name are the same, and of the stream only the rectangles and the tiles they touch are others.
 #[test]

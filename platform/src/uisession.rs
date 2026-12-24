@@ -522,11 +522,11 @@ impl Session {
             return Err(ExecError::Overlap(format!("the job's buffer {:#x} lies over the base's {:#x}", a.va, b.va)));
         }
         // Whoever made the job: where the table of its scissors ends, which the GPU writes. With a short one the GPU drops the pass and says nothing.
-        let end = crate::kickopts::changes(j.snap).and_then(crate::kickopts::scissors_end).map_err(ExecError::Region)?;
-        let ta = if j.beside.ta.is_empty() { d.layout.geom_b as u32 } else { j.beside.ta.get(0x50 / 4).copied().unwrap_or(0) };
+        let [from, end] = crate::kickopts::ends(j.snap).map_err(ExecError::Region)?;
+        let ta = |at: usize, or: u64| if j.beside.ta.is_empty() { or as u32 } else { j.beside.ta.get(at / 4).copied().unwrap_or(0) };
         let d3 = |at: usize| j.snap.parts.get("3D").and_then(|w| w.get(at / 4)).copied().unwrap_or(0);
-        let names = [ta, d3(0xa0), d3(0xa8)];
-        if names != [end as u32; 3] {
+        let names = [ta(0x48, d.layout.geom_a), d3(0x98), ta(0x50, d.layout.geom_b), d3(0xa0), d3(0xa8)];
+        if names != [from as u32, from as u32, end as u32, end as u32, end as u32] {
             return Err(ExecError::Region(format!("refused: ui-scissors: the table must end at {end:#x}, the commands say {names:08x?}")));
         }
         let Some([frag, geom, d3]) = ["ctxF", "ctxG", "3D"].map(|p| j.snap.parts.get(p)).into_iter().collect::<Option<Vec<_>>>().and_then(|v| <[_; 3]>::try_from(v).ok()) else {
@@ -1338,7 +1338,7 @@ mod maker {
                 lap("against-a-copy");
             }
             let mut desc = k.desc.clone();
-            desc.layout.geom_b = crate::kickopts::table(&mut job.snap)?;
+            [desc.layout.geom_a, desc.layout.geom_b] = crate::kickopts::table(&mut job.snap)?;
             (desc.layout.vertex, desc.layout.readback) = (UNUSED_VA, UNUSED_VA + PAGE);
             let ta = if outside.own_size { rounded(&desc, &mut job.snap)? } else { vec![] };
             lap("finish");

@@ -317,8 +317,9 @@ pub fn build(p: &Pass, at: &Place) -> Result<Built, String> {
     if ![1, 2, 4, 8].contains(&p.samples) {
         return Err(format!("refused: {} samples", p.samples));
     }
-    if p.draws.is_empty() {
-        return Err("refused: a pass without draws".into());
+    // Without a draw the stream is the end word alone (13 captures, capempty): there is nothing a pipeline or the vendor's own first draw could belong to.
+    if p.draws.is_empty() && !(p.pipes.is_empty() && p.prologue.is_none()) {
+        return Err("refused: a pass without draws, but with pipelines or a prologue".into());
     }
     // State and record addresses are stream words >> 2 from 0x8000000000, PDS data 32-bit heap offsets.
     let heap = |a: u64, base: u64, size: u64| a >= base && a < base + size;
@@ -652,6 +653,12 @@ fn code(r: Rd, a: u64) -> Result<Vec<u32>, String> {
 /// first draw that uses it; the caller finds out whether that explains its later draws by building the pass.
 /// An error that starts with "memory" means the recorded memory no longer holds the stream's data (iOS reuses its buffers).
 pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
+    // Who looks for passes in a memory finds an end word in many places.
+    read_any(r, stream).and_then(|x| if x.pass.draws.is_empty() { Err("no stream starts here, or one without a draw".into()) } else { Ok(x) })
+}
+
+/// [`read`], and a pass without a draw: the end word alone (capempty).
+pub fn read_any(r: Rd, stream: u64) -> Result<Recorded, String> {
     let get = |i: usize, n: usize| r(stream + 4 * i as u64, n).ok_or_else(|| format!("stream word {i} not in memory"));
     let mem = |e: String| format!("memory: {e}");
     // A block of 6 words, or the same at the next 2 KiB.
@@ -683,6 +690,9 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
         items = it;
         p.prologue = Some(Prologue { stream: w, consts: 0, pds: 0 });
         i = 14;
+    } else if w[1] == 0x0100_c020 {
+        // A pass without a draw: the end word alone. Its constants begin with the term block (tri `r05_clear`, cap27 to cap29 `*_clr`).
+        at.consts = GEN + ((w[0] as u64) << 2);
     } else if w[..2] != [0x0800_0000, 0x0480_0000] {
         return Err("no stream starts here".into());
     }
@@ -878,7 +888,7 @@ pub fn read(r: Rd, stream: u64) -> Result<Recorded, String> {
         p.draws.push(Draw { pipe, push, buffers: vfetch::read(&fetch, &vdata).map_err(mem)?, topology, index, count: dw[0], instances: dw[1], first: dw[2],
             base_vertex: dw[3] as i32, scissor: rect(sc), viewport: Viewport { item: vi, rect: vp } });
     }
-    if p.draws.is_empty() {
+    if p.draws.is_empty() && p.prologue.is_some() {
         return Err("only the vendor's internal draw".into());
     }
     let term = GEN + ((get(i, 1)?[0] as u64) << 2);
