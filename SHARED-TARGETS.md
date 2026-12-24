@@ -472,7 +472,7 @@ So first the copy.
 Each piece goes in alone, behind a switch, off by default.
 | | What | It shows |
 |---|---|---|
-| **A** | The line `turn: rows:` (how long the rows are, their order, what ends them), and `SMELT_SHARED_AHEAD=1`: sources are copied right before the turn, in the hand-over's segment, where no kept copy can be relied on. In step3k 1,470 of 1,752 turns were given back because a source had been drawn anew | whether the recording's order holds on the phone; turns in Settings at all |
+| **A** | The line `turn: rows:` (how long the rows are, their order, what ends them), and `SMELT_SHARED_FRESH=1`: sources are copied right before the turn, in the hand-over's segment, where no kept copy can be relied on. In step3k 1,470 of 1,752 turns were given back because a source had been drawn anew | whether the recording's order holds on the phone; turns in Settings at all |
 | **B** | `SMELT_LANDING=dry` for single passes: 126x126, then one level of a chain (section 7) | our picture in the buffer is Vulkan's, in a turn |
 | **C** | The row from event to event: the screen's passes, the chains and the small RGBA16F passes in one turn, all or nothing, dry | the hold for a row against its budget |
 | then | The landing itself, for what was equal dry; then step A of the section above, without anybody waiting | |
