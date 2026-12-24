@@ -1662,23 +1662,35 @@ pub(crate) mod tests {
             assert_eq!((u.draws.len(), u.pipes.len(), u.textures.len(), u.width, u.height), (1, 1, 1, 112, 56));
             assert_eq!(u.pipes[0].told.as_deref(), ours.then_some("66842937 ours"), "{name}");
             let t = &mut u.textures[0];
-            assert_eq!((t.format, t.width, t.height, noise.len()), (80, 224, 112, 224 * 112 * 4));
+            assert_eq!((t.format, t.width, t.height, t.levels, noise.len()), (80, 224, 112, 4, 224 * 112 * 4));
+            if noisy { Arc::make_mut(&mut t.bytes)[..noise.len()].copy_from_slice(&noise) }
             let first = t.bytes[..noise.len()].to_vec();
-            (t.levels, t.bytes) = (1, Arc::new(if noisy { noise.clone() } else { first }));
-            // The level the shader asks for: 0 as recorded, 1 in the job that ran, where the only level there is answers.
+            // The shader asks for level 1, where 0 was recorded, as in the job that ran. Before the job is made: our program is given the level in its block.
             let b = u.draws[0].buffers[&(Stage::Fragment, 1)];
-            let bytes = Arc::make_mut(&mut u.buffers[b.buffer]);
-            let asks = &mut bytes[b.offset as usize..][..4];
+            let asks = &mut Arc::make_mut(&mut u.buffers[b.buffer])[b.offset as usize..][..4];
             assert_eq!(*asks, 0f32.to_le_bytes(), "{name}");
             asks.copy_from_slice(&1f32.to_le_bytes());
             assert!(settle(&mut u).is_empty(), "{name}");
             let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
-            let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            let (desc, mut s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
             pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+            // As the job that ran was made: that level alone in the chain's place. The function takes a job that asks for that level, and writes the 1 again.
+            let field = u.pipes[0].push.fields.iter().find(|f| f.stage == Stage::Fragment && matches!(f.kind, Kind::Buffer { slot: 1, .. })).unwrap().offset as usize / 4;
+            let push = multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass.draws[0].push.clone().unwrap();
+            let at = (push[field] as u64 | (push[field + 1] as u64) << 32) + 0x8000_0000;
+            let (k, w) = s.find(at, 1).unwrap();
+            assert_eq!(std::mem::replace(&mut s.bufs[k].words[w], 0), 1f32.to_bits(), "{name}");
+            let s = crate::uireplay::one_level(&s, &crate::uireplay::Chain { width: 224, height: 112, levels: 4, level: 0, at }, 1.0).unwrap();
             let read = |s: &Snapshot| multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
             let back = read(&s);
             let picture: Vec<u8> = rd(&s, SOURCE, noise.len() / 4).unwrap().iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(picture, **u.textures[0].bytes, "{name}: the source where the reader looks for it");
+            assert_eq!(picture, first, "{name}: the source where the reader looks for it");
+            if let Some((d, _)) = u.pipes[0].own.as_ref().and_then(|o| o.data.as_ref()) {
+                let block = &back.draws[0].push.as_ref().unwrap()[d.at..d.at + d.block.len()];
+                let level = d.block.iter().position(|w| matches!(w, BlockWord::F32 { binding: 1, byte: 0 })).unwrap();
+                assert_eq!(block[level], 1f32.to_bits(), "{name}: the level our program is given");
+                println!("BLURPIC {name}: our block {block:08x?}");
+            }
             println!("BLURPIC {name}: {} buffers, {} draw", s.bufs.len(), back.draws.len());
             if name.starts_with('0') {
                 let other = read(&like);
