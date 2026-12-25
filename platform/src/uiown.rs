@@ -2541,6 +2541,108 @@ pub(crate) mod tests {
         }
     }
 
+    /// Six jobs for the phone, iOS off, out of a83ae635496fe01cf's tables (`pvr/sh/gentwopic.py`): 571d28 (`a`) and 35d78b (`b`), each 16 draws over noise with iOS's own program, the first of them alone with ours, and all with ours.
+    /// The pipelines are the phone's (its cache), the vertex program the vendor's; the sampler that goes between a texture's levels is iOS's own, out of a recorded job's arrays. `SMELT_TWOPIC` names the folder.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn jobs_of_two_textures_for_the_phone() {
+        let Ok(to) = std::env::var("SMELT_TWOPIC") else { return println!("SKIP: no SMELT_TWOPIC") };
+        let to = PathBuf::from(to);
+        let file = |n: &str| std::fs::read(to.join(n)).unwrap_or_else(|e| panic!("{n}: {e}"));
+        let d = PathBuf::from(std::env::var("PVRSP").unwrap());
+        // own10's pass lends its base and size; two recorded passes of 571d28 the textures' words and the sampler without levels.
+        let p = dumped("own10/smelt-ui/last").unwrap();
+        let (_, from) = again(&p, None, &(0..p.recs.len()).collect::<Vec<_>>());
+        let like = from.draws.iter().find(|d| d.scissor == Rect { x: 0, y: 0, w: 780, h: 1740 } && d.index.is_some() && d.count == 6).unwrap().clone();
+        let lent = |name: &str, format: u32| {
+            let q = dumped(name).unwrap();
+            let (_, u) = again(&q, None, &(0..q.recs.len()).collect::<Vec<_>>());
+            let t = u.textures[u.draws[0].textures[&(Stage::Fragment, 3)]].clone();
+            assert_eq!((t.format, t.word >> 16, t.width, t.height, t.levels), (format, format, 42, 46, 1), "{name}");
+            (t, u.samplers[u.draws[0].samplers[&(Stage::Fragment, 0)]].clone())
+        };
+        let ((bgra, plain), (half, _)) = (lent("own5/smelt-ui/equal-3", 80), lent("planes2/smelt-ui/equal-4", 115));
+        let arrays = Snapshot::load_tri(&d.join("hybrid/shadow1/out/all1/smelt-ui/last")).unwrap();
+        let entries = SAMPLER_ARRAYS.map(|a| <[u32; 4]>::try_from(rd(&arrays, a + 0x10 * 0xf16, 4).unwrap()).unwrap());
+        assert_eq!(entries[0], [0xfe00_0fff, 0x0012_551f, 0, 0]);
+        println!("TWOPIC samplers: with levels {entries:08x?}, without {:08x?}", plain.entries);
+        let samplers = vec![crate::uipass::Sampler { entries, word: 6 }, plain];
+        let reload = Reload::read(&d.join("hybrid/ui-refusals")).expect("reload2.bin");
+        let kept = crate::uicache::kept_compiles(&d.join("uicache3"));
+        // The textures, all levels' rows one behind the other: `gentwopic.py`'s TEX.
+        let (bytes, mut at) = (file("textures.bin"), 0);
+        let textures: Vec<crate::uipass::Texture> = [(&bgra, 224, 112, 4, 4), (&bgra, 42, 46, 1, 4), (&half, 42, 46, 1, 8)].into_iter().map(|(t, width, height, levels, bpp)| {
+            let n = crate::uimips::rows_bytes(width, height, levels, bpp) as usize;
+            at += n;
+            crate::uipass::Texture { width, height, levels, bytes: Arc::new(bytes[at - n..at].to_vec()), ..t.clone() }
+        }).collect();
+        assert_eq!((at, file("before.bgra").len()), (bytes.len(), 4 * 780 * 1740));
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+        // 35d78b is on no list and leaves a rounding out as iOS's live program does: level 5 alone takes it.
+        for (table, id, theirs, colours, level) in [("a", CLAMP.0, CLAMP.1, 2, "4"), ("b", "f9a369e3", "", 3, "5")] {
+            let blocks = file(&format!("{table}.bin"));
+            let lines: Vec<Vec<String>> = String::from_utf8(file(&format!("{table}.txt"))).unwrap().lines().map(|l| l.split_whitespace().map(String::from).collect()).collect();
+            assert_eq!((blocks.len(), lines.len()), (16 * 512, 16));
+            let mut ran = vec![];
+            for (name, ours, many) in [("1-live", false, 16), ("2-ours-one", true, 1), ("3-ours", true, 16)] {
+                let name = format!("{table}{name}");
+                let mut pipes = Pipes::default();
+                if ours { let mut o = library(level).unwrap(); o.clamp = true; pipes.own = Some(o) }
+                let (rec, push, f) = kept.iter().find_map(|(key, f)| { let (r, p) = pipelines(&format!("pipelines {key}\ntextures ")).pop()?; side(&r).starts_with(id).then_some((r, p, f)) }).expect("not in the cache");
+                assert_eq!((rec.colors.len(), rec.colors[0], rec.blends.len(), rec.depth_pixel_format, rec.stencil_pixel_format), (colours, (0, 80), 0, 0, 0), "{name}");
+                assert!(rec.write_masks.iter().all(|m| m.1 == if m.0 == 0 { 15 } else { 0 }), "{name}: {:?}", rec.write_masks);
+                let mut pipe = pipes.add(f, push).unwrap();
+                if ours { replace(&mut pipes, &mut pipe, &rec) }
+                assert_eq!((pipe.colour0, pipe.own.is_some(), pipe.told.as_deref()), (Some(2), ours, ours.then_some(&*format!("{id} ours"))), "{name}");
+                assert!(pipe.push.fields.iter().all(|f| match f.kind { Kind::Buffer { slot, .. } => f.stage != Stage::Fragment || [1, 2].contains(&slot), Kind::Texture { slot } => slot == 3, Kind::Sampler { slot } => slot == 0, Kind::ConstexprSampler => false, _ => true }), "{name}: it wants more");
+                let mut buffers: Vec<Arc<Vec<u8>>> = vec![];
+                let mut bind = |v: Vec<u8>| { buffers.push(Arc::new(v)); crate::uipass::Bind { buffer: buffers.len() - 1, offset: 0 } };
+                let floats = |x: &[f32], n: usize| { let mut v: Vec<u8> = x.iter().flat_map(|x| x.to_le_bytes()).collect(); v.resize(n.max(v.len()), 0); v };
+                let (one, straight) = (bind(floats(&[2. / 780., 0., 0., 0., 0., -2. / 1740., 0., 0., 0., 0., 0., 0., -1., 1., 0., 1.], 0x100)), bind(floats(&[1., 1., 0., 0.], 0x40)));
+                let index = bind([0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
+                let list: Vec<Draw> = lines[..many].iter().map(|l| {
+                    let n = |i: usize| l[i].parse::<u32>().unwrap();
+                    let uv: Vec<f32> = l[4..8].iter().map(|w| f32::from_bits(u32::from_str_radix(w, 16).unwrap())).collect();
+                    let mut corners = vec![];
+                    for c in 0..4usize {
+                        let (x, y) = (c & 1, c >> 1);
+                        // The quad ends where its cell does, and so do its coordinates.
+                        corners.extend(floats(&[(n(0) + x as u32 * n(2)) as f32, (n(1) + y as u32 * n(3)) as f32, 1., 1., uv[2 * x], uv[1 + 2 * y]], 48));
+                    }
+                    let b = 512 * n(10) as usize;
+                    let mut d = like.clone();
+                    (d.pipe, d.index, d.scissor) = (0, Some((index, 16)), Rect { x: n(0), y: n(1), w: n(2), h: n(3) });
+                    d.viewport = (780, 1740);
+                    d.buffers = BTreeMap::from([((Stage::Vertex, 1), bind(corners)), ((Stage::Vertex, 2), one), ((Stage::Vertex, 3), straight), ((Stage::Fragment, 1), bind(blocks[b..b + 256].to_vec())), ((Stage::Fragment, 2), bind(blocks[b + 256..b + 512].to_vec()))]);
+                    (d.textures, d.samplers) = (BTreeMap::from([((Stage::Fragment, 3), n(8) as usize)]), BTreeMap::from([((Stage::Fragment, 0), n(9) as usize)]));
+                    d
+                }).collect();
+                let mut u = from.clone();
+                (u.pipes, u.draws, u.buffers, u.load, u.textures, u.samplers) = (vec![pipe], list, buffers, true, textures.clone(), samplers.clone());
+                assert_eq!((u.width, u.height, u.format, u.undefined), (780, 1740, crate::uipass::BGRA8, false));
+                assert!(settle(&mut u).is_empty(), "{name}: every texture and sampler fits");
+                assert_eq!((laid(&u), draws(&u)), (None, if ours { many } else { 0 }), "{name}");
+                let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
+                let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+                pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+                let back = multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass;
+                assert_eq!((back.draws.len(), back.pipes.len(), back.pipes[0].state.ispa), (many, 1, PLAIN), "{name}");
+                let e = rd(&s, IND + 16 * (back.pipes[0].state.ed & 0xfff) as u64, 1).unwrap()[0];
+                let at = USC + ((rd(&s, PDS + (((e & !(1 << 31)) as u64) << 4), 1).unwrap()[0] as u64) << 2);
+                let w: Vec<u32> = (0..0x1000).map_while(|i| rd(&s, at + 4 * i, 1)).map(|w| w[0]).scan(false, |done, w| { let go = !*done; *done = w == END; go.then_some(w) }).collect();
+                if ours { assert_eq!(sha(&w), sha(&u.pipes[0].own.as_ref().unwrap().program.1), "{name}") } else if !theirs.is_empty() { assert_eq!(sha(&w), theirs, "{name}") }
+                println!("TWOPIC {name}: {many} draws start {}, {} words, state {:08x?}, {} buffers", &sha(&w)[..16], w.len(), (back.pipes[0].state.ispctl, back.pipes[0].state.ispa, back.pipes[0].state.outputs, back.pipes[0].state.varyings, back.pipes[0].state.item21), s.bufs.len());
+                ran.push(sha(&w));
+                assert_eq!(crate::uireplay::only(&s, 0..many).unwrap().1, many, "{name}: what ui_replay asks of a job");
+                let dir = to.join("jobs").join(&name);
+                std::fs::create_dir_all(&dir).unwrap();
+                s.save_tri(&dir).unwrap();
+                std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
+            }
+            assert!(ran[0] != ran[1] && ran[1] == ran[2], "{table}");
+        }
+    }
+
     /// A pass with a texture ours is not for keeps the vendor's program for that pipeline, whole: its job is then the vendor's in every draw and every word of state but for where blocks lie.
     #[test]
     fn a_draw_ours_does_not_fit_has_the_vendors_program() {
