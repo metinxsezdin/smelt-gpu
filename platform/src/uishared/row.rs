@@ -199,4 +199,53 @@ mod tests {
         let (end, order, ..) = go(4, &before, 9, false, &|_| ());
         assert!(matches!(&end, Landed::NotDrawn(n) if n.0 == "row-slots") && !order.contains("kick"), "{end:?} {order}");
     }
+
+    /// What the first pass reads from outside is copied in the row's own turn: until Vulkan came the copy is recorded and no more, so where it lies may be asked only then. The job maps the copy's
+    /// memory and its texels go through nobody's hands; one that never came ends the row before any job.
+    #[cfg(feature = "turn")]
+    #[test]
+    fn a_row_takes_a_source_that_is_copied_in_its_turn() {
+        use reims_vgpu_vulkan::offload::{Late, LateBytes};
+        if !crate::uisession::tests::as_on_the_phone("uishared::row::tests::a_row_takes_a_source_that_is_copied_in_its_turn") { return }
+        /// The copy is there once Vulkan came, not before; or it failed by then.
+        struct Comes<'a>(&'a Fake, Late, bool);
+        impl Turn for Comes<'_> {
+            fn vulkan_drew(&self) -> bool { false }
+            fn wait(&self, most: Duration) -> Result<(), String> {
+                if !self.0.seen.lock().unwrap().order.contains(&"wait".to_string()) { if self.2 { self.1.ready() } else { self.1.fail("the copy is lost") } }
+                self.0.wait(most)
+            }
+            fn done(&self, end: TurnEnd) { self.0.done(end) }
+        }
+        let Some(mut c) = case(100, 36, 128) else { return };
+        c.rec.textures.get_mut(&1).unwrap().shared = None;
+        let (_, plan, ui) = c.made();
+        const COPY_FD: i32 = 60;
+        let size = (780 * 4 * 1740u64).next_multiple_of(0x10000);
+        for comes in [true, false] {
+            let bytes = Arc::new(vec![7u8; 40 * 20 * 8]);
+            let late = Late::default();
+            // In the second page of its memory.
+            late.recorded(LateBytes::new(bytes.as_ptr() as usize, bytes.len(), 40 * 8, bytes.clone()).with_dmabuf(Some(LateDmaBuf { id: 9, fd: COPY_FD, offset: 0x1000, size: 0x4000 })));
+            let mut rec = c.rec.clone();
+            let t = rec.textures.get_mut(&3).unwrap();
+            (t.shared, t.late) = (None, Some(late.clone()));
+            let rec = Arc::new(rec);
+            let (k, seen) = kicker(&c.dir, &c.base, &[(COPY_FD, 0x4000), (70, size)], false);
+            let mut buffer = LandingBuffer::made(70, Arc::new(()));
+            let landing = buffer.next().unwrap();
+            let pass = Pass { rec: &rec, plan: &plan, at: Buffer { fd: 70, offset: 0, size, bytes_per_row: 780 * 4, rows: 1740, loaded: false }, id: 200, landing: &landing, drawn: BTreeMap::new() };
+            let turn = Fake { drew: false, gives: Ok(()), seen: seen.clone(), ends: Default::default() };
+            let mut make = |_: usize| Ok(Ui { textures: crate::turn::textures_but(&rec, &plan, &BTreeMap::new())?, ..ui.clone() });
+            let end = land(&c.maker(&k), &[pass], &mut make, &Comes(&turn, late, comes), &Hands { seen: Some(seen.clone()), looks: vec![1].into(), ..Hands::default() }, &mut |_, _| Ok(()));
+            let order = seen.lock().unwrap().order.join(" ");
+            println!("KIND a row's copied source, comes {comes}: {order}");
+            if comes {
+                assert!(matches!(end, Landed::Drawn(_)), "{end:?}");
+                assert_eq!(order, format!("fill wait import {COPY_FD} import 70 wait kick done Untouched look"));
+            } else {
+                assert!(matches!(&end, Landed::NotDrawn(n) if n.0 == "ui-copy") && !order.contains("kick"), "{end:?}: {order}");
+            }
+        }
+    }
 }
