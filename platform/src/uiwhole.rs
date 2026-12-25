@@ -556,7 +556,7 @@ fn every_recorded_job_by_hash() {
     use sha2::Digest;
     let Some((dir, base)) = base() else { return println!("SKIP: no pm4") };
     let g = grabs();
-    let (pipes, kept) = compiles(&g);
+    let (pipes, kept) = compiles();
     let (kicker, _) = crate::hybrid::tests::kicker_into(&dir, region());
     let reload = Reload(BTreeMap::from([((BGRA8, 0), vec![1; 19]), ((BGRA8, 2), loader(&g).map_or(vec![2; 18], |l| l.0)), ((RGBA16F, 0), vec![3; 15])]));
     let (mut n, mut no, mut all, mut seen) = (0, BTreeMap::<String, usize>::new(), sha2::Sha256::new(), std::collections::BTreeSet::new());

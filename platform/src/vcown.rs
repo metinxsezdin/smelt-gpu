@@ -1449,7 +1449,8 @@ mod tests {
             }
         }
         let mut all = Vec::new();
-        walk(&p, &mut all);
+        // The folders listed: all that have a dump of m2v_, and one for each reason of a refusal. With `SMELT_DUMPS=all` every one.
+        if crate::testdumps::whole() { walk(&p, &mut all) } else { crate::testdumps::listed("vadump", &p).iter().for_each(|d| walk(&p.join(d), &mut all)) }
         all.sort();
         let (mut ok, mut why) = (Vec::new(), std::collections::BTreeMap::<String, usize>::new());
         for d in &all {
