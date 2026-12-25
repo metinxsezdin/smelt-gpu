@@ -2384,6 +2384,91 @@ pub(crate) mod tests {
         }
     }
 
+    /// The same for iOS's edr_scale (`pvr/sh/genedrpic.py`): each draw with numbers, tables and a noise of its own. `SMELT_EDRPIC` names the folder.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn jobs_of_the_edr_scale_for_the_phone() {
+        let Ok(to) = std::env::var("SMELT_EDRPIC") else { return println!("SKIP: no SMELT_EDRPIC") };
+        let to = PathBuf::from(to);
+        let file = |n: &str| std::fs::read(to.join(n)).unwrap_or_else(|e| panic!("{n}: {e}"));
+        let d = PathBuf::from(std::env::var("PVRSP").unwrap());
+        // own10's pass lends its base, a draw's form, its sampler and the noise's texture.
+        let p = dumped("own10/smelt-ui/last").unwrap();
+        let (_, from) = again(&p, None, &(0..p.recs.len()).collect::<Vec<_>>());
+        let like = from.draws.iter().find(|d| d.textures.contains_key(&(Stage::Fragment, 9)) && d.buffers.contains_key(&(Stage::Fragment, 7))).unwrap().clone();
+        let noise = from.textures[like.textures[&(Stage::Fragment, 9)]].clone();
+        assert_eq!((like.count, like.index.is_some(), noise.format, noise.width, noise.height, noise.bytes.len()), (6, true, 80, 32, 32, 4096));
+        let reload = Reload::read(&d.join("hybrid/ui-refusals")).expect("reload2.bin");
+        let kept = crate::uicache::kept_compiles(&d.join("uicache3"));
+        let (blocks, tables, noises) = (file("blocks.bin"), file("tables.bin"), file("noises.bin"));
+        let lines: Vec<Vec<String>> = String::from_utf8(file("draws.txt")).unwrap().lines().map(|l| l.split_whitespace().map(String::from).collect()).collect();
+        assert_eq!((blocks.len(), tables.len(), noises.len(), lines.len(), file("before.bgra").len()), (16 * 256, 3 * 131072, 2 * 4096, 16, 4 * 780 * 1740));
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+        for (name, ours, many) in [("1-live-one", false, 1), ("2-ours-one", true, 1), ("3-live", false, 16), ("4-ours", true, 16)] {
+            let mut pipes = Pipes::default();
+            if ours { let mut o = library("4").unwrap(); o.edr = true; pipes.own = Some(o) }
+            let (rec, push, f) = kept.iter().find_map(|(key, f)| { let (r, p) = pipelines(&format!("pipelines {key}\ntextures ")).pop()?; side(&r).starts_with(EDR.0).then_some((r, p, f)) }).expect("not in the cache");
+            assert_eq!((rec.colors.clone(), rec.write_masks.clone(), rec.depth_pixel_format, rec.stencil_pixel_format), (vec![(0, 80), (1, 115), (2, 55)], vec![(0, 15), (1, 0), (2, 0)], 0, 0));
+            let mut pipe = pipes.add(f, push).unwrap();
+            if ours { replace(&mut pipes, &mut pipe, &rec) }
+            assert_eq!((pipe.colour0, pipe.own.is_some(), pipe.told.as_deref()), (Some(2), ours, ours.then_some(&*format!("{} ours", EDR.0))));
+            let mut buffers: Vec<Arc<Vec<u8>>> = vec![];
+            let mut bind = |v: Vec<u8>| { buffers.push(Arc::new(v)); crate::uipass::Bind { buffer: buffers.len() - 1, offset: 0 } };
+            let floats = |x: &[f32], n: usize| { let mut v: Vec<u8> = x.iter().flat_map(|x| x.to_le_bytes()).collect(); v.resize(n.max(v.len()), 0); v };
+            let (one, straight) = (bind(floats(&[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.], 0x100)), bind(floats(&[1., 1., 0., 0.], 0x40)));
+            let of: Vec<_> = tables.chunks(131072).map(|t| bind(t.to_vec())).collect();
+            let index = bind([0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
+            let list: Vec<Draw> = lines[..many].iter().map(|l| {
+                let n = |i: usize| l[i].parse::<u32>().unwrap();
+                let mut corners = vec![];
+                for c in 0..4usize {
+                    let (x, y) = (c & 1, c >> 1);
+                    corners.extend(floats(&[[-1., 1.][x], [1., -1.][y], 0., 1., x as f32, y as f32], 48));
+                }
+                let mut d = like.clone();
+                (d.pipe, d.index, d.scissor) = (0, Some((index, 16)), Rect { x: n(0), y: n(1), w: n(2), h: n(3) });
+                d.viewport = (780, 1740);
+                d.buffers = BTreeMap::from([((Stage::Vertex, 1), bind(corners)), ((Stage::Vertex, 2), one), ((Stage::Vertex, 3), straight), ((Stage::Fragment, 1), bind(blocks[256 * n(6) as usize..][..128].to_vec())), ((Stage::Fragment, 5), bind(blocks[256 * n(6) as usize + 128..][..128].to_vec())), ((Stage::Fragment, 7), of[n(4) as usize])]);
+                assert!(pipe.push.fields.iter().all(|f| match f.kind { Kind::Buffer { slot, .. } => f.stage != Stage::Fragment || [1, 5, 7].contains(&slot), Kind::Texture { slot } => slot == 9, Kind::Sampler { .. } => false, _ => true }), "it wants more");
+                (d.textures, d.samplers) = (BTreeMap::from([((Stage::Fragment, 9), n(5) as usize)]), BTreeMap::new());
+                d
+            }).collect();
+            let mut u = from.clone();
+            (u.pipes, u.draws, u.buffers, u.load, u.textures) = (vec![pipe], list, buffers, true, noises.chunks(4096).map(|c| crate::uipass::Texture { bytes: Arc::new(c.to_vec()), ..noise.clone() }).collect());
+            assert_eq!((u.width, u.height, u.format, u.undefined), (780, 1740, crate::uipass::BGRA8, false));
+            assert!(settle(&mut u).is_empty(), "{name}: every noise and table fits");
+            assert_eq!((laid(&u), draws(&u)), (None, if ours { many } else { 0 }), "{name}");
+            let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
+            let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+            pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+            // Whose programs the draws start, read back out of the job.
+            let back = multi::read(&|a, n| rd(&s, a, n), STREAM).unwrap().pass;
+            let started = |q: &multi::Pipeline| {
+                let e = rd(&s, IND + 16 * (q.state.ed & 0xfff) as u64, 1).unwrap()[0];
+                let at = USC + ((rd(&s, PDS + (((e & !(1 << 31)) as u64) << 4), 1).unwrap()[0] as u64) << 2);
+                let w: Vec<u32> = (0..0x1000).map_while(|i| rd(&s, at + 4 * i, 1)).map(|w| w[0]).scan(false, |done, w| { let go = !*done; *done = w == END; go.then_some(w) }).collect();
+                sha(&w)
+            };
+            assert_eq!(back.draws.len(), many, "{name}");
+            for d in &back.draws { assert_eq!(started(&back.pipes[d.pipe]), if ours { EDR.2 } else { EDR.1 }, "{name}") }
+            // Beside the program and its data nothing of a draw's state is another: the state is the vendor's with both programs, that of programs without a discard.
+            assert!(back.pipes.iter().all(|q| q.state.ispa == PLAIN), "{name}");
+            for q in &back.pipes { println!("EDRPIC {name}: state {:08x?}", (q.state.ispctl, q.state.ispa, q.state.stencil, q.state.ed & !0xfff, q.state.outputs, q.state.varyings, q.state.item21)) }
+            // The noise's own sampler, made in the shader, is the one that iOS's recorded pass had.
+            let was = multi::read(&|a, n| rd(&p.s, a, n), STREAM).unwrap().pass;
+            let nth = from.draws.iter().position(|d| d.textures == like.textures && d.pipe == like.pipe).unwrap();
+            let want = made_sampler(&from.pipes[like.pipe].push, was.draws[nth].push.as_ref().unwrap()).and_then(|a| rd(&p.s, a, 4)).unwrap();
+            let has: Vec<Vec<u32>> = back.draws.iter().filter_map(|d| made_sampler(&u.pipes[0].push, d.push.as_ref()?)).map(|a| rd(&s, a, 4).unwrap()).collect();
+            assert!(has.len() == many && has.iter().all(|w| *w == want), "{name}: samplers {has:08x?}, iOS's {want:08x?}");
+            println!("EDRPIC {name}: the noise's sampler {want:08x?}");
+            let dir = to.join("jobs").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            s.save_tri(&dir).unwrap();
+            std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
+            println!("EDRPIC {name}: {} draws, {} buffers", back.draws.len(), s.bufs.len());
+        }
+    }
+
     /// A pass with a texture ours is not for keeps the vendor's program for that pipeline, whole: its job is then the vendor's in every draw and every word of state but for where blocks lie.
     #[test]
     fn a_draw_ours_does_not_fit_has_the_vendors_program() {
