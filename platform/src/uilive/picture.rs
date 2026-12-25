@@ -304,10 +304,8 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
     let was = exec.ui_fences(true);
     let r = (|| -> Result<(), Ended> {
         let unsent = |x: ExecError| { let fault = !x.unsent(); (format!("{x:?}"), fault) };
-        // A job that somebody waits for has its slot's memory looked at when the round is over (`PvrExecutor::ui_look_due`) and not as it ends: that takes some 6 ms at every slot's 4th, 8th, 16th job.
-        let yes = || Ok(());
-        let ask: Option<&uisession::Ask> = if look { None } else { Some(&yes) };
-        // Makes and lays job k; what it took goes to `t`.
+        // Makes and lays job k; what it took goes to `t`. A timed one is filled with nothing: so no slot is read back whole as its job ends (some 6 ms), one page only. And it is not one to be asked for
+        // (`Beside::ask`): the CPU would wait for the job before, and the row would be none.
         let lay = |k: usize, tickets: &[u64], t: &mut Times| -> Result<u64, Ended> {
             let j = &jobs[k];
             let (s, out, texels) = &j.shots[n % j.shots.len()];
@@ -330,7 +328,7 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
             let (bpp, stride) = (j.kicker.desc.target.bytes_per_pixel() as usize, j.kicker.desc.target.row_pitch() as usize);
             let after: Vec<u64> = j.step.after.iter().map(|&a| tickets[a]).collect();
             let l = exec.ui_lay(&Job { desc: &m.desc, snap: &m.job.snap, fill: look.then_some(crate::iosgpu::UNWRITTEN), before: s.before.as_deref().filter(|_| look).map(|x| (x, bpp * s.ui.width as usize, stride)),
-                after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, ask, ..Beside::default() } }).map_err(unsent)?;
+                after: &after, anew: false, changes: crate::uipool::changes(&m.job.snap), source: None, onto: None, unordered: false, beside: Beside { ta: &m.ta, texels, ..Beside::default() } }).map_err(unsent)?;
             uisession::done(m.job.snap);
             t.lay += cpu_us() - c2;
             Ok(l)
@@ -344,7 +342,7 @@ fn round(b: &Bench, jobs: &[Laid], n: usize, way: Way, look: bool) -> Result<Tim
             // iDroid's cut: the next row begins when the jobs of this one are over.
             if k > 0 && k * parts / jobs.len() != (k - 1) * parts / jobs.len() { exec.ui_wait(tickets[k - 1]).map_err(unsent)?; }
             let c = cpu_us();
-            exec.ui_kick(tickets[k], ask).map_err(unsent)?;
+            exec.ui_kick(tickets[k], None).map_err(unsent)?;
             t.kick += cpu_us() - c;
         }
         let ends = tickets.iter().map(|&x| { exec.ui_wait(x).map_err(unsent)?; Ok(exec.ui_ends(x).unwrap_or_default()) }).collect::<Result<Vec<_>, Ended>>()?;
@@ -631,11 +629,11 @@ mod tests {
         let (_, log, after) = go(Way::Three);
         assert_eq!(log, (0..3).flat_map(|g| [("kick", 2 * g), ("kick", 2 * g + 1), ("done", 2 * g), ("done", 2 * g + 1)]).collect::<Vec<_>>());
         assert_eq!(after, [vec![], vec![0], vec![], vec![2], vec![], vec![4]], "what is over needs no waiting");
-        // Slots are read back at their 4th and 8th job, too, but only when the round is over: between two groups it would be taken for the price of a cut.
+        // No slot is read back whole in or after a timed round, at its 4th, 8th and 16th job neither: between two groups it would be taken for the price of a cut.
         let read = || crate::uisession::tests::READ_BACK.with(|n| n.get());
         let before = read();
-        (0..6).for_each(|_| { go(Way::Three); });
-        assert!(read().1 == before.1 && read().0 >= before.0 + N, "{before:?} {:?}", read());
+        (0..16).for_each(|_| { go(Way::Three); });
+        assert_eq!(read(), before);
         // One byte of one picture.
         let mut wrong = wrong;
         wrong[4][0].picture[7] ^= 1;
