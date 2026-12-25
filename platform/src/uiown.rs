@@ -105,13 +105,13 @@ const INPLACE: [(&str, &str, &str); 2] = [
 /// an XR texel, which iOS's program does by a word of each draw: [`FORMATS`] has no such format, and that is asked of every draw ([`Data::misfit`]).
 const BLUR: (&str, &str, &str) = ("66842937", "3541f89d2cfeac554530efc26bab191d2454f302e669b8837fc5eb1f4325c234", "6327bb34b7c6f7fd0aa67e2eaa2e3ee295aa8651f54ed60dae7e258e58d91b56");
 /// iOS's four rims of light, along a box and along its rounded corner (`rimfrag`, 1.46 and 1.47 % of the fragment binds): by a switch of their own, `SMELT_UI_OWN_RIMS=1`. Right only under conditions of each draw, which
-/// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and no picture has shown them yet: in the only one so far (rimpic, 2026-12-25) nothing was drawn, with iOS's state ([`FEEDBACK`]) around our program.
+/// come with them ([`Placed::conditions`]). **They leave out the discard that iOS's have**, and no picture has shown them yet (rimpic and rimpic2, 2026-12-25, had their quads wrong and say nothing).
 const RIMS: [(&str, &str, &str); 2] = [
     ("a36a4177", "953003421f184d4a4dfdce7bd5995be64aa9af136374d57b62079f1026a90c42", "806e7426a8e26f564d2a58421550761ba09097d737870d781d58ff29ca080c96"),
     ("7ce1a09a", "d7ebecb31becf8f2fde5dd275fd1f29534fb6992720e17b8421309ec68beeb28", "d5ce73e65ea60cafb6b7ebb14a1c31f147d5a7a81857cd47af3d082451b90174"),
 ];
 /// The group by which a program says which of its pixels stay, and the bit of the state's item 1 that goes with it: of the 822 pipelines in the phone's cache 115 have the bit, and just those programs the group, once each.
-/// (Two captures of ours with a discard have the group and not the bit, so what the bit alone does is **not decoded**.) Without the group and with the bit nothing was drawn (rimpic). So a program of ours without the group gets
+/// (Two captures of ours with a discard have the group and not the bit, so what the bit alone does is **not decoded**, and no picture has shown it.) So a program of ours without the group gets
 /// the state the vendor gives programs without it: [`PLAIN`].
 const FEEDBACK: (u32, u32) = (0x8000_41dc, 1 << 26);
 /// Item 1 of the state of every such program that works in place: 693 pipelines of the cache, and the captures of our two rims themselves (caprims3 `b_s`, `c_s`). Item 1 of iOS's rims is [`HELD`], the rest of the state is the same.
@@ -1955,7 +1955,7 @@ pub(crate) mod tests {
             let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
             let right = |s: &Snapshot| pass_check(&p.base, s, &job, &ui, &pipes, &desc, &crate::pvrexec::reserved(&desc));
             right(&s).unwrap_or_else(|e| panic!("{name}: {e}"));
-            // With iOS's item 1 around our program the job is refused: that is how rimpic's went out.
+            // With iOS's item 1 around our program the job is refused.
             let mut held = ui.clone();
             for k in both { held.pipes[k].compiled.pipeline.state.ispa = HELD }
             let wrong = build(&p.base, &pipes, &held, Some(&reload)).unwrap();
@@ -2045,9 +2045,8 @@ pub(crate) mod tests {
         assert!(passes == 0 || jobs > 0, "no pass with luma_boost can be made here");
     }
 
-    /// Four jobs for the phone, iOS off, out of a83ae635496fe01cf's table (`pvr/sh/genrimpic.py`): 16 draws of iOS's rims over noise, 8 along a box and 8 along a corner. The first of them alone with iOS's program and
-    /// then with ours, then all of them with iOS's and with ours. (rimpic, 2026-12-25, began with ours alone, iOS's state around it: nothing was drawn, [`FEEDBACK`].) The pipelines are the phone's (its cache), the vertex
-    /// program the vendor's. `SMELT_RIMPIC` names the folder.
+    /// Four jobs for the phone, iOS off (`pvr/sh/genrimpic.py`). First a pass that iOS had, as it was recorded, and the same with our rims: over noise, its last two draws alone (`ui_replay --draws 5..7`). Then 16 draws out of
+    /// a83ae635496fe01cf's table, 8 along a box and 8 along a corner, with iOS's own programs and with ours: the pipelines are the phone's (its cache), the vertex program the vendor's. `SMELT_RIMPIC` names the folder.
     #[cfg(feature = "ui")]
     #[test]
     fn jobs_of_the_rims_for_the_phone() {
@@ -2065,7 +2064,7 @@ pub(crate) mod tests {
         let lines: Vec<Vec<String>> = String::from_utf8(file("draws.txt")).unwrap().lines().map(|l| l.split_whitespace().map(String::from).collect()).collect();
         assert_eq!((blocks.len(), lines.len(), file("before.bgra").len()), (16 * 512, 16, 4 * 780 * 1740));
         let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
-        for (name, ours, many) in [("1-live-one", false, 1), ("2-ours-one", true, 1), ("3-live", false, 16), ("4-ours", true, 16)] {
+        for (name, ours, many) in [("3-live", false, 16), ("4-ours", true, 16)] {
             let mut pipes = Pipes::default();
             if ours { let mut o = library("4").unwrap(); o.rims = true; pipes.own = Some(o) }
             let kinds = [("box", RIMS[0]), ("corner", RIMS[1])];
@@ -2083,7 +2082,8 @@ pub(crate) mod tests {
             let mut buffers: Vec<Arc<Vec<u8>>> = vec![];
             let mut bind = |v: Vec<u8>| { buffers.push(Arc::new(v)); crate::uipass::Bind { buffer: buffers.len() - 1, offset: 0 } };
             let floats = |x: &[f32], n: usize| { let mut v: Vec<u8> = x.iter().flat_map(|x| x.to_le_bytes()).collect(); v.resize(n.max(v.len()), 0); v };
-            let (one, straight) = (bind(floats(&[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.], 0x100)), bind(floats(&[1., 1., 0., 0.], 0x40)));
+            // As iOS has it: places in pixels.
+            let (one, straight) = (bind(floats(&[2. / 780., 0., 0., 0., 0., -2. / 1740., 0., 0., 0., 0., 0., 0., -1., 1., 0., 1.], 0x100)), bind(floats(&[1., 1., 0., 0.], 0x40)));
             let index = bind([0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
             let list: Vec<Draw> = lines[..many].iter().map(|l| {
                 let n = |i: usize| l[i].parse::<u32>().unwrap();
@@ -2091,7 +2091,8 @@ pub(crate) mod tests {
                 let mut corners = vec![];
                 for c in 0..4usize {
                     let (x, y) = (c & 1, c >> 1);
-                    corners.extend(floats(&[[-1., 1.][x], [1., -1.][y], 0., 1., uv[2 * x], uv[1 + 2 * y]], 48));
+                    // The quad ends where its cell does, and so do its coordinates. (rimpic and rimpic2 had it over the whole target, with the coordinates of the cell: nothing of the rims was in sight.)
+                    corners.extend(floats(&[(n(1) + x as u32 * n(3)) as f32, (n(2) + y as u32 * n(4)) as f32, 1., 1., uv[2 * x], uv[1 + 2 * y]], 48));
                 }
                 let k = kinds.iter().position(|k| k.0 == l[0]).unwrap();
                 let mut d = like.clone();
@@ -2132,6 +2133,39 @@ pub(crate) mod tests {
             s.save_tri(&dir).unwrap();
             std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
             println!("RIMPIC {name}: {} draws, {} buffers", back.draws.len(), s.bufs.len());
+        }
+        // And the pass that iOS had itself, step4c's last (submit 569, EQUAL): 7 draws, the last two its rims. The recorded job as it is, and the same pass with our two programs.
+        let p = dumped("step4c/smelt-ui/last").unwrap();
+        let mut own = library("4").unwrap();
+        own.rims = true;
+        let (pipes, mut u) = again(&p, Some(own), &(0..p.recs.len()).collect::<Vec<_>>());
+        let rims: Vec<usize> = (0..u.draws.len()).filter(|&i| RIMS.iter().any(|x| side(&p.recs[u.draws[i].pipe]).starts_with(x.0))).collect();
+        assert_eq!((u.draws.len(), &rims[..], u.width, u.height, u.format), (7, &[5, 6][..], 780, 1740, crate::uipass::BGRA8));
+        let back = settle(&mut u);
+        assert!(rims.iter().all(|&i| !back.contains(&u.draws[i].pipe) && u.pipes[u.draws[i].pipe].own.is_some()), "both keep the conditions");
+        let job = build(&p.base, &pipes, &u, Some(&reload)).unwrap();
+        let (kicker, _) = crate::hybrid::tests::kicker_into(&p.dir, region());
+        let (desc, s) = kicker.finish(&job.snap, true).map_err(|e| format!("{e:?}")).unwrap();
+        pass_check(&p.base, &s, &job, &u, &pipes, &desc, &crate::pvrexec::reserved(&desc)).unwrap();
+        let from = d.join("hybrid/shadow1/out/step4c/smelt-ui/last");
+        for name in ["1-live-recorded", "2-ours-recorded"] {
+            let dir = to.join("jobs").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if name.contains("live") { for f in ["tri.cmd", "tri_va.bin"] { std::fs::copy(from.join(f), dir.join(f)).unwrap(); } } else { s.save_tri(&dir).unwrap() }
+            std::fs::write(dir.join("before.bgra"), file("before.bgra")).unwrap();
+        }
+        // Whose programs the two draws start, in either.
+        for (s, ours) in [(&p.s, false), (&s, true)] {
+            let q = multi::read(&|a, n| rd(s, a, n), STREAM).unwrap().pass;
+            for &i in &rims {
+                let t = q.pipes[q.draws[i].pipe].state;
+                let e = rd(s, IND + 16 * (t.ed & 0xfff) as u64, 1).unwrap()[0];
+                let at = USC + ((rd(s, PDS + (((e & !(1 << 31)) as u64) << 4), 1).unwrap()[0] as u64) << 2);
+                let w: Vec<u32> = (0..0x1000).map_while(|k| rd(s, at + 4 * k, 1)).map(|w| w[0]).scan(false, |done, w| { let go = !*done; *done = w == END; go.then_some(w) }).collect();
+                let x = RIMS.iter().find(|x| side(&p.recs[u.draws[i].pipe]).starts_with(x.0)).unwrap();
+                assert_eq!((sha(&w), t.ispa), if ours { (x.2.to_string(), PLAIN) } else { (x.1.to_string(), HELD) }, "draw {i}");
+                println!("RIMPIC recorded, {}: draw {i} starts {}, item 1 {:08x}", if ours { "ours" } else { "iOS's" }, &sha(&w)[..ID], t.ispa);
+            }
         }
     }
 

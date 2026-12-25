@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""rimpic2: iOS's four rims (fixed_frag b20a27 and 80d4bb) drawn by our two programs (compiler/src/rimfrag.rs) beside iOS's own live ones, in one pass of 16 draws over noise.
-The first package, rimpic (2026-12-25), sent our program first, inside the state iOS's has for its discard: nothing was drawn. Its folder has its own copy of this script as it was then.
-usage: genrimpic.py table DIR     DIR/blocks.bin (16 x 512 bytes, buffer 1 of each draw), draws.txt, before.bgra (780x1740) and table.txt (how many pixels each mistake would change, by the model)
+"""rimpic3: iOS's four rims (fixed_frag b20a27 and 80d4bb) drawn by our two programs (compiler/src/rimfrag.rs) beside iOS's own live ones: first the two rim draws of a pass that iOS had, as it was recorded, then 16 draws of a table; over noise.
+rimpic and rimpic2 (2026-12-25) drew nothing, with our program and with iOS's: the maker had put the coordinates of a cell on a quad as large as the target, so that nothing of the rims was in sight. Their folders have their own copies of this script.
+usage: genrimpic.py table DIR     DIR/blocks.bin (16 x 512 bytes, buffer 1 of each draw), draws.txt, recorded.bin and recorded.txt (the same of the recorded pass, a line for each quad), before.bgra (780x1740) and table.txt (how many pixels each mistake would change, by the model)
        genrimpic.py bar DIR       DIR/pred.txt, pred.sha256, README.txt and run.sh, when DIR has jobs/, ui_replay and COMMIT from their maker (platform/src/uiown.rs)
        genrimpic.py read DIR      the bar       genrimpic.py test DIR      the reader's test, with made-up results
 14 draws have constants that iOS had (run1), two are made here: the outline's normal turned, other colours. iOS's scales go through them, the three pairs that were seen (SCALES). Each shows two sides and a corner of its outline, another corner from draw to draw."""
 import hashlib, os, pickle, shutil, struct, sys
 import numpy as np
 P = os.environ['PVRSP']; W, H = 780, 1740; CW, CH, GX, GY = 372, 200, 392, 216; f = np.float32; sha = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest(); lit = lambda i: struct.unpack('<f', struct.pack('<I', i))[0]
-JOBS = ('1-live-one', '2-ours-one', '3-live', '4-ours')                                           # in the order they run
+JOBS = ('1-live-recorded', '2-ours-recorded', '3-live', '4-ours'); FROM = '/hybrid/shadow1/out/step4c/smelt-ui/last/'                                           # in the order they run
 COMMON = {12: 'f0', 136: 'e1.0859375', 138: 'e0', 148: 'e0.92138671875', 150: 'e1.0859375', 208: 'e1', 212: 'e0', 214: 'e0', 216: 'e-1', 218: 'e1', 222: 'e0', 228: 'e.75', 230: 'e0', 244: 'e0'}
 
 
@@ -51,7 +51,7 @@ def table(o):
     order = sorted(range(16), key=lambda i: draws[i][-1] % 8 * 2 + draws[i][-1] // 8); open(o + '/draws.txt', 'w').write(''.join(' '.join(map(str, draws[i])) + '\n' for i in order)); open(o + '/blocks.bin', 'wb').write(blocks)
     # the picture below: every value of a colour, opaque on the left of each cell, with less alpha on the right, never more colour than alpha
     b = rnd.randint(0, 256, (H, W, 4)); a = np.where((np.arange(W) - 4) % GX < CW * 2 // 3, 255, b[..., 3]); b[..., :3] = np.where(a[..., None] == 255, b[..., :3], b[..., :3] * a[..., None] // 255); b[..., 3] = a; open(o + '/before.bgra', 'wb').write(b.astype(np.uint8).tobytes())
-    D = load(o); base = model(o, D); say = [share(), 'scales (148, 150) and limit (136) of the draws: ' + ', '.join('%.4f %.4f %.4f in %d' % (*[struct.unpack('<e', struct.pack('<H', z))[0] for z in q], sum(i % 5 == k for i in range(8)) * 2) for k, q in enumerate(SCALES)), 'draws %d: %d of a box, %d of a corner; pixels %d' % (len(D), sum(d[0] == 'box' for d in D), sum(d[0] == 'corner' for d in D), len(D) * CW * CH)]
+    recorded(o); z = pass_model(o); D = load(o); base = model(o, D); say = ['the recorded pass: %d quads in sight, %d pixels; the model changes %d of them' % (len(R := load(o, '/recorded.txt')), sum(d[3] * d[4] for d in R), (z != b).any(-1).sum()), share(), 'scales (148, 150) and limit (136) of the draws: ' + ', '.join('%.4f %.4f %.4f in %d' % (*[struct.unpack('<e', struct.pack('<H', z))[0] for z in q], sum(i % 5 == k for i in range(8)) * 2) for k, q in enumerate(SCALES)), 'draws %d: %d of a box, %d of a corner; pixels %d' % (len(D), sum(d[0] == 'box' for d in D), sum(d[0] == 'corner' for d in D), len(D) * CW * CH)]
     inside = np.zeros((H, W), bool); 
     for d in D: inside[d[2]:d[2] + d[4], d[1]:d[1] + d[3]] = True
     say.append('pixels that the draws change: %d; where every rim is under .0001: %d, and of those the model changes %d' % ((base[0] != b).any(-1).sum(), base[1].sum(), ((base[0] != b).any(-1) & base[1]).sum()))
@@ -60,12 +60,50 @@ def table(o):
     open(o + '/table.txt', 'w').write('\n'.join(say) + '\n'); print('\n'.join(say))
 
 
-def load(o): return [(l[0], *map(int, l[1:5]), *(struct.unpack('>f', bytes.fromhex(z))[0] for z in l[5:9]), int(l[9])) for l in (x.split() for x in open(o + '/draws.txt'))]
+def load(o, f='/draws.txt'): return [(l[0], *map(int, l[1:5]), *(struct.unpack('>f', bytes.fromhex(z))[0] for z in l[5:9]), int(l[9])) for l in (x.split() for x in open(o + f))]
 
 
-def model(o, D, swap=0, light=1, press=1, box=0, rounds=1, turn=0, soft=None, lim=None, s148=None, only=None, run1=0):
+def recorded(o):
+    """the two rim draws of the recorded pass, out of its own memory: recorded.bin (two blocks of 512 bytes) and recorded.txt, a line for each quad: kind, its pixels, the coordinates at their borders, which block"""
+    import re
+    s = open(P + FROM + 'pass.txt').read(); b = open(P + FROM + 'tri_va.bin', 'rb').read(); i = 0; M = []; hexed = lambda x: struct.pack('>f', x).hex()
+    while i + 24 <= len(b): va, n, _ = struct.unpack_from('<3Q', b, i); M.append((va, b[i + 24:i + 24 + n])); i += 24 + n
+    at = lambda a, n: next((m[a - va:a - va + n] for va, m in M if va <= a and a + n <= va + len(m)), None); lines, blocks = '', b''; ds = s.split('\n    Draw {')[-2:]; got = []
+    for d in ds:
+        q = {(a, int(n)): (int(k), int(x)) for a, n, k, x in re.findall(r'(Vertex|Fragment),\s*(\d+),\s*\): Bind \{\s*buffer: (\d+),\s*offset: (\d+)', d)}; ix = re.search(r'index: Some\(\s*\(\s*Bind \{\s*buffer: (\d+),\s*offset: (\d+)', d); got.append((q, int(ix[2]), int(re.search(r'count: (\d+)', d)[1]), [int(x) for x in re.search(r'scissor: Rect \{\s*x: (\d+),\s*y: (\d+),\s*w: (\d+),\s*h: (\d+)', d).groups()]))
+    # where the buffer lies: the matrix of the target's pixels, the unit scale and both draws' lights must all be there
+    M2 = struct.pack('<16f', 2 / 780, 0, 0, 0, 0, -2 / 1740, 0, 0, 0, 0, 0, 0, -1, 1, 0, 1); bases = []
+    for va, m in M:
+        k = m.find(M2)
+        while k >= 0:
+            a = va + k - got[0][0]['Vertex', 2][1]
+            if all((z := at(a + g[0]['Fragment', 1][1], 272)) and z[214:218] == b'\0\0\0\xbc' and at(a + g[0]['Vertex', 2][1], 64) == M2 and at(a + g[0]['Vertex', 3][1], 16) == struct.pack('<4f', 1, 1, 0, 0) for g in got): bases.append(a)
+            k = m.find(M2, k + 1)
+    what = {tuple((at(a + g[0]['Fragment', 1][1], 272), at(a + g[0]['Vertex', 1][1], 768), at(a + g[1], 48)) for g in got) for a in bases}
+    if len(what) != 1: raise SystemExit('the recorded pass: %d readings of its buffer' % len(what))
+    for n, ((x, V, I), g) in enumerate(zip(what.pop(), got)):
+        blocks += x + bytes(512 - 272); assert returns(x); kind = 'corner' if struct.unpack_from('<f', x, 40)[0] != 0 and n == 0 else 'box'; I = struct.unpack('<24H', I); sx, sy, sw, sh = g[3]; vert = lambda j: struct.unpack_from('<6f', V, 48 * j)
+        for q in range(4):
+            c = [vert(j) for j in I[6 * q:6 * q + 6]]; x0, x1, y0, y1 = min(v[0] for v in c), max(v[0] for v in c), min(v[1] for v in c), max(v[1] for v in c); u = {v[0]: v[4] for v in c}; w = {v[1]: v[5] for v in c}; assert all(u[v[0]] == v[4] and w[v[1]] == v[5] for v in c)
+            # its pixels, by their middles, and no more than the scissor and the target let through
+            X0, X1, Y0, Y1 = max(int(np.ceil(x0 - .5)), sx, 0), min(int(np.ceil(x1 - .5)), sx + sw, W), max(int(np.ceil(y0 - .5)), sy, 0), min(int(np.ceil(y1 - .5)), sy + sh, H)
+            if X0 >= X1 or Y0 >= Y1: continue
+            U = lambda z: u[x0] + (u[x1] - u[x0]) * (z - x0) / (x1 - x0); Q = lambda z: w[y0] + (w[y1] - w[y0]) * (z - y0) / (y1 - y0); lines += ' '.join(map(str, (kind, X0, Y0, X1 - X0, Y1 - Y0, *map(hexed, (U(X0), Q(Y0), U(X1), Q(Y1))), n))) + '\n'
+    open(o + '/recorded.bin', 'wb').write(blocks); open(o + '/recorded.txt', 'w').write(lines)
+
+
+def pass_model(o, L=None, **k):
+    """the recorded pass's two draws by the model: each quad with a pixel more on every side, for the differences at its borders, and then its own pixels alone"""
+    out = np.frombuffer(open(o + '/before.bgra', 'rb').read(), np.uint8).reshape(H, W, 4).copy(); D = L or load(o, '/recorded.txt')
+    for kind, X, Y, w, h, u0, v0, u1, v1, n in D:
+        a, b = (u1 - u0) / w, (v1 - v0) / h; l, t, r, d = (2 if X > 1 else 0), (2 if Y > 1 else 0), (2 if X + w < W - 1 else 0), (2 if Y + h < H - 1 else 0)
+        out[Y:Y + h, X:X + w] = model(o, [(kind, X - l, Y - t, w + l + r, h + t + d, u0 - a * l, v0 - b * t, u1 + a * r, v1 + b * d, n)], blocks='/recorded.bin', **k)[0][Y:Y + h, X:X + w]
+    return out
+
+
+def model(o, D, blocks='/blocks.bin', swap=0, light=1, press=1, box=0, rounds=1, turn=0, soft=None, lim=None, s148=None, only=None, run1=0):
     """iOS's module on every pixel, in doubles but for the halves its live programs have -> (the picture, where all rims together are under .0001)"""
-    B = open(o + '/blocks.bin', 'rb').read(); out = np.frombuffer(open(o + '/before.bgra', 'rb').read(), np.uint8).reshape(H, W, 4).copy(); none = np.zeros((H, W), bool); h = (lambda x: np.asarray(x).astype(np.float16).astype(np.float64)); hm = h if rounds else (lambda x: x); sat = lambda x: np.clip(x, 0, 1)
+    B = open(o + blocks, 'rb').read(); out = np.frombuffer(open(o + '/before.bgra', 'rb').read(), np.uint8).reshape(H, W, 4).copy(); none = np.zeros((H, W), bool); h = (lambda x: np.asarray(x).astype(np.float16).astype(np.float64)); hm = h if rounds else (lambda x: x); sat = lambda x: np.clip(x, 0, 1)
     with np.errstate(all='ignore'):
         for n, (kind, X, Y, w, hh, u0, v0, u1, v1, k) in enumerate(D):
             if only is not None and n != only: continue
@@ -94,62 +132,56 @@ def model(o, D, swap=0, light=1, press=1, box=0, rounds=1, turn=0, soft=None, li
 
 
 PRED = """Frozen before the run. What is asked: do OUR two programs of iOS's rims (compiler/src/rimfrag.rs) draw what iOS's OWN live programs (b20a27 and 80d4bb) draw, for draws whose constants keep the conditions of rimfrag::conditions and rimfrag::returns?
-WHAT HAPPENED BEFORE: rimpic, 2026-12-25 01:58. Its one submit was draw 0 with our program inside iOS's own state: the fence came in time, and no pixel changed. iOS's program was not sent, so that run does not say whether the draw changes anything at all.
-WHAT IS NEW: iOS's two pipelines have bit 26 in item 1 of the state (042e0f00), and their programs one group, 800041dc. In the phone's cache 115 pipelines have both and 707 neither. Our programs, which leave the discard out, have no such group. The vendor's
-  own compile of just these two programs (caprims3) stands in the state 022e0f00, as 693 pipelines of the cache; ours now does too. That this was the reason is LIKELY, NOT SHOWN: two captures with a discard (capnext d_yes, caprims b_all) have the group
-  without the bit, so the bit is not decoded. They are one sample, no depth, no early tests, all of colour 0 written, as here; but there the discard is OpKill and not a demotion, the pipeline has no depth state set per draw, and the pass is no render pass
-  with ordered reads. Which of the three takes the bit away is not known. It does not matter for ours: under the phone's own conditions no program without the group has the bit, 707 of 707.
-THE WORD WE SEND FOR THE FIRST TIME WITH THESE PROGRAMS: item 1 of the state, 022e0f00. It is the vendor's own for them, out of caprims3, where they were compiled with a vertex program of ours. Here they stand behind iOS's vertex program, whose state is kept in
-  every other word. The word itself is not new behind it: the colour matrix, the two that work in place and the blur drew iOS's pictures with it.
-WHAT THEY ARE: the vendor's compile of our own shader (caprims3 b_s and c_s, iOS's calculation by its frozen bar), with the constants in other registers. iOS's programs DISCARD a pixel where the rims add up to under .0001, ours write the picture's own
-  value there, times the draw's two scales: on paper the same 8-bit value for every pair our condition takes. The three pairs seen so far are all here. Reciprocals of constants are made by the CPU, exactly rounded, where iOS's program asks the GPU: the last bit may differ.
-THE PASS: 780x1740 BGRA8, loaded with noise (before.bgra), 16 draws of 372x200 pixels that do not touch, 8 along a box and 8 along a corner: the same as rimpic's. 14 have constants iOS had in run1 but for the scales and the limit, which are put in from the
-  pairs seen (below); two are made here (the normal turned, other colours). No depth, no stencil.
-
-FOUR SUBMITS OF OURS, in this order, each once, each in a process of its own (ui_replay --draws, which loads the noise):
-  1-live-one   draw 0 alone, iOS's program.      REFERENCE if the fence came in time, no pixel outside of its cell changed, in the cell no pixel that the model leaves alone is more than 1 step from what it was, and of those the model changes at least
-               99 %% are within 2 steps of it. If it changes NOTHING, the draw itself or the job was at fault in rimpic, not our program or its state; the run ends there.
-  2-ours-one   draw 0 alone, our program.        GOES ON if the fence came in time, no pixel is more than 1 step from 1-live-one's, and it changed something.
-  3-live       iOS's programs, 16 draws.         REFERENCE under the conditions of the first over all cells, and its first cell is 1-live-one's.
-  4-ours       our programs, the same 16 draws.  PASSED: every one of the 1,357,200 pixels is 3-live's, bit for bit; and the first cell of 2-ours-one is 3-live's too.
-WHAT THE FIRST TWO SAY ABOUT THE REASON, whatever comes behind them:
-  the reading holds       if 1-live-one changes pixels and 2-ours-one, the same draw with 022e0f00, changes the same ones: then rimpic failed by the state. (Two things changed since: the state, and iOS's draw in front. The second is a job of its own.)
-  the reading is wrong    if 1-live-one changes pixels and 2-ours-one none: then something else holds our pixels back.
-  ours draws, but other   if 2-ours-one changes pixels and any is more than 1 step from 1-live-one's: the pixels are let through, so the state was in the way, but the program or what it is given is not iOS's. The run ends there.
-  nothing is learned      if 1-live-one changes nothing: the draw was chosen wrongly, or the job is wrong, and rimpic says nothing about the bit either.
+WHAT HAPPENED BEFORE: rimpic and rimpic2, 2026-12-25. One draw of the table drew nothing, with our program and then with iOS's own. The cause is in the jobs: the maker put the coordinates of a cell of 372x200 on a quad as large as the target. With the
+  coordinates that those jobs really have the model says 0 pixels as well. So neither run says anything about our programs or about the state they stand in. Now the quad ends where its cell does, as iOS's do, and a second reader took the coordinates out of
+  the finished jobs' memory and gave them to the model.
+WHAT THE PROGRAMS ARE: the vendor's compile of our own shader (caprims3 b_s and c_s, iOS's calculation by its frozen bar), with the constants in other registers. iOS's programs DISCARD a pixel where the rims add up to under .0001, ours write the picture's
+  own value there, times the draw's two scales: on paper the same 8-bit value for every pair our condition takes. Reciprocals of constants are made by the CPU, exactly rounded, where iOS's program asks the GPU: the last bit may differ.
+THE STATE: iOS's two pipelines have 042e0f00 in item 1 of the state and the group 800041dc in their programs; ours have no such group and stand in 022e0f00. That word is the vendor's own for just these two programs (caprims3, there with a vertex program of
+  ours); behind iOS's vertex program it is sent with them for the first time. What the one bit between the two words does is not decoded.
+FOUR SUBMITS OF OURS, in this order, each once, each in a process of its own (ui_replay --draws, which loads the noise of before.bgra):
+  1-live-recorded   a pass that iOS had (step4c, submit 569; it came out EQUAL on 2026-12-24 or before), its job AS IT WAS RECORDED, but only its last two draws, the rims.   REFERENCE if the fence came in time, it changed pixels and none
+                    outside of the two draws' own. How near the model is, is reported and decides nothing: the job is iOS's own, so there is no layout to doubt. If it changes NOTHING, the run ends, and the fault is not in the table.
+  2-ours-recorded   the same pass and draws with our two programs.   GOES ON if the fence came in time, it changed something, and no pixel is more than 1 step from 1-live-recorded's.
+  3-live            iOS's programs, the 16 draws of the table.       REFERENCE under the conditions of the first, and each of the 16 changes pixels; and, as a guard against another wrong layout, of the pixels
+                    the model changes at least 80 %% are within 2 steps of it, and no more than 1 %% of the others are more than 1 step from what they were.
+  4-ours            our programs, the same 16 draws.                 PASSED: every one of the 1,357,200 pixels is 3-live's, bit for bit, and every one of 2-ours-recorded is 1-live-recorded's.
 PROVEN for these draws only if 4-ours PASSED. The first that is not as it must be ends the run; so does a late or bad fence, a hang, a reboot, a lost phone. Nothing is run a second time.
-If 4-ours differs, that is the result: how many pixels, by how much, and whether they lie where iOS discards.
+If 1 changes pixels and 2 none, something holds our pixels back, the state or the program. If 2 changes others, the program or what it is given is not iOS's. If 4-ours differs, that is the result: how many pixels, by how much, and whether they lie where iOS
+discards.
+THE TABLE: 16 draws of 372x200 pixels that do not touch, 8 along a box and 8 along a corner. 14 have constants iOS had in run1 but for the scales and the limit, which are put in from the pairs seen (below); two are made here (the normal turned, other
+colours). No depth, no stencil.
 
 HOW SHARP IT IS, by the model (which no picture has confirmed yet):
 %(table)s
-WHAT THE JOBS ARE: made from the phone's own cache of iOS's pipelines by the maker in platform/src/uiown.rs (%(commit)s), each through every check a job of ours passes before a kick (one of them now refuses rimpic's combination), and read back: each draw
-starts the program it should (by its sum), and the state is iOS's but for item 1 of ours.
+WHAT THE JOBS ARE: the first is the recorded one, byte for byte. The others are by the maker in platform/src/uiown.rs (%(commit)s), the table's pipelines from the phone's own cache; each went through every check a job of ours passes before a kick, and was
+read back: each draw starts the program it should (by its sum).
 %(state)s
-EXPECTED: all four as they should be; perhaps a few pixels of 4-ours one step off, for the reciprocals. Then it is NOT PASSED.
+EXPECTED: all four as they should be; perhaps a few pixels one step off, for the reciprocals. Then it is NOT PASSED.
 
 WHAT IS RUN:
 %(files)s
 The reader that decides is genrimpic.py in this folder.
 """
-README = """rimpic2: iOS's four rims (fixed_frag b20a27 and 80d4bb, 1.46 and 1.47 %% of the fragment binds) by OUR programs beside iOS's live ones. NOT run. The bar is pred.txt; read it first.
-Written by pvr/sh/genrimpic.py; the jobs by the maker in platform/src/uiown.rs (%(commit)s). It follows rimpic, whose one submit drew nothing.
+README = """rimpic3: iOS's four rims (fixed_frag b20a27 and 80d4bb, 1.46 and 1.47 %% of the fragment binds) by OUR programs beside iOS's live ones. NOT run. The bar is pred.txt; read it first.
+Written by pvr/sh/genrimpic.py; the jobs by the maker in platform/src/uiown.rs (%(commit)s). It follows rimpic and rimpic2, whose quads were wrong.
 WHAT IT SUBMITS: FOUR GPU SUBMITS OF OURS by our own driver, none by the vendor's, each in a process of its own through ui_replay --draws, iOS off, no retry:
-  1-live-one   ONE draw with iOS's own program: whether this draw changes anything at all.
-  2-ours-one   the same draw with our program, now in the state the vendor gives programs without a discard.
-  3-live       16 draws with iOS's own programs: the reference.
-  4-ours       the same 16 draws with ours.
+  1-live-recorded   the two rim draws of a pass that iOS had, its job as recorded, iOS's own programs.
+  2-ours-recorded   the same two draws with our programs.
+  3-live            16 draws of a table with iOS's own programs: the reference.
+  4-ours            the same 16 draws with ours.
 TIME LIMITS: a fence later than 5 ms after the kick, or later than 20 ms with the kick itself, counts as a hang; the program waits for it 1 s at most, and the process has 20 s. run.sh ends at the first late or bad fence, at any exit of the kicker but 0, and at the first picture that is not as
 the bar says. About 40 seconds in all.
 IT NEEDS THE USER'S YES before it runs. run.sh looks for a dark screen before each job (hybrid/sources/dark.sh). Recordings and iOS's programs are in the jobs: this folder never goes into git.
-RUN (coordinator only, iOS off, the phone LOCKED):  sh $PVRSP/rimpic2/run.sh     it takes the phone's lock itself, moves PHONE-STOP aside and back.
-THE BAR, any time after:  python3 $PVRSP/rimpic2/genrimpic.py read $PVRSP/rimpic2
+RUN (coordinator only, iOS off, the phone LOCKED):  sh $PVRSP/rimpic3/run.sh     it takes the phone's lock itself, moves PHONE-STOP aside and back.
+THE BAR, any time after:  python3 $PVRSP/rimpic3/genrimpic.py read $PVRSP/rimpic3
 """
 
 
 def bar(o):
     if os.path.exists(o + '/out'): raise SystemExit(o + '/out exists: already run')
     D = load(o); r = open(P + '/blurpic/run.sh').read(); x = 'one 2-live-noise && one 1-ours-recorded && one 3-ours-noise && echo "ALL THREE"'
-    for a, c in ((x, 'one 1-live-one 0..1 && one 2-ours-one 0..1 && one 3-live 0..16 && one 4-ours 0..16 && echo "ALL FOUR"'), ('$D/genblurpic.py read', '$D/genrimpic.py read'), ('D=$PVRSP/blurpic;', 'D=$PVRSP/rimpic2;'), ('(PASSED|REFERENCE)', '(PASSED|REFERENCE|GOES ON)'), ('# run.sh: blurpic once', '# run.sh: rimpic2 once'), ('one() { # JOB', 'one() { # JOB DRAWS'), ('$O/$1 $D/jobs/$1 >', '$O/$1 $D/jobs/$1 --draws $2 >')):
+    for a, c in ((x, 'one 1-live-recorded 5..7 && one 2-ours-recorded 5..7 && one 3-live 0..16 && one 4-ours 0..16 && echo "ALL FOUR"'), ('$D/genblurpic.py read', '$D/genrimpic.py read'), ('D=$PVRSP/blurpic;', 'D=$PVRSP/rimpic3;'), ('(PASSED|REFERENCE)', '(PASSED|REFERENCE|GOES ON)'), ('# run.sh: blurpic once', '# run.sh: rimpic3 once'), ('one() { # JOB', 'one() { # JOB DRAWS'), ('$O/$1 $D/jobs/$1 >', '$O/$1 $D/jobs/$1 --draws $2 >')):
         if r.count(a) != 1: raise SystemExit('run.sh: ' + a)
         r = r.replace(a, c)
     open(o + '/run.sh', 'w').write(r); r = r.replace('three submits of ours', 'four submits of ours'); open(o + '/run.sh', 'w').write(r); shutil.copy2(os.path.abspath(__file__), o); commit = open(o + '/COMMIT').read().strip(); st = open(o + '/STATE.txt').read().strip()
@@ -159,21 +191,21 @@ def bar(o):
 
 def read(o):
     if open(o + '/pred.sha256').read().split()[0] != sha(o + '/pred.txt'): raise SystemExit('pred.txt is not the frozen one')
-    D = load(o); before = np.frombuffer(open(o + '/before.bgra', 'rb').read(), np.uint8).reshape(H, W, 4); X, Y, w, h = D[0][1:5]; cell = np.s_[Y:Y + h, X:X + w]; whole = model(o, D)[0]; one = before.copy(); one[cell] = whole[cell]; got = {}
+    before = np.frombuffer(open(o + '/before.bgra', 'rb').read(), np.uint8).reshape(H, W, 4); got = {}; table, seen = load(o), load(o, '/recorded.txt')
     for j in JOBS:
         p = '%s/out/%s/' % (o, j)
         if not os.path.exists(p + 'picture.bgra'): print('%s: %s' % (j, 'NO PICTURE' if os.path.exists(p + 'log.txt') else 'not run')); return 1
         a = np.frombuffer(open(p + 'picture.bgra', 'rb').read(), np.uint8).reshape(H, W, 4); got[j] = a; fence = 'RESULT fence Signalled' in open(p + 'log.txt').read(); changed = int((a != before).any(-1).sum()); far = lambda b: np.abs(a.astype(int) - b.astype(int)).max(-1)
         if 'live' in j:
-            m = one if j == JOBS[0] else whole; must = (m != before).any(-1); near = far(m); cells = np.zeros((H, W), bool)
-            for d in D[:1] if j == JOBS[0] else D: cells[d[2]:d[2] + d[4], d[1]:d[1] + d[3]] = True
-            out = int((a != before).any(-1)[~cells].sum()); stray = int((near[cells & ~must] > 1).sum()); one_off = int((near[cells & ~must] == 1).sum()); share = (near[must] <= 2).mean(); first = 0 if j == JOBS[0] else int((a[cell] != got[JOBS[0]][cell]).any(-1).sum()); ok = fence and out == 0 and stray == 0 and share >= .99 and first == 0
-            print('%s: %s: fence %s, %d pixels changed%s, %d of them outside of the cells; where the model changes nothing %d are 1 off and %d more; of the %d it changes %.2f %% are within 2, at most %d off%s' % (j, 'REFERENCE' if ok else 'ENDS HERE', fence, changed, '' if changed else ': NOTHING IS DRAWN with iOS\'s own program', out, one_off, stray, must.sum(), 100 * share, near[must].max(), '' if j == JOBS[0] else '; %d pixels of the first cell are not %s\'s' % (first, JOBS[0])))
+            m, D = (pass_model(o), seen) if j == JOBS[0] else (model(o, table)[0], table); must = (m != before).any(-1); near = far(m); cells = np.zeros((H, W), bool)
+            for d in D: cells[d[2]:d[2] + d[4], d[1]:d[1] + d[3]] = True
+            out = int((a != before).any(-1)[~cells].sum()); stray = int((near[cells & ~must] > 1).sum()); one_off = int((near[cells & ~must] == 1).sum()); share = (near[must] <= 2).mean(); each = [int((a != before).any(-1)[d[2]:d[2] + d[4], d[1]:d[1] + d[3]].sum()) for d in D]; ok = bool(fence and changed and out == 0 and (j == JOBS[0] or min(each) > 0 and stray <= .01 * (cells & ~must).sum() and share >= .8))
+            print('%s: %s: fence %s, %d pixels changed%s, %d of them outside of the draws; where the model changes nothing %d are 1 off and %d more; of the %d it changes %.2f %% are within 2, at most %d off; the least in one %s: %d' % (j, 'REFERENCE' if ok else 'ENDS HERE', fence, changed, '' if changed else ": NOTHING IS DRAWN with iOS's own programs", out, one_off, stray, must.sum(), 100 * share, near[must].max(), 'quad' if j == JOBS[0] else 'draw', min(each)))
         elif j == JOBS[1]:
             x = far(got[JOBS[0]]); ok = bool(fence and changed and x.max() <= 1); print("%s: %s: fence %s, %d pixels changed%s; %d differ from iOS's, by at most %d" % (j, 'GOES ON' if ok else 'ENDS HERE', fence, changed, '' if changed else ': NOTHING IS DRAWN with ours', (x > 0).sum(), x.max()))
         else:
-            x = far(got[JOBS[2]]); still = (got[JOBS[2]] == before).all(-1); first = int((got[JOBS[1]][cell] != got[JOBS[2]][cell]).any(-1).sum()); ok = fence and not x.any() and first == 0
-            print("%s: %s: fence %s, %d pixels differ from iOS's, by at most %d; %d of them where iOS's changed nothing; in the first cell of %s %d" % (j, 'PASSED' if ok else 'FAILED', fence, (x > 0).sum(), x.max(), ((x > 0) & still).sum(), JOBS[1], first))
+            x = far(got[JOBS[2]]); still = (got[JOBS[2]] == before).all(-1); first = int((got[JOBS[1]] != got[JOBS[0]]).any(-1).sum()); ok = fence and not x.any() and first == 0
+            print("%s: %s: fence %s, %d pixels differ from iOS's, by at most %d; %d of them where iOS's changed nothing; in the recorded pass %d" % (j, 'PASSED' if ok else 'FAILED', fence, (x > 0).sum(), x.max(), ((x > 0) & still).sum(), first))
         if not ok: print('what follows must not run'); return 1
     print('PROVEN for these draws'); return 0
 
@@ -181,27 +213,29 @@ def read(o):
 def test(o):
     """the reader must say what is so, for results made up here"""
     import contextlib, io, tempfile
-    t = tempfile.mkdtemp(); [shutil.copy2(os.path.join(o, x), t) for x in ('pred.txt', 'pred.sha256', 'before.bgra', 'blocks.bin', 'draws.txt')]; D = load(o); before = np.frombuffer(open(o + '/before.bgra', 'rb').read(), np.uint8).reshape(H, W, 4); live = model(o, D)[0]; X, Y, w, h = D[0][1:5]; cell = np.s_[Y:Y + h, X:X + w]; ok = []; stop = 'what follows must not run'
-    def alone(a): b = before.copy(); b[cell] = a[cell]; return b
-    one = alone(live); rim = np.argwhere((live != before).any(-1)); shut = np.argwhere((live == before).all(-1)); rnd = np.random.RandomState(2)
+    t = tempfile.mkdtemp(); [shutil.copy2(os.path.join(o, x), t) for x in ('pred.txt', 'pred.sha256', 'before.bgra', 'blocks.bin', 'draws.txt', 'recorded.bin', 'recorded.txt')]; D = load(o); before = np.frombuffer(open(o + '/before.bgra', 'rb').read(), np.uint8).reshape(H, W, 4); live, rec = model(o, D)[0], pass_model(o); ok = []; stop = 'what follows must not run'
+    rim = np.argwhere((live != before).any(-1)); shut = np.argwhere((live == before).all(-1)); mine = np.argwhere((rec != before).any(-1)); rnd = np.random.RandomState(2); good, late = 'RESULT fence Signalled', 'RESULT fence TimedOut'
     def bit(a, at, c=0, by=1): b = a.copy(); b[tuple(at)][c] ^= by; return b
-    near = live.copy(); s = rim[rnd.rand(len(rim)) < .2]; near[s[:, 0], s[:, 1], 0] ^= 1; bad = model(o, D, swap=1)[0]; badone = alone(model(o, D, turn=1)[0]); mine = np.argwhere((one != before).any(-1))
-    in_ = shut[(shut[:, 0] > 10) & (shut[:, 0] < 200) & (shut[:, 1] > 400) & (shut[:, 1] < 760)]; few = live.copy(); z = in_[::max(1, len(in_) // 100)][:100]; few[z[:, 0], z[:, 1], 1] ^= 1; four = bit(live, z[0], 1, 4)
-    def case(name, want, pics, fence='RESULT fence Signalled', at=0):
+    def some(a, L): b = a.copy(); z = L[rnd.rand(len(L)) < .2]; b[z[:, 0], z[:, 1], 0] ^= 1; return b
+    near, nearrec = some(live, rim), some(rec, mine); in_ = shut[(shut[:, 0] > 10) & (shut[:, 0] < 200) & (shut[:, 1] > 400) & (shut[:, 1] < 760)]; few = live.copy(); z = in_[::max(1, len(in_) // 100)][:100]; few[z[:, 0], z[:, 1], 1] ^= 1
+    # what rimpic's jobs would have given: the coordinates of a cell over the whole target
+    wrong = model(o, [d[:5] + tuple(a + (b - a) * q for a, b, q in ((d[5], d[7], d[1] / W), (d[6], d[8], d[2] / H), (d[5], d[7], (d[1] + d[3]) / W), (d[6], d[8], (d[2] + d[4]) / H))) + d[9:] for d in D])[0]
+    def case(name, want, pics, fence=good, at=0):
         shutil.rmtree(t + '/out', ignore_errors=True)
         for n, (j, a) in enumerate(zip(JOBS, pics)):
-            os.makedirs('%s/out/%s' % (t, j)); open('%s/out/%s/log.txt' % (t, j), 'w').write((fence if n >= at else 'RESULT fence Signalled') + '\n')
+            os.makedirs('%s/out/%s' % (t, j)); open('%s/out/%s/log.txt' % (t, j), 'w').write((fence if n >= at else good) + '\n')
             if a is not None: open('%s/out/%s/picture.bgra' % (t, j), 'wb').write(a.tobytes())
         s = io.StringIO()
         with contextlib.redirect_stdout(s): e = read(t)
-        l = s.getvalue().strip().split('\n'); said = [x.split(':')[0] for x in l if ': fence' in x]; ends = len(pics) if want.startswith('PROVEN') else at + 1; good = l[-1].startswith(want) and (e == 0) == want.startswith('PROVEN') and (want != stop or said == list(JOBS[:ends])); ok.append(good); print('%-88s %s: %s' % (name, 'as it must be' if good else 'WRONG', ' | '.join(l)[-110:]))
-    late = 'RESULT fence TimedOut'; good = 'RESULT fence Signalled'
-    case('all as the model', 'PROVEN', (one, one, live, live)); case('nothing run', JOBS[0] + ': not run', ()); case('iOS one step off the model in a fifth, ours the same', 'PROVEN', (alone(near), alone(near), near, near)); case('a hundred pixels of iOS one step off where the model leaves them alone, ours the same', 'PROVEN', (one, one, few, few))
-    case('iOS draws nothing', stop, (before, before, live, live)); case('iOS draws, ours nothing: rimpic', stop, (one, before, live, live), good, 1); case('ours alone 2 steps off in one pixel', stop, (one, bit(one, mine[0], 0, 2), live, live), good, 1); case('ours alone one step off, and then the whole right', stop, (one, bit(one, mine[0]), live, live), good, 3)
-    case('one bit in ours, in a rim', stop, (one, one, live, bit(live, rim[len(rim) // 2])), good, 3); case('one bit in ours where iOS discards', stop, (one, one, live, bit(live, shut[len(shut) // 2], 2)), good, 3); case('one bit in iOS outside of the cells', stop, (one, one, bit(live, (0, 0)), live), good, 2)
-    case('iOS four steps off where the model leaves it alone', stop, (one, one, four, four), good, 2); case('the first draw with its normal turned', stop, (badone, badone, live, live)); case('iOS with colours A and B exchanged', stop, (one, one, bad, bad), good, 2); case('the first cell of the 16 another than alone', stop, (one, one, bit(live, mine[0]), live), good, 2)
-    for n in range(4): case('no fence in the %d.' % (n + 1), stop, (one, one, live, live), late, n)
-    case('the last missing', JOBS[3] + ': NO PICTURE', (one, one, live, None)); shutil.rmtree(t)
+        l = s.getvalue().strip().split('\n'); said = [x.split(':')[0] for x in l if ': fence' in x]; right = l[-1].startswith(want) and (e == 0) == want.startswith('PROVEN') and (want != stop or said == list(JOBS[:at + 1])); ok.append(right); print('%-88s %s: %s' % (name, 'as it must be' if right else 'WRONG', ' | '.join(l)[-110:]))
+    case('all as the model', 'PROVEN', (rec, rec, live, live)); case('nothing run', JOBS[0] + ': not run', ()); case('iOS one step off the model in a fifth, ours the same', 'PROVEN', (nearrec, nearrec, near, near)); case('a hundred pixels of iOS one step off where the model leaves them alone, ours the same', 'PROVEN', (rec, rec, few, few))
+    case('iOS draws nothing', stop, (before, before, live, live)); case('iOS draws, ours nothing', stop, (rec, before, live, live), good, 1); case('ours in the recorded pass 2 steps off in one pixel', stop, (rec, bit(rec, mine[0], 0, 2), live, live), good, 1); case('ours in the recorded pass one step off, and the table right', stop, (rec, bit(rec, mine[0]), live, live), good, 3)
+    case("the table as rimpic's jobs had it", stop, (rec, rec, wrong, wrong), good, 2); turned = pass_model(o, turn=1); case('the recorded pass not as the model has it, ours the same', 'PROVEN', (turned, turned, live, live)); case('the recorded pass not as the model has it, ours as the model', stop, (turned, rec, live, live), good, 1); case('one bit in the recorded pass outside of its draws', stop, (bit(rec, (0, 0)), rec, live, live))
+    gone = live.copy(); d = D[5]; gone[d[2]:d[2] + d[4], d[1]:d[1] + d[3]] = before[d[2]:d[2] + d[4], d[1]:d[1] + d[3]]; case('one draw of the table changes nothing', stop, (rec, rec, gone, gone), good, 2)
+    case('one bit in ours, in a rim', stop, (rec, rec, live, bit(live, rim[len(rim) // 2])), good, 3); case('one bit in ours where iOS discards', stop, (rec, rec, live, bit(live, shut[len(shut) // 2], 2)), good, 3); case('one bit in iOS outside of the cells', stop, (rec, rec, bit(live, (0, 0)), live), good, 2)
+    odd = bit(live, z[0], 1, 4); case('a pixel of iOS four steps off where the model leaves it alone, ours the same', 'PROVEN', (rec, rec, odd, odd)); case('the same, ours as the model', stop, (rec, rec, odd, live), good, 3); case('iOS with the normals of the table turned', stop, (rec, rec, *[model(o, D, turn=1)[0]] * 2), good, 2)
+    for n in range(4): case('no fence in the %d.' % (n + 1), stop, (rec, rec, live, live), late, n)
+    case('the last missing', JOBS[3] + ': NO PICTURE', (rec, rec, live, None)); shutil.rmtree(t)
     print('ALL %d AS THEY MUST BE' % len(ok) if all(ok) else 'THE READER IS WRONG'); return not all(ok)
 
 
