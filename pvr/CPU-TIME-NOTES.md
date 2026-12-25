@@ -1,11 +1,13 @@
-# Where the CPU's time goes for a Settings picture (2026-12-25, by reading; nothing was run)
+# Where the CPU's time goes for a Settings picture (2026-12-25, by reading; since then land5)
+
+**What is measured and what estimated for 120 pictures a second, and which run settles what: one table for GPU and CPU, GPU-TIME-NOTES.md, section 0a.**
 
 **P** measured on the phone, **M** on the Mac, **R** reckoned, **S** supposed. "A picture" is one frame shown. Sources: `$PVRSP/hybrid/shadow1/out/{fresh2,land3,land4,tri4dry,vtimes1}`, SHARED-TARGETS.md section 10 and "The shape that fits a frame" (branch `ui-sources`).
 Scripts and the expectation (`CPU-EXPECT.txt`): `$PVRSP/hybrid/sources/gputime/`: cpucount.py, seconds.py, rowslive.py, counters.py, levers.py.
 
 ## 0. In short
-1. **The largest user of the CPU is not our thread but gpu-host without it: 19 to 23 ms a picture** over all its threads [P, an upper value]. Our own thread took at most 1.9 to 3.8, in runs with one to three turns a second. I had expected half or more to be ours: wrong. What the 19 to 23 consist of is measured for 3 to 5 of them.
-2. **Since land5 the threads are measured (end of section 4): none of iOS's or iDroid's is over 3.8 ms a picture.** Before that: There is only a bound: iOS showed up to 109 to 116 pictures in the best seconds, so no thread that works once a picture needed more than 8.6 to 9.2 ms there.
+1. **The largest user of the CPU is not our thread but gpu-host without it: 19 to 23 ms a picture** over all its threads [P, an upper value]. Our own thread took at most 1.9 to 3.8, in runs with one to three turns a second. I had expected half or more to be ours: wrong. What the 19 to 23 consist of is measured for 3 to 5 of them. In steady scrolling it is 16.0 (land5, one pair of readings).
+2. **Since land5 the threads are measured (end of section 4): none of iOS's or iDroid's is over 3.8 ms a picture.** That rests on **one valid pair of readings.** Before it there was only a bound: 109 to 116 pictures in the best seconds, so no thread that works once a picture needed more than 8.6 to 9.2 ms there.
 3. **If every pass were ours, as built today: some 60 ms a picture of our thread** (47 if the GPU stays awake) [R]. No single change brings it under 8.3. One turn a row takes most away; kept jobs and buffers in place are worth much only together.
 4. **A picture has 3.2 rows, not 1.9** [P]. iOS sends one command buffer a picture and iDroid makes several of it. For our thread that is 1.2 to 2.4 ms a picture, for the GPU some 0.6.
 5. **Does a picture fit into 8.3 ms? On paper, narrowly, with all five changes: two threads of ours beside iOS's and iDroid's. The longest we know is ours with the kept passes, the asking and the kicks: 6.3 ms with one row a picture, 7.5 to 8.7 with today's 3.2.** The second has 2.2 to 3.7. On one thread 8.6 to 11: no, unless the thread stays warm (6.7 to 7.6) [S].
@@ -43,7 +45,7 @@ TIME+ of `top` at two moments 78 to 82 s apart, over the pictures shown between 
 | **rows, the present alone taken off** | **3.10** | **3.31** | **3.35** |
 | ended by an event | 1.0 | 1.0 | 1.0 |
 
-The recording had one row a command buffer, and section 10 reckoned with 1.9 a picture. *Inferred, not seen:* the rest are iDroid's own cuts, always at an encoder's end. It has two rules (`decode/split.rs`, `cmdbuf.rs`): a buffer of 16 KiB and 8 encoders or more is dealt to two threads in parts (Settings' has 35 KiB and 25 encoders), and one that is walked for 250 us is committed so far. Which of them cut, the logs do not say.
+land5 has 3.09 rows and 24.2 passes. The recording had one row a command buffer, and section 10 reckoned with 1.9 a picture. *Inferred, not seen:* the rest are iDroid's own cuts, always at an encoder's end. It has two rules (`decode/split.rs`, `cmdbuf.rs`): a buffer of 16 KiB and 8 encoders or more is dealt to two threads in parts (Settings' has 35 KiB and 25 encoders), and one that is walked for 250 us is committed so far. Which of them cut, the logs do not say.
 **So iDroid should not cut where the passes are to be one row of ours.** What Vulkan loses by that (the GPU starts later) is to be looked at. If the deal is what cuts, a row's passes are also recorded by two threads at once.
 
 ## 3. Our thread if every pass were ours [R]
@@ -80,18 +82,19 @@ Prices: section 10 (medians of the phone by draws, mostly on a cold thread), for
 | one turn a row | P: asking, waiting and first kick 1.1 ms; later kicks 35 us; GPU 0.47 (`row`) | a row beside iOS |
 | warm thread | P: making and checking 0.47 of cold, passes 11 ms apart against 99 | that it holds for the other steps |
 
-**A blocker:** in `ui-sources` buffers in place and `SMELT_UI_EARLY` refuse every pass in a library (`turn::known_apart` is false, `buffer-maybe-picture`), until iDroid says of a buffer that no shared picture lies in its pages. Without buffers in place the end is 21 ms, not 8.6: this word of iDroid's stands before the kept job's worth.
+**No blocker in the code any more** (775b949): iDroid says of each buffer whether a shared picture lies in its pages (`over_a_surface`), and with the feature `commit` buffers in place and `SMELT_UI_EARLY` can take a pass. How many passes they really take only `cpu2` shows; its bar has that count. Before it `hostbuf2` has to show that the GPU reads iOS's kind of memory through a mapping it cannot write.
+Without buffers in place the end is 21 ms, not 8.6 [R].
 
 ## 4. What follows
 **The order for the CPU:**
-1. Measure the threads (below). It needs no new library.
+1. Measure the threads (below): done in land5 with one valid pair; `landrows` carries the second look.
 2. One turn a row, and iDroid not cutting inside one. The largest step, on the CPU and on the GPU.
-3. iDroid's word on buffers, then buffers in place and kept jobs together.
-4. FAST beside them, turned about within a run (`SMELT_UI_FAST=2`): it is there and costs nothing.
+3. Kept jobs (`cpu1`), then buffers in place and the making at the commit with them (`hostbuf2`, `cpu2`; bars frozen, `$PVRSP/hybrid/sources/cpu12/BAR.txt`).
+4. FAST, turned about within a run (`SMELT_UI_FAST=2`): it is there; no planned run has it.
 5. The making at the commit, then the second thread, if the warm figures do not hold.
 6. Vulkan's recording for passes that are surely ours: only if step 1 shows that it is large.
 
-**What the first run must measure:**
+**What the first run must measure** (as written before land5; the first point is done, but for its second opinion):
 (Written: `$PVRSP/hybrid/shadow1/tools/run/threads.sh` and `threads.py`, tried on made-up text alone; the expectation and the bar in `threads.BAR.txt`, frozen before any reading.)
 - **CPU by thread while Settings scrolls:** two readings, some 20 s apart, of `comm` and `schedstat` (time on a core, time waiting for one) of every `/proc/PID/task/*`, for gpu-host, backboardd, the app and SpringBoard, **with swipes going on between them**, and the pictures between the two from the log. The app's own user can read them. Any iOS run can carry it. (iDroid has such a count too, `pacing::write_at_ask`, but nobody calls it on the phone, and it puts our threads and `gpu-client` under "rest".)
 - **The same without Smelt's hook,** or the hook's part stays hidden in iDroid's.
@@ -129,4 +132,4 @@ Settings scrolling, 20.5 s, 1,933 pictures, 94 a second: **one pair of readings.
 | the longest thread ours, 6.7 | 6.3 to 8.7, among those known |
 
 Seen before the expectation was written: the raw TIME+ values and section 10's table. `levers.py` adds up known prices, no expectation was written for it.
-**Not checked:** anything by thread; the clock of the cores; whether the mix of passes by draws is the recording's (74 % have one draw), though draws and passes a picture agree with it; what a home picture costs.
+**Not checked:** the threads a second time; what a thread does inside its time; whether the mix of passes by draws is the recording's (74 % have one draw), though draws and passes a picture agree with it; what a home picture costs.

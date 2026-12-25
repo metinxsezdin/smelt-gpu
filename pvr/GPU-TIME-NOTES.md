@@ -1,4 +1,4 @@
-# Where the GPU's time goes: our passes against the vendor's (2026-12-24)
+# Where the GPU's time goes: our passes against the vendor's (2026-12-24, brought up to date 2026-12-25)
 
 By reading logs and source alone: no phone, no build, no test run. Scripts: `$PVRSP/hybrid/sources/gputime/`. Runs: joint1, joint3c, kinds1, joint4, step3j, step3k, step4d, vtimes1, vkw3, fence2, and those that ran while this was being written: `sizes`, vkrows, vkrows2, `plug`.
 **[M]** measured, **[I]** inferred from measurements or source, **[S]** supposed. Times in us unless said otherwise; "3D" is the kernel's 3D end less its TA end; "front" is the TA's end less the kick's return.
@@ -25,6 +25,53 @@ By reading logs and source alone: no phone, no build, no test run. Scripts: `$PV
 | Settings' pass of some 135 draws, both on a busy phone | 0.8 to 1.3 | 1.02 as logged, 1.28 with his timestamps' cost taken off |
 | a Settings frame of ours in a row, without the display's pass | 3 to 5 ms | 1.5 to 5.2 with small passes at 30 to 130, as `sizes` expected; 4.7 to 7.6 with what `sizes` then measured. For the 58 of `plug` I expected 2.5 to 5.4; it came to **2.2 to 5.5** |
 | small passes | under 5 % of the tiles, over half of his time | 4.9 %, 63 % |
+
+## 0a. The goal: 120 pictures a second (state 2026-12-25, PHONE-RUNS through rimpic2)
+
+120 pictures a second leave **8.3 ms** for each. The GPU has to get through a picture's work in that time, and so has each single thread; the CPU's threads run beside each other, so their sum need not fit. All of it is for Settings while it scrolls.
+"Measured" is on the phone unless it says Mac. "Estimated" is a sum or a share laid on measured prices. The runs named are planned, none of them has run.
+
+**The GPU**
+
+| | what | value | measured or estimated, from | the run that settles it |
+|---|---|---|---|---|
+| G1 | the vendor's work for a picture, at 95 pictures a second and more (a sum that counts overlaps twice; the display's pass, some 0.45, is not in it) | 6.5 to 7.1 ms | measured: fresh2, land3, land4, land5, land68, tri4dry, vtimes1 | settled |
+| G2 | most pictures iOS showed in one second with him | 109 to 119 | measured: the same seven runs | settled |
+| G3 | a pass of ours, eleven kicked together | 355 us; the row 3.9 ms | measured: `row` (396 MHz, iOS off) | settled for that row |
+| G4 | the same, each waited for | 749 us; the row 8.1 ms | measured: `row` | settled |
+| G5 | what one gap costs | some 424 us | estimated from `row`'s stamps | none needed |
+| G6 | an 8x9 pass of ours behind a busy GPU | 58 us | measured: `plug`. **108 at the worst reading of late stamps: estimated** | none planned. We are shown neither dearer nor cheaper than G7 |
+| G7 | the vendor's, the same | 81 us | measured: vkrows2 | settled |
+| G8 | rows a picture is cut into, the present apart | 3.1 to 3.35 | measured: fresh2, land3, land4, land5. **That iDroid's own cuts make them: estimated** | none planned: iDroid would have to log which rule cut |
+| **G9** | **our whole picture, 24.5 passes, 3.2 rows, the display's pass (0.45) not in it** | **7.7 to 8.5 ms at 396 MHz; 5.2 to 7.1 at 587** | **estimated from `row`'s prices; the clock is the runs' mean (577 to 600, measured: fresh2, land3, land4, land5, tri4dry)** | **none planned.** It takes a whole Settings row, dry, beside iOS: step 4 of SHARED-TARGETS.md section 14, no package yet. `row4` is the first step to it and says nothing of time |
+| G10 | the same with one row a picture | 6.6 to 7.4 ms at 396; 4.4 to 6.2 at 587 | estimated as G9 | as G9, with iDroid not cutting inside a row |
+| G11 | a landing with rows of its own instead of full ones | 657 us full; some 200 less | 657 measured: land5 (22 landings, 396 MHz). **The 200 estimated** from `sizes` (395 against 185, measured) | `landrows` |
+| G12 | what the fence on the 3D alone could save | 0.4 to 0.7 ms a row at most | estimated from `row` | `row3d` part A, frozen, held back: only if G9 comes out too long |
+
+**The CPU.** The figures by thread rest on **one valid pair of readings** (land5, 20.5 s, 94 pictures a second); the second pair had 39 pictures a second and does not count.
+
+| | what | ms a picture | measured or estimated, from | the run that settles it |
+|---|---|---|---|---|
+| C1 | the longest thread not ours: the Settings app's | 3.79 | measured: land5, one pair | `landrows` with `threads.sh`: the second opinion |
+| C2 | iDroid's busiest: `rvg-lane`; `m2v-submit` | 3.15; 2.76 | measured: land5, one pair | as C1 |
+| C3 | backboardd's busiest | 3.11 | measured: land5, one pair | as C1 |
+| C4 | gpu-host as a whole; all of the app's user | 16.0; 30.1 | measured: land5, one pair | as C1 |
+| C5 | Smelt's threads in shadow | 0.78 | measured: land5, one pair. It says nothing of C6 | - |
+| **C6** | **our thread if every pass were ours, as built** | **47 to 60** | **estimated: prices of joint1, joint3c, step3k and fresh1 (measured) times the passes of a picture** | none: no use in running it |
+| **C7** | **our longest thread with all five changes** | **6.3 with one row, 7.5 to 8.7 with 3.2; the second thread 2.2 to 3.7** | **estimated** | **none planned.** `cpu1` and `cpu2` settle C9 to C11, the parts of it |
+| C8 | on top of C7 while a kept job goes to any free slot | 2 to 9 | estimated: `write` 128 to 448 us, measured in land3, land4, fresh2, times 23 passes | none planned; the choice of slot is built with the row |
+| C9 | a kept job against one made anew | 0.21 to 0.24 of the time | measured **on the Mac**. **On the phone 0.25 (0.2 to 0.4) estimated** | `cpu1` |
+| C10 | buffers in place, saved for each job | 0.25 to 0.4 | estimated | `cpu2`, only after `hostbuf2` was right and `cpu1` not wrong |
+| C11 | made at the commit: Vulkan's wait, 1.5 at the median, shorter by | 0.4 to 0.9 a turn | estimated, the 1.5 too (from fresh2's log). It saves waiting, no CPU time | `cpu2` |
+| C12 | FAST: making and checking shorter by | 40 % | measured **on the Mac**; on the phone joint4 said nothing | none planned: it is left out of `cpu1` and `cpu2` |
+| C13 | a thread that stays warm: making and checking | 0.47 of a cold one | measured: step3j against step4d, two runs. **That C7 falls to 5.6 to 6.5 with it: estimated** | none planned |
+| C14 | Vulkan's recording of passes that we draw | not known | neither | none planned. A run without Smelt's hook gives a base for it, not the figure |
+
+**Read from it**
+1. **Whether 120 can be held is not measured anywhere, for neither side.** The two lines that decide, G9 and C7, are both estimates, and no planned run settles either.
+2. **By these estimates both lie at the edge with today's 3.2 rows** (the GPU over it at 396 MHz once the display's pass is added, inside at 587) **and inside it with one.** C8 comes on top until the slot is chosen. So the rows iDroid cuts (G8) weigh on both sides.
+3. **No thread of iOS's or iDroid's is in the way so far** (C1 to C4), by one pair of readings.
+4. **What is missing after the planned runs:** a whole Settings row, dry, beside iOS, with the GPU's time, our thread's time and the clock in its log. It would settle G9 and C7 together, and shows G10 if iDroid does not cut inside it.
 
 ## 1. The vendor's price
 
@@ -136,7 +183,7 @@ Gains overlap; they are not to be added up.
 
 | | difference | at most a pass | at most a Settings frame | how sure | smallest experiment |
 |---|---|---|---|---|---|
-| 1 | **No gaps:** a row of passes kicked together, never waited for one by one | **424 for each gap** | 7 to 11 | **M** (`row`) | done; next one turn for a whole row, dry, beside iOS |
+| 1 | **No gaps:** a row of passes kicked together, never waited for one by one | **424 for each gap** | 7 to 11 | **M** (`row`) | done; next `row4`, home's chain of four in one turn, then a whole Settings row, dry, beside iOS (not planned yet) |
 | 2 | **Target cut to the pass** | 216 to 330 | 3.2 to 4.9, for 14.9 clearing small passes | M from an idle GPU for 8x9 (`sizes`); I for the rest | done |
 | 3 | **A dependent pass holds back its 3D alone** (`hCheckFence3D`), not its TA | 51 to 88 | 0.5 to 1.4 | I, from `row` | `$PVRSP/row3d`, frozen, not pressing |
 | 4 | **Fewer kicks:** the small levels of a blur chain as one compute kick | some 40 to 50 a level | 0.4 | M that dispatches are nearly free; S that a level comes out bit for bit | section 8 |
@@ -266,6 +313,9 @@ A frame has 8.3. **Passes in turns of their own cannot make 120 in Settings, wha
 
 *Measured:* the prices, at 396 MHz, iOS off. *Inferred:* which price each of Settings' passes has (its large pass has 135 draws, ours 84), and the fall with the clock: by the clock alone 0.67, by how the vendor's own passes fell from 396 to 900 MHz 0.87 for small and 0.78 for full-size ones (section 1). His 7.1 are at the same mean clock, with iDroid's barriers and as a sum that counts
 overlaps twice. **So by reckoning we are at or under him, and inside 8.3 with the display's pass (0.45). Not to be claimed before a whole row has run beside iOS.** One by one we are not inside it at any clock.
+
+**What the later runs add on time** (2026-12-25, through rimpic2). land5, the first landings: 40 of 40 right, Vulkan held 3.3 ms at the median for one (95 %: 18.4), 657 us of the GPU at 396 MHz for a full-row landing. One full-screen job of ours there took 6.4 ms, over the limit of 5, with nothing wrong in it.
+The vendor's work in Settings was 6.8 ms a picture in land5 and 6.5 in land68, with up to 118 and 119 pictures in a second. land68, astc1, capaddr, heap9, lumapic, rimpic and rimpic2 were about pictures, not time: nothing here rests on them.
 
 **What the TA's fence costs, at most.** Eight of the eleven wait, and each one's TA ends right behind the 3D it waited for (3 to 84 at the median), so its 3D could not begin before. If no TA had waited, the ten jobs behind the first would take 1,444 to 1,744 in place of 2,151, for 58 to 108 a small one and the large ones as they are alone. **So `hCheckFence3D` can win 410 to 710 a row
 at most, 51 to 88 a waiting pass;** by the stamps no 3D can have run for 390 (75 to 542). In a frame at most 0.8 to 1.4 ms at 396 MHz, 0.5 to 1.2 at 587.
